@@ -83,3 +83,37 @@ func TestWriteBoxPutsUnderLabeledKey(t *testing.T) {
 		t.Errorf("round-tripped label %q, want %q", round.Label, b.Label)
 	}
 }
+
+// TestWriteBoxOverwritesOnSecondTick proves WriteBox is last-writer-wins for
+// a given label: boxes publish every 5 minutes to the same key, so a
+// create-only Put (which fails once the object exists) would break on the
+// second tick. Both calls must succeed, and the second call's content must
+// be what a reader sees afterward.
+func TestWriteBoxOverwritesOnSecondTick(t *testing.T) {
+	dir := t.TempDir()
+	store := release.NewDirStore(dir)
+	ctx := context.Background()
+
+	first := status.CollectBox(nil, status.Probes{MachineID: "m"}, time.Unix(1000, 0))
+	if err := status.WriteBox(ctx, store, first); err != nil {
+		t.Fatalf("first WriteBox: %v", err)
+	}
+
+	second := status.CollectBox(nil, status.Probes{MachineID: "m"}, time.Unix(2000, 0))
+	if err := status.WriteBox(ctx, store, second); err != nil {
+		t.Fatalf("second WriteBox (must overwrite, not conflict): %v", err)
+	}
+
+	key := "status/boxes/" + second.Label + ".json"
+	got, _, err := store.Get(ctx, key)
+	if err != nil {
+		t.Fatalf("Get %s: %v", key, err)
+	}
+	var round status.Box
+	if err := json.Unmarshal(got, &round); err != nil {
+		t.Fatalf("unmarshal written box: %v", err)
+	}
+	if !round.GeneratedAt.Equal(second.GeneratedAt) {
+		t.Errorf("stored box has GeneratedAt %v, want the second write's %v (second write must win)", round.GeneratedAt, second.GeneratedAt)
+	}
+}
