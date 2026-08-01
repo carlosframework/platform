@@ -14,7 +14,7 @@ import (
 // buildFixtures makes a little platform: a registry with routes for apps
 // kass (ready instance on stable) and otherapp, and a deployment bucket with
 // kass v1 promoted to stable and v2 to canary/x. Shared with server_test.go.
-func buildFixtures(t *testing.T) (regPath string, store release.Store, pub ed25519.PublicKey) {
+func buildFixtures(t *testing.T) (regPath string, store release.Store, priv ed25519.PrivateKey, pub ed25519.PublicKey) {
 	t.Helper()
 	dir := t.TempDir()
 	regPath = filepath.Join(dir, "registry.db")
@@ -40,7 +40,7 @@ func buildFixtures(t *testing.T) (regPath string, store release.Store, pub ed255
 	if err != nil {
 		t.Fatal(err)
 	}
-	priv, err := release.ParseSigningKey(seed, "test")
+	priv, err = release.ParseSigningKey(seed, "test")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -49,9 +49,13 @@ func buildFixtures(t *testing.T) (regPath string, store release.Store, pub ed255
 		t.Fatal(err)
 	}
 	ctx := context.Background()
+	builtAt := map[string]string{
+		"v1": "2026-07-01T10:00:00Z",
+		"v2": "2026-07-02T10:00:00Z",
+	}
 	for _, v := range []string{"v1", "v2"} {
 		m := release.Manifest{
-			Schema: 1, App: "kass", Version: v, Kind: "binary",
+			Schema: 1, App: "kass", Version: v, Kind: "binary", BuiltAt: builtAt[v],
 			Artifacts: map[string]release.Artifact{"linux-amd64": {File: "kass"}},
 		}
 		if err := release.Ship(ctx, store, m, map[string][]byte{"linux-amd64": []byte("binary " + v)}); err != nil {
@@ -64,7 +68,7 @@ func buildFixtures(t *testing.T) (regPath string, store release.Store, pub ed255
 	if err := release.Promote(ctx, store, priv, "kass", "canary/x", "v2"); err != nil {
 		t.Fatal(err)
 	}
-	return regPath, store, pub
+	return regPath, store, priv, pub
 }
 
 func findChannel(t *testing.T, chans []ChannelView, name string) ChannelView {
@@ -79,7 +83,7 @@ func findChannel(t *testing.T, chans []ChannelView, name string) ChannelView {
 }
 
 func TestAssemble(t *testing.T) {
-	regPath, store, pub := buildFixtures(t)
+	regPath, store, _, pub := buildFixtures(t)
 	views, err := Assemble(regPath, store, pub, []string{"kass"})
 	if err != nil {
 		t.Fatal(err)
@@ -126,7 +130,7 @@ func TestAssemble(t *testing.T) {
 }
 
 func TestAssembleFiltersToGivenApps(t *testing.T) {
-	regPath, store, pub := buildFixtures(t)
+	regPath, store, _, pub := buildFixtures(t)
 	views, err := Assemble(regPath, store, pub, []string{"kass"})
 	if err != nil {
 		t.Fatal(err)
@@ -144,7 +148,7 @@ func TestAssembleFiltersToGivenApps(t *testing.T) {
 }
 
 func TestAssembleEmptyAppStillListed(t *testing.T) {
-	regPath, store, pub := buildFixtures(t)
+	regPath, store, _, pub := buildFixtures(t)
 	views, err := Assemble(regPath, store, pub, []string{"ghost", "kass"})
 	if err != nil {
 		t.Fatal(err)
@@ -158,7 +162,7 @@ func TestAssembleEmptyAppStillListed(t *testing.T) {
 }
 
 func TestAssembleDegradesBadChannel(t *testing.T) {
-	regPath, store, pub := buildFixtures(t)
+	regPath, store, _, pub := buildFixtures(t)
 	// A garbage pointer must become one row's error, never a failed page.
 	if _, err := store.Put(context.Background(), "apps/kass/channels/beta.json", []byte("not a signed pointer"), ""); err != nil {
 		t.Fatal(err)
@@ -173,5 +177,50 @@ func TestAssembleDegradesBadChannel(t *testing.T) {
 	}
 	if stable := findChannel(t, views[0].Channels, "stable"); stable.Err != "" {
 		t.Fatalf("healthy channel degraded too: %+v", stable)
+	}
+}
+
+func TestVersionsNewestFirst(t *testing.T) {
+	_, store, _, _ := buildFixtures(t)
+	vs, err := Versions(store, "kass")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(vs) != 2 {
+		t.Fatalf("versions = %+v, want 2", vs)
+	}
+	if vs[0].Version != "v2" || vs[1].Version != "v1" {
+		t.Fatalf("order = %s, %s — want v2 (newer built_at) first", vs[0].Version, vs[1].Version)
+	}
+	if vs[0].Kind != "binary" || vs[0].BuiltAt != "2026-07-02T10:00:00Z" || vs[0].Err != "" {
+		t.Fatalf("v2 = %+v", vs[0])
+	}
+}
+
+func TestVersionsDegradesBadManifest(t *testing.T) {
+	_, store, _, _ := buildFixtures(t)
+	if _, err := store.Put(context.Background(), "apps/kass/releases/v3/manifest.json", []byte("junk"), ""); err != nil {
+		t.Fatal(err)
+	}
+	vs, err := Versions(store, "kass")
+	if err != nil {
+		t.Fatalf("Versions must not fail on one bad manifest: %v", err)
+	}
+	var v3 *VersionView
+	for i := range vs {
+		if vs[i].Version == "v3" {
+			v3 = &vs[i]
+		}
+	}
+	if v3 == nil || v3.Err == "" {
+		t.Fatalf("versions = %+v, want a degraded v3 row", vs)
+	}
+}
+
+func TestVersionsEmptyApp(t *testing.T) {
+	_, store, _, _ := buildFixtures(t)
+	vs, err := Versions(store, "ghost")
+	if err != nil || len(vs) != 0 {
+		t.Fatalf("Versions(ghost) = %+v %v, want empty nil", vs, err)
 	}
 }

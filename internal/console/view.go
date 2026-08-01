@@ -39,8 +39,18 @@ type ChannelView struct {
 	// clock is each box's own first-seen record (release/bake.go), which the
 	// console cannot see, and per-deployment hold overrides are not read here.
 	BakedUntil time.Time
+	// HasHistory is whether the pointer records previous versions — i.e.
+	// whether a rollback has somewhere to go.
+	HasHistory bool
 	// Err degrades a missing or invalid channel pointer to one row's error
 	// text instead of a failed page.
+	Err string
+}
+
+// VersionView is one shipped release on the app page.
+type VersionView struct {
+	Version, Kind, BuiltAt string
+	// Err degrades an unreadable manifest to one row's error text.
 	Err string
 }
 
@@ -133,7 +143,10 @@ func assembleChannels(ctx context.Context, s release.Store, pub ed25519.PublicKe
 			out = append(out, ChannelView{Name: name, Err: err.Error()})
 			continue
 		}
-		cv := ChannelView{Name: name, Version: p.Version, PromotedAt: p.PromotedAt}
+		cv := ChannelView{
+			Name: name, Version: p.Version, PromotedAt: p.PromotedAt,
+			HasHistory: len(p.History) > 0,
+		}
 		if hold := release.HoldFor(release.DefaultHolds, name); hold > 0 {
 			if until := p.PromotedAt.Add(hold); now.Before(until) {
 				cv.BakedUntil = until
@@ -142,4 +155,50 @@ func assembleChannels(ctx context.Context, s release.Store, pub ed25519.PublicKe
 		out = append(out, cv)
 	}
 	return out
+}
+
+// versionsCap bounds the app page's release list.
+const versionsCap = 20
+
+// Versions lists an app's shipped releases — the distinct version dirs under
+// apps/<app>/releases/ with each manifest's kind and build stamp — newest
+// first by built_at (best effort: RFC3339 parses win, then version string),
+// capped at versionsCap. Unreadable manifests degrade to a row error.
+func Versions(s release.Store, app string) ([]VersionView, error) {
+	ctx := context.Background()
+	prefix := "apps/" + app + "/releases/"
+	keys, err := s.List(ctx, prefix)
+	if err != nil {
+		return nil, err
+	}
+	seen := map[string]bool{}
+	var out []VersionView
+	for _, k := range keys {
+		v, _, ok := strings.Cut(strings.TrimPrefix(k, prefix), "/")
+		if !ok || v == "" || seen[v] {
+			continue
+		}
+		seen[v] = true
+		m, err := release.GetManifest(ctx, s, app, v)
+		if err != nil {
+			out = append(out, VersionView{Version: v, Err: err.Error()})
+			continue
+		}
+		out = append(out, VersionView{Version: v, Kind: m.Kind, BuiltAt: m.BuiltAt})
+	}
+	parse := func(s string) time.Time {
+		t, _ := time.Parse(time.RFC3339, s)
+		return t
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		ti, tj := parse(out[i].BuiltAt), parse(out[j].BuiltAt)
+		if !ti.Equal(tj) {
+			return ti.After(tj)
+		}
+		return out[i].Version > out[j].Version
+	})
+	if len(out) > versionsCap {
+		out = out[:versionsCap]
+	}
+	return out, nil
 }

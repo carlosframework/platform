@@ -43,6 +43,10 @@ type Config struct {
 	Registry   string            // path to the platform registry DB (read-only here)
 	Releases   release.Store     // the deployment bucket
 	ReleasePub ed25519.PublicKey // pinned channel-pointer verification key
+	// Key signs channel pointers for promote/rollback (CARLOS_RELEASE_KEY).
+	// nil is a legal deployment: the console runs read-only, the promotion
+	// UI renders disabled, and the mutation handlers refuse with 503.
+	Key ed25519.PrivateKey
 }
 
 // Server is the console's http.Handler.
@@ -78,7 +82,10 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	s.mux.HandleFunc("GET /auth/confirm", s.handleConfirm)
 	s.mux.HandleFunc("POST /auth/signout", s.handleSignout)
 	s.mux.HandleFunc("GET /apps", s.handleApps)
+	s.mux.HandleFunc("POST /apps/new", s.handleNewApp)
 	s.mux.HandleFunc("GET /apps/{app}", s.handleApp)
+	s.mux.HandleFunc("POST /apps/{app}/promote", s.handlePromote)
+	s.mux.HandleFunc("POST /apps/{app}/rollback", s.handleRollback)
 	s.mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprintln(w, "ok")
 	})
@@ -102,8 +109,13 @@ type page struct {
 
 	Msg string // generic message page body
 
-	Apps   []appRow // /apps
-	Detail *AppView // /apps/{app}
+	Flash    string // one-shot success notice (cookie-carried across a redirect)
+	FlashErr string // one-shot error notice
+
+	Apps       []appRow      // /apps
+	Detail     *AppView      // /apps/{app}
+	Versions   []VersionView // /apps/{app}: shipped releases, newest first
+	CanPromote bool          // a signing key is configured on this host
 }
 
 // appRow is one line of the "your apps" table.
@@ -165,6 +177,35 @@ func (s *Server) setCookie(w http.ResponseWriter, name, value string, maxAge int
 
 func (s *Server) clearCookie(w http.ResponseWriter, name string) {
 	s.setCookie(w, name, "", -1)
+}
+
+// ---- flash notices ----------------------------------------------------------
+
+const flashCookie = "carlos_console_flash"
+
+// setFlash parks a one-shot notice ("ok" or "err") in a cookie for the page
+// after the redirect — no query-string flashes an outsider could spoof into
+// a link.
+func (s *Server) setFlash(w http.ResponseWriter, kind, msg string) {
+	s.setCookie(w, flashCookie, url.QueryEscape(kind+"|"+msg), 300)
+}
+
+// takeFlash reads and clears the notice.
+func (s *Server) takeFlash(w http.ResponseWriter, r *http.Request) (flash, flashErr string) {
+	c, err := r.Cookie(flashCookie)
+	if err != nil || c.Value == "" {
+		return "", ""
+	}
+	s.clearCookie(w, flashCookie)
+	v, err := url.QueryUnescape(c.Value)
+	if err != nil {
+		return "", ""
+	}
+	kind, msg, _ := strings.Cut(v, "|")
+	if kind == "err" {
+		return "", msg
+	}
+	return msg, ""
 }
 
 // ---- auth handlers ----------------------------------------------------------
@@ -359,6 +400,7 @@ func (s *Server) handleApps(w http.ResponseWriter, r *http.Request) {
 		p.Welcome = true
 		s.clearCookie(w, welcomeCookie)
 	}
+	p.Flash, p.FlashErr = s.takeFlash(w, r)
 	apps, err := s.store.AppsFor(addr)
 	if err != nil {
 		s.renderMessage(w, r, http.StatusInternalServerError, "Error", "Could not read your apps. Please try again.")
@@ -378,25 +420,33 @@ func (s *Server) handleApps(w http.ResponseWriter, r *http.Request) {
 	s.render(w, http.StatusOK, "apps", p)
 }
 
-func (s *Server) handleApp(w http.ResponseWriter, r *http.Request) {
-	addr, raw, ok := s.session(r)
-	if !ok {
+// ownedApp gates the per-app pages and mutations: session required, and the
+// path's app must be owned by the signed-in address — not owned and
+// nonexistent look identical (404) on purpose.
+func (s *Server) ownedApp(w http.ResponseWriter, r *http.Request) (addr, raw, app string, ok bool) {
+	addr, raw, sok := s.session(r)
+	if !sok {
 		http.Redirect(w, r, "/", http.StatusFound)
-		return
+		return "", "", "", false
 	}
-	app := r.PathValue("app")
+	app = r.PathValue("app")
 	apps, err := s.store.AppsFor(addr)
 	if err != nil {
 		s.renderMessage(w, r, http.StatusInternalServerError, "Error", "Could not read your apps. Please try again.")
-		return
+		return "", "", "", false
 	}
-	owned := false
 	for _, a := range apps {
-		owned = owned || a == app
+		if a == app {
+			return addr, raw, app, true
+		}
 	}
-	if !owned {
-		// Not owned and nonexistent look identical on purpose.
-		s.renderMessage(w, r, http.StatusNotFound, "Not found", "No such app here.")
+	s.renderMessage(w, r, http.StatusNotFound, "Not found", "No such app here.")
+	return "", "", "", false
+}
+
+func (s *Server) handleApp(w http.ResponseWriter, r *http.Request) {
+	addr, raw, app, ok := s.ownedApp(w, r)
+	if !ok {
 		return
 	}
 	views, err := Assemble(s.cfg.Registry, s.cfg.Releases, s.cfg.ReleasePub, []string{app})
@@ -405,8 +455,172 @@ func (s *Server) handleApp(w http.ResponseWriter, r *http.Request) {
 		s.renderMessage(w, r, http.StatusInternalServerError, "Error", "Could not read platform state. Please try again.")
 		return
 	}
-	p := page{Title: app, Address: addr, CSRF: raw, Detail: &views[0]}
+	p := page{Title: app, Address: addr, CSRF: raw, Detail: &views[0], CanPromote: s.cfg.Key != nil}
+	p.Flash, p.FlashErr = s.takeFlash(w, r)
+	versions, err := Versions(s.cfg.Releases, app)
+	if err != nil {
+		log.Printf("console: versions %s: %v", app, err)
+		p.FlashErr = "Could not list this app's releases."
+	}
+	p.Versions = versions
 	s.render(w, http.StatusOK, "app", p)
+}
+
+// handleNewApp claims an app name — once, ever. A name is refused when the
+// apps table has it, when ANY owner exists for it (CLI-granted apps stay
+// claim-proof), or when the release store already holds anything under
+// apps/<name>/.
+func (s *Server) handleNewApp(w http.ResponseWriter, r *http.Request) {
+	addr, raw, ok := s.session(r)
+	if !ok {
+		http.Redirect(w, r, "/", http.StatusFound)
+		return
+	}
+	if subtle.ConstantTimeCompare([]byte(r.FormValue("csrf")), []byte(raw)) != 1 {
+		s.renderMessage(w, r, http.StatusForbidden, "Refused", "Cross-site request blocked.")
+		return
+	}
+	fail := func(msg string) {
+		s.setFlash(w, "err", msg)
+		http.Redirect(w, r, "/apps", http.StatusSeeOther)
+	}
+	name := strings.ToLower(strings.TrimSpace(r.FormValue("name")))
+	if !release.ValidApp(name) {
+		fail("Invalid app name — lowercase letters, digits, and dashes, starting with a letter.")
+		return
+	}
+	if has, err := s.store.HasApp(name); err != nil {
+		fail("Could not check that name. Please try again.")
+		return
+	} else if has {
+		fail("That name is taken.")
+		return
+	}
+	if has, err := s.store.HasOwners(name); err != nil {
+		fail("Could not check that name. Please try again.")
+		return
+	} else if has {
+		fail("That name is taken.")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	defer cancel()
+	if keys, err := s.cfg.Releases.List(ctx, "apps/"+name+"/"); err != nil {
+		fail("Could not check the release store. Please try again.")
+		return
+	} else if len(keys) > 0 {
+		fail("That name is taken.")
+		return
+	}
+	created, err := s.store.CreateApp(name, addr, time.Now())
+	if err != nil {
+		fail("Could not create the app. Please try again.")
+		return
+	}
+	if !created { // lost a claim race after the checks
+		fail("That name is taken.")
+		return
+	}
+	if err := s.store.Grant(addr, name); err != nil {
+		fail("Created the app, but granting you ownership failed — ask an operator.")
+		return
+	}
+	s.setFlash(w, "ok", "Created app "+name+" — it's yours.")
+	http.Redirect(w, r, "/apps/"+url.PathEscape(name), http.StatusSeeOther)
+}
+
+// handlePromote points a channel at a shipped version, from the app page.
+func (s *Server) handlePromote(w http.ResponseWriter, r *http.Request) {
+	_, raw, app, ok := s.ownedApp(w, r)
+	if !ok {
+		return
+	}
+	if subtle.ConstantTimeCompare([]byte(r.FormValue("csrf")), []byte(raw)) != 1 {
+		s.renderMessage(w, r, http.StatusForbidden, "Refused", "Cross-site request blocked.")
+		return
+	}
+	if s.cfg.Key == nil {
+		s.renderMessage(w, r, http.StatusServiceUnavailable, "Promotions disabled",
+			"No signing key on this host — the console is running read-only.")
+		return
+	}
+	back := func(kind, msg string) {
+		s.setFlash(w, kind, msg)
+		http.Redirect(w, r, "/apps/"+url.PathEscape(app), http.StatusSeeOther)
+	}
+	channel := strings.TrimSpace(r.FormValue("new_channel"))
+	if channel == "" {
+		channel = strings.TrimSpace(r.FormValue("channel"))
+	}
+	if !release.ValidChannel(channel) {
+		back("err", "Invalid channel name.")
+		return
+	}
+	version := strings.TrimSpace(r.FormValue("version"))
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+	if !release.ValidVersion(version) {
+		back("err", "Invalid version.")
+		return
+	}
+	if _, err := release.GetManifest(ctx, s.cfg.Releases, app, version); err != nil {
+		back("err", "Version "+version+" is not a shipped release of "+app+".")
+		return
+	}
+	if err := release.Promote(ctx, s.cfg.Releases, s.cfg.Key, app, channel, version); err != nil {
+		log.Printf("console: promote %s %s -> %s: %v", app, version, channel, err)
+		back("err", "Promote failed: "+err.Error())
+		return
+	}
+	msg := "Promoted " + version + " to " + channel + "."
+	if release.HoldFor(release.DefaultHolds, channel) > 0 {
+		msg += " Adopts after the bake window on each host — rollback never bakes."
+	}
+	back("ok", msg)
+}
+
+// handleRollback swaps a channel back to its previous version.
+func (s *Server) handleRollback(w http.ResponseWriter, r *http.Request) {
+	_, raw, app, ok := s.ownedApp(w, r)
+	if !ok {
+		return
+	}
+	if subtle.ConstantTimeCompare([]byte(r.FormValue("csrf")), []byte(raw)) != 1 {
+		s.renderMessage(w, r, http.StatusForbidden, "Refused", "Cross-site request blocked.")
+		return
+	}
+	if s.cfg.Key == nil {
+		s.renderMessage(w, r, http.StatusServiceUnavailable, "Promotions disabled",
+			"No signing key on this host — the console is running read-only.")
+		return
+	}
+	back := func(kind, msg string) {
+		s.setFlash(w, kind, msg)
+		http.Redirect(w, r, "/apps/"+url.PathEscape(app), http.StatusSeeOther)
+	}
+	channel := strings.TrimSpace(r.FormValue("channel"))
+	if !release.ValidChannel(channel) {
+		back("err", "Invalid channel name.")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+	cur, err := release.Channel(ctx, s.cfg.Releases, s.cfg.ReleasePub, app, channel)
+	if err != nil {
+		back("err", "Could not read channel "+channel+".")
+		return
+	}
+	if len(cur.History) == 0 {
+		back("err", "Channel "+channel+" has no previous version to roll back to.")
+		return
+	}
+	target := cur.History[0]
+	if err := release.Rollback(ctx, s.cfg.Releases, s.cfg.Key, app, channel); err != nil {
+		log.Printf("console: rollback %s %s: %v", app, channel, err)
+		back("err", "Rollback failed: "+err.Error())
+		return
+	}
+	back("ok", "Rolled back "+channel+" to "+target+".")
 }
 
 // summarize folds one AppView into its "your apps" table row.

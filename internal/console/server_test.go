@@ -1,6 +1,8 @@
 package console
 
 import (
+	"context"
+	"crypto/ed25519"
 	"io"
 	"net/http"
 	"net/http/cookiejar"
@@ -10,20 +12,31 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+
+	"github.com/carlosframework/platform/internal/release"
 )
 
 // consoleFixture is a whole console: fixture platform (registry + bucket
 // from view_test.go), console store, fake keymail, and the server under an
 // httptest listener whose URL is its own OAuth origin.
 type consoleFixture struct {
-	ts *httptest.Server
-	st *Store
-	fk *fakeKeymail
+	ts   *httptest.Server
+	st   *Store
+	fk   *fakeKeymail
+	rel  release.Store
+	priv ed25519.PrivateKey
+	pub  ed25519.PublicKey
 }
 
 func newConsoleFixture(t *testing.T) *consoleFixture {
+	return newConsoleFixtureKeyed(t, true)
+}
+
+// newConsoleFixtureKeyed builds the fixture with or without the channel
+// signing key (withKey=false is the read-only deployment shape).
+func newConsoleFixtureKeyed(t *testing.T, withKey bool) *consoleFixture {
 	t.Helper()
-	regPath, relStore, pub := buildFixtures(t)
+	regPath, relStore, priv, pub := buildFixtures(t)
 	st, err := Open(filepath.Join(t.TempDir(), "console.db"))
 	if err != nil {
 		t.Fatal(err)
@@ -37,20 +50,34 @@ func newConsoleFixture(t *testing.T) *consoleFixture {
 		srv.ServeHTTP(w, r)
 	}))
 	t.Cleanup(ts.Close)
-	srv, err = NewServer(Config{
+	cfg := Config{
 		Origin:     ts.URL,
 		Keymail:    fk.srv.URL,
 		Registry:   regPath,
 		Releases:   relStore,
 		ReleasePub: pub,
-	}, st)
+	}
+	if withKey {
+		cfg.Key = priv
+	}
+	srv, err = NewServer(cfg, st)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := st.Grant("paul@keymail.dev", "kass"); err != nil {
 		t.Fatal(err)
 	}
-	return &consoleFixture{ts: ts, st: st, fk: fk}
+	return &consoleFixture{ts: ts, st: st, fk: fk, rel: relStore, priv: priv, pub: pub}
+}
+
+// channelVersion reads a channel pointer straight from the bucket.
+func (fx *consoleFixture) channelVersion(t *testing.T, app, channel string) *release.ChannelPointer {
+	t.Helper()
+	p, err := release.Channel(context.Background(), fx.rel, fx.pub, app, channel)
+	if err != nil {
+		t.Fatalf("channel %s/%s: %v", app, channel, err)
+	}
+	return p
 }
 
 func (fx *consoleFixture) setUser(address string) {
@@ -320,7 +347,7 @@ func TestEmptyStateWelcomesNewUser(t *testing.T) {
 	}
 	for _, want := range []string{
 		"Account created", "Welcome to the CARLOS platform",
-		"bob@keymail.dev", "coming soon",
+		"bob@keymail.dev", "Create app", `action="/apps/new"`,
 	} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("empty state missing %q in:\n%s", want, body)
@@ -328,5 +355,210 @@ func TestEmptyStateWelcomesNewUser(t *testing.T) {
 	}
 	if strings.Contains(body, "kass") || strings.Contains(body, "otherapp") {
 		t.Fatal("empty state leaked someone else's apps")
+	}
+}
+
+// signInPaul signs a fresh browser in as the fixture's kass owner.
+func signInPaul(t *testing.T, fx *consoleFixture) *http.Client {
+	t.Helper()
+	c := newBrowser(t)
+	signUp(t, fx, c, "code-"+t.Name())
+	return c
+}
+
+func TestCreateApp(t *testing.T) {
+	fx := newConsoleFixture(t)
+	c := signInPaul(t, fx)
+	csrf := sessionToken(t, fx, c)
+
+	// Happy path: claim, own, land on the ship-your-first-release panel.
+	status, loc, _ := postForm(t, c, fx.ts.URL+"/apps/new", url.Values{"csrf": {csrf}, "name": {"zephyr"}})
+	if status != http.StatusSeeOther || loc != "/apps/zephyr" {
+		t.Fatalf("claim = %d -> %q, want 303 -> /apps/zephyr", status, loc)
+	}
+	status, _, body := get(t, c, fx.ts.URL+"/apps/zephyr")
+	if status != 200 {
+		t.Fatalf("/apps/zephyr = %d", status)
+	}
+	for _, want := range []string{
+		"Created app zephyr", "Nothing shipped yet",
+		"carlos ship -app zephyr -version $(git rev-parse --short HEAD) -target linux-arm64",
+		"carlos ship -app zephyr -kind static -version v1",
+		"promoted to channels from this page",
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("/apps/zephyr missing %q in:\n%s", want, body)
+		}
+	}
+	apps, err := fx.st.AppsFor("paul@keymail.dev")
+	if err != nil || !strings.Contains(strings.Join(apps, " "), "zephyr") {
+		t.Fatalf("AppsFor = %v %v, want zephyr owned", apps, err)
+	}
+
+	// A second user cannot claim the same name, a CLI-granted app, or an
+	// app with releases already in the bucket — all the same "taken".
+	if err := release.Ship(context.Background(), fx.rel, release.Manifest{
+		Schema: 1, App: "orphan", Version: "v1", Kind: "binary",
+		Artifacts: map[string]release.Artifact{"linux-amd64": {File: "orphan"}},
+	}, map[string][]byte{"linux-amd64": []byte("bin")}); err != nil {
+		t.Fatal(err)
+	}
+	fx.setUser("bob@keymail.dev")
+	cb := newBrowser(t)
+	signUp(t, fx, cb, "code-bob")
+	bobCSRF := sessionToken(t, fx, cb)
+	for _, name := range []string{"zephyr", "kass", "orphan"} {
+		if status, loc, _ := postForm(t, cb, fx.ts.URL+"/apps/new", url.Values{"csrf": {bobCSRF}, "name": {name}}); status != http.StatusSeeOther || loc != "/apps" {
+			t.Fatalf("claim %s = %d -> %q, want 303 -> /apps", name, status, loc)
+		}
+		if _, _, body := get(t, cb, fx.ts.URL+"/apps"); !strings.Contains(body, "That name is taken.") {
+			t.Fatalf("claim %s: no taken flash", name)
+		}
+		if apps, _ := fx.st.AppsFor("bob@keymail.dev"); len(apps) != 0 {
+			t.Fatalf("bob owns %v after refused claim of %s", apps, name)
+		}
+	}
+
+	// Invalid names refused; CSRF enforced.
+	if status, _, _ := postForm(t, cb, fx.ts.URL+"/apps/new", url.Values{"csrf": {bobCSRF}, "name": {"Bad Name!"}}); status != http.StatusSeeOther {
+		t.Fatalf("invalid name = %d, want redirect with flash", status)
+	}
+	if _, _, body := get(t, cb, fx.ts.URL+"/apps"); !strings.Contains(body, "Invalid app name") {
+		t.Fatal("no invalid-name flash")
+	}
+	if status, _, _ := postForm(t, cb, fx.ts.URL+"/apps/new", url.Values{"csrf": {"wrong"}, "name": {"fine-name"}}); status != http.StatusForbidden {
+		t.Fatalf("bad csrf claim = %d, want 403", status)
+	}
+}
+
+func TestPromoteFlow(t *testing.T) {
+	fx := newConsoleFixture(t)
+	c := signInPaul(t, fx)
+	csrf := sessionToken(t, fx, c)
+
+	// The app page offers promote forms per shipped version.
+	_, _, body := get(t, c, fx.ts.URL+"/apps/kass")
+	if !strings.Contains(body, `action="/apps/kass/promote"`) {
+		t.Fatal("no promote form on the app page")
+	}
+	if strings.Contains(body, "Promotions disabled") {
+		t.Fatal("keyed fixture rendered the disabled note")
+	}
+
+	// Promote v2 to stable (select field).
+	status, loc, _ := postForm(t, c, fx.ts.URL+"/apps/kass/promote",
+		url.Values{"csrf": {csrf}, "version": {"v2"}, "channel": {"stable"}})
+	if status != http.StatusSeeOther || loc != "/apps/kass" {
+		t.Fatalf("promote = %d -> %q", status, loc)
+	}
+	if p := fx.channelVersion(t, "kass", "stable"); p.Version != "v2" || len(p.History) == 0 || p.History[0] != "v1" {
+		t.Fatalf("stable pointer = %+v, want v2 with v1 in history", p)
+	}
+	_, _, body = get(t, c, fx.ts.URL+"/apps/kass")
+	if !strings.Contains(body, "Promoted v2 to stable.") ||
+		!strings.Contains(body, "bake window") || !strings.Contains(body, "rollback never bakes") {
+		t.Fatalf("promote flash missing bake note:\n%s", body)
+	}
+
+	// A brand-new channel via the free-text field; beta also bakes.
+	postForm(t, c, fx.ts.URL+"/apps/kass/promote",
+		url.Values{"csrf": {csrf}, "version": {"v1"}, "channel": {"stable"}, "new_channel": {"beta"}})
+	if p := fx.channelVersion(t, "kass", "beta"); p.Version != "v1" {
+		t.Fatalf("beta pointer = %+v, want v1", p)
+	}
+	if _, _, body := get(t, c, fx.ts.URL+"/apps/kass"); !strings.Contains(body, "Promoted v1 to beta.") {
+		t.Fatal("no beta promote flash")
+	}
+
+	// Unshipped version: refused, pointer unmoved.
+	postForm(t, c, fx.ts.URL+"/apps/kass/promote",
+		url.Values{"csrf": {csrf}, "version": {"v9"}, "channel": {"stable"}})
+	if _, _, body := get(t, c, fx.ts.URL+"/apps/kass"); !strings.Contains(body, "not a shipped release") {
+		t.Fatal("no bad-version flash")
+	}
+	if p := fx.channelVersion(t, "kass", "stable"); p.Version != "v2" {
+		t.Fatalf("stable moved to %s on a refused promote", p.Version)
+	}
+
+	// Invalid channel name refused.
+	postForm(t, c, fx.ts.URL+"/apps/kass/promote",
+		url.Values{"csrf": {csrf}, "version": {"v1"}, "new_channel": {"bad//name"}})
+	if _, _, body := get(t, c, fx.ts.URL+"/apps/kass"); !strings.Contains(body, "Invalid channel name.") {
+		t.Fatal("no invalid-channel flash")
+	}
+
+	// CSRF enforced; non-owners see the same 404 as everyone else.
+	if status, _, _ := postForm(t, c, fx.ts.URL+"/apps/kass/promote",
+		url.Values{"csrf": {"wrong"}, "version": {"v1"}, "channel": {"stable"}}); status != http.StatusForbidden {
+		t.Fatalf("bad csrf promote = %d, want 403", status)
+	}
+	fx.setUser("bob@keymail.dev")
+	cb := newBrowser(t)
+	signUp(t, fx, cb, "code-bob-p")
+	if status, _, _ := postForm(t, cb, fx.ts.URL+"/apps/kass/promote",
+		url.Values{"csrf": {sessionToken(t, fx, cb)}, "version": {"v2"}, "channel": {"stable"}}); status != http.StatusNotFound {
+		t.Fatalf("non-owner promote = %d, want 404", status)
+	}
+}
+
+func TestRollbackFlow(t *testing.T) {
+	fx := newConsoleFixture(t)
+	c := signInPaul(t, fx)
+	csrf := sessionToken(t, fx, c)
+
+	// Fixture stable is v1 with no history: no rollback button for it (nor
+	// for the single-promote canary), and a forced POST politely refuses.
+	_, _, body := get(t, c, fx.ts.URL+"/apps/kass")
+	if strings.Contains(body, `name="channel" value="stable"`) || strings.Contains(body, `name="channel" value="canary/x"`) {
+		t.Fatal("rollback button rendered for a channel with no history")
+	}
+	postForm(t, c, fx.ts.URL+"/apps/kass/rollback", url.Values{"csrf": {csrf}, "channel": {"canary/x"}})
+	if _, _, body := get(t, c, fx.ts.URL+"/apps/kass"); !strings.Contains(body, "no previous version") {
+		t.Fatal("no empty-history rollback flash")
+	}
+
+	// Promote v2 over v1, then roll back: pointer returns to v1 and v2
+	// becomes the (re-)rollback target.
+	postForm(t, c, fx.ts.URL+"/apps/kass/promote",
+		url.Values{"csrf": {csrf}, "version": {"v2"}, "channel": {"stable"}})
+	if _, _, body := get(t, c, fx.ts.URL+"/apps/kass"); !strings.Contains(body, `name="channel" value="stable"`) {
+		t.Fatal("no rollback button after stable gained history")
+	}
+	status, loc, _ := postForm(t, c, fx.ts.URL+"/apps/kass/rollback",
+		url.Values{"csrf": {csrf}, "channel": {"stable"}})
+	if status != http.StatusSeeOther || loc != "/apps/kass" {
+		t.Fatalf("rollback = %d -> %q", status, loc)
+	}
+	p := fx.channelVersion(t, "kass", "stable")
+	if p.Version != "v1" || len(p.History) == 0 || p.History[0] != "v2" {
+		t.Fatalf("after rollback stable = %+v, want v1 with v2 first in history", p)
+	}
+	if _, _, body := get(t, c, fx.ts.URL+"/apps/kass"); !strings.Contains(body, "Rolled back stable to v1.") {
+		t.Fatal("no rollback flash")
+	}
+}
+
+func TestPromotionsDisabledWithoutKey(t *testing.T) {
+	fx := newConsoleFixtureKeyed(t, false)
+	c := signInPaul(t, fx)
+	csrf := sessionToken(t, fx, c)
+
+	_, _, body := get(t, c, fx.ts.URL+"/apps/kass")
+	if !strings.Contains(body, "Promotions disabled: no signing key on this host.") {
+		t.Fatal("keyless console is missing the disabled note")
+	}
+	if strings.Contains(body, `action="/apps/kass/promote"`) || strings.Contains(body, `action="/apps/kass/rollback"`) {
+		t.Fatal("keyless console rendered mutation forms")
+	}
+	if status, _, _ := postForm(t, c, fx.ts.URL+"/apps/kass/promote",
+		url.Values{"csrf": {csrf}, "version": {"v2"}, "channel": {"stable"}}); status != http.StatusServiceUnavailable {
+		t.Fatalf("keyless promote = %d, want 503", status)
+	}
+	if status, _, _ := postForm(t, c, fx.ts.URL+"/apps/kass/rollback",
+		url.Values{"csrf": {csrf}, "channel": {"stable"}}); status != http.StatusServiceUnavailable {
+		t.Fatalf("keyless rollback = %d, want 503", status)
+	}
+	if p := fx.channelVersion(t, "kass", "stable"); p.Version != "v1" {
+		t.Fatalf("keyless console moved a pointer to %s", p.Version)
 	}
 }

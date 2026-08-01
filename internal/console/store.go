@@ -113,6 +113,11 @@ func (s *Store) migrate() error {
   pkcs8      TEXT NOT NULL,
   created_at INTEGER NOT NULL
 );`,
+		`CREATE TABLE IF NOT EXISTS apps (
+  app        TEXT PRIMARY KEY,
+  created_by TEXT NOT NULL,
+  created_at INTEGER NOT NULL
+);`,
 	} {
 		if _, err := s.db.Exec(stmt); err != nil {
 			return err
@@ -177,6 +182,35 @@ func (s *Store) Owners() (map[string][]string, error) {
 		out[addr] = append(out[addr], app)
 	}
 	return out, rows.Err()
+}
+
+// ---- apps (claim-once names) ------------------------------------------------
+
+// CreateApp claims an app name, once. created is false when the name was
+// already claimed — the caller treats that exactly like every other "taken".
+func (s *Store) CreateApp(app, createdBy string, now time.Time) (created bool, err error) {
+	res, err := s.db.Exec(`INSERT INTO apps (app, created_by, created_at) VALUES (?, ?, ?)
+ON CONFLICT(app) DO NOTHING`, app, createdBy, now.Unix())
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n > 0, err
+}
+
+// HasApp reports whether an app name is claimed in the apps table.
+func (s *Store) HasApp(app string) (bool, error) {
+	var n int
+	err := s.db.QueryRow(`SELECT COUNT(*) FROM apps WHERE app = ?`, app).Scan(&n)
+	return n > 0, err
+}
+
+// HasOwners reports whether ANY owner exists for app — CLI-granted apps
+// predate the apps table and must stay claim-proof.
+func (s *Store) HasOwners(app string) (bool, error) {
+	var n int
+	err := s.db.QueryRow(`SELECT COUNT(*) FROM owners WHERE app = ?`, app).Scan(&n)
+	return n > 0, err
 }
 
 // ---- users ------------------------------------------------------------------

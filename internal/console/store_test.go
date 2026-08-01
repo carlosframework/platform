@@ -226,3 +226,32 @@ func TestReopenMigrationIdempotent(t *testing.T) {
 		t.Fatalf("after reopen AppsFor = %v %v", apps, err)
 	}
 }
+
+func TestCreateAppClaimOnce(t *testing.T) {
+	s := openTestStore(t)
+	now := time.Now()
+	created, err := s.CreateApp("zephyr", "paul@keymail.dev", now)
+	if err != nil || !created {
+		t.Fatalf("first CreateApp = %v %v, want true nil", created, err)
+	}
+	created, err = s.CreateApp("zephyr", "bob@keymail.dev", now)
+	if err != nil || created {
+		t.Fatalf("second CreateApp = %v %v, want false nil", created, err)
+	}
+	if has, _ := s.HasApp("zephyr"); !has {
+		t.Fatal("HasApp(zephyr) = false after claim")
+	}
+	if has, _ := s.HasApp("ghost"); has {
+		t.Fatal("HasApp(ghost) = true")
+	}
+	// HasOwners sees CLI-style grants independently of the apps table.
+	if has, _ := s.HasOwners("kass"); has {
+		t.Fatal("HasOwners before any grant")
+	}
+	if err := s.Grant("paul@keymail.dev", "kass"); err != nil {
+		t.Fatal(err)
+	}
+	if has, _ := s.HasOwners("kass"); !has {
+		t.Fatal("HasOwners(kass) = false after grant")
+	}
+}

@@ -14,12 +14,14 @@
 // /data/console/console.db), CONSOLE_ORIGIN (required, e.g.
 // https://platform.carlosframework.com), CONSOLE_KEYMAIL (default
 // https://keymail.dev), CARLOS_REGISTRY (default /data/registry.db),
-// CARLOS_DEPLOYMENT_BUCKET or CARLOS_DEPLOYMENT_DIR, CARLOS_RELEASE_PUBKEY.
-// grant/revoke/owners need only CONSOLE_DB.
+// CARLOS_DEPLOYMENT_BUCKET or CARLOS_DEPLOYMENT_DIR, CARLOS_RELEASE_PUBKEY,
+// and optionally CARLOS_RELEASE_KEY (enables promote/rollback from the
+// console; unset = read-only). grant/revoke/owners need only CONSOLE_DB.
 package main
 
 import (
 	"context"
+	"crypto/ed25519"
 	"fmt"
 	"log"
 	"net/http"
@@ -85,6 +87,17 @@ func serve() {
 	if err != nil {
 		log.Fatal(err)
 	}
+	// The signing key is optional: without it the console runs read-only and
+	// the promote/rollback surface is disabled. Never logged, never rendered.
+	var key ed25519.PrivateKey
+	if os.Getenv("CARLOS_RELEASE_KEY") != "" {
+		key, err = release.ParseSigningKey(os.Getenv("CARLOS_RELEASE_KEY"), "CARLOS_RELEASE_KEY")
+		if err != nil {
+			log.Fatal(err)
+		}
+	} else {
+		log.Print("console: CARLOS_RELEASE_KEY unset — promotions disabled, running read-only")
+	}
 	st := openConsoleDB()
 	srv, err := console.NewServer(console.Config{
 		Origin:     origin,
@@ -92,6 +105,7 @@ func serve() {
 		Registry:   envOr("CARLOS_REGISTRY", "/data/registry.db"),
 		Releases:   openStore(),
 		ReleasePub: pub,
+		Key:        key,
 	}, st)
 	if err != nil {
 		log.Fatal(err)

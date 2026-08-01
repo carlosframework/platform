@@ -29,6 +29,17 @@
     font-size: 0.88em; background: var(--accent-soft);
     padding: 0.1em 0.35em; border-radius: 0.25rem;
   }
+  pre {
+    background: var(--accent-soft); border-radius: 0.5rem;
+    padding: 0.9rem 1.1rem; margin: 0 0 1rem; max-width: 40rem;
+    overflow-x: auto; font-size: 0.85rem; line-height: 1.6;
+  }
+  pre code { background: none; padding: 0; }
+  select, input[type=text] {
+    font: inherit; font-size: 0.9rem; color: var(--ink); background: var(--bg);
+    border: 1px solid var(--rule); border-radius: 0.5rem; padding: 0.3rem 0.5rem;
+  }
+  td form { display: flex; gap: 0.4rem; align-items: center; flex-wrap: wrap; margin: 0; }
   header {
     max-width: 56rem; margin: 0 auto; padding: 1.4rem 0;
     display: flex; align-items: baseline; gap: 1rem;
@@ -60,11 +71,7 @@
   }
   th, td { padding: 0.5rem 1rem 0.5rem 0; border-bottom: 1px solid var(--rule); }
   form.signin { display: flex; gap: 0.6rem; flex-wrap: wrap; margin: 0 0 1rem; }
-  input[type=text] {
-    font: inherit; color: var(--ink); background: var(--bg);
-    border: 1px solid var(--rule); border-radius: 0.5rem;
-    padding: 0.55rem 0.8rem; min-width: 16rem;
-  }
+  form.signin input[type=text] { padding: 0.55rem 0.8rem; min-width: 16rem; }
   button, .btn {
     font-family: ui-sans-serif, system-ui, -apple-system, sans-serif;
     font-size: 0.95rem; font-weight: 600; background: var(--accent);

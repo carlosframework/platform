@@ -1,5 +1,7 @@
 {{define "app"}}{{template "top" .}}
 <h1>{{.Detail.App}}</h1>
+{{if .Flash}}<p class="banner">{{.Flash}}</p>{{end}}
+{{if .FlashErr}}<p class="banner error">{{.FlashErr}}</p>{{end}}
 
 <h2>Routes</h2>
 {{if .Detail.Routes}}
@@ -24,7 +26,7 @@
 {{if .Detail.Channels}}
 <div class="tablewrap">
 <table>
-  <tr><th>Channel</th><th>Version</th><th>Promoted</th><th>Bake</th></tr>
+  <tr><th>Channel</th><th>Version</th><th>Promoted</th><th>Bake</th><th></th></tr>
   {{range .Detail.Channels}}
   <tr>
     <td>{{.Name}}</td>
@@ -35,10 +37,54 @@
     <td>{{fmtTime .PromotedAt}}</td>
     <td>{{if .BakedUntil.IsZero}}live{{else}}bakes until ~{{fmtTime .BakedUntil}}{{end}}</td>
     {{end}}
+    <td>{{if and $.CanPromote .HasHistory (not .Err)}}
+      <form method="post" action="/apps/{{$.Detail.App}}/rollback">
+        <input type="hidden" name="csrf" value="{{$.CSRF}}">
+        <input type="hidden" name="channel" value="{{.Name}}">
+        <button type="submit" class="linkish">Roll back</button>
+      </form>
+    {{end}}</td>
   </tr>
   {{end}}
 </table>
 </div>
-<p class="small">Bake times are an approximation from each channel's default hold and the promotion time; the authoritative clock is each box's own first-seen record.</p>
+<p class="small">Bake times are an approximation from each channel's default hold and the promotion time; the authoritative clock is each box's own first-seen record. Rollback never bakes.</p>
 {{else}}<p class="small">No channels yet.</p>{{end}}
+
+<h2>Releases</h2>
+{{if .Versions}}
+<div class="tablewrap">
+<table>
+  <tr><th>Version</th><th>Kind</th><th>Built</th>{{if .CanPromote}}<th>Promote</th>{{end}}</tr>
+  {{range .Versions}}
+  <tr>
+    <td><code>{{.Version}}</code></td>
+    {{if .Err}}
+    <td colspan="2" class="error">{{.Err}}</td>
+    {{else}}
+    <td>{{.Kind}}</td>
+    <td>{{if .BuiltAt}}{{.BuiltAt}}{{else}}—{{end}}</td>
+    {{end}}
+    {{if $.CanPromote}}<td>
+      <form method="post" action="/apps/{{$.Detail.App}}/promote">
+        <input type="hidden" name="csrf" value="{{$.CSRF}}">
+        <input type="hidden" name="version" value="{{.Version}}">
+        <select name="channel">
+          {{range $.Detail.Channels}}<option value="{{.Name}}">{{.Name}}</option>{{end}}
+        </select>
+        <input type="text" name="new_channel" placeholder="or a new channel" size="14">
+        <button type="submit" class="linkish">Promote</button>
+      </form>
+    </td>{{end}}
+  </tr>
+  {{end}}
+</table>
+</div>
+{{else}}
+<p>Nothing shipped yet. Ship your first release from your repo:</p>
+<pre><code>carlos ship -app {{.Detail.App}} -version $(git rev-parse --short HEAD) -target linux-arm64 &lt;binary&gt;
+carlos ship -app {{.Detail.App}} -kind static -version v1 &lt;site-dir&gt;</code></pre>
+<p class="small">Releases appear here once shipped, and get promoted to channels from this page.</p>
+{{end}}
+{{if not .CanPromote}}<p class="small">Promotions disabled: no signing key on this host.</p>{{end}}
 {{template "bottom" .}}{{end}}

@@ -1,5 +1,7 @@
 {{define "apps"}}{{template "top" .}}
 {{if .Welcome}}<p class="banner">Account created — welcome! You signed up as <strong>{{.Address}}</strong>.</p>{{end}}
+{{if .Flash}}<p class="banner">{{.Flash}}</p>{{end}}
+{{if .FlashErr}}<p class="banner error">{{.FlashErr}}</p>{{end}}
 {{if .Apps}}
 <h1>Your apps</h1>
 <div class="tablewrap">
@@ -19,7 +21,13 @@
 </div>
 {{else}}
 <h1>Welcome to the CARLOS platform</h1>
-<p>Your account <strong>{{.Address}}</strong> is ready. No apps live here yet — creating apps from the console is coming soon.</p>
-<p class="small">When an app is granted to this address, it appears right here with its live routes and release channels.</p>
+<p>Your account <strong>{{.Address}}</strong> is ready. No apps live here yet — claim a name below and it's yours.</p>
 {{end}}
+<h2>Create an app</h2>
+<form class="signin" method="post" action="/apps/new">
+  <input type="hidden" name="csrf" value="{{.CSRF}}">
+  <input type="text" name="name" placeholder="my-app">
+  <button type="submit">Create app</button>
+</form>
+<p class="small">Names are lowercase letters, digits, and dashes, starting with a letter — claimed once, yours forever.</p>
 {{template "bottom" .}}{{end}}
