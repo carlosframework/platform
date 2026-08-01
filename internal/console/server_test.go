@@ -712,6 +712,35 @@ func TestRetireCanary(t *testing.T) {
 	}
 }
 
+// TestRetireCanaryFailsClosedOnRegistryError pins the fail-closed contract: a
+// registry that can't be read must never be read as "no hosts follow this
+// channel" — that would let a transient hiccup delete a channel pointer live
+// hosts still follow. Deliberately does NOT touch /apps/kass before the
+// retire call (any earlier request would populate the console's process-wide
+// registry handle cache and hide the failure) — the retire POST is the very
+// first console-side access to this fixture's registry file, and by then the
+// file on disk has been turned into a directory so the open fails outright.
+func TestRetireCanaryFailsClosedOnRegistryError(t *testing.T) {
+	fx := newConsoleFixture(t)
+	c := signInPaul(t, fx)
+	csrf := sessionToken(t, fx, c)
+
+	if err := os.Remove(fx.regPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(fx.regPath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	status, _, body := postForm(t, c, fx.ts.URL+"/apps/kass/canary/retire", url.Values{"csrf": {csrf}, "name": {"x"}})
+	if status != http.StatusInternalServerError {
+		t.Fatalf("retire with an unreadable registry = %d, want 500 (fail closed)", status)
+	}
+	if !strings.Contains(body, "Could not verify no hosts follow this channel") {
+		t.Fatalf("retire-with-broken-registry body = %q, want the fail-closed refusal", body)
+	}
+}
+
 func TestRetireWithoutDeletePrimitive(t *testing.T) {
 	// A release store without Delete (today's release.Store exactly): the UI
 	// stays, retirement degrades to a polite refusal, nothing changes.
