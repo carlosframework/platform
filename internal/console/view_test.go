@@ -3,13 +3,36 @@ package console
 import (
 	"context"
 	"crypto/ed25519"
+	"fmt"
+	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 )
+
+// deletableStore adds the retirement primitive the console needs (Delete) on
+// top of a DirStore — the shape release.Store is expected to grow. Console
+// tests exercise canary retirement through it today.
+type deletableStore struct {
+	release.Store
+	root string
+}
+
+func (d *deletableStore) Delete(_ context.Context, key string) error {
+	if key == "" || strings.HasPrefix(key, "/") {
+		return fmt.Errorf("deletablestore: invalid key %q", key)
+	}
+	for _, seg := range strings.Split(key, "/") {
+		if seg == "" || seg == "." || seg == ".." {
+			return fmt.Errorf("deletablestore: invalid key %q", key)
+		}
+	}
+	return os.Remove(filepath.Join(d.root, filepath.FromSlash(key)))
+}
 
 // buildFixtures makes a little platform: a registry with routes for apps
 // kass (ready instance on stable) and otherapp, and a deployment bucket with
@@ -35,7 +58,8 @@ func buildFixtures(t *testing.T) (regPath string, store release.Store, priv ed25
 		}
 	}
 
-	store = release.NewDirStore(filepath.Join(dir, "bucket"))
+	bucketDir := filepath.Join(dir, "bucket")
+	store = &deletableStore{Store: release.NewDirStore(bucketDir), root: bucketDir}
 	seed, pubB64, err := release.GenerateKey()
 	if err != nil {
 		t.Fatal(err)
@@ -126,6 +150,37 @@ func TestAssemble(t *testing.T) {
 	}
 	if canary.PromotedAt.IsZero() || time.Since(canary.PromotedAt) > time.Hour {
 		t.Fatalf("PromotedAt = %v", canary.PromotedAt)
+	}
+}
+
+func TestAssembleCanaries(t *testing.T) {
+	regPath, store, _, pub := buildFixtures(t)
+	// Attach a route that follows the fixture's canary channel.
+	reg, err := registry.Open(regPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.Upsert(registry.Route{Host: "x.kass.carlosapp.dev", Kind: "instance",
+		Status: "ready", App: "kass", Channel: "canary/x", Canary: true}); err != nil {
+		t.Fatal(err)
+	}
+	views, err := Assemble(regPath, store, pub, []string{"kass"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	canaries := views[0].Canaries
+	if len(canaries) != 1 {
+		t.Fatalf("canaries = %+v, want exactly canary/x", canaries)
+	}
+	c := canaries[0]
+	if c.Name != "x" || c.Channel != "canary/x" || c.Version != "v2" || c.Err != "" {
+		t.Fatalf("canary = %+v", c)
+	}
+	if len(c.Hosts) != 1 || c.Hosts[0] != "x.kass.carlosapp.dev" {
+		t.Fatalf("canary hosts = %v, want the subscribed route", c.Hosts)
+	}
+	if c.PromotedAt.IsZero() {
+		t.Fatal("canary has no PromotedAt")
 	}
 }
 

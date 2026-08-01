@@ -10,11 +10,14 @@ import (
 	"crypto/ed25519"
 	"crypto/subtle"
 	"embed"
+	"errors"
 	"fmt"
 	"html/template"
 	"log"
 	"net/http"
 	"net/url"
+	"os"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -47,15 +50,22 @@ type Config struct {
 	// nil is a legal deployment: the console runs read-only, the promotion
 	// UI renders disabled, and the mutation handlers refuse with 503.
 	Key ed25519.PrivateKey
+	// AppClient fetches app-internal instance reports (INSTANCES.md); nil
+	// uses a default client with the contract's short timeout.
+	AppClient *http.Client
+	// AppScheme is the scheme apps' public hosts are reached on — "https"
+	// (the default) everywhere but tests.
+	AppScheme string
 }
 
 // Server is the console's http.Handler.
 type Server struct {
-	cfg    Config
-	store  *Store
-	km     *Keymail
-	mux    *http.ServeMux
-	secure bool // Secure cookies iff the origin is https
+	cfg       Config
+	store     *Store
+	km        *Keymail
+	mux       *http.ServeMux
+	instances *instanceFetcher
+	secure    bool // Secure cookies iff the origin is https
 }
 
 // NewServer wires a server over an opened Store, loading (or minting) the
@@ -69,11 +79,12 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	}
 	km.SetSigningKey(key)
 	s := &Server{
-		cfg:    cfg,
-		store:  st,
-		km:     km,
-		mux:    http.NewServeMux(),
-		secure: strings.HasPrefix(cfg.Origin, "https://"),
+		cfg:       cfg,
+		store:     st,
+		km:        km,
+		mux:       http.NewServeMux(),
+		instances: newInstanceFetcher(cfg.AppClient, cfg.AppScheme),
+		secure:    strings.HasPrefix(cfg.Origin, "https://"),
 	}
 	s.mux.HandleFunc("GET /{$}", s.handleHome)
 	s.mux.HandleFunc("POST /auth/continue", s.handleContinue)
@@ -86,6 +97,8 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	s.mux.HandleFunc("GET /apps/{app}", s.handleApp)
 	s.mux.HandleFunc("POST /apps/{app}/promote", s.handlePromote)
 	s.mux.HandleFunc("POST /apps/{app}/rollback", s.handleRollback)
+	s.mux.HandleFunc("POST /apps/{app}/canary", s.handleNewCanary)
+	s.mux.HandleFunc("POST /apps/{app}/canary/retire", s.handleRetireCanary)
 	s.mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprintln(w, "ok")
 	})
@@ -112,10 +125,12 @@ type page struct {
 	Flash    string // one-shot success notice (cookie-carried across a redirect)
 	FlashErr string // one-shot error notice
 
-	Apps       []appRow      // /apps
-	Detail     *AppView      // /apps/{app}
-	Versions   []VersionView // /apps/{app}: shipped releases, newest first
-	CanPromote bool          // a signing key is configured on this host
+	Apps       []appRow        // /apps
+	Detail     *AppView        // /apps/{app}
+	Versions   []VersionView   // /apps/{app}: shipped releases, newest first
+	Instances  *InstanceReport // /apps/{app}: the app's self-report, nil when unpolled
+	Events     []Event         // /apps/{app}: recent console actions, newest first
+	CanPromote bool            // a signing key is configured on this host
 }
 
 // appRow is one line of the "your apps" table.
@@ -463,7 +478,24 @@ func (s *Server) handleApp(w http.ResponseWriter, r *http.Request) {
 		p.FlashErr = "Could not list this app's releases."
 	}
 	p.Versions = versions
+	p.Instances = s.instances.Report(r.Context(), views[0].Routes)
+	if events, err := s.store.Events(app, eventsCap); err != nil {
+		log.Printf("console: events %s: %v", app, err)
+	} else {
+		p.Events = events
+	}
 	s.render(w, http.StatusOK, "app", p)
+}
+
+// eventsCap bounds the app page's recent-activity list.
+const eventsCap = 10
+
+// audit best-effort-records an owner action: a failed audit line is logged,
+// never surfaced, and never fails the action it records.
+func (s *Server) audit(app, addr, action, detail string) {
+	if err := s.store.RecordEvent(app, addr, action, detail, time.Now()); err != nil {
+		log.Printf("console: audit %s %s: %v", action, app, err)
+	}
 }
 
 // handleNewApp claims an app name — once, ever. A name is refused when the
@@ -525,13 +557,14 @@ func (s *Server) handleNewApp(w http.ResponseWriter, r *http.Request) {
 		fail("Created the app, but granting you ownership failed — ask an operator.")
 		return
 	}
+	s.audit(name, addr, "create", "created app "+name)
 	s.setFlash(w, "ok", "Created app "+name+" — it's yours.")
 	http.Redirect(w, r, "/apps/"+url.PathEscape(name), http.StatusSeeOther)
 }
 
 // handlePromote points a channel at a shipped version, from the app page.
 func (s *Server) handlePromote(w http.ResponseWriter, r *http.Request) {
-	_, raw, app, ok := s.ownedApp(w, r)
+	addr, raw, app, ok := s.ownedApp(w, r)
 	if !ok {
 		return
 	}
@@ -572,6 +605,7 @@ func (s *Server) handlePromote(w http.ResponseWriter, r *http.Request) {
 		back("err", "Promote failed: "+err.Error())
 		return
 	}
+	s.audit(app, addr, "promote", "promoted "+version+" to "+channel)
 	msg := "Promoted " + version + " to " + channel + "."
 	if release.HoldFor(release.DefaultHolds, channel) > 0 {
 		msg += " Adopts after the bake window on each host — rollback never bakes."
@@ -581,7 +615,7 @@ func (s *Server) handlePromote(w http.ResponseWriter, r *http.Request) {
 
 // handleRollback swaps a channel back to its previous version.
 func (s *Server) handleRollback(w http.ResponseWriter, r *http.Request) {
-	_, raw, app, ok := s.ownedApp(w, r)
+	addr, raw, app, ok := s.ownedApp(w, r)
 	if !ok {
 		return
 	}
@@ -620,7 +654,158 @@ func (s *Server) handleRollback(w http.ResponseWriter, r *http.Request) {
 		back("err", "Rollback failed: "+err.Error())
 		return
 	}
+	s.audit(app, addr, "rollback", "rolled back "+channel+" to "+target)
 	back("ok", "Rolled back "+channel+" to "+target+".")
+}
+
+// ---- canaries ---------------------------------------------------------------
+
+// canaryNameRe pins canary names to the same boring slugs as app names — the
+// name becomes a channel path segment and an on-box state file name.
+var canaryNameRe = regexp.MustCompile(`^[a-z][a-z0-9-]{0,31}$`)
+
+// channelDeleter is the retirement primitive the console needs from the
+// release store: remove one channel-pointer key. release.Store does not
+// carry it yet (see the slice-3 report) — stores that grow it get canary
+// retirement enabled, everything else degrades to a polite refusal.
+type channelDeleter interface {
+	Delete(ctx context.Context, key string) error
+}
+
+// channelHosts lists the registry hosts whose routes follow app's channel.
+// Read-only, best-effort: a registry hiccup reads as "no hosts".
+func (s *Server) channelHosts(app, channel string) []string {
+	reg, err := openRegistry(s.cfg.Registry)
+	if err != nil {
+		return nil
+	}
+	routes, err := reg.List()
+	if err != nil {
+		return nil
+	}
+	var out []string
+	for _, rt := range routes {
+		if rt.App == app && rt.Channel == channel {
+			out = append(out, rt.Host)
+		}
+	}
+	return out
+}
+
+// handleNewCanary creates a canary: a brand-new canary/<name> channel
+// pointed at a chosen shipped version. Canary channels bypass bake by
+// design, so the canary serves the moment a host follows its channel.
+func (s *Server) handleNewCanary(w http.ResponseWriter, r *http.Request) {
+	addr, raw, app, ok := s.ownedApp(w, r)
+	if !ok {
+		return
+	}
+	if subtle.ConstantTimeCompare([]byte(r.FormValue("csrf")), []byte(raw)) != 1 {
+		s.renderMessage(w, r, http.StatusForbidden, "Refused", "Cross-site request blocked.")
+		return
+	}
+	if s.cfg.Key == nil {
+		s.renderMessage(w, r, http.StatusServiceUnavailable, "Promotions disabled",
+			"No signing key on this host — the console is running read-only.")
+		return
+	}
+	back := func(kind, msg string) {
+		s.setFlash(w, kind, msg)
+		http.Redirect(w, r, "/apps/"+url.PathEscape(app), http.StatusSeeOther)
+	}
+	name := strings.ToLower(strings.TrimSpace(r.FormValue("name")))
+	if !canaryNameRe.MatchString(name) {
+		back("err", "Invalid canary name — lowercase letters, digits, and dashes, starting with a letter.")
+		return
+	}
+	channel := "canary/" + name
+	version := strings.TrimSpace(r.FormValue("version"))
+	if !release.ValidVersion(version) {
+		back("err", "Invalid version.")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+	if _, err := release.GetManifest(ctx, s.cfg.Releases, app, version); err != nil {
+		back("err", "Version "+version+" is not a shipped release of "+app+".")
+		return
+	}
+	// New means new: an existing canary is promoted to (releases table) or
+	// retired, never quietly re-created.
+	if _, _, err := s.cfg.Releases.Get(ctx, release.ChannelKey(app, channel)); err == nil {
+		back("err", "Canary "+name+" already exists — promote to it from the releases table, or retire it first.")
+		return
+	} else if !errors.Is(err, os.ErrNotExist) {
+		back("err", "Could not check the release store. Please try again.")
+		return
+	}
+	if err := release.Promote(ctx, s.cfg.Releases, s.cfg.Key, app, channel, version); err != nil {
+		log.Printf("console: canary %s %s -> %s: %v", app, version, channel, err)
+		back("err", "Creating the canary failed: "+err.Error())
+		return
+	}
+	s.audit(app, addr, "canary-create", "created canary "+name+" at "+version)
+	if hosts := s.channelHosts(app, channel); len(hosts) > 0 {
+		back("ok", "Created canary "+name+" — live at https://"+hosts[0]+" serving "+version+" (canaries never bake).")
+		return
+	}
+	back("ok", "Created canary "+name+" — "+channel+" serves "+version+" the moment a host follows it, no bake. Attach one: carlos add -app "+app+" -channel "+channel+" <host>.")
+}
+
+// handleRetireCanary removes a canary's channel pointer. Shipped releases
+// are untouched — retirement un-points, it never deletes bits.
+func (s *Server) handleRetireCanary(w http.ResponseWriter, r *http.Request) {
+	addr, raw, app, ok := s.ownedApp(w, r)
+	if !ok {
+		return
+	}
+	if subtle.ConstantTimeCompare([]byte(r.FormValue("csrf")), []byte(raw)) != 1 {
+		s.renderMessage(w, r, http.StatusForbidden, "Refused", "Cross-site request blocked.")
+		return
+	}
+	if s.cfg.Key == nil {
+		s.renderMessage(w, r, http.StatusServiceUnavailable, "Promotions disabled",
+			"No signing key on this host — the console is running read-only.")
+		return
+	}
+	back := func(kind, msg string) {
+		s.setFlash(w, kind, msg)
+		http.Redirect(w, r, "/apps/"+url.PathEscape(app), http.StatusSeeOther)
+	}
+	name := strings.ToLower(strings.TrimSpace(r.FormValue("name")))
+	if !canaryNameRe.MatchString(name) {
+		back("err", "Invalid canary name.")
+		return
+	}
+	channel := "canary/" + name
+	// A canary with followers is load-bearing: retiring its pointer would
+	// strand every host on it.
+	if hosts := s.channelHosts(app, channel); len(hosts) > 0 {
+		back("err", "Canary "+name+" still has a host ("+hosts[0]+") following it — remove or repoint that route first.")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+	key := release.ChannelKey(app, channel)
+	if _, _, err := s.cfg.Releases.Get(ctx, key); errors.Is(err, os.ErrNotExist) {
+		back("err", "No canary named "+name+" here.")
+		return
+	} else if err != nil {
+		back("err", "Could not read the release store. Please try again.")
+		return
+	}
+	del, canDelete := s.cfg.Releases.(channelDeleter)
+	if !canDelete {
+		back("err", "This deployment's release store can't retire channels yet — ask an operator to remove "+key+".")
+		return
+	}
+	if err := del.Delete(ctx, key); err != nil {
+		log.Printf("console: retire %s %s: %v", app, channel, err)
+		back("err", "Retiring the canary failed: "+err.Error())
+		return
+	}
+	s.audit(app, addr, "canary-retire", "retired canary "+name)
+	back("ok", "Retired canary "+name+" — its channel pointer is gone; shipped releases are untouched.")
 }
 
 // summarize folds one AppView into its "your apps" table row.
