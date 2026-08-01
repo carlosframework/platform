@@ -44,17 +44,19 @@ never silently dropped. App names are opt-in only, via `carlos add
 -status-named`, and everything else folds into one honest `apps_unlisted`
 count, so the aggregate never lies by omission.
 
-**Config surface**, all read by `carlos agent`'s status loop; an unset
-`CARLOS_STATUS_BUCKET` disables the loop entirely — inert until configured,
-the same convention litestream replication uses:
+**Config surface** — every env var this feature reads, gathered here since
+no single reader owns the whole contract:
 
 - `CARLOS_STATUS_BUCKET` / `CARLOS_STATUS_PREFIX` / `CARLOS_STATUS_REGION`
-  — the bucket each box writes its snapshot to and, when it wins the lease,
-  publishes the merged feed to; prefix and region also feed the cross-box
-  status-lease election.
-- `STATUS_BOX_REGION` — an operator-set, coarse region word (e.g. `"EU ·
-  Ireland"`) carried onto this box's snapshot verbatim; unset omits the
-  field. Free text the operator chooses, never derived from cloud metadata.
+  — read by `carlos agent`'s status loop: the bucket each box writes its
+  snapshot to and, when it wins the lease, publishes the merged feed to;
+  prefix and region also feed the cross-box status-lease election. An
+  unset `CARLOS_STATUS_BUCKET` disables the whole loop — inert until
+  configured, the same convention litestream replication uses.
+- `STATUS_BOX_REGION` — also read by `carlos agent`'s status loop: an
+  operator-set, coarse region word (e.g. `"EU · Ireland"`) carried onto
+  this box's snapshot verbatim; unset omits the field. Free text the
+  operator chooses, never derived from cloud metadata.
 - `STATUS_HOST` / `STATUS_PUBLIC` — not read by the agent process itself;
   consumed by ops/tofu to decide whether the edge fronts the bucket's
   `status/` prefix with a public hostname. `STATUS_PUBLIC=1` publishes the
