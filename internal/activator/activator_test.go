@@ -160,7 +160,7 @@ func (b *fakeBackend) events() []string {
 	return append([]string(nil), b.order...)
 }
 
-func (b *fakeBackend) Acquire(context.Context, string) (Lease, error) {
+func (b *fakeBackend) Acquire(context.Context, registry.Route) (Lease, error) {
 	b.mu.Lock()
 	b.acquires++
 	err := b.acquireErr
@@ -173,7 +173,7 @@ func (b *fakeBackend) Acquire(context.Context, string) (Lease, error) {
 	return &fakeLease{rep: rep, b: b}, nil
 }
 
-func (b *fakeBackend) Restore(context.Context, string, string) error {
+func (b *fakeBackend) Restore(context.Context, registry.Route) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.restores++
@@ -209,7 +209,7 @@ func (b *fakeBackend) NextDue(context.Context, registry.Route) (int64, error) {
 	return b.dueVal, nil
 }
 
-func (b *fakeBackend) HasSidecar(string) bool {
+func (b *fakeBackend) HasSidecar(registry.Route) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.sidecarStaged
@@ -1829,13 +1829,13 @@ func TestExecBackendNextDue(t *testing.T) {
 // convention — no registry column to drift from what's actually staged.
 func TestExecBackendHasSidecar(t *testing.T) {
 	b := testExecBackend(t)
-	if b.HasSidecar("plain.example.com") {
+	if b.HasSidecar(testRoute("plain.example.com")) {
 		t.Fatal("HasSidecar true with no env file staged")
 	}
 	if err := os.WriteFile(filepath.Join(b.DataDir, "bots.example.com-sidecar.env"), []byte("CARLOS_BASE=x\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if !b.HasSidecar("bots.example.com") {
+	if !b.HasSidecar(testRoute("bots.example.com")) {
 		t.Fatal("HasSidecar false with the sidecar env file staged")
 	}
 }
