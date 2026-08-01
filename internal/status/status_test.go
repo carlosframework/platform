@@ -413,7 +413,13 @@ func TestPublishWritesPageAssets(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Get status/index.html: %v", err)
 	}
-	for _, banned := range []string{"http://", "https://", "<script src"} {
+	// The last three entries catch protocol-relative references
+	// (src="//cdn...", href="//cdn...", url(//cdn...)) — another way to
+	// reach off-origin without ever spelling "http". A bare "//" substring
+	// isn't checked: this file's inline script is full of legitimate "//
+	// comment" lines, so the assertion targets the actual reference
+	// positions (an attribute/url() opening onto "//") instead.
+	for _, banned := range []string{"http://", "https://", "<script src", `src="//`, `href="//`, `url(//`} {
 		if strings.Contains(string(html), banned) {
 			t.Errorf("page must be same-origin only; found %q in index.html", banned)
 		}
