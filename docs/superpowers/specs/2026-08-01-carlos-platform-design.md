@@ -174,9 +174,12 @@ convention.
 
 ### Storage: ownership
 
-- **`exclusive`** — one database under the single-writer lease, where the
-  lock and the manifest are one object (torn-state protection inherited
-  from CARLOS). Replication never touches this invariant: read replicas
+- **`exclusive`** — one database under the single-writer lease: a lease
+  object beside the replica data, taken and renewed by conditional
+  writes (ETag compare-and-swap), so a takeover can never read a torn
+  state — leadership is lost loudly, never split. (Implementation
+  reality per Eleven: the lease is `lock.json` + CAS, not literally
+  lock-and-manifest-in-one-object.) Replication never touches this invariant: read replicas
   are read-only, and there is no multi-writer mode for mutable stores.
 - **`mergeable`** — for append-only-style apps (Eleven's shape).
   "Multi-writer" is structured as **many single-writer streams plus a
