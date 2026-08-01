@@ -189,6 +189,200 @@ func TestWriteBoxRetriesOnceOnCASConflict(t *testing.T) {
 	}
 }
 
+// ---- Task 3: fleet merge + publisher --------------------------------------
+
+// teststore is a fresh DirStore over a scratch directory — every fleet test
+// gets an isolated bucket so writes in one test can never leak state into
+// another.
+func teststore(t *testing.T) release.Store {
+	t.Helper()
+	return release.NewDirStore(t.TempDir())
+}
+
+// boxFixture builds a minimal Box for tests that only care about label,
+// capacity band, and generation time — the three things BuildFleet's
+// worst-of/staleness logic actually looks at.
+func boxFixture(label, capacity string, generatedAt time.Time) status.Box {
+	c := capacity
+	return status.Box{
+		GeneratedAt: generatedAt,
+		Label:       label,
+		Routes:      status.RouteCounts{},
+		Capacity:    &c,
+	}
+}
+
+func TestFleetAppsOptIn(t *testing.T) {
+	routes := []registry.Route{
+		{Host: "kass.training", Kind: "instance", App: "kass", Status: "ready",
+			Channel: "stable", Version: "aedcae3", StatusNamed: true},
+		{Host: "hidden.app", Kind: "instance", App: "hidden", Status: "ready"},
+		{Host: "svc.pdf.internal", Kind: "service", App: "svc/pdf", Status: "ready"},
+	}
+	s := teststore(t) // DirStore over t.TempDir(); write one Box via WriteBox first
+	if err := status.WriteBox(context.Background(), s, boxFixture("solo", "plenty", time.Now())); err != nil {
+		t.Fatal(err)
+	}
+	f, err := status.BuildFleet(context.Background(), s, routes, time.Now(), 5*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(f.Apps) != 1 || f.Apps[0].Name != "kass" || f.Apps[0].Version != "aedcae3" {
+		t.Errorf("apps = %+v, want exactly the opted-in kass", f.Apps)
+	}
+	if f.AppsUnlisted != 1 { // hidden; svc/* routes are services, not apps
+		t.Errorf("apps_unlisted = %d, want 1", f.AppsUnlisted)
+	}
+	if len(f.Services) != 1 || f.Services[0].Name != "svc/pdf" || !f.Services[0].Up {
+		t.Errorf("services = %+v", f.Services)
+	}
+	j, _ := json.Marshal(f)
+	if strings.Contains(string(j), "hidden") {
+		t.Errorf("un-opted app leaked: %s", j)
+	}
+}
+
+func TestFleetWorstOfAndStale(t *testing.T) {
+	s := teststore(t)
+	now := time.Now()
+	old, fresh := boxFixture("old", "at-capacity", now.Add(-16*time.Minute)),
+		boxFixture("fresh", "plenty", now) // helper: Box with that capacity word
+	for _, b := range []status.Box{old, fresh} {
+		if err := status.WriteBox(context.Background(), s, b); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f, _ := status.BuildFleet(context.Background(), s, nil, now, 5*time.Minute)
+	if f.Capacity.Level == nil || *f.Capacity.Level != "at-capacity" {
+		t.Errorf("capacity must be the worst box's band, got %v", f.Capacity.Level)
+	}
+	var st, fr *status.FleetBox
+	for i := range f.Boxes {
+		if f.Boxes[i].Label == "old" {
+			st = &f.Boxes[i]
+		} else {
+			fr = &f.Boxes[i]
+		}
+	}
+	if !st.Stale || fr.Stale {
+		t.Error("boxes older than 3 periods must mark stale — loudly, never dropped")
+	}
+}
+
+// TestFleetInstanceSumsNullPropagate proves the "unknowns are null, never 0"
+// rule holds through aggregation too: one box with an unreadable socket
+// table (Awake/Asleep null) must null the FLEET-WIDE awake/asleep sum, not
+// silently drop that box's contribution and report a partial — and
+// misleadingly confident — total.
+func TestFleetInstanceSumsNullPropagate(t *testing.T) {
+	s := teststore(t)
+	now := time.Now()
+	known := status.CollectBox(
+		[]registry.Route{{Host: "a", Kind: "instance", Hibernate: true, Socket: "/a.sock"}},
+		status.Probes{MachineID: "known", Listening: func(string) *bool { v := true; return &v }},
+		now,
+	)
+	unknown := status.CollectBox(
+		[]registry.Route{{Host: "b", Kind: "instance", Hibernate: true, Socket: "/b.sock"}},
+		status.Probes{MachineID: "unknown"}, // nil Listening -> Awake/Asleep null
+		now,
+	)
+	for _, b := range []status.Box{known, unknown} {
+		if err := status.WriteBox(context.Background(), s, b); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f, err := status.BuildFleet(context.Background(), s, nil, now, 5*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f.Instances["awake"] != nil {
+		t.Errorf("fleet awake = %v, want nil (one box's socket table was unreadable)", *f.Instances["awake"])
+	}
+	if f.Instances["static"] == nil || *f.Instances["static"] != 0 {
+		t.Errorf("fleet static = %v, want 0 (a known, non-null component)", f.Instances["static"])
+	}
+	if f.Instances["hibernating"] == nil || *f.Instances["hibernating"] != 2 {
+		t.Errorf("fleet hibernating = %v, want 2", f.Instances["hibernating"])
+	}
+}
+
+// TestFleetEmptyIsValid locks down the zero-snapshot state: BuildFleet must
+// not error when status/boxes/ is empty, and must report zero counts (not
+// null — there's nothing unknown about an empty fleet) with a null capacity
+// band (there's no box to have voted on one). This is the console's
+// "no snapshots yet" rendering.
+func TestFleetEmptyIsValid(t *testing.T) {
+	s := teststore(t)
+	f, err := status.BuildFleet(context.Background(), s, nil, time.Now(), 5*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(f.Boxes) != 0 {
+		t.Errorf("boxes = %+v, want none", f.Boxes)
+	}
+	if f.Capacity.Level != nil {
+		t.Errorf("capacity.level = %v, want nil with no boxes to vote", *f.Capacity.Level)
+	}
+	if f.Instances["total"] == nil || *f.Instances["total"] != 0 {
+		t.Errorf("instances.total = %v, want 0", f.Instances["total"])
+	}
+	if len(f.Apps) != 0 || f.AppsUnlisted != 0 || len(f.Services) != 0 {
+		t.Errorf("apps/services must be empty with no routes, got apps=%+v unlisted=%d services=%+v", f.Apps, f.AppsUnlisted, f.Services)
+	}
+}
+
+// TestFleetSkipsCorruptSnapshot proves a corrupt status/boxes/*.json is a
+// logged skip, never a fatal error — one box's bad write must not take the
+// whole fleet page down.
+func TestFleetSkipsCorruptSnapshot(t *testing.T) {
+	s := teststore(t)
+	now := time.Now()
+	if err := status.WriteBox(context.Background(), s, boxFixture("good", "plenty", now)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Put(context.Background(), "status/boxes/broken.json", []byte("{not json"), ""); err != nil {
+		t.Fatal(err)
+	}
+	f, err := status.BuildFleet(context.Background(), s, nil, now, 5*time.Minute)
+	if err != nil {
+		t.Fatalf("BuildFleet must not fail on a corrupt snapshot: %v", err)
+	}
+	if len(f.Boxes) != 1 || f.Boxes[0].Label != "good" {
+		t.Errorf("boxes = %+v, want only the good one (corrupt skipped)", f.Boxes)
+	}
+}
+
+// TestPublishFleetWritesAndOverwrites mirrors WriteBox's own overwrite test:
+// PublishFleet lands status/fleet.json on every publish pass (every 5
+// minutes, per the plan), so a second call must overwrite cleanly rather
+// than failing with ErrCASConflict against release.Store's create-only Put.
+func TestPublishFleetWritesAndOverwrites(t *testing.T) {
+	s := teststore(t)
+	ctx := context.Background()
+
+	first := &status.Fleet{GeneratedAt: time.Unix(1000, 0)}
+	if err := status.PublishFleet(ctx, s, first); err != nil {
+		t.Fatalf("first PublishFleet: %v", err)
+	}
+	second := &status.Fleet{GeneratedAt: time.Unix(2000, 0)}
+	if err := status.PublishFleet(ctx, s, second); err != nil {
+		t.Fatalf("second PublishFleet (must overwrite, not conflict): %v", err)
+	}
+
+	got, _, err := s.Get(ctx, "status/fleet.json")
+	if err != nil {
+		t.Fatalf("Get status/fleet.json: %v", err)
+	}
+	var round status.Fleet
+	if err := json.Unmarshal(got, &round); err != nil {
+		t.Fatalf("unmarshal published fleet: %v", err)
+	}
+	if !round.GeneratedAt.Equal(second.GeneratedAt) {
+		t.Errorf("stored fleet has GeneratedAt %v, want second publish's %v", round.GeneratedAt, second.GeneratedAt)
+	}
+}
+
 // TestWriteBoxReturnsErrorOnDoubleCASConflict proves WriteBox does NOT retry
 // a second time: if the retried Put also loses the race, that error must
 // reach the caller rather than being swallowed or retried forever.
