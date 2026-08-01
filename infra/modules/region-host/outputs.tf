@@ -1,0 +1,29 @@
+output "eip_public_ip" {
+  description = "Public IP of the host's Elastic IP — the address DNS records point at."
+  value       = aws_eip.host.public_ip
+}
+
+output "instance_id" {
+  description = "EC2 instance id of the host."
+  value       = aws_instance.host.id
+}
+
+output "security_group_id" {
+  description = "Security group id of the host — useful for sibling services that admit traffic from the fleet only."
+  value       = aws_security_group.host.id
+}
+
+output "role_arn" {
+  description = "ARN of the host IAM role."
+  value       = aws_iam_role.host.arn
+}
+
+output "role_name" {
+  description = "Name of the host IAM role."
+  value       = aws_iam_role.host.name
+}
+
+output "ami_id" {
+  description = "Resolved AMI id (most recent matching image) — reusable by sibling boxes in the same root."
+  value       = data.aws_ami.debian_arm64.id
+}

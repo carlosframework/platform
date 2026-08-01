@@ -3,6 +3,10 @@
 # DNS; the platform owns apps, releases, instances, and dynamic DNS.
 # Nothing account-shaped (tenant hostnames, routes) may ever enter this
 # state — `tofu apply` must always be safe.
+#
+# The reusable shapes live in ../modules (self-hosters consume them by
+# git source URL; see infra/modules/README.md). This root is the thin
+# flagship-specific instantiation: names, sizes, DNS, mail.
 
 terraform {
   required_version = ">= 1.10"
@@ -34,56 +38,53 @@ locals {
   account = "271376211898"
 }
 
-# The deployment bucket: apps, releases, channels, instance records, host
-# config. Routing metadata only — nothing customer-shaped rests here.
-resource "aws_s3_bucket" "deployment" {
-  bucket = "carlos-flagship-${local.account}"
-  lifecycle { prevent_destroy = true }
+# The deployment bucket + the IE regional data bucket (the residency
+# promise). Versioning, SSE, public-access block, prevent_destroy — all
+# inside the module.
+module "buckets" {
+  source                 = "../modules/deployment-buckets"
+  deployment_bucket_name = "carlos-flagship-${local.account}"
+  data_bucket_name       = "carlos-data-ie-${local.account}"
 }
 
-# The IE regional data bucket: parked databases, WAL streams, leases,
-# blobs. This bucket is the residency promise.
-resource "aws_s3_bucket" "data_ie" {
-  bucket = "carlos-data-ie-${local.account}"
-  lifecycle { prevent_destroy = true }
+# State surgery from the pre-module layout (refactor 2026-08-01) — pure
+# bookkeeping, no real resource is touched.
+moved {
+  from = aws_s3_bucket.deployment
+  to   = module.buckets.aws_s3_bucket.deployment
 }
 
-resource "aws_s3_bucket_versioning" "deployment" {
-  bucket = aws_s3_bucket.deployment.id
-  versioning_configuration { status = "Enabled" }
+moved {
+  from = aws_s3_bucket.data_ie
+  to   = module.buckets.aws_s3_bucket.data
 }
 
-resource "aws_s3_bucket_versioning" "data_ie" {
-  bucket = aws_s3_bucket.data_ie.id
-  versioning_configuration { status = "Enabled" }
+moved {
+  from = aws_s3_bucket_versioning.deployment
+  to   = module.buckets.aws_s3_bucket_versioning.deployment
 }
 
-resource "aws_s3_bucket_public_access_block" "deployment" {
-  bucket                  = aws_s3_bucket.deployment.id
-  block_public_acls       = true
-  ignore_public_acls      = true
-  block_public_policy     = true
-  restrict_public_buckets = true
+moved {
+  from = aws_s3_bucket_versioning.data_ie
+  to   = module.buckets.aws_s3_bucket_versioning.data
 }
 
-resource "aws_s3_bucket_public_access_block" "data_ie" {
-  bucket                  = aws_s3_bucket.data_ie.id
-  block_public_acls       = true
-  ignore_public_acls      = true
-  block_public_policy     = true
-  restrict_public_buckets = true
+moved {
+  from = aws_s3_bucket_public_access_block.deployment
+  to   = module.buckets.aws_s3_bucket_public_access_block.deployment
 }
 
-resource "aws_s3_bucket_server_side_encryption_configuration" "deployment" {
-  bucket = aws_s3_bucket.deployment.id
-  rule {
-    apply_server_side_encryption_by_default { sse_algorithm = "AES256" }
-  }
+moved {
+  from = aws_s3_bucket_public_access_block.data_ie
+  to   = module.buckets.aws_s3_bucket_public_access_block.data
 }
 
-resource "aws_s3_bucket_server_side_encryption_configuration" "data_ie" {
-  bucket = aws_s3_bucket.data_ie.id
-  rule {
-    apply_server_side_encryption_by_default { sse_algorithm = "AES256" }
-  }
+moved {
+  from = aws_s3_bucket_server_side_encryption_configuration.deployment
+  to   = module.buckets.aws_s3_bucket_server_side_encryption_configuration.deployment
+}
+
+moved {
+  from = aws_s3_bucket_server_side_encryption_configuration.data_ie
+  to   = module.buckets.aws_s3_bucket_server_side_encryption_configuration.data
 }

@@ -10,7 +10,7 @@ resource "aws_security_group" "svc_pdf" {
     from_port       = 443
     to_port         = 443
     protocol        = "tcp"
-    security_groups = [aws_security_group.host_ie.id]
+    security_groups = [module.host_ie.security_group_id]
   }
   egress {
     from_port   = 0
@@ -45,7 +45,7 @@ resource "aws_iam_instance_profile" "svc_pdf" {
 }
 
 resource "aws_instance" "svc_pdf" {
-  ami                         = data.aws_ami.debian_arm64.id
+  ami                         = module.host_ie.ami_id
   instance_type               = "t4g.small"
   vpc_security_group_ids      = [aws_security_group.svc_pdf.id]
   iam_instance_profile        = aws_iam_instance_profile.svc_pdf.name

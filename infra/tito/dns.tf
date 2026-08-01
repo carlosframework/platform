@@ -14,5 +14,5 @@ resource "aws_route53_record" "ie_alias" {
   name    = "ie.go.tito.io"
   type    = "A"
   ttl     = 300
-  records = [aws_eip.host_ie.public_ip]
+  records = [module.host_ie.eip_public_ip]
 }

@@ -1,0 +1,56 @@
+variable "name" {
+  description = "Host name — used for the security group name and the Name tag on the instance and EIP (e.g. \"carlos-flagship-ie\")."
+  type        = string
+}
+
+variable "sg_description" {
+  description = "Security group description. Changing it forces SG replacement — keep it stable."
+  type        = string
+}
+
+variable "iam_name" {
+  description = "Name for the IAM role and instance profile (e.g. \"carlos-flagship-host\"). The inline bucket policy is named \"<iam_name>-buckets\"."
+  type        = string
+}
+
+variable "instance_type" {
+  description = "EC2 instance type (arm64 Graviton, e.g. \"t4g.small\")."
+  type        = string
+}
+
+variable "root_volume_size" {
+  description = "Root gp3 volume size in GiB."
+  type        = number
+}
+
+variable "user_data" {
+  description = "First-boot init script content (e.g. file(\"$${path.module}/host-init.sh\")). Changes never replace the instance — hosts are re-initialised via bootstrap, not recreation."
+  type        = string
+}
+
+variable "deployment_bucket_arn" {
+  description = "ARN of the deployment bucket this host may reach."
+  type        = string
+}
+
+variable "data_bucket_arn" {
+  description = "ARN of THIS region's data bucket — the only data bucket the host role may reach."
+  type        = string
+}
+
+variable "ssm_parameter_arn" {
+  description = "SSM parameter ARN pattern the host may read (e.g. \"arn:aws:ssm:eu-west-1:<account>:parameter/carlos/*\")."
+  type        = string
+}
+
+variable "ami_name_pattern" {
+  description = "AMI name filter for the host image."
+  type        = string
+  default     = "debian-13-arm64-*"
+}
+
+variable "ami_owner" {
+  description = "AMI owner account id."
+  type        = string
+  default     = "136693071363" # Debian
+}

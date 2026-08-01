@@ -1,0 +1,121 @@
+# region-host: one region of a CARLOS deployment — a single Graviton box
+# running `carlos agent`, behind an Elastic IP. The box is disposable by
+# construction: all durable state is in the buckets, so there is no backup
+# story for hosts at all, only for buckets.
+#
+# Residency is enforced by construction: the host role reaches the
+# deployment bucket plus ITS OWN region's data bucket and nothing else. A
+# host in another region gets a different module instance whose role does
+# not include this region's bucket — a wrong-region wake fails loudly at
+# the IAM layer.
+
+data "aws_ami" "debian_arm64" {
+  most_recent = true
+  owners      = [var.ami_owner]
+  filter {
+    name   = "name"
+    values = [var.ami_name_pattern]
+  }
+  filter {
+    name   = "architecture"
+    values = ["arm64"]
+  }
+}
+
+resource "aws_security_group" "host" {
+  name        = var.name
+  description = var.sg_description
+  ingress {
+    from_port   = 80
+    to_port     = 80
+    protocol    = "tcp"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+  ingress {
+    from_port   = 443
+    to_port     = 443
+    protocol    = "tcp"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+  # No SSH ingress: admin access is SSM Session Manager only, and the
+  # carlos binary arrives from the deployment bucket, not over scp.
+  egress {
+    from_port   = 0
+    to_port     = 0
+    protocol    = "-1"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+}
+
+resource "aws_iam_role" "host" {
+  name = var.iam_name
+  assume_role_policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect    = "Allow"
+      Principal = { Service = "ec2.amazonaws.com" }
+      Action    = "sts:AssumeRole"
+    }]
+  })
+}
+
+# Scoped to exactly the deployment bucket, this region's data bucket, and
+# the deployment's SSM parameter prefix.
+resource "aws_iam_role_policy" "host_buckets" {
+  name = "${var.iam_name}-buckets"
+  role = aws_iam_role.host.id
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Effect = "Allow"
+        Action = ["s3:GetObject", "s3:PutObject", "s3:DeleteObject"]
+        Resource = [
+          "${var.deployment_bucket_arn}/*",
+          "${var.data_bucket_arn}/*",
+        ]
+      },
+      {
+        Effect   = "Allow"
+        Action   = ["s3:ListBucket", "s3:GetBucketLocation"]
+        Resource = [var.deployment_bucket_arn, var.data_bucket_arn]
+      },
+      {
+        Effect   = "Allow"
+        Action   = ["ssm:GetParameter"]
+        Resource = var.ssm_parameter_arn
+      },
+    ]
+  })
+}
+
+resource "aws_iam_role_policy_attachment" "host_ssm" {
+  role       = aws_iam_role.host.name
+  policy_arn = "arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore"
+}
+
+resource "aws_iam_instance_profile" "host" {
+  name = var.iam_name
+  role = aws_iam_role.host.name
+}
+
+resource "aws_instance" "host" {
+  ami                         = data.aws_ami.debian_arm64.id
+  instance_type               = var.instance_type
+  vpc_security_group_ids      = [aws_security_group.host.id]
+  iam_instance_profile        = aws_iam_instance_profile.host.name
+  user_data                   = var.user_data
+  user_data_replace_on_change = false
+  root_block_device {
+    volume_size = var.root_volume_size
+    volume_type = "gp3"
+    encrypted   = true
+  }
+  tags = { Name = var.name }
+}
+
+resource "aws_eip" "host" {
+  domain   = "vpc"
+  instance = aws_instance.host.id
+  tags     = { Name = var.name }
+}

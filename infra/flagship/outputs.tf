@@ -1,15 +1,15 @@
 output "ie_eip" {
-  value = aws_eip.host_ie.public_ip
+  value = module.host_ie.eip_public_ip
 }
 
 output "deployment_bucket" {
-  value = aws_s3_bucket.deployment.bucket
+  value = module.buckets.deployment_bucket
 }
 
 output "data_bucket_ie" {
-  value = aws_s3_bucket.data_ie.bucket
+  value = module.buckets.data_bucket
 }
 
 output "host_role_arn" {
-  value = aws_iam_role.host.arn
+  value = module.host_ie.role_arn
 }

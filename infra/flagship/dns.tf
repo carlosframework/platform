@@ -18,7 +18,7 @@ resource "dnsimple_zone_record" "oncarlos_wildcard" {
   zone_name = "oncarlos.com"
   name      = "*"
   type      = "A"
-  value     = aws_eip.host_ie.public_ip
+  value     = module.host_ie.eip_public_ip
   ttl       = 300
 }
 
@@ -26,6 +26,6 @@ resource "dnsimple_zone_record" "oncarlos_apex" {
   zone_name = "oncarlos.com"
   name      = ""
   type      = "A"
-  value     = aws_eip.host_ie.public_ip
+  value     = module.host_ie.eip_public_ip
   ttl       = 300
 }
