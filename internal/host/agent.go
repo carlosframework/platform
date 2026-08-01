@@ -1,8 +1,38 @@
 // The `carlos agent` verb — the single-box role: edge (TLS + host routing) +
-// hibernation activator + hourly release adoption composed in one process.
-// The composition is new here, but each part is a port: the edge from
-// Eleven's router.go, the activator from lchat activator.go, and the adopt
-// loop is release.Pass on the cadence of Eleven's updater timer.
+// hibernation activator + hourly release adoption + the fleet status page's
+// 5-minute self-report composed in one process. The composition is new
+// here, but each part is a port: the edge from Eleven's router.go, the
+// activator from lchat activator.go, the adopt loop is release.Pass on the
+// cadence of Eleven's updater timer, and the status loop is
+// internal/status's CollectBox/WriteBox/BuildFleet/PublishFleet run on a
+// timer with one publisher elected via internal/lease.
+//
+// Fleet status page config surface (every env var any part of this file
+// reads for it, gathered in one place since no single function owns the
+// whole contract):
+//
+//   - CARLOS_STATUS_BUCKET / CARLOS_STATUS_PREFIX / CARLOS_STATUS_REGION —
+//     read by statusLoop. CARLOS_STATUS_BUCKET names the S3 bucket each
+//     box writes its own status/boxes/<label>.json snapshot to and (when
+//     it wins the lease) publishes status/fleet.json + the viewer assets
+//     to; unset -> the loop never starts, logging one line and returning —
+//     the same "inert until configured" convention adoptLoop uses for
+//     CARLOS_DEPLOYMENT_BUCKET/_DIR, and litestream's own env-gated
+//     replication before that. CARLOS_STATUS_PREFIX and CARLOS_STATUS_REGION
+//     feed lease.Acquire (the single-writer election for the publish half
+//     of each tick); both may be empty (region falls back to the AWS
+//     default chain).
+//   - STATUS_BOX_REGION — an operator-set, coarse region word (e.g.
+//     "EU · Ireland") carried into status.Probes.Region and published
+//     verbatim on this box's snapshot; "" omits the field. Deliberately
+//     free text chosen by the operator, never derived from cloud metadata —
+//     the public commitment is a human-readable region, not a specific
+//     datacenter.
+//   - STATUS_HOST / STATUS_PUBLIC — NOT read anywhere in this file. They
+//     gate whether ops/tofu fronts the bucket's published status/ prefix
+//     with a public hostname; recorded here only so the fleet status
+//     page's entire config surface is documented in one place rather than
+//     split across this file and the tofu module.
 package host
 
 import (
@@ -20,8 +50,10 @@ import (
 
 	"github.com/carlosframework/platform/internal/activator"
 	"github.com/carlosframework/platform/internal/edge"
+	"github.com/carlosframework/platform/internal/lease"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
+	"github.com/carlosframework/platform/internal/status"
 )
 
 // dataDir resolves the fleet data directory (CARLOS_DATA_DIR, default /data).
@@ -72,6 +104,7 @@ func RunAgent(args []string) {
 	}
 
 	go adoptLoop(reg)
+	go statusLoop(reg)
 
 	// The same serving loop as `carlos edge`, with the activator injected.
 	edge.RunWithActivator(args, act)
@@ -132,6 +165,123 @@ func adoptLoop(reg *registry.Registry) {
 			log.Printf("agent: adopt pass: %v", err)
 		}
 	}
+}
+
+// statusLoop runs the fleet status page's 5-minute tick, forever, once armed
+// — see the package doc comment above for the full env contract. Missing
+// CARLOS_STATUS_BUCKET disables the loop with one log line, the same
+// "a box with no status store is still a valid deployment" shape adoptLoop
+// uses for its own missing config.
+//
+// Each tick: gather fresh probes (small OS-reading funcs in probes.go, none
+// of which this loop's own tests call — statusTick below takes a
+// status.Probes value, so tests inject fixtures instead of touching /proc or
+// a syscall), then contend for the cross-box status-lease. Acquire succeeding
+// means this box is the one publisher for this tick: statusTick both writes
+// this box's own snapshot AND merges+publishes the fleet-wide feed, and the
+// lease is released again right after (held only for the publish, not across
+// the 5-minute gap — the next tick, possibly on a different box, re-acquires
+// fresh). A *lease.HeldError means another box already won this tick's
+// election: completely normal contention, not a failure, so it's swallowed
+// without a log line — every box hits this on every tick it doesn't win, and
+// logging that every 5 minutes forever would bury the log in noise. Any
+// OTHER acquire error (a real S3/credential problem) is logged, same as any
+// other tick failure.
+func statusLoop(reg *registry.Registry) {
+	ctx := context.Background()
+	bucket := os.Getenv("CARLOS_STATUS_BUCKET")
+	if bucket == "" {
+		log.Printf("agent: status loop disabled: CARLOS_STATUS_BUCKET not set")
+		return
+	}
+	prefix := os.Getenv("CARLOS_STATUS_PREFIX")
+	region := os.Getenv("CARLOS_STATUS_REGION")
+	boxRegion := os.Getenv("STATUS_BOX_REGION")
+
+	s, err := release.NewS3Store(ctx, bucket)
+	if err != nil {
+		log.Printf("agent: status loop disabled: %v", err)
+		return
+	}
+	log.Printf("agent: status loop armed (5min + jitter)")
+
+	// Jittered on the same shape as adoptLoop's delay: every box on the same
+	// 5-minute cadence would all hit the lease and the bucket in the same
+	// second otherwise.
+	delay := time.Minute
+	for {
+		time.Sleep(delay)
+		delay = 5*time.Minute + rand.N(time.Minute)
+
+		p := status.Probes{
+			MachineID: readMachineID(),
+			Region:    boxRegion,
+			MemFrac:   readMemFrac(),
+			DiskFrac:  readDiskFrac(),
+			Listening: listeningProbe,
+			// LagSecs stays nil: litestream's per-DB replication lag isn't
+			// surfaced up to the agent process anywhere yet — the
+			// replication machinery (internal/lease's Replicator) lives
+			// inside the activator, one level down, and doesn't currently
+			// export a "seconds since last successful sync" reading this
+			// loop could poll. Publishing a guess (0? the box's own clock
+			// skew?) would be worse than the honest null CollectBox already
+			// knows how to carry — wiring this up is a seam for later, not
+			// a gap to paper over now.
+		}
+
+		held, acqErr := lease.Acquire(ctx, bucket, prefix+"/status-lease", region)
+		publish := acqErr == nil
+		if acqErr != nil {
+			var heldErr *lease.HeldError
+			if !errors.As(acqErr, &heldErr) {
+				log.Printf("agent: status tick: lease acquire: %v", acqErr)
+			}
+		}
+
+		if err := statusTick(ctx, s, reg, p, publish); err != nil {
+			log.Printf("agent: status tick: %v", err)
+		}
+
+		if publish {
+			if err := held.Release(ctx); err != nil {
+				log.Printf("agent: status tick: lease release: %v", err)
+			}
+		}
+	}
+}
+
+// statusTick is the fleet status page's pure per-tick work, extracted out of
+// statusLoop so it needs no systemd, S3, or timers to test: given an
+// already-built Store (DirStore in tests, the real S3Store in production)
+// and an already-decided publish flag (statusLoop's lease result; a fixed
+// true/false in tests), it does exactly what one tick does and nothing else.
+// The box's own snapshot is written unconditionally — every box self-reports
+// every tick regardless of who's publishing — and BuildFleet+PublishFleet
+// only run when publish is true, which for a DirStore-backed dev/test caller
+// with no lease in play at all just means "always true, no election needed"
+// (a lone box is its own only publisher).
+func statusTick(ctx context.Context, s release.Store, reg *registry.Registry, p status.Probes, publish bool) error {
+	routes, err := reg.List()
+	if err != nil {
+		return err
+	}
+	now := time.Now()
+
+	box := status.CollectBox(routes, p, now)
+	if err := status.WriteBox(ctx, s, box); err != nil {
+		return err
+	}
+	if !publish {
+		return nil
+	}
+
+	const fleetPeriod = 5 * time.Minute // matches statusLoop's own tick cadence
+	fleet, err := status.BuildFleet(ctx, s, routes, now, fleetPeriod)
+	if err != nil {
+		return err
+	}
+	return status.PublishFleet(ctx, s, fleet)
 }
 
 // restartRoute cycles a route's process onto its freshly-repointed live

@@ -1,11 +1,16 @@
 package host
 
 import (
+	"context"
 	"net"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/carlosframework/platform/internal/registry"
+	"github.com/carlosframework/platform/internal/release"
+	"github.com/carlosframework/platform/internal/status"
 )
 
 // expectedUnits is the contract for what bootstrap installs — a new unit file
@@ -149,6 +154,62 @@ func TestBootstrapWritesUnitsToStagingDir(t *testing.T) {
 	}
 	if !strings.Contains(string(tf), "/run/carlos/apps") {
 		t.Errorf("tmpfiles conf %q does not keep the tenant socket dir", tf)
+	}
+}
+
+// ---- Task 8: statusTick — the loop's pure part -----------------------------
+
+// TestStatusTickWritesBoxAndPublishesOnlyWhenAsked is the plan's Step-1 test:
+// statusTick against a DirStore + fixture registry must always land the
+// box's own snapshot under status/boxes/, but only land the merged
+// status/fleet.json (+ the embedded page assets PublishFleet ships beside
+// it) when publish=true — publish=false is the "another box holds the
+// lease" tick, which must still self-report without touching the fleet-wide
+// objects.
+func TestStatusTickWritesBoxAndPublishesOnlyWhenAsked(t *testing.T) {
+	reg, err := registry.Open(filepath.Join(t.TempDir(), "registry.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.Upsert(registry.Route{Host: "a.example.com", Kind: "static"}); err != nil {
+		t.Fatal(err)
+	}
+
+	store := release.NewDirStore(t.TempDir())
+	probes := status.Probes{MachineID: "test-machine"}
+	ctx := context.Background()
+
+	if err := statusTick(ctx, store, reg, probes, false); err != nil {
+		t.Fatalf("statusTick (publish=false): %v", err)
+	}
+	boxes, err := store.List(ctx, "status/boxes/")
+	if err != nil {
+		t.Fatalf("List status/boxes/: %v", err)
+	}
+	if len(boxes) != 1 {
+		t.Fatalf("status/boxes/ = %v, want exactly one snapshot", boxes)
+	}
+	if _, _, err := store.Get(ctx, "status/fleet.json"); err == nil {
+		t.Error("publish=false must not write status/fleet.json")
+	}
+
+	if err := statusTick(ctx, store, reg, probes, true); err != nil {
+		t.Fatalf("statusTick (publish=true): %v", err)
+	}
+	for _, key := range []string{"status/fleet.json", "status/index.html", "status/status.css"} {
+		if _, _, err := store.Get(ctx, key); err != nil {
+			t.Errorf("publish=true must write %s: %v", key, err)
+		}
+	}
+	// The box snapshot count must stay at one: the second tick republishes
+	// the SAME box's key (WriteBox is last-writer-wins on the label), not a
+	// second file.
+	boxes, err = store.List(ctx, "status/boxes/")
+	if err != nil {
+		t.Fatalf("List status/boxes/ after publish tick: %v", err)
+	}
+	if len(boxes) != 1 {
+		t.Errorf("status/boxes/ = %v after second tick, want still exactly one snapshot", boxes)
 	}
 }
 
