@@ -8,7 +8,9 @@ set -euo pipefail
 useradd --system --home /opt/carlos --shell /usr/sbin/nologin carlos || true
 mkdir -p /data /opt/carlos/versions /opt/carlos/live /etc/carlos
 chown -R carlos:carlos /data /opt/carlos
-chmod 0700 /data
+# 711: tenant service users (kass, ...) need traversal into their own
+# /data/<app> subdirs; contents stay private per-owner.
+chmod 0711 /data
 
 # /run/carlos is tmpfs-backed; recreate on every boot.
 cat >/etc/tmpfiles.d/carlos.conf <<'EOF'

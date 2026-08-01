@@ -39,7 +39,7 @@ After=network-online.target
 [Service]
 User=kass
 EnvironmentFile=/data/kass.env
-ExecStart=/opt/carlos/live/kass serve
+ExecStart=/opt/carlos/live/$HOST serve
 Restart=always
 NoNewPrivileges=yes
 ProtectSystem=strict
@@ -48,9 +48,13 @@ PrivateTmp=yes
 [Install]
 WantedBy=multi-user.target
 UNIT
+# Order matters: the route must exist BEFORE adopt, or the pass has
+# nothing to stage (learned live 2026-08-01). /data needs traversal for
+# the kass user. The live link is per-host by design.
+chmod 711 /data
 export \$(grep -v '^#' /etc/carlos/host.env | xargs)
-/opt/carlos/carlos adopt
 /opt/carlos/carlos add -app kass -kind instance -addr 127.0.0.1:8080 -channel stable $HOST
+/opt/carlos/carlos adopt
 systemctl daemon-reload && systemctl restart kass
 sleep 4
 systemctl is-active kass

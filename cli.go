@@ -163,6 +163,7 @@ func runShip(args []string) {
 	app := fs.String("app", "", "app name")
 	kind := fs.String("kind", "binary", "binary | static")
 	ver := fs.String("version", "", "version (git short sha)")
+	target := fs.String("target", "linux-arm64", "GOOS-GOARCH the binary was built for (binary kind, single file)")
 	fs.Parse(args)
 	if *app == "" || *ver == "" || fs.NArg() == 0 {
 		log.Fatal("usage: carlos ship -app <a> -version <sha> [-kind binary|static] <files-or-site-dir>")
@@ -185,7 +186,17 @@ func runShip(args []string) {
 			log.Fatal(err)
 		}
 		addFile("site.tar.gz", data)
+	} else if fs.NArg() == 1 {
+		// The adopt pass looks artifacts up by GOOS-GOARCH, so a binary's
+		// artifact key is its target, not its build filename (learned live
+		// 2026-08-01: a basename-keyed artifact is invisible to every host).
+		data, err := os.ReadFile(fs.Arg(0))
+		if err != nil {
+			log.Fatal(err)
+		}
+		addFile(*target, data)
 	} else {
+		// Multiple files: pre-named per target (linux-arm64, linux-amd64, ...).
 		for _, path := range fs.Args() {
 			data, err := os.ReadFile(path)
 			if err != nil {
