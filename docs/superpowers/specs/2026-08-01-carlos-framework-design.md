@@ -12,9 +12,12 @@
 stress-test pass checking every section against the six source apps'
 actual code, (2) naming the framework `rastrillo` ("rake," Spanish) after
 `carlos` (reserved for the platform CLI), `flint`, `chassis`, and `dibber`
-each turned out to collide with existing Go projects (§14), and (3)
-promoting localization (§9) and blob storage (§5) from open questions to
-first-class design, per direction.
+each turned out to collide with existing Go projects (§15), (3) promoting
+localization (§9) and blob storage (§5) from open questions to
+first-class design, and (4) adding a preloaded CLAUDE.md and skill for
+scaffolded apps (§11). The code will live in
+[`carlosframework/rastrillo`](https://github.com/carlosframework/rastrillo)
+(created 2026-08-01, currently just a README pointing back here).
 
 **Relationship to the platform:** the [platform design](2026-08-01-carlos-platform-design.md)
 defines the substrate apps run on; this document defines **the shape of an
@@ -85,6 +88,9 @@ New, from this session's brief and the platform spec:
   minimal definition already guarantees a bucket — "one object-store
   bucket + N hosts + DNS" (platform spec §2) — so the framework designs
   directly against it (§5) rather than treating it as an optional extra.
+- **Convention preload is opt-out, never mandatory.** A scaffolded app
+  starts with the family's documented conventions in reach (§11) — never
+  silently required, always deletable.
 
 ## 3. Manifests: typed Go, TOML as sugar
 
@@ -241,7 +247,7 @@ generated code landing in `gen/`. SQLite is the only target v1 generates
 against — Postgres/MySQL portability is the **platform's** concern at
 `carlos graduate` time (§5 of the platform spec already puts the burden on
 the app author, gated by `carlos vet`), not something the framework
-abstracts away up front. (Open question 2, §13.)
+abstracts away up front. (Open question 2, §14.)
 
 **Two store shapes**, and a manifest declares which one a `Resource` uses
 — deliberately the same word the platform manifest already uses for
@@ -434,7 +440,7 @@ empty-state teach copy, confirm-page phrasing, the help tooltip label —
 so a single-locale app gets correctly-worded components for free, with no
 catalog of its own required. An app adding a locale supplies that
 locale's catalog; missing keys fall back to the declared default locale
-during development, but `carlos vet` (§11) fails the build on a key
+during development, but `carlos vet` (§12) fails the build on a key
 present in the default locale's catalog and silently missing from a
 declared non-default one — silent fallback while iterating, loud failure
 before ship.
@@ -476,10 +482,11 @@ client-side language picker required.
 `rastrillo new <name>` scaffolds a fresh app: `go.mod`,
 `cmd/<name>/main.go` calling `rastrillo.Serve(...)`, empty
 `app/manifest/` + `actions/`, one starter TOML resource, `gen/` populated
-by running the generator once — so `go build` works immediately, with no
-separate toolchain step (the shipped artifact stays a single static
-binary, the generation step is a dev-time/CI-time concern whose output is
-committed, never a deploy-time one).
+by running the generator once, and a starter `CLAUDE.md` plus preloaded
+skill (§11) — so `go build` works immediately, with no separate toolchain
+step (the shipped artifact stays a single static binary, the generation
+step is a dev-time/CI-time concern whose output is committed, never a
+deploy-time one).
 
 `rastrillo dev` watches `app/`, `actions/`, `manifest/`; on any change:
 regenerate → rebuild → restart. Target save-to-serving under ~2 seconds,
@@ -492,7 +499,7 @@ already specced and built in the platform repo; this document does not
 propose new deploy verbs. Today's brief mentioned `carlos app create` and
 `carlos deploy`; I'm treating that as intent rather than a literal naming
 request and mapping it onto the CLI that already exists. If new verbs
-really were wanted, that's open question 4 (§13) — say so at spec review
+really were wanted, that's open question 4 (§14) — say so at spec review
 and this section changes.
 
 `carlos vet` (platform-level, unchanged mechanism) gains framework-
@@ -500,7 +507,71 @@ contributed checks, run via `rastrillo generate --check`: router/manifest
 collision, additive-migration check, mergeable-convergence, line-cap,
 i18n-catalog completeness (§9).
 
-## 11. Testing and guard rails
+## 11. Preloaded CLAUDE.md and skill
+
+Per your direction: a scaffolded app should start with the family's
+conventions in reach, not waiting for the author to go find them. Both
+pieces below default on and are opt-out — nothing else in the framework
+depends on their presence (§2).
+
+**Starter `CLAUDE.md`.** `rastrillo new` writes one, split into a
+generated part and a hand-written part, mirroring the discipline the
+family already holds itself to ("generated configs are marked GENERATED
+and regenerated on a timer, never hand-edited" —
+`carlosframework/skills`, guiding principle 4):
+
+- **Generated, and re-written by every `rastrillo generate`:** a live
+  "shape" table — this app's actual declared config (store shapes in use,
+  declared locales, whether `rastrillo/crypto` is imported, the
+  manifest's serving/placement declarations) — plus a pointer into `gen/`
+  explaining what's generated vs. hand-written and the override-by-
+  existence rule (§3, §8). It stays truthful by construction the same way
+  the rest of the generated tree does: wrong the moment the manifest
+  changes and `rastrillo generate` hasn't run, never wrong after.
+- **Hand-written once, never touched again:** an empty "## The one rule"
+  heading and instructions to fill it in before writing more code — Kass's
+  literal precedent ("the first commit of Kass is literally 'Write down
+  the architecture before writing any code'" — `carlosframework/skills`)
+  — and an empty "## Settled decisions (don't relitigate casually)"
+  heading. If the app imports `rastrillo/crypto` (declares E2EE), the
+  generator pre-fills a suggested one-rule statement ("If the server is
+  compromised, the attacker gets nothing") as a starting point the author
+  confirms or overrides — never silently assumed, since Tito's own
+  deliberate server-trust exception (§6 of `carlosframework/skills`)
+  proves this has to stay a real choice, not a default nobody looked at.
+
+**Preloaded skill.** `rastrillo new` also installs
+[`carlosframework/skills`](https://github.com/carlosframework/skills)
+(`carlos:building-carlos-apps`) into the new app — as a plugin
+marketplace reference by default, falling back to a vendored copy under
+`.claude/skills/` if the author's Claude Code setup can't reach the
+marketplace — so a fresh session in the generated app has the family's
+guiding principles, the eleven-factors mapping, and the "common mistakes"
+table available immediately, without the author needing to know the
+skill exists.
+
+**The skill's role narrows for a rastrillo app, and both the skill and
+this doc should say so.** A large part of that skill's own "Quick
+reference" table is exactly what this framework now enforces
+mechanically rather than asks a human to remember — the SQLite pragma
+ordering, additive-only migrations, the 300-line JS cap, integer money —
+which is the skill's own guiding principle 4 ("rules are mechanical, not
+remembered") applied to itself. For a rastrillo app, what the skill keeps
+teaching is what code genuinely can't encode: the one-rule-first
+discipline, dated-and-attributed settled decisions, the git/PR/canary
+workflow, authorship marking, and the "common mistakes" table. The
+installed skill reference should note this distinction rather than
+silently duplicate rules the generator already enforces — a follow-up
+edit to `carlosframework/skills` itself, out of this document's scope but
+worth flagging here so it isn't lost.
+
+**Opt-out.** `rastrillo new --no-claude-md` skips the starter file;
+`rastrillo new --no-skill` skips the plugin install. Both default on.
+Either can also just be deleted after scaffolding — nothing depends on
+them being present, the same opt-in-never-required posture the crypto
+core (§6) and event-sourcing (§5) already hold.
+
+## 12. Testing and guard rails
 
 - **Collision check fails the build** — any hand-written and generated
   path landing on the same route or same file.
@@ -508,7 +579,7 @@ i18n-catalog completeness (§9).
   per JS module, 600 for a coordinator-role file (`store.js`), "caps only
   ratchet down." That's the number this framework carries forward for any
   generated or hand-written JS. No equivalent per-file Go cap was found in
-  the surveyed repos — left as open question 6 (§13) rather than invented.
+  the surveyed repos — left as open question 5 (§14) rather than invented.
 - **Mergeable convergence** — N writers, randomized event interleavings,
   one required final state, reusing the exact invariant the platform spec
   already tests at the storage layer (§9 of the platform spec), now
@@ -522,7 +593,7 @@ i18n-catalog completeness (§9).
   top of the platform's existing headless-browser console-error gate
   (§9 of the platform spec).
 
-## 12. Non-goals (v1)
+## 13. Non-goals (v1)
 
 - No plugin/hook/registry system, no runtime scripting (Yaegi or
   otherwise), no reflection-driven routing — the recovered spec's
@@ -538,8 +609,10 @@ i18n-catalog completeness (§9).
 - No pluralization/ICU-style grammar rules in the localization catalog
   (§9) — flat key → string only, v1. Complex plural/gender rules are left
   to an app's own catalog conventions until a real need surfaces one.
+- No forced skill or CLAUDE.md content (§11) — both are opt-out
+  scaffolding, not framework behavior anything else depends on.
 
-## 13. Open questions
+## 14. Open questions
 
 1. **TOML library.** A minimal dependency (e.g. BurntSushi/toml) needs
    vetting against the "no needless dependency" ethos, or a small decoder
@@ -555,13 +628,18 @@ i18n-catalog completeness (§9).
 4. **CLI verb naming.** Confirm `carlos app create` / `carlos deploy`
    (today's brief) were loose phrasing for the existing `carlos ship` /
    `canary` / `promote`, not a request for new verbs.
-5. **Repo home.** Assumed a new `carlosframework/rastrillo` repo, separate
-   from `platform` and `website` — not yet created.
-6. **Go-side line-cap number.** Woodstar's JS convention is concrete
+5. **Go-side line-cap number.** Woodstar's JS convention is concrete
    (300/600 lines); no equivalent per-file Go cap was found in the
    surveyed repos. Set one fresh, or leave Go files uncapped in v1?
+6. **Skill versioning.** Does `rastrillo new` pin a specific
+   `carlosframework/skills` plugin version, and who bumps it as the
+   framework and the skill evolve on separate schedules? Related: the
+   generated CLAUDE.md's "shape" table (§11) needs stable, low-diff
+   output from `rastrillo generate` — worth its own idempotency test
+   alongside the router/manifest generation tests (§12), so re-running
+   generate without a manifest change produces a byte-identical file.
 
-## 14. Naming
+## 15. Naming
 
 The framework needed a name distinct from `carlos` (correctly reserved for
 the platform CLI). In order, and why each fell through before landing:
@@ -588,7 +666,7 @@ the platform CLI). In order, and why each fell through before landing:
    claimed, a nod to `Carlos` itself — `Carlos` is Portuguese, not
    Spanish.) Checked clean of Go-framework collisions on its own merits.
 
-## 15. Provenance
+## 16. Provenance
 
 Extracted from the same six systems as the platform (Eleven, Keymail,
 Woodstar, Slopbox, Kass, Tito), synthesizing two brainstorming sessions:
@@ -598,9 +676,19 @@ that same survey — §3's manifest-optionality note, §4's scope-resolution
 pattern, §6's `Sign`/`Verify` addition, and §7's new WebAuthn package all
 came out of that pass) and an earlier one recovered from a gist
 (~mid-2026), which established the codegen, override-by-existence, and
-filesystem-routing model this document builds on rather than replaces. A
-third pass (still 2026-08-01) promoted localization (§9) and blob storage
-(§5) from open questions to first-class design: i18n because default
-component copy needs to be translatable from day one, not bolted on;
-blobs because the platform's bucket-first architecture means object
+filesystem-routing model this document builds on rather than replaces.
+
+A third pass (still 2026-08-01) promoted localization (§9) and blob
+storage (§5) from open questions to first-class design: i18n because
+default component copy needs to be translatable from day one, not bolted
+on; blobs because the platform's bucket-first architecture means object
 storage can safely be assumed present from day one, not deferred.
+
+A fourth pass added the preloaded CLAUDE.md and skill (§11), grounded in
+reading `carlosframework/skills` directly rather than assumed — its
+`building-carlos-apps` skill turns out to already state, in prose, a
+meaningful fraction of what this framework now enforces as generated
+code, which is itself evidence the extraction is pointed the right
+direction. The code will live in
+[`carlosframework/rastrillo`](https://github.com/carlosframework/rastrillo),
+created during this same pass, resolving what had been open question 5.
