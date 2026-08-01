@@ -1,0 +1,14 @@
+# Hourly release adoption — see carlos-adopt.service. Ported from Eleven's
+# deploy/systemd/lchat-update.timer.
+[Unit]
+Description=hourly carlos release-adoption pass
+
+[Timer]
+# A short boot delay so the edge is up before the first pass; the random
+# spread keeps a fleet of boxes from hitting the store in the same second.
+OnBootSec=5min
+OnUnitActiveSec=1h
+RandomizedDelaySec=10min
+
+[Install]
+WantedBy=timers.target

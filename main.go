@@ -8,8 +8,10 @@ import (
 	"os"
 
 	"github.com/carlosframework/platform/internal/edge"
+	"github.com/carlosframework/platform/internal/host"
 	"github.com/carlosframework/platform/internal/ops"
 	"github.com/carlosframework/platform/internal/version"
+	"github.com/carlosframework/platform/internal/vet"
 )
 
 func main() {
@@ -41,7 +43,15 @@ func main() {
 		runKeygen(args)
 	case "ops":
 		ops.Run(args)
-	case "agent", "canary", "bootstrap", "vet":
+	case "agent":
+		host.RunAgent(args)
+	case "bootstrap":
+		host.RunBootstrap(args)
+	case "adopt":
+		host.RunAdopt(args)
+	case "vet":
+		vet.Run(args)
+	case "canary":
 		log.Fatalf("not implemented: %s", cmd)
 	default:
 		usage()
@@ -58,6 +68,7 @@ commands:
   agent                      run edge + activator + release adoption on this host
   add | remove | instances   manage routes
   ship | promote | channels  publish and promote releases
+  adopt                      run one release-adoption pass (the hourly timer's verb)
   canary                     ship this worktree to an ephemeral canary channel
   bootstrap                  prepare a host (units, dirs, user)
   ops                        litestream | restore-verify

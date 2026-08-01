@@ -1,0 +1,26 @@
+# Proves the S3 replicas actually restore: pulls every database named in
+# /etc/litestream.yml back from S3 into a private tmp, opens it, and runs an
+# integrity check. An un-restored backup is not a backup. Runs daily via
+# carlos-restore-verify.timer; a failure leaves this unit in state 'failed',
+# where fleet sweeps see it loudly. Ported from titogo's
+# deploy/systemd/titogo-restore-verify.service.
+[Unit]
+Description=carlos restore-verify (restore every S3 replica, integrity-check it)
+After=network-online.target carlos-litestream.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/opt/carlos/carlos ops restore-verify -config /etc/litestream.yml
+EnvironmentFile=/data/litestream.env
+User=carlos
+Group=carlos
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+RestrictAddressFamilies=AF_INET AF_INET6
+MemoryDenyWriteExecute=yes
+MemoryMax=256M

@@ -17,6 +17,7 @@ package edge
 
 import (
 	"context"
+	"crypto/ed25519"
 	"errors"
 	"flag"
 	"fmt"
@@ -34,6 +35,7 @@ import (
 	"golang.org/x/crypto/acme/autocert"
 
 	"github.com/carlosframework/platform/internal/registry"
+	"github.com/carlosframework/platform/internal/release"
 )
 
 // Activator is the hibernation seam (implemented by the activator package):
@@ -64,6 +66,15 @@ type Edge struct {
 	// because HostPolicy refuses to mint certs for unknown hosts (anything else
 	// would let strangers burn the ACME rate limit). The :80 path always works.
 	fallbackURL string
+	// Static serving config (EnableStatic): the deployment store the site
+	// tars are fetched from, the release pubkey channel pointers must verify
+	// against, and the on-box cache the trees are extracted into. staticStore
+	// nil = static serving not configured; static routes answer 404 (the
+	// route can still exist and mint its cert before the config lands).
+	staticStore    release.Store
+	staticPub      ed25519.PublicKey
+	staticCacheDir string
+	staticRecheck  time.Duration
 }
 
 // upstream is one served host: the handler for its backend, plus — when the
@@ -85,6 +96,38 @@ func New(reg *registry.Registry, act Activator) (*Edge, error) {
 		return nil, err
 	}
 	return e, nil
+}
+
+// EnableStatic turns on the static serving class: routes with Kind=="static"
+// resolve their app's channel pointer against store (verified with pub) and
+// serve the extracted tree from cacheDir. Call Reload afterwards so existing
+// static routes pick up real handlers; without EnableStatic they 404.
+func (e *Edge) EnableStatic(store release.Store, pub ed25519.PublicKey, cacheDir string) {
+	e.staticStore = store
+	e.staticPub = pub
+	e.staticCacheDir = cacheDir
+	e.staticRecheck = staticRecheck
+}
+
+// SetStaticRecheck tunes how long a static route trusts a resolved channel
+// pointer before re-reading it (default 60s; 0 = every request). Call after
+// EnableStatic and before Reload; handlers built on the next reload use it.
+func (e *Edge) SetStaticRecheck(d time.Duration) { e.staticRecheck = d }
+
+// staticHandlerFor builds the handler for one static route: the real serving
+// class when EnableStatic has configured it, else the pre-config 404 (the
+// route exists — and its cert can be minted — before the bytes can flow).
+func (e *Edge) staticHandlerFor(rt registry.Route) http.Handler {
+	if e.staticStore == nil || len(e.staticPub) == 0 || rt.App == "" {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Error(w, "static serving not configured", http.StatusNotFound)
+		})
+	}
+	h := newStaticHandler(rt, e.staticStore, e.staticPub, e.staticCacheDir)
+	if ss, ok := h.(*staticSite); ok {
+		ss.recheck = e.staticRecheck
+	}
+	return h
 }
 
 // Reload rebuilds the host→backend map from the registry and swaps it in
@@ -113,7 +156,7 @@ func (e *Edge) Reload() error {
 		case t.Addr != "":
 			proxy = tcpProxy(t.Addr)
 		case t.Kind == "static":
-			proxy = staticHandler(t)
+			proxy = e.staticHandlerFor(t)
 		default:
 			continue // no backend to reach
 		}
@@ -309,7 +352,12 @@ func isRetryableDialErr(err error) bool {
 
 // Run is the `carlos edge` verb: the shared front door for every instance,
 // sibling service, and static site on the box.
-func Run(args []string) {
+func Run(args []string) { RunWithActivator(args, nil) }
+
+// RunWithActivator is Run with an injected hibernation activator — the seam
+// `carlos agent` (internal/host) uses to compose edge + activator in one
+// process. act may be nil: pure proxy, exactly Run's behavior.
+func RunWithActivator(args []string, act Activator) {
 	dataDir := envOr("CARLOS_DATA_DIR", "/data")
 	fs := flag.NewFlagSet("edge", flag.ExitOnError)
 	registryPath := fs.String("registry", filepath.Join(dataDir, "registry.db"), "registry SQLite path (default $CARLOS_DATA_DIR/registry.db)")
@@ -325,13 +373,19 @@ func Run(args []string) {
 		log.Fatalf("edge: open registry %s: %v", *registryPath, err)
 	}
 
-	// No activator yet: `carlos edge` is the pure-proxy role; the hibernation
-	// activator arrives with `carlos agent` (edge + activator in one process).
-	e, err := New(reg, nil)
+	// act is nil for `carlos edge` — the pure-proxy role; `carlos agent`
+	// injects the hibernation activator (edge + activator in one process).
+	e, err := New(reg, act)
 	if err != nil {
 		log.Fatalf("edge: load routes: %v", err)
 	}
 	e.fallbackURL = *fallbackURL
+
+	// Static serving lights up when the environment carries a deployment
+	// store and the release pubkey; otherwise static routes 404 until it does.
+	if err := enableStaticFromEnv(e, dataDir); err != nil {
+		log.Fatalf("edge: static serving: %v", err)
+	}
 
 	go e.Watch(make(chan struct{})) // process-lifetime; never stopped
 
@@ -439,6 +493,39 @@ func Run(args []string) {
 	defer cancel()
 	_ = httpsSrv.Shutdown(ctx)
 	_ = httpSrv.Shutdown(ctx)
+}
+
+// enableStaticFromEnv configures static serving when the environment names a
+// deployment store (CARLOS_DEPLOYMENT_BUCKET for S3, else
+// CARLOS_DEPLOYMENT_DIR for a directory) and CARLOS_RELEASE_PUBKEY. It
+// deliberately duplicates the CLI's ten-line store-open helper — the edge
+// can't import package main. Missing config is not an error: static routes
+// simply keep answering 404, exactly the pre-A8 behavior.
+func enableStaticFromEnv(e *Edge, dataDir string) error {
+	pubB64 := os.Getenv("CARLOS_RELEASE_PUBKEY")
+	bucket := os.Getenv("CARLOS_DEPLOYMENT_BUCKET")
+	dir := os.Getenv("CARLOS_DEPLOYMENT_DIR")
+	if pubB64 == "" || (bucket == "" && dir == "") {
+		return nil
+	}
+	pub, err := release.ParsePublicKey(pubB64, "CARLOS_RELEASE_PUBKEY")
+	if err != nil {
+		return err
+	}
+	var store release.Store
+	if bucket != "" {
+		s, err := release.NewS3Store(context.Background(), bucket)
+		if err != nil {
+			return err
+		}
+		store = s
+	} else {
+		store = release.NewDirStore(dir)
+	}
+	e.EnableStatic(store, pub, filepath.Join(dataDir, "static"))
+	// Rebuild the route table so static routes that loaded as 404 stubs in
+	// New's startup reload get real handlers.
+	return e.Reload()
 }
 
 func envOr(key, fallback string) string {

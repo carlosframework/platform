@@ -1,0 +1,58 @@
+# The single-box role: `carlos agent` = edge (TLS terminator + host router) +
+# hibernation activator + hourly release adoption in one process. Ported from
+# Eleven's deploy/systemd/lchat-router.service, renamed, same hardening.
+# Hibernating instances run as THIS unit's children (the activator); systemd-
+# managed instances get their own units.
+[Unit]
+Description=carlos edge (TLS terminator, host router, activator, release adoption)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+# Optional host-wide config (0600, root-owned): CARLOS_HIBERNATE_*,
+# CARLOS_DEPLOYMENT_BUCKET/_DIR, CARLOS_RELEASE_PUBKEY, CARLOS_RESERVED_SLUGS...
+EnvironmentFile=-/etc/carlos/host.env
+ExecStart=/opt/carlos/carlos agent
+# `carlos add` writes are picked up by the registry fingerprint watcher within
+# seconds; SIGHUP is the operator's explicit "reload now".
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=always
+RestartSec=1
+
+# --- hardening (ported from lchat-router.service; see Eleven's
+# docs/instance-router.md § Hardening) ---
+User=carlos
+Group=carlos
+# The edge is the ONLY unit that binds privileged ports (:80 + :443); this cap
+# lets it do so as a non-root user. Instances bind unix sockets only.
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/data /run/carlos
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectProc=invisible
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+# Pure Go — the binary never maps writable+executable memory.
+MemoryDenyWriteExecute=yes
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+SystemCallArchitectures=native
+# No MemoryMax: hibernating instances are this unit's children, so a cap here
+# would cap the whole set of awake instances at once.
+TasksMax=1024
+
+[Install]
+WantedBy=multi-user.target

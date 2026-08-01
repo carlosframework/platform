@@ -1,0 +1,191 @@
+// Package host is the box side of the platform: `carlos bootstrap` provisions
+// a fresh machine (units, dirs, service user), `carlos agent` runs the
+// single-box role (edge + activator + release adoption in one process), and
+// `carlos adopt` is one immediate adoption pass for the timer unit.
+//
+// Bootstrap ported from Eleven's bootstrap.go (elevenmessenger/messenger:
+// bootstrap.go), radically slimmed: carlos has one long-running unit (the
+// edge/agent) plus timers — no sibling-service zoo, no collectors, no SSH
+// hardening verbs (those stay app-level concerns).
+package host
+
+import (
+	"embed"
+	"flag"
+	"fmt"
+	"log"
+	"os"
+	"os/exec"
+	"os/user"
+	"path/filepath"
+	"strings"
+)
+
+// The systemd units ship inside the binary (source of truth:
+// internal/host/units), so `carlos bootstrap` can provision a fresh box with
+// no separate files to copy. Ported from Eleven's deploy/systemd (renamed,
+// same hardening) and titogo's deploy/systemd (litestream + restore-verify).
+//
+//go:embed units/*.service units/*.timer
+var unitsFS embed.FS
+
+// serviceUser is the unprivileged account the edge unit runs as; bootstrap
+// creates it and hands it the data + runtime dirs. The edge keeps
+// CAP_NET_BIND_SERVICE to still bind :80/:443.
+const serviceUser = "carlos"
+
+// tmpfilesConf keeps /run/carlos across reboots (/run is tmpfs). Owned by the
+// service user so the non-root units can bind their sockets there.
+const tmpfilesConf = "d /run/carlos 0750 " + serviceUser + " " + serviceUser + " -\n"
+
+// enabledUnits are what a live bootstrap turns on: the always-on front door
+// and the hourly adoption timer. The litestream + restore-verify units install
+// everywhere but stay inert until an operator stages /data/litestream.env and
+// generates /etc/litestream.yml (`carlos ops litestream`) — a box with no
+// replication bucket is unaffected.
+var enabledUnits = []string{"carlos-edge.service", "carlos-adopt.timer"}
+
+// RunBootstrap is the `carlos bootstrap` verb. Idempotent — safe to re-run.
+func RunBootstrap(args []string) {
+	fs := flag.NewFlagSet("bootstrap", flag.ExitOnError)
+	root := fs.String("root", "/", "install root; a staging dir writes files only (no user creation, no systemctl)")
+	_ = fs.Parse(args)
+	if err := bootstrap(*root); err != nil {
+		log.Fatalf("bootstrap: %v", err)
+	}
+}
+
+// bootstrap provisions (or re-converges) a box under root: units into
+// <root>/etc/systemd/system, the standard dirs, the tmpfiles.d entry, and —
+// only when root is "/" — the service user, ownership, and systemctl
+// daemon-reload + enable. A non-"/" root is the staging/test path: files
+// only, with the privileged steps printed instead of run.
+func bootstrap(root string) error {
+	live := filepath.Clean(root) == "/"
+	unitDir := filepath.Join(root, "etc", "systemd", "system")
+	dataDir := filepath.Join(root, "data")
+	runDir := filepath.Join(root, "run", "carlos")
+
+	type dir struct {
+		path string
+		mode os.FileMode
+	}
+	dirs := []dir{
+		{dataDir, 0o750},
+		{filepath.Join(dataDir, "acme"), 0o750},
+		{runDir, 0o750},
+		// The version store + per-host live symlinks (release/versions.go).
+		// World-readable/executable so sandboxed instance units can exec their
+		// binary; only root (the adopt pass) writes here.
+		{filepath.Join(root, "opt", "carlos", "versions"), 0o755},
+		{filepath.Join(root, "opt", "carlos", "live"), 0o755},
+		// Host-wide config (host.env, 0600 root-owned, staged by the operator).
+		{filepath.Join(root, "etc", "carlos"), 0o755},
+		{unitDir, 0o755},
+		{filepath.Join(root, "etc", "tmpfiles.d"), 0o755},
+	}
+	for _, d := range dirs {
+		if err := os.MkdirAll(d.path, d.mode); err != nil {
+			return fmt.Errorf("mkdir %s: %v", d.path, err)
+		}
+		// MkdirAll's mode is masked by umask, and a pre-existing dir keeps its
+		// old mode; force it so re-runs converge (Eleven's staging lesson).
+		if err := os.Chmod(d.path, d.mode); err != nil {
+			return fmt.Errorf("chmod %s: %v", d.path, err)
+		}
+	}
+
+	names, err := unitNames()
+	if err != nil {
+		return err
+	}
+	for _, name := range names {
+		content, err := unitsFS.ReadFile("units/" + name)
+		if err != nil {
+			return fmt.Errorf("read embedded unit %s: %v", name, err)
+		}
+		path := filepath.Join(unitDir, name)
+		if err := os.WriteFile(path, content, 0o644); err != nil {
+			return fmt.Errorf("write %s: %v", path, err)
+		}
+		fmt.Printf("  wrote %s\n", path)
+	}
+
+	tmpfilesPath := filepath.Join(root, "etc", "tmpfiles.d", "carlos.conf")
+	if err := os.WriteFile(tmpfilesPath, []byte(tmpfilesConf), 0o644); err != nil {
+		return fmt.Errorf("write %s: %v", tmpfilesPath, err)
+	}
+	fmt.Printf("  wrote %s\n", tmpfilesPath)
+
+	if !live {
+		fmt.Printf("bootstrap: staged under %s — on a real box (-root /) it would also:\n", root)
+		fmt.Printf("  useradd --system --user-group --no-create-home --shell /usr/sbin/nologin %s\n", serviceUser)
+		fmt.Printf("  chown -R %s:%s /data /run/carlos\n", serviceUser, serviceUser)
+		fmt.Printf("  systemctl daemon-reload && systemctl enable %s\n", strings.Join(enabledUnits, " "))
+		return nil
+	}
+
+	if err := ensureServiceUser(); err != nil {
+		return err
+	}
+	// The units run as serviceUser, so it must own where they read/write
+	// (recursive, so it also fixes ownership of any data already present).
+	for _, p := range []string{dataDir, runDir} {
+		if err := chownToService(p); err != nil {
+			return err
+		}
+	}
+	if err := systemctl("daemon-reload"); err != nil {
+		return err
+	}
+	if err := systemctl(append([]string{"enable"}, enabledUnits...)...); err != nil {
+		return err
+	}
+	fmt.Printf("bootstrap: units installed, %s enabled\n", strings.Join(enabledUnits, " + "))
+	fmt.Println("  next: copy the carlos binary to /opt/carlos/carlos, stage /etc/carlos/host.env, then: systemctl start carlos-edge")
+	return nil
+}
+
+// unitNames lists every embedded unit, sorted (embed.FS ReadDir order).
+func unitNames() ([]string, error) {
+	entries, err := unitsFS.ReadDir("units")
+	if err != nil {
+		return nil, fmt.Errorf("read embedded units: %v", err)
+	}
+	names := make([]string, 0, len(entries))
+	for _, e := range entries {
+		names = append(names, e.Name())
+	}
+	return names, nil
+}
+
+// ensureServiceUser creates the locked, home-less system user the units run
+// as, idempotently.
+func ensureServiceUser() error {
+	if _, err := user.Lookup(serviceUser); err == nil {
+		return nil
+	}
+	out, err := exec.Command("useradd", "--system", "--user-group",
+		"--no-create-home", "--shell", "/usr/sbin/nologin", serviceUser).CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("create user %s: %v: %s", serviceUser, err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+// chownToService recursively gives a path to the service user.
+func chownToService(path string) error {
+	out, err := exec.Command("chown", "-R", serviceUser+":"+serviceUser, path).CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("chown %s: %v: %s", path, err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+func systemctl(args ...string) error {
+	out, err := exec.Command("systemctl", args...).CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("systemctl %s: %v: %s", strings.Join(args, " "), err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}

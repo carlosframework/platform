@@ -5,7 +5,7 @@
 
 resource "aws_security_group" "svc_pdf" {
   name        = "carlos-tito-svc-pdf"
-  description = "Gotenberg — reachable from the fleet only"
+  description = "Gotenberg, reachable from the fleet only"
   ingress {
     from_port       = 443
     to_port         = 443

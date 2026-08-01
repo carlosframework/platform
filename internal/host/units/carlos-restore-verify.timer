@@ -1,0 +1,12 @@
+# Daily restore drill for the S3 replicas — see carlos-restore-verify.service.
+# Ported from titogo's deploy/systemd/titogo-restore-verify.timer.
+[Unit]
+Description=carlos restore-verify daily timer
+
+[Timer]
+OnCalendar=daily
+RandomizedDelaySec=30min
+Persistent=true
+
+[Install]
+WantedBy=timers.target
