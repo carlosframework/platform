@@ -85,6 +85,12 @@ supersedes; outcomes stand, mechanisms defer to the platform:
 
 ## 3. Regions
 
+This table is **this deployment's region registry** (platform spec §6) —
+configuration, not platform architecture. Tito launches with five
+entries and homes its edge in IE; adding a sixth region later is a
+registry write plus a tofu `region` module instantiation, and other
+deployments (Eleven, the flagship) carry entirely different sets.
+
 | Code | AWS region | Role |
 |---|---|---|
 | `us` | us-east-1 | instance region |

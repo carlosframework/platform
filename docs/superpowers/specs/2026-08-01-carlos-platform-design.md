@@ -83,7 +83,8 @@ State hierarchy in the bucket:
     │   ├── channels        (lease-guarded pointers to releases)
     │   └── instances       (records, leases, streams, parked databases)
     ├── environment profiles (glue binding sets: sandbox, production, …)
-    └── placement pools      (shared, dedicated pools; host regions)
+    ├── region registry      (registered regions: code, location, buckets)
+    └── placement pools      (shared, dedicated pools; hosts tagged by region)
 
 ## 4. Apps, releases, and channels
 
@@ -235,6 +236,19 @@ but serves no requests: digest senders, indexers, schedulers.
 
 Hosts belong to **pools**: the `shared` pool and named dedicated pools.
 Hosts carry a **region** attribute.
+
+**Regions are deployment configuration, never platform constants.** A
+deployment's **region registry** lives in the bucket: each entry declares
+a customer-visible code (`ie`, `au`, …), its provider location, and its
+region-scoped bucket (or bucket partition). Adding a region to the mesh
+is registration plus capacity — write the registry entry, create the
+regional bucket, point hosts at the deployment — and everything
+downstream derives from the registry: the residency choices offered at
+signup, wake eligibility, relocation targets. Which region (if any)
+homes the edge/control plane is likewise a registry attribute, not a
+platform assumption. A single-region deployment is simply a registry
+with one entry; the flagship, Tito, and Eleven each carry their own
+region sets.
 
 - **Shared tier** — instances co-reside with other apps' instances on
   fleet hosts. The default; fine for E2EE apps, whose hosts hold only
