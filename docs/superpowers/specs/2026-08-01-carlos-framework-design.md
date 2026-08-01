@@ -12,10 +12,12 @@
 stress-test pass checking every section against the six source apps'
 actual code, (2) naming the framework `rastrillo` ("rake," Spanish) after
 `carlos` (reserved for the platform CLI), `flint`, `chassis`, and `dibber`
-each turned out to collide with existing Go projects (§15), (3) promoting
-localization (§9) and blob storage (§5) from open questions to
-first-class design, and (4) adding a preloaded CLAUDE.md and skill for
-scaffolded apps (§11). The code will live in
+each turned out to collide with existing Go projects (§16), (3) promoting
+localization (§10) and blob storage (§5) from open questions to
+first-class design, (4) adding a preloaded CLAUDE.md and skill for
+scaffolded apps (§12), and (5) adding an agents system (§8), grounded in
+reading Eleven's actual bot/tool-calling code rather than designed from
+scratch. The code will live in
 [`carlosframework/rastrillo`](https://github.com/carlosframework/rastrillo)
 (created 2026-08-01, currently just a README pointing back here).
 
@@ -31,7 +33,7 @@ read as one system, not two.
 A Go web framework, extracted — not designed on a whiteboard — from six apps
 (Eleven, Keymail, Woodstar, Slopbox, Kass, Tito) that kept independently
 reinventing the same shapes. Concretely, this document's job is to turn
-seven duplicated things into one shared thing:
+eight duplicated things into one shared thing:
 
 | Duplicated today (found by repo survey) | Becomes |
 |---|---|
@@ -41,7 +43,8 @@ seven duplicated things into one shared thing:
 | ECDH-P256→HKDF→AES-GCM envelope, byte-identical Go+JS in eleven and keymail, pinned only by hand-copied test vectors | `rastrillo/crypto`, one implementation each side, shared golden vectors |
 | titogo's `admin_partials.html` component vocabulary — the only app that built one, unique to it | Framework's default component library |
 | `internal/webauthn`, independently written in kass and slopbox (ES256/COSE alg -7, no attestation) | `rastrillo/webauthn` (§7) |
-| titogo's per-locale `html/template` cloning (`templatesFor(code)`, 6 locales) — the only app with real i18n, unique to it | Framework's localization system (§9) |
+| titogo's per-locale `html/template` cloning (`templatesFor(code)`, 6 locales) — the only app with real i18n, unique to it | Framework's localization system (§10) |
+| Eleven's `internal/integrations` tool registry + `internal/bot` — the only app with real agent/tool-calling, unique to it | Framework's agent system (§8) |
 
 Three things the survey found **no existing app doing at all**: a
 first-class event-sourced write model (Eleven's append-only shape is real
@@ -89,8 +92,11 @@ New, from this session's brief and the platform spec:
   bucket + N hosts + DNS" (platform spec §2) — so the framework designs
   directly against it (§5) rather than treating it as an optional extra.
 - **Convention preload is opt-out, never mandatory.** A scaffolded app
-  starts with the family's documented conventions in reach (§11) — never
+  starts with the family's documented conventions in reach (§12) — never
   silently required, always deletable.
+- **An agent is never a second consent mechanism.** Whatever gate a human
+  write already goes through (§9's confirm-page), an agent-proposed write
+  goes through the same one (§8) — never a bypass, never a parallel path.
 
 ## 3. Manifests: typed Go, TOML as sugar
 
@@ -178,8 +184,13 @@ value a person will be held to." The generator rejects a `Money` field
 typed as anything but an integer at the SQL/Go boundary.
 
 **Every `Name` and label is generated as a translation key, not a baked
-string** — see §9 for the mechanism. This applies uniformly whether the
+string** — see §10 for the mechanism. This applies uniformly whether the
 manifest is written as Go or TOML; a single-locale app never has to know.
+
+**The same field declarations that generate UI and SQL also generate an
+LLM tool schema** when an action opts in — see §8. A `Resource`'s typed
+`Column`/`Field` list is already the one source of truth; a tool
+description is a third rendering of it, not a fourth thing to maintain.
 
 **Generation is scaffolding-with-skip**, exactly as the recovered spec
 describes: the generator emits real files into `gen/` (actions, `sqlc`
@@ -216,7 +227,8 @@ func Handle(ctx *rastrillo.Ctx, w http.ResponseWriter, r *http.Request)
 `rastrillo.Ctx` carries the DB handle, logger, the identity the platform's
 blind router already resolved (§3 of the platform spec — the framework
 never re-implements auth, it *receives* identity), an event appender for
-mergeable resources (§5 below), the resolved locale (§9), and flash.
+mergeable resources (§5 below), the resolved locale (§10), **who's
+calling** (`ctx.Actor` — a human or a named agent, §8), and flash.
 
 **Multi-tenant scope.** Titogo's real handlers take a resolved scope
 beyond the fixed three arguments — `func (s *Server) handleX(w, r, ev
@@ -247,7 +259,7 @@ generated code landing in `gen/`. SQLite is the only target v1 generates
 against — Postgres/MySQL portability is the **platform's** concern at
 `carlos graduate` time (§5 of the platform spec already puts the burden on
 the app author, gated by `carlos vet`), not something the framework
-abstracts away up front. (Open question 2, §14.)
+abstracts away up front. (Open question 2, §15.)
 
 **Two store shapes**, and a manifest declares which one a `Resource` uses
 — deliberately the same word the platform manifest already uses for
@@ -352,10 +364,10 @@ is identical across eleven and keymail today and is lifted verbatim.
 **Opt-in, structurally.** An app that isn't E2EE (titogo) imports nothing
 from this package. An app that is E2EE keeps private keys client-side by
 default; server-side use of the Go half is only for apps hosting bot/
-sidecar members that hold real keys (eleven's case), matching the
-platform's sidecar serving class (§5.4 of the platform spec) exactly —
-sidecars already have their own trust domain and sealed key material, the
-framework just gives them the primitives to use it.
+sidecar members that hold real keys (eleven's case — see §8), matching
+the platform's sidecar serving class (§5.4 of the platform spec) exactly
+— sidecars already have their own trust domain and sealed key material,
+the framework just gives them the primitives to use it.
 
 ## 7. Passkeys (WebAuthn)
 
@@ -376,7 +388,97 @@ adopt passkey sign-in without ever touching E2EE; kass already pairs
 passkeys with client-side-only key handling and no server-side crypto
 core usage at all.
 
-## 8. Component vocabulary and UI generation
+## 8. Agents
+
+Two shapes, both extending pieces already designed rather than inventing
+new ones — and both grounded in Eleven's actual bot architecture
+(`internal/bot/`, `internal/integrations/`), which turns out to be the
+most sophisticated tool-calling system among the six apps: real
+LLM/tool-calling, not a fixed webhook forward, and the reason
+server-side crypto exists in §6 at all.
+
+**Actions as tools, generated from the same manifest.** Eleven's
+`internal/integrations` registry already proves the shape rastrillo needs
+for a feature like "describe your event in words, set up ticket types":
+a declarative manifest of ops (id, access `read`/`write`, args, a
+`Confirm` sentence for writes) rendered directly into LLM tool-call
+schemas, with every model-proposed call **re-validated against the same
+registry before it executes** — "its description IS the complete list of
+what each service can do." A `rastrillo.Resource`'s `List`/`Form` field
+declarations are already exactly this shape (typed fields, already the
+one source of truth for UI and SQL — §3); the generator emits a tool
+schema from them the same way it emits `html/template` and `sqlc` glue —
+at `rastrillo generate` time, not interpreted at runtime (§2). An action
+opts in with `Tool: true` (or `rastrillo.Tool{Description: "..."}` on a
+hand-written action outside a `Resource`); everything else about it —
+validation, `ctx.Scope`, the SQL it runs — is unchanged, because a tool
+call and an HTTP POST reach the identical `Handle` function (§4). This is
+what makes an in-app assistant a rastrillo-shaped feature rather than a
+bolt-on: it proposes calls against the same actions a human's form
+already posts to.
+
+**Writes stay consent-gated, reusing the confirm-page (§9), not a new
+mechanism.** Eleven's own rule, stated plainly in the bot code: every
+write-capable action is consent-gated behind a member's tap; the bot
+itself can never execute a write op — chip-proposals only, with a small
+named allowlist of exceptions Eleven calls EXECUTORS. Rastrillo already
+has the UI for exactly this: every destructive/write action already
+routes through its own confirm-page URL (§9). An agent-proposed tool call
+that writes renders that same confirm page instead of executing — the
+human taps the same button a direct user flow would show them, so the
+framework doesn't grow a second consent mechanism for AI specifically
+(§2); it reuses the one it already has. `ctx.Actor` (§4) — a small
+addition alongside `ctx.Scope`/`ctx.Locale` — records whether the caller
+was a human or a named agent, so the audit trail (kass/eleven mergeable
+event provenance, titogo's audit rows) can say so honestly, matching the
+family's own factor X: "AI is a guest with a name tag — opt-in, never
+required, always disclosed." An app can name specific actions as
+EXECUTOR-equivalent (skip the confirm-page, run immediately) but that is
+always an explicit per-action declaration, never a framework default —
+open question 7 below covers the mechanism.
+
+**Sidecar members compose existing primitives rather than needing new
+ones.** Eleven's bot is a real E2EE member: it self-provisions with a
+genuine keypair via the same invite-claim flow a human's browser uses
+(`e2ee.GenerateUserKeypair`, `POST /api/pubkey`), gets invited to threads
+exactly like a human, and its replies go through the identical
+`POST /api/messages`/WebSocket surface — "the server has no bot-specific
+surface, and only ever sees ciphertext." Every piece of that composes
+from what §6 and the platform's sidecar class (§5.4 of the platform
+spec) already provide: `rastrillo/crypto`'s invite/seal/wrap primitives
+for identity and content, and the platform's sidecar wake sources
+(**delivery** and **schedule** — Eleven's charter bots use the server's
+own scheduled-message delivery to wake themselves, not a bot-side cron:
+encrypt a tick to itself, schedule its delivery, react to it arriving
+like any other message). Nothing new is required here beyond a thin
+harness — `rastrillo.RunSidecar(...)`, generalizing the wake → read new
+events since a bookmark → decide → act loop Eleven's `Runtime.Run`
+already implements — because a sidecar's decision loop is structurally
+the same shape as a `Derive` function (§5): read events since a point,
+produce a result, the only difference being side effects (calling an
+LLM, sending a reply) instead of pure reduction.
+
+**The LLM client is hand-rolled, not an SDK** — consistent with §2's
+"stdlib first": Eleven's `internal/bot/anthropic.go` talks to the
+Anthropic Messages API directly over `net/http`, no SDK. `rastrillo/agent`
+follows the same convention rather than adding a dependency.
+
+**Two usage shapes, one underlying mechanism:**
+
+- **Synchronous, in-request** (an in-app assistant like Tito's "describe
+  your event in words"): a tool-calling loop scoped to the current
+  request's `ctx.Scope`/identity, proposing calls against the declared
+  tools, writes gated by the confirm-page as above. No new identity, no
+  wake mechanism — it runs inside the request that asked for it.
+- **Persistent, sidecar** (Eleven's bot): its own E2EE identity, wakes on
+  delivery/schedule, the same tool/confirm mechanism, plus a narrower
+  **bounded task mode** for unattended scheduled runs — Eleven's own
+  precedent (`internal/bot/task.go`): a closed tool set and a hard
+  call-count budget, no chat context, "there is no one to converse
+  with." This is the shape for the platform's own "digest senders,
+  indexers, schedulers" sidecar description (§5.4 of the platform spec).
+
+## 9. Component vocabulary and UI generation
 
 The survey found exactly one app with a real component system: titogo's
 `admin_partials.html` plus its `render`/`adminRender` entry points and
@@ -400,7 +502,7 @@ titogo's own four canonical states (**Blank → List → Show → Edit/New** —
 `rastrillo.Resource{List: ..., Form: ...}` generates all four without the
 author naming them individually. Every piece of copy these components
 render — button labels, empty-state teaching text, confirm-page phrasing
-— comes from the localization catalog (§9), not a baked-in string, so an
+— comes from the localization catalog (§10), not a baked-in string, so an
 app gets correctly-worded default components in every locale it declares,
 without writing its own microcopy for the built-in vocabulary.
 
@@ -421,13 +523,13 @@ generated page or component can be ejected into the hand-written
 `templates/` tree, and the generator stops regenerating it. One mental
 model, one mechanism, for code and markup alike.
 
-## 9. Localization
+## 10. Localization
 
 Titogo already runs real i18n in production: six locales
 (en/ga/fr/fr-informal/de/de-informal), one `html/template` set cloned per
 locale at boot (`templatesFor(code)`), each clone bound via `Funcs` to a
 locale-specific translation function. No other surveyed app has this —
-same situation as the component vocabulary in §8 — so per your direction
+same situation as the component vocabulary in §9 — so per your direction
 it becomes first-class framework design rather than an app-level open
 question.
 
@@ -440,7 +542,7 @@ empty-state teach copy, confirm-page phrasing, the help tooltip label —
 so a single-locale app gets correctly-worded components for free, with no
 catalog of its own required. An app adding a locale supplies that
 locale's catalog; missing keys fall back to the declared default locale
-during development, but `carlos vet` (§12) fails the build on a key
+during development, but `carlos vet` (§13) fails the build on a key
 present in the default locale's catalog and silently missing from a
 declared non-default one — silent fallback while iterating, loud failure
 before ship.
@@ -473,17 +575,17 @@ precedence — onto `ctx.Locale string` (§4), generalizing titogo's own
 `{{T "key"}}` / `{{Tf "key" .Args}}` for lookup with placeholder
 interpolation, bound per-clone exactly as titogo already does it.
 
-**Locale switching stays zero-JS**, consistent with §8's baseline: a
+**Locale switching stays zero-JS**, consistent with §9's baseline: a
 plain link to the same path under a different locale prefix works with no
 client-side language picker required.
 
-## 10. Dev loop and CLI
+## 11. Dev loop and CLI
 
 `rastrillo new <name>` scaffolds a fresh app: `go.mod`,
 `cmd/<name>/main.go` calling `rastrillo.Serve(...)`, empty
 `app/manifest/` + `actions/`, one starter TOML resource, `gen/` populated
 by running the generator once, and a starter `CLAUDE.md` plus preloaded
-skill (§11) — so `go build` works immediately, with no separate toolchain
+skill (§12) — so `go build` works immediately, with no separate toolchain
 step (the shipped artifact stays a single static binary, the generation
 step is a dev-time/CI-time concern whose output is committed, never a
 deploy-time one).
@@ -499,15 +601,15 @@ already specced and built in the platform repo; this document does not
 propose new deploy verbs. Today's brief mentioned `carlos app create` and
 `carlos deploy`; I'm treating that as intent rather than a literal naming
 request and mapping it onto the CLI that already exists. If new verbs
-really were wanted, that's open question 4 (§14) — say so at spec review
+really were wanted, that's open question 4 (§15) — say so at spec review
 and this section changes.
 
 `carlos vet` (platform-level, unchanged mechanism) gains framework-
 contributed checks, run via `rastrillo generate --check`: router/manifest
 collision, additive-migration check, mergeable-convergence, line-cap,
-i18n-catalog completeness (§9).
+i18n-catalog completeness (§10), agent tool/consent-gate consistency (§8).
 
-## 11. Preloaded CLAUDE.md and skill
+## 12. Preloaded CLAUDE.md and skill
 
 Per your direction: a scaffolded app should start with the family's
 conventions in reach, not waiting for the author to go find them. Both
@@ -525,7 +627,7 @@ and regenerated on a timer, never hand-edited" —
   declared locales, whether `rastrillo/crypto` is imported, the
   manifest's serving/placement declarations) — plus a pointer into `gen/`
   explaining what's generated vs. hand-written and the override-by-
-  existence rule (§3, §8). It stays truthful by construction the same way
+  existence rule (§3, §9). It stays truthful by construction the same way
   the rest of the generated tree does: wrong the moment the manifest
   changes and `rastrillo generate` hasn't run, never wrong after.
 - **Hand-written once, never touched again:** an empty "## The one rule"
@@ -537,8 +639,9 @@ and regenerated on a timer, never hand-edited" —
   generator pre-fills a suggested one-rule statement ("If the server is
   compromised, the attacker gets nothing") as a starting point the author
   confirms or overrides — never silently assumed, since Tito's own
-  deliberate server-trust exception (§6 of `carlosframework/skills`)
-  proves this has to stay a real choice, not a default nobody looked at.
+  deliberate server-trust exception (`carlosframework/skills`, "The one
+  rule comes first") proves this has to stay a real choice, not a default
+  nobody looked at.
 
 **Preloaded skill.** `rastrillo new` also installs
 [`carlosframework/skills`](https://github.com/carlosframework/skills)
@@ -559,11 +662,11 @@ which is the skill's own guiding principle 4 ("rules are mechanical, not
 remembered") applied to itself. For a rastrillo app, what the skill keeps
 teaching is what code genuinely can't encode: the one-rule-first
 discipline, dated-and-attributed settled decisions, the git/PR/canary
-workflow, authorship marking, and the "common mistakes" table. The
-installed skill reference should note this distinction rather than
-silently duplicate rules the generator already enforces — a follow-up
-edit to `carlosframework/skills` itself, out of this document's scope but
-worth flagging here so it isn't lost.
+workflow, authorship marking, and the "common mistakes" table. **This
+follow-up edit has already been made** — `carlosframework/skills` PR #2
+adds exactly this distinction, tagging what rastrillo (and separately,
+the now-live platform) automates inline, rather than let the skill and
+this framework silently say the same thing twice.
 
 **Opt-out.** `rastrillo new --no-claude-md` skips the starter file;
 `rastrillo new --no-skill` skips the plugin install. Both default on.
@@ -571,7 +674,7 @@ Either can also just be deleted after scaffolding — nothing depends on
 them being present, the same opt-in-never-required posture the crypto
 core (§6) and event-sourcing (§5) already hold.
 
-## 12. Testing and guard rails
+## 13. Testing and guard rails
 
 - **Collision check fails the build** — any hand-written and generated
   path landing on the same route or same file.
@@ -579,7 +682,7 @@ core (§6) and event-sourcing (§5) already hold.
   per JS module, 600 for a coordinator-role file (`store.js`), "caps only
   ratchet down." That's the number this framework carries forward for any
   generated or hand-written JS. No equivalent per-file Go cap was found in
-  the surveyed repos — left as open question 5 (§14) rather than invented.
+  the surveyed repos — left as open question 5 (§15) rather than invented.
 - **Mergeable convergence** — N writers, randomized event interleavings,
   one required final state, reusing the exact invariant the platform spec
   already tests at the storage layer (§9 of the platform spec), now
@@ -588,12 +691,17 @@ core (§6) and event-sourcing (§5) already hold.
   if either drifts.
 - **i18n catalog completeness** — `carlos vet` fails on any key present in
   the default locale's catalog but missing from a declared non-default
-  one (§9).
+  one (§10).
+- **Agent write-bypass check** — a build-time assertion that no
+  `Tool`-flagged write action skips the confirm-page path (§9) unless
+  explicitly declared an EXECUTOR (§8) — the mechanical form of §2's "an
+  agent is never a second consent mechanism," so the rule can't quietly
+  rot into a convention nobody checks.
 - **Zero-JS gate** — a headless-browser pass with JavaScript disabled, on
   top of the platform's existing headless-browser console-error gate
   (§9 of the platform spec).
 
-## 13. Non-goals (v1)
+## 14. Non-goals (v1)
 
 - No plugin/hook/registry system, no runtime scripting (Yaegi or
   otherwise), no reflection-driven routing — the recovered spec's
@@ -603,16 +711,19 @@ core (§6) and event-sourcing (§5) already hold.
   screen.
 - No forced E2EE, no forced event-sourcing — both are per-`Resource`
   choices, not framework-wide postures.
-- No new deploy CLI verbs (§10) pending confirmation.
+- No new deploy CLI verbs (§11) pending confirmation.
 - No cross-engine query abstraction; SQLite-only generation, Postgres
   handled at the platform's graduation boundary.
 - No pluralization/ICU-style grammar rules in the localization catalog
-  (§9) — flat key → string only, v1. Complex plural/gender rules are left
-  to an app's own catalog conventions until a real need surfaces one.
-- No forced skill or CLAUDE.md content (§11) — both are opt-out
+  (§10) — flat key → string only, v1. Complex plural/gender rules are
+  left to an app's own catalog conventions until a real need surfaces one.
+- No forced skill or CLAUDE.md content (§12) — both are opt-out
   scaffolding, not framework behavior anything else depends on.
+- No agent bypass of the confirm-page/consent mechanism (§8/§9) — v1
+  does not add a "trusted agent" write path beyond the same explicit,
+  per-action EXECUTOR declaration Eleven already uses.
 
-## 14. Open questions
+## 15. Open questions
 
 1. **TOML library.** A minimal dependency (e.g. BurntSushi/toml) needs
    vetting against the "no needless dependency" ethos, or a small decoder
@@ -634,12 +745,27 @@ core (§6) and event-sourcing (§5) already hold.
 6. **Skill versioning.** Does `rastrillo new` pin a specific
    `carlosframework/skills` plugin version, and who bumps it as the
    framework and the skill evolve on separate schedules? Related: the
-   generated CLAUDE.md's "shape" table (§11) needs stable, low-diff
+   generated CLAUDE.md's "shape" table (§12) needs stable, low-diff
    output from `rastrillo generate` — worth its own idempotency test
-   alongside the router/manifest generation tests (§12), so re-running
+   alongside the router/manifest generation tests (§13), so re-running
    generate without a manifest change produces a byte-identical file.
+7. **EXECUTOR declaration mechanism.** Eleven names specific ops
+   (`create_app`, `create_bot`, `create_view`, memory) that skip
+   confirm-gating, decided in application code. Does rastrillo need a
+   manifest-level way to mark an action agent-executable-without-
+   confirmation (`Tool{Executor: true}`?), or does that stay an
+   app-level decision entirely outside the framework's vocabulary?
+8. **LLM provider scope.** Eleven's `internal/bot/anthropic.go` targets
+   the Anthropic Messages API directly, hand-rolled, no SDK. Does
+   `rastrillo/agent` do the same (Anthropic-only, matching the one real
+   precedent) or abstract over providers from day one — and if the
+   latter, does that abstraction conflict with "hand-roll instead of
+   importing SDKs" (§2, `carlosframework/skills`)?
+9. **Bounded-task defaults.** Eleven's unattended tool-call budget
+   defaults to 6, caps at 16 (`internal/bot/task.go`). Framework
+   defaults, or an app-declared number per sidecar?
 
-## 15. Naming
+## 16. Naming
 
 The framework needed a name distinct from `carlos` (correctly reserved for
 the platform CLI). In order, and why each fell through before landing:
@@ -666,7 +792,7 @@ the platform CLI). In order, and why each fell through before landing:
    claimed, a nod to `Carlos` itself — `Carlos` is Portuguese, not
    Spanish.) Checked clean of Go-framework collisions on its own merits.
 
-## 16. Provenance
+## 17. Provenance
 
 Extracted from the same six systems as the platform (Eleven, Keymail,
 Woodstar, Slopbox, Kass, Tito), synthesizing two brainstorming sessions:
@@ -678,13 +804,13 @@ came out of that pass) and an earlier one recovered from a gist
 (~mid-2026), which established the codegen, override-by-existence, and
 filesystem-routing model this document builds on rather than replaces.
 
-A third pass (still 2026-08-01) promoted localization (§9) and blob
+A third pass (still 2026-08-01) promoted localization (§10) and blob
 storage (§5) from open questions to first-class design: i18n because
 default component copy needs to be translatable from day one, not bolted
 on; blobs because the platform's bucket-first architecture means object
 storage can safely be assumed present from day one, not deferred.
 
-A fourth pass added the preloaded CLAUDE.md and skill (§11), grounded in
+A fourth pass added the preloaded CLAUDE.md and skill (§12), grounded in
 reading `carlosframework/skills` directly rather than assumed — its
 `building-carlos-apps` skill turns out to already state, in prose, a
 meaningful fraction of what this framework now enforces as generated
@@ -692,3 +818,14 @@ code, which is itself evidence the extraction is pointed the right
 direction. The code will live in
 [`carlosframework/rastrillo`](https://github.com/carlosframework/rastrillo),
 created during this same pass, resolving what had been open question 5.
+That pass's follow-up — updating the skill itself to say what rastrillo
+now automates — was carried out as `carlosframework/skills` PR #2.
+
+A fifth pass added the agents system (§8), prompted by a direct question
+("should rastrillo cover embedding AI agents — Eleven's bot, or a Tito
+'describe your event in words' feature") rather than by the original
+survey. Reading Eleven's `internal/bot` and `internal/integrations`
+directly, rather than assuming their shape from the earlier summary-level
+survey, found real tool-calling infrastructure — not a simple webhook
+forward — which changed this from a from-scratch design into another
+extraction, consistent with everything else in this document.
