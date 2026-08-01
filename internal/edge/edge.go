@@ -1,0 +1,449 @@
+// Package edge is the deployment host's front door: TLS termination
+// (autocert), a host→backend reverse proxy, and a live-reloading route table.
+//
+// Ported from Eleven's router.go (elevenmessenger/messenger: router.go;
+// design in its docs/instance-router.md) — the identity-free shape: the
+// atomically-swapped host→upstream map, the retrying unix dialer that masks
+// instance restarts, autocert with the route table as HostPolicy, the
+// registry fingerprint watcher, SIGHUP reload, the unknown-host fallback, and
+// the hibernation-activator hook — with titogo internal/carlos/router.go's
+// additions carried in: -dev (plain-HTTP mode, so multi-instance routing runs
+// locally with no DNS/TLS) and the first-observed-fingerprint reload. Dropped
+// on port: titogo's Stripe relay, auth/identity, root-domain platformIndex;
+// Eleven's mesh and wildcard DNS-01 certs. New here: TCP upstreams (Route.Addr)
+// so whole-app tenants sit behind the edge without unix-socket support, and
+// the static serving class stub (static.go).
+package edge
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"log"
+	"net"
+	"net/http"
+	"net/http/httputil"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"sync/atomic"
+	"syscall"
+	"time"
+
+	"golang.org/x/crypto/acme/autocert"
+
+	"github.com/carlosframework/platform/internal/registry"
+)
+
+// Activator is the hibernation seam (implemented by the activator package):
+// given a hibernate-flagged instance route, it wakes (or joins an in-progress
+// wake of) the backing process before letting the request through, and
+// reports whether it wrote the response. nil = no hibernation, pure proxy.
+type Activator interface {
+	ServeHTTP(w http.ResponseWriter, r *http.Request, rt registry.Route, proxy http.Handler) bool
+	RetireExcept(keep map[string]bool)
+}
+
+// Edge terminates TLS (autocert) and reverse-proxies each configured host to
+// its backend. The host→backend map is swapped atomically, so reloads and
+// zero-downtime deploys never drop a live connection.
+type Edge struct {
+	reg       *registry.Registry
+	upstreams atomic.Pointer[map[string]upstream]
+	// act, when non-nil, is the hibernation activator: hibernate-flagged
+	// instance routes stop being always-on backends and become on-demand
+	// processes woken per request. Nil keeps the proxy-only behavior; with it
+	// set, unflagged routes are still proxied straight (the flag is per host).
+	act Activator
+	// fallbackURL, when set, is where requests for unknown hosts are redirected
+	// (e.g. the apex marketing site) instead of a bare 404 — a wildcard DNS
+	// record then makes typo'd or retired subdomains land somewhere useful. Note
+	// the limit: over HTTPS this only helps hosts that still HAVE a cert (e.g. a
+	// removed instance); a never-served host fails the TLS handshake first,
+	// because HostPolicy refuses to mint certs for unknown hosts (anything else
+	// would let strangers burn the ACME rate limit). The :80 path always works.
+	fallbackURL string
+}
+
+// upstream is one served host: the handler for its backend, plus — when the
+// activator manages it — the route itself, so a request can trigger the wake.
+type upstream struct {
+	proxy http.Handler
+	route registry.Route
+	// hibernating marks an activator-managed instance: the edge itself knows
+	// whether its process is live (it's the edge's child), so "dead backend"
+	// detection is the activator's state table, not a failed dial.
+	hibernating bool
+}
+
+// New builds an Edge over reg and performs the startup reload. act may be nil
+// (no hibernation).
+func New(reg *registry.Registry, act Activator) (*Edge, error) {
+	e := &Edge{reg: reg, act: act}
+	if err := e.Reload(); err != nil {
+		return nil, err
+	}
+	return e, nil
+}
+
+// Reload rebuilds the host→backend map from the registry and swaps it in
+// atomically. Safe to call while serving.
+func (e *Edge) Reload() error {
+	routes, err := e.reg.List()
+	if err != nil {
+		return err
+	}
+	m := make(map[string]upstream, len(routes))
+	// The hosts the activator should manage after this reload — feeds both the
+	// per-upstream gate and the retire pass below.
+	managed := make(map[string]bool)
+	for _, t := range routes {
+		// Only serve ready routes: a 'creating'/'failed' entry has no working
+		// backend, so proxying it would just stall → 502 — AND, since Allowed
+		// is the autocert HostPolicy, serving it would burn an ACME issuance
+		// on a host that can't answer yet.
+		if t.Status != "ready" {
+			continue
+		}
+		var proxy http.Handler
+		switch {
+		case t.Socket != "":
+			proxy = unixProxy(t.Socket)
+		case t.Addr != "":
+			proxy = tcpProxy(t.Addr)
+		case t.Kind == "static":
+			proxy = staticHandler(t)
+		default:
+			continue // no backend to reach
+		}
+		// Hibernation is per-host: only an instance whose route carries the
+		// hibernate flag is activator-managed; unflagged instances and sibling
+		// services are proxied straight. With an activator wired but no route
+		// flagged, the edge therefore behaves exactly as it does without one —
+		// so the binary + env can ship fleet-wide first, and the flag flips
+		// one instance at a time.
+		hib := e.act != nil && t.Kind == "instance" && t.Hibernate
+		if hib {
+			managed[t.Host] = true
+		}
+		m[t.Host] = upstream{proxy: proxy, route: t, hibernating: hib}
+	}
+	e.upstreams.Store(&m)
+	// Reconcile the activator with the new route set: a host un-flagged (or
+	// removed) since the last reload may still have a live child holding its
+	// socket and lease — retire it so a systemd unit can take over cleanly.
+	// After the map swap above, so no new request re-enters the activator for
+	// a host being retired.
+	if e.act != nil {
+		e.act.RetireExcept(managed)
+	}
+	return nil
+}
+
+func (e *Edge) current() map[string]upstream {
+	if p := e.upstreams.Load(); p != nil {
+		return *p
+	}
+	return nil
+}
+
+// Allowed reports whether host is configured — used as the autocert
+// HostPolicy, so a certificate is only ever requested for a host we serve.
+func (e *Edge) Allowed(host string) bool {
+	_, ok := e.current()[host]
+	return ok
+}
+
+func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	host := r.Host
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	up, ok := e.current()[host]
+	if !ok {
+		e.unknownHost(w, r)
+		return
+	}
+	if up.hibernating {
+		// Wake (or join an in-progress wake) before proxying; the activator
+		// also stamps this request's activity for the idle clock. Note a bare
+		// TLS handshake never wakes anything — only a proxied request does.
+		if e.act.ServeHTTP(w, r, up.route, up.proxy) {
+			return
+		}
+	}
+	up.proxy.ServeHTTP(w, r)
+}
+
+// unknownHost answers a request for a host we don't serve: a redirect to the
+// fallback (302 — a typo'd host must not be cached as permanently moved), or
+// the classic 404 when no fallback is configured.
+func (e *Edge) unknownHost(w http.ResponseWriter, r *http.Request) {
+	if e.fallbackURL != "" {
+		http.Redirect(w, r, e.fallbackURL, http.StatusFound)
+		return
+	}
+	http.Error(w, "unknown host", http.StatusNotFound)
+}
+
+// Watch polls the registry for writes from other processes (`carlos add`
+// etc., without needing rights to signal us) every 2s and reloads on change.
+// It polls a cheap fingerprint of the routes table rather than PRAGMA
+// data_version: the pragma proved blind to cross-process commits on Eleven's
+// production box (a modernc/sqlite WAL-visibility quirk under long-lived
+// connections). registry.Fingerprint opens a FRESH connection per poll — a
+// brand-new connection reads the latest committed state by construction
+// (see registry.List's comment for the stale-WAL-snapshot history). Opening
+// SQLite costs about a millisecond; at one poll every two seconds that is
+// nothing. Returns when stop closes; SIGHUP-forced reloads live in Run.
+func (e *Edge) Watch(stop <-chan struct{}) {
+	log.Printf("edge: registry watcher armed (2s fingerprint poll)")
+	// No baseline-only first tick: the first observed fingerprint also
+	// triggers a reload, so a route added between the edge's startup reload
+	// and this poll can't be silently baselined away. (Eleven's version has
+	// that gap; one redundant reload at startup is the cost of closing it.)
+	var last string
+	errs := 0
+	tick := time.NewTicker(2 * time.Second)
+	defer tick.Stop()
+	for {
+		select {
+		case <-stop:
+			return
+		case <-tick.C:
+		}
+		fp, err := e.reg.Fingerprint()
+		if err != nil {
+			errs++
+			if errs == 1 || errs%300 == 0 {
+				log.Printf("edge: registry-watch poll error (#%d): %v", errs, err)
+			}
+			continue
+		}
+		errs = 0
+		if fp == last {
+			continue
+		}
+		last = fp
+		if err := e.Reload(); err != nil {
+			log.Printf("edge: registry-watch reload failed: %v", err)
+			continue
+		}
+		log.Printf("edge: registry changed — reloaded (%d route(s))", len(e.current()))
+	}
+}
+
+// unixProxy reverse-proxies to a backend listening on a unix socket,
+// preserving the client's Host header (so the backend sees the real hostname)
+// and passing WebSocket upgrades straight through.
+func unixProxy(socketPath string) *httputil.ReverseProxy {
+	dialer := &net.Dialer{}
+	return &httputil.ReverseProxy{
+		Rewrite: func(pr *httputil.ProxyRequest) {
+			pr.SetXForwarded()
+			pr.Out.URL.Scheme = "http"
+			pr.Out.URL.Host = "carlos" // placeholder; the unix dialer ignores it
+			pr.Out.Host = pr.In.Host   // backend sees the real hostname
+		},
+		Transport: &http.Transport{
+			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				return dialUnixWithRetry(ctx, dialer, socketPath)
+			},
+			// Bound idle keep-alives so proxies replaced on reload don't leak
+			// their pooled connections + reader goroutines on the long-running
+			// edge.
+			MaxIdleConns:    32,
+			IdleConnTimeout: 90 * time.Second,
+		},
+	}
+}
+
+// tcpProxy reverse-proxies to a TCP upstream at http://addr with the same
+// Host preservation and idle bounds as unixProxy — this is what lets
+// whole-app tenants sit behind the edge without unix-socket support.
+func tcpProxy(addr string) *httputil.ReverseProxy {
+	return &httputil.ReverseProxy{
+		Rewrite: func(pr *httputil.ProxyRequest) {
+			pr.SetXForwarded()
+			pr.Out.URL.Scheme = "http"
+			pr.Out.URL.Host = addr
+			pr.Out.Host = pr.In.Host // backend sees the real hostname
+		},
+		Transport: &http.Transport{
+			MaxIdleConns:    32,
+			IdleConnTimeout: 90 * time.Second,
+		},
+	}
+}
+
+// dialUnixWithRetry masks the brief gap during an instance restart: while the
+// old process has exited and the new one hasn't rebound the socket, dials fail
+// with ENOENT/ECONNREFUSED. Retry those for a short window so no in-flight
+// request is dropped; any other error fails fast. The window must exceed a
+// deploy's socket-absent gap — the instance drain (10s) plus rebind — so an
+// in-flight request is never 502'd mid-deploy; a sustained-down backend hangs
+// this long before 502 (rare: systemd Restart=always makes "down" transient).
+func dialUnixWithRetry(ctx context.Context, d *net.Dialer, socketPath string) (net.Conn, error) {
+	const window = 13 * time.Second
+	deadline := time.Now().Add(window)
+	for {
+		conn, err := d.DialContext(ctx, "unix", socketPath)
+		if err == nil {
+			return conn, nil
+		}
+		if ctx.Err() != nil || !isRetryableDialErr(err) || time.Now().After(deadline) {
+			return nil, err
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+}
+
+func isRetryableDialErr(err error) bool {
+	return errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.ENOENT)
+}
+
+// Run is the `carlos edge` verb: the shared front door for every instance,
+// sibling service, and static site on the box.
+func Run(args []string) {
+	dataDir := envOr("CARLOS_DATA_DIR", "/data")
+	fs := flag.NewFlagSet("edge", flag.ExitOnError)
+	registryPath := fs.String("registry", filepath.Join(dataDir, "registry.db"), "registry SQLite path (default $CARLOS_DATA_DIR/registry.db)")
+	acmeCache := fs.String("acme-cache", filepath.Join(dataDir, "acme"), "autocert certificate cache dir (default $CARLOS_DATA_DIR/acme)")
+	httpsAddr := fs.String("https", ":443", "HTTPS listen address")
+	httpAddr := fs.String("http", ":80", "HTTP listen address (ACME HTTP-01 challenge + redirect to https; in -dev mode, the only listener)")
+	fallbackURL := fs.String("fallback", "", "redirect requests for unknown hosts here, e.g. an apex marketing site; empty keeps the plain 404")
+	dev := fs.Bool("dev", false, "plain-HTTP mode: serve routes on -http with no TLS/ACME (local development only)")
+	_ = fs.Parse(args)
+
+	reg, err := registry.Open(*registryPath)
+	if err != nil {
+		log.Fatalf("edge: open registry %s: %v", *registryPath, err)
+	}
+
+	// No activator yet: `carlos edge` is the pure-proxy role; the hibernation
+	// activator arrives with `carlos agent` (edge + activator in one process).
+	e, err := New(reg, nil)
+	if err != nil {
+		log.Fatalf("edge: load routes: %v", err)
+	}
+	e.fallbackURL = *fallbackURL
+
+	go e.Watch(make(chan struct{})) // process-lifetime; never stopped
+
+	// Reload routes on SIGHUP too (an operator's explicit "now").
+	sighup := make(chan os.Signal, 1)
+	signal.Notify(sighup, syscall.SIGHUP)
+	go func() {
+		for range sighup {
+			if err := e.Reload(); err != nil {
+				log.Printf("edge: reload failed: %v", err)
+				continue
+			}
+			log.Printf("edge: reloaded (%d route(s))", len(e.current()))
+		}
+	}()
+
+	stop := make(chan os.Signal, 1)
+	signal.Notify(stop, syscall.SIGTERM, syscall.SIGINT)
+
+	if *dev {
+		// ReadHeaderTimeout guards against Slowloris-style slow-header
+		// connection exhaustion. No ReadTimeout/WriteTimeout — those would
+		// break long-lived proxied WebSockets.
+		srv := &http.Server{Addr: *httpAddr, Handler: e, ReadHeaderTimeout: 10 * time.Second}
+		go func() {
+			log.Printf("edge: DEV MODE — plain HTTP, serving %d route(s) on %s (registry %s)",
+				len(e.current()), *httpAddr, *registryPath)
+			if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+				log.Fatalf("edge: http listener %s: %v", *httpAddr, err)
+			}
+		}()
+		<-stop
+		log.Printf("edge: draining and shutting down")
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(ctx)
+		return
+	}
+
+	certCache, err := newCertCache(*acmeCache)
+	if err != nil {
+		log.Fatalf("edge: %v", err)
+	}
+
+	m := &autocert.Manager{
+		Prompt: autocert.AcceptTOS,
+		Cache:  certCache,
+		HostPolicy: func(_ context.Context, host string) error {
+			if e.Allowed(host) {
+				return nil
+			}
+			return fmt.Errorf("acme: host %q not in registry", host)
+		},
+	}
+	// Per-host HTTP-01 only for now. When per-tenant subdomains outgrow the
+	// Let's Encrypt per-domain rate limit (~50 new certs/week), Eleven's
+	// wildcard.go (ACME DNS-01) drops in here, wrapping tlsCfg.GetCertificate.
+	tlsCfg := m.TLSConfig()
+
+	// The non-ACME :80 handler. Known hosts get the classic redirect to https
+	// (GET/HEAD only, 302); unknown hosts go to the fallback URL instead of a
+	// redirect into a doomed TLS handshake (no cert will ever exist for them).
+	httpFallback := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		host := r.Host
+		if h, _, err := net.SplitHostPort(host); err == nil {
+			host = h
+		}
+		if !e.Allowed(host) {
+			e.unknownHost(w, r)
+			return
+		}
+		if r.Method != "GET" && r.Method != "HEAD" {
+			http.Error(w, "Use HTTPS", http.StatusBadRequest)
+			return
+		}
+		http.Redirect(w, r, "https://"+host+r.URL.RequestURI(), http.StatusFound)
+	})
+
+	// ReadHeaderTimeout guards the public front door against Slowloris-style
+	// slow-header connection exhaustion. No ReadTimeout/WriteTimeout — those
+	// would break long-lived proxied WebSockets.
+	httpSrv := &http.Server{Addr: *httpAddr, Handler: m.HTTPHandler(httpFallback), ReadHeaderTimeout: 10 * time.Second}
+	httpsSrv := &http.Server{Addr: *httpsAddr, Handler: e, TLSConfig: tlsCfg, ReadHeaderTimeout: 10 * time.Second}
+
+	// :80 serves the ACME HTTP-01 challenge and redirects everything else.
+	go func() {
+		if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+			log.Fatalf("edge: http listener %s: %v", *httpAddr, err)
+		}
+	}()
+	go func() {
+		log.Printf("edge: serving %d route(s) on %s (registry %s, acme cache %s)",
+			len(e.current()), *httpsAddr, *registryPath, *acmeCache)
+		if err := httpsSrv.ListenAndServeTLS("", ""); err != nil && err != http.ErrServerClosed {
+			log.Fatalf("edge: https listener %s: %v", *httpsAddr, err)
+		}
+	}()
+
+	// Graceful shutdown on SIGTERM/SIGINT (e.g. an edge binary upgrade): stop
+	// accepting and drain in-flight HTTP before exiting. Proxied WebSockets are
+	// hijacked (not drained); they reconnect through the new edge.
+	<-stop
+	log.Printf("edge: draining and shutting down")
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	_ = httpsSrv.Shutdown(ctx)
+	_ = httpSrv.Shutdown(ctx)
+}
+
+func envOr(key, fallback string) string {
+	if v := os.Getenv(key); v != "" {
+		return v
+	}
+	return fallback
+}

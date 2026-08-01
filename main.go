@@ -7,6 +7,7 @@ import (
 	"log"
 	"os"
 
+	"github.com/carlosframework/platform/internal/edge"
 	"github.com/carlosframework/platform/internal/version"
 )
 
@@ -16,11 +17,12 @@ func main() {
 		os.Exit(2)
 	}
 	cmd, args := os.Args[1], os.Args[2:]
-	_ = args
 	switch cmd {
 	case "version":
 		fmt.Printf("carlos %s\n", version.Build)
-	case "edge", "agent", "add", "remove", "instances",
+	case "edge":
+		edge.Run(args)
+	case "agent", "add", "remove", "instances",
 		"ship", "promote", "channels", "canary",
 		"bootstrap", "ops", "vet":
 		log.Fatalf("not implemented: %s", cmd)
