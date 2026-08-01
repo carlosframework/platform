@@ -7,10 +7,10 @@
 # subdomain points here. oncarlos.com is NOT yet registered — the wildcard
 # block below activates once it exists in DNSimple (operator queue).
 
-# platform.carlosframework.com: the carlosframework.com zone lives in a
-# DIFFERENT DNSimple account than the Team Tito token can reach — the
-# operator adds that A record (-> the flagship EIP) by hand, or moves the
-# zone. Recorded in the operator queue.
+# platform.carlosframework.com: the carlosframework.com zone lives in the
+# Paul Campbell DNSimple account (285), not the Team Tito account this
+# stack's provider uses — the A record (-> the flagship EIP) was created
+# there directly on 2026-08-01 and is managed outside this state.
 
 # oncarlos.com registered 2026-08-01 in account 74881 (registration
 # id 557301, auto-renew, whois privacy).
