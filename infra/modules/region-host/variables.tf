@@ -43,6 +43,18 @@ variable "ssm_parameter_arn" {
   type        = string
 }
 
+variable "extra_ingress" {
+  description = "Additional ingress rules beyond the standard 80/443 (e.g. tcp/25 for a host running an inbound MX). The SG uses in-line rules, so extra rules MUST come through here — a standalone aws_vpc_security_group_ingress_rule in the root would fight the in-line set and be stripped on every apply."
+  type = list(object({
+    description = string
+    from_port   = number
+    to_port     = number
+    protocol    = string
+    cidr_blocks = list(string)
+  }))
+  default = []
+}
+
 variable "ami_name_pattern" {
   description = "AMI name filter for the host image."
   type        = string
