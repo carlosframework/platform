@@ -159,8 +159,8 @@ func TestConsoleE2E(t *testing.T) {
 	if status, loc, _ := get(t, c, fx.ts.URL+"/apps"); status != http.StatusFound || loc != "/" {
 		t.Fatalf("signed-out /apps = %d -> %q, want 302 -> /", status, loc)
 	}
-	if _, _, body := get(t, c, fx.ts.URL+"/"); !strings.Contains(body, "Continue with Keymail") {
-		t.Fatal("landing page is missing the continue button")
+	if _, _, body := get(t, c, fx.ts.URL+"/"); !strings.Contains(body, "Sign in with Keymail") {
+		t.Fatal("landing page is missing the sign-in button")
 	}
 
 	signUp(t, fx, c, "code-1")
