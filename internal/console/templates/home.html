@@ -1,0 +1,10 @@
+{{define "home"}}{{template "top" .}}
+<h1>The CARLOS platform console</h1>
+<p class="lede">Your apps, their live routes, and their release channels — signed in with nothing but your keymail address.</p>
+{{if .Error}}<p class="error">{{.Error}}</p>{{end}}
+<form class="signin" method="post" action="/auth/continue">
+  <input type="text" name="address" placeholder="you@keymail.dev" autocomplete="email">
+  <button type="submit">Continue with Keymail</button>
+</form>
+<p class="small">First time here? Leave the address empty (or <a href="/auth/signin">go straight to Keymail</a>) — you approve the console once in your Keymail, and that single approval is the whole sign-up. Returning with your address? We deliver a single-use sign-in link to your Keymail <strong>Apps</strong> inbox. Either way: no password, and you can revoke the console from Keymail at any time.</p>
+{{template "bottom" .}}{{end}}

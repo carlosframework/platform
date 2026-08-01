@@ -1,0 +1,134 @@
+// Command console is the CARLOS platform console — the app behind
+// https://platform.carlosframework.com. Sign up / sign in with Keymail, see
+// your apps and their live platform state. Read-only against platform state
+// in this slice.
+//
+// Verbs:
+//
+//	console serve                      run the HTTP server
+//	console grant <address> <app>      make address an owner of app
+//	console revoke <address> <app>     remove that ownership
+//	console owners                     list every owner and their apps
+//
+// serve reads: CONSOLE_ADDR (default 127.0.0.1:8090), CONSOLE_DB (default
+// /data/console/console.db), CONSOLE_ORIGIN (required, e.g.
+// https://platform.carlosframework.com), CONSOLE_KEYMAIL (default
+// https://keymail.dev), CARLOS_REGISTRY (default /data/registry.db),
+// CARLOS_DEPLOYMENT_BUCKET or CARLOS_DEPLOYMENT_DIR, CARLOS_RELEASE_PUBKEY.
+// grant/revoke/owners need only CONSOLE_DB.
+package main
+
+import (
+	"context"
+	"fmt"
+	"log"
+	"net/http"
+	"os"
+	"sort"
+	"strings"
+
+	"github.com/carlosframework/platform/internal/console"
+	"github.com/carlosframework/platform/internal/release"
+)
+
+func main() {
+	log.SetFlags(0)
+	if len(os.Args) < 2 {
+		usage()
+	}
+	switch os.Args[1] {
+	case "serve":
+		serve()
+	case "grant", "revoke":
+		if len(os.Args) != 4 {
+			log.Fatalf("usage: console %s <address> <app>", os.Args[1])
+		}
+		st := openConsoleDB()
+		var err error
+		if os.Args[1] == "grant" {
+			err = st.Grant(os.Args[2], os.Args[3])
+		} else {
+			err = st.Revoke(os.Args[2], os.Args[3])
+		}
+		if err != nil {
+			log.Fatal(err)
+		}
+	case "owners":
+		st := openConsoleDB()
+		owners, err := st.Owners()
+		if err != nil {
+			log.Fatal(err)
+		}
+		addrs := make([]string, 0, len(owners))
+		for a := range owners {
+			addrs = append(addrs, a)
+		}
+		sort.Strings(addrs)
+		for _, a := range addrs {
+			fmt.Printf("%s\t%s\n", a, strings.Join(owners[a], " "))
+		}
+	default:
+		usage()
+	}
+}
+
+func usage() {
+	log.Fatal("usage: console serve | grant <address> <app> | revoke <address> <app> | owners")
+}
+
+func serve() {
+	origin := strings.TrimSuffix(os.Getenv("CONSOLE_ORIGIN"), "/")
+	if origin == "" {
+		log.Fatal("set CONSOLE_ORIGIN (e.g. https://platform.carlosframework.com)")
+	}
+	pub, err := release.ParsePublicKey(os.Getenv("CARLOS_RELEASE_PUBKEY"), "CARLOS_RELEASE_PUBKEY")
+	if err != nil {
+		log.Fatal(err)
+	}
+	st := openConsoleDB()
+	srv, err := console.NewServer(console.Config{
+		Origin:     origin,
+		Keymail:    envOr("CONSOLE_KEYMAIL", "https://keymail.dev"),
+		Registry:   envOr("CARLOS_REGISTRY", "/data/registry.db"),
+		Releases:   openStore(),
+		ReleasePub: pub,
+	}, st)
+	if err != nil {
+		log.Fatal(err)
+	}
+	addr := envOr("CONSOLE_ADDR", "127.0.0.1:8090")
+	log.Printf("console: %s listening on %s", origin, addr)
+	log.Fatal(http.ListenAndServe(addr, srv))
+}
+
+func openConsoleDB() *console.Store {
+	st, err := console.Open(envOr("CONSOLE_DB", "/data/console/console.db"))
+	if err != nil {
+		log.Fatal(err)
+	}
+	return st
+}
+
+// openStore mirrors the carlos CLI's ~10-line store-open helper (cli.go);
+// duplicated here because cmd/console cannot import package main.
+func openStore() release.Store {
+	if b := os.Getenv("CARLOS_DEPLOYMENT_BUCKET"); b != "" {
+		s, err := release.NewS3Store(context.Background(), b)
+		if err != nil {
+			log.Fatal(err)
+		}
+		return s
+	}
+	if d := os.Getenv("CARLOS_DEPLOYMENT_DIR"); d != "" {
+		return release.NewDirStore(d)
+	}
+	log.Fatal("set CARLOS_DEPLOYMENT_BUCKET (S3) or CARLOS_DEPLOYMENT_DIR (local)")
+	return nil
+}
+
+func envOr(k, def string) string {
+	if v := os.Getenv(k); v != "" {
+		return v
+	}
+	return def
+}

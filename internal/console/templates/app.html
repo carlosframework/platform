@@ -1,0 +1,44 @@
+{{define "app"}}{{template "top" .}}
+<h1>{{.Detail.App}}</h1>
+
+<h2>Routes</h2>
+{{if .Detail.Routes}}
+<div class="tablewrap">
+<table>
+  <tr><th>Host</th><th>Kind</th><th>Status</th><th>Version</th><th>Channel</th><th>Hibernate</th></tr>
+  {{range .Detail.Routes}}
+  <tr>
+    <td><code>{{.Host}}</code></td>
+    <td>{{.Kind}}</td>
+    <td>{{.Status}}</td>
+    <td>{{if .Version}}<code>{{.Version}}</code>{{else}}—{{end}}</td>
+    <td>{{.Channel}}</td>
+    <td>{{if .Hibernate}}yes{{else}}—{{end}}</td>
+  </tr>
+  {{end}}
+</table>
+</div>
+{{else}}<p class="small">No routes yet.</p>{{end}}
+
+<h2>Channels</h2>
+{{if .Detail.Channels}}
+<div class="tablewrap">
+<table>
+  <tr><th>Channel</th><th>Version</th><th>Promoted</th><th>Bake</th></tr>
+  {{range .Detail.Channels}}
+  <tr>
+    <td>{{.Name}}</td>
+    {{if .Err}}
+    <td colspan="3" class="error">{{.Err}}</td>
+    {{else}}
+    <td><code>{{.Version}}</code></td>
+    <td>{{fmtTime .PromotedAt}}</td>
+    <td>{{if .BakedUntil.IsZero}}live{{else}}bakes until ~{{fmtTime .BakedUntil}}{{end}}</td>
+    {{end}}
+  </tr>
+  {{end}}
+</table>
+</div>
+<p class="small">Bake times are an approximation from each channel's default hold and the promotion time; the authoritative clock is each box's own first-seen record.</p>
+{{else}}<p class="small">No channels yet.</p>{{end}}
+{{template "bottom" .}}{{end}}

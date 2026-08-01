@@ -1,0 +1,25 @@
+{{define "apps"}}{{template "top" .}}
+{{if .Welcome}}<p class="banner">Account created — welcome! You signed up as <strong>{{.Address}}</strong>.</p>{{end}}
+{{if .Apps}}
+<h1>Your apps</h1>
+<div class="tablewrap">
+<table>
+  <tr><th>App</th><th>Hosts</th><th>Instances</th><th>Status</th><th>Stable</th><th>Canary</th></tr>
+  {{range .Apps}}
+  <tr>
+    <td><a href="/apps/{{.App}}">{{.App}}</a></td>
+    <td>{{.Hosts}}</td>
+    <td>{{.Instances}}</td>
+    <td>{{if .Statuses}}{{.Statuses}}{{else}}—{{end}}</td>
+    <td>{{if .Stable}}<code>{{.Stable}}</code>{{else}}—{{end}}</td>
+    <td>{{if .Canaries}}{{.Canaries}}{{else}}—{{end}}</td>
+  </tr>
+  {{end}}
+</table>
+</div>
+{{else}}
+<h1>Welcome to the CARLOS platform</h1>
+<p>Your account <strong>{{.Address}}</strong> is ready. No apps live here yet — creating apps from the console is coming soon.</p>
+<p class="small">When an app is granted to this address, it appears right here with its live routes and release channels.</p>
+{{end}}
+{{template "bottom" .}}{{end}}

@@ -1,0 +1,228 @@
+package console
+
+import (
+	"path/filepath"
+	"reflect"
+	"testing"
+	"time"
+)
+
+func openTestStore(t *testing.T) *Store {
+	t.Helper()
+	s, err := Open(filepath.Join(t.TempDir(), "console.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { s.Close() })
+	return s
+}
+
+func TestOwnersRoundTrip(t *testing.T) {
+	s := openTestStore(t)
+	for _, g := range [][2]string{
+		{"paul@keymail.dev", "kass"},
+		{"paul@keymail.dev", "kass"}, // idempotent
+		{"paul@keymail.dev", "aria"},
+		{"bob@keymail.dev", "kass"},
+	} {
+		if err := s.Grant(g[0], g[1]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	apps, err := s.AppsFor("paul@keymail.dev")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(apps, []string{"aria", "kass"}) {
+		t.Fatalf("AppsFor = %v, want [aria kass]", apps)
+	}
+	owners, err := s.Owners()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string][]string{
+		"paul@keymail.dev": {"aria", "kass"},
+		"bob@keymail.dev":  {"kass"},
+	}
+	if !reflect.DeepEqual(owners, want) {
+		t.Fatalf("Owners = %v, want %v", owners, want)
+	}
+	if err := s.Revoke("paul@keymail.dev", "kass"); err != nil {
+		t.Fatal(err)
+	}
+	apps, _ = s.AppsFor("paul@keymail.dev")
+	if !reflect.DeepEqual(apps, []string{"aria"}) {
+		t.Fatalf("after revoke AppsFor = %v, want [aria]", apps)
+	}
+	if apps, _ := s.AppsFor("nobody@keymail.dev"); len(apps) != 0 {
+		t.Fatalf("AppsFor unknown = %v, want empty", apps)
+	}
+}
+
+func TestSessions(t *testing.T) {
+	s := openTestStore(t)
+	now := time.Now()
+	raw, err := s.CreateSession("paul@keymail.dev", "paul.km-token", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if raw == "" {
+		t.Fatal("empty raw session token")
+	}
+	if addr, ok := s.SessionAddress(raw, now.Add(time.Hour)); !ok || addr != "paul@keymail.dev" {
+		t.Fatalf("SessionAddress = %q %v, want paul@keymail.dev true", addr, ok)
+	}
+	if _, ok := s.SessionAddress("not-a-token", now); ok {
+		t.Fatal("bogus token resolved")
+	}
+	if _, ok := s.SessionAddress(raw, now.Add(SessionTTL+time.Minute)); ok {
+		t.Fatal("expired session resolved")
+	}
+	if err := s.DeleteSession(raw); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := s.SessionAddress(raw, now); ok {
+		t.Fatal("deleted session resolved")
+	}
+}
+
+func TestPurgeExpired(t *testing.T) {
+	s := openTestStore(t)
+	now := time.Now()
+	raw, err := s.CreateSession("paul@keymail.dev", "", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	conf, err := s.CreateConfirmation("paul@keymail.dev", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.PurgeExpired(now.Add(SessionTTL + time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := s.SessionAddress(raw, now); ok {
+		t.Fatal("purged session still resolves at an in-window time")
+	}
+	if _, ok := s.TakeConfirmation(conf, now); ok {
+		t.Fatal("purged confirmation still takeable")
+	}
+}
+
+func TestEnsureUser(t *testing.T) {
+	s := openTestStore(t)
+	now := time.Now()
+	created, err := s.EnsureUser("paul@keymail.dev", now)
+	if err != nil || !created {
+		t.Fatalf("first EnsureUser = %v %v, want true nil", created, err)
+	}
+	created, err = s.EnsureUser("paul@keymail.dev", now.Add(time.Hour))
+	if err != nil || created {
+		t.Fatalf("second EnsureUser = %v %v, want false nil", created, err)
+	}
+}
+
+func TestGrantToken(t *testing.T) {
+	s := openTestStore(t)
+	now := time.Now()
+	if tok, err := s.GrantToken("paul@keymail.dev"); err != nil || tok != "" {
+		t.Fatalf("GrantToken unknown = %q %v, want empty nil", tok, err)
+	}
+	if err := s.SetGrantToken("paul@keymail.dev", "paul.tok1", now); err != nil {
+		t.Fatal(err)
+	}
+	if tok, _ := s.GrantToken("paul@keymail.dev"); tok != "paul.tok1" {
+		t.Fatalf("GrantToken = %q, want paul.tok1", tok)
+	}
+	// Re-authorizing rotates the token.
+	if err := s.SetGrantToken("paul@keymail.dev", "paul.tok2", now.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if tok, _ := s.GrantToken("paul@keymail.dev"); tok != "paul.tok2" {
+		t.Fatalf("rotated GrantToken = %q, want paul.tok2", tok)
+	}
+}
+
+func TestConfirmationSingleUse(t *testing.T) {
+	s := openTestStore(t)
+	now := time.Now()
+	raw, err := s.CreateConfirmation("paul@keymail.dev", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr, ok := s.TakeConfirmation(raw, now.Add(time.Minute))
+	if !ok || addr != "paul@keymail.dev" {
+		t.Fatalf("TakeConfirmation = %q %v, want paul@keymail.dev true", addr, ok)
+	}
+	if _, ok := s.TakeConfirmation(raw, now.Add(time.Minute)); ok {
+		t.Fatal("confirmation token worked twice")
+	}
+}
+
+func TestConfirmationExpiresAndBurns(t *testing.T) {
+	s := openTestStore(t)
+	now := time.Now()
+	raw, err := s.CreateConfirmation("paul@keymail.dev", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := s.TakeConfirmation(raw, now.Add(ConfirmationTTL+time.Minute)); ok {
+		t.Fatal("expired confirmation accepted")
+	}
+	// Burn-then-check: even at a valid time it is now gone.
+	if _, ok := s.TakeConfirmation(raw, now); ok {
+		t.Fatal("expired take did not burn the token")
+	}
+}
+
+func TestSigningKeyStableAcrossReopen(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "console.db")
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	k1, err := s.SigningKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	k2, err := s.SigningKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !k1.Equal(k2) {
+		t.Fatal("two SigningKey calls returned different keys")
+	}
+	s.Close()
+	s2, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s2.Close()
+	k3, err := s2.SigningKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !k1.Equal(k3) {
+		t.Fatal("signing key changed across reopen")
+	}
+}
+
+func TestReopenMigrationIdempotent(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "console.db")
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Grant("paul@keymail.dev", "kass"); err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+	s2, err := Open(path)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	defer s2.Close()
+	apps, err := s2.AppsFor("paul@keymail.dev")
+	if err != nil || len(apps) != 1 {
+		t.Fatalf("after reopen AppsFor = %v %v", apps, err)
+	}
+}

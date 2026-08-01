@@ -1,0 +1,107 @@
+{{define "top"}}<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{.Title}} · CARLOS console</title>
+<style>
+  :root {
+    --bg: #ffffff; --ink: #1d2029; --muted: #64707f;
+    --accent: #0f5e85; --accent-soft: rgba(15, 94, 133, 0.09);
+    --rule: #e7e9f0; --bad: #b3403a;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #14151c; --ink: #eef0f6; --muted: #93a4ba;
+      --accent: #5db8dd; --accent-soft: rgba(93, 184, 221, 0.12);
+      --rule: #2a2e38; --bad: #e07b76;
+    }
+  }
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body {
+    background: var(--bg); color: var(--ink);
+    font: 400 1.0625rem/1.65 Charter, Georgia, "Times New Roman", serif;
+    -webkit-font-smoothing: antialiased; padding: 0 1.25rem;
+  }
+  a { color: var(--accent); text-decoration-thickness: 1px; text-underline-offset: 2px; }
+  code {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 0.88em; background: var(--accent-soft);
+    padding: 0.1em 0.35em; border-radius: 0.25rem;
+  }
+  header {
+    max-width: 56rem; margin: 0 auto; padding: 1.4rem 0;
+    display: flex; align-items: baseline; gap: 1rem;
+    border-bottom: 1px solid var(--rule);
+  }
+  header .brand a { font-weight: 700; color: var(--ink); text-decoration: none; }
+  header nav {
+    margin-left: auto; display: flex; align-items: baseline; gap: 1rem;
+    font-family: ui-sans-serif, system-ui, -apple-system, sans-serif; font-size: 0.9rem;
+  }
+  header .addr { color: var(--muted); }
+  main { max-width: 56rem; margin: 0 auto; padding: 2.5rem 0 3rem; min-height: 55vh; }
+  h1 { font-size: 1.9rem; line-height: 1.15; margin: 0 0 1rem; }
+  h2 { font-size: 1.25rem; margin: 2rem 0 0.75rem; }
+  p { max-width: 40rem; margin: 0 0 1rem; }
+  .lede { font-size: 1.15rem; color: var(--muted); }
+  .small { font-size: 0.9rem; color: var(--muted); }
+  .error { color: var(--bad); }
+  .banner {
+    background: var(--accent-soft); border-radius: 0.5rem;
+    padding: 0.6rem 0.9rem; margin: 0 0 1.5rem; max-width: 40rem;
+  }
+  .tablewrap { overflow-x: auto; }
+  table { border-collapse: collapse; width: 100%; margin: 0 0 1rem; font-size: 0.95rem; }
+  th {
+    font-family: ui-sans-serif, system-ui, -apple-system, sans-serif;
+    font-size: 0.78rem; text-transform: uppercase; letter-spacing: 0.05em;
+    color: var(--muted); text-align: left; font-weight: 600;
+  }
+  th, td { padding: 0.5rem 1rem 0.5rem 0; border-bottom: 1px solid var(--rule); }
+  form.signin { display: flex; gap: 0.6rem; flex-wrap: wrap; margin: 0 0 1rem; }
+  input[type=text] {
+    font: inherit; color: var(--ink); background: var(--bg);
+    border: 1px solid var(--rule); border-radius: 0.5rem;
+    padding: 0.55rem 0.8rem; min-width: 16rem;
+  }
+  button, .btn {
+    font-family: ui-sans-serif, system-ui, -apple-system, sans-serif;
+    font-size: 0.95rem; font-weight: 600; background: var(--accent);
+    color: var(--bg); border: 0; border-radius: 0.5rem;
+    padding: 0.6rem 1.2rem; cursor: pointer;
+    text-decoration: none; display: inline-block;
+  }
+  button.linkish {
+    background: none; color: var(--accent); font-weight: 400; padding: 0;
+    border-radius: 0; text-decoration: underline; font-size: 0.9rem; cursor: pointer;
+  }
+  footer {
+    max-width: 56rem; margin: 0 auto; padding: 1.25rem 0 2rem;
+    border-top: 1px solid var(--rule);
+    font-family: ui-sans-serif, system-ui, -apple-system, sans-serif;
+    font-size: 0.85rem; color: var(--muted);
+  }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand"><a href="/">CARLOS console</a></div>
+  {{if .Address}}<nav>
+    <a href="/apps">Apps</a>
+    <span class="addr">{{.Address}}</span>
+    <form method="post" action="/auth/signout">
+      <input type="hidden" name="csrf" value="{{.CSRF}}">
+      <button class="linkish" type="submit">Sign out</button>
+    </form>
+  </nav>{{end}}
+</header>
+<main>
+{{end}}
+
+{{define "bottom"}}
+</main>
+<footer>🤖 Console text written by an LLM, per <a href="https://11factor.org/#x">factor X</a>.</footer>
+</body>
+</html>
+{{end}}
