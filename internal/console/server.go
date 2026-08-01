@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/release"
+	"github.com/carlosframework/platform/internal/status"
 )
 
 //go:embed templates/*.html
@@ -30,6 +31,44 @@ var tmplFS embed.FS
 
 var templates = template.Must(template.New("").Funcs(template.FuncMap{
 	"fmtTime": func(t time.Time) string { return t.UTC().Format("2006-01-02 15:04 UTC") },
+	// The fleet template's em-dash helpers: fleet.json's null-propagation
+	// rule (internal/status/fleet.go) means these *string/*int/*bool fields
+	// are unknown, not zero, and unknown must render as a titled em-dash —
+	// never a blank cell or a guessed value — same rule index.html's JS
+	// enforces client-side (see asText/asBool there).
+	"strOrDash": func(v *string) string {
+		if v == nil {
+			return "—"
+		}
+		return *v
+	},
+	"intOrDash": func(v *int) string {
+		if v == nil {
+			return "—"
+		}
+		return fmt.Sprint(*v)
+	},
+	"boolWord": func(v *bool, whenTrue, whenFalse string) string {
+		if v == nil {
+			return "—"
+		}
+		if *v {
+			return whenTrue
+		}
+		return whenFalse
+	},
+	"emptyOrDash": func(s string) string {
+		if s == "" {
+			return "—"
+		}
+		return s
+	},
+	// mapGet reads one named field out of Fleet.Instances — a map so a
+	// template range would iterate it key-sorted, alphabetically, which
+	// scrambles the static/resident/hibernating/awake/asleep order the
+	// public page and the design spec both fix; indexing by name keeps that
+	// order explicit in the template instead.
+	"mapGet": func(m map[string]*int, k string) *int { return m[k] },
 }).ParseFS(tmplFS, "templates/*.html"))
 
 const (
@@ -92,6 +131,7 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	s.mux.HandleFunc("GET /auth/callback", s.handleCallback)
 	s.mux.HandleFunc("GET /auth/confirm", s.handleConfirm)
 	s.mux.HandleFunc("POST /auth/signout", s.handleSignout)
+	s.mux.HandleFunc("GET /fleet", s.handleFleet)
 	s.mux.HandleFunc("GET /apps", s.handleApps)
 	s.mux.HandleFunc("POST /apps/new", s.handleNewApp)
 	s.mux.HandleFunc("GET /apps/{app}", s.handleApp)
@@ -131,6 +171,8 @@ type page struct {
 	Instances  *InstanceReport // /apps/{app}: the app's self-report, nil when unpolled
 	Events     []Event         // /apps/{app}: recent console actions, newest first
 	CanPromote bool            // a signing key is configured on this host
+
+	Fleet *status.Fleet // /fleet: nil means no snapshot published yet
 }
 
 // appRow is one line of the "your apps" table.
@@ -400,6 +442,41 @@ func (s *Server) handleSignout(w http.ResponseWriter, r *http.Request) {
 	s.store.DeleteSession(raw)
 	s.clearCookie(w, sessionCookie)
 	http.Redirect(w, r, "/", http.StatusSeeOther)
+}
+
+// ---- fleet (operator-only) ---------------------------------------------------
+
+// handleFleet serves the private fleet view: everything status/fleet.json
+// carries, server-rendered, for signed-in operators only. Every non-operator
+// path — signed out, signed in but not an operator, or a store error reading
+// the operator bit — gets exactly http.NotFound, the identical response an
+// unregistered URL gets from this mux. Role existence is not probeable: a
+// styled "not found" page (like ownedApp's) would itself reveal that /fleet
+// is a real, gated route, so this deliberately skips renderMessage.
+func (s *Server) handleFleet(w http.ResponseWriter, r *http.Request) {
+	addr, raw, ok := s.session(r)
+	if !ok {
+		http.NotFound(w, r)
+		return
+	}
+	isOp, err := s.store.IsOperator(addr)
+	if err != nil {
+		log.Printf("console: IsOperator %s: %v", addr, err)
+		http.NotFound(w, r)
+		return
+	}
+	if !isOp {
+		http.NotFound(w, r)
+		return
+	}
+	f, err := FleetView(r.Context(), s.cfg.Releases)
+	if err != nil {
+		log.Printf("console: fleet view: %v", err)
+		s.renderMessage(w, r, http.StatusInternalServerError, "Error", "Could not read fleet status. Please try again.")
+		return
+	}
+	p := page{Title: "Fleet status", Address: addr, CSRF: raw, Fleet: f}
+	s.render(w, http.StatusOK, "fleet", p)
 }
 
 // ---- app pages --------------------------------------------------------------

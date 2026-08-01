@@ -7,6 +7,9 @@ package console
 import (
 	"context"
 	"crypto/ed25519"
+	"encoding/json"
+	"errors"
+	"os"
 	"sort"
 	"strings"
 	"sync"
@@ -14,6 +17,7 @@ import (
 
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
+	"github.com/carlosframework/platform/internal/status"
 )
 
 // AppView is everything the console shows about one app.
@@ -196,6 +200,28 @@ func assembleChannels(ctx context.Context, s release.Store, pub ed25519.PublicKe
 		out = append(out, cv)
 	}
 	return out
+}
+
+// FleetView reads status/fleet.json off the console's release.Store handle
+// and decodes it into status.Fleet — the exact shape internal/status's
+// public page renders, so the operator view and the public page never
+// disagree about what a field means. A snapshot that hasn't been published
+// yet (no status-lease holder has run, or a brand-new deployment) is not an
+// error: it returns a nil Fleet so the page can render its "no snapshots
+// yet" empty state instead of a 500.
+func FleetView(ctx context.Context, s release.Store) (*status.Fleet, error) {
+	body, _, err := s.Get(ctx, "status/fleet.json")
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	var f status.Fleet
+	if err := json.Unmarshal(body, &f); err != nil {
+		return nil, err
+	}
+	return &f, nil
 }
 
 // versionsCap bounds the app page's release list.

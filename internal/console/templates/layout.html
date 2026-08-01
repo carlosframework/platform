@@ -64,6 +64,24 @@
   }
   .tablewrap { overflow-x: auto; }
   table { border-collapse: collapse; width: 100%; margin: 0 0 1rem; font-size: 0.95rem; }
+  .tiles { display: flex; flex-wrap: wrap; gap: 1rem; margin: 0 0 1.5rem; }
+  .tile { flex: 1 1 10rem; background: var(--accent-soft); border-radius: 0.6rem; padding: 1rem 1.1rem; }
+  .tile h2 {
+    margin: 0 0 0.35rem; font-size: 0.78rem; text-transform: uppercase;
+    letter-spacing: 0.05em; color: var(--muted); font-weight: 600;
+  }
+  .tile-value { font-size: 1.6rem; font-weight: 600; margin: 0; }
+  .tile-detail { color: var(--muted); font-size: 0.8rem; margin: 0.25rem 0 0; }
+  /* .chip-stale is bordered-only, no fill — a "trust this less" flag, not
+     an outage marker, matching internal/status/assets/status.css. */
+  .chip {
+    display: inline-block; font-size: 0.78rem; font-weight: 600;
+    padding: 0.15rem 0.55rem; border-radius: 999px; margin: 0.15rem 0.3rem 0.15rem 0;
+  }
+  .chip-stale { border: 1px solid var(--warn, #a6790f); color: var(--warn, #a6790f); }
+  .chip-up { background: var(--accent-soft); color: #2f7a4f; }
+  .chip-down { background: var(--accent-soft); color: var(--bad); }
+  .chips { display: flex; flex-wrap: wrap; margin: 0 0 1rem; }
   th {
     font-family: ui-sans-serif, system-ui, -apple-system, sans-serif;
     font-size: 0.78rem; text-transform: uppercase; letter-spacing: 0.05em;

@@ -18,6 +18,7 @@ import (
 
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
+	"github.com/carlosframework/platform/internal/status"
 )
 
 // consoleFixture is a whole console: fixture platform (registry + bucket
@@ -824,5 +825,114 @@ func TestPromotionsDisabledWithoutKey(t *testing.T) {
 	}
 	if p := fx.channelVersion(t, "kass", "canary/x"); p.Version != "v2" {
 		t.Fatalf("keyless console touched canary/x (%s)", p.Version)
+	}
+}
+
+// seedFleetJSON writes a small status/fleet.json fixture through the real
+// production path (one box snapshot, then BuildFleet + PublishFleet reading
+// the fixture registry's routes) rather than hand-rolling JSON — so the test
+// exercises the same shape /fleet will see in production.
+func seedFleetJSON(t *testing.T, fx *consoleFixture) *status.Fleet {
+	t.Helper()
+	ctx := context.Background()
+	if err := status.WriteBox(ctx, fx.rel, status.Box{
+		GeneratedAt: time.Now(),
+		Label:       "ada-stargazing",
+		Region:      "eu-west-1",
+		Routes:      status.RouteCounts{Static: 2, Resident: 1},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	reg, err := registry.Open(fx.regPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	routes, err := reg.List()
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, err := status.BuildFleet(ctx, fx.rel, routes, time.Now(), 5*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := status.PublishFleet(ctx, fx.rel, f); err != nil {
+		t.Fatal(err)
+	}
+	return f
+}
+
+// TestFleetOperatorOnly is Task 9's core gate: signed out, signed in but not
+// an operator, and a revoked operator all get exactly the same 404 an
+// actually-missing route gets — role existence must not be probeable.
+// Granting flips the same session straight into the rendered fleet view.
+func TestFleetOperatorOnly(t *testing.T) {
+	fx := newConsoleFixture(t)
+	seedFleetJSON(t, fx)
+
+	out := newBrowser(t)
+	statusGhost, _, bodyGhost := get(t, out, fx.ts.URL+"/this-route-does-not-exist")
+	if statusGhost != http.StatusNotFound {
+		t.Fatalf("sanity: a missing route = %d, want 404", statusGhost)
+	}
+	if status, _, body := get(t, out, fx.ts.URL+"/fleet"); status != http.StatusNotFound || body != bodyGhost {
+		t.Fatalf("signed-out /fleet = %d %q, want the same 404 as a missing route (%d %q)", status, body, statusGhost, bodyGhost)
+	}
+
+	// Signed in and owns kass, but is not an operator: still the same 404.
+	owner := signInPaul(t, fx)
+	if status, _, body := get(t, owner, fx.ts.URL+"/fleet"); status != http.StatusNotFound || body != bodyGhost {
+		t.Fatalf("non-operator /fleet = %d %q, want the same 404 as a missing route", status, body)
+	}
+
+	if err := fx.st.SetOperator("paul@keymail.dev", true); err != nil {
+		t.Fatal(err)
+	}
+	status, _, body := get(t, owner, fx.ts.URL+"/fleet")
+	if status != 200 || !strings.Contains(body, "Fleet status") {
+		t.Errorf("operator fleet view: %d %s", status, body)
+	}
+	for _, want := range []string{"ada-stargazing", "eu-west-1", "Boxes", "Apps", "Services"} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("/fleet missing %q in:\n%s", want, body)
+		}
+	}
+
+	// Revoked: back to the exact same 404.
+	if err := fx.st.SetOperator("paul@keymail.dev", false); err != nil {
+		t.Fatal(err)
+	}
+	if status, _, body := get(t, owner, fx.ts.URL+"/fleet"); status != http.StatusNotFound || body != bodyGhost {
+		t.Fatalf("revoked operator /fleet = %d %q, want the same 404", status, body)
+	}
+}
+
+// TestFleetEmptyState: a deployment where the status-lease holder has never
+// published status/fleet.json must render the page's empty state, never a
+// 500 — the object simply not existing yet is not an error.
+func TestFleetEmptyState(t *testing.T) {
+	fx := newConsoleFixture(t)
+	c := signInPaul(t, fx)
+	if err := fx.st.SetOperator("paul@keymail.dev", true); err != nil {
+		t.Fatal(err)
+	}
+	status, _, body := get(t, c, fx.ts.URL+"/fleet")
+	if status != 200 || !strings.Contains(body, "Fleet status") || !strings.Contains(body, "No snapshots yet") {
+		t.Fatalf("empty fleet state: %d %s", status, body)
+	}
+}
+
+// TestFleetKeylessReadable: /fleet is a read, so a deployment with no
+// CARLOS_RELEASE_KEY configured (promotions disabled, console read-only)
+// must still serve it to an operator.
+func TestFleetKeylessReadable(t *testing.T) {
+	fx := newConsoleFixtureKeyed(t, false)
+	seedFleetJSON(t, fx)
+	c := signInPaul(t, fx)
+	if err := fx.st.SetOperator("paul@keymail.dev", true); err != nil {
+		t.Fatal(err)
+	}
+	status, _, body := get(t, c, fx.ts.URL+"/fleet")
+	if status != 200 || !strings.Contains(body, "Fleet status") {
+		t.Fatalf("keyless /fleet = %d %s, want 200 with Fleet status", status, body)
 	}
 }
