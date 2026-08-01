@@ -15,6 +15,7 @@ var expectedUnits = []string{
 	"carlos-adopt.service",
 	"carlos-adopt.timer",
 	"carlos-app@.service",
+	"carlos-app@.socket",
 	"carlos-edge.service",
 	"carlos-litestream.service",
 	"carlos-restore-verify.service",
@@ -102,6 +103,23 @@ func TestBootstrapWritesUnitsToStagingDir(t *testing.T) {
 		}
 	}
 
+	// The tenant socket unit: systemd owns the listener as carlos so the
+	// edge can connect and tenants can't reach each other (the whole point).
+	sockUnit, err := os.ReadFile(filepath.Join(unitDir, "carlos-app@.socket"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"ListenStream=/run/carlos/apps/%i.sock",
+		"SocketUser=carlos",
+		"SocketMode=0600",
+		"WantedBy=sockets.target",
+	} {
+		if !strings.Contains(string(sockUnit), want) {
+			t.Errorf("carlos-app@.socket: missing %q", want)
+		}
+	}
+
 	// The standard dirs.
 	for _, d := range []string{
 		filepath.Join(root, "data"),
@@ -109,6 +127,7 @@ func TestBootstrapWritesUnitsToStagingDir(t *testing.T) {
 		filepath.Join(root, "opt", "carlos", "live"),
 		filepath.Join(root, "etc", "carlos"),
 		filepath.Join(root, "run", "carlos"),
+		filepath.Join(root, "run", "carlos", "apps"),
 	} {
 		fi, err := os.Stat(d)
 		if err != nil {
@@ -127,6 +146,9 @@ func TestBootstrapWritesUnitsToStagingDir(t *testing.T) {
 	}
 	if !strings.Contains(string(tf), "/run/carlos") {
 		t.Errorf("tmpfiles conf %q does not mention /run/carlos", tf)
+	}
+	if !strings.Contains(string(tf), "/run/carlos/apps") {
+		t.Errorf("tmpfiles conf %q does not keep the tenant socket dir", tf)
 	}
 }
 

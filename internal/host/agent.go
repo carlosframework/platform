@@ -54,10 +54,17 @@ func RunAgent(args []string) {
 	var act edge.Activator
 	var svc *activator.Service
 	if cfg != nil {
-		svc = activator.New(*cfg, &activator.ExecBackend{
-			Cfg:     *cfg,
-			OptDir:  release.OptDir(),
-			DataDir: dd,
+		// Exec children and carlos-app@ unit tenants share one state machine;
+		// the split backend dispatches per route on Backing. Note the arming
+		// gate is still the hibernate bucket env even though unit tenants
+		// never touch the bucket — one opt-in switch for the whole activator.
+		svc = activator.New(*cfg, &activator.SplitBackend{
+			Exec: &activator.ExecBackend{
+				Cfg:     *cfg,
+				OptDir:  release.OptDir(),
+				DataDir: dd,
+			},
+			Unit: &activator.UnitBackend{OptDir: release.OptDir()},
 		}, reg) // the registry satisfies activator.DueStore directly
 		svc.Start()
 		act = svc
@@ -135,7 +142,7 @@ func adoptLoop(reg *registry.Registry) {
 // cycles the unit iff it's running, best-effort: a missing or stopped unit is
 // not this pass's problem, and must not poison the build for other hosts.
 func restartRoute(host string) error {
-	out, err := exec.Command("systemctl", "try-restart", "carlos-app@"+host+".service").CombinedOutput()
+	out, err := exec.Command("systemctl", "try-restart", activator.UnitName(host)).CombinedOutput()
 	if err != nil {
 		log.Printf("adopt: try-restart carlos-app@%s: %v: %s (continuing)", host, err, strings.TrimSpace(string(out)))
 	}

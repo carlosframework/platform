@@ -13,6 +13,18 @@
 # files across units (a router + instance family like titogo's) needs a
 # static app user instead — this template is for single-process tenants.
 #
+# Listener contract: with carlos-app@<host>.socket enabled, systemd passes
+# the bound unix socket in (LISTEN_FDS=1, fd 3) whenever this service
+# starts — socket-activated or systemctl-started alike — and the app must
+# serve on it. There is deliberately no Sockets= line and no CARLOS_SOCKET
+# env: fd inheritance is opt-in per tenant by enabling the socket unit, so
+# a TCP-only app on an Addr route never sees LISTEN_FDS and keeps binding
+# its own port (the fallback; see carlos-app@.socket for the perms story).
+#
+# Hibernation (routes.hibernate + backing=unit): the agent's activator
+# stops this service after the route's idle window and starts it, health-
+# gated, when a request arrives. Restart=always still owns crashes.
+#
 # Apps needing different arguments override ExecStart via a drop-in.
 
 [Unit]
