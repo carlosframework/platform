@@ -15,9 +15,10 @@ actual code, (2) naming the framework `rastrillo` ("rake," Spanish) after
 each turned out to collide with existing Go projects (§16), (3) promoting
 localization (§10) and blob storage (§5) from open questions to
 first-class design, (4) adding a preloaded CLAUDE.md and skill for
-scaffolded apps (§12), and (5) adding an agents system (§8), grounded in
+scaffolded apps (§12), (5) adding an agents system (§8), grounded in
 reading Eleven's actual bot/tool-calling code rather than designed from
-scratch. The code will live in
+scratch, and (6) resolving six of the nine open questions raised at that
+point (§15). The code will live in
 [`carlosframework/rastrillo`](https://github.com/carlosframework/rastrillo)
 (created 2026-08-01, currently just a README pointing back here).
 
@@ -258,8 +259,13 @@ numbered migrations applied at boot.
 generated code landing in `gen/`. SQLite is the only target v1 generates
 against — Postgres/MySQL portability is the **platform's** concern at
 `carlos graduate` time (§5 of the platform spec already puts the burden on
-the app author, gated by `carlos vet`), not something the framework
-abstracts away up front. (Open question 2, §15.)
+the app author, gated by `carlos vet`). The framework doesn't generate
+against both engines, but it doesn't leave the app author to find out at
+graduation time either: **a portability lint**, run via `rastrillo
+generate --check` (§13), flags SQL constructs known not to travel between
+sqlc's supported engines — SQLite-only pragmas and functions, dialect-
+specific syntax — narrowing what `carlos graduate` can still catch by
+surprise, short of taking on full dual-engine generation.
 
 **Two store shapes**, and a manifest declares which one a `Resource` uses
 — deliberately the same word the platform manifest already uses for
@@ -435,7 +441,7 @@ family's own factor X: "AI is a guest with a name tag — opt-in, never
 required, always disclosed." An app can name specific actions as
 EXECUTOR-equivalent (skip the confirm-page, run immediately) but that is
 always an explicit per-action declaration, never a framework default —
-open question 7 below covers the mechanism.
+open question 3 below covers the mechanism.
 
 **Sidecar members compose existing primitives rather than needing new
 ones.** Eleven's bot is a real E2EE member: it self-provisions with a
@@ -458,10 +464,17 @@ the same shape as a `Derive` function (§5): read events since a point,
 produce a result, the only difference being side effects (calling an
 LLM, sending a reply) instead of pure reduction.
 
-**The LLM client is hand-rolled, not an SDK** — consistent with §2's
-"stdlib first": Eleven's `internal/bot/anthropic.go` talks to the
-Anthropic Messages API directly over `net/http`, no SDK. `rastrillo/agent`
-follows the same convention rather than adding a dependency.
+**The LLM client imports an SDK — an explicit, named exception to §2's
+hand-roll convention.** Eleven's `internal/bot/anthropic.go` talks to the
+Anthropic Messages API directly over `net/http`, no SDK, a reasonable
+choice for one hand-picked provider's stable surface. At spec review the
+call went the other way for the framework: an LLM API's surface moves
+faster and is more involved than something like S3 SigV4 — the case the
+family's "hand-roll small clients" rule was written for
+(`carlosframework/skills`) — so here the SDK's maintenance cost is worth
+paying. Which provider(s) `rastrillo/agent` ships against by default
+stays case-by-case rather than hard-committed to Anthropic-only, decided
+as real providers get wired in rather than guessed at now.
 
 **Two usage shapes, one underlying mechanism:**
 
@@ -475,8 +488,12 @@ follows the same convention rather than adding a dependency.
   **bounded task mode** for unattended scheduled runs — Eleven's own
   precedent (`internal/bot/task.go`): a closed tool set and a hard
   call-count budget, no chat context, "there is no one to converse
-  with." This is the shape for the platform's own "digest senders,
-  indexers, schedulers" sidecar description (§5.4 of the platform spec).
+  with." **The budget is app-declared, not a framework default** —
+  Eleven's own 6/16 default-and-cap is one app's choice, not evidence of
+  a universal number; `rastrillo.RunSidecar` takes it as a required
+  option, never an implicit default nobody set. This is the shape for
+  the platform's own "digest senders, indexers, schedulers" sidecar
+  description (§5.4 of the platform spec).
 
 ## 9. Component vocabulary and UI generation
 
@@ -598,11 +615,11 @@ the same one-shot `rastrillo generate` underneath — one code path, not two.
 **Deploying reuses the platform's existing CLI as-is** — `carlos ship`,
 `carlos canary`, `carlos promote`, `carlos graduate`, `carlos vet` are
 already specced and built in the platform repo; this document does not
-propose new deploy verbs. Today's brief mentioned `carlos app create` and
-`carlos deploy`; I'm treating that as intent rather than a literal naming
-request and mapping it onto the CLI that already exists. If new verbs
-really were wanted, that's open question 4 (§15) — say so at spec review
-and this section changes.
+propose new deploy verbs. **Confirmed at spec review:** `carlos` is the
+platform's CLI; `rastrillo` is the framework building the app. Today's
+brief's `carlos app create`/`carlos deploy` phrasing was intent, not a
+request for new platform verbs — the CLI split above is the answer, and
+nothing here changes.
 
 `carlos vet` (platform-level, unchanged mechanism) gains framework-
 contributed checks, run via `rastrillo generate --check`: router/manifest
@@ -653,6 +670,12 @@ guiding principles, the eleven-factors mapping, and the "common mistakes"
 table available immediately, without the author needing to know the
 skill exists.
 
+**No version pinning in v1.** `rastrillo new` installs whatever the
+marketplace currently serves; an app that needs a specific skill version
+pins it itself, same as any other dependency it chooses to pin. Revisit
+if drift between the framework and the skill actually causes a problem
+in practice, rather than guard against a hypothetical one now.
+
 **The skill's role narrows for a rastrillo app, and both the skill and
 this doc should say so.** A large part of that skill's own "Quick
 reference" table is exactly what this framework now enforces
@@ -681,8 +704,22 @@ core (§6) and event-sourcing (§5) already hold.
 - **Line-count cap.** Woodstar's actual convention is concrete: 300 lines
   per JS module, 600 for a coordinator-role file (`store.js`), "caps only
   ratchet down." That's the number this framework carries forward for any
-  generated or hand-written JS. No equivalent per-file Go cap was found in
-  the surveyed repos — left as open question 5 (§15) rather than invented.
+  generated or hand-written JS. **Go gets a cap too, though not an
+  extracted one:** no per-file Go cap was found in the surveyed repos —
+  titogo's own `shop.go` runs past 3,000 lines uncapped, closer to a
+  cautionary tale than a precedent. 400 lines per Go file, backstop only:
+  the real mechanism is directory structure — `internal/` already carries
+  the family's stated-but-under-enforced rule ("a new concern gets a new
+  small package, not a new file in the biggest one" —
+  `carlosframework/skills`), and every action already gets its own file
+  by construction (§4). The cap exists so that rule can't quietly slip
+  the way it did in titogo.
+- **sqlc/SQLite portability lint** — flags dialect-specific SQL at
+  `rastrillo generate --check` time (§5), ahead of `carlos graduate`.
+- **Generate idempotency** — re-running `rastrillo generate` with no
+  manifest change produces a byte-identical tree, checked for `gen/` and
+  for the generated half of `CLAUDE.md` (§12) alike, so neither becomes
+  diff noise on every commit.
 - **Mergeable convergence** — N writers, randomized event interleavings,
   one required final state, reusing the exact invariant the platform spec
   already tests at the storage layer (§9 of the platform spec), now
@@ -711,7 +748,8 @@ core (§6) and event-sourcing (§5) already hold.
   screen.
 - No forced E2EE, no forced event-sourcing — both are per-`Resource`
   choices, not framework-wide postures.
-- No new deploy CLI verbs (§11) pending confirmation.
+- No new deploy CLI verbs (§11) — confirmed at spec review, not merely
+  pending.
 - No cross-engine query abstraction; SQLite-only generation, Postgres
   handled at the platform's graduation boundary.
 - No pluralization/ICU-style grammar rules in the localization catalog
@@ -725,45 +763,33 @@ core (§6) and event-sourcing (§5) already hold.
 
 ## 15. Open questions
 
+Six of the nine questions raised at the previous spec review are resolved
+into the design above: sqlc/SQLite portability got a lint rather than
+full dual-engine generation (§5); the CLI split (`carlos` platform,
+`rastrillo` framework) is confirmed, not just assumed (§11); the Go
+line-cap number is set — 400 lines, backstop only, directory structure
+via `internal/` doing the real work (§13); skill versioning is
+deliberately deferred — no pin in v1 (§12); the agent LLM client imports
+an SDK, a named exception to the hand-roll rule (§8); and sidecar
+tool-call budgets are app-declared, not framework-defaulted (§8). Three
+remain genuinely open:
+
 1. **TOML library.** A minimal dependency (e.g. BurntSushi/toml) needs
    vetting against the "no needless dependency" ethos, or a small decoder
    gets hand-rolled — deferred to implementation.
-2. **sqlc/SQLite portability.** Does `carlos graduate` (platform-level)
-   fully own the burden of an app's queries running against both engines,
-   or does the framework need a portability lint before that point?
-3. **Mergeable ordering default.** Same open question the platform spec
+2. **Mergeable ordering default.** Same open question the platform spec
    already carries (§11.1 there): is a generic causal/lamport `Derive`
    order sufficient as the framework default, or does every mergeable
    `Resource` need to supply its own comparator? Eleven's real merge rule
-   is still unconfirmed against this shape.
-4. **CLI verb naming.** Confirm `carlos app create` / `carlos deploy`
-   (today's brief) were loose phrasing for the existing `carlos ship` /
-   `canary` / `promote`, not a request for new verbs.
-5. **Go-side line-cap number.** Woodstar's JS convention is concrete
-   (300/600 lines); no equivalent per-file Go cap was found in the
-   surveyed repos. Set one fresh, or leave Go files uncapped in v1?
-6. **Skill versioning.** Does `rastrillo new` pin a specific
-   `carlosframework/skills` plugin version, and who bumps it as the
-   framework and the skill evolve on separate schedules? Related: the
-   generated CLAUDE.md's "shape" table (§12) needs stable, low-diff
-   output from `rastrillo generate` — worth its own idempotency test
-   alongside the router/manifest generation tests (§13), so re-running
-   generate without a manifest change produces a byte-identical file.
-7. **EXECUTOR declaration mechanism.** Eleven names specific ops
+   is still unconfirmed against this shape — genuinely unresolved, not
+   merely undecided.
+3. **EXECUTOR declaration mechanism.** Eleven names specific ops
    (`create_app`, `create_bot`, `create_view`, memory) that skip
    confirm-gating, decided in application code. Does rastrillo need a
    manifest-level way to mark an action agent-executable-without-
    confirmation (`Tool{Executor: true}`?), or does that stay an
-   app-level decision entirely outside the framework's vocabulary?
-8. **LLM provider scope.** Eleven's `internal/bot/anthropic.go` targets
-   the Anthropic Messages API directly, hand-rolled, no SDK. Does
-   `rastrillo/agent` do the same (Anthropic-only, matching the one real
-   precedent) or abstract over providers from day one — and if the
-   latter, does that abstraction conflict with "hand-roll instead of
-   importing SDKs" (§2, `carlosframework/skills`)?
-9. **Bounded-task defaults.** Eleven's unattended tool-call budget
-   defaults to 6, caps at 16 (`internal/bot/task.go`). Framework
-   defaults, or an app-declared number per sidecar?
+   app-level decision entirely outside the framework's vocabulary? Also
+   genuinely unresolved.
 
 ## 16. Naming
 
@@ -829,3 +855,15 @@ directly, rather than assuming their shape from the earlier summary-level
 survey, found real tool-calling infrastructure — not a simple webhook
 forward — which changed this from a from-scratch design into another
 extraction, consistent with everything else in this document.
+
+A sixth pass (still 2026-08-01) resolved six of the nine open questions
+that pass left behind, per direct answers at spec review: a portability
+lint rather than full dual-engine generation (§5); a 400-line Go cap,
+backstop only — `internal/`'s "new concern, new package" rule doing the
+real organizational work (§13); the platform/framework CLI split
+confirmed rather than assumed (§11); no skill-version pinning in v1
+(§12); the agent LLM client importing an SDK as a named exception to §2
+(§8); and sidecar tool-call budgets left app-declared (§8). Three
+questions — TOML library choice, the mergeable ordering default, and the
+EXECUTOR declaration mechanism — came back "don't know"/"maybe" and are
+carried into §15 genuinely open, not guessed at.
