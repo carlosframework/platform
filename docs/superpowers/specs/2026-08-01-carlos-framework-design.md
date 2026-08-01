@@ -10,9 +10,11 @@
 
 **Status:** Draft, pending user review. Revised 2026-08-01 after (1) a
 stress-test pass checking every section against the six source apps'
-actual code, and (2) naming the framework `rastrillo` ("rake," Spanish)
-after `carlos` (reserved for the platform CLI), `flint`, `chassis`, and
-`dibber` each turned out to collide with existing Go projects (§13).
+actual code, (2) naming the framework `rastrillo` ("rake," Spanish) after
+`carlos` (reserved for the platform CLI), `flint`, `chassis`, and `dibber`
+each turned out to collide with existing Go projects (§14), and (3)
+promoting localization (§9) and blob storage (§5) from open questions to
+first-class design, per direction.
 
 **Relationship to the platform:** the [platform design](2026-08-01-carlos-platform-design.md)
 defines the substrate apps run on; this document defines **the shape of an
@@ -25,8 +27,8 @@ read as one system, not two.
 
 A Go web framework, extracted — not designed on a whiteboard — from six apps
 (Eleven, Keymail, Woodstar, Slopbox, Kass, Tito) that kept independently
-reinventing the same shapes. Concretely, this document's job is to turn six
-duplicated things into one shared thing:
+reinventing the same shapes. Concretely, this document's job is to turn
+seven duplicated things into one shared thing:
 
 | Duplicated today (found by repo survey) | Becomes |
 |---|---|
@@ -36,12 +38,18 @@ duplicated things into one shared thing:
 | ECDH-P256→HKDF→AES-GCM envelope, byte-identical Go+JS in eleven and keymail, pinned only by hand-copied test vectors | `rastrillo/crypto`, one implementation each side, shared golden vectors |
 | titogo's `admin_partials.html` component vocabulary — the only app that built one, unique to it | Framework's default component library |
 | `internal/webauthn`, independently written in kass and slopbox (ES256/COSE alg -7, no attestation) | `rastrillo/webauthn` (§7) |
+| titogo's per-locale `html/template` cloning (`templatesFor(code)`, 6 locales) — the only app with real i18n, unique to it | Framework's localization system (§9) |
 
-Two things the survey found **no existing app doing at all**, both explicit
-in the brief: a first-class event-sourced write model (Eleven's append-only
-shape is real in production but hand-rolled; kass's `derive.go` is the
-closest precedent — `next(spec, events) → session`, a pure reducer), and a
-manifest-driven page-composition system. Both are designed fresh here.
+Three things the survey found **no existing app doing at all**: a
+first-class event-sourced write model (Eleven's append-only shape is real
+in production but hand-rolled; kass's `derive.go` is the closest precedent
+— `next(spec, events) → session`, a pure reducer), a manifest-driven
+page-composition system, and object-storage-backed blob fields (§5). The
+first two are explicit in the original brief; blobs came from a follow-up
+direction rather than inspected code — Slopbox's own file-storage
+mechanism wasn't in the surveyed scope, so that piece is motivated by its
+stated product purpose and the platform's architecture, not extraction.
+All three are designed fresh here.
 
 ## 2. Design principles
 
@@ -73,6 +81,10 @@ New, from this session's brief and the platform spec:
 - **One override mechanism for everything.** Actions, templates, and
   queries all eject the same way: a hand-written file at the generated
   path wins, silently, by existence.
+- **Object storage is assumed present, always.** The platform's own
+  minimal definition already guarantees a bucket — "one object-store
+  bucket + N hosts + DNS" (platform spec §2) — so the framework designs
+  directly against it (§5) rather than treating it as an optional extra.
 
 ## 3. Manifests: typed Go, TOML as sugar
 
@@ -159,6 +171,10 @@ CARLOS's own non-negotiable, stated site-wide: "a float never touches a
 value a person will be held to." The generator rejects a `Money` field
 typed as anything but an integer at the SQL/Go boundary.
 
+**Every `Name` and label is generated as a translation key, not a baked
+string** — see §9 for the mechanism. This applies uniformly whether the
+manifest is written as Go or TOML; a single-locale app never has to know.
+
 **Generation is scaffolding-with-skip**, exactly as the recovered spec
 describes: the generator emits real files into `gen/` (actions, `sqlc`
 glue, `html/template` component wiring); if a hand-written file already
@@ -194,7 +210,7 @@ func Handle(ctx *rastrillo.Ctx, w http.ResponseWriter, r *http.Request)
 `rastrillo.Ctx` carries the DB handle, logger, the identity the platform's
 blind router already resolved (§3 of the platform spec — the framework
 never re-implements auth, it *receives* identity), an event appender for
-mergeable resources (§5 below), and flash.
+mergeable resources (§5 below), the resolved locale (§9), and flash.
 
 **Multi-tenant scope.** Titogo's real handlers take a resolved scope
 beyond the fixed three arguments — `func (s *Server) handleX(w, r, ev
@@ -225,7 +241,7 @@ generated code landing in `gen/`. SQLite is the only target v1 generates
 against — Postgres/MySQL portability is the **platform's** concern at
 `carlos graduate` time (§5 of the platform spec already puts the burden on
 the app author, gated by `carlos vet`), not something the framework
-abstracts away up front. (Open question 2, §12.)
+abstracts away up front. (Open question 2, §13.)
 
 **Two store shapes**, and a manifest declares which one a `Resource` uses
 — deliberately the same word the platform manifest already uses for
@@ -252,12 +268,39 @@ A `Resource` picks one shape; nothing stops an app from mixing shapes
 across resources in the same binary (Kass-style: mostly exclusive, with
 one mergeable log for the append-only parts of a training programme).
 
-**Blobs and large files are out of scope for both shapes.** Neither fits
-Slopbox's core case (a file-storage app) — sqlc rows aren't the right
-shape for large binaries. This is left an open question (§12) rather than
-designed in prematurely: a `Blob` field type backed by the platform's
-object store plus signed URLs is the likely direction, but it isn't
-designed here.
+**Blobs are a first-class field type, from day one.** Neither store shape
+above fits file content well — sqlc rows aren't the right shape for large
+binaries, which matters most for Slopbox's core case (a file-storage app)
+— so unlike an earlier draft of this document, this isn't deferred. The
+framework can assume object storage is always available (§2), so it
+designs directly against it:
+
+- `rastrillo.Blob` is a `Column`/`Field` `Kind`, sibling to
+  `Money`/`Text`/`Meter`. The SQLite row holds only metadata — a content
+  hash, size, content-type; the bytes themselves live in the bucket,
+  **content-addressed by hash** — the same scheme the platform already
+  uses for release artifacts (platform spec §4), so blobs get
+  deduplication and integrity checking for free, for the same reason
+  releases do.
+- **Upload and download go straight to the bucket** via presigned PUT/GET
+  URLs — the standard object-storage pattern — bypassing the app process
+  for bandwidth. The app only ever sees the hash/metadata row, never
+  proxies the bytes itself.
+- **No new infrastructure concept.** This reuses the same bucket the
+  platform already provisions per app for litestream's WAL streaming and
+  database parking (§5 of the platform spec); blobs live under a
+  different key prefix (`<app>/<instance>/blobs/<hash>` vs. the
+  database's own prefix) within it.
+- **E2EE apps seal blobs before they leave the process.** The platform's
+  object store is a *blind* service — "may hold data, but only data it
+  cannot read" (platform spec §7). For an E2EE app (Slopbox's stated
+  purpose: "an open, end-to-end-encrypted alternative to Dropbox"),
+  `rastrillo.Blob` composes with the crypto core (§6): bytes are sealed
+  via `crypto.Seal` before upload and opened via `crypto.Open` after
+  download, so the bucket holds ciphertext for blobs exactly as it
+  already does for everything else in an E2EE app. A non-E2EE app stores
+  blobs as plaintext directly — the same opt-in-per-app posture as the
+  rest of the crypto core (§6).
 
 ## 6. Crypto core
 
@@ -349,7 +392,11 @@ a library instead of grown in place. A `Resource` manifest maps onto
 titogo's own four canonical states (**Blank → List → Show → Edit/New** —
 "a screen that wants a fifth state is a design-system change"), so a
 `rastrillo.Resource{List: ..., Form: ...}` generates all four without the
-author naming them individually.
+author naming them individually. Every piece of copy these components
+render — button labels, empty-state teaching text, confirm-page phrasing
+— comes from the localization catalog (§9), not a baked-in string, so an
+app gets correctly-worded default components in every locale it declares,
+without writing its own microcopy for the built-in vocabulary.
 
 **Visual skin** is token-based CSS (custom properties, light/dark via
 `prefers-color-scheme` plus `data-theme` override, WCAG AA) in the same
@@ -368,13 +415,63 @@ generated page or component can be ejected into the hand-written
 `templates/` tree, and the generator stops regenerating it. One mental
 model, one mechanism, for code and markup alike.
 
-**Localization is not designed here.** Titogo generates a distinct
-`html/template` set per locale (`templatesFor(code)`, six locales today,
-cloned at boot) — the most sophisticated real usage this section is
-modeled on, and the current `Resource`/generation design has no locale
-dimension at all. Left as open question 6 (§12) rather than guessed at.
+## 9. Localization
 
-## 9. Dev loop and CLI
+Titogo already runs real i18n in production: six locales
+(en/ga/fr/fr-informal/de/de-informal), one `html/template` set cloned per
+locale at boot (`templatesFor(code)`), each clone bound via `Funcs` to a
+locale-specific translation function. No other surveyed app has this —
+same situation as the component vocabulary in §8 — so per your direction
+it becomes first-class framework design rather than an app-level open
+question.
+
+**Catalogs.** One TOML file per locale (`locales/en.toml`,
+`locales/fr.toml`, …), flat key → string, consistent with TOML already
+being the manifest sugar format (§3). The framework's default component
+library ships its own base English catalog covering every string its
+built-in components render — "Sign in," "Save," "Cancel," "New …,"
+empty-state teach copy, confirm-page phrasing, the help tooltip label —
+so a single-locale app gets correctly-worded components for free, with no
+catalog of its own required. An app adding a locale supplies that
+locale's catalog; missing keys fall back to the declared default locale
+during development, but `carlos vet` (§11) fails the build on a key
+present in the default locale's catalog and silently missing from a
+declared non-default one — silent fallback while iterating, loud failure
+before ship.
+
+**Manifest labels are translation keys by generation, not by
+authorship.** A `Resource`'s `Name`, and every `Column`/`Field`'s label,
+generates a default catalog key (`resource.ticket_types.name`,
+`resource.ticket_types.field.price`) whose value falls back to a
+title-cased version of the Go identifier when no catalog entry exists. A
+single-locale app never touches a catalog; a multi-locale app fills in
+the keys the generator already emitted. Same "cheap no" discipline as the
+rest of the manifest system (§2): translation is opt-in effort, not
+opt-in architecture.
+
+**Resolution is app-wide, not per-`Resource`** — matching titogo's actual
+shape, where the whole app is cloned per locale rather than individual
+screens:
+
+```go
+rastrillo.Serve(rastrillo.Options{
+    Locales:       []string{"en", "fr", "de"},
+    DefaultLocale: "en",
+})
+```
+
+Per-request locale is resolved by framework-level middleware — URL path
+prefix, then `Accept-Language`, then a stored preference, in that
+precedence — onto `ctx.Locale string` (§4), generalizing titogo's own
+`Lang` field threading through `render`/`adminRender`. Templates call
+`{{T "key"}}` / `{{Tf "key" .Args}}` for lookup with placeholder
+interpolation, bound per-clone exactly as titogo already does it.
+
+**Locale switching stays zero-JS**, consistent with §8's baseline: a
+plain link to the same path under a different locale prefix works with no
+client-side language picker required.
+
+## 10. Dev loop and CLI
 
 `rastrillo new <name>` scaffolds a fresh app: `go.mod`,
 `cmd/<name>/main.go` calling `rastrillo.Serve(...)`, empty
@@ -395,14 +492,15 @@ already specced and built in the platform repo; this document does not
 propose new deploy verbs. Today's brief mentioned `carlos app create` and
 `carlos deploy`; I'm treating that as intent rather than a literal naming
 request and mapping it onto the CLI that already exists. If new verbs
-really were wanted, that's open question 4 (§12) — say so at spec review
+really were wanted, that's open question 4 (§13) — say so at spec review
 and this section changes.
 
 `carlos vet` (platform-level, unchanged mechanism) gains framework-
 contributed checks, run via `rastrillo generate --check`: router/manifest
-collision, additive-migration check, mergeable-convergence, line-cap.
+collision, additive-migration check, mergeable-convergence, line-cap,
+i18n-catalog completeness (§9).
 
-## 10. Testing and guard rails
+## 11. Testing and guard rails
 
 - **Collision check fails the build** — any hand-written and generated
   path landing on the same route or same file.
@@ -410,18 +508,21 @@ collision, additive-migration check, mergeable-convergence, line-cap.
   per JS module, 600 for a coordinator-role file (`store.js`), "caps only
   ratchet down." That's the number this framework carries forward for any
   generated or hand-written JS. No equivalent per-file Go cap was found in
-  the surveyed repos — left as open question 8 (§12) rather than invented.
+  the surveyed repos — left as open question 6 (§13) rather than invented.
 - **Mergeable convergence** — N writers, randomized event interleavings,
   one required final state, reusing the exact invariant the platform spec
-  already tests at the storage layer (§9), now exercised at the app's
-  `Derive` function too.
+  already tests at the storage layer (§9 of the platform spec), now
+  exercised at the app's `Derive` function too.
 - **Crypto golden vectors** — shared fixture, both Go and JS sides fail CI
   if either drifts.
+- **i18n catalog completeness** — `carlos vet` fails on any key present in
+  the default locale's catalog but missing from a declared non-default
+  one (§9).
 - **Zero-JS gate** — a headless-browser pass with JavaScript disabled, on
   top of the platform's existing headless-browser console-error gate
   (§9 of the platform spec).
 
-## 11. Non-goals (v1)
+## 12. Non-goals (v1)
 
 - No plugin/hook/registry system, no runtime scripting (Yaegi or
   otherwise), no reflection-driven routing — the recovered spec's
@@ -431,13 +532,14 @@ collision, additive-migration check, mergeable-convergence, line-cap.
   screen.
 - No forced E2EE, no forced event-sourcing — both are per-`Resource`
   choices, not framework-wide postures.
-- No new deploy CLI verbs (§9) pending confirmation.
+- No new deploy CLI verbs (§10) pending confirmation.
 - No cross-engine query abstraction; SQLite-only generation, Postgres
   handled at the platform's graduation boundary.
-- No blob/large-file store shape (§5); no localization generation (§8) —
-  both deferred to open questions rather than designed prematurely.
+- No pluralization/ICU-style grammar rules in the localization catalog
+  (§9) — flat key → string only, v1. Complex plural/gender rules are left
+  to an app's own catalog conventions until a real need surfaces one.
 
-## 12. Open questions
+## 13. Open questions
 
 1. **TOML library.** A minimal dependency (e.g. BurntSushi/toml) needs
    vetting against the "no needless dependency" ethos, or a small decoder
@@ -455,19 +557,11 @@ collision, additive-migration check, mergeable-convergence, line-cap.
    `canary` / `promote`, not a request for new verbs.
 5. **Repo home.** Assumed a new `carlosframework/rastrillo` repo, separate
    from `platform` and `website` — not yet created.
-6. **Localization.** Does `Resource` gain a `Locales []string` field with
-   the generator cloning template output per locale (titogo's real
-   shape), or does i18n stay an app-level concern layered on top of
-   generated templates?
-7. **Blob/large-file storage.** Does the framework need a third
-   store-adjacent concept (a `Blob` field type backed by the platform's
-   object store plus signed URLs) for apps like Slopbox, or is this
-   entirely out of v1 scope, left to hand-written actions?
-8. **Go-side line-cap number.** Woodstar's JS convention is concrete
+6. **Go-side line-cap number.** Woodstar's JS convention is concrete
    (300/600 lines); no equivalent per-file Go cap was found in the
    surveyed repos. Set one fresh, or leave Go files uncapped in v1?
 
-## 13. Naming
+## 14. Naming
 
 The framework needed a name distinct from `carlos` (correctly reserved for
 the platform CLI). In order, and why each fell through before landing:
@@ -494,15 +588,19 @@ the platform CLI). In order, and why each fell through before landing:
    claimed, a nod to `Carlos` itself — `Carlos` is Portuguese, not
    Spanish.) Checked clean of Go-framework collisions on its own merits.
 
-## 14. Provenance
+## 15. Provenance
 
 Extracted from the same six systems as the platform (Eleven, Keymail,
 Woodstar, Slopbox, Kass, Tito), synthesizing two brainstorming sessions:
 this one (2026-08-01, grounded in a fresh survey of all six repos and the
 approved platform design, then stress-tested section by section against
 that same survey — §3's manifest-optionality note, §4's scope-resolution
-pattern, §6's `Sign`/`Verify` addition, §7's new WebAuthn package, and
-§8/§12's localization and blob-storage gaps all came out of that pass) and
-an earlier one recovered from a gist (~mid-2026), which established the
-codegen, override-by-existence, and filesystem-routing model this document
-builds on rather than replaces.
+pattern, §6's `Sign`/`Verify` addition, and §7's new WebAuthn package all
+came out of that pass) and an earlier one recovered from a gist
+(~mid-2026), which established the codegen, override-by-existence, and
+filesystem-routing model this document builds on rather than replaces. A
+third pass (still 2026-08-01) promoted localization (§9) and blob storage
+(§5) from open questions to first-class design: i18n because default
+component copy needs to be translatable from day one, not bolted on;
+blobs because the platform's bucket-first architecture means object
+storage can safely be assumed present from day one, not deferred.
