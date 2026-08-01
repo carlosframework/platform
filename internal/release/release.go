@@ -1,0 +1,477 @@
+// Package release is the release plane: content-addressed release manifests
+// and signed, CAS-guarded channel pointers in a deployment bucket.
+//
+// Ported from Eleven release.go (the signedManifest wrapper, key parsing,
+// keygen) with the trust split the plan calls for: release manifests are
+// content-addressed and immutable (their bucket path is claimed create-only,
+// so their integrity is their existence), while CHANNEL POINTERS are the
+// trust boundary — a pointer is what tells a fleet which build to run, so it
+// carries the Ed25519 signature and moves only via compare-and-swap.
+//
+// Bucket layout (deployment bucket):
+//
+//	apps/<app>/releases/<version>/manifest.json     content-addressed, immutable
+//	apps/<app>/releases/<version>/<artifact files>  binaries or static tree tar
+//	apps/<app>/channels/<channel>.json              SIGNED channel pointer, CAS via If-Match
+//
+// Keys: the private half is the CARLOS_RELEASE_KEY Ed25519 seed (env only —
+// secret manager -> shell variable -> process memory, never disk); the
+// public key is pinned in the deployment's host config
+// (CARLOS_RELEASE_PUBKEY), not baked into the binary.
+package release
+
+import (
+	"bytes"
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"regexp"
+	"strings"
+	"time"
+)
+
+// Manifest describes one shipped release of one app. It is content-addressed
+// (immutable at its bucket path), so it needs no signature of its own: a
+// verified channel pointer names its version, and the manifest's artifact
+// sha256s gate every byte downloaded from it.
+type Manifest struct {
+	Schema  int    `json:"schema"` // 1
+	App     string `json:"app"`
+	Version string `json:"version"` // git short sha
+	Kind    string `json:"kind"`    // "binary" | "static"
+	Commit  string `json:"commit,omitempty"`
+	BuiltBy string `json:"built_by,omitempty"`
+	BuiltAt string `json:"built_at,omitempty"`
+	// Artifacts is keyed "linux-arm64" etc for binaries, or "site" for a
+	// static tree tar.
+	Artifacts map[string]Artifact `json:"artifacts"`
+}
+
+// Artifact is one file of a release: its bucket file name and the sha256
+// every downloader must verify before staging it.
+type Artifact struct {
+	File   string `json:"file"`
+	SHA256 string `json:"sha256"`
+	Size   int64  `json:"size"`
+}
+
+// ChannelPointer says which version a channel currently serves. This is the
+// document the fleet trusts, so it ships wrapped in signedWrapper and only
+// moves via CAS.
+type ChannelPointer struct {
+	Schema     int       `json:"schema"`
+	App        string    `json:"app"`
+	Channel    string    `json:"channel"`
+	Version    string    `json:"version"`
+	PromotedAt time.Time `json:"promoted_at"`
+	// History is the previous versions, newest first, max historyMax —
+	// rollback targets. Rollback swaps Version <-> History[0], so a second
+	// rollback returns to where you were (Eleven versions.go's
+	// current<->previous swap, generalised).
+	History []string `json:"history,omitempty"`
+}
+
+// historyMax bounds a pointer's rollback history.
+const historyMax = 10
+
+// Bucket keys. Channel names may contain one "/" (canary/<branch>), which
+// simply nests the pointer one level deeper.
+func ManifestKey(app, version string) string {
+	return "apps/" + app + "/releases/" + version + "/manifest.json"
+}
+func ArtifactKey(app, version, file string) string {
+	return "apps/" + app + "/releases/" + version + "/" + file
+}
+func ChannelKey(app, channel string) string {
+	return "apps/" + app + "/channels/" + channel + ".json"
+}
+
+// appRe pins app names to the boring lowercase words the box maps to
+// /opt/carlos paths — anything fancier is a manifest bug, not a feature.
+// (Eleven release.go's serviceNameRe.)
+var appRe = regexp.MustCompile(`^[a-z][a-z0-9-]{0,31}$`)
+
+func ValidApp(a string) bool { return appRe.MatchString(a) }
+
+// channelSegRe is one channel path segment.
+var channelSegRe = regexp.MustCompile(`^[a-zA-Z0-9._-]+$`)
+
+// ValidChannel accepts "stable", "beta", any other single name, or a
+// two-segment "canary/<branch>" — each segment directory-name safe (the
+// channel lands in a bucket key and in on-box state files).
+func ValidChannel(c string) bool {
+	parts := strings.Split(c, "/")
+	if len(parts) == 0 || len(parts) > 2 {
+		return false
+	}
+	for _, p := range parts {
+		if p == "" || p == "." || p == ".." || len(p) > 64 || !channelSegRe.MatchString(p) {
+			return false
+		}
+	}
+	return true
+}
+
+// fileRe keeps artifact file names usable as single path segments.
+var fileRe = regexp.MustCompile(`^[a-zA-Z0-9._-]+$`)
+
+func validArtifactFile(f string) bool {
+	return f != "" && f != "." && f != ".." && len(f) <= 128 && fileRe.MatchString(f)
+}
+
+// validateManifest rejects a manifest that parsed but can't be acted on.
+func validateManifest(m *Manifest) error {
+	if m.Schema != 1 {
+		return fmt.Errorf("unsupported manifest schema %d", m.Schema)
+	}
+	if !ValidApp(m.App) {
+		return fmt.Errorf("invalid app %q", m.App)
+	}
+	if !ValidVersion(m.Version) || m.Version == "dev" {
+		return fmt.Errorf("invalid version %q", m.Version)
+	}
+	if m.Kind != "binary" && m.Kind != "static" {
+		return fmt.Errorf("invalid kind %q (binary | static)", m.Kind)
+	}
+	if len(m.Artifacts) == 0 {
+		return fmt.Errorf("manifest has no artifacts")
+	}
+	for k, a := range m.Artifacts {
+		if !validArtifactFile(a.File) {
+			return fmt.Errorf("artifact %s: invalid file name %q", k, a.File)
+		}
+		if raw, err := hex.DecodeString(a.SHA256); err != nil || len(raw) != sha256.Size {
+			return fmt.Errorf("artifact %s: sha256 must be %d hex chars", k, sha256.Size*2)
+		}
+		if a.Size < 0 {
+			return fmt.Errorf("artifact %s: negative size", k)
+		}
+	}
+	return nil
+}
+
+// ---- signing ----------------------------------------------------------------
+
+// signedWrapper is the wire format of a channel pointer: the signature
+// covers the exact base64 payload string, so verification never depends on
+// re-marshalling JSON — verify first, decode after, no JSON canonicalisation
+// to get wrong. (Ported from Eleven release.go's signedManifest.)
+type signedWrapper struct {
+	Payload string `json:"payload"`
+	Sig     string `json:"sig"`
+}
+
+// signPointer stamps PromotedAt (now) and wraps the pointer in the signed
+// wire format.
+func signPointer(priv ed25519.PrivateKey, p *ChannelPointer) ([]byte, error) {
+	p.Schema = 1
+	p.PromotedAt = time.Now().UTC().Truncate(time.Second)
+	if err := validatePointer(p, p.App, p.Channel); err != nil {
+		return nil, err
+	}
+	payload, err := json.MarshalIndent(p, "", "  ")
+	if err != nil {
+		return nil, err
+	}
+	b64 := base64.StdEncoding.EncodeToString(payload)
+	sig := ed25519.Sign(priv, []byte(b64))
+	return json.MarshalIndent(signedWrapper{
+		Payload: b64,
+		Sig:     base64.StdEncoding.EncodeToString(sig),
+	}, "", "  ")
+}
+
+// verifyPointer checks the signature against pub and only then decodes and
+// validates the payload — everything the caller acts on came from under the
+// signature. wantApp/wantChannel are matched against the SIGNED payload, so
+// a validly-signed pointer copied from another channel's key (a cross-channel
+// replay) is rejected.
+func verifyPointer(pub ed25519.PublicKey, wrapper []byte, wantApp, wantChannel string) (*ChannelPointer, error) {
+	var sw signedWrapper
+	if err := json.Unmarshal(wrapper, &sw); err != nil {
+		return nil, fmt.Errorf("pointer wrapper: %v", err)
+	}
+	sig, err := base64.StdEncoding.DecodeString(sw.Sig)
+	if err != nil {
+		return nil, fmt.Errorf("pointer sig: %v", err)
+	}
+	if !ed25519.Verify(pub, []byte(sw.Payload), sig) {
+		return nil, fmt.Errorf("channel pointer signature verification failed")
+	}
+	payload, err := base64.StdEncoding.DecodeString(sw.Payload)
+	if err != nil {
+		return nil, fmt.Errorf("pointer payload: %v", err)
+	}
+	var p ChannelPointer
+	if err := json.Unmarshal(payload, &p); err != nil {
+		return nil, fmt.Errorf("pointer payload: %v", err)
+	}
+	if err := validatePointer(&p, wantApp, wantChannel); err != nil {
+		return nil, err
+	}
+	return &p, nil
+}
+
+func validatePointer(p *ChannelPointer, wantApp, wantChannel string) error {
+	if p.Schema != 1 {
+		return fmt.Errorf("unsupported pointer schema %d", p.Schema)
+	}
+	if p.App != wantApp || p.Channel != wantChannel {
+		return fmt.Errorf("pointer names %s/%s, expected %s/%s", p.App, p.Channel, wantApp, wantChannel)
+	}
+	if !ValidApp(p.App) || !ValidChannel(p.Channel) {
+		return fmt.Errorf("pointer has invalid app/channel %s/%s", p.App, p.Channel)
+	}
+	if !ValidVersion(p.Version) || p.Version == "dev" {
+		return fmt.Errorf("pointer has invalid version %q", p.Version)
+	}
+	if p.PromotedAt.IsZero() {
+		return fmt.Errorf("pointer has no promoted_at")
+	}
+	if len(p.History) > historyMax {
+		return fmt.Errorf("pointer history too long (%d > %d)", len(p.History), historyMax)
+	}
+	for _, v := range p.History {
+		if !ValidVersion(v) {
+			return fmt.Errorf("pointer history has invalid version %q", v)
+		}
+	}
+	return nil
+}
+
+// ---- keys -------------------------------------------------------------------
+
+// GenerateKey mints a fresh signing pair: the base64 seed (the operator's
+// secret — password manager, then CARLOS_RELEASE_KEY) and the base64 public
+// key (pinned in host config as CARLOS_RELEASE_PUBKEY).
+func GenerateKey() (seedB64, pubB64 string, err error) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		return "", "", err
+	}
+	return base64.StdEncoding.EncodeToString(priv.Seed()),
+		base64.StdEncoding.EncodeToString(pub), nil
+}
+
+// ParseSigningKey turns a base64 Ed25519 seed — from CARLOS_RELEASE_KEY —
+// into the signing key. src only names the origin in the error.
+func ParseSigningKey(b64, src string) (ed25519.PrivateKey, error) {
+	seed, err := base64.StdEncoding.DecodeString(strings.TrimSpace(b64))
+	if err != nil || len(seed) != ed25519.SeedSize {
+		return nil, fmt.Errorf("%s: expected a base64 %d-byte Ed25519 seed", src, ed25519.SeedSize)
+	}
+	return ed25519.NewKeyFromSeed(seed), nil
+}
+
+// ParsePublicKey turns a base64 public key — from CARLOS_RELEASE_PUBKEY —
+// into the verification key.
+func ParsePublicKey(b64, src string) (ed25519.PublicKey, error) {
+	raw, err := base64.StdEncoding.DecodeString(strings.TrimSpace(b64))
+	if err != nil || len(raw) != ed25519.PublicKeySize {
+		return nil, fmt.Errorf("%s: expected a base64 %d-byte Ed25519 public key", src, ed25519.PublicKeySize)
+	}
+	return ed25519.PublicKey(raw), nil
+}
+
+// ---- top-level API ----------------------------------------------------------
+
+// Ship uploads a release: artifacts first, manifest LAST — the manifest is
+// the commit record, so a crashed ship leaves orphan artifact bytes, never a
+// manifest naming files that don't exist. Everything is create-only
+// (immutable): re-shipping identical bytes is an idempotent no-op, while
+// re-shipping DIFFERENT content under an existing version is refused — a
+// version id, once published, can never quietly mean something else.
+//
+// files is keyed by artifact map key ("linux-arm64", "site", ...). Ship
+// fills each Artifact's SHA256/Size from the bytes (and, when already set,
+// requires them to match); an empty Artifact.File defaults to the map key.
+func Ship(ctx context.Context, s Store, m Manifest, files map[string][]byte) error {
+	m.Schema = 1
+	for k, a := range m.Artifacts {
+		b, ok := files[k]
+		if !ok {
+			return fmt.Errorf("ship: manifest artifact %q has no file bytes", k)
+		}
+		sum := etagOf(b) // hex sha256
+		if a.SHA256 != "" && a.SHA256 != sum {
+			return fmt.Errorf("ship: artifact %q sha256 mismatch (manifest %s, bytes %s)", k, a.SHA256, sum)
+		}
+		a.SHA256 = sum
+		a.Size = int64(len(b))
+		if a.File == "" {
+			a.File = k
+		}
+		m.Artifacts[k] = a
+	}
+	for k := range files {
+		if _, ok := m.Artifacts[k]; !ok {
+			return fmt.Errorf("ship: file %q has no manifest artifact entry", k)
+		}
+	}
+	if err := validateManifest(&m); err != nil {
+		return fmt.Errorf("ship: %w", err)
+	}
+	for k, a := range m.Artifacts {
+		if err := putImmutable(ctx, s, ArtifactKey(m.App, m.Version, a.File), files[k]); err != nil {
+			return fmt.Errorf("ship: artifact %s: %w", k, err)
+		}
+	}
+	raw, err := json.MarshalIndent(m, "", "  ")
+	if err != nil {
+		return err
+	}
+	if err := putImmutable(ctx, s, ManifestKey(m.App, m.Version), raw); err != nil {
+		return fmt.Errorf("ship: manifest: %w", err)
+	}
+	return nil
+}
+
+// putImmutable claims a content-addressed key create-only; a lost race is
+// fine iff the existing bytes are identical (idempotent re-ship), and an
+// error otherwise (an immutable path must never change meaning).
+func putImmutable(ctx context.Context, s Store, key string, body []byte) error {
+	_, err := s.Put(ctx, key, body, "")
+	if !errors.Is(err, ErrCASConflict) {
+		return err
+	}
+	cur, _, gerr := s.Get(ctx, key)
+	if gerr != nil {
+		return fmt.Errorf("%s exists but is unreadable: %w", key, gerr)
+	}
+	if !bytes.Equal(cur, body) {
+		return fmt.Errorf("%s already exists with different content — refusing to overwrite an immutable release object", key)
+	}
+	return nil
+}
+
+// GetManifest fetches and validates a release manifest, requiring it to name
+// the app/version its key claims. Not-found is os.ErrNotExist-wrapped.
+func GetManifest(ctx context.Context, s Store, app, version string) (*Manifest, error) {
+	raw, _, err := s.Get(ctx, ManifestKey(app, version))
+	if err != nil {
+		return nil, err
+	}
+	var m Manifest
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return nil, fmt.Errorf("manifest %s/%s: %v", app, version, err)
+	}
+	if err := validateManifest(&m); err != nil {
+		return nil, fmt.Errorf("manifest %s/%s: %w", app, version, err)
+	}
+	if m.App != app || m.Version != version {
+		return nil, fmt.Errorf("manifest at %s names %s/%s", ManifestKey(app, version), m.App, m.Version)
+	}
+	return &m, nil
+}
+
+// Promote points a channel at a shipped version, signing the new pointer and
+// swapping it in via CAS (a concurrent promote surfaces as ErrCASConflict —
+// re-read and retry, never overwrite blind). The outgoing version is
+// prepended to History (capped at historyMax), which is what Rollback
+// consumes. An existing pointer must verify against this key's public half
+// before it is replaced: history from a document we can't trust doesn't get
+// carried forward.
+func Promote(ctx context.Context, s Store, priv ed25519.PrivateKey, app, channel, version string) error {
+	if !ValidApp(app) {
+		return fmt.Errorf("promote: invalid app %q", app)
+	}
+	if !ValidChannel(channel) {
+		return fmt.Errorf("promote: invalid channel %q", channel)
+	}
+	if !ValidVersion(version) || version == "dev" {
+		return fmt.Errorf("promote: invalid version %q", version)
+	}
+	// A channel only ever points at a version that was actually shipped.
+	if _, err := GetManifest(ctx, s, app, version); err != nil {
+		return fmt.Errorf("promote: version %s is not shipped: %w", version, err)
+	}
+	pub, _ := priv.Public().(ed25519.PublicKey)
+	key := ChannelKey(app, channel)
+	cur, etag, err := s.Get(ctx, key)
+	var old *ChannelPointer
+	switch {
+	case err == nil:
+		old, err = verifyPointer(pub, cur, app, channel)
+		if err != nil {
+			return fmt.Errorf("promote: existing pointer at %s: %w", key, err)
+		}
+	case errors.Is(err, os.ErrNotExist):
+		old, etag = &ChannelPointer{}, "" // first promote: create-only Put
+	default:
+		return err
+	}
+	next := &ChannelPointer{App: app, Channel: channel, Version: version, History: old.History}
+	if old.Version != "" && old.Version != version {
+		next.History = prependCapped(old.Version, old.History, historyMax)
+	}
+	wrapper, err := signPointer(priv, next)
+	if err != nil {
+		return err
+	}
+	_, err = s.Put(ctx, key, wrapper, etag)
+	return err
+}
+
+// Channel resolves a channel's current pointer, verifying its signature —
+// the one read path the fleet uses, so nothing unsigned ever reaches a box.
+// Not-found is os.ErrNotExist-wrapped.
+func Channel(ctx context.Context, s Store, pub ed25519.PublicKey, app, channel string) (*ChannelPointer, error) {
+	raw, _, err := s.Get(ctx, ChannelKey(app, channel))
+	if err != nil {
+		return nil, err
+	}
+	return verifyPointer(pub, raw, app, channel)
+}
+
+// Rollback swaps a channel back to History[0], pushing the outgoing version
+// onto History — so a second rollback returns to where you were. Boxes apply
+// it immediately per the bake rules: a box that has previously seen the
+// target at this channel's head has a first-seen record older than the hold
+// (that's how it got installed the first time), so evacuating a bad release
+// never itself sits in a bake window (bake.go).
+func Rollback(ctx context.Context, s Store, priv ed25519.PrivateKey, app, channel string) error {
+	if !ValidApp(app) || !ValidChannel(channel) {
+		return fmt.Errorf("rollback: invalid app/channel %s/%s", app, channel)
+	}
+	pub, _ := priv.Public().(ed25519.PublicKey)
+	key := ChannelKey(app, channel)
+	cur, etag, err := s.Get(ctx, key)
+	if err != nil {
+		return fmt.Errorf("rollback: %w", err)
+	}
+	old, err := verifyPointer(pub, cur, app, channel)
+	if err != nil {
+		return fmt.Errorf("rollback: existing pointer at %s: %w", key, err)
+	}
+	if len(old.History) == 0 {
+		return fmt.Errorf("rollback: %s/%s has no previous version recorded", app, channel)
+	}
+	next := &ChannelPointer{
+		App:     app,
+		Channel: channel,
+		Version: old.History[0],
+		History: prependCapped(old.Version, old.History[1:], historyMax),
+	}
+	wrapper, err := signPointer(priv, next)
+	if err != nil {
+		return err
+	}
+	_, err = s.Put(ctx, key, wrapper, etag)
+	return err
+}
+
+// prependCapped puts v at the head of hist, dropping the tail beyond max.
+func prependCapped(v string, hist []string, max int) []string {
+	out := append([]string{v}, hist...)
+	if len(out) > max {
+		out = out[:max]
+	}
+	return out
+}

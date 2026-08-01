@@ -1,0 +1,144 @@
+package ops
+
+import (
+	"database/sql"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/carlosframework/platform/internal/registry"
+)
+
+// TestConfigGenSkipsHibernatingRoutes pins Eleven's two-replicators lesson in
+// executable form: a route with Hibernate=true must never appear in the fleet
+// litestream config, because the activator's embedded Litestream owns that
+// database's replication — a second replicator on the same WAL would fight it
+// for checkpointing.
+func TestConfigGenSkipsHibernatingRoutes(t *testing.T) {
+	dir := t.TempDir()
+	reg, err := registry.Open(filepath.Join(dir, "registry.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	awake := filepath.Join(dir, "a.example.com.db")
+	asleep := filepath.Join(dir, "b.example.com.db")
+	for _, p := range []string{awake, asleep} {
+		if err := os.WriteFile(p, []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := reg.Upsert(registry.Route{Host: "a.example.com", DBPath: awake}); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.Upsert(registry.Route{Host: "b.example.com", DBPath: asleep, Hibernate: true}); err != nil {
+		t.Fatal(err)
+	}
+
+	dbs, err := FleetDBs(reg, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := LitestreamConfig(dbs, "bucket-x", "fleet", "eu-west-1")
+	if !strings.Contains(cfg, awake) {
+		t.Fatalf("awake route's DB missing from config:\n%s", cfg)
+	}
+	if strings.Contains(cfg, asleep) {
+		t.Fatalf("hibernating route's DB must be excluded (activator owns its replication):\n%s", cfg)
+	}
+	// The registry itself lives in the data dir and is not anyone's hibernating
+	// instance — it must be replicated.
+	if !strings.Contains(cfg, filepath.Join(dir, "registry.db")) {
+		t.Fatalf("registry.db missing from config:\n%s", cfg)
+	}
+	if !strings.Contains(cfg, "GENERATED") {
+		t.Fatalf("generated-file warning missing:\n%s", cfg)
+	}
+	if !strings.Contains(cfg, "region: eu-west-1") {
+		t.Fatalf("replica region missing:\n%s", cfg)
+	}
+}
+
+// The round-trip is the contract that lets restore-verify read the generated
+// config without a YAML parser: whatever LitestreamConfig writes,
+// ParseLitestreamDBs must recover exactly.
+func TestConfigRoundTrip(t *testing.T) {
+	in := []string{"/data/registry.db", "/data/a.example.com.db", "/data/b.example.com.db"}
+	got := ParseLitestreamDBs(LitestreamConfig(in, "b", "p", "eu-west-1"))
+	if len(got) != len(in) {
+		t.Fatalf("round-trip lost databases: in %d, out %d (%v)", len(in), len(got), got)
+	}
+	want := map[string]bool{}
+	for _, p := range in {
+		want[p] = true
+	}
+	for _, p := range got {
+		if !want[p] {
+			t.Fatalf("round-trip invented path %q", p)
+		}
+	}
+}
+
+func TestParseLitestreamDBsIgnoresNoise(t *testing.T) {
+	got := ParseLitestreamDBs("# comment\ndbs:\n  - path: /data/x.db\n    replicas:\n      - url: s3://b/p/x.db\n        region: eu-west-1\n\n")
+	if len(got) != 1 || got[0] != "/data/x.db" {
+		t.Fatalf("ParseLitestreamDBs = %#v, want [/data/x.db]", got)
+	}
+	if got := ParseLitestreamDBs(""); len(got) != 0 {
+		t.Fatalf("ParseLitestreamDBs(\"\") = %#v, want none", got)
+	}
+}
+
+// Re-running the generator over an unchanged fleet must produce a
+// byte-identical file — that is what lets the `litestream` verb report
+// "unchanged" and skip a restart-worthy config write.
+func TestConfigChangeDetection(t *testing.T) {
+	dbs := []string{"/data/b.db", "/data/a.db", "/data/registry.db"}
+	first := LitestreamConfig(dbs, "bucket", "prefix", "eu-west-1")
+	second := LitestreamConfig([]string{"/data/registry.db", "/data/a.db", "/data/b.db"}, "bucket", "prefix", "eu-west-1")
+	if first != second {
+		t.Fatalf("same fleet produced different configs:\n--- first\n%s\n--- second\n%s", first, second)
+	}
+}
+
+func TestCheckRestoredDBRejectsEmptySchema(t *testing.T) {
+	dir := t.TempDir()
+
+	good := filepath.Join(dir, "good.db")
+	db, err := sql.Open("sqlite", good)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec("CREATE TABLE t (id INTEGER PRIMARY KEY); INSERT INTO t VALUES (1)"); err != nil {
+		t.Fatal(err)
+	}
+	db.Close()
+	if err := CheckRestoredDB(good); err != nil {
+		t.Fatalf("CheckRestoredDB(good) = %v, want nil", err)
+	}
+
+	// A schema-less database restores "successfully" but would be useless in a
+	// disaster — the check must refuse it.
+	empty := filepath.Join(dir, "empty.db")
+	db, err = sql.Open("sqlite", empty)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec("PRAGMA user_version=1"); err != nil { // force file creation
+		t.Fatal(err)
+	}
+	db.Close()
+	if err := CheckRestoredDB(empty); err == nil {
+		t.Fatal("CheckRestoredDB accepted a database with no tables")
+	}
+
+	// Garbage bytes must fail loudly, not pass as an open-able file.
+	junk := filepath.Join(dir, "junk.db")
+	if err := os.WriteFile(junk, []byte("this is not a sqlite database at all"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := CheckRestoredDB(junk); err == nil {
+		t.Fatal("CheckRestoredDB accepted a non-SQLite file")
+	}
+}

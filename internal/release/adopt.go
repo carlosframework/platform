@@ -1,0 +1,217 @@
+// Adoption — one check-and-apply sweep over the registry, shaped after
+// Eleven updater.go's updatePass, simplified: channel pointers replace the
+// GitHub feed, the Store replaces HTTP downloads, and per-host update prefs
+// are the registry row itself (Channel, Hibernate).
+package release
+
+import (
+	"context"
+	"crypto/ed25519"
+	"errors"
+	"fmt"
+	"os"
+	"runtime"
+	"time"
+
+	"github.com/carlosframework/platform/internal/registry"
+)
+
+// adoptPlatform picks which manifest artifact a box installs — a var so
+// tests can exercise resolution without faking runtime.GOOS/GOARCH.
+var adoptPlatform = runtime.GOOS + "-" + runtime.GOARCH
+
+// Pass is one full adoption sweep: group instance routes by (App, Channel),
+// resolve each channel pointer once, verify signatures and artifact sha256s,
+// download/stage missing versions, and repoint live/<host> symlinks.
+//
+// Die-free by design: per-host and per-channel problems log and continue —
+// an unreachable channel or one broken host must not strand the rest of the
+// fleet unchecked. Only foundation failures (registry unreadable, bake clock
+// unwritable) fail the pass.
+//
+// restart cycles an awake host's process onto the new symlink target (the
+// activator's proc converge); nil means symlink-only for every host. Hosts
+// whose route has Hibernate=true always get symlink-only and are NEVER
+// woken: an hourly wake would defeat hibernation, and the next wake execs
+// the new binary anyway since the spawn resolves live/<host> at exec time.
+// The trade (from Eleven): no health check for a sleeper — a bad build
+// surfaces at wake, recovered by Rollback, which repoints back. Hibernating
+// hosts are processed AFTER every awake host, so an awake host discovers a
+// boot-broken build (and poisons it) before any sleeper is moved onto it.
+func Pass(ctx context.Context, reg *registry.Registry, s Store, pub ed25519.PublicKey, optDir string, restart func(host string) error) error {
+	routes, err := reg.List()
+	if err != nil {
+		return err
+	}
+
+	// Resolve every distinct (App, Channel) once. Verification failures kill
+	// the group (nil entry), not the pass.
+	type groupKey struct{ app, channel string }
+	pointers := map[groupKey]*ChannelPointer{}
+	for _, rt := range routes {
+		if !adoptable(rt) {
+			continue
+		}
+		k := groupKey{rt.App, routeChannel(rt)}
+		if _, done := pointers[k]; done {
+			continue
+		}
+		ptr, err := Channel(ctx, s, pub, k.app, k.channel)
+		if err != nil {
+			pointers[k] = nil // resolved-and-failed: don't retry per host
+			if errors.Is(err, os.ErrNotExist) {
+				fmt.Printf("  %s/%s: channel has no release yet\n", k.app, k.channel)
+			} else {
+				fmt.Printf("  %s/%s: channel pointer rejected: %v\n", k.app, k.channel, err)
+			}
+			continue
+		}
+		pointers[k] = ptr
+	}
+
+	// Tick the bake clock: record every channel head this box hasn't seen at
+	// that head before, so the supply-chain window is measured from the box's
+	// own first sighting, never a feed timestamp (bake.go). The clock only
+	// ever ticks for pointers that verified above.
+	now := time.Now()
+	bake := LoadFirstSeen(FirstSeenPath(optDir))
+	changed := false
+	for k, ptr := range pointers {
+		if ptr != nil && bake.Observe(k.app, k.channel, ptr.Version, now) {
+			changed = true
+		}
+	}
+	if changed {
+		if err := bake.Save(); err != nil {
+			return fmt.Errorf("record bake clock: %v", err)
+		}
+	}
+
+	// A version that failed its restart on one host isn't tried on the next
+	// this pass — one bad build shouldn't bounce every host in turn.
+	poisoned := map[string]bool{}
+
+	// Awake hosts first, hibernating second: repoints have no health gate, so
+	// let an awake host discover (and poison) a broken build before any
+	// sleeper is moved onto it.
+	var hibernating []registry.Route
+	for _, rt := range routes {
+		if !adoptable(rt) {
+			continue
+		}
+		if rt.Hibernate {
+			hibernating = append(hibernating, rt)
+			continue
+		}
+		ptr := pointers[groupKey{rt.App, routeChannel(rt)}]
+		adoptHost(ctx, reg, s, optDir, bake, poisoned, rt, ptr, restart, now)
+	}
+	for _, rt := range hibernating {
+		ptr := pointers[groupKey{rt.App, routeChannel(rt)}]
+		// restart=nil: hibernating hosts get the pure repoint — never woken.
+		adoptHost(ctx, reg, s, optDir, bake, poisoned, rt, ptr, nil, now)
+	}
+	return nil
+}
+
+// adoptable filters the routes a Pass moves: lifecycle-managed instances of
+// a known app that are ready (an app-less or mid-provision route has nothing
+// to adopt or must not be disturbed).
+func adoptable(rt registry.Route) bool {
+	return rt.Kind == "instance" && rt.App != "" && (rt.Status == "" || rt.Status == "ready")
+}
+
+// routeChannel is the channel a route follows; "" means stable.
+func routeChannel(rt registry.Route) string {
+	if rt.Channel == "" {
+		return "stable"
+	}
+	return rt.Channel
+}
+
+// adoptHost converges one host onto its channel head ptr (nil = the group's
+// pointer didn't resolve; skip quietly, the group phase already logged).
+// restart==nil is the symlink-only path (hibernating hosts, or a caller with
+// no proc manager): repoint and record, never wake, never health-gate.
+func adoptHost(ctx context.Context, reg *registry.Registry, s Store, optDir string, bake *FirstSeen, poisoned map[string]bool, rt registry.Route, ptr *ChannelPointer, restart func(host string) error, now time.Time) {
+	if ptr == nil {
+		return
+	}
+	channel := routeChannel(rt)
+	ver := ptr.Version
+	cur, err := LiveVersion(optDir, rt.Host)
+	if err != nil {
+		fmt.Printf("  %s: read live link: %v — skipped\n", rt.Host, err)
+		return
+	}
+	if cur == ver {
+		return // up to date — stay quiet on the periodic tick
+	}
+	if hold := Hold(bake, rt.App, channel, ver, DefaultHolds, false, now); hold != "" {
+		fmt.Printf("  %s: %s (%s) is %s\n", rt.Host, ver, channel, hold)
+		return
+	}
+	if poisoned[ver] {
+		fmt.Printf("  %s: skipping %s (failed on another host this pass)\n", rt.Host, ver)
+		return
+	}
+	if err := ensureStaged(ctx, s, optDir, rt.App, ver); err != nil {
+		fmt.Printf("  %s: %v\n", rt.Host, err)
+		return
+	}
+	if err := PointLive(optDir, rt.Host, ver, rt.App); err != nil {
+		fmt.Printf("  %s: repoint failed: %v\n", rt.Host, err)
+		return
+	}
+	if restart != nil {
+		if err := restart(rt.Host); err != nil {
+			// Poison the build for the rest of the pass and repoint back —
+			// the host keeps running what it ran.
+			poisoned[ver] = true
+			if cur != "" {
+				_ = PointLive(optDir, rt.Host, cur, rt.App)
+			}
+			fmt.Printf("  %s: update to %s failed: %v — rolled the symlink back\n", rt.Host, ver, err)
+			return
+		}
+	}
+	if err := reg.SetVersions(rt.Host, ver, cur); err != nil {
+		fmt.Printf("  %s: repointed but recording the version failed: %v\n", rt.Host, err)
+		return
+	}
+	if rt.Hibernate {
+		fmt.Printf("  %s: repointed %s -> %s (%s; hibernating — runs it on next wake)\n", rt.Host, cur, ver, channel)
+	} else {
+		fmt.Printf("  %s: updated %s -> %s (%s)\n", rt.Host, cur, ver, channel)
+	}
+}
+
+// ensureStaged makes ver's build of app available in the version store,
+// downloading and sha256-verifying it if needed. Idempotent across hosts in
+// one pass. The manifest supplies the sha; the bytes are refused unless they
+// hash to it — the channel pointer's signature plus this gate is the whole
+// trust chain from operator to disk.
+func ensureStaged(ctx context.Context, s Store, optDir, app, ver string) error {
+	if _, err := os.Stat(VersionPath(optDir, ver, app)); err == nil {
+		return nil
+	}
+	m, err := GetManifest(ctx, s, app, ver)
+	if err != nil {
+		return fmt.Errorf("manifest for %s/%s: %w", app, ver, err)
+	}
+	art, ok := m.Artifacts[adoptPlatform]
+	if !ok {
+		// A box facing a release with no build for its platform: skip, never
+		// install the wrong arch. The next release ships it and the box
+		// catches up.
+		return fmt.Errorf("release %s has no %s build — skipping", ver, adoptPlatform)
+	}
+	body, _, err := s.Get(ctx, ArtifactKey(app, ver, art.File))
+	if err != nil {
+		return fmt.Errorf("download %s: %w", ver, err)
+	}
+	if got := etagOf(body); got != art.SHA256 {
+		return fmt.Errorf("download %s: sha256 mismatch (refusing to stage)", ver)
+	}
+	return StageArtifact(optDir, ver, app, body)
+}

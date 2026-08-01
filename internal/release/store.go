@@ -1,0 +1,280 @@
+// Store — the deployment bucket behind the release plane: S3 in production,
+// a plain directory in tests. CAS discipline (If-Match / If-None-Match)
+// ported from Eleven internal/idalloc/idalloc.go (the litestream leaser's
+// conditional-write pattern); not-found folding from Eleven s3blobstore.go.
+package release
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"net/http"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	awsconfig "github.com/aws/aws-sdk-go-v2/config"
+	awss3 "github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/aws/smithy-go"
+)
+
+// ErrCASConflict is a conditional Put that lost: the object already existed
+// (ifMatch "") or moved on since the etag was read (ifMatch stale). Callers
+// re-read and retry; they never overwrite blind.
+var ErrCASConflict = errors.New("store: compare-and-swap conflict")
+
+// Store is the deployment bucket. Get's not-found is os.ErrNotExist-wrapped
+// so callers use errors.Is; Put with ifMatch "" is create-only
+// (If-None-Match: *), non-empty is replace-only (If-Match: <etag>), and a
+// lost race is ErrCASConflict either way.
+type Store interface {
+	Get(ctx context.Context, key string) ([]byte, string, error)                      // body, etag
+	Put(ctx context.Context, key string, body []byte, ifMatch string) (string, error) // new etag
+	List(ctx context.Context, prefix string) ([]string, error)
+}
+
+// ---- DirStore ---------------------------------------------------------------
+
+// DirStore keeps objects as files under a root directory — the test double
+// and the single-box no-AWS deployment shape. The etag is the hex sha256 of
+// the content (content-derived, so it survives process restarts with no
+// sidecar files). CAS is enforced under one process-wide mutex plus
+// temp-file + rename writes: single-process fidelity, which is what the
+// tests and a one-box deployment need.
+type DirStore struct {
+	root string
+	mu   sync.Mutex
+}
+
+func NewDirStore(root string) *DirStore { return &DirStore{root: root} }
+
+// path maps a bucket key onto the root dir, refusing traversal — a key is
+// bucket data, never a filesystem instruction.
+func (d *DirStore) path(key string) (string, error) {
+	if key == "" || strings.HasPrefix(key, "/") {
+		return "", fmt.Errorf("dirstore: invalid key %q", key)
+	}
+	for _, seg := range strings.Split(key, "/") {
+		if seg == "" || seg == "." || seg == ".." {
+			return "", fmt.Errorf("dirstore: invalid key %q", key)
+		}
+	}
+	return filepath.Join(d.root, filepath.FromSlash(key)), nil
+}
+
+func etagOf(body []byte) string {
+	sum := sha256.Sum256(body)
+	return hex.EncodeToString(sum[:])
+}
+
+func (d *DirStore) Get(_ context.Context, key string) ([]byte, string, error) {
+	p, err := d.path(key)
+	if err != nil {
+		return nil, "", err
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	b, err := os.ReadFile(p)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, "", fmt.Errorf("dirstore: %s: %w", key, os.ErrNotExist)
+		}
+		return nil, "", err
+	}
+	return b, etagOf(b), nil
+}
+
+func (d *DirStore) Put(_ context.Context, key string, body []byte, ifMatch string) (string, error) {
+	p, err := d.path(key)
+	if err != nil {
+		return "", err
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	cur, err := os.ReadFile(p)
+	exists := err == nil
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return "", err
+	}
+	// The CAS gate, mirroring S3's semantics exactly: "" = create-only,
+	// non-empty = the object must still carry that etag.
+	if ifMatch == "" && exists {
+		return "", fmt.Errorf("dirstore: %s exists: %w", key, ErrCASConflict)
+	}
+	if ifMatch != "" && (!exists || etagOf(cur) != ifMatch) {
+		return "", fmt.Errorf("dirstore: %s moved on: %w", key, ErrCASConflict)
+	}
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		return "", err
+	}
+	// Temp + rename so a crashed write never leaves a half-object a reader
+	// could mistake for the real thing.
+	tmp := p + ".tmp"
+	if err := os.WriteFile(tmp, body, 0o644); err != nil {
+		return "", err
+	}
+	if err := os.Rename(tmp, p); err != nil {
+		os.Remove(tmp)
+		return "", err
+	}
+	return etagOf(body), nil
+}
+
+func (d *DirStore) List(_ context.Context, prefix string) ([]string, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	var out []string
+	err := filepath.WalkDir(d.root, func(p string, de fs.DirEntry, err error) error {
+		if err != nil {
+			if errors.Is(err, fs.ErrNotExist) {
+				return nil // an empty store lists empty, like an empty bucket
+			}
+			return err
+		}
+		if de.IsDir() || strings.HasSuffix(p, ".tmp") {
+			return nil
+		}
+		rel, err := filepath.Rel(d.root, p)
+		if err != nil {
+			return err
+		}
+		key := filepath.ToSlash(rel)
+		if strings.HasPrefix(key, prefix) {
+			out = append(out, key)
+		}
+		return nil
+	})
+	sort.Strings(out)
+	return out, err
+}
+
+// ---- S3Store ----------------------------------------------------------------
+
+// S3Store is the production bucket via aws-sdk-go-v2, with the conditional
+// headers doing the CAS work server-side. Compiles always; exercised live
+// only when CARLOS_TEST_S3_BUCKET is set (see release_test.go).
+type S3Store struct {
+	Client *awss3.Client
+	Bucket string
+}
+
+// NewS3Store builds a store on the standard AWS credential/region chain.
+// CARLOS_S3_ENDPOINT (optional) points at an S3-compatible (R2, MinIO) and
+// implies path-style addressing; checksums go when-required because
+// default-on flexible checksums wrap bodies in aws-chunked framing some
+// compatibles reject (Eleven s3blobstore.go's R2 lesson).
+func NewS3Store(ctx context.Context, bucket string) (*S3Store, error) {
+	cfg, err := awsconfig.LoadDefaultConfig(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("s3store: load aws config: %w", err)
+	}
+	client := awss3.NewFromConfig(cfg, func(o *awss3.Options) {
+		if ep := strings.TrimSpace(os.Getenv("CARLOS_S3_ENDPOINT")); ep != "" {
+			o.BaseEndpoint = &ep
+			o.UsePathStyle = true
+		}
+		o.RequestChecksumCalculation = aws.RequestChecksumCalculationWhenRequired
+		o.ResponseChecksumValidation = aws.ResponseChecksumValidationWhenRequired
+	})
+	return &S3Store{Client: client, Bucket: bucket}, nil
+}
+
+// s3NotFound folds the shapes a missing object answers with (NoSuchKey on
+// GET, NotFound on HEAD, bare 404s from S3-compatibles) into one test.
+func s3NotFound(err error) bool {
+	var apiErr smithy.APIError
+	if errors.As(err, &apiErr) {
+		switch apiErr.ErrorCode() {
+		case "NoSuchKey", "NotFound", "404":
+			return true
+		}
+	}
+	return false
+}
+
+// s3CASConflict reports whether an error is a conditional-write loss: 412
+// (If-Match / If-None-Match precondition failed) or 409 (S3's
+// ConditionalRequestConflict when two conditional writes race). Matched by
+// both the S3 error code and the raw HTTP status, so an S3-compatible that
+// only sets one of them still classifies correctly.
+func s3CASConflict(err error) bool {
+	var apiErr smithy.APIError
+	if errors.As(err, &apiErr) {
+		switch apiErr.ErrorCode() {
+		case "PreconditionFailed", "ConditionalRequestConflict":
+			return true
+		}
+	}
+	var httpErr interface{ HTTPStatusCode() int }
+	if errors.As(err, &httpErr) {
+		switch httpErr.HTTPStatusCode() {
+		case http.StatusPreconditionFailed, http.StatusConflict:
+			return true
+		}
+	}
+	return false
+}
+
+func (s *S3Store) Get(ctx context.Context, key string) ([]byte, string, error) {
+	out, err := s.Client.GetObject(ctx, &awss3.GetObjectInput{Bucket: &s.Bucket, Key: &key})
+	if err != nil {
+		if s3NotFound(err) {
+			return nil, "", fmt.Errorf("s3store: %s: %w", key, os.ErrNotExist)
+		}
+		return nil, "", err
+	}
+	defer out.Body.Close()
+	b, err := io.ReadAll(out.Body)
+	if err != nil {
+		return nil, "", err
+	}
+	return b, aws.ToString(out.ETag), nil
+}
+
+func (s *S3Store) Put(ctx context.Context, key string, body []byte, ifMatch string) (string, error) {
+	in := &awss3.PutObjectInput{
+		Bucket:        &s.Bucket,
+		Key:           &key,
+		Body:          bytes.NewReader(body),
+		ContentLength: aws.Int64(int64(len(body))),
+	}
+	if ifMatch == "" {
+		in.IfNoneMatch = aws.String("*") // create-only: 412 if someone created it first
+	} else {
+		in.IfMatch = aws.String(ifMatch) // replace-only: 412 if the object moved on
+	}
+	out, err := s.Client.PutObject(ctx, in)
+	if err != nil {
+		if s3CASConflict(err) {
+			return "", fmt.Errorf("s3store: %s: %w", key, ErrCASConflict)
+		}
+		return "", err
+	}
+	return aws.ToString(out.ETag), nil
+}
+
+func (s *S3Store) List(ctx context.Context, prefix string) ([]string, error) {
+	var out []string
+	p := awss3.NewListObjectsV2Paginator(s.Client, &awss3.ListObjectsV2Input{
+		Bucket: &s.Bucket,
+		Prefix: &prefix,
+	})
+	for p.HasMorePages() {
+		page, err := p.NextPage(ctx)
+		if err != nil {
+			return nil, err
+		}
+		for _, o := range page.Contents {
+			out = append(out, aws.ToString(o.Key))
+		}
+	}
+	return out, nil
+}

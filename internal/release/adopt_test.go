@@ -1,0 +1,193 @@
+package release
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/carlosframework/platform/internal/registry"
+)
+
+func testRegistry(t *testing.T) *registry.Registry {
+	t.Helper()
+	reg, err := registry.Open(filepath.Join(t.TempDir(), "registry.db"))
+	if err != nil {
+		t.Fatalf("open registry: %v", err)
+	}
+	return reg
+}
+
+func addRoute(t *testing.T, reg *registry.Registry, host, app, channel string, hibernate bool) {
+	t.Helper()
+	if err := reg.Upsert(registry.Route{
+		Host: host, Kind: "instance", App: app, Channel: channel, Hibernate: hibernate,
+	}); err != nil {
+		t.Fatalf("upsert %s: %v", host, err)
+	}
+}
+
+func TestPassRepointsAwakeAndHibernating(t *testing.T) {
+	s := NewDirStore(t.TempDir())
+	ctx := context.Background()
+	priv, pub := testKeys(t)
+	opt := t.TempDir()
+	reg := testRegistry(t)
+
+	// canary/* has no bake window, so the pass applies immediately.
+	shipRelease(t, s, "myapp", "v1", adoptPlatform, []byte("build one"))
+	if err := Promote(ctx, s, priv, "myapp", "canary/x", "v1"); err != nil {
+		t.Fatalf("Promote: %v", err)
+	}
+	addRoute(t, reg, "awake.example.com", "myapp", "canary/x", false)
+	addRoute(t, reg, "sleepy.example.com", "myapp", "canary/x", true)
+
+	var restarted []string
+	restart := func(host string) error { restarted = append(restarted, host); return nil }
+	if err := Pass(ctx, reg, s, pub, opt, restart); err != nil {
+		t.Fatalf("Pass: %v", err)
+	}
+
+	for _, host := range []string{"awake.example.com", "sleepy.example.com"} {
+		if v, _ := LiveVersion(opt, host); v != "v1" {
+			t.Fatalf("%s live = %q, want v1", host, v)
+		}
+		rt, err := reg.Get(host)
+		if err != nil || rt == nil || rt.Version != "v1" {
+			t.Fatalf("%s registry version = %+v, %v", host, rt, err)
+		}
+	}
+	// Only the awake host was restarted; the hibernating host is NEVER woken
+	// — its next wake execs the new binary via the live symlink.
+	if len(restarted) != 1 || restarted[0] != "awake.example.com" {
+		t.Fatalf("restarted = %v, want only awake.example.com", restarted)
+	}
+	// The staged artifact matches the shipped bytes (sha256-gated download).
+	body, err := os.ReadFile(VersionPath(opt, "v1", "myapp"))
+	if err != nil || string(body) != "build one" {
+		t.Fatalf("staged bytes = %q, %v", body, err)
+	}
+}
+
+func TestPassPoisonedBuildSkipsRemainingHosts(t *testing.T) {
+	s := NewDirStore(t.TempDir())
+	ctx := context.Background()
+	priv, pub := testKeys(t)
+	opt := t.TempDir()
+	reg := testRegistry(t)
+
+	// Both hosts start on v1 (staged locally), channel head moves to v2.
+	shipRelease(t, s, "myapp", "v1", adoptPlatform, []byte("good"))
+	shipRelease(t, s, "myapp", "v2", adoptPlatform, []byte("bad"))
+	if err := StageArtifact(opt, "v1", "myapp", []byte("good")); err != nil {
+		t.Fatal(err)
+	}
+	for _, h := range []string{"a.example.com", "b.example.com"} {
+		addRoute(t, reg, h, "myapp", "canary/x", false)
+		if err := PointLive(opt, h, "v1", "myapp"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := Promote(ctx, s, priv, "myapp", "canary/x", "v2"); err != nil {
+		t.Fatalf("Promote v2: %v", err)
+	}
+
+	// v2 fails its restart on the first host — it must be poisoned for the
+	// rest of the pass, never cycling every host in turn.
+	var calls int
+	restart := func(host string) error { calls++; return errors.New("unit failed") }
+	if err := Pass(ctx, reg, s, pub, opt, restart); err != nil {
+		t.Fatalf("Pass: %v", err)
+	}
+	if calls != 1 {
+		t.Fatalf("restart called %d times, want 1 (poisoned build must not bounce every host)", calls)
+	}
+	// The failed host was rolled back to what it ran; the second never moved.
+	for _, h := range []string{"a.example.com", "b.example.com"} {
+		if v, _ := LiveVersion(opt, h); v != "v1" {
+			t.Fatalf("%s live = %q, want v1", h, v)
+		}
+	}
+}
+
+func TestPassStableHeldByBakeWindow(t *testing.T) {
+	s := NewDirStore(t.TempDir())
+	ctx := context.Background()
+	priv, pub := testKeys(t)
+	opt := t.TempDir()
+	reg := testRegistry(t)
+
+	shipRelease(t, s, "myapp", "v1", adoptPlatform, []byte("bin"))
+	if err := Promote(ctx, s, priv, "myapp", "stable", "v1"); err != nil {
+		t.Fatalf("Promote: %v", err)
+	}
+	addRoute(t, reg, "h.example.com", "myapp", "", false) // "" = stable
+
+	if err := Pass(ctx, reg, s, pub, opt, func(string) error { return nil }); err != nil {
+		t.Fatalf("Pass: %v", err)
+	}
+	// A brand-new stable head is inside its 72h supply-chain window: the
+	// clock started this pass, nothing installs.
+	if v, _ := LiveVersion(opt, "h.example.com"); v != "" {
+		t.Fatalf("live = %q, want unmoved (bake hold)", v)
+	}
+	// The pass persisted the first sighting so the window is measured from
+	// the box's own clock.
+	st := LoadFirstSeen(FirstSeenPath(opt))
+	if _, ok := st.EligibleAt("myapp", "stable", "v1", DefaultHolds); !ok {
+		t.Fatalf("Pass did not tick the first-seen clock")
+	}
+}
+
+func TestPassSkipsUnadoptableRoutes(t *testing.T) {
+	s := NewDirStore(t.TempDir())
+	ctx := context.Background()
+	priv, pub := testKeys(t)
+	opt := t.TempDir()
+	reg := testRegistry(t)
+
+	shipRelease(t, s, "myapp", "v1", adoptPlatform, []byte("bin"))
+	if err := Promote(ctx, s, priv, "myapp", "canary/x", "v1"); err != nil {
+		t.Fatalf("Promote: %v", err)
+	}
+	// A static route, an app-less instance, and a mid-provision instance:
+	// none may be moved by an adoption pass.
+	if err := reg.Upsert(registry.Route{Host: "site.example.com", Kind: "static", App: "myapp", Channel: "canary/x"}); err != nil {
+		t.Fatal(err)
+	}
+	addRoute(t, reg, "noapp.example.com", "", "canary/x", false)
+	if err := reg.Upsert(registry.Route{Host: "prov.example.com", Kind: "instance", App: "myapp", Channel: "canary/x", Status: "creating"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := Pass(ctx, reg, s, pub, opt, func(string) error { return nil }); err != nil {
+		t.Fatalf("Pass: %v", err)
+	}
+	for _, h := range []string{"site.example.com", "noapp.example.com", "prov.example.com"} {
+		if v, _ := LiveVersion(opt, h); v != "" {
+			t.Fatalf("%s was moved (%q) but is not adoptable", h, v)
+		}
+	}
+}
+
+func TestPassMissingPlatformArtifactSkips(t *testing.T) {
+	s := NewDirStore(t.TempDir())
+	ctx := context.Background()
+	priv, pub := testKeys(t)
+	opt := t.TempDir()
+	reg := testRegistry(t)
+
+	// Shipped for some other platform only: this box must skip, never
+	// install the wrong arch.
+	shipRelease(t, s, "myapp", "v1", "plan9-mips", []byte("bin"))
+	if err := Promote(ctx, s, priv, "myapp", "canary/x", "v1"); err != nil {
+		t.Fatalf("Promote: %v", err)
+	}
+	addRoute(t, reg, "h.example.com", "myapp", "canary/x", false)
+	if err := Pass(ctx, reg, s, pub, opt, func(string) error { return nil }); err != nil {
+		t.Fatalf("Pass: %v", err)
+	}
+	if v, _ := LiveVersion(opt, "h.example.com"); v != "" {
+		t.Fatalf("live = %q, want unmoved (no artifact for this platform)", v)
+	}
+}
