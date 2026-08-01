@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
@@ -210,6 +211,52 @@ func TestStatusTickWritesBoxAndPublishesOnlyWhenAsked(t *testing.T) {
 	}
 	if len(boxes) != 1 {
 		t.Errorf("status/boxes/ = %v after second tick, want still exactly one snapshot", boxes)
+	}
+}
+
+// TestWrapListeningProbeNullsUnitBackedSockets is fix round 1's regression
+// test: listeningProbe's raw /proc/net/unix read is confidently WRONG for
+// systemd-socket-activated (registry.BackingUnit) routes, since the
+// carlos-app@.socket unit holds the kernel-level listener open at all times
+// regardless of whether the paired service is actually awake — so a raw
+// probe would report "awake" forever for a sleeping unit-backed tenant. This
+// exercises the pure seam (unitBackedSockets + wrapListeningProbe) statusLoop
+// wires together, with a stand-in raw probe standing in for
+// /proc/net/unix's "yes, bound" answer on both sockets — exactly what a real
+// kernel-table read would say, since the unit's socket is always bound.
+func TestWrapListeningProbeNullsUnitBackedSockets(t *testing.T) {
+	routes := []registry.Route{
+		{Host: "exec-app", Kind: "instance", Hibernate: true, Socket: "/run/carlos/exec-app.sock"},
+		{Host: "unit-app", Kind: "instance", Hibernate: true, Socket: "/run/carlos/apps/unit-app.sock", Backing: registry.BackingUnit},
+	}
+
+	// rawAlwaysListening stands in for listeningProbe: both sockets read as
+	// bound/listening, which is the honest kernel-table answer for BOTH
+	// routes here (the unit-backed one's systemd .socket unit never closes
+	// its listener) — the wrapper's job is to know that answer can't be
+	// trusted for the unit-backed one.
+	rawAlwaysListening := func(string) *bool { v := true; return &v }
+	wrapped := wrapListeningProbe(unitBackedSockets(routes), rawAlwaysListening)
+
+	if got := wrapped(routes[0].Socket); got == nil || !*got {
+		t.Errorf("exec-backed socket must pass through to the raw probe unchanged, got %v", got)
+	}
+	if got := wrapped(routes[1].Socket); got != nil {
+		t.Errorf("unit-backed socket must report nil (unknown), got %v — its .socket unit's always-open listener can't distinguish awake from asleep", got)
+	}
+
+	// One level up, the observable effect on a published snapshot: CollectBox
+	// nulls the WHOLE box's Awake/Asleep pair the instant any hibernating
+	// route's Listening call returns nil (snapshot.go's partial-knowledge
+	// rule — "some known, some not" publishes as null, never a partial
+	// count). So even though the exec-backed route's own state IS known
+	// here, the box-wide totals still come back nil because the unit-backed
+	// route's is not. That's the correct, if blunt, behavior this fix
+	// produces: a box carrying even one systemd-socket-activated hibernating
+	// tenant can't yet publish a trustworthy awake/asleep split at all.
+	b := status.CollectBox(routes, status.Probes{MachineID: "m", Listening: wrapped}, time.Now())
+	if b.Routes.Awake != nil || b.Routes.Asleep != nil {
+		t.Errorf("box awake=%v asleep=%v, want both nil: one unit-backed hibernating route must null the whole box's counts, not just its own", b.Routes.Awake, b.Routes.Asleep)
 	}
 }
 

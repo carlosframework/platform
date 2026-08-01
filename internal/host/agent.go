@@ -44,6 +44,7 @@ import (
 	"math/rand/v2"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"strings"
 	"time"
@@ -213,12 +214,25 @@ func statusLoop(reg *registry.Registry) {
 		time.Sleep(delay)
 		delay = 5*time.Minute + rand.N(time.Minute)
 
+		// Routes are listed here (not left to statusTick's own reg.List())
+		// because the Listening probe needs to know which sockets are
+		// systemd-socket-activated BEFORE it's built — see
+		// wrapListeningProbe's doc comment. statusTick lists again for
+		// itself since it stays store/lease-agnostic and self-contained;
+		// one extra List() per 5-minute tick is not worth threading routes
+		// through the pure function's signature for.
+		routes, err := reg.List()
+		if err != nil {
+			log.Printf("agent: status tick: list routes: %v", err)
+			continue
+		}
+
 		p := status.Probes{
 			MachineID: readMachineID(),
 			Region:    boxRegion,
 			MemFrac:   readMemFrac(),
 			DiskFrac:  readDiskFrac(),
-			Listening: listeningProbe,
+			Listening: wrapListeningProbe(unitBackedSockets(routes), listeningProbe),
 			// LagSecs stays nil: litestream's per-DB replication lag isn't
 			// surfaced up to the agent process anywhere yet — the
 			// replication machinery (internal/lease's Replicator) lives
@@ -230,7 +244,11 @@ func statusLoop(reg *registry.Registry) {
 			// a gap to paper over now.
 		}
 
-		held, acqErr := lease.Acquire(ctx, bucket, prefix+"/status-lease", region)
+		// path.Join (an S3 key, not a filesystem path — matches
+		// activator.go's Config.hibernatePrefix convention) rather than a
+		// bare "+" concat: guards against a trailing-slash
+		// CARLOS_STATUS_PREFIX producing a doubled "//status-lease" key.
+		held, acqErr := lease.Acquire(ctx, bucket, path.Join(prefix, "status-lease"), region)
 		publish := acqErr == nil
 		if acqErr != nil {
 			var heldErr *lease.HeldError

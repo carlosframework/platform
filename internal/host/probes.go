@@ -16,6 +16,8 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+
+	"github.com/carlosframework/platform/internal/registry"
 )
 
 // readMachineID reads /etc/machine-id, trimmed. Unreadable (missing file,
@@ -95,17 +97,23 @@ func readDiskFrac() *float64 {
 	return &frac
 }
 
-// listeningProbe answers status.Probes.Listening by reading /proc/net/unix
-// — the kernel's own table of bound unix-domain sockets — rather than
-// dialing sock. Dialing would itself be a connection attempt on a
-// hibernating tenant's socket, which is exactly the event that wakes it: the
-// probe would falsify the very thing it's trying to observe. Presence of
-// sock's path in the table is the awake signal (an exec-backed hibernating
-// route's socket only exists in the kernel while the spawned child holds it
-// open; asleep, the child is gone and the entry is gone with it); absence is
-// asleep. Only a failure to read the table at all -> nil ("unknown"), which
-// is what makes CollectBox null the whole Awake/Asleep pair for this box
-// rather than reporting a guess.
+// listeningProbe reads /proc/net/unix — the kernel's own table of bound
+// unix-domain sockets — rather than dialing sock. Dialing would itself be a
+// connection attempt on a hibernating tenant's socket, which is exactly the
+// event that wakes it: the probe would falsify the very thing it's trying to
+// observe. Presence of sock's path in the table is the awake signal, absence
+// is asleep; only a failure to read the table at all -> nil ("unknown").
+//
+// This reading is correct ONLY for exec-backed routes, where the socket only
+// exists in the kernel while the spawned child holds it open — asleep, the
+// child is gone and the entry is gone with it. It is CONFIDENTLY WRONG for
+// systemd-socket-activated (registry.BackingUnit) routes: the carlos-app@.socket
+// unit holds the listener open in the kernel table at all times, awake or
+// asleep, specifically so systemd can catch the first connection and spawn
+// the service — so this function alone would report "awake" forever for a
+// sleeping unit-backed tenant. Callers MUST route unit-backed sockets through
+// wrapListeningProbe below rather than calling this directly; statusLoop is
+// the only caller and does exactly that.
 func listeningProbe(sock string) *bool {
 	f, err := os.Open("/proc/net/unix")
 	if err != nil {
@@ -132,4 +140,41 @@ func listeningProbe(sock string) *bool {
 		return nil
 	}
 	return &found
+}
+
+// unitBackedSockets returns the set of socket paths belonging to routes
+// whose Backing is registry.BackingUnit — the systemd-socket-activated
+// whole-app tenants that make listeningProbe's kernel-table reading
+// unreliable (see its doc comment). Pure and routes-only so it and
+// wrapListeningProbe below are each independently testable at the seam
+// host_test.go exercises, with no /proc read anywhere near the test.
+func unitBackedSockets(routes []registry.Route) map[string]bool {
+	set := map[string]bool{}
+	for _, r := range routes {
+		if r.Backing == registry.BackingUnit {
+			set[r.Socket] = true
+		}
+	}
+	return set
+}
+
+// wrapListeningProbe wraps probe so a unit-backed socket (per unitBacked)
+// always reports nil — unknown — instead of whatever probe would say.
+// systemd's .socket unit holds a unit-backed tenant's listener open in the
+// kernel table at ALL times, awake or asleep; a raw kernel-table read can
+// therefore never tell the two states apart for these routes, and reporting
+// "awake" from that alone would be a confidently wrong answer where the
+// status page's commitment demands an honest null. This stays true until the
+// agent learns to ask systemd itself (e.g. `systemctl is-active
+// carlos-app@<host>.service`) — a real fix, not implemented here, tracked as
+// future work rather than guessed at. Exec-backed sockets (not in the set)
+// pass straight through to probe unchanged, since listeningProbe's
+// kernel-table reading IS reliable for them.
+func wrapListeningProbe(unitBacked map[string]bool, probe func(string) *bool) func(string) *bool {
+	return func(sock string) *bool {
+		if unitBacked[sock] {
+			return nil
+		}
+		return probe(sock)
+	}
 }
