@@ -80,10 +80,26 @@ func runAdd(args []string) {
 		}
 	}
 	// No DB default for unit tenants: their data lives in the unit's
-	// StateDirectory (/var/lib/carlos-app/<host>), replicated by the box
-	// litestream unit — -db stays an explicit operator choice there.
+	// StateDirectory (/var/lib/carlos-app/<host>), under a filename the APP
+	// chooses (no platform-wide convention the way dataDir/<host>.db is for
+	// exec children) — so there is no honest path to default to. -db stays
+	// an explicit operator choice there, and ops.FleetDBs (the box-wide
+	// litestream unit's config generator) only learns a unit tenant's
+	// database path from this flag; leave it unset and that tenant's data
+	// is replicated by nobody.
 	if *dbPath == "" && *kind == "instance" && *backing != registry.BackingUnit {
 		*dbPath = filepath.Join(dataDir(), host+".db")
+	}
+	// A hibernating unit tenant stops and starts with systemd, not the
+	// agent — box-wide litestream (root) is the ONLY thing that can
+	// replicate it, so skipping -db here is a genuine data-loss risk
+	// (not just a missed nicety) the moment the unit is ever stopped for
+	// idleness. Require it. A non-hibernating unit tenant is always running
+	// and so has no equivalent forced moment of data being unreachable if
+	// unreplicated — -db is still strongly recommended there but stays the
+	// operator's call, unenforced.
+	if *backing == registry.BackingUnit && *hibernate && *dbPath == "" {
+		log.Fatalf("add %s: -backing unit -hibernate requires -db <path> — the box-wide litestream unit can't find a unit tenant's database on its own (see ops.FleetDBs)", host)
 	}
 	r, err := registry.Open(*reg)
 	if err != nil {

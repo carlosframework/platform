@@ -451,3 +451,77 @@ func TestStatusCLI(t *testing.T) {
 		t.Error("carlos status with no -dry-run flag: want a non-zero exit, got 0")
 	}
 }
+
+// TestAddUnitBackingRequiresDBForHibernate pins the I1 fix's operator-facing
+// half: `carlos add -backing unit -hibernate` with no -db must refuse,
+// because ops.FleetDBs (the box-wide litestream unit) has no way to
+// discover a unit tenant's database path other than that flag, and a
+// hibernating unit tenant left unreplicated is a genuine data-loss risk the
+// moment systemd stops it for idleness. A non-hibernating unit route stays
+// unenforced (still the operator's call), and -db always persists onto the
+// route when given.
+func TestAddUnitBackingRequiresDBForHibernate(t *testing.T) {
+	goBin, err := exec.LookPath("go")
+	if err != nil {
+		t.Skip("go toolchain not found")
+	}
+	tmp := t.TempDir()
+	carlosBin := filepath.Join(tmp, "carlos")
+	build := exec.Command(goBin, "build", "-o", carlosBin, ".")
+	build.Env = os.Environ()
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("build carlos: %v\n%s", out, err)
+	}
+
+	regPath := filepath.Join(tmp, "registry.db")
+
+	// No -db: refused, non-zero exit, no row written.
+	out, err := exec.Command(carlosBin, "add", "-registry", regPath, "-app", "kass",
+		"-backing", "unit", "-hibernate", "no-db.example.com").CombinedOutput()
+	if err == nil {
+		t.Fatalf("add -backing unit -hibernate with no -db: want non-zero exit, got 0\n%s", out)
+	}
+	if !strings.Contains(string(out), "-db") {
+		t.Errorf("add refusal output = %q, want it to mention -db", out)
+	}
+
+	// With -db: succeeds, and the route's DBPath is exactly what was given
+	// (ops.FleetDBs reads this verbatim — no default synthesized here).
+	dbPath := filepath.Join(tmp, "unit-state", "app.db")
+	out, err = exec.Command(carlosBin, "add", "-registry", regPath, "-app", "kass",
+		"-backing", "unit", "-hibernate", "-db", dbPath, "with-db.example.com").CombinedOutput()
+	if err != nil {
+		t.Fatalf("add -backing unit -hibernate -db %s: %v\n%s", dbPath, err, out)
+	}
+
+	reg, err := registry.Open(regPath)
+	if err != nil {
+		t.Fatalf("open registry: %v", err)
+	}
+	routes, err := reg.List()
+	if err != nil {
+		t.Fatalf("list routes: %v", err)
+	}
+	var found bool
+	for _, rt := range routes {
+		if rt.Host != "with-db.example.com" {
+			continue
+		}
+		found = true
+		if rt.DBPath != dbPath {
+			t.Errorf("with-db.example.com DBPath = %q, want %q", rt.DBPath, dbPath)
+		}
+		if rt.Backing != registry.BackingUnit {
+			t.Errorf("with-db.example.com Backing = %q, want %q", rt.Backing, registry.BackingUnit)
+		}
+	}
+	if !found {
+		t.Fatal("with-db.example.com route missing after a successful add")
+	}
+	// The refused add must not have left a partial row behind.
+	for _, rt := range routes {
+		if rt.Host == "no-db.example.com" {
+			t.Fatal("refused add left a route behind")
+		}
+	}
+}

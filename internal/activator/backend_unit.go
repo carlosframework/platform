@@ -16,10 +16,21 @@
 //     unit (root), which streams changes continuously whether the tenant is
 //     awake or asleep. That IS the snapshot-on-sleep story here: a stop only
 //     happens after a full idle window, so streaming replication shipped the
-//     final writes long before the unit goes down. ops.FleetDBs keeps
-//     unit-backed hibernating routes IN the generated config for the same
-//     reason — only exec-backed hibernating hosts, whose replication the
-//     activator's embedded litestream owns under the S3 lease, are excluded.
+//     final writes long before the unit goes down.
+//
+//     WHAT THIS ACTUALLY REQUIRES from the operator: box-wide litestream
+//     (ops.FleetDBs) has no platform-wide convention for a unit tenant's
+//     database filename inside its state dir — that filename is the APP's
+//     own choice, unlike the dataDir/<host>.db convention exec children
+//     get for free — so it can only replicate a unit tenant whose route
+//     was added with an explicit `carlos add -backing unit -db <path>`.
+//     `-hibernate` unit routes REQUIRE -db (cli.go's runAdd enforces it:
+//     going unreplicated there is a genuine data-loss risk, the moment the
+//     unit is ever stopped for idleness, not just a missed nicety).
+//     Non-hibernating unit routes do NOT enforce it — -db is strongly
+//     recommended but stays the operator's unchecked call, and a route
+//     added without it is silently replicated by nobody. See
+//     ops.FleetDBs's own doc comment for the mechanics.
 //   - There is no lease to trade: the unit exists on exactly one box (its
 //     state dir is that box's disk) and the box replicator never hands
 //     ownership off, so wake/sleep is not a writer handoff. When unit

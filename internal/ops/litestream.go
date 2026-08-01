@@ -81,23 +81,57 @@ func ParseLitestreamDBs(cfg string) []string {
 	return dbs
 }
 
-// FleetDBs lists the non-empty *.db files under dataDir that this replicator
-// owns. Hibernating EXEC-backed routes' databases (matched by DBPath) are
-// excluded: the activator's embedded Litestream owns their replication (to
-// the instances bucket, under the lease) — a second replicator on the same
-// WAL would fight it for checkpointing and corrupt the replica. (Eleven's
-// fleet-backup.sh lesson, carried verbatim.) UNIT-backed hibernating routes
-// (carlos-app@ tenants) stay in: their wake/sleep is systemctl, the agent
-// never replicates them (it can't even read a DynamicUser's state dir), so
-// dropping them here would leave their data replicated by nobody.
+// FleetDBs lists the non-empty *.db files this box-wide replicator owns:
+// everything found by globbing dataDir (the agent's own exec-child
+// databases, plus the registry itself), PLUS — separately, not via the glob
+// — every BackingUnit route's DBPath when the operator set one.
+//
+// WHAT IS COVERED: a unit tenant (carlos-app@<host>: DynamicUser,
+// StateDirectory=/var/lib/carlos-app/<host>) whose route was added with an
+// explicit `-db <path>`, hibernating or not — its wake/sleep is systemctl
+// and the agent can't even read a DynamicUser's 0700 state dir, so this
+// box-wide replicator (running as root) is the only thing that can stream
+// its writes off-box.
+//
+// WHAT IS NOT COVERED, and why this function does not try to guess it: a
+// unit tenant's database filename inside its state dir is the APP's own
+// choice — the platform enforces no naming convention there the way it does
+// the dataDir/<host>.db convention for exec children — so there is no
+// honest default path to assume. A unit route added without -db is
+// silently invisible here. cli.go's runAdd requires -db for
+// `-backing unit -hibernate` routes for exactly this reason (going
+// unreplicated there is a genuine data-loss risk, not just a missed
+// nicety); a non-hibernating unit tenant without -db is still the
+// operator's to hand-configure. See internal/activator/backend_unit.go's
+// package comment for the fuller operator-facing story.
+//
+// Hibernating EXEC-backed routes' databases (matched by DBPath, found via
+// the dataDir glob) are excluded from the results below: the activator's
+// embedded Litestream owns their replication (to the instances bucket,
+// under the lease) — a second replicator on the same WAL would fight it for
+// checkpointing and corrupt the replica. (Eleven's fleet-backup.sh lesson,
+// carried verbatim.) That exclusion never applies to BackingUnit routes —
+// their replication has no other owner at all, so they are added here
+// rather than filtered.
 func FleetDBs(reg *registry.Registry, dataDir string) ([]string, error) {
 	routes, err := reg.List()
 	if err != nil {
 		return nil, err
 	}
 	hibernating := map[string]bool{}
+	unitPaths := map[string]bool{}
 	for _, r := range routes {
-		if r.Hibernate && r.Backing != registry.BackingUnit && r.DBPath != "" {
+		if r.Backing == registry.BackingUnit {
+			// Unit tenants' data lives outside dataDir (their systemd
+			// StateDirectory), so the glob below can never find them on its
+			// own — DBPath, when the operator set it, is the only way this
+			// replicator learns where they are.
+			if r.DBPath != "" {
+				unitPaths[filepath.Clean(r.DBPath)] = true
+			}
+			continue
+		}
+		if r.Hibernate && r.DBPath != "" {
 			hibernating[filepath.Clean(r.DBPath)] = true
 		}
 	}
@@ -106,15 +140,27 @@ func FleetDBs(reg *registry.Registry, dataDir string) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
+	// Unit-tenant DBPaths are added on top of the glob: they typically live
+	// entirely outside dataDir, at their StateDirectory path.
+	for p := range unitPaths {
+		matches = append(matches, p)
+	}
+
+	seen := map[string]bool{}
 	var dbs []string
 	for _, p := range matches {
+		p = filepath.Clean(p)
+		if seen[p] {
+			continue // a unit DBPath that happens to also sit under dataDir
+		}
 		fi, err := os.Stat(p)
 		if err != nil || !fi.Mode().IsRegular() || fi.Size() == 0 {
 			continue // gone, odd, or an empty placeholder — nothing to replicate
 		}
-		if hibernating[filepath.Clean(p)] {
+		if hibernating[p] {
 			continue
 		}
+		seen[p] = true
 		dbs = append(dbs, p)
 	}
 	return dbs, nil
