@@ -8,6 +8,7 @@ import (
 	"os"
 
 	"github.com/carlosframework/platform/internal/edge"
+	"github.com/carlosframework/platform/internal/ops"
 	"github.com/carlosframework/platform/internal/version"
 )
 
@@ -22,9 +23,25 @@ func main() {
 		fmt.Printf("carlos %s\n", version.Build)
 	case "edge":
 		edge.Run(args)
-	case "agent", "add", "remove", "instances",
-		"ship", "promote", "channels", "canary",
-		"bootstrap", "ops", "vet":
+	case "add":
+		runAdd(args)
+	case "remove":
+		runRemove(args)
+	case "instances":
+		runInstances(args)
+	case "ship":
+		runShip(args)
+	case "promote":
+		runPromote(args)
+	case "channels":
+		runChannels(args)
+	case "rollback":
+		runRollback(args)
+	case "release-keygen":
+		runKeygen(args)
+	case "ops":
+		ops.Run(args)
+	case "agent", "canary", "bootstrap", "vet":
 		log.Fatalf("not implemented: %s", cmd)
 	default:
 		usage()
