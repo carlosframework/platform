@@ -439,12 +439,15 @@ flagship: one deployment, one account, four tenants in the shared pool
 migration, the Slopbox and Kass accounts wind down.
 
 **The flagship adopts Keymail's account (271376211898)** rather than
-starting fresh. Production SES access is the scarce, slow-to-acquire
-resource, and all three candidate accounts have it (50k/day, healthy,
-verified 2026-08-01) — but Keymail's account already hosts two of the
-four tenants (only Slopbox and Kass migrate across accounts), and
-Keymail's existing SES multi-tenant work is the direct quarry for
-`svc/mail`. Tito and Eleven keep their own SES footprints in their own
+starting fresh — confirmed 2026-08-01. Production SES access is the
+scarce, slow-to-acquire resource, and all three candidate accounts have
+it (50k/day, healthy, verified 2026-08-01) — but Keymail's account
+already hosts two of the four tenants (only Slopbox and Kass migrate
+across accounts), and Keymail's existing SES multi-tenant work is the
+direct quarry for `svc/mail`. As the account becomes platform property,
+its root email moves off Keymail to a platform address
+(carlosframework.com or carlosplatform.com — operator task, no
+deadline). Tito and Eleven keep their own SES footprints in their own
 deployments (Tito's 265k/day quota stays where it is).
 
 **Outbound email is a platform service** (`svc/mail`, §7): apps send
