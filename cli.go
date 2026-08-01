@@ -55,6 +55,7 @@ func runAdd(args []string) {
 	addr := fs.String("addr", "", "TCP upstream host:port (whole-app tenants)")
 	channel := fs.String("channel", "stable", "release channel to follow")
 	hibernate := fs.Bool("hibernate", false, "hibernate when idle")
+	statusNamed := fs.Bool("status-named", false, "opt this app into being named on the public status page")
 	backing := fs.String("backing", "", `process backing: "" (agent exec child) | "unit" (carlos-app@<host> systemd unit)`)
 	dbPath := fs.String("db", "", "instance database path")
 	fs.Parse(args)
@@ -89,7 +90,7 @@ func runAdd(args []string) {
 	}
 	if err := r.Upsert(registry.Route{
 		Host: host, Slug: *slug, Kind: *kind, Socket: *socket, Addr: *addr,
-		App: *app, Channel: *channel, Hibernate: *hibernate, Backing: *backing,
+		App: *app, Channel: *channel, Hibernate: *hibernate, StatusNamed: *statusNamed, Backing: *backing,
 		DBPath: *dbPath, Status: "ready",
 	}); err != nil {
 		log.Fatal(err)

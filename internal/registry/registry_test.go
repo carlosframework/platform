@@ -196,3 +196,24 @@ func TestSetVersionsAndHibernateAreNarrow(t *testing.T) {
 		t.Fatalf("narrow update clobbered unrelated columns: %+v", got)
 	}
 }
+
+func TestStatusNamedRoundTrip(t *testing.T) {
+	reg, err := Open(filepath.Join(t.TempDir(), "registry.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := Route{Host: "kass.training", Kind: "instance", App: "kass", StatusNamed: true}
+	if err := reg.Upsert(r); err != nil {
+		t.Fatal(err)
+	}
+	got, err := reg.Get("kass.training")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got == nil {
+		t.Fatal("Get returned nil for an upserted route")
+	}
+	if !got.StatusNamed {
+		t.Error("status_named did not round-trip")
+	}
+}
