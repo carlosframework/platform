@@ -9,6 +9,7 @@ package status
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"os"
@@ -34,8 +35,11 @@ type Probes struct {
 // full — partial knowledge published as a count would read as more certain
 // than it is.
 type RouteCounts struct {
-	Static, Resident, Hibernating int
-	Awake, Asleep                 *int // null when the socket table is unreadable
+	Static      int  `json:"static"`
+	Resident    int  `json:"resident"`
+	Hibernating int  `json:"hibernating"`
+	Awake       *int `json:"awake"`  // null when the socket table is unreadable
+	Asleep      *int `json:"asleep"` // null when the socket table is unreadable
 }
 
 // Replication summarizes litestream's furthest-behind lag across this box's
@@ -113,7 +117,7 @@ var labelNames = [40]string{
 	"radia", "vint", "tim", "hedy", "kathleen", "edsger", "donald", "john",
 	"claude", "marvin", "shafi", "leslie", "whitfield", "adi", "ron", "sophie",
 	"joan", "frances", "betty", "jean", "mary", "annie", "katherine", "dorothy",
-	"ada", "elena", "priya", "yuki", "noor", "amara", "leo", "iris",
+	"nadia", "elena", "priya", "yuki", "noor", "amara", "leo", "iris",
 }
 var labelActions = [40]string{
 	"stargazing", "birdwatching", "gardening", "sketching", "kayaking",
@@ -131,11 +135,16 @@ var labelActions = [40]string{
 // weaker hash: the machine id must never be recoverable from the label by
 // brute force over any plausible id space (hostnames, instance ids), and the
 // label is public.
+//
+// Each index is drawn from a 4-byte (32-bit) chunk of the digest rather than
+// a single byte: 256 % 40 == 16, so indexing with one raw byte would leave
+// names 0-15 roughly 1.4x likelier than names 16-39. A uint32 % 40 has a bias
+// under 1 in 100 million — small enough to treat the label as uniform.
 func Label(machineID string) string {
 	sum := sha256.Sum256([]byte(machineID))
-	name := labelNames[int(sum[0])%len(labelNames)]
-	action := labelActions[int(sum[1])%len(labelActions)]
-	return name + "-" + action
+	nameIdx := binary.BigEndian.Uint32(sum[0:4]) % uint32(len(labelNames))
+	actionIdx := binary.BigEndian.Uint32(sum[4:8]) % uint32(len(labelActions))
+	return labelNames[nameIdx] + "-" + labelActions[actionIdx]
 }
 
 // CollectBox turns a box's live registry rows and probe results into the
