@@ -1,6 +1,7 @@
 package status_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -444,5 +445,23 @@ func TestWriteBoxReturnsErrorOnDoubleCASConflict(t *testing.T) {
 	}
 	if flaky.putCalls != 2 {
 		t.Errorf("Put called %d times, want exactly 2 (no third attempt)", flaky.putCalls)
+	}
+}
+
+// ---- Task 6: dry-run self-check --------------------------------------------
+
+// TestDryRunSelfChecks is the plan's Step-1 test verbatim: DryRun must run
+// the real CollectBox -> WriteBox -> BuildFleet -> PublishFleet path over a
+// fixture registry stuffed with needles (hostnames, a machine id, mid-band
+// fractions), then read every published object back and prove none of those
+// needles survived — the self-hoster's "what would I publish?" check, run
+// before ever pointing this binary at a real bucket.
+func TestDryRunSelfChecks(t *testing.T) {
+	var buf bytes.Buffer
+	if err := status.DryRun(t.TempDir(), &buf); err != nil {
+		t.Fatalf("dry run: %v\n%s", err, buf.String())
+	}
+	if !strings.Contains(buf.String(), "no leaks") {
+		t.Errorf("dry run must attest the self-check ran: %s", buf.String())
 	}
 }

@@ -21,6 +21,7 @@ import (
 	"github.com/carlosframework/platform/internal/edge"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
+	"github.com/carlosframework/platform/internal/status"
 	"github.com/carlosframework/platform/internal/version"
 )
 
@@ -290,4 +291,43 @@ func runKeygen(args []string) {
 	}
 	fmt.Printf("CARLOS_RELEASE_KEY=%s\nCARLOS_RELEASE_PUBKEY=%s\n", seed, pub)
 	fmt.Fprintln(os.Stderr, "store the KEY in your secret manager; the PUBKEY goes in host config")
+}
+
+// statusUsage is shared between "no flag given" and "-h/--help" so an
+// operator gets the same explanation either way: this verb only has a
+// dry-run mode. The fleet status page's LIVE publish loop (CollectBox ->
+// WriteBox on every box, BuildFleet -> PublishFleet on the lease holder)
+// runs inside the box agent's own 5-minute tick, not from a one-shot CLI
+// invocation — there is deliberately no "carlos status publish" here.
+const statusUsage = `usage: carlos status -dry-run <dir>
+
+  -dry-run <dir>  build a throwaway fleet stuffed with fixture secrets
+                   (hostnames, a machine id, mid-band fractions), run it
+                   through the real CollectBox/WriteBox/BuildFleet/
+                   PublishFleet path into <dir>, then read every published
+                   object back and fail if any fixture leaked. The self-
+                   hoster's "what would I publish?" check, run against a
+                   scratch directory before ever pointing this binary at a
+                   real bucket.
+
+carlos status has no live mode: the fleet status page is published every 5
+minutes by the box agent's own status lease holder (see "carlos agent"),
+never by a one-shot CLI invocation.
+`
+
+// RunStatus is the "carlos status" verb: dry-run only. Modeled on ops.Run's
+// FlagSet shape (main.go's "ops" case), but flatter — status has exactly one
+// mode today, so there is no sub-verb dispatch to build out yet.
+func RunStatus(args []string) {
+	fs := flag.NewFlagSet("status", flag.ExitOnError)
+	dryRunDir := fs.String("dry-run", "", "build a fixture fleet, publish it into this directory, and verify no leaks")
+	fs.Parse(args)
+
+	if *dryRunDir == "" {
+		fmt.Fprint(os.Stderr, statusUsage)
+		os.Exit(1)
+	}
+	if err := status.DryRun(*dryRunDir, os.Stdout); err != nil {
+		log.Fatal(err)
+	}
 }

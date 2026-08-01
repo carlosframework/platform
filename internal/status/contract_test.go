@@ -102,16 +102,14 @@ func walkKeys(t *testing.T, obj interface{}, path string, allowedKeys map[string
 
 // scanForLeaks searches the JSON bytes for any of the banned strings and
 // returns the list of banned strings actually found. Used by tests to verify
-// sensitive data (hostnames, IDs) never leaks into the output.
+// sensitive data (hostnames, IDs) never leaks into the output. Delegates to
+// status.ScanForLeaks (dryrun.go) rather than reimplementing the scan here:
+// DryRun needs this same check at runtime (this file is package
+// status_test, which DryRun — living in package status — cannot import), and
+// two copies of "search bytes for banned substrings" would risk silently
+// drifting into checking different things.
 func scanForLeaks(j []byte, banned []string) []string {
-	jStr := string(j)
-	var found []string
-	for _, b := range banned {
-		if strings.Contains(jStr, b) {
-			found = append(found, b)
-		}
-	}
-	return found
+	return status.ScanForLeaks(j, banned)
 }
 
 // fixtureRoutes creates test routes with a variety of kinds, some hibernating,
