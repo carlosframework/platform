@@ -102,6 +102,14 @@ func New(reg *registry.Registry, act Activator) (*Edge, error) {
 // resolve their app's channel pointer against store (verified with pub) and
 // serve the extracted tree from cacheDir. Call Reload afterwards so existing
 // static routes pick up real handlers; without EnableStatic they 404.
+//
+// Kind=="status" routes (statusHandlerFor, status.go) share this same store
+// handle rather than getting their own EnableXxx entry point: it's the same
+// deployment bucket, just a fixed unsigned three-key menu (status/index.html,
+// status/fleet.json, status/status.css — see internal/status's PublishFleet)
+// instead of a signed, versioned app tree. pub and cacheDir are meaningless
+// to the status class (no signature to verify, nothing to extract to disk),
+// so it only ever reads e.staticStore off this call.
 func (e *Edge) EnableStatic(store release.Store, pub ed25519.PublicKey, cacheDir string) {
 	e.staticStore = store
 	e.staticPub = pub
@@ -128,6 +136,19 @@ func (e *Edge) staticHandlerFor(rt registry.Route) http.Handler {
 		ss.recheck = e.staticRecheck
 	}
 	return h
+}
+
+// statusHandlerFor builds the handler for one status route: the real
+// bucket-backed handler (status.go) once EnableStatic has wired a store, else
+// the pre-config 404 — same cert-first shape as staticHandlerFor, so a
+// status route's cert can be minted before the store config lands.
+func (e *Edge) statusHandlerFor(rt registry.Route) http.Handler {
+	if e.staticStore == nil {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Error(w, "status serving not configured", http.StatusNotFound)
+		})
+	}
+	return newStatusHandler(e.staticStore)
 }
 
 // Reload rebuilds the host→backend map from the registry and swaps it in
@@ -157,6 +178,8 @@ func (e *Edge) Reload() error {
 			proxy = tcpProxy(t.Addr)
 		case t.Kind == "static":
 			proxy = e.staticHandlerFor(t)
+		case t.Kind == "status":
+			proxy = e.statusHandlerFor(t)
 		default:
 			continue // no backend to reach
 		}
