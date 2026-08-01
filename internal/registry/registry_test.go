@@ -63,7 +63,7 @@ func TestUpsertRoundTripsAllColumns(t *testing.T) {
 		DBPath: "/data/b.db", Version: "abc1234", PrevVersion: "def5678",
 		App: "kass", Pool: "shared", Region: "ie", Channel: "stable",
 		Hibernate: true, Canary: true, Replication: "batched",
-		NextDue: 4200, CreatedAt: 1700000000,
+		NextDue: 4200, Backing: BackingUnit, CreatedAt: 1700000000,
 	}
 	if err := reg.Upsert(want); err != nil {
 		t.Fatal(err)
@@ -148,6 +148,23 @@ func TestFingerprintChangesOnWrite(t *testing.T) {
 	}
 	if final == after {
 		t.Fatal("fingerprint blind to a cross-handle column write")
+	}
+	// Backing flips must reload the edge too: a woken host's backend choice
+	// (exec child vs carlos-app@ unit) rides the route the reload captured.
+	rt, err := reg.Get("c.example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt.Backing = BackingUnit
+	if err := reg.Upsert(*rt); err != nil {
+		t.Fatal(err)
+	}
+	withBacking, err := reg.Fingerprint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if withBacking == final {
+		t.Fatal("fingerprint blind to a backing flip")
 	}
 }
 
