@@ -8,15 +8,6 @@
 # tokens; the old account's DKIM records coexist in DNSimple until the
 # old account winds down.
 
-terraform {
-  required_providers {
-    dnsimple = {
-      source  = "dnsimple/dnsimple"
-      version = "~> 1.5"
-    }
-  }
-}
-
 # Reads DNSIMPLE_TOKEN from the environment; never written to a file here.
 provider "dnsimple" {
   account = "74881"
