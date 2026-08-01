@@ -290,6 +290,7 @@ consumer:
 |---|---|---|
 | Unfurler | fetches a URL, returns preview metadata; also the audited egress choke point (instances need no arbitrary outbound network) | stateless |
 | PDF / render | takes plaintext content, returns a document | stateless, forgets it |
+| Mail (`svc/mail`) | relays outbound email to AWS SES, multi-tenant: one SES tenant + configuration set + verified sending identities per app, so reputation, quotas, and suppression are isolated per tenant | stateless in the service; honest caveat: SES itself retains delivery metadata (bounces, complaints, suppression addresses) in the platform account, scoped per tenant |
 
 The enforceable line: **nothing that sees may store.** A seeing service is
 stateless *by construction* — the platform grants it no database binding,
@@ -398,7 +399,55 @@ Assertions that fail builds, not paragraphs:
 3. **Naming.** The flagship deployment, the `carlos` binary's role names,
    and whether `svc/*` services get their own brand.
 
-## 12. Provenance
+## 12. Deployment topology and rollout (added 2026-08-01)
+
+The end state is **three deployments**, one per trust-and-billing
+boundary, each an instance of the same open platform:
+
+| Deployment | AWS account | Tenants | Role in the program |
+|---|---|---|---|
+| **Tito** | 665106592142 (Tito's, existing) | Tito Go only | Self-hosted use-case #1. Spec: [Tito production infra](2026-08-01-tito-production-infra-design.md). |
+| **Eleven** | Eleven's own account | Eleven only | Self-hosted use-case #2 — and the code quarry: the platform's edge, host agent, channels, and mergeable stores are extracted from Eleven's proven activator/updater/mesh. |
+| **Flagship cloud** | 271376211898 (adopted from Keymail — see below) | Keymail, Woodstar, Slopbox, Kass | The shared multi-tenant platform; first four customers. |
+
+**Tito and Eleven are the self-hosted story.** The Open promise ("bucket
++ N hosts + DNS", §2) is not a brochure claim to verify later — it is
+proven from day one because the platform's first two production users
+*are* self-hosters. Anything the flagship needs that a self-hoster
+cannot have is a design error, caught immediately.
+
+**The four apps are the flagship's first customers.** Keymail, Woodstar,
+Slopbox, and Kass each run dedicated infrastructure in three AWS
+accounts today (Keymail + Woodstar already share 271376211898; Slopbox
+in 051457670018; Kass in 640012953448). All of it rolls into the
+flagship: one deployment, one account, four tenants in the shared pool
+(all four are CARLOS-shaped; none needs the dedicated tier). After
+migration, the Slopbox and Kass accounts wind down.
+
+**The flagship adopts Keymail's account (271376211898)** rather than
+starting fresh. Production SES access is the scarce, slow-to-acquire
+resource, and all three candidate accounts have it (50k/day, healthy,
+verified 2026-08-01) — but Keymail's account already hosts two of the
+four tenants (only Slopbox and Kass migrate across accounts), and
+Keymail's existing SES multi-tenant work is the direct quarry for
+`svc/mail`. Tito and Eleven keep their own SES footprints in their own
+deployments (Tito's 265k/day quota stays where it is).
+
+**Outbound email is a platform service** (`svc/mail`, §7): apps send
+through the platform's multi-tenant SES rather than each owning an
+email pipeline — per-app SES tenants, configuration sets, and verified
+identities keep reputation and suppression isolated per tenant.
+
+Rollout, coarsely: (1) extract the platform from Eleven's and titogo's
+code; (2) prove it on the Tito deployment (slices in the Tito infra
+spec); (3) stand up the Eleven deployment; (4) stand up the flagship in
+271376211898 and migrate Keymail and Woodstar in place, then Slopbox
+and Kass across; (5) wind down the vacated accounts. The tofu modules
+in `infra/` are written once and instantiated three times — the
+deployments differ in variables (account, regions, pools, DNS zones),
+never in shape.
+
+## 13. Provenance
 
 Extracted from the systems that keep rebuilding this shape — Eleven,
 Keymail, Woodstar, Slopbox, Kass, Tito — and designed in conversation on
