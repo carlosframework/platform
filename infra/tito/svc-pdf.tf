@@ -50,7 +50,7 @@ resource "aws_instance" "svc_pdf" {
   vpc_security_group_ids      = [aws_security_group.svc_pdf.id]
   iam_instance_profile        = aws_iam_instance_profile.svc_pdf.name
   user_data                   = file("${path.module}/svc-pdf-init.sh")
-  user_data_replace_on_change = true
+  user_data_replace_on_change = false
   root_block_device {
     volume_size = 20
     volume_type = "gp3"

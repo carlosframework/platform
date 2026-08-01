@@ -425,8 +425,14 @@ Assertions that fail builds, not paragraphs:
 2. **Graduation reversibility.** Is `carlos graduate` one-way in v1, or is
    de-graduation (attached → embedded, for a tenant that shrank) worth its
    complexity?
-3. **Naming.** The flagship deployment, the `carlos` binary's role names,
-   and whether `svc/*` services get their own brand.
+3. **Naming.** ~~The flagship deployment~~ — resolved 2026-08-01: the
+   flagship's control-plane surface lives at
+   **`platform.carlosframework.com`**, and tenant apps get
+   region-neutral addresses at **`<sqid>.oncarlos.com`** (Eleven's
+   `<sqid>.11ch.at` pattern, platform-wide: the address never encodes
+   region or host, so relocation and placement stay invisible to it;
+   custom domains ride on top as aliases). Still open: the `carlos`
+   binary's role names and whether `svc/*` services get their own brand.
 
 ## 12. Deployment topology and rollout (added 2026-08-01)
 
