@@ -24,7 +24,16 @@ AWS account **271376211898** (adopted from Keymail, spec §12), profile
    cd infra/flagship && DNSIMPLE_TOKEN=... tofu apply
    ```
 
-3. **Root email re-home** (whenever): move this account's root email to a
+3. **Copy Kass's secrets** (blocked for the agent — credential material):
+
+   ```
+   bash infra/flagship/scripts/copy-kass-secrets.sh
+   ```
+
+   Copies both peppers + prod SMTP creds to `/carlos/kass/...` in
+   271376211898, byte-verifying each. Values are never printed.
+
+4. **Root email re-home** (whenever): move this account's root email to a
    carlosframework.com / carlosplatform.com address (spec §12).
 
 ## Kass cutover go/no-go checklist (Plan B task B6)
