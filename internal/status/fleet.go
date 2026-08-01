@@ -342,11 +342,32 @@ func buildServices(routes []registry.Route) []struct {
 	return services
 }
 
-// PublishFleet writes fleet.json to status/. Page assets (index.html, the
-// stylesheet) are embedded and published alongside it starting in Task 4 —
-// this function's single Put is the seam that loop lands in; it isn't a
-// TODO so much as the honest scope of what this task builds.
+// pageAssets is the fixed publish order for assetsFS's contents: css before
+// html, both before fleet.json (see PublishFleet). It is NOT fs.ReadDir
+// order — "index.html" sorts alphabetically before "status.css", which
+// would flip the required css-before-html order — so the sequence is
+// spelled out explicitly rather than derived from a directory walk.
+var pageAssets = []string{"status.css", "index.html"}
+
+// PublishFleet writes the whole viewer: the embedded page assets first,
+// then fleet.json last. Order mirrors Eleven's upload-styles-first rule —
+// fleet.json is the object readers poll most often, so a reader who fetches
+// it the instant after a publish must never be able to load a page that
+// references a stylesheet or markup that hasn't landed yet. Every object
+// goes through putOverwrite: PublishFleet republishes all three keys on
+// every pass (every 5 minutes, per the plan), so a create-only Put would
+// fail from the second pass onward.
 func PublishFleet(ctx context.Context, s release.Store, f *Fleet) error {
+	for _, name := range pageAssets {
+		body, err := assetsFS.ReadFile("assets/" + name)
+		if err != nil {
+			return err
+		}
+		if err := putOverwrite(ctx, s, "status/"+name, body); err != nil {
+			return err
+		}
+	}
+
 	body, err := json.MarshalIndent(f, "", "  ")
 	if err != nil {
 		return err

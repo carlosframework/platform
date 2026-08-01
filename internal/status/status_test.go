@@ -383,6 +383,43 @@ func TestPublishFleetWritesAndOverwrites(t *testing.T) {
 	}
 }
 
+// ---- Task 4: embedded viewer page -----------------------------------------
+
+// TestPublishWritesPageAssets proves PublishFleet ships the whole viewer —
+// fleet.json alongside the embedded index.html and status.css — and that the
+// page is same-origin only: no absolute http(s):// URL and no <script src>
+// anywhere in the shipped markup. (Simplified from the plan's step-1 text,
+// per the operator's ambiguity resolution: the footer's incident-fallback
+// URL is injected as text by inline JS from `location` at view time, never
+// baked into the HTML as a hardcoded absolute href, so a flat "no
+// http(s):// substring, no <script src" check is the honest same-origin
+// assertion here — no carve-out needed for a rel="me" link that doesn't
+// exist.)
+func TestPublishWritesPageAssets(t *testing.T) {
+	s := teststore(t)
+	f, err := status.BuildFleet(context.Background(), s, nil, time.Now(), 5*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := status.PublishFleet(context.Background(), s, f); err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"status/fleet.json", "status/index.html", "status/status.css"} {
+		if _, _, err := s.Get(context.Background(), key); err != nil {
+			t.Errorf("%s not published: %v", key, err)
+		}
+	}
+	html, _, err := s.Get(context.Background(), "status/index.html")
+	if err != nil {
+		t.Fatalf("Get status/index.html: %v", err)
+	}
+	for _, banned := range []string{"http://", "https://", "<script src"} {
+		if strings.Contains(string(html), banned) {
+			t.Errorf("page must be same-origin only; found %q in index.html", banned)
+		}
+	}
+}
+
 // TestWriteBoxReturnsErrorOnDoubleCASConflict proves WriteBox does NOT retry
 // a second time: if the retried Put also loses the race, that error must
 // reach the caller rather than being swallowed or retried forever.
