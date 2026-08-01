@@ -1,0 +1,51 @@
+# The tenant template: one instance per route host (%i = the host, which
+# is also the live/<host> symlink the adopt pass repoints and the unit
+# the agent's restartRoute try-restarts).
+#
+# DynamicUser: systemd mints an ephemeral uid per service at start — apps
+# share no identity with each other or the platform, and nobody manages
+# user accounts. State lives in /var/lib/carlos-app/<host> (chowned to
+# the fresh uid each start); the app finds it via $STATE_DIRECTORY.
+# The IMDS firewall gate (harden-host) blocks dynamic uids by
+# construction — only root and carlos may mint host credentials.
+#
+# Caveat: DynamicUser is per-unit, so an app whose processes must share
+# files across units (a router + instance family like titogo's) needs a
+# static app user instead — this template is for single-process tenants.
+#
+# Apps needing different arguments override ExecStart via a drop-in.
+
+[Unit]
+Description=CARLOS app %i
+After=network-online.target
+
+[Service]
+DynamicUser=yes
+StateDirectory=carlos-app/%i
+ExecStart=/opt/carlos/live/%i serve
+EnvironmentFile=-/etc/carlos/apps/%i.env
+Restart=always
+NoNewPrivileges=yes
+ProtectSystem=strict
+PrivateTmp=yes
+ProtectProc=invisible
+ProcSubset=pid
+ProtectHome=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectClock=yes
+ProtectHostname=yes
+RemoveIPC=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+MemoryDenyWriteExecute=yes
+MemoryMax=512M
+TasksMax=256
+
+[Install]
+WantedBy=multi-user.target

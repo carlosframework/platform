@@ -14,6 +14,7 @@ import (
 var expectedUnits = []string{
 	"carlos-adopt.service",
 	"carlos-adopt.timer",
+	"carlos-app@.service",
 	"carlos-edge.service",
 	"carlos-litestream.service",
 	"carlos-restore-verify.service",

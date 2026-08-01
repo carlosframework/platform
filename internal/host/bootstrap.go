@@ -81,6 +81,9 @@ func bootstrap(root string) error {
 		{filepath.Join(root, "opt", "carlos", "live"), 0o755},
 		// Host-wide config (host.env, 0600 root-owned, staged by the operator).
 		{filepath.Join(root, "etc", "carlos"), 0o755},
+		// Per-app env files for carlos-app@ tenants (systemd reads them as
+		// root before dropping to the unit's DynamicUser, so 0600 root works).
+		{filepath.Join(root, "etc", "carlos", "apps"), 0o755},
 		{unitDir, 0o755},
 		{filepath.Join(root, "etc", "tmpfiles.d"), 0o755},
 	}
