@@ -5,35 +5,39 @@
 AWS account **271376211898** (adopted from Keymail, spec §12), profile
 `keymail`, eu-west-1. State: `s3://carlos-tfstate-271376211898/flagship/`.
 
-## Operator queue (actions the agent could not take unattended)
+## State (2026-08-01)
 
-1. **Apply the base stack** (15 resources, plan reviewed — buckets, IE
-   box with SSM-only access, IAM):
+- ✅ Base stack applied (15 resources); IE box `i-0da792cabf8951fda`,
+  EIP **99.81.104.219**, `carlos-edge` ACTIVE (build 2024e50).
+- ✅ Mail stack applied (13 resources): `kass.training` SES identity +
+  DKIM CNAMEs in DNSimple, `kass-signin` config set, `carlos-kass-smtp`
+  user. DKIM propagation/verification pending — check
+  `aws --profile keymail sesv2 get-email-identity --email-identity kass.training`.
+- ✅ Secrets copied and byte-verified: `/carlos/kass/{prod,devbox}/pepper`,
+  `/carlos/kass/prod/smtp-{user,pass}`.
+- ✅ Release keys provisioned (`/carlos/release-key`); smoke static site
+  serves at `https://smoke.99.81.104.219.sslip.io/` with a real LE cert.
+- ✅ Kass `aedcae3` shipped to the deployment bucket (not yet promoted).
 
-   ```
-   cd infra/flagship && tofu apply plan.out
-   ```
+## Operator queue
 
-   (If `plan.out` is stale, `tofu plan -out=plan.out` first and re-review:
-   everything should be `carlos-*` named, nothing keymail-touching.)
-
-2. **Apply the mail stack** (after 1; needs `DNSIMPLE_TOKEN` in env for
-   the DKIM CNAMEs):
-
-   ```
-   cd infra/flagship && DNSIMPLE_TOKEN=... tofu apply
-   ```
-
-3. **Copy Kass's secrets** (blocked for the agent — credential material):
+1. **Promote pending releases** (needs the SSM signing keys):
 
    ```
-   bash infra/flagship/scripts/copy-kass-secrets.sh
+   CARLOS_BIN=./carlos bash infra/scripts/promote-pending.sh
    ```
 
-   Copies both peppers + prod SMTP creds to `/carlos/kass/...` in
-   271376211898, byte-verifying each. Values are never printed.
+2. **Kass rehearsal** (after 1; runs a restored copy on a rehearsal
+   hostname, no production impact):
 
-4. **Root email re-home** (whenever): move this account's root email to a
+   ```
+   bash infra/scripts/rehearse-kass.sh
+   ```
+
+   Needs the restored data at /tmp/claude-1001/kass-data (this session
+   restored + integrity-checked it: registry ok, 3 people, 3 instances).
+
+3. **Root email re-home** (whenever): move this account's root email to a
    carlosframework.com / carlosplatform.com address (spec §12).
 
 ## Kass cutover go/no-go checklist (Plan B task B6)
