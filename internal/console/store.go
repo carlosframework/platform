@@ -118,6 +118,14 @@ func (s *Store) migrate() error {
   created_by TEXT NOT NULL,
   created_at INTEGER NOT NULL
 );`,
+		`CREATE TABLE IF NOT EXISTS audit (
+  id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  app        TEXT NOT NULL,
+  address    TEXT NOT NULL,
+  action     TEXT NOT NULL,
+  detail     TEXT NOT NULL DEFAULT '',
+  created_at INTEGER NOT NULL
+);`,
 	} {
 		if _, err := s.db.Exec(stmt); err != nil {
 			return err
@@ -354,6 +362,46 @@ func (s *Store) TakeConfirmation(rawToken string, now time.Time) (string, bool) 
 		return "", false
 	}
 	return addr, true
+}
+
+// ---- audit (recent activity) ------------------------------------------------
+
+// Event is one audit row: something an owner did to an app through the
+// console. The audit is the console's own record of its own mutations —
+// platform state stays in the registry and the bucket, and promotions made
+// with the CLI never appear here.
+type Event struct {
+	App, Address, Action, Detail string
+	CreatedAt                    time.Time
+}
+
+// RecordEvent appends one audit row. Callers treat it as best-effort:
+// losing an audit line must never fail the action it records.
+func (s *Store) RecordEvent(app, address, action, detail string, now time.Time) error {
+	_, err := s.db.Exec(`INSERT INTO audit (app, address, action, detail, created_at)
+VALUES (?, ?, ?, ?, ?)`, app, address, action, detail, now.Unix())
+	return err
+}
+
+// Events returns app's audit rows, newest first, capped at limit.
+func (s *Store) Events(app string, limit int) ([]Event, error) {
+	rows, err := s.db.Query(`SELECT app, address, action, detail, created_at
+FROM audit WHERE app = ? ORDER BY id DESC LIMIT ?`, app, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Event
+	for rows.Next() {
+		var e Event
+		var ts int64
+		if err := rows.Scan(&e.App, &e.Address, &e.Action, &e.Detail, &ts); err != nil {
+			return nil, err
+		}
+		e.CreatedAt = time.Unix(ts, 0).UTC()
+		out = append(out, e)
+	}
+	return out, rows.Err()
 }
 
 // ---- keys -------------------------------------------------------------------
