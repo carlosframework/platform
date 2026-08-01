@@ -144,8 +144,25 @@ them:
   litestream convention: install everywhere, inert until configured).
 - **Incident fallback** — the reason this architecture won: on a public
   deployment the raw bucket URL serves the identical page even when every
-  box is down; the page footer links it as "if this page is unreachable".
-  The status page outlives the deployment it reports on.
+  box is down. The page footer links it as "if this page is unreachable",
+  but that link is generated client-side from `location.origin`
+  (`internal/status/assets/index.html`) — it is only a meaningful escape
+  hatch once you're *already viewing the page from the bucket's own
+  origin* (`STATUS_HOST`, or the raw bucket URL directly); it cannot help
+  someone who only ever sees the deployment's normal origin go dark. The
+  actual operational fallback for a down deployment — public or private —
+  is fetching `status/fleet.json` / `status/index.html` straight out of
+  the bucket by hand: the raw bucket URL, or `aws s3 cp
+  s3://<bucket>/status/fleet.json -`. The status page's *data* outlives
+  the deployment it reports on; the page's own convenience links do not
+  rescue you from that deployment being unreachable in the first place.
+- **Known wrinkle, not yet fixed**: `index.html` fetched straight from S3
+  currently **downloads instead of rendering** in a browser, because
+  `release.Store.Put` sets no `Content-Type` and S3 defaults the object to
+  `application/octet-stream`. It still reads fine as plain text (`aws s3
+  cp ... - | less`, or any editor); it just doesn't open as a page yet.
+  `fleet.json` is unaffected. Tracked as a rollout follow-up (§5) —
+  content-type on publish — rather than fixed in this pass.
 - **Honest limit**: a fully-private deployment whose console is down has
   no status page — the operator falls back to `aws s3 cp` of
   `fleet.json`; documented in the runbook, not papered over.
@@ -183,3 +200,10 @@ All build-failing, ported from Eleven's pattern:
    grant, verify page + fallback URL.
 4. Tito: private by default, with the console-less fallback noted; the
    operator can flip it public or deploy a console later.
+5. Queued follow-up, not blocking this rollout: **content-type on
+   publish** — `release.Store.Put` sets no `Content-Type`, so
+   `status/index.html` fetched straight from the bucket currently
+   downloads instead of rendering in a browser (§3's "known wrinkle").
+   Needs a Put-time content-type either inferred from the key's extension
+   or passed explicitly by the status publisher; out of scope for this
+   pass (`store.go` is not touched here).

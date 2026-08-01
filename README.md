@@ -81,10 +81,29 @@ then reads every object it just published back out and fails loudly if any
 of them leaked. There is no live-publish CLI verb; the 5-minute loop inside
 `carlos agent` is the only publisher.
 
-**Honest limit.** A fully-private deployment (`STATUS_PUBLIC` unset) whose
-console happens to be down has no status page at all — the operator's
-fallback is reading the object straight out of the bucket:
+**Incident fallback, and its actual limits.** The page footer links "if this
+page is unreachable" straight at the bucket's own copy of `fleet.json`, but
+that link is built client-side from `location.origin` (see
+`internal/status/assets/index.html`) — it is only meaningful once you are
+*already* viewing the page served from the bucket's own origin (the public
+`STATUS_HOST`, or the raw bucket URL). It is not a link that rescues you from
+a *down* deployment; if the edge/console are unreachable you won't be looking
+at this page's footer in the first place. The real operational fallback for
+a down deployment is fetching the objects directly, either the raw bucket
+URL in a browser or:
 
     aws s3 cp s3://<bucket>/status/fleet.json -
+    aws s3 cp s3://<bucket>/status/index.html -
 
-That's the whole story; nothing papers over it.
+One current wrinkle: `index.html` fetched straight from S3 currently
+**downloads instead of rendering** in a browser, because the store's `Put`
+sets no `Content-Type` and S3 falls back to `application/octet-stream`. It
+still opens fine as plain text in an editor, and `aws s3 cp ... - | less`
+works, but "open the bucket URL in a browser and read it" doesn't work yet
+for the HTML — see the design spec's rollout list (§5) for the queued fix
+(setting content-type on publish). `fleet.json` is unaffected (any client
+reading raw JSON already expects to view its own headers).
+
+A fully-private deployment (`STATUS_PUBLIC` unset) whose console is down has
+no page at all — the `aws s3 cp` fallback above is the entire story there;
+nothing papers over it.
