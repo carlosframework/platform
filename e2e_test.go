@@ -1,7 +1,8 @@
 // End-to-end smoke of the release/serve/rollback loop, AWS-free: a DirStore
 // deployment bucket, a plain-HTTP edge on a TCP port, a real compiled tenant
-// (testdata/echoapp) behind a TCP-addr route, and a static site behind a
-// channel-tracked static route. Host-side adoption (release.Pass, symlink
+// (testdata/echoapp) behind a TCP-addr route, a static site behind a
+// channel-tracked static route, and the fleet status page behind a
+// bucket-backed kind=status route. Host-side adoption (release.Pass, symlink
 // repointing) is internal/host territory and is deliberately NOT exercised
 // here — the loop this test proves is:
 //
@@ -9,11 +10,15 @@
 //  2. a shipped+promoted static tree is served through the edge,
 //  3. promote advances the served content, rollback returns the pointer to
 //     the previous version, and the static handler swaps back on re-check.
+//  4. one fleet status publish tick lands status/{index.html,fleet.json} in
+//     the same deployment bucket, and the edge's kind=status route serves
+//     both back out through the identical Host-routed path.
 package main_test
 
 import (
 	"context"
 	"crypto/ed25519"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net"
@@ -29,6 +34,7 @@ import (
 	"github.com/carlosframework/platform/internal/edge"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
+	"github.com/carlosframework/platform/internal/status"
 	"github.com/carlosframework/platform/internal/vet"
 )
 
@@ -263,6 +269,9 @@ func TestEndToEndSmoke(t *testing.T) {
 	if err := reg.Upsert(registry.Route{Host: "site.local", Kind: "static", App: "site", Channel: "canary/x", Status: "ready"}); err != nil {
 		t.Fatalf("upsert site route: %v", err)
 	}
+	if err := reg.Upsert(registry.Route{Host: "status.local", Kind: "status", Status: "ready"}); err != nil {
+		t.Fatalf("upsert status route: %v", err)
+	}
 	e, err := edge.New(reg, nil)
 	if err != nil {
 		t.Fatalf("edge.New: %v", err)
@@ -318,6 +327,42 @@ func TestEndToEndSmoke(t *testing.T) {
 		t.Fatalf("after rollback, GET site.local / = %d %q, want 200 %q", code, body, "site v1")
 	}
 
+	// (4) The fleet status page: one publish tick, then served through the
+	// same edge by Host header. statusTick (internal/host/agent.go) is
+	// unexported and lives in a different package, so this composes the
+	// identical seam it runs on every 5-minute tick — CollectBox -> WriteBox
+	// -> BuildFleet -> PublishFleet — directly over the same DirStore the
+	// release plane above already writes to (EnableStatic wired that same
+	// `store` in as the status route's backing store too).
+	statusRoutes, err := reg.List()
+	if err != nil {
+		t.Fatalf("list routes for status tick: %v", err)
+	}
+	tickNow := time.Now()
+	box := status.CollectBox(statusRoutes, status.Probes{MachineID: "e2e-box"}, tickNow)
+	if err := status.WriteBox(ctx, store, box); err != nil {
+		t.Fatalf("WriteBox: %v", err)
+	}
+	fleet, err := status.BuildFleet(ctx, store, statusRoutes, tickNow, 5*time.Minute)
+	if err != nil {
+		t.Fatalf("BuildFleet: %v", err)
+	}
+	if err := status.PublishFleet(ctx, store, fleet); err != nil {
+		t.Fatalf("PublishFleet: %v", err)
+	}
+
+	if code, body := e2eGet(t, srv.URL, "status.local", "/"); code != 200 || !strings.Contains(body, "Fleet status") {
+		t.Fatalf("GET status.local / = %d %q, want 200 containing %q", code, body, "Fleet status")
+	}
+	code, body := e2eGet(t, srv.URL, "status.local", "/fleet.json")
+	if code != 200 {
+		t.Fatalf("GET status.local /fleet.json = %d, want 200", code)
+	}
+	var decodedFleet status.Fleet
+	if err := json.Unmarshal([]byte(body), &decodedFleet); err != nil {
+		t.Fatalf("decode status.local /fleet.json: %v\nbody: %s", err, body)
+	}
+
 	// Binary channel pointer flow: ship v2 (same bytes — a rebuild), promote,
 	// then roll back; the pointer must return to v1 with v2 as the rollback
 	// target. (Applying the pointer on a box is host/agent territory.)
@@ -341,5 +386,17 @@ func TestEndToEndSmoke(t *testing.T) {
 	}
 	if cp.Version != "v1" || len(cp.History) == 0 || cp.History[0] != "v2" {
 		t.Fatalf("rolled-back pointer = %s (history %v), want v1 with v2 first in history", cp.Version, cp.History)
+	}
+}
+
+// TestStatusDryRun exercises the CLI's `carlos status -dry-run <dir>` path.
+// RunStatus (cli.go) is three lines of flag parsing around status.DryRun —
+// the substance under test is DryRun itself, run the way an operator would
+// run it against a scratch directory before ever pointing the binary at a
+// real bucket: build a fixture fleet stuffed with needles, publish it, read
+// every object back, and fail loudly if anything leaked.
+func TestStatusDryRun(t *testing.T) {
+	if err := status.DryRun(t.TempDir(), io.Discard); err != nil {
+		t.Fatalf("status.DryRun: %v", err)
 	}
 }

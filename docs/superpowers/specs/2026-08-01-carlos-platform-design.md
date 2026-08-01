@@ -401,6 +401,9 @@ Assertions that fail builds, not paragraphs:
   every engine it declares); additive-migration check between its last two
   releases; park/wake round-trip. Passing vet makes an app's promises
   checkable before adoption rather than discovered in production.
+- **The fleet status page is contract-tested the same way.** Allowlisted
+  JSON schemas and a `carlos status -dry-run` leak self-check pin the
+  privacy boundary shut — see [Fleet status page — design](2026-08-01-fleet-status-page-design.md).
 
 ## 10. Non-goals (v1)
 
