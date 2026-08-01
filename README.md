@@ -50,9 +50,19 @@ no single reader owns the whole contract:
 - `CARLOS_STATUS_BUCKET` / `CARLOS_STATUS_PREFIX` / `CARLOS_STATUS_REGION`
   — read by `carlos agent`'s status loop: the bucket each box writes its
   snapshot to and, when it wins the lease, publishes the merged feed to;
-  prefix and region also feed the cross-box status-lease election. An
-  unset `CARLOS_STATUS_BUCKET` disables the whole loop — inert until
-  configured, the same convention litestream replication uses.
+  prefix and region also feed the cross-box status-lease election. **The
+  serving side (the edge's `kind=status` route and the console's operator
+  view) must be pointed at this same bucket** — nothing enforces that
+  agreement automatically, publishing and serving are separately
+  configured. To make the common case foolproof, an unset
+  `CARLOS_STATUS_BUCKET` defaults to `CARLOS_DEPLOYMENT_BUCKET` (an
+  explicit `CARLOS_STATUS_BUCKET` still always wins), so a single-bucket
+  deployment needs only one env var for both release adoption and status.
+  Both unset disables the whole loop — inert until configured, the same
+  convention litestream replication uses. **Honest limitation**: that
+  default only ever resolves to an S3 bucket — a deployment adopting from
+  `CARLOS_DEPLOYMENT_DIR` (no bucket at all) does not publish fleet status
+  yet; give it its own `CARLOS_STATUS_BUCKET` if it wants the page.
 - `STATUS_BOX_REGION` — also read by `carlos agent`'s status loop: an
   operator-set, coarse region word (e.g. `"EU · Ireland"`) carried onto
   this box's snapshot verbatim; unset omits the field. Free text the

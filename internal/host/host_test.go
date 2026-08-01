@@ -158,6 +158,39 @@ func TestBootstrapWritesUnitsToStagingDir(t *testing.T) {
 	}
 }
 
+// TestResolveStatusBucketDefaultsToDeploymentBucket pins the I2 fix: the
+// status loop and the deployment (release-adoption) loop must agree on which
+// bucket to serve status out of by default, since the edge/console read
+// status/ from the deployment bucket — an explicit CARLOS_STATUS_BUCKET
+// still wins when set, and a CARLOS_DEPLOYMENT_DIR-only deployment (no S3
+// bucket to fall back to) gets no default at all.
+func TestResolveStatusBucketDefaultsToDeploymentBucket(t *testing.T) {
+	env := func(m map[string]string) func(string) string {
+		return func(k string) string { return m[k] }
+	}
+
+	cases := []struct {
+		name string
+		env  map[string]string
+		want string
+	}{
+		{"explicit status bucket wins", map[string]string{
+			"CARLOS_STATUS_BUCKET": "status-bucket", "CARLOS_DEPLOYMENT_BUCKET": "deploy-bucket"}, "status-bucket"},
+		{"falls back to deployment bucket when status unset", map[string]string{
+			"CARLOS_DEPLOYMENT_BUCKET": "deploy-bucket"}, "deploy-bucket"},
+		{"neither set is still neither set", map[string]string{}, ""},
+		{"deployment dir gives no fallback (S3-only)", map[string]string{
+			"CARLOS_DEPLOYMENT_DIR": "/data/deploy"}, ""},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := resolveStatusBucket(env(c.env)); got != c.want {
+				t.Errorf("resolveStatusBucket(%v) = %q, want %q", c.env, got, c.want)
+			}
+		})
+	}
+}
+
 // ---- Task 8: statusTick — the loop's pure part -----------------------------
 
 // TestStatusTickWritesBoxAndPublishesOnlyWhenAsked is the plan's Step-1 test:
