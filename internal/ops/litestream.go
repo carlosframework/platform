@@ -82,11 +82,14 @@ func ParseLitestreamDBs(cfg string) []string {
 }
 
 // FleetDBs lists the non-empty *.db files under dataDir that this replicator
-// owns. Hibernating routes' databases (matched by DBPath) are excluded:
-// the activator's embedded Litestream owns their replication (to the
-// instances bucket, under the lease) — a second replicator on the same WAL
-// would fight it for checkpointing and corrupt the replica. (Eleven's
-// fleet-backup.sh lesson, carried verbatim.)
+// owns. Hibernating EXEC-backed routes' databases (matched by DBPath) are
+// excluded: the activator's embedded Litestream owns their replication (to
+// the instances bucket, under the lease) — a second replicator on the same
+// WAL would fight it for checkpointing and corrupt the replica. (Eleven's
+// fleet-backup.sh lesson, carried verbatim.) UNIT-backed hibernating routes
+// (carlos-app@ tenants) stay in: their wake/sleep is systemctl, the agent
+// never replicates them (it can't even read a DynamicUser's state dir), so
+// dropping them here would leave their data replicated by nobody.
 func FleetDBs(reg *registry.Registry, dataDir string) ([]string, error) {
 	routes, err := reg.List()
 	if err != nil {
@@ -94,7 +97,7 @@ func FleetDBs(reg *registry.Registry, dataDir string) ([]string, error) {
 	}
 	hibernating := map[string]bool{}
 	for _, r := range routes {
-		if r.Hibernate && r.DBPath != "" {
+		if r.Hibernate && r.Backing != registry.BackingUnit && r.DBPath != "" {
 			hibernating[filepath.Clean(r.DBPath)] = true
 		}
 	}

@@ -24,7 +24,8 @@ func TestConfigGenSkipsHibernatingRoutes(t *testing.T) {
 
 	awake := filepath.Join(dir, "a.example.com.db")
 	asleep := filepath.Join(dir, "b.example.com.db")
-	for _, p := range []string{awake, asleep} {
+	unitTenant := filepath.Join(dir, "c.example.com.db")
+	for _, p := range []string{awake, asleep, unitTenant} {
 		if err := os.WriteFile(p, []byte("x"), 0o644); err != nil {
 			t.Fatal(err)
 		}
@@ -33,6 +34,13 @@ func TestConfigGenSkipsHibernatingRoutes(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := reg.Upsert(registry.Route{Host: "b.example.com", DBPath: asleep, Hibernate: true}); err != nil {
+		t.Fatal(err)
+	}
+	// A unit-backed hibernating tenant (carlos-app@): its wake/sleep is
+	// systemctl and the activator never replicates it, so this replicator
+	// must keep owning its database.
+	if err := reg.Upsert(registry.Route{Host: "c.example.com", DBPath: unitTenant,
+		Hibernate: true, Backing: registry.BackingUnit}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -46,6 +54,9 @@ func TestConfigGenSkipsHibernatingRoutes(t *testing.T) {
 	}
 	if strings.Contains(cfg, asleep) {
 		t.Fatalf("hibernating route's DB must be excluded (activator owns its replication):\n%s", cfg)
+	}
+	if !strings.Contains(cfg, unitTenant) {
+		t.Fatalf("unit-backed hibernating route's DB missing (nobody else replicates it):\n%s", cfg)
 	}
 	// The registry itself lives in the data dir and is not anyone's hibernating
 	// instance — it must be replicated.
