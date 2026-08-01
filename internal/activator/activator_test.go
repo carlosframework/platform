@@ -374,7 +374,12 @@ func (rt *testRouter) reload() error {
 		if hib {
 			managed[t.Host] = true
 		}
-		m[t.Host] = testUpstream{proxy: testUnixProxy(t.Socket), route: t, hib: hib}
+		// Socket wins over Addr, mirroring edge.Reload's upstream choice.
+		proxy := testUnixProxy(t.Socket)
+		if t.Socket == "" && t.Addr != "" {
+			proxy = testTCPProxy(t.Addr)
+		}
+		m[t.Host] = testUpstream{proxy: proxy, route: t, hib: hib}
 	}
 	rt.mu.Lock()
 	rt.up = m
@@ -415,6 +420,18 @@ func testUnixProxy(socket string) http.Handler {
 			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 				return dialer.DialContext(ctx, "unix", socket)
 			},
+		},
+	}
+}
+
+// testTCPProxy mirrors edge's tcpProxy: the upstream shape for whole-app
+// tenants on a TCP Addr (the unix-socket fallback).
+func testTCPProxy(addr string) http.Handler {
+	return &httputil.ReverseProxy{
+		Rewrite: func(pr *httputil.ProxyRequest) {
+			pr.Out.URL.Scheme = "http"
+			pr.Out.URL.Host = addr
+			pr.Out.Host = pr.In.Host
 		},
 	}
 }
