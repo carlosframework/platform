@@ -17,14 +17,20 @@ import (
 // OAuth grant (Keymail.SendApp) and the agent has no keymail identity. The
 // box judges itself and publishes alerts/boxes/<box>.json; this watcher
 // polls that prefix, diffs each rule's firing state against what it last
-// told operators (the alert_seen table), and mails the difference — each
-// operator with that operator's OWN grant token, so nobody is sent mail on
-// a credential they did not personally issue.
+// told each operator (the alert_seen table), and mails the difference —
+// each operator with that operator's OWN grant token, so nobody is sent
+// mail on a credential they did not personally issue.
+//
+// The diff is per RECIPIENT, not per rule, because delivery fails per
+// recipient: a success records that operator's row and a failure leaves
+// only theirs unrecorded, so the next pass retries exactly the operator
+// who missed out. One operator's revoked grant can no longer re-page every
+// healthy operator on the fleet, tick after tick.
 //
 // The failure posture throughout is "never go silent": an unreadable or
-// unparsable alert object is logged and skipped, a send failure leaves the
-// transition unrecorded so the next pass retries the whole thing, and no
-// path here can panic a console that is otherwise serving fine.
+// unparsable alert object is logged and skipped, an undelivered transition
+// stays pending for that operator until it lands, and no path here can
+// panic a console that is otherwise serving fine.
 
 // alertWatchInterval is the poll cadence from the spec: a minute is fast
 // enough for a disk filling up and slow enough to be free.
@@ -69,20 +75,27 @@ type alertRun struct {
 	noted   bool
 }
 
-// recipients returns the mailable operators, logging the token-less ones the
-// first time a pass actually needs to send.
-func (r *alertRun) recipients() []operatorGrant {
-	if !r.noted && len(r.missing) > 0 {
-		r.noted = true
-		log.Printf("console: alert watch: no keymail grant for %s — not notified (they must sign in to the console once)",
-			strings.Join(r.missing, ", "))
+// noteMissing names the operators the console cannot write as, at most once
+// per pass, called only when the pass actually has something to deliver.
+func (r *alertRun) noteMissing() {
+	if r.noted || len(r.missing) == 0 {
+		return
 	}
-	return r.to
+	r.noted = true
+	log.Printf("console: alert watch: no keymail grant for %s — not notified (they must sign in to the console once)",
+		strings.Join(r.missing, ", "))
 }
 
-// alertPass reads every alerts/boxes/*.json, diffs each rule's firing state
-// against alert_seen, and for each transition mails every operator holding a
-// grant and records the new state. It returns an error only for a failure
+// noMailboxAddress is the synthetic alert_seen recipient standing for "no
+// operator was mailable when this transition happened". Recording it stops
+// the transition replaying — and being re-logged — every minute forever,
+// at the honest cost that the alert is simply lost: an operator who gains a
+// grant later is not caught up on it (see alertSeenFor).
+const noMailboxAddress = ""
+
+// alertPass reads every alerts/boxes/*.json and, for each rule, diffs its
+// firing state against what alert_seen says each operator was last told,
+// mailing and recording per recipient. It returns an error only for a failure
 // that makes the whole pass meaningless (listing the bucket, or reading the
 // operator list); per-box and per-rule trouble is logged and stepped over.
 func (s *Server) alertPass(ctx context.Context) error {
@@ -154,42 +167,80 @@ func (s *Server) alertRecipients() (*alertRun, error) {
 	return run, nil
 }
 
-// alertRule handles one rule of one box: nothing to do unless its firing
-// state differs from what operators were last told.
+// alertRule handles one rule of one box: every mailable operator whose
+// recorded state differs from the published one gets a keymail, and each
+// send is recorded on its own.
 func (s *Server) alertRule(ctx context.Context, run *alertRun, box, rule string, rs metrics.RuleState, updated time.Time) {
-	seen, known, err := s.store.AlertSeen(box, rule)
-	if err != nil {
-		log.Printf("console: alert watch: alert_seen %s/%s: %v", box, rule, err)
-		return
-	}
-	if known && seen == rs.Firing {
-		return
-	}
-	if !known && !rs.Firing {
-		// First sighting of a quiet rule. Record it so a later fire is a
-		// transition; say nothing — "everything is fine" is not a page.
-		if err := s.store.SetAlertSeen(box, rule, false); err != nil {
-			log.Printf("console: alert watch: record %s/%s: %v", box, rule, err)
+	if len(run.to) == 0 {
+		// Nobody the console can write as. Record the transition against the
+		// synthetic recipient so it stops replaying, and say so out loud —
+		// this is the one path where an alert is genuinely dropped.
+		if s.alertDue(box, rule, noMailboxAddress, rs.Firing) {
+			run.noteMissing()
+			log.Printf("console: alert watch: %s/%s transition dropped — no operator holds a keymail grant", box, rule)
+			s.recordAlertSeen(box, rule, noMailboxAddress, rs.Firing)
 		}
 		return
 	}
+	var due []operatorGrant
+	for _, op := range run.to {
+		if s.alertDue(box, rule, op.address, rs.Firing) {
+			due = append(due, op)
+		}
+	}
+	if len(due) == 0 {
+		return
+	}
+	run.noteMissing()
 	subject, body := alertMessage(box, rule, rs, updated)
-	delivered := true
-	for _, op := range run.recipients() {
+	for _, op := range due {
 		if _, err := s.sendApp(ctx, op.token, op.address, subject, body); err != nil {
-			// The address is safe to log; the token never is.
+			// The address is safe to log; the token never is. Leaving this
+			// operator's row unrecorded is the retry: the next pass mails
+			// them and nobody else.
 			log.Printf("console: alert watch: keymail %s/%s to %s: %v", box, rule, op.address, err)
-			delivered = false
+			continue
+		}
+		s.recordAlertSeen(box, rule, op.address, rs.Firing)
+	}
+}
+
+// alertDue reports whether address must be told that (box, rule) is now in
+// this firing state, recording a quiet first sighting as it goes — nobody
+// wants mail saying the disk is fine.
+//
+// An address the console has never written to about this rule falls back to
+// the synthetic no-mailbox row: if the transition was already dropped for
+// want of any grant at all, an operator who gains a grant afterwards is not
+// retroactively paged about it.
+func (s *Server) alertDue(box, rule, address string, firing bool) bool {
+	seen, known, err := s.store.AlertSeen(box, rule, address)
+	if err != nil {
+		log.Printf("console: alert watch: alert_seen %s/%s for %s: %v", box, rule, address, err)
+		return false
+	}
+	if !known && address != noMailboxAddress {
+		seen, known, err = s.store.AlertSeen(box, rule, noMailboxAddress)
+		if err != nil {
+			log.Printf("console: alert watch: alert_seen %s/%s: %v", box, rule, err)
+			return false
 		}
 	}
-	if !delivered {
-		// Leave the transition unrecorded: the next pass retries the whole
-		// thing, which may re-mail an operator who did get it. A duplicate
-		// page is cheap; a missed one is what this system exists to prevent.
-		return
+	if known && seen == firing {
+		return false
 	}
-	if err := s.store.SetAlertSeen(box, rule, rs.Firing); err != nil {
-		log.Printf("console: alert watch: record %s/%s: %v", box, rule, err)
+	if !known && !firing {
+		// First sighting of a quiet rule. Record it so a later fire is a
+		// transition; say nothing.
+		s.recordAlertSeen(box, rule, address, false)
+		return false
+	}
+	return true
+}
+
+func (s *Server) recordAlertSeen(box, rule, address string, firing bool) {
+	if err := s.store.SetAlertSeen(box, rule, address, firing); err != nil {
+		log.Printf("console: alert watch: record %s/%s for %s: %v", box, rule, address, err)
 	}
 }
 
