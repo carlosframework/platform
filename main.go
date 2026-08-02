@@ -43,6 +43,10 @@ func main() {
 		RunAuth(args)
 	case "accounts":
 		RunAccounts(args)
+	case "env":
+		RunEnv(args)
+	case "secrets":
+		RunSecrets(args)
 	case "release-keygen":
 		runKeygen(args)
 	case "ops":
@@ -76,6 +80,8 @@ commands:
   auth                       login | whoami | logout — who this terminal is
                               (headless? don't log in: pass -owner instead)
   accounts                   create | list | migrate — the tenancy primitive
+  env                        set | unset | list — plain per-app config vars
+  secrets                    set | unset | list | genkey — sealed per-app secrets
   ship | promote | channels  publish and promote releases (-account <sqid|name>)
                               promote climbs the ladder canary -> edge -> beta
                               -> stable; -hotfix is the recorded bypass

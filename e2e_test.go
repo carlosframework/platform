@@ -34,6 +34,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/carlosframework/platform/internal/appconfig"
 	"github.com/carlosframework/platform/internal/domains"
 	"github.com/carlosframework/platform/internal/edge"
 	"github.com/carlosframework/platform/internal/registry"
@@ -1303,5 +1304,130 @@ func TestAccountsMigrateLegacyIntoOps(t *testing.T) {
 	if out, err := run("accounts", "migrate", "-registry", regPath, "-app", "oldapp",
 		"-to", release.LegacySource); err == nil {
 		t.Fatalf("migrating INTO legacy was accepted:\n%s", out)
+	}
+}
+
+func TestEnvCLI(t *testing.T) {
+	goBin, err := exec.LookPath("go")
+	if err != nil {
+		t.Skip("go toolchain not found")
+	}
+	tmp := t.TempDir()
+	carlosBin := filepath.Join(tmp, "carlos")
+	build := exec.Command(goBin, "build", "-o", carlosBin, ".")
+	build.Env = os.Environ()
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("build carlos: %v\n%s", err, out)
+	}
+	storeDir := filepath.Join(tmp, "store")
+	regPath := filepath.Join(tmp, "registry.db")
+	env := append(os.Environ(), "CARLOS_DEPLOYMENT_DIR="+storeDir)
+	run := func(args ...string) string {
+		t.Helper()
+		cmd := exec.Command(carlosBin, args...)
+		cmd.Env = env
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("carlos %s: %v\n%s", strings.Join(args, " "), err, out)
+		}
+		return string(out)
+	}
+
+	run("env", "set", "-registry", regPath, "-account", "bab", "-app", "keymail", "LOG_LEVEL=debug", "FEATURE_X=on")
+	out := run("env", "list", "-registry", regPath, "-account", "bab", "-app", "keymail")
+	for _, want := range []string{`(?m)^LOG_LEVEL\s+debug$`, `(?m)^FEATURE_X\s+on$`} {
+		if !regexp.MustCompile(want).MatchString(out) {
+			t.Fatalf("env list = %q, want a line matching %s", out, want)
+		}
+	}
+
+	run("env", "unset", "-registry", regPath, "-account", "bab", "-app", "keymail", "FEATURE_X")
+	out = run("env", "list", "-registry", regPath, "-account", "bab", "-app", "keymail")
+	if strings.Contains(out, "FEATURE_X") {
+		t.Fatalf("env list = %q, still shows unset FEATURE_X", out)
+	}
+	if !regexp.MustCompile(`(?m)^LOG_LEVEL\s+debug$`).MatchString(out) {
+		t.Fatalf("env list = %q, lost LOG_LEVEL after an unrelated unset", out)
+	}
+
+	// The manifest lands at the account-scoped key, matching every other
+	// app key internal/release writes.
+	store := release.NewDirStore(storeDir)
+	if _, _, err := store.Get(context.Background(), "apps/bab/keymail/config.json"); err != nil {
+		t.Fatalf("config manifest not at the account-scoped key: %v", err)
+	}
+}
+
+func TestSecretsCLI(t *testing.T) {
+	goBin, err := exec.LookPath("go")
+	if err != nil {
+		t.Skip("go toolchain not found")
+	}
+	tmp := t.TempDir()
+	carlosBin := filepath.Join(tmp, "carlos")
+	build := exec.Command(goBin, "build", "-o", carlosBin, ".")
+	build.Env = os.Environ()
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("build carlos: %v\n%s", err, out)
+	}
+	storeDir := filepath.Join(tmp, "store")
+	regPath := filepath.Join(tmp, "registry.db")
+	baseEnv := os.Environ()
+	run := func(env []string, args ...string) string {
+		t.Helper()
+		cmd := exec.Command(carlosBin, args...)
+		cmd.Env = env
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("carlos %s: %v\n%s", strings.Join(args, " "), err, out)
+		}
+		return string(out)
+	}
+	storeEnv := append(append([]string{}, baseEnv...), "CARLOS_DEPLOYMENT_DIR="+storeDir)
+
+	keys := run(baseEnv, "secrets", "genkey")
+	priv := regexp.MustCompile(`(?m)^CARLOS_SECRETS_KEY=(\S+)`).FindStringSubmatch(keys)
+	pub := regexp.MustCompile(`(?m)^CARLOS_SECRETS_PUBKEY=(\S+)`).FindStringSubmatch(keys)
+	if priv == nil || pub == nil {
+		t.Fatalf("secrets genkey printed no key pair:\n%s", keys)
+	}
+
+	sealEnv := append(append([]string{}, storeEnv...), "CARLOS_SECRETS_PUBKEY="+pub[1])
+	run(sealEnv, "secrets", "set", "-registry", regPath, "-account", "bab", "-app", "keymail", "SES_SECRET=s3kr1t")
+
+	out := run(sealEnv, "secrets", "list", "-registry", regPath, "-account", "bab", "-app", "keymail")
+	if !strings.Contains(out, "SES_SECRET") {
+		t.Fatalf("secrets list = %q, want SES_SECRET listed", out)
+	}
+	if strings.Contains(out, "s3kr1t") {
+		t.Fatalf("secrets list = %q, printed a secret value — it must only ever print key names", out)
+	}
+
+	// The value stored in the bucket is opaque ciphertext, not the plaintext.
+	store := release.NewDirStore(storeDir)
+	raw, _, err := store.Get(context.Background(), "apps/bab/keymail/config.json")
+	if err != nil {
+		t.Fatalf("read config manifest: %v", err)
+	}
+	if strings.Contains(string(raw), "s3kr1t") {
+		t.Fatalf("config.json contains the plaintext secret:\n%s", raw)
+	}
+
+	// And it decrypts back to the original plaintext with the private half —
+	// the CLI's Seal and the library's Open agree on the wire format.
+	var manifest appconfig.Manifest
+	if err := json.Unmarshal(raw, &manifest); err != nil {
+		t.Fatalf("unmarshal manifest: %v", err)
+	}
+	privKey, err := appconfig.ParsePrivateKey(priv[1], "test")
+	if err != nil {
+		t.Fatalf("ParsePrivateKey: %v", err)
+	}
+	plain, err := appconfig.Open(privKey, manifest.Vars["SES_SECRET"].Envelope)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	if string(plain) != "s3kr1t" {
+		t.Fatalf("decrypted secret = %q, want s3kr1t", plain)
 	}
 }
