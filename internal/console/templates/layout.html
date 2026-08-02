@@ -95,6 +95,12 @@
   p { max-width: 40rem; margin: 0 0 1rem; }
   .lede { font-size: 1.15rem; color: var(--muted); }
   .small { font-size: 0.9rem; color: var(--muted); }
+  /* Present to a screen reader, absent to the eye — for labels the visual
+     design carries in placement or placeholder text alone. */
+  .visually-hidden {
+    position: absolute; width: 1px; height: 1px; overflow: hidden;
+    clip-path: inset(50%); white-space: nowrap;
+  }
   .error { color: var(--bad); }
   .banner {
     background: var(--accent-soft); border-radius: 0.5rem;

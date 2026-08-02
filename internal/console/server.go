@@ -150,6 +150,7 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	s.mux.HandleFunc("POST /a/{sqid}/invite", s.handleInvite)
 	s.mux.HandleFunc("POST /a/{sqid}/invite/revoke", s.handleRevokeInvite)
 	s.mux.HandleFunc("GET /invite/{token}", s.handleAcceptInvite)
+	s.mux.HandleFunc("GET /accounts/new", s.handleNewAccountForm)
 	s.mux.HandleFunc("POST /accounts/new", s.handleNewAccount)
 	// The pre-accounts URLs, kept as redirects so old links and bookmarks
 	// still land somewhere sensible rather than 404ing.
@@ -341,31 +342,50 @@ func (s *Server) redirectToCurrentAccount(w http.ResponseWriter, r *http.Request
 // if still a member — an account you were removed from must not strand you),
 // first membership, or mint.
 func (s *Server) currentAccount(ctx context.Context, addr string) (string, error) {
-	if id, err := s.store.LastAccount(addr); err != nil {
+	a, err := s.memberAccount(addr)
+	if err != nil {
 		return "", err
+	}
+	if a != nil {
+		return a.Sqid, nil
+	}
+	m, err := s.mintAccount(ctx, addr, addr)
+	if err != nil {
+		return "", err
+	}
+	return m.Sqid, nil
+}
+
+// memberAccount is currentAccount's first two cases WITHOUT the mint: the MRU
+// account if the viewer is still a member of it, else their first membership
+// by creation order, else nil. Split out because pages that merely want the
+// header's account context — /accounts/new — must not create an account as a
+// side effect of being looked at. Only landing mints.
+func (s *Server) memberAccount(addr string) (*Account, error) {
+	if id, err := s.store.LastAccount(addr); err != nil {
+		return nil, err
 	} else if id != 0 {
 		if role, err := s.store.Role(id, addr); err != nil {
-			return "", err
+			return nil, err
 		} else if role != "" {
-			if a, err := s.store.AccountByID(id); err != nil {
-				return "", err
-			} else if a != nil {
-				return a.Sqid, nil
+			a, err := s.store.AccountByID(id)
+			if err != nil {
+				return nil, err
+			}
+			if a != nil {
+				a.Role = role
+				return a, nil
 			}
 		}
 	}
 	accts, err := s.store.AccountsFor(addr)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	if len(accts) > 0 {
-		return accts[0].Sqid, nil
+		return &accts[0], nil
 	}
-	a, err := s.mintAccount(ctx, addr, addr)
-	if err != nil {
-		return "", err
-	}
-	return a.Sqid, nil
+	return nil, nil
 }
 
 // mintAccount creates an account owned by addr: the next free id allocated in
@@ -476,6 +496,38 @@ func (s *Server) handleLegacyApp(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, "/a/"+url.PathEscape(sqid)+"/apps/"+url.PathEscape(r.PathValue("app")), http.StatusFound)
 }
 
+// handleNewAccountForm is the "New account" screen: its own gated page at its
+// own URL, linked from the switcher, rather than a text box wedged into the
+// header. It takes no account parameter of any kind — there is nothing here
+// to point at another account, so it cannot become a way to probe one — and
+// it deliberately does NOT record an MRU: you are not "in" an account here,
+// and moving the pointer would send the next sign-in somewhere never chosen.
+func (s *Server) handleNewAccountForm(w http.ResponseWriter, r *http.Request) {
+	addr, raw, ok := s.session(r)
+	if !ok {
+		http.Redirect(w, r, "/", http.StatusFound)
+		return
+	}
+	p := page{Title: "New account", Address: addr, CSRF: raw}
+	p.Flash, p.FlashErr = s.takeFlash(w, r)
+	if accts, err := s.store.AccountsFor(addr); err != nil {
+		log.Printf("console: switcher: %v", err)
+	} else {
+		p.Accounts = accts
+	}
+	// The header chrome wants an account to name in the switcher's trigger.
+	// memberAccount, not currentAccount: looking at this page must never mint.
+	// A user with no memberships at all simply gets the wordmark header.
+	if a, err := s.memberAccount(addr); err != nil {
+		log.Printf("console: new-account chrome: %v", err)
+	} else if a != nil {
+		p.Account = a
+		p.Role = a.Role
+		p.Base = "/a/" + url.PathEscape(a.Sqid)
+	}
+	s.render(w, http.StatusOK, "newaccount", p)
+}
+
 // handleNewAccount creates an account for any signed-in user.
 func (s *Server) handleNewAccount(w http.ResponseWriter, r *http.Request) {
 	addr, raw, ok := s.session(r)
@@ -489,8 +541,10 @@ func (s *Server) handleNewAccount(w http.ResponseWriter, r *http.Request) {
 	}
 	name := strings.TrimSpace(r.FormValue("name"))
 	if name == "" || len(name) > 64 {
+		// Back to the screen the mistake was made on, not off to some other
+		// account: the form is a page now, and a page can show its own error.
 		s.setFlash(w, "err", "An account needs a name (up to 64 characters).")
-		s.redirectToCurrentAccount(w, r, addr, http.StatusSeeOther)
+		http.Redirect(w, r, "/accounts/new", http.StatusSeeOther)
 		return
 	}
 	a, err := s.mintAccount(r.Context(), name, addr)

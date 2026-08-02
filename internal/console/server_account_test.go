@@ -310,6 +310,101 @@ func TestSignedOutHeaderKeepsTheWordmark(t *testing.T) {
 	}
 }
 
+// "New account" is a screen of its own at its own URL: gated on a session,
+// CSRF on its POST, and creating from it lands you in the new account.
+func TestNewAccountScreen(t *testing.T) {
+	fx := newConsoleFixture(t)
+
+	// Signed out, it is not a page you can see.
+	if st, loc, _ := get(t, newBrowser(t), fx.ts.URL+"/accounts/new"); st != http.StatusFound || loc != "/" {
+		t.Fatalf("signed-out /accounts/new = %d -> %q, want 302 -> /", st, loc)
+	}
+
+	c := signInPaul(t, fx)
+	st, _, body := get(t, c, fx.ts.URL+"/accounts/new")
+	if st != http.StatusOK {
+		t.Fatalf("/accounts/new = %d, want 200", st)
+	}
+	if !strings.Contains(body, `action="/accounts/new"`) || !strings.Contains(body, `name="csrf"`) {
+		t.Fatalf("the new-account screen has no CSRF-bearing form:\n%s", body)
+	}
+	// It is a page, not a header ornament: the chrome is still there.
+	if !strings.Contains(header(t, body), "<details class=\"switcher\"") {
+		t.Errorf("the new-account screen lost the header switcher:\n%s", body)
+	}
+
+	// The POST still refuses a forged CSRF token.
+	if st, _, _ := postForm(t, c, fx.ts.URL+"/accounts/new",
+		url.Values{"csrf": {"wrong"}, "name": {"Nope"}}); st != http.StatusForbidden {
+		t.Errorf("new account with a bad csrf = %d, want 403", st)
+	}
+
+	// Creating from the screen lands you in the account it made.
+	csrf := sessionToken(t, fx, c)
+	st, loc, _ := postForm(t, c, fx.ts.URL+"/accounts/new",
+		url.Values{"csrf": {csrf}, "name": {"Woodstar"}})
+	if st != http.StatusSeeOther {
+		t.Fatalf("create = %d -> %q, want 303", st, loc)
+	}
+	accts, _ := fx.st.AccountsFor("paul@keymail.dev")
+	var made *Account
+	for i := range accts {
+		if accts[i].Name == "Woodstar" {
+			made = &accts[i]
+		}
+	}
+	if made == nil {
+		t.Fatalf("AccountsFor = %+v, want a Woodstar", accts)
+	}
+	if loc != "/a/"+made.Sqid+"/" {
+		t.Fatalf("landed at %q, want /a/%s/", loc, made.Sqid)
+	}
+	// And the account you landed in is the one the header now names.
+	_, _, body = get(t, c, fx.ts.URL+loc)
+	if h := header(t, body); !strings.Contains(h, "Woodstar") {
+		t.Errorf("the header does not name the account just created:\n%s", h)
+	}
+}
+
+// A nameless submission is a mistake to correct on the screen you are on,
+// not a bounce back to some other account.
+func TestNewAccountScreenRejectsAnEmptyNameInPlace(t *testing.T) {
+	fx := newConsoleFixture(t)
+	c := signInPaul(t, fx)
+	csrf := sessionToken(t, fx, c)
+
+	st, loc, _ := postForm(t, c, fx.ts.URL+"/accounts/new", url.Values{"csrf": {csrf}, "name": {"  "}})
+	if st != http.StatusSeeOther || loc != "/accounts/new" {
+		t.Fatalf("empty name = %d -> %q, want 303 -> /accounts/new", st, loc)
+	}
+	if _, _, body := get(t, c, fx.ts.URL+"/accounts/new"); !strings.Contains(body, "needs a name") {
+		t.Errorf("the screen does not say why it refused:\n%s", body)
+	}
+}
+
+// Visiting an account page updates the MRU; visiting /accounts/new does not
+// — it is not an account you are "in", and moving the MRU there would send
+// the next sign-in somewhere the user never chose.
+func TestNewAccountScreenLeavesTheMRUAlone(t *testing.T) {
+	fx := newConsoleFixture(t)
+	c := signInPaul(t, fx)
+
+	id := testAccountID()
+	sqid := accountSqid(id)
+	if err := fx.st.CreateAccount(id, sqid, "Second", "paul@keymail.dev", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if st, _, _ := get(t, c, fx.ts.URL+"/a/"+sqid+"/"); st != http.StatusOK {
+		t.Fatalf("second account home = %d", st)
+	}
+	if st, _, _ := get(t, c, fx.ts.URL+"/accounts/new"); st != http.StatusOK {
+		t.Fatalf("/accounts/new = %d", st)
+	}
+	if st, loc, _ := get(t, c, fx.ts.URL+"/"); st != http.StatusFound || loc != "/a/"+sqid+"/" {
+		t.Fatalf("landing = %d -> %q, want the MRU account /a/%s/", st, loc, sqid)
+	}
+}
+
 // The audit trail is per (account, app), not per app name. Two accounts can
 // both own a "blog"; sharing one activity stream would show each account the
 // other's actions — including the other account's member addresses, which is
