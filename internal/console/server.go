@@ -70,6 +70,10 @@ var templates = template.Must(template.New("").Funcs(template.FuncMap{
 	// public page and the design spec both fix; indexing by name keeps that
 	// order explicit in the template instead.
 	"mapGet": func(m map[string]*int, k string) *int { return m[k] },
+	// icon inlines one vendored Lucide SVG by slug — see icons.go for the
+	// set, the licence, and why template.HTML is safe there and nowhere
+	// else. Chrome is drawn; emoji stay content.
+	"icon": icon,
 }).ParseFS(tmplFS, "templates/*.html"))
 
 const (
