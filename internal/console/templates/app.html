@@ -59,7 +59,7 @@
     <td>{{if .BakedUntil.IsZero}}live{{else}}bakes until ~{{fmtTime .BakedUntil}}{{end}}</td>
     {{end}}
     <td>{{if and $.CanPromote .HasHistory (not .Err)}}
-      <form method="post" action="/apps/{{$.Detail.App}}/rollback">
+      <form method="post" action="{{$.Base}}/apps/{{$.Detail.App}}/rollback">
         <input type="hidden" name="csrf" value="{{$.CSRF}}">
         <input type="hidden" name="channel" value="{{.Name}}">
         <button type="submit" class="linkish">Roll back</button>
@@ -89,7 +89,7 @@
     <td>{{if .Hosts}}{{range .Hosts}}<a href="https://{{.}}">{{.}}</a> {{end}}{{else}}no host yet{{end}}</td>
     {{end}}
     <td>{{if $.CanPromote}}
-      <form method="post" action="/apps/{{$.Detail.App}}/canary/retire">
+      <form method="post" action="{{$.Base}}/apps/{{$.Detail.App}}/canary/retire">
         <input type="hidden" name="csrf" value="{{$.CSRF}}">
         <input type="hidden" name="name" value="{{.Name}}">
         <button type="submit" class="linkish">Retire</button>
@@ -101,7 +101,7 @@
 </div>
 {{else}}<p class="small">No canaries — a canary is a fresh channel serving one chosen release immediately, with no bake window.</p>{{end}}
 {{if and .CanPromote .Versions}}
-<form class="signin" method="post" action="/apps/{{.Detail.App}}/canary">
+<form class="signin" method="post" action="{{.Base}}/apps/{{.Detail.App}}/canary">
   <input type="hidden" name="csrf" value="{{.CSRF}}">
   <input type="text" name="name" placeholder="rc-2">
   <select name="version">
@@ -127,7 +127,7 @@
     <td>{{if .BuiltAt}}{{.BuiltAt}}{{else}}—{{end}}</td>
     {{end}}
     {{if $.CanPromote}}<td>
-      <form method="post" action="/apps/{{$.Detail.App}}/promote">
+      <form method="post" action="{{$.Base}}/apps/{{$.Detail.App}}/promote">
         <input type="hidden" name="csrf" value="{{$.CSRF}}">
         <input type="hidden" name="version" value="{{.Version}}">
         <select name="channel">

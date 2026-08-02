@@ -3,13 +3,13 @@
 {{if .Flash}}<p class="banner">{{.Flash}}</p>{{end}}
 {{if .FlashErr}}<p class="banner error">{{.FlashErr}}</p>{{end}}
 {{if .Apps}}
-<h1>Your apps</h1>
+<h1>{{.Account.Name}}</h1>
 <div class="tablewrap">
 <table>
   <tr><th>App</th><th>Hosts</th><th>Instances</th><th>Status</th><th>Stable</th><th>Canary</th></tr>
   {{range .Apps}}
   <tr>
-    <td><a href="/apps/{{.App}}">{{.App}}</a></td>
+    <td><a href="{{$.Base}}/apps/{{.App}}">{{.App}}</a></td>
     <td>{{.Hosts}}</td>
     <td>{{.Instances}}</td>
     <td>{{if .Statuses}}{{.Statuses}}{{else}}—{{end}}</td>
@@ -21,13 +21,51 @@
 </div>
 {{else}}
 <h1>Welcome to the CARLOS platform</h1>
-<p>Your account <strong>{{.Address}}</strong> is ready. No apps live here yet — claim a name below and it's yours.</p>
+<p>The account <strong>{{.Account.Name}}</strong> is ready. No apps live here yet — claim a name below and it's yours.</p>
 {{end}}
 <h2>Create an app</h2>
-<form class="signin" method="post" action="/apps/new">
+<form class="signin" method="post" action="{{.Base}}/apps/new">
   <input type="hidden" name="csrf" value="{{.CSRF}}">
   <input type="text" name="name" placeholder="my-app">
   <button type="submit">Create app</button>
 </form>
-<p class="small">Names are lowercase letters, digits, and dashes, starting with a letter — claimed once, yours forever.</p>
+<p class="small">Names are lowercase letters, digits, and dashes, starting with a letter — unique within this account, not across the platform.</p>
+
+<h2>Members</h2>
+<div class="tablewrap">
+<table>
+  <tr><th>Address</th><th>Role</th></tr>
+  {{range .Members}}<tr><td>{{.Name}}</td><td>{{.Role}}</td></tr>{{end}}
+</table>
+</div>
+{{if .IsOwner}}
+<h2>Invite a teammate</h2>
+<form class="signin" method="post" action="{{.Base}}/invite">
+  <input type="hidden" name="csrf" value="{{.CSRF}}">
+  <input type="text" name="address" placeholder="them@keymail.dev">
+  <button type="submit">Send invitation</button>
+</form>
+<p class="small">The invitation arrives in their Keymail Apps inbox — the platform never emails anyone. It works once and expires in 7 days.</p>
+{{if .Invites}}
+<div class="tablewrap">
+<table>
+  <tr><th>Invited</th><th>By</th><th>Expires</th><th></th></tr>
+  {{range .Invites}}
+  <tr>
+    <td>{{.Address}}</td>
+    <td>{{.InvitedBy}}</td>
+    <td>{{fmtTime .ExpiresAt}}</td>
+    <td>
+      <form method="post" action="{{$.Base}}/invite/revoke">
+        <input type="hidden" name="csrf" value="{{$.CSRF}}">
+        <input type="hidden" name="token" value="{{.Token}}">
+        <button class="linkish" type="submit">Revoke</button>
+      </form>
+    </td>
+  </tr>
+  {{end}}
+</table>
+</div>
+{{end}}
+{{end}}
 {{template "bottom" .}}{{end}}

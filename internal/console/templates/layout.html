@@ -51,6 +51,12 @@
     font-family: ui-sans-serif, system-ui, -apple-system, sans-serif; font-size: 0.9rem;
   }
   header .addr { color: var(--muted); }
+  header .switcher {
+    display: flex; align-items: baseline; gap: 0.5rem; flex-wrap: wrap;
+    font-family: ui-sans-serif, system-ui, -apple-system, sans-serif; font-size: 0.9rem;
+  }
+  header .switcher form { display: flex; gap: 0.4rem; align-items: baseline; margin: 0; }
+  header .switcher input[type=text] { font-size: 0.8rem; padding: 0.2rem 0.4rem; width: 8rem; }
   main { max-width: 56rem; margin: 0 auto; padding: 2.5rem 0 3rem; min-height: 55vh; }
   h1 { font-size: 1.9rem; line-height: 1.15; margin: 0 0 1rem; }
   h2 { font-size: 1.25rem; margin: 2rem 0 0.75rem; }
@@ -112,8 +118,21 @@
 <body>
 <header>
   <div class="brand"><a href="/">CARLOS console</a></div>
+  {{if .Account}}
+  <div class="switcher">
+    <span class="small">Account</span>
+    <strong>{{.Account.Name}}</strong>
+    <span class="small">·</span>
+    {{range .Accounts}}{{if ne .Sqid $.Account.Sqid}}<a href="/a/{{.Sqid}}/">{{.Name}}</a> {{end}}{{end}}
+    <form method="post" action="/accounts/new">
+      <input type="hidden" name="csrf" value="{{.CSRF}}">
+      <input type="text" name="name" placeholder="New account">
+      <button class="linkish" type="submit">New account</button>
+    </form>
+  </div>
+  {{end}}
   {{if .Address}}<nav>
-    <a href="/apps">Apps</a>
+    {{if .Account}}<a href="{{.Base}}/">Apps</a>{{end}}
     <span class="addr">{{.Address}}</span>
     <form method="post" action="/auth/signout">
       <input type="hidden" name="csrf" value="{{.CSRF}}">

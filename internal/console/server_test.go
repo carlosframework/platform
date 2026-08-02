@@ -34,6 +34,7 @@ type consoleFixture struct {
 	regPath string
 	priv    ed25519.PrivateKey
 	pub     ed25519.PublicKey
+	sqid    string // the fixture account's public identity
 }
 
 func newConsoleFixture(t *testing.T) *consoleFixture {
@@ -85,11 +86,23 @@ func newConsoleFixtureWith(t *testing.T, withKey bool, wrap func(release.Store) 
 	}
 	// Fixture route hosts don't resolve; keep the not-reporting verdict quick.
 	srv.instances.timeout = 100 * time.Millisecond
-	if err := st.Grant("paul@keymail.dev", "kass"); err != nil {
+	// paul owns the built-in ops account (created by NewServer's backfill),
+	// which claims kass — the shape a deployment is in once the pre-accounts
+	// grants have been mapped onto memberships.
+	if err := st.AddMember(OpsAccountID, "paul@keymail.dev", RoleOwner, time.Now()); err != nil {
 		t.Fatal(err)
 	}
-	return &consoleFixture{ts: ts, srv: srv, st: st, fk: fk, rel: relStore, regPath: regPath, priv: priv, pub: pub}
+	if _, err := st.CreateAppIn(OpsAccountID, "kass", "paul@keymail.dev", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	return &consoleFixture{ts: ts, srv: srv, st: st, fk: fk, rel: relStore, regPath: regPath,
+		priv: priv, pub: pub, sqid: release.OpsAccount}
 }
+
+// path is a path under the fixture's account, and u is its full URL — every
+// app page and mutation lives under /a/<sqid>/ now.
+func (fx *consoleFixture) path(p string) string { return "/a/" + fx.sqid + p }
+func (fx *consoleFixture) u(p string) string    { return fx.ts.URL + fx.path(p) }
 
 // channelVersion reads a channel pointer straight from the bucket.
 func (fx *consoleFixture) channelVersion(t *testing.T, app, channel string) *release.ChannelPointer {
@@ -180,8 +193,10 @@ func signUp(t *testing.T, fx *consoleFixture, c *http.Client, code string) {
 	fx.fk.expectCode = code
 	fx.fk.mu.Unlock()
 	status, loc, _ = get(t, c, fx.ts.URL+"/auth/callback?code="+url.QueryEscape(code)+"&state="+url.QueryEscape(q.Get("state")))
-	if status != http.StatusSeeOther || loc != "/apps" {
-		t.Fatalf("callback = %d -> %q, want 303 -> /apps", status, loc)
+	// Signing in lands you in an account — the MRU one, your first membership,
+	// or one minted on the spot.
+	if status != http.StatusSeeOther || !strings.HasPrefix(loc, "/a/") {
+		t.Fatalf("callback = %d -> %q, want 303 into an account", status, loc)
 	}
 }
 
@@ -204,7 +219,7 @@ func TestConsoleE2E(t *testing.T) {
 	if status, _, body := get(t, c, fx.ts.URL+"/healthz"); status != 200 || !strings.Contains(body, "ok") {
 		t.Fatalf("healthz = %d %q", status, body)
 	}
-	if status, loc, _ := get(t, c, fx.ts.URL+"/apps"); status != http.StatusFound || loc != "/" {
+	if status, loc, _ := get(t, c, fx.u("/")); status != http.StatusFound || loc != "/" {
 		t.Fatalf("signed-out /apps = %d -> %q, want 302 -> /", status, loc)
 	}
 	if _, _, body := get(t, c, fx.ts.URL+"/"); !strings.Contains(body, "Sign in with Keymail") {
@@ -214,7 +229,7 @@ func TestConsoleE2E(t *testing.T) {
 	signUp(t, fx, c, "code-1")
 
 	// First view: kass listed (and only kass), with the account-created flash.
-	_, _, body := get(t, c, fx.ts.URL+"/apps")
+	_, _, body := get(t, c, fx.u("/"))
 	for _, want := range []string{"Account created", "paul@keymail.dev", "kass", "v1", "canary/x v2"} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("/apps missing %q in:\n%s", want, body)
@@ -224,12 +239,12 @@ func TestConsoleE2E(t *testing.T) {
 		t.Fatal("/apps lists an app the user does not own")
 	}
 	// The flash is one-shot.
-	if _, _, body := get(t, c, fx.ts.URL+"/apps"); strings.Contains(body, "Account created") {
+	if _, _, body := get(t, c, fx.u("/")); strings.Contains(body, "Account created") {
 		t.Fatal("welcome flash survived a second page view")
 	}
 
 	// Detail page: routes and channels, with the bake approximation labeled.
-	status, _, body := get(t, c, fx.ts.URL+"/apps/kass")
+	status, _, body := get(t, c, fx.u("/apps/kass"))
 	if status != 200 {
 		t.Fatalf("/apps/kass = %d", status)
 	}
@@ -244,10 +259,10 @@ func TestConsoleE2E(t *testing.T) {
 	}
 
 	// Apps not owned 404 exactly like apps that don't exist.
-	if status, _, _ := get(t, c, fx.ts.URL+"/apps/otherapp"); status != http.StatusNotFound {
+	if status, _, _ := get(t, c, fx.u("/apps/otherapp")); status != http.StatusNotFound {
 		t.Fatalf("/apps/otherapp = %d, want 404", status)
 	}
-	if status, _, _ := get(t, c, fx.ts.URL+"/apps/nosuchapp"); status != http.StatusNotFound {
+	if status, _, _ := get(t, c, fx.u("/apps/nosuchapp")); status != http.StatusNotFound {
 		t.Fatalf("/apps/nosuchapp = %d, want 404", status)
 	}
 
@@ -259,7 +274,7 @@ func TestConsoleE2E(t *testing.T) {
 	if status, loc, _ := postForm(t, c, fx.ts.URL+"/auth/signout", url.Values{"csrf": {raw}}); status != http.StatusSeeOther || loc != "/" {
 		t.Fatalf("signout = %d -> %q, want 303 -> /", status, loc)
 	}
-	if status, _, _ := get(t, c, fx.ts.URL+"/apps"); status != http.StatusFound {
+	if status, _, _ := get(t, c, fx.u("/")); status != http.StatusFound {
 		t.Fatalf("post-signout /apps = %d, want redirect", status)
 	}
 }
@@ -293,10 +308,10 @@ func TestReturningSignInViaConfirmationLink(t *testing.T) {
 	}
 
 	// The link mints a session — once.
-	if status, loc, _ := get(t, c, link); status != http.StatusSeeOther || loc != "/apps" {
+	if status, loc, _ := get(t, c, link); status != http.StatusSeeOther || loc != fx.path("/") {
 		t.Fatalf("confirm = %d -> %q, want 303 -> /apps", status, loc)
 	}
-	_, _, body = get(t, c, fx.ts.URL+"/apps")
+	_, _, body = get(t, c, fx.u("/"))
 	if !strings.Contains(body, "kass") {
 		t.Fatal("confirmed session doesn't see the user's apps")
 	}
@@ -343,11 +358,11 @@ func TestSecondOAuthIsPlainSignIn(t *testing.T) {
 	fx := newConsoleFixture(t)
 	c1 := newBrowser(t)
 	signUp(t, fx, c1, "code-1")
-	get(t, c1, fx.ts.URL+"/apps") // consume the flash
+	get(t, c1, fx.u("/")) // consume the flash
 
 	c2 := newBrowser(t)
 	signUp(t, fx, c2, "code-2") // same address, fresh ceremony: no re-signup
-	if _, _, body := get(t, c2, fx.ts.URL+"/apps"); strings.Contains(body, "Account created") {
+	if _, _, body := get(t, c2, fx.u("/")); strings.Contains(body, "Account created") {
 		t.Fatal("second OAuth for a known address flashed account-created")
 	}
 	fx.fk.mu.Lock()
@@ -359,16 +374,19 @@ func TestSecondOAuthIsPlainSignIn(t *testing.T) {
 
 func TestEmptyStateWelcomesNewUser(t *testing.T) {
 	fx := newConsoleFixture(t)
-	fx.setUser("bob@keymail.dev") // no grants for bob
+	fx.setUser("bob@keymail.dev") // no memberships for bob
 	c := newBrowser(t)
 	signUp(t, fx, c, "code-b")
-	status, _, body := get(t, c, fx.ts.URL+"/apps")
+	// bob has no memberships, so signing in mints him a personal account and
+	// lands him in it — the empty state is that account's, not paul's.
+	_, home, _ := get(t, c, fx.ts.URL+"/")
+	status, _, body := get(t, c, fx.ts.URL+home)
 	if status != 200 {
-		t.Fatalf("/apps = %d", status)
+		t.Fatalf("account home = %d", status)
 	}
 	for _, want := range []string{
 		"Account created", "Welcome to the CARLOS platform",
-		"bob@keymail.dev", "Create app", `action="/apps/new"`,
+		"bob@keymail.dev", "Create app", `action="` + strings.TrimSuffix(home, "/") + `/apps/new"`,
 	} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("empty state missing %q in:\n%s", want, body)
@@ -393,11 +411,11 @@ func TestCreateApp(t *testing.T) {
 	csrf := sessionToken(t, fx, c)
 
 	// Happy path: claim, own, land on the ship-your-first-release panel.
-	status, loc, _ := postForm(t, c, fx.ts.URL+"/apps/new", url.Values{"csrf": {csrf}, "name": {"zephyr"}})
-	if status != http.StatusSeeOther || loc != "/apps/zephyr" {
+	status, loc, _ := postForm(t, c, fx.u("/apps/new"), url.Values{"csrf": {csrf}, "name": {"zephyr"}})
+	if status != http.StatusSeeOther || loc != fx.path("/apps/zephyr") {
 		t.Fatalf("claim = %d -> %q, want 303 -> /apps/zephyr", status, loc)
 	}
-	status, _, body := get(t, c, fx.ts.URL+"/apps/zephyr")
+	status, _, body := get(t, c, fx.u("/apps/zephyr"))
 	if status != 200 {
 		t.Fatalf("/apps/zephyr = %d", status)
 	}
@@ -411,43 +429,41 @@ func TestCreateApp(t *testing.T) {
 			t.Fatalf("/apps/zephyr missing %q in:\n%s", want, body)
 		}
 	}
-	apps, err := fx.st.AppsFor("paul@keymail.dev")
+	apps, err := fx.st.AppsIn(OpsAccountID)
 	if err != nil || !strings.Contains(strings.Join(apps, " "), "zephyr") {
-		t.Fatalf("AppsFor = %v %v, want zephyr owned", apps, err)
+		t.Fatalf("AppsIn = %v %v, want zephyr claimed in the account", apps, err)
 	}
 
-	// A second user cannot claim the same name, a CLI-granted app, or an
-	// app with releases already in the bucket — all the same "taken".
+	// Taken is taken WITHIN THE ACCOUNT: the name just claimed, a name the
+	// pre-accounts grants hold, and a name whose releases already sit in the
+	// bucket — all the same "taken". (Another ACCOUNT claiming the same name
+	// is not a conflict; that's TestSameAppNameInTwoAccounts.)
 	if err := release.Ship(context.Background(), fx.rel, release.OpsAccount, release.Manifest{
 		Schema: 1, App: "orphan", Version: "v1", Kind: "binary",
 		Artifacts: map[string]release.Artifact{"linux-amd64": {File: "orphan"}},
 	}, map[string][]byte{"linux-amd64": []byte("bin")}); err != nil {
 		t.Fatal(err)
 	}
-	fx.setUser("bob@keymail.dev")
-	cb := newBrowser(t)
-	signUp(t, fx, cb, "code-bob")
-	bobCSRF := sessionToken(t, fx, cb)
-	for _, name := range []string{"zephyr", "kass", "orphan"} {
-		if status, loc, _ := postForm(t, cb, fx.ts.URL+"/apps/new", url.Values{"csrf": {bobCSRF}, "name": {name}}); status != http.StatusSeeOther || loc != "/apps" {
-			t.Fatalf("claim %s = %d -> %q, want 303 -> /apps", name, status, loc)
+	if err := fx.st.Grant("cli@keymail.dev", "cligranted"); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"zephyr", "kass", "orphan", "cligranted"} {
+		if status, loc, _ := postForm(t, c, fx.u("/apps/new"), url.Values{"csrf": {csrf}, "name": {name}}); status != http.StatusSeeOther || loc != fx.path("/") {
+			t.Fatalf("claim %s = %d -> %q, want 303 -> the account home", name, status, loc)
 		}
-		if _, _, body := get(t, cb, fx.ts.URL+"/apps"); !strings.Contains(body, "That name is taken.") {
+		if _, _, body := get(t, c, fx.u("/")); !strings.Contains(body, "That name is taken.") {
 			t.Fatalf("claim %s: no taken flash", name)
-		}
-		if apps, _ := fx.st.AppsFor("bob@keymail.dev"); len(apps) != 0 {
-			t.Fatalf("bob owns %v after refused claim of %s", apps, name)
 		}
 	}
 
 	// Invalid names refused; CSRF enforced.
-	if status, _, _ := postForm(t, cb, fx.ts.URL+"/apps/new", url.Values{"csrf": {bobCSRF}, "name": {"Bad Name!"}}); status != http.StatusSeeOther {
+	if status, _, _ := postForm(t, c, fx.u("/apps/new"), url.Values{"csrf": {csrf}, "name": {"Bad Name!"}}); status != http.StatusSeeOther {
 		t.Fatalf("invalid name = %d, want redirect with flash", status)
 	}
-	if _, _, body := get(t, cb, fx.ts.URL+"/apps"); !strings.Contains(body, "Invalid app name") {
+	if _, _, body := get(t, c, fx.u("/")); !strings.Contains(body, "Invalid app name") {
 		t.Fatal("no invalid-name flash")
 	}
-	if status, _, _ := postForm(t, cb, fx.ts.URL+"/apps/new", url.Values{"csrf": {"wrong"}, "name": {"fine-name"}}); status != http.StatusForbidden {
+	if status, _, _ := postForm(t, c, fx.u("/apps/new"), url.Values{"csrf": {"wrong"}, "name": {"fine-name"}}); status != http.StatusForbidden {
 		t.Fatalf("bad csrf claim = %d, want 403", status)
 	}
 }
@@ -458,8 +474,8 @@ func TestPromoteFlow(t *testing.T) {
 	csrf := sessionToken(t, fx, c)
 
 	// The app page offers promote forms per shipped version.
-	_, _, body := get(t, c, fx.ts.URL+"/apps/kass")
-	if !strings.Contains(body, `action="/apps/kass/promote"`) {
+	_, _, body := get(t, c, fx.u("/apps/kass"))
+	if !strings.Contains(body, `action="/a/bab/apps/kass/promote"`) {
 		t.Fatal("no promote form on the app page")
 	}
 	if strings.Contains(body, "Promotions disabled") {
@@ -467,34 +483,34 @@ func TestPromoteFlow(t *testing.T) {
 	}
 
 	// Promote v2 to stable (select field).
-	status, loc, _ := postForm(t, c, fx.ts.URL+"/apps/kass/promote",
+	status, loc, _ := postForm(t, c, fx.u("/apps/kass/promote"),
 		url.Values{"csrf": {csrf}, "version": {"v2"}, "channel": {"stable"}})
-	if status != http.StatusSeeOther || loc != "/apps/kass" {
+	if status != http.StatusSeeOther || loc != fx.path("/apps/kass") {
 		t.Fatalf("promote = %d -> %q", status, loc)
 	}
 	if p := fx.channelVersion(t, "kass", "stable"); p.Version != "v2" || len(p.History) == 0 || p.History[0] != "v1" {
 		t.Fatalf("stable pointer = %+v, want v2 with v1 in history", p)
 	}
-	_, _, body = get(t, c, fx.ts.URL+"/apps/kass")
+	_, _, body = get(t, c, fx.u("/apps/kass"))
 	if !strings.Contains(body, "Promoted v2 to stable.") ||
 		!strings.Contains(body, "bake window") || !strings.Contains(body, "rollback never bakes") {
 		t.Fatalf("promote flash missing bake note:\n%s", body)
 	}
 
 	// A brand-new channel via the free-text field; beta also bakes.
-	postForm(t, c, fx.ts.URL+"/apps/kass/promote",
+	postForm(t, c, fx.u("/apps/kass/promote"),
 		url.Values{"csrf": {csrf}, "version": {"v1"}, "channel": {"stable"}, "new_channel": {"beta"}})
 	if p := fx.channelVersion(t, "kass", "beta"); p.Version != "v1" {
 		t.Fatalf("beta pointer = %+v, want v1", p)
 	}
-	if _, _, body := get(t, c, fx.ts.URL+"/apps/kass"); !strings.Contains(body, "Promoted v1 to beta.") {
+	if _, _, body := get(t, c, fx.u("/apps/kass")); !strings.Contains(body, "Promoted v1 to beta.") {
 		t.Fatal("no beta promote flash")
 	}
 
 	// Unshipped version: refused, pointer unmoved.
-	postForm(t, c, fx.ts.URL+"/apps/kass/promote",
+	postForm(t, c, fx.u("/apps/kass/promote"),
 		url.Values{"csrf": {csrf}, "version": {"v9"}, "channel": {"stable"}})
-	if _, _, body := get(t, c, fx.ts.URL+"/apps/kass"); !strings.Contains(body, "not a shipped release") {
+	if _, _, body := get(t, c, fx.u("/apps/kass")); !strings.Contains(body, "not a shipped release") {
 		t.Fatal("no bad-version flash")
 	}
 	if p := fx.channelVersion(t, "kass", "stable"); p.Version != "v2" {
@@ -502,21 +518,21 @@ func TestPromoteFlow(t *testing.T) {
 	}
 
 	// Invalid channel name refused.
-	postForm(t, c, fx.ts.URL+"/apps/kass/promote",
+	postForm(t, c, fx.u("/apps/kass/promote"),
 		url.Values{"csrf": {csrf}, "version": {"v1"}, "new_channel": {"bad//name"}})
-	if _, _, body := get(t, c, fx.ts.URL+"/apps/kass"); !strings.Contains(body, "Invalid channel name.") {
+	if _, _, body := get(t, c, fx.u("/apps/kass")); !strings.Contains(body, "Invalid channel name.") {
 		t.Fatal("no invalid-channel flash")
 	}
 
 	// CSRF enforced; non-owners see the same 404 as everyone else.
-	if status, _, _ := postForm(t, c, fx.ts.URL+"/apps/kass/promote",
+	if status, _, _ := postForm(t, c, fx.u("/apps/kass/promote"),
 		url.Values{"csrf": {"wrong"}, "version": {"v1"}, "channel": {"stable"}}); status != http.StatusForbidden {
 		t.Fatalf("bad csrf promote = %d, want 403", status)
 	}
 	fx.setUser("bob@keymail.dev")
 	cb := newBrowser(t)
 	signUp(t, fx, cb, "code-bob-p")
-	if status, _, _ := postForm(t, cb, fx.ts.URL+"/apps/kass/promote",
+	if status, _, _ := postForm(t, cb, fx.u("/apps/kass/promote"),
 		url.Values{"csrf": {sessionToken(t, fx, cb)}, "version": {"v2"}, "channel": {"stable"}}); status != http.StatusNotFound {
 		t.Fatalf("non-owner promote = %d, want 404", status)
 	}
@@ -529,32 +545,32 @@ func TestRollbackFlow(t *testing.T) {
 
 	// Fixture stable is v1 with no history: no rollback button for it (nor
 	// for the single-promote canary), and a forced POST politely refuses.
-	_, _, body := get(t, c, fx.ts.URL+"/apps/kass")
+	_, _, body := get(t, c, fx.u("/apps/kass"))
 	if strings.Contains(body, `name="channel" value="stable"`) || strings.Contains(body, `name="channel" value="canary/x"`) {
 		t.Fatal("rollback button rendered for a channel with no history")
 	}
-	postForm(t, c, fx.ts.URL+"/apps/kass/rollback", url.Values{"csrf": {csrf}, "channel": {"canary/x"}})
-	if _, _, body := get(t, c, fx.ts.URL+"/apps/kass"); !strings.Contains(body, "no previous version") {
+	postForm(t, c, fx.u("/apps/kass/rollback"), url.Values{"csrf": {csrf}, "channel": {"canary/x"}})
+	if _, _, body := get(t, c, fx.u("/apps/kass")); !strings.Contains(body, "no previous version") {
 		t.Fatal("no empty-history rollback flash")
 	}
 
 	// Promote v2 over v1, then roll back: pointer returns to v1 and v2
 	// becomes the (re-)rollback target.
-	postForm(t, c, fx.ts.URL+"/apps/kass/promote",
+	postForm(t, c, fx.u("/apps/kass/promote"),
 		url.Values{"csrf": {csrf}, "version": {"v2"}, "channel": {"stable"}})
-	if _, _, body := get(t, c, fx.ts.URL+"/apps/kass"); !strings.Contains(body, `name="channel" value="stable"`) {
+	if _, _, body := get(t, c, fx.u("/apps/kass")); !strings.Contains(body, `name="channel" value="stable"`) {
 		t.Fatal("no rollback button after stable gained history")
 	}
-	status, loc, _ := postForm(t, c, fx.ts.URL+"/apps/kass/rollback",
+	status, loc, _ := postForm(t, c, fx.u("/apps/kass/rollback"),
 		url.Values{"csrf": {csrf}, "channel": {"stable"}})
-	if status != http.StatusSeeOther || loc != "/apps/kass" {
+	if status != http.StatusSeeOther || loc != fx.path("/apps/kass") {
 		t.Fatalf("rollback = %d -> %q", status, loc)
 	}
 	p := fx.channelVersion(t, "kass", "stable")
 	if p.Version != "v1" || len(p.History) == 0 || p.History[0] != "v2" {
 		t.Fatalf("after rollback stable = %+v, want v1 with v2 first in history", p)
 	}
-	if _, _, body := get(t, c, fx.ts.URL+"/apps/kass"); !strings.Contains(body, "Rolled back stable to v1.") {
+	if _, _, body := get(t, c, fx.u("/apps/kass")); !strings.Contains(body, "Rolled back stable to v1.") {
 		t.Fatal("no rollback flash")
 	}
 }
@@ -577,9 +593,9 @@ func TestCanaryFlow(t *testing.T) {
 	csrf := sessionToken(t, fx, c)
 
 	// The app page: create form, and the fixture canary listed hostless.
-	_, _, body := get(t, c, fx.ts.URL+"/apps/kass")
+	_, _, body := get(t, c, fx.u("/apps/kass"))
 	for _, want := range []string{
-		`action="/apps/kass/canary"`, `action="/apps/kass/canary/retire"`,
+		`action="/a/bab/apps/kass/canary"`, `action="/a/bab/apps/kass/canary/retire"`,
 		"canary/x", "no host yet", "Create canary",
 	} {
 		if !strings.Contains(body, want) {
@@ -588,15 +604,15 @@ func TestCanaryFlow(t *testing.T) {
 	}
 
 	// Create a canary: a fresh canary/rc channel pointed at v1, no bake.
-	status, loc, _ := postForm(t, c, fx.ts.URL+"/apps/kass/canary",
+	status, loc, _ := postForm(t, c, fx.u("/apps/kass/canary"),
 		url.Values{"csrf": {csrf}, "name": {"rc"}, "version": {"v1"}})
-	if status != http.StatusSeeOther || loc != "/apps/kass" {
+	if status != http.StatusSeeOther || loc != fx.path("/apps/kass") {
 		t.Fatalf("canary = %d -> %q", status, loc)
 	}
 	if p := fx.channelVersion(t, "kass", "canary/rc"); p.Version != "v1" {
 		t.Fatalf("canary/rc pointer = %+v, want v1", p)
 	}
-	_, _, body = get(t, c, fx.ts.URL+"/apps/kass")
+	_, _, body = get(t, c, fx.u("/apps/kass"))
 	for _, want := range []string{"Created canary rc", "no bake", "carlos add -app kass -channel canary/rc", "canary/rc"} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("post-create page missing %q in:\n%s", want, body)
@@ -604,9 +620,9 @@ func TestCanaryFlow(t *testing.T) {
 	}
 
 	// New means new: the existing canary refuses re-creation.
-	postForm(t, c, fx.ts.URL+"/apps/kass/canary",
+	postForm(t, c, fx.u("/apps/kass/canary"),
 		url.Values{"csrf": {csrf}, "name": {"x"}, "version": {"v1"}})
-	if _, _, body := get(t, c, fx.ts.URL+"/apps/kass"); !strings.Contains(body, "Canary x already exists") {
+	if _, _, body := get(t, c, fx.u("/apps/kass")); !strings.Contains(body, "Canary x already exists") {
 		t.Fatal("no already-exists flash")
 	}
 	if p := fx.channelVersion(t, "kass", "canary/x"); p.Version != "v2" {
@@ -614,17 +630,17 @@ func TestCanaryFlow(t *testing.T) {
 	}
 
 	// Bad names, unshipped versions, CSRF.
-	postForm(t, c, fx.ts.URL+"/apps/kass/canary",
+	postForm(t, c, fx.u("/apps/kass/canary"),
 		url.Values{"csrf": {csrf}, "name": {"Bad Name"}, "version": {"v1"}})
-	if _, _, body := get(t, c, fx.ts.URL+"/apps/kass"); !strings.Contains(body, "Invalid canary name") {
+	if _, _, body := get(t, c, fx.u("/apps/kass")); !strings.Contains(body, "Invalid canary name") {
 		t.Fatal("no invalid-name flash")
 	}
-	postForm(t, c, fx.ts.URL+"/apps/kass/canary",
+	postForm(t, c, fx.u("/apps/kass/canary"),
 		url.Values{"csrf": {csrf}, "name": {"ok-name"}, "version": {"v9"}})
-	if _, _, body := get(t, c, fx.ts.URL+"/apps/kass"); !strings.Contains(body, "not a shipped release") {
+	if _, _, body := get(t, c, fx.u("/apps/kass")); !strings.Contains(body, "not a shipped release") {
 		t.Fatal("no unshipped-version flash")
 	}
-	if status, _, _ := postForm(t, c, fx.ts.URL+"/apps/kass/canary",
+	if status, _, _ := postForm(t, c, fx.u("/apps/kass/canary"),
 		url.Values{"csrf": {"wrong"}, "name": {"rc2"}, "version": {"v1"}}); status != http.StatusForbidden {
 		t.Fatalf("bad csrf canary = %d, want 403", status)
 	}
@@ -633,7 +649,7 @@ func TestCanaryFlow(t *testing.T) {
 	fx.setUser("bob@keymail.dev")
 	cb := newBrowser(t)
 	signUp(t, fx, cb, "code-bob-c")
-	if status, _, _ := postForm(t, cb, fx.ts.URL+"/apps/kass/canary",
+	if status, _, _ := postForm(t, cb, fx.u("/apps/kass/canary"),
 		url.Values{"csrf": {sessionToken(t, fx, cb)}, "name": {"evil"}, "version": {"v1"}}); status != http.StatusNotFound {
 		t.Fatalf("non-owner canary = %d, want 404", status)
 	}
@@ -648,9 +664,9 @@ func TestCanaryURLFromRoute(t *testing.T) {
 	// creating the canary makes it live there, and the console says so.
 	fx.addRoute(t, registry.Route{Host: "rc.kass.carlosapp.dev", Kind: "instance",
 		Status: "ready", App: "kass", Channel: "canary/rc", Canary: true})
-	postForm(t, c, fx.ts.URL+"/apps/kass/canary",
+	postForm(t, c, fx.u("/apps/kass/canary"),
 		url.Values{"csrf": {csrf}, "name": {"rc"}, "version": {"v1"}})
-	_, _, body := get(t, c, fx.ts.URL+"/apps/kass")
+	_, _, body := get(t, c, fx.u("/apps/kass"))
 	if !strings.Contains(body, "live at https://rc.kass.carlosapp.dev") {
 		t.Fatalf("create flash has no canary URL:\n%s", body)
 	}
@@ -668,8 +684,8 @@ func TestRetireCanary(t *testing.T) {
 	// strand the host.
 	fx.addRoute(t, registry.Route{Host: "x.kass.carlosapp.dev", Kind: "instance",
 		Status: "ready", App: "kass", Channel: "canary/x", Canary: true})
-	postForm(t, c, fx.ts.URL+"/apps/kass/canary/retire", url.Values{"csrf": {csrf}, "name": {"x"}})
-	if _, _, body := get(t, c, fx.ts.URL+"/apps/kass"); !strings.Contains(body, "still has a host") {
+	postForm(t, c, fx.u("/apps/kass/canary/retire"), url.Values{"csrf": {csrf}, "name": {"x"}})
+	if _, _, body := get(t, c, fx.u("/apps/kass")); !strings.Contains(body, "still has a host") {
 		t.Fatal("no still-followed flash")
 	}
 	if p := fx.channelVersion(t, "kass", "canary/x"); p.Version != "v2" {
@@ -684,8 +700,8 @@ func TestRetireCanary(t *testing.T) {
 	if err := reg.Delete("x.kass.carlosapp.dev"); err != nil {
 		t.Fatal(err)
 	}
-	status, loc, _ := postForm(t, c, fx.ts.URL+"/apps/kass/canary/retire", url.Values{"csrf": {csrf}, "name": {"x"}})
-	if status != http.StatusSeeOther || loc != "/apps/kass" {
+	status, loc, _ := postForm(t, c, fx.u("/apps/kass/canary/retire"), url.Values{"csrf": {csrf}, "name": {"x"}})
+	if status != http.StatusSeeOther || loc != fx.path("/apps/kass") {
 		t.Fatalf("retire = %d -> %q", status, loc)
 	}
 	if _, _, err := fx.rel.Get(context.Background(), release.ChannelKey(release.OpsAccount, "kass", "canary/x")); !errors.Is(err, os.ErrNotExist) {
@@ -694,7 +710,7 @@ func TestRetireCanary(t *testing.T) {
 	if _, err := release.GetManifest(context.Background(), fx.rel, release.OpsAccount, "kass", "v2"); err != nil {
 		t.Fatalf("retire touched a shipped release: %v", err)
 	}
-	_, _, body := get(t, c, fx.ts.URL+"/apps/kass")
+	_, _, body := get(t, c, fx.u("/apps/kass"))
 	if !strings.Contains(body, "Retired canary x") {
 		t.Fatal("no retired flash")
 	}
@@ -703,11 +719,11 @@ func TestRetireCanary(t *testing.T) {
 	}
 
 	// Retiring what isn't there is a polite no.
-	postForm(t, c, fx.ts.URL+"/apps/kass/canary/retire", url.Values{"csrf": {csrf}, "name": {"ghost"}})
-	if _, _, body := get(t, c, fx.ts.URL+"/apps/kass"); !strings.Contains(body, "No canary named ghost") {
+	postForm(t, c, fx.u("/apps/kass/canary/retire"), url.Values{"csrf": {csrf}, "name": {"ghost"}})
+	if _, _, body := get(t, c, fx.u("/apps/kass")); !strings.Contains(body, "No canary named ghost") {
 		t.Fatal("no no-such-canary flash")
 	}
-	if status, _, _ := postForm(t, c, fx.ts.URL+"/apps/kass/canary/retire",
+	if status, _, _ := postForm(t, c, fx.u("/apps/kass/canary/retire"),
 		url.Values{"csrf": {"wrong"}, "name": {"x"}}); status != http.StatusForbidden {
 		t.Fatalf("bad csrf retire = %d, want 403", status)
 	}
@@ -733,7 +749,7 @@ func TestRetireCanaryFailsClosedOnRegistryError(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	status, _, body := postForm(t, c, fx.ts.URL+"/apps/kass/canary/retire", url.Values{"csrf": {csrf}, "name": {"x"}})
+	status, _, body := postForm(t, c, fx.u("/apps/kass/canary/retire"), url.Values{"csrf": {csrf}, "name": {"x"}})
 	if status != http.StatusInternalServerError {
 		t.Fatalf("retire with an unreadable registry = %d, want 500 (fail closed)", status)
 	}
@@ -750,8 +766,8 @@ func TestRetireWithoutDeletePrimitive(t *testing.T) {
 	})
 	c := signInPaul(t, fx)
 	csrf := sessionToken(t, fx, c)
-	postForm(t, c, fx.ts.URL+"/apps/kass/canary/retire", url.Values{"csrf": {csrf}, "name": {"x"}})
-	if _, _, body := get(t, c, fx.ts.URL+"/apps/kass"); !strings.Contains(body, "retire channels yet") {
+	postForm(t, c, fx.u("/apps/kass/canary/retire"), url.Values{"csrf": {csrf}, "name": {"x"}})
+	if _, _, body := get(t, c, fx.u("/apps/kass")); !strings.Contains(body, "retire channels yet") {
 		t.Fatal("no unsupported-store flash")
 	}
 	if p := fx.channelVersion(t, "kass", "canary/x"); p.Version != "v2" {
@@ -765,7 +781,7 @@ func TestAppPageInstances(t *testing.T) {
 
 	// Before any reporting route exists: no Instances section — the page is
 	// exactly the route-level view.
-	if _, _, body := get(t, c, fx.ts.URL+"/apps/kass"); strings.Contains(body, "<h2>Instances</h2>") {
+	if _, _, body := get(t, c, fx.u("/apps/kass")); strings.Contains(body, "<h2>Instances</h2>") {
 		t.Fatal("Instances section rendered with nothing reporting")
 	}
 
@@ -773,7 +789,7 @@ func TestAppPageInstances(t *testing.T) {
 	app := newInstanceApp(t, kassReport)
 	fx.addRoute(t, registry.Route{Host: app.host(t), Kind: "instance",
 		Status: "ready", App: "kass"})
-	_, _, body := get(t, c, fx.ts.URL+"/apps/kass")
+	_, _, body := get(t, c, fx.u("/apps/kass"))
 	for _, want := range []string{
 		"<h2>Instances</h2>", "reports 3 internal instances",
 		"riders-2026", "spring-camp", "trial-run",
@@ -791,20 +807,20 @@ func TestRecentActivity(t *testing.T) {
 	csrf := sessionToken(t, fx, c)
 
 	// Fresh app page: no activity yet.
-	if _, _, body := get(t, c, fx.ts.URL+"/apps/kass"); strings.Contains(body, "Recent activity") {
+	if _, _, body := get(t, c, fx.u("/apps/kass")); strings.Contains(body, "Recent activity") {
 		t.Fatal("activity section rendered before any action")
 	}
 
-	postForm(t, c, fx.ts.URL+"/apps/kass/promote",
+	postForm(t, c, fx.u("/apps/kass/promote"),
 		url.Values{"csrf": {csrf}, "version": {"v2"}, "channel": {"stable"}})
-	postForm(t, c, fx.ts.URL+"/apps/kass/rollback",
+	postForm(t, c, fx.u("/apps/kass/rollback"),
 		url.Values{"csrf": {csrf}, "channel": {"stable"}})
-	postForm(t, c, fx.ts.URL+"/apps/kass/canary",
+	postForm(t, c, fx.u("/apps/kass/canary"),
 		url.Values{"csrf": {csrf}, "name": {"rc"}, "version": {"v1"}})
-	postForm(t, c, fx.ts.URL+"/apps/kass/canary/retire",
+	postForm(t, c, fx.u("/apps/kass/canary/retire"),
 		url.Values{"csrf": {csrf}, "name": {"rc"}})
 
-	_, _, body := get(t, c, fx.ts.URL+"/apps/kass")
+	_, _, body := get(t, c, fx.u("/apps/kass"))
 	for _, want := range []string{
 		"Recent activity", "paul@keymail.dev",
 		"promoted v2 to stable", "rolled back stable to v1",
@@ -826,7 +842,7 @@ func TestPromotionsDisabledWithoutKey(t *testing.T) {
 	c := signInPaul(t, fx)
 	csrf := sessionToken(t, fx, c)
 
-	_, _, body := get(t, c, fx.ts.URL+"/apps/kass")
+	_, _, body := get(t, c, fx.u("/apps/kass"))
 	if !strings.Contains(body, "Promotions disabled: no signing key on this host.") {
 		t.Fatal("keyless console is missing the disabled note")
 	}
@@ -834,23 +850,23 @@ func TestPromotionsDisabledWithoutKey(t *testing.T) {
 	if !strings.Contains(body, "Domains") || !strings.Contains(body, "kass.carlosapp.dev") {
 		t.Fatal("keyless console is missing the Domains section")
 	}
-	if strings.Contains(body, `action="/apps/kass/promote"`) || strings.Contains(body, `action="/apps/kass/rollback"`) ||
-		strings.Contains(body, `action="/apps/kass/canary"`) || strings.Contains(body, `action="/apps/kass/canary/retire"`) {
+	if strings.Contains(body, `action="/a/bab/apps/kass/promote"`) || strings.Contains(body, `action="/a/bab/apps/kass/rollback"`) ||
+		strings.Contains(body, `action="/a/bab/apps/kass/canary"`) || strings.Contains(body, `action="/a/bab/apps/kass/canary/retire"`) {
 		t.Fatal("keyless console rendered mutation forms")
 	}
-	if status, _, _ := postForm(t, c, fx.ts.URL+"/apps/kass/promote",
+	if status, _, _ := postForm(t, c, fx.u("/apps/kass/promote"),
 		url.Values{"csrf": {csrf}, "version": {"v2"}, "channel": {"stable"}}); status != http.StatusServiceUnavailable {
 		t.Fatalf("keyless promote = %d, want 503", status)
 	}
-	if status, _, _ := postForm(t, c, fx.ts.URL+"/apps/kass/rollback",
+	if status, _, _ := postForm(t, c, fx.u("/apps/kass/rollback"),
 		url.Values{"csrf": {csrf}, "channel": {"stable"}}); status != http.StatusServiceUnavailable {
 		t.Fatalf("keyless rollback = %d, want 503", status)
 	}
-	if status, _, _ := postForm(t, c, fx.ts.URL+"/apps/kass/canary",
+	if status, _, _ := postForm(t, c, fx.u("/apps/kass/canary"),
 		url.Values{"csrf": {csrf}, "name": {"rc"}, "version": {"v1"}}); status != http.StatusServiceUnavailable {
 		t.Fatalf("keyless canary create = %d, want 503", status)
 	}
-	if status, _, _ := postForm(t, c, fx.ts.URL+"/apps/kass/canary/retire",
+	if status, _, _ := postForm(t, c, fx.u("/apps/kass/canary/retire"),
 		url.Values{"csrf": {csrf}, "name": {"x"}}); status != http.StatusServiceUnavailable {
 		t.Fatalf("keyless canary retire = %d, want 503", status)
 	}
@@ -864,65 +880,70 @@ func TestPromotionsDisabledWithoutKey(t *testing.T) {
 
 // ---- domains ----------------------------------------------------------------
 
-// TestClaimWritesAccountManifest: claiming an app writes the account
-// manifest into the deployment bucket — the console originates account
-// truth, and it travels through the bucket (never a console→registry write).
-func TestClaimWritesAccountManifest(t *testing.T) {
+// TestClaimNeedsNoLinkageManifest: the app→account linkage IS the bucket key
+// path now, so claiming an app writes NO apps/<app>/account.json (that
+// manifest is retired) — and the account's own manifest is what the agent
+// materializes from.
+func TestClaimNeedsNoLinkageManifest(t *testing.T) {
 	fx := newConsoleFixture(t)
 	c := signInPaul(t, fx)
 	csrf := sessionToken(t, fx, c)
 
-	if status, loc, _ := postForm(t, c, fx.ts.URL+"/apps/new", url.Values{"csrf": {csrf}, "name": {"zephyr"}}); status != http.StatusSeeOther || loc != "/apps/zephyr" {
+	if status, loc, _ := postForm(t, c, fx.u("/apps/new"), url.Values{"csrf": {csrf}, "name": {"zephyr"}}); status != http.StatusSeeOther || loc != fx.path("/apps/zephyr") {
 		t.Fatalf("claim = %d -> %q", status, loc)
 	}
-	body, _, err := fx.rel.Get(context.Background(), "apps/zephyr/account.json")
-	if err != nil {
-		t.Fatalf("claim wrote no account manifest: %v", err)
+	if _, _, err := fx.rel.Get(context.Background(), "apps/zephyr/account.json"); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("claim wrote a retired linkage manifest: %v", err)
 	}
-	var m struct{ Account, Owner string }
-	if err := json.Unmarshal(body, &m); err != nil {
-		t.Fatalf("manifest not JSON: %v (%q)", err, body)
-	}
-	if m.Account != "paul@keymail.dev" || m.Owner != "paul@keymail.dev" {
-		t.Errorf("manifest = %+v, want the claiming address as account and owner", m)
+	if _, _, err := fx.rel.Get(context.Background(), AccountManifestKey(fx.sqid)); err != nil {
+		t.Errorf("no account manifest in the bucket: %v", err)
 	}
 }
 
-// TestAppPageBackfillsAccountManifest: an already-claimed app with no
-// manifest (claimed before this feature shipped, or CLI-granted) gets one
-// written on the owner's first page view — and an existing manifest is
-// never overwritten by a view.
+// TestAppPageBackfillsAccountManifest: an account whose manifest never
+// reached the bucket (minted while it was unreachable, or the built-in ops
+// account, which predates the feature) gets one written on a page view — and
+// an existing manifest is never overwritten, because rewriting a different id
+// there would re-home every platform domain the account owns.
 func TestAppPageBackfillsAccountManifest(t *testing.T) {
 	fx := newConsoleFixture(t)
 	c := signInPaul(t, fx)
+	key := AccountManifestKey(fx.sqid)
 
-	if _, _, err := fx.rel.Get(context.Background(), "apps/kass/account.json"); !errors.Is(err, os.ErrNotExist) {
+	if _, _, err := fx.rel.Get(context.Background(), key); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("fixture already has a manifest: %v", err)
 	}
-	if status, _, _ := get(t, c, fx.ts.URL+"/apps/kass"); status != 200 {
-		t.Fatalf("/apps/kass = %d", status)
+	if status, _, _ := get(t, c, fx.u("/apps/kass")); status != 200 {
+		t.Fatalf("app page = %d", status)
 	}
-	body, _, err := fx.rel.Get(context.Background(), "apps/kass/account.json")
+	body, _, err := fx.rel.Get(context.Background(), key)
 	if err != nil {
 		t.Fatalf("view did not backfill the manifest: %v", err)
 	}
-	if !strings.Contains(string(body), "paul@keymail.dev") {
-		t.Errorf("backfilled manifest = %q", body)
+	var m struct {
+		ID   int64  `json:"id"`
+		Sqid string `json:"sqid"`
+	}
+	if err := json.Unmarshal(body, &m); err != nil {
+		t.Fatalf("manifest not JSON: %v (%q)", err, body)
+	}
+	if m.ID != OpsAccountID || m.Sqid != fx.sqid {
+		t.Errorf("backfilled manifest = %+v, want the ops account", m)
 	}
 
-	// A pre-existing manifest is account truth someone already wrote —
-	// a page view must not clobber it.
-	custom := []byte(`{"account":"someteam","owner":"paul@keymail.dev"}`)
-	if _, err := fx.rel.Put(context.Background(), "apps/zephyr/account.json", custom, ""); err != nil {
+	// A pre-existing manifest is identity every box has already materialized.
+	custom := []byte(`{"id":1,"sqid":"bab","name":"renamed by hand"}`)
+	if _, err := fx.rel.Put(context.Background(), key, custom, m.Sqid); err == nil {
+		t.Fatal("expected a CAS-guarded overwrite to need the current etag")
+	}
+	_, etag, _ := fx.rel.Get(context.Background(), key)
+	if _, err := fx.rel.Put(context.Background(), key, custom, etag); err != nil {
 		t.Fatal(err)
 	}
-	if err := fx.st.Grant("paul@keymail.dev", "zephyr"); err != nil {
-		t.Fatal(err)
+	if status, _, _ := get(t, c, fx.u("/apps/kass")); status != 200 {
+		t.Fatalf("app page = %d", status)
 	}
-	if status, _, _ := get(t, c, fx.ts.URL+"/apps/zephyr"); status != 200 {
-		t.Fatalf("/apps/zephyr = %d", status)
-	}
-	body, _, err = fx.rel.Get(context.Background(), "apps/zephyr/account.json")
+	body, _, err = fx.rel.Get(context.Background(), key)
 	if err != nil || string(body) != string(custom) {
 		t.Errorf("view clobbered an existing manifest: %q %v", body, err)
 	}
@@ -992,7 +1013,7 @@ func TestAppPageRendersDomains(t *testing.T) {
 	fx.addRoute(t, registry.Route{Host: "kass.bab.carlosapp.dev", Kind: "instance",
 		Status: "ready", App: "kass", Platform: true, DNSStatus: "pointing", Account: "paul@keymail.dev"})
 	c := signInPaul(t, fx)
-	_, _, body := get(t, c, fx.ts.URL+"/apps/kass")
+	_, _, body := get(t, c, fx.u("/apps/kass"))
 	for _, want := range []string{
 		"Domains", "kass.bab.carlosapp.dev", "platform", "pointing",
 		"kass.carlosapp.dev", "custom", "—",

@@ -284,6 +284,37 @@ func (s *Store) Owners() (map[string][]string, error) {
 
 // ---- accounts, memberships, invites -----------------------------------------
 
+// BackfillOpsMemberships maps the pre-accounts world onto the new one, once:
+// the built-in ops account exists, every address that held ANY app grant is
+// an owner of it, and every granted app name is claimed in it. That is the
+// spec's "every existing grant maps to a membership in the account that owns
+// the app" — before accounts, every app was in ops by definition.
+//
+// Idempotent (INSERT OR IGNORE throughout), so it runs on every console
+// start; a deployment that has already moved on gains nothing and loses
+// nothing. It deliberately does NOT delete the owners table: the grants stay
+// readable while the migration is being verified.
+func (s *Store) BackfillOpsMemberships(now time.Time) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`INSERT OR IGNORE INTO accounts (id, sqid, name, created_at)
+VALUES (?, ?, 'ops', ?)`, OpsAccountID, opsSqid, now.Unix()); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`INSERT OR IGNORE INTO memberships (account_id, address, role, added_at)
+SELECT DISTINCT ?, address, ?, ? FROM owners`, OpsAccountID, RoleOwner, now.Unix()); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`INSERT OR IGNORE INTO apps (app, account_id, created_by, created_at)
+SELECT app, ?, MIN(address), ? FROM owners GROUP BY app`, OpsAccountID, now.Unix()); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 // Roles. Two, not a matrix: enough authority to make invites safe, without
 // inventing a permissions model before there is a second user to test it
 // against.
@@ -294,6 +325,11 @@ const (
 
 // InviteTTL bounds a pending invite.
 const InviteTTL = 7 * 24 * time.Hour
+
+// opsSqid is the ops account's frozen public identity. Spelled out rather
+// than imported from release so the store layer stays dependency-free; the
+// two are pinned equal by TestMintedSqidIsTheFrozenEncoding.
+const opsSqid = "bab"
 
 // Account is one tenancy root as the console sees it. Role is filled only by
 // AccountsFor (it is the viewer's role, not a property of the account).

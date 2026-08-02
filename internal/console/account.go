@@ -14,6 +14,7 @@ import (
 	"os"
 	"time"
 
+	"github.com/carlosframework/platform/internal/domains"
 	"github.com/carlosframework/platform/internal/release"
 )
 
@@ -44,6 +45,12 @@ func NewAccountID() int64 {
 		}
 	}
 }
+
+// accountSqid is the account's public identity: the FROZEN encoder over its
+// id (internal/domains). Wrapped here so every mint in the console goes
+// through one place — the encoding is what every platform domain and every
+// bucket key embeds, and it can never be recomputed differently.
+func accountSqid(id int64) string { return domains.Sqid(id) }
 
 // AccountManifestKey is where an account's identity lives in the bucket. The
 // sqid is in the PATH as well as the body so the agent can list accounts
