@@ -27,7 +27,20 @@ type AppView struct {
 	Domains  []DomainView
 	Channels []ChannelView
 	Canaries []CanaryView
+	// RouteAccount is the account the app's ROUTES say it belongs to, when
+	// that disagrees with the account whose page this is; "" when they agree
+	// or there are no routes. It is the half-migrated state — see
+	// AccountMismatch.
+	RouteAccount string
 }
+
+// AccountMismatch reports the half-migrated state that would otherwise be
+// silent: `carlos accounts migrate` re-stamped this app's routes onto another
+// account, and `console migrate-app` was never run, so the console promotes
+// into one account's bucket keys while every host reads another's. A promote
+// then flashes "Promoted" and deploys nothing, forever, with no error
+// anywhere. The page has to say so.
+func (v AppView) AccountMismatch() bool { return v.RouteAccount != "" }
 
 // DomainView is one row of the app page's Domains table — the product
 // surface for what routes always were. Unknowns stay empty strings here and
@@ -156,10 +169,21 @@ func Assemble(regPath string, s release.Store, pub ed25519.PublicKey, acct strin
 	}
 	byApp := map[string][]RouteView{}
 	domainsByApp := map[string][]DomainView{}
+	// What the ROUTES say each app's account is. A disagreement with the
+	// account being viewed is the half-migrated state (see AccountMismatch);
+	// platform-minted routes are excluded because they are aliases that
+	// reconciliation re-stamps on its own schedule, so a lagging one is noise
+	// rather than a stuck deploy.
+	routeAccount := map[string]string{}
 	for _, rt := range routes {
 		ch := rt.Channel
 		if ch == "" {
 			ch = "stable" // registry contract: empty channel means stable
+		}
+		if rt.App != "" && !rt.Platform {
+			if a := release.RouteAccount(rt); routeAccount[rt.App] == "" {
+				routeAccount[rt.App] = a
+			}
 		}
 		byApp[rt.App] = append(byApp[rt.App], RouteView{
 			Host: rt.Host, Kind: rt.Kind, Status: rt.Status,
@@ -178,12 +202,17 @@ func Assemble(regPath string, s release.Store, pub ed25519.PublicKey, acct strin
 		}
 		seen[app] = true
 		channels := assembleChannels(ctx, s, pub, acct, app, now)
+		mismatch := ""
+		if ra := routeAccount[app]; ra != "" && ra != acct {
+			mismatch = ra
+		}
 		out = append(out, AppView{
-			App:      app,
-			Routes:   byApp[app], // List orders by host already
-			Domains:  domainsByApp[app],
-			Channels: channels,
-			Canaries: assembleCanaries(channels, byApp[app]),
+			App:          app,
+			Routes:       byApp[app], // List orders by host already
+			Domains:      domainsByApp[app],
+			Channels:     channels,
+			Canaries:     assembleCanaries(channels, byApp[app]),
+			RouteAccount: mismatch,
 		})
 	}
 	return out, nil

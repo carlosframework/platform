@@ -2,6 +2,7 @@ package release
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"testing"
@@ -20,29 +21,29 @@ func TestBakeHoldBlocksNewStableUntilHeld(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "first-seen.json")
 	st := LoadFirstSeen(path)
 	t0 := time.Now()
-	if !st.Observe("myapp", "stable", "v1", t0) {
+	if !st.Observe("bab", "myapp", "stable", "v1", t0) {
 		t.Fatalf("first Observe reported no change")
 	}
-	if hold := Hold(st, "myapp", "stable", "v1", DefaultHolds, false, t0); hold == "" {
+	if hold := Hold(st, "bab", "myapp", "stable", "v1", DefaultHolds, false, t0); hold == "" {
 		t.Fatalf("brand-new stable head not held")
 	}
-	if hold := Hold(st, "myapp", "stable", "v1", DefaultHolds, false, t0.Add(insideStableHold)); hold == "" {
+	if hold := Hold(st, "bab", "myapp", "stable", "v1", DefaultHolds, false, t0.Add(insideStableHold)); hold == "" {
 		t.Fatalf("stable head released before its 72h window")
 	}
-	if hold := Hold(st, "myapp", "stable", "v1", DefaultHolds, false, t0.Add(pastStableHold)); hold != "" {
+	if hold := Hold(st, "bab", "myapp", "stable", "v1", DefaultHolds, false, t0.Add(pastStableHold)); hold != "" {
 		t.Fatalf("stable head still held past its window: %s", hold)
 	}
 	// A version with NO first-seen record fails closed.
-	if hold := Hold(st, "myapp", "stable", "vGhost", DefaultHolds, false, t0.Add(pastStableHold)); hold == "" {
+	if hold := Hold(st, "bab", "myapp", "stable", "vGhost", DefaultHolds, false, t0.Add(pastStableHold)); hold == "" {
 		t.Fatalf("unseen version not held (must fail closed)")
 	}
 	// The local root-only override releases immediately.
-	if hold := Hold(st, "myapp", "stable", "v1", DefaultHolds, true, t0); hold != "" {
+	if hold := Hold(st, "bab", "myapp", "stable", "v1", DefaultHolds, true, t0); hold != "" {
 		t.Fatalf("ignore=true still held: %s", hold)
 	}
 	// canary/* has no window: eligible the moment it is first seen.
-	st.Observe("myapp", "canary/x", "v1", t0)
-	if hold := Hold(st, "myapp", "canary/x", "v1", DefaultHolds, false, t0); hold != "" {
+	st.Observe("bab", "myapp", "canary/x", "v1", t0)
+	if hold := Hold(st, "bab", "myapp", "canary/x", "v1", DefaultHolds, false, t0); hold != "" {
 		t.Fatalf("canary held: %s", hold)
 	}
 }
@@ -70,7 +71,7 @@ func TestRollbackNeverBakes(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Channel: %v", err)
 	}
-	st.Observe("myapp", "stable", ptr.Version, t0)
+	st.Observe("bab", "myapp", "stable", ptr.Version, t0)
 
 	// Time passes; v1's window elapses; v2 is promoted and first seen NOW.
 	t1 := t0.Add(pastStableHold)
@@ -78,8 +79,8 @@ func TestRollbackNeverBakes(t *testing.T) {
 		t.Fatalf("Promote v2: %v", err)
 	}
 	ptr, _ = Channel(ctx, s, pub, "bab", "myapp", "stable")
-	st.Observe("myapp", "stable", ptr.Version, t1)
-	if hold := Hold(st, "myapp", "stable", ptr.Version, DefaultHolds, false, t1); hold == "" {
+	st.Observe("bab", "myapp", "stable", ptr.Version, t1)
+	if hold := Hold(st, "bab", "myapp", "stable", ptr.Version, DefaultHolds, false, t1); hold == "" {
 		t.Fatalf("fresh v2 not held")
 	}
 
@@ -96,12 +97,12 @@ func TestRollbackNeverBakes(t *testing.T) {
 	if ptr.Version != "v1" {
 		t.Fatalf("rollback pointer = %s, want v1", ptr.Version)
 	}
-	st.Observe("myapp", "stable", ptr.Version, t1) // re-seen at head: no reset
-	if hold := Hold(st, "myapp", "stable", ptr.Version, DefaultHolds, false, t1); hold != "" {
+	st.Observe("bab", "myapp", "stable", ptr.Version, t1) // re-seen at head: no reset
+	if hold := Hold(st, "bab", "myapp", "stable", ptr.Version, DefaultHolds, false, t1); hold != "" {
 		t.Fatalf("rolled-back v1 held: %s (evacuation must never bake)", hold)
 	}
 	// And v2 stays held — the rollback didn't launder it.
-	if hold := Hold(st, "myapp", "stable", "v2", DefaultHolds, false, t1); hold == "" {
+	if hold := Hold(st, "bab", "myapp", "stable", "v2", DefaultHolds, false, t1); hold == "" {
 		t.Fatalf("bad v2 no longer held after rollback")
 	}
 }
@@ -114,12 +115,12 @@ func TestLoadFirstSeenCorruptFailsClosed(t *testing.T) {
 	st := LoadFirstSeen(path)
 	// A corrupt file is an empty clock: everything bakes from now — a wiped
 	// clock delays updates, it never lets one through early.
-	if hold := Hold(st, "myapp", "stable", "v1", DefaultHolds, false, time.Now()); hold == "" {
+	if hold := Hold(st, "bab", "myapp", "stable", "v1", DefaultHolds, false, time.Now()); hold == "" {
 		t.Fatalf("corrupt clock did not fail closed")
 	}
 	// Missing file: same.
 	st2 := LoadFirstSeen(filepath.Join(t.TempDir(), "absent.json"))
-	if hold := Hold(st2, "myapp", "stable", "v1", DefaultHolds, false, time.Now()); hold == "" {
+	if hold := Hold(st2, "bab", "myapp", "stable", "v1", DefaultHolds, false, time.Now()); hold == "" {
 		t.Fatalf("missing clock did not fail closed")
 	}
 }
@@ -128,7 +129,7 @@ func TestFirstSeenSaveLoadRoundTrip(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "first-seen.json")
 	st := LoadFirstSeen(path)
 	t0 := time.Now()
-	st.Observe("myapp", "stable", "v1", t0)
+	st.Observe("bab", "myapp", "stable", "v1", t0)
 	if st.Jitter < 0 || st.Jitter >= 0.25 {
 		t.Fatalf("minted jitter %v outside [0, 0.25)", st.Jitter)
 	}
@@ -139,7 +140,7 @@ func TestFirstSeenSaveLoadRoundTrip(t *testing.T) {
 	if st2.Jitter != st.Jitter {
 		t.Fatalf("jitter not persisted: %v != %v", st2.Jitter, st.Jitter)
 	}
-	at, ok := st2.EligibleAt("myapp", "stable", "v1", DefaultHolds)
+	at, ok := st2.EligibleAt("bab", "myapp", "stable", "v1", DefaultHolds)
 	if !ok {
 		t.Fatalf("first-seen record lost on reload")
 	}
@@ -167,5 +168,54 @@ func TestHoldForWildcardAndUnknown(t *testing.T) {
 	custom := map[string]time.Duration{"stable": time.Hour}
 	if d := HoldFor(custom, "stable"); d != time.Hour {
 		t.Fatalf("override stable = %v, want 1h", d)
+	}
+}
+
+// The bake clock is per (account, app, channel, version). Keyed on the app
+// name alone, one account's 72h stable observation would satisfy ANOTHER
+// account's identically-named app on the same box — its supply-chain window
+// silently skipped, which is the one thing this clock exists to prevent.
+func TestBakeClockIsPerAccount(t *testing.T) {
+	st := LoadFirstSeen(filepath.Join(t.TempDir(), "clock.json"))
+	long := time.Now().Add(-100 * time.Hour)
+
+	// Account bab saw v1 at stable 100h ago; account kqmv has never seen it.
+	st.Observe("bab", "blog", "stable", "v1", long)
+	if hold := Hold(st, "bab", "blog", "stable", "v1", DefaultHolds, false, time.Now()); hold != "" {
+		t.Fatalf("the account that saw it 100h ago is held: %s", hold)
+	}
+	if hold := Hold(st, "kqmv", "blog", "stable", "v1", DefaultHolds, false, time.Now()); hold == "" {
+		t.Fatal("another account's identically-named app skipped its bake window " +
+			"on the strength of the first account's clock")
+	}
+}
+
+// A clock written before accounts existed has bare "<app>/<channel>" keys.
+// Reading those as the ops account keeps every existing box's observations —
+// otherwise the whole fleet's windows restart on upgrade, and nothing
+// installs for 72h.
+func TestBakeClockReadsPreAccountRecordsAsOps(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "clock.json")
+	long := time.Now().Add(-100 * time.Hour).UTC().Truncate(time.Second)
+	legacy := map[string]any{
+		"jitter": 0.1,
+		"channels": map[string]any{
+			"blog/stable": map[string]any{"v1": long},
+		},
+	}
+	raw, err := json.MarshalIndent(legacy, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, raw, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	st := LoadFirstSeen(path)
+	if hold := Hold(st, OpsAccount, "blog", "stable", "v1", DefaultHolds, false, time.Now()); hold != "" {
+		t.Fatalf("a pre-accounts observation was lost on upgrade: %s", hold)
+	}
+	// A non-ops account gets no free ride from it.
+	if hold := Hold(st, "kqmv", "blog", "stable", "v1", DefaultHolds, false, time.Now()); hold == "" {
+		t.Fatal("a pre-accounts record satisfied a different account's window")
 	}
 }

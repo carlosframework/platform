@@ -220,6 +220,87 @@ func TestLastAccountRoundTrips(t *testing.T) {
 	}
 }
 
+// A per-app grant was never deployment-wide authority. ops contains console,
+// platform-site and status, so backfilling every grant holder as an OWNER of
+// it would hand whoever once shipped one app the right to invite people into
+// the account that runs the platform itself. App-grant holders land as
+// members; the operator flag — which IS deployment-wide authority — is what
+// makes an owner.
+func TestBackfillGrantsAreMembersOperatorsAreOwners(t *testing.T) {
+	st := openTestStore(t)
+	if err := st.Grant("dev@keymail.dev", "kass"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Grant("ops@keymail.dev", "console"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetOperator("ops@keymail.dev", true); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.BackfillOpsMemberships(time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if role, _ := st.Role(OpsAccountID, "dev@keymail.dev"); role != RoleMember {
+		t.Errorf("app-grant holder role = %q, want member", role)
+	}
+	if role, _ := st.Role(OpsAccountID, "ops@keymail.dev"); role != RoleOwner {
+		t.Errorf("operator role = %q, want owner", role)
+	}
+	// Both still have their apps — the demotion is of authority, not access.
+	apps, _ := st.AppsIn(OpsAccountID)
+	if len(apps) != 2 {
+		t.Errorf("AppsIn(ops) = %v, want both apps claimed", apps)
+	}
+	// Idempotent, and it must not DEMOTE an owner on a later run.
+	if err := st.BackfillOpsMemberships(time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if role, _ := st.Role(OpsAccountID, "ops@keymail.dev"); role != RoleOwner {
+		t.Errorf("second backfill demoted the operator to %q", role)
+	}
+}
+
+// ops must never end up with nobody who can administer it. With grants but no
+// operator, the earliest grant holder is promoted — loudly, because it is a
+// fallback, not the rule.
+func TestBackfillPromotesAnOwnerWhenThereWouldBeNone(t *testing.T) {
+	st := openTestStore(t)
+	base := time.Unix(1700000000, 0)
+	if err := st.GrantAt("second@keymail.dev", "b", base.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.GrantAt("first@keymail.dev", "a", base); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.BackfillOpsMemberships(time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if role, _ := st.Role(OpsAccountID, "first@keymail.dev"); role != RoleOwner {
+		t.Errorf("earliest grant holder role = %q, want owner (nobody else could administer ops)", role)
+	}
+	if role, _ := st.Role(OpsAccountID, "second@keymail.dev"); role != RoleMember {
+		t.Errorf("later grant holder role = %q, want member", role)
+	}
+}
+
+// A deployment with no grants at all and no operator gets an ops account with
+// no members — which is correct: there is nobody to make an owner, and
+// inventing one would be worse than an empty account the first operator
+// claims.
+func TestBackfillLeavesOpsEmptyWhenThereIsNobody(t *testing.T) {
+	st := openTestStore(t)
+	if err := st.BackfillOpsMemberships(time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	members, err := st.Members(OpsAccountID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(members) != 0 {
+		t.Errorf("Members(ops) = %+v, want none", members)
+	}
+}
+
 // The console half of `carlos accounts migrate`: the app→account row moves,
 // and re-running is a no-op rather than an error — an operator who is not
 // sure whether the move landed must be able to just run it again.

@@ -12,6 +12,7 @@ package main
 
 import (
 	"context"
+	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/binary"
 	"flag"
@@ -198,52 +199,44 @@ func runAccountsMigrate(args []string) {
 		log.Fatalf("accounts migrate: no account %s is materialized here — run `carlos accounts create` (or reconcile) first", *to)
 	}
 
-	src := release.LegacyAppPrefix(*app)
-	if *from != "" {
-		if !release.ValidAccount(*from) {
-			log.Fatalf("accounts migrate: %q is not an account sqid", *from)
-		}
-		src = release.AppPrefix(*from, *app)
-	}
 	dst := release.AppPrefix(*to, *app)
-	if src == dst {
-		log.Fatalf("accounts migrate: %s is already under %s", *app, *to)
-	}
-
 	ctx := context.Background()
 	store := openStore()
-	keys, err := store.List(ctx, src)
-	if err != nil {
-		log.Fatalf("accounts migrate: list %s: %v", src, err)
+
+	// Where the app's objects are RIGHT NOW. This is the whole hazard of the
+	// verb, so it is resolved the way the runtime resolves them and not by
+	// assuming a prefix.
+	plan, srcAcct := migrationPlan(ctx, store, *app, *from, *to, dst)
+	if len(plan) == 0 {
+		fmt.Printf("nothing under %s — nothing to copy\n", release.AppPrefix(srcAcct, *app))
 	}
-	if len(keys) == 0 {
-		fmt.Printf("nothing under %s — nothing to copy\n", src)
-	}
-	for _, key := range keys {
-		target := dst + strings.TrimPrefix(key, src)
+	for _, c := range plan {
 		if *dryRun {
-			fmt.Printf("would copy %s -> %s\n", key, target)
+			fmt.Printf("would copy %s -> %s\n", c.from, c.to)
 			continue
 		}
-		body, _, err := store.Get(ctx, key)
+		body, _, err := store.Get(ctx, c.from)
 		if err != nil {
-			log.Fatalf("accounts migrate: read %s: %v", key, err)
+			log.Fatalf("accounts migrate: read %s: %v", c.from, err)
 		}
 		// Create-only, then verify: re-running the migration over identical
 		// bytes is a no-op, and DIFFERENT bytes at a destination that already
 		// exists is refused loudly rather than overwritten.
-		if _, err := store.Put(ctx, target, body, ""); err != nil {
-			cur, _, gerr := store.Get(ctx, target)
+		if _, err := store.Put(ctx, c.to, body, ""); err != nil {
+			cur, _, gerr := store.Get(ctx, c.to)
 			if gerr != nil {
-				log.Fatalf("accounts migrate: write %s: %v", target, err)
+				log.Fatalf("accounts migrate: write %s: %v", c.to, err)
 			}
 			if string(cur) != string(body) {
-				log.Fatalf("accounts migrate: %s already exists with different content — refusing to overwrite", target)
+				log.Fatalf("accounts migrate: %s already exists with different content — refusing to overwrite", c.to)
 			}
-			fmt.Printf("already copied %s -> %s\n", key, target)
+			fmt.Printf("already copied %s -> %s\n", c.from, c.to)
 			continue
 		}
-		fmt.Printf("copied %s -> %s\n", key, target)
+		fmt.Printf("copied %s -> %s\n", c.from, c.to)
+	}
+	if !*dryRun {
+		verifyMigratedPointers(ctx, store, *app, srcAcct, *to)
 	}
 
 	// The routes' account column: what adopt and the edge build keys from.
@@ -276,10 +269,146 @@ func runAccountsMigrate(args []string) {
 		fmt.Printf("\nafterwards, on the console's box: %s\n", followUp)
 		return
 	}
-	fmt.Printf("\n%s now lives under %s. The legacy objects at %s are UNTOUCHED —\n", *app, dst, src)
+	fmt.Printf("\n%s now lives under %s. Everything it was copied from is UNTOUCHED —\n", *app, dst)
 	fmt.Println("verify first (every channel pointer resolves qualified, one adopt pass is a")
-	fmt.Println("no-op), and only then delete them by hand.")
+	fmt.Println("no-op), and only then delete the old objects by hand.")
 	fmt.Printf("\nThe console keeps its own app→account row: run this on the console's box to\ncomplete the move:\n\n    %s\n", followUp)
+}
+
+// copy is one object the migration moves.
+type copyOp struct{ from, to string }
+
+// migrationPlan works out which objects to copy, and from where. This is the
+// most dangerous decision the verb makes.
+//
+// Once this binary is adopted, every ship and promote writes to the
+// account-qualified keys and every read resolves qualified-first — so an app
+// that has not been migrated yet ends up with objects at BOTH prefixes, and
+// its LEGACY pointer goes stale the first time anyone deploys. Copying the
+// legacy prefix at that point would move a stale pointer into the new
+// account, lose every post-adopt release, and let the next agent tick
+// silently downgrade the app to a pre-adopt build.
+//
+// So the default source is not a prefix but the same PER-KEY PRECEDENCE the
+// runtime uses (release.GetWithFallback): for each relative key, the
+// ops-qualified object wins, and legacy-only objects still come across so no
+// rollback target is lost. `-from` overrides it with a single explicit
+// prefix, for moving between two non-ops accounts.
+//
+// Returns the copies to make and the account the app is being moved FROM (for
+// the post-copy verification).
+func migrationPlan(ctx context.Context, store release.Store, app, from, to, dst string) ([]copyOp, string) {
+	if from != "" {
+		if !release.ValidAccount(from) {
+			log.Fatalf("accounts migrate: %q is not an account sqid", from)
+		}
+		src := release.AppPrefix(from, app)
+		if src == dst {
+			log.Fatalf("accounts migrate: %s is already under %s", app, to)
+		}
+		keys, err := store.List(ctx, src)
+		if err != nil {
+			log.Fatalf("accounts migrate: list %s: %v", src, err)
+		}
+		var out []copyOp
+		for _, k := range keys {
+			out = append(out, copyOp{k, dst + strings.TrimPrefix(k, src)})
+		}
+		return out, from
+	}
+
+	if to == release.OpsAccount {
+		log.Fatalf("accounts migrate: moving into ops needs an explicit -from — ops is also the default SOURCE, and guessing which way you meant is not something this verb will do")
+	}
+	opsPrefix := release.AppPrefix(release.OpsAccount, app)
+	legacyPrefix := release.LegacyAppPrefix(app)
+	opsKeys, err := store.List(ctx, opsPrefix)
+	if err != nil {
+		log.Fatalf("accounts migrate: list %s: %v", opsPrefix, err)
+	}
+	legacyKeys, err := store.List(ctx, legacyPrefix)
+	if err != nil {
+		log.Fatalf("accounts migrate: list %s: %v", legacyPrefix, err)
+	}
+	if len(opsKeys) > 0 && len(legacyKeys) > 0 {
+		fmt.Printf("%s has objects under BOTH %s and %s — this app was shipped to since the\n", app, opsPrefix, legacyPrefix)
+		fmt.Printf("accounts build was adopted. Taking the qualified copy of every key that\n")
+		fmt.Printf("exists in both (that is what the runtime reads), and the legacy copy of the\n")
+		fmt.Printf("rest, so no rollback target is lost.\n")
+	} else if len(opsKeys) > 0 {
+		fmt.Printf("source: %s\n", opsPrefix)
+	} else if len(legacyKeys) > 0 {
+		fmt.Printf("source: %s\n", legacyPrefix)
+	}
+
+	// Qualified first, then legacy for anything it did not cover — the
+	// per-key precedence GetWithFallback applies on every read.
+	seen := map[string]bool{}
+	var out []copyOp
+	for _, k := range opsKeys {
+		rel := strings.TrimPrefix(k, opsPrefix)
+		seen[rel] = true
+		out = append(out, copyOp{k, dst + rel})
+	}
+	for _, k := range legacyKeys {
+		rel := strings.TrimPrefix(k, legacyPrefix)
+		if seen[rel] {
+			continue // the qualified copy is the live one
+		}
+		out = append(out, copyOp{k, dst + rel})
+	}
+	return out, release.OpsAccount
+}
+
+// verifyMigratedPointers re-reads every channel pointer after the copy and
+// refuses if the destination does not now serve exactly what the source
+// serves. Belt and braces over migrationPlan's precedence — and the one check
+// that catches a promote landing DURING the migration, which would otherwise
+// leave the new account one version behind with nothing to notice it.
+//
+// Byte comparison is the gate, so no signing key is needed. When
+// CARLOS_RELEASE_PUBKEY is set the versions are resolved and printed too, so
+// the operator sees what they just moved rather than a bare "ok".
+func verifyMigratedPointers(ctx context.Context, store release.Store, app, srcAcct, dstAcct string) {
+	prefix := release.ChannelsPrefix(dstAcct, app)
+	keys, err := store.List(ctx, prefix)
+	if err != nil {
+		log.Fatalf("accounts migrate: verify: list %s: %v", prefix, err)
+	}
+	var pub ed25519.PublicKey
+	if b := strings.TrimSpace(os.Getenv("CARLOS_RELEASE_PUBKEY")); b != "" {
+		if p, err := release.ParsePublicKey(b, "CARLOS_RELEASE_PUBKEY"); err == nil {
+			pub = p
+		}
+	}
+	for _, key := range keys {
+		channel := strings.TrimSuffix(strings.TrimPrefix(key, prefix), ".json")
+		got, _, err := store.Get(ctx, key)
+		if err != nil {
+			log.Fatalf("accounts migrate: verify %s: %v", key, err)
+		}
+		// What a reader on the OLD account resolves right now, by the same
+		// precedence the runtime uses.
+		want, _, _, err := release.GetWithFallback(ctx, store,
+			release.ChannelKey(srcAcct, app, channel), release.LegacyChannelKey(app, channel))
+		if err != nil {
+			log.Fatalf("accounts migrate: verify: re-read %s/%s at the source: %v", app, channel, err)
+		}
+		if string(got) != string(want) {
+			log.Fatalf("accounts migrate: VERIFICATION FAILED for channel %s: what %s now serves is not\n"+
+				"what %s serves. Something wrote to this app during the migration. Do NOT delete\n"+
+				"anything; re-run the migration once the writer has stopped.", channel, dstAcct, srcAcct)
+		}
+		if pub != nil {
+			p, err := release.Channel(ctx, store, pub, dstAcct, app, channel)
+			if err != nil {
+				log.Fatalf("accounts migrate: verify: %s/%s does not resolve under %s: %v", app, channel, dstAcct, err)
+			}
+			fmt.Printf("verified %s: %s serves %s under %s\n", channel, app, p.Version, dstAcct)
+			continue
+		}
+		fmt.Printf("verified %s: byte-identical to what %s serves (set CARLOS_RELEASE_PUBKEY to see versions)\n", channel, srcAcct)
+	}
 }
 
 // resolveAccount turns a -account value into an account sqid: an exact sqid

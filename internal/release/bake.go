@@ -65,20 +65,37 @@ func FirstSeenPath(optDir string) string {
 // eligible — evacuating a bad release must never itself sit in a bake window.
 const firstSeenKeep = 12
 
-// FirstSeen is the bake clock: for each app/channel, when this box first
-// observed each version at its head.
+// FirstSeen is the bake clock: for each account/app/channel, when this box
+// first observed each version at its head.
 type FirstSeen struct {
 	// Jitter desynchronises a fleet of boxes: each waits hold*(1+Jitter), so
 	// boxes don't all install in the same hour and the earliest become
 	// canaries for the rest. Minted once per box, in [0, 0.25).
 	Jitter float64 `json:"jitter"`
-	// Channels is keyed "<app>/<channel>" -> version -> first-seen time.
+	// Channels is keyed "<account>/<app>/<channel>" -> version -> first-seen
+	// time. Pre-accounts clocks have bare "<app>/<channel>" keys; see
+	// channelClockKey.
 	Channels map[string]map[string]time.Time `json:"channels"`
 
 	path string // where Save persists; set by LoadFirstSeen
 }
 
-func channelClockKey(app, channel string) string { return app + "/" + channel }
+// channelClockKey identifies one channel head's clock. The ACCOUNT is part of
+// it because app names are unique per account, not globally: without it, one
+// account's 72h stable observation would satisfy another account's
+// identically-named app on the same box, silently skipping the supply-chain
+// window that is the entire point of this file.
+//
+// The ops account keeps the pre-accounts key shape ("<app>/<channel>"), so
+// every existing box's observations carry across an upgrade. Restarting them
+// would freeze the whole fleet for 72h on the day this ships, which is a
+// worse failure than the one it would be protecting against.
+func channelClockKey(acct, app, channel string) string {
+	if acct == "" || acct == OpsAccount {
+		return app + "/" + channel
+	}
+	return acct + "/" + app + "/" + channel
+}
 
 // LoadFirstSeen reads the bake clock from path. A missing or corrupt file is
 // an empty clock — every head then bakes from "now", which fails closed (a
@@ -103,14 +120,14 @@ func LoadFirstSeen(path string) *FirstSeen {
 // for signed feeds. An already-known version's timestamp is NEVER touched:
 // that preserved first sighting is exactly what makes a pointer moved BACK
 // to a previously-seen version (rollback, evacuation) immediately eligible.
-func (st *FirstSeen) Observe(app, channel, version string, now time.Time) bool {
+func (st *FirstSeen) Observe(acct, app, channel, version string, now time.Time) bool {
 	changed := false
 	if st.Jitter == 0 && len(st.Channels) == 0 {
 		// A fresh box mints its jitter once, alongside its first observation.
 		st.Jitter = rand.Float64() * 0.25
 		changed = true
 	}
-	key := channelClockKey(app, channel)
+	key := channelClockKey(acct, app, channel)
 	seen := st.Channels[key]
 	if seen == nil {
 		seen = map[string]time.Time{}
@@ -148,8 +165,8 @@ func (st *FirstSeen) Save() error {
 // record at this channel's head — brand new, so not eligible (callers that
 // Observe first make that unreachable; a status read that doesn't tick the
 // clock can legitimately see it).
-func (st *FirstSeen) EligibleAt(app, channel, version string, holds map[string]time.Duration) (time.Time, bool) {
-	seen, ok := st.Channels[channelClockKey(app, channel)][version]
+func (st *FirstSeen) EligibleAt(acct, app, channel, version string, holds map[string]time.Duration) (time.Time, bool) {
+	seen, ok := st.Channels[channelClockKey(acct, app, channel)][version]
 	if !ok {
 		return time.Time{}, false
 	}
@@ -163,11 +180,11 @@ func (st *FirstSeen) EligibleAt(app, channel, version string, holds map[string]t
 // Hold returns a non-empty human reason while a channel head must not yet be
 // installed on this box, "" once it may be. ignore is the local, root-only
 // override — deliberately never a publisher-side flag.
-func Hold(st *FirstSeen, app, channel, version string, holds map[string]time.Duration, ignore bool, now time.Time) string {
+func Hold(st *FirstSeen, acct, app, channel, version string, holds map[string]time.Duration, ignore bool, now time.Time) string {
 	if ignore {
 		return ""
 	}
-	at, ok := st.EligibleAt(app, channel, version, holds)
+	at, ok := st.EligibleAt(acct, app, channel, version, holds)
 	if !ok {
 		// Fail closed: no record means no clock has run, so nothing installs.
 		return "in its supply-chain bake window (clock starts this pass)"

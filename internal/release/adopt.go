@@ -83,7 +83,7 @@ func Pass(ctx context.Context, reg *registry.Registry, s Store, pub ed25519.Publ
 	bake := LoadFirstSeen(FirstSeenPath(optDir))
 	changed := false
 	for k, ptr := range pointers {
-		if ptr != nil && bake.Observe(k.app, k.channel, ptr.Version, now) {
+		if ptr != nil && bake.Observe(k.acct, k.app, k.channel, ptr.Version, now) {
 			changed = true
 		}
 	}
@@ -179,7 +179,7 @@ func adoptHost(ctx context.Context, reg *registry.Registry, s Store, optDir stri
 	if cur == ver {
 		return // up to date — stay quiet on the periodic tick
 	}
-	if hold := Hold(bake, rt.App, channel, ver, DefaultHolds, false, now); hold != "" {
+	if hold := Hold(bake, RouteAccount(rt), rt.App, channel, ver, DefaultHolds, false, now); hold != "" {
 		fmt.Printf("  %s: %s (%s) is %s\n", rt.Host, ver, channel, hold)
 		return
 	}

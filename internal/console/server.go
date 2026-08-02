@@ -911,7 +911,7 @@ func (s *Server) handleApp(w http.ResponseWriter, r *http.Request) {
 	}
 	p.Versions = versions
 	p.Instances = s.instances.Report(r.Context(), views[0].Routes)
-	if events, err := s.store.Events(app, eventsCap); err != nil {
+	if events, err := s.store.Events(acct.ID, app, eventsCap); err != nil {
 		log.Printf("console: events %s: %v", app, err)
 	} else {
 		p.Events = events
@@ -924,8 +924,8 @@ const eventsCap = 10
 
 // audit best-effort-records an owner action: a failed audit line is logged,
 // never surfaced, and never fails the action it records.
-func (s *Server) audit(app, addr, action, detail string) {
-	if err := s.store.RecordEvent(app, addr, action, detail, time.Now()); err != nil {
+func (s *Server) audit(acct *Account, app, addr, action, detail string) {
+	if err := s.store.RecordEvent(acct.ID, app, addr, action, detail, time.Now()); err != nil {
 		log.Printf("console: audit %s %s: %v", action, app, err)
 	}
 }
@@ -1035,7 +1035,7 @@ func (s *Server) handleNewApp(w http.ResponseWriter, r *http.Request) {
 	// account's own manifest is what the agent materializes, and minting
 	// already wrote it.
 	s.ensureAccountManifest(ctx, acct)
-	s.audit(name, addr, "create", "created app "+name)
+	s.audit(acct, name, addr, "create", "created app "+name)
 	s.setFlash(w, "ok", "Created app "+name+" — it's yours.")
 	http.Redirect(w, r, home+"apps/"+url.PathEscape(name), http.StatusSeeOther)
 }
@@ -1083,7 +1083,7 @@ func (s *Server) handlePromote(w http.ResponseWriter, r *http.Request) {
 		back("err", "Promote failed: "+err.Error())
 		return
 	}
-	s.audit(app, addr, "promote", "promoted "+version+" to "+channel)
+	s.audit(acct, app, addr, "promote", "promoted "+version+" to "+channel)
 	msg := "Promoted " + version + " to " + channel + "."
 	if release.HoldFor(release.DefaultHolds, channel) > 0 {
 		msg += " Adopts after the bake window on each host — rollback never bakes."
@@ -1132,7 +1132,7 @@ func (s *Server) handleRollback(w http.ResponseWriter, r *http.Request) {
 		back("err", "Rollback failed: "+err.Error())
 		return
 	}
-	s.audit(app, addr, "rollback", "rolled back "+channel+" to "+target)
+	s.audit(acct, app, addr, "rollback", "rolled back "+channel+" to "+target)
 	back("ok", "Rolled back "+channel+" to "+target+".")
 }
 
@@ -1227,7 +1227,7 @@ func (s *Server) handleNewCanary(w http.ResponseWriter, r *http.Request) {
 		back("err", "Creating the canary failed: "+err.Error())
 		return
 	}
-	s.audit(app, addr, "canary-create", "created canary "+name+" at "+version)
+	s.audit(acct, app, addr, "canary-create", "created canary "+name+" at "+version)
 	// Best-effort here: which URL to show in the success flash is cosmetic,
 	// so a registry hiccup just falls back to the generic "attach one" copy
 	// rather than failing the create that already succeeded.
@@ -1298,7 +1298,7 @@ func (s *Server) handleRetireCanary(w http.ResponseWriter, r *http.Request) {
 		back("err", "Retiring the canary failed: "+err.Error())
 		return
 	}
-	s.audit(app, addr, "canary-retire", "retired canary "+name)
+	s.audit(acct, app, addr, "canary-retire", "retired canary "+name)
 	back("ok", "Retired canary "+name+" — its channel pointer is gone; shipped releases are untouched.")
 }
 

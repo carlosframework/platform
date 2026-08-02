@@ -779,6 +779,164 @@ func TestAccountsCLI(t *testing.T) {
 	run("accounts", "migrate", "-registry", regPath, "-app", "demo", "-to", sqid)
 }
 
+// TestAccountsMigrateTakesTheLiveObjects is the production-rollback trap.
+//
+// The moment this binary is adopted, every ship/promote writes to
+// apps/bab/<app>/… and every read resolves qualified-first — so the LEGACY
+// pointer goes stale the first time anyone deploys. A migrate that blindly
+// copied from the legacy prefix would move a stale pointer into the new
+// account, miss every post-adopt release, and the next agent tick would
+// silently downgrade the app to a pre-adopt build before any human looked at
+// it.
+//
+// So: with objects at BOTH prefixes, the verb must resolve them the way the
+// RUNTIME does (qualified wins per key), say that it saw both, and verify
+// afterwards that what the destination now serves is what the source served.
+func TestAccountsMigrateTakesTheLiveObjects(t *testing.T) {
+	goBin, err := exec.LookPath("go")
+	if err != nil {
+		t.Skip("go toolchain not found")
+	}
+	tmp := t.TempDir()
+	carlosBin := filepath.Join(tmp, "carlos")
+	build := exec.Command(goBin, "build", "-o", carlosBin, ".")
+	build.Env = os.Environ()
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("build carlos: %v\n%s", err, out)
+	}
+	storeDir := filepath.Join(tmp, "store")
+	regPath := filepath.Join(tmp, "registry.db")
+	store := release.NewDirStore(storeDir)
+	ctx := context.Background()
+
+	seed, pubB64, err := release.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	priv, err := release.ParseSigningKey(seed, "e2e")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub, err := release.ParsePublicKey(pubB64, "e2e")
+	if err != nil {
+		t.Fatal(err)
+	}
+	env := append(os.Environ(),
+		"CARLOS_DEPLOYMENT_DIR="+storeDir,
+		"CARLOS_RELEASE_PUBKEY="+pubB64)
+	run := func(args ...string) (string, error) {
+		t.Helper()
+		cmd := exec.Command(carlosBin, args...)
+		cmd.Env = env
+		out, err := cmd.CombinedOutput()
+		return string(out), err
+	}
+
+	// The pre-adopt world: v1 shipped and promoted, its objects living at the
+	// legacy account-less keys. (Built by promoting under ops and copying the
+	// bytes down — a pointer's signature covers app/channel/version, not the
+	// key path, so those ARE valid legacy objects, signed by the same key a
+	// real deployment used.)
+	m1 := release.Manifest{Schema: 1, App: "demo", Version: "v1", Kind: "binary",
+		Artifacts: map[string]release.Artifact{"linux-amd64": {File: "demo"}}}
+	if err := release.Ship(ctx, store, release.OpsAccount, m1, map[string][]byte{"linux-amd64": []byte("v1 bytes")}); err != nil {
+		t.Fatal(err)
+	}
+	if err := release.Promote(ctx, store, priv, release.OpsAccount, "demo", "stable", "v1"); err != nil {
+		t.Fatal(err)
+	}
+	qualified, err := store.List(ctx, release.AppPrefix(release.OpsAccount, "demo"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, k := range qualified {
+		body, _, err := store.Get(ctx, k)
+		if err != nil {
+			t.Fatal(err)
+		}
+		legacy := release.LegacyAppPrefix("demo") + strings.TrimPrefix(k, release.AppPrefix(release.OpsAccount, "demo"))
+		if _, err := store.Put(ctx, legacy, body, ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Then the deployment adopts this binary and someone ships again: v2 lands
+	// ONLY at the qualified keys, and stable now points at it there. The
+	// legacy pointer still says v1 — stale, and invisible to every reader.
+	m2 := release.Manifest{Schema: 1, App: "demo", Version: "v2", Kind: "binary",
+		Artifacts: map[string]release.Artifact{"linux-amd64": {File: "demo"}}}
+	if err := release.Ship(ctx, store, release.OpsAccount, m2, map[string][]byte{"linux-amd64": []byte("v2 bytes")}); err != nil {
+		t.Fatal(err)
+	}
+	if err := release.Promote(ctx, store, priv, release.OpsAccount, "demo", "stable", "v2"); err != nil {
+		t.Fatal(err)
+	}
+	// Sanity: this is genuinely the trap — the two prefixes disagree.
+	if p, err := release.Channel(ctx, store, pub, release.OpsAccount, "demo", "stable"); err != nil || p.Version != "v2" {
+		t.Fatalf("fixture: runtime resolves %+v %v, want v2", p, err)
+	}
+	legacyRaw, _, err := store.Get(ctx, release.LegacyChannelKey("demo", "stable"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(legacyRaw) == "" {
+		t.Fatal("fixture: no legacy pointer")
+	}
+
+	reg, err := registry.Open(regPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.Upsert(registry.Route{Host: "demo.example.com", Kind: "instance",
+		App: "demo", Status: "ready", Addr: "127.0.0.1:9000"}); err != nil {
+		t.Fatal(err)
+	}
+	reg.Close()
+
+	out, err := run("accounts", "create", "-registry", regPath, "-name", "Kass")
+	if err != nil {
+		t.Fatalf("accounts create: %v\n%s", err, out)
+	}
+	sqid := regexp.MustCompile(`(?m)^\s*sqid:\s*(\S+)`).FindStringSubmatch(out)[1]
+
+	// The verb must SAY it saw both prefixes — an operator staring at a
+	// half-migrated bucket needs to know that is what they are looking at.
+	out, err = run("accounts", "migrate", "-registry", regPath, "-app", "demo", "-to", sqid, "-dry-run")
+	if err != nil {
+		t.Fatalf("dry run: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, release.AppPrefix(release.OpsAccount, "demo")) ||
+		!strings.Contains(out, release.LegacyAppPrefix("demo")) {
+		t.Errorf("dry run does not mention both source prefixes:\n%s", out)
+	}
+
+	out, err = run("accounts", "migrate", "-registry", regPath, "-app", "demo", "-to", sqid)
+	if err != nil {
+		t.Fatalf("migrate: %v\n%s", err, out)
+	}
+	// THE assertion: the destination serves what the runtime served, not the
+	// stale legacy pointer.
+	got, err := release.Channel(ctx, store, pub, sqid, "demo", "stable")
+	if err != nil {
+		t.Fatalf("resolve the migrated channel: %v", err)
+	}
+	if got.Version != "v2" {
+		t.Fatalf("migrated pointer = %s, want v2 — the verb copied the STALE legacy pointer, "+
+			"which would downgrade the app on the next agent tick", got.Version)
+	}
+	// Both versions' release objects came across, so a rollback target still
+	// resolves after the move.
+	for _, ver := range []string{"v1", "v2"} {
+		if _, err := release.GetManifest(ctx, store, sqid, "demo", ver); err != nil {
+			t.Errorf("manifest %s missing after the move: %v", ver, err)
+		}
+	}
+	// And nothing was deleted.
+	if _, _, err := store.Get(ctx, release.LegacyChannelKey("demo", "stable")); err != nil {
+		t.Errorf("migrate deleted a legacy object: %v", err)
+	}
+}
+
 // TestAddUnitBackingRequiresDBForHibernate pins the I1 fix's operator-facing
 // half: `carlos add -backing unit -hibernate` with no -db must refuse,
 // because ops.FleetDBs (the box-wide litestream unit) has no way to

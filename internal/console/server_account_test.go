@@ -6,6 +6,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/carlosframework/platform/internal/registry"
 )
 
 // Account existence must not be probeable: a signed-in non-member asking for
@@ -192,6 +194,95 @@ func TestSwitcherListsOnlyMyAccounts(t *testing.T) {
 	}
 	if !strings.Contains(body, "/a/"+accountSqid(mineID)+"/") {
 		t.Error("switcher has no link to the user's other account")
+	}
+}
+
+// The audit trail is per (account, app), not per app name. Two accounts can
+// both own a "blog"; sharing one activity stream would show each account the
+// other's actions — including the other account's member addresses, which is
+// a membership leak dressed up as a convenience.
+func TestAuditIsScopedToTheAccount(t *testing.T) {
+	fx := newConsoleFixture(t)
+	now := time.Now()
+	other := NewAccountID()
+	if err := fx.st.CreateAccount(other, accountSqid(other), "Other", "sam@keymail.dev", now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fx.st.CreateAppIn(other, "kass", "sam@keymail.dev", now); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := fx.st.RecordEvent(OpsAccountID, "kass", "paul@keymail.dev", "promote", "promoted v1 to stable", now); err != nil {
+		t.Fatal(err)
+	}
+	if err := fx.st.RecordEvent(other, "kass", "sam@keymail.dev", "promote", "promoted v9 to stable", now); err != nil {
+		t.Fatal(err)
+	}
+
+	ours, err := fx.st.Events(OpsAccountID, "kass", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ours) != 1 || ours[0].Address != "paul@keymail.dev" {
+		t.Fatalf("Events(ops, kass) = %+v, want only our own", ours)
+	}
+	theirs, _ := fx.st.Events(other, "kass", 10)
+	if len(theirs) != 1 || theirs[0].Address != "sam@keymail.dev" {
+		t.Fatalf("Events(other, kass) = %+v", theirs)
+	}
+
+	// And through the page, which is where the leak would actually be seen.
+	c := signInPaul(t, fx)
+	_, _, body := get(t, c, fx.u("/apps/kass"))
+	if !strings.Contains(body, "promoted v1 to stable") {
+		t.Error("the account's own activity is missing from its app page")
+	}
+	if strings.Contains(body, "sam@keymail.dev") || strings.Contains(body, "promoted v9 to stable") {
+		t.Errorf("another account's activity leaked onto this app page:\n%s", body)
+	}
+}
+
+// The silent blackhole: `carlos accounts migrate` re-stamps the ROUTES, and
+// if `console migrate-app` is then skipped, the console promotes into one
+// account's keys while every host reads another's. "Promoted v2 to stable"
+// flashes green and nothing deploys, forever, with no error anywhere.
+//
+// So the app page says so, and names the command that fixes it.
+func TestAppPageWarnsWhenAccountsDisagree(t *testing.T) {
+	fx := newConsoleFixture(t)
+	c := signInPaul(t, fx)
+
+	// Agreeing (the fixture's routes carry no account, which reads as ops):
+	// no warning, or the warning is worthless.
+	_, _, body := get(t, c, fx.u("/apps/kass"))
+	if strings.Contains(body, "not deploying") {
+		t.Fatalf("warned about an app whose accounts agree:\n%s", body)
+	}
+
+	// Now the routes move to another account and the console row is left
+	// behind — exactly the half-migrated state.
+	reg, err := registry.Open(fx.regPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	moved := NewAccountID()
+	sqid := accountSqid(moved)
+	if err := fx.st.CreateAccount(moved, sqid, "Kass", "paul@keymail.dev", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	for _, host := range []string{"kass.carlosapp.dev", "docs.kass.carlosapp.dev"} {
+		if err := reg.SetAccount(host, sqid); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reg.Close()
+
+	_, _, body = get(t, c, fx.u("/apps/kass"))
+	if !strings.Contains(body, "not deploying") {
+		t.Errorf("no warning on a half-migrated app:\n%s", body)
+	}
+	if !strings.Contains(body, "console migrate-app -app kass -to "+sqid) {
+		t.Errorf("the warning does not name the command that fixes it:\n%s", body)
 	}
 }
 

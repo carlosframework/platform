@@ -15,6 +15,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -176,6 +177,10 @@ func (s *Store) migrate() error {
 		// until the migration verb rebuilds the table, because changing a PK
 		// is not an additive migration.
 		`ALTER TABLE apps ADD COLUMN account_id INTEGER NOT NULL DEFAULT 1;`,
+		// The audit trail is per (account, app) too. Existing rows default to
+		// ops, which is where every pre-accounts app lived — so no history is
+		// lost and none of it lands in somebody else's account.
+		`ALTER TABLE audit ADD COLUMN account_id INTEGER NOT NULL DEFAULT 1;`,
 	} {
 		if _, err := s.db.Exec(stmt); err != nil && !strings.Contains(err.Error(), "duplicate column") {
 			return err
@@ -235,8 +240,15 @@ func (s *Store) migrateAppsKey() error {
 
 // Grant makes address an owner of app (idempotent).
 func (s *Store) Grant(address, app string) error {
+	return s.GrantAt(address, app, time.Now())
+}
+
+// GrantAt is Grant with an explicit timestamp — the backfill promotes the
+// EARLIEST grant holder when there is no operator, so that ordering has to be
+// settable by a test rather than by sleeping.
+func (s *Store) GrantAt(address, app string, at time.Time) error {
 	_, err := s.db.Exec(`INSERT OR IGNORE INTO owners (address, app, created_at) VALUES (?, ?, ?)`,
-		address, app, time.Now().Unix())
+		address, app, at.Unix())
 	return err
 }
 
@@ -285,15 +297,31 @@ func (s *Store) Owners() (map[string][]string, error) {
 // ---- accounts, memberships, invites -----------------------------------------
 
 // BackfillOpsMemberships maps the pre-accounts world onto the new one, once:
-// the built-in ops account exists, every address that held ANY app grant is
-// an owner of it, and every granted app name is claimed in it. That is the
+// the built-in ops account exists, every address that held ANY app grant is a
+// member of it, and every granted app name is claimed in it. That is the
 // spec's "every existing grant maps to a membership in the account that owns
 // the app" — before accounts, every app was in ops by definition.
 //
-// Idempotent (INSERT OR IGNORE throughout), so it runs on every console
-// start; a deployment that has already moved on gains nothing and loses
-// nothing. It deliberately does NOT delete the owners table: the grants stay
-// readable while the migration is being verified.
+// Grant holders become MEMBERS, not owners. A per-app grant was never
+// deployment-wide authority, and ops is not an ordinary account: it holds
+// console, platform-site and status. Backfilling every grant holder as an
+// owner would hand whoever once shipped one app the right to invite people
+// into the account that runs the platform itself. What IS deployment-wide
+// authority is the operator flag, so that — and only that — backfills as
+// owner.
+//
+// If that would leave ops with no owner at all, the earliest grant holder is
+// promoted and the promotion is logged loudly: an account nobody can
+// administer is a worse outcome than one operator who has to be told they
+// were given the role. A deployment with no grants and no operators gets an
+// empty ops account, which is correct — there is nobody to promote, and
+// inventing someone would be worse.
+//
+// Idempotent, so it runs on every console start: existing memberships are
+// left exactly as they are (a later run never demotes an owner), and a
+// deployment that has already moved on gains nothing and loses nothing. It
+// deliberately does NOT delete the owners table: the grants stay readable
+// while the migration is being verified.
 func (s *Store) BackfillOpsMemberships(now time.Time) error {
 	tx, err := s.db.Begin()
 	if err != nil {
@@ -304,13 +332,46 @@ func (s *Store) BackfillOpsMemberships(now time.Time) error {
 VALUES (?, ?, 'ops', ?)`, OpsAccountID, opsSqid, now.Unix()); err != nil {
 		return err
 	}
+	// OR IGNORE, never OR REPLACE: an address that is already a member keeps
+	// whatever role it has, so a second run cannot demote an owner.
 	if _, err := tx.Exec(`INSERT OR IGNORE INTO memberships (account_id, address, role, added_at)
-SELECT DISTINCT ?, address, ?, ? FROM owners`, OpsAccountID, RoleOwner, now.Unix()); err != nil {
+SELECT DISTINCT ?, address, ?, ? FROM owners`, OpsAccountID, RoleMember, now.Unix()); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`INSERT OR IGNORE INTO memberships (account_id, address, role, added_at)
+SELECT ?, address, ?, ? FROM users WHERE operator != 0`, OpsAccountID, RoleOwner, now.Unix()); err != nil {
+		return err
+	}
+	// The operators that were already members as grant holders: promote them.
+	if _, err := tx.Exec(`UPDATE memberships SET role = ? WHERE account_id = ?
+AND address IN (SELECT address FROM users WHERE operator != 0)`, RoleOwner, OpsAccountID); err != nil {
 		return err
 	}
 	if _, err := tx.Exec(`INSERT OR IGNORE INTO apps (app, account_id, created_by, created_at)
 SELECT app, ?, MIN(address), ? FROM owners GROUP BY app`, OpsAccountID, now.Unix()); err != nil {
 		return err
+	}
+	var owners int
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM memberships WHERE account_id = ? AND role = ?`,
+		OpsAccountID, RoleOwner).Scan(&owners); err != nil {
+		return err
+	}
+	if owners == 0 {
+		var first string
+		err := tx.QueryRow(`SELECT address FROM owners ORDER BY created_at, address LIMIT 1`).Scan(&first)
+		if err == sql.ErrNoRows {
+			return tx.Commit() // nobody to promote; an empty ops account is honest
+		}
+		if err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`UPDATE memberships SET role = ? WHERE account_id = ? AND address = ?`,
+			RoleOwner, OpsAccountID, first); err != nil {
+			return err
+		}
+		log.Printf("console: no operator existed, so %s (the earliest app-grant holder) was made "+
+			"OWNER of the ops account — every account needs one. Review this: ops holds console, "+
+			"platform-site and status.", first)
 	}
 	return tx.Commit()
 }
@@ -959,16 +1020,22 @@ type Event struct {
 
 // RecordEvent appends one audit row. Callers treat it as best-effort:
 // losing an audit line must never fail the action it records.
-func (s *Store) RecordEvent(app, address, action, detail string, now time.Time) error {
-	_, err := s.db.Exec(`INSERT INTO audit (app, address, action, detail, created_at)
-VALUES (?, ?, ?, ?, ?)`, app, address, action, detail, now.Unix())
+//
+// Keyed on (account, app), never the app name alone: two accounts can both
+// own a "blog", and a shared activity stream would show each of them the
+// other's actions — including the other account's member addresses, which is
+// a membership leak dressed up as a convenience.
+func (s *Store) RecordEvent(accountID int64, app, address, action, detail string, now time.Time) error {
+	_, err := s.db.Exec(`INSERT INTO audit (account_id, app, address, action, detail, created_at)
+VALUES (?, ?, ?, ?, ?, ?)`, accountID, app, address, action, detail, now.Unix())
 	return err
 }
 
-// Events returns app's audit rows, newest first, capped at limit.
-func (s *Store) Events(app string, limit int) ([]Event, error) {
+// Events returns one account's audit rows for an app, newest first, capped at
+// limit.
+func (s *Store) Events(accountID int64, app string, limit int) ([]Event, error) {
 	rows, err := s.db.Query(`SELECT app, address, action, detail, created_at
-FROM audit WHERE app = ? ORDER BY id DESC LIMIT ?`, app, limit)
+FROM audit WHERE account_id = ? AND app = ? ORDER BY id DESC LIMIT ?`, accountID, app, limit)
 	if err != nil {
 		return nil, err
 	}

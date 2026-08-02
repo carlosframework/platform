@@ -286,6 +286,14 @@ func TestUnitBackendLiveVersion(t *testing.T) {
 	if v, err := b.LiveVersion("kass.example.com"); err != nil || v != "abc1234" {
 		t.Fatalf("LiveVersion = %q, %v; want abc1234", v, err)
 	}
+
+	// A migrated tenant's link has the account sqid between the version and
+	// the binary; reading "the parent directory" would return the sqid and
+	// convince ConvergeDecision this tenant is converged forever.
+	stageLiveUnderAccount(t, opt, "moved.example.com", "kqmvexample", "def5678", "kass")
+	if v, err := b.LiveVersion("moved.example.com"); err != nil || v != "def5678" {
+		t.Fatalf("LiveVersion (account-scoped) = %q, %v; want def5678", v, err)
+	}
 }
 
 // The end-to-end shape the feature promises: a request for a SLEEPING unit

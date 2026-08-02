@@ -2,6 +2,16 @@
 <h1>{{.Detail.App}}</h1>
 {{if .Flash}}<p class="banner">{{.Flash}}</p>{{end}}
 {{if .FlashErr}}<p class="banner error">{{.FlashErr}}</p>{{end}}
+{{if .Detail.AccountMismatch}}
+<p class="banner error">
+  <strong>This app is not deploying.</strong> Its hosts read releases from
+  account <code>{{.Detail.RouteAccount}}</code>, but this page writes them to
+  <code>{{.Account.Sqid}}</code> — so a promote here succeeds and reaches
+  nothing. Its bucket objects were moved without the console's own record
+  following. On the console's box, run:
+  <br><code>console migrate-app -app {{.Detail.App}} -to {{.Detail.RouteAccount}}</code>
+</p>
+{{end}}
 
 <h2>Domains</h2>
 {{if .Detail.Domains}}

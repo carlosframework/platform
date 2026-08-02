@@ -21,6 +21,7 @@ import (
 
 	"github.com/carlosframework/platform/internal/lease"
 	"github.com/carlosframework/platform/internal/registry"
+	"github.com/carlosframework/platform/internal/release"
 )
 
 // spawnHealthTimeout bounds how long a spawned instance may take to bind its
@@ -60,19 +61,19 @@ func (b *ExecBackend) defaultDBPath(host string) string {
 }
 
 // LiveVersion reports the version host's live symlink currently points at, or
-// "" (no error) if the host hasn't been put under version management yet.
-// (target = <OptDir>/versions/<ver>/<app> → the parent dir's name is <ver>.)
-// It doubles as the Service's convergence-sweep seam — New picks it up via an
+// "" (no error) if the host hasn't been put under version management yet. It
+// doubles as the Service's convergence-sweep seam — New picks it up via an
 // optional interface.
+//
+// Delegated to release.LiveVersion rather than reading the parent directory,
+// because the version store gained an account level: a migrated tenant's link
+// is <opt>/versions/<ver>/<acct>/<app>, and "the parent dir" there is the
+// account SQID. ConvergeDecision compares this against the route's version,
+// so returning a sqid would convince it that every migrated tenant was
+// converged forever — a tenant that silently stops taking deploys. One
+// definition of "which segment is the version", in one place.
 func (b *ExecBackend) LiveVersion(host string) (string, error) {
-	target, err := os.Readlink(b.liveLink(host))
-	if err != nil {
-		if os.IsNotExist(err) {
-			return "", nil
-		}
-		return "", err
-	}
-	return filepath.Base(filepath.Dir(target)), nil
+	return release.LiveVersion(b.OptDir, host)
 }
 
 // Acquire claims the per-host single-writer lease. A contested lease is

@@ -135,7 +135,7 @@ func TestPassStableHeldByBakeWindow(t *testing.T) {
 	// The pass persisted the first sighting so the window is measured from
 	// the box's own clock.
 	st := LoadFirstSeen(FirstSeenPath(opt))
-	if _, ok := st.EligibleAt("myapp", "stable", "v1", DefaultHolds); !ok {
+	if _, ok := st.EligibleAt("bab", "myapp", "stable", "v1", DefaultHolds); !ok {
 		t.Fatalf("Pass did not tick the first-seen clock")
 	}
 }
