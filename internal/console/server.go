@@ -1161,9 +1161,12 @@ func (s *Server) handleNewApp(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, home+"apps/"+url.PathEscape(name), http.StatusSeeOther)
 }
 
-// handlePromote points a channel at a shipped version, from the app page.
+// handlePromote points a channel at a shipped version. It is the app's ONE
+// promote door — the releases table posts to it, and so does every step of the
+// ladder section — which is what makes the ladder and the passkey gate below
+// worth anything: a hand-written POST meets exactly the doors a button does.
 func (s *Server) handlePromote(w http.ResponseWriter, r *http.Request) {
-	addr, raw, acct, _, app, ok := s.accountApp(w, r)
+	addr, raw, acct, role, app, ok := s.accountApp(w, r)
 	if !ok {
 		return
 	}
@@ -1199,17 +1202,28 @@ func (s *Server) handlePromote(w http.ResponseWriter, r *http.Request) {
 		back("err", "Version "+version+" is not a shipped release of "+app+".")
 		return
 	}
-	// The promotion is recorded on the pointer it moves, signed with it: what
-	// moved, from which rung to which, and which member said so. Best-effort
-	// on the from-rung — it is a description of the past, and failing a
-	// promotion because one channel pointer would not read is the wrong
-	// trade.
-	from, _ := release.VersionRung(ctx, s.cfg.Releases, s.cfg.ReleasePub, acct.Sqid, app, version)
-	to, _ := release.Rung(channel)
-	rec := release.Promotion{From: from, To: to, Actor: addr}
-	if err := release.Promote(ctx, s.cfg.Releases, s.cfg.Key, acct.Sqid, app, channel, version, rec); err != nil {
+	// The rung's own gate, LAST — after membership, after the app check, after
+	// CSRF, and after every refusal that costs nothing. Order is load-bearing:
+	// a non-member must meet the byte-identical 404 before step-up is ever
+	// mentioned, or the redirect into Keymail would confirm what the 404 is
+	// there to hide.
+	if !s.promoteGate(w, r, addr, raw, role, channel) {
+		return
+	}
+	// PromoteOnLadder, not Promote: the ladder is enforced here, not merely
+	// drawn. It also records the promotion on the pointer it moves — what
+	// moved, from which rung to which, and which member said so.
+	res, err := release.PromoteOnLadder(ctx, s.cfg.Releases, s.cfg.Key, acct.Sqid, app, channel, version,
+		release.PromoteOptions{Actor: addr})
+	if err != nil {
 		log.Printf("console: promote %s %s -> %s: %v", app, version, channel, err)
-		back("err", "Promote failed: "+err.Error())
+		// The ladder's own refusals are the useful text here — they name the
+		// rung this build is on and the one it would have to come through.
+		back("err", "Promote refused: "+err.Error())
+		return
+	}
+	if res.NoOp {
+		back("ok", channel+" already serves "+version+" — nothing to do.")
 		return
 	}
 	s.audit(acct, app, addr, "promote", "promoted "+version+" to "+channel)
@@ -1218,6 +1232,28 @@ func (s *Server) handlePromote(w http.ResponseWriter, r *http.Request) {
 		msg += " Adopts after the bake window on each host — rollback never bakes."
 	}
 	back("ok", msg)
+}
+
+// promoteGate applies the gate the TARGET RUNG carries (pipelines spec §3's
+// gate table). Below stable, membership — which the caller has already
+// proved — is the gate, and this waves the promotion through.
+//
+// Stable is different in kind: it puts a build in front of every user of the
+// app, so it takes an account OWNER, and a live session is not sufficient
+// proof that the owner is the one asking. A member probing it gets the same
+// 404 a stranger gets, and only then, last of all, is the passkey demanded.
+//
+// It returns false when it has already written the response — either the 404
+// or the step-up redirect — and the caller must simply return.
+func (s *Server) promoteGate(w http.ResponseWriter, r *http.Request, addr, raw, role, channel string) bool {
+	if rung, _ := release.Rung(channel); rung != release.RungStable {
+		return true
+	}
+	if role != RoleOwner {
+		http.NotFound(w, r)
+		return false
+	}
+	return s.requireFreshAuth(w, r, addr, raw)
 }
 
 // handleRollback swaps a channel back to its previous version.
@@ -1351,9 +1387,15 @@ func (s *Server) handleNewCanary(w http.ResponseWriter, r *http.Request) {
 		back("err", "Could not check the release store. Please try again.")
 		return
 	}
-	// Creating a canary is a promotion onto the canary rung — recorded like
-	// any other, so "who put this build in front of users" has an answer for
-	// the rung most likely to be wired to production.
+	// Plain Promote, deliberately, where handlePromote uses PromoteOnLadder:
+	// the target is always canary/<name>, the one rung the ladder never
+	// refuses in either direction, so enforcement here could only turn the
+	// "new means new" refusal above into a less useful message. Nothing
+	// reachable from this handler can name another rung.
+	//
+	// Creating a canary is still a promotion onto the canary rung — recorded
+	// like any other, so "who put this build in front of users" has an answer
+	// for the rung most likely to be wired to production.
 	rec := release.Promotion{To: release.RungCanary, Actor: addr}
 	if err := release.Promote(ctx, s.cfg.Releases, s.cfg.Key, acct.Sqid, app, channel, version, rec); err != nil {
 		log.Printf("console: canary %s %s -> %s: %v", app, version, channel, err)

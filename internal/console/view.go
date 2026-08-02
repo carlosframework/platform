@@ -27,6 +27,10 @@ type AppView struct {
 	Domains  []DomainView
 	Channels []ChannelView
 	Canaries []CanaryView
+	// Ladder is the four rungs with what sits on each (ladder.go) — the same
+	// channels and routes as the fields above, arranged as the pipeline they
+	// actually are rather than as two alphabetical lists.
+	Ladder []LadderRung
 	// RouteAccount is the account the app's ROUTES say it belongs to, when
 	// that disagrees with the account whose page this is; "" when they agree
 	// or there are no routes. It is the half-migrated state — see
@@ -118,6 +122,13 @@ type ChannelView struct {
 	// HasHistory is whether the pointer records previous versions — i.e.
 	// whether a rollback has somewhere to go.
 	HasHistory bool
+	// Actor is who promoted the version this channel now holds, and Hotfix
+	// whether they bypassed the ladder to do it — both read from the
+	// pointer's own signed audit trail. Actor is "" for every pointer written
+	// before the trail existed, which is most of the live fleet: that is
+	// missing information, not an error, and the page says so.
+	Actor  string
+	Hotfix bool
 	// Err degrades a missing or invalid channel pointer to one row's error
 	// text instead of a failed page.
 	Err string
@@ -212,6 +223,7 @@ func Assemble(regPath string, s release.Store, pub ed25519.PublicKey, acct strin
 			Domains:      domainsByApp[app],
 			Channels:     channels,
 			Canaries:     assembleCanaries(channels, byApp[app]),
+			Ladder:       assembleLadder(channels, byApp[app]),
 			RouteAccount: mismatch,
 		})
 	}
@@ -271,6 +283,17 @@ func assembleChannels(ctx context.Context, s release.Store, pub ed25519.PublicKe
 		cv := ChannelView{
 			Name: name, Version: p.Version, PromotedAt: p.PromotedAt,
 			HasHistory: len(p.History) > 0,
+		}
+		// The trail is newest first, but a rollback carries it forward
+		// without appending: the entry that explains the CURRENT version is
+		// the newest one naming it, not simply the newest one. No match — an
+		// old pointer, or a version that arrived by rollback — leaves Actor
+		// empty, which the page renders as "not recorded".
+		for _, a := range p.Audit {
+			if a.Version == p.Version {
+				cv.Actor, cv.Hotfix = a.Actor, a.Hotfix
+				break
+			}
 		}
 		if hold := release.HoldFor(release.DefaultHolds, name); hold > 0 {
 			if until := p.PromotedAt.Add(hold); now.Before(until) {

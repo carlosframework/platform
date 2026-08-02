@@ -482,38 +482,55 @@ func TestPromoteFlow(t *testing.T) {
 		t.Fatal("keyed fixture rendered the disabled note")
 	}
 
-	// Promote v2 to stable (select field).
+	// A build on no rung yet enters the ladder at edge, and the free-text
+	// field is what creates that channel the first time. (The fixture's own
+	// builds cannot move: v1 is already on stable and v2 is a canary, and the
+	// ladder promotes neither — see TestLadderRefusesASkip.)
+	shipVersion(t, fx, "kass", "v3")
 	status, loc, _ := postForm(t, c, fx.u("/apps/kass/promote"),
-		url.Values{"csrf": {csrf}, "version": {"v2"}, "channel": {"stable"}})
+		url.Values{"csrf": {csrf}, "version": {"v3"}, "channel": {"stable"}, "new_channel": {"edge"}})
 	if status != http.StatusSeeOther || loc != fx.path("/apps/kass") {
 		t.Fatalf("promote = %d -> %q", status, loc)
 	}
-	if p := fx.channelVersion(t, "kass", "stable"); p.Version != "v2" || len(p.History) == 0 || p.History[0] != "v1" {
-		t.Fatalf("stable pointer = %+v, want v2 with v1 in history", p)
+	if p := fx.channelVersion(t, "kass", "edge"); p.Version != "v3" {
+		t.Fatalf("edge pointer = %+v, want v3", p)
 	}
 	_, _, body = get(t, c, fx.u("/apps/kass"))
-	if !strings.Contains(body, "Promoted v2 to stable.") ||
+	if !strings.Contains(body, "Promoted v3 to edge.") ||
 		!strings.Contains(body, "bake window") || !strings.Contains(body, "rollback never bakes") {
 		t.Fatalf("promote flash missing bake note:\n%s", body)
 	}
 
-	// A brand-new channel via the free-text field; beta also bakes.
+	// One rung at a time, up to stable — which is the rung that asks for a
+	// passkey, so postGated walks the confirmation the console demands.
 	postForm(t, c, fx.u("/apps/kass/promote"),
-		url.Values{"csrf": {csrf}, "version": {"v1"}, "channel": {"stable"}, "new_channel": {"beta"}})
-	if p := fx.channelVersion(t, "kass", "beta"); p.Version != "v1" {
-		t.Fatalf("beta pointer = %+v, want v1", p)
+		url.Values{"csrf": {csrf}, "version": {"v3"}, "new_channel": {"beta"}})
+	if p := fx.channelVersion(t, "kass", "beta"); p.Version != "v3" {
+		t.Fatalf("beta pointer = %+v, want v3", p)
 	}
-	if _, _, body := get(t, c, fx.u("/apps/kass")); !strings.Contains(body, "Promoted v1 to beta.") {
+	if _, _, body := get(t, c, fx.u("/apps/kass")); !strings.Contains(body, "Promoted v3 to beta.") {
 		t.Fatal("no beta promote flash")
 	}
+	postGated(t, fx, c, fx.u("/apps/kass/promote"),
+		url.Values{"csrf": {csrf}, "version": {"v3"}, "channel": {"stable"}})
+	if p := fx.channelVersion(t, "kass", "stable"); p.Version != "v3" || len(p.History) == 0 || p.History[0] != "v1" {
+		t.Fatalf("stable pointer = %+v, want v3 with v1 in history", p)
+	}
 
-	// Unshipped version: refused, pointer unmoved.
+	// Running the same promotion again is a no-op success, not a failure.
+	postGated(t, fx, c, fx.u("/apps/kass/promote"),
+		url.Values{"csrf": {csrf}, "version": {"v3"}, "channel": {"stable"}})
+	if _, _, body := get(t, c, fx.u("/apps/kass")); !strings.Contains(body, "already serves v3") {
+		t.Fatalf("a repeated promotion was not a no-op:\n%s", body)
+	}
+
+	// Unshipped version: refused before any gate, pointer unmoved.
 	postForm(t, c, fx.u("/apps/kass/promote"),
 		url.Values{"csrf": {csrf}, "version": {"v9"}, "channel": {"stable"}})
 	if _, _, body := get(t, c, fx.u("/apps/kass")); !strings.Contains(body, "not a shipped release") {
 		t.Fatal("no bad-version flash")
 	}
-	if p := fx.channelVersion(t, "kass", "stable"); p.Version != "v2" {
+	if p := fx.channelVersion(t, "kass", "stable"); p.Version != "v3" {
 		t.Fatalf("stable moved to %s on a refused promote", p.Version)
 	}
 
@@ -554,10 +571,11 @@ func TestRollbackFlow(t *testing.T) {
 		t.Fatal("no empty-history rollback flash")
 	}
 
-	// Promote v2 over v1, then roll back: pointer returns to v1 and v2
-	// becomes the (re-)rollback target.
-	postForm(t, c, fx.u("/apps/kass/promote"),
-		url.Values{"csrf": {csrf}, "version": {"v2"}, "channel": {"stable"}})
+	// Put v2 over v1 on stable, then roll back: the pointer returns to v1 and
+	// v2 becomes the (re-)rollback target. Seeded through the release
+	// primitive rather than promoted through the console, because this test is
+	// about rollback and the ladder has its own (TestLadderRefusesASkip).
+	seedChannel(t, fx, "kass", "stable", "v2")
 	if _, _, body := get(t, c, fx.u("/apps/kass")); !strings.Contains(body, `name="channel" value="stable"`) {
 		t.Fatal("no rollback button after stable gained history")
 	}
@@ -811,8 +829,12 @@ func TestRecentActivity(t *testing.T) {
 		t.Fatal("activity section rendered before any action")
 	}
 
+	// A promotion the ladder allows (a fresh build entering at edge), and a
+	// rollback of a channel seeded with something to roll back to.
+	shipVersion(t, fx, "kass", "v3")
+	seedChannel(t, fx, "kass", "stable", "v2")
 	postForm(t, c, fx.u("/apps/kass/promote"),
-		url.Values{"csrf": {csrf}, "version": {"v2"}, "channel": {"stable"}})
+		url.Values{"csrf": {csrf}, "version": {"v3"}, "new_channel": {"edge"}})
 	postForm(t, c, fx.u("/apps/kass/rollback"),
 		url.Values{"csrf": {csrf}, "channel": {"stable"}})
 	postForm(t, c, fx.u("/apps/kass/canary"),
@@ -823,7 +845,7 @@ func TestRecentActivity(t *testing.T) {
 	_, _, body := get(t, c, fx.u("/apps/kass"))
 	for _, want := range []string{
 		"Recent activity", "paul@keymail.dev",
-		"promoted v2 to stable", "rolled back stable to v1",
+		"promoted v3 to edge", "rolled back stable to v1",
 		"created canary rc at v1", "retired canary rc",
 		"CLI promotions don",
 	} {
@@ -832,7 +854,7 @@ func TestRecentActivity(t *testing.T) {
 		}
 	}
 	// Newest first: the retire outranks the promote.
-	if strings.Index(body, "retired canary rc") > strings.Index(body, "promoted v2 to stable") {
+	if strings.Index(body, "retired canary rc") > strings.Index(body, "promoted v3 to edge") {
 		t.Fatal("activity is not newest-first")
 	}
 }
