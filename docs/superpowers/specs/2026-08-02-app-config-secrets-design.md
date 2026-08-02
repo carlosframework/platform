@@ -115,12 +115,30 @@ is copying a well-defined ~100-line shape, not inventing new crypto.
 
 ## 5. Distribution and materialization
 
-No new poller. The host's existing adopt pass — which already walks
-channel pointers on its regular cycle (hourly+jitter for `stable`, ~2s for
-`canary/*`), grouped by `(Account, App, Channel)` — also resolves each
-distinct `(Account, App)` it finds once per pass, fetches
-`apps/<acct>/<app>/config.json`, and decrypts its `kind:"secret"` entries
-with `CARLOS_SECRETS_KEY`.
+No new poller — but specifically the **root-run** one. The platform
+already runs release adoption through two paths: an in-process loop inside
+`carlos agent` (`carlos-edge.service`), and a root `carlos adopt` one-shot
+fired hourly by `carlos-adopt.timer`. They are not redundant by accident —
+`carlos-edge.service` runs as an unprivileged user under
+`ProtectSystem=strict` with `ReadWritePaths=/data /run/carlos` only, so it
+cannot write `/opt/carlos` (the version store) or `/etc/carlos/apps`
+(per-route env files) at all; `carlos-adopt.service` runs as root
+specifically because a pass needs to. Config sync has the exact same
+filesystem-write shape as release staging, so it belongs on the same side
+of that split: **the root `carlos adopt` path only**, never the in-process
+loop inside the sandboxed edge unit (adding it there would just log
+permission errors hourly for no effect). Config isn't versioned or
+channeled, so it doesn't need the ~2s canary-speed path either — the
+hourly root cadence is enough.
+
+Each `carlos adopt` pass resolves every distinct `(Account, App)` among the
+box's routes once, fetches `apps/<acct>/<app>/config.json`, and decrypts
+its `kind:"secret"` entries with `CARLOS_SECRETS_KEY` (sourced from
+`host.env`, alongside `CARLOS_RELEASE_PUBKEY` — both are read by
+`carlos-adopt.service`'s existing `EnvironmentFile=-/etc/carlos/host.env`,
+no unit change needed). A box with `CARLOS_SECRETS_KEY` unset simply skips
+config sync — inert until configured, the same convention every other
+optional loop in this codebase already follows.
 
 **Important: the env file the systemd unit reads is keyed by *route host*,
 not by app.** `carlos-app@.service`'s `EnvironmentFile=-/etc/carlos/apps/
