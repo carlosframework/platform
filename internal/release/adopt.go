@@ -186,6 +186,16 @@ func adoptHost(ctx context.Context, reg *registry.Registry, s Store, optDir stri
 	if ptr == nil {
 		return
 	}
+	// The nag (spec §5 "Canaries expire"): visibility only, and deliberately
+	// BEFORE the up-to-date short-circuit below — an expired canary that
+	// isn't moving (the common case: the branch shipped once and nobody
+	// touched it since) must still be seen every pass, not just the passes
+	// that happen to change something. Nothing here blocks adopt, restart or
+	// promote; it only prints.
+	if CanaryExpired(ptr, now) {
+		fmt.Printf("  %s: canary %s (%s) has been expired %s — still serving, nothing blocked\n",
+			rt.Host, ptr.Channel, ptr.Version, now.Sub(ptr.PromotedAt).Round(time.Hour))
+	}
 	channel := routeChannel(rt)
 	ver := ptr.Version
 	cur, err := LiveVersion(optDir, rt.Host)

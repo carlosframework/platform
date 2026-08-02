@@ -2,10 +2,14 @@ package release
 
 import (
 	"context"
+	"crypto/ed25519"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/carlosframework/platform/internal/registry"
 )
@@ -368,5 +372,87 @@ func TestPassFilterOnlyTouchesRoutesExtraAccepts(t *testing.T) {
 	}
 	if v, _ := LiveVersion(opt, "stable.example.com"); v != "" {
 		t.Errorf("stable.example.com live = %q, want unmoved — PassFilter must not touch a route extra rejects", v)
+	}
+}
+
+// writeBackdatedPointer signs and writes a channel pointer with an arbitrary
+// PromotedAt, bypassing Promote/signPointer's own "stamp now" behavior — the
+// only way to get an EXPIRED canary pointer into a store under test, since
+// every public promotion path stamps the real clock. Kept in this internal
+// test package (never exported) precisely because forging a pointer's lease
+// is not something production code should ever be able to do.
+func writeBackdatedPointer(t *testing.T, s Store, priv ed25519.PrivateKey, acct, app, channel, version string, promotedAt time.Time) {
+	t.Helper()
+	p := &ChannelPointer{Schema: 1, App: app, Channel: channel, Version: version, PromotedAt: promotedAt}
+	payload, err := json.MarshalIndent(p, "", "  ")
+	if err != nil {
+		t.Fatalf("marshal backdated pointer: %v", err)
+	}
+	b64 := base64.StdEncoding.EncodeToString(payload)
+	sig := ed25519.Sign(priv, []byte(b64))
+	wrapper, err := json.MarshalIndent(signedWrapper{
+		Payload: b64, Sig: base64.StdEncoding.EncodeToString(sig),
+	}, "", "  ")
+	if err != nil {
+		t.Fatalf("marshal backdated wrapper: %v", err)
+	}
+	if _, err := s.Put(context.Background(), ChannelKey(acct, app, channel), wrapper, ""); err != nil {
+		t.Fatalf("write backdated pointer: %v", err)
+	}
+}
+
+// TestPassAdoptsAnExpiredCanary pins spec §5's core promise: expiry is
+// VISIBILITY, not enforcement. A canary/* route whose pointer is well past
+// CanaryTTL must still adopt exactly like a fresh one — nothing about
+// expiry may block a repoint, a restart, or a rollback/promote (the same
+// signed-pointer plumbing every other channel uses; expiry checks nothing
+// about the ladder or the CAS path).
+func TestPassAdoptsAnExpiredCanary(t *testing.T) {
+	s := NewDirStore(t.TempDir())
+	ctx := context.Background()
+	priv, pub := testKeys(t)
+	opt := t.TempDir()
+	reg := testRegistry(t)
+
+	shipRelease(t, s, "bab", "myapp", "v1", adoptPlatform, []byte("build one"))
+	writeBackdatedPointer(t, s, priv, "bab", "myapp", "canary/x", "v1",
+		time.Now().Add(-(CanaryTTL + 30*24*time.Hour))) // long expired
+	addRoute(t, reg, "old-canary.example.com", "myapp", "canary/x", false)
+
+	var restarted []string
+	restart := func(host string) error { restarted = append(restarted, host); return nil }
+	if err := Pass(ctx, reg, s, pub, opt, restart); err != nil {
+		t.Fatalf("Pass: %v", err)
+	}
+
+	if v, _ := LiveVersion(opt, "old-canary.example.com"); v != "v1" {
+		t.Fatalf("an expired canary route did not adopt: live = %q, want v1", v)
+	}
+	if len(restarted) != 1 || restarted[0] != "old-canary.example.com" {
+		t.Fatalf("an expired canary route was not restarted: restarted = %v", restarted)
+	}
+	rt, err := reg.Get("old-canary.example.com")
+	if err != nil || rt == nil || rt.Version != "v1" {
+		t.Fatalf("registry version after adopting an expired canary = %+v, %v", rt, err)
+	}
+
+	// Promotion off (or onto) an expired canary channel is unaffected too —
+	// expiry is computed from PromotedAt at read time, never stored, so
+	// nothing about a pointer's own expiry state can gate a write to it.
+	shipRelease(t, s, "bab", "myapp", "v2", adoptPlatform, []byte("build two"))
+	if err := Promote(ctx, s, priv, "bab", "myapp", "canary/x", "v2"); err != nil {
+		t.Fatalf("promoting a new version onto an expired canary channel: %v", err)
+	}
+	p, err := Channel(ctx, s, pub, "bab", "myapp", "canary/x")
+	if err != nil {
+		t.Fatalf("Channel after re-promoting an expired canary: %v", err)
+	}
+	if p.Version != "v2" {
+		t.Fatalf("channel = %q after promote, want v2", p.Version)
+	}
+	// And the re-promotion refreshed the lease — CanaryExpired.go's whole
+	// point: an actively-updated canary never expires.
+	if CanaryExpired(p, time.Now()) {
+		t.Error("re-promoting an expired canary must refresh its lease, not leave it expired")
 	}
 }
