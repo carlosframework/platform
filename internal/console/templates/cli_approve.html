@@ -5,14 +5,16 @@
 <p class="lede">A command line asked to sign in as you.</p>
 <div class="banner">
   <p><strong>Code</strong> <code>{{.Request.UserCode}}</code></p>
-  <p><strong>Terminal</strong> {{emptyOrDash .Request.Label}}</p>
+  <p><strong>Terminal</strong> {{emptyOrDash .Request.Label}}
+     <span class="small">— this name was supplied by the machine asking. Trust
+     it only if it matches the machine in front of you.</span></p>
   <p><strong>From</strong> {{emptyOrDash .Request.RemoteAddr}}</p>
   <p class="small">Expires {{fmtTime .Request.ExpiresAt}}</p>
 </div>
-<p>Approve only if you just ran <code>carlos auth login</code> yourself, and
-the code above is the one your terminal printed. Approving gives that terminal
-your identity — every account you belong to — for {{.Days}} days. You can
-revoke it at any time from <a href="/auth/cli/tokens">command-line access</a>.</p>
+<p>Approving gives that terminal your identity — every account you belong to —
+for {{.Days}} days. You can revoke it at any time from
+<a href="/auth/cli/tokens">command-line access</a>, and a note goes to your
+Keymail inbox the moment it is issued.</p>
 <form class="signin" method="post" action="/auth/cli/approve">
   <input type="hidden" name="csrf" value="{{.CSRF}}">
   <input type="hidden" name="code" value="{{.Request.UserCode}}">
@@ -21,14 +23,23 @@ revoke it at any time from <a href="/auth/cli/tokens">command-line access</a>.</
 </form>
 {{else}}
 <p class="lede">Type the code your terminal printed.</p>
+{{if .LinkCode}}
+<div class="banner">
+  <p>The link you followed carries the code <code>{{.LinkCode}}</code>.</p>
+  <p class="small"><strong>Check it against your own screen before typing it.</strong>
+  If you did not just run <code>carlos auth login</code> yourself, or that is not
+  the code your terminal printed, close this page: somebody else is asking to
+  become you, and typing their code is what would let them.</p>
+</div>
+{{end}}
 <form class="signin" method="post" action="/auth/cli/approve">
+  <input type="text" name="code" value="" placeholder="XXXX-XXXX" autocomplete="off" spellcheck="false">
   <input type="hidden" name="csrf" value="{{.CSRF}}">
-  <input type="text" name="code" value="{{.Code}}" placeholder="XXXX-XXXX" autocomplete="off" spellcheck="false">
-  <button type="submit" name="action" value="approve">Continue</button>
+  <button type="submit" name="action" value="continue">Continue</button>
 </form>
 <p class="small">Codes look like <code>WXYZ-4823</code> and last ten minutes.
-Nothing here can be approved without one, and approving a code you did not
-generate hands your identity to whoever did.</p>
+Nothing here is ever approved by following a link — the code has to be typed,
+which means it has to be on a screen in front of you.</p>
 {{end}}
 {{template "bottom" .}}{{end}}
 
@@ -36,7 +47,8 @@ generate hands your identity to whoever did.</p>
 <h1>{{.Title}}</h1>
 {{if eq .Title "Approved"}}
 <p>Your terminal has the credential — it should say so within a couple of
-seconds. It expires in {{.Days}} days.</p>
+seconds. It expires in {{.Days}} days, and a note is on its way to your Keymail
+inbox.</p>
 <p><a href="/auth/cli/tokens">See every terminal signed in as you</a>, and
 revoke any you don't recognise.</p>
 {{else}}

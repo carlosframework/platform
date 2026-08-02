@@ -86,10 +86,20 @@ self-hoster's CLI trusts their own box.
 
 It prints a code rather than opening a browser or listening on a local port,
 because the machine that needs the credential is usually an SSH session where
-neither works. You open the printed link in whatever browser you are already
-signed in on, check the code matches, and approve. The token lands in
-`~/.carlos/credentials` (mode 0600, one entry per console origin), expires in
-90 days, and is listed with a revoke button at `/auth/cli/tokens`.
+neither works. You open `/auth/cli` in whatever browser you are already signed
+in on and **type the code** the terminal printed.
+
+Typing it is the point, not a nicety: a link that arrives one click from an
+Approve button is the device-code phishing attack (the one run at scale against
+Microsoft tenants) — an attacker starts the flow, sends you their link, and one
+click hands them a credential that acts as you. So the console never approves
+from a prefilled code, and the CLI never prints the ready-made link. When a
+token is issued, a note goes to your Keymail inbox naming the terminal, where
+it connected from, and how to revoke it.
+
+The token lands in `~/.carlos/credentials` (mode 0600, one entry per console
+origin), expires in 90 days, and is listed with a revoke button at
+`/auth/cli/tokens`.
 
     carlos auth whoami                       # who this terminal is, per the console
     carlos auth logout                       # revokes the token, then forgets it

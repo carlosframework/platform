@@ -25,6 +25,7 @@ import (
 	"context"
 	"crypto/subtle"
 	"encoding/json"
+	"fmt"
 	"log"
 	"net"
 	"net/http"
@@ -44,10 +45,18 @@ const (
 	cliStartBurst = 10
 	// cliPollBurst is per device code — a polite CLI polls every 2s, so 60 a
 	// minute is twice what the honest client needs and nowhere near a spin.
+	// It is NOT a defence on its own: the device code is chosen by the
+	// caller, so a flood simply presents a fresh key every time. cliPollIPBurst
+	// is the limit that actually bounds a flood.
 	cliPollBurst = 60
-	// cliGuessBurst bounds WRONG typed codes per session. The user code is
-	// ~39 bits with a ten-minute life; at 10 guesses a minute it is not
-	// findable in that window by any margin that matters.
+	// cliPollIPBurst bounds polling per client IP, whatever device codes it
+	// claims to hold. Roomy enough for a shared NAT with a dozen developers
+	// mid-login at once.
+	cliPollIPBurst = 240
+	// cliGuessBurst bounds WRONG typed codes, counted against the signed-in
+	// address and against the client IP. The user code is ~39 bits with a
+	// ten-minute life; at 10 guesses a minute it is not findable in that
+	// window by any margin that matters.
 	cliGuessBurst = 10
 	// cliWriteBurst bounds authenticated mutations per address.
 	cliWriteBurst = 30
@@ -60,10 +69,11 @@ const (
 // one process on one box, and reaching for a shared store here would add a
 // dependency to buy nothing.
 type rateLimiter struct {
-	mu     sync.Mutex
-	max    int
-	window time.Duration
-	hits   map[string]*rateWindow
+	mu        sync.Mutex
+	max       int
+	window    time.Duration
+	lastSweep time.Time
+	hits      map[string]*rateWindow
 }
 
 type rateWindow struct {
@@ -71,22 +81,38 @@ type rateWindow struct {
 	n     int
 }
 
+// maxRateKeys hard-bounds a limiter's map. Some limiters are keyed on
+// caller-chosen values (a device code), so "one entry per distinct key" is a
+// memory budget an attacker writes — this is where that stops.
+const maxRateKeys = 8192
+
 func newRateLimiter(max int, window time.Duration) *rateLimiter {
 	return &rateLimiter{max: max, window: window, hits: map[string]*rateWindow{}}
 }
 
 // allow records one hit and reports whether it is within the window's budget.
+//
+// The sweep runs at most once per window, NEVER per request: an O(n) walk on
+// every call — while holding this mutex, in front of a database limited to one
+// writer that every console page also queues behind — turns a flood on one
+// endpoint into a stall on the whole console. Over the hard bound the map is
+// dropped wholesale rather than walked, because under a flood of made-up keys
+// there is nothing to distinguish worth keeping, and forgetting counters is a
+// far smaller failure than freezing the site.
 func (l *rateLimiter) allow(key string, now time.Time) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	// Cheap sweep so a long-running console does not accumulate a key per IP
-	// that ever touched it. Bounded work: only when the map has grown.
-	if len(l.hits) > 4096 {
+	if now.Sub(l.lastSweep) >= l.window {
 		for k, w := range l.hits {
 			if now.Sub(w.start) > l.window {
 				delete(l.hits, k)
 			}
 		}
+		l.lastSweep = now
+	}
+	if len(l.hits) > maxRateKeys {
+		l.hits = make(map[string]*rateWindow, 64)
+		l.lastSweep = now
 	}
 	w := l.hits[key]
 	if w == nil || now.Sub(w.start) > l.window {
@@ -100,15 +126,20 @@ func (l *rateLimiter) allow(key string, now time.Time) bool {
 // cliLimits is the set of limiters the CLI endpoints share, hung off the
 // Server so a test gets a fresh set per fixture.
 type cliLimits struct {
-	start, poll, guess, write *rateLimiter
+	start, poll, pollIP, guessAddr, guessIP, write *rateLimiter
 }
 
 func newCLILimits() *cliLimits {
 	return &cliLimits{
-		start: newRateLimiter(cliStartBurst, cliRateWindow),
-		poll:  newRateLimiter(cliPollBurst, cliRateWindow),
-		guess: newRateLimiter(cliGuessBurst, cliRateWindow),
-		write: newRateLimiter(cliWriteBurst, cliRateWindow),
+		start:  newRateLimiter(cliStartBurst, cliRateWindow),
+		poll:   newRateLimiter(cliPollBurst, cliRateWindow),
+		pollIP: newRateLimiter(cliPollIPBurst, cliRateWindow),
+		// Wrong codes are counted against the signed-in ADDRESS and the client
+		// IP, never the session token: a session is re-minted by signing in
+		// again, so a token-keyed counter is one the attacker resets at will.
+		guessAddr: newRateLimiter(cliGuessBurst, cliRateWindow),
+		guessIP:   newRateLimiter(cliGuessBurst, cliRateWindow),
+		write:     newRateLimiter(cliWriteBurst, cliRateWindow),
 	}
 }
 
@@ -125,22 +156,49 @@ func (s *Server) registerCLIRoutes() {
 	s.mux.HandleFunc("POST /auth/cli/accounts", s.handleCLINewAccount)
 }
 
-// clientIP is who the rate limiter counts against. The console runs behind
-// the edge, which sets X-Forwarded-For with SetXForwarded — appending the
-// real client to whatever arrived — so the LAST element is the edge's own
-// view of the peer and the only element not under the client's control.
-func clientIP(r *http.Request) string {
+// clientIP is who the rate limiter counts against.
+//
+// X-Forwarded-For is only consulted when the PEER is one we put there: the
+// edge on this box (loopback — the console listens on 127.0.0.1) or a
+// configured edge address. From anyone else the header is just a string the
+// client typed, and honouring it would let one caller present a fresh "IP"
+// per request and walk straight past every per-IP limit below.
+//
+// When the peer is trusted, the LAST element is the one to take: the edge
+// appends its own view of the peer with SetXForwarded, so everything before
+// it may have been supplied by the client.
+func (s *Server) clientIP(r *http.Request) string {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		host = r.RemoteAddr
+	}
+	if !s.trustsProxy(host) {
+		return host
+	}
 	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
 		parts := strings.Split(xff, ",")
 		if ip := strings.TrimSpace(parts[len(parts)-1]); ip != "" {
 			return ip
 		}
 	}
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err != nil {
-		return r.RemoteAddr
-	}
 	return host
+}
+
+// trustsProxy reports whether a peer is allowed to speak for somebody else.
+func (s *Server) trustsProxy(host string) bool {
+	ip := net.ParseIP(host)
+	if ip == nil {
+		return false
+	}
+	if ip.IsLoopback() {
+		return true // the edge, on this box, which is the only deployment shape
+	}
+	for _, e := range s.cfg.EdgeIPs {
+		if other := net.ParseIP(strings.TrimSpace(e)); other != nil && other.Equal(ip) {
+			return true
+		}
+	}
+	return false
 }
 
 // ---- JSON plumbing ----------------------------------------------------------
@@ -204,14 +262,19 @@ func (s *Server) cliUser(w http.ResponseWriter, r *http.Request) (string, bool) 
 
 // ---- the flow ---------------------------------------------------------------
 
-// cleanLabel bounds and de-fangs what a terminal calls itself. It is rendered
-// on the approval page (auto-escaped there) and stored; control characters
-// would let a caller scribble on an operator's terminal when it is echoed
-// back by the CLI.
+// cleanLabel bounds and de-fangs what a terminal calls itself.
+//
+// PRINTABLE ASCII ONLY, which is stricter than it looks like it needs to be.
+// This is the one field on the approval page a human is asked to recognise —
+// "is that my terminal?" — and it is chosen by whoever is asking for the
+// credential. Allowing the full printable Unicode range would allow
+// right-to-left overrides and zero-width joiners, which exist precisely to
+// make a string render as something other than what it is. A label is
+// user@host; nobody needs U+202E in one.
 func cleanLabel(in string) string {
 	var b strings.Builder
 	for _, r := range in {
-		if r < 0x20 || r == 0x7f {
+		if r < 0x20 || r > 0x7e {
 			continue
 		}
 		b.WriteRune(r)
@@ -233,7 +296,7 @@ func (s *Server) handleCLIStart(w http.ResponseWriter, r *http.Request) {
 	if !readJSON(w, r, &req) {
 		return
 	}
-	ip := clientIP(r)
+	ip := s.clientIP(r)
 	if !s.cli.start.allow(ip, time.Now()) {
 		jsonError(w, http.StatusTooManyRequests, "too many login attempts from here — wait a minute and try again")
 		return
@@ -264,9 +327,13 @@ func (s *Server) handleCLIPoll(w http.ResponseWriter, r *http.Request) {
 	if !readJSON(w, r, &req) {
 		return
 	}
-	// Keyed on the device code, not the IP: two terminals behind one NAT must
-	// not throttle each other, and a device code is exactly one flow.
-	if !s.cli.poll.allow(hashToken(req.DeviceCode), time.Now()) {
+	// Both keys, and the IP one first. The device code is chosen by the
+	// caller, so a per-code limit alone is no limit at all — every made-up
+	// code is a fresh budget, and a fresh map entry. The per-code limit still
+	// earns its place: it stops one honest-but-broken client spinning, without
+	// two developers behind one NAT throttling each other.
+	now := time.Now()
+	if !s.cli.pollIP.allow(s.clientIP(r), now) || !s.cli.poll.allow(hashToken(req.DeviceCode), now) {
 		jsonError(w, http.StatusTooManyRequests, "polling too fast")
 		return
 	}
@@ -282,19 +349,81 @@ func (s *Server) handleCLIPoll(w http.ResponseWriter, r *http.Request) {
 		out["address"] = addr
 		out["expires_at"] = time.Now().Add(CLITokenTTL).UTC().Format(time.RFC3339)
 		out["console"] = s.cfg.Origin
+		go s.notifyCLIIssued(addr, token)
 	}
 	writeJSON(w, http.StatusOK, out)
+}
+
+// notifyCLIIssued tells the human, in their own Keymail inbox, that a terminal
+// now holds their identity — naming it, where it dialled from, and how to kill
+// it.
+//
+// This is the control that makes a phished approval DETECTABLE. Every other
+// defence in this flow is preventive and therefore fallible; a message that
+// arrives whether or not the approval was a good idea is what turns "somebody
+// has been me for two months" into "I revoked that within the hour". Same
+// sealed-envelope channel as sign-in confirmations and invites — the platform
+// still emails nobody.
+//
+// Off the request goroutine on purpose: a slow Keymail must never stall the
+// poll the CLI is waiting on. Issuance has already happened and the request row
+// is burnt, so a CLI that gave up would otherwise leave a token nobody
+// collected. Best-effort throughout — a user who has never completed the OAuth
+// ceremony has no grant to send with, and that is not a reason to fail a login.
+func (s *Server) notifyCLIIssued(address, rawToken string) {
+	defer func() {
+		if s.cliNotified != nil {
+			s.cliNotified <- struct{}{}
+		}
+	}()
+	grant, err := s.store.GrantToken(address)
+	if err != nil || grant == "" {
+		return
+	}
+	label, from := "", ""
+	if toks, err := s.store.CLITokens(address); err == nil {
+		for _, t := range toks {
+			if t.ID == hashToken(rawToken) {
+				label, from = t.Label, t.RemoteAddr
+			}
+		}
+	}
+	if label == "" {
+		label = "(unnamed terminal)"
+	}
+	if from == "" {
+		from = "an address the console could not determine"
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	if _, err := s.km.SendApp(ctx, grant, address,
+		"A command line signed in as you on the CARLOS platform",
+		"A terminal was just approved to act as "+address+" on the CARLOS platform.\n\n"+
+			"  terminal: "+label+"\n"+
+			"  from:     "+from+"\n"+
+			"  when:     "+time.Now().UTC().Format("2006-01-02 15:04 UTC")+"\n\n"+
+			"It can do anything you can do from the command line, for the next "+
+			fmt.Sprint(int(CLITokenTTL/(24*time.Hour)))+" days.\n\n"+
+			"If that was you running `carlos auth login`, nothing to do.\n\n"+
+			"If it was NOT you — if you clicked a link somebody sent you — revoke it now:\n\n"+
+			s.cfg.Origin+"/auth/cli/tokens\n"); err != nil {
+		log.Printf("console: could not notify %s of a CLI token issue: %v", address, err)
+	}
 }
 
 // cliPage is the approval and tokens pages' data. It embeds page so the
 // shared chrome ("top"/"bottom") keeps working unchanged.
 type cliPage struct {
 	page
-	Code    string
-	Console string // this deployment's origin — the -console the CLI needs
-	Request *CLIAuthRequest
-	Tokens  []CLIToken
-	Days    int
+	Code string // the code the human typed, echoed back into the form
+	// LinkCode is the code carried by the ?code= in the URL they followed.
+	// Shown ONLY as something to check against the terminal's screen — never
+	// prefilled into the form, never resolved. See handleCLIApprovePage.
+	LinkCode string
+	Console  string // this deployment's origin — the -console the CLI needs
+	Request  *CLIAuthRequest
+	Tokens   []CLIToken
+	Days     int
 }
 
 func (s *Server) renderCLI(w http.ResponseWriter, status int, name string, p cliPage) {
@@ -309,6 +438,17 @@ func (s *Server) renderCLI(w http.ResponseWriter, status int, name string, p cli
 // goes to the front page to sign in and re-opens the link — the code is in
 // their terminal, so nothing is lost, and the console never carries a pending
 // approval through an authentication it has not finished.
+//
+// IT DELIBERATELY DOES NOT ACT ON ?code=. Not to resolve it, not to look it
+// up, and above all not to render an Approve button for it. A prefilled code
+// that arrives one click from approval is the device-code phishing attack that
+// has been run at scale against Microsoft tenants: the attacker starts the
+// flow, sends the victim the ready-made link with a plausible pretext, and one
+// click binds a 90-day credential — held by the attacker — to the victim's
+// identity. Requiring the code to be TYPED is what breaks it: to type it you
+// have to be reading it off a terminal you started, and a code you cannot see
+// is one you cannot transcribe. The value from the URL is shown only as
+// something to check against your screen, never as something to submit.
 func (s *Server) handleCLIApprovePage(w http.ResponseWriter, r *http.Request) {
 	addr, raw, ok := s.session(r)
 	if !ok {
@@ -317,21 +457,23 @@ func (s *Server) handleCLIApprovePage(w http.ResponseWriter, r *http.Request) {
 	}
 	p := cliPage{page: page{Title: "Approve a terminal", Address: addr, CSRF: raw},
 		Days: int(CLITokenTTL / (24 * time.Hour))}
-	p.Code = NormalizeUserCode(r.URL.Query().Get("code"))
-	if p.Code != "" {
-		req, err := s.store.CLIAuthByUserCode(p.Code, time.Now())
-		if err != nil {
-			p.Error = "That code has expired or was already used. Run `carlos auth login` again for a fresh one."
-		} else {
-			p.Request = req
-		}
-	}
+	// Echoed for comparison only — no store lookup, which also means this page
+	// is not an oracle for enumerating live codes.
+	p.LinkCode = NormalizeUserCode(r.URL.Query().Get("code"))
 	s.renderCLI(w, http.StatusOK, "cli_approve", p)
 }
 
-// handleCLIApprove is the decision. Session-gated and CSRF-checked with the
-// double-submitted session token, exactly like every other mutation here: a
-// cross-site POST that could approve a terminal would be the whole attack.
+// handleCLIApprove is both steps a human takes, distinguished by action:
+//
+//	continue  — a typed code is looked up and the terminal asking is DESCRIBED
+//	            (label, where it dialled from, when it expires)
+//	approve   — the decision, on a code the human has now both typed and seen
+//	            described
+//	deny      — "that wasn't me", which is final
+//
+// All three are session-gated and CSRF-checked with the double-submitted
+// session token, exactly like every other mutation here: a cross-site POST
+// that could approve a terminal would be the whole attack.
 func (s *Server) handleCLIApprove(w http.ResponseWriter, r *http.Request) {
 	addr, raw, ok := s.session(r)
 	if !ok {
@@ -343,34 +485,66 @@ func (s *Server) handleCLIApprove(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	code := NormalizeUserCode(r.FormValue("code"))
-	deny := r.FormValue("action") == "deny"
+	action := r.FormValue("action")
+	now := time.Now()
 	p := cliPage{page: page{Title: "Approve a terminal", Address: addr, CSRF: raw},
 		Code: code, Days: int(CLITokenTTL / (24 * time.Hour))}
-	now := time.Now()
-	var err error
-	if deny {
-		err = s.store.DenyCLIAuth(code, now)
-	} else {
-		err = s.store.ApproveCLIAuth(code, addr, now)
+
+	// Wrong codes are counted wherever a code is resolved, and against both
+	// the signed-in address and the client IP. The exposure this bounds is not
+	// the obvious one: guessing somebody else's PENDING code and approving it
+	// binds THEIR terminal to YOUR address, which is the inverted-payoff half
+	// of this flow and the reason the counter has to exist even though ~39
+	// bits in ten minutes is not findable.
+	badCode := func() bool {
+		ip := s.clientIP(r)
+		okAddr := s.cli.guessAddr.allow(addr, now)
+		okIP := s.cli.guessIP.allow(ip, now)
+		return okAddr && okIP
 	}
-	if err != nil {
-		// Only WRONG codes are counted: a human who mistypes twice and then
-		// gets it right is not an attacker, but a script working through the
-		// code space only ever lands here.
-		if !s.cli.guess.allow(hashToken(raw), now) {
-			s.renderMessage(w, r, http.StatusTooManyRequests, "Too many attempts",
-				"Too many bad login codes. Wait a minute, then try again.")
+	tooMany := func() {
+		s.renderMessage(w, r, http.StatusTooManyRequests, "Too many attempts",
+			"Too many bad login codes. Wait a minute, then try again.")
+	}
+
+	switch action {
+	case "approve", "deny":
+		var err error
+		if action == "deny" {
+			err = s.store.DenyCLIAuth(code, now)
+		} else {
+			err = s.store.ApproveCLIAuth(code, addr, now)
+		}
+		if err != nil {
+			if !badCode() {
+				tooMany()
+				return
+			}
+			p.Error = "That code has expired or was already used. Run carlos auth login again for a fresh one."
+			s.renderCLI(w, http.StatusOK, "cli_approve", p)
 			return
 		}
-		p.Error = "That code has expired or was already used. Run `carlos auth login` again for a fresh one."
+		p.Title = "Approved"
+		if action == "deny" {
+			p.Title = "Denied"
+		}
+		s.renderCLI(w, http.StatusOK, "cli_decided", p)
+	default:
+		// "continue": describe the terminal, then let the human decide.
+		req, err := s.store.CLIAuthByUserCode(code, now)
+		if err != nil {
+			if !badCode() {
+				tooMany()
+				return
+			}
+			p.Error = "No login is waiting on that code — check what your terminal printed. " +
+				"Codes last ten minutes."
+			s.renderCLI(w, http.StatusOK, "cli_approve", p)
+			return
+		}
+		p.Request = req
 		s.renderCLI(w, http.StatusOK, "cli_approve", p)
-		return
 	}
-	p.Title = "Approved"
-	if deny {
-		p.Title = "Denied"
-	}
-	s.renderCLI(w, http.StatusOK, "cli_decided", p)
 }
 
 // handleCLITokens lists the signed-in user's own CLI credentials. Per USER,
@@ -482,8 +656,12 @@ func (s *Server) handleCLINewAccount(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	a, err := s.mintAccount(ctx, name, addr)
 	if err != nil {
+		// Logged, not returned: every other failure in this console answers a
+		// caller with a fixed sentence and keeps the detail on the box. A
+		// mint failure is a bucket error, and bucket errors carry key names,
+		// endpoints and occasionally credentials-adjacent text.
 		log.Printf("console: cli mint account for %s: %v", addr, err)
-		jsonError(w, http.StatusBadGateway, "could not create the account: "+err.Error())
+		jsonError(w, http.StatusBadGateway, "could not create the account — try again")
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{

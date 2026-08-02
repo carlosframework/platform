@@ -6,10 +6,11 @@
 {{if .Tokens}}
 <div class="tablewrap">
 <table>
-  <tr><th>Terminal</th><th>Signed in</th><th>Last used</th><th>Expires</th><th></th></tr>
+  <tr><th>Terminal</th><th>From</th><th>Signed in</th><th>Last used</th><th>Expires</th><th></th></tr>
   {{range .Tokens}}
   <tr>
     <td>{{emptyOrDash .Label}}</td>
+    <td>{{emptyOrDash .RemoteAddr}}</td>
     <td>{{fmtTime .CreatedAt}}</td>
     <td>{{if .LastUsed.IsZero}}—{{else}}{{fmtTime .LastUsed}}{{end}}</td>
     <td>{{fmtTime .ExpiresAt}}</td>
@@ -25,7 +26,9 @@
 </table>
 </div>
 <p class="small">Revoking is immediate: that terminal's next command fails and
-it has to log in again. Tokens expire on their own after {{.Days}} days.</p>
+it has to log in again. Tokens expire on their own after {{.Days}} days. The
+name and the address are what the machine asking told us — if a row here is
+not a terminal you recognise, revoke it.</p>
 {{else}}
 <p>No terminals are signed in as you.</p>
 <pre><code>carlos auth login -console {{.Console}}</code></pre>

@@ -151,6 +151,9 @@ func createAccountInBucket(regPath, name, owner string) {
 // instant it exists — rather than "once something materializes it", which is the
 // gap that produced accounts nobody could reach.
 func createAccountViaConsole(cred *credential, regPath, name string) {
+	if warn := credentialPermWarning(); warn != "" {
+		fmt.Fprintln(os.Stderr, warn)
+	}
 	c := newConsoleClient(cred.Console, cred.Token)
 	var out struct {
 		ID    int64  `json:"id"`

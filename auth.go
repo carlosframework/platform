@@ -37,6 +37,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -312,7 +313,23 @@ func normalizeConsole(in string) (string, error) {
 	if u.Host == "" {
 		return "", fmt.Errorf("%q has no host", in)
 	}
+	// http is for a console on this machine and nowhere else. Over http the
+	// login flow hands a 90-day bearer token to anyone on the path, and a
+	// typo'd or attacker-supplied http:// origin is a credential posted in
+	// clear text to a stranger.
+	if u.Scheme == "http" && !isLoopbackHost(u.Hostname()) {
+		return "", fmt.Errorf("%q is http:// but not local — a login token would cross the network in clear text. Use https://", in)
+	}
 	return u.Scheme + "://" + u.Host, nil
+}
+
+// isLoopbackHost reports whether a URL host is this machine.
+func isLoopbackHost(host string) bool {
+	if host == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 // ---- talking to the console -------------------------------------------------
@@ -418,18 +435,36 @@ func defaultLabel() string {
 	return name + "@" + host
 }
 
-// pollWait bounds what a console can ask the CLI to sleep for. A console we
-// are about to trust with our identity is not one we need to defend against
-// hard, but an unbounded sleep from a JSON field is still not something to
-// hand a program.
+// Bounds on what a console can talk this process into doing. It is a console
+// we are about to trust with our identity, so this is not a threat model so
+// much as a refusal to turn two JSON fields into a CPU burner: a zero interval
+// is a hot loop, and an enormous expires_in is a hot loop that never ends.
+const (
+	minPollWait  = time.Second
+	maxPollWait  = 30 * time.Second
+	maxLoginWait = 15 * time.Minute
+)
+
+// pollWait bounds the sleep between polls, floor included: interval 0 must
+// never mean "spin".
 func pollWait(seconds int) time.Duration {
-	if seconds < 0 {
-		seconds = 0
+	d := time.Duration(seconds) * time.Second
+	if d < minPollWait {
+		return minPollWait
 	}
-	if seconds > 30 {
-		seconds = 30
+	if d > maxPollWait {
+		return maxPollWait
 	}
-	return time.Duration(seconds) * time.Second
+	return d
+}
+
+// loginDeadline bounds how long the CLI waits overall, whatever expires_in says.
+func loginDeadline(now time.Time, expiresIn int) time.Time {
+	d := time.Duration(expiresIn) * time.Second
+	if d <= 0 || d > maxLoginWait {
+		d = maxLoginWait
+	}
+	return now.Add(d)
 }
 
 func authLogin(out io.Writer, args []string) error {
@@ -461,20 +496,27 @@ func authLogin(out io.Writer, args []string) error {
 	if start.DeviceCode == "" || start.UserCode == "" {
 		return fmt.Errorf("%s did not return a login code — is that a CARLOS console?", base)
 	}
-	link := start.VerifyURIFull
+	// The BARE verification URI plus the code, never the ready-made
+	// ?code=… link, even though the console offers one.
+	//
+	// A link that lands one click from an Approve button is the whole
+	// device-code phishing attack: an attacker starts this flow, sends you
+	// their link, and one click hands them a 90-day credential that acts as
+	// you. The console refuses to approve from a prefilled code for that
+	// reason, and printing the complete URL here would teach people that
+	// following such a link is the normal way to do this — which is exactly
+	// the habit the attack needs. Type the code.
+	link := start.VerifyURI
 	if link == "" {
-		link = base + "/auth/cli?code=" + url.QueryEscape(start.UserCode)
+		link = base + "/auth/cli"
 	}
 	// Printed, never opened: this frequently runs over SSH, where opening a
 	// browser would open it on the wrong machine.
 	fmt.Fprintf(out, "\nOpen this in a browser signed in to %s:\n\n    %s\n\n", base, link)
-	fmt.Fprintf(out, "and check it shows the code    %s\n\n", start.UserCode)
+	fmt.Fprintf(out, "and type this code:\n\n    %s\n\n", start.UserCode)
 	fmt.Fprintf(out, "Waiting for approval (this code expires in %d minutes)…\n", start.ExpiresIn/60)
 
-	deadline := time.Now().Add(time.Duration(start.ExpiresIn) * time.Second)
-	if start.ExpiresIn <= 0 {
-		deadline = time.Now().Add(10 * time.Minute)
-	}
+	deadline := loginDeadline(time.Now(), start.ExpiresIn)
 	wait := pollWait(start.Interval)
 	for time.Now().Before(deadline) {
 		time.Sleep(wait)
@@ -516,6 +558,12 @@ func authLogin(out io.Writer, args []string) error {
 				Label: *label, CreatedAt: now, ExpiresAt: expires})
 			if err := f.save(); err != nil {
 				return fmt.Errorf("storing the credential: %w", err)
+			}
+			// Checked here as well as in whoami: this is the moment a bearer
+			// token first exists on this machine, and a pre-existing file with
+			// loose permissions is exactly when to say so.
+			if warn := credentialPermWarning(); warn != "" {
+				fmt.Fprintln(out, warn)
 			}
 			fmt.Fprintf(out, "\nLogged in to %s as %s.\n", base, poll.Address)
 			fmt.Fprintf(out, "Token stored in %s (mode 0600); it expires %s.\n",

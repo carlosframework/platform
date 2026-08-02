@@ -112,6 +112,10 @@ type Server struct {
 	instances *instanceFetcher
 	secure    bool       // Secure cookies iff the origin is https
 	cli       *cliLimits // rate limits on the CLI-identity endpoints (authcli.go)
+	// cliNotified, when non-nil, is signalled after each CLI-token issuance
+	// notification attempt. Tests only — the send is off the request
+	// goroutine, and a test that asserted on it without this would be racing.
+	cliNotified chan struct{}
 }
 
 // NewServer wires a server over an opened Store, loading (or minting) the
