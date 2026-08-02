@@ -57,7 +57,11 @@ console-less self-hoster is unaffected by any of this.
 Every account has at least one owner; the last one can be neither removed nor
 demoted (transfer first).
 
-**In the console.** The account switcher sits top left on every account page.
+**In the console.** The account switcher sits top left on every account page,
+where the wordmark used to be: a dropdown whose trigger names the account you
+are in, listing the accounts you are a member of and linking to the
+**New account** screen at `/accounts/new`. It is a `<details>` disclosure, so
+it is keyboard-operable and works with scripting off.
 URLs are explicit and shareable — `/a/<sqid>/apps/<app>` — so a link a
 teammate opens lands where you meant; `/` redirects to the account you were
 last in (or your first membership, or one minted on the spot). A signed-in
