@@ -383,6 +383,16 @@ func (s *Server) mintAccount(ctx context.Context, name, ownerAddr string) (*Acco
 		return nil, err
 	}
 	if err := s.store.CreateAccount(id, sqid, name, ownerAddr, now); err != nil {
+		// The manifest already landed, so the id is claimed and there is now an
+		// account in the bucket with no console row and no owner. It is
+		// unreachable rather than dangerous (no membership means no access, and
+		// materialization gives it no members either), and the next mint simply
+		// takes the id after it. But without this line the only trace is a 500
+		// in the user's browser: name the sqid so the stranded account can be
+		// found and either adopted with `console member -add … -role owner` or
+		// deleted from the bucket.
+		log.Printf("console: minted account %s (id %d, %q) into the bucket but could not record it "+
+			"locally: %v — accounts/%s/account.json is stranded with no owner", sqid, id, name, err, sqid)
 		return nil, err
 	}
 	if err := s.store.SetLastAccount(ownerAddr, id); err != nil {

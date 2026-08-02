@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/carlosframework/platform/internal/console"
@@ -62,17 +63,35 @@ func runMember(args []string) {
 		if len(pos) != 1 {
 			log.Fatal(memberUsage)
 		}
-		sqid = pos[0]
+		sqid = strings.TrimSpace(pos[0])
 	default:
 		if len(pos) != 2 {
 			log.Fatal(memberUsage)
 		}
-		address, sqid = pos[0], pos[1]
+		typed := pos[0]
+		sqid = strings.TrimSpace(pos[1])
+		// Lowercased and trimmed before ANY store call — every other address
+		// path in the console does the same (sign-in, invite), and the
+		// memberships primary key is literal text with no COLLATE NOCASE, so
+		// case is the difference between a row and no row. Two ways an
+		// unnormalized address here goes wrong, both silent:
+		//
+		//   1. `member -add James@Keymail.dev bab` would report "added as
+		//      owner" while writing a row the real session — which signs in as
+		//      james@keymail.dev — can never match. The operator walks away
+		//      believing access was restored when it was not, which is the
+		//      worst possible failure for a tool whose whole job is fixing
+		//      authorization.
+		//   2. A case-typo'd second owner row would inflate the store's
+		//      last-owner count, letting `member -remove` take away the only
+		//      owner anybody can actually sign in as while the guard reports
+		//      another still exists.
+		address = strings.ToLower(strings.TrimSpace(typed))
 		// Same shape check the sign-in form makes: a membership for an address
 		// keymail could never authenticate is a grant nobody can claim, and a
 		// silent typo here is a member who "was added" and cannot get in.
 		if !console.ValidAddress(address) {
-			log.Fatalf("%q is not a keymail address — expected <user>@<host>, e.g. paul@keymail.dev", address)
+			log.Fatalf("%q is not a keymail address — expected <user>@<host>, e.g. paul@keymail.dev", typed)
 		}
 	}
 

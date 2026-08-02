@@ -137,6 +137,92 @@ func TestMemberVerbRefusesToStrandAnAccount(t *testing.T) {
 	}
 }
 
+// Addresses are case-insensitive identities, but the memberships primary key
+// is literal text with no COLLATE NOCASE — so an unnormalized address here
+// writes a row nobody's session can ever match, while the verb cheerfully
+// reports success. That is the worst failure available to a tool whose entire
+// job is repairing authorization: the operator walks away believing access was
+// restored.
+func TestMemberVerbNormalizesTheAddress(t *testing.T) {
+	bin := buildConsole(t)
+	tmp := t.TempDir()
+	dbPath := filepath.Join(tmp, "console.db")
+	run := runner(t, bin, "CONSOLE_DB="+dbPath)
+
+	st, err := console.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateAccount(console.OpsAccountID, "bab", "ops", "paul@keymail.dev", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	st.Close()
+
+	if out, err := run("member", "-add", "  James@Keymail.dev ", "bab", "-role", "owner"); err != nil {
+		t.Fatalf("member -add: %v\n%s", err, out)
+	}
+	// The address the real session presents is the lowercase one.
+	if role := roleOf(t, dbPath, console.OpsAccountID, "james@keymail.dev"); role != console.RoleOwner {
+		t.Fatalf("role for the lowercase address = %q, want owner — the row is unreachable", role)
+	}
+	// And it is ONE row, not two: the mixed-case form resolves to the same
+	// membership, so re-adding it is the no-op it looks like.
+	out, err := run("member", "-add", "JAMES@keymail.dev", "bab", "-role", "owner")
+	if err != nil {
+		t.Fatalf("re-add in another case: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "already") {
+		t.Errorf("a case variant created a second membership: %s", out)
+	}
+	if out, _ := run("member", "-list", "bab"); strings.Contains(out, "James@Keymail.dev") ||
+		strings.Contains(out, "JAMES@keymail.dev") {
+		t.Errorf("member list shows an unnormalized address: %s", out)
+	}
+	// Removal normalizes too, or the tool cannot undo what it just did.
+	if out, err := run("member", "-remove", "James@Keymail.dev", "bab"); err != nil {
+		t.Fatalf("member -remove: %v\n%s", err, out)
+	}
+	if role := roleOf(t, dbPath, console.OpsAccountID, "james@keymail.dev"); role != "" {
+		t.Errorf("role after case-variant removal = %q, want none", role)
+	}
+}
+
+// The second way an unnormalized address breaks things: a case-typo'd
+// duplicate would count as a second owner, so the last-owner guard would let
+// the only owner anybody can sign in as be removed while reporting that
+// another remains. Normalizing collapses the duplicate and the invariant holds.
+func TestMemberVerbCaseVariantCannotFakeASecondOwner(t *testing.T) {
+	bin := buildConsole(t)
+	tmp := t.TempDir()
+	dbPath := filepath.Join(tmp, "console.db")
+	run := runner(t, bin, "CONSOLE_DB="+dbPath)
+
+	st, err := console.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateAccount(42, "cdef", "Kass", "solo@keymail.dev", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	st.Close()
+
+	if out, err := run("member", "-add", "Solo@Keymail.dev", "cdef", "-role", "owner"); err != nil {
+		t.Fatalf("member -add: %v\n%s", err, out)
+	}
+	members := membersOf(t, dbPath, 42)
+	if len(members) != 1 {
+		t.Fatalf("account has %d members, want 1 — a case variant became a second owner: %+v",
+			len(members), members)
+	}
+	out, err := run("member", "-remove", "solo@keymail.dev", "cdef")
+	if err == nil {
+		t.Fatalf("removed the only functionally reachable owner: %s", out)
+	}
+	if !strings.Contains(out, "last owner") {
+		t.Errorf("refusal does not explain itself: %s", out)
+	}
+}
+
 // A typo must name what it looked for, not just fail. These commands get run
 // at 2am against a production box.
 func TestMemberVerbRejectsBadArguments(t *testing.T) {
@@ -219,6 +305,20 @@ func TestMemberVerbAdministersABucketOnlyAccount(t *testing.T) {
 	if err != nil || acct == nil || acct.ID != id || acct.Name != "Kass" {
 		t.Fatalf("materialized account = %+v (%v), want id %d named Kass", acct, err, id)
 	}
+}
+
+func membersOf(t *testing.T, dbPath string, accountID int64) []console.Account {
+	t.Helper()
+	st, err := console.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	members, err := st.Members(accountID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return members
 }
 
 func roleOf(t *testing.T, dbPath string, accountID int64, address string) string {
