@@ -113,7 +113,10 @@ func runMember(args []string) {
 	}
 	if acct == nil {
 		log.Fatalf("no account %q: nothing with that sqid in %s, and no %s in the deployment bucket — "+
-			"create one with: carlos accounts create -name <name>",
+			// -owner is required there, and naming it here matters: a command
+			// printed without it fails, and the flag is the whole reason this
+			// verb is no longer a mandatory follow-up step.
+			"create one with: carlos accounts create -name <name> -owner <address>",
 			sqid, envOr("CONSOLE_DB", "/data/console/console.db"), console.AccountManifestKey(sqid))
 	}
 

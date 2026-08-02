@@ -365,8 +365,30 @@ SELECT ?, address, ?, ? FROM users WHERE operator != 0`,
 	// app physically lives, and claiming them keeps two accounts from minting
 	// the same name before the migration moves them. `console migrate-app` is
 	// what re-homes them afterwards.
+	//
+	// The NOT IN is not a tidy-up — it is the fix for a bug that was live on the
+	// flagship, and it was found by running the migration in production, not by
+	// reading this code. `carlos accounts migrate` + `console migrate-app` moved
+	// jelly out of ops into account bac. The migration deliberately leaves the
+	// legacy grant readable (see the note above about not deleting the owners
+	// table). The next console RESTART ran this statement, found a grant for
+	// "jelly", found no jelly row in OPS — because it had just been moved out —
+	// and inserted one. The same app then existed in two accounts at once, and
+	// kass and keymail were lined up for the same on the following restart. The
+	// migration was being undone, indefinitely, by restarting the console; it
+	// took a hand-deleted row and hand-revoked grants to stop it.
+	//
+	// ON CONFLICT could never have caught this: the primary key is
+	// (account_id, app), so an ops row and a bac row for the same app do not
+	// conflict — they are, by the schema's own rules, two different apps. The
+	// claim has to be conditioned on the app name being unclaimed EVERYWHERE,
+	// which is what the backfill actually means: take the names nothing has
+	// placed yet. An app that already has a row somewhere has been placed, and
+	// the row that placed it is the authority — never this sweep.
 	if _, err := tx.Exec(`INSERT OR IGNORE INTO apps (app, account_id, created_by, created_at)
-SELECT app, ?, MIN(address), ? FROM owners GROUP BY app`, OpsAccountID, now.Unix()); err != nil {
+SELECT o.app, ?, MIN(o.address), ? FROM owners o
+WHERE o.app NOT IN (SELECT app FROM apps)
+GROUP BY o.app`, OpsAccountID, now.Unix()); err != nil {
 		return nil, err
 	}
 	// Who is left over: grant holders who are not operators and hold no ops
@@ -424,8 +446,15 @@ func grantHolderAdvice(holders []GrantHolder) string {
 		}
 		fmt.Fprintf(&b, "%s (%s)", h.Address, strings.Join(h.Apps, " "))
 	}
-	b.WriteString(". Give each one their own with: carlos accounts create -name <name> " +
-		"&& console member -add <address> <sqid> -role owner " +
+	// Two commands, not three: `accounts create -owner` now records the owner in
+	// the account manifest and the console materializes it into an owner
+	// membership, so the `console member -add … -role owner` step this advice
+	// used to carry is gone. It was never optional — an operator who skipped it
+	// got an account nobody could open, which is exactly what happened on the
+	// flagship — and the surest way to stop a step being skipped is to not need
+	// it. The -owner flag is REQUIRED, so it has to appear here or the copied
+	// command fails.
+	b.WriteString(". Give each one their own with: carlos accounts create -name <name> -owner <address> " +
 		"&& console migrate-app -app <app> -to <sqid>")
 	return b.String()
 }
@@ -492,12 +521,17 @@ func (s *Store) CreateAccount(id int64, sqid, name, ownerAddress string, now tim
 // created the row.
 //
 // Unlike CreateAccount it deliberately creates no membership, and that is not
-// an oversight: `carlos accounts create` records no owner anywhere, so the
-// console has nobody to name. Inventing one — the invoking operator, the first
-// user, anyone — would be minting authority out of thin air over an account
-// this box knows nothing about. An ownerless row is honest, harmless (no
-// membership means no access), and exactly what `console member -add <addr>
-// <sqid> -role owner` is for.
+// an oversight: this call knows only what a manifest's identity fields say.
+// Inventing an owner — the invoking operator, the first user, anyone — would be
+// minting authority out of thin air over an account this box knows nothing
+// about. An ownerless row is honest and harmless (no membership means no
+// access).
+//
+// Where the owner DOES come from is the manifest's own `owner` field, applied
+// separately by AdoptManifestOwner, so identity and authority stay two distinct
+// decisions: a manifest with a broken owner still materializes an account, and
+// an old manifest with no owner at all still materializes exactly as it did
+// before the field existed.
 //
 // INSERT OR IGNORE, never REPLACE: an account the console already knows must
 // keep its id, its name and its members.
@@ -509,6 +543,71 @@ func (s *Store) EnsureAccount(id int64, sqid, name string, created time.Time) (a
 	}
 	n, err := res.RowsAffected()
 	return n > 0, err
+}
+
+// AdoptManifestOwner turns an account manifest's `owner` field into the owner
+// membership — the console half of the fix for a PRODUCTION failure, found by
+// running the migration on the flagship and not by reading this code.
+//
+// What happened: `carlos accounts create` recorded an owner nowhere at all. The
+// bucket manifest and the registry row both landed, and the account had no
+// members. Membership IS authorization here, so after kass and keymail were
+// migrated into fresh accounts the operator could not open either of them in
+// the console — the account existed, held the apps, and had no door. The only
+// way in was a `console member -add … -role owner` that nothing told anybody to
+// run.
+//
+// The carlos binary still does not open this database — that boundary is
+// deliberate and was enforced in an earlier review. Instead the manifest, which
+// is already the one place account identity crosses between the CLI, the
+// console and every box, now carries the intended owner, and this is where the
+// console reads it.
+//
+// It fills a VACANCY and nothing else. The manifest is re-read on every console
+// start, so treating it as an instruction would make it a standing grant: an
+// address removed by an operator would come back on the next restart, which is
+// precisely the shape of the app-backfill bug this same production run turned
+// up. So: an account that already has ANY owner is left completely alone, and
+// only an ownerless one is filled. Returns whether it wrote anything.
+//
+// This is the SECOND of two independent guards, and deliberately not the load
+// bearing one. The manifest is not write-once — it can be rewritten by anyone
+// with bucket write access — so the caller only ever invokes this on the pass
+// that first creates the account row (see materializeOwner). That structural
+// rule is what stops a rewritten manifest granting authority; this vacancy
+// check is what stops a race between the row insert and this write, and what
+// keeps the function safe to reason about on its own.
+//
+// The named address may already be a plain member (an accepted invite always
+// grants member) — then they are promoted, rather than the account gaining a
+// second row for the same person.
+func (s *Store) AdoptManifestOwner(accountID int64, address string, now time.Time) (bool, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	// Re-counted INSIDE the transaction rather than trusting HasOwner: that one
+	// is an optimization, this one is the rule, and a concurrent `console member
+	// -add … -role owner` must not be able to slip between the two.
+	var owners int
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM memberships WHERE account_id = ? AND role = ?`,
+		accountID, RoleOwner).Scan(&owners); err != nil {
+		return false, err
+	}
+	if owners > 0 {
+		return false, nil
+	}
+	if _, err := tx.Exec(`INSERT INTO memberships (account_id, address, role, added_at)
+VALUES (?, ?, ?, ?)
+ON CONFLICT(account_id, address) DO UPDATE SET role = excluded.role`,
+		accountID, address, RoleOwner, now.Unix()); err != nil {
+		return false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // AccountBySqid returns the account with that public identity, or (nil, nil)

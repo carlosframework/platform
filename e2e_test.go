@@ -696,8 +696,36 @@ func TestAccountsCLI(t *testing.T) {
 	}
 	reg.Close()
 
+	// FOUND IN PRODUCTION: create used to record an owner NOWHERE, so the
+	// accounts kass and keymail were migrated into had no members — and
+	// membership is authorization, so the operator could not open either one in
+	// the console. -owner is required, and its absence has to name the flag
+	// rather than print a shrug.
+	failed := exec.Command(carlosBin, "accounts", "create", "-registry", regPath, "-name", "Kass")
+	failed.Env = env
+	refusal, err := failed.CombinedOutput()
+	if err == nil {
+		t.Fatalf("accounts create with no -owner succeeded — that is the ownerless account bug:\n%s", refusal)
+	}
+	if !strings.Contains(string(refusal), "-owner") {
+		t.Errorf("refusal does not name the flag to pass:\n%s", refusal)
+	}
+	// And it refused BEFORE minting: a rejected create must not burn an id or
+	// leave a half-made account in the bucket.
+	if keys, err := store.List(ctx, "accounts/"); err != nil || len(keys) != 0 {
+		t.Errorf("refused create left %v in the bucket", keys)
+	}
+	// A typo'd address is refused with the same rule the console's sign-in form
+	// uses — an owner keymail could never authenticate is a door that does not
+	// open either.
+	failed = exec.Command(carlosBin, "accounts", "create", "-registry", regPath, "-name", "Kass", "-owner", "paul")
+	failed.Env = env
+	if refusal, err := failed.CombinedOutput(); err == nil {
+		t.Errorf("accounts create accepted the non-address owner %q:\n%s", "paul", refusal)
+	}
+
 	// create: a minted id, its frozen sqid printed for the operator to use.
-	out := run("accounts", "create", "-registry", regPath, "-name", "Kass")
+	out := run("accounts", "create", "-registry", regPath, "-name", "Kass", "-owner", "Paul@Keymail.dev")
 	m := regexp.MustCompile(`(?m)^\s*sqid:\s*(\S+)`).FindStringSubmatch(out)
 	if m == nil {
 		t.Fatalf("accounts create printed no sqid:\n%s", out)
@@ -706,9 +734,25 @@ func TestAccountsCLI(t *testing.T) {
 	if !regexp.MustCompile(`^[a-z]{3,16}$`).MatchString(sqid) {
 		t.Fatalf("created sqid = %q, want the frozen encoder's alphabet", sqid)
 	}
-	// The manifest is in the bucket — that is where identity lives.
-	if _, _, err := store.Get(ctx, "accounts/"+sqid+"/account.json"); err != nil {
+	// The manifest is in the bucket — that is where identity lives, and now
+	// where the OWNER lives too: the console materializes it into an owner
+	// membership, so the carlos binary never has to open console state.
+	body, _, err := store.Get(ctx, "accounts/"+sqid+"/account.json")
+	if err != nil {
 		t.Fatalf("create wrote no account manifest: %v", err)
+	}
+	var manifest domains.AccountManifest
+	if err := json.Unmarshal(body, &manifest); err != nil {
+		t.Fatal(err)
+	}
+	if manifest.Owner != "paul@keymail.dev" {
+		t.Errorf("manifest owner = %q, want the normalized address — the console's memberships "+
+			"key is literal text, so a mixed-case owner is an owner who cannot sign in", manifest.Owner)
+	}
+	// The operator has to be able to see, from the output alone, that the
+	// account is reachable and by whom.
+	if !strings.Contains(out, "paul@keymail.dev") {
+		t.Errorf("create does not say who owns the account:\n%s", out)
 	}
 
 	if out := run("accounts", "list", "-registry", regPath); !strings.Contains(out, sqid) ||
@@ -896,7 +940,7 @@ func TestAccountsMigrateTakesTheLiveObjects(t *testing.T) {
 	}
 	reg.Close()
 
-	out, err := run("accounts", "create", "-registry", regPath, "-name", "Kass")
+	out, err := run("accounts", "create", "-registry", regPath, "-name", "Kass", "-owner", "paul@keymail.dev")
 	if err != nil {
 		t.Fatalf("accounts create: %v\n%s", err, out)
 	}
@@ -1005,7 +1049,7 @@ func TestAccountsMigrateConvergesADivergedPointer(t *testing.T) {
 	}
 	reg.Close()
 
-	out, err := run("accounts", "create", "-registry", regPath, "-name", "Kass")
+	out, err := run("accounts", "create", "-registry", regPath, "-name", "Kass", "-owner", "paul@keymail.dev")
 	if err != nil {
 		t.Fatalf("accounts create: %v\n%s", err, out)
 	}

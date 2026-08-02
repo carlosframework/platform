@@ -74,7 +74,7 @@ func TestConsoleMintsSequentialIdsIntoTheBucket(t *testing.T) {
 	ctx := t.Context()
 	var last int64
 	for i := 0; i < 3; i++ {
-		id, sqid, err := domains.MintAccount(ctx, rel, "Account", time.Now())
+		id, sqid, err := domains.MintAccount(ctx, rel, "Account", "", time.Now())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -367,6 +367,137 @@ func TestBackfillPromotesNobodyWhenThereIsNoOperator(t *testing.T) {
 	}
 }
 
+// AdoptManifestOwner is how a bucket manifest's `owner` becomes a membership.
+// It only ever fills a VACANCY: the manifest names the account's first owner,
+// and once an account has one, membership is the console's business and a
+// re-read of a write-once object must not touch it.
+func TestAdoptManifestOwnerOnlyEverFillsAVacancy(t *testing.T) {
+	st := openTestStore(t)
+	now := time.Unix(1700000000, 0)
+
+	// The shape `carlos accounts create` leaves: a row with no members at all.
+	if _, err := st.EnsureAccount(3, "bac", "Kass", now); err != nil {
+		t.Fatal(err)
+	}
+	adopted, err := st.AdoptManifestOwner(3, "paul@keymail.dev", now)
+	if err != nil || !adopted {
+		t.Fatalf("AdoptManifestOwner = %v %v, want it to fill the vacancy", adopted, err)
+	}
+	if role, _ := st.Role(3, "paul@keymail.dev"); role != RoleOwner {
+		t.Errorf("role after adoption = %q, want owner", role)
+	}
+	// Idempotent: every console start re-reads the same manifest, so a second
+	// pass must report "nothing to do" rather than re-writing.
+	if adopted, err := st.AdoptManifestOwner(3, "paul@keymail.dev", now); err != nil || adopted {
+		t.Errorf("second adoption = %v %v, want false", adopted, err)
+	}
+
+	// An account that already has an owner is administered by the console now.
+	// A manifest naming somebody else must NOT hand them authority — that would
+	// make a write-once bucket object a standing grant, re-applied on every
+	// restart, exactly the shape of the backfill bug above.
+	if adopted, err := st.AdoptManifestOwner(3, "someone@keymail.dev", now); err != nil || adopted {
+		t.Errorf("adoption against an owned account = %v %v, want false", adopted, err)
+	}
+	if role, _ := st.Role(3, "someone@keymail.dev"); role != "" {
+		t.Errorf("a manifest gave %q to a stranger on an already-owned account", role)
+	}
+	if role, _ := st.Role(3, "paul@keymail.dev"); role != RoleOwner {
+		t.Errorf("the existing owner was changed to %q", role)
+	}
+}
+
+// The account has members but no OWNER — an invite was accepted (invites always
+// grant member) into an account `carlos accounts create` left ownerless. The
+// manifest's owner is the one the operator named, so they are promoted rather
+// than added twice.
+func TestAdoptManifestOwnerPromotesTheNamedMember(t *testing.T) {
+	st := openTestStore(t)
+	now := time.Unix(1700000000, 0)
+	if _, err := st.EnsureAccount(3, "bac", "Kass", now); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.AddMember(3, "paul@keymail.dev", RoleMember, now); err != nil {
+		t.Fatal(err)
+	}
+	adopted, err := st.AdoptManifestOwner(3, "paul@keymail.dev", now)
+	if err != nil || !adopted {
+		t.Fatalf("AdoptManifestOwner = %v %v, want the named member promoted", adopted, err)
+	}
+	if role, _ := st.Role(3, "paul@keymail.dev"); role != RoleOwner {
+		t.Errorf("role = %q, want owner", role)
+	}
+}
+
+// FOUND IN PRODUCTION, not in review — and it was undoing the migration it
+// ran alongside.
+//
+// `carlos accounts migrate` + `console migrate-app` moved jelly out of ops and
+// into account bac. The legacy `owners` grant for jelly stays readable on
+// purpose (the backfill's comment says so: the grants stay while the migration
+// is verified). The very next console RESTART re-ran this backfill, saw a grant
+// for "jelly", saw no jelly row in OPS, and created one — so the same app
+// existed in two accounts at once, and kass and keymail were queued to get the
+// same treatment on the restart after that. Every migration would have been
+// undone, indefinitely, by the ordinary act of restarting the console.
+//
+// The rule the SQL was missing: the backfill claims a name that nothing claims
+// yet. An app with a row in ANY account has already been placed — by the
+// migration, by the console, by a previous backfill — and placing it again is
+// not a claim, it is a duplicate.
+func TestBackfillNeverRecreatesAnAppThatLivesInAnotherAccount(t *testing.T) {
+	st := openTestStore(t)
+	now := time.Unix(1700000000, 0)
+	const migrated = int64(3)
+	if err := st.CreateAccount(migrated, "bac", "Jelly", "paul@keymail.dev", now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.CreateAppIn(migrated, "jelly", "paul@keymail.dev", now); err != nil {
+		t.Fatal(err)
+	}
+	// Exactly the live shape: the app is migrated, and its pre-accounts grant
+	// is still sitting in the owners table waiting to be revoked.
+	if err := st.GrantAt("dev@keymail.dev", "jelly", now); err != nil {
+		t.Fatal(err)
+	}
+	// A grant-only app that was never migrated still has to be claimed in ops —
+	// that is the job this function exists for, and the fix must not cost it.
+	if err := st.GrantAt("dev@keymail.dev", "toy", now); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := st.BackfillOpsMemberships(now.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+
+	if ok, err := st.HasAppIn(OpsAccountID, "jelly"); err != nil || ok {
+		t.Error("the backfill recreated jelly in ops — the migration is undone on every restart")
+	}
+	holders, err := st.AppAccounts("jelly")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(holders) != 1 || holders[0] != migrated {
+		t.Errorf("jelly is claimed by accounts %v, want only %d", holders, migrated)
+	}
+	// The surviving row is the migrated one, unchanged: same owner, same
+	// creation time. A backfill that "fixed" it by rewriting the row would be
+	// the same bug wearing a different hat.
+	var createdBy string
+	var createdAt int64
+	if err := st.db.QueryRow(`SELECT created_by, created_at FROM apps WHERE app = 'jelly'`).
+		Scan(&createdBy, &createdAt); err != nil {
+		t.Fatal(err)
+	}
+	if createdBy != "paul@keymail.dev" || createdAt != now.Unix() {
+		t.Errorf("migrated jelly row = (%s, %d), want it untouched (paul@keymail.dev, %d)",
+			createdBy, createdAt, now.Unix())
+	}
+	if ok, err := st.HasAppIn(OpsAccountID, "toy"); err != nil || !ok {
+		t.Error("a grant-only app that was never migrated lost its ops claim")
+	}
+}
+
 // The advice is the whole point of the report: an operator reading the log
 // must be able to copy three commands per person, not go and design a
 // migration. It names the apps, so nobody is left behind.
@@ -378,7 +509,12 @@ func TestGrantHolderAdviceIsCopyPasteable(t *testing.T) {
 	for _, want := range []string{
 		"2 grant holders need accounts",
 		"dev@keymail.dev", "toy", "other", "sam@keymail.dev", "blog",
-		"carlos accounts create", "console member -add", "-role owner", "console migrate-app",
+		// The -owner flag is required, so advice that omits it is advice that
+		// fails when pasted. And the `console member -add … -role owner` step is
+		// gone: the manifest owner materializes into the membership, which is
+		// the point — a step an operator can skip is a step that produces an
+		// account nobody can open, as it did in production.
+		"carlos accounts create -name <name> -owner <address>", "console migrate-app",
 	} {
 		if !strings.Contains(msg, want) {
 			t.Errorf("advice does not mention %q: %s", want, msg)

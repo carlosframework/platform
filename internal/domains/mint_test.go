@@ -76,7 +76,7 @@ func TestMintAccountLosesTheRaceAndTakesTheNextID(t *testing.T) {
 		writeManifest(t, inner, 2, domains.Sqid(2))
 	}}
 
-	id, sqid, err := domains.MintAccount(ctx, s, "Kass", time.Unix(1700000000, 0))
+	id, sqid, err := domains.MintAccount(ctx, s, "Kass", "", time.Unix(1700000000, 0))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -122,12 +122,103 @@ func TestMintAccountGivesUpLoudly(t *testing.T) {
 		writeManifest(t, inner, next, domains.Sqid(next))
 		next++
 	}}
-	_, _, err := domains.MintAccount(ctx, s, "Kass", time.Now())
+	_, _, err := domains.MintAccount(ctx, s, "Kass", "", time.Now())
 	if err == nil {
 		t.Fatal("minting against a permanently racing store succeeded")
 	}
 	if !strings.Contains(err.Error(), "account") {
 		t.Errorf("give-up error does not say what failed: %v", err)
+	}
+}
+
+// FOUND IN PRODUCTION: `carlos accounts create` recorded an owner NOWHERE, so
+// the accounts kass and keymail were migrated into were unreachable through the
+// console until someone ran `console member -add … -role owner` by hand. The
+// operator hit exactly that and could not open either account.
+//
+// The manifest is where the fix lives, because the bucket is the control plane:
+// whoever materializes the account — this box's console, or any other box's —
+// reads the same object and lands on the same owner. An account created from
+// the CLI and one created from the console now converge on the same end state.
+func TestMintAccountRecordsTheOwnerInTheManifest(t *testing.T) {
+	ctx := t.Context()
+	s := release.NewDirStore(t.TempDir())
+	_, sqid, err := domains.MintAccount(ctx, s, "Kass", "  Paul@Keymail.dev ", time.Unix(1700000000, 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _, err := s.Get(ctx, domains.AccountManifestKey(sqid))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var m domains.AccountManifest
+	if err := json.Unmarshal(body, &m); err != nil {
+		t.Fatal(err)
+	}
+	// NORMALIZED at the mint, not at the reader: the console's memberships key
+	// is literal text with no COLLATE NOCASE, so a manifest carrying
+	// "Paul@Keymail.dev" would materialize a membership the real session can
+	// never match — an owner who still cannot get in, which is the very failure
+	// this field exists to end.
+	if m.Owner != "paul@keymail.dev" {
+		t.Errorf("manifest owner = %q, want the trimmed, lowercased address", m.Owner)
+	}
+}
+
+// Absent is legal and means ownerless: every manifest written before this field
+// existed has no owner, and they must keep materializing exactly as they did.
+func TestMintAccountLeavesTheOwnerOutWhenThereIsNone(t *testing.T) {
+	ctx := t.Context()
+	s := release.NewDirStore(t.TempDir())
+	_, sqid, err := domains.MintAccount(ctx, s, "Ownerless", "", time.Unix(1700000000, 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _, err := s.Get(ctx, domains.AccountManifestKey(sqid))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(body), "owner") {
+		t.Errorf("manifest carries an owner key for an ownerless account: %s", body)
+	}
+}
+
+// A manifest owner that keymail could never authenticate is a grant nobody can
+// claim — the same reason `console member` refuses a malformed address. Caught
+// at the MINT, because the manifest is written once and read forever: a bad
+// address here is permanent, and the id it consumed is not reusable.
+func TestMintAccountRefusesAnUnusableOwner(t *testing.T) {
+	ctx := t.Context()
+	for _, bad := range []string{"paul", "@keymail.dev", "paul@", "paul @keymail.dev"} {
+		s := release.NewDirStore(t.TempDir())
+		if _, _, err := domains.MintAccount(ctx, s, "Kass", bad, time.Now()); err == nil {
+			t.Errorf("MintAccount with owner %q succeeded", bad)
+		}
+		// And nothing was written: a refused mint must not burn an id or leave
+		// an account behind.
+		if keys, err := s.List(ctx, "accounts/"); err != nil || len(keys) != 0 {
+			t.Errorf("owner %q left %v in the bucket", bad, keys)
+		}
+	}
+}
+
+// One rule, in one place. The console's sign-in form, `console member -add` and
+// now `carlos accounts create` must all accept and reject the same strings —
+// an address one of them takes and another refuses is a membership somebody
+// can create and nobody can use.
+func TestAddressNormalizationAndValidity(t *testing.T) {
+	if got := domains.NormalizeAddress("  Paul@Keymail.dev\n"); got != "paul@keymail.dev" {
+		t.Errorf("NormalizeAddress = %q", got)
+	}
+	for _, ok := range []string{"paul@keymail.dev", "a@b"} {
+		if !domains.ValidAddress(ok) {
+			t.Errorf("ValidAddress(%q) = false", ok)
+		}
+	}
+	for _, bad := range []string{"", "paul", "@keymail.dev", "paul@", "paul@key mail.dev"} {
+		if domains.ValidAddress(bad) {
+			t.Errorf("ValidAddress(%q) = true", bad)
+		}
 	}
 }
 

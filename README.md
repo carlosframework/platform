@@ -71,13 +71,19 @@ Clicking it while signed in as that address creates the membership.
 **From the CLI.** Every app verb takes `-account`, a sqid or a name,
 defaulting to `ops`:
 
-    carlos accounts create -name Kass        # mints the id, writes the manifest
+    carlos accounts create -name Kass -owner paul@keymail.dev
     carlos accounts list                     # sqid, name, app count
     carlos ship -account kass -app blog ...
     carlos add -account kass -app blog blog.example.com
 
 An exact sqid wins; otherwise a unique name match; an ambiguous name lists the
 candidates and refuses rather than guessing which tenant you meant.
+
+`-owner` is required and is recorded in the account manifest, which the console
+materializes into the account's first owner membership. Membership *is*
+authorization here, so an account created without one exists, holds its apps,
+and cannot be opened by anybody — a state the flagship reached for real during
+the multi-account migration.
 
 **Bucket layout, and the migration.** App objects live under
 `apps/<account-sqid>/<app>/…`, and that key path *is* the app→account linkage
