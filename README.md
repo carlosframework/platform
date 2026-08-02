@@ -86,12 +86,18 @@ Moving an app is a verb:
 
     carlos accounts migrate -app kass -to <sqid> -dry-run   # prints the plan
     carlos accounts migrate -app kass -to <sqid>
+    console migrate-app -app kass -to <sqid>                # on the console's box
 
-It copies the objects and re-stamps the app's routes. **It never deletes a
-legacy object.** Deleting them — and removing the fallback code — is a
-separate operator step, gated on verification: every channel pointer must
-resolve from the qualified keys with the fallback disabled, and one adopt pass
-must be a no-op, first.
+It copies the objects and re-stamps the app's routes. The console keeps its
+own app→account row — console state is the console's authority, and the
+carlos binary deliberately never opens its database — so `console
+migrate-app` completes the move; `carlos accounts migrate` prints that exact
+command when it finishes. Both halves are idempotent.
+
+**It never deletes a legacy object.** Deleting them — and removing the
+fallback code — is a separate operator step, gated on verification: every
+channel pointer must resolve from the qualified keys with the fallback
+disabled, and one adopt pass must be a no-op, first.
 
 ## Domains
 
