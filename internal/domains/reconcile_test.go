@@ -106,17 +106,25 @@ func TestReconcileMintsPlatformDomainUnderOps(t *testing.T) {
 	}
 }
 
-func TestReconcileUsesManifestAccount(t *testing.T) {
+// The registry no longer invents account ids (multi-account spec §1: the
+// bucket assigns, the registry materializes), so a manifest naming an account
+// the bucket has never described mints NOTHING — a guessed sqid would be a
+// platform domain nobody can ever reproduce after a rebuild. The source route
+// is still stamped with what the manifest says.
+//
+// NOTE (task 1 of 8): task 4 replaces name-keyed manifests entirely with
+// accounts/<sqid>/account.json + key-path linkage; this test goes with them.
+func TestReconcileWillNotMintUnderAnUnmaterializedAccount(t *testing.T) {
 	s, reg := dirStore(t), regWith(t, registry.Route{Host: "kass.training", Kind: "instance",
 		App: "kass", Status: "ready", Addr: "127.0.0.1:9000"})
 	manifest(t, s, "kass", "paul", "paul@keymail.dev")
 	if err := domains.Reconcile(ctx, s, reg, cfg(t)); err != nil {
 		t.Fatal(err)
 	}
-	// paul is the first ensured account after ops: id 2 → frozen sqid "bac".
-	got := mustGet(t, reg, "kass.bac.oncarlos.test")
-	if !got.Platform || got.Account != "paul" {
-		t.Errorf("minted route = %+v", got)
+	for _, host := range []string{"kass.bab.oncarlos.test", "kass.bac.oncarlos.test"} {
+		if rt, err := reg.Get(host); err != nil || rt != nil {
+			t.Errorf("minted %s under a guessed identity: %+v %v", host, rt, err)
+		}
 	}
 	if src := mustGet(t, reg, "kass.training"); src.Account != "paul" {
 		t.Errorf("source route account not stamped from manifest: %+v", src)
@@ -404,8 +412,8 @@ func TestReconcileInertWithoutAppsDomain(t *testing.T) {
 	if !reflect.DeepEqual(before, after) {
 		t.Errorf("unconfigured Reconcile changed the registry:\nbefore %+v\nafter  %+v", before, after)
 	}
-	if id, _ := reg.AccountID("paul"); id != 0 {
-		t.Error("unconfigured Reconcile read a manifest and minted an account")
+	if accts, _ := reg.Accounts(); len(accts) != 1 {
+		t.Errorf("unconfigured Reconcile materialized accounts: %+v (want only ops)", accts)
 	}
 }
 

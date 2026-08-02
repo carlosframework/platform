@@ -87,10 +87,12 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 			log.Printf("domains: skipping %s: malformed manifest: %v", key, err)
 			continue
 		}
-		if _, err := reg.EnsureAccount(m.Account); err != nil {
-			log.Printf("domains: ensure account %q: %v", m.Account, err)
-			continue
-		}
+		// NOTE (multi-account, task 1 of 8): the registry no longer assigns
+		// account ids, so a manifest naming an account by NAME can no longer
+		// materialize one — the id has to come from the bucket. Until task 4
+		// replaces this whole block with the accounts/<sqid>/account.json
+		// reader, a named account is only usable if it is already materialized;
+		// anything else falls through to ops.
 		accountOf[app] = m.Account
 		for i := range routes {
 			if routes[i].App != app || routes[i].Account == m.Account {
@@ -346,14 +348,25 @@ func appAccount(routes []registry.Route, accountOf map[string]string, app string
 	return "ops"
 }
 
-// accountSqid resolves an account name to its frozen sqid, creating the
-// account row if needed (idempotent — the row is the sqid's anchor).
+// accountSqid resolves an account NAME to its frozen sqid by looking it up
+// among the accounts the bucket has already materialized. It never creates a
+// row: ids belong to the bucket (spec §1). An unknown name is an error, so
+// nothing ever mints under a guessed identity.
+//
+// NOTE (multi-account, task 1 of 8): task 4 replaces name-keyed lookup
+// entirely — the app→account linkage becomes the bucket key path, which
+// carries the sqid directly.
 func accountSqid(reg *registry.Registry, name string) (string, error) {
-	id, err := reg.EnsureAccount(name)
+	accts, err := reg.Accounts()
 	if err != nil {
 		return "", err
 	}
-	return Sqid(id), nil
+	for _, a := range accts {
+		if a.Name == name {
+			return a.Sqid, nil
+		}
+	}
+	return "", fmt.Errorf("no account named %q is materialized", name)
 }
 
 // firstReadyUpstream picks the deterministic upstream a minted domain

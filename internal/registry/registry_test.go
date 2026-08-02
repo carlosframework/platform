@@ -1,6 +1,7 @@
 package registry
 
 import (
+	"os"
 	"path/filepath"
 	"testing"
 )
@@ -208,24 +209,87 @@ func openTestRegistry(t *testing.T) *Registry {
 	return reg
 }
 
-// The ops account is the migration's own row — id 1, always, on every
-// deployment — so platform-domain sqids for CLI-added apps are stable without
-// any console ever existing. EnsureAccount must be an idempotent
-// upsert-by-name that never collides with it.
-func TestOpsAccountExistsAndEnsureIsIdempotent(t *testing.T) {
+// The durability property this whole multi-account spec exists for: the id
+// is minted OUTSIDE the registry (by the console, into the bucket), so a
+// registry rebuilt from scratch re-materializes the SAME id — and therefore
+// the same sqid, and therefore the same platform domains. The old
+// AUTOINCREMENT+EnsureAccount shape failed exactly here: ids were assigned in
+// bucket-listing order, so a rebuild silently re-homed every platform domain.
+func TestAccountsMaterializeIdenticallyAfterRebuild(t *testing.T) {
+	dir := t.TempDir()
+	r1, err := Open(filepath.Join(dir, "registry.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r1.PutAccount(793481920157, "kqmv", "Kass"); err != nil {
+		t.Fatal(err)
+	}
+	r1.Close()
+	// Rebuild from scratch — the id comes from the bucket, so it must survive.
+	os.Remove(filepath.Join(dir, "registry.db"))
+	r2, err := Open(filepath.Join(dir, "registry.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r2.Close()
+	if err := r2.PutAccount(793481920157, "kqmv", "Kass"); err != nil {
+		t.Fatal(err)
+	}
+	id, name, err := r2.AccountBySqid("kqmv")
+	if err != nil || id != 793481920157 || name != "Kass" {
+		t.Fatalf("rebuild lost identity: id=%d name=%q err=%v", id, name, err)
+	}
+}
+
+// The ops account is the migration's own row — id 1, sqid "bab", always, on
+// every deployment — so platform-domain sqids for CLI-added apps are stable
+// without any console ever existing.
+func TestOpsAccountIsAlwaysOne(t *testing.T) {
 	reg := openTestRegistry(t)
-	id, err := reg.AccountID("ops")
-	if err != nil || id != 1 {
-		t.Fatalf("ops account: id=%d err=%v, want 1", id, err)
+	id, name, err := reg.AccountBySqid("bab")
+	if err != nil || id != 1 || name != "ops" {
+		t.Fatalf("ops: id=%d name=%q err=%v, want 1/ops", id, name, err)
 	}
 	// Absent is 0, nil — not an error: "no such account" is an answer.
-	if id, err := reg.AccountID("nobody"); err != nil || id != 0 {
-		t.Fatalf("AccountID(absent) = %d, %v; want 0, nil", id, err)
+	if id, _, err := reg.AccountBySqid("nosuch"); err != nil || id != 0 {
+		t.Fatalf("AccountBySqid(absent) = %d, %v; want 0, nil", id, err)
 	}
-	a, _ := reg.EnsureAccount("paul")
-	b, _ := reg.EnsureAccount("paul")
-	if a != b || a == 1 {
-		t.Errorf("EnsureAccount not idempotent or collided with ops: %d %d", a, b)
+}
+
+// PutAccount is an upsert BY ID: re-materializing the same manifest is a
+// no-op, and a rename in the bucket lands without minting a second row.
+func TestPutAccountIdempotentAndRenames(t *testing.T) {
+	reg := openTestRegistry(t)
+	if err := reg.PutAccount(42, "cdef", "Old"); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.PutAccount(42, "cdef", "New"); err != nil {
+		t.Fatal(err)
+	}
+	_, name, _ := reg.AccountBySqid("cdef")
+	if name != "New" {
+		t.Errorf("rename not applied: %q", name)
+	}
+	accts, _ := reg.Accounts()
+	if len(accts) != 2 { // ops + this one, no duplicate row
+		t.Errorf("want ops + one, got %d: %+v", len(accts), accts)
+	}
+}
+
+// Account names are deliberately NOT unique (spec §1): identity is the sqid,
+// so there is nothing to squat. A leftover UNIQUE(name) from the pre-sqid
+// accounts table would turn two teams both calling their account "Blog" into
+// a materialization failure.
+func TestAccountNamesNeedNotBeUnique(t *testing.T) {
+	reg := openTestRegistry(t)
+	if err := reg.PutAccount(42, "cdef", "Blog"); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.PutAccount(43, "cdeg", "Blog"); err != nil {
+		t.Fatalf("two accounts named Blog must both materialize: %v", err)
+	}
+	if id, _, _ := reg.AccountBySqid("cdeg"); id != 43 {
+		t.Errorf("second Blog lost: id=%d", id)
 	}
 }
 

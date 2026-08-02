@@ -385,10 +385,14 @@ func TestEndToEndSmoke(t *testing.T) {
 
 	// (5) Domains: an account manifest in the bucket + one reconcile pass
 	// mints the app's platform domain, and the edge serves it by Host header
-	// over the same echo backend — every app is born addressable. The
-	// manifest names the owner's address as the account (the console's claim
-	// shape); its id lands after the built-in ops (id 1), so the sqid is the
-	// frozen Sqid(2) = "bac".
+	// over the same echo backend — every app is born addressable. The account
+	// id is MATERIALIZED, never assigned (multi-account spec §1): the id comes
+	// from outside the registry, and its sqid is the frozen encoder over it.
+	const acctID = int64(793481920157)
+	acctSqid := domains.Sqid(acctID)
+	if err := reg.PutAccount(acctID, acctSqid, "paul@keymail.dev"); err != nil {
+		t.Fatalf("materialize account: %v", err)
+	}
 	if _, err := store.Put(ctx, "apps/echoapp/account.json",
 		[]byte(`{"account":"paul@keymail.dev","owner":"paul@keymail.dev"}`), ""); err != nil {
 		t.Fatalf("write account manifest: %v", err)
@@ -401,7 +405,7 @@ func TestEndToEndSmoke(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("domains.Reconcile: %v", err)
 	}
-	const platformHost = "echoapp.bac.oncarlos.test"
+	platformHost := "echoapp." + acctSqid + ".oncarlos.test"
 	prt, err := reg.Get(platformHost)
 	if err != nil {
 		t.Fatalf("get platform route: %v", err)
