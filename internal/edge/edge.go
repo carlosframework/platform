@@ -364,6 +364,9 @@ func (e *Edge) cacheMaxBody() int {
 //     private per RFC 9111 §3.5, unless Cache-Control explicitly says public,
 //     which is the app asserting the response is safe to share.
 //   - Vary: Cookie — varying by cookie would defeat correctness per-visitor.
+//   - Vary: * — RFC 9111 §4.1 / RFC 9110 §12.5.5: the response depends on
+//     something request headers can't capture, so it is never reusable from
+//     a shared cache.
 //
 // The stored TTL is clamped to DefaultCacheMaxTTL so a lost purge always
 // self-heals within a bounded window.
@@ -382,7 +385,7 @@ func (e *Edge) maybeStore(key CacheKey, rec *recordingResponseWriter) {
 	if len(rec.Header().Values("Set-Cookie")) > 0 {
 		return
 	}
-	if rec.request.Header.Get("Authorization") != "" && !hasCCDirective(cc, "public") {
+	if len(rec.request.Header.Values("Authorization")) > 0 && !hasCCDirective(cc, "public") {
 		return
 	}
 	if ttl > DefaultCacheMaxTTL {
@@ -391,7 +394,8 @@ func (e *Edge) maybeStore(key CacheKey, rec *recordingResponseWriter) {
 	vary := joinHeader(rec.Header(), "Vary")
 	if vary != "" {
 		for _, h := range strings.Split(vary, ",") {
-			if strings.EqualFold(strings.TrimSpace(h), "Cookie") {
+			h = strings.TrimSpace(h)
+			if h == "*" || strings.EqualFold(h, "Cookie") {
 				return
 			}
 		}
