@@ -557,3 +557,101 @@ func TestDryRunSelfChecks(t *testing.T) {
 		t.Errorf("dry run must attest the self-check ran: %s", buf.String())
 	}
 }
+
+// ---- Pipelines Task 5: adoption health -------------------------------------
+
+// TestAdoptionUnknownIsANull pins the honest-unknown half of the pipelines
+// spec's §5 ("adoption must actually run"): a box whose probe never managed to
+// ask systemd about the adoption timer publishes null, exactly like every
+// other unmeasured quantity in this package. The failure this guards against
+// is not a wrong reading, it is a REASSURING one — a default true would make
+// every box that can't answer look like a box that is adopting fine, which is
+// precisely the silence that let carlos-adopt.timer sit enabled-but-never-
+// started on the flagship for weeks with nothing on any page to show for it.
+func TestAdoptionUnknownIsANull(t *testing.T) {
+	b := status.CollectBox(nil, status.Probes{MachineID: "m"}, time.Now()) // nil AdoptRunning
+	if b.AdoptionRunning != nil {
+		t.Errorf("adoption_running = %v, want null — an unasked question is not a healthy answer", *b.AdoptionRunning)
+	}
+	for _, want := range []bool{true, false} {
+		got := status.CollectBox(nil, status.Probes{MachineID: "m", AdoptRunning: &want}, time.Now()).AdoptionRunning
+		if got == nil || *got != want {
+			t.Errorf("AdoptRunning=%v: adoption_running = %v, want %v", want, got, want)
+		}
+	}
+}
+
+// TestFleetAdoptionWorstOf covers the aggregate: a box that is KNOWN not to be
+// adopting is a defect the fleet number must never hide, so one false outranks
+// any number of trues; an unknown box can't be summed into a confident true,
+// so it nulls the aggregate instead; and a stale box doesn't vote at all
+// (staleness means "we no longer know", the same rule worstReplication uses).
+func TestFleetAdoptionWorstOf(t *testing.T) {
+	yes, no := true, false
+	cases := []struct {
+		name  string
+		boxes map[string]*bool // machine id -> AdoptRunning
+		stale map[string]bool  // machine id -> written 16 minutes ago
+		want  *bool
+	}{
+		{"all running", map[string]*bool{"a": &yes, "b": &yes}, nil, &yes},
+		{"one dead timer wins", map[string]*bool{"a": &yes, "b": &no}, nil, &no},
+		{"one unknown blocks a cheerful true", map[string]*bool{"a": &yes, "b": nil}, nil, nil},
+		{"a known defect beats an unknown", map[string]*bool{"a": nil, "b": &no}, nil, &no},
+		{"stale boxes do not vote", map[string]*bool{"a": &yes, "b": &no}, map[string]bool{"b": true}, &yes},
+		{"no boxes at all", nil, nil, nil},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			s := teststore(t)
+			now := time.Now()
+			for id, adopt := range c.boxes {
+				at := now
+				if c.stale[id] {
+					at = now.Add(-16 * time.Minute) // > 3 x the 5-minute period
+				}
+				b := status.CollectBox(nil, status.Probes{MachineID: id, AdoptRunning: adopt}, at)
+				if err := status.WriteBox(context.Background(), s, b); err != nil {
+					t.Fatal(err)
+				}
+			}
+			f, err := status.BuildFleet(context.Background(), s, nil, now, 5*time.Minute)
+			if err != nil {
+				t.Fatal(err)
+			}
+			switch {
+			case c.want == nil && f.AdoptionRunning != nil:
+				t.Errorf("fleet adoption_running = %v, want null", *f.AdoptionRunning)
+			case c.want != nil && f.AdoptionRunning == nil:
+				t.Errorf("fleet adoption_running = null, want %v", *c.want)
+			case c.want != nil && *f.AdoptionRunning != *c.want:
+				t.Errorf("fleet adoption_running = %v, want %v", *f.AdoptionRunning, *c.want)
+			}
+		})
+	}
+}
+
+// TestFleetBoxCarriesAdoption keeps the per-box row honest too: the fleet-wide
+// number says SOMETHING is not adopting, the boxes table says which label —
+// without it, an operator reading "not running" on a two-box fleet has to go
+// SSH into both to find out where the dead timer is.
+func TestFleetBoxCarriesAdoption(t *testing.T) {
+	s := teststore(t)
+	now := time.Now()
+	no := false
+	if err := status.WriteBox(context.Background(), s,
+		status.CollectBox(nil, status.Probes{MachineID: "dead", AdoptRunning: &no}, now)); err != nil {
+		t.Fatal(err)
+	}
+	f, err := status.BuildFleet(context.Background(), s, nil, now, 5*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(f.Boxes) != 1 {
+		t.Fatalf("boxes = %d, want 1", len(f.Boxes))
+	}
+	if f.Boxes[0].AdoptionRunning == nil || *f.Boxes[0].AdoptionRunning {
+		t.Errorf("boxes[0].adoption_running = %v, want false — the row must name the box with the dead timer",
+			f.Boxes[0].AdoptionRunning)
+	}
+}

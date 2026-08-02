@@ -1,0 +1,64 @@
+{{define "ladder"}}
+<h2>Ladder</h2>
+<p class="small">A channel is maturity, not a place: the same build climbs
+canary → edge → beta → stable, and a promotion moves a signed pointer without
+touching what any host is wired to.</p>
+<ol class="ladder">
+  {{range .Detail.Ladder}}
+  <li class="rung" id="rung-{{.Rung}}">
+    <p class="rung-name">{{.Rung}}</p>
+    {{if .Channels}}
+      {{range .Channels}}
+      <div class="rung-channel">
+        {{if .Err}}
+        <p class="error"><code>{{.Channel}}</code> — {{.Err}}</p>
+        {{else}}
+        <p><code>{{.Channel}}</code> holds <code>{{.Version}}</code>
+          <span class="small">promoted {{fmtTime .PromotedAt}}
+            {{if .Actor}}by {{.Actor}}{{else}}— by whom is not recorded, on a pointer written before the trail existed{{end}}
+            {{if .Hotfix}}· ladder bypassed (hotfix){{end}}</span></p>
+        {{end}}
+        {{if .Routes}}
+        <ul class="routes">
+          {{range .Routes}}
+          <li><a href="https://{{.Host}}">{{.Host}}</a>
+            {{if .ProdWired}}<span class="chip chip-prod">{{icon "triangle-alert"}} canary in front of everybody</span>
+            {{else if .Canary}}<span class="chip chip-canary">{{icon "flask-conical"}} canary</span>{{end}}
+          </li>
+          {{end}}
+        </ul>
+        {{else}}
+        <p class="small">No host follows this channel.</p>
+        {{end}}
+      </div>
+      {{end}}
+    {{else}}
+    <p class="small">Nothing on {{.Rung}}.</p>
+    {{end}}
+    <p class="small gate">{{.Gate}}</p>
+    {{if .Up}}
+    <div class="step">
+      {{icon "arrow-down"}}
+      {{if and .Up.Version $.CanPromote $.IsOwner}}
+      <form method="post" action="{{$.Base}}/apps/{{$.Detail.App}}/promote">
+        <input type="hidden" name="csrf" value="{{$.CSRF}}">
+        <input type="hidden" name="channel" value="{{.Up.To}}">
+        <input type="hidden" name="version" value="{{.Up.Version}}">
+        <button type="submit" class="linkish">Promote {{.Up.Version}} to {{.Up.To}}</button>
+      </form>
+      {{if .Up.StepUp}}<span class="small">— confirms with your passkey</span>{{end}}
+      {{else if .Up.Note}}
+      <span class="small">{{.Up.Note}}</span>
+      {{else}}
+      <span class="small">Promoting to {{.Up.To}} is the account owner's to do.</span>
+      {{end}}
+    </div>
+    {{end}}
+  </li>
+  {{end}}
+</ol>
+<p class="small">A canary is never refused by the ladder and never gates
+anything: it is where a change is proven before it is a candidate. Everything
+above edge is entered one rung at a time — the only bypass is
+<code>carlos promote -hotfix</code>, which says so on the pointer it moves.</p>
+{{end}}

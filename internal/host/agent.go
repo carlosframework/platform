@@ -79,6 +79,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/activator"
+	"github.com/carlosframework/platform/internal/appconfig"
 	"github.com/carlosframework/platform/internal/domains"
 	"github.com/carlosframework/platform/internal/edge"
 	"github.com/carlosframework/platform/internal/lease"
@@ -498,6 +499,11 @@ func statusLoop(reg *registry.Registry) {
 			MemFrac:   readMemFrac(),
 			DiskFrac:  readDiskFrac(),
 			Listening: wrapListeningProbe(unitBackedSockets(routes), listeningProbe),
+			// One systemctl call per 5-minute tick, asking the only question
+			// that catches an enabled-but-never-armed adoption timer — the
+			// flagship's silent no-adopt state, which nothing on any page
+			// could see before this.
+			AdoptRunning: adoptTimerActive(),
 			// LagSecs stays nil: litestream's per-DB replication lag isn't
 			// surfaced up to the agent process anywhere yet — the
 			// replication machinery (internal/lease's Replicator) lives
@@ -598,6 +604,11 @@ func openDeployStore(ctx context.Context) (release.Store, error) {
 
 // RunAdopt is the `carlos adopt` verb: one immediate adoption pass — the
 // carlos-adopt.timer unit's ExecStart, and an operator's "converge now".
+// Runs as root (see carlos-adopt.service): this is the ONLY place config
+// sync may run, because it writes /etc/carlos/apps and restarts units —
+// the same filesystem-write shape release staging needs root for, and
+// exactly what the sandboxed carlos-edge.service's in-process adopt loop
+// (ProtectSystem=strict, ReadWritePaths=/data /run/carlos only) cannot do.
 func RunAdopt(args []string) {
 	fs := flag.NewFlagSet("adopt", flag.ExitOnError)
 	regPath := fs.String("registry", filepath.Join(dataDir(), "registry.db"), "registry database")
@@ -615,6 +626,20 @@ func RunAdopt(args []string) {
 	if err != nil {
 		log.Fatalf("adopt: %v", err)
 	}
+	// Config sync is optional — inert until CARLOS_SECRETS_KEY is set, the
+	// same convention every other optional loop in this package follows. It
+	// runs before release adoption so a newly adopted route's very first
+	// start already sees its env file, and a pass carrying both a release
+	// and a config change never starts the new binary against stale config.
+	if raw := os.Getenv("CARLOS_SECRETS_KEY"); raw != "" {
+		secretsPriv, err := appconfig.ParsePrivateKey(raw, "CARLOS_SECRETS_KEY")
+		if err != nil {
+			log.Printf("adopt: config sync disabled: %v", err)
+		} else if err := appconfig.Sync(ctx, reg, store, secretsPriv, appconfig.DefaultEnvDir, restartRoute); err != nil {
+			log.Printf("adopt: config sync: %v", err)
+		}
+	}
+
 	if err := release.Pass(ctx, reg, store, pub, release.OptDir(), restartRoute); err != nil {
 		log.Fatalf("adopt: %v", err)
 	}

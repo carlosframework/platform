@@ -163,6 +163,329 @@ func runInstances(args []string) {
 	w.Flush()
 }
 
+// runRoute changes which release channel a route follows — the verb that
+// exists so "move keymail.dev off canary/keymail" or "move Tito's eighteen
+// routes off canary/platform-adoption" is a command instead of raw sqlite
+// against a production registry.
+//
+// The safety rail is the whole point: adoption reads a route's channel and
+// converges it onto whatever version that channel currently points at, so
+// repointing a route to a channel holding a DIFFERENT version than the route
+// is actually serving changes what production serves on the next
+// adopt/recheck pass. Before writing anything, this resolves what the
+// TARGET channel's signed pointer says (same env/store plumbing as
+// runAccountsMigrate/verifyMigratedPointers: CARLOS_RELEASE_PUBKEY, the
+// deployment store) and compares it — see routeVersionCheck — against what
+// the route is actually serving. Two outcomes can be written: the versions
+// agree (proceed unconditionally), or they genuinely disagree and the
+// operator passed -allow-version-change (the one thing that flag means).
+// Anything that leaves the comparison UNPROVEN — no pubkey, an unresolvable
+// channel, a bad signature — is refused with NO override: -allow-version-change
+// means "I know it's different, do it anyway," never "skip finding out."
+//
+// -app's bulk form is all-or-nothing (2026-08-02 review, CRITICAL 1): every
+// matched route's rail is resolved BEFORE any write, and a single refusal
+// aborts the whole batch with every failure printed — never a half-moved
+// app. It also excludes Platform routes with a printed reason, since a bulk
+// sweep touching every tenant's minted route in one command is a different,
+// riskier operation than "move this app's ordinary routes" — Platform
+// routes stay opt-in, one -host at a time.
+//
+// A Platform+Canary route's Channel is a harder boundary: the domains
+// reconciler's canary-minting pass (internal/domains/reconcile.go) is
+// idempotent via `followed`, a check computed from THAT ROUTE'S OWN Channel
+// column — not from the `byHost` map the same loop also sets but never
+// reads for that purpose (a claim this comment got wrong in an earlier
+// revision; re-review NEW 1 caught it). So ANY change to a Platform+Canary
+// route's channel — not only a move off canary/*, moving BETWEEN two
+// canary/* channels is just as reachable — makes `followed` false for the
+// channel it left, and the next reconcile pass re-Upserts the same host
+// from `firstReadyUpstream`, silently reverting this verb's write and
+// blanking version/status/dns/cert columns to mintedRoute's zero values.
+// platformCanaryOwnsChannel refuses this unconditionally, structurally, for
+// every candidate route in pass 1 below — not only in the -host branch —
+// so it holds even if a future change lets -app include Platform routes.
+// (A static, non-Canary Platform apex has no such trap: its idempotency
+// guard, `hasApex`, never reads Channel at all, so -host may freely repoint
+// one — though doing so while it happens to sit on a canary/* channel does
+// make that canary's own `followed` check false, which mints a fresh canary
+// host next pass. Additive, not reverted, but worth knowing.)
+func runRoute(args []string) {
+	fs := flag.NewFlagSet("route", flag.ExitOnError)
+	regPath := fs.String("registry", defaultRegistry(), "registry database")
+	host := fs.String("host", "", "the one route to repoint")
+	app := fs.String("app", "", "repoint every non-platform route of this app")
+	acctFilter := fs.String("account", "ops", `account (sqid or name) to filter -app routes by; "all" for every account`)
+	channel := fs.String("channel", "", "release channel to subscribe the route(s) to")
+	allowVersionChange := fs.Bool("allow-version-change", false,
+		"allow repointing to a channel that RESOLVES but holds a different version than the route currently serves "+
+			"(never overrides an unresolvable target, a bad signature, or a missing pubkey)")
+	dryRun := fs.Bool("dry-run", false, "run the full safety-rail check and print the plan, but write nothing")
+	fs.Parse(args)
+
+	const usage = "usage: carlos route -host <host> -channel <channel> [-registry <db>] [-allow-version-change] [-dry-run]\n" +
+		"   or: carlos route -app <app> -channel <channel> [-account <sqid|name|all>] [-registry <db>] [-allow-version-change] [-dry-run]"
+	if *host == "" && *app == "" {
+		log.Fatal(usage)
+	}
+	if *host != "" && *app != "" {
+		log.Fatal("route: -host and -app are mutually exclusive — name the one route, or the app whose routes to move\n\n" + usage)
+	}
+	if *channel == "" {
+		log.Fatal(`route: -channel is required. "" only means stable-by-default at route CREATION (carlos add) — ` +
+			"this verb sets an explicit subscription, and needs an explicit channel to set it to.")
+	}
+	if !release.ValidChannel(*channel) {
+		log.Fatalf("route: %q is not a valid channel", *channel)
+	}
+
+	r, err := registry.Open(*regPath)
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer r.Close()
+
+	var candidates []registry.Route
+	if *host != "" {
+		rt, err := r.Get(*host)
+		if err != nil {
+			log.Fatal(err)
+		}
+		if rt == nil {
+			log.Fatalf("route: no route for host %q", *host)
+		}
+		candidates = []registry.Route{*rt}
+	} else {
+		routes, err := r.List()
+		if err != nil {
+			log.Fatal(err)
+		}
+		var wantAcct string
+		if !strings.EqualFold(*acctFilter, "all") {
+			wantAcct = resolveAccount(*regPath, *acctFilter)
+		}
+		for _, rt := range routes {
+			if rt.App != *app {
+				continue
+			}
+			if wantAcct != "" && release.RouteAccount(rt) != wantAcct {
+				continue
+			}
+			if rt.Platform {
+				// A bulk sweep changing every tenant's platform-minted route
+				// in one command is a different, riskier operation than
+				// "move this app's ordinary routes" — Platform routes stay
+				// opt-in, one -host at a time. (Platform+Canary routes are
+				// refused even via -host — see platformCanaryOwnsChannel,
+				// applied structurally below for every candidate, not just
+				// here — so this exclusion is belt-and-braces for those, but
+				// load-bearing for a plain Platform apex.)
+				fmt.Printf("%s: skipped — platform-minted route; use -host %s to change it explicitly\n", rt.Host, rt.Host)
+				continue
+			}
+			candidates = append(candidates, rt)
+		}
+		if len(candidates) == 0 {
+			log.Fatalf("route: no non-platform routes for app %q (with the given -account filter, if any)", *app)
+		}
+	}
+
+	// Pass 1: resolve every candidate's rail WITHOUT writing anything. A
+	// check-then-write-per-route loop can leave an -app bulk half-repointed
+	// if a later route fails after earlier ones already wrote (CRITICAL 1) —
+	// so every route's verdict is known before the first write happens.
+	//
+	// The Platform+Canary refusal is decided HERE, for every candidate,
+	// rather than only in the -host branch above — a shared function both
+	// forms go through — so it holds structurally even though only -host can
+	// reach a Platform+Canary route today (-app already excludes every
+	// Platform route). See runRoute's doc comment for why this refusal has
+	// no override and applies to ANY channel change, not only leaving
+	// canary/*.
+	type verdictKind int
+	const (
+		vNeedsCheck    verdictKind = iota // routeVersionCheck resolves this below
+		vNoop                             // already on the target channel
+		vSafe                             // resolved: proceed unconditionally
+		vVersionChange                    // resolved, differs: overridable
+		vUnproven                         // resolved, but nothing proves what would change: never overridable
+		vPlatformOwned                    // Platform+Canary: reconciler owns this column, never overridable
+	)
+	type verdict struct {
+		rt   registry.Route
+		from string
+		kind verdictKind
+		note string
+	}
+	verdicts := make([]verdict, len(candidates))
+	anyNeedsCheck := false
+	for i, rt := range candidates {
+		from := rt.Channel
+		if from == "" {
+			from = "stable"
+		}
+		switch {
+		case from == *channel:
+			verdicts[i] = verdict{rt: rt, from: from, kind: vNoop}
+		case platformCanaryOwnsChannel(rt):
+			verdicts[i] = verdict{rt: rt, from: from, kind: vPlatformOwned, note: fmt.Sprintf(
+				"Platform+Canary route on %s — its channel is derived and re-asserted by the domains\n"+
+					"reconciler's canary-minting pass (internal/domains/reconcile.go), which is idempotent via a\n"+
+					"check on THIS route's own Channel column; any change here is silently reverted on the next\n"+
+					"reconcile pass. This verb does not own this column", from)}
+		default:
+			verdicts[i] = verdict{rt: rt, from: from, kind: vNeedsCheck}
+			anyNeedsCheck = true
+		}
+	}
+	if anyNeedsCheck {
+		// Resolved once, the same way verifyMigratedPointers does:
+		// byte/version comparison needs the public key, not the signing key
+		// — this verb never writes a release object, only the registry row.
+		// A run needing no check at all (every candidate a no-op or
+		// Platform+Canary-refused) never reaches here, so it needs no
+		// store/pubkey configured.
+		var pub ed25519.PublicKey
+		if b := strings.TrimSpace(os.Getenv("CARLOS_RELEASE_PUBKEY")); b != "" {
+			if p, perr := release.ParsePublicKey(b, "CARLOS_RELEASE_PUBKEY"); perr == nil {
+				pub = p
+			}
+		}
+		var store release.Store
+		if pub != nil {
+			store = openStore()
+		}
+		ctx := context.Background()
+		for i := range verdicts {
+			if verdicts[i].kind != vNeedsCheck {
+				continue
+			}
+			rt := verdicts[i].rt
+			note, safe, overridable := routeVersionCheck(ctx, store, pub, release.RouteAccount(rt), rt, verdicts[i].from, *channel)
+			verdicts[i].note = note
+			switch {
+			case safe:
+				verdicts[i].kind = vSafe
+			case overridable:
+				verdicts[i].kind = vVersionChange
+			default:
+				verdicts[i].kind = vUnproven
+			}
+		}
+	}
+
+	// Pass 2: any refusal aborts the WHOLE batch — print every one, write
+	// nothing.
+	var refusals []string
+	var toWrite []string
+	for _, v := range verdicts {
+		switch v.kind {
+		case vNoop:
+			// handled in the final print loop
+		case vSafe:
+			toWrite = append(toWrite, v.rt.Host)
+		case vVersionChange:
+			if *allowVersionChange {
+				toWrite = append(toWrite, v.rt.Host)
+			} else {
+				refusals = append(refusals, fmt.Sprintf("%s: %s (use -allow-version-change to override)", v.rt.Host, v.note))
+			}
+		case vUnproven:
+			refusals = append(refusals, fmt.Sprintf(
+				"%s: %s — refusing regardless of -allow-version-change: the comparison itself is unproven", v.rt.Host, v.note))
+		case vPlatformOwned:
+			refusals = append(refusals, fmt.Sprintf(
+				"%s: %s — refusing regardless of -allow-version-change: no flag overrides a column this verb does not own",
+				v.rt.Host, v.note))
+		}
+	}
+	if len(refusals) > 0 {
+		for _, msg := range refusals {
+			fmt.Fprintln(os.Stderr, msg)
+		}
+		fmt.Fprintf(os.Stderr, "route: %d of %d route(s) refused — nothing written\n", len(refusals), len(verdicts))
+		os.Exit(1)
+	}
+
+	if len(toWrite) > 0 && !*dryRun {
+		if err := r.SetChannels(toWrite, *channel); err != nil {
+			log.Fatalf("route: write: %v — nothing written; the batch is one transaction", err)
+		}
+	}
+	prefix := ""
+	if *dryRun {
+		prefix = "(dry run) "
+	}
+	for _, v := range verdicts {
+		if v.kind == vNoop {
+			fmt.Printf("%s: already following %s — nothing to do\n", v.rt.Host, *channel)
+			continue
+		}
+		fmt.Printf("%s%s: %s -> %s (%s)\n", prefix, v.rt.Host, v.from, *channel, v.note)
+	}
+}
+
+// platformCanaryOwnsChannel reports whether the domains reconciler, not this
+// verb, owns rt's Channel column: true for any Platform+Canary route. See
+// runRoute's doc comment for why — the canary-minting pass in
+// internal/domains/reconcile.go is idempotent via `followed`, a check
+// computed from THIS column, not from the `byHost` map the same loop also
+// sets but never reads for that purpose, so ANY change here (not only a move
+// off canary/*) is silently reverted on the next reconcile pass.
+func platformCanaryOwnsChannel(rt registry.Route) bool {
+	return rt.Platform && rt.Canary
+}
+
+// routeVersionCheck resolves the rail for one route: does moving it from
+// fromChannel to toChannel change what gets served?
+//
+//   - safe=true: the comparison resolved and the two sides agree — proceed
+//     unconditionally, nothing changes.
+//   - safe=false, overridable=true: the comparison resolved and the two
+//     sides genuinely disagree — -allow-version-change is the intended door.
+//   - safe=false, overridable=false: nothing here PROVES what would change
+//     (no pubkey, an unresolvable channel, a bad signature) — never
+//     overridable.
+//
+// rt.Version — stamped by the last adopt pass — is the honest "what is this
+// route actually serving" for an instance route. SetVersions is only ever
+// called for Kind == instance, though, so a static route (or an instance
+// never yet adopted) always has Version == "" — comparing that against a
+// resolved target would either garble the message or force
+// -allow-version-change unconditionally. For those, the only available proxy
+// is what the route's CURRENT channel resolves to, compared against the
+// target — both sides read through the identical release.Channel path the
+// runtime itself uses.
+func routeVersionCheck(ctx context.Context, store release.Store, pub ed25519.PublicKey, acct string, rt registry.Route, fromChannel, toChannel string) (note string, safe, overridable bool) {
+	if pub == nil {
+		return "cannot verify what the target channel serves: CARLOS_RELEASE_PUBKEY is not set", false, false
+	}
+	target, err := release.Channel(ctx, store, pub, acct, rt.App, toChannel)
+	if err != nil {
+		return fmt.Sprintf("target channel %s (%s) does not resolve: %v",
+			toChannel, release.ChannelKey(acct, rt.App, toChannel), err), false, false
+	}
+	if rt.Version != "" {
+		if target.Version == rt.Version {
+			return fmt.Sprintf("version unchanged: %s", target.Version), true, false
+		}
+		return fmt.Sprintf("version changing: %s -> %s (route is running %s, %s currently serves %s)",
+			rt.Version, target.Version, rt.Version, toChannel, target.Version), false, true
+	}
+	current, err := release.Channel(ctx, store, pub, acct, rt.App, fromChannel)
+	if err != nil {
+		return fmt.Sprintf("route has no recorded version, and its current channel %s (%s) does not resolve\n"+
+			"either, so there is nothing to compare against: %v",
+			fromChannel, release.ChannelKey(acct, rt.App, fromChannel), err), false, false
+	}
+	if current.Version == target.Version {
+		return fmt.Sprintf("version unchanged: %s (route has no adopted Version; compared %s's pointer against %s's)",
+			target.Version, fromChannel, toChannel), true, false
+	}
+	return fmt.Sprintf("version changing: %s -> %s (route has no adopted Version; %s currently serves %s, %s currently serves %s)",
+		current.Version, target.Version, fromChannel, current.Version, toChannel, target.Version), false, true
+}
+
 // accountFlags registers the -account (and its -registry seam) every app verb
 // carries. -account takes a sqid OR a name, resolved against the registry's
 // materialized accounts; it defaults to the built-in ops account, so a
@@ -268,18 +591,48 @@ func runShip(args []string) {
 	fmt.Printf("shipped %s %s (%d artifacts)\n", *app, *ver, len(files))
 }
 
+// runPromote points a channel at a shipped version, with the ladder enforced:
+// beta is entered from edge and stable from beta, so "it was signed off on
+// beta" means something. Canary channels are never refused (the fleet runs on
+// them), a repeated command is a no-op success, and -hotfix is the one
+// bypass — explicit, so it can be seen.
 func runPromote(args []string) {
 	fs := flag.NewFlagSet("promote", flag.ExitOnError)
 	app := fs.String("app", "", "app name")
+	hotfix := fs.Bool("hotfix", false, "bypass the channel ladder (recorded as a hotfix)")
 	acctOf := accountFlags(fs)
 	fs.Parse(args)
 	if *app == "" || fs.NArg() != 2 {
-		log.Fatal("usage: carlos promote -app <a> <version> <channel>")
+		log.Fatal("usage: carlos promote -app <a> [-hotfix] <version> <channel>")
 	}
-	if err := release.Promote(context.Background(), openStore(), signingKey(), acctOf(), *app, fs.Arg(1), fs.Arg(0)); err != nil {
+	version, channel := fs.Arg(0), fs.Arg(1)
+	res, err := release.PromoteOnLadder(context.Background(), openStore(), signingKey(),
+		acctOf(), *app, channel, version,
+		release.PromoteOptions{Hotfix: *hotfix, Actor: promoteActor()})
+	if err != nil {
 		log.Fatal(err)
 	}
-	fmt.Printf("promoted %s %s -> %s\n", *app, fs.Arg(0), fs.Arg(1))
+	switch {
+	case res.NoOp:
+		fmt.Printf("%s %s is already on %s — nothing to do\n", *app, version, channel)
+	case res.Hotfix:
+		fmt.Printf("promoted %s %s -> %s (HOTFIX: ladder bypassed, recorded)\n", *app, version, channel)
+	default:
+		fmt.Printf("promoted %s %s -> %s\n", *app, version, channel)
+	}
+}
+
+// promoteActor names who is promoting, for the pointer's audit trail: the
+// logged-in console identity when this terminal has one, and otherwise the
+// operator's user@host. Never fatal and never blocking — a release verb runs
+// from CI as often as from a laptop, and "we don't know who" is a worse
+// answer than "someone on this machine", but neither is worth refusing a
+// promotion over.
+func promoteActor() string {
+	if c, err := loggedInCredential(""); err == nil && c.Address != "" {
+		return c.Address
+	}
+	return defaultLabel()
 }
 
 func runChannels(args []string) {

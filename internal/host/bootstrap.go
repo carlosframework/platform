@@ -49,6 +49,42 @@ const tmpfilesConf = "d /run/carlos 0750 " + serviceUser + " " + serviceUser + "
 // replication bucket is unaffected.
 var enabledUnits = []string{"carlos-edge.service", "carlos-adopt.timer"}
 
+// systemctlPlan is the exact systemctl sequence a live bootstrap runs — and
+// the same sequence a staging run (-root <dir>) PRINTS instead of running, so
+// the two can never drift into describing different behaviour.
+//
+// Timers get an explicit `start` after the `enable`, and that line is the
+// point of this function: `systemctl enable` writes a .wants symlink and
+// stops there, which arms the timer at the NEXT boot and not a moment sooner.
+// carlos-adopt.timer sat enabled-but-inactive on the flagship for weeks for
+// exactly this reason — symlink present, nothing rebooted, no release ever
+// adopted itself, every deploy silently needing a hand-run adoption pass. A
+// re-run is harmless: starting an already-running timer is a no-op, which
+// keeps bootstrap idempotent.
+//
+// Services are deliberately NOT started. carlos-edge needs its binary at
+// /opt/carlos/carlos and /etc/carlos/host.env staged first — neither of which
+// bootstrap can do for the operator, which is why it ends by telling them to.
+// Starting timers is safe in a way starting services is not: a timer that
+// fires before the binary lands just fails one adoption pass and tries again
+// on the next tick.
+func systemctlPlan(units []string) [][]string {
+	plan := [][]string{
+		{"daemon-reload"},
+		append([]string{"enable"}, units...),
+	}
+	var timers []string
+	for _, u := range units {
+		if strings.HasSuffix(u, ".timer") {
+			timers = append(timers, u)
+		}
+	}
+	if len(timers) > 0 {
+		plan = append(plan, append([]string{"start"}, timers...))
+	}
+	return plan
+}
+
 // RunBootstrap is the `carlos bootstrap` verb. Idempotent — safe to re-run.
 func RunBootstrap(args []string) {
 	fs := flag.NewFlagSet("bootstrap", flag.ExitOnError)
@@ -61,9 +97,10 @@ func RunBootstrap(args []string) {
 
 // bootstrap provisions (or re-converges) a box under root: units into
 // <root>/etc/systemd/system, the standard dirs, the tmpfiles.d entry, and —
-// only when root is "/" — the service user, ownership, and systemctl
-// daemon-reload + enable. A non-"/" root is the staging/test path: files
-// only, with the privileged steps printed instead of run.
+// only when root is "/" — the service user, ownership, and the systemctl
+// sequence (daemon-reload, enable, and arming the timers; see systemctlPlan).
+// A non-"/" root is the staging/test path: files only, with the privileged
+// steps printed instead of run.
 func bootstrap(root string) error {
 	live := filepath.Clean(root) == "/"
 	unitDir := filepath.Join(root, "etc", "systemd", "system")
@@ -131,7 +168,14 @@ func bootstrap(root string) error {
 		fmt.Printf("bootstrap: staged under %s — on a real box (-root /) it would also:\n", root)
 		fmt.Printf("  useradd --system --user-group --no-create-home --shell /usr/sbin/nologin %s\n", serviceUser)
 		fmt.Printf("  chown -R %s:%s /data /run/carlos\n", serviceUser, serviceUser)
-		fmt.Printf("  systemctl daemon-reload && systemctl enable %s\n", strings.Join(enabledUnits, " "))
+		// Printed, never run: a staging root is how a LIVE box refreshes its
+		// unit files (pinfra's update-platform-binary.sh stages into
+		// /tmp/carlos-unitstage), so arming anything from here would reach out
+		// of the temp root and touch the running system from a command whose
+		// entire contract is "write files, change nothing".
+		for _, args := range systemctlPlan(enabledUnits) {
+			fmt.Printf("  systemctl %s\n", strings.Join(args, " "))
+		}
 		return nil
 	}
 
@@ -145,13 +189,12 @@ func bootstrap(root string) error {
 			return err
 		}
 	}
-	if err := systemctl("daemon-reload"); err != nil {
-		return err
+	for _, args := range systemctlPlan(enabledUnits) {
+		if err := systemctl(args...); err != nil {
+			return err
+		}
 	}
-	if err := systemctl(append([]string{"enable"}, enabledUnits...)...); err != nil {
-		return err
-	}
-	fmt.Printf("bootstrap: units installed, %s enabled\n", strings.Join(enabledUnits, " + "))
+	fmt.Printf("bootstrap: units installed, %s enabled (timers armed, not just symlinked)\n", strings.Join(enabledUnits, " + "))
 	fmt.Println("  next: copy the carlos binary to /opt/carlos/carlos, stage /etc/carlos/host.env, then: systemctl start carlos-edge")
 	return nil
 }

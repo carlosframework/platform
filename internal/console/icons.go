@@ -60,14 +60,34 @@ const (
 
 	// "New account", in the same column the check sits in (Lucide: plus).
 	iconPlus template.HTML = iconOpen + `<path d="M5 12h14"/><path d="M12 5v14"/></svg>`
+
+	// The step between two rungs of the ladder. It points DOWN because the
+	// ladder is drawn the way the spec draws it — canary at the top, stable
+	// at the foot — so the arrow follows the page, not the metaphor
+	// (Lucide: arrow-down).
+	iconArrowDown template.HTML = iconOpen + `<path d="M12 5v14"/><path d="m19 12-7 7-7-7"/></svg>`
+
+	// A route following a canary channel (Lucide: flask-conical).
+	iconFlask template.HTML = iconOpen +
+		`<path d="M14 2v6a2 2 0 0 0 .245.96l5.51 10.08A2 2 0 0 1 18 22H6a2 2 0 0 1-1.755-2.96l5.51-10.08A2 2 0 0 0 10 8V2"/>` +
+		`<path d="M6.453 15h11.094"/><path d="M8.5 2h7"/></svg>`
+
+	// A canary that looks production-wired — the one badge on the app page
+	// that has to stop a reader (Lucide: triangle-alert).
+	iconTriangleAlert template.HTML = iconOpen +
+		`<path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3"/>` +
+		`<path d="M12 9v4"/><path d="M12 17h.01"/></svg>`
 )
 
 // icons maps each Lucide slug to its vendored markup. Slugs are the Lucide
 // names so the mapping back to lucide.dev stays obvious.
 var icons = map[string]template.HTML{
-	"chevron-down": iconChevronDown,
-	"check":        iconCheck,
-	"plus":         iconPlus,
+	"chevron-down":   iconChevronDown,
+	"check":          iconCheck,
+	"plus":           iconPlus,
+	"arrow-down":     iconArrowDown,
+	"flask-conical":  iconFlask,
+	"triangle-alert": iconTriangleAlert,
 }
 
 // icon renders one chrome icon by its Lucide slug: {{icon "chevron-down"}}.

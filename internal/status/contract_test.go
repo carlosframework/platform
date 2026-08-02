@@ -24,7 +24,11 @@ import (
 // strings ("" for root, "fieldname" for nested, "fieldname[]" for array
 // elements); values are the allowed field names at that path.
 var allowedBoxKeys = map[string][]string{
-	"":            {"generated_at", "label", "region", "routes", "load", "capacity", "replication"},
+	// "adoption_running" is a deliberate publication (pipelines spec §5): it
+	// says whether the platform's own release-adoption timer is armed on this
+	// box. It carries no tenant, hostname or machine identity — only whether
+	// an opaquely-labelled box is picking up its own releases.
+	"":            {"generated_at", "label", "region", "routes", "load", "capacity", "replication", "adoption_running"},
 	"routes":      {"static", "resident", "hibernating", "awake", "asleep"},
 	"replication": {"healthy", "lag_seconds"},
 }
@@ -32,14 +36,14 @@ var allowedBoxKeys = map[string][]string{
 // allowedFleetKeys are THE schema for Fleet's JSON output. Same friction as
 // allowedBoxKeys: every new field is a deliberate publication decision.
 var allowedFleetKeys = map[string][]string{
-	"":                  {"generated_at", "boxes", "instances", "capacity", "apps", "apps_unlisted", "services", "replication"},
-	"boxes[]":           {"label", "region", "load", "stale", "routes"},
-	"boxes[].routes":    {"static", "resident", "hibernating", "awake", "asleep"},
-	"instances":         {"total", "static", "resident", "hibernating", "awake", "asleep"},
-	"capacity":          {"level"},
-	"apps[]":            {"name", "instances", "healthy", "channel", "version"},
-	"services[]":        {"name", "up"},
-	"replication":       {"healthy", "lag_seconds"},
+	"":               {"generated_at", "boxes", "instances", "capacity", "apps", "apps_unlisted", "services", "replication", "adoption_running"},
+	"boxes[]":        {"label", "region", "load", "stale", "routes", "adoption_running"},
+	"boxes[].routes": {"static", "resident", "hibernating", "awake", "asleep"},
+	"instances":      {"total", "static", "resident", "hibernating", "awake", "asleep"},
+	"capacity":       {"level"},
+	"apps[]":         {"name", "instances", "healthy", "channel", "version"},
+	"services[]":     {"name", "up"},
+	"replication":    {"healthy", "lag_seconds"},
 }
 
 // assertOnlyKeys walks the decoded JSON map recursively, ensuring every key
@@ -173,9 +177,10 @@ func fixtureRoutes() []registry.Route {
 // produces non-nil results. It uses values in the middle bands so that
 // load and capacity both resolve to band words (not nil).
 func fixtureProbes() status.Probes {
-	memFrac := 0.75    // Between 0.70 and 0.90 -> "busy"
-	diskFrac := 0.80   // Between 0.70 and 0.90 -> "getting-full"
-	lagSecs := int64(300)  // 5 minutes, healthy (< 15 min)
+	memFrac := 0.75       // Between 0.70 and 0.90 -> "busy"
+	diskFrac := 0.80      // Between 0.70 and 0.90 -> "getting-full"
+	lagSecs := int64(300) // 5 minutes, healthy (< 15 min)
+	adopting := true      // a real reading, so the field is scanned with a value in it
 
 	// Listening function returns true for hibernating routes, false otherwise.
 	listening := func(sock string) *bool {
@@ -188,12 +193,13 @@ func fixtureProbes() status.Probes {
 	}
 
 	return status.Probes{
-		MachineID: "test-machine-id",
-		Region:    "us-west-1",
-		MemFrac:   &memFrac,
-		DiskFrac:  &diskFrac,
-		Listening: listening,
-		LagSecs:   &lagSecs,
+		MachineID:    "test-machine-id",
+		Region:       "us-west-1",
+		MemFrac:      &memFrac,
+		DiskFrac:     &diskFrac,
+		Listening:    listening,
+		LagSecs:      &lagSecs,
+		AdoptRunning: &adopting,
 	}
 }
 

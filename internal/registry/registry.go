@@ -11,6 +11,7 @@ package registry
 
 import (
 	"database/sql"
+	"fmt"
 	"strings"
 	"time"
 
@@ -435,6 +436,73 @@ ON CONFLICT(host) DO UPDATE SET
 func (r *Registry) SetAccount(host, account string) error {
 	_, err := r.sql.Exec(`UPDATE routes SET account = ? WHERE host = ?`, account, host)
 	return err
+}
+
+// SetChannel repoints a route's release-channel subscription as a narrow
+// UPDATE (same rationale as SetAccount: a read-modify-write Upsert racing a
+// deploy's SetVersions or the activator's SetNextDue would clobber those
+// columns). Unlike SetAccount it errors when no row matched, so `carlos
+// route` can report an unknown host rather than silently doing nothing — this
+// is the one setter a human types a hostname into directly.
+func (r *Registry) SetChannel(host, channel string) error {
+	res, err := r.sql.Exec(`UPDATE routes SET channel = ? WHERE host = ?`, channel, host)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return fmt.Errorf("no route for host %q", host)
+	}
+	return nil
+}
+
+// SetChannels repoints every host in hosts to channel as ONE transaction —
+// every row moves or none do. `carlos route -app` uses this for its bulk
+// form: the caller runs every route's safety-rail check to completion FIRST
+// (see cli.go's runRoute), and only once every route has cleared it does it
+// call this to write. Without that, a check-then-write-per-route loop can
+// leave an app split across two channels the moment one route mid-batch
+// fails the rail (or the process dies mid-loop) — an app that is meant to
+// move as one unit (Tito's eighteen routes off canary/platform-adoption)
+// must never be left half-moved. Same "error on an unmatched host" contract
+// as SetChannel, but any single failure rolls the whole batch back.
+func (r *Registry) SetChannels(hosts []string, channel string) error {
+	if len(hosts) == 0 {
+		return nil
+	}
+	tx, err := r.sql.Begin()
+	if err != nil {
+		return err
+	}
+	stmt, err := tx.Prepare(`UPDATE routes SET channel = ? WHERE host = ?`)
+	if err != nil {
+		tx.Rollback()
+		return err
+	}
+	for _, h := range hosts {
+		res, err := stmt.Exec(channel, h)
+		if err != nil {
+			stmt.Close()
+			tx.Rollback()
+			return err
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			stmt.Close()
+			tx.Rollback()
+			return err
+		}
+		if n == 0 {
+			stmt.Close()
+			tx.Rollback()
+			return fmt.Errorf("no route for host %q", h)
+		}
+	}
+	stmt.Close()
+	return tx.Commit()
 }
 
 // SetDNSStatus stamps a route's DNS health verdict + check time, narrowly
