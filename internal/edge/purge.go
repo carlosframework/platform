@@ -118,20 +118,38 @@ func ListenPurge(socketPath, host string, cache *Cache) (*PurgeListener, error) 
 	return p, nil
 }
 
-// Close stops accepting purge requests and removes the socket file.
+// Close stops accepting purge requests, removes the socket file, and tears
+// down any connection already accepted before this call — in that order,
+// and both steps matter independently:
 //
-// It closes p.ln directly rather than p.srv.Close(): net/http's Server only
-// closes listeners its own Serve call has already registered (in an
-// internal map populated by Serve itself, on entry — see trackListener in
-// net/http/server.go), and ListenPurge starts that Serve in a goroutine it
-// does not wait on. A Close arriving before that goroutine has been
-// scheduled loses the race and finds nothing registered to close: Serve
-// then proceeds to Accept on a listener nobody asked it to stop, and the
-// socket file it owns is never unlinked. Closing the raw net.Listener sidesteps
-// the tracking map entirely — it always unlinks (Go's unix listener does
-// this on Close for any listener it created via Listen) and makes the
-// goroutine's next Accept fail, which ends Serve regardless of whether it
-// had reached trackListener yet.
+//  1. p.ln.Close() first, deterministically unlinking the socket file and
+//     ending Accept regardless of whether the Serve goroutine ListenPurge
+//     started has ever been scheduled. p.srv.Close() alone can't be trusted
+//     for this: net/http's Server only closes listeners its own Serve call
+//     has already registered (in an internal map populated by Serve itself,
+//     on entry — see trackListener in net/http/server.go), and a Close
+//     arriving before that goroutine runs loses the race and finds nothing
+//     registered — Serve then proceeds to Accept on a listener nobody asked
+//     it to stop, and the socket file is never unlinked. Closing the raw
+//     net.Listener sidesteps the tracking map entirely.
+//  2. p.srv.Close() second, to tear down connections ALREADY accepted
+//     before step 1 — closing only the listener stops new Accepts but does
+//     nothing to a connection already handed off to its own handler
+//     goroutine, which keeps right on serving requests over a still-open
+//     keep-alive connection. A client that pooled such a connection could
+//     otherwise keep issuing purges indefinitely after Close returned.
+//     Calling srv.Close() after p.ln is already closed is harmless: closing
+//     an already-closed (or never-registered) listener a second time is a
+//     no-op error internally, swallowed here, while every connection
+//     srv independently tracks in its own connection map — unrelated to
+//     listener registration — still gets closed as intended.
+//
+// The returned error is p.ln's — the unlink guarantee callers actually
+// depend on; srv.Close()'s error, if any, is dropped. Calling Close a
+// second time (nobody does today) returns "use of closed network
+// connection" from the second p.ln.Close().
 func (p *PurgeListener) Close() error {
-	return p.ln.Close()
+	err := p.ln.Close()
+	p.srv.Close()
+	return err
 }

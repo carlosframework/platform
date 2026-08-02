@@ -123,6 +123,54 @@ func TestListenPurgeCloseImmediatelyAfterOpenRemovesSocketFile(t *testing.T) {
 	}
 }
 
+// Close must tear down connections already accepted before it runs, not
+// just stop new ones. Closing the raw listener alone (the fix for the
+// unlink race above) only stops future Accept calls — a connection the
+// server already handed off to its own handler goroutine keeps right on
+// serving requests, since nothing told that goroutine to stop. A client
+// whose transport pooled a keep-alive connection from a purge issued before
+// Close can therefore keep issuing purges after Close returns, defeating
+// the whole point of closing the listener.
+func TestListenPurgeCloseRefusesRequestsOnAlreadyEstablishedConnections(t *testing.T) {
+	dir := t.TempDir()
+	sock := filepath.Join(dir, "instance.sock")
+	cache := NewCache(DefaultCacheMaxEntries, DefaultCacheMaxBodyBytes)
+	cache.Put(CacheKey{Host: "a.example", Method: "GET", Path: "/event"}, "", &CachedResponse{
+		StatusCode: 200, Header: http.Header{}, Body: []byte("hi"), StoredAt: time.Now(), TTL: time.Minute,
+	})
+
+	pl, err := ListenPurge(sock, "a.example", cache)
+	if err != nil {
+		t.Fatalf("ListenPurge: %v", err)
+	}
+
+	client := dialPurgeSocket(t, sock)
+	body, _ := json.Marshal(map[string]string{"path": "/event", "query": ""})
+
+	// Establish (and, via keep-alive, pool) a connection with one successful
+	// purge before Close.
+	resp, err := client.Post("http://unix/purge", "application/json", bytes.NewReader(body))
+	if err != nil {
+		t.Fatalf("first purge POST: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("first purge status = %d, want 200", resp.StatusCode)
+	}
+
+	if err := pl.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	// The SAME client — free to reuse its pooled connection from the first
+	// request — must not be able to complete a second purge after Close.
+	resp2, err := client.Post("http://unix/purge", "application/json", bytes.NewReader(body))
+	if err == nil {
+		resp2.Body.Close()
+		t.Fatal("expected a purge over a connection established before Close to fail once Close has run, got success")
+	}
+}
+
 func TestListenPurgeRemovesStaleSocketFile(t *testing.T) {
 	dir := t.TempDir()
 	sock := filepath.Join(dir, "instance.sock")
