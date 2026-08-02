@@ -496,7 +496,7 @@ func (s *Server) handleInvite(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/a/"+url.PathEscape(acct.Sqid)+"/", http.StatusSeeOther)
 	}
 	to := strings.ToLower(strings.TrimSpace(r.FormValue("address")))
-	if !validAddress(to) {
+	if !ValidAddress(to) {
 		back("err", "That doesn't look like a keymail address.")
 		return
 	}
@@ -607,7 +607,7 @@ func (s *Server) handleContinue(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/auth/signin", http.StatusSeeOther)
 		return
 	}
-	if !validAddress(addr) {
+	if !ValidAddress(addr) {
 		p := page{Title: "Sign in", Error: "That doesn't look like a keymail address — expected something like you@keymail.dev."}
 		s.render(w, http.StatusOK, "home", p)
 		return
@@ -638,7 +638,12 @@ func (s *Server) handleContinue(w http.ResponseWriter, r *http.Request) {
 	s.render(w, http.StatusOK, "check", p)
 }
 
-func validAddress(a string) bool {
+// ValidAddress is the console's one shape check on a keymail address:
+// <local>@<host>, no whitespace. Exported because the box-side verbs
+// (`console member`) must reject a typo with the SAME rule the web surface
+// uses — a membership created from the command line for an address the sign-in
+// form would refuse is a grant nobody can ever claim.
+func ValidAddress(a string) bool {
 	i := strings.LastIndex(a, "@")
 	return i > 0 && i < len(a)-1 && !strings.ContainsAny(a, " \t\r\n")
 }

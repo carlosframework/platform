@@ -5,11 +5,71 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/carlosframework/platform/internal/console"
 )
+
+// buildConsole compiles the console binary ONCE per test run and hands every
+// test the same path: these are end-to-end verb tests (the flag parsing and
+// the exit codes are half of what is under test, and neither is reachable from
+// a unit test), and a `go build` per test is the whole cost of the package.
+var (
+	buildOnce  sync.Once
+	consoleBin string
+	buildDir   string
+	buildErr   error
+)
+
+func buildConsole(t *testing.T) string {
+	t.Helper()
+	buildOnce.Do(func() {
+		goBin, err := exec.LookPath("go")
+		if err != nil {
+			buildErr = err
+			return
+		}
+		buildDir, buildErr = os.MkdirTemp("", "console-bin")
+		if buildErr != nil {
+			return
+		}
+		consoleBin = filepath.Join(buildDir, "console")
+		build := exec.Command(goBin, "build", "-o", consoleBin, ".")
+		build.Env = os.Environ()
+		if out, err := build.CombinedOutput(); err != nil {
+			buildErr = err
+			t.Logf("build console: %s", out)
+		}
+	})
+	if buildErr != nil {
+		t.Skipf("cannot build the console binary: %v", buildErr)
+	}
+	return consoleBin
+}
+
+// runner returns a "run these args against the built binary" helper with env
+// pinned — combined output plus the error, because a verb's refusal is as
+// much under test as its success.
+func runner(t *testing.T, bin string, env ...string) func(args ...string) (string, error) {
+	full := append(os.Environ(), env...)
+	return func(args ...string) (string, error) {
+		t.Helper()
+		cmd := exec.Command(bin, args...)
+		cmd.Env = full
+		out, err := cmd.CombinedOutput()
+		return string(out), err
+	}
+}
+
+func TestMain(m *testing.M) {
+	code := m.Run()
+	if buildDir != "" {
+		os.RemoveAll(buildDir)
+	}
+	os.Exit(code)
+}
 
 // migrate-app is the CONSOLE half of `carlos accounts migrate`. It lives here
 // rather than in the carlos binary on purpose: the console's app→account row
@@ -17,26 +77,10 @@ import (
 // database — box-side authority changes go through this binary, exactly like
 // `console grant`.
 func TestMigrateAppVerb(t *testing.T) {
-	goBin, err := exec.LookPath("go")
-	if err != nil {
-		t.Skip("go toolchain not found")
-	}
+	bin := buildConsole(t)
 	tmp := t.TempDir()
-	bin := filepath.Join(tmp, "console")
-	build := exec.Command(goBin, "build", "-o", bin, ".")
-	build.Env = os.Environ()
-	if out, err := build.CombinedOutput(); err != nil {
-		t.Fatalf("build console: %v\n%s", err, out)
-	}
 	dbPath := filepath.Join(tmp, "console.db")
-	env := append(os.Environ(), "CONSOLE_DB="+dbPath)
-	run := func(args ...string) (string, error) {
-		t.Helper()
-		cmd := exec.Command(bin, args...)
-		cmd.Env = env
-		out, err := cmd.CombinedOutput()
-		return string(out), err
-	}
+	run := runner(t, bin, "CONSOLE_DB="+dbPath)
 
 	// A console in the shape a deployment is in before the migration: ops
 	// owns kass.

@@ -1,0 +1,195 @@
+package main_test
+
+import (
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/carlosframework/platform/internal/console"
+)
+
+// `console member` is the box-side membership tool, and it exists because
+// there was none. Authorization is "member of the account AND the account has
+// the app", so a membership is access to EVERY app in the account — on the
+// flagship, a backfilled membership handed someone who held one grant for a
+// toy app the right to promote and roll back kass, keymail and the console
+// itself. Removing it took hand-edited SQL, because grant/revoke only ever
+// spoke the pre-accounts language. This verb is the missing half.
+func TestMemberVerb(t *testing.T) {
+	bin := buildConsole(t)
+	tmp := t.TempDir()
+	dbPath := filepath.Join(tmp, "console.db")
+	run := runner(t, bin, "CONSOLE_DB="+dbPath)
+
+	// Two accounts: ops with two owners (so one can be removed), and a
+	// single-owner account to prove the last-owner guard.
+	st, err := console.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	if err := st.CreateAccount(console.OpsAccountID, "bab", "ops", "paul@keymail.dev", now); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateAccount(42, "cdef", "Kass", "solo@keymail.dev", now); err != nil {
+		t.Fatal(err)
+	}
+	st.Close()
+
+	// -list shows who is in an account and with what role.
+	out, err := run("member", "-list", "bab")
+	if err != nil {
+		t.Fatalf("member -list: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "paul@keymail.dev") || !strings.Contains(out, "owner") {
+		t.Errorf("member -list does not show the owner: %s", out)
+	}
+
+	// -add defaults to member: the safe role. An owner is a deliberate flag.
+	if out, err := run("member", "-add", "dev@keymail.dev", "bab"); err != nil {
+		t.Fatalf("member -add: %v\n%s", err, out)
+	} else if !strings.Contains(out, "member") {
+		t.Errorf("member -add does not report the role it used: %s", out)
+	}
+	if role := roleOf(t, dbPath, console.OpsAccountID, "dev@keymail.dev"); role != console.RoleMember {
+		t.Fatalf("role after -add = %q, want member", role)
+	}
+
+	// Idempotent, and it SAYS so — an operator repeating a command must be
+	// able to tell "already done" from "just done".
+	out, err = run("member", "-add", "dev@keymail.dev", "bab")
+	if err != nil {
+		t.Fatalf("re-adding must be a no-op: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "already") {
+		t.Errorf("re-add output does not say it was already done: %s", out)
+	}
+
+	// Adding an existing member with a different role RE-ROLES them, and says
+	// that is what happened rather than silently doing nothing.
+	out, err = run("member", "-add", "dev@keymail.dev", "bab", "-role", "owner")
+	if err != nil {
+		t.Fatalf("re-role: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "owner") || strings.Contains(out, "already") {
+		t.Errorf("re-role output does not report the change: %s", out)
+	}
+	if role := roleOf(t, dbPath, console.OpsAccountID, "dev@keymail.dev"); role != console.RoleOwner {
+		t.Fatalf("role after re-role = %q, want owner", role)
+	}
+
+	// The removal the flagship needed and did not have.
+	if out, err := run("member", "-remove", "dev@keymail.dev", "bab"); err != nil {
+		t.Fatalf("member -remove: %v\n%s", err, out)
+	}
+	if role := roleOf(t, dbPath, console.OpsAccountID, "dev@keymail.dev"); role != "" {
+		t.Fatalf("role after -remove = %q, want none", role)
+	}
+
+	// Removing a non-member is a no-op that says so, not an error: the
+	// operator's intent ("they must not be in this account") is satisfied.
+	out, err = run("member", "-remove", "dev@keymail.dev", "bab")
+	if err != nil {
+		t.Fatalf("removing a non-member must not fail: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "not a member") {
+		t.Errorf("no-op removal does not say why: %s", out)
+	}
+}
+
+// An account with nobody who can administer it is unrecoverable: no one left
+// to invite, rename or delete. The store guard already refuses it; the verb's
+// job is to surface that refusal instead of swallowing it.
+func TestMemberVerbRefusesToStrandAnAccount(t *testing.T) {
+	bin := buildConsole(t)
+	tmp := t.TempDir()
+	dbPath := filepath.Join(tmp, "console.db")
+	run := runner(t, bin, "CONSOLE_DB="+dbPath)
+
+	st, err := console.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateAccount(42, "cdef", "Kass", "solo@keymail.dev", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	st.Close()
+
+	out, err := run("member", "-remove", "solo@keymail.dev", "cdef")
+	if err == nil {
+		t.Errorf("removing the last owner succeeded: %s", out)
+	}
+	if !strings.Contains(out, "last owner") {
+		t.Errorf("refusal does not explain itself: %s", out)
+	}
+	out, err = run("member", "-add", "solo@keymail.dev", "cdef", "-role", "member")
+	if err == nil {
+		t.Errorf("demoting the last owner succeeded: %s", out)
+	}
+	if !strings.Contains(out, "last owner") {
+		t.Errorf("demotion refusal does not explain itself: %s", out)
+	}
+	if role := roleOf(t, dbPath, 42, "solo@keymail.dev"); role != console.RoleOwner {
+		t.Errorf("the last owner survived as %q, want owner", role)
+	}
+}
+
+// A typo must name what it looked for, not just fail. These commands get run
+// at 2am against a production box.
+func TestMemberVerbRejectsBadArguments(t *testing.T) {
+	bin := buildConsole(t)
+	tmp := t.TempDir()
+	dbPath := filepath.Join(tmp, "console.db")
+	run := runner(t, bin, "CONSOLE_DB="+dbPath)
+
+	st, err := console.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateAccount(console.OpsAccountID, "bab", "ops", "paul@keymail.dev", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	st.Close()
+
+	for _, tc := range []struct {
+		name string
+		args []string
+		want []string
+	}{
+		{"unknown account", []string{"member", "-add", "dev@keymail.dev", "nosuch"},
+			[]string{"nosuch", "carlos accounts create"}},
+		{"malformed address", []string{"member", "-add", "dev", "bab"},
+			[]string{"dev", "@"}},
+		{"unknown role", []string{"member", "-add", "dev@keymail.dev", "bab", "-role", "admin"},
+			[]string{"admin", "owner", "member"}},
+		{"no mode", []string{"member", "dev@keymail.dev", "bab"},
+			[]string{"-add", "-remove", "-list"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			out, err := run(tc.args...)
+			if err == nil {
+				t.Fatalf("%v succeeded: %s", tc.args, out)
+			}
+			for _, want := range tc.want {
+				if !strings.Contains(out, want) {
+					t.Errorf("error does not mention %q: %s", want, out)
+				}
+			}
+		})
+	}
+}
+
+func roleOf(t *testing.T, dbPath string, accountID int64, address string) string {
+	t.Helper()
+	st, err := console.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	role, err := st.Role(accountID, address)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return role
+}
