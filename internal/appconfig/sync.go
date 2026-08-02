@@ -1,8 +1,11 @@
-// Sync is the host-side convergence sweep: for every app the box's
-// registry runs, fetch its config manifest once and materialize the
-// result into every route's EnvironmentFile. Shaped after release.Pass
-// (resolve once per group, converge once per route) but with none of that
-// function's staging/symlink/bake machinery — config isn't versioned.
+// Sync is the host-side convergence sweep: for every (app, environment) the
+// box's registry runs, resolve the merged config manifest once and
+// materialize the result into every route's EnvironmentFile. Shaped after
+// release.Pass (resolve once per group, converge once per route) but with
+// none of that function's staging/symlink/bake machinery — config isn't
+// versioned. The group is (Account, App, Environment): a route's bound
+// environment (environments.go, pipelines design §4a) is an overlay on the
+// app's default bundle, so two routes of one app can resolve differently.
 package appconfig
 
 import (
@@ -23,50 +26,102 @@ import (
 // (EnvironmentFile=-/etc/carlos/apps/%i.env, %i = route Host).
 const DefaultEnvDir = "/etc/carlos/apps"
 
-// Sync fetches apps/<acct>/<app>/config.json once per distinct
-// (Account, App) among reg's routes, then for every route running that
-// app renders <envDir>/<route.Host>.env and, if it changed, writes it and
+// Sync resolves each route's merged config once per distinct
+// (Account, App, Environment) among reg's routes, then for every route
+// renders <envDir>/<route.Host>.env and, if it changed, writes it and
 // restarts that route's unit via restart. Die-free by design, like
-// release.Pass: a fetch or render failure for one app logs and continues
-// rather than aborting the whole sweep.
+// release.Pass: a fetch or resolve failure for one app+environment logs and
+// continues rather than aborting the whole sweep.
+//
+// The cache key carries Environment as well as (Account, App) because two
+// routes of ONE app bound to different environments resolve to different
+// manifests (pipelines design §4a): keying on (acct, app) alone would render
+// whichever route was seen first into both files. Distinct environments cost
+// one extra resolve each, still one pass over the routes.
 func Sync(ctx context.Context, reg *registry.Registry, s release.Store, priv *ecdh.PrivateKey, envDir string, restart func(host string) error) error {
 	routes, err := reg.List()
 	if err != nil {
 		return err
 	}
-	type groupKey struct{ acct, app string }
-	manifests := map[groupKey]*Manifest{}
+	type groupKey struct{ acct, app, env string }
+	// A resolution is one of three states, and they are NOT interchangeable:
+	// a manifest to converge to; "this app was never configured" (nil, nil),
+	// which leaves the file alone; and "resolution failed" (nil, err), which
+	// also leaves the file alone but says so, loudly, per route. Never fold a
+	// failure into an empty manifest: an empty render differs from whatever
+	// is on disk, so it would truncate a live route's env file as root and
+	// restart the unit on it.
+	type resolution struct {
+		m   *Manifest
+		err error
+	}
+	resolved := map[groupKey]resolution{}
 	for _, rt := range routes {
 		if !syncable(rt) {
 			continue
 		}
-		k := groupKey{release.RouteAccount(rt), rt.App}
-		if _, done := manifests[k]; done {
+		k := groupKey{release.RouteAccount(rt), rt.App, rt.Environment}
+		if _, done := resolved[k]; done {
 			continue
 		}
-		// getIfExists, not Get: an app with no manifest object in the bucket
-		// at all is left entirely alone (nil manifest => skipped below), so
-		// turning this feature on does not truncate env files that are still
-		// hand-staged on the host. Get folds not-found into an empty
-		// manifest, which would be indistinguishable from a real, fully
-		// unset one — and those must converge.
-		m, found, err := getIfExists(ctx, s, k.acct, k.app)
-		if err != nil {
-			fmt.Printf("  %s/%s: config fetch failed: %v\n", k.acct, k.app, err)
-			manifests[k] = nil
+		if k.env == "" {
+			// getIfExists, not Get: an app with no manifest object in the
+			// bucket at all is left entirely alone (nil manifest => skipped
+			// below), so turning this feature on does not truncate env files
+			// that are still hand-staged on the host. Get folds not-found
+			// into an empty manifest, which would be indistinguishable from a
+			// real, fully unset one — and those must converge. LoadMerged
+			// makes the same fold for envName == "", which is why the
+			// unbound case still goes through getIfExists here.
+			m, found, err := getIfExists(ctx, s, k.acct, k.app)
+			if err != nil {
+				// Reported per route below rather than here (where PR #9
+				// printed one line per app): the operator's question on a
+				// fetch failure is which routes are now running on a stale
+				// file, and the answer is per route either way.
+				resolved[k] = resolution{err: fmt.Errorf("%s/%s: config fetch failed: %w", k.acct, k.app, err)}
+				continue
+			}
+			if !found {
+				resolved[k] = resolution{}
+				continue
+			}
+			resolved[k] = resolution{m: m}
 			continue
 		}
-		if !found {
-			manifests[k] = nil
+		// A bound environment asserts the bundle exists, so LoadMerged treats
+		// its absence as an error rather than an empty overlay — and that
+		// error must stay contained to the routes bound to it. No
+		// never-configured case here: an app can lack a default bundle and
+		// still resolve (environment-only), and if the environment itself is
+		// missing that is the error above, not silence.
+		m, err := LoadMerged(ctx, s, k.acct, k.app, k.env)
+		if err != nil || m == nil {
+			if err == nil {
+				err = fmt.Errorf("config: resolved a nil manifest for environment %q", k.env)
+			}
+			resolved[k] = resolution{err: err}
 			continue
 		}
-		manifests[k] = m
+		resolved[k] = resolution{m: m}
 	}
 	for _, rt := range routes {
 		if !syncable(rt) {
 			continue
 		}
-		m := manifests[groupKey{release.RouteAccount(rt), rt.App}]
+		r := resolved[groupKey{release.RouteAccount(rt), rt.App, rt.Environment}]
+		if r.err != nil {
+			// Loud, per route, every pass: this route is running on a stale
+			// env file until an operator fixes it. Its file is left exactly
+			// as it is — nothing below this line runs for it.
+			env := rt.Environment
+			if env == "" {
+				env = "default"
+			}
+			fmt.Printf("  %s: config unresolved (environment %q), env file left as-is: %v\n", rt.Host, env, r.err)
+			continue
+		}
+		m := r.m
 		if m == nil {
 			continue
 		}
@@ -102,6 +157,12 @@ func Sync(ctx context.Context, reg *registry.Registry, s release.Store, priv *ec
 // assumption release adoption's symlink repointing already makes), so a
 // host with zero rows is reaped immediately, with no grace period. A
 // missing or unreadable env dir just means there is nothing to reap.
+//
+// Config state is deliberately not an input here: whether an app has a
+// manifest, or whether a route's bound environment still exists in the
+// bucket, has no bearing on whether its file is orphaned. Deleting an
+// environment bundle must never delete a live route's env file — that route
+// keeps its last-good file and Sync logs the unresolved binding instead.
 func reap(routes []registry.Route, envDir string) {
 	ents, err := os.ReadDir(envDir)
 	if err != nil {
@@ -150,10 +211,12 @@ func syncable(rt registry.Route) bool {
 		(rt.Status == "" || rt.Status == "ready")
 }
 
-// syncHost converges one route's env file. It is called only for apps whose
-// manifest object really exists in the bucket, so an empty manifest here
-// means "every var was unset" and converges the file to empty — the
-// "never configured at all" case is filtered out by Sync, before this.
+// syncHost converges one route's env file. It is called only with a manifest
+// that really resolved — the object (default bundle, named environment, or
+// both) exists in the bucket — so an empty manifest here means "every var
+// was unset" and converges the file to empty. The "never configured at all"
+// and "resolution failed" cases are both filtered out by Sync, before this:
+// either one reaching here would truncate a live env file.
 func syncHost(rt registry.Route, m *Manifest, priv *ecdh.PrivateKey, envDir string, restart func(host string) error) {
 	// The host is joined into a root-written path; a registry row carrying
 	// a separator must never place a file outside envDir. Same trust level
