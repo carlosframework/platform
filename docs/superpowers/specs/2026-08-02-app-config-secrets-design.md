@@ -180,3 +180,46 @@ exists and already does the right thing once the file is real.
 - An adopt-pass integration test asserting both halves of §5: a config
   change produces the right `.env` file content and a restart; an
   unchanged config produces neither.
+
+## 8. Post-review amendments (2026-08-02)
+
+Recorded after the whole-branch review, before merge:
+
+- **Exec-backed routes are out of scope for materialization (for now).**
+  §5 reasons entirely from `carlos-app@.service`'s `EnvironmentFile`, but
+  a route with `Backing == ""` (the default, and the Eleven shape most of
+  the fleet has) runs as an exec child of the agent and reads
+  `/data/<host>.env` — a file the activator owns and that also carries
+  `CARLOS_ADMIN_TOKEN`, so it must be *merged into*, never overwritten.
+  Until that's designed, `Sync` skips exec-backed routes with a log line
+  rather than writing a file nothing reads. Extending config sync to the
+  exec backend is explicitly future work.
+- **Sync runs before release adoption in the pass**, so a newly adopted
+  route's first start already sees its env file and a pass carrying both
+  a release and a config change never starts the new binary against stale
+  config.
+- **An empty route list never reaps.** `registry.Open` silently creates an
+  empty database when handed a wrong path or an unmounted `/data`, so zero
+  routes is an easily reachable error state, not authority to delete
+  anything.
+- **Values are validated at set time** (shared predicate with `RenderEnv`):
+  systemd's EnvironmentFile parser mangles backslashes and quotes, and a
+  value that only failed at render time would stall the whole app's config
+  on every host with nothing for the operator to inspect — `secrets list`
+  deliberately never shows values.
+- **A manifest with `schema > 1` is refused, not downgraded** — on read
+  and on write-back.
+- **Key rotation stance (v1):** there is none. Values are write-only by
+  design, so rotating the keypair means re-entering every secret of every
+  app from its source of record. Acceptable for v1; a future
+  `carlos secrets rewrap -old-key` is the obvious escape hatch.
+- **Relationship to the pipelines spec:** the same-day pipelines design
+  (§4 of `2026-08-02-pipelines-design.md`) sketches a second config plane
+  — `environments/<acct>/<app>/<name>.json` bundles, materialized by the
+  activator at spawn, with secrets *referenced* rather than inlined. This
+  spec ships one inlined-(sealed)-set-per-app materialized by the adopt
+  pass, which is deliberately simpler and exists today. When a pipelines
+  slice implements environments, `apps/<acct>/<app>/config.json` (schema 1)
+  is the object it must subsume or layer beneath (e.g. as the default
+  bundle); that reconciliation is deferred to that slice, and nothing about
+  this feature's bucket layout or CLI is final beyond schema 1.

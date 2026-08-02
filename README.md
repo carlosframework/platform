@@ -152,6 +152,41 @@ fallback code — is a separate operator step, gated on verification: every
 channel pointer must resolve from the qualified keys with the fallback
 disabled, and one adopt pass must be a no-op, first.
 
+## App config & secrets
+
+Per-app config lives in the deployment bucket
+(`apps/<acct>/<app>/config.json`): plain vars via `carlos env`, secrets
+sealed client-side via `carlos secrets` — the bucket never sees plaintext.
+
+    carlos secrets genkey                            # mint CARLOS_SECRETS_KEY / CARLOS_SECRETS_PUBKEY
+    carlos env set -app keymail LOG_LEVEL=debug
+    carlos secrets set -app keymail SES_SECRET=...   # sealed with CARLOS_SECRETS_PUBKEY before upload
+    carlos secrets list -app keymail                 # key names only — a value is never readable again
+
+The keypair is the mirror image of the release signing pair:
+`CARLOS_SECRETS_PUBKEY` only encrypts and can be held widely (CI, laptops
+— write-only credentials); `CARLOS_SECRETS_KEY` decrypts and belongs in
+exactly two places, your secret manager and every host's
+`/etc/carlos/host.env`.
+
+Hosts converge during the hourly root `carlos adopt` pass: with
+`CARLOS_SECRETS_KEY` set, each pass materializes the manifest into
+`/etc/carlos/apps/<route.Host>.env` (the file `carlos-app@.service`
+already reads) and restarts routes whose file changed. With it unset,
+config sync is inert — the same convention as every other optional loop.
+
+Operational notes:
+
+- Config sync reaches **unit-backed routes only** (`Backing: "unit"`).
+  Exec-backed routes read `/data/<host>.env` and keep their hand-staged
+  files untouched; the adopt log says so per pass.
+- Migrate an app's config into the bucket *before* enabling
+  `CARLOS_SECRETS_KEY` on its hosts: once a manifest object exists for an
+  app, the bucket is authoritative for its env files (fully unset ⇒
+  converges to empty). An app with no manifest at all is left alone.
+- Values are write-only. Rotating the keypair means re-entering every
+  secret of every app from its source of record — there is no rewrap yet.
+
 ## Domains
 
 Every app has domains as a first-class concept: a **platform domain** it is
