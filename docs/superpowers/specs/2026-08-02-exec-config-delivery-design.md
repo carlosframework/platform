@@ -50,6 +50,19 @@ New file namespace: **`<DataDir>/<host>.config.env`** (production:
   read by sync, not merged into, not reaped. It remains the box-local,
   instance-owned file carrying `CARLOS_ADMIN_TOKEN` and hand-staged vars.
 
+**Accepted risk — no tenant isolation on disk.** Every exec-backed
+instance on a box runs as the same agent uid and shares the same `/data`
+directory, so `0600` only keeps *other users* out — it does not stop one
+instance from reading another instance's `.config.env` (or `.env`, or any
+other tenant's files). Any app process on the box can read every other
+app's rendered config, secrets included. This matches the pre-existing
+exposure of `<host>.env`, which already carries `CARLOS_ADMIN_TOKEN` under
+the same shared-uid model — `.config.env` doesn't newly weaken anything.
+Accepted for v1. Unit-backed routes don't have this property: each
+`carlos-app@<host>.service` can in principle be sandboxed per-unit, so
+that path has room to add real isolation later that the exec path
+structurally cannot.
+
 ## 3. Spawn-time merge, instance file wins
 
 `ExecBackend`'s spawn path composes the child environment as:

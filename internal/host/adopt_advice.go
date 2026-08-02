@@ -12,7 +12,7 @@ import (
 )
 
 // warnBackingMismatch reports hosts whose route claims exec backing
-// ("" ) while a carlos-app@<host> unit is actively running — the state
+// ("") while a carlos-app@<host> unit is actively running — the state
 // where release adoption still works but config sync silently skips the
 // route. Returns the warned hosts; the caller logs them.
 func warnBackingMismatch(routes []registry.Route, unitActive func(host string) bool) []string {
@@ -38,6 +38,6 @@ func unitIsActive(host string) bool {
 // is reachable and the hourly log is read.
 func adviseBackingMismatches(routes []registry.Route) {
 	for _, h := range warnBackingMismatch(routes, unitIsActive) {
-		log.Printf("adopt: route %s claims exec backing but carlos-app@%s is ACTIVE — stamp backing='unit' (see platform issue #14); config sync is skipping this route until then", h, h)
+		log.Printf("adopt: route %s claims exec backing but carlos-app@%s is ACTIVE — stamp backing='unit' (see platform issue #14), then remove the stray /data/%s.config.env the exec loop materialized — the unit reads /etc/carlos/apps instead", h, h, h)
 	}
 }

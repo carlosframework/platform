@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"github.com/carlosframework/platform/internal/registry"
@@ -96,6 +97,101 @@ func TestSyncExecRemovesFileWhenManifestDeleted(t *testing.T) {
 	}
 	if len(bounced) != 1 {
 		t.Fatalf("bounced = %v, want the stale-config instance bounced once", bounced)
+	}
+}
+
+// TestSyncExecMassRemovalGuardRefusesWhenEveryGroupResolvesAbsent covers
+// F4's misconfiguration guard: two distinct apps' groups both resolve
+// "manifest absent" in the same pass (the shape a mangled registry account
+// column produces — release.RouteAccount falls back to "ops" for every
+// route at once, so every group's bucket key 404s together). Both
+// existing config files must survive, and neither instance is bounced —
+// an unguarded pass would otherwise wipe every config file on the box in
+// one sweep from what might be a registry fault, not a real deletion.
+func TestSyncExecMassRemovalGuardRefusesWhenEveryGroupResolvesAbsent(t *testing.T) {
+	ctx, s, reg, dd, priv, _ := execKit(t)
+	pk, _ := ParsePrivateKey(priv, "test")
+	// Neither app ever had SetEnv called: both groups' manifest objects are
+	// genuinely absent from the bucket.
+	routes := []registry.Route{
+		{Host: "a.example.com", Kind: "instance", App: "eleven", Account: "bab", Status: "ready", Socket: "/run/carlos/a.sock"},
+		{Host: "b.example.com", Kind: "instance", App: "titogo", Account: "bab", Status: "ready", Socket: "/run/carlos/b.sock"},
+	}
+	for _, rt := range routes {
+		if err := reg.Upsert(rt); err != nil {
+			t.Fatalf("Upsert %s: %v", rt.Host, err)
+		}
+	}
+	pathA := filepath.Join(dd, "a.example.com.config.env")
+	pathB := filepath.Join(dd, "b.example.com.config.env")
+	if err := os.WriteFile(pathA, []byte("OLD=1\n"), 0o600); err != nil {
+		t.Fatalf("stage a: %v", err)
+	}
+	if err := os.WriteFile(pathB, []byte("OLD=2\n"), 0o600); err != nil {
+		t.Fatalf("stage b: %v", err)
+	}
+	var bounced []string
+	if err := SyncExec(ctx, reg, s, pk, dd, func(h string) error {
+		bounced = append(bounced, h)
+		return nil
+	}); err != nil {
+		t.Fatalf("SyncExec: %v", err)
+	}
+	if _, err := os.Stat(pathA); err != nil {
+		t.Fatalf("a's config file was removed despite the mass-removal guard: %v", err)
+	}
+	if _, err := os.Stat(pathB); err != nil {
+		t.Fatalf("b's config file was removed despite the mass-removal guard: %v", err)
+	}
+	if len(bounced) != 0 {
+		t.Fatalf("bounced = %v, want none — the guard must hold back both the removal and the bounce", bounced)
+	}
+}
+
+// TestSyncExecMassRemovalGuardDoesNotBlockNormalConvergence covers the
+// guard's other edge: with two apps in the pass but only ONE absent, that
+// one's file is still removed normally — the guard only fires when EVERY
+// group is absent, so a real single-app deletion on a multi-app box must
+// keep converging.
+func TestSyncExecMassRemovalGuardDoesNotBlockNormalConvergence(t *testing.T) {
+	ctx, s, reg, dd, priv, _ := execKit(t)
+	pk, _ := ParsePrivateKey(priv, "test")
+	if err := SetEnv(ctx, s, "bab", "eleven", map[string]string{"LOG_LEVEL": "debug"}); err != nil {
+		t.Fatalf("SetEnv: %v", err)
+	}
+	// titogo's manifest is never set: absent, but eleven's is present, so
+	// this pass is NOT unanimous.
+	routes := []registry.Route{
+		{Host: "a.example.com", Kind: "instance", App: "eleven", Account: "bab", Status: "ready", Socket: "/run/carlos/a.sock"},
+		{Host: "b.example.com", Kind: "instance", App: "titogo", Account: "bab", Status: "ready", Socket: "/run/carlos/b.sock"},
+	}
+	for _, rt := range routes {
+		if err := reg.Upsert(rt); err != nil {
+			t.Fatalf("Upsert %s: %v", rt.Host, err)
+		}
+	}
+	pathA := filepath.Join(dd, "a.example.com.config.env")
+	pathB := filepath.Join(dd, "b.example.com.config.env")
+	if err := os.WriteFile(pathB, []byte("OLD=2\n"), 0o600); err != nil {
+		t.Fatalf("stage b: %v", err)
+	}
+	var bounced []string
+	if err := SyncExec(ctx, reg, s, pk, dd, func(h string) error {
+		bounced = append(bounced, h)
+		return nil
+	}); err != nil {
+		t.Fatalf("SyncExec: %v", err)
+	}
+	if _, err := os.Stat(pathA); err != nil {
+		t.Fatalf("a's config file wasn't written: %v", err)
+	}
+	if _, err := os.Stat(pathB); !os.IsNotExist(err) {
+		t.Fatalf("b's config file survived its manifest's absence, stat err = %v", err)
+	}
+	// a's file is a fresh write (its manifest has real content, unlike
+	// b's), so it bounces too — both changes converge normally.
+	if !slices.Contains(bounced, "a.example.com") || !slices.Contains(bounced, "b.example.com") || len(bounced) != 2 {
+		t.Fatalf("bounced = %v, want exactly [a.example.com b.example.com] (order not guaranteed)", bounced)
 	}
 }
 
@@ -192,12 +288,11 @@ func TestSyncExecEmptyRegistryRemovesNothing(t *testing.T) {
 }
 
 func TestSyncExecRefusesNonBareHostname(t *testing.T) {
-	ctx, s, reg, dd, priv, _ := execKit(t)
+	_, _, _, dd, priv, _ := execKit(t) // routes injected directly via the per-route helper below
 	pk, _ := ParsePrivateKey(priv, "test")
-	_ = reg // routes injected directly via the per-route helper below
 	m := &Manifest{Schema: 1, App: "eleven", Vars: map[string]Var{"A": {Kind: "env", Value: "1"}}}
 	for _, host := range []string{"../escape", "a/b", "", ".", ".."} {
-		syncExecHost(registry.Route{Host: host}, m, pk, dd, func(string) error { return nil })
+		syncExecHost(registry.Route{Host: host}, m, "apps/bab/eleven/config.json", pk, dd, func(string) error { return nil })
 	}
 	ents, err := os.ReadDir(dd)
 	if err != nil {
@@ -206,6 +301,62 @@ func TestSyncExecRefusesNonBareHostname(t *testing.T) {
 	if len(ents) != 0 {
 		t.Fatalf("dataDir = %v, want nothing written for non-bare hostnames", ents)
 	}
-	_ = ctx
-	_ = s
+}
+
+// TestSyncExecConvergesToEmptyFileWhenAllVarsUnset covers the lifecycle
+// F8 flagged as missing: a manifest object that still EXISTS but has had
+// every var unset must converge its route to an EMPTY file, not have the
+// file removed — removal is reserved for a manifest object that is
+// entirely ABSENT from the bucket (see syncExecHost's m == nil branch).
+// Blurring those two states would make "unset every var" behave like
+// deleting the manifest, which it structurally is not.
+func TestSyncExecConvergesToEmptyFileWhenAllVarsUnset(t *testing.T) {
+	ctx, s, reg, dd, priv, _ := execKit(t)
+	pk, err := ParsePrivateKey(priv, "test")
+	if err != nil {
+		t.Fatalf("ParsePrivateKey: %v", err)
+	}
+	if err := SetEnv(ctx, s, "bab", "eleven", map[string]string{"LOG_LEVEL": "debug"}); err != nil {
+		t.Fatalf("SetEnv: %v", err)
+	}
+	if err := reg.Upsert(registry.Route{
+		Host: "inst.example.com", Kind: "instance", App: "eleven", Account: "bab",
+		Status: "ready", Socket: "/run/carlos/inst.sock",
+	}); err != nil {
+		t.Fatalf("Upsert: %v", err)
+	}
+	path := filepath.Join(dd, "inst.example.com.config.env")
+
+	var bounced []string
+	bounce := func(h string) error { bounced = append(bounced, h); return nil }
+	if err := SyncExec(ctx, reg, s, pk, dd, bounce); err != nil {
+		t.Fatalf("SyncExec (set): %v", err)
+	}
+	got, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read config env: %v", err)
+	}
+	if string(got) != "LOG_LEVEL=debug\n" {
+		t.Fatalf("config env = %q, want LOG_LEVEL=debug", got)
+	}
+
+	// Unset every var — the manifest object itself still exists (Unset
+	// rewrites it with an empty Vars map; it does not delete the object).
+	if err := Unset(ctx, s, "bab", "eleven", []string{"LOG_LEVEL"}); err != nil {
+		t.Fatalf("Unset (all vars): %v", err)
+	}
+	bounced = nil
+	if err := SyncExec(ctx, reg, s, pk, dd, bounce); err != nil {
+		t.Fatalf("SyncExec (unset): %v", err)
+	}
+	got, err = os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("config file removed instead of converged to empty: %v", err)
+	}
+	if string(got) != "" {
+		t.Fatalf("config env = %q, want empty", got)
+	}
+	if len(bounced) != 1 || bounced[0] != "inst.example.com" {
+		t.Fatalf("bounced = %v, want exactly one bounce for the change to empty", bounced)
+	}
 }

@@ -59,6 +59,29 @@ func SyncExec(ctx context.Context, reg *registry.Registry, s release.Store, priv
 			manifests[k] = m
 		}
 	}
+
+	// Mass-removal misconfiguration guard. A registry rebuild that mangles
+	// the account column makes release.RouteAccount fall back to "ops" for
+	// every app at once, so every group's bucket key 404s and every group
+	// in this pass looks "absent" — indistinguishable, from here, from
+	// every manifest object having genuinely been deleted. An unguarded
+	// pass would then remove every config file on the box in one sweep.
+	// Require MORE THAN ONE group before refusing: a single-app box (a
+	// self-hoster who really did delete their one manifest) must still
+	// converge normally, and a lone group can't produce a false "mass"
+	// signal — only a registry-wide fault spanning multiple apps can look
+	// like this.
+	absent := 0
+	for k := range found {
+		if manifests[k] == nil {
+			absent++
+		}
+	}
+	skipRemovals := len(found) > 1 && absent == len(found)
+	if skipRemovals {
+		fmt.Printf("  config sync: every app on this box resolved to an absent manifest — refusing to remove any config files this pass; check the registry's account column and the deployment bucket\n")
+	}
+
 	for _, rt := range routes {
 		if !execSyncable(rt) {
 			continue
@@ -68,7 +91,10 @@ func SyncExec(ctx context.Context, reg *registry.Registry, s release.Store, priv
 			continue // fetch failed this pass; converge next time
 		}
 		m := manifests[k] // nil = manifest object absent -> remove
-		syncExecHost(rt, m, priv, dataDir, bounce)
+		if m == nil && skipRemovals {
+			continue
+		}
+		syncExecHost(rt, m, Key(k.acct, k.app), priv, dataDir, bounce)
 	}
 	// An empty route list is never authority to delete anything —
 	// registry.Open silently creates an empty database on a wrong path or
@@ -95,8 +121,12 @@ func execSyncable(rt registry.Route) bool {
 // syncExecHost converges one route's config file. m == nil means the
 // manifest object is absent from the bucket: remove the file (sync owns
 // the namespace; a file with no manifest is a leftover, and leaving it
-// would keep dead config flowing into spawns).
-func syncExecHost(rt registry.Route, m *Manifest, priv *ecdh.PrivateKey, dataDir string, bounce func(host string) error) {
+// would keep dead config flowing into spawns). key is the bucket key
+// (Key(acct, app)) this route's group resolved against — included in the
+// removal log line so cause (which bucket key came back absent) and
+// effect (which file got removed) land together on one line, instead of
+// requiring a reader to cross-reference the fetch-side log.
+func syncExecHost(rt registry.Route, m *Manifest, key string, priv *ecdh.PrivateKey, dataDir string, bounce func(host string) error) {
 	if rt.Host == "" || rt.Host == "." || rt.Host == ".." || rt.Host != filepath.Base(rt.Host) {
 		fmt.Printf("  %q: not a bare hostname, refusing to derive a config file path from it\n", rt.Host)
 		return
@@ -105,11 +135,11 @@ func syncExecHost(rt registry.Route, m *Manifest, priv *ecdh.PrivateKey, dataDir
 	if m == nil {
 		if err := os.Remove(path); err != nil {
 			if !os.IsNotExist(err) {
-				fmt.Printf("  %s: remove config for deleted manifest: %v\n", rt.Host, err)
+				fmt.Printf("  %s: remove config for %s (manifest absent): %v\n", rt.Host, key, err)
 			}
 			return
 		}
-		fmt.Printf("  %s: manifest deleted, removed its config file\n", rt.Host)
+		fmt.Printf("  %s: manifest %s absent, removed its config file\n", rt.Host, key)
 		bounceLogged(rt.Host, bounce)
 		return
 	}

@@ -2008,6 +2008,39 @@ func stageRecordingLive(t *testing.T, b *ExecBackend, host, ver string) (argvPat
 	return argvPath, envPath
 }
 
+// stageRecordingLiveFullEnv is stageRecordingLive's sibling: instead of
+// picking out CARLOS_CONTROL_SOCKET alone, it dumps the child's ENTIRE
+// real environment (`env`) to envPath. TestExecBackendStartMergesConfigEnvUnderOwnEnv
+// needs the full dump — it isn't just checking that a var made it into the
+// map Start builds, it's checking what the exec'd process itself actually
+// saw.
+func stageRecordingLiveFullEnv(t *testing.T, b *ExecBackend, host, ver string) (argvPath, envPath string) {
+	t.Helper()
+	dir := t.TempDir()
+	argvPath = filepath.Join(dir, "argv")
+	envPath = filepath.Join(dir, "env")
+	script := "#!/bin/sh\n" +
+		"printf '%s\\n' \"$@\" > '" + argvPath + "'\n" +
+		"env > '" + envPath + "'\n"
+
+	vdir := filepath.Join(b.OptDir, "versions", ver)
+	if err := os.MkdirAll(vdir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	bin := filepath.Join(vdir, "app")
+	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(b.OptDir, "live"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	os.Remove(b.liveLink(host))
+	if err := os.Symlink(bin, b.liveLink(host)); err != nil {
+		t.Fatal(err)
+	}
+	return argvPath, envPath
+}
+
 // waitForFile polls until path exists (the child writes it concurrently with
 // Start's health wait) and returns its contents.
 func waitForFile(t *testing.T, path string, within time.Duration) string {
@@ -2123,6 +2156,66 @@ func TestExecBackendStartWithNilCacheSkipsPurgeListener(t *testing.T) {
 	}
 	if got := strings.TrimSpace(waitForFile(t, envPath, time.Second)); got != "<unset>" {
 		t.Fatalf("child CARLOS_CONTROL_SOCKET = %q, want it unset when there is no cache", got)
+	}
+}
+
+// TestExecBackendStartMergesConfigEnvUnderOwnEnv is the load-bearing
+// merge-precedence regression: unlike a unit test of mergeEnv in isolation,
+// this goes through the real ExecBackend.Start spawn path and inspects the
+// spawned process's ACTUAL environment (via `env`, dumped by the recorder
+// script) — the only way to see what the child was really handed.
+//
+// It stages both <host>.config.env (sync-owned, bucket-derived —
+// CARLOS_ADMIN_TOKEN=forged, SHARED=bucket, BUCKET_ONLY=1) and <host>.env
+// (the instance's own file — CARLOS_ADMIN_TOKEN=real, SHARED=instance) and
+// asserts the child saw the instance's own values winning the conflicts
+// while the bucket-only var still flowed through. This must fail if
+// Start's `mergeEnv(cfgEnv, ownEnv)` call is ever transposed to
+// `mergeEnv(ownEnv, cfgEnv)`: that would let bucket-owned config forge
+// CARLOS_ADMIN_TOKEN, a secret held only in the instance's own file.
+// Verified empirically by transposing the call and watching this test
+// fail, then restoring it (see the fix report for the RED output).
+func TestExecBackendStartMergesConfigEnvUnderOwnEnv(t *testing.T) {
+	b := testExecBackend(t)
+	host := "merge-precedence.example.com"
+	_, envPath := stageRecordingLiveFullEnv(t, b, host, "v1")
+
+	cfgEnv := "CARLOS_ADMIN_TOKEN=forged\nSHARED=bucket\nBUCKET_ONLY=1\n"
+	if err := os.WriteFile(filepath.Join(b.DataDir, host+".config.env"), []byte(cfgEnv), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ownEnv := "CARLOS_ADMIN_TOKEN=real\nSHARED=instance\n"
+	if err := os.WriteFile(filepath.Join(b.DataDir, host+".env"), []byte(ownEnv), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	rt := registry.Route{
+		Host:   host,
+		Kind:   "instance",
+		Socket: filepath.Join(t.TempDir(), "instance.sock"),
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	proc, _, _ := b.Start(ctx, rt) // health-wait error from the fake binary is expected and irrelevant here
+	if proc != nil {
+		defer proc.Stop(context.Background())
+	}
+
+	child := map[string]string{}
+	for _, line := range strings.Split(waitForFile(t, envPath, time.Second), "\n") {
+		if k, v, ok := strings.Cut(line, "="); ok {
+			child[k] = v
+		}
+	}
+	if got := child["CARLOS_ADMIN_TOKEN"]; got != "real" {
+		t.Fatalf("child CARLOS_ADMIN_TOKEN = %q, want %q — the instance's own env must win over bucket config", got, "real")
+	}
+	if got := child["SHARED"]; got != "instance" {
+		t.Fatalf("child SHARED = %q, want %q — the instance's own env must win over bucket config", got, "instance")
+	}
+	if got := child["BUCKET_ONLY"]; got != "1" {
+		t.Fatalf("child BUCKET_ONLY = %q, want %q — bucket config must still flow through when not overridden", got, "1")
 	}
 }
 

@@ -674,9 +674,12 @@ func (a *Service) doWake(ctx context.Context, rt registry.Route) (*wokenInstance
 const actStopTimeout = 20 * time.Second
 
 // beginStopLocked flips an awake entry to stopping and kicks the stop off; the
-// caller holds a.mu. In-flight requests are not waited for — a stop is only
-// initiated when the instance is idle, dead, or has lost its lease, and in the
-// latter two cases open requests are already doomed.
+// caller holds a.mu. In-flight requests are not waited for (the caller's
+// SIGTERM drain inside actStopTimeout is what covers them). Callers: the
+// idle sweep (instance has been idle past cfg.Idle), a dead child, a lost
+// lease (open requests on either of the last two are already doomed), and
+// Bounce (config changed — the instance may be mid-request, but the drain
+// still gives it actStopTimeout to finish before SIGKILL).
 func (a *Service) beginStopLocked(e *actEntry) {
 	e.state = actStopping
 	e.stopped = make(chan struct{})
@@ -726,10 +729,14 @@ func (a *Service) stop(e *actEntry) {
 	// failure records 0, i.e. "sleeps until a request": a missed probe must
 	// degrade to pre-index behavior, never block or crash the sleep. A due time
 	// already in the past is recorded as-is and the sweeper wakes the host on
-	// its next tick — there is deliberately no minimum-sleep guard beyond that,
-	// because thrash is already impossible: an awake instance only sleeps after
-	// a full idle window, so wake/sleep cycles can never be spaced closer than
-	// cfg.Idle.
+	// its next tick — there is deliberately no minimum-sleep guard beyond
+	// that. The idle sweep alone would make thrash impossible (an awake
+	// instance only sleeps after a full idle window), but Bounce breaks that
+	// bound on purpose: it can stop an instance shortly after it woke, so
+	// consecutive wake/sleep cycles are bounded by config-change frequency,
+	// not cfg.Idle. That's accepted — a bounce is rare relative to request
+	// traffic, and each cycle is still a bounded SIGTERM drain, not a busy
+	// spin.
 	dueCtx, cancelDue := context.WithTimeout(context.Background(), 5*time.Second)
 	due, err := a.backend.NextDue(dueCtx, e.route)
 	cancelDue()

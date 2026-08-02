@@ -651,11 +651,15 @@ func openDeployStore(ctx context.Context) (release.Store, error) {
 
 // RunAdopt is the `carlos adopt` verb: one immediate adoption pass — the
 // carlos-adopt.timer unit's ExecStart, and an operator's "converge now".
-// Runs as root (see carlos-adopt.service): this is the ONLY place config
-// sync may run, because it writes /etc/carlos/apps and restarts units —
-// the same filesystem-write shape release staging needs root for, and
-// exactly what the sandboxed carlos-edge.service's in-process adopt loop
-// (ProtectSystem=strict, ReadWritePaths=/data /run/carlos only) cannot do.
+// Runs as root (see carlos-adopt.service): this is the ONLY place the
+// UNIT-BACKED half of config sync (appconfig.Sync) may run, because it
+// writes /etc/carlos/apps and restarts units — the same filesystem-write
+// shape release staging needs root for, and exactly what the sandboxed
+// carlos-edge.service's in-process adopt loop (ProtectSystem=strict,
+// ReadWritePaths=/data /run/carlos only) cannot do. The EXEC-BACKED half
+// (appconfig.SyncExec) runs elsewhere, in the agent's in-process
+// configSyncLoop: it needs neither root nor /etc access, because it only
+// ever writes under /data and bounces its own children.
 func RunAdopt(args []string) {
 	fs := flag.NewFlagSet("adopt", flag.ExitOnError)
 	regPath := fs.String("registry", filepath.Join(dataDir(), "registry.db"), "registry database")

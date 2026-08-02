@@ -159,8 +159,10 @@ func Sync(ctx context.Context, reg *registry.Registry, s release.Store, priv *ec
 		// overwritten here). Materializing for one would write a file
 		// nothing reads and log a restart that restarted nothing; say so
 		// instead of succeeding silently. Spec §5 records this limitation.
+		// Delivery still happens for these routes — SyncExec, called from
+		// the agent's in-process configSyncLoop, not this pass.
 		if rt.Backing != registry.BackingUnit {
-			fmt.Printf("  %s: has bucket config but is exec-backed — config sync only reaches carlos-app@ unit routes, skipped\n", rt.Host)
+			fmt.Printf("  %s: exec-backed — config delivered by the agent's in-process loop to /data/<host>.config.env, not this pass\n", rt.Host)
 			continue
 		}
 		syncHost(rt, m, r.defaultMissing, priv, envDir, restart)
