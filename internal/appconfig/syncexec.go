@@ -147,7 +147,15 @@ func SyncExec(ctx context.Context, reg *registry.Registry, s release.Store, priv
 	// Groups in the ERROR state are counted on neither side: they are
 	// neither absent nor present, they never remove anything anyway, and
 	// letting one sit in the denominator would silently disarm the guard
-	// on a box where one app's bundle happens to be broken.
+	// on a box where one app's bundle happens to be broken. That choice
+	// has a direction: a PARTIALLY errored mangled box can still remove
+	// the remaining absent groups' files, which counting errors as absent
+	// would have prevented — but counting them as absent would also freeze
+	// legitimate removals for as long as any one app's bundle stays
+	// broken, indefinitely and silently. Bounded, recoverable over-removal
+	// beats an unbounded silent freeze; routes bound to an environment are
+	// protected by the error path regardless, since an unresolved group
+	// never reaches a removal at all.
 	eligible, absent := 0, 0
 	for _, r := range resolved {
 		if r.err != nil {
@@ -160,7 +168,9 @@ func SyncExec(ctx context.Context, reg *registry.Registry, s release.Store, priv
 	}
 	skipRemovals := eligible > 1 && absent == eligible
 	if skipRemovals {
-		fmt.Printf("  config sync: every app on this box resolved to an absent manifest — refusing to remove any config files this pass; check the registry's account column and the deployment bucket\n")
+		// Name what was actually checked — "every app" would overclaim,
+		// since errored groups were never in this count.
+		fmt.Printf("  config sync: all %d resolvable (non-errored) config groups on this box resolved absent — refusing to remove any config files this pass; check the registry's account column and the deployment bucket\n", eligible)
 	}
 
 	for _, rt := range routes {
@@ -168,7 +178,15 @@ func SyncExec(ctx context.Context, reg *registry.Registry, s release.Store, priv
 			continue
 		}
 		k := groupKey{release.RouteAccount(rt), rt.App, rt.Environment}
-		r := resolved[k]
+		// Insist the group was really resolved rather than taking the map's
+		// zero value: a zero resolution reads as "absent", which on this
+		// path REMOVES the file. The two loops filter on the same
+		// execSyncable today, so this cannot fire — but if they ever
+		// diverge, this turns a silent config deletion into a skip.
+		r, ok := resolved[k]
+		if !ok {
+			continue
+		}
 		if r.err != nil {
 			// Loud, per route, every pass: this route is running on a
 			// stale config file until an operator fixes it. Its file is
@@ -183,13 +201,14 @@ func SyncExec(ctx context.Context, reg *registry.Registry, s release.Store, priv
 		if r.m == nil && skipRemovals {
 			continue
 		}
-		// The bucket key this group resolved against, named in the
-		// removal log so cause and effect land on one line.
-		key := Key(k.acct, k.app)
-		if k.env != "" {
-			key = EnvironmentKey(k.acct, k.app, k.env)
-		}
-		syncExecHost(rt, r.m, key, priv, dataDir, bounce)
+		// The bucket key whose absence would drive a removal, named in the
+		// removal log so cause and effect land on one line. Always the
+		// DEFAULT bundle's key: removal is reachable only from the absent
+		// state, and only an unbound group can resolve absent (a bound one
+		// resolves through LoadMerged, which errors on a missing bundle
+		// rather than returning nothing). A bound group's key would be
+		// dead in every branch that reads this.
+		syncExecHost(rt, r.m, Key(k.acct, k.app), priv, dataDir, bounce)
 	}
 	// An empty route list is never authority to delete anything —
 	// registry.Open silently creates an empty database on a wrong path or
@@ -216,12 +235,12 @@ func execSyncable(rt registry.Route) bool {
 // syncExecHost converges one route's config file. m == nil means the
 // manifest object is absent from the bucket: remove the file (sync owns
 // the namespace; a file with no manifest is a leftover, and leaving it
-// would keep dead config flowing into spawns). key is the bucket key
-// this route's group resolved against — Key(acct, app) for an unbound
-// route, EnvironmentKey(acct, app, env) for a bound one — included in the
-// removal log line so cause (which bucket key came back absent) and
-// effect (which file got removed) land together on one line, instead of
-// requiring a reader to cross-reference the fetch-side log.
+// would keep dead config flowing into spawns). key is the default
+// bundle's key, Key(acct, app) — the only key whose absence can reach
+// this branch — included in the removal log line so cause (which bucket
+// key came back absent) and effect (which file got removed) land
+// together on one line, instead of requiring a reader to cross-reference
+// the fetch-side log.
 func syncExecHost(rt registry.Route, m *Manifest, key string, priv *ecdh.PrivateKey, dataDir string, bounce func(host string) error) {
 	if rt.Host == "" || rt.Host == "." || rt.Host == ".." || rt.Host != filepath.Base(rt.Host) {
 		fmt.Printf("  %q: not a bare hostname, refusing to derive a config file path from it\n", rt.Host)

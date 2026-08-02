@@ -90,10 +90,42 @@ jitter):
   receives `host.env` via its unit's `EnvironmentFile`; **no unit changes,
   no new privileges** — `/data` is already inside the edge sandbox's
   `ReadWritePaths`.
-- Fetches once per distinct `(Account, App)` among in-scope routes
-  (`getIfExists`, mirroring the unit-path sweep), renders once, converges
-  every in-scope route's `.config.env`.
-- Die-free per app, like `release.Pass` and the unit-path `Sync`.
+- Resolves once per distinct `(Account, App, Environment)` among in-scope
+  routes, renders once, converges every in-scope route's `.config.env`.
+  The grouping and the resolution mirror the unit-path `Sync` exactly
+  (pipelines design §4a): the default bundle is read once per
+  `(Account, App)` via `getIfExists`, and a route with a **bound**
+  environment resolves through `LoadMerged` — the default bundle overlaid
+  by the named bundle, environment winning per key. Two exec instances of
+  one app bound to different environments therefore get different files
+  in the same pass.
+- **Three-state resolution**, with this path's own file semantics for the
+  middle state:
+  - *resolved* — converge the file, bounce on change.
+  - *never configured* (`Environment == ""` and the app has no
+    `config.json` object at all) — **remove** the file. Legitimate here,
+    where the unit path skips, because sync owns the `*.config.env`
+    namespace outright: nothing hand-staged can live in it, so a file
+    with no manifest behind it is a leftover feeding dead config into
+    spawns. Subject to the mass-removal guard below.
+  - *resolution failed* (bucket fetch error, or a bound environment
+    missing from the bucket — `LoadMerged` treats that as an error, not
+    an empty overlay) — leave the file **exactly as-is**, log loudly per
+    route, every pass, and do not bounce.
+
+  Error and absence are not merely different on this path, they are
+  opposite: absence removes. Folding a missing bundle into absence would
+  strip a live instance's entire config, and bounce it onto the stripped
+  file, because an operator deleted a bundle.
+- A mass-removal guard sits in front of the *absent* state: when more
+  than one resolvable group exists and **every** one of them resolved
+  absent, no removals happen this pass (the shape a mangled registry
+  account column produces, where every bucket key 404s at once).
+- No key-loss guard, deliberately — the unit path's `lostKeys` /
+  `defaultMissing` refusal exists because `/etc/carlos/apps` files may be
+  hand-staged, and has no counterpart here for the ownership reason
+  above. §2's accepted risk is the same argument.
+- Die-free per group, like `release.Pass` and the unit-path `Sync`.
 - The root adopt path (`carlos adopt`) is **not** taught about exec
   routes; the two writers never share a namespace. (The root one-shot
   also can't bounce the edge's children — placement follows capability.)
@@ -121,9 +153,16 @@ path's restart-on-change: converged within one pass fleet-wide.
   tracking; the token lives there).
 - Fetch-at-spawn from the bucket (rejected: bucket latency/availability
   in the wake path, no on-disk artifact to debug).
-- Per-sidecar config, addr-route delivery, key rotation/rewrap, and the
-  pipelines `environments/` reconciliation — all unchanged from the
-  parent spec's §6/§8.
+- Per-sidecar config, addr-route delivery, and key rotation/rewrap — all
+  unchanged from the parent spec's §6/§8.
+
+The pipelines `environments/` reconciliation is **no longer** a non-goal
+here: §4's resolution *is* that reconciliation for the exec path. The
+unit path was reconciled first, in the environments slice itself (main's
+`Sync`); this spec's implementation follows it, deliberately mirroring
+its grouping and three-state resolution so the two halves of delivery
+never drift apart on what a route's config *is* — only on what a file
+absence *means*, which is a property of who owns the namespace.
 
 ## 7. Companion track: issue #14 prep (kass backing stamp)
 

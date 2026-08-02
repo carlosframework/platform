@@ -293,6 +293,69 @@ func TestSyncExecLeavesFileUntouchedWhenBoundEnvironmentIsMissing(t *testing.T) 
 	}
 }
 
+// TestSyncExecOverlayOnlyAppDropsStaleKeys pins the deliberate divergence
+// from the unit path: SyncExec has NO lostKeys/defaultMissing guard, and
+// must not grow one.
+//
+// This is the exact shape sync.go REFUSES (2026-08-02 review, CRITICAL 1):
+// a route bound to an environment whose app has no default config.json at
+// all, so the merged view is the overlay bundle ALONE, dropping a key the
+// file on disk already holds. On the unit path that refusal is right —
+// /etc/carlos/apps/<host>.env may have been hand-staged by an operator
+// before the app's config was ever imported into the bucket, so those keys
+// are not sync's to delete, and the documented migration step (create a
+// small override, bind the routes) would otherwise wipe them as root.
+//
+// Here it is wrong. Every byte of a .config.env was rendered by a previous
+// pass of SyncExec from a manifest — the namespace is sync-owned by
+// construction, nothing hand-staged can be in it — so a key the merged
+// view no longer contains is stale config that was removed from the
+// bucket, and dropping it IS the convergence. The instance's own
+// <host>.env, the one hand-staged file in this directory, is a separate
+// file layered on top at spawn and never read or written by this sweep.
+//
+// Import the guard and this test fails, which is the point.
+func TestSyncExecOverlayOnlyAppDropsStaleKeys(t *testing.T) {
+	ctx, s, reg, dd, priv, _ := execKit(t)
+	pk, _ := ParsePrivateKey(priv, "test")
+	// No SetEnv for eleven: the app has NO default bundle, only an
+	// environment overlay. STALE is in neither.
+	if err := SaveEnvironment(ctx, s, "bab", "eleven", "demo", map[string]Var{
+		"KEPT": {Kind: "env", Value: "1"},
+	}, nil); err != nil {
+		t.Fatalf("SaveEnvironment: %v", err)
+	}
+	if err := reg.Upsert(registry.Route{
+		Host: "inst.example.com", Kind: "instance", App: "eleven", Account: "bab",
+		Status: "ready", Socket: "/run/carlos/inst.sock", Environment: "demo",
+	}); err != nil {
+		t.Fatalf("Upsert: %v", err)
+	}
+	// A file an earlier pass rendered, back when STALE was still in the
+	// bundle. Sync wrote it, so sync gets to drop it.
+	path := filepath.Join(dd, "inst.example.com.config.env")
+	if err := os.WriteFile(path, []byte("KEPT=1\nSTALE=old\n"), 0o600); err != nil {
+		t.Fatalf("stage: %v", err)
+	}
+	var bounced []string
+	if err := SyncExec(ctx, reg, s, pk, dd, func(h string) error {
+		bounced = append(bounced, h)
+		return nil
+	}); err != nil {
+		t.Fatalf("SyncExec: %v", err)
+	}
+	got, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read config env: %v", err)
+	}
+	if string(got) != "KEPT=1\n" {
+		t.Fatalf("config env = %q, want the overlay ALONE (KEPT=1) — a key-loss guard must not be imported onto this path", got)
+	}
+	if len(bounced) != 1 || bounced[0] != "inst.example.com" {
+		t.Fatalf("bounced = %v, want exactly one bounce for the dropped key", bounced)
+	}
+}
+
 // TestSyncExecMassRemovalGuardIgnoresErroredGroups: an app whose bound
 // environment is missing is in neither the absent nor the present column,
 // so it must not sit in the guard's denominator and disarm it. Two
