@@ -199,6 +199,23 @@ func TestSetVersionsAndHibernateAreNarrow(t *testing.T) {
 	}
 }
 
+// Backing must survive an Upsert/List round trip — the #14 incident was
+// a route whose backing stamp went missing, and everything that branches
+// on rt.Backing (activator dispatch, config sync scope) reasons from it.
+func TestUpsertListRoundTripsBacking(t *testing.T) {
+	r := openTestRegistry(t)
+	if err := r.Upsert(Route{Host: "u.example.com", Kind: "instance", App: "a", Backing: BackingUnit}); err != nil {
+		t.Fatalf("Upsert: %v", err)
+	}
+	routes, err := r.List()
+	if err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	if len(routes) != 1 || routes[0].Backing != BackingUnit {
+		t.Fatalf("routes = %+v, want one route with Backing=unit", routes)
+	}
+}
+
 // openTestRegistry opens a fresh registry under a per-test temp dir — the
 // shared open helper for tests that don't care about the path.
 func openTestRegistry(t *testing.T) *Registry {

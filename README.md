@@ -177,9 +177,16 @@ config sync is inert — the same convention as every other optional loop.
 
 Operational notes:
 
-- Config sync reaches **unit-backed routes only** (`Backing: "unit"`).
-  Exec-backed routes read `/data/<host>.env` and keep their hand-staged
-  files untouched; the adopt log says so per pass.
+- Delivery is split by backing: unit-backed routes (`Backing: "unit"`)
+  materialize to `/etc/carlos/apps/<host>.env` via the hourly root
+  `carlos adopt`; exec-backed instance routes (socket-upstream)
+  materialize to `/data/<host>.config.env` via the agent's in-process
+  hourly loop, which also bounces a running instance when its config
+  changes. At spawn the instance's own `/data/<host>.env` is layered on
+  top — it wins every conflict, so `CARLOS_ADMIN_TOKEN` and box-local
+  overrides are never clobbered from the bucket. Addr-upstream
+  (proxy-only) routes get no delivery — the process behind them is
+  externally managed.
 - Migrate an app's config into the bucket *before* enabling
   `CARLOS_SECRETS_KEY` on its hosts: once a manifest object exists for an
   app, the bucket is authoritative for its env files (fully unset ⇒
