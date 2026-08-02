@@ -22,6 +22,48 @@ One static binary plays every role, selected by subcommand: `carlos edge`,
 process per host), `carlos ship`/`promote`/`rollback`, `carlos vet`. Run
 `carlos` with no arguments for the full command list.
 
+## Domains
+
+Every app has domains as a first-class concept: a **platform domain** it is
+born with, and any number of **custom domains** layered on top — each with
+DNS and TLS health visible in the console, and point-your-DNS-here guidance
+when a custom domain isn't connected yet. The scheme:
+
+    <app>.<account-sqid>.<apps-domain>          kass.bab.oncarlos.com
+    <canary>.<app>.<account-sqid>.<apps-domain> pricing.kass.bab.oncarlos.com
+
+The account carries the sqid (its registry row id, base-23 over a frozen
+no-lookalike alphabet — deliberately not configurable, so nobody can squat a
+vanity label; custom domains are the vanity mechanism), the app carries its
+name — app names are unique per account, not globally. Account #1 is `ops`,
+the deployment operator's built-in account, created by migration; CLI-added
+apps live there, and its sqid (`bab`) is identical on every deployment. The
+console writes `apps/<app>/account.json` at claim time; the agent's
+reconcile pass (riding the 5-minute tick) reads those manifests and mints
+platform routes, minting canary hosts for hostless canary channels and
+removing only routes it minted itself — **custom domains are never touched
+by reconciliation**. DNS needs one wildcard A record (`*.<apps-domain>` →
+edge; RFC 4592 wildcards match multiple labels); certs come per-host from
+the edge's existing ACME machinery.
+
+**Config surface:**
+
+- `PLATFORM_APPS_DOMAIN` — the deployment's apps domain (flagship:
+  `oncarlos.com`), read by `carlos agent`. **Unset = the whole feature is
+  inert**: no minting, no manifests read, zero behavior change — the same
+  litestream convention as everything else here.
+- `PLATFORM_EDGE_IPS` — comma-separated edge IPs the DNS health checks
+  compare against, read by both the agent (checks) and the console
+  (guidance text), so the two can never name different addresses. Default:
+  the box's public IP via IMDS, best-effort; if neither is knowable the
+  checks stand down and health reads unknown, never a guess.
+
+**Canonical-host caveat**, stated honestly: an app that pins its own host
+(e.g. keymail's `-host keymail.dev`) will redirect or 404 on its platform
+domain — correct behavior. Rastrillo apps accept any granted host from day
+one; for legacy apps the platform domain is the pre-custom-domain bootstrap
+URL.
+
 ## Fleet status
 
 Every deployment computes a fleet status view: how many instances are
