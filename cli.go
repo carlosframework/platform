@@ -226,14 +226,19 @@ func runInstances(args []string) {
 // from `firstReadyUpstream`, silently reverting this verb's write and
 // blanking version/status/dns/cert/ENVIRONMENT columns to mintedRoute's
 // zero values (mintedRoute never sets Environment — see its doc comment).
-// platformCanaryOwnsChannel refuses this unconditionally, structurally, for
+// platformCanaryOwnedRow refuses this unconditionally, structurally, for
 // every candidate route in pass 1 below — not only in the -host branch —
 // so it holds even if a future change lets -app include Platform routes.
-// This refusal is CHANNEL-specific, though: -environment on its own is
-// allowed on ANY Platform route, including Platform+Canary, because
-// reconcile does not derive Environment the way it derives Channel for
-// static mints — the only thing that can still blank it is a Channel change
-// on the SAME route later reviving the revert above.
+// The SAME function guards the -environment axis (2026-08-02 review,
+// IMPORTANT 4): the re-mint above rebuilds the whole ROW from mintedRoute,
+// not just the channel it derives, so an environment binding on a
+// Platform+Canary route is a binding on a row this verb does not own.
+// registry.Upsert now preserves a non-empty Environment, which makes such a
+// binding survivable rather than silently reverted — but "survives the
+// reconciler" is not the same as "is owned by the operator", and an earlier
+// revision of this comment argued from "reconcile does not DERIVE
+// Environment", which was true and not the point. A plain Platform apex
+// (non-Canary) is still bindable via -host on either axis.
 // (A static, non-Canary Platform apex has no such trap: its idempotency
 // guard, `hasApex`, never reads Channel at all, so -host may freely repoint
 // one — though doing so while it happens to sit on a canary/* channel does
@@ -276,8 +281,20 @@ func runRoute(args []string) {
 	// that's an accepted asymmetry, not a bug (matches "-" as a stdin/stdout
 	// sentinel elsewhere in Unix tooling).
 	envClear := *environment == "-"
+	// "default" gets its own refusal rather than falling through to the
+	// generic one (2026-08-02 review, MINOR 7): it is a well-formed name that
+	// is reserved, not a malformed one, and the generic message sent the
+	// operator looking for a typo. It also keeps this refusal pinned to the
+	// RESERVATION — with the reservation gone, the existence rail below would
+	// still refuse "default" for an unrelated reason and a test asserting
+	// only "refused" would not notice. Same wording as checkEnvironmentFlag's
+	// (appconfig_cli.go), which every `carlos env`/`secrets` verb uses.
+	if *environment == "default" {
+		log.Fatal(`route: -environment default is refused: "default" already names the base bundle ` +
+			"(config.json) every route gets when nothing is bound — use \"-environment -\" to clear a binding back to it")
+	}
 	if *environment != "" && !envClear && !appconfig.ValidEnvironmentName(*environment) {
-		log.Fatalf("route: %q is not a valid environment name", *environment)
+		log.Fatalf("route: %q is not a valid environment name — want [a-z0-9-]{1,32}", *environment)
 	}
 	// resolvedEnv is what actually lands in the registry column: "" either
 	// because -environment was never given (untouched — see the write step)
@@ -324,7 +341,7 @@ func runRoute(args []string) {
 				// in one command is a different, riskier operation than
 				// "move this app's ordinary routes" — Platform routes stay
 				// opt-in, one -host at a time. (Platform+Canary routes are
-				// refused even via -host — see platformCanaryOwnsChannel,
+				// refused even via -host — see platformCanaryOwnedRow,
 				// applied structurally below for every candidate, not just
 				// here — so this exclusion is belt-and-braces for those, but
 				// load-bearing for a plain Platform apex.)
@@ -382,7 +399,7 @@ func runRoute(args []string) {
 			switch {
 			case from == *channel:
 				chanVerdicts[i] = verdict{rt: rt, from: from, kind: vNoop}
-			case platformCanaryOwnsChannel(rt):
+			case platformCanaryOwnedRow(rt):
 				chanVerdicts[i] = verdict{rt: rt, from: from, kind: vPlatformOwned, note: fmt.Sprintf(
 					"Platform+Canary route on %s — its channel is derived and re-asserted by the domains\n"+
 						"reconciler's canary-minting pass (internal/domains/reconcile.go), which is idempotent via a\n"+
@@ -438,9 +455,10 @@ func runRoute(args []string) {
 	// anyway" reading of binding a route to config that isn't there.
 	type envVerdictKind int
 	const (
-		eNoop      envVerdictKind = iota // already bound to the target
-		eWillWrite                       // clearing, or the bundle exists — proceed
-		eMissing                         // named but absent in the bucket — refuse, no override
+		eNoop          envVerdictKind = iota // already bound to the target
+		eWillWrite                           // clearing, or the bundle exists — proceed
+		eMissing                             // named but absent in the bucket — refuse, no override
+		ePlatformOwned                       // Platform+Canary: the reconciler owns this row, never overridable
 	)
 	type envVerdict struct {
 		rt   registry.Route
@@ -452,24 +470,38 @@ func runRoute(args []string) {
 	if *environment != "" {
 		envVerdicts = make([]envVerdict, len(candidates))
 		var store release.Store
-		// existsByAcct caches one ListEnvironments call per distinct account
-		// among the candidates (an -app -account all sweep can span several),
-		// mirroring the channel rail's "resolve once" pattern — never opened
-		// at all when every candidate is already bound to the target or the
-		// operator is clearing (envClear needs no bucket check per the doc
-		// comment above).
-		existsByAcct := map[string]map[string]bool{}
+		// existsByApp caches one ListEnvironments call per distinct
+		// (account, app) among the candidates (an -app -account all sweep can
+		// span several accounts), mirroring the channel rail's "resolve once"
+		// pattern — never opened at all when every candidate is already bound
+		// to the target or the operator is clearing (envClear needs no bucket
+		// check per the doc comment above). The key is BOTH halves of the
+		// query it caches: keyed on account alone (2026-08-02 review, MINOR
+		// 6) it would approve a bundle that exists for a different app in the
+		// same account. Unreachable today — -app fixes rt.App and -host has
+		// one candidate — which is exactly why it is worth keying correctly
+		// now rather than after a future widening.
+		existsByApp := map[string]map[string]bool{}
 		ctx := context.Background()
 		for i, rt := range candidates {
 			from := rt.Environment
 			switch {
 			case from == resolvedEnv:
 				envVerdicts[i] = envVerdict{rt: rt, from: from, kind: eNoop}
+			case platformCanaryOwnedRow(rt):
+				// Refused on the same terms as the channel axis, and for the
+				// same structural reason: the reconciler rebuilds this row.
+				// Placed before envClear so CLEARING is refused too — a
+				// half-owned column would be the worst of both.
+				envVerdicts[i] = envVerdict{rt: rt, from: from, kind: ePlatformOwned, note: "Platform+Canary route — its whole row is rebuilt by the domains\n" +
+					"reconciler's canary-minting pass (internal/domains/reconcile.go) whenever that pass's `followed`\n" +
+					"check goes false, from values it derives itself. This verb does not own this row"}
 			case envClear:
 				envVerdicts[i] = envVerdict{rt: rt, from: from, kind: eWillWrite}
 			default:
 				acct := release.RouteAccount(rt)
-				names, cached := existsByAcct[acct]
+				ck := acct + "/" + rt.App
+				names, cached := existsByApp[ck]
 				if !cached {
 					if store == nil {
 						store = openStore()
@@ -482,7 +514,7 @@ func runRoute(args []string) {
 					for _, n := range list {
 						names[n] = true
 					}
-					existsByAcct[acct] = names
+					existsByApp[ck] = names
 				}
 				if names[*environment] {
 					envVerdicts[i] = envVerdict{rt: rt, from: from, kind: eWillWrite}
@@ -531,6 +563,9 @@ func runRoute(args []string) {
 			envToWrite = append(envToWrite, v.rt.Host)
 		case eMissing:
 			refusals = append(refusals, fmt.Sprintf("%s: %s", v.rt.Host, v.note))
+		case ePlatformOwned:
+			refusals = append(refusals, fmt.Sprintf(
+				"%s: %s — no flag overrides a row this verb does not own", v.rt.Host, v.note))
 		}
 	}
 	if len(refusals) > 0 {
@@ -601,14 +636,19 @@ func runRoute(args []string) {
 	}
 }
 
-// platformCanaryOwnsChannel reports whether the domains reconciler, not this
-// verb, owns rt's Channel column: true for any Platform+Canary route. See
-// runRoute's doc comment for why — the canary-minting pass in
-// internal/domains/reconcile.go is idempotent via `followed`, a check
-// computed from THIS column, not from the `byHost` map the same loop also
-// sets but never reads for that purpose, so ANY change here (not only a move
-// off canary/*) is silently reverted on the next reconcile pass.
-func platformCanaryOwnsChannel(rt registry.Route) bool {
+// platformCanaryOwnedRow reports whether the domains reconciler, not this
+// verb, owns rt's row: true for any Platform+Canary route. See runRoute's doc
+// comment for why — the canary-minting pass in internal/domains/reconcile.go
+// is idempotent via `followed`, a check computed from THAT ROUTE'S OWN
+// Channel column, not from the `byHost` map the same loop also sets but never
+// reads for that purpose. Any change to the channel (not only a move off
+// canary/*) makes `followed` false, and the next pass re-Upserts the whole
+// row from mintedRoute's derived values.
+//
+// One function, both axes: -channel because the reconciler re-derives that
+// column, -environment because it rebuilds the row the column lives on
+// (2026-08-02 review, IMPORTANT 4).
+func platformCanaryOwnedRow(rt registry.Route) bool {
 	return rt.Platform && rt.Canary
 }
 

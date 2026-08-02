@@ -196,7 +196,7 @@ func TestSyncConvergesToEmptyAfterEveryVarIsUnset(t *testing.T) {
 		t.Fatalf("after set: env = %q, err = %v; want LOG_LEVEL=debug", got, err)
 	}
 
-	if err := Unset(ctx, s, "bab", "keymail", []string{"LOG_LEVEL"}); err != nil {
+	if _, err := Unset(ctx, s, "bab", "keymail", []string{"LOG_LEVEL"}); err != nil {
 		t.Fatalf("Unset: %v", err)
 	}
 	restarted = nil
@@ -396,7 +396,7 @@ func TestSyncHostRefusesNonBareHostname(t *testing.T) {
 	}
 	m := &Manifest{Schema: 1, App: "evil", Vars: map[string]Var{"A": {Kind: "env", Value: "1"}}}
 	for _, host := range []string{"../escape", "a/b", "", ".", ".."} {
-		syncHost(registry.Route{Host: host}, m, nil, envDir, func(string) error { return nil })
+		syncHost(registry.Route{Host: host}, m, false, nil, envDir, func(string) error { return nil })
 	}
 	if _, err := os.Stat(filepath.Join(envDir, "..", "escape.env")); !os.IsNotExist(err) {
 		t.Fatalf("a path-escaping host wrote outside envDir, stat err = %v", err)
@@ -657,6 +657,149 @@ func TestSyncDoesNotReapEnvFileWhenEnvironmentIsDeleted(t *testing.T) {
 	}
 }
 
+// Review CRITICAL 1: binding an environment must not be a way to replace a
+// hand-staged production env file. The unbound path is protected by
+// getIfExists ("no config.json at all ⇒ leave the file alone"); a bound route
+// resolves through LoadMerged, which treats a missing default as an empty
+// base — so without this guard, the documented migration step (create a small
+// override bundle, bind the routes) replaces every var the staged file held
+// with just the override's.
+func TestSyncRefusesToReplaceStagedFileWhenAppHasNoDefaultBundle(t *testing.T) {
+	s := release.NewDirStore(t.TempDir())
+	ctx := context.Background()
+	reg := testRegistry(t)
+	envDir := t.TempDir()
+	priv, _, err := GenerateKey()
+	if err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+	privKey, err := ParsePrivateKey(priv, "test")
+	if err != nil {
+		t.Fatalf("ParsePrivateKey: %v", err)
+	}
+	// An override bundle only — the app has never had a config.json.
+	if err := SaveEnvironment(ctx, s, "bab", "keymail", "demo", map[string]Var{
+		"LOG_LEVEL": {Kind: "env", Value: "debug"},
+	}, nil); err != nil {
+		t.Fatalf("SaveEnvironment: %v", err)
+	}
+	for host, env := range map[string]string{
+		"prod.example.com":  "demo",
+		"fresh.example.com": "demo",
+	} {
+		if err := reg.Upsert(registry.Route{
+			Host: host, Kind: "instance", App: "keymail", Account: "bab", Status: "ready",
+			Backing: registry.BackingUnit, Environment: env,
+		}); err != nil {
+			t.Fatalf("Upsert %s: %v", host, err)
+		}
+	}
+	staged := "DB_URL=postgres://prod\nSTRIPE_KEY=sk_live\nSMTP_HOST=mail\nLOG_LEVEL=info\n"
+	path := filepath.Join(envDir, "prod.example.com.env")
+	if err := os.WriteFile(path, []byte(staged), 0o600); err != nil {
+		t.Fatalf("stage env file: %v", err)
+	}
+	fi, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("stat staged file: %v", err)
+	}
+
+	var restarted []string
+	if err := Sync(ctx, reg, s, privKey, envDir, func(h string) error {
+		restarted = append(restarted, h)
+		return nil
+	}); err != nil {
+		t.Fatalf("Sync: %v", err)
+	}
+
+	got, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("staged env file gone after Sync: %v", err)
+	}
+	if string(got) != staged {
+		t.Fatalf("staged env file = %q, want it untouched (%q)", got, staged)
+	}
+	if now, err := os.Stat(path); err != nil || !now.ModTime().Equal(fi.ModTime()) {
+		t.Fatalf("staged env file was rewritten (stat err = %v)", err)
+	}
+	for _, h := range restarted {
+		if h == "prod.example.com" {
+			t.Fatalf("restarted a route whose staged file was left in place: %v", restarted)
+		}
+	}
+	// The route with nothing staged has nothing to lose: environment-only
+	// render proceeds for it, in the same pass.
+	fresh, err := os.ReadFile(filepath.Join(envDir, "fresh.example.com.env"))
+	if err != nil {
+		t.Fatalf("fresh route not materialized: %v", err)
+	}
+	if string(fresh) != "LOG_LEVEL=debug\n" {
+		t.Fatalf("fresh route env = %q, want LOG_LEVEL=debug", fresh)
+	}
+	if len(restarted) != 1 || restarted[0] != "fresh.example.com" {
+		t.Fatalf("restarted = %v, want exactly [fresh.example.com]", restarted)
+	}
+}
+
+func TestSyncMergedRenderIsAuthoritativeOnceADefaultBundleExists(t *testing.T) {
+	// The other side of the guard above: once the app HAS a config.json —
+	// even one with every var unset — the operator has adopted bucket config
+	// for it, and the merged render is authoritative over whatever is on
+	// disk. Anything else would freeze a migrated app's file forever.
+	s := release.NewDirStore(t.TempDir())
+	ctx := context.Background()
+	reg := testRegistry(t)
+	envDir := t.TempDir()
+	priv, _, err := GenerateKey()
+	if err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+	privKey, err := ParsePrivateKey(priv, "test")
+	if err != nil {
+		t.Fatalf("ParsePrivateKey: %v", err)
+	}
+	if err := SetEnv(ctx, s, "bab", "keymail", map[string]string{"SEED": "1"}); err != nil {
+		t.Fatalf("SetEnv: %v", err)
+	}
+	if _, err := Unset(ctx, s, "bab", "keymail", []string{"SEED"}); err != nil {
+		t.Fatalf("Unset: %v", err) // object now exists with zero vars
+	}
+	if err := SaveEnvironment(ctx, s, "bab", "keymail", "demo", map[string]Var{
+		"LOG_LEVEL": {Kind: "env", Value: "debug"},
+	}, nil); err != nil {
+		t.Fatalf("SaveEnvironment: %v", err)
+	}
+	if err := reg.Upsert(registry.Route{
+		Host: "prod.example.com", Kind: "instance", App: "keymail", Account: "bab", Status: "ready",
+		Backing: registry.BackingUnit, Environment: "demo",
+	}); err != nil {
+		t.Fatalf("Upsert: %v", err)
+	}
+	path := filepath.Join(envDir, "prod.example.com.env")
+	if err := os.WriteFile(path, []byte("DB_URL=postgres://prod\n"), 0o600); err != nil {
+		t.Fatalf("stage env file: %v", err)
+	}
+
+	var restarted []string
+	if err := Sync(ctx, reg, s, privKey, envDir, func(h string) error {
+		restarted = append(restarted, h)
+		return nil
+	}); err != nil {
+		t.Fatalf("Sync: %v", err)
+	}
+
+	got, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read env: %v", err)
+	}
+	if string(got) != "LOG_LEVEL=debug\n" {
+		t.Fatalf("env = %q, want the merged render to win once a default bundle exists", got)
+	}
+	if len(restarted) != 1 || restarted[0] != "prod.example.com" {
+		t.Fatalf("restarted = %v, want exactly [prod.example.com]", restarted)
+	}
+}
+
 func TestSyncEnvironmentOnlyAppWithNoDefaultBundle(t *testing.T) {
 	// A named environment does not require a default bundle to exist:
 	// LoadMerged resolves to the environment alone, and Sync must converge it
@@ -678,21 +821,30 @@ func TestSyncEnvironmentOnlyAppWithNoDefaultBundle(t *testing.T) {
 	}, nil); err != nil {
 		t.Fatalf("SaveEnvironment: %v", err)
 	}
-	if err := reg.Upsert(registry.Route{
-		Host: "demo.example.com", Kind: "instance", App: "keymail", Account: "bab", Status: "ready",
-		Backing: registry.BackingUnit, Environment: "demo",
-	}); err != nil {
-		t.Fatalf("Upsert: %v", err)
+	for _, host := range []string{"demo.example.com", "emptyfile.example.com"} {
+		if err := reg.Upsert(registry.Route{
+			Host: host, Kind: "instance", App: "keymail", Account: "bab", Status: "ready",
+			Backing: registry.BackingUnit, Environment: "demo",
+		}); err != nil {
+			t.Fatalf("Upsert %s: %v", host, err)
+		}
+	}
+	// An EMPTY file on disk is not staged config — there is nothing in it to
+	// lose, so the no-default guard (CRITICAL 1) must not freeze it.
+	if err := os.WriteFile(filepath.Join(envDir, "emptyfile.example.com.env"), nil, 0o600); err != nil {
+		t.Fatalf("stage empty env file: %v", err)
 	}
 	if err := Sync(ctx, reg, s, privKey, envDir, func(string) error { return nil }); err != nil {
 		t.Fatalf("Sync: %v", err)
 	}
-	got, err := os.ReadFile(filepath.Join(envDir, "demo.example.com.env"))
-	if err != nil {
-		t.Fatalf("read rendered env: %v", err)
-	}
-	if string(got) != "ONLY=here\n" {
-		t.Fatalf("rendered env = %q, want ONLY=here", got)
+	for _, host := range []string{"demo.example.com", "emptyfile.example.com"} {
+		got, err := os.ReadFile(filepath.Join(envDir, host+".env"))
+		if err != nil {
+			t.Fatalf("%s: read rendered env: %v", host, err)
+		}
+		if string(got) != "ONLY=here\n" {
+			t.Fatalf("%s: rendered env = %q, want ONLY=here", host, got)
+		}
 	}
 }
 

@@ -72,59 +72,70 @@ func getIfExistsAt(ctx context.Context, s release.Store, key string) (*Manifest,
 	return &m, true, nil
 }
 
-// getForWrite is Get plus the etag a caller needs to write back — a
-// not-found manifest reads as empty with etag "" (create-only Put).
-func getForWrite(ctx context.Context, s release.Store, acct, app string) (Manifest, string, error) {
-	return getForWriteAt(ctx, s, Key(acct, app), app)
-}
-
-// getForWriteAt is getForWrite generalized to any manifest key — see
-// getIfExistsAt's doc comment for why one path serves both the default
-// bundle and a named environment.
-func getForWriteAt(ctx context.Context, s release.Store, key, app string) (Manifest, string, error) {
+// getForWriteAt is Get plus the two bits a caller needs to write back: the
+// etag (a not-found manifest reads as empty with etag "", a create-only Put)
+// and whether the object exists at all. found is NOT inferable from the etag
+// — a store is free to hand back an empty etag for an object that exists —
+// and applyAt's refusal to create a bundle on an unset-only call turns on it.
+// Generalized to any manifest key; see getIfExistsAt's doc comment for why
+// one path serves both the default bundle and a named environment.
+func getForWriteAt(ctx context.Context, s release.Store, key, app string) (Manifest, string, bool, error) {
 	raw, etag, err := s.Get(ctx, key)
 	switch {
 	case err == nil:
 		var m Manifest
 		if uerr := json.Unmarshal(raw, &m); uerr != nil {
-			return Manifest{}, "", fmt.Errorf("config %s: %w", key, uerr)
+			return Manifest{}, "", false, fmt.Errorf("config %s: %w", key, uerr)
 		}
 		// Same newer-schema refusal as getIfExists — writing back through
 		// this path would downgrade the object to schema 1 minus the fields
 		// unmarshal already dropped.
 		if m.Schema > 1 {
-			return Manifest{}, "", fmt.Errorf("config %s: schema %d is newer than this binary understands — upgrade carlos", key, m.Schema)
+			return Manifest{}, "", false, fmt.Errorf("config %s: schema %d is newer than this binary understands — upgrade carlos", key, m.Schema)
 		}
-		return m, etag, nil
+		return m, etag, true, nil
 	case errors.Is(err, os.ErrNotExist):
-		return Manifest{Schema: 1, App: app, Vars: map[string]Var{}}, "", nil
+		return Manifest{Schema: 1, App: app, Vars: map[string]Var{}}, "", false, nil
 	default:
-		return Manifest{}, "", err
+		return Manifest{}, "", false, err
 	}
 }
 
-// apply reads, applies sets and unsets, and writes back via CAS. A racing
-// concurrent write surfaces as release.ErrCASConflict — callers report it
-// and let the operator re-run; there is no automatic retry, matching
-// release.Promote's own behavior.
-func apply(ctx context.Context, s release.Store, acct, app string, sets map[string]Var, unsets []string) error {
+// apply reads, applies sets and unsets, and writes back via CAS, reporting
+// how many of unsets were actually present. A racing concurrent write
+// surfaces as release.ErrCASConflict — callers report it and let the operator
+// re-run; there is no automatic retry, matching release.Promote's own
+// behavior.
+func apply(ctx context.Context, s release.Store, acct, app, bundle string, sets map[string]Var, unsets []string) (int, error) {
 	if !release.ValidAccount(acct) {
-		return fmt.Errorf("config: invalid account %q", acct)
+		return 0, fmt.Errorf("config: invalid account %q", acct)
 	}
 	if !release.ValidApp(app) {
-		return fmt.Errorf("config: invalid app %q", app)
+		return 0, fmt.Errorf("config: invalid app %q", app)
 	}
-	return applyAt(ctx, s, Key(acct, app), app, sets, unsets)
+	return applyAt(ctx, s, Key(acct, app), app, bundle, sets, unsets)
 }
 
 // applyAt is apply generalized to any manifest key — see getIfExistsAt's doc
 // comment for why one path serves both the default bundle and a named
 // environment. Callers validate acct/app/environment-name themselves before
-// reaching here, same division as apply does for Key(acct, app).
-func applyAt(ctx context.Context, s release.Store, key, app string, sets map[string]Var, unsets []string) error {
+// reaching here, same division as apply does for Key(acct, app). bundle is
+// how to name this object to a human ("default", or the environment name);
+// it never affects which key is written.
+//
+// An unset-only call against an object that does not exist is REFUSED, not
+// silently turned into a create (2026-08-02 review, CRITICAL 2). Creating it
+// would mint an empty manifest, and an empty manifest that EXISTS means
+// "configured, then fully unset" by this package's own contract — which is
+// exactly the state Sync converges every one of that app's route env files
+// to empty for, as root, restarting each unit. It also minted phantom
+// environment bundles that then satisfied `carlos route -environment`'s
+// existence rail. Sets still create, which is how a bundle is meant to come
+// into being.
+func applyAt(ctx context.Context, s release.Store, key, app, bundle string, sets map[string]Var, unsets []string) (int, error) {
 	for k, v := range sets {
 		if !ValidVarName(k) {
-			return fmt.Errorf("config: invalid var name %q", k)
+			return 0, fmt.Errorf("config: invalid var name %q", k)
 		}
 		// Env values are validated here, while the operator can still see
 		// the plaintext — a bad value that only failed at render time would
@@ -133,18 +144,25 @@ func applyAt(ctx context.Context, s release.Store, key, app string, sets map[str
 		// CLI, before sealing; by this point they're opaque envelopes.
 		if v.Kind == "env" {
 			if err := ValidVarValue(v.Value); err != nil {
-				return fmt.Errorf("config: var %s: %w", k, err)
+				return 0, fmt.Errorf("config: var %s: %w", k, err)
 			}
 		}
 	}
-	m, etag, err := getForWriteAt(ctx, s, key, app)
+	m, etag, found, err := getForWriteAt(ctx, s, key, app)
 	if err != nil {
-		return err
+		return 0, err
+	}
+	if !found && len(sets) == 0 {
+		return 0, fmt.Errorf("config: %s has no %s bundle — nothing to unset", app, bundle)
 	}
 	if m.Vars == nil {
 		m.Vars = map[string]Var{}
 	}
+	removed := 0
 	for _, k := range unsets {
+		if _, ok := m.Vars[k]; ok {
+			removed++
+		}
 		delete(m.Vars, k)
 	}
 	for k, v := range sets {
@@ -153,11 +171,19 @@ func applyAt(ctx context.Context, s release.Store, key, app string, sets map[str
 	m.Schema, m.App = 1, app
 	raw, err := json.MarshalIndent(m, "", "  ")
 	if err != nil {
-		return err
+		return 0, err
 	}
-	_, err = s.Put(ctx, key, raw, etag)
-	return err
+	if _, err := s.Put(ctx, key, raw, etag); err != nil {
+		return 0, err
+	}
+	return removed, nil
 }
+
+// DefaultBundle is how the default bundle (config.json) is named to a human
+// in messages — the same vocabulary ValidEnvironmentName reserves and the CLI
+// prints, kept in one place so an error from this package and a `list` header
+// can never drift apart.
+const DefaultBundle = "default"
 
 // SetEnv writes one or more plaintext config vars.
 func SetEnv(ctx context.Context, s release.Store, acct, app string, kv map[string]string) error {
@@ -165,7 +191,8 @@ func SetEnv(ctx context.Context, s release.Store, acct, app string, kv map[strin
 	for k, v := range kv {
 		sets[k] = Var{Kind: "env", Value: v}
 	}
-	return apply(ctx, s, acct, app, sets, nil)
+	_, err := apply(ctx, s, acct, app, DefaultBundle, sets, nil)
+	return err
 }
 
 // SetSecret writes one or more secrets. sealed values must already be
@@ -176,11 +203,14 @@ func SetSecret(ctx context.Context, s release.Store, acct, app string, sealed ma
 	for k, v := range sealed {
 		sets[k] = Var{Kind: "secret", Envelope: v}
 	}
-	return apply(ctx, s, acct, app, sets, nil)
+	_, err := apply(ctx, s, acct, app, DefaultBundle, sets, nil)
+	return err
 }
 
-// Unset removes vars (env or secret) by key. Unsetting a key that isn't set
-// is a no-op success, matching heroku config:unset's idempotence.
-func Unset(ctx context.Context, s release.Store, acct, app string, keys []string) error {
-	return apply(ctx, s, acct, app, nil, keys)
+// Unset removes vars (env or secret) by key from the default bundle,
+// returning how many of keys were actually there. Unsetting a key that isn't
+// set is a no-op success, matching heroku config:unset's idempotence —
+// unsetting from a bundle that does not EXIST is not (see applyAt).
+func Unset(ctx context.Context, s release.Store, acct, app string, keys []string) (int, error) {
+	return apply(ctx, s, acct, app, DefaultBundle, nil, keys)
 }

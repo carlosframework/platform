@@ -183,6 +183,18 @@ func Assemble(regPath string, s release.Store, pub ed25519.PublicKey, acct strin
 	if err != nil {
 		return nil, err
 	}
+	// byApp is keyed on app NAME with no account filter, so two accounts that
+	// happen to name an app the same way share these buckets — pre-existing
+	// (Host/Version/Channel/Status already cross that boundary, which is why
+	// the RouteAccount mismatch machinery below exists) and gated: the app
+	// page runs session → membership → HasAppIn → byte-identical 404 before
+	// reaching here, so this is not a non-member leak. Recorded because the
+	// blast radius grew rather than the gate weakening (2026-08-02 review,
+	// MINOR 8): the Environment chip now shows one tenant's bundle NAMES to
+	// the other, and prodWiredCanaryHosts' stable-environment set reads
+	// across the same boundary, so one tenant's stable route can make
+	// another's canary badge prod-wired. The fix is at this source — filter
+	// by release.RouteAccount(rt) == acct — not further downstream.
 	byApp := map[string][]RouteView{}
 	domainsByApp := map[string][]DomainView{}
 	// What the ROUTES say each app's account is. A disagreement with the

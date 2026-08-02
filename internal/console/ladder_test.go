@@ -245,8 +245,38 @@ func TestProdWiredCanaryIsBadgedDistinctly(t *testing.T) {
 	}
 }
 
+// A canary on the app's APEX host serves everybody, whatever it binds — so
+// it stays flagged even when its environment differs from stable's (review
+// IMPORTANT 5). The environment set-membership rule is the honest definition
+// of "wired to production glue"; the apex signal is the honest definition of
+// "in front of production traffic". Losing the second one when the first
+// landed would have shipped a silent reduction in warning coverage.
+func TestProdWiredCanaryOnTheApexHostIsFlaggedWhateverItBinds(t *testing.T) {
+	fx := newConsoleFixture(t)
+	reg, err := registry.Open(fx.regPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Put a canary on the apex host, bound to an environment nothing on
+	// stable binds; docs.kass.carlosapp.dev stays as the app's stable route.
+	if err := reg.Delete("kass.carlosapp.dev"); err != nil {
+		t.Fatal(err)
+	}
+	fx.addRoute(t, registry.Route{Host: "kass.carlosapp.dev", Kind: "instance", Status: "ready",
+		Version: "v2", App: "kass", Channel: "canary/x", Environment: "sandbox", Addr: "127.0.0.1:9007"})
+
+	c := signInPaul(t, fx)
+	_, _, body := get(t, c, fx.u("/apps/kass"))
+	block := rungBlock(t, body, "canary")
+	line := routeLine(t, block, "kass.carlosapp.dev")
+	if !strings.Contains(line, "chip-prod") {
+		t.Errorf("a canary on the apex host is not flagged prod-wired:\n%s", line)
+	}
+}
+
 // No stable route at all means no production environment to be wired in
-// front of — a canary is never flagged in that case, whatever it binds.
+// front of — a canary is never flagged by the ENVIRONMENT signal in that
+// case, whatever it binds.
 func TestProdWiredCanaryNeedsAStableRouteToCompareAgainst(t *testing.T) {
 	fx := newConsoleFixture(t)
 	reg, err := registry.Open(fx.regPath)
@@ -261,6 +291,11 @@ func TestProdWiredCanaryNeedsAStableRouteToCompareAgainst(t *testing.T) {
 	if err := reg.Delete("docs.kass.carlosapp.dev"); err != nil {
 		t.Fatal(err)
 	}
+	// A non-canary route holds the apex, so the OTHER prod-wired signal (the
+	// apex-host one, review IMPORTANT 5) cannot fire and this test stays
+	// about the environment rule alone.
+	fx.addRoute(t, registry.Route{Host: "kass.carlosapp.dev", Kind: "instance", Status: "ready",
+		Version: "v2", App: "kass", Channel: "beta", Addr: "127.0.0.1:9005"})
 	fx.addRoute(t, registry.Route{Host: "rc.kass.carlosapp.dev", Kind: "instance", Status: "ready",
 		Version: "v2", App: "kass", Channel: "canary/x", Addr: "127.0.0.1:9004"})
 

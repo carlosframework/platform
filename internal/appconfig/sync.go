@@ -54,8 +54,47 @@ func Sync(ctx context.Context, reg *registry.Registry, s release.Store, priv *ec
 	type resolution struct {
 		m   *Manifest
 		err error
+		// defaultMissing marks a bound route's merged view as the named
+		// bundle ALONE, because the app has no config.json at all. Such a
+		// render is not an overlay, it is a wholesale replacement, so
+		// syncHost refuses to let it overwrite a non-empty file (see its doc
+		// comment; 2026-08-02 review, CRITICAL 1).
+		defaultMissing bool
 	}
 	resolved := map[groupKey]resolution{}
+	// The default bundle is read once per (acct, app) and reused across that
+	// app's environments: every bound route needs it twice over — LoadMerged
+	// merges it, and the CRITICAL 1 guard turns on whether it exists at all.
+	type appKey struct{ acct, app string }
+	type defaultRes struct {
+		m     *Manifest
+		found bool
+		err   error
+	}
+	defaults := map[appKey]defaultRes{}
+	// getIfExists, not Get: an app with no manifest object in the bucket at
+	// all must be distinguishable from one whose every var was unset. Get
+	// folds those together into an empty manifest; the first has to leave a
+	// host's hand-staged env file untouched and the second has to converge it
+	// to empty. LoadMerged makes the same fold, which is why this read exists
+	// alongside it rather than being replaced by it.
+	loadDefault := func(acct, app string) defaultRes {
+		ak := appKey{acct, app}
+		if d, done := defaults[ak]; done {
+			return d
+		}
+		m, found, err := getIfExists(ctx, s, acct, app)
+		if err != nil {
+			// Reported per route below rather than here (where PR #9 printed
+			// one line per app): the operator's question on a fetch failure
+			// is which routes are now running on a stale file, and the answer
+			// is per route either way.
+			err = fmt.Errorf("%s/%s: config fetch failed: %w", acct, app, err)
+		}
+		d := defaultRes{m: m, found: found, err: err}
+		defaults[ak] = d
+		return d
+	}
 	for _, rt := range routes {
 		if !syncable(rt) {
 			continue
@@ -64,29 +103,17 @@ func Sync(ctx context.Context, reg *registry.Registry, s release.Store, priv *ec
 		if _, done := resolved[k]; done {
 			continue
 		}
+		def := loadDefault(k.acct, k.app)
+		if def.err != nil {
+			resolved[k] = resolution{err: def.err}
+			continue
+		}
 		if k.env == "" {
-			// getIfExists, not Get: an app with no manifest object in the
-			// bucket at all is left entirely alone (nil manifest => skipped
-			// below), so turning this feature on does not truncate env files
-			// that are still hand-staged on the host. Get folds not-found
-			// into an empty manifest, which would be indistinguishable from a
-			// real, fully unset one — and those must converge. LoadMerged
-			// makes the same fold for envName == "", which is why the
-			// unbound case still goes through getIfExists here.
-			m, found, err := getIfExists(ctx, s, k.acct, k.app)
-			if err != nil {
-				// Reported per route below rather than here (where PR #9
-				// printed one line per app): the operator's question on a
-				// fetch failure is which routes are now running on a stale
-				// file, and the answer is per route either way.
-				resolved[k] = resolution{err: fmt.Errorf("%s/%s: config fetch failed: %w", k.acct, k.app, err)}
-				continue
-			}
-			if !found {
+			if !def.found {
 				resolved[k] = resolution{}
 				continue
 			}
-			resolved[k] = resolution{m: m}
+			resolved[k] = resolution{m: def.m}
 			continue
 		}
 		// A bound environment asserts the bundle exists, so LoadMerged treats
@@ -103,7 +130,7 @@ func Sync(ctx context.Context, reg *registry.Registry, s release.Store, priv *ec
 			resolved[k] = resolution{err: err}
 			continue
 		}
-		resolved[k] = resolution{m: m}
+		resolved[k] = resolution{m: m, defaultMissing: !def.found}
 	}
 	for _, rt := range routes {
 		if !syncable(rt) {
@@ -135,7 +162,7 @@ func Sync(ctx context.Context, reg *registry.Registry, s release.Store, priv *ec
 			fmt.Printf("  %s: has bucket config but is exec-backed — config sync only reaches carlos-app@ unit routes, skipped\n", rt.Host)
 			continue
 		}
-		syncHost(rt, m, priv, envDir, restart)
+		syncHost(rt, m, r.defaultMissing, priv, envDir, restart)
 	}
 	// An empty route list is never authority to delete anything:
 	// registry.Open silently creates an empty database when handed a wrong
@@ -217,7 +244,10 @@ func syncable(rt registry.Route) bool {
 // was unset" and converges the file to empty. The "never configured at all"
 // and "resolution failed" cases are both filtered out by Sync, before this:
 // either one reaching here would truncate a live env file.
-func syncHost(rt registry.Route, m *Manifest, priv *ecdh.PrivateKey, envDir string, restart func(host string) error) {
+//
+// defaultMissing says the merged view is a bound environment's bundle ALONE
+// because the app has no config.json — see the guard below.
+func syncHost(rt registry.Route, m *Manifest, defaultMissing bool, priv *ecdh.PrivateKey, envDir string, restart func(host string) error) {
 	// The host is joined into a root-written path; a registry row carrying
 	// a separator must never place a file outside envDir. Same trust level
 	// as release's live/<host> symlinks, but this one is one line to pin.
@@ -230,6 +260,28 @@ func syncHost(rt registry.Route, m *Manifest, priv *ecdh.PrivateKey, envDir stri
 	existed := err == nil
 	if err != nil && !os.IsNotExist(err) {
 		fmt.Printf("  %s: read %s: %v\n", rt.Host, path, err)
+		return
+	}
+	// The same protection an UNBOUND route gets from Sync's "no manifest
+	// object at all ⇒ leave the file alone" skip, applied to the DEFAULT half
+	// of a bound route's merge (2026-08-02 review, CRITICAL 1). Binding an
+	// environment to an app that has never had a config.json makes the merged
+	// render the override bundle ALONE — so the documented migration step
+	// (create a small override, bind the routes) would replace every var a
+	// hand-staged file holds with just the override's, as root, and restart
+	// the unit. Three states, deliberately:
+	//
+	//   - default bundle EXISTS (even with zero vars): the operator has
+	//     adopted bucket config for this app, the merged render is
+	//     authoritative, nothing below is skipped.
+	//   - default MISSING, non-empty file on disk: refuse this route, loudly,
+	//     every pass. The file is not ours to replace yet.
+	//   - default MISSING, nothing (or an empty file) on disk: nothing to
+	//     lose — a fresh route renders the environment alone.
+	if defaultMissing && existed && len(cur) > 0 {
+		fmt.Printf("  %s: environment %q is bound but %s has no default config bundle, so the merged view is that environment ALONE — "+
+			"refusing to replace the existing %s with it; import the staged config first (`carlos env set -app %s KEY=value ...`), "+
+			"then this route converges on the next pass\n", rt.Host, rt.Environment, rt.App, path, rt.App)
 		return
 	}
 	rendered, err := RenderEnv(m, priv)

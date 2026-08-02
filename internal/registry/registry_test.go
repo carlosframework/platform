@@ -706,3 +706,58 @@ func TestSetChannelsAndEnvironmentsAllOrNothing(t *testing.T) {
 		t.Fatalf("a.example.com = channel %q environment %q after a failed batch, want both untouched", got.Channel, got.Environment)
 	}
 }
+
+// Review IMPORTANT 3: Upsert must not clear an existing row's Environment.
+// `carlos add` (and any other full-row Upsert caller) does not know about
+// environment bindings and passes the zero value, so a re-run on a bound host
+// used to silently unbind it — and the next config sync then re-rendered the
+// default bundle over that route's env file and restarted the unit.
+func TestUpsertPreservesAnExistingEnvironmentBinding(t *testing.T) {
+	reg, err := Open(filepath.Join(t.TempDir(), "registry.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := Route{Host: "demo.example.com", Kind: "instance", App: "tito", Status: "ready"}
+	if err := reg.Upsert(base); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.SetEnvironment("demo.example.com", "demo"); err != nil {
+		t.Fatal(err)
+	}
+	// The re-add: same row, no Environment in hand.
+	if err := reg.Upsert(base); err != nil {
+		t.Fatal(err)
+	}
+	got, err := reg.Get("demo.example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Environment != "demo" {
+		t.Fatalf("Environment = %q after a re-Upsert, want the binding preserved", got.Environment)
+	}
+	// An explicit non-empty value still wins — preservation is a floor, not a
+	// freeze, so a caller that genuinely knows the binding can still set it.
+	base.Environment = "staging"
+	if err := reg.Upsert(base); err != nil {
+		t.Fatal(err)
+	}
+	got, err = reg.Get("demo.example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Environment != "staging" {
+		t.Fatalf("Environment = %q, want an explicit Upsert value to win", got.Environment)
+	}
+	// Clearing stays possible, through the narrow setter the clear verb uses
+	// (`carlos route -environment -`), which is the only intentional clear.
+	if err := reg.SetEnvironment("demo.example.com", ""); err != nil {
+		t.Fatal(err)
+	}
+	got, err = reg.Get("demo.example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Environment != "" {
+		t.Fatalf("Environment = %q after an explicit clear, want it cleared", got.Environment)
+	}
+}

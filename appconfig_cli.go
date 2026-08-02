@@ -129,12 +129,16 @@ func saveSecrets(ctx context.Context, s release.Store, acct, app, environment st
 // unsetVars removes vars (env or secret) by key from the default bundle
 // when environment=="", or from the named environment's own bundle
 // otherwise — shared by `env unset` and `secrets unset`, same as
-// appconfig.Unset is shared by their non-environment paths today.
-func unsetVars(ctx context.Context, s release.Store, acct, app, environment string, keys []string) error {
+// appconfig.Unset is shared by their non-environment paths today. It returns
+// how many keys were ACTUALLY removed, which is what the caller prints: a
+// count of arguments reads as success for a typo'd key or a typo'd
+// -environment (2026-08-02 review, MINOR 9). Unsetting from a bundle that
+// does not exist is an error from appconfig, not a create — see applyAt.
+func unsetVars(ctx context.Context, s release.Store, acct, app, environment string, keys []string) (int, error) {
 	if environment == "" {
 		return appconfig.Unset(ctx, s, acct, app, keys)
 	}
-	return appconfig.SaveEnvironment(ctx, s, acct, app, environment, nil, keys)
+	return appconfig.UnsetEnvironment(ctx, s, acct, app, environment, keys)
 }
 
 // parseKV turns ["KEY=value", "KEY2=value2"] into a map, refusing anything
@@ -187,10 +191,11 @@ func runEnvUnset(args []string) {
 		log.Fatal("usage: carlos env unset -app <a> [-environment <name>] KEY [KEY2 ...]")
 	}
 	checkEnvironmentFlag(*environment)
-	if err := unsetVars(context.Background(), openStore(), acctOf(), *app, *environment, fs.Args()); err != nil {
+	removed, err := unsetVars(context.Background(), openStore(), acctOf(), *app, *environment, fs.Args())
+	if err != nil {
 		log.Fatal(err)
 	}
-	fmt.Printf("unset %d var(s) for %s (%s)\n", fs.NArg(), *app, bundleLabel(*environment))
+	fmt.Printf("unset %d of %d var(s) for %s (%s)\n", removed, fs.NArg(), *app, bundleLabel(*environment))
 }
 
 func runEnvList(args []string) {
@@ -332,10 +337,11 @@ func runSecretsUnset(args []string) {
 		log.Fatal("usage: carlos secrets unset -app <a> [-environment <name>] KEY [KEY2 ...]")
 	}
 	checkEnvironmentFlag(*environment)
-	if err := unsetVars(context.Background(), openStore(), acctOf(), *app, *environment, fs.Args()); err != nil {
+	removed, err := unsetVars(context.Background(), openStore(), acctOf(), *app, *environment, fs.Args())
+	if err != nil {
 		log.Fatal(err)
 	}
-	fmt.Printf("unset %d secret(s) for %s (%s)\n", fs.NArg(), *app, bundleLabel(*environment))
+	fmt.Printf("unset %d of %d secret(s) for %s (%s)\n", removed, fs.NArg(), *app, bundleLabel(*environment))
 }
 
 func runSecretsList(args []string) {

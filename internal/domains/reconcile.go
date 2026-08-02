@@ -508,15 +508,17 @@ func firstReadyUpstream(routes []registry.Route, k appKey) *registry.Route {
 //
 // Environment is never set here, by design (2026-08-02-plan-environments.md
 // Task 2): reconcile does not derive an environment binding for a minted
-// route, so `carlos route -environment` is allowed on Platform routes,
-// unlike Channel, which platformCanaryOwnsChannel refuses on a
-// Platform+Canary route because THIS function re-derives Channel for static
-// mints. The same zero-value-on-re-mint caveat cli.go's runRoute documents
-// for Channel/Version/Status/DNS/Cert applies here too, though: if a
-// Platform+Canary route's `followed` check (below) goes false again, the
-// Upsert(nr) that follows rebuilds the row from this function's zero
-// values, silently clearing a previously-bound Environment along with
-// everything else that isn't copied above.
+// route, so `carlos route -environment` is allowed on a plain Platform apex.
+// It is NOT allowed on a Platform+Canary route (platformCanaryOwnedRow,
+// cli.go) — not because this function derives Environment, but because if
+// such a route's `followed` check (below) goes false again, the Upsert(nr)
+// that follows rebuilds the whole row from this function's values. That is
+// the same zero-value-on-re-mint caveat runRoute documents for
+// Channel/Version/Status/DNS/Cert. Since the 2026-08-02 review,
+// registry.Upsert preserves a non-empty existing environment through exactly
+// this path (IMPORTANT 3), so a binding is no longer silently lost here —
+// but a row this function rebuilds is still not one the route verb hands an
+// operator, which is why the CLI refusal exists on top of the preservation.
 func mintedRoute(host, app, account string, src registry.Route) registry.Route {
 	rt := registry.Route{
 		Host:     host,

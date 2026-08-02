@@ -16,11 +16,13 @@ package console
 //
 // Every route also shows the environment it is wired to (spec §4a) beside
 // the channel it is listed under — "default" for a route with no binding —
-// and prodWiredCanaryHosts below answers "production" honestly from that:
-// no more inferring it from which host looks like the apex.
+// and prodWiredCanaryHosts below answers "production" from that AND from
+// which host is the app's apex: the environment says what glue a canary is
+// wired to, the apex says whether it is in front of everybody.
 
 import (
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/carlosframework/platform/internal/release"
@@ -68,7 +70,8 @@ type LadderRoute struct {
 	// Canary is whether this host follows a canary channel at all.
 	Canary bool
 	// ProdWired is the conspicuous case: a canary bound to the same
-	// environment as the app's stable route. See prodWiredCanaryHosts.
+	// environment as one of the app's stable routes, OR sitting on the app's
+	// apex host. See prodWiredCanaryHosts for why it is both.
 	ProdWired bool
 }
 
@@ -192,11 +195,23 @@ func stepUp(from, to string, chans []LadderChannel) *LadderStep {
 // An app can have more than one stable-channel route (e.g. two hosts both
 // following `stable`); this treats stable's set of bound environments as
 // "production", so a canary matching ANY of them is flagged. An app with no
-// stable route at all has no production environment to be wired in front
-// of, so nothing is flagged — that is the correct answer, not a gap.
+// stable route at all has no production environment to be wired in front of,
+// so that signal flags nothing — the correct answer, not a gap.
+//
+// The apex-host heuristic this replaced is KEPT as a second signal, OR'd in
+// (2026-08-02 review, IMPORTANT 5). The two answer different halves of §5's
+// worry and neither is a superset of the other: the environment set says
+// "wired to production GLUE", the apex host says "in front of production
+// TRAFFIC". A canary on the app's apex bound to `sandbox` serves everybody
+// and binds nothing production — the environment rule alone would say
+// nothing about it, which is a warning the console used to give and would
+// have silently stopped giving. Production is the app's PRIMARY host: fewest
+// labels, then shortest, then alphabetical.
 //
 // It flags, it never restricts: callers only ever ask "is this host a
-// prod-wired canary".
+// prod-wired canary", and both signals are allowed to be wrong in the
+// flagging direction. More flags, never fewer, is the conservative side of
+// this particular trade.
 func prodWiredCanaryHosts(routes []RouteView) map[string]bool {
 	stableEnvs := map[string]bool{}
 	for _, rt := range routes {
@@ -204,16 +219,32 @@ func prodWiredCanaryHosts(routes []RouteView) map[string]bool {
 			stableEnvs[rt.Environment] = true
 		}
 	}
-	out := map[string]bool{}
-	if len(stableEnvs) == 0 {
-		return out
+	apex := ""
+	better := func(a, b string) bool {
+		la, lb := strings.Count(a, "."), strings.Count(b, ".")
+		if la != lb {
+			return la < lb
+		}
+		if len(a) != len(b) {
+			return len(a) < len(b)
+		}
+		return a < b
 	}
+	for _, rt := range routes {
+		if rt.Host == "" {
+			continue
+		}
+		if apex == "" || better(rt.Host, apex) {
+			apex = rt.Host
+		}
+	}
+	out := map[string]bool{}
 	for _, rt := range routes {
 		rung, ok := release.Rung(rt.Channel)
 		if !ok || rung != release.RungCanary {
 			continue
 		}
-		if stableEnvs[rt.Environment] {
+		if stableEnvs[rt.Environment] || rt.Host == apex {
 			out[rt.Host] = true
 		}
 	}

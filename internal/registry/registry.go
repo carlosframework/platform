@@ -49,17 +49,24 @@ type Route struct {
 	// the app's default bundle, config.json, alone — see
 	// internal/appconfig.LoadMerged). Independent of Channel: channel is
 	// how mature a build is, environment is what glue it's wired to
-	// (2026-08-02-pipelines-design.md §2/§4a). Set only by `carlos route
-	// -environment` (cli.go's runRoute) — reconcile.go's mintedRoute never
-	// sets this field, so a platform-minted route's Environment starts at
-	// its zero value "" and IS eligible for `-environment` binding (unlike
-	// Channel, which platformCanaryOwnsChannel refuses on a Platform+Canary
-	// route). One caveat inherited from that same column: if a
-	// Platform+Canary route's `followed` check ever goes false again,
-	// reconcile's Upsert(nr) re-derives every column from mintedRoute's
-	// zero values, Environment included — so a bound environment on such a
-	// route is subject to the identical silent-revert risk runRoute's doc
-	// comment already documents for Channel/Version/Status/DNS/Cert.
+	// (2026-08-02-pipelines-design.md §2/§4a).
+	//
+	// Written INTENTIONALLY only by `carlos route -environment` (cli.go's
+	// runRoute), through the narrow setters below (SetEnvironment,
+	// SetEnvironments, SetChannelsAndEnvironments). An earlier revision of
+	// this comment claimed that was the only writer at all; it was wrong —
+	// every full-row Upsert (`carlos add`, reconcile.go's two mint paths)
+	// also writes this column, and did so with the zero value, silently
+	// unbinding a route on re-add or re-mint (2026-08-02 review, IMPORTANT
+	// 3). Upsert now preserves a non-empty existing value instead; see its
+	// doc comment. Clearing therefore has exactly one door: `-environment -`.
+	//
+	// Platform+Canary routes are refused by `carlos route -environment`
+	// (platformCanaryOwnedRow, cli.go) for the same structural reason
+	// Channel is: the reconciler owns those rows and re-Upserts them
+	// whenever its `followed` check goes false. Upsert's preservation makes
+	// that survivable rather than silent, but a column the reconciler
+	// rebuilds is not one this verb should be handing an operator.
 	Environment string
 
 	Hibernate   bool
@@ -406,7 +413,17 @@ func (r *Registry) Delete(host string) error {
 	return err
 }
 
-// Upsert inserts or updates a route by host.
+// Upsert inserts or updates a route by host. One column is deliberately not
+// a plain overwrite: `environment` keeps the existing row's value when the
+// incoming Route carries the zero value (2026-08-02 review, IMPORTANT 3).
+// Every full-row Upsert caller — `carlos add` and the domains reconciler's
+// two mint paths — builds its Route without knowing anything about
+// environment bindings, so a plain excluded.environment silently unbound a
+// route on any re-add or re-mint, and the next config sync then rendered the
+// default bundle over that route's env file and restarted its unit. An
+// explicit non-empty value still wins, and clearing goes through
+// SetEnvironment (what `carlos route -environment -` calls), which is the
+// only place a clear is ever intended.
 func (r *Registry) Upsert(t Route) error {
 	if t.CreatedAt == 0 {
 		t.CreatedAt = time.Now().Unix()
@@ -438,7 +455,7 @@ ON CONFLICT(host) DO UPDATE SET
   platform=excluded.platform, dns_status=excluded.dns_status,
   dns_checked_at=excluded.dns_checked_at,
   cert_expires_at=excluded.cert_expires_at, account=excluded.account,
-  environment=excluded.environment`,
+  environment=CASE WHEN excluded.environment = '' THEN routes.environment ELSE excluded.environment END`,
 		t.Host, t.Slug, t.Kind, t.Socket, t.Addr, t.Status, t.LastError,
 		t.DBPath, t.Version, t.PrevVersion, t.App, t.Pool, t.Region, t.Channel,
 		b2i(t.Hibernate), b2i(t.Canary), t.Replication, t.NextDue, t.Backing,

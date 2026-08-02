@@ -84,16 +84,31 @@ func LoadEnvironment(ctx context.Context, s release.Store, acct, app, envName st
 // bundle (applyAt) — a named environment gets the same racing-write
 // ErrCASConflict discipline the default bundle already has.
 func SaveEnvironment(ctx context.Context, s release.Store, acct, app, envName string, sets map[string]Var, unsets []string) error {
+	_, err := applyEnvironment(ctx, s, acct, app, envName, sets, unsets)
+	return err
+}
+
+// UnsetEnvironment removes vars by key from app's envName bundle, returning
+// how many of keys were actually there. Split out from SaveEnvironment
+// because the count is the difference between "unset 1 var(s)" and the truth
+// (2026-08-02 review, MINOR 9) — and because a bundle that does not exist is
+// refused here rather than minted (applyAt's doc comment has the why; a
+// phantom bundle satisfies `carlos route -environment`'s existence rail).
+func UnsetEnvironment(ctx context.Context, s release.Store, acct, app, envName string, keys []string) (int, error) {
+	return applyEnvironment(ctx, s, acct, app, envName, nil, keys)
+}
+
+func applyEnvironment(ctx context.Context, s release.Store, acct, app, envName string, sets map[string]Var, unsets []string) (int, error) {
 	if !release.ValidAccount(acct) {
-		return fmt.Errorf("config: invalid account %q", acct)
+		return 0, fmt.Errorf("config: invalid account %q", acct)
 	}
 	if !release.ValidApp(app) {
-		return fmt.Errorf("config: invalid app %q", app)
+		return 0, fmt.Errorf("config: invalid app %q", app)
 	}
 	if !ValidEnvironmentName(envName) {
-		return fmt.Errorf("config: invalid environment name %q", envName)
+		return 0, fmt.Errorf("config: invalid environment name %q", envName)
 	}
-	return applyAt(ctx, s, EnvironmentKey(acct, app, envName), app, sets, unsets)
+	return applyAt(ctx, s, EnvironmentKey(acct, app, envName), app, envName, sets, unsets)
 }
 
 // ListEnvironments returns app's named environment bundle names (bare

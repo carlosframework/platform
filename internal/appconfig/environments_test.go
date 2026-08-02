@@ -3,6 +3,7 @@ package appconfig
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"github.com/carlosframework/platform/internal/release"
@@ -274,5 +275,59 @@ func TestLoadMergedSchemaTooNewOnEitherSideRefuses(t *testing.T) {
 	}
 	if _, err := LoadMerged(ctx, s, "bab", "keymail", "demo"); err == nil {
 		t.Fatal("LoadMerged over a schema-2 environment bundle: got nil error, want one")
+	}
+}
+
+// Review CRITICAL 2, named-bundle half: an unset against a bundle that does
+// not exist must not MINT it. A phantom empty bundle passes the route
+// existence rail (`carlos route -environment`), which exists precisely to
+// refuse binding a bundle that isn't there — and a route bound to it silently
+// loses whatever environment it was on.
+func TestUnsetEnvironmentOnMissingBundleErrorsAndMintsNothing(t *testing.T) {
+	s := release.NewDirStore(t.TempDir())
+	ctx := context.Background()
+	removed, err := UnsetEnvironment(ctx, s, "bab", "keymail", "typoo", []string{"NOTHING"})
+	if err == nil {
+		t.Fatalf("unset against a nonexistent bundle succeeded (removed %d), want a refusal", removed)
+	}
+	if !strings.Contains(err.Error(), "nothing to unset") {
+		t.Errorf("error = %v, want it to say there is nothing to unset", err)
+	}
+	names, err := ListEnvironments(ctx, s, "bab", "keymail")
+	if err != nil {
+		t.Fatalf("ListEnvironments: %v", err)
+	}
+	if len(names) != 0 {
+		t.Fatalf("environments = %v, want none — the unset minted a phantom bundle", names)
+	}
+}
+
+// The same command against a bundle that DOES exist works, and reports how
+// many keys it actually removed (review MINOR 9), not how many it was given.
+func TestUnsetEnvironmentReportsActualRemovals(t *testing.T) {
+	s := release.NewDirStore(t.TempDir())
+	ctx := context.Background()
+	if err := SaveEnvironment(ctx, s, "bab", "keymail", "demo", map[string]Var{
+		"A": {Kind: "env", Value: "1"},
+		"B": {Kind: "env", Value: "2"},
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
+	removed, err := UnsetEnvironment(ctx, s, "bab", "keymail", "demo", []string{"A", "NEVER_SET"})
+	if err != nil {
+		t.Fatalf("UnsetEnvironment: %v", err)
+	}
+	if removed != 1 {
+		t.Fatalf("removed = %d, want 1 (A removed, NEVER_SET was never there)", removed)
+	}
+	m, err := LoadEnvironment(ctx, s, "bab", "keymail", "demo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := m.Vars["A"]; ok {
+		t.Fatal("A survived the unset")
+	}
+	if m.Vars["B"].Value != "2" {
+		t.Fatalf("B = %+v, want it untouched", m.Vars["B"])
 	}
 }
