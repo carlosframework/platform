@@ -1,0 +1,114 @@
+// internal/appconfig/crypto_test.go
+package appconfig
+
+import (
+	"bytes"
+	"crypto/ecdh"
+	"encoding/base64"
+	"testing"
+)
+
+// fixedScalar returns a 32-byte P-256 scalar for deterministic test keys —
+// never used outside tests. Byte 0 is pinned to 0x01 to keep it a valid
+// scalar well under the P-256 order regardless of the fill byte.
+func fixedScalar(b byte) []byte {
+	s := make([]byte, 32)
+	for i := range s {
+		s[i] = b
+	}
+	s[0] = 0x01
+	return s
+}
+
+// TestSealOpenGoldenVector pins the wire format (ephPub(65) || nonce(12) ||
+// ciphertext, base64) against a fixed ephemeral key and nonce so a future
+// change to field order, sizes, or the HKDF info string breaks loudly
+// instead of silently producing envelopes older code can't read. The
+// expected value was computed by running this exact algorithm once, not
+// invented — see the plan's Task 2 for how.
+func TestSealOpenGoldenVector(t *testing.T) {
+	recipientPriv, err := ecdh.P256().NewPrivateKey(fixedScalar(0x11))
+	if err != nil {
+		t.Fatalf("recipient key: %v", err)
+	}
+	ephPriv, err := ecdh.P256().NewPrivateKey(fixedScalar(0x22))
+	if err != nil {
+		t.Fatalf("ephemeral key: %v", err)
+	}
+	nonce := make([]byte, 12)
+	for i := range nonce {
+		nonce[i] = byte(i + 1)
+	}
+	plaintext := []byte("s3kr1t-value")
+
+	const wantEnvelope = "BKtNPVwwBQiJVQNbG6mW7bJMPFZfpNRwU1bRNeKQcV29Pzvpof1ONhvRxqXEJnk/4+qdPPRg1qWtCl0sgEsTaUgBAgMEBQYHCAkKCwwPFyVKJUipEHkmgC9Wpeogyu3CLH/32CzrKb0y"
+
+	got, err := sealWith(ephPriv, nonce, recipientPriv.PublicKey(), plaintext)
+	if err != nil {
+		t.Fatalf("sealWith: %v", err)
+	}
+	if got != wantEnvelope {
+		t.Fatalf("envelope drifted from the pinned wire format:\n got:  %s\n want: %s", got, wantEnvelope)
+	}
+	opened, err := Open(recipientPriv, got)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	if !bytes.Equal(opened, plaintext) {
+		t.Fatalf("Open = %q, want %q", opened, plaintext)
+	}
+}
+
+func TestSealOpenRoundTripRandomKeys(t *testing.T) {
+	priv, pub, err := GenerateKey()
+	if err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+	privKey, err := ParsePrivateKey(priv, "test")
+	if err != nil {
+		t.Fatalf("ParsePrivateKey: %v", err)
+	}
+	pubKey, err := ParsePublicKey(pub, "test")
+	if err != nil {
+		t.Fatalf("ParsePublicKey: %v", err)
+	}
+	envelope, err := Seal(pubKey, []byte("hello"))
+	if err != nil {
+		t.Fatalf("Seal: %v", err)
+	}
+	got, err := Open(privKey, envelope)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	if string(got) != "hello" {
+		t.Fatalf("Open = %q, want hello", got)
+	}
+}
+
+func TestOpenRejectsTamperedCiphertext(t *testing.T) {
+	priv, pub, err := GenerateKey()
+	if err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+	privKey, err := ParsePrivateKey(priv, "test")
+	if err != nil {
+		t.Fatalf("ParsePrivateKey: %v", err)
+	}
+	pubKey, err := ParsePublicKey(pub, "test")
+	if err != nil {
+		t.Fatalf("ParsePublicKey: %v", err)
+	}
+	envelope, err := Seal(pubKey, []byte("hello"))
+	if err != nil {
+		t.Fatalf("Seal: %v", err)
+	}
+	raw, err := base64.StdEncoding.DecodeString(envelope)
+	if err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	raw[len(raw)-1] ^= 0xFF // flip a ciphertext byte
+	tampered := base64.StdEncoding.EncodeToString(raw)
+	if _, err := Open(privKey, tampered); err == nil {
+		t.Fatal("Open accepted tampered ciphertext, want an error")
+	}
+}
