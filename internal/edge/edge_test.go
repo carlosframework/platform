@@ -1143,6 +1143,26 @@ func TestServeHTTPUpgradeRequestBypassesRecording(t *testing.T) {
 	e.ServeHTTP(rec, req)
 }
 
+// TestIsUpgradeRequestDetectsConnectionSplitAcrossHeaderLines is the last of
+// the four Header.Get-on-a-list-valued-header bugs found on this branch
+// (see joinHeader's doc comment): Connection is legitimately list-valued
+// (RFC 9110 §5.3), and a client that sends "Connection: keep-alive" and
+// "Connection: Upgrade" as two separate header lines is just as much an
+// upgrade request as one that sends them comma-joined on one line — but
+// http.Header.Get only ever returns the first line, so isUpgradeRequest
+// would silently treat the split form as an ordinary request and let it
+// fall through to the cache/recordingResponseWriter path instead of the
+// untouched-passthrough branch.
+func TestIsUpgradeRequestDetectsConnectionSplitAcrossHeaderLines(t *testing.T) {
+	req := httptest.NewRequest("GET", "http://ws.example.com/socket", nil)
+	req.Header.Add("Connection", "keep-alive")
+	req.Header.Add("Connection", "Upgrade")
+
+	if !isUpgradeRequest(req) {
+		t.Fatal("Connection split across two header lines must still be detected as an upgrade request")
+	}
+}
+
 // activatorFunc adapts a plain function to the Activator interface, for
 // tests that want custom wake-counting behavior without a full fake type.
 type activatorFunc func(w http.ResponseWriter, r *http.Request, rt registry.Route, proxy http.Handler) bool
