@@ -697,7 +697,10 @@ func TestAccountsCLI(t *testing.T) {
 	reg.Close()
 
 	// create: a minted id, its frozen sqid printed for the operator to use.
-	out := run("accounts", "create", "-registry", regPath, "-name", "Kass")
+	// -owner is not optional decoration — an account with no owner is one
+	// nobody can open in the console, so create refuses without either a login
+	// or this flag. This is the headless form of it (see auth.go).
+	out := run("accounts", "create", "-registry", regPath, "-name", "Kass", "-owner", "paul@keymail.dev")
 	m := regexp.MustCompile(`(?m)^\s*sqid:\s*(\S+)`).FindStringSubmatch(out)
 	if m == nil {
 		t.Fatalf("accounts create printed no sqid:\n%s", out)
@@ -896,7 +899,7 @@ func TestAccountsMigrateTakesTheLiveObjects(t *testing.T) {
 	}
 	reg.Close()
 
-	out, err := run("accounts", "create", "-registry", regPath, "-name", "Kass")
+	out, err := run("accounts", "create", "-registry", regPath, "-name", "Kass", "-owner", "paul@keymail.dev")
 	if err != nil {
 		t.Fatalf("accounts create: %v\n%s", err, out)
 	}
@@ -1005,7 +1008,7 @@ func TestAccountsMigrateConvergesADivergedPointer(t *testing.T) {
 	}
 	reg.Close()
 
-	out, err := run("accounts", "create", "-registry", regPath, "-name", "Kass")
+	out, err := run("accounts", "create", "-registry", regPath, "-name", "Kass", "-owner", "paul@keymail.dev")
 	if err != nil {
 		t.Fatalf("accounts create: %v\n%s", err, out)
 	}
