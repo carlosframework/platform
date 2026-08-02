@@ -123,6 +123,54 @@ func TestReconcileUsesManifestAccount(t *testing.T) {
 	}
 }
 
+// A static app deserves an addressable URL as much as an instance does
+// (platform-site is exactly that case). Its minted route must carry
+// Kind=static AND the source route's Channel — the static handler resolves
+// that channel pointer to find the tar, so a channel-less static route has
+// nothing to serve.
+func TestReconcileMintsStaticAppWithChannel(t *testing.T) {
+	s, reg := dirStore(t), regWith(t, registry.Route{Host: "carlosframework.com", Kind: "static",
+		App: "platform-site", Status: "ready", Channel: "stable"})
+	if err := domains.Reconcile(ctx, s, reg, cfg(t)); err != nil {
+		t.Fatal(err)
+	}
+	got := mustGet(t, reg, "platform-site.bab.oncarlos.test")
+	if !got.Platform || got.Kind != "static" || got.Channel != "stable" || got.Account != "ops" {
+		t.Errorf("minted static route = %+v, want platform static on channel stable", got)
+	}
+	// Idempotence with the channel copy in place: the minted route now
+	// follows "stable" itself, which must not confuse a second pass into
+	// minting again (nor into treating it as a canary follower).
+	n := routeCount(t, reg)
+	if err := domains.Reconcile(ctx, s, reg, cfg(t)); err != nil {
+		t.Fatal(err)
+	}
+	if routeCount(t, reg) != n {
+		t.Errorf("second Reconcile changed the route count: %d -> %d", n, routeCount(t, reg))
+	}
+	if got := mustGet(t, reg, "platform-site.bab.oncarlos.test"); got.Channel != "stable" {
+		t.Errorf("second pass lost the minted route's channel: %+v", got)
+	}
+}
+
+// A static app riding a canary channel mints an apex route ON that channel
+// (it must, to serve anything) — and that route must NOT be swept away as a
+// "retired canary follower" when the channel goes: only genuinely
+// canary-minted hosts are removal candidates.
+func TestReconcileKeepsStaticApexOnRetiredCanaryChannel(t *testing.T) {
+	s, reg := dirStore(t), regWith(t,
+		registry.Route{Host: "site.custom", Kind: "static", App: "site",
+			Status: "ready", Channel: "canary/x"},
+		registry.Route{Host: "site.bab.oncarlos.test", Kind: "static", App: "site",
+			Status: "ready", Channel: "canary/x", Platform: true},
+	)
+	// No canary/x pointer exists in the bucket at all (retired).
+	if err := domains.Reconcile(ctx, s, reg, cfg(t)); err != nil {
+		t.Fatal(err)
+	}
+	mustGet(t, reg, "site.bab.oncarlos.test") // the apex mint survives
+}
+
 func TestReconcileMintsCanaryHost(t *testing.T) {
 	s, reg := dirStore(t), regWith(t, registry.Route{Host: "kass.training", Kind: "instance",
 		App: "kass", Status: "ready", Addr: "127.0.0.1:9000"})
