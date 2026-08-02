@@ -9,6 +9,7 @@ import (
 	"crypto/ed25519"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"runtime"
 	"time"
@@ -19,6 +20,36 @@ import (
 // adoptPlatform picks which manifest artifact a box installs — a var so
 // tests can exercise resolution without faking runtime.GOOS/GOARCH.
 var adoptPlatform = runtime.GOOS + "-" + runtime.GOARCH
+
+// PassOption configures one call to Pass or PassFilter beyond their required
+// arguments. Currently the only option is NagExpiredCanaries; the type
+// exists so a call site opts in explicitly and a future option composes
+// the same way, rather than every option becoming its own trailing
+// parameter.
+type PassOption func(*passConfig)
+
+type passConfig struct {
+	// nag is where the canary-TTL nag (spec §5) is printed; nil (the
+	// default — every call site that does not pass NagExpiredCanaries)
+	// means the nag never fires at all, not even to a discarded writer.
+	nag io.Writer
+}
+
+// NagExpiredCanaries opts a Pass/PassFilter call into spec §5's nag: one
+// line per expired canary/* route the call sees, written to w.
+//
+// This belongs to the HOURLY ROOT adopt pass alone — carlos-adopt.service's
+// RunAdopt, which is the only caller that sets it (2026-08-03 review). The
+// same split PR #9's config sync uses, for the same reason: the in-process
+// adoptLoop (hourly + jitter, inside the sandboxed carlos-edge.service) and
+// canaryAdoptLoop (every 2-3 seconds, canary/* routes only — the whole
+// point of which is FAST pickup of a freshly-promoted canary) never set
+// this. An expired canary sitting still on the fast loop would otherwise
+// nag every 2-3 seconds forever; gating it to the hourly root pass keeps
+// the nag journal-friendly — once an hour, not a poll-storm of log lines.
+func NagExpiredCanaries(w io.Writer) PassOption {
+	return func(c *passConfig) { c.nag = w }
+}
 
 // Pass is one full adoption sweep: group instance routes by (App, Channel),
 // resolve each channel pointer once, verify signatures and artifact sha256s,
@@ -38,8 +69,8 @@ var adoptPlatform = runtime.GOOS + "-" + runtime.GOARCH
 // surfaces at wake, recovered by Rollback, which repoints back. Hibernating
 // hosts are processed AFTER every awake host, so an awake host discovers a
 // boot-broken build (and poisons it) before any sleeper is moved onto it.
-func Pass(ctx context.Context, reg *registry.Registry, s Store, pub ed25519.PublicKey, optDir string, restart func(host string) error) error {
-	return PassFilter(ctx, reg, s, pub, optDir, restart, nil)
+func Pass(ctx context.Context, reg *registry.Registry, s Store, pub ed25519.PublicKey, optDir string, restart func(host string) error, opts ...PassOption) error {
+	return PassFilter(ctx, reg, s, pub, optDir, restart, nil, opts...)
 }
 
 // PassFilter is Pass narrowed to the routes extra additionally accepts
@@ -52,7 +83,11 @@ func Pass(ctx context.Context, reg *registry.Registry, s Store, pub ed25519.Publ
 // no window"), so sweeping just them every few seconds instead of hourly
 // can't turn into a fleet-wide poll storm the way sweeping every route
 // that fast would.
-func PassFilter(ctx context.Context, reg *registry.Registry, s Store, pub ed25519.PublicKey, optDir string, restart func(host string) error, extra func(registry.Route) bool) error {
+func PassFilter(ctx context.Context, reg *registry.Registry, s Store, pub ed25519.PublicKey, optDir string, restart func(host string) error, extra func(registry.Route) bool, opts ...PassOption) error {
+	var cfg passConfig
+	for _, opt := range opts {
+		opt(&cfg)
+	}
 	routes, err := reg.List()
 	if err != nil {
 		return err
@@ -127,12 +162,12 @@ func PassFilter(ctx context.Context, reg *registry.Registry, s Store, pub ed2551
 			continue
 		}
 		ptr := pointers[groupKey{RouteAccount(rt), rt.App, routeChannel(rt)}]
-		adoptHost(ctx, reg, s, optDir, bake, poisoned, rt, ptr, restart, now)
+		adoptHost(ctx, reg, s, optDir, bake, poisoned, rt, ptr, restart, now, cfg.nag)
 	}
 	for _, rt := range hibernating {
 		ptr := pointers[groupKey{RouteAccount(rt), rt.App, routeChannel(rt)}]
 		// restart=nil: hibernating hosts get the pure repoint — never woken.
-		adoptHost(ctx, reg, s, optDir, bake, poisoned, rt, ptr, nil, now)
+		adoptHost(ctx, reg, s, optDir, bake, poisoned, rt, ptr, nil, now, cfg.nag)
 	}
 	return nil
 }
@@ -182,18 +217,25 @@ func RouteAccount(rt registry.Route) string {
 // pointer didn't resolve; skip quietly, the group phase already logged).
 // restart==nil is the symlink-only path (hibernating hosts, or a caller with
 // no proc manager): repoint and record, never wake, never health-gate.
-func adoptHost(ctx context.Context, reg *registry.Registry, s Store, optDir string, bake *FirstSeen, poisoned map[string]bool, rt registry.Route, ptr *ChannelPointer, restart func(host string) error, now time.Time) {
+// nag is passConfig.nag from the call's PassOptions — nil (the ordinary
+// case) means the canary-TTL nag below never fires, never even builds its
+// string; see NagExpiredCanaries for who sets it and why.
+func adoptHost(ctx context.Context, reg *registry.Registry, s Store, optDir string, bake *FirstSeen, poisoned map[string]bool, rt registry.Route, ptr *ChannelPointer, restart func(host string) error, now time.Time, nag io.Writer) {
 	if ptr == nil {
 		return
 	}
 	// The nag (spec §5 "Canaries expire"): visibility only, and deliberately
 	// BEFORE the up-to-date short-circuit below — an expired canary that
 	// isn't moving (the common case: the branch shipped once and nobody
-	// touched it since) must still be seen every pass, not just the passes
-	// that happen to change something. Nothing here blocks adopt, restart or
-	// promote; it only prints.
-	if CanaryExpired(ptr, now) {
-		fmt.Printf("  %s: canary %s (%s) has been expired %s — still serving, nothing blocked\n",
+	// touched it since) must still be seen every pass it's part of, not just
+	// the passes that happen to change something. Nothing here blocks adopt,
+	// restart or promote; it only (optionally) prints. Gated on nag != nil
+	// rather than always printing to os.Stdout: see NagExpiredCanaries — this
+	// must stay silent on the 2-3-second canary fast loop and speak only on
+	// the hourly root adopt pass, or an expired canary sitting still would
+	// nag every few seconds forever instead of once an hour.
+	if nag != nil && CanaryExpired(ptr, now) {
+		fmt.Fprintf(nag, "  %s: canary %s (%s) has been expired %s — still serving, nothing blocked\n",
 			rt.Host, ptr.Channel, ptr.Version, now.Sub(ptr.PromotedAt).Round(time.Hour))
 	}
 	channel := routeChannel(rt)

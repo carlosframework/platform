@@ -264,8 +264,14 @@ func isCanaryRoute(rt registry.Route) bool {
 // answer "none" about routes that don't exist.
 //
 // Pointers are resolved at most once per distinct (account, app, channel)
-// among the routes given, mirroring adopt.go's Pass — cheap even when many
-// routes on this box share one canary channel.
+// among the routes given (the local `cache` map below), mirroring adopt.go's
+// Pass — this function is called once per 5-minute status tick
+// (statusLoop), so N routes on this box following the same canary channel
+// cost exactly ONE release.Channel() store read for that tick, not N
+// (2026-08-03 review: confirmed and pinned by
+// TestCountExpiredCanariesReadsEachChannelOnce). The cache is local to one
+// call/one tick — nothing persists across ticks, which is fine at a
+// 5-minute cadence.
 func countExpiredCanaries(ctx context.Context, routes []registry.Route, store release.Store, pub ed25519.PublicKey, now time.Time) *int {
 	type key struct{ acct, app, channel string }
 	cache := map[key]*release.ChannelPointer{}
@@ -701,7 +707,14 @@ func RunAdopt(args []string) {
 		}
 	}
 
-	if err := release.Pass(ctx, reg, store, pub, release.OptDir(), restartRoute); err != nil {
+	// NagExpiredCanaries(os.Stdout) is set HERE ONLY (2026-08-03 review) — the
+	// canary-TTL nag (spec §5) belongs to the hourly root pass
+	// (carlos-adopt.service, this verb's ExecStart), the same split PR #9's
+	// config sync above uses. adoptLoop and canaryAdoptLoop in this same
+	// package call release.Pass/PassFilter with no options at all, so an
+	// expired canary nags once an hour from here, never every 2-3 seconds
+	// from the in-process fast loop.
+	if err := release.Pass(ctx, reg, store, pub, release.OptDir(), restartRoute, release.NagExpiredCanaries(os.Stdout)); err != nil {
 		log.Fatalf("adopt: %v", err)
 	}
 }

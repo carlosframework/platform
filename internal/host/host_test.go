@@ -641,6 +641,45 @@ func TestCountExpiredCanariesSkipsPlatformAliases(t *testing.T) {
 	}
 }
 
+// getCountingStore wraps a real release.Store and counts Get calls — used to
+// prove countExpiredCanaries' per-call cache actually dedupes store reads,
+// not just channel-pointer resolutions in memory.
+type getCountingStore struct {
+	release.Store
+	gets int
+}
+
+func (s *getCountingStore) Get(ctx context.Context, key string) ([]byte, string, error) {
+	s.gets++
+	return s.Store.Get(ctx, key)
+}
+
+// TestCountExpiredCanariesReadsEachChannelOnce pins the caching half of the
+// 2026-08-03 review: statusLoop calls countExpiredCanaries once per
+// 5-minute tick, and this function must resolve a given canary channel's
+// pointer AT MOST ONCE per call however many of this box's routes follow
+// it — N routes sharing one channel costs one store.Get, not N.
+func TestCountExpiredCanariesReadsEachChannelOnce(t *testing.T) {
+	real := release.NewDirStore(t.TempDir())
+	priv, pub := testCanaryKeys(t)
+	writeBackdatedPointer(t, real, priv, "bab", "myapp", "canary/old", "v1",
+		time.Now().Add(-(release.CanaryTTL + 24*time.Hour)))
+	counting := &getCountingStore{Store: real}
+
+	routes := []registry.Route{
+		{Host: "a.example.com", Kind: "instance", App: "myapp", Channel: "canary/old", Account: "bab"},
+		{Host: "b.example.com", Kind: "instance", App: "myapp", Channel: "canary/old", Account: "bab"},
+		{Host: "c.example.com", Kind: "instance", App: "myapp", Channel: "canary/old", Account: "bab"},
+	}
+	got := countExpiredCanaries(context.Background(), routes, counting, pub, time.Now())
+	if got == nil || *got != 3 {
+		t.Fatalf("count = %v, want 3 (all three routes share the one expired channel)", got)
+	}
+	if counting.gets != 1 {
+		t.Errorf("store.Get called %d times for 3 routes on ONE channel, want exactly 1 — the per-tick cache must dedupe by (account, app, channel)", counting.gets)
+	}
+}
+
 // shipVersion ships a minimal one-artifact release so Promote has something
 // real to point at — release.Promote refuses to point a channel at a
 // version nothing shipped.
