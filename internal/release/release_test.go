@@ -31,7 +31,7 @@ func testKeys(t *testing.T) (ed25519.PrivateKey, ed25519.PublicKey) {
 }
 
 // shipRelease ships a one-artifact binary release keyed by plat.
-func shipRelease(t *testing.T, s Store, app, version, plat string, body []byte) {
+func shipRelease(t *testing.T, s Store, acct, app, version, plat string, body []byte) {
 	t.Helper()
 	m := Manifest{
 		App:       app,
@@ -39,7 +39,7 @@ func shipRelease(t *testing.T, s Store, app, version, plat string, body []byte) 
 		Kind:      "binary",
 		Artifacts: map[string]Artifact{plat: {}},
 	}
-	if err := Ship(context.Background(), s, m, map[string][]byte{plat: body}); err != nil {
+	if err := Ship(context.Background(), s, acct, m, map[string][]byte{plat: body}); err != nil {
 		t.Fatalf("Ship %s/%s: %v", app, version, err)
 	}
 }
@@ -49,11 +49,11 @@ func TestShipThenPromoteThenChannelRoundTrip(t *testing.T) {
 	ctx := context.Background()
 	priv, pub := testKeys(t)
 
-	shipRelease(t, s, "myapp", "v1abc", "linux-amd64", []byte("binary bytes v1"))
-	if err := Promote(ctx, s, priv, "myapp", "canary/x", "v1abc"); err != nil {
+	shipRelease(t, s, "bab", "myapp", "v1abc", "linux-amd64", []byte("binary bytes v1"))
+	if err := Promote(ctx, s, priv, "bab", "myapp", "canary/x", "v1abc"); err != nil {
 		t.Fatalf("Promote: %v", err)
 	}
-	ptr, err := Channel(ctx, s, pub, "myapp", "canary/x")
+	ptr, err := Channel(ctx, s, pub, "bab", "myapp", "canary/x")
 	if err != nil {
 		t.Fatalf("Channel: %v", err)
 	}
@@ -64,7 +64,7 @@ func TestShipThenPromoteThenChannelRoundTrip(t *testing.T) {
 		t.Fatalf("pointer = %+v, want stamped PromotedAt and empty history", ptr)
 	}
 	// The manifest round-trips with the sha256 Ship computed.
-	m, err := GetManifest(ctx, s, "myapp", "v1abc")
+	m, err := GetManifest(ctx, s, "bab", "myapp", "v1abc")
 	if err != nil {
 		t.Fatalf("GetManifest: %v", err)
 	}
@@ -72,7 +72,7 @@ func TestShipThenPromoteThenChannelRoundTrip(t *testing.T) {
 	if art.SHA256 != etagOf([]byte("binary bytes v1")) || art.Size != int64(len("binary bytes v1")) {
 		t.Fatalf("artifact = %+v", art)
 	}
-	body, _, err := s.Get(ctx, ArtifactKey("myapp", "v1abc", art.File))
+	body, _, err := s.Get(ctx, ArtifactKey("bab", "myapp", "v1abc", art.File))
 	if err != nil || string(body) != "binary bytes v1" {
 		t.Fatalf("artifact bytes = %q, %v", body, err)
 	}
@@ -81,12 +81,12 @@ func TestShipThenPromoteThenChannelRoundTrip(t *testing.T) {
 func TestShipImmutable(t *testing.T) {
 	s := NewDirStore(t.TempDir())
 	// Re-shipping identical bytes is an idempotent no-op...
-	shipRelease(t, s, "myapp", "v1abc", "linux-amd64", []byte("same"))
-	shipRelease(t, s, "myapp", "v1abc", "linux-amd64", []byte("same"))
+	shipRelease(t, s, "bab", "myapp", "v1abc", "linux-amd64", []byte("same"))
+	shipRelease(t, s, "bab", "myapp", "v1abc", "linux-amd64", []byte("same"))
 	// ...but the same version with DIFFERENT content is refused.
 	m := Manifest{App: "myapp", Version: "v1abc", Kind: "binary",
 		Artifacts: map[string]Artifact{"linux-amd64": {}}}
-	err := Ship(context.Background(), s, m, map[string][]byte{"linux-amd64": []byte("different")})
+	err := Ship(context.Background(), s, "bab", m, map[string][]byte{"linux-amd64": []byte("different")})
 	if err == nil {
 		t.Fatalf("Ship accepted different content under an existing version")
 	}
@@ -95,7 +95,7 @@ func TestShipImmutable(t *testing.T) {
 func TestPromoteRequiresShippedVersion(t *testing.T) {
 	s := NewDirStore(t.TempDir())
 	priv, _ := testKeys(t)
-	err := Promote(context.Background(), s, priv, "myapp", "stable", "ghost1")
+	err := Promote(context.Background(), s, priv, "bab", "myapp", "stable", "ghost1")
 	if err == nil || !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("Promote of unshipped version: err = %v, want os.ErrNotExist-wrapped", err)
 	}
@@ -105,12 +105,12 @@ func TestTamperedPointerRejected(t *testing.T) {
 	s := NewDirStore(t.TempDir())
 	ctx := context.Background()
 	priv, pub := testKeys(t)
-	shipRelease(t, s, "myapp", "v1abc", "linux-amd64", []byte("bin"))
-	if err := Promote(ctx, s, priv, "myapp", "stable", "v1abc"); err != nil {
+	shipRelease(t, s, "bab", "myapp", "v1abc", "linux-amd64", []byte("bin"))
+	if err := Promote(ctx, s, priv, "bab", "myapp", "stable", "v1abc"); err != nil {
 		t.Fatalf("Promote: %v", err)
 	}
 
-	key := ChannelKey("myapp", "stable")
+	key := ChannelKey("bab", "myapp", "stable")
 	raw, etag, err := s.Get(ctx, key)
 	if err != nil {
 		t.Fatalf("Get pointer: %v", err)
@@ -131,7 +131,7 @@ func TestTamperedPointerRejected(t *testing.T) {
 	if _, err := s.Put(ctx, key, tampered, etag); err != nil {
 		t.Fatalf("plant tampered pointer: %v", err)
 	}
-	if _, err := Channel(ctx, s, pub, "myapp", "stable"); err == nil {
+	if _, err := Channel(ctx, s, pub, "bab", "myapp", "stable"); err == nil {
 		t.Fatalf("Channel accepted a pointer with a flipped signature byte")
 	}
 
@@ -149,22 +149,22 @@ func TestTamperedPointerRejected(t *testing.T) {
 	if _, err := s.Put(ctx, key, tampered2, etag2); err != nil {
 		t.Fatalf("plant tampered payload: %v", err)
 	}
-	if _, err := Channel(ctx, s, pub, "myapp", "stable"); err == nil {
+	if _, err := Channel(ctx, s, pub, "bab", "myapp", "stable"); err == nil {
 		t.Fatalf("Channel accepted a pointer with a flipped payload byte")
 	}
 
 	// And a validly-signed pointer copied from ANOTHER channel's key is a
 	// cross-channel replay — rejected because app/channel live under the
 	// signature.
-	if err := Promote(ctx, s, priv, "myapp", "canary/evil", "v1abc"); err != nil {
+	if err := Promote(ctx, s, priv, "bab", "myapp", "canary/evil", "v1abc"); err != nil {
 		t.Fatalf("Promote canary: %v", err)
 	}
-	canaryRaw, _, _ := s.Get(ctx, ChannelKey("myapp", "canary/evil"))
+	canaryRaw, _, _ := s.Get(ctx, ChannelKey("bab", "myapp", "canary/evil"))
 	_, curEtag, _ := s.Get(ctx, key)
 	if _, err := s.Put(ctx, key, canaryRaw, curEtag); err != nil {
 		t.Fatalf("plant replayed pointer: %v", err)
 	}
-	if _, err := Channel(ctx, s, pub, "myapp", "stable"); err == nil {
+	if _, err := Channel(ctx, s, pub, "bab", "myapp", "stable"); err == nil {
 		t.Fatalf("Channel accepted a pointer replayed from another channel")
 	}
 }
@@ -175,12 +175,12 @@ func TestPromoteHistoryCapTen(t *testing.T) {
 	priv, pub := testKeys(t)
 	for i := 1; i <= 12; i++ {
 		v := fmt.Sprintf("v%02d", i)
-		shipRelease(t, s, "myapp", v, "linux-amd64", []byte("bin "+v))
-		if err := Promote(ctx, s, priv, "myapp", "stable", v); err != nil {
+		shipRelease(t, s, "bab", "myapp", v, "linux-amd64", []byte("bin "+v))
+		if err := Promote(ctx, s, priv, "bab", "myapp", "stable", v); err != nil {
 			t.Fatalf("Promote %s: %v", v, err)
 		}
 	}
-	ptr, err := Channel(ctx, s, pub, "myapp", "stable")
+	ptr, err := Channel(ctx, s, pub, "bab", "myapp", "stable")
 	if err != nil {
 		t.Fatalf("Channel: %v", err)
 	}
@@ -199,24 +199,24 @@ func TestRollbackSwapsAndReturns(t *testing.T) {
 	s := NewDirStore(t.TempDir())
 	ctx := context.Background()
 	priv, pub := testKeys(t)
-	shipRelease(t, s, "myapp", "v1", "linux-amd64", []byte("one"))
-	shipRelease(t, s, "myapp", "v2", "linux-amd64", []byte("two"))
-	if err := Promote(ctx, s, priv, "myapp", "stable", "v1"); err != nil {
+	shipRelease(t, s, "bab", "myapp", "v1", "linux-amd64", []byte("one"))
+	shipRelease(t, s, "bab", "myapp", "v2", "linux-amd64", []byte("two"))
+	if err := Promote(ctx, s, priv, "bab", "myapp", "stable", "v1"); err != nil {
 		t.Fatalf("Promote v1: %v", err)
 	}
 
 	// Nothing to roll back to yet.
-	if err := Rollback(ctx, s, priv, "myapp", "stable"); err == nil {
+	if err := Rollback(ctx, s, priv, "bab", "myapp", "stable"); err == nil {
 		t.Fatalf("Rollback with empty history succeeded")
 	}
 
-	if err := Promote(ctx, s, priv, "myapp", "stable", "v2"); err != nil {
+	if err := Promote(ctx, s, priv, "bab", "myapp", "stable", "v2"); err != nil {
 		t.Fatalf("Promote v2: %v", err)
 	}
-	if err := Rollback(ctx, s, priv, "myapp", "stable"); err != nil {
+	if err := Rollback(ctx, s, priv, "bab", "myapp", "stable"); err != nil {
 		t.Fatalf("Rollback: %v", err)
 	}
-	ptr, err := Channel(ctx, s, pub, "myapp", "stable")
+	ptr, err := Channel(ctx, s, pub, "bab", "myapp", "stable")
 	if err != nil {
 		t.Fatalf("Channel: %v", err)
 	}
@@ -224,10 +224,10 @@ func TestRollbackSwapsAndReturns(t *testing.T) {
 		t.Fatalf("after rollback: %+v, want v1 with history [v2]", ptr)
 	}
 	// A second rollback returns to where you were (the swap semantics).
-	if err := Rollback(ctx, s, priv, "myapp", "stable"); err != nil {
+	if err := Rollback(ctx, s, priv, "bab", "myapp", "stable"); err != nil {
 		t.Fatalf("second Rollback: %v", err)
 	}
-	ptr, _ = Channel(ctx, s, pub, "myapp", "stable")
+	ptr, _ = Channel(ctx, s, pub, "bab", "myapp", "stable")
 	if ptr.Version != "v2" || len(ptr.History) != 1 || ptr.History[0] != "v1" {
 		t.Fatalf("after second rollback: %+v, want v2 with history [v1]", ptr)
 	}
@@ -238,11 +238,11 @@ func TestChannelWrongKeyRejected(t *testing.T) {
 	ctx := context.Background()
 	priv, _ := testKeys(t)
 	_, otherPub := testKeys(t)
-	shipRelease(t, s, "myapp", "v1", "linux-amd64", []byte("one"))
-	if err := Promote(ctx, s, priv, "myapp", "stable", "v1"); err != nil {
+	shipRelease(t, s, "bab", "myapp", "v1", "linux-amd64", []byte("one"))
+	if err := Promote(ctx, s, priv, "bab", "myapp", "stable", "v1"); err != nil {
 		t.Fatalf("Promote: %v", err)
 	}
-	if _, err := Channel(ctx, s, otherPub, "myapp", "stable"); err == nil {
+	if _, err := Channel(ctx, s, otherPub, "bab", "myapp", "stable"); err == nil {
 		t.Fatalf("Channel verified against the wrong public key")
 	}
 }

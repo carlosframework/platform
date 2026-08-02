@@ -10,7 +10,6 @@ import (
 	"crypto/ed25519"
 	"crypto/subtle"
 	"embed"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"html/template"
@@ -138,16 +137,32 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	s.mux.HandleFunc("GET /auth/confirm", s.handleConfirm)
 	s.mux.HandleFunc("POST /auth/signout", s.handleSignout)
 	s.mux.HandleFunc("GET /fleet", s.handleFleet)
-	s.mux.HandleFunc("GET /apps", s.handleApps)
-	s.mux.HandleFunc("POST /apps/new", s.handleNewApp)
-	s.mux.HandleFunc("GET /apps/{app}", s.handleApp)
-	s.mux.HandleFunc("POST /apps/{app}/promote", s.handlePromote)
-	s.mux.HandleFunc("POST /apps/{app}/rollback", s.handleRollback)
-	s.mux.HandleFunc("POST /apps/{app}/canary", s.handleNewCanary)
-	s.mux.HandleFunc("POST /apps/{app}/canary/retire", s.handleRetireCanary)
+	// Account-scoped and explicit: /a/<sqid>/apps/<app> rather than
+	// account-by-session, so a link a teammate opens lands where you meant.
+	s.mux.HandleFunc("GET /a/{sqid}/{$}", s.handleAccountHome)
+	s.mux.HandleFunc("POST /a/{sqid}/apps/new", s.handleNewApp)
+	s.mux.HandleFunc("GET /a/{sqid}/apps/{app}", s.handleApp)
+	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/promote", s.handlePromote)
+	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/rollback", s.handleRollback)
+	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/canary", s.handleNewCanary)
+	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/canary/retire", s.handleRetireCanary)
+	s.mux.HandleFunc("POST /a/{sqid}/invite", s.handleInvite)
+	s.mux.HandleFunc("POST /a/{sqid}/invite/revoke", s.handleRevokeInvite)
+	s.mux.HandleFunc("GET /invite/{token}", s.handleAcceptInvite)
+	s.mux.HandleFunc("POST /accounts/new", s.handleNewAccount)
+	// The pre-accounts URLs, kept as redirects so old links and bookmarks
+	// still land somewhere sensible rather than 404ing.
+	s.mux.HandleFunc("GET /apps", s.handleLegacyApps)
+	s.mux.HandleFunc("GET /apps/{app}", s.handleLegacyApp)
 	s.mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprintln(w, "ok")
 	})
+	// One-time backfill: every existing per-app grant becomes a membership of
+	// the ops account, which is where every pre-accounts app already lives.
+	// Idempotent, and cheap enough to run on every start.
+	if err := st.BackfillOpsMemberships(time.Now()); err != nil {
+		return nil, err
+	}
 	return s, nil
 }
 
@@ -171,15 +186,26 @@ type page struct {
 	Flash    string // one-shot success notice (cookie-carried across a redirect)
 	FlashErr string // one-shot error notice
 
-	Apps       []appRow        // /apps
-	Detail     *AppView        // /apps/{app}
-	Versions   []VersionView   // /apps/{app}: shipped releases, newest first
-	Instances  *InstanceReport // /apps/{app}: the app's self-report, nil when unpolled
-	Events     []Event         // /apps/{app}: recent console actions, newest first
+	Apps       []appRow        // account home
+	Detail     *AppView        // /a/{sqid}/apps/{app}
+	Versions   []VersionView   // app page: shipped releases, newest first
+	Instances  *InstanceReport // app page: the app's self-report, nil when unpolled
+	Events     []Event         // app page: recent console actions, newest first
 	CanPromote bool            // a signing key is configured on this host
+
+	// The account chrome every /a/{sqid}/… page carries.
+	Account  *Account  // the account being viewed
+	Role     string    // the viewer's role in it: owner | member
+	Base     string    // "/a/<sqid>" — what every form on the page posts under
+	Accounts []Account // the switcher: every account the viewer belongs to
+	Members  []Account // account home: memberships (Name carries the address)
+	Invites  []Invite  // account home, owners only: pending invitations
 
 	Fleet *status.Fleet // /fleet: nil means no snapshot published yet
 }
+
+// IsOwner is the template's one permission question.
+func (p page) IsOwner() bool { return p.Role == RoleOwner }
 
 // appRow is one line of the "your apps" table.
 type appRow struct {
@@ -274,12 +300,298 @@ func (s *Server) takeFlash(w http.ResponseWriter, r *http.Request) (flash, flash
 // ---- auth handlers ----------------------------------------------------------
 
 func (s *Server) handleHome(w http.ResponseWriter, r *http.Request) {
-	if _, _, ok := s.session(r); ok {
-		http.Redirect(w, r, "/apps", http.StatusFound)
+	if addr, _, ok := s.session(r); ok {
+		s.redirectToCurrentAccount(w, r, addr, http.StatusFound)
 		return
 	}
 	p := page{Title: "Sign in"}
 	s.render(w, http.StatusOK, "home", p)
+}
+
+// redirectToCurrentAccount sends a signed-in user to the account they were
+// last in — else their first membership by creation order, else a personal
+// account minted on the spot. Nobody signed in ever has nowhere to land.
+func (s *Server) redirectToCurrentAccount(w http.ResponseWriter, r *http.Request, addr string, code int) {
+	sqid, err := s.currentAccount(r.Context(), addr)
+	if err != nil {
+		log.Printf("console: landing for %s: %v", addr, err)
+		s.renderMessage(w, r, http.StatusInternalServerError, "Error", "Could not open your account. Please try again.")
+		return
+	}
+	http.Redirect(w, r, "/a/"+url.PathEscape(sqid)+"/", code)
+}
+
+// currentAccount resolves the three landing cases in order: MRU history (only
+// if still a member — an account you were removed from must not strand you),
+// first membership, or mint.
+func (s *Server) currentAccount(ctx context.Context, addr string) (string, error) {
+	if id, err := s.store.LastAccount(addr); err != nil {
+		return "", err
+	} else if id != 0 {
+		if role, err := s.store.Role(id, addr); err != nil {
+			return "", err
+		} else if role != "" {
+			if a, err := s.store.AccountByID(id); err != nil {
+				return "", err
+			} else if a != nil {
+				return a.Sqid, nil
+			}
+		}
+	}
+	accts, err := s.store.AccountsFor(addr)
+	if err != nil {
+		return "", err
+	}
+	if len(accts) > 0 {
+		return accts[0].Sqid, nil
+	}
+	a, err := s.mintAccount(ctx, addr, addr)
+	if err != nil {
+		return "", err
+	}
+	return a.Sqid, nil
+}
+
+// mintAccount creates an account owned by addr: a random id (never derived
+// from a row number), its frozen sqid, the console DB rows, and the bucket
+// manifest that every box materializes from.
+//
+// The manifest write is best-effort by design — the account already exists in
+// the console, and a bucket hiccup must not lose it. The consequence of a
+// missed write is only that platform domains wait for the next successful
+// one, which the account page re-attempts.
+func (s *Server) mintAccount(ctx context.Context, name, ownerAddr string) (*Account, error) {
+	id := NewAccountID()
+	sqid := accountSqid(id)
+	now := time.Now()
+	if err := s.store.CreateAccount(id, sqid, name, ownerAddr, now); err != nil {
+		return nil, err
+	}
+	if err := WriteAccountManifest(ctx, s.cfg.Releases, id, sqid, name, now); err != nil {
+		log.Printf("console: account manifest for %s: %v", sqid, err)
+	}
+	if err := s.store.SetLastAccount(ownerAddr, id); err != nil {
+		log.Printf("console: set last account for %s: %v", ownerAddr, err)
+	}
+	return &Account{ID: id, Sqid: sqid, Name: name, Role: RoleOwner, CreatedAt: now}, nil
+}
+
+// account is the gate on every /a/{sqid}/… route: a session, an account that
+// exists, and a membership in it. All three failures answer with the
+// BYTE-IDENTICAL http.NotFound an unrouted URL gets — account existence is
+// not probeable, matching /fleet's operator gate. Signed-out users are sent
+// to the front page instead, which reveals nothing either way because it
+// happens for every sqid, real or not.
+func (s *Server) account(w http.ResponseWriter, r *http.Request) (addr, raw string, acct *Account, role string, ok bool) {
+	addr, raw, sok := s.session(r)
+	if !sok {
+		http.Redirect(w, r, "/", http.StatusFound)
+		return "", "", nil, "", false
+	}
+	a, err := s.store.AccountBySqid(r.PathValue("sqid"))
+	if err != nil {
+		log.Printf("console: account lookup: %v", err)
+		http.NotFound(w, r)
+		return "", "", nil, "", false
+	}
+	if a == nil {
+		http.NotFound(w, r)
+		return "", "", nil, "", false
+	}
+	role, err = s.store.Role(a.ID, addr)
+	if err != nil {
+		log.Printf("console: role lookup: %v", err)
+		http.NotFound(w, r)
+		return "", "", nil, "", false
+	}
+	if role == "" {
+		http.NotFound(w, r)
+		return "", "", nil, "", false
+	}
+	return addr, raw, a, role, true
+}
+
+// owner is account plus the owner-only gate. A member who probes an
+// owner-only action gets the same 404 a non-member does: the difference
+// between "not yours" and "not allowed" is not information this hands out.
+func (s *Server) owner(w http.ResponseWriter, r *http.Request) (addr, raw string, acct *Account, ok bool) {
+	addr, raw, acct, role, ok := s.account(w, r)
+	if !ok {
+		return "", "", nil, false
+	}
+	if role != RoleOwner {
+		http.NotFound(w, r)
+		return "", "", nil, false
+	}
+	return addr, raw, acct, true
+}
+
+// handleLegacyApps / handleLegacyApp keep the pre-accounts URLs alive as
+// redirects into the current account.
+func (s *Server) handleLegacyApps(w http.ResponseWriter, r *http.Request) {
+	addr, _, ok := s.session(r)
+	if !ok {
+		http.Redirect(w, r, "/", http.StatusFound)
+		return
+	}
+	s.redirectToCurrentAccount(w, r, addr, http.StatusFound)
+}
+
+func (s *Server) handleLegacyApp(w http.ResponseWriter, r *http.Request) {
+	addr, _, ok := s.session(r)
+	if !ok {
+		http.Redirect(w, r, "/", http.StatusFound)
+		return
+	}
+	sqid, err := s.currentAccount(r.Context(), addr)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	http.Redirect(w, r, "/a/"+url.PathEscape(sqid)+"/apps/"+url.PathEscape(r.PathValue("app")), http.StatusFound)
+}
+
+// handleNewAccount creates an account for any signed-in user.
+func (s *Server) handleNewAccount(w http.ResponseWriter, r *http.Request) {
+	addr, raw, ok := s.session(r)
+	if !ok {
+		http.Redirect(w, r, "/", http.StatusFound)
+		return
+	}
+	if subtle.ConstantTimeCompare([]byte(r.FormValue("csrf")), []byte(raw)) != 1 {
+		s.renderMessage(w, r, http.StatusForbidden, "Refused", "Cross-site request blocked.")
+		return
+	}
+	name := strings.TrimSpace(r.FormValue("name"))
+	if name == "" || len(name) > 64 {
+		s.setFlash(w, "err", "An account needs a name (up to 64 characters).")
+		s.redirectToCurrentAccount(w, r, addr, http.StatusSeeOther)
+		return
+	}
+	a, err := s.mintAccount(r.Context(), name, addr)
+	if err != nil {
+		log.Printf("console: create account for %s: %v", addr, err)
+		s.renderMessage(w, r, http.StatusInternalServerError, "Error", "Could not create the account. Please try again.")
+		return
+	}
+	s.setFlash(w, "ok", "Created account "+name+" — you're its owner.")
+	http.Redirect(w, r, "/a/"+url.PathEscape(a.Sqid)+"/", http.StatusSeeOther)
+}
+
+// handleInvite sends a single-use invitation into the addressee's Keymail
+// Apps inbox — the same sealed-envelope path sign-in confirmations use. The
+// platform never emails anyone: the invite arrives in the mailbox the
+// identity itself is anchored to.
+func (s *Server) handleInvite(w http.ResponseWriter, r *http.Request) {
+	addr, raw, acct, ok := s.owner(w, r)
+	if !ok {
+		return
+	}
+	if subtle.ConstantTimeCompare([]byte(r.FormValue("csrf")), []byte(raw)) != 1 {
+		s.renderMessage(w, r, http.StatusForbidden, "Refused", "Cross-site request blocked.")
+		return
+	}
+	back := func(kind, msg string) {
+		s.setFlash(w, kind, msg)
+		http.Redirect(w, r, "/a/"+url.PathEscape(acct.Sqid)+"/", http.StatusSeeOther)
+	}
+	to := strings.ToLower(strings.TrimSpace(r.FormValue("address")))
+	if !validAddress(to) {
+		back("err", "That doesn't look like a keymail address.")
+		return
+	}
+	if role, err := s.store.Role(acct.ID, to); err != nil {
+		back("err", "Could not check that address. Please try again.")
+		return
+	} else if role != "" {
+		back("err", to+" is already a member of this account.")
+		return
+	}
+	tok, err := s.store.CreateInvite(acct.ID, to, addr, time.Now())
+	if err != nil {
+		log.Printf("console: create invite: %v", err)
+		back("err", "Could not create the invitation. Please try again.")
+		return
+	}
+	link := s.cfg.Origin + "/invite/" + url.PathEscape(tok)
+	// The console's own grant is the instrument: it can only send from the
+	// INVITER's stored token, so an owner who has never completed the OAuth
+	// ceremony cannot invite. The invite row still exists, and the owner can
+	// pass the link on by hand — which is why the failure is a flash, not a
+	// rollback.
+	if gt, _ := s.store.GrantToken(addr); gt != "" {
+		ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+		defer cancel()
+		if _, err := s.km.SendApp(ctx, gt, to,
+			"You've been invited to an account on the CARLOS platform",
+			addr+" invited you to the account \""+acct.Name+"\" on the CARLOS platform.\n\n"+
+				"Open this link while signed in as "+to+" to accept. It works once and expires in 7 days:\n\n"+
+				link+"\n\nIf you weren't expecting this, ignore it — nothing happens without the link."); err != nil {
+			log.Printf("console: invite send to %s: %v", to, err)
+			back("err", "Invited "+to+", but delivering the link failed — you can send it on yourself: "+link)
+			return
+		}
+	}
+	back("ok", "Invited "+to+" — the link is in their Keymail Apps inbox.")
+}
+
+func (s *Server) handleRevokeInvite(w http.ResponseWriter, r *http.Request) {
+	_, raw, acct, ok := s.owner(w, r)
+	if !ok {
+		return
+	}
+	if subtle.ConstantTimeCompare([]byte(r.FormValue("csrf")), []byte(raw)) != 1 {
+		s.renderMessage(w, r, http.StatusForbidden, "Refused", "Cross-site request blocked.")
+		return
+	}
+	tok := r.FormValue("token")
+	// Scoped to THIS account: an owner of one account must not be able to
+	// revoke another account's invite by pasting its token.
+	pending, err := s.store.PendingInvites(acct.ID)
+	if err != nil {
+		s.renderMessage(w, r, http.StatusInternalServerError, "Error", "Could not read the invitations.")
+		return
+	}
+	for _, inv := range pending {
+		if inv.Token == tok {
+			if err := s.store.RevokeInvite(tok); err != nil {
+				log.Printf("console: revoke invite: %v", err)
+			} else {
+				s.setFlash(w, "ok", "Revoked the invitation to "+inv.Address+".")
+			}
+			break
+		}
+	}
+	http.Redirect(w, r, "/a/"+url.PathEscape(acct.Sqid)+"/", http.StatusSeeOther)
+}
+
+// handleAcceptInvite consumes an invite link. It requires a session as the
+// invited address — the link lands in one Keymail inbox and is worthless to
+// anyone else. An address that has never signed in does the OAuth ceremony
+// first and comes back to the link.
+func (s *Server) handleAcceptInvite(w http.ResponseWriter, r *http.Request) {
+	addr, _, ok := s.session(r)
+	if !ok {
+		http.Redirect(w, r, "/", http.StatusFound)
+		return
+	}
+	now := time.Now()
+	accountID, err := s.store.AcceptInvite(r.PathValue("token"), addr, now)
+	if err != nil {
+		s.renderMessage(w, r, http.StatusGone, "Invitation unavailable",
+			"That invitation has expired, was already used, or was sent to a different address. Ask for a fresh one.")
+		return
+	}
+	a, err := s.store.AccountByID(accountID)
+	if err != nil || a == nil {
+		s.renderMessage(w, r, http.StatusInternalServerError, "Error", "Joined, but could not open the account. Try the front page.")
+		return
+	}
+	if err := s.store.SetLastAccount(addr, accountID); err != nil {
+		log.Printf("console: set last account: %v", err)
+	}
+	s.setFlash(w, "ok", "You've joined "+a.Name+".")
+	http.Redirect(w, r, "/a/"+url.PathEscape(a.Sqid)+"/", http.StatusSeeOther)
 }
 
 // handleContinue is the one button: empty address → the OAuth sign-up
@@ -406,7 +718,7 @@ func (s *Server) handleCallback(w http.ResponseWriter, r *http.Request) {
 	if created {
 		s.setCookie(w, welcomeCookie, "1", 300)
 	}
-	http.Redirect(w, r, "/apps", http.StatusSeeOther)
+	s.redirectToCurrentAccount(w, r, address, http.StatusSeeOther)
 }
 
 // handleConfirm consumes a returning-sign-in confirmation link. The token is
@@ -428,7 +740,7 @@ func (s *Server) handleConfirm(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.setCookie(w, sessionCookie, raw, int(SessionTTL.Seconds()))
-	http.Redirect(w, r, "/apps", http.StatusSeeOther)
+	s.redirectToCurrentAccount(w, r, addr, http.StatusSeeOther)
 }
 
 // handleSignout deletes the console session. The Keymail grant deliberately
@@ -487,25 +799,26 @@ func (s *Server) handleFleet(w http.ResponseWriter, r *http.Request) {
 
 // ---- app pages --------------------------------------------------------------
 
-func (s *Server) handleApps(w http.ResponseWriter, r *http.Request) {
-	addr, raw, ok := s.session(r)
+// handleAccountHome is the account's app list, its switcher, its members and
+// its pending invitations — the page /​ lands you on.
+func (s *Server) handleAccountHome(w http.ResponseWriter, r *http.Request) {
+	addr, raw, acct, role, ok := s.account(w, r)
 	if !ok {
-		http.Redirect(w, r, "/", http.StatusFound)
 		return
 	}
-	p := page{Title: "Your apps", Address: addr, CSRF: raw}
+	p := s.accountPage(w, r, addr, raw, acct, role)
+	p.Title = acct.Name
 	if c, err := r.Cookie(welcomeCookie); err == nil && c.Value == "1" {
 		p.Welcome = true
 		s.clearCookie(w, welcomeCookie)
 	}
-	p.Flash, p.FlashErr = s.takeFlash(w, r)
-	apps, err := s.store.AppsFor(addr)
+	apps, err := s.store.AppsIn(acct.ID)
 	if err != nil {
 		s.renderMessage(w, r, http.StatusInternalServerError, "Error", "Could not read your apps. Please try again.")
 		return
 	}
 	if len(apps) > 0 {
-		views, err := Assemble(s.cfg.Registry, s.cfg.Releases, s.cfg.ReleasePub, apps, s.cfg.EdgeIPs)
+		views, err := Assemble(s.cfg.Registry, s.cfg.Releases, s.cfg.ReleasePub, acct.Sqid, apps, s.cfg.EdgeIPs)
 		if err != nil {
 			log.Printf("console: assemble: %v", err)
 			s.renderMessage(w, r, http.StatusInternalServerError, "Error", "Could not read platform state. Please try again.")
@@ -515,58 +828,90 @@ func (s *Server) handleApps(w http.ResponseWriter, r *http.Request) {
 			p.Apps = append(p.Apps, summarize(v))
 		}
 	}
+	if role == RoleOwner {
+		if invites, err := s.store.PendingInvites(acct.ID); err != nil {
+			log.Printf("console: pending invites: %v", err)
+		} else {
+			p.Invites = invites
+		}
+	}
+	if members, err := s.store.Members(acct.ID); err != nil {
+		log.Printf("console: members: %v", err)
+	} else {
+		p.Members = members
+	}
 	s.render(w, http.StatusOK, "apps", p)
 }
 
-// ownedApp gates the per-app pages and mutations: session required, and the
-// path's app must be owned by the signed-in address — not owned and
-// nonexistent look identical (404) on purpose.
-func (s *Server) ownedApp(w http.ResponseWriter, r *http.Request) (addr, raw, app string, ok bool) {
-	addr, raw, sok := s.session(r)
-	if !sok {
-		http.Redirect(w, r, "/", http.StatusFound)
-		return "", "", "", false
+// accountPage fills the chrome every account-scoped page shares — the
+// switcher, the base URL its forms post to, the viewer's role — and records
+// the MRU, so signing in lands you back on the account you were last in.
+func (s *Server) accountPage(w http.ResponseWriter, r *http.Request, addr, raw string, acct *Account, role string) page {
+	if err := s.store.SetLastAccount(addr, acct.ID); err != nil {
+		log.Printf("console: set last account: %v", err)
+	}
+	p := page{
+		Address: addr, CSRF: raw,
+		Account: acct, Role: role, Base: "/a/" + url.PathEscape(acct.Sqid),
+		CanPromote: s.cfg.Key != nil,
+	}
+	p.Flash, p.FlashErr = s.takeFlash(w, r)
+	if accts, err := s.store.AccountsFor(addr); err != nil {
+		log.Printf("console: switcher: %v", err)
+	} else {
+		p.Accounts = accts
+	}
+	return p
+}
+
+// accountApp gates the per-app pages and mutations: membership in the
+// account (any role — a member can deploy), and an app that account actually
+// claims. An app that is not this account's and one that does not exist look
+// identical on purpose.
+func (s *Server) accountApp(w http.ResponseWriter, r *http.Request) (addr, raw string, acct *Account, role, app string, ok bool) {
+	addr, raw, acct, role, ok = s.account(w, r)
+	if !ok {
+		return "", "", nil, "", "", false
 	}
 	app = r.PathValue("app")
-	apps, err := s.store.AppsFor(addr)
+	has, err := s.store.HasAppIn(acct.ID, app)
 	if err != nil {
 		s.renderMessage(w, r, http.StatusInternalServerError, "Error", "Could not read your apps. Please try again.")
-		return "", "", "", false
+		return "", "", nil, "", "", false
 	}
-	for _, a := range apps {
-		if a == app {
-			return addr, raw, app, true
-		}
+	if !has {
+		s.renderMessage(w, r, http.StatusNotFound, "Not found", "No such app here.")
+		return "", "", nil, "", "", false
 	}
-	s.renderMessage(w, r, http.StatusNotFound, "Not found", "No such app here.")
-	return "", "", "", false
+	return addr, raw, acct, role, app, true
 }
 
 func (s *Server) handleApp(w http.ResponseWriter, r *http.Request) {
-	addr, raw, app, ok := s.ownedApp(w, r)
+	addr, raw, acct, role, app, ok := s.accountApp(w, r)
 	if !ok {
 		return
 	}
-	// Backfill the account manifest for apps claimed before the domains
-	// feature existed (or CLI-granted ones): best-effort, on the OWNER's own
-	// first view — ownedApp above already proved the viewer owns this app.
-	s.ensureAccountManifest(r.Context(), app, addr)
-	views, err := Assemble(s.cfg.Registry, s.cfg.Releases, s.cfg.ReleasePub, []string{app}, s.cfg.EdgeIPs)
+	// The account manifest is re-attempted on view: minting writes it, but a
+	// bucket hiccup there is deliberately non-fatal, and this is where it gets
+	// another chance. Best-effort — a page view never fails on it.
+	s.ensureAccountManifest(r.Context(), acct)
+	views, err := Assemble(s.cfg.Registry, s.cfg.Releases, s.cfg.ReleasePub, acct.Sqid, []string{app}, s.cfg.EdgeIPs)
 	if err != nil || len(views) != 1 {
 		log.Printf("console: assemble %s: %v", app, err)
 		s.renderMessage(w, r, http.StatusInternalServerError, "Error", "Could not read platform state. Please try again.")
 		return
 	}
-	p := page{Title: app, Address: addr, CSRF: raw, Detail: &views[0], CanPromote: s.cfg.Key != nil}
-	p.Flash, p.FlashErr = s.takeFlash(w, r)
-	versions, err := Versions(s.cfg.Releases, app)
+	p := s.accountPage(w, r, addr, raw, acct, role)
+	p.Title = app
+	p.Detail = &views[0]
+	versions, err := Versions(s.cfg.Releases, acct.Sqid, app)
 	if err != nil {
 		log.Printf("console: versions %s: %v", app, err)
 		p.FlashErr = "Could not list this app's releases."
 	}
 	p.Versions = versions
 	p.Instances = s.instances.Report(r.Context(), views[0].Routes)
-	if events, err := s.store.Events(app, eventsCap); err != nil {
+	if events, err := s.store.Events(acct.ID, app, eventsCap); err != nil {
 		log.Printf("console: events %s: %v", app, err)
 	} else {
 		p.Events = events
@@ -579,50 +924,21 @@ const eventsCap = 10
 
 // audit best-effort-records an owner action: a failed audit line is logged,
 // never surfaced, and never fails the action it records.
-func (s *Server) audit(app, addr, action, detail string) {
-	if err := s.store.RecordEvent(app, addr, action, detail, time.Now()); err != nil {
+func (s *Server) audit(acct *Account, app, addr, action, detail string) {
+	if err := s.store.RecordEvent(acct.ID, app, addr, action, detail, time.Now()); err != nil {
 		log.Printf("console: audit %s %s: %v", action, app, err)
 	}
 }
 
-// writeAccountManifest lands apps/<app>/account.json in the deployment
-// bucket: {"account": <addr>, "owner": <addr>} — the account name IS the
-// claiming address for now (one account per user), and the agent's domains
-// reconcile pass materializes it into the registry from here. Overwrite-safe
-// put (status.PublishFleet's read-etag-then-Put idiom): the store's Put is
-// CAS-only, and a backfill racing another of the owner's own tabs must
-// retry, not fail.
-func (s *Server) writeAccountManifest(ctx context.Context, app, addr string) error {
-	key := "apps/" + app + "/account.json"
-	body, err := json.Marshal(map[string]string{"account": addr, "owner": addr})
-	if err != nil {
-		return err
-	}
-	put := func() error {
-		etag := ""
-		if _, cur, err := s.cfg.Releases.Get(ctx, key); err == nil {
-			etag = cur
-		} else if !errors.Is(err, os.ErrNotExist) {
-			return err
-		}
-		_, err := s.cfg.Releases.Put(ctx, key, body, etag)
-		return err
-	}
-	if err := put(); errors.Is(err, release.ErrCASConflict) {
-		return put() // one retry on a lost race; a second loss surfaces
-	} else if err != nil {
-		return err
-	}
-	return nil
-}
-
-// ensureAccountManifest is the view-time backfill: write the manifest only
-// when none exists. An existing manifest is account truth someone already
-// wrote (possibly by hand, possibly naming a different account) — a page
-// view must never clobber it. Best-effort: failures are logged, never fail
-// the page.
-func (s *Server) ensureAccountManifest(ctx context.Context, app, addr string) {
-	key := "apps/" + app + "/account.json"
+// ensureAccountManifest is the view-time backfill for account identity: write
+// accounts/<sqid>/account.json only when none exists. An existing manifest is
+// what every box has already materialized — a page view must never clobber
+// it, because rewriting a different id there would re-home every platform
+// domain the account owns. It also covers the accounts that predate this
+// feature (the built-in ops account, and any minted while the bucket was
+// unreachable). Best-effort: failures are logged, never fail the page.
+func (s *Server) ensureAccountManifest(ctx context.Context, acct *Account) {
+	key := AccountManifestKey(acct.Sqid)
 	_, _, err := s.cfg.Releases.Get(ctx, key)
 	if err == nil {
 		return // already there — nothing to backfill
@@ -631,11 +947,11 @@ func (s *Server) ensureAccountManifest(ctx context.Context, app, addr string) {
 		log.Printf("console: account manifest %s: %v", key, err)
 		return
 	}
-	if err := s.writeAccountManifest(ctx, app, addr); err != nil {
+	if err := WriteAccountManifest(ctx, s.cfg.Releases, acct.ID, acct.Sqid, acct.Name, acct.CreatedAt); err != nil {
 		log.Printf("console: backfill account manifest %s: %v", key, err)
 		return
 	}
-	log.Printf("console: backfilled account manifest for %s (owner %s)", app, addr)
+	log.Printf("console: backfilled account manifest for %s (%s)", acct.Sqid, acct.Name)
 }
 
 // handleNewApp claims an app name — once, ever. A name is refused when the
@@ -643,48 +959,69 @@ func (s *Server) ensureAccountManifest(ctx context.Context, app, addr string) {
 // claim-proof), or when the release store already holds anything under
 // apps/<name>/.
 func (s *Server) handleNewApp(w http.ResponseWriter, r *http.Request) {
-	addr, raw, ok := s.session(r)
+	addr, raw, acct, _, ok := s.account(w, r)
 	if !ok {
-		http.Redirect(w, r, "/", http.StatusFound)
 		return
 	}
 	if subtle.ConstantTimeCompare([]byte(r.FormValue("csrf")), []byte(raw)) != 1 {
 		s.renderMessage(w, r, http.StatusForbidden, "Refused", "Cross-site request blocked.")
 		return
 	}
+	home := "/a/" + url.PathEscape(acct.Sqid) + "/"
 	fail := func(msg string) {
 		s.setFlash(w, "err", msg)
-		http.Redirect(w, r, "/apps", http.StatusSeeOther)
+		http.Redirect(w, r, home, http.StatusSeeOther)
 	}
 	name := strings.ToLower(strings.TrimSpace(r.FormValue("name")))
 	if !release.ValidApp(name) {
 		fail("Invalid app name — lowercase letters, digits, and dashes, starting with a letter.")
 		return
 	}
-	if has, err := s.store.HasApp(name); err != nil {
+	// Taken means taken IN THIS ACCOUNT — app names are unique per account,
+	// never globally, so another account's "blog" is not a conflict.
+	if has, err := s.store.HasAppIn(acct.ID, name); err != nil {
 		fail("Could not check that name. Please try again.")
 		return
 	} else if has {
 		fail("That name is taken.")
 		return
 	}
-	if has, err := s.store.HasOwners(name); err != nil {
-		fail("Could not check that name. Please try again.")
-		return
-	} else if has {
-		fail("That name is taken.")
-		return
+	// The pre-accounts checks still apply to the OPS account, where every
+	// CLI-granted and pre-accounts app lives: a name with grants or bucket
+	// objects there stays claim-proof.
+	if acct.ID == OpsAccountID {
+		if has, err := s.store.HasOwners(name); err != nil {
+			fail("Could not check that name. Please try again.")
+			return
+		} else if has {
+			fail("That name is taken.")
+			return
+		}
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
-	if keys, err := s.cfg.Releases.List(ctx, "apps/"+name+"/"); err != nil {
-		fail("Could not check the release store. Please try again.")
-		return
-	} else if len(keys) > 0 {
-		fail("That name is taken.")
-		return
+	// The account's own prefix, plus — for ops only — the legacy unqualified
+	// one an unmigrated app's objects are still at. Missing the legacy prefix
+	// would hand out a name whose releases already exist, which is precisely
+	// the "orphan bucket objects" case this check was added for. For a
+	// non-ops account the legacy prefix belongs to somebody else's app and
+	// must NOT block the name.
+	prefixes := []string{release.AppPrefix(acct.Sqid, name)}
+	if acct.ID == OpsAccountID {
+		prefixes = append(prefixes, release.LegacyAppPrefix(name))
 	}
-	created, err := s.store.CreateApp(name, addr, time.Now())
+	for _, prefix := range prefixes {
+		keys, err := s.cfg.Releases.List(ctx, prefix)
+		if err != nil {
+			fail("Could not check the release store. Please try again.")
+			return
+		}
+		if len(keys) > 0 {
+			fail("That name is taken.")
+			return
+		}
+	}
+	created, err := s.store.CreateAppIn(acct.ID, name, addr, time.Now())
 	if err != nil {
 		fail("Could not create the app. Please try again.")
 		return
@@ -693,25 +1030,19 @@ func (s *Server) handleNewApp(w http.ResponseWriter, r *http.Request) {
 		fail("That name is taken.")
 		return
 	}
-	if err := s.store.Grant(addr, name); err != nil {
-		fail("Created the app, but granting you ownership failed — ask an operator.")
-		return
-	}
-	// The account manifest: claim is where account truth originates, and it
-	// travels through the bucket to the agent's reconcile pass. Best-effort —
-	// the claim already succeeded, and the app-page backfill is the safety
-	// net if this write loses to a network hiccup.
-	if err := s.writeAccountManifest(ctx, name, addr); err != nil {
-		log.Printf("console: account manifest for %s: %v", name, err)
-	}
-	s.audit(name, addr, "create", "created app "+name)
+	// The app→account linkage needs no manifest of its own any more: it IS the
+	// bucket key path (apps/<sqid>/<app>/…), written by the first ship. The
+	// account's own manifest is what the agent materializes, and minting
+	// already wrote it.
+	s.ensureAccountManifest(ctx, acct)
+	s.audit(acct, name, addr, "create", "created app "+name)
 	s.setFlash(w, "ok", "Created app "+name+" — it's yours.")
-	http.Redirect(w, r, "/apps/"+url.PathEscape(name), http.StatusSeeOther)
+	http.Redirect(w, r, home+"apps/"+url.PathEscape(name), http.StatusSeeOther)
 }
 
 // handlePromote points a channel at a shipped version, from the app page.
 func (s *Server) handlePromote(w http.ResponseWriter, r *http.Request) {
-	addr, raw, app, ok := s.ownedApp(w, r)
+	addr, raw, acct, _, app, ok := s.accountApp(w, r)
 	if !ok {
 		return
 	}
@@ -726,7 +1057,7 @@ func (s *Server) handlePromote(w http.ResponseWriter, r *http.Request) {
 	}
 	back := func(kind, msg string) {
 		s.setFlash(w, kind, msg)
-		http.Redirect(w, r, "/apps/"+url.PathEscape(app), http.StatusSeeOther)
+		http.Redirect(w, r, "/a/"+url.PathEscape(acct.Sqid)+"/apps/"+url.PathEscape(app), http.StatusSeeOther)
 	}
 	channel := strings.TrimSpace(r.FormValue("new_channel"))
 	if channel == "" {
@@ -743,16 +1074,16 @@ func (s *Server) handlePromote(w http.ResponseWriter, r *http.Request) {
 		back("err", "Invalid version.")
 		return
 	}
-	if _, err := release.GetManifest(ctx, s.cfg.Releases, app, version); err != nil {
+	if _, err := release.GetManifest(ctx, s.cfg.Releases, acct.Sqid, app, version); err != nil {
 		back("err", "Version "+version+" is not a shipped release of "+app+".")
 		return
 	}
-	if err := release.Promote(ctx, s.cfg.Releases, s.cfg.Key, app, channel, version); err != nil {
+	if err := release.Promote(ctx, s.cfg.Releases, s.cfg.Key, acct.Sqid, app, channel, version); err != nil {
 		log.Printf("console: promote %s %s -> %s: %v", app, version, channel, err)
 		back("err", "Promote failed: "+err.Error())
 		return
 	}
-	s.audit(app, addr, "promote", "promoted "+version+" to "+channel)
+	s.audit(acct, app, addr, "promote", "promoted "+version+" to "+channel)
 	msg := "Promoted " + version + " to " + channel + "."
 	if release.HoldFor(release.DefaultHolds, channel) > 0 {
 		msg += " Adopts after the bake window on each host — rollback never bakes."
@@ -762,7 +1093,7 @@ func (s *Server) handlePromote(w http.ResponseWriter, r *http.Request) {
 
 // handleRollback swaps a channel back to its previous version.
 func (s *Server) handleRollback(w http.ResponseWriter, r *http.Request) {
-	addr, raw, app, ok := s.ownedApp(w, r)
+	addr, raw, acct, _, app, ok := s.accountApp(w, r)
 	if !ok {
 		return
 	}
@@ -777,7 +1108,7 @@ func (s *Server) handleRollback(w http.ResponseWriter, r *http.Request) {
 	}
 	back := func(kind, msg string) {
 		s.setFlash(w, kind, msg)
-		http.Redirect(w, r, "/apps/"+url.PathEscape(app), http.StatusSeeOther)
+		http.Redirect(w, r, "/a/"+url.PathEscape(acct.Sqid)+"/apps/"+url.PathEscape(app), http.StatusSeeOther)
 	}
 	channel := strings.TrimSpace(r.FormValue("channel"))
 	if !release.ValidChannel(channel) {
@@ -786,7 +1117,7 @@ func (s *Server) handleRollback(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
-	cur, err := release.Channel(ctx, s.cfg.Releases, s.cfg.ReleasePub, app, channel)
+	cur, err := release.Channel(ctx, s.cfg.Releases, s.cfg.ReleasePub, acct.Sqid, app, channel)
 	if err != nil {
 		back("err", "Could not read channel "+channel+".")
 		return
@@ -796,12 +1127,12 @@ func (s *Server) handleRollback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	target := cur.History[0]
-	if err := release.Rollback(ctx, s.cfg.Releases, s.cfg.Key, app, channel); err != nil {
+	if err := release.Rollback(ctx, s.cfg.Releases, s.cfg.Key, acct.Sqid, app, channel); err != nil {
 		log.Printf("console: rollback %s %s: %v", app, channel, err)
 		back("err", "Rollback failed: "+err.Error())
 		return
 	}
-	s.audit(app, addr, "rollback", "rolled back "+channel+" to "+target)
+	s.audit(acct, app, addr, "rollback", "rolled back "+channel+" to "+target)
 	back("ok", "Rolled back "+channel+" to "+target+".")
 }
 
@@ -848,7 +1179,7 @@ func (s *Server) channelHosts(app, channel string) ([]string, error) {
 // pointed at a chosen shipped version. Canary channels bypass bake by
 // design, so the canary serves the moment a host follows its channel.
 func (s *Server) handleNewCanary(w http.ResponseWriter, r *http.Request) {
-	addr, raw, app, ok := s.ownedApp(w, r)
+	addr, raw, acct, _, app, ok := s.accountApp(w, r)
 	if !ok {
 		return
 	}
@@ -863,7 +1194,7 @@ func (s *Server) handleNewCanary(w http.ResponseWriter, r *http.Request) {
 	}
 	back := func(kind, msg string) {
 		s.setFlash(w, kind, msg)
-		http.Redirect(w, r, "/apps/"+url.PathEscape(app), http.StatusSeeOther)
+		http.Redirect(w, r, "/a/"+url.PathEscape(acct.Sqid)+"/apps/"+url.PathEscape(app), http.StatusSeeOther)
 	}
 	name := strings.ToLower(strings.TrimSpace(r.FormValue("name")))
 	if !canaryNameRe.MatchString(name) {
@@ -878,25 +1209,25 @@ func (s *Server) handleNewCanary(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
-	if _, err := release.GetManifest(ctx, s.cfg.Releases, app, version); err != nil {
+	if _, err := release.GetManifest(ctx, s.cfg.Releases, acct.Sqid, app, version); err != nil {
 		back("err", "Version "+version+" is not a shipped release of "+app+".")
 		return
 	}
 	// New means new: an existing canary is promoted to (releases table) or
 	// retired, never quietly re-created.
-	if _, _, err := s.cfg.Releases.Get(ctx, release.ChannelKey(app, channel)); err == nil {
+	if _, _, err := s.cfg.Releases.Get(ctx, release.ChannelKey(acct.Sqid, app, channel)); err == nil {
 		back("err", "Canary "+name+" already exists — promote to it from the releases table, or retire it first.")
 		return
 	} else if !errors.Is(err, os.ErrNotExist) {
 		back("err", "Could not check the release store. Please try again.")
 		return
 	}
-	if err := release.Promote(ctx, s.cfg.Releases, s.cfg.Key, app, channel, version); err != nil {
+	if err := release.Promote(ctx, s.cfg.Releases, s.cfg.Key, acct.Sqid, app, channel, version); err != nil {
 		log.Printf("console: canary %s %s -> %s: %v", app, version, channel, err)
 		back("err", "Creating the canary failed: "+err.Error())
 		return
 	}
-	s.audit(app, addr, "canary-create", "created canary "+name+" at "+version)
+	s.audit(acct, app, addr, "canary-create", "created canary "+name+" at "+version)
 	// Best-effort here: which URL to show in the success flash is cosmetic,
 	// so a registry hiccup just falls back to the generic "attach one" copy
 	// rather than failing the create that already succeeded.
@@ -910,7 +1241,7 @@ func (s *Server) handleNewCanary(w http.ResponseWriter, r *http.Request) {
 // handleRetireCanary removes a canary's channel pointer. Shipped releases
 // are untouched — retirement un-points, it never deletes bits.
 func (s *Server) handleRetireCanary(w http.ResponseWriter, r *http.Request) {
-	addr, raw, app, ok := s.ownedApp(w, r)
+	addr, raw, acct, _, app, ok := s.accountApp(w, r)
 	if !ok {
 		return
 	}
@@ -925,7 +1256,7 @@ func (s *Server) handleRetireCanary(w http.ResponseWriter, r *http.Request) {
 	}
 	back := func(kind, msg string) {
 		s.setFlash(w, kind, msg)
-		http.Redirect(w, r, "/apps/"+url.PathEscape(app), http.StatusSeeOther)
+		http.Redirect(w, r, "/a/"+url.PathEscape(acct.Sqid)+"/apps/"+url.PathEscape(app), http.StatusSeeOther)
 	}
 	name := strings.ToLower(strings.TrimSpace(r.FormValue("name")))
 	if !canaryNameRe.MatchString(name) {
@@ -949,7 +1280,7 @@ func (s *Server) handleRetireCanary(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
-	key := release.ChannelKey(app, channel)
+	key := release.ChannelKey(acct.Sqid, app, channel)
 	if _, _, err := s.cfg.Releases.Get(ctx, key); errors.Is(err, os.ErrNotExist) {
 		back("err", "No canary named "+name+" here.")
 		return
@@ -967,7 +1298,7 @@ func (s *Server) handleRetireCanary(w http.ResponseWriter, r *http.Request) {
 		back("err", "Retiring the canary failed: "+err.Error())
 		return
 	}
-	s.audit(app, addr, "canary-retire", "retired canary "+name)
+	s.audit(acct, app, addr, "canary-retire", "retired canary "+name)
 	back("ok", "Retired canary "+name+" — its channel pointer is gone; shipped releases are untouched.")
 }
 

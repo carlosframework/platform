@@ -45,9 +45,9 @@ var bootTimeout = 10 * time.Second
 // `-socket <tmp>`, and polled for a 200 on GET /healthz for up to 10s; when
 // the environment can't listen on unix sockets (sandboxes), the boot check
 // is skipped with a log line rather than reported as a failure.
-func Check(ctx context.Context, s release.Store, pub ed25519.PublicKey, app, version string, boot bool) []string {
+func Check(ctx context.Context, s release.Store, pub ed25519.PublicKey, acct, app, version string, boot bool) []string {
 	_ = pub // reserved: manifests are content-addressed, nothing to verify yet
-	m, err := release.GetManifest(ctx, s, app, version)
+	m, err := release.GetManifest(ctx, s, acct, app, version)
 	if err != nil {
 		return []string{fmt.Sprintf("manifest: %v", err)}
 	}
@@ -64,7 +64,9 @@ func Check(ctx context.Context, s release.Store, pub ed25519.PublicKey, app, ver
 	platform := runtime.GOOS + "-" + runtime.GOARCH
 	for _, k := range keys {
 		a := m.Artifacts[k]
-		b, _, err := s.Get(ctx, release.ArtifactKey(app, version, a.File))
+		b, _, _, err := release.GetWithFallback(ctx, s,
+			release.ArtifactKey(acct, app, version, a.File),
+			release.LegacyArtifactKey(app, version, a.File))
 		if err != nil {
 			problems = append(problems, fmt.Sprintf("artifact %s (%s): %v", k, a.File, err))
 			continue
@@ -182,11 +184,17 @@ func bootHealthz(ctx context.Context, bin []byte) error {
 func Run(args []string) {
 	fs := flag.NewFlagSet("vet", flag.ExitOnError)
 	app := fs.String("app", "", "app name")
+	// Sqid only, deliberately: vet has no -registry flag to resolve a name
+	// against, and guessing an account would vet the wrong app's bytes.
+	acct := fs.String("account", release.OpsAccount, "account sqid the app lives under")
 	ver := fs.String("version", "", "shipped version to vet")
 	boot := fs.Bool("boot", false, "also boot the binary with -socket and poll /healthz (binary kind)")
 	_ = fs.Parse(args)
 	if *app == "" || *ver == "" {
-		log.Fatal("usage: carlos vet -app <a> -version <v> [-boot]")
+		log.Fatal("usage: carlos vet -app <a> -version <v> [-account <sqid>] [-boot]")
+	}
+	if !release.ValidAccount(*acct) {
+		log.Fatalf("vet: invalid account sqid %q", *acct)
 	}
 	s := openStore()
 	var pub ed25519.PublicKey
@@ -197,7 +205,7 @@ func Run(args []string) {
 		}
 		pub = p
 	}
-	problems := Check(context.Background(), s, pub, *app, *ver, *boot)
+	problems := Check(context.Background(), s, pub, *acct, *app, *ver, *boot)
 	if len(problems) == 0 {
 		fmt.Printf("vet: %s %s OK\n", *app, *ver)
 		return

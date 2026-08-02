@@ -235,11 +235,11 @@ func TestAuditEvents(t *testing.T) {
 		{App: "kass", Address: "paul@keymail.dev", Action: "canary-create", Detail: "created canary rc at v2"},
 		{App: "aria", Address: "bob@keymail.dev", Action: "promote", Detail: "promoted z1 to stable"},
 	} {
-		if err := s.RecordEvent(ev.App, ev.Address, ev.Action, ev.Detail, base.Add(time.Duration(i)*time.Minute)); err != nil {
+		if err := s.RecordEvent(OpsAccountID, ev.App, ev.Address, ev.Action, ev.Detail, base.Add(time.Duration(i)*time.Minute)); err != nil {
 			t.Fatal(err)
 		}
 	}
-	events, err := s.Events("kass", 10)
+	events, err := s.Events(OpsAccountID, "kass", 10)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -257,10 +257,10 @@ func TestAuditEvents(t *testing.T) {
 		t.Fatalf("CreatedAt = %v, want %v", events[0].CreatedAt, base.Add(time.Minute))
 	}
 	// The cap trims oldest-first.
-	if events, _ := s.Events("kass", 1); len(events) != 1 || events[0].Action != "canary-create" {
+	if events, _ := s.Events(OpsAccountID, "kass", 1); len(events) != 1 || events[0].Action != "canary-create" {
 		t.Fatalf("Events(kass, 1) = %+v", events)
 	}
-	if events, _ := s.Events("ghost", 10); len(events) != 0 {
+	if events, _ := s.Events(OpsAccountID, "ghost", 10); len(events) != 0 {
 		t.Fatalf("Events(ghost) = %+v, want empty", events)
 	}
 }

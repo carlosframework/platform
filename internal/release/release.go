@@ -81,17 +81,56 @@ type ChannelPointer struct {
 // historyMax bounds a pointer's rollback history.
 const historyMax = 10
 
-// Bucket keys. Channel names may contain one "/" (canary/<branch>), which
-// simply nests the pointer one level deeper.
-func ManifestKey(app, version string) string {
-	return "apps/" + app + "/releases/" + version + "/manifest.json"
+// Bucket keys, account-scoped: app names are unique WITHIN an account, so the
+// account sqid is part of every key and the key path itself carries the
+// app→account linkage (there is no separate linkage manifest). Channel names
+// may contain one "/" (canary/<branch>), which simply nests the pointer one
+// level deeper.
+//
+// acct is the account's sqid — "bab" for the built-in ops account. An empty
+// acct is INVALID and deliberately produces a broken key ("apps//kass/…")
+// rather than the legacy unqualified shape: silently rebuilding a legacy key
+// would make an unmigrated app look migrated, which is exactly the lie the
+// migration's verification gate exists to catch.
+func ManifestKey(acct, app, version string) string {
+	return appPrefix(acct, app) + "releases/" + version + "/manifest.json"
 }
-func ArtifactKey(app, version, file string) string {
-	return "apps/" + app + "/releases/" + version + "/" + file
+func ArtifactKey(acct, app, version, file string) string {
+	return appPrefix(acct, app) + "releases/" + version + "/" + file
 }
-func ChannelKey(app, channel string) string {
-	return "apps/" + app + "/channels/" + channel + ".json"
+func ChannelKey(acct, app, channel string) string {
+	return appPrefix(acct, app) + "channels/" + channel + ".json"
 }
+
+// ChannelsPrefix and ReleasesPrefix are the list prefixes behind "what
+// channels/releases does this app have" — the console and the CLI list them.
+func ChannelsPrefix(acct, app string) string { return appPrefix(acct, app) + "channels/" }
+func ReleasesPrefix(acct, app string) string { return appPrefix(acct, app) + "releases/" }
+
+// AppPrefix is everything an app owns in the bucket, under its account.
+func AppPrefix(acct, app string) string { return appPrefix(acct, app) }
+
+func appPrefix(acct, app string) string { return "apps/" + acct + "/" + app + "/" }
+
+// The legacy, account-less key shapes. They exist for exactly two callers:
+// the read-fallback (fallback.go) and the migration verb, which copies from
+// here to there. Nothing writes them any more.
+func LegacyManifestKey(app, version string) string {
+	return legacyAppPrefix(app) + "releases/" + version + "/manifest.json"
+}
+func LegacyArtifactKey(app, version, file string) string {
+	return legacyAppPrefix(app) + "releases/" + version + "/" + file
+}
+func LegacyChannelKey(app, channel string) string {
+	return legacyAppPrefix(app) + "channels/" + channel + ".json"
+}
+func LegacyChannelsPrefix(app string) string { return legacyAppPrefix(app) + "channels/" }
+func LegacyReleasesPrefix(app string) string { return legacyAppPrefix(app) + "releases/" }
+
+// LegacyAppPrefix is everything an unmigrated app owns in the bucket.
+func LegacyAppPrefix(app string) string { return legacyAppPrefix(app) }
+
+func legacyAppPrefix(app string) string { return "apps/" + app + "/" }
 
 // appRe pins app names to the boring lowercase words the box maps to
 // /opt/carlos paths — anything fancier is a manifest bug, not a feature.
@@ -292,7 +331,10 @@ func ParsePublicKey(b64, src string) (ed25519.PublicKey, error) {
 // files is keyed by artifact map key ("linux-arm64", "site", ...). Ship
 // fills each Artifact's SHA256/Size from the bytes (and, when already set,
 // requires them to match); an empty Artifact.File defaults to the map key.
-func Ship(ctx context.Context, s Store, m Manifest, files map[string][]byte) error {
+func Ship(ctx context.Context, s Store, acct string, m Manifest, files map[string][]byte) error {
+	if !ValidAccount(acct) {
+		return fmt.Errorf("ship: invalid account %q", acct)
+	}
 	m.Schema = 1
 	for k, a := range m.Artifacts {
 		b, ok := files[k]
@@ -319,7 +361,7 @@ func Ship(ctx context.Context, s Store, m Manifest, files map[string][]byte) err
 		return fmt.Errorf("ship: %w", err)
 	}
 	for k, a := range m.Artifacts {
-		if err := putImmutable(ctx, s, ArtifactKey(m.App, m.Version, a.File), files[k]); err != nil {
+		if err := putImmutable(ctx, s, ArtifactKey(acct, m.App, m.Version, a.File), files[k]); err != nil {
 			return fmt.Errorf("ship: artifact %s: %w", k, err)
 		}
 	}
@@ -327,7 +369,7 @@ func Ship(ctx context.Context, s Store, m Manifest, files map[string][]byte) err
 	if err != nil {
 		return err
 	}
-	if err := putImmutable(ctx, s, ManifestKey(m.App, m.Version), raw); err != nil {
+	if err := putImmutable(ctx, s, ManifestKey(acct, m.App, m.Version), raw); err != nil {
 		return fmt.Errorf("ship: manifest: %w", err)
 	}
 	return nil
@@ -352,9 +394,12 @@ func putImmutable(ctx context.Context, s Store, key string, body []byte) error {
 }
 
 // GetManifest fetches and validates a release manifest, requiring it to name
-// the app/version its key claims. Not-found is os.ErrNotExist-wrapped.
-func GetManifest(ctx context.Context, s Store, app, version string) (*Manifest, error) {
-	raw, _, err := s.Get(ctx, ManifestKey(app, version))
+// the app/version its key claims. Reads the account-qualified key, falling
+// back to the legacy unqualified one for an app that hasn't been migrated
+// yet. Not-found is os.ErrNotExist-wrapped.
+func GetManifest(ctx context.Context, s Store, acct, app, version string) (*Manifest, error) {
+	raw, _, _, err := GetWithFallback(ctx, s,
+		ManifestKey(acct, app, version), LegacyManifestKey(app, version))
 	if err != nil {
 		return nil, err
 	}
@@ -366,7 +411,7 @@ func GetManifest(ctx context.Context, s Store, app, version string) (*Manifest, 
 		return nil, fmt.Errorf("manifest %s/%s: %w", app, version, err)
 	}
 	if m.App != app || m.Version != version {
-		return nil, fmt.Errorf("manifest at %s names %s/%s", ManifestKey(app, version), m.App, m.Version)
+		return nil, fmt.Errorf("manifest at %s names %s/%s", ManifestKey(acct, app, version), m.App, m.Version)
 	}
 	return &m, nil
 }
@@ -378,7 +423,10 @@ func GetManifest(ctx context.Context, s Store, app, version string) (*Manifest, 
 // consumes. An existing pointer must verify against this key's public half
 // before it is replaced: history from a document we can't trust doesn't get
 // carried forward.
-func Promote(ctx context.Context, s Store, priv ed25519.PrivateKey, app, channel, version string) error {
+func Promote(ctx context.Context, s Store, priv ed25519.PrivateKey, acct, app, channel, version string) error {
+	if !ValidAccount(acct) {
+		return fmt.Errorf("promote: invalid account %q", acct)
+	}
 	if !ValidApp(app) {
 		return fmt.Errorf("promote: invalid app %q", app)
 	}
@@ -389,18 +437,26 @@ func Promote(ctx context.Context, s Store, priv ed25519.PrivateKey, app, channel
 		return fmt.Errorf("promote: invalid version %q", version)
 	}
 	// A channel only ever points at a version that was actually shipped.
-	if _, err := GetManifest(ctx, s, app, version); err != nil {
+	if _, err := GetManifest(ctx, s, acct, app, version); err != nil {
 		return fmt.Errorf("promote: version %s is not shipped: %w", version, err)
 	}
 	pub, _ := priv.Public().(ed25519.PublicKey)
-	key := ChannelKey(app, channel)
-	cur, etag, err := s.Get(ctx, key)
+	key := ChannelKey(acct, app, channel)
+	cur, etag, usedLegacy, err := GetWithFallback(ctx, s, key, LegacyChannelKey(app, channel))
 	var old *ChannelPointer
 	switch {
 	case err == nil:
 		old, err = verifyPointer(pub, cur, app, channel)
 		if err != nil {
 			return fmt.Errorf("promote: existing pointer at %s: %w", key, err)
+		}
+		// A legacy read's etag belongs to a DIFFERENT object, so the qualified
+		// Put must be create-only. The history still comes forward: promoting
+		// an unmigrated app moves it to the qualified key without losing its
+		// rollback targets, and leaves the legacy object untouched (shadowed,
+		// not deleted — deletion is the operator's gated step).
+		if usedLegacy {
+			etag = ""
 		}
 	case errors.Is(err, os.ErrNotExist):
 		old, etag = &ChannelPointer{}, "" // first promote: create-only Put
@@ -422,8 +478,9 @@ func Promote(ctx context.Context, s Store, priv ed25519.PrivateKey, app, channel
 // Channel resolves a channel's current pointer, verifying its signature —
 // the one read path the fleet uses, so nothing unsigned ever reaches a box.
 // Not-found is os.ErrNotExist-wrapped.
-func Channel(ctx context.Context, s Store, pub ed25519.PublicKey, app, channel string) (*ChannelPointer, error) {
-	raw, _, err := s.Get(ctx, ChannelKey(app, channel))
+func Channel(ctx context.Context, s Store, pub ed25519.PublicKey, acct, app, channel string) (*ChannelPointer, error) {
+	raw, _, _, err := GetWithFallback(ctx, s,
+		ChannelKey(acct, app, channel), LegacyChannelKey(app, channel))
 	if err != nil {
 		return nil, err
 	}
@@ -436,19 +493,25 @@ func Channel(ctx context.Context, s Store, pub ed25519.PublicKey, app, channel s
 // target at this channel's head has a first-seen record older than the hold
 // (that's how it got installed the first time), so evacuating a bad release
 // never itself sits in a bake window (bake.go).
-func Rollback(ctx context.Context, s Store, priv ed25519.PrivateKey, app, channel string) error {
+func Rollback(ctx context.Context, s Store, priv ed25519.PrivateKey, acct, app, channel string) error {
+	if !ValidAccount(acct) {
+		return fmt.Errorf("rollback: invalid account %q", acct)
+	}
 	if !ValidApp(app) || !ValidChannel(channel) {
 		return fmt.Errorf("rollback: invalid app/channel %s/%s", app, channel)
 	}
 	pub, _ := priv.Public().(ed25519.PublicKey)
-	key := ChannelKey(app, channel)
-	cur, etag, err := s.Get(ctx, key)
+	key := ChannelKey(acct, app, channel)
+	cur, etag, usedLegacy, err := GetWithFallback(ctx, s, key, LegacyChannelKey(app, channel))
 	if err != nil {
 		return fmt.Errorf("rollback: %w", err)
 	}
 	old, err := verifyPointer(pub, cur, app, channel)
 	if err != nil {
 		return fmt.Errorf("rollback: existing pointer at %s: %w", key, err)
+	}
+	if usedLegacy {
+		etag = "" // the qualified key doesn't exist yet: create-only (see Promote)
 	}
 	if len(old.History) == 0 {
 		return fmt.Errorf("rollback: %s/%s has no previous version recorded", app, channel)

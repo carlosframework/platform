@@ -47,6 +47,18 @@ type fakeKeymail struct {
 	exchanges  int
 }
 
+// sentBodies is every message body the fake has accepted — how a test proves
+// a link was delivered into a Keymail inbox rather than emailed.
+func (f *fakeKeymail) sentBodies() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([]string, 0, len(f.sends))
+	for _, s := range f.sends {
+		out = append(out, s.Body)
+	}
+	return out
+}
+
 func newFakeKeymail(t *testing.T, address string) *fakeKeymail {
 	t.Helper()
 	boxPriv, err := ecdh.P256().GenerateKey(rand.Reader)
@@ -157,8 +169,12 @@ func (f *fakeKeymail) handleSend(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	e := req.Envelope
-	if e.To != f.address {
-		jsonErr(w, http.StatusForbidden, "envelope to must be "+f.address)
+	// Any recipient is accepted: a real keymail delivers to whoever the
+	// envelope names (that is how an invite reaches a teammate). The fake has
+	// one box key, so everything seals to it — the recipient is recorded, not
+	// gated. From/signature/blob checks below are the ones that matter.
+	if e.To == "" {
+		jsonErr(w, http.StatusForbidden, "envelope needs a recipient")
 		return
 	}
 	if host := OriginHost(f.origin); !strings.HasSuffix(e.From, "@"+host) {

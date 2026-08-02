@@ -9,6 +9,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -56,8 +57,14 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 		cfg.Now = time.Now
 	}
 
-	// One bucket listing feeds both the manifest scan and the canary-pointer
-	// scan below.
+	// One bucket listing feeds the app→account key-path scan and the
+	// canary-pointer scan below; accounts/ is listed separately because it
+	// must be read FIRST — the account set is what makes a key path
+	// unambiguous.
+	acctKeys, err := s.List(ctx, "accounts/")
+	if err != nil {
+		return fmt.Errorf("domains: list accounts: %w", err)
+	}
 	keys, err := s.List(ctx, "apps/")
 	if err != nil {
 		return fmt.Errorf("domains: list bucket: %w", err)
@@ -68,12 +75,16 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 	}
 
 	// --- 1. account materialization ------------------------------------------
-	// The console originates account truth as apps/<app>/account.json in the
-	// bucket; this is the only place it becomes registry state. A deployment
-	// with no console has no manifests: everything stays under ops.
-	accountOf := map[string]string{} // app -> manifest account name
-	for _, key := range keys {
-		app, ok := manifestApp(key)
+	// The console originates account truth as accounts/<sqid>/account.json in
+	// the bucket; this is the only place it becomes registry state, and the id
+	// in the manifest is TAKEN AS GIVEN — never assigned here. That is the
+	// whole durability property: a rebuilt registry, or a second box, ends up
+	// with byte-identical account identity, so platform domains never re-home.
+	// A deployment with no console has no manifests: everything stays under
+	// the built-in ops account.
+	known := map[string]bool{OpsSqid: true} // sqid -> materialized
+	for _, key := range acctKeys {
+		sqid, ok := accountManifestSqid(key)
 		if !ok {
 			continue
 		}
@@ -82,64 +93,101 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 			log.Printf("domains: skipping %s: read failed: %v", key, err)
 			continue
 		}
-		var m struct{ Account, Owner string }
-		if err := json.Unmarshal(body, &m); err != nil || m.Account == "" {
-			log.Printf("domains: skipping %s: malformed manifest: %v", key, err)
+		var m struct {
+			ID   int64  `json:"id"`
+			Sqid string `json:"sqid"`
+			Name string `json:"name"`
+		}
+		if err := json.Unmarshal(body, &m); err != nil || m.ID <= 0 || m.Sqid == "" {
+			log.Printf("domains: skipping %s: malformed account manifest: %v", key, err)
 			continue
 		}
-		if _, err := reg.EnsureAccount(m.Account); err != nil {
-			log.Printf("domains: ensure account %q: %v", m.Account, err)
+		// Three things must agree: the key path, the body's sqid, and the
+		// frozen encoding of the body's id. A manifest that disagrees with
+		// itself is a lie about identity — materializing it would put an
+		// account at a domain that stops resolving the moment anything
+		// recomputes the sqid — so it is skipped, loudly, never guessed at.
+		if m.Sqid != sqid || Sqid(m.ID) != sqid {
+			log.Printf("domains: skipping %s: sqid %q/%q is not Sqid(%d)=%q", key, sqid, m.Sqid, m.ID, Sqid(m.ID))
 			continue
 		}
-		accountOf[app] = m.Account
-		for i := range routes {
-			if routes[i].App != app || routes[i].Account == m.Account {
-				continue
-			}
-			if err := reg.SetAccount(routes[i].Host, m.Account); err != nil {
-				log.Printf("domains: stamp account on %s: %v", routes[i].Host, err)
-				continue
-			}
-			routes[i].Account = m.Account
+		if err := reg.PutAccount(m.ID, m.Sqid, m.Name); err != nil {
+			log.Printf("domains: materialize account %s: %v", sqid, err)
+			continue
 		}
+		known[sqid] = true
+	}
+
+	// --- 1b. app→account linkage, from the KEY PATH --------------------------
+	// apps/<sqid>/<app>/… says the app belongs to that account; a legacy
+	// unqualified apps/<app>/… belongs to ops until it is migrated. The two
+	// shapes are told apart by whether the first segment is a KNOWN account
+	// sqid, which is why the account set had to be read first — app names and
+	// account sqids live in different namespaces, so there is no ambiguity
+	// once the set is known.
+	// owners is app name -> the accounts that hold objects for it. A LIST, not
+	// one account: the same app name legitimately exists in several accounts,
+	// and collapsing them to one would re-home every tenant's app onto
+	// whichever account the bucket listing happened to reach last.
+	owners := map[string][]string{}
+	for _, key := range keys {
+		acct, app, _, ok := appKeyOwner(key, known)
+		if !ok {
+			continue
+		}
+		if !slices.Contains(owners[app], acct) {
+			owners[app] = append(owners[app], acct)
+		}
+	}
+	for i := range routes {
+		if routes[i].App == "" {
+			continue // an app-less route (status page, bare proxy) has no account
+		}
+		acct := resolveRouteAccount(routes[i], owners[routes[i].App])
+		if acct == "" || routes[i].Account == acct {
+			continue
+		}
+		if err := reg.SetAccount(routes[i].Host, acct); err != nil {
+			log.Printf("domains: stamp account on %s: %v", routes[i].Host, err)
+			continue
+		}
+		routes[i].Account = acct
 	}
 
 	// --- 2. platform-domain minting ------------------------------------------
 	byHost := map[string]bool{}
-	// hasApex tracks apps that already own a platform apex, under ANY
-	// account. The guard is deliberately "already has one" rather than
-	// "already has the account-correct one": minting is additive (nothing
-	// here ever removes an apex), so keying on the expected host would mint
-	// a SECOND apex the moment an app's account changed, leaving both live
-	// forever with no rule for which is canonical. One app, one apex; moving
-	// an app between accounts is a deliberate operator migration, not a
-	// silent side effect of a manifest edit.
-	hasApex := map[string]bool{}
+	// hasApex tracks the (ACCOUNT, app) pairs that already own a platform
+	// apex. The account is part of the key because app names are unique per
+	// account, never globally: two tenants can both run a "blog", and each
+	// deserves its own apex.
+	//
+	// Within one account the guard is deliberately "already has one" rather
+	// than "already has the account-correct one": minting is additive (nothing
+	// here ever removes an apex), so keying on the expected host would mint a
+	// SECOND apex the moment an app's account changed, leaving both live
+	// forever with no rule for which is canonical. One app per account, one
+	// apex; moving an app between accounts is a deliberate operator migration,
+	// not a silent side effect.
+	hasApex := map[appKey]bool{}
 	for _, rt := range routes {
 		byHost[rt.Host] = true
 		if rt.Platform && !rt.Canary {
-			hasApex[rt.App] = true
+			hasApex[appKey{release.RouteAccount(rt), rt.App}] = true
 		}
 	}
-	for _, app := range candidateApps(routes) {
-		if hasApex[app] {
+	for _, k := range candidateApps(routes) {
+		if hasApex[k] {
 			continue
 		}
-		acct := appAccount(routes, accountOf, app)
-		sq, err := accountSqid(reg, acct)
-		if err != nil {
-			log.Printf("domains: account id for %q: %v", acct, err)
-			continue
-		}
-		host := fmt.Sprintf("%s.%s.%s", app, sq, cfg.AppsDomain)
+		host := fmt.Sprintf("%s.%s.%s", k.app, k.acct, cfg.AppsDomain)
 		if byHost[host] {
 			continue // already minted — idempotent
 		}
-		src := firstReadyUpstream(routes, app)
+		src := firstReadyUpstream(routes, k)
 		if src == nil {
 			continue // nothing serving to copy an upstream from; next pass
 		}
-		nr := mintedRoute(host, app, acct, *src)
+		nr := mintedRoute(host, k.app, k.acct, *src)
 		if err := reg.Upsert(nr); err != nil {
 			log.Printf("domains: mint %s: %v", host, err)
 			continue
@@ -147,24 +195,29 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 		log.Printf("domains: minted platform domain %s (upstream %s)", host, src.Host)
 		routes = append(routes, nr)
 		byHost[host] = true
-		hasApex[app] = true
+		hasApex[k] = true
 	}
 
 	// --- 3. canary hosts: mint for hostless pointers, remove for retired ----
-	canaryChannels := map[string]map[string]bool{} // app -> set of live canary/<name> channels
+	canaryChannels := map[appKey]map[string]bool{} // (account, app) -> live canary/<name> channels
 	for _, key := range keys {
-		app, name, ok := canaryPointer(key)
+		acctOfKey, app, _, ok := appKeyOwner(key, known)
 		if !ok {
 			continue
 		}
-		if canaryChannels[app] == nil {
-			canaryChannels[app] = map[string]bool{}
+		app, name, ok := canaryPointer(key, known)
+		if !ok {
+			continue
+		}
+		k := appKey{acctOfKey, app}
+		if canaryChannels[k] == nil {
+			canaryChannels[k] = map[string]bool{}
 		}
 		channel := "canary/" + name
-		canaryChannels[app][channel] = true
+		canaryChannels[k][channel] = true
 		followed := false
 		for _, rt := range routes {
-			if rt.App == app && rt.Channel == channel {
+			if rt.App == app && release.RouteAccount(rt) == k.acct && rt.Channel == channel {
 				followed = true
 				break
 			}
@@ -172,13 +225,8 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 		if followed {
 			continue
 		}
-		acct := appAccount(routes, accountOf, app)
-		sq, err := accountSqid(reg, acct)
-		if err != nil {
-			log.Printf("domains: account id for %q: %v", acct, err)
-			continue
-		}
-		src := firstReadyUpstream(routes, app)
+		acct := k.acct
+		src := firstReadyUpstream(routes, k)
 		if src == nil {
 			continue // app has nothing serving yet; the pointer waits
 		}
@@ -196,7 +244,7 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 			log.Printf("domains: canary channel %s for app %s has no host: minting one needs a per-host canary instance (carlos canary), not an alias to stable — skipping", channel, app)
 			continue
 		}
-		host := fmt.Sprintf("%s.%s.%s.%s", name, app, sq, cfg.AppsDomain)
+		host := fmt.Sprintf("%s.%s.%s.%s", name, app, acct, cfg.AppsDomain)
 		nr := mintedRoute(host, app, acct, *src)
 		nr.Channel = channel
 		nr.Canary = true
@@ -218,7 +266,7 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 	kept := routes[:0]
 	for _, rt := range routes {
 		if rt.Platform && rt.Canary && strings.HasPrefix(rt.Channel, "canary/") &&
-			!canaryChannels[rt.App][rt.Channel] {
+			!canaryChannels[appKey{release.RouteAccount(rt), rt.App}][rt.Channel] {
 			if err := reg.Delete(rt.Host); err != nil {
 				log.Printf("domains: remove retired canary route %s: %v", rt.Host, err)
 				kept = append(kept, rt) // still there; stamp it honestly below
@@ -267,29 +315,69 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 	return nil
 }
 
-// manifestApp reports whether key is an account manifest (apps/<app>/
-// account.json, exactly one path level deep) and which app it names.
-func manifestApp(key string) (string, bool) {
-	rest, ok := strings.CutPrefix(key, "apps/")
+// OpsSqid is the built-in ops account's frozen sqid (registry id 1). Every
+// deployment has it, console or not.
+var OpsSqid = Sqid(1)
+
+// accountManifestSqid reports whether key is an account manifest
+// (accounts/<sqid>/account.json, exactly one path level deep) and which sqid
+// its PATH claims.
+func accountManifestSqid(key string) (string, bool) {
+	rest, ok := strings.CutPrefix(key, "accounts/")
 	if !ok {
 		return "", false
 	}
-	app, ok := strings.CutSuffix(rest, "/account.json")
-	if !ok || app == "" || strings.Contains(app, "/") {
+	sqid, ok := strings.CutSuffix(rest, "/account.json")
+	if !ok || sqid == "" || strings.Contains(sqid, "/") {
 		return "", false
 	}
-	return app, true
+	return sqid, true
 }
 
-// canaryPointer reports whether key is a canary channel pointer
-// (apps/<app>/channels/canary/<name>.json) and its app + canary name.
-func canaryPointer(key string) (app, name string, ok bool) {
+// appKeyOwner reads the app→account linkage straight out of a bucket key:
+// apps/<sqid>/<app>/… belongs to that account, apps/<app>/… is a legacy
+// unqualified key and belongs to ops until it is migrated. known is the set
+// of materialized account sqids — the only thing that tells the two shapes
+// apart, which is why accounts are read first.
+//
+// Keys with nothing after the app segment (apps/<app>) are not linkage: an
+// object sitting directly at the app prefix says nothing about ownership.
+// It also returns the app's key prefix, so callers can parse what comes after
+// it without re-deciding which of the two shapes they are looking at.
+func appKeyOwner(key string, known map[string]bool) (acct, app, prefix string, ok bool) {
 	rest, ok := strings.CutPrefix(key, "apps/")
+	if !ok {
+		return "", "", "", false
+	}
+	first, rest, ok := strings.Cut(rest, "/")
+	if !ok || first == "" {
+		return "", "", "", false
+	}
+	app, _, hasThird := strings.Cut(rest, "/")
+	// The one place the two namespaces can genuinely collide: an app whose
+	// NAME happens to equal a materialized account sqid (an app called "bab"
+	// on a legacy key). What follows disambiguates it — a qualified key's
+	// third segment is the app name, a legacy key's second segment is always
+	// one of the release plane's own words.
+	if !known[first] || app == "channels" || app == "releases" {
+		return OpsSqid, first, "apps/" + first + "/", true // apps/<app>/…
+	}
+	if !hasThird || app == "" { // apps/<sqid>/<app>/…
+		return "", "", "", false
+	}
+	return first, app, "apps/" + first + "/" + app + "/", true
+}
+
+// canaryPointer reports whether key is a canary channel pointer — qualified
+// (apps/<sqid>/<app>/channels/canary/<name>.json) or legacy
+// (apps/<app>/channels/canary/<name>.json) — and its app + canary name.
+func canaryPointer(key string, known map[string]bool) (app, name string, ok bool) {
+	_, app, prefix, ok := appKeyOwner(key, known)
 	if !ok {
 		return "", "", false
 	}
-	app, rest, ok = strings.Cut(rest, "/channels/canary/")
-	if !ok || app == "" || strings.Contains(app, "/") {
+	rest, ok := strings.CutPrefix(key, prefix+"channels/canary/")
+	if !ok {
 		return "", "", false
 	}
 	name, ok = strings.CutSuffix(rest, ".json")
@@ -299,61 +387,75 @@ func canaryPointer(key string) (app, name string, ok bool) {
 	return app, name, true
 }
 
-// candidateApps returns the distinct app names eligible for a platform
+// appKey is an app's identity: the account it belongs to plus its name. App
+// names are unique WITHIN an account, never globally, so nothing about an app
+// may be keyed on the name alone.
+type appKey struct{ acct, app string }
+
+// resolveRouteAccount decides which account a route's app belongs to, given
+// the accounts the BUCKET says hold objects under that app name. "" means
+// leave the row alone.
+//
+// The rules, in order:
+//   - the row's own account already holds objects: it is right, keep it;
+//   - exactly one account holds them: adopt it (this is what makes a
+//     migration land, and what puts a legacy app under ops);
+//   - several do, and the row names none of them: leave it alone. Picking one
+//     would re-home somebody's app onto another tenant's bytes, which is far
+//     worse than a row that reconciliation declines to touch.
+func resolveRouteAccount(rt registry.Route, owners []string) string {
+	if len(owners) == 0 {
+		if rt.Account == "" {
+			return OpsSqid // nothing shipped yet: ops, like a console-less box
+		}
+		return "" // the row says something; the bucket says nothing. Believe the row.
+	}
+	if slices.Contains(owners, release.RouteAccount(rt)) {
+		return release.RouteAccount(rt)
+	}
+	if len(owners) == 1 {
+		return owners[0]
+	}
+	log.Printf("domains: %s (app %q) names account %q, but objects exist under %v — leaving it alone",
+		rt.Host, rt.App, rt.Account, owners)
+	return ""
+}
+
+// candidateApps returns the (account, app) pairs eligible for a platform
 // domain, in first-seen (host) order: every app — static sites included, a
 // shipped static tree deserves an addressable URL as much as an instance
 // does — outside the platform-reserved svc/* namespace, with at least one
 // route that is NOT itself platform-minted. An app whose only routes are
 // minted ones has been removed by its operator, and re-minting from a mint
 // would keep a ghost alive forever.
-func candidateApps(routes []registry.Route) []string {
-	seen := map[string]bool{}
-	real := map[string]bool{} // has a non-platform route
-	var order []string
+//
+// The account is the one already stamped on the route by the linkage step
+// above, so an app whose objects have moved mints under the account that now
+// owns them.
+func candidateApps(routes []registry.Route) []appKey {
+	seen := map[appKey]bool{}
+	real := map[appKey]bool{} // has a non-platform route
+	var order []appKey
 	for _, rt := range routes {
 		if rt.App == "" || strings.HasPrefix(rt.App, "svc/") {
 			continue
 		}
-		if !seen[rt.App] {
-			seen[rt.App] = true
-			order = append(order, rt.App)
+		k := appKey{release.RouteAccount(rt), rt.App}
+		if !seen[k] {
+			seen[k] = true
+			order = append(order, k)
 		}
 		if !rt.Platform {
-			real[rt.App] = true
+			real[k] = true
 		}
 	}
-	var out []string
-	for _, app := range order {
-		if real[app] {
-			out = append(out, app)
+	var out []appKey
+	for _, k := range order {
+		if real[k] {
+			out = append(out, k)
 		}
 	}
 	return out
-}
-
-// appAccount is the account an app's domains mint under: the bucket
-// manifest's word first, else whatever the app's routes already carry, else
-// the built-in ops — a deployment with no console lives entirely there.
-func appAccount(routes []registry.Route, accountOf map[string]string, app string) string {
-	if a := accountOf[app]; a != "" {
-		return a
-	}
-	for _, rt := range routes {
-		if rt.App == app && rt.Account != "" {
-			return rt.Account
-		}
-	}
-	return "ops"
-}
-
-// accountSqid resolves an account name to its frozen sqid, creating the
-// account row if needed (idempotent — the row is the sqid's anchor).
-func accountSqid(reg *registry.Registry, name string) (string, error) {
-	id, err := reg.EnsureAccount(name)
-	if err != nil {
-		return "", err
-	}
-	return Sqid(id), nil
 }
 
 // firstReadyUpstream picks the deterministic upstream a minted domain
@@ -363,10 +465,10 @@ func accountSqid(reg *registry.Registry, name string) (string, error) {
 // upstream (Socket or Addr) for instances and services, or — for static
 // routes — the release channel, since a static route's backend IS its
 // channel pointer, not a socket.
-func firstReadyUpstream(routes []registry.Route, app string) *registry.Route {
+func firstReadyUpstream(routes []registry.Route, k appKey) *registry.Route {
 	for i := range routes {
 		rt := &routes[i]
-		if rt.App != app || rt.Platform || rt.Status != "ready" {
+		if rt.App != k.app || release.RouteAccount(*rt) != k.acct || rt.Platform || rt.Status != "ready" {
 			continue
 		}
 		if rt.Socket != "" || rt.Addr != "" || (rt.Kind == "static" && rt.Channel != "") {

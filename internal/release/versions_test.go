@@ -13,10 +13,10 @@ import (
 
 func TestStagePointLiveRoundTrip(t *testing.T) {
 	opt := t.TempDir()
-	if err := StageArtifact(opt, "v1abc", "myapp", []byte("the binary")); err != nil {
+	if err := StageArtifact(opt, "bab", "v1abc", "myapp", []byte("the binary")); err != nil {
 		t.Fatalf("StageArtifact: %v", err)
 	}
-	p := VersionPath(opt, "v1abc", "myapp")
+	p := VersionPath(opt, "bab", "v1abc", "myapp")
 	st, err := os.Stat(p)
 	if err != nil {
 		t.Fatalf("staged file: %v", err)
@@ -28,7 +28,7 @@ func TestStagePointLiveRoundTrip(t *testing.T) {
 	if v, err := LiveVersion(opt, "h.example.com"); err != nil || v != "" {
 		t.Fatalf("LiveVersion before pointing = %q, %v", v, err)
 	}
-	if err := PointLive(opt, "h.example.com", "v1abc", "myapp"); err != nil {
+	if err := PointLive(opt, "h.example.com", "bab", "v1abc", "myapp"); err != nil {
 		t.Fatalf("PointLive: %v", err)
 	}
 	v, err := LiveVersion(opt, "h.example.com")
@@ -36,7 +36,7 @@ func TestStagePointLiveRoundTrip(t *testing.T) {
 		t.Fatalf("LiveVersion = %q, %v; want v1abc", v, err)
 	}
 	// Repointing at an unstaged version is refused (no dangling links).
-	if err := PointLive(opt, "h.example.com", "vGhost", "myapp"); err == nil {
+	if err := PointLive(opt, "h.example.com", "bab", "vGhost", "myapp"); err == nil {
 		t.Fatalf("PointLive accepted an unstaged version")
 	}
 	// The refusal left the link untouched.
@@ -44,10 +44,10 @@ func TestStagePointLiveRoundTrip(t *testing.T) {
 		t.Fatalf("live link moved to %q after refused repoint", v)
 	}
 	// A second staged version swaps atomically.
-	if err := StageArtifact(opt, "v2def", "myapp", []byte("newer binary")); err != nil {
+	if err := StageArtifact(opt, "bab", "v2def", "myapp", []byte("newer binary")); err != nil {
 		t.Fatalf("StageArtifact v2: %v", err)
 	}
-	if err := PointLive(opt, "h.example.com", "v2def", "myapp"); err != nil {
+	if err := PointLive(opt, "h.example.com", "bab", "v2def", "myapp"); err != nil {
 		t.Fatalf("PointLive v2: %v", err)
 	}
 	if v, _ := LiveVersion(opt, "h.example.com"); v != "v2def" {

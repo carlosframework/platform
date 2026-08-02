@@ -44,25 +44,31 @@ func Pass(ctx context.Context, reg *registry.Registry, s Store, pub ed25519.Publ
 		return err
 	}
 
-	// Resolve every distinct (App, Channel) once. Verification failures kill
-	// the group (nil entry), not the pass.
-	type groupKey struct{ app, channel string }
+	// Resolve every distinct (Account, App, Channel) once. Verification
+	// failures kill the group (nil entry), not the pass.
+	//
+	// The account is part of the group key, not just the app: app names are
+	// unique WITHIN an account, so two routes named the same app in different
+	// accounts are two different apps following two different channel
+	// pointers. Grouping on (app, channel) alone would resolve one of them and
+	// silently install it on both.
+	type groupKey struct{ acct, app, channel string }
 	pointers := map[groupKey]*ChannelPointer{}
 	for _, rt := range routes {
 		if !adoptable(rt) {
 			continue
 		}
-		k := groupKey{rt.App, routeChannel(rt)}
+		k := groupKey{RouteAccount(rt), rt.App, routeChannel(rt)}
 		if _, done := pointers[k]; done {
 			continue
 		}
-		ptr, err := Channel(ctx, s, pub, k.app, k.channel)
+		ptr, err := Channel(ctx, s, pub, k.acct, k.app, k.channel)
 		if err != nil {
 			pointers[k] = nil // resolved-and-failed: don't retry per host
 			if errors.Is(err, os.ErrNotExist) {
-				fmt.Printf("  %s/%s: channel has no release yet\n", k.app, k.channel)
+				fmt.Printf("  %s/%s/%s: channel has no release yet\n", k.acct, k.app, k.channel)
 			} else {
-				fmt.Printf("  %s/%s: channel pointer rejected: %v\n", k.app, k.channel, err)
+				fmt.Printf("  %s/%s/%s: channel pointer rejected: %v\n", k.acct, k.app, k.channel, err)
 			}
 			continue
 		}
@@ -77,7 +83,7 @@ func Pass(ctx context.Context, reg *registry.Registry, s Store, pub ed25519.Publ
 	bake := LoadFirstSeen(FirstSeenPath(optDir))
 	changed := false
 	for k, ptr := range pointers {
-		if ptr != nil && bake.Observe(k.app, k.channel, ptr.Version, now) {
+		if ptr != nil && bake.Observe(k.acct, k.app, k.channel, ptr.Version, now) {
 			changed = true
 		}
 	}
@@ -103,11 +109,11 @@ func Pass(ctx context.Context, reg *registry.Registry, s Store, pub ed25519.Publ
 			hibernating = append(hibernating, rt)
 			continue
 		}
-		ptr := pointers[groupKey{rt.App, routeChannel(rt)}]
+		ptr := pointers[groupKey{RouteAccount(rt), rt.App, routeChannel(rt)}]
 		adoptHost(ctx, reg, s, optDir, bake, poisoned, rt, ptr, restart, now)
 	}
 	for _, rt := range hibernating {
-		ptr := pointers[groupKey{rt.App, routeChannel(rt)}]
+		ptr := pointers[groupKey{RouteAccount(rt), rt.App, routeChannel(rt)}]
 		// restart=nil: hibernating hosts get the pure repoint — never woken.
 		adoptHost(ctx, reg, s, optDir, bake, poisoned, rt, ptr, nil, now)
 	}
@@ -139,6 +145,22 @@ func routeChannel(rt registry.Route) string {
 	return rt.Channel
 }
 
+// RouteAccount is the account whose bucket keys a route's app lives under:
+// the sqid stamped on the row, else the built-in ops.
+//
+// The ValidAccount gate is doing migration work, not paranoia. Before the
+// multi-account change the account column held an account NAME ("ops",
+// "paul@keymail.dev"), and a box can be running this code against a registry
+// still carrying those. A name is not a sqid, so it reads as ops — whose keys
+// are tried qualified first and then fall back to the legacy unqualified
+// shape, which is exactly where an unmigrated app's objects still are.
+func RouteAccount(rt registry.Route) string {
+	if ValidAccount(rt.Account) {
+		return rt.Account
+	}
+	return OpsAccount
+}
+
 // adoptHost converges one host onto its channel head ptr (nil = the group's
 // pointer didn't resolve; skip quietly, the group phase already logged).
 // restart==nil is the symlink-only path (hibernating hosts, or a caller with
@@ -157,7 +179,7 @@ func adoptHost(ctx context.Context, reg *registry.Registry, s Store, optDir stri
 	if cur == ver {
 		return // up to date — stay quiet on the periodic tick
 	}
-	if hold := Hold(bake, rt.App, channel, ver, DefaultHolds, false, now); hold != "" {
+	if hold := Hold(bake, RouteAccount(rt), rt.App, channel, ver, DefaultHolds, false, now); hold != "" {
 		fmt.Printf("  %s: %s (%s) is %s\n", rt.Host, ver, channel, hold)
 		return
 	}
@@ -165,11 +187,11 @@ func adoptHost(ctx context.Context, reg *registry.Registry, s Store, optDir stri
 		fmt.Printf("  %s: skipping %s (failed on another host this pass)\n", rt.Host, ver)
 		return
 	}
-	if err := ensureStaged(ctx, s, optDir, rt.App, ver); err != nil {
+	if err := ensureStaged(ctx, s, optDir, RouteAccount(rt), rt.App, ver); err != nil {
 		fmt.Printf("  %s: %v\n", rt.Host, err)
 		return
 	}
-	if err := PointLive(optDir, rt.Host, ver, rt.App); err != nil {
+	if err := PointLive(optDir, rt.Host, RouteAccount(rt), ver, rt.App); err != nil {
 		fmt.Printf("  %s: repoint failed: %v\n", rt.Host, err)
 		return
 	}
@@ -179,7 +201,7 @@ func adoptHost(ctx context.Context, reg *registry.Registry, s Store, optDir stri
 			// the host keeps running what it ran.
 			poisoned[ver] = true
 			if cur != "" {
-				_ = PointLive(optDir, rt.Host, cur, rt.App)
+				_ = PointLive(optDir, rt.Host, RouteAccount(rt), cur, rt.App)
 			}
 			fmt.Printf("  %s: update to %s failed: %v — rolled the symlink back\n", rt.Host, ver, err)
 			return
@@ -201,11 +223,11 @@ func adoptHost(ctx context.Context, reg *registry.Registry, s Store, optDir stri
 // one pass. The manifest supplies the sha; the bytes are refused unless they
 // hash to it — the channel pointer's signature plus this gate is the whole
 // trust chain from operator to disk.
-func ensureStaged(ctx context.Context, s Store, optDir, app, ver string) error {
-	if _, err := os.Stat(VersionPath(optDir, ver, app)); err == nil {
+func ensureStaged(ctx context.Context, s Store, optDir, acct, app, ver string) error {
+	if _, err := os.Stat(VersionPath(optDir, acct, ver, app)); err == nil {
 		return nil
 	}
-	m, err := GetManifest(ctx, s, app, ver)
+	m, err := GetManifest(ctx, s, acct, app, ver)
 	if err != nil {
 		return fmt.Errorf("manifest for %s/%s: %w", app, ver, err)
 	}
@@ -216,12 +238,13 @@ func ensureStaged(ctx context.Context, s Store, optDir, app, ver string) error {
 		// catches up.
 		return fmt.Errorf("release %s has no %s build — skipping", ver, adoptPlatform)
 	}
-	body, _, err := s.Get(ctx, ArtifactKey(app, ver, art.File))
+	body, _, _, err := GetWithFallback(ctx, s,
+		ArtifactKey(acct, app, ver, art.File), LegacyArtifactKey(app, ver, art.File))
 	if err != nil {
 		return fmt.Errorf("download %s: %w", ver, err)
 	}
 	if got := etagOf(body); got != art.SHA256 {
 		return fmt.Errorf("download %s: sha256 mismatch (refusing to stage)", ver)
 	}
-	return StageArtifact(optDir, ver, app, body)
+	return StageArtifact(optDir, acct, ver, app, body)
 }

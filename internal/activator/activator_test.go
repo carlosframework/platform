@@ -1777,6 +1777,38 @@ func TestExecBackendLiveVersion(t *testing.T) {
 	}
 }
 
+// A migrated tenant's live link points at <opt>/versions/<ver>/<acct>/<app>,
+// so reading "the parent directory" returns the ACCOUNT SQID as the version.
+// ConvergeDecision compares that against the route's version and would then
+// believe every migrated tenant is converged forever — a tenant that silently
+// stops taking deploys.
+func TestExecBackendLiveVersionOnAccountScopedPath(t *testing.T) {
+	b := testExecBackend(t)
+	stageLiveUnderAccount(t, b.OptDir, "kass.example.com", "kqmvexample", "abc1234", "kass")
+	if ver, err := b.LiveVersion("kass.example.com"); err != nil || ver != "abc1234" {
+		t.Fatalf("LiveVersion = %q, %v; want abc1234 (the version, not the account sqid)", ver, err)
+	}
+}
+
+// stageLiveUnderAccount builds the account-scoped version-store layout and
+// points a host's live symlink at it.
+func stageLiveUnderAccount(t *testing.T, optDir, host, acct, ver, app string) {
+	t.Helper()
+	dir := filepath.Join(optDir, "versions", ver, acct)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, app), []byte("bin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(optDir, "live"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(dir, app), filepath.Join(optDir, "live", host)); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // childEnv strips every CARLOS_* var from the inherited environment (the
 // edge's own config must never leak into a child) and then layers the env
 // file on top — including that file's own CARLOS_* entries.

@@ -22,6 +22,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strings"
 	"time"
 )
 
@@ -37,9 +38,21 @@ func OptDir() string {
 func versionsDir(optDir string) string { return filepath.Join(optDir, "versions") }
 func liveDir(optDir string) string     { return filepath.Join(optDir, "live") }
 
-// VersionPath is where a staged build of app lives: <opt>/versions/<ver>/<app>.
-func VersionPath(optDir, ver, app string) string {
-	return filepath.Join(versionsDir(optDir), ver, app)
+// VersionPath is where a staged build of app lives. App names are unique per
+// ACCOUNT, so two accounts can both have a "blog" — and, since versions are
+// caller-chosen strings, both can have a "v1" whose bytes differ. A single
+// <opt>/versions/<ver>/<app> would let one account's binary be staged over
+// another's and then executed under its host.
+//
+// The ops account deliberately keeps the pre-accounts path byte for byte
+// (<opt>/versions/<ver>/<app>): every existing box's live symlinks point
+// there, and moving them would restage and restart the whole fleet on
+// rollout for no benefit. Everyone else gets a level in between.
+func VersionPath(optDir, acct, ver, app string) string {
+	if acct == "" || acct == OpsAccount {
+		return filepath.Join(versionsDir(optDir), ver, app)
+	}
+	return filepath.Join(versionsDir(optDir), ver, acct, app)
 }
 
 // LiveLink is the per-host pointer the unit execs (<opt>/live/<host>) — a
@@ -110,14 +123,17 @@ func WriteFileAtomic(dst string, data []byte, mode os.FileMode) error {
 
 // StageArtifact puts verified artifact bytes into the store under ver, so
 // hosts can be pointed at it. Idempotent: re-staging overwrites.
-func StageArtifact(optDir, ver, app string, data []byte) error {
+func StageArtifact(optDir, acct, ver, app string, data []byte) error {
 	if !ValidVersion(ver) {
 		return fmt.Errorf("invalid version %q (allowed: letters, digits, . _ -)", ver)
 	}
 	if !ValidApp(app) {
 		return fmt.Errorf("invalid app %q", app)
 	}
-	dir := filepath.Join(versionsDir(optDir), ver)
+	if acct != "" && !ValidAccount(acct) {
+		return fmt.Errorf("invalid account %q", acct)
+	}
+	dir := filepath.Dir(VersionPath(optDir, acct, ver, app))
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
@@ -129,14 +145,14 @@ func StageArtifact(optDir, ver, app string, data []byte) error {
 	if err := os.Chmod(dir, 0o755); err != nil {
 		return err
 	}
-	return WriteFileAtomic(VersionPath(optDir, ver, app), data, 0o755)
+	return WriteFileAtomic(VersionPath(optDir, acct, ver, app), data, 0o755)
 }
 
 // PointLive atomically repoints a host's live symlink at ver's build of app.
 // It verifies ver is staged first, so a typo can't leave a dangling link
 // that would fail the unit's ExecStart on the next restart.
-func PointLive(optDir, host, ver, app string) error {
-	target := VersionPath(optDir, ver, app)
+func PointLive(optDir, host, acct, ver, app string) error {
+	target := VersionPath(optDir, acct, ver, app)
 	if _, err := os.Stat(target); err != nil {
 		return fmt.Errorf("version %q of %s is not staged (%s)", ver, app, target)
 	}
@@ -166,8 +182,21 @@ func LiveVersion(optDir, host string) (string, error) {
 		}
 		return "", err
 	}
-	// target = <opt>/versions/<ver>/<app> -> the parent dir's name is <ver>.
-	return filepath.Base(filepath.Dir(target)), nil
+	// target is <opt>/versions/<ver>/<app> (ops) or
+	// <opt>/versions/<ver>/<acct>/<app> (everyone else), so the version is the
+	// FIRST segment under the versions dir — not simply the parent directory,
+	// which would read an account sqid as a version.
+	rel, err := filepath.Rel(versionsDir(optDir), target)
+	if err != nil || strings.HasPrefix(rel, "..") {
+		// A link pointing outside the version store isn't ours to interpret;
+		// "" means "not under version management", the same answer as absent.
+		return "", nil
+	}
+	ver, _, ok := strings.Cut(filepath.ToSlash(rel), "/")
+	if !ok {
+		return "", nil
+	}
+	return ver, nil
 }
 
 // WaitHealthyVersion waits until the host behind socket not only answers but

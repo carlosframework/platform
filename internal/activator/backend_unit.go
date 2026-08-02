@@ -50,14 +50,13 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"os"
 	"os/exec"
-	"path/filepath"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/carlosframework/platform/internal/registry"
+	"github.com/carlosframework/platform/internal/release"
 )
 
 // UnitName is the systemd unit backing a unit-backed tenant's route —
@@ -96,16 +95,10 @@ func (b *UnitBackend) systemctl(ctx context.Context, verb, unit string) error {
 
 // LiveVersion mirrors ExecBackend.LiveVersion — the unit's ExecStart is the
 // same live/<host> symlink the adopt pass repoints, so convergence reads the
-// same layout.
+// same layout, through the same one definition of which path segment is the
+// version (see ExecBackend.LiveVersion for why that matters now).
 func (b *UnitBackend) LiveVersion(host string) (string, error) {
-	target, err := os.Readlink(filepath.Join(b.OptDir, "live", host))
-	if err != nil {
-		if os.IsNotExist(err) {
-			return "", nil
-		}
-		return "", err
-	}
-	return filepath.Base(filepath.Dir(target)), nil
+	return release.LiveVersion(b.OptDir, host)
 }
 
 // Acquire returns the inert lease (see the package comment: replication

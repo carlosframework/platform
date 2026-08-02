@@ -1,0 +1,106 @@
+package main_test
+
+import (
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/carlosframework/platform/internal/console"
+)
+
+// migrate-app is the CONSOLE half of `carlos accounts migrate`. It lives here
+// rather than in the carlos binary on purpose: the console's app→account row
+// is console state, and the carlos CLI has no business opening the console's
+// database — box-side authority changes go through this binary, exactly like
+// `console grant`.
+func TestMigrateAppVerb(t *testing.T) {
+	goBin, err := exec.LookPath("go")
+	if err != nil {
+		t.Skip("go toolchain not found")
+	}
+	tmp := t.TempDir()
+	bin := filepath.Join(tmp, "console")
+	build := exec.Command(goBin, "build", "-o", bin, ".")
+	build.Env = os.Environ()
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("build console: %v\n%s", err, out)
+	}
+	dbPath := filepath.Join(tmp, "console.db")
+	env := append(os.Environ(), "CONSOLE_DB="+dbPath)
+	run := func(args ...string) (string, error) {
+		t.Helper()
+		cmd := exec.Command(bin, args...)
+		cmd.Env = env
+		out, err := cmd.CombinedOutput()
+		return string(out), err
+	}
+
+	// A console in the shape a deployment is in before the migration: ops
+	// owns kass.
+	st, err := console.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	if err := st.CreateAccount(console.OpsAccountID, "bab", "ops", "paul@keymail.dev", now); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateAccount(793481920157, "kqmvexample", "Kass", "paul@keymail.dev", now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.CreateAppIn(console.OpsAccountID, "kass", "paul@keymail.dev", now); err != nil {
+		t.Fatal(err)
+	}
+	st.Close()
+
+	// Unknown app and unknown account are refused, clearly, before anything
+	// is written.
+	if out, err := run("migrate-app", "-app", "ghost", "-to", "kqmvexample"); err == nil {
+		t.Errorf("migrating an unknown app succeeded: %s", out)
+	} else if !strings.Contains(out, "ghost") {
+		t.Errorf("unknown-app error does not name the app: %s", out)
+	}
+	if out, err := run("migrate-app", "-app", "kass", "-to", "nosuch"); err == nil {
+		t.Errorf("migrating to an unknown account succeeded: %s", out)
+	} else if !strings.Contains(out, "nosuch") {
+		t.Errorf("unknown-account error does not name the account: %s", out)
+	}
+
+	// The move.
+	if out, err := run("migrate-app", "-app", "kass", "-to", "kqmvexample"); err != nil {
+		t.Fatalf("migrate-app: %v\n%s", err, out)
+	}
+	st, err = console.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	apps, err := st.AppsIn(793481920157)
+	if err != nil || len(apps) != 1 || apps[0] != "kass" {
+		t.Fatalf("AppsIn(Kass) = %v %v, want [kass]", apps, err)
+	}
+	if apps, _ := st.AppsIn(console.OpsAccountID); len(apps) != 0 {
+		t.Errorf("app still in ops: %v", apps)
+	}
+	st.Close()
+
+	// Idempotent: an operator who is not sure whether it landed can just run
+	// it again.
+	out, err := run("migrate-app", "-app", "kass", "-to", "kqmvexample")
+	if err != nil {
+		t.Fatalf("re-running migrate-app must be a no-op: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "already") {
+		t.Errorf("re-run output does not say it was already done: %s", out)
+	}
+	st, err = console.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if apps, _ := st.AppsIn(793481920157); len(apps) != 1 {
+		t.Errorf("re-run changed things: %v", apps)
+	}
+}

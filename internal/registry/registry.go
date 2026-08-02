@@ -112,6 +112,12 @@ func Open(path string) (*Registry, error) {
 // Path returns the file the registry was opened from.
 func (r *Registry) Path() string { return r.path }
 
+// Close releases the long-lived handle. Long-running processes (edge, agent,
+// console) deliberately never call this — they hold one handle for the
+// process lifetime — but a test that rebuilds a registry file from scratch
+// must be able to let go of it first.
+func (r *Registry) Close() error { return r.sql.Close() }
+
 // migrate is additive (CREATE TABLE IF NOT EXISTS), so deploying new code
 // over an existing registry is always safe. New columns go in the ALTER list —
 // the "duplicate column" error is swallowed so the list stays idempotent.
@@ -153,47 +159,142 @@ CREATE TABLE IF NOT EXISTS routes (
 			return err
 		}
 	}
-	// The accounts table: which account each app belongs to, for platform
-	// domain sqids. Account #1 is "ops" — the deployment operator's built-in
-	// account, created by migration with a PINNED id so its sqid is identical
-	// on every deployment ever bootstrapped. INSERT OR IGNORE keeps re-runs
-	// (every Open migrates) idempotent.
+	return r.migrateAccounts()
+}
+
+// migrateAccounts brings the accounts table to its multi-account shape:
+//
+//	id INTEGER PRIMARY KEY (supplied by the caller, NOT autoincrement)
+//	sqid TEXT (the frozen encoder over that id — the account's public identity)
+//	name TEXT (free text, deliberately NOT unique — see the spec: identity is
+//	           the sqid, so there is nothing to squat)
+//
+// The pre-multi-account shape was `(id INTEGER PRIMARY KEY AUTOINCREMENT,
+// name TEXT UNIQUE NOT NULL)`, and its rows are exactly the bug this change
+// fixes: ids assigned in bucket-listing order, so a rebuild re-homed every
+// platform domain. That table is also a pure MATERIALIZATION — every row
+// except the pinned ops row is re-derived from the bucket's own
+// accounts/<sqid>/account.json manifests on the next reconcile pass, and it
+// holds no truth of its own. So the legacy shape is dropped and rebuilt
+// rather than ALTERed: carrying the rows forward would preserve wrong ids,
+// and carrying the UNIQUE(name) constraint forward would refuse two accounts
+// that are both legitimately called "Blog". This is the one deliberate
+// exception to the additive-only migration rule, and it is safe precisely
+// because there is nothing here to lose.
+func (r *Registry) migrateAccounts() error {
+	legacy, err := r.accountsTableIsLegacy()
+	if err != nil {
+		return err
+	}
+	if legacy {
+		if _, err := r.sql.Exec(`DROP TABLE accounts`); err != nil {
+			return err
+		}
+	}
 	if _, err := r.sql.Exec(`
 CREATE TABLE IF NOT EXISTS accounts (
-  id   INTEGER PRIMARY KEY AUTOINCREMENT,
-  name TEXT UNIQUE NOT NULL
+  id   INTEGER PRIMARY KEY,
+  sqid TEXT NOT NULL DEFAULT '',
+  name TEXT NOT NULL DEFAULT ''
 );`); err != nil {
 		return err
 	}
-	if _, err := r.sql.Exec(`INSERT OR IGNORE INTO accounts (id, name) VALUES (1, 'ops')`); err != nil {
+	// PARTIAL unique index: real sqids are unique, but a row that predates the
+	// sqid column (sqid '') must not collide with another such row — an
+	// unmigrated registry has to open before it can be re-materialized.
+	if _, err := r.sql.Exec(
+		`CREATE UNIQUE INDEX IF NOT EXISTS accounts_sqid ON accounts (sqid) WHERE sqid != ''`); err != nil {
 		return err
 	}
-	return nil
+	// Account #1 is "ops" — the deployment operator's built-in account, created
+	// by migration with a PINNED id so its sqid ("bab") is identical on every
+	// deployment ever bootstrapped. INSERT OR IGNORE keeps re-runs (every Open
+	// migrates) idempotent, and never overwrites a rename.
+	_, err = r.sql.Exec(`INSERT OR IGNORE INTO accounts (id, sqid, name) VALUES (1, 'bab', 'ops')`)
+	return err
 }
 
-// EnsureAccount returns the id for the named account, creating it if absent —
-// idempotent upsert-by-name (the reconcile pass calls this every tick for
-// every manifest it sees, so re-ensuring must never mint duplicate rows or
-// churn ids).
-func (r *Registry) EnsureAccount(name string) (int64, error) {
-	if _, err := r.sql.Exec(`INSERT OR IGNORE INTO accounts (name) VALUES (?)`, name); err != nil {
-		return 0, err
+// accountsTableIsLegacy reports whether an accounts table exists WITHOUT the
+// sqid column — i.e. the pre-multi-account shape.
+func (r *Registry) accountsTableIsLegacy() (bool, error) {
+	rows, err := r.sql.Query(`PRAGMA table_info(accounts)`)
+	if err != nil {
+		return false, err
 	}
-	return r.AccountID(name)
+	defer rows.Close()
+	exists, hasSqid := false, false
+	for rows.Next() {
+		var cid int
+		var name, typ string
+		var notNull int
+		var dflt sql.NullString
+		var pk int
+		if err := rows.Scan(&cid, &name, &typ, &notNull, &dflt, &pk); err != nil {
+			return false, err
+		}
+		exists = true
+		if name == "sqid" {
+			hasSqid = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return false, err
+	}
+	return exists && !hasSqid, nil
 }
 
-// AccountID returns the id for the named account, or 0, nil when absent —
-// "no such account" is an answer, not an error.
-func (r *Registry) AccountID(name string) (int64, error) {
+// Account is one tenancy root: a console-minted id, its frozen sqid (the
+// public identity in every platform domain and every bucket key), and a
+// human name that is deliberately not unique.
+type Account struct {
+	ID   int64
+	Sqid string
+	Name string
+}
+
+// PutAccount materializes an account the BUCKET already decided on —
+// idempotent upsert BY ID. The registry never assigns an account id: the id
+// arrives from accounts/<sqid>/account.json (or, for ops, from migration),
+// which is what makes account identity survive a registry rebuild and be
+// identical on every box in a deployment.
+func (r *Registry) PutAccount(id int64, sqid, name string) error {
+	_, err := r.sql.Exec(`INSERT INTO accounts (id, sqid, name) VALUES (?, ?, ?)
+ON CONFLICT(id) DO UPDATE SET sqid = excluded.sqid, name = excluded.name`, id, sqid, name)
+	return err
+}
+
+// AccountBySqid resolves an account's public identity to its id and name, or
+// (0, "", nil) when absent — "no such account" is an answer, not an error.
+func (r *Registry) AccountBySqid(sqid string) (int64, string, error) {
 	var id int64
-	err := r.sql.QueryRow(`SELECT id FROM accounts WHERE name = ?`, name).Scan(&id)
+	var name string
+	err := r.sql.QueryRow(`SELECT id, name FROM accounts WHERE sqid = ?`, sqid).Scan(&id, &name)
 	if err == sql.ErrNoRows {
-		return 0, nil
+		return 0, "", nil
 	}
 	if err != nil {
-		return 0, err
+		return 0, "", err
 	}
-	return id, nil
+	return id, name, nil
+}
+
+// Accounts returns every materialized account, ordered by id (so ops is
+// always first).
+func (r *Registry) Accounts() ([]Account, error) {
+	rows, err := r.sql.Query(`SELECT id, sqid, name FROM accounts ORDER BY id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Account
+	for rows.Next() {
+		var a Account
+		if err := rows.Scan(&a.ID, &a.Sqid, &a.Name); err != nil {
+			return nil, err
+		}
+		out = append(out, a)
+	}
+	return out, rows.Err()
 }
 
 const routeCols = `host, slug, kind, socket, addr, status, last_error, db_path,

@@ -18,6 +18,7 @@ package main_test
 import (
 	"context"
 	"crypto/ed25519"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -27,6 +28,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -80,7 +83,7 @@ func e2eShipSite(t *testing.T, store release.Store, version string, files map[st
 		Schema: 1, App: "site", Version: version, Kind: "static",
 		Artifacts: map[string]release.Artifact{"site.tar.gz": {}},
 	}
-	if err := release.Ship(context.Background(), store, m, map[string][]byte{"site.tar.gz": tarball}); err != nil {
+	if err := release.Ship(context.Background(), store, release.OpsAccount, m, map[string][]byte{"site.tar.gz": tarball}); err != nil {
 		t.Fatalf("Ship site %s: %v", version, err)
 	}
 }
@@ -91,7 +94,7 @@ func e2eShipBinary(t *testing.T, store release.Store, version string, bin []byte
 		Schema: 1, App: "echoapp", Version: version, Kind: "binary",
 		Artifacts: map[string]release.Artifact{"echoapp": {}},
 	}
-	if err := release.Ship(context.Background(), store, m, map[string][]byte{"echoapp": bin}); err != nil {
+	if err := release.Ship(context.Background(), store, release.OpsAccount, m, map[string][]byte{"echoapp": bin}); err != nil {
 		t.Fatalf("Ship echoapp %s: %v", version, err)
 	}
 }
@@ -212,18 +215,18 @@ func TestEndToEndSmoke(t *testing.T) {
 
 	// Ship + promote the binary app and the static site to canary/x.
 	e2eShipBinary(t, store, "v1", binBytes)
-	if err := release.Promote(ctx, store, priv, "echoapp", "canary/x", "v1"); err != nil {
+	if err := release.Promote(ctx, store, priv, release.OpsAccount, "echoapp", "canary/x", "v1"); err != nil {
 		t.Fatalf("Promote echoapp v1: %v", err)
 	}
 	e2eShipSite(t, store, "v1", map[string]string{"index.html": "site v1", "docs/page.html": "docs v1"})
 	e2eShipSite(t, store, "v2", map[string]string{"index.html": "site v2"})
-	if err := release.Promote(ctx, store, priv, "site", "canary/x", "v1"); err != nil {
+	if err := release.Promote(ctx, store, priv, release.OpsAccount, "site", "canary/x", "v1"); err != nil {
 		t.Fatalf("Promote site v1: %v", err)
 	}
 
 	// The shipped binary release passes vet (boot check self-skips where the
 	// sandbox forbids unix listeners).
-	if probs := vet.Check(ctx, store, pub, "echoapp", "v1", true); len(probs) != 0 {
+	if probs := vet.Check(ctx, store, pub, release.OpsAccount, "echoapp", "v1", true); len(probs) != 0 {
 		t.Fatalf("vet.Check echoapp v1 = %v, want clean", probs)
 	}
 
@@ -308,16 +311,16 @@ func TestEndToEndSmoke(t *testing.T) {
 	}
 
 	// (3) Promote advances the served site; rollback swaps it back.
-	if err := release.Promote(ctx, store, priv, "site", "canary/x", "v2"); err != nil {
+	if err := release.Promote(ctx, store, priv, release.OpsAccount, "site", "canary/x", "v2"); err != nil {
 		t.Fatalf("Promote site v2: %v", err)
 	}
 	if code, body := e2eGet(t, srv.URL, "site.local", "/"); code != 200 || body != "site v2" {
 		t.Fatalf("after promote, GET site.local / = %d %q, want 200 %q", code, body, "site v2")
 	}
-	if err := release.Rollback(ctx, store, priv, "site", "canary/x"); err != nil {
+	if err := release.Rollback(ctx, store, priv, release.OpsAccount, "site", "canary/x"); err != nil {
 		t.Fatalf("Rollback site: %v", err)
 	}
-	cp, err := release.Channel(ctx, store, pub, "site", "canary/x")
+	cp, err := release.Channel(ctx, store, pub, release.OpsAccount, "site", "canary/x")
 	if err != nil {
 		t.Fatalf("Channel site after rollback: %v", err)
 	}
@@ -383,16 +386,12 @@ func TestEndToEndSmoke(t *testing.T) {
 		t.Errorf("fleet.json instances.total = %v, want %d (one box over %d routes)", got, wantTotal, wantTotal)
 	}
 
-	// (5) Domains: an account manifest in the bucket + one reconcile pass
-	// mints the app's platform domain, and the edge serves it by Host header
-	// over the same echo backend — every app is born addressable. The
-	// manifest names the owner's address as the account (the console's claim
-	// shape); its id lands after the built-in ops (id 1), so the sqid is the
-	// frozen Sqid(2) = "bac".
-	if _, err := store.Put(ctx, "apps/echoapp/account.json",
-		[]byte(`{"account":"paul@keymail.dev","owner":"paul@keymail.dev"}`), ""); err != nil {
-		t.Fatalf("write account manifest: %v", err)
-	}
+	// (5) Domains: one reconcile pass mints the app's platform domain under
+	// the account its BUCKET KEYS say it belongs to, and the edge serves it by
+	// Host header over the same echo backend — every app is born addressable.
+	// echoapp was shipped under ops above, so ops is where it mints; the
+	// two-account case is TestMultiAccountEndToEnd.
+	acctSqid := release.OpsAccount
 	if err := domains.Reconcile(ctx, store, reg, domains.Config{
 		AppsDomain: "oncarlos.test",
 		EdgeIPs:    []string{"203.0.113.7"},
@@ -401,7 +400,7 @@ func TestEndToEndSmoke(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("domains.Reconcile: %v", err)
 	}
-	const platformHost = "echoapp.bac.oncarlos.test"
+	platformHost := "echoapp." + acctSqid + ".oncarlos.test"
 	prt, err := reg.Get(platformHost)
 	if err != nil {
 		t.Fatalf("get platform route: %v", err)
@@ -409,8 +408,8 @@ func TestEndToEndSmoke(t *testing.T) {
 	if prt == nil {
 		t.Fatalf("reconcile minted no platform route %s", platformHost)
 	}
-	if !prt.Platform || prt.Addr != backendAddr || prt.Account != "paul@keymail.dev" {
-		t.Fatalf("platform route = %+v, want platform-flagged, echo upstream, manifest account", prt)
+	if !prt.Platform || prt.Addr != backendAddr || prt.Account != acctSqid {
+		t.Fatalf("platform route = %+v, want platform-flagged, echo upstream, account %s", prt, acctSqid)
 	}
 	if prt.DNSStatus != "pointing" {
 		t.Fatalf("platform route dns_status = %q, want pointing (fake resolver says edge)", prt.DNSStatus)
@@ -428,20 +427,20 @@ func TestEndToEndSmoke(t *testing.T) {
 	// then roll back; the pointer must return to v1 with v2 as the rollback
 	// target. (Applying the pointer on a box is host/agent territory.)
 	e2eShipBinary(t, store, "v2", binBytes)
-	if err := release.Promote(ctx, store, priv, "echoapp", "canary/x", "v2"); err != nil {
+	if err := release.Promote(ctx, store, priv, release.OpsAccount, "echoapp", "canary/x", "v2"); err != nil {
 		t.Fatalf("Promote echoapp v2: %v", err)
 	}
-	cp, err = release.Channel(ctx, store, pub, "echoapp", "canary/x")
+	cp, err = release.Channel(ctx, store, pub, release.OpsAccount, "echoapp", "canary/x")
 	if err != nil {
 		t.Fatalf("Channel echoapp: %v", err)
 	}
 	if cp.Version != "v2" || len(cp.History) == 0 || cp.History[0] != "v1" {
 		t.Fatalf("promoted pointer = %s (history %v), want v2 over v1", cp.Version, cp.History)
 	}
-	if err := release.Rollback(ctx, store, priv, "echoapp", "canary/x"); err != nil {
+	if err := release.Rollback(ctx, store, priv, release.OpsAccount, "echoapp", "canary/x"); err != nil {
 		t.Fatalf("Rollback echoapp: %v", err)
 	}
-	cp, err = release.Channel(ctx, store, pub, "echoapp", "canary/x")
+	cp, err = release.Channel(ctx, store, pub, release.OpsAccount, "echoapp", "canary/x")
 	if err != nil {
 		t.Fatalf("Channel echoapp after rollback: %v", err)
 	}
@@ -491,6 +490,568 @@ func TestStatusCLI(t *testing.T) {
 
 	if err := exec.Command(carlosBin, "status").Run(); err == nil {
 		t.Error("carlos status with no -dry-run flag: want a non-zero exit, got 0")
+	}
+}
+
+// e2eSiteTar packs a one-file site into the tarball a static release ships.
+func e2eSiteTar(t *testing.T, body string) []byte {
+	t.Helper()
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "index.html"), []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	tarball, err := edge.PackDir(dir)
+	if err != nil {
+		t.Fatalf("PackDir: %v", err)
+	}
+	return tarball
+}
+
+// TestMultiAccountEndToEnd is the whole point of the feature, end to end: two
+// accounts, an app of the SAME NAME in each, different builds, and the edge
+// serving each account's own bytes on its own host. Plus the migration seam:
+// a third app whose objects are still at the legacy, account-less keys serves
+// through the read-fallback, unchanged.
+func TestMultiAccountEndToEnd(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	store := release.NewDirStore(filepath.Join(tmp, "store"))
+	seed, pubB64, err := release.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	priv, err := release.ParseSigningKey(seed, "e2e")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub, err := release.ParsePublicKey(pubB64, "e2e")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Two accounts, minted the way the console does it: a random id, its
+	// frozen sqid, and a bucket manifest the agent materializes from.
+	reg, err := registry.Open(filepath.Join(tmp, "registry.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reg.Close()
+	accounts := map[string]string{} // name -> sqid
+	for name, id := range map[string]int64{"Kass": 793481920157, "Woodstar": 481920157793} {
+		sqid := domains.Sqid(id)
+		accounts[name] = sqid
+		body := fmt.Sprintf(`{"id":%d,"sqid":%q,"name":%q,"created_at":"2026-08-02T09:00:00Z"}`, id, sqid, name)
+		if _, err := store.Put(ctx, "accounts/"+sqid+"/account.json", []byte(body), ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if accounts["Kass"] == accounts["Woodstar"] {
+		t.Fatal("fixture accounts collided")
+	}
+
+	// The same app name in both, shipped with different content.
+	for name, content := range map[string]string{"Kass": "kass blog", "Woodstar": "woodstar blog"} {
+		acct := accounts[name]
+		m := release.Manifest{Schema: 1, App: "blog", Version: "v1", Kind: "static",
+			Artifacts: map[string]release.Artifact{"site.tar.gz": {}}}
+		if err := release.Ship(ctx, store, acct, m, map[string][]byte{"site.tar.gz": e2eSiteTar(t, content)}); err != nil {
+			t.Fatalf("Ship blog for %s: %v", name, err)
+		}
+		if err := release.Promote(ctx, store, priv, acct, "blog", "stable", "v1"); err != nil {
+			t.Fatalf("Promote blog for %s: %v", name, err)
+		}
+	}
+	// And a legacy app: objects at the account-less keys, exactly as an
+	// unmigrated deployment's bucket has them.
+	legacyTar := e2eSiteTar(t, "legacy site")
+	legacyManifest := release.Manifest{Schema: 1, App: "oldsite", Version: "v1", Kind: "static",
+		Artifacts: map[string]release.Artifact{"site.tar.gz": {
+			File: "site.tar.gz", SHA256: fmt.Sprintf("%x", sha256.Sum256(legacyTar)), Size: int64(len(legacyTar))}}}
+	raw, err := json.MarshalIndent(legacyManifest, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Put(ctx, release.LegacyArtifactKey("oldsite", "v1", "site.tar.gz"), legacyTar, ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Put(ctx, release.LegacyManifestKey("oldsite", "v1"), raw, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := release.Promote(ctx, store, priv, release.OpsAccount, "oldsite", "stable", "v1"); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, rt := range []registry.Route{
+		{Host: "blog.kass.test", Kind: "static", App: "blog", Account: accounts["Kass"], Channel: "stable", Status: "ready"},
+		{Host: "blog.woodstar.test", Kind: "static", App: "blog", Account: accounts["Woodstar"], Channel: "stable", Status: "ready"},
+		{Host: "old.test", Kind: "static", App: "oldsite", Channel: "stable", Status: "ready"},
+	} {
+		if err := reg.Upsert(rt); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	e, err := edge.New(reg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.EnableStatic(store, pub, filepath.Join(tmp, "static-cache"))
+	e.SetStaticRecheck(0)
+	if err := e.Reload(); err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(e)
+	defer srv.Close()
+
+	for host, want := range map[string]string{
+		"blog.kass.test":     "kass blog",
+		"blog.woodstar.test": "woodstar blog",
+		"old.test":           "legacy site", // served through the read-fallback
+	} {
+		if code, body := e2eGet(t, srv.URL, host, "/"); code != 200 || body != want {
+			t.Errorf("GET %s / = %d %q, want 200 %q", host, code, body, want)
+		}
+	}
+
+	// One reconcile pass: accounts materialize with the bucket's ids, and each
+	// app mints its platform domain under the account its KEY PATHS say it
+	// belongs to — the legacy one under ops.
+	if err := domains.Reconcile(ctx, store, reg, domains.Config{AppsDomain: "oncarlos.test"}); err != nil {
+		t.Fatal(err)
+	}
+	for name, sqid := range accounts {
+		id, got, _ := reg.AccountBySqid(sqid)
+		if id == 0 || got != name {
+			t.Errorf("account %s materialized as id=%d name=%q", sqid, id, got)
+		}
+	}
+	if err := e.Reload(); err != nil {
+		t.Fatal(err)
+	}
+	for host, want := range map[string]string{
+		"blog." + accounts["Kass"] + ".oncarlos.test":     "kass blog",
+		"blog." + accounts["Woodstar"] + ".oncarlos.test": "woodstar blog",
+		"oldsite.bab.oncarlos.test":                       "legacy site",
+	} {
+		if code, body := e2eGet(t, srv.URL, host, "/"); code != 200 || body != want {
+			t.Errorf("GET %s / = %d %q, want 200 %q — the platform domain must serve its own account's build",
+				host, code, body, want)
+		}
+	}
+}
+
+// TestAccountsCLI drives the `carlos accounts` verbs as an operator would:
+// create mints identity, list shows it, and migrate moves an app's objects to
+// the account-qualified prefix WITHOUT ever deleting the legacy ones —
+// deletion is a separate operator step behind the verification gate.
+func TestAccountsCLI(t *testing.T) {
+	goBin, err := exec.LookPath("go")
+	if err != nil {
+		t.Skip("go toolchain not found")
+	}
+	tmp := t.TempDir()
+	carlosBin := filepath.Join(tmp, "carlos")
+	build := exec.Command(goBin, "build", "-o", carlosBin, ".")
+	build.Env = os.Environ()
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("build carlos: %v\n%s", err, out)
+	}
+	storeDir := filepath.Join(tmp, "store")
+	regPath := filepath.Join(tmp, "registry.db")
+	env := append(os.Environ(), "CARLOS_DEPLOYMENT_DIR="+storeDir)
+	run := func(args ...string) string {
+		t.Helper()
+		cmd := exec.Command(carlosBin, args...)
+		cmd.Env = env
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("carlos %s: %v\n%s", strings.Join(args, " "), err, out)
+		}
+		return string(out)
+	}
+
+	// An app in the legacy, account-less shape — what every existing
+	// deployment's bucket looks like before the migration.
+	store := release.NewDirStore(storeDir)
+	ctx := context.Background()
+	for _, key := range []string{
+		"apps/demo/releases/v1/manifest.json",
+		"apps/demo/releases/v1/demo",
+		"apps/demo/channels/stable.json",
+	} {
+		if _, err := store.Put(ctx, key, []byte("body of "+key), ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reg, err := registry.Open(regPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.Upsert(registry.Route{Host: "demo.example.com", Kind: "instance",
+		App: "demo", Status: "ready", Addr: "127.0.0.1:9000"}); err != nil {
+		t.Fatal(err)
+	}
+	reg.Close()
+
+	// create: a minted id, its frozen sqid printed for the operator to use.
+	out := run("accounts", "create", "-registry", regPath, "-name", "Kass")
+	m := regexp.MustCompile(`(?m)^\s*sqid:\s*(\S+)`).FindStringSubmatch(out)
+	if m == nil {
+		t.Fatalf("accounts create printed no sqid:\n%s", out)
+	}
+	sqid := m[1]
+	if !regexp.MustCompile(`^[a-z]{3,16}$`).MatchString(sqid) {
+		t.Fatalf("created sqid = %q, want the frozen encoder's alphabet", sqid)
+	}
+	// The manifest is in the bucket — that is where identity lives.
+	if _, _, err := store.Get(ctx, "accounts/"+sqid+"/account.json"); err != nil {
+		t.Fatalf("create wrote no account manifest: %v", err)
+	}
+
+	if out := run("accounts", "list", "-registry", regPath); !strings.Contains(out, sqid) ||
+		!strings.Contains(out, "Kass") || !strings.Contains(out, "ops") {
+		t.Fatalf("accounts list = %q, want ops and the new account", out)
+	}
+
+	// migrate -dry-run: says what it would do, touches nothing.
+	before, err := store.List(ctx, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	out = run("accounts", "migrate", "-registry", regPath, "-app", "demo", "-to", sqid, "-dry-run")
+	if !strings.Contains(out, "apps/demo/channels/stable.json") ||
+		!strings.Contains(out, "apps/"+sqid+"/demo/channels/stable.json") {
+		t.Fatalf("dry run did not report the plan:\n%s", out)
+	}
+	// The move is not finished until the console's own app→account row moves,
+	// and this binary deliberately will not reach into the console's DB to do
+	// it — so it must tell the operator the exact command that does.
+	wantFollowUp := "console migrate-app -app demo -to " + sqid
+	if !strings.Contains(out, wantFollowUp) {
+		t.Fatalf("dry run does not name the console follow-up %q:\n%s", wantFollowUp, out)
+	}
+	after, err := store.List(ctx, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(before, after) {
+		t.Fatalf("dry run changed the store:\n%v\n%v", before, after)
+	}
+
+	// migrate for real: the qualified objects exist AND the legacy ones are
+	// still there — nothing in this plan deletes a legacy object.
+	if out := run("accounts", "migrate", "-registry", regPath, "-app", "demo", "-to", sqid); !strings.Contains(out, wantFollowUp) {
+		t.Fatalf("migrate does not name the console follow-up %q:\n%s", wantFollowUp, out)
+	}
+	for _, key := range []string{
+		"apps/" + sqid + "/demo/releases/v1/manifest.json",
+		"apps/" + sqid + "/demo/releases/v1/demo",
+		"apps/" + sqid + "/demo/channels/stable.json",
+	} {
+		body, _, err := store.Get(ctx, key)
+		if err != nil {
+			t.Errorf("migrated object missing: %s: %v", key, err)
+			continue
+		}
+		legacy := "apps/demo/" + strings.TrimPrefix(key, "apps/"+sqid+"/demo/")
+		want, _, err := store.Get(ctx, legacy)
+		if err != nil {
+			t.Errorf("migrate deleted the legacy object %s: %v", legacy, err)
+			continue
+		}
+		if string(body) != string(want) {
+			t.Errorf("%s = %q, want the legacy bytes %q", key, body, want)
+		}
+	}
+	// The route's account moved with it, so adopt builds the new keys.
+	reg2, err := registry.Open(regPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reg2.Close()
+	rt, err := reg2.Get("demo.example.com")
+	if err != nil || rt == nil || rt.Account != sqid {
+		t.Fatalf("route account = %+v %v, want %s", rt, err, sqid)
+	}
+
+	// Re-running is idempotent: identical bytes at an immutable path are a
+	// no-op, not a refusal.
+	run("accounts", "migrate", "-registry", regPath, "-app", "demo", "-to", sqid)
+}
+
+// TestAccountsMigrateTakesTheLiveObjects is the production-rollback trap.
+//
+// The moment this binary is adopted, every ship/promote writes to
+// apps/bab/<app>/… and every read resolves qualified-first — so the LEGACY
+// pointer goes stale the first time anyone deploys. A migrate that blindly
+// copied from the legacy prefix would move a stale pointer into the new
+// account, miss every post-adopt release, and the next agent tick would
+// silently downgrade the app to a pre-adopt build before any human looked at
+// it.
+//
+// So: with objects at BOTH prefixes, the verb must resolve them the way the
+// RUNTIME does (qualified wins per key), say that it saw both, and verify
+// afterwards that what the destination now serves is what the source served.
+func TestAccountsMigrateTakesTheLiveObjects(t *testing.T) {
+	goBin, err := exec.LookPath("go")
+	if err != nil {
+		t.Skip("go toolchain not found")
+	}
+	tmp := t.TempDir()
+	carlosBin := filepath.Join(tmp, "carlos")
+	build := exec.Command(goBin, "build", "-o", carlosBin, ".")
+	build.Env = os.Environ()
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("build carlos: %v\n%s", err, out)
+	}
+	storeDir := filepath.Join(tmp, "store")
+	regPath := filepath.Join(tmp, "registry.db")
+	store := release.NewDirStore(storeDir)
+	ctx := context.Background()
+
+	seed, pubB64, err := release.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	priv, err := release.ParseSigningKey(seed, "e2e")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub, err := release.ParsePublicKey(pubB64, "e2e")
+	if err != nil {
+		t.Fatal(err)
+	}
+	env := append(os.Environ(),
+		"CARLOS_DEPLOYMENT_DIR="+storeDir,
+		"CARLOS_RELEASE_PUBKEY="+pubB64)
+	run := func(args ...string) (string, error) {
+		t.Helper()
+		cmd := exec.Command(carlosBin, args...)
+		cmd.Env = env
+		out, err := cmd.CombinedOutput()
+		return string(out), err
+	}
+
+	// The pre-adopt world: v1 shipped and promoted, its objects living at the
+	// legacy account-less keys. (Built by promoting under ops and copying the
+	// bytes down — a pointer's signature covers app/channel/version, not the
+	// key path, so those ARE valid legacy objects, signed by the same key a
+	// real deployment used.)
+	m1 := release.Manifest{Schema: 1, App: "demo", Version: "v1", Kind: "binary",
+		Artifacts: map[string]release.Artifact{"linux-amd64": {File: "demo"}}}
+	if err := release.Ship(ctx, store, release.OpsAccount, m1, map[string][]byte{"linux-amd64": []byte("v1 bytes")}); err != nil {
+		t.Fatal(err)
+	}
+	if err := release.Promote(ctx, store, priv, release.OpsAccount, "demo", "stable", "v1"); err != nil {
+		t.Fatal(err)
+	}
+	qualified, err := store.List(ctx, release.AppPrefix(release.OpsAccount, "demo"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, k := range qualified {
+		body, _, err := store.Get(ctx, k)
+		if err != nil {
+			t.Fatal(err)
+		}
+		legacy := release.LegacyAppPrefix("demo") + strings.TrimPrefix(k, release.AppPrefix(release.OpsAccount, "demo"))
+		if _, err := store.Put(ctx, legacy, body, ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Then the deployment adopts this binary and someone ships again: v2 lands
+	// ONLY at the qualified keys, and stable now points at it there. The
+	// legacy pointer still says v1 — stale, and invisible to every reader.
+	m2 := release.Manifest{Schema: 1, App: "demo", Version: "v2", Kind: "binary",
+		Artifacts: map[string]release.Artifact{"linux-amd64": {File: "demo"}}}
+	if err := release.Ship(ctx, store, release.OpsAccount, m2, map[string][]byte{"linux-amd64": []byte("v2 bytes")}); err != nil {
+		t.Fatal(err)
+	}
+	if err := release.Promote(ctx, store, priv, release.OpsAccount, "demo", "stable", "v2"); err != nil {
+		t.Fatal(err)
+	}
+	// Sanity: this is genuinely the trap — the two prefixes disagree.
+	if p, err := release.Channel(ctx, store, pub, release.OpsAccount, "demo", "stable"); err != nil || p.Version != "v2" {
+		t.Fatalf("fixture: runtime resolves %+v %v, want v2", p, err)
+	}
+	legacyRaw, _, err := store.Get(ctx, release.LegacyChannelKey("demo", "stable"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(legacyRaw) == "" {
+		t.Fatal("fixture: no legacy pointer")
+	}
+
+	reg, err := registry.Open(regPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.Upsert(registry.Route{Host: "demo.example.com", Kind: "instance",
+		App: "demo", Status: "ready", Addr: "127.0.0.1:9000"}); err != nil {
+		t.Fatal(err)
+	}
+	reg.Close()
+
+	out, err := run("accounts", "create", "-registry", regPath, "-name", "Kass")
+	if err != nil {
+		t.Fatalf("accounts create: %v\n%s", err, out)
+	}
+	sqid := regexp.MustCompile(`(?m)^\s*sqid:\s*(\S+)`).FindStringSubmatch(out)[1]
+
+	// The verb must SAY it saw both prefixes — an operator staring at a
+	// half-migrated bucket needs to know that is what they are looking at.
+	out, err = run("accounts", "migrate", "-registry", regPath, "-app", "demo", "-to", sqid, "-dry-run")
+	if err != nil {
+		t.Fatalf("dry run: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, release.AppPrefix(release.OpsAccount, "demo")) ||
+		!strings.Contains(out, release.LegacyAppPrefix("demo")) {
+		t.Errorf("dry run does not mention both source prefixes:\n%s", out)
+	}
+
+	out, err = run("accounts", "migrate", "-registry", regPath, "-app", "demo", "-to", sqid)
+	if err != nil {
+		t.Fatalf("migrate: %v\n%s", err, out)
+	}
+	// THE assertion: the destination serves what the runtime served, not the
+	// stale legacy pointer.
+	got, err := release.Channel(ctx, store, pub, sqid, "demo", "stable")
+	if err != nil {
+		t.Fatalf("resolve the migrated channel: %v", err)
+	}
+	if got.Version != "v2" {
+		t.Fatalf("migrated pointer = %s, want v2 — the verb copied the STALE legacy pointer, "+
+			"which would downgrade the app on the next agent tick", got.Version)
+	}
+	// Both versions' release objects came across, so a rollback target still
+	// resolves after the move.
+	for _, ver := range []string{"v1", "v2"} {
+		if _, err := release.GetManifest(ctx, store, sqid, "demo", ver); err != nil {
+			t.Errorf("manifest %s missing after the move: %v", ver, err)
+		}
+	}
+	// And nothing was deleted.
+	if _, _, err := store.Get(ctx, release.LegacyChannelKey("demo", "stable")); err != nil {
+		t.Errorf("migrate deleted a legacy object: %v", err)
+	}
+}
+
+// A destination channel pointer that disagrees with the source must CONVERGE,
+// not strand the operator. Channel pointers are the one mutable thing in the
+// bucket — they move on every promote — so a stale or half-written one at the
+// destination is this migration's own leftover, not foreign data, and the
+// verb's job is to make the destination serve what the source serves.
+//
+// The alternative shape (refuse, and tell the operator to re-run) was a dead
+// end: the re-run would hit the create-only copy and die at "already exists
+// with different content", so the instruction forbade the only exit.
+func TestAccountsMigrateConvergesADivergedPointer(t *testing.T) {
+	goBin, err := exec.LookPath("go")
+	if err != nil {
+		t.Skip("go toolchain not found")
+	}
+	tmp := t.TempDir()
+	carlosBin := filepath.Join(tmp, "carlos")
+	build := exec.Command(goBin, "build", "-o", carlosBin, ".")
+	build.Env = os.Environ()
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("build carlos: %v\n%s", err, out)
+	}
+	storeDir := filepath.Join(tmp, "store")
+	regPath := filepath.Join(tmp, "registry.db")
+	store := release.NewDirStore(storeDir)
+	ctx := context.Background()
+
+	seed, pubB64, err := release.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	priv, err := release.ParseSigningKey(seed, "e2e")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub, err := release.ParsePublicKey(pubB64, "e2e")
+	if err != nil {
+		t.Fatal(err)
+	}
+	env := append(os.Environ(),
+		"CARLOS_DEPLOYMENT_DIR="+storeDir,
+		"CARLOS_RELEASE_PUBKEY="+pubB64)
+	run := func(args ...string) (string, error) {
+		t.Helper()
+		cmd := exec.Command(carlosBin, args...)
+		cmd.Env = env
+		out, err := cmd.CombinedOutput()
+		return string(out), err
+	}
+
+	for _, ver := range []string{"v1", "v2"} {
+		m := release.Manifest{Schema: 1, App: "demo", Version: ver, Kind: "binary",
+			Artifacts: map[string]release.Artifact{"linux-amd64": {File: "demo"}}}
+		if err := release.Ship(ctx, store, release.OpsAccount, m, map[string][]byte{"linux-amd64": []byte(ver + " bytes")}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := release.Promote(ctx, store, priv, release.OpsAccount, "demo", "stable", "v2"); err != nil {
+		t.Fatal(err)
+	}
+	reg, err := registry.Open(regPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg.Close()
+
+	out, err := run("accounts", "create", "-registry", regPath, "-name", "Kass")
+	if err != nil {
+		t.Fatalf("accounts create: %v\n%s", err, out)
+	}
+	sqid := regexp.MustCompile(`(?m)^\s*sqid:\s*(\S+)`).FindStringSubmatch(out)[1]
+
+	// A half-finished earlier attempt: the destination already holds this
+	// app's releases AND a pointer at the OLD version. (Copied the way the
+	// verb copies — same bytes, so only the POINTER diverges.)
+	srcKeys, err := store.List(ctx, release.AppPrefix(release.OpsAccount, "demo"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, k := range srcKeys {
+		if strings.Contains(k, "/channels/") {
+			continue
+		}
+		body, _, err := store.Get(ctx, k)
+		if err != nil {
+			t.Fatal(err)
+		}
+		dstKey := release.AppPrefix(sqid, "demo") + strings.TrimPrefix(k, release.AppPrefix(release.OpsAccount, "demo"))
+		if _, err := store.Put(ctx, dstKey, body, ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := release.Promote(ctx, store, priv, sqid, "demo", "stable", "v1"); err != nil {
+		t.Fatal(err)
+	}
+	if p, _ := release.Channel(ctx, store, pub, sqid, "demo", "stable"); p == nil || p.Version != "v1" {
+		t.Fatalf("fixture: destination pointer is %+v, want v1", p)
+	}
+
+	out, err = run("accounts", "migrate", "-registry", regPath, "-app", "demo", "-to", sqid)
+	if err != nil {
+		t.Fatalf("migrate over a diverged destination pointer must converge, not strand:\n%s", out)
+	}
+	got, err := release.Channel(ctx, store, pub, sqid, "demo", "stable")
+	if err != nil {
+		t.Fatalf("resolve the migrated channel: %v", err)
+	}
+	if got.Version != "v2" {
+		t.Fatalf("destination serves %s, want v2 — the migration did not converge the pointer", got.Version)
+	}
+	if !strings.Contains(out, "stable") {
+		t.Errorf("the verb overwrote a pointer without saying so:\n%s", out)
+	}
+	// And it is re-runnable: that was the whole point.
+	if out, err := run("accounts", "migrate", "-registry", regPath, "-app", "demo", "-to", sqid); err != nil {
+		t.Fatalf("a second run must be a no-op:\n%s", out)
 	}
 }
 

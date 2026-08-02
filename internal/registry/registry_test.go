@@ -1,6 +1,7 @@
 package registry
 
 import (
+	"os"
 	"path/filepath"
 	"testing"
 )
@@ -208,24 +209,189 @@ func openTestRegistry(t *testing.T) *Registry {
 	return reg
 }
 
-// The ops account is the migration's own row — id 1, always, on every
-// deployment — so platform-domain sqids for CLI-added apps are stable without
-// any console ever existing. EnsureAccount must be an idempotent
-// upsert-by-name that never collides with it.
-func TestOpsAccountExistsAndEnsureIsIdempotent(t *testing.T) {
+// The durability property this whole multi-account spec exists for: the id
+// is minted OUTSIDE the registry (by the console, into the bucket), so a
+// registry rebuilt from scratch re-materializes the SAME id — and therefore
+// the same sqid, and therefore the same platform domains. The old
+// AUTOINCREMENT+EnsureAccount shape failed exactly here: ids were assigned in
+// bucket-listing order, so a rebuild silently re-homed every platform domain.
+func TestAccountsMaterializeIdenticallyAfterRebuild(t *testing.T) {
+	dir := t.TempDir()
+	r1, err := Open(filepath.Join(dir, "registry.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r1.PutAccount(793481920157, "kqmv", "Kass"); err != nil {
+		t.Fatal(err)
+	}
+	r1.Close()
+	// Rebuild from scratch — the id comes from the bucket, so it must survive.
+	os.Remove(filepath.Join(dir, "registry.db"))
+	r2, err := Open(filepath.Join(dir, "registry.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r2.Close()
+	if err := r2.PutAccount(793481920157, "kqmv", "Kass"); err != nil {
+		t.Fatal(err)
+	}
+	id, name, err := r2.AccountBySqid("kqmv")
+	if err != nil || id != 793481920157 || name != "Kass" {
+		t.Fatalf("rebuild lost identity: id=%d name=%q err=%v", id, name, err)
+	}
+}
+
+// The ops account is the migration's own row — id 1, sqid "bab", always, on
+// every deployment — so platform-domain sqids for CLI-added apps are stable
+// without any console ever existing.
+func TestOpsAccountIsAlwaysOne(t *testing.T) {
 	reg := openTestRegistry(t)
-	id, err := reg.AccountID("ops")
-	if err != nil || id != 1 {
-		t.Fatalf("ops account: id=%d err=%v, want 1", id, err)
+	id, name, err := reg.AccountBySqid("bab")
+	if err != nil || id != 1 || name != "ops" {
+		t.Fatalf("ops: id=%d name=%q err=%v, want 1/ops", id, name, err)
 	}
 	// Absent is 0, nil — not an error: "no such account" is an answer.
-	if id, err := reg.AccountID("nobody"); err != nil || id != 0 {
-		t.Fatalf("AccountID(absent) = %d, %v; want 0, nil", id, err)
+	if id, _, err := reg.AccountBySqid("nosuch"); err != nil || id != 0 {
+		t.Fatalf("AccountBySqid(absent) = %d, %v; want 0, nil", id, err)
 	}
-	a, _ := reg.EnsureAccount("paul")
-	b, _ := reg.EnsureAccount("paul")
-	if a != b || a == 1 {
-		t.Errorf("EnsureAccount not idempotent or collided with ops: %d %d", a, b)
+}
+
+// PutAccount is an upsert BY ID: re-materializing the same manifest is a
+// no-op, and a rename in the bucket lands without minting a second row.
+func TestPutAccountIdempotentAndRenames(t *testing.T) {
+	reg := openTestRegistry(t)
+	if err := reg.PutAccount(42, "cdef", "Old"); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.PutAccount(42, "cdef", "New"); err != nil {
+		t.Fatal(err)
+	}
+	_, name, _ := reg.AccountBySqid("cdef")
+	if name != "New" {
+		t.Errorf("rename not applied: %q", name)
+	}
+	accts, _ := reg.Accounts()
+	if len(accts) != 2 { // ops + this one, no duplicate row
+		t.Errorf("want ops + one, got %d: %+v", len(accts), accts)
+	}
+}
+
+// Account names are deliberately NOT unique (spec §1): identity is the sqid,
+// so there is nothing to squat. A leftover UNIQUE(name) from the pre-sqid
+// accounts table would turn two teams both calling their account "Blog" into
+// a materialization failure.
+func TestAccountNamesNeedNotBeUnique(t *testing.T) {
+	reg := openTestRegistry(t)
+	if err := reg.PutAccount(42, "cdef", "Blog"); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.PutAccount(43, "cdeg", "Blog"); err != nil {
+		t.Fatalf("two accounts named Blog must both materialize: %v", err)
+	}
+	if id, _, _ := reg.AccountBySqid("cdeg"); id != 43 {
+		t.Errorf("second Blog lost: id=%d", id)
+	}
+}
+
+// The accounts table is DROPPED and rebuilt on upgrade — the one deliberate
+// exception to additive-only migrations, because its legacy rows carry the
+// assigned ids this whole change exists to stop trusting, and its
+// UNIQUE(name) would refuse two accounts both called "Blog". A drop is where
+// data quietly dies, so this pins exactly what survives and what does not:
+// the ROUTES (the registry's actual data) are untouched, ops comes back as
+// id 1 / sqid bab, and re-opening is clean and idempotent.
+func TestAccountsRebuildKeepsRoutesAndRestoresOps(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "registry.db")
+
+	// A registry in the pre-multi-account shape: the legacy accounts table
+	// (AUTOINCREMENT id, UNIQUE name) with rows, plus real route data.
+	first, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := first.sql.Exec(`DROP TABLE accounts`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := first.sql.Exec(`CREATE TABLE accounts (
+  id   INTEGER PRIMARY KEY AUTOINCREMENT,
+  name TEXT UNIQUE NOT NULL
+);`); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"ops", "paul@keymail.dev"} {
+		if _, err := first.sql.Exec(`INSERT INTO accounts (name) VALUES (?)`, name); err != nil {
+			t.Fatal(err)
+		}
+	}
+	routes := []Route{
+		{Host: "kass.training", Kind: "instance", App: "kass", Channel: "stable",
+			Version: "v1", Addr: "127.0.0.1:9000", DBPath: "/data/kass.db", Hibernate: true},
+		{Host: "site.example.com", Kind: "static", App: "site", Channel: "canary/x", Status: "ready"},
+	}
+	for _, rt := range routes {
+		if err := first.Upsert(rt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	first.Close()
+
+	// Two opens: the rebuild must be idempotent, so restarting twice neither
+	// rebuilds twice nor loses anything the second time.
+	for pass := 1; pass <= 2; pass++ {
+		r, err := Open(path)
+		if err != nil {
+			t.Fatalf("pass %d: open over the legacy shape: %v", pass, err)
+		}
+		id, name, err := r.AccountBySqid("bab")
+		if err != nil || id != 1 || name != "ops" {
+			t.Errorf("pass %d: ops = %d/%q (%v), want 1/ops", pass, id, name, err)
+		}
+		accts, err := r.Accounts()
+		if err != nil {
+			t.Fatal(err)
+		}
+		// The legacy assigned-id rows are deliberately NOT carried across:
+		// they are the bug. Everything but ops re-materializes from the
+		// bucket's own manifests on the next reconcile pass.
+		for _, a := range accts {
+			if a.Name == "paul@keymail.dev" {
+				t.Errorf("pass %d: a legacy assigned-id row survived: %+v", pass, a)
+			}
+		}
+		// The routes — the registry's actual data — are untouched.
+		got, err := r.List()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(got) != len(routes) {
+			t.Fatalf("pass %d: %d routes survived, want %d", pass, len(got), len(routes))
+		}
+		byHost := map[string]Route{}
+		for _, rt := range got {
+			byHost[rt.Host] = rt
+		}
+		for _, want := range routes {
+			g, ok := byHost[want.Host]
+			if !ok {
+				t.Errorf("pass %d: route %s vanished", pass, want.Host)
+				continue
+			}
+			if g.App != want.App || g.Channel != want.Channel || g.Version != want.Version ||
+				g.Addr != want.Addr || g.DBPath != want.DBPath || g.Hibernate != want.Hibernate ||
+				g.Kind != want.Kind {
+				t.Errorf("pass %d: route %s lost fields: %+v, want %+v", pass, want.Host, g, want)
+			}
+		}
+		// A materialized account survives the SECOND open: only the legacy
+		// shape is ever dropped, and it is gone after pass 1.
+		if pass == 1 {
+			if err := r.PutAccount(793481920157, "kqmvexample", "Kass"); err != nil {
+				t.Fatal(err)
+			}
+		} else if id, _, _ := r.AccountBySqid("kqmvexample"); id != 793481920157 {
+			t.Errorf("pass 2 dropped an account materialized after the rebuild (id %d)", id)
+		}
+		r.Close()
 	}
 }
 

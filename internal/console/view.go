@@ -27,7 +27,20 @@ type AppView struct {
 	Domains  []DomainView
 	Channels []ChannelView
 	Canaries []CanaryView
+	// RouteAccount is the account the app's ROUTES say it belongs to, when
+	// that disagrees with the account whose page this is; "" when they agree
+	// or there are no routes. It is the half-migrated state — see
+	// AccountMismatch.
+	RouteAccount string
 }
+
+// AccountMismatch reports the half-migrated state that would otherwise be
+// silent: `carlos accounts migrate` re-stamped this app's routes onto another
+// account, and `console migrate-app` was never run, so the console promotes
+// into one account's bucket keys while every host reads another's. A promote
+// then flashes "Promoted" and deploys nothing, forever, with no error
+// anywhere. The page has to say so.
+func (v AppView) AccountMismatch() bool { return v.RouteAccount != "" }
 
 // DomainView is one row of the app page's Domains table — the product
 // surface for what routes always were. Unknowns stay empty strings here and
@@ -144,7 +157,7 @@ func openRegistry(path string) (*registry.Registry, error) {
 // pub, Domains rows with guidance targeting edgeIPs (nil = unknown). Every
 // app in apps gets an AppView, even an empty one; per-channel failures
 // degrade to ChannelView.Err.
-func Assemble(regPath string, s release.Store, pub ed25519.PublicKey, apps []string, edgeIPs []string) ([]AppView, error) {
+func Assemble(regPath string, s release.Store, pub ed25519.PublicKey, acct string, apps []string, edgeIPs []string) ([]AppView, error) {
 	ctx := context.Background()
 	reg, err := openRegistry(regPath)
 	if err != nil {
@@ -156,10 +169,21 @@ func Assemble(regPath string, s release.Store, pub ed25519.PublicKey, apps []str
 	}
 	byApp := map[string][]RouteView{}
 	domainsByApp := map[string][]DomainView{}
+	// What the ROUTES say each app's account is. A disagreement with the
+	// account being viewed is the half-migrated state (see AccountMismatch);
+	// platform-minted routes are excluded because they are aliases that
+	// reconciliation re-stamps on its own schedule, so a lagging one is noise
+	// rather than a stuck deploy.
+	routeAccount := map[string]string{}
 	for _, rt := range routes {
 		ch := rt.Channel
 		if ch == "" {
 			ch = "stable" // registry contract: empty channel means stable
+		}
+		if rt.App != "" && !rt.Platform {
+			if a := release.RouteAccount(rt); routeAccount[rt.App] == "" {
+				routeAccount[rt.App] = a
+			}
 		}
 		byApp[rt.App] = append(byApp[rt.App], RouteView{
 			Host: rt.Host, Kind: rt.Kind, Status: rt.Status,
@@ -177,13 +201,18 @@ func Assemble(regPath string, s release.Store, pub ed25519.PublicKey, apps []str
 			continue
 		}
 		seen[app] = true
-		channels := assembleChannels(ctx, s, pub, app, now)
+		channels := assembleChannels(ctx, s, pub, acct, app, now)
+		mismatch := ""
+		if ra := routeAccount[app]; ra != "" && ra != acct {
+			mismatch = ra
+		}
 		out = append(out, AppView{
-			App:      app,
-			Routes:   byApp[app], // List orders by host already
-			Domains:  domainsByApp[app],
-			Channels: channels,
-			Canaries: assembleCanaries(channels, byApp[app]),
+			App:          app,
+			Routes:       byApp[app], // List orders by host already
+			Domains:      domainsByApp[app],
+			Channels:     channels,
+			Canaries:     assembleCanaries(channels, byApp[app]),
+			RouteAccount: mismatch,
 		})
 	}
 	return out, nil
@@ -214,10 +243,12 @@ func assembleCanaries(channels []ChannelView, routes []RouteView) []CanaryView {
 	return out
 }
 
-// assembleChannels lists apps/<app>/channels/ and resolves each pointer.
-func assembleChannels(ctx context.Context, s release.Store, pub ed25519.PublicKey, app string, now time.Time) []ChannelView {
-	prefix := "apps/" + app + "/channels/"
-	keys, err := s.List(ctx, prefix)
+// assembleChannels lists the app's channel pointers — account-qualified,
+// falling back to the legacy unqualified prefix for an app that hasn't been
+// migrated yet — and resolves each one.
+func assembleChannels(ctx context.Context, s release.Store, pub ed25519.PublicKey, acct, app string, now time.Time) []ChannelView {
+	keys, prefix, _, err := release.ListWithFallback(ctx, s,
+		release.ChannelsPrefix(acct, app), release.LegacyChannelsPrefix(app))
 	if err != nil {
 		return []ChannelView{{Name: "(all)", Err: "listing channels: " + err.Error()}}
 	}
@@ -232,7 +263,7 @@ func assembleChannels(ctx context.Context, s release.Store, pub ed25519.PublicKe
 	sort.Strings(names)
 	var out []ChannelView
 	for _, name := range names {
-		p, err := release.Channel(ctx, s, pub, app, name)
+		p, err := release.Channel(ctx, s, pub, acct, app, name)
 		if err != nil {
 			out = append(out, ChannelView{Name: name, Err: err.Error()})
 			continue
@@ -280,10 +311,10 @@ const versionsCap = 20
 // apps/<app>/releases/ with each manifest's kind and build stamp — newest
 // first by built_at (best effort: RFC3339 parses win, then version string),
 // capped at versionsCap. Unreadable manifests degrade to a row error.
-func Versions(s release.Store, app string) ([]VersionView, error) {
+func Versions(s release.Store, acct, app string) ([]VersionView, error) {
 	ctx := context.Background()
-	prefix := "apps/" + app + "/releases/"
-	keys, err := s.List(ctx, prefix)
+	keys, prefix, _, err := release.ListWithFallback(ctx, s,
+		release.ReleasesPrefix(acct, app), release.LegacyReleasesPrefix(app))
 	if err != nil {
 		return nil, err
 	}
@@ -295,7 +326,7 @@ func Versions(s release.Store, app string) ([]VersionView, error) {
 			continue
 		}
 		seen[v] = true
-		m, err := release.GetManifest(ctx, s, app, v)
+		m, err := release.GetManifest(ctx, s, acct, app, v)
 		if err != nil {
 			out = append(out, VersionView{Version: v, Err: err.Error()})
 			continue
