@@ -475,6 +475,129 @@ func Promote(ctx context.Context, s Store, priv ed25519.PrivateKey, acct, app, c
 	return err
 }
 
+// PromoteOptions carries what the ladder needs to know about a promotion
+// beyond "which version, which channel".
+type PromoteOptions struct {
+	// Hotfix bypasses the ordering check entirely — the one sanctioned way
+	// past a gate, and recorded as such (spec §3: a bypass that is invisible
+	// is indistinguishable from a broken gate).
+	Hotfix bool
+}
+
+// PromoteResult says what a ladder promotion actually did, so the caller can
+// tell the operator (and, later, record it).
+type PromoteResult struct {
+	// From is the rung the version occupied before this promotion (the
+	// highest, if several); "" when it was on no rung.
+	From string
+	// To is the rung of the target channel; "" when the channel is not a rung
+	// at all, which only a hotfix can reach.
+	To string
+	// NoOp is a repeat: the channel already pointed at this version, so
+	// nothing was written and nothing failed.
+	NoOp bool
+	// Hotfix is whether the ordering check was bypassed.
+	Hotfix bool
+}
+
+// PromoteOnLadder is Promote with the channel ladder enforced: it works out
+// which rung this version already occupies (from the app's existing channel
+// pointers), checks the transition, and only then moves the pointer.
+//
+// Three things it deliberately does NOT do. It never refuses a canary — the
+// fleet runs on canary/* channels and maturity has no say over them. It never
+// fails a repeat: a channel that already points at this version is a no-op
+// success, so running the same command twice is not an error. And it never
+// touches a route — promotion moves a signed pointer and nothing else, so
+// beta and stable are always wired to whatever their routes say they are.
+//
+// Plain Promote stays as it was: this is the verb's entry point, not a
+// replacement, so nothing that legitimately points a channel outside the
+// ladder (a migration, the console's canary flow) changes behaviour.
+func PromoteOnLadder(ctx context.Context, s Store, priv ed25519.PrivateKey, acct, app, channel, version string, opt PromoteOptions) (PromoteResult, error) {
+	res := PromoteResult{Hotfix: opt.Hotfix}
+	if !ValidAccount(acct) {
+		return res, fmt.Errorf("promote: invalid account %q", acct)
+	}
+	if !ValidApp(app) {
+		return res, fmt.Errorf("promote: invalid app %q", app)
+	}
+	if !ValidChannel(channel) {
+		return res, fmt.Errorf("promote: invalid channel %q", channel)
+	}
+	if !ValidVersion(version) || version == "dev" {
+		return res, fmt.Errorf("promote: invalid version %q", version)
+	}
+	res.To, _ = Rung(channel)
+	pub, _ := priv.Public().(ed25519.PublicKey)
+
+	// A repeat is a no-op, checked before anything else: re-running a command
+	// must not fail, whichever rung the build has since climbed to. Only the
+	// ACCOUNT-QUALIFIED pointer counts — an app still on a legacy key has not
+	// been written to its qualified key yet, and short-circuiting here would
+	// leave it there.
+	if cur, _, err := s.Get(ctx, ChannelKey(acct, app, channel)); err == nil {
+		if p, verr := verifyPointer(pub, cur, app, channel); verr == nil && p.Version == version {
+			res.NoOp = true
+			res.From, _ = Rung(channel)
+			return res, nil
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return res, fmt.Errorf("promote: read %s: %w", ChannelKey(acct, app, channel), err)
+	}
+
+	from, err := VersionRung(ctx, s, pub, acct, app, version)
+	if err != nil {
+		return res, fmt.Errorf("promote: %w", err)
+	}
+	res.From = from
+	if !opt.Hotfix {
+		// A channel that is not a rung is named as itself in the refusal —
+		// "wip is not a rung" reads better than an empty target.
+		to := res.To
+		if to == "" {
+			to = channel
+		}
+		if err := PromotionAllowed(from, to); err != nil {
+			return res, fmt.Errorf("promote %s %s -> %s: %w", app, version, channel, err)
+		}
+	}
+	if err := Promote(ctx, s, priv, acct, app, channel, version); err != nil {
+		return res, err
+	}
+	return res, nil
+}
+
+// VersionRung reports the highest rung any of this app's channels currently
+// points at version — "how mature is this build", answered from the pointers
+// themselves rather than a side table that could disagree with them. "" means
+// the version is on no rung (it may still be shipped, or on a channel outside
+// the ladder's vocabulary).
+//
+// A channel whose pointer cannot be read or verified is skipped rather than
+// fatal: an unreadable pointer can only LOWER the answer, which makes the
+// ordering check stricter, never looser.
+func VersionRung(ctx context.Context, s Store, pub ed25519.PublicKey, acct, app, version string) (string, error) {
+	keys, prefix, _, err := ListWithFallback(ctx, s, ChannelsPrefix(acct, app), LegacyChannelsPrefix(app))
+	if err != nil {
+		return "", fmt.Errorf("list channels of %s: %w", app, err)
+	}
+	best := ""
+	for _, k := range keys {
+		name := strings.TrimSuffix(strings.TrimPrefix(k, prefix), ".json")
+		rung, ok := Rung(name)
+		if !ok || RungIndex(rung) <= RungIndex(best) {
+			continue // not a rung, or no higher than what we already found
+		}
+		p, err := Channel(ctx, s, pub, acct, app, name)
+		if err != nil || p.Version != version {
+			continue
+		}
+		best = rung
+	}
+	return best, nil
+}
+
 // Channel resolves a channel's current pointer, verifying its signature —
 // the one read path the fleet uses, so nothing unsigned ever reaches a box.
 // Not-found is os.ErrNotExist-wrapped.

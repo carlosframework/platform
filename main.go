@@ -77,6 +77,8 @@ commands:
                               (headless? don't log in: pass -owner instead)
   accounts                   create | list | migrate — the tenancy primitive
   ship | promote | channels  publish and promote releases (-account <sqid|name>)
+                              promote climbs the ladder canary -> edge -> beta
+                              -> stable; -hotfix is the recorded bypass
   adopt                      run one release-adoption pass (the hourly timer's verb)
   canary                     ship this worktree to an ephemeral canary channel
   bootstrap                  prepare a host (units, dirs, user)
