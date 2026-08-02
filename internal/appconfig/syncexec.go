@@ -1,12 +1,19 @@
 // SyncExec is the exec-backend half of config delivery: for every
 // activator-spawned route (socket-upstream, non-unit), materialize the
-// app's manifest into <dataDir>/<host>.config.env — the file
+// route's merged manifest into <dataDir>/<host>.config.env — the file
 // ExecBackend.Start layers UNDER the instance's own <host>.env at spawn.
 // Sync owns this namespace outright (nothing else writes *.config.env),
 // which is why an absent manifest REMOVES the file here, where the
 // unit-path Sync leaves /etc/carlos/apps files alone: there is no
 // hand-staged-file migration hazard by construction. See spec
 // 2026-08-02-exec-config-delivery-design.md.
+//
+// Resolution mirrors sync.go's exactly — the group is (Account, App,
+// Environment) and a route's bound environment is an overlay on the app's
+// default bundle (environments.go, pipelines design §4a). Only the file
+// semantics differ, and only where sync's ownership of the namespace
+// makes them differ: absence removes rather than skips, and there is no
+// key-loss guard (see syncExecHost).
 package appconfig
 
 import (
@@ -26,38 +33,103 @@ import (
 // with this suffix belongs to sync; nothing else in dataDir does.
 const configEnvSuffix = ".config.env"
 
-// SyncExec fetches config once per distinct (Account, App) among the
-// box's exec-syncable routes and converges every such route's
+// SyncExec resolves config once per distinct (Account, App, Environment)
+// among the box's exec-syncable routes and converges every such route's
 // <dataDir>/<host>.config.env, calling bounce(host) whenever a file's
 // content changed (including removal) so a running instance respawns
-// with fresh env on its next wake. Die-free per app, like Sync.
+// with fresh env on its next wake. Die-free per group, like Sync.
+//
+// The group carries Environment for the same reason Sync's does
+// (pipelines design §4a): two routes of ONE app bound to different
+// environments resolve to different manifests, and keying on (acct, app)
+// alone would render whichever route was seen first into both files.
 func SyncExec(ctx context.Context, reg *registry.Registry, s release.Store, priv *ecdh.PrivateKey, dataDir string, bounce func(host string) error) error {
 	routes, err := reg.List()
 	if err != nil {
 		return err
 	}
-	type groupKey struct{ acct, app string }
-	manifests := map[groupKey]*Manifest{}
-	found := map[groupKey]bool{}
+	type groupKey struct{ acct, app, env string }
+	// The same three states Sync resolves to, with this path's own file
+	// semantics for the middle one: a manifest to converge to; "never
+	// configured at all" (m == nil, err == nil), which REMOVES the file
+	// here because sync owns the *.config.env namespace outright (nothing
+	// hand-staged can live in it); and "resolution failed" (err != nil),
+	// which leaves the file exactly as it is and says so, loudly, per
+	// route. An error is never absence — folding the two together would
+	// delete a live route's config on a bucket blip or a deleted bundle.
+	type resolution struct {
+		m   *Manifest
+		err error
+	}
+	resolved := map[groupKey]resolution{}
+	// The default bundle is read once per (acct, app) and reused across
+	// that app's environments — same cache, same reason, as Sync's.
+	type appKey struct{ acct, app string }
+	type defaultRes struct {
+		m     *Manifest
+		found bool
+		err   error
+	}
+	defaults := map[appKey]defaultRes{}
+	// getIfExists, not Get: an app with no manifest object in the bucket
+	// at all must be distinguishable from one whose every var was unset.
+	// Get folds those together into an empty manifest; here the first
+	// removes the route's config file and the second converges it to an
+	// empty one.
+	loadDefault := func(acct, app string) defaultRes {
+		ak := appKey{acct, app}
+		if d, done := defaults[ak]; done {
+			return d
+		}
+		m, found, err := getIfExists(ctx, s, acct, app)
+		if err != nil {
+			err = fmt.Errorf("%s/%s: config fetch failed: %w", acct, app, err)
+		}
+		d := defaultRes{m: m, found: found, err: err}
+		defaults[ak] = d
+		return d
+	}
 	for _, rt := range routes {
 		if !execSyncable(rt) {
 			continue
 		}
-		k := groupKey{release.RouteAccount(rt), rt.App}
-		if _, done := found[k]; done {
+		k := groupKey{release.RouteAccount(rt), rt.App, rt.Environment}
+		if _, done := resolved[k]; done {
 			continue
 		}
-		m, ok, err := getIfExists(ctx, s, k.acct, k.app)
-		if err != nil {
-			fmt.Printf("  %s/%s: config fetch failed: %v\n", k.acct, k.app, err)
-			// A fetch failure is NOT "absent": leave this app's files alone
-			// this pass rather than removing config on a bucket blip.
+		def := loadDefault(k.acct, k.app)
+		if def.err != nil {
+			// A fetch failure is NOT "absent": leave this app's files
+			// alone this pass rather than removing config on a blip.
+			resolved[k] = resolution{err: def.err}
 			continue
 		}
-		found[k] = true
-		if ok {
-			manifests[k] = m
+		if k.env == "" {
+			if !def.found {
+				resolved[k] = resolution{} // absent -> remove
+				continue
+			}
+			resolved[k] = resolution{m: def.m}
+			continue
 		}
+		// A bound environment asserts the bundle exists, so LoadMerged
+		// treats its absence as an error rather than an empty overlay —
+		// and that error stays contained to the routes bound to it. There
+		// is no never-configured case here: an app can lack a default
+		// bundle and still resolve (environment-only), and a missing
+		// environment is the error above, not silence. Critically for
+		// THIS path, that error must not read as absence: removing the
+		// file would strip a live instance's config because someone
+		// deleted a bundle.
+		m, err := LoadMerged(ctx, s, k.acct, k.app, k.env)
+		if err != nil || m == nil {
+			if err == nil {
+				err = fmt.Errorf("config: resolved a nil manifest for environment %q", k.env)
+			}
+			resolved[k] = resolution{err: err}
+			continue
+		}
+		resolved[k] = resolution{m: m}
 	}
 
 	// Mass-removal misconfiguration guard. A registry rebuild that mangles
@@ -71,13 +143,22 @@ func SyncExec(ctx context.Context, reg *registry.Registry, s release.Store, priv
 	// converge normally, and a lone group can't produce a false "mass"
 	// signal — only a registry-wide fault spanning multiple apps can look
 	// like this.
-	absent := 0
-	for k := range found {
-		if manifests[k] == nil {
+	//
+	// Groups in the ERROR state are counted on neither side: they are
+	// neither absent nor present, they never remove anything anyway, and
+	// letting one sit in the denominator would silently disarm the guard
+	// on a box where one app's bundle happens to be broken.
+	eligible, absent := 0, 0
+	for _, r := range resolved {
+		if r.err != nil {
+			continue
+		}
+		eligible++
+		if r.m == nil {
 			absent++
 		}
 	}
-	skipRemovals := len(found) > 1 && absent == len(found)
+	skipRemovals := eligible > 1 && absent == eligible
 	if skipRemovals {
 		fmt.Printf("  config sync: every app on this box resolved to an absent manifest — refusing to remove any config files this pass; check the registry's account column and the deployment bucket\n")
 	}
@@ -86,15 +167,29 @@ func SyncExec(ctx context.Context, reg *registry.Registry, s release.Store, priv
 		if !execSyncable(rt) {
 			continue
 		}
-		k := groupKey{release.RouteAccount(rt), rt.App}
-		if !found[k] {
-			continue // fetch failed this pass; converge next time
-		}
-		m := manifests[k] // nil = manifest object absent -> remove
-		if m == nil && skipRemovals {
+		k := groupKey{release.RouteAccount(rt), rt.App, rt.Environment}
+		r := resolved[k]
+		if r.err != nil {
+			// Loud, per route, every pass: this route is running on a
+			// stale config file until an operator fixes it. Its file is
+			// left exactly as it is — nothing below this line runs for it.
+			env := k.env
+			if env == "" {
+				env = "default"
+			}
+			fmt.Printf("  %s: config unresolved (environment %q), config file left as-is: %v\n", rt.Host, env, r.err)
 			continue
 		}
-		syncExecHost(rt, m, Key(k.acct, k.app), priv, dataDir, bounce)
+		if r.m == nil && skipRemovals {
+			continue
+		}
+		// The bucket key this group resolved against, named in the
+		// removal log so cause and effect land on one line.
+		key := Key(k.acct, k.app)
+		if k.env != "" {
+			key = EnvironmentKey(k.acct, k.app, k.env)
+		}
+		syncExecHost(rt, r.m, key, priv, dataDir, bounce)
 	}
 	// An empty route list is never authority to delete anything —
 	// registry.Open silently creates an empty database on a wrong path or
@@ -122,7 +217,8 @@ func execSyncable(rt registry.Route) bool {
 // manifest object is absent from the bucket: remove the file (sync owns
 // the namespace; a file with no manifest is a leftover, and leaving it
 // would keep dead config flowing into spawns). key is the bucket key
-// (Key(acct, app)) this route's group resolved against — included in the
+// this route's group resolved against — Key(acct, app) for an unbound
+// route, EnvironmentKey(acct, app, env) for a bound one — included in the
 // removal log line so cause (which bucket key came back absent) and
 // effect (which file got removed) land together on one line, instead of
 // requiring a reader to cross-reference the fetch-side log.
@@ -149,6 +245,16 @@ func syncExecHost(rt registry.Route, m *Manifest, key string, priv *ecdh.Private
 		fmt.Printf("  %s: read %s: %v\n", rt.Host, path, err)
 		return
 	}
+	// Where sync.go has its defaultMissing/lostKeys guard, this path has
+	// nothing — deliberately. That guard exists because /etc/carlos/apps
+	// files may be HAND-STAGED, so a bound-environment-only merged view
+	// dropping keys could delete config no one put in the bucket. This
+	// file is sync-owned by construction: every byte in it was rendered by
+	// a previous pass of this function from a manifest. A merged view that
+	// drops keys is therefore correct convergence, not truncation — and
+	// the instance's own <host>.env, the one file here that IS
+	// hand-staged, is a separate file layered on top at spawn and never
+	// read or written by this sweep.
 	rendered, err := RenderEnv(m, priv)
 	if err != nil {
 		fmt.Printf("  %s: render config: %v\n", rt.Host, err)

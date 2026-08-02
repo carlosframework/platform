@@ -195,6 +195,150 @@ func TestSyncExecMassRemovalGuardDoesNotBlockNormalConvergence(t *testing.T) {
 	}
 }
 
+// TestSyncExecRendersEachRoutesBoundEnvironment is the exec-path twin of
+// sync.go's TestSyncRendersEachRoutesBoundEnvironment: two instances of ONE
+// app, one bound to a named environment and one unbound, must land
+// DIFFERENT files in the same pass — the bound one gets the default bundle
+// overlaid by its environment (environment wins per key), the unbound one
+// gets the default bundle alone. Grouping on (acct, app) alone would render
+// whichever route came first into both.
+func TestSyncExecRendersEachRoutesBoundEnvironment(t *testing.T) {
+	ctx, s, reg, dd, priv, _ := execKit(t)
+	pk, err := ParsePrivateKey(priv, "test")
+	if err != nil {
+		t.Fatalf("ParsePrivateKey: %v", err)
+	}
+	if err := SetEnv(ctx, s, "bab", "eleven", map[string]string{
+		"LOG_LEVEL": "info",
+		"BASE_ONLY": "1",
+	}); err != nil {
+		t.Fatalf("SetEnv: %v", err)
+	}
+	if err := SaveEnvironment(ctx, s, "bab", "eleven", "demo", map[string]Var{
+		"LOG_LEVEL": {Kind: "env", Value: "debug"}, // overrides the default
+		"DEMO_ONLY": {Kind: "env", Value: "yes"},   // adds
+	}, nil); err != nil {
+		t.Fatalf("SaveEnvironment: %v", err)
+	}
+	routes := []registry.Route{
+		{Host: "demo.example.com", Kind: "instance", App: "eleven", Account: "bab",
+			Status: "ready", Socket: "/run/carlos/demo.sock", Environment: "demo"},
+		{Host: "plain.example.com", Kind: "instance", App: "eleven", Account: "bab",
+			Status: "ready", Socket: "/run/carlos/plain.sock"},
+	}
+	for _, rt := range routes {
+		if err := reg.Upsert(rt); err != nil {
+			t.Fatalf("Upsert %s: %v", rt.Host, err)
+		}
+	}
+	if err := SyncExec(ctx, reg, s, pk, dd, func(string) error { return nil }); err != nil {
+		t.Fatalf("SyncExec: %v", err)
+	}
+	want := map[string]string{
+		"demo.example.com":  "BASE_ONLY=1\nDEMO_ONLY=yes\nLOG_LEVEL=debug\n",
+		"plain.example.com": "BASE_ONLY=1\nLOG_LEVEL=info\n",
+	}
+	for host, w := range want {
+		got, err := os.ReadFile(filepath.Join(dd, host+".config.env"))
+		if err != nil {
+			t.Fatalf("read %s config env: %v", host, err)
+		}
+		if string(got) != w {
+			t.Fatalf("%s config env = %q, want %q", host, got, w)
+		}
+	}
+}
+
+// TestSyncExecLeavesFileUntouchedWhenBoundEnvironmentIsMissing pins the
+// distinction that matters most on this path: a bound environment that is
+// not in the bucket is an ERROR, never absence. Absence removes the config
+// file here (sync owns the namespace) — so folding the two together would
+// strip a live instance's whole config, and bounce it onto the stripped
+// file, because someone deleted a bundle. The file must survive untouched
+// and the route must not be bounced.
+func TestSyncExecLeavesFileUntouchedWhenBoundEnvironmentIsMissing(t *testing.T) {
+	ctx, s, reg, dd, priv, _ := execKit(t)
+	pk, _ := ParsePrivateKey(priv, "test")
+	if err := SetEnv(ctx, s, "bab", "eleven", map[string]string{"LOG_LEVEL": "info"}); err != nil {
+		t.Fatalf("SetEnv: %v", err)
+	}
+	if err := reg.Upsert(registry.Route{
+		Host: "ghost.example.com", Kind: "instance", App: "eleven", Account: "bab",
+		Status: "ready", Socket: "/run/carlos/g.sock", Environment: "never-created",
+	}); err != nil {
+		t.Fatalf("Upsert: %v", err)
+	}
+	// The last good render, from before the bundle went missing.
+	path := filepath.Join(dd, "ghost.example.com.config.env")
+	const lastGood = "LOG_LEVEL=trace\n"
+	if err := os.WriteFile(path, []byte(lastGood), 0o600); err != nil {
+		t.Fatalf("stage: %v", err)
+	}
+	var bounced []string
+	if err := SyncExec(ctx, reg, s, pk, dd, func(h string) error {
+		bounced = append(bounced, h)
+		return nil
+	}); err != nil {
+		t.Fatalf("SyncExec: %v", err)
+	}
+	got, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("config file removed on an unresolved environment: %v", err)
+	}
+	if string(got) != lastGood {
+		t.Fatalf("config env = %q, want it left exactly as-is (%q)", got, lastGood)
+	}
+	if len(bounced) != 0 {
+		t.Fatalf("bounced = %v, want none — an unresolved route is not a changed route", bounced)
+	}
+}
+
+// TestSyncExecMassRemovalGuardIgnoresErroredGroups: an app whose bound
+// environment is missing is in neither the absent nor the present column,
+// so it must not sit in the guard's denominator and disarm it. Two
+// genuinely-absent groups plus one errored group is still "every resolvable
+// group is absent" — the guard fires, and the errored route's file is left
+// alone by the error path regardless.
+func TestSyncExecMassRemovalGuardIgnoresErroredGroups(t *testing.T) {
+	ctx, s, reg, dd, priv, _ := execKit(t)
+	pk, _ := ParsePrivateKey(priv, "test")
+	// keymail has a default bundle but its bound environment is missing:
+	// that group resolves to an error, not to absence.
+	if err := SetEnv(ctx, s, "bab", "keymail", map[string]string{"K": "1"}); err != nil {
+		t.Fatalf("SetEnv: %v", err)
+	}
+	routes := []registry.Route{
+		{Host: "a.example.com", Kind: "instance", App: "eleven", Account: "bab", Status: "ready", Socket: "/run/carlos/a.sock"},
+		{Host: "b.example.com", Kind: "instance", App: "titogo", Account: "bab", Status: "ready", Socket: "/run/carlos/b.sock"},
+		{Host: "c.example.com", Kind: "instance", App: "keymail", Account: "bab", Status: "ready", Socket: "/run/carlos/c.sock", Environment: "gone"},
+	}
+	for _, rt := range routes {
+		if err := reg.Upsert(rt); err != nil {
+			t.Fatalf("Upsert %s: %v", rt.Host, err)
+		}
+	}
+	for _, h := range []string{"a.example.com", "b.example.com", "c.example.com"} {
+		if err := os.WriteFile(filepath.Join(dd, h+".config.env"), []byte("OLD=1\n"), 0o600); err != nil {
+			t.Fatalf("stage %s: %v", h, err)
+		}
+	}
+	var bounced []string
+	if err := SyncExec(ctx, reg, s, pk, dd, func(h string) error {
+		bounced = append(bounced, h)
+		return nil
+	}); err != nil {
+		t.Fatalf("SyncExec: %v", err)
+	}
+	for _, h := range []string{"a.example.com", "b.example.com", "c.example.com"} {
+		if _, err := os.Stat(filepath.Join(dd, h+".config.env")); err != nil {
+			t.Fatalf("%s: config file removed despite the mass-removal guard: %v", h, err)
+		}
+	}
+	if len(bounced) != 0 {
+		t.Fatalf("bounced = %v, want none", bounced)
+	}
+}
+
 func TestSyncExecNeverTouchesInstanceEnvOrOutOfScopeRoutes(t *testing.T) {
 	ctx, s, reg, dd, priv, _ := execKit(t)
 	pk, _ := ParsePrivateKey(priv, "test")
@@ -342,7 +486,7 @@ func TestSyncExecConvergesToEmptyFileWhenAllVarsUnset(t *testing.T) {
 
 	// Unset every var — the manifest object itself still exists (Unset
 	// rewrites it with an empty Vars map; it does not delete the object).
-	if err := Unset(ctx, s, "bab", "eleven", []string{"LOG_LEVEL"}); err != nil {
+	if _, err := Unset(ctx, s, "bab", "eleven", []string{"LOG_LEVEL"}); err != nil {
 		t.Fatalf("Unset (all vars): %v", err)
 	}
 	bounced = nil
