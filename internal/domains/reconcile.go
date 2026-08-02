@@ -505,6 +505,18 @@ func firstReadyUpstream(routes []registry.Route, k appKey) *registry.Route {
 // CHANNEL POINTER to find the shipped tar, so a channel-less static mint
 // would serve nothing. Hence the asymmetry — same field, opposite verdicts,
 // for reasons that live one layer down in internal/edge.
+//
+// Environment is never set here, by design (2026-08-02-plan-environments.md
+// Task 2): reconcile does not derive an environment binding for a minted
+// route, so `carlos route -environment` is allowed on Platform routes,
+// unlike Channel, which platformCanaryOwnsChannel refuses on a
+// Platform+Canary route because THIS function re-derives Channel for static
+// mints. The same zero-value-on-re-mint caveat cli.go's runRoute documents
+// for Channel/Version/Status/DNS/Cert applies here too, though: if a
+// Platform+Canary route's `followed` check (below) goes false again, the
+// Upsert(nr) that follows rebuilds the row from this function's zero
+// values, silently clearing a previously-bound Environment along with
+// everything else that isn't copied above.
 func mintedRoute(host, app, account string, src registry.Route) registry.Route {
 	rt := registry.Route{
 		Host:     host,
