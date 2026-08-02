@@ -80,11 +80,16 @@ commands:
   agent                      run edge + activator + release adoption on this host
   add | remove | instances   manage routes
   route                      -host <h> | -app <a> [-account <sqid|name|all>]
-                              -channel <c> [-dry-run]: change which release
-                              channel a route follows (-account defaults to
-                              ops; -app is all-or-nothing and skips
-                              platform-minted routes; refuses a version
-                              change unless -allow-version-change is passed)
+                              [-channel <c>] [-environment <name>] [-dry-run]:
+                              change which release channel and/or named
+                              config environment a route follows — at least
+                              one of -channel/-environment is required, both
+                              may be combined (-account defaults to ops;
+                              -app is all-or-nothing and skips
+                              platform-minted routes; -channel refuses a
+                              version change unless -allow-version-change is
+                              passed; -environment refuses a bundle that
+                              does not exist yet, and "-" clears to default)
   auth                       login | whoami | logout — who this terminal is
                               (headless? don't log in: pass -owner instead)
   accounts                   create | list | migrate — the tenancy primitive

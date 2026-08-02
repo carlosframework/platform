@@ -1432,6 +1432,215 @@ func TestSecretsCLI(t *testing.T) {
 	}
 }
 
+// TestEnvironmentBundlesCLI exercises `carlos env`/`carlos secrets -environment`
+// (2026-08-02-pipelines-design.md §4a, plan Task 4): named environment
+// bundles are the same manifest shape as config.json, at a sibling bucket
+// key, created implicitly on first `set` exactly like the default bundle —
+// and never touched by a write to the other.
+func TestEnvironmentBundlesCLI(t *testing.T) {
+	goBin, err := exec.LookPath("go")
+	if err != nil {
+		t.Skip("go toolchain not found")
+	}
+	tmp := t.TempDir()
+	carlosBin := filepath.Join(tmp, "carlos")
+	build := exec.Command(goBin, "build", "-o", carlosBin, ".")
+	build.Env = os.Environ()
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("build carlos: %v\n%s", err, out)
+	}
+	storeDir := filepath.Join(tmp, "store")
+	env := append(os.Environ(), "CARLOS_DEPLOYMENT_DIR="+storeDir)
+	run := func(args ...string) string {
+		t.Helper()
+		cmd := exec.Command(carlosBin, args...)
+		cmd.Env = env
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("carlos %s: %v\n%s", strings.Join(args, " "), err, out)
+		}
+		return string(out)
+	}
+	runFails := func(args ...string) string {
+		t.Helper()
+		cmd := exec.Command(carlosBin, args...)
+		cmd.Env = env
+		out, err := cmd.CombinedOutput()
+		if err == nil {
+			t.Fatalf("carlos %s: succeeded, want a refusal\n%s", strings.Join(args, " "), out)
+		}
+		return string(out)
+	}
+
+	// Named-bundle round trip: set on a named environment, see it in that
+	// environment's own `list`, unset removes it.
+	run("env", "set", "-account", "bab", "-app", "keymail", "-environment", "demo", "LOG_LEVEL=trace")
+	out := run("env", "list", "-account", "bab", "-app", "keymail", "-environment", "demo")
+	if !strings.Contains(out, "demo") {
+		t.Fatalf("env list -environment demo = %q, want the bundle name in the header", out)
+	}
+	if !regexp.MustCompile(`(?m)^LOG_LEVEL\s+trace$`).MatchString(out) {
+		t.Fatalf("env list -environment demo = %q, want LOG_LEVEL=trace", out)
+	}
+	// The count is of REMOVALS, not of arguments (review MINOR 9): a key that
+	// was never set must not read as a successful removal.
+	out = run("env", "unset", "-account", "bab", "-app", "keymail", "-environment", "demo", "LOG_LEVEL", "NEVER_SET")
+	if !strings.Contains(out, "unset 1 of 2") {
+		t.Fatalf("env unset = %q, want it to report 1 of 2 keys actually removed", out)
+	}
+	out = run("env", "list", "-account", "bab", "-app", "keymail", "-environment", "demo")
+	if strings.Contains(out, "LOG_LEVEL") {
+		t.Fatalf("env list -environment demo = %q, LOG_LEVEL survived unset", out)
+	}
+
+	// Review CRITICAL 2: unsetting from a bundle that does not exist is a
+	// refusal, not a create — for a named bundle AND for the default one.
+	// Creating it would mint a manifest that EXISTS with zero vars, which is
+	// the state config sync converges every one of that app's env files to
+	// empty for, as root.
+	msg := runFails("env", "unset", "-account", "bab", "-app", "keymail", "-environment", "neverexisted", "ANY")
+	if !strings.Contains(msg, "nothing to unset") {
+		t.Fatalf("unset on a nonexistent bundle = %q, want it to say there is nothing to unset", msg)
+	}
+	msg = runFails("secrets", "unset", "-account", "bab", "-app", "keymail-never-configured", "ANY")
+	if !strings.Contains(msg, "nothing to unset") {
+		t.Fatalf("secrets unset on a never-configured app = %q, want a refusal", msg)
+	}
+	store := release.NewDirStore(storeDir)
+	if _, _, err := store.Get(context.Background(), "apps/bab/keymail-never-configured/config.json"); err == nil {
+		t.Fatal("an unset against a never-configured app created its config.json")
+	}
+
+	// Default untouched by a named-bundle write: set something on demo, and
+	// on a second, never-before-seen environment; the default bundle (no
+	// -environment) still shows nothing.
+	run("env", "set", "-account", "bab", "-app", "keymail", "-environment", "demo", "STRIPE_MODE=sandbox")
+	run("env", "set", "-account", "bab", "-app", "keymail", "-environment", "staging", "STRIPE_MODE=staging-sandbox")
+	out = run("env", "list", "-account", "bab", "-app", "keymail")
+	if !strings.Contains(out, "default") {
+		t.Fatalf("env list (no -environment) = %q, want the bundle header to say default", out)
+	}
+	if strings.Contains(out, "STRIPE_MODE") {
+		t.Fatalf("env list (no -environment) = %q, a named-bundle write leaked into the default bundle", out)
+	}
+	// And the reverse: write the default bundle, and it does not appear
+	// under the named ones.
+	run("env", "set", "-account", "bab", "-app", "keymail", "BASE_ONLY=1")
+	out = run("env", "list", "-account", "bab", "-app", "keymail", "-environment", "demo")
+	if strings.Contains(out, "BASE_ONLY") {
+		t.Fatalf("env list -environment demo = %q, a default-bundle write leaked into a named bundle", out)
+	}
+
+	// `carlos env environments -app <a>` lists the bundle names created
+	// implicitly above, sorted, and nothing else (no "default" entry — that
+	// bundle isn't a named environment).
+	out = run("env", "environments", "-account", "bab", "-app", "keymail")
+	names := strings.Fields(strings.TrimSpace(out))
+	if want := []string{"demo", "staging"}; !reflect.DeepEqual(names, want) {
+		t.Fatalf("env environments = %q, want %v", names, want)
+	}
+
+	// An app with no named environments lists none, not an error.
+	out = run("env", "environments", "-account", "bab", "-app", "keymail-bare")
+	if strings.TrimSpace(out) != "" {
+		t.Fatalf("env environments for a bare app = %q, want empty", out)
+	}
+
+	// Reserved-name refusal: "default" is refused, with a message that
+	// explains default already names the base bundle rather than a bare
+	// "invalid name". An invalid-charset name is refused too.
+	msg = runFails("env", "set", "-account", "bab", "-app", "keymail", "-environment", "default", "X=1")
+	if !strings.Contains(msg, "default") || !strings.Contains(strings.ToLower(msg), "base bundle") {
+		t.Fatalf("env set -environment default = %q, want a refusal naming default as the base bundle", msg)
+	}
+	msg = runFails("secrets", "set", "-account", "bab", "-app", "keymail", "-environment", "default", "X=1")
+	if !strings.Contains(msg, "default") {
+		t.Fatalf("secrets set -environment default = %q, want a refusal", msg)
+	}
+	msg = runFails("env", "set", "-account", "bab", "-app", "keymail", "-environment", "Not_Valid!", "X=1")
+	if !strings.Contains(msg, "Not_Valid!") {
+		t.Fatalf("env set -environment Not_Valid! = %q, want a refusal naming the bad value", msg)
+	}
+	// "-environment \"\"" is indistinguishable from omitting the flag — the
+	// CLI's sentinel for "the default bundle", never a name to refuse. Not a
+	// refusal case: it must succeed, against the default bundle.
+	out = run("env", "list", "-account", "bab", "-app", "keymail", "-environment", "")
+	if !strings.Contains(out, "default") {
+		t.Fatalf(`env list -environment "" = %q, want it treated as the default bundle`, out)
+	}
+
+	// The named bundle lands at the sibling bucket key the design specifies.
+	if _, _, err := store.Get(context.Background(), "apps/bab/keymail/environments/demo.json"); err != nil {
+		t.Fatalf("named environment manifest not at the sibling key: %v", err)
+	}
+	// And the default bundle is untouched in shape and key.
+	if _, _, err := store.Get(context.Background(), "apps/bab/keymail/config.json"); err != nil {
+		t.Fatalf("default config manifest missing: %v", err)
+	}
+}
+
+// TestEnvironmentMergeVisibleFromCLI is the merge-visible check the plan
+// asks for: set the default bundle plus a named override through the CLI
+// exactly as an operator would, then verify — via the library's LoadMerged,
+// the same function Sync calls per bound route — that the merged view a
+// route bound to that environment would actually receive has the override
+// applied and everything else inherited from default.
+func TestEnvironmentMergeVisibleFromCLI(t *testing.T) {
+	goBin, err := exec.LookPath("go")
+	if err != nil {
+		t.Skip("go toolchain not found")
+	}
+	tmp := t.TempDir()
+	carlosBin := filepath.Join(tmp, "carlos")
+	build := exec.Command(goBin, "build", "-o", carlosBin, ".")
+	build.Env = os.Environ()
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("build carlos: %v\n%s", err, out)
+	}
+	storeDir := filepath.Join(tmp, "store")
+	env := append(os.Environ(), "CARLOS_DEPLOYMENT_DIR="+storeDir)
+	run := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command(carlosBin, args...)
+		cmd.Env = env
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("carlos %s: %v\n%s", strings.Join(args, " "), err, out)
+		}
+	}
+
+	run("env", "set", "-account", "bab", "-app", "tito",
+		"STRIPE_KEY=sk_base", "LOG_LEVEL=info", "REGION=eu")
+	run("env", "set", "-account", "bab", "-app", "tito", "-environment", "demo",
+		"STRIPE_KEY=sk_demo")
+
+	store := release.NewDirStore(storeDir)
+	merged, err := appconfig.LoadMerged(context.Background(), store, "bab", "tito", "demo")
+	if err != nil {
+		t.Fatalf("LoadMerged: %v", err)
+	}
+	want := map[string]string{"STRIPE_KEY": "sk_demo", "LOG_LEVEL": "info", "REGION": "eu"}
+	if len(merged.Vars) != len(want) {
+		t.Fatalf("merged vars = %v, want exactly %v", merged.Vars, want)
+	}
+	for k, v := range want {
+		got, ok := merged.Vars[k]
+		if !ok || got.Value != v {
+			t.Fatalf("merged.Vars[%s] = %+v, want value %q", k, got, v)
+		}
+	}
+
+	// A route with no -environment binding — envName=="" — sees the default
+	// bundle alone, the override absent.
+	base, err := appconfig.LoadMerged(context.Background(), store, "bab", "tito", "")
+	if err != nil {
+		t.Fatalf("LoadMerged (default): %v", err)
+	}
+	if base.Vars["STRIPE_KEY"].Value != "sk_base" {
+		t.Fatalf("default-bound LoadMerged saw STRIPE_KEY=%q, want sk_base — the demo override leaked into the unbound route",
+			base.Vars["STRIPE_KEY"].Value)
+	}
+}
+
 // TestRouteCLI exercises `carlos route`, the verb that lets a route's channel
 // subscription change without raw sqlite against a production registry. The
 // safety rail IS the point of the verb: a route only repoints when the
@@ -1833,6 +2042,34 @@ func (f *routeTestFixture) channelOf(host string) string {
 	return rt.Channel
 }
 
+func (f *routeTestFixture) environmentOf(host string) string {
+	f.t.Helper()
+	reg, err := registry.Open(f.regPath)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	defer reg.Close()
+	rt, err := reg.Get(host)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	if rt == nil {
+		f.t.Fatalf("no route for host %q", host)
+	}
+	return rt.Environment
+}
+
+// saveEnvironment writes a named environment bundle directly through
+// internal/appconfig, the same store the fixture's binary reads through
+// CARLOS_DEPLOYMENT_DIR — the existence rail `route -environment` checks.
+func (f *routeTestFixture) saveEnvironment(acct, app, name string) {
+	f.t.Helper()
+	if err := appconfig.SaveEnvironment(context.Background(), f.store, acct, app, name,
+		map[string]appconfig.Var{"X": {Kind: "env", Value: "1"}}, nil); err != nil {
+		f.t.Fatal(err)
+	}
+}
+
 // CRITICAL 2 (review): a no-pubkey run must refuse — never a blind write.
 func TestRouteRefusesWithoutPubkey(t *testing.T) {
 	f := newRouteTestFixture(t)
@@ -2193,5 +2430,370 @@ func TestRouteDryRunWritesNothing(t *testing.T) {
 	}
 	if got := f.channelOf("demo.example.com"); got != "canary/x" {
 		t.Fatalf("dry run wrote a channel change: %q", got)
+	}
+}
+
+// --- Task 2: Route.Environment + `carlos route -environment` --------------
+
+// Bind then clear: -environment <name> requires the bundle to exist in the
+// bucket (the existence rail), and -environment - clears back to default
+// with no bucket check at all.
+func TestRouteEnvironmentBindClearRoundTrip(t *testing.T) {
+	f := newRouteTestFixture(t)
+	f.addRoute(registry.Route{Host: "demo.tito.example.com", Kind: "instance", App: "tito", Status: "ready"})
+	f.saveEnvironment(release.OpsAccount, "tito", "demo")
+
+	env := f.fullEnv()
+	out, err := f.run(env, "route", "-registry", f.regPath,
+		"-host", "demo.tito.example.com", "-environment", "demo")
+	if err != nil {
+		t.Fatalf("route -environment demo: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "default -> demo") {
+		t.Errorf("output does not show the bind:\n%s", out)
+	}
+	if got := f.environmentOf("demo.tito.example.com"); got != "demo" {
+		t.Fatalf("environment = %q, want demo", got)
+	}
+
+	out, err = f.run(env, "route", "-registry", f.regPath,
+		"-host", "demo.tito.example.com", "-environment", "-")
+	if err != nil {
+		t.Fatalf("route -environment -: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "demo -> default") {
+		t.Errorf("output does not show the clear:\n%s", out)
+	}
+	if got := f.environmentOf("demo.tito.example.com"); got != "" {
+		t.Fatalf("environment = %q, want empty (default) after clearing", got)
+	}
+}
+
+// A bundle that was never created (or was created for a different app) is
+// refused, not silently bound — the whole point of the existence rail (spec
+// §4a: "binding a bundle that does not exist in the bucket is refused, not
+// recorded"). The refusal names the fix.
+func TestRouteEnvironmentNonexistentBundleRefused(t *testing.T) {
+	f := newRouteTestFixture(t)
+	f.addRoute(registry.Route{Host: "demo.tito.example.com", Kind: "instance", App: "tito", Status: "ready"})
+
+	out, err := f.run(f.fullEnv(), "route", "-registry", f.regPath,
+		"-host", "demo.tito.example.com", "-environment", "nosuchenv")
+	if err == nil {
+		t.Fatalf("binding a nonexistent environment was accepted:\n%s", out)
+	}
+	if !strings.Contains(out, "nosuchenv") || !strings.Contains(out, "carlos env set") {
+		t.Errorf("refusal does not name the bundle or the fix:\n%s", out)
+	}
+	if got := f.environmentOf("demo.tito.example.com"); got != "" {
+		t.Fatalf("environment changed despite the refusal: %q", got)
+	}
+}
+
+// An invalid environment NAME (bad shape, or the reserved "default") is
+// refused before any bucket check — no CARLOS_DEPLOYMENT_DIR/BUCKET is even
+// required for this refusal to fire.
+func TestRouteEnvironmentInvalidNameRefused(t *testing.T) {
+	f := newRouteTestFixture(t)
+	f.addRoute(registry.Route{Host: "demo.tito.example.com", Kind: "instance", App: "tito", Status: "ready"})
+
+	for _, bad := range []string{"Has-Upper", "has_underscore", strings.Repeat("a", 33)} {
+		out, err := f.run(os.Environ(), "route", "-registry", f.regPath,
+			"-host", "demo.tito.example.com", "-environment", bad)
+		if err == nil {
+			t.Fatalf("invalid environment name %q was accepted:\n%s", bad, out)
+		}
+		if !strings.Contains(out, "not a valid environment name") {
+			t.Errorf("refusal of %q does not name the reason:\n%s", bad, out)
+		}
+	}
+	// "default" is refused for its OWN reason — it names the base bundle, it
+	// is not merely malformed (review MINOR 7). Asserting the reason is what
+	// keeps this pinned to the reservation: with the reservation removed, the
+	// existence rail would still refuse "default", for an unrelated reason,
+	// and an assertion on err alone would stay green.
+	out, err := f.run(os.Environ(), "route", "-registry", f.regPath,
+		"-host", "demo.tito.example.com", "-environment", "default")
+	if err == nil {
+		t.Fatalf("-environment default was accepted:\n%s", out)
+	}
+	if !strings.Contains(out, "base bundle") {
+		t.Errorf("refusal of \"default\" does not explain that it already names the base bundle:\n%s", out)
+	}
+}
+
+// -environment alone (no -channel) requires neither -channel's pubkey nor
+// its version-comparison rail — the two axes are independent all the way
+// down to which env vars a run needs.
+func TestRouteEnvironmentAloneNeedsNoPubkey(t *testing.T) {
+	f := newRouteTestFixture(t)
+	f.addRoute(registry.Route{Host: "demo.tito.example.com", Kind: "instance", App: "tito", Status: "ready"})
+	f.saveEnvironment(release.OpsAccount, "tito", "demo")
+
+	env := append(os.Environ(), "CARLOS_DEPLOYMENT_DIR="+f.storeDir) // no CARLOS_RELEASE_PUBKEY
+	out, err := f.run(env, "route", "-registry", f.regPath,
+		"-host", "demo.tito.example.com", "-environment", "demo")
+	if err != nil {
+		t.Fatalf("route -environment with no CARLOS_RELEASE_PUBKEY: %v\n%s", err, out)
+	}
+	if got := f.environmentOf("demo.tito.example.com"); got != "demo" {
+		t.Fatalf("environment = %q, want demo", got)
+	}
+}
+
+// REGRESSION PIN: -channel alone must never touch Environment — the two
+// columns are independent, and a channel-only invocation is the common
+// case (every existing `carlos route -channel` caller). If SetChannels ever
+// grew a write to the environment column, this would catch it.
+func TestRouteChannelAloneNeverTouchesEnvironment(t *testing.T) {
+	f := newRouteTestFixture(t)
+	f.ship(release.OpsAccount, "tito", "v1")
+	f.promote(release.OpsAccount, "tito", "canary/x", "v1")
+	f.promote(release.OpsAccount, "tito", "stable", "v1")
+	f.addRoute(registry.Route{Host: "demo.tito.example.com", Kind: "instance", App: "tito",
+		Channel: "canary/x", Version: "v1", Status: "ready", Environment: "demo"})
+
+	out, err := f.run(f.fullEnv(), "route", "-registry", f.regPath,
+		"-host", "demo.tito.example.com", "-channel", "stable")
+	if err != nil {
+		t.Fatalf("route -channel: %v\n%s", err, out)
+	}
+	if got := f.channelOf("demo.tito.example.com"); got != "stable" {
+		t.Fatalf("channel = %q, want stable", got)
+	}
+	if got := f.environmentOf("demo.tito.example.com"); got != "demo" {
+		t.Fatalf("environment = %q after a -channel-only run, want untouched demo", got)
+	}
+}
+
+// -app bulk atomicity for -environment: within one -account all sweep, one
+// account's app has the named bundle and the other does not — the whole
+// batch must refuse, and NEITHER account's route may move, even the one
+// whose bundle genuinely exists.
+func TestRouteEnvironmentAppBulkAllOrNothingAcrossAccounts(t *testing.T) {
+	f := newRouteTestFixture(t)
+	accOut, err := f.run(f.fullEnv(), "accounts", "create", "-registry", f.regPath, "-name", "Second", "-owner", "second@keymail.dev")
+	if err != nil {
+		t.Fatalf("accounts create: %v\n%s", err, accOut)
+	}
+	m := regexp.MustCompile(`(?m)^\s*sqid:\s*(\S+)`).FindStringSubmatch(accOut)
+	if m == nil {
+		t.Fatalf("accounts create printed no sqid:\n%s", accOut)
+	}
+	sqid := m[1]
+
+	f.saveEnvironment(release.OpsAccount, "acctapp", "demo") // only the ops account has it
+	f.addRoute(registry.Route{Host: "ops-acctapp.example.com", Kind: "instance",
+		App: "acctapp", Account: release.OpsAccount, Status: "ready"})
+	f.addRoute(registry.Route{Host: "second-acctapp.example.com", Kind: "instance",
+		App: "acctapp", Account: sqid, Status: "ready"})
+
+	out, err := f.run(f.fullEnv(), "route", "-registry", f.regPath,
+		"-app", "acctapp", "-environment", "demo", "-account", "all")
+	if err == nil {
+		t.Fatalf("a batch spanning an account without the bundle was accepted:\n%s", out)
+	}
+	if !strings.Contains(out, "second-acctapp.example.com") {
+		t.Errorf("output does not name the failing route:\n%s", out)
+	}
+	if got := f.environmentOf("ops-acctapp.example.com"); got != "" {
+		t.Fatalf("ops-account route moved despite the refused batch (not atomic): %q", got)
+	}
+	if got := f.environmentOf("second-acctapp.example.com"); got != "" {
+		t.Fatalf("second-account route environment = %q, want untouched empty", got)
+	}
+}
+
+// Combined -channel/-environment: both rails clear, both columns move in
+// one write.
+func TestRouteCombinedChannelAndEnvironmentBothWrite(t *testing.T) {
+	f := newRouteTestFixture(t)
+	f.ship(release.OpsAccount, "tito", "v1")
+	f.promote(release.OpsAccount, "tito", "canary/x", "v1")
+	f.promote(release.OpsAccount, "tito", "stable", "v1")
+	f.addRoute(registry.Route{Host: "demo.tito.example.com", Kind: "instance", App: "tito",
+		Channel: "canary/x", Version: "v1", Status: "ready"})
+	f.saveEnvironment(release.OpsAccount, "tito", "demo")
+
+	out, err := f.run(f.fullEnv(), "route", "-registry", f.regPath,
+		"-host", "demo.tito.example.com", "-channel", "stable", "-environment", "demo")
+	if err != nil {
+		t.Fatalf("route -channel -environment: %v\n%s", err, out)
+	}
+	if got := f.channelOf("demo.tito.example.com"); got != "stable" {
+		t.Fatalf("channel = %q, want stable", got)
+	}
+	if got := f.environmentOf("demo.tito.example.com"); got != "demo" {
+		t.Fatalf("environment = %q, want demo", got)
+	}
+}
+
+// Combined atomicity: the environment bundle exists (that rail would pass
+// cleanly) but the channel rail refuses (a genuine version change without
+// -allow-version-change) — NEITHER column may move. Proves the two rails
+// share one gate before either axis writes, not two independent writes that
+// happen to usually succeed together.
+func TestRouteCombinedAtomicityChannelRefusalBlocksEnvironmentToo(t *testing.T) {
+	f := newRouteTestFixture(t)
+	f.ship(release.OpsAccount, "widget", "v1")
+	f.ship(release.OpsAccount, "widget", "v2")
+	f.promote(release.OpsAccount, "widget", "canary/widget", "v1")
+	f.promote(release.OpsAccount, "widget", "stable", "v2")
+	f.addRoute(registry.Route{Host: "widget.example.com", Kind: "instance", App: "widget",
+		Channel: "canary/widget", Version: "v1", Status: "ready"})
+	f.saveEnvironment(release.OpsAccount, "widget", "demo")
+
+	out, err := f.run(f.fullEnv(), "route", "-registry", f.regPath,
+		"-host", "widget.example.com", "-channel", "stable", "-environment", "demo")
+	if err == nil {
+		t.Fatalf("a combined write with a genuine version change was accepted without -allow-version-change:\n%s", out)
+	}
+	if got := f.channelOf("widget.example.com"); got != "canary/widget" {
+		t.Fatalf("channel changed despite the refusal: %q", got)
+	}
+	if got := f.environmentOf("widget.example.com"); got != "" {
+		t.Fatalf("environment moved despite the channel rail's refusal (not atomic): %q", got)
+	}
+}
+
+// Unlike Channel, -environment is allowed on a Platform+Canary route — the
+// domains reconciler never derives Environment for a minted route (only
+// Channel, for static mints), so this verb owns the column unconditionally
+// on every route kind.
+// Review IMPORTANT 4: a Platform+Canary route's whole ROW is the domains
+// reconciler's, not this verb's — its canary-minting pass re-Upserts the row
+// from mintedRoute's zero values whenever its `followed` check goes false.
+// Upsert now preserves a non-empty Environment (IMPORTANT 3), which makes the
+// binding survivable rather than silently reverted, but a column the
+// reconciler rebuilds is still not one this verb hands an operator. The
+// refusal is structural, exactly like the Channel one, and shares its
+// function (platformCanaryOwnedRow).
+func TestRouteEnvironmentRefusedOnPlatformCanaryRoute(t *testing.T) {
+	f := newRouteTestFixture(t)
+	f.ship(release.OpsAccount, "site", "v1")
+	f.promote(release.OpsAccount, "site", "canary/preview", "v1")
+	f.addRoute(registry.Route{Host: "preview.site.bab.apps.example.com", Kind: "static", App: "site",
+		Channel: "canary/preview", Status: "ready", Platform: true, Canary: true})
+	f.saveEnvironment(release.OpsAccount, "site", "demo")
+
+	out, err := f.run(f.fullEnv(), "route", "-registry", f.regPath,
+		"-host", "preview.site.bab.apps.example.com", "-environment", "demo")
+	if err == nil {
+		t.Fatalf("route -environment on a Platform+Canary route was accepted:\n%s", out)
+	}
+	if !strings.Contains(out, "reconciler") {
+		t.Errorf("refusal does not say who owns the row:\n%s", out)
+	}
+	if got := f.environmentOf("preview.site.bab.apps.example.com"); got != "" {
+		t.Fatalf("environment = %q, want it unwritten after the refusal", got)
+	}
+	// The refusal is on the ROW, not on one direction of travel: a binding
+	// made before this rail existed (or by an older binary) is equally not
+	// this verb's to CLEAR. Only a genuine no-op stays quiet, matching the
+	// channel axis, which also refuses moving back to stable.
+	f.addRoute(registry.Route{Host: "legacy.site.bab.apps.example.com", Kind: "static", App: "site",
+		Channel: "canary/preview", Status: "ready", Platform: true, Canary: true, Environment: "demo"})
+	out, err = f.run(f.fullEnv(), "route", "-registry", f.regPath,
+		"-host", "legacy.site.bab.apps.example.com", "-environment", "-")
+	if err == nil {
+		t.Fatalf("clearing an environment on a Platform+Canary route was accepted:\n%s", out)
+	}
+	if got := f.environmentOf("legacy.site.bab.apps.example.com"); got != "demo" {
+		t.Fatalf("environment = %q, want the pre-existing binding left alone by the refusal", got)
+	}
+	// A no-op is not a refusal — nothing is being written.
+	if out, err := f.run(f.fullEnv(), "route", "-registry", f.regPath,
+		"-host", "preview.site.bab.apps.example.com", "-environment", "-"); err != nil {
+		t.Fatalf("a no-op clear on an unbound Platform+Canary route was refused: %v\n%s", err, out)
+	}
+}
+
+// Review IMPORTANT 3: `carlos add` on an existing host must not unbind it.
+// add has no -environment flag, so a plain re-add (a routine operation — it
+// is how a route's socket, backing or db path is corrected) used to clear the
+// binding, and the next config sync then rendered the default bundle over
+// that route's env file and restarted the unit.
+func TestAddOnABoundHostPreservesItsEnvironment(t *testing.T) {
+	f := newRouteTestFixture(t)
+	f.addRoute(registry.Route{Host: "demo.tito.example.com", Kind: "instance", App: "tito", Status: "ready"})
+	f.saveEnvironment(release.OpsAccount, "tito", "demo")
+	if out, err := f.run(f.fullEnv(), "route", "-registry", f.regPath,
+		"-host", "demo.tito.example.com", "-environment", "demo"); err != nil {
+		t.Fatalf("route -environment demo: %v\n%s", err, out)
+	}
+
+	if out, err := f.run(f.fullEnv(), "add", "-registry", f.regPath,
+		"-app", "tito", "demo.tito.example.com"); err != nil {
+		t.Fatalf("re-add: %v\n%s", err, out)
+	}
+	if got := f.environmentOf("demo.tito.example.com"); got != "demo" {
+		t.Fatalf("environment = %q after `carlos add` on a bound host, want demo", got)
+	}
+}
+
+// Review CRITICAL 2, end-to-end: a typo'd `env unset -environment` must not
+// mint the bundle it names. A phantom empty bundle satisfies the route
+// existence rail — whose entire purpose is refusing a bundle that is not
+// there — and a route bound to one silently loses the environment it was on.
+func TestRouteEnvironmentRailNotSatisfiableByATypoedUnset(t *testing.T) {
+	f := newRouteTestFixture(t)
+	f.addRoute(registry.Route{Host: "demo.tito.example.com", Kind: "instance", App: "tito", Status: "ready"})
+
+	out, err := f.run(f.fullEnv(), "env", "unset", "-app", "tito", "-environment", "typoo", "NOTHING")
+	if err == nil {
+		t.Fatalf("env unset against a nonexistent bundle succeeded:\n%s", out)
+	}
+	if !strings.Contains(out, "nothing to unset") {
+		t.Errorf("refusal does not say there was nothing to unset:\n%s", out)
+	}
+	out, err = f.run(f.fullEnv(), "env", "environments", "-app", "tito")
+	if err != nil {
+		t.Fatalf("env environments: %v\n%s", err, out)
+	}
+	if strings.Contains(out, "typoo") {
+		t.Fatalf("the unset minted a phantom bundle:\n%s", out)
+	}
+	out, err = f.run(f.fullEnv(), "route", "-registry", f.regPath,
+		"-host", "demo.tito.example.com", "-environment", "typoo")
+	if err == nil {
+		t.Fatalf("the existence rail accepted a bundle that was never created:\n%s", out)
+	}
+	if got := f.environmentOf("demo.tito.example.com"); got != "" {
+		t.Fatalf("environment = %q, want it unwritten", got)
+	}
+}
+
+// -dry-run on -environment runs the full existence rail and prints the
+// plan, but writes nothing — same contract as -channel's -dry-run.
+func TestRouteEnvironmentDryRunWritesNothing(t *testing.T) {
+	f := newRouteTestFixture(t)
+	f.addRoute(registry.Route{Host: "demo.tito.example.com", Kind: "instance", App: "tito", Status: "ready"})
+	f.saveEnvironment(release.OpsAccount, "tito", "demo")
+
+	out, err := f.run(f.fullEnv(), "route", "-registry", f.regPath,
+		"-host", "demo.tito.example.com", "-environment", "demo", "-dry-run")
+	if err != nil {
+		t.Fatalf("route -environment -dry-run: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "dry run") {
+		t.Errorf("output does not say this was a dry run:\n%s", out)
+	}
+	if got := f.environmentOf("demo.tito.example.com"); got != "" {
+		t.Fatalf("dry run wrote an environment change: %q", got)
+	}
+}
+
+// Neither -channel nor -environment given is a usage error naming the
+// route-creation "" convention, not a silent no-op.
+func TestRouteNeitherChannelNorEnvironmentIsUsageError(t *testing.T) {
+	f := newRouteTestFixture(t)
+	f.addRoute(registry.Route{Host: "demo.tito.example.com", Kind: "instance", App: "tito", Status: "ready"})
+
+	out, err := f.run(f.fullEnv(), "route", "-registry", f.regPath, "-host", "demo.tito.example.com")
+	if err == nil {
+		t.Fatalf("neither -channel nor -environment was accepted:\n%s", out)
+	}
+	if !strings.Contains(out, "stable-by-default") {
+		t.Errorf("refusal does not explain \"\" at route creation vs. this verb:\n%s", out)
 	}
 }

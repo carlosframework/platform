@@ -63,7 +63,8 @@ func TestUpsertRoundTripsAllColumns(t *testing.T) {
 		Status: "ready", LastError: "prior fail",
 		DBPath: "/data/b.db", Version: "abc1234", PrevVersion: "def5678",
 		App: "kass", Pool: "shared", Region: "ie", Channel: "stable",
-		Hibernate: true, Canary: true, Replication: "batched",
+		Environment: "demo",
+		Hibernate:   true, Canary: true, Replication: "batched",
 		NextDue: 4200, Backing: BackingUnit, CreatedAt: 1700000000,
 	}
 	if err := reg.Upsert(want); err != nil {
@@ -551,5 +552,212 @@ func TestSetChannelsEmptyIsNoop(t *testing.T) {
 	reg := openTestRegistry(t)
 	if err := reg.SetChannels(nil, "stable"); err != nil {
 		t.Fatalf("SetChannels(nil, ...): %v, want no error", err)
+	}
+}
+
+// SetEnvironment mirrors SetChannel exactly: a narrow UPDATE (so a
+// read-modify-write Upsert racing SetVersions/SetNextDue/SetChannel can
+// never clobber this column or be clobbered by it), erroring on an unknown
+// host so `carlos route -environment` can name it.
+func TestSetEnvironmentNarrow(t *testing.T) {
+	reg := openTestRegistry(t)
+	if err := reg.Upsert(Route{Host: "demo.example.com", Kind: "instance", App: "tito",
+		Channel: "stable", Version: "v1"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.SetEnvironment("demo.example.com", "demo"); err != nil {
+		t.Fatal(err)
+	}
+	got, err := reg.Get("demo.example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Environment != "demo" {
+		t.Fatalf("environment = %q, want demo", got.Environment)
+	}
+	if got.App != "tito" || got.Version != "v1" || got.Channel != "stable" {
+		t.Fatalf("SetEnvironment clobbered unrelated columns: %+v", got)
+	}
+}
+
+func TestSetEnvironmentUnknownHostErrors(t *testing.T) {
+	reg := openTestRegistry(t)
+	if err := reg.SetEnvironment("nope.example.com", "demo"); err == nil {
+		t.Fatal("SetEnvironment on an unknown host: got nil error, want one")
+	}
+}
+
+// SetEnvironment("", ...) clears back to default — a plain UPDATE to "" is
+// exactly that; no separate "clear" verb is needed at the registry layer,
+// only at the CLI layer (`-environment -`).
+func TestSetEnvironmentEmptyClearsToDefault(t *testing.T) {
+	reg := openTestRegistry(t)
+	if err := reg.Upsert(Route{Host: "demo.example.com", Kind: "instance", App: "tito"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.SetEnvironment("demo.example.com", "demo"); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.SetEnvironment("demo.example.com", ""); err != nil {
+		t.Fatal(err)
+	}
+	got, err := reg.Get("demo.example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Environment != "" {
+		t.Fatalf("environment = %q, want empty (default) after clearing", got.Environment)
+	}
+}
+
+// SetEnvironments is the bulk sibling of SetEnvironment — one transaction
+// across every matched route, same all-or-nothing contract as SetChannels.
+func TestSetEnvironmentsAllOrNothing(t *testing.T) {
+	reg := openTestRegistry(t)
+	for _, h := range []string{"a.example.com", "b.example.com"} {
+		if err := reg.Upsert(Route{Host: h, Kind: "instance", App: "tito"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	err := reg.SetEnvironments([]string{"a.example.com", "nosuch.example.com", "b.example.com"}, "demo")
+	if err == nil {
+		t.Fatal("SetEnvironments with an unknown host in the batch: got nil error, want one")
+	}
+	for _, h := range []string{"a.example.com", "b.example.com"} {
+		got, gerr := reg.Get(h)
+		if gerr != nil {
+			t.Fatal(gerr)
+		}
+		if got.Environment != "" {
+			t.Fatalf("%s environment = %q after a failed batch, want untouched \"\" — the batch was not atomic", h, got.Environment)
+		}
+	}
+}
+
+func TestSetEnvironmentsUpdatesEveryHost(t *testing.T) {
+	reg := openTestRegistry(t)
+	for _, h := range []string{"a.example.com", "b.example.com", "c.example.com"} {
+		if err := reg.Upsert(Route{Host: h, Kind: "instance", App: "tito"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := reg.SetEnvironments([]string{"a.example.com", "b.example.com", "c.example.com"}, "demo"); err != nil {
+		t.Fatal(err)
+	}
+	for _, h := range []string{"a.example.com", "b.example.com", "c.example.com"} {
+		got, err := reg.Get(h)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.Environment != "demo" {
+			t.Fatalf("%s environment = %q, want demo", h, got.Environment)
+		}
+	}
+}
+
+func TestSetEnvironmentsEmptyIsNoop(t *testing.T) {
+	reg := openTestRegistry(t)
+	if err := reg.SetEnvironments(nil, "demo"); err != nil {
+		t.Fatalf("SetEnvironments(nil, ...): %v, want no error", err)
+	}
+}
+
+// SetChannelsAndEnvironments is the combined write path `carlos route
+// -channel X -environment Y` uses: one transaction sets BOTH columns for
+// every host, so a channel-and-environment move can never leave a route
+// repointed on one axis but not the other — the same all-or-nothing
+// contract as SetChannels/SetEnvironments, but spanning two columns instead
+// of one.
+func TestSetChannelsAndEnvironmentsWritesBothColumnsAtomically(t *testing.T) {
+	reg := openTestRegistry(t)
+	for _, h := range []string{"a.example.com", "b.example.com"} {
+		if err := reg.Upsert(Route{Host: h, Kind: "instance", App: "tito", Channel: "canary/x"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := reg.SetChannelsAndEnvironments([]string{"a.example.com", "b.example.com"}, "stable", "demo"); err != nil {
+		t.Fatal(err)
+	}
+	for _, h := range []string{"a.example.com", "b.example.com"} {
+		got, err := reg.Get(h)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.Channel != "stable" || got.Environment != "demo" {
+			t.Fatalf("%s = channel %q environment %q, want stable/demo", h, got.Channel, got.Environment)
+		}
+	}
+}
+
+func TestSetChannelsAndEnvironmentsAllOrNothing(t *testing.T) {
+	reg := openTestRegistry(t)
+	if err := reg.Upsert(Route{Host: "a.example.com", Kind: "instance", App: "tito", Channel: "canary/x"}); err != nil {
+		t.Fatal(err)
+	}
+	err := reg.SetChannelsAndEnvironments([]string{"a.example.com", "nosuch.example.com"}, "stable", "demo")
+	if err == nil {
+		t.Fatal("SetChannelsAndEnvironments with an unknown host in the batch: got nil error, want one")
+	}
+	got, err := reg.Get("a.example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Channel != "canary/x" || got.Environment != "" {
+		t.Fatalf("a.example.com = channel %q environment %q after a failed batch, want both untouched", got.Channel, got.Environment)
+	}
+}
+
+// Review IMPORTANT 3: Upsert must not clear an existing row's Environment.
+// `carlos add` (and any other full-row Upsert caller) does not know about
+// environment bindings and passes the zero value, so a re-run on a bound host
+// used to silently unbind it — and the next config sync then re-rendered the
+// default bundle over that route's env file and restarted the unit.
+func TestUpsertPreservesAnExistingEnvironmentBinding(t *testing.T) {
+	reg, err := Open(filepath.Join(t.TempDir(), "registry.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := Route{Host: "demo.example.com", Kind: "instance", App: "tito", Status: "ready"}
+	if err := reg.Upsert(base); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.SetEnvironment("demo.example.com", "demo"); err != nil {
+		t.Fatal(err)
+	}
+	// The re-add: same row, no Environment in hand.
+	if err := reg.Upsert(base); err != nil {
+		t.Fatal(err)
+	}
+	got, err := reg.Get("demo.example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Environment != "demo" {
+		t.Fatalf("Environment = %q after a re-Upsert, want the binding preserved", got.Environment)
+	}
+	// An explicit non-empty value still wins — preservation is a floor, not a
+	// freeze, so a caller that genuinely knows the binding can still set it.
+	base.Environment = "staging"
+	if err := reg.Upsert(base); err != nil {
+		t.Fatal(err)
+	}
+	got, err = reg.Get("demo.example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Environment != "staging" {
+		t.Fatalf("Environment = %q, want an explicit Upsert value to win", got.Environment)
+	}
+	// Clearing stays possible, through the narrow setter the clear verb uses
+	// (`carlos route -environment -`), which is the only intentional clear.
+	if err := reg.SetEnvironment("demo.example.com", ""); err != nil {
+		t.Fatal(err)
+	}
+	got, err = reg.Get("demo.example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Environment != "" {
+		t.Fatalf("Environment = %q after an explicit clear, want it cleared", got.Environment)
 	}
 }

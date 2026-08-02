@@ -77,6 +77,13 @@ const (
 	iconTriangleAlert template.HTML = iconOpen +
 		`<path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3"/>` +
 		`<path d="M12 9v4"/><path d="M12 17h.01"/></svg>`
+
+	// A route's bound environment, beside the rung it is listed under
+	// (Lucide: layers).
+	iconLayers template.HTML = iconOpen +
+		`<path d="m12.83 2.18a2 2 0 0 0-1.66 0L2.6 6.08a1 1 0 0 0 0 1.83l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83z"/>` +
+		`<path d="m6.08 9.5-3.5 1.6a1 1 0 0 0 0 1.81l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83l-3.5-1.59"/>` +
+		`<path d="m6.08 14.5-3.5 1.6a1 1 0 0 0 0 1.81l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83l-3.5-1.59"/></svg>`
 )
 
 // icons maps each Lucide slug to its vendored markup. Slugs are the Lucide
@@ -88,6 +95,7 @@ var icons = map[string]template.HTML{
 	"arrow-down":     iconArrowDown,
 	"flask-conical":  iconFlask,
 	"triangle-alert": iconTriangleAlert,
+	"layers":         iconLayers,
 }
 
 // icon renders one chrome icon by its Lucide slug: {{icon "chevron-down"}}.

@@ -18,6 +18,7 @@ import (
 	"text/tabwriter"
 	"time"
 
+	"github.com/carlosframework/platform/internal/appconfig"
 	"github.com/carlosframework/platform/internal/edge"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
@@ -163,33 +164,55 @@ func runInstances(args []string) {
 	w.Flush()
 }
 
-// runRoute changes which release channel a route follows — the verb that
-// exists so "move keymail.dev off canary/keymail" or "move Tito's eighteen
-// routes off canary/platform-adoption" is a command instead of raw sqlite
-// against a production registry.
+// runRoute changes which release channel and/or which named config
+// environment a route follows — the verb that exists so "move keymail.dev
+// off canary/keymail" or "bind demo.go.tito.io to the demo environment" is a
+// command instead of raw sqlite against a production registry. The two axes
+// are independent (2026-08-02-pipelines-design.md §2): -channel says how
+// mature a build is, -environment says what glue it's wired to
+// (internal/appconfig's config.json default bundle, optionally overlaid by
+// a named apps/<acct>/<app>/environments/<name>.json bundle — see
+// appconfig.LoadMerged). At least one of the two flags is required; either
+// may be given alone, or both together.
 //
-// The safety rail is the whole point: adoption reads a route's channel and
-// converges it onto whatever version that channel currently points at, so
-// repointing a route to a channel holding a DIFFERENT version than the route
-// is actually serving changes what production serves on the next
-// adopt/recheck pass. Before writing anything, this resolves what the
-// TARGET channel's signed pointer says (same env/store plumbing as
-// runAccountsMigrate/verifyMigratedPointers: CARLOS_RELEASE_PUBKEY, the
-// deployment store) and compares it — see routeVersionCheck — against what
-// the route is actually serving. Two outcomes can be written: the versions
-// agree (proceed unconditionally), or they genuinely disagree and the
-// operator passed -allow-version-change (the one thing that flag means).
-// Anything that leaves the comparison UNPROVEN — no pubkey, an unresolvable
-// channel, a bad signature — is refused with NO override: -allow-version-change
-// means "I know it's different, do it anyway," never "skip finding out."
+// The channel safety rail is the whole point of that half: adoption reads a
+// route's channel and converges it onto whatever version that channel
+// currently points at, so repointing a route to a channel holding a
+// DIFFERENT version than the route is actually serving changes what
+// production serves on the next adopt/recheck pass. Before writing
+// anything, this resolves what the TARGET channel's signed pointer says
+// (same env/store plumbing as runAccountsMigrate/verifyMigratedPointers:
+// CARLOS_RELEASE_PUBKEY, the deployment store) and compares it — see
+// routeVersionCheck — against what the route is actually serving. Two
+// outcomes can be written: the versions agree (proceed unconditionally), or
+// they genuinely disagree and the operator passed -allow-version-change
+// (the one thing that flag means). Anything that leaves the comparison
+// UNPROVEN — no pubkey, an unresolvable channel, a bad signature — is
+// refused with NO override: -allow-version-change means "I know it's
+// different, do it anyway," never "skip finding out."
+//
+// The environment rail is simpler and has no override: -environment names a
+// bundle that must already exist in the bucket for the route's app+account
+// (checked via appconfig.ListEnvironments, the same Store the channel rail
+// uses — unavailable store fails closed exactly like the channel rail's
+// missing-pubkey/missing-store cases), or the write is refused, naming
+// `carlos env set -app <a> -environment <name> ...` as the way to create
+// it first. "-environment -" (a literal single dash) clears the binding
+// back to the app's default bundle and needs no bucket check — there is
+// nothing to prove exists.
+//
+// When BOTH flags are given, both rails must resolve cleanly before EITHER
+// axis writes: a single combined transaction (SetChannelsAndEnvironments)
+// commits both columns for every candidate together, so a combined move can
+// never leave a route repointed on one axis but not the other.
 //
 // -app's bulk form is all-or-nothing (2026-08-02 review, CRITICAL 1): every
-// matched route's rail is resolved BEFORE any write, and a single refusal
-// aborts the whole batch with every failure printed — never a half-moved
-// app. It also excludes Platform routes with a printed reason, since a bulk
-// sweep touching every tenant's minted route in one command is a different,
-// riskier operation than "move this app's ordinary routes" — Platform
-// routes stay opt-in, one -host at a time.
+// matched route's rail(s) are resolved BEFORE any write, and a single
+// refusal — on EITHER axis — aborts the whole batch with every failure
+// printed — never a half-moved app. It also excludes Platform routes with a
+// printed reason, since a bulk sweep touching every tenant's minted route in
+// one command is a different, riskier operation than "move this app's
+// ordinary routes" — Platform routes stay opt-in, one -host at a time.
 //
 // A Platform+Canary route's Channel is a harder boundary: the domains
 // reconciler's canary-minting pass (internal/domains/reconcile.go) is
@@ -201,10 +224,21 @@ func runInstances(args []string) {
 // canary/* channels is just as reachable — makes `followed` false for the
 // channel it left, and the next reconcile pass re-Upserts the same host
 // from `firstReadyUpstream`, silently reverting this verb's write and
-// blanking version/status/dns/cert columns to mintedRoute's zero values.
-// platformCanaryOwnsChannel refuses this unconditionally, structurally, for
+// blanking version/status/dns/cert/ENVIRONMENT columns to mintedRoute's
+// zero values (mintedRoute never sets Environment — see its doc comment).
+// platformCanaryOwnedRow refuses this unconditionally, structurally, for
 // every candidate route in pass 1 below — not only in the -host branch —
 // so it holds even if a future change lets -app include Platform routes.
+// The SAME function guards the -environment axis (2026-08-02 review,
+// IMPORTANT 4): the re-mint above rebuilds the whole ROW from mintedRoute,
+// not just the channel it derives, so an environment binding on a
+// Platform+Canary route is a binding on a row this verb does not own.
+// registry.Upsert now preserves a non-empty Environment, which makes such a
+// binding survivable rather than silently reverted — but "survives the
+// reconciler" is not the same as "is owned by the operator", and an earlier
+// revision of this comment argued from "reconcile does not DERIVE
+// Environment", which was true and not the point. A plain Platform apex
+// (non-Canary) is still bindable via -host on either axis.
 // (A static, non-Canary Platform apex has no such trap: its idempotency
 // guard, `hasApex`, never reads Channel at all, so -host may freely repoint
 // one — though doing so while it happens to sit on a canary/* channel does
@@ -217,26 +251,57 @@ func runRoute(args []string) {
 	app := fs.String("app", "", "repoint every non-platform route of this app")
 	acctFilter := fs.String("account", "ops", `account (sqid or name) to filter -app routes by; "all" for every account`)
 	channel := fs.String("channel", "", "release channel to subscribe the route(s) to")
+	environment := fs.String("environment", "",
+		`named config environment to bind the route(s) to (must already exist in the bucket); "-" clears to default`)
 	allowVersionChange := fs.Bool("allow-version-change", false,
 		"allow repointing to a channel that RESOLVES but holds a different version than the route currently serves "+
 			"(never overrides an unresolvable target, a bad signature, or a missing pubkey)")
 	dryRun := fs.Bool("dry-run", false, "run the full safety-rail check and print the plan, but write nothing")
 	fs.Parse(args)
 
-	const usage = "usage: carlos route -host <host> -channel <channel> [-registry <db>] [-allow-version-change] [-dry-run]\n" +
-		"   or: carlos route -app <app> -channel <channel> [-account <sqid|name|all>] [-registry <db>] [-allow-version-change] [-dry-run]"
+	const usage = "usage: carlos route -host <host> [-channel <channel>] [-environment <name>] [-registry <db>] [-allow-version-change] [-dry-run]\n" +
+		"   or: carlos route -app <app> [-channel <channel>] [-environment <name>] [-account <sqid|name|all>] [-registry <db>] [-allow-version-change] [-dry-run]"
 	if *host == "" && *app == "" {
 		log.Fatal(usage)
 	}
 	if *host != "" && *app != "" {
 		log.Fatal("route: -host and -app are mutually exclusive — name the one route, or the app whose routes to move\n\n" + usage)
 	}
-	if *channel == "" {
-		log.Fatal(`route: -channel is required. "" only means stable-by-default at route CREATION (carlos add) — ` +
-			"this verb sets an explicit subscription, and needs an explicit channel to set it to.")
+	if *channel == "" && *environment == "" {
+		log.Fatal(`route: at least one of -channel or -environment is required. "" only means stable-by-default at route CREATION (carlos add) — ` +
+			"this verb sets an explicit binding, and needs an explicit target to set it to.")
 	}
-	if !release.ValidChannel(*channel) {
+	if *channel != "" && !release.ValidChannel(*channel) {
 		log.Fatalf("route: %q is not a valid channel", *channel)
+	}
+	// "-" is the CLI-level "clear to default" sentinel, checked before
+	// ValidEnvironmentName (which would otherwise accept it — a bare hyphen
+	// fits [a-z0-9-]{1,32} — and treat it as a real bundle name). A real
+	// environment named "-" is unreachable through this verb as a result;
+	// that's an accepted asymmetry, not a bug (matches "-" as a stdin/stdout
+	// sentinel elsewhere in Unix tooling).
+	envClear := *environment == "-"
+	// "default" gets its own refusal rather than falling through to the
+	// generic one (2026-08-02 review, MINOR 7): it is a well-formed name that
+	// is reserved, not a malformed one, and the generic message sent the
+	// operator looking for a typo. It also keeps this refusal pinned to the
+	// RESERVATION — with the reservation gone, the existence rail below would
+	// still refuse "default" for an unrelated reason and a test asserting
+	// only "refused" would not notice. Same wording as checkEnvironmentFlag's
+	// (appconfig_cli.go), which every `carlos env`/`secrets` verb uses.
+	if *environment == "default" {
+		log.Fatal(`route: -environment default is refused: "default" already names the base bundle ` +
+			"(config.json) every route gets when nothing is bound — use \"-environment -\" to clear a binding back to it")
+	}
+	if *environment != "" && !envClear && !appconfig.ValidEnvironmentName(*environment) {
+		log.Fatalf("route: %q is not a valid environment name — want [a-z0-9-]{1,32}", *environment)
+	}
+	// resolvedEnv is what actually lands in the registry column: "" either
+	// because -environment was never given (untouched — see the write step)
+	// or because it was explicitly cleared.
+	resolvedEnv := *environment
+	if envClear {
+		resolvedEnv = ""
 	}
 
 	r, err := registry.Open(*regPath)
@@ -276,7 +341,7 @@ func runRoute(args []string) {
 				// in one command is a different, riskier operation than
 				// "move this app's ordinary routes" — Platform routes stay
 				// opt-in, one -host at a time. (Platform+Canary routes are
-				// refused even via -host — see platformCanaryOwnsChannel,
+				// refused even via -host — see platformCanaryOwnedRow,
 				// applied structurally below for every candidate, not just
 				// here — so this exclusion is belt-and-braces for those, but
 				// load-bearing for a plain Platform apex.)
@@ -290,10 +355,11 @@ func runRoute(args []string) {
 		}
 	}
 
-	// Pass 1: resolve every candidate's rail WITHOUT writing anything. A
+	// Pass 1: resolve every candidate's rail(s) WITHOUT writing anything. A
 	// check-then-write-per-route loop can leave an -app bulk half-repointed
 	// if a later route fails after earlier ones already wrote (CRITICAL 1) —
-	// so every route's verdict is known before the first write happens.
+	// so every route's verdict, on EVERY axis touched, is known before the
+	// first write happens.
 	//
 	// The Platform+Canary refusal is decided HERE, for every candidate,
 	// rather than only in the -host branch above — a shared function both
@@ -301,7 +367,8 @@ func runRoute(args []string) {
 	// reach a Platform+Canary route today (-app already excludes every
 	// Platform route). See runRoute's doc comment for why this refusal has
 	// no override and applies to ANY channel change, not only leaving
-	// canary/*.
+	// canary/* — and why it is Channel-specific, never blocking the
+	// -environment axis.
 	type verdictKind int
 	const (
 		vNeedsCheck    verdictKind = iota // routeVersionCheck resolves this below
@@ -317,68 +384,158 @@ func runRoute(args []string) {
 		kind verdictKind
 		note string
 	}
-	verdicts := make([]verdict, len(candidates))
-	anyNeedsCheck := false
-	for i, rt := range candidates {
-		from := rt.Channel
-		if from == "" {
-			from = "stable"
-		}
-		switch {
-		case from == *channel:
-			verdicts[i] = verdict{rt: rt, from: from, kind: vNoop}
-		case platformCanaryOwnsChannel(rt):
-			verdicts[i] = verdict{rt: rt, from: from, kind: vPlatformOwned, note: fmt.Sprintf(
-				"Platform+Canary route on %s — its channel is derived and re-asserted by the domains\n"+
-					"reconciler's canary-minting pass (internal/domains/reconcile.go), which is idempotent via a\n"+
-					"check on THIS route's own Channel column; any change here is silently reverted on the next\n"+
-					"reconcile pass. This verb does not own this column", from)}
-		default:
-			verdicts[i] = verdict{rt: rt, from: from, kind: vNeedsCheck}
-			anyNeedsCheck = true
-		}
-	}
-	if anyNeedsCheck {
-		// Resolved once, the same way verifyMigratedPointers does:
-		// byte/version comparison needs the public key, not the signing key
-		// — this verb never writes a release object, only the registry row.
-		// A run needing no check at all (every candidate a no-op or
-		// Platform+Canary-refused) never reaches here, so it needs no
-		// store/pubkey configured.
-		var pub ed25519.PublicKey
-		if b := strings.TrimSpace(os.Getenv("CARLOS_RELEASE_PUBKEY")); b != "" {
-			if p, perr := release.ParsePublicKey(b, "CARLOS_RELEASE_PUBKEY"); perr == nil {
-				pub = p
+	// chanVerdicts stays nil (len 0) when -channel was not given, so every
+	// loop below that ranges over it is naturally a no-op — that IS the
+	// "channel axis untouched" state, not a special case to guard against.
+	var chanVerdicts []verdict
+	if *channel != "" {
+		chanVerdicts = make([]verdict, len(candidates))
+		anyNeedsCheck := false
+		for i, rt := range candidates {
+			from := rt.Channel
+			if from == "" {
+				from = "stable"
 			}
-		}
-		var store release.Store
-		if pub != nil {
-			store = openStore()
-		}
-		ctx := context.Background()
-		for i := range verdicts {
-			if verdicts[i].kind != vNeedsCheck {
-				continue
-			}
-			rt := verdicts[i].rt
-			note, safe, overridable := routeVersionCheck(ctx, store, pub, release.RouteAccount(rt), rt, verdicts[i].from, *channel)
-			verdicts[i].note = note
 			switch {
-			case safe:
-				verdicts[i].kind = vSafe
-			case overridable:
-				verdicts[i].kind = vVersionChange
+			case from == *channel:
+				chanVerdicts[i] = verdict{rt: rt, from: from, kind: vNoop}
+			case platformCanaryOwnedRow(rt):
+				chanVerdicts[i] = verdict{rt: rt, from: from, kind: vPlatformOwned, note: fmt.Sprintf(
+					"Platform+Canary route on %s — its channel is derived and re-asserted by the domains\n"+
+						"reconciler's canary-minting pass (internal/domains/reconcile.go), which is idempotent via a\n"+
+						"check on THIS route's own Channel column; any change here is silently reverted on the next\n"+
+						"reconcile pass. This verb does not own this column", from)}
 			default:
-				verdicts[i].kind = vUnproven
+				chanVerdicts[i] = verdict{rt: rt, from: from, kind: vNeedsCheck}
+				anyNeedsCheck = true
+			}
+		}
+		if anyNeedsCheck {
+			// Resolved once, the same way verifyMigratedPointers does:
+			// byte/version comparison needs the public key, not the signing key
+			// — this verb never writes a release object, only the registry row.
+			// A run needing no check at all (every candidate a no-op or
+			// Platform+Canary-refused) never reaches here, so it needs no
+			// store/pubkey configured.
+			var pub ed25519.PublicKey
+			if b := strings.TrimSpace(os.Getenv("CARLOS_RELEASE_PUBKEY")); b != "" {
+				if p, perr := release.ParsePublicKey(b, "CARLOS_RELEASE_PUBKEY"); perr == nil {
+					pub = p
+				}
+			}
+			var store release.Store
+			if pub != nil {
+				store = openStore()
+			}
+			ctx := context.Background()
+			for i := range chanVerdicts {
+				if chanVerdicts[i].kind != vNeedsCheck {
+					continue
+				}
+				rt := chanVerdicts[i].rt
+				note, safe, overridable := routeVersionCheck(ctx, store, pub, release.RouteAccount(rt), rt, chanVerdicts[i].from, *channel)
+				chanVerdicts[i].note = note
+				switch {
+				case safe:
+					chanVerdicts[i].kind = vSafe
+				case overridable:
+					chanVerdicts[i].kind = vVersionChange
+				default:
+					chanVerdicts[i].kind = vUnproven
+				}
 			}
 		}
 	}
 
-	// Pass 2: any refusal aborts the WHOLE batch — print every one, write
-	// nothing.
+	// The environment rail: an existence check against the bucket, via the
+	// same Store the channel rail uses (unavailable store fails closed
+	// exactly like the channel rail's missing-pubkey/missing-store cases —
+	// openStore's own log.Fatal). No override exists for a missing bundle:
+	// unlike a version mismatch, there is no "I know it's different, do it
+	// anyway" reading of binding a route to config that isn't there.
+	type envVerdictKind int
+	const (
+		eNoop          envVerdictKind = iota // already bound to the target
+		eWillWrite                           // clearing, or the bundle exists — proceed
+		eMissing                             // named but absent in the bucket — refuse, no override
+		ePlatformOwned                       // Platform+Canary: the reconciler owns this row, never overridable
+	)
+	type envVerdict struct {
+		rt   registry.Route
+		from string
+		kind envVerdictKind
+		note string
+	}
+	var envVerdicts []envVerdict
+	if *environment != "" {
+		envVerdicts = make([]envVerdict, len(candidates))
+		var store release.Store
+		// existsByApp caches one ListEnvironments call per distinct
+		// (account, app) among the candidates (an -app -account all sweep can
+		// span several accounts), mirroring the channel rail's "resolve once"
+		// pattern — never opened at all when every candidate is already bound
+		// to the target or the operator is clearing (envClear needs no bucket
+		// check per the doc comment above). The key is BOTH halves of the
+		// query it caches: keyed on account alone (2026-08-02 review, MINOR
+		// 6) it would approve a bundle that exists for a different app in the
+		// same account. Unreachable today — -app fixes rt.App and -host has
+		// one candidate — which is exactly why it is worth keying correctly
+		// now rather than after a future widening.
+		existsByApp := map[string]map[string]bool{}
+		ctx := context.Background()
+		for i, rt := range candidates {
+			from := rt.Environment
+			switch {
+			case from == resolvedEnv:
+				envVerdicts[i] = envVerdict{rt: rt, from: from, kind: eNoop}
+			case platformCanaryOwnedRow(rt):
+				// Refused on the same terms as the channel axis, and for the
+				// same structural reason: the reconciler rebuilds this row.
+				// Placed before envClear so CLEARING is refused too — a
+				// half-owned column would be the worst of both.
+				envVerdicts[i] = envVerdict{rt: rt, from: from, kind: ePlatformOwned, note: "Platform+Canary route — its whole row is rebuilt by the domains\n" +
+					"reconciler's canary-minting pass (internal/domains/reconcile.go) whenever that pass's `followed`\n" +
+					"check goes false, from values it derives itself. This verb does not own this row.\n" +
+					"A binding already on such a route (made before this rail existed) survives re-mints and cannot be\n" +
+					"cleared here either: `carlos remove " + rt.Host + "` and let the next reconcile pass re-mint it clean"}
+			case envClear:
+				envVerdicts[i] = envVerdict{rt: rt, from: from, kind: eWillWrite}
+			default:
+				acct := release.RouteAccount(rt)
+				ck := acct + "/" + rt.App
+				names, cached := existsByApp[ck]
+				if !cached {
+					if store == nil {
+						store = openStore()
+					}
+					list, lerr := appconfig.ListEnvironments(ctx, store, acct, rt.App)
+					if lerr != nil {
+						log.Fatalf("route: list environments for %s/%s: %v", acct, rt.App, lerr)
+					}
+					names = make(map[string]bool, len(list))
+					for _, n := range list {
+						names[n] = true
+					}
+					existsByApp[ck] = names
+				}
+				if names[*environment] {
+					envVerdicts[i] = envVerdict{rt: rt, from: from, kind: eWillWrite}
+				} else {
+					envVerdicts[i] = envVerdict{rt: rt, from: from, kind: eMissing, note: fmt.Sprintf(
+						"environment %q does not exist for %s/%s — create it first with `carlos env set -app %s -environment %s ...`",
+						*environment, acct, rt.App, rt.App, *environment)}
+				}
+			}
+		}
+	}
+
+	// Pass 2: any refusal, on EITHER axis, aborts the WHOLE batch — print
+	// every one, write nothing. This is what makes the combined
+	// -channel/-environment invocation atomic: neither axis's write call
+	// below is reached unless every candidate cleared both rails.
 	var refusals []string
 	var toWrite []string
-	for _, v := range verdicts {
+	for _, v := range chanVerdicts {
 		switch v.kind {
 		case vNoop:
 			// handled in the final print loop
@@ -399,40 +556,101 @@ func runRoute(args []string) {
 				v.rt.Host, v.note))
 		}
 	}
+	var envToWrite []string
+	for _, v := range envVerdicts {
+		switch v.kind {
+		case eNoop:
+			// handled in the final print loop
+		case eWillWrite:
+			envToWrite = append(envToWrite, v.rt.Host)
+		case eMissing:
+			refusals = append(refusals, fmt.Sprintf("%s: %s", v.rt.Host, v.note))
+		case ePlatformOwned:
+			refusals = append(refusals, fmt.Sprintf(
+				"%s: %s — no flag overrides a row this verb does not own", v.rt.Host, v.note))
+		}
+	}
 	if len(refusals) > 0 {
 		for _, msg := range refusals {
 			fmt.Fprintln(os.Stderr, msg)
 		}
-		fmt.Fprintf(os.Stderr, "route: %d of %d route(s) refused — nothing written\n", len(refusals), len(verdicts))
+		fmt.Fprintf(os.Stderr, "route: %d of %d route(s) refused — nothing written\n", len(refusals), len(candidates))
 		os.Exit(1)
 	}
 
-	if len(toWrite) > 0 && !*dryRun {
-		if err := r.SetChannels(toWrite, *channel); err != nil {
-			log.Fatalf("route: write: %v — nothing written; the batch is one transaction", err)
+	switch {
+	case *channel != "" && *environment != "":
+		// Combined: one transaction, both columns, for every candidate that
+		// cleared both rails above — including per-axis no-ops, which is
+		// harmless (an UPDATE to the value already there) and keeps this
+		// branch from having to reconcile two possibly-different host lists
+		// into one atomic write.
+		if !*dryRun {
+			hosts := make([]string, len(candidates))
+			for i, rt := range candidates {
+				hosts[i] = rt.Host
+			}
+			if err := r.SetChannelsAndEnvironments(hosts, *channel, resolvedEnv); err != nil {
+				log.Fatalf("route: write: %v — nothing written; the batch is one transaction", err)
+			}
+		}
+	case *channel != "":
+		if len(toWrite) > 0 && !*dryRun {
+			if err := r.SetChannels(toWrite, *channel); err != nil {
+				log.Fatalf("route: write: %v — nothing written; the batch is one transaction", err)
+			}
+		}
+	case *environment != "":
+		if len(envToWrite) > 0 && !*dryRun {
+			if err := r.SetEnvironments(envToWrite, resolvedEnv); err != nil {
+				log.Fatalf("route: write: %v — nothing written; the batch is one transaction", err)
+			}
 		}
 	}
+
 	prefix := ""
 	if *dryRun {
 		prefix = "(dry run) "
 	}
-	for _, v := range verdicts {
-		if v.kind == vNoop {
-			fmt.Printf("%s: already following %s — nothing to do\n", v.rt.Host, *channel)
-			continue
+	envLabel := func(e string) string {
+		if e == "" {
+			return "default"
 		}
-		fmt.Printf("%s%s: %s -> %s (%s)\n", prefix, v.rt.Host, v.from, *channel, v.note)
+		return e
+	}
+	for i := range candidates {
+		if chanVerdicts != nil {
+			v := chanVerdicts[i]
+			if v.kind == vNoop {
+				fmt.Printf("%s: already following %s — nothing to do\n", v.rt.Host, *channel)
+			} else {
+				fmt.Printf("%s%s: %s -> %s (%s)\n", prefix, v.rt.Host, v.from, *channel, v.note)
+			}
+		}
+		if envVerdicts != nil {
+			v := envVerdicts[i]
+			if v.kind == eNoop {
+				fmt.Printf("%s: environment already %s — nothing to do\n", v.rt.Host, envLabel(resolvedEnv))
+			} else {
+				fmt.Printf("%s%s: environment %s -> %s\n", prefix, v.rt.Host, envLabel(v.from), envLabel(resolvedEnv))
+			}
+		}
 	}
 }
 
-// platformCanaryOwnsChannel reports whether the domains reconciler, not this
-// verb, owns rt's Channel column: true for any Platform+Canary route. See
-// runRoute's doc comment for why — the canary-minting pass in
-// internal/domains/reconcile.go is idempotent via `followed`, a check
-// computed from THIS column, not from the `byHost` map the same loop also
-// sets but never reads for that purpose, so ANY change here (not only a move
-// off canary/*) is silently reverted on the next reconcile pass.
-func platformCanaryOwnsChannel(rt registry.Route) bool {
+// platformCanaryOwnedRow reports whether the domains reconciler, not this
+// verb, owns rt's row: true for any Platform+Canary route. See runRoute's doc
+// comment for why — the canary-minting pass in internal/domains/reconcile.go
+// is idempotent via `followed`, a check computed from THAT ROUTE'S OWN
+// Channel column, not from the `byHost` map the same loop also sets but never
+// reads for that purpose. Any change to the channel (not only a move off
+// canary/*) makes `followed` false, and the next pass re-Upserts the whole
+// row from mintedRoute's derived values.
+//
+// One function, both axes: -channel because the reconciler re-derives that
+// column, -environment because it rebuilds the row the column lives on
+// (2026-08-02 review, IMPORTANT 4).
+func platformCanaryOwnedRow(rt registry.Route) bool {
 	return rt.Platform && rt.Canary
 }
 
