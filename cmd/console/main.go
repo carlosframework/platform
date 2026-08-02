@@ -126,6 +126,7 @@ func serve() {
 		Releases:   openStore(),
 		ReleasePub: pub,
 		Key:        key,
+		EdgeIPs:    edgeIPs(),
 	}, st)
 	if err != nil {
 		log.Fatal(err)
@@ -158,6 +159,21 @@ func openStore() release.Store {
 	}
 	log.Fatal("set CARLOS_DEPLOYMENT_BUCKET (S3) or CARLOS_DEPLOYMENT_DIR (local)")
 	return nil
+}
+
+// edgeIPs parses PLATFORM_EDGE_IPS (comma-separated) — the SAME variable the
+// agent's domains reconcile loop reads, so the console's point-your-DNS-here
+// guidance and the agent's DNS health checks can never name different
+// addresses. Unset is legal: guidance falls back to naming "this
+// deployment's edge IP" in prose.
+func edgeIPs() []string {
+	var out []string
+	for _, ip := range strings.Split(os.Getenv("PLATFORM_EDGE_IPS"), ",") {
+		if ip = strings.TrimSpace(ip); ip != "" {
+			out = append(out, ip)
+		}
+	}
+	return out
 }
 
 func envOr(k, def string) string {

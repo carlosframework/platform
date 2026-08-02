@@ -24,8 +24,53 @@ import (
 type AppView struct {
 	App      string
 	Routes   []RouteView
+	Domains  []DomainView
 	Channels []ChannelView
 	Canaries []CanaryView
+}
+
+// DomainView is one row of the app page's Domains table — the product
+// surface for what routes always were. Unknowns stay empty strings here and
+// render as the em-dash convention; Guidance is non-empty ONLY for a custom
+// domain that isn't pointing at this deployment yet.
+type DomainView struct {
+	Domain, Type, DNS, TLS string
+	Guidance               string
+}
+
+// domainView folds one registry route into its Domains row. edgeIPs is the
+// console's PLATFORM_EDGE_IPS (nil = unknown; guidance then names "this
+// deployment's edge IP" rather than inventing an address).
+func domainView(rt registry.Route, edgeIPs []string) DomainView {
+	typ := "custom"
+	if rt.Platform {
+		typ = "platform"
+	}
+	// Canary labeling is preserved: a canary follower's row says so, right
+	// in its type cell, whichever type it is.
+	if strings.HasPrefix(rt.Channel, "canary/") {
+		typ += " · " + rt.Channel
+	}
+	// TLS: the route's status is the issuance signal (issuing/ready/failed);
+	// a known cert expiry adds the renew-by date.
+	tls := rt.Status
+	if tls == "" {
+		tls = "ready" // registry contract: empty status means ready
+	}
+	if rt.CertExpiresAt > 0 {
+		tls += " · renews " + time.Unix(rt.CertExpiresAt, 0).UTC().Format("2006-01-02")
+	}
+	dv := DomainView{Domain: rt.Host, Type: typ, DNS: rt.DNSStatus, TLS: tls}
+	// Guidance only for custom + non-pointing: platform domains are ours to
+	// fix, and a pointing custom domain needs no pointing instructions.
+	if !rt.Platform && rt.DNSStatus != "pointing" {
+		target := "this deployment's edge IP"
+		if len(edgeIPs) > 0 {
+			target = strings.Join(edgeIPs, ", ")
+		}
+		dv.Guidance = "Point an A record for " + rt.Host + " at " + target + ". Checks run every few minutes."
+	}
+	return dv
 }
 
 // CanaryView is one canary on the app page: a canary/<name> channel plus
@@ -96,9 +141,10 @@ func openRegistry(path string) (*registry.Registry, error) {
 
 // Assemble builds the view for the given (owned) apps: routes from the
 // registry at regPath, channels from the release store s verified against
-// pub. Every app in apps gets an AppView, even an empty one; per-channel
-// failures degrade to ChannelView.Err.
-func Assemble(regPath string, s release.Store, pub ed25519.PublicKey, apps []string) ([]AppView, error) {
+// pub, Domains rows with guidance targeting edgeIPs (nil = unknown). Every
+// app in apps gets an AppView, even an empty one; per-channel failures
+// degrade to ChannelView.Err.
+func Assemble(regPath string, s release.Store, pub ed25519.PublicKey, apps []string, edgeIPs []string) ([]AppView, error) {
 	ctx := context.Background()
 	reg, err := openRegistry(regPath)
 	if err != nil {
@@ -109,6 +155,7 @@ func Assemble(regPath string, s release.Store, pub ed25519.PublicKey, apps []str
 		return nil, err
 	}
 	byApp := map[string][]RouteView{}
+	domainsByApp := map[string][]DomainView{}
 	for _, rt := range routes {
 		ch := rt.Channel
 		if ch == "" {
@@ -118,6 +165,7 @@ func Assemble(regPath string, s release.Store, pub ed25519.PublicKey, apps []str
 			Host: rt.Host, Kind: rt.Kind, Status: rt.Status,
 			Version: rt.Version, Channel: ch, Hibernate: rt.Hibernate,
 		})
+		domainsByApp[rt.App] = append(domainsByApp[rt.App], domainView(rt, edgeIPs))
 	}
 	now := time.Now()
 	sorted := append([]string(nil), apps...)
@@ -133,6 +181,7 @@ func Assemble(regPath string, s release.Store, pub ed25519.PublicKey, apps []str
 		out = append(out, AppView{
 			App:      app,
 			Routes:   byApp[app], // List orders by host already
+			Domains:  domainsByApp[app],
 			Channels: channels,
 			Canaries: assembleCanaries(channels, byApp[app]),
 		})
