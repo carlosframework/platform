@@ -53,8 +53,27 @@ Instead: **the id is minted once, into the bucket**, at
 
 ```json
 {"id": 3, "sqid": "bad", "name": "Kass",
- "created_at": "2026-08-02T09:00:00Z"}
+ "created_at": "2026-08-02T09:00:00Z",
+ "owner": "paul@keymail.dev"}
 ```
+
+**`owner` (added 2026-08-02, after the migration ran).** `carlos accounts
+create` recorded an owner nowhere at all, so the accounts kass and keymail
+were migrated into had no members — and membership *is* authorization, so
+the operator could not open either of them in the console. The manifest now
+carries the intended first owner and the console's materialization pass
+turns it into an owner membership. The field is **additive**: absent means
+ownerless, which is what every earlier manifest is and stays. It fills a
+**vacancy only** — an account that already has an owner is left untouched,
+because the manifest is written once and re-read on every console start, and
+an instruction re-applied forever is a standing grant, not a creation
+record. `-owner` is required on `accounts create`.
+
+This is also why the owner lives in the bucket rather than in a flag that
+tells the operator to run `console member -add` afterwards: the carlos binary
+must never open the console's database (console state is the console's
+authority, like grants), and a follow-up step only works if somebody runs it
+— which is precisely the step that got skipped.
 
 The registry only ever *materializes* what the bucket says — it never
 assigns. The bucket is the control plane; identity belongs there like

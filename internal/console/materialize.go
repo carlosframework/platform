@@ -51,11 +51,28 @@ func MaterializeAccounts(ctx context.Context, s release.Store, st *Store) (int, 
 			continue
 		}
 		// Cheap short-circuit, and the reason a steady-state pass does no
-		// writes at all: the console usually already knows every account.
-		if a, err := st.AccountBySqid(sqid); err != nil {
+		// writes and no object reads at all: the console usually already knows
+		// every account, AND somebody owns it.
+		//
+		// "and somebody owns it" is not belt-and-braces — it is the upgrade path
+		// for a live failure. The flagship materialized kass's and keymail's
+		// accounts with a console that had no notion of a manifest owner, so
+		// their rows exist with no members and the operator could not open
+		// either. Short-circuiting on existence alone would leave exactly those
+		// two accounts stranded forever, and fix only accounts created after the
+		// deploy.
+		existing, err := st.AccountBySqid(sqid)
+		if err != nil {
 			return n, err
-		} else if a != nil {
-			continue
+		}
+		if existing != nil {
+			owned, err := st.HasOwner(existing.ID)
+			if err != nil {
+				return n, err
+			}
+			if owned {
+				continue
+			}
 		}
 		body, _, err := s.Get(ctx, key)
 		if err != nil {
@@ -76,21 +93,59 @@ func MaterializeAccounts(ctx context.Context, s release.Store, st *Store) (int, 
 		if created.IsZero() {
 			created = time.Now()
 		}
-		added, err := st.EnsureAccount(m.ID, m.Sqid, m.Name, created)
-		if err != nil {
-			return n, err
+		if existing == nil {
+			added, err := st.EnsureAccount(m.ID, m.Sqid, m.Name, created)
+			if err != nil {
+				return n, err
+			}
+			if !added {
+				// The sqid was free but the id was not: some other row already
+				// holds it. Loud, because two accounts cannot share an id and one
+				// of these two is wrong.
+				log.Printf("console: did not materialize %s: account id %d is already taken here", key, m.ID)
+				continue
+			}
+			log.Printf("console: materialized account %s (%s) from the bucket", m.Sqid, m.Name)
+			n++
 		}
-		if !added {
-			// The sqid was free but the id was not: some other row already
-			// holds it. Loud, because two accounts cannot share an id and one
-			// of these two is wrong.
-			log.Printf("console: did not materialize %s: account id %d is already taken here", key, m.ID)
-			continue
-		}
-		log.Printf("console: materialized account %s (%s) from the bucket", m.Sqid, m.Name)
-		n++
+		materializeOwner(st, key, m, created)
 	}
 	return n, nil
+}
+
+// materializeOwner turns the manifest's `owner` into the account's first owner
+// membership — the console half of the fix for `carlos accounts create` making
+// unreachable accounts (see Store.AdoptManifestOwner for the production
+// failure this comes from).
+//
+// Identity and authority stay SEPARATE decisions, which is why this runs after
+// the account row rather than inside EnsureAccount: an old manifest with no
+// owner materializes exactly as it always did, and a manifest with an owner
+// keymail could never authenticate still yields a perfectly good account. One
+// unusable string must not hide an account from the console entirely.
+//
+// Best-effort and never fatal, like the rest of this pass: an account that
+// materialized but could not be given its owner is recoverable with `console
+// member -add`, whereas a console that refuses to boot is not.
+func materializeOwner(st *Store, key string, m accountManifest, created time.Time) {
+	owner := domains.NormalizeAddress(m.Owner)
+	if owner == "" {
+		return // ownerless by design: every manifest written before the field existed
+	}
+	if !domains.ValidAddress(owner) {
+		log.Printf("console: %s names owner %q, which is not a keymail address — "+
+			"materializing the account without it; give it one with `console member -add <address> %s -role owner`",
+			key, m.Owner, m.Sqid)
+		return
+	}
+	adopted, err := st.AdoptManifestOwner(m.ID, owner, created)
+	if err != nil {
+		log.Printf("console: could not adopt %s as owner of %s: %v", owner, m.Sqid, err)
+		return
+	}
+	if adopted {
+		log.Printf("console: %s is the owner of %s (%s), from the account manifest", owner, m.Sqid, m.Name)
+	}
 }
 
 // materializeQuietly is the call site every entry point actually wants: catch

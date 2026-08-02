@@ -30,8 +30,12 @@ import (
 const accountsUsage = `usage: carlos accounts <create|list|migrate>
 
   create -name <name>            mint an account: the next free id, its
-                                 frozen sqid, and the bucket manifest every
-                                 box materializes identity from
+         -owner <address>        frozen sqid, and the bucket manifest every
+                                 box materializes identity from. -owner is
+                                 required and is recorded in the manifest —
+                                 the console materializes it into the first
+                                 owner membership, because an account with no
+                                 members cannot be reached at all
   list                           sqid, name, and app count
   migrate -app <a> -to <sqid>    copy an app's objects to the account-
                                  qualified prefix and re-stamp its routes
@@ -64,13 +68,57 @@ func RunAccounts(args []string) {
 	}
 }
 
+// runAccountsCreate mints an account — and, since a live failure, never an
+// OWNERLESS one.
+//
+// What happened, in production, migrating the flagship: this verb wrote the
+// bucket manifest and the registry row and recorded an owner nowhere at all.
+// Membership IS authorization in the accounts model, so after kass and keymail
+// were migrated into their new accounts the operator could not reach either of
+// them in the console. The accounts existed, held the apps, had no members, and
+// nothing in the output said what to do about it — the only door was a `console
+// member -add <address> <sqid> -role owner` somebody had to already know.
+//
+// So -owner is REQUIRED. Not defaulted, not inferred from the invoking shell
+// user: an account's first owner can promote and roll back everything in it,
+// and guessing who that is would be minting authority. Missing means refusing,
+// by name, before anything is written.
+//
+// Where the owner is RECORDED is the interesting half. The carlos binary must
+// not open the console's database — that boundary is deliberate and was
+// enforced in an earlier review; console state is the console's authority,
+// exactly like grants. So the owner goes into the account MANIFEST, which is
+// already the one object account identity crosses on, and the console's own
+// materialization pass turns it into an owner membership
+// (console.MaterializeAccounts → Store.AdoptManifestOwner). The bucket is the
+// control plane, so a CLI-created account and a console-created one converge on
+// the same end state instead of on two different ones. Printing a follow-up
+// command instead would have left the same gap the operator just fell into: a
+// step that only works if somebody runs it.
 func runAccountsCreate(args []string) {
 	fs := flag.NewFlagSet("accounts create", flag.ExitOnError)
 	regPath := fs.String("registry", defaultRegistry(), "registry database")
 	name := fs.String("name", "", "account name (free text, need not be unique)")
+	owner := fs.String("owner", "", "keymail address of the account's first owner (required)")
 	fs.Parse(args)
 	if strings.TrimSpace(*name) == "" {
-		log.Fatal("usage: carlos accounts create -name <name>")
+		log.Fatal("usage: carlos accounts create -name <name> -owner <address>")
+	}
+	// Normalized and shape-checked with the console's own rule
+	// (domains.ValidAddress, which console.ValidAddress delegates to), so an
+	// address this verb accepts is one the sign-in form accepts too. The
+	// memberships key is literal text with no COLLATE NOCASE: an owner recorded
+	// as "Paul@Keymail.dev" would be a membership the real session never
+	// matches — recorded, and still unable to get in.
+	ownerAddr := domains.NormalizeAddress(*owner)
+	if ownerAddr == "" {
+		log.Fatal("accounts create: -owner <address> is required.\n" +
+			"An account with no owner is unreachable through the console — membership IS\n" +
+			"authorization, so an account with no members has no door, whatever apps are in it.\n" +
+			"  carlos accounts create -name <name> -owner <address>")
+	}
+	if !domains.ValidAddress(ownerAddr) {
+		log.Fatalf("accounts create: %q is not a keymail address — expected <user>@<host>, e.g. paul@keymail.dev", *owner)
 	}
 	store := openStore()
 	// The bucket first, and not just for ordering: the manifest write IS the
@@ -78,7 +126,7 @@ func runAccountsCreate(args []string) {
 	// with a create-only Put, so this CLI and a console minting at the same
 	// moment cannot land on the same id — and the registry, which only ever
 	// materializes what the bucket says, never has to assign anything.
-	id, sqid, err := domains.MintAccount(context.Background(), store, *name, time.Now())
+	id, sqid, err := domains.MintAccount(context.Background(), store, *name, ownerAddr, time.Now())
 	if err != nil {
 		log.Fatalf("accounts create: %v", err)
 	}
@@ -90,8 +138,13 @@ func runAccountsCreate(args []string) {
 	if err := r.PutAccount(id, sqid, *name); err != nil {
 		log.Fatalf("accounts create: materialize: %v", err)
 	}
-	fmt.Printf("created account %q\n  id:   %d\n  sqid: %s\n", *name, id, sqid)
+	fmt.Printf("created account %q\n  id:    %d\n  sqid:  %s\n  owner: %s\n", *name, id, sqid, ownerAddr)
 	fmt.Printf("use it with: carlos ship -account %s -app <app> ...\n", sqid)
+	// Said out loud because the ordering is not obvious and the operator has
+	// just been bitten by its absence: the membership appears when the console
+	// next reads the bucket, not when this command returns.
+	fmt.Printf("\n%s becomes an owner when the console next materializes accounts from the\n"+
+		"bucket (on start, and before every `console member` command). Nothing else to run.\n", ownerAddr)
 }
 
 func runAccountsList(args []string) {

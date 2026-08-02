@@ -378,7 +378,7 @@ func (s *Server) currentAccount(ctx context.Context, addr string) (string, error
 // next rebuild — worse than a "new account" button that reports the outage.
 func (s *Server) mintAccount(ctx context.Context, name, ownerAddr string) (*Account, error) {
 	now := time.Now()
-	id, sqid, err := domains.MintAccount(ctx, s.cfg.Releases, name, now)
+	id, sqid, err := domains.MintAccount(ctx, s.cfg.Releases, name, ownerAddr, now)
 	if err != nil {
 		return nil, err
 	}
@@ -668,10 +668,14 @@ func (s *Server) handleContinue(w http.ResponseWriter, r *http.Request) {
 // (`console member`) must reject a typo with the SAME rule the web surface
 // uses — a membership created from the command line for an address the sign-in
 // form would refuse is a grant nobody can ever claim.
-func ValidAddress(a string) bool {
-	i := strings.LastIndex(a, "@")
-	return i > 0 && i < len(a)-1 && !strings.ContainsAny(a, " \t\r\n")
-}
+//
+// The rule itself now lives in internal/domains, next to the account manifest's
+// `owner` field, so `carlos accounts create -owner` can apply it too. The carlos
+// binary must never open the console's database, but it must not invent a
+// second definition of a valid address either: an address one tool accepts and
+// another refuses is exactly how an owner ends up recorded and unable to sign
+// in. Delegating keeps one rule with two doors, not two rules.
+func ValidAddress(a string) bool { return domains.ValidAddress(a) }
 
 // handleSignin starts the one-time OAuth ceremony: state + PKCE verifier in
 // a short-lived cookie, browser off to Keymail's consent page.

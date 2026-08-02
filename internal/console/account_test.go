@@ -74,7 +74,7 @@ func TestConsoleMintsSequentialIdsIntoTheBucket(t *testing.T) {
 	ctx := t.Context()
 	var last int64
 	for i := 0; i < 3; i++ {
-		id, sqid, err := domains.MintAccount(ctx, rel, "Account", time.Now())
+		id, sqid, err := domains.MintAccount(ctx, rel, "Account", "", time.Now())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -367,6 +367,71 @@ func TestBackfillPromotesNobodyWhenThereIsNoOperator(t *testing.T) {
 	}
 }
 
+// AdoptManifestOwner is how a bucket manifest's `owner` becomes a membership.
+// It only ever fills a VACANCY: the manifest names the account's first owner,
+// and once an account has one, membership is the console's business and a
+// re-read of a write-once object must not touch it.
+func TestAdoptManifestOwnerOnlyEverFillsAVacancy(t *testing.T) {
+	st := openTestStore(t)
+	now := time.Unix(1700000000, 0)
+
+	// The shape `carlos accounts create` leaves: a row with no members at all.
+	if _, err := st.EnsureAccount(3, "bac", "Kass", now); err != nil {
+		t.Fatal(err)
+	}
+	if owned, err := st.HasOwner(3); err != nil || owned {
+		t.Fatalf("HasOwner(fresh) = %v %v, want false", owned, err)
+	}
+	adopted, err := st.AdoptManifestOwner(3, "paul@keymail.dev", now)
+	if err != nil || !adopted {
+		t.Fatalf("AdoptManifestOwner = %v %v, want it to fill the vacancy", adopted, err)
+	}
+	if role, _ := st.Role(3, "paul@keymail.dev"); role != RoleOwner {
+		t.Errorf("role after adoption = %q, want owner", role)
+	}
+	// Idempotent: every console start re-reads the same manifest, so a second
+	// pass must report "nothing to do" rather than re-writing.
+	if adopted, err := st.AdoptManifestOwner(3, "paul@keymail.dev", now); err != nil || adopted {
+		t.Errorf("second adoption = %v %v, want false", adopted, err)
+	}
+
+	// An account that already has an owner is administered by the console now.
+	// A manifest naming somebody else must NOT hand them authority — that would
+	// make a write-once bucket object a standing grant, re-applied on every
+	// restart, exactly the shape of the backfill bug above.
+	if adopted, err := st.AdoptManifestOwner(3, "someone@keymail.dev", now); err != nil || adopted {
+		t.Errorf("adoption against an owned account = %v %v, want false", adopted, err)
+	}
+	if role, _ := st.Role(3, "someone@keymail.dev"); role != "" {
+		t.Errorf("a manifest gave %q to a stranger on an already-owned account", role)
+	}
+	if role, _ := st.Role(3, "paul@keymail.dev"); role != RoleOwner {
+		t.Errorf("the existing owner was changed to %q", role)
+	}
+}
+
+// The account has members but no OWNER — an invite was accepted (invites always
+// grant member) into an account `carlos accounts create` left ownerless. The
+// manifest's owner is the one the operator named, so they are promoted rather
+// than added twice.
+func TestAdoptManifestOwnerPromotesTheNamedMember(t *testing.T) {
+	st := openTestStore(t)
+	now := time.Unix(1700000000, 0)
+	if _, err := st.EnsureAccount(3, "bac", "Kass", now); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.AddMember(3, "paul@keymail.dev", RoleMember, now); err != nil {
+		t.Fatal(err)
+	}
+	adopted, err := st.AdoptManifestOwner(3, "paul@keymail.dev", now)
+	if err != nil || !adopted {
+		t.Fatalf("AdoptManifestOwner = %v %v, want the named member promoted", adopted, err)
+	}
+	if role, _ := st.Role(3, "paul@keymail.dev"); role != RoleOwner {
+		t.Errorf("role = %q, want owner", role)
+	}
+}
+
 // FOUND IN PRODUCTION, not in review — and it was undoing the migration it
 // ran alongside.
 //
@@ -447,7 +512,12 @@ func TestGrantHolderAdviceIsCopyPasteable(t *testing.T) {
 	for _, want := range []string{
 		"2 grant holders need accounts",
 		"dev@keymail.dev", "toy", "other", "sam@keymail.dev", "blog",
-		"carlos accounts create", "console member -add", "-role owner", "console migrate-app",
+		// The -owner flag is required, so advice that omits it is advice that
+		// fails when pasted. And the `console member -add … -role owner` step is
+		// gone: the manifest owner materializes into the membership, which is
+		// the point — a step an operator can skip is a step that produces an
+		// account nobody can open, as it did in production.
+		"carlos accounts create -name <name> -owner <address>", "console migrate-app",
 	} {
 		if !strings.Contains(msg, want) {
 			t.Errorf("advice does not mention %q: %s", want, msg)

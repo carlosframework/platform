@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/carlosframework/platform/internal/release"
@@ -26,6 +27,46 @@ type AccountManifest struct {
 	Sqid      string    `json:"sqid"`
 	Name      string    `json:"name"`
 	CreatedAt time.Time `json:"created_at"`
+	// Owner is the keymail address that should hold the first owner membership
+	// of this account. ADDITIVE and omitempty: every manifest written before
+	// this field existed has no owner and stays ownerless, exactly as it
+	// materialized before.
+	//
+	// It is here — in the bucket, not in a console table — because the bucket is
+	// the control plane, and this field exists to fix a PRODUCTION failure.
+	// `carlos accounts create` recorded an owner nowhere at all, so after kass
+	// and keymail were migrated into fresh accounts the operator could not reach
+	// either of them in the console: the account existed, had no members, and
+	// membership IS authorization. The only way in was hand-running `console
+	// member -add … -role owner`, which nothing told anybody to do.
+	//
+	// Putting it in the manifest rather than teaching the carlos binary to open
+	// the console database keeps a boundary that was deliberately drawn and
+	// enforced in review: console state is the console's authority. Every box
+	// that materializes this object converges on the same owner, so a
+	// CLI-created account and a console-created one end up in the same state
+	// instead of two.
+	//
+	// Always NORMALIZED (NormalizeAddress) before it is written: the console's
+	// memberships primary key is literal text, so an unnormalized address here
+	// would materialize a membership the real session can never match.
+	Owner string `json:"owner,omitempty"`
+}
+
+// NormalizeAddress is the one normalization every keymail address gets before
+// it is stored or compared: trimmed and lowercased. Defined here, next to the
+// manifest field that carries one, so the CLI can apply the console's rule
+// without importing — or opening — console state.
+func NormalizeAddress(a string) string { return strings.ToLower(strings.TrimSpace(a)) }
+
+// ValidAddress is the platform's one shape check on a keymail address:
+// <local>@<host>, no whitespace. console.ValidAddress delegates to it, so the
+// sign-in form, `console member -add` and `carlos accounts create -owner`
+// cannot drift into accepting different strings — an address one of them takes
+// and another refuses is a membership somebody can create and nobody can use.
+func ValidAddress(a string) bool {
+	i := strings.LastIndex(a, "@")
+	return i > 0 && i < len(a)-1 && !strings.ContainsAny(a, " \t\r\n")
 }
 
 // AccountManifestKey is where an account's identity lives in the bucket.
@@ -112,14 +153,28 @@ func NextAccountID(ctx context.Context, s release.Store) (int64, error) {
 // and that ordering is deliberate: a local row whose manifest never landed is
 // an account that vanishes on the next rebuild, while a manifest with no local
 // row is materialized back on the next pass.
-func MintAccount(ctx context.Context, s release.Store, name string, created time.Time) (int64, string, error) {
+//
+// owner is the address that should hold the account's first owner membership.
+// "" mints an ownerless account, which is what every pre-owner manifest is and
+// stays; anything else must be a usable keymail address, checked HERE rather
+// than at each caller because the manifest is written once and read forever —
+// a malformed owner would be permanent, and the id it consumed is not
+// reusable. The check happens before the first listing, so a refused mint
+// writes nothing at all.
+func MintAccount(ctx context.Context, s release.Store, name, owner string, created time.Time) (int64, string, error) {
+	owner = NormalizeAddress(owner)
+	if owner != "" && !ValidAddress(owner) {
+		return 0, "", fmt.Errorf("domains: %q is not a keymail address — expected <user>@<host>, e.g. paul@keymail.dev", owner)
+	}
 	for attempt := 0; attempt < mintAttempts; attempt++ {
 		id, err := NextAccountID(ctx, s)
 		if err != nil {
 			return 0, "", err
 		}
 		sqid := Sqid(id)
-		body, err := json.Marshal(AccountManifest{ID: id, Sqid: sqid, Name: name, CreatedAt: created.UTC()})
+		body, err := json.Marshal(AccountManifest{
+			ID: id, Sqid: sqid, Name: name, CreatedAt: created.UTC(), Owner: owner,
+		})
 		if err != nil {
 			return 0, "", err
 		}
