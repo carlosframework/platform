@@ -381,3 +381,133 @@ func TestMetricsFlushMergesExistingChunkAfterRestart(t *testing.T) {
 		t.Fatalf("chunk has %d samples, want 3 (2 pre-restart + 1 post-restart)", len(chunk.Samples))
 	}
 }
+
+// TestMetricsFlushMergesOldHourAfterRestartAcrossBoundary pins the
+// round-2 review fix: mergeExistingChunk must apply to EVERY hour this
+// process writes for the first time, not just whichever hour happens to be
+// "current" at the moment of the first flush. Reproduces the exact
+// scenario the review found: 58 pre-crash samples for hour 09, a restart
+// whose very first flush already spans the 09->10 boundary (so hour 09
+// lands in metricsFlush's "old" bucket on this process's first-ever write
+// to it) — the hour-09 chunk must still come out merged (59 samples, not
+// 2), and the day rollup's "09" entry must be computed from that merged
+// set, not just the post-restart tick.
+func TestMetricsFlushMergesOldHourAfterRestartAcrossBoundary(t *testing.T) {
+	ctx := context.Background()
+	store := release.NewDirStore(t.TempDir())
+	box := "box-a"
+
+	hour09Start := time.Date(2026, 8, 2, 9, 0, 0, 0, time.UTC)
+	preCrashCPU := 0.1
+	preCrash := make([]metrics.Sample, 0, 58)
+	for i := 0; i < 58; i++ {
+		v := preCrashCPU
+		preCrash = append(preCrash, metrics.Sample{
+			At:   hour09Start.Add(time.Duration(i) * time.Minute),
+			Host: metrics.HostSample{CPUFrac: &v},
+		})
+	}
+	if err := metrics.WriteRaw(ctx, store, metrics.RawChunk{
+		V: 1, Box: box, Hour: metrics.HourOf(hour09Start), Samples: preCrash,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Restart at 09:58: a fresh sampler whose buf, by the time of its
+	// first-ever flush, already holds one hour-09 tick and one hour-10
+	// tick — the flush call itself spans the boundary.
+	postRestartCPU := 0.2
+	sm := &sampler{buf: []metrics.Sample{
+		{At: time.Date(2026, 8, 2, 9, 58, 0, 0, time.UTC), Host: metrics.HostSample{CPUFrac: &postRestartCPU}},
+		{At: time.Date(2026, 8, 2, 10, 3, 0, 0, time.UTC), Host: metrics.HostSample{CPUFrac: &postRestartCPU}},
+	}}
+	now := time.Date(2026, 8, 2, 10, 3, 0, 0, time.UTC)
+	if err := metricsFlush(ctx, store, box, sm, now); err != nil {
+		t.Fatal(err)
+	}
+
+	body, _, err := store.Get(ctx, metrics.RawKey(box, metrics.HourOf(hour09Start)))
+	if err != nil {
+		t.Fatalf("hour-09 chunk missing: %v", err)
+	}
+	var chunk metrics.RawChunk
+	if err := json.Unmarshal(body, &chunk); err != nil {
+		t.Fatal(err)
+	}
+	if len(chunk.Samples) != 59 {
+		t.Fatalf("hour-09 chunk has %d samples, want 59 (58 pre-crash + 1 post-restart) — the pre-crash samples were clobbered", len(chunk.Samples))
+	}
+
+	dayBody, _, err := store.Get(ctx, metrics.DayKey(box, "2026-08-02"))
+	if err != nil {
+		t.Fatalf("day rollup missing: %v", err)
+	}
+	var day metrics.DayRollup
+	if err := json.Unmarshal(dayBody, &day); err != nil {
+		t.Fatal(err)
+	}
+	if n := day.Hours["09"].Host["cpu"].N; n != 59 {
+		t.Fatalf("day rollup hour 09 cpu N=%d, want 59 — the rollup must be computed from the merged set, not just the post-restart tick", n)
+	}
+}
+
+// TestAlertTickRetriesTransitionAfterPublishFailure pins the round-2 review
+// fix: a publish failure must NOT advance *st, so the next identical
+// observation reproduces the same transition and retries both the store
+// publish and the webhook post — committing *st unconditionally would
+// otherwise make Evaluate believe the rule is already firing, emit no
+// further events, and permanently swallow the alert.
+func TestAlertTickRetriesTransitionAfterPublishFailure(t *testing.T) {
+	ctx := context.Background()
+	box := "box-a"
+	rules := metrics.DefaultRules()
+	st := &metrics.AlertState{V: 1, Box: box, Rules: map[string]metrics.RuleState{}}
+	statePath := filepath.Join(t.TempDir(), "monitor", "alerts.json")
+
+	disk := 0.95
+	latest := metrics.Sample{
+		At:   time.Date(2026, 8, 2, 12, 0, 0, 0, time.UTC),
+		Host: metrics.HostSample{DiskFrac: &disk},
+	}
+
+	posts := 0
+	post := func(url string, body []byte) error {
+		posts++
+		return nil
+	}
+
+	failStore := &failingPutStore{Store: release.NewDirStore(t.TempDir())}
+	if err := alertTick(ctx, failStore, box, rules, st, latest, statePath, "http://example.test/webhook", post); err == nil {
+		t.Fatal("expected alertTick to return the publish error against a Put-always-fails store")
+	}
+	if st.Rules["disk"].Firing {
+		t.Fatal("st must NOT be mutated to firing when publish failed — the transition must remain pending for a retry")
+	}
+	if posts != 1 {
+		t.Errorf("posts = %d, want 1 (webhook still attempted despite the publish failure)", posts)
+	}
+
+	// Retry with the SAME observation against a working store: the pending
+	// transition must reproduce, publish, and post again.
+	workingStore := release.NewDirStore(t.TempDir())
+	if err := alertTick(ctx, workingStore, box, rules, st, latest, statePath, "http://example.test/webhook", post); err != nil {
+		t.Fatalf("retry against a working store: %v", err)
+	}
+	if !st.Rules["disk"].Firing {
+		t.Fatal("st must be firing after the retried publish succeeds")
+	}
+	if posts != 2 {
+		t.Errorf("posts = %d, want 2 (event re-emitted and re-posted on retry)", posts)
+	}
+	body, _, err := workingStore.Get(ctx, metrics.AlertKey(box))
+	if err != nil {
+		t.Fatalf("AlertKey must be published on the retry: %v", err)
+	}
+	var published metrics.AlertState
+	if err := json.Unmarshal(body, &published); err != nil {
+		t.Fatal(err)
+	}
+	if !published.Rules["disk"].Firing {
+		t.Errorf("published state disk rule not firing: %+v", published.Rules["disk"])
+	}
+}
