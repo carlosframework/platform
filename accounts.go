@@ -265,13 +265,21 @@ func runAccountsMigrate(args []string) {
 		fmt.Printf("stamped account %s on route %s\n", *to, rt.Host)
 	}
 
+	// The console keeps its OWN app→account row, and this binary deliberately
+	// does not open the console's database — console state is the console's
+	// authority, exactly like grants. So the move is not finished until the
+	// operator runs the box-side verb, and the exact command goes in the
+	// output rather than in a runbook somebody has to find.
+	followUp := fmt.Sprintf("console migrate-app -app %s -to %s", *app, *to)
 	if *dryRun {
 		fmt.Println("dry run: nothing was written")
+		fmt.Printf("\nafterwards, on the console's box: %s\n", followUp)
 		return
 	}
 	fmt.Printf("\n%s now lives under %s. The legacy objects at %s are UNTOUCHED —\n", *app, dst, src)
 	fmt.Println("verify first (every channel pointer resolves qualified, one adopt pass is a")
 	fmt.Println("no-op), and only then delete them by hand.")
+	fmt.Printf("\nThe console keeps its own app→account row: run this on the console's box to\ncomplete the move:\n\n    %s\n", followUp)
 }
 
 // resolveAccount turns a -account value into an account sqid: an exact sqid

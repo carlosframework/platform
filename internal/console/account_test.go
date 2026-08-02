@@ -220,6 +220,58 @@ func TestLastAccountRoundTrips(t *testing.T) {
 	}
 }
 
+// The console half of `carlos accounts migrate`: the app→account row moves,
+// and re-running is a no-op rather than an error — an operator who is not
+// sure whether the move landed must be able to just run it again.
+func TestMoveAppBetweenAccounts(t *testing.T) {
+	st := openTestStore(t)
+	now := time.Now()
+	if err := st.CreateAccount(OpsAccountID, opsSqid, "ops", "paul@keymail.dev", now); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateAccount(42, "cdef", "Kass", "paul@keymail.dev", now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.CreateAppIn(OpsAccountID, "kass", "paul@keymail.dev", now); err != nil {
+		t.Fatal(err)
+	}
+
+	if got, err := st.AppAccounts("kass"); err != nil || len(got) != 1 || got[0] != OpsAccountID {
+		t.Fatalf("AppAccounts = %v %v, want [1]", got, err)
+	}
+	if err := st.MoveApp("kass", OpsAccountID, 42); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := st.AppAccounts("kass"); len(got) != 1 || got[0] != 42 {
+		t.Fatalf("after move AppAccounts = %v, want [42]", got)
+	}
+	if apps, _ := st.AppsIn(OpsAccountID); len(apps) != 0 {
+		t.Errorf("app still in the source account: %v", apps)
+	}
+	// Idempotent: the row is already where it was asked to go.
+	if err := st.MoveApp("kass", OpsAccountID, 42); err != nil {
+		t.Fatalf("re-running the move must be a no-op: %v", err)
+	}
+	if got, _ := st.AppAccounts("kass"); len(got) != 1 || got[0] != 42 {
+		t.Fatalf("re-run changed things: %v", got)
+	}
+	// Moving onto a name the destination already holds is refused, not
+	// silently merged: two different apps would become one row.
+	if _, err := st.CreateAppIn(OpsAccountID, "kass", "paul@keymail.dev", now); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.MoveApp("kass", OpsAccountID, 42); err == nil {
+		t.Error("moving onto an existing name must fail")
+	}
+	if got, _ := st.AppAccounts("kass"); len(got) != 2 {
+		t.Errorf("refused move lost a row: %v", got)
+	}
+	// The app's other rows are untouched by a move of one of them.
+	if got, err := st.AppAccounts("nosuchapp"); err != nil || len(got) != 0 {
+		t.Errorf("AppAccounts(absent) = %v %v, want empty nil", got, err)
+	}
+}
+
 // Account names are deliberately not unique — identity is the sqid — and
 // AccountsFor must order deterministically (creation order) so "your first
 // membership" is a stable answer.

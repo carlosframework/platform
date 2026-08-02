@@ -293,6 +293,108 @@ func TestAccountNamesNeedNotBeUnique(t *testing.T) {
 	}
 }
 
+// The accounts table is DROPPED and rebuilt on upgrade — the one deliberate
+// exception to additive-only migrations, because its legacy rows carry the
+// assigned ids this whole change exists to stop trusting, and its
+// UNIQUE(name) would refuse two accounts both called "Blog". A drop is where
+// data quietly dies, so this pins exactly what survives and what does not:
+// the ROUTES (the registry's actual data) are untouched, ops comes back as
+// id 1 / sqid bab, and re-opening is clean and idempotent.
+func TestAccountsRebuildKeepsRoutesAndRestoresOps(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "registry.db")
+
+	// A registry in the pre-multi-account shape: the legacy accounts table
+	// (AUTOINCREMENT id, UNIQUE name) with rows, plus real route data.
+	first, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := first.sql.Exec(`DROP TABLE accounts`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := first.sql.Exec(`CREATE TABLE accounts (
+  id   INTEGER PRIMARY KEY AUTOINCREMENT,
+  name TEXT UNIQUE NOT NULL
+);`); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"ops", "paul@keymail.dev"} {
+		if _, err := first.sql.Exec(`INSERT INTO accounts (name) VALUES (?)`, name); err != nil {
+			t.Fatal(err)
+		}
+	}
+	routes := []Route{
+		{Host: "kass.training", Kind: "instance", App: "kass", Channel: "stable",
+			Version: "v1", Addr: "127.0.0.1:9000", DBPath: "/data/kass.db", Hibernate: true},
+		{Host: "site.example.com", Kind: "static", App: "site", Channel: "canary/x", Status: "ready"},
+	}
+	for _, rt := range routes {
+		if err := first.Upsert(rt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	first.Close()
+
+	// Two opens: the rebuild must be idempotent, so restarting twice neither
+	// rebuilds twice nor loses anything the second time.
+	for pass := 1; pass <= 2; pass++ {
+		r, err := Open(path)
+		if err != nil {
+			t.Fatalf("pass %d: open over the legacy shape: %v", pass, err)
+		}
+		id, name, err := r.AccountBySqid("bab")
+		if err != nil || id != 1 || name != "ops" {
+			t.Errorf("pass %d: ops = %d/%q (%v), want 1/ops", pass, id, name, err)
+		}
+		accts, err := r.Accounts()
+		if err != nil {
+			t.Fatal(err)
+		}
+		// The legacy assigned-id rows are deliberately NOT carried across:
+		// they are the bug. Everything but ops re-materializes from the
+		// bucket's own manifests on the next reconcile pass.
+		for _, a := range accts {
+			if a.Name == "paul@keymail.dev" {
+				t.Errorf("pass %d: a legacy assigned-id row survived: %+v", pass, a)
+			}
+		}
+		// The routes — the registry's actual data — are untouched.
+		got, err := r.List()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(got) != len(routes) {
+			t.Fatalf("pass %d: %d routes survived, want %d", pass, len(got), len(routes))
+		}
+		byHost := map[string]Route{}
+		for _, rt := range got {
+			byHost[rt.Host] = rt
+		}
+		for _, want := range routes {
+			g, ok := byHost[want.Host]
+			if !ok {
+				t.Errorf("pass %d: route %s vanished", pass, want.Host)
+				continue
+			}
+			if g.App != want.App || g.Channel != want.Channel || g.Version != want.Version ||
+				g.Addr != want.Addr || g.DBPath != want.DBPath || g.Hibernate != want.Hibernate ||
+				g.Kind != want.Kind {
+				t.Errorf("pass %d: route %s lost fields: %+v, want %+v", pass, want.Host, g, want)
+			}
+		}
+		// A materialized account survives the SECOND open: only the legacy
+		// shape is ever dropped, and it is gone after pass 1.
+		if pass == 1 {
+			if err := r.PutAccount(793481920157, "kqmvexample", "Kass"); err != nil {
+				t.Fatal(err)
+			}
+		} else if id, _, _ := r.AccountBySqid("kqmvexample"); id != 793481920157 {
+			t.Errorf("pass 2 dropped an account materialized after the rebuild (id %d)", id)
+		}
+		r.Close()
+	}
+}
+
 func TestDomainColumnsRoundTrip(t *testing.T) {
 	reg := openTestRegistry(t)
 	r := Route{Host: "kass.abs.oncarlos.com", Kind: "instance", App: "kass",

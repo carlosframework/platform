@@ -723,6 +723,13 @@ func TestAccountsCLI(t *testing.T) {
 		!strings.Contains(out, "apps/"+sqid+"/demo/channels/stable.json") {
 		t.Fatalf("dry run did not report the plan:\n%s", out)
 	}
+	// The move is not finished until the console's own app→account row moves,
+	// and this binary deliberately will not reach into the console's DB to do
+	// it — so it must tell the operator the exact command that does.
+	wantFollowUp := "console migrate-app -app demo -to " + sqid
+	if !strings.Contains(out, wantFollowUp) {
+		t.Fatalf("dry run does not name the console follow-up %q:\n%s", wantFollowUp, out)
+	}
 	after, err := store.List(ctx, "")
 	if err != nil {
 		t.Fatal(err)
@@ -733,7 +740,9 @@ func TestAccountsCLI(t *testing.T) {
 
 	// migrate for real: the qualified objects exist AND the legacy ones are
 	// still there — nothing in this plan deletes a legacy object.
-	run("accounts", "migrate", "-registry", regPath, "-app", "demo", "-to", sqid)
+	if out := run("accounts", "migrate", "-registry", regPath, "-app", "demo", "-to", sqid); !strings.Contains(out, wantFollowUp) {
+		t.Fatalf("migrate does not name the console follow-up %q:\n%s", wantFollowUp, out)
+	}
 	for _, key := range []string{
 		"apps/" + sqid + "/demo/releases/v1/manifest.json",
 		"apps/" + sqid + "/demo/releases/v1/demo",

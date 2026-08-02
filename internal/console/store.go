@@ -703,11 +703,61 @@ func (s *Store) HasAppIn(accountID int64, app string) (bool, error) {
 	return n > 0, err
 }
 
-// SetAppAccount re-homes a claimed app onto another account — the console
-// half of `carlos accounts migrate`.
-func (s *Store) SetAppAccount(app string, accountID int64) error {
-	_, err := s.db.Exec(`UPDATE apps SET account_id = ? WHERE app = ?`, accountID, app)
-	return err
+// AppAccounts lists the accounts that claim an app NAME, ascending. Usually
+// one; several is legitimate (names are unique per account, not globally) and
+// is what makes MoveApp require an explicit source.
+func (s *Store) AppAccounts(app string) ([]int64, error) {
+	rows, err := s.db.Query(`SELECT account_id FROM apps WHERE app = ? ORDER BY account_id`, app)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		out = append(out, id)
+	}
+	return out, rows.Err()
+}
+
+// MoveApp re-homes a claimed app from one account to another — the console
+// half of `carlos accounts migrate`, which moves the bucket objects and the
+// registry routes but deliberately never opens this database.
+//
+// Idempotent: if the row is already at the destination there is nothing to
+// do, so an operator who is unsure whether the move landed can simply run it
+// again. Moving onto a name the destination already claims is REFUSED rather
+// than merged — those are two different apps, and one of them would vanish.
+func (s *Store) MoveApp(app string, from, to int64) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var atDest, atSrc int
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM apps WHERE app = ? AND account_id = ?`, app, to).Scan(&atDest); err != nil {
+		return err
+	}
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM apps WHERE app = ? AND account_id = ?`, app, from).Scan(&atSrc); err != nil {
+		return err
+	}
+	if atDest > 0 {
+		if atSrc > 0 {
+			return fmt.Errorf("console: account %d already claims %q — moving onto it would merge two different apps", to, app)
+		}
+		return nil // already moved
+	}
+	if atSrc == 0 {
+		return fmt.Errorf("console: account %d does not claim %q", from, app)
+	}
+	if _, err := tx.Exec(`UPDATE apps SET account_id = ? WHERE app = ? AND account_id = ?`,
+		to, app, from); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // HasApp reports whether an app name is claimed in the apps table.

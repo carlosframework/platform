@@ -13,6 +13,10 @@
 //	console grant -operator <address>  make address a fleet operator
 //	console revoke -operator <address> remove that operator role
 //	console owners                     list every owner and their apps
+//	console migrate-app -app <a> -to <sqid>
+//	                                   re-home an app onto another account —
+//	                                   the console half of
+//	                                   `carlos accounts migrate`
 //
 // serve reads: CONSOLE_ADDR (default 127.0.0.1:8090), CONSOLE_DB (default
 // /data/console/console.db), CONSOLE_ORIGIN (required, e.g.
@@ -75,6 +79,8 @@ func main() {
 		if err != nil {
 			log.Fatal(err)
 		}
+	case "migrate-app":
+		migrateApp(os.Args[2:])
 	case "owners":
 		st := openConsoleDB()
 		owners, err := st.Owners()
@@ -95,7 +101,77 @@ func main() {
 }
 
 func usage() {
-	log.Fatal("usage: console serve | grant [-operator] <address> [<app>] | revoke [-operator] <address> [<app>] | owners")
+	log.Fatal("usage: console serve | grant [-operator] <address> [<app>] | revoke [-operator] <address> [<app>] | owners | migrate-app -app <app> -to <sqid> [-from <sqid>]")
+}
+
+// migrateApp completes the second half of `carlos accounts migrate`: that
+// verb moves the app's bucket objects and re-stamps its registry routes, but
+// the console's own app→account row is CONSOLE state, and the carlos binary
+// has no business opening this database. So the move finishes here, box-side,
+// exactly like `console grant`.
+//
+// Idempotent, so an operator who is unsure whether it landed can run it
+// again; an unknown app or account is refused before anything is written.
+func migrateApp(args []string) {
+	fs := flag.NewFlagSet("migrate-app", flag.ExitOnError)
+	app := fs.String("app", "", "app to move")
+	to := fs.String("to", "", "destination account sqid")
+	from := fs.String("from", "", "source account sqid (default: the one account that claims the app)")
+	fs.Parse(args)
+	if *app == "" || *to == "" {
+		log.Fatal("usage: console migrate-app -app <app> -to <sqid> [-from <sqid>]")
+	}
+	st := openConsoleDB()
+	defer st.Close()
+
+	dst, err := st.AccountBySqid(*to)
+	if err != nil {
+		log.Fatal(err)
+	}
+	if dst == nil {
+		log.Fatalf("no account %q in this console — create it first (the switcher's \"New account\", or carlos accounts create)", *to)
+	}
+	holders, err := st.AppAccounts(*app)
+	if err != nil {
+		log.Fatal(err)
+	}
+	if len(holders) == 0 {
+		log.Fatalf("no app %q in this console", *app)
+	}
+	if len(holders) == 1 && holders[0] == dst.ID {
+		fmt.Printf("%s is already in %s (%s) — nothing to do\n", *app, *to, dst.Name)
+		return
+	}
+
+	var src int64
+	switch {
+	case *from != "":
+		a, err := st.AccountBySqid(*from)
+		if err != nil {
+			log.Fatal(err)
+		}
+		if a == nil {
+			log.Fatalf("no account %q in this console", *from)
+		}
+		src = a.ID
+	case len(holders) == 1:
+		src = holders[0]
+	default:
+		// Several accounts claim this name — legitimate, since names are
+		// unique per account rather than globally. Picking one would re-home
+		// the wrong tenant's app, so say which ones and stop.
+		var names []string
+		for _, id := range holders {
+			if a, _ := st.AccountByID(id); a != nil {
+				names = append(names, a.Sqid+" ("+a.Name+")")
+			}
+		}
+		log.Fatalf("%q is claimed by several accounts — pass -from <sqid>: %s", *app, strings.Join(names, ", "))
+	}
+	if err := st.MoveApp(*app, src, dst.ID); err != nil {
+		log.Fatal(err)
+	}
+	fmt.Printf("moved %s to %s (%s)\n", *app, *to, dst.Name)
 }
 
 func serve() {
