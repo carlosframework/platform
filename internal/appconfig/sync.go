@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
@@ -43,9 +44,19 @@ func Sync(ctx context.Context, reg *registry.Registry, s release.Store, priv *ec
 		if _, done := manifests[k]; done {
 			continue
 		}
-		m, err := Get(ctx, s, k.acct, k.app)
+		// getIfExists, not Get: an app with no manifest object in the bucket
+		// at all is left entirely alone (nil manifest => skipped below), so
+		// turning this feature on does not truncate env files that are still
+		// hand-staged on the host. Get folds not-found into an empty
+		// manifest, which would be indistinguishable from a real, fully
+		// unset one — and those must converge.
+		m, found, err := getIfExists(ctx, s, k.acct, k.app)
 		if err != nil {
 			fmt.Printf("  %s/%s: config fetch failed: %v\n", k.acct, k.app, err)
+			manifests[k] = nil
+			continue
+		}
+		if !found {
 			manifests[k] = nil
 			continue
 		}
@@ -61,7 +72,41 @@ func Sync(ctx context.Context, reg *registry.Registry, s release.Store, priv *ec
 		}
 		syncHost(rt, m, priv, envDir, restart)
 	}
+	reap(routes, envDir)
 	return nil
+}
+
+// reap deletes <envDir>/<host>.env for any host with no route row at all —
+// a decommissioned route's env file holds decrypted secrets and nothing
+// else on the box removes it. Keyed off the full route list, not the
+// syncable subset, so a route that is merely mid-provisioning keeps its
+// file. Routes are the source of truth for what runs here (the same
+// assumption release adoption's symlink repointing already makes), so a
+// host with zero rows is reaped immediately, with no grace period. A
+// missing or unreadable env dir just means there is nothing to reap.
+func reap(routes []registry.Route, envDir string) {
+	ents, err := os.ReadDir(envDir)
+	if err != nil {
+		return
+	}
+	live := make(map[string]bool, len(routes))
+	for _, rt := range routes {
+		live[rt.Host] = true
+	}
+	for _, e := range ents {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".env") {
+			continue
+		}
+		host := strings.TrimSuffix(e.Name(), ".env")
+		if live[host] {
+			continue
+		}
+		if err := os.Remove(filepath.Join(envDir, e.Name())); err != nil {
+			fmt.Printf("  %s: remove orphaned env file: %v\n", host, err)
+			continue
+		}
+		fmt.Printf("  %s: no route on this box, removed its env file\n", host)
+	}
 }
 
 // syncable mirrors release.adoptable: lifecycle-managed instances of a
@@ -74,19 +119,16 @@ func syncable(rt registry.Route) bool {
 		(rt.Status == "" || rt.Status == "ready")
 }
 
-// syncHost converges one route's env file. len(m.Vars)==0 with no existing
-// file means the app has never had config set — nothing to converge, and
-// writing an empty file would trigger a pointless first restart for every
-// app that never touches carlos env/secrets at all.
+// syncHost converges one route's env file. It is called only for apps whose
+// manifest object really exists in the bucket, so an empty manifest here
+// means "every var was unset" and converges the file to empty — the
+// "never configured at all" case is filtered out by Sync, before this.
 func syncHost(rt registry.Route, m *Manifest, priv *ecdh.PrivateKey, envDir string, restart func(host string) error) {
 	path := filepath.Join(envDir, rt.Host+".env")
 	cur, err := os.ReadFile(path)
 	existed := err == nil
 	if err != nil && !os.IsNotExist(err) {
 		fmt.Printf("  %s: read %s: %v\n", rt.Host, path, err)
-		return
-	}
-	if len(m.Vars) == 0 && !existed {
 		return
 	}
 	rendered, err := RenderEnv(m, priv)

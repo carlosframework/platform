@@ -1,7 +1,10 @@
 // internal/appconfig/materialize_test.go
 package appconfig
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestRenderEnvMergesPlainAndDecryptedSecrets(t *testing.T) {
 	priv, pub, err := GenerateKey()
@@ -37,11 +40,47 @@ func TestRenderEnvMergesPlainAndDecryptedSecrets(t *testing.T) {
 	}
 }
 
-func TestRenderEnvRejectsNewlineInValue(t *testing.T) {
+func TestRenderEnvRejectsValuesSystemdWouldMangle(t *testing.T) {
+	// systemd's EnvironmentFile parser is shell-like: it eats backslash
+	// escapes and quotes, and drops a line outright on an unbalanced quote.
+	// A value carrying any of those would be silently corrupted on the host,
+	// so reject it here, where an operator still sees the error.
+	for name, val := range map[string]string{
+		"newline":     "line1\nline2",
+		"nul":         "a\x00b",
+		"backslash":   `C:\Users\svc`,
+		"singlequote": "it's",
+		"doublequote": `say "hi"`,
+		"unbalanced":  `p4ss"word`,
+		"mixed":       `a\'b"c`,
+	} {
+		m := &Manifest{Schema: 1, App: "keymail", Vars: map[string]Var{
+			"BAD": {Kind: "env", Value: val},
+		}}
+		_, err := RenderEnv(m, nil)
+		if err == nil {
+			t.Errorf("%s: RenderEnv accepted %q, want an error", name, val)
+			continue
+		}
+		if !strings.Contains(err.Error(), "BAD") {
+			t.Errorf("%s: error %q does not name the offending var", name, err)
+		}
+	}
+}
+
+func TestRenderEnvAcceptsOrdinaryPunctuation(t *testing.T) {
+	// The rejection must stay narrow: everything systemd passes through
+	// verbatim still renders, including the characters common in URLs and
+	// base64 payloads.
+	val := "postgres://u:p%40ss@host:5432/db?sslmode=require&x=a+b/c=="
 	m := &Manifest{Schema: 1, App: "keymail", Vars: map[string]Var{
-		"BAD": {Kind: "env", Value: "line1\nline2"},
+		"DATABASE_URL": {Kind: "env", Value: val},
 	}}
-	if _, err := RenderEnv(m, nil); err == nil {
-		t.Fatal("RenderEnv accepted a newline in a value, want an error")
+	got, err := RenderEnv(m, nil)
+	if err != nil {
+		t.Fatalf("RenderEnv: %v", err)
+	}
+	if string(got) != "DATABASE_URL="+val+"\n" {
+		t.Fatalf("RenderEnv = %q, want DATABASE_URL=%s", got, val)
 	}
 }

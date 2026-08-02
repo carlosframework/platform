@@ -10,7 +10,11 @@
 //	apps/<acct>/<app>/config.json   CAS-guarded config manifest
 package appconfig
 
-import "regexp"
+import (
+	"regexp"
+
+	"github.com/carlosframework/platform/internal/release"
+)
 
 // Manifest holds every config var and secret an app has set, together so a
 // host materializes both with one bucket fetch.
@@ -29,10 +33,12 @@ type Var struct {
 	Envelope string `json:"envelope,omitempty"`
 }
 
-// Key is the bucket key of app's config manifest, account-scoped exactly
-// like release.AppPrefix (app names are unique only within an account).
+// Key is the bucket key of app's config manifest, account-scoped by
+// deriving it from release.AppPrefix rather than restating its shape (app
+// names are unique only within an account) — a manifest has to sit under
+// the same prefix as everything else the app owns, permanently.
 func Key(acct, app string) string {
-	return "apps/" + acct + "/" + app + "/config.json"
+	return release.AppPrefix(acct, app) + "config.json"
 }
 
 // varNameRe: a leading letter or underscore, then letters/digits/underscore

@@ -16,27 +16,45 @@ import (
 )
 
 // Get fetches app's config manifest, an empty one (not an error) if it has
-// never been configured — a valid state for `list` and for Sync (which
-// separately decides whether an empty manifest is worth acting on).
+// never been configured — a valid state for `list`, which has nothing to
+// print either way.
 func Get(ctx context.Context, s release.Store, acct, app string) (*Manifest, error) {
+	m, found, err := getIfExists(ctx, s, acct, app)
+	if err != nil {
+		return nil, err
+	}
+	if !found {
+		return &Manifest{Schema: 1, App: app, Vars: map[string]Var{}}, nil
+	}
+	return m, nil
+}
+
+// getIfExists is Get plus the one bit Get deliberately folds away: whether a
+// manifest object exists in the bucket at all. An empty manifest is
+// ambiguous on its own — "never configured" and "configured, then fully
+// unset" both read as zero vars — and Sync must tell them apart: the first
+// has to leave a host's hand-staged env file untouched, the second has to
+// converge it to empty. found==false means no object, and the returned
+// manifest is nil.
+func getIfExists(ctx context.Context, s release.Store, acct, app string) (*Manifest, bool, error) {
 	if !release.ValidAccount(acct) {
-		return nil, fmt.Errorf("config: invalid account %q", acct)
+		return nil, false, fmt.Errorf("config: invalid account %q", acct)
 	}
 	if !release.ValidApp(app) {
-		return nil, fmt.Errorf("config: invalid app %q", app)
+		return nil, false, fmt.Errorf("config: invalid app %q", app)
 	}
 	raw, _, err := s.Get(ctx, Key(acct, app))
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return &Manifest{Schema: 1, App: app, Vars: map[string]Var{}}, nil
+			return nil, false, nil
 		}
-		return nil, err
+		return nil, false, err
 	}
 	var m Manifest
 	if err := json.Unmarshal(raw, &m); err != nil {
-		return nil, fmt.Errorf("config %s: %w", Key(acct, app), err)
+		return nil, false, fmt.Errorf("config %s: %w", Key(acct, app), err)
 	}
-	return &m, nil
+	return &m, true, nil
 }
 
 // getForWrite is Get plus the etag a caller needs to write back — a

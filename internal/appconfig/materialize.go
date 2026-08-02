@@ -40,8 +40,16 @@ func RenderEnv(m *Manifest, priv *ecdh.PrivateKey) ([]byte, error) {
 		default:
 			return nil, fmt.Errorf("var %s: unknown kind %q", k, v.Kind)
 		}
-		if strings.ContainsAny(val, "\n\x00") {
-			return nil, fmt.Errorf("var %s: value contains a newline or NUL, not representable in an EnvironmentFile", k)
+		// systemd's EnvironmentFile parser is shell-like — it interprets
+		// backslash escapes and single/double quotes, and drops a line
+		// outright when a quote is unbalanced. A value carrying any of
+		// those would be silently corrupted on the host with nothing
+		// surfaced to the operator, so reject it here instead, the same way
+		// newline and NUL are already rejected. Deliberately a rejection and
+		// not a quoting scheme: getting systemd-compatible escaping subtly
+		// wrong fails in exactly the same silent way.
+		if strings.ContainsAny(val, "\n\x00\\'\"") {
+			return nil, fmt.Errorf("var %s: value contains a backslash, quote, newline or NUL, none of which are safely representable in an EnvironmentFile", k)
 		}
 		fmt.Fprintf(&b, "%s=%s\n", k, val)
 	}
