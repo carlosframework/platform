@@ -1,6 +1,7 @@
 package edge
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"io"
@@ -634,4 +635,59 @@ func TestServeHTTPRefusesVaryCookie(t *testing.T) {
 	if _, ok := e.cache.Get(CacheKey{Host: "cookie.example.com", Method: "GET", Path: "/event"}); ok {
 		t.Fatal("a response Vary-ing on Cookie must never be cached — it would defeat per-visitor correctness")
 	}
+}
+
+// hijackableRecorder embeds httptest.ResponseRecorder (which deliberately
+// does NOT implement http.Hijacker) and adds a no-op Hijack, standing in for
+// a real connection's ResponseWriter — the minimum shape needed to prove
+// ServeHTTP passes an Upgrade request's ResponseWriter through untouched
+// instead of wrapping it in recordingResponseWriter (which pre-fix had no
+// Hijack, breaking the stdlib reverse proxy's WebSocket-upgrade path).
+type hijackableRecorder struct {
+	*httptest.ResponseRecorder
+}
+
+func (h *hijackableRecorder) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	return nil, nil, nil
+}
+
+// hijackCheckingActivator fails the test if the ResponseWriter it's handed
+// doesn't satisfy http.Hijacker — proving ServeHTTP special-cased the
+// Upgrade request instead of wrapping it in recordingResponseWriter.
+type hijackCheckingActivator struct{ t *testing.T }
+
+func (h hijackCheckingActivator) ServeHTTP(w http.ResponseWriter, r *http.Request, rt registry.Route, proxy http.Handler) bool {
+	if _, ok := w.(http.Hijacker); !ok {
+		h.t.Fatal("ResponseWriter passed to activator for an Upgrade request does not implement http.Hijacker — recordingResponseWriter must not wrap upgrade requests")
+	}
+	return true
+}
+
+func (h hijackCheckingActivator) RetireExcept(keep map[string]bool) {}
+
+// TestServeHTTPUpgradeRequestBypassesRecording proves a Connection: Upgrade
+// request (a WebSocket handshake) to a hibernating route reaches the
+// activator with a still-Hijacker-capable ResponseWriter — i.e. ServeHTTP
+// never wraps it in recordingResponseWriter, which would break the stdlib
+// reverse proxy's hijack-based upgrade path and, with it, the open WebSocket
+// the activator relies on to keep the instance's idle clock from firing.
+func TestServeHTTPUpgradeRequestBypassesRecording(t *testing.T) {
+	reg := openReg(t)
+	// Addr is a bogus, never-dialed address — this test only needs to reach
+	// the activator, never the real backend.
+	if err := reg.Upsert(registry.Route{Host: "ws.example.com", Kind: "instance", Addr: "127.0.0.1:1", Status: "ready", Hibernate: true}); err != nil {
+		t.Fatalf("upsert: %v", err)
+	}
+	e, err := New(reg, hijackCheckingActivator{t: t})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	e.EnableCache(NewCache(DefaultCacheMaxEntries, DefaultCacheMaxBodyBytes))
+
+	req := httptest.NewRequest("GET", "http://ws.example.com/socket", nil)
+	req.Header.Set("Connection", "Upgrade")
+	req.Header.Set("Upgrade", "websocket")
+	rec := &hijackableRecorder{ResponseRecorder: httptest.NewRecorder()}
+
+	e.ServeHTTP(rec, req)
 }

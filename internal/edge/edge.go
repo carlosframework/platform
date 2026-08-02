@@ -16,6 +16,7 @@
 package edge
 
 import (
+	"bufio"
 	"context"
 	"crypto/ed25519"
 	"errors"
@@ -255,6 +256,26 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// A Connection: Upgrade request (a WebSocket handshake, typically GET)
+	// must reach the activator/proxy with the real ResponseWriter, completely
+	// untouched by caching: the stdlib reverse proxy's upgrade path type-
+	// asserts the ResponseWriter to http.Hijacker to take over the raw
+	// connection, and once upgraded, the open WebSocket is also what keeps a
+	// hibernating instance's idle clock from firing (the activator's inflight
+	// counting — see internal/activator/activator.go's actEntry.inflight doc
+	// comment). So this path skips caching entirely and stays byte-for-byte
+	// identical to pre-cache behavior, rather than relying on
+	// recordingResponseWriter's Hijack forwarding below.
+	if isUpgradeRequest(r) {
+		if up.hibernating {
+			if e.act.ServeHTTP(w, r, up.route, up.proxy) {
+				return
+			}
+		}
+		up.proxy.ServeHTTP(w, r)
+		return
+	}
+
 	// Cache check happens before the hibernation branch below — a hit must
 	// never reach the activator, since avoiding pointless wakes for
 	// bot/crawler/repeat traffic is the entire point of this cache.
@@ -292,6 +313,19 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	up.proxy.ServeHTTP(w, r)
+}
+
+// isUpgradeRequest reports whether r is a protocol-upgrade request (e.g. a
+// WebSocket handshake) per the Connection header's token list (RFC 7230
+// §6.7: comma-separated, case-insensitive — "Upgrade", "keep-alive, Upgrade",
+// etc. all qualify).
+func isUpgradeRequest(r *http.Request) bool {
+	for _, token := range strings.Split(r.Header.Get("Connection"), ",") {
+		if strings.EqualFold(strings.TrimSpace(token), "Upgrade") {
+			return true
+		}
+	}
+	return false
 }
 
 // cacheMaxBody reports the body-size ceiling recordingResponseWriter should
@@ -420,6 +454,31 @@ func (r *recordingResponseWriter) Write(p []byte) (int, error) {
 		}
 	}
 	return r.ResponseWriter.Write(p)
+}
+
+// Hijack forwards to the underlying ResponseWriter's http.Hijacker, when it
+// implements one — the same optional-interface pattern the stdlib itself
+// uses. ServeHTTP special-cases upgrade requests before ever constructing a
+// recordingResponseWriter (see isUpgradeRequest), so this method is not
+// expected to be called on the hot path today; it exists so the wrapper type
+// is never itself the reason a hijack fails, matching http.ResponseWriter
+// wrapper conventions generally.
+func (r *recordingResponseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	hj, ok := r.ResponseWriter.(http.Hijacker)
+	if !ok {
+		return nil, nil, fmt.Errorf("edge: underlying ResponseWriter does not support http.Hijacker")
+	}
+	return hj.Hijack()
+}
+
+// Flush forwards to the underlying ResponseWriter's http.Flusher, when it
+// implements one — needed so a recorded (non-upgrade) response can still
+// stream incrementally to the real client, e.g. Server-Sent Events, instead
+// of buffering until the handler returns.
+func (r *recordingResponseWriter) Flush() {
+	if f, ok := r.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
 }
 
 // unknownHost answers a request for a host we don't serve: a redirect to the
