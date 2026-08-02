@@ -33,19 +33,31 @@ func TestCLIAuthApproveThenPollIssuesOneToken(t *testing.T) {
 	}
 
 	// Before approval the CLI is told to keep waiting and gets nothing.
-	if status, tok, err := s.PollCLIAuth(deviceCode, now); err != nil || status != CLIAuthPending || tok != "" {
+	if status, tok, _, err := s.PollCLIAuth(deviceCode, now); err != nil || status != CLIAuthPending || tok != "" {
 		t.Fatalf("poll before approval = %q %q %v, want pending and no token", status, tok, err)
 	}
 
 	if err := s.ApproveCLIAuth(userCode, "paul@keymail.dev", now); err != nil {
 		t.Fatal(err)
 	}
-	status, raw, err := s.PollCLIAuth(deviceCode, now)
+	status, raw, who, err := s.PollCLIAuth(deviceCode, now)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if status != CLIAuthApproved || raw == "" {
 		t.Fatalf("poll after approval = %q %q, want a token", status, raw)
+	}
+	if who != "paul@keymail.dev" {
+		t.Fatalf("poll returned address %q, want the approver's", who)
+	}
+	// Issuing is not using: a token nobody has spent yet must SAY so on the
+	// tokens page, or "last used" is worthless as a way to spot a stolen one.
+	toks, err := s.CLITokens("paul@keymail.dev")
+	if err != nil || len(toks) != 1 {
+		t.Fatalf("CLITokens = %v %v, want one", toks, err)
+	}
+	if !toks[0].LastUsed.IsZero() {
+		t.Fatalf("a freshly issued token reports last used %v", toks[0].LastUsed)
 	}
 
 	// The token is bound to the address that approved it.
@@ -55,7 +67,7 @@ func TestCLIAuthApproveThenPollIssuesOneToken(t *testing.T) {
 	}
 
 	// The request is single-use: a replayed device code issues nothing.
-	if status, tok, _ := s.PollCLIAuth(deviceCode, now); status != CLIAuthUnknown || tok != "" {
+	if status, tok, _, _ := s.PollCLIAuth(deviceCode, now); status != CLIAuthUnknown || tok != "" {
 		t.Fatalf("replayed poll = %q %q, want unknown and no token", status, tok)
 	}
 	if _, err := s.CLIAuthByUserCode(userCode, now); err == nil {
@@ -73,7 +85,7 @@ func TestCLIAuthDenyIsFinal(t *testing.T) {
 	if err := s.DenyCLIAuth(userCode, now); err != nil {
 		t.Fatal(err)
 	}
-	if status, tok, _ := s.PollCLIAuth(deviceCode, now); status != CLIAuthDenied || tok != "" {
+	if status, tok, _, _ := s.PollCLIAuth(deviceCode, now); status != CLIAuthDenied || tok != "" {
 		t.Fatalf("poll after deny = %q %q, want denied", status, tok)
 	}
 	// Approving a denied request must not resurrect it.
@@ -96,7 +108,7 @@ func TestCLIAuthExpires(t *testing.T) {
 	if err := s.ApproveCLIAuth(userCode, "paul@keymail.dev", later); err == nil {
 		t.Fatal("an expired request was approvable")
 	}
-	if status, tok, _ := s.PollCLIAuth(deviceCode, later); status != CLIAuthExpired || tok != "" {
+	if status, tok, _, _ := s.PollCLIAuth(deviceCode, later); status != CLIAuthExpired || tok != "" {
 		t.Fatalf("poll after expiry = %q %q, want expired", status, tok)
 	}
 }
@@ -113,7 +125,7 @@ func TestCLIAuthApprovedButUncollectedExpires(t *testing.T) {
 	if err := s.ApproveCLIAuth(userCode, "paul@keymail.dev", now); err != nil {
 		t.Fatal(err)
 	}
-	if status, tok, _ := s.PollCLIAuth(deviceCode, now.Add(CLIAuthTTL+time.Second)); status != CLIAuthExpired || tok != "" {
+	if status, tok, _, _ := s.PollCLIAuth(deviceCode, now.Add(CLIAuthTTL+time.Second)); status != CLIAuthExpired || tok != "" {
 		t.Fatalf("late collection = %q %q, want expired with no token", status, tok)
 	}
 }
@@ -130,7 +142,7 @@ func TestCLITokenLifecycle(t *testing.T) {
 		if err := s.ApproveCLIAuth(userCode, "paul@keymail.dev", now); err != nil {
 			t.Fatal(err)
 		}
-		_, raw, err := s.PollCLIAuth(deviceCode, now)
+		_, raw, _, err := s.PollCLIAuth(deviceCode, now)
 		if err != nil || raw == "" {
 			t.Fatalf("mint %s: %v", label, err)
 		}

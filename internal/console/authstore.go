@@ -271,64 +271,69 @@ WHERE user_code = ? AND state = ? AND expires_at >= ?`,
 // mints the token, records it, deletes the request, and returns the raw token
 // exactly once — the caller never gets a second copy, so a stolen device code
 // replayed later collects nothing.
-func (s *Store) PollCLIAuth(deviceCode string, now time.Time) (status, rawToken string, err error) {
+// The approving address comes back with the token so the caller never has to
+// re-read the row to learn it — reading it back through CLITokenAddress would
+// stamp "last used" on a credential at the moment it was issued, and "never
+// used since it was issued" is exactly the thing the tokens page exists to
+// show.
+func (s *Store) PollCLIAuth(deviceCode string, now time.Time) (status, rawToken, address string, err error) {
 	if deviceCode == "" {
-		return CLIAuthUnknown, "", nil
+		return CLIAuthUnknown, "", "", nil
 	}
 	tx, err := s.db.Begin()
 	if err != nil {
-		return "", "", err
+		return "", "", "", err
 	}
 	defer tx.Rollback()
 	hash := hashToken(deviceCode)
-	var storedHash, state, address, label, remote string
+	var storedHash, state, label, remote string
 	var expires int64
 	err = tx.QueryRow(`SELECT code_hash, state, address, label, remote_addr, expires_at
 FROM cli_auth_requests WHERE code_hash = ?`, hash).
 		Scan(&storedHash, &state, &address, &label, &remote, &expires)
 	if err == sql.ErrNoRows {
-		return CLIAuthUnknown, "", nil
+		return CLIAuthUnknown, "", "", nil
 	}
 	if err != nil {
-		return "", "", err
+		return "", "", "", err
 	}
 	// Belt and braces over the indexed lookup: the comparison that decides
 	// whether this caller holds the secret is constant time.
 	if subtle.ConstantTimeCompare([]byte(storedHash), []byte(hash)) != 1 {
-		return CLIAuthUnknown, "", nil
+		return CLIAuthUnknown, "", "", nil
 	}
 	if now.Unix() > expires {
-		return CLIAuthExpired, "", nil
+		return CLIAuthExpired, "", "", nil
 	}
 	switch state {
 	case CLIAuthPending:
-		return CLIAuthPending, "", nil
+		return CLIAuthPending, "", "", nil
 	case CLIAuthDenied:
-		return CLIAuthDenied, "", nil
+		return CLIAuthDenied, "", "", nil
 	case CLIAuthApproved:
 	default:
-		return CLIAuthUnknown, "", nil
+		return CLIAuthUnknown, "", "", nil
 	}
 	raw, err := randomToken()
 	if err != nil {
-		return "", "", err
+		return "", "", "", err
 	}
 	if _, err := tx.Exec(`INSERT INTO cli_tokens
 (token_hash, address, label, remote_addr, created_at, expires_at)
 VALUES (?, ?, ?, ?, ?, ?)`,
 		hashToken(raw), address, label, remote, now.Unix(), now.Add(CLITokenTTL).Unix()); err != nil {
-		return "", "", err
+		return "", "", "", err
 	}
 	// Burn the request in the same transaction that mints the token: the two
 	// must never be separable, or a crash could hand out two tokens for one
 	// approval.
 	if _, err := tx.Exec(`DELETE FROM cli_auth_requests WHERE code_hash = ?`, hash); err != nil {
-		return "", "", err
+		return "", "", "", err
 	}
 	if err := tx.Commit(); err != nil {
-		return "", "", err
+		return "", "", "", err
 	}
-	return CLIAuthApproved, raw, nil
+	return CLIAuthApproved, raw, address, nil
 }
 
 // CLITokenAddress resolves a bearer token to the address that approved it; ok

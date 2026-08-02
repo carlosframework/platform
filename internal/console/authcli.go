@@ -270,7 +270,7 @@ func (s *Server) handleCLIPoll(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, http.StatusTooManyRequests, "polling too fast")
 		return
 	}
-	status, token, err := s.store.PollCLIAuth(req.DeviceCode, time.Now())
+	status, token, addr, err := s.store.PollCLIAuth(req.DeviceCode, time.Now())
 	if err != nil {
 		log.Printf("console: cli auth poll: %v", err)
 		jsonError(w, http.StatusInternalServerError, "could not check the login — try again")
@@ -278,7 +278,6 @@ func (s *Server) handleCLIPoll(w http.ResponseWriter, r *http.Request) {
 	}
 	out := map[string]any{"status": status, "interval": cliPollInterval}
 	if status == CLIAuthApproved {
-		addr, _ := s.store.CLITokenAddress(token, time.Now())
 		out["token"] = token
 		out["address"] = addr
 		out["expires_at"] = time.Now().Add(CLITokenTTL).UTC().Format(time.RFC3339)
