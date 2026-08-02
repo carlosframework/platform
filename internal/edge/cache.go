@@ -60,12 +60,22 @@ type Cache struct {
 	entries      map[cacheFullKey]*list.Element
 	byURL        map[cacheURLKey]map[cacheFullKey]*list.Element  // urlKey -> its Vary variants
 	byPath       map[cachePathKey]map[cacheFullKey]*list.Element // pathKey -> every entry under that path
-	// varyNames records, per URL, the raw Vary header value the most recent
-	// Vary-carrying response for that URL asked to vary by. It is what makes
-	// the two-phase lookup possible: at request time the response's Vary
-	// header isn't known yet, so GetFor replays the last one seen to compute
-	// the same VaryValue Put stored the entry under. Dropped when a URL's last
-	// entry goes away, so it can't grow without bound.
+	// varyNames records, per URL, the raw Vary header value of the most recent
+	// response stored for that URL. It is what makes the two-phase lookup
+	// possible: at request time the response's Vary header isn't known yet, so
+	// GetFor replays the last one seen to compute the same VaryValue Put
+	// stored the entry under. Dropped when a URL's last entry goes away, so it
+	// can't grow without bound.
+	//
+	// "Most recent", emphatically, not "first ever". A URL whose responses
+	// vary conditionally (CORS middleware emitting Vary: Origin only for
+	// Origin-bearing requests) would otherwise be poisoned by a single
+	// request: the remembered names outlive the response that set them, later
+	// non-varying responses are stored under the empty variant, and every
+	// lookup keeps resolving against names nothing is stored under — a
+	// permanent miss on that URL, which on a hibernating route is a permanent
+	// wake per request. Put rewrites this record on every store, so a URL that
+	// stops varying stops being resolved against stale names.
 	varyNames map[cacheURLKey]string
 }
 
@@ -142,8 +152,9 @@ func (c *Cache) Get(key CacheKey) (*CachedResponse, bool) {
 // left empty.
 //
 // The Vary header names live on the RESPONSE, so at lookup time the only
-// honest source for them is what the last Vary-carrying response for this URL
-// said (c.varyNames). With none on record the lookup uses an empty VaryValue,
+// honest source for them is what the last response stored for this URL said
+// (c.varyNames). With none on record — no response yet, or the last one
+// carried no Vary — the lookup uses an empty VaryValue,
 // which is exactly the no-Vary case and keeps that path byte-for-byte as it
 // was. Both this and maybeStore compute the variant through varyValue, so
 // store and lookup can never drift apart — the bug this method exists to fix
@@ -164,9 +175,18 @@ func (c *Cache) GetFor(baseKey CacheKey, r *http.Request) (*CachedResponse, bool
 // maxEntries, and enforces the per-URL and per-path admission caps so no
 // single URL or path can flood the cache (see the cap constants above).
 //
-// A resp whose Header carries Vary also records those header names for this
-// URL, so GetFor can resolve the same variant on the next request.
-func (c *Cache) Put(key CacheKey, resp *CachedResponse) {
+// vary is the response's Vary field value — every line of it, comma-joined —
+// and "" when the response carried no Vary header at all. It is a separate
+// parameter rather than something read back off resp.Header because the caller
+// must have computed key.VaryValue from this exact string (edge.go's maybeStore
+// does, via varyValue), and because key.VaryValue == "" cannot stand in for
+// "no Vary": a response may vary on a header the request never sent, which
+// computes an empty value from a very real Vary header.
+//
+// Put records vary as this URL's Vary scheme so GetFor can resolve the same
+// variant on the next request, and — this is the load-bearing half — clears
+// or replaces that record when vary changes, including changing to "".
+func (c *Cache) Put(key CacheKey, vary string, resp *CachedResponse) {
 	if len(resp.Body) > c.maxBodyBytes {
 		return
 	}
@@ -174,9 +194,24 @@ func (c *Cache) Put(key CacheKey, resp *CachedResponse) {
 	defer c.mu.Unlock()
 	fk := key.fullKey()
 	uk := fk.cacheURLKey
-	if resp.Header != nil {
-		if names := resp.Header.Get("Vary"); names != "" {
-			c.varyNames[uk] = names
+	if vary != c.varyNames[uk] {
+		// This URL's Vary scheme changed: it stopped varying, started, or
+		// started varying by different headers. Every entry already stored for
+		// it was keyed under the OLD scheme, while GetFor will now resolve
+		// against the new one — none of them can ever be reached again, so
+		// they are pure garbage holding LRU and per-URL-cap space. Dropping
+		// them is what keeps a conditionally-varying URL from slowly filling
+		// the cache with unreachable variants.
+		//
+		// The sweep runs before the record is rewritten because removeLocked
+		// deletes varyNames[uk] once the URL's last entry goes.
+		for _, el := range elementsOf(c.byURL[uk]) {
+			c.removeLocked(el)
+		}
+		if vary == "" {
+			delete(c.varyNames, uk)
+		} else {
+			c.varyNames[uk] = vary
 		}
 	}
 	if el, ok := c.entries[fk]; ok {

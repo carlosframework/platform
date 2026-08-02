@@ -2074,7 +2074,7 @@ func TestExecBackendStartPurgesHostCacheOnSpawn(t *testing.T) {
 	stale := edge.CacheKey{Host: "deploy.example.com", Method: "GET", Path: "/event"}
 	otherHost := edge.CacheKey{Host: "bystander.example.com", Method: "GET", Path: "/event"}
 	for _, k := range []edge.CacheKey{stale, otherHost} {
-		cache.Put(k, &edge.CachedResponse{
+		cache.Put(k, "", &edge.CachedResponse{
 			StatusCode: 200, Header: http.Header{}, Body: []byte("old html"),
 			StoredAt: time.Now(), TTL: time.Minute,
 		})

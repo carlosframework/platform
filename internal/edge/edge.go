@@ -374,7 +374,7 @@ func (e *Edge) maybeStore(key CacheKey, rec *recordingResponseWriter) {
 	if rec.status < 200 || rec.status >= 300 {
 		return
 	}
-	cc := rec.Header().Get("Cache-Control")
+	cc := joinHeader(rec.Header(), "Cache-Control")
 	ttl, ok := parseMaxAge(cc)
 	if !ok || ttl <= 0 {
 		return
@@ -388,7 +388,7 @@ func (e *Edge) maybeStore(key CacheKey, rec *recordingResponseWriter) {
 	if ttl > DefaultCacheMaxTTL {
 		ttl = DefaultCacheMaxTTL
 	}
-	vary := rec.Header().Get("Vary")
+	vary := joinHeader(rec.Header(), "Vary")
 	if vary != "" {
 		for _, h := range strings.Split(vary, ",") {
 			if strings.EqualFold(strings.TrimSpace(h), "Cookie") {
@@ -399,7 +399,10 @@ func (e *Edge) maybeStore(key CacheKey, rec *recordingResponseWriter) {
 		// varyValue so the store key and the lookup key can never drift.
 		key.VaryValue = varyValue(rec.request, vary)
 	}
-	e.cache.Put(key, &CachedResponse{
+	// vary is handed to Put as well as consumed here: it is what Put records
+	// (or, when empty, clears) as this URL's Vary scheme, so the next request's
+	// GetFor resolves the very variant this store used.
+	e.cache.Put(key, vary, &CachedResponse{
 		StatusCode: rec.status,
 		Header:     rec.Header().Clone(),
 		Body:       rec.body,
@@ -408,17 +411,39 @@ func (e *Edge) maybeStore(key CacheKey, rec *recordingResponseWriter) {
 	})
 }
 
+// joinHeader returns every line of one header field as a single comma-joined
+// value. RFC 9110 §5.3: a field may legally appear on multiple lines and that
+// is identical in meaning to one comma-joined line — which is exactly what
+// http.Header.Add produces, and exactly how layered middleware emits
+// list-valued fields (compression adds Vary: Accept-Encoding, the session
+// layer separately adds Vary: Cookie; one handler sets Cache-Control:
+// max-age=600 and an auth wrapper adds Cache-Control: private).
+//
+// Every Cache-Control and Vary question this file asks goes through here
+// because http.Header.Get returns ONLY the first line: reading either field
+// with Get made every later line invisible, so a second line saying "private"
+// or "Cookie" silently failed to refuse the response. Joining with ", " keeps
+// the result a well-formed field value for the comma-splitting parsers below.
+func joinHeader(h http.Header, name string) string {
+	return strings.Join(h.Values(name), ", ")
+}
+
 // varyValue concatenates r's values for each header named in the response's
 // Vary list, in the order Vary names them — the same raw string always
 // produces the same bucket, which is all correctness requires (standard HTTP
 // Vary semantics; RFC 7234 §4.1).
+//
+// vary itself may be a comma-joined multi-line field (see joinHeader); the
+// split-and-trim below handles that form identically to a single line. The
+// request side reads all of a header's lines too, so two requests that differ
+// only in how they split a varied-on header still land in different buckets.
 func varyValue(r *http.Request, vary string) string {
 	var b strings.Builder
 	for _, h := range strings.Split(vary, ",") {
 		h = strings.TrimSpace(h)
 		b.WriteString(h)
 		b.WriteByte('=')
-		b.WriteString(r.Header.Get(h))
+		b.WriteString(joinHeader(r.Header, h))
 		b.WriteByte(';')
 	}
 	return b.String()

@@ -503,7 +503,7 @@ func TestServeHTTPCacheHitNeverInvokesActivator(t *testing.T) {
 	}
 	e.EnableCache(NewCache(DefaultCacheMaxEntries, DefaultCacheMaxBodyBytes))
 	key := CacheKey{Host: "cached.example.com", Method: "GET", Path: "/event"}
-	e.cache.Put(key, &CachedResponse{
+	e.cache.Put(key, "", &CachedResponse{
 		StatusCode: 200,
 		Header:     http.Header{"Content-Type": {"text/html"}},
 		Body:       []byte("cached page"),
@@ -839,6 +839,171 @@ func TestServeHTTPRefusesVaryCookie(t *testing.T) {
 
 	if _, ok := e.cache.Get(CacheKey{Host: "cookie.example.com", Method: "GET", Path: "/event"}); ok {
 		t.Fatal("a response Vary-ing on Cookie must never be cached — it would defeat per-visitor correctness")
+	}
+}
+
+// cachedVariants counts every cached variant of one URL, whatever VaryValue
+// each was stored under. A "must not be cached" assertion has to ask this
+// question rather than Get with an empty VaryValue: a response that varies is
+// stored under a computed variant key, so the empty-key Get misses and the
+// assertion passes whether or not the refusal actually fired.
+func cachedVariants(e *Edge, host, path string) int {
+	uk := CacheKey{Host: host, Method: "GET", Path: path}.urlKey()
+	e.cache.mu.Lock()
+	defer e.cache.mu.Unlock()
+	return len(e.cache.byURL[uk])
+}
+
+// getWith issues a GET carrying one extra header and returns the recorder.
+func getWith(t *testing.T, e *Edge, url, name, value string) *httptest.ResponseRecorder {
+	t.Helper()
+	req := httptest.NewRequest("GET", url, nil)
+	if name != "" {
+		req.Header.Set(name, value)
+	}
+	rec := httptest.NewRecorder()
+	e.ServeHTTP(rec, req)
+	return rec
+}
+
+// RFC 9110 §5.3: one header field may arrive as several lines, and that is
+// semantically identical to a single comma-joined line — which is exactly what
+// http.Header.Add produces and what layered middleware emits in practice
+// (compression adds Vary: Accept-Encoding, the session layer separately adds
+// Vary: Cookie). http.Header.Get returns only the FIRST line, so reading Vary
+// that way made everything after it invisible: the Vary: Cookie refusal never
+// fired and the entry was keyed on Accept-Encoding alone, so one visitor's
+// cookie-scoped response was replayed to the next visitor.
+func TestServeHTTPRefusesVaryCookieSplitAcrossHeaderLines(t *testing.T) {
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "max-age=60")
+		// Two separate Add calls, the standard shape for a list-valued header.
+		w.Header().Add("Vary", "Accept-Encoding")
+		w.Header().Add("Vary", "Cookie")
+		w.WriteHeader(200)
+		w.Write([]byte("dashboard for " + r.Header.Get("Cookie")))
+	}))
+	t.Cleanup(backend.Close)
+
+	reg := openReg(t)
+	if err := reg.Upsert(registry.Route{Host: "split.example.com", Kind: "instance", Addr: backend.Listener.Addr().String(), Status: "ready"}); err != nil {
+		t.Fatalf("upsert: %v", err)
+	}
+	e, err := New(reg, nil)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	e.EnableCache(NewCache(DefaultCacheMaxEntries, DefaultCacheMaxBodyBytes))
+	const url = "http://split.example.com/dashboard"
+
+	alice := getWith(t, e, url, "Cookie", "sid=alice").Body.String()
+	if alice != "dashboard for sid=alice" {
+		t.Fatalf("alice body = %q, want %q", alice, "dashboard for sid=alice")
+	}
+	if n := cachedVariants(e, "split.example.com", "/dashboard"); n != 0 {
+		// Errorf, not Fatalf: the replay assertion below is the live
+		// consequence and is worth reporting in the same run.
+		t.Errorf("%d variants cached for a response that varies on Cookie, want 0 — a multi-line Vary is still a Vary", n)
+	}
+
+	bob := getWith(t, e, url, "Cookie", "sid=bob").Body.String()
+	if bob != "dashboard for sid=bob" {
+		t.Fatalf("bob was served %q — one visitor's cookie-scoped response was replayed to another", bob)
+	}
+}
+
+// The same root cause on Cache-Control: with max-age=600 on one line and
+// private on the next, Header.Get saw only max-age and the private response
+// was cached at the shared edge — the cross-visitor leak the private rule
+// exists to prevent.
+func TestServeHTTPRefusesCacheControlPrivateSplitAcrossHeaderLines(t *testing.T) {
+	e := cacheProbeEdge(t, "splitcc.example.com", func(path string, h http.Header) {
+		if path == "/private" {
+			h.Add("Cache-Control", "max-age=600")
+			h.Add("Cache-Control", "private")
+			return
+		}
+		h.Set("Cache-Control", "max-age=600")
+	})
+	e.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "http://splitcc.example.com/private", nil))
+	e.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "http://splitcc.example.com/shared", nil))
+
+	if n := cachedVariants(e, "splitcc.example.com", "/private"); n != 0 {
+		t.Fatalf("%d entries cached for a response whose second Cache-Control line says private, want 0", n)
+	}
+	if !cachedAt(e, "splitcc.example.com", "/shared") {
+		t.Fatal("an ordinary max-age response must still be cached")
+	}
+}
+
+// The same root cause once more, on the Authorization rule: a response to an
+// Authorization-bearing request is private per RFC 9111 §3.5 unless
+// Cache-Control says public — and "public" on a second header line counts.
+func TestServeHTTPAuthorizedPublicSplitAcrossHeaderLines(t *testing.T) {
+	e := cacheProbeEdge(t, "splitauth.example.com", func(path string, h http.Header) {
+		h.Add("Cache-Control", "max-age=600")
+		h.Add("Cache-Control", "public")
+	})
+	req := httptest.NewRequest("GET", "http://splitauth.example.com/public", nil)
+	req.Header.Set("Authorization", "Bearer secret-token")
+	e.ServeHTTP(httptest.NewRecorder(), req)
+
+	if !cachedAt(e, "splitauth.example.com", "/public") {
+		t.Fatal("Cache-Control: public on a second header line still overrides the Authorization concern")
+	}
+}
+
+// An app that emits Vary only for some requests — CORS middleware adding
+// Vary: Origin only when the request carries Origin, content negotiation
+// adding Vary: Accept only when it must — used to poison its own URL
+// permanently: the first Vary-carrying response recorded the Vary names for
+// that URL and nothing ever cleared them, so later non-Vary responses were
+// stored under the empty variant while every lookup kept resolving against the
+// remembered names. Store and lookup drifted apart, every ordinary request
+// missed, and on a hibernating route every miss is a wake — a remote,
+// unauthenticated wake-storm from one request.
+func TestServeHTTPConditionalVaryDoesNotPoisonURL(t *testing.T) {
+	var hits atomic.Int64
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.Header().Set("Cache-Control", "max-age=60")
+		if origin := r.Header.Get("Origin"); origin != "" {
+			w.Header().Set("Vary", "Origin")
+			w.Header().Set("Access-Control-Allow-Origin", origin)
+		}
+		w.WriteHeader(200)
+		w.Write([]byte("page"))
+	}))
+	t.Cleanup(backend.Close)
+
+	reg := openReg(t)
+	if err := reg.Upsert(registry.Route{Host: "cors.example.com", Kind: "instance", Addr: backend.Listener.Addr().String(), Status: "ready"}); err != nil {
+		t.Fatalf("upsert: %v", err)
+	}
+	e, err := New(reg, nil)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	e.EnableCache(NewCache(DefaultCacheMaxEntries, DefaultCacheMaxBodyBytes))
+	const url = "http://cors.example.com/page"
+
+	// One unauthenticated request on a cold URL, eliciting the Vary variant.
+	getWith(t, e, url, "Origin", "https://crawler.example")
+
+	// Then ordinary traffic: the first is a legitimate miss, every one after
+	// it must be served from cache.
+	var last *httptest.ResponseRecorder
+	for i := 0; i < 10; i++ {
+		last = getWith(t, e, url, "", "")
+		if got := last.Body.String(); got != "page" {
+			t.Fatalf("ordinary request %d body = %q, want %q", i, got, "page")
+		}
+	}
+	if n := hits.Load(); n != 2 {
+		t.Fatalf("backend invoked %d times for 1 Origin request + 10 ordinary ones, want 2 — after the first ordinary miss every ordinary request must hit the cache", n)
+	}
+	if acao := last.Header().Get("Access-Control-Allow-Origin"); acao != "" {
+		t.Fatalf("ordinary request served the Origin variant (Access-Control-Allow-Origin: %s)", acao)
 	}
 }
 

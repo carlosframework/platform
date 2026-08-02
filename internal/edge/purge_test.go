@@ -27,7 +27,7 @@ func TestListenPurgeRemovesCachedEntry(t *testing.T) {
 	dir := t.TempDir()
 	sock := filepath.Join(dir, "instance.sock")
 	cache := NewCache(DefaultCacheMaxEntries, DefaultCacheMaxBodyBytes)
-	cache.Put(CacheKey{Host: "a.example", Method: "GET", Path: "/event"}, &CachedResponse{
+	cache.Put(CacheKey{Host: "a.example", Method: "GET", Path: "/event"}, "", &CachedResponse{
 		StatusCode: 200, Header: http.Header{}, Body: []byte("hi"), StoredAt: time.Now(), TTL: time.Minute,
 	})
 
@@ -57,7 +57,7 @@ func TestListenPurgeCannotAffectAnotherHost(t *testing.T) {
 	dir := t.TempDir()
 	sock := filepath.Join(dir, "instance.sock")
 	cache := NewCache(DefaultCacheMaxEntries, DefaultCacheMaxBodyBytes)
-	cache.Put(CacheKey{Host: "other.example", Method: "GET", Path: "/event"}, &CachedResponse{
+	cache.Put(CacheKey{Host: "other.example", Method: "GET", Path: "/event"}, "", &CachedResponse{
 		StatusCode: 200, Header: http.Header{}, Body: []byte("hi"), StoredAt: time.Now(), TTL: time.Minute,
 	})
 
