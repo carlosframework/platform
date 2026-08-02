@@ -20,6 +20,7 @@ func (e *erroringStore) Put(context.Context, string, []byte, string) (string, er
 	return "", e.err
 }
 func (e *erroringStore) List(context.Context, string) ([]string, error) { return nil, e.err }
+func (e *erroringStore) Delete(context.Context, string) error           { return e.err }
 
 func TestKeysAreAccountScoped(t *testing.T) {
 	if got := ChannelKey("kqmv", "kass", "stable"); got != "apps/kqmv/kass/channels/stable.json" {

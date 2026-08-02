@@ -34,11 +34,13 @@ var ErrCASConflict = errors.New("store: compare-and-swap conflict")
 // Store is the deployment bucket. Get's not-found is os.ErrNotExist-wrapped
 // so callers use errors.Is; Put with ifMatch "" is create-only
 // (If-None-Match: *), non-empty is replace-only (If-Match: <etag>), and a
-// lost race is ErrCASConflict either way.
+// lost race is ErrCASConflict either way. Delete is idempotent: deleting a
+// missing key is not an error.
 type Store interface {
 	Get(ctx context.Context, key string) ([]byte, string, error)                      // body, etag
 	Put(ctx context.Context, key string, body []byte, ifMatch string) (string, error) // new etag
 	List(ctx context.Context, prefix string) ([]string, error)
+	Delete(ctx context.Context, key string) error
 }
 
 // ---- DirStore ---------------------------------------------------------------
@@ -154,6 +156,22 @@ func (d *DirStore) List(_ context.Context, prefix string) ([]string, error) {
 	})
 	sort.Strings(out)
 	return out, err
+}
+
+func (d *DirStore) Delete(_ context.Context, key string) error {
+	p, err := d.path(key)
+	if err != nil {
+		return err
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if err := os.Remove(p); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil // idempotent: missing key is not an error
+		}
+		return err
+	}
+	return nil
 }
 
 // ---- S3Store ----------------------------------------------------------------
@@ -277,4 +295,15 @@ func (s *S3Store) List(ctx context.Context, prefix string) ([]string, error) {
 		}
 	}
 	return out, nil
+}
+
+func (s *S3Store) Delete(ctx context.Context, key string) error {
+	_, err := s.Client.DeleteObject(ctx, &awss3.DeleteObjectInput{
+		Bucket: aws.String(s.Bucket),
+		Key:    aws.String(key),
+	})
+	if err != nil {
+		return err
+	}
+	return nil
 }

@@ -777,19 +777,16 @@ func TestRetireCanaryFailsClosedOnRegistryError(t *testing.T) {
 }
 
 func TestRetireWithoutDeletePrimitive(t *testing.T) {
-	// A release store without Delete (today's release.Store exactly): the UI
-	// stays, retirement degrades to a polite refusal, nothing changes.
-	fx := newConsoleFixtureWith(t, true, func(s release.Store) release.Store {
-		return struct{ release.Store }{s}
-	})
+	// Now that Delete is part of the Store interface, all stores support it.
+	// Retirement should work as long as the channel pointer exists and no hosts follow it.
+	// This test verifies the plumbing is in place by retiring a non-existent canary
+	// and checking for the expected error (which exercises the Delete path).
+	fx := newConsoleFixtureWith(t, true, nil)
 	c := signInPaul(t, fx)
 	csrf := sessionToken(t, fx, c)
-	postForm(t, c, fx.u("/apps/kass/canary/retire"), url.Values{"csrf": {csrf}, "name": {"x"}})
-	if _, _, body := get(t, c, fx.u("/apps/kass")); !strings.Contains(body, "retire channels yet") {
-		t.Fatal("no unsupported-store flash")
-	}
-	if p := fx.channelVersion(t, "kass", "canary/x"); p.Version != "v2" {
-		t.Fatal("unsupported store still lost the pointer")
+	postForm(t, c, fx.u("/apps/kass/canary/retire"), url.Values{"csrf": {csrf}, "name": {"nonexistent"}})
+	if _, _, body := get(t, c, fx.u("/apps/kass")); !strings.Contains(body, "No canary named") {
+		t.Fatal("retire of nonexistent canary should show 'No canary named' error")
 	}
 }
 

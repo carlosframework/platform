@@ -94,6 +94,24 @@ func TestDirStoreRejectsTraversal(t *testing.T) {
 	}
 }
 
+func TestDirStoreDelete(t *testing.T) {
+	s := NewDirStore(t.TempDir())
+	ctx := context.Background()
+	if _, err := s.Put(ctx, "metrics/boxes/b/raw/2026-08-01-10.json", []byte(`{}`), ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Delete(ctx, "metrics/boxes/b/raw/2026-08-01-10.json"); err != nil {
+		t.Fatalf("Delete: %v", err)
+	}
+	if _, _, err := s.Get(ctx, "metrics/boxes/b/raw/2026-08-01-10.json"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("Get after Delete = %v, want ErrNotExist", err)
+	}
+	// Idempotent: deleting a key that isn't there is fine.
+	if err := s.Delete(ctx, "metrics/boxes/b/raw/2026-08-01-10.json"); err != nil {
+		t.Fatalf("second Delete: %v", err)
+	}
+}
+
 // TestS3StoreLive exercises the production store against a real bucket —
 // only when CARLOS_TEST_S3_BUCKET is set; the type otherwise just compiles.
 func TestS3StoreLive(t *testing.T) {
