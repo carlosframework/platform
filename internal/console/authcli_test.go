@@ -122,7 +122,18 @@ func TestCLILoginEndToEnd(t *testing.T) {
 		t.Fatalf("signed-out approve = %d -> %q, want 302 -> /", code, loc)
 	}
 
-	code, _, body = postForm(t, browser, fx.ts.URL+"/auth/cli/approve",
+	// Approving mints a 30-day credential, so it is behind passkey step-up
+	// (stepup.go): a direct POST is answered with a trip through Keymail, and
+	// only the confirmed round trip approves.
+	if code, loc, _ := postForm(t, browser, fx.ts.URL+"/auth/cli/approve",
+		url.Values{"code": {userCode}, "action": {"approve"}, "csrf": {csrf}}); code != http.StatusSeeOther ||
+		!strings.HasPrefix(loc, fx.fk.srv.URL) {
+		t.Fatalf("approve without a fresh passkey = %d -> %q, want a redirect into Keymail", code, loc)
+	}
+	if _, poll := postJSON(t, fx.ts.URL+"/auth/cli/poll", map[string]string{"device_code": deviceCode}, ""); str(t, poll, "status") == CLIAuthApproved {
+		t.Fatal("the terminal was approved before the passkey confirmation")
+	}
+	code, _, body = postGated(t, fx, browser, fx.ts.URL+"/auth/cli/approve",
 		url.Values{"code": {userCode}, "action": {"approve"}, "csrf": {csrf}})
 	if code != http.StatusOK || !strings.Contains(body, "Approved") {
 		t.Fatalf("approve = %d, body:\n%s", code, body)
@@ -170,7 +181,9 @@ func TestCLILoginEndToEnd(t *testing.T) {
 		url.Values{"id": {id}, "csrf": {"wrong"}}); code != http.StatusForbidden {
 		t.Fatalf("revoke with a bad CSRF token = %d, want 403", code)
 	}
-	if code, _, _ := postForm(t, browser, fx.ts.URL+"/auth/cli/tokens/revoke",
+	// Revoking is step-up gated too (the same session that has just confirmed
+	// a passkey is still inside the window here, so no second trip is made).
+	if code, _, _ := postGated(t, fx, browser, fx.ts.URL+"/auth/cli/tokens/revoke",
 		url.Values{"id": {id}, "csrf": {csrf}}); code != http.StatusSeeOther {
 		t.Fatalf("revoke = %d, want 303", code)
 	}
@@ -234,7 +247,7 @@ func TestCLIIssuanceNotifiesTheUser(t *testing.T) {
 
 	_, start := postJSON(t, fx.ts.URL+"/auth/cli/start", map[string]string{"label": "paul@laptop"}, "")
 	userCode, deviceCode := str(t, start, "user_code"), str(t, start, "device_code")
-	postForm(t, browser, fx.ts.URL+"/auth/cli/approve",
+	postGated(t, fx, browser, fx.ts.URL+"/auth/cli/approve",
 		url.Values{"code": {userCode}, "action": {"approve"}, "csrf": {sessionToken(t, fx, browser)}})
 	if _, poll := postJSON(t, fx.ts.URL+"/auth/cli/poll", map[string]string{"device_code": deviceCode}, ""); str(t, poll, "token") == "" {
 		t.Fatalf("no token issued: %v", poll)
@@ -366,7 +379,11 @@ func TestCLIApproveRateLimitsWrongCodes(t *testing.T) {
 			csrf := sessionToken(t, fx, browser)
 			limited := false
 			for i := 0; i < cliGuessBurst+3; i++ {
-				code, _, _ := postForm(t, browser, fx.ts.URL+"/auth/cli/approve",
+				// postGated, because approve is step-up gated: the first
+				// attempt walks the passkey round trip, the rest are inside
+				// the window. The limiter still has to bite either way — a
+				// confirmed human is not licensed to guess codes.
+				code, _, _ := postGated(t, fx, browser, fx.ts.URL+"/auth/cli/approve",
 					url.Values{"code": {"AAAA-AAAA"}, "action": {action}, "csrf": {csrf}})
 				if code == http.StatusTooManyRequests {
 					limited = true
@@ -451,7 +468,7 @@ func cliToken(t *testing.T, fx *consoleFixture, address, oauthCode string) strin
 	signUp(t, fx, browser, oauthCode)
 	_, start := postJSON(t, fx.ts.URL+"/auth/cli/start", map[string]string{"label": "test@harness"}, "")
 	userCode, deviceCode := str(t, start, "user_code"), str(t, start, "device_code")
-	if code, _, body := postForm(t, browser, fx.ts.URL+"/auth/cli/approve",
+	if code, _, body := postGated(t, fx, browser, fx.ts.URL+"/auth/cli/approve",
 		url.Values{"code": {userCode}, "action": {"approve"}, "csrf": {sessionToken(t, fx, browser)}}); code != http.StatusOK {
 		t.Fatalf("approve = %d:\n%s", code, body)
 	}

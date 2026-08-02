@@ -509,6 +509,17 @@ func (s *Server) handleCLIApprove(w http.ResponseWriter, r *http.Request) {
 
 	switch action {
 	case "approve", "deny":
+		// Passkey step-up on APPROVE only (spec §7a, stepup.go). Approving
+		// mints a 30-day credential that acts as this identity from a machine
+		// that has never been seen — the single largest thing a stolen session
+		// cookie could do here, and the reason presence has to be proved rather
+		// than inferred. Denying is left ungated on purpose: "that wasn't me"
+		// is the panic button, it only ever destroys a pending request, and
+		// putting an authenticator prompt in front of it would be friction on
+		// exactly the path we want people to take without hesitating.
+		if action == "approve" && !s.requireFreshAuth(w, r, addr, raw) {
+			return
+		}
 		var err error
 		if action == "deny" {
 			err = s.store.DenyCLIAuth(code, now)
@@ -577,6 +588,13 @@ func (s *Server) handleCLITokenRevoke(w http.ResponseWriter, r *http.Request) {
 	}
 	if subtle.ConstantTimeCompare([]byte(r.FormValue("csrf")), []byte(raw)) != 1 {
 		s.renderMessage(w, r, http.StatusForbidden, "Refused", "Cross-site request blocked.")
+		return
+	}
+	// Step-up (spec §7a): killing a terminal is a security action, and the
+	// person doing it should be the person whose terminals they are. An
+	// attacker with a stolen cookie revoking the real owner's credentials is a
+	// lockout, and the freshness check is what stops it being free.
+	if !s.requireFreshAuth(w, r, addr, raw) {
 		return
 	}
 	// Scoped to the signed-in address inside the store call: an id belonging

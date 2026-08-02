@@ -1,0 +1,218 @@
+package console
+
+// The three owner-only account-administration actions the multi-account spec
+// names (§1) and the step-up spec gates (§7a): remove a member, transfer
+// ownership, delete the account. They live together because they share one
+// shape — owner gate, CSRF, passkey step-up, then a store call that cannot
+// leave an account with nobody able to administer it.
+//
+// All three were previously reachable only through `carlos members …` or not at
+// all. Putting them behind the console's gates is what makes "membership says
+// who you are, not whether you are here now" something a browser can act on.
+
+import (
+	"crypto/subtle"
+	"database/sql"
+	"fmt"
+	"log"
+	"net/http"
+	"strings"
+	"time"
+)
+
+// handleRemoveMember drops someone's membership. Owner-only, CSRF-checked and
+// step-up gated, in that order: a non-owner must meet the byte-identical 404
+// before step-up is ever mentioned, or the redirect itself would confirm the
+// account exists.
+func (s *Server) handleRemoveMember(w http.ResponseWriter, r *http.Request) {
+	addr, raw, acct, ok := s.owner(w, r)
+	if !ok {
+		return
+	}
+	if subtle.ConstantTimeCompare([]byte(r.FormValue("csrf")), []byte(raw)) != 1 {
+		s.renderMessage(w, r, http.StatusForbidden, "Refused", "Cross-site request blocked.")
+		return
+	}
+	if !s.requireFreshAuth(w, r, addr, raw) {
+		return
+	}
+	target := strings.TrimSpace(r.FormValue("address"))
+	if err := s.store.RemoveMember(acct.ID, target); err != nil {
+		log.Printf("console: remove member: %v", err)
+		s.setFlash(w, "err", removalAdvice(err, target))
+	} else {
+		s.setFlash(w, "ok", target+" is no longer a member of this account.")
+	}
+	http.Redirect(w, r, "/a/"+acct.Sqid+"/", http.StatusSeeOther)
+}
+
+// handleTransferOwnership hands the account to another member and steps the
+// current owner down to member — one transaction, so there is no instant with
+// two owners by accident or none by failure.
+func (s *Server) handleTransferOwnership(w http.ResponseWriter, r *http.Request) {
+	addr, raw, acct, ok := s.owner(w, r)
+	if !ok {
+		return
+	}
+	if subtle.ConstantTimeCompare([]byte(r.FormValue("csrf")), []byte(raw)) != 1 {
+		s.renderMessage(w, r, http.StatusForbidden, "Refused", "Cross-site request blocked.")
+		return
+	}
+	if !s.requireFreshAuth(w, r, addr, raw) {
+		return
+	}
+	target := strings.TrimSpace(r.FormValue("address"))
+	if err := s.store.TransferOwnership(acct.ID, addr, target, time.Now()); err != nil {
+		log.Printf("console: transfer ownership: %v", err)
+		s.setFlash(w, "err", transferAdvice(err, target))
+	} else {
+		s.setFlash(w, "ok", target+" now owns this account. You are a member of it.")
+	}
+	http.Redirect(w, r, "/a/"+acct.Sqid+"/", http.StatusSeeOther)
+}
+
+// handleDeleteAccount retires an EMPTY account. Deliberately narrow: an account
+// that still holds apps is refused rather than cascading, because the objects,
+// registry routes and platform domains an app owns are not this handler's to
+// destroy and undoing that is not a thing anyone can do. The useful case — a
+// mistyped or abandoned account — is fully served, and the dangerous case is
+// left to a deliberate migration.
+func (s *Server) handleDeleteAccount(w http.ResponseWriter, r *http.Request) {
+	addr, raw, acct, ok := s.owner(w, r)
+	if !ok {
+		return
+	}
+	if subtle.ConstantTimeCompare([]byte(r.FormValue("csrf")), []byte(raw)) != 1 {
+		s.renderMessage(w, r, http.StatusForbidden, "Refused", "Cross-site request blocked.")
+		return
+	}
+	// Typing the name is not a security control — it is a "did you mean this
+	// account?" control, and it is checked before step-up so a slip does not
+	// cost a passkey touch.
+	if strings.TrimSpace(r.FormValue("confirm")) != acct.Name {
+		s.setFlash(w, "err", "Type the account's name exactly to delete it.")
+		http.Redirect(w, r, "/a/"+acct.Sqid+"/", http.StatusSeeOther)
+		return
+	}
+	if !s.requireFreshAuth(w, r, addr, raw) {
+		return
+	}
+	if err := s.store.DeleteAccount(acct.ID); err != nil {
+		log.Printf("console: delete account: %v", err)
+		s.setFlash(w, "err", deletionAdvice(err))
+		http.Redirect(w, r, "/a/"+acct.Sqid+"/", http.StatusSeeOther)
+		return
+	}
+	s.setFlash(w, "ok", "Deleted “"+acct.Name+"”.")
+	s.redirectToCurrentAccount(w, r, addr, http.StatusSeeOther)
+}
+
+// removalAdvice / transferAdvice / deletionAdvice turn a store error into
+// something a human can act on. The store's own messages are written for a log;
+// these are written for the person who just pressed the button.
+func removalAdvice(err error, target string) string {
+	if strings.Contains(err.Error(), "last owner") {
+		return target + " is the last owner of this account — transfer ownership first."
+	}
+	return "Could not remove " + target + " from this account."
+}
+
+func transferAdvice(err error, target string) string {
+	if strings.Contains(err.Error(), "not a member") {
+		return target + " is not a member of this account. Invite them first, then transfer."
+	}
+	if strings.Contains(err.Error(), "already") {
+		return target + " already owns this account."
+	}
+	return "Could not transfer ownership to " + target + "."
+}
+
+func deletionAdvice(err error) string {
+	if strings.Contains(err.Error(), "still holds") {
+		return "This account still holds apps. Move or retire them first — deleting an account " +
+			"never deletes an app."
+	}
+	if strings.Contains(err.Error(), "ops") {
+		return "The ops account is the platform's own and cannot be deleted."
+	}
+	return "Could not delete this account."
+}
+
+// ---- store ------------------------------------------------------------------
+
+// TransferOwnership promotes `to` and demotes `from`, atomically. Both must
+// already be members: ownership is handed to someone who is here, never used as
+// a back door for adding a person. The order inside the transaction matters —
+// promote first, so lastOwnerGuard sees two owners when the demotion runs and
+// there is no window in which the account has none.
+func (s *Store) TransferOwnership(accountID int64, from, to string, now time.Time) error {
+	if strings.EqualFold(from, to) {
+		return fmt.Errorf("console: %s already owns this account", to)
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var role string
+	err = tx.QueryRow(`SELECT role FROM memberships WHERE account_id = ? AND address = ?`,
+		accountID, to).Scan(&role)
+	if err == sql.ErrNoRows {
+		return fmt.Errorf("console: %s is not a member of this account", to)
+	}
+	if err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`UPDATE memberships SET role = ? WHERE account_id = ? AND address = ?`,
+		RoleOwner, accountID, to); err != nil {
+		return err
+	}
+	if err := lastOwnerGuard(tx, accountID, from); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`UPDATE memberships SET role = ? WHERE account_id = ? AND address = ?`,
+		RoleMember, accountID, from); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// DeleteAccount retires an account that owns nothing. It refuses the ops
+// account (id 1 is the platform's own) and refuses while any app is still
+// homed here — an account row is cheap to delete and an app's objects, routes
+// and domains are not, so the two are never destroyed by one click.
+//
+// Audit rows are deliberately left behind: they are the record of what was
+// done, and a deletion is not a reason to lose it.
+func (s *Store) DeleteAccount(accountID int64) error {
+	if accountID == OpsAccountID {
+		return fmt.Errorf("console: the ops account cannot be deleted")
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var apps int
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM apps WHERE account_id = ?`, accountID).Scan(&apps); err != nil {
+		return err
+	}
+	if apps > 0 {
+		return fmt.Errorf("console: this account still holds %d app(s)", apps)
+	}
+	for _, stmt := range []string{
+		`DELETE FROM memberships WHERE account_id = ?`,
+		`DELETE FROM invites WHERE account_id = ?`,
+		`DELETE FROM accounts WHERE id = ?`,
+	} {
+		if _, err := tx.Exec(stmt, accountID); err != nil {
+			return err
+		}
+	}
+	// Anyone whose landing spot was this account gets sent back to the picker
+	// rather than to a 404 they cannot explain.
+	if _, err := tx.Exec(`UPDATE users SET last_account = 0 WHERE last_account = ?`, accountID); err != nil {
+		return err
+	}
+	return tx.Commit()
+}

@@ -145,6 +145,9 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	s.mux.HandleFunc("POST /auth/continue", s.handleContinue)
 	s.mux.HandleFunc("GET /auth/signin", s.handleSignin)
 	s.mux.HandleFunc("GET /auth/callback", s.handleCallback)
+	// Passkey step-up (stepup.go): where a re-authentication lands, on its own
+	// route so a step-up code and a sign-in code are never interchangeable.
+	s.mux.HandleFunc("GET /auth/stepup/callback", s.handleStepUpCallback)
 	s.mux.HandleFunc("GET /auth/confirm", s.handleConfirm)
 	s.mux.HandleFunc("POST /auth/signout", s.handleSignout)
 	s.mux.HandleFunc("GET /fleet", s.handleFleet)
@@ -162,6 +165,11 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/canary/retire", s.handleRetireCanary)
 	s.mux.HandleFunc("POST /a/{sqid}/invite", s.handleInvite)
 	s.mux.HandleFunc("POST /a/{sqid}/invite/revoke", s.handleRevokeInvite)
+	// Owner-only account administration, every one of them behind passkey
+	// step-up as well as ownership and CSRF (ownership.go, spec §7a).
+	s.mux.HandleFunc("POST /a/{sqid}/members/remove", s.handleRemoveMember)
+	s.mux.HandleFunc("POST /a/{sqid}/members/transfer", s.handleTransferOwnership)
+	s.mux.HandleFunc("POST /a/{sqid}/delete", s.handleDeleteAccount)
 	s.mux.HandleFunc("GET /invite/{token}", s.handleAcceptInvite)
 	s.mux.HandleFunc("GET /accounts/new", s.handleNewAccountForm)
 	s.mux.HandleFunc("POST /accounts/new", s.handleNewAccount)
@@ -859,6 +867,11 @@ func (s *Server) handleSignout(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.store.DeleteSession(raw)
+	// Presence dies with the session it was proved for (stepup.go). Belt and
+	// braces — the step-up row is keyed by the session hash, which no future
+	// session can reproduce — but leaving proof-of-presence lying around after
+	// a deliberate sign-out is not a thing to be relaxed about.
+	s.store.ClearStepUp(raw)
 	s.clearCookie(w, sessionCookie)
 	http.Redirect(w, r, "/", http.StatusSeeOther)
 }
