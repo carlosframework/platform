@@ -106,10 +106,25 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 
 	// --- 2. platform-domain minting ------------------------------------------
 	byHost := map[string]bool{}
+	// hasApex tracks apps that already own a platform apex, under ANY
+	// account. The guard is deliberately "already has one" rather than
+	// "already has the account-correct one": minting is additive (nothing
+	// here ever removes an apex), so keying on the expected host would mint
+	// a SECOND apex the moment an app's account changed, leaving both live
+	// forever with no rule for which is canonical. One app, one apex; moving
+	// an app between accounts is a deliberate operator migration, not a
+	// silent side effect of a manifest edit.
+	hasApex := map[string]bool{}
 	for _, rt := range routes {
 		byHost[rt.Host] = true
+		if rt.Platform && !rt.Canary {
+			hasApex[rt.App] = true
+		}
 	}
 	for _, app := range candidateApps(routes) {
+		if hasApex[app] {
+			continue
+		}
 		acct := appAccount(routes, accountOf, app)
 		sq, err := accountSqid(reg, acct)
 		if err != nil {
@@ -132,6 +147,7 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 		log.Printf("domains: minted platform domain %s (upstream %s)", host, src.Host)
 		routes = append(routes, nr)
 		byHost[host] = true
+		hasApex[app] = true
 	}
 
 	// --- 3. canary hosts: mint for hostless pointers, remove for retired ----
@@ -165,6 +181,20 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 		src := firstReadyUpstream(routes, app)
 		if src == nil {
 			continue // app has nothing serving yet; the pointer waits
+		}
+		// Static apps ONLY. A minted route can only copy an upstream that
+		// already exists, and for an instance/service app the only one
+		// available is the app's stable process — so a "canary" host here
+		// would proxy straight to stable while the console labeled it with
+		// the canary's version: a URL that lies about what it serves.
+		// Spawning a real per-host canary instance is the not-yet-built
+		// `carlos canary`'s job, not something reconciliation can fake. For
+		// static apps the copied Channel genuinely IS the backend (the edge
+		// resolves the pointer to find that channel's tar), so those mint
+		// honestly.
+		if src.Kind != "static" {
+			log.Printf("domains: canary channel %s for app %s has no host: minting one needs a per-host canary instance (carlos canary), not an alias to stable — skipping", channel, app)
+			continue
 		}
 		host := fmt.Sprintf("%s.%s.%s.%s", name, app, sq, cfg.AppsDomain)
 		nr := mintedRoute(host, app, acct, *src)

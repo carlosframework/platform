@@ -158,6 +158,15 @@ func CollectBox(routes []registry.Route, p Probes, now time.Time) Box {
 	awake, asleep := 0, 0
 
 	for _, r := range routes {
+		// Platform-minted routes (internal/domains) are additional NAMES for
+		// routes already counted below, not additional instances — counting
+		// both would roughly double every fleet-wide number the moment a
+		// deployment sets PLATFORM_APPS_DOMAIN, publishing a fleet larger
+		// than the one that exists. Same reasoning as the opt-in and
+		// null-propagation rules: the aggregate never overstates.
+		if r.Platform {
+			continue
+		}
 		switch {
 		case r.Kind == "static":
 			counts.Static++

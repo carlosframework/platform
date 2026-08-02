@@ -116,9 +116,19 @@ func Pass(ctx context.Context, reg *registry.Registry, s Store, pub ed25519.Publ
 
 // adoptable filters the routes a Pass moves: lifecycle-managed instances of
 // a known app that are ready (an app-less or mid-provision route has nothing
-// to adopt or must not be disturbed).
+// to adopt or must not be disturbed), excluding platform-minted routes.
+//
+// A platform domain (internal/domains) is an ALIAS for an app's canonical
+// route — a second name pointing at the same backend — not a host with a
+// lifecycle of its own. Adopting one would stage a redundant copy of the
+// artifacts, mint a live/<alias> symlink nothing ever execs, try-restart a
+// carlos-app@<alias> unit that does not exist, and stamp Version onto a row
+// the console then renders as though it were a real instance. The canonical
+// route it aliases is adopted normally — that IS the deploy, and the alias
+// serves the new version the moment it lands.
 func adoptable(rt registry.Route) bool {
-	return rt.Kind == "instance" && rt.App != "" && (rt.Status == "" || rt.Status == "ready")
+	return rt.Kind == "instance" && rt.App != "" && !rt.Platform &&
+		(rt.Status == "" || rt.Status == "ready")
 }
 
 // routeChannel is the channel a route follows; "" means stable.

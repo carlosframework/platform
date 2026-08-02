@@ -171,9 +171,13 @@ func TestReconcileKeepsStaticApexOnRetiredCanaryChannel(t *testing.T) {
 	mustGet(t, reg, "site.bab.oncarlos.test") // the apex mint survives
 }
 
+// Canary hosts are minted for STATIC apps only, where the copied channel
+// genuinely is the backend (the static handler resolves the pointer to find
+// the tar). See TestReconcileSkipsCanaryMintForInstanceApps for the other
+// half of that rule and why it exists.
 func TestReconcileMintsCanaryHost(t *testing.T) {
-	s, reg := dirStore(t), regWith(t, registry.Route{Host: "kass.training", Kind: "instance",
-		App: "kass", Status: "ready", Addr: "127.0.0.1:9000"})
+	s, reg := dirStore(t), regWith(t, registry.Route{Host: "kass.training", Kind: "static",
+		App: "kass", Status: "ready", Channel: "stable"})
 	// The pointer's existence is what reconcile reads — content is not its
 	// business (the edge verifies signatures when serving).
 	if _, err := s.Put(ctx, "apps/kass/channels/canary/pricing.json", []byte("{}"), ""); err != nil {
@@ -183,7 +187,7 @@ func TestReconcileMintsCanaryHost(t *testing.T) {
 		t.Fatal(err)
 	}
 	got := mustGet(t, reg, "pricing.kass.bab.oncarlos.test")
-	if !got.Platform || got.Channel != "canary/pricing" || got.Addr != "127.0.0.1:9000" || !got.Canary {
+	if !got.Platform || got.Channel != "canary/pricing" || got.Kind != "static" || !got.Canary {
 		t.Errorf("minted canary route = %+v", got)
 	}
 	// A followed canary never doubles up: the minted route follows the
@@ -195,6 +199,50 @@ func TestReconcileMintsCanaryHost(t *testing.T) {
 	if routeCount(t, reg) != n {
 		t.Errorf("second Reconcile changed the route count: %d -> %d", n, routeCount(t, reg))
 	}
+}
+
+// An instance app's canary host would be a LIE: a minted route can only
+// copy an existing upstream, and the only upstream available is the app's
+// stable process — so the "canary" URL would proxy straight to stable while
+// the console labeled it with the canary's version. Nothing here spawns a
+// per-host canary instance; that gap belongs to the not-yet-built `carlos
+// canary`. Minting nothing is the honest answer until then.
+func TestReconcileSkipsCanaryMintForInstanceApps(t *testing.T) {
+	s, reg := dirStore(t), regWith(t, registry.Route{Host: "kass.training", Kind: "instance",
+		App: "kass", Status: "ready", Addr: "127.0.0.1:9000"})
+	if _, err := s.Put(ctx, "apps/kass/channels/canary/pricing.json", []byte("{}"), ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := domains.Reconcile(ctx, s, reg, cfg(t)); err != nil {
+		t.Fatal(err)
+	}
+	if rt, err := reg.Get("pricing.kass.bab.oncarlos.test"); err != nil || rt != nil {
+		t.Errorf("minted a canary host for an instance app: %+v %v — it would serve stable, not the canary", rt, err)
+	}
+	// The app's ordinary apex still mints: only the canary host is withheld.
+	mustGet(t, reg, "kass.bab.oncarlos.test")
+}
+
+// An account change (or any hand-edited account column) must never leave an
+// app with two live apex domains: minting is additive — the pass never
+// removes an apex — so the guard is "already has one", not "has the
+// account-correct one".
+func TestReconcileNeverMintsASecondApex(t *testing.T) {
+	s, reg := dirStore(t), regWith(t,
+		registry.Route{Host: "kass.training", Kind: "instance", App: "kass",
+			Status: "ready", Addr: "127.0.0.1:9000"},
+		registry.Route{Host: "kass.bab.oncarlos.test", Kind: "instance", App: "kass",
+			Status: "ready", Addr: "127.0.0.1:9000", Platform: true, Account: "ops"},
+	)
+	// The app moves to paul's account (id 2, sqid "bac").
+	manifest(t, s, "kass", "paul", "paul@keymail.dev")
+	if err := domains.Reconcile(ctx, s, reg, cfg(t)); err != nil {
+		t.Fatal(err)
+	}
+	if rt, err := reg.Get("kass.bac.oncarlos.test"); err != nil || rt != nil {
+		t.Errorf("minted a second apex %+v %v — one app, one platform apex", rt, err)
+	}
+	mustGet(t, reg, "kass.bab.oncarlos.test") // the existing apex stays live
 }
 
 func TestReconcileRemovesRetiredCanaryHostOnly(t *testing.T) {

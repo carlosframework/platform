@@ -317,6 +317,16 @@ func readPublicIP() string {
 // shape as its siblings.
 func domainsLoop(reg *registry.Registry, acmeCacheFlag string) {
 	ctx := context.Background()
+	// The inert gate is checked BEFORE readPublicIP: an unconfigured
+	// deployment must make no IMDS call at all (a 2s link-local probe on
+	// every agent start, on boxes that aren't even on EC2, for a feature
+	// that is switched off). Inert means inert — no network, not just no
+	// writes. domainsTickConfig re-checks the same variable; that's the
+	// authoritative gate, this is the "don't pay for it first" one.
+	if strings.TrimSpace(os.Getenv("PLATFORM_APPS_DOMAIN")) == "" {
+		log.Printf("agent: domains loop disabled: PLATFORM_APPS_DOMAIN is not set")
+		return
+	}
 	cfg := domainsTickConfig(os.Getenv, readPublicIP())
 	if cfg.AppsDomain == "" {
 		log.Printf("agent: domains loop disabled: PLATFORM_APPS_DOMAIN is not set")

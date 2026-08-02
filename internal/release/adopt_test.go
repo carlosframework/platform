@@ -170,6 +170,55 @@ func TestPassSkipsUnadoptableRoutes(t *testing.T) {
 	}
 }
 
+// TestPassSkipsPlatformMintedRoutes: a platform domain is an ALIAS for an
+// app's canonical route, not a lifecycle host of its own. Adopting one would
+// stage a second copy of the artifacts, mint a live/<alias> symlink no unit
+// ever execs, try-restart a carlos-app@<alias> unit that doesn't exist, and
+// stamp Version onto a row the console then renders as if it were a real
+// instance. The canonical route it aliases is adopted normally — that IS the
+// deploy.
+func TestPassSkipsPlatformMintedRoutes(t *testing.T) {
+	s := NewDirStore(t.TempDir())
+	ctx := context.Background()
+	priv, pub := testKeys(t)
+	opt := t.TempDir()
+	reg := testRegistry(t)
+
+	shipRelease(t, s, "myapp", "v1", adoptPlatform, []byte("bin"))
+	if err := Promote(ctx, s, priv, "myapp", "canary/x", "v1"); err != nil {
+		t.Fatalf("Promote: %v", err)
+	}
+	// The canonical route and its platform alias, identical but for the flag.
+	addRoute(t, reg, "myapp.example.com", "myapp", "canary/x", false)
+	if err := reg.Upsert(registry.Route{Host: "myapp.bab.oncarlos.test", Kind: "instance",
+		App: "myapp", Channel: "canary/x", Status: "ready", Platform: true}); err != nil {
+		t.Fatal(err)
+	}
+	var restarted []string
+	if err := Pass(ctx, reg, s, pub, opt, func(h string) error {
+		restarted = append(restarted, h)
+		return nil
+	}); err != nil {
+		t.Fatalf("Pass: %v", err)
+	}
+	if v, _ := LiveVersion(opt, "myapp.bab.oncarlos.test"); v != "" {
+		t.Errorf("platform alias was adopted (live = %q) — aliases are not lifecycle hosts", v)
+	}
+	for _, h := range restarted {
+		if h == "myapp.bab.oncarlos.test" {
+			t.Error("adopt try-restarted a platform alias's nonexistent unit")
+		}
+	}
+	if rt, _ := reg.Get("myapp.bab.oncarlos.test"); rt != nil && rt.Version != "" {
+		t.Errorf("adopt stamped Version %q onto a platform alias row", rt.Version)
+	}
+	// The canonical route still adopts: the alias must not have stolen its
+	// pass (canaries bypass bake, so this lands immediately).
+	if v, _ := LiveVersion(opt, "myapp.example.com"); v != "v1" {
+		t.Errorf("canonical route live = %q, want v1 — skipping aliases must not skip real hosts", v)
+	}
+}
+
 func TestPassMissingPlatformArtifactSkips(t *testing.T) {
 	s := NewDirStore(t.TempDir())
 	ctx := context.Background()
