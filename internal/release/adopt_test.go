@@ -347,11 +347,11 @@ func TestPassFilterOnlyTouchesRoutesExtraAccepts(t *testing.T) {
 	opt := t.TempDir()
 	reg := testRegistry(t)
 
-	shipRelease(t, s, "myapp", "v1", adoptPlatform, []byte("build one"))
-	if err := Promote(ctx, s, priv, "myapp", "canary/x", "v1"); err != nil {
+	shipRelease(t, s, "bab", "myapp", "v1", adoptPlatform, []byte("build one"))
+	if err := Promote(ctx, s, priv, "bab", "myapp", "canary/x", "v1"); err != nil {
 		t.Fatalf("Promote canary/x: %v", err)
 	}
-	if err := Promote(ctx, s, priv, "myapp", "stable", "v1"); err != nil {
+	if err := Promote(ctx, s, priv, "bab", "myapp", "stable", "v1"); err != nil {
 		t.Fatalf("Promote stable: %v", err)
 	}
 	addRoute(t, reg, "canary.example.com", "myapp", "canary/x", false)
