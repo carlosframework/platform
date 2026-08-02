@@ -135,15 +135,7 @@ func RunAgent(args []string) {
 				DataDir: dd,
 				Cache:   cache,
 			},
-			Unit: &activator.UnitBackend{
-				OptDir: release.OptDir(),
-				// Same shared cache the exec side gets, and the same
-				// purge-listener convention (rt.Socket + ".control") — see
-				// UnitBackend.Start / writeControlEnv for how the control
-				// socket path actually reaches a unit tenant's process.
-				Cache:         cache,
-				ControlEnvDir: "/run/carlos/apps",
-			},
+			Unit: &activator.UnitBackend{OptDir: release.OptDir()},
 		}, reg) // the registry satisfies activator.DueStore directly
 		svc.Start()
 		act = svc
