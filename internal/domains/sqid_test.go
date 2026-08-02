@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/carlosframework/platform/internal/domains"
+	"github.com/carlosframework/platform/internal/release"
 )
 
 func TestSqidGolden(t *testing.T) {
@@ -39,4 +40,32 @@ func TestSqidGolden(t *testing.T) {
 		}
 		goldenSeen[s] = id
 	}
+}
+
+// The frozen alphabet omits i, l and o, so no id encodes to "legacy" — which is
+// what lets release.LegacySource use that word as a sentinel for the
+// account-less key space in `carlos accounts migrate -from legacy`. If the
+// alphabet ever gains an "l", the sentinel silently becomes a real account's
+// sqid and the verb starts reading one as the other. Fail here first.
+//
+// The emitted character set is derived from Sqid itself rather than read off
+// the constant: this test lives outside the package, and asserting on what the
+// encoder actually produces is the stronger check anyway.
+func TestLegacySourceIsNotASqid(t *testing.T) {
+	emitted := map[rune]bool{}
+	for id := int64(1); id < 20000; id++ {
+		for _, r := range domains.Sqid(id) {
+			emitted[r] = true
+		}
+	}
+	if len(emitted) != 23 {
+		t.Fatalf("saw %d distinct characters over 20k ids, want the full 23 — widen the range", len(emitted))
+	}
+	for _, r := range release.LegacySource {
+		if !emitted[r] {
+			return // a character the encoder can never emit: no id can collide
+		}
+	}
+	t.Fatalf("every character of %q is one the sqid encoder emits — the sentinel can collide with a real account sqid",
+		release.LegacySource)
 }

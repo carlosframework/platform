@@ -235,11 +235,14 @@ func runAccountsMigrate(args []string) {
 	regPath := fs.String("registry", defaultRegistry(), "registry database")
 	app := fs.String("app", "", "app to move")
 	to := fs.String("to", "", "destination account sqid")
-	from := fs.String("from", "", "source account sqid (default: the legacy, account-less keys)")
+	from := fs.String("from", "", "source account sqid, or \"legacy\" for the pre-accounts keys (default: ops, then legacy)")
 	dryRun := fs.Bool("dry-run", false, "print the plan and touch nothing")
 	fs.Parse(args)
 	if *app == "" || *to == "" {
 		log.Fatal("usage: carlos accounts migrate -app <a> -to <sqid> [-from <sqid>] [-dry-run]")
+	}
+	if *to == release.LegacySource {
+		log.Fatalf("accounts migrate: %q is a source, never a destination — the account-less key space is what this verb exists to empty", release.LegacySource)
 	}
 	if !release.ValidAccount(*to) {
 		log.Fatalf("accounts migrate: %q is not an account sqid", *to)
@@ -416,6 +419,26 @@ func putOverwrite(ctx context.Context, s release.Store, key string, body []byte)
 // Returns the copies to make and the account the app is being moved FROM (for
 // the post-copy verification).
 func migrationPlan(ctx context.Context, store release.Store, app, from, to, dst string) ([]copyOp, string) {
+	// The account-less keys, named explicitly. Checked BEFORE ValidAccount:
+	// acctRe is [a-z]{3,16}, which "legacy" satisfies, so the order is what
+	// keeps the sentinel from being read as an account sqid.
+	if from == release.LegacySource {
+		src := release.LegacyAppPrefix(app)
+		keys, err := store.List(ctx, src)
+		if err != nil {
+			log.Fatalf("accounts migrate: list %s: %v", src, err)
+		}
+		if len(keys) == 0 {
+			log.Fatalf("accounts migrate: nothing under %s — %s has no legacy objects to move", src, app)
+		}
+		fmt.Printf("source: %s (the legacy, account-less keys)\n", src)
+		var out []copyOp
+		for _, k := range keys {
+			rel := strings.TrimPrefix(k, src)
+			out = append(out, copyOp{k, dst + rel, isChannelPointer(rel)})
+		}
+		return out, release.LegacySource
+	}
 	if from != "" {
 		if !release.ValidAccount(from) {
 			log.Fatalf("accounts migrate: %q is not an account sqid", from)
@@ -437,7 +460,10 @@ func migrationPlan(ctx context.Context, store release.Store, app, from, to, dst 
 	}
 
 	if to == release.OpsAccount {
-		log.Fatalf("accounts migrate: moving into ops needs an explicit -from — ops is also the default SOURCE, and guessing which way you meant is not something this verb will do")
+		log.Fatalf("accounts migrate: moving into ops needs an explicit -from — ops is also the default\n" +
+			"SOURCE, and guessing which way you meant is not something this verb will do.\n" +
+			"For an app still on the pre-accounts keys (apps/<app>/…), name them:\n\n" +
+			"    carlos accounts migrate -app <app> -from legacy -to bab\n")
 	}
 	opsPrefix := release.AppPrefix(release.OpsAccount, app)
 	legacyPrefix := release.LegacyAppPrefix(app)
@@ -507,9 +533,16 @@ func verifyMigratedPointers(ctx context.Context, store release.Store, app, srcAc
 			log.Fatalf("accounts migrate: verify %s: %v", key, err)
 		}
 		// What a reader on the OLD account resolves right now, by the same
-		// precedence the runtime uses.
+		// precedence the runtime uses. A legacy source has no qualified key at
+		// all, so both halves of the fallback are the legacy one — passing the
+		// sentinel to ChannelKey would build apps/legacy/… and quietly depend
+		// on that never existing.
+		srcKey := release.ChannelKey(srcAcct, app, channel)
+		if srcAcct == release.LegacySource {
+			srcKey = release.LegacyChannelKey(app, channel)
+		}
 		want, _, _, err := release.GetWithFallback(ctx, store,
-			release.ChannelKey(srcAcct, app, channel), release.LegacyChannelKey(app, channel))
+			srcKey, release.LegacyChannelKey(app, channel))
 		if err != nil {
 			log.Fatalf("accounts migrate: verify: re-read %s/%s at the source: %v", app, channel, err)
 		}
