@@ -1,6 +1,7 @@
 package edge
 
 import (
+	"fmt"
 	"net/http"
 	"testing"
 	"time"
@@ -65,6 +66,64 @@ func TestCacheEvictsLeastRecentlyUsedAtCapacity(t *testing.T) {
 	}
 	if _, ok := c.Get(mk("/three")); !ok {
 		t.Fatal("expected /three to have been inserted")
+	}
+}
+
+// A deploy replaces the code behind a host, so every cached page for it is
+// suspect — PurgeHost drops all of them, across paths and Vary variants, and
+// nothing belonging to any other host.
+func TestCachePurgeHostRemovesEveryEntryForThatHost(t *testing.T) {
+	c := NewCache(100, 1<<20)
+	mkResp := func(b string) *CachedResponse {
+		return &CachedResponse{StatusCode: 200, Header: http.Header{}, Body: []byte(b), StoredAt: time.Now(), TTL: time.Minute}
+	}
+	keys := []CacheKey{
+		{Host: "a", Method: "GET", Path: "/one"},
+		{Host: "a", Method: "GET", Path: "/two", VaryValue: "en"},
+		{Host: "a", Method: "GET", Path: "/two", VaryValue: "fr"},
+		{Host: "a", Method: "HEAD", Path: "/one"},
+		{Host: "a", Method: "GET", Path: "/one", RawQuery: "page=2"},
+	}
+	for _, k := range keys {
+		c.Put(k, mkResp(k.Path))
+	}
+	other := CacheKey{Host: "b", Method: "GET", Path: "/one"}
+	c.Put(other, mkResp("b/one"))
+
+	if n := c.PurgeHost("a"); n != len(keys) {
+		t.Fatalf("PurgeHost removed %d entries, want %d", n, len(keys))
+	}
+	for _, k := range keys {
+		if _, ok := c.Get(k); ok {
+			t.Fatalf("entry %+v survived PurgeHost", k)
+		}
+	}
+	if _, ok := c.Get(other); !ok {
+		t.Fatal("PurgeHost(\"a\") must leave host b's entries untouched")
+	}
+	if n := c.PurgeHost("nobody"); n != 0 {
+		t.Fatalf("PurgeHost on an uncached host removed %d, want 0", n)
+	}
+}
+
+// An attacker pumping distinct query strings at one path must not be able to
+// evict the rest of the fleet's cache: the per-path cap bounds how many
+// entries a single path can occupy, independent of the global LRU.
+func TestCacheQueryStringFloodIsBoundedPerPath(t *testing.T) {
+	c := NewCache(1000, 1<<20)
+	for i := 0; i < 10*maxEntriesPerPath; i++ {
+		k := CacheKey{Host: "a", Method: "GET", Path: "/event", RawQuery: fmt.Sprintf("x=%d", i)}
+		c.Put(k, &CachedResponse{StatusCode: 200, Header: http.Header{}, Body: []byte("x"), StoredAt: time.Now(), TTL: time.Minute})
+	}
+	c.mu.Lock()
+	n := len(c.byPath[cachePathKey{Host: "a", Method: "GET", Path: "/event"}])
+	total := len(c.entries)
+	c.mu.Unlock()
+	if n > maxEntriesPerPath {
+		t.Fatalf("one path holds %d cached entries, want at most %d", n, maxEntriesPerPath)
+	}
+	if total > maxEntriesPerPath {
+		t.Fatalf("cache holds %d entries after a query-string flood, want at most %d", total, maxEntriesPerPath)
 	}
 }
 

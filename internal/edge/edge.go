@@ -51,6 +51,14 @@ const (
 	DefaultCacheMaxBodyBytes = 1 << 20 // 1 MiB
 )
 
+// DefaultCacheMaxTTL is the ceiling every cached entry's TTL is clamped to,
+// however long the app's own max-age asks for. It is what makes spec decision
+// 4 true — "a lost purge self-heals within a bounded window": without a
+// ceiling, an app setting max-age=31536000 turns one dropped purge call into a
+// permanently wrong page. Five minutes is short enough that a missed purge is
+// a blip and long enough that a crawler sweep still rides the cache.
+const DefaultCacheMaxTTL = 5 * time.Minute
+
 // Activator is the hibernation seam (implemented by the activator package):
 // given a hibernate-flagged instance route, it wakes (or joins an in-progress
 // wake of) the backing process before letting the request through, and
@@ -283,7 +291,11 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	var key CacheKey
 	if cacheable {
 		key = CacheKey{Host: host, Method: r.Method, Path: r.URL.Path, RawQuery: r.URL.RawQuery}
-		if resp, hit := e.cache.Get(key); hit {
+		// GetFor, not Get: the variant this request belongs to depends on the
+		// response's Vary header, which doesn't exist yet — GetFor resolves it
+		// from the Vary names the last response for this URL recorded, so the
+		// lookup key matches the key maybeStore stored under.
+		if resp, hit := e.cache.GetFor(key, r); hit {
 			writeCached(w, resp)
 			return
 		}
@@ -339,8 +351,22 @@ func (e *Edge) cacheMaxBody() int {
 }
 
 // maybeStore inspects a recorded response and caches it if it qualifies:
-// 2xx status, a Cache-Control that names a positive max-age, and no
-// Vary: Cookie (varying by cookie would defeat correctness per-visitor).
+// 2xx status, a Cache-Control that names a positive max-age, and none of the
+// per-visitor markers below. This cache is shared across every visitor of a
+// host and caching is unconditional per route (not opt-in per app), so each
+// refusal here is the only thing standing between one visitor's response and
+// everyone else's:
+//
+//   - Cache-Control: private — the app itself saying "one visitor only".
+//   - Set-Cookie — the response carries per-visitor state (a session id, a
+//     CSRF token); replaying it would hand that cookie to later visitors.
+//   - an Authorization header on the REQUEST — the response is presumed
+//     private per RFC 9111 §3.5, unless Cache-Control explicitly says public,
+//     which is the app asserting the response is safe to share.
+//   - Vary: Cookie — varying by cookie would defeat correctness per-visitor.
+//
+// The stored TTL is clamped to DefaultCacheMaxTTL so a lost purge always
+// self-heals within a bounded window.
 func (e *Edge) maybeStore(key CacheKey, rec *recordingResponseWriter) {
 	if e.cache == nil || !rec.cacheable || rec.truncated {
 		return
@@ -348,18 +374,29 @@ func (e *Edge) maybeStore(key CacheKey, rec *recordingResponseWriter) {
 	if rec.status < 200 || rec.status >= 300 {
 		return
 	}
-	ttl, ok := parseMaxAge(rec.Header().Get("Cache-Control"))
+	cc := rec.Header().Get("Cache-Control")
+	ttl, ok := parseMaxAge(cc)
 	if !ok || ttl <= 0 {
 		return
+	}
+	if len(rec.Header().Values("Set-Cookie")) > 0 {
+		return
+	}
+	if rec.request.Header.Get("Authorization") != "" && !hasCCDirective(cc, "public") {
+		return
+	}
+	if ttl > DefaultCacheMaxTTL {
+		ttl = DefaultCacheMaxTTL
 	}
 	vary := rec.Header().Get("Vary")
 	if vary != "" {
 		for _, h := range strings.Split(vary, ",") {
 			if strings.EqualFold(strings.TrimSpace(h), "Cookie") {
-				log.Printf("edge: refusing to cache %s%s — Vary: Cookie would break per-visitor correctness", key.Host, key.Path)
 				return
 			}
 		}
+		// The same computation GetFor replays at lookup time — both call
+		// varyValue so the store key and the lookup key can never drift.
 		key.VaryValue = varyValue(rec.request, vary)
 	}
 	e.cache.Put(key, &CachedResponse{
@@ -388,23 +425,56 @@ func varyValue(r *http.Request, vary string) string {
 }
 
 // parseMaxAge extracts max-age from a Cache-Control header. Returns
-// ok=false for "no-store", "no-cache", or a missing/malformed max-age — any
-// of which mean "don't cache this."
+// ok=false for "no-store", "no-cache", "private", or a missing/malformed
+// max-age — any of which mean "don't cache this in a shared cache."
+//
+// The whole header is scanned before the max-age is honored, so a
+// "max-age=600, private" (directives in either order, and "private" in its
+// field-name form private="Set-Cookie") is refused rather than cached because
+// max-age happened to come first.
 func parseMaxAge(cc string) (time.Duration, bool) {
-	for _, part := range strings.Split(cc, ",") {
-		part = strings.TrimSpace(part)
-		if strings.EqualFold(part, "no-store") || strings.EqualFold(part, "no-cache") {
+	var ttl time.Duration
+	found := false
+	for name, arg := range ccDirectives(cc) {
+		switch name {
+		case "no-store", "no-cache", "private":
 			return 0, false
-		}
-		if v, ok := strings.CutPrefix(strings.ToLower(part), "max-age="); ok {
-			secs, err := strconv.Atoi(v)
+		case "max-age":
+			secs, err := strconv.Atoi(strings.TrimSpace(arg))
 			if err != nil {
 				return 0, false
 			}
-			return time.Duration(secs) * time.Second, true
+			ttl, found = time.Duration(secs)*time.Second, true
 		}
 	}
-	return 0, false
+	if !found {
+		return 0, false
+	}
+	return ttl, true
+}
+
+// hasCCDirective reports whether cc carries the named directive.
+func hasCCDirective(cc, want string) bool {
+	for name := range ccDirectives(cc) {
+		if name == want {
+			return true
+		}
+	}
+	return false
+}
+
+// ccDirectives iterates a Cache-Control header as (lowercased name, argument)
+// pairs; the argument is "" for a bare directive. One parse shape for every
+// directive question this file asks.
+func ccDirectives(cc string) func(func(string, string) bool) {
+	return func(yield func(string, string) bool) {
+		for _, part := range strings.Split(cc, ",") {
+			name, arg, _ := strings.Cut(strings.TrimSpace(part), "=")
+			if !yield(strings.ToLower(strings.TrimSpace(name)), arg) {
+				return
+			}
+		}
+	}
 }
 
 // writeCached replays a cached response verbatim onto w.

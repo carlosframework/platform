@@ -7,6 +7,26 @@ import (
 	"time"
 )
 
+// Admission caps that bound how much of the cache any single URL or path can
+// occupy, independent of the global LRU. The global LRU alone does not stop
+// one URL from being pumped full of noise entries that then evict OTHER
+// hosts' useful entries — a crawler sending Accept-Language: xx-1 … xx-4096
+// (distinct Vary variants) or ?x=1 … ?x=4096 (distinct query strings, part of
+// the key because correctness requires it: different query strings can mean
+// different content) would otherwise flush the whole cache on demand.
+//
+// Two caps, because the two floods land on different key components:
+//   - maxVaryVariantsPerURL bounds the Vary variants of one exact URL
+//     (host+method+path+query).
+//   - maxEntriesPerPath bounds everything under one path regardless of query
+//     string or variant, which is what actually bounds a query-string flood.
+//
+// Both evict the oldest entry in their group (by StoredAt) when exceeded.
+const (
+	maxVaryVariantsPerURL = 8
+	maxEntriesPerPath     = 32
+)
+
 // CacheKey is the full key for a cached response, including Host, Method, Path, RawQuery,
 // and VaryValue (concatenation of request-header values named by the response's Vary header).
 type CacheKey struct {
@@ -36,13 +56,25 @@ type Cache struct {
 	mu           sync.Mutex
 	maxEntries   int
 	maxBodyBytes int
-	order        *list.List               // MRU at front, LRU at back
+	order        *list.List // MRU at front, LRU at back
 	entries      map[cacheFullKey]*list.Element
-	byURL        map[cacheURLKey]map[string]struct{} // urlKey -> set of VaryValue
+	byURL        map[cacheURLKey]map[cacheFullKey]*list.Element  // urlKey -> its Vary variants
+	byPath       map[cachePathKey]map[cacheFullKey]*list.Element // pathKey -> every entry under that path
+	// varyNames records, per URL, the raw Vary header value the most recent
+	// Vary-carrying response for that URL asked to vary by. It is what makes
+	// the two-phase lookup possible: at request time the response's Vary
+	// header isn't known yet, so GetFor replays the last one seen to compute
+	// the same VaryValue Put stored the entry under. Dropped when a URL's last
+	// entry goes away, so it can't grow without bound.
+	varyNames map[cacheURLKey]string
 }
 
 type cacheURLKey struct {
 	Host, Method, Path, RawQuery string
+}
+
+type cachePathKey struct {
+	Host, Method, Path string
 }
 
 type cacheFullKey struct {
@@ -62,7 +94,9 @@ func NewCache(maxEntries, maxBodyBytes int) *Cache {
 		maxBodyBytes: maxBodyBytes,
 		order:        list.New(),
 		entries:      make(map[cacheFullKey]*list.Element),
-		byURL:        make(map[cacheURLKey]map[string]struct{}),
+		byURL:        make(map[cacheURLKey]map[cacheFullKey]*list.Element),
+		byPath:       make(map[cachePathKey]map[cacheFullKey]*list.Element),
+		varyNames:    make(map[cacheURLKey]string),
 	}
 }
 
@@ -74,9 +108,17 @@ func (k CacheKey) fullKey() cacheFullKey {
 	return cacheFullKey{cacheURLKey: k.urlKey(), VaryValue: k.VaryValue}
 }
 
+func (k cacheURLKey) pathKey() cachePathKey {
+	return cachePathKey{Host: k.Host, Method: k.Method, Path: k.Path}
+}
+
 // Get retrieves a cached response if it exists and has not expired.
 // Returns (nil, false) for a miss or an expired entry.
 // Expired entries are evicted lazily on lookup, not swept on a timer.
+//
+// Get takes the VaryValue already resolved by the caller. Request handling
+// goes through GetFor instead, which resolves it first — a request can't know
+// the response's Vary header until the response exists.
 func (c *Cache) Get(key CacheKey) (*CachedResponse, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -94,8 +136,36 @@ func (c *Cache) Get(key CacheKey) (*CachedResponse, bool) {
 	return e.resp, true
 }
 
+// GetFor is the request-time lookup: phase one resolves which Vary variant r
+// belongs to, phase two does the ordinary Get. baseKey carries everything
+// known before the response exists (host, method, path, query) with VaryValue
+// left empty.
+//
+// The Vary header names live on the RESPONSE, so at lookup time the only
+// honest source for them is what the last Vary-carrying response for this URL
+// said (c.varyNames). With none on record the lookup uses an empty VaryValue,
+// which is exactly the no-Vary case and keeps that path byte-for-byte as it
+// was. Both this and maybeStore compute the variant through varyValue, so
+// store and lookup can never drift apart — the bug this method exists to fix
+// was precisely that drift: storing under varyValue(request, vary) while
+// looking up under "", so a Vary-carrying response never hit.
+func (c *Cache) GetFor(baseKey CacheKey, r *http.Request) (*CachedResponse, bool) {
+	c.mu.Lock()
+	names := c.varyNames[baseKey.urlKey()]
+	c.mu.Unlock()
+	if names != "" {
+		baseKey.VaryValue = varyValue(r, names)
+	}
+	return c.Get(baseKey)
+}
+
 // Put stores a response in the cache. Silently drops a response whose body
-// exceeds maxBodyBytes. Evicts the least-recently-used entry when at maxEntries.
+// exceeds maxBodyBytes. Evicts the least-recently-used entry when at
+// maxEntries, and enforces the per-URL and per-path admission caps so no
+// single URL or path can flood the cache (see the cap constants above).
+//
+// A resp whose Header carries Vary also records those header names for this
+// URL, so GetFor can resolve the same variant on the next request.
 func (c *Cache) Put(key CacheKey, resp *CachedResponse) {
 	if len(resp.Body) > c.maxBodyBytes {
 		return
@@ -103,6 +173,12 @@ func (c *Cache) Put(key CacheKey, resp *CachedResponse) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	fk := key.fullKey()
+	uk := fk.cacheURLKey
+	if resp.Header != nil {
+		if names := resp.Header.Get("Vary"); names != "" {
+			c.varyNames[uk] = names
+		}
+	}
 	if el, ok := c.entries[fk]; ok {
 		el.Value.(*cacheEntry).resp = resp
 		c.order.MoveToFront(el)
@@ -110,11 +186,18 @@ func (c *Cache) Put(key CacheKey, resp *CachedResponse) {
 	}
 	el := c.order.PushFront(&cacheEntry{key: fk, resp: resp})
 	c.entries[fk] = el
-	uk := fk.cacheURLKey
 	if c.byURL[uk] == nil {
-		c.byURL[uk] = make(map[string]struct{})
+		c.byURL[uk] = make(map[cacheFullKey]*list.Element)
 	}
-	c.byURL[uk][fk.VaryValue] = struct{}{}
+	c.byURL[uk][fk] = el
+	pk := uk.pathKey()
+	if c.byPath[pk] == nil {
+		c.byPath[pk] = make(map[cacheFullKey]*list.Element)
+	}
+	c.byPath[pk][fk] = el
+
+	c.capGroupLocked(c.byURL[uk], maxVaryVariantsPerURL, el)
+	c.capGroupLocked(c.byPath[pk], maxEntriesPerPath, el)
 	for len(c.entries) > c.maxEntries {
 		victim := c.order.Back()
 		if victim == nil {
@@ -124,15 +207,50 @@ func (c *Cache) Put(key CacheKey, resp *CachedResponse) {
 	}
 }
 
+// capGroupLocked drops the oldest entries (by StoredAt) from one admission
+// group until it holds at most max, never dropping keep (the entry just
+// inserted — evicting it would make the flood self-defeating in the wrong
+// direction, turning every request into a permanent miss AND a permanent
+// insert). Caller must hold c.mu.
+func (c *Cache) capGroupLocked(group map[cacheFullKey]*list.Element, max int, keep *list.Element) {
+	for len(group) > max {
+		var oldest *list.Element
+		for _, el := range group {
+			if el == keep {
+				continue
+			}
+			if oldest == nil || el.Value.(*cacheEntry).resp.StoredAt.Before(oldest.Value.(*cacheEntry).resp.StoredAt) {
+				oldest = el
+			}
+		}
+		if oldest == nil {
+			return
+		}
+		c.removeLocked(oldest)
+	}
+}
+
 // removeLocked drops el from every index. Caller must hold c.mu.
 func (c *Cache) removeLocked(el *list.Element) {
 	e := el.Value.(*cacheEntry)
 	c.order.Remove(el)
 	delete(c.entries, e.key)
-	if variants := c.byURL[e.key.cacheURLKey]; variants != nil {
-		delete(variants, e.key.VaryValue)
+	uk := e.key.cacheURLKey
+	if variants := c.byURL[uk]; variants != nil {
+		delete(variants, e.key)
 		if len(variants) == 0 {
-			delete(c.byURL, e.key.cacheURLKey)
+			delete(c.byURL, uk)
+			// No entries left for this URL, so the remembered Vary names have
+			// nothing to resolve against — dropping them keeps varyNames
+			// bounded by the number of live URLs.
+			delete(c.varyNames, uk)
+		}
+	}
+	pk := uk.pathKey()
+	if group := c.byPath[pk]; group != nil {
+		delete(group, e.key)
+		if len(group) == 0 {
+			delete(c.byPath, pk)
 		}
 	}
 }
@@ -147,14 +265,40 @@ func (c *Cache) PurgeURL(host, path, rawQuery string) int {
 	// GET and HEAD are purged together — a write invalidates both.
 	for _, method := range [...]string{"GET", "HEAD"} {
 		uk := cacheURLKey{Host: host, Method: method, Path: path, RawQuery: rawQuery}
-		variants := c.byURL[uk]
-		for vary := range variants {
-			fk := cacheFullKey{cacheURLKey: uk, VaryValue: vary}
-			if el, ok := c.entries[fk]; ok {
-				c.removeLocked(el)
-				n++
-			}
+		for _, el := range elementsOf(c.byURL[uk]) {
+			c.removeLocked(el)
+			n++
 		}
 	}
 	return n
+}
+
+// PurgeHost drops every cached entry for host — all paths, all query strings,
+// all Vary variants — and returns how many it removed. This is what a deploy
+// calls: a fresh process for a host means new code and potentially new
+// content, so everything cached from the old one is suspect. A whole-cache
+// scan is fine here; it happens once per spawn, not per request.
+func (c *Cache) PurgeHost(host string) int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var doomed []*list.Element
+	for key, el := range c.entries {
+		if key.Host == host {
+			doomed = append(doomed, el)
+		}
+	}
+	for _, el := range doomed {
+		c.removeLocked(el)
+	}
+	return len(doomed)
+}
+
+// elementsOf snapshots a group's elements so the caller can remove them while
+// iterating (removeLocked mutates the very map being ranged over).
+func elementsOf(group map[cacheFullKey]*list.Element) []*list.Element {
+	els := make([]*list.Element, 0, len(group))
+	for _, el := range group {
+		els = append(els, el)
+	}
+	return els
 }
