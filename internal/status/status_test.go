@@ -268,6 +268,73 @@ func TestFleetAppsOptIn(t *testing.T) {
 	}
 }
 
+// App names are unique per ACCOUNT, never globally, so two tenants can both
+// run a "blog". Grouping on the name alone would merge them — publishing one
+// tenant's outage under the other's name, and letting either tenant's opt-in
+// decide whether the other appears at all.
+func TestFleetAppsAreGroupedPerAccount(t *testing.T) {
+	routes := []registry.Route{
+		{Host: "blog.one", Kind: "instance", App: "blog", Account: "bab", Status: "ready",
+			Channel: "stable", Version: "v1", StatusNamed: true},
+		{Host: "blog.two", Kind: "instance", App: "blog", Account: "kqmv", Status: "failed",
+			Channel: "stable", Version: "v9", StatusNamed: true},
+	}
+	s := teststore(t)
+	if err := status.WriteBox(context.Background(), s, boxFixture("solo", "plenty", time.Now())); err != nil {
+		t.Fatal(err)
+	}
+	f, err := status.BuildFleet(context.Background(), s, routes, time.Now(), 5*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(f.Apps) != 2 {
+		t.Fatalf("apps = %+v, want two separate blogs (one per account)", f.Apps)
+	}
+	byVersion := map[string]bool{}
+	for _, a := range f.Apps {
+		if a.Name != "blog" {
+			t.Errorf("app name = %q, want the app name (never the sqid)", a.Name)
+		}
+		byVersion[a.Version] = a.Healthy
+	}
+	if !byVersion["v1"] {
+		t.Error("the healthy account's blog was dragged down by the other's")
+	}
+	if byVersion["v9"] {
+		t.Error("the failing account's blog was reported healthy")
+	}
+}
+
+// A tenant that did NOT opt in must stay dark even when another account's
+// same-named app did — the opt-in is per app, and merging would publish an
+// app that never asked to be named.
+func TestFleetOptInIsPerAccount(t *testing.T) {
+	routes := []registry.Route{
+		{Host: "blog.one", Kind: "instance", App: "blog", Account: "bab", Status: "ready",
+			Channel: "stable", Version: "v1", StatusNamed: true},
+		{Host: "blog.two", Kind: "instance", App: "blog", Account: "kqmv", Status: "ready",
+			Channel: "stable", Version: "secret", StatusNamed: false},
+	}
+	s := teststore(t)
+	if err := status.WriteBox(context.Background(), s, boxFixture("solo", "plenty", time.Now())); err != nil {
+		t.Fatal(err)
+	}
+	f, err := status.BuildFleet(context.Background(), s, routes, time.Now(), 5*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(f.Apps) != 1 || f.Apps[0].Version != "v1" {
+		t.Fatalf("apps = %+v, want only the opted-in account's blog", f.Apps)
+	}
+	if f.AppsUnlisted != 1 {
+		t.Errorf("apps_unlisted = %d, want 1", f.AppsUnlisted)
+	}
+	j, _ := json.Marshal(f)
+	if strings.Contains(string(j), "secret") {
+		t.Errorf("un-opted app leaked: %s", j)
+	}
+}
+
 func TestFleetWorstOfAndStale(t *testing.T) {
 	s := teststore(t)
 	now := time.Now()

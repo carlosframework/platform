@@ -64,7 +64,7 @@ func TestPassRepointsAwakeAndHibernating(t *testing.T) {
 		t.Fatalf("restarted = %v, want only awake.example.com", restarted)
 	}
 	// The staged artifact matches the shipped bytes (sha256-gated download).
-	body, err := os.ReadFile(VersionPath(opt, "v1", "myapp"))
+	body, err := os.ReadFile(VersionPath(opt, "bab", "v1", "myapp"))
 	if err != nil || string(body) != "build one" {
 		t.Fatalf("staged bytes = %q, %v", body, err)
 	}
@@ -80,12 +80,12 @@ func TestPassPoisonedBuildSkipsRemainingHosts(t *testing.T) {
 	// Both hosts start on v1 (staged locally), channel head moves to v2.
 	shipRelease(t, s, "bab", "myapp", "v1", adoptPlatform, []byte("good"))
 	shipRelease(t, s, "bab", "myapp", "v2", adoptPlatform, []byte("bad"))
-	if err := StageArtifact(opt, "v1", "myapp", []byte("good")); err != nil {
+	if err := StageArtifact(opt, "bab", "v1", "myapp", []byte("good")); err != nil {
 		t.Fatal(err)
 	}
 	for _, h := range []string{"a.example.com", "b.example.com"} {
 		addRoute(t, reg, h, "myapp", "canary/x", false)
-		if err := PointLive(opt, h, "v1", "myapp"); err != nil {
+		if err := PointLive(opt, h, "bab", "v1", "myapp"); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -216,6 +216,105 @@ func TestPassSkipsPlatformMintedRoutes(t *testing.T) {
 	// pass (canaries bypass bake, so this lands immediately).
 	if v, _ := LiveVersion(opt, "myapp.example.com"); v != "v1" {
 		t.Errorf("canonical route live = %q, want v1 — skipping aliases must not skip real hosts", v)
+	}
+}
+
+// The test that proves per-account app names actually work end to end: two
+// routes, the SAME app name, different accounts, different channel pointers.
+// Each host must adopt its own account's version. Before accounts, adopt
+// grouped by (app, channel) and would have installed one of them on both.
+func TestPassResolvesPerAccount(t *testing.T) {
+	s := NewDirStore(t.TempDir())
+	ctx := context.Background()
+	priv, pub := testKeys(t)
+	opt := t.TempDir()
+	reg := testRegistry(t)
+
+	shipRelease(t, s, "bab", "blog", "v1", adoptPlatform, []byte("ops build"))
+	shipRelease(t, s, "kqmv", "blog", "v2", adoptPlatform, []byte("kass build"))
+	if err := Promote(ctx, s, priv, "bab", "blog", "canary/x", "v1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := Promote(ctx, s, priv, "kqmv", "blog", "canary/x", "v2"); err != nil {
+		t.Fatal(err)
+	}
+	for _, rt := range []registry.Route{
+		{Host: "ops.example.com", Kind: "instance", App: "blog", Channel: "canary/x", Account: "bab", Status: "ready"},
+		{Host: "kass.example.com", Kind: "instance", App: "blog", Channel: "canary/x", Account: "kqmv", Status: "ready"},
+	} {
+		if err := reg.Upsert(rt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := Pass(ctx, reg, s, pub, opt, func(string) error { return nil }); err != nil {
+		t.Fatalf("Pass: %v", err)
+	}
+	for host, want := range map[string]string{
+		"ops.example.com":  "v1",
+		"kass.example.com": "v2",
+	} {
+		if got, _ := LiveVersion(opt, host); got != want {
+			t.Errorf("%s live = %q, want %q — each account follows its OWN pointer", host, got, want)
+		}
+	}
+}
+
+// Same app name, same VERSION STRING, different accounts, different bytes.
+// The on-box version store must keep them apart, or one account's binary gets
+// executed under another account's host — the same collision in a different
+// layer from the channel-pointer one above.
+func TestPassStagesPerAccountForIdenticalVersions(t *testing.T) {
+	s := NewDirStore(t.TempDir())
+	ctx := context.Background()
+	priv, pub := testKeys(t)
+	opt := t.TempDir()
+	reg := testRegistry(t)
+
+	shipRelease(t, s, "bab", "blog", "v1", adoptPlatform, []byte("ops bytes"))
+	shipRelease(t, s, "kqmv", "blog", "v1", adoptPlatform, []byte("kass bytes"))
+	for _, acct := range []string{"bab", "kqmv"} {
+		if err := Promote(ctx, s, priv, acct, "blog", "canary/x", "v1"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, rt := range []registry.Route{
+		{Host: "ops.example.com", Kind: "instance", App: "blog", Channel: "canary/x", Account: "bab", Status: "ready"},
+		{Host: "kass.example.com", Kind: "instance", App: "blog", Channel: "canary/x", Account: "kqmv", Status: "ready"},
+	} {
+		if err := reg.Upsert(rt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := Pass(ctx, reg, s, pub, opt, func(string) error { return nil }); err != nil {
+		t.Fatalf("Pass: %v", err)
+	}
+	for host, want := range map[string]string{
+		"ops.example.com":  "ops bytes",
+		"kass.example.com": "kass bytes",
+	} {
+		target, err := os.Readlink(LiveLink(opt, host))
+		if err != nil {
+			t.Fatalf("%s: read live link: %v", host, err)
+		}
+		got, err := os.ReadFile(target)
+		if err != nil {
+			t.Fatalf("%s: read staged binary: %v", host, err)
+		}
+		if string(got) != want {
+			t.Errorf("%s runs %q, want %q — one account's build was staged over another's", host, got, want)
+		}
+	}
+}
+
+// The ops account keeps the pre-accounts on-disk layout byte for byte, so
+// rolling this code out does not restage and restart every existing host.
+func TestOpsVersionPathIsUnchanged(t *testing.T) {
+	opt := "/opt/carlos"
+	if got := VersionPath(opt, "bab", "v1", "kass"); got != "/opt/carlos/versions/v1/kass" {
+		t.Errorf("ops VersionPath = %q, want the pre-accounts path", got)
+	}
+	if got := VersionPath(opt, "kqmv", "v1", "kass"); got != "/opt/carlos/versions/v1/kqmv/kass" {
+		t.Errorf("non-ops VersionPath = %q", got)
 	}
 }
 

@@ -250,20 +250,30 @@ type routeGroup struct {
 	routes []registry.Route
 }
 
-// groupRoutesByApp buckets routes matching kind into per-App groups,
+// groupRoutesByApp buckets routes matching kind into per-app groups,
 // preserving first-seen order so output is deterministic without needing a
 // separate sort pass.
+//
+// The group key is (ACCOUNT, app), not app: app names are unique within an
+// account, never globally, so two tenants can both run a "blog". Keying on
+// the name alone would merge them — publishing one tenant's outage under the
+// other's name, and letting either tenant's StatusNamed opt-in decide whether
+// the other appears at all. The published NAME stays the app name; the
+// account is only ever the grouping key, never anything the public page
+// reveals.
 func groupRoutesByApp(routes []registry.Route, kind string) []routeGroup {
-	index := map[string]int{}
+	type key struct{ acct, app string }
+	index := map[key]int{}
 	var groups []routeGroup
 	for _, r := range routes {
 		if r.Kind != kind {
 			continue
 		}
-		i, ok := index[r.App]
+		k := key{release.RouteAccount(r), r.App}
+		i, ok := index[k]
 		if !ok {
 			i = len(groups)
-			index[r.App] = i
+			index[k] = i
 			groups = append(groups, routeGroup{name: r.App})
 		}
 		groups[i].routes = append(groups[i].routes, r)

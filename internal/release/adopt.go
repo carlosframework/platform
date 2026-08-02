@@ -191,7 +191,7 @@ func adoptHost(ctx context.Context, reg *registry.Registry, s Store, optDir stri
 		fmt.Printf("  %s: %v\n", rt.Host, err)
 		return
 	}
-	if err := PointLive(optDir, rt.Host, ver, rt.App); err != nil {
+	if err := PointLive(optDir, rt.Host, RouteAccount(rt), ver, rt.App); err != nil {
 		fmt.Printf("  %s: repoint failed: %v\n", rt.Host, err)
 		return
 	}
@@ -201,7 +201,7 @@ func adoptHost(ctx context.Context, reg *registry.Registry, s Store, optDir stri
 			// the host keeps running what it ran.
 			poisoned[ver] = true
 			if cur != "" {
-				_ = PointLive(optDir, rt.Host, cur, rt.App)
+				_ = PointLive(optDir, rt.Host, RouteAccount(rt), cur, rt.App)
 			}
 			fmt.Printf("  %s: update to %s failed: %v — rolled the symlink back\n", rt.Host, ver, err)
 			return
@@ -224,7 +224,7 @@ func adoptHost(ctx context.Context, reg *registry.Registry, s Store, optDir stri
 // hash to it — the channel pointer's signature plus this gate is the whole
 // trust chain from operator to disk.
 func ensureStaged(ctx context.Context, s Store, optDir, acct, app, ver string) error {
-	if _, err := os.Stat(VersionPath(optDir, ver, app)); err == nil {
+	if _, err := os.Stat(VersionPath(optDir, acct, ver, app)); err == nil {
 		return nil
 	}
 	m, err := GetManifest(ctx, s, acct, app, ver)
@@ -246,5 +246,5 @@ func ensureStaged(ctx context.Context, s Store, optDir, acct, app, ver string) e
 	if got := etagOf(body); got != art.SHA256 {
 		return fmt.Errorf("download %s: sha256 mismatch (refusing to stage)", ver)
 	}
-	return StageArtifact(optDir, ver, app, body)
+	return StageArtifact(optDir, acct, ver, app, body)
 }
