@@ -683,6 +683,24 @@ func (a *Service) beginStopLocked(e *actEntry) {
 	go a.stop(e)
 }
 
+// Bounce initiates a graceful stop of host's RUNNING instance so that
+// its next wake — the next request, or its schedule — respawns it with
+// a freshly composed environment. This is config delivery's restart
+// half: the analogue of the unit path's try-restart, with the same
+// caveat that in-flight requests are not waited for. It never starts
+// anything: not-awake (waking, stopping, asleep, unknown) is a no-op,
+// and the instance picks the new config up at its natural next wake.
+func (a *Service) Bounce(host string) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	e := a.entries[host]
+	if e == nil || e.state != actAwake {
+		return false
+	}
+	a.beginStopLocked(e)
+	return true
+}
+
 // stop drives awake→asleep: stop the child (its SIGTERM drain is the final
 // write), checkpoint what's on disk to S3 and release the lease, then forget
 // the entry. The local DB stays in place — it's the warm cache for the next

@@ -316,6 +316,21 @@ func testRoute(host string) registry.Route {
 		DBPath: filepath.Join("/tmp", host+".db"), Hibernate: true}
 }
 
+// newTestServiceAwake builds a Service against the fake backend and drives
+// host to actAwake via a real beginRequest/release round trip — the same
+// wake arrange block used throughout this file (e.g.
+// TestActivatorShutdownStopsChildren, TestActivatorConvergesOnSymlinkRepoint).
+func newTestServiceAwake(t *testing.T, host string) *Service {
+	t.Helper()
+	a, _, _, _ := testActivator(t, time.Hour)
+	release, err := a.beginRequest(context.Background(), testRoute(host))
+	if err != nil {
+		t.Fatalf("beginRequest %s: %v", host, err)
+	}
+	release()
+	return a
+}
+
 // waitFor polls until a condition holds — the stop path runs on its own
 // goroutine, so tests observe its completion rather than assuming it.
 func waitFor(t *testing.T, what string, cond func() bool) {
@@ -1168,6 +1183,28 @@ func TestActivatorShutdownStopsChildren(t *testing.T) {
 		if !r.closed {
 			t.Fatalf("replication %d not closed on shutdown", i)
 		}
+	}
+}
+
+// Bounce stops a running instance so its next wake respawns with fresh
+// env (config delivery). It must be a no-op for unknown hosts and for
+// entries not currently awake — never a spurious wake, never a panic.
+func TestBounceStopsAwakeInstanceOnly(t *testing.T) {
+	a := newTestServiceAwake(t, "b.example.com")
+	if !a.Bounce("b.example.com") {
+		t.Fatal("Bounce(awake host) = false, want true")
+	}
+	a.mu.Lock()
+	st := a.entries["b.example.com"].state
+	a.mu.Unlock()
+	if st != actStopping {
+		t.Fatalf("state after Bounce = %v, want actStopping", st)
+	}
+	if a.Bounce("b.example.com") {
+		t.Fatal("Bounce(already stopping) = true, want false")
+	}
+	if a.Bounce("never-woken.example.com") {
+		t.Fatal("Bounce(unknown host) = true, want false")
 	}
 }
 
