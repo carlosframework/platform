@@ -146,6 +146,7 @@ func RunAgent(args []string) {
 	go canaryAdoptLoop(reg)
 	go statusLoop(reg)
 	go domainsLoop(reg, peekAcmeCache(args))
+	go configSyncLoop(reg, svc, dd)
 
 	// The same serving loop as `carlos edge`, with the activator injected.
 	// Caching applies here too: cached hits still avoid the activator, which
@@ -206,6 +207,52 @@ func adoptLoop(reg *registry.Registry) {
 		delay = time.Hour + rand.N(10*time.Minute)
 		if err := release.Pass(ctx, reg, store, pub, optDir, restartRoute); err != nil {
 			log.Printf("agent: adopt pass: %v", err)
+		}
+	}
+}
+
+// configSyncLoop delivers app config to exec-backed routes: hourly (plus
+// a first pass ~1min after boot, like adoptLoop), materialize every
+// exec-syncable route's <dataDir>/<host>.config.env from the bucket and
+// bounce running instances whose config changed. Runs IN-PROCESS on
+// purpose — /data is inside this unit's sandbox and the exec children
+// are this process's own, so it can both write the files and restart
+// the readers; the root adopt path keeps the unit-backed half
+// (/etc/carlos/apps needs root). Inert until CARLOS_SECRETS_KEY is set,
+// the same convention as every other optional loop.
+func configSyncLoop(reg *registry.Registry, svc *activator.Service, dd string) {
+	raw := os.Getenv("CARLOS_SECRETS_KEY")
+	if raw == "" {
+		log.Printf("agent: config sync loop disabled: CARLOS_SECRETS_KEY not set")
+		return
+	}
+	priv, err := appconfig.ParsePrivateKey(raw, "CARLOS_SECRETS_KEY")
+	if err != nil {
+		log.Printf("agent: config sync loop disabled: %v", err)
+		return
+	}
+	ctx := context.Background()
+	store, err := openDeployStore(ctx)
+	if err != nil {
+		log.Printf("agent: config sync loop disabled: %v", err)
+		return
+	}
+	bounce := func(host string) error {
+		if svc == nil {
+			return nil // no activator: files still converge for future spawns
+		}
+		if svc.Bounce(host) {
+			log.Printf("agent: config changed, bounced %s", host)
+		}
+		return nil
+	}
+	log.Printf("agent: config sync loop armed (hourly + jitter)")
+	delay := time.Minute
+	for {
+		time.Sleep(delay)
+		delay = time.Hour + rand.N(10*time.Minute)
+		if err := appconfig.SyncExec(ctx, reg, store, priv, dd, bounce); err != nil {
+			log.Printf("agent: config sync: %v", err)
 		}
 	}
 }
