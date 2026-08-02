@@ -42,6 +42,10 @@ type FleetBox struct {
 	// only whether the platform's own timer is armed on an opaquely-labelled
 	// machine.
 	AdoptionRunning *bool `json:"adoption_running"`
+	// ExpiredCanaries appears per-box for the same reason AdoptionRunning
+	// does: the fleet-wide sum says something is expired somewhere, this
+	// says on which box, without naming which route.
+	ExpiredCanaries *int `json:"expired_canaries"`
 }
 
 // Fleet is the merged feed: status/fleet.json. Every field here is either a
@@ -62,6 +66,13 @@ type Fleet struct {
 	} `json:"services"`
 	Replication     Replication `json:"replication"`
 	AdoptionRunning *bool       `json:"adoption_running"`
+	// ExpiredCanaries is the fleet-wide sum of every box's own count — see
+	// sumExpiredCanaries. Null-propagating: one box that couldn't check
+	// nulls the whole aggregate, the same rule sumInstances applies to
+	// Awake/Asleep, because a partial sum would read as more certain than
+	// it is. The status page shows this only when it is a known, positive
+	// count — see assets/index.html.
+	ExpiredCanaries *int `json:"expired_canaries"`
 }
 
 // capacityRank orders the capacity band words worst-last, so "worst of a
@@ -105,6 +116,7 @@ func BuildFleet(ctx context.Context, s release.Store, routes []registry.Route, n
 			Stale:           stale[i],
 			Routes:          b.Routes,
 			AdoptionRunning: b.AdoptionRunning,
+			ExpiredCanaries: b.ExpiredCanaries,
 		})
 	}
 
@@ -112,6 +124,7 @@ func BuildFleet(ctx context.Context, s release.Store, routes []registry.Route, n
 	f.Capacity.Level = worstCapacity(boxes)
 	f.Replication = worstReplication(boxes, stale)
 	f.AdoptionRunning = worstAdoption(boxes, stale)
+	f.ExpiredCanaries = sumExpiredCanaries(boxes)
 
 	apps, unlisted := buildApps(routes)
 	f.Apps = apps
@@ -190,6 +203,25 @@ func sumInstances(boxes []Box) map[string]*int {
 		instances["asleep"] = nil
 	}
 	return instances
+}
+
+// sumExpiredCanaries adds each box's own ExpiredCanaries count — stale boxes
+// included, same reasoning as sumInstances: a box's last-known count is a
+// "trust this less" signal rendered loudly per-box (FleetBox.Stale), not a
+// reason to silently drop it from the fleet total. Per the null-propagation
+// rule every *int aggregate here follows, ANY box contributing nil (it
+// couldn't check) nils the whole sum — a partial count would read as more
+// certain than it is. No boxes at all sums to 0, not nil: there is nothing
+// unknown about an empty fleet.
+func sumExpiredCanaries(boxes []Box) *int {
+	sum := 0
+	for _, b := range boxes {
+		if b.ExpiredCanaries == nil {
+			return nil
+		}
+		sum += *b.ExpiredCanaries
+	}
+	return intPtr(sum)
 }
 
 // worstCapacity picks the worst capacity band among ALL boxes, stale ones

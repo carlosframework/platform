@@ -64,6 +64,7 @@ package host
 
 import (
 	"context"
+	"crypto/ed25519"
 	"errors"
 	"flag"
 	"io"
@@ -249,6 +250,48 @@ func canaryAdoptLoop(reg *registry.Registry) {
 // either).
 func isCanaryRoute(rt registry.Route) bool {
 	return strings.HasPrefix(rt.Channel, "canary/")
+}
+
+// countExpiredCanaries counts routes (this box's own, platform aliases
+// excluded — same convention as CollectBox) on a canary/* channel whose
+// pointer has passed release.CanaryTTL, for the fleet status page's §5
+// count (internal/status Probes.ExpiredCanaries). A canary route whose
+// pointer can't be resolved at all — store unavailable, pubkey unusable, or
+// the specific channel won't verify — nils the WHOLE count rather than
+// undercounting: "we couldn't check" and "there are none" are different
+// claims, and this function only ever makes the second one when it's sure.
+// No canary routes at all is a confident, known 0 — it needs no store to
+// answer "none" about routes that don't exist.
+//
+// Pointers are resolved at most once per distinct (account, app, channel)
+// among the routes given, mirroring adopt.go's Pass — cheap even when many
+// routes on this box share one canary channel.
+func countExpiredCanaries(ctx context.Context, routes []registry.Route, store release.Store, pub ed25519.PublicKey, now time.Time) *int {
+	type key struct{ acct, app, channel string }
+	cache := map[key]*release.ChannelPointer{}
+	n := 0
+	for _, rt := range routes {
+		if rt.Platform || !isCanaryRoute(rt) {
+			continue
+		}
+		if store == nil || len(pub) != ed25519.PublicKeySize {
+			return nil // a canary route exists but nothing here can resolve its pointer
+		}
+		k := key{release.RouteAccount(rt), rt.App, rt.Channel}
+		ptr, cached := cache[k]
+		if !cached {
+			p, err := release.Channel(ctx, store, pub, k.acct, k.app, k.channel)
+			if err != nil {
+				return nil // this route's own pointer won't verify — unknown, not zero
+			}
+			ptr = p
+			cache[k] = ptr
+		}
+		if release.CanaryExpired(ptr, now) {
+			n++
+		}
+	}
+	return &n
 }
 
 // peekAcmeCache pre-parses the agent args for -acme-cache the same way
@@ -472,6 +515,21 @@ func statusLoop(reg *registry.Registry) {
 	// place an operator can confirm which bucket actually won.
 	log.Printf("agent: status loop armed (5min + jitter), publishing to bucket %s", bucket)
 
+	// canaryStore/canaryPub resolve the release deployment config
+	// countExpiredCanaries needs to answer §5's "how many canaries on this
+	// box have expired" — the SAME env pair adoptLoop reads
+	// (CARLOS_DEPLOYMENT_BUCKET/_DIR + CARLOS_RELEASE_PUBKEY), not
+	// necessarily the status bucket above, which may deliberately be a
+	// separate one. Either can come back unusable: no deployment store
+	// configured, or no pubkey set. That is a normal, valid box shape (the
+	// same "routes managed by hand" case adoptLoop's own doc comment
+	// names) — it just means countExpiredCanaries can't answer and reports
+	// nil, same as every other unmeasured probe in this loop. Resolved once
+	// here, not re-read every tick, mirroring adoptLoop's own one-time
+	// resolution.
+	canaryStore, _ := openDeployStore(ctx)
+	canaryPub, _ := release.ParsePublicKey(os.Getenv("CARLOS_RELEASE_PUBKEY"), "CARLOS_RELEASE_PUBKEY")
+
 	// Jittered on the same shape as adoptLoop's delay: every box on the same
 	// 5-minute cadence would all hit the lease and the bucket in the same
 	// second otherwise.
@@ -504,6 +562,9 @@ func statusLoop(reg *registry.Registry) {
 			// flagship's silent no-adopt state, which nothing on any page
 			// could see before this.
 			AdoptRunning: adoptTimerActive(),
+			// ExpiredCanaries answers spec §5 for this box's own routes; see
+			// countExpiredCanaries and the canaryStore/canaryPub comment above.
+			ExpiredCanaries: countExpiredCanaries(ctx, routes, canaryStore, canaryPub, time.Now()),
 			// LagSecs stays nil: litestream's per-DB replication lag isn't
 			// surfaced up to the agent process anywhere yet — the
 			// replication machinery (internal/lease's Replicator) lives

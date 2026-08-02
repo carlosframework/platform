@@ -241,7 +241,7 @@ func Assemble(regPath string, s release.Store, pub ed25519.PublicKey, acct strin
 			Domains:      domainsByApp[app],
 			Channels:     channels,
 			Canaries:     assembleCanaries(channels, byApp[app]),
-			Ladder:       assembleLadder(channels, byApp[app]),
+			Ladder:       assembleLadder(channels, byApp[app], now),
 			RouteAccount: mismatch,
 		})
 	}

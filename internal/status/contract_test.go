@@ -28,7 +28,11 @@ var allowedBoxKeys = map[string][]string{
 	// says whether the platform's own release-adoption timer is armed on this
 	// box. It carries no tenant, hostname or machine identity — only whether
 	// an opaquely-labelled box is picking up its own releases.
-	"":            {"generated_at", "label", "region", "routes", "load", "capacity", "replication", "adoption_running"},
+	//
+	// "expired_canaries" is likewise deliberate (pipelines spec §5 "Canaries
+	// expire"): a COUNT of this box's own canary/* routes past their TTL,
+	// never which ones — no hostname, no channel name, no tenant identity.
+	"":            {"generated_at", "label", "region", "routes", "load", "capacity", "replication", "adoption_running", "expired_canaries"},
 	"routes":      {"static", "resident", "hibernating", "awake", "asleep"},
 	"replication": {"healthy", "lag_seconds"},
 }
@@ -36,8 +40,8 @@ var allowedBoxKeys = map[string][]string{
 // allowedFleetKeys are THE schema for Fleet's JSON output. Same friction as
 // allowedBoxKeys: every new field is a deliberate publication decision.
 var allowedFleetKeys = map[string][]string{
-	"":               {"generated_at", "boxes", "instances", "capacity", "apps", "apps_unlisted", "services", "replication", "adoption_running"},
-	"boxes[]":        {"label", "region", "load", "stale", "routes", "adoption_running"},
+	"":               {"generated_at", "boxes", "instances", "capacity", "apps", "apps_unlisted", "services", "replication", "adoption_running", "expired_canaries"},
+	"boxes[]":        {"label", "region", "load", "stale", "routes", "adoption_running", "expired_canaries"},
 	"boxes[].routes": {"static", "resident", "hibernating", "awake", "asleep"},
 	"instances":      {"total", "static", "resident", "hibernating", "awake", "asleep"},
 	"capacity":       {"level"},

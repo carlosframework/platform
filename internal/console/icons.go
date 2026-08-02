@@ -84,6 +84,14 @@ const (
 		`<path d="m12.83 2.18a2 2 0 0 0-1.66 0L2.6 6.08a1 1 0 0 0 0 1.83l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83z"/>` +
 		`<path d="m6.08 9.5-3.5 1.6a1 1 0 0 0 0 1.81l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83l-3.5-1.59"/>` +
 		`<path d="m6.08 14.5-3.5 1.6a1 1 0 0 0 0 1.81l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83l-3.5-1.59"/></svg>`
+
+	// A canary/* route whose lease has run out (spec §5 "Canaries expire") —
+	// distinct from iconTriangleAlert's prod-wired warning, because expiry is
+	// a clock running out, not a hazard (Lucide: hourglass).
+	iconHourglass template.HTML = iconOpen +
+		`<path d="M5 22h14"/><path d="M5 2h14"/>` +
+		`<path d="M17 22v-4.172a2 2 0 0 0-.586-1.414L12 12l-4.414 4.414A2 2 0 0 0 7 17.828V22"/>` +
+		`<path d="M7 2v4.172a2 2 0 0 0 .586 1.414L12 12l4.414-4.414A2 2 0 0 0 17 6.172V2"/></svg>`
 )
 
 // icons maps each Lucide slug to its vendored markup. Slugs are the Lucide
@@ -96,6 +104,7 @@ var icons = map[string]template.HTML{
 	"flask-conical":  iconFlask,
 	"triangle-alert": iconTriangleAlert,
 	"layers":         iconLayers,
+	"hourglass":      iconHourglass,
 }
 
 // icon renders one chrome icon by its Lucide slug: {{icon "chevron-down"}}.
