@@ -891,6 +891,13 @@ func (s *Server) accountPage(w http.ResponseWriter, r *http.Request, addr, raw s
 	} else {
 		p.Accounts = accts
 	}
+	// The dropdown's trigger names the current account, so the menu must
+	// contain it — a list that lost it (a failed query) would open onto a
+	// menu with no "you are here" row at all. The gate already proved the
+	// membership, so this is a display fallback, not a permission decision.
+	if len(p.Accounts) == 0 {
+		p.Accounts = []Account{*acct}
+	}
 	return p
 }
 

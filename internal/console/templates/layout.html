@@ -51,12 +51,44 @@
     font-family: ui-sans-serif, system-ui, -apple-system, sans-serif; font-size: 0.9rem;
   }
   header .addr { color: var(--muted); }
+  /* The account switcher sits where the wordmark used to: a <details>
+     disclosure, so it is a real button to a screen reader, opens on
+     Enter/Space, and needs no JavaScript to work at all. The inline script
+     at the foot only adds Escape and click-away, which are enhancements. */
   header .switcher {
-    display: flex; align-items: baseline; gap: 0.5rem; flex-wrap: wrap;
-    font-family: ui-sans-serif, system-ui, -apple-system, sans-serif; font-size: 0.9rem;
+    position: relative;
+    font-family: ui-sans-serif, system-ui, -apple-system, sans-serif;
   }
-  header .switcher form { display: flex; gap: 0.4rem; align-items: baseline; margin: 0; }
-  header .switcher input[type=text] { font-size: 0.8rem; padding: 0.2rem 0.4rem; width: 8rem; }
+  header .switcher > summary {
+    display: inline-flex; align-items: baseline; gap: 0.4rem;
+    list-style: none; cursor: pointer;
+    padding: 0.25rem 0.5rem; margin: -0.25rem -0.5rem; border-radius: 0.5rem;
+  }
+  header .switcher > summary::-webkit-details-marker { display: none; }
+  header .switcher > summary:hover { background: var(--accent-soft); }
+  header .switcher .current-name { font-weight: 700; }
+  header .switcher .caret { font-size: 0.7rem; color: var(--muted); }
+  header .switcher[open] > summary .caret { transform: rotate(180deg); display: inline-block; }
+  header .switcher-menu {
+    position: absolute; z-index: 20; top: calc(100% + 0.6rem); left: -0.5rem;
+    min-width: 13rem; max-width: 20rem;
+    background: var(--bg); border: 1px solid var(--rule); border-radius: 0.6rem;
+    padding: 0.35rem; font-size: 0.9rem;
+    box-shadow: 0 0.4rem 1.5rem rgba(0, 0, 0, 0.14);
+  }
+  header .switcher-menu ul { list-style: none; margin: 0; padding: 0; }
+  header .switcher-menu a, header .switcher-menu .current {
+    display: flex; align-items: baseline; gap: 0.5rem;
+    padding: 0.35rem 0.55rem; border-radius: 0.4rem;
+    color: var(--ink); text-decoration: none;
+  }
+  header .switcher-menu a:hover, header .switcher-menu a:focus { background: var(--accent-soft); }
+  header .switcher-menu .current { font-weight: 600; background: var(--accent-soft); }
+  /* The tick reserves its width on every row so the names stay in one column. */
+  header .switcher-menu .tick { color: var(--accent); width: 0.9rem; flex: none; }
+  header .switcher-menu a .tick { visibility: hidden; }
+  header .switcher-menu hr { border: 0; border-top: 1px solid var(--rule); margin: 0.35rem 0.2rem; }
+  header .switcher-menu .new a { color: var(--accent); }
   main { max-width: 56rem; margin: 0 auto; padding: 2.5rem 0 3rem; min-height: 55vh; }
   h1 { font-size: 1.9rem; line-height: 1.15; margin: 0 0 1rem; }
   h2 { font-size: 1.25rem; margin: 2rem 0 0.75rem; }
@@ -117,19 +149,28 @@
 </head>
 <body>
 <header>
-  <div class="brand"><a href="/">CARLOS console</a></div>
   {{if .Account}}
-  <div class="switcher">
-    <span class="small">Account</span>
-    <strong>{{.Account.Name}}</strong>
-    <span class="small">·</span>
-    {{range .Accounts}}{{if ne .Sqid $.Account.Sqid}}<a href="/a/{{.Sqid}}/">{{.Name}}</a> {{end}}{{end}}
-    <form method="post" action="/accounts/new">
-      <input type="hidden" name="csrf" value="{{.CSRF}}">
-      <input type="text" name="name" placeholder="New account">
-      <button class="linkish" type="submit">New account</button>
-    </form>
-  </div>
+  <details class="switcher" id="switcher">
+    <summary>
+      <span class="small">Account</span>
+      <span class="current-name">{{.Account.Name}}</span>
+      <span class="caret" aria-hidden="true">▾</span>
+    </summary>
+    <div class="switcher-menu">
+      <ul>
+        {{range .Accounts}}<li>{{if eq .Sqid $.Account.Sqid}}
+          <span class="current" aria-current="true"><span class="tick" aria-hidden="true">✓</span>{{.Name}}</span>
+        {{else}}
+          <a href="/a/{{.Sqid}}/"><span class="tick" aria-hidden="true">✓</span>{{.Name}}</a>
+        {{end}}</li>
+        {{end}}
+      </ul>
+      <hr>
+      <div class="new"><a href="/accounts/new"><span class="tick" aria-hidden="true">✓</span>New account</a></div>
+    </div>
+  </details>
+  {{else}}
+  <div class="brand"><a href="/">CARLOS console</a></div>
   {{end}}
   {{if .Address}}<nav>
     {{if .Account}}<a href="{{.Base}}/">Apps</a>{{end}}
@@ -146,6 +187,22 @@
 {{define "bottom"}}
 </main>
 <footer>🤖 Console text written by an LLM, per <a href="https://11factor.org/#x">factor X</a>.</footer>
+<script>
+// Enhancement only: <details> already opens, closes and focuses on its own.
+// This adds the two behaviours a menu is expected to have and the element
+// does not — Escape closes it (returning focus to the trigger), and a click
+// anywhere else closes it. With JS off, the dropdown is unchanged.
+(function () {
+  var d = document.getElementById("switcher");
+  if (!d) return;
+  document.addEventListener("keydown", function (e) {
+    if (e.key === "Escape" && d.open) { d.open = false; d.firstElementChild.focus(); }
+  });
+  document.addEventListener("click", function (e) {
+    if (d.open && !d.contains(e.target)) d.open = false;
+  });
+})();
+</script>
 </body>
 </html>
 {{end}}
