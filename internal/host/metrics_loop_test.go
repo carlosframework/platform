@@ -511,3 +511,136 @@ func TestAlertTickRetriesTransitionAfterPublishFailure(t *testing.T) {
 		t.Errorf("published state disk rule not firing: %+v", published.Rules["disk"])
 	}
 }
+
+// putFailsOnceForKey wraps a release.Store and makes Put fail exactly once
+// for one specific key — the fixture for
+// TestMetricsFlushPartialFailureDoesNotRegressEarlierHour's "a later hour's
+// write fails, an earlier hour's succeeded" scenario. Every other key, and
+// every call to failKey after the first, passes through unchanged.
+type putFailsOnceForKey struct {
+	release.Store
+	failKey string
+	failed  bool
+}
+
+func (f *putFailsOnceForKey) Put(ctx context.Context, key string, body []byte, ifMatch string) (string, error) {
+	if key == f.failKey && !f.failed {
+		f.failed = true
+		return "", errors.New("put fails once for this key (test)")
+	}
+	return f.Store.Put(ctx, key, body, ifMatch)
+}
+
+// TestMetricsFlushPartialFailureDoesNotRegressEarlierHour pins the
+// round-3 review's Critical fix: writtenHours must only be marked (and a
+// hour retired from buf) once ALL of that hour's durable writes actually
+// succeeded. Two old hours (A older, B less old) each already hold a
+// pre-crash sample in the store; a freshly "restarted" sampler holds one
+// post-restart sample for each in buf. The first flush call's Put fails
+// only for hour B's raw key (hour A, processed first, succeeds in full).
+// Before the round-3 fix, hour A would have been marked written and
+// dropped from buf only via the final `sm.buf = curSamples` at the very
+// end of metricsFlush, which this failure never reaches — so the retry
+// would reprocess hour A too, see it (wrongly) already marked, skip the
+// merge, and overwrite its correct 2-sample chunk with just the bare
+// 1-sample in-memory set. This test asserts hour A's chunk survives the
+// retry intact, and hour B ends up correctly merged too.
+func TestMetricsFlushPartialFailureDoesNotRegressEarlierHour(t *testing.T) {
+	ctx := context.Background()
+	realStore := release.NewDirStore(t.TempDir())
+	box := "box-a"
+
+	hourAStart := time.Date(2026, 8, 2, 8, 0, 0, 0, time.UTC)
+	hourBStart := time.Date(2026, 8, 2, 9, 0, 0, 0, time.UTC)
+
+	cpuA := 0.1
+	preA := []metrics.Sample{{At: hourAStart.Add(10 * time.Minute), Host: metrics.HostSample{CPUFrac: &cpuA}}}
+	if err := metrics.WriteRaw(ctx, realStore, metrics.RawChunk{
+		V: 1, Box: box, Hour: metrics.HourOf(hourAStart), Samples: preA,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	cpuB := 0.2
+	preB := []metrics.Sample{{At: hourBStart.Add(10 * time.Minute), Host: metrics.HostSample{CPUFrac: &cpuB}}}
+	if err := metrics.WriteRaw(ctx, realStore, metrics.RawChunk{
+		V: 1, Box: box, Hour: metrics.HourOf(hourBStart), Samples: preB,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// A fresh (post-restart) sampler with one post-restart tick in each old
+	// hour — no current-hour sample, so the whole flush is "old hours".
+	postA, postB := 0.3, 0.4
+	sm := &sampler{buf: []metrics.Sample{
+		{At: hourAStart.Add(20 * time.Minute), Host: metrics.HostSample{CPUFrac: &postA}},
+		{At: hourBStart.Add(20 * time.Minute), Host: metrics.HostSample{CPUFrac: &postB}},
+	}}
+	now := time.Date(2026, 8, 2, 10, 5, 0, 0, time.UTC) // current hour 10 — both A and B are old
+
+	hourBKey := metrics.RawKey(box, metrics.HourOf(hourBStart))
+	failingStore := &putFailsOnceForKey{Store: realStore, failKey: hourBKey}
+
+	if err := metricsFlush(ctx, failingStore, box, sm, now); err == nil {
+		t.Fatal("expected the first flush to fail (hour B's Put fails once)")
+	}
+
+	// Hour A must already be fully durable: merged (2-sample) chunk.
+	bodyA, _, err := realStore.Get(ctx, metrics.RawKey(box, metrics.HourOf(hourAStart)))
+	if err != nil {
+		t.Fatalf("hour A chunk missing after the partial failure: %v", err)
+	}
+	var chunkA metrics.RawChunk
+	if err := json.Unmarshal(bodyA, &chunkA); err != nil {
+		t.Fatal(err)
+	}
+	if len(chunkA.Samples) != 2 {
+		t.Fatalf("hour A chunk has %d samples after the partial failure, want 2 (merged)", len(chunkA.Samples))
+	}
+
+	// Retry: hour B's Put now succeeds.
+	if err := metricsFlush(ctx, failingStore, box, sm, now); err != nil {
+		t.Fatalf("retry flush: %v", err)
+	}
+
+	// Hour A must STILL be the merged 2-sample chunk — the retry must not
+	// have reprocessed and regressed it.
+	bodyA2, _, err := realStore.Get(ctx, metrics.RawKey(box, metrics.HourOf(hourAStart)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var chunkA2 metrics.RawChunk
+	if err := json.Unmarshal(bodyA2, &chunkA2); err != nil {
+		t.Fatal(err)
+	}
+	if len(chunkA2.Samples) != 2 {
+		t.Fatalf("hour A chunk regressed to %d samples after the retry, want still 2", len(chunkA2.Samples))
+	}
+
+	// Hour B must now be correctly merged.
+	bodyB, _, err := realStore.Get(ctx, metrics.RawKey(box, metrics.HourOf(hourBStart)))
+	if err != nil {
+		t.Fatalf("hour B chunk missing after retry: %v", err)
+	}
+	var chunkB metrics.RawChunk
+	if err := json.Unmarshal(bodyB, &chunkB); err != nil {
+		t.Fatal(err)
+	}
+	if len(chunkB.Samples) != 2 {
+		t.Fatalf("hour B chunk has %d samples, want 2 (merged)", len(chunkB.Samples))
+	}
+
+	dayBody, _, err := realStore.Get(ctx, metrics.DayKey(box, "2026-08-02"))
+	if err != nil {
+		t.Fatalf("day rollup missing: %v", err)
+	}
+	var day metrics.DayRollup
+	if err := json.Unmarshal(dayBody, &day); err != nil {
+		t.Fatal(err)
+	}
+	if n := day.Hours["08"].Host["cpu"].N; n != 2 {
+		t.Errorf("day rollup hour 08 cpu N=%d, want 2 (merged count)", n)
+	}
+	if n := day.Hours["09"].Host["cpu"].N; n != 2 {
+		t.Errorf("day rollup hour 09 cpu N=%d, want 2 (merged count)", n)
+	}
+}

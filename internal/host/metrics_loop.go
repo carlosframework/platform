@@ -180,7 +180,7 @@ func metricsFlush(ctx context.Context, s release.Store, box string, sm *sampler,
 	}
 
 	for _, hour := range oldHours {
-		samples, err := sm.writeHourChunk(ctx, s, box, hour, oldByHour[hour])
+		samples, merged, err := sm.writeHourChunk(ctx, s, box, hour, oldByHour[hour])
 		if err != nil {
 			return err
 		}
@@ -192,6 +192,19 @@ func metricsFlush(ctx context.Context, s release.Store, box string, sm *sampler,
 		if err := metrics.UpsertRollup(ctx, s, box, samples[0].At, agg); err != nil {
 			return err
 		}
+		// Both durable writes for this hour succeeded — NOW it's safe to
+		// mark it written (only meaningful when this call actually merged;
+		// see writeHourChunk/markHourWritten) and retire its samples from
+		// buf immediately, rather than waiting for the whole flush call to
+		// finish. If a LATER hour's write fails below, buf must not still
+		// be carrying THIS hour's already-durably-written samples — a
+		// retry that reprocessed them would see writtenHours already true,
+		// skip the merge, and overwrite this hour's correctly-merged chunk
+		// with just the bare in-memory set, silently regressing it.
+		if merged {
+			sm.markHourWritten(hour)
+		}
+		sm.dropHourFromBuf(hour)
 	}
 
 	if len(oldHours) > 0 {
@@ -201,11 +214,14 @@ func metricsFlush(ctx context.Context, s release.Store, box string, sm *sampler,
 	}
 
 	if len(curSamples) > 0 {
-		merged, err := sm.writeHourChunk(ctx, s, box, curHour, curSamples)
+		merged, wasMerged, err := sm.writeHourChunk(ctx, s, box, curHour, curSamples)
 		if err != nil {
 			return err
 		}
 		curSamples = merged
+		if wasMerged {
+			sm.markHourWritten(curHour)
+		}
 	}
 
 	sm.buf = curSamples
@@ -220,24 +236,59 @@ func metricsFlush(ctx context.Context, s release.Store, box string, sm *sampler,
 // merge: by then sm.buf already carries forward everything this process
 // itself wrote there, so re-merging would be redundant (and for an old
 // hour, over by definition — it's dropped from buf right after this call).
-// Returns the actual sample set written (merged or not) so the caller uses
-// the right data for RollupHour / for keeping in buf.
-func (sm *sampler) writeHourChunk(ctx context.Context, s release.Store, box, hour string, samples []metrics.Sample) ([]metrics.Sample, error) {
+//
+// Deliberately does NOT mark sm.writtenHours itself — only that the merge
+// happened this call (the returned merged bool). Marking is the caller's
+// job, done only once every durable write this hour's data depends on has
+// actually succeeded (for an old hour that's this WriteRaw AND its
+// UpsertRollup; for the current hour, just this WriteRaw). Marking here,
+// before the caller even knows whether those later steps succeed, would
+// let a downstream failure retry with the merge silently skipped — exactly
+// the bug this shape avoids. Returns the actual sample set written (merged
+// or not) so the caller uses the right data for RollupHour / for keeping
+// in buf.
+func (sm *sampler) writeHourChunk(ctx context.Context, s release.Store, box, hour string, samples []metrics.Sample) (out []metrics.Sample, merged bool, err error) {
+	if !sm.writtenHours[hour] {
+		m, err := mergeExistingChunk(ctx, s, box, hour, samples)
+		if err != nil {
+			return nil, false, err
+		}
+		samples = m
+		merged = true
+	}
+	if err := metrics.WriteRaw(ctx, s, metrics.RawChunk{V: 1, Box: box, Hour: hour, Samples: samples}); err != nil {
+		return nil, false, err
+	}
+	return samples, merged, nil
+}
+
+// markHourWritten records that hour's chunk has been durably written (and,
+// where applicable, rolled up) at least once by this sampler — see
+// writeHourChunk's doc comment for why the caller, not writeHourChunk
+// itself, decides when that's true.
+func (sm *sampler) markHourWritten(hour string) {
 	if sm.writtenHours == nil {
 		sm.writtenHours = map[string]bool{}
 	}
-	if !sm.writtenHours[hour] {
-		merged, err := mergeExistingChunk(ctx, s, box, hour, samples)
-		if err != nil {
-			return nil, err
+	sm.writtenHours[hour] = true
+}
+
+// dropHourFromBuf removes every sample belonging to hour from sm.buf. Old
+// hours are retired from buf the moment their write is fully durable
+// (metricsFlush calls this right after, per hour, inside its oldHours
+// loop) rather than in one pass at the very end — so that if a LATER old
+// hour's write fails within the same flush call, THIS hour's samples are
+// already gone from buf and cannot be reprocessed (and, worse, rewritten
+// unmerged — see metricsFlush's doc comment at the call site) on the next
+// flush attempt.
+func (sm *sampler) dropHourFromBuf(hour string) {
+	kept := make([]metrics.Sample, 0, len(sm.buf))
+	for _, samp := range sm.buf {
+		if metrics.HourOf(samp.At) != hour {
+			kept = append(kept, samp)
 		}
-		samples = merged
-		sm.writtenHours[hour] = true
 	}
-	if err := metrics.WriteRaw(ctx, s, metrics.RawChunk{V: 1, Box: box, Hour: hour, Samples: samples}); err != nil {
-		return nil, err
-	}
-	return samples, nil
+	sm.buf = kept
 }
 
 // mergeExistingChunk reads whatever raw chunk already exists for hour (most
@@ -331,12 +382,18 @@ func pruneStaleRaw(ctx context.Context, s release.Store, box string, now time.Ti
 // exactly what this process believes right now — never a state the store
 // was never told about.
 //
-// Honest limit: for a sustain-window rule (mem, cpu — sustain > 0), not
-// committing *st on a publish failure also means that rule's Since
-// bookkeeping doesn't advance either, so a publish outage lasting the whole
-// sustain window would keep resetting the clock and the rule would never
-// actually fire until the store recovers. Immediate rules (disk, lag;
-// sustain 0) are unaffected — they fire the same tick regardless.
+// Honest limit: for a sustain-window rule (mem, cpu — sustain > 0), the
+// Since bookkeeping itself is NOT at risk from a publish outage — every
+// tick before the rule is actually ready to fire carries zero events, so
+// publish is never even attempted on those ticks and *st (Since included)
+// commits normally regardless of the store's health. The outage only bites
+// on the tick(s) where the rule is ready to fire: if publish fails exactly
+// then, *st doesn't advance, so the next tick re-evaluates the same
+// already-overdue transition and retries. The alert ends up firing (and
+// published) as soon as the store recovers, delayed by at most the
+// outage's own duration — it does not compound beyond that. Immediate
+// rules (disk, lag; sustain 0) retry the same way, just starting from
+// their very first over-threshold tick instead of a sustain deadline.
 func alertTick(ctx context.Context, s release.Store, box string, rules metrics.Rules,
 	st *metrics.AlertState, latest metrics.Sample, statePath, webhookURL string,
 	post func(url string, body []byte) error) error {
