@@ -280,12 +280,19 @@ func runAccountsMigrate(args []string) {
 // guessy — picking the wrong account here would ship to the wrong tenant.
 func resolveAccount(regPath, want string) string {
 	want = strings.TrimSpace(want)
-	if want == "" {
+	if want == "" || want == "ops" {
 		return release.OpsAccount
 	}
+	// The release verbs run from CI as often as from a box, and a build
+	// machine has no registry at all. Not having one is only fatal if a NAME
+	// actually needs resolving: "ops" is answered above without opening
+	// anything, and a sqid is already the answer.
 	r, err := registry.Open(regPath)
 	if err != nil {
-		log.Fatal(err)
+		if release.ValidAccount(want) {
+			return want
+		}
+		log.Fatalf("cannot resolve account %q: no registry at %s (%v) — pass the sqid instead of the name", want, regPath, err)
 	}
 	defer r.Close()
 	accts, err := r.Accounts()
