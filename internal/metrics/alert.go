@@ -75,8 +75,15 @@ type Observation struct {
 }
 
 // RuleState is one rule's sustain/hysteresis bookkeeping. Since and FiredAt
-// use omitempty so a never-triggered rule round-trips through JSON as a
-// bare {"firing":false} rather than carrying zero-value time.Time noise.
+// carry `omitempty`, but encoding/json's omitempty never treats a struct
+// (time.Time is a struct) as empty regardless of its zero value — so a
+// never-triggered RuleState does NOT drop these keys. It marshals as
+// {"firing":false,"since":"0001-01-01T00:00:00Z","fired_at":"0001-01-01T00:00:00Z"},
+// both fields always present. The round-trip is still lossless (the zero
+// time reproduces exactly on Unmarshal), so this is a documentation note,
+// not a bug: any consumer of this wire shape (the agent loop's persistence,
+// the console watcher) must treat the zero time value itself — not key
+// absence — as "never set". See TestRuleStateJSONRoundTrip.
 type RuleState struct {
 	Firing  bool      `json:"firing"`
 	Since   time.Time `json:"since,omitempty"`    // continuously-above-threshold since (sustain tracking)
