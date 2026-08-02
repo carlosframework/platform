@@ -95,6 +95,34 @@ func TestListenPurgeSocketFileIsOwnerOnly(t *testing.T) {
 	}
 }
 
+// Close, called immediately after ListenPurge returns (before the Serve
+// goroutine it started has necessarily run at all), must still unlink the
+// socket file. PurgeListener.Close used to delegate to http.Server.Close,
+// which only closes listeners its own Serve call has already registered in
+// its internal tracking map (net/http's trackListener, set inside Serve
+// itself) — a real race, since Serve runs in a goroutine ListenPurge doesn't
+// wait on. Losing that race silently no-ops Close: the goroutine's later
+// Serve(ln) call then Accepts on a listener nobody ever asked to stop, and
+// the socket file is never removed. A caller like UnitBackend.Start/Stop
+// that opens and closes a purge listener back-to-back around a single unit
+// start hits this every time, not just occasionally.
+func TestListenPurgeCloseImmediatelyAfterOpenRemovesSocketFile(t *testing.T) {
+	dir := t.TempDir()
+	sock := filepath.Join(dir, "instance.sock")
+	pl, err := ListenPurge(sock, "a.example", NewCache(10, 1<<20))
+	if err != nil {
+		t.Fatalf("ListenPurge: %v", err)
+	}
+
+	if err := pl.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	if _, err := os.Stat(sock); err == nil {
+		t.Fatal("expected the socket file removed immediately after Close, even called before the Serve goroutine could have run")
+	}
+}
+
 func TestListenPurgeRemovesStaleSocketFile(t *testing.T) {
 	dir := t.TempDir()
 	sock := filepath.Join(dir, "instance.sock")

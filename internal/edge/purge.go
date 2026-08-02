@@ -101,10 +101,27 @@ func ListenPurge(socketPath, host string, cache *Cache) (*PurgeListener, error) 
 
 	srv := &http.Server{Handler: mux}
 	p := &PurgeListener{ln: ln, srv: srv}
-	go srv.Serve(ln) //nolint:errcheck // Close() below triggers the expected ErrServerClosed
+	// Close (below) closes p.ln directly, not through srv — so the error
+	// Serve returns here is whatever a closed-listener Accept produces, not
+	// necessarily http.ErrServerClosed. Either way it's expected and unused.
+	go srv.Serve(ln) //nolint:errcheck
 	return p, nil
 }
 
+// Close stops accepting purge requests and removes the socket file.
+//
+// It closes p.ln directly rather than p.srv.Close(): net/http's Server only
+// closes listeners its own Serve call has already registered (in an
+// internal map populated by Serve itself, on entry — see trackListener in
+// net/http/server.go), and ListenPurge starts that Serve in a goroutine it
+// does not wait on. A Close arriving before that goroutine has been
+// scheduled loses the race and finds nothing registered to close: Serve
+// then proceeds to Accept on a listener nobody asked it to stop, and the
+// socket file it owns is never unlinked. Closing the raw net.Listener sidesteps
+// the tracking map entirely — it always unlinks (Go's unix listener does
+// this on Close for any listener it created via Listen) and makes the
+// goroutine's next Accept fail, which ends Serve regardless of whether it
+// had reached trackListener yet.
 func (p *PurgeListener) Close() error {
-	return p.srv.Close()
+	return p.ln.Close()
 }
