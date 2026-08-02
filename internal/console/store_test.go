@@ -330,6 +330,67 @@ func TestOperatorMigrationIdempotent(t *testing.T) {
 	}
 }
 
+// TestOperatorsList: the alert watcher's recipient list is exactly the
+// addresses holding the operator bit, sorted, and revoking removes you.
+func TestOperatorsList(t *testing.T) {
+	s := openTestStore(t)
+	if ops, err := s.Operators(); err != nil || len(ops) != 0 {
+		t.Fatalf("Operators on an empty store = %v %v, want none", ops, err)
+	}
+	for _, a := range []string{"zoe@keymail.dev", "amy@keymail.dev"} {
+		if err := s.SetOperator(a, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A plain user (never an operator) is not on the list.
+	if _, err := s.EnsureUser("bob@keymail.dev", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	ops, err := s.Operators()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(ops, []string{"amy@keymail.dev", "zoe@keymail.dev"}) {
+		t.Fatalf("Operators = %v", ops)
+	}
+	if err := s.SetOperator("zoe@keymail.dev", false); err != nil {
+		t.Fatal(err)
+	}
+	if ops, _ := s.Operators(); !reflect.DeepEqual(ops, []string{"amy@keymail.dev"}) {
+		t.Fatalf("Operators after revoke = %v", ops)
+	}
+}
+
+// TestAlertSeenRoundTrip: the watcher's memory. "Never seen" and "seen, not
+// firing" are different answers — the first is news on a fire, the second is
+// what makes the second pass quiet.
+func TestAlertSeenRoundTrip(t *testing.T) {
+	s := openTestStore(t)
+	if firing, known, err := s.AlertSeen("box-a", "disk"); err != nil || known || firing {
+		t.Fatalf("AlertSeen before anything = %v %v %v, want false false nil", firing, known, err)
+	}
+	if err := s.SetAlertSeen("box-a", "disk", true); err != nil {
+		t.Fatal(err)
+	}
+	if firing, known, err := s.AlertSeen("box-a", "disk"); err != nil || !known || !firing {
+		t.Fatalf("AlertSeen after fire = %v %v %v, want true true nil", firing, known, err)
+	}
+	// Same (box, rule) upserts rather than duplicating.
+	if err := s.SetAlertSeen("box-a", "disk", false); err != nil {
+		t.Fatal(err)
+	}
+	if firing, known, err := s.AlertSeen("box-a", "disk"); err != nil || !known || firing {
+		t.Fatalf("AlertSeen after clear = %v %v %v, want false true nil", firing, known, err)
+	}
+	// Rules and boxes are independent keys.
+	if _, known, _ := s.AlertSeen("box-a", "mem"); known {
+		t.Fatal("AlertSeen(box-a, mem) is known — the rule key is not being used")
+	}
+	if _, known, _ := s.AlertSeen("box-b", "disk"); known {
+		t.Fatal("AlertSeen(box-b, disk) is known — the box key is not being used")
+	}
+}
+
 func TestCreateAppClaimOnce(t *testing.T) {
 	s := openTestStore(t)
 	now := time.Now()

@@ -161,6 +161,17 @@ func (s *Store) migrate() error {
   expires_at  INTEGER NOT NULL,
   accepted_at INTEGER NOT NULL DEFAULT 0
 );`,
+		// The alert watcher's memory (alertwatch.go): the firing state the
+		// console last told operators about, per (box, rule). A row's absence
+		// means "never seen", which is why AlertSeen reports known separately
+		// — a first sighting of a firing rule is news, a first sighting of a
+		// quiet one is not.
+		`CREATE TABLE IF NOT EXISTS alert_seen (
+  box    TEXT NOT NULL,
+  rule   TEXT NOT NULL,
+  firing INTEGER NOT NULL,
+  PRIMARY KEY (box, rule)
+);`,
 	} {
 		if _, err := s.db.Exec(stmt); err != nil {
 			return err
@@ -1062,6 +1073,58 @@ func (s *Store) IsOperator(address string) (bool, error) {
 		return false, err
 	}
 	return v != 0, nil
+}
+
+// Operators lists every address holding the fleet-operator bit, sorted —
+// the alert watcher's recipient list. Sorted so a pass mails people in a
+// stable order and a test can assert on it.
+func (s *Store) Operators() ([]string, error) {
+	rows, err := s.db.Query(`SELECT address FROM users WHERE operator != 0 ORDER BY address`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var a string
+		if err := rows.Scan(&a); err != nil {
+			return nil, err
+		}
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
+// ---- alert watcher state (alertwatch.go) ------------------------------------
+
+// AlertSeen reports the firing state the console last NOTIFIED operators
+// about for (box, rule), and whether it has ever seen that rule at all.
+// known=false is not the same as firing=false: a rule the console has never
+// seen fires as news, while one it has seen quiet stays quiet.
+func (s *Store) AlertSeen(box, rule string) (firing bool, known bool, err error) {
+	var v int
+	err = s.db.QueryRow(`SELECT firing FROM alert_seen WHERE box = ? AND rule = ?`, box, rule).Scan(&v)
+	if err == sql.ErrNoRows {
+		return false, false, nil
+	}
+	if err != nil {
+		return false, false, err
+	}
+	return v != 0, true, nil
+}
+
+// SetAlertSeen records that operators have been told (box, rule) is in this
+// state. Written only AFTER every send for a transition succeeded, so a
+// delivery failure leaves the transition pending and the next pass retries
+// it — a duplicate page beats a missed one.
+func (s *Store) SetAlertSeen(box, rule string, firing bool) error {
+	v := 0
+	if firing {
+		v = 1
+	}
+	_, err := s.db.Exec(`INSERT INTO alert_seen (box, rule, firing) VALUES (?, ?, ?)
+ON CONFLICT(box, rule) DO UPDATE SET firing = excluded.firing`, box, rule, v)
+	return err
 }
 
 // ---- grants (the console's Keymail access tokens) ---------------------------

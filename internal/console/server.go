@@ -120,6 +120,10 @@ type Server struct {
 	// notification attempt. Tests only — the send is off the request
 	// goroutine, and a test that asserted on it without this would be racing.
 	cliNotified chan struct{}
+	// sendApp is how the alert watcher (alertwatch.go) delivers keymail:
+	// km.SendApp in production, a capture in tests. A field rather than a
+	// direct call so an alertPass assertion needs no keymail server.
+	sendApp func(ctx context.Context, token, to, subject, body string) (string, error)
 }
 
 // NewServer wires a server over an opened Store, loading (or minting) the
@@ -141,6 +145,11 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 		secure:    strings.HasPrefix(cfg.Origin, "https://"),
 		cli:       newCLILimits(),
 	}
+	if s.km != nil {
+		s.sendApp = s.km.SendApp
+	}
+	// No goroutine is started here: StartAlertWatcher is serve()'s job, so a
+	// test that constructs a Server gets a Server and nothing else.
 	s.mux.HandleFunc("GET /{$}", s.handleHome)
 	s.mux.HandleFunc("POST /auth/continue", s.handleContinue)
 	s.mux.HandleFunc("GET /auth/signin", s.handleSignin)
