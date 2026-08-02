@@ -365,8 +365,30 @@ SELECT ?, address, ?, ? FROM users WHERE operator != 0`,
 	// app physically lives, and claiming them keeps two accounts from minting
 	// the same name before the migration moves them. `console migrate-app` is
 	// what re-homes them afterwards.
+	//
+	// The NOT IN is not a tidy-up — it is the fix for a bug that was live on the
+	// flagship, and it was found by running the migration in production, not by
+	// reading this code. `carlos accounts migrate` + `console migrate-app` moved
+	// jelly out of ops into account bac. The migration deliberately leaves the
+	// legacy grant readable (see the note above about not deleting the owners
+	// table). The next console RESTART ran this statement, found a grant for
+	// "jelly", found no jelly row in OPS — because it had just been moved out —
+	// and inserted one. The same app then existed in two accounts at once, and
+	// kass and keymail were lined up for the same on the following restart. The
+	// migration was being undone, indefinitely, by restarting the console; it
+	// took a hand-deleted row and hand-revoked grants to stop it.
+	//
+	// ON CONFLICT could never have caught this: the primary key is
+	// (account_id, app), so an ops row and a bac row for the same app do not
+	// conflict — they are, by the schema's own rules, two different apps. The
+	// claim has to be conditioned on the app name being unclaimed EVERYWHERE,
+	// which is what the backfill actually means: take the names nothing has
+	// placed yet. An app that already has a row somewhere has been placed, and
+	// the row that placed it is the authority — never this sweep.
 	if _, err := tx.Exec(`INSERT OR IGNORE INTO apps (app, account_id, created_by, created_at)
-SELECT app, ?, MIN(address), ? FROM owners GROUP BY app`, OpsAccountID, now.Unix()); err != nil {
+SELECT o.app, ?, MIN(o.address), ? FROM owners o
+WHERE o.app NOT IN (SELECT app FROM apps)
+GROUP BY o.app`, OpsAccountID, now.Unix()); err != nil {
 		return nil, err
 	}
 	// Who is left over: grant holders who are not operators and hold no ops

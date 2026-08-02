@@ -367,6 +367,75 @@ func TestBackfillPromotesNobodyWhenThereIsNoOperator(t *testing.T) {
 	}
 }
 
+// FOUND IN PRODUCTION, not in review — and it was undoing the migration it
+// ran alongside.
+//
+// `carlos accounts migrate` + `console migrate-app` moved jelly out of ops and
+// into account bac. The legacy `owners` grant for jelly stays readable on
+// purpose (the backfill's comment says so: the grants stay while the migration
+// is verified). The very next console RESTART re-ran this backfill, saw a grant
+// for "jelly", saw no jelly row in OPS, and created one — so the same app
+// existed in two accounts at once, and kass and keymail were queued to get the
+// same treatment on the restart after that. Every migration would have been
+// undone, indefinitely, by the ordinary act of restarting the console.
+//
+// The rule the SQL was missing: the backfill claims a name that nothing claims
+// yet. An app with a row in ANY account has already been placed — by the
+// migration, by the console, by a previous backfill — and placing it again is
+// not a claim, it is a duplicate.
+func TestBackfillNeverRecreatesAnAppThatLivesInAnotherAccount(t *testing.T) {
+	st := openTestStore(t)
+	now := time.Unix(1700000000, 0)
+	const migrated = int64(3)
+	if err := st.CreateAccount(migrated, "bac", "Jelly", "paul@keymail.dev", now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.CreateAppIn(migrated, "jelly", "paul@keymail.dev", now); err != nil {
+		t.Fatal(err)
+	}
+	// Exactly the live shape: the app is migrated, and its pre-accounts grant
+	// is still sitting in the owners table waiting to be revoked.
+	if err := st.GrantAt("dev@keymail.dev", "jelly", now); err != nil {
+		t.Fatal(err)
+	}
+	// A grant-only app that was never migrated still has to be claimed in ops —
+	// that is the job this function exists for, and the fix must not cost it.
+	if err := st.GrantAt("dev@keymail.dev", "toy", now); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := st.BackfillOpsMemberships(now.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+
+	if ok, err := st.HasAppIn(OpsAccountID, "jelly"); err != nil || ok {
+		t.Error("the backfill recreated jelly in ops — the migration is undone on every restart")
+	}
+	holders, err := st.AppAccounts("jelly")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(holders) != 1 || holders[0] != migrated {
+		t.Errorf("jelly is claimed by accounts %v, want only %d", holders, migrated)
+	}
+	// The surviving row is the migrated one, unchanged: same owner, same
+	// creation time. A backfill that "fixed" it by rewriting the row would be
+	// the same bug wearing a different hat.
+	var createdBy string
+	var createdAt int64
+	if err := st.db.QueryRow(`SELECT created_by, created_at FROM apps WHERE app = 'jelly'`).
+		Scan(&createdBy, &createdAt); err != nil {
+		t.Fatal(err)
+	}
+	if createdBy != "paul@keymail.dev" || createdAt != now.Unix() {
+		t.Errorf("migrated jelly row = (%s, %d), want it untouched (paul@keymail.dev, %d)",
+			createdBy, createdAt, now.Unix())
+	}
+	if ok, err := st.HasAppIn(OpsAccountID, "toy"); err != nil || !ok {
+		t.Error("a grant-only app that was never migrated lost its ops claim")
+	}
+}
+
 // The advice is the whole point of the report: an operator reading the log
 // must be able to copy three commands per person, not go and design a
 // migration. It names the apps, so nobody is left behind.
