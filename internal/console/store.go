@@ -1039,13 +1039,18 @@ func (s *Store) DeleteSession(rawToken string) error {
 	return err
 }
 
-// PurgeExpired drops expired sessions and confirmation tokens.
+// PurgeExpired drops expired sessions and confirmation tokens — and, on the
+// same pass, the CLI login requests and tokens that have aged out (throttled
+// inside PurgeCLIAuth, which is also called from the login path).
 func (s *Store) PurgeExpired(now time.Time) error {
 	if _, err := s.db.Exec(`DELETE FROM sessions WHERE expires_at < ?`, now.Unix()); err != nil {
 		return err
 	}
-	_, err := s.db.Exec(`DELETE FROM confirmations WHERE expires_at < ?`, now.Unix())
-	return err
+	if _, err := s.db.Exec(`DELETE FROM confirmations WHERE expires_at < ?`, now.Unix()); err != nil {
+		return err
+	}
+	s.PurgeCLIAuth(now)
+	return nil
 }
 
 // ---- confirmations (returning sign-in links) --------------------------------
