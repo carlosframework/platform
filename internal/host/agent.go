@@ -612,12 +612,11 @@ func RunAdopt(args []string) {
 	if err != nil {
 		log.Fatalf("adopt: %v", err)
 	}
-	if err := release.Pass(ctx, reg, store, pub, release.OptDir(), restartRoute); err != nil {
-		log.Fatalf("adopt: %v", err)
-	}
-
 	// Config sync is optional — inert until CARLOS_SECRETS_KEY is set, the
-	// same convention every other optional loop in this package follows.
+	// same convention every other optional loop in this package follows. It
+	// runs before release adoption so a newly adopted route's very first
+	// start already sees its env file, and a pass carrying both a release
+	// and a config change never starts the new binary against stale config.
 	if raw := os.Getenv("CARLOS_SECRETS_KEY"); raw != "" {
 		secretsPriv, err := appconfig.ParsePrivateKey(raw, "CARLOS_SECRETS_KEY")
 		if err != nil {
@@ -625,5 +624,9 @@ func RunAdopt(args []string) {
 		} else if err := appconfig.Sync(ctx, reg, store, secretsPriv, appconfig.DefaultEnvDir, restartRoute); err != nil {
 			log.Printf("adopt: config sync: %v", err)
 		}
+	}
+
+	if err := release.Pass(ctx, reg, store, pub, release.OptDir(), restartRoute); err != nil {
+		log.Fatalf("adopt: %v", err)
 	}
 }

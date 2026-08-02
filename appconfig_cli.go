@@ -51,10 +51,13 @@ func parseKV(args []string) (map[string]string, error) {
 		return nil, fmt.Errorf("at least one KEY=value pair is required")
 	}
 	out := map[string]string{}
-	for _, a := range args {
+	for i, a := range args {
 		k, v, ok := strings.Cut(a, "=")
 		if !ok || k == "" {
-			return nil, fmt.Errorf("invalid KEY=value pair %q", a)
+			// Named by position, never echoed: a mistyped `secrets set`
+			// argument IS a secret, and this message lands in stderr and
+			// shell scrollback.
+			return nil, fmt.Errorf("argument %d is not a KEY=value pair", i+1)
 		}
 		out[k] = v
 	}
@@ -175,6 +178,14 @@ func runSecretsSet(args []string) {
 	pub := secretsPubKey()
 	sealed := make(map[string]string, len(kv))
 	for k, v := range kv {
+		// Validate here, while the plaintext is still in hand — after Seal
+		// the value is opaque forever (`secrets list` never shows values), so
+		// a bad one would only surface as a render failure in the hourly
+		// adopt log, stalling the app's entire config with nothing for the
+		// operator to inspect.
+		if err := appconfig.ValidVarValue(v); err != nil {
+			log.Fatalf("secrets set: %s: %v", k, err)
+		}
 		env, err := appconfig.Seal(pub, []byte(v))
 		if err != nil {
 			log.Fatalf("seal %s: %v", k, err)
@@ -233,4 +244,6 @@ func runSecretsGenkey(args []string) {
 	fmt.Printf("CARLOS_SECRETS_KEY=%s\nCARLOS_SECRETS_PUBKEY=%s\n", priv, pub)
 	fmt.Fprintln(os.Stderr, "store the KEY in your secret manager and in every host's host.env; "+
 		"the PUBKEY can be held widely — it only encrypts")
+	fmt.Fprintln(os.Stderr, "note: config sync currently reaches unit-backed routes (carlos-app@) only; "+
+		"exec-backed routes keep their hand-staged env files")
 }

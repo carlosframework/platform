@@ -70,7 +70,25 @@ func Sync(ctx context.Context, reg *registry.Registry, s release.Store, priv *ec
 		if m == nil {
 			continue
 		}
+		// Only unit-backed routes read /etc/carlos/apps — an exec-backed
+		// route's env comes from <DataDir>/<host>.env, which the activator
+		// owns (it also carries CARLOS_ADMIN_TOKEN, so it can't be blindly
+		// overwritten here). Materializing for one would write a file
+		// nothing reads and log a restart that restarted nothing; say so
+		// instead of succeeding silently. Spec §5 records this limitation.
+		if rt.Backing != registry.BackingUnit {
+			fmt.Printf("  %s: has bucket config but is exec-backed — config sync only reaches carlos-app@ unit routes, skipped\n", rt.Host)
+			continue
+		}
 		syncHost(rt, m, priv, envDir, restart)
+	}
+	// An empty route list is never authority to delete anything:
+	// registry.Open silently creates an empty database when handed a wrong
+	// path or an unmounted /data, and reaping against that would wipe every
+	// env file on the box — including hand-staged ones this feature
+	// promises not to touch.
+	if len(routes) == 0 {
+		return nil
 	}
 	reap(routes, envDir)
 	return nil
@@ -94,7 +112,20 @@ func reap(routes []registry.Route, envDir string) {
 		live[rt.Host] = true
 	}
 	for _, e := range ents {
-		if e.IsDir() || !strings.HasSuffix(e.Name(), ".env") {
+		if e.IsDir() {
+			continue
+		}
+		// A leftover atomic-write temp (crashed between write and rename)
+		// holds decrypted secrets and is stale by construction once reap
+		// runs — this pass's own writes all renamed or failed earlier,
+		// sequentially.
+		if strings.HasSuffix(e.Name(), ".env.tmp") {
+			if err := os.Remove(filepath.Join(envDir, e.Name())); err != nil {
+				fmt.Printf("  %s: remove stale env temp file: %v\n", e.Name(), err)
+			}
+			continue
+		}
+		if !strings.HasSuffix(e.Name(), ".env") {
 			continue
 		}
 		host := strings.TrimSuffix(e.Name(), ".env")
@@ -124,6 +155,13 @@ func syncable(rt registry.Route) bool {
 // means "every var was unset" and converges the file to empty — the
 // "never configured at all" case is filtered out by Sync, before this.
 func syncHost(rt registry.Route, m *Manifest, priv *ecdh.PrivateKey, envDir string, restart func(host string) error) {
+	// The host is joined into a root-written path; a registry row carrying
+	// a separator must never place a file outside envDir. Same trust level
+	// as release's live/<host> symlinks, but this one is one line to pin.
+	if rt.Host == "" || rt.Host == "." || rt.Host == ".." || rt.Host != filepath.Base(rt.Host) {
+		fmt.Printf("  %q: not a bare hostname, refusing to derive an env file path from it\n", rt.Host)
+		return
+	}
 	path := filepath.Join(envDir, rt.Host+".env")
 	cur, err := os.ReadFile(path)
 	existed := err == nil
@@ -145,9 +183,12 @@ func syncHost(rt registry.Route, m *Manifest, priv *ecdh.PrivateKey, envDir stri
 		return
 	}
 	if err := os.Rename(tmp, path); err != nil {
+		os.Remove(tmp) // don't leave rendered secrets behind
 		fmt.Printf("  %s: rename %s: %v\n", rt.Host, path, err)
 		return
 	}
+	// No rt.Hibernate special case on purpose: try-restart is a no-op on an
+	// inactive unit, so a hibernated route's file converges without waking it.
 	if err := restart(rt.Host); err != nil {
 		fmt.Printf("  %s: config updated but restart failed: %v\n", rt.Host, err)
 		return

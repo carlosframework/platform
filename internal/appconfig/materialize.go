@@ -9,6 +9,24 @@ import (
 	"strings"
 )
 
+// ValidVarValue reports whether val can be materialized into an
+// EnvironmentFile verbatim. systemd's parser is shell-like — it interprets
+// backslash escapes and single/double quotes, and drops a line outright
+// when a quote is unbalanced — so a value carrying any of those would be
+// silently corrupted on the host with nothing surfaced to the operator.
+// Deliberately a rejection and not a quoting scheme: getting
+// systemd-compatible escaping subtly wrong fails in exactly the same
+// silent way. One predicate shared by set-time validation (where the
+// operator can still see the plaintext and act) and RenderEnv (defense in
+// depth for manifests written before the set-time check existed), so the
+// two can never diverge.
+func ValidVarValue(val string) error {
+	if strings.ContainsAny(val, "\n\x00\\'\"") {
+		return fmt.Errorf("value contains a backslash, quote, newline or NUL, none of which are safely representable in an EnvironmentFile")
+	}
+	return nil
+}
+
 // RenderEnv decrypts m's secret entries with priv and renders the whole
 // manifest as EnvironmentFile-shaped `KEY=value\n` lines, keys sorted so
 // the output is deterministic and diffable against what's already on
@@ -40,16 +58,8 @@ func RenderEnv(m *Manifest, priv *ecdh.PrivateKey) ([]byte, error) {
 		default:
 			return nil, fmt.Errorf("var %s: unknown kind %q", k, v.Kind)
 		}
-		// systemd's EnvironmentFile parser is shell-like — it interprets
-		// backslash escapes and single/double quotes, and drops a line
-		// outright when a quote is unbalanced. A value carrying any of
-		// those would be silently corrupted on the host with nothing
-		// surfaced to the operator, so reject it here instead, the same way
-		// newline and NUL are already rejected. Deliberately a rejection and
-		// not a quoting scheme: getting systemd-compatible escaping subtly
-		// wrong fails in exactly the same silent way.
-		if strings.ContainsAny(val, "\n\x00\\'\"") {
-			return nil, fmt.Errorf("var %s: value contains a backslash, quote, newline or NUL, none of which are safely representable in an EnvironmentFile", k)
+		if err := ValidVarValue(val); err != nil {
+			return nil, fmt.Errorf("var %s: %w", k, err)
 		}
 		fmt.Fprintf(&b, "%s=%s\n", k, val)
 	}

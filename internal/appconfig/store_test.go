@@ -3,7 +3,6 @@ package appconfig
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"testing"
 
@@ -78,31 +77,97 @@ func TestSetRejectsInvalidVarName(t *testing.T) {
 	}
 }
 
-// TestConcurrentWriteSurfacesCASConflict proves a write against a stale
-// read of the manifest is rejected rather than silently clobbering a
-// write that landed in between — the same discipline release.Promote
-// already uses for channel pointers.
+// racingStore wraps a release.Store and lets a competing write land
+// between a reader's Get and its subsequent Put — the interleaving apply's
+// read-modify-write must lose, visibly.
+type racingStore struct {
+	release.Store
+	betweenGetAndPut func()
+}
+
+func (r *racingStore) Get(ctx context.Context, key string) ([]byte, string, error) {
+	raw, etag, err := r.Store.Get(ctx, key)
+	if r.betweenGetAndPut != nil {
+		f := r.betweenGetAndPut
+		r.betweenGetAndPut = nil
+		f()
+	}
+	return raw, etag, err
+}
+
+// TestConcurrentWriteSurfacesCASConflict proves SetEnv's real
+// read-modify-write path surfaces ErrCASConflict (rather than retrying or
+// clobbering) when a competing write lands between its read and its write
+// — the same discipline release.Promote already uses for channel pointers.
 func TestConcurrentWriteSurfacesCASConflict(t *testing.T) {
-	s := release.NewDirStore(t.TempDir())
+	base := release.NewDirStore(t.TempDir())
 	ctx := context.Background()
-	if err := SetEnv(ctx, s, "bab", "keymail", map[string]string{"A": "1"}); err != nil {
+	if err := SetEnv(ctx, base, "bab", "keymail", map[string]string{"A": "1"}); err != nil {
 		t.Fatalf("SetEnv: %v", err)
 	}
-	m, etag, err := getForWrite(ctx, s, "bab", "keymail")
+	rs := &racingStore{Store: base, betweenGetAndPut: func() {
+		// A second operator's write lands first, moving the object on.
+		if err := SetEnv(ctx, base, "bab", "keymail", map[string]string{"B": "2"}); err != nil {
+			t.Fatalf("SetEnv (racing writer): %v", err)
+		}
+	}}
+	err := SetEnv(ctx, rs, "bab", "keymail", map[string]string{"C": "3"})
+	if !errors.Is(err, release.ErrCASConflict) {
+		t.Fatalf("SetEnv against a moved object = %v, want ErrCASConflict", err)
+	}
+	// The racing writer's value survived; the loser's never landed.
+	m, err := Get(ctx, base, "bab", "keymail")
 	if err != nil {
-		t.Fatalf("getForWrite: %v", err)
+		t.Fatalf("Get: %v", err)
 	}
-	// A second operator's write lands first, moving the object on.
-	if err := SetEnv(ctx, s, "bab", "keymail", map[string]string{"B": "2"}); err != nil {
-		t.Fatalf("SetEnv (racing writer): %v", err)
+	if _, ok := m.Vars["C"]; ok {
+		t.Fatal("losing write landed anyway")
 	}
-	// This test's stale etag now loses the race.
-	m.Vars["C"] = Var{Kind: "env", Value: "3"}
-	raw, err := json.MarshalIndent(m, "", "  ")
+	if v := m.Vars["B"]; v.Value != "2" {
+		t.Fatalf("racing writer's var = %+v, want value 2", v)
+	}
+}
+
+func TestSetEnvRejectsUnrepresentableValue(t *testing.T) {
+	// systemd's EnvironmentFile parser mangles backslashes and quotes;
+	// those must be refused at set time, where the operator can still see
+	// the plaintext — not hours later in the adopt log.
+	s := release.NewDirStore(t.TempDir())
+	ctx := context.Background()
+	for _, bad := range []string{`back\slash`, `dou"ble`, `sin'gle`, "new\nline", "nul\x00byte"} {
+		if err := SetEnv(ctx, s, "bab", "keymail", map[string]string{"V": bad}); err == nil {
+			t.Fatalf("SetEnv accepted %q, want a rejection", bad)
+		}
+	}
+	// The rejection stays narrow: the shapes real credentials take must pass.
+	for _, good := range []string{"postgres://u:p@h/db?sslmode=require", "dGVzdA==", "100%", "a+b c"} {
+		if err := SetEnv(ctx, s, "bab", "keymail", map[string]string{"V": good}); err != nil {
+			t.Fatalf("SetEnv rejected %q: %v", good, err)
+		}
+	}
+}
+
+func TestNewerSchemaIsRefusedNotDowngraded(t *testing.T) {
+	// json.Unmarshal drops fields this binary doesn't know; acting on a
+	// newer manifest would silently discard them — and a write-back would
+	// downgrade the object. Both paths must refuse instead.
+	s := release.NewDirStore(t.TempDir())
+	ctx := context.Background()
+	raw := []byte(`{"schema": 2, "app": "keymail", "vars": {}}`)
+	if _, err := s.Put(ctx, Key("bab", "keymail"), raw, ""); err != nil {
+		t.Fatalf("Put: %v", err)
+	}
+	if _, err := Get(ctx, s, "bab", "keymail"); err == nil {
+		t.Fatal("Get read a schema-2 manifest without complaint, want a refusal")
+	}
+	if err := SetEnv(ctx, s, "bab", "keymail", map[string]string{"A": "1"}); err == nil {
+		t.Fatal("SetEnv wrote over a schema-2 manifest, want a refusal")
+	}
+	got, _, err := s.Get(ctx, Key("bab", "keymail"))
 	if err != nil {
-		t.Fatalf("marshal: %v", err)
+		t.Fatalf("Get raw: %v", err)
 	}
-	if _, err := s.Put(ctx, Key("bab", "keymail"), raw, etag); !errors.Is(err, release.ErrCASConflict) {
-		t.Fatalf("Put with stale etag = %v, want ErrCASConflict", err)
+	if string(got) != string(raw) {
+		t.Fatalf("schema-2 object was modified: %s", got)
 	}
 }

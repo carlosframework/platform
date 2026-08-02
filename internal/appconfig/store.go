@@ -54,6 +54,12 @@ func getIfExists(ctx context.Context, s release.Store, acct, app string) (*Manif
 	if err := json.Unmarshal(raw, &m); err != nil {
 		return nil, false, fmt.Errorf("config %s: %w", Key(acct, app), err)
 	}
+	// json.Unmarshal has already dropped any fields this binary doesn't
+	// know about, so acting on a newer-schema manifest would silently
+	// discard whatever those fields meant. Refuse instead.
+	if m.Schema > 1 {
+		return nil, false, fmt.Errorf("config %s: schema %d is newer than this binary understands — upgrade carlos", Key(acct, app), m.Schema)
+	}
 	return &m, true, nil
 }
 
@@ -66,6 +72,12 @@ func getForWrite(ctx context.Context, s release.Store, acct, app string) (Manife
 		var m Manifest
 		if uerr := json.Unmarshal(raw, &m); uerr != nil {
 			return Manifest{}, "", fmt.Errorf("config %s: %w", Key(acct, app), uerr)
+		}
+		// Same newer-schema refusal as getIfExists — writing back through
+		// this path would downgrade the object to schema 1 minus the fields
+		// unmarshal already dropped.
+		if m.Schema > 1 {
+			return Manifest{}, "", fmt.Errorf("config %s: schema %d is newer than this binary understands — upgrade carlos", Key(acct, app), m.Schema)
 		}
 		return m, etag, nil
 	case errors.Is(err, os.ErrNotExist):
@@ -86,9 +98,19 @@ func apply(ctx context.Context, s release.Store, acct, app string, sets map[stri
 	if !release.ValidApp(app) {
 		return fmt.Errorf("config: invalid app %q", app)
 	}
-	for k := range sets {
+	for k, v := range sets {
 		if !ValidVarName(k) {
 			return fmt.Errorf("config: invalid var name %q", k)
+		}
+		// Env values are validated here, while the operator can still see
+		// the plaintext — a bad value that only failed at render time would
+		// stall the whole app's config convergence on every host, hours
+		// later and out of sight. Secret values get the same check in the
+		// CLI, before sealing; by this point they're opaque envelopes.
+		if v.Kind == "env" {
+			if err := ValidVarValue(v.Value); err != nil {
+				return fmt.Errorf("config: var %s: %w", k, err)
+			}
 		}
 	}
 	m, etag, err := getForWrite(ctx, s, acct, app)
