@@ -10,6 +10,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/pem"
 	"errors"
+	"fmt"
 	"math/big"
 	"os"
 	"path/filepath"
@@ -43,11 +44,25 @@ func regWith(t *testing.T, routes ...registry.Route) *registry.Registry {
 	return reg
 }
 
-// manifest writes the console-shaped account manifest for app.
-func manifest(t *testing.T, s release.Store, app, account, owner string) {
+// writeAccountManifest writes the console-shaped account manifest at
+// accounts/<sqid>/account.json — the bucket IS where account identity lives,
+// and the id in it is taken as given. The sqid is the frozen encoding of the
+// id (never anything else), so the helper derives it and hands it back.
+func writeAccountManifest(t *testing.T, s release.Store, id int64, name string) string {
 	t.Helper()
-	body := []byte(`{"account":"` + account + `","owner":"` + owner + `"}`)
-	if _, err := s.Put(ctx, "apps/"+app+"/account.json", body, ""); err != nil {
+	sqid := domains.Sqid(id)
+	body := []byte(`{"id":` + fmt.Sprint(id) + `,"sqid":"` + sqid + `","name":"` + name +
+		`","created_at":"2026-08-02T09:00:00Z"}`)
+	if _, err := s.Put(ctx, "accounts/"+sqid+"/account.json", body, ""); err != nil {
+		t.Fatal(err)
+	}
+	return sqid
+}
+
+// putKey drops an object at key so the key-path linkage has something to read.
+func putKey(t *testing.T, s release.Store, key string) {
+	t.Helper()
+	if _, err := s.Put(ctx, key, []byte("{}"), ""); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -94,7 +109,7 @@ func TestReconcileMintsPlatformDomainUnderOps(t *testing.T) {
 	// No manifest anywhere: the app lives under the built-in ops account
 	// (id 1, Sqid "bab" — frozen).
 	got := mustGet(t, reg, "kass.bab.oncarlos.test")
-	if !got.Platform || got.Addr != "127.0.0.1:9000" || got.Account != "ops" || got.App != "kass" {
+	if !got.Platform || got.Addr != "127.0.0.1:9000" || got.Account != "bab" || got.App != "kass" {
 		t.Errorf("minted route = %+v", got)
 	}
 	n := routeCount(t, reg)
@@ -106,28 +121,95 @@ func TestReconcileMintsPlatformDomainUnderOps(t *testing.T) {
 	}
 }
 
-// The registry no longer invents account ids (multi-account spec §1: the
-// bucket assigns, the registry materializes), so a manifest naming an account
-// the bucket has never described mints NOTHING — a guessed sqid would be a
-// platform domain nobody can ever reproduce after a rebuild. The source route
-// is still stamped with what the manifest says.
-//
-// NOTE (task 1 of 8): task 4 replaces name-keyed manifests entirely with
-// accounts/<sqid>/account.json + key-path linkage; this test goes with them.
-func TestReconcileWillNotMintUnderAnUnmaterializedAccount(t *testing.T) {
-	s, reg := dirStore(t), regWith(t, registry.Route{Host: "kass.training", Kind: "instance",
-		App: "kass", Status: "ready", Addr: "127.0.0.1:9000"})
-	manifest(t, s, "kass", "paul", "paul@keymail.dev")
+// The durability property, at the reconcile layer: whatever id the bucket
+// says, the registry takes as given. It never assigns one of its own, so two
+// boxes — or one box rebuilt — materialize identical sqids.
+func TestReconcileMaterializesAccountsFromManifests(t *testing.T) {
+	s, reg := dirStore(t), regWith(t)
+	sqid := writeAccountManifest(t, s, 793481920157, "Kass")
 	if err := domains.Reconcile(ctx, s, reg, cfg(t)); err != nil {
 		t.Fatal(err)
 	}
-	for _, host := range []string{"kass.bab.oncarlos.test", "kass.bac.oncarlos.test"} {
-		if rt, err := reg.Get(host); err != nil || rt != nil {
-			t.Errorf("minted %s under a guessed identity: %+v %v", host, rt, err)
+	id, name, _ := reg.AccountBySqid(sqid)
+	if id != 793481920157 || name != "Kass" {
+		t.Errorf("materialized id=%d name=%q — the bucket's id must be taken as given", id, name)
+	}
+	// A second pass over the same bucket is a no-op, and a REBUILT registry
+	// re-materializes the identical id — the durability property.
+	reg2 := regWith(t)
+	if err := domains.Reconcile(ctx, s, reg2, cfg(t)); err != nil {
+		t.Fatal(err)
+	}
+	if id2, _, _ := reg2.AccountBySqid(sqid); id2 != id {
+		t.Errorf("rebuilt registry materialized id %d, want %d", id2, id)
+	}
+}
+
+// The app→account linkage IS the bucket key path: an app under
+// apps/<sqid>/<app>/… belongs to that account; a legacy unqualified
+// apps/<app>/… belongs to ops until it is migrated.
+func TestReconcileDerivesAccountFromKeyPath(t *testing.T) {
+	s, reg := dirStore(t), regWith(t,
+		registry.Route{Host: "kass.training", Kind: "instance", App: "kass", Status: "ready", Addr: "127.0.0.1:9000"},
+		registry.Route{Host: "old.example.com", Kind: "instance", App: "oldapp", Status: "ready", Addr: "127.0.0.1:9001"})
+	sqid := writeAccountManifest(t, s, 793481920157, "Kass")
+	putKey(t, s, "apps/"+sqid+"/kass/channels/stable.json")
+	putKey(t, s, "apps/oldapp/channels/stable.json")
+	if err := domains.Reconcile(ctx, s, reg, cfg(t)); err != nil {
+		t.Fatal(err)
+	}
+	// kass mints under its account; oldapp mints under bab (ops).
+	kass := mustGet(t, reg, "kass."+sqid+".oncarlos.test")
+	if !kass.Platform || kass.Account != sqid {
+		t.Errorf("kass minted route = %+v, want platform under %s", kass, sqid)
+	}
+	old := mustGet(t, reg, "oldapp.bab.oncarlos.test")
+	if !old.Platform || old.Account != "bab" {
+		t.Errorf("oldapp minted route = %+v, want platform under bab", old)
+	}
+	// The source route carries the sqid too, so adopt builds the right keys.
+	if src := mustGet(t, reg, "kass.training"); src.Account != sqid {
+		t.Errorf("source route account = %q, want %s", src.Account, sqid)
+	}
+}
+
+// A malformed account manifest is one skipped line, never a failed pass, and
+// never a guessed id.
+func TestReconcileSkipsMalformedAccountManifest(t *testing.T) {
+	s, reg := dirStore(t), regWith(t, registry.Route{Host: "kass.training", Kind: "instance",
+		App: "kass", Status: "ready", Addr: "127.0.0.1:9000"})
+	putKey(t, s, "accounts/bad/account.json") // "{}" — no id, no sqid
+	if _, err := s.Put(ctx, "accounts/worse/account.json", []byte("{not json"), ""); err != nil {
+		t.Fatal(err)
+	}
+	sqid := writeAccountManifest(t, s, 793481920157, "Kass")
+	if err := domains.Reconcile(ctx, s, reg, cfg(t)); err != nil {
+		t.Fatalf("one bad manifest must not fail the pass: %v", err)
+	}
+	if id, _, _ := reg.AccountBySqid(sqid); id != 793481920157 {
+		t.Error("good manifest not processed after the bad ones")
+	}
+	for _, sqid := range []string{"bad", "worse"} {
+		if id, _, _ := reg.AccountBySqid(sqid); id != 0 {
+			t.Errorf("materialized a malformed manifest as %s (id %d)", sqid, id)
 		}
 	}
-	if src := mustGet(t, reg, "kass.training"); src.Account != "paul" {
-		t.Errorf("source route account not stamped from manifest: %+v", src)
+}
+
+// A manifest whose sqid is not the frozen encoding of its own id is a lie
+// about identity — materializing it would put an account at a domain that
+// stops resolving the moment anything recomputes the sqid.
+func TestReconcileRejectsMismatchedSqid(t *testing.T) {
+	s, reg := dirStore(t), regWith(t)
+	if _, err := s.Put(ctx, "accounts/kqmv/account.json",
+		[]byte(`{"id":42,"sqid":"kqmv","name":"Liar"}`), ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := domains.Reconcile(ctx, s, reg, cfg(t)); err != nil {
+		t.Fatal(err)
+	}
+	if id, _, _ := reg.AccountBySqid("kqmv"); id != 0 {
+		t.Errorf("materialized a manifest whose sqid isn't Sqid(id): id=%d", id)
 	}
 }
 
@@ -143,7 +225,7 @@ func TestReconcileMintsStaticAppWithChannel(t *testing.T) {
 		t.Fatal(err)
 	}
 	got := mustGet(t, reg, "platform-site.bab.oncarlos.test")
-	if !got.Platform || got.Kind != "static" || got.Channel != "stable" || got.Account != "ops" {
+	if !got.Platform || got.Kind != "static" || got.Channel != "stable" || got.Account != "bab" {
 		t.Errorf("minted static route = %+v, want platform static on channel stable", got)
 	}
 	// Idempotence with the channel copy in place: the minted route now
@@ -240,14 +322,15 @@ func TestReconcileNeverMintsASecondApex(t *testing.T) {
 		registry.Route{Host: "kass.training", Kind: "instance", App: "kass",
 			Status: "ready", Addr: "127.0.0.1:9000"},
 		registry.Route{Host: "kass.bab.oncarlos.test", Kind: "instance", App: "kass",
-			Status: "ready", Addr: "127.0.0.1:9000", Platform: true, Account: "ops"},
+			Status: "ready", Addr: "127.0.0.1:9000", Platform: true, Account: "bab"},
 	)
-	// The app moves to paul's account (id 2, sqid "bac").
-	manifest(t, s, "kass", "paul", "paul@keymail.dev")
+	// The app moves to another account: its objects are now under that sqid.
+	sqid := writeAccountManifest(t, s, 793481920157, "Kass")
+	putKey(t, s, "apps/"+sqid+"/kass/channels/stable.json")
 	if err := domains.Reconcile(ctx, s, reg, cfg(t)); err != nil {
 		t.Fatal(err)
 	}
-	if rt, err := reg.Get("kass.bac.oncarlos.test"); err != nil || rt != nil {
+	if rt, err := reg.Get("kass." + sqid + ".oncarlos.test"); err != nil || rt != nil {
 		t.Errorf("minted a second apex %+v %v — one app, one platform apex", rt, err)
 	}
 	mustGet(t, reg, "kass.bab.oncarlos.test") // the existing apex stays live
@@ -395,7 +478,7 @@ func TestReconcileStampsCertExpiry(t *testing.T) {
 func TestReconcileInertWithoutAppsDomain(t *testing.T) {
 	s, reg := dirStore(t), regWith(t, registry.Route{Host: "kass.training", Kind: "instance",
 		App: "kass", Status: "ready", Addr: "127.0.0.1:9000"})
-	manifest(t, s, "kass", "paul", "paul@keymail.dev") // present but must not be read
+	writeAccountManifest(t, s, 793481920157, "Kass") // present but must not be read
 	before, err := reg.List()
 	if err != nil {
 		t.Fatal(err)
@@ -417,17 +500,21 @@ func TestReconcileInertWithoutAppsDomain(t *testing.T) {
 	}
 }
 
-func TestReconcileSkipsMalformedManifest(t *testing.T) {
+// A retired apps/<app>/account.json (the domains spec's linkage manifest,
+// superseded by the key path) is just another object in the bucket now — it
+// must not be read, and above all must not re-home an app.
+func TestReconcileIgnoresRetiredAppAccountManifests(t *testing.T) {
 	s, reg := dirStore(t), regWith(t, registry.Route{Host: "kass.training", Kind: "instance",
 		App: "kass", Status: "ready", Addr: "127.0.0.1:9000"})
-	if _, err := s.Put(ctx, "apps/bad/account.json", []byte("{not json"), ""); err != nil {
+	if _, err := s.Put(ctx, "apps/kass/account.json",
+		[]byte(`{"account":"paul@keymail.dev","owner":"paul@keymail.dev"}`), ""); err != nil {
 		t.Fatal(err)
 	}
-	manifest(t, s, "kass", "paul", "paul@keymail.dev")
 	if err := domains.Reconcile(ctx, s, reg, cfg(t)); err != nil {
-		t.Fatalf("one bad manifest must not fail the pass: %v", err)
+		t.Fatal(err)
 	}
-	if src := mustGet(t, reg, "kass.training"); src.Account != "paul" {
-		t.Errorf("good manifest not processed after the bad one: %+v", src)
+	if src := mustGet(t, reg, "kass.training"); src.Account != "bab" {
+		t.Errorf("retired linkage manifest re-homed the app: %+v", src)
 	}
+	mustGet(t, reg, "kass.bab.oncarlos.test")
 }

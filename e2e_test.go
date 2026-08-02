@@ -383,20 +383,12 @@ func TestEndToEndSmoke(t *testing.T) {
 		t.Errorf("fleet.json instances.total = %v, want %d (one box over %d routes)", got, wantTotal, wantTotal)
 	}
 
-	// (5) Domains: an account manifest in the bucket + one reconcile pass
-	// mints the app's platform domain, and the edge serves it by Host header
-	// over the same echo backend — every app is born addressable. The account
-	// id is MATERIALIZED, never assigned (multi-account spec §1): the id comes
-	// from outside the registry, and its sqid is the frozen encoder over it.
-	const acctID = int64(793481920157)
-	acctSqid := domains.Sqid(acctID)
-	if err := reg.PutAccount(acctID, acctSqid, "paul@keymail.dev"); err != nil {
-		t.Fatalf("materialize account: %v", err)
-	}
-	if _, err := store.Put(ctx, "apps/echoapp/account.json",
-		[]byte(`{"account":"paul@keymail.dev","owner":"paul@keymail.dev"}`), ""); err != nil {
-		t.Fatalf("write account manifest: %v", err)
-	}
+	// (5) Domains: one reconcile pass mints the app's platform domain under
+	// the account its BUCKET KEYS say it belongs to, and the edge serves it by
+	// Host header over the same echo backend — every app is born addressable.
+	// echoapp was shipped under ops above, so ops is where it mints; the
+	// two-account case is TestMultiAccountEndToEnd.
+	acctSqid := release.OpsAccount
 	if err := domains.Reconcile(ctx, store, reg, domains.Config{
 		AppsDomain: "oncarlos.test",
 		EdgeIPs:    []string{"203.0.113.7"},
@@ -413,8 +405,8 @@ func TestEndToEndSmoke(t *testing.T) {
 	if prt == nil {
 		t.Fatalf("reconcile minted no platform route %s", platformHost)
 	}
-	if !prt.Platform || prt.Addr != backendAddr || prt.Account != "paul@keymail.dev" {
-		t.Fatalf("platform route = %+v, want platform-flagged, echo upstream, manifest account", prt)
+	if !prt.Platform || prt.Addr != backendAddr || prt.Account != acctSqid {
+		t.Fatalf("platform route = %+v, want platform-flagged, echo upstream, account %s", prt, acctSqid)
 	}
 	if prt.DNSStatus != "pointing" {
 		t.Fatalf("platform route dns_status = %q, want pointing (fake resolver says edge)", prt.DNSStatus)

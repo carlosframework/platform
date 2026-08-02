@@ -1,9 +1,64 @@
 package console
 
 import (
+	"context"
+	"encoding/json"
 	"testing"
 	"time"
+
+	"github.com/carlosframework/platform/internal/domains"
+	"github.com/carlosframework/platform/internal/release"
 )
+
+// The manifest is where account identity LEAVES the console: the registry on
+// every box materializes exactly what this writes, and never assigns anything
+// of its own.
+func TestWriteAccountManifestRoundTrips(t *testing.T) {
+	s := release.NewDirStore(t.TempDir())
+	ctx := context.Background()
+	if err := WriteAccountManifest(ctx, s, 42, "cdef", "Kass", time.Unix(1700000000, 0)); err != nil {
+		t.Fatal(err)
+	}
+	body, _, err := s.Get(ctx, "accounts/cdef/account.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var m struct {
+		ID        int64  `json:"id"`
+		Sqid      string `json:"sqid"`
+		Name      string `json:"name"`
+		CreatedAt string `json:"created_at"`
+	}
+	if err := json.Unmarshal(body, &m); err != nil {
+		t.Fatal(err)
+	}
+	if m.ID != 42 || m.Sqid != "cdef" || m.Name != "Kass" || m.CreatedAt == "" {
+		t.Errorf("manifest = %+v", m)
+	}
+	// Overwrite-safe: a rename must land, not lose to the CAS gate.
+	if err := WriteAccountManifest(ctx, s, 42, "cdef", "Kassidy", time.Unix(1700000000, 0)); err != nil {
+		t.Fatalf("rewrite: %v", err)
+	}
+	body, _, _ = s.Get(ctx, "accounts/cdef/account.json")
+	json.Unmarshal(body, &m)
+	if m.Name != "Kassidy" {
+		t.Errorf("rewrite lost the rename: %+v", m)
+	}
+}
+
+// The sqid a minted account carries must be the frozen encoder over its id —
+// nothing else, ever, or a platform domain stops resolving to its account.
+func TestMintedSqidIsTheFrozenEncoding(t *testing.T) {
+	for i := 0; i < 50; i++ {
+		id := NewAccountID()
+		if got := domains.Sqid(id); got != domains.Sqid(id) || got == "" {
+			t.Fatalf("Sqid(%d) unstable/empty: %q", id, got)
+		}
+	}
+	if got := domains.Sqid(1); got != release.OpsAccount {
+		t.Fatalf("ops sqid = %q, want %q — the frozen encoding moved", got, release.OpsAccount)
+	}
+}
 
 // Account ids are minted by the CONSOLE (not the registry, not the bucket
 // listing order) so that identity survives a registry rebuild. Randomness is

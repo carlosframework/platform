@@ -56,8 +56,14 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 		cfg.Now = time.Now
 	}
 
-	// One bucket listing feeds both the manifest scan and the canary-pointer
-	// scan below.
+	// One bucket listing feeds the app→account key-path scan and the
+	// canary-pointer scan below; accounts/ is listed separately because it
+	// must be read FIRST — the account set is what makes a key path
+	// unambiguous.
+	acctKeys, err := s.List(ctx, "accounts/")
+	if err != nil {
+		return fmt.Errorf("domains: list accounts: %w", err)
+	}
 	keys, err := s.List(ctx, "apps/")
 	if err != nil {
 		return fmt.Errorf("domains: list bucket: %w", err)
@@ -68,12 +74,16 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 	}
 
 	// --- 1. account materialization ------------------------------------------
-	// The console originates account truth as apps/<app>/account.json in the
-	// bucket; this is the only place it becomes registry state. A deployment
-	// with no console has no manifests: everything stays under ops.
-	accountOf := map[string]string{} // app -> manifest account name
-	for _, key := range keys {
-		app, ok := manifestApp(key)
+	// The console originates account truth as accounts/<sqid>/account.json in
+	// the bucket; this is the only place it becomes registry state, and the id
+	// in the manifest is TAKEN AS GIVEN — never assigned here. That is the
+	// whole durability property: a rebuilt registry, or a second box, ends up
+	// with byte-identical account identity, so platform domains never re-home.
+	// A deployment with no console has no manifests: everything stays under
+	// the built-in ops account.
+	known := map[string]bool{OpsSqid: true} // sqid -> materialized
+	for _, key := range acctKeys {
+		sqid, ok := accountManifestSqid(key)
 		if !ok {
 			continue
 		}
@@ -82,28 +92,62 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 			log.Printf("domains: skipping %s: read failed: %v", key, err)
 			continue
 		}
-		var m struct{ Account, Owner string }
-		if err := json.Unmarshal(body, &m); err != nil || m.Account == "" {
-			log.Printf("domains: skipping %s: malformed manifest: %v", key, err)
+		var m struct {
+			ID   int64  `json:"id"`
+			Sqid string `json:"sqid"`
+			Name string `json:"name"`
+		}
+		if err := json.Unmarshal(body, &m); err != nil || m.ID <= 0 || m.Sqid == "" {
+			log.Printf("domains: skipping %s: malformed account manifest: %v", key, err)
 			continue
 		}
-		// NOTE (multi-account, task 1 of 8): the registry no longer assigns
-		// account ids, so a manifest naming an account by NAME can no longer
-		// materialize one — the id has to come from the bucket. Until task 4
-		// replaces this whole block with the accounts/<sqid>/account.json
-		// reader, a named account is only usable if it is already materialized;
-		// anything else falls through to ops.
-		accountOf[app] = m.Account
-		for i := range routes {
-			if routes[i].App != app || routes[i].Account == m.Account {
-				continue
-			}
-			if err := reg.SetAccount(routes[i].Host, m.Account); err != nil {
-				log.Printf("domains: stamp account on %s: %v", routes[i].Host, err)
-				continue
-			}
-			routes[i].Account = m.Account
+		// Three things must agree: the key path, the body's sqid, and the
+		// frozen encoding of the body's id. A manifest that disagrees with
+		// itself is a lie about identity — materializing it would put an
+		// account at a domain that stops resolving the moment anything
+		// recomputes the sqid — so it is skipped, loudly, never guessed at.
+		if m.Sqid != sqid || Sqid(m.ID) != sqid {
+			log.Printf("domains: skipping %s: sqid %q/%q is not Sqid(%d)=%q", key, sqid, m.Sqid, m.ID, Sqid(m.ID))
+			continue
 		}
+		if err := reg.PutAccount(m.ID, m.Sqid, m.Name); err != nil {
+			log.Printf("domains: materialize account %s: %v", sqid, err)
+			continue
+		}
+		known[sqid] = true
+	}
+
+	// --- 1b. app→account linkage, from the KEY PATH --------------------------
+	// apps/<sqid>/<app>/… says the app belongs to that account; a legacy
+	// unqualified apps/<app>/… belongs to ops until it is migrated. The two
+	// shapes are told apart by whether the first segment is a KNOWN account
+	// sqid, which is why the account set had to be read first — app names and
+	// account sqids live in different namespaces, so there is no ambiguity
+	// once the set is known.
+	accountOf := map[string]string{} // app -> account sqid
+	for _, key := range keys {
+		acct, app, _, ok := appKeyOwner(key, known)
+		if !ok {
+			continue
+		}
+		accountOf[app] = acct
+	}
+	for i := range routes {
+		if routes[i].App == "" {
+			continue // an app-less route (status page, bare proxy) has no account
+		}
+		acct := accountOf[routes[i].App]
+		if acct == "" {
+			acct = OpsSqid // no objects in the bucket yet: ops, like a console-less box
+		}
+		if routes[i].Account == acct {
+			continue
+		}
+		if err := reg.SetAccount(routes[i].Host, acct); err != nil {
+			log.Printf("domains: stamp account on %s: %v", routes[i].Host, err)
+			continue
+		}
+		routes[i].Account = acct
 	}
 
 	// --- 2. platform-domain minting ------------------------------------------
@@ -128,12 +172,7 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 			continue
 		}
 		acct := appAccount(routes, accountOf, app)
-		sq, err := accountSqid(reg, acct)
-		if err != nil {
-			log.Printf("domains: account id for %q: %v", acct, err)
-			continue
-		}
-		host := fmt.Sprintf("%s.%s.%s", app, sq, cfg.AppsDomain)
+		host := fmt.Sprintf("%s.%s.%s", app, acct, cfg.AppsDomain)
 		if byHost[host] {
 			continue // already minted — idempotent
 		}
@@ -155,7 +194,7 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 	// --- 3. canary hosts: mint for hostless pointers, remove for retired ----
 	canaryChannels := map[string]map[string]bool{} // app -> set of live canary/<name> channels
 	for _, key := range keys {
-		app, name, ok := canaryPointer(key)
+		app, name, ok := canaryPointer(key, known)
 		if !ok {
 			continue
 		}
@@ -175,11 +214,6 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 			continue
 		}
 		acct := appAccount(routes, accountOf, app)
-		sq, err := accountSqid(reg, acct)
-		if err != nil {
-			log.Printf("domains: account id for %q: %v", acct, err)
-			continue
-		}
 		src := firstReadyUpstream(routes, app)
 		if src == nil {
 			continue // app has nothing serving yet; the pointer waits
@@ -198,7 +232,7 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 			log.Printf("domains: canary channel %s for app %s has no host: minting one needs a per-host canary instance (carlos canary), not an alias to stable — skipping", channel, app)
 			continue
 		}
-		host := fmt.Sprintf("%s.%s.%s.%s", name, app, sq, cfg.AppsDomain)
+		host := fmt.Sprintf("%s.%s.%s.%s", name, app, acct, cfg.AppsDomain)
 		nr := mintedRoute(host, app, acct, *src)
 		nr.Channel = channel
 		nr.Canary = true
@@ -269,29 +303,69 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 	return nil
 }
 
-// manifestApp reports whether key is an account manifest (apps/<app>/
-// account.json, exactly one path level deep) and which app it names.
-func manifestApp(key string) (string, bool) {
-	rest, ok := strings.CutPrefix(key, "apps/")
+// OpsSqid is the built-in ops account's frozen sqid (registry id 1). Every
+// deployment has it, console or not.
+var OpsSqid = Sqid(1)
+
+// accountManifestSqid reports whether key is an account manifest
+// (accounts/<sqid>/account.json, exactly one path level deep) and which sqid
+// its PATH claims.
+func accountManifestSqid(key string) (string, bool) {
+	rest, ok := strings.CutPrefix(key, "accounts/")
 	if !ok {
 		return "", false
 	}
-	app, ok := strings.CutSuffix(rest, "/account.json")
-	if !ok || app == "" || strings.Contains(app, "/") {
+	sqid, ok := strings.CutSuffix(rest, "/account.json")
+	if !ok || sqid == "" || strings.Contains(sqid, "/") {
 		return "", false
 	}
-	return app, true
+	return sqid, true
 }
 
-// canaryPointer reports whether key is a canary channel pointer
-// (apps/<app>/channels/canary/<name>.json) and its app + canary name.
-func canaryPointer(key string) (app, name string, ok bool) {
+// appKeyOwner reads the app→account linkage straight out of a bucket key:
+// apps/<sqid>/<app>/… belongs to that account, apps/<app>/… is a legacy
+// unqualified key and belongs to ops until it is migrated. known is the set
+// of materialized account sqids — the only thing that tells the two shapes
+// apart, which is why accounts are read first.
+//
+// Keys with nothing after the app segment (apps/<app>) are not linkage: an
+// object sitting directly at the app prefix says nothing about ownership.
+// It also returns the app's key prefix, so callers can parse what comes after
+// it without re-deciding which of the two shapes they are looking at.
+func appKeyOwner(key string, known map[string]bool) (acct, app, prefix string, ok bool) {
 	rest, ok := strings.CutPrefix(key, "apps/")
+	if !ok {
+		return "", "", "", false
+	}
+	first, rest, ok := strings.Cut(rest, "/")
+	if !ok || first == "" {
+		return "", "", "", false
+	}
+	app, _, hasThird := strings.Cut(rest, "/")
+	// The one place the two namespaces can genuinely collide: an app whose
+	// NAME happens to equal a materialized account sqid (an app called "bab"
+	// on a legacy key). What follows disambiguates it — a qualified key's
+	// third segment is the app name, a legacy key's second segment is always
+	// one of the release plane's own words.
+	if !known[first] || app == "channels" || app == "releases" {
+		return OpsSqid, first, "apps/" + first + "/", true // apps/<app>/…
+	}
+	if !hasThird || app == "" { // apps/<sqid>/<app>/…
+		return "", "", "", false
+	}
+	return first, app, "apps/" + first + "/" + app + "/", true
+}
+
+// canaryPointer reports whether key is a canary channel pointer — qualified
+// (apps/<sqid>/<app>/channels/canary/<name>.json) or legacy
+// (apps/<app>/channels/canary/<name>.json) — and its app + canary name.
+func canaryPointer(key string, known map[string]bool) (app, name string, ok bool) {
+	_, app, prefix, ok := appKeyOwner(key, known)
 	if !ok {
 		return "", "", false
 	}
-	app, rest, ok = strings.Cut(rest, "/channels/canary/")
-	if !ok || app == "" || strings.Contains(app, "/") {
+	rest, ok := strings.CutPrefix(key, prefix+"channels/canary/")
+	if !ok {
 		return "", "", false
 	}
 	name, ok = strings.CutSuffix(rest, ".json")
@@ -333,9 +407,9 @@ func candidateApps(routes []registry.Route) []string {
 	return out
 }
 
-// appAccount is the account an app's domains mint under: the bucket
-// manifest's word first, else whatever the app's routes already carry, else
-// the built-in ops — a deployment with no console lives entirely there.
+// appAccount is the account sqid an app's domains mint under: what the bucket
+// key paths say first, else whatever the app's routes already carry, else the
+// built-in ops — a deployment with no console lives entirely there.
 func appAccount(routes []registry.Route, accountOf map[string]string, app string) string {
 	if a := accountOf[app]; a != "" {
 		return a
@@ -345,28 +419,7 @@ func appAccount(routes []registry.Route, accountOf map[string]string, app string
 			return rt.Account
 		}
 	}
-	return "ops"
-}
-
-// accountSqid resolves an account NAME to its frozen sqid by looking it up
-// among the accounts the bucket has already materialized. It never creates a
-// row: ids belong to the bucket (spec §1). An unknown name is an error, so
-// nothing ever mints under a guessed identity.
-//
-// NOTE (multi-account, task 1 of 8): task 4 replaces name-keyed lookup
-// entirely — the app→account linkage becomes the bucket key path, which
-// carries the sqid directly.
-func accountSqid(reg *registry.Registry, name string) (string, error) {
-	accts, err := reg.Accounts()
-	if err != nil {
-		return "", err
-	}
-	for _, a := range accts {
-		if a.Name == name {
-			return a.Sqid, nil
-		}
-	}
-	return "", fmt.Errorf("no account named %q is materialized", name)
+	return OpsSqid
 }
 
 // firstReadyUpstream picks the deterministic upstream a minted domain
