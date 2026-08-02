@@ -105,6 +105,11 @@ func PackDir(dir string) ([]byte, error) {
 // last pointer check) sits behind mu; requests serve from an immutable
 // per-version directory, so a swap never races a response in flight.
 type staticSite struct {
+	// acct is the account sqid whose bucket keys this app's objects live
+	// under — part of every key, and part of the cache path: app names are
+	// unique per ACCOUNT, so two accounts can both have a "docs" static site
+	// and their extracted trees must never share a directory.
+	acct         string
 	app, channel string
 	store        release.Store
 	pub          ed25519.PublicKey
@@ -125,6 +130,7 @@ func newStaticHandler(rt registry.Route, store release.Store, pub ed25519.Public
 		ch = "stable"
 	}
 	return &staticSite{
+		acct:     release.RouteAccount(rt),
 		app:      rt.App,
 		channel:  ch,
 		store:    store,
@@ -146,7 +152,13 @@ func (s *staticSite) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 // dir is where version's tree lives once extracted.
 func (s *staticSite) dir(version string) string {
-	return filepath.Join(s.cacheDir, s.app, version)
+	return filepath.Join(s.appDir(), version)
+}
+
+// appDir is this app's cache root, under its account: app names are unique
+// per ACCOUNT, so two accounts' "docs" sites must never share a tree.
+func (s *staticSite) appDir() string {
+	return filepath.Join(s.cacheDir, s.acct, s.app)
 }
 
 // currentDir returns the directory to serve this request from, re-resolving
@@ -160,7 +172,7 @@ func (s *staticSite) currentDir(ctx context.Context) (string, error) {
 	if s.version != "" && s.recheck > 0 && time.Since(s.checkedAt) < s.recheck {
 		return s.dir(s.version), nil
 	}
-	cp, err := release.Channel(ctx, s.store, s.pub, s.app, s.channel)
+	cp, err := release.Channel(ctx, s.store, s.pub, s.acct, s.app, s.channel)
 	if err != nil {
 		return s.stale(fmt.Errorf("resolve channel: %w", err))
 	}
@@ -200,7 +212,7 @@ func (s *staticSite) ensureExtracted(ctx context.Context, version string) error 
 	if _, err := os.Stat(dst); err == nil {
 		return nil // already staged by an earlier check (or a sibling handler)
 	}
-	m, err := release.GetManifest(ctx, s.store, s.app, version)
+	m, err := release.GetManifest(ctx, s.store, s.acct, s.app, version)
 	if err != nil {
 		return err
 	}
@@ -217,7 +229,9 @@ func (s *staticSite) ensureExtracted(ctx context.Context, version string) error 
 	if art == nil {
 		return fmt.Errorf("release %s/%s has no %s artifact", s.app, version, siteArtifactFile)
 	}
-	data, _, err := s.store.Get(ctx, release.ArtifactKey(s.app, version, art.File))
+	data, _, _, err := release.GetWithFallback(ctx, s.store,
+		release.ArtifactKey(s.acct, s.app, version, art.File),
+		release.LegacyArtifactKey(s.app, version, art.File))
 	if err != nil {
 		return err
 	}
@@ -229,7 +243,7 @@ func (s *staticSite) ensureExtracted(ctx context.Context, version string) error 
 	if int64(len(data)) != art.Size {
 		return fmt.Errorf("%s size mismatch (manifest %d, stored %d)", siteArtifactFile, art.Size, len(data))
 	}
-	appDir := filepath.Join(s.cacheDir, s.app)
+	appDir := s.appDir()
 	if err := os.MkdirAll(appDir, 0o755); err != nil {
 		return err
 	}
@@ -255,7 +269,7 @@ func (s *staticSite) ensureExtracted(ctx context.Context, version string) error 
 // (temp symlink + rename — the same swap versions.go's PointLive uses), so
 // anything looking at the cache dir sees the version flip as one atomic step.
 func (s *staticSite) pointCurrent(version string) error {
-	link := filepath.Join(s.cacheDir, s.app, "current")
+	link := filepath.Join(s.appDir(), "current")
 	tmp := link + ".tmp"
 	_ = os.Remove(tmp) // a leftover from a crashed swap
 	if err := os.Symlink(version, tmp); err != nil {

@@ -80,7 +80,7 @@ func e2eShipSite(t *testing.T, store release.Store, version string, files map[st
 		Schema: 1, App: "site", Version: version, Kind: "static",
 		Artifacts: map[string]release.Artifact{"site.tar.gz": {}},
 	}
-	if err := release.Ship(context.Background(), store, m, map[string][]byte{"site.tar.gz": tarball}); err != nil {
+	if err := release.Ship(context.Background(), store, release.OpsAccount, m, map[string][]byte{"site.tar.gz": tarball}); err != nil {
 		t.Fatalf("Ship site %s: %v", version, err)
 	}
 }
@@ -91,7 +91,7 @@ func e2eShipBinary(t *testing.T, store release.Store, version string, bin []byte
 		Schema: 1, App: "echoapp", Version: version, Kind: "binary",
 		Artifacts: map[string]release.Artifact{"echoapp": {}},
 	}
-	if err := release.Ship(context.Background(), store, m, map[string][]byte{"echoapp": bin}); err != nil {
+	if err := release.Ship(context.Background(), store, release.OpsAccount, m, map[string][]byte{"echoapp": bin}); err != nil {
 		t.Fatalf("Ship echoapp %s: %v", version, err)
 	}
 }
@@ -212,18 +212,18 @@ func TestEndToEndSmoke(t *testing.T) {
 
 	// Ship + promote the binary app and the static site to canary/x.
 	e2eShipBinary(t, store, "v1", binBytes)
-	if err := release.Promote(ctx, store, priv, "echoapp", "canary/x", "v1"); err != nil {
+	if err := release.Promote(ctx, store, priv, release.OpsAccount, "echoapp", "canary/x", "v1"); err != nil {
 		t.Fatalf("Promote echoapp v1: %v", err)
 	}
 	e2eShipSite(t, store, "v1", map[string]string{"index.html": "site v1", "docs/page.html": "docs v1"})
 	e2eShipSite(t, store, "v2", map[string]string{"index.html": "site v2"})
-	if err := release.Promote(ctx, store, priv, "site", "canary/x", "v1"); err != nil {
+	if err := release.Promote(ctx, store, priv, release.OpsAccount, "site", "canary/x", "v1"); err != nil {
 		t.Fatalf("Promote site v1: %v", err)
 	}
 
 	// The shipped binary release passes vet (boot check self-skips where the
 	// sandbox forbids unix listeners).
-	if probs := vet.Check(ctx, store, pub, "echoapp", "v1", true); len(probs) != 0 {
+	if probs := vet.Check(ctx, store, pub, release.OpsAccount, "echoapp", "v1", true); len(probs) != 0 {
 		t.Fatalf("vet.Check echoapp v1 = %v, want clean", probs)
 	}
 
@@ -308,16 +308,16 @@ func TestEndToEndSmoke(t *testing.T) {
 	}
 
 	// (3) Promote advances the served site; rollback swaps it back.
-	if err := release.Promote(ctx, store, priv, "site", "canary/x", "v2"); err != nil {
+	if err := release.Promote(ctx, store, priv, release.OpsAccount, "site", "canary/x", "v2"); err != nil {
 		t.Fatalf("Promote site v2: %v", err)
 	}
 	if code, body := e2eGet(t, srv.URL, "site.local", "/"); code != 200 || body != "site v2" {
 		t.Fatalf("after promote, GET site.local / = %d %q, want 200 %q", code, body, "site v2")
 	}
-	if err := release.Rollback(ctx, store, priv, "site", "canary/x"); err != nil {
+	if err := release.Rollback(ctx, store, priv, release.OpsAccount, "site", "canary/x"); err != nil {
 		t.Fatalf("Rollback site: %v", err)
 	}
-	cp, err := release.Channel(ctx, store, pub, "site", "canary/x")
+	cp, err := release.Channel(ctx, store, pub, release.OpsAccount, "site", "canary/x")
 	if err != nil {
 		t.Fatalf("Channel site after rollback: %v", err)
 	}
@@ -432,20 +432,20 @@ func TestEndToEndSmoke(t *testing.T) {
 	// then roll back; the pointer must return to v1 with v2 as the rollback
 	// target. (Applying the pointer on a box is host/agent territory.)
 	e2eShipBinary(t, store, "v2", binBytes)
-	if err := release.Promote(ctx, store, priv, "echoapp", "canary/x", "v2"); err != nil {
+	if err := release.Promote(ctx, store, priv, release.OpsAccount, "echoapp", "canary/x", "v2"); err != nil {
 		t.Fatalf("Promote echoapp v2: %v", err)
 	}
-	cp, err = release.Channel(ctx, store, pub, "echoapp", "canary/x")
+	cp, err = release.Channel(ctx, store, pub, release.OpsAccount, "echoapp", "canary/x")
 	if err != nil {
 		t.Fatalf("Channel echoapp: %v", err)
 	}
 	if cp.Version != "v2" || len(cp.History) == 0 || cp.History[0] != "v1" {
 		t.Fatalf("promoted pointer = %s (history %v), want v2 over v1", cp.Version, cp.History)
 	}
-	if err := release.Rollback(ctx, store, priv, "echoapp", "canary/x"); err != nil {
+	if err := release.Rollback(ctx, store, priv, release.OpsAccount, "echoapp", "canary/x"); err != nil {
 		t.Fatalf("Rollback echoapp: %v", err)
 	}
-	cp, err = release.Channel(ctx, store, pub, "echoapp", "canary/x")
+	cp, err = release.Channel(ctx, store, pub, release.OpsAccount, "echoapp", "canary/x")
 	if err != nil {
 		t.Fatalf("Channel echoapp after rollback: %v", err)
 	}

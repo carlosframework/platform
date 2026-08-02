@@ -80,7 +80,7 @@ func shipSite(t *testing.T, store release.Store, app, version string, files map[
 		Schema: 1, App: app, Version: version, Kind: "static",
 		Artifacts: map[string]release.Artifact{siteArtifactFile: {}},
 	}
-	if err := release.Ship(context.Background(), store, m, map[string][]byte{siteArtifactFile: tarball}); err != nil {
+	if err := release.Ship(context.Background(), store, release.OpsAccount, m, map[string][]byte{siteArtifactFile: tarball}); err != nil {
 		t.Fatalf("Ship %s %s: %v", app, version, err)
 	}
 }
@@ -98,7 +98,7 @@ func staticFixture(t *testing.T) (release.Store, string, ed25519.PrivateKey, *ht
 		"docs/page.html": "docs v1",
 		"style.css":      "body{}",
 	})
-	if err := release.Promote(context.Background(), store, priv, "site", "canary/x", "v1"); err != nil {
+	if err := release.Promote(context.Background(), store, priv, release.OpsAccount, "site", "canary/x", "v1"); err != nil {
 		t.Fatalf("Promote v1: %v", err)
 	}
 
@@ -140,7 +140,7 @@ func TestChannelAdvanceSwapsContent(t *testing.T) {
 	}
 
 	shipSite(t, store, "site", "v2", map[string]string{"index.html": "home v2"})
-	if err := release.Promote(context.Background(), store, priv, "site", "canary/x", "v2"); err != nil {
+	if err := release.Promote(context.Background(), store, priv, release.OpsAccount, "site", "canary/x", "v2"); err != nil {
 		t.Fatalf("Promote v2: %v", err)
 	}
 
@@ -159,7 +159,7 @@ func TestTamperedTarRejected(t *testing.T) {
 
 	// Corrupt the stored artifact bytes underneath the store (an attacker or
 	// bit-rot on the bucket): flip one byte in the middle of the tar.
-	artPath := filepath.Join(storeRoot, filepath.FromSlash(release.ArtifactKey("site", "v1", siteArtifactFile)))
+	artPath := filepath.Join(storeRoot, filepath.FromSlash(release.ArtifactKey(release.OpsAccount, "site", "v1", siteArtifactFile)))
 	raw, err := os.ReadFile(artPath)
 	if err != nil {
 		t.Fatalf("read stored artifact: %v", err)
@@ -204,7 +204,7 @@ func TestEdgeServesStaticRouteWhenEnabled(t *testing.T) {
 	store := release.NewDirStore(storeRoot)
 	priv, pub := testKeys(t)
 	shipSite(t, store, "site", "v1", map[string]string{"index.html": "via the edge"})
-	if err := release.Promote(context.Background(), store, priv, "site", "canary/x", "v1"); err != nil {
+	if err := release.Promote(context.Background(), store, priv, release.OpsAccount, "site", "canary/x", "v1"); err != nil {
 		t.Fatalf("Promote: %v", err)
 	}
 

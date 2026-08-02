@@ -505,7 +505,7 @@ func (s *Server) handleApps(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if len(apps) > 0 {
-		views, err := Assemble(s.cfg.Registry, s.cfg.Releases, s.cfg.ReleasePub, apps, s.cfg.EdgeIPs)
+		views, err := Assemble(s.cfg.Registry, s.cfg.Releases, s.cfg.ReleasePub, release.OpsAccount, apps, s.cfg.EdgeIPs)
 		if err != nil {
 			log.Printf("console: assemble: %v", err)
 			s.renderMessage(w, r, http.StatusInternalServerError, "Error", "Could not read platform state. Please try again.")
@@ -521,29 +521,35 @@ func (s *Server) handleApps(w http.ResponseWriter, r *http.Request) {
 // ownedApp gates the per-app pages and mutations: session required, and the
 // path's app must be owned by the signed-in address — not owned and
 // nonexistent look identical (404) on purpose.
-func (s *Server) ownedApp(w http.ResponseWriter, r *http.Request) (addr, raw, app string, ok bool) {
+//
+// acct is the account sqid whose bucket keys this app's objects live under.
+// Every route under this gate is still the account-less /apps/{app} shape, so
+// it is the built-in ops account for now; task 5 re-roots these handlers
+// under /a/{sqid}/ and the sqid comes from the path. Reads fall back to the
+// legacy unqualified keys either way, so nothing breaks in between.
+func (s *Server) ownedApp(w http.ResponseWriter, r *http.Request) (addr, raw, acct, app string, ok bool) {
 	addr, raw, sok := s.session(r)
 	if !sok {
 		http.Redirect(w, r, "/", http.StatusFound)
-		return "", "", "", false
+		return "", "", "", "", false
 	}
 	app = r.PathValue("app")
 	apps, err := s.store.AppsFor(addr)
 	if err != nil {
 		s.renderMessage(w, r, http.StatusInternalServerError, "Error", "Could not read your apps. Please try again.")
-		return "", "", "", false
+		return "", "", "", "", false
 	}
 	for _, a := range apps {
 		if a == app {
-			return addr, raw, app, true
+			return addr, raw, release.OpsAccount, app, true
 		}
 	}
 	s.renderMessage(w, r, http.StatusNotFound, "Not found", "No such app here.")
-	return "", "", "", false
+	return "", "", "", "", false
 }
 
 func (s *Server) handleApp(w http.ResponseWriter, r *http.Request) {
-	addr, raw, app, ok := s.ownedApp(w, r)
+	addr, raw, acct, app, ok := s.ownedApp(w, r)
 	if !ok {
 		return
 	}
@@ -551,7 +557,7 @@ func (s *Server) handleApp(w http.ResponseWriter, r *http.Request) {
 	// feature existed (or CLI-granted ones): best-effort, on the OWNER's own
 	// first view — ownedApp above already proved the viewer owns this app.
 	s.ensureAccountManifest(r.Context(), app, addr)
-	views, err := Assemble(s.cfg.Registry, s.cfg.Releases, s.cfg.ReleasePub, []string{app}, s.cfg.EdgeIPs)
+	views, err := Assemble(s.cfg.Registry, s.cfg.Releases, s.cfg.ReleasePub, acct, []string{app}, s.cfg.EdgeIPs)
 	if err != nil || len(views) != 1 {
 		log.Printf("console: assemble %s: %v", app, err)
 		s.renderMessage(w, r, http.StatusInternalServerError, "Error", "Could not read platform state. Please try again.")
@@ -559,7 +565,7 @@ func (s *Server) handleApp(w http.ResponseWriter, r *http.Request) {
 	}
 	p := page{Title: app, Address: addr, CSRF: raw, Detail: &views[0], CanPromote: s.cfg.Key != nil}
 	p.Flash, p.FlashErr = s.takeFlash(w, r)
-	versions, err := Versions(s.cfg.Releases, app)
+	versions, err := Versions(s.cfg.Releases, acct, app)
 	if err != nil {
 		log.Printf("console: versions %s: %v", app, err)
 		p.FlashErr = "Could not list this app's releases."
@@ -677,12 +683,24 @@ func (s *Server) handleNewApp(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
-	if keys, err := s.cfg.Releases.List(ctx, "apps/"+name+"/"); err != nil {
-		fail("Could not check the release store. Please try again.")
-		return
-	} else if len(keys) > 0 {
-		fail("That name is taken.")
-		return
+	// Both prefixes: the account-qualified one a migrated app writes to, and
+	// the legacy unqualified one an unmigrated app's objects are still at.
+	// Missing the legacy prefix here would hand out a name whose releases
+	// already exist — which is precisely the "orphan bucket objects" case this
+	// check was added for.
+	for _, prefix := range []string{
+		release.AppPrefix(release.OpsAccount, name),
+		release.LegacyAppPrefix(name),
+	} {
+		keys, err := s.cfg.Releases.List(ctx, prefix)
+		if err != nil {
+			fail("Could not check the release store. Please try again.")
+			return
+		}
+		if len(keys) > 0 {
+			fail("That name is taken.")
+			return
+		}
 	}
 	created, err := s.store.CreateApp(name, addr, time.Now())
 	if err != nil {
@@ -711,7 +729,7 @@ func (s *Server) handleNewApp(w http.ResponseWriter, r *http.Request) {
 
 // handlePromote points a channel at a shipped version, from the app page.
 func (s *Server) handlePromote(w http.ResponseWriter, r *http.Request) {
-	addr, raw, app, ok := s.ownedApp(w, r)
+	addr, raw, acct, app, ok := s.ownedApp(w, r)
 	if !ok {
 		return
 	}
@@ -743,11 +761,11 @@ func (s *Server) handlePromote(w http.ResponseWriter, r *http.Request) {
 		back("err", "Invalid version.")
 		return
 	}
-	if _, err := release.GetManifest(ctx, s.cfg.Releases, app, version); err != nil {
+	if _, err := release.GetManifest(ctx, s.cfg.Releases, acct, app, version); err != nil {
 		back("err", "Version "+version+" is not a shipped release of "+app+".")
 		return
 	}
-	if err := release.Promote(ctx, s.cfg.Releases, s.cfg.Key, app, channel, version); err != nil {
+	if err := release.Promote(ctx, s.cfg.Releases, s.cfg.Key, acct, app, channel, version); err != nil {
 		log.Printf("console: promote %s %s -> %s: %v", app, version, channel, err)
 		back("err", "Promote failed: "+err.Error())
 		return
@@ -762,7 +780,7 @@ func (s *Server) handlePromote(w http.ResponseWriter, r *http.Request) {
 
 // handleRollback swaps a channel back to its previous version.
 func (s *Server) handleRollback(w http.ResponseWriter, r *http.Request) {
-	addr, raw, app, ok := s.ownedApp(w, r)
+	addr, raw, acct, app, ok := s.ownedApp(w, r)
 	if !ok {
 		return
 	}
@@ -786,7 +804,7 @@ func (s *Server) handleRollback(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
-	cur, err := release.Channel(ctx, s.cfg.Releases, s.cfg.ReleasePub, app, channel)
+	cur, err := release.Channel(ctx, s.cfg.Releases, s.cfg.ReleasePub, acct, app, channel)
 	if err != nil {
 		back("err", "Could not read channel "+channel+".")
 		return
@@ -796,7 +814,7 @@ func (s *Server) handleRollback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	target := cur.History[0]
-	if err := release.Rollback(ctx, s.cfg.Releases, s.cfg.Key, app, channel); err != nil {
+	if err := release.Rollback(ctx, s.cfg.Releases, s.cfg.Key, acct, app, channel); err != nil {
 		log.Printf("console: rollback %s %s: %v", app, channel, err)
 		back("err", "Rollback failed: "+err.Error())
 		return
@@ -848,7 +866,7 @@ func (s *Server) channelHosts(app, channel string) ([]string, error) {
 // pointed at a chosen shipped version. Canary channels bypass bake by
 // design, so the canary serves the moment a host follows its channel.
 func (s *Server) handleNewCanary(w http.ResponseWriter, r *http.Request) {
-	addr, raw, app, ok := s.ownedApp(w, r)
+	addr, raw, acct, app, ok := s.ownedApp(w, r)
 	if !ok {
 		return
 	}
@@ -878,20 +896,20 @@ func (s *Server) handleNewCanary(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
-	if _, err := release.GetManifest(ctx, s.cfg.Releases, app, version); err != nil {
+	if _, err := release.GetManifest(ctx, s.cfg.Releases, acct, app, version); err != nil {
 		back("err", "Version "+version+" is not a shipped release of "+app+".")
 		return
 	}
 	// New means new: an existing canary is promoted to (releases table) or
 	// retired, never quietly re-created.
-	if _, _, err := s.cfg.Releases.Get(ctx, release.ChannelKey(app, channel)); err == nil {
+	if _, _, err := s.cfg.Releases.Get(ctx, release.ChannelKey(acct, app, channel)); err == nil {
 		back("err", "Canary "+name+" already exists — promote to it from the releases table, or retire it first.")
 		return
 	} else if !errors.Is(err, os.ErrNotExist) {
 		back("err", "Could not check the release store. Please try again.")
 		return
 	}
-	if err := release.Promote(ctx, s.cfg.Releases, s.cfg.Key, app, channel, version); err != nil {
+	if err := release.Promote(ctx, s.cfg.Releases, s.cfg.Key, acct, app, channel, version); err != nil {
 		log.Printf("console: canary %s %s -> %s: %v", app, version, channel, err)
 		back("err", "Creating the canary failed: "+err.Error())
 		return
@@ -910,7 +928,7 @@ func (s *Server) handleNewCanary(w http.ResponseWriter, r *http.Request) {
 // handleRetireCanary removes a canary's channel pointer. Shipped releases
 // are untouched — retirement un-points, it never deletes bits.
 func (s *Server) handleRetireCanary(w http.ResponseWriter, r *http.Request) {
-	addr, raw, app, ok := s.ownedApp(w, r)
+	addr, raw, acct, app, ok := s.ownedApp(w, r)
 	if !ok {
 		return
 	}
@@ -949,7 +967,7 @@ func (s *Server) handleRetireCanary(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
-	key := release.ChannelKey(app, channel)
+	key := release.ChannelKey(acct, app, channel)
 	if _, _, err := s.cfg.Releases.Get(ctx, key); errors.Is(err, os.ErrNotExist) {
 		back("err", "No canary named "+name+" here.")
 		return

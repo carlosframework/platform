@@ -56,17 +56,17 @@ func TestRollbackNeverBakes(t *testing.T) {
 	s := NewDirStore(t.TempDir())
 	ctx := context.Background()
 	priv, pub := testKeys(t)
-	shipRelease(t, s, "myapp", "v1", "linux-amd64", []byte("one"))
-	shipRelease(t, s, "myapp", "v2", "linux-amd64", []byte("two"))
+	shipRelease(t, s, "bab", "myapp", "v1", "linux-amd64", []byte("one"))
+	shipRelease(t, s, "bab", "myapp", "v2", "linux-amd64", []byte("two"))
 
 	st := LoadFirstSeen(filepath.Join(t.TempDir(), "first-seen.json"))
 	t0 := time.Now()
 
 	// v1 promoted to stable; the box first sees it at t0, bakes, installs.
-	if err := Promote(ctx, s, priv, "myapp", "stable", "v1"); err != nil {
+	if err := Promote(ctx, s, priv, "bab", "myapp", "stable", "v1"); err != nil {
 		t.Fatalf("Promote v1: %v", err)
 	}
-	ptr, err := Channel(ctx, s, pub, "myapp", "stable")
+	ptr, err := Channel(ctx, s, pub, "bab", "myapp", "stable")
 	if err != nil {
 		t.Fatalf("Channel: %v", err)
 	}
@@ -74,10 +74,10 @@ func TestRollbackNeverBakes(t *testing.T) {
 
 	// Time passes; v1's window elapses; v2 is promoted and first seen NOW.
 	t1 := t0.Add(pastStableHold)
-	if err := Promote(ctx, s, priv, "myapp", "stable", "v2"); err != nil {
+	if err := Promote(ctx, s, priv, "bab", "myapp", "stable", "v2"); err != nil {
 		t.Fatalf("Promote v2: %v", err)
 	}
-	ptr, _ = Channel(ctx, s, pub, "myapp", "stable")
+	ptr, _ = Channel(ctx, s, pub, "bab", "myapp", "stable")
 	st.Observe("myapp", "stable", ptr.Version, t1)
 	if hold := Hold(st, "myapp", "stable", ptr.Version, DefaultHolds, false, t1); hold == "" {
 		t.Fatalf("fresh v2 not held")
@@ -86,10 +86,10 @@ func TestRollbackNeverBakes(t *testing.T) {
 	// v2 turns out bad — rollback. The pointer is back at v1, and v1 applies
 	// IMMEDIATELY: its first-seen record is t0, long past the hold. Observe
 	// must not reset it.
-	if err := Rollback(ctx, s, priv, "myapp", "stable"); err != nil {
+	if err := Rollback(ctx, s, priv, "bab", "myapp", "stable"); err != nil {
 		t.Fatalf("Rollback: %v", err)
 	}
-	ptr, err = Channel(ctx, s, pub, "myapp", "stable")
+	ptr, err = Channel(ctx, s, pub, "bab", "myapp", "stable")
 	if err != nil {
 		t.Fatalf("Channel after rollback: %v", err)
 	}

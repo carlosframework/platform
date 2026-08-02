@@ -94,7 +94,7 @@ func newConsoleFixtureWith(t *testing.T, withKey bool, wrap func(release.Store) 
 // channelVersion reads a channel pointer straight from the bucket.
 func (fx *consoleFixture) channelVersion(t *testing.T, app, channel string) *release.ChannelPointer {
 	t.Helper()
-	p, err := release.Channel(context.Background(), fx.rel, fx.pub, app, channel)
+	p, err := release.Channel(context.Background(), fx.rel, fx.pub, release.OpsAccount, app, channel)
 	if err != nil {
 		t.Fatalf("channel %s/%s: %v", app, channel, err)
 	}
@@ -418,7 +418,7 @@ func TestCreateApp(t *testing.T) {
 
 	// A second user cannot claim the same name, a CLI-granted app, or an
 	// app with releases already in the bucket — all the same "taken".
-	if err := release.Ship(context.Background(), fx.rel, release.Manifest{
+	if err := release.Ship(context.Background(), fx.rel, release.OpsAccount, release.Manifest{
 		Schema: 1, App: "orphan", Version: "v1", Kind: "binary",
 		Artifacts: map[string]release.Artifact{"linux-amd64": {File: "orphan"}},
 	}, map[string][]byte{"linux-amd64": []byte("bin")}); err != nil {
@@ -688,10 +688,10 @@ func TestRetireCanary(t *testing.T) {
 	if status != http.StatusSeeOther || loc != "/apps/kass" {
 		t.Fatalf("retire = %d -> %q", status, loc)
 	}
-	if _, _, err := fx.rel.Get(context.Background(), release.ChannelKey("kass", "canary/x")); !errors.Is(err, os.ErrNotExist) {
+	if _, _, err := fx.rel.Get(context.Background(), release.ChannelKey(release.OpsAccount, "kass", "canary/x")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("canary/x pointer still present: %v", err)
 	}
-	if _, err := release.GetManifest(context.Background(), fx.rel, "kass", "v2"); err != nil {
+	if _, err := release.GetManifest(context.Background(), fx.rel, release.OpsAccount, "kass", "v2"); err != nil {
 		t.Fatalf("retire touched a shipped release: %v", err)
 	}
 	_, _, body := get(t, c, fx.ts.URL+"/apps/kass")

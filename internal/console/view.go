@@ -144,7 +144,7 @@ func openRegistry(path string) (*registry.Registry, error) {
 // pub, Domains rows with guidance targeting edgeIPs (nil = unknown). Every
 // app in apps gets an AppView, even an empty one; per-channel failures
 // degrade to ChannelView.Err.
-func Assemble(regPath string, s release.Store, pub ed25519.PublicKey, apps []string, edgeIPs []string) ([]AppView, error) {
+func Assemble(regPath string, s release.Store, pub ed25519.PublicKey, acct string, apps []string, edgeIPs []string) ([]AppView, error) {
 	ctx := context.Background()
 	reg, err := openRegistry(regPath)
 	if err != nil {
@@ -177,7 +177,7 @@ func Assemble(regPath string, s release.Store, pub ed25519.PublicKey, apps []str
 			continue
 		}
 		seen[app] = true
-		channels := assembleChannels(ctx, s, pub, app, now)
+		channels := assembleChannels(ctx, s, pub, acct, app, now)
 		out = append(out, AppView{
 			App:      app,
 			Routes:   byApp[app], // List orders by host already
@@ -214,10 +214,12 @@ func assembleCanaries(channels []ChannelView, routes []RouteView) []CanaryView {
 	return out
 }
 
-// assembleChannels lists apps/<app>/channels/ and resolves each pointer.
-func assembleChannels(ctx context.Context, s release.Store, pub ed25519.PublicKey, app string, now time.Time) []ChannelView {
-	prefix := "apps/" + app + "/channels/"
-	keys, err := s.List(ctx, prefix)
+// assembleChannels lists the app's channel pointers — account-qualified,
+// falling back to the legacy unqualified prefix for an app that hasn't been
+// migrated yet — and resolves each one.
+func assembleChannels(ctx context.Context, s release.Store, pub ed25519.PublicKey, acct, app string, now time.Time) []ChannelView {
+	keys, prefix, _, err := release.ListWithFallback(ctx, s,
+		release.ChannelsPrefix(acct, app), release.LegacyChannelsPrefix(app))
 	if err != nil {
 		return []ChannelView{{Name: "(all)", Err: "listing channels: " + err.Error()}}
 	}
@@ -232,7 +234,7 @@ func assembleChannels(ctx context.Context, s release.Store, pub ed25519.PublicKe
 	sort.Strings(names)
 	var out []ChannelView
 	for _, name := range names {
-		p, err := release.Channel(ctx, s, pub, app, name)
+		p, err := release.Channel(ctx, s, pub, acct, app, name)
 		if err != nil {
 			out = append(out, ChannelView{Name: name, Err: err.Error()})
 			continue
@@ -280,10 +282,10 @@ const versionsCap = 20
 // apps/<app>/releases/ with each manifest's kind and build stamp — newest
 // first by built_at (best effort: RFC3339 parses win, then version string),
 // capped at versionsCap. Unreadable manifests degrade to a row error.
-func Versions(s release.Store, app string) ([]VersionView, error) {
+func Versions(s release.Store, acct, app string) ([]VersionView, error) {
 	ctx := context.Background()
-	prefix := "apps/" + app + "/releases/"
-	keys, err := s.List(ctx, prefix)
+	keys, prefix, _, err := release.ListWithFallback(ctx, s,
+		release.ReleasesPrefix(acct, app), release.LegacyReleasesPrefix(app))
 	if err != nil {
 		return nil, err
 	}
@@ -295,7 +297,7 @@ func Versions(s release.Store, app string) ([]VersionView, error) {
 			continue
 		}
 		seen[v] = true
-		m, err := release.GetManifest(ctx, s, app, v)
+		m, err := release.GetManifest(ctx, s, acct, app, v)
 		if err != nil {
 			out = append(out, VersionView{Version: v, Err: err.Error()})
 			continue

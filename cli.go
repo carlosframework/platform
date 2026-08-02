@@ -158,6 +158,17 @@ func runInstances(args []string) {
 	w.Flush()
 }
 
+// accountFlag registers the -account flag every app verb carries. It holds
+// the account SQID the app's bucket keys live under, defaulting to the
+// built-in ops account so a single-tenant deployment never types it.
+//
+// Task 6 makes this accept a name as well (resolved against the registry);
+// today the value is used verbatim, and reads fall back to the legacy
+// unqualified keys, so an unmigrated app keeps working either way.
+func accountFlag(fs *flag.FlagSet) *string {
+	return fs.String("account", release.OpsAccount, "account sqid the app belongs to")
+}
+
 func openStore() release.Store {
 	if b := os.Getenv("CARLOS_DEPLOYMENT_BUCKET"); b != "" {
 		s, err := release.NewS3Store(context.Background(), b)
@@ -192,6 +203,7 @@ func publicKey() ed25519.PublicKey {
 func runShip(args []string) {
 	fs := flag.NewFlagSet("ship", flag.ExitOnError)
 	app := fs.String("app", "", "app name")
+	acct := accountFlag(fs)
 	kind := fs.String("kind", "binary", "binary | static")
 	ver := fs.String("version", "", "version (git short sha)")
 	target := fs.String("target", "linux-arm64", "GOOS-GOARCH the binary was built for (binary kind, single file)")
@@ -241,7 +253,7 @@ func runShip(args []string) {
 		BuiltBy: "carlos " + version.Build, BuiltAt: time.Now().UTC().Format(time.RFC3339),
 		Artifacts: arts,
 	}
-	if err := release.Ship(context.Background(), openStore(), m, files); err != nil {
+	if err := release.Ship(context.Background(), openStore(), *acct, m, files); err != nil {
 		log.Fatal(err)
 	}
 	fmt.Printf("shipped %s %s (%d artifacts)\n", *app, *ver, len(files))
@@ -250,11 +262,12 @@ func runShip(args []string) {
 func runPromote(args []string) {
 	fs := flag.NewFlagSet("promote", flag.ExitOnError)
 	app := fs.String("app", "", "app name")
+	acct := accountFlag(fs)
 	fs.Parse(args)
 	if *app == "" || fs.NArg() != 2 {
 		log.Fatal("usage: carlos promote -app <a> <version> <channel>")
 	}
-	if err := release.Promote(context.Background(), openStore(), signingKey(), *app, fs.Arg(1), fs.Arg(0)); err != nil {
+	if err := release.Promote(context.Background(), openStore(), signingKey(), *acct, *app, fs.Arg(1), fs.Arg(0)); err != nil {
 		log.Fatal(err)
 	}
 	fmt.Printf("promoted %s %s -> %s\n", *app, fs.Arg(0), fs.Arg(1))
@@ -263,12 +276,14 @@ func runPromote(args []string) {
 func runChannels(args []string) {
 	fs := flag.NewFlagSet("channels", flag.ExitOnError)
 	app := fs.String("app", "", "app name")
+	acct := accountFlag(fs)
 	fs.Parse(args)
 	if *app == "" {
-		log.Fatal("usage: carlos channels -app <a>")
+		log.Fatal("usage: carlos channels -app <a> [-account <sqid-or-name>]")
 	}
 	s := openStore()
-	keys, err := s.List(context.Background(), "apps/"+*app+"/channels/")
+	keys, prefix, _, err := release.ListWithFallback(context.Background(), s,
+		release.ChannelsPrefix(*acct, *app), release.LegacyChannelsPrefix(*app))
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -276,8 +291,8 @@ func runChannels(args []string) {
 	w := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
 	fmt.Fprintln(w, "CHANNEL\tVERSION\tPROMOTED")
 	for _, k := range keys {
-		name := strings.TrimSuffix(strings.TrimPrefix(k, "apps/"+*app+"/channels/"), ".json")
-		cp, err := release.Channel(context.Background(), s, pub, *app, name)
+		name := strings.TrimSuffix(strings.TrimPrefix(k, prefix), ".json")
+		cp, err := release.Channel(context.Background(), s, pub, *acct, *app, name)
 		if err != nil {
 			fmt.Fprintf(w, "%s\tERROR: %v\t\n", name, err)
 			continue
@@ -290,11 +305,12 @@ func runChannels(args []string) {
 func runRollback(args []string) {
 	fs := flag.NewFlagSet("rollback", flag.ExitOnError)
 	app := fs.String("app", "", "app name")
+	acct := accountFlag(fs)
 	fs.Parse(args)
 	if *app == "" || fs.NArg() != 1 {
 		log.Fatal("usage: carlos rollback -app <a> <channel>")
 	}
-	if err := release.Rollback(context.Background(), openStore(), signingKey(), *app, fs.Arg(0)); err != nil {
+	if err := release.Rollback(context.Background(), openStore(), signingKey(), *acct, *app, fs.Arg(0)); err != nil {
 		log.Fatal(err)
 	}
 	fmt.Printf("rolled back %s %s\n", *app, fs.Arg(0))

@@ -36,8 +36,8 @@ func TestPassRepointsAwakeAndHibernating(t *testing.T) {
 	reg := testRegistry(t)
 
 	// canary/* has no bake window, so the pass applies immediately.
-	shipRelease(t, s, "myapp", "v1", adoptPlatform, []byte("build one"))
-	if err := Promote(ctx, s, priv, "myapp", "canary/x", "v1"); err != nil {
+	shipRelease(t, s, "bab", "myapp", "v1", adoptPlatform, []byte("build one"))
+	if err := Promote(ctx, s, priv, "bab", "myapp", "canary/x", "v1"); err != nil {
 		t.Fatalf("Promote: %v", err)
 	}
 	addRoute(t, reg, "awake.example.com", "myapp", "canary/x", false)
@@ -78,8 +78,8 @@ func TestPassPoisonedBuildSkipsRemainingHosts(t *testing.T) {
 	reg := testRegistry(t)
 
 	// Both hosts start on v1 (staged locally), channel head moves to v2.
-	shipRelease(t, s, "myapp", "v1", adoptPlatform, []byte("good"))
-	shipRelease(t, s, "myapp", "v2", adoptPlatform, []byte("bad"))
+	shipRelease(t, s, "bab", "myapp", "v1", adoptPlatform, []byte("good"))
+	shipRelease(t, s, "bab", "myapp", "v2", adoptPlatform, []byte("bad"))
 	if err := StageArtifact(opt, "v1", "myapp", []byte("good")); err != nil {
 		t.Fatal(err)
 	}
@@ -89,7 +89,7 @@ func TestPassPoisonedBuildSkipsRemainingHosts(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := Promote(ctx, s, priv, "myapp", "canary/x", "v2"); err != nil {
+	if err := Promote(ctx, s, priv, "bab", "myapp", "canary/x", "v2"); err != nil {
 		t.Fatalf("Promote v2: %v", err)
 	}
 
@@ -118,8 +118,8 @@ func TestPassStableHeldByBakeWindow(t *testing.T) {
 	opt := t.TempDir()
 	reg := testRegistry(t)
 
-	shipRelease(t, s, "myapp", "v1", adoptPlatform, []byte("bin"))
-	if err := Promote(ctx, s, priv, "myapp", "stable", "v1"); err != nil {
+	shipRelease(t, s, "bab", "myapp", "v1", adoptPlatform, []byte("bin"))
+	if err := Promote(ctx, s, priv, "bab", "myapp", "stable", "v1"); err != nil {
 		t.Fatalf("Promote: %v", err)
 	}
 	addRoute(t, reg, "h.example.com", "myapp", "", false) // "" = stable
@@ -147,8 +147,8 @@ func TestPassSkipsUnadoptableRoutes(t *testing.T) {
 	opt := t.TempDir()
 	reg := testRegistry(t)
 
-	shipRelease(t, s, "myapp", "v1", adoptPlatform, []byte("bin"))
-	if err := Promote(ctx, s, priv, "myapp", "canary/x", "v1"); err != nil {
+	shipRelease(t, s, "bab", "myapp", "v1", adoptPlatform, []byte("bin"))
+	if err := Promote(ctx, s, priv, "bab", "myapp", "canary/x", "v1"); err != nil {
 		t.Fatalf("Promote: %v", err)
 	}
 	// A static route, an app-less instance, and a mid-provision instance:
@@ -184,8 +184,8 @@ func TestPassSkipsPlatformMintedRoutes(t *testing.T) {
 	opt := t.TempDir()
 	reg := testRegistry(t)
 
-	shipRelease(t, s, "myapp", "v1", adoptPlatform, []byte("bin"))
-	if err := Promote(ctx, s, priv, "myapp", "canary/x", "v1"); err != nil {
+	shipRelease(t, s, "bab", "myapp", "v1", adoptPlatform, []byte("bin"))
+	if err := Promote(ctx, s, priv, "bab", "myapp", "canary/x", "v1"); err != nil {
 		t.Fatalf("Promote: %v", err)
 	}
 	// The canonical route and its platform alias, identical but for the flag.
@@ -228,8 +228,8 @@ func TestPassMissingPlatformArtifactSkips(t *testing.T) {
 
 	// Shipped for some other platform only: this box must skip, never
 	// install the wrong arch.
-	shipRelease(t, s, "myapp", "v1", "plan9-mips", []byte("bin"))
-	if err := Promote(ctx, s, priv, "myapp", "canary/x", "v1"); err != nil {
+	shipRelease(t, s, "bab", "myapp", "v1", "plan9-mips", []byte("bin"))
+	if err := Promote(ctx, s, priv, "bab", "myapp", "canary/x", "v1"); err != nil {
 		t.Fatalf("Promote: %v", err)
 	}
 	addRoute(t, reg, "h.example.com", "myapp", "canary/x", false)

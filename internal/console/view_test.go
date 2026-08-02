@@ -82,14 +82,14 @@ func buildFixtures(t *testing.T) (regPath string, store release.Store, priv ed25
 			Schema: 1, App: "kass", Version: v, Kind: "binary", BuiltAt: builtAt[v],
 			Artifacts: map[string]release.Artifact{"linux-amd64": {File: "kass"}},
 		}
-		if err := release.Ship(ctx, store, m, map[string][]byte{"linux-amd64": []byte("binary " + v)}); err != nil {
+		if err := release.Ship(ctx, store, release.OpsAccount, m, map[string][]byte{"linux-amd64": []byte("binary " + v)}); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if err := release.Promote(ctx, store, priv, "kass", "stable", "v1"); err != nil {
+	if err := release.Promote(ctx, store, priv, release.OpsAccount, "kass", "stable", "v1"); err != nil {
 		t.Fatal(err)
 	}
-	if err := release.Promote(ctx, store, priv, "kass", "canary/x", "v2"); err != nil {
+	if err := release.Promote(ctx, store, priv, release.OpsAccount, "kass", "canary/x", "v2"); err != nil {
 		t.Fatal(err)
 	}
 	return regPath, store, priv, pub
@@ -108,7 +108,7 @@ func findChannel(t *testing.T, chans []ChannelView, name string) ChannelView {
 
 func TestAssemble(t *testing.T) {
 	regPath, store, _, pub := buildFixtures(t)
-	views, err := Assemble(regPath, store, pub, []string{"kass"}, nil)
+	views, err := Assemble(regPath, store, pub, release.OpsAccount, []string{"kass"}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -164,7 +164,7 @@ func TestAssembleCanaries(t *testing.T) {
 		Status: "ready", App: "kass", Channel: "canary/x", Canary: true}); err != nil {
 		t.Fatal(err)
 	}
-	views, err := Assemble(regPath, store, pub, []string{"kass"}, nil)
+	views, err := Assemble(regPath, store, pub, release.OpsAccount, []string{"kass"}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -186,7 +186,7 @@ func TestAssembleCanaries(t *testing.T) {
 
 func TestAssembleFiltersToGivenApps(t *testing.T) {
 	regPath, store, _, pub := buildFixtures(t)
-	views, err := Assemble(regPath, store, pub, []string{"kass"}, nil)
+	views, err := Assemble(regPath, store, pub, release.OpsAccount, []string{"kass"}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -204,7 +204,7 @@ func TestAssembleFiltersToGivenApps(t *testing.T) {
 
 func TestAssembleEmptyAppStillListed(t *testing.T) {
 	regPath, store, _, pub := buildFixtures(t)
-	views, err := Assemble(regPath, store, pub, []string{"ghost", "kass"}, nil)
+	views, err := Assemble(regPath, store, pub, release.OpsAccount, []string{"ghost", "kass"}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -219,10 +219,10 @@ func TestAssembleEmptyAppStillListed(t *testing.T) {
 func TestAssembleDegradesBadChannel(t *testing.T) {
 	regPath, store, _, pub := buildFixtures(t)
 	// A garbage pointer must become one row's error, never a failed page.
-	if _, err := store.Put(context.Background(), "apps/kass/channels/beta.json", []byte("not a signed pointer"), ""); err != nil {
+	if _, err := store.Put(context.Background(), release.ChannelKey(release.OpsAccount, "kass", "beta"), []byte("not a signed pointer"), ""); err != nil {
 		t.Fatal(err)
 	}
-	views, err := Assemble(regPath, store, pub, []string{"kass"}, nil)
+	views, err := Assemble(regPath, store, pub, release.OpsAccount, []string{"kass"}, nil)
 	if err != nil {
 		t.Fatalf("Assemble must not fail on a bad channel: %v", err)
 	}
@@ -237,7 +237,7 @@ func TestAssembleDegradesBadChannel(t *testing.T) {
 
 func TestVersionsNewestFirst(t *testing.T) {
 	_, store, _, _ := buildFixtures(t)
-	vs, err := Versions(store, "kass")
+	vs, err := Versions(store, release.OpsAccount, "kass")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -254,10 +254,10 @@ func TestVersionsNewestFirst(t *testing.T) {
 
 func TestVersionsDegradesBadManifest(t *testing.T) {
 	_, store, _, _ := buildFixtures(t)
-	if _, err := store.Put(context.Background(), "apps/kass/releases/v3/manifest.json", []byte("junk"), ""); err != nil {
+	if _, err := store.Put(context.Background(), release.ManifestKey(release.OpsAccount, "kass", "v3"), []byte("junk"), ""); err != nil {
 		t.Fatal(err)
 	}
-	vs, err := Versions(store, "kass")
+	vs, err := Versions(store, release.OpsAccount, "kass")
 	if err != nil {
 		t.Fatalf("Versions must not fail on one bad manifest: %v", err)
 	}
@@ -274,7 +274,7 @@ func TestVersionsDegradesBadManifest(t *testing.T) {
 
 func TestVersionsEmptyApp(t *testing.T) {
 	_, store, _, _ := buildFixtures(t)
-	vs, err := Versions(store, "ghost")
+	vs, err := Versions(store, release.OpsAccount, "ghost")
 	if err != nil || len(vs) != 0 {
 		t.Fatalf("Versions(ghost) = %+v %v, want empty nil", vs, err)
 	}
