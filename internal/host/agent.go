@@ -690,4 +690,8 @@ func RunAdopt(args []string) {
 	if err := release.Pass(ctx, reg, store, pub, release.OptDir(), restartRoute); err != nil {
 		log.Fatalf("adopt: %v", err)
 	}
+
+	if routes, err := reg.List(); err == nil {
+		adviseBackingMismatches(routes)
+	}
 }

@@ -379,6 +379,7 @@ func runSecretsGenkey(args []string) {
 	fmt.Printf("CARLOS_SECRETS_KEY=%s\nCARLOS_SECRETS_PUBKEY=%s\n", priv, pub)
 	fmt.Fprintln(os.Stderr, "store the KEY in your secret manager and in every host's host.env; "+
 		"the PUBKEY can be held widely — it only encrypts")
-	fmt.Fprintln(os.Stderr, "note: config sync currently reaches unit-backed routes (carlos-app@) only; "+
-		"exec-backed routes keep their hand-staged env files")
+	fmt.Fprintln(os.Stderr, "note: config sync reaches unit-backed routes (carlos-app@) via the root adopt pass, "+
+		"and exec-backed instance routes via the agent's in-process loop (materialized to /data/<host>.config.env; "+
+		"the instance's own /data/<host>.env always wins conflicts)")
 }
