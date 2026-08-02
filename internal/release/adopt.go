@@ -39,9 +39,26 @@ var adoptPlatform = runtime.GOOS + "-" + runtime.GOARCH
 // hosts are processed AFTER every awake host, so an awake host discovers a
 // boot-broken build (and poisons it) before any sleeper is moved onto it.
 func Pass(ctx context.Context, reg *registry.Registry, s Store, pub ed25519.PublicKey, optDir string, restart func(host string) error) error {
+	return PassFilter(ctx, reg, s, pub, optDir, restart, nil)
+}
+
+// PassFilter is Pass narrowed to the routes extra additionally accepts
+// (nil extra makes it identical to Pass) — the seam a faster, narrower
+// sweep composes on top of the full one without duplicating the group
+// resolution, bake-clock, staging, or restart logic. Built for the
+// canary-only fast-adopt loop (internal/host/agent.go): canary channels
+// are individually created and inherently low-cardinality (one deliberate
+// rollout at a time, never the whole fleet — see bake.go's "canary/* has
+// no window"), so sweeping just them every few seconds instead of hourly
+// can't turn into a fleet-wide poll storm the way sweeping every route
+// that fast would.
+func PassFilter(ctx context.Context, reg *registry.Registry, s Store, pub ed25519.PublicKey, optDir string, restart func(host string) error, extra func(registry.Route) bool) error {
 	routes, err := reg.List()
 	if err != nil {
 		return err
+	}
+	adopts := func(rt registry.Route) bool {
+		return adoptable(rt) && (extra == nil || extra(rt))
 	}
 
 	// Resolve every distinct (Account, App, Channel) once. Verification
@@ -55,7 +72,7 @@ func Pass(ctx context.Context, reg *registry.Registry, s Store, pub ed25519.Publ
 	type groupKey struct{ acct, app, channel string }
 	pointers := map[groupKey]*ChannelPointer{}
 	for _, rt := range routes {
-		if !adoptable(rt) {
+		if !adopts(rt) {
 			continue
 		}
 		k := groupKey{RouteAccount(rt), rt.App, routeChannel(rt)}
@@ -102,7 +119,7 @@ func Pass(ctx context.Context, reg *registry.Registry, s Store, pub ed25519.Publ
 	// sleeper is moved onto it.
 	var hibernating []registry.Route
 	for _, rt := range routes {
-		if !adoptable(rt) {
+		if !adopts(rt) {
 			continue
 		}
 		if rt.Hibernate {

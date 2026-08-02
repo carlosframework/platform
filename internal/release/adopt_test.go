@@ -339,3 +339,34 @@ func TestPassMissingPlatformArtifactSkips(t *testing.T) {
 		t.Fatalf("live = %q, want unmoved (no artifact for this platform)", v)
 	}
 }
+
+func TestPassFilterOnlyTouchesRoutesExtraAccepts(t *testing.T) {
+	s := NewDirStore(t.TempDir())
+	ctx := context.Background()
+	priv, pub := testKeys(t)
+	opt := t.TempDir()
+	reg := testRegistry(t)
+
+	shipRelease(t, s, "myapp", "v1", adoptPlatform, []byte("build one"))
+	if err := Promote(ctx, s, priv, "myapp", "canary/x", "v1"); err != nil {
+		t.Fatalf("Promote canary/x: %v", err)
+	}
+	if err := Promote(ctx, s, priv, "myapp", "stable", "v1"); err != nil {
+		t.Fatalf("Promote stable: %v", err)
+	}
+	addRoute(t, reg, "canary.example.com", "myapp", "canary/x", false)
+	addRoute(t, reg, "stable.example.com", "myapp", "stable", false)
+
+	canaryOnly := func(rt registry.Route) bool { return rt.Channel == "canary/x" }
+	restart := func(string) error { return nil }
+	if err := PassFilter(ctx, reg, s, pub, opt, restart, canaryOnly); err != nil {
+		t.Fatalf("PassFilter: %v", err)
+	}
+
+	if v, _ := LiveVersion(opt, "canary.example.com"); v != "v1" {
+		t.Errorf("canary.example.com live = %q, want v1 (extra accepts it)", v)
+	}
+	if v, _ := LiveVersion(opt, "stable.example.com"); v != "" {
+		t.Errorf("stable.example.com live = %q, want unmoved — PassFilter must not touch a route extra rejects", v)
+	}
+}
