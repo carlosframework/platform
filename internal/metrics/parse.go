@@ -56,12 +56,16 @@ func ParseProcStat(text string) *CPUCounters {
 }
 
 // CPUFrac turns two /proc/stat readings into a fraction of CPU busy over the
-// interval between them. Both readings must be non-nil and cur.Total must
-// exceed prev.Total — counters that went backwards mean the box rebooted or
-// the reading is otherwise invalid, and reporting a fraction from that would
-// be a guess dressed up as a measurement, so it's nil instead.
+// interval between them. Both readings must be non-nil, cur.Total must
+// exceed prev.Total, and cur.Busy must not be behind prev.Busy — counters
+// that went backwards mean the box rebooted or the reading is otherwise
+// invalid, and reporting a fraction from that would be a guess dressed up as
+// a measurement, so it's nil instead. The Busy check matters on its own:
+// Total can still advance while Busy alone regresses, and since both are
+// unsigned, cur.Busy-prev.Busy would silently wrap into a huge garbage
+// value rather than go negative.
 func CPUFrac(prev, cur *CPUCounters) *float64 {
-	if prev == nil || cur == nil || cur.Total <= prev.Total {
+	if prev == nil || cur == nil || cur.Total <= prev.Total || cur.Busy < prev.Busy {
 		return nil
 	}
 	frac := float64(cur.Busy-prev.Busy) / float64(cur.Total-prev.Total)

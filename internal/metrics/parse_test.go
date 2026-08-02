@@ -34,6 +34,14 @@ func TestCPUFrac(t *testing.T) {
 	if CPUFrac(cur, prev) != nil { // counters went backwards (reboot) — no guess
 		t.Fatal("backwards counters must be nil")
 	}
+
+	// Total advances but Busy alone regresses: uint64 subtraction of
+	// cur.Busy-prev.Busy would wrap into a huge garbage value instead of
+	// going negative, so this must be caught explicitly, not just inferred
+	// from the Total check.
+	if got := CPUFrac(&CPUCounters{Busy: 500, Total: 1000}, &CPUCounters{Busy: 100, Total: 1100}); got != nil {
+		t.Fatalf("Busy regressing while Total advances must be nil, got %v", *got)
+	}
 }
 
 func TestParseLoadAvg(t *testing.T) {
