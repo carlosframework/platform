@@ -13,7 +13,8 @@ in §8 — which is what currently blocks enabling `PLATFORM_APPS_DOMAIN`.
 
 An **account** is `{id, sqid, name, created_at}`:
 
-- **`id`** — a random 40-bit integer minted at creation. Not sequential.
+- **`id`** — the next free integer, allocated at creation by a create-only
+  write into the bucket (§ "Durable identity"). Never a registry row number.
 - **`sqid`** — the frozen encoder (`internal/domains`) over that id; the
   account's public identity, appearing in every platform domain
   (`kass.<sqid>.oncarlos.com`) and every bucket key.
@@ -34,7 +35,7 @@ inventing a permissions model before there is a second user to test it
 against. Every account has at least one owner; the last owner cannot be
 removed or demoted (transfer first).
 
-### Durable identity — why the console mints the id
+### Durable identity — why the id is minted into the bucket
 
 Account identity must survive a registry rebuild and be identical on every
 box in a deployment. Deriving it from an AUTOINCREMENT registry row id (the
@@ -43,18 +44,34 @@ bucket-listing order at first reconcile, so a rebuild — or a second box
 materializing accounts in a different order — silently re-homes every
 platform domain.
 
-Instead: **the console mints the random id at account creation and writes
-it into the bucket**, at `accounts/<sqid>/account.json`:
+Instead: **the id is minted once, into the bucket**, at
+`accounts/<sqid>/account.json`:
 
 ```json
-{"id": 793481920157, "sqid": "kqmv", "name": "Kass",
+{"id": 3, "sqid": "bad", "name": "Kass",
  "created_at": "2026-08-02T09:00:00Z"}
 ```
 
 The registry only ever *materializes* what the bucket says — it never
 assigns. The bucket is the control plane; identity belongs there like
-everything else. Randomness also means sqids are **not enumerable**: you
-cannot walk `bab`, `bac`, `bad` to discover who else is on a deployment.
+everything else. Durability comes from *minted once, recorded in the manifest,
+materialized-never-assigned* — not from how the number is chosen.
+
+**Sequential, not random** (`domains.MintAccount`): list the manifests, take
+the highest id, claim `max+1` with a **create-only** `Put`. Create-only is
+what makes the listing safe without a lock — two boxes minting at the same
+instant both pick the same integer, exactly one write wins, and the loser
+re-lists and takes the next one rather than overwriting a live account's
+identity. Retries are bounded; exhausting them fails loudly.
+
+Random ids were tried first and were a mistake: the encoder is base-23, so a
+random 40-bit id encodes to a **nine-character** sqid —
+`kass.nyfbskdye.oncarlos.com` — which nobody can read out, type, or recognise
+as theirs. Sequential gives `bab`, `bac`, `bad`…, growing one character per
+23× accounts. It gives up nothing: sqids are **not secret and never were**,
+because every platform hostname's certificate is published in Certificate
+Transparency within seconds of issue. Account existence is hidden where it can
+actually be hidden — a non-member gets the same 404 as a nonexistent page.
 
 `ops` keeps the fixed id `1` (sqid `bab`), created by migration on every
 deployment — so a console-less self-hoster is unaffected and every app

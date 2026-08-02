@@ -529,8 +529,11 @@ func TestMultiAccountEndToEnd(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Two accounts, minted the way the console does it: a random id, its
-	// frozen sqid, and a bucket manifest the agent materializes from.
+	// Two accounts, in the shape minting leaves behind: an id, its frozen
+	// sqid, and a bucket manifest the agent materializes from. The ids are
+	// hand-picked (and deliberately large) rather than minted here — this test
+	// is about the agent reading manifests, and a fixture that depended on the
+	// allocator would move every time the allocator did.
 	reg, err := registry.Open(filepath.Join(tmp, "registry.db"))
 	if err != nil {
 		t.Fatal(err)

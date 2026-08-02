@@ -128,7 +128,8 @@ func (s *Store) migrate() error {
 );`,
 		// ---- multi-account -------------------------------------------------
 		// The account is the tenancy primitive: it owns apps and has members.
-		// id is MINTED (NewAccountID), never autoincrement — see account.go.
+		// id is MINTED into the bucket (domains.MintAccount) and materialized
+		// here, never autoincrement — see account.go.
 		// name is deliberately NOT unique: identity is the sqid, so there is
 		// nothing to squat.
 		`CREATE TABLE IF NOT EXISTS accounts (

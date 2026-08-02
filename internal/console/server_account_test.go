@@ -51,7 +51,7 @@ func TestLandingRedirectsToLastAccount(t *testing.T) {
 		t.Fatalf("account home = %d", st)
 	}
 	// A second account, visited after, becomes the MRU.
-	id := NewAccountID()
+	id := testAccountID()
 	sqid := accountSqid(id)
 	if err := fx.st.CreateAccount(id, sqid, "Second", "paul@keymail.dev", time.Now()); err != nil {
 		t.Fatal(err)
@@ -175,11 +175,11 @@ func TestInviteAcceptCreatesMembership(t *testing.T) {
 func TestSwitcherListsOnlyMyAccounts(t *testing.T) {
 	fx := newConsoleFixture(t)
 	// An account paul is not a member of.
-	otherID := NewAccountID()
+	otherID := testAccountID()
 	if err := fx.st.CreateAccount(otherID, accountSqid(otherID), "Someone Else", "sam@keymail.dev", time.Now()); err != nil {
 		t.Fatal(err)
 	}
-	mineID := NewAccountID()
+	mineID := testAccountID()
 	if err := fx.st.CreateAccount(mineID, accountSqid(mineID), "Mine", "paul@keymail.dev", time.Now()); err != nil {
 		t.Fatal(err)
 	}
@@ -204,7 +204,7 @@ func TestSwitcherListsOnlyMyAccounts(t *testing.T) {
 func TestAuditIsScopedToTheAccount(t *testing.T) {
 	fx := newConsoleFixture(t)
 	now := time.Now()
-	other := NewAccountID()
+	other := testAccountID()
 	if err := fx.st.CreateAccount(other, accountSqid(other), "Other", "sam@keymail.dev", now); err != nil {
 		t.Fatal(err)
 	}
@@ -265,7 +265,7 @@ func TestAppPageWarnsWhenAccountsDisagree(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	moved := NewAccountID()
+	moved := testAccountID()
 	sqid := accountSqid(moved)
 	if err := fx.st.CreateAccount(moved, sqid, "Kass", "paul@keymail.dev", time.Now()); err != nil {
 		t.Fatal(err)
@@ -325,7 +325,7 @@ func TestSameAppNameInTwoAccounts(t *testing.T) {
 	signUp(t, fx, c, "code-1")
 	csrf := sessionToken(t, fx, c)
 
-	id := NewAccountID()
+	id := testAccountID()
 	sqid := accountSqid(id)
 	if err := fx.st.CreateAccount(id, sqid, "Second", "paul@keymail.dev", time.Now()); err != nil {
 		t.Fatal(err)

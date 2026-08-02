@@ -50,8 +50,7 @@ func TestWriteAccountManifestRoundTrips(t *testing.T) {
 // The sqid a minted account carries must be the frozen encoder over its id —
 // nothing else, ever, or a platform domain stops resolving to its account.
 func TestMintedSqidIsTheFrozenEncoding(t *testing.T) {
-	for i := 0; i < 50; i++ {
-		id := NewAccountID()
+	for id := int64(2); id < 60; id++ {
 		if got := domains.Sqid(id); got != domains.Sqid(id) || got == "" {
 			t.Fatalf("Sqid(%d) unstable/empty: %q", id, got)
 		}
@@ -61,25 +60,34 @@ func TestMintedSqidIsTheFrozenEncoding(t *testing.T) {
 	}
 }
 
-// Account ids are minted by the CONSOLE (not the registry, not the bucket
-// listing order) so that identity survives a registry rebuild. Randomness is
-// load-bearing twice over: it stops two boxes materializing different ids for
-// the same account, and it makes sqids non-enumerable — you cannot walk
-// bab, bac, bad to discover who else is on a deployment.
-func TestNewAccountIDIsRandomAndNeverReserved(t *testing.T) {
-	seen := map[int64]bool{}
-	for i := 0; i < 200; i++ {
-		id := NewAccountID()
-		if id <= 1 {
-			t.Fatalf("id %d collides with ops/zero", id)
+// Account ids are SEQUENTIAL, and allocated in the BUCKET
+// (domains.MintAccount) — not by the registry, not by a console row number.
+// Identity survives a registry rebuild for the reason it always did: minted
+// once, recorded in the manifest, materialized-never-assigned. What sequential
+// buys is a sqid a human can use: a 40-bit random id encoded to NINE
+// characters (kass.nyfbskdye.oncarlos.com), which nobody can read out over a
+// phone or type without a typo. It gives up nothing in secrecy, because sqids
+// were never secret — every platform hostname's certificate is published in
+// Certificate Transparency within seconds of issue.
+func TestConsoleMintsSequentialIdsIntoTheBucket(t *testing.T) {
+	rel := release.NewDirStore(t.TempDir())
+	ctx := t.Context()
+	var last int64
+	for i := 0; i < 3; i++ {
+		id, sqid, err := domains.MintAccount(ctx, rel, "Account", time.Now())
+		if err != nil {
+			t.Fatal(err)
 		}
-		if id > 1<<40 {
-			t.Fatalf("id %d exceeds 40 bits", id)
+		if id <= domains.ReservedAccountID {
+			t.Fatalf("minted id %d collides with ops/zero", id)
 		}
-		if seen[id] {
-			t.Fatalf("repeat within 200 draws: %d", id)
+		if last != 0 && id != last+1 {
+			t.Errorf("minted %d after %d, want the next integer", id, last)
 		}
-		seen[id] = true
+		if len(sqid) > 3 {
+			t.Errorf("sqid %q is %d characters — the whole point is that it is short", sqid, len(sqid))
+		}
+		last = id
 	}
 }
 

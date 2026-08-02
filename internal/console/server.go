@@ -22,6 +22,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/carlosframework/platform/internal/domains"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/status"
 )
@@ -367,23 +368,22 @@ func (s *Server) currentAccount(ctx context.Context, addr string) (string, error
 	return a.Sqid, nil
 }
 
-// mintAccount creates an account owned by addr: a random id (never derived
-// from a row number), its frozen sqid, the console DB rows, and the bucket
-// manifest that every box materializes from.
+// mintAccount creates an account owned by addr: the next free id allocated in
+// the bucket, its frozen sqid, and the console DB rows.
 //
-// The manifest write is best-effort by design — the account already exists in
-// the console, and a bucket hiccup must not lose it. The consequence of a
-// missed write is only that platform domains wait for the next successful
-// one, which the account page re-attempts.
+// The bucket write comes FIRST and is no longer best-effort, because it is now
+// the allocator: the id is claimed by a create-only manifest write, which is
+// what stops two boxes minting the same integer at the same moment. A console
+// row whose manifest never landed would be an account that vanishes on the
+// next rebuild — worse than a "new account" button that reports the outage.
 func (s *Server) mintAccount(ctx context.Context, name, ownerAddr string) (*Account, error) {
-	id := NewAccountID()
-	sqid := accountSqid(id)
 	now := time.Now()
-	if err := s.store.CreateAccount(id, sqid, name, ownerAddr, now); err != nil {
+	id, sqid, err := domains.MintAccount(ctx, s.cfg.Releases, name, now)
+	if err != nil {
 		return nil, err
 	}
-	if err := WriteAccountManifest(ctx, s.cfg.Releases, id, sqid, name, now); err != nil {
-		log.Printf("console: account manifest for %s: %v", sqid, err)
+	if err := s.store.CreateAccount(id, sqid, name, ownerAddr, now); err != nil {
+		return nil, err
 	}
 	if err := s.store.SetLastAccount(ownerAddr, id); err != nil {
 		log.Printf("console: set last account for %s: %v", ownerAddr, err)
