@@ -161,6 +161,41 @@ route inherits, with a named environment layering on top. Eighteen routes
 sharing one Stripe key and differing in three values each should be expressible
 as one bundle plus three-line overrides.
 
+### 4a. Reconciliation with app config/secrets (approved 2026-08-02, supersedes the sketch above)
+
+The same-day `carlos env`/`carlos secrets` feature
+(`2026-08-02-app-config-secrets-design.md`, merged as PR #9) already ships the
+storage, crypto and materialization this section sketched — one manifest per
+app at `apps/<acct>/<app>/config.json`, env vars plaintext and secrets sealed
+(ECDH-P256/HKDF/AES-GCM, `CARLOS_SECRETS_KEY` decrypting on-box), CAS writes,
+rendered per-route by the root adopt pass with restart-on-change. Environments
+do not duplicate any of that; they layer on it:
+
+- **`config.json` IS the default bundle.** Unchanged shape, unchanged key,
+  zero migration. Everything already set through `carlos env`/`secrets`
+  is the config every route inherits.
+- **A named environment is the same manifest shape at
+  `apps/<acct>/<app>/environments/<name>.json`** — same schema 1, same CAS,
+  same sealing. Names are `[a-z0-9-]{1,32}`, and `default` is reserved (it
+  means "the bundle every route already gets").
+- **Resolution is one overlay, not a chain:** default vars ∪ environment vars,
+  the environment winning per key. No environment-inherits-environment; a
+  chain is where config reasoning goes to die.
+- **A route binds at most one environment** — new additive registry column
+  `Environment` (`""` = default only), set by `carlos route -environment
+  <name>` with an existence rail (binding a bundle that does not exist in the
+  bucket is refused, not recorded). Promotion and channel changes never touch
+  it, which keeps §3's invariant structural.
+- **The adopt pass renders the merged view** per route, exactly where it
+  renders config today. Secrets stay sealed in both objects; the earlier
+  sketch's "referenced, never inlined" is satisfied by PR #9's sealing —
+  the bucket holds ciphertext either way. Exec-backed routes stay out of
+  scope, inheriting the app-config spec's §8 limitation.
+- **"Prod-wired" gets its honest definition:** a `canary/*` route is
+  prod-wired when it binds the same environment as the app's `stable` route
+  (or both bind default). This replaces the console's apex-host inference,
+  which was always a placeholder for exactly this.
+
 ## 5. Guard rails
 
 **Prod-wired canaries are conspicuous.** A route on a `canary/*` channel bound
