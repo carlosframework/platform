@@ -3,24 +3,25 @@
 {{if .Flash}}<p class="banner">{{.Flash}}</p>{{end}}
 {{if .FlashErr}}<p class="banner error">{{.FlashErr}}</p>{{end}}
 
-<h2>Routes</h2>
-{{if .Detail.Routes}}
+<h2>Domains</h2>
+{{if .Detail.Domains}}
 <div class="tablewrap">
 <table>
-  <tr><th>Host</th><th>Kind</th><th>Status</th><th>Version</th><th>Channel</th><th>Hibernate</th></tr>
-  {{range .Detail.Routes}}
+  <tr><th>Domain</th><th>Type</th><th>DNS</th><th>TLS</th></tr>
+  {{range .Detail.Domains}}
   <tr>
-    <td><code>{{.Host}}</code></td>
-    <td>{{.Kind}}</td>
-    <td>{{.Status}}</td>
-    <td>{{if .Version}}<code>{{.Version}}</code>{{else}}—{{end}}</td>
-    <td>{{.Channel}}</td>
-    <td>{{if .Hibernate}}yes{{else}}—{{end}}</td>
+    <td><code>{{.Domain}}</code></td>
+    <td>{{.Type}}</td>
+    <td>{{if .DNS}}{{.DNS}}{{else}}<span title="unknown — not checked yet">—</span>{{end}}</td>
+    <td>{{if .TLS}}{{.TLS}}{{else}}<span title="unknown">—</span>{{end}}</td>
   </tr>
+  {{if .Guidance}}
+  <tr><td colspan="4" class="small">{{.Guidance}}</td></tr>
+  {{end}}
   {{end}}
 </table>
 </div>
-{{else}}<p class="small">No routes yet.</p>{{end}}
+{{else}}<p class="small">No domains yet — the first shipped route brings one.</p>{{end}}
 
 {{if and .Instances .Instances.Reporting}}
 <h2>Instances</h2>

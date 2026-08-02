@@ -10,6 +10,7 @@ import (
 	"crypto/ed25519"
 	"crypto/subtle"
 	"embed"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"html/template"
@@ -95,6 +96,11 @@ type Config struct {
 	// AppScheme is the scheme apps' public hosts are reached on — "https"
 	// (the default) everywhere but tests.
 	AppScheme string
+	// EdgeIPs is this deployment's edge address list (PLATFORM_EDGE_IPS,
+	// read at console start) — surfaced in the Domains section's
+	// point-your-DNS-here guidance. nil is legal: guidance then says
+	// "this deployment's edge IP" instead of inventing an address.
+	EdgeIPs []string
 }
 
 // Server is the console's http.Handler.
@@ -499,7 +505,7 @@ func (s *Server) handleApps(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if len(apps) > 0 {
-		views, err := Assemble(s.cfg.Registry, s.cfg.Releases, s.cfg.ReleasePub, apps)
+		views, err := Assemble(s.cfg.Registry, s.cfg.Releases, s.cfg.ReleasePub, apps, s.cfg.EdgeIPs)
 		if err != nil {
 			log.Printf("console: assemble: %v", err)
 			s.renderMessage(w, r, http.StatusInternalServerError, "Error", "Could not read platform state. Please try again.")
@@ -541,7 +547,11 @@ func (s *Server) handleApp(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	views, err := Assemble(s.cfg.Registry, s.cfg.Releases, s.cfg.ReleasePub, []string{app})
+	// Backfill the account manifest for apps claimed before the domains
+	// feature existed (or CLI-granted ones): best-effort, on the OWNER's own
+	// first view — ownedApp above already proved the viewer owns this app.
+	s.ensureAccountManifest(r.Context(), app, addr)
+	views, err := Assemble(s.cfg.Registry, s.cfg.Releases, s.cfg.ReleasePub, []string{app}, s.cfg.EdgeIPs)
 	if err != nil || len(views) != 1 {
 		log.Printf("console: assemble %s: %v", app, err)
 		s.renderMessage(w, r, http.StatusInternalServerError, "Error", "Could not read platform state. Please try again.")
@@ -573,6 +583,59 @@ func (s *Server) audit(app, addr, action, detail string) {
 	if err := s.store.RecordEvent(app, addr, action, detail, time.Now()); err != nil {
 		log.Printf("console: audit %s %s: %v", action, app, err)
 	}
+}
+
+// writeAccountManifest lands apps/<app>/account.json in the deployment
+// bucket: {"account": <addr>, "owner": <addr>} — the account name IS the
+// claiming address for now (one account per user), and the agent's domains
+// reconcile pass materializes it into the registry from here. Overwrite-safe
+// put (status.PublishFleet's read-etag-then-Put idiom): the store's Put is
+// CAS-only, and a backfill racing another of the owner's own tabs must
+// retry, not fail.
+func (s *Server) writeAccountManifest(ctx context.Context, app, addr string) error {
+	key := "apps/" + app + "/account.json"
+	body, err := json.Marshal(map[string]string{"account": addr, "owner": addr})
+	if err != nil {
+		return err
+	}
+	put := func() error {
+		etag := ""
+		if _, cur, err := s.cfg.Releases.Get(ctx, key); err == nil {
+			etag = cur
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		_, err := s.cfg.Releases.Put(ctx, key, body, etag)
+		return err
+	}
+	if err := put(); errors.Is(err, release.ErrCASConflict) {
+		return put() // one retry on a lost race; a second loss surfaces
+	} else if err != nil {
+		return err
+	}
+	return nil
+}
+
+// ensureAccountManifest is the view-time backfill: write the manifest only
+// when none exists. An existing manifest is account truth someone already
+// wrote (possibly by hand, possibly naming a different account) — a page
+// view must never clobber it. Best-effort: failures are logged, never fail
+// the page.
+func (s *Server) ensureAccountManifest(ctx context.Context, app, addr string) {
+	key := "apps/" + app + "/account.json"
+	_, _, err := s.cfg.Releases.Get(ctx, key)
+	if err == nil {
+		return // already there — nothing to backfill
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		log.Printf("console: account manifest %s: %v", key, err)
+		return
+	}
+	if err := s.writeAccountManifest(ctx, app, addr); err != nil {
+		log.Printf("console: backfill account manifest %s: %v", key, err)
+		return
+	}
+	log.Printf("console: backfilled account manifest for %s (owner %s)", app, addr)
 }
 
 // handleNewApp claims an app name — once, ever. A name is refused when the
@@ -633,6 +696,13 @@ func (s *Server) handleNewApp(w http.ResponseWriter, r *http.Request) {
 	if err := s.store.Grant(addr, name); err != nil {
 		fail("Created the app, but granting you ownership failed — ask an operator.")
 		return
+	}
+	// The account manifest: claim is where account truth originates, and it
+	// travels through the bucket to the agent's reconcile pass. Best-effort —
+	// the claim already succeeded, and the app-page backfill is the safety
+	// net if this write loses to a network hiccup.
+	if err := s.writeAccountManifest(ctx, name, addr); err != nil {
+		log.Printf("console: account manifest for %s: %v", name, err)
 	}
 	s.audit(name, addr, "create", "created app "+name)
 	s.setFlash(w, "ok", "Created app "+name+" — it's yours.")

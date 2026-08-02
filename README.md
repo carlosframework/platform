@@ -22,6 +22,76 @@ One static binary plays every role, selected by subcommand: `carlos edge`,
 process per host), `carlos ship`/`promote`/`rollback`, `carlos vet`. Run
 `carlos` with no arguments for the full command list.
 
+## Domains
+
+Every app has domains as a first-class concept: a **platform domain** it is
+born with, and any number of **custom domains** layered on top — each with
+DNS and TLS health visible in the console, and point-your-DNS-here guidance
+when a custom domain isn't connected yet. The scheme:
+
+    <app>.<account-sqid>.<apps-domain>          kass.bab.oncarlos.com
+    <canary>.<app>.<account-sqid>.<apps-domain> pricing.kass.bab.oncarlos.com
+
+The account carries the sqid (its registry row id, base-23 over a frozen
+no-lookalike alphabet — deliberately not configurable, so nobody can squat a
+vanity label; custom domains are the vanity mechanism), the app carries its
+name — app names are unique per account, not globally. Account #1 is `ops`,
+the deployment operator's built-in account, created by migration; CLI-added
+apps live there, and its sqid (`bab`) is identical on every deployment. The
+console writes `apps/<app>/account.json` at claim time; the agent's
+reconcile pass (riding the 5-minute tick) reads those manifests and mints
+platform routes, and removes only routes it minted itself — **custom
+domains are never touched by reconciliation**. DNS needs one wildcard A
+record (`*.<apps-domain>` → edge; RFC 4592 wildcards match multiple
+labels); certs come per-host from the edge's existing ACME machinery.
+
+A platform domain is an **alias**: a second name for the app's canonical
+route, pointing at the same backend. It is not a lifecycle host — release
+adoption and the fleet status counts both skip minted routes, so a
+deployment that turns this feature on does not double-stage artifacts or
+publish an inflated instance count.
+
+**Three honest limits**, none of them papered over:
+
+- **Minting is additive — an app is never re-homed.** Once an app has a
+  platform apex, changing its account does *not* mint a new one or remove
+  the old: one app, one apex, and moving an app between accounts is a
+  deliberate operator migration (delete the old apex route by hand, let the
+  next pass mint the new one), never a silent side effect of editing a
+  manifest.
+- **A hibernating app's platform domain 502s while the app sleeps.** The
+  activator arms on the canonical route only; minted routes deliberately do
+  not copy the `hibernate` flag, because a minted route carrying it would
+  make the activator spawn a *second* process for the same app against an
+  empty `DBPath` — meaningfully worse than a 502. Wake the app through its
+  canonical host; the platform domain serves normally once it's up.
+- **Canary hosts are minted for static apps only.** For a static app the
+  channel genuinely is the backend (the edge resolves the channel pointer
+  to find that release's tar), so a canary host serves exactly the canary.
+  An instance app's minted canary would only be able to alias the app's
+  *stable* process — a URL claiming to serve the canary while proxying
+  stable — so none is minted; spawning a real per-host canary instance is
+  future work (`carlos canary`), and until it exists the pass logs the gap
+  rather than faking it.
+
+**Config surface:**
+
+- `PLATFORM_APPS_DOMAIN` — the deployment's apps domain (flagship:
+  `oncarlos.com`), read by `carlos agent`. **Unset = the whole feature is
+  inert**: no minting, no manifests read, zero behavior change — the same
+  litestream convention as everything else here.
+- `PLATFORM_EDGE_IPS` — comma-separated edge IPs the DNS health checks
+  compare against, read by both the agent (checks) and the console
+  (guidance text), so the two can never name different addresses. Default:
+  the box's public IP via IMDS, best-effort; if neither is knowable the
+  checks stand down and health reads unknown, never a guess.
+
+**Canonical-host caveat**, stated honestly: an app that pins its own host
+(e.g. keymail's `-host keymail.dev`) will redirect or 404 on its platform
+domain — correct behavior. Rastrillo apps accept any granted host from day
+one; for legacy apps the platform domain is the pre-custom-domain bootstrap
+URL.
+
 ## Fleet status
 
 Every deployment computes a fleet status view: how many instances are

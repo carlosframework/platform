@@ -60,6 +60,31 @@ func TestAwakeAsleepNullWhenUnreadable(t *testing.T) {
 	}
 }
 
+// TestCollectBoxSkipsPlatformMintedRoutes: a platform domain is a second
+// NAME for a route already counted, not a second instance. Counting both
+// would roughly double every fleet-wide instance number the moment
+// PLATFORM_APPS_DOMAIN is set — the public status page overstating the
+// fleet, which is exactly the kind of quiet dishonesty the page's whole
+// design exists to prevent.
+func TestCollectBoxSkipsPlatformMintedRoutes(t *testing.T) {
+	listening := func(string) *bool { v := true; return &v }
+	routes := []registry.Route{
+		{Host: "kass.training", Kind: "instance", Status: "ready"},
+		{Host: "kass.bab.oncarlos.test", Kind: "instance", Status: "ready", Platform: true},
+		{Host: "site.custom", Kind: "static"},
+		{Host: "site.bab.oncarlos.test", Kind: "static", Platform: true},
+		{Host: "sleepy.custom", Kind: "instance", Hibernate: true, Socket: "/s.sock"},
+		{Host: "sleepy.bab.oncarlos.test", Kind: "instance", Hibernate: true, Socket: "/s.sock", Platform: true},
+	}
+	b := status.CollectBox(routes, status.Probes{MachineID: "m", Listening: listening}, time.Now())
+	if b.Routes.Resident != 1 || b.Routes.Static != 1 || b.Routes.Hibernating != 1 {
+		t.Errorf("counts = %+v, want exactly one of each: aliases must not inflate the fleet", b.Routes)
+	}
+	if b.Routes.Awake == nil || *b.Routes.Awake != 1 {
+		t.Errorf("awake = %v, want 1 — the alias must not be counted awake twice", b.Routes.Awake)
+	}
+}
+
 func TestLabelStableAndOpaque(t *testing.T) {
 	a, b := status.Label("machine-1"), status.Label("machine-1")
 	if a != b || a == "" || strings.Contains(a, "machine") {

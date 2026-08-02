@@ -31,6 +31,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/carlosframework/platform/internal/domains"
 	"github.com/carlosframework/platform/internal/edge"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
@@ -380,6 +381,47 @@ func TestEndToEndSmoke(t *testing.T) {
 	wantTotal := len(statusRoutes)
 	if got := decodedFleet.Instances["total"]; got == nil || *got != wantTotal {
 		t.Errorf("fleet.json instances.total = %v, want %d (one box over %d routes)", got, wantTotal, wantTotal)
+	}
+
+	// (5) Domains: an account manifest in the bucket + one reconcile pass
+	// mints the app's platform domain, and the edge serves it by Host header
+	// over the same echo backend — every app is born addressable. The
+	// manifest names the owner's address as the account (the console's claim
+	// shape); its id lands after the built-in ops (id 1), so the sqid is the
+	// frozen Sqid(2) = "bac".
+	if _, err := store.Put(ctx, "apps/echoapp/account.json",
+		[]byte(`{"account":"paul@keymail.dev","owner":"paul@keymail.dev"}`), ""); err != nil {
+		t.Fatalf("write account manifest: %v", err)
+	}
+	if err := domains.Reconcile(ctx, store, reg, domains.Config{
+		AppsDomain: "oncarlos.test",
+		EdgeIPs:    []string{"203.0.113.7"},
+		Resolve:    func(host string) ([]string, error) { return []string{"203.0.113.7"}, nil },
+		Now:        time.Now,
+	}); err != nil {
+		t.Fatalf("domains.Reconcile: %v", err)
+	}
+	const platformHost = "echoapp.bac.oncarlos.test"
+	prt, err := reg.Get(platformHost)
+	if err != nil {
+		t.Fatalf("get platform route: %v", err)
+	}
+	if prt == nil {
+		t.Fatalf("reconcile minted no platform route %s", platformHost)
+	}
+	if !prt.Platform || prt.Addr != backendAddr || prt.Account != "paul@keymail.dev" {
+		t.Fatalf("platform route = %+v, want platform-flagged, echo upstream, manifest account", prt)
+	}
+	if prt.DNSStatus != "pointing" {
+		t.Fatalf("platform route dns_status = %q, want pointing (fake resolver says edge)", prt.DNSStatus)
+	}
+	// In production the fingerprint watcher reloads the edge; here the test
+	// plays the watcher.
+	if err := e.Reload(); err != nil {
+		t.Fatalf("edge.Reload after reconcile: %v", err)
+	}
+	if code, body := e2eGet(t, srv.URL, platformHost, "/"); code != 200 || !strings.Contains(body, "BUILD=v1") {
+		t.Fatalf("GET %s / = %d %q, want 200 containing BUILD=v1 (the platform domain serves the app)", platformHost, code, body)
 	}
 
 	// Binary channel pointer flow: ship v2 (same bytes — a rebuild), promote,

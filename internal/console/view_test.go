@@ -108,7 +108,7 @@ func findChannel(t *testing.T, chans []ChannelView, name string) ChannelView {
 
 func TestAssemble(t *testing.T) {
 	regPath, store, _, pub := buildFixtures(t)
-	views, err := Assemble(regPath, store, pub, []string{"kass"})
+	views, err := Assemble(regPath, store, pub, []string{"kass"}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -164,7 +164,7 @@ func TestAssembleCanaries(t *testing.T) {
 		Status: "ready", App: "kass", Channel: "canary/x", Canary: true}); err != nil {
 		t.Fatal(err)
 	}
-	views, err := Assemble(regPath, store, pub, []string{"kass"})
+	views, err := Assemble(regPath, store, pub, []string{"kass"}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -186,7 +186,7 @@ func TestAssembleCanaries(t *testing.T) {
 
 func TestAssembleFiltersToGivenApps(t *testing.T) {
 	regPath, store, _, pub := buildFixtures(t)
-	views, err := Assemble(regPath, store, pub, []string{"kass"})
+	views, err := Assemble(regPath, store, pub, []string{"kass"}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -204,7 +204,7 @@ func TestAssembleFiltersToGivenApps(t *testing.T) {
 
 func TestAssembleEmptyAppStillListed(t *testing.T) {
 	regPath, store, _, pub := buildFixtures(t)
-	views, err := Assemble(regPath, store, pub, []string{"ghost", "kass"})
+	views, err := Assemble(regPath, store, pub, []string{"ghost", "kass"}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -222,7 +222,7 @@ func TestAssembleDegradesBadChannel(t *testing.T) {
 	if _, err := store.Put(context.Background(), "apps/kass/channels/beta.json", []byte("not a signed pointer"), ""); err != nil {
 		t.Fatal(err)
 	}
-	views, err := Assemble(regPath, store, pub, []string{"kass"})
+	views, err := Assemble(regPath, store, pub, []string{"kass"}, nil)
 	if err != nil {
 		t.Fatalf("Assemble must not fail on a bad channel: %v", err)
 	}

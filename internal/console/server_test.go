@@ -3,6 +3,7 @@ package console
 import (
 	"context"
 	"crypto/ed25519"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -233,7 +234,7 @@ func TestConsoleE2E(t *testing.T) {
 		t.Fatalf("/apps/kass = %d", status)
 	}
 	for _, want := range []string{
-		"kass.carlosapp.dev", "docs.kass.carlosapp.dev", "instance", "static",
+		"Domains", "kass.carlosapp.dev", "docs.kass.carlosapp.dev", "custom",
 		"ready", "v1", "stable", "canary/x", "v2",
 		"bakes until ~", "<td>live</td>", "approximation",
 	} {
@@ -829,6 +830,10 @@ func TestPromotionsDisabledWithoutKey(t *testing.T) {
 	if !strings.Contains(body, "Promotions disabled: no signing key on this host.") {
 		t.Fatal("keyless console is missing the disabled note")
 	}
+	// The Domains section is a read — keyless (read-only) mode still renders it.
+	if !strings.Contains(body, "Domains") || !strings.Contains(body, "kass.carlosapp.dev") {
+		t.Fatal("keyless console is missing the Domains section")
+	}
 	if strings.Contains(body, `action="/apps/kass/promote"`) || strings.Contains(body, `action="/apps/kass/rollback"`) ||
 		strings.Contains(body, `action="/apps/kass/canary"`) || strings.Contains(body, `action="/apps/kass/canary/retire"`) {
 		t.Fatal("keyless console rendered mutation forms")
@@ -854,6 +859,149 @@ func TestPromotionsDisabledWithoutKey(t *testing.T) {
 	}
 	if p := fx.channelVersion(t, "kass", "canary/x"); p.Version != "v2" {
 		t.Fatalf("keyless console touched canary/x (%s)", p.Version)
+	}
+}
+
+// ---- domains ----------------------------------------------------------------
+
+// TestClaimWritesAccountManifest: claiming an app writes the account
+// manifest into the deployment bucket — the console originates account
+// truth, and it travels through the bucket (never a console→registry write).
+func TestClaimWritesAccountManifest(t *testing.T) {
+	fx := newConsoleFixture(t)
+	c := signInPaul(t, fx)
+	csrf := sessionToken(t, fx, c)
+
+	if status, loc, _ := postForm(t, c, fx.ts.URL+"/apps/new", url.Values{"csrf": {csrf}, "name": {"zephyr"}}); status != http.StatusSeeOther || loc != "/apps/zephyr" {
+		t.Fatalf("claim = %d -> %q", status, loc)
+	}
+	body, _, err := fx.rel.Get(context.Background(), "apps/zephyr/account.json")
+	if err != nil {
+		t.Fatalf("claim wrote no account manifest: %v", err)
+	}
+	var m struct{ Account, Owner string }
+	if err := json.Unmarshal(body, &m); err != nil {
+		t.Fatalf("manifest not JSON: %v (%q)", err, body)
+	}
+	if m.Account != "paul@keymail.dev" || m.Owner != "paul@keymail.dev" {
+		t.Errorf("manifest = %+v, want the claiming address as account and owner", m)
+	}
+}
+
+// TestAppPageBackfillsAccountManifest: an already-claimed app with no
+// manifest (claimed before this feature shipped, or CLI-granted) gets one
+// written on the owner's first page view — and an existing manifest is
+// never overwritten by a view.
+func TestAppPageBackfillsAccountManifest(t *testing.T) {
+	fx := newConsoleFixture(t)
+	c := signInPaul(t, fx)
+
+	if _, _, err := fx.rel.Get(context.Background(), "apps/kass/account.json"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("fixture already has a manifest: %v", err)
+	}
+	if status, _, _ := get(t, c, fx.ts.URL+"/apps/kass"); status != 200 {
+		t.Fatalf("/apps/kass = %d", status)
+	}
+	body, _, err := fx.rel.Get(context.Background(), "apps/kass/account.json")
+	if err != nil {
+		t.Fatalf("view did not backfill the manifest: %v", err)
+	}
+	if !strings.Contains(string(body), "paul@keymail.dev") {
+		t.Errorf("backfilled manifest = %q", body)
+	}
+
+	// A pre-existing manifest is account truth someone already wrote —
+	// a page view must not clobber it.
+	custom := []byte(`{"account":"someteam","owner":"paul@keymail.dev"}`)
+	if _, err := fx.rel.Put(context.Background(), "apps/zephyr/account.json", custom, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := fx.st.Grant("paul@keymail.dev", "zephyr"); err != nil {
+		t.Fatal(err)
+	}
+	if status, _, _ := get(t, c, fx.ts.URL+"/apps/zephyr"); status != 200 {
+		t.Fatalf("/apps/zephyr = %d", status)
+	}
+	body, _, err = fx.rel.Get(context.Background(), "apps/zephyr/account.json")
+	if err != nil || string(body) != string(custom) {
+		t.Errorf("view clobbered an existing manifest: %q %v", body, err)
+	}
+}
+
+// TestDomainViewStates is the pure Domains-row builder over route fixtures:
+// type from the platform flag, unknown DNS as "" (rendered em-dash),
+// guidance ONLY for non-pointing custom domains, canary labeling preserved.
+func TestDomainViewStates(t *testing.T) {
+	edge := []string{"203.0.113.7", "198.51.100.9"}
+	renew := time.Date(2026, 10, 12, 3, 0, 0, 0, time.UTC).Unix()
+	cases := []struct {
+		name string
+		rt   registry.Route
+		ips  []string
+		want DomainView
+	}{
+		{"platform pointing ready with cert",
+			registry.Route{Host: "kass.bab.oncarlos.com", Platform: true, Status: "ready",
+				DNSStatus: "pointing", CertExpiresAt: renew},
+			edge,
+			DomainView{Domain: "kass.bab.oncarlos.com", Type: "platform", DNS: "pointing",
+				TLS: "ready · renews 2026-10-12"}},
+		{"custom elsewhere gets guidance",
+			registry.Route{Host: "kass.training", Status: "ready", DNSStatus: "elsewhere"},
+			edge,
+			DomainView{Domain: "kass.training", Type: "custom", DNS: "elsewhere", TLS: "ready",
+				Guidance: "Point an A record for kass.training at 203.0.113.7, 198.51.100.9. Checks run every few minutes."}},
+		{"custom unknown: em-dash DNS, still guided",
+			registry.Route{Host: "kass.training", Status: "issuing"},
+			edge,
+			DomainView{Domain: "kass.training", Type: "custom", DNS: "", TLS: "issuing",
+				Guidance: "Point an A record for kass.training at 203.0.113.7, 198.51.100.9. Checks run every few minutes."}},
+		{"custom pointing: no guidance",
+			registry.Route{Host: "kass.training", Status: "ready", DNSStatus: "pointing"},
+			edge,
+			DomainView{Domain: "kass.training", Type: "custom", DNS: "pointing", TLS: "ready"}},
+		{"platform elsewhere: never guided (we made this domain; guidance is for THEIR dns)",
+			registry.Route{Host: "kass.bab.oncarlos.com", Platform: true, Status: "ready", DNSStatus: "elsewhere"},
+			edge,
+			DomainView{Domain: "kass.bab.oncarlos.com", Type: "platform", DNS: "elsewhere", TLS: "ready"}},
+		{"canary row keeps its label",
+			registry.Route{Host: "rc.kass.bab.oncarlos.com", Platform: true, Status: "ready",
+				DNSStatus: "pointing", Channel: "canary/rc", Canary: true},
+			edge,
+			DomainView{Domain: "rc.kass.bab.oncarlos.com", Type: "platform · canary/rc", DNS: "pointing", TLS: "ready"}},
+		{"no known edge IPs: guidance still helps, without inventing an address",
+			registry.Route{Host: "kass.training", Status: "ready", DNSStatus: "elsewhere"},
+			nil,
+			DomainView{Domain: "kass.training", Type: "custom", DNS: "elsewhere", TLS: "ready",
+				Guidance: "Point an A record for kass.training at this deployment's edge IP. Checks run every few minutes."}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := domainView(c.rt, c.ips); got != c.want {
+				t.Errorf("domainView:\n got  %+v\n want %+v", got, c.want)
+			}
+		})
+	}
+}
+
+// TestAppPageRendersDomains: the app page's Domains table renders from
+// registry state — platform + custom rows, em-dash unknowns, and the
+// guidance row beneath a non-pointing custom domain.
+func TestAppPageRendersDomains(t *testing.T) {
+	fx := newConsoleFixture(t)
+	fx.addRoute(t, registry.Route{Host: "kass.bab.carlosapp.dev", Kind: "instance",
+		Status: "ready", App: "kass", Platform: true, DNSStatus: "pointing", Account: "paul@keymail.dev"})
+	c := signInPaul(t, fx)
+	_, _, body := get(t, c, fx.ts.URL+"/apps/kass")
+	for _, want := range []string{
+		"Domains", "kass.bab.carlosapp.dev", "platform", "pointing",
+		"kass.carlosapp.dev", "custom", "—",
+		"Point an A record for kass.carlosapp.dev at this deployment&#39;s edge IP.",
+		"Checks run every few minutes.",
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("/apps/kass missing %q in:\n%s", want, body)
+		}
 	}
 }
 

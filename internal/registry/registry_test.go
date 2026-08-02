@@ -197,6 +197,85 @@ func TestSetVersionsAndHibernateAreNarrow(t *testing.T) {
 	}
 }
 
+// openTestRegistry opens a fresh registry under a per-test temp dir — the
+// shared open helper for tests that don't care about the path.
+func openTestRegistry(t *testing.T) *Registry {
+	t.Helper()
+	reg, err := Open(filepath.Join(t.TempDir(), "registry.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return reg
+}
+
+// The ops account is the migration's own row — id 1, always, on every
+// deployment — so platform-domain sqids for CLI-added apps are stable without
+// any console ever existing. EnsureAccount must be an idempotent
+// upsert-by-name that never collides with it.
+func TestOpsAccountExistsAndEnsureIsIdempotent(t *testing.T) {
+	reg := openTestRegistry(t)
+	id, err := reg.AccountID("ops")
+	if err != nil || id != 1 {
+		t.Fatalf("ops account: id=%d err=%v, want 1", id, err)
+	}
+	// Absent is 0, nil — not an error: "no such account" is an answer.
+	if id, err := reg.AccountID("nobody"); err != nil || id != 0 {
+		t.Fatalf("AccountID(absent) = %d, %v; want 0, nil", id, err)
+	}
+	a, _ := reg.EnsureAccount("paul")
+	b, _ := reg.EnsureAccount("paul")
+	if a != b || a == 1 {
+		t.Errorf("EnsureAccount not idempotent or collided with ops: %d %d", a, b)
+	}
+}
+
+func TestDomainColumnsRoundTrip(t *testing.T) {
+	reg := openTestRegistry(t)
+	r := Route{Host: "kass.abs.oncarlos.com", Kind: "instance", App: "kass",
+		Platform: true, DNSStatus: "pointing", DNSCheckedAt: 123, CertExpiresAt: 456, Account: "ops"}
+	if err := reg.Upsert(r); err != nil {
+		t.Fatal(err)
+	}
+	got, err := reg.Get(r.Host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !got.Platform || got.DNSStatus != "pointing" || got.DNSCheckedAt != 123 ||
+		got.CertExpiresAt != 456 || got.Account != "ops" {
+		t.Errorf("round-trip lost fields: %+v", got)
+	}
+}
+
+// The domain-health stamps land every few minutes on every route, so they go
+// through narrow UPDATEs (the SetVersions rationale: a read-modify-write
+// Upsert racing the activator's SetNextDue or a deploy's SetVersions would
+// clobber them).
+func TestDomainSettersAreNarrow(t *testing.T) {
+	reg := openTestRegistry(t)
+	if err := reg.Upsert(Route{Host: "kass.training", Kind: "instance", App: "kass", Channel: "stable"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.SetAccount("kass.training", "paul"); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.SetDNSStatus("kass.training", "elsewhere", 111); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.SetCertExpiresAt("kass.training", 222); err != nil {
+		t.Fatal(err)
+	}
+	got, err := reg.Get("kass.training")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Account != "paul" || got.DNSStatus != "elsewhere" || got.DNSCheckedAt != 111 || got.CertExpiresAt != 222 {
+		t.Fatalf("narrow domain updates lost: %+v", got)
+	}
+	if got.App != "kass" || got.Channel != "stable" {
+		t.Fatalf("narrow domain update clobbered unrelated columns: %+v", got)
+	}
+}
+
 func TestStatusNamedRoundTrip(t *testing.T) {
 	reg, err := Open(filepath.Join(t.TempDir(), "registry.db"))
 	if err != nil {
