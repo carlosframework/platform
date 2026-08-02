@@ -1199,7 +1199,15 @@ func (s *Server) handlePromote(w http.ResponseWriter, r *http.Request) {
 		back("err", "Version "+version+" is not a shipped release of "+app+".")
 		return
 	}
-	if err := release.Promote(ctx, s.cfg.Releases, s.cfg.Key, acct.Sqid, app, channel, version); err != nil {
+	// The promotion is recorded on the pointer it moves, signed with it: what
+	// moved, from which rung to which, and which member said so. Best-effort
+	// on the from-rung — it is a description of the past, and failing a
+	// promotion because one channel pointer would not read is the wrong
+	// trade.
+	from, _ := release.VersionRung(ctx, s.cfg.Releases, s.cfg.ReleasePub, acct.Sqid, app, version)
+	to, _ := release.Rung(channel)
+	rec := release.Promotion{From: from, To: to, Actor: addr}
+	if err := release.Promote(ctx, s.cfg.Releases, s.cfg.Key, acct.Sqid, app, channel, version, rec); err != nil {
 		log.Printf("console: promote %s %s -> %s: %v", app, version, channel, err)
 		back("err", "Promote failed: "+err.Error())
 		return
@@ -1343,7 +1351,11 @@ func (s *Server) handleNewCanary(w http.ResponseWriter, r *http.Request) {
 		back("err", "Could not check the release store. Please try again.")
 		return
 	}
-	if err := release.Promote(ctx, s.cfg.Releases, s.cfg.Key, acct.Sqid, app, channel, version); err != nil {
+	// Creating a canary is a promotion onto the canary rung — recorded like
+	// any other, so "who put this build in front of users" has an answer for
+	// the rung most likely to be wired to production.
+	rec := release.Promotion{To: release.RungCanary, Actor: addr}
+	if err := release.Promote(ctx, s.cfg.Releases, s.cfg.Key, acct.Sqid, app, channel, version, rec); err != nil {
 		log.Printf("console: canary %s %s -> %s: %v", app, version, channel, err)
 		back("err", "Creating the canary failed: "+err.Error())
 		return

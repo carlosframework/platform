@@ -76,10 +76,42 @@ type ChannelPointer struct {
 	// rollback returns to where you were (Eleven versions.go's
 	// current<->previous swap, generalised).
 	History []string `json:"history,omitempty"`
+	// Audit is the promotion trail, newest first, max auditMax: how this
+	// channel came to point where it does, and who said so. ADDITIVE — a
+	// pointer written before the trail existed has no "audit" key, parses
+	// with none, and is not an error; that is most of the live fleet.
+	Audit []Promotion `json:"audit,omitempty"`
 }
 
-// historyMax bounds a pointer's rollback history.
-const historyMax = 10
+// Promotion is one entry in a channel pointer's audit trail. It rides inside
+// the SIGNED payload, so the trail is as trustworthy as the pointer itself —
+// an audit log that can be edited without breaking the signature is a log
+// that proves nothing.
+type Promotion struct {
+	Version string `json:"version"`
+	// From is the rung the version occupied before this promotion (highest,
+	// if several); empty when it was on none. To is the rung it moved onto,
+	// empty for a channel outside the ladder's vocabulary.
+	From string `json:"from,omitempty"`
+	To   string `json:"to,omitempty"`
+	// Actor is who promoted — a console member's address, or the operator's
+	// user@host at the CLI. Empty when the caller did not say.
+	Actor string `json:"actor,omitempty"`
+	// Hotfix records that the ladder was bypassed. This is the whole reason
+	// the field exists: a bypass nobody can see is a broken gate.
+	Hotfix bool      `json:"hotfix,omitempty"`
+	At     time.Time `json:"at"`
+}
+
+// historyMax bounds a pointer's rollback history; auditMax bounds its
+// promotion trail. The trail is longer because it answers questions about the
+// past ("when did this reach stable, and who signed it off") that rollback
+// targets do not — but it is still bounded: a signed pointer that grows
+// without limit eventually stops being fetchable.
+const (
+	historyMax = 10
+	auditMax   = 20
+)
 
 // Bucket keys, account-scoped: app names are unique WITHIN an account, so the
 // account sqid is part of every key and the key path itself carries the
@@ -282,6 +314,18 @@ func validatePointer(p *ChannelPointer, wantApp, wantChannel string) error {
 			return fmt.Errorf("pointer history has invalid version %q", v)
 		}
 	}
+	// The audit trail is checked loosely and only for shape: an old pointer
+	// carries none, and a trail is a record of what happened, not an
+	// instruction — refusing a pointer the fleet needs over a malformed
+	// history entry would turn a bookkeeping bug into an outage.
+	if len(p.Audit) > auditMax {
+		return fmt.Errorf("pointer audit trail too long (%d > %d)", len(p.Audit), auditMax)
+	}
+	for _, a := range p.Audit {
+		if a.Version != "" && !ValidVersion(a.Version) {
+			return fmt.Errorf("pointer audit has invalid version %q", a.Version)
+		}
+	}
 	return nil
 }
 
@@ -423,7 +467,12 @@ func GetManifest(ctx context.Context, s Store, acct, app, version string) (*Mani
 // consumes. An existing pointer must verify against this key's public half
 // before it is replaced: history from a document we can't trust doesn't get
 // carried forward.
-func Promote(ctx context.Context, s Store, priv ed25519.PrivateKey, acct, app, channel, version string) error {
+//
+// An optional rec appends an entry to the pointer's audit trail (who, from
+// which rung, hotfix or not). It is variadic because most callers — the
+// migration verb, the tests, anything moving a pointer mechanically — have no
+// promotion to record; a promotion a person made does.
+func Promote(ctx context.Context, s Store, priv ed25519.PrivateKey, acct, app, channel, version string, rec ...Promotion) error {
 	if !ValidAccount(acct) {
 		return fmt.Errorf("promote: invalid account %q", acct)
 	}
@@ -463,9 +512,18 @@ func Promote(ctx context.Context, s Store, priv ed25519.PrivateKey, acct, app, c
 	default:
 		return err
 	}
-	next := &ChannelPointer{App: app, Channel: channel, Version: version, History: old.History}
+	next := &ChannelPointer{App: app, Channel: channel, Version: version,
+		History: old.History, Audit: old.Audit}
 	if old.Version != "" && old.Version != version {
 		next.History = prependCapped(old.Version, old.History, historyMax)
+	}
+	if len(rec) > 0 {
+		e := rec[0]
+		e.Version = version // the entry describes THIS promotion, whatever it said
+		if e.At.IsZero() {
+			e.At = time.Now().UTC().Truncate(time.Second)
+		}
+		next.Audit = prependCapped(e, old.Audit, auditMax)
 	}
 	wrapper, err := signPointer(priv, next)
 	if err != nil {
@@ -482,10 +540,13 @@ type PromoteOptions struct {
 	// past a gate, and recorded as such (spec §3: a bypass that is invisible
 	// is indistinguishable from a broken gate).
 	Hotfix bool
+	// Actor is who is promoting, recorded in the pointer's audit trail: a
+	// console member's address, or the operator's user@host at the CLI.
+	Actor string
 }
 
 // PromoteResult says what a ladder promotion actually did, so the caller can
-// tell the operator (and, later, record it).
+// tell the operator.
 type PromoteResult struct {
 	// From is the rung the version occupied before this promotion (the
 	// highest, if several); "" when it was on no rung.
@@ -562,7 +623,8 @@ func PromoteOnLadder(ctx context.Context, s Store, priv ed25519.PrivateKey, acct
 			return res, fmt.Errorf("promote %s %s -> %s: %w", app, version, channel, err)
 		}
 	}
-	if err := Promote(ctx, s, priv, acct, app, channel, version); err != nil {
+	rec := Promotion{From: res.From, To: res.To, Actor: opt.Actor, Hotfix: opt.Hotfix}
+	if err := Promote(ctx, s, priv, acct, app, channel, version, rec); err != nil {
 		return res, err
 	}
 	return res, nil
@@ -578,6 +640,11 @@ func PromoteOnLadder(ctx context.Context, s Store, priv ed25519.PrivateKey, acct
 // fatal: an unreadable pointer can only LOWER the answer, which makes the
 // ordering check stricter, never looser.
 func VersionRung(ctx context.Context, s Store, pub ed25519.PublicKey, acct, app, version string) (string, error) {
+	// Verification needs a real key: ed25519.Verify PANICS on a wrong-sized
+	// one, and a read-only console runs with none.
+	if len(pub) != ed25519.PublicKeySize {
+		return "", fmt.Errorf("version rung: no usable release public key")
+	}
 	keys, prefix, _, err := ListWithFallback(ctx, s, ChannelsPrefix(acct, app), LegacyChannelsPrefix(app))
 	if err != nil {
 		return "", fmt.Errorf("list channels of %s: %w", app, err)
@@ -644,6 +711,9 @@ func Rollback(ctx context.Context, s Store, priv ed25519.PrivateKey, acct, app, 
 		Channel: channel,
 		Version: old.History[0],
 		History: prependCapped(old.Version, old.History[1:], historyMax),
+		// A rollback is not a promotion and appends nothing, but it must not
+		// erase how the channel got here either.
+		Audit: old.Audit,
 	}
 	wrapper, err := signPointer(priv, next)
 	if err != nil {
@@ -653,9 +723,11 @@ func Rollback(ctx context.Context, s Store, priv ed25519.PrivateKey, acct, app, 
 	return err
 }
 
-// prependCapped puts v at the head of hist, dropping the tail beyond max.
-func prependCapped(v string, hist []string, max int) []string {
-	out := append([]string{v}, hist...)
+// prependCapped puts v at the head of list, dropping the tail beyond max —
+// the newest-first, bounded shape both the rollback history and the audit
+// trail have.
+func prependCapped[T any](v T, list []T, max int) []T {
+	out := append([]T{v}, list...)
 	if len(out) > max {
 		out = out[:max]
 	}

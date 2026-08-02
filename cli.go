@@ -284,7 +284,8 @@ func runPromote(args []string) {
 	}
 	version, channel := fs.Arg(0), fs.Arg(1)
 	res, err := release.PromoteOnLadder(context.Background(), openStore(), signingKey(),
-		acctOf(), *app, channel, version, release.PromoteOptions{Hotfix: *hotfix})
+		acctOf(), *app, channel, version,
+		release.PromoteOptions{Hotfix: *hotfix, Actor: promoteActor()})
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -296,6 +297,19 @@ func runPromote(args []string) {
 	default:
 		fmt.Printf("promoted %s %s -> %s\n", *app, version, channel)
 	}
+}
+
+// promoteActor names who is promoting, for the pointer's audit trail: the
+// logged-in console identity when this terminal has one, and otherwise the
+// operator's user@host. Never fatal and never blocking — a release verb runs
+// from CI as often as from a laptop, and "we don't know who" is a worse
+// answer than "someone on this machine", but neither is worth refusing a
+// promotion over.
+func promoteActor() string {
+	if c, err := loggedInCredential(""); err == nil && c.Address != "" {
+		return c.Address
+	}
+	return defaultLabel()
 }
 
 func runChannels(args []string) {
