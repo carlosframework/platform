@@ -1848,6 +1848,34 @@ func splitEnv(kv string) (k, v string, ok bool) {
 	return "", "", false
 }
 
+// mergeEnv layers the sync-owned <host>.config.env UNDER the instance's
+// own <host>.env: the instance file wins every conflict, which is what
+// makes CARLOS_ADMIN_TOKEN structurally unclobberable from the bucket.
+func TestMergeEnvInstanceFileWins(t *testing.T) {
+	base := map[string]string{"A": "bucket", "B": "bucket-only", "CARLOS_ADMIN_TOKEN": "forged"}
+	overlay := map[string]string{"A": "instance", "CARLOS_ADMIN_TOKEN": "real"}
+	got := mergeEnv(base, overlay)
+	if got["A"] != "instance" || got["B"] != "bucket-only" || got["CARLOS_ADMIN_TOKEN"] != "real" {
+		t.Fatalf("mergeEnv = %v, want instance values winning and bucket-only surviving", got)
+	}
+	// Inputs must not be mutated (withVar's same discipline).
+	if base["A"] != "bucket" || len(overlay) != 2 {
+		t.Fatal("mergeEnv mutated an input map")
+	}
+}
+
+func TestMergeEnvNilInputs(t *testing.T) {
+	if got := mergeEnv(nil, map[string]string{"A": "1"}); got["A"] != "1" {
+		t.Fatalf("nil base: got %v", got)
+	}
+	if got := mergeEnv(map[string]string{"A": "1"}, nil); got["A"] != "1" {
+		t.Fatalf("nil overlay: got %v", got)
+	}
+	if got := mergeEnv(nil, nil); len(got) != 0 {
+		t.Fatalf("nil/nil: got %v", got)
+	}
+}
+
 // The sleep-time next-due probe: GET /api/next-due over the instance's unix
 // socket, authorized with the CARLOS_ADMIN_TOKEN from its env file.
 func TestExecBackendNextDue(t *testing.T) {

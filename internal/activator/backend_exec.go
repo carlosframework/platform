@@ -230,11 +230,18 @@ func (b *ExecBackend) Start(ctx context.Context, rt registry.Route) (Proc, strin
 		return nil, "", err
 	}
 
-	// The env file is optional, like the unit's "-" prefix.
-	fileEnv, err := readEnvFile(filepath.Join(b.DataDir, host+".env"))
+	// Two env layers, both optional like the unit's "-" prefix: the
+	// sync-owned bucket config underneath, the instance's own file on
+	// top (it wins conflicts — see mergeEnv).
+	cfgEnv, err := readEnvFile(filepath.Join(b.DataDir, host+".config.env"))
+	if err != nil && !os.IsNotExist(err) {
+		return nil, "", fmt.Errorf("read config env file: %w", err)
+	}
+	ownEnv, err := readEnvFile(filepath.Join(b.DataDir, host+".env"))
 	if err != nil && !os.IsNotExist(err) {
 		return nil, "", fmt.Errorf("read env file: %w", err)
 	}
+	fileEnv := mergeEnv(cfgEnv, ownEnv)
 
 	// The control socket reaches the child through its ENVIRONMENT, never as a
 	// CLI flag: every app binary built before this feature existed parses its
@@ -330,6 +337,23 @@ func withVar(env map[string]string, key, value string) map[string]string {
 		out[k] = v
 	}
 	out[key] = value
+	return out
+}
+
+// mergeEnv composes the child's env-file layers: base (the sync-owned
+// <host>.config.env, bucket-derived) under overlay (the instance's own
+// <host>.env). The overlay wins every conflict — CARLOS_ADMIN_TOKEN
+// lives only in the instance file and must never be clobberable from
+// the bucket, and a box-local override deliberately beats central
+// config. Returns a fresh map; inputs are never mutated.
+func mergeEnv(base, overlay map[string]string) map[string]string {
+	out := make(map[string]string, len(base)+len(overlay))
+	for k, v := range base {
+		out[k] = v
+	}
+	for k, v := range overlay {
+		out[k] = v
+	}
 	return out
 }
 
