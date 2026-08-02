@@ -190,6 +190,31 @@ func TestBakeClockIsPerAccount(t *testing.T) {
 	}
 }
 
+// The clock key must be injective. Channels may contain "/", so joining
+// segments with "/" would make ops app "kass" + channel "canary/x" collide
+// with account "kass" + app "canary" + channel "x" — one account's
+// observation silently satisfying another's window, which is the same bug
+// TestBakeClockIsPerAccount closes, reached by a different route.
+func TestBakeClockKeyIsInjective(t *testing.T) {
+	st := LoadFirstSeen(filepath.Join(t.TempDir(), "clock.json"))
+	long := time.Now().Add(-100 * time.Hour)
+
+	// ops app "kass" on channel "canary/x".
+	st.Observe(OpsAccount, "kass", "canary/x", "v1", long)
+	// Account "kass", app "canary", channel "x" — three different segments
+	// that concatenate the same way, and must NOT resolve to that record.
+	if _, ok := st.EligibleAt("kass", "canary", "x", "v1", DefaultHolds); ok {
+		t.Fatal("the clock key collides across (account, app, channel) boundaries")
+	}
+	if hold := Hold(st, "kass", "canary", "x", "v1", DefaultHolds, false, time.Now()); hold == "" {
+		t.Fatal("a colliding key let another account skip its bake window")
+	}
+	// The record it was actually written under still resolves.
+	if hold := Hold(st, OpsAccount, "kass", "canary/x", "v1", DefaultHolds, false, time.Now()); hold != "" {
+		t.Fatalf("the real observation stopped resolving: %s", hold)
+	}
+}
+
 // A clock written before accounts existed has bare "<app>/<channel>" keys.
 // Reading those as the ops account keeps every existing box's observations —
 // otherwise the whole fleet's windows restart on upgrade, and nothing

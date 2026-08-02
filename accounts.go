@@ -15,6 +15,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/binary"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
@@ -219,16 +220,37 @@ func runAccountsMigrate(args []string) {
 		if err != nil {
 			log.Fatalf("accounts migrate: read %s: %v", c.from, err)
 		}
-		// Create-only, then verify: re-running the migration over identical
-		// bytes is a no-op, and DIFFERENT bytes at a destination that already
-		// exists is refused loudly rather than overwritten.
+		// Channel pointers CONVERGE; everything else is immutable and is
+		// claimed create-only. The split matters: a release manifest or
+		// artifact at an existing path must never change meaning, so
+		// different bytes there is a hard refusal. A channel pointer is the
+		// one mutable object in the bucket — it moves on every promote — so a
+		// destination pointer that disagrees is this migration's own
+		// leftover, and the verb's whole job is to make the destination serve
+		// what the source serves. Refusing there would strand the operator:
+		// the pointer exists, so a re-run would hit exactly this branch
+		// again, with no way forward that did not involve hand-deleting
+		// objects mid-migration.
+		if c.pointer {
+			switch changed, err := putOverwrite(ctx, store, c.to, body); {
+			case err != nil:
+				log.Fatalf("accounts migrate: write %s: %v", c.to, err)
+			case changed:
+				fmt.Printf("converged %s -> %s (the destination pointer disagreed)\n", c.from, c.to)
+			default:
+				fmt.Printf("already copied %s -> %s\n", c.from, c.to)
+			}
+			continue
+		}
 		if _, err := store.Put(ctx, c.to, body, ""); err != nil {
 			cur, _, gerr := store.Get(ctx, c.to)
 			if gerr != nil {
 				log.Fatalf("accounts migrate: write %s: %v", c.to, err)
 			}
 			if string(cur) != string(body) {
-				log.Fatalf("accounts migrate: %s already exists with different content — refusing to overwrite", c.to)
+				log.Fatalf("accounts migrate: %s already exists with different content — refusing to\n"+
+					"overwrite an immutable release object. Nothing has been deleted; work out which\n"+
+					"of the two is the real %s before going further.", c.to, *app)
 			}
 			fmt.Printf("already copied %s -> %s\n", c.from, c.to)
 			continue
@@ -275,8 +297,46 @@ func runAccountsMigrate(args []string) {
 	fmt.Printf("\nThe console keeps its own app→account row: run this on the console's box to\ncomplete the move:\n\n    %s\n", followUp)
 }
 
-// copy is one object the migration moves.
-type copyOp struct{ from, to string }
+// copyOp is one object the migration moves. pointer marks a channel pointer —
+// the only mutable object shape in the bucket, and so the only one the
+// migration is allowed to overwrite.
+type copyOp struct {
+	from, to string
+	pointer  bool
+}
+
+// isChannelPointer reports whether a key under an app prefix is a channel
+// pointer rather than an immutable release object.
+func isChannelPointer(rel string) bool { return strings.HasPrefix(rel, "channels/") }
+
+// putOverwrite writes body at key whatever is there now: read the etag, put
+// with it, one retry on a lost race (the CAS-guarded read-then-write the
+// fleet publisher and the console's manifest writer both use). Reports
+// whether the bytes actually changed, so the caller can say so.
+func putOverwrite(ctx context.Context, s release.Store, key string, body []byte) (changed bool, err error) {
+	attempt := func() (bool, error) {
+		etag := ""
+		cur, cetag, gerr := s.Get(ctx, key)
+		switch {
+		case gerr == nil:
+			if string(cur) == string(body) {
+				return false, nil // already right; do not churn the etag
+			}
+			etag = cetag
+		case !errors.Is(gerr, os.ErrNotExist):
+			return false, gerr
+		}
+		if _, err := s.Put(ctx, key, body, etag); err != nil {
+			return false, err
+		}
+		return true, nil
+	}
+	changed, err = attempt()
+	if errors.Is(err, release.ErrCASConflict) {
+		return attempt()
+	}
+	return changed, err
+}
 
 // migrationPlan works out which objects to copy, and from where. This is the
 // most dangerous decision the verb makes.
@@ -312,7 +372,8 @@ func migrationPlan(ctx context.Context, store release.Store, app, from, to, dst 
 		}
 		var out []copyOp
 		for _, k := range keys {
-			out = append(out, copyOp{k, dst + strings.TrimPrefix(k, src)})
+			rel := strings.TrimPrefix(k, src)
+			out = append(out, copyOp{k, dst + rel, isChannelPointer(rel)})
 		}
 		return out, from
 	}
@@ -348,14 +409,14 @@ func migrationPlan(ctx context.Context, store release.Store, app, from, to, dst 
 	for _, k := range opsKeys {
 		rel := strings.TrimPrefix(k, opsPrefix)
 		seen[rel] = true
-		out = append(out, copyOp{k, dst + rel})
+		out = append(out, copyOp{k, dst + rel, isChannelPointer(rel)})
 	}
 	for _, k := range legacyKeys {
 		rel := strings.TrimPrefix(k, legacyPrefix)
 		if seen[rel] {
 			continue // the qualified copy is the live one
 		}
-		out = append(out, copyOp{k, dst + rel})
+		out = append(out, copyOp{k, dst + rel, isChannelPointer(rel)})
 	}
 	return out, release.OpsAccount
 }
@@ -395,9 +456,28 @@ func verifyMigratedPointers(ctx context.Context, store release.Store, app, srcAc
 			log.Fatalf("accounts migrate: verify: re-read %s/%s at the source: %v", app, channel, err)
 		}
 		if string(got) != string(want) {
-			log.Fatalf("accounts migrate: VERIFICATION FAILED for channel %s: what %s now serves is not\n"+
-				"what %s serves. Something wrote to this app during the migration. Do NOT delete\n"+
-				"anything; re-run the migration once the writer has stopped.", channel, dstAcct, srcAcct)
+			// A write landed between the copy and this read — a promote
+			// racing the migration. CONVERGE rather than refuse: the pointer
+			// is this migration's own object, and telling an operator to
+			// "re-run" while leaving a destination pointer that the create-only
+			// copy would then reject is an instruction with no exit.
+			log.Printf("accounts migrate: %s/%s moved during the migration — re-copying", app, channel)
+			if _, err := putOverwrite(ctx, store, key, want); err != nil {
+				log.Fatalf("accounts migrate: converge %s: %v", key, err)
+			}
+			got, _, err = store.Get(ctx, key)
+			if err != nil {
+				log.Fatalf("accounts migrate: verify %s: %v", key, err)
+			}
+			if string(got) != string(want) {
+				// Twice in a row means something is actively writing. Name the
+				// exact recovery rather than a vague "try again".
+				log.Fatalf("accounts migrate: VERIFICATION FAILED for channel %s: %s still does not serve\n"+
+					"what %s serves after a re-copy, so something is writing to this app right now.\n"+
+					"Nothing has been deleted. Stop the writer, then either re-run this command or\n"+
+					"delete this one key and re-run:\n\n    %s\n",
+					channel, dstAcct, srcAcct, key)
+			}
 		}
 		if pub != nil {
 			p, err := release.Channel(ctx, store, pub, dstAcct, app, channel)

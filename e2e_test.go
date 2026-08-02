@@ -937,6 +937,124 @@ func TestAccountsMigrateTakesTheLiveObjects(t *testing.T) {
 	}
 }
 
+// A destination channel pointer that disagrees with the source must CONVERGE,
+// not strand the operator. Channel pointers are the one mutable thing in the
+// bucket — they move on every promote — so a stale or half-written one at the
+// destination is this migration's own leftover, not foreign data, and the
+// verb's job is to make the destination serve what the source serves.
+//
+// The alternative shape (refuse, and tell the operator to re-run) was a dead
+// end: the re-run would hit the create-only copy and die at "already exists
+// with different content", so the instruction forbade the only exit.
+func TestAccountsMigrateConvergesADivergedPointer(t *testing.T) {
+	goBin, err := exec.LookPath("go")
+	if err != nil {
+		t.Skip("go toolchain not found")
+	}
+	tmp := t.TempDir()
+	carlosBin := filepath.Join(tmp, "carlos")
+	build := exec.Command(goBin, "build", "-o", carlosBin, ".")
+	build.Env = os.Environ()
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("build carlos: %v\n%s", err, out)
+	}
+	storeDir := filepath.Join(tmp, "store")
+	regPath := filepath.Join(tmp, "registry.db")
+	store := release.NewDirStore(storeDir)
+	ctx := context.Background()
+
+	seed, pubB64, err := release.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	priv, err := release.ParseSigningKey(seed, "e2e")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub, err := release.ParsePublicKey(pubB64, "e2e")
+	if err != nil {
+		t.Fatal(err)
+	}
+	env := append(os.Environ(),
+		"CARLOS_DEPLOYMENT_DIR="+storeDir,
+		"CARLOS_RELEASE_PUBKEY="+pubB64)
+	run := func(args ...string) (string, error) {
+		t.Helper()
+		cmd := exec.Command(carlosBin, args...)
+		cmd.Env = env
+		out, err := cmd.CombinedOutput()
+		return string(out), err
+	}
+
+	for _, ver := range []string{"v1", "v2"} {
+		m := release.Manifest{Schema: 1, App: "demo", Version: ver, Kind: "binary",
+			Artifacts: map[string]release.Artifact{"linux-amd64": {File: "demo"}}}
+		if err := release.Ship(ctx, store, release.OpsAccount, m, map[string][]byte{"linux-amd64": []byte(ver + " bytes")}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := release.Promote(ctx, store, priv, release.OpsAccount, "demo", "stable", "v2"); err != nil {
+		t.Fatal(err)
+	}
+	reg, err := registry.Open(regPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg.Close()
+
+	out, err := run("accounts", "create", "-registry", regPath, "-name", "Kass")
+	if err != nil {
+		t.Fatalf("accounts create: %v\n%s", err, out)
+	}
+	sqid := regexp.MustCompile(`(?m)^\s*sqid:\s*(\S+)`).FindStringSubmatch(out)[1]
+
+	// A half-finished earlier attempt: the destination already holds this
+	// app's releases AND a pointer at the OLD version. (Copied the way the
+	// verb copies — same bytes, so only the POINTER diverges.)
+	srcKeys, err := store.List(ctx, release.AppPrefix(release.OpsAccount, "demo"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, k := range srcKeys {
+		if strings.Contains(k, "/channels/") {
+			continue
+		}
+		body, _, err := store.Get(ctx, k)
+		if err != nil {
+			t.Fatal(err)
+		}
+		dstKey := release.AppPrefix(sqid, "demo") + strings.TrimPrefix(k, release.AppPrefix(release.OpsAccount, "demo"))
+		if _, err := store.Put(ctx, dstKey, body, ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := release.Promote(ctx, store, priv, sqid, "demo", "stable", "v1"); err != nil {
+		t.Fatal(err)
+	}
+	if p, _ := release.Channel(ctx, store, pub, sqid, "demo", "stable"); p == nil || p.Version != "v1" {
+		t.Fatalf("fixture: destination pointer is %+v, want v1", p)
+	}
+
+	out, err = run("accounts", "migrate", "-registry", regPath, "-app", "demo", "-to", sqid)
+	if err != nil {
+		t.Fatalf("migrate over a diverged destination pointer must converge, not strand:\n%s", out)
+	}
+	got, err := release.Channel(ctx, store, pub, sqid, "demo", "stable")
+	if err != nil {
+		t.Fatalf("resolve the migrated channel: %v", err)
+	}
+	if got.Version != "v2" {
+		t.Fatalf("destination serves %s, want v2 — the migration did not converge the pointer", got.Version)
+	}
+	if !strings.Contains(out, "stable") {
+		t.Errorf("the verb overwrote a pointer without saying so:\n%s", out)
+	}
+	// And it is re-runnable: that was the whole point.
+	if out, err := run("accounts", "migrate", "-registry", regPath, "-app", "demo", "-to", sqid); err != nil {
+		t.Fatalf("a second run must be a no-op:\n%s", out)
+	}
+}
+
 // TestAddUnitBackingRequiresDBForHibernate pins the I1 fix's operator-facing
 // half: `carlos add -backing unit -hibernate` with no -db must refuse,
 // because ops.FleetDBs (the box-wide litestream unit) has no way to

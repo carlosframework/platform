@@ -89,13 +89,28 @@ type FirstSeen struct {
 // The ops account keeps the pre-accounts key shape ("<app>/<channel>"), so
 // every existing box's observations carry across an upgrade. Restarting them
 // would freeze the whole fleet for 72h on the day this ships, which is a
-// worse failure than the one it would be protecting against.
+// worse failure than the one it would be protecting against. That shape is
+// injective on its own: an app name can never contain "/", so the first
+// segment is always the app and the rest is always the channel.
+//
+// Everyone else is joined with clockSep, NOT "/" — channels may contain a
+// "/" (canary/<branch>), so "/" between segments would make ops app "kass" on
+// channel "canary/x" collide with account "kass", app "canary", channel "x",
+// and one account's observation would satisfy another's window. clockSep
+// cannot appear in a sqid, an app name or a channel segment, so the split is
+// unambiguous — and because it can never appear in an ops key either, the two
+// shapes cannot collide with each other.
 func channelClockKey(acct, app, channel string) string {
 	if acct == "" || acct == OpsAccount {
 		return app + "/" + channel
 	}
-	return acct + "/" + app + "/" + channel
+	return acct + clockSep + app + clockSep + channel
 }
+
+// clockSep separates the bake clock's key segments. "|" is outside every
+// character class the platform allows in a sqid (lowercase letters), an app
+// name (appRe) or a channel segment (channelSegRe).
+const clockSep = "|"
 
 // LoadFirstSeen reads the bake clock from path. A missing or corrupt file is
 // an empty clock — every head then bakes from "now", which fails closed (a
