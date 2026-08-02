@@ -110,7 +110,8 @@ type Server struct {
 	km        *Keymail
 	mux       *http.ServeMux
 	instances *instanceFetcher
-	secure    bool // Secure cookies iff the origin is https
+	secure    bool       // Secure cookies iff the origin is https
+	cli       *cliLimits // rate limits on the CLI-identity endpoints (authcli.go)
 }
 
 // NewServer wires a server over an opened Store, loading (or minting) the
@@ -130,6 +131,7 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 		mux:       http.NewServeMux(),
 		instances: newInstanceFetcher(cfg.AppClient, cfg.AppScheme),
 		secure:    strings.HasPrefix(cfg.Origin, "https://"),
+		cli:       newCLILimits(),
 	}
 	s.mux.HandleFunc("GET /{$}", s.handleHome)
 	s.mux.HandleFunc("POST /auth/continue", s.handleContinue)
@@ -138,6 +140,9 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	s.mux.HandleFunc("GET /auth/confirm", s.handleConfirm)
 	s.mux.HandleFunc("POST /auth/signout", s.handleSignout)
 	s.mux.HandleFunc("GET /fleet", s.handleFleet)
+	// CLI identity: the device-code login `carlos auth login` drives, the
+	// approval page, and the tokens an owner can see and kill (authcli.go).
+	s.registerCLIRoutes()
 	// Account-scoped and explicit: /a/<sqid>/apps/<app> rather than
 	// account-by-session, so a link a teammate opens lands where you meant.
 	s.mux.HandleFunc("GET /a/{sqid}/{$}", s.handleAccountHome)
