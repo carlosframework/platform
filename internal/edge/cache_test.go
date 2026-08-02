@@ -1,0 +1,202 @@
+package edge
+
+import (
+	"fmt"
+	"net/http"
+	"testing"
+	"time"
+)
+
+func TestCacheGetMissOnEmpty(t *testing.T) {
+	c := NewCache(10, 1<<20)
+	if _, ok := c.Get(CacheKey{Host: "a", Method: "GET", Path: "/"}); ok {
+		t.Fatal("expected miss on empty cache")
+	}
+}
+
+func TestCachePutThenGetHits(t *testing.T) {
+	c := NewCache(10, 1<<20)
+	key := CacheKey{Host: "a", Method: "GET", Path: "/event"}
+	resp := &CachedResponse{StatusCode: 200, Header: http.Header{}, Body: []byte("hi"), StoredAt: time.Now(), TTL: time.Minute}
+	c.Put(key, "", resp)
+	got, ok := c.Get(key)
+	if !ok {
+		t.Fatal("expected hit after put")
+	}
+	if string(got.Body) != "hi" {
+		t.Fatalf("body = %q, want %q", got.Body, "hi")
+	}
+}
+
+func TestCacheEntryExpiresAfterTTL(t *testing.T) {
+	c := NewCache(10, 1<<20)
+	key := CacheKey{Host: "a", Method: "GET", Path: "/event"}
+	resp := &CachedResponse{StatusCode: 200, Header: http.Header{}, Body: []byte("hi"), StoredAt: time.Now().Add(-2 * time.Minute), TTL: time.Minute}
+	c.Put(key, "", resp)
+	if _, ok := c.Get(key); ok {
+		t.Fatal("expected miss on expired entry")
+	}
+}
+
+func TestCachePutOverMaxBodyBytesIsDropped(t *testing.T) {
+	c := NewCache(10, 4) // 4-byte cap
+	key := CacheKey{Host: "a", Method: "GET", Path: "/event"}
+	resp := &CachedResponse{StatusCode: 200, Header: http.Header{}, Body: []byte("way too big"), StoredAt: time.Now(), TTL: time.Minute}
+	c.Put(key, "", resp)
+	if _, ok := c.Get(key); ok {
+		t.Fatal("expected oversized body to never be cached")
+	}
+}
+
+func TestCacheEvictsLeastRecentlyUsedAtCapacity(t *testing.T) {
+	c := NewCache(2, 1<<20)
+	mk := func(p string) CacheKey { return CacheKey{Host: "a", Method: "GET", Path: p} }
+	put := func(p string) {
+		c.Put(mk(p), "", &CachedResponse{StatusCode: 200, Header: http.Header{}, Body: []byte(p), StoredAt: time.Now(), TTL: time.Minute})
+	}
+	put("/one")
+	put("/two")
+	c.Get(mk("/one")) // touch /one so /two becomes the LRU victim
+	put("/three")
+	if _, ok := c.Get(mk("/two")); ok {
+		t.Fatal("expected /two to have been evicted as least-recently-used")
+	}
+	if _, ok := c.Get(mk("/one")); !ok {
+		t.Fatal("expected /one to survive (recently touched)")
+	}
+	if _, ok := c.Get(mk("/three")); !ok {
+		t.Fatal("expected /three to have been inserted")
+	}
+}
+
+// varyOf reports the Vary field value the response behind k must have carried:
+// a key only has a VaryValue because its response varied by something, and Put
+// needs to be told which something.
+func varyOf(k CacheKey) string {
+	if k.VaryValue == "" {
+		return ""
+	}
+	return "Accept-Language"
+}
+
+// Put records the Vary scheme of the LATEST response for a URL, not the first
+// one ever seen. When a URL stops varying, the old per-variant entries are
+// unreachable — GetFor resolves against the new (empty) scheme — so they must
+// go rather than sit in the LRU forever, and the remembered names must go with
+// them or every later lookup resolves against names nothing is stored under.
+func TestCachePutWithoutVaryClearsRememberedNamesAndStaleVariants(t *testing.T) {
+	c := NewCache(10, 1<<20)
+	uk := CacheKey{Host: "a", Method: "GET", Path: "/page"}.urlKey()
+	mkResp := func(b string) *CachedResponse {
+		return &CachedResponse{StatusCode: 200, Header: http.Header{}, Body: []byte(b), StoredAt: time.Now(), TTL: time.Minute}
+	}
+
+	varied := CacheKey{Host: "a", Method: "GET", Path: "/page", VaryValue: "Origin=https://x;"}
+	c.Put(varied, "Origin", mkResp("cors"))
+	c.mu.Lock()
+	names := c.varyNames[uk]
+	c.mu.Unlock()
+	if names != "Origin" {
+		t.Fatalf("varyNames = %q after a Vary-carrying store, want %q", names, "Origin")
+	}
+
+	plain := CacheKey{Host: "a", Method: "GET", Path: "/page"}
+	c.Put(plain, "", mkResp("plain"))
+	c.mu.Lock()
+	names, remembered := c.varyNames[uk]
+	variants := len(c.byURL[uk])
+	c.mu.Unlock()
+	if remembered {
+		t.Fatalf("varyNames still holds %q after a response with no Vary — every later lookup would resolve against names nothing is stored under", names)
+	}
+	if variants != 1 {
+		t.Fatalf("URL holds %d entries, want 1 — the old Origin variant is unreachable once the URL stops varying and must not linger in the LRU", variants)
+	}
+	if got, ok := c.Get(plain); !ok || string(got.Body) != "plain" {
+		t.Fatalf("Get(no-Vary key) = %v, %v; want the freshly stored body", got, ok)
+	}
+}
+
+// A deploy replaces the code behind a host, so every cached page for it is
+// suspect — PurgeHost drops all of them, across paths and Vary variants, and
+// nothing belonging to any other host.
+func TestCachePurgeHostRemovesEveryEntryForThatHost(t *testing.T) {
+	c := NewCache(100, 1<<20)
+	mkResp := func(b string) *CachedResponse {
+		return &CachedResponse{StatusCode: 200, Header: http.Header{}, Body: []byte(b), StoredAt: time.Now(), TTL: time.Minute}
+	}
+	keys := []CacheKey{
+		{Host: "a", Method: "GET", Path: "/one"},
+		{Host: "a", Method: "GET", Path: "/two", VaryValue: "en"},
+		{Host: "a", Method: "GET", Path: "/two", VaryValue: "fr"},
+		{Host: "a", Method: "HEAD", Path: "/one"},
+		{Host: "a", Method: "GET", Path: "/one", RawQuery: "page=2"},
+	}
+	for _, k := range keys {
+		c.Put(k, varyOf(k), mkResp(k.Path))
+	}
+	other := CacheKey{Host: "b", Method: "GET", Path: "/one"}
+	c.Put(other, "", mkResp("b/one"))
+
+	if n := c.PurgeHost("a"); n != len(keys) {
+		t.Fatalf("PurgeHost removed %d entries, want %d", n, len(keys))
+	}
+	for _, k := range keys {
+		if _, ok := c.Get(k); ok {
+			t.Fatalf("entry %+v survived PurgeHost", k)
+		}
+	}
+	if _, ok := c.Get(other); !ok {
+		t.Fatal("PurgeHost(\"a\") must leave host b's entries untouched")
+	}
+	if n := c.PurgeHost("nobody"); n != 0 {
+		t.Fatalf("PurgeHost on an uncached host removed %d, want 0", n)
+	}
+}
+
+// An attacker pumping distinct query strings at one path must not be able to
+// evict the rest of the fleet's cache: the per-path cap bounds how many
+// entries a single path can occupy, independent of the global LRU.
+func TestCacheQueryStringFloodIsBoundedPerPath(t *testing.T) {
+	c := NewCache(1000, 1<<20)
+	for i := 0; i < 10*maxEntriesPerPath; i++ {
+		k := CacheKey{Host: "a", Method: "GET", Path: "/event", RawQuery: fmt.Sprintf("x=%d", i)}
+		c.Put(k, "", &CachedResponse{StatusCode: 200, Header: http.Header{}, Body: []byte("x"), StoredAt: time.Now(), TTL: time.Minute})
+	}
+	c.mu.Lock()
+	n := len(c.byPath[cachePathKey{Host: "a", Method: "GET", Path: "/event"}])
+	total := len(c.entries)
+	c.mu.Unlock()
+	if n > maxEntriesPerPath {
+		t.Fatalf("one path holds %d cached entries, want at most %d", n, maxEntriesPerPath)
+	}
+	if total > maxEntriesPerPath {
+		t.Fatalf("cache holds %d entries after a query-string flood, want at most %d", total, maxEntriesPerPath)
+	}
+}
+
+func TestCachePurgeURLRemovesAllVaryVariants(t *testing.T) {
+	c := NewCache(10, 1<<20)
+	en := CacheKey{Host: "a", Method: "GET", Path: "/event", VaryValue: "en"}
+	fr := CacheKey{Host: "a", Method: "GET", Path: "/event", VaryValue: "fr"}
+	other := CacheKey{Host: "a", Method: "GET", Path: "/other"}
+	mkResp := func(b string) *CachedResponse {
+		return &CachedResponse{StatusCode: 200, Header: http.Header{}, Body: []byte(b), StoredAt: time.Now(), TTL: time.Minute}
+	}
+	c.Put(en, "Accept-Language", mkResp("en"))
+	c.Put(fr, "Accept-Language", mkResp("fr"))
+	c.Put(other, "", mkResp("other"))
+	n := c.PurgeURL("a", "/event", "")
+	if n != 2 {
+		t.Fatalf("purged %d entries, want 2", n)
+	}
+	if _, ok := c.Get(en); ok {
+		t.Fatal("expected en variant purged")
+	}
+	if _, ok := c.Get(fr); ok {
+		t.Fatal("expected fr variant purged")
+	}
+	if _, ok := c.Get(other); !ok {
+		t.Fatal("expected unrelated URL to survive purge")
+	}
+}

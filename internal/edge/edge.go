@@ -16,6 +16,7 @@
 package edge
 
 import (
+	"bufio"
 	"context"
 	"crypto/ed25519"
 	"errors"
@@ -28,6 +29,8 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -37,6 +40,24 @@ import (
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 )
+
+// Default cache sizing for EnableCache: 4096 entries is comfortably above a
+// single box's route × Vary-variant count, and 1 MiB caps a single cached
+// body well above a typical HTML page while still bounding worst-case memory
+// (4096 * 1MiB = 4GiB ceiling, never actually reached in practice since most
+// bodies are far smaller).
+const (
+	DefaultCacheMaxEntries   = 4096
+	DefaultCacheMaxBodyBytes = 1 << 20 // 1 MiB
+)
+
+// DefaultCacheMaxTTL is the ceiling every cached entry's TTL is clamped to,
+// however long the app's own max-age asks for. It is what makes spec decision
+// 4 true — "a lost purge self-heals within a bounded window": without a
+// ceiling, an app setting max-age=31536000 turns one dropped purge call into a
+// permanently wrong page. Five minutes is short enough that a missed purge is
+// a blip and long enough that a crawler sweep still rides the cache.
+const DefaultCacheMaxTTL = 5 * time.Minute
 
 // Activator is the hibernation seam (implemented by the activator package):
 // given a hibernate-flagged instance route, it wakes (or joins an in-progress
@@ -75,6 +96,10 @@ type Edge struct {
 	staticPub      ed25519.PublicKey
 	staticCacheDir string
 	staticRecheck  time.Duration
+	// cache, when non-nil, answers cacheable GET/HEAD requests without ever
+	// invoking the hibernation activator or the backend — the mitigation
+	// this whole feature exists for. nil disables caching entirely.
+	cache *Cache
 }
 
 // upstream is one served host: the handler for its backend, plus — when the
@@ -115,6 +140,13 @@ func (e *Edge) EnableStatic(store release.Store, pub ed25519.PublicKey, cacheDir
 	e.staticPub = pub
 	e.staticCacheDir = cacheDir
 	e.staticRecheck = staticRecheck
+}
+
+// EnableCache wires a response cache into the edge. Called once at startup
+// (RunWithActivator or Run); nil is a valid no-op, matching the package's
+// existing nil-means-disabled convention for Activator.
+func (e *Edge) EnableCache(cache *Cache) {
+	e.cache = cache
 }
 
 // SetStaticRecheck tunes how long a static route trusts a resolved channel
@@ -231,15 +263,321 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		e.unknownHost(w, r)
 		return
 	}
+
+	// A Connection: Upgrade request (a WebSocket handshake, typically GET)
+	// must reach the activator/proxy with the real ResponseWriter, completely
+	// untouched by caching: the stdlib reverse proxy's upgrade path type-
+	// asserts the ResponseWriter to http.Hijacker to take over the raw
+	// connection, and once upgraded, the open WebSocket is also what keeps a
+	// hibernating instance's idle clock from firing (the activator's inflight
+	// counting — see internal/activator/activator.go's actEntry.inflight doc
+	// comment). So this path skips caching entirely and stays byte-for-byte
+	// identical to pre-cache behavior, rather than relying on
+	// recordingResponseWriter's Hijack forwarding below.
+	if isUpgradeRequest(r) {
+		if up.hibernating {
+			if e.act.ServeHTTP(w, r, up.route, up.proxy) {
+				return
+			}
+		}
+		up.proxy.ServeHTTP(w, r)
+		return
+	}
+
+	// Cache check happens before the hibernation branch below — a hit must
+	// never reach the activator, since avoiding pointless wakes for
+	// bot/crawler/repeat traffic is the entire point of this cache.
+	cacheable := e.cache != nil && (r.Method == http.MethodGet || r.Method == http.MethodHead)
+	var key CacheKey
+	if cacheable {
+		key = CacheKey{Host: host, Method: r.Method, Path: r.URL.Path, RawQuery: r.URL.RawQuery}
+		// GetFor, not Get: the variant this request belongs to depends on the
+		// response's Vary header, which doesn't exist yet — GetFor resolves it
+		// from the Vary names the last response for this URL recorded, so the
+		// lookup key matches the key maybeStore stored under.
+		if resp, hit := e.cache.GetFor(key, r); hit {
+			writeCached(w, resp)
+			return
+		}
+	}
+
 	if up.hibernating {
 		// Wake (or join an in-progress wake) before proxying; the activator
 		// also stamps this request's activity for the idle clock. Note a bare
 		// TLS handshake never wakes anything — only a proxied request does.
-		if e.act.ServeHTTP(w, r, up.route, up.proxy) {
+		// The response is always recorded (even when not cacheable, in which
+		// case maybeStore is a no-op on rec.cacheable) so this branch stays a
+		// single shape regardless of method.
+		rec := &recordingResponseWriter{ResponseWriter: w, request: r, cacheable: cacheable, maxBody: e.cacheMaxBody()}
+		if e.act.ServeHTTP(rec, r, up.route, up.proxy) {
+			e.maybeStore(key, rec)
 			return
 		}
+		up.proxy.ServeHTTP(rec, r)
+		e.maybeStore(key, rec)
+		return
+	}
+
+	if cacheable {
+		rec := &recordingResponseWriter{ResponseWriter: w, request: r, cacheable: true, maxBody: e.cacheMaxBody()}
+		up.proxy.ServeHTTP(rec, r)
+		e.maybeStore(key, rec)
+		return
 	}
 	up.proxy.ServeHTTP(w, r)
+}
+
+// isUpgradeRequest reports whether r is a protocol-upgrade request (e.g. a
+// WebSocket handshake) per the Connection header's token list (RFC 7230
+// §6.7: comma-separated, case-insensitive — "Upgrade", "keep-alive, Upgrade",
+// etc. all qualify).
+func isUpgradeRequest(r *http.Request) bool {
+	for _, token := range strings.Split(r.Header.Get("Connection"), ",") {
+		if strings.EqualFold(strings.TrimSpace(token), "Upgrade") {
+			return true
+		}
+	}
+	return false
+}
+
+// cacheMaxBody reports the body-size ceiling recordingResponseWriter should
+// enforce, or 0 when caching is disabled (recordingResponseWriter is never
+// constructed with cacheable=true in that case, so the value is unused).
+func (e *Edge) cacheMaxBody() int {
+	if e.cache == nil {
+		return 0
+	}
+	return e.cache.maxBodyBytes
+}
+
+// maybeStore inspects a recorded response and caches it if it qualifies:
+// 2xx status, a Cache-Control that names a positive max-age, and none of the
+// per-visitor markers below. This cache is shared across every visitor of a
+// host and caching is unconditional per route (not opt-in per app), so each
+// refusal here is the only thing standing between one visitor's response and
+// everyone else's:
+//
+//   - Cache-Control: private — the app itself saying "one visitor only".
+//   - Set-Cookie — the response carries per-visitor state (a session id, a
+//     CSRF token); replaying it would hand that cookie to later visitors.
+//   - an Authorization header on the REQUEST — the response is presumed
+//     private per RFC 9111 §3.5, unless Cache-Control explicitly says public,
+//     which is the app asserting the response is safe to share.
+//   - Vary: Cookie — varying by cookie would defeat correctness per-visitor.
+//   - Vary: * — RFC 9111 §4.1 / RFC 9110 §12.5.5: the response depends on
+//     something request headers can't capture, so it is never reusable from
+//     a shared cache.
+//
+// The stored TTL is clamped to DefaultCacheMaxTTL so a lost purge always
+// self-heals within a bounded window.
+func (e *Edge) maybeStore(key CacheKey, rec *recordingResponseWriter) {
+	if e.cache == nil || !rec.cacheable || rec.truncated {
+		return
+	}
+	if rec.status < 200 || rec.status >= 300 {
+		return
+	}
+	cc := joinHeader(rec.Header(), "Cache-Control")
+	ttl, ok := parseMaxAge(cc)
+	if !ok || ttl <= 0 {
+		return
+	}
+	if len(rec.Header().Values("Set-Cookie")) > 0 {
+		return
+	}
+	if len(rec.request.Header.Values("Authorization")) > 0 && !hasCCDirective(cc, "public") {
+		return
+	}
+	if ttl > DefaultCacheMaxTTL {
+		ttl = DefaultCacheMaxTTL
+	}
+	vary := joinHeader(rec.Header(), "Vary")
+	if vary != "" {
+		for _, h := range strings.Split(vary, ",") {
+			h = strings.TrimSpace(h)
+			if h == "*" || strings.EqualFold(h, "Cookie") {
+				return
+			}
+		}
+		// The same computation GetFor replays at lookup time — both call
+		// varyValue so the store key and the lookup key can never drift.
+		key.VaryValue = varyValue(rec.request, vary)
+	}
+	// vary is handed to Put as well as consumed here: it is what Put records
+	// (or, when empty, clears) as this URL's Vary scheme, so the next request's
+	// GetFor resolves the very variant this store used.
+	e.cache.Put(key, vary, &CachedResponse{
+		StatusCode: rec.status,
+		Header:     rec.Header().Clone(),
+		Body:       rec.body,
+		StoredAt:   time.Now(),
+		TTL:        ttl,
+	})
+}
+
+// joinHeader returns every line of one header field as a single comma-joined
+// value. RFC 9110 §5.3: a field may legally appear on multiple lines and that
+// is identical in meaning to one comma-joined line — which is exactly what
+// http.Header.Add produces, and exactly how layered middleware emits
+// list-valued fields (compression adds Vary: Accept-Encoding, the session
+// layer separately adds Vary: Cookie; one handler sets Cache-Control:
+// max-age=600 and an auth wrapper adds Cache-Control: private).
+//
+// Every Cache-Control and Vary question this file asks goes through here
+// because http.Header.Get returns ONLY the first line: reading either field
+// with Get made every later line invisible, so a second line saying "private"
+// or "Cookie" silently failed to refuse the response. Joining with ", " keeps
+// the result a well-formed field value for the comma-splitting parsers below.
+func joinHeader(h http.Header, name string) string {
+	return strings.Join(h.Values(name), ", ")
+}
+
+// varyValue concatenates r's values for each header named in the response's
+// Vary list, in the order Vary names them — the same raw string always
+// produces the same bucket, which is all correctness requires (standard HTTP
+// Vary semantics; RFC 7234 §4.1).
+//
+// vary itself may be a comma-joined multi-line field (see joinHeader); the
+// split-and-trim below handles that form identically to a single line. The
+// request side reads all of a header's lines too, so two requests that differ
+// only in how they split a varied-on header still land in different buckets.
+func varyValue(r *http.Request, vary string) string {
+	var b strings.Builder
+	for _, h := range strings.Split(vary, ",") {
+		h = strings.TrimSpace(h)
+		b.WriteString(h)
+		b.WriteByte('=')
+		b.WriteString(joinHeader(r.Header, h))
+		b.WriteByte(';')
+	}
+	return b.String()
+}
+
+// parseMaxAge extracts max-age from a Cache-Control header. Returns
+// ok=false for "no-store", "no-cache", "private", or a missing/malformed
+// max-age — any of which mean "don't cache this in a shared cache."
+//
+// The whole header is scanned before the max-age is honored, so a
+// "max-age=600, private" (directives in either order, and "private" in its
+// field-name form private="Set-Cookie") is refused rather than cached because
+// max-age happened to come first.
+func parseMaxAge(cc string) (time.Duration, bool) {
+	var ttl time.Duration
+	found := false
+	for name, arg := range ccDirectives(cc) {
+		switch name {
+		case "no-store", "no-cache", "private":
+			return 0, false
+		case "max-age":
+			secs, err := strconv.Atoi(strings.TrimSpace(arg))
+			if err != nil {
+				return 0, false
+			}
+			ttl, found = time.Duration(secs)*time.Second, true
+		}
+	}
+	if !found {
+		return 0, false
+	}
+	return ttl, true
+}
+
+// hasCCDirective reports whether cc carries the named directive.
+func hasCCDirective(cc, want string) bool {
+	for name := range ccDirectives(cc) {
+		if name == want {
+			return true
+		}
+	}
+	return false
+}
+
+// ccDirectives iterates a Cache-Control header as (lowercased name, argument)
+// pairs; the argument is "" for a bare directive. One parse shape for every
+// directive question this file asks.
+func ccDirectives(cc string) func(func(string, string) bool) {
+	return func(yield func(string, string) bool) {
+		for _, part := range strings.Split(cc, ",") {
+			name, arg, _ := strings.Cut(strings.TrimSpace(part), "=")
+			if !yield(strings.ToLower(strings.TrimSpace(name)), arg) {
+				return
+			}
+		}
+	}
+}
+
+// writeCached replays a cached response verbatim onto w.
+func writeCached(w http.ResponseWriter, resp *CachedResponse) {
+	h := w.Header()
+	for k, v := range resp.Header {
+		h[k] = v
+	}
+	w.WriteHeader(resp.StatusCode)
+	w.Write(resp.Body)
+}
+
+// recordingResponseWriter captures a response as it's written so it can be
+// cached afterward, while still passing bytes through to the real client
+// immediately (no buffering delay for the requester). Recording stops
+// (silently, not an error) once the body exceeds maxBody — that response is
+// simply never cached, per maybeStore's rec.truncated check.
+type recordingResponseWriter struct {
+	http.ResponseWriter
+	request   *http.Request
+	cacheable bool
+	maxBody   int
+	status    int
+	body      []byte
+	truncated bool
+	wroteHdr  bool
+}
+
+func (r *recordingResponseWriter) WriteHeader(status int) {
+	if !r.wroteHdr {
+		r.status = status
+		r.wroteHdr = true
+	}
+	r.ResponseWriter.WriteHeader(status)
+}
+
+func (r *recordingResponseWriter) Write(p []byte) (int, error) {
+	if !r.wroteHdr {
+		r.WriteHeader(http.StatusOK)
+	}
+	if r.cacheable && !r.truncated {
+		if len(r.body)+len(p) > r.maxBody {
+			r.truncated = true
+			r.body = nil
+		} else {
+			r.body = append(r.body, p...)
+		}
+	}
+	return r.ResponseWriter.Write(p)
+}
+
+// Hijack forwards to the underlying ResponseWriter's http.Hijacker, when it
+// implements one — the same optional-interface pattern the stdlib itself
+// uses. ServeHTTP special-cases upgrade requests before ever constructing a
+// recordingResponseWriter (see isUpgradeRequest), so this method is not
+// expected to be called on the hot path today; it exists so the wrapper type
+// is never itself the reason a hijack fails, matching http.ResponseWriter
+// wrapper conventions generally.
+func (r *recordingResponseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	hj, ok := r.ResponseWriter.(http.Hijacker)
+	if !ok {
+		return nil, nil, fmt.Errorf("edge: underlying ResponseWriter does not support http.Hijacker")
+	}
+	return hj.Hijack()
+}
+
+// Flush forwards to the underlying ResponseWriter's http.Flusher, when it
+// implements one — needed so a recorded (non-upgrade) response can still
+// stream incrementally to the real client, e.g. Server-Sent Events, instead
+// of buffering until the handler returns.
+func (r *recordingResponseWriter) Flush() {
+	if f, ok := r.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
 }
 
 // unknownHost answers a request for a host we don't serve: a redirect to the
@@ -375,12 +713,15 @@ func isRetryableDialErr(err error) bool {
 
 // Run is the `carlos edge` verb: the shared front door for every instance,
 // sibling service, and static site on the box.
-func Run(args []string) { RunWithActivator(args, nil) }
+func Run(args []string) {
+	RunWithActivator(args, nil, NewCache(DefaultCacheMaxEntries, DefaultCacheMaxBodyBytes))
+}
 
 // RunWithActivator is Run with an injected hibernation activator — the seam
 // `carlos agent` (internal/host) uses to compose edge + activator in one
-// process. act may be nil: pure proxy, exactly Run's behavior.
-func RunWithActivator(args []string, act Activator) {
+// process. act may be nil: pure proxy, exactly Run's behavior. cache may
+// also be nil, disabling response caching entirely.
+func RunWithActivator(args []string, act Activator, cache *Cache) {
 	dataDir := envOr("CARLOS_DATA_DIR", "/data")
 	fs := flag.NewFlagSet("edge", flag.ExitOnError)
 	registryPath := fs.String("registry", filepath.Join(dataDir, "registry.db"), "registry SQLite path (default $CARLOS_DATA_DIR/registry.db)")
@@ -403,6 +744,7 @@ func RunWithActivator(args []string, act Activator) {
 		log.Fatalf("edge: load routes: %v", err)
 	}
 	e.fallbackURL = *fallbackURL
+	e.EnableCache(cache)
 
 	// Static serving lights up when the environment carries a deployment
 	// store and the release pubkey; otherwise static routes 404 until it does.

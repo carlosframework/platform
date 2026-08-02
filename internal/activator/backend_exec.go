@@ -19,6 +19,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/carlosframework/platform/internal/edge"
 	"github.com/carlosframework/platform/internal/lease"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
@@ -50,6 +51,10 @@ type ExecBackend struct {
 	// but a carlos app is a separate binary from the release store — there is
 	// nothing sensible to invent here, and the adopt pass owns the symlinks.
 	Materialize func(ctx context.Context, host string) error
+	// Cache, when non-nil, gets a purge listener started for each spawned
+	// instance so it can invalidate its own cached responses right after a
+	// write. Nil disables this — no purge listener, no error.
+	Cache *edge.Cache
 }
 
 var _ Backend = (*ExecBackend)(nil)
@@ -231,8 +236,21 @@ func (b *ExecBackend) Start(ctx context.Context, rt registry.Route) (Proc, strin
 		return nil, "", fmt.Errorf("read env file: %w", err)
 	}
 
+	// The control socket reaches the child through its ENVIRONMENT, never as a
+	// CLI flag: every app binary built before this feature existed parses its
+	// flags with flag.ExitOnError, which exits 2 on an unrecognized flag — so
+	// passing --control-socket would refuse to start every app that hasn't
+	// also shipped support for it, a fleet-wide outage on agent upgrade. An
+	// environment variable a binary doesn't know about is simply ignored.
+	// Only set when there's actually a purge listener to talk to, so the
+	// child's environment stays honest about what exists.
+	controlSocket := rt.Socket + ".control"
+	childVars := fileEnv
+	if b.Cache != nil {
+		childVars = withVar(fileEnv, "CARLOS_CONTROL_SOCKET", controlSocket)
+	}
 	cmd := exec.Command(bin, "--socket", rt.Socket, "--db", dbPath)
-	cmd.Env = childEnv(fileEnv)
+	cmd.Env = childEnv(childVars)
 	// The child logs through the agent's own stderr/stdout (journald under
 	// systemd); there's no per-instance unit to own a log stream anymore.
 	cmd.Stdout = os.Stdout
@@ -252,6 +270,25 @@ func (b *ExecBackend) Start(ctx context.Context, rt registry.Route) (Proc, strin
 	}
 
 	p := &childProc{cmd: cmd, done: make(chan struct{})}
+	if b.Cache != nil {
+		// A fresh process for this host is exactly the moment its cached
+		// content becomes suspect: a deploy/redeploy means new code and
+		// potentially new pages, and nothing else would invalidate them until
+		// their TTL ran out. Drop the whole host's entries before the new
+		// process serves its first request.
+		if n := b.Cache.PurgeHost(rt.Host); n > 0 {
+			log.Printf("activator: purged %d cached response(s) for %s on spawn", n, rt.Host)
+		}
+		pl, err := edge.ListenPurge(controlSocket, rt.Host, b.Cache)
+		if err != nil {
+			// Not fatal to the wake — the instance still serves requests, it
+			// just can't purge its own cache until the next restart. A
+			// stuck-stale cache self-heals via the safety-net TTL anyway.
+			log.Printf("activator: purge listener for %s: %v (continuing without it)", rt.Host, err)
+		} else {
+			p.purge = pl
+		}
+	}
 	go func() {
 		p.err = cmd.Wait()
 		close(p.done)
@@ -283,6 +320,17 @@ func childEnv(fileEnv map[string]string) []string {
 		env = append(env, k+"="+v)
 	}
 	return env
+}
+
+// withVar returns a copy of env with key=value added — a copy, so the
+// caller's map (an EnvironmentFile's parsed contents) is never mutated.
+func withVar(env map[string]string, key, value string) map[string]string {
+	out := make(map[string]string, len(env)+1)
+	for k, v := range env {
+		out[k] = v
+	}
+	out[key] = value
+	return out
 }
 
 // sidecarEnvPath: the host's sidecar EnvironmentFile,
@@ -402,9 +450,10 @@ func readEnvFile(path string) (map[string]string, error) {
 // childProc is a spawned child: SIGTERM starts the instance's own graceful
 // drain; SIGKILL only if it overstays.
 type childProc struct {
-	cmd  *exec.Cmd
-	done chan struct{}
-	err  error
+	cmd   *exec.Cmd
+	done  chan struct{}
+	err   error
+	purge *edge.PurgeListener // nil if b.Cache was nil or ListenPurge failed
 }
 
 func (p *childProc) Exited() bool {
@@ -417,6 +466,9 @@ func (p *childProc) Exited() bool {
 }
 
 func (p *childProc) Stop(ctx context.Context) error {
+	if p.purge != nil {
+		p.purge.Close()
+	}
 	if p.Exited() {
 		return nil
 	}

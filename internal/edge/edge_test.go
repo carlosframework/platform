@@ -1,8 +1,12 @@
 package edge
 
 import (
+	"bufio"
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -10,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -470,5 +475,830 @@ func TestHibernatingRouteGoesThroughActivator(t *testing.T) {
 	last := act.retired[len(act.retired)-1]
 	if !last["hib.example.com"] {
 		t.Fatalf("RetireExcept keep-set %v missing hib.example.com", last)
+	}
+}
+
+// refusingActivator fails the test immediately if ever invoked — used to
+// prove a cache hit never reaches the activator at all.
+type refusingActivator struct{ t *testing.T }
+
+func (r refusingActivator) ServeHTTP(w http.ResponseWriter, req *http.Request, rt registry.Route, proxy http.Handler) bool {
+	r.t.Fatal("activator invoked on what should have been a cache hit — this defeats the whole point of caching")
+	return true
+}
+
+func (r refusingActivator) RetireExcept(keep map[string]bool) {}
+
+func TestServeHTTPCacheHitNeverInvokesActivator(t *testing.T) {
+	reg := openReg(t)
+	// Addr is deliberately a bogus, never-dialed address: if the cache
+	// check is ever bypassed, proxying to it fails loudly instead of
+	// silently succeeding, which would mask the bug.
+	if err := reg.Upsert(registry.Route{Host: "cached.example.com", Kind: "instance", Addr: "127.0.0.1:1", Status: "ready", Hibernate: true}); err != nil {
+		t.Fatalf("upsert: %v", err)
+	}
+	e, err := New(reg, refusingActivator{t: t})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	e.EnableCache(NewCache(DefaultCacheMaxEntries, DefaultCacheMaxBodyBytes))
+	key := CacheKey{Host: "cached.example.com", Method: "GET", Path: "/event"}
+	e.cache.Put(key, "", &CachedResponse{
+		StatusCode: 200,
+		Header:     http.Header{"Content-Type": {"text/html"}},
+		Body:       []byte("cached page"),
+		StoredAt:   time.Now(),
+		TTL:        time.Minute,
+	})
+
+	rec := httptest.NewRecorder()
+	e.ServeHTTP(rec, httptest.NewRequest("GET", "http://cached.example.com/event", nil))
+
+	if rec.Code != 200 {
+		t.Fatalf("status = %d, want 200", rec.Code)
+	}
+	if rec.Body.String() != "cached page" {
+		t.Fatalf("body = %q, want %q", rec.Body.String(), "cached page")
+	}
+}
+
+func TestServeHTTPCacheMissPopulatesCacheFromResponse(t *testing.T) {
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "max-age=60")
+		w.WriteHeader(200)
+		w.Write([]byte("fresh page"))
+	}))
+	t.Cleanup(backend.Close)
+
+	reg := openReg(t)
+	if err := reg.Upsert(registry.Route{Host: "miss.example.com", Kind: "instance", Addr: backend.Listener.Addr().String(), Status: "ready"}); err != nil {
+		t.Fatalf("upsert: %v", err)
+	}
+	e, err := New(reg, nil)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	e.EnableCache(NewCache(DefaultCacheMaxEntries, DefaultCacheMaxBodyBytes))
+
+	rec1 := httptest.NewRecorder()
+	e.ServeHTTP(rec1, httptest.NewRequest("GET", "http://miss.example.com/event", nil))
+	if rec1.Body.String() != "fresh page" {
+		t.Fatalf("first response body = %q, want %q", rec1.Body.String(), "fresh page")
+	}
+
+	// Close the backend so a second real request would fail to dial —
+	// proves the second request is answered from cache, not the backend.
+	backend.Close()
+	rec2 := httptest.NewRecorder()
+	e.ServeHTTP(rec2, httptest.NewRequest("GET", "http://miss.example.com/event", nil))
+	if rec2.Body.String() != "fresh page" {
+		t.Fatalf("second response body = %q, want %q (should be served from cache)", rec2.Body.String(), "fresh page")
+	}
+}
+
+func TestServeHTTPNeverCachesNon2xx(t *testing.T) {
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "max-age=60")
+		w.WriteHeader(500)
+		w.Write([]byte("boom"))
+	}))
+	t.Cleanup(backend.Close)
+
+	reg := openReg(t)
+	if err := reg.Upsert(registry.Route{Host: "err.example.com", Kind: "instance", Addr: backend.Listener.Addr().String(), Status: "ready"}); err != nil {
+		t.Fatalf("upsert: %v", err)
+	}
+	e, err := New(reg, nil)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	e.EnableCache(NewCache(DefaultCacheMaxEntries, DefaultCacheMaxBodyBytes))
+
+	e.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "http://err.example.com/event", nil))
+
+	if _, ok := e.cache.Get(CacheKey{Host: "err.example.com", Method: "GET", Path: "/event"}); ok {
+		t.Fatal("a 500 response must never be cached")
+	}
+}
+
+// varyBackendEdge wires an Edge in front of a backend that echoes the request's
+// Accept-Language and counts its own invocations — the counter is what proves a
+// second request was answered from cache rather than re-proxied, which asserting
+// on response bodies alone cannot do (a miss echoes the same body a hit would).
+func varyBackendEdge(t *testing.T, host string, hits *atomic.Int64) *Edge {
+	t.Helper()
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.Header().Set("Cache-Control", "max-age=60")
+		w.Header().Set("Vary", "Accept-Language")
+		w.WriteHeader(200)
+		w.Write([]byte("lang=" + r.Header.Get("Accept-Language")))
+	}))
+	t.Cleanup(backend.Close)
+
+	reg := openReg(t)
+	if err := reg.Upsert(registry.Route{Host: host, Kind: "instance", Addr: backend.Listener.Addr().String(), Status: "ready"}); err != nil {
+		t.Fatalf("upsert: %v", err)
+	}
+	e, err := New(reg, nil)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	e.EnableCache(NewCache(DefaultCacheMaxEntries, DefaultCacheMaxBodyBytes))
+	return e
+}
+
+// getLang issues a GET carrying Accept-Language: lang (omitted entirely when
+// lang is "") and returns the body.
+func getLang(t *testing.T, e *Edge, url, lang string) string {
+	t.Helper()
+	req := httptest.NewRequest("GET", url, nil)
+	if lang != "" {
+		req.Header.Set("Accept-Language", lang)
+	}
+	rec := httptest.NewRecorder()
+	e.ServeHTTP(rec, req)
+	return rec.Body.String()
+}
+
+// A Vary-carrying response must be both separated per variant AND actually
+// re-served from cache on a repeat request. The backend-invocation count is
+// the load-bearing assertion: pre-fix, ServeHTTP looked entries up with an
+// empty VaryValue while maybeStore stored them under varyValue(request, vary),
+// so every request was a miss — 4 backend hits, not 2 — while the bodies still
+// differed per language, which is why the old body-comparison assertion passed
+// with Vary support entirely broken.
+func TestServeHTTPVaryAcceptLanguageProducesSeparateEntries(t *testing.T) {
+	var hits atomic.Int64
+	e := varyBackendEdge(t, "i18n.example.com", &hits)
+	const url = "http://i18n.example.com/event"
+
+	for _, want := range []struct{ lang, body string }{
+		{"en", "lang=en"}, {"en", "lang=en"}, {"fr", "lang=fr"}, {"fr", "lang=fr"},
+	} {
+		if got := getLang(t, e, url, want.lang); got != want.body {
+			t.Fatalf("Accept-Language %q: body = %q, want %q", want.lang, got, want.body)
+		}
+	}
+
+	if n := hits.Load(); n != 2 {
+		t.Fatalf("backend invoked %d times across 4 requests (en, en, fr, fr), want 2 — the repeat of each language must be served from cache", n)
+	}
+}
+
+// The core regression: a repeat of an identical request against a
+// Vary-carrying response must hit. Here no Accept-Language is sent at all, so
+// both requests resolve to the same (empty-valued) variant.
+func TestServeHTTPVaryRepeatIdenticalRequestHitsCache(t *testing.T) {
+	var hits atomic.Int64
+	e := varyBackendEdge(t, "repeat.example.com", &hits)
+	const url = "http://repeat.example.com/event"
+
+	if got := getLang(t, e, url, ""); got != "lang=" {
+		t.Fatalf("first body = %q, want %q", got, "lang=")
+	}
+	if got := getLang(t, e, url, ""); got != "lang=" {
+		t.Fatalf("second body = %q, want %q", got, "lang=")
+	}
+	if n := hits.Load(); n != 1 {
+		t.Fatalf("backend invoked %d times across 2 identical requests, want 1 — the second must be a cache hit", n)
+	}
+}
+
+// A crawler pumping distinct Vary values at one URL must not be able to fill
+// the cache with unreachable variants: the per-URL cap bounds how many a
+// single URL can occupy, evicting the oldest as new ones arrive.
+func TestServeHTTPVaryVariantCapBoundsEntriesPerURL(t *testing.T) {
+	var hits atomic.Int64
+	e := varyBackendEdge(t, "flood.example.com", &hits)
+	const url = "http://flood.example.com/event"
+
+	langs := make([]string, 4*maxVaryVariantsPerURL)
+	for i := range langs {
+		langs[i] = fmt.Sprintf("xx-%d", i)
+		getLang(t, e, url, langs[i])
+	}
+
+	uk := CacheKey{Host: "flood.example.com", Method: "GET", Path: "/event"}.urlKey()
+	e.cache.mu.Lock()
+	n := len(e.cache.byURL[uk])
+	e.cache.mu.Unlock()
+	if n > maxVaryVariantsPerURL {
+		t.Fatalf("one URL holds %d cached variants, want at most %d", n, maxVaryVariantsPerURL)
+	}
+
+	// The newest variant survives; the oldest was evicted to make room.
+	before := hits.Load()
+	getLang(t, e, url, langs[len(langs)-1])
+	if hits.Load() != before {
+		t.Fatal("the most recent Vary variant should still be cached")
+	}
+	getLang(t, e, url, langs[0])
+	if hits.Load() != before+1 {
+		t.Fatal("the oldest Vary variant should have been evicted by the per-URL cap")
+	}
+}
+
+// cacheProbeEdge wires an Edge whose backend answers with headers chosen per
+// path by hdr — the shape every "must not be cached" rule test needs.
+func cacheProbeEdge(t *testing.T, host string, hdr func(path string, h http.Header)) *Edge {
+	t.Helper()
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hdr(r.URL.Path, w.Header())
+		w.WriteHeader(200)
+		w.Write([]byte("body for " + r.URL.Path))
+	}))
+	t.Cleanup(backend.Close)
+
+	reg := openReg(t)
+	if err := reg.Upsert(registry.Route{Host: host, Kind: "instance", Addr: backend.Listener.Addr().String(), Status: "ready"}); err != nil {
+		t.Fatalf("upsert: %v", err)
+	}
+	e, err := New(reg, nil)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	e.EnableCache(NewCache(DefaultCacheMaxEntries, DefaultCacheMaxBodyBytes))
+	return e
+}
+
+func cachedAt(e *Edge, host, path string) bool {
+	_, ok := e.cache.Get(CacheKey{Host: host, Method: "GET", Path: path})
+	return ok
+}
+
+// Cache-Control: private means "for one visitor only" — caching it at the
+// shared edge and replaying it to everyone else is a cross-visitor leak.
+func TestServeHTTPRefusesCacheControlPrivate(t *testing.T) {
+	e := cacheProbeEdge(t, "priv.example.com", func(path string, h http.Header) {
+		if path == "/private" {
+			h.Set("Cache-Control", "private, max-age=600")
+			return
+		}
+		h.Set("Cache-Control", "max-age=600")
+	})
+	e.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "http://priv.example.com/private", nil))
+	e.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "http://priv.example.com/shared", nil))
+
+	if cachedAt(e, "priv.example.com", "/private") {
+		t.Fatal("a Cache-Control: private response must never be cached at the shared edge")
+	}
+	if !cachedAt(e, "priv.example.com", "/shared") {
+		t.Fatal("an ordinary max-age response must still be cached")
+	}
+}
+
+// A Set-Cookie response carries per-visitor state (a session, a CSRF token);
+// caching it would hand that cookie to every later visitor.
+func TestServeHTTPRefusesResponseWithSetCookie(t *testing.T) {
+	e := cacheProbeEdge(t, "cookie2.example.com", func(path string, h http.Header) {
+		h.Set("Cache-Control", "max-age=600")
+		if path == "/session" {
+			h.Set("Set-Cookie", "sid=abc123; Path=/; HttpOnly")
+		}
+	})
+	e.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "http://cookie2.example.com/session", nil))
+	e.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "http://cookie2.example.com/plain", nil))
+
+	if cachedAt(e, "cookie2.example.com", "/session") {
+		t.Fatal("a response carrying Set-Cookie must never be cached — the cookie would be replayed to other visitors")
+	}
+	if !cachedAt(e, "cookie2.example.com", "/plain") {
+		t.Fatal("a response without Set-Cookie must still be cached")
+	}
+}
+
+// A response to an Authorization-bearing request is presumed private (RFC 9111
+// §3.5) unless the app explicitly marks it public.
+func TestServeHTTPRefusesAuthorizedRequestUnlessPublic(t *testing.T) {
+	e := cacheProbeEdge(t, "auth.example.com", func(path string, h http.Header) {
+		if path == "/public" {
+			h.Set("Cache-Control", "public, max-age=600")
+			return
+		}
+		h.Set("Cache-Control", "max-age=600")
+	})
+	authGet := func(path string) {
+		req := httptest.NewRequest("GET", "http://auth.example.com"+path, nil)
+		req.Header.Set("Authorization", "Bearer secret-token")
+		e.ServeHTTP(httptest.NewRecorder(), req)
+	}
+	authGet("/account")
+	authGet("/public")
+	e.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "http://auth.example.com/anon", nil))
+
+	if cachedAt(e, "auth.example.com", "/account") {
+		t.Fatal("a response to an Authorization-bearing request must not be cached without an explicit Cache-Control: public")
+	}
+	if !cachedAt(e, "auth.example.com", "/public") {
+		t.Fatal("Cache-Control: public overrides the Authorization concern (RFC 9111 §3.5) — this response should be cached")
+	}
+	if !cachedAt(e, "auth.example.com", "/anon") {
+		t.Fatal("an unauthenticated request's ordinary max-age response must still be cached")
+	}
+}
+
+// An app asking for a year of freshness would make a single lost purge
+// effectively permanent; the edge clamps every TTL to its own ceiling so a
+// missed purge always self-heals within a bounded window (spec decision 4).
+func TestServeHTTPClampsMaxAgeToCeiling(t *testing.T) {
+	e := cacheProbeEdge(t, "ttl.example.com", func(path string, h http.Header) {
+		h.Set("Cache-Control", "max-age=31536000")
+	})
+	e.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "http://ttl.example.com/event", nil))
+
+	resp, ok := e.cache.Get(CacheKey{Host: "ttl.example.com", Method: "GET", Path: "/event"})
+	if !ok {
+		t.Fatal("expected the response to be cached")
+	}
+	if resp.TTL != DefaultCacheMaxTTL {
+		t.Fatalf("cached TTL = %s, want it clamped to %s", resp.TTL, DefaultCacheMaxTTL)
+	}
+}
+
+func TestServeHTTPRefusesVaryCookie(t *testing.T) {
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "max-age=60")
+		w.Header().Set("Vary", "Cookie")
+		w.WriteHeader(200)
+		w.Write([]byte("should not be cached"))
+	}))
+	t.Cleanup(backend.Close)
+
+	reg := openReg(t)
+	if err := reg.Upsert(registry.Route{Host: "cookie.example.com", Kind: "instance", Addr: backend.Listener.Addr().String(), Status: "ready"}); err != nil {
+		t.Fatalf("upsert: %v", err)
+	}
+	e, err := New(reg, nil)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	e.EnableCache(NewCache(DefaultCacheMaxEntries, DefaultCacheMaxBodyBytes))
+
+	e.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "http://cookie.example.com/event", nil))
+
+	if _, ok := e.cache.Get(CacheKey{Host: "cookie.example.com", Method: "GET", Path: "/event"}); ok {
+		t.Fatal("a response Vary-ing on Cookie must never be cached — it would defeat per-visitor correctness")
+	}
+}
+
+// cachedVariants counts every cached variant of one URL, whatever VaryValue
+// each was stored under. A "must not be cached" assertion has to ask this
+// question rather than Get with an empty VaryValue: a response that varies is
+// stored under a computed variant key, so the empty-key Get misses and the
+// assertion passes whether or not the refusal actually fired.
+func cachedVariants(e *Edge, host, path string) int {
+	uk := CacheKey{Host: host, Method: "GET", Path: path}.urlKey()
+	e.cache.mu.Lock()
+	defer e.cache.mu.Unlock()
+	return len(e.cache.byURL[uk])
+}
+
+// getWith issues a GET carrying one extra header and returns the recorder.
+func getWith(t *testing.T, e *Edge, url, name, value string) *httptest.ResponseRecorder {
+	t.Helper()
+	req := httptest.NewRequest("GET", url, nil)
+	if name != "" {
+		req.Header.Set(name, value)
+	}
+	rec := httptest.NewRecorder()
+	e.ServeHTTP(rec, req)
+	return rec
+}
+
+// RFC 9110 §5.3: one header field may arrive as several lines, and that is
+// semantically identical to a single comma-joined line — which is exactly what
+// http.Header.Add produces and what layered middleware emits in practice
+// (compression adds Vary: Accept-Encoding, the session layer separately adds
+// Vary: Cookie). http.Header.Get returns only the FIRST line, so reading Vary
+// that way made everything after it invisible: the Vary: Cookie refusal never
+// fired and the entry was keyed on Accept-Encoding alone, so one visitor's
+// cookie-scoped response was replayed to the next visitor.
+func TestServeHTTPRefusesVaryCookieSplitAcrossHeaderLines(t *testing.T) {
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "max-age=60")
+		// Two separate Add calls, the standard shape for a list-valued header.
+		w.Header().Add("Vary", "Accept-Encoding")
+		w.Header().Add("Vary", "Cookie")
+		w.WriteHeader(200)
+		w.Write([]byte("dashboard for " + r.Header.Get("Cookie")))
+	}))
+	t.Cleanup(backend.Close)
+
+	reg := openReg(t)
+	if err := reg.Upsert(registry.Route{Host: "split.example.com", Kind: "instance", Addr: backend.Listener.Addr().String(), Status: "ready"}); err != nil {
+		t.Fatalf("upsert: %v", err)
+	}
+	e, err := New(reg, nil)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	e.EnableCache(NewCache(DefaultCacheMaxEntries, DefaultCacheMaxBodyBytes))
+	const url = "http://split.example.com/dashboard"
+
+	alice := getWith(t, e, url, "Cookie", "sid=alice").Body.String()
+	if alice != "dashboard for sid=alice" {
+		t.Fatalf("alice body = %q, want %q", alice, "dashboard for sid=alice")
+	}
+	if n := cachedVariants(e, "split.example.com", "/dashboard"); n != 0 {
+		// Errorf, not Fatalf: the replay assertion below is the live
+		// consequence and is worth reporting in the same run.
+		t.Errorf("%d variants cached for a response that varies on Cookie, want 0 — a multi-line Vary is still a Vary", n)
+	}
+
+	bob := getWith(t, e, url, "Cookie", "sid=bob").Body.String()
+	if bob != "dashboard for sid=bob" {
+		t.Fatalf("bob was served %q — one visitor's cookie-scoped response was replayed to another", bob)
+	}
+}
+
+// The same root cause on Cache-Control: with max-age=600 on one line and
+// private on the next, Header.Get saw only max-age and the private response
+// was cached at the shared edge — the cross-visitor leak the private rule
+// exists to prevent.
+func TestServeHTTPRefusesCacheControlPrivateSplitAcrossHeaderLines(t *testing.T) {
+	e := cacheProbeEdge(t, "splitcc.example.com", func(path string, h http.Header) {
+		if path == "/private" {
+			h.Add("Cache-Control", "max-age=600")
+			h.Add("Cache-Control", "private")
+			return
+		}
+		h.Set("Cache-Control", "max-age=600")
+	})
+	e.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "http://splitcc.example.com/private", nil))
+	e.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "http://splitcc.example.com/shared", nil))
+
+	if n := cachedVariants(e, "splitcc.example.com", "/private"); n != 0 {
+		t.Fatalf("%d entries cached for a response whose second Cache-Control line says private, want 0", n)
+	}
+	if !cachedAt(e, "splitcc.example.com", "/shared") {
+		t.Fatal("an ordinary max-age response must still be cached")
+	}
+}
+
+// The same root cause once more, on the Authorization rule: a response to an
+// Authorization-bearing request is private per RFC 9111 §3.5 unless
+// Cache-Control says public — and "public" on a second header line counts.
+func TestServeHTTPAuthorizedPublicSplitAcrossHeaderLines(t *testing.T) {
+	e := cacheProbeEdge(t, "splitauth.example.com", func(path string, h http.Header) {
+		h.Add("Cache-Control", "max-age=600")
+		h.Add("Cache-Control", "public")
+	})
+	req := httptest.NewRequest("GET", "http://splitauth.example.com/public", nil)
+	req.Header.Set("Authorization", "Bearer secret-token")
+	e.ServeHTTP(httptest.NewRecorder(), req)
+
+	if !cachedAt(e, "splitauth.example.com", "/public") {
+		t.Fatal("Cache-Control: public on a second header line still overrides the Authorization concern")
+	}
+}
+
+// An app that emits Vary only for some requests — CORS middleware adding
+// Vary: Origin only when the request carries Origin, content negotiation
+// adding Vary: Accept only when it must — used to poison its own URL
+// permanently: the first Vary-carrying response recorded the Vary names for
+// that URL and nothing ever cleared them, so later non-Vary responses were
+// stored under the empty variant while every lookup kept resolving against the
+// remembered names. Store and lookup drifted apart, every ordinary request
+// missed, and on a hibernating route every miss is a wake — a remote,
+// unauthenticated wake-storm from one request.
+func TestServeHTTPConditionalVaryDoesNotPoisonURL(t *testing.T) {
+	var hits atomic.Int64
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.Header().Set("Cache-Control", "max-age=60")
+		if origin := r.Header.Get("Origin"); origin != "" {
+			w.Header().Set("Vary", "Origin")
+			w.Header().Set("Access-Control-Allow-Origin", origin)
+		}
+		w.WriteHeader(200)
+		w.Write([]byte("page"))
+	}))
+	t.Cleanup(backend.Close)
+
+	reg := openReg(t)
+	if err := reg.Upsert(registry.Route{Host: "cors.example.com", Kind: "instance", Addr: backend.Listener.Addr().String(), Status: "ready"}); err != nil {
+		t.Fatalf("upsert: %v", err)
+	}
+	e, err := New(reg, nil)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	e.EnableCache(NewCache(DefaultCacheMaxEntries, DefaultCacheMaxBodyBytes))
+	const url = "http://cors.example.com/page"
+
+	// One unauthenticated request on a cold URL, eliciting the Vary variant.
+	getWith(t, e, url, "Origin", "https://crawler.example")
+
+	// Then ordinary traffic: the first is a legitimate miss, every one after
+	// it must be served from cache.
+	var last *httptest.ResponseRecorder
+	for i := 0; i < 10; i++ {
+		last = getWith(t, e, url, "", "")
+		if got := last.Body.String(); got != "page" {
+			t.Fatalf("ordinary request %d body = %q, want %q", i, got, "page")
+		}
+	}
+	if n := hits.Load(); n != 2 {
+		t.Fatalf("backend invoked %d times for 1 Origin request + 10 ordinary ones, want 2 — after the first ordinary miss every ordinary request must hit the cache", n)
+	}
+	if acao := last.Header().Get("Access-Control-Allow-Origin"); acao != "" {
+		t.Fatalf("ordinary request served the Origin variant (Access-Control-Allow-Origin: %s)", acao)
+	}
+}
+
+// The same root cause on the Authorization rule, but in the read of the
+// REQUEST'S Authorization header rather than the response's Cache-Control:
+// http.Header.Get returns only the first line, so a request that splits
+// Authorization across two lines (an empty first line, the real credential on
+// the second — Go's HTTP server accepts exactly this from a client) made Get
+// see "" and the request looked unauthenticated. The RFC 9111 §3.5 refusal
+// never fired and a credentialed response got cached at the shared edge for
+// everyone.
+func TestServeHTTPRefusesAuthorizationSplitAcrossHeaderLines(t *testing.T) {
+	e := cacheProbeEdge(t, "splitauthreq.example.com", func(path string, h http.Header) {
+		if path == "/public" {
+			h.Set("Cache-Control", "max-age=60, public")
+			return
+		}
+		h.Set("Cache-Control", "max-age=60")
+	})
+
+	req := httptest.NewRequest("GET", "http://splitauthreq.example.com/private", nil)
+	req.Header.Add("Authorization", "")
+	req.Header.Add("Authorization", "Bearer secret-token")
+	e.ServeHTTP(httptest.NewRecorder(), req)
+
+	if n := cachedVariants(e, "splitauthreq.example.com", "/private"); n != 0 {
+		t.Fatalf("%d variants cached for a request whose Authorization arrived on a second header line, want 0 — a multi-line Authorization is still an Authorization", n)
+	}
+
+	// Positive control: the same split-Authorization request, but the
+	// response says public — proving the refusal isn't just breaking caching
+	// wholesale.
+	pubReq := httptest.NewRequest("GET", "http://splitauthreq.example.com/public", nil)
+	pubReq.Header.Add("Authorization", "")
+	pubReq.Header.Add("Authorization", "Bearer secret-token")
+	e.ServeHTTP(httptest.NewRecorder(), pubReq)
+
+	if !cachedAt(e, "splitauthreq.example.com", "/public") {
+		t.Fatal("Cache-Control: public must still be cached even with a split-line Authorization present")
+	}
+}
+
+// RFC 9111 §4.1 / RFC 9110 §12.5.5: Vary: * means the response is NEVER
+// reusable from a shared cache — it signals that the response depends on
+// something not captured by request headers at all. The token-scanning loop
+// treated "*" as if it were an ordinary header name: varyValue computed the
+// constant string "*=;" for every request regardless of who they were, so one
+// variant was stored and replayed to everyone.
+func TestServeHTTPRefusesVaryStar(t *testing.T) {
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "max-age=60")
+		w.Header().Set("Vary", "*")
+		w.WriteHeader(200)
+		w.Write([]byte("dashboard for " + r.Header.Get("Cookie")))
+	}))
+	t.Cleanup(backend.Close)
+
+	reg := openReg(t)
+	if err := reg.Upsert(registry.Route{Host: "varystar.example.com", Kind: "instance", Addr: backend.Listener.Addr().String(), Status: "ready"}); err != nil {
+		t.Fatalf("upsert: %v", err)
+	}
+	e, err := New(reg, nil)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	e.EnableCache(NewCache(DefaultCacheMaxEntries, DefaultCacheMaxBodyBytes))
+	const url = "http://varystar.example.com/dashboard"
+
+	alice := getWith(t, e, url, "Cookie", "sid=alice").Body.String()
+	if alice != "dashboard for sid=alice" {
+		t.Fatalf("alice body = %q, want %q", alice, "dashboard for sid=alice")
+	}
+	if n := cachedVariants(e, "varystar.example.com", "/dashboard"); n != 0 {
+		// Errorf, not Fatalf: the replay assertion below is the live
+		// consequence and is worth reporting in the same run.
+		t.Errorf("%d variants cached for a response carrying Vary: *, want 0 — Vary: * means never reusable from a shared cache", n)
+	}
+
+	bob := getWith(t, e, url, "Cookie", "sid=bob").Body.String()
+	if bob != "dashboard for sid=bob" {
+		t.Fatalf("bob was served %q — one visitor's response was replayed to another despite Vary: *", bob)
+	}
+}
+
+// hijackableRecorder embeds httptest.ResponseRecorder (which deliberately
+// does NOT implement http.Hijacker) and adds a no-op Hijack, standing in for
+// a real connection's ResponseWriter — the minimum shape needed to prove
+// ServeHTTP passes an Upgrade request's ResponseWriter through untouched
+// instead of wrapping it in recordingResponseWriter (which pre-fix had no
+// Hijack, breaking the stdlib reverse proxy's WebSocket-upgrade path).
+type hijackableRecorder struct {
+	*httptest.ResponseRecorder
+}
+
+func (h *hijackableRecorder) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	return nil, nil, nil
+}
+
+// hijackCheckingActivator fails the test if the ResponseWriter it's handed
+// doesn't satisfy http.Hijacker — proving ServeHTTP special-cased the
+// Upgrade request instead of wrapping it in recordingResponseWriter.
+type hijackCheckingActivator struct{ t *testing.T }
+
+func (h hijackCheckingActivator) ServeHTTP(w http.ResponseWriter, r *http.Request, rt registry.Route, proxy http.Handler) bool {
+	if _, ok := w.(http.Hijacker); !ok {
+		h.t.Fatal("ResponseWriter passed to activator for an Upgrade request does not implement http.Hijacker — recordingResponseWriter must not wrap upgrade requests")
+	}
+	return true
+}
+
+func (h hijackCheckingActivator) RetireExcept(keep map[string]bool) {}
+
+// TestServeHTTPUpgradeRequestBypassesRecording proves a Connection: Upgrade
+// request (a WebSocket handshake) to a hibernating route reaches the
+// activator with a still-Hijacker-capable ResponseWriter — i.e. ServeHTTP
+// never wraps it in recordingResponseWriter, which would break the stdlib
+// reverse proxy's hijack-based upgrade path and, with it, the open WebSocket
+// the activator relies on to keep the instance's idle clock from firing.
+func TestServeHTTPUpgradeRequestBypassesRecording(t *testing.T) {
+	reg := openReg(t)
+	// Addr is a bogus, never-dialed address — this test only needs to reach
+	// the activator, never the real backend.
+	if err := reg.Upsert(registry.Route{Host: "ws.example.com", Kind: "instance", Addr: "127.0.0.1:1", Status: "ready", Hibernate: true}); err != nil {
+		t.Fatalf("upsert: %v", err)
+	}
+	e, err := New(reg, hijackCheckingActivator{t: t})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	e.EnableCache(NewCache(DefaultCacheMaxEntries, DefaultCacheMaxBodyBytes))
+
+	req := httptest.NewRequest("GET", "http://ws.example.com/socket", nil)
+	req.Header.Set("Connection", "Upgrade")
+	req.Header.Set("Upgrade", "websocket")
+	rec := &hijackableRecorder{ResponseRecorder: httptest.NewRecorder()}
+
+	e.ServeHTTP(rec, req)
+}
+
+// activatorFunc adapts a plain function to the Activator interface, for
+// tests that want custom wake-counting behavior without a full fake type.
+type activatorFunc func(w http.ResponseWriter, r *http.Request, rt registry.Route, proxy http.Handler) bool
+
+func (f activatorFunc) ServeHTTP(w http.ResponseWriter, r *http.Request, rt registry.Route, proxy http.Handler) bool {
+	return f(w, r, rt, proxy)
+}
+
+func (f activatorFunc) RetireExcept(keep map[string]bool) {
+	// No-op for tests that don't need retirement tracking.
+}
+
+// TestCacheBeforeWakeFullCycleOverPurgeSocket is the full cycle with the REAL
+// purge channel in it: the same cold-miss → cached-repeat → purge → fresh
+// sequence as TestCacheBeforeWakeFullCycle, except the purge arrives the way a
+// spawned instance actually sends it — a JSON POST /purge over the unix
+// control socket ListenPurge binds (the socket whose path the activator hands
+// the child as CARLOS_CONTROL_SOCKET). The sibling test below drives the
+// in-process cache API, which cannot catch a broken socket, encoding, or
+// host-scoping; this one proves the whole channel from "instance calls purge"
+// to "edge cache entry is gone."
+func TestCacheBeforeWakeFullCycleOverPurgeSocket(t *testing.T) {
+	body := "version 1"
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "max-age=60")
+		w.WriteHeader(200)
+		w.Write([]byte(body))
+	}))
+	t.Cleanup(backend.Close)
+
+	wakes := 0
+	act := activatorFunc(func(w http.ResponseWriter, r *http.Request, rt registry.Route, proxy http.Handler) bool {
+		wakes++
+		proxy.ServeHTTP(w, r)
+		return true
+	})
+
+	reg := openReg(t)
+	if err := reg.Upsert(registry.Route{Host: "sock-cycle.example.com", Kind: "instance", Addr: backend.Listener.Addr().String(), Status: "ready", Hibernate: true}); err != nil {
+		t.Fatalf("upsert: %v", err)
+	}
+	e, err := New(reg, act)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	cache := NewCache(DefaultCacheMaxEntries, DefaultCacheMaxBodyBytes)
+	e.EnableCache(cache)
+
+	// The control socket the activator would create for this instance and
+	// hand it as CARLOS_CONTROL_SOCKET.
+	controlSocket := filepath.Join(t.TempDir(), "instance.sock.control")
+	pl, err := ListenPurge(controlSocket, "sock-cycle.example.com", cache)
+	if err != nil {
+		if errors.Is(err, syscall.EPERM) || strings.Contains(err.Error(), "operation not permitted") {
+			t.Skipf("unix-socket listeners not permitted in this environment: %v", err)
+		}
+		t.Fatalf("ListenPurge: %v", err)
+	}
+	defer pl.Close()
+
+	get := func() string {
+		rec := httptest.NewRecorder()
+		e.ServeHTTP(rec, httptest.NewRequest("GET", "http://sock-cycle.example.com/event", nil))
+		return rec.Body.String()
+	}
+
+	if got := get(); got != "version 1" {
+		t.Fatalf("first request body = %q, want %q", got, "version 1")
+	}
+	if wakes != 1 {
+		t.Fatalf("expected exactly 1 wake for the cold request, got %d", wakes)
+	}
+	if got := get(); got != "version 1" || wakes != 1 {
+		t.Fatalf("second request body = %q wakes = %d, want %q and no second wake", got, wakes, "version 1")
+	}
+
+	// The write happens, and the instance purges its own page over the control
+	// socket — exactly the request a real instance makes.
+	body = "version 2"
+	payload, _ := json.Marshal(purgeRequest{Path: "/event", Query: ""})
+	resp, err := dialPurgeSocket(t, controlSocket).Post("http://unix/purge", "application/json", bytes.NewReader(payload))
+	if err != nil {
+		t.Fatalf("purge POST over control socket: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("purge status = %d, want 200", resp.StatusCode)
+	}
+
+	if got := get(); got != "version 2" {
+		t.Fatalf("post-purge request body = %q, want %q — the purge never reached the cache through the socket", got, "version 2")
+	}
+	if wakes != 2 {
+		t.Fatalf("expected the post-purge request to miss and wake once more, wakes = %d", wakes)
+	}
+}
+
+// TestCacheBeforeWakeFullCycle exercises the sequence the whole feature
+// exists for: a cold miss wakes the instance and populates the cache; a
+// repeat request hits the cache and does NOT wake the instance again; a
+// write's purge call makes the next request miss and see fresh content.
+func TestCacheBeforeWakeFullCycle(t *testing.T) {
+	body := "version 1"
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "max-age=60")
+		w.WriteHeader(200)
+		w.Write([]byte(body))
+	}))
+	t.Cleanup(backend.Close)
+
+	wakes := 0
+	act := activatorFunc(func(w http.ResponseWriter, r *http.Request, rt registry.Route, proxy http.Handler) bool {
+		wakes++
+		proxy.ServeHTTP(w, r)
+		return true
+	})
+
+	reg := openReg(t)
+	if err := reg.Upsert(registry.Route{Host: "cycle.example.com", Kind: "instance", Addr: backend.Listener.Addr().String(), Status: "ready", Hibernate: true}); err != nil {
+		t.Fatalf("upsert: %v", err)
+	}
+	e, err := New(reg, act)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	cache := NewCache(DefaultCacheMaxEntries, DefaultCacheMaxBodyBytes)
+	e.EnableCache(cache)
+
+	get := func() string {
+		rec := httptest.NewRecorder()
+		e.ServeHTTP(rec, httptest.NewRequest("GET", "http://cycle.example.com/event", nil))
+		return rec.Body.String()
+	}
+
+	if got := get(); got != "version 1" {
+		t.Fatalf("first request body = %q, want %q", got, "version 1")
+	}
+	if wakes != 1 {
+		t.Fatalf("expected exactly 1 wake for the cold request, got %d", wakes)
+	}
+
+	if got := get(); got != "version 1" {
+		t.Fatalf("second request body = %q, want %q", got, "version 1")
+	}
+	if wakes != 1 {
+		t.Fatalf("expected the second request to hit cache without waking again, wakes = %d", wakes)
+	}
+
+	// Simulate the write + purge an instance does after a real change.
+	body = "version 2"
+	cache.PurgeURL("cycle.example.com", "/event", "")
+
+	if got := get(); got != "version 2" {
+		t.Fatalf("post-purge request body = %q, want %q", got, "version 2")
+	}
+	if wakes != 2 {
+		t.Fatalf("expected the post-purge request to miss and wake once more, wakes = %d", wakes)
 	}
 }
