@@ -39,6 +39,8 @@ func main() {
 		runChannels(args)
 	case "rollback":
 		runRollback(args)
+	case "accounts":
+		RunAccounts(args)
 	case "release-keygen":
 		runKeygen(args)
 	case "ops":
@@ -69,7 +71,8 @@ commands:
   edge                       run the mesh front door (router)
   agent                      run edge + activator + release adoption on this host
   add | remove | instances   manage routes
-  ship | promote | channels  publish and promote releases
+  accounts                   create | list | migrate — the tenancy primitive
+  ship | promote | channels  publish and promote releases (-account <sqid|name>)
   adopt                      run one release-adoption pass (the hourly timer's verb)
   canary                     ship this worktree to an ephemeral canary channel
   bootstrap                  prepare a host (units, dirs, user)

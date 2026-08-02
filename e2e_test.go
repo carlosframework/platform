@@ -27,6 +27,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -488,6 +490,136 @@ func TestStatusCLI(t *testing.T) {
 	if err := exec.Command(carlosBin, "status").Run(); err == nil {
 		t.Error("carlos status with no -dry-run flag: want a non-zero exit, got 0")
 	}
+}
+
+// TestAccountsCLI drives the `carlos accounts` verbs as an operator would:
+// create mints identity, list shows it, and migrate moves an app's objects to
+// the account-qualified prefix WITHOUT ever deleting the legacy ones —
+// deletion is a separate operator step behind the verification gate.
+func TestAccountsCLI(t *testing.T) {
+	goBin, err := exec.LookPath("go")
+	if err != nil {
+		t.Skip("go toolchain not found")
+	}
+	tmp := t.TempDir()
+	carlosBin := filepath.Join(tmp, "carlos")
+	build := exec.Command(goBin, "build", "-o", carlosBin, ".")
+	build.Env = os.Environ()
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("build carlos: %v\n%s", err, out)
+	}
+	storeDir := filepath.Join(tmp, "store")
+	regPath := filepath.Join(tmp, "registry.db")
+	env := append(os.Environ(), "CARLOS_DEPLOYMENT_DIR="+storeDir)
+	run := func(args ...string) string {
+		t.Helper()
+		cmd := exec.Command(carlosBin, args...)
+		cmd.Env = env
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("carlos %s: %v\n%s", strings.Join(args, " "), err, out)
+		}
+		return string(out)
+	}
+
+	// An app in the legacy, account-less shape — what every existing
+	// deployment's bucket looks like before the migration.
+	store := release.NewDirStore(storeDir)
+	ctx := context.Background()
+	for _, key := range []string{
+		"apps/demo/releases/v1/manifest.json",
+		"apps/demo/releases/v1/demo",
+		"apps/demo/channels/stable.json",
+	} {
+		if _, err := store.Put(ctx, key, []byte("body of "+key), ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reg, err := registry.Open(regPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.Upsert(registry.Route{Host: "demo.example.com", Kind: "instance",
+		App: "demo", Status: "ready", Addr: "127.0.0.1:9000"}); err != nil {
+		t.Fatal(err)
+	}
+	reg.Close()
+
+	// create: a minted id, its frozen sqid printed for the operator to use.
+	out := run("accounts", "create", "-registry", regPath, "-name", "Kass")
+	m := regexp.MustCompile(`(?m)^\s*sqid:\s*(\S+)`).FindStringSubmatch(out)
+	if m == nil {
+		t.Fatalf("accounts create printed no sqid:\n%s", out)
+	}
+	sqid := m[1]
+	if !regexp.MustCompile(`^[a-z]{3,16}$`).MatchString(sqid) {
+		t.Fatalf("created sqid = %q, want the frozen encoder's alphabet", sqid)
+	}
+	// The manifest is in the bucket — that is where identity lives.
+	if _, _, err := store.Get(ctx, "accounts/"+sqid+"/account.json"); err != nil {
+		t.Fatalf("create wrote no account manifest: %v", err)
+	}
+
+	if out := run("accounts", "list", "-registry", regPath); !strings.Contains(out, sqid) ||
+		!strings.Contains(out, "Kass") || !strings.Contains(out, "ops") {
+		t.Fatalf("accounts list = %q, want ops and the new account", out)
+	}
+
+	// migrate -dry-run: says what it would do, touches nothing.
+	before, err := store.List(ctx, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	out = run("accounts", "migrate", "-registry", regPath, "-app", "demo", "-to", sqid, "-dry-run")
+	if !strings.Contains(out, "apps/demo/channels/stable.json") ||
+		!strings.Contains(out, "apps/"+sqid+"/demo/channels/stable.json") {
+		t.Fatalf("dry run did not report the plan:\n%s", out)
+	}
+	after, err := store.List(ctx, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(before, after) {
+		t.Fatalf("dry run changed the store:\n%v\n%v", before, after)
+	}
+
+	// migrate for real: the qualified objects exist AND the legacy ones are
+	// still there — nothing in this plan deletes a legacy object.
+	run("accounts", "migrate", "-registry", regPath, "-app", "demo", "-to", sqid)
+	for _, key := range []string{
+		"apps/" + sqid + "/demo/releases/v1/manifest.json",
+		"apps/" + sqid + "/demo/releases/v1/demo",
+		"apps/" + sqid + "/demo/channels/stable.json",
+	} {
+		body, _, err := store.Get(ctx, key)
+		if err != nil {
+			t.Errorf("migrated object missing: %s: %v", key, err)
+			continue
+		}
+		legacy := "apps/demo/" + strings.TrimPrefix(key, "apps/"+sqid+"/demo/")
+		want, _, err := store.Get(ctx, legacy)
+		if err != nil {
+			t.Errorf("migrate deleted the legacy object %s: %v", legacy, err)
+			continue
+		}
+		if string(body) != string(want) {
+			t.Errorf("%s = %q, want the legacy bytes %q", key, body, want)
+		}
+	}
+	// The route's account moved with it, so adopt builds the new keys.
+	reg2, err := registry.Open(regPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reg2.Close()
+	rt, err := reg2.Get("demo.example.com")
+	if err != nil || rt == nil || rt.Account != sqid {
+		t.Fatalf("route account = %+v %v, want %s", rt, err, sqid)
+	}
+
+	// Re-running is idempotent: identical bytes at an immutable path are a
+	// no-op, not a refusal.
+	run("accounts", "migrate", "-registry", regPath, "-app", "demo", "-to", sqid)
 }
 
 // TestAddUnitBackingRequiresDBForHibernate pins the I1 fix's operator-facing

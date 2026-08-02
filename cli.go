@@ -50,6 +50,7 @@ func runAdd(args []string) {
 	fs := flag.NewFlagSet("add", flag.ExitOnError)
 	reg := fs.String("registry", defaultRegistry(), "registry database")
 	app := fs.String("app", "", "app whose releases this route runs")
+	acct := fs.String("account", "ops", "account (sqid or name) the app belongs to")
 	slug := fs.String("slug", "", "root-domain short name (optional)")
 	kind := fs.String("kind", "instance", "instance | service | static")
 	socket := fs.String("socket", "", "unix socket upstream")
@@ -105,9 +106,13 @@ func runAdd(args []string) {
 	if err != nil {
 		log.Fatal(err)
 	}
+	// The account is stamped on the row: it is what adopt and the edge build
+	// this app's bucket keys from. Reads still fall back to the legacy
+	// unqualified keys, so an unmigrated app added here keeps working.
 	if err := r.Upsert(registry.Route{
 		Host: host, Slug: *slug, Kind: *kind, Socket: *socket, Addr: *addr,
-		App: *app, Channel: *channel, Hibernate: *hibernate, StatusNamed: *statusNamed, Backing: *backing,
+		App: *app, Account: resolveAccount(*reg, *acct),
+		Channel: *channel, Hibernate: *hibernate, StatusNamed: *statusNamed, Backing: *backing,
 		DBPath: *dbPath, Status: "ready",
 	}); err != nil {
 		log.Fatal(err)
@@ -158,15 +163,19 @@ func runInstances(args []string) {
 	w.Flush()
 }
 
-// accountFlag registers the -account flag every app verb carries. It holds
-// the account SQID the app's bucket keys live under, defaulting to the
-// built-in ops account so a single-tenant deployment never types it.
+// accountFlags registers the -account (and its -registry seam) every app verb
+// carries. -account takes a sqid OR a name, resolved against the registry's
+// materialized accounts; it defaults to the built-in ops account, so a
+// single-tenant deployment never types it. Reads fall back to the legacy
+// unqualified keys either way, so an unmigrated app keeps working.
 //
-// Task 6 makes this accept a name as well (resolved against the registry);
-// today the value is used verbatim, and reads fall back to the legacy
-// unqualified keys, so an unmigrated app keeps working either way.
-func accountFlag(fs *flag.FlagSet) *string {
-	return fs.String("account", release.OpsAccount, "account sqid the app belongs to")
+// Returns a thunk rather than the value because resolution has to happen
+// AFTER fs.Parse — and it opens the registry, which a verb that never uses
+// the account should not pay for.
+func accountFlags(fs *flag.FlagSet) func() string {
+	acct := fs.String("account", "ops", "account (sqid or name) the app belongs to")
+	regPath := fs.String("registry", defaultRegistry(), "registry database (resolves -account)")
+	return func() string { return resolveAccount(*regPath, *acct) }
 }
 
 func openStore() release.Store {
@@ -203,7 +212,7 @@ func publicKey() ed25519.PublicKey {
 func runShip(args []string) {
 	fs := flag.NewFlagSet("ship", flag.ExitOnError)
 	app := fs.String("app", "", "app name")
-	acct := accountFlag(fs)
+	acctOf := accountFlags(fs)
 	kind := fs.String("kind", "binary", "binary | static")
 	ver := fs.String("version", "", "version (git short sha)")
 	target := fs.String("target", "linux-arm64", "GOOS-GOARCH the binary was built for (binary kind, single file)")
@@ -253,7 +262,7 @@ func runShip(args []string) {
 		BuiltBy: "carlos " + version.Build, BuiltAt: time.Now().UTC().Format(time.RFC3339),
 		Artifacts: arts,
 	}
-	if err := release.Ship(context.Background(), openStore(), *acct, m, files); err != nil {
+	if err := release.Ship(context.Background(), openStore(), acctOf(), m, files); err != nil {
 		log.Fatal(err)
 	}
 	fmt.Printf("shipped %s %s (%d artifacts)\n", *app, *ver, len(files))
@@ -262,12 +271,12 @@ func runShip(args []string) {
 func runPromote(args []string) {
 	fs := flag.NewFlagSet("promote", flag.ExitOnError)
 	app := fs.String("app", "", "app name")
-	acct := accountFlag(fs)
+	acctOf := accountFlags(fs)
 	fs.Parse(args)
 	if *app == "" || fs.NArg() != 2 {
 		log.Fatal("usage: carlos promote -app <a> <version> <channel>")
 	}
-	if err := release.Promote(context.Background(), openStore(), signingKey(), *acct, *app, fs.Arg(1), fs.Arg(0)); err != nil {
+	if err := release.Promote(context.Background(), openStore(), signingKey(), acctOf(), *app, fs.Arg(1), fs.Arg(0)); err != nil {
 		log.Fatal(err)
 	}
 	fmt.Printf("promoted %s %s -> %s\n", *app, fs.Arg(0), fs.Arg(1))
@@ -276,14 +285,15 @@ func runPromote(args []string) {
 func runChannels(args []string) {
 	fs := flag.NewFlagSet("channels", flag.ExitOnError)
 	app := fs.String("app", "", "app name")
-	acct := accountFlag(fs)
+	acctOf := accountFlags(fs)
 	fs.Parse(args)
 	if *app == "" {
 		log.Fatal("usage: carlos channels -app <a> [-account <sqid-or-name>]")
 	}
+	acct := acctOf()
 	s := openStore()
 	keys, prefix, _, err := release.ListWithFallback(context.Background(), s,
-		release.ChannelsPrefix(*acct, *app), release.LegacyChannelsPrefix(*app))
+		release.ChannelsPrefix(acct, *app), release.LegacyChannelsPrefix(*app))
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -292,7 +302,7 @@ func runChannels(args []string) {
 	fmt.Fprintln(w, "CHANNEL\tVERSION\tPROMOTED")
 	for _, k := range keys {
 		name := strings.TrimSuffix(strings.TrimPrefix(k, prefix), ".json")
-		cp, err := release.Channel(context.Background(), s, pub, *acct, *app, name)
+		cp, err := release.Channel(context.Background(), s, pub, acct, *app, name)
 		if err != nil {
 			fmt.Fprintf(w, "%s\tERROR: %v\t\n", name, err)
 			continue
@@ -305,12 +315,12 @@ func runChannels(args []string) {
 func runRollback(args []string) {
 	fs := flag.NewFlagSet("rollback", flag.ExitOnError)
 	app := fs.String("app", "", "app name")
-	acct := accountFlag(fs)
+	acctOf := accountFlags(fs)
 	fs.Parse(args)
 	if *app == "" || fs.NArg() != 1 {
 		log.Fatal("usage: carlos rollback -app <a> <channel>")
 	}
-	if err := release.Rollback(context.Background(), openStore(), signingKey(), *acct, *app, fs.Arg(0)); err != nil {
+	if err := release.Rollback(context.Background(), openStore(), signingKey(), acctOf(), *app, fs.Arg(0)); err != nil {
 		log.Fatal(err)
 	}
 	fmt.Printf("rolled back %s %s\n", *app, fs.Arg(0))
