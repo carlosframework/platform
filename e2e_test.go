@@ -1175,3 +1175,133 @@ func TestAddUnitBackingRequiresDBForHibernate(t *testing.T) {
 		}
 	}
 }
+
+// An app still on the pre-accounts keys can be moved INTO ops. Until `-from
+// legacy` existed there was no way to say it: a bare move into ops is refused
+// (ops is also the default source, and the verb will not guess a direction),
+// and -from only took a sqid, which the account-less key space does not have.
+// That left every ops app stranded on legacy keys and made the read-fallback
+// impossible to retire.
+func TestAccountsMigrateLegacyIntoOps(t *testing.T) {
+	goBin, err := exec.LookPath("go")
+	if err != nil {
+		t.Skip("go toolchain not found")
+	}
+	tmp := t.TempDir()
+	carlosBin := filepath.Join(tmp, "carlos")
+	build := exec.Command(goBin, "build", "-o", carlosBin, ".")
+	build.Env = os.Environ()
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("build carlos: %v\n%s", err, out)
+	}
+	storeDir := filepath.Join(tmp, "store")
+	regPath := filepath.Join(tmp, "registry.db")
+	store := release.NewDirStore(storeDir)
+	ctx := context.Background()
+
+	seed, pubB64, err := release.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	priv, err := release.ParseSigningKey(seed, "e2e")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub, err := release.ParsePublicKey(pubB64, "e2e")
+	if err != nil {
+		t.Fatal(err)
+	}
+	env := append(os.Environ(),
+		"CARLOS_DEPLOYMENT_DIR="+storeDir,
+		"CARLOS_RELEASE_PUBKEY="+pubB64)
+	run := func(args ...string) (string, error) {
+		t.Helper()
+		cmd := exec.Command(carlosBin, args...)
+		cmd.Env = env
+		out, err := cmd.CombinedOutput()
+		return string(out), err
+	}
+
+	// A purely legacy app: the deployment store holds oldapp ONLY at the
+	// account-less keys, which is the shape every deployment predating accounts
+	// is in. Built in a scratch store and copied down, because a pointer's
+	// signature covers app/channel/version rather than the key path — so these
+	// are genuine legacy objects, signed by the same key a real deployment used.
+	scratch := release.NewDirStore(filepath.Join(tmp, "scratch"))
+	m := release.Manifest{Schema: 1, App: "oldapp", Version: "v1", Kind: "binary",
+		Artifacts: map[string]release.Artifact{"linux-amd64": {File: "oldapp"}}}
+	if err := release.Ship(ctx, scratch, release.OpsAccount, m, map[string][]byte{"linux-amd64": []byte("v1 bytes")}); err != nil {
+		t.Fatal(err)
+	}
+	if err := release.Promote(ctx, scratch, priv, release.OpsAccount, "oldapp", "stable", "v1"); err != nil {
+		t.Fatal(err)
+	}
+	qualified, err := scratch.List(ctx, release.AppPrefix(release.OpsAccount, "oldapp"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, k := range qualified {
+		body, _, err := scratch.Get(ctx, k)
+		if err != nil {
+			t.Fatal(err)
+		}
+		legacy := release.LegacyAppPrefix("oldapp") + strings.TrimPrefix(k, release.AppPrefix(release.OpsAccount, "oldapp"))
+		if _, err := store.Put(ctx, legacy, body, ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Sanity, and the reason this test asserts on KEYS rather than on what
+	// resolves: ops already "serves" oldapp through the read-fallback, so
+	// release.Channel would answer v1 whether or not anything migrated. The
+	// migration's job is to put the objects at the qualified keys so the
+	// fallback can eventually be retired — that is the thing to assert.
+	opsKey := release.ChannelKey(release.OpsAccount, "oldapp", "stable")
+	if _, _, err := store.Get(ctx, opsKey); err == nil {
+		t.Fatal("fixture: the qualified key already exists — the migration would prove nothing")
+	}
+
+	// A bare move into ops is still refused — the ambiguity guard stays — and
+	// the refusal now NAMES the way out.
+	out, err := run("accounts", "migrate", "-registry", regPath, "-app", "oldapp", "-to", release.OpsAccount)
+	if err == nil {
+		t.Fatalf("a bare move into ops was accepted:\n%s", out)
+	}
+	if !strings.Contains(out, "-from legacy") {
+		t.Errorf("the refusal does not name the fix:\n%s", out)
+	}
+
+	// Naming the legacy source works, and the destination then serves what the
+	// source served.
+	out, err = run("accounts", "migrate", "-registry", regPath, "-app", "oldapp",
+		"-from", release.LegacySource, "-to", release.OpsAccount)
+	if err != nil {
+		t.Fatalf("legacy -> ops migration: %v\n%s", err, out)
+	}
+	if _, _, err := store.Get(ctx, opsKey); err != nil {
+		t.Fatalf("the qualified pointer %s does not exist after the migration: %v\n%s", opsKey, err, out)
+	}
+	p, err := release.Channel(ctx, store, pub, release.OpsAccount, "oldapp", "stable")
+	if err != nil {
+		t.Fatalf("ops does not serve oldapp after the migration: %v\n%s", err, out)
+	}
+	if p.Version != "v1" {
+		t.Errorf("ops serves %s, want v1", p.Version)
+	}
+	// The whole app moved, not just the pointer: the manifest and every
+	// artifact must be at qualified keys too, or retiring the fallback would
+	// take the app down.
+	moved, err := store.List(ctx, release.AppPrefix(release.OpsAccount, "oldapp"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(moved) != len(qualified) {
+		t.Errorf("migrated %d objects, want all %d", len(moved), len(qualified))
+	}
+
+	// "legacy" is a source, never a destination: the point of the verb is to
+	// empty that key space, not to fill it.
+	if out, err := run("accounts", "migrate", "-registry", regPath, "-app", "oldapp",
+		"-to", release.LegacySource); err == nil {
+		t.Fatalf("migrating INTO legacy was accepted:\n%s", out)
+	}
+}

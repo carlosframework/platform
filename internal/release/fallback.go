@@ -23,6 +23,20 @@ import (
 // a caller that genuinely has no account in hand passes.
 const OpsAccount = "bab"
 
+// LegacySource names the account-less key space, so an operator can point at
+// it. Before accounts existed every app lived at apps/<app>/…, and those keys
+// carry no sqid — which left `accounts migrate` with no way to spell "move
+// THIS into ops": the verb refuses a bare move into ops (ops is also its
+// default source, and guessing the direction is not its job), and -from only
+// took a sqid the legacy space does not have. Ops apps were stranded on legacy
+// keys, and the read-fallback could never be retired.
+//
+// Usable as a sentinel because the frozen encoder's alphabet omits i, l and o,
+// so Sqid() can never emit "legacy" for any id. TestLegacySourceIsNotASqid
+// pins that, because the day the alphabet changes is the day this silently
+// becomes a real account's name.
+const LegacySource = "legacy"
+
 // acctRe pins an account sqid to what the frozen encoder emits: lowercase
 // letters only, at least three of them (the encoder's offset guarantees it).
 // It exists so a caller can't smuggle a path segment — or an empty string —
