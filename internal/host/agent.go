@@ -489,6 +489,11 @@ func statusLoop(reg *registry.Registry) {
 			MemFrac:   readMemFrac(),
 			DiskFrac:  readDiskFrac(),
 			Listening: wrapListeningProbe(unitBackedSockets(routes), listeningProbe),
+			// One systemctl call per 5-minute tick, asking the only question
+			// that catches an enabled-but-never-armed adoption timer — the
+			// flagship's silent no-adopt state, which nothing on any page
+			// could see before this.
+			AdoptRunning: adoptTimerActive(),
 			// LagSecs stays nil: litestream's per-DB replication lag isn't
 			// surfaced up to the agent process anywhere yet — the
 			// replication machinery (internal/lease's Replicator) lives

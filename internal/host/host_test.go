@@ -385,3 +385,103 @@ func TestIsCanaryRoute(t *testing.T) {
 		}
 	}
 }
+
+// ---- Pipelines Task 5: the install path arms timers -------------------------
+
+// TestSystemctlPlanArmsTimers is the regression test for the flagship's
+// silent-adoption bug: carlos-adopt.timer was enabled — the .wants symlink was
+// right there — but never active, because `systemctl enable` only writes the
+// symlink and the timer does not arm until something starts it or the box
+// reboots. Nothing had rebooted, so no release ever adopted itself and every
+// deploy quietly needed a hand-run `systemctl start carlos-adopt.service`.
+// Every timer bootstrap enables must therefore also be started, and no
+// SERVICE may be (carlos-edge needs its binary and host.env staged first —
+// bootstrap's own closing line tells the operator to start it).
+func TestSystemctlPlanArmsTimers(t *testing.T) {
+	plan := systemctlPlan(enabledUnits)
+	if len(plan) == 0 || plan[0][0] != "daemon-reload" {
+		t.Fatalf("plan must reload units first, got %v", plan)
+	}
+
+	started := map[string]bool{}
+	enabled := map[string]bool{}
+	for _, args := range plan {
+		for _, unit := range args[1:] {
+			switch args[0] {
+			case "start":
+				started[unit] = true
+			case "enable":
+				enabled[unit] = true
+			}
+		}
+	}
+	for _, u := range enabledUnits {
+		if !enabled[u] {
+			t.Errorf("%s: enabled by the plan? no — bootstrap must still enable everything it did before", u)
+		}
+		if strings.HasSuffix(u, ".timer") && !started[u] {
+			t.Errorf("%s: enabled but never started — that is exactly the bug (enable only symlinks; the timer arms at the next boot)", u)
+		}
+		if strings.HasSuffix(u, ".service") && started[u] {
+			t.Errorf("%s: bootstrap must not start a service — the binary and /etc/carlos/host.env may not be staged yet", u)
+		}
+	}
+}
+
+// TestBootstrapStagingRunsNoSystemctl guards the other half of the same
+// change: `carlos bootstrap -root <dir>` is how the unit-refresh path stages
+// units into a temp root on a LIVE box (see pinfra's
+// update-platform-binary.sh, which stages into /tmp/carlos-unitstage). Arming
+// timers from a staging run would touch the live system from a command whose
+// entire contract is "write files, change nothing" — so a staging run must
+// print what a live one would do and execute none of it. The fake systemctl on
+// PATH records any invocation; the file must never appear.
+func TestBootstrapStagingRunsNoSystemctl(t *testing.T) {
+	bin := t.TempDir()
+	log := filepath.Join(t.TempDir(), "systemctl-calls")
+	script := "#!/bin/sh\necho \"$@\" >> " + log + "\n"
+	if err := os.WriteFile(filepath.Join(bin, "systemctl"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	if err := bootstrap(t.TempDir()); err != nil {
+		t.Fatalf("bootstrap: %v", err)
+	}
+	if b, err := os.ReadFile(log); err == nil {
+		t.Errorf("staging bootstrap ran systemctl: %s", b)
+	}
+}
+
+// TestAdoptTimerStateReading pins the probe's honesty rules at the seam that
+// needs no systemd to test: systemd's own word for the timer's state maps to
+// running/not-running, and anything this probe cannot interpret — no systemd
+// at all, a systemctl that failed to run, a word from a future version —
+// reports nil (unknown), never a reassuring true.
+func TestAdoptTimerStateReading(t *testing.T) {
+	cases := []struct {
+		out  string
+		want *bool
+	}{
+		{"active\n", boolPtr(true)},
+		{"inactive\n", boolPtr(false)},
+		{"failed\n", boolPtr(false)},
+		{"deactivating\n", boolPtr(false)},
+		{"unknown\n", boolPtr(false)}, // systemd answered: it has no such unit loaded
+		{"", nil},                     // systemctl never ran (not a systemd box)
+		{"something-new\n", nil},      // a word this probe does not understand
+	}
+	for _, c := range cases {
+		got := parseIsActive(c.out)
+		switch {
+		case c.want == nil && got != nil:
+			t.Errorf("parseIsActive(%q) = %v, want nil", c.out, *got)
+		case c.want != nil && got == nil:
+			t.Errorf("parseIsActive(%q) = nil, want %v", c.out, *c.want)
+		case c.want != nil && *got != *c.want:
+			t.Errorf("parseIsActive(%q) = %v, want %v", c.out, *got, *c.want)
+		}
+	}
+}
+
+func boolPtr(v bool) *bool { return &v }

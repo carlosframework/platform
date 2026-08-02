@@ -23,6 +23,10 @@
     <h2>Replication</h2>
     <p class="tile-value">{{boolWord .Fleet.Replication.Healthy "healthy" "unhealthy"}}</p>
   </div>
+  <div class="tile">
+    <h2>Adoption</h2>
+    <p class="tile-value">{{boolWord .Fleet.AdoptionRunning "running" "not running"}}</p>
+  </div>
 </section>
 
 <h2>Boxes</h2>
@@ -32,6 +36,7 @@
   <tr>
     <th>Label</th><th>Region</th><th>Load</th>
     <th>Static</th><th>Resident</th><th>Hibernating</th><th>Awake</th><th>Asleep</th>
+    <th>Adoption</th>
     <th></th>
   </tr>
   {{range .Fleet.Boxes}}
@@ -44,6 +49,7 @@
     <td>{{.Routes.Hibernating}}</td>
     <td>{{intOrDash .Routes.Awake}}</td>
     <td>{{intOrDash .Routes.Asleep}}</td>
+    <td>{{boolWord .AdoptionRunning "running" "not running"}}</td>
     <td>{{if .Stale}}<span class="chip chip-stale">stale</span>{{end}}</td>
   </tr>
   {{end}}

@@ -34,6 +34,14 @@ type FleetBox struct {
 	Load   *string     `json:"load"`
 	Stale  bool        `json:"stale"`
 	Routes RouteCounts `json:"routes"`
+	// AdoptionRunning DOES appear per-box, unlike Replication and Capacity
+	// above, because it is the one reading whose whole value is knowing WHICH
+	// box has it wrong: "something in the fleet isn't adopting" sends an
+	// operator to ssh into every box in turn, which is barely better than the
+	// silence this field exists to end. It carries nothing about a tenant —
+	// only whether the platform's own timer is armed on an opaquely-labelled
+	// machine.
+	AdoptionRunning *bool `json:"adoption_running"`
 }
 
 // Fleet is the merged feed: status/fleet.json. Every field here is either a
@@ -52,7 +60,8 @@ type Fleet struct {
 		Name string `json:"name"`
 		Up   bool   `json:"up"`
 	} `json:"services"`
-	Replication Replication `json:"replication"`
+	Replication     Replication `json:"replication"`
+	AdoptionRunning *bool       `json:"adoption_running"`
 }
 
 // capacityRank orders the capacity band words worst-last, so "worst of a
@@ -90,17 +99,19 @@ func BuildFleet(ctx context.Context, s release.Store, routes []registry.Route, n
 	for i, b := range boxes {
 		stale[i] = now.Sub(b.GeneratedAt) > 3*period
 		f.Boxes = append(f.Boxes, FleetBox{
-			Label:  b.Label,
-			Region: b.Region,
-			Load:   b.Load,
-			Stale:  stale[i],
-			Routes: b.Routes,
+			Label:           b.Label,
+			Region:          b.Region,
+			Load:            b.Load,
+			Stale:           stale[i],
+			Routes:          b.Routes,
+			AdoptionRunning: b.AdoptionRunning,
 		})
 	}
 
 	f.Instances = sumInstances(boxes)
 	f.Capacity.Level = worstCapacity(boxes)
 	f.Replication = worstReplication(boxes, stale)
+	f.AdoptionRunning = worstAdoption(boxes, stale)
 
 	apps, unlisted := buildApps(routes)
 	f.Apps = apps
@@ -239,6 +250,47 @@ func worstReplication(boxes []Box, stale []bool) Replication {
 		}
 	}
 	return worst
+}
+
+// worstAdoption folds the boxes' adoption readings into one fleet-wide
+// answer, worst-first: a single box that is KNOWN not to be adopting makes the
+// fleet false, because a real defect must never be averaged away by the
+// healthy boxes around it. Failing that, an unknown box nulls the aggregate —
+// "all the boxes we could ask said yes" is not the same claim as "the fleet is
+// adopting", and this package does not make the stronger claim from the weaker
+// evidence. Only when every voting box is known-true is the fleet true.
+//
+// Stale boxes don't vote at all (same rule as worstReplication): a snapshot
+// that stopped arriving means "we no longer know what that box is doing", and
+// a reading from twenty minutes ago is not evidence about now. That is a real
+// blind spot rather than a solved problem — but staleness is itself rendered
+// loudly per-box, so it is a visible blind spot, which is the whole point of
+// this field.
+// The order of the checks matters and is not the order the boxes happen to
+// arrive in: a known false is decided BEFORE any unknown is allowed to null
+// the result, so one unreachable box can never mask a box that reported a dead
+// timer.
+func worstAdoption(boxes []Box, stale []bool) *bool {
+	anyUnknown, anyTrue := false, false
+	for i, b := range boxes {
+		if stale[i] {
+			continue
+		}
+		switch {
+		case b.AdoptionRunning == nil:
+			anyUnknown = true
+		case !*b.AdoptionRunning:
+			no := false
+			return &no
+		default:
+			anyTrue = true
+		}
+	}
+	if anyUnknown || !anyTrue {
+		return nil
+	}
+	yes := true
+	return &yes
 }
 
 // routeGroup collects one App name's routes in the order they appeared in

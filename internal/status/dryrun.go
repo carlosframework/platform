@@ -87,12 +87,14 @@ func dryRunFixtures() ([]registry.Route, Probes) {
 
 	memFrac, diskFrac := 0.73, 0.95
 	lag := int64(120)
+	adopting := true // a known reading, so adoption_running publishes non-null and gets scanned
 	probes := Probes{
-		MachineID: "ip-10-0-0-7",
-		Region:    "us-east-1",
-		MemFrac:   &memFrac,
-		DiskFrac:  &diskFrac,
-		LagSecs:   &lag,
+		MachineID:    "ip-10-0-0-7",
+		Region:       "us-east-1",
+		MemFrac:      &memFrac,
+		DiskFrac:     &diskFrac,
+		LagSecs:      &lag,
+		AdoptRunning: &adopting,
 		// Every hibernating route reports "listening" so Awake/Asleep publish
 		// non-null — an unexercised null field is a field DryRun can't scan.
 		Listening: func(string) *bool { v := true; return &v },

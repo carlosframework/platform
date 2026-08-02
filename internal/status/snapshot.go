@@ -28,6 +28,11 @@ type Probes struct {
 	DiskFrac  *float64                // 0..1 proximity to the disk floor
 	Listening func(sock string) *bool // kernel socket table read; nil fn = unknown
 	LagSecs   *int64                  // seconds since litestream last progressed
+	// AdoptRunning is whether release adoption is actually armed on this box
+	// — the carlos-adopt.timer being ACTIVE, not merely enabled. nil is
+	// "never asked / couldn't tell", and like every other nil here it must
+	// publish as null: a box that can't answer is not a box that is fine.
+	AdoptRunning *bool
 }
 
 // RouteCounts is aggregate-only: no host, no socket path, just how many.
@@ -62,6 +67,15 @@ type Box struct {
 	Load        *string     `json:"load"`     // comfortable|busy|critical
 	Capacity    *string     `json:"capacity"` // plenty|getting-full|at-capacity
 	Replication Replication `json:"replication"`
+	// AdoptionRunning is whether this box is actually picking up releases:
+	// true = the adoption timer is armed and will fire, false = it is not and
+	// nothing on this box will ever adopt on its own, null = unknown. It is a
+	// bare bool rather than a band word because there is no spectrum here and
+	// nothing private in the answer — a box either runs the platform's own
+	// adoption pass or it doesn't, which says nothing about any tenant. The
+	// flagship spent weeks in the false state with no way to see it; this
+	// field is the way to see it.
+	AdoptionRunning *bool `json:"adoption_running"`
 }
 
 // replHealthyWithin is the lag under which replication counts as healthy.
@@ -218,13 +232,14 @@ func CollectBox(routes []registry.Route, p Probes, now time.Time) Box {
 	}
 
 	return Box{
-		GeneratedAt: now,
-		Label:       Label(p.MachineID),
-		Region:      p.Region,
-		Routes:      counts,
-		Load:        bandWord(p.MemFrac, loadWords),
-		Capacity:    bandWord(worst, capacityWords),
-		Replication: Replication{Healthy: healthy, LagSecs: p.LagSecs},
+		GeneratedAt:     now,
+		Label:           Label(p.MachineID),
+		Region:          p.Region,
+		Routes:          counts,
+		Load:            bandWord(p.MemFrac, loadWords),
+		Capacity:        bandWord(worst, capacityWords),
+		Replication:     Replication{Healthy: healthy, LagSecs: p.LagSecs},
+		AdoptionRunning: p.AdoptRunning,
 	}
 }
 
