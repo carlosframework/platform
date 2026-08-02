@@ -55,9 +55,11 @@ ambiguous.
 
 ## 3. Storage
 
-One manifest per app, `apps/<app>/config.json` in the deployment bucket,
-holding both env and secret entries together so materialization is a
-single fetch:
+One manifest per app, `apps/<acct>/<app>/config.json` in the deployment
+bucket — account-scoped like every other app key `internal/release`
+already writes (`AppPrefix(acct, app)`; app names are unique only within
+an account, not globally) — holding both env and secret entries together
+so materialization is a single fetch:
 
 ```json
 {
@@ -115,17 +117,26 @@ is copying a well-defined ~100-line shape, not inventing new crypto.
 
 No new poller. The host's existing adopt pass — which already walks
 channel pointers on its regular cycle (hourly+jitter for `stable`, ~2s for
-`canary/*`) — also fetches each locally-known app's `apps/<app>/
-config.json` on every pass, decrypts `kind:"secret"` entries with
-`CARLOS_SECRETS_KEY`, and computes the resulting `.env` file content.
+`canary/*`), grouped by `(Account, App, Channel)` — also resolves each
+distinct `(Account, App)` it finds once per pass, fetches
+`apps/<acct>/<app>/config.json`, and decrypts its `kind:"secret"` entries
+with `CARLOS_SECRETS_KEY`.
 
-If it differs from what's currently on disk at `/etc/carlos/apps/
-<app>.env`, the adopt pass rewrites the file (root-owned, 0600, same as
-today's hand-staged file) and restarts `carlos-app@<host>.service` — the
-same restart path already used when a new release is adopted. If nothing
-changed, nothing happens: no restart, no write. No change to the systemd
-unit itself; `EnvironmentFile=-/etc/carlos/apps/%i.env` already exists and
-already does the right thing once the file is real.
+**Important: the env file the systemd unit reads is keyed by *route host*,
+not by app.** `carlos-app@.service`'s `EnvironmentFile=-/etc/carlos/apps/
+%i.env` — `%i` is a route's `Host`, the same value that names its
+`live/<host>` symlink. Since one app can run several simultaneous routes
+on a box (e.g. a `stable` route and a `canary/*` route are two different
+hosts, per `release.Pass`'s existing per-route convergence), the *same*
+decrypted config is materialized once per route: for every route on the
+box whose `App` matches, the adopt pass computes `/etc/carlos/apps/
+<route.Host>.env`'s content and, if it differs from what's on disk,
+rewrites it (root-owned, 0600, same as today's hand-staged file) and
+restarts that route's `carlos-app@<route.Host>.service` — the same
+restart path already used when a new release is adopted for that route.
+Unchanged routes get neither a write nor a restart. No change to the
+systemd unit itself; `EnvironmentFile=-/etc/carlos/apps/%i.env` already
+exists and already does the right thing once the file is real.
 
 ## 6. Non-goals
 
