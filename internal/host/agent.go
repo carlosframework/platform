@@ -140,7 +140,9 @@ func RunAgent(args []string) {
 	go domainsLoop(reg, peekAcmeCache(args))
 
 	// The same serving loop as `carlos edge`, with the activator injected.
-	edge.RunWithActivator(args, act)
+	// Caching applies here too: cached hits still avoid the activator, which
+	// is the entire point of checking the cache before the hibernation branch.
+	edge.RunWithActivator(args, act, edge.NewCache(edge.DefaultCacheMaxEntries, edge.DefaultCacheMaxBodyBytes))
 
 	// The edge has drained; take the children down too (they're this process's
 	// children — orphaning them would strand their leases until TTL expiry).

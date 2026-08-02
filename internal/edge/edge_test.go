@@ -472,3 +472,166 @@ func TestHibernatingRouteGoesThroughActivator(t *testing.T) {
 		t.Fatalf("RetireExcept keep-set %v missing hib.example.com", last)
 	}
 }
+
+// refusingActivator fails the test immediately if ever invoked — used to
+// prove a cache hit never reaches the activator at all.
+type refusingActivator struct{ t *testing.T }
+
+func (r refusingActivator) ServeHTTP(w http.ResponseWriter, req *http.Request, rt registry.Route, proxy http.Handler) bool {
+	r.t.Fatal("activator invoked on what should have been a cache hit — this defeats the whole point of caching")
+	return true
+}
+
+func (r refusingActivator) RetireExcept(keep map[string]bool) {}
+
+func TestServeHTTPCacheHitNeverInvokesActivator(t *testing.T) {
+	reg := openReg(t)
+	// Addr is deliberately a bogus, never-dialed address: if the cache
+	// check is ever bypassed, proxying to it fails loudly instead of
+	// silently succeeding, which would mask the bug.
+	if err := reg.Upsert(registry.Route{Host: "cached.example.com", Kind: "instance", Addr: "127.0.0.1:1", Status: "ready", Hibernate: true}); err != nil {
+		t.Fatalf("upsert: %v", err)
+	}
+	e, err := New(reg, refusingActivator{t: t})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	e.EnableCache(NewCache(DefaultCacheMaxEntries, DefaultCacheMaxBodyBytes))
+	key := CacheKey{Host: "cached.example.com", Method: "GET", Path: "/event"}
+	e.cache.Put(key, &CachedResponse{
+		StatusCode: 200,
+		Header:     http.Header{"Content-Type": {"text/html"}},
+		Body:       []byte("cached page"),
+		StoredAt:   time.Now(),
+		TTL:        time.Minute,
+	})
+
+	rec := httptest.NewRecorder()
+	e.ServeHTTP(rec, httptest.NewRequest("GET", "http://cached.example.com/event", nil))
+
+	if rec.Code != 200 {
+		t.Fatalf("status = %d, want 200", rec.Code)
+	}
+	if rec.Body.String() != "cached page" {
+		t.Fatalf("body = %q, want %q", rec.Body.String(), "cached page")
+	}
+}
+
+func TestServeHTTPCacheMissPopulatesCacheFromResponse(t *testing.T) {
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "max-age=60")
+		w.WriteHeader(200)
+		w.Write([]byte("fresh page"))
+	}))
+	t.Cleanup(backend.Close)
+
+	reg := openReg(t)
+	if err := reg.Upsert(registry.Route{Host: "miss.example.com", Kind: "instance", Addr: backend.Listener.Addr().String(), Status: "ready"}); err != nil {
+		t.Fatalf("upsert: %v", err)
+	}
+	e, err := New(reg, nil)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	e.EnableCache(NewCache(DefaultCacheMaxEntries, DefaultCacheMaxBodyBytes))
+
+	rec1 := httptest.NewRecorder()
+	e.ServeHTTP(rec1, httptest.NewRequest("GET", "http://miss.example.com/event", nil))
+	if rec1.Body.String() != "fresh page" {
+		t.Fatalf("first response body = %q, want %q", rec1.Body.String(), "fresh page")
+	}
+
+	// Close the backend so a second real request would fail to dial —
+	// proves the second request is answered from cache, not the backend.
+	backend.Close()
+	rec2 := httptest.NewRecorder()
+	e.ServeHTTP(rec2, httptest.NewRequest("GET", "http://miss.example.com/event", nil))
+	if rec2.Body.String() != "fresh page" {
+		t.Fatalf("second response body = %q, want %q (should be served from cache)", rec2.Body.String(), "fresh page")
+	}
+}
+
+func TestServeHTTPNeverCachesNon2xx(t *testing.T) {
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "max-age=60")
+		w.WriteHeader(500)
+		w.Write([]byte("boom"))
+	}))
+	t.Cleanup(backend.Close)
+
+	reg := openReg(t)
+	if err := reg.Upsert(registry.Route{Host: "err.example.com", Kind: "instance", Addr: backend.Listener.Addr().String(), Status: "ready"}); err != nil {
+		t.Fatalf("upsert: %v", err)
+	}
+	e, err := New(reg, nil)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	e.EnableCache(NewCache(DefaultCacheMaxEntries, DefaultCacheMaxBodyBytes))
+
+	e.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "http://err.example.com/event", nil))
+
+	if _, ok := e.cache.Get(CacheKey{Host: "err.example.com", Method: "GET", Path: "/event"}); ok {
+		t.Fatal("a 500 response must never be cached")
+	}
+}
+
+func TestServeHTTPVaryAcceptLanguageProducesSeparateEntries(t *testing.T) {
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "max-age=60")
+		w.Header().Set("Vary", "Accept-Language")
+		w.WriteHeader(200)
+		w.Write([]byte("lang=" + r.Header.Get("Accept-Language")))
+	}))
+	t.Cleanup(backend.Close)
+
+	reg := openReg(t)
+	if err := reg.Upsert(registry.Route{Host: "i18n.example.com", Kind: "instance", Addr: backend.Listener.Addr().String(), Status: "ready"}); err != nil {
+		t.Fatalf("upsert: %v", err)
+	}
+	e, err := New(reg, nil)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	e.EnableCache(NewCache(DefaultCacheMaxEntries, DefaultCacheMaxBodyBytes))
+
+	reqEn := httptest.NewRequest("GET", "http://i18n.example.com/event", nil)
+	reqEn.Header.Set("Accept-Language", "en")
+	recEn := httptest.NewRecorder()
+	e.ServeHTTP(recEn, reqEn)
+
+	reqFr := httptest.NewRequest("GET", "http://i18n.example.com/event", nil)
+	reqFr.Header.Set("Accept-Language", "fr")
+	recFr := httptest.NewRecorder()
+	e.ServeHTTP(recFr, reqFr)
+
+	if recEn.Body.String() == recFr.Body.String() {
+		t.Fatalf("expected distinct cached responses per Accept-Language, got %q for both", recEn.Body.String())
+	}
+}
+
+func TestServeHTTPRefusesVaryCookie(t *testing.T) {
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "max-age=60")
+		w.Header().Set("Vary", "Cookie")
+		w.WriteHeader(200)
+		w.Write([]byte("should not be cached"))
+	}))
+	t.Cleanup(backend.Close)
+
+	reg := openReg(t)
+	if err := reg.Upsert(registry.Route{Host: "cookie.example.com", Kind: "instance", Addr: backend.Listener.Addr().String(), Status: "ready"}); err != nil {
+		t.Fatalf("upsert: %v", err)
+	}
+	e, err := New(reg, nil)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	e.EnableCache(NewCache(DefaultCacheMaxEntries, DefaultCacheMaxBodyBytes))
+
+	e.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "http://cookie.example.com/event", nil))
+
+	if _, ok := e.cache.Get(CacheKey{Host: "cookie.example.com", Method: "GET", Path: "/event"}); ok {
+		t.Fatal("a response Vary-ing on Cookie must never be cached — it would defeat per-visitor correctness")
+	}
+}
