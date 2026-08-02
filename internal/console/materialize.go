@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"log"
+	"strings"
 	"time"
 
 	"github.com/carlosframework/platform/internal/domains"
@@ -91,6 +92,28 @@ func MaterializeAccounts(ctx context.Context, s release.Store, st *Store) (int, 
 			// of these two is wrong.
 			log.Printf("console: did not materialize %s: account id %d is already taken here", key, m.ID)
 			continue
+		}
+		// The manifest's owner, when it names one, becomes the account's first
+		// membership. This is what makes `carlos accounts create -owner <addr>`
+		// (and a logged-in CLI's create) reach the console at all: without it
+		// the account materializes with no members, and an account with no
+		// members is one nobody can open — the exact failure this pass used to
+		// leave behind. Only on the FIRST materialization, and only for an
+		// address the sign-in form would accept: a typo'd owner is a grant
+		// nobody could ever claim, and inventing it would just be a stranded
+		// row with a confusing name on it.
+		if m.Owner != "" {
+			if !ValidAddress(m.Owner) {
+				log.Printf("console: account %s names owner %q, which is not a keymail address — "+
+					"nobody could sign in as it, so no membership was created. Fix it with: "+
+					"console member -add <address> %s -role owner", m.Sqid, m.Owner, m.Sqid)
+			} else if err := st.AddMember(m.ID, strings.ToLower(m.Owner), RoleOwner, created); err != nil {
+				// Loud but not fatal: the account itself materialized, and an
+				// operator can still add the owner box-side. Failing the whole
+				// pass here would hide every other account behind one bad row.
+				log.Printf("console: account %s materialized but its owner %s could not be recorded: %v — "+
+					"add them with: console member -add %s %s -role owner", m.Sqid, m.Owner, err, m.Owner, m.Sqid)
+			}
 		}
 		log.Printf("console: materialized account %s (%s) from the bucket", m.Sqid, m.Name)
 		n++

@@ -75,10 +75,51 @@ Clicking it while signed in as that address creates the membership.
 **From the CLI.** Every app verb takes `-account`, a sqid or a name,
 defaulting to `ops`:
 
-    carlos accounts create -name Kass -owner paul@keymail.dev
+    carlos auth login -console https://platform.carlosframework.com
+    carlos accounts create -name Kass        # you own it
+    carlos accounts create -name Kass -owner paul@keymail.dev   # headless
     carlos accounts list                     # sqid, name, app count
     carlos ship -account kass -app blog ...
     carlos add -account kass -app blog blog.example.com
+
+**Who the CLI is.** `carlos auth login` gives the command line an identity,
+and that identity owns the accounts it creates. It authenticates against the
+**deployment's own console** — already a registered Keymail OAuth client and
+already the authority on who belongs to what — rather than minting a second
+OAuth client, so there is one consent screen, one place to revoke, and a
+self-hoster's CLI trusts their own box.
+
+It prints a code rather than opening a browser or listening on a local port,
+because the machine that needs the credential is usually an SSH session where
+neither works. You open `/auth/cli` in whatever browser you are already signed
+in on and **type the code** the terminal printed.
+
+Typing it is the point, not a nicety: a link that arrives one click from an
+Approve button is the device-code phishing attack (the one run at scale against
+Microsoft tenants) — an attacker starts the flow, sends you their link, and one
+click hands them a credential that acts as you. So the console never approves
+from a prefilled code, and the CLI never prints the ready-made link. When a
+token is issued, a note goes to your Keymail inbox naming the terminal, where
+it connected from, and how to revoke it.
+
+The token lands in `~/.carlos/credentials` (mode 0600, one entry per console
+origin), expires in 90 days, and is listed with a revoke button at
+`/auth/cli/tokens`.
+
+    carlos auth whoami                       # who this terminal is, per the console
+    carlos auth logout                       # revokes the token, then forgets it
+
+**On a box, or in CI, don't log in.** There is no browser and no human, and a
+long-lived token sitting on a box is a standing credential nobody is watching.
+Name the owner outright instead — it needs no identity of its own and takes
+precedence over any logged-in one:
+
+    carlos accounts create -name Kass -owner paul@keymail.dev
+
+Either way an owner is named. `carlos accounts create` **refuses** with no
+login and no `-owner`: an account with no owner materializes into the console
+with no members, which means nobody can open it, invite to it, or see the apps
+migrated into it.
 
 An exact sqid wins; otherwise a unique name match; an ambiguous name lists the
 candidates and refuses rather than guessing which tenant you meant.

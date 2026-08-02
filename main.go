@@ -39,6 +39,8 @@ func main() {
 		runChannels(args)
 	case "rollback":
 		runRollback(args)
+	case "auth":
+		RunAuth(args)
 	case "accounts":
 		RunAccounts(args)
 	case "release-keygen":
@@ -71,6 +73,8 @@ commands:
   edge                       run the mesh front door (router)
   agent                      run edge + activator + release adoption on this host
   add | remove | instances   manage routes
+  auth                       login | whoami | logout — who this terminal is
+                              (headless? don't log in: pass -owner instead)
   accounts                   create | list | migrate — the tenancy primitive
   ship | promote | channels  publish and promote releases (-account <sqid|name>)
   adopt                      run one release-adoption pass (the hourly timer's verb)

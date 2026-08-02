@@ -1,0 +1,464 @@
+package console
+
+import (
+	"bytes"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/url"
+	"strings"
+	"testing"
+	"time"
+)
+
+// postJSON is how the CLI talks to the console: a JSON body, an optional
+// bearer token, and no cookies.
+func postJSON(t *testing.T, u string, body any, bearer string) (int, map[string]any) {
+	t.Helper()
+	raw, err := json.Marshal(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req, err := http.NewRequest(http.MethodPost, u, bytes.NewReader(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if bearer != "" {
+		req.Header.Set("Authorization", "Bearer "+bearer)
+	}
+	return doJSON(t, req)
+}
+
+func getJSON(t *testing.T, u, bearer string) (int, map[string]any) {
+	t.Helper()
+	req, err := http.NewRequest(http.MethodGet, u, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bearer != "" {
+		req.Header.Set("Authorization", "Bearer "+bearer)
+	}
+	return doJSON(t, req)
+}
+
+func doJSON(t *testing.T, req *http.Request) (int, map[string]any) {
+	t.Helper()
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	raw, err := io.ReadAll(res.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := map[string]any{}
+	if len(bytes.TrimSpace(raw)) > 0 {
+		if err := json.Unmarshal(raw, &out); err != nil {
+			t.Fatalf("%s %s: body is not JSON: %v\n%s", req.Method, req.URL, err, raw)
+		}
+	}
+	return res.StatusCode, out
+}
+
+func str(t *testing.T, m map[string]any, k string) string {
+	t.Helper()
+	v, _ := m[k].(string)
+	return v
+}
+
+// TestCLILoginEndToEnd is the whole ceremony against the real handlers: a
+// terminal starts a login, a signed-in human approves it in a browser, the
+// terminal collects a token, uses it, sees it listed, and revokes it.
+func TestCLILoginEndToEnd(t *testing.T) {
+	fx := newConsoleFixture(t)
+	browser := newBrowser(t)
+	signUp(t, fx, browser, "code-cli")
+
+	status, start := postJSON(t, fx.ts.URL+"/auth/cli/start", map[string]string{"label": "paul@laptop"}, "")
+	if status != http.StatusOK {
+		t.Fatalf("start = %d %v", status, start)
+	}
+	userCode, deviceCode := str(t, start, "user_code"), str(t, start, "device_code")
+	if userCode == "" || deviceCode == "" {
+		t.Fatalf("start returned %v, want both codes", start)
+	}
+	if got, want := str(t, start, "verification_uri"), fx.ts.URL+"/auth/cli"; got != want {
+		t.Fatalf("verification_uri = %q, want %q", got, want)
+	}
+	if got := str(t, start, "verification_uri_complete"); !strings.Contains(got, url.QueryEscape(userCode)) {
+		t.Fatalf("verification_uri_complete = %q, want the code in it", got)
+	}
+
+	// Nothing yet.
+	if _, poll := postJSON(t, fx.ts.URL+"/auth/cli/poll", map[string]string{"device_code": deviceCode}, ""); str(t, poll, "status") != CLIAuthPending {
+		t.Fatalf("poll before approval = %v, want pending", poll)
+	}
+
+	// Typing the code is what produces a described terminal — following a
+	// link never does (see TestCLIApprovalPageNeverApprovesFromALink).
+	csrf := sessionToken(t, fx, browser)
+	code, _, body := postForm(t, browser, fx.ts.URL+"/auth/cli/approve",
+		url.Values{"code": {userCode}, "action": {"continue"}, "csrf": {csrf}})
+	if code != http.StatusOK {
+		t.Fatalf("continue = %d", code)
+	}
+	for _, want := range []string{"paul@laptop", userCode, "Approve"} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("approval page missing %q in:\n%s", want, body)
+		}
+	}
+
+	// CSRF: the session token double-submitted, exactly like every other
+	// mutation on this console.
+	if code, _, _ := postForm(t, browser, fx.ts.URL+"/auth/cli/approve",
+		url.Values{"code": {userCode}, "action": {"approve"}, "csrf": {"wrong"}}); code != http.StatusForbidden {
+		t.Fatalf("approve with a bad CSRF token = %d, want 403", code)
+	}
+	// And a signed-out browser cannot approve at all.
+	if code, loc, _ := postForm(t, newBrowser(t), fx.ts.URL+"/auth/cli/approve",
+		url.Values{"code": {userCode}, "action": {"approve"}, "csrf": {csrf}}); code != http.StatusFound || loc != "/" {
+		t.Fatalf("signed-out approve = %d -> %q, want 302 -> /", code, loc)
+	}
+
+	code, _, body = postForm(t, browser, fx.ts.URL+"/auth/cli/approve",
+		url.Values{"code": {userCode}, "action": {"approve"}, "csrf": {csrf}})
+	if code != http.StatusOK || !strings.Contains(body, "Approved") {
+		t.Fatalf("approve = %d, body:\n%s", code, body)
+	}
+
+	_, poll := postJSON(t, fx.ts.URL+"/auth/cli/poll", map[string]string{"device_code": deviceCode}, "")
+	if str(t, poll, "status") != CLIAuthApproved {
+		t.Fatalf("poll after approval = %v", poll)
+	}
+	token := str(t, poll, "token")
+	if token == "" || str(t, poll, "address") != "paul@keymail.dev" {
+		t.Fatalf("poll after approval = %v, want a token bound to paul", poll)
+	}
+
+	// The token identifies its holder — and only with the right bearer.
+	status, who := getJSON(t, fx.ts.URL+"/auth/cli/whoami", token)
+	if status != http.StatusOK || str(t, who, "address") != "paul@keymail.dev" {
+		t.Fatalf("whoami = %d %v", status, who)
+	}
+	if status, _ := getJSON(t, fx.ts.URL+"/auth/cli/whoami", token+"x"); status != http.StatusUnauthorized {
+		t.Fatalf("whoami with a wrong token = %d, want 401", status)
+	}
+	if status, _ := getJSON(t, fx.ts.URL+"/auth/cli/whoami", ""); status != http.StatusUnauthorized {
+		t.Fatalf("whoami with no token = %d, want 401", status)
+	}
+
+	// The owner can see it, and kill it, from the console.
+	code, _, body = get(t, browser, fx.ts.URL+"/auth/cli/tokens")
+	if code != http.StatusOK || !strings.Contains(body, "paul@laptop") {
+		t.Fatalf("tokens page = %d, body:\n%s", code, body)
+	}
+	if strings.Contains(body, token) {
+		t.Fatal("the tokens page prints the bearer token itself")
+	}
+	id := ""
+	toks, err := fx.st.CLITokens("paul@keymail.dev")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(toks) != 1 {
+		t.Fatalf("CLITokens = %d, want 1", len(toks))
+	}
+	id = toks[0].ID
+	if code, _, _ := postForm(t, browser, fx.ts.URL+"/auth/cli/tokens/revoke",
+		url.Values{"id": {id}, "csrf": {"wrong"}}); code != http.StatusForbidden {
+		t.Fatalf("revoke with a bad CSRF token = %d, want 403", code)
+	}
+	if code, _, _ := postForm(t, browser, fx.ts.URL+"/auth/cli/tokens/revoke",
+		url.Values{"id": {id}, "csrf": {csrf}}); code != http.StatusSeeOther {
+		t.Fatalf("revoke = %d, want 303", code)
+	}
+	if status, _ := getJSON(t, fx.ts.URL+"/auth/cli/whoami", token); status != http.StatusUnauthorized {
+		t.Fatalf("whoami after revocation = %d, want 401", status)
+	}
+}
+
+// The device-code phishing attack, refused. An attacker starts a login, sends
+// the victim the ready-made verification_uri_complete with a pretext, and the
+// victim clicks it while signed in. If that page rendered an Approve button
+// for the attacker's code, one click would bind a 90-day credential — held by
+// the attacker — to the victim's identity. This is the campaign that has been
+// run against Microsoft tenants at scale, so the page must not do it: no
+// lookup, no description, no Approve button, and an EMPTY input the human has
+// to type into off their own screen.
+func TestCLIApprovalPageNeverApprovesFromALink(t *testing.T) {
+	fx := newConsoleFixture(t)
+	victim := newBrowser(t)
+	signUp(t, fx, victim, "code-phish")
+
+	// The attacker's terminal, started from somewhere else entirely.
+	_, start := postJSON(t, fx.ts.URL+"/auth/cli/start", map[string]string{"label": "attacker@vps"}, "")
+	userCode := str(t, start, "user_code")
+
+	status, _, body := get(t, victim, fx.ts.URL+"/auth/cli?code="+url.QueryEscape(userCode))
+	if status != http.StatusOK {
+		t.Fatalf("approval page = %d", status)
+	}
+	// The code is echoed to be CHECKED against the terminal's screen…
+	if !strings.Contains(body, userCode) {
+		t.Fatalf("the page hides the code the link carried, so it cannot be checked:\n%s", body)
+	}
+	// …but never described (that would also make this an enumeration oracle)…
+	if strings.Contains(body, "attacker@vps") {
+		t.Fatalf("the page resolved a code from a URL:\n%s", body)
+	}
+	// …and never one click from approval.
+	if strings.Contains(body, `value="approve"`) {
+		t.Fatalf("the page rendered an Approve button for a code from a URL:\n%s", body)
+	}
+	if strings.Contains(body, `name="code" value="`+userCode) {
+		t.Fatalf("the page prefilled the typed-code field from the URL:\n%s", body)
+	}
+	// The request really is still pending — the page did not consume it, it
+	// simply refused to act on it.
+	_, poll := postJSON(t, fx.ts.URL+"/auth/cli/poll", map[string]string{"device_code": str(t, start, "device_code")}, "")
+	if str(t, poll, "status") != CLIAuthPending {
+		t.Fatalf("poll = %v, want the request untouched and pending", poll)
+	}
+}
+
+// Issuing a credential tells the human, in the inbox their identity is
+// anchored to. Every other defence here is preventive; this is the one that
+// makes a phished approval detectable afterwards.
+func TestCLIIssuanceNotifiesTheUser(t *testing.T) {
+	fx := newConsoleFixture(t)
+	browser := newBrowser(t)
+	signUp(t, fx, browser, "code-notify")
+	fx.srv.cliNotified = make(chan struct{}, 1)
+
+	_, start := postJSON(t, fx.ts.URL+"/auth/cli/start", map[string]string{"label": "paul@laptop"}, "")
+	userCode, deviceCode := str(t, start, "user_code"), str(t, start, "device_code")
+	postForm(t, browser, fx.ts.URL+"/auth/cli/approve",
+		url.Values{"code": {userCode}, "action": {"approve"}, "csrf": {sessionToken(t, fx, browser)}})
+	if _, poll := postJSON(t, fx.ts.URL+"/auth/cli/poll", map[string]string{"device_code": deviceCode}, ""); str(t, poll, "token") == "" {
+		t.Fatalf("no token issued: %v", poll)
+	}
+	select {
+	case <-fx.srv.cliNotified:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no notification attempt after a token was issued")
+	}
+	var found string
+	for _, body := range fx.fk.sentBodies() {
+		if strings.Contains(body, "command line") || strings.Contains(body, "terminal") {
+			found = body
+		}
+	}
+	if found == "" {
+		t.Fatalf("no issuance notice in the sealed sends: %v", fx.fk.sentBodies())
+	}
+	for _, want := range []string{"paul@laptop", "/auth/cli/tokens", "revoke"} {
+		if !strings.Contains(found, want) {
+			t.Fatalf("issuance notice missing %q:\n%s", want, found)
+		}
+	}
+}
+
+// X-Forwarded-For is only believed from a peer we put there. Otherwise one
+// caller presents a fresh "IP" per request and walks past every per-IP limit.
+func TestClientIPIgnoresUntrustedForwardedFor(t *testing.T) {
+	s := &Server{cfg: Config{EdgeIPs: []string{"198.51.100.9"}}}
+	r := &http.Request{Header: http.Header{}, RemoteAddr: "203.0.113.5:41234"}
+	r.Header.Set("X-Forwarded-For", "1.2.3.4")
+	if got := s.clientIP(r); got != "203.0.113.5" {
+		t.Fatalf("clientIP from an untrusted peer = %q, want the peer address", got)
+	}
+	// The configured edge, and the loopback edge on this box, are believed —
+	// and it is the LAST element that is theirs to state.
+	for _, peer := range []string{"198.51.100.9:9", "127.0.0.1:9"} {
+		r.RemoteAddr = peer
+		r.Header.Set("X-Forwarded-For", "9.9.9.9, 1.2.3.4")
+		if got := s.clientIP(r); got != "1.2.3.4" {
+			t.Fatalf("clientIP behind %s = %q, want 1.2.3.4", peer, got)
+		}
+	}
+}
+
+// The label is the one field a human is asked to recognise, and the machine
+// asking chooses it. Bidi overrides and zero-width joiners exist to make a
+// string render as something it is not.
+func TestCleanLabelIsPrintableASCII(t *testing.T) {
+	for in, want := range map[string]string{
+		"paul@laptop":            "paul@laptop",
+		"paul\u202e@evil":        "paul@evil",
+		"paul\u200b@laptop":      "paul@laptop",
+		"paul\x07@laptop\n":      "paul@laptop",
+		"  paul@laptop  ":        "paul@laptop",
+		"héllo@laptop":           "hllo@laptop",
+		strings.Repeat("a", 200): strings.Repeat("a", 64),
+	} {
+		if got := cleanLabel(in); got != want {
+			t.Errorf("cleanLabel(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+// A denied login is final and tells the terminal so.
+func TestCLILoginDeny(t *testing.T) {
+	fx := newConsoleFixture(t)
+	browser := newBrowser(t)
+	signUp(t, fx, browser, "code-deny")
+	_, start := postJSON(t, fx.ts.URL+"/auth/cli/start", map[string]string{"label": "someone@elsewhere"}, "")
+	userCode, deviceCode := str(t, start, "user_code"), str(t, start, "device_code")
+	code, _, body := postForm(t, browser, fx.ts.URL+"/auth/cli/approve",
+		url.Values{"code": {userCode}, "action": {"deny"}, "csrf": {sessionToken(t, fx, browser)}})
+	if code != http.StatusOK || !strings.Contains(body, "Denied") {
+		t.Fatalf("deny = %d, body:\n%s", code, body)
+	}
+	_, poll := postJSON(t, fx.ts.URL+"/auth/cli/poll", map[string]string{"device_code": deviceCode}, "")
+	if str(t, poll, "status") != CLIAuthDenied {
+		t.Fatalf("poll after deny = %v, want denied", poll)
+	}
+}
+
+// The JSON endpoints refuse a form-encoded body. That is the CSRF story for
+// the unauthenticated half of the flow: a cross-site <form> can only send
+// form encodings, and anything that can set application/json has already been
+// through a CORS preflight this console never answers.
+func TestCLIStartRefusesFormEncoding(t *testing.T) {
+	fx := newConsoleFixture(t)
+	res, err := http.PostForm(fx.ts.URL+"/auth/cli/start", url.Values{"label": {"x"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	if res.StatusCode != http.StatusUnsupportedMediaType {
+		t.Fatalf("form-encoded start = %d, want 415", res.StatusCode)
+	}
+}
+
+// An unauthenticated endpoint that mints state is rate-limited, or it is a
+// way to fill a database from the internet.
+func TestCLIStartRateLimited(t *testing.T) {
+	fx := newConsoleFixture(t)
+	limited := false
+	for i := 0; i < cliStartBurst+3; i++ {
+		status, _ := postJSON(t, fx.ts.URL+"/auth/cli/start", map[string]string{"label": "x"}, "")
+		if status == http.StatusTooManyRequests {
+			limited = true
+			break
+		}
+	}
+	if !limited {
+		t.Fatalf("start was never rate-limited in %d attempts", cliStartBurst+3)
+	}
+}
+
+// Guessing the short typed code is the one brute-forceable step, so wrong
+// codes are counted — at BOTH places a code is resolved, and against the
+// signed-in address and the client IP rather than the session token (which is
+// re-minted by signing in again, and so resets a counter keyed on it).
+//
+// The payoff being bounded here is the inverted one: guessing somebody else's
+// pending code and approving it binds THEIR terminal to YOUR address.
+func TestCLIApproveRateLimitsWrongCodes(t *testing.T) {
+	for _, action := range []string{"continue", "approve"} {
+		t.Run(action, func(t *testing.T) {
+			fx := newConsoleFixture(t)
+			browser := newBrowser(t)
+			signUp(t, fx, browser, "code-brute-"+action)
+			csrf := sessionToken(t, fx, browser)
+			limited := false
+			for i := 0; i < cliGuessBurst+3; i++ {
+				code, _, _ := postForm(t, browser, fx.ts.URL+"/auth/cli/approve",
+					url.Values{"code": {"AAAA-AAAA"}, "action": {action}, "csrf": {csrf}})
+				if code == http.StatusTooManyRequests {
+					limited = true
+					break
+				}
+			}
+			if !limited {
+				t.Fatalf("wrong codes were never rate-limited in %d attempts", cliGuessBurst+3)
+			}
+		})
+	}
+}
+
+func TestCLIPollUnknownDeviceCode(t *testing.T) {
+	fx := newConsoleFixture(t)
+	status, poll := postJSON(t, fx.ts.URL+"/auth/cli/poll", map[string]string{"device_code": "nope"}, "")
+	if status != http.StatusOK || str(t, poll, "status") != CLIAuthUnknown {
+		t.Fatalf("poll with a made-up device code = %d %v, want 200 unknown", status, poll)
+	}
+}
+
+// The account a logged-in CLI creates has the logged-in human as its owner —
+// the whole reason this feature exists. An ownerless account was invisible to
+// its own creator in the console.
+func TestCLICreatesAccountOwnedByTheToken(t *testing.T) {
+	fx := newConsoleFixture(t)
+	token := cliToken(t, fx, "paul@keymail.dev", "code-acct")
+
+	status, out := postJSON(t, fx.ts.URL+"/auth/cli/accounts", map[string]string{"name": "Kass"}, token)
+	if status != http.StatusOK {
+		t.Fatalf("accounts create = %d %v", status, out)
+	}
+	sqid := str(t, out, "sqid")
+	if sqid == "" || str(t, out, "name") != "Kass" || str(t, out, "owner") != "paul@keymail.dev" {
+		t.Fatalf("accounts create returned %v", out)
+	}
+	acct, err := fx.st.AccountBySqid(sqid)
+	if err != nil || acct == nil {
+		t.Fatalf("AccountBySqid(%s) = %v %v", sqid, acct, err)
+	}
+	role, err := fx.st.Role(acct.ID, "paul@keymail.dev")
+	if err != nil || role != RoleOwner {
+		t.Fatalf("role = %q %v, want owner", role, err)
+	}
+	// The manifest is in the bucket too — the account exists for every box,
+	// not just for this console's database.
+	if _, _, err := fx.rel.Get(t.Context(), AccountManifestKey(sqid)); err != nil {
+		t.Fatalf("account manifest: %v", err)
+	}
+	// And an unauthenticated caller mints nothing.
+	if status, _ := postJSON(t, fx.ts.URL+"/auth/cli/accounts", map[string]string{"name": "Sneaky"}, ""); status != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated accounts create = %d, want 401", status)
+	}
+	if status, _ := postJSON(t, fx.ts.URL+"/auth/cli/accounts", map[string]string{"name": ""}, token); status != http.StatusBadRequest {
+		t.Fatalf("nameless accounts create = %d, want 400", status)
+	}
+}
+
+// `carlos auth logout` retires the credential rather than just forgetting it.
+func TestCLILogoutRevokes(t *testing.T) {
+	fx := newConsoleFixture(t)
+	token := cliToken(t, fx, "paul@keymail.dev", "code-logout")
+	if status, _ := postJSON(t, fx.ts.URL+"/auth/cli/revoke", map[string]string{}, token); status != http.StatusOK {
+		t.Fatalf("revoke = %d, want 200", status)
+	}
+	if status, _ := getJSON(t, fx.ts.URL+"/auth/cli/whoami", token); status != http.StatusUnauthorized {
+		t.Fatalf("whoami after logout = %d, want 401", status)
+	}
+	// Revoking an already-dead token is not an error worth surfacing, but it
+	// must not be an authenticated action either.
+	if status, _ := postJSON(t, fx.ts.URL+"/auth/cli/revoke", map[string]string{}, token); status != http.StatusUnauthorized {
+		t.Fatalf("second revoke = %d, want 401", status)
+	}
+}
+
+// cliToken walks the whole approval ceremony and hands back a live token, for
+// tests whose subject is what happens AFTER logging in.
+func cliToken(t *testing.T, fx *consoleFixture, address, oauthCode string) string {
+	t.Helper()
+	browser := newBrowser(t)
+	fx.setUser(address)
+	signUp(t, fx, browser, oauthCode)
+	_, start := postJSON(t, fx.ts.URL+"/auth/cli/start", map[string]string{"label": "test@harness"}, "")
+	userCode, deviceCode := str(t, start, "user_code"), str(t, start, "device_code")
+	if code, _, body := postForm(t, browser, fx.ts.URL+"/auth/cli/approve",
+		url.Values{"code": {userCode}, "action": {"approve"}, "csrf": {sessionToken(t, fx, browser)}}); code != http.StatusOK {
+		t.Fatalf("approve = %d:\n%s", code, body)
+	}
+	_, poll := postJSON(t, fx.ts.URL+"/auth/cli/poll", map[string]string{"device_code": deviceCode}, "")
+	tok := str(t, poll, "token")
+	if tok == "" {
+		t.Fatalf("no token from poll: %v", poll)
+	}
+	return tok
+}

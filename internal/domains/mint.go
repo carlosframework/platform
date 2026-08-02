@@ -23,9 +23,9 @@ import (
 // without opening every object; the two must always agree, and both must equal
 // Sqid(id).
 type AccountManifest struct {
-	ID        int64     `json:"id"`
-	Sqid      string    `json:"sqid"`
-	Name      string    `json:"name"`
+	ID   int64  `json:"id"`
+	Sqid string `json:"sqid"`
+	Name string `json:"name"`
 	CreatedAt time.Time `json:"created_at"`
 	// Owner is the keymail address that should hold the first owner membership
 	// of this account. ADDITIVE and omitempty: every manifest written before

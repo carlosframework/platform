@@ -17,6 +17,7 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"net/http"
 	"os"
 	"strings"
 	"text/tabwriter"
@@ -30,18 +31,24 @@ import (
 const accountsUsage = `usage: carlos accounts <create|list|migrate>
 
   create -name <name>            mint an account: the next free id, its
-         -owner <address>        frozen sqid, and the bucket manifest every
-                                 box materializes identity from. -owner is
-                                 required and is recorded in the manifest —
-                                 the console materializes it into the first
-                                 owner membership, because an account with no
-                                 members cannot be reached at all
+                                 frozen sqid, and the bucket manifest every
+                                 box materializes identity from
+         [-owner <address>]      who owns it. On a box or in CI — no browser,
+                                 no login — this is the path: it needs no
+                                 identity of its own and takes precedence
+                                 over any logged-in one.
+         [-console <url>]        which logged-in console to mint through
+                                 (only needed with several)
   list                           sqid, name, and app count
   migrate -app <a> -to <sqid>    copy an app's objects to the account-
                                  qualified prefix and re-stamp its routes
          [-from <sqid>]          source account (default: the legacy,
                                  account-less keys)
          [-dry-run]              print the plan and touch nothing
+
+create always names an owner, one way or the other: log this terminal in with
+"carlos auth login" and you become the owner, or pass -owner. It refuses
+rather than mint an account nobody can open in the console.
 
 migrate never deletes a legacy object. Deleting them is a separate operator
 step, behind the verification gate: every channel pointer must resolve from
@@ -68,94 +75,121 @@ func RunAccounts(args []string) {
 	}
 }
 
-// runAccountsCreate mints an account — and, since a live failure, never an
-// OWNERLESS one.
-//
-// What happened, in production, migrating the flagship: this verb wrote the
-// bucket manifest and the registry row and recorded an owner nowhere at all.
-// Membership IS authorization in the accounts model, so after kass and keymail
-// were migrated into their new accounts the operator could not reach either of
-// them in the console. The accounts existed, held the apps, had no members, and
-// nothing in the output said what to do about it — the only door was a `console
-// member -add <address> <sqid> -role owner` somebody had to already know.
-//
-// So -owner is REQUIRED. Not defaulted, not inferred from the invoking shell
-// user: an account's first owner can promote and roll back everything in it,
-// and guessing who that is would be minting authority. Missing means refusing,
-// by name, before anything is written.
-//
-// Where the owner is RECORDED is the interesting half. The carlos binary must
-// not open the console's database — that boundary is deliberate and was
-// enforced in an earlier review; console state is the console's authority,
-// exactly like grants. So the owner goes into the account MANIFEST, which is
-// already the one object account identity crosses on, and the console's own
-// materialization pass turns it into an owner membership
-// (console.MaterializeAccounts → Store.AdoptManifestOwner). The bucket is the
-// control plane, so a CLI-created account and a console-created one converge on
-// the same end state instead of on two different ones. Printing a follow-up
-// command instead would have left the same gap the operator just fell into: a
-// step that only works if somebody runs it.
 func runAccountsCreate(args []string) {
 	fs := flag.NewFlagSet("accounts create", flag.ExitOnError)
 	regPath := fs.String("registry", defaultRegistry(), "registry database")
 	name := fs.String("name", "", "account name (free text, need not be unique)")
-	owner := fs.String("owner", "", "keymail address of the account's first owner (required)")
+	owner := fs.String("owner", "", "keymail address that owns the account — the box-side/headless path, "+
+		"and what to use when this terminal is not logged in")
+	console := fs.String("console", "", "which logged-in console to create it through (only needed with several)")
 	fs.Parse(args)
 	if strings.TrimSpace(*name) == "" {
-		log.Fatal("usage: carlos accounts create -name <name> -owner <address>")
+		log.Fatal("usage: carlos accounts create -name <name> [-owner <address>]")
 	}
-	// Normalized and shape-checked with the console's own rule
-	// (domains.ValidAddress, which console.ValidAddress delegates to), so an
-	// address this verb accepts is one the sign-in form accepts too. The
-	// memberships key is literal text with no COLLATE NOCASE: an owner recorded
-	// as "Paul@Keymail.dev" would be a membership the real session never
-	// matches — recorded, and still unable to get in.
-	ownerAddr := domains.NormalizeAddress(*owner)
-	if ownerAddr == "" {
-		log.Fatal("accounts create: -owner <address> is required.\n" +
-			"An account with no owner is unreachable through the console — membership IS\n" +
-			"authorization, so an account with no members has no door, whatever apps are in it.\n" +
-			"  carlos accounts create -name <name> -owner <address>")
+
+	// An ownerless account is the failure this whole path exists to prevent:
+	// it materializes into the console with no members, which means nobody can
+	// open it, invite anyone to it, or see the apps migrated into it. So there
+	// are exactly two ways to name an owner and no way to skip it.
+	//
+	// -owner WINS over the logged-in identity, deliberately: it is the explicit
+	// instruction, it is the documented headless path, and an operator creating
+	// an account FOR somebody else must not have their own address quietly
+	// substituted.
+	if addr := strings.TrimSpace(*owner); addr != "" {
+		createAccountInBucket(*regPath, *name, addr)
+		return
 	}
-	if !domains.ValidAddress(ownerAddr) {
-		log.Fatalf("accounts create: %q is not a keymail address — expected <user>@<host>, e.g. paul@keymail.dev", *owner)
+	cred, credErr := loggedInCredential(*console)
+	if credErr != nil {
+		log.Fatalf("accounts create: this account would have no owner, and an ownerless account is one\n"+
+			"nobody can open in the console. Name one, either way:\n\n"+
+			"  carlos auth login -console <url>     log this terminal in; you become the owner\n"+
+			"  carlos accounts create -owner <address> -name %q\n"+
+			"                                      name the owner outright — the box-side and\n"+
+			"                                      headless path, no browser or login needed\n\n"+
+			"(%v)", *name, credErr)
 	}
+	createAccountViaConsole(cred, *regPath, *name)
+}
+
+// createAccountInBucket is the original path, plus an owner: mint the id with
+// a create-only manifest write, then materialize the registry row.
+//
+// The bucket first, and not just for ordering: the manifest write IS the
+// allocator. domains.MintAccount picks the next free integer and claims it
+// with a create-only Put, so this CLI and a console minting at the same moment
+// cannot land on the same id — and the registry, which only ever materializes
+// what the bucket says, never has to assign anything. The owner rides along in
+// that same manifest, which is how the console learns who to admit.
+func createAccountInBucket(regPath, name, owner string) {
+	// Normalize before anything is written OR printed. MintAccount normalizes
+	// what it stores, so printing the raw input would tell the operator their
+	// membership is "Paul@Keymail.dev" when the row — and the session that must
+	// match it — is lowercase. That mismatch is exactly the confusion the
+	// `console member` verb was fixed for.
+	owner = domains.NormalizeAddress(owner)
 	store := openStore()
-	// The bucket first, and not just for ordering: the manifest write IS the
-	// allocator. domains.MintAccount picks the next free integer and claims it
-	// with a create-only Put, so this CLI and a console minting at the same
-	// moment cannot land on the same id — and the registry, which only ever
-	// materializes what the bucket says, never has to assign anything.
-	id, sqid, err := domains.MintAccount(context.Background(), store, *name, ownerAddr, time.Now())
+	id, sqid, err := domains.MintAccount(context.Background(), store, name, owner, time.Now())
 	if err != nil {
 		log.Fatalf("accounts create: %v", err)
 	}
-	r, err := registry.Open(*regPath)
+	r, err := registry.Open(regPath)
 	if err != nil {
 		log.Fatal(err)
 	}
 	defer r.Close()
-	if err := r.PutAccount(id, sqid, *name); err != nil {
+	if err := r.PutAccount(id, sqid, name); err != nil {
 		log.Fatalf("accounts create: materialize: %v", err)
 	}
-	fmt.Printf("created account %q\n  id:    %d\n  sqid:  %s\n  owner: %s\n", *name, id, sqid, ownerAddr)
+	fmt.Printf("created account %q\n  id:    %d\n  sqid:  %s\n  owner: %s\n", name, id, sqid, owner)
 	fmt.Printf("use it with: carlos ship -account %s -app <app> ...\n", sqid)
-	// Said out loud because the ordering is not obvious and the operator has
-	// just been bitten by its absence: the membership appears when the console
-	// next reads the bucket, not when this command returns.
-	//
-	// "the FIRST time" is exact, not loose wording. The console adopts a
-	// manifest's owner only on the pass that first creates its own row for the
-	// account, because the manifest is not write-once — anyone with bucket write
-	// access can rewrite it, and adopting on later passes would turn that into a
-	// standing authority grant needing no signing key. Editing this field
-	// afterwards will NOT move ownership; `console member -add` is the verb for
-	// that, and it is box-side for exactly that reason.
-	fmt.Printf("\n%s becomes an owner the first time the console materializes this account\n"+
-		"from the bucket (on start, and before every `console member` command). Nothing\n"+
-		"else to run. Editing the manifest's owner LATER grants nothing — use\n"+
-		"`console member -add <address> %s -role owner` to change ownership after this.\n",
-		ownerAddr, sqid)
+	fmt.Printf("%s becomes its owner in the console the next time the console materializes\n"+
+		"accounts from the bucket (on start, or on any `console member` command).\n", owner)
+}
+
+// createAccountViaConsole mints through the console this terminal is logged in
+// to, which makes the logged-in human the owner in one step.
+//
+// Through the console rather than straight into the bucket because the console
+// is the identity authority: it writes the manifest AND the owner membership in
+// its own database in one path, so the account is openable by its creator the
+// instant it exists — rather than "once something materializes it", which is the
+// gap that produced accounts nobody could reach.
+func createAccountViaConsole(cred *credential, regPath, name string) {
+	if warn := credentialPermWarning(); warn != "" {
+		fmt.Fprintln(os.Stderr, warn)
+	}
+	c := newConsoleClient(cred.Console, cred.Token)
+	var out struct {
+		ID    int64  `json:"id"`
+		Sqid  string `json:"sqid"`
+		Name  string `json:"name"`
+		Owner string `json:"owner"`
+		URL   string `json:"url"`
+	}
+	if _, err := c.do(context.Background(), http.MethodPost, "/auth/cli/accounts",
+		map[string]string{"name": name}, &out); err != nil {
+		log.Fatalf("accounts create: %s: %v", cred.Console, err)
+	}
+	fmt.Printf("created account %q\n  id:    %d\n  sqid:  %s\n  owner: %s (you)\n", out.Name, out.ID, out.Sqid, out.Owner)
+	fmt.Printf("  open:  %s\n", out.URL)
+	fmt.Printf("use it with: carlos ship -account %s -app <app> ...\n", out.Sqid)
+	// The registry row is this box's local materialization of what the bucket
+	// already says. Best-effort, unlike the bucket-mint path: the account
+	// exists and is owned no matter what happens here, and a build machine
+	// with no registry at all is a perfectly normal place to run this.
+	r, err := registry.Open(regPath)
+	if err != nil {
+		fmt.Printf("\n(no registry at %s, so nothing was materialized locally: %v —\n"+
+			"harmless: the bucket is the control plane and every box reconciles from it.)\n", regPath, err)
+		return
+	}
+	defer r.Close()
+	if err := r.PutAccount(out.ID, out.Sqid, out.Name); err != nil {
+		fmt.Printf("\n(could not materialize the registry row here: %v — harmless: the account\n"+
+			"exists in the bucket and every box reconciles from it.)\n", err)
+	}
 }
 
 func runAccountsList(args []string) {
