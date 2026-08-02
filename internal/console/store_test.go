@@ -265,6 +265,60 @@ func TestAuditEvents(t *testing.T) {
 	}
 }
 
+func TestOperatorRoundTrip(t *testing.T) {
+	s := openTestStore(t)
+	if op, err := s.IsOperator("paul@keymail.dev"); err != nil || op {
+		t.Fatalf("IsOperator before any grant = %v %v, want false nil", op, err)
+	}
+	// Box-side only: SetOperator works even though this address has never
+	// signed in (no users row from EnsureUser), exactly like an app grant.
+	if err := s.SetOperator("paul@keymail.dev", true); err != nil {
+		t.Fatal(err)
+	}
+	if op, err := s.IsOperator("paul@keymail.dev"); err != nil || !op {
+		t.Fatalf("IsOperator after grant = %v %v, want true nil", op, err)
+	}
+	if op, err := s.IsOperator("bob@keymail.dev"); err != nil || op {
+		t.Fatalf("IsOperator(bob) = %v %v, want false nil", op, err)
+	}
+	// A real sign-up (EnsureUser) after the operator bit was set must not
+	// clobber it back to 0.
+	if _, err := s.EnsureUser("paul@keymail.dev", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if op, err := s.IsOperator("paul@keymail.dev"); err != nil || !op {
+		t.Fatalf("IsOperator after EnsureUser = %v %v, want true nil (grant survives sign-up)", op, err)
+	}
+	if err := s.SetOperator("paul@keymail.dev", false); err != nil {
+		t.Fatal(err)
+	}
+	if op, err := s.IsOperator("paul@keymail.dev"); err != nil || op {
+		t.Fatalf("IsOperator after revoke = %v %v, want false nil", op, err)
+	}
+}
+
+func TestOperatorMigrationIdempotent(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "console.db")
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetOperator("paul@keymail.dev", true); err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+	// Re-running migrate (every Open) must not fail on the operator column
+	// already existing, and the bit must survive the reopen.
+	s2, err := Open(path)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	defer s2.Close()
+	if op, err := s2.IsOperator("paul@keymail.dev"); err != nil || !op {
+		t.Fatalf("IsOperator after reopen = %v %v, want true nil", op, err)
+	}
+}
+
 func TestCreateAppClaimOnce(t *testing.T) {
 	s := openTestStore(t)
 	now := time.Now()

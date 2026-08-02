@@ -1,7 +1,8 @@
 // End-to-end smoke of the release/serve/rollback loop, AWS-free: a DirStore
 // deployment bucket, a plain-HTTP edge on a TCP port, a real compiled tenant
-// (testdata/echoapp) behind a TCP-addr route, and a static site behind a
-// channel-tracked static route. Host-side adoption (release.Pass, symlink
+// (testdata/echoapp) behind a TCP-addr route, a static site behind a
+// channel-tracked static route, and the fleet status page behind a
+// bucket-backed kind=status route. Host-side adoption (release.Pass, symlink
 // repointing) is internal/host territory and is deliberately NOT exercised
 // here — the loop this test proves is:
 //
@@ -9,11 +10,16 @@
 //  2. a shipped+promoted static tree is served through the edge,
 //  3. promote advances the served content, rollback returns the pointer to
 //     the previous version, and the static handler swaps back on re-check.
+//  4. one fleet status publish tick lands status/{index.html,fleet.json} in
+//     the same deployment bucket, and the edge's kind=status route serves
+//     both back out through the identical Host-routed path.
 package main_test
 
 import (
 	"context"
 	"crypto/ed25519"
+	"encoding/json"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -28,6 +34,7 @@ import (
 	"github.com/carlosframework/platform/internal/edge"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
+	"github.com/carlosframework/platform/internal/status"
 	"github.com/carlosframework/platform/internal/vet"
 )
 
@@ -85,6 +92,85 @@ func e2eShipBinary(t *testing.T, store release.Store, version string, bin []byte
 	}
 	if err := release.Ship(context.Background(), store, m, map[string][]byte{"echoapp": bin}); err != nil {
 		t.Fatalf("Ship echoapp %s: %v", version, err)
+	}
+}
+
+// The carlos-app@.socket listener handoff, systemd-free: the test plays
+// root systemd — binds the tenant's unix socket itself, passes the fd as fd
+// 3 with LISTEN_FDS=1 — and proves the tenant serves on the inherited
+// listener without ever touching the socket path. This is the contract that
+// lets the socket file stay carlos-owned 0600 (only the edge connects,
+// tenants can't reach each other) while a DynamicUser tenant owns the
+// process.
+func TestTenantInheritsActivationSocket(t *testing.T) {
+	goBin, err := exec.LookPath("go")
+	if err != nil {
+		t.Skip("go toolchain not found")
+	}
+	tmp := t.TempDir()
+	appBin := filepath.Join(tmp, "echoapp")
+	build := exec.Command(goBin, "build", "-o", appBin, "./testdata/echoapp")
+	build.Env = os.Environ()
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("build echoapp: %v\n%s", err, out)
+	}
+
+	// Short path — sun_path is ~104 bytes and t.TempDir() can blow it.
+	sock := filepath.Join(os.TempDir(), fmt.Sprintf("carlos-e2e-%d.sock", os.Getpid()))
+	os.Remove(sock)
+	t.Cleanup(func() { os.Remove(sock) })
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		if strings.Contains(err.Error(), "operation not permitted") {
+			t.Skipf("unix-socket listeners not permitted in this environment: %v", err)
+		}
+		t.Fatalf("listen unix: %v", err)
+	}
+	defer ln.Close()
+	f, err := ln.(*net.UnixListener).File()
+	if err != nil {
+		t.Fatalf("listener fd: %v", err)
+	}
+	defer f.Close()
+
+	app := exec.Command(appBin)    // no -socket, no -addr: the fd is the listener
+	app.ExtraFiles = []*os.File{f} // child fd 3, where sd_listen_fds starts
+	app.Env = append(os.Environ(), "LISTEN_FDS=1", "BUILD=sockv1")
+	if err := app.Start(); err != nil {
+		t.Fatalf("start echoapp: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = app.Process.Kill()
+		_, _ = app.Process.Wait()
+	})
+
+	client := &http.Client{Transport: &http.Transport{
+		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, "unix", sock)
+		},
+	}}
+	get := func(path string) (int, string, error) {
+		resp, err := client.Get("http://tenant.local" + path)
+		if err != nil {
+			return 0, "", err
+		}
+		defer resp.Body.Close()
+		b, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, string(b), nil
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		code, body, err := get("/healthz")
+		if err == nil && code == 200 && body == "ok" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("tenant never healthy on the inherited listener: %d %q %v", code, body, err)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if code, body, err := get("/"); err != nil || code != 200 || !strings.Contains(body, "BUILD=sockv1") {
+		t.Fatalf("GET / over inherited socket = %d %q %v, want 200 containing BUILD=sockv1", code, body, err)
 	}
 }
 
@@ -183,6 +269,9 @@ func TestEndToEndSmoke(t *testing.T) {
 	if err := reg.Upsert(registry.Route{Host: "site.local", Kind: "static", App: "site", Channel: "canary/x", Status: "ready"}); err != nil {
 		t.Fatalf("upsert site route: %v", err)
 	}
+	if err := reg.Upsert(registry.Route{Host: "status.local", Kind: "status", Status: "ready"}); err != nil {
+		t.Fatalf("upsert status route: %v", err)
+	}
 	e, err := edge.New(reg, nil)
 	if err != nil {
 		t.Fatalf("edge.New: %v", err)
@@ -238,6 +327,61 @@ func TestEndToEndSmoke(t *testing.T) {
 		t.Fatalf("after rollback, GET site.local / = %d %q, want 200 %q", code, body, "site v1")
 	}
 
+	// (4) The fleet status page: one publish tick, then served through the
+	// same edge by Host header. statusTick (internal/host/agent.go) is
+	// unexported and lives in a different package, so this composes the
+	// identical seam it runs on every 5-minute tick — CollectBox -> WriteBox
+	// -> BuildFleet -> PublishFleet — directly over the same DirStore the
+	// release plane above already writes to (EnableStatic wired that same
+	// `store` in as the status route's backing store too).
+	statusRoutes, err := reg.List()
+	if err != nil {
+		t.Fatalf("list routes for status tick: %v", err)
+	}
+	tickNow := time.Now()
+	box := status.CollectBox(statusRoutes, status.Probes{MachineID: "e2e-box"}, tickNow)
+	if err := status.WriteBox(ctx, store, box); err != nil {
+		t.Fatalf("WriteBox: %v", err)
+	}
+	fleet, err := status.BuildFleet(ctx, store, statusRoutes, tickNow, 5*time.Minute)
+	if err != nil {
+		t.Fatalf("BuildFleet: %v", err)
+	}
+	if err := status.PublishFleet(ctx, store, fleet); err != nil {
+		t.Fatalf("PublishFleet: %v", err)
+	}
+
+	if code, body := e2eGet(t, srv.URL, "status.local", "/"); code != 200 || !strings.Contains(body, "Fleet status") {
+		t.Fatalf("GET status.local / = %d %q, want 200 containing %q", code, body, "Fleet status")
+	}
+	code, body := e2eGet(t, srv.URL, "status.local", "/fleet.json")
+	if code != 200 {
+		t.Fatalf("GET status.local /fleet.json = %d, want 200", code)
+	}
+	// DisallowUnknownFields turns this decode into a schema check too: a
+	// stray top-level key (one Fleet doesn't declare) fails the test instead
+	// of silently vanishing into an unused field.
+	var decodedFleet status.Fleet
+	dec := json.NewDecoder(strings.NewReader(body))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&decodedFleet); err != nil {
+		t.Fatalf("decode status.local /fleet.json: %v\nbody: %s", err, body)
+	}
+	if decodedFleet.GeneratedAt.IsZero() {
+		t.Errorf("fleet.json generated_at is zero, want the publish tick's timestamp")
+	}
+	wantLabel := status.Label("e2e-box") // deterministic from the fixture MachineID above
+	if len(decodedFleet.Boxes) != 1 || decodedFleet.Boxes[0].Label != wantLabel {
+		t.Errorf("fleet.json boxes = %+v, want exactly one box labeled %q", decodedFleet.Boxes, wantLabel)
+	}
+	// Every route CollectBox saw falls into exactly one of static/resident/
+	// hibernating, so instances.total is always the route count — app.local
+	// (service), site.local (static), status.local (status): 3 routes, one box.
+	wantTotal := len(statusRoutes)
+	if got := decodedFleet.Instances["total"]; got == nil || *got != wantTotal {
+		t.Errorf("fleet.json instances.total = %v, want %d (one box over %d routes)", got, wantTotal, wantTotal)
+	}
+
 	// Binary channel pointer flow: ship v2 (same bytes — a rebuild), promote,
 	// then roll back; the pointer must return to v1 with v2 as the rollback
 	// target. (Applying the pointer on a box is host/agent territory.)
@@ -261,5 +405,123 @@ func TestEndToEndSmoke(t *testing.T) {
 	}
 	if cp.Version != "v1" || len(cp.History) == 0 || cp.History[0] != "v2" {
 		t.Fatalf("rolled-back pointer = %s (history %v), want v1 with v2 first in history", cp.Version, cp.History)
+	}
+}
+
+// TestStatusCLI exercises the actual `carlos status` command line, not just
+// the function underneath it: builds the real carlos binary the same way
+// this file already builds testdata/echoapp, then runs it as a subprocess
+// exactly the way an operator would from a shell.
+//
+//   - `carlos status -dry-run <dir>` must exit 0 and its stdout must carry
+//     DryRun's "dry-run: no leaks" attestation — proving cli.go's RunStatus
+//     is wired to internal/status.DryRun correctly. DryRun's own substance
+//     (the fixture-needle leak scan) is already exercised directly by
+//     TestDryRunSelfChecks in internal/status/status_test.go; duplicating
+//     that here would just be the same assertion via a slower path, so this
+//     test's job is only the wrapper's wiring and exit code.
+//   - a bare `carlos status` (no -dry-run) must exit non-zero — RunStatus's
+//     own input validation, not the pipeline it wraps.
+func TestStatusCLI(t *testing.T) {
+	goBin, err := exec.LookPath("go")
+	if err != nil {
+		t.Skip("go toolchain not found; skipping status CLI test")
+	}
+	tmp := t.TempDir()
+	carlosBin := filepath.Join(tmp, "carlos")
+	build := exec.Command(goBin, "build", "-o", carlosBin, ".")
+	build.Env = os.Environ()
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("build carlos: %v\n%s", err, out)
+	}
+
+	dryRunDir := filepath.Join(tmp, "dryrun")
+	if err := os.MkdirAll(dryRunDir, 0o755); err != nil {
+		t.Fatalf("mkdir dry-run dir: %v", err)
+	}
+	out, err := exec.Command(carlosBin, "status", "-dry-run", dryRunDir).CombinedOutput()
+	if err != nil {
+		t.Fatalf("carlos status -dry-run %s: %v\n%s", dryRunDir, err, out)
+	}
+	if !strings.Contains(string(out), "dry-run: no leaks") {
+		t.Errorf("carlos status -dry-run output = %q, want it to contain %q", out, "dry-run: no leaks")
+	}
+
+	if err := exec.Command(carlosBin, "status").Run(); err == nil {
+		t.Error("carlos status with no -dry-run flag: want a non-zero exit, got 0")
+	}
+}
+
+// TestAddUnitBackingRequiresDBForHibernate pins the I1 fix's operator-facing
+// half: `carlos add -backing unit -hibernate` with no -db must refuse,
+// because ops.FleetDBs (the box-wide litestream unit) has no way to
+// discover a unit tenant's database path other than that flag, and a
+// hibernating unit tenant left unreplicated is a genuine data-loss risk the
+// moment systemd stops it for idleness. A non-hibernating unit route stays
+// unenforced (still the operator's call), and -db always persists onto the
+// route when given.
+func TestAddUnitBackingRequiresDBForHibernate(t *testing.T) {
+	goBin, err := exec.LookPath("go")
+	if err != nil {
+		t.Skip("go toolchain not found")
+	}
+	tmp := t.TempDir()
+	carlosBin := filepath.Join(tmp, "carlos")
+	build := exec.Command(goBin, "build", "-o", carlosBin, ".")
+	build.Env = os.Environ()
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("build carlos: %v\n%s", out, err)
+	}
+
+	regPath := filepath.Join(tmp, "registry.db")
+
+	// No -db: refused, non-zero exit, no row written.
+	out, err := exec.Command(carlosBin, "add", "-registry", regPath, "-app", "kass",
+		"-backing", "unit", "-hibernate", "no-db.example.com").CombinedOutput()
+	if err == nil {
+		t.Fatalf("add -backing unit -hibernate with no -db: want non-zero exit, got 0\n%s", out)
+	}
+	if !strings.Contains(string(out), "-db") {
+		t.Errorf("add refusal output = %q, want it to mention -db", out)
+	}
+
+	// With -db: succeeds, and the route's DBPath is exactly what was given
+	// (ops.FleetDBs reads this verbatim — no default synthesized here).
+	dbPath := filepath.Join(tmp, "unit-state", "app.db")
+	out, err = exec.Command(carlosBin, "add", "-registry", regPath, "-app", "kass",
+		"-backing", "unit", "-hibernate", "-db", dbPath, "with-db.example.com").CombinedOutput()
+	if err != nil {
+		t.Fatalf("add -backing unit -hibernate -db %s: %v\n%s", dbPath, err, out)
+	}
+
+	reg, err := registry.Open(regPath)
+	if err != nil {
+		t.Fatalf("open registry: %v", err)
+	}
+	routes, err := reg.List()
+	if err != nil {
+		t.Fatalf("list routes: %v", err)
+	}
+	var found bool
+	for _, rt := range routes {
+		if rt.Host != "with-db.example.com" {
+			continue
+		}
+		found = true
+		if rt.DBPath != dbPath {
+			t.Errorf("with-db.example.com DBPath = %q, want %q", rt.DBPath, dbPath)
+		}
+		if rt.Backing != registry.BackingUnit {
+			t.Errorf("with-db.example.com Backing = %q, want %q", rt.Backing, registry.BackingUnit)
+		}
+	}
+	if !found {
+		t.Fatal("with-db.example.com route missing after a successful add")
+	}
+	// The refused add must not have left a partial row behind.
+	for _, rt := range routes {
+		if rt.Host == "no-db.example.com" {
+			t.Fatal("refused add left a route behind")
+		}
 	}
 }

@@ -43,6 +43,8 @@ func main() {
 		runKeygen(args)
 	case "ops":
 		ops.Run(args)
+	case "status":
+		RunStatus(args)
 	case "agent":
 		host.RunAgent(args)
 	case "bootstrap":
@@ -72,5 +74,7 @@ commands:
   canary                     ship this worktree to an ephemeral canary channel
   bootstrap                  prepare a host (units, dirs, user)
   ops                        litestream | restore-verify
+  status                     -dry-run <dir>: fleet status page leak self-check
+                              (live publish has no CLI mode; the agent owns it)
   vet                        check an app release against the platform contract`)
 }

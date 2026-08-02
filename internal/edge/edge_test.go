@@ -1,11 +1,13 @@
 package edge
 
 import (
+	"context"
 	"errors"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"syscall"
@@ -13,6 +15,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/registry"
+	"github.com/carlosframework/platform/internal/release"
 )
 
 func openReg(t *testing.T) *registry.Registry {
@@ -252,6 +255,188 @@ func (f *fakeActivator) ServeHTTP(w http.ResponseWriter, r *http.Request, rt reg
 
 func (f *fakeActivator) RetireExcept(keep map[string]bool) {
 	f.retired = append(f.retired, keep)
+}
+
+// testEdgeWithStore builds an Edge with one route already loaded and static
+// serving (the plumbing kind=status shares — see EnableStatic's doc comment)
+// wired to a fresh, empty DirStore. It returns the store (so a test can Put
+// bucket objects straight into it) and the Edge itself as an http.Handler:
+// Edge.ServeHTTP dispatches on the request's Host header, so tests drive it
+// with httptest.NewRecorder + httptest.NewRequest — no real listener, hence
+// no unix-socket/EPERM sandbox concerns (contrast TestUnixSocketUpstream).
+func testEdgeWithStore(t *testing.T, rt registry.Route) (release.Store, http.Handler) {
+	t.Helper()
+	reg := openReg(t)
+	if err := reg.Upsert(rt); err != nil {
+		t.Fatalf("upsert: %v", err)
+	}
+	e, err := New(reg, nil)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	store := release.NewDirStore(filepath.Join(t.TempDir(), "store"))
+	// The status class doesn't verify signatures (unlike static), but
+	// EnableStatic's signature still asks for a pubkey — any well-formed one
+	// works since it's never used on this path.
+	_, pubB64, err := release.GenerateKey()
+	if err != nil {
+		t.Fatalf("generate key: %v", err)
+	}
+	pub, err := release.ParsePublicKey(pubB64, "test")
+	if err != nil {
+		t.Fatalf("parse public key: %v", err)
+	}
+	e.EnableStatic(store, pub, filepath.Join(t.TempDir(), "cache"))
+	if err := e.Reload(); err != nil {
+		t.Fatalf("Reload: %v", err)
+	}
+	return store, e
+}
+
+func TestStatusRouteServesBucketBacked(t *testing.T) {
+	s, h := testEdgeWithStore(t, registry.Route{Host: "status.test", Kind: "status", Status: "ready"})
+	s.Put(context.Background(), "status/fleet.json", []byte(`{"generated_at":"x"}`), "")
+	s.Put(context.Background(), "status/index.html", []byte("<title>Fleet status</title>"), "")
+	for path, want := range map[string]string{"/": "Fleet status", "/fleet.json": "generated_at"} {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest("GET", "http://status.test"+path, nil))
+		if rec.Code != 200 || !strings.Contains(rec.Body.String(), want) {
+			t.Errorf("%s: %d %q", path, rec.Code, rec.Body.String())
+		}
+	}
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("GET", "http://status.test/boxes/anything", nil))
+	if rec.Code != 404 {
+		t.Errorf("non-allowlisted path must 404, got %d", rec.Code)
+	}
+}
+
+// TestStatusRouteContentTypes pins the three content types the brief names:
+// a client (or the console iframe embedding the page) depends on these to
+// render the HTML instead of downloading it, parse the JSON, and apply the
+// stylesheet.
+func TestStatusRouteContentTypes(t *testing.T) {
+	s, h := testEdgeWithStore(t, registry.Route{Host: "status.test", Kind: "status", Status: "ready"})
+	s.Put(context.Background(), "status/index.html", []byte("<html></html>"), "")
+	s.Put(context.Background(), "status/fleet.json", []byte(`{}`), "")
+	s.Put(context.Background(), "status/status.css", []byte("body{}"), "")
+
+	for path, wantPrefix := range map[string]string{
+		"/":           "text/html",
+		"/fleet.json": "application/json",
+		"/status.css": "text/css",
+	} {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest("GET", "http://status.test"+path, nil))
+		if ct := rec.Header().Get("Content-Type"); !strings.HasPrefix(ct, wantPrefix) {
+			t.Errorf("%s: Content-Type = %q, want prefix %q", path, ct, wantPrefix)
+		}
+	}
+}
+
+// TestStatusRouteCacheServesStaleOnStoreError proves the two halves of the
+// per-key cache's contract: inside the TTL, a mutated store object is NOT
+// picked up (the cache, not the bucket, is the source of truth); after the
+// TTL, a store error serves the last-fetched copy rather than failing the
+// request — the status page outliving a bucket blip is the point (see the
+// statusHandler doc comment in edge.go).
+func TestStatusRouteCacheServesStaleOnStoreError(t *testing.T) {
+	rt := registry.Route{Host: "status.test", Kind: "status", Status: "ready"}
+	reg := openReg(t)
+	if err := reg.Upsert(rt); err != nil {
+		t.Fatalf("upsert: %v", err)
+	}
+	e, err := New(reg, nil)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	storeDir := filepath.Join(t.TempDir(), "store")
+	store := release.NewDirStore(storeDir)
+	_, pubB64, err := release.GenerateKey()
+	if err != nil {
+		t.Fatalf("generate key: %v", err)
+	}
+	pub, err := release.ParsePublicKey(pubB64, "test")
+	if err != nil {
+		t.Fatalf("parse public key: %v", err)
+	}
+	e.EnableStatic(store, pub, filepath.Join(t.TempDir(), "cache"))
+	if err := e.Reload(); err != nil {
+		t.Fatalf("Reload: %v", err)
+	}
+	if _, err := store.Put(context.Background(), "status/fleet.json", []byte("first"), ""); err != nil {
+		t.Fatalf("seed put: %v", err)
+	}
+
+	sh := e.statusHandlerFor(rt).(*statusHandler)
+	sh.ttl = 20 * time.Millisecond
+	fakeNow := time.Now()
+	sh.now = func() time.Time { return fakeNow }
+
+	rec := httptest.NewRecorder()
+	sh.ServeHTTP(rec, httptest.NewRequest("GET", "http://status.test/fleet.json", nil))
+	if rec.Code != 200 || rec.Body.String() != "first" {
+		t.Fatalf("first fetch = %d %q, want 200 %q", rec.Code, rec.Body.String(), "first")
+	}
+
+	// Mutate the store underneath the cache, but stay inside the TTL: the
+	// cached copy must still be served, proving the cache isn't a pass-through.
+	if _, err := store.Put(context.Background(), "status/fleet.json", []byte("second"), etagOfFile(t, storeDir, "status/fleet.json")); err != nil {
+		t.Fatalf("mutate put: %v", err)
+	}
+	rec = httptest.NewRecorder()
+	sh.ServeHTTP(rec, httptest.NewRequest("GET", "http://status.test/fleet.json", nil))
+	if rec.Code != 200 || rec.Body.String() != "first" {
+		t.Fatalf("inside-TTL fetch = %d %q, want cached %q", rec.Code, rec.Body.String(), "first")
+	}
+
+	// Advance the clock seam past the TTL: the handler must re-read the store
+	// and pick up the mutation.
+	fakeNow = fakeNow.Add(21 * time.Millisecond)
+	rec = httptest.NewRecorder()
+	sh.ServeHTTP(rec, httptest.NewRequest("GET", "http://status.test/fleet.json", nil))
+	if rec.Code != 200 || rec.Body.String() != "second" {
+		t.Fatalf("post-TTL fetch = %d %q, want refreshed %q", rec.Code, rec.Body.String(), "second")
+	}
+
+	// Now break the store (remove the underlying file, simulating a bucket
+	// error) and advance past the TTL again: with a stale copy in hand, the
+	// handler must keep serving it rather than 503ing.
+	fakeNow = fakeNow.Add(21 * time.Millisecond)
+	if err := os.Remove(filepath.Join(storeDir, "status", "fleet.json")); err != nil {
+		t.Fatalf("remove backing file: %v", err)
+	}
+	rec = httptest.NewRecorder()
+	sh.ServeHTTP(rec, httptest.NewRequest("GET", "http://status.test/fleet.json", nil))
+	if rec.Code != 200 || rec.Body.String() != "second" {
+		t.Fatalf("stale-on-error fetch = %d %q, want stale %q", rec.Code, rec.Body.String(), "second")
+	}
+}
+
+// TestStatusRouteEmptyStoreServes503 covers the honest-failure half: a key
+// that has NEVER been successfully fetched, hit with a store error (here:
+// the object was never published), must 503 rather than fabricate a body.
+func TestStatusRouteEmptyStoreServes503(t *testing.T) {
+	_, h := testEdgeWithStore(t, registry.Route{Host: "status.test", Kind: "status", Status: "ready"})
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("GET", "http://status.test/fleet.json", nil))
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("empty-store fetch = %d, want 503", rec.Code)
+	}
+}
+
+// etagOfFile reads a DirStore-backed key straight off disk to recover its
+// current etag for a replace-only Put — the same read-etag-then-Put dance
+// internal/status/fleet.go's putOverwrite does against the real interface;
+// done directly here since the test wants to mutate underneath an existing
+// cache, not through it.
+func etagOfFile(t *testing.T, root, key string) string {
+	t.Helper()
+	_, etag, err := release.NewDirStore(root).Get(context.Background(), key)
+	if err != nil {
+		t.Fatalf("read etag for %s: %v", key, err)
+	}
+	return etag
 }
 
 func TestHibernatingRouteGoesThroughActivator(t *testing.T) {

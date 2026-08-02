@@ -1,8 +1,51 @@
 // The `carlos agent` verb — the single-box role: edge (TLS + host routing) +
-// hibernation activator + hourly release adoption composed in one process.
-// The composition is new here, but each part is a port: the edge from
-// Eleven's router.go, the activator from lchat activator.go, and the adopt
-// loop is release.Pass on the cadence of Eleven's updater timer.
+// hibernation activator + hourly release adoption + the fleet status page's
+// 5-minute self-report composed in one process. The composition is new
+// here, but each part is a port: the edge from Eleven's router.go, the
+// activator from lchat activator.go, the adopt loop is release.Pass on the
+// cadence of Eleven's updater timer, and the status loop is
+// internal/status's CollectBox/WriteBox/BuildFleet/PublishFleet run on a
+// timer with one publisher elected via internal/lease.
+//
+// Fleet status page config surface (every env var any part of this file
+// reads for it, gathered in one place since no single function owns the
+// whole contract):
+//
+//   - CARLOS_STATUS_BUCKET / CARLOS_STATUS_PREFIX / CARLOS_STATUS_REGION —
+//     read by statusLoop. CARLOS_STATUS_BUCKET names the S3 bucket each
+//     box writes its own status/boxes/<label>.json snapshot to and (when
+//     it wins the lease) publishes status/fleet.json + the viewer assets
+//     to. When CARLOS_STATUS_BUCKET is unset, it DEFAULTS to whatever
+//     CARLOS_DEPLOYMENT_BUCKET is set to (resolveStatusBucket) — the edge
+//     and console both serve the fleet status page out of the same
+//     deployment bucket adoptLoop already publishes releases to, so the
+//     common single-bucket deployment needs to set only one env var; an
+//     explicit CARLOS_STATUS_BUCKET still always wins, for the deployments
+//     that deliberately want a second, independent bucket. Both unset ->
+//     the loop never starts, logging one line and returning — the same
+//     "inert until configured" convention adoptLoop uses for
+//     CARLOS_DEPLOYMENT_BUCKET/_DIR, and litestream's own env-gated
+//     replication before that. CARLOS_STATUS_PREFIX and CARLOS_STATUS_REGION
+//     feed lease.Acquire (the single-writer election for the publish half
+//     of each tick); both may be empty (region falls back to the AWS
+//     default chain).
+//     HONEST LIMIT: the CARLOS_DEPLOYMENT_BUCKET fallback only ever
+//     resolves to an S3 bucket. A deployment adopting from
+//     CARLOS_DEPLOYMENT_DIR (a plain directory — tests, or a single-box
+//     no-AWS deployment) has nothing for the fallback to resolve to, so
+//     DIR-based deployments do not publish fleet status yet; give them
+//     their own CARLOS_STATUS_BUCKET explicitly if they want the page.
+//   - STATUS_BOX_REGION — an operator-set, coarse region word (e.g.
+//     "EU · Ireland") carried into status.Probes.Region and published
+//     verbatim on this box's snapshot; "" omits the field. Deliberately
+//     free text chosen by the operator, never derived from cloud metadata —
+//     the public commitment is a human-readable region, not a specific
+//     datacenter.
+//   - STATUS_HOST / STATUS_PUBLIC — NOT read anywhere in this file. They
+//     gate whether ops/tofu fronts the bucket's published status/ prefix
+//     with a public hostname; recorded here only so the fleet status
+//     page's entire config surface is documented in one place rather than
+//     split across this file and the tofu module.
 package host
 
 import (
@@ -14,14 +57,17 @@ import (
 	"math/rand/v2"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"strings"
 	"time"
 
 	"github.com/carlosframework/platform/internal/activator"
 	"github.com/carlosframework/platform/internal/edge"
+	"github.com/carlosframework/platform/internal/lease"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
+	"github.com/carlosframework/platform/internal/status"
 )
 
 // dataDir resolves the fleet data directory (CARLOS_DATA_DIR, default /data).
@@ -54,10 +100,17 @@ func RunAgent(args []string) {
 	var act edge.Activator
 	var svc *activator.Service
 	if cfg != nil {
-		svc = activator.New(*cfg, &activator.ExecBackend{
-			Cfg:     *cfg,
-			OptDir:  release.OptDir(),
-			DataDir: dd,
+		// Exec children and carlos-app@ unit tenants share one state machine;
+		// the split backend dispatches per route on Backing. Note the arming
+		// gate is still the hibernate bucket env even though unit tenants
+		// never touch the bucket — one opt-in switch for the whole activator.
+		svc = activator.New(*cfg, &activator.SplitBackend{
+			Exec: &activator.ExecBackend{
+				Cfg:     *cfg,
+				OptDir:  release.OptDir(),
+				DataDir: dd,
+			},
+			Unit: &activator.UnitBackend{OptDir: release.OptDir()},
 		}, reg) // the registry satisfies activator.DueStore directly
 		svc.Start()
 		act = svc
@@ -65,6 +118,7 @@ func RunAgent(args []string) {
 	}
 
 	go adoptLoop(reg)
+	go statusLoop(reg)
 
 	// The same serving loop as `carlos edge`, with the activator injected.
 	edge.RunWithActivator(args, act)
@@ -127,6 +181,169 @@ func adoptLoop(reg *registry.Registry) {
 	}
 }
 
+// resolveStatusBucket applies the status/deployment bucket defaulting
+// documented in this file's package comment: an explicit CARLOS_STATUS_BUCKET
+// always wins, and when it's unset the status loop falls back to whatever
+// CARLOS_DEPLOYMENT_BUCKET is set to, so the common single-bucket deployment
+// is one env var instead of two that must be kept in sync by hand. Returns
+// "" when neither is set — the loop stays disabled, same as before this fix.
+// Deliberately does NOT fall back to CARLOS_DEPLOYMENT_DIR: the status page
+// has no directory-store serving path (the edge/console read status/ out of
+// an S3 bucket, not a local directory), so a DIR-based deployment simply
+// doesn't get this fallback — see the "HONEST LIMIT" note in the package
+// comment above.
+//
+// Takes a getenv func rather than reading os.Getenv itself so the defaulting
+// logic is testable without mutating process-wide environment variables —
+// t.Setenv serializes tests within a package and the host package already
+// has other env-reading tests; a plain map/func seam avoids that coupling
+// entirely.
+func resolveStatusBucket(getenv func(string) string) string {
+	if b := getenv("CARLOS_STATUS_BUCKET"); b != "" {
+		return b
+	}
+	return getenv("CARLOS_DEPLOYMENT_BUCKET")
+}
+
+// statusLoop runs the fleet status page's 5-minute tick, forever, once armed
+// — see the package doc comment above for the full env contract. Missing
+// CARLOS_STATUS_BUCKET disables the loop with one log line, the same
+// "a box with no status store is still a valid deployment" shape adoptLoop
+// uses for its own missing config.
+//
+// Each tick: gather fresh probes (small OS-reading funcs in probes.go, none
+// of which this loop's own tests call — statusTick below takes a
+// status.Probes value, so tests inject fixtures instead of touching /proc or
+// a syscall), then contend for the cross-box status-lease. Acquire succeeding
+// means this box is the one publisher for this tick: statusTick both writes
+// this box's own snapshot AND merges+publishes the fleet-wide feed, and the
+// lease is released again right after (held only for the publish, not across
+// the 5-minute gap — the next tick, possibly on a different box, re-acquires
+// fresh). A *lease.HeldError means another box already won this tick's
+// election: completely normal contention, not a failure, so it's swallowed
+// without a log line — every box hits this on every tick it doesn't win, and
+// logging that every 5 minutes forever would bury the log in noise. Any
+// OTHER acquire error (a real S3/credential problem) is logged, same as any
+// other tick failure.
+func statusLoop(reg *registry.Registry) {
+	ctx := context.Background()
+	bucket := resolveStatusBucket(os.Getenv)
+	if bucket == "" {
+		log.Printf("agent: status loop disabled: neither CARLOS_STATUS_BUCKET nor CARLOS_DEPLOYMENT_BUCKET is set (CARLOS_DEPLOYMENT_DIR deployments don't publish status yet — set CARLOS_STATUS_BUCKET explicitly)")
+		return
+	}
+	prefix := os.Getenv("CARLOS_STATUS_PREFIX")
+	region := os.Getenv("CARLOS_STATUS_REGION")
+	boxRegion := os.Getenv("STATUS_BOX_REGION")
+
+	s, err := release.NewS3Store(ctx, bucket)
+	if err != nil {
+		log.Printf("agent: status loop disabled: %v", err)
+		return
+	}
+	// The effective bucket is worth a log line on its own: it's easy to set
+	// CARLOS_DEPLOYMENT_BUCKET and CARLOS_STATUS_BUCKET to different values
+	// by accident (or on purpose) and end up with the agent writing status
+	// to a bucket the edge/console never look at — this line is the one
+	// place an operator can confirm which bucket actually won.
+	log.Printf("agent: status loop armed (5min + jitter), publishing to bucket %s", bucket)
+
+	// Jittered on the same shape as adoptLoop's delay: every box on the same
+	// 5-minute cadence would all hit the lease and the bucket in the same
+	// second otherwise.
+	delay := time.Minute
+	for {
+		time.Sleep(delay)
+		delay = 5*time.Minute + rand.N(time.Minute)
+
+		// Routes are listed here (not left to statusTick's own reg.List())
+		// because the Listening probe needs to know which sockets are
+		// systemd-socket-activated BEFORE it's built — see
+		// wrapListeningProbe's doc comment. statusTick lists again for
+		// itself since it stays store/lease-agnostic and self-contained;
+		// one extra List() per 5-minute tick is not worth threading routes
+		// through the pure function's signature for.
+		routes, err := reg.List()
+		if err != nil {
+			log.Printf("agent: status tick: list routes: %v", err)
+			continue
+		}
+
+		p := status.Probes{
+			MachineID: readMachineID(),
+			Region:    boxRegion,
+			MemFrac:   readMemFrac(),
+			DiskFrac:  readDiskFrac(),
+			Listening: wrapListeningProbe(unitBackedSockets(routes), listeningProbe),
+			// LagSecs stays nil: litestream's per-DB replication lag isn't
+			// surfaced up to the agent process anywhere yet — the
+			// replication machinery (internal/lease's Replicator) lives
+			// inside the activator, one level down, and doesn't currently
+			// export a "seconds since last successful sync" reading this
+			// loop could poll. Publishing a guess (0? the box's own clock
+			// skew?) would be worse than the honest null CollectBox already
+			// knows how to carry — wiring this up is a seam for later, not
+			// a gap to paper over now.
+		}
+
+		// path.Join (an S3 key, not a filesystem path — matches
+		// activator.go's Config.hibernatePrefix convention) rather than a
+		// bare "+" concat: guards against a trailing-slash
+		// CARLOS_STATUS_PREFIX producing a doubled "//status-lease" key.
+		held, acqErr := lease.Acquire(ctx, bucket, path.Join(prefix, "status-lease"), region)
+		publish := acqErr == nil
+		if acqErr != nil {
+			var heldErr *lease.HeldError
+			if !errors.As(acqErr, &heldErr) {
+				log.Printf("agent: status tick: lease acquire: %v", acqErr)
+			}
+		}
+
+		if err := statusTick(ctx, s, reg, p, publish); err != nil {
+			log.Printf("agent: status tick: %v", err)
+		}
+
+		if publish {
+			if err := held.Release(ctx); err != nil {
+				log.Printf("agent: status tick: lease release: %v", err)
+			}
+		}
+	}
+}
+
+// statusTick is the fleet status page's pure per-tick work, extracted out of
+// statusLoop so it needs no systemd, S3, or timers to test: given an
+// already-built Store (DirStore in tests, the real S3Store in production)
+// and an already-decided publish flag (statusLoop's lease result; a fixed
+// true/false in tests), it does exactly what one tick does and nothing else.
+// The box's own snapshot is written unconditionally — every box self-reports
+// every tick regardless of who's publishing — and BuildFleet+PublishFleet
+// only run when publish is true, which for a DirStore-backed dev/test caller
+// with no lease in play at all just means "always true, no election needed"
+// (a lone box is its own only publisher).
+func statusTick(ctx context.Context, s release.Store, reg *registry.Registry, p status.Probes, publish bool) error {
+	routes, err := reg.List()
+	if err != nil {
+		return err
+	}
+	now := time.Now()
+
+	box := status.CollectBox(routes, p, now)
+	if err := status.WriteBox(ctx, s, box); err != nil {
+		return err
+	}
+	if !publish {
+		return nil
+	}
+
+	const fleetPeriod = 5 * time.Minute // matches statusLoop's own tick cadence
+	fleet, err := status.BuildFleet(ctx, s, routes, now, fleetPeriod)
+	if err != nil {
+		return err
+	}
+	return status.PublishFleet(ctx, s, fleet)
+}
+
 // restartRoute cycles a route's process onto its freshly-repointed live
 // symlink. Only systemd-managed routes need anything done here: hibernating
 // hosts never reach this (release.Pass gives them the symlink-only path), and
@@ -135,7 +352,7 @@ func adoptLoop(reg *registry.Registry) {
 // cycles the unit iff it's running, best-effort: a missing or stopped unit is
 // not this pass's problem, and must not poison the build for other hosts.
 func restartRoute(host string) error {
-	out, err := exec.Command("systemctl", "try-restart", "carlos-app@"+host+".service").CombinedOutput()
+	out, err := exec.Command("systemctl", "try-restart", activator.UnitName(host)).CombinedOutput()
 	if err != nil {
 		log.Printf("adopt: try-restart carlos-app@%s: %v: %s (continuing)", host, err, strings.TrimSpace(string(out)))
 	}

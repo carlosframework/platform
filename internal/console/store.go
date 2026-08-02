@@ -132,8 +132,10 @@ func (s *Store) migrate() error {
 		}
 	}
 	// Additive column changes land here, forgiving "duplicate column" so
-	// re-running is always safe. (None yet in slice 1.)
-	for _, stmt := range []string{} {
+	// re-running is always safe.
+	for _, stmt := range []string{
+		`ALTER TABLE users ADD COLUMN operator INTEGER NOT NULL DEFAULT 0;`,
+	} {
 		if _, err := s.db.Exec(stmt); err != nil && !strings.Contains(err.Error(), "duplicate column") {
 			return err
 		}
@@ -233,6 +235,34 @@ ON CONFLICT(address) DO NOTHING`, address, now.Unix())
 	}
 	n, err := res.RowsAffected()
 	return n > 0, err
+}
+
+// SetOperator flips address's fleet-operator bit — box-side only, exactly
+// like an app grant: it works whether or not address has ever signed in,
+// upserting a users row if none exists yet (leaving created_at at "now" for
+// a brand-new row, untouched for an existing one).
+func (s *Store) SetOperator(address string, on bool) error {
+	v := 0
+	if on {
+		v = 1
+	}
+	_, err := s.db.Exec(`INSERT INTO users (address, created_at, operator) VALUES (?, ?, ?)
+ON CONFLICT(address) DO UPDATE SET operator = excluded.operator`, address, time.Now().Unix(), v)
+	return err
+}
+
+// IsOperator reports whether address holds the fleet-operator bit. An
+// address with no users row (never signed in) is not an operator.
+func (s *Store) IsOperator(address string) (bool, error) {
+	var v int
+	err := s.db.QueryRow(`SELECT operator FROM users WHERE address = ?`, address).Scan(&v)
+	if err == sql.ErrNoRows {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return v != 0, nil
 }
 
 // ---- grants (the console's Keymail access tokens) ---------------------------

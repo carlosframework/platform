@@ -1,0 +1,88 @@
+{{define "fleet"}}{{template "top" .}}
+<h1>Fleet status</h1>
+{{if .Fleet}}
+<p class="small">Generated {{fmtTime .Fleet.GeneratedAt}}</p>
+
+<section class="tiles" aria-label="Fleet summary">
+  <div class="tile">
+    <h2>Instances</h2>
+    <p class="tile-value">{{intOrDash (mapGet .Fleet.Instances "total")}}</p>
+    <p class="tile-detail">
+      static {{intOrDash (mapGet .Fleet.Instances "static")}} ·
+      resident {{intOrDash (mapGet .Fleet.Instances "resident")}} ·
+      hibernating {{intOrDash (mapGet .Fleet.Instances "hibernating")}} ·
+      awake {{intOrDash (mapGet .Fleet.Instances "awake")}} ·
+      asleep {{intOrDash (mapGet .Fleet.Instances "asleep")}}
+    </p>
+  </div>
+  <div class="tile">
+    <h2>Capacity</h2>
+    <p class="tile-value">{{strOrDash .Fleet.Capacity.Level}}</p>
+  </div>
+  <div class="tile">
+    <h2>Replication</h2>
+    <p class="tile-value">{{boolWord .Fleet.Replication.Healthy "healthy" "unhealthy"}}</p>
+  </div>
+</section>
+
+<h2>Boxes</h2>
+{{if .Fleet.Boxes}}
+<div class="tablewrap">
+<table>
+  <tr>
+    <th>Label</th><th>Region</th><th>Load</th>
+    <th>Static</th><th>Resident</th><th>Hibernating</th><th>Awake</th><th>Asleep</th>
+    <th></th>
+  </tr>
+  {{range .Fleet.Boxes}}
+  <tr>
+    <td>{{.Label}}</td>
+    <td>{{emptyOrDash .Region}}</td>
+    <td>{{strOrDash .Load}}</td>
+    <td>{{.Routes.Static}}</td>
+    <td>{{.Routes.Resident}}</td>
+    <td>{{.Routes.Hibernating}}</td>
+    <td>{{intOrDash .Routes.Awake}}</td>
+    <td>{{intOrDash .Routes.Asleep}}</td>
+    <td>{{if .Stale}}<span class="chip chip-stale">stale</span>{{end}}</td>
+  </tr>
+  {{end}}
+</table>
+</div>
+{{else}}<p class="small">No box snapshots yet.</p>{{end}}
+
+<h2>Apps</h2>
+{{if .Fleet.Apps}}
+<div class="tablewrap">
+<table>
+  <tr><th>Name</th><th>Instances</th><th>Healthy</th><th>Channel</th><th>Version</th></tr>
+  {{range .Fleet.Apps}}
+  <tr>
+    <td>{{.Name}}</td>
+    <td>{{.Instances}}</td>
+    <td>{{if .Healthy}}healthy{{else}}unhealthy{{end}}</td>
+    <td>{{.Channel}}</td>
+    <td>{{.Version}}</td>
+  </tr>
+  {{end}}
+</table>
+</div>
+{{else}}<p class="small">No opted-in apps yet.</p>{{end}}
+{{if .Fleet.AppsUnlisted}}
+<p class="small">{{.Fleet.AppsUnlisted}} more app{{if ne .Fleet.AppsUnlisted 1}}s{{end}} running, not publicly named.</p>
+{{end}}
+
+<h2>Services</h2>
+{{if .Fleet.Services}}
+<div class="chips">
+  {{range .Fleet.Services}}
+  <span class="chip {{if .Up}}chip-up{{else}}chip-down{{end}}">{{.Name}} {{if .Up}}up{{else}}down{{end}}</span>
+  {{end}}
+</div>
+{{else}}<p class="small">No services reporting.</p>{{end}}
+
+<p class="small">Aggregate counts and status words only — never hostnames, machine identifiers, or raw utilization figures; anything this page doesn't know shows as an em-dash, never guessed.</p>
+{{else}}
+<p>No snapshots yet — the fleet status writer hasn't published <code>status/fleet.json</code> on this deployment.</p>
+{{end}}
+{{template "bottom" .}}{{end}}

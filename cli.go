@@ -21,6 +21,7 @@ import (
 	"github.com/carlosframework/platform/internal/edge"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
+	"github.com/carlosframework/platform/internal/status"
 	"github.com/carlosframework/platform/internal/version"
 )
 
@@ -55,6 +56,8 @@ func runAdd(args []string) {
 	addr := fs.String("addr", "", "TCP upstream host:port (whole-app tenants)")
 	channel := fs.String("channel", "stable", "release channel to follow")
 	hibernate := fs.Bool("hibernate", false, "hibernate when idle")
+	statusNamed := fs.Bool("status-named", false, "opt this app into being named on the public status page")
+	backing := fs.String("backing", "", `process backing: "" (agent exec child) | "unit" (carlos-app@<host> systemd unit)`)
 	dbPath := fs.String("db", "", "instance database path")
 	fs.Parse(args)
 	if fs.NArg() != 1 {
@@ -64,11 +67,39 @@ func runAdd(args []string) {
 	if reservedSlugs()[*slug] {
 		log.Fatalf("slug %q is reserved", *slug)
 	}
-	if *socket == "" && *addr == "" && *kind == "instance" {
-		*socket = filepath.Join("/run/carlos", host+".sock")
+	if *backing != "" && *backing != registry.BackingUnit {
+		log.Fatalf("backing %q: want \"\" or %q", *backing, registry.BackingUnit)
 	}
-	if *dbPath == "" && *kind == "instance" {
+	if *socket == "" && *addr == "" && *kind == "instance" {
+		if *backing == registry.BackingUnit {
+			// The carlos-app@<host>.socket unit's path — enable that unit
+			// alongside this route (or use -addr for a TCP-only app).
+			*socket = filepath.Join("/run/carlos/apps", host+".sock")
+		} else {
+			*socket = filepath.Join("/run/carlos", host+".sock")
+		}
+	}
+	// No DB default for unit tenants: their data lives in the unit's
+	// StateDirectory (/var/lib/carlos-app/<host>), under a filename the APP
+	// chooses (no platform-wide convention the way dataDir/<host>.db is for
+	// exec children) — so there is no honest path to default to. -db stays
+	// an explicit operator choice there, and ops.FleetDBs (the box-wide
+	// litestream unit's config generator) only learns a unit tenant's
+	// database path from this flag; leave it unset and that tenant's data
+	// is replicated by nobody.
+	if *dbPath == "" && *kind == "instance" && *backing != registry.BackingUnit {
 		*dbPath = filepath.Join(dataDir(), host+".db")
+	}
+	// A hibernating unit tenant stops and starts with systemd, not the
+	// agent — box-wide litestream (root) is the ONLY thing that can
+	// replicate it, so skipping -db here is a genuine data-loss risk
+	// (not just a missed nicety) the moment the unit is ever stopped for
+	// idleness. Require it. A non-hibernating unit tenant is always running
+	// and so has no equivalent forced moment of data being unreachable if
+	// unreplicated — -db is still strongly recommended there but stays the
+	// operator's call, unenforced.
+	if *backing == registry.BackingUnit && *hibernate && *dbPath == "" {
+		log.Fatalf("add %s: -backing unit -hibernate requires -db <path> — the box-wide litestream unit can't find a unit tenant's database on its own (see ops.FleetDBs)", host)
 	}
 	r, err := registry.Open(*reg)
 	if err != nil {
@@ -76,8 +107,8 @@ func runAdd(args []string) {
 	}
 	if err := r.Upsert(registry.Route{
 		Host: host, Slug: *slug, Kind: *kind, Socket: *socket, Addr: *addr,
-		App: *app, Channel: *channel, Hibernate: *hibernate, DBPath: *dbPath,
-		Status: "ready",
+		App: *app, Channel: *channel, Hibernate: *hibernate, StatusNamed: *statusNamed, Backing: *backing,
+		DBPath: *dbPath, Status: "ready",
 	}); err != nil {
 		log.Fatal(err)
 	}
@@ -115,14 +146,14 @@ func runInstances(args []string) {
 		log.Fatal(err)
 	}
 	w := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
-	fmt.Fprintln(w, "HOST\tAPP\tKIND\tCHANNEL\tSTATUS\tVERSION\tHIB")
+	fmt.Fprintln(w, "HOST\tAPP\tKIND\tCHANNEL\tSTATUS\tVERSION\tHIB\tBACKING")
 	for _, t := range routes {
 		hib := ""
 		if t.Hibernate {
 			hib = "yes"
 		}
-		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
-			t.Host, t.App, t.Kind, t.Channel, t.Status, t.Version, hib)
+		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
+			t.Host, t.App, t.Kind, t.Channel, t.Status, t.Version, hib, t.Backing)
 	}
 	w.Flush()
 }
@@ -276,4 +307,43 @@ func runKeygen(args []string) {
 	}
 	fmt.Printf("CARLOS_RELEASE_KEY=%s\nCARLOS_RELEASE_PUBKEY=%s\n", seed, pub)
 	fmt.Fprintln(os.Stderr, "store the KEY in your secret manager; the PUBKEY goes in host config")
+}
+
+// statusUsage is shared between "no flag given" and "-h/--help" so an
+// operator gets the same explanation either way: this verb only has a
+// dry-run mode. The fleet status page's LIVE publish loop (CollectBox ->
+// WriteBox on every box, BuildFleet -> PublishFleet on the lease holder)
+// runs inside the box agent's own 5-minute tick, not from a one-shot CLI
+// invocation — there is deliberately no "carlos status publish" here.
+const statusUsage = `usage: carlos status -dry-run <dir>
+
+  -dry-run <dir>  build a throwaway fleet stuffed with fixture secrets
+                   (hostnames, a machine id, mid-band fractions), run it
+                   through the real CollectBox/WriteBox/BuildFleet/
+                   PublishFleet path into <dir>, then read every published
+                   object back and fail if any fixture leaked. The self-
+                   hoster's "what would I publish?" check, run against a
+                   scratch directory before ever pointing this binary at a
+                   real bucket.
+
+carlos status has no live mode: the fleet status page is published every 5
+minutes by the box agent's own status lease holder (see "carlos agent"),
+never by a one-shot CLI invocation.
+`
+
+// RunStatus is the "carlos status" verb: dry-run only. Modeled on ops.Run's
+// FlagSet shape (main.go's "ops" case), but flatter — status has exactly one
+// mode today, so there is no sub-verb dispatch to build out yet.
+func RunStatus(args []string) {
+	fs := flag.NewFlagSet("status", flag.ExitOnError)
+	dryRunDir := fs.String("dry-run", "", "build a fixture fleet, publish it into this directory, and verify no leaks")
+	fs.Parse(args)
+
+	if *dryRunDir == "" {
+		fmt.Fprint(os.Stderr, statusUsage)
+		os.Exit(1)
+	}
+	if err := status.DryRun(*dryRunDir, os.Stdout); err != nil {
+		log.Fatal(err)
+	}
 }

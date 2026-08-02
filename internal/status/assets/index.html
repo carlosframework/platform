@@ -1,0 +1,239 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Fleet status</title>
+<link rel="stylesheet" href="status.css">
+</head>
+<body>
+<header class="masthead">
+  <h1>Fleet status</h1>
+  <p class="generated" id="generated">Loading…</p>
+</header>
+<main>
+  <section class="tiles" aria-label="Fleet summary">
+    <div class="tile">
+      <h2>Instances</h2>
+      <p class="tile-value" id="tile-instances"></p>
+      <p class="tile-detail" id="tile-instances-detail"></p>
+    </div>
+    <div class="tile">
+      <h2>Capacity</h2>
+      <p class="tile-value" id="tile-capacity"></p>
+    </div>
+    <div class="tile">
+      <h2>Replication</h2>
+      <p class="tile-value" id="tile-replication"></p>
+    </div>
+  </section>
+
+  <section>
+    <h2>Boxes</h2>
+    <div class="tablewrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Label</th><th>Region</th><th>Load</th>
+            <th>Static</th><th>Resident</th><th>Hibernating</th><th>Awake</th><th>Asleep</th>
+            <th></th>
+          </tr>
+        </thead>
+        <tbody id="boxes-body"></tbody>
+      </table>
+    </div>
+  </section>
+
+  <section>
+    <h2>Apps</h2>
+    <div class="tablewrap">
+      <table>
+        <thead>
+          <tr><th>Name</th><th>Instances</th><th>Healthy</th><th>Channel</th><th>Version</th></tr>
+        </thead>
+        <tbody id="apps-body"></tbody>
+      </table>
+    </div>
+    <p class="small" id="apps-unlisted"></p>
+  </section>
+
+  <section>
+    <h2>Services</h2>
+    <div class="chips" id="services-chips"></div>
+  </section>
+</main>
+<footer>
+  <p>
+    This page publishes aggregate counts and status words only — never
+    hostnames, machine identifiers, or raw utilization figures; anything
+    this page doesn't know is shown as an em-dash, never guessed.
+    <span id="fallback"></span>
+  </p>
+</footer>
+<script>
+(function () {
+  "use strict";
+
+  // emDash renders an unknown value loudly rather than silently: a titled
+  // "—" a reader can hover, instead of a blank cell that could be
+  // misread as zero or a JS "null"/"undefined" string leaking onto the page.
+  function emDash() {
+    var el = document.createElement("span");
+    el.textContent = "—";
+    el.title = "unknown";
+    return el;
+  }
+
+  // asText turns a JSON value into a DOM node: known values become plain
+  // text (never innerHTML — box labels, app names, and regions are
+  // operator-supplied strings, and this keeps them inert no matter what
+  // they contain); null/undefined become emDash(). This is the one place
+  // that decides "did we receive this number" so no other renderer below
+  // ever has to guess or format a value it didn't get.
+  function asText(value) {
+    if (value === null || value === undefined) return emDash();
+    return document.createTextNode(String(value));
+  }
+
+  // asBool renders a tri-state boolean (true/false/unknown) as a word, never
+  // as JavaScript's own "true"/"false" — those read as code, not status.
+  function asBool(value, whenTrue, whenFalse) {
+    if (value === null || value === undefined) return emDash();
+    return document.createTextNode(value ? whenTrue : whenFalse);
+  }
+
+  function td(content) {
+    var el = document.createElement("td");
+    el.appendChild(content instanceof Node ? content : asText(content));
+    return el;
+  }
+
+  // routeCols is the fixed key order both the boxes table and the
+  // instances tile detail line walk — snake_case, matching fleet.json's
+  // routes/instances shape exactly (see the design spec §2).
+  var routeCols = ["static", "resident", "hibernating", "awake", "asleep"];
+
+  function renderTiles(f) {
+    var instances = f.instances || {};
+    document.getElementById("tile-instances").replaceChildren(asText(instances.total));
+
+    // Built as DOM nodes (not a joined string) so a null component renders
+    // through asText/emDash — a titled "unknown" span, same as every other
+    // null path on this page — rather than a bare "—" character that
+    // carries no title for a reader to hover.
+    var detailEl = document.getElementById("tile-instances-detail");
+    var detailNodes = [];
+    routeCols.forEach(function (k, i) {
+      if (i > 0) detailNodes.push(document.createTextNode(" · "));
+      detailNodes.push(document.createTextNode(k + " "));
+      detailNodes.push(asText(instances[k]));
+    });
+    detailEl.replaceChildren.apply(detailEl, detailNodes);
+
+    var capacity = f.capacity || {};
+    document.getElementById("tile-capacity").replaceChildren(asText(capacity.level));
+
+    var repl = f.replication || {};
+    document.getElementById("tile-replication").replaceChildren(asBool(repl.healthy, "healthy", "unhealthy"));
+  }
+
+  function renderBoxes(f) {
+    var body = document.getElementById("boxes-body");
+    (f.boxes || []).forEach(function (b) {
+      var tr = document.createElement("tr");
+      tr.appendChild(td(asText(b.label)));
+      tr.appendChild(td(asText(b.region)));
+      tr.appendChild(td(asText(b.load)));
+      var routes = b.routes || {};
+      routeCols.forEach(function (k) {
+        tr.appendChild(td(asText(routes[k])));
+      });
+      var staleTd = document.createElement("td");
+      if (b.stale) {
+        // Bordered, not filled — a "trust this less" flag, not an outage
+        // marker; see status.css's .chip-stale comment.
+        var chip = document.createElement("span");
+        chip.className = "chip chip-stale";
+        chip.textContent = "stale";
+        staleTd.appendChild(chip);
+      }
+      tr.appendChild(staleTd);
+      body.appendChild(tr);
+    });
+  }
+
+  function renderApps(f) {
+    var body = document.getElementById("apps-body");
+    // Only what fleet.json actually carries: an app that opted in ships
+    // exactly these five fields (see the design spec's apps opt-in rule) —
+    // this loop never reaches for a field the JSON doesn't have.
+    (f.apps || []).forEach(function (a) {
+      var tr = document.createElement("tr");
+      tr.appendChild(td(asText(a.name)));
+      tr.appendChild(td(asText(a.instances)));
+      tr.appendChild(td(asBool(a.healthy, "healthy", "unhealthy")));
+      tr.appendChild(td(asText(a.channel)));
+      tr.appendChild(td(asText(a.version)));
+      body.appendChild(tr);
+    });
+
+    var unlisted = document.getElementById("apps-unlisted");
+    if (typeof f.apps_unlisted === "number") {
+      unlisted.textContent =
+        f.apps_unlisted + " more app" + (f.apps_unlisted === 1 ? "" : "s") + " running, not publicly named.";
+    }
+  }
+
+  function renderServices(f) {
+    var chips = document.getElementById("services-chips");
+    (f.services || []).forEach(function (s) {
+      var chip = document.createElement("span");
+      chip.className = "chip " + (s.up ? "chip-up" : "chip-down");
+      chip.textContent = s.name + " " + (s.up ? "up" : "down");
+      chips.appendChild(chip);
+    });
+  }
+
+  // renderFallback builds the incident-fallback sentence — and its clickable
+  // link — from `location` at view time rather than a hardcoded absolute
+  // URL baked into this file: the whole point of the same-origin rule
+  // (design spec §3) is that this page must contain no http(s):// literal
+  // of its own, yet it still needs to tell a reader, with a real <a>, where
+  // the raw bucket copy lives once the serving box is gone. Built from
+  // location.origin + location.pathname (not location.href) specifically so
+  // a query string or hash on the viewed URL can never leak into the join.
+  function renderFallback() {
+    var dir = location.pathname.replace(/index\.html$/, "");
+    if (dir.charAt(dir.length - 1) !== "/") dir += "/"; // guard a root path with no trailing slash
+    var url = location.origin + dir + "fleet.json";
+
+    var fallback = document.getElementById("fallback");
+    var link = document.createElement("a");
+    link.href = url;
+    link.textContent = url;
+
+    fallback.replaceChildren(
+      document.createTextNode("If this page is unreachable, the same data is published at "),
+      link,
+      document.createTextNode(".")
+    );
+  }
+
+  fetch("fleet.json")
+    .then(function (res) { return res.json(); })
+    .then(function (f) {
+      document.getElementById("generated").textContent = f.generated_at ? "Generated " + f.generated_at : "";
+      renderTiles(f);
+      renderBoxes(f);
+      renderApps(f);
+      renderServices(f);
+    })
+    .catch(function () {
+      document.getElementById("generated").textContent = "Unable to load fleet.json.";
+    });
+
+  renderFallback();
+})();
+</script>
+</body>
+</html>

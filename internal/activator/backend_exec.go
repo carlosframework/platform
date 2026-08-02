@@ -79,7 +79,8 @@ func (b *ExecBackend) LiveVersion(host string) (string, error) {
 // re-surfaced as errLeaseHeld (never a litestream type — the lease package's
 // *HeldError is this package's only view of it) so the edge can 503 with a
 // Retry-After that tracks the holder's expiry.
-func (b *ExecBackend) Acquire(ctx context.Context, host string) (Lease, error) {
+func (b *ExecBackend) Acquire(ctx context.Context, rt registry.Route) (Lease, error) {
+	host := rt.Host
 	held, err := lease.Acquire(ctx, b.Cfg.Bucket, b.Cfg.hibernatePrefix(host), b.Cfg.Region)
 	if err != nil {
 		var he *lease.HeldError
@@ -114,7 +115,8 @@ func (l *execLease) Replicate(ctx context.Context, dbPath string, syncInterval t
 
 func (l *execLease) Release(ctx context.Context) error { return l.held.Release(ctx) }
 
-func (b *ExecBackend) Restore(ctx context.Context, host, dbPath string) error {
+func (b *ExecBackend) Restore(ctx context.Context, rt registry.Route) error {
+	host, dbPath := rt.Host, rt.DBPath
 	if dbPath == "" {
 		dbPath = b.defaultDBPath(host)
 	}
@@ -291,8 +293,8 @@ func (b *ExecBackend) sidecarEnvPath(host string) string {
 // HasSidecar: a host has a sidecar iff its sidecar EnvironmentFile exists.
 // Derived from the filesystem on purpose, the way systemd units would do it:
 // no registry column to drift from what's actually staged.
-func (b *ExecBackend) HasSidecar(host string) bool {
-	_, err := os.Stat(b.sidecarEnvPath(host))
+func (b *ExecBackend) HasSidecar(rt registry.Route) bool {
+	_, err := os.Stat(b.sidecarEnvPath(rt.Host))
 	return err == nil
 }
 

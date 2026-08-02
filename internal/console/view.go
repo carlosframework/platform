@@ -7,6 +7,9 @@ package console
 import (
 	"context"
 	"crypto/ed25519"
+	"encoding/json"
+	"errors"
+	"os"
 	"sort"
 	"strings"
 	"sync"
@@ -14,6 +17,7 @@ import (
 
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
+	"github.com/carlosframework/platform/internal/status"
 )
 
 // AppView is everything the console shows about one app.
@@ -21,6 +25,20 @@ type AppView struct {
 	App      string
 	Routes   []RouteView
 	Channels []ChannelView
+	Canaries []CanaryView
+}
+
+// CanaryView is one canary on the app page: a canary/<name> channel plus
+// the hosts (routes) currently following it. A canary with no hosts is a
+// pointer waiting for a route — real, serving nothing yet.
+type CanaryView struct {
+	Name       string // the short name: "rc" for channel canary/rc
+	Channel    string // the full channel name
+	Version    string
+	PromotedAt time.Time
+	Hosts      []string
+	// Err mirrors ChannelView.Err: an unreadable pointer is one bad row.
+	Err string
 }
 
 // RouteView is one row of the routes table.
@@ -111,13 +129,40 @@ func Assemble(regPath string, s release.Store, pub ed25519.PublicKey, apps []str
 			continue
 		}
 		seen[app] = true
+		channels := assembleChannels(ctx, s, pub, app, now)
 		out = append(out, AppView{
 			App:      app,
 			Routes:   byApp[app], // List orders by host already
-			Channels: assembleChannels(ctx, s, pub, app, now),
+			Channels: channels,
+			Canaries: assembleCanaries(channels, byApp[app]),
 		})
 	}
 	return out, nil
+}
+
+// assembleCanaries derives the canary list: every canary/* channel, with the
+// hosts whose routes follow it.
+func assembleCanaries(channels []ChannelView, routes []RouteView) []CanaryView {
+	var out []CanaryView
+	for _, ch := range channels {
+		if !strings.HasPrefix(ch.Name, "canary/") {
+			continue
+		}
+		cv := CanaryView{
+			Name:       strings.TrimPrefix(ch.Name, "canary/"),
+			Channel:    ch.Name,
+			Version:    ch.Version,
+			PromotedAt: ch.PromotedAt,
+			Err:        ch.Err,
+		}
+		for _, rt := range routes {
+			if rt.Channel == ch.Name {
+				cv.Hosts = append(cv.Hosts, rt.Host)
+			}
+		}
+		out = append(out, cv)
+	}
+	return out
 }
 
 // assembleChannels lists apps/<app>/channels/ and resolves each pointer.
@@ -155,6 +200,28 @@ func assembleChannels(ctx context.Context, s release.Store, pub ed25519.PublicKe
 		out = append(out, cv)
 	}
 	return out
+}
+
+// FleetView reads status/fleet.json off the console's release.Store handle
+// and decodes it into status.Fleet — the exact shape internal/status's
+// public page renders, so the operator view and the public page never
+// disagree about what a field means. A snapshot that hasn't been published
+// yet (no status-lease holder has run, or a brand-new deployment) is not an
+// error: it returns a nil Fleet so the page can render its "no snapshots
+// yet" empty state instead of a 500.
+func FleetView(ctx context.Context, s release.Store) (*status.Fleet, error) {
+	body, _, err := s.Get(ctx, "status/fleet.json")
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	var f status.Fleet
+	if err := json.Unmarshal(body, &f); err != nil {
+		return nil, err
+	}
+	return &f, nil
 }
 
 // versionsCap bounds the app page's release list.

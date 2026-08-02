@@ -26,7 +26,7 @@ import (
 // no separate files to copy. Ported from Eleven's deploy/systemd (renamed,
 // same hardening) and titogo's deploy/systemd (litestream + restore-verify).
 //
-//go:embed units/*.service units/*.timer
+//go:embed units/*.service units/*.timer units/*.socket
 var unitsFS embed.FS
 
 // serviceUser is the unprivileged account the edge unit runs as; bootstrap
@@ -35,8 +35,12 @@ var unitsFS embed.FS
 const serviceUser = "carlos"
 
 // tmpfilesConf keeps /run/carlos across reboots (/run is tmpfs). Owned by the
-// service user so the non-root units can bind their sockets there.
-const tmpfilesConf = "d /run/carlos 0750 " + serviceUser + " " + serviceUser + " -\n"
+// service user so the non-root units can bind their sockets there. The apps
+// subdir holds the carlos-app@ tenant sockets: root systemd binds them
+// (SocketUser=carlos, 0600), tenants never need path access (the fd is
+// passed in), and other=0 on both dirs keeps every non-carlos uid out.
+const tmpfilesConf = "d /run/carlos 0750 " + serviceUser + " " + serviceUser + " -\n" +
+	"d /run/carlos/apps 0750 " + serviceUser + " " + serviceUser + " -\n"
 
 // enabledUnits are what a live bootstrap turns on: the always-on front door
 // and the hourly adoption timer. The litestream + restore-verify units install
@@ -74,6 +78,9 @@ func bootstrap(root string) error {
 		{dataDir, 0o750},
 		{filepath.Join(dataDir, "acme"), 0o750},
 		{runDir, 0o750},
+		// The carlos-app@ tenant sockets (see tmpfilesConf for the perms
+		// rationale).
+		{filepath.Join(runDir, "apps"), 0o750},
 		// The version store + per-host live symlinks (release/versions.go).
 		// World-readable/executable so sandboxed instance units can exec their
 		// binary; only root (the adopt pass) writes here.

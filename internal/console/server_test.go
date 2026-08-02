@@ -3,29 +3,36 @@ package console
 import (
 	"context"
 	"crypto/ed25519"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
+	"github.com/carlosframework/platform/internal/status"
 )
 
 // consoleFixture is a whole console: fixture platform (registry + bucket
 // from view_test.go), console store, fake keymail, and the server under an
 // httptest listener whose URL is its own OAuth origin.
 type consoleFixture struct {
-	ts   *httptest.Server
-	st   *Store
-	fk   *fakeKeymail
-	rel  release.Store
-	priv ed25519.PrivateKey
-	pub  ed25519.PublicKey
+	ts      *httptest.Server
+	srv     *Server
+	st      *Store
+	fk      *fakeKeymail
+	rel     release.Store
+	regPath string
+	priv    ed25519.PrivateKey
+	pub     ed25519.PublicKey
 }
 
 func newConsoleFixture(t *testing.T) *consoleFixture {
@@ -35,8 +42,18 @@ func newConsoleFixture(t *testing.T) *consoleFixture {
 // newConsoleFixtureKeyed builds the fixture with or without the channel
 // signing key (withKey=false is the read-only deployment shape).
 func newConsoleFixtureKeyed(t *testing.T, withKey bool) *consoleFixture {
+	return newConsoleFixtureWith(t, withKey, nil)
+}
+
+// newConsoleFixtureWith additionally lets a test wrap the release store the
+// server sees (e.g. hide the Delete primitive).
+func newConsoleFixtureWith(t *testing.T, withKey bool, wrap func(release.Store) release.Store) *consoleFixture {
 	t.Helper()
 	regPath, relStore, priv, pub := buildFixtures(t)
+	serverStore := relStore
+	if wrap != nil {
+		serverStore = wrap(relStore)
+	}
 	st, err := Open(filepath.Join(t.TempDir(), "console.db"))
 	if err != nil {
 		t.Fatal(err)
@@ -54,8 +71,9 @@ func newConsoleFixtureKeyed(t *testing.T, withKey bool) *consoleFixture {
 		Origin:     ts.URL,
 		Keymail:    fk.srv.URL,
 		Registry:   regPath,
-		Releases:   relStore,
+		Releases:   serverStore,
 		ReleasePub: pub,
+		AppScheme:  "http", // instance polls reach httptest apps, not TLS
 	}
 	if withKey {
 		cfg.Key = priv
@@ -64,10 +82,12 @@ func newConsoleFixtureKeyed(t *testing.T, withKey bool) *consoleFixture {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Fixture route hosts don't resolve; keep the not-reporting verdict quick.
+	srv.instances.timeout = 100 * time.Millisecond
 	if err := st.Grant("paul@keymail.dev", "kass"); err != nil {
 		t.Fatal(err)
 	}
-	return &consoleFixture{ts: ts, st: st, fk: fk, rel: relStore, priv: priv, pub: pub}
+	return &consoleFixture{ts: ts, srv: srv, st: st, fk: fk, rel: relStore, regPath: regPath, priv: priv, pub: pub}
 }
 
 // channelVersion reads a channel pointer straight from the bucket.
@@ -538,6 +558,268 @@ func TestRollbackFlow(t *testing.T) {
 	}
 }
 
+// addRoute upserts a registry route into the fixture's registry.
+func (fx *consoleFixture) addRoute(t *testing.T, rt registry.Route) {
+	t.Helper()
+	reg, err := registry.Open(fx.regPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.Upsert(rt); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestCanaryFlow(t *testing.T) {
+	fx := newConsoleFixture(t)
+	c := signInPaul(t, fx)
+	csrf := sessionToken(t, fx, c)
+
+	// The app page: create form, and the fixture canary listed hostless.
+	_, _, body := get(t, c, fx.ts.URL+"/apps/kass")
+	for _, want := range []string{
+		`action="/apps/kass/canary"`, `action="/apps/kass/canary/retire"`,
+		"canary/x", "no host yet", "Create canary",
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("/apps/kass missing %q in:\n%s", want, body)
+		}
+	}
+
+	// Create a canary: a fresh canary/rc channel pointed at v1, no bake.
+	status, loc, _ := postForm(t, c, fx.ts.URL+"/apps/kass/canary",
+		url.Values{"csrf": {csrf}, "name": {"rc"}, "version": {"v1"}})
+	if status != http.StatusSeeOther || loc != "/apps/kass" {
+		t.Fatalf("canary = %d -> %q", status, loc)
+	}
+	if p := fx.channelVersion(t, "kass", "canary/rc"); p.Version != "v1" {
+		t.Fatalf("canary/rc pointer = %+v, want v1", p)
+	}
+	_, _, body = get(t, c, fx.ts.URL+"/apps/kass")
+	for _, want := range []string{"Created canary rc", "no bake", "carlos add -app kass -channel canary/rc", "canary/rc"} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("post-create page missing %q in:\n%s", want, body)
+		}
+	}
+
+	// New means new: the existing canary refuses re-creation.
+	postForm(t, c, fx.ts.URL+"/apps/kass/canary",
+		url.Values{"csrf": {csrf}, "name": {"x"}, "version": {"v1"}})
+	if _, _, body := get(t, c, fx.ts.URL+"/apps/kass"); !strings.Contains(body, "Canary x already exists") {
+		t.Fatal("no already-exists flash")
+	}
+	if p := fx.channelVersion(t, "kass", "canary/x"); p.Version != "v2" {
+		t.Fatalf("canary/x moved to %s on a refused create", p.Version)
+	}
+
+	// Bad names, unshipped versions, CSRF.
+	postForm(t, c, fx.ts.URL+"/apps/kass/canary",
+		url.Values{"csrf": {csrf}, "name": {"Bad Name"}, "version": {"v1"}})
+	if _, _, body := get(t, c, fx.ts.URL+"/apps/kass"); !strings.Contains(body, "Invalid canary name") {
+		t.Fatal("no invalid-name flash")
+	}
+	postForm(t, c, fx.ts.URL+"/apps/kass/canary",
+		url.Values{"csrf": {csrf}, "name": {"ok-name"}, "version": {"v9"}})
+	if _, _, body := get(t, c, fx.ts.URL+"/apps/kass"); !strings.Contains(body, "not a shipped release") {
+		t.Fatal("no unshipped-version flash")
+	}
+	if status, _, _ := postForm(t, c, fx.ts.URL+"/apps/kass/canary",
+		url.Values{"csrf": {"wrong"}, "name": {"rc2"}, "version": {"v1"}}); status != http.StatusForbidden {
+		t.Fatalf("bad csrf canary = %d, want 403", status)
+	}
+
+	// Non-owners get the same 404 as everyone else.
+	fx.setUser("bob@keymail.dev")
+	cb := newBrowser(t)
+	signUp(t, fx, cb, "code-bob-c")
+	if status, _, _ := postForm(t, cb, fx.ts.URL+"/apps/kass/canary",
+		url.Values{"csrf": {sessionToken(t, fx, cb)}, "name": {"evil"}, "version": {"v1"}}); status != http.StatusNotFound {
+		t.Fatalf("non-owner canary = %d, want 404", status)
+	}
+}
+
+func TestCanaryURLFromRoute(t *testing.T) {
+	fx := newConsoleFixture(t)
+	c := signInPaul(t, fx)
+	csrf := sessionToken(t, fx, c)
+
+	// A host already follows canary/rc (routes can pre-exist their channel);
+	// creating the canary makes it live there, and the console says so.
+	fx.addRoute(t, registry.Route{Host: "rc.kass.carlosapp.dev", Kind: "instance",
+		Status: "ready", App: "kass", Channel: "canary/rc", Canary: true})
+	postForm(t, c, fx.ts.URL+"/apps/kass/canary",
+		url.Values{"csrf": {csrf}, "name": {"rc"}, "version": {"v1"}})
+	_, _, body := get(t, c, fx.ts.URL+"/apps/kass")
+	if !strings.Contains(body, "live at https://rc.kass.carlosapp.dev") {
+		t.Fatalf("create flash has no canary URL:\n%s", body)
+	}
+	if !strings.Contains(body, `<a href="https://rc.kass.carlosapp.dev">rc.kass.carlosapp.dev</a>`) {
+		t.Fatalf("canary table has no host link:\n%s", body)
+	}
+}
+
+func TestRetireCanary(t *testing.T) {
+	fx := newConsoleFixture(t)
+	c := signInPaul(t, fx)
+	csrf := sessionToken(t, fx, c)
+
+	// A canary with a follower refuses to go: retiring the pointer would
+	// strand the host.
+	fx.addRoute(t, registry.Route{Host: "x.kass.carlosapp.dev", Kind: "instance",
+		Status: "ready", App: "kass", Channel: "canary/x", Canary: true})
+	postForm(t, c, fx.ts.URL+"/apps/kass/canary/retire", url.Values{"csrf": {csrf}, "name": {"x"}})
+	if _, _, body := get(t, c, fx.ts.URL+"/apps/kass"); !strings.Contains(body, "still has a host") {
+		t.Fatal("no still-followed flash")
+	}
+	if p := fx.channelVersion(t, "kass", "canary/x"); p.Version != "v2" {
+		t.Fatal("followed canary was retired anyway")
+	}
+
+	// Unfollow, retire: the pointer is gone, the releases are not.
+	reg, err := registry.Open(fx.regPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.Delete("x.kass.carlosapp.dev"); err != nil {
+		t.Fatal(err)
+	}
+	status, loc, _ := postForm(t, c, fx.ts.URL+"/apps/kass/canary/retire", url.Values{"csrf": {csrf}, "name": {"x"}})
+	if status != http.StatusSeeOther || loc != "/apps/kass" {
+		t.Fatalf("retire = %d -> %q", status, loc)
+	}
+	if _, _, err := fx.rel.Get(context.Background(), release.ChannelKey("kass", "canary/x")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("canary/x pointer still present: %v", err)
+	}
+	if _, err := release.GetManifest(context.Background(), fx.rel, "kass", "v2"); err != nil {
+		t.Fatalf("retire touched a shipped release: %v", err)
+	}
+	_, _, body := get(t, c, fx.ts.URL+"/apps/kass")
+	if !strings.Contains(body, "Retired canary x") {
+		t.Fatal("no retired flash")
+	}
+	if strings.Contains(body, "canary/x") {
+		t.Fatal("retired canary still listed")
+	}
+
+	// Retiring what isn't there is a polite no.
+	postForm(t, c, fx.ts.URL+"/apps/kass/canary/retire", url.Values{"csrf": {csrf}, "name": {"ghost"}})
+	if _, _, body := get(t, c, fx.ts.URL+"/apps/kass"); !strings.Contains(body, "No canary named ghost") {
+		t.Fatal("no no-such-canary flash")
+	}
+	if status, _, _ := postForm(t, c, fx.ts.URL+"/apps/kass/canary/retire",
+		url.Values{"csrf": {"wrong"}, "name": {"x"}}); status != http.StatusForbidden {
+		t.Fatalf("bad csrf retire = %d, want 403", status)
+	}
+}
+
+// TestRetireCanaryFailsClosedOnRegistryError pins the fail-closed contract: a
+// registry that can't be read must never be read as "no hosts follow this
+// channel" — that would let a transient hiccup delete a channel pointer live
+// hosts still follow. Deliberately does NOT touch /apps/kass before the
+// retire call (any earlier request would populate the console's process-wide
+// registry handle cache and hide the failure) — the retire POST is the very
+// first console-side access to this fixture's registry file, and by then the
+// file on disk has been turned into a directory so the open fails outright.
+func TestRetireCanaryFailsClosedOnRegistryError(t *testing.T) {
+	fx := newConsoleFixture(t)
+	c := signInPaul(t, fx)
+	csrf := sessionToken(t, fx, c)
+
+	if err := os.Remove(fx.regPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(fx.regPath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	status, _, body := postForm(t, c, fx.ts.URL+"/apps/kass/canary/retire", url.Values{"csrf": {csrf}, "name": {"x"}})
+	if status != http.StatusInternalServerError {
+		t.Fatalf("retire with an unreadable registry = %d, want 500 (fail closed)", status)
+	}
+	if !strings.Contains(body, "Could not verify no hosts follow this channel") {
+		t.Fatalf("retire-with-broken-registry body = %q, want the fail-closed refusal", body)
+	}
+}
+
+func TestRetireWithoutDeletePrimitive(t *testing.T) {
+	// A release store without Delete (today's release.Store exactly): the UI
+	// stays, retirement degrades to a polite refusal, nothing changes.
+	fx := newConsoleFixtureWith(t, true, func(s release.Store) release.Store {
+		return struct{ release.Store }{s}
+	})
+	c := signInPaul(t, fx)
+	csrf := sessionToken(t, fx, c)
+	postForm(t, c, fx.ts.URL+"/apps/kass/canary/retire", url.Values{"csrf": {csrf}, "name": {"x"}})
+	if _, _, body := get(t, c, fx.ts.URL+"/apps/kass"); !strings.Contains(body, "retire channels yet") {
+		t.Fatal("no unsupported-store flash")
+	}
+	if p := fx.channelVersion(t, "kass", "canary/x"); p.Version != "v2" {
+		t.Fatal("unsupported store still lost the pointer")
+	}
+}
+
+func TestAppPageInstances(t *testing.T) {
+	fx := newConsoleFixture(t)
+	c := signInPaul(t, fx)
+
+	// Before any reporting route exists: no Instances section — the page is
+	// exactly the route-level view.
+	if _, _, body := get(t, c, fx.ts.URL+"/apps/kass"); strings.Contains(body, "<h2>Instances</h2>") {
+		t.Fatal("Instances section rendered with nothing reporting")
+	}
+
+	// Kass starts reporting its three training instances.
+	app := newInstanceApp(t, kassReport)
+	fx.addRoute(t, registry.Route{Host: app.host(t), Kind: "instance",
+		Status: "ready", App: "kass"})
+	_, _, body := get(t, c, fx.ts.URL+"/apps/kass")
+	for _, want := range []string{
+		"<h2>Instances</h2>", "reports 3 internal instances",
+		"riders-2026", "spring-camp", "trial-run",
+		"eu-west-1", "archived", "read-only since June",
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("/apps/kass missing %q in:\n%s", want, body)
+		}
+	}
+}
+
+func TestRecentActivity(t *testing.T) {
+	fx := newConsoleFixture(t)
+	c := signInPaul(t, fx)
+	csrf := sessionToken(t, fx, c)
+
+	// Fresh app page: no activity yet.
+	if _, _, body := get(t, c, fx.ts.URL+"/apps/kass"); strings.Contains(body, "Recent activity") {
+		t.Fatal("activity section rendered before any action")
+	}
+
+	postForm(t, c, fx.ts.URL+"/apps/kass/promote",
+		url.Values{"csrf": {csrf}, "version": {"v2"}, "channel": {"stable"}})
+	postForm(t, c, fx.ts.URL+"/apps/kass/rollback",
+		url.Values{"csrf": {csrf}, "channel": {"stable"}})
+	postForm(t, c, fx.ts.URL+"/apps/kass/canary",
+		url.Values{"csrf": {csrf}, "name": {"rc"}, "version": {"v1"}})
+	postForm(t, c, fx.ts.URL+"/apps/kass/canary/retire",
+		url.Values{"csrf": {csrf}, "name": {"rc"}})
+
+	_, _, body := get(t, c, fx.ts.URL+"/apps/kass")
+	for _, want := range []string{
+		"Recent activity", "paul@keymail.dev",
+		"promoted v2 to stable", "rolled back stable to v1",
+		"created canary rc at v1", "retired canary rc",
+		"CLI promotions don",
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("activity missing %q in:\n%s", want, body)
+		}
+	}
+	// Newest first: the retire outranks the promote.
+	if strings.Index(body, "retired canary rc") > strings.Index(body, "promoted v2 to stable") {
+		t.Fatal("activity is not newest-first")
+	}
+}
+
 func TestPromotionsDisabledWithoutKey(t *testing.T) {
 	fx := newConsoleFixtureKeyed(t, false)
 	c := signInPaul(t, fx)
@@ -547,7 +829,8 @@ func TestPromotionsDisabledWithoutKey(t *testing.T) {
 	if !strings.Contains(body, "Promotions disabled: no signing key on this host.") {
 		t.Fatal("keyless console is missing the disabled note")
 	}
-	if strings.Contains(body, `action="/apps/kass/promote"`) || strings.Contains(body, `action="/apps/kass/rollback"`) {
+	if strings.Contains(body, `action="/apps/kass/promote"`) || strings.Contains(body, `action="/apps/kass/rollback"`) ||
+		strings.Contains(body, `action="/apps/kass/canary"`) || strings.Contains(body, `action="/apps/kass/canary/retire"`) {
 		t.Fatal("keyless console rendered mutation forms")
 	}
 	if status, _, _ := postForm(t, c, fx.ts.URL+"/apps/kass/promote",
@@ -558,7 +841,127 @@ func TestPromotionsDisabledWithoutKey(t *testing.T) {
 		url.Values{"csrf": {csrf}, "channel": {"stable"}}); status != http.StatusServiceUnavailable {
 		t.Fatalf("keyless rollback = %d, want 503", status)
 	}
+	if status, _, _ := postForm(t, c, fx.ts.URL+"/apps/kass/canary",
+		url.Values{"csrf": {csrf}, "name": {"rc"}, "version": {"v1"}}); status != http.StatusServiceUnavailable {
+		t.Fatalf("keyless canary create = %d, want 503", status)
+	}
+	if status, _, _ := postForm(t, c, fx.ts.URL+"/apps/kass/canary/retire",
+		url.Values{"csrf": {csrf}, "name": {"x"}}); status != http.StatusServiceUnavailable {
+		t.Fatalf("keyless canary retire = %d, want 503", status)
+	}
 	if p := fx.channelVersion(t, "kass", "stable"); p.Version != "v1" {
 		t.Fatalf("keyless console moved a pointer to %s", p.Version)
+	}
+	if p := fx.channelVersion(t, "kass", "canary/x"); p.Version != "v2" {
+		t.Fatalf("keyless console touched canary/x (%s)", p.Version)
+	}
+}
+
+// seedFleetJSON writes a small status/fleet.json fixture through the real
+// production path (one box snapshot, then BuildFleet + PublishFleet reading
+// the fixture registry's routes) rather than hand-rolling JSON — so the test
+// exercises the same shape /fleet will see in production.
+func seedFleetJSON(t *testing.T, fx *consoleFixture) *status.Fleet {
+	t.Helper()
+	ctx := context.Background()
+	if err := status.WriteBox(ctx, fx.rel, status.Box{
+		GeneratedAt: time.Now(),
+		Label:       "ada-stargazing",
+		Region:      "eu-west-1",
+		Routes:      status.RouteCounts{Static: 2, Resident: 1},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	reg, err := registry.Open(fx.regPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	routes, err := reg.List()
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, err := status.BuildFleet(ctx, fx.rel, routes, time.Now(), 5*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := status.PublishFleet(ctx, fx.rel, f); err != nil {
+		t.Fatal(err)
+	}
+	return f
+}
+
+// TestFleetOperatorOnly is Task 9's core gate: signed out, signed in but not
+// an operator, and a revoked operator all get exactly the same 404 an
+// actually-missing route gets — role existence must not be probeable.
+// Granting flips the same session straight into the rendered fleet view.
+func TestFleetOperatorOnly(t *testing.T) {
+	fx := newConsoleFixture(t)
+	seedFleetJSON(t, fx)
+
+	out := newBrowser(t)
+	statusGhost, _, bodyGhost := get(t, out, fx.ts.URL+"/this-route-does-not-exist")
+	if statusGhost != http.StatusNotFound {
+		t.Fatalf("sanity: a missing route = %d, want 404", statusGhost)
+	}
+	if status, _, body := get(t, out, fx.ts.URL+"/fleet"); status != http.StatusNotFound || body != bodyGhost {
+		t.Fatalf("signed-out /fleet = %d %q, want the same 404 as a missing route (%d %q)", status, body, statusGhost, bodyGhost)
+	}
+
+	// Signed in and owns kass, but is not an operator: still the same 404.
+	owner := signInPaul(t, fx)
+	if status, _, body := get(t, owner, fx.ts.URL+"/fleet"); status != http.StatusNotFound || body != bodyGhost {
+		t.Fatalf("non-operator /fleet = %d %q, want the same 404 as a missing route", status, body)
+	}
+
+	if err := fx.st.SetOperator("paul@keymail.dev", true); err != nil {
+		t.Fatal(err)
+	}
+	status, _, body := get(t, owner, fx.ts.URL+"/fleet")
+	if status != 200 || !strings.Contains(body, "Fleet status") {
+		t.Errorf("operator fleet view: %d %s", status, body)
+	}
+	for _, want := range []string{"ada-stargazing", "eu-west-1", "Boxes", "Apps", "Services"} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("/fleet missing %q in:\n%s", want, body)
+		}
+	}
+
+	// Revoked: back to the exact same 404.
+	if err := fx.st.SetOperator("paul@keymail.dev", false); err != nil {
+		t.Fatal(err)
+	}
+	if status, _, body := get(t, owner, fx.ts.URL+"/fleet"); status != http.StatusNotFound || body != bodyGhost {
+		t.Fatalf("revoked operator /fleet = %d %q, want the same 404", status, body)
+	}
+}
+
+// TestFleetEmptyState: a deployment where the status-lease holder has never
+// published status/fleet.json must render the page's empty state, never a
+// 500 — the object simply not existing yet is not an error.
+func TestFleetEmptyState(t *testing.T) {
+	fx := newConsoleFixture(t)
+	c := signInPaul(t, fx)
+	if err := fx.st.SetOperator("paul@keymail.dev", true); err != nil {
+		t.Fatal(err)
+	}
+	status, _, body := get(t, c, fx.ts.URL+"/fleet")
+	if status != 200 || !strings.Contains(body, "Fleet status") || !strings.Contains(body, "No snapshots yet") {
+		t.Fatalf("empty fleet state: %d %s", status, body)
+	}
+}
+
+// TestFleetKeylessReadable: /fleet is a read, so a deployment with no
+// CARLOS_RELEASE_KEY configured (promotions disabled, console read-only)
+// must still serve it to an operator.
+func TestFleetKeylessReadable(t *testing.T) {
+	fx := newConsoleFixtureKeyed(t, false)
+	seedFleetJSON(t, fx)
+	c := signInPaul(t, fx)
+	if err := fx.st.SetOperator("paul@keymail.dev", true); err != nil {
+		t.Fatal(err)
+	}
+	status, _, body := get(t, c, fx.ts.URL+"/fleet")
+	if status != 200 || !strings.Contains(body, "Fleet status") {
+		t.Fatalf("keyless /fleet = %d %s, want 200 with Fleet status", status, body)
 	}
 }

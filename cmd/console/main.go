@@ -1,13 +1,17 @@
 // Command console is the CARLOS platform console — the app behind
 // https://platform.carlosframework.com. Sign up / sign in with Keymail, see
-// your apps and their live platform state. Read-only against platform state
-// in this slice.
+// your apps and their live platform state; with a signing key configured,
+// promote, roll back, and run canaries from the browser. Registry access
+// stays read-only; the only platform state the console writes is signed
+// channel pointers in the deployment bucket.
 //
 // Verbs:
 //
 //	console serve                      run the HTTP server
 //	console grant <address> <app>      make address an owner of app
 //	console revoke <address> <app>     remove that ownership
+//	console grant -operator <address>  make address a fleet operator
+//	console revoke -operator <address> remove that operator role
 //	console owners                     list every owner and their apps
 //
 // serve reads: CONSOLE_ADDR (default 127.0.0.1:8090), CONSOLE_DB (default
@@ -22,6 +26,7 @@ package main
 import (
 	"context"
 	"crypto/ed25519"
+	"flag"
 	"fmt"
 	"log"
 	"net/http"
@@ -42,15 +47,30 @@ func main() {
 	case "serve":
 		serve()
 	case "grant", "revoke":
-		if len(os.Args) != 4 {
-			log.Fatalf("usage: console %s <address> <app>", os.Args[1])
-		}
+		verb := os.Args[1]
+		fs := flag.NewFlagSet(verb, flag.ExitOnError)
+		operator := fs.Bool("operator", false, "grant/revoke the fleet-operator role instead of an app")
+		fs.Parse(os.Args[2:])
+		args := fs.Args()
 		st := openConsoleDB()
 		var err error
-		if os.Args[1] == "grant" {
-			err = st.Grant(os.Args[2], os.Args[3])
-		} else {
-			err = st.Revoke(os.Args[2], os.Args[3])
+		switch {
+		case *operator:
+			// Box-side only, exactly like an app grant: no app argument, and
+			// it works whether or not the address has ever signed in.
+			if len(args) != 1 {
+				log.Fatalf("usage: console %s -operator <address>", verb)
+			}
+			err = st.SetOperator(args[0], verb == "grant")
+		default:
+			if len(args) != 2 {
+				log.Fatalf("usage: console %s <address> <app>", verb)
+			}
+			if verb == "grant" {
+				err = st.Grant(args[0], args[1])
+			} else {
+				err = st.Revoke(args[0], args[1])
+			}
 		}
 		if err != nil {
 			log.Fatal(err)
@@ -75,7 +95,7 @@ func main() {
 }
 
 func usage() {
-	log.Fatal("usage: console serve | grant <address> <app> | revoke <address> <app> | owners")
+	log.Fatal("usage: console serve | grant [-operator] <address> [<app>] | revoke [-operator] <address> [<app>] | owners")
 }
 
 func serve() {

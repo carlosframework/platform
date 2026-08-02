@@ -22,9 +22,18 @@ func TestConfigGenSkipsHibernatingRoutes(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// A unit tenant's data lives OUTSIDE dataDir entirely (its systemd
+	// StateDirectory, e.g. /var/lib/carlos-app/<host>) — a separate temp dir
+	// here stands in for that, deliberately not under dir, so this test
+	// actually exercises FleetDBs' DBPath-based discovery instead of
+	// accidentally passing because the file happened to sit where the glob
+	// already looks.
+	unitDir := t.TempDir()
+
 	awake := filepath.Join(dir, "a.example.com.db")
 	asleep := filepath.Join(dir, "b.example.com.db")
-	for _, p := range []string{awake, asleep} {
+	unitTenant := filepath.Join(unitDir, "state.db")
+	for _, p := range []string{awake, asleep, unitTenant} {
 		if err := os.WriteFile(p, []byte("x"), 0o644); err != nil {
 			t.Fatal(err)
 		}
@@ -33,6 +42,14 @@ func TestConfigGenSkipsHibernatingRoutes(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := reg.Upsert(registry.Route{Host: "b.example.com", DBPath: asleep, Hibernate: true}); err != nil {
+		t.Fatal(err)
+	}
+	// A unit-backed hibernating tenant (carlos-app@) with an operator-set
+	// -db: its wake/sleep is systemctl and the activator never replicates
+	// it, so this box-wide replicator must own its database — found via
+	// DBPath, not the dataDir glob (its file isn't under dataDir at all).
+	if err := reg.Upsert(registry.Route{Host: "c.example.com", DBPath: unitTenant,
+		Hibernate: true, Backing: registry.BackingUnit}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -47,6 +64,9 @@ func TestConfigGenSkipsHibernatingRoutes(t *testing.T) {
 	if strings.Contains(cfg, asleep) {
 		t.Fatalf("hibernating route's DB must be excluded (activator owns its replication):\n%s", cfg)
 	}
+	if !strings.Contains(cfg, unitTenant) {
+		t.Fatalf("unit-backed hibernating route's DB (outside dataDir) missing (nobody else replicates it):\n%s", cfg)
+	}
 	// The registry itself lives in the data dir and is not anyone's hibernating
 	// instance — it must be replicated.
 	if !strings.Contains(cfg, filepath.Join(dir, "registry.db")) {
@@ -57,6 +77,66 @@ func TestConfigGenSkipsHibernatingRoutes(t *testing.T) {
 	}
 	if !strings.Contains(cfg, "region: eu-west-1") {
 		t.Fatalf("replica region missing:\n%s", cfg)
+	}
+}
+
+// TestFleetDBsUnitTenantWithoutDBPathIsInvisible pins the honest half of the
+// I1 fix: a BackingUnit route added without -db has no discoverable database
+// path (the platform enforces no filename convention inside a unit tenant's
+// state dir), so FleetDBs must not guess one — it must simply not appear in
+// the generated config. This is the documented gap operators must close by
+// hand (or cli.go's -hibernate requirement closes it for them); it must
+// never masquerade as covered.
+func TestFleetDBsUnitTenantWithoutDBPathIsInvisible(t *testing.T) {
+	dir := t.TempDir()
+	reg, err := registry.Open(filepath.Join(dir, "registry.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.Upsert(registry.Route{Host: "no-db.example.com", Backing: registry.BackingUnit}); err != nil {
+		t.Fatal(err)
+	}
+
+	dbs, err := FleetDBs(reg, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range dbs {
+		if strings.Contains(p, "no-db") {
+			t.Fatalf("FleetDBs invented a path for a unit tenant with no -db: %v", dbs)
+		}
+	}
+}
+
+// TestFleetDBsDedupesUnitPathUnderDataDir: a unit tenant's DBPath can, in
+// principle, sit inside dataDir (nothing forbids it) — FleetDBs must not
+// list it twice just because both the glob and the DBPath pass found it.
+func TestFleetDBsDedupesUnitPathUnderDataDir(t *testing.T) {
+	dir := t.TempDir()
+	reg, err := registry.Open(filepath.Join(dir, "registry.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := filepath.Join(dir, "d.example.com.db")
+	if err := os.WriteFile(p, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.Upsert(registry.Route{Host: "d.example.com", DBPath: p, Backing: registry.BackingUnit}); err != nil {
+		t.Fatal(err)
+	}
+
+	dbs, err := FleetDBs(reg, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	count := 0
+	for _, got := range dbs {
+		if got == p {
+			count++
+		}
+	}
+	if count != 1 {
+		t.Fatalf("FleetDBs listed %s %d times, want exactly once: %v", p, count, dbs)
 	}
 }
 

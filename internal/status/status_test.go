@@ -1,0 +1,467 @@
+package status_test
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/carlosframework/platform/internal/registry"
+	"github.com/carlosframework/platform/internal/release"
+	"github.com/carlosframework/platform/internal/status"
+)
+
+// flakyPutStore wraps a real release.Store and makes its first N Put calls
+// return release.ErrCASConflict before delegating — a stand-in for another
+// writer racing in between WriteBox's Get-etag and Put. Every other method
+// (Get, List) is the embedded Store's real behavior.
+type flakyPutStore struct {
+	release.Store
+	failCount int // Put calls left to fail before delegating
+	putCalls  int
+}
+
+func (f *flakyPutStore) Put(ctx context.Context, key string, body []byte, ifMatch string) (string, error) {
+	f.putCalls++
+	if f.putCalls <= f.failCount {
+		return "", release.ErrCASConflict
+	}
+	return f.Store.Put(ctx, key, body, ifMatch)
+}
+
+func TestBandBoundaries(t *testing.T) {
+	f := func(v float64) *float64 { return &v }
+	cases := []struct {
+		frac *float64
+		want string
+	}{
+		{f(0.69), "plenty"}, {f(0.70), "getting-full"},
+		{f(0.90), "getting-full"}, {f(0.91), "at-capacity"},
+	}
+	for _, c := range cases {
+		got := status.CollectBox(nil, status.Probes{MachineID: "m", DiskFrac: c.frac}, time.Now()).Capacity
+		if got == nil || *got != c.want {
+			t.Errorf("frac %v: got %v want %s", *c.frac, got, c.want)
+		}
+	}
+	if b := status.CollectBox(nil, status.Probes{MachineID: "m"}, time.Now()); b.Capacity != nil || b.Load != nil {
+		t.Error("unknown fractions must band to null, not a word")
+	}
+}
+
+func TestAwakeAsleepNullWhenUnreadable(t *testing.T) {
+	routes := []registry.Route{{Host: "a", Kind: "instance", Hibernate: true, Socket: "/x.sock"}}
+	b := status.CollectBox(routes, status.Probes{MachineID: "m"}, time.Now()) // nil Listening
+	if b.Routes.Awake != nil || b.Routes.Asleep != nil {
+		t.Error("nil socket probe must publish null, never 0")
+	}
+}
+
+func TestLabelStableAndOpaque(t *testing.T) {
+	a, b := status.Label("machine-1"), status.Label("machine-1")
+	if a != b || a == "" || strings.Contains(a, "machine") {
+		t.Errorf("label %q must be stable and never contain the machine id", a)
+	}
+}
+
+func TestSnapshotJSONCarriesNoHostnames(t *testing.T) {
+	routes := []registry.Route{{Host: "secret.example.com", Kind: "instance", Status: "ready"}}
+	b := status.CollectBox(routes, status.Probes{MachineID: "ip-10-0-0-7"}, time.Now())
+	j, _ := json.Marshal(b)
+	for _, leak := range []string{"secret", "example.com", "ip-10-0-0-7"} {
+		if strings.Contains(string(j), leak) {
+			t.Errorf("snapshot leaked %q: %s", leak, j)
+		}
+	}
+}
+
+// TestRouteCountsJSONKeysAreSnakeCase locks RouteCounts' wire shape to the
+// design spec's fleet.json example (docs/superpowers/specs/2026-08-01-fleet-
+// status-page-design.md §2: {"static":2,"resident":3,"hibernating":4,
+// "awake":1,"asleep":3}) — lowercase snake_case, not Go's default
+// capitalized field names.
+func TestRouteCountsJSONKeysAreSnakeCase(t *testing.T) {
+	routes := []registry.Route{
+		{Host: "a", Kind: "static"},
+		{Host: "b", Kind: "instance"},
+		{Host: "c", Kind: "instance", Hibernate: true, Socket: "/c.sock"},
+	}
+	listening := func(string) *bool { v := true; return &v }
+	b := status.CollectBox(routes, status.Probes{MachineID: "m", Listening: listening}, time.Now())
+	j, err := json.Marshal(b.Routes)
+	if err != nil {
+		t.Fatalf("marshal RouteCounts: %v", err)
+	}
+	for _, key := range []string{`"static"`, `"resident"`, `"hibernating"`, `"awake"`, `"asleep"`} {
+		if !strings.Contains(string(j), key) {
+			t.Errorf("RouteCounts JSON %s missing key %s", j, key)
+		}
+	}
+	for _, key := range []string{`"Static"`, `"Resident"`, `"Hibernating"`, `"Awake"`, `"Asleep"`} {
+		if strings.Contains(string(j), key) {
+			t.Errorf("RouteCounts JSON %s carries capitalized Go field name %s", j, key)
+		}
+	}
+}
+
+// TestWriteBoxPutsUnderLabeledKey isn't in the plan's Step-1 listing, but
+// WriteBox is part of the exported contract Task 3 relies on — worth locking
+// down that it actually lands the box at the key CollectBox's label implies.
+func TestWriteBoxPutsUnderLabeledKey(t *testing.T) {
+	dir := t.TempDir()
+	store := release.NewDirStore(dir)
+	b := status.CollectBox(nil, status.Probes{MachineID: "m"}, time.Now())
+
+	if err := status.WriteBox(context.Background(), store, b); err != nil {
+		t.Fatalf("WriteBox: %v", err)
+	}
+
+	key := "status/boxes/" + b.Label + ".json"
+	got, _, err := store.Get(context.Background(), key)
+	if err != nil {
+		t.Fatalf("Get %s: %v", key, err)
+	}
+	var round status.Box
+	if err := json.Unmarshal(got, &round); err != nil {
+		t.Fatalf("unmarshal written box: %v", err)
+	}
+	if round.Label != b.Label {
+		t.Errorf("round-tripped label %q, want %q", round.Label, b.Label)
+	}
+}
+
+// TestWriteBoxOverwritesOnSecondTick proves WriteBox is last-writer-wins for
+// a given label: boxes publish every 5 minutes to the same key, so a
+// create-only Put (which fails once the object exists) would break on the
+// second tick. Both calls must succeed, and the second call's content must
+// be what a reader sees afterward.
+func TestWriteBoxOverwritesOnSecondTick(t *testing.T) {
+	dir := t.TempDir()
+	store := release.NewDirStore(dir)
+	ctx := context.Background()
+
+	first := status.CollectBox(nil, status.Probes{MachineID: "m"}, time.Unix(1000, 0))
+	if err := status.WriteBox(ctx, store, first); err != nil {
+		t.Fatalf("first WriteBox: %v", err)
+	}
+
+	second := status.CollectBox(nil, status.Probes{MachineID: "m"}, time.Unix(2000, 0))
+	if err := status.WriteBox(ctx, store, second); err != nil {
+		t.Fatalf("second WriteBox (must overwrite, not conflict): %v", err)
+	}
+
+	key := "status/boxes/" + second.Label + ".json"
+	got, _, err := store.Get(ctx, key)
+	if err != nil {
+		t.Fatalf("Get %s: %v", key, err)
+	}
+	var round status.Box
+	if err := json.Unmarshal(got, &round); err != nil {
+		t.Fatalf("unmarshal written box: %v", err)
+	}
+	if !round.GeneratedAt.Equal(second.GeneratedAt) {
+		t.Errorf("stored box has GeneratedAt %v, want the second write's %v (second write must win)", round.GeneratedAt, second.GeneratedAt)
+	}
+}
+
+// TestWriteBoxRetriesOnceOnCASConflict exercises the retry branch directly:
+// the first Put loses the CAS race (something else wrote between WriteBox's
+// Get and its Put), so WriteBox must re-read the etag and retry exactly
+// once — and that retry must succeed.
+func TestWriteBoxRetriesOnceOnCASConflict(t *testing.T) {
+	dir := t.TempDir()
+	real := release.NewDirStore(dir)
+	flaky := &flakyPutStore{Store: real, failCount: 1}
+	b := status.CollectBox(nil, status.Probes{MachineID: "m"}, time.Now())
+
+	if err := status.WriteBox(context.Background(), flaky, b); err != nil {
+		t.Fatalf("WriteBox with one transient conflict: %v", err)
+	}
+	if flaky.putCalls != 2 {
+		t.Errorf("Put called %d times, want exactly 2 (fail once, retry once)", flaky.putCalls)
+	}
+
+	key := "status/boxes/" + b.Label + ".json"
+	if _, _, err := real.Get(context.Background(), key); err != nil {
+		t.Fatalf("Get %s after retry: %v", key, err)
+	}
+}
+
+// ---- Task 3: fleet merge + publisher --------------------------------------
+
+// teststore is a fresh DirStore over a scratch directory — every fleet test
+// gets an isolated bucket so writes in one test can never leak state into
+// another.
+func teststore(t *testing.T) release.Store {
+	t.Helper()
+	return release.NewDirStore(t.TempDir())
+}
+
+// boxFixture builds a minimal Box for tests that only care about label,
+// capacity band, and generation time — the three things BuildFleet's
+// worst-of/staleness logic actually looks at.
+func boxFixture(label, capacity string, generatedAt time.Time) status.Box {
+	c := capacity
+	return status.Box{
+		GeneratedAt: generatedAt,
+		Label:       label,
+		Routes:      status.RouteCounts{},
+		Capacity:    &c,
+	}
+}
+
+func TestFleetAppsOptIn(t *testing.T) {
+	routes := []registry.Route{
+		{Host: "kass.training", Kind: "instance", App: "kass", Status: "ready",
+			Channel: "stable", Version: "aedcae3", StatusNamed: true},
+		{Host: "hidden.app", Kind: "instance", App: "hidden", Status: "ready"},
+		{Host: "svc.pdf.internal", Kind: "service", App: "svc/pdf", Status: "ready"},
+	}
+	s := teststore(t) // DirStore over t.TempDir(); write one Box via WriteBox first
+	if err := status.WriteBox(context.Background(), s, boxFixture("solo", "plenty", time.Now())); err != nil {
+		t.Fatal(err)
+	}
+	f, err := status.BuildFleet(context.Background(), s, routes, time.Now(), 5*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(f.Apps) != 1 || f.Apps[0].Name != "kass" || f.Apps[0].Version != "aedcae3" {
+		t.Errorf("apps = %+v, want exactly the opted-in kass", f.Apps)
+	}
+	if f.AppsUnlisted != 1 { // hidden; svc/* routes are services, not apps
+		t.Errorf("apps_unlisted = %d, want 1", f.AppsUnlisted)
+	}
+	if len(f.Services) != 1 || f.Services[0].Name != "svc/pdf" || !f.Services[0].Up {
+		t.Errorf("services = %+v", f.Services)
+	}
+	j, _ := json.Marshal(f)
+	if strings.Contains(string(j), "hidden") {
+		t.Errorf("un-opted app leaked: %s", j)
+	}
+}
+
+func TestFleetWorstOfAndStale(t *testing.T) {
+	s := teststore(t)
+	now := time.Now()
+	old, fresh := boxFixture("old", "at-capacity", now.Add(-16*time.Minute)),
+		boxFixture("fresh", "plenty", now) // helper: Box with that capacity word
+	for _, b := range []status.Box{old, fresh} {
+		if err := status.WriteBox(context.Background(), s, b); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f, _ := status.BuildFleet(context.Background(), s, nil, now, 5*time.Minute)
+	if f.Capacity.Level == nil || *f.Capacity.Level != "at-capacity" {
+		t.Errorf("capacity must be the worst box's band, got %v", f.Capacity.Level)
+	}
+	var st, fr *status.FleetBox
+	for i := range f.Boxes {
+		if f.Boxes[i].Label == "old" {
+			st = &f.Boxes[i]
+		} else {
+			fr = &f.Boxes[i]
+		}
+	}
+	if !st.Stale || fr.Stale {
+		t.Error("boxes older than 3 periods must mark stale — loudly, never dropped")
+	}
+}
+
+// TestFleetInstanceSumsNullPropagate proves the "unknowns are null, never 0"
+// rule holds through aggregation too: one box with an unreadable socket
+// table (Awake/Asleep null) must null the FLEET-WIDE awake/asleep sum, not
+// silently drop that box's contribution and report a partial — and
+// misleadingly confident — total.
+func TestFleetInstanceSumsNullPropagate(t *testing.T) {
+	s := teststore(t)
+	now := time.Now()
+	known := status.CollectBox(
+		[]registry.Route{{Host: "a", Kind: "instance", Hibernate: true, Socket: "/a.sock"}},
+		status.Probes{MachineID: "known", Listening: func(string) *bool { v := true; return &v }},
+		now,
+	)
+	unknown := status.CollectBox(
+		[]registry.Route{{Host: "b", Kind: "instance", Hibernate: true, Socket: "/b.sock"}},
+		status.Probes{MachineID: "unknown"}, // nil Listening -> Awake/Asleep null
+		now,
+	)
+	for _, b := range []status.Box{known, unknown} {
+		if err := status.WriteBox(context.Background(), s, b); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f, err := status.BuildFleet(context.Background(), s, nil, now, 5*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f.Instances["awake"] != nil {
+		t.Errorf("fleet awake = %v, want nil (one box's socket table was unreadable)", *f.Instances["awake"])
+	}
+	if f.Instances["static"] == nil || *f.Instances["static"] != 0 {
+		t.Errorf("fleet static = %v, want 0 (a known, non-null component)", f.Instances["static"])
+	}
+	if f.Instances["hibernating"] == nil || *f.Instances["hibernating"] != 2 {
+		t.Errorf("fleet hibernating = %v, want 2", f.Instances["hibernating"])
+	}
+}
+
+// TestFleetEmptyIsValid locks down the zero-snapshot state: BuildFleet must
+// not error when status/boxes/ is empty, and must report zero counts (not
+// null — there's nothing unknown about an empty fleet) with a null capacity
+// band (there's no box to have voted on one). This is the console's
+// "no snapshots yet" rendering.
+func TestFleetEmptyIsValid(t *testing.T) {
+	s := teststore(t)
+	f, err := status.BuildFleet(context.Background(), s, nil, time.Now(), 5*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(f.Boxes) != 0 {
+		t.Errorf("boxes = %+v, want none", f.Boxes)
+	}
+	if f.Capacity.Level != nil {
+		t.Errorf("capacity.level = %v, want nil with no boxes to vote", *f.Capacity.Level)
+	}
+	if f.Instances["total"] == nil || *f.Instances["total"] != 0 {
+		t.Errorf("instances.total = %v, want 0", f.Instances["total"])
+	}
+	if len(f.Apps) != 0 || f.AppsUnlisted != 0 || len(f.Services) != 0 {
+		t.Errorf("apps/services must be empty with no routes, got apps=%+v unlisted=%d services=%+v", f.Apps, f.AppsUnlisted, f.Services)
+	}
+}
+
+// TestFleetSkipsCorruptSnapshot proves a corrupt status/boxes/*.json is a
+// logged skip, never a fatal error — one box's bad write must not take the
+// whole fleet page down.
+func TestFleetSkipsCorruptSnapshot(t *testing.T) {
+	s := teststore(t)
+	now := time.Now()
+	if err := status.WriteBox(context.Background(), s, boxFixture("good", "plenty", now)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Put(context.Background(), "status/boxes/broken.json", []byte("{not json"), ""); err != nil {
+		t.Fatal(err)
+	}
+	f, err := status.BuildFleet(context.Background(), s, nil, now, 5*time.Minute)
+	if err != nil {
+		t.Fatalf("BuildFleet must not fail on a corrupt snapshot: %v", err)
+	}
+	if len(f.Boxes) != 1 || f.Boxes[0].Label != "good" {
+		t.Errorf("boxes = %+v, want only the good one (corrupt skipped)", f.Boxes)
+	}
+}
+
+// TestPublishFleetWritesAndOverwrites mirrors WriteBox's own overwrite test:
+// PublishFleet lands status/fleet.json on every publish pass (every 5
+// minutes, per the plan), so a second call must overwrite cleanly rather
+// than failing with ErrCASConflict against release.Store's create-only Put.
+func TestPublishFleetWritesAndOverwrites(t *testing.T) {
+	s := teststore(t)
+	ctx := context.Background()
+
+	first := &status.Fleet{GeneratedAt: time.Unix(1000, 0)}
+	if err := status.PublishFleet(ctx, s, first); err != nil {
+		t.Fatalf("first PublishFleet: %v", err)
+	}
+	second := &status.Fleet{GeneratedAt: time.Unix(2000, 0)}
+	if err := status.PublishFleet(ctx, s, second); err != nil {
+		t.Fatalf("second PublishFleet (must overwrite, not conflict): %v", err)
+	}
+
+	got, _, err := s.Get(ctx, "status/fleet.json")
+	if err != nil {
+		t.Fatalf("Get status/fleet.json: %v", err)
+	}
+	var round status.Fleet
+	if err := json.Unmarshal(got, &round); err != nil {
+		t.Fatalf("unmarshal published fleet: %v", err)
+	}
+	if !round.GeneratedAt.Equal(second.GeneratedAt) {
+		t.Errorf("stored fleet has GeneratedAt %v, want second publish's %v", round.GeneratedAt, second.GeneratedAt)
+	}
+}
+
+// ---- Task 4: embedded viewer page -----------------------------------------
+
+// TestPublishWritesPageAssets proves PublishFleet ships the whole viewer —
+// fleet.json alongside the embedded index.html and status.css — and that the
+// page is same-origin only: no absolute http(s):// URL and no <script src>
+// anywhere in the shipped markup. (Simplified from the plan's step-1 text,
+// per the operator's ambiguity resolution: the footer's incident-fallback
+// URL is injected as text by inline JS from `location` at view time, never
+// baked into the HTML as a hardcoded absolute href, so a flat "no
+// http(s):// substring, no <script src" check is the honest same-origin
+// assertion here — no carve-out needed for a rel="me" link that doesn't
+// exist.)
+func TestPublishWritesPageAssets(t *testing.T) {
+	s := teststore(t)
+	f, err := status.BuildFleet(context.Background(), s, nil, time.Now(), 5*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := status.PublishFleet(context.Background(), s, f); err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"status/fleet.json", "status/index.html", "status/status.css"} {
+		if _, _, err := s.Get(context.Background(), key); err != nil {
+			t.Errorf("%s not published: %v", key, err)
+		}
+	}
+	html, _, err := s.Get(context.Background(), "status/index.html")
+	if err != nil {
+		t.Fatalf("Get status/index.html: %v", err)
+	}
+	// The last three entries catch protocol-relative references
+	// (src="//cdn...", href="//cdn...", url(//cdn...)) — another way to
+	// reach off-origin without ever spelling "http". A bare "//" substring
+	// isn't checked: this file's inline script is full of legitimate "//
+	// comment" lines, so the assertion targets the actual reference
+	// positions (an attribute/url() opening onto "//") instead.
+	for _, banned := range []string{"http://", "https://", "<script src", `src="//`, `href="//`, `url(//`} {
+		if strings.Contains(string(html), banned) {
+			t.Errorf("page must be same-origin only; found %q in index.html", banned)
+		}
+	}
+}
+
+// TestWriteBoxReturnsErrorOnDoubleCASConflict proves WriteBox does NOT retry
+// a second time: if the retried Put also loses the race, that error must
+// reach the caller rather than being swallowed or retried forever.
+func TestWriteBoxReturnsErrorOnDoubleCASConflict(t *testing.T) {
+	dir := t.TempDir()
+	real := release.NewDirStore(dir)
+	flaky := &flakyPutStore{Store: real, failCount: 2}
+	b := status.CollectBox(nil, status.Probes{MachineID: "m"}, time.Now())
+
+	err := status.WriteBox(context.Background(), flaky, b)
+	if err == nil {
+		t.Fatal("WriteBox: want an error after two consecutive CAS conflicts, got nil")
+	}
+	if !errors.Is(err, release.ErrCASConflict) {
+		t.Errorf("WriteBox error = %v, want it to wrap release.ErrCASConflict", err)
+	}
+	if flaky.putCalls != 2 {
+		t.Errorf("Put called %d times, want exactly 2 (no third attempt)", flaky.putCalls)
+	}
+}
+
+// ---- Task 6: dry-run self-check --------------------------------------------
+
+// TestDryRunSelfChecks is the plan's Step-1 test verbatim: DryRun must run
+// the real CollectBox -> WriteBox -> BuildFleet -> PublishFleet path over a
+// fixture registry stuffed with needles (hostnames, a machine id, mid-band
+// fractions), then read every published object back and prove none of those
+// needles survived — the self-hoster's "what would I publish?" check, run
+// before ever pointing this binary at a real bucket.
+func TestDryRunSelfChecks(t *testing.T) {
+	var buf bytes.Buffer
+	if err := status.DryRun(t.TempDir(), &buf); err != nil {
+		t.Fatalf("dry run: %v\n%s", err, buf.String())
+	}
+	if !strings.Contains(buf.String(), "no leaks") {
+		t.Errorf("dry run must attest the self-check ran: %s", buf.String())
+	}
+}

@@ -22,6 +22,26 @@
 </div>
 {{else}}<p class="small">No routes yet.</p>{{end}}
 
+{{if and .Instances .Instances.Reporting}}
+<h2>Instances</h2>
+<p class="small">This app reports {{len .Instances.Instances}} internal instance{{if ne (len .Instances.Instances) 1}}s{{end}} (via <code>/.carlos/instances</code> on <code>{{.Instances.Host}}</code>).</p>
+{{if .Instances.Instances}}
+<div class="tablewrap">
+<table>
+  <tr><th>Slug</th><th>Status</th><th>Region</th><th>Detail</th></tr>
+  {{range .Instances.Instances}}
+  <tr>
+    <td><code>{{.Slug}}</code></td>
+    <td>{{if .Status}}{{.Status}}{{else}}—{{end}}</td>
+    <td>{{if .Region}}{{.Region}}{{else}}—{{end}}</td>
+    <td>{{if .Detail}}{{.Detail}}{{else}}—{{end}}</td>
+  </tr>
+  {{end}}
+</table>
+</div>
+{{end}}
+{{end}}
+
 <h2>Channels</h2>
 {{if .Detail.Channels}}
 <div class="tablewrap">
@@ -50,6 +70,46 @@
 </div>
 <p class="small">Bake times are an approximation from each channel's default hold and the promotion time; the authoritative clock is each box's own first-seen record. Rollback never bakes.</p>
 {{else}}<p class="small">No channels yet.</p>{{end}}
+
+<h2>Canaries</h2>
+{{if .Detail.Canaries}}
+<div class="tablewrap">
+<table>
+  <tr><th>Name</th><th>Channel</th><th>Version</th><th>Created</th><th>URL</th><th></th></tr>
+  {{range .Detail.Canaries}}
+  <tr>
+    <td>{{.Name}}</td>
+    <td><code>{{.Channel}}</code></td>
+    {{if .Err}}
+    <td colspan="3" class="error">{{.Err}}</td>
+    {{else}}
+    <td><code>{{.Version}}</code></td>
+    <td>{{fmtTime .PromotedAt}}</td>
+    <td>{{if .Hosts}}{{range .Hosts}}<a href="https://{{.}}">{{.}}</a> {{end}}{{else}}no host yet{{end}}</td>
+    {{end}}
+    <td>{{if $.CanPromote}}
+      <form method="post" action="/apps/{{$.Detail.App}}/canary/retire">
+        <input type="hidden" name="csrf" value="{{$.CSRF}}">
+        <input type="hidden" name="name" value="{{.Name}}">
+        <button type="submit" class="linkish">Retire</button>
+      </form>
+    {{end}}</td>
+  </tr>
+  {{end}}
+</table>
+</div>
+{{else}}<p class="small">No canaries — a canary is a fresh channel serving one chosen release immediately, with no bake window.</p>{{end}}
+{{if and .CanPromote .Versions}}
+<form class="signin" method="post" action="/apps/{{.Detail.App}}/canary">
+  <input type="hidden" name="csrf" value="{{.CSRF}}">
+  <input type="text" name="name" placeholder="rc-2">
+  <select name="version">
+    {{range .Versions}}{{if not .Err}}<option value="{{.Version}}">{{.Version}}</option>{{end}}{{end}}
+  </select>
+  <button type="submit">Create canary</button>
+</form>
+<p class="small">Creates channel <code>canary/&lt;name&gt;</code> pointing at the chosen release — serving immediately, no bake. It gets its URL from a host that follows the channel: <code>carlos add -app {{.Detail.App}} -channel canary/&lt;name&gt; &lt;host&gt;</code>.</p>
+{{end}}
 
 <h2>Releases</h2>
 {{if .Versions}}
@@ -87,4 +147,17 @@ carlos ship -app {{.Detail.App}} -kind static -version v1 &lt;site-dir&gt;</code
 <p class="small">Releases appear here once shipped, and get promoted to channels from this page.</p>
 {{end}}
 {{if not .CanPromote}}<p class="small">Promotions disabled: no signing key on this host.</p>{{end}}
+
+{{if .Events}}
+<h2>Recent activity</h2>
+<div class="tablewrap">
+<table>
+  <tr><th>When</th><th>Who</th><th>What</th></tr>
+  {{range .Events}}
+  <tr><td>{{fmtTime .CreatedAt}}</td><td>{{.Address}}</td><td>{{.Detail}}</td></tr>
+  {{end}}
+</table>
+</div>
+<p class="small">Actions taken through this console only — CLI promotions don't appear here.</p>
+{{end}}
 {{template "bottom" .}}{{end}}

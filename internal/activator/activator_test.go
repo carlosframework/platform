@@ -20,6 +20,7 @@ import (
 	"net/http/httputil"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -160,7 +161,7 @@ func (b *fakeBackend) events() []string {
 	return append([]string(nil), b.order...)
 }
 
-func (b *fakeBackend) Acquire(context.Context, string) (Lease, error) {
+func (b *fakeBackend) Acquire(context.Context, registry.Route) (Lease, error) {
 	b.mu.Lock()
 	b.acquires++
 	err := b.acquireErr
@@ -173,7 +174,7 @@ func (b *fakeBackend) Acquire(context.Context, string) (Lease, error) {
 	return &fakeLease{rep: rep, b: b}, nil
 }
 
-func (b *fakeBackend) Restore(context.Context, string, string) error {
+func (b *fakeBackend) Restore(context.Context, registry.Route) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.restores++
@@ -209,7 +210,7 @@ func (b *fakeBackend) NextDue(context.Context, registry.Route) (int64, error) {
 	return b.dueVal, nil
 }
 
-func (b *fakeBackend) HasSidecar(string) bool {
+func (b *fakeBackend) HasSidecar(registry.Route) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.sidecarStaged
@@ -374,7 +375,12 @@ func (rt *testRouter) reload() error {
 		if hib {
 			managed[t.Host] = true
 		}
-		m[t.Host] = testUpstream{proxy: testUnixProxy(t.Socket), route: t, hib: hib}
+		// Socket wins over Addr, mirroring edge.Reload's upstream choice.
+		proxy := testUnixProxy(t.Socket)
+		if t.Socket == "" && t.Addr != "" {
+			proxy = testTCPProxy(t.Addr)
+		}
+		m[t.Host] = testUpstream{proxy: proxy, route: t, hib: hib}
 	}
 	rt.mu.Lock()
 	rt.up = m
@@ -419,6 +425,18 @@ func testUnixProxy(socket string) http.Handler {
 	}
 }
 
+// testTCPProxy mirrors edge's tcpProxy: the upstream shape for whole-app
+// tenants on a TCP Addr (the unix-socket fallback).
+func testTCPProxy(addr string) http.Handler {
+	return &httputil.ReverseProxy{
+		Rewrite: func(pr *httputil.ProxyRequest) {
+			pr.Out.URL.Scheme = "http"
+			pr.Out.URL.Host = addr
+			pr.Out.Host = pr.In.Host
+		},
+	}
+}
+
 // proxyGet sends GET base+"/" with an overridden Host header and returns the
 // response body + status code.
 func proxyGet(t *testing.T, base, host string) (string, int) {
@@ -435,6 +453,22 @@ func proxyGet(t *testing.T, base, host string) (string, int) {
 	defer resp.Body.Close()
 	b, _ := io.ReadAll(resp.Body)
 	return string(b), resp.StatusCode
+}
+
+// requireUnixSockets skips a test when the sandbox forbids unix-socket
+// creation (probe: net.Listen("unix")), matching internal/host's helper. Most
+// tests here fake the backend over TCP; only the ones that bind a real unix
+// listener need this.
+func requireUnixSockets(t *testing.T) {
+	t.Helper()
+	l, err := net.Listen("unix", tmpSock(t))
+	if err != nil {
+		if strings.Contains(err.Error(), "operation not permitted") {
+			t.Skipf("sandbox forbids unix sockets: %v", err)
+		}
+		t.Fatalf("unix socket probe: %v", err)
+	}
+	l.Close()
 }
 
 // tmpSock returns a short unix socket path (the sun_path limit is ~104 bytes,
@@ -895,6 +929,7 @@ func TestActivatorLeaseContention503(t *testing.T) {
 // deploy-safety property that lets the bucket env ship fleet-wide before any
 // host is flagged.
 func TestRouterPerHostHibernateGating(t *testing.T) {
+	requireUnixSockets(t)
 	a, b, _, reg := testActivator(t, time.Minute)
 
 	// Two live backends playing the instances. The flagged host's listener
@@ -1059,6 +1094,7 @@ func TestActivatorRetireDuringWake(t *testing.T) {
 // With hibernation on, sibling services (kind "service") are untouched: the
 // edge proxies them directly, no wake, no activity tracking.
 func TestActivatorServiceRoutesBypass(t *testing.T) {
+	requireUnixSockets(t)
 	sock := tmpSock(t)
 	ln, err := net.Listen("unix", sock)
 	if err != nil {
@@ -1510,6 +1546,7 @@ func TestActivatorSidecarRestartBackoff(t *testing.T) {
 // stamps (stamps are per-request), so the marker is not a DoS lever in either
 // direction.
 func TestActivatorSidecarRequestsInvisibleToActivity(t *testing.T) {
+	requireUnixSockets(t)
 	a, b, clk, reg := testActivator(t, 10*time.Second)
 
 	// A live backend listener stands in for the child a wake would have
@@ -1780,6 +1817,7 @@ func splitEnv(kv string) (k, v string, ok bool) {
 // The sleep-time next-due probe: GET /api/next-due over the instance's unix
 // socket, authorized with the CARLOS_ADMIN_TOKEN from its env file.
 func TestExecBackendNextDue(t *testing.T) {
+	requireUnixSockets(t)
 	b := testExecBackend(t)
 	sock := tmpSock(t)
 	ln, err := net.Listen("unix", sock)
@@ -1829,13 +1867,13 @@ func TestExecBackendNextDue(t *testing.T) {
 // convention — no registry column to drift from what's actually staged.
 func TestExecBackendHasSidecar(t *testing.T) {
 	b := testExecBackend(t)
-	if b.HasSidecar("plain.example.com") {
+	if b.HasSidecar(testRoute("plain.example.com")) {
 		t.Fatal("HasSidecar true with no env file staged")
 	}
 	if err := os.WriteFile(filepath.Join(b.DataDir, "bots.example.com-sidecar.env"), []byte("CARLOS_BASE=x\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if !b.HasSidecar("bots.example.com") {
+	if !b.HasSidecar(testRoute("bots.example.com")) {
 		t.Fatal("HasSidecar false with the sidecar env file staged")
 	}
 }

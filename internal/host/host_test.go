@@ -1,11 +1,17 @@
 package host
 
 import (
+	"context"
 	"net"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/carlosframework/platform/internal/registry"
+	"github.com/carlosframework/platform/internal/release"
+	"github.com/carlosframework/platform/internal/status"
 )
 
 // expectedUnits is the contract for what bootstrap installs — a new unit file
@@ -15,6 +21,7 @@ var expectedUnits = []string{
 	"carlos-adopt.service",
 	"carlos-adopt.timer",
 	"carlos-app@.service",
+	"carlos-app@.socket",
 	"carlos-edge.service",
 	"carlos-litestream.service",
 	"carlos-restore-verify.service",
@@ -102,6 +109,23 @@ func TestBootstrapWritesUnitsToStagingDir(t *testing.T) {
 		}
 	}
 
+	// The tenant socket unit: systemd owns the listener as carlos so the
+	// edge can connect and tenants can't reach each other (the whole point).
+	sockUnit, err := os.ReadFile(filepath.Join(unitDir, "carlos-app@.socket"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"ListenStream=/run/carlos/apps/%i.sock",
+		"SocketUser=carlos",
+		"SocketMode=0600",
+		"WantedBy=sockets.target",
+	} {
+		if !strings.Contains(string(sockUnit), want) {
+			t.Errorf("carlos-app@.socket: missing %q", want)
+		}
+	}
+
 	// The standard dirs.
 	for _, d := range []string{
 		filepath.Join(root, "data"),
@@ -109,6 +133,7 @@ func TestBootstrapWritesUnitsToStagingDir(t *testing.T) {
 		filepath.Join(root, "opt", "carlos", "live"),
 		filepath.Join(root, "etc", "carlos"),
 		filepath.Join(root, "run", "carlos"),
+		filepath.Join(root, "run", "carlos", "apps"),
 	} {
 		fi, err := os.Stat(d)
 		if err != nil {
@@ -127,6 +152,144 @@ func TestBootstrapWritesUnitsToStagingDir(t *testing.T) {
 	}
 	if !strings.Contains(string(tf), "/run/carlos") {
 		t.Errorf("tmpfiles conf %q does not mention /run/carlos", tf)
+	}
+	if !strings.Contains(string(tf), "/run/carlos/apps") {
+		t.Errorf("tmpfiles conf %q does not keep the tenant socket dir", tf)
+	}
+}
+
+// TestResolveStatusBucketDefaultsToDeploymentBucket pins the I2 fix: the
+// status loop and the deployment (release-adoption) loop must agree on which
+// bucket to serve status out of by default, since the edge/console read
+// status/ from the deployment bucket — an explicit CARLOS_STATUS_BUCKET
+// still wins when set, and a CARLOS_DEPLOYMENT_DIR-only deployment (no S3
+// bucket to fall back to) gets no default at all.
+func TestResolveStatusBucketDefaultsToDeploymentBucket(t *testing.T) {
+	env := func(m map[string]string) func(string) string {
+		return func(k string) string { return m[k] }
+	}
+
+	cases := []struct {
+		name string
+		env  map[string]string
+		want string
+	}{
+		{"explicit status bucket wins", map[string]string{
+			"CARLOS_STATUS_BUCKET": "status-bucket", "CARLOS_DEPLOYMENT_BUCKET": "deploy-bucket"}, "status-bucket"},
+		{"falls back to deployment bucket when status unset", map[string]string{
+			"CARLOS_DEPLOYMENT_BUCKET": "deploy-bucket"}, "deploy-bucket"},
+		{"neither set is still neither set", map[string]string{}, ""},
+		{"deployment dir gives no fallback (S3-only)", map[string]string{
+			"CARLOS_DEPLOYMENT_DIR": "/data/deploy"}, ""},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := resolveStatusBucket(env(c.env)); got != c.want {
+				t.Errorf("resolveStatusBucket(%v) = %q, want %q", c.env, got, c.want)
+			}
+		})
+	}
+}
+
+// ---- Task 8: statusTick — the loop's pure part -----------------------------
+
+// TestStatusTickWritesBoxAndPublishesOnlyWhenAsked is the plan's Step-1 test:
+// statusTick against a DirStore + fixture registry must always land the
+// box's own snapshot under status/boxes/, but only land the merged
+// status/fleet.json (+ the embedded page assets PublishFleet ships beside
+// it) when publish=true — publish=false is the "another box holds the
+// lease" tick, which must still self-report without touching the fleet-wide
+// objects.
+func TestStatusTickWritesBoxAndPublishesOnlyWhenAsked(t *testing.T) {
+	reg, err := registry.Open(filepath.Join(t.TempDir(), "registry.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.Upsert(registry.Route{Host: "a.example.com", Kind: "static"}); err != nil {
+		t.Fatal(err)
+	}
+
+	store := release.NewDirStore(t.TempDir())
+	probes := status.Probes{MachineID: "test-machine"}
+	ctx := context.Background()
+
+	if err := statusTick(ctx, store, reg, probes, false); err != nil {
+		t.Fatalf("statusTick (publish=false): %v", err)
+	}
+	boxes, err := store.List(ctx, "status/boxes/")
+	if err != nil {
+		t.Fatalf("List status/boxes/: %v", err)
+	}
+	if len(boxes) != 1 {
+		t.Fatalf("status/boxes/ = %v, want exactly one snapshot", boxes)
+	}
+	if _, _, err := store.Get(ctx, "status/fleet.json"); err == nil {
+		t.Error("publish=false must not write status/fleet.json")
+	}
+
+	if err := statusTick(ctx, store, reg, probes, true); err != nil {
+		t.Fatalf("statusTick (publish=true): %v", err)
+	}
+	for _, key := range []string{"status/fleet.json", "status/index.html", "status/status.css"} {
+		if _, _, err := store.Get(ctx, key); err != nil {
+			t.Errorf("publish=true must write %s: %v", key, err)
+		}
+	}
+	// The box snapshot count must stay at one: the second tick republishes
+	// the SAME box's key (WriteBox is last-writer-wins on the label), not a
+	// second file.
+	boxes, err = store.List(ctx, "status/boxes/")
+	if err != nil {
+		t.Fatalf("List status/boxes/ after publish tick: %v", err)
+	}
+	if len(boxes) != 1 {
+		t.Errorf("status/boxes/ = %v after second tick, want still exactly one snapshot", boxes)
+	}
+}
+
+// TestWrapListeningProbeNullsUnitBackedSockets is fix round 1's regression
+// test: listeningProbe's raw /proc/net/unix read is confidently WRONG for
+// systemd-socket-activated (registry.BackingUnit) routes, since the
+// carlos-app@.socket unit holds the kernel-level listener open at all times
+// regardless of whether the paired service is actually awake — so a raw
+// probe would report "awake" forever for a sleeping unit-backed tenant. This
+// exercises the pure seam (unitBackedSockets + wrapListeningProbe) statusLoop
+// wires together, with a stand-in raw probe standing in for
+// /proc/net/unix's "yes, bound" answer on both sockets — exactly what a real
+// kernel-table read would say, since the unit's socket is always bound.
+func TestWrapListeningProbeNullsUnitBackedSockets(t *testing.T) {
+	routes := []registry.Route{
+		{Host: "exec-app", Kind: "instance", Hibernate: true, Socket: "/run/carlos/exec-app.sock"},
+		{Host: "unit-app", Kind: "instance", Hibernate: true, Socket: "/run/carlos/apps/unit-app.sock", Backing: registry.BackingUnit},
+	}
+
+	// rawAlwaysListening stands in for listeningProbe: both sockets read as
+	// bound/listening, which is the honest kernel-table answer for BOTH
+	// routes here (the unit-backed one's systemd .socket unit never closes
+	// its listener) — the wrapper's job is to know that answer can't be
+	// trusted for the unit-backed one.
+	rawAlwaysListening := func(string) *bool { v := true; return &v }
+	wrapped := wrapListeningProbe(unitBackedSockets(routes), rawAlwaysListening)
+
+	if got := wrapped(routes[0].Socket); got == nil || !*got {
+		t.Errorf("exec-backed socket must pass through to the raw probe unchanged, got %v", got)
+	}
+	if got := wrapped(routes[1].Socket); got != nil {
+		t.Errorf("unit-backed socket must report nil (unknown), got %v — its .socket unit's always-open listener can't distinguish awake from asleep", got)
+	}
+
+	// One level up, the observable effect on a published snapshot: CollectBox
+	// nulls the WHOLE box's Awake/Asleep pair the instant any hibernating
+	// route's Listening call returns nil (snapshot.go's partial-knowledge
+	// rule — "some known, some not" publishes as null, never a partial
+	// count). So even though the exec-backed route's own state IS known
+	// here, the box-wide totals still come back nil because the unit-backed
+	// route's is not. That's the correct, if blunt, behavior this fix
+	// produces: a box carrying even one systemd-socket-activated hibernating
+	// tenant can't yet publish a trustworthy awake/asleep split at all.
+	b := status.CollectBox(routes, status.Probes{MachineID: "m", Listening: wrapped}, time.Now())
+	if b.Routes.Awake != nil || b.Routes.Asleep != nil {
+		t.Errorf("box awake=%v asleep=%v, want both nil: one unit-backed hibernating route must null the whole box's counts, not just its own", b.Routes.Awake, b.Routes.Asleep)
 	}
 }
 
