@@ -5,10 +5,12 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/carlosframework/platform/internal/domains"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/status"
@@ -290,6 +292,61 @@ func TestWrapListeningProbeNullsUnitBackedSockets(t *testing.T) {
 	b := status.CollectBox(routes, status.Probes{MachineID: "m", Listening: wrapped}, time.Now())
 	if b.Routes.Awake != nil || b.Routes.Asleep != nil {
 		t.Errorf("box awake=%v asleep=%v, want both nil: one unit-backed hibernating route must null the whole box's counts, not just its own", b.Routes.Awake, b.Routes.Asleep)
+	}
+}
+
+// ---- domains: the reconcile loop's pure config builder ----------------------
+
+// TestDomainsTickConfig pins the env contract: PLATFORM_APPS_DOMAIN unset
+// means a zero Config (Reconcile is inert on it — the feature does not
+// exist); set means every seam is populated, with PLATFORM_EDGE_IPS parsed
+// comma-separated and the box's public IP as the fallback. When NO edge IP
+// is known at all, Resolve stays nil: with nothing to compare against,
+// "pointing" vs "elsewhere" would be a guess, and unknowns are never guessed.
+func TestDomainsTickConfig(t *testing.T) {
+	env := func(m map[string]string) func(string) string {
+		return func(k string) string { return m[k] }
+	}
+
+	if got := domainsTickConfig(env(map[string]string{}), "9.9.9.9"); !reflect.DeepEqual(got, domains.Config{}) {
+		t.Errorf("unset PLATFORM_APPS_DOMAIN: config = %+v, want zero", got)
+	}
+
+	got := domainsTickConfig(env(map[string]string{
+		"PLATFORM_APPS_DOMAIN": "oncarlos.test",
+		"PLATFORM_EDGE_IPS":    "203.0.113.7, 198.51.100.9",
+		"CARLOS_DATA_DIR":      "/custom",
+	}), "9.9.9.9")
+	if got.AppsDomain != "oncarlos.test" {
+		t.Errorf("AppsDomain = %q", got.AppsDomain)
+	}
+	if !reflect.DeepEqual(got.EdgeIPs, []string{"203.0.113.7", "198.51.100.9"}) {
+		t.Errorf("EdgeIPs = %v, want the parsed PLATFORM_EDGE_IPS (public IP must not override an explicit list)", got.EdgeIPs)
+	}
+	if got.AcmeDir != filepath.Join("/custom", "acme") {
+		t.Errorf("AcmeDir = %q, want the edge's cache dir under CARLOS_DATA_DIR", got.AcmeDir)
+	}
+	if got.Resolve == nil || got.Now == nil {
+		t.Error("Resolve/Now seams not populated on a configured deployment")
+	}
+
+	// No explicit edge IPs: the box's own public IP (IMDS) is the default.
+	got = domainsTickConfig(env(map[string]string{"PLATFORM_APPS_DOMAIN": "oncarlos.test"}), "9.9.9.9")
+	if !reflect.DeepEqual(got.EdgeIPs, []string{"9.9.9.9"}) {
+		t.Errorf("EdgeIPs = %v, want the public-IP fallback", got.EdgeIPs)
+	}
+	if got.AcmeDir != filepath.Join("/data", "acme") {
+		t.Errorf("AcmeDir = %q, want the /data default", got.AcmeDir)
+	}
+
+	// No edge IPs knowable at all: DNS stamping stands down (Resolve nil),
+	// but minting still runs — the domain still works, only health is unknown.
+	got = domainsTickConfig(env(map[string]string{"PLATFORM_APPS_DOMAIN": "oncarlos.test"}), "")
+	if got.EdgeIPs != nil || got.Resolve != nil {
+		t.Errorf("no known edge IPs: EdgeIPs = %v Resolve nil? %v — stamping must stand down, not guess", got.EdgeIPs, got.Resolve == nil)
+	}
+	if got.AppsDomain != "oncarlos.test" {
+		t.Error("minting must stay configured even without edge IPs")
 	}
 }
 
