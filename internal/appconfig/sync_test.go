@@ -741,6 +741,179 @@ func TestSyncRefusesToReplaceStagedFileWhenAppHasNoDefaultBundle(t *testing.T) {
 	}
 }
 
+// Round-2 review, IMPORTANT: the no-default guard must not freeze a route on
+// the file SYNC ITSELF wrote. "A non-empty file exists" is not evidence a
+// human staged it — after pass 1 it is evidence of pass 1 — so the guard is
+// keyed on KEY LOSS instead: it refuses only when the file on disk holds keys
+// the merged render would drop. Same keys with different values, and supersets
+// of what is on disk, converge freely.
+func TestSyncEnvironmentOnlyAppKeepsConvergingAfterItsOwnFirstWrite(t *testing.T) {
+	s := release.NewDirStore(t.TempDir())
+	ctx := context.Background()
+	reg := testRegistry(t)
+	envDir := t.TempDir()
+	priv, _, err := GenerateKey()
+	if err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+	privKey, err := ParsePrivateKey(priv, "test")
+	if err != nil {
+		t.Fatalf("ParsePrivateKey: %v", err)
+	}
+	// No config.json for this app, ever — only a named bundle.
+	if err := SaveEnvironment(ctx, s, "bab", "keymail", "demo", map[string]Var{
+		"LOG_LEVEL": {Kind: "env", Value: "debug"},
+	}, nil); err != nil {
+		t.Fatalf("SaveEnvironment: %v", err)
+	}
+	if err := reg.Upsert(registry.Route{
+		Host: "fresh.example.com", Kind: "instance", App: "keymail", Account: "bab", Status: "ready",
+		Backing: registry.BackingUnit, Environment: "demo",
+	}); err != nil {
+		t.Fatalf("Upsert: %v", err)
+	}
+	var restarted []string
+	restart := func(h string) error { restarted = append(restarted, h); return nil }
+	if err := Sync(ctx, reg, s, privKey, envDir, restart); err != nil {
+		t.Fatalf("Sync (pass 1): %v", err)
+	}
+	path := filepath.Join(envDir, "fresh.example.com.env")
+	if got, err := os.ReadFile(path); err != nil || string(got) != "LOG_LEVEL=debug\n" {
+		t.Fatalf("pass 1: env = %q, err = %v; want LOG_LEVEL=debug", got, err)
+	}
+
+	// The operator edits the bundle: one value changed, one key added.
+	if err := SaveEnvironment(ctx, s, "bab", "keymail", "demo", map[string]Var{
+		"LOG_LEVEL": {Kind: "env", Value: "trace"},
+		"NEW":       {Kind: "env", Value: "1"},
+	}, nil); err != nil {
+		t.Fatalf("SaveEnvironment (edit): %v", err)
+	}
+	restarted = nil
+	if err := Sync(ctx, reg, s, privKey, envDir, restart); err != nil {
+		t.Fatalf("Sync (pass 2): %v", err)
+	}
+	got, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("pass 2: read env: %v", err)
+	}
+	if string(got) != "LOG_LEVEL=trace\nNEW=1\n" {
+		t.Fatalf("pass 2: env = %q, want the edited bundle to converge", got)
+	}
+	if len(restarted) != 1 || restarted[0] != "fresh.example.com" {
+		t.Fatalf("pass 2: restarted = %v, want exactly [fresh.example.com]", restarted)
+	}
+}
+
+// A file this pass cannot parse is content whose keys are unknown, so it is
+// impossible to prove nothing would be lost — assume the worst and refuse,
+// same direction as the guard's other cases.
+func TestSyncRefusesToReplaceAnUnparseableFileWhenAppHasNoDefaultBundle(t *testing.T) {
+	s := release.NewDirStore(t.TempDir())
+	ctx := context.Background()
+	reg := testRegistry(t)
+	envDir := t.TempDir()
+	priv, _, err := GenerateKey()
+	if err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+	privKey, err := ParsePrivateKey(priv, "test")
+	if err != nil {
+		t.Fatalf("ParsePrivateKey: %v", err)
+	}
+	if err := SaveEnvironment(ctx, s, "bab", "keymail", "demo", map[string]Var{
+		"LOG_LEVEL": {Kind: "env", Value: "debug"},
+	}, nil); err != nil {
+		t.Fatalf("SaveEnvironment: %v", err)
+	}
+	if err := reg.Upsert(registry.Route{
+		Host: "odd.example.com", Kind: "instance", App: "keymail", Account: "bab", Status: "ready",
+		Backing: registry.BackingUnit, Environment: "demo",
+	}); err != nil {
+		t.Fatalf("Upsert: %v", err)
+	}
+	junk := "this file is not KEY=value at all\n"
+	path := filepath.Join(envDir, "odd.example.com.env")
+	if err := os.WriteFile(path, []byte(junk), 0o600); err != nil {
+		t.Fatalf("stage junk env file: %v", err)
+	}
+	var restarted []string
+	if err := Sync(ctx, reg, s, privKey, envDir, func(h string) error {
+		restarted = append(restarted, h)
+		return nil
+	}); err != nil {
+		t.Fatalf("Sync: %v", err)
+	}
+	got, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read env: %v", err)
+	}
+	if string(got) != junk {
+		t.Fatalf("env = %q, want an unparseable file left untouched", got)
+	}
+	if len(restarted) != 0 {
+		t.Fatalf("restarted = %v, want none", restarted)
+	}
+}
+
+// Known limitation of the key-loss gate, pinned so it is not a surprise:
+// while an app has NO default bundle, REMOVING a key from its environment
+// bundle looks exactly like the truncation hazard (a key on disk that the
+// render drops) and is refused. The refusal names both escapes — put the
+// remaining config in a default bundle, or delete the file. It self-heals the
+// moment a default bundle exists, which is the migration this guard is for.
+func TestSyncEnvOnlyKeyRemovalIsRefusedUntilADefaultBundleExists(t *testing.T) {
+	s := release.NewDirStore(t.TempDir())
+	ctx := context.Background()
+	reg := testRegistry(t)
+	envDir := t.TempDir()
+	priv, _, err := GenerateKey()
+	if err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+	privKey, err := ParsePrivateKey(priv, "test")
+	if err != nil {
+		t.Fatalf("ParsePrivateKey: %v", err)
+	}
+	if err := SaveEnvironment(ctx, s, "bab", "keymail", "demo", map[string]Var{
+		"KEEP": {Kind: "env", Value: "1"},
+		"GONE": {Kind: "env", Value: "2"},
+	}, nil); err != nil {
+		t.Fatalf("SaveEnvironment: %v", err)
+	}
+	if err := reg.Upsert(registry.Route{
+		Host: "shrink.example.com", Kind: "instance", App: "keymail", Account: "bab", Status: "ready",
+		Backing: registry.BackingUnit, Environment: "demo",
+	}); err != nil {
+		t.Fatalf("Upsert: %v", err)
+	}
+	if err := Sync(ctx, reg, s, privKey, envDir, func(string) error { return nil }); err != nil {
+		t.Fatalf("Sync (pass 1): %v", err)
+	}
+	path := filepath.Join(envDir, "shrink.example.com.env")
+	if _, err := UnsetEnvironment(ctx, s, "bab", "keymail", "demo", []string{"GONE"}); err != nil {
+		t.Fatalf("UnsetEnvironment: %v", err)
+	}
+	if err := Sync(ctx, reg, s, privKey, envDir, func(string) error { return nil }); err != nil {
+		t.Fatalf("Sync (pass 2): %v", err)
+	}
+	if got, _ := os.ReadFile(path); string(got) != "GONE=2\nKEEP=1\n" {
+		t.Fatalf("env = %q, want the removal refused while the app has no default bundle", got)
+	}
+	// The moment a default bundle exists the app is bucket-managed and the
+	// merged render is authoritative — the removal lands, no operator
+	// intervention beyond the import the refusal asked for.
+	if err := SetEnv(ctx, s, "bab", "keymail", map[string]string{"KEEP": "1"}); err != nil {
+		t.Fatalf("SetEnv: %v", err)
+	}
+	if err := Sync(ctx, reg, s, privKey, envDir, func(string) error { return nil }); err != nil {
+		t.Fatalf("Sync (pass 3): %v", err)
+	}
+	if got, _ := os.ReadFile(path); string(got) != "KEEP=1\n" {
+		t.Fatalf("env = %q, want the removal to land once a default bundle exists", got)
+	}
+}
+
 func TestSyncMergedRenderIsAuthoritativeOnceADefaultBundleExists(t *testing.T) {
 	// The other side of the guard above: once the app HAS a config.json —
 	// even one with every var unset — the operator has adopted bucket config

@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 
 	"github.com/carlosframework/platform/internal/registry"
@@ -57,8 +58,8 @@ func Sync(ctx context.Context, reg *registry.Registry, s release.Store, priv *ec
 		// defaultMissing marks a bound route's merged view as the named
 		// bundle ALONE, because the app has no config.json at all. Such a
 		// render is not an overlay, it is a wholesale replacement, so
-		// syncHost refuses to let it overwrite a non-empty file (see its doc
-		// comment; 2026-08-02 review, CRITICAL 1).
+		// syncHost refuses to let it drop keys the file on disk already holds
+		// (see its doc comment; 2026-08-02 review, CRITICAL 1 and round 2).
 		defaultMissing bool
 	}
 	resolved := map[groupKey]resolution{}
@@ -228,6 +229,42 @@ func reap(routes []registry.Route, envDir string) {
 	}
 }
 
+// lostKeys reports which var names the file on disk holds that the manifest
+// about to replace it does not, sorted; parsed is false if cur is not
+// KEY=value throughout, in which case lost is meaningless and the caller must
+// treat the file as unsafe to overwrite.
+//
+// It compares against m.Vars rather than the rendered bytes on purpose: the
+// render is what the caller is deciding whether to WRITE, and this decision
+// has to be made before rendering (a refused route must never reach the
+// render-diff-write-restart path at all). RenderEnv emits exactly one
+// KEY=value line per var, so the two key sets are the same by construction.
+//
+// Blank lines and #-comments are ignored, matching how systemd's
+// EnvironmentFile reads these files: they carry no configuration, so their
+// loss is not the loss this guard exists to prevent. Anything else without an
+// "=" and a non-empty name makes the whole file unparseable rather than
+// silently skipped — a line this function does not understand may well be a
+// var, and guessing it is not is the unsafe direction.
+func lostKeys(cur []byte, m *Manifest) (lost []string, parsed bool) {
+	for _, line := range strings.Split(string(cur), "\n") {
+		s := strings.TrimSpace(line)
+		if s == "" || strings.HasPrefix(s, "#") {
+			continue
+		}
+		name, _, ok := strings.Cut(s, "=")
+		name = strings.TrimSpace(name)
+		if !ok || name == "" {
+			return nil, false
+		}
+		if _, kept := m.Vars[name]; !kept {
+			lost = append(lost, name)
+		}
+	}
+	sort.Strings(lost)
+	return lost, true
+}
+
 // syncable mirrors release.adoptable: lifecycle-managed instances of a
 // known app, excluding platform-minted alias routes (an alias shares its
 // canonical route's process and therefore its canonical route's config —
@@ -269,20 +306,48 @@ func syncHost(rt registry.Route, m *Manifest, defaultMissing bool, priv *ecdh.Pr
 	// render the override bundle ALONE — so the documented migration step
 	// (create a small override, bind the routes) would replace every var a
 	// hand-staged file holds with just the override's, as root, and restart
-	// the unit. Three states, deliberately:
+	// the unit.
+	//
+	// The test is KEY LOSS, not "a non-empty file exists" (round-2 review):
+	// after this function's own first write the file is non-empty, so the
+	// cruder test refused to replace content Sync itself authored and froze
+	// the route forever. Losing keys is the actual hazard; a changed value or
+	// an added key is ordinary convergence. It also self-heals — the moment
+	// the missing keys exist in a bundle, nothing is lost and the route
+	// converges with no further intervention.
 	//
 	//   - default bundle EXISTS (even with zero vars): the operator has
 	//     adopted bucket config for this app, the merged render is
-	//     authoritative, nothing below is skipped.
-	//   - default MISSING, non-empty file on disk: refuse this route, loudly,
-	//     every pass. The file is not ours to replace yet.
-	//   - default MISSING, nothing (or an empty file) on disk: nothing to
-	//     lose — a fresh route renders the environment alone.
+	//     authoritative, and none of this applies.
+	//   - default MISSING and the file holds keys the render drops: refuse
+	//     this route, loudly, every pass. Those keys are not ours to delete.
+	//   - default MISSING and nothing is lost (including an empty or absent
+	//     file): converge.
+	//
+	// Known limitation, accepted with the ruling: while an app has no default
+	// bundle, REMOVING a key from its environment bundle is indistinguishable
+	// from the truncation hazard and is refused. The message names both ways
+	// out. A "# managed by carlos" marker line would separate the two cases
+	// properly, at the cost of changing the rendered file format.
 	if defaultMissing && existed && len(cur) > 0 {
-		fmt.Printf("  %s: environment %q is bound but %s has no default config bundle, so the merged view is that environment ALONE — "+
-			"refusing to replace the existing %s with it; import the staged config first (`carlos env set -app %s KEY=value ...`), "+
-			"then this route converges on the next pass\n", rt.Host, rt.Environment, rt.App, path, rt.App)
-		return
+		lost, parsed := lostKeys(cur, m)
+		switch {
+		case !parsed:
+			// Unparseable content has unknown keys, so nothing here can prove
+			// the render drops none of them. Assume the worst — this guard's
+			// whole job is to be wrong in the safe direction.
+			fmt.Printf("  %s: environment %q is bound but %s has no default config bundle, so the merged view is that environment ALONE — "+
+				"refusing to replace %s, which this pass cannot parse as KEY=value and so cannot prove is safe to overwrite; "+
+				"import its config (`carlos env set -app %s KEY=value ...`) or remove the file\n",
+				rt.Host, rt.Environment, rt.App, path, rt.App)
+			return
+		case len(lost) > 0:
+			fmt.Printf("  %s: environment %q is bound but %s has no default config bundle, so the merged view is that environment ALONE — "+
+				"refusing to drop %d var(s) already in %s (%s); import them (`carlos env set -app %s KEY=value ...`) "+
+				"and this route converges on the next pass, or remove the file if it is dead\n",
+				rt.Host, rt.Environment, rt.App, len(lost), path, strings.Join(lost, ", "), rt.App)
+			return
+		}
 	}
 	rendered, err := RenderEnv(m, priv)
 	if err != nil {

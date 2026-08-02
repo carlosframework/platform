@@ -495,7 +495,9 @@ func runRoute(args []string) {
 				// half-owned column would be the worst of both.
 				envVerdicts[i] = envVerdict{rt: rt, from: from, kind: ePlatformOwned, note: "Platform+Canary route — its whole row is rebuilt by the domains\n" +
 					"reconciler's canary-minting pass (internal/domains/reconcile.go) whenever that pass's `followed`\n" +
-					"check goes false, from values it derives itself. This verb does not own this row"}
+					"check goes false, from values it derives itself. This verb does not own this row.\n" +
+					"A binding already on such a route (made before this rail existed) survives re-mints and cannot be\n" +
+					"cleared here either: `carlos remove " + rt.Host + "` and let the next reconcile pass re-mint it clean"}
 			case envClear:
 				envVerdicts[i] = envVerdict{rt: rt, from: from, kind: eWillWrite}
 			default:
