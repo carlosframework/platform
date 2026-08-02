@@ -1,6 +1,7 @@
 package console
 
 import (
+	"encoding/json"
 	"testing"
 	"time"
 
@@ -174,33 +175,142 @@ func TestMaterializeGivesANewAccountTheManifestOwner(t *testing.T) {
 	}
 }
 
-// The upgrade path, and the one the flagship is actually in: the account was
-// materialized by a console that had no idea manifests could name an owner, so
-// the row exists and nobody owns it. The catch-up must reach it — otherwise the
-// fix only helps accounts created after the deploy, and the two that prompted
-// it stay unreachable.
-func TestMaterializeAdoptsTheOwnerOfAnAccountItAlreadyKnows(t *testing.T) {
+// THE MANIFEST IS NOT WRITE-ONCE, and the owner is only adopted at BIRTH.
+//
+// `MintAccount` claims the object with a create-only Put, but that is a
+// convention of one code path, not a property of the object: release.Store.Put
+// takes its ifMatch from the caller, the deployment bucket has no Object Lock,
+// and the host IAM role holds unconditional s3:PutObject over the whole bucket
+// with nothing excluding accounts/*/account.json. So anyone who can write to
+// the bucket can REWRITE a live account's manifest.
+//
+// If materialization adopted an owner on any pass, that rewrite would be an
+// authority grant: name yourself owner of a vacant account, wait for the next
+// console start or `console member` invocation — both run this pass — and you
+// hold owner over a live account with its apps in it. That is a genuine
+// widening of the trust model, not something bucket write access already
+// implied: forging a channel pointer needs CARLOS_RELEASE_KEY, which most
+// bucket-writers do not have, and this path needs no key at all.
+//
+// The transactional vacancy check in AdoptManifestOwner does not help here. It
+// is TOCTOU-safe, but the account was LEGITIMATELY vacant; the manifest is what
+// changed afterwards.
+//
+// So adoption happens once, when the console first creates the account row, and
+// never again. Safe now that -owner is required at create time: manifests are
+// born with their owner.
+func TestMaterializeNeverAdoptsAnOwnerAddedToAManifestAfterTheFact(t *testing.T) {
 	st := openTestStore(t)
 	rel := release.NewDirStore(t.TempDir())
 	ctx := t.Context()
 	now := time.Unix(1700000000, 0)
 
-	id, sqid, err := domains.MintAccount(ctx, rel, "Keymail", "paul@keymail.dev", now)
+	// A legitimately vacant account: an old manifest, from before `owner`.
+	if err := WriteAccountManifest(ctx, rel, 42, domains.Sqid(42), "Kass", now); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := MaterializeAccounts(ctx, rel, st); err != nil || n != 1 {
+		t.Fatalf("materialized %d (%v), want 1", n, err)
+	}
+	if members, _ := st.Members(42); len(members) != 0 {
+		t.Fatalf("Members = %+v, want the account vacant to begin with", members)
+	}
+
+	// Somebody with plain bucket write access — no signing key — rewrites the
+	// manifest naming themselves.
+	rewriteManifest(t, rel, 42, "attacker@keymail.dev")
+	// This pass runs on every console start and before every `console member`.
+	if _, err := MaterializeAccounts(ctx, rel, st); err != nil {
+		t.Fatal(err)
+	}
+	if role, _ := st.Role(42, "attacker@keymail.dev"); role != "" {
+		t.Errorf("a rewritten manifest granted %q over a live account — bucket write became "+
+			"console authority, with no signing key involved", role)
+	}
+	if members, _ := st.Members(42); len(members) != 0 {
+		t.Errorf("Members = %+v, want the account still vacant", members)
+	}
+}
+
+// The same rule stated the other way, and the case an operator will actually
+// hit: an owner added to a manifest AFTER the account first materialized is
+// deliberately not adopted, however well-meant. The operator path for that is
+// `console member -add <address> <sqid> -role owner`, which is box-side
+// authority rather than bucket-side.
+func TestMaterializeLeavesALateManifestOwnerToTheOperator(t *testing.T) {
+	st := openTestStore(t)
+	rel := release.NewDirStore(t.TempDir())
+	ctx := t.Context()
+	now := time.Unix(1700000000, 0)
+
+	if err := WriteAccountManifest(ctx, rel, 42, domains.Sqid(42), "Kass", now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := MaterializeAccounts(ctx, rel, st); err != nil {
+		t.Fatal(err)
+	}
+	rewriteManifest(t, rel, 42, "paul@keymail.dev")
+	if _, err := MaterializeAccounts(ctx, rel, st); err != nil {
+		t.Fatal(err)
+	}
+	if role, _ := st.Role(42, "paul@keymail.dev"); role != RoleOwner {
+		// The box-side verb is what fills it, and it still works.
+		if err := st.AddMember(42, "paul@keymail.dev", RoleOwner, now); err != nil {
+			t.Fatal(err)
+		}
+	} else {
+		t.Error("a late manifest owner was adopted — the manifest is not write-once, " +
+			"so that is a standing grant anyone with bucket write can issue")
+	}
+}
+
+// THE COUPLING TEST. Once an owner exists, the only thing standing between "the
+// operator removed them" and "the manifest puts them back" is that the account
+// never becomes vacant again — and that is enforced by lastOwnerGuard, which
+// lives in member removal, not here. This diff leans on that guard implicitly;
+// exercising it end to end means a future change to removal (or to account
+// deletion) cannot silently reopen the adoption path.
+func TestARemovedOwnerIsNeverRegrantedByTheManifest(t *testing.T) {
+	st := openTestStore(t)
+	rel := release.NewDirStore(t.TempDir())
+	ctx := t.Context()
+	now := time.Unix(1700000000, 0)
+
+	id, _, err := domains.MintAccount(ctx, rel, "Kass", "paul@keymail.dev", now)
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Materialized by the old code: a row, no members.
-	if _, err := st.EnsureAccount(id, sqid, "Keymail", now); err != nil {
+	if _, err := MaterializeAccounts(ctx, rel, st); err != nil {
 		t.Fatal(err)
 	}
-
-	// Nothing NEW is materialized — the count is accounts, not memberships —
-	// but the vacancy is filled.
-	if n, err := MaterializeAccounts(ctx, rel, st); err != nil || n != 0 {
-		t.Fatalf("materialized %d (%v), want 0 new accounts", n, err)
-	}
 	if role, _ := st.Role(id, "paul@keymail.dev"); role != RoleOwner {
-		t.Errorf("role = %q, want owner — an already-materialized ownerless account was left stranded", role)
+		t.Fatalf("role = %q, want the manifest owner adopted at birth", role)
+	}
+
+	// Link one: the account cannot be emptied. Removing the last owner is
+	// refused, so there is no vacancy for a re-read to fill.
+	if err := st.RemoveMember(id, "paul@keymail.dev"); err == nil {
+		t.Fatal("removed the last owner — the account is now vacant and the manifest can refill it")
+	}
+
+	// Link two: with ownership transferred, the original CAN be removed — and
+	// must stay removed across every subsequent pass, forever.
+	if err := st.AddMember(id, "successor@keymail.dev", RoleOwner, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.RemoveMember(id, "paul@keymail.dev"); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 3; i++ {
+		if _, err := MaterializeAccounts(ctx, rel, st); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if role, _ := st.Role(id, "paul@keymail.dev"); role != "" {
+		t.Errorf("the removed owner came back as %q — the manifest is behaving as a standing grant", role)
+	}
+	if role, _ := st.Role(id, "successor@keymail.dev"); role != RoleOwner {
+		t.Errorf("successor role = %q, want owner", role)
 	}
 }
 
@@ -270,6 +380,31 @@ func TestMaterializeLeavesAnOwnerlessManifestOwnerless(t *testing.T) {
 	}
 	if members, _ := st.Members(42); len(members) != 0 {
 		t.Errorf("Members = %+v, want nobody — inventing an owner is minting authority from nothing", members)
+	}
+}
+
+// rewriteManifest overwrites a live account manifest with one naming owner —
+// what a bucket-writer does, and the thing MintAccount's create-only Put does
+// NOT prevent anyone else from doing. The etag is read and passed because the
+// DirStore emulates compare-and-swap; S3 has no such constraint at all, so a
+// caller holding s3:PutObject simply writes the object.
+func rewriteManifest(t *testing.T, rel release.Store, id int64, owner string) {
+	t.Helper()
+	ctx := t.Context()
+	sqid := domains.Sqid(id)
+	key := domains.AccountManifestKey(sqid)
+	_, etag, err := rel.Get(ctx, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := json.Marshal(domains.AccountManifest{
+		ID: id, Sqid: sqid, Name: "Kass", Owner: owner, CreatedAt: time.Unix(1700000000, 0).UTC(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rel.Put(ctx, key, body, etag); err != nil {
+		t.Fatal(err)
 	}
 }
 

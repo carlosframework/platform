@@ -379,9 +379,6 @@ func TestAdoptManifestOwnerOnlyEverFillsAVacancy(t *testing.T) {
 	if _, err := st.EnsureAccount(3, "bac", "Kass", now); err != nil {
 		t.Fatal(err)
 	}
-	if owned, err := st.HasOwner(3); err != nil || owned {
-		t.Fatalf("HasOwner(fresh) = %v %v, want false", owned, err)
-	}
 	adopted, err := st.AdoptManifestOwner(3, "paul@keymail.dev", now)
 	if err != nil || !adopted {
 		t.Fatalf("AdoptManifestOwner = %v %v, want it to fill the vacancy", adopted, err)

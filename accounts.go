@@ -143,8 +143,19 @@ func runAccountsCreate(args []string) {
 	// Said out loud because the ordering is not obvious and the operator has
 	// just been bitten by its absence: the membership appears when the console
 	// next reads the bucket, not when this command returns.
-	fmt.Printf("\n%s becomes an owner when the console next materializes accounts from the\n"+
-		"bucket (on start, and before every `console member` command). Nothing else to run.\n", ownerAddr)
+	//
+	// "the FIRST time" is exact, not loose wording. The console adopts a
+	// manifest's owner only on the pass that first creates its own row for the
+	// account, because the manifest is not write-once — anyone with bucket write
+	// access can rewrite it, and adopting on later passes would turn that into a
+	// standing authority grant needing no signing key. Editing this field
+	// afterwards will NOT move ownership; `console member -add` is the verb for
+	// that, and it is box-side for exactly that reason.
+	fmt.Printf("\n%s becomes an owner the first time the console materializes this account\n"+
+		"from the bucket (on start, and before every `console member` command). Nothing\n"+
+		"else to run. Editing the manifest's owner LATER grants nothing — use\n"+
+		"`console member -add <address> %s -role owner` to change ownership after this.\n",
+		ownerAddr, sqid)
 }
 
 func runAccountsList(args []string) {

@@ -63,11 +63,30 @@ were migrated into had no members — and membership *is* authorization, so
 the operator could not open either of them in the console. The manifest now
 carries the intended first owner and the console's materialization pass
 turns it into an owner membership. The field is **additive**: absent means
-ownerless, which is what every earlier manifest is and stays. It fills a
-**vacancy only** — an account that already has an owner is left untouched,
-because the manifest is written once and re-read on every console start, and
-an instruction re-applied forever is a standing grant, not a creation
-record. `-owner` is required on `accounts create`.
+ownerless, which is what every earlier manifest is and stays. `-owner` is
+required on `accounts create`, so manifests are born carrying their owner.
+
+**Adopted at birth only.** The console applies `owner` on the pass that first
+creates its own row for the account, and never again. The manifest is **not
+write-once**: `MintAccount` claims it with a create-only `Put`, but that is a
+convention of one code path, not a property of the object — `Store.Put` takes
+its `ifMatch` from the caller, the bucket has no Object Lock, and the host IAM
+role holds unconditional `s3:PutObject` across it. Adopting on any later pass
+would make rewriting that object an authority grant: name yourself owner of a
+vacant account, wait for the next console start or `console member` call, and
+you own a live account. That is a genuine widening — forging a channel pointer
+needs `CARLOS_RELEASE_KEY`, this would need no key at all.
+
+The trade-off is accepted and explicit: **an owner added to a manifest after
+first materialization is not adopted**, and an account that materialized
+ownerless stays ownerless. Changing ownership is `console member -add
+<address> <sqid> -role owner` — box-side authority, which is the point.
+
+Once an owner exists, they cannot be silently re-granted after removal
+either, and that rests on `lastOwnerGuard`: the account can never return to
+vacancy, so there is nothing for a re-read to fill. That coupling is
+exercised end to end by a test, so a future change to member removal or
+account deletion cannot quietly reopen the path.
 
 This is also why the owner lives in the bucket rather than in a flag that
 tells the operator to run `console member -add` afterwards: the carlos binary

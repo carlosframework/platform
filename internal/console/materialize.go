@@ -52,27 +52,15 @@ func MaterializeAccounts(ctx context.Context, s release.Store, st *Store) (int, 
 		}
 		// Cheap short-circuit, and the reason a steady-state pass does no
 		// writes and no object reads at all: the console usually already knows
-		// every account, AND somebody owns it.
+		// every account.
 		//
-		// "and somebody owns it" is not belt-and-braces — it is the upgrade path
-		// for a live failure. The flagship materialized kass's and keymail's
-		// accounts with a console that had no notion of a manifest owner, so
-		// their rows exist with no members and the operator could not open
-		// either. Short-circuiting on existence alone would leave exactly those
-		// two accounts stranded forever, and fix only accounts created after the
-		// deploy.
-		existing, err := st.AccountBySqid(sqid)
-		if err != nil {
+		// This is ALSO the security boundary for the owner field, so it must
+		// stay an unconditional "already known, stop here". See materializeOwner
+		// for why an account the console has seen before is never revisited.
+		if a, err := st.AccountBySqid(sqid); err != nil {
 			return n, err
-		}
-		if existing != nil {
-			owned, err := st.HasOwner(existing.ID)
-			if err != nil {
-				return n, err
-			}
-			if owned {
-				continue
-			}
+		} else if a != nil {
+			continue
 		}
 		body, _, err := s.Get(ctx, key)
 		if err != nil {
@@ -93,21 +81,20 @@ func MaterializeAccounts(ctx context.Context, s release.Store, st *Store) (int, 
 		if created.IsZero() {
 			created = time.Now()
 		}
-		if existing == nil {
-			added, err := st.EnsureAccount(m.ID, m.Sqid, m.Name, created)
-			if err != nil {
-				return n, err
-			}
-			if !added {
-				// The sqid was free but the id was not: some other row already
-				// holds it. Loud, because two accounts cannot share an id and one
-				// of these two is wrong.
-				log.Printf("console: did not materialize %s: account id %d is already taken here", key, m.ID)
-				continue
-			}
-			log.Printf("console: materialized account %s (%s) from the bucket", m.Sqid, m.Name)
-			n++
+		added, err := st.EnsureAccount(m.ID, m.Sqid, m.Name, created)
+		if err != nil {
+			return n, err
 		}
+		if !added {
+			// The sqid was free but the id was not: some other row already
+			// holds it. Loud, because two accounts cannot share an id and one
+			// of these two is wrong.
+			log.Printf("console: did not materialize %s: account id %d is already taken here", key, m.ID)
+			continue
+		}
+		log.Printf("console: materialized account %s (%s) from the bucket", m.Sqid, m.Name)
+		n++
+		// ONLY here — on the pass that created the row, never on a later one.
 		materializeOwner(st, key, m, created)
 	}
 	return n, nil
@@ -115,12 +102,44 @@ func MaterializeAccounts(ctx context.Context, s release.Store, st *Store) (int, 
 
 // materializeOwner turns the manifest's `owner` into the account's first owner
 // membership — the console half of the fix for `carlos accounts create` making
-// unreachable accounts (see Store.AdoptManifestOwner for the production
-// failure this comes from).
+// unreachable accounts (see Store.AdoptManifestOwner for the production failure
+// this comes from).
+//
+// IT RUNS EXACTLY ONCE PER ACCOUNT: on the pass that first creates the console's
+// row, and never again. That is the whole security argument for the field, and
+// it is deliberately structural rather than a check inside this function.
+//
+// The reason is that the manifest is NOT write-once. MintAccount claims the
+// object with a create-only Put, but that is a convention of one code path, not
+// a property of the object: release.Store.Put takes its ifMatch from the caller,
+// the deployment bucket has no Object Lock, and the host IAM role holds
+// unconditional s3:PutObject across the bucket with nothing excluding
+// accounts/*/account.json. Anyone who can write to the bucket can rewrite a live
+// account's manifest.
+//
+// If adoption happened on any pass, that rewrite would BE an authority grant:
+// name yourself owner of a vacant account, wait for the next console start or
+// `console member` invocation — both run this pass — and you own a live account
+// and everything deployed in it. That is a real widening of the trust model, not
+// something bucket write access already implied: forging a channel pointer needs
+// CARLOS_RELEASE_KEY, which most bucket-writers do not hold, and this path needs
+// no key at all. AdoptManifestOwner's transactional vacancy check does not cover
+// it either — it is TOCTOU-safe, but the account was LEGITIMATELY vacant and it
+// is the manifest that changed afterwards.
+//
+// Adopting only at birth is safe precisely because `-owner` is now REQUIRED on
+// `carlos accounts create`: manifests are born carrying their owner, so there is
+// no legitimate case of one arriving later.
+//
+// THE TRADE-OFF, stated plainly: an owner added to a manifest AFTER the account
+// first materialized is deliberately NOT adopted, however well-meant the edit.
+// Editing the bucket is not how you grant console authority; `console member
+// -add <address> <sqid> -role owner` is, and it is box-side for exactly this
+// reason. The same applies to an account that materialized ownerless from a
+// pre-`owner` manifest — it stays ownerless until an operator says otherwise.
 //
 // Identity and authority stay SEPARATE decisions, which is why this runs after
-// the account row rather than inside EnsureAccount: an old manifest with no
-// owner materializes exactly as it always did, and a manifest with an owner
+// the account row rather than inside EnsureAccount: a manifest with an owner
 // keymail could never authenticate still yields a perfectly good account. One
 // unusable string must not hide an account from the console entirely.
 //

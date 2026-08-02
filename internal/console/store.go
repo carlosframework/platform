@@ -545,17 +545,6 @@ func (s *Store) EnsureAccount(id int64, sqid, name string, created time.Time) (a
 	return n > 0, err
 }
 
-// HasOwner reports whether an account has anybody who can administer it. It is
-// the cheap local check MaterializeAccounts makes before deciding whether it
-// needs to read a manifest out of the bucket at all — in steady state every
-// account has an owner, so the catch-up pass does no object reads.
-func (s *Store) HasOwner(accountID int64) (bool, error) {
-	var n int
-	err := s.db.QueryRow(`SELECT COUNT(*) FROM memberships WHERE account_id = ? AND role = ?`,
-		accountID, RoleOwner).Scan(&n)
-	return n > 0, err
-}
-
 // AdoptManifestOwner turns an account manifest's `owner` field into the owner
 // membership — the console half of the fix for a PRODUCTION failure, found by
 // running the migration on the flagship and not by reading this code.
@@ -574,13 +563,20 @@ func (s *Store) HasOwner(accountID int64) (bool, error) {
 // console and every box, now carries the intended owner, and this is where the
 // console reads it.
 //
-// It fills a VACANCY and nothing else. The manifest is written once at creation
-// and re-read on every console start, so treating it as an instruction would
-// make it a standing grant: an address removed by an operator would come back
-// on the next restart, which is precisely the shape of the app-backfill bug
-// this same production run turned up. So: an account that already has ANY owner
-// is left completely alone, and only an ownerless one is filled. Returns
-// whether it wrote anything.
+// It fills a VACANCY and nothing else. The manifest is re-read on every console
+// start, so treating it as an instruction would make it a standing grant: an
+// address removed by an operator would come back on the next restart, which is
+// precisely the shape of the app-backfill bug this same production run turned
+// up. So: an account that already has ANY owner is left completely alone, and
+// only an ownerless one is filled. Returns whether it wrote anything.
+//
+// This is the SECOND of two independent guards, and deliberately not the load
+// bearing one. The manifest is not write-once — it can be rewritten by anyone
+// with bucket write access — so the caller only ever invokes this on the pass
+// that first creates the account row (see materializeOwner). That structural
+// rule is what stops a rewritten manifest granting authority; this vacancy
+// check is what stops a race between the row insert and this write, and what
+// keeps the function safe to reason about on its own.
 //
 // The named address may already be a plain member (an accepted invite always
 // grants member) — then they are promoted, rather than the account gaining a
