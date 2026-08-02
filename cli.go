@@ -268,18 +268,48 @@ func runShip(args []string) {
 	fmt.Printf("shipped %s %s (%d artifacts)\n", *app, *ver, len(files))
 }
 
+// runPromote points a channel at a shipped version, with the ladder enforced:
+// beta is entered from edge and stable from beta, so "it was signed off on
+// beta" means something. Canary channels are never refused (the fleet runs on
+// them), a repeated command is a no-op success, and -hotfix is the one
+// bypass — explicit, so it can be seen.
 func runPromote(args []string) {
 	fs := flag.NewFlagSet("promote", flag.ExitOnError)
 	app := fs.String("app", "", "app name")
+	hotfix := fs.Bool("hotfix", false, "bypass the channel ladder (recorded as a hotfix)")
 	acctOf := accountFlags(fs)
 	fs.Parse(args)
 	if *app == "" || fs.NArg() != 2 {
-		log.Fatal("usage: carlos promote -app <a> <version> <channel>")
+		log.Fatal("usage: carlos promote -app <a> [-hotfix] <version> <channel>")
 	}
-	if err := release.Promote(context.Background(), openStore(), signingKey(), acctOf(), *app, fs.Arg(1), fs.Arg(0)); err != nil {
+	version, channel := fs.Arg(0), fs.Arg(1)
+	res, err := release.PromoteOnLadder(context.Background(), openStore(), signingKey(),
+		acctOf(), *app, channel, version,
+		release.PromoteOptions{Hotfix: *hotfix, Actor: promoteActor()})
+	if err != nil {
 		log.Fatal(err)
 	}
-	fmt.Printf("promoted %s %s -> %s\n", *app, fs.Arg(0), fs.Arg(1))
+	switch {
+	case res.NoOp:
+		fmt.Printf("%s %s is already on %s — nothing to do\n", *app, version, channel)
+	case res.Hotfix:
+		fmt.Printf("promoted %s %s -> %s (HOTFIX: ladder bypassed, recorded)\n", *app, version, channel)
+	default:
+		fmt.Printf("promoted %s %s -> %s\n", *app, version, channel)
+	}
+}
+
+// promoteActor names who is promoting, for the pointer's audit trail: the
+// logged-in console identity when this terminal has one, and otherwise the
+// operator's user@host. Never fatal and never blocking — a release verb runs
+// from CI as often as from a laptop, and "we don't know who" is a worse
+// answer than "someone on this machine", but neither is worth refusing a
+// promotion over.
+func promoteActor() string {
+	if c, err := loggedInCredential(""); err == nil && c.Address != "" {
+		return c.Address
+	}
+	return defaultLabel()
 }
 
 func runChannels(args []string) {

@@ -13,12 +13,52 @@ package host
 import (
 	"bufio"
 	"os"
+	"os/exec"
 	"strconv"
 	"strings"
 	"syscall"
 
 	"github.com/carlosframework/platform/internal/registry"
 )
+
+// adoptTimerUnit is the unit whose liveness IS "this box adopts releases on
+// its own" — the same name bootstrap installs and arms (see bootstrap.go's
+// enabledUnits).
+const adoptTimerUnit = "carlos-adopt.timer"
+
+// adoptTimerActive asks systemd whether the adoption timer is ACTIVE, not
+// merely enabled. The distinction is the whole point: `systemctl enable`
+// writes a .wants symlink and nothing more, so a timer can sit enabled and
+// never armed until the box next reboots — which is exactly how the flagship
+// ran for weeks without a single automatic adoption. `is-active` is the only
+// question that distinguishes the two.
+//
+// The exit status is deliberately ignored in favour of the printed word:
+// is-active exits non-zero for every not-active state while still printing
+// which state it is, so the error would tell us less than the output already
+// does. A systemctl that couldn't run at all prints nothing, and nothing maps
+// to nil.
+func adoptTimerActive() *bool {
+	out, _ := exec.Command("systemctl", "is-active", adoptTimerUnit).Output()
+	return parseIsActive(string(out))
+}
+
+// parseIsActive maps systemd's is-active vocabulary onto the tri-state the
+// status page publishes. "unknown" — systemd's answer when it has no such unit
+// loaded — is a genuine false: a box with no adoption timer adopts nothing.
+// Anything this function does not recognise (empty output because systemctl
+// isn't there, a word a future systemd invents) is nil, because the one answer
+// this probe must never invent is a reassuring one.
+func parseIsActive(out string) *bool {
+	yes, no := true, false
+	switch strings.TrimSpace(out) {
+	case "active":
+		return &yes
+	case "inactive", "failed", "deactivating", "unknown":
+		return &no
+	}
+	return nil
+}
 
 // readMachineID reads /etc/machine-id, trimmed. Unreadable (missing file,
 // permission denied — plausible inside some containers) -> "", NOT a

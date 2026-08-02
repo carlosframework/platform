@@ -3,10 +3,12 @@ package release
 import (
 	"context"
 	"crypto/ed25519"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
+	"strings"
 	"testing"
 	"time"
 )
@@ -275,5 +277,263 @@ func TestSignStampsPromotedAt(t *testing.T) {
 	}
 	if got.PromotedAt.Before(before) {
 		t.Fatalf("PromotedAt = %v, want stamped at signing time", got.PromotedAt)
+	}
+}
+
+// The ladder, end to end through the store: a build walks edge -> beta ->
+// stable, a skip is refused with the bypass named, -hotfix places it anyway,
+// canary is never refused, and repeating a promotion is a no-op success.
+func TestPromoteOnLadderEnforcesOrdering(t *testing.T) {
+	s := NewDirStore(t.TempDir())
+	ctx := context.Background()
+	priv, pub := testKeys(t)
+	shipRelease(t, s, "bab", "myapp", "v1", "linux-arm64", []byte("bin v1"))
+	shipRelease(t, s, "bab", "myapp", "v2", "linux-arm64", []byte("bin v2"))
+
+	promote := func(version, channel string, opt PromoteOptions) (PromoteResult, error) {
+		return PromoteOnLadder(ctx, s, priv, "bab", "myapp", channel, version, opt)
+	}
+
+	// A fresh build enters at edge, then climbs one rung at a time.
+	if _, err := promote("v1", "edge", PromoteOptions{}); err != nil {
+		t.Fatalf("v1 -> edge: %v", err)
+	}
+	res, err := promote("v1", "beta", PromoteOptions{})
+	if err != nil {
+		t.Fatalf("v1 edge -> beta: %v", err)
+	}
+	if res.From != RungEdge || res.To != RungBeta || res.NoOp {
+		t.Fatalf("v1 edge -> beta: result = %+v", res)
+	}
+	if _, err := promote("v1", "stable", PromoteOptions{}); err != nil {
+		t.Fatalf("v1 beta -> stable: %v", err)
+	}
+	if p, err := Channel(ctx, s, pub, "bab", "myapp", "stable"); err != nil || p.Version != "v1" {
+		t.Fatalf("stable = %+v, %v; want v1", p, err)
+	}
+
+	// A build that has been nowhere cannot land on stable, and the refusal
+	// says how to override it.
+	_, err = promote("v2", "stable", PromoteOptions{})
+	if err == nil {
+		t.Fatalf("v2 (on no rung) -> stable was allowed")
+	}
+	if !strings.Contains(err.Error(), "-hotfix") {
+		t.Fatalf("refusal = %q, want it to name -hotfix", err)
+	}
+	if p, _ := Channel(ctx, s, pub, "bab", "myapp", "stable"); p.Version != "v1" {
+		t.Fatalf("stable moved to %s on a refused promotion", p.Version)
+	}
+	// The skip is refused too — that is what the ladder is for.
+	if _, err := promote("v2", "edge", PromoteOptions{}); err != nil {
+		t.Fatalf("v2 -> edge: %v", err)
+	}
+	if _, err := promote("v2", "stable", PromoteOptions{}); err == nil {
+		t.Fatalf("v2 edge -> stable (a skip) was allowed")
+	}
+
+	// -hotfix places it anyway, and says so.
+	res, err = promote("v2", "stable", PromoteOptions{Hotfix: true})
+	if err != nil {
+		t.Fatalf("v2 -> stable -hotfix: %v", err)
+	}
+	if !res.Hotfix || res.To != RungStable {
+		t.Fatalf("hotfix result = %+v", res)
+	}
+	if p, _ := Channel(ctx, s, pub, "bab", "myapp", "stable"); p.Version != "v2" {
+		t.Fatalf("stable = %s after hotfix, want v2", p.Version)
+	}
+
+	// Repeating a promotion is a no-op success, never an error — even though
+	// v1 now sits on beta while stable has moved past it.
+	res, err = promote("v1", "beta", PromoteOptions{})
+	if err != nil {
+		t.Fatalf("re-promoting v1 to the beta it already holds: %v", err)
+	}
+	if !res.NoOp {
+		t.Fatalf("re-promotion result = %+v, want NoOp", res)
+	}
+}
+
+// Production runs on canary/* channels right now: ordering must never refuse
+// one, whatever the build is already on.
+func TestPromoteOnLadderNeverRefusesCanary(t *testing.T) {
+	s := NewDirStore(t.TempDir())
+	ctx := context.Background()
+	priv, pub := testKeys(t)
+	shipRelease(t, s, "bab", "myapp", "v1", "linux-arm64", []byte("bin v1"))
+
+	for _, channel := range []string{"canary/keymail", "canary/platform-adoption", "canary/rehearsal"} {
+		if _, err := PromoteOnLadder(ctx, s, priv, "bab", "myapp", channel, "v1", PromoteOptions{}); err != nil {
+			t.Fatalf("promote v1 -> %s: %v", channel, err)
+		}
+		if p, err := Channel(ctx, s, pub, "bab", "myapp", channel); err != nil || p.Version != "v1" {
+			t.Fatalf("%s = %+v, %v", channel, p, err)
+		}
+	}
+	// ...including a build that has already reached stable.
+	if _, err := PromoteOnLadder(ctx, s, priv, "bab", "myapp", "edge", "v1", PromoteOptions{Hotfix: true}); err != nil {
+		t.Fatalf("hotfix v1 -> edge: %v", err)
+	}
+	if _, err := PromoteOnLadder(ctx, s, priv, "bab", "myapp", "canary/late", "v1", PromoteOptions{}); err != nil {
+		t.Fatalf("promote a build that is on edge back onto a canary: %v", err)
+	}
+}
+
+// VersionRung answers "how mature is this build" from the channel pointers
+// that exist, and reports the HIGHEST rung when several point at it.
+func TestVersionRungReportsHighestRung(t *testing.T) {
+	s := NewDirStore(t.TempDir())
+	ctx := context.Background()
+	priv, pub := testKeys(t)
+	shipRelease(t, s, "bab", "myapp", "v1", "linux-arm64", []byte("bin v1"))
+
+	if rung, err := VersionRung(ctx, s, pub, "bab", "myapp", "v1"); err != nil || rung != "" {
+		t.Fatalf("VersionRung with no pointers = %q, %v; want \"\"", rung, err)
+	}
+	if err := Promote(ctx, s, priv, "bab", "myapp", "canary/x", "v1"); err != nil {
+		t.Fatalf("Promote: %v", err)
+	}
+	if rung, err := VersionRung(ctx, s, pub, "bab", "myapp", "v1"); err != nil || rung != RungCanary {
+		t.Fatalf("VersionRung on canary = %q, %v", rung, err)
+	}
+	if err := Promote(ctx, s, priv, "bab", "myapp", "beta", "v1"); err != nil {
+		t.Fatalf("Promote: %v", err)
+	}
+	if rung, err := VersionRung(ctx, s, pub, "bab", "myapp", "v1"); err != nil || rung != RungBeta {
+		t.Fatalf("VersionRung on canary+beta = %q, %v; want the highest", rung, err)
+	}
+	// A channel that is not a rung says nothing about maturity.
+	shipRelease(t, s, "bab", "myapp", "v2", "linux-arm64", []byte("bin v2"))
+	if err := Promote(ctx, s, priv, "bab", "myapp", "wip", "v2"); err != nil {
+		t.Fatalf("Promote: %v", err)
+	}
+	if rung, err := VersionRung(ctx, s, pub, "bab", "myapp", "v2"); err != nil || rung != "" {
+		t.Fatalf("VersionRung of a build on a non-rung channel = %q, %v; want \"\"", rung, err)
+	}
+}
+
+// Every promotion is recorded on the pointer it moves: what moved, from which
+// rung to which, who did it, whether it bypassed the ladder, and when.
+func TestPromotionRecordsAnAuditEntry(t *testing.T) {
+	s := NewDirStore(t.TempDir())
+	ctx := context.Background()
+	priv, pub := testKeys(t)
+	shipRelease(t, s, "bab", "myapp", "v1", "linux-arm64", []byte("bin v1"))
+	shipRelease(t, s, "bab", "myapp", "v2", "linux-arm64", []byte("bin v2"))
+
+	if _, err := PromoteOnLadder(ctx, s, priv, "bab", "myapp", "edge", "v1",
+		PromoteOptions{Actor: "paul@keymail.dev"}); err != nil {
+		t.Fatalf("v1 -> edge: %v", err)
+	}
+	if _, err := PromoteOnLadder(ctx, s, priv, "bab", "myapp", "beta", "v1",
+		PromoteOptions{Actor: "paul@keymail.dev"}); err != nil {
+		t.Fatalf("v1 -> beta: %v", err)
+	}
+	p, err := Channel(ctx, s, pub, "bab", "myapp", "beta")
+	if err != nil {
+		t.Fatalf("Channel beta: %v", err)
+	}
+	if len(p.Audit) != 1 {
+		t.Fatalf("beta audit = %+v, want one entry", p.Audit)
+	}
+	got := p.Audit[0]
+	if got.Version != "v1" || got.From != RungEdge || got.To != RungBeta ||
+		got.Actor != "paul@keymail.dev" || got.Hotfix || got.At.IsZero() {
+		t.Fatalf("audit entry = %+v", got)
+	}
+
+	// A hotfix says so, and the trail keeps what came before it, newest first.
+	if _, err := PromoteOnLadder(ctx, s, priv, "bab", "myapp", "beta", "v2",
+		PromoteOptions{Actor: "james@keymail.dev", Hotfix: true}); err != nil {
+		t.Fatalf("v2 -> beta -hotfix: %v", err)
+	}
+	p, err = Channel(ctx, s, pub, "bab", "myapp", "beta")
+	if err != nil {
+		t.Fatalf("Channel beta: %v", err)
+	}
+	if len(p.Audit) != 2 {
+		t.Fatalf("beta audit = %+v, want two entries", p.Audit)
+	}
+	if !p.Audit[0].Hotfix || p.Audit[0].Version != "v2" || p.Audit[0].Actor != "james@keymail.dev" {
+		t.Fatalf("newest audit entry = %+v, want the hotfix", p.Audit[0])
+	}
+	if p.Audit[1].Version != "v1" || p.Audit[1].Hotfix {
+		t.Fatalf("older audit entry = %+v, want v1's ordinary promotion", p.Audit[1])
+	}
+	// A no-op repeat records nothing: nothing happened.
+	if _, err := PromoteOnLadder(ctx, s, priv, "bab", "myapp", "beta", "v2",
+		PromoteOptions{Actor: "james@keymail.dev"}); err != nil {
+		t.Fatalf("repeat promotion: %v", err)
+	}
+	if p, _ := Channel(ctx, s, pub, "bab", "myapp", "beta"); len(p.Audit) != 2 {
+		t.Fatalf("a no-op repeat appended an audit entry: %+v", p.Audit)
+	}
+	// Rollback is not a promotion, but it must not lose the trail either.
+	if err := Rollback(ctx, s, priv, "bab", "myapp", "beta"); err != nil {
+		t.Fatalf("Rollback: %v", err)
+	}
+	if p, _ := Channel(ctx, s, pub, "bab", "myapp", "beta"); len(p.Audit) != 2 {
+		t.Fatalf("rollback dropped the audit trail: %+v", p.Audit)
+	}
+}
+
+// The audit trail is additive: pointers written before it existed — and there
+// are live ones in production buckets — must still verify and parse, with no
+// audit data and no error. This is the exact payload the pre-audit signPointer
+// produced, signed the same way.
+func TestPointerWrittenBeforeAuditStillParses(t *testing.T) {
+	s := NewDirStore(t.TempDir())
+	ctx := context.Background()
+	priv, pub := testKeys(t)
+	shipRelease(t, s, "bab", "myapp", "v1", "linux-arm64", []byte("bin v1"))
+
+	old := `{
+  "schema": 1,
+  "app": "myapp",
+  "channel": "beta",
+  "version": "v1",
+  "promoted_at": "2026-07-01T10:00:00Z",
+  "history": [
+    "v0"
+  ]
+}`
+	b64 := base64.StdEncoding.EncodeToString([]byte(old))
+	wrapper, err := json.MarshalIndent(signedWrapper{
+		Payload: b64,
+		Sig:     base64.StdEncoding.EncodeToString(ed25519.Sign(priv, []byte(b64))),
+	}, "", "  ")
+	if err != nil {
+		t.Fatalf("marshal wrapper: %v", err)
+	}
+	if _, err := s.Put(ctx, ChannelKey("bab", "myapp", "beta"), wrapper, ""); err != nil {
+		t.Fatalf("plant pre-audit pointer: %v", err)
+	}
+
+	p, err := Channel(ctx, s, pub, "bab", "myapp", "beta")
+	if err != nil {
+		t.Fatalf("Channel on a pre-audit pointer: %v", err)
+	}
+	if p.Version != "v1" || len(p.History) != 1 || p.History[0] != "v0" {
+		t.Fatalf("pre-audit pointer = %+v", p)
+	}
+	if p.Audit != nil {
+		t.Fatalf("pre-audit pointer has audit data: %+v", p.Audit)
+	}
+	// It still answers "which rung is this build on", and still promotes —
+	// the trail simply starts at the next promotion.
+	if rung, err := VersionRung(ctx, s, pub, "bab", "myapp", "v1"); err != nil || rung != RungBeta {
+		t.Fatalf("VersionRung on a pre-audit pointer = %q, %v", rung, err)
+	}
+	if _, err := PromoteOnLadder(ctx, s, priv, "bab", "myapp", "stable", "v1",
+		PromoteOptions{Actor: "paul@keymail.dev"}); err != nil {
+		t.Fatalf("promote a pre-audit build: %v", err)
+	}
+	sp, err := Channel(ctx, s, pub, "bab", "myapp", "stable")
+	if err != nil {
+		t.Fatalf("Channel stable: %v", err)
+	}
+	if len(sp.Audit) != 1 || sp.Audit[0].From != RungBeta || sp.Audit[0].To != RungStable {
+		t.Fatalf("stable audit = %+v", sp.Audit)
 	}
 }
