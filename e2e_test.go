@@ -1432,6 +1432,193 @@ func TestSecretsCLI(t *testing.T) {
 	}
 }
 
+// TestEnvironmentBundlesCLI exercises `carlos env`/`carlos secrets -environment`
+// (2026-08-02-pipelines-design.md §4a, plan Task 4): named environment
+// bundles are the same manifest shape as config.json, at a sibling bucket
+// key, created implicitly on first `set` exactly like the default bundle —
+// and never touched by a write to the other.
+func TestEnvironmentBundlesCLI(t *testing.T) {
+	goBin, err := exec.LookPath("go")
+	if err != nil {
+		t.Skip("go toolchain not found")
+	}
+	tmp := t.TempDir()
+	carlosBin := filepath.Join(tmp, "carlos")
+	build := exec.Command(goBin, "build", "-o", carlosBin, ".")
+	build.Env = os.Environ()
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("build carlos: %v\n%s", err, out)
+	}
+	storeDir := filepath.Join(tmp, "store")
+	env := append(os.Environ(), "CARLOS_DEPLOYMENT_DIR="+storeDir)
+	run := func(args ...string) string {
+		t.Helper()
+		cmd := exec.Command(carlosBin, args...)
+		cmd.Env = env
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("carlos %s: %v\n%s", strings.Join(args, " "), err, out)
+		}
+		return string(out)
+	}
+	runFails := func(args ...string) string {
+		t.Helper()
+		cmd := exec.Command(carlosBin, args...)
+		cmd.Env = env
+		out, err := cmd.CombinedOutput()
+		if err == nil {
+			t.Fatalf("carlos %s: succeeded, want a refusal\n%s", strings.Join(args, " "), out)
+		}
+		return string(out)
+	}
+
+	// Named-bundle round trip: set on a named environment, see it in that
+	// environment's own `list`, unset removes it.
+	run("env", "set", "-account", "bab", "-app", "keymail", "-environment", "demo", "LOG_LEVEL=trace")
+	out := run("env", "list", "-account", "bab", "-app", "keymail", "-environment", "demo")
+	if !strings.Contains(out, "demo") {
+		t.Fatalf("env list -environment demo = %q, want the bundle name in the header", out)
+	}
+	if !regexp.MustCompile(`(?m)^LOG_LEVEL\s+trace$`).MatchString(out) {
+		t.Fatalf("env list -environment demo = %q, want LOG_LEVEL=trace", out)
+	}
+	run("env", "unset", "-account", "bab", "-app", "keymail", "-environment", "demo", "LOG_LEVEL")
+	out = run("env", "list", "-account", "bab", "-app", "keymail", "-environment", "demo")
+	if strings.Contains(out, "LOG_LEVEL") {
+		t.Fatalf("env list -environment demo = %q, LOG_LEVEL survived unset", out)
+	}
+
+	// Default untouched by a named-bundle write: set something on demo, and
+	// on a second, never-before-seen environment; the default bundle (no
+	// -environment) still shows nothing.
+	run("env", "set", "-account", "bab", "-app", "keymail", "-environment", "demo", "STRIPE_MODE=sandbox")
+	run("env", "set", "-account", "bab", "-app", "keymail", "-environment", "staging", "STRIPE_MODE=staging-sandbox")
+	out = run("env", "list", "-account", "bab", "-app", "keymail")
+	if !strings.Contains(out, "default") {
+		t.Fatalf("env list (no -environment) = %q, want the bundle header to say default", out)
+	}
+	if strings.Contains(out, "STRIPE_MODE") {
+		t.Fatalf("env list (no -environment) = %q, a named-bundle write leaked into the default bundle", out)
+	}
+	// And the reverse: write the default bundle, and it does not appear
+	// under the named ones.
+	run("env", "set", "-account", "bab", "-app", "keymail", "BASE_ONLY=1")
+	out = run("env", "list", "-account", "bab", "-app", "keymail", "-environment", "demo")
+	if strings.Contains(out, "BASE_ONLY") {
+		t.Fatalf("env list -environment demo = %q, a default-bundle write leaked into a named bundle", out)
+	}
+
+	// `carlos env environments -app <a>` lists the bundle names created
+	// implicitly above, sorted, and nothing else (no "default" entry — that
+	// bundle isn't a named environment).
+	out = run("env", "environments", "-account", "bab", "-app", "keymail")
+	names := strings.Fields(strings.TrimSpace(out))
+	if want := []string{"demo", "staging"}; !reflect.DeepEqual(names, want) {
+		t.Fatalf("env environments = %q, want %v", names, want)
+	}
+
+	// An app with no named environments lists none, not an error.
+	out = run("env", "environments", "-account", "bab", "-app", "keymail-bare")
+	if strings.TrimSpace(out) != "" {
+		t.Fatalf("env environments for a bare app = %q, want empty", out)
+	}
+
+	// Reserved-name refusal: "default" is refused, with a message that
+	// explains default already names the base bundle rather than a bare
+	// "invalid name". An invalid-charset name is refused too.
+	msg := runFails("env", "set", "-account", "bab", "-app", "keymail", "-environment", "default", "X=1")
+	if !strings.Contains(msg, "default") || !strings.Contains(strings.ToLower(msg), "base bundle") {
+		t.Fatalf("env set -environment default = %q, want a refusal naming default as the base bundle", msg)
+	}
+	msg = runFails("secrets", "set", "-account", "bab", "-app", "keymail", "-environment", "default", "X=1")
+	if !strings.Contains(msg, "default") {
+		t.Fatalf("secrets set -environment default = %q, want a refusal", msg)
+	}
+	msg = runFails("env", "set", "-account", "bab", "-app", "keymail", "-environment", "Not_Valid!", "X=1")
+	if !strings.Contains(msg, "Not_Valid!") {
+		t.Fatalf("env set -environment Not_Valid! = %q, want a refusal naming the bad value", msg)
+	}
+	// "-environment \"\"" is indistinguishable from omitting the flag — the
+	// CLI's sentinel for "the default bundle", never a name to refuse. Not a
+	// refusal case: it must succeed, against the default bundle.
+	out = run("env", "list", "-account", "bab", "-app", "keymail", "-environment", "")
+	if !strings.Contains(out, "default") {
+		t.Fatalf(`env list -environment "" = %q, want it treated as the default bundle`, out)
+	}
+
+	// The named bundle lands at the sibling bucket key the design specifies.
+	store := release.NewDirStore(storeDir)
+	if _, _, err := store.Get(context.Background(), "apps/bab/keymail/environments/demo.json"); err != nil {
+		t.Fatalf("named environment manifest not at the sibling key: %v", err)
+	}
+	// And the default bundle is untouched in shape and key.
+	if _, _, err := store.Get(context.Background(), "apps/bab/keymail/config.json"); err != nil {
+		t.Fatalf("default config manifest missing: %v", err)
+	}
+}
+
+// TestEnvironmentMergeVisibleFromCLI is the merge-visible check the plan
+// asks for: set the default bundle plus a named override through the CLI
+// exactly as an operator would, then verify — via the library's LoadMerged,
+// the same function Sync calls per bound route — that the merged view a
+// route bound to that environment would actually receive has the override
+// applied and everything else inherited from default.
+func TestEnvironmentMergeVisibleFromCLI(t *testing.T) {
+	goBin, err := exec.LookPath("go")
+	if err != nil {
+		t.Skip("go toolchain not found")
+	}
+	tmp := t.TempDir()
+	carlosBin := filepath.Join(tmp, "carlos")
+	build := exec.Command(goBin, "build", "-o", carlosBin, ".")
+	build.Env = os.Environ()
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("build carlos: %v\n%s", err, out)
+	}
+	storeDir := filepath.Join(tmp, "store")
+	env := append(os.Environ(), "CARLOS_DEPLOYMENT_DIR="+storeDir)
+	run := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command(carlosBin, args...)
+		cmd.Env = env
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("carlos %s: %v\n%s", strings.Join(args, " "), err, out)
+		}
+	}
+
+	run("env", "set", "-account", "bab", "-app", "tito",
+		"STRIPE_KEY=sk_base", "LOG_LEVEL=info", "REGION=eu")
+	run("env", "set", "-account", "bab", "-app", "tito", "-environment", "demo",
+		"STRIPE_KEY=sk_demo")
+
+	store := release.NewDirStore(storeDir)
+	merged, err := appconfig.LoadMerged(context.Background(), store, "bab", "tito", "demo")
+	if err != nil {
+		t.Fatalf("LoadMerged: %v", err)
+	}
+	want := map[string]string{"STRIPE_KEY": "sk_demo", "LOG_LEVEL": "info", "REGION": "eu"}
+	if len(merged.Vars) != len(want) {
+		t.Fatalf("merged vars = %v, want exactly %v", merged.Vars, want)
+	}
+	for k, v := range want {
+		got, ok := merged.Vars[k]
+		if !ok || got.Value != v {
+			t.Fatalf("merged.Vars[%s] = %+v, want value %q", k, got, v)
+		}
+	}
+
+	// A route with no -environment binding — envName=="" — sees the default
+	// bundle alone, the override absent.
+	base, err := appconfig.LoadMerged(context.Background(), store, "bab", "tito", "")
+	if err != nil {
+		t.Fatalf("LoadMerged (default): %v", err)
+	}
+	if base.Vars["STRIPE_KEY"].Value != "sk_base" {
+		t.Fatalf("default-bound LoadMerged saw STRIPE_KEY=%q, want sk_base — the demo override leaked into the unbound route",
+			base.Vars["STRIPE_KEY"].Value)
+	}
+}
+
 // TestRouteCLI exercises `carlos route`, the verb that lets a route's channel
 // subscription change without raw sqlite against a production registry. The
 // safety rail IS the point of the verb: a route only repoints when the
