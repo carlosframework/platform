@@ -263,6 +263,25 @@ ON CONFLICT(id) DO UPDATE SET sqid = excluded.sqid, name = excluded.name`, id, s
 	return err
 }
 
+// DeleteAccount drops a retired account's row. Called only by the reconcile
+// pass, for a manifest the bucket has tombstoned — the bucket decides, this
+// follows. Idempotent: an account already gone is a success, because the
+// caller's goal is "not here", not "I removed it".
+//
+// Routes are deliberately untouched. An account cannot be deleted while it
+// holds apps, so there should be none; if some route still names this sqid,
+// silently unhooking it would take a live site down to tidy up a listing.
+// The ops account is pinned and never deletable. The id is duplicated here
+// rather than imported from domains.ReservedAccountID because the dependency
+// runs the other way — domains imports registry — and a constant is a cheaper
+// thing to keep in step than a cycle is to break.
+func (r *Registry) DeleteAccount(sqid string) error {
+	_, err := r.sql.Exec(`DELETE FROM accounts WHERE sqid = ? AND id != ?`, sqid, opsAccountID)
+	return err
+}
+
+const opsAccountID = 1
+
 // AccountBySqid resolves an account's public identity to its id and name, or
 // (0, "", nil) when absent — "no such account" is an answer, not an error.
 func (r *Registry) AccountBySqid(sqid string) (int64, string, error) {

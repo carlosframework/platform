@@ -28,6 +28,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -85,27 +86,93 @@ func (k *Keymail) scope() string {
 // redirectURI is fixed by the console's route table.
 func (k *Keymail) redirectURI() string { return k.origin + "/auth/callback" }
 
+// stepUpRedirectURI is where a re-authentication lands. A separate route from
+// the sign-in callback on purpose: a code minted for a step-up must not be
+// spendable as a sign-in, and a sign-in must never be able to satisfy a
+// step-up — the two flows never share a landing pad or a state cookie.
+func (k *Keymail) stepUpRedirectURI() string { return k.origin + "/auth/stepup/callback" }
+
 // AuthorizeURL is where the browser goes to approve the console.
 func (k *Keymail) AuthorizeURL(state, challenge string) string {
+	return k.authorizeURL(state, challenge, k.redirectURI(), 0)
+}
+
+// StepUpURL is the same ceremony with one extra demand: a FRESH authenticator
+// gesture, however live the user's Keymail session is. `prompt=login` is the
+// ask; `max_age` is the same ask spelled for an IdP that only understands
+// seconds, and both are sent because the tighter of the two wins at Keymail.
+// The redirect lands on the step-up callback, not the sign-in one — a step-up
+// must never be mistakable for a sign-in, in either direction.
+func (k *Keymail) StepUpURL(state, challenge string, window time.Duration) string {
+	return k.authorizeURL(state, challenge, k.stepUpRedirectURI(), window)
+}
+
+func (k *Keymail) authorizeURL(state, challenge, redirect string, window time.Duration) string {
 	q := url.Values{
 		"client_id":             {k.origin},
-		"redirect_uri":          {k.redirectURI()},
+		"redirect_uri":          {redirect},
 		"scope":                 {k.scope()},
 		"state":                 {state},
 		"code_challenge":        {challenge},
 		"code_challenge_method": {"S256"},
 	}
+	if window > 0 {
+		q.Set("prompt", "login")
+		q.Set("max_age", strconv.Itoa(int(window.Seconds())))
+	}
 	return k.base + "/oauth/authorize?" + q.Encode()
+}
+
+// SupportsStepUp asks the deployment whether it can re-authenticate anyone at
+// all: `/.well-known/keymail` advertises `reauth` where step-up exists (only
+// the relay shape has an identity service behind it). An error here is NOT a
+// "probably yes" — callers must treat both a false and an error as "cannot",
+// because the alternative is walking a human through a ceremony that was never
+// going to produce proof and then deciding what to do about it afterwards.
+func (k *Keymail) SupportsStepUp(ctx context.Context) (bool, error) {
+	var out struct {
+		Reauth bool `json:"reauth"`
+	}
+	if _, err := k.do(ctx, http.MethodGet, "/.well-known/keymail", "", nil, &out); err != nil {
+		return false, err
+	}
+	return out.Reauth, nil
+}
+
+// Grant is one completed ceremony: who the user is, the console's access
+// token, and — for a step-up — when the authenticator gesture behind it
+// happened.
+type Grant struct {
+	Address string
+	Token   string
+	// AuthTime is zero when Keymail proved no gesture. Zero is the only honest
+	// representation of "it did not say", and the caller MUST treat it as a
+	// refusal rather than substituting now: a fabricated freshness is worse
+	// than no freshness, because it looks like proof.
+	AuthTime time.Time
 }
 
 // Exchange trades the callback's code (plus the PKCE verifier) for the
 // user's address and the console's access token, server-side.
 func (k *Keymail) Exchange(ctx context.Context, code, verifier string) (address, token string, err error) {
+	g, err := k.ExchangeGrant(ctx, code, verifier, false)
+	return g.Address, g.Token, err
+}
+
+// ExchangeGrant is Exchange with the step-up answer attached. stepUp selects
+// which redirect_uri is replayed — Keymail re-checks it against the one the
+// authorization was minted for, so a code from the sign-in flow cannot be
+// spent here and vice versa.
+func (k *Keymail) ExchangeGrant(ctx context.Context, code, verifier string, stepUp bool) (Grant, error) {
+	redirect := k.redirectURI()
+	if stepUp {
+		redirect = k.stepUpRedirectURI()
+	}
 	req := map[string]string{
 		"code":          code,
 		"code_verifier": verifier,
 		"client_id":     k.origin,
-		"redirect_uri":  k.redirectURI(),
+		"redirect_uri":  redirect,
 	}
 	if sp := k.SignPub(); sp != "" {
 		req["sign_pub"] = sp
@@ -115,17 +182,22 @@ func (k *Keymail) Exchange(ctx context.Context, code, verifier string) (address,
 		TokenType   string `json:"token_type"`
 		Scope       string `json:"scope"`
 		Address     string `json:"address"`
+		AuthTime    int64  `json:"auth_time"`
 	}
 	if _, err := k.do(ctx, http.MethodPost, "/api/oauth/token", "", req, &out); err != nil {
-		return "", "", err
+		return Grant{}, err
 	}
 	if !strings.EqualFold(out.TokenType, "bearer") {
-		return "", "", fmt.Errorf("keymail: token exchange returned token_type %q, want bearer", out.TokenType)
+		return Grant{}, fmt.Errorf("keymail: token exchange returned token_type %q, want bearer", out.TokenType)
 	}
 	if out.AccessToken == "" || out.Address == "" {
-		return "", "", errors.New("keymail: token exchange returned an empty token or address")
+		return Grant{}, errors.New("keymail: token exchange returned an empty token or address")
 	}
-	return out.Address, out.AccessToken, nil
+	g := Grant{Address: out.Address, Token: out.AccessToken}
+	if out.AuthTime > 0 {
+		g.AuthTime = time.Unix(out.AuthTime, 0)
+	}
+	return g, nil
 }
 
 // Revoke retires an access token (RFC 7009 manners server-side: always 200,

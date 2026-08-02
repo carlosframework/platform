@@ -34,11 +34,30 @@
 <h2>Members</h2>
 <div class="tablewrap">
 <table>
-  <tr><th>Address</th><th>Role</th></tr>
-  {{range .Members}}<tr><td>{{.Name}}</td><td>{{.Role}}</td></tr>{{end}}
+  <tr><th>Address</th><th>Role</th>{{if .IsOwner}}<th></th>{{end}}</tr>
+  {{range .Members}}<tr>
+    <td>{{.Name}}</td>
+    <td>{{.Role}}</td>
+    {{if $.IsOwner}}<td>
+      {{if ne .Name $.Address}}
+      <form method="post" action="{{$.Base}}/members/transfer">
+        <input type="hidden" name="csrf" value="{{$.CSRF}}">
+        <input type="hidden" name="address" value="{{.Name}}">
+        <button class="linkish" type="submit">Hand over ownership</button>
+      </form>
+      <form method="post" action="{{$.Base}}/members/remove">
+        <input type="hidden" name="csrf" value="{{$.CSRF}}">
+        <input type="hidden" name="address" value="{{.Name}}">
+        <button class="linkish" type="submit">Remove</button>
+      </form>
+      {{end}}
+    </td>{{end}}
+  </tr>{{end}}
 </table>
 </div>
 {{if .IsOwner}}
+<p class="small">Removing a member, handing over ownership and deleting the account each ask
+  you to confirm with your passkey — a signed-in browser on its own isn't enough.</p>
 <h2>Invite a teammate</h2>
 <form class="signin" method="post" action="{{.Base}}/invite">
   <input type="hidden" name="csrf" value="{{.CSRF}}">
@@ -66,6 +85,17 @@
   {{end}}
 </table>
 </div>
+{{end}}
+{{if not .Apps}}
+<h2>Delete this account</h2>
+<p class="small">An account with no apps can be retired. Type <strong>{{.Account.Name}}</strong> to
+  confirm, then confirm with your passkey. Members and pending invitations go with it; nothing
+  outside this account is touched.</p>
+<form class="signin" method="post" action="{{.Base}}/delete">
+  <input type="hidden" name="csrf" value="{{.CSRF}}">
+  <input type="text" name="confirm" placeholder="{{.Account.Name}}">
+  <button type="submit">Delete account</button>
+</form>
 {{end}}
 {{end}}
 {{template "bottom" .}}{{end}}

@@ -20,6 +20,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 // ---- a fake keymail, faithful to oauth.go / appapi.go on the wires the
@@ -45,6 +46,14 @@ type fakeKeymail struct {
 	revoked    []string
 	sends      []sentMessage
 	exchanges  int
+
+	// Step-up (stepup.go). reauth mirrors /.well-known/keymail's advertised
+	// capability; authTime is what the next exchange reports (zero = "this
+	// deployment proved no gesture", the fail-closed case); stepUp records
+	// whether the last exchange replayed the step-up redirect_uri.
+	reauth   bool
+	authTime time.Time
+	stepUp   bool
 }
 
 // sentBodies is every message body the fake has accepted — how a test proves
@@ -65,8 +74,11 @@ func newFakeKeymail(t *testing.T, address string) *fakeKeymail {
 	if err != nil {
 		t.Fatal(err)
 	}
-	f := &fakeKeymail{t: t, address: address, boxPriv: boxPriv}
+	// reauth defaults on: the deployments this console talks to are relays, and
+	// a test that wants the fail-closed path turns it off explicitly.
+	f := &fakeKeymail{t: t, address: address, boxPriv: boxPriv, reauth: true}
 	mux := http.NewServeMux()
+	mux.HandleFunc("GET /.well-known/keymail", f.handleWellKnown)
 	mux.HandleFunc("POST /api/oauth/token", f.handleToken)
 	mux.HandleFunc("POST /api/oauth/revoke", f.handleRevoke)
 	mux.HandleFunc("GET /api/federation/lookup", f.handleLookup)
@@ -105,7 +117,12 @@ func (f *fakeKeymail) handleToken(w http.ResponseWriter, r *http.Request) {
 		jsonErr(w, http.StatusBadRequest, "PKCE verification failed")
 		return
 	}
-	if req.RedirectURI != req.ClientID+"/auth/callback" {
+	switch req.RedirectURI {
+	case req.ClientID + "/auth/callback":
+		f.stepUp = false
+	case req.ClientID + "/auth/stepup/callback":
+		f.stepUp = true
+	default:
 		jsonErr(w, http.StatusBadRequest, "client_id or redirect_uri does not match the authorization")
 		return
 	}
@@ -120,12 +137,29 @@ func (f *fakeKeymail) handleToken(w http.ResponseWriter, r *http.Request) {
 	f.origin = req.ClientID
 	f.token = "user.tok-" + f.address
 	f.exchanges++
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]string{
+	out := map[string]any{
 		"access_token": f.token,
 		"token_type":   "bearer",
 		"scope":        "identify send",
 		"address":      f.address,
+	}
+	// auth_time is OMITTED when no gesture was proved — keymail never invents
+	// one, and the console must treat its absence as a refusal.
+	if !f.authTime.IsZero() {
+		out["auth_time"] = f.authTime.Unix()
+	}
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(out)
+}
+
+// handleWellKnown is the capability probe the step-up gate makes before it
+// sends anyone anywhere.
+func (f *fakeKeymail) handleWellKnown(w http.ResponseWriter, r *http.Request) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]any{
+		"version": "keymail1", "host": "keymail.dev", "pow_bits": 8, "reauth": f.reauth,
 	})
 }
 

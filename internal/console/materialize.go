@@ -78,6 +78,14 @@ func MaterializeAccounts(ctx context.Context, s release.Store, st *Store) (int, 
 				"not a new account", key, sqid, m.Sqid, m.ID, domains.Sqid(m.ID))
 			continue
 		}
+		// A retired account stays retired. Without this, deletion would be a
+		// lie that lasts until the next console start: this pass would find the
+		// manifest, see no local row, and re-create the account together with
+		// the owner membership the manifest names — which after an ownership
+		// transfer is not even the person who deleted it.
+		if m.Deleted() {
+			continue
+		}
 		created := m.CreatedAt
 		if created.IsZero() {
 			created = time.Now()

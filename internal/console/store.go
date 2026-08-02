@@ -191,7 +191,11 @@ func (s *Store) migrate() error {
 	}
 	// CLI identity's own tables (authstore.go), kept out of the list above so
 	// the feature is one file to read and one file to remove.
-	return s.migrateCLIAuth()
+	if err := s.migrateCLIAuth(); err != nil {
+		return err
+	}
+	// Passkey step-up's own tables (stepup.go), for the same reason.
+	return s.migrateStepUp()
 }
 
 // migrateAppsKey moves the apps table from PRIMARY KEY(app) — a GLOBAL name

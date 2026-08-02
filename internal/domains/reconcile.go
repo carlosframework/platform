@@ -93,11 +93,7 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 			log.Printf("domains: skipping %s: read failed: %v", key, err)
 			continue
 		}
-		var m struct {
-			ID   int64  `json:"id"`
-			Sqid string `json:"sqid"`
-			Name string `json:"name"`
-		}
+		var m AccountManifest
 		if err := json.Unmarshal(body, &m); err != nil || m.ID <= 0 || m.Sqid == "" {
 			log.Printf("domains: skipping %s: malformed account manifest: %v", key, err)
 			continue
@@ -109,6 +105,17 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 		// recomputes the sqid — so it is skipped, loudly, never guessed at.
 		if m.Sqid != sqid || Sqid(m.ID) != sqid {
 			log.Printf("domains: skipping %s: sqid %q/%q is not Sqid(%d)=%q", key, sqid, m.Sqid, m.ID, Sqid(m.ID))
+			continue
+		}
+		// A tombstoned manifest is materialized nowhere and, if this registry
+		// still carries the account from before it was retired, un-materialized
+		// here. Leaving the row would keep the account listed by `carlos
+		// accounts list` on every box forever — a deletion that only ever took
+		// effect in the console that performed it.
+		if m.Deleted() {
+			if err := reg.DeleteAccount(m.Sqid); err != nil {
+				log.Printf("domains: retire account %s: %v", sqid, err)
+			}
 			continue
 		}
 		if err := reg.PutAccount(m.ID, m.Sqid, m.Name); err != nil {
