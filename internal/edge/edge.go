@@ -330,9 +330,12 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // isUpgradeRequest reports whether r is a protocol-upgrade request (e.g. a
 // WebSocket handshake) per the Connection header's token list (RFC 7230
 // §6.7: comma-separated, case-insensitive — "Upgrade", "keep-alive, Upgrade",
-// etc. all qualify).
+// etc. all qualify). Connection is list-valued (RFC 9110 §5.3), so this reads
+// every line via joinHeader rather than r.Header.Get, which returns only the
+// first — the same class of bug joinHeader's doc comment describes for Vary
+// and Cache-Control, here on the request's Connection header instead.
 func isUpgradeRequest(r *http.Request) bool {
-	for _, token := range strings.Split(r.Header.Get("Connection"), ",") {
+	for _, token := range strings.Split(joinHeader(r.Header, "Connection"), ",") {
 		if strings.EqualFold(strings.TrimSpace(token), "Upgrade") {
 			return true
 		}
