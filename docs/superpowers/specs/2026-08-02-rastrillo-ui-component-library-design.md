@@ -2,6 +2,9 @@
 
 **Status:** approved 2026-08-02 (Paul).
 
+**Amended 2026-08-02:** §7 scaffold wiring now includes app-owned static
+serving (approved during planning).
+
 **Implements** the first slice of §9 (Component vocabulary and UI
 generation) of `2026-08-01-carlos-framework-design.md`, as amended by
 `2026-08-02-rastrillo-ui-addendum-design.md` (the "UI addendum"). The
@@ -56,8 +59,9 @@ with what titogo's real List screens actually define as reusable
 ## 3. Non-goals (deferred)
 
 - **Manifest and generator.** No `Resource{List, Form}` type, no codegen,
-  no `rastrillo new`/`rastrillo generate` integration beyond the one
-  scaffold-time file copy in §7. Titogo's own admin screens are hand-
+  no `rastrillo new`/`rastrillo generate` integration beyond the §7
+  scaffold-time wiring (one file copy plus the static-serving line in the
+  scaffolded `main.go`). Titogo's own admin screens are hand-
   assembled from partials, not generated from a manifest — that's the
   proof this package targets. Turning a typed manifest into generated
   screens is its own future design pass.
@@ -307,7 +311,23 @@ writes them into the new app's static tree — the same
 opt-in-by-file-existence convention the design doc uses for every other
 scaffolded file (§3 of the design doc). Once `tokens.css` exists in the
 app's tree, `rastrillo new`/`generate` never touches it again, and an
-app is free to edit it in place. The partial
+app is free to edit it in place.
+
+The scaffolded `cmd/<name>/main.go` also registers app-owned static
+serving, so the `tokens.css` it just wrote is actually reachable:
+
+```go
+mux.Handle("GET /static/", http.StripPrefix("/static/", http.FileServer(http.Dir("static"))))
+```
+
+That line is ordinary generated app code, sitting in the app's own
+`main.go` beside its own `gen.Router` call — the app serves its static
+tree, the app can delete or replace the handler, and nothing about it
+reaches into `rastrillo.Serve`. §3's runtime-CSS-serving non-goal stands
+unchanged: the framework's own `Serve` still serves no CSS, ever. A
+scaffolded stylesheet no route can reach would be a file copy pretending
+to be a feature, which is why the wiring is one line rather than none.
+The partial
 templates and `Funcs()` are not scaffolded as files at all — they stay
 inside the `rastrillo/ui` import, referenced from the app's own
 `ParseFS` call (§4), so an app gets the current version of each
