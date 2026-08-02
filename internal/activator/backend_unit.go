@@ -31,6 +31,7 @@
 //     recommended but stays the operator's unchecked call, and a route
 //     added without it is silently replicated by nobody. See
 //     ops.FleetDBs's own doc comment for the mechanics.
+//
 //   - There is no lease to trade: the unit exists on exactly one box (its
 //     state dir is that box's disk) and the box replicator never hands
 //     ownership off, so wake/sleep is not a writer handoff. When unit
@@ -49,12 +50,16 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/carlosframework/platform/internal/edge"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 )
@@ -78,6 +83,20 @@ type UnitBackend struct {
 	// (rt.Socket, else rt.Addr). Nil = the package's socket/TCP prober with
 	// the standard spawnHealthTimeout. A seam so unit tests need no listener.
 	WaitHealthy func(ctx context.Context, rt registry.Route) error
+	// Cache, when non-nil, gets a purge listener started for each started
+	// unit tenant (at rt.Socket + ".control", same convention
+	// ExecBackend.Start uses) so it can invalidate its own cached responses
+	// right after a write. Nil disables this — no purge listener, no error —
+	// matching ExecBackend.Cache's convention exactly. Only wired when the
+	// route also carries a Socket: an Addr-only tenant has no socket-adjacent
+	// path to hang a control socket off of.
+	Cache *edge.Cache
+	// ControlEnvDir is where writeControlEnv stages a started unit tenant's
+	// control-socket env snippet — /run/carlos/apps in production (see
+	// writeControlEnv's doc comment for why that directory and not
+	// /etc/carlos/apps), a temp dir in tests. Required whenever Cache is
+	// non-nil; unused otherwise.
+	ControlEnvDir string
 }
 
 var _ Backend = (*UnitBackend)(nil)
@@ -128,16 +147,94 @@ func (b *UnitBackend) Start(ctx context.Context, rt registry.Route) (Proc, strin
 	// (one extra convergence cycle), never the newer (a stale child the
 	// sweep would think converged).
 	spawnVer, _ := b.LiveVersion(rt.Host)
+
+	// Wire the purge channel BEFORE systemctl start: systemd reads a unit's
+	// EnvironmentFile directives at start time, so the control env snippet
+	// must already be on disk, and the listener must already be bound, before
+	// the tenant can possibly try to dial it. See writeControlEnv's doc
+	// comment for why this exists as a second, agent-writable file rather
+	// than going through appconfig.
+	var pl *edge.PurgeListener
+	if b.Cache != nil && rt.Socket != "" {
+		// A unit coming up is the same kind of moment ExecBackend.Start's
+		// spawn is: the code behind the host may have changed while it was
+		// stopped, so whatever's cached for it is suspect. Drop it before the
+		// unit serves anything.
+		if n := b.Cache.PurgeHost(rt.Host); n > 0 {
+			log.Printf("activator: purged %d cached response(s) for %s on unit start", n, rt.Host)
+		}
+		controlSocket := rt.Socket + ".control"
+		if err := b.writeControlEnv(rt.Host, controlSocket); err != nil {
+			// Not fatal to the start — the unit still starts and serves
+			// requests via its ordinary appconfig env, it just won't learn
+			// the control socket until a start that manages to write this
+			// file. A cache that never hears a purge still self-heals via
+			// the TTL ceiling, same fallback ExecBackend.Start leans on for a
+			// failed ListenPurge.
+			log.Printf("activator: control env for %s: %v (continuing without purge wiring)", rt.Host, err)
+		} else if p, err := edge.ListenPurge(controlSocket, rt.Host, b.Cache); err != nil {
+			log.Printf("activator: purge listener for %s: %v (continuing without it)", rt.Host, err)
+		} else {
+			pl = p
+		}
+	}
+
 	if err := b.systemctl(ctx, "start", unit); err != nil {
+		if pl != nil {
+			pl.Close()
+		}
 		return nil, "", err
 	}
 	if err := b.waitHealthy(ctx, rt); err != nil {
 		stopCtx, cancel := context.WithTimeout(context.Background(), actStopTimeout)
 		defer cancel()
 		_ = b.systemctl(stopCtx, "stop", unit)
+		if pl != nil {
+			pl.Close()
+		}
 		return nil, "", err
 	}
-	return &unitProc{b: b, unit: unit}, spawnVer, nil
+	return &unitProc{b: b, unit: unit, purge: pl}, spawnVer, nil
+}
+
+// writeControlEnv stages host's control-socket env snippet at
+// <ControlEnvDir>/<host>.env — the single line CARLOS_CONTROL_SOCKET=
+// controlSocket. It exists because a unit tenant, unlike an ExecBackend
+// child, is never exec'd by this process: there is no cmd.Env to hand the
+// variable through directly, only whatever systemd reads out of the unit's
+// EnvironmentFile directives at start time.
+//
+// This deliberately does NOT go through the appconfig/adopt machinery
+// (internal/appconfig) that owns /etc/carlos/apps/<host>.env: that path is
+// root-run (see RunAdopt's doc comment — "the ONLY place config sync may
+// run, because it writes /etc/carlos/apps and restarts units"), and
+// entangling this platform-internal wiring with the operator-facing secrets
+// system would mean either running the agent as root too or teaching adopt
+// about a concern that isn't app configuration at all. Instead this writes a
+// SECOND, independent file under ControlEnvDir (/run/carlos/apps in
+// production), which bootstrap.go's tmpfilesConf already makes carlos-owned
+// (0750) — the same directory the carlos-app@.socket unit binds each
+// tenant's public socket under, so the agent (running as that same carlos
+// user) can already write there with no privilege change.
+//
+// For this to actually reach the unit, carlos-app@.service needs a second,
+// LATER EnvironmentFile=-/run/carlos/apps/%i.env line (after the existing
+// appconfig one, so this platform-owned value always wins if an app's own
+// env ever collided on the same key — it has no legitimate reason to). The
+// leading "-" on both EnvironmentFile lines means a missing file is not a
+// unit failure, so this is a harmless no-op on any box whose installed unit
+// predates that line (Cache would also be nil there in that case, since
+// nothing exists yet to hand a working control socket to).
+func (b *UnitBackend) writeControlEnv(host, controlSocket string) error {
+	if err := os.MkdirAll(b.ControlEnvDir, 0o750); err != nil {
+		return err
+	}
+	path := filepath.Join(b.ControlEnvDir, host+".env")
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, []byte("CARLOS_CONTROL_SOCKET="+controlSocket+"\n"), 0o640); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
 }
 
 func (b *UnitBackend) waitHealthy(ctx context.Context, rt registry.Route) error {
@@ -171,16 +268,22 @@ func (b *UnitBackend) StartSidecar(context.Context, registry.Route) (Proc, error
 
 // unitProc adapts the unit to the Proc seam.
 type unitProc struct {
-	b    *UnitBackend
-	unit string
+	b     *UnitBackend
+	unit  string
+	purge *edge.PurgeListener // nil if b.Cache was nil, rt.Socket was empty, or ListenPurge failed
 
 	mu      sync.Mutex
 	stopped bool
 }
 
 // Stop is `systemctl stop` — systemd runs the unit's own SIGTERM drain and
-// the ctx bounds how long we wait for the job.
+// the ctx bounds how long we wait for the job — plus closing the purge
+// listener, mirroring childProc.Stop's purge.Close() for exec children, so a
+// stopped unit tenant leaves no stray listening socket behind.
 func (p *unitProc) Stop(ctx context.Context) error {
+	if p.purge != nil {
+		p.purge.Close()
+	}
 	err := p.b.systemctl(ctx, "stop", p.unit)
 	p.mu.Lock()
 	p.stopped = true

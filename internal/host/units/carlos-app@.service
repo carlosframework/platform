@@ -26,6 +26,18 @@
 # gated, when a request arrives. Restart=always still owns crashes.
 #
 # Apps needing different arguments override ExecStart via a drop-in.
+#
+# Two EnvironmentFile lines, deliberately in this order: the operator-facing
+# app config appconfig/adopt owns (root-written, /etc/carlos/apps/%i.env),
+# then the platform's own control-socket wiring
+# (/run/carlos/apps/%i.env — carlos-owned, written by the agent's
+# UnitBackend.Start right before each start; see backend_unit.go's
+# writeControlEnv). Later EnvironmentFile lines win on a key collision, so
+# this order means the platform-owned CARLOS_CONTROL_SOCKET always wins over
+# anything an app's own config might (illegitimately) set under the same
+# name. Both use the "-" no-such-file-is-fine prefix: a box whose agent
+# predates the second file, or a tenant with no Cache wired at all, starts
+# exactly as it did before either file existed.
 
 [Unit]
 Description=CARLOS app %i
@@ -36,6 +48,7 @@ DynamicUser=yes
 StateDirectory=carlos-app/%i
 ExecStart=/opt/carlos/live/%i serve
 EnvironmentFile=-/etc/carlos/apps/%i.env
+EnvironmentFile=-/run/carlos/apps/%i.env
 Restart=always
 NoNewPrivileges=yes
 ProtectSystem=strict
