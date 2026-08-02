@@ -11,13 +11,17 @@ package console
 // who you are, not whether you are here now" something a browser can act on.
 
 import (
+	"context"
 	"crypto/subtle"
 	"database/sql"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
 	"strings"
 	"time"
+
+	"github.com/carlosframework/platform/internal/domains"
 )
 
 // handleRemoveMember drops someone's membership. Owner-only, CSRF-checked and
@@ -97,6 +101,49 @@ func (s *Server) handleDeleteAccount(w http.ResponseWriter, r *http.Request) {
 	if !s.requireFreshAuth(w, r, addr, raw) {
 		return
 	}
+	// Both refusals that DeleteAccount enforces are re-checked HERE, before the
+	// bucket is touched. They are cheap, and getting them in the wrong order is
+	// expensive: tombstoning an account the store then refuses to delete would
+	// leave a live account marked retired, which the next reconcile pass would
+	// act on by dropping its registry row.
+	if acct.ID == OpsAccountID {
+		s.setFlash(w, "err", deletionAdvice(fmt.Errorf("console: ops")))
+		http.Redirect(w, r, "/a/"+acct.Sqid+"/", http.StatusSeeOther)
+		return
+	}
+	if n, err := s.store.AppCount(acct.ID); err != nil || n > 0 {
+		if err != nil {
+			log.Printf("console: count apps for %s: %v", acct.Sqid, err)
+			s.setFlash(w, "err", "Could not check whether this account still holds apps. Nothing was deleted.")
+		} else {
+			s.setFlash(w, "err", deletionAdvice(fmt.Errorf("console: still holds %d app(s)", n)))
+		}
+		http.Redirect(w, r, "/a/"+acct.Sqid+"/", http.StatusSeeOther)
+		return
+	}
+	// The bucket first, and the deletion is abandoned if it will not take.
+	//
+	// This console's rows are not where account identity lives — every console
+	// start materializes accounts from accounts/<sqid>/account.json, so a
+	// deletion that only emptied these tables would be undone by the next
+	// deploy, silently, re-creating the account AND re-adopting the owner the
+	// manifest names. That is not the person who deleted it if ownership was
+	// ever transferred.
+	//
+	// Ordering is the safe way round. Tombstone-then-rows can fail after the
+	// tombstone, leaving an account that still works here and is retired in the
+	// bucket — visibly wrong, recoverable, and harmless while it lasts, because
+	// an account with apps never reaches this line. Rows-then-tombstone fails
+	// the other way: the account is gone from under the operator and comes back
+	// on its own, which is the bug this replaces.
+	if err := s.tombstoneAccount(r.Context(), acct); err != nil {
+		log.Printf("console: tombstone account %s: %v", acct.Sqid, err)
+		s.setFlash(w, "err", "Could not retire this account in the deployment bucket, so nothing "+
+			"was deleted — an account deleted only here would come back on the next restart. "+
+			"Try again once the bucket is reachable.")
+		http.Redirect(w, r, "/a/"+acct.Sqid+"/", http.StatusSeeOther)
+		return
+	}
 	if err := s.store.DeleteAccount(acct.ID); err != nil {
 		log.Printf("console: delete account: %v", err)
 		s.setFlash(w, "err", deletionAdvice(err))
@@ -105,6 +152,26 @@ func (s *Server) handleDeleteAccount(w http.ResponseWriter, r *http.Request) {
 	}
 	s.setFlash(w, "ok", "Deleted “"+acct.Name+"”.")
 	s.redirectToCurrentAccount(w, r, addr, http.StatusSeeOther)
+}
+
+// tombstoneAccount retires the account where identity actually lives. A
+// deployment with no release store configured cannot delete an account at all,
+// and says so: the alternative is a console-only deletion that undoes itself,
+// which is worse than a refusal because it looks like it worked.
+func (s *Server) tombstoneAccount(ctx context.Context, acct *Account) error {
+	if s.cfg.Releases == nil {
+		return errors.New("console: no deployment release store is configured on this box")
+	}
+	return domains.TombstoneAccount(ctx, s.cfg.Releases, acct.Sqid, time.Now())
+}
+
+// AppCount reports how many apps are homed in an account. Read-only pre-flight
+// for deletion; DeleteAccount re-checks it inside its own transaction, which is
+// the check that actually binds.
+func (s *Store) AppCount(accountID int64) (int, error) {
+	var n int
+	err := s.db.QueryRow(`SELECT COUNT(*) FROM apps WHERE account_id = ?`, accountID).Scan(&n)
+	return n, err
 }
 
 // removalAdvice / transferAdvice / deletionAdvice turn a store error into

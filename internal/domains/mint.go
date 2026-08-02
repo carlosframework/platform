@@ -23,9 +23,9 @@ import (
 // without opening every object; the two must always agree, and both must equal
 // Sqid(id).
 type AccountManifest struct {
-	ID   int64  `json:"id"`
-	Sqid string `json:"sqid"`
-	Name string `json:"name"`
+	ID        int64     `json:"id"`
+	Sqid      string    `json:"sqid"`
+	Name      string    `json:"name"`
 	CreatedAt time.Time `json:"created_at"`
 	// Owner is the keymail address that should hold the first owner membership
 	// of this account. ADDITIVE and omitempty: every manifest written before
@@ -51,7 +51,25 @@ type AccountManifest struct {
 	// memberships primary key is literal text, so an unnormalized address here
 	// would materialize a membership the real session can never match.
 	Owner string `json:"owner,omitempty"`
+
+	// DeletedAt marks a retired account. The manifest is TOMBSTONED rather than
+	// removed, and the difference is the whole point: deleting the object would
+	// free the id for reuse (NextAccountID takes one past the highest id any
+	// manifest claims), and a reused id is a reused sqid — a hostname that used
+	// to be somebody's, handed to somebody else, with the old name still in
+	// Certificate Transparency and in whatever DNS caches and bookmarks the
+	// world kept. An account id is spent once.
+	//
+	// Every consumer that MATERIALIZES this manifest must skip a tombstoned one
+	// (console.MaterializeAccounts, domains.Reconcile); every consumer that
+	// ALLOCATES against it must still count it (NextAccountID). That split is
+	// the invariant — get it backwards in either direction and you either
+	// resurrect a deleted account or hand its identity to a new one.
+	DeletedAt time.Time `json:"deleted_at,omitempty"`
 }
+
+// Deleted reports whether this manifest is a tombstone.
+func (m AccountManifest) Deleted() bool { return !m.DeletedAt.IsZero() }
 
 // NormalizeAddress is the one normalization every keymail address gets before
 // it is stored or compared: trimmed and lowercased. Defined here, next to the
@@ -191,4 +209,55 @@ func MintAccount(ctx context.Context, s release.Store, name, owner string, creat
 	return 0, "", fmt.Errorf("domains: could not mint an account id in %d attempts — "+
 		"another minter keeps taking the next free id, or the deployment bucket is rejecting "+
 		"create-only writes", mintAttempts)
+}
+
+// TombstoneAccount retires an account in the bucket — the control plane, and
+// therefore the only place a deletion is real.
+//
+// A console that deleted only its own rows would watch the account come back:
+// every console start materializes from these manifests, so the next deploy
+// would re-create the account AND re-adopt the manifest's owner, handing it
+// back to whoever held it at creation even if ownership had since been
+// transferred away. Deleting has to happen where identity lives.
+//
+// The manifest is REWRITTEN, not removed — see AccountManifest.DeletedAt for
+// why the id must stay spent. Name and CreatedAt are kept so the record still
+// says what this account was; Owner is cleared, because a tombstone is not a
+// grant and a consumer too old to know about DeletedAt should at worst
+// materialize something nobody owns rather than something it hands to a
+// former owner.
+//
+// CAS overwrite with one retry, the same shape as WriteAccountManifest.
+func TombstoneAccount(ctx context.Context, s release.Store, sqid string, now time.Time) error {
+	if sqid == Sqid(ReservedAccountID) {
+		return fmt.Errorf("domains: the ops account cannot be deleted")
+	}
+	key := AccountManifestKey(sqid)
+	tombstone := func() error {
+		body, etag, err := s.Get(ctx, key)
+		if err != nil {
+			return fmt.Errorf("domains: read %s: %w", key, err)
+		}
+		var m AccountManifest
+		if err := json.Unmarshal(body, &m); err != nil {
+			return fmt.Errorf("domains: parse %s: %w", key, err)
+		}
+		if m.Deleted() {
+			return nil // already retired; nothing to do and nothing to undo
+		}
+		m.Owner = ""
+		m.DeletedAt = now.UTC()
+		out, err := json.Marshal(m)
+		if err != nil {
+			return err
+		}
+		_, err = s.Put(ctx, key, out, etag)
+		return err
+	}
+	if err := tombstone(); errors.Is(err, release.ErrCASConflict) {
+		return tombstone() // one retry on a lost race; a second loss surfaces
+	} else if err != nil {
+		return err
+	}
+	return nil
 }

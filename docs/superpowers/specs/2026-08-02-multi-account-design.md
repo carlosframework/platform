@@ -271,6 +271,37 @@ origin (marginally stronger against relay) and would let the platform
 stand alone without Keymail — it stays a named alternative if the
 platform ever needs IdP independence.
 
+## 7b. Deleting an account is a tombstone (approved 2026-08-02)
+
+An account can be retired once it holds no apps. Deletion is refused while
+any app is homed there — an app's objects, registry routes and platform
+domains are not one click's to destroy — and the ops account is never
+deletable.
+
+**The deletion happens in the bucket, and only then in the console.**
+Account identity lives at `accounts/<sqid>/account.json`, and every console
+start materializes from it, so emptying the console's own tables deletes
+nothing durable: the next deploy re-creates the account and re-adopts the
+owner the manifest names — which, after an ownership transfer, is not even
+the person who deleted it. A console that cannot write to the bucket
+refuses the deletion outright rather than performing a local one that
+undoes itself.
+
+**The manifest is rewritten, not removed.** `deleted_at` marks it; the id
+stays spent, because `NextAccountID` takes one past the highest id any
+manifest claims and a reused id is a reused sqid — a hostname already in
+Certificate Transparency, in DNS caches and in somebody's bookmarks, handed
+to a stranger. `owner` is cleared, so a consumer too old to know about
+`deleted_at` at worst materializes an account nobody holds rather than one
+it hands back to a former owner.
+
+The split that governs every consumer of this manifest: anything that
+**materializes** it must skip a tombstone (`console.MaterializeAccounts`,
+`domains.Reconcile` — which also drops the registry row so the deletion
+reaches every box, not just the console that performed it); anything that
+**allocates** against it must still count it (`NextAccountID`). Backwards
+in either direction resurrects a deleted account or reissues its identity.
+
 ## 8. Future work (named, not built)
 
 - **Roles beyond owner/member** — read-only members, deploy-but-not-invite.

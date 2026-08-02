@@ -145,6 +145,42 @@ func TestReconcileMaterializesAccountsFromManifests(t *testing.T) {
 	}
 }
 
+// A tombstoned manifest is materialized nowhere, and un-materializes an account
+// this registry already carried. Without the second half, a deletion would take
+// effect only in the console that performed it: every other box on the
+// deployment would keep listing the account forever.
+func TestReconcileRetiresTombstonedAccounts(t *testing.T) {
+	s, reg := dirStore(t), regWith(t)
+	sqid := writeAccountManifest(t, s, 793481920157, "Kass")
+	if err := domains.Reconcile(ctx, s, reg, cfg(t)); err != nil {
+		t.Fatal(err)
+	}
+	if id, _, _ := reg.AccountBySqid(sqid); id == 0 {
+		t.Fatal("the account did not materialize in the first place")
+	}
+	if err := domains.TombstoneAccount(ctx, s, sqid, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if err := domains.Reconcile(ctx, s, reg, cfg(t)); err != nil {
+		t.Fatal(err)
+	}
+	if id, name, _ := reg.AccountBySqid(sqid); id != 0 {
+		t.Errorf("retired account still in the registry as id=%d name=%q", id, name)
+	}
+	// A registry built from scratch never learns about it at all.
+	reg2 := regWith(t)
+	if err := domains.Reconcile(ctx, s, reg2, cfg(t)); err != nil {
+		t.Fatal(err)
+	}
+	if id, _, _ := reg2.AccountBySqid(sqid); id != 0 {
+		t.Errorf("a rebuilt registry materialized the retired account as id=%d", id)
+	}
+	// Ops is never deletable, however the manifest is written.
+	if err := domains.TombstoneAccount(ctx, s, domains.Sqid(domains.ReservedAccountID), time.Now()); err == nil {
+		t.Error("tombstoning the ops account was allowed")
+	}
+}
+
 // The app→account linkage IS the bucket key path: an app under
 // apps/<sqid>/<app>/… belongs to that account; a legacy unqualified
 // apps/<app>/… belongs to ops until it is migrated.
