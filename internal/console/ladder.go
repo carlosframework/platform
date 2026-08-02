@@ -9,16 +9,18 @@ package console
 // reads — the app's channel pointers and its registry routes — so it can
 // disagree with neither.
 //
-// Two things it deliberately is not. It is not a second promote path: the
-// controls post to the app's one promote endpoint, which enforces the ladder
-// and the passkey gate for everybody, so a hand-written POST meets the same
-// doors as a button. And it is not an environment view — environments do not
-// exist yet (spec §4, deferred), which is why the one place this file guesses
-// at "production" is quarantined in prodWiredCanaryHosts below.
+// One thing it deliberately is not: a second promote path. The controls post
+// to the app's one promote endpoint, which enforces the ladder and the
+// passkey gate for everybody, so a hand-written POST meets the same doors as
+// a button.
+//
+// Every route also shows the environment it is wired to (spec §4a) beside
+// the channel it is listed under — "default" for a route with no binding —
+// and prodWiredCanaryHosts below answers "production" honestly from that:
+// no more inferring it from which host looks like the apex.
 
 import (
 	"sort"
-	"strings"
 	"time"
 
 	"github.com/carlosframework/platform/internal/release"
@@ -59,10 +61,14 @@ type LadderChannel struct {
 // LadderRoute is one host under the channel it follows.
 type LadderRoute struct {
 	Host string
+	// Environment is the named config bundle this route is wired to — ""
+	// (rendered "default" in ladder.html) means the app's default bundle
+	// alone. Independent of the channel it is listed under (spec §4a).
+	Environment string
 	// Canary is whether this host follows a canary channel at all.
 	Canary bool
-	// ProdWired is the conspicuous case: a canary in front of everybody. See
-	// prodWiredCanaryHosts for exactly how much this claim is worth.
+	// ProdWired is the conspicuous case: a canary bound to the same
+	// environment as the app's stable route. See prodWiredCanaryHosts.
 	ProdWired bool
 }
 
@@ -104,9 +110,10 @@ func assembleLadder(channels []ChannelView, routes []RouteView) []LadderRung {
 	for _, rt := range routes {
 		rung, ok := release.Rung(rt.Channel)
 		byChannel[rt.Channel] = append(byChannel[rt.Channel], LadderRoute{
-			Host:      rt.Host,
-			Canary:    ok && rung == release.RungCanary,
-			ProdWired: prod[rt.Host],
+			Host:        rt.Host,
+			Environment: rt.Environment,
+			Canary:      ok && rung == release.RungCanary,
+			ProdWired:   prod[rt.Host],
 		})
 	}
 	entries := map[string][]LadderChannel{}
@@ -174,51 +181,39 @@ func stepUp(from, to string, chans []LadderChannel) *LadderStep {
 	return s
 }
 
-// prodWiredCanaryHosts is THE INFERENCE, and it is alone in this file on
-// purpose.
+// prodWiredCanaryHosts is spec §4a's honest definition of "prod-wired",
+// replacing the apex-host guess this function used before named
+// environments existed (2026-08-02-pipelines-design.md §4a, last
+// paragraph): a canary/* route is prod-wired when it binds the SAME
+// ENVIRONMENT as the app's stable route — an unbound route binds "" (the
+// default bundle), so two unbound routes count as matching, exactly as the
+// spec says "or both bind default".
 //
-// Spec §5 wants a canary wired to a production environment flagged
-// conspicuously, because an unreviewed build serving everybody must not be
-// discoverable only by reading the registry. But environments (spec §4) do
-// not exist yet — they are a subsystem with their own plan — so there is
-// nothing on a route that says "production" today.
+// An app can have more than one stable-channel route (e.g. two hosts both
+// following `stable`); this treats stable's set of bound environments as
+// "production", so a canary matching ANY of them is flagged. An app with no
+// stable route at all has no production environment to be wired in front
+// of, so nothing is flagged — that is the correct answer, not a gap.
 //
-// Until there is, production is inferred from the route being the app's
-// PRIMARY host: the apex it is reached at, picked as fewest labels, then
-// shortest, then alphabetical. A canary on `keymail.dev` is in front of
-// everybody; a canary on `rc.keymail.dev` is a side door somebody opened on
-// purpose. It is a heuristic and it is allowed to be wrong in both directions
-// — it flags, it never restricts.
-//
-// WHEN ENVIRONMENTS LAND: delete the heuristic and answer from the route's
-// environment instead. This function is the whole of what has to change; its
-// callers only ever ask "is this host a prod-wired canary".
+// It flags, it never restricts: callers only ever ask "is this host a
+// prod-wired canary".
 func prodWiredCanaryHosts(routes []RouteView) map[string]bool {
-	primary := ""
-	better := func(a, b string) bool {
-		la, lb := strings.Count(a, "."), strings.Count(b, ".")
-		if la != lb {
-			return la < lb
-		}
-		if len(a) != len(b) {
-			return len(a) < len(b)
-		}
-		return a < b
-	}
+	stableEnvs := map[string]bool{}
 	for _, rt := range routes {
-		if rt.Host == "" {
-			continue
-		}
-		if primary == "" || better(rt.Host, primary) {
-			primary = rt.Host
+		if rung, ok := release.Rung(rt.Channel); ok && rung == release.RungStable {
+			stableEnvs[rt.Environment] = true
 		}
 	}
 	out := map[string]bool{}
+	if len(stableEnvs) == 0 {
+		return out
+	}
 	for _, rt := range routes {
-		if rt.Host != primary {
+		rung, ok := release.Rung(rt.Channel)
+		if !ok || rung != release.RungCanary {
 			continue
 		}
-		if rung, ok := release.Rung(rt.Channel); ok && rung == release.RungCanary {
+		if stableEnvs[rt.Environment] {
 			out[rt.Host] = true
 		}
 	}

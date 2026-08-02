@@ -146,6 +146,10 @@
      every user is the one thing on this page a reader must not skim past. */
   .chip-canary { border: 1px solid var(--accent); color: var(--accent); }
   .chip-prod { background: var(--bad); color: var(--bg); }
+  /* A route's bound environment — a fact, not a warning, so it is bordered
+     like .chip-canary but in a neutral tone: it sits on every route, not
+     just the ones worth a second look. */
+  .chip-env { border: 1px solid var(--rule); color: var(--muted); }
   .chip .icon { vertical-align: -0.1em; margin-right: 0.2em; }
   .chip-up { background: var(--accent-soft); color: #2f7a4f; }
   .chip-down { background: var(--accent-soft); color: var(--bad); }

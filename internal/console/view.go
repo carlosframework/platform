@@ -107,6 +107,11 @@ type CanaryView struct {
 type RouteView struct {
 	Host, Kind, Status, Version, Channel string
 	Hibernate                            bool
+	// Environment is the named config bundle this route is wired to — ""
+	// means the app's default bundle alone (registry.Route's own
+	// convention; see internal/appconfig.LoadMerged). Rendered as "default"
+	// rather than left blank, in ladder.html.
+	Environment string
 }
 
 // ChannelView is one row of the channels table.
@@ -199,6 +204,7 @@ func Assemble(regPath string, s release.Store, pub ed25519.PublicKey, acct strin
 		byApp[rt.App] = append(byApp[rt.App], RouteView{
 			Host: rt.Host, Kind: rt.Kind, Status: rt.Status,
 			Version: rt.Version, Channel: ch, Hibernate: rt.Hibernate,
+			Environment: rt.Environment,
 		})
 		domainsByApp[rt.App] = append(domainsByApp[rt.App], domainView(rt, edgeIPs))
 	}

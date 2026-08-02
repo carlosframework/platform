@@ -209,33 +209,116 @@ func TestLadderRefusesASkip(t *testing.T) {
 	}
 }
 
-// A canary is badged; a canary on the app's primary host is badged
-// unmissably, because that is an unreviewed build serving everybody
-// (spec §5). Both badges are chrome, so both are icons, not glyphs.
+// A canary is badged; a canary that binds the SAME ENVIRONMENT as the app's
+// stable route is badged unmissably, because that is an unreviewed build
+// wired to production glue (spec §4a, §5) — whichever host it happens to be
+// on. A canary bound to a genuinely different environment is the ordinary,
+// unremarkable case. Both badges are chrome, so both are icons, not glyphs.
 func TestProdWiredCanaryIsBadgedDistinctly(t *testing.T) {
 	fx := newConsoleFixture(t)
-	// The app's apex host follows a canary channel — and a side host follows
-	// the same one, which is the ordinary, unremarkable case.
-	fx.addRoute(t, registry.Route{Host: "kass.carlosapp.dev", Kind: "instance", Status: "ready",
-		Version: "v2", App: "kass", Channel: "canary/x", Addr: "127.0.0.1:9001"})
+	// The fixture's own kass.carlosapp.dev is already on stable, unbound
+	// (Environment ""). A canary that is ALSO unbound binds the same
+	// environment as stable ("default" both times) and is prod-wired; one
+	// bound to a real, different environment is not — regardless of which
+	// host either is on.
 	fx.addRoute(t, registry.Route{Host: "rc.kass.carlosapp.dev", Kind: "instance", Status: "ready",
 		Version: "v2", App: "kass", Channel: "canary/x", Addr: "127.0.0.1:9002"})
+	fx.addRoute(t, registry.Route{Host: "side.kass.carlosapp.dev", Kind: "instance", Status: "ready",
+		Version: "v2", App: "kass", Channel: "canary/x", Environment: "sandbox", Addr: "127.0.0.1:9003"})
 	c := signInPaul(t, fx)
 	_, _, body := get(t, c, fx.u("/apps/kass"))
 	block := rungBlock(t, body, "canary")
 
-	apex := routeLine(t, block, "kass.carlosapp.dev")
-	if !strings.Contains(apex, "chip-prod") {
-		t.Errorf("the app's primary host on a canary channel is not flagged:\n%s", apex)
+	sameEnv := routeLine(t, block, "rc.kass.carlosapp.dev")
+	if !strings.Contains(sameEnv, "chip-prod") {
+		t.Errorf("a canary binding the same (default) environment as stable is not flagged:\n%s", sameEnv)
 	}
-	side := routeLine(t, block, "rc.kass.carlosapp.dev")
-	if !strings.Contains(side, "chip-canary") {
-		t.Errorf("a canary route carries no canary badge:\n%s", side)
+	diffEnv := routeLine(t, block, "side.kass.carlosapp.dev")
+	if !strings.Contains(diffEnv, "chip-canary") {
+		t.Errorf("a canary route carries no canary badge:\n%s", diffEnv)
 	}
-	if strings.Contains(side, "chip-prod") {
-		t.Errorf("a side canary is flagged as production-wired:\n%s", side)
+	if strings.Contains(diffEnv, "chip-prod") {
+		t.Errorf("a canary bound to a DIFFERENT environment than stable is flagged as production-wired:\n%s", diffEnv)
 	}
-	if !strings.Contains(apex, "<svg") || !strings.Contains(side, "<svg") {
+	if !strings.Contains(sameEnv, "<svg") || !strings.Contains(diffEnv, "<svg") {
 		t.Error("the badges are text glyphs, not icons")
+	}
+}
+
+// No stable route at all means no production environment to be wired in
+// front of — a canary is never flagged in that case, whatever it binds.
+func TestProdWiredCanaryNeedsAStableRouteToCompareAgainst(t *testing.T) {
+	fx := newConsoleFixture(t)
+	reg, err := registry.Open(fx.regPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Remove the fixture's two stable-channel kass routes so the app has no
+	// stable route left to compare a canary against.
+	if err := reg.Delete("kass.carlosapp.dev"); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.Delete("docs.kass.carlosapp.dev"); err != nil {
+		t.Fatal(err)
+	}
+	fx.addRoute(t, registry.Route{Host: "rc.kass.carlosapp.dev", Kind: "instance", Status: "ready",
+		Version: "v2", App: "kass", Channel: "canary/x", Addr: "127.0.0.1:9004"})
+
+	c := signInPaul(t, fx)
+	_, _, body := get(t, c, fx.u("/apps/kass"))
+	block := rungBlock(t, body, "canary")
+	line := routeLine(t, block, "rc.kass.carlosapp.dev")
+	if strings.Contains(line, "chip-prod") {
+		t.Errorf("a canary is flagged prod-wired on an app with no stable route:\n%s", line)
+	}
+}
+
+// Every route on the page shows the environment it is bound to, beside the
+// channel it is listed under — "default" for an unbound route, the bundle
+// name for a bound one (spec §4a, plan Task 5).
+func TestLadderShowsEachRoutesEnvironment(t *testing.T) {
+	fx := newConsoleFixture(t)
+	fx.addRoute(t, registry.Route{Host: "eu.kass.carlosapp.dev", Kind: "instance", Status: "ready",
+		Version: "v1", App: "kass", Channel: "stable", Environment: "eu-prod", Addr: "127.0.0.1:9011"})
+
+	c := signInPaul(t, fx)
+	_, _, body := get(t, c, fx.u("/apps/kass"))
+	block := rungBlock(t, body, "stable")
+
+	unbound := routeLine(t, block, "kass.carlosapp.dev")
+	if !strings.Contains(unbound, "chip-env") || !strings.Contains(unbound, "default") {
+		t.Errorf("an unbound route does not show \"default\" as its environment:\n%s", unbound)
+	}
+	bound := routeLine(t, block, "eu.kass.carlosapp.dev")
+	if !strings.Contains(bound, "chip-env") || !strings.Contains(bound, "eu-prod") {
+		t.Errorf("a bound route does not show its environment name:\n%s", bound)
+	}
+}
+
+// Visibility, not permission (spec §5): a member sees the same environment
+// and prod-wired chrome an owner does. Only the promote control is
+// owner-gated — see TestLadderPromoteControlIsOwnerOnly.
+func TestLadderEnvironmentAndProdWiredVisibleToNonOwner(t *testing.T) {
+	fx := newConsoleFixture(t)
+	fx.addRoute(t, registry.Route{Host: "rc.kass.carlosapp.dev", Kind: "instance", Status: "ready",
+		Version: "v2", App: "kass", Channel: "canary/x", Addr: "127.0.0.1:9002"})
+	if err := fx.st.AddMember(OpsAccountID, "sam@keymail.dev", RoleMember, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	fx.setUser("sam@keymail.dev")
+	cm := newBrowser(t)
+	signUp(t, fx, cm, "code-sam-envs")
+	status, _, body := get(t, cm, fx.u("/apps/kass"))
+	if status != http.StatusOK {
+		t.Fatalf("member app page = %d, want 200", status)
+	}
+	canaryBlock := rungBlock(t, body, "canary")
+	line := routeLine(t, canaryBlock, "rc.kass.carlosapp.dev")
+	if !strings.Contains(line, "chip-prod") {
+		t.Errorf("a member does not see the prod-wired badge:\n%s", line)
+	}
+	stableBlock := rungBlock(t, body, "stable")
+	if !strings.Contains(stableBlock, "chip-env") {
+		t.Errorf("a member does not see route environment chrome:\n%s", stableBlock)
 	}
 }
