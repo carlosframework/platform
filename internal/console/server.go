@@ -1307,14 +1307,6 @@ func (s *Server) handleRollback(w http.ResponseWriter, r *http.Request) {
 // name becomes a channel path segment and an on-box state file name.
 var canaryNameRe = regexp.MustCompile(`^[a-z][a-z0-9-]{0,31}$`)
 
-// channelDeleter is the retirement primitive the console needs from the
-// release store: remove one channel-pointer key. release.Store does not
-// carry it yet (see the slice-3 report) — stores that grow it get canary
-// retirement enabled, everything else degrades to a polite refusal.
-type channelDeleter interface {
-	Delete(ctx context.Context, key string) error
-}
-
 // channelHosts lists the registry hosts whose routes follow app's channel,
 // and reports whether the registry could be read at all. The two call sites
 // deliberately treat that error differently: handleNewCanary's use is
@@ -1463,12 +1455,7 @@ func (s *Server) handleRetireCanary(w http.ResponseWriter, r *http.Request) {
 		back("err", "Could not read the release store. Please try again.")
 		return
 	}
-	del, canDelete := s.cfg.Releases.(channelDeleter)
-	if !canDelete {
-		back("err", "This deployment's release store can't retire channels yet — ask an operator to remove "+key+".")
-		return
-	}
-	if err := del.Delete(ctx, key); err != nil {
+	if err := s.cfg.Releases.Delete(ctx, key); err != nil {
 		log.Printf("console: retire %s %s: %v", app, channel, err)
 		back("err", "Retiring the canary failed: "+err.Error())
 		return

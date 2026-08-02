@@ -44,18 +44,8 @@ func newConsoleFixture(t *testing.T) *consoleFixture {
 // newConsoleFixtureKeyed builds the fixture with or without the channel
 // signing key (withKey=false is the read-only deployment shape).
 func newConsoleFixtureKeyed(t *testing.T, withKey bool) *consoleFixture {
-	return newConsoleFixtureWith(t, withKey, nil)
-}
-
-// newConsoleFixtureWith additionally lets a test wrap the release store the
-// server sees (e.g. hide the Delete primitive).
-func newConsoleFixtureWith(t *testing.T, withKey bool, wrap func(release.Store) release.Store) *consoleFixture {
 	t.Helper()
 	regPath, relStore, priv, pub := buildFixtures(t)
-	serverStore := relStore
-	if wrap != nil {
-		serverStore = wrap(relStore)
-	}
 	st, err := Open(filepath.Join(t.TempDir(), "console.db"))
 	if err != nil {
 		t.Fatal(err)
@@ -73,7 +63,7 @@ func newConsoleFixtureWith(t *testing.T, withKey bool, wrap func(release.Store) 
 		Origin:     ts.URL,
 		Keymail:    fk.srv.URL,
 		Registry:   regPath,
-		Releases:   serverStore,
+		Releases:   relStore,
 		ReleasePub: pub,
 		AppScheme:  "http", // instance polls reach httptest apps, not TLS
 	}
@@ -773,20 +763,6 @@ func TestRetireCanaryFailsClosedOnRegistryError(t *testing.T) {
 	}
 	if !strings.Contains(body, "Could not verify no hosts follow this channel") {
 		t.Fatalf("retire-with-broken-registry body = %q, want the fail-closed refusal", body)
-	}
-}
-
-func TestRetireWithoutDeletePrimitive(t *testing.T) {
-	// Now that Delete is part of the Store interface, all stores support it.
-	// Retirement should work as long as the channel pointer exists and no hosts follow it.
-	// This test verifies the plumbing is in place by retiring a non-existent canary
-	// and checking for the expected error (which exercises the Delete path).
-	fx := newConsoleFixtureWith(t, true, nil)
-	c := signInPaul(t, fx)
-	csrf := sessionToken(t, fx, c)
-	postForm(t, c, fx.u("/apps/kass/canary/retire"), url.Values{"csrf": {csrf}, "name": {"nonexistent"}})
-	if _, _, body := get(t, c, fx.u("/apps/kass")); !strings.Contains(body, "No canary named") {
-		t.Fatal("retire of nonexistent canary should show 'No canary named' error")
 	}
 }
 
