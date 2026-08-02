@@ -45,6 +45,8 @@ func main() {
 		RunAccounts(args)
 	case "env":
 		RunEnv(args)
+	case "secrets":
+		RunSecrets(args)
 	case "release-keygen":
 		runKeygen(args)
 	case "ops":
@@ -79,6 +81,7 @@ commands:
                               (headless? don't log in: pass -owner instead)
   accounts                   create | list | migrate — the tenancy primitive
   env                         set | unset | list — plain per-app config vars
+  secrets                     set | unset | list | genkey — sealed per-app secrets
   ship | promote | channels  publish and promote releases (-account <sqid|name>)
   adopt                      run one release-adoption pass (the hourly timer's verb)
   canary                     ship this worktree to an ephemeral canary channel
