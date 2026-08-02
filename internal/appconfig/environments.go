@@ -1,0 +1,179 @@
+// Named environments: overlays on an app's default config.json bundle, at
+// the pipelines design's sibling bucket path
+// (2026-08-02-pipelines-design.md §4a). Same manifest shape, same CAS
+// discipline, same schema-1 checks as the default bundle (store.go) — a
+// named environment is not a new format, just a second bucket key an app
+// can write the same shape to.
+//
+// Bucket layout addition:
+//
+//	apps/<acct>/<app>/environments/<name>.json   CAS-guarded, schema-1 manifest
+package appconfig
+
+import (
+	"context"
+	"fmt"
+	"regexp"
+	"sort"
+	"strings"
+
+	"github.com/carlosframework/platform/internal/release"
+)
+
+// EnvironmentKey is the bucket key of app's envName environment bundle —
+// account-scoped and app-scoped the same way Key is, at a sibling path so a
+// prefix listing (ListEnvironments) can enumerate bundles independently of
+// config.json.
+func EnvironmentKey(acct, app, name string) string {
+	return release.AppPrefix(acct, app) + "environments/" + name + ".json"
+}
+
+// EnvironmentsPrefix is the list prefix behind "what named environments does
+// this app have" — every apps/<acct>/<app>/environments/<name>.json key
+// shares it. Unlike release.ChannelsPrefix there is no legacy fallback:
+// environments are new, so there is nothing pre-migration to fall back to.
+func EnvironmentsPrefix(acct, app string) string {
+	return release.AppPrefix(acct, app) + "environments/"
+}
+
+// envNameRe: lowercase letters, digits and hyphens, 1-32 characters — the
+// pipelines design's environment-name shape (§4a). Case-restricted (unlike
+// ValidVarName) because these names appear in bucket paths and CLI
+// arguments an operator types by hand across many apps; one case convention
+// keeps "Demo" and "demo" from silently being two different bundles.
+var envNameRe = regexp.MustCompile(`^[a-z0-9-]{1,32}$`)
+
+// ValidEnvironmentName reports whether name is usable as a named
+// environment bundle name. "default" is refused — it names the implicit
+// base bundle (config.json), not a named overlay — and so is "", since an
+// empty name is how callers ask for "no environment" (LoadMerged's
+// envName == "" case), never a bundle to write.
+func ValidEnvironmentName(name string) bool {
+	if name == "default" {
+		return false
+	}
+	return envNameRe.MatchString(name)
+}
+
+// LoadEnvironment fetches app's envName bundle, an empty manifest (not an
+// error) if it has never been configured — same "never configured is not an
+// error" convention as Get, for the same reason: `carlos env list
+// -environment <name>` has nothing to print either way.
+func LoadEnvironment(ctx context.Context, s release.Store, acct, app, envName string) (*Manifest, error) {
+	if !release.ValidAccount(acct) {
+		return nil, fmt.Errorf("config: invalid account %q", acct)
+	}
+	if !release.ValidApp(app) {
+		return nil, fmt.Errorf("config: invalid app %q", app)
+	}
+	if !ValidEnvironmentName(envName) {
+		return nil, fmt.Errorf("config: invalid environment name %q", envName)
+	}
+	m, found, err := getIfExistsAt(ctx, s, EnvironmentKey(acct, app, envName))
+	if err != nil {
+		return nil, err
+	}
+	if !found {
+		return &Manifest{Schema: 1, App: app, Vars: map[string]Var{}}, nil
+	}
+	return m, nil
+}
+
+// SaveEnvironment applies sets/unsets to app's envName bundle via the exact
+// same CAS read-modify-write path SetEnv/SetSecret/Unset use for the default
+// bundle (applyAt) — a named environment gets the same racing-write
+// ErrCASConflict discipline the default bundle already has.
+func SaveEnvironment(ctx context.Context, s release.Store, acct, app, envName string, sets map[string]Var, unsets []string) error {
+	if !release.ValidAccount(acct) {
+		return fmt.Errorf("config: invalid account %q", acct)
+	}
+	if !release.ValidApp(app) {
+		return fmt.Errorf("config: invalid app %q", app)
+	}
+	if !ValidEnvironmentName(envName) {
+		return fmt.Errorf("config: invalid environment name %q", envName)
+	}
+	return applyAt(ctx, s, EnvironmentKey(acct, app, envName), app, sets, unsets)
+}
+
+// ListEnvironments returns app's named environment bundle names (bare
+// names, not full keys), sorted, from a prefix listing — the source
+// `carlos env environments -app <a>` (and the route -environment existence
+// rail) reads. An app with none configured lists empty, not an error.
+func ListEnvironments(ctx context.Context, s release.Store, acct, app string) ([]string, error) {
+	if !release.ValidAccount(acct) {
+		return nil, fmt.Errorf("config: invalid account %q", acct)
+	}
+	if !release.ValidApp(app) {
+		return nil, fmt.Errorf("config: invalid app %q", app)
+	}
+	prefix := EnvironmentsPrefix(acct, app)
+	keys, err := s.List(ctx, prefix)
+	if err != nil {
+		return nil, err
+	}
+	names := make([]string, 0, len(keys))
+	for _, k := range keys {
+		names = append(names, strings.TrimSuffix(strings.TrimPrefix(k, prefix), ".json"))
+	}
+	sort.Strings(names)
+	return names, nil
+}
+
+// LoadMerged resolves the manifest a route actually gets at materialization
+// time: the default bundle (config.json) overlaid by envName's named
+// bundle, the environment winning per key — one overlay, never a chain
+// (pipelines design §4a).
+//
+// envName == "" resolves to the default bundle alone (or an empty manifest
+// if there is no default bundle either — matches Get/Sync's existing
+// "never configured" convention: sync.go's getIfExists-then-skip path never
+// treats an unconfigured app as an error). A present default with no named
+// environment, or a present named environment with no default, both resolve
+// to just that side — an environment does not require a default to exist.
+//
+// A NAMED environment that is absent is different: the caller (a route
+// bound to it via `carlos route -environment`) asserted it exists, so its
+// absence is a defect the operator needs to see, not a silently empty
+// overlay. This is what makes the route-binding existence rail meaningful —
+// see cli.go's runRoute, which checks existence at BIND time so this error
+// is rare in practice (it means the bundle was deleted after binding, not
+// that the bind was unchecked).
+func LoadMerged(ctx context.Context, s release.Store, acct, app, envName string) (*Manifest, error) {
+	if !release.ValidAccount(acct) {
+		return nil, fmt.Errorf("config: invalid account %q", acct)
+	}
+	if !release.ValidApp(app) {
+		return nil, fmt.Errorf("config: invalid app %q", app)
+	}
+	def, defFound, err := getIfExistsAt(ctx, s, Key(acct, app))
+	if err != nil {
+		return nil, err
+	}
+	if envName == "" {
+		if !defFound {
+			return &Manifest{Schema: 1, App: app, Vars: map[string]Var{}}, nil
+		}
+		return def, nil
+	}
+	if !ValidEnvironmentName(envName) {
+		return nil, fmt.Errorf("config: invalid environment name %q", envName)
+	}
+	env, envFound, err := getIfExistsAt(ctx, s, EnvironmentKey(acct, app, envName))
+	if err != nil {
+		return nil, err
+	}
+	if !envFound {
+		return nil, fmt.Errorf("config: environment %q not found for %s/%s — bound but never created (`carlos env set -app %s -environment %s ...`)", envName, acct, app, app, envName)
+	}
+	merged := &Manifest{Schema: 1, App: app, Vars: map[string]Var{}}
+	if defFound {
+		for k, v := range def.Vars {
+			merged.Vars[k] = v
+		}
+	}
+	for k, v := range env.Vars {
+		merged.Vars[k] = v
+	}
+	return merged, nil
+}
