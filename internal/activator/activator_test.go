@@ -26,6 +26,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/carlosframework/platform/internal/edge"
 	"github.com/carlosframework/platform/internal/registry"
 )
 
@@ -1907,5 +1908,88 @@ func TestExecBackendHasSidecar(t *testing.T) {
 	}
 	if !b.HasSidecar(testRoute("bots.example.com")) {
 		t.Fatal("HasSidecar false with the sidecar env file staged")
+	}
+}
+
+// Start passes a --control-socket flag and starts a purge listener bound to
+// it whenever ExecBackend.Cache is set — the wiring that lets a spawned
+// instance invalidate its own cached responses right after a write.
+//
+// Deviation from the task brief's literal test: the brief asserted the
+// control socket file still exists AFTER Start returns, even on the
+// health-wait error stageLive's fake binary (`#!/bin/sh\n`, never binds
+// rt.Socket) is expected to produce here. That's not actually true of the
+// implementation the same brief specifies — Start's pre-existing
+// health-wait-failure path calls p.Stop() before returning, and Step 3's
+// own childProc.Stop change closes the purge listener there, which (per
+// Go's net.Listener.Close on a unix socket the listener itself created)
+// unlinks the socket file. So by the time Start returns with an error, the
+// file is already gone — confirmed empirically, not a guess. This test
+// instead polls for the socket WHILE Start's health-wait is still running
+// (i.e. before its internal Stop cleanup fires), which is the invariant
+// that's actually guaranteed and is what "Start wires up the purge
+// listener" means in practice.
+func TestExecBackendStartPassesControlSocketFlagAndStartsPurgeListener(t *testing.T) {
+	b := testExecBackend(t)
+	b.Cache = edge.NewCache(edge.DefaultCacheMaxEntries, edge.DefaultCacheMaxBodyBytes)
+	stageLive(t, b, "control-socket.example.com", "v1")
+
+	rt := registry.Route{
+		Host:   "control-socket.example.com",
+		Kind:   "instance",
+		Socket: filepath.Join(t.TempDir(), "instance.sock"),
+	}
+	wantControlSocket := rt.Socket + ".control"
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	done := make(chan struct{})
+	var proc Proc
+	go func() {
+		proc, _, _ = b.Start(ctx, rt) // health-wait error from the fake binary is expected and irrelevant here
+		close(done)
+	}()
+
+	found := false
+	deadline := time.Now().Add(1500 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(wantControlSocket); err == nil {
+			found = true
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	<-done
+	if proc != nil {
+		defer proc.Stop(context.Background())
+	}
+
+	if !found {
+		t.Fatalf("expected control socket %s to exist while Start's health-wait ran", wantControlSocket)
+	}
+}
+
+// A nil ExecBackend.Cache disables the purge listener entirely — no control
+// socket, no error.
+func TestExecBackendStartWithNilCacheSkipsPurgeListener(t *testing.T) {
+	b := testExecBackend(t) // b.Cache left nil
+	stageLive(t, b, "no-cache.example.com", "v1")
+
+	rt := registry.Route{
+		Host:   "no-cache.example.com",
+		Kind:   "instance",
+		Socket: filepath.Join(t.TempDir(), "instance.sock"),
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	proc, _, _ := b.Start(ctx, rt)
+	if proc != nil {
+		defer proc.Stop(context.Background())
+	}
+
+	if _, err := os.Stat(rt.Socket + ".control"); err == nil {
+		t.Fatal("expected no control socket when ExecBackend.Cache is nil")
 	}
 }

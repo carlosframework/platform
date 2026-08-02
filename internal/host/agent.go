@@ -110,6 +110,12 @@ func RunAgent(args []string) {
 		log.Fatalf("agent: open registry %s: %v", regPath, err)
 	}
 
+	// Constructed once here so the activator's ExecBackend (purges) and the
+	// edge (reads + serves cached hits) share the very same store — see the
+	// package doc comment above about caching applying before the
+	// hibernation branch.
+	cache := edge.NewCache(edge.DefaultCacheMaxEntries, edge.DefaultCacheMaxBodyBytes)
+
 	cfg, err := activator.ConfigFromEnv()
 	if err != nil {
 		log.Fatalf("agent: %v", err)
@@ -126,6 +132,7 @@ func RunAgent(args []string) {
 				Cfg:     *cfg,
 				OptDir:  release.OptDir(),
 				DataDir: dd,
+				Cache:   cache,
 			},
 			Unit: &activator.UnitBackend{OptDir: release.OptDir()},
 		}, reg) // the registry satisfies activator.DueStore directly
@@ -142,7 +149,7 @@ func RunAgent(args []string) {
 	// The same serving loop as `carlos edge`, with the activator injected.
 	// Caching applies here too: cached hits still avoid the activator, which
 	// is the entire point of checking the cache before the hibernation branch.
-	edge.RunWithActivator(args, act, edge.NewCache(edge.DefaultCacheMaxEntries, edge.DefaultCacheMaxBodyBytes))
+	edge.RunWithActivator(args, act, cache)
 
 	// The edge has drained; take the children down too (they're this process's
 	// children — orphaning them would strand their leases until TTL expiry).
