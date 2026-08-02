@@ -13,8 +13,6 @@ package main
 import (
 	"context"
 	"crypto/ed25519"
-	"crypto/rand"
-	"encoding/binary"
 	"errors"
 	"flag"
 	"fmt"
@@ -31,7 +29,7 @@ import (
 
 const accountsUsage = `usage: carlos accounts <create|list|migrate>
 
-  create -name <name>            mint an account: a random 40-bit id, its
+  create -name <name>            mint an account: the next free id, its
                                  frozen sqid, and the bucket manifest every
                                  box materializes identity from
   list                           sqid, name, and app count
@@ -66,24 +64,6 @@ func RunAccounts(args []string) {
 	}
 }
 
-// newAccountID mints an account id the same way the console does: 40 random
-// bits, never 0 or 1 (id 1 is the built-in ops account, pinned by registry
-// migration). Duplicated rather than shared because internal/console is the
-// console's own package and the CLI must not depend on it — the RULE, not the
-// code, is what has to match, and both are pinned by tests.
-func newAccountID() int64 {
-	for {
-		var b [8]byte
-		if _, err := rand.Read(b[:]); err != nil {
-			log.Fatalf("accounts: read randomness: %v", err)
-		}
-		id := int64(binary.BigEndian.Uint64(b[:]) & ((1 << 40) - 1))
-		if id > 1 {
-			return id
-		}
-	}
-}
-
 func runAccountsCreate(args []string) {
 	fs := flag.NewFlagSet("accounts create", flag.ExitOnError)
 	regPath := fs.String("registry", defaultRegistry(), "registry database")
@@ -92,14 +72,15 @@ func runAccountsCreate(args []string) {
 	if strings.TrimSpace(*name) == "" {
 		log.Fatal("usage: carlos accounts create -name <name>")
 	}
-	id := newAccountID()
-	sqid := domains.Sqid(id)
 	store := openStore()
-	// The bucket first: identity lives there, and the registry only ever
-	// materializes it. A registry row whose manifest never landed would be an
-	// account that vanishes on the next rebuild.
-	if err := writeAccountManifest(context.Background(), store, id, sqid, *name, time.Now()); err != nil {
-		log.Fatalf("accounts create: write manifest: %v", err)
+	// The bucket first, and not just for ordering: the manifest write IS the
+	// allocator. domains.MintAccount picks the next free integer and claims it
+	// with a create-only Put, so this CLI and a console minting at the same
+	// moment cannot land on the same id — and the registry, which only ever
+	// materializes what the bucket says, never has to assign anything.
+	id, sqid, err := domains.MintAccount(context.Background(), store, *name, time.Now())
+	if err != nil {
+		log.Fatalf("accounts create: %v", err)
 	}
 	r, err := registry.Open(*regPath)
 	if err != nil {
@@ -111,27 +92,6 @@ func runAccountsCreate(args []string) {
 	}
 	fmt.Printf("created account %q\n  id:   %d\n  sqid: %s\n", *name, id, sqid)
 	fmt.Printf("use it with: carlos ship -account %s -app <app> ...\n", sqid)
-}
-
-// writeAccountManifest publishes an account's identity into the bucket at
-// accounts/<sqid>/account.json. Overwrite-safe (read etag, put, one retry),
-// the same shape the console's writer uses.
-func writeAccountManifest(ctx context.Context, s release.Store, id int64, sqid, name string, created time.Time) error {
-	body := []byte(fmt.Sprintf(`{"id":%d,"sqid":%q,"name":%q,"created_at":%q}`,
-		id, sqid, name, created.UTC().Format(time.RFC3339)))
-	key := "accounts/" + sqid + "/account.json"
-	put := func() error {
-		etag := ""
-		if _, cur, err := s.Get(ctx, key); err == nil {
-			etag = cur
-		}
-		_, err := s.Put(ctx, key, body, etag)
-		return err
-	}
-	if err := put(); err != nil {
-		return put() // one retry on a lost race; a second loss surfaces
-	}
-	return nil
 }
 
 func runAccountsList(args []string) {

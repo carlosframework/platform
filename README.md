@@ -29,13 +29,15 @@ has members. Kass, Keymail and Woodstar each get their own rather than sharing
 one flat list, and a self-hosted single-app deployment can give team A and
 team B separate accounts that deploy independently.
 
-An account is `{id, sqid, name}`. The **id** is a random 40-bit integer minted
-by the console at creation and written to `accounts/<sqid>/account.json` in
-the deployment bucket; the registry only ever *materializes* what the bucket
-says, never assigns. That is what makes account identity survive a registry
-rebuild and be identical on every box — and, because the ids are random,
-sqids are not enumerable: you cannot walk `bab`, `bac`, `bad` to discover who
-else is on a deployment. The **sqid** is the frozen encoder over that id and
+An account is `{id, sqid, name}`. The **id** is the next free integer,
+allocated at creation by a create-only write of `accounts/<sqid>/account.json`
+in the deployment bucket; the registry only ever *materializes* what the
+bucket says, never assigns. That is what makes account identity survive a
+registry rebuild and be identical on every box: minted once, recorded in the
+bucket, never reassigned. Sequential ids keep sqids short enough to live in a
+hostname you can read out (`kass.bac.oncarlos.com`); they are not secret, and
+never were — every platform hostname's certificate is published in
+Certificate Transparency. The **sqid** is the frozen encoder over that id and
 is the account's public identity, in every platform domain and every bucket
 key. The **name** is free text and deliberately not unique: two accounts may
 both be called "Blog", because identity is the sqid and there is nothing to

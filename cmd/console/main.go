@@ -13,6 +13,13 @@
 //	console grant -operator <address>  make address a fleet operator
 //	console revoke -operator <address> remove that operator role
 //	console owners                     list every owner and their apps
+//	console member -add <address> <account-sqid> [-role owner|member]
+//	console member -remove <address> <account-sqid>
+//	console member -list <account-sqid>
+//	                                   membership IS authorization in the
+//	                                   accounts model — a member can deploy
+//	                                   every app in the account — so adding
+//	                                   and REMOVING one is box-side authority
 //	console migrate-app -app <a> -to <sqid>
 //	                                   re-home an app onto another account —
 //	                                   the console half of
@@ -79,6 +86,8 @@ func main() {
 		if err != nil {
 			log.Fatal(err)
 		}
+	case "member":
+		runMember(os.Args[2:])
 	case "migrate-app":
 		migrateApp(os.Args[2:])
 	case "owners":
@@ -101,7 +110,9 @@ func main() {
 }
 
 func usage() {
-	log.Fatal("usage: console serve | grant [-operator] <address> [<app>] | revoke [-operator] <address> [<app>] | owners | migrate-app -app <app> -to <sqid> [-from <sqid>]")
+	log.Fatal("usage: console serve | grant [-operator] <address> [<app>] | revoke [-operator] <address> [<app>] | owners | " +
+		"member -add|-remove <address> <account-sqid> [-role owner|member] | member -list <account-sqid> | " +
+		"migrate-app -app <app> -to <sqid> [-from <sqid>]")
 }
 
 // migrateApp completes the second half of `carlos accounts migrate`: that
@@ -218,6 +229,19 @@ func openConsoleDB() *console.Store {
 		log.Fatal(err)
 	}
 	return st
+}
+
+// optionalStore is openStore for the verbs that would LIKE the deployment
+// bucket but must work without it. `console member` reads account manifests
+// out of it to catch up on accounts minted by `carlos accounts create`; a box
+// with neither variable set is a legal deployment (grant/revoke/owners have
+// always needed only CONSOLE_DB), and refusing to run there would take away
+// the membership tooling on exactly the boxes least able to spare it.
+func optionalStore() release.Store {
+	if os.Getenv("CARLOS_DEPLOYMENT_BUCKET") == "" && os.Getenv("CARLOS_DEPLOYMENT_DIR") == "" {
+		return nil
+	}
+	return openStore()
 }
 
 // openStore mirrors the carlos CLI's ~10-line store-open helper (cli.go);

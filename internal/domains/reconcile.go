@@ -84,7 +84,7 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 	// the built-in ops account.
 	known := map[string]bool{OpsSqid: true} // sqid -> materialized
 	for _, key := range acctKeys {
-		sqid, ok := accountManifestSqid(key)
+		sqid, ok := AccountManifestSqid(key)
 		if !ok {
 			continue
 		}
@@ -319,10 +319,16 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 // deployment has it, console or not.
 var OpsSqid = Sqid(1)
 
-// accountManifestSqid reports whether key is an account manifest
+// AccountManifestSqid reports whether key is an account manifest
 // (accounts/<sqid>/account.json, exactly one path level deep) and which sqid
 // its PATH claims.
-func accountManifestSqid(key string) (string, bool) {
+//
+// Exported because the console materializes accounts from the SAME objects
+// this reconcile pass does. One parser, not two: if the two ever disagreed
+// about what counts as a manifest, the console and the registry would hold
+// different account sets on the same box — and the account set is what tells a
+// qualified bucket key from a legacy one.
+func AccountManifestSqid(key string) (string, bool) {
 	rest, ok := strings.CutPrefix(key, "accounts/")
 	if !ok {
 		return "", false

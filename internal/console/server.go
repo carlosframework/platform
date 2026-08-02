@@ -22,6 +22,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/carlosframework/platform/internal/domains"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/status"
 )
@@ -157,11 +158,26 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	s.mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprintln(w, "ok")
 	})
-	// One-time backfill: every existing per-app grant becomes a membership of
-	// the ops account, which is where every pre-accounts app already lives.
-	// Idempotent, and cheap enough to run on every start.
-	if err := st.BackfillOpsMemberships(time.Now()); err != nil {
+	// Catch up on accounts minted outside this database — `carlos accounts
+	// create` writes the bucket manifest and the registry row and never opens
+	// console state. Startup is the natural place: the account switcher, the
+	// membership gate and every /a/<sqid>/… route resolve through the accounts
+	// table, so an account the console has not materialized is invisible to
+	// all of them. Best-effort; a bucket hiccup must not stop the console
+	// booting.
+	materializeQuietly(context.Background(), cfg.Releases, st)
+	// The pre-accounts backfill: operators become owners of ops, every granted
+	// app name is claimed there, and non-operator grant holders are left out
+	// and REPORTED — a per-app grant was never authority over ops. Additive and
+	// idempotent, so it is cheap enough to run on every start. The report is
+	// logged rather than acted on: only an operator can decide who gets an
+	// account of their own, but nobody can decide it if nobody is told.
+	needAccounts, err := st.BackfillOpsMemberships(time.Now())
+	if err != nil {
 		return nil, err
+	}
+	if advice := grantHolderAdvice(needAccounts); advice != "" {
+		log.Print(advice)
 	}
 	return s, nil
 }
@@ -352,23 +368,32 @@ func (s *Server) currentAccount(ctx context.Context, addr string) (string, error
 	return a.Sqid, nil
 }
 
-// mintAccount creates an account owned by addr: a random id (never derived
-// from a row number), its frozen sqid, the console DB rows, and the bucket
-// manifest that every box materializes from.
+// mintAccount creates an account owned by addr: the next free id allocated in
+// the bucket, its frozen sqid, and the console DB rows.
 //
-// The manifest write is best-effort by design — the account already exists in
-// the console, and a bucket hiccup must not lose it. The consequence of a
-// missed write is only that platform domains wait for the next successful
-// one, which the account page re-attempts.
+// The bucket write comes FIRST and is no longer best-effort, because it is now
+// the allocator: the id is claimed by a create-only manifest write, which is
+// what stops two boxes minting the same integer at the same moment. A console
+// row whose manifest never landed would be an account that vanishes on the
+// next rebuild — worse than a "new account" button that reports the outage.
 func (s *Server) mintAccount(ctx context.Context, name, ownerAddr string) (*Account, error) {
-	id := NewAccountID()
-	sqid := accountSqid(id)
 	now := time.Now()
-	if err := s.store.CreateAccount(id, sqid, name, ownerAddr, now); err != nil {
+	id, sqid, err := domains.MintAccount(ctx, s.cfg.Releases, name, now)
+	if err != nil {
 		return nil, err
 	}
-	if err := WriteAccountManifest(ctx, s.cfg.Releases, id, sqid, name, now); err != nil {
-		log.Printf("console: account manifest for %s: %v", sqid, err)
+	if err := s.store.CreateAccount(id, sqid, name, ownerAddr, now); err != nil {
+		// The manifest already landed, so the id is claimed and there is now an
+		// account in the bucket with no console row and no owner. It is
+		// unreachable rather than dangerous (no membership means no access, and
+		// materialization gives it no members either), and the next mint simply
+		// takes the id after it. But without this line the only trace is a 500
+		// in the user's browser: name the sqid so the stranded account can be
+		// found and either adopted with `console member -add … -role owner` or
+		// deleted from the bucket.
+		log.Printf("console: minted account %s (id %d, %q) into the bucket but could not record it "+
+			"locally: %v — accounts/%s/account.json is stranded with no owner", sqid, id, name, err, sqid)
+		return nil, err
 	}
 	if err := s.store.SetLastAccount(ownerAddr, id); err != nil {
 		log.Printf("console: set last account for %s: %v", ownerAddr, err)
@@ -496,7 +521,7 @@ func (s *Server) handleInvite(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/a/"+url.PathEscape(acct.Sqid)+"/", http.StatusSeeOther)
 	}
 	to := strings.ToLower(strings.TrimSpace(r.FormValue("address")))
-	if !validAddress(to) {
+	if !ValidAddress(to) {
 		back("err", "That doesn't look like a keymail address.")
 		return
 	}
@@ -607,7 +632,7 @@ func (s *Server) handleContinue(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/auth/signin", http.StatusSeeOther)
 		return
 	}
-	if !validAddress(addr) {
+	if !ValidAddress(addr) {
 		p := page{Title: "Sign in", Error: "That doesn't look like a keymail address — expected something like you@keymail.dev."}
 		s.render(w, http.StatusOK, "home", p)
 		return
@@ -638,7 +663,12 @@ func (s *Server) handleContinue(w http.ResponseWriter, r *http.Request) {
 	s.render(w, http.StatusOK, "check", p)
 }
 
-func validAddress(a string) bool {
+// ValidAddress is the console's one shape check on a keymail address:
+// <local>@<host>, no whitespace. Exported because the box-side verbs
+// (`console member`) must reject a typo with the SAME rule the web surface
+// uses — a membership created from the command line for an address the sign-in
+// form would refuse is a grant nobody can ever claim.
+func ValidAddress(a string) bool {
 	i := strings.LastIndex(a, "@")
 	return i > 0 && i < len(a)-1 && !strings.ContainsAny(a, " \t\r\n")
 }

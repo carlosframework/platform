@@ -39,7 +39,7 @@ inventing a permissions model before there is a second user to test it
 against. Every account has at least one owner; the last owner cannot be
 removed or demoted (transfer first).
 
-### Durable identity — why the console mints the id
+### Durable identity — why the id is minted into the bucket
 
 Account identity must survive a registry rebuild and be identical on every
 box in a deployment. Deriving it from an AUTOINCREMENT registry row id (the
@@ -48,11 +48,11 @@ bucket-listing order at first reconcile, so a rebuild — or a second box
 materializing accounts in a different order — silently re-homes every
 platform domain.
 
-Instead: **the console mints the random id at account creation and writes
-it into the bucket**, at `accounts/<sqid>/account.json`:
+Instead: **the id is minted once, into the bucket**, at
+`accounts/<sqid>/account.json`:
 
 ```json
-{"id": 793481920157, "sqid": "kqmv", "name": "Kass",
+{"id": 3, "sqid": "bad", "name": "Kass",
  "created_at": "2026-08-02T09:00:00Z"}
 ```
 
@@ -65,6 +65,11 @@ assign in bucket-listing order, so a rebuild reassigned them.
 
 Minting must use a **create-only write**, retrying with the next id on
 conflict, so two concurrent minters can never claim the same integer.
+Built as `domains.MintAccount`: list the manifests, take `max+1`, claim it
+with a create-only `Put`; the loser of a race re-lists and takes the next id
+rather than overwriting a live account's identity. Retries are bounded and
+exhausting them fails loudly, because a store that conflicts forever is a
+broken deployment, not something to spin on.
 
 Sequential ids are enumerable, and that is accepted: every platform
 domain gets a Let's Encrypt certificate, and Certificate Transparency

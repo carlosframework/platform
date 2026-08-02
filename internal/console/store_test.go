@@ -3,9 +3,20 @@ package console
 import (
 	"path/filepath"
 	"reflect"
+	"sync/atomic"
 	"testing"
 	"time"
 )
+
+// testAccountID hands out distinct account ids for fixtures that just need an
+// account to exist. Real minting is a bucket operation now
+// (domains.MintAccount, which allocates the next free integer with a
+// create-only manifest write) and most of these tests have no bucket in play;
+// they only care that two fixture accounts differ. Starts well above the
+// built-in ops id and any hand-written literal in these tests.
+var testIDs atomic.Int64
+
+func testAccountID() int64 { return 1000 + testIDs.Add(1) }
 
 func openTestStore(t *testing.T) *Store {
 	t.Helper()

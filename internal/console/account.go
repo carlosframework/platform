@@ -1,14 +1,13 @@
-// Account identity: minted here, written to the bucket, materialized by the
-// registry. The console is where an account is born — the id is a random
-// 40-bit integer, not a row number — because identity has to survive a
-// registry rebuild and be identical on every box in a deployment. See
+// Account identity: minted into the BUCKET (domains.MintAccount), then
+// materialized by the registry and by the console's own tables. The id is the
+// next free integer, allocated by a create-only manifest write rather than by
+// any local row number, because identity has to survive a registry rebuild and
+// be identical on every box in a deployment. See
 // docs/superpowers/specs/2026-08-02-multi-account-design.md §1.
 package console
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"os"
@@ -18,34 +17,6 @@ import (
 	"github.com/carlosframework/platform/internal/release"
 )
 
-// accountIDBits is the width of a minted account id. 40 bits is ~1.1e12
-// values: with the ~thousands of accounts a deployment plausibly holds, a
-// collision is negligible, while the sqid stays short enough to live
-// comfortably in a hostname label.
-const accountIDBits = 40
-
-// NewAccountID mints an account id: 40 random bits, never 0 and never 1 (id 1
-// is the built-in ops account on every deployment, pinned by registry
-// migration). Randomness is not just uniqueness — it makes sqids
-// non-enumerable, so nobody can walk bab, bac, bad to discover who else is on
-// a deployment.
-//
-// crypto/rand.Read cannot fail on any platform this runs on (Go 1.24 made it
-// infallible); a defensive retry loop would be untestable dead code, so a
-// draw of 0 or 1 simply redraws.
-func NewAccountID() int64 {
-	for {
-		var b [8]byte
-		if _, err := rand.Read(b[:]); err != nil {
-			continue
-		}
-		id := int64(binary.BigEndian.Uint64(b[:]) & ((1 << accountIDBits) - 1))
-		if id > 1 {
-			return id
-		}
-	}
-}
-
 // accountSqid is the account's public identity: the FROZEN encoder over its
 // id (internal/domains). Wrapped here so every mint in the console goes
 // through one place — the encoding is what every platform domain and every
@@ -54,17 +25,14 @@ func accountSqid(id int64) string { return domains.Sqid(id) }
 
 // AccountManifestKey is where an account's identity lives in the bucket. The
 // sqid is in the PATH as well as the body so the agent can list accounts
-// without opening every object.
-func AccountManifestKey(sqid string) string { return "accounts/" + sqid + "/account.json" }
+// without opening every object. Defined once, in internal/domains, and shared
+// by everything that touches the object: the console, the CLI and the agent's
+// reconcile pass.
+func AccountManifestKey(sqid string) string { return domains.AccountManifestKey(sqid) }
 
 // accountManifest is the wire shape at that key. The agent's reconcile pass
 // materializes exactly this and assigns nothing.
-type accountManifest struct {
-	ID        int64     `json:"id"`
-	Sqid      string    `json:"sqid"`
-	Name      string    `json:"name"`
-	CreatedAt time.Time `json:"created_at"`
-}
+type accountManifest = domains.AccountManifest
 
 // WriteAccountManifest publishes an account into the deployment bucket — the
 // one place account identity crosses from the console to every box. The
