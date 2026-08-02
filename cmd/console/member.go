@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"flag"
 	"fmt"
 	"log"
@@ -77,14 +78,24 @@ func runMember(args []string) {
 
 	st := openConsoleDB()
 	defer st.Close()
+	// The bucket is the control plane and the console is not its only minter:
+	// `carlos accounts create` writes the manifest and the registry row without
+	// ever opening this database. Catch up BEFORE deciding a sqid does not
+	// exist, or this verb refuses to administer accounts that demonstrably do.
+	if _, err := console.MaterializeAccounts(context.Background(), optionalStore(), st); err != nil {
+		// Not fatal: an unreachable bucket must never be the thing that stops
+		// an operator removing a membership.
+		log.Printf("warning: could not read accounts from the deployment bucket: %v", err)
+	}
 
 	acct, err := st.AccountBySqid(sqid)
 	if err != nil {
 		log.Fatal(err)
 	}
 	if acct == nil {
-		log.Fatalf("no account %q: nothing with that sqid in %s — create one with: "+
-			"carlos accounts create -name <name>", sqid, envOr("CONSOLE_DB", "/data/console/console.db"))
+		log.Fatalf("no account %q: nothing with that sqid in %s, and no %s in the deployment bucket — "+
+			"create one with: carlos accounts create -name <name>",
+			sqid, envOr("CONSOLE_DB", "/data/console/console.db"), console.AccountManifestKey(sqid))
 	}
 
 	switch {

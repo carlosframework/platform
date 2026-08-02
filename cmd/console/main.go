@@ -231,6 +231,19 @@ func openConsoleDB() *console.Store {
 	return st
 }
 
+// optionalStore is openStore for the verbs that would LIKE the deployment
+// bucket but must work without it. `console member` reads account manifests
+// out of it to catch up on accounts minted by `carlos accounts create`; a box
+// with neither variable set is a legal deployment (grant/revoke/owners have
+// always needed only CONSOLE_DB), and refusing to run there would take away
+// the membership tooling on exactly the boxes least able to spare it.
+func optionalStore() release.Store {
+	if os.Getenv("CARLOS_DEPLOYMENT_BUCKET") == "" && os.Getenv("CARLOS_DEPLOYMENT_DIR") == "" {
+		return nil
+	}
+	return openStore()
+}
+
 // openStore mirrors the carlos CLI's ~10-line store-open helper (cli.go);
 // duplicated here because cmd/console cannot import package main.
 func openStore() release.Store {

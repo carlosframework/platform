@@ -433,6 +433,30 @@ func (s *Store) CreateAccount(id int64, sqid, name, ownerAddress string, now tim
 	return tx.Commit()
 }
 
+// EnsureAccount records an account the console did NOT mint — one that already
+// exists in the bucket (MaterializeAccounts). added reports whether this call
+// created the row.
+//
+// Unlike CreateAccount it deliberately creates no membership, and that is not
+// an oversight: `carlos accounts create` records no owner anywhere, so the
+// console has nobody to name. Inventing one — the invoking operator, the first
+// user, anyone — would be minting authority out of thin air over an account
+// this box knows nothing about. An ownerless row is honest, harmless (no
+// membership means no access), and exactly what `console member -add <addr>
+// <sqid> -role owner` is for.
+//
+// INSERT OR IGNORE, never REPLACE: an account the console already knows must
+// keep its id, its name and its members.
+func (s *Store) EnsureAccount(id int64, sqid, name string, created time.Time) (added bool, err error) {
+	res, err := s.db.Exec(`INSERT OR IGNORE INTO accounts (id, sqid, name, created_at) VALUES (?, ?, ?, ?)`,
+		id, sqid, name, created.Unix())
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n > 0, err
+}
+
 // AccountBySqid returns the account with that public identity, or (nil, nil)
 // when there is none — "no such account" is an answer, not an error, and the
 // caller renders it as the same 404 a nonexistent page gets.

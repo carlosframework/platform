@@ -7,6 +7,8 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/console"
+	"github.com/carlosframework/platform/internal/domains"
+	"github.com/carlosframework/platform/internal/release"
 )
 
 // `console member` is the box-side membership tool, and it exists because
@@ -158,7 +160,7 @@ func TestMemberVerbRejectsBadArguments(t *testing.T) {
 		want []string
 	}{
 		{"unknown account", []string{"member", "-add", "dev@keymail.dev", "nosuch"},
-			[]string{"nosuch", "carlos accounts create"}},
+			[]string{"nosuch", "accounts/nosuch/account.json", "carlos accounts create"}},
 		{"malformed address", []string{"member", "-add", "dev", "bab"},
 			[]string{"dev", "@"}},
 		{"unknown role", []string{"member", "-add", "dev@keymail.dev", "bab", "-role", "admin"},
@@ -177,6 +179,45 @@ func TestMemberVerbRejectsBadArguments(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// `carlos accounts create` mints an account into the BUCKET and the registry
+// and never opens the console database. Before materialization, `console
+// member -add` refused that sqid — on the same box that had just created it.
+func TestMemberVerbAdministersABucketOnlyAccount(t *testing.T) {
+	bin := buildConsole(t)
+	tmp := t.TempDir()
+	dbPath := filepath.Join(tmp, "console.db")
+	bucket := filepath.Join(tmp, "bucket")
+	run := runner(t, bin, "CONSOLE_DB="+dbPath, "CARLOS_DEPLOYMENT_DIR="+bucket)
+
+	// Exactly what `carlos accounts create` leaves behind: a manifest, and
+	// nothing at all in the console's database.
+	const id = int64(42)
+	sqid := domains.Sqid(id)
+	rel := release.NewDirStore(bucket)
+	if err := console.WriteAccountManifest(t.Context(), rel, id, sqid, "Kass", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+
+	out, err := run("member", "-add", "paul@keymail.dev", sqid, "-role", "owner")
+	if err != nil {
+		t.Fatalf("member -add on a bucket-only account: %v\n%s", err, out)
+	}
+	if role := roleOf(t, dbPath, id, "paul@keymail.dev"); role != console.RoleOwner {
+		t.Fatalf("role = %q, want owner", role)
+	}
+	// The id came from the manifest, not from a fresh mint: an invented id
+	// would put the account at a different sqid and re-home everything it owns.
+	st, err := console.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	acct, err := st.AccountBySqid(sqid)
+	if err != nil || acct == nil || acct.ID != id || acct.Name != "Kass" {
+		t.Fatalf("materialized account = %+v (%v), want id %d named Kass", acct, err, id)
 	}
 }
 

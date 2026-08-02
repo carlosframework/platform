@@ -157,6 +157,14 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	s.mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprintln(w, "ok")
 	})
+	// Catch up on accounts minted outside this database — `carlos accounts
+	// create` writes the bucket manifest and the registry row and never opens
+	// console state. Startup is the natural place: the account switcher, the
+	// membership gate and every /a/<sqid>/… route resolve through the accounts
+	// table, so an account the console has not materialized is invisible to
+	// all of them. Best-effort; a bucket hiccup must not stop the console
+	// booting.
+	materializeQuietly(context.Background(), cfg.Releases, st)
 	// One-time backfill: every existing per-app grant becomes a membership of
 	// the ops account, which is where every pre-accounts app already lives.
 	// Idempotent, and cheap enough to run on every start.
