@@ -365,3 +365,23 @@ func TestBootstrapIdempotent(t *testing.T) {
 		}
 	}
 }
+
+func TestIsCanaryRoute(t *testing.T) {
+	cases := []struct {
+		channel string
+		want    bool
+	}{
+		{"canary/x", true},
+		{"canary/pr-142", true},
+		{"stable", false},
+		{"beta", false},
+		{"canary", false}, // no slash — same convention as bake.go's DefaultHolds wildcard
+		{"", false},
+	}
+	for _, c := range cases {
+		rt := registry.Route{Channel: c.channel}
+		if got := isCanaryRoute(rt); got != c.want {
+			t.Errorf("isCanaryRoute(Channel=%q) = %v, want %v", c.channel, got, c.want)
+		}
+	}
+}

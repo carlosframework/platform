@@ -1,11 +1,13 @@
 // The `carlos agent` verb — the single-box role: edge (TLS + host routing) +
-// hibernation activator + hourly release adoption + the fleet status page's
-// 5-minute self-report composed in one process. The composition is new
-// here, but each part is a port: the edge from Eleven's router.go, the
-// activator from lchat activator.go, the adopt loop is release.Pass on the
-// cadence of Eleven's updater timer, and the status loop is
-// internal/status's CollectBox/WriteBox/BuildFleet/PublishFleet run on a
-// timer with one publisher elected via internal/lease.
+// hibernation activator + hourly release adoption (plus a canary/*-only
+// fast-adopt sweep every few seconds, canaryAdoptLoop) + the fleet status
+// page's 5-minute self-report composed in one process. The composition is
+// new here, but each part is a port: the edge from Eleven's router.go, the
+// activator from lchat activator.go, the adopt loop is release.Pass (or,
+// for canaries, release.PassFilter) on the cadence of Eleven's updater
+// timer, and the status loop is internal/status's
+// CollectBox/WriteBox/BuildFleet/PublishFleet run on a timer with one
+// publisher elected via internal/lease.
 //
 // Fleet status page config surface (every env var any part of this file
 // reads for it, gathered in one place since no single function owns the
@@ -133,6 +135,7 @@ func RunAgent(args []string) {
 	}
 
 	go adoptLoop(reg)
+	go canaryAdoptLoop(reg)
 	go statusLoop(reg)
 	go domainsLoop(reg, peekAcmeCache(args))
 
@@ -195,6 +198,47 @@ func adoptLoop(reg *registry.Registry) {
 			log.Printf("agent: adopt pass: %v", err)
 		}
 	}
+}
+
+// canaryAdoptLoop mirrors adoptLoop but sweeps only routes following a
+// canary/* channel, every few seconds instead of hourly — "I promoted a
+// canary, why is my box still on the old version for the next 40 minutes"
+// with a real fix instead of an operator forcing `carlos adopt` by hand.
+// Bounded deliberately to canary/*: those channels are individually
+// created and inherently low-cardinality (one deliberate rollout at a
+// time, never the whole fleet — see release.PassFilter's doc comment and
+// bake.go's "canary/* has no window"), so this can't grow into a
+// fleet-wide poll storm the way sweeping every route this fast would.
+// Stable/beta routes stay on adoptLoop's hourly cadence: they're
+// bake-gated for a day or three regardless, so faster polling would buy
+// nothing there.
+func canaryAdoptLoop(reg *registry.Registry) {
+	ctx := context.Background()
+	store, err := openDeployStore(ctx)
+	if err != nil {
+		return // adoptLoop already logged this
+	}
+	pub, err := release.ParsePublicKey(os.Getenv("CARLOS_RELEASE_PUBKEY"), "CARLOS_RELEASE_PUBKEY")
+	if err != nil {
+		return // ditto
+	}
+	optDir := release.OptDir()
+	log.Printf("agent: canary adopt loop armed (2s + jitter, canary/* routes only)")
+	for {
+		time.Sleep(2*time.Second + rand.N(time.Second))
+		if err := release.PassFilter(ctx, reg, store, pub, optDir, restartRoute, isCanaryRoute); err != nil {
+			log.Printf("agent: canary adopt pass: %v", err)
+		}
+	}
+}
+
+// isCanaryRoute reports whether rt follows a canary/* channel — the same
+// two-segment convention bake.go's DefaultHolds wildcard matches (a bare
+// "canary" with no slash is NOT covered, same as bake.go: it falls through
+// to the unknown-channel default there, so it shouldn't fast-poll here
+// either).
+func isCanaryRoute(rt registry.Route) bool {
+	return strings.HasPrefix(rt.Channel, "canary/")
 }
 
 // peekAcmeCache pre-parses the agent args for -acme-cache the same way
