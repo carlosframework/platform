@@ -146,6 +146,7 @@ func RunAgent(args []string) {
 	go canaryAdoptLoop(reg)
 	go statusLoop(reg)
 	go domainsLoop(reg, peekAcmeCache(args))
+	go metricsLoop()
 
 	// The same serving loop as `carlos edge`, with the activator injected.
 	// Caching applies here too: cached hits still avoid the activator, which
