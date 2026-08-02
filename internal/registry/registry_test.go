@@ -462,3 +462,94 @@ func TestStatusNamedRoundTrip(t *testing.T) {
 		t.Error("status_named did not round-trip")
 	}
 }
+
+// SetChannel is the narrow UPDATE `carlos route` writes through: same
+// rationale as SetAccount (a read-modify-write Upsert racing a deploy's
+// SetVersions or the activator's SetNextDue would clobber those columns), and
+// it must fail loudly on an unknown host so the CLI can name it rather than
+// silently doing nothing.
+func TestSetChannelNarrow(t *testing.T) {
+	reg := openTestRegistry(t)
+	if err := reg.Upsert(Route{Host: "keymail.dev", Kind: "instance", App: "keymail",
+		Channel: "canary/keymail", Version: "5457379"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.SetChannel("keymail.dev", "stable"); err != nil {
+		t.Fatal(err)
+	}
+	got, err := reg.Get("keymail.dev")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Channel != "stable" {
+		t.Fatalf("channel = %q, want stable", got.Channel)
+	}
+	if got.App != "keymail" || got.Version != "5457379" {
+		t.Fatalf("SetChannel clobbered unrelated columns: %+v", got)
+	}
+}
+
+func TestSetChannelUnknownHostErrors(t *testing.T) {
+	reg := openTestRegistry(t)
+	if err := reg.SetChannel("nope.example.com", "stable"); err == nil {
+		t.Fatal("SetChannel on an unknown host: got nil error, want one")
+	}
+}
+
+// SetChannels is `carlos route -app`'s write path: one transaction across
+// every matched route, so a bad host mid-batch (or a crash mid-write) can
+// never leave an app split across two channels — the CRITICAL 1 finding in
+// the route-verb review. A check-then-write-per-route loop had already
+// proven this fails: with a caller doing the checking up front and this
+// doing the writing, either every row moves or none do.
+func TestSetChannelsAllOrNothing(t *testing.T) {
+	reg := openTestRegistry(t)
+	for _, h := range []string{"a.example.com", "b.example.com"} {
+		if err := reg.Upsert(Route{Host: h, Kind: "instance", App: "demo", Channel: "canary/x"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	err := reg.SetChannels([]string{"a.example.com", "nosuch.example.com", "b.example.com"}, "stable")
+	if err == nil {
+		t.Fatal("SetChannels with an unknown host in the batch: got nil error, want one")
+	}
+	for _, h := range []string{"a.example.com", "b.example.com"} {
+		got, gerr := reg.Get(h)
+		if gerr != nil {
+			t.Fatal(gerr)
+		}
+		if got.Channel != "canary/x" {
+			t.Fatalf("%s channel = %q after a failed batch, want untouched canary/x — the batch was not atomic", h, got.Channel)
+		}
+	}
+}
+
+func TestSetChannelsUpdatesEveryHost(t *testing.T) {
+	reg := openTestRegistry(t)
+	for _, h := range []string{"a.example.com", "b.example.com", "c.example.com"} {
+		if err := reg.Upsert(Route{Host: h, Kind: "instance", App: "demo", Channel: "canary/x"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := reg.SetChannels([]string{"a.example.com", "b.example.com", "c.example.com"}, "stable"); err != nil {
+		t.Fatal(err)
+	}
+	for _, h := range []string{"a.example.com", "b.example.com", "c.example.com"} {
+		got, err := reg.Get(h)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.Channel != "stable" {
+			t.Fatalf("%s channel = %q, want stable", h, got.Channel)
+		}
+	}
+}
+
+// A no-op call must not open a transaction it never uses (harmless either
+// way, but it should not error).
+func TestSetChannelsEmptyIsNoop(t *testing.T) {
+	reg := openTestRegistry(t)
+	if err := reg.SetChannels(nil, "stable"); err != nil {
+		t.Fatalf("SetChannels(nil, ...): %v, want no error", err)
+	}
+}
