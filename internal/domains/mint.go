@@ -22,9 +22,16 @@ import (
 // without opening every object; the two must always agree, and both must equal
 // Sqid(id).
 type AccountManifest struct {
-	ID        int64     `json:"id"`
-	Sqid      string    `json:"sqid"`
-	Name      string    `json:"name"`
+	ID   int64  `json:"id"`
+	Sqid string `json:"sqid"`
+	Name string `json:"name"`
+	// Owner is the keymail address that owns the account, as named at
+	// creation. Optional: every manifest written before this field existed
+	// has none, and an account with no owner in the bucket is exactly what it
+	// was before — unclaimed, and administrable only box-side. The console's
+	// materialization pass turns a named owner into the account's first
+	// membership.
+	Owner     string    `json:"owner,omitempty"`
 	CreatedAt time.Time `json:"created_at"`
 }
 
@@ -113,13 +120,32 @@ func NextAccountID(ctx context.Context, s release.Store) (int64, error) {
 // an account that vanishes on the next rebuild, while a manifest with no local
 // row is materialized back on the next pass.
 func MintAccount(ctx context.Context, s release.Store, name string, created time.Time) (int64, string, error) {
+	return MintAccountOwned(ctx, s, name, "", created)
+}
+
+// MintAccountOwned is MintAccount that also records WHO the account belongs
+// to, in the manifest, where every box can see it.
+//
+// The owner has to travel with the identity rather than living only in the
+// minter's local database, because the minter is frequently not the console:
+// `carlos accounts create` writes the bucket and the registry and never opens
+// console state at all. Before this, an account minted from the command line
+// arrived at the console with no members, so the operator who created it could
+// not open it — the account existed, held apps, and was unreachable. The
+// console's materialization pass reads this field and makes that address the
+// first owner.
+//
+// An empty owner stays legal and means exactly what it did before: nobody is
+// claimed, and no membership is invented for the account. Every manifest
+// written before this field existed is in that state.
+func MintAccountOwned(ctx context.Context, s release.Store, name, owner string, created time.Time) (int64, string, error) {
 	for attempt := 0; attempt < mintAttempts; attempt++ {
 		id, err := NextAccountID(ctx, s)
 		if err != nil {
 			return 0, "", err
 		}
 		sqid := Sqid(id)
-		body, err := json.Marshal(AccountManifest{ID: id, Sqid: sqid, Name: name, CreatedAt: created.UTC()})
+		body, err := json.Marshal(AccountManifest{ID: id, Sqid: sqid, Name: name, Owner: owner, CreatedAt: created.UTC()})
 		if err != nil {
 			return 0, "", err
 		}

@@ -383,7 +383,10 @@ func (s *Server) currentAccount(ctx context.Context, addr string) (string, error
 // next rebuild — worse than a "new account" button that reports the outage.
 func (s *Server) mintAccount(ctx context.Context, name, ownerAddr string) (*Account, error) {
 	now := time.Now()
-	id, sqid, err := domains.MintAccount(ctx, s.cfg.Releases, name, now)
+	// The owner goes into the MANIFEST as well as the local row: a second box
+	// materializing this account from the bucket must know who it belongs to,
+	// or the account arrives there with no members and nobody can open it.
+	id, sqid, err := domains.MintAccountOwned(ctx, s.cfg.Releases, name, ownerAddr, now)
 	if err != nil {
 		return nil, err
 	}

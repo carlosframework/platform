@@ -496,13 +496,18 @@ func (s *Store) CreateAccount(id int64, sqid, name, ownerAddress string, now tim
 // exists in the bucket (MaterializeAccounts). added reports whether this call
 // created the row.
 //
-// Unlike CreateAccount it deliberately creates no membership, and that is not
-// an oversight: `carlos accounts create` records no owner anywhere, so the
-// console has nobody to name. Inventing one — the invoking operator, the first
-// user, anyone — would be minting authority out of thin air over an account
-// this box knows nothing about. An ownerless row is honest, harmless (no
-// membership means no access), and exactly what `console member -add <addr>
-// <sqid> -role owner` is for.
+// Unlike CreateAccount it deliberately creates no membership of its own, and
+// that is not an oversight: inventing an owner — the invoking operator, the
+// first user, anyone — would be minting authority out of thin air over an
+// account this box knows nothing about. An ownerless row is honest, harmless
+// (no membership means no access), and exactly what `console member -add
+// <addr> <sqid> -role owner` is for.
+//
+// The account manifest may NAME an owner, and when it does the caller
+// (MaterializeAccounts) records that membership right after this — that is not
+// invention, it is the creator's own instruction travelling with the identity.
+// Manifests written before that field existed name nobody, and land here
+// unclaimed exactly as they always did.
 //
 // INSERT OR IGNORE, never REPLACE: an account the console already knows must
 // keep its id, its name and its members.
