@@ -3,6 +3,7 @@ package console
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 
@@ -220,50 +221,120 @@ func TestLastAccountRoundTrips(t *testing.T) {
 	}
 }
 
-// A per-app grant was never deployment-wide authority. ops contains console,
-// platform-site and status, so backfilling every grant holder as an OWNER of
-// it would hand whoever once shipped one app the right to invite people into
-// the account that runs the platform itself. App-grant holders land as
-// members; the operator flag — which IS deployment-wide authority — is what
-// makes an owner.
-func TestBackfillGrantsAreMembersOperatorsAreOwners(t *testing.T) {
+// A per-app grant was never deployment-wide authority, and membership IS
+// authorization: "member of the account AND the account claims the app" means
+// one membership of ops is access to console, platform-site, status and every
+// other app that lives there. Sweeping grant holders into ops did exactly that
+// on the flagship — someone holding ONE grant for a toy app could promote and
+// roll back kass, keymail and the console. Non-operators must stay OUT, and be
+// reported so they get accounts of their own.
+func TestBackfillLeavesGrantHoldersOutOfOpsAndReportsThem(t *testing.T) {
 	st := openTestStore(t)
-	if err := st.Grant("dev@keymail.dev", "kass"); err != nil {
-		t.Fatal(err)
-	}
-	if err := st.Grant("ops@keymail.dev", "console"); err != nil {
-		t.Fatal(err)
+	for _, g := range [][2]string{
+		{"dev@keymail.dev", "toy"},
+		{"dev@keymail.dev", "another-toy"},
+		{"ops@keymail.dev", "console"},
+	} {
+		if err := st.Grant(g[0], g[1]); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if err := st.SetOperator("ops@keymail.dev", true); err != nil {
 		t.Fatal(err)
 	}
-	if err := st.BackfillOpsMemberships(time.Now()); err != nil {
+
+	needs, err := st.BackfillOpsMemberships(time.Now())
+	if err != nil {
 		t.Fatal(err)
 	}
-	if role, _ := st.Role(OpsAccountID, "dev@keymail.dev"); role != RoleMember {
-		t.Errorf("app-grant holder role = %q, want member", role)
+	if role, _ := st.Role(OpsAccountID, "dev@keymail.dev"); role != "" {
+		t.Errorf("app-grant holder got role %q in ops — that is the widening this fixes", role)
 	}
 	if role, _ := st.Role(OpsAccountID, "ops@keymail.dev"); role != RoleOwner {
 		t.Errorf("operator role = %q, want owner", role)
 	}
-	// Both still have their apps — the demotion is of authority, not access.
-	apps, _ := st.AppsIn(OpsAccountID)
-	if len(apps) != 2 {
-		t.Errorf("AppsIn(ops) = %v, want both apps claimed", apps)
+	// Left out is not the same as forgotten: the operator has to be told who
+	// needs an account, with their apps, or the migration silently loses them.
+	if len(needs) != 1 || needs[0].Address != "dev@keymail.dev" {
+		t.Fatalf("report = %+v, want just dev@keymail.dev", needs)
 	}
-	// Idempotent, and it must not DEMOTE an owner on a later run.
-	if err := st.BackfillOpsMemberships(time.Now()); err != nil {
+	if got := strings.Join(needs[0].Apps, ","); got != "another-toy,toy" {
+		t.Errorf("reported apps = %q, want both, sorted", got)
+	}
+	// The app names are still claimed in ops, which is where every
+	// pre-accounts app lived — migrate-app is what moves them out.
+	apps, _ := st.AppsIn(OpsAccountID)
+	if len(apps) != 3 {
+		t.Errorf("AppsIn(ops) = %v, want every granted app claimed", apps)
+	}
+
+	// Idempotent: a re-run changes nothing and reports the same people, so a
+	// deployment that has already run this (with the OLD semantics, cleaned up
+	// by hand) neither loses the cleanup nor re-applies the widening.
+	again, err := st.BackfillOpsMemberships(time.Now())
+	if err != nil {
 		t.Fatal(err)
 	}
+	if len(again) != 1 || again[0].Address != "dev@keymail.dev" {
+		t.Errorf("second report = %+v, want the same", again)
+	}
+	if role, _ := st.Role(OpsAccountID, "dev@keymail.dev"); role != "" {
+		t.Errorf("second run put the grant holder into ops as %q", role)
+	}
 	if role, _ := st.Role(OpsAccountID, "ops@keymail.dev"); role != RoleOwner {
-		t.Errorf("second backfill demoted the operator to %q", role)
+		t.Errorf("second run changed the operator to %q", role)
 	}
 }
 
-// ops must never end up with nobody who can administer it. With grants but no
-// operator, the earliest grant holder is promoted — loudly, because it is a
-// fallback, not the rule.
-func TestBackfillPromotesAnOwnerWhenThereWouldBeNone(t *testing.T) {
+// The flagship shape: the backfill has already run once with the old
+// semantics, and the widened membership was removed by hand. Re-running must
+// not put it back, and must not touch a membership an operator has since
+// created deliberately with `console member`.
+func TestBackfillNeverResurrectsARemovedMembership(t *testing.T) {
+	st := openTestStore(t)
+	now := time.Now()
+	if err := st.Grant("dev@keymail.dev", "toy"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Grant("paul@keymail.dev", "kass"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetOperator("paul@keymail.dev", true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.BackfillOpsMemberships(now); err != nil {
+		t.Fatal(err)
+	}
+	// An operator deliberately admits somebody as a plain member.
+	if err := st.AddMember(OpsAccountID, "trusted@keymail.dev", RoleMember, now); err != nil {
+		t.Fatal(err)
+	}
+
+	needs, err := st.BackfillOpsMemberships(now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if role, _ := st.Role(OpsAccountID, "dev@keymail.dev"); role != "" {
+		t.Errorf("the removed membership came back as %q", role)
+	}
+	if role, _ := st.Role(OpsAccountID, "trusted@keymail.dev"); role != RoleMember {
+		t.Errorf("deliberate membership changed to %q, want member", role)
+	}
+	// Somebody an operator has already dealt with is not reported again.
+	for _, h := range needs {
+		if h.Address == "trusted@keymail.dev" || h.Address == "paul@keymail.dev" {
+			t.Errorf("reported %s, who is already a member of ops", h.Address)
+		}
+	}
+}
+
+// With grants but NO operator, nobody is promoted. The old code promoted the
+// earliest grant holder to OWNER of ops so the account would have someone who
+// could administer it — but ops holds the console itself, and that promotion
+// is the same widening by a quieter route. An ownerless ops is recoverable
+// box-side (`console member -add <addr> bab -role owner`), which is precisely
+// the tool that did not exist when that fallback was written.
+func TestBackfillPromotesNobodyWhenThereIsNoOperator(t *testing.T) {
 	st := openTestStore(t)
 	base := time.Unix(1700000000, 0)
 	if err := st.GrantAt("second@keymail.dev", "b", base.Add(time.Hour)); err != nil {
@@ -272,24 +343,8 @@ func TestBackfillPromotesAnOwnerWhenThereWouldBeNone(t *testing.T) {
 	if err := st.GrantAt("first@keymail.dev", "a", base); err != nil {
 		t.Fatal(err)
 	}
-	if err := st.BackfillOpsMemberships(time.Now()); err != nil {
-		t.Fatal(err)
-	}
-	if role, _ := st.Role(OpsAccountID, "first@keymail.dev"); role != RoleOwner {
-		t.Errorf("earliest grant holder role = %q, want owner (nobody else could administer ops)", role)
-	}
-	if role, _ := st.Role(OpsAccountID, "second@keymail.dev"); role != RoleMember {
-		t.Errorf("later grant holder role = %q, want member", role)
-	}
-}
-
-// A deployment with no grants at all and no operator gets an ops account with
-// no members — which is correct: there is nobody to make an owner, and
-// inventing one would be worse than an empty account the first operator
-// claims.
-func TestBackfillLeavesOpsEmptyWhenThereIsNobody(t *testing.T) {
-	st := openTestStore(t)
-	if err := st.BackfillOpsMemberships(time.Now()); err != nil {
+	needs, err := st.BackfillOpsMemberships(time.Now())
+	if err != nil {
 		t.Fatal(err)
 	}
 	members, err := st.Members(OpsAccountID)
@@ -297,7 +352,32 @@ func TestBackfillLeavesOpsEmptyWhenThereIsNobody(t *testing.T) {
 		t.Fatal(err)
 	}
 	if len(members) != 0 {
-		t.Errorf("Members(ops) = %+v, want none", members)
+		t.Errorf("Members(ops) = %+v, want nobody — a grant is not authority over ops", members)
+	}
+	if len(needs) != 2 {
+		t.Errorf("report = %+v, want both grant holders", needs)
+	}
+}
+
+// The advice is the whole point of the report: an operator reading the log
+// must be able to copy three commands per person, not go and design a
+// migration. It names the apps, so nobody is left behind.
+func TestGrantHolderAdviceIsCopyPasteable(t *testing.T) {
+	msg := grantHolderAdvice([]GrantHolder{
+		{Address: "dev@keymail.dev", Apps: []string{"toy", "other"}},
+		{Address: "sam@keymail.dev", Apps: []string{"blog"}},
+	})
+	for _, want := range []string{
+		"2 grant holders need accounts",
+		"dev@keymail.dev", "toy", "other", "sam@keymail.dev", "blog",
+		"carlos accounts create", "console member -add", "-role owner", "console migrate-app",
+	} {
+		if !strings.Contains(msg, want) {
+			t.Errorf("advice does not mention %q: %s", want, msg)
+		}
+	}
+	if grantHolderAdvice(nil) != "" {
+		t.Errorf("advice for nobody = %q, want silence", grantHolderAdvice(nil))
 	}
 }
 

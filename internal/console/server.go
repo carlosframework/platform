@@ -165,11 +165,18 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	// all of them. Best-effort; a bucket hiccup must not stop the console
 	// booting.
 	materializeQuietly(context.Background(), cfg.Releases, st)
-	// One-time backfill: every existing per-app grant becomes a membership of
-	// the ops account, which is where every pre-accounts app already lives.
-	// Idempotent, and cheap enough to run on every start.
-	if err := st.BackfillOpsMemberships(time.Now()); err != nil {
+	// The pre-accounts backfill: operators become owners of ops, every granted
+	// app name is claimed there, and non-operator grant holders are left out
+	// and REPORTED — a per-app grant was never authority over ops. Additive and
+	// idempotent, so it is cheap enough to run on every start. The report is
+	// logged rather than acted on: only an operator can decide who gets an
+	// account of their own, but nobody can decide it if nobody is told.
+	needAccounts, err := st.BackfillOpsMemberships(time.Now())
+	if err != nil {
 		return nil, err
+	}
+	if advice := grantHolderAdvice(needAccounts); advice != "" {
+		log.Print(advice)
 	}
 	return s, nil
 }

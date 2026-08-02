@@ -15,7 +15,6 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"fmt"
-	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -296,84 +295,138 @@ func (s *Store) Owners() (map[string][]string, error) {
 
 // ---- accounts, memberships, invites -----------------------------------------
 
-// BackfillOpsMemberships maps the pre-accounts world onto the new one, once:
-// the built-in ops account exists, every address that held ANY app grant is a
-// member of it, and every granted app name is claimed in it. That is the
-// spec's "every existing grant maps to a membership in the account that owns
-// the app" — before accounts, every app was in ops by definition.
+// GrantHolder is one pre-accounts app-grant holder that the backfill
+// deliberately left OUT of ops, with the apps they held grants for. The
+// backfill cannot decide where these people belong — that is an account per
+// person or per project, which is an operator's judgement — so it reports them
+// instead of guessing.
+type GrantHolder struct {
+	Address string
+	Apps    []string
+}
+
+// BackfillOpsMemberships maps the pre-accounts world onto the new one: the
+// built-in ops account exists, every OPERATOR is an owner of it, and every
+// granted app name is claimed in it (before accounts, every app was in ops by
+// definition). It returns the grant holders it left out, so the caller can say
+// who still needs an account of their own.
 //
-// Grant holders become MEMBERS, not owners. A per-app grant was never
-// deployment-wide authority, and ops is not an ordinary account: it holds
-// console, platform-site and status. Backfilling every grant holder as an
-// owner would hand whoever once shipped one app the right to invite people
-// into the account that runs the platform itself. What IS deployment-wide
-// authority is the operator flag, so that — and only that — backfills as
-// owner.
+// WHY non-operators are excluded — this widened access in production once
+// already, and the reasoning has to survive the next person to read it:
 //
-// If that would leave ops with no owner at all, the earliest grant holder is
-// promoted and the promotion is logged loudly: an account nobody can
-// administer is a worse outcome than one operator who has to be told they
-// were given the role. A deployment with no grants and no operators gets an
-// empty ops account, which is correct — there is nobody to promote, and
-// inventing someone would be worse.
+// Authorization is "Role(account, address) != "" AND HasAppIn(account, app)".
+// A membership is therefore access to EVERY app in the account, not to the app
+// somebody once held a grant for. The first version of this function swept all
+// grant holders into ops as members, on the theory that a member is the
+// harmless role. It is not harmless in ops: ops holds console, platform-site,
+// status, and every app that has not yet been migrated out. On the flagship
+// that handed a user who held ONE grant — for a toy app — the ability to
+// promote and roll back kass, keymail and the console itself. Nobody granted
+// them that; the migration invented it, and it took hand-edited SQL to undo.
 //
-// Idempotent, so it runs on every console start: existing memberships are
-// left exactly as they are (a later run never demotes an owner), and a
-// deployment that has already moved on gains nothing and loses nothing. It
-// deliberately does NOT delete the owners table: the grants stay readable
-// while the migration is being verified.
-func (s *Store) BackfillOpsMemberships(now time.Time) error {
+// A per-app grant was never deployment-wide authority. What IS deployment-wide
+// authority is the operator flag, so that — and only that — makes an ops
+// membership here, as owner.
+//
+// There is deliberately no "promote somebody so ops has an owner" fallback any
+// more. The old code promoted the earliest grant holder when no operator
+// existed, reasoning that an unadministrable account is worse than an
+// unexpected owner. But that is the same widening by a quieter route, and it
+// is no longer the only way out: an ownerless ops is recoverable box-side with
+// `console member -add <addr> bab -role owner` — the tool that did not exist
+// when that fallback was written.
+//
+// Strictly ADDITIVE and idempotent, so it can run on every console start: it
+// only ever INSERT OR IGNOREs, so no existing membership is ever demoted,
+// re-roled or removed. That matters concretely — the flagship has already run
+// this once under the old semantics and been cleaned up by hand, and a re-run
+// must not resurrect what was removed. It also deliberately does NOT delete the
+// owners table: the grants stay readable while the migration is verified.
+func (s *Store) BackfillOpsMemberships(now time.Time) ([]GrantHolder, error) {
 	tx, err := s.db.Begin()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer tx.Rollback()
 	if _, err := tx.Exec(`INSERT OR IGNORE INTO accounts (id, sqid, name, created_at)
 VALUES (?, ?, 'ops', ?)`, OpsAccountID, opsSqid, now.Unix()); err != nil {
-		return err
+		return nil, err
 	}
-	// OR IGNORE, never OR REPLACE: an address that is already a member keeps
-	// whatever role it has, so a second run cannot demote an owner.
+	// OR IGNORE, never OR REPLACE or UPDATE: an address that is already a
+	// member keeps whatever role it has. This is the only membership write in
+	// the whole function.
 	if _, err := tx.Exec(`INSERT OR IGNORE INTO memberships (account_id, address, role, added_at)
-SELECT DISTINCT ?, address, ?, ? FROM owners`, OpsAccountID, RoleMember, now.Unix()); err != nil {
-		return err
+SELECT ?, address, ?, ? FROM users WHERE operator != 0`,
+		OpsAccountID, RoleOwner, now.Unix()); err != nil {
+		return nil, err
 	}
-	if _, err := tx.Exec(`INSERT OR IGNORE INTO memberships (account_id, address, role, added_at)
-SELECT ?, address, ?, ? FROM users WHERE operator != 0`, OpsAccountID, RoleOwner, now.Unix()); err != nil {
-		return err
-	}
-	// The operators that were already members as grant holders: promote them.
-	if _, err := tx.Exec(`UPDATE memberships SET role = ? WHERE account_id = ?
-AND address IN (SELECT address FROM users WHERE operator != 0)`, RoleOwner, OpsAccountID); err != nil {
-		return err
-	}
+	// The app NAMES are still claimed in ops: that is where every pre-accounts
+	// app physically lives, and claiming them keeps two accounts from minting
+	// the same name before the migration moves them. `console migrate-app` is
+	// what re-homes them afterwards.
 	if _, err := tx.Exec(`INSERT OR IGNORE INTO apps (app, account_id, created_by, created_at)
 SELECT app, ?, MIN(address), ? FROM owners GROUP BY app`, OpsAccountID, now.Unix()); err != nil {
-		return err
+		return nil, err
 	}
-	var owners int
-	if err := tx.QueryRow(`SELECT COUNT(*) FROM memberships WHERE account_id = ? AND role = ?`,
-		OpsAccountID, RoleOwner).Scan(&owners); err != nil {
-		return err
+	// Who is left over: grant holders who are not operators and hold no ops
+	// membership. The membership exclusion is what makes the report quiet once
+	// an operator has dealt with someone — deliberately admitting them, or
+	// giving them their own account — rather than nagging on every restart.
+	rows, err := tx.Query(`SELECT o.address, o.app FROM owners o
+WHERE o.address NOT IN (SELECT address FROM users WHERE operator != 0)
+  AND o.address NOT IN (SELECT address FROM memberships WHERE account_id = ?)
+ORDER BY o.address, o.app`, OpsAccountID)
+	if err != nil {
+		return nil, err
 	}
-	if owners == 0 {
-		var first string
-		err := tx.QueryRow(`SELECT address FROM owners ORDER BY created_at, address LIMIT 1`).Scan(&first)
-		if err == sql.ErrNoRows {
-			return tx.Commit() // nobody to promote; an empty ops account is honest
+	var out []GrantHolder
+	for rows.Next() {
+		var addr, app string
+		if err := rows.Scan(&addr, &app); err != nil {
+			rows.Close()
+			return nil, err
 		}
-		if err != nil {
-			return err
+		if n := len(out); n > 0 && out[n-1].Address == addr {
+			out[n-1].Apps = append(out[n-1].Apps, app)
+			continue
 		}
-		if _, err := tx.Exec(`UPDATE memberships SET role = ? WHERE account_id = ? AND address = ?`,
-			RoleOwner, OpsAccountID, first); err != nil {
-			return err
-		}
-		log.Printf("console: no operator existed, so %s (the earliest app-grant holder) was made "+
-			"OWNER of the ops account — every account needs one. Review this: ops holds console, "+
-			"platform-site and status.", first)
+		out = append(out, GrantHolder{Address: addr, Apps: []string{app}})
 	}
-	return tx.Commit()
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// grantHolderAdvice renders the leftover grant holders as something an
+// operator can act on: who, which apps, and the exact three commands that give
+// one of them an account. A count and a list would be a to-do; this is a
+// runbook, and the difference decides whether it gets done.
+//
+// Returns "" when there is nobody, so the caller logs nothing rather than a
+// line saying nothing happened.
+func grantHolderAdvice(holders []GrantHolder) string {
+	if len(holders) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "console: %d grant holders need accounts of their own — they hold pre-accounts "+
+		"app grants and were deliberately NOT made members of ops (a membership there is access to "+
+		"console, platform-site and every unmigrated app): ", len(holders))
+	for i, h := range holders {
+		if i > 0 {
+			b.WriteString("; ")
+		}
+		fmt.Fprintf(&b, "%s (%s)", h.Address, strings.Join(h.Apps, " "))
+	}
+	b.WriteString(". Give each one their own with: carlos accounts create -name <name> " +
+		"&& console member -add <address> <sqid> -role owner " +
+		"&& console migrate-app -app <app> -to <sqid>")
+	return b.String()
 }
 
 // Roles. Two, not a matrix: enough authority to make invites safe, without
