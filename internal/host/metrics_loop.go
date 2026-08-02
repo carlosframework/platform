@@ -38,16 +38,28 @@ type sampleProbes struct {
 	now      func() time.Time
 }
 
+// samplerMaxBuf hard-caps sm.buf at ~2h of 60s ticks. metricsFlush only
+// trims buf on a fully successful flush, so a store that's up for reads but
+// persistently failing writes (an IAM policy that allows PutObject but
+// denies DeleteObject, a full disk, whatever) would otherwise grow buf by
+// one sample every tick forever, re-marshaling the whole (ever-growing)
+// buffer on every retry — this bounds that regardless of how flush is
+// doing, since the cap is enforced in tick, not in flush.
+const samplerMaxBuf = 120
+
 // sampler carries the delta state between ticks: the previous /proc/stat
 // reading (for host CPU), the previous per-unit cgroup usage_usec reading
 // (for unit CPU), the wall-clock time of the previous tick (unit CPU needs
-// elapsed wall time, not just the counter delta), and the buffered samples
-// awaiting their next flush.
+// elapsed wall time, not just the counter delta), the buffered samples
+// awaiting their next flush (hard-capped at samplerMaxBuf), and whether
+// this sampler has completed at least one flush of the current hour yet —
+// see metricsFlush's restart-merge doc comment for why that matters.
 type sampler struct {
-	prevCPU  *metrics.CPUCounters
-	prevUnit map[string]*int64 // unit -> cpu usec at previous tick
-	prevAt   time.Time
-	buf      []metrics.Sample
+	prevCPU        *metrics.CPUCounters
+	prevUnit       map[string]*int64 // unit -> cpu usec at previous tick
+	prevAt         time.Time
+	buf            []metrics.Sample
+	firstFlushDone bool
 }
 
 // tick reads p once and appends one metrics.Sample to sm.buf. The very
@@ -102,6 +114,12 @@ func (sm *sampler) tick(p sampleProbes) {
 		},
 		Units: unitSamples,
 	})
+
+	if len(sm.buf) > samplerMaxBuf {
+		drop := len(sm.buf) - samplerMaxBuf
+		log.Printf("host: sampler buffer exceeded %d samples (flush stuck?) — dropping %d oldest unflushed sample(s)", samplerMaxBuf, drop)
+		sm.buf = sm.buf[drop:]
+	}
 
 	sm.prevCPU = curCPU
 	sm.prevUnit = newPrevUnit
@@ -165,6 +183,14 @@ func metricsFlush(ctx context.Context, s release.Store, box string, sm *sampler,
 	}
 
 	if len(curSamples) > 0 {
+		if !sm.firstFlushDone {
+			merged, err := mergeExistingChunk(ctx, s, box, curHour, curSamples)
+			if err != nil {
+				return err
+			}
+			curSamples = merged
+			sm.firstFlushDone = true
+		}
 		if err := metrics.WriteRaw(ctx, s, metrics.RawChunk{V: 1, Box: box, Hour: curHour, Samples: curSamples}); err != nil {
 			return err
 		}
@@ -172,6 +198,51 @@ func metricsFlush(ctx context.Context, s release.Store, box string, sm *sampler,
 
 	sm.buf = curSamples
 	return nil
+}
+
+// mergeExistingChunk reads whatever raw chunk already exists for hour (the
+// box's still-open current-hour chunk, most likely written by this same box
+// before a restart) and merges it under inMemory: existing samples first,
+// then the in-memory ones, deduping on exact At-timestamp collisions with
+// the in-memory sample winning (it's the fresher read of that instant). A
+// fresh sampler's buf always starts empty after a restart, and WriteRaw is
+// a wholesale replace — without this, the first flush after a restart would
+// silently clobber everything the box measured earlier in the still-open
+// hour, and that loss would propagate permanently into the hour's day
+// rollup once it closes. Only called once per sampler lifetime (gated by
+// sm.firstFlushDone), since every flush after the first already carries
+// forward everything this process itself wrote to the current hour. A
+// missing chunk (no prior write this hour — the common case) is not an
+// error; a corrupt one is logged and skipped rather than failing the flush,
+// since a garbled pre-restart file must not block ongoing monitoring.
+func mergeExistingChunk(ctx context.Context, s release.Store, box, hour string, inMemory []metrics.Sample) ([]metrics.Sample, error) {
+	key := metrics.RawKey(box, hour)
+	body, _, err := s.Get(ctx, key)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return inMemory, nil
+		}
+		return nil, err
+	}
+	var existing metrics.RawChunk
+	if err := json.Unmarshal(body, &existing); err != nil {
+		log.Printf("host: existing raw chunk %s unreadable, flushing without it: %v", key, err)
+		return inMemory, nil
+	}
+
+	inMemoryAt := make(map[time.Time]bool, len(inMemory))
+	for _, samp := range inMemory {
+		inMemoryAt[samp.At] = true
+	}
+
+	merged := make([]metrics.Sample, 0, len(existing.Samples)+len(inMemory))
+	for _, samp := range existing.Samples {
+		if !inMemoryAt[samp.At] {
+			merged = append(merged, samp)
+		}
+	}
+	merged = append(merged, inMemory...)
+	return merged, nil
 }
 
 // pruneStaleRaw deletes this box's raw chunks older than 48h — List +
@@ -197,10 +268,18 @@ func pruneStaleRaw(ctx context.Context, s release.Store, box string, now time.Ti
 // actually changed (Evaluate emits Events exactly on those transitions —
 // see its own doc comment — so "any events" is exactly the "state changed"
 // test), and posts each event to webhookURL ("" skips the webhook
-// entirely). A webhook post failure is logged and otherwise ignored:
-// alertTick's job is to persist and publish reliably, and it must not let an
-// unreachable third party stop that — the console watcher polling
-// AlertKey(box) is the reliable channel, the webhook is best-effort.
+// entirely).
+//
+// A local persist failure is logged and otherwise ignored — it must NEVER
+// suppress publish or the webhook post below. The local write is most
+// likely to fail exactly when the disk rule is the one firing (disk full),
+// which is precisely the alert that must not go silent because of it; the
+// store publish and the webhook are the channels that actually reach
+// anyone, and neither depends on the local file. A webhook post failure is
+// likewise logged and otherwise ignored: the console watcher polling
+// AlertKey(box) is the reliable channel, the webhook is best-effort. A
+// genuine publish failure (the store write itself) IS still returned, since
+// unlike the local file, that's the reliable channel actually failing.
 func alertTick(ctx context.Context, s release.Store, box string, rules metrics.Rules,
 	st *metrics.AlertState, latest metrics.Sample, statePath, webhookURL string,
 	post func(url string, body []byte) error) error {
@@ -215,16 +294,16 @@ func alertTick(ctx context.Context, s release.Store, box string, rules metrics.R
 	newState, events := metrics.Evaluate(rules, *st, obs)
 
 	if err := persistAlertState(statePath, newState); err != nil {
-		return err
+		log.Printf("host: alert state persist to %s failed, continuing to publish/post: %v", statePath, err)
 	}
 
+	var publishErr error
 	if len(events) > 0 {
 		body, err := json.MarshalIndent(newState, "", "  ")
 		if err != nil {
-			return err
-		}
-		if err := putAlertState(ctx, s, metrics.AlertKey(box), body); err != nil {
-			return err
+			publishErr = err
+		} else if err := putAlertState(ctx, s, metrics.AlertKey(box), body); err != nil {
+			publishErr = err
 		}
 	}
 
@@ -243,7 +322,7 @@ func alertTick(ctx context.Context, s release.Store, box string, rules metrics.R
 	}
 
 	*st = newState
-	return nil
+	return publishErr
 }
 
 // persistAlertState writes st to path as indented JSON via the repo's

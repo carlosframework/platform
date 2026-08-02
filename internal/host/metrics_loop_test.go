@@ -55,14 +55,20 @@ func TestSamplerTickAndFlush(t *testing.T) {
 		t.Fatalf("unit CPU=%v, want 0.05 (3s of CPU over 60s)", f)
 	}
 
-	// Flush within the hour: one raw chunk, no rollup yet.
+	// This flush call's buf already spans the 10->11 hour boundary (one
+	// sample in each hour): hour 10 is the "old" hour relative to `now` and
+	// is written to its own chunk AND rolled up into the day rollup right
+	// here, on this first flush — not deferred to the next one. Only hour
+	// 11's sample stays buffered.
 	if err := metricsFlush(ctx, store, "box-a", sm, at.Add(time.Minute)); err != nil {
 		t.Fatal(err)
 	}
 	if _, _, err := store.Get(ctx, "metrics/boxes/box-a/raw/2026-08-02-10.json"); err != nil {
 		t.Fatalf("raw chunk missing: %v", err)
 	}
-	// Tick past the hour boundary, flush again: previous hour rolled up.
+	// Both samples now buffered are in hour 11: this second flush has
+	// nothing to roll over, and the day rollup checked below is simply what
+	// the first flush already wrote.
 	sm.tick(probes(c1, usec1, at.Add(2*time.Minute))) // 11:01:30
 	if err := metricsFlush(ctx, store, "box-a", sm, at.Add(2*time.Minute)); err != nil {
 		t.Fatal(err)
@@ -203,5 +209,175 @@ func TestAlertTickWebhookFailureDoesNotBlock(t *testing.T) {
 	}
 	if _, _, err := store.Get(ctx, metrics.AlertKey(box)); err != nil {
 		t.Errorf("state must still be published: %v", err)
+	}
+}
+
+// TestAlertTickPersistFailureDoesNotSuppressPublish pins the review fix: a
+// failed local state write (statePath's parent is a file, not a directory,
+// so os.MkdirAll fails deterministically) must not suppress the alert
+// itself — the store publish and the webhook post are the reliable
+// channels, and the local write is most likely to fail exactly when the
+// disk rule is the one firing (disk full).
+func TestAlertTickPersistFailureDoesNotSuppressPublish(t *testing.T) {
+	ctx := context.Background()
+	store := release.NewDirStore(t.TempDir())
+	box := "box-a"
+	rules := metrics.DefaultRules()
+	st := &metrics.AlertState{V: 1, Box: box, Rules: map[string]metrics.RuleState{}}
+
+	// statePath's parent directory is actually a file: MkdirAll must fail.
+	blocker := filepath.Join(t.TempDir(), "not-a-dir")
+	if err := os.WriteFile(blocker, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	statePath := filepath.Join(blocker, "monitor", "alerts.json")
+
+	disk := 0.95
+	latest := metrics.Sample{
+		At:   time.Date(2026, 8, 2, 12, 0, 0, 0, time.UTC),
+		Host: metrics.HostSample{DiskFrac: &disk},
+	}
+	var posted bool
+	post := func(url string, body []byte) error {
+		posted = true
+		return nil
+	}
+
+	if err := alertTick(ctx, store, box, rules, st, latest, statePath, "http://example.test/webhook", post); err != nil {
+		t.Fatalf("alertTick must not fail just because the local state write failed: %v", err)
+	}
+	if !posted {
+		t.Error("webhook must still be posted when only the local persist failed")
+	}
+	body, _, err := store.Get(ctx, metrics.AlertKey(box))
+	if err != nil {
+		t.Fatalf("alert state must still be published to the store: %v", err)
+	}
+	var published metrics.AlertState
+	if err := json.Unmarshal(body, &published); err != nil {
+		t.Fatal(err)
+	}
+	if !published.Rules["disk"].Firing {
+		t.Errorf("disk rule not firing in published state: %+v", published.Rules["disk"])
+	}
+}
+
+// failingPutStore wraps a release.Store and makes every Put fail — the
+// fixture for TestSamplerBufCappedUnderSustainedFlushFailure's "IAM allows
+// PutObject... no wait, denies it" scenario: reads and Deletes still work
+// (delegated via embedding), only Put is broken.
+type failingPutStore struct {
+	release.Store
+}
+
+func (f *failingPutStore) Put(ctx context.Context, key string, body []byte, ifMatch string) (string, error) {
+	return "", errors.New("put always fails (test)")
+}
+
+// TestSamplerBufCappedUnderSustainedFlushFailure pins the review fix: a
+// store whose Put always fails means metricsFlush never gets far enough to
+// trim sm.buf (it returns early on the first failing WriteRaw), so without
+// a cap, buf would grow one sample per tick forever. tick itself enforces
+// samplerMaxBuf regardless of flush's fate; this ticks well past the cap,
+// confirms it held, confirms a failing flush leaves buf untouched, and then
+// confirms a subsequent flush against a real, working store still produces
+// a coherent (single-hour) chunk from whatever survived in buf.
+func TestSamplerBufCappedUnderSustainedFlushFailure(t *testing.T) {
+	ctx := context.Background()
+	box := "box-a"
+	realStore := release.NewDirStore(t.TempDir())
+	failStore := &failingPutStore{Store: realStore}
+
+	sm := &sampler{}
+	start := time.Date(2026, 8, 2, 0, 0, 0, 0, time.UTC)
+	mem, disk := 0.5, 0.3
+	for i := 0; i < samplerMaxBuf+30; i++ {
+		now := start.Add(time.Duration(i) * time.Minute)
+		sm.tick(sampleProbes{
+			procStat: func() *metrics.CPUCounters { return nil },
+			loadavg:  func() (*float64, *float64, *float64) { return nil, nil, nil },
+			memFrac:  func() *float64 { return &mem },
+			diskFrac: func() *float64 { return &disk },
+			units:    func() map[string]unitRaw { return nil },
+			now:      func() time.Time { return now },
+		})
+	}
+	if len(sm.buf) != samplerMaxBuf {
+		t.Fatalf("buf=%d after %d ticks, want capped at %d", len(sm.buf), samplerMaxBuf+30, samplerMaxBuf)
+	}
+
+	lastAt := sm.buf[len(sm.buf)-1].At
+	if err := metricsFlush(ctx, failStore, box, sm, lastAt); err == nil {
+		t.Fatal("expected metricsFlush to fail against a Put-always-fails store")
+	}
+	if len(sm.buf) != samplerMaxBuf {
+		t.Fatalf("buf=%d after a failed flush, want still capped at %d (flush must not further grow or corrupt it)", len(sm.buf), samplerMaxBuf)
+	}
+
+	// Recovery: a flush against a real, working store must still succeed
+	// and write a coherent (single-hour) chunk from what's left in buf.
+	if err := metricsFlush(ctx, realStore, box, sm, lastAt); err != nil {
+		t.Fatalf("flush against a working store: %v", err)
+	}
+	body, _, err := realStore.Get(ctx, metrics.RawKey(box, metrics.HourOf(lastAt)))
+	if err != nil {
+		t.Fatalf("current-hour chunk missing after recovery flush: %v", err)
+	}
+	var chunk metrics.RawChunk
+	if err := json.Unmarshal(body, &chunk); err != nil {
+		t.Fatal(err)
+	}
+	if len(chunk.Samples) == 0 {
+		t.Fatal("recovered chunk has no samples")
+	}
+	for _, samp := range chunk.Samples {
+		if metrics.HourOf(samp.At) != metrics.HourOf(lastAt) {
+			t.Errorf("chunk mixes in a sample from a different hour: %v", samp.At)
+		}
+	}
+}
+
+// TestMetricsFlushMergesExistingChunkAfterRestart pins the review fix: a
+// restart resets sm.buf to empty, but the still-open current hour's raw
+// chunk may already hold samples this same box wrote before the crash.
+// WriteRaw is a wholesale replace, so the first flush after a restart must
+// merge the pre-existing chunk's samples in rather than clobber them — that
+// loss would otherwise become permanent the moment the hour rolls up.
+func TestMetricsFlushMergesExistingChunkAfterRestart(t *testing.T) {
+	ctx := context.Background()
+	store := release.NewDirStore(t.TempDir())
+	box := "box-a"
+
+	hourStart := time.Date(2026, 8, 2, 14, 0, 0, 0, time.UTC)
+	preRestart := []metrics.Sample{
+		{At: hourStart.Add(1 * time.Minute)},
+		{At: hourStart.Add(2 * time.Minute)},
+	}
+	if err := metrics.WriteRaw(ctx, store, metrics.RawChunk{
+		V: 1, Box: box, Hour: metrics.HourOf(hourStart), Samples: preRestart,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// A fresh sampler, as if the process just restarted, with one sample
+	// collected after the restart — still within the same hour.
+	sm := &sampler{buf: []metrics.Sample{
+		{At: hourStart.Add(3 * time.Minute)},
+	}}
+	now := hourStart.Add(3 * time.Minute)
+	if err := metricsFlush(ctx, store, box, sm, now); err != nil {
+		t.Fatal(err)
+	}
+
+	body, _, err := store.Get(ctx, metrics.RawKey(box, metrics.HourOf(hourStart)))
+	if err != nil {
+		t.Fatalf("chunk missing after merge flush: %v", err)
+	}
+	var chunk metrics.RawChunk
+	if err := json.Unmarshal(body, &chunk); err != nil {
+		t.Fatal(err)
+	}
+	if len(chunk.Samples) != 3 {
+		t.Fatalf("chunk has %d samples, want 3 (2 pre-restart + 1 post-restart)", len(chunk.Samples))
 	}
 }
