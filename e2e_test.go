@@ -18,6 +18,7 @@ package main_test
 import (
 	"context"
 	"crypto/ed25519"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -489,6 +490,153 @@ func TestStatusCLI(t *testing.T) {
 
 	if err := exec.Command(carlosBin, "status").Run(); err == nil {
 		t.Error("carlos status with no -dry-run flag: want a non-zero exit, got 0")
+	}
+}
+
+// e2eSiteTar packs a one-file site into the tarball a static release ships.
+func e2eSiteTar(t *testing.T, body string) []byte {
+	t.Helper()
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "index.html"), []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	tarball, err := edge.PackDir(dir)
+	if err != nil {
+		t.Fatalf("PackDir: %v", err)
+	}
+	return tarball
+}
+
+// TestMultiAccountEndToEnd is the whole point of the feature, end to end: two
+// accounts, an app of the SAME NAME in each, different builds, and the edge
+// serving each account's own bytes on its own host. Plus the migration seam:
+// a third app whose objects are still at the legacy, account-less keys serves
+// through the read-fallback, unchanged.
+func TestMultiAccountEndToEnd(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	store := release.NewDirStore(filepath.Join(tmp, "store"))
+	seed, pubB64, err := release.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	priv, err := release.ParseSigningKey(seed, "e2e")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub, err := release.ParsePublicKey(pubB64, "e2e")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Two accounts, minted the way the console does it: a random id, its
+	// frozen sqid, and a bucket manifest the agent materializes from.
+	reg, err := registry.Open(filepath.Join(tmp, "registry.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reg.Close()
+	accounts := map[string]string{} // name -> sqid
+	for name, id := range map[string]int64{"Kass": 793481920157, "Woodstar": 481920157793} {
+		sqid := domains.Sqid(id)
+		accounts[name] = sqid
+		body := fmt.Sprintf(`{"id":%d,"sqid":%q,"name":%q,"created_at":"2026-08-02T09:00:00Z"}`, id, sqid, name)
+		if _, err := store.Put(ctx, "accounts/"+sqid+"/account.json", []byte(body), ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if accounts["Kass"] == accounts["Woodstar"] {
+		t.Fatal("fixture accounts collided")
+	}
+
+	// The same app name in both, shipped with different content.
+	for name, content := range map[string]string{"Kass": "kass blog", "Woodstar": "woodstar blog"} {
+		acct := accounts[name]
+		m := release.Manifest{Schema: 1, App: "blog", Version: "v1", Kind: "static",
+			Artifacts: map[string]release.Artifact{"site.tar.gz": {}}}
+		if err := release.Ship(ctx, store, acct, m, map[string][]byte{"site.tar.gz": e2eSiteTar(t, content)}); err != nil {
+			t.Fatalf("Ship blog for %s: %v", name, err)
+		}
+		if err := release.Promote(ctx, store, priv, acct, "blog", "stable", "v1"); err != nil {
+			t.Fatalf("Promote blog for %s: %v", name, err)
+		}
+	}
+	// And a legacy app: objects at the account-less keys, exactly as an
+	// unmigrated deployment's bucket has them.
+	legacyTar := e2eSiteTar(t, "legacy site")
+	legacyManifest := release.Manifest{Schema: 1, App: "oldsite", Version: "v1", Kind: "static",
+		Artifacts: map[string]release.Artifact{"site.tar.gz": {
+			File: "site.tar.gz", SHA256: fmt.Sprintf("%x", sha256.Sum256(legacyTar)), Size: int64(len(legacyTar))}}}
+	raw, err := json.MarshalIndent(legacyManifest, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Put(ctx, release.LegacyArtifactKey("oldsite", "v1", "site.tar.gz"), legacyTar, ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Put(ctx, release.LegacyManifestKey("oldsite", "v1"), raw, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := release.Promote(ctx, store, priv, release.OpsAccount, "oldsite", "stable", "v1"); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, rt := range []registry.Route{
+		{Host: "blog.kass.test", Kind: "static", App: "blog", Account: accounts["Kass"], Channel: "stable", Status: "ready"},
+		{Host: "blog.woodstar.test", Kind: "static", App: "blog", Account: accounts["Woodstar"], Channel: "stable", Status: "ready"},
+		{Host: "old.test", Kind: "static", App: "oldsite", Channel: "stable", Status: "ready"},
+	} {
+		if err := reg.Upsert(rt); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	e, err := edge.New(reg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.EnableStatic(store, pub, filepath.Join(tmp, "static-cache"))
+	e.SetStaticRecheck(0)
+	if err := e.Reload(); err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(e)
+	defer srv.Close()
+
+	for host, want := range map[string]string{
+		"blog.kass.test":     "kass blog",
+		"blog.woodstar.test": "woodstar blog",
+		"old.test":           "legacy site", // served through the read-fallback
+	} {
+		if code, body := e2eGet(t, srv.URL, host, "/"); code != 200 || body != want {
+			t.Errorf("GET %s / = %d %q, want 200 %q", host, code, body, want)
+		}
+	}
+
+	// One reconcile pass: accounts materialize with the bucket's ids, and each
+	// app mints its platform domain under the account its KEY PATHS say it
+	// belongs to — the legacy one under ops.
+	if err := domains.Reconcile(ctx, store, reg, domains.Config{AppsDomain: "oncarlos.test"}); err != nil {
+		t.Fatal(err)
+	}
+	for name, sqid := range accounts {
+		id, got, _ := reg.AccountBySqid(sqid)
+		if id == 0 || got != name {
+			t.Errorf("account %s materialized as id=%d name=%q", sqid, id, got)
+		}
+	}
+	if err := e.Reload(); err != nil {
+		t.Fatal(err)
+	}
+	for host, want := range map[string]string{
+		"blog." + accounts["Kass"] + ".oncarlos.test":     "kass blog",
+		"blog." + accounts["Woodstar"] + ".oncarlos.test": "woodstar blog",
+		"oldsite.bab.oncarlos.test":                       "legacy site",
+	} {
+		if code, body := e2eGet(t, srv.URL, host, "/"); code != 200 || body != want {
+			t.Errorf("GET %s / = %d %q, want 200 %q — the platform domain must serve its own account's build",
+				host, code, body, want)
+		}
 	}
 }
 

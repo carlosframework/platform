@@ -22,6 +22,77 @@ One static binary plays every role, selected by subcommand: `carlos edge`,
 process per host), `carlos ship`/`promote`/`rollback`, `carlos vet`. Run
 `carlos` with no arguments for the full command list.
 
+## Accounts
+
+An **account** is the tenancy primitive: a project or team that owns apps and
+has members. Kass, Keymail and Woodstar each get their own rather than sharing
+one flat list, and a self-hosted single-app deployment can give team A and
+team B separate accounts that deploy independently.
+
+An account is `{id, sqid, name}`. The **id** is a random 40-bit integer minted
+by the console at creation and written to `accounts/<sqid>/account.json` in
+the deployment bucket; the registry only ever *materializes* what the bucket
+says, never assigns. That is what makes account identity survive a registry
+rebuild and be identical on every box — and, because the ids are random,
+sqids are not enumerable: you cannot walk `bab`, `bac`, `bad` to discover who
+else is on a deployment. The **sqid** is the frozen encoder over that id and
+is the account's public identity, in every platform domain and every bucket
+key. The **name** is free text and deliberately not unique: two accounts may
+both be called "Blog", because identity is the sqid and there is nothing to
+squat.
+
+`ops` is the built-in operator account — id 1, sqid `bab` — created by
+migration on every deployment. CLI-added apps live there by default, so a
+console-less self-hoster is unaffected by any of this.
+
+**Roles.** Exactly two:
+
+| Role | Can |
+|---|---|
+| **owner** | everything a member can, plus invite, remove members, rename |
+| **member** | deploy, promote, rollback, create/retire canaries, view everything |
+
+Every account has at least one owner; the last one can be neither removed nor
+demoted (transfer first).
+
+**In the console.** The account switcher sits top left on every account page.
+URLs are explicit and shareable — `/a/<sqid>/apps/<app>` — so a link a
+teammate opens lands where you meant; `/` redirects to the account you were
+last in (or your first membership, or one minted on the spot). A signed-in
+non-member asking for an account URL gets the **same 404 a nonexistent page
+gets**: account existence is not probeable.
+
+**Invites** go into the addressee's Keymail Apps inbox — the platform never
+emails anyone — as a single-use link that expires in 7 days and is revocable.
+Clicking it while signed in as that address creates the membership.
+
+**From the CLI.** Every app verb takes `-account`, a sqid or a name,
+defaulting to `ops`:
+
+    carlos accounts create -name Kass        # mints the id, writes the manifest
+    carlos accounts list                     # sqid, name, app count
+    carlos ship -account kass -app blog ...
+    carlos add -account kass -app blog blog.example.com
+
+An exact sqid wins; otherwise a unique name match; an ambiguous name lists the
+candidates and refuses rather than guessing which tenant you meant.
+
+**Bucket layout, and the migration.** App objects live under
+`apps/<account-sqid>/<app>/…`, and that key path *is* the app→account linkage
+— there is no separate manifest. Existing deployments still have their objects
+at the legacy `apps/<app>/…` keys, so **every read path tries the qualified
+key first and falls back to the legacy one**; writes are always qualified.
+Moving an app is a verb:
+
+    carlos accounts migrate -app kass -to <sqid> -dry-run   # prints the plan
+    carlos accounts migrate -app kass -to <sqid>
+
+It copies the objects and re-stamps the app's routes. **It never deletes a
+legacy object.** Deleting them — and removing the fallback code — is a
+separate operator step, gated on verification: every channel pointer must
+resolve from the qualified keys with the fallback disabled, and one adopt pass
+must be a no-op, first.
+
 ## Domains
 
 Every app has domains as a first-class concept: a **platform domain** it is
@@ -32,12 +103,13 @@ when a custom domain isn't connected yet. The scheme:
     <app>.<account-sqid>.<apps-domain>          kass.bab.oncarlos.com
     <canary>.<app>.<account-sqid>.<apps-domain> pricing.kass.bab.oncarlos.com
 
-The account carries the sqid (its registry row id, base-23 over a frozen
-no-lookalike alphabet — deliberately not configurable, so nobody can squat a
-vanity label; custom domains are the vanity mechanism), the app carries its
-name — app names are unique per account, not globally. Account #1 is `ops`,
-the deployment operator's built-in account, created by migration; CLI-added
-apps live there, and its sqid (`bab`) is identical on every deployment. The
+The account carries the sqid (base-23 over a frozen no-lookalike alphabet,
+encoding the account's minted id — deliberately not configurable, so nobody
+can squat a vanity label; custom domains are the vanity mechanism), the app
+carries its name — app names are unique per account, not globally. Account #1
+is `ops`, the deployment operator's built-in account, created by migration;
+CLI-added apps live there, and its sqid (`bab`) is identical on every
+deployment. The
 console writes `apps/<app>/account.json` at claim time; the agent's
 reconcile pass (riding the 5-minute tick) reads those manifests and mints
 platform routes, and removes only routes it minted itself — **custom
