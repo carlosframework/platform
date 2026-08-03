@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -244,6 +245,27 @@ func (s *Server) recordAlertSeen(box, rule, address string, firing bool) {
 	}
 }
 
+// alertValueText renders one rule's transition value in that rule's own
+// unit. Every rule internal/metrics evaluates carries a fraction EXCEPT lag,
+// which is keymail relay seconds (see metrics.Rules.LagSecs) — so a single
+// percent formatter for all of them turns the first lag alert to fire into
+// "92000%". Used by both operator-facing surfaces: the dashboard's alerts
+// table and the alert mail below.
+//
+// An unknown rule name (a future rule this console has not been taught) is
+// rendered as a bare number rather than being given someone else's unit: a
+// unitless figure is honest, a wrong unit is not.
+func alertValueText(rule string, value float64) string {
+	switch rule {
+	case "disk", "mem", "cpu":
+		return fmt.Sprintf("%.0f%%", value*100)
+	case "lag":
+		return fmt.Sprintf("%.0fs", value)
+	default:
+		return strconv.FormatFloat(value, 'g', -1, 64)
+	}
+}
+
 // alertMessage is the operator-facing copy. Plain sentences, and no needle
 // beyond the value that triggered the transition — this mail lands in an
 // inbox, not on the operator dashboard.
@@ -255,8 +277,8 @@ func alertMessage(box, rule string, rs metrics.RuleState, updated time.Time) (su
 	stamp := at.UTC().Format(time.RFC3339)
 	if rs.Firing {
 		subject = fmt.Sprintf("[carlos] %s: %s alert", box, rule)
-		body = fmt.Sprintf("The %s alert is firing on %s.\n\nValue at the transition: %g\nTime (UTC): %s\n\n"+
-			"You are getting this because you hold the CARLOS fleet-operator role.\n", rule, box, rs.Value, stamp)
+		body = fmt.Sprintf("The %s alert is firing on %s.\n\nValue at the transition: %s\nTime (UTC): %s\n\n"+
+			"You are getting this because you hold the CARLOS fleet-operator role.\n", rule, box, alertValueText(rule, rs.Value), stamp)
 		return subject, body
 	}
 	subject = fmt.Sprintf("[carlos] %s: %s cleared", box, rule)

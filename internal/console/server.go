@@ -74,10 +74,10 @@ var templates = template.Must(template.New("").Funcs(template.FuncMap{
 		}
 		return fmt.Sprintf("%.0f%%", *v*100)
 	},
-	// pctVal is pct's non-pointer twin for AlertRow.Value: LoadMetrics only
-	// ever returns firing rules, so an alert row always carries a value —
-	// there is no nil case to dash out.
-	"pctVal": func(v float64) string { return fmt.Sprintf("%.0f%%", v*100) },
+	// alertVal renders one AlertRow's value in ITS OWN rule's unit —
+	// see alertValueText. LoadMetrics only ever returns firing rules, so an
+	// alert row always carries a value; there is no nil case to dash out.
+	"alertVal": alertValueText,
 	// bytesOrDash renders a byte count in the smallest unit that keeps it
 	// readable; nil (no reading, from a unit that reported CPU but not
 	// memory/IO that tick) is "—", never a fabricated 0 B.

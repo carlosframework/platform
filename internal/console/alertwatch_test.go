@@ -119,7 +119,9 @@ func TestAlertPassFiresOnceThenGoesQuiet(t *testing.T) {
 	if got.subject != "[carlos] box-a: disk alert" {
 		t.Fatalf("subject = %q", got.subject)
 	}
-	for _, want := range []string{"disk", "box-a", "0.95", "2026-08-02T10:00:00Z"} {
+	// "95%", not "0.95": the mail carries the rule's own unit, the same as
+	// the operator dashboard's alerts table (see alertValueText).
+	for _, want := range []string{"disk", "box-a", "95%", "2026-08-02T10:00:00Z"} {
 		if !strings.Contains(got.body, want) {
 			t.Fatalf("body is missing %q:\n%s", want, got.body)
 		}

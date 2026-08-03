@@ -10,7 +10,7 @@
   <tr>
     <td>{{.Box}}</td>
     <td>{{.Rule}}</td>
-    <td class="error">{{pctVal .Value}}</td>
+    <td class="error">{{alertVal .Rule .Value}}</td>
     <td>{{fmtTime .FiredAt}}</td>
   </tr>
   {{end}}

@@ -1401,3 +1401,67 @@ func TestAppPageOwnerMetricsStaleBoxIsNotCurrent(t *testing.T) {
 		}
 	}
 }
+
+// TestFleetMetricsRendersFiringAlertsWithUnits pins two things the alerts
+// section had never actually been rendered in a test for: it appears ABOVE
+// the box cards (an operator opening the page sees what is on fire before
+// scrolling anything), and each rule's value carries ITS OWN unit. Every
+// alert value used to render through the percent formatter, so the first lag
+// alert to fire — lag is seconds, not a fraction — would have read
+// "92000%" instead of "920s".
+func TestFleetMetricsRendersFiringAlertsWithUnits(t *testing.T) {
+	fx := newConsoleFixture(t)
+	ctx := context.Background()
+
+	at := time.Now().UTC().Add(-2 * time.Minute)
+	if err := metrics.WriteRaw(ctx, fx.rel, metrics.RawChunk{
+		V: 1, Box: "box-alerting", Hour: metrics.HourOf(at),
+		Samples: []metrics.Sample{{At: at, Host: metrics.HostSample{CPUFrac: p(0.42), DiskFrac: p(0.95)}}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	state := metrics.AlertState{
+		V: 1, Box: "box-alerting", UpdatedAt: at,
+		Rules: map[string]metrics.RuleState{
+			"disk": {Firing: true, Value: 0.95, FiredAt: at},
+			"lag":  {Firing: true, Value: 920, FiredAt: at},
+		},
+	}
+	body, err := json.Marshal(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fx.rel.Put(ctx, metrics.AlertKey("box-alerting"), body, ""); err != nil {
+		t.Fatal(err)
+	}
+
+	c := signInPaul(t, fx)
+	if err := fx.st.SetOperator("paul@keymail.dev", true); err != nil {
+		t.Fatal(err)
+	}
+	status, _, page := get(t, c, fx.ts.URL+"/fleet/metrics")
+	if status != 200 {
+		t.Fatalf("/fleet/metrics = %d: %s", status, page)
+	}
+
+	alertsAt := strings.Index(page, ">Alerts<")
+	cardAt := strings.Index(page, "<h2>box-alerting</h2>")
+	if alertsAt < 0 {
+		t.Fatalf("no alerts section rendered for a firing box:\n%s", page)
+	}
+	if cardAt < 0 {
+		t.Fatalf("no box card rendered:\n%s", page)
+	}
+	if alertsAt > cardAt {
+		t.Errorf("alerts section renders after the first box card (%d > %d) — firing alerts belong at the top", alertsAt, cardAt)
+	}
+	if !strings.Contains(page, "95%") {
+		t.Errorf("disk alert value not rendered as a percent:\n%s", page)
+	}
+	if !strings.Contains(page, "920s") {
+		t.Errorf("lag alert value not rendered in seconds:\n%s", page)
+	}
+	if strings.Contains(page, "92000%") {
+		t.Errorf("lag alert value rendered as a percentage — lag is seconds:\n%s", page)
+	}
+}
