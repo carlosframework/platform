@@ -395,28 +395,109 @@ conflict with it.
   `/events/42?lang=fr` — or the single token `*`.
 - **`*`** means "every cache entry for this host": `Cache.PurgeHost`, the
   same primitive the exec spawn path already invokes.
+- **Query-variant semantics.** A target's shape decides its breadth:
+  - **Bare path, no `?`** (`/events/42`) purges **every cached entry under
+    that path regardless of query string** — `?utm_source=…`, `?lang=fr`,
+    and the unqueried one, in one shot, via `Cache.PurgePath(host, path)`.
+    This is what an app almost always means: after a write to `/events/42`
+    the campaign-link and locale-switcher copies are exactly as stale as the
+    bare one, and an exact-query purge left them serving the pre-write body
+    until their TTLs expired. `PurgePath` rides the cache's existing
+    `byPath` index (both the GET and HEAD method groups, mirroring
+    `PurgeURL`), so it is two map lookups, not a scan.
+  - **With a `?`** (`/events/42?lang=fr`) is an **exact-variant** purge —
+    `Cache.PurgeURL(host, path, rawQuery)`, unchanged — for an app that
+    really does mean "only the French one".
+  - **`/events/42?`** (a `?` with an empty query) is the exact empty-query
+    variant, and is how an app asks for "just the unqueried one" now that
+    the bare form means "all of them".
+- **Percent-encoding: the path is decoded, the query is raw.** This is not a
+  choice; it is what the store side does, and purge must key identically or
+  it silently purges nothing. `edge.go` builds every key as
+  `CacheKey{…, Path: r.URL.Path, RawQuery: r.URL.RawQuery}`, and `net/url`
+  gives `URL.Path` **already decoded** while `URL.RawQuery` is the query
+  **byte-for-byte as received**. So the edge `url.PathUnescape`s a target's
+  path half and compares its query half verbatim: `/caf%C3%A9` purges the
+  entry stored under `/café`, and `?q=caf%C3%A9` matches a request whose
+  query was literally `q=caf%C3%A9` — raw against raw. A path that will not
+  decode is refused rather than guessed at.
 - **No host field exists.** The edge purges only `r.Host` for the request
   it is serving. A target containing a scheme or an authority is
-  **rejected** (the whole header line is ignored and a warning is logged),
-  never interpreted.
+  **rejected** and a warning logged, never interpreted.
+- **Rejection is per-target, not per-line.** One malformed target does
+  **not** discard the valid targets beside it — the edge ignores the bad one
+  and honours the rest. Under-purging the whole declaration because one
+  entry was mistyped is the wrong failure direction (§6.1's over-purge
+  principle), and it would let a single bad target silently disable an app's
+  entire invalidation. The refusal gate is applied twice: once to the target
+  as declared, and again to the percent-decoded path, because decoding
+  manufactures the very shapes the gate exists to refuse (`/%2Fhost`
+  decodes to `//host`). The one deliberate asymmetry is that a **decoded**
+  space is allowed where a raw one is refused — `%20` decodes to a byte
+  `r.URL.Path` genuinely contains, so refusing it would make `/a b`
+  permanently unpurgeable.
 - **Any status.** The purge is honoured on 2xx, 3xx, 4xx, and 5xx alike —
   a POST-redirect-GET write signals on its 302. This is deliberately
   decoupled from cacheability, which remains 2xx-only.
 - **Ordering:** the edge applies the purge **before** `maybeStore` for the
   same response, so a cacheable GET that also purges stores its fresh self
   rather than purging what it just stored.
-- **Stripping:** the edge removes `Carlos-Purge` from the response before
-  it reaches the client, in `ModifyResponse`. It is never forwarded, never
-  cached as part of a stored response, and **never read from a request** —
-  only from an upstream response.
+- **Final-response headers only.** The edge reads and strips the header off
+  the **final** response's header block, in `ModifyResponse`. Two header
+  blocks pass through without reaching that seam, and neither is a purge
+  channel:
+  - **1xx informational responses.** A `Carlos-Purge` on a `103 Early
+    Hints` block is neither honoured **nor stripped** — the stdlib forwards
+    1xx to the client on a path this code never sees, so the client *does*
+    see it.
+  - **Trailers.** A header announced via `Trailer` and sent after the body
+    is not in `resp.Header` when the hook runs, so it is likewise neither
+    honoured nor stripped.
+
+  Both are pinned by tests rather than fixed. Closing them would mean
+  wrapping the client's `ResponseWriter` to filter 1xx and trailer writes,
+  and the upgrade path deliberately hands the **raw** `ResponseWriter` to
+  the stdlib — a wrapper there re-opens the WebSocket-breakage class this
+  repo has already paid for. Narrowing the promise is the honest trade:
+  **apps must declare purges in final-response headers, and nowhere else.**
+- **Never name `Carlos-Purge` in `Connection`.** That marks it hop-by-hop,
+  and `httputil.ReverseProxy` deletes hop-by-hop headers **before**
+  `ModifyResponse` runs, so the declaration is silently eaten and nothing is
+  purged — with no signal to the app author. Pinned by a test.
+- **Stripping:** the header is removed from the final response before it
+  reaches the client. It is never forwarded, never cached as part of a
+  stored response, and **never read from a request**. It is also
+  **scrubbed off every proxied request on the way in** (both the unix- and
+  TCP-proxy `Rewrite` funcs), so the app never sees a client-supplied one
+  either. That second half matters because the app is the other half of the
+  contract: an app that reflects request headers onto its response — a debug
+  echo, a framework pass-through list, a CORS mirror — would launder a
+  client's header into an app-*declared* one, which **is** honoured. The
+  scrub makes that impossible regardless of how any app behaves.
+- **Ordering is per-response, not global.** "Purge before store" holds for
+  the response carrying the header and no other. A concurrent request for
+  the same URL whose response is already in flight will still be stored
+  *after* the purge runs, resurrecting a body that predates the write. The
+  staleness this reintroduces is bounded by the TTL ceiling rather than
+  eliminated. Pre-existing and identical for `purge.go`'s socket channel; a
+  fix needs store-time fencing (a per-URL purge generation checked in `Put`)
+  and is deferred.
 - **Bounds:** at most 64 targets and 8 KiB of joined header per response.
   Beyond either bound the edge degrades to `*` for that host. The failure
   direction is deliberately over-purge, never under-purge: an extra
   re-fetch is cheap, and the parent spec's decision 3 puts freshness above
   cleverness.
-- **Vary:** a target names a URL, and purging it drops *all* stored
-  variants of that URL — the existing `Cache.PurgeURL(host, path,
-  rawQuery)` semantics, unchanged.
+- **Vary:** whichever breadth a target selects, it drops *all* `Vary`
+  variants of everything it matches — the existing `PurgeURL` semantics,
+  and `PurgePath`'s by construction (it sweeps whole `byPath` groups).
+- **Bounds cost, honestly.** Degrading to a whole-host purge is the
+  **simple** path, not the cheap one: `PurgeHost` takes the cache's global
+  lock and scans *every* entry (4096 at `DefaultCacheMaxEntries`), where
+  honouring 64 targets is 128 map lookups — roughly **32× more** work at a
+  full cache. The caps exist to give per-response work a *ceiling that does
+  not scale with header length*, not because degrading is cheaper. An app
+  gains nothing by exceeding them except a larger blast radius on its own
+  cache.
 
 ### 6.2 Environment (edge → app), advisory only
 
@@ -449,12 +530,31 @@ new is written.
    that restart, the box's edge does not read the header and apps that
    emit it are simply not purging — which is exactly today's behaviour, so
    the intermediate state is safe.
-3. **`CARLOS_PURGE=header`** reaches unit tenants through the existing
-   `internal/appconfig` sync into `/etc/carlos/apps/<host>.env` on the
-   root adopt path, taking effect on that unit's next restart —
-   hibernating tenants pick it up on wake, per the standard rule. Because
-   the var is advisory, there is no window in which it means something
-   untrue.
+3. **`CARLOS_PURGE=header`** — **DEFERRED, and exec-only as shipped.** The
+   var is currently set by `internal/activator`'s exec backend for
+   exec-backed instances only. Delivery to **unit** tenants via the
+   `internal/appconfig` sync into `/etc/carlos/apps/<host>.env` on the root
+   adopt path is *not* built yet; it is tracked as follow-on work.
+
+   This costs the feature nothing, which is the point of the var being
+   advisory: **the channel works whether or not the app ever sees it**, so a
+   unit tenant that emits `Carlos-Purge` today is honoured today, variable
+   or no variable. When the sync does land it takes effect on that unit's
+   next restart — hibernating tenants pick it up on wake, per the standard
+   rule — and because the var is advisory there is no window in which it
+   means something untrue.
+
+   Where the var *is* set, it is **agent-owned in both directions**: set
+   when there is a cache, and **removed** from the child's environment when
+   there is not. The removal half is load-bearing, not decoration. The env
+   layers (`<host>.config.env` from the bucket, `<host>.env` on the
+   instance) are **tenant-supplied**, so gating only on "does the agent set
+   it" would let a tenant set it itself and advertise a channel that does
+   not exist on a cacheless box — an app trusting the var would then skip
+   its own invalidation and serve stale content indefinitely.
+   `CARLOS_CONTROL_SOCKET` is stripped in the same branch for the same
+   reason, and a stronger one: a tenant-chosen socket path is a name the
+   agent never vouched for.
 4. **Apps opt in independently and in any order.** An app that starts
    emitting `Carlos-Purge` before its box's edge has restarted loses
    nothing; an edge that reads the header before any app emits one changes
@@ -516,6 +616,14 @@ privileges.**
    `DynamicUser` route**. This is the only test that exercises a genuine
    systemd-minted ephemeral uid, and it is the acceptance gate for the
    feature.
+
+   **This runs at deploy time, not in CI**, and is not a merge gate for the
+   edge change. It needs root and a real `carlos-app@.service`, neither of
+   which the unit-test lane has; the same is true of
+   `TestPurgeChannelReachableFromForeignUid` in item 1. Both are on-box
+   acceptance steps, to be run on the first box that takes the restart in
+   §7.2 — the feature is not "accepted" until they pass there, but the code
+   merges on the in-process coverage above.
 9. **A no-inert-feature assertion** — `CARLOS_PURGE` is set only when
    `Edge.cache != nil`, mirroring `backend_exec.go`'s existing "only set
    when there's actually a purge listener to talk to" discipline.
@@ -529,9 +637,12 @@ privileges.**
 - **Cross-host purge, in any form.** No syntax for it, no privileged
   tenant, no admin override. If a legitimate need appears it is a
   different feature with a different authorisation story.
-- **`Carlos-Purge` on requests.** Read only from upstream responses. A
+- **`Carlos-Purge` on requests.** Read only from upstream responses, and
+  **deleted from every proxied request before the app sees it** (§6.1). A
   client-supplied purge header is exactly the externally-reachable purge
-  endpoint the parent spec §7 rejects as a wake-storm vector.
+  endpoint the parent spec §7 rejects as a wake-storm vector; ignoring it at
+  the edge is necessary but not sufficient, because an app that echoes
+  request headers would re-declare it on the way back out.
 - **A static per-tenant user tier** (PR #12's second sketch). Rejected in
   §4(a): it trades the unit template's isolation model for cache
   freshness.
