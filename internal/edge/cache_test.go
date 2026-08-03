@@ -3,6 +3,7 @@ package edge
 import (
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 )
@@ -79,12 +80,15 @@ func varyOf(k CacheKey) string {
 	return "Accept-Language"
 }
 
-// Put records the Vary scheme of the LATEST response for a URL, not the first
-// one ever seen. When a URL stops varying, the old per-variant entries are
-// unreachable — GetFor resolves against the new (empty) scheme — so they must
-// go rather than sit in the LRU forever, and the remembered names must go with
-// them or every later lookup resolves against names nothing is stored under.
-func TestCachePutWithoutVaryClearsRememberedNamesAndStaleVariants(t *testing.T) {
+// The Vary names travel with the entry, so one URL holds as many schemes as
+// its responses produce. A response that carries no Vary no longer invalidates
+// the variants stored from Vary-carrying ones: both stay reachable, and each
+// request is matched against the scheme its own shape produced.
+//
+// This replaces a test that pinned the opposite — the old design kept ONE Vary
+// scheme per URL, so storing a non-varying response swept every varying entry
+// beside it.
+func TestCacheMixedVarySchemesCoexistForOneURL(t *testing.T) {
 	c := NewCache(10, 1<<20)
 	uk := CacheKey{Host: "a", Method: "GET", Path: "/page"}.urlKey()
 	mkResp := func(b string) *CachedResponse {
@@ -93,27 +97,110 @@ func TestCachePutWithoutVaryClearsRememberedNamesAndStaleVariants(t *testing.T) 
 
 	varied := CacheKey{Host: "a", Method: "GET", Path: "/page", VaryValue: "Origin=https://x;"}
 	c.Put(varied, "Origin", mkResp("cors"))
-	c.mu.Lock()
-	names := c.varyNames[uk]
-	c.mu.Unlock()
-	if names != "Origin" {
-		t.Fatalf("varyNames = %q after a Vary-carrying store, want %q", names, "Origin")
-	}
-
 	plain := CacheKey{Host: "a", Method: "GET", Path: "/page"}
 	c.Put(plain, "", mkResp("plain"))
+
 	c.mu.Lock()
-	names, remembered := c.varyNames[uk]
 	variants := len(c.byURL[uk])
 	c.mu.Unlock()
-	if remembered {
-		t.Fatalf("varyNames still holds %q after a response with no Vary — every later lookup would resolve against names nothing is stored under", names)
+	if variants != 2 {
+		t.Fatalf("URL holds %d entries, want 2 — a response with no Vary must not evict the variants stored from Vary-carrying ones", variants)
 	}
+
+	// An Origin-bearing request resolves to the Origin variant; anything else
+	// to the non-varying one.
+	corsReq := httptest.NewRequest("GET", "http://a/page", nil)
+	corsReq.Header.Set("Origin", "https://x")
+	if got, ok := c.GetFor(plain, corsReq); !ok || string(got.Body) != "cors" {
+		t.Fatalf("GetFor(Origin: https://x) = %v, %v; want the cors body — the varying entry is the one selected on this request's headers", got, ok)
+	}
+	if got, ok := c.GetFor(plain, httptest.NewRequest("GET", "http://a/page", nil)); !ok || string(got.Body) != "plain" {
+		t.Fatalf("GetFor(no Origin) = %v, %v; want the plain body", got, ok)
+	}
+}
+
+// Two responses that named different Vary headers must never share a slot,
+// even when their rendered VaryValues collide. varyValue writes "Name=value;"
+// pairs, so `A: b;C=d` under Vary: A renders exactly what `A: b` + `C: d`
+// renders under Vary: A, C. With Vary out of the key the second store would
+// overwrite the first's body while leaving the first's names on the entry, and
+// the next request matching those names would be served a body computed for
+// entirely different headers.
+func TestCacheCollidingVaryValuesUnderDifferentSchemesStaySeparate(t *testing.T) {
+	c := NewCache(10, 1<<20)
+	mkResp := func(b string) *CachedResponse {
+		return &CachedResponse{StatusCode: 200, Header: http.Header{}, Body: []byte(b), StoredAt: time.Now(), TTL: time.Minute}
+	}
+	const collide = "A=b;C=d;"
+	key := CacheKey{Host: "a", Method: "GET", Path: "/page", VaryValue: collide}
+	c.Put(key, "A", mkResp("selected-on-A"))
+	c.Put(key, "A, C", mkResp("selected-on-A-and-C"))
+
+	c.mu.Lock()
+	variants := len(c.byURL[key.urlKey()])
+	c.mu.Unlock()
+	if variants != 2 {
+		t.Fatalf("URL holds %d entries, want 2 — different Vary schemes rendering the same VaryValue are different variants", variants)
+	}
+
+	// The request that only matches Vary: A must get that response, not the
+	// one computed for a request carrying both headers.
+	req := httptest.NewRequest("GET", "http://a/page", nil)
+	req.Header.Set("A", "b;C=d")
+	if got, ok := c.GetFor(CacheKey{Host: "a", Method: "GET", Path: "/page"}, req); !ok || string(got.Body) != "selected-on-A" {
+		t.Fatalf("GetFor(A: b;C=d) = %v, %v; want selected-on-A", got, ok)
+	}
+}
+
+// A variant whose stored response has expired must not be returned, and must
+// not shadow a live variant that also matches. The scan evicts what it walks
+// past, so the expired entry is gone afterwards too.
+func TestCacheGetForSkipsAndEvictsExpiredVariants(t *testing.T) {
+	c := NewCache(10, 1<<20)
+	base := CacheKey{Host: "a", Method: "GET", Path: "/page"}
+	stale := CacheKey{Host: "a", Method: "GET", Path: "/page", VaryValue: "Accept-Language=en;"}
+	c.Put(stale, "Accept-Language", &CachedResponse{
+		StatusCode: 200, Header: http.Header{}, Body: []byte("stale-en"),
+		StoredAt: time.Now().Add(-2 * time.Minute), TTL: time.Minute,
+	})
+	c.Put(base, "", &CachedResponse{
+		StatusCode: 200, Header: http.Header{}, Body: []byte("plain"),
+		StoredAt: time.Now(), TTL: time.Minute,
+	})
+
+	req := httptest.NewRequest("GET", "http://a/page", nil)
+	req.Header.Set("Accept-Language", "en")
+	if got, ok := c.GetFor(base, req); !ok || string(got.Body) != "plain" {
+		t.Fatalf("GetFor = %v, %v; want the live non-varying entry — an expired variant must neither be served nor shadow a live match", got, ok)
+	}
+	c.mu.Lock()
+	variants := len(c.byURL[base.urlKey()])
+	c.mu.Unlock()
 	if variants != 1 {
-		t.Fatalf("URL holds %d entries, want 1 — the old Origin variant is unreachable once the URL stops varying and must not linger in the LRU", variants)
+		t.Fatalf("URL holds %d entries after the lookup, want 1 — the expired variant should have been evicted on the way past", variants)
 	}
-	if got, ok := c.Get(plain); !ok || string(got.Body) != "plain" {
-		t.Fatalf("Get(no-Vary key) = %v, %v; want the freshly stored body", got, ok)
+}
+
+// The per-URL cap bounds a URL's variants across every Vary scheme it holds,
+// not per scheme: an app flip-flopping between schemes must not be able to
+// multiply its own allowance.
+func TestCacheVariantCapSpansVarySchemes(t *testing.T) {
+	c := NewCache(1000, 1<<20)
+	uk := CacheKey{Host: "a", Method: "GET", Path: "/page"}.urlKey()
+	for i := 0; i < 4*maxVaryVariantsPerURL; i++ {
+		// Alternate two schemes, each with its own fresh value every round.
+		vary := "Accept-Language"
+		if i%2 == 1 {
+			vary = "Origin"
+		}
+		k := CacheKey{Host: "a", Method: "GET", Path: "/page", VaryValue: fmt.Sprintf("%s=v%d;", vary, i)}
+		c.Put(k, vary, &CachedResponse{StatusCode: 200, Header: http.Header{}, Body: []byte("x"), StoredAt: time.Now(), TTL: time.Minute})
+	}
+	c.mu.Lock()
+	n := len(c.byURL[uk])
+	c.mu.Unlock()
+	if n > maxVaryVariantsPerURL {
+		t.Fatalf("one URL holds %d cached variants across two Vary schemes, want at most %d", n, maxVaryVariantsPerURL)
 	}
 }
 

@@ -3,6 +3,7 @@ package edge
 import (
 	"container/list"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 )
@@ -17,7 +18,10 @@ import (
 //
 // Two caps, because the two floods land on different key components:
 //   - maxVaryVariantsPerURL bounds the Vary variants of one exact URL
-//     (host+method+path+query).
+//     (host+method+path+query) — every variant of it, across every Vary scheme
+//     its responses have used, so a URL that varies conditionally gets one
+//     allowance rather than one per scheme. It is also what keeps the lookup
+//     scan in selectLocked short: a handful of candidates, never a search.
 //   - maxEntriesPerPath bounds everything under one path regardless of query
 //     string or variant, which is what actually bounds a query-string flood.
 //
@@ -60,23 +64,6 @@ type Cache struct {
 	entries      map[cacheFullKey]*list.Element
 	byURL        map[cacheURLKey]map[cacheFullKey]*list.Element  // urlKey -> its Vary variants
 	byPath       map[cachePathKey]map[cacheFullKey]*list.Element // pathKey -> every entry under that path
-	// varyNames records, per URL, the raw Vary header value of the most recent
-	// response stored for that URL. It is what makes the two-phase lookup
-	// possible: at request time the response's Vary header isn't known yet, so
-	// GetFor replays the last one seen to compute the same VaryValue Put
-	// stored the entry under. Dropped when a URL's last entry goes away, so it
-	// can't grow without bound.
-	//
-	// "Most recent", emphatically, not "first ever". A URL whose responses
-	// vary conditionally (CORS middleware emitting Vary: Origin only for
-	// Origin-bearing requests) would otherwise be poisoned by a single
-	// request: the remembered names outlive the response that set them, later
-	// non-varying responses are stored under the empty variant, and every
-	// lookup keeps resolving against names nothing is stored under — a
-	// permanent miss on that URL, which on a hibernating route is a permanent
-	// wake per request. Put rewrites this record on every store, so a URL that
-	// stops varying stops being resolved against stale names.
-	varyNames map[cacheURLKey]string
 }
 
 type cacheURLKey struct {
@@ -87,14 +74,53 @@ type cachePathKey struct {
 	Host, Method, Path string
 }
 
+// cacheFullKey identifies one stored variant. It carries BOTH halves of the
+// Vary contract — the response's Vary field value (which headers were selected
+// on) and the request-header values those names resolved to — because a
+// variant is only reusable for a request that agrees on both. RFC 9111 §4.1.
+//
+// Vary is part of the key, not merely a field on the entry, so two responses
+// that named different headers can never land in the same slot. They otherwise
+// could: varyValue renders "Name=value;" pairs, so a request sending
+// `A: b;C=d` against Vary: A produces the same string as `A: b` + `C: d`
+// against Vary: A, C. With Vary out of the key that collision would let the
+// second response overwrite the first's body while the first's Vary names
+// stayed on the entry — and the next request matching those names would be
+// served a body computed for entirely different headers.
 type cacheFullKey struct {
 	cacheURLKey
+	Vary      string // the response's Vary field value, comma-joined; "" if it carried none
 	VaryValue string
 }
 
 type cacheEntry struct {
 	key  cacheFullKey
 	resp *CachedResponse
+}
+
+// matches reports whether this stored variant is reusable for r: every header
+// named by the response's own Vary field resolves, for r, to the same values
+// the stored response was selected under.
+//
+// An entry stored from a response with no Vary matches every request for the
+// URL — that is precisely what "no Vary" means. It is spelled as an explicit
+// branch rather than left to varyValue because varyValue("") would split the
+// empty string into one empty name and render "=;", which is not the empty
+// VaryValue such an entry is stored under.
+func (e *cacheEntry) matches(r *http.Request) bool {
+	if e.key.Vary == "" {
+		return e.key.VaryValue == ""
+	}
+	return varyValue(r, e.key.Vary) == e.key.VaryValue
+}
+
+// specificity counts the headers a variant was selected on. It orders
+// candidates when several match one request — see selectLocked.
+func (e *cacheEntry) specificity() int {
+	if e.key.Vary == "" {
+		return 0
+	}
+	return strings.Count(e.key.Vary, ",") + 1
 }
 
 // NewCache creates a new cache with the given capacity (max entries) and max body size.
@@ -106,7 +132,6 @@ func NewCache(maxEntries, maxBodyBytes int) *Cache {
 		entries:      make(map[cacheFullKey]*list.Element),
 		byURL:        make(map[cacheURLKey]map[cacheFullKey]*list.Element),
 		byPath:       make(map[cachePathKey]map[cacheFullKey]*list.Element),
-		varyNames:    make(map[cacheURLKey]string),
 	}
 }
 
@@ -114,60 +139,108 @@ func (k CacheKey) urlKey() cacheURLKey {
 	return cacheURLKey{Host: k.Host, Method: k.Method, Path: k.Path, RawQuery: k.RawQuery}
 }
 
-func (k CacheKey) fullKey() cacheFullKey {
-	return cacheFullKey{cacheURLKey: k.urlKey(), VaryValue: k.VaryValue}
+func (k CacheKey) fullKey(vary string) cacheFullKey {
+	return cacheFullKey{cacheURLKey: k.urlKey(), Vary: vary, VaryValue: k.VaryValue}
 }
 
 func (k cacheURLKey) pathKey() cachePathKey {
 	return cachePathKey{Host: k.Host, Method: k.Method, Path: k.Path}
 }
 
-// Get retrieves a cached response if it exists and has not expired.
-// Returns (nil, false) for a miss or an expired entry.
-// Expired entries are evicted lazily on lookup, not swept on a timer.
+// Get retrieves a cached variant by an already-resolved VaryValue, if one
+// exists and has not expired. Returns (nil, false) for a miss or an expired
+// entry. Expired entries are evicted lazily on lookup, not swept on a timer.
 //
-// Get takes the VaryValue already resolved by the caller. Request handling
-// goes through GetFor instead, which resolves it first — a request can't know
-// the response's Vary header until the response exists.
+// Request handling goes through GetFor instead, which matches on the stored
+// Vary names rather than a VaryValue the caller had to guess — a request
+// cannot know the response's Vary header until the response exists. Get
+// remains for callers that already hold the exact variant string; when several
+// Vary schemes happen to render the same VaryValue it picks between them by
+// selectLocked's ordering.
 func (c *Cache) Get(key CacheKey) (*CachedResponse, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	fk := key.fullKey()
-	el, ok := c.entries[fk]
-	if !ok {
-		return nil, false
-	}
-	e := el.Value.(*cacheEntry)
-	if time.Since(e.resp.StoredAt) > e.resp.TTL {
-		c.removeLocked(el)
-		return nil, false
-	}
-	c.order.MoveToFront(el)
-	return e.resp, true
+	return c.selectLocked(key.urlKey(), func(e *cacheEntry) bool {
+		return e.key.VaryValue == key.VaryValue
+	})
 }
 
-// GetFor is the request-time lookup: phase one resolves which Vary variant r
-// belongs to, phase two does the ordinary Get. baseKey carries everything
-// known before the response exists (host, method, path, query) with VaryValue
-// left empty.
+// GetFor is the request-time lookup. baseKey carries everything known before
+// the response exists (host, method, path, query) with VaryValue left empty;
+// which variant r belongs to is decided by the Vary names each stored entry
+// recorded for itself.
 //
-// The Vary header names live on the RESPONSE, so at lookup time the only
-// honest source for them is what the last response stored for this URL said
-// (c.varyNames). With none on record — no response yet, or the last one
-// carried no Vary — the lookup uses an empty VaryValue,
-// which is exactly the no-Vary case and keeps that path byte-for-byte as it
-// was. Both this and maybeStore compute the variant through varyValue, so
-// store and lookup can never drift apart — the bug this method exists to fix
-// was precisely that drift: storing under varyValue(request, vary) while
-// looking up under "", so a Vary-carrying response never hit.
+// The Vary header names live on the RESPONSE, so they cannot be known from r
+// alone — which is why they travel with the entry (RFC 9111 §4.1). Every
+// candidate for this URL evaluates its OWN names against r, so responses that
+// vary by different headers, or that vary only sometimes, coexist under one
+// URL instead of overwriting each other's notion of how the URL varies.
+//
+// The scan is bounded by maxVaryVariantsPerURL, so it is a handful of string
+// comparisons, not a search. Both this and maybeStore render the variant
+// through varyValue, so store and lookup cannot drift apart — that drift
+// (storing under varyValue(request, vary) while looking up under "") is the
+// bug that once made every Vary-carrying response a permanent miss.
 func (c *Cache) GetFor(baseKey CacheKey, r *http.Request) (*CachedResponse, bool) {
 	c.mu.Lock()
-	names := c.varyNames[baseKey.urlKey()]
-	c.mu.Unlock()
-	if names != "" {
-		baseKey.VaryValue = varyValue(r, names)
+	defer c.mu.Unlock()
+	return c.selectLocked(baseKey.urlKey(), func(e *cacheEntry) bool {
+		return e.matches(r)
+	})
+}
+
+// selectLocked returns the best live entry for uk that satisfies want, evicting
+// any expired entry it walks past. Caller must hold c.mu.
+//
+// "Best", because several stored variants can satisfy one request: an entry
+// from a response with no Vary matches every request for the URL, so it
+// overlaps every varying entry beside it. RFC 9111 §4 leaves the choice among
+// suitable responses to freshness order; that rule assumes one Vary scheme per
+// URI, and under mixed schemes it would hand the non-varying entry to
+// everybody the moment it was the newest — a CORS response cached without its
+// Access-Control-Allow-Origin, served to the cross-origin requests that needed
+// it. So the ordering is most-specific-first: among matches, the entry
+// selected on the most headers wins, because it is the one whose stored
+// response actually depended on this request's headers. Equal specificity
+// falls back to the most recently stored, which is RFC 9111 §4's rule.
+func (c *Cache) selectLocked(uk cacheURLKey, want func(*cacheEntry) bool) (*CachedResponse, bool) {
+	var best *list.Element
+	var bestEntry *cacheEntry
+	var expired []*list.Element
+	for _, el := range c.byURL[uk] {
+		e := el.Value.(*cacheEntry)
+		if time.Since(e.resp.StoredAt) > e.resp.TTL {
+			expired = append(expired, el)
+			continue
+		}
+		if !want(e) {
+			continue
+		}
+		if bestEntry == nil || better(e, bestEntry) {
+			best, bestEntry = el, e
+		}
 	}
-	return c.Get(baseKey)
+	// Removal is deferred out of the loop: removeLocked deletes from the very
+	// map being ranged over, and can drop c.byURL[uk] entirely once its last
+	// entry goes.
+	for _, el := range expired {
+		c.removeLocked(el)
+	}
+	if best == nil {
+		return nil, false
+	}
+	c.order.MoveToFront(best)
+	return bestEntry.resp, true
+}
+
+// better reports whether candidate outranks incumbent as the variant to serve:
+// more selecting headers first, then more recently stored.
+func better(candidate, incumbent *cacheEntry) bool {
+	cs, is := candidate.specificity(), incumbent.specificity()
+	if cs != is {
+		return cs > is
+	}
+	return candidate.resp.StoredAt.After(incumbent.resp.StoredAt)
 }
 
 // Put stores a response in the cache. Silently drops a response whose body
@@ -183,37 +256,21 @@ func (c *Cache) GetFor(baseKey CacheKey, r *http.Request) (*CachedResponse, bool
 // "no Vary": a response may vary on a header the request never sent, which
 // computes an empty value from a very real Vary header.
 //
-// Put records vary as this URL's Vary scheme so GetFor can resolve the same
-// variant on the next request, and — this is the load-bearing half — clears
-// or replaces that record when vary changes, including changing to "".
+// vary is stored WITH the entry, as part of its key. A URL whose responses
+// vary conditionally — CORS middleware emitting Vary: Origin only for
+// Origin-bearing requests, content negotiation emitting Vary: Accept-Language
+// only when it negotiates — therefore accumulates one variant per scheme
+// rather than having each flip invalidate the last, and each request is
+// matched against the scheme its own shape produced. The per-URL cap still
+// bounds the total, now across schemes rather than within one.
 func (c *Cache) Put(key CacheKey, vary string, resp *CachedResponse) {
 	if len(resp.Body) > c.maxBodyBytes {
 		return
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	fk := key.fullKey()
+	fk := key.fullKey(vary)
 	uk := fk.cacheURLKey
-	if vary != c.varyNames[uk] {
-		// This URL's Vary scheme changed: it stopped varying, started, or
-		// started varying by different headers. Every entry already stored for
-		// it was keyed under the OLD scheme, while GetFor will now resolve
-		// against the new one — none of them can ever be reached again, so
-		// they are pure garbage holding LRU and per-URL-cap space. Dropping
-		// them is what keeps a conditionally-varying URL from slowly filling
-		// the cache with unreachable variants.
-		//
-		// The sweep runs before the record is rewritten because removeLocked
-		// deletes varyNames[uk] once the URL's last entry goes.
-		for _, el := range elementsOf(c.byURL[uk]) {
-			c.removeLocked(el)
-		}
-		if vary == "" {
-			delete(c.varyNames, uk)
-		} else {
-			c.varyNames[uk] = vary
-		}
-	}
 	if el, ok := c.entries[fk]; ok {
 		el.Value.(*cacheEntry).resp = resp
 		c.order.MoveToFront(el)
@@ -275,10 +332,6 @@ func (c *Cache) removeLocked(el *list.Element) {
 		delete(variants, e.key)
 		if len(variants) == 0 {
 			delete(c.byURL, uk)
-			// No entries left for this URL, so the remembered Vary names have
-			// nothing to resolve against — dropping them keeps varyNames
-			// bounded by the number of live URLs.
-			delete(c.varyNames, uk)
 		}
 	}
 	pk := uk.pathKey()

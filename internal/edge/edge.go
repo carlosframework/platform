@@ -292,9 +292,10 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if cacheable {
 		key = CacheKey{Host: host, Method: r.Method, Path: r.URL.Path, RawQuery: r.URL.RawQuery}
 		// GetFor, not Get: the variant this request belongs to depends on the
-		// response's Vary header, which doesn't exist yet — GetFor resolves it
-		// from the Vary names the last response for this URL recorded, so the
-		// lookup key matches the key maybeStore stored under.
+		// response's Vary header, which doesn't exist yet — GetFor matches r
+		// against the Vary names each stored variant recorded for itself, so
+		// the entry it returns is one maybeStore stored under exactly these
+		// request headers.
 		if resp, hit := e.cache.GetFor(key, r); hit {
 			writeCached(w, resp)
 			return
@@ -406,9 +407,11 @@ func (e *Edge) maybeStore(key CacheKey, rec *recordingResponseWriter) {
 		// varyValue so the store key and the lookup key can never drift.
 		key.VaryValue = varyValue(rec.request, vary)
 	}
-	// vary is handed to Put as well as consumed here: it is what Put records
-	// (or, when empty, clears) as this URL's Vary scheme, so the next request's
-	// GetFor resolves the very variant this store used.
+	// vary is handed to Put as well as consumed here: Put stores it with the
+	// entry, as part of its key, so a later GetFor can replay this exact
+	// selection against a later request — and so a response that varies by
+	// different headers, or doesn't vary at all, becomes a variant beside this
+	// one rather than a replacement for it.
 	e.cache.Put(key, vary, &CachedResponse{
 		StatusCode: rec.status,
 		Header:     rec.Header().Clone(),

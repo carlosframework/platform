@@ -1088,6 +1088,62 @@ func TestServeHTTPRefusesVaryStar(t *testing.T) {
 	}
 }
 
+// An app that emits Vary conditionally — Vary: Accept-Language when the
+// request negotiates a language, no Vary at all when it doesn't — used to
+// thrash its own cache entries. One Vary scheme was recorded per URL, so every
+// flip between the two response shapes rewrote that record and swept every
+// variant stored under the previous scheme. Worse than a miss: with the record
+// cleared, a language-negotiating request resolved to the EMPTY variant and was
+// served the no-Vary body, so the language the app negotiated silently
+// disappeared for everyone.
+//
+// With the Vary names stored per entry, the two schemes coexist: each request
+// shape matches the entry its own shape produced, both stay live, and only the
+// first of each is a miss.
+func TestServeHTTPConditionalVaryKeepsBothVariantsLive(t *testing.T) {
+	var hits atomic.Int64
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.Header().Set("Cache-Control", "max-age=60")
+		lang := r.Header.Get("Accept-Language")
+		if lang != "" {
+			w.Header().Set("Vary", "Accept-Language")
+		}
+		w.WriteHeader(200)
+		w.Write([]byte("lang=" + lang))
+	}))
+	t.Cleanup(backend.Close)
+
+	reg := openReg(t)
+	if err := reg.Upsert(registry.Route{Host: "mixedvary.example.com", Kind: "instance", Addr: backend.Listener.Addr().String(), Status: "ready"}); err != nil {
+		t.Fatalf("upsert: %v", err)
+	}
+	e, err := New(reg, nil)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	e.EnableCache(NewCache(DefaultCacheMaxEntries, DefaultCacheMaxBodyBytes))
+	const url = "http://mixedvary.example.com/page"
+
+	// Alternate the two shapes. The first of each is a legitimate miss; every
+	// repeat after that must be served from cache, with its OWN body.
+	for i := 0; i < 6; i++ {
+		if got := getLang(t, e, url, "en"); got != "lang=en" {
+			t.Fatalf("round %d: language-negotiating request served %q, want %q", i, got, "lang=en")
+		}
+		if got := getLang(t, e, url, ""); got != "lang=" {
+			t.Fatalf("round %d: plain request served %q, want %q", i, got, "lang=")
+		}
+	}
+
+	if n := hits.Load(); n != 2 {
+		t.Fatalf("backend invoked %d times across 12 requests alternating two Vary schemes, want 2 — after one miss each, both variants must stay live and hit", n)
+	}
+	if n := cachedVariants(e, "mixedvary.example.com", "/page"); n != 2 {
+		t.Fatalf("URL holds %d cached variants, want 2 — the varying and the non-varying response must coexist, not evict each other", n)
+	}
+}
+
 // hijackableRecorder embeds httptest.ResponseRecorder (which deliberately
 // does NOT implement http.Hijacker) and adds a no-op Hijack, standing in for
 // a real connection's ResponseWriter — the minimum shape needed to prove
