@@ -1,0 +1,305 @@
+// Which mode the CLI runs in, and the console API client for the mode that
+// doesn't touch the deployment bucket directly.
+//
+// Every verb that used to reach straight for CARLOS_DEPLOYMENT_BUCKET /
+// CARLOS_DEPLOYMENT_DIR now checks resolveMode first. Direct-mode wins
+// whenever either env var is set — that is unchanged behaviour, and it wins
+// unconditionally: a box configured for direct bucket access keeps working
+// exactly as it always has, whether or not the same machine also happens to
+// hold a console credential (`carlos auth login` is meant for a human's
+// laptop, not a box; see auth.go's HEADLESS AND BOX-SIDE USE note). Only when
+// neither env var is set does the CLI need a credential at all, and it is
+// credential-first from there: no local registry, no guessing an account by
+// name against a bucket the caller may not even be able to reach — the
+// console resolves the account (by sqid OR name) against the caller's own
+// memberships, which is also the authorization check.
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"mime/multipart"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"sort"
+)
+
+// apiSession is the resolved API mode: which console, as whom. console and
+// address are carried for messages (Task 5's "logged in to X as Y" lines),
+// not used by the calls below.
+type apiSession struct {
+	c       *consoleClient
+	console string // origin, for messages
+	address string
+}
+
+// resolveMode decides which mode the CLI is in. (nil, nil) means direct mode
+// — the store env is set, and the caller proceeds exactly as it does today,
+// straight against the bucket. A non-nil session means API mode: every call
+// goes through the console named in the credential loggedInCredential
+// resolved, as the address that credential belongs to.
+//
+// consoleFlag is the verb's -console value ("" meaning "the only one" —
+// pick's ordinary disambiguation rule, unchanged here).
+func resolveMode(consoleFlag string) (*apiSession, error) {
+	if os.Getenv("CARLOS_DEPLOYMENT_BUCKET") != "" || os.Getenv("CARLOS_DEPLOYMENT_DIR") != "" {
+		return nil, nil
+	}
+	cred, err := loggedInCredential(consoleFlag)
+	if err != nil {
+		// loggedInCredential's own errors already name their own fix (log in
+		// to the right console, re-log in, disambiguate with -console) —
+		// except the plain "there are no credentials at all" case (pick's
+		// exact, non-interpolated wording below), which never mentions
+		// direct mode because pick() has no idea direct mode exists. That's
+		// the one case worth widening here: a fresh checkout with neither a
+		// bucket/dir nor a login has TWO ways to fix it, and the naked "not
+		// logged in" message only offers one.
+		if err.Error() == noCredentialsMsg {
+			return nil, fmt.Errorf("no deployment target configured: " +
+				"set CARLOS_DEPLOYMENT_BUCKET (or CARLOS_DEPLOYMENT_DIR) for direct bucket access, " +
+				"or run carlos auth login -console <url> to work through a console")
+		}
+		return nil, err
+	}
+	return &apiSession{
+		c:       newConsoleClient(cred.Console, cred.Token),
+		console: cred.Console,
+		address: cred.Address,
+	}, nil
+}
+
+// noCredentialsMsg is (*credentialFile).pick's exact wording (auth.go) for
+// "no -console given and there is nothing to pick from" — the one pick()
+// refusal that never mentions direct mode, since pick has no idea direct
+// mode exists. Matched by exact string rather than a sentinel error because
+// pick constructs a fresh error each call; this is the one pick() message
+// with no interpolated value, so an exact match is precise, not fragile.
+const noCredentialsMsg = "not logged in — run: carlos auth login -console <url>"
+
+// apiChannel is one row of a channel ladder read back through the console
+// API, mirroring the runChannels per-row ERROR behaviour: a channel whose
+// pointer failed verification is a row with Err set, not a failed call.
+type apiChannel struct {
+	Channel    string
+	Version    string
+	PromotedAt string
+	Rung       string
+	Err        string
+}
+
+// apiPath builds one /api/cli/apps/{account}/{app}/... path. account is
+// passed through verbatim (sqid or name, exactly what -account carried,
+// default "ops") — the console resolves it against the caller's own
+// memberships; this client must never resolve it against a local registry.
+func apiPath(account, app, tail string) string {
+	return "/api/cli/apps/" + url.PathEscape(account) + "/" + url.PathEscape(app) + tail
+}
+
+// notFoundErr is what every call here returns for a 404. apiAccountApp
+// (internal/console/apicli.go) answers an unknown account, an unknown app,
+// and someone else's account with the SAME http.NotFound — a byte-identical
+// text/plain body, not JSON, by design (a token holder must not learn which
+// of those three it was). This is the one sane message for all three.
+func notFoundErr() error {
+	return errors.New("not found: check -account and -app, and that your token's address is a member")
+}
+
+// apiErrorFromBody turns a non-2xx status and its raw body into an error
+// for the plain {"error": "..."} shape every door but the stable-refusal
+// uses. 404 is special-cased because that body is text/plain, not JSON —
+// json.Unmarshal-ing it would silently produce no error field at all.
+func apiErrorFromBody(status int, body []byte) error {
+	if status == http.StatusNotFound {
+		return notFoundErr()
+	}
+	var e struct {
+		Error string `json:"error"`
+	}
+	if json.Unmarshal(body, &e) == nil && e.Error != "" {
+		return errors.New(e.Error)
+	}
+	return fmt.Errorf("unexpected response (status %d)", status)
+}
+
+// postJSON runs one JSON POST and hands back the status and raw body
+// without interpreting a non-200 as an error itself. Unlike
+// (*consoleClient).do, which keeps only a bare "error" string, promote and
+// rollback need the FULL body on a stable refusal — its console_url would
+// otherwise be discarded before the caller ever sees it.
+func (s *apiSession) postJSON(ctx context.Context, path string, in any) (int, []byte, error) {
+	raw, err := json.Marshal(in)
+	if err != nil {
+		return 0, nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.c.base+path, bytes.NewReader(raw))
+	if err != nil {
+		return 0, nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if s.c.token != "" {
+		req.Header.Set("Authorization", "Bearer "+s.c.token)
+	}
+	res, err := s.c.httpc.Do(req)
+	if err != nil {
+		return 0, nil, err
+	}
+	defer res.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(res.Body, 1<<20))
+	if err != nil {
+		return res.StatusCode, nil, err
+	}
+	return res.StatusCode, body, nil
+}
+
+// stableRefusal decodes handleAPIPromote/handleAPIRollback's 403 shape
+// ({"error", "console_url"}) and, when it matches, returns the error the
+// caller should see: the console's own refusal text plus where to finish
+// the job — a passkey step-up has no bearer-token equivalent, so stable
+// promotion/rollback always ends here, never on this machine.
+func stableRefusal(status int, body []byte) (error, bool) {
+	if status != http.StatusForbidden {
+		return nil, false
+	}
+	var refusal struct {
+		Error      string `json:"error"`
+		ConsoleURL string `json:"console_url"`
+	}
+	if json.Unmarshal(body, &refusal) != nil || refusal.Error == "" {
+		return nil, false
+	}
+	return fmt.Errorf("%s\n  %s", refusal.Error, refusal.ConsoleURL), true
+}
+
+// promote asks the console to promote version onto channel. The response
+// carries RUNG names (From/To), not versions or channels — deliberately
+// unused here: the caller already knows the version and channel it asked
+// for and prints those, never res.From/res.To.
+func (s *apiSession) promote(ctx context.Context, account, app, version, channel string) error {
+	in := struct {
+		Version string `json:"version"`
+		Channel string `json:"channel"`
+	}{version, channel}
+	status, body, err := s.postJSON(ctx, apiPath(account, app, "/promote"), in)
+	if err != nil {
+		return err
+	}
+	if status == http.StatusOK {
+		return nil
+	}
+	if refErr, ok := stableRefusal(status, body); ok {
+		return refErr
+	}
+	return apiErrorFromBody(status, body)
+}
+
+// rollback asks the console to roll channel back to its previous version.
+func (s *apiSession) rollback(ctx context.Context, account, app, channel string) error {
+	in := struct {
+		Channel string `json:"channel"`
+	}{channel}
+	status, body, err := s.postJSON(ctx, apiPath(account, app, "/rollback"), in)
+	if err != nil {
+		return err
+	}
+	if status == http.StatusOK {
+		return nil
+	}
+	if refErr, ok := stableRefusal(status, body); ok {
+		return refErr
+	}
+	return apiErrorFromBody(status, body)
+}
+
+// channels reads one app's channel ladder through the console.
+func (s *apiSession) channels(ctx context.Context, account, app string) ([]apiChannel, error) {
+	var res struct {
+		Channels []struct {
+			Channel    string `json:"channel"`
+			Version    string `json:"version"`
+			PromotedAt string `json:"promoted_at"`
+			Rung       string `json:"rung"`
+			Error      string `json:"error"`
+		} `json:"channels"`
+	}
+	status, err := s.c.do(ctx, http.MethodGet, apiPath(account, app, "/channels"), nil, &res)
+	if err != nil {
+		if status == http.StatusNotFound {
+			return nil, notFoundErr()
+		}
+		return nil, err
+	}
+	out := make([]apiChannel, len(res.Channels))
+	for i, ch := range res.Channels {
+		out[i] = apiChannel{
+			Channel: ch.Channel, Version: ch.Version,
+			PromotedAt: ch.PromotedAt, Rung: ch.Rung, Err: ch.Error,
+		}
+	}
+	return out, nil
+}
+
+// ship uploads one release's artifacts as a multipart POST: the meta part
+// ({"version","kind"}) first, then one file part per entry in files (partName
+// -> local path), in map-key-sorted order — sorted so the wire bytes are
+// deterministic, since Go's map iteration order is not.
+func (s *apiSession) ship(ctx context.Context, account, app, version, kind string, files map[string]string) error {
+	names := make([]string, 0, len(files))
+	for name := range files {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+
+	status, body, err := s.c.doMultipart(ctx, apiPath(account, app, "/releases"), func(mw *multipart.Writer) error {
+		metaJSON, err := json.Marshal(struct {
+			Version string `json:"version"`
+			Kind    string `json:"kind"`
+		}{version, kind})
+		if err != nil {
+			return err
+		}
+		metaPart, err := mw.CreateFormField("meta")
+		if err != nil {
+			return err
+		}
+		if _, err := metaPart.Write(metaJSON); err != nil {
+			return err
+		}
+		for _, name := range names {
+			if err := writeFilePart(mw, name, files[name]); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	if status == http.StatusOK || status == http.StatusCreated {
+		return nil
+	}
+	return apiErrorFromBody(status, body)
+}
+
+// writeFilePart streams one local file into a multipart part named name, so
+// a 30MiB artifact is read a chunk at a time rather than buffered whole
+// before it starts crossing the wire.
+func writeFilePart(mw *multipart.Writer, name, path string) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	part, err := mw.CreateFormFile(name, filepath.Base(path))
+	if err != nil {
+		return err
+	}
+	_, err = io.Copy(part, f)
+	return err
+}

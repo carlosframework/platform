@@ -37,6 +37,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"mime/multipart"
 	"net"
 	"net/http"
 	"net/url"
@@ -392,6 +393,46 @@ func (c *consoleClient) do(ctx context.Context, method, path string, in, out any
 		}
 	}
 	return res.StatusCode, nil
+}
+
+// doMultipart runs one multipart/form-data POST, streaming the body through
+// an io.Pipe rather than buffering it whole: write feeds the multipart.Writer
+// from a goroutine while http.Client reads the other end of the pipe as it
+// sends the request, so a 30MiB artifact is never held twice over (once in
+// caller memory, once again in an http.Client-owned buffer).
+//
+// Unlike do(), a non-200 status here is NOT turned into an error — the raw
+// body comes back alongside the status so a caller that needs more than a
+// bare {"error"} string (a stable-refusal's console_url, ship()'s per-
+// artifact result) can decode it itself.
+func (c *consoleClient) doMultipart(ctx context.Context, path string, write func(*multipart.Writer) error) (int, []byte, error) {
+	pr, pw := io.Pipe()
+	mw := multipart.NewWriter(pw)
+	go func() {
+		err := write(mw)
+		if err == nil {
+			err = mw.Close()
+		}
+		pw.CloseWithError(err)
+	}()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.base+path, pr)
+	if err != nil {
+		return 0, nil, err
+	}
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	if c.token != "" {
+		req.Header.Set("Authorization", "Bearer "+c.token)
+	}
+	res, err := c.httpc.Do(req)
+	if err != nil {
+		return 0, nil, err
+	}
+	defer res.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(res.Body, 1<<20))
+	if err != nil {
+		return res.StatusCode, nil, err
+	}
+	return res.StatusCode, body, nil
 }
 
 type startResponse struct {
