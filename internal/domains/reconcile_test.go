@@ -182,8 +182,10 @@ func TestReconcileRetiresTombstonedAccounts(t *testing.T) {
 }
 
 // The app→account linkage IS the bucket key path: an app under
-// apps/<sqid>/<app>/… belongs to that account; a legacy unqualified
-// apps/<app>/… belongs to ops until it is migrated.
+// apps/<sqid>/<app>/… belongs to that account. A legacy unqualified
+// apps/<app>/… key is not linkage at all any more — the runtime cannot read
+// it, so it says nothing about who owns what. oldapp here still lands under
+// ops, but from its ROUTE's default, not from the leftover object.
 func TestReconcileDerivesAccountFromKeyPath(t *testing.T) {
 	s, reg := dirStore(t), regWith(t,
 		registry.Route{Host: "kass.training", Kind: "instance", App: "kass", Status: "ready", Addr: "127.0.0.1:9000"},
@@ -206,6 +208,69 @@ func TestReconcileDerivesAccountFromKeyPath(t *testing.T) {
 	// The source route carries the sqid too, so adopt builds the right keys.
 	if src := mustGet(t, reg, "kass.training"); src.Account != sqid {
 		t.Errorf("source route account = %q, want %s", src.Account, sqid)
+	}
+}
+
+// A leftover legacy object must not claim an app for ops. This is the shape
+// every migrated app's bucket is in — the migration copies and deliberately
+// never deletes — and the route was added before any of it, so it carries no
+// account yet.
+//
+// It used to go the other way: the legacy leftover made OPS an owner of
+// kass's objects, an unstamped route reads as ops, ops was among the owners,
+// and the route got stamped ops — pointing adopt at a prefix holding nothing
+// but the copy nobody serves. With legacy keys ignored there is exactly one
+// owner, the account the app actually lives in.
+func TestReconcileIgnoresLeftoverLegacyKeys(t *testing.T) {
+	s, reg := dirStore(t), regWith(t,
+		registry.Route{Host: "kass.training", Kind: "static", App: "kass",
+			Status: "ready", Channel: "stable"})
+	sqid := writeAccountManifest(t, s, 793481920157, "Kass")
+	putKey(t, s, "apps/"+sqid+"/kass/channels/stable.json")
+	putKey(t, s, "apps/kass/channels/stable.json")
+	if err := domains.Reconcile(ctx, s, reg, cfg(t)); err != nil {
+		t.Fatal(err)
+	}
+	if src := mustGet(t, reg, "kass.training"); src.Account != sqid {
+		t.Errorf("source route account = %q, want %s — a legacy leftover claimed the app for ops",
+			src.Account, sqid)
+	}
+	mustGet(t, reg, "kass."+sqid+".oncarlos.test") // the apex mints under the real account
+}
+
+// A legacy canary pointer mints no canary host. The host would resolve a
+// channel the fleet cannot read, so it would serve a 404 under a URL the
+// console advertises as live.
+func TestReconcileMintsNothingForALegacyCanaryPointer(t *testing.T) {
+	s, reg := dirStore(t), regWith(t, registry.Route{Host: "kass.training", Kind: "static",
+		App: "kass", Status: "ready", Channel: "stable"})
+	putKey(t, s, "apps/kass/channels/canary/pricing.json")
+	if err := domains.Reconcile(ctx, s, reg, cfg(t)); err != nil {
+		t.Fatal(err)
+	}
+	if rt, err := reg.Get("pricing.kass.bab.oncarlos.test"); err != nil || rt != nil {
+		t.Errorf("a legacy canary pointer minted %+v (%v) — nothing can serve it", rt, err)
+	}
+}
+
+// A platform-minted canary host whose pointer only ever existed at the legacy
+// keys is retired like any other pointerless canary. It is the same removal
+// rule, reached because legacy keys stopped counting as live pointers: the
+// host resolved to a build the fleet cannot install, so keeping it alive
+// would advertise a URL that 404s.
+func TestReconcileRetiresCanaryHostLeftOnALegacyPointer(t *testing.T) {
+	s, reg := dirStore(t), regWith(t,
+		registry.Route{Host: "kass.training", Kind: "static", App: "kass",
+			Status: "ready", Channel: "stable"},
+		registry.Route{Host: "pricing.kass.bab.oncarlos.test", Kind: "static", App: "kass",
+			Status: "ready", Channel: "canary/pricing", Platform: true, Canary: true, Account: "bab"},
+	)
+	putKey(t, s, "apps/kass/channels/canary/pricing.json")
+	if err := domains.Reconcile(ctx, s, reg, cfg(t)); err != nil {
+		t.Fatal(err)
+	}
+	if rt, err := reg.Get("pricing.kass.bab.oncarlos.test"); err != nil || rt != nil {
+		t.Errorf("canary host on a legacy-only pointer survived: %+v %v", rt, err)
 	}
 }
 
@@ -306,7 +371,7 @@ func TestReconcileMintsCanaryHost(t *testing.T) {
 		App: "kass", Status: "ready", Channel: "stable"})
 	// The pointer's existence is what reconcile reads — content is not its
 	// business (the edge verifies signatures when serving).
-	if _, err := s.Put(ctx, "apps/kass/channels/canary/pricing.json", []byte("{}"), ""); err != nil {
+	if _, err := s.Put(ctx, "apps/bab/kass/channels/canary/pricing.json", []byte("{}"), ""); err != nil {
 		t.Fatal(err)
 	}
 	if err := domains.Reconcile(ctx, s, reg, cfg(t)); err != nil {
@@ -336,7 +401,7 @@ func TestReconcileMintsCanaryHost(t *testing.T) {
 func TestReconcileSkipsCanaryMintForInstanceApps(t *testing.T) {
 	s, reg := dirStore(t), regWith(t, registry.Route{Host: "kass.training", Kind: "instance",
 		App: "kass", Status: "ready", Addr: "127.0.0.1:9000"})
-	if _, err := s.Put(ctx, "apps/kass/channels/canary/pricing.json", []byte("{}"), ""); err != nil {
+	if _, err := s.Put(ctx, "apps/bab/kass/channels/canary/pricing.json", []byte("{}"), ""); err != nil {
 		t.Fatal(err)
 	}
 	if err := domains.Reconcile(ctx, s, reg, cfg(t)); err != nil {

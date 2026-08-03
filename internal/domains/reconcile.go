@@ -126,12 +126,12 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 	}
 
 	// --- 1b. app→account linkage, from the KEY PATH --------------------------
-	// apps/<sqid>/<app>/… says the app belongs to that account; a legacy
-	// unqualified apps/<app>/… belongs to ops until it is migrated. The two
-	// shapes are told apart by whether the first segment is a KNOWN account
-	// sqid, which is why the account set had to be read first — app names and
-	// account sqids live in different namespaces, so there is no ambiguity
-	// once the set is known.
+	// apps/<sqid>/<app>/… says the app belongs to that account. A legacy
+	// unqualified apps/<app>/… key says nothing at all since the read-fallback
+	// was retired — the runtime cannot read those objects, so they must not
+	// mint a route or claim an app (appKeyOwner). The shapes are told apart by
+	// whether the first segment is a KNOWN account sqid, which is why the
+	// account set had to be read first.
 	// owners is app name -> the accounts that hold objects for it. A LIST, not
 	// one account: the same app name legitimately exists in several accounts,
 	// and collapsing them to one would re-home every tenant's app onto
@@ -348,42 +348,51 @@ func AccountManifestSqid(key string) (string, bool) {
 }
 
 // appKeyOwner reads the app→account linkage straight out of a bucket key:
-// apps/<sqid>/<app>/… belongs to that account, apps/<app>/… is a legacy
-// unqualified key and belongs to ops until it is migrated. known is the set
-// of materialized account sqids — the only thing that tells the two shapes
-// apart, which is why accounts are read first.
+// apps/<sqid>/<app>/… belongs to that account. known is the set of
+// materialized account sqids, which is what makes a key path unambiguous —
+// hence accounts being read first.
 //
-// Keys with nothing after the app segment (apps/<app>) are not linkage: an
-// object sitting directly at the app prefix says nothing about ownership.
-// It also returns the app's key prefix, so callers can parse what comes after
-// it without re-deciding which of the two shapes they are looking at.
+// A LEGACY unqualified apps/<app>/… key is not linkage. It used to be (it
+// meant "ops, until this app is migrated"), but the read-fallback's
+// retirement on 2026-08-03 made those objects unreadable to the runtime, and
+// bytes nobody can serve say nothing about who owns an app. Acting on them
+// here would be worse than useless: reconciliation would mint routes in front
+// of builds no box can install, and a leftover copy under a migrated app
+// would claim it back for ops. Nothing removes legacy objects, so this stays
+// true for as long as they sit there.
+//
+// Keys with nothing after the app segment (apps/<sqid>/<app>) are not linkage
+// either: an object sitting directly at the app prefix says nothing about
+// ownership. It also returns the app's key prefix, so callers can parse what
+// comes after it without rebuilding it.
 func appKeyOwner(key string, known map[string]bool) (acct, app, prefix string, ok bool) {
 	rest, ok := strings.CutPrefix(key, "apps/")
 	if !ok {
 		return "", "", "", false
 	}
-	first, rest, ok := strings.Cut(rest, "/")
-	if !ok || first == "" {
+	acct, rest, ok = strings.Cut(rest, "/")
+	if !ok || !known[acct] { // legacy apps/<app>/…, or an account we know nothing about
 		return "", "", "", false
 	}
 	app, _, hasThird := strings.Cut(rest, "/")
-	// The one place the two namespaces can genuinely collide: an app whose
-	// NAME happens to equal a materialized account sqid (an app called "bab"
-	// on a legacy key). What follows disambiguates it — a qualified key's
-	// third segment is the app name, a legacy key's second segment is always
-	// one of the release plane's own words.
-	if !known[first] || app == "channels" || app == "releases" {
-		return OpsSqid, first, "apps/" + first + "/", true // apps/<app>/…
-	}
-	if !hasThird || app == "" { // apps/<sqid>/<app>/…
+	if !hasThird || app == "" {
 		return "", "", "", false
 	}
-	return first, app, "apps/" + first + "/" + app + "/", true
+	// The one place the two namespaces can genuinely collide: an app whose
+	// NAME happens to equal a materialized account sqid — a legacy key for an
+	// app called "bab" is apps/bab/channels/…, which parses as ops's app
+	// "channels". A qualified key's third segment is the app name; a legacy
+	// key's second is always one of the release plane's own words, so those
+	// two words are never an app here.
+	if app == "channels" || app == "releases" {
+		return "", "", "", false
+	}
+	return acct, app, "apps/" + acct + "/" + app + "/", true
 }
 
-// canaryPointer reports whether key is a canary channel pointer — qualified
-// (apps/<sqid>/<app>/channels/canary/<name>.json) or legacy
-// (apps/<app>/channels/canary/<name>.json) — and its app + canary name.
+// canaryPointer reports whether key is an account-qualified canary channel
+// pointer (apps/<sqid>/<app>/channels/canary/<name>.json), and its app +
+// canary name. A legacy unqualified pointer is not one: see appKeyOwner.
 func canaryPointer(key string, known map[string]bool) (app, name string, ok bool) {
 	_, app, prefix, ok := appKeyOwner(key, known)
 	if !ok {
@@ -412,7 +421,7 @@ type appKey struct{ acct, app string }
 // The rules, in order:
 //   - the row's own account already holds objects: it is right, keep it;
 //   - exactly one account holds them: adopt it (this is what makes a
-//     migration land, and what puts a legacy app under ops);
+//     migration land);
 //   - several do, and the row names none of them: leave it alone. Picking one
 //     would re-home somebody's app onto another tenant's bytes, which is far
 //     worse than a row that reconciliation declines to touch.
