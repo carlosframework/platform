@@ -793,6 +793,26 @@ func RunAdopt(args []string) {
 		}
 	}
 
+	// Step 2 (spec §4d): the grant-drift capability converge, BETWEEN config
+	// sync and release adoption. Before release.Pass because it repairs the
+	// shape of what is ALREADY live — a revoked grant, a deleted drop-in, a
+	// socket unit nobody enabled — and a route that release.Pass then moves
+	// to a new version converges again inside adoptHost, which is a no-op
+	// when nothing about the shape changed: same bytes, no write, no reload,
+	// no restart.
+	//
+	// The zero caps.Ops is the production one (real /etc/systemd/system, real
+	// systemctl, real useradd), for the same reason WithCapabilities below is
+	// only ever set here: this verb is root out of carlos-adopt.service, and
+	// the in-process loops in this file cannot write unit configuration at
+	// all.
+	//
+	// Never fatal. A failure here is the registry not listing; adoption of
+	// releases is a separate job and must still run.
+	if err := capabilityPass(reg, release.OptDir(), caps.Ops{}); err != nil {
+		log.Printf("adopt: capability pass: %v", err)
+	}
+
 	// NagExpiredCanaries(os.Stdout) is set HERE ONLY (2026-08-03 review) — the
 	// canary-TTL nag (spec §5) belongs to the hourly root pass
 	// (carlos-adopt.service, this verb's ExecStart), the same split PR #9's
@@ -812,7 +832,14 @@ func RunAdopt(args []string) {
 		log.Fatalf("adopt: %v", err)
 	}
 
+	// Step 4: the advisories. The two capability advisories that fall out of
+	// READING manifests (declared-but-ungranted, and capabilities on an
+	// exec-backed route) are printed by capabilityPass above, where the
+	// manifests are already in hand; this one needs the box's firewall and
+	// its passwd database instead, so it lives here with the other
+	// systemd-probing advisory.
 	if routes, err := reg.List(); err == nil {
 		adviseBackingMismatches(routes)
+		adviseHostRoleGateMissing(routes, lookupUID, nftGateUIDs)
 	}
 }

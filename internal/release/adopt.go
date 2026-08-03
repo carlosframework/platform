@@ -283,7 +283,7 @@ func adoptable(rt registry.Route) bool {
 		(rt.Status == "" || rt.Status == "ready")
 }
 
-// capabilityRoute reports whether this route may materialize capabilities:
+// CapabilityRoute reports whether this route may materialize capabilities:
 // a lifecycle-managed instance of a known app, unit-backed, non-platform,
 // ready (spec §4e). It is adoptable() plus the unit backing, deliberately —
 // a route this pass would not adopt is not one whose unit shape this pass
@@ -297,7 +297,13 @@ func adoptable(rt registry.Route) bool {
 // materialises nothing here and is told so once per pass by RunAdopt's
 // advisory, not by this function — that is the guided path through the §5
 // migration.
-func capabilityRoute(rt registry.Route) bool {
+//
+// Exported for host.capabilityPass (the hourly grant-drift pass): the two
+// converge entry points must agree, to the character, on which routes may
+// have a root-owned unit drop-in written for them. A second copy of this
+// predicate in another package is exactly the drift that would let one pass
+// materialize a shape the other refuses.
+func CapabilityRoute(rt registry.Route) bool {
 	return adoptable(rt) && rt.Backing == registry.BackingUnit
 }
 
@@ -412,7 +418,7 @@ func adoptHost(ctx context.Context, reg *registry.Registry, s Store, optDir stri
 		plan      caps.Plan
 		converged bool
 	)
-	if cfg.capsOps != nil && capabilityRoute(rt) {
+	if cfg.capsOps != nil && CapabilityRoute(rt) {
 		// restart != nil is what makes the deferral safe: it says somebody is
 		// going to start this daemon after the symlink moves. With no restart
 		// callback at all (a caller with no proc manager) converge keeps
@@ -493,7 +499,7 @@ func adoptHost(ctx context.Context, reg *registry.Registry, s Store, optDir stri
 	// mark a window, not to diff it. It costs nothing — m is already in hand —
 	// and it errs toward one extra line, once per version change per host,
 	// never per tick.
-	if cfg.capsOps == nil && capabilityRoute(rt) && m != nil && m.Capabilities != nil {
+	if cfg.capsOps == nil && CapabilityRoute(rt) && m != nil && m.Capabilities != nil {
 		fmt.Printf("  %s: %s declares capabilities and this pass does not write unit configuration — it runs against the drop-ins the previous version left until the root adopt pass (carlos-adopt.service, hourly) converges them\n", rt.Host, ver)
 	}
 

@@ -1,0 +1,293 @@
+// The grant-drift capability pass: RunAdopt's step 2 (spec §4d).
+//
+// This is the survey half of the capability design. adoptHost's converge
+// (release.WithCapabilities) is what a VERSION change moves through; this is
+// what a GRANT change moves through — and, because it converges every
+// adoptable unit route from the staged manifest of the version that is
+// ACTUALLY LIVE, it is also the repair path for everything else that can
+// leave a box's unit shape disagreeing with what the platform believes:
+//
+//   - a grant added or revoked with `carlos route -grant/-revoke`;
+//   - a drop-in deleted by hand, or lost with an /etc restore;
+//   - a socket unit that is not enabled, or a daemon that is not running;
+//   - a FIRST adoption whose restart failed: the symlink rolled back to
+//     nothing (there was no previous version), so the drop-ins this pass
+//     re-verifies are the live version's and stand as converged;
+//   - any stranded shape left by a pass that died between two writes.
+//
+// Both entry points call the same caps.Converge, and running both in one
+// pass is idempotent: the second sees byte-identical content, writes nothing,
+// reloads nothing and restarts nothing.
+package host
+
+import (
+	"fmt"
+	"log"
+	"path/filepath"
+	"sort"
+
+	"github.com/carlosframework/platform/internal/caps"
+	"github.com/carlosframework/platform/internal/registry"
+	"github.com/carlosframework/platform/internal/release"
+)
+
+// capabilityPass converges every adoptable unit route on this box and stamps
+// what it learned about their databases onto the registry.
+//
+// Pure enough to test: the registry, the opt dir and the caps.Ops seams are
+// all arguments, so its tests need no systemd, no root and no /etc.
+//
+// Its error return is for FOUNDATION failures only (the registry would not
+// list). A per-route refusal — an unreadable manifest, an unparseable grants
+// column, a port another route already claims — logs and continues: this pass
+// surveys a whole box, and one misconfigured route must not stop every other
+// route's drift from being repaired.
+func capabilityPass(reg *registry.Registry, optDir string, o caps.Ops) error {
+	routes, err := reg.List()
+	if err != nil {
+		return err
+	}
+	// An empty route list is never authority to do anything, exactly as in
+	// appconfig.Sync: registry.Open silently creates an empty database when
+	// handed a wrong path or an unmounted /data, and a pass that believed it
+	// would see every route on the box as removed. Nothing here deletes on
+	// absence today — a drop-in is only ever removed for a route this pass
+	// still sees — but the guard is cheap and keeps that true by construction.
+	if len(routes) == 0 {
+		return nil
+	}
+
+	plans, advice := buildPlans(routes, stagedManifestOfLiveVersion(optDir))
+	for _, line := range advice {
+		log.Print(line)
+	}
+
+	// Box-wide exclusivity across every plan at once, BEFORE anything is
+	// written: two routes granted the same privileged port, or the same
+	// runtime_dir. Converge repeats the check against what is on DISK; this
+	// one is the only half that can see the other plans.
+	refused := caps.CheckClaims(plans)
+	for _, p := range plans {
+		if err := refused[p.Host]; err != nil {
+			log.Printf("adopt: %s: %v — nothing written for it this pass", p.Host, err)
+			continue
+		}
+		// Converge has already logged both a refusal's operator fix and a
+		// failure's cause, in its own house style, so nothing is re-logged
+		// here. DeferRestart stays FALSE (caps.Plan's contract): restarting
+		// the live binary to pick up a new unit shape is the entire point of
+		// this pass, and nothing here follows up with a Restart.
+		_, _ = caps.Converge(o, p)
+	}
+
+	stampDBPaths(reg, routes, plans, o)
+	return nil
+}
+
+// stagedManifestOfLiveVersion is the production loader: the staged sibling
+// manifest of the version a route's live symlink CURRENTLY names.
+//
+// The live version, never the newest staged one — a box that has staged a
+// version it has not adopted (a bake window, a poisoned build, a rollback)
+// must keep the unit shape of what it is actually running.
+//
+// (nil, nil) — no live symlink, or no sibling beside the binary — is the
+// leave-alone state, and it is deliberately NOT healed here: this pass does
+// not fetch from the bucket. release.adoptHost's back-fill re-stages the live
+// version's sibling on every pass, so a sibling that failed to write once
+// heals there and this pass picks it up next hour.
+func stagedManifestOfLiveVersion(optDir string) func(registry.Route) (*release.Manifest, error) {
+	return func(rt registry.Route) (*release.Manifest, error) {
+		ver, err := release.LiveVersion(optDir, rt.Host)
+		if err != nil {
+			return nil, err
+		}
+		if ver == "" {
+			return nil, nil
+		}
+		return release.ReadStagedManifest(optDir, release.RouteAccount(rt), ver, rt.App)
+	}
+}
+
+// buildPlans is the pure half: routes plus their live manifests in, converge
+// plans plus the advisory lines that fall out of reading them out. Extracted
+// so every word an operator reads in the hourly log is table-testable without
+// touching disk, systemd or the network.
+//
+// Three states, and they are not interchangeable (spec §4d):
+//
+//   - load returns (nil, nil) — no live version, or no staged sibling for it:
+//     a plan with a NIL Set, which converge reads as "leave every drop-in
+//     exactly as it is" and logs once. Not a removal: a bucket hiccup must
+//     not strip :25 off a running mail server.
+//   - load returns an error (a sibling that exists but does not parse): the
+//     route gets NO plan at all — the same leave-alone outcome — plus one
+//     line naming what could not be read.
+//   - load returns a manifest: a plan whose Set is non-nil even when the
+//     manifest declares nothing, so that a capability DROPPED from a manifest
+//     is actually removed. Manifest.Capabilities is a nil pointer for both a
+//     legacy manifest and a fetch that never happened, so it is never passed
+//     through verbatim.
+//
+// An unparseable grants column refuses that route's converge and says so,
+// rather than defaulting to no grants: "no grants" is a real instruction that
+// drops :25, and a column this binary cannot read is not evidence that an
+// operator asked for that.
+func buildPlans(routes []registry.Route, load func(rt registry.Route) (*release.Manifest, error)) ([]caps.Plan, []string) {
+	var plans []caps.Plan
+	var advice []string
+	for _, rt := range routes {
+		unitRoute := release.CapabilityRoute(rt)
+		// The exec-backed candidate set is warnBackingMismatch's, exactly:
+		// an instance route of a known app that is not a platform alias and
+		// is not unit-backed. It materializes nothing (release.CapabilityRoute
+		// excludes it) and is told so once per pass.
+		execCandidate := !unitRoute && rt.Kind == "instance" && rt.App != "" && !rt.Platform && rt.Backing != registry.BackingUnit
+		if !unitRoute && !execCandidate {
+			continue
+		}
+
+		m, err := load(rt)
+		if err != nil {
+			advice = append(advice, fmt.Sprintf("adopt: %s: the staged manifest of its live version could not be read (%v) — its capability drop-ins are left exactly as they are until it can be", rt.Host, err))
+			continue
+		}
+
+		if execCandidate {
+			if m != nil && m.Capabilities != nil {
+				advice = append(advice, fmt.Sprintf("adopt: route %s declares capabilities but is exec-backed — nothing is materialized; the row has to be stamped backing='unit' before any capability can be written (see the app-capabilities design §5 for the stop → copy → start migration)", rt.Host))
+			}
+			continue
+		}
+
+		g, err := caps.ParseGrants(rt.Caps)
+		if err != nil {
+			advice = append(advice, fmt.Sprintf("adopt: %s: %v — refusing to converge this route rather than guess which grants were meant; fix the row with `carlos route -host %s -grant/-revoke` from a known-good state", rt.Host, err, rt.Host))
+			continue
+		}
+
+		p := caps.Plan{Host: rt.Host, App: rt.App, Grants: g, Hibernate: rt.Hibernate}
+		if m == nil {
+			// Set stays nil: leave-alone, and converge logs the one line.
+			plans = append(plans, p)
+			continue
+		}
+		p.Set = m.Capabilities
+		if p.Set == nil {
+			p.Set = &caps.Set{V: caps.Version}
+		}
+		plans = append(plans, p)
+		advice = append(advice, ungrantedAdvice(rt, p.Set, g)...)
+		advice = append(advice, dataAdvice(rt, p.Set)...)
+	}
+	return plans, advice
+}
+
+// ungrantedAdvice: one line per (route, operator-consented capability) that
+// the app DECLARES and this box has not GRANTED. Not a failure and not an
+// adoption failure — the drop-in simply does not carry it — so the line names
+// the consequence and the exact command that fixes it.
+//
+// Deliberately silent for the self-service capabilities: `command`, `daemon`,
+// `children`, `runtime_dir` and `data` need no grant, so there is nothing for
+// an operator to do about them and a line would be noise. On a healthy fleet
+// (every declared grant granted) this advisory produces nothing at all.
+func ungrantedAdvice(rt registry.Route, s *caps.Set, g caps.Grants) []string {
+	var out []string
+	ports := append([]caps.Port(nil), s.Ports...)
+	sort.Slice(ports, func(i, j int) bool { return ports[i].Port < ports[j].Port })
+	for _, decl := range ports {
+		if g.Ports[decl.Port] {
+			continue
+		}
+		out = append(out, fmt.Sprintf("adopt: %s declares capability %s but this box has not granted it — nothing is bound on :%d; grant it with: carlos route -host %s -grant %s",
+			rt.Host, caps.PortToken(decl.Port), decl.Port, rt.Host, caps.PortToken(decl.Port)))
+	}
+	if s.HostRole && !g.HostRole {
+		out = append(out, fmt.Sprintf("adopt: %s declares capability %s but this box has not granted it — the unit keeps DynamicUser and cannot use the box's instance role; grant it with: carlos route -host %s -grant %s",
+			rt.Host, caps.HostRoleToken, rt.Host, caps.HostRoleToken))
+	}
+	return out
+}
+
+// dataAdvice is what the DBPath stamp cannot say by stamping (spec §6).
+//
+// Route.DBPath is single-valued and data.dbs is a list, so only the first
+// name (sorted) is replicated and the rest are named rather than quietly
+// dropped. And a route whose app streams its own WAL keeps whatever DBPath an
+// operator set — the platform never clears it: two replicators on one WAL
+// fight over checkpointing and corrupt the replica, and deciding which one to
+// switch off is the operator's call, not an hourly timer's.
+func dataAdvice(rt registry.Route, s *caps.Set) []string {
+	if s.Data == nil {
+		return nil
+	}
+	var out []string
+	if s.Data.Replicate == caps.DataReplicatePlatform && len(s.Data.DBs) > 1 {
+		for _, extra := range sortedDBs(s.Data.DBs)[1:] {
+			out = append(out, fmt.Sprintf("adopt: %s declares data.dbs %q, but a route replicates exactly one database (DBPath is single-valued) — %q is NOT replicated by the box-wide litestream unit",
+				rt.Host, extra, extra))
+		}
+	}
+	if s.Data.Replicate == caps.DataReplicateApp && rt.DBPath != "" {
+		out = append(out, fmt.Sprintf("adopt: %s declares data.replicate=%q — the app streams its own WAL — but its route still names db_path %s, so the box-wide litestream unit replicates it too; two replicators on one WAL fight over checkpointing and corrupt the replica. The platform will not clear the column for you: which replicator stops is an operator decision",
+			rt.Host, caps.DataReplicateApp, rt.DBPath))
+	}
+	return out
+}
+
+// stampDBPaths is how ops.FleetDBs learns a unit tenant's database, instead
+// of depending on an operator having typed `-db` at `carlos add` — which the
+// current code documents as "silently replicated by nobody" (spec §6).
+//
+// Only `data.replicate: "platform"` with a non-empty dbs list stamps, only
+// the first name in sorted order, and only when the value would actually
+// change: this runs hourly, and a write per pass would be a registry
+// heartbeat nobody asked for.
+//
+// It is deliberately NOT gated on the route's converge succeeding. The state
+// directory is the unchanged template's own StateDirectory=carlos-app/%i, so
+// the path is right whether or not a drop-in was written this pass, and a
+// route refused for an unrelated reason (a port another route already claims)
+// should still have its database replicated. FleetDBs stats every path and
+// skips what is not there, so a stamp that precedes the file is harmless.
+//
+// The state root comes from the same Ops the converge used, so a test's temp
+// dir is stamped rather than a production path a test never wrote to.
+func stampDBPaths(reg *registry.Registry, routes []registry.Route, plans []caps.Plan, o caps.Ops) {
+	root := o.StateRoot
+	if root == "" {
+		root = caps.DefaultStateRoot
+	}
+	cur := make(map[string]string, len(routes))
+	for _, rt := range routes {
+		cur[rt.Host] = rt.DBPath
+	}
+	for _, p := range plans {
+		if p.Set == nil || p.Set.Data == nil {
+			continue
+		}
+		d := p.Set.Data
+		if d.Replicate != caps.DataReplicatePlatform || len(d.DBs) == 0 {
+			continue
+		}
+		want := filepath.Join(root, p.Host, sortedDBs(d.DBs)[0])
+		if cur[p.Host] == want {
+			continue
+		}
+		if err := reg.SetDBPath(p.Host, want); err != nil {
+			log.Printf("adopt: %s: recording db_path %s: %v", p.Host, want, err)
+			continue
+		}
+		log.Printf("adopt: %s: db_path recorded as %s from the app's data.dbs — the box-wide litestream unit replicates it from the next `carlos ops litestream` run", p.Host, want)
+	}
+}
+
+// sortedDBs is data.dbs in a deterministic order, on a COPY: the slice
+// belongs to a decoded manifest that other readers share, and an in-place
+// sort here would reorder what they see.
+func sortedDBs(dbs []string) []string {
+	out := append([]string(nil), dbs...)
+	sort.Strings(out)
+	return out
+}
