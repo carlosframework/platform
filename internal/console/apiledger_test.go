@@ -13,8 +13,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -459,6 +461,71 @@ func TestAPILedgerPublishTitleCap(t *testing.T) {
 	}
 	if m.Title != at {
 		t.Fatalf("title = %q, want it trimmed to the %d-byte value", m.Title, len(at))
+	}
+}
+
+// TestAPILedgerPublishCountCap: the manifest became read-modify-write, which
+// removed the implicit bound the 8 KiB request cap used to give a whole-value
+// replace — names now ACCUMULATE. ledgers.json is member-supplied content
+// served publicly at the edge, held in the edge's in-memory cache and
+// linearly scanned on every ledger request, so the set is bounded at the
+// write door, on the RESULTING manifest, like every other public-facing input
+// here.
+func TestAPILedgerPublishCountCap(t *testing.T) {
+	fx, token := ledgerFixture(t, "code-ledger-count")
+
+	names := make([]string, 0, maxLedgerCount)
+	for i := range maxLedgerCount {
+		names = append(names, fmt.Sprintf("l%d", i))
+	}
+	full, err := json.Marshal(map[string]any{"public": true, "ledgers": names, "title": "T"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	status, m := publishLedgers(t, fx, token, string(full))
+	if status != http.StatusOK {
+		t.Fatalf("publish of %d ledgers = %d, want 200 (the cap is a ceiling, not a fence below it)", maxLedgerCount, status)
+	}
+	if len(m.Ledgers) != maxLedgerCount {
+		t.Fatalf("published %d ledgers, want %d", len(m.Ledgers), maxLedgerCount)
+	}
+
+	// The one that would step over is refused as the caller's fault, and
+	// nothing new is written: not the name, not the title that rode with it.
+	status, out := postBody(t, fx.ts.URL+"/api/cli/apps/bab/titogo/ledgers/publish", token,
+		`{"public":true,"ledgers":["overflow"],"title":"nope"}`)
+	if status != http.StatusBadRequest {
+		t.Fatalf("publish over the cap = %d %s, want 400", status, out)
+	}
+	if !strings.Contains(string(out), "too many public ledgers") {
+		t.Fatalf("refusal = %s, want it to name the cap", out)
+	}
+	stored, err := ledger.ReadManifest(context.Background(), fx.rel, "bab", "titogo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(stored.Ledgers) != maxLedgerCount || slices.Contains(stored.Ledgers, "overflow") {
+		t.Fatalf("stored manifest = %+v, want the refused publish to have written nothing", stored)
+	}
+	if stored.Title != "T" {
+		t.Fatalf("title = %q, want the refused publish to have left it alone", stored.Title)
+	}
+
+	// Re-publishing one that is ALREADY on the list at the cap is fine — the
+	// bound is on the resulting set, and that set does not grow.
+	if status, m := publishLedgers(t, fx, token, `{"public":true,"ledgers":["l0"]}`); status != http.StatusOK ||
+		len(m.Ledgers) != maxLedgerCount {
+		t.Fatalf("idempotent re-publish at the cap = %d %+v, want 200 and no growth", status, m.Ledgers)
+	}
+
+	// And the way back down is never blocked: an app that hit the cap must
+	// still be able to unpublish.
+	status, m = publishLedgers(t, fx, token, `{"public":false,"ledgers":["l0"]}`)
+	if status != http.StatusOK {
+		t.Fatalf("unpublish at the cap = %d, want 200", status)
+	}
+	if len(m.Ledgers) != maxLedgerCount-1 || slices.Contains(m.Ledgers, "l0") {
+		t.Fatalf("unpublish at the cap left %v", m.Ledgers)
 	}
 }
 

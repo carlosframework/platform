@@ -15,8 +15,10 @@ package edge
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"log"
 	"net/http"
+	"os"
 	"path"
 	"slices"
 	"strings"
@@ -128,10 +130,15 @@ func (h *statusHandler) missFresh(key string) bool {
 	return ok && h.now().Sub(at) < h.ttl
 }
 
-// markMiss records that an app is not servable — no manifest, an unreadable
-// or unparseable one, or public:false — for the same TTL the positive cache
-// trusts a fetched object. Publishing an app therefore takes effect within
-// one tick, the same bound revoking already had.
+// markMiss records that an app is not servable — no manifest, an unparseable
+// one, or public:false — for the same TTL the positive cache trusts a fetched
+// object. Publishing an app therefore takes effect within TWO ticks worst
+// case (~2×TTL), one typically: the two caches are stamped independently, so
+// a public:false manifest read at t=0 can still be serving from the positive
+// cache at t=59s and stamp a NEGATIVE entry then, which outlives it. Revoking
+// has the same shape from the other side. Both are bounded and small; the
+// alternative — invalidating across the two caches — would buy a second off a
+// 5-minute-cadence page.
 //
 // The bound is the point: see statusMissCacheMax.
 func (h *statusHandler) markMiss(key string) {
@@ -246,7 +253,17 @@ func (h *statusHandler) serveLedger(w http.ResponseWriter, r *http.Request, p st
 	}
 	mb, _, err := h.get(r.Context(), mkey, "application/json")
 	if err != nil {
-		h.markMiss(mkey)
+		// Only a genuine not-found is REMEMBERED. That is what the negative
+		// cache is for: a prober names manifests that do not exist, and the
+		// store answers os.ErrNotExist (release.Store's contract). Any other
+		// error is a blip — a throttle, an expired credential — and stamping
+		// it would take a live public app dark for the full TTL because the
+		// bucket hiccuped once while this key's positive cache happened to be
+		// cold. This request still 404s (fail-closed: nothing readable said
+		// public); the next one retries.
+		if errors.Is(err, os.ErrNotExist) {
+			h.markMiss(mkey)
+		}
 		http.NotFound(w, r) // fail-closed: no readable manifest = not public
 		return
 	}

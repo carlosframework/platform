@@ -7,6 +7,7 @@ package edge
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -456,6 +457,65 @@ func TestLedgerManifestMissesAreNegativeCached(t *testing.T) {
 	}
 	if got := st.count(pkey) - before; got > 1 {
 		t.Fatalf("a private app cost %d manifest reads for 3 probes, want at most 1", got)
+	}
+}
+
+// flakyStore fails every read while armed, with an error that is NOT
+// not-found — a bucket blip, a throttle, an expired credential — the class of
+// failure that resolves on its own.
+type flakyStore struct {
+	release.Store
+	mu     sync.Mutex
+	broken bool
+}
+
+func (f *flakyStore) breakIt(b bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.broken = b
+}
+
+func (f *flakyStore) Get(ctx context.Context, key string) ([]byte, string, error) {
+	f.mu.Lock()
+	broken := f.broken
+	f.mu.Unlock()
+	if broken {
+		return nil, "", errors.New("Throttling: slow down")
+	}
+	return f.Store.Get(ctx, key)
+}
+
+// TestLedgerTransientStoreErrorIsNotNegativeCached: the negative cache exists
+// to make PROBING cheap to refuse, and a probe's manifest is not-found. A
+// transient store error is a different thing entirely: caching it would pin a
+// public app dark for the full TTL because the bucket hiccuped once while the
+// cache happened to be cold — the exact dishonesty the positive cache's
+// stale-on-error half exists to avoid, reintroduced from the other side. The
+// blipped request still 404s (fail-closed: nothing readable said public), but
+// the decision is not remembered, so the next request retries.
+func TestLedgerTransientStoreErrorIsNotNegativeCached(t *testing.T) {
+	base := release.NewDirStore(t.TempDir())
+	st := &flakyStore{Store: base}
+	seedLedger(t, base, true)
+	h := newStatusHandler(st)
+
+	// Cold cache + broken store: 404, because nothing readable says public.
+	st.breakIt(true)
+	if rr := getStatus(t, h, "/ledgers/bab/platform/carbon/HEAD.json"); rr.Code != http.StatusNotFound {
+		t.Fatalf("during the blip = %d, want 404", rr.Code)
+	}
+	h.mu.Lock()
+	n := len(h.misses)
+	h.mu.Unlock()
+	if n != 0 {
+		t.Fatalf("a transient store error stamped %d negative-cache entries, want 0", n)
+	}
+
+	// The store recovers well inside the 60s TTL: the very next request must
+	// serve, not sit behind a cached refusal.
+	st.breakIt(false)
+	if rr := getStatus(t, h, "/ledgers/bab/platform/carbon/HEAD.json"); rr.Code != http.StatusOK {
+		t.Fatalf("after the store recovered = %d, want 200 (the blip must not be negatively cached)", rr.Code)
 	}
 }
 

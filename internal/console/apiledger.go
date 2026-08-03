@@ -244,6 +244,26 @@ func (s *Server) handleAPILedgerList(w http.ResponseWriter, r *http.Request) {
 // holds for every reader that will ever fetch the object.
 const maxLedgerTitle = 120
 
+// maxLedgerCount bounds Manifest.Ledgers. Publishing is additive
+// read-modify-write, which removed the implicit bound the 8 KiB request-body
+// cap used to give when a publish stored the request's manifest wholesale:
+// names now ACCUMULATE across calls, and ledgers.json is member-supplied
+// content that is served publicly at the edge, held in the edge's in-memory
+// cache, and scanned linearly on every single ledger request (the allowlist
+// gate). 64 published chains per app is far past any real app and keeps that
+// per-request scan trivially short. Like the title's cap, it lives at the
+// write door, because that is the only place a bound holds for every reader
+// that will ever fetch the object.
+const maxLedgerCount = 64
+
+// errTooManyLedgers is how the publish apply below REFUSES from inside
+// ledger.UpdateManifest's CAS loop: the cap can only be judged against the
+// stored set, which the loop may re-read, so the check has to live where the
+// decision is made and travel back out as an error the handler recognises.
+// Its text is the client-facing message — it names the cap and nothing else,
+// so there is no path by which store internals reach a caller through it.
+var errTooManyLedgers = fmt.Errorf("too many public ledgers (max %d)", maxLedgerCount)
+
 // handleAPILedgerPublish is READ-MODIFY-WRITE, per ledger. The manifest is a
 // SET of published ledgers accrued across separate publish calls, and the
 // edge reads that set as an ALLOWLIST (internal/edge/status.go) — so a
@@ -306,7 +326,7 @@ func (s *Server) handleAPILedgerPublish(w http.ResponseWriter, r *http.Request) 
 		}
 	}
 
-	m, err := ledger.UpdateManifest(ctx, s.cfg.Releases, acct.Sqid, app, func(m *ledger.Manifest) {
+	m, err := ledger.UpdateManifest(ctx, s.cfg.Releases, acct.Sqid, app, func(m *ledger.Manifest) error {
 		if in.Public {
 			m.Public = true
 			for _, n := range in.Ledgers {
@@ -314,10 +334,19 @@ func (s *Server) handleAPILedgerPublish(w http.ResponseWriter, r *http.Request) 
 					m.Ledgers = append(m.Ledgers, n)
 				}
 			}
+			// The cap is checked HERE, on the manifest this attempt read, and
+			// on the RESULT — not on the request. Only the stored set knows
+			// how many names are already there, and UpdateManifest re-reads
+			// and re-applies on a lost race, so a check made once outside
+			// this closure could be stepped over by two publishers racing.
+			// Refusing from inside aborts before the Put: nothing is written.
+			if len(m.Ledgers) > maxLedgerCount {
+				return errTooManyLedgers
+			}
 			if title != "" {
 				m.Title = title
 			}
-			return
+			return nil
 		}
 		m.Ledgers = slices.DeleteFunc(m.Ledgers, func(n string) bool {
 			return slices.Contains(in.Ledgers, n)
@@ -325,7 +354,16 @@ func (s *Server) handleAPILedgerPublish(w http.ResponseWriter, r *http.Request) 
 		if len(m.Ledgers) == 0 {
 			m.Public = false
 		}
+		return nil
 	})
+	// A refusal is the CALLER's fault and must not be laundered through
+	// ledgerStoreError, which would log it and answer 500: this is the one
+	// error out of UpdateManifest that a client can act on, and the only one
+	// whose text is ours to show.
+	if errors.Is(err, errTooManyLedgers) {
+		jsonError(w, http.StatusBadRequest, errTooManyLedgers.Error())
+		return
+	}
 	if err != nil {
 		s.ledgerStoreError(w, fmt.Sprintf("ledger publish %s/%s", acct.Sqid, app), err)
 		return

@@ -29,7 +29,10 @@ func ReadManifest(ctx context.Context, st release.Store, sqid, app string) (Mani
 // UpdateManifest instead: replacing the whole value there unpublishes
 // everything the caller didn't happen to name.
 func WriteManifest(ctx context.Context, st release.Store, sqid, app string, m Manifest) error {
-	_, err := UpdateManifest(ctx, st, sqid, app, func(cur *Manifest) { *cur = m })
+	_, err := UpdateManifest(ctx, st, sqid, app, func(cur *Manifest) error {
+		*cur = m
+		return nil
+	})
 	return err
 }
 
@@ -48,8 +51,15 @@ const manifestAttempts = 4
 //
 // Contention that outlasts the retries surfaces as release.ErrCASConflict
 // (the console maps it to a retry-worthy 503) — never as a silent no-op.
+//
+// apply may REFUSE: an error from it aborts the attempt BEFORE the Put and is
+// returned untouched, so nothing is written. That is what lets a caller
+// enforce a rule the request alone cannot decide — a cap on the RESULTING set
+// — on whatever manifest each attempt actually read, including the re-read
+// after a lost race, rather than on a snapshot that a concurrent publisher
+// has already moved past.
 func UpdateManifest(ctx context.Context, st release.Store, sqid, app string,
-	apply func(*Manifest)) (Manifest, error) {
+	apply func(*Manifest) error) (Manifest, error) {
 	key := ManifestKey(sqid, app)
 	var lastErr error
 	for range manifestAttempts {
@@ -67,7 +77,9 @@ func UpdateManifest(ctx context.Context, st release.Store, sqid, app string,
 			}
 		}
 
-		apply(&m)
+		if err := apply(&m); err != nil {
+			return Manifest{}, err
+		}
 		m.Schema = Schema
 		body, err := json.Marshal(m)
 		if err != nil {

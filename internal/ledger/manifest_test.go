@@ -46,10 +46,11 @@ func TestUpdateManifestReadModifyWrite(t *testing.T) {
 
 	// Missing manifest is the zero value, not an error: the first publish
 	// of an app creates it.
-	m, err := UpdateManifest(ctx, st, "bab", "platform", func(m *Manifest) {
+	m, err := UpdateManifest(ctx, st, "bab", "platform", func(m *Manifest) error {
 		m.Public = true
 		m.Ledgers = append(m.Ledgers, "carbon")
 		m.Title = "CARLOS"
+		return nil
 	})
 	if err != nil {
 		t.Fatalf("first update: %v", err)
@@ -59,8 +60,9 @@ func TestUpdateManifestReadModifyWrite(t *testing.T) {
 	}
 
 	// A second update sees the first one's state.
-	m, err = UpdateManifest(ctx, st, "bab", "platform", func(m *Manifest) {
+	m, err = UpdateManifest(ctx, st, "bab", "platform", func(m *Manifest) error {
 		m.Ledgers = append(m.Ledgers, "prompts")
+		return nil
 	})
 	if err != nil {
 		t.Fatalf("second update: %v", err)
@@ -98,11 +100,12 @@ func (c *conflictOnce) Put(ctx context.Context, key string, body []byte, ifMatch
 // two ledgers at once is a lost update, and the loser never learns.
 func TestUpdateManifestCASReapplies(t *testing.T) {
 	st := &conflictOnce{Store: release.NewDirStore(t.TempDir())}
-	m, err := UpdateManifest(context.Background(), st, "bab", "platform", func(m *Manifest) {
+	m, err := UpdateManifest(context.Background(), st, "bab", "platform", func(m *Manifest) error {
 		m.Public = true
 		if !slices.Contains(m.Ledgers, "carbon") {
 			m.Ledgers = append(m.Ledgers, "carbon")
 		}
+		return nil
 	})
 	if err != nil {
 		t.Fatalf("update: %v", err)
@@ -122,10 +125,39 @@ func TestUpdateManifestCASReapplies(t *testing.T) {
 // is reported, never swallowed — the console maps it to a retry-worthy 503.
 func TestUpdateManifestSurfacesLostRaces(t *testing.T) {
 	st := alwaysConflict{release.NewDirStore(t.TempDir())}
-	if _, err := UpdateManifest(context.Background(), st, "bab", "platform", func(m *Manifest) {
+	if _, err := UpdateManifest(context.Background(), st, "bab", "platform", func(m *Manifest) error {
 		m.Public = true
+		return nil
 	}); !errors.Is(err, release.ErrCASConflict) {
 		t.Fatalf("update under total contention = %v, want a CAS conflict", err)
+	}
+}
+
+// TestUpdateManifestApplyRefusalWritesNothing: apply is where a caller
+// enforces a rule only the STORED manifest can decide (the console's cap on
+// how many ledgers an app may publish). A refusal has to abort before the Put
+// — a loop that wrote first and reported the refusal afterwards would store
+// exactly the state it just called illegal.
+func TestUpdateManifestApplyRefusalWritesNothing(t *testing.T) {
+	ctx := context.Background()
+	st := release.NewDirStore(t.TempDir())
+	if err := WriteManifest(ctx, st, "bab", "platform",
+		Manifest{Public: true, Ledgers: []string{"carbon"}}); err != nil {
+		t.Fatal(err)
+	}
+	refused := errors.New("no")
+	if _, err := UpdateManifest(ctx, st, "bab", "platform", func(m *Manifest) error {
+		m.Ledgers = append(m.Ledgers, "prompts")
+		return refused
+	}); !errors.Is(err, refused) {
+		t.Fatalf("update = %v, want apply's own error returned untouched", err)
+	}
+	stored, err := ReadManifest(ctx, st, "bab", "platform")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(stored.Ledgers, []string{"carbon"}) {
+		t.Fatalf("stored = %+v, want the refused change never written", stored)
 	}
 }
 
