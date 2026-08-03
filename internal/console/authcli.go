@@ -154,6 +154,11 @@ func (s *Server) registerCLIRoutes() {
 	s.mux.HandleFunc("GET /auth/cli/whoami", s.handleCLIWhoami)
 	s.mux.HandleFunc("POST /auth/cli/revoke", s.handleCLIRevoke)
 	s.mux.HandleFunc("POST /auth/cli/accounts", s.handleCLINewAccount)
+	// The CLI's read-only API (apicli.go) — deliberately a different prefix
+	// (/api/cli/) from the identity routes above (/auth/cli/), which must not
+	// move now that CLIs depend on them.
+	s.mux.HandleFunc("GET /api/cli/apps", s.handleAPIApps)
+	s.mux.HandleFunc("GET /api/cli/apps/{account}/{app}/channels", s.handleAPIChannels)
 }
 
 // clientIP is who the rate limiter counts against.
