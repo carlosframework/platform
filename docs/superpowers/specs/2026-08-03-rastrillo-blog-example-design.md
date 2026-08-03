@@ -8,6 +8,11 @@ away.
 `go build/vet/test ./...` all fail on multi-action apps; scoped commands
 are the supported form (found during plan review).
 
+**Amended 2026-08-03 (2):** §12 extended with F9 and F10 so the spec's
+friction log matches the example's README — F10 (orphaned
+`[aria-disabled]` rule in `tokens.css`) was found during the blog
+branch's final whole-branch review.
+
 **Builds on** `2026-08-02-rastrillo-ui-component-library-design.md` (the
 "library spec") — the eight partials, `tokens.css`, `Funcs()`, and its §5
 data contracts are this app's entire component vocabulary — and on
@@ -652,7 +657,7 @@ and in any rastrillo app with more than one action; `helloworld` never
 hit it because it has exactly one. The supported commands are the scoped
 ones above, and §13's acceptance criterion (which repeats the old
 `go test ./...` wording) reads with them. This is friction finding
-**F9**, recorded in the example's README beside F1–F8.
+**F9**, recorded in §12 below and in the example's README beside F1–F8.
 
 The tests import `blog/gen`, which imports the generated actions, which
 import `blog/internal/blog` — so they cannot be an *internal* test of
@@ -819,6 +824,30 @@ stylesheets 404 and every screen renders unstyled. Parked during the
 library review; confirmed here as a thing a reader hits on their first
 run, which is why the README documents `cd examples/blog && ./blog`
 explicitly.
+
+**F9 — `./...` does not work in a rastrillo app with more than one
+action.** `go build ./...`, `go vet ./...` and `go test ./...` all fail
+from the app root: sibling action files in one directory each declare
+`Handle` (a redeclaration under `./...`), and a `[id]` directory is a
+malformed Go import path, which every `./...` walk trips over — `vet`
+included. `helloworld` never hit it because it has exactly one action.
+The supported commands are the scoped ones in §11 (`go build
+./cmd/blog`, `go vet ./cmd/... ./gen/... ./internal/...`, `go test
+./internal/...`). Either the generator should emit something that makes
+`./...` survivable, or the scaffold should ship a Makefile/README
+stating the scoped forms. Full analysis in §11.
+*(Added during plan review, 2026-08-03.)*
+
+**F10 — `tokens.css` styles a pagination state the partial no longer
+emits.** The library's final-review polish (rastrillo `c00653c`) dropped
+`aria-disabled` from the role-less `<span>` in `pagination.html`, but
+`tokens.css` still carries `.rst-pagination [aria-disabled="true"]
+{ border-style: dashed; color: var(--rst-text-faint); }`, which now
+matches nothing. The consequence is visible on this app's own screens: a
+disabled Previous chip on page 1 is visually identical to a live page
+link. One-line fix in the library (retarget the selector or restyle the
+bare span); parked for a ui slice rather than patched in the example.
+*(Added during the blog branch's final whole-branch review, 2026-08-03.)*
 
 ## 13. Acceptance criteria
 

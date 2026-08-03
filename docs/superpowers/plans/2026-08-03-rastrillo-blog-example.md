@@ -149,11 +149,14 @@ cp ../../ui/tokens.css static/tokens.css
 `go build ./cmd/blog` drops a `blog` binary in the app root, and a local run creates `blog.db` beside it. Ignore all four once, here, rather than remembering to delete them before every commit. Create `examples/blog/.gitignore`:
 
 ```
-blog
+/blog
 blog.db
 blog.db-shm
 blog.db-wal
 ```
+
+(The leading `/` on the binary matters: an unanchored `blog` pattern
+also ignores the `internal/blog/` directory — found during execution.)
 
 - [ ] **Step 5: Write the failing store test**
 
