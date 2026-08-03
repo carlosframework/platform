@@ -15,6 +15,7 @@ import (
 	"runtime"
 	"time"
 
+	"github.com/carlosframework/platform/internal/caps"
 	"github.com/carlosframework/platform/internal/registry"
 )
 
@@ -23,10 +24,9 @@ import (
 var adoptPlatform = runtime.GOOS + "-" + runtime.GOARCH
 
 // PassOption configures one call to Pass or PassFilter beyond their required
-// arguments. Currently the only option is NagExpiredCanaries; the type
-// exists so a call site opts in explicitly and a future option composes
-// the same way, rather than every option becoming its own trailing
-// parameter.
+// arguments — NagExpiredCanaries and WithCapabilities today. The type exists
+// so a call site opts in explicitly and a future option composes the same
+// way, rather than every option becoming its own trailing parameter.
 type PassOption func(*passConfig)
 
 type passConfig struct {
@@ -34,6 +34,12 @@ type passConfig struct {
 	// default — every call site that does not pass NagExpiredCanaries)
 	// means the nag never fires at all, not even to a discarded writer.
 	nag io.Writer
+
+	// capsOps arms the capability converge inside adoptHost; nil (the
+	// default — every call site that does not pass WithCapabilities, and
+	// every existing test) means converge never runs and this package's
+	// behaviour is byte-identical to before the capability design landed.
+	capsOps *caps.Ops
 }
 
 // NagExpiredCanaries opts a Pass/PassFilter call into spec §5's nag: one
@@ -57,6 +63,39 @@ type passConfig struct {
 // by accident.
 func NagExpiredCanaries(w io.Writer) PassOption {
 	return func(c *passConfig) { c.nag = w }
+}
+
+// WithCapabilities arms the capability converge inside adoptHost (spec §4d):
+// on a version change, a unit-backed route's drop-ins are materialized for
+// the NEW version before its live symlink moves, and restored with the
+// symlink when the restart fails. Unset — every existing caller and every
+// existing test — means converge never runs and this package behaves exactly
+// as it did before.
+//
+// The zero Ops is the production one: real /etc/systemd/system, real
+// /var/lib/carlos-app, real systemctl, real useradd. A test injects temp
+// dirs and recorders through the same value.
+//
+// DO NOT pass this to a fast/frequent adoption loop, and DO NOT pass it from
+// anything running inside carlos-edge.service. It belongs to the HOURLY ROOT
+// adopt pass ALONE — carlos-adopt.service's RunAdopt (internal/host/agent.go),
+// the only caller that sets it — for a harder reason than the nag's: this
+// option WRITES /etc/systemd/system, and carlos-edge.service is
+// ProtectSystem=strict with ReadWritePaths=/data /run/carlos, so the
+// in-process adoptLoop and canaryAdoptLoop physically cannot. Arming it
+// there would not converge anything; it would log a permission denial every
+// 2-3 seconds forever. Enforced by convention (which call sites pass the
+// option), not by the type system — see agent.go's adoptLoop/canaryAdoptLoop
+// for the loud "never add this" comments at the two places it would be
+// easiest to add by accident.
+//
+// The consequence, ruled on and accepted (2026-08-03): a freshly promoted
+// canary picked up by the fast loop runs the new binary against the unit
+// shape the PREVIOUS version left, until the hourly root pass converges it.
+// adoptHost prints one line per such repoint so the window is visible —
+// see the capsOps == nil branch there.
+func WithCapabilities(o caps.Ops) PassOption {
+	return func(c *passConfig) { c.capsOps = &o }
 }
 
 // Pass is one full adoption sweep: group instance routes by (App, Channel),
@@ -215,12 +254,14 @@ func PassFilter(ctx context.Context, reg *registry.Registry, s Store, pub ed2551
 			continue
 		}
 		ptr := pointers[groupKey{RouteAccount(rt), rt.App, routeChannel(rt)}]
-		adoptHost(ctx, reg, s, optDir, bake, poisoned, rt, ptr, restart, now, cfg.nag)
+		adoptHost(ctx, reg, s, optDir, bake, poisoned, rt, ptr, restart, now, cfg)
 	}
 	for _, rt := range hibernating {
 		ptr := pointers[groupKey{RouteAccount(rt), rt.App, routeChannel(rt)}]
 		// restart=nil: hibernating hosts get the pure repoint — never woken.
-		adoptHost(ctx, reg, s, optDir, bake, poisoned, rt, ptr, nil, now, cfg.nag)
+		// The capability converge still runs for them (a drop-in is unit
+		// text, not a wake); see adoptHost.
+		adoptHost(ctx, reg, s, optDir, bake, poisoned, rt, ptr, nil, now, cfg)
 	}
 	return nil
 }
@@ -240,6 +281,24 @@ func PassFilter(ctx context.Context, reg *registry.Registry, s Store, pub ed2551
 func adoptable(rt registry.Route) bool {
 	return rt.Kind == "instance" && rt.App != "" && !rt.Platform &&
 		(rt.Status == "" || rt.Status == "ready")
+}
+
+// capabilityRoute reports whether this route may materialize capabilities:
+// a lifecycle-managed instance of a known app, unit-backed, non-platform,
+// ready (spec §4e). It is adoptable() plus the unit backing, deliberately —
+// a route this pass would not adopt is not one whose unit shape this pass
+// has any business rewriting.
+//
+// A platform ALIAS never materialises anything: an alias is a second name
+// for one process, and a second carlos-app@ unit claiming :25 would break
+// the real one. adoptable() already excludes them and this depends on that.
+//
+// An EXEC-backed route (Backing == "") whose release declares capabilities
+// materialises nothing here and is told so once per pass by RunAdopt's
+// advisory, not by this function — that is the guided path through the §5
+// migration.
+func capabilityRoute(rt registry.Route) bool {
+	return adoptable(rt) && rt.Backing == registry.BackingUnit
 }
 
 // routeChannel is the channel a route follows; "" means stable.
@@ -270,13 +329,15 @@ func RouteAccount(rt registry.Route) string {
 // pointer didn't resolve; skip quietly, the group phase already logged).
 // restart==nil is the symlink-only path (hibernating hosts, or a caller with
 // no proc manager): repoint and record, never wake, never health-gate.
-// nag is passConfig.nag from the call's PassOptions — nil (the ordinary
+// cfg is the call's PassOptions, already applied: cfg.nag nil (the ordinary
 // case) means the canary-TTL nag below never fires, never even builds its
-// string; see NagExpiredCanaries for who sets it and why.
-func adoptHost(ctx context.Context, reg *registry.Registry, s Store, optDir string, bake *FirstSeen, poisoned map[string]bool, rt registry.Route, ptr *ChannelPointer, restart func(host string) error, now time.Time, nag io.Writer) {
+// string, and cfg.capsOps nil means the capability converge never runs at
+// all. See NagExpiredCanaries and WithCapabilities for who sets each and why.
+func adoptHost(ctx context.Context, reg *registry.Registry, s Store, optDir string, bake *FirstSeen, poisoned map[string]bool, rt registry.Route, ptr *ChannelPointer, restart func(host string) error, now time.Time, cfg passConfig) {
 	if ptr == nil {
 		return
 	}
+	nag := cfg.nag
 	// The nag (spec §5 "Canaries expire"): visibility only, and deliberately
 	// BEFORE the up-to-date short-circuit below — an expired canary that
 	// isn't moving (the common case: the branch shipped once and nobody
@@ -329,23 +390,112 @@ func adoptHost(ctx context.Context, reg *registry.Registry, s Store, optDir stri
 		fmt.Printf("  %s: skipping %s (failed on another host this pass)\n", rt.Host, ver)
 		return
 	}
-	if err := ensureStaged(ctx, s, optDir, RouteAccount(rt), rt.App, ver, rt.Host); err != nil {
+	m, err := ensureStaged(ctx, s, optDir, RouteAccount(rt), rt.App, ver, rt.Host)
+	if err != nil {
 		fmt.Printf("  %s: %v\n", rt.Host, err)
 		return
 	}
+
+	// The capability converge for the NEW version, BEFORE PointLive (spec
+	// §4d). m is the manifest ensureStaged has in hand — never a re-read of
+	// the staged sibling, whose write is best-effort: a sibling that failed
+	// to write reads back as (nil, nil), which converge would take as
+	// "leave the drop-ins alone", and the new version would go live against
+	// the previous version's unit shape silently. Here a manifest this pass
+	// could not obtain REFUSES the version instead (capabilityPlan).
+	//
+	// A hibernating route reaches this with restart == nil and still
+	// converges: a drop-in is unit text, not a wake, and nothing below
+	// starts it.
+	var (
+		prev      caps.Snapshot
+		plan      caps.Plan
+		converged bool
+	)
+	if cfg.capsOps != nil && capabilityRoute(rt) {
+		plan, err = capabilityPlan(rt, m)
+		if err == nil {
+			var res caps.Result
+			res, err = caps.Converge(*cfg.capsOps, plan)
+			prev = res.Prev
+		}
+		if err != nil {
+			// A converge REFUSAL refuses the VERSION on this box, in the same
+			// direction and for the same reason as an ensureStaged failure:
+			// nothing is pointed live, so the box keeps serving what it has
+			// rather than run a new binary against a unit shape the platform
+			// declined to write. Converge itself has already written nothing
+			// and logged the operator's fix.
+			//
+			// The poison is deliberately pass-wide even though some refusals
+			// are host-shaped (a port another route's drop-in already claims,
+			// a state-directory flip): the refusal this is most likely to be
+			// is version-shaped — a capability block this binary does not
+			// understand — and one skipped pass is the cheap direction.
+			poisoned[ver] = true
+			fmt.Printf("  %s: capabilities for %s were refused: %v — not pointed live\n", rt.Host, ver, err)
+			return
+		}
+		converged = true
+	}
+
 	if err := PointLive(optDir, rt.Host, RouteAccount(rt), ver, rt.App); err != nil {
 		fmt.Printf("  %s: repoint failed: %v\n", rt.Host, err)
 		return
 	}
+
+	// The accepted window, made visible (2026-08-03 ruling). A pass with no
+	// WithCapabilities — the in-process adoptLoop, and above all the 2-3
+	// second canaryAdoptLoop, neither of which can write /etc from inside
+	// carlos-edge.service — has just moved a unit-backed route onto a version
+	// that declares capabilities, without converging its unit shape.
+	//
+	// The signal is "the new manifest declares anything at all", not "the new
+	// set differs from what is materialized": the honest difference test needs
+	// the route's grants and a render of both sides, and this line exists to
+	// mark a window, not to diff it. It costs nothing — m is already in hand —
+	// and it errs toward one extra line, once per version change per host,
+	// never per tick.
+	if cfg.capsOps == nil && capabilityRoute(rt) && m != nil && m.Capabilities != nil {
+		fmt.Printf("  %s: %s declares capabilities and this pass does not write unit configuration — it runs against the drop-ins the previous version left until the root adopt pass (carlos-adopt.service, hourly) converges them\n", rt.Host, ver)
+	}
+
 	if restart != nil {
-		if err := restart(rt.Host); err != nil {
+		// A converged DAEMON's restart is caps.Restart, not the caller's
+		// callback: this is the only call site that knows the plan, and it is
+		// the only restart whose error must be real. restartRoute's
+		// try-restart (and its swallow-and-continue) keeps owning every other
+		// route, byte-identically to before.
+		//
+		// plan.Set is non-nil whenever converged is true (capabilityPlan
+		// guarantees it); the nil check is here anyway, because a nil deref
+		// on this path would panic the root adopt pass for the whole box.
+		var rerr error
+		if converged && plan.Set != nil && plan.Set.Daemon {
+			rerr = caps.Restart(*cfg.capsOps, plan)
+		} else {
+			rerr = restart(rt.Host)
+		}
+		if rerr != nil {
 			// Poison the build for the rest of the pass and repoint back —
-			// the host keeps running what it ran.
+			// the host keeps running what it ran. The symlink goes back
+			// FIRST: caps.Restore may start the service, and it must start
+			// on the old binary.
 			poisoned[ver] = true
 			if cur != "" {
 				_ = PointLive(optDir, rt.Host, RouteAccount(rt), cur, rt.App)
 			}
-			fmt.Printf("  %s: update to %s failed: %v — rolled the symlink back\n", rt.Host, ver, err)
+			rolled := ""
+			if converged {
+				// Bytes are not a binding: Restore re-runs the socket
+				// sequence itself when the socket half moves, or the MX
+				// stays off :25 after a rollback.
+				if err := caps.Restore(*cfg.capsOps, prev); err != nil {
+					fmt.Printf("  %s: restoring the previous version's capability drop-ins: %v\n", rt.Host, err)
+				}
+				rolled = " and restored the previous version's capability drop-ins"
+			}
+			fmt.Printf("  %s: update to %s failed: %v — rolled the symlink back%s\n", rt.Host, ver, rerr, rolled)
 			return
 		}
 	}
@@ -358,6 +508,54 @@ func adoptHost(ctx context.Context, reg *registry.Registry, s Store, optDir stri
 	} else {
 		fmt.Printf("  %s: updated %s -> %s (%s)\n", rt.Host, cur, ver, channel)
 	}
+}
+
+// capabilityPlan turns a route plus the manifest of the version being
+// adopted into one converge plan, or refuses.
+//
+// Two rulings live here, and both are the difference between this feature
+// working and this feature quietly doing the opposite of what it says:
+//
+//   - A manifest this pass could not obtain (m == nil: the binary is staged,
+//     so ensureStaged succeeded, but neither the sibling nor the bucket
+//     could answer for its manifest) REFUSES the version. caps.Plan's nil
+//     Set means "leave the drop-ins alone", which is the right posture for a
+//     pass that is merely surveying the box — and exactly the wrong one on a
+//     version change, where it would point a new binary at the previous
+//     version's unit shape and say nothing.
+//
+//   - A manifest that RESOLVED and declares NOTHING is not the same thing.
+//     Manifest.Capabilities is a nil pointer for both a legacy manifest and
+//     a fetch that never happened, so it is never passed through verbatim:
+//     a resolved manifest always carries a non-nil Set, empty when it
+//     declares nothing, which is what makes converge REMOVE stale drop-ins.
+//     Set: m.Capabilities verbatim would mean a capability dropped from a
+//     manifest is never removed — the exact opposite of spec §4d's removal
+//     semantics.
+//
+// An unparseable grants column refuses too, rather than defaulting to no
+// grants: "no grants" is a real instruction that revokes :25 and drops a
+// mail server's listener, and a column this binary cannot read is not
+// evidence that an operator asked for that.
+func capabilityPlan(rt registry.Route, m *Manifest) (caps.Plan, error) {
+	if m == nil {
+		return caps.Plan{}, fmt.Errorf("the manifest for this version could not be read or fetched, so its unit shape is unknown")
+	}
+	g, err := caps.ParseGrants(rt.Caps)
+	if err != nil {
+		return caps.Plan{}, fmt.Errorf("capability grants %q: %v", rt.Caps, err)
+	}
+	set := m.Capabilities
+	if set == nil {
+		set = &caps.Set{V: caps.Version}
+	}
+	return caps.Plan{
+		Host:      rt.Host,
+		App:       rt.App,
+		Set:       set,
+		Grants:    g,
+		Hibernate: rt.Hibernate,
+	}, nil
 }
 
 // ensureStaged makes ver's build of app available in the version store,
@@ -385,12 +583,37 @@ func adoptHost(ctx context.Context, reg *registry.Registry, s Store, optDir stri
 // review) is what makes leaving this non-fatal safe: every subsequent pass
 // gets another chance at the live version's sibling, so a transient failure
 // here heals on its own instead of being permanently missed.
-func ensureStaged(ctx context.Context, s Store, optDir, acct, app, ver, host string) error {
+//
+// It RETURNS the manifest, because adoptHost's capability converge builds its
+// plan from it (spec §4d) and must never re-read the sibling to get one: the
+// sibling write is best-effort, and a failed write reads back as (nil, nil) —
+// "leave the drop-ins alone" — which on a version change would point a new
+// binary at the previous version's unit shape without a word. The one path
+// that has no manifest of its own to give (a staged binary whose manifest
+// neither disk nor bucket would answer for) returns (nil, nil) DELIBERATELY,
+// and adoptHost turns that into a refusal when — and only when — capabilities
+// are armed for the route. Every other caller keeps today's contract exactly:
+// an error means "the binary is not on disk", nil means it is.
+func ensureStaged(ctx context.Context, s Store, optDir, acct, app, ver, host string) (*Manifest, error) {
 	staged := false
 	if _, err := os.Stat(VersionPath(optDir, acct, ver, app)); err == nil {
 		staged = true
 		if _, err := os.Stat(StagedManifestPath(optDir, acct, ver, app)); err == nil {
-			return nil // binary and sibling both present — nothing to do
+			// Binary and sibling both present: the sibling IS this function's
+			// manifest in hand on this path — read once, locally, with no
+			// bucket round-trip, which is the whole point of staging it. This
+			// is not the re-read the doc comment above forbids: it happens
+			// only where the file is known to exist, and a read that fails or
+			// refuses (a rolled-back platform binary meeting a capability
+			// block a newer one wrote) falls through to the fetch below
+			// rather than answering "no capabilities".
+			m, err := ReadStagedManifest(optDir, acct, ver, app)
+			if err == nil && m != nil {
+				return m, nil
+			}
+			if err != nil {
+				fmt.Printf("  %s: staged manifest for %s: %v — re-fetching it\n", host, ver, err)
+			}
 		}
 		// Binary staged, sibling missing: fall through to fetch the manifest
 		// and write ONLY the sibling. This is the one path where an
@@ -404,9 +627,9 @@ func ensureStaged(ctx context.Context, s Store, optDir, acct, app, ver, host str
 			// fetch failure here is only ever worth a log line; see the
 			// doc comment above and backfillManifest's per-pass retry.
 			fmt.Printf("  %s: back-fill manifest for %s: %v\n", host, ver, err)
-			return nil
+			return nil, nil
 		}
-		return fmt.Errorf("manifest for %s/%s: %w", app, ver, err)
+		return nil, fmt.Errorf("manifest for %s/%s: %w", app, ver, err)
 	}
 	if !staged {
 		art, ok := m.Artifacts[adoptPlatform]
@@ -414,17 +637,17 @@ func ensureStaged(ctx context.Context, s Store, optDir, acct, app, ver, host str
 			// A box facing a release with no build for its platform: skip, never
 			// install the wrong arch. The next release ships it and the box
 			// catches up.
-			return fmt.Errorf("release %s has no %s build — skipping", ver, adoptPlatform)
+			return nil, fmt.Errorf("release %s has no %s build — skipping", ver, adoptPlatform)
 		}
 		body, _, err := GetQualified(ctx, s, ArtifactKey(acct, app, ver, art.File))
 		if err != nil {
-			return fmt.Errorf("download %s: %w", ver, err)
+			return nil, fmt.Errorf("download %s: %w", ver, err)
 		}
 		if got := etagOf(body); got != art.SHA256 {
-			return fmt.Errorf("download %s: sha256 mismatch (refusing to stage)", ver)
+			return nil, fmt.Errorf("download %s: sha256 mismatch (refusing to stage)", ver)
 		}
 		if err := StageArtifact(optDir, acct, ver, app, body); err != nil {
-			return err
+			return nil, err
 		}
 	}
 	// The sibling write is best-effort: a failure here is not fatal to
@@ -435,12 +658,12 @@ func ensureStaged(ctx context.Context, s Store, optDir, acct, app, ver, host str
 	raw, err := json.MarshalIndent(m, "", "  ")
 	if err != nil {
 		fmt.Printf("  %s: marshal staged manifest for %s: %v\n", host, ver, err)
-		return nil
+		return m, nil
 	}
 	if err := StageManifest(optDir, acct, ver, app, raw); err != nil {
 		fmt.Printf("  %s: stage manifest sibling for %s: %v\n", host, ver, err)
 	}
-	return nil
+	return m, nil
 }
 
 // backfillManifest is adoptHost's per-pass repair for a LIVE version's

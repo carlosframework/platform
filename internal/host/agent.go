@@ -81,6 +81,7 @@ import (
 
 	"github.com/carlosframework/platform/internal/activator"
 	"github.com/carlosframework/platform/internal/appconfig"
+	"github.com/carlosframework/platform/internal/caps"
 	"github.com/carlosframework/platform/internal/domains"
 	"github.com/carlosframework/platform/internal/edge"
 	"github.com/carlosframework/platform/internal/lease"
@@ -215,6 +216,14 @@ func adoptLoop(reg *registry.Registry) {
 		// hourly callers both nagging would double the log line every hour;
 		// worse, if this loop's cadence ever changes, a nag wired here changes
 		// frequency with it silently. One caller, one nag.
+		//
+		// DO NOT add release.WithCapabilities(...) to this call either, and
+		// for a harder reason than the nag's: that option WRITES
+		// /etc/systemd/system, and this loop runs inside carlos-edge.service,
+		// which is ProtectSystem=strict with ReadWritePaths=/data /run/carlos.
+		// It could not converge a drop-in if it tried; all it would produce is
+		// a permission-denied line every hour. The capability converge belongs
+		// to RunAdopt (carlos-adopt.service, root) alone — see below.
 		if err := release.Pass(ctx, reg, store, pub, optDir, restartRoute); err != nil {
 			log.Printf("agent: adopt pass: %v", err)
 		}
@@ -299,6 +308,17 @@ func canaryAdoptLoop(reg *registry.Registry) {
 		// still would nag on every single tick — a journal-flooding poll storm
 		// out of what is supposed to be an hourly, easy-to-skim log line. The
 		// nag belongs to RunAdopt (carlos-adopt.service) alone.
+		//
+		// DO NOT add release.WithCapabilities(...) to this call, ever. Same
+		// sandbox as adoptLoop above (ProtectSystem=strict,
+		// ReadWritePaths=/data /run/carlos), and this one ticks every 2-3
+		// SECONDS: arming the converge here would write nothing and log a
+		// permission denial forever. The accepted consequence, ruled on in
+		// the 2026-08-03 review of the capability design: a freshly promoted
+		// canary runs its new binary against the unit shape the previous
+		// version left until the hourly root pass converges it — up to an
+		// hour. release.adoptHost prints one line per such repoint so the
+		// window is visible in the journal rather than silent.
 		if err := release.PassFilter(ctx, reg, store, pub, optDir, restartRoute, isCanaryRoute); err != nil {
 			log.Printf("agent: canary adopt pass: %v", err)
 		}
@@ -780,7 +800,15 @@ func RunAdopt(args []string) {
 	// package call release.Pass/PassFilter with no options at all, so an
 	// expired canary nags once an hour from here, never every 2-3 seconds
 	// from the in-process fast loop.
-	if err := release.Pass(ctx, reg, store, pub, release.OptDir(), restartRoute, release.NagExpiredCanaries(os.Stdout)); err != nil {
+	//
+	// WithCapabilities(caps.Ops{}) is likewise set HERE ONLY, and the zero Ops
+	// is the production one (real /etc/systemd/system, real systemctl, real
+	// useradd). This verb runs as root out of carlos-adopt.service; the
+	// in-process loops in this same file run inside carlos-edge.service's
+	// ProtectSystem=strict sandbox and cannot write unit configuration at all,
+	// which is why they call Pass/PassFilter with no options and why both
+	// carry a comment saying never to add this one.
+	if err := release.Pass(ctx, reg, store, pub, release.OptDir(), restartRoute, release.NagExpiredCanaries(os.Stdout), release.WithCapabilities(caps.Ops{})); err != nil {
 		log.Fatalf("adopt: %v", err)
 	}
 
