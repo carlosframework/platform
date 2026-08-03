@@ -87,6 +87,11 @@ type LadderRoute struct {
 	// ExpiredFor is how long past the TTL the channel is, formatted for a
 	// human ("9d", "6h") — valid only when Expired is true.
 	ExpiredFor string
+	// Caps is the operator-granted capability tokens for this route, human
+	// legible and already formatted by RouteView (view.go's humanizeCaps);
+	// "" renders nothing (app-capabilities design §9's optional console
+	// render — read-only, no new route, no gate touched).
+	Caps string
 }
 
 // LadderStep is the move from one rung to the one above it.
@@ -135,6 +140,7 @@ func assembleLadder(channels []ChannelView, routes []RouteView, now time.Time) [
 			ProdWired:   prod[rt.Host],
 			Expired:     age != "",
 			ExpiredFor:  age,
+			Caps:        rt.Caps,
 		})
 	}
 	entries := map[string][]LadderChannel{}

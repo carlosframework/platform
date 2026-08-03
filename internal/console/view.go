@@ -120,6 +120,24 @@ type RouteView struct {
 	// convention; see internal/appconfig.LoadMerged). Rendered as "default"
 	// rather than left blank, in ladder.html.
 	Environment string
+	// Caps is the operator-granted capability tokens for this route on this
+	// box (registry.Route.Caps: "" = nothing granted), rendered human-legible
+	// ("host-role, port:25" rather than the storage column's "host-role,port:25").
+	// Read-only: grants are written by `carlos route -grant/-revoke` on the
+	// box, never from the console (spec §7 "nothing here touches the
+	// console's gates" — this adds no route, no handler, no write path).
+	Caps string
+}
+
+// humanizeCaps renders a registry.Route.Caps column for a person: the
+// storage shape is comma-separated with no spaces (caps.Grants.String()'s
+// canonical form, chosen so a re-grant of the same set writes the same
+// bytes); a reader gets "host-role, port:25" instead.
+func humanizeCaps(caps string) string {
+	if caps == "" {
+		return ""
+	}
+	return strings.Join(strings.Split(caps, ","), ", ")
 }
 
 // ChannelView is one row of the channels table.
@@ -226,6 +244,7 @@ func Assemble(regPath string, s release.Store, pub ed25519.PublicKey, acct strin
 			Version: rt.Version, Channel: ch, Hibernate: rt.Hibernate,
 			Account:     release.RouteAccount(rt),
 			Environment: rt.Environment,
+			Caps:        humanizeCaps(rt.Caps),
 		})
 		domainsByApp[rt.App] = append(domainsByApp[rt.App], domainView(rt, edgeIPs))
 	}

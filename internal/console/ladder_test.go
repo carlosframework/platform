@@ -334,6 +334,32 @@ func TestLadderShowsEachRoutesEnvironment(t *testing.T) {
 	}
 }
 
+// The optional read-only capabilities render (app-capabilities design, plan
+// Task 9 step 3): a route's operator-granted tokens appear beside its other
+// per-route facts, human-legible ("host-role, port:25" rather than the
+// registry column's "host-role,port:25"), and a route with nothing granted
+// shows no "granted:" text at all — the empty case is silence, not an empty
+// chip. Read-only: this is a render of what `carlos route -grant` already
+// wrote, nothing here writes it.
+func TestLadderShowsGrantedCapabilities(t *testing.T) {
+	fx := newConsoleFixture(t)
+	fx.addRoute(t, registry.Route{Host: "mx.kass.carlosapp.dev", Kind: "instance", Status: "ready",
+		Version: "v1", App: "kass", Channel: "stable", Caps: "host-role,port:25", Addr: "127.0.0.1:9013"})
+
+	c := signInPaul(t, fx)
+	_, _, body := get(t, c, fx.u("/apps/kass"))
+	block := rungBlock(t, body, "stable")
+
+	granted := routeLine(t, block, "mx.kass.carlosapp.dev")
+	if !strings.Contains(granted, "granted: host-role, port:25") {
+		t.Errorf("a route with granted capabilities does not render them:\n%s", granted)
+	}
+	ungranted := routeLine(t, block, "kass.carlosapp.dev")
+	if strings.Contains(ungranted, "granted:") {
+		t.Errorf("a route with nothing granted rendered a granted: line anyway:\n%s", ungranted)
+	}
+}
+
 // Visibility, not permission (spec §5): a member sees the same environment
 // and prod-wired chrome an owner does. Only the promote control is
 // owner-gated — see TestLadderPromoteControlIsOwnerOnly.
