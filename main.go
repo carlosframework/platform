@@ -98,6 +98,11 @@ commands:
   ship | promote | channels  publish and promote releases (-account <sqid|name>)
                               promote climbs the ladder canary -> edge -> beta
                               -> stable; -hotfix is the recorded bypass
+  release-keygen             mint the deployment's root signing key, or with
+                              -scope <rungs> -name <label> [-expires <dur>] a
+                              SCOPED key that can only sign those rungs
+                              (stable is never delegable; needs the root key
+                              in CARLOS_RELEASE_KEY to sign the grant)
   adopt                      run one release-adoption pass (the hourly timer's verb)
   canary                     ship this worktree to an ephemeral canary channel
   bootstrap                  prepare a host (units, dirs, user)
