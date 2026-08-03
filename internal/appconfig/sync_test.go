@@ -161,7 +161,7 @@ func TestSyncLeavesHandStagedFileAloneWhenNoManifestExists(t *testing.T) {
 	}
 }
 
-func TestSyncConvergesToEmptyAfterEveryVarIsUnset(t *testing.T) {
+func TestSyncConvergesToAgentOwnedOnlyAfterEveryVarIsUnset(t *testing.T) {
 	// The mirror of the case above: the manifest object DOES exist, it just
 	// has no vars left. That is a real, operator-intended state and must
 	// converge — every tenant var is dropped and the unit restarted. The

@@ -701,15 +701,15 @@ also forwarded; the fix in both cases is upgrading the edge, not the app.
 
    Landing it is not free of side effects, though: because every existing
    `/etc/carlos/apps/<host>.env` on the fleet gains this line, the *first*
-   sync pass after this shipped changed the byte content of every active
-   unit tenant's file — `syncHost`'s `bytes.Equal` convergence check saw a
-   diff for each one and restarted it once (hibernated routes were
+   sync pass after this ships will change the byte content of every active
+   unit tenant's file — `syncHost`'s `bytes.Equal` convergence check will see
+   a diff for each one and will restart each once (hibernated routes are
    unaffected; `try-restart` is a no-op on an inactive unit). That one-time
-   fleet-wide restart was weighed and accepted deliberately, not an
+   fleet-wide restart is weighed and accepted deliberately, not an
    overlooked side effect: the var cannot take effect without a restart.
    Contrast `internal/appconfig/syncexec.go`'s `execAddrConfigHeader`,
-   which declined this exact trade for the socket-exec shape — a bare
-   comment header wasn't worth bouncing every instance on the fleet. Here
+   which declines this exact trade for the socket-exec shape — a bare
+   comment header isn't worth bouncing every instance on the fleet. Here
    the restart is not a cost of the payload, it *is* the payload landing.
 
    Where the var *is* set, it is **agent-owned in both directions**: set

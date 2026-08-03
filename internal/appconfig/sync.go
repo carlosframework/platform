@@ -240,7 +240,9 @@ func reap(routes []registry.Route, envDir string) {
 // render is what the caller is deciding whether to WRITE, and this decision
 // has to be made before rendering (a refused route must never reach the
 // render-diff-write-restart path at all). RenderEnv emits exactly one
-// KEY=value line per var, so the two key sets are the same by construction.
+// KEY=value line per var, so the two key sets are the same by construction —
+// except for the agent-owned names applyAgentVars adds to and removes from
+// the rendered file afterward, which is why they are skipped below.
 //
 // Blank lines and #-comments are ignored, matching how systemd's
 // EnvironmentFile reads these files: they carry no configuration, so their

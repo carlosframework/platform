@@ -775,9 +775,9 @@ func RunAdopt(args []string) {
 	// canary-TTL nag (spec §5) belongs to the hourly root pass
 	// (carlos-adopt.service, this verb's ExecStart), the same split PR #9's
 	// config sync above uses. adoptLoop and canaryAdoptLoop in this same
-	// package call release.Pass/PassFilter with no options at all, so an
-	// expired canary nags once an hour from here, never every 2-3 seconds
-	// from the in-process fast loop.
+	// package call release.Pass/PassFilter without the nag option (they pass
+	// BakeDir only), so an expired canary nags once an hour from here, never
+	// every 2-3 seconds from the in-process fast loop.
 	if err := release.Pass(ctx, reg, store, pub, release.OptDir(), restartRoute, release.NagExpiredCanaries(os.Stdout), release.BakeDir(dataDir())); err != nil {
 		log.Fatalf("adopt: %v", err)
 	}
