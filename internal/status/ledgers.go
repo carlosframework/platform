@@ -56,6 +56,14 @@ const ledgerIndexSchema = 1
 // so it gets explicit ceilings rather than "surely not that many". Hitting
 // one is announced in the published JSON (Truncated) AND in the log (naming
 // the cap) — a silently short list would read as a complete one.
+//
+// maxIndexApps counts apps EXAMINED (one manifest Get each), not rows
+// published. Apps with no manifest, or with public:false, are the expected
+// shape in a tenant bucket — an account accruing chains privately — and each
+// one still costs a Get. A cap on published rows would therefore bound
+// nothing that matters: a bucket full of private apps would spend
+// maxIndexAccounts x maxIndexAppsPerAccount = 131,072 Gets on a tick and
+// report nothing truncated. This is a WORK cap.
 const (
 	maxIndexAccounts       = 512
 	maxIndexAppsPerAccount = 256
@@ -119,6 +127,10 @@ func BuildLedgerIndex(ctx context.Context, s release.Store, now time.Time, self 
 		accountDirs = accountDirs[:maxIndexAccounts]
 	}
 
+	// examined counts manifest Gets spent, which is the work maxIndexApps
+	// bounds — see the cap block above for why it is not len(ix.Apps).
+	examined := 0
+
 accounts:
 	for _, accountDir := range accountDirs {
 		account, ok := dirName("ledgers/", accountDir)
@@ -145,12 +157,13 @@ accounts:
 			if !ok {
 				continue
 			}
-			if len(ix.Apps) >= maxIndexApps {
-				log.Printf("status: ledgers: reached the maxIndexApps=%d cap while indexing %s/%s; index truncated",
+			if examined >= maxIndexApps {
+				log.Printf("status: ledgers: reached the maxIndexApps=%d cap (apps examined) at %s/%s; index truncated",
 					maxIndexApps, account, app)
 				ix.Truncated = true
 				break accounts
 			}
+			examined++
 			m, err := ledger.ReadManifest(ctx, s, account, app)
 			if err != nil {
 				if errors.Is(err, os.ErrNotExist) {

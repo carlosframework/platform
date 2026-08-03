@@ -737,12 +737,25 @@ func statusTick(ctx context.Context, s release.Store, reg *registry.Registry, p 
 	// caller as "the status tick failed" or stop the next tick from trying
 	// again. Both halves are bounded (delimiter-aware listing under explicit
 	// caps — see status.BuildLedgerIndex).
-	ix, err := status.BuildLedgerIndex(ctx, s, now, ledgerApp)
+	//
+	// The caps bound the NUMBER of calls, not how long they take: a throttled
+	// bucket can still stretch up to 513 listings plus 1024 Gets, all
+	// sequential, and this loop's ctx is a context.Background() with no
+	// deadline of its own — so a slow bucket here would push out the NEXT
+	// tick's fleet publish, which is the one thing this box exists to do on
+	// time. 60s is a fifth of the 5-minute cadence: long enough that a merely
+	// slow bucket still finishes and publishes, short enough that a stuck one
+	// costs a fifth of one tick and nothing more. Scoped to the ledger half
+	// ONLY — the fleet path above keeps the caller's context untouched.
+	ledgerCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	defer cancel()
+
+	ix, err := status.BuildLedgerIndex(ledgerCtx, s, now, ledgerApp)
 	if err != nil {
 		log.Printf("agent: status tick: build ledger index: %v", err)
 		return nil
 	}
-	if err := status.PublishLedgers(ctx, s, ix); err != nil {
+	if err := status.PublishLedgers(ledgerCtx, s, ix); err != nil {
 		log.Printf("agent: status tick: publish ledgers: %v", err)
 	}
 	return nil

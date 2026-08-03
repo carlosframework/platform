@@ -837,3 +837,59 @@ func TestParseLedgerAppRejectsMalformed(t *testing.T) {
 		}
 	}
 }
+
+// deadlineSpyStore records whether the context each listing arrived with had
+// a deadline — the fleet path's listing and the ledger path's listing are
+// distinguishable by prefix, which is exactly the boundary the timeout is
+// supposed to respect.
+type deadlineSpyStore struct {
+	release.Store
+	sawFleetList      bool
+	fleetHadDeadline  bool
+	sawLedgerDirs     bool
+	ledgerHadDeadline bool
+}
+
+func (d *deadlineSpyStore) List(ctx context.Context, prefix string) ([]string, error) {
+	if prefix == "status/boxes/" {
+		_, ok := ctx.Deadline()
+		d.sawFleetList, d.fleetHadDeadline = true, ok
+	}
+	return d.Store.List(ctx, prefix)
+}
+
+func (d *deadlineSpyStore) ListDirs(ctx context.Context, prefix string) ([]string, error) {
+	if prefix == "ledgers/" {
+		_, ok := ctx.Deadline()
+		d.sawLedgerDirs, d.ledgerHadDeadline = true, ok
+	}
+	return d.Store.ListDirs(ctx, prefix)
+}
+
+// TestStatusTickBoundsOnlyTheLedgerHalfWithADeadline: the ledger index's caps
+// bound how MANY bucket calls a tick makes, not how long they take, and this
+// loop's context has no deadline of its own — so a throttled bucket on the
+// ledger side would delay the next tick's FLEET publish, the one thing the
+// box is here to do on time. The ledger half therefore runs under its own
+// timeout, and the fleet half must keep the caller's context untouched.
+func TestStatusTickBoundsOnlyTheLedgerHalfWithADeadline(t *testing.T) {
+	reg, err := registry.Open(filepath.Join(t.TempDir(), "registry.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	spy := &deadlineSpyStore{Store: release.NewDirStore(t.TempDir())}
+	ctx := context.Background()
+
+	if err := statusTick(ctx, spy, reg, status.Probes{MachineID: "m"}, true, ""); err != nil {
+		t.Fatal(err)
+	}
+	if !spy.sawFleetList || !spy.sawLedgerDirs {
+		t.Fatalf("tripwire not armed: fleet listing seen=%v, ledger listing seen=%v", spy.sawFleetList, spy.sawLedgerDirs)
+	}
+	if !spy.ledgerHadDeadline {
+		t.Error("the ledger half must run under its own deadline")
+	}
+	if spy.fleetHadDeadline {
+		t.Error("the fleet half must run on the caller's context, undeadlined")
+	}
+}

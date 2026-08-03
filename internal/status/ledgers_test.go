@@ -31,6 +31,7 @@ type memStore struct {
 	listCalls []string // every List prefix, in order
 	dirCalls  []string // every ListDirs prefix, in order
 	putCalls  []string // every Put key, in order
+	gets      int      // how many Gets the caller spent (the work the caps bound)
 }
 
 func newMemStore() *memStore { return &memStore{objs: map[string][]byte{}} }
@@ -44,6 +45,7 @@ func (m *memStore) put(key string, body []byte) {
 func (m *memStore) Get(_ context.Context, key string) ([]byte, string, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.gets++
 	body, ok := m.objs[key]
 	if !ok {
 		return nil, "", fmt.Errorf("get %s: %w", key, os.ErrNotExist)
@@ -310,11 +312,20 @@ func TestBuildLedgerIndexTruncatesLoudly(t *testing.T) {
 		name     string
 		accounts int
 		perAcct  int
+		public   bool
 		cap      string
 	}{
-		{"accounts", 600, 1, "512"},
-		{"apps per account", 1, 300, "256"},
-		{"apps overall", 5, 256, "1024"},
+		{"accounts", 600, 1, true, "512"},
+		{"apps per account", 1, 300, true, "256"},
+		{"apps overall", 5, 256, true, "1024"},
+		// The overall cap is a WORK cap: it counts apps EXAMINED (one
+		// manifest Get each), not rows published. Apps that accrue
+		// privately — no manifest, or public:false — are the expected
+		// shape in a tenant bucket, and each one still costs a Get, so a
+		// cap that only counted published rows would let a tick do
+		// maxIndexAccounts x maxIndexAppsPerAccount = 131,072 Gets while
+		// reporting nothing truncated.
+		{"private apps still cost work", 5, 256, false, "1024"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -322,7 +333,7 @@ func TestBuildLedgerIndexTruncatesLoudly(t *testing.T) {
 			m := newMemStore()
 			for a := range c.accounts {
 				for p := range c.perAcct {
-					seedApp(t, m, fmt.Sprintf("acct%04d", a), fmt.Sprintf("app%04d", p), true, "", "roadmap")
+					seedApp(t, m, fmt.Sprintf("acct%04d", a), fmt.Sprintf("app%04d", p), c.public, "", "roadmap")
 				}
 			}
 			ix, err := status.BuildLedgerIndex(context.Background(), m, time.Unix(1000, 0), "")
@@ -337,6 +348,12 @@ func TestBuildLedgerIndexTruncatesLoudly(t *testing.T) {
 			}
 			if !strings.Contains(logs(), c.cap) {
 				t.Errorf("the cap must be named in the log; log was %q", logs())
+			}
+			// The bound that actually matters is WORK, not rows: one manifest
+			// Get per app examined, capped at maxIndexApps however few of
+			// those apps turn out to be public.
+			if m.gets > 1024 {
+				t.Errorf("manifest Gets = %d, want at most the maxIndexApps=1024 work cap", m.gets)
 			}
 		})
 	}
@@ -430,16 +447,20 @@ func TestPublishLedgersWritesPagesAndIndex(t *testing.T) {
 		}
 	}
 
-	html, _, err := s.Get(ctx, "status/ledgers.html")
-	if err != nil {
-		t.Fatal(err)
-	}
-	// The same same-origin assertion index.html carries: the ledger page
-	// renders arbitrary tenant payloads, so it must never be able to reach
-	// off-origin for anything.
-	for _, banned := range []string{"http://", "https://", "<script src", `src="//`, `href="//`, `url(//`} {
-		if strings.Contains(string(html), banned) {
-			t.Errorf("ledgers.html must be same-origin only; found %q", banned)
+	// The same same-origin assertion index.html carries, over BOTH assets:
+	// the ledger page renders arbitrary tenant payloads, so it must never be
+	// able to reach off-origin for anything — and a stylesheet has its own
+	// ways out (@import of a remote sheet, url() at another host), which is
+	// exactly what Tasks 6-7 will be adding rules to.
+	for _, asset := range []string{"status/ledgers.html", "status/ledgers.css"} {
+		body, _, err := s.Get(ctx, asset)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, banned := range []string{"http://", "https://", "<script src", `src="//`, `href="//`, `url(//`, "@import"} {
+			if strings.Contains(string(body), banned) {
+				t.Errorf("%s must be same-origin only; found %q", asset, banned)
+			}
 		}
 	}
 

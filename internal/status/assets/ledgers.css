@@ -9,5 +9,6 @@
 
    When it is filled in: same palette shape as status.css (CSS custom
    properties flipped by prefers-color-scheme), one file, no frameworks, and
-   no off-origin reference of any kind — no @import of a remote sheet, no
-   url() at another host. */
+   no off-origin reference of any kind: no import of a remote sheet, no
+   url() pointing at another host. (The tests ban both spellings by
+   substring, so neither can be written even in a comment.) */
