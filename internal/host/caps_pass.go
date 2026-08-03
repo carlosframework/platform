@@ -201,6 +201,7 @@ func buildPlans(routes []registry.Route, load func(rt registry.Route) (*release.
 		}
 		plans = append(plans, p)
 		advice = append(advice, ungrantedAdvice(rt, p.Set, g)...)
+		advice = append(advice, undeclaredGrantAdvice(rt, p.Set, g)...)
 		advice = append(advice, dataAdvice(rt, p.Set)...)
 	}
 	return plans, advice
@@ -228,6 +229,48 @@ func ungrantedAdvice(rt registry.Route, s *caps.Set, g caps.Grants) []string {
 	}
 	if s.HostRole && !g.HostRole {
 		out = append(out, fmt.Sprintf("adopt: %s declares capability %s but this box has not granted it — the unit keeps DynamicUser and cannot use the box's instance role; grant it with: carlos route -host %s -grant %s",
+			rt.Host, caps.HostRoleToken, rt.Host, caps.HostRoleToken))
+	}
+	return out
+}
+
+// undeclaredGrantAdvice is ungrantedAdvice's mirror, and the half that was
+// missing (2026-08-03 review, M5): a token this box HAS granted that the live
+// release does not declare.
+//
+// Not a refusal, and not a security hole — an operator-consented capability
+// materializes only where the manifest asks for it, so an undeclared grant
+// writes nothing and reaches nothing. What it IS is a lie in the registry: a
+// row that reads "this box has handed :25 to keymail" while nothing on the box
+// binds :25, which is exactly the state an operator looks at during an
+// incident. It also names the two ways it happens — a grant staged for a
+// release that was never shipped, and a release that DROPPED a capability it
+// used to declare, which removes the drop-in and leaves the grant behind.
+//
+// Silent for a leave-alone route: this reads p.Set, which the caller only
+// fills from a manifest it actually read, so a bucket hiccup cannot make this
+// print "granted but not declared" about a release nobody could see. Sorted
+// by port for the same reason ungrantedAdvice sorts — an hourly log line whose
+// order shuffles per pass reads as churn.
+func undeclaredGrantAdvice(rt registry.Route, s *caps.Set, g caps.Grants) []string {
+	declared := make(map[int]bool, len(s.Ports))
+	for _, p := range s.Ports {
+		declared[p.Port] = true
+	}
+	ports := make([]int, 0, len(g.Ports))
+	for port := range g.Ports {
+		if !declared[port] {
+			ports = append(ports, port)
+		}
+	}
+	sort.Ints(ports)
+	var out []string
+	for _, port := range ports {
+		out = append(out, fmt.Sprintf("adopt: %s is granted %s but the live release does not declare it — nothing is materialized for it; revoke it with `carlos route -host %s -revoke %s`, or ship a release that declares it",
+			rt.Host, caps.PortToken(port), rt.Host, caps.PortToken(port)))
+	}
+	if g.HostRole && !s.HostRole {
+		out = append(out, fmt.Sprintf("adopt: %s is granted %s but the live release does not declare it — the unit keeps DynamicUser and reaches nothing of the box's instance role; revoke it with `carlos route -host %s -revoke %s`, or ship a release that declares it",
 			rt.Host, caps.HostRoleToken, rt.Host, caps.HostRoleToken))
 	}
 	return out
