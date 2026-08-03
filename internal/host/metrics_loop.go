@@ -543,15 +543,17 @@ func realSampleProbes() sampleProbes {
 
 // realUnitReadings lists the box's currently active CARLOS units and reads
 // each one's cgroup usage — the production units func sampleProbes.units
-// wraps.
+// wraps. Keyed by UNIT NAME (what the console matches against), read from the
+// unit's own cgroup DIRECTORY (which for a tenant instance is a level down;
+// see listCarlosUnits).
 func realUnitReadings() map[string]unitRaw {
-	names := listCarlosUnits()
-	if names == nil {
+	units := listCarlosUnits(cgroupSliceDir)
+	if units == nil {
 		return nil
 	}
-	out := make(map[string]unitRaw, len(names))
-	for _, name := range names {
-		out[name] = readUnitRaw(name)
+	out := make(map[string]unitRaw, len(units))
+	for _, u := range units {
+		out[u.name] = readUnitRaw(u.dir)
 	}
 	return out
 }

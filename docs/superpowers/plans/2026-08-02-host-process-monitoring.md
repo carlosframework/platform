@@ -366,6 +366,18 @@ type unitRaw struct {
 func readUnitRaw(unit string) unitRaw         // reads cpu.stat, memory.current, memory.peak, io.stat under cgroupSliceDir/<unit>/
 ```
 
+**Implementation note (post-review, 2026-08-03):** the flat-layout assumption
+above is wrong for tenant units and the shipped code differs. systemd places an
+instantiated unit that sets no `Slice=` (i.e. `carlos-app@.service`) in the
+implicit per-template slice
+`system.slice/system-carlos\x2dapp.slice/carlos-app@<host>.service`, so a
+top-level-only `ReadDir` sees every fixed platform unit and no tenant. Shipped:
+`listCarlosUnits(root string) []unitCgroup` (`{name, dir}` pairs) scans the top
+level **and** one level down inside each `system-*.slice` child, and
+`readUnitRaw(unitPath string)` reads from the discovered directory rather than
+rebuilding `<root>/<unit>`. The walk takes its root as an argument and is
+pinned by `internal/host/metrics_probes_test.go` against a temp-dir fixture.
+
 - [ ] **Step 1: Implement** (no TDD cycle — parsers are tested; this is `os.ReadFile` + `filepath.Join` glue; each file read failure yields nil for that field only).
 - [ ] **Step 2: `go build ./... && go vet ./...`** — clean.
 - [ ] **Step 3: Commit** `host: cgroup and /proc readers for the metrics sampler`

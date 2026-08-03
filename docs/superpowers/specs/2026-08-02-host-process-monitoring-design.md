@@ -38,6 +38,14 @@ cgroup v2 files, never `ps` scraping:
   keymail are themselves `carlos-app@` instances) plus the platform's
   fixed units: `carlos-edge.service` (the agent), `carlos-litestream`,
   `carlos-adopt`, `carlos-restore-verify`.
+  **Implementation note:** those two kinds do not sit at the same depth.
+  The fixed units are directly under `system.slice`, but an instantiated
+  unit that declares no `Slice=` (which `carlos-app@.service` does not)
+  is placed by systemd in the implicit per-template slice —
+  `system.slice/system-carlos\x2dapp.slice/carlos-app@<host>.service`.
+  Discovery therefore scans the top level of `system.slice` **and** one
+  level down inside each `system-*.slice` child; a top-level-only scan
+  finds every platform unit and no tenant at all.
 - Per unit: CPU fraction (`cpu.stat` usage_usec delta over wall clock),
   `memory.current`, `memory.peak`, and cumulative read/write bytes from
   `io.stat`.
