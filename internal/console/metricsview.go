@@ -63,6 +63,18 @@ const metricsCacheTTL = 60 * time.Second
 // 48 UTC hours, days/ rollups untouched (a later task's job).
 const metricsSweepHours = 48
 
+// metricsFreshWindow is how old a box's newest sample may be before its
+// readings stop being anyone's CURRENT figure. The agent samples once a
+// minute, so five minutes is five consecutively missed samples — past any
+// normal hiccup, and the point at which a box has plainly stopped
+// publishing. It matters because the 48h sweep keeps serving a dead box's
+// final sample for two days: without this bound an instance that vanished
+// on Monday still reads "11% / 1.0 KB, current" on Wednesday. Owners get the
+// no-recent-readings state instead (they have no timestamp on the page to
+// judge staleness for themselves; the operator dashboard prints "Latest
+// <time>" and so is deliberately left unbounded).
+const metricsFreshWindow = 5 * time.Minute
+
 // metricsBoxesPrefix is where a box publishes its raw chunks and day
 // rollups (internal/metrics.RawKey / DayKey); box discovery lists this
 // prefix and reads the path segment right after "boxes/".
@@ -340,7 +352,15 @@ func (s *Server) OwnerAppMetrics(ctx context.Context, hosts []string) ([]Instanc
 
 	found := make(map[string]InstanceMetrics, len(want))
 	at := make(map[string]time.Time, len(want))
+	now := time.Now()
 	for _, box := range boxes {
+		// A box that stopped publishing keeps its final sample inside the
+		// 48h sweep for two days; those numbers are history, not this
+		// instance's current figure, so the whole box drops out of the
+		// owner view and its instances read as no-recent-readings.
+		if box.At.IsZero() || now.Sub(box.At) > metricsFreshWindow {
+			continue
+		}
 		for _, u := range box.Units {
 			host, ok := want[u.Unit]
 			if !ok {
@@ -425,15 +445,21 @@ func (s *Server) sweepAlerts(ctx context.Context) ([]AlertRow, error) {
 // index) onto an SVG polyline "points" string on a w x h viewBox. Values are
 // fractions and clamp into [0,1] if out of range; y is inverted (SVG's y
 // axis points down, so a higher fraction plots at a SMALLER y — visually
-// "up"); x is spread evenly across the width by the sample's index in vals,
-// not by elapsed time. A nil sample contributes no pair at all — its x slot
-// is simply skipped, so the polyline draws a straight line across the gap;
+// "up"); x is spread evenly across the width by the sample's index, not by
+// elapsed time. A nil sample contributes no pair at all — its x slot is
+// simply skipped, so the polyline draws a straight line across the gap;
 // breaking the line at gaps is not attempted in v1 (documented here per the
 // brief). Empty input or input that is nil throughout returns "".
+//
+// Input longer than w is bucketed down to w points first (see downsample):
+// 48h of minute samples is ~2880 readings into a 240px box — twelve points
+// per pixel of detail nobody can see, paid for in a coordinate string held
+// in the shared cache for every metric of every unit on every box.
 func sparkPoints(vals []*float64, w, h int) string {
 	if len(vals) == 0 {
 		return ""
 	}
+	vals = downsample(vals, w)
 	var b strings.Builder
 	n := len(vals)
 	for i, v := range vals {
@@ -459,4 +485,40 @@ func sparkPoints(vals []*float64, w, h int) string {
 		b.WriteString(strconv.FormatFloat(y, 'f', 2, 64))
 	}
 	return b.String()
+}
+
+// downsample buckets vals into at most max evenly-sized buckets, each
+// bucket's value being the MEAN of its non-nil readings — a spike lifts its
+// bucket rather than disappearing, and a bucket with nothing readable in it
+// stays nil, so "unknown" survives bucketing as a gap and never becomes a
+// zero. Input at or under max is returned untouched (the common case: a box
+// that has been up for minutes, and every unit test's handful of samples).
+func downsample(vals []*float64, max int) []*float64 {
+	if max <= 0 || len(vals) <= max {
+		return vals
+	}
+	n := len(vals)
+	out := make([]*float64, max)
+	for b := 0; b < max; b++ {
+		lo := b * n / max
+		hi := (b + 1) * n / max
+		if hi > n {
+			hi = n
+		}
+		var sum float64
+		var cnt int
+		for _, v := range vals[lo:hi] {
+			if v == nil {
+				continue
+			}
+			sum += *v
+			cnt++
+		}
+		if cnt == 0 {
+			continue // nothing readable in this bucket: a gap, not a zero
+		}
+		mean := sum / float64(cnt)
+		out[b] = &mean
+	}
+	return out
 }

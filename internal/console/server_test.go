@@ -1215,7 +1215,7 @@ func TestAppPageOwnerMetricsBoundary(t *testing.T) {
 		Status: "ready", App: "kass", Backing: registry.BackingUnit, Hibernate: true})
 
 	ctx := context.Background()
-	at := time.Now().UTC().Add(-5 * time.Minute)
+	at := time.Now().UTC().Add(-time.Minute) // inside metricsFreshWindow
 	if err := metrics.WriteRaw(ctx, fx.rel, metrics.RawChunk{
 		V: 1, Box: "box-secret-a", Hour: metrics.HourOf(at),
 		Samples: []metrics.Sample{{
@@ -1286,4 +1286,118 @@ func (s failingListStore) List(ctx context.Context, prefix string) ([]string, er
 		return nil, errors.New("boom")
 	}
 	return s.Store.List(ctx, prefix)
+}
+
+// TestAppPageOwnerMetricsCrossAccountAppName is the app-NAME collision: app
+// names are unique per account, not globally (store.AppAccounts), so two
+// accounts can each own an app called "kass". Assemble groups routes by app
+// name alone, so account B's routes arrive in account A's AppView — and the
+// metrics allowlist must not follow them. A's page must carry none of B's
+// instance readings.
+func TestAppPageOwnerMetricsCrossAccountAppName(t *testing.T) {
+	fx := newConsoleFixture(t)
+	if err := fx.st.CreateAccount(42, "cdef", "Rival", "rival@keymail.dev", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fx.st.CreateAppIn(42, "kass", "rival@keymail.dev", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	fx.addRoute(t, registry.Route{Host: "owned.example.com", Kind: "instance",
+		Status: "ready", App: "kass", Backing: registry.BackingUnit})
+	// Same app name, different account — paul is not a member of cdef.
+	fx.addRoute(t, registry.Route{Host: "rival.example.com", Kind: "instance",
+		Status: "ready", App: "kass", Account: "cdef", Backing: registry.BackingUnit})
+
+	at := time.Now().UTC().Add(-time.Minute)
+	if err := metrics.WriteRaw(context.Background(), fx.rel, metrics.RawChunk{
+		V: 1, Box: "box-shared", Hour: metrics.HourOf(at),
+		Samples: []metrics.Sample{{
+			At: at,
+			Units: map[string]metrics.UnitSample{
+				"carlos-app@owned.example.com.service": {CPUFrac: p(0.11), MemBytes: pi64(1024)},
+				"carlos-app@rival.example.com.service": {CPUFrac: p(0.33), MemBytes: pi64(8192)},
+			},
+		}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	c := signInPaul(t, fx)
+	status, _, body := get(t, c, fx.u("/apps/kass"))
+	if status != http.StatusOK {
+		t.Fatalf("/apps/kass = %d, want 200", status)
+	}
+	if !strings.Contains(body, "11%") {
+		t.Fatalf("own instance's metrics missing in:\n%s", body)
+	}
+	// The other account's readings, by any spelling.
+	for _, forbidden := range []string{"33%", "8.0 KB"} {
+		if strings.Contains(body, forbidden) {
+			t.Fatalf("app page leaked another account's reading %q in:\n%s", forbidden, body)
+		}
+	}
+	// And the other account's host is not in the Resources section at all.
+	//
+	// NOTE: the assertion is scoped to Resources on purpose. Assemble groups
+	// routes by app NAME with no account filter (view.go), so rival's host
+	// already renders in this page's Domains/ladder tables — a PRE-EXISTING
+	// cross-account leak this task neither introduces nor fixes (fixing it
+	// there would also decide what the half-migrated AccountMismatch banner
+	// shows, which is a separate call). See the task report.
+	if res := resourcesSection(t, body); strings.Contains(res, "rival.example.com") {
+		t.Fatalf("Resources section leaked another account's host:\n%s", res)
+	}
+}
+
+// resourcesSection returns just the app page's Resources block.
+func resourcesSection(t *testing.T, body string) string {
+	t.Helper()
+	i := strings.Index(body, "<h2>Resources</h2>")
+	if i < 0 {
+		t.Fatalf("no Resources section in:\n%s", body)
+	}
+	j := strings.Index(body[i:], "<h2>Channels</h2>")
+	if j < 0 {
+		t.Fatalf("Resources section never ended:\n%s", body[i:])
+	}
+	return body[i : i+j]
+}
+
+// TestAppPageOwnerMetricsStaleBoxIsNotCurrent: a box that stopped publishing
+// keeps its last sample inside the 48h sweep window forever. Rendering that
+// as the instance's CURRENT figure would be a lie with no expiry, so a box
+// whose newest sample is older than the freshness window reads as no recent
+// readings — the same state a hibernating instance gets.
+func TestAppPageOwnerMetricsStaleBoxIsNotCurrent(t *testing.T) {
+	fx := newConsoleFixture(t)
+	fx.addRoute(t, registry.Route{Host: "owned.example.com", Kind: "instance",
+		Status: "ready", App: "kass", Backing: registry.BackingUnit})
+
+	at := time.Now().UTC().Add(-3 * time.Hour) // inside the sweep, far outside fresh
+	if err := metrics.WriteRaw(context.Background(), fx.rel, metrics.RawChunk{
+		V: 1, Box: "box-dead", Hour: metrics.HourOf(at),
+		Samples: []metrics.Sample{{
+			At: at,
+			Units: map[string]metrics.UnitSample{
+				"carlos-app@owned.example.com.service": {CPUFrac: p(0.23), MemBytes: pi64(2048)},
+			},
+		}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	c := signInPaul(t, fx)
+	status, _, body := get(t, c, fx.u("/apps/kass"))
+	if status != http.StatusOK {
+		t.Fatalf("/apps/kass = %d, want 200", status)
+	}
+	if !strings.Contains(body, "asleep — no recent readings") {
+		t.Fatalf("stale box did not render as no-recent-readings:\n%s", resourcesSection(t, body))
+	}
+	for _, forbidden := range []string{"23%", "2.0 KB"} {
+		if strings.Contains(body, forbidden) {
+			t.Fatalf("app page rendered a %v-old reading as current (%q):\n%s",
+				time.Since(at).Truncate(time.Hour), forbidden, resourcesSection(t, body))
+		}
+	}
 }

@@ -1124,8 +1124,21 @@ func (s *Server) handleApp(w http.ResponseWriter, r *http.Request) {
 	// is the entire tenant boundary on the metrics read, so it must never be
 	// widened to "all routes" or taken from the request. A failed sweep
 	// costs the section, never the page.
+	//
+	// The account comparison is load-bearing and not redundant with the
+	// accountApp gate above: Assemble groups routes by app NAME, and app
+	// names are unique per ACCOUNT, not globally (Store.AppAccounts) — two
+	// accounts may each own an app called "api", and both accounts' routes
+	// arrive in this one AppView. Comparing each route's own account is what
+	// keeps one tenant's cgroup readings off the other's page. It fails
+	// closed: a route stamped with an account the console record disagrees
+	// with (the half-migrated state AccountMismatch describes) yields no
+	// metrics rather than someone else's.
 	hosts := make([]string, 0, len(views[0].Routes))
 	for _, rt := range views[0].Routes {
+		if rt.Account != acct.Sqid {
+			continue
+		}
 		hosts = append(hosts, rt.Host)
 	}
 	if am, err := s.OwnerAppMetrics(r.Context(), hosts); err != nil {

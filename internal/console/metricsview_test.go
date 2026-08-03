@@ -212,7 +212,8 @@ func TestOwnerAppMetricsEmptyHosts(t *testing.T) {
 func TestOwnerAppMetricsFiltersToOwnUnits(t *testing.T) {
 	srv, rel := newMetricsFixture(t)
 	ctx := context.Background()
-	at := time.Now().UTC().Add(-5 * time.Minute)
+	// Inside metricsFreshWindow: these are the box's CURRENT readings.
+	at := time.Now().UTC().Add(-time.Minute)
 	if err := metrics.WriteRaw(ctx, rel, metrics.RawChunk{
 		V: 1, Box: "box-secret-a", Hour: metrics.HourOf(at),
 		Samples: []metrics.Sample{{
@@ -323,5 +324,67 @@ func TestSparkPointsEmptyOrAllNil(t *testing.T) {
 	}
 	if got := sparkPoints([]*float64{nil, nil, nil}, 240, 40); got != "" {
 		t.Fatalf("all-nil input = %q, want empty", got)
+	}
+}
+
+// TestSparkPointsDownsamples: 48h of minute samples is ~2880 readings into a
+// 240px-wide viewBox — 12 points per pixel of invisible detail, held in the
+// shared cache for every unit on every box. sparkPoints buckets down to at
+// most the viewBox width, and a bucket's value is the MEAN of its non-nil
+// readings, so a spike still lifts its bucket rather than vanishing.
+func TestSparkPointsDownsamples(t *testing.T) {
+	vals := make([]*float64, 2880)
+	for i := range vals {
+		vals[i] = p(0.1)
+	}
+	vals[1000] = p(1.0) // the spike
+	pts := strings.Fields(sparkPoints(vals, 240, 40))
+	if len(pts) == 0 || len(pts) > 240 {
+		t.Fatalf("got %d coordinate pairs, want 1..240", len(pts))
+	}
+	ys := make([]float64, len(pts))
+	for i, pair := range pts {
+		parts := strings.SplitN(pair, ",", 2)
+		if len(parts) != 2 {
+			t.Fatalf("malformed pair %q", pair)
+		}
+		y, err := strconv.ParseFloat(parts[1], 64)
+		if err != nil {
+			t.Fatalf("bad y in %q: %v", pair, err)
+		}
+		ys[i] = y
+	}
+	// Exactly one bucket contains the spike, and it plots higher (smaller y)
+	// than the flat 0.1 baseline every other bucket sits at.
+	baseline := ys[0]
+	raised := 0
+	for _, y := range ys {
+		if y < baseline-0.001 {
+			raised++
+		}
+	}
+	if raised != 1 {
+		t.Fatalf("%d buckets rose above the baseline, want exactly 1 (the spike's): %v", raised, ys)
+	}
+}
+
+// TestSparkPointsDownsampleKeepsNilUnknown: a bucket with no readable value
+// at all contributes NO point — the gap stays a gap, never a zero, even
+// after bucketing.
+func TestSparkPointsDownsampleKeepsNilUnknown(t *testing.T) {
+	vals := make([]*float64, 1000)
+	for i := range vals {
+		if i < 500 {
+			vals[i] = p(0.5)
+		}
+	}
+	pts := strings.Fields(sparkPoints(vals, 240, 40))
+	if len(pts) == 0 || len(pts) > 120 {
+		t.Fatalf("got %d pairs, want at most the ~120 buckets covering the readable half: %v", len(pts), pts)
+	}
+	for _, pair := range pts {
+		if strings.HasSuffix(pair, ",40.00") {
+			t.Fatalf("an all-nil bucket was plotted as zero: %q", pair)
+		}
 	}
 }
