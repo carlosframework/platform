@@ -393,6 +393,18 @@ queues in the backlog) — strictly better than today, where a relay restart
 drops `:25` entirely; and a connection to `:25` can start a stopped unit,
 though `daemon` means it should never be stopped.
 
+**Implementation note (2026-08-03):** that second consequence is not confined
+to daemons. The converge pass enables and starts the socket unit whenever a
+port materializes, including on a **hibernating** route — without it the
+`ListenStream` binds nothing — so on such a route a connection to the granted
+port starts the unit *directly*, bypassing the activator's health-gated wake.
+The edge's clean 503 on a broken boot does not cover that path; the connection
+parks in the backlog instead. The combination is legitimate (socket activation
+is the wake-on-connect half of hibernation) and is therefore advised, not
+refused: the converge pass logs one line per pass naming the port for as long
+as a granted port and `hibernate` coexist. `daemon` + `hibernate` remains
+refused outright (§4e).
+
 **App-side contract**: the app enumerates `LISTEN_FDS` (from fd 3) and
 identifies each listener by its own local address — a `*net.TCPAddr` on port
 25 is the MX, a `*net.UnixAddr` is the HTTP upstream. Deliberately **not**

@@ -175,6 +175,180 @@ func TestGrantAddedWritesTheDropInAndRestarts(t *testing.T) {
 	if indexOf(f.calls, "enable carlos-app@keymail.dev.socket") < 0 {
 		t.Fatalf("no enable for the socket unit — the ListenStream would bind nothing after a reboot (calls: %v)", f.calls)
 	}
+	// The reload precedes EVERY unit verb: a restart against configuration
+	// systemd has not re-read is a pass that looks like it worked and changed
+	// nothing.
+	reload := indexOf(f.calls, "daemon-reload")
+	for i, c := range f.calls {
+		verb, _, _ := strings.Cut(c, " ")
+		switch verb {
+		case "restart", "start", "stop", "enable":
+			if i < reload {
+				t.Fatalf("%q ran before the daemon-reload: %v", c, f.calls)
+			}
+		}
+	}
+}
+
+// A failed daemon-reload must not leave the new bytes on disk: the next pass
+// would see no diff, conclude there is nothing to do, and the box would run
+// the old configuration behind a drop-in that reads "converged" forever.
+func TestAFailedReloadRollsTheBytesBackSoTheNextPassRetries(t *testing.T) {
+	o, f, _, _ := testOps(t)
+	p := keymailPlan(t, keymailGrants())
+	f.fail["daemon-reload"] = errors.New("systemd is not running")
+
+	res, err := Converge(o, p)
+	if err == nil {
+		t.Fatal("Converge swallowed a failed daemon-reload")
+	}
+	if res.Changed {
+		t.Fatal("Changed = true after the pass was rolled back")
+	}
+	svcPath, sockPath := DropInPaths(o.EtcDir, p.Host)
+	mustNotExist(t, svcPath)
+	mustNotExist(t, sockPath)
+	for _, c := range f.calls {
+		verb, _, _ := strings.Cut(c, " ")
+		if verb == "restart" || verb == "start" || verb == "stop" {
+			t.Fatalf("unit state changed after a failed reload: %v", f.calls)
+		}
+	}
+
+	// Pass N+1, with a working systemd: the whole change is retried.
+	delete(f.fail, "daemon-reload")
+	f.reset()
+	res, err = Converge(o, p)
+	if err != nil {
+		t.Fatalf("Converge (retry): %v", err)
+	}
+	if !res.Changed {
+		t.Fatal("the retry pass found nothing to do — the rollback did not restore the diff")
+	}
+	if got, want := readFile(t, svcPath), readGolden(t, "keymail.service.conf"); !bytes.Equal(got, want) {
+		t.Fatalf("retry did not converge:\n got:  %q\n want: %q", got, want)
+	}
+	if got, want := readFile(t, sockPath), readGolden(t, "keymail.socket.conf"); !bytes.Equal(got, want) {
+		t.Fatalf("retry did not converge the socket half:\n got:  %q\n want: %q", got, want)
+	}
+}
+
+// A half-written pass is the same divergence in miniature: one unit
+// converged, the other not, and the disk claiming both are done.
+func TestAPartialWriteRollsBothHalvesBackToPrev(t *testing.T) {
+	o, f, _, _ := testOps(t)
+	p := keymailPlan(t, keymailGrants())
+	if _, err := Converge(o, p); err != nil {
+		t.Fatalf("Converge (first): %v", err)
+	}
+	svcPath, sockPath := DropInPaths(o.EtcDir, p.Host)
+	svcA, sockA := readFile(t, svcPath), readFile(t, sockPath)
+	f.reset()
+
+	// Version B changes both halves, but the socket half cannot be written:
+	// its temp file lands in a directory that has been replaced by... itself,
+	// made unwritable.
+	if err := os.Chmod(filepath.Dir(sockPath), 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(filepath.Dir(sockPath), 0o755) })
+	var b Set
+	if err := b.UnmarshalJSON([]byte(`{"v":1,"command":"forward","daemon":true,"runtime_dir":"keymail","host_role":true,"ports":[{"port":587,"name":"submission"}]}`)); err != nil {
+		t.Fatal(err)
+	}
+	p.Set = &b
+	p.Grants = Grants{Ports: map[int]bool{587: true}, HostRole: true}
+
+	res, err := Converge(o, p)
+	if err == nil {
+		t.Skip("this environment allows writing into a 0500 directory (running as root?)")
+	}
+	if res.Changed {
+		t.Fatal("Changed = true after both halves were rolled back")
+	}
+	if got := readFile(t, svcPath); !bytes.Equal(got, svcA) {
+		t.Fatalf("the service half was left mid-change:\n got:  %q\n want: %q", got, svcA)
+	}
+	if got := readFile(t, sockPath); !bytes.Equal(got, sockA) {
+		t.Fatalf("the socket half moved:\n got:  %q\n want: %q", got, sockA)
+	}
+	for _, c := range f.calls {
+		verb, _, _ := strings.Cut(c, " ")
+		if verb == "restart" || verb == "start" || verb == "stop" {
+			t.Fatalf("unit state changed on a half-written pass: %v", f.calls)
+		}
+	}
+}
+
+// Deviation #4's consequence, made visible: the socket unit is enabled for
+// hibernating routes too (or the ListenStream binds nothing), and a granted
+// public port is then a wake path that does not go through the activator's
+// health gate.
+func TestAGrantedPortOnAHibernatingRouteIsAdvised(t *testing.T) {
+	o, _, logs, _ := testOps(t)
+	var s Set
+	if err := s.UnmarshalJSON([]byte(`{"v":1,"command":"relay","ports":[{"port":25,"name":"mx"}]}`)); err != nil {
+		t.Fatal(err)
+	}
+	p := Plan{Host: "mx.example.com", App: "keymail", Set: &s,
+		Grants: Grants{Ports: map[int]bool{25: true}}, Hibernate: true}
+
+	if _, err := Converge(o, p); err != nil {
+		t.Fatalf("Converge: %v", err)
+	}
+	if !hasLog(*logs, "port:25 is granted on a hibernating route") {
+		t.Fatalf("logs = %v, want the hibernating-port advisory", *logs)
+	}
+	if !hasLog(*logs, "bypassing the activator's health-gated wake") {
+		t.Fatalf("logs = %v, want the advisory to say what the risk is", *logs)
+	}
+
+	// Not advised when the port is merely declared: nothing binds, so there is
+	// no wake path to warn about. Advice that fires on a healthy fleet is
+	// advice nobody reads.
+	o2, _, logs2, _ := testOps(t)
+	q := p
+	q.Host = "mx2.example.com"
+	q.Grants = Grants{}
+	if _, err := Converge(o2, q); err != nil {
+		t.Fatalf("Converge (ungranted): %v", err)
+	}
+	if hasLog(*logs2, "hibernating route") {
+		t.Fatalf("logs = %v, want no advisory for an ungranted port", *logs2)
+	}
+}
+
+// An address-form ListenStream is the same claim: a hand-written drop-in
+// cannot dodge the box-wide port check by spelling :25 differently.
+func TestPortClaimsSeeAddressFormListenStreams(t *testing.T) {
+	for _, form := range []string{"25", "0.0.0.0:25", "[::]:25", "10.0.0.4:25"} {
+		o, _, logs, _ := testOps(t)
+		sockPath := filepath.Join(o.EtcDir, SocketUnit("hand.example.com")+".d", DropInName)
+		if err := os.MkdirAll(filepath.Dir(sockPath), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(sockPath, []byte("[Socket]\nListenStream="+form+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Converge(o, keymailPlan(t, keymailGrants())); err == nil {
+			t.Fatalf("ListenStream=%s did not count as a claim on :25", form)
+		}
+		if !hasLog(*logs, "port 25 is already claimed by hand.example.com") {
+			t.Fatalf("ListenStream=%s: logs = %v", form, *logs)
+		}
+	}
+	// The template's own unix listener claims no TCP port at all.
+	o, _, _, _ := testOps(t)
+	sockPath := filepath.Join(o.EtcDir, SocketUnit("hand.example.com")+".d", DropInName)
+	if err := os.MkdirAll(filepath.Dir(sockPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(sockPath, []byte("[Socket]\nListenStream=/run/carlos/apps/hand.example.com.sock\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Converge(o, keymailPlan(t, keymailGrants())); err != nil {
+		t.Fatalf("a unix ListenStream was read as a TCP claim: %v", err)
+	}
 }
 
 // TestGrantRevokedRewritesTheDropIn: a grant is not a promise. Revoking
@@ -547,15 +721,72 @@ func TestRestorePutsThePreviousDropInsBack(t *testing.T) {
 	if got := readFile(t, sockPath); !bytes.Equal(got, sockA) {
 		t.Fatalf("socket drop-in after Restore:\n got:  %q\n want: %q", got, sockA)
 	}
-	if indexOf(f.calls, "daemon-reload") < 0 {
+	reload := indexOf(f.calls, "daemon-reload")
+	if reload < 0 {
 		t.Fatalf("Restore did not daemon-reload (calls: %v)", f.calls)
 	}
-	// Restore restarts nothing: the caller that rolled the symlink back owns
-	// the restart.
-	for _, c := range f.calls {
-		if strings.HasPrefix(c, "restart ") || strings.HasPrefix(c, "start ") {
-			t.Fatalf("Restore changed unit state: %v", f.calls)
-		}
+	// Bytes are not a binding. A restored ListenStream systemd never re-binds
+	// restores nothing — the production MX would stay off :25 after a rollback
+	// — so the socket half goes back through the pinned sequence, after the
+	// reload.
+	stop := indexOf(f.calls, "stop carlos-app@keymail.dev.service")
+	sock := indexOf(f.calls, "restart carlos-app@keymail.dev.socket")
+	start := indexOf(f.calls, "start carlos-app@keymail.dev.service")
+	if stop < 0 || sock < 0 || start < 0 || !(reload < stop && stop < sock && sock < start) {
+		t.Fatalf("Restore did not re-bind the restored listener in order: %v", f.calls)
+	}
+}
+
+// The mirror case, and the one a bytes-only Restore gets exactly as wrong:
+// version A had NO socket drop-in, B added one and bound :25, the restart
+// failed, and the rollback must both delete the file and give the port back.
+// Left bound, it is a public listener held by a binary that never asked for
+// it and a claim that blocks the next route.
+func TestRestoreReleasesAPortThatTheRolledBackVersionAdded(t *testing.T) {
+	o, f, _, _ := testOps(t)
+	var a Set
+	if err := a.UnmarshalJSON([]byte(`{"v":1,"command":"relay","daemon":true}`)); err != nil {
+		t.Fatal(err)
+	}
+	p := Plan{Host: "keymail.dev", App: "keymail", Set: &a, Grants: keymailGrants()}
+	if _, err := Converge(o, p); err != nil {
+		t.Fatalf("Converge A: %v", err)
+	}
+	_, sockPath := DropInPaths(o.EtcDir, p.Host)
+	mustNotExist(t, sockPath)
+
+	p.Set = keymailSet(t) // B declares ports, and :25 is granted
+	resB, err := Converge(o, p)
+	if err != nil {
+		t.Fatalf("Converge B: %v", err)
+	}
+	if resB.Prev.SocketHad {
+		t.Fatal("the snapshot claims a socket drop-in that never existed")
+	}
+	readFile(t, sockPath) // B really did bind it
+	f.reset()
+	// The state a rollback actually happens in: the restart that triggered it
+	// failed, so the service is DOWN. Whether it is supposed to be running is
+	// not something the disk can answer, which is why the snapshot carries it
+	// — without that, the sequence would skip the stop/start pair and leave a
+	// daemon stopped on the version it was just rolled back to.
+	f.active[ServiceUnit(p.Host)] = false
+
+	if err := Restore(o, resB.Prev); err != nil {
+		t.Fatalf("Restore: %v", err)
+	}
+	mustNotExist(t, sockPath)
+	reload := indexOf(f.calls, "daemon-reload")
+	sock := indexOf(f.calls, "restart carlos-app@keymail.dev.socket")
+	if reload < 0 || sock < 0 || reload > sock {
+		t.Fatalf("Restore removed the drop-in but never released the port: %v", f.calls)
+	}
+	if indexOf(f.calls, "start carlos-app@keymail.dev.service") < 0 || !f.active[ServiceUnit(p.Host)] {
+		t.Fatalf("Restore left the daemon stopped: %v", f.calls)
+	}
+	// And the box no longer counts it as a claim, so the next route can have it.
+	if ports, _ := scanClaims(o.EtcDir, "other.example.com"); ports[25] != "" {
+		t.Fatalf("port 25 is still claimed by %q after the rollback", ports[25])
 	}
 }
 
@@ -833,9 +1064,15 @@ func TestSocketRestartFailureStillStartsTheService(t *testing.T) {
 	if !strings.Contains(err.Error(), "Address already in use") {
 		t.Fatalf("error = %v, want the socket failure", err)
 	}
-	if !res.Changed {
-		t.Fatal("Changed = false, but the drop-ins were written before the restart failed")
+	// systemd's listener no longer matches the bytes, so the bytes go back:
+	// otherwise the next pass finds no diff and never retries, and the box
+	// sits on a drop-in that reads "converged" forever.
+	if res.Changed {
+		t.Fatal("Changed = true, but the failed pass was rolled back")
 	}
+	svcPath, sockPath := DropInPaths(o.EtcDir, p.Host)
+	mustNotExist(t, svcPath)
+	mustNotExist(t, sockPath)
 	stop := indexOf(f.calls, "stop carlos-app@keymail.dev.service")
 	start := indexOf(f.calls, "start carlos-app@keymail.dev.service")
 	if stop < 0 || start < 0 || start < stop {
