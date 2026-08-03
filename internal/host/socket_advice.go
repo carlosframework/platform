@@ -1,0 +1,83 @@
+// External-socket advisory (issue #17): an exec-shaped route whose socket
+// is served by a process the activator does not manage. Advisory only,
+// like adopt_advice.go — log lines for the operator, never a mutation.
+// Lives in the AGENT, not the root adopt pass, because the only honest
+// answer to "did the activator spawn the thing serving this socket" is
+// the activator's in-memory entry table, which RunAdopt cannot see.
+package host
+
+import (
+	"log"
+	"math/rand/v2"
+	"net"
+	"time"
+
+	"github.com/carlosframework/platform/internal/activator"
+	"github.com/carlosframework/platform/internal/registry"
+)
+
+// warnExternalSockets returns the in-scope routes whose socket is being
+// SERVED by something the activator does not manage. In scope is the
+// spawnable-exec shape, mirroring appconfig's execSyncable: instance,
+// has an app, non-platform, ready, non-unit backing, socket upstream.
+// Addr-upstream routes (issue #18) are externally managed BY DESIGN and
+// never warn; unit-backed routes belong to the #14 advisory. The dial
+// runs before the owns check so a spawn racing the sweep reads as owned,
+// not stray.
+func warnExternalSockets(routes []registry.Route, serving func(socket string) bool, owns func(host string) bool) []registry.Route {
+	var warned []registry.Route
+	for _, rt := range routes {
+		if rt.Kind != "instance" || rt.App == "" || rt.Platform ||
+			(rt.Status != "" && rt.Status != "ready") ||
+			rt.Backing == registry.BackingUnit || rt.Socket == "" {
+			continue
+		}
+		if !serving(rt.Socket) {
+			continue
+		}
+		if rt.Hibernate && owns(rt.Host) {
+			continue // the activator's own child, in whatever state
+		}
+		warned = append(warned, rt)
+	}
+	return warned
+}
+
+// socketServing: the real probe. A live listener answers the dial; a
+// stale socket file nobody listens on refuses it — only the former is
+// "served". Same-box unix accept, so the timeout is generous.
+func socketServing(socket string) bool {
+	c, err := net.DialTimeout("unix", socket, 500*time.Millisecond)
+	if err != nil {
+		return false
+	}
+	c.Close()
+	return true
+}
+
+// socketAdvisoryLoop runs the advisory hourly, first pass ~1min after
+// boot, like its sibling loops. svc may be nil (activator unarmed):
+// owns is then constantly false and every live socket on an exec route
+// warns — correctly, nothing on this box manages them. Needs no env
+// arming: it only reads the registry and dials sockets.
+func socketAdvisoryLoop(reg *registry.Registry, svc *activator.Service) {
+	owns := func(host string) bool { return svc != nil && svc.Owns(host) }
+	log.Printf("agent: socket advisory armed (hourly + jitter)")
+	delay := time.Minute
+	for {
+		time.Sleep(delay)
+		delay = time.Hour + rand.N(10*time.Minute)
+		routes, err := reg.List()
+		if err != nil {
+			log.Printf("agent: socket advisory: list routes: %v", err)
+			continue
+		}
+		for _, rt := range warnExternalSockets(routes, socketServing, owns) {
+			if rt.Hibernate {
+				log.Printf("agent: route %s is activator-managed (hibernate=1) but its socket %s is served by a process the activator did not spawn — a stray supervisor is squatting the socket and will fight the wake path; find and retire it (see platform issue #17)", rt.Host, rt.Socket)
+			} else {
+				log.Printf("agent: route %s is exec-shaped with hibernate=0 and its socket %s is live — an external process serves it, the activator never engages, and spawn-time config delivery (/data/%s.config.env) never reaches it; retire the external supervisor and set hibernate=1 once the app speaks the activation contract (see platform issue #17)", rt.Host, rt.Socket, rt.Host)
+			}
+		}
+	}
+}

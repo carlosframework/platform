@@ -1208,6 +1208,51 @@ func TestBounceStopsAwakeInstanceOnly(t *testing.T) {
 	}
 }
 
+// Owns is the external-socket advisory's predicate (issue #17): a live entry
+// in ANY state means whatever serves the host's socket is this activator's own
+// child, so a host draining its SIGTERM must still read as owned — otherwise
+// the advisory calls the activator's own children strays.
+func TestOwnsCoversEntryLifetimeAnyState(t *testing.T) {
+	a, b, clk, _ := testActivator(t, 10*time.Second)
+	host := "own.example.com"
+	if a.Owns(host) {
+		t.Fatal("Owns(host) = true before any request, want false")
+	}
+
+	release, err := a.beginRequest(context.Background(), testRoute(host))
+	if err != nil {
+		t.Fatalf("beginRequest: %v", err)
+	}
+	release()
+	if !a.entryAwake(host) || !a.Owns(host) {
+		t.Fatalf("awake: entryAwake=%v Owns=%v, want both true", a.entryAwake(host), a.Owns(host))
+	}
+
+	// Hold the stop open so the entry sits in stopping.
+	gate := make(chan struct{})
+	p := b.lastProc()
+	p.mu.Lock()
+	p.stopGate = gate
+	p.mu.Unlock()
+	clk.advance(time.Minute)
+	a.sweepOnce()
+	if a.entryAwake(host) {
+		t.Fatal("entry still awake after the idle sweep, want stopping")
+	}
+	if !a.Owns(host) {
+		t.Error("Owns(stopping host) = false, want true")
+	}
+	close(gate)
+
+	waitFor(t, "hibernation", func() bool { return a.entryCount() == 0 })
+	if a.Owns(host) {
+		t.Error("Owns(host) = true after the entry was retired, want false")
+	}
+	if a.Owns("never-woken.example.com") {
+		t.Error("Owns(unknown host) = true, want false")
+	}
+}
+
 // --- due-time index --------------------------------------------------------------
 
 // entryAwake reports whether host has a live entry in the awake state — how the

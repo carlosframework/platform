@@ -149,6 +149,7 @@ func RunAgent(args []string) {
 	go domainsLoop(reg, peekAcmeCache(args))
 	go metricsLoop()
 	go configSyncLoop(reg, svc, dd)
+	go socketAdvisoryLoop(reg, svc)
 
 	// The same serving loop as `carlos edge`, with the activator injected.
 	// Caching applies here too: cached hits still avoid the activator, which
