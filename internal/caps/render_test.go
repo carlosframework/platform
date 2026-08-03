@@ -58,7 +58,10 @@ func readGolden(t *testing.T, name string) []byte {
 }
 
 func TestRenderServiceMatchesKeymailGolden(t *testing.T) {
-	got := RenderService("keymail", keymailSet(t), keymailGrants())
+	got, err := RenderService("keymail", keymailSet(t), keymailGrants())
+	if err != nil {
+		t.Fatalf("RenderService: %v", err)
+	}
 	want := readGolden(t, "keymail.service.conf")
 	if !bytes.Equal(got, want) {
 		t.Fatalf("RenderService mismatch:\n got:  %q\n want: %q", got, want)
@@ -66,7 +69,10 @@ func TestRenderServiceMatchesKeymailGolden(t *testing.T) {
 }
 
 func TestRenderSocketMatchesKeymailGolden(t *testing.T) {
-	got := RenderSocket(keymailSet(t), keymailGrants())
+	got, err := RenderSocket(keymailSet(t), keymailGrants())
+	if err != nil {
+		t.Fatalf("RenderSocket: %v", err)
+	}
 	want := readGolden(t, "keymail.socket.conf")
 	if !bytes.Equal(got, want) {
 		t.Fatalf("RenderSocket mismatch:\n got:  %q\n want: %q", got, want)
@@ -74,7 +80,10 @@ func TestRenderSocketMatchesKeymailGolden(t *testing.T) {
 }
 
 func TestRenderServiceMatchesConsoleGolden(t *testing.T) {
-	got := RenderService("console", consoleSet(t), consoleGrants())
+	got, err := RenderService("console", consoleSet(t), consoleGrants())
+	if err != nil {
+		t.Fatalf("RenderService: %v", err)
+	}
 	want := readGolden(t, "console.service.conf")
 	if !bytes.Equal(got, want) {
 		t.Fatalf("RenderService mismatch:\n got:  %q\n want: %q", got, want)
@@ -99,8 +108,14 @@ func TestRenderIsDeterministic(t *testing.T) {
 
 	g := Grants{Ports: map[int]bool{25: true, 587: true}}
 
-	gotA := RenderSocket(&sa, g)
-	gotB := RenderSocket(&sb, g)
+	gotA, err := RenderSocket(&sa, g)
+	if err != nil {
+		t.Fatalf("RenderSocket(a): %v", err)
+	}
+	gotB, err := RenderSocket(&sb, g)
+	if err != nil {
+		t.Fatalf("RenderSocket(b): %v", err)
+	}
 	if !bytes.Equal(gotA, gotB) {
 		t.Fatalf("render not deterministic across declaration order:\n a: %q\n b: %q", gotA, gotB)
 	}
@@ -111,13 +126,22 @@ func TestRenderIsDeterministic(t *testing.T) {
 	}
 
 	// Rendering again from the same Set must reproduce the identical bytes.
-	again := RenderSocket(&sa, g)
+	again, err := RenderSocket(&sa, g)
+	if err != nil {
+		t.Fatalf("RenderSocket(a) again: %v", err)
+	}
 	if !bytes.Equal(gotA, again) {
 		t.Fatalf("render not repeatable: %q vs %q", gotA, again)
 	}
 
-	svcA := RenderService("keymail", &sa, g)
-	svcAgain := RenderService("keymail", &sa, g)
+	svcA, err := RenderService("keymail", &sa, g)
+	if err != nil {
+		t.Fatalf("RenderService(a): %v", err)
+	}
+	svcAgain, err := RenderService("keymail", &sa, g)
+	if err != nil {
+		t.Fatalf("RenderService(a) again: %v", err)
+	}
 	if !bytes.Equal(svcA, svcAgain) {
 		t.Fatalf("service render not repeatable: %q vs %q", svcA, svcAgain)
 	}
@@ -125,11 +149,15 @@ func TestRenderIsDeterministic(t *testing.T) {
 
 // TestUngrantedCapabilitiesMaterializeNothing: keymail's full set with no
 // grants at all still renders the self-service lines (command, runtime_dir,
-// children) but none of the operator-consented ones — no DynamicUser/User/
-// Group, and a nil socket body. keymail with no port:25 grant serves HTTP
-// and does not bind the MX; it does not refuse to start.
+// children) but none of the operator-consented ones — no DynamicUser/
+// RestrictSUIDSGID/User/Group, and a nil socket body. keymail with no
+// port:25 grant serves HTTP and does not bind the MX; it does not refuse
+// to start.
 func TestUngrantedCapabilitiesMaterializeNothing(t *testing.T) {
-	got := RenderService("keymail", keymailSet(t), Grants{})
+	got, err := RenderService("keymail", keymailSet(t), Grants{})
+	if err != nil {
+		t.Fatalf("RenderService: %v", err)
+	}
 	if got == nil {
 		t.Fatal("service body is nil, want the self-service lines")
 	}
@@ -143,14 +171,69 @@ func TestUngrantedCapabilitiesMaterializeNothing(t *testing.T) {
 			t.Errorf("service body missing self-service line %q:\n%s", want, got)
 		}
 	}
-	for _, unwanted := range []string{"DynamicUser", "User=", "Group="} {
+	for _, unwanted := range []string{"DynamicUser", "RestrictSUIDSGID", "User=", "Group="} {
 		if bytes.Contains(got, []byte(unwanted)) {
 			t.Errorf("service body has ungranted host_role directive %q:\n%s", unwanted, got)
 		}
 	}
 
-	if sock := RenderSocket(keymailSet(t), Grants{}); sock != nil {
+	sock, err := RenderSocket(keymailSet(t), Grants{})
+	if err != nil {
+		t.Fatalf("RenderSocket: %v", err)
+	}
+	if sock != nil {
 		t.Fatalf("socket body = %q, want nil when port:25 is not granted", sock)
+	}
+}
+
+// TestHostRoleGrantLingersButManifestNoLongerDeclaresFallsBackToDynamicUser
+// covers the asymmetric case where an operator grant survives a build that
+// stopped asking for it: the grant alone must never materialize
+// DynamicUser=no/RestrictSUIDSGID=yes/User=/Group= — only a Set that STILL
+// declares host_role does.
+func TestHostRoleGrantLingersButManifestNoLongerDeclaresFallsBackToDynamicUser(t *testing.T) {
+	s := &Set{V: 1, Command: "relay"}
+	got, err := RenderService("keymail", s, Grants{HostRole: true})
+	if err != nil {
+		t.Fatalf("RenderService: %v", err)
+	}
+	for _, want := range []string{"ExecStart=\n", "ExecStart=/opt/carlos/live/%i relay\n"} {
+		if !bytes.Contains(got, []byte(want)) {
+			t.Errorf("service body missing %q:\n%s", want, got)
+		}
+	}
+	for _, unwanted := range []string{"DynamicUser", "RestrictSUIDSGID", "User=", "Group="} {
+		if bytes.Contains(got, []byte(unwanted)) {
+			t.Errorf("service body has host_role directive %q though the manifest no longer declares host_role:\n%s", unwanted, got)
+		}
+	}
+}
+
+// TestRenderSocketOnlyEmitsGrantedPorts: a Set declaring two ports with
+// only one of them granted must emit exactly that one ListenStream= line.
+func TestRenderSocketOnlyEmitsGrantedPorts(t *testing.T) {
+	s := &Set{V: 1, Ports: []Port{{Port: 25, Name: "mx"}, {Port: 587, Name: "submission"}}}
+	got, err := RenderSocket(s, Grants{Ports: map[int]bool{587: true}})
+	if err != nil {
+		t.Fatalf("RenderSocket: %v", err)
+	}
+	want := []byte(Marker + "\n[Socket]\nListenStream=587\n")
+	if !bytes.Equal(got, want) {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+}
+
+// TestRenderSocketGrantOfAnUndeclaredPortRendersNil: a grant naming a port
+// the Set never declared materializes nothing — the grant alone is not a
+// declaration.
+func TestRenderSocketGrantOfAnUndeclaredPortRendersNil(t *testing.T) {
+	s := &Set{V: 1, Ports: []Port{{Port: 25, Name: "mx"}}}
+	got, err := RenderSocket(s, Grants{Ports: map[int]bool{587: true}})
+	if err != nil {
+		t.Fatalf("RenderSocket: %v", err)
+	}
+	if got != nil {
+		t.Fatalf("got %q, want nil — the grant names a port the manifest never declared", got)
 	}
 }
 
@@ -158,33 +241,91 @@ func TestUngrantedCapabilitiesMaterializeNothing(t *testing.T) {
 // nothing else is declared, so both bodies are nil.
 func TestEmptyEffectiveSetRendersNil(t *testing.T) {
 	s := &Set{V: 1, Daemon: true, Data: &Data{Replicate: DataReplicatePlatform, DBs: []string{"console.db"}}}
-	if got := RenderService("console", s, Grants{}); got != nil {
+	got, err := RenderService("console", s, Grants{})
+	if err != nil {
+		t.Fatalf("RenderService: %v", err)
+	}
+	if got != nil {
 		t.Fatalf("RenderService = %q, want nil", got)
 	}
-	if got := RenderSocket(s, Grants{}); got != nil {
-		t.Fatalf("RenderSocket = %q, want nil", got)
+	sock, err := RenderSocket(s, Grants{})
+	if err != nil {
+		t.Fatalf("RenderSocket: %v", err)
+	}
+	if sock != nil {
+		t.Fatalf("RenderSocket = %q, want nil", sock)
 	}
 }
 
 // TestNilSetRendersNil: a nil *Set (every manifest before this feature, and
-// every route that never declared capabilities) must render nil, not panic.
+// every route that never declared capabilities) must render (nil, nil),
+// not panic and not error.
 func TestNilSetRendersNil(t *testing.T) {
-	if got := RenderService("console", nil, Grants{HostRole: true}); got != nil {
+	got, err := RenderService("console", nil, Grants{HostRole: true})
+	if err != nil {
+		t.Fatalf("RenderService(nil): %v", err)
+	}
+	if got != nil {
 		t.Fatalf("RenderService(nil) = %q, want nil", got)
 	}
-	if got := RenderSocket(nil, Grants{Ports: map[int]bool{25: true}}); got != nil {
-		t.Fatalf("RenderSocket(nil) = %q, want nil", got)
+	sock, err := RenderSocket(nil, Grants{Ports: map[int]bool{25: true}})
+	if err != nil {
+		t.Fatalf("RenderSocket(nil): %v", err)
+	}
+	if sock != nil {
+		t.Fatalf("RenderSocket(nil) = %q, want nil", sock)
+	}
+}
+
+// TestRenderServiceRefusesAnInvalidSet closes the direct-injection path: a
+// *Set built by hand, never having passed through UnmarshalJSON's strict
+// decode, still has to clear ValidCapabilities before anything renders. A
+// command with an embedded newline would otherwise inject a second
+// directive line into the unit.
+func TestRenderServiceRefusesAnInvalidSet(t *testing.T) {
+	bad := &Set{V: 1, Command: "relay\nUser=root"}
+	if _, err := RenderService("keymail", bad, Grants{}); err == nil {
+		t.Fatal("RenderService accepted a command with an embedded newline")
+	}
+}
+
+// TestRenderServiceRefusesHostRoleWithAnEmptyApp: an empty app would
+// otherwise render "User=carlos-" — a real, if odd, system user name that
+// names no app. ValidCapabilities's app-charset check refuses it here.
+func TestRenderServiceRefusesHostRoleWithAnEmptyApp(t *testing.T) {
+	s := &Set{V: 1, HostRole: true}
+	if _, err := RenderService("", s, Grants{HostRole: true}); err == nil {
+		t.Fatal("RenderService accepted host_role with an empty app name")
+	}
+}
+
+// TestRenderSocketRefusesAnInvalidSet: the same direct-injection path,
+// for RenderSocket — a non-privileged or reserved port built by hand must
+// still be refused before it renders a ListenStream= line.
+func TestRenderSocketRefusesAnInvalidSet(t *testing.T) {
+	bad := &Set{V: 1, Ports: []Port{{Port: 8080}}}
+	if _, err := RenderSocket(bad, Grants{Ports: map[int]bool{8080: true}}); err == nil {
+		t.Fatal("RenderSocket accepted a non-privileged port")
 	}
 }
 
 // TestRenderStartsWithTheMarker checks every non-nil body this file
 // produces opens with the marker line.
 func TestRenderStartsWithTheMarker(t *testing.T) {
-	bodies := [][]byte{
-		RenderService("keymail", keymailSet(t), keymailGrants()),
-		RenderSocket(keymailSet(t), keymailGrants()),
-		RenderService("console", consoleSet(t), consoleGrants()),
+	svc, err := RenderService("keymail", keymailSet(t), keymailGrants())
+	if err != nil {
+		t.Fatalf("RenderService(keymail): %v", err)
 	}
+	sock, err := RenderSocket(keymailSet(t), keymailGrants())
+	if err != nil {
+		t.Fatalf("RenderSocket(keymail): %v", err)
+	}
+	consoleSvc, err := RenderService("console", consoleSet(t), consoleGrants())
+	if err != nil {
+		t.Fatalf("RenderService(console): %v", err)
+	}
+
+	bodies := [][]byte{svc, sock, consoleSvc}
 	for i, b := range bodies {
 		if b == nil {
 			t.Fatalf("body %d is nil, want non-nil to check its marker", i)
@@ -201,7 +342,10 @@ func TestRenderStartsWithTheMarker(t *testing.T) {
 // already says.
 func TestCommandIdenticalToTemplateDefaultStillEmitsReset(t *testing.T) {
 	s := &Set{V: 1, Command: "serve"}
-	got := RenderService("console", s, Grants{})
+	got, err := RenderService("console", s, Grants{})
+	if err != nil {
+		t.Fatalf("RenderService: %v", err)
+	}
 	want := []byte(Marker + "\n[Service]\nExecStart=\nExecStart=/opt/carlos/live/%i serve\n")
 	if !bytes.Equal(got, want) {
 		t.Fatalf("got %q, want %q", got, want)

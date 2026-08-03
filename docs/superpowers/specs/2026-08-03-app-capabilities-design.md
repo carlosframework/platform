@@ -261,6 +261,16 @@ reported and skipped. `10-` sorts before `90-`, so an operator drop-in wins
 every conflict, which is the escape hatch for anything this vocabulary
 cannot say.
 
+"An operator drop-in wins every conflict" holds outright for scalar
+directives (`MemoryMax=`, `DynamicUser=`, and so on) — the last one systemd
+reads is the one that applies. It does **not** hold for free for
+list-valued directives (`ExecStart=`, `RuntimeDirectory=`): systemd
+*appends* to a list-valued directive across drop-ins rather than replacing
+it, so an operator wanting to override one of those needs their own empty
+reset line (`ExecStart=`) in `90-operator.conf` before the replacement
+value — exactly the same reset this package's own `10-` drop-in uses
+against the template.
+
 One generated file per unit, not one per capability. Removal semantics are
 the reason: a capability disappearing from a manifest is then one rewrite of
 one file, with no orphan-file reaping pass to get wrong, and "which
@@ -291,6 +301,7 @@ KillMode=control-group
 TasksMax=1024
 MemoryMax=1G
 DynamicUser=no
+RestrictSUIDSGID=yes
 User=carlos-keymail
 Group=carlos-keymail
 ```
@@ -303,14 +314,23 @@ and `carlos-app@keymail.dev.socket.d/10-carlos-capabilities.conf`:
 ListenStream=25
 ```
 
-console's is three lines plus the header: the template's `ExecStart` already
+console's is four lines plus the header: the template's `ExecStart` already
 says `serve`, `daemon` adds no directives (it is enable/start/restart
 behaviour, not unit text), and only `host_role` writes anything —
-`DynamicUser=no`, `User=carlos-console`, `Group=carlos-console`.
+`DynamicUser=no`, `RestrictSUIDSGID=yes`, `User=carlos-console`,
+`Group=carlos-console`.
 
 The empty `ExecStart=` before the real one is systemd's documented way to
 reset a list-valued directive from a drop-in; without it the unit would have
 two ExecStart lines and refuse to start.
+
+`DynamicUser=yes` *implies* `RestrictSUIDSGID=yes` — systemd turns the
+restriction on for free the moment it mints an ephemeral uid. Setting
+`DynamicUser=no` drops that implication silently along with it, so the
+drop-in restores `RestrictSUIDSGID=yes` explicitly rather than let a
+`host_role` app quietly regain the ability to persist setuid/setgid files
+in its own state or runtime directory: an app that has been handed the
+box's cloud instance role has no business minting them.
 
 ### 4b. `host_role`: a static user, and why
 
@@ -510,7 +530,10 @@ Steps, per box:
    `carlos add` re-upsert is the wrong tool — it resets the channel, the
    issue #14 lesson) → `carlos adopt` (writes the drop-ins, creates the
    user, enables and starts `carlos-app@<host>.service`) → verify: unit
-   active, `/healthz`-equivalent through the edge, sign-in round trip.
+   active, `/healthz`-equivalent through the edge, sign-in round trip, and
+   `systemctl show -p RestrictSUIDSGID carlos-app@<host>.service` reports
+   `RestrictSUIDSGID=yes` (confirms the static-user drop-in restored what
+   dropping `DynamicUser` took away).
 4. Remove `/etc/systemd/system/console.service`. Confirm the per-unit
    metrics table now lists `carlos-app@<host>.service`.
 
@@ -546,9 +569,10 @@ Steps, once the flag is merged and shipped:
    bounce) → copy `/opt/keymail/data` to `/var/lib/carlos-app/keymail.dev`,
    owned `carlos-keymail`, `0700` → start. Verify **before declaring
    success**: the `backup: restored …` log lines, a federation lookup 200,
-   the instance children present, `/run/keymail/*.sock` populated. F4's
-   restore-succeeds-empty failure mode makes "the unit is active" an
-   insufficient check.
+   the instance children present, `/run/keymail/*.sock` populated, and
+   `systemctl show -p RestrictSUIDSGID carlos-app@keymail.dev.service`
+   reports `RestrictSUIDSGID=yes`. F4's restore-succeeds-empty failure mode
+   makes "the unit is active" an insufficient check.
 5. `status.keymail.dev` becomes (or stays) a `kind=service` proxy route to
    the same upstream.
 

@@ -24,10 +24,27 @@ const execStartPath = "/opt/carlos/live/%i"
 
 // RenderService returns the [Service] drop-in body for the capabilities
 // that are BOTH declared by s and (for the operator-consented ones)
-// granted by g, or nil when the effective set writes no [Service]
-// directive at all. Nil means "remove the generated file", not "write an
-// empty stanza" — one generated file per unit, and removal semantics are
-// the reason (spec §3c).
+// granted by g, or (nil, nil) when the effective set writes no [Service]
+// directive at all — that is the "remove the generated file" signal Task 6
+// acts on, not "write an empty stanza": one generated file per unit.
+//
+// A nil s ALSO returns (nil, nil), but for an entirely different reason:
+// there is nothing to render because no manifest resolved. That is NOT a
+// removal signal — the converge pass (Task 6) must branch on p.Set == nil
+// BEFORE calling this function and leave every drop-in exactly as it is,
+// never treating this function's (nil, nil) as license to delete anything.
+// The two states look identical from this function's return value on
+// purpose; only the caller, which still has the original *Set, can tell
+// them apart.
+//
+// A non-nil s is run through ValidCapabilities before anything is
+// rendered, and that error is returned unchanged. This closes the
+// direct-injection path: a *Set built by hand — never having passed
+// through UnmarshalJSON's strict decode — could otherwise carry a Command
+// like "relay\nUser=root", or an empty app that would render
+// "User=carlos-". Ship and adopt already share this gate (spec §3b); the
+// renderer is a third caller of the same one, not a second copy of the
+// rules.
 //
 // Directive order is FIXED: command, then runtime_dir, then children, then
 // host_role. `daemon` and `data` are self-service capabilities that emit no
@@ -35,9 +52,12 @@ const execStartPath = "/opt/carlos/live/%i"
 // behaviour (Task 6 owns it), and `data`'s path is already the template's
 // own StateDirectory=carlos-app/%i. Ports are the socket unit's alone; see
 // RenderSocket.
-func RenderService(app string, s *Set, g Grants) []byte {
+func RenderService(app string, s *Set, g Grants) ([]byte, error) {
 	if s == nil {
-		return nil
+		return nil, nil
+	}
+	if err := ValidCapabilities(app, s); err != nil {
+		return nil, err
 	}
 
 	var lines []string
@@ -53,6 +73,10 @@ func RenderService(app string, s *Set, g Grants) []byte {
 	}
 
 	if s.RuntimeDir != "" {
+		// RuntimeDirectory is list-valued exactly like ExecStart, but no
+		// reset line is needed here because the template itself sets no
+		// RuntimeDirectory= directive to override. A future template
+		// revision that adds one would need to revisit this.
 		lines = append(lines,
 			"RuntimeDirectory="+s.RuntimeDir,
 			"RuntimeDirectoryMode=0700",
@@ -74,23 +98,46 @@ func RenderService(app string, s *Set, g Grants) []byte {
 		user := AppUser(app)
 		lines = append(lines,
 			"DynamicUser=no",
+			// DynamicUser=yes implies RestrictSUIDSGID=yes; dropping
+			// DynamicUser silently drops that hardening along with it, so
+			// this drop-in restores it explicitly — a host_role app has
+			// no business persisting setuid/setgid files in its own
+			// state or runtime directory (spec §4a, §4b).
+			"RestrictSUIDSGID=yes",
 			"User="+user,
 			"Group="+user,
 		)
 	}
 
 	if len(lines) == 0 {
-		return nil
+		return nil, nil
 	}
-	return dropIn("[Service]", lines)
+	return dropIn("[Service]", lines), nil
 }
 
-// RenderSocket returns the [Socket] drop-in body, or nil when no declared
-// port is also granted. keymail with no `port:25` grant serves HTTP and
-// does not bind the MX — it does not refuse to start (spec §2).
-func RenderSocket(s *Set, g Grants) []byte {
+// RenderSocket returns the [Socket] drop-in body, or (nil, nil) when no
+// declared port is also granted. keymail with no `port:25` grant serves
+// HTTP and does not bind the MX — it does not refuse to start (spec §2).
+//
+// The same nil-vs-nil-input caveat RenderService documents applies here: a
+// nil s returns (nil, nil) meaning "nothing to render" (leave-alone), and a
+// non-nil s rendering (nil, nil) means "remove the generated file" — the
+// converge pass must branch on p.Set == nil before calling, never after.
+//
+// A non-nil s has its ports validated through validPorts — the same
+// function ValidCapabilities uses — before anything is rendered, closing
+// the same direct-injection path RenderService closes (a hand-built Set
+// naming a non-privileged or reserved port). This intentionally does not
+// call the full ValidCapabilities, which needs an app name for the
+// host_role check that has nothing to do with sockets; validPorts is
+// already the one place that rule lives, and reusing it keeps a single
+// source of truth instead of a second copy of the ports rules.
+func RenderSocket(s *Set, g Grants) ([]byte, error) {
 	if s == nil {
-		return nil
+		return nil, nil
+	}
+	if err := validPorts(s.Ports); err != nil {
+		return nil, err
 	}
 
 	var ports []int
@@ -100,15 +147,27 @@ func RenderSocket(s *Set, g Grants) []byte {
 		}
 	}
 	if len(ports) == 0 {
-		return nil
+		return nil, nil
 	}
 	sort.Ints(ports)
+
+	// Belt-and-braces de-dup: validPorts above already refuses a
+	// duplicate declared port, so two adjacent-equal entries can't reach
+	// here from a validated Set — kept anyway so this function does not
+	// quietly assume validation happened somewhere else.
+	out := ports[:1]
+	for _, p := range ports[1:] {
+		if p != out[len(out)-1] {
+			out = append(out, p)
+		}
+	}
+	ports = out
 
 	lines := make([]string, len(ports))
 	for i, p := range ports {
 		lines[i] = fmt.Sprintf("ListenStream=%d", p)
 	}
-	return dropIn("[Socket]", lines)
+	return dropIn("[Socket]", lines), nil
 }
 
 // dropIn assembles the marker line, the section header, and the directive
