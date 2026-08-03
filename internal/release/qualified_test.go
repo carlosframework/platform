@@ -325,8 +325,13 @@ func TestAdoptDoesNotSuggestMigrationForAMigratedApp(t *testing.T) {
 			t.Errorf("Pass: %v", err)
 		}
 	})
-	if !strings.Contains(out.String(), "channel has no release yet") {
-		t.Errorf("want the plain skip line, got:\n%s", out.String())
+	// The PLAIN line exactly — "channel has no release yet" followed by
+	// nothing. A bare Contains on the prefix would also match the hint line
+	// ("channel has no release yet (…migrate…)"), making the positive half of
+	// this test vacuous (2026-08-03 review): only pinning the line ending
+	// keeps it a real assertion about WHICH branch printed.
+	if !strings.Contains(out.String(), "channel has no release yet\n") {
+		t.Errorf("want the plain skip line and nothing appended to it, got:\n%s", out.String())
 	}
 	if strings.Contains(out.String(), "accounts migrate") {
 		t.Errorf("a migrated app was told to migrate:\n%s", out.String())
