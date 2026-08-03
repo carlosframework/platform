@@ -418,19 +418,27 @@ func (s *apiSession) ledgerList(ctx context.Context, account, app string) ([]byt
 	return body, nil
 }
 
-// ledgerPublish sets which of an app's ledgers are served publicly (and
-// under what title) through the console. There is no noop/created
-// distinction to report — handleAPILedgerPublish answers every success with
-// the same "{}" body — so this stays error-only, like rollback.
-func (s *apiSession) ledgerPublish(ctx context.Context, account, app string, m ledger.Manifest) error {
+// ledgerPublish adds (or, with public:false, removes) named ledgers from the
+// set an app serves publicly. The console applies it as a read-modify-write
+// on the stored manifest, so the request says what to CHANGE and only the
+// response says what is public NOW — a set that may well name ledgers this
+// call never mentioned. That resulting manifest is the return value: without
+// it the CLI could only echo the caller's own argument back at them, which
+// is exactly how someone comes to believe they unpublished a chain they
+// didn't.
+func (s *apiSession) ledgerPublish(ctx context.Context, account, app string, m ledger.Manifest) (ledger.Manifest, error) {
 	status, body, err := s.postJSON(ctx, apiPath(account, app, "/ledgers/publish"), m)
 	if err != nil {
-		return err
+		return ledger.Manifest{}, err
 	}
 	if status != http.StatusOK {
-		return apiErrorFromBody(status, body)
+		return ledger.Manifest{}, apiErrorFromBody(status, body)
 	}
-	return nil
+	var out ledger.Manifest
+	if err := json.Unmarshal(body, &out); err != nil {
+		return ledger.Manifest{}, fmt.Errorf("ledger publish: unreadable response: %w", err)
+	}
+	return out, nil
 }
 
 // ledgerBlob posts raw bytes (not JSON) to the ledger's blobs door — a

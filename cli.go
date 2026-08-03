@@ -1152,10 +1152,13 @@ commands:
                                        publish manifest (what's public, if
                                        anything)
   publish -app <a> [-account <acct>] [-public=true|false] [-title <t>] <ledger>...
-                                       set which ledgers this app serves
-                                       publicly, and under what title
-                                       (-public defaults to true; publish
-                                       -public=false unpublishes)
+                                       add these ledgers to what this app
+                                       serves publicly (additive: the ones
+                                       already public stay public, and an
+                                       omitted -title keeps the stored one);
+                                       -public=false removes just these,
+                                       taking the app private only when
+                                       nothing is left
   blob    -app <a> [-account <acct>] <ledger> <file>...
                                        upload one or more content-addressed
                                        blobs (create-only; re-upload of
@@ -1221,10 +1224,23 @@ func ledgerAPISession(consoleFlag string) *apiSession {
 	return sess
 }
 
+// ledgerAccountFlag registers the ONE account flag a ledger verb has, in
+// place of accountFlags. accountFlags also registers -registry, the local
+// registry database that resolves an account name in DIRECT-bucket mode —
+// and ledgerAPISession refuses direct mode outright (spec §2.3: no bucket
+// credentials in a terminal). A -registry flag on these verbs is therefore
+// dead: nothing here ever opens a registry, and offering the flag advertises
+// a mode that does not exist. The account is resolved server-side, by the
+// console, against the caller's own memberships — which is why -account
+// takes a sqid OR a name here and needs no local database to do it.
+func ledgerAccountFlag(fs *flag.FlagSet) *string {
+	return fs.String("account", "ops", "account (sqid or name) the app belongs to — resolved by the console")
+}
+
 func runLedgerAppend(args []string) {
 	fs := flag.NewFlagSet("ledger append", flag.ExitOnError)
 	app := fs.String("app", "", "app name")
-	acctRaw, _ := accountFlags(fs)
+	acctRaw := ledgerAccountFlag(fs)
 	consoleFlag := fs.String("console", "", "console origin to append through (default: the only logged-in one)")
 	fs.Parse(args)
 	if *app == "" || fs.NArg() != 2 {
@@ -1268,7 +1284,7 @@ func runLedgerAppend(args []string) {
 func runLedgerHead(args []string) {
 	fs := flag.NewFlagSet("ledger head", flag.ExitOnError)
 	app := fs.String("app", "", "app name")
-	acctRaw, _ := accountFlags(fs)
+	acctRaw := ledgerAccountFlag(fs)
 	consoleFlag := fs.String("console", "", "console origin to read through (default: the only logged-in one)")
 	fs.Parse(args)
 	if *app == "" || fs.NArg() != 1 {
@@ -1294,7 +1310,7 @@ func runLedgerHead(args []string) {
 func runLedgerList(args []string) {
 	fs := flag.NewFlagSet("ledger list", flag.ExitOnError)
 	app := fs.String("app", "", "app name")
-	acctRaw, _ := accountFlags(fs)
+	acctRaw := ledgerAccountFlag(fs)
 	consoleFlag := fs.String("console", "", "console origin to read through (default: the only logged-in one)")
 	fs.Parse(args)
 	if *app == "" {
@@ -1342,7 +1358,7 @@ func runLedgerList(args []string) {
 func runLedgerPublish(args []string) {
 	fs := flag.NewFlagSet("ledger publish", flag.ExitOnError)
 	app := fs.String("app", "", "app name")
-	acctRaw, _ := accountFlags(fs)
+	acctRaw := ledgerAccountFlag(fs)
 	public := fs.Bool("public", true, "serve these ledgers publicly (-public=false unpublishes)")
 	title := fs.String("title", "", "display title for the published set")
 	consoleFlag := fs.String("console", "", "console origin to publish through (default: the only logged-in one)")
@@ -1360,20 +1376,31 @@ func runLedgerPublish(args []string) {
 	sess := ledgerAPISession(*consoleFlag)
 	fmt.Fprintf(stdout, "using %s as %s\n", sess.console, sess.address)
 	m := ledger.Manifest{Public: *public, Ledgers: names, Title: *title}
-	if err := sess.ledgerPublish(context.Background(), *acctRaw, *app, m); err != nil {
+	got, err := sess.ledgerPublish(context.Background(), *acctRaw, *app, m)
+	if err != nil {
 		log.Fatal(err)
 	}
-	if *public {
-		fmt.Fprintf(stdout, "published %s: %s now public\n", *app, strings.Join(names, ", "))
-	} else {
-		fmt.Fprintf(stdout, "unpublished %s: %s no longer public\n", *app, strings.Join(names, ", "))
+	// Report the RESULTING public set, never the argument: publish is
+	// additive and unpublish removes by name, so the app's public set after
+	// this call is something only the server can say. Echoing `names` here
+	// would tell a caller who published `prompts` that prompts is what is
+	// public — when carbon is public too, or, on an unpublish, when carbon is
+	// what is left.
+	verb := "published"
+	if !*public {
+		verb = "unpublished"
 	}
+	if len(got.Ledgers) == 0 {
+		fmt.Fprintf(stdout, "%s %s: no public ledgers\n", verb, *app)
+		return
+	}
+	fmt.Fprintf(stdout, "%s %s: public ledgers now [%s]\n", verb, *app, strings.Join(got.Ledgers, " "))
 }
 
 func runLedgerBlob(args []string) {
 	fs := flag.NewFlagSet("ledger blob", flag.ExitOnError)
 	app := fs.String("app", "", "app name")
-	acctRaw, _ := accountFlags(fs)
+	acctRaw := ledgerAccountFlag(fs)
 	consoleFlag := fs.String("console", "", "console origin to upload through (default: the only logged-in one)")
 	fs.Parse(args)
 	if *app == "" || fs.NArg() < 2 {

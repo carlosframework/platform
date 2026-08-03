@@ -313,6 +313,155 @@ func TestAPILedgerPublishAndList(t *testing.T) {
 	}
 }
 
+// publishLedgers posts one publish call and decodes the RESULTING manifest
+// the handler answers with — the shape a CLI needs in order to tell the user
+// what is public now rather than what they just asked for.
+func publishLedgers(t *testing.T, fx *consoleFixture, token, body string) (int, ledger.Manifest) {
+	t.Helper()
+	status, out := postBody(t, fx.ts.URL+"/api/cli/apps/bab/titogo/ledgers/publish", token, body)
+	var m ledger.Manifest
+	if status == http.StatusOK {
+		if err := json.Unmarshal(out, &m); err != nil {
+			t.Fatalf("publish body %s: %v", out, err)
+		}
+	}
+	return status, m
+}
+
+// TestAPILedgerPublishIsAdditive is the defect this handler was written
+// around: an app's manifest is a SET of published ledgers accrued over
+// separate publish calls, and the edge reads that set as a per-ledger
+// ALLOWLIST. A publish that replaced the whole manifest would silently
+// unpublish every ledger the caller didn't name in this one call — while the
+// CLI printed a success line — and would make publishing two ledgers
+// impossible one call at a time.
+func TestAPILedgerPublishIsAdditive(t *testing.T) {
+	fx, token := ledgerFixture(t, "code-ledger-additive")
+
+	status, m := publishLedgers(t, fx, token, `{"public":true,"ledgers":["carbon"],"title":"Titogo"}`)
+	if status != http.StatusOK {
+		t.Fatalf("first publish = %d", status)
+	}
+	if !m.Public || len(m.Ledgers) != 1 || m.Ledgers[0] != "carbon" || m.Title != "Titogo" {
+		t.Fatalf("first publish = %+v", m)
+	}
+
+	// Publishing a SECOND ledger keeps the first, and an omitted title keeps
+	// the stored one (a caller publishing one more chain is not asking to
+	// erase the app's title).
+	status, m = publishLedgers(t, fx, token, `{"public":true,"ledgers":["prompts"]}`)
+	if status != http.StatusOK {
+		t.Fatalf("second publish = %d", status)
+	}
+	if len(m.Ledgers) != 2 || m.Ledgers[0] != "carbon" || m.Ledgers[1] != "prompts" {
+		t.Fatalf("second publish = %+v, want [carbon prompts] in order", m.Ledgers)
+	}
+	if m.Title != "Titogo" {
+		t.Fatalf("title = %q, want the stored title preserved when the request omits one", m.Title)
+	}
+
+	// Re-publishing one that is already public is idempotent — no duplicate.
+	if _, m = publishLedgers(t, fx, token, `{"public":true,"ledgers":["carbon"]}`); len(m.Ledgers) != 2 {
+		t.Fatalf("re-publish = %+v, want no duplicate", m.Ledgers)
+	}
+	// A non-empty title replaces the stored one.
+	if _, m = publishLedgers(t, fx, token, `{"public":true,"ledgers":["carbon"],"title":"Tito"}`); m.Title != "Tito" {
+		t.Fatalf("title = %q, want the new one", m.Title)
+	}
+
+	// The store agrees with what the handler reported.
+	stored, err := ledger.ReadManifest(context.Background(), fx.rel, "bab", "titogo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(stored.Ledgers) != 2 || stored.Title != "Tito" || !stored.Public {
+		t.Fatalf("stored manifest = %+v, want it to match the reported state", stored)
+	}
+}
+
+// TestAPILedgerUnpublishRemovesOne: unpublish is the mirror — it removes the
+// named ledgers and flips public off ONLY when nothing is left. Unpublishing
+// one of two chains must not take the other one dark.
+func TestAPILedgerUnpublishRemovesOne(t *testing.T) {
+	fx, token := ledgerFixture(t, "code-ledger-unpublish")
+
+	if status, _ := publishLedgers(t, fx, token, `{"public":true,"ledgers":["carbon","prompts"],"title":"T"}`); status != http.StatusOK {
+		t.Fatalf("publish = %d", status)
+	}
+
+	status, m := publishLedgers(t, fx, token, `{"public":false,"ledgers":["carbon"]}`)
+	if status != http.StatusOK {
+		t.Fatalf("unpublish = %d", status)
+	}
+	if !m.Public {
+		t.Fatalf("unpublish of one of two = %+v, want public still true", m)
+	}
+	if len(m.Ledgers) != 1 || m.Ledgers[0] != "prompts" {
+		t.Fatalf("unpublish left %v, want [prompts]", m.Ledgers)
+	}
+
+	// Unpublishing the last one empties the list AND flips public off, so
+	// the app's own ledgers.json index stops serving too.
+	status, m = publishLedgers(t, fx, token, `{"public":false,"ledgers":["prompts"]}`)
+	if status != http.StatusOK {
+		t.Fatalf("final unpublish = %d", status)
+	}
+	if m.Public || len(m.Ledgers) != 0 {
+		t.Fatalf("final unpublish = %+v, want public:false and an empty list", m)
+	}
+	if m.Title != "T" {
+		t.Fatalf("title = %q, want it kept — unpublishing is not forgetting", m.Title)
+	}
+}
+
+// TestAPILedgerUnpublishWithoutManifest: unpublishing an app that never
+// published is a no-op success, not a 404 and not a manifest conjured out of
+// nothing.
+func TestAPILedgerUnpublishWithoutManifest(t *testing.T) {
+	fx, token := ledgerFixture(t, "code-ledger-unpublish-none")
+
+	status, m := publishLedgers(t, fx, token, `{"public":false,"ledgers":["carbon"]}`)
+	if status != http.StatusOK {
+		t.Fatalf("unpublish with no manifest = %d, want 200", status)
+	}
+	if m.Public || len(m.Ledgers) != 0 {
+		t.Fatalf("= %+v, want the zero manifest", m)
+	}
+	if _, _, err := fx.rel.Get(context.Background(), ledger.ManifestKey("bab", "titogo")); err == nil {
+		t.Fatal("a no-op unpublish wrote a manifest, want none")
+	}
+}
+
+// TestAPILedgerPublishTitleCap: the title is member-supplied text served
+// publicly at ledgers.json, so it is bounded at the write door — the same
+// place every other public-facing input on this API is bounded.
+func TestAPILedgerPublishTitleCap(t *testing.T) {
+	fx, token := ledgerFixture(t, "code-ledger-title")
+
+	long := `{"public":true,"ledgers":["carbon"],"title":"` + strings.Repeat("t", 121) + `"}`
+	status, out := postBody(t, fx.ts.URL+"/api/cli/apps/bab/titogo/ledgers/publish", token, long)
+	if status != http.StatusBadRequest {
+		t.Fatalf("oversize title = %d %s, want 400", status, out)
+	}
+	if !strings.Contains(string(out), "title too long") {
+		t.Fatalf("refusal = %s, want it to name the cap", out)
+	}
+	if _, _, err := fx.rel.Get(context.Background(), ledger.ManifestKey("bab", "titogo")); err == nil {
+		t.Fatal("a refused publish wrote a manifest")
+	}
+
+	// Exactly at the cap is fine, and surrounding whitespace is trimmed
+	// rather than counted.
+	at := strings.Repeat("t", 120)
+	status, m := publishLedgers(t, fx, token, `{"public":true,"ledgers":["carbon"],"title":"  `+at+`  "}`)
+	if status != http.StatusOK {
+		t.Fatalf("title at the cap = %d, want 200", status)
+	}
+	if m.Title != at {
+		t.Fatalf("title = %q, want it trimmed to the %d-byte value", m.Title, len(at))
+	}
+}
+
 // TestAPILedgerHeadMissing: a ledger that was never written is the same
 // stdlib 404 as an app you can't see — there is nothing to distinguish.
 func TestAPILedgerHeadMissing(t *testing.T) {

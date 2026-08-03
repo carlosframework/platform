@@ -88,7 +88,22 @@ type statusHandler struct {
 
 	mu    sync.Mutex
 	cache map[string]statusCached
+	// misses is the negative half of the ledger gate: manifest key → when
+	// the "not servable" decision was taken. See markMiss.
+	misses map[string]time.Time
 }
+
+// statusMissCacheMax bounds the negative cache. It exists because the
+// positive cache's bound — "get only records an entry after a SUCCESSFUL
+// store read, so only objects that exist can grow it" — is exactly the
+// property a negative cache gives up: the prober picks the account and app
+// segments, so the set of manifest keys they can name is unbounded. 1024
+// apps' worth of decisions is far more than any real deployment publishes
+// and costs a few tens of KiB; past it the map is CLEARED rather than
+// evicted one entry at a time, because there is no access pattern here worth
+// approximating with an LRU — the honest read of a full map is "this is
+// being probed", and a probe's entries are the ones worth dropping.
+const statusMissCacheMax = 1024
 
 // newStatusHandler builds the handler for one status route. store is shared
 // with the static serving class (see EnableStatic's doc comment) — the
@@ -96,11 +111,38 @@ type statusHandler struct {
 // unlike newStaticHandler this takes no registry.Route.
 func newStatusHandler(store release.Store) *statusHandler {
 	return &statusHandler{
-		store: store,
-		ttl:   statusCacheTTL,
-		now:   time.Now,
-		cache: make(map[string]statusCached),
+		store:  store,
+		ttl:    statusCacheTTL,
+		now:    time.Now,
+		cache:  make(map[string]statusCached),
+		misses: make(map[string]time.Time),
 	}
+}
+
+// missFresh reports whether the "not servable" decision for this manifest
+// key was taken recently enough to reuse.
+func (h *statusHandler) missFresh(key string) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	at, ok := h.misses[key]
+	return ok && h.now().Sub(at) < h.ttl
+}
+
+// markMiss records that an app is not servable — no manifest, an unreadable
+// or unparseable one, or public:false — for the same TTL the positive cache
+// trusts a fetched object. Publishing an app therefore takes effect within
+// one tick, the same bound revoking already had.
+//
+// The bound is the point: see statusMissCacheMax.
+func (h *statusHandler) markMiss(key string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if len(h.misses) >= statusMissCacheMax {
+		if _, ok := h.misses[key]; !ok {
+			clear(h.misses)
+		}
+	}
+	h.misses[key] = h.now()
 }
 
 func (h *statusHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -152,10 +194,13 @@ func (h *statusHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 //     public app, one HEAD per ledger — so they ride h.get's shared 60s
 //     cache. Revoking public therefore takes at most one TTL, and a cached
 //     public manifest keeps serving through a store outage exactly like any
-//     other cached object (get's stale-on-error half). The cache map cannot
-//     be grown by a stranger probing random sqids: get only writes an entry
-//     AFTER a successful store read (see its tail), so a miss — the whole
-//     of "no such app" — is never cached. Bounded by what actually exists.
+//     other cached object (get's stale-on-error half). That map cannot be
+//     grown by a stranger probing random sqids: get only writes an entry
+//     AFTER a successful store read (see its tail), so it is bounded by what
+//     actually exists. The REFUSALS a prober generates are remembered
+//     separately, in the explicitly bounded negative cache (markMiss), so a
+//     probe costs a bucket GET at most once per TTL per app rather than once
+//     per request.
 //   - entries/*.json and blobs/* are IMMUTABLE and unbounded in number
 //     (an entry per append, blobs up to ledger.MaxBlob each), so they are
 //     NOT cached in this process at all: a direct store read plus a
@@ -189,13 +234,25 @@ func (h *statusHandler) serveLedger(w http.ResponseWriter, r *http.Request, p st
 	}
 	sqid, app := parts[1], parts[2]
 
-	mb, _, err := h.get(r.Context(), ledger.ManifestKey(sqid, app), "application/json")
+	// The negative half of the gate, checked BEFORE the store: a miss is
+	// never recorded by get (it only caches successful reads), and
+	// status-kind responses never enter the shared response cache, so
+	// without this every probe at a made-up account/app costs one bucket GET
+	// — and the prober writes the path.
+	mkey := ledger.ManifestKey(sqid, app)
+	if h.missFresh(mkey) {
+		http.NotFound(w, r)
+		return
+	}
+	mb, _, err := h.get(r.Context(), mkey, "application/json")
 	if err != nil {
+		h.markMiss(mkey)
 		http.NotFound(w, r) // fail-closed: no readable manifest = not public
 		return
 	}
 	var m ledger.Manifest
 	if err := json.Unmarshal(mb, &m); err != nil || !m.Public {
+		h.markMiss(mkey)
 		http.NotFound(w, r)
 		return
 	}

@@ -7,10 +7,12 @@ package edge
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -364,6 +366,122 @@ func TestLedgerCacheClasses(t *testing.T) {
 	}
 	if rr := getStatus(t, h, entryPath); rr.Code != http.StatusNotFound {
 		t.Errorf("removed entry = %d, want 404 (nothing cached in-process)", rr.Code)
+	}
+}
+
+// countingStore records how many times each key is read, so a test can
+// assert what a request COST rather than only what it answered.
+type countingStore struct {
+	release.Store
+	mu   sync.Mutex
+	gets map[string]int
+}
+
+func newCountingStore(st release.Store) *countingStore {
+	return &countingStore{Store: st, gets: make(map[string]int)}
+}
+
+func (c *countingStore) Get(ctx context.Context, key string) ([]byte, string, error) {
+	c.mu.Lock()
+	c.gets[key]++
+	c.mu.Unlock()
+	return c.Store.Get(ctx, key)
+}
+
+func (c *countingStore) count(key string) int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.gets[key]
+}
+
+// TestLedgerManifestMissesAreNegativeCached: status-kind routes are exempt
+// from the shared response cache, and get() only records an entry after a
+// SUCCESSFUL read — so without a negative cache every anonymous request to
+// /ledgers/<random>/<random>/x/HEAD.json costs exactly one bucket GET, and a
+// stranger with a loop is billing the deployment one S3 request per packet.
+// The decision "no readable public manifest here" is cached for the same 60s
+// the positive answer is.
+func TestLedgerManifestMissesAreNegativeCached(t *testing.T) {
+	st := newCountingStore(release.NewDirStore(t.TempDir()))
+	h := newStatusHandler(st)
+	h.ttl = 50 * time.Millisecond
+	fakeNow := time.Now()
+	h.now = func() time.Time { return fakeNow }
+
+	key := ledger.ManifestKey("nope", "nothing")
+	for i := range 5 {
+		if rr := getStatus(t, h, "/ledgers/nope/nothing/carbon/HEAD.json"); rr.Code != http.StatusNotFound {
+			t.Fatalf("probe %d = %d, want 404", i, rr.Code)
+		}
+	}
+	if got := st.count(key); got != 1 {
+		t.Fatalf("%s was read %d times for 5 probes, want 1 (the miss must be cached)", key, got)
+	}
+
+	// Different objects under the SAME app share the one decision — the
+	// gate is the app's manifest, so walking an app's key space is not a way
+	// around it.
+	for _, p := range []string{
+		"/ledgers/nope/nothing/ledgers.json",
+		"/ledgers/nope/nothing/carbon/entries/20260101T000000Z-000000000000.json",
+		"/ledgers/nope/nothing/carbon/blobs/" + ledger.SHA256Hex([]byte("x")),
+	} {
+		if rr := getStatus(t, h, p); rr.Code != http.StatusNotFound {
+			t.Fatalf("GET %s = %d, want 404", p, rr.Code)
+		}
+	}
+	if got := st.count(key); got != 1 {
+		t.Fatalf("%s was read %d times, want still 1", key, got)
+	}
+
+	// Past the TTL the decision is re-taken — publishing an app takes effect
+	// within one tick, exactly like the positive cache's staleness bound.
+	fakeNow = fakeNow.Add(51 * time.Millisecond)
+	if rr := getStatus(t, h, "/ledgers/nope/nothing/carbon/HEAD.json"); rr.Code != http.StatusNotFound {
+		t.Fatalf("post-TTL probe = %d, want 404", rr.Code)
+	}
+	if got := st.count(key); got != 2 {
+		t.Fatalf("%s read %d times after the TTL expired, want 2", key, got)
+	}
+
+	// A non-public app is the same cached decision: the manifest read that
+	// answered it is itself cached, so neither costs a second GET.
+	seedLedger(t, st, false)
+	pkey := ledger.ManifestKey("bab", "platform")
+	before := st.count(pkey)
+	for range 3 {
+		if rr := getStatus(t, h, "/ledgers/bab/platform/carbon/HEAD.json"); rr.Code != http.StatusNotFound {
+			t.Fatalf("private app = %d, want 404", rr.Code)
+		}
+	}
+	if got := st.count(pkey) - before; got > 1 {
+		t.Fatalf("a private app cost %d manifest reads for 3 probes, want at most 1", got)
+	}
+}
+
+// TestLedgerMissCacheIsBounded: the attacker picks the account and app path
+// segments, so the set of distinct manifest keys a prober can name is
+// unbounded — a negative cache that grew with it would be the memory
+// exhaustion the immutable classes are deliberately uncached to avoid,
+// reintroduced through the back door.
+func TestLedgerMissCacheIsBounded(t *testing.T) {
+	st := release.NewDirStore(t.TempDir())
+	h := newStatusHandler(st)
+	for i := range statusMissCacheMax * 3 {
+		p := fmt.Sprintf("/ledgers/acct%d/app%d/carbon/HEAD.json", i, i)
+		if rr := getStatus(t, h, p); rr.Code != http.StatusNotFound {
+			t.Fatalf("probe %d = %d, want 404", i, rr.Code)
+		}
+	}
+	h.mu.Lock()
+	n := len(h.misses)
+	h.mu.Unlock()
+	if n > statusMissCacheMax {
+		t.Fatalf("negative cache holds %d entries, over the %d bound", n, statusMissCacheMax)
+	}
+	// The positive cache is untouched by any of it: nothing was ever read.
+	if keys := cacheKeys(h); len(keys) != 0 {
+		t.Fatalf("probing populated the positive cache: %v", keys)
 	}
 }
 

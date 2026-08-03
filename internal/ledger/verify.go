@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 
 	"github.com/carlosframework/platform/internal/release"
 )
@@ -56,11 +57,23 @@ func Verify(ctx context.Context, get Getter, sqid, app, name string) (VerifyResu
 		return VerifyResult{}, fmt.Errorf("ledger: HEAD corrupt: %w", err)
 	}
 
+	// The walk follows keys the CHAIN supplies (HEAD.json's head_key, then
+	// each entry's prev_key), so those keys are exactly as trustworthy as the
+	// bytes under verification. Pinning them to this ledger's own entries/
+	// prefix is what stops a chain from grafting another ledger's history —
+	// or any other object in the bucket — onto its own and still verifying
+	// clean: every hash would agree, because the hashes are only ever
+	// checked against what the chain itself claims.
+	want := Prefix(sqid, app, name) + "entries/"
+
 	key, wantSHA := head.HeadKey, head.HeadSHA256
 	walked := 0
 	for key != "" {
 		if walked >= head.Count {
 			return VerifyResult{}, fmt.Errorf("ledger: chain longer than HEAD count %d", head.Count)
+		}
+		if !strings.HasPrefix(key, want) {
+			return VerifyResult{}, fmt.Errorf("ledger: %s: chain leaves ledger %q — key is outside %s", key, name, want)
 		}
 		eb, err := get(ctx, key)
 		if err != nil {
@@ -72,6 +85,9 @@ func Verify(ctx context.Context, get Getter, sqid, app, name string) (VerifyResu
 		var e Entry
 		if err := json.Unmarshal(eb, &e); err != nil {
 			return VerifyResult{}, fmt.Errorf("ledger: %s corrupt: %w", key, err)
+		}
+		if e.Ledger != name {
+			return VerifyResult{}, fmt.Errorf("ledger: %s: entry names ledger %q, walking %q", key, e.Ledger, name)
 		}
 		key, wantSHA = e.PrevKey, e.PrevSHA256
 		walked++

@@ -1364,20 +1364,29 @@ func TestAPISessionLedgerList(t *testing.T) {
 	}
 }
 
+// TestAPISessionLedgerPublish: publish is read-modify-write server-side, so
+// the answer is the RESULTING manifest — the set that is public now, which
+// may name ledgers this request never mentioned. A method that discarded the
+// body would leave the CLI with nothing honest to print.
 func TestAPISessionLedgerPublish(t *testing.T) {
 	var gotPath, gotBody string
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotPath = r.URL.Path
 		b, _ := io.ReadAll(r.Body)
 		gotBody = string(b)
-		w.Write([]byte("{}"))
+		json.NewEncoder(w).Encode(ledger.Manifest{
+			Schema: 1, Public: true, Ledgers: []string{"prompts", "carbon"}, Title: "T"})
 	}))
 	defer ts.Close()
 
 	s := newTestSession(ts.URL)
-	if err := s.ledgerPublish(context.Background(), "acct", "app",
-		ledger.Manifest{Public: true, Ledgers: []string{"carbon"}, Title: "T"}); err != nil {
+	m, err := s.ledgerPublish(context.Background(), "acct", "app",
+		ledger.Manifest{Public: true, Ledgers: []string{"carbon"}, Title: "T"})
+	if err != nil {
 		t.Fatalf("ledgerPublish: %v", err)
+	}
+	if !m.Public || len(m.Ledgers) != 2 || m.Ledgers[1] != "carbon" {
+		t.Fatalf("ledgerPublish = %+v, want the server's RESULTING manifest, not the request", m)
 	}
 	if gotPath != "/api/cli/apps/acct/app/ledgers/publish" {
 		t.Fatalf("path = %q", gotPath)
@@ -1436,6 +1445,24 @@ func TestAPISessionLedgerBlobError(t *testing.T) {
 	_, err := s.ledgerBlob(context.Background(), "acct", "app", "carbon", []byte("x"))
 	if err == nil || !strings.Contains(err.Error(), "4 MiB cap") {
 		t.Fatalf("ledgerBlob error = %v, want the server's 413 message surfaced", err)
+	}
+}
+
+// TestLedgerVerbsOfferNoRegistryFlag: -registry names the local database
+// that resolves an account in DIRECT-bucket mode, and ledgerAPISession
+// refuses direct mode outright (spec §2.3). A ledger verb that advertised
+// -registry would be offering a mode it will then refuse — and the flag
+// would be dead besides, since nothing on this path opens a registry (the
+// requireNoRegistryTouch assertions elsewhere in this file are the other
+// half of that proof).
+func TestLedgerVerbsOfferNoRegistryFlag(t *testing.T) {
+	fs := flag.NewFlagSet("ledger", flag.ContinueOnError)
+	ledgerAccountFlag(fs)
+	if fs.Lookup("account") == nil {
+		t.Fatal("ledger verbs must still take -account")
+	}
+	if f := fs.Lookup("registry"); f != nil {
+		t.Fatalf("ledger verbs register -registry (%q) — direct-bucket mode is refused, not configured", f.Usage)
 	}
 }
 
@@ -1638,7 +1665,10 @@ func TestLedgerPublishVerbAPIMode(t *testing.T) {
 		gotPath = r.URL.Path
 		b, _ := io.ReadAll(r.Body)
 		gotBody = string(b)
-		w.Write([]byte("{}"))
+		// The server's answer names a ledger this call never mentioned:
+		// publish is additive, so the resulting set is bigger than the ask.
+		json.NewEncoder(w).Encode(ledger.Manifest{
+			Schema: 1, Public: true, Ledgers: []string{"prompts", "carbon"}, Title: "Titogo"})
 	}))
 	defer ts.Close()
 	loginTo(t, ts.URL, "vicky@keymail.dev")
@@ -1652,13 +1682,17 @@ func TestLedgerPublishVerbAPIMode(t *testing.T) {
 	if !strings.Contains(gotBody, `"public":true`) || !strings.Contains(gotBody, `"carbon"`) || !strings.Contains(gotBody, `"Titogo"`) {
 		t.Fatalf("publish body = %q", gotBody)
 	}
-	if !strings.Contains(buf.String(), "published titogo: carbon now public") {
-		t.Fatalf("stdout = %q", buf.String())
+	// The line reports the RESULTING public set, not the request's argument
+	// — printing "carbon now public" while prompts is also public is how a
+	// caller ends up believing they unpublished something they didn't.
+	if !strings.Contains(buf.String(), "published titogo: public ledgers now [prompts carbon]") {
+		t.Fatalf("stdout = %q, want the resulting public set", buf.String())
 	}
 }
 
 // TestLedgerPublishVerbUnpublish pins -public=false's own message (an
-// unpublish is not the same act as a publish, and must not read like one).
+// unpublish is not the same act as a publish, and must not read like one),
+// and that it too reports what is left public rather than what was removed.
 func TestLedgerPublishVerbUnpublish(t *testing.T) {
 	useTempCredentials(t)
 	clearDeploymentEnv(t)
@@ -1667,7 +1701,8 @@ func TestLedgerPublishVerbUnpublish(t *testing.T) {
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		b, _ := io.ReadAll(r.Body)
 		gotBody = string(b)
-		w.Write([]byte("{}"))
+		json.NewEncoder(w).Encode(ledger.Manifest{
+			Schema: 1, Public: true, Ledgers: []string{"prompts"}, Title: "Titogo"})
 	}))
 	defer ts.Close()
 	loginTo(t, ts.URL, "vicky@keymail.dev")
@@ -1678,8 +1713,28 @@ func TestLedgerPublishVerbUnpublish(t *testing.T) {
 	if !strings.Contains(gotBody, `"public":false`) {
 		t.Fatalf("publish body = %q, want public:false", gotBody)
 	}
-	if !strings.Contains(buf.String(), "unpublished titogo: carbon no longer public") {
-		t.Fatalf("stdout = %q", buf.String())
+	if !strings.Contains(buf.String(), "unpublished titogo: public ledgers now [prompts]") {
+		t.Fatalf("stdout = %q, want what is still public", buf.String())
+	}
+}
+
+// TestLedgerPublishVerbUnpublishLast: when the last ledger goes, the line
+// says so plainly rather than printing an empty bracket.
+func TestLedgerPublishVerbUnpublishLast(t *testing.T) {
+	useTempCredentials(t)
+	clearDeploymentEnv(t)
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		json.NewEncoder(w).Encode(ledger.Manifest{Schema: 1, Public: false, Title: "Titogo"})
+	}))
+	defer ts.Close()
+	loginTo(t, ts.URL, "vicky@keymail.dev")
+
+	buf := captureStdout(t)
+	runLedgerPublish([]string{"-app", "titogo", "-account", apiTestAccount, "-public=false", "carbon"})
+
+	if !strings.Contains(buf.String(), "unpublished titogo: no public ledgers") {
+		t.Fatalf("stdout = %q, want the emptied-set message", buf.String())
 	}
 }
 

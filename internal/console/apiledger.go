@@ -20,6 +20,7 @@
 package console
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -27,6 +28,7 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -34,6 +36,13 @@ import (
 	"github.com/carlosframework/platform/internal/ledger"
 	"github.com/carlosframework/platform/internal/release"
 )
+
+// ledgerStoreTimeout bounds every store round trip these handlers make, the
+// same 15s its siblings in apicli.go use: a wedged bucket must cost one
+// request 15 seconds, not a console goroutine forever. Each handler derives
+// its own context from the request's, so a client that hangs up still
+// cancels immediately — this only adds a ceiling.
+const ledgerStoreTimeout = 15 * time.Second
 
 // ledgerWriteAllowed is the write budget every ledger WRITE door passes, in
 // the same shape and with the same key as promote/rollback/new-account: the
@@ -104,7 +113,9 @@ func (s *Server) handleAPILedgerAppend(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, http.StatusRequestEntityTooLarge, "payload exceeds the 64 KiB cap")
 		return
 	}
-	a, err := ledger.Append(r.Context(), s.cfg.Releases, acct.Sqid, app, name, addr,
+	ctx, cancel := context.WithTimeout(r.Context(), ledgerStoreTimeout)
+	defer cancel()
+	a, err := ledger.Append(ctx, s.cfg.Releases, acct.Sqid, app, name, addr,
 		in.Payload, time.Now)
 	if err != nil {
 		// Every caller-caused failure has been answered above — an invalid
@@ -128,7 +139,9 @@ func (s *Server) handleAPILedgerHead(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, http.StatusBadRequest, "invalid ledger name")
 		return
 	}
-	b, _, err := s.cfg.Releases.Get(r.Context(), ledger.HeadKey(acct.Sqid, app, name))
+	ctx, cancel := context.WithTimeout(r.Context(), ledgerStoreTimeout)
+	defer cancel()
+	b, _, err := s.cfg.Releases.Get(ctx, ledger.HeadKey(acct.Sqid, app, name))
 	if errors.Is(err, os.ErrNotExist) {
 		http.NotFound(w, r)
 		return
@@ -170,7 +183,9 @@ func (s *Server) handleAPILedgerBlob(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, http.StatusBadRequest, "could not read the request body")
 		return
 	}
-	sha, err := ledger.PutBlob(r.Context(), s.cfg.Releases, acct.Sqid, app, name, body)
+	ctx, cancel := context.WithTimeout(r.Context(), ledgerStoreTimeout)
+	defer cancel()
+	sha, err := ledger.PutBlob(ctx, s.cfg.Releases, acct.Sqid, app, name, body)
 	if err != nil {
 		s.ledgerStoreError(w, fmt.Sprintf("ledger blob %s/%s/%s", acct.Sqid, app, name), err)
 		return
@@ -184,7 +199,9 @@ func (s *Server) handleAPILedgerList(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	m, err := ledger.ReadManifest(r.Context(), s.cfg.Releases, acct.Sqid, app)
+	ctx, cancel := context.WithTimeout(r.Context(), ledgerStoreTimeout)
+	defer cancel()
+	m, err := ledger.ReadManifest(ctx, s.cfg.Releases, acct.Sqid, app)
 	var manifest *ledger.Manifest
 	switch {
 	case err == nil:
@@ -203,7 +220,7 @@ func (s *Server) handleAPILedgerList(w http.ResponseWriter, r *http.Request) {
 	// directory, so the children are exactly the chain names; ledgers.json
 	// is a file at this level, and ListDirs never returns files.
 	prefix := "ledgers/" + acct.Sqid + "/" + app + "/"
-	dirs, err := s.cfg.Releases.ListDirs(r.Context(), prefix)
+	dirs, err := s.cfg.Releases.ListDirs(ctx, prefix)
 	if err != nil {
 		s.ledgerStoreError(w, fmt.Sprintf("ledger list %s/%s", acct.Sqid, app), err)
 		return
@@ -220,6 +237,35 @@ func (s *Server) handleAPILedgerList(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(map[string]any{"manifest": manifest, "ledgers": names})
 }
 
+// maxLedgerTitle bounds Manifest.Title, the one member-supplied string on
+// this API that is served verbatim to the public (ledgers.json, and from
+// there whatever page renders it). 120 bytes is a display title's worth; the
+// cap is here, at the write door, because that is the only place a bound
+// holds for every reader that will ever fetch the object.
+const maxLedgerTitle = 120
+
+// handleAPILedgerPublish is READ-MODIFY-WRITE, per ledger. The manifest is a
+// SET of published ledgers accrued across separate publish calls, and the
+// edge reads that set as an ALLOWLIST (internal/edge/status.go) — so a
+// handler that stored the request's manifest wholesale would silently
+// unpublish every chain the caller didn't name in this one call, while
+// answering success. Hence:
+//
+//   - public:true  — add the named ledgers to the stored set (order kept, no
+//     duplicates), set public, and replace the title only if the request
+//     carries one. Publishing a second chain is not a request to erase the
+//     app's title.
+//   - public:false — remove the named ledgers. public flips off only when
+//     the set empties, so unpublishing one of two chains leaves the other
+//     serving. The title survives: unpublishing is not forgetting.
+//
+// The CAS is ledger.UpdateManifest's, which re-reads and re-applies on a
+// lost race rather than re-putting a stale copy — two contributors
+// publishing two chains at once must end with both published.
+//
+// The response is the RESULTING manifest, not an empty ack: the caller's
+// request said what to change, and only the answer can say what is public
+// now.
 func (s *Server) handleAPILedgerPublish(w http.ResponseWriter, r *http.Request) {
 	addr, acct, app, ok := s.apiAccountApp(w, r)
 	if !ok {
@@ -240,16 +286,58 @@ func (s *Server) handleAPILedgerPublish(w http.ResponseWriter, r *http.Request) 
 			return
 		}
 	}
-	if err := ledger.WriteManifest(r.Context(), s.cfg.Releases, acct.Sqid, app, in); err != nil {
+	title := strings.TrimSpace(in.Title)
+	if len(title) > maxLedgerTitle {
+		jsonError(w, http.StatusBadRequest,
+			fmt.Sprintf("title too long (max %d bytes)", maxLedgerTitle))
+		return
+	}
+
+	// An unpublish against an app with no manifest is a no-op success: there
+	// is nothing to take private, and conjuring a public:false manifest for
+	// an app that never published one would be a write with no meaning.
+	ctx, cancel := context.WithTimeout(r.Context(), ledgerStoreTimeout)
+	defer cancel()
+	if !in.Public {
+		if _, err := ledger.ReadManifest(ctx, s.cfg.Releases, acct.Sqid, app); errors.Is(err, os.ErrNotExist) {
+			w.Header().Set("Content-Type", "application/json")
+			json.NewEncoder(w).Encode(ledger.Manifest{})
+			return
+		}
+	}
+
+	m, err := ledger.UpdateManifest(ctx, s.cfg.Releases, acct.Sqid, app, func(m *ledger.Manifest) {
+		if in.Public {
+			m.Public = true
+			for _, n := range in.Ledgers {
+				if !slices.Contains(m.Ledgers, n) {
+					m.Ledgers = append(m.Ledgers, n)
+				}
+			}
+			if title != "" {
+				m.Title = title
+			}
+			return
+		}
+		m.Ledgers = slices.DeleteFunc(m.Ledgers, func(n string) bool {
+			return slices.Contains(in.Ledgers, n)
+		})
+		if len(m.Ledgers) == 0 {
+			m.Public = false
+		}
+	})
+	if err != nil {
 		s.ledgerStoreError(w, fmt.Sprintf("ledger publish %s/%s", acct.Sqid, app), err)
 		return
 	}
 	// Flipping an app's ledgers public is exactly the kind of act the audit
 	// trail exists for, and the ONLY one on this API that changes what the
 	// world can see — the same trail promote, rollback and ship write to.
+	// The line records the RESULTING state, which is what a reader of the
+	// trail needs to know; the request alone would not say it.
 	s.audit(acct, app, addr, "ledger-publish",
-		"set ledgers public="+strconv.FormatBool(in.Public)+
-			" ["+strings.Join(in.Ledgers, " ")+"] (cli)")
+		"set ledgers public="+strconv.FormatBool(m.Public)+
+			" ["+strings.Join(m.Ledgers, " ")+"] (cli)")
 	w.Header().Set("Content-Type", "application/json")
-	w.Write([]byte("{}"))
+	json.NewEncoder(w).Encode(m)
 }
