@@ -8,6 +8,18 @@
 // hand-staged-file migration hazard by construction. See spec
 // 2026-08-02-exec-config-delivery-design.md.
 //
+// A third eligibility case (issue #18): a TCP-addr exec route (Backing ==
+// "", Socket == "", Addr != "") whose app has opted in via its default
+// bundle's additive "exec_delivery": "file" manifest field
+// (Manifest.ExecDelivery) gets the identical file, materialized with the
+// same layering guarantees, environments-awareness, reap discipline, and
+// mass-removal/path-traversal guards as a socket-exec route — but is
+// NEVER bounced (see syncExecHost and execAddrCandidate): carlos routes
+// to these processes without spawning or owning them, so the restart half
+// belongs to the app's own supervisor. An un-opted TCP-addr route is
+// skipped exactly as before this case existed — see execAddrCandidate and
+// SyncExec's checkOptedIn closure.
+//
 // Resolution mirrors sync.go's exactly — the group is (Account, App,
 // Environment) and a route's bound environment is an overlay on the app's
 // default bundle (environments.go, pipelines design §4a). Only the file
@@ -89,8 +101,60 @@ func SyncExec(ctx context.Context, reg *registry.Registry, s release.Store, priv
 		defaults[ak] = d
 		return d
 	}
+	// optedIn caches the app-level exec_delivery decision so a box with
+	// many TCP-addr routes on one app doesn't cost more than one manifest
+	// read for it (loadDefault's own cache already dedupes the fetch; this
+	// dedupes the value-interpretation, including the unknown-value log,
+	// which must fire at most once per (acct, app) per pass, not once per
+	// route).
+	optedIn := map[appKey]bool{}
+	checkOptedIn := func(acct, app string) bool {
+		ak := appKey{acct, app}
+		if v, done := optedIn[ak]; done {
+			return v
+		}
+		def := loadDefault(acct, app)
+		v := false
+		switch {
+		case def.err != nil, !def.found:
+			// A fetch failure or a genuinely never-configured app both read
+			// as "not opted in" — the difference between them (retry next
+			// pass vs. steady state) doesn't matter here: neither is
+			// consulted below except as a false return, so nothing this
+			// pass does can distinguish them, and nothing needs to.
+			v = false
+		case def.m.ExecDelivery == ExecDeliveryFile:
+			v = true
+		case def.m.ExecDelivery == "":
+			v = false
+		default:
+			// A manifest a NEWER carlos wrote with a value THIS binary
+			// doesn't understand must not brick this box's sync (additive
+			// discipline, CLAUDE.md) — ignore it, loudly, once, and treat
+			// the app as not opted in rather than refusing the whole pass.
+			fmt.Printf("  %s/%s: config: exec_delivery %q in the default bundle is not a value this binary understands — ignoring it (not opted in); upgrade carlos if this is expected\n", acct, app, def.m.ExecDelivery)
+			v = false
+		}
+		optedIn[ak] = v
+		return v
+	}
+	// inScope is the single door both loops below use to decide whether a
+	// route is in scope this pass, and — for the addr shape — that it must
+	// never be bounced. One function so the two loops structurally cannot
+	// diverge on either question (see the "if they ever diverge" comment
+	// on the second loop's map lookup, which depends on the same key
+	// having been computed the same way here).
+	inScope := func(rt registry.Route) (ok, addrShape bool) {
+		if execSyncable(rt) {
+			return true, false
+		}
+		if execAddrCandidate(rt) && checkOptedIn(release.RouteAccount(rt), rt.App) {
+			return true, true
+		}
+		return false, false
+	}
 	for _, rt := range routes {
-		if !execSyncable(rt) {
+		if in, _ := inScope(rt); !in {
 			continue
 		}
 		k := groupKey{release.RouteAccount(rt), rt.App, rt.Environment}
@@ -174,15 +238,16 @@ func SyncExec(ctx context.Context, reg *registry.Registry, s release.Store, priv
 	}
 
 	for _, rt := range routes {
-		if !execSyncable(rt) {
+		in, addrShape := inScope(rt)
+		if !in {
 			continue
 		}
 		k := groupKey{release.RouteAccount(rt), rt.App, rt.Environment}
 		// Insist the group was really resolved rather than taking the map's
 		// zero value: a zero resolution reads as "absent", which on this
-		// path REMOVES the file. The two loops filter on the same
-		// execSyncable today, so this cannot fire — but if they ever
-		// diverge, this turns a silent config deletion into a skip.
+		// path REMOVES the file. The two loops filter through the same
+		// inScope today, so this cannot fire — but if they ever diverge,
+		// this turns a silent config deletion into a skip.
 		r, ok := resolved[k]
 		if !ok {
 			continue
@@ -208,7 +273,18 @@ func SyncExec(ctx context.Context, reg *registry.Registry, s release.Store, priv
 		// resolves through LoadMerged, which errors on a missing bundle
 		// rather than returning nothing). A bound group's key would be
 		// dead in every branch that reads this.
-		syncExecHost(rt, r.m, Key(k.acct, k.app), priv, dataDir, bounce)
+		//
+		// addrShape routes get nil in bounce's place, not the real
+		// closure with a runtime check skipping the call: carlos does not
+		// own an app-supervised process, so there is structurally nothing
+		// to hand syncExecHost that COULD invoke it for this route (issue
+		// #18 design comment) — bounceLogged's existing nil-is-a-no-op
+		// contract does the rest.
+		hostBounce := bounce
+		if addrShape {
+			hostBounce = nil
+		}
+		syncExecHost(rt, r.m, Key(k.acct, k.app), priv, dataDir, hostBounce)
 	}
 	// An empty route list is never authority to delete anything —
 	// registry.Open silently creates an empty database on a wrong path or
@@ -220,16 +296,44 @@ func SyncExec(ctx context.Context, reg *registry.Registry, s release.Store, priv
 	return nil
 }
 
-// execSyncable: lifecycle-managed instances the ACTIVATOR spawns — and
-// therefore whose environment this sweep can actually deliver. Mirrors
-// the unit path's syncable() exclusions, then narrows to exec routes
-// with a socket upstream: addr-upstream routes are proxy-only (the
-// process behind them is externally managed) and unit routes belong to
-// the root adopt path.
-func execSyncable(rt registry.Route) bool {
+// execRouteBase is the lifecycle-managed-instance shape both exec route
+// kinds share: the unit path's syncable() exclusions, narrowed to
+// non-unit backing (unit routes belong to the root adopt path). Neither
+// SyncExec eligibility case on its own — see execSyncable and
+// execAddrCandidate, which each narrow it by upstream shape.
+func execRouteBase(rt registry.Route) bool {
 	return rt.Kind == "instance" && rt.App != "" && !rt.Platform &&
 		(rt.Status == "" || rt.Status == "ready") &&
-		rt.Backing != registry.BackingUnit && rt.Socket != ""
+		rt.Backing != registry.BackingUnit
+}
+
+// execSyncable: lifecycle-managed instances the ACTIVATOR spawns — and
+// therefore whose environment this sweep can actually deliver and whose
+// process it can bounce. Narrows execRouteBase to a socket upstream;
+// unconditionally in scope, opt-in or not (this is the original, PR #16
+// shape).
+func execSyncable(rt registry.Route) bool {
+	return execRouteBase(rt) && rt.Socket != ""
+}
+
+// execAddrCandidate: the TCP-addr exec shape (issue #18) — an
+// app-supervised instance family carlos routes to but neither spawns nor
+// owns the process of (titogo's router fleet is the motivating case:
+// titogo-router + controld own the instance processes, carlos just
+// proxies to 127.0.0.1:<port>). Narrows execRouteBase to an addr upstream
+// with no socket.
+//
+// This predicate is the ROUTE-SHAPE half only — it says nothing about
+// whether the route is actually in scope this pass. Unlike execSyncable,
+// that also requires the app's default bundle to carry "exec_delivery":
+// "file" (Manifest.ExecDelivery): the reader of the file this shape
+// produces is the app's OWN supervisor, not carlos, so writing it for an
+// app that never reads it would be dead weight at best and, if the app's
+// supervisor treats the file's mere presence or mtime as a restart
+// signal, an unwanted bounce at worst. See SyncExec's checkOptedIn/
+// inScope closures, which gate this predicate on that opt-in.
+func execAddrCandidate(rt registry.Route) bool {
+	return execRouteBase(rt) && rt.Socket == "" && rt.Addr != ""
 }
 
 // syncExecHost converges one route's config file. m == nil means the
@@ -241,6 +345,13 @@ func execSyncable(rt registry.Route) bool {
 // key came back absent) and effect (which file got removed) land
 // together on one line, instead of requiring a reader to cross-reference
 // the fetch-side log.
+//
+// bounce may be nil: bounceLogged treats that as "nothing to call", which
+// is how a TCP-addr (issue #18) route's file gets converged or removed
+// exactly like a socket-exec route's — same write/rename/remove path,
+// same logging — while never restarting anything, because carlos does
+// not own that process. The caller (SyncExec) passes nil for those routes
+// structurally, not a flag this function branches on.
 func syncExecHost(rt registry.Route, m *Manifest, key string, priv *ecdh.PrivateKey, dataDir string, bounce func(host string) error) {
 	if rt.Host == "" || rt.Host == "." || rt.Host == ".." || rt.Host != filepath.Base(rt.Host) {
 		fmt.Printf("  %q: not a bare hostname, refusing to derive a config file path from it\n", rt.Host)
