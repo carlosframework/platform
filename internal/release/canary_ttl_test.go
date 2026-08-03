@@ -78,3 +78,39 @@ func TestCanaryExpiredNilPointer(t *testing.T) {
 		t.Error("a nil pointer must not be flagged expired")
 	}
 }
+
+// ---- CanaryAge / FormatCanaryAge (2026-08-03 review, IMPORTANT 2) ---------
+
+// CanaryAge must report time PAST the TTL, not total age — a pointer
+// CanaryTTL+1h old has been expired for about an hour, not 7 days 1 hour.
+func TestCanaryAgeIsTimePastTTLNotTotalAge(t *testing.T) {
+	now := time.Now()
+	p := &ChannelPointer{Channel: "canary/x", PromotedAt: now.Add(-(CanaryTTL + time.Hour))}
+	got := CanaryAge(p, now)
+	if got < 59*time.Minute || got > 61*time.Minute {
+		t.Errorf("CanaryAge = %s, want ~1h (total age minus CanaryTTL, not the 169h total age)", got)
+	}
+}
+
+func TestFormatCanaryAge(t *testing.T) {
+	cases := []struct {
+		d    time.Duration
+		want string
+	}{
+		{0, "<1h"},                // the instant it expires
+		{24 * time.Minute, "<1h"}, // MINOR 7: must not read "0h"
+		{59 * time.Minute, "<1h"},
+		{time.Hour, "1h"},        // review's own example: 7d1h old -> "1h"
+		{90 * time.Minute, "2h"}, // rounds to nearest hour
+		{23 * time.Hour, "23h"},
+		{24 * time.Hour, "1d"},
+		{47 * time.Hour, "1d"}, // deliberate coarseness: truncates, not rounds
+		{8 * 24 * time.Hour, "8d"},
+		{30 * 24 * time.Hour, "30d"},
+	}
+	for _, c := range cases {
+		if got := FormatCanaryAge(c.d); got != c.want {
+			t.Errorf("FormatCanaryAge(%s) = %q, want %q", c.d, got, c.want)
+		}
+	}
+}

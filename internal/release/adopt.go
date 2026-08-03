@@ -38,15 +38,22 @@ type passConfig struct {
 // NagExpiredCanaries opts a Pass/PassFilter call into spec §5's nag: one
 // line per expired canary/* route the call sees, written to w.
 //
-// This belongs to the HOURLY ROOT adopt pass alone — carlos-adopt.service's
-// RunAdopt, which is the only caller that sets it (2026-08-03 review). The
-// same split PR #9's config sync uses, for the same reason: the in-process
-// adoptLoop (hourly + jitter, inside the sandboxed carlos-edge.service) and
-// canaryAdoptLoop (every 2-3 seconds, canary/* routes only — the whole
-// point of which is FAST pickup of a freshly-promoted canary) never set
-// this. An expired canary sitting still on the fast loop would otherwise
-// nag every 2-3 seconds forever; gating it to the hourly root pass keeps
-// the nag journal-friendly — once an hour, not a poll-storm of log lines.
+// DO NOT pass this to a fast/frequent adoption loop. It belongs to the
+// HOURLY ROOT adopt pass ALONE — carlos-adopt.service's RunAdopt
+// (internal/host/agent.go), the only caller that sets it (2026-08-03
+// review), and every future caller must keep it that way. The same split
+// PR #9's config sync uses, for the same reason: the in-process adoptLoop
+// (hourly + jitter, inside the sandboxed carlos-edge.service) and
+// canaryAdoptLoop (every 2-3 SECONDS, canary/* routes only — the whole
+// point of which is fast pickup of a freshly-promoted canary) must NEVER
+// set this. An expired canary sitting still on that fast loop would
+// otherwise nag every 2-3 seconds forever, turning a visibility feature
+// into a journal-flooding one; gating it to the hourly root pass keeps the
+// nag journal-friendly — once an hour, not a poll-storm of log lines. This
+// is enforced by convention (which call sites pass the option), not by the
+// type system — see agent.go's adoptLoop/canaryAdoptLoop for the loud
+// "never add this" comments at the two places it would be easiest to add
+// by accident.
 func NagExpiredCanaries(w io.Writer) PassOption {
 	return func(c *passConfig) { c.nag = w }
 }
@@ -235,8 +242,16 @@ func adoptHost(ctx context.Context, reg *registry.Registry, s Store, optDir stri
 	// the hourly root adopt pass, or an expired canary sitting still would
 	// nag every few seconds forever instead of once an hour.
 	if nag != nil && CanaryExpired(ptr, now) {
+		// FormatCanaryAge(CanaryAge(...)), NOT a raw now.Sub(ptr.PromotedAt):
+		// that would print the pointer's TOTAL age (CanaryAge + CanaryTTL),
+		// overstating how long it's been expired by exactly one lease length
+		// (2026-08-03 review, IMPORTANT 2) — and disagreeing with the
+		// console's badge, which renders the same CanaryAge/FormatCanaryAge
+		// pair (internal/console/ladder.go's canaryExpiry). One formatter,
+		// shared, so the two operator-facing surfaces of this feature cannot
+		// drift apart on what a duration means.
 		fmt.Fprintf(nag, "  %s: canary %s (%s) has been expired %s — still serving, nothing blocked\n",
-			rt.Host, ptr.Channel, ptr.Version, now.Sub(ptr.PromotedAt).Round(time.Hour))
+			rt.Host, ptr.Channel, ptr.Version, FormatCanaryAge(CanaryAge(ptr, now)))
 	}
 	channel := routeChannel(rt)
 	ver := ptr.Version

@@ -205,6 +205,13 @@ func adoptLoop(reg *registry.Registry) {
 	for {
 		time.Sleep(delay)
 		delay = time.Hour + rand.N(10*time.Minute)
+		// DO NOT add release.NagExpiredCanaries(...) to this call. This loop
+		// runs hourly, but it is NOT "the hourly root adopt pass" the option's
+		// own doc comment names — that's RunAdopt (carlos-adopt.service)
+		// below, root-privileged and the one place config sync also runs. Two
+		// hourly callers both nagging would double the log line every hour;
+		// worse, if this loop's cadence ever changes, a nag wired here changes
+		// frequency with it silently. One caller, one nag.
 		if err := release.Pass(ctx, reg, store, pub, optDir, restartRoute); err != nil {
 			log.Printf("agent: adopt pass: %v", err)
 		}
@@ -237,6 +244,12 @@ func canaryAdoptLoop(reg *registry.Registry) {
 	log.Printf("agent: canary adopt loop armed (2s + jitter, canary/* routes only)")
 	for {
 		time.Sleep(2*time.Second + rand.N(time.Second))
+		// DO NOT add release.NagExpiredCanaries(...) to this call, ever. This
+		// is THE loop release.NagExpiredCanaries' doc comment warns about by
+		// name: every 2-3 seconds, canary/* only. An expired canary sitting
+		// still would nag on every single tick — a journal-flooding poll storm
+		// out of what is supposed to be an hourly, easy-to-skim log line. The
+		// nag belongs to RunAdopt (carlos-adopt.service) alone.
 		if err := release.PassFilter(ctx, reg, store, pub, optDir, restartRoute, isCanaryRoute); err != nil {
 			log.Printf("agent: canary adopt pass: %v", err)
 		}

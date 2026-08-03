@@ -44,7 +44,11 @@ type FleetBox struct {
 	AdoptionRunning *bool `json:"adoption_running"`
 	// ExpiredCanaries appears per-box for the same reason AdoptionRunning
 	// does: the fleet-wide sum says something is expired somewhere, this
-	// says on which box, without naming which route.
+	// says on which box, without naming which route. Published in the FEED
+	// only for now — the rendered boxes table deliberately has no column
+	// for it yet (2026-08-03 review, MINOR 4: this comment used to imply
+	// the table showed it; it does not, and adding the column is deferred
+	// until an expired canary has actually been hunted via the feed once).
 	ExpiredCanaries *int `json:"expired_canaries"`
 }
 

@@ -490,12 +490,20 @@ func TestPassFilterDoesNotNagWithoutTheOption(t *testing.T) {
 	}
 }
 
-// TestPassNagsExactlyOnceWithTheOption pins the root path's half: RunAdopt
+// TestPassNagsOncePerExpiredCanaryRoute pins the root path's half: RunAdopt
 // (carlos-adopt.service, hourly) passes NagExpiredCanaries(os.Stdout) to
-// Pass, and that call must print EXACTLY ONE nag line for one expired
-// canary route — journal-friendly, once per hourly pass, not once per host
-// revisit.
-func TestPassNagsExactlyOnceWithTheOption(t *testing.T) {
+// Pass, and that call must print ONE nag line PER EXPIRED CANARY ROUTE it
+// sees — not one per hourly pass regardless of how many routes follow the
+// expired channel. Three routes (two awake, one hibernating — the awake and
+// hibernating lists are walked separately in Pass/PassFilter, so this is
+// also the regression test for "hibernating routes get skipped" and
+// "a route is visited twice") on ONE expired canary channel must produce
+// exactly three lines, each naming its own host.
+//
+// (2026-08-03 review, MINOR 6: this test used to be named
+// TestPassNagsExactlyOnceWithTheOption and only ever exercised one route,
+// so "not once per host revisit" was asserted by name only, never proven.)
+func TestPassNagsOncePerExpiredCanaryRoute(t *testing.T) {
 	s := NewDirStore(t.TempDir())
 	ctx := context.Background()
 	priv, pub := testKeys(t)
@@ -505,18 +513,56 @@ func TestPassNagsExactlyOnceWithTheOption(t *testing.T) {
 	shipRelease(t, s, "bab", "myapp", "v1", adoptPlatform, []byte("build one"))
 	writeBackdatedPointer(t, s, priv, "bab", "myapp", "canary/x", "v1",
 		time.Now().Add(-(CanaryTTL + 30*24*time.Hour)))
+	addRoute(t, reg, "awake-a.example.com", "myapp", "canary/x", false)
+	addRoute(t, reg, "awake-b.example.com", "myapp", "canary/x", false)
+	addRoute(t, reg, "sleepy.example.com", "myapp", "canary/x", true)
+
+	var buf bytes.Buffer
+	if err := Pass(ctx, reg, s, pub, opt, func(string) error { return nil }, NagExpiredCanaries(&buf)); err != nil {
+		t.Fatalf("Pass: %v", err)
+	}
+	out := buf.String()
+	if got := strings.Count(out, "expired"); got != 3 {
+		t.Errorf("nag lines containing \"expired\" = %d, want exactly 3 (one per route, awake and hibernating alike):\n%s", got, out)
+	}
+	for _, host := range []string{"awake-a.example.com", "awake-b.example.com", "sleepy.example.com"} {
+		if !strings.Contains(out, host) {
+			t.Errorf("nag output does not name %s:\n%s", host, out)
+		}
+	}
+}
+
+// TestNagReportsTimePastTTLNotTotalAge pins the 2026-08-03 review's
+// IMPORTANT 2 fix: the nag must report how long PAST CanaryTTL a canary is,
+// not its total age. A pointer promoted CanaryTTL+1h ago has been EXPIRED
+// for about an hour, not 169 hours (7 days 1 hour, its total age) — the
+// second number is real but answers a different question, and printing it
+// under "has been expired" is the bug the review caught. It must also
+// disagree with nothing the console shows for the same pointer
+// (internal/console/ladder_test.go's TestLadderExpiredCanaryIsBadgedWithAge
+// exercises the same release.CanaryAge/FormatCanaryAge pair).
+func TestNagReportsTimePastTTLNotTotalAge(t *testing.T) {
+	s := NewDirStore(t.TempDir())
+	ctx := context.Background()
+	priv, pub := testKeys(t)
+	opt := t.TempDir()
+	reg := testRegistry(t)
+
+	shipRelease(t, s, "bab", "myapp", "v1", adoptPlatform, []byte("build one"))
+	writeBackdatedPointer(t, s, priv, "bab", "myapp", "canary/x", "v1",
+		time.Now().Add(-(CanaryTTL + time.Hour)))
 	addRoute(t, reg, "old-canary.example.com", "myapp", "canary/x", false)
 
 	var buf bytes.Buffer
 	if err := Pass(ctx, reg, s, pub, opt, func(string) error { return nil }, NagExpiredCanaries(&buf)); err != nil {
 		t.Fatalf("Pass: %v", err)
 	}
-	got := strings.Count(buf.String(), "expired")
-	if got != 1 {
-		t.Errorf("nag lines containing \"expired\" = %d, want exactly 1:\n%s", got, buf.String())
+	out := buf.String()
+	if !strings.Contains(out, "1h") {
+		t.Errorf("nag does not say 1h (time past TTL) for a canary expired ~1h ago:\n%s", out)
 	}
-	if !strings.Contains(buf.String(), "old-canary.example.com") {
-		t.Errorf("nag line does not name the route:\n%s", buf.String())
+	if strings.Contains(out, "169h") {
+		t.Errorf("nag reports total age (169h) instead of time past TTL:\n%s", out)
 	}
 }
 

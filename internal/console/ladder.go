@@ -26,7 +26,6 @@ package console
 // remembers deploying. Visibility only — an expired canary keeps serving.
 
 import (
-	"fmt"
 	"sort"
 	"strings"
 	"time"
@@ -281,6 +280,14 @@ func prodWiredCanaryHosts(routes []RouteView) map[string]bool {
 // because expiry is a property of the CHANNEL's PromotedAt — every route
 // following the same canary shares one answer, computed once rather than
 // re-derived per host.
+//
+// Formatting goes through release.CanaryAge + release.FormatCanaryAge —
+// the SAME pair the adopt pass's nag calls (internal/release/adopt.go) —
+// rather than computing a duration here and rendering it locally. That used
+// to be two independent implementations that quietly disagreed by exactly
+// CanaryTTL (2026-08-03 review, IMPORTANT 2): sharing the formatter is what
+// makes "the nag and the badge cannot drift apart" a structural fact
+// instead of a coincidence two people have to keep re-verifying.
 func canaryExpiry(channels []ChannelView, now time.Time) map[string]string {
 	out := map[string]string{}
 	for _, cv := range channels {
@@ -295,19 +302,7 @@ func canaryExpiry(channels []ChannelView, now time.Time) map[string]string {
 		if !release.CanaryExpired(ptr, now) {
 			continue
 		}
-		out[cv.Name] = formatAge(now.Sub(cv.PromotedAt) - release.CanaryTTL)
+		out[cv.Name] = release.FormatCanaryAge(release.CanaryAge(ptr, now))
 	}
 	return out
-}
-
-// formatAge renders a duration coarsely — days once it's at least one full
-// day, hours below that — because "expired 3d ago" is what a reader acts
-// on; nobody needs minute-level precision on a guard rail whose whole point
-// is that nobody was watching the clock.
-func formatAge(d time.Duration) string {
-	d = d.Round(time.Hour)
-	if d < 24*time.Hour {
-		return fmt.Sprintf("%dh", int(d.Hours()))
-	}
-	return fmt.Sprintf("%dd", int(d.Hours())/24)
 }

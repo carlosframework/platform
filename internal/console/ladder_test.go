@@ -8,6 +8,9 @@ package console
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
+	"encoding/base64"
+	"encoding/json"
 	"net/http"
 	"net/url"
 	"strings"
@@ -478,5 +481,58 @@ func TestCanaryExpiryOmitsUnexpiredChannels(t *testing.T) {
 	}
 	if _, ok := got["canary/old"]; !ok {
 		t.Error("an old canary must appear in the expiry map")
+	}
+}
+
+// seedExpiredCanary hand-signs a canary pointer whose lease ran out long
+// ago — every public promotion path stamps the real clock, so forging
+// PromotedAt in the wrapper is the only way to put an EXPIRED canary in
+// front of a console under test (the same technique, for the same reason,
+// as internal/release's writeBackdatedPointer, which is deliberately not
+// exported).
+func seedExpiredCanary(t *testing.T, fx *consoleFixture, app, channel, version string) {
+	t.Helper()
+	p := &release.ChannelPointer{Schema: 1, App: app, Channel: channel,
+		Version: version, PromotedAt: time.Now().Add(-(release.CanaryTTL + 30*24*time.Hour))}
+	payload, err := json.Marshal(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b64 := base64.StdEncoding.EncodeToString(payload)
+	wrapper, err := json.Marshal(struct {
+		Payload string `json:"payload"`
+		Sig     string `json:"sig"`
+	}{b64, base64.StdEncoding.EncodeToString(ed25519.Sign(fx.priv, []byte(b64)))})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fx.rel.Put(context.Background(),
+		release.ChannelKey(release.OpsAccount, app, channel), wrapper, ""); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestLadderPromotesOntoAnExpiredCanary pins spec §5's visibility-only
+// contract at the one surface the release-layer pins cannot reach: the
+// console's promote handler. An expired canary is exactly where the next
+// build lands when work on that branch resumes, and a "this canary expired"
+// gate here — however well-meant a confirmation might look — would turn a
+// guard rail into an obstacle at the moment it is least wanted. (2026-08-03
+// review, IMPORTANT 1: a mutation gating handlePromote on expiry failed
+// zero tests before this one existed.)
+func TestLadderPromotesOntoAnExpiredCanary(t *testing.T) {
+	fx := newConsoleFixture(t)
+	shipVersion(t, fx, "kass", "v8")
+	seedExpiredCanary(t, fx, "kass", "canary/old-branch", "v1")
+	c := signInPaul(t, fx)
+	csrf := sessionToken(t, fx, c)
+
+	status, _, body := postForm(t, c, fx.u("/apps/kass/promote"),
+		url.Values{"csrf": {csrf}, "channel": {"canary/old-branch"}, "version": {"v8"}})
+	if status != http.StatusSeeOther {
+		t.Fatalf("promotion onto an expired canary = %d, want 303:\n%s", status, body)
+	}
+	if p := fx.channelVersion(t, "kass", "canary/old-branch"); p.Version != "v8" {
+		t.Fatalf("expired canary still holds %s — expiry has become a gate", p.Version)
 	}
 }
