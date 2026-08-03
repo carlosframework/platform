@@ -202,6 +202,67 @@ func TestLegacyOnlyAppIsInvisibleToTheRuntime(t *testing.T) {
 	}
 }
 
+// A tripwire only guards the paths a test routes through it, so the ARTIFACT
+// download — the read that puts bytes on a box — gets its own pass. Its
+// fixture is the half-migrated shape that makes the read observable: pointer
+// and manifest qualified (so the pass gets as far as staging), the artifact
+// itself only at the legacy key. A fallback reintroduced in ensureStaged
+// would find those bytes and stage them; qualified-only cannot, so the host
+// is left alone and the pass survives.
+//
+// Without this, a fallback in ensureStaged passes the whole suite.
+func TestAdoptNeverDownloadsALegacyArtifact(t *testing.T) {
+	dir := NewDirStore(t.TempDir())
+	ctx := context.Background()
+	priv, pub := testKeys(t)
+	opt, reg := t.TempDir(), testRegistry(t)
+
+	// Built in a scratch store, then placed key by key: the qualified pointer
+	// and manifest go down as they are, the artifact only in its legacy shape.
+	scratch := NewDirStore(t.TempDir())
+	shipRelease(t, scratch, OpsAccount, "half", "v1", adoptPlatform, []byte("build one"))
+	if err := Promote(ctx, scratch, priv, OpsAccount, "half", "canary/x", "v1"); err != nil {
+		t.Fatal(err)
+	}
+	art := ""
+	keys, err := scratch.List(ctx, AppPrefix(OpsAccount, "half"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, k := range keys {
+		body, _, err := scratch.Get(ctx, k)
+		if err != nil {
+			t.Fatal(err)
+		}
+		dst := k
+		if strings.Contains(k, "/releases/") && !strings.HasSuffix(k, "manifest.json") {
+			art = k
+			dst = LegacyAppPrefix("half") + strings.TrimPrefix(k, AppPrefix(OpsAccount, "half"))
+		}
+		if _, err := dir.Put(ctx, dst, body, ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if art == "" {
+		t.Fatal("fixture: no artifact key found")
+	}
+	if _, _, err := dir.Get(ctx, art); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("fixture: the qualified artifact exists (%v) — the test would prove nothing", err)
+	}
+
+	s := &legacyTripwire{Store: dir, t: t, app: "half"}
+	addRoute(t, reg, "half.example.com", "half", "canary/x", false)
+	if err := Pass(ctx, reg, s, pub, opt, func(string) error { return nil }); err != nil {
+		t.Fatalf("one app's missing artifact must not fail the pass: %v", err)
+	}
+	if _, err := os.Stat(VersionPath(opt, OpsAccount, "v1", "half")); err == nil {
+		t.Error("adopt staged a build whose artifact only exists at the legacy key")
+	}
+	if v, _ := LiveVersion(opt, "half.example.com"); v != "" {
+		t.Errorf("host repointed to %q on a build that was never staged", v)
+	}
+}
+
 // The other half of the bargain: the migration verb's access to legacy keys
 // is EXPLICIT, and outlives the fallback. It is the upgrade path for any
 // deployment arriving from a pre-accounts binary, so it works forever.
@@ -225,6 +286,75 @@ func TestGetMigrationSourceStillReadsLegacy(t *testing.T) {
 		ChannelKey(OpsAccount, "old", "stable"), LegacyChannelKey("old", "stable"))
 	if err != nil || string(body) != "qualified" || usedLegacy {
 		t.Fatalf("qualified must win: body=%q usedLegacy=%v err=%v", body, usedLegacy, err)
+	}
+}
+
+// Promoting an app on a deployment that never migrated must say SO. Left to
+// the ladder, the answer is "stable is entered from beta only, and this build
+// is on no rung yet" — true (nothing qualified means no rung) and entirely
+// beside the point. The operator's actual problem is that this deployment's
+// objects are all at the account-less keys.
+//
+// The test drives it through the tripwire: the distinction is computed from
+// the qualified prefix alone, never by peeking at legacy.
+func TestPromoteOnLadderNamesTheMigrationForAnUnmigratedApp(t *testing.T) {
+	dir := NewDirStore(t.TempDir())
+	ctx := context.Background()
+	priv, _ := testKeys(t)
+	s := &legacyTripwire{Store: dir, t: t, app: "old"}
+
+	// A wholly legacy app, built in a scratch store and copied down.
+	scratch := NewDirStore(t.TempDir())
+	shipRelease(t, scratch, OpsAccount, "old", "v1", adoptPlatform, []byte("build one"))
+	if err := Promote(ctx, scratch, priv, OpsAccount, "old", "stable", "v1"); err != nil {
+		t.Fatal(err)
+	}
+	keys, err := scratch.List(ctx, AppPrefix(OpsAccount, "old"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, k := range keys {
+		body, _, err := scratch.Get(ctx, k)
+		if err != nil {
+			t.Fatal(err)
+		}
+		legacy := LegacyAppPrefix("old") + strings.TrimPrefix(k, AppPrefix(OpsAccount, "old"))
+		if _, err := dir.Put(ctx, legacy, body, ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	_, err = PromoteOnLadder(ctx, s, priv, OpsAccount, "old", "stable", "v1", PromoteOptions{})
+	if err == nil {
+		t.Fatal("promoting an unmigrated app succeeded")
+	}
+	if !strings.Contains(err.Error(), "carlos accounts migrate -app old -from legacy -to bab") {
+		t.Errorf("the refusal does not name the fix:\n%v", err)
+	}
+	if strings.Contains(err.Error(), "no rung yet") {
+		t.Errorf("the ladder answered instead of the migration:\n%v", err)
+	}
+}
+
+// The control for the test above, and the reason the condition is "nothing
+// qualified AT ALL" rather than "no qualified releases": an app that HAS
+// shipped under this account is not unmigrated, however new the target
+// channel is. It gets the ladder's answer, with no migration advice.
+func TestPromoteOnLadderKeepsTheLadderRefusalForAShippedApp(t *testing.T) {
+	s := NewDirStore(t.TempDir())
+	ctx := context.Background()
+	priv, _ := testKeys(t)
+
+	shipRelease(t, s, OpsAccount, "fresh", "v1", adoptPlatform, []byte("build one"))
+	_, err := PromoteOnLadder(ctx, s, priv, OpsAccount, "fresh", "stable", "v1", PromoteOptions{})
+	if err == nil {
+		t.Fatal("a fresh build entered stable directly")
+	}
+	if !strings.Contains(err.Error(), "no rung yet") {
+		t.Errorf("want the ladder's refusal, got:\n%v", err)
+	}
+	if strings.Contains(err.Error(), "accounts migrate") {
+		t.Errorf("a shipped app was told to migrate:\n%v", err)
 	}
 }
 

@@ -499,7 +499,13 @@ func Promote(ctx context.Context, s Store, priv ed25519.PrivateKey, acct, app, c
 	// FIRST promote here and its history does not come forward — carrying
 	// history across the two key spaces is `accounts migrate`'s job, not a
 	// side effect of the next deploy.
-	cur, etag, err := s.Get(ctx, key)
+	//
+	// GetQualified for uniform plumbing, though the hint it attaches is
+	// DISCARDED below: an absent pointer is the legitimate first promotion of
+	// a fresh channel, and an app that has never been promoted here is not
+	// thereby unmigrated. PromoteOnLadder makes that distinction, where the
+	// whole app's prefix is in view.
+	cur, etag, err := GetQualified(ctx, s, key)
 	var old *ChannelPointer
 	switch {
 	case err == nil:
@@ -602,6 +608,26 @@ func PromoteOnLadder(ctx context.Context, s Store, priv ed25519.PrivateKey, acct
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return res, fmt.Errorf("promote: read %s: %w", ChannelKey(acct, app, channel), err)
+	}
+
+	// An app with NOTHING under its account-qualified prefix cannot be
+	// promoted — Promote needs a shipped manifest there — so refuse now, while
+	// the reason is still nameable. Left to run on, the ladder answers first
+	// with "this build is on no rung yet", which is true (nothing qualified
+	// means no rung) and entirely beside the point on a deployment that
+	// upgraded from a pre-accounts binary and never migrated. Promote's own
+	// read cannot say it either: an absent pointer is the legitimate first
+	// promotion of a fresh channel, so the miss has to stay silent there.
+	//
+	// "Nothing qualified AT ALL" rather than "no qualified releases": an app
+	// that has shipped since accounts landed is not unmigrated, however new
+	// this channel is, and must not be told to migrate. Both readings are
+	// computed from the qualified prefix — no legacy key is touched.
+	if objs, err := s.List(ctx, AppPrefix(acct, app)); err != nil {
+		return res, fmt.Errorf("promote: list %s: %w", AppPrefix(acct, app), err)
+	} else if len(objs) == 0 {
+		return res, fmt.Errorf("promote: nothing has ever been shipped to %s under account %s%s",
+			app, acct, migrationHint(AppPrefix(acct, app)))
 	}
 
 	from, err := VersionRung(ctx, s, pub, acct, app, version)

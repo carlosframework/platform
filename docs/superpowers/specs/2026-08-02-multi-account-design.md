@@ -353,16 +353,39 @@ downgraded a live app on the next agent tick.
 
 Neither is a resolution path: nothing falls back, both are named.
 
-**A miss is actionable, in one place.** `release.GetQualified` is the only
-read helper the runtime uses, so the retired fallback has exactly one place
-it could grow back — and its not-found carries one sentence naming
-`carlos accounts migrate -app <app> -from legacy -to <acct>`. It stays
-`os.ErrNotExist`-wrapped so every "has this app ever shipped here" check
+**A miss is actionable, in one place.** Every runtime read of an OBJECT —
+manifest, channel pointer, artifact — goes through `release.GetQualified`, so
+the sentence a miss needs is written once: its not-found names
+`carlos accounts migrate -app <app> -from legacy -to <acct>` and stays
+`os.ErrNotExist`-wrapped, so every "has this app ever shipped here" check
 keeps working. The hint is **unconditional rather than probed**: confirming
 it would mean reading a legacy key on the error path, and "the runtime never
 reads a legacy key" is a property worth holding outright rather than with an
 exception. The wording carries the condition instead, so it stays honest for
 an app that simply has no such channel. Non-app keys get no hint at all.
+
+Two kinds of read do not pass through it, and the claim is stated with them
+rather than around them. **Listings** (`VersionRung`, `carlos channels`, the
+console's channel and release views) call `List` on a qualified prefix; there
+is nothing to fall back to, since a prefix either holds objects or the app has
+none here, and both are answers. **`Promote`'s read-modify-write** calls
+`GetQualified` but discards the hint, because an absent pointer is the
+legitimate first promotion of a fresh channel.
+
+What holds without qualification is the narrower, checkable property: no
+runtime read anywhere builds a legacy key. The **tripwire tests** enforce it
+at the `Store`, not at any one helper — and because a tripwire only guards the
+paths a test routes through it, the two artifact downloads
+(`adopt.ensureStaged`, `edge.ensureExtracted`) each get their own pass. Both
+were mutation-checked: reintroducing a fallback at either site fails its test.
+
+**`carlos promote` says it too.** `PromoteOnLadder` refuses an app with
+nothing at all under its qualified prefix, naming the migration. Without that
+the ladder answers first — "this build is on no rung yet", true and beside the
+point. The condition is *nothing qualified at all*, not *no qualified
+releases*: an app that has shipped since accounts landed is not unmigrated
+however new the channel is. Both readings are computed from the qualified
+prefix; neither touches a legacy key.
 
 **Leftover legacy objects mint nothing and claim nothing.** Reconciliation
 used to read `apps/<app>/…` as "ops, until migrated"; it no longer treats

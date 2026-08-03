@@ -365,6 +365,13 @@ func AccountManifestSqid(key string) (string, bool) {
 // either: an object sitting directly at the app prefix says nothing about
 // ownership. It also returns the app's key prefix, so callers can parse what
 // comes after it without rebuilding it.
+//
+// Requiring a KNOWN sqid also closes a latent bug the old legacy branch hid:
+// a genuinely qualified key whose account had not materialized yet fell
+// through to it and came back as (ops, "<sqid>") — the account's own sqid
+// read as an app NAME, on any box whose account manifests reconcile had not
+// reached. That minted apps out of account ids. Now it returns nothing and
+// the next pass, with the account materialized, reads the key correctly.
 func appKeyOwner(key string, known map[string]bool) (acct, app, prefix string, ok bool) {
 	rest, ok := strings.CutPrefix(key, "apps/")
 	if !ok {

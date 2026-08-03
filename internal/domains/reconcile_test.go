@@ -253,6 +253,50 @@ func TestReconcileMintsNothingForALegacyCanaryPointer(t *testing.T) {
 	}
 }
 
+// PINNED, NOT ENDORSED. A platform-minted canary host stamped with one
+// account while its app's real canary pointer lives under another is removed
+// on the next pass. The stamp is what decides, and a single stray object
+// under the stamped account is enough to hold it there: resolveRouteAccount's
+// first rule is "the row's own account already holds objects: it is right,
+// keep it", so step 1b never re-stamps the row onto the account the pointer
+// is actually under, and the retirement loop then finds no pointer for the
+// (account, app) pair the row names.
+//
+// This shape predates the fallback's retirement — the retirement only changed
+// which pointers count — and a live pre-flight on 2026-08-03 found it does not
+// occur on either fleet: tito's reconcile is inert (no apps domain configured)
+// and the flagship registry holds zero Platform+Canary rows. It is pinned here
+// so the behaviour is known rather than discovered by a deleted host.
+//
+// If it ever does bite, the fix belongs in the STAMPING rule (a row whose
+// stamped account holds no pointer for its own channel is not "right"), never
+// in the retirement loop — softening the loop would strand every genuinely
+// retired canary host forever.
+func TestReconcileRemovesACanaryHostStampedWithTheWrongAccount(t *testing.T) {
+	s, reg := dirStore(t), regWith(t,
+		registry.Route{Host: "blog.kass.test", Kind: "static", App: "blog",
+			Status: "ready", Channel: "stable", Account: "bab"},
+		registry.Route{Host: "pricing.blog.bab.oncarlos.test", Kind: "static", App: "blog",
+			Status: "ready", Channel: "canary/pricing", Platform: true, Canary: true, Account: "bab"},
+	)
+	sqid := writeAccountManifest(t, s, 793481920157, "Kass")
+	// One stray object under ops pins both rows to bab...
+	putKey(t, s, "apps/bab/blog/releases/v1/manifest.json")
+	// ...while the canary pointer the fleet actually follows is the tenant's.
+	putKey(t, s, "apps/"+sqid+"/blog/channels/canary/pricing.json")
+	if err := domains.Reconcile(ctx, s, reg, cfg(t)); err != nil {
+		t.Fatal(err)
+	}
+	if rt, err := reg.Get("pricing.blog.bab.oncarlos.test"); err != nil || rt != nil {
+		t.Errorf("canary route survived: %+v %v — if this now passes, the stamping rule changed; "+
+			"re-read the comment above before deleting this test", rt, err)
+	}
+	// The row that pinned it keeps its stamp, which is the mechanism at work.
+	if src := mustGet(t, reg, "blog.kass.test"); src.Account != "bab" {
+		t.Errorf("source route account = %q, want bab", src.Account)
+	}
+}
+
 // A platform-minted canary host whose pointer only ever existed at the legacy
 // keys is retired like any other pointerless canary. It is the same removal
 // rule, reached because legacy keys stopped counting as live pointers: the

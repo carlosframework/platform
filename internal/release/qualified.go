@@ -59,11 +59,29 @@ var acctRe = regexp.MustCompile(`^[a-z]{3,16}$`)
 // key.
 func ValidAccount(a string) bool { return acctRe.MatchString(a) }
 
-// GetQualified reads an account-qualified key — the ONE read helper the
-// runtime uses, so the retired fallback has exactly one place it could ever
-// grow back. Not-found stays os.ErrNotExist-wrapped (every caller's "has this
-// app ever shipped here" check keeps working) and gains the migration hint
-// below.
+// GetQualified reads an account-qualified key. Not-found stays
+// os.ErrNotExist-wrapped (every caller's "has this app ever shipped here"
+// check keeps working) and gains the migration hint below.
+//
+// It is where every runtime read of an OBJECT goes — manifests, channel
+// pointers, artifacts — so the sentence a miss needs is written once. Two
+// kinds of read do not pass through it, and neither is a place the fallback
+// could grow back:
+//
+//   - LISTINGS (VersionRung, `carlos channels`, the console's channel and
+//     release views) call s.List on a prefix built by ChannelsPrefix or
+//     ReleasesPrefix. There is nothing to fall back to: a prefix either has
+//     objects under it or the app has none here, and both are answers.
+//   - Promote's read-modify-write of a channel pointer calls GetQualified but
+//     DISCARDS the hint, because an absent pointer is the legitimate first
+//     promotion of a fresh channel. PromoteOnLadder supplies the hint from
+//     the whole app's prefix instead, where the distinction is computable.
+//
+// What is true without qualification: no read anywhere in the runtime builds
+// a legacy key. The tripwire tests are what keep that honest, and they guard
+// the store rather than any one helper — the artifact downloads in
+// adopt.ensureStaged and edge.ensureExtracted each get their own pass,
+// because a tripwire only guards the paths a test routes through it.
 //
 // A store error that is not "not found" is returned untouched and never
 // annotated: an unreachable bucket is not an unmigrated app, and pointing an
