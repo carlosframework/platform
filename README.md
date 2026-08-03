@@ -461,30 +461,52 @@ because a flag vocabulary would drift from `internal/caps`'s own.
 
 **Granting a capability** is `carlos route`, per route, per box:
 
+    carlos route -host keymail.dev -backing unit      # first: grants need it
     carlos route -host keymail.dev -grant port:25
     carlos route -host keymail.dev -grant host-role
     carlos route -host keymail.dev -revoke port:25
     carlos route -host keymail.dev -hibernate=false
-    carlos route -host keymail.dev -backing unit
 
-`-grant`/`-revoke` require `-host` and never accept `-app` — a grant is per
-route per box by design, and a bulk grant across every route of an app is
-precisely the operation nobody should be able to type by accident. A
-declared-but-ungranted capability does not fail the app or fail adoption: the
-drop-in simply is not written, and the hourly adopt pass logs one line
-naming the route, the capability, and the exact grant command. `-backing
-unit` is the switch that moves a route from an agent-run exec child onto a
-`carlos-app@<host>` systemd instance — capabilities are honoured only for
-`Kind == "instance"` routes with `Backing == "unit"`; an exec-backed route
-that declares capabilities gets the same advisory treatment and materializes
-nothing until it is switched over (see the design's §5 migration steps).
+Each of `-backing`, `-grant`/`-revoke` and `-hibernate` is its own operation:
+they require `-host` (never `-app` — a bulk grant is precisely the operation
+nobody should be able to type by accident), and none of them combines with
+another, or with `-channel`/`-environment`, in one invocation.
+
+The order above is not cosmetic. **A grant requires unit backing**: a route
+that is not a `kind=instance`, `backing=unit` row has nothing for a grant to
+materialize into, so `-grant`/`-revoke` are refused there, and grants cannot
+be staged ahead of a migration. `-backing unit` is the switch that moves a
+route from an agent-run exec child onto a `carlos-app@<host>` systemd
+instance; an exec-backed route that declares capabilities materializes
+nothing and is advised once per pass until it is switched over (see the
+design's §5 migration steps). Stamping it arms the **hourly**
+`carlos-adopt.timer`, and `carlos adopt` for a `daemon` route enables and
+STARTS the service — so the data copy comes before the stamp, not after it.
+
+A declared-but-ungranted capability does not fail the app or fail adoption:
+the drop-in simply is not written, and the hourly adopt pass logs one line
+naming the route, the capability, and the exact grant command. The mirror
+line is there too — a token this box has granted that the live release no
+longer declares materializes nothing, and is named with the revoke command
+rather than left sitting in the registry looking like live authority.
 
 **Deploy order is pinned**, same rule and reason as scoped signing keys: the
-platform binary that understands a capability name has to be on the box
+platform binaries that understand a capability name have to be on the box
 *before* a release declaring it, never after. An older binary meeting a
 manifest it does not understand refuses the version on that box — not
 staged, not pointed at — rather than materialize a unit missing something
 the app says it needs.
+
+**"Platform binaries" includes the console binary**, and on the flagship that
+is the one that matters: `carlos ship` in API mode posts through the console,
+so the console is what either understands the `capabilities` key or silently
+drops it as an unknown JSON field — storing a manifest that declares nothing,
+which on a box is the instruction to REMOVE the drop-ins. The ship response
+therefore echoes the capability block it stored, and `carlos ship` fails hard
+when it sent a block and gets no echo back ("this console does not understand
+capability declarations — update the console binary first, or ship without
+`-capabilities`"). Update the console before shipping a capability-bearing
+release.
 
 **What refuses vs what leaves alone** — the distinction that matters most:
 
@@ -503,6 +525,7 @@ the app says it needs.
 
 Console gets, at most, a read-only line beside each route's other facts —
 "granted: host-role, port:25" for a route with grants, nothing at all
-otherwise. There is no console UI for granting or revoking; grants stay a
-`carlos route` operation on the box, and nothing about the console's
+otherwise, and only on routes belonging to the account whose page it is.
+There is no console UI for granting or revoking; grants stay a `carlos route`
+operation on the box, and nothing about the console's
 sign-in/session/CSRF/owner gates changes.
