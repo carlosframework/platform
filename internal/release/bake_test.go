@@ -314,3 +314,40 @@ func TestLoadFirstSeenMigrating(t *testing.T) {
 		}
 	})
 }
+
+// TestFirstSeenSaveReplacesFileItCannotWriteInPlace stands in for the real
+// production race (2026-08-03 review, CRITICAL): carlos-edge.service writes
+// this path as user `carlos`, the root adopt one-shot writes it as root —
+// whichever creates the file first locks the other uid out, because an
+// in-place O_TRUNC write needs write permission on the FILE, and a 0644 file
+// owned by the other uid has none for anyone else. A file this process
+// cannot open for writing (0o444, no write bit for anyone, including its own
+// owner) reproduces the same "cannot write in place" shape without needing a
+// second uid: rename(2) only requires write permission on the containing
+// directory, never on the file being replaced, so a Save implemented as
+// temp-file+rename must still succeed here where a truncating write cannot.
+func TestFirstSeenSaveReplacesFileItCannotWriteInPlace(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "clock.json")
+	if err := os.WriteFile(path, []byte("{}"), 0o444); err != nil {
+		t.Fatal(err)
+	}
+	st := LoadFirstSeen(path)
+	st.Observe("acct", "app", "stable", "v1", time.Now())
+	if err := st.Save(); err != nil {
+		t.Fatalf("Save must replace via rename, not an in-place write: %v", err)
+	}
+	if _, err := os.Stat(path + ".tmp"); !os.IsNotExist(err) {
+		t.Fatalf("Save left a temp file behind (stat err: %v)", err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var reloaded FirstSeen
+	if err := json.Unmarshal(raw, &reloaded); err != nil {
+		t.Fatalf("Save produced invalid/partial content: %v", err)
+	}
+	if _, ok := reloaded.Channels[channelClockKey("acct", "app", "stable")]["v1"]; !ok {
+		t.Fatal("observation missing after Save")
+	}
+}

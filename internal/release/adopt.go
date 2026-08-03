@@ -69,6 +69,12 @@ func NagExpiredCanaries(w io.Writer) PassOption {
 // /opt/carlos/channel-first-seen.json keeps every observation (issue #13).
 // Unset, the clock stays at its legacy path — existing tests and callers
 // are unaffected.
+//
+// The migration is durable after the FIRST pass this option is set on a box
+// still on the legacy path: PassFilter forces a Save even when no new
+// channel head was observed, so the new path is fully populated (and the
+// legacy file provably safe to delete) one pass later, not whenever the
+// fleet next happens to see a new head.
 func BakeDir(dir string) PassOption {
 	return func(c *passConfig) { c.bakeDir = dir }
 }
@@ -203,7 +209,12 @@ func PassFilter(ctx context.Context, reg *registry.Registry, s Store, pub ed2551
 	if cfg.bakeDir != "" {
 		bake = LoadFirstSeenMigrating(filepath.Join(cfg.bakeDir, "channel-first-seen.json"), FirstSeenPath(optDir))
 	}
-	changed := false
+	// bake.migrated forces this pass's Save even if nothing new is observed
+	// below: otherwise a changed-gated Save could leave the new path absent
+	// for days on a fleet that happens to see no new channel head, and the
+	// legacy file would look safe to delete long before it actually is (see
+	// LoadFirstSeenMigrating and BakeDir's doc comments, 2026-08-03 review).
+	changed := bake.migrated
 	for k, ptr := range pointers {
 		if ptr != nil && bake.Observe(k.acct, k.app, k.channel, ptr.Version, now) {
 			changed = true

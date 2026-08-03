@@ -78,6 +78,13 @@ type FirstSeen struct {
 	Channels map[string]map[string]time.Time `json:"channels"`
 
 	path string // where Save persists; set by LoadFirstSeen
+
+	// migrated marks a clock LoadFirstSeenMigrating built from its
+	// legacy-fallback branch (the new path didn't exist yet). PassFilter
+	// checks this to force an immediate Save even when Observe reports no
+	// change this pass — see LoadFirstSeenMigrating's doc comment for why
+	// a changed-gated Save alone isn't enough to make the migration durable.
+	migrated bool
 }
 
 // channelClockKey identifies one channel head's clock. The ACCOUNT is part of
@@ -136,10 +143,22 @@ func LoadFirstSeen(path string) *FirstSeen {
 // dir). Save always writes path. The legacy file is never written or
 // deleted: an older binary still running against it keeps a working clock,
 // and this binary simply stops advancing it.
+//
+// The returned clock is marked migrated, which its caller (PassFilter) uses
+// to force that first Save even when nothing new was observed this pass —
+// Save is otherwise changed-gated (bake.go/adopt.go), and a box whose fleet
+// happens to see no new channel head could otherwise run for days with path
+// still absent, still re-reading legacyPath every pass. That window matters
+// because it invites deleting the legacy file as soon as this binary ships,
+// which — before the migrated Save lands — would silently wipe every stable
+// channel's observations and freeze the fleet on a fresh 72h window. Forcing
+// the first Save makes migration complete (path fully populated,
+// legacyPath now provably disposable) after exactly one pass.
 func LoadFirstSeenMigrating(path, legacyPath string) *FirstSeen {
 	if _, err := os.Stat(path); os.IsNotExist(err) {
 		st := LoadFirstSeen(legacyPath)
 		st.path = path
+		st.migrated = true
 		return st
 	}
 	return LoadFirstSeen(path)
@@ -182,13 +201,34 @@ func (st *FirstSeen) Observe(acct, app, channel, version string, now time.Time) 
 	return changed
 }
 
-// Save persists the clock back to the path it was loaded from.
+// Save persists the clock back to the path it was loaded from, via a
+// temp-file-in-the-same-dir + rename — the same co-written-file pattern
+// internal/appconfig/sync.go and syncexec.go already use for /data files
+// more than one uid writes (2026-08-03 review, issue #13): carlos-edge.service
+// runs as `carlos`, the root adopt one-shot runs as root, and BakeDir makes
+// both write this same path. An in-place O_TRUNC write needs write
+// permission on the EXISTING file, so whichever uid creates it first (0644,
+// owned by that uid) locks the other one out — EACCES with nothing to
+// repair the ownership (bootstrap only chowns /data once, at bootstrap).
+// rename(2), by contrast, only requires write permission on the containing
+// directory, which both uids have on /data, so either side can always
+// replace the file — and a crash mid-write leaves the old content intact
+// rather than a torn, half-written file.
 func (st *FirstSeen) Save() error {
 	raw, err := json.MarshalIndent(st, "", "  ")
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(st.path, append(raw, '\n'), 0o644)
+	raw = append(raw, '\n')
+	tmp := st.path + ".tmp"
+	if err := os.WriteFile(tmp, raw, 0o644); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, st.path); err != nil {
+		os.Remove(tmp) // don't leave a stray temp file behind
+		return err
+	}
+	return nil
 }
 
 // EligibleAt is the moment a version first seen at a channel head may be
