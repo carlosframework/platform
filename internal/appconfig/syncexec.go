@@ -501,6 +501,16 @@ func syncExecHost(rt registry.Route, m *Manifest, key string, priv *ecdh.Private
 	// the instance's own <host>.env, the one file here that IS
 	// hand-staged, is a separate file layered on top at spawn and never
 	// read or written by this sweep.
+	// Deliberately NOT run through applyAgentVars (sync.go, spec §7.3):
+	// this is <host>.config.env, one layer under the socket-exec
+	// instance's own <host>.env, and the activator applies withVar/
+	// withoutVars to CARLOS_PURGE at spawn time (backend_exec.go's
+	// Start) — cache-CONDITIONAL, set only when b.Cache != nil. Baking
+	// CARLOS_PURGE=header into this file unconditionally would make the
+	// var dishonest on disk on a cacheless box, the exact failure mode
+	// agent-ownership exists to prevent. The asymmetry with sync.go's
+	// unit path (which does apply it, unconditionally, because cache
+	// construction is unconditional there) is correct; do not "fix" it.
 	rendered, err := RenderEnv(m, priv)
 	if err != nil {
 		fmt.Printf("  %s: render config: %v\n", rt.Host, err)

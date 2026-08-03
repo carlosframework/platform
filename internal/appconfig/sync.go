@@ -367,7 +367,20 @@ func syncHost(rt registry.Route, m *Manifest, defaultMissing bool, priv *ecdh.Pr
 	// CARLOS_PURGE in internal/activator/backend_exec.go's Start) — strip
 	// any tenant-supplied agent-owned vars and append the agent's own.
 	// Deterministic and idempotent (agentvars.go), so the bytes.Equal
-	// check below still short-circuits the steady state.
+	// check below still short-circuits the steady state ON EVERY PASS
+	// AFTER THE FIRST.
+	//
+	// The first pass after this ships is NOT a no-op, though: every
+	// existing <host>.env on the fleet gains this line, so bytes.Equal
+	// fails for every active unit tenant and this pass's restart(rt.Host)
+	// fires for each of them once — hibernated routes are unaffected
+	// (try-restart is a no-op on an inactive unit). That was weighed and
+	// accepted, not overlooked: the var can't take effect without a
+	// restart, unlike syncexec.go's execAddrConfigHeader, which declined
+	// exactly this trade for the socket-exec shape (a comment header
+	// alone isn't worth bouncing every instance on the fleet). Here the
+	// var itself is the payload, so the one-time fleet-wide restart is the
+	// feature landing, not a side effect of it.
 	rendered = applyAgentVars(rendered)
 	if existed && bytes.Equal(cur, rendered) {
 		return // up to date — stay quiet on the periodic tick
