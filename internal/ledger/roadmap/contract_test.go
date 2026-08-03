@@ -40,6 +40,16 @@ func TestRoadmapPayloadKeysAllowlisted(t *testing.T) {
 			t.Fatalf("payload key %q not in the allowlist %v — a new field needs a deliberate allowlist update", k, allowedPayloadKeys)
 		}
 	}
+	// The subset check above only catches an UNEXPECTED key. validFile's
+	// fixture is fully populated (a non-empty top-level note, at least one
+	// item in every counted state's neighbourhood), so every allowed key
+	// must also be PRESENT here — otherwise a field silently dropped from
+	// the wire (e.g. counts or updated) would pass the subset loop clean.
+	for _, w := range allowedPayloadKeys {
+		if _, ok := m[w]; !ok {
+			t.Fatalf("allowlisted key %q not present in the payload: %s", w, raw)
+		}
+	}
 }
 
 // TestRoadmapPayloadHasNoBlobKey pins the design decision (plan rulings

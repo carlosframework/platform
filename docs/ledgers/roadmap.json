@@ -12,13 +12,13 @@
     {
       "title": "Flagship deployment + Kass migration",
       "state": "shipped",
-      "note": "Flagship live in the Keymail AWS account (271376211898); Kass serving production from it.",
+      "note": "Flagship live in the Keymail AWS account; Kass serving production from it.",
       "refs": ["docs/superpowers/plans/2026-08-01-plan-b-flagship-kass.md"]
     },
     {
       "title": "Tito self-hosted",
       "state": "shipped",
-      "note": "Tito production running self-hosted CARLOS in the Tito AWS account (665106592142).",
+      "note": "Tito production running self-hosted CARLOS in the Tito AWS account.",
       "refs": ["docs/superpowers/plans/2026-08-01-plan-c-tito-selfhosted.md"]
     },
     {
