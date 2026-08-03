@@ -740,9 +740,12 @@ func (s *Server) handleAPIShip(w http.ResponseWriter, r *http.Request) {
 		for name, a := range existing.Artifacts {
 			out[name] = map[string]any{"sha256": a.SHA256, "size": a.Size}
 		}
-		writeJSON(w, http.StatusOK, map[string]any{
-			"result": "shipped", "version": ver, "artifacts": out,
-		})
+		body := map[string]any{"result": "shipped", "version": ver, "artifacts": out}
+		// The stored block, not `declared` — they are equal by the check just
+		// above, and echoing what is ON RECORD is the honest answer to "what
+		// did this version end up declaring".
+		addCapabilitiesEcho(body, existing.Capabilities)
+		writeJSON(w, http.StatusOK, body)
 		return
 	}
 
@@ -771,7 +774,43 @@ func (s *Server) handleAPIShip(w http.ResponseWriter, r *http.Request) {
 	for name, a := range artifacts {
 		out[name] = map[string]any{"sha256": a.SHA256, "size": a.Size}
 	}
-	writeJSON(w, http.StatusCreated, map[string]any{
-		"result": "shipped", "version": ver, "artifacts": out,
-	})
+	body := map[string]any{"result": "shipped", "version": ver, "artifacts": out}
+	addCapabilitiesEcho(body, m.Capabilities)
+	writeJSON(w, http.StatusCreated, body)
+}
+
+// addCapabilitiesEcho adds the "capabilities" key to a ship response: the
+// canonical JSON of the block that was actually STORED, or nothing at all when
+// the version declares none.
+//
+// It exists to close the removal signal (2026-08-03 review, I3). `capabilities`
+// is an unknown JSON key to any console built before it existed, and Go's
+// decoder ignores unknown keys — so an un-upgraded console meeting a `carlos
+// ship -capabilities` request drops the block on the floor, writes a manifest
+// that declares NOTHING, and answers 201. On the box that manifest is not
+// "nothing new"; it is a manifest that resolves and declares no capabilities,
+// which is the REMOVAL instruction — converge deletes the drop-ins, and :25
+// comes off a running mail server because a binary somewhere was old. The
+// deploy order in §3b exists to prevent exactly this, and an echo is what
+// makes violating it loud instead of silent: a client that sent a block and
+// gets no echo back knows it is talking to a console that did not understand
+// it, before the release is ever promoted.
+//
+// Additive in the direction that costs nothing: a client that does not read
+// the field is unaffected, and a version with no capabilities carries no key —
+// so the response bytes for every ship the fleet does today are unchanged.
+func addCapabilitiesEcho(body map[string]any, set *caps.Set) {
+	if set == nil {
+		return
+	}
+	b, err := json.Marshal(set)
+	if err != nil {
+		// Unreachable — caps.Set has no custom marshaller — and omitting the
+		// key is the fail-closed direction: a client that sent capabilities
+		// refuses on a missing echo, which is the same verdict it would reach
+		// if this console were the old one.
+		log.Printf("console: api ship: marshal capabilities echo: %v", err)
+		return
+	}
+	body["capabilities"] = json.RawMessage(b)
 }

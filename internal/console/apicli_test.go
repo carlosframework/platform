@@ -1427,3 +1427,74 @@ func TestShipCapabilitiesMatchComparesEncodingsNotStructs(t *testing.T) {
 		t.Fatal("nil and a declared block must not match — adding or removing a block changes the version")
 	}
 }
+
+// TestAPIShipEchoesTheStoredCapabilityBlock is the server half of the removal
+// signal (2026-08-03 review, I3). A console built before `capabilities`
+// existed ignores the unknown key — Go's decoder does that by default — stores
+// a manifest that declares NOTHING, and answers 201; on a box, a manifest that
+// resolves and declares nothing is the REMOVAL instruction, so the drop-ins go
+// and :25 comes off a running mail server. The echo is what lets a client tell
+// the two consoles apart before it promotes anything: this console says back
+// what it stored.
+//
+// Both success paths carry it — the 201 that wrote bytes and the 200 that
+// matched an identical version already on record — because a re-ship is
+// exactly as capable of being answered by an old console as a first ship.
+func TestAPIShipEchoesTheStoredCapabilityBlock(t *testing.T) {
+	fx := newConsoleFixture(t)
+	if _, err := fx.st.CreateAppIn(OpsAccountID, "keymail", "paul@keymail.dev", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	token := cliToken(t, fx, "paul@keymail.dev", "code-ship-echo")
+	payload := randomBytes(t, 128)
+	const block = `{"v":1,"daemon":true,"ports":[{"port":25,"name":"mx"}],"host_role":true}`
+
+	parts := func() []shipPart {
+		return []shipPart{metaPartCaps(t, "echo0001", "binary", block), {name: "linux-arm64", body: payload}}
+	}
+	status, out := postShip(t, fx.ts.URL+"/api/cli/apps/bab/keymail/releases", token, parts())
+	if status != http.StatusCreated {
+		t.Fatalf("ship with capabilities = %d %v", status, out)
+	}
+	want := map[string]any{
+		"v": float64(1), "daemon": true, "host_role": true,
+		"ports": []any{map[string]any{"port": float64(25), "name": "mx"}},
+	}
+	got, _ := out["capabilities"].(map[string]any)
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("201 ship echoed capabilities %v, want %v", out["capabilities"], want)
+	}
+
+	// The identical re-ship: 200, nothing written, and the block STILL echoed —
+	// read back from the stored manifest this time.
+	status, out = postShip(t, fx.ts.URL+"/api/cli/apps/bab/keymail/releases", token, parts())
+	if status != http.StatusOK {
+		t.Fatalf("identical re-ship = %d %v, want 200", status, out)
+	}
+	got, _ = out["capabilities"].(map[string]any)
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("200 re-ship echoed capabilities %v, want %v", out["capabilities"], want)
+	}
+}
+
+// TestAPIShipOmitsTheEchoWhenNothingIsDeclared: a version with no capability
+// block carries no "capabilities" key at all, so the response bytes for every
+// ship the fleet does today are byte-for-byte what they were. Absence is also
+// the honest answer — there is no stored block to echo — and it is what the
+// client keys its refusal off, so a key present-but-null here would defeat the
+// whole check.
+func TestAPIShipOmitsTheEchoWhenNothingIsDeclared(t *testing.T) {
+	fx := newConsoleFixture(t)
+	if _, err := fx.st.CreateAppIn(OpsAccountID, "titogo", "paul@keymail.dev", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	token := cliToken(t, fx, "paul@keymail.dev", "code-ship-noecho")
+	status, out := postShip(t, fx.ts.URL+"/api/cli/apps/bab/titogo/releases", token,
+		[]shipPart{metaPart(t, "echo0002", "binary"), {name: "linux-arm64", body: randomBytes(t, 64)}})
+	if status != http.StatusCreated {
+		t.Fatalf("ship = %d %v", status, out)
+	}
+	if _, ok := out["capabilities"]; ok {
+		t.Fatalf("a capability-free ship echoed a capabilities key: %v", out)
+	}
+}

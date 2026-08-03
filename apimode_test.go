@@ -1274,7 +1274,10 @@ func TestAPISessionShipCarriesCapabilitiesInMeta(t *testing.T) {
 			}
 		}
 		w.WriteHeader(http.StatusCreated)
-		w.Write([]byte(`{"result":"shipped"}`))
+		// A CURRENT console echoes the stored block back (2026-08-03 review,
+		// I3); this verb refuses a success that does not, so the fake has to
+		// behave like the console it stands in for.
+		w.Write([]byte(`{"result":"shipped","capabilities":{"v":1,"daemon":true,"ports":[{"port":25,"name":"mx"}]}}`))
 	}))
 	defer ts.Close()
 
@@ -1297,5 +1300,120 @@ func TestAPISessionShipCarriesCapabilitiesInMeta(t *testing.T) {
 	want := `{"version":"1.2.3","kind":"binary","capabilities":{"v":1,"daemon":true,"ports":[{"port":25,"name":"mx"}]}}`
 	if metaBody != want {
 		t.Fatalf("meta part = %q, want %q", metaBody, want)
+	}
+}
+
+// shipEchoServer is a console stand-in for the capability-echo tests: it
+// accepts any multipart ship and answers 201 with the body given.
+func shipEchoServer(t *testing.T, body string) *httptest.Server {
+	t.Helper()
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mr, err := r.MultipartReader()
+		if err != nil {
+			t.Errorf("request was not multipart: %v", err)
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		for {
+			p, err := mr.NextPart()
+			if err != nil {
+				break
+			}
+			io.Copy(io.Discard, p)
+		}
+		w.WriteHeader(http.StatusCreated)
+		w.Write([]byte(body))
+	}))
+}
+
+// shipTestArtifact writes one throwaway artifact file and returns the files
+// map ship takes.
+func shipTestArtifact(t *testing.T) map[string]string {
+	t.Helper()
+	file := filepath.Join(t.TempDir(), "a")
+	if err := os.WriteFile(file, []byte("A"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return map[string]string{"alpha-amd64": file}
+}
+
+// shipTestCaps is the declaration the echo tests send.
+func shipTestCaps(t *testing.T) *caps.Set {
+	t.Helper()
+	var set *caps.Set
+	if err := json.Unmarshal([]byte(`{"v":1,"daemon":true,"ports":[{"port":25,"name":"mx"}]}`), &set); err != nil {
+		t.Fatal(err)
+	}
+	return set
+}
+
+// TestAPISessionShipAcceptsAMatchingCapabilitiesEcho is the ordinary path: a
+// current console stores what was sent and echoes it, so the ship succeeds.
+// The echo check must not turn every capability-bearing ship into a refusal.
+func TestAPISessionShipAcceptsAMatchingCapabilitiesEcho(t *testing.T) {
+	ts := shipEchoServer(t, `{"result":"shipped","version":"1.2.3","capabilities":{"v":1,"daemon":true,"ports":[{"port":25,"name":"mx"}]}}`)
+	defer ts.Close()
+
+	s := newTestSession(ts.URL)
+	res, err := s.ship(context.Background(), "acct", "app", "1.2.3", "binary", shipTestArtifact(t), shipTestCaps(t))
+	if err != nil {
+		t.Fatalf("ship with a matching echo: %v", err)
+	}
+	if res.NoOp {
+		t.Fatal("a 201 ship must not report NoOp")
+	}
+}
+
+// TestAPISessionShipRefusesAConsoleThatDropsCapabilities is the REMOVAL
+// signal, simulated exactly as an un-upgraded console produces it: the server
+// ignores the unknown "capabilities" key (Go's decoder does this by default),
+// stores a manifest declaring nothing, and answers 201 with no echo. That
+// manifest is the instruction to DELETE the drop-ins on every box — so a 201
+// here has to be a hard failure at the terminal, naming the fix, rather than a
+// success the operator then promotes.
+func TestAPISessionShipRefusesAConsoleThatDropsCapabilities(t *testing.T) {
+	ts := shipEchoServer(t, `{"result":"shipped","version":"1.2.3","artifacts":{}}`)
+	defer ts.Close()
+
+	s := newTestSession(ts.URL)
+	_, err := s.ship(context.Background(), "acct", "app", "1.2.3", "binary", shipTestArtifact(t), shipTestCaps(t))
+	if err == nil {
+		t.Fatal("a console that echoed no capability block was accepted — that is an old console silently dropping the declaration")
+	}
+	if !strings.Contains(err.Error(), "update the console binary") {
+		t.Errorf("refusal does not name the fix: %v", err)
+	}
+}
+
+// TestAPISessionShipRefusesADifferentCapabilitiesEcho: a console that
+// understood the key but stored something else. The STORED block is what boxes
+// converge onto, so a mismatch is refused too, and the message shows both —
+// there is no version of this where the CLI's copy is the one that matters.
+func TestAPISessionShipRefusesADifferentCapabilitiesEcho(t *testing.T) {
+	ts := shipEchoServer(t, `{"result":"shipped","version":"1.2.3","capabilities":{"v":1,"daemon":true}}`)
+	defer ts.Close()
+
+	s := newTestSession(ts.URL)
+	_, err := s.ship(context.Background(), "acct", "app", "1.2.3", "binary", shipTestArtifact(t), shipTestCaps(t))
+	if err == nil {
+		t.Fatal("a console that stored a DIFFERENT capability block was accepted")
+	}
+	for _, want := range []string{"differs", "port", "must not be promoted"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("refusal %q does not mention %q", err, want)
+		}
+	}
+}
+
+// TestAPISessionShipWithoutCapabilitiesNeedsNoEcho: the fleet's ordinary ship
+// sends no block and must not start demanding one back. An echo check that
+// forgot to be conditional would refuse every ship the fleet does today.
+func TestAPISessionShipWithoutCapabilitiesNeedsNoEcho(t *testing.T) {
+	ts := shipEchoServer(t, `{"result":"shipped","version":"1.2.3","artifacts":{}}`)
+	defer ts.Close()
+
+	s := newTestSession(ts.URL)
+	if _, err := s.ship(context.Background(), "acct", "app", "1.2.3", "binary", shipTestArtifact(t), nil); err != nil {
+		t.Fatalf("ship without -capabilities must not require an echo: %v", err)
 	}
 }

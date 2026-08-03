@@ -28,6 +28,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/carlosframework/platform/internal/caps"
@@ -434,13 +435,62 @@ func (s *apiSession) ship(ctx context.Context, account, app, version, kind strin
 	// for bytes actually written, 200 when the request matched an identical
 	// version already on record and nothing new was stored.
 	switch status {
-	case http.StatusCreated:
-		return apiShipResult{NoOp: false}, nil
-	case http.StatusOK:
-		return apiShipResult{NoOp: true}, nil
+	case http.StatusCreated, http.StatusOK:
+		if err := checkCapabilitiesEcho(capsSet, body); err != nil {
+			return apiShipResult{}, err
+		}
+		return apiShipResult{NoOp: status == http.StatusOK}, nil
 	default:
 		return apiShipResult{}, apiErrorFromBody(status, body)
 	}
+}
+
+// checkCapabilitiesEcho is the client half of the removal signal (2026-08-03
+// review, I3), and it is checked on a SUCCESSFUL response because that is the
+// dangerous case.
+//
+// `capabilities` is an unknown JSON key to any console built before the field
+// existed, and Go's decoder ignores unknown keys — so shipping a
+// capability-bearing release through an un-upgraded console succeeds, stores a
+// manifest that declares NOTHING, and says 201. That manifest is not inert on
+// a box: a manifest that resolves and declares nothing is the REMOVAL
+// instruction, so the next converge pass deletes the drop-ins and the app
+// loses its port or its host role. Deploy order (spec §3b: platform binaries —
+// the CONSOLE binary among them — before capability-bearing releases) is what
+// prevents it; this is what makes breaking that order fail loudly at the
+// terminal, before a promote, instead of quietly on a box an hour later.
+//
+// Only when this client SENT a block. A ship with no -capabilities expects no
+// echo, and demanding one would refuse every ordinary ship against a console
+// that has nothing to echo — the exact opposite of failing in the direction
+// that changes nothing.
+//
+// The comparison is between CANONICAL re-marshals, not raw bytes: what matters
+// is whether the console understood the declaration and stored the same one,
+// not how it spaced its JSON.
+func checkCapabilitiesEcho(sent *caps.Set, body []byte) error {
+	if sent == nil {
+		return nil
+	}
+	const updateFirst = "this console does not understand capability declarations — update the console binary first, or ship without -capabilities"
+	var echo struct {
+		Capabilities json.RawMessage `json:"capabilities"`
+	}
+	if err := json.Unmarshal(body, &echo); err != nil || len(echo.Capabilities) == 0 {
+		return fmt.Errorf("ship: the console accepted this release but its response did not echo the capability block back: %s", updateFirst)
+	}
+	var got *caps.Set
+	if err := json.Unmarshal(echo.Capabilities, &got); err != nil || got == nil {
+		return fmt.Errorf("ship: the console echoed a capability block this binary cannot read (%s): %s", strings.TrimSpace(string(echo.Capabilities)), updateFirst)
+	}
+	want, werr := json.Marshal(sent)
+	have, herr := json.Marshal(got)
+	if werr != nil || herr != nil || !bytes.Equal(want, have) {
+		return fmt.Errorf("ship: the console stored a capability block that differs from the one this command sent — sent %s, stored %s. "+
+			"The stored block is what boxes converge onto, so the release must not be promoted; update the console binary and ship again under a new version",
+			want, have)
+	}
+	return nil
 }
 
 // writeFilePart streams one local file into a multipart part named name, so
