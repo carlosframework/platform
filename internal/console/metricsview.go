@@ -80,53 +80,132 @@ const metricsFreshWindow = 5 * time.Minute
 // prefix and reads the path segment right after "boxes/".
 const metricsBoxesPrefix = "metrics/boxes/"
 
+// metricsSweepTimeout bounds one whole bucket sweep: a List plus 48 Gets per
+// box plus the alerts pass. It exists because the sweep no longer runs on the
+// requesting page's context (see LoadMetrics) and so has no deadline of its
+// own to inherit — a store that accepts connections and then hangs would
+// otherwise pin the in-flight flag forever and every later caller with it.
+// Fifteen seconds is far beyond a healthy sweep of a fleet this size and far
+// short of any browser's patience.
+const metricsSweepTimeout = 15 * time.Second
+
 // metricsCache holds the result of the last successful bucket sweep. A
 // failed sweep never reaches here — LoadMetrics returns the error to its
 // caller and leaves the previous (possibly stale-but-valid, possibly zero)
 // cache exactly as it was.
+//
+// mu guards the fields and is deliberately NOT held across the sweep's bucket
+// IO; sweeping/done are what serialise the IO instead, so that a cold sweep
+// delays only the callers that actually need its result rather than every
+// caller that touches the cache. sweeping is true while one goroutine is out
+// at the bucket, and done is the channel it closes when it comes back.
 type metricsCache struct {
-	mu     sync.Mutex
-	at     time.Time
-	boxes  []BoxMetricsView
-	alerts []AlertRow
+	mu       sync.Mutex
+	at       time.Time
+	boxes    []BoxMetricsView
+	alerts   []AlertRow
+	sweeping bool
+	done     chan struct{}
 }
 
 // LoadMetrics reads every box under metrics/boxes/, the raw chunks of the
 // last 48 hours (missing hours skipped silently), and alerts/boxes/*.json,
 // caching the result in-process for 60s so concurrent callers — the
 // dashboard page and every owner's app-metrics page — share one sweep.
+//
+// Two properties matter beyond the cache itself, both learned from the shape
+// this replaced (mutex held across the whole sweep, on the request's own
+// context):
+//
+//   - The cache mutex is never held across bucket IO. Only the goroutine that
+//     actually sweeps is slow; everyone else either takes the cached answer
+//     immediately or waits on the in-flight sweep's channel, and neither
+//     blocks a caller whose cache is fresh. handleApp calls this on every
+//     tenant's app page, so a cold sweep must not become a queue every page
+//     on the console stands in.
+//   - The sweep runs on its own context — context.WithoutCancel of the
+//     caller's, plus metricsSweepTimeout — never the request's. A request
+//     cancelled mid-sweep (a reload, a navigate-away) would otherwise abort
+//     the shared sweep AND, since a failed sweep is never cached, leave the
+//     next request to start from scratch: reload impatiently enough and the
+//     cache never populates at all. The caller's own context still governs
+//     WAITING (a cancelled waiter gives up rather than hanging), it just no
+//     longer governs the sweep.
 func (s *Server) LoadMetrics(ctx context.Context) ([]BoxMetricsView, []AlertRow, error) {
-	s.metricsCache.mu.Lock()
-	defer s.metricsCache.mu.Unlock()
+	c := &s.metricsCache
+	for {
+		c.mu.Lock()
+		if !c.at.IsZero() && time.Since(c.at) < metricsCacheTTL {
+			boxes, alerts := c.boxes, c.alerts
+			c.mu.Unlock()
+			return boxes, alerts, nil
+		}
+		if c.sweeping {
+			// Someone is already at the bucket: wait for their result
+			// rather than duplicating the sweep, then re-check (their
+			// sweep may have failed, in which case this iteration takes
+			// the work over).
+			wait := c.done
+			c.mu.Unlock()
+			select {
+			case <-wait:
+				continue
+			case <-ctx.Done():
+				return nil, nil, ctx.Err()
+			}
+		}
+		c.sweeping = true
+		c.done = make(chan struct{})
+		done := c.done
+		c.mu.Unlock()
 
-	if !s.metricsCache.at.IsZero() && time.Since(s.metricsCache.at) < metricsCacheTTL {
-		return s.metricsCache.boxes, s.metricsCache.alerts, nil
+		boxes, alerts, err := s.sweepAll(ctx)
+
+		c.mu.Lock()
+		if err == nil {
+			// Only a fully successful sweep is cached; a failed one
+			// leaves the previous cache exactly as it was.
+			c.at = time.Now()
+			c.boxes = boxes
+			c.alerts = alerts
+		}
+		c.sweeping = false
+		close(done)
+		c.mu.Unlock()
+
+		if err != nil {
+			return nil, nil, err
+		}
+		return boxes, alerts, nil
 	}
+}
 
-	boxNames, err := s.discoverBoxes(ctx)
+// sweepAll is the bucket half of LoadMetrics: discovery, every box's 48h raw
+// sweep, then the alerts pass, on a context detached from the caller's
+// (WithoutCancel) and bounded by metricsSweepTimeout. It holds no lock — see
+// LoadMetrics's doc comment for why that is the point.
+func (s *Server) sweepAll(ctx context.Context) ([]BoxMetricsView, []AlertRow, error) {
+	sweepCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), metricsSweepTimeout)
+	defer cancel()
+
+	boxNames, err := s.discoverBoxes(sweepCtx)
 	if err != nil {
 		return nil, nil, err
 	}
 
 	views := make([]BoxMetricsView, 0, len(boxNames))
 	for _, box := range boxNames {
-		view, err := s.sweepBox(ctx, box)
+		view, err := s.sweepBox(sweepCtx, box)
 		if err != nil {
 			return nil, nil, err
 		}
 		views = append(views, view)
 	}
 
-	alerts, err := s.sweepAlerts(ctx)
+	alerts, err := s.sweepAlerts(sweepCtx)
 	if err != nil {
 		return nil, nil, err
 	}
-
-	// Only a fully successful sweep is cached — a partial or errored one
-	// falls through to the returns above without ever reaching this line.
-	s.metricsCache.at = time.Now()
-	s.metricsCache.boxes = views
-	s.metricsCache.alerts = alerts
 	return views, alerts, nil
 }
 

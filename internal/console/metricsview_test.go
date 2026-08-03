@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -183,6 +184,121 @@ func TestLoadMetricsEmptyBucket(t *testing.T) {
 	}
 	if len(boxes) != 0 || len(alerts) != 0 {
 		t.Fatalf("boxes=%+v alerts=%+v, want both empty", boxes, alerts)
+	}
+}
+
+// ctxStore is a release.Store that honours its context: every read whose
+// context is already done fails with that context's error. DirStore ignores
+// its ctx entirely (see internal/release/store.go), so a cancelled-caller
+// test built on a bare DirStore would pass vacuously no matter what
+// LoadMetrics does with the context it is handed.
+type ctxStore struct{ release.Store }
+
+func (c ctxStore) Get(ctx context.Context, key string) ([]byte, string, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, "", err
+	}
+	return c.Store.Get(ctx, key)
+}
+
+func (c ctxStore) List(ctx context.Context, prefix string) ([]string, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return c.Store.List(ctx, prefix)
+}
+
+// newCtxMetricsFixture is newMetricsFixture with the server reading through a
+// context-honouring store. The returned release.Store is the raw one, for
+// seeding.
+func newCtxMetricsFixture(t *testing.T) (*Server, release.Store) {
+	t.Helper()
+	st, err := Open(filepath.Join(t.TempDir(), "console.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	rel := release.NewDirStore(filepath.Join(t.TempDir(), "bucket"))
+	srv, err := NewServer(Config{Releases: ctxStore{rel}}, st)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return srv, rel
+}
+
+// seedOneBox writes a single box's chunk with one sample, the minimum a sweep
+// needs to produce a non-empty result.
+func seedOneBox(t *testing.T, rel release.Store, box string) {
+	t.Helper()
+	at := time.Now().UTC().Add(-time.Minute)
+	if err := metrics.WriteRaw(context.Background(), rel, metrics.RawChunk{
+		V: 1, Box: box, Hour: metrics.HourOf(at),
+		Samples: []metrics.Sample{{At: at, Host: metrics.HostSample{CPUFrac: p(0.5)}}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestLoadMetricsSweepSurvivesCancelledCaller pins the review fix: the shared
+// sweep runs on its own context (WithoutCancel + its own timeout), never the
+// request's. Otherwise the first caller to navigate away mid-sweep aborts the
+// sweep every other caller is waiting on, and — since a failed sweep is never
+// cached — the next request starts over, so a page reloaded impatiently can
+// starve the cache indefinitely. A caller whose context is ALREADY cancelled
+// is the extreme of that case and must still get real data.
+func TestLoadMetricsSweepSurvivesCancelledCaller(t *testing.T) {
+	srv, rel := newCtxMetricsFixture(t)
+	seedOneBox(t, rel, "box-a")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	boxes, _, err := srv.LoadMetrics(ctx)
+	if err != nil {
+		t.Fatalf("LoadMetrics with a cancelled caller context: %v — the sweep must not inherit the request's cancellation", err)
+	}
+	if len(boxes) != 1 || boxes[0].Box != "box-a" || boxes[0].CPU == nil || *boxes[0].CPU != 0.5 {
+		t.Fatalf("boxes = %+v, want box-a at 0.5", boxes)
+	}
+}
+
+// TestLoadMetricsConcurrentColdCallers: several callers arriving on a cold
+// cache at once — every tenant's app page plus the dashboard on a console
+// that just restarted — all get the same correct data, whether they coalesce
+// onto one sweep or duplicate it. Run under -race, this is also the guard on
+// the cache fields being written while the lock is released across the IO.
+func TestLoadMetricsConcurrentColdCallers(t *testing.T) {
+	srv, rel := newMetricsFixture(t)
+	seedOneBox(t, rel, "box-a")
+
+	const callers = 4
+	type result struct {
+		boxes []BoxMetricsView
+		err   error
+	}
+	results := make([]result, callers)
+	var start sync.WaitGroup
+	var done sync.WaitGroup
+	start.Add(1)
+	for i := 0; i < callers; i++ {
+		done.Add(1)
+		go func(i int) {
+			defer done.Done()
+			start.Wait()
+			boxes, _, err := srv.LoadMetrics(context.Background())
+			results[i] = result{boxes: boxes, err: err}
+		}(i)
+	}
+	start.Done()
+	done.Wait()
+
+	for i, r := range results {
+		if r.err != nil {
+			t.Fatalf("caller %d: %v", i, r.err)
+		}
+		if len(r.boxes) != 1 || r.boxes[0].Box != "box-a" || r.boxes[0].CPU == nil || *r.boxes[0].CPU != 0.5 {
+			t.Fatalf("caller %d got %+v, want box-a at 0.5", i, r.boxes)
+		}
 	}
 }
 
