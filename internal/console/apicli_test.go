@@ -207,7 +207,12 @@ func TestAPIChannelsHappy(t *testing.T) {
 
 // TestAPIChannelsErrorRow: a channel pointer that fails verification becomes
 // one erroring ROW, not a failed response — the good channel alongside it
-// must still read back intact.
+// must still read back intact. The row's error is the generic
+// "pointer failed verification" sentence, not verifyPointer's own text
+// (issue #26 item 4) — a member's CLI token must not learn anything about
+// WHY a pointer failed from this door; the detail is logged server-side
+// instead (TestAPIChannelsErrorRowHidesGrantDetails pins that against a
+// grant-bearing pointer specifically).
 func TestAPIChannelsErrorRow(t *testing.T) {
 	fx := newConsoleFixture(t)
 	now := time.Now()
@@ -242,8 +247,8 @@ func TestAPIChannelsErrorRow(t *testing.T) {
 	if !ok {
 		t.Fatalf("channels missing the broken row: %v", chans)
 	}
-	if str(t, broken, "error") == "" {
-		t.Fatalf("broken row = %v, want a non-empty error", broken)
+	if want := "pointer failed verification"; str(t, broken, "error") != want {
+		t.Fatalf("broken row error = %q, want the generic %q (not verifyPointer's own text)", str(t, broken, "error"), want)
 	}
 	if _, present := broken["version"]; present {
 		t.Fatalf("broken row = %v, want no version alongside the error", broken)

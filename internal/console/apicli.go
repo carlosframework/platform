@@ -153,7 +153,15 @@ func (s *Server) handleAPIChannels(w http.ResponseWriter, r *http.Request) {
 		name := strings.TrimSuffix(strings.TrimPrefix(k, prefix), ".json")
 		cp, err := release.Channel(ctx, s.cfg.Releases, s.cfg.ReleasePub, acct.Sqid, app, name)
 		if err != nil {
-			out = append(out, map[string]any{"channel": name, "error": err.Error()})
+			// verifyPointer's own text is never handed back here: on a
+			// grant-bearing pointer it names the grant's label and its
+			// minted/expires timestamps (internal/release/grant.go), which a
+			// member's CLI token has no other way to read — the label is
+			// meant for an operator reading a refusal, not a per-row API
+			// field. Logged in full server-side; the row gets the one
+			// generic sentence every failure reason maps to.
+			log.Printf("console: api channels %s/%s channel %s: %v", acct.Sqid, app, name, err)
+			out = append(out, map[string]any{"channel": name, "error": "pointer failed verification"})
 			continue
 		}
 		// rung is always present, "" when the channel name isn't one of the
