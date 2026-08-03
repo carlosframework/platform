@@ -336,8 +336,13 @@ func TestFirstSeenSaveReplacesFileItCannotWriteInPlace(t *testing.T) {
 	if err := st.Save(); err != nil {
 		t.Fatalf("Save must replace via rename, not an in-place write: %v", err)
 	}
-	if _, err := os.Stat(path + ".tmp"); !os.IsNotExist(err) {
-		t.Fatalf("Save left a temp file behind (stat err: %v)", err)
+	// The temp name is minted fresh per attempt (CreateTemp's
+	// "channel-first-seen-*.json"), not a fixed "<path>.tmp" — glob for the
+	// pattern rather than stat-ing one fixed name.
+	if matches, err := filepath.Glob(filepath.Join(filepath.Dir(path), "channel-first-seen-*.json")); err != nil {
+		t.Fatalf("glob for stray temp files: %v", err)
+	} else if len(matches) != 0 {
+		t.Fatalf("Save left a temp file behind: %v", matches)
 	}
 	raw, err := os.ReadFile(path)
 	if err != nil {

@@ -55,7 +55,14 @@ func HoldFor(holds map[string]time.Duration, channel string) time.Duration {
 	return 72 * time.Hour
 }
 
-// FirstSeenPath is where a box persists its bake clock, under its opt dir.
+// FirstSeenPath is the LEGACY bake clock location, under the box's opt dir.
+// It is read-only for every production caller now: BakeDir moved the
+// writable clock to the data dir (issue #13 — the sandboxed edge unit
+// cannot write under optDir, and must not be able to), and
+// LoadFirstSeenMigrating reaches back to this path only to carry an
+// existing box's observations across that move. Nothing in production
+// writes here anymore; a box still on the legacy path only reads it once,
+// on the pass that migrates it.
 func FirstSeenPath(optDir string) string {
 	return filepath.Join(optDir, "channel-first-seen.json")
 }
@@ -214,14 +221,44 @@ func (st *FirstSeen) Observe(acct, app, channel, version string, now time.Time) 
 // directory, which both uids have on /data, so either side can always
 // replace the file — and a crash mid-write leaves the old content intact
 // rather than a torn, half-written file.
+//
+// The temp name is minted fresh per attempt (os.CreateTemp's "channel-
+// first-seen-*.json"), never a fixed "<path>.tmp": two uids can each crash
+// between write and rename, and a fixed name would leave cross-uid residue —
+// a root-owned 0644 leftover that the carlos-uid loop then fails to
+// O_TRUNC-rewrite forever (EACCES, no repair path short of root's next
+// pass), aborting its whole Pass every tick until then. A unique name per
+// attempt means a crash never leaves a temp file another uid's next Save
+// must contend with. CreateTemp also mints its file 0600, which this
+// explicitly widens to 0644 with Chmod BEFORE the rename: a 0600 root:root
+// clock is unreadable by the carlos-uid loop, and LoadFirstSeen turns that
+// read failure into a silently EMPTY clock — not an error, just every
+// channel head baking from "now" again, freezing stable adoption for a
+// fresh 72h. Any failure path removes the temp file rather than leaving it
+// behind for the next Save to trip over.
 func (st *FirstSeen) Save() error {
 	raw, err := json.MarshalIndent(st, "", "  ")
 	if err != nil {
 		return err
 	}
 	raw = append(raw, '\n')
-	tmp := st.path + ".tmp"
-	if err := os.WriteFile(tmp, raw, 0o644); err != nil {
+	f, err := os.CreateTemp(filepath.Dir(st.path), "channel-first-seen-*.json")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	_, writeErr := f.Write(raw)
+	closeErr := f.Close()
+	if writeErr != nil {
+		os.Remove(tmp)
+		return writeErr
+	}
+	if closeErr != nil {
+		os.Remove(tmp)
+		return closeErr
+	}
+	if err := os.Chmod(tmp, 0o644); err != nil {
+		os.Remove(tmp)
 		return err
 	}
 	if err := os.Rename(tmp, st.path); err != nil {

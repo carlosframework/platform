@@ -11,7 +11,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"path/filepath"
 	"runtime"
 	"time"
 
@@ -207,7 +206,7 @@ func PassFilter(ctx context.Context, reg *registry.Registry, s Store, pub ed2551
 	now := time.Now()
 	bake := LoadFirstSeen(FirstSeenPath(optDir))
 	if cfg.bakeDir != "" {
-		bake = LoadFirstSeenMigrating(filepath.Join(cfg.bakeDir, "channel-first-seen.json"), FirstSeenPath(optDir))
+		bake = LoadFirstSeenMigrating(FirstSeenPath(cfg.bakeDir), FirstSeenPath(optDir))
 	}
 	// bake.migrated forces this pass's Save even if nothing new is observed
 	// below: otherwise a changed-gated Save could leave the new path absent
