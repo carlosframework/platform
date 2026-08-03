@@ -73,9 +73,10 @@ file except trivially colocated pairs.
    the fill element (a property, not arbitrary style — the one derived
    value, clamped by the partial's own template logic to 0–100).
 3. **`person`** — avatar initial + name + email link. Keys: `Href`,
-   `Name` (required); `Email`, `Initial` (default: first rune of Name),
-   `Large` (the Show-header size). Avatar is `aria-hidden`; a missing
-   Initial with empty Name renders the dashed empty avatar.
+   `Name` (required); `Email`, `Initial`, `Large` (the Show-header
+   size). Avatar is `aria-hidden`; a missing Initial renders the dashed
+   empty avatar — no first-rune derivation, so a caller states the
+   initial or gets the honest empty state.
 4. **`callout`** — `<div class="rst-callout" data-tone="…">` with a
    vendored inline icon per tone, optional `<strong>` title, body text.
    Keys: `Body` (required), `Title`, `Tone` ∈
@@ -118,8 +119,11 @@ file except trivially colocated pairs.
     `rst-selbox` idiom (each with a per-row `aria-label`).
 13. **`confirm-form`** + colocated **`back-nav`**, **`notice`**,
     **`form-error`** — the destructive-action POST form (`Action`,
-    `Label` required; `Danger`, `Hidden` map, `CancelHref`,
-    `CancelLabel`, hidden-input rendering key-ordered), the ← return
+    `Label` required; `Danger`, `Hidden` as `[][2]string` in caller
+    order — the library's one hidden-input shape; a map was considered
+    and rejected because handing the majority shape to a map-ranging
+    partial destroys the CSRF value silently, `CancelHref`,
+    `CancelLabel`), the ← return
     link (`Href`, `Label`), and the two one-line status/error paragraphs
     (`role="status"` / `role="alert"`). Cancel renders before the
     submit button visually (`order: -1`) regardless of source order.
