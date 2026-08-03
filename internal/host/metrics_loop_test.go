@@ -1,9 +1,11 @@
 package host
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"log"
 	"math"
 	"os"
 	"path/filepath"
@@ -768,5 +770,31 @@ func TestMetricsFlushBackfillLeavesExistingRollupAlone(t *testing.T) {
 	}
 	if got := readHour09().Host["cpu"]; got != sentinel.Host["cpu"] {
 		t.Fatalf("second flush changed hour 09 to %+v", got)
+	}
+}
+
+// TestLogRejectedAlertOverrides: a threshold override that RulesFromEnv
+// rejects (it wants a percent integer, and "0.95" — the fraction the README
+// used to describe — is not one) must not vanish silently. An accepted value
+// and an unset one say nothing.
+func TestLogRejectedAlertOverrides(t *testing.T) {
+	env := map[string]string{
+		"CARLOS_ALERT_DISK_PCT": "0.95", // a fraction: rejected
+		"CARLOS_ALERT_MEM_PCT":  "85",   // accepted
+		// CARLOS_ALERT_CPU_PCT unset
+	}
+	var buf bytes.Buffer
+	prev := log.Writer()
+	log.SetOutput(&buf)
+	defer log.SetOutput(prev)
+
+	logRejectedAlertOverrides(func(k string) string { return env[k] })
+
+	out := buf.String()
+	if !strings.Contains(out, "CARLOS_ALERT_DISK_PCT") {
+		t.Errorf("a rejected override logged nothing: %q", out)
+	}
+	if strings.Contains(out, "CARLOS_ALERT_MEM_PCT") || strings.Contains(out, "CARLOS_ALERT_CPU_PCT") {
+		t.Errorf("an accepted or unset override was logged: %q", out)
 	}
 }

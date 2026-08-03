@@ -368,13 +368,17 @@ for the full design.
   delivery and the console UI channel are unaffected).
 - `CARLOS_ALERT_DISK_PCT` / `CARLOS_ALERT_MEM_PCT` / `CARLOS_ALERT_CPU_PCT` —
   optional threshold overrides for the built-in disk / memory / host-CPU
-  rules, as fractions (0-1).
+  rules, as percent integers 0-100 (e.g. `95`). Anything else is ignored
+  with a log line, and that rule keeps its built-in default.
 
 **Console surfaces:**
 
 - `GET /fleet/metrics` — operator-only dashboard: per-box needles and
-  48-hour sparklines, a per-box per-unit table sortable by CPU/memory, and
-  active alerts at the top.
+  48-hour sparklines, a per-box per-unit table (ordered by CPU, busiest
+  first), and active alerts at the top.
 - A "Resources" section on each app's own page — owner-facing, scoped to
-  that app's own instances only (current CPU/memory/io plus sparklines and
-  daily trends); never host-level totals or other tenants' units.
+  that app's own instances only (current CPU and memory plus 48-hour
+  sparklines); never host-level totals or other tenants' units.
+
+The `days/` rollups are written from the first flush onward but nothing
+renders them yet — they are the history a later trend view will read.

@@ -646,6 +646,29 @@ func realUnitReadings() map[string]unitRaw {
 	return out
 }
 
+// alertPctEnvVars are the percent-integer threshold overrides
+// metrics.RulesFromEnv reads.
+var alertPctEnvVars = []string{"CARLOS_ALERT_DISK_PCT", "CARLOS_ALERT_MEM_PCT", "CARLOS_ALERT_CPU_PCT"}
+
+// logRejectedAlertOverrides says so when one of those is SET but not
+// accepted. RulesFromEnv is pure and silently keeps the default, which is
+// the right behaviour — an operator's typo must never stop the agent — but
+// silence is the wrong report: someone who writes 0.95 (a fraction, the
+// units this took before the README was corrected) would otherwise believe
+// they had lowered the CPU threshold while the box quietly ran on 0.95's
+// rejection and the built-in default.
+func logRejectedAlertOverrides(getenv func(string) string) {
+	for _, name := range alertPctEnvVars {
+		v := getenv(name)
+		if v == "" {
+			continue
+		}
+		if _, ok := metrics.PctFrac(v); !ok {
+			log.Printf("agent: %s=%q ignored: want a percent integer 0-100 (e.g. 95) — keeping the built-in default", name, v)
+		}
+	}
+}
+
 // loadAlertState reads a persisted AlertState from path, falling back to a
 // fresh state for box on anything that isn't a clean read — a missing file
 // (first boot) or a corrupt one (a previous crash mid-write, or a hand
@@ -693,6 +716,7 @@ func metricsLoop() {
 	statePath := filepath.Join(dataDir(), "monitor", "alerts.json")
 	st := loadAlertState(statePath, box)
 	rules := metrics.RulesFromEnv(os.Getenv)
+	logRejectedAlertOverrides(os.Getenv)
 	webhookURL := os.Getenv("CARLOS_ALERT_WEBHOOK")
 
 	log.Printf("agent: metrics loop armed (60s ticks, 5min flush), publishing to bucket %s", bucket)

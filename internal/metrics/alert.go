@@ -35,23 +35,28 @@ func DefaultRules() Rules {
 // CARLOS_ALERT_DISK_PCT, CARLOS_ALERT_MEM_PCT, CARLOS_ALERT_CPU_PCT. An
 // unset, unparsable, or out-of-range (0..100) value keeps the default —
 // deliberately pure (no logging); a caller that wants to log a rejected
-// override does so itself, since this package touches neither stderr nor
-// the OS.
+// override asks PctFrac the same question this does, since this package
+// touches neither stderr nor the OS.
 func RulesFromEnv(getenv func(string) string) Rules {
 	r := DefaultRules()
-	if v, ok := pctFrac(getenv("CARLOS_ALERT_DISK_PCT")); ok {
+	if v, ok := PctFrac(getenv("CARLOS_ALERT_DISK_PCT")); ok {
 		r.DiskFrac = v
 	}
-	if v, ok := pctFrac(getenv("CARLOS_ALERT_MEM_PCT")); ok {
+	if v, ok := PctFrac(getenv("CARLOS_ALERT_MEM_PCT")); ok {
 		r.MemFrac = v
 	}
-	if v, ok := pctFrac(getenv("CARLOS_ALERT_CPU_PCT")); ok {
+	if v, ok := PctFrac(getenv("CARLOS_ALERT_CPU_PCT")); ok {
 		r.CPUFrac = v
 	}
 	return r
 }
 
-func pctFrac(s string) (float64, bool) {
+// PctFrac converts one percent-integer override string ("95") to the
+// fraction Rules holds (0.95), reporting ok=false for empty, unparsable, or
+// out-of-range (0..100) input. Exported so the agent can LOG an override it
+// set but this rejected without either duplicating the rule or dragging
+// stderr into this package.
+func PctFrac(s string) (float64, bool) {
 	if s == "" {
 		return 0, false
 	}

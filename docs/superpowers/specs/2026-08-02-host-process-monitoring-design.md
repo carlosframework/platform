@@ -188,6 +188,15 @@ sample's own timestamp and applies no such cutoff.
 House rendering rules for both views: vendored assets only (Lucide-style
 in-code SVG, no CDN); sparklines drawn from inline data.
 
+Implementation note: v1 renders the 48-hour raw sweep only, on both views.
+The `days/` rollups are written from the first flush onward, but nothing
+reads them yet — the "longer trends from the daily rollups" above and the
+owner "daily trends" are a later task's view, not what ships. Two smaller
+narrowings in the same spirit: the per-unit table is server-sorted by CPU
+descending with no sort control in the page, and owner instance rows carry
+CPU and memory (io is collected and stored per unit, but not rendered on
+the owner view).
+
 Implementation note: a series longer than the sparkline's 240px viewBox is
 downsampled inside `sparkPoints` to at most 240 points via bucket means of
 non-nil values; a bucket with no non-nil samples produces a gap, never a
