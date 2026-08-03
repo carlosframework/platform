@@ -9,12 +9,14 @@ import (
 	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"log"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"text/tabwriter"
 	"time"
@@ -720,13 +722,20 @@ func routeVersionCheck(ctx context.Context, store release.Store, pub ed25519.Pub
 // single-tenant deployment never types it. Reads fall back to the legacy
 // unqualified keys either way, so an unmigrated app keeps working.
 //
-// Returns a thunk rather than the value because resolution has to happen
-// AFTER fs.Parse — and it opens the registry, which a verb that never uses
-// the account should not pay for.
-func accountFlags(fs *flag.FlagSet) func() string {
+// Returns the raw flag value alongside a resolver thunk, rather than the
+// resolved value alone, because resolution has to happen AFTER fs.Parse —
+// and it opens the registry, which a verb that never uses the account should
+// not pay for. The raw pointer exists for API mode (cli.go's four
+// console-API verbs): they must send the -account value verbatim (a
+// developer laptop has no local registry to resolve it against, and the
+// console does its own resolution against the caller's memberships), and
+// reading it straight off this return value keeps that path from being
+// string-coupled to this function's internal flag name the way
+// fs.Lookup("account") would be.
+func accountFlags(fs *flag.FlagSet) (raw *string, resolve func() string) {
 	acct := fs.String("account", "ops", "account (sqid or name) the app belongs to")
 	regPath := fs.String("registry", defaultRegistry(), "registry database (resolves -account)")
-	return func() string { return resolveAccount(*regPath, *acct) }
+	return acct, func() string { return resolveAccount(*regPath, *acct) }
 }
 
 func openStore() release.Store {
@@ -763,7 +772,7 @@ func publicKey() ed25519.PublicKey {
 func runShip(args []string) {
 	fs := flag.NewFlagSet("ship", flag.ExitOnError)
 	app := fs.String("app", "", "app name")
-	acctOf := accountFlags(fs)
+	acctRaw, acctOf := accountFlags(fs)
 	consoleFlag := fs.String("console", "", "console origin to ship through (API mode only; default: the only logged-in one)")
 	kind := fs.String("kind", "binary", "binary | static")
 	ver := fs.String("version", "", "version (git short sha)")
@@ -778,7 +787,9 @@ func runShip(args []string) {
 		log.Fatal(err)
 	}
 	if sess != nil {
-		runShipAPI(sess, fs, *app, *ver, *kind, *target)
+		if err := runShipAPI(sess, acctRaw, fs, *app, *ver, *kind, *target); err != nil {
+			log.Fatal(err)
+		}
 		return
 	}
 
@@ -830,6 +841,13 @@ func runShip(args []string) {
 	fmt.Fprintf(stdout, "shipped %s %s (%d artifacts)\n", *app, *ver, len(files))
 }
 
+// shipTargetRe validates a binary artifact's part name client-side, against
+// the exact shape the server enforces (targetRe, internal/console/apicli.go)
+// — checked here too so a malformed name (a build filename shipped without
+// -target, say) is refused before a single byte crosses the wire, rather
+// than after paying for the whole upload and hitting the server's own 400.
+var shipTargetRe = regexp.MustCompile(`^[a-z0-9]+-[a-z0-9]+$`)
+
 // runShipAPI is runShip's API-mode body: the raw -account flag value goes
 // straight to the console (never acctOf/resolveAccount — there is no local
 // registry to resolve against on a developer laptop). Unlike the direct-mode
@@ -838,47 +856,79 @@ func runShip(args []string) {
 // static release, whose bytes only exist in memory (edge.PackDir's tarball),
 // that means writing them to a scratch temp file first so there is a path to
 // hand over at all.
-func runShipAPI(sess *apiSession, fs *flag.FlagSet, app, ver, kind, target string) {
-	acct := fs.Lookup("account").Value.String()
+//
+// Returns an error rather than calling log.Fatal itself (the caller does
+// that): log.Fatal calls os.Exit immediately, which skips every deferred
+// function — including the static kind's scratch temp file cleanup below,
+// up to 256MiB per invocation. Returning lets that defer actually run on
+// every exit path, fatal or not.
+func runShipAPI(sess *apiSession, acctRaw *string, fs *flag.FlagSet, app, ver, kind, target string) error {
+	acct := *acctRaw
 	files := map[string]string{}
 	if kind == "static" {
 		if fs.NArg() != 1 {
-			log.Fatal("static ship takes exactly one site directory")
+			return errors.New("static ship takes exactly one site directory")
 		}
 		data, err := edge.PackDir(fs.Arg(0))
 		if err != nil {
-			log.Fatal(err)
+			return err
 		}
 		tmp, err := os.CreateTemp("", "carlos-ship-*.tar.gz")
 		if err != nil {
-			log.Fatal(err)
+			return err
 		}
 		defer os.Remove(tmp.Name())
 		if _, err := tmp.Write(data); err != nil {
 			tmp.Close()
-			log.Fatal(err)
+			return err
 		}
 		if err := tmp.Close(); err != nil {
-			log.Fatal(err)
+			return err
 		}
 		files["site.tar.gz"] = tmp.Name()
 	} else if fs.NArg() == 1 {
 		files[target] = fs.Arg(0)
 	} else {
+		// Multiple files: pre-named per target (linux-arm64, linux-amd64,
+		// ...) by basename, exactly like the direct-mode body above.
 		for _, path := range fs.Args() {
 			files[filepath.Base(path)] = path
 		}
 	}
+
+	// Client-side name check, binary kind only (a static release's one part
+	// is always named "site.tar.gz" above, never a caller-supplied name) —
+	// same shape the server enforces, checked here so a bad basename is
+	// named and refused before anything is stat'd or dialed.
+	if kind != "static" {
+		for name, path := range files {
+			if !shipTargetRe.MatchString(name) {
+				return fmt.Errorf("ship: invalid artifact name %q (from %s) — want a GOOS-GOARCH shape like linux-arm64 "+
+					"(pass -target to name a single file explicitly)", name, path)
+			}
+		}
+	}
+
+	// Pre-flight: every artifact path must exist before the console is ever
+	// dialed or a byte moves — a typo'd path must fail clean here, not after
+	// the "using ..." line already printed.
+	for name, path := range files {
+		if _, err := os.Stat(path); err != nil {
+			return fmt.Errorf("ship: artifact %q: %w", name, err)
+		}
+	}
+
 	fmt.Fprintf(stdout, "using %s as %s\n", sess.console, sess.address)
 	res, err := sess.ship(context.Background(), acct, app, ver, kind, files)
 	if err != nil {
-		log.Fatal(err)
+		return err
 	}
 	if res.NoOp {
 		fmt.Fprintf(stdout, "already shipped %s %s — identical content, nothing to do\n", app, ver)
 	} else {
 		fmt.Fprintf(stdout, "shipped %s %s\n", app, ver)
 	}
+	return nil
 }
 
 // runPromote points a channel at a shipped version, with the ladder enforced:
@@ -890,7 +940,7 @@ func runPromote(args []string) {
 	fs := flag.NewFlagSet("promote", flag.ExitOnError)
 	app := fs.String("app", "", "app name")
 	hotfix := fs.Bool("hotfix", false, "bypass the channel ladder (recorded as a hotfix)")
-	acctOf := accountFlags(fs)
+	acctRaw, acctOf := accountFlags(fs)
 	consoleFlag := fs.String("console", "", "console origin to promote through (API mode only; default: the only logged-in one)")
 	fs.Parse(args)
 	if *app == "" || fs.NArg() != 2 {
@@ -912,7 +962,7 @@ func runPromote(args []string) {
 			// flag silently do nothing.
 			log.Fatal("hotfix is an operator act — use the direct path (CARLOS_DEPLOYMENT_BUCKET) or the console")
 		}
-		acct := fs.Lookup("account").Value.String()
+		acct := *acctRaw
 		fmt.Fprintf(stdout, "using %s as %s\n", sess.console, sess.address)
 		res, err := sess.promote(context.Background(), acct, *app, version, channel)
 		if err != nil {
@@ -958,7 +1008,7 @@ func promoteActor() string {
 func runChannels(args []string) {
 	fs := flag.NewFlagSet("channels", flag.ExitOnError)
 	app := fs.String("app", "", "app name")
-	acctOf := accountFlags(fs)
+	acctRaw, acctOf := accountFlags(fs)
 	consoleFlag := fs.String("console", "", "console origin to read through (API mode only; default: the only logged-in one)")
 	fs.Parse(args)
 	if *app == "" {
@@ -970,7 +1020,7 @@ func runChannels(args []string) {
 		log.Fatal(err)
 	}
 	if sess != nil {
-		acct := fs.Lookup("account").Value.String()
+		acct := *acctRaw
 		fmt.Fprintf(stdout, "using %s as %s\n", sess.console, sess.address)
 		chans, err := sess.channels(context.Background(), acct, *app)
 		if err != nil {
@@ -1014,7 +1064,7 @@ func runChannels(args []string) {
 func runRollback(args []string) {
 	fs := flag.NewFlagSet("rollback", flag.ExitOnError)
 	app := fs.String("app", "", "app name")
-	acctOf := accountFlags(fs)
+	acctRaw, acctOf := accountFlags(fs)
 	consoleFlag := fs.String("console", "", "console origin to roll back through (API mode only; default: the only logged-in one)")
 	fs.Parse(args)
 	if *app == "" || fs.NArg() != 1 {
@@ -1026,7 +1076,7 @@ func runRollback(args []string) {
 		log.Fatal(err)
 	}
 	if sess != nil {
-		acct := fs.Lookup("account").Value.String()
+		acct := *acctRaw
 		fmt.Fprintf(stdout, "using %s as %s\n", sess.console, sess.address)
 		if err := sess.rollback(context.Background(), acct, *app, fs.Arg(0)); err != nil {
 			log.Fatal(err)

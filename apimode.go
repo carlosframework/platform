@@ -48,8 +48,22 @@ type apiSession struct {
 //
 // consoleFlag is the verb's -console value ("" meaning "the only one" —
 // pick's ordinary disambiguation rule, unchanged here).
+//
+// An explicit -console alongside either store env is refused outright
+// (design ruling, review round 2026-08-03) rather than silently winning as
+// direct mode: the spec's "the two modes never mix in one invocation" intent
+// (§1) would otherwise be violated invisibly — someone who typed -console
+// meaning it gets bucket access instead, with no signal that their flag was
+// ignored. A BARE env with no -console still wins silently, unchanged: that
+// half of §1 (operators, CI, box-side scripts) is deliberately untouched.
 func resolveMode(consoleFlag string) (*apiSession, error) {
-	if os.Getenv("CARLOS_DEPLOYMENT_BUCKET") != "" || os.Getenv("CARLOS_DEPLOYMENT_DIR") != "" {
+	bucketSet := os.Getenv("CARLOS_DEPLOYMENT_BUCKET") != ""
+	dirSet := os.Getenv("CARLOS_DEPLOYMENT_DIR") != ""
+	if consoleFlag != "" && (bucketSet || dirSet) {
+		return nil, errors.New("-console conflicts with CARLOS_DEPLOYMENT_BUCKET/CARLOS_DEPLOYMENT_DIR " +
+			"— unset the env to use the console, or drop -console")
+	}
+	if bucketSet || dirSet {
 		return nil, nil
 	}
 	cred, err := loggedInCredential(consoleFlag)

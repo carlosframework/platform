@@ -45,8 +45,12 @@ In `ship`, `promote`, `rollback`, `channels` (and nothing else this slice):
   mention `carlos auth login`.
 
 No silent fallback from API mode to direct mode or vice versa: a failed API
-call is a failed command. The `-account` flag keeps its meaning in both
-modes; in API mode the server additionally verifies membership.
+call is a failed command. An explicit `-console` given alongside either store
+env is refused outright (not a silent direct-mode win), for the same reason:
+the two modes must never mix in one invocation, so a `-console` that would
+otherwise be silently ignored fails closed instead. The `-account` flag keeps
+its meaning in both modes; in API mode the server additionally verifies
+membership.
 
 ## §2 API surface (server)
 
