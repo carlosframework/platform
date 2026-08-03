@@ -1201,3 +1201,89 @@ func TestFleetMetricsEmptyState(t *testing.T) {
 		t.Fatalf("empty /fleet/metrics: %d %s", status, body)
 	}
 }
+
+// TestAppPageOwnerMetricsBoundary is Task 12's boundary, end to end: one box
+// carries this owner's unit, ANOTHER tenant's unit, and host-level readings.
+// The owner's app page shows their own instance's numbers and nothing else —
+// no other tenant's unit, no host totals, no box name. A route with no unit
+// data in the sweep (hibernating) renders as asleep, never as zeros.
+func TestAppPageOwnerMetricsBoundary(t *testing.T) {
+	fx := newConsoleFixture(t)
+	fx.addRoute(t, registry.Route{Host: "owned.example.com", Kind: "instance",
+		Status: "ready", App: "kass", Backing: registry.BackingUnit})
+	fx.addRoute(t, registry.Route{Host: "asleep.example.com", Kind: "instance",
+		Status: "ready", App: "kass", Backing: registry.BackingUnit, Hibernate: true})
+
+	ctx := context.Background()
+	at := time.Now().UTC().Add(-5 * time.Minute)
+	if err := metrics.WriteRaw(ctx, fx.rel, metrics.RawChunk{
+		V: 1, Box: "box-secret-a", Hour: metrics.HourOf(at),
+		Samples: []metrics.Sample{{
+			At: at,
+			// Host sentinels chosen so their rendered forms ("78%", "89%",
+			// "44%") cannot collide with any unit number on this page — and
+			// deliberately NOT 0.999, whose "100%" collides with the
+			// layout's own `width: 100%` CSS.
+			Host: metrics.HostSample{CPUFrac: p(0.777), MemFrac: p(0.888), DiskFrac: p(0.444)},
+			Units: map[string]metrics.UnitSample{
+				"carlos-app@owned.example.com.service":        {CPUFrac: p(0.11), MemBytes: pi64(1024)},
+				"carlos-app@other-tenant.example.com.service": {CPUFrac: p(0.55), MemBytes: pi64(4096)},
+			},
+		}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	c := signInPaul(t, fx)
+	status, _, body := get(t, c, fx.u("/apps/kass"))
+	if status != http.StatusOK {
+		t.Fatalf("/apps/kass = %d, want 200: %s", status, body)
+	}
+	for _, want := range []string{
+		"Resources", "owned.example.com", "11%", "1.0 KB",
+		"asleep.example.com", "asleep — no recent readings",
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("app page missing %q in:\n%s", want, body)
+		}
+	}
+	// The boundary: nothing about the other tenant, the host, or the box.
+	for _, forbidden := range []string{
+		"other-tenant", "box-secret-a", // other tenant's unit, the box's name
+		"55%", "4.0 KB", // the other tenant's readings
+		"77.7", "78%", "89%", "44%", // host CPU/mem/disk totals
+	} {
+		if strings.Contains(body, forbidden) {
+			t.Fatalf("app page leaked %q in:\n%s", forbidden, body)
+		}
+	}
+}
+
+// TestAppPageSurvivesMetricsFailure: metrics are decoration. A bucket that
+// fails every read must still leave the owner a fully rendered app page.
+func TestAppPageSurvivesMetricsFailure(t *testing.T) {
+	fx := newConsoleFixture(t)
+	fx.addRoute(t, registry.Route{Host: "owned.example.com", Kind: "instance",
+		Status: "ready", App: "kass", Backing: registry.BackingUnit})
+	fx.srv.cfg.Releases = failingListStore{fx.rel}
+	c := signInPaul(t, fx)
+	status, _, body := get(t, c, fx.u("/apps/kass"))
+	if status != http.StatusOK {
+		t.Fatalf("/apps/kass with a broken metrics read = %d, want 200: %s", status, body)
+	}
+	if !strings.Contains(body, "Domains") {
+		t.Fatalf("app page did not render its normal sections: %s", body)
+	}
+}
+
+// failingListStore fails exactly the List the metrics sweep starts with,
+// leaving every other read (channels, manifests) working — the shape of a
+// bucket permission gap on metrics/ alone.
+type failingListStore struct{ release.Store }
+
+func (s failingListStore) List(ctx context.Context, prefix string) ([]string, error) {
+	if strings.HasPrefix(prefix, "metrics/") {
+		return nil, errors.New("boom")
+	}
+	return s.Store.List(ctx, prefix)
+}

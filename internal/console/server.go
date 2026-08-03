@@ -294,6 +294,11 @@ type page struct {
 	// alerts are the normal, healthy, empty state, not an error.
 	Metrics      []BoxMetricsView
 	MetricAlerts []AlertRow
+
+	// App page, "Resources": this app's OWN instances' unit readings (Task
+	// 12), one row per route host. Nil renders no section at all — metrics
+	// are decoration on this page and must never be the reason it fails.
+	AppMetrics []InstanceMetrics
 }
 
 // IsOwner is the template's one permission question.
@@ -1114,6 +1119,20 @@ func (s *Server) handleApp(w http.ResponseWriter, r *http.Request) {
 	}
 	p.Versions = versions
 	p.Instances = s.instances.Report(r.Context(), views[0].Routes)
+	// Resources: the app's own instances only. The allowlist is built HERE,
+	// from the routes this account's app owns and nothing else — that slice
+	// is the entire tenant boundary on the metrics read, so it must never be
+	// widened to "all routes" or taken from the request. A failed sweep
+	// costs the section, never the page.
+	hosts := make([]string, 0, len(views[0].Routes))
+	for _, rt := range views[0].Routes {
+		hosts = append(hosts, rt.Host)
+	}
+	if am, err := s.OwnerAppMetrics(r.Context(), hosts); err != nil {
+		log.Printf("console: app metrics %s: %v", app, err)
+	} else {
+		p.AppMetrics = am
+	}
 	if events, err := s.store.Events(acct.ID, app, eventsCap); err != nil {
 		log.Printf("console: events %s: %v", app, err)
 	} else {

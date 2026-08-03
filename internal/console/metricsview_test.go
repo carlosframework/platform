@@ -186,6 +186,97 @@ func TestLoadMetricsEmptyBucket(t *testing.T) {
 	}
 }
 
+// TestOwnerAppMetricsEmptyHosts: an app with no routes asks for nothing and
+// gets nothing — empty, no error, and (proven by the poisoned-free fixture
+// having no boxes at all) never an error path the app page has to handle.
+func TestOwnerAppMetricsEmptyHosts(t *testing.T) {
+	srv, _ := newMetricsFixture(t)
+	rows, err := srv.OwnerAppMetrics(context.Background(), nil)
+	if err != nil {
+		t.Fatalf("empty hosts errored: %v", err)
+	}
+	if len(rows) != 0 {
+		t.Fatalf("empty hosts = %+v, want no rows", rows)
+	}
+	rows, err = srv.OwnerAppMetrics(context.Background(), []string{})
+	if err != nil || len(rows) != 0 {
+		t.Fatalf("empty slice = %+v, %v; want no rows, no error", rows, err)
+	}
+}
+
+// TestOwnerAppMetricsFiltersToOwnUnits is the boundary at the function level:
+// one box carries this owner's unit, another tenant's unit, and host-level
+// readings; only the owner's unit row comes back, and a host in the allowlist
+// with no unit data in the sweep comes back as an unknown (nil) row, never
+// zeros and never dropped.
+func TestOwnerAppMetricsFiltersToOwnUnits(t *testing.T) {
+	srv, rel := newMetricsFixture(t)
+	ctx := context.Background()
+	at := time.Now().UTC().Add(-5 * time.Minute)
+	if err := metrics.WriteRaw(ctx, rel, metrics.RawChunk{
+		V: 1, Box: "box-secret-a", Hour: metrics.HourOf(at),
+		Samples: []metrics.Sample{{
+			At:   at,
+			Host: metrics.HostSample{CPUFrac: p(0.777), MemFrac: p(0.888), DiskFrac: p(0.999)},
+			Units: map[string]metrics.UnitSample{
+				"carlos-app@owned.example.com.service":        {CPUFrac: p(0.11), MemBytes: pi64(1024)},
+				"carlos-app@other-tenant.example.com.service": {CPUFrac: p(0.55), MemBytes: pi64(4096)},
+				"carlos-litestream.service":                   {CPUFrac: p(0.66), MemBytes: pi64(8192)},
+			},
+		}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	rows, err := srv.OwnerAppMetrics(ctx, []string{"owned.example.com", "asleep.example.com"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 2 {
+		t.Fatalf("rows = %+v, want exactly 2 (the two allowlisted hosts)", rows)
+	}
+	byHost := map[string]InstanceMetrics{}
+	for _, r := range rows {
+		byHost[r.Host] = r
+	}
+	owned, ok := byHost["owned.example.com"]
+	if !ok {
+		t.Fatalf("owned.example.com missing from %+v", rows)
+	}
+	if owned.CPUFrac == nil || *owned.CPUFrac != 0.11 {
+		t.Fatalf("owned CPU = %v, want 0.11", owned.CPUFrac)
+	}
+	if owned.MemBytes == nil || *owned.MemBytes != 1024 {
+		t.Fatalf("owned mem = %v, want 1024", owned.MemBytes)
+	}
+	if owned.SparkCPU == "" || owned.SparkMem == "" {
+		t.Fatalf("owned sparklines empty: %+v", owned)
+	}
+	if !owned.Reporting() {
+		t.Fatalf("owned should be reporting: %+v", owned)
+	}
+	asleep, ok := byHost["asleep.example.com"]
+	if !ok {
+		t.Fatalf("asleep.example.com dropped instead of rendering as unknown: %+v", rows)
+	}
+	if asleep.CPUFrac != nil || asleep.MemBytes != nil {
+		t.Fatalf("a host with no unit data must be nil (unknown), not zero: %+v", asleep)
+	}
+	if asleep.Reporting() {
+		t.Fatalf("asleep must not report: %+v", asleep)
+	}
+	// Nothing else can enter the view: no other tenant's unit, no non-app
+	// unit, no host row.
+	for _, r := range rows {
+		if r.Host != "owned.example.com" && r.Host != "asleep.example.com" {
+			t.Fatalf("row outside the allowlist: %+v", r)
+		}
+		if r.CPUFrac != nil && (*r.CPUFrac == 0.55 || *r.CPUFrac == 0.66 || *r.CPUFrac == 0.777) {
+			t.Fatalf("row carries another unit's or the host's reading: %+v", r)
+		}
+	}
+}
+
 // TestSparkPointsInvertsYAndSkipsNil pins the coordinate math the brief
 // calls out explicitly: a nil sample contributes no pair at all (not a
 // zero), and a higher fraction plots at a SMALLER y (SVG's y axis points

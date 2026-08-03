@@ -58,6 +58,30 @@
 {{end}}
 {{end}}
 
+{{if .AppMetrics}}
+<h2>Resources</h2>
+<p class="small">CPU and memory for each of this app&#39;s instances, measured on the box it runs on. Sparklines cover the last 48 hours; the memory line is drawn against that instance&#39;s own peak, and the number beside it is the current figure.</p>
+{{range .AppMetrics}}
+{{if .Reporting}}
+<p class="small"><code>{{.Host}}</code></p>
+<section class="tiles" aria-label="{{.Host}} resources">
+  <div class="tile">
+    <h2>CPU</h2>
+    <p class="tile-value">{{pct .CPUFrac}}</p>
+    <svg viewBox="0 0 240 40"><polyline fill="none" stroke="currentColor" points="{{.SparkCPU}}"/></svg>
+  </div>
+  <div class="tile">
+    <h2>Memory</h2>
+    <p class="tile-value">{{bytesOrDash .MemBytes}}</p>
+    <svg viewBox="0 0 240 40"><polyline fill="none" stroke="currentColor" points="{{.SparkMem}}"/></svg>
+  </div>
+</section>
+{{else}}
+<p class="small"><code>{{.Host}}</code> — asleep — no recent readings</p>
+{{end}}
+{{end}}
+{{end}}
+
 <h2>Channels</h2>
 {{if .Detail.Channels}}
 <div class="tablewrap">

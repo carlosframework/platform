@@ -20,15 +20,19 @@ import (
 	"sync"
 	"time"
 
+	"github.com/carlosframework/platform/internal/activator"
 	"github.com/carlosframework/platform/internal/metrics"
 )
 
-// UnitRow is one systemd unit's latest reading, ready to render.
+// UnitRow is one systemd unit's latest reading, ready to render, plus its
+// own 48h sparklines (the owner app-metrics view renders a unit on its own,
+// with no host row to borrow a shape from).
 type UnitRow struct {
 	Unit                  string // full unit name
 	CPUFrac               *float64
 	MemBytes              *int64
 	ReadBytes, WriteBytes *int64
+	SparkCPU, SparkMem    string // SVG polyline points, "" when no data
 }
 
 // BoxMetricsView is one box's assembled dashboard row: latest host readings
@@ -196,16 +200,22 @@ func buildBoxView(box string, samples []metrics.Sample) BoxMetricsView {
 	view.SparkMem = sparkPoints(mem, 240, 40)
 	view.SparkDisk = sparkPoints(disk, 240, 40)
 
-	view.Units = buildUnitRows(latest.Units)
+	view.Units = buildUnitRows(samples)
 	return view
 }
 
 // buildUnitRows turns the latest sample's Units map into rows sorted by
-// CPUFrac descending, nil-CPU rows last, stable by unit name within ties. A
+// CPUFrac descending, nil-CPU rows last, stable by unit name within ties,
+// each carrying its own sparklines drawn across the whole swept window. A
 // unit absent from the latest sample's map simply isn't in this slice —
 // never rendered, never aggregated as a zero (Task 4's "missing map key is
-// no reading" ruling, same map shape here).
-func buildUnitRows(units map[string]metrics.UnitSample) []UnitRow {
+// no reading" ruling, same map shape here) — even if it appears in older
+// samples: the row set is "what is running now", not "what ever ran".
+func buildUnitRows(samples []metrics.Sample) []UnitRow {
+	if len(samples) == 0 {
+		return nil
+	}
+	units := samples[len(samples)-1].Units
 	rows := make([]UnitRow, 0, len(units))
 	for name, u := range units {
 		rows = append(rows, UnitRow{
@@ -214,6 +224,8 @@ func buildUnitRows(units map[string]metrics.UnitSample) []UnitRow {
 			MemBytes:   u.MemBytes,
 			ReadBytes:  u.ReadBytes,
 			WriteBytes: u.WriteBytes,
+			SparkCPU:   sparkPoints(unitCPUSeries(samples, name), 240, 40),
+			SparkMem:   sparkPoints(unitMemSeries(samples, name), 240, 40),
 		})
 	}
 	// Name order first so the CPU-desc sort below, being stable, ties out
@@ -230,6 +242,137 @@ func buildUnitRows(units map[string]metrics.UnitSample) []UnitRow {
 		return *a > *b
 	})
 	return rows
+}
+
+// unitCPUSeries is one unit's CPU fraction at each swept sample index. A
+// sample where the unit is absent, or present without a CPU reading, stays
+// nil — sparkPoints draws a gap, never a zero.
+func unitCPUSeries(samples []metrics.Sample, unit string) []*float64 {
+	out := make([]*float64, len(samples))
+	for i, sm := range samples {
+		if u, ok := sm.Units[unit]; ok {
+			out[i] = u.CPUFrac
+		}
+	}
+	return out
+}
+
+// unitMemSeries is one unit's memory at each swept sample index, scaled to
+// its OWN 48h peak. Unlike CPU, a unit's memory has no 0..1 ceiling the
+// console can know — the cgroup limit isn't published, and the box's total
+// RAM is deliberately not in an owner's view — so the sparkline shows the
+// shape of this instance's memory against its own high-water mark, and the
+// number beside it stays the absolute byte count. Absent/nil readings stay
+// nil; a unit that never reported memory gets no line at all.
+func unitMemSeries(samples []metrics.Sample, unit string) []*float64 {
+	var peak int64
+	for _, sm := range samples {
+		if u, ok := sm.Units[unit]; ok && u.MemBytes != nil && *u.MemBytes > peak {
+			peak = *u.MemBytes
+		}
+	}
+	if peak <= 0 {
+		return nil
+	}
+	out := make([]*float64, len(samples))
+	for i, sm := range samples {
+		u, ok := sm.Units[unit]
+		if !ok || u.MemBytes == nil {
+			continue
+		}
+		f := float64(*u.MemBytes) / float64(peak)
+		out[i] = &f
+	}
+	return out
+}
+
+// InstanceMetrics is one of an APP OWNER's instances, named the way owners
+// name their instances: by route host. It carries that instance's unit
+// readings and nothing else — no host totals, no sibling units, no alerts.
+// Box is here for internal use (picking the freshest reporting box when a
+// host has moved); the app page must not print it, because which box a
+// tenant sits on is not an owner's business.
+type InstanceMetrics struct {
+	Host     string // the route host — how owners name their instances
+	Box      string
+	CPUFrac  *float64
+	MemBytes *int64
+
+	SparkCPU, SparkMem string
+}
+
+// Reporting is the template's one question: did any box report this
+// instance's unit in the last sweep? False is the hibernating/absent case —
+// rendered as "asleep — no recent readings", never as zeros. (Reporting with
+// nil readings is a different, honest state: the unit is up but that metric
+// was unreadable, which renders as the usual em-dash.)
+func (m InstanceMetrics) Reporting() bool { return m.Box != "" }
+
+// OwnerAppMetrics filters the cached 48h sweep down to EXACTLY the units
+// carlos-app@<host>.service for the given hosts. It returns unit-level rows
+// only — no host totals, no other units, no alert data. The allowlist is the
+// hosts slice the caller derived from the app's OWN routes; nothing else can
+// enter the view.
+//
+// Every allowlisted host gets exactly one row, in host order, whether or not
+// the sweep saw it: a host with no unit data is an UNKNOWN row (nil
+// readings, Reporting false), never zeros and never silently dropped — an
+// owner whose instance is asleep must still see it listed.
+func (s *Server) OwnerAppMetrics(ctx context.Context, hosts []string) ([]InstanceMetrics, error) {
+	// The allowlist, keyed by the one unit name each host can legally match.
+	// Matching is exact-string on this map: a unit the caller did not ask
+	// for cannot be reached by any path below.
+	want := make(map[string]string, len(hosts))
+	for _, h := range hosts {
+		if h == "" {
+			continue
+		}
+		want[activator.UnitName(h)] = h
+	}
+	if len(want) == 0 {
+		return nil, nil
+	}
+
+	boxes, _, err := s.LoadMetrics(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	found := make(map[string]InstanceMetrics, len(want))
+	at := make(map[string]time.Time, len(want))
+	for _, box := range boxes {
+		for _, u := range box.Units {
+			host, ok := want[u.Unit]
+			if !ok {
+				continue // not this app's — the whole boundary is this line
+			}
+			// A host that reports on two boxes at once (a move in flight)
+			// shows the freshest box's reading, not whichever sorted first.
+			if prev, taken := at[host]; taken && !box.At.After(prev) {
+				continue
+			}
+			at[host] = box.At
+			found[host] = InstanceMetrics{
+				Host:     host,
+				Box:      box.Box,
+				CPUFrac:  u.CPUFrac,
+				MemBytes: u.MemBytes,
+				SparkCPU: u.SparkCPU,
+				SparkMem: u.SparkMem,
+			}
+		}
+	}
+
+	rows := make([]InstanceMetrics, 0, len(want))
+	for _, host := range want {
+		if row, ok := found[host]; ok {
+			rows = append(rows, row)
+		} else {
+			rows = append(rows, InstanceMetrics{Host: host})
+		}
+	}
+	sort.Slice(rows, func(i, j int) bool { return rows[i].Host < rows[j].Host })
+	return rows, nil
 }
 
 // sweepAlerts reads every alerts/boxes/*.json and returns one AlertRow per
