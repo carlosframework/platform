@@ -773,6 +773,24 @@ core (§6) and event-sourcing (§5) already hold.
 - No agent bypass of the confirm-page/consent mechanism (§8/§9) — v1
   does not add a "trusted agent" write path beyond the same explicit,
   per-action EXECUTOR declaration Eleven already uses.
+- No untrusted end-customer template layer in v1 — but the intended one
+  is named here so no future slice designs a competitor: **Weft**
+  (`tito/titogo/docs/superpowers/specs/2026-07-31-weft-language-design.md`),
+  the capability-safe, dual-runtime (Go + browser, parity proven byte-
+  for-byte) theme language built for Tito Go. It complements rather than
+  competes with the trusted `html/template` developer layer (§9):
+  developers eject files, customers get data-only templates whose
+  `<w-block>` fragments are exactly the shape of the ui partials.
+  Decided (Paul, 2026-08-03): when adopted, weft is extracted out of
+  titogo's `internal/` into a module under the CARLOS org — deferred
+  until rastrillo is more mature. Preconditions: that extraction, and
+  rastrillo localization (§10) existing to supply weft's locale tables
+  (its filters currently delegate to titogo's `internal/i18n`). Trigger:
+  a real consumer beyond titogo wanting customer theming. Shape when
+  built: an opt-in package wrapping `Bind` + `RenderGuarded` + a block
+  allowlist, never scaffold default. Caveat to carry into binding
+  design: weft's value model is five types, no floats, ints within
+  ±(2^53−1) — app data crossing the theme boundary must fit it.
 
 ## 15. Open questions
 
