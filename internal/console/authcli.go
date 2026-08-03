@@ -159,6 +159,8 @@ func (s *Server) registerCLIRoutes() {
 	// move now that CLIs depend on them.
 	s.mux.HandleFunc("GET /api/cli/apps", s.handleAPIApps)
 	s.mux.HandleFunc("GET /api/cli/apps/{account}/{app}/channels", s.handleAPIChannels)
+	s.mux.HandleFunc("POST /api/cli/apps/{account}/{app}/promote", s.handleAPIPromote)
+	s.mux.HandleFunc("POST /api/cli/apps/{account}/{app}/rollback", s.handleAPIRollback)
 }
 
 // clientIP is who the rate limiter counts against.

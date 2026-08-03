@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -160,4 +161,134 @@ func (s *Server) handleAPIChannels(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"channels": out})
+}
+
+// handleAPIPromote answers `carlos promote`: the CLI's write door onto the
+// SAME ladder the console's own promote button enforces (handlePromote,
+// server.go), doors in the same order minus two the browser needs and this
+// caller cannot present: CSRF (a bearer request carries no session cookie to
+// forge in the first place — readJSON's JSON-content-type insistence is
+// already this door's cross-site defence) and the passkey step-up (there is
+// no browser here to redirect into Keymail).
+//
+// Stable's gate does not soften into a step-up here — it simply refuses,
+// pointing at the console, which DOES have a passkey to ask for. Refusing
+// before ever consulting role is what keeps a member's 403 and an owner's 403
+// byte-identical: a token holder must not learn their own role, let alone
+// anyone else's, from a door that isn't the one stable actually goes through.
+//
+// The request struct below has no hotfix field, and nowhere in this handler
+// is PromoteOptions.Hotfix ever set — encoding/json ignores an unknown
+// "hotfix" key rather than erroring on it, so there is no way to bypass the
+// ladder from this door at all.
+func (s *Server) handleAPIPromote(w http.ResponseWriter, r *http.Request) {
+	addr, acct, app, ok := s.apiAccountApp(w, r)
+	if !ok {
+		return
+	}
+	if s.cfg.Key == nil {
+		jsonError(w, http.StatusServiceUnavailable,
+			"no signing key on this host — the console is running read-only")
+		return
+	}
+	var req struct {
+		Version string `json:"version"`
+		Channel string `json:"channel"`
+	}
+	if !readJSON(w, r, &req) {
+		return
+	}
+	channel := strings.TrimSpace(req.Channel)
+	if !release.ValidChannel(channel) {
+		jsonError(w, http.StatusBadRequest, "invalid channel name")
+		return
+	}
+	version := strings.TrimSpace(req.Version)
+	if !release.ValidVersion(version) {
+		jsonError(w, http.StatusBadRequest, "invalid version")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+	if _, err := release.GetManifest(ctx, s.cfg.Releases, acct.Sqid, app, version); err != nil {
+		jsonError(w, http.StatusNotFound, "Version "+version+" is not a shipped release of "+app+".")
+		return
+	}
+	// The rung's own gate, LAST — after auth, after the account/app 404, after
+	// the key check, and after every refusal that costs nothing to answer.
+	// Same load-bearing order handlePromote's comment explains: a non-member
+	// meets the byte-identical 404 in apiAccountApp before stable is ever
+	// mentioned. Below stable, membership (already proved) is the gate;
+	// PromoteOnLadder enforces the ladder itself.
+	if rung, _ := release.Rung(channel); rung == release.RungStable {
+		writeJSON(w, http.StatusForbidden, map[string]string{
+			"error":       "stable needs a passkey — finish in the console",
+			"console_url": s.cfg.Origin + "/a/" + url.PathEscape(acct.Sqid) + "/apps/" + url.PathEscape(app),
+		})
+		return
+	}
+	res, err := release.PromoteOnLadder(ctx, s.cfg.Releases, s.cfg.Key, acct.Sqid, app, channel, version,
+		release.PromoteOptions{Actor: addr})
+	if err != nil {
+		log.Printf("console: api promote %s %s -> %s: %v", app, version, channel, err)
+		// The ladder's own refusal text names the rungs — as useful over the
+		// API as it is on the app page.
+		jsonError(w, http.StatusConflict, err.Error())
+		return
+	}
+	if res.NoOp {
+		writeJSON(w, http.StatusOK, map[string]any{"result": "noop"})
+		return
+	}
+	s.audit(acct, app, addr, "promote", "promoted "+version+" to "+channel+" (cli)")
+	writeJSON(w, http.StatusOK, map[string]any{
+		"result": "promoted", "from": res.From, "to": res.To, "noop": false,
+	})
+}
+
+// handleAPIRollback answers `carlos rollback`: the CLI's write door onto the
+// same swap-to-previous-version primitive as the console's own rollback
+// button (handleRollback, server.go). No rung gate here, matching the
+// browser door — rolling back never climbs the ladder, so nothing about
+// maturity has a say over it.
+func (s *Server) handleAPIRollback(w http.ResponseWriter, r *http.Request) {
+	addr, acct, app, ok := s.apiAccountApp(w, r)
+	if !ok {
+		return
+	}
+	if s.cfg.Key == nil {
+		jsonError(w, http.StatusServiceUnavailable,
+			"no signing key on this host — the console is running read-only")
+		return
+	}
+	var req struct {
+		Channel string `json:"channel"`
+	}
+	if !readJSON(w, r, &req) {
+		return
+	}
+	channel := strings.TrimSpace(req.Channel)
+	if !release.ValidChannel(channel) {
+		jsonError(w, http.StatusBadRequest, "invalid channel name")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+	cur, err := release.Channel(ctx, s.cfg.Releases, s.cfg.ReleasePub, acct.Sqid, app, channel)
+	if err != nil {
+		jsonError(w, http.StatusNotFound, "could not read channel "+channel)
+		return
+	}
+	if len(cur.History) == 0 {
+		jsonError(w, http.StatusConflict, "channel "+channel+" has no previous version to roll back to")
+		return
+	}
+	target := cur.History[0]
+	if err := release.Rollback(ctx, s.cfg.Releases, s.cfg.Key, acct.Sqid, app, channel); err != nil {
+		log.Printf("console: api rollback %s %s: %v", app, channel, err)
+		jsonError(w, http.StatusConflict, err.Error())
+		return
+	}
+	s.audit(acct, app, addr, "rollback", "rolled back "+channel+" to "+target+" (cli)")
+	writeJSON(w, http.StatusOK, map[string]string{"result": "rolled back"})
 }
