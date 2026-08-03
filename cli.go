@@ -11,6 +11,7 @@ import (
 	"encoding/hex"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"path/filepath"
@@ -25,6 +26,15 @@ import (
 	"github.com/carlosframework/platform/internal/status"
 	"github.com/carlosframework/platform/internal/version"
 )
+
+// stdout is the print seam for the four release-pipeline verbs that now
+// speak the console API (ship/promote/channels/rollback): a package-level
+// var rather than an os.Stdout literal, so a test can swap it for a buffer
+// and assert on it. Every OTHER verb in this file still writes straight to
+// os.Stdout/fmt.Printf, unchanged — this seam exists only where Task 5 added
+// behaviour worth pinning with an assertion; log.Fatal paths are untouched by
+// it on purpose, exactly as they were before.
+var stdout io.Writer = os.Stdout
 
 func dataDir() string {
 	if d := os.Getenv("CARLOS_DATA_DIR"); d != "" {
@@ -754,13 +764,24 @@ func runShip(args []string) {
 	fs := flag.NewFlagSet("ship", flag.ExitOnError)
 	app := fs.String("app", "", "app name")
 	acctOf := accountFlags(fs)
+	consoleFlag := fs.String("console", "", "console origin to ship through (API mode only; default: the only logged-in one)")
 	kind := fs.String("kind", "binary", "binary | static")
 	ver := fs.String("version", "", "version (git short sha)")
 	target := fs.String("target", "linux-arm64", "GOOS-GOARCH the binary was built for (binary kind, single file)")
 	fs.Parse(args)
 	if *app == "" || *ver == "" || fs.NArg() == 0 {
-		log.Fatal("usage: carlos ship -app <a> -version <sha> [-kind binary|static] <files-or-site-dir>")
+		log.Fatal("usage: carlos ship -app <a> -version <sha> [-kind binary|static] [-console <origin>] <files-or-site-dir>")
 	}
+
+	sess, err := resolveMode(*consoleFlag)
+	if err != nil {
+		log.Fatal(err)
+	}
+	if sess != nil {
+		runShipAPI(sess, fs, *app, *ver, *kind, *target)
+		return
+	}
+
 	files := map[string][]byte{}
 	arts := map[string]release.Artifact{}
 	addFile := func(name string, data []byte) {
@@ -806,7 +827,58 @@ func runShip(args []string) {
 	if err := release.Ship(context.Background(), openStore(), acctOf(), m, files); err != nil {
 		log.Fatal(err)
 	}
-	fmt.Printf("shipped %s %s (%d artifacts)\n", *app, *ver, len(files))
+	fmt.Fprintf(stdout, "shipped %s %s (%d artifacts)\n", *app, *ver, len(files))
+}
+
+// runShipAPI is runShip's API-mode body: the raw -account flag value goes
+// straight to the console (never acctOf/resolveAccount — there is no local
+// registry to resolve against on a developer laptop). Unlike the direct-mode
+// body above, artifacts are streamed from disk by path (apiSession.ship
+// reads them lazily) rather than buffered into memory here first — for a
+// static release, whose bytes only exist in memory (edge.PackDir's tarball),
+// that means writing them to a scratch temp file first so there is a path to
+// hand over at all.
+func runShipAPI(sess *apiSession, fs *flag.FlagSet, app, ver, kind, target string) {
+	acct := fs.Lookup("account").Value.String()
+	files := map[string]string{}
+	if kind == "static" {
+		if fs.NArg() != 1 {
+			log.Fatal("static ship takes exactly one site directory")
+		}
+		data, err := edge.PackDir(fs.Arg(0))
+		if err != nil {
+			log.Fatal(err)
+		}
+		tmp, err := os.CreateTemp("", "carlos-ship-*.tar.gz")
+		if err != nil {
+			log.Fatal(err)
+		}
+		defer os.Remove(tmp.Name())
+		if _, err := tmp.Write(data); err != nil {
+			tmp.Close()
+			log.Fatal(err)
+		}
+		if err := tmp.Close(); err != nil {
+			log.Fatal(err)
+		}
+		files["site.tar.gz"] = tmp.Name()
+	} else if fs.NArg() == 1 {
+		files[target] = fs.Arg(0)
+	} else {
+		for _, path := range fs.Args() {
+			files[filepath.Base(path)] = path
+		}
+	}
+	fmt.Fprintf(stdout, "using %s as %s\n", sess.console, sess.address)
+	res, err := sess.ship(context.Background(), acct, app, ver, kind, files)
+	if err != nil {
+		log.Fatal(err)
+	}
+	if res.NoOp {
+		fmt.Fprintf(stdout, "already shipped %s %s — identical content, nothing to do\n", app, ver)
+	} else {
+		fmt.Fprintf(stdout, "shipped %s %s\n", app, ver)
+	}
 }
 
 // runPromote points a channel at a shipped version, with the ladder enforced:
@@ -819,11 +891,41 @@ func runPromote(args []string) {
 	app := fs.String("app", "", "app name")
 	hotfix := fs.Bool("hotfix", false, "bypass the channel ladder (recorded as a hotfix)")
 	acctOf := accountFlags(fs)
+	consoleFlag := fs.String("console", "", "console origin to promote through (API mode only; default: the only logged-in one)")
 	fs.Parse(args)
 	if *app == "" || fs.NArg() != 2 {
-		log.Fatal("usage: carlos promote -app <a> [-hotfix] <version> <channel>")
+		log.Fatal("usage: carlos promote -app <a> [-hotfix] [-console <origin>] <version> <channel>")
 	}
 	version, channel := fs.Arg(0), fs.Arg(1)
+
+	sess, err := resolveMode(*consoleFlag)
+	if err != nil {
+		log.Fatal(err)
+	}
+	if sess != nil {
+		if *hotfix {
+			// A hotfix bypasses the signed ladder's ordering check entirely —
+			// an operator act, recorded as such (spec §3). The console's own
+			// promote door (handleAPIPromote) has no hotfix field at all, so
+			// there is no way to express this through the API even in
+			// principle; refuse before ever dialing out, rather than let the
+			// flag silently do nothing.
+			log.Fatal("hotfix is an operator act — use the direct path (CARLOS_DEPLOYMENT_BUCKET) or the console")
+		}
+		acct := fs.Lookup("account").Value.String()
+		fmt.Fprintf(stdout, "using %s as %s\n", sess.console, sess.address)
+		res, err := sess.promote(context.Background(), acct, *app, version, channel)
+		if err != nil {
+			log.Fatal(err)
+		}
+		if res.NoOp {
+			fmt.Fprintf(stdout, "%s %s is already on %s — nothing to do\n", *app, version, channel)
+		} else {
+			fmt.Fprintf(stdout, "promoted %s %s -> %s\n", *app, version, channel)
+		}
+		return
+	}
+
 	res, err := release.PromoteOnLadder(context.Background(), openStore(), signingKey(),
 		acctOf(), *app, channel, version,
 		release.PromoteOptions{Hotfix: *hotfix, Actor: promoteActor()})
@@ -832,11 +934,11 @@ func runPromote(args []string) {
 	}
 	switch {
 	case res.NoOp:
-		fmt.Printf("%s %s is already on %s — nothing to do\n", *app, version, channel)
+		fmt.Fprintf(stdout, "%s %s is already on %s — nothing to do\n", *app, version, channel)
 	case res.Hotfix:
-		fmt.Printf("promoted %s %s -> %s (HOTFIX: ladder bypassed, recorded)\n", *app, version, channel)
+		fmt.Fprintf(stdout, "promoted %s %s -> %s (HOTFIX: ladder bypassed, recorded)\n", *app, version, channel)
 	default:
-		fmt.Printf("promoted %s %s -> %s\n", *app, version, channel)
+		fmt.Fprintf(stdout, "promoted %s %s -> %s\n", *app, version, channel)
 	}
 }
 
@@ -857,10 +959,36 @@ func runChannels(args []string) {
 	fs := flag.NewFlagSet("channels", flag.ExitOnError)
 	app := fs.String("app", "", "app name")
 	acctOf := accountFlags(fs)
+	consoleFlag := fs.String("console", "", "console origin to read through (API mode only; default: the only logged-in one)")
 	fs.Parse(args)
 	if *app == "" {
-		log.Fatal("usage: carlos channels -app <a> [-account <sqid-or-name>]")
+		log.Fatal("usage: carlos channels -app <a> [-account <sqid-or-name>] [-console <origin>]")
 	}
+
+	sess, err := resolveMode(*consoleFlag)
+	if err != nil {
+		log.Fatal(err)
+	}
+	if sess != nil {
+		acct := fs.Lookup("account").Value.String()
+		fmt.Fprintf(stdout, "using %s as %s\n", sess.console, sess.address)
+		chans, err := sess.channels(context.Background(), acct, *app)
+		if err != nil {
+			log.Fatal(err)
+		}
+		w := tabwriter.NewWriter(stdout, 0, 4, 2, ' ', 0)
+		fmt.Fprintln(w, "CHANNEL\tVERSION\tPROMOTED")
+		for _, ch := range chans {
+			if ch.Err != "" {
+				fmt.Fprintf(w, "%s\tERROR: %s\t\n", ch.Channel, ch.Err)
+				continue
+			}
+			fmt.Fprintf(w, "%s\t%s\t%s\n", ch.Channel, ch.Version, ch.PromotedAt)
+		}
+		w.Flush()
+		return
+	}
+
 	acct := acctOf()
 	s := openStore()
 	prefix := release.ChannelsPrefix(acct, *app)
@@ -869,7 +997,7 @@ func runChannels(args []string) {
 		log.Fatal(err)
 	}
 	pub := publicKey()
-	w := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
+	w := tabwriter.NewWriter(stdout, 0, 4, 2, ' ', 0)
 	fmt.Fprintln(w, "CHANNEL\tVERSION\tPROMOTED")
 	for _, k := range keys {
 		name := strings.TrimSuffix(strings.TrimPrefix(k, prefix), ".json")
@@ -887,14 +1015,30 @@ func runRollback(args []string) {
 	fs := flag.NewFlagSet("rollback", flag.ExitOnError)
 	app := fs.String("app", "", "app name")
 	acctOf := accountFlags(fs)
+	consoleFlag := fs.String("console", "", "console origin to roll back through (API mode only; default: the only logged-in one)")
 	fs.Parse(args)
 	if *app == "" || fs.NArg() != 1 {
-		log.Fatal("usage: carlos rollback -app <a> <channel>")
+		log.Fatal("usage: carlos rollback -app <a> [-console <origin>] <channel>")
 	}
+
+	sess, err := resolveMode(*consoleFlag)
+	if err != nil {
+		log.Fatal(err)
+	}
+	if sess != nil {
+		acct := fs.Lookup("account").Value.String()
+		fmt.Fprintf(stdout, "using %s as %s\n", sess.console, sess.address)
+		if err := sess.rollback(context.Background(), acct, *app, fs.Arg(0)); err != nil {
+			log.Fatal(err)
+		}
+		fmt.Fprintf(stdout, "rolled back %s %s\n", *app, fs.Arg(0))
+		return
+	}
+
 	if err := release.Rollback(context.Background(), openStore(), signingKey(), acctOf(), *app, fs.Arg(0)); err != nil {
 		log.Fatal(err)
 	}
-	fmt.Printf("rolled back %s %s\n", *app, fs.Arg(0))
+	fmt.Fprintf(stdout, "rolled back %s %s\n", *app, fs.Arg(0))
 }
 
 func runKeygen(args []string) {
