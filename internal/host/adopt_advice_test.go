@@ -56,3 +56,31 @@ func TestWarnBackingMismatchSkipsProbeWithNoCandidates(t *testing.T) {
 		return nil
 	})
 }
+
+// parseIsActiveBatch maps systemctl is-active output onto hosts positionally.
+// A line-count mismatch cannot be attributed positionally — attributing it
+// anyway would tell an operator to delete the wrong host's decrypted
+// secrets file, so a mismatch must produce an empty map, not a guess.
+func TestParseIsActiveBatch(t *testing.T) {
+	hosts := []string{"a", "b", "c"}
+	cases := []struct {
+		name string
+		out  string
+		want map[string]bool
+	}{
+		{"exact match", "active\ninactive\nactive\n", map[string]bool{"a": true, "c": true}},
+		{"short output", "active\ninactive\n", map[string]bool{}},
+		{"extra output", "active\ninactive\nactive\nactive\n", map[string]bool{}},
+		{"empty output", "", map[string]bool{}},
+		{"reloading counts as active", "reloading\ninactive\nactive\n", map[string]bool{"a": true, "c": true}},
+		{"failed does not count", "failed\ninactive\nactive\n", map[string]bool{"c": true}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got := parseIsActiveBatch([]byte(c.out), hosts)
+			if !reflect.DeepEqual(got, c.want) {
+				t.Errorf("parseIsActiveBatch(%q) = %v, want %v", c.out, got, c.want)
+			}
+		})
+	}
+}

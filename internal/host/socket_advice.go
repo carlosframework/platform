@@ -62,6 +62,7 @@ func socketServing(socket string) bool {
 // arming: it only reads the registry and dials sockets.
 func socketAdvisoryLoop(reg *registry.Registry, svc *activator.Service) {
 	owns := func(host string) bool { return svc != nil && svc.Owns(host) }
+	log.Printf("agent: socket advisory armed (hourly + jitter)")
 	delay := time.Minute
 	for {
 		time.Sleep(delay)

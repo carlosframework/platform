@@ -49,10 +49,25 @@ func unitsAreActive(hosts []string) map[string]bool {
 		args = append(args, "carlos-app@"+h+".service")
 	}
 	out, _ := exec.Command("systemctl", args...).Output()
+	return parseIsActiveBatch(out, hosts)
+}
+
+// parseIsActiveBatch maps `systemctl is-active` stdout onto hosts
+// positionally (named distinctly from probes.go's single-unit parseIsActive,
+// whose tri-state *bool shape this is not). A mismatched line count cannot
+// be attributed positionally — a short batch would misattribute "active" to
+// the wrong host, and the resulting warning tells an operator to delete the
+// wrong host's decrypted secrets file. No warnings beats wrong warnings, so
+// a length mismatch returns an empty map.
+func parseIsActiveBatch(out []byte, hosts []string) map[string]bool {
 	lines := strings.Split(strings.TrimRight(string(out), "\n"), "\n")
+	if len(lines) != len(hosts) {
+		return map[string]bool{}
+	}
 	active := make(map[string]bool, len(hosts))
 	for i, h := range hosts {
-		if i < len(lines) && strings.TrimSpace(lines[i]) == "active" {
+		switch strings.TrimSpace(lines[i]) {
+		case "active", "reloading":
 			active[h] = true
 		}
 	}
