@@ -2,6 +2,7 @@ package caps
 
 import (
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 )
@@ -45,11 +46,197 @@ func TestVersionBumpIsRefused(t *testing.T) {
 	}
 }
 
+// TestVMissingKeyIsRefusedHonestly pins review finding I3: an absent "v"
+// key — whether the object is entirely empty or merely misspells the key
+// ("V" instead of "v") — is refused with a message naming the missing key,
+// never the misleading "v 0" (which would suggest the block explicitly
+// asked for a version number that happens to be zero).
+func TestVMissingKeyIsRefusedHonestly(t *testing.T) {
+	for _, raw := range []string{`{}`, `{"V":1}`} {
+		var s Set
+		err := json.Unmarshal([]byte(raw), &s)
+		if err == nil {
+			t.Errorf("%s: accepted, want a refusal", raw)
+			continue
+		}
+		if !strings.Contains(err.Error(), "missing") {
+			t.Errorf("%s: err = %v, want an honest \"missing v\" message", raw, err)
+		}
+		if strings.Contains(err.Error(), "v 0") {
+			t.Errorf("%s: err = %v, must not say \"v 0\" — the key was never there to say 0", raw, err)
+		}
+	}
+}
+
+// TestVRangeAcceptedUpToVersionRefusedOutsideIt pins review finding I3's
+// range, generically against the Version constant rather than a hardcoded
+// number: every v in 1..Version decodes, and anything outside it (0,
+// negative, or Version+1) is refused. The day Version becomes 2, an
+// immutable v1 manifest already in a production bucket must still decode —
+// rollback depends on it.
+func TestVRangeAcceptedUpToVersionRefusedOutsideIt(t *testing.T) {
+	for v := 1; v <= Version; v++ {
+		var s Set
+		if err := json.Unmarshal([]byte(fmt.Sprintf(`{"v":%d}`, v)), &s); err != nil {
+			t.Errorf("v:%d (within 1..Version=%d) refused: %v", v, Version, err)
+		}
+	}
+	for _, v := range []int{0, -1, Version + 1} {
+		var s Set
+		if err := json.Unmarshal([]byte(fmt.Sprintf(`{"v":%d}`, v)), &s); err == nil {
+			t.Errorf("v:%d (outside 1..Version=%d) accepted", v, Version)
+		}
+	}
+}
+
+// TestValidCapabilitiesRefusesVOutsideRange pins review finding I6(b): the
+// same range check inside ValidCapabilities, exercised against Set literals
+// that never passed through UnmarshalJSON at all.
+func TestValidCapabilitiesRefusesVOutsideRange(t *testing.T) {
+	if err := ValidCapabilities("keymail", &Set{V: 0}); err == nil {
+		t.Fatal("Set{V:0} accepted by ValidCapabilities")
+	}
+	if err := ValidCapabilities("keymail", &Set{V: 2}); err == nil {
+		t.Fatal("Set{V:2} accepted by ValidCapabilities (Version is 1)")
+	}
+}
+
+// TestBareVBlockIsValidAndCommandEmptyMeansServe pins review finding I6:
+// {"v":1} alone (every other field absent) decodes and validates cleanly,
+// and an empty Command means the template's own "serve" — not an invalid
+// or a refused value.
+func TestBareVBlockIsValidAndCommandEmptyMeansServe(t *testing.T) {
+	var s Set
+	if err := json.Unmarshal([]byte(`{"v":1}`), &s); err != nil {
+		t.Fatalf(`bare {"v":1} refused: %v`, err)
+	}
+	if s.Command != "" {
+		t.Fatalf(`Command = %q, want "" (the template's own "serve")`, s.Command)
+	}
+	if err := ValidCapabilities("console", &s); err != nil {
+		t.Fatalf("bare v:1 block refused by ValidCapabilities: %v", err)
+	}
+}
+
+// TestKeymailSpecBlockRoundTripsAndValidates pins review finding I6(a):
+// decode the exact keymail capabilities block from
+// docs/superpowers/specs/2026-08-03-app-capabilities-design.md §3a, assert
+// every field, and confirm ValidCapabilities accepts it whole.
+func TestKeymailSpecBlockRoundTripsAndValidates(t *testing.T) {
+	const keymailBlock = `{
+		"v": 1,
+		"command": "relay",
+		"daemon": true,
+		"children": true,
+		"runtime_dir": "keymail",
+		"ports": [ { "port": 25, "name": "mx" } ],
+		"data": { "replicate": "app" },
+		"host_role": true
+	}`
+	var s Set
+	if err := json.Unmarshal([]byte(keymailBlock), &s); err != nil {
+		t.Fatalf("spec §3a keymail block failed to decode: %v", err)
+	}
+	if s.V != 1 {
+		t.Errorf("V = %d, want 1", s.V)
+	}
+	if s.Command != "relay" {
+		t.Errorf("Command = %q, want relay", s.Command)
+	}
+	if !s.Daemon {
+		t.Error("Daemon = false, want true")
+	}
+	if !s.Children {
+		t.Error("Children = false, want true")
+	}
+	if s.RuntimeDir != "keymail" {
+		t.Errorf("RuntimeDir = %q, want keymail", s.RuntimeDir)
+	}
+	if len(s.Ports) != 1 || s.Ports[0].Port != 25 || s.Ports[0].Name != "mx" {
+		t.Errorf("Ports = %+v, want [{25 mx}]", s.Ports)
+	}
+	if s.Data == nil || s.Data.Replicate != DataReplicateApp || len(s.Data.DBs) != 0 {
+		t.Errorf("Data = %+v, want {app []}", s.Data)
+	}
+	if !s.HostRole {
+		t.Error("HostRole = false, want true")
+	}
+	if n := s.Notes(); len(n) != 0 {
+		t.Errorf("Notes = %v, want none", n)
+	}
+	if err := ValidCapabilities("keymail", &s); err != nil {
+		t.Fatalf("ValidCapabilities(keymail, spec block) = %v, want nil", err)
+	}
+}
+
+// TestNilSetNotesDoesNotPanic pins review finding I1: every production
+// manifest today decodes to a nil Set, and the first ranged Notes() call in
+// Task 6's converge pass must not crash RunAdopt fleet-wide.
+func TestNilSetNotesDoesNotPanic(t *testing.T) {
+	var s *Set
+	if n := s.Notes(); n != nil {
+		t.Fatalf("nil Set.Notes() = %v, want nil", n)
+	}
+}
+
+// TestPortFieldCaseInsensitiveMatchIsNotApplied pins review finding I2: a
+// whole-object json.Unmarshal into Port would let Go's decoder case-fold an
+// unrecognised "PORT" onto the Port field via its default case-insensitive
+// tag matching, applying exactly the value the notes scan reports as
+// ignored. Decoding field-by-field from the exact-key fields map must
+// refuse to do that: "PORT" stays ignored and noted, and Port stays 0.
+func TestPortFieldCaseInsensitiveMatchIsNotApplied(t *testing.T) {
+	var s Set
+	if err := json.Unmarshal([]byte(`{"v":1,"ports":[{"PORT":25}]}`), &s); err != nil {
+		t.Fatalf("an unrecognised-cased field must not fail decode: %v", err)
+	}
+	if len(s.Ports) != 1 || s.Ports[0].Port != 0 || s.Ports[0].Name != "" {
+		t.Fatalf(`Ports = %+v, want [{0 ""}] — "PORT" must be ignored, not case-folded onto Port`, s.Ports)
+	}
+	if n := s.Notes(); len(n) != 1 || !strings.Contains(n[0], "PORT") {
+		t.Fatalf("notes = %v, want one line naming PORT", n)
+	}
+}
+
+// TestDataFieldCaseInsensitiveMatchIsNotApplied is TestPortFieldCase...'s
+// sibling for Data: "REPLICATE"/"DBS" must stay ignored-and-noted rather
+// than being case-folded onto Replicate/DBs (review finding I2).
+func TestDataFieldCaseInsensitiveMatchIsNotApplied(t *testing.T) {
+	var s Set
+	if err := json.Unmarshal([]byte(`{"v":1,"data":{"REPLICATE":"platform","DBS":["x.db"]}}`), &s); err != nil {
+		t.Fatalf("unrecognised-cased fields must not fail decode: %v", err)
+	}
+	if s.Data == nil || s.Data.Replicate != "" || len(s.Data.DBs) != 0 {
+		t.Fatalf("Data = %+v, want the zero value — REPLICATE/DBS must be ignored, not case-folded", s.Data)
+	}
+	if n := s.Notes(); len(n) != 2 {
+		t.Fatalf("notes = %v, want two lines naming REPLICATE and DBS", n)
+	}
+}
+
+// TestDataExplicitNullDecodesButIsRefused pins the Data doc comment's
+// asymmetry (review MINOR item): an explicit "data": null still allocates a
+// non-nil *Data (the zero value), which ValidCapabilities then refuses for
+// naming neither accepted replicate value — unlike an absent "data" key,
+// which leaves Data nil and valid.
+func TestDataExplicitNullDecodesButIsRefused(t *testing.T) {
+	var s Set
+	if err := json.Unmarshal([]byte(`{"v":1,"data":null}`), &s); err != nil {
+		t.Fatalf(`{"v":1,"data":null} failed to decode: %v`, err)
+	}
+	if s.Data == nil {
+		t.Fatal(`explicit "data": null must still decode to a non-nil *Data (the zero value)`)
+	}
+	if err := ValidCapabilities("console", &s); err == nil {
+		t.Fatal("a zero-value Data (from explicit \"data\": null) must be refused for naming no replicate value")
+	}
+}
+
 // TestCapabilitiesEmptyObjectWithNoVIsRefused pins the reviewer's sharpest
 // edge case: "capabilities": {} must NOT be read as "no capabilities" — an
-// absent "v" on a PRESENT block decodes as the zero value, which is never
-// Version, so it is refused exactly like an explicit mismatch. Only an
-// absent capabilities KEY (a nil *Set, never constructed) means "none".
+// absent "v" on a PRESENT block is refused (now with an honest "missing v"
+// message; see TestVMissingKeyIsRefusedHonestly). Only an absent
+// capabilities KEY (a nil *Set, never constructed) means "none".
 func TestCapabilitiesEmptyObjectWithNoVIsRefused(t *testing.T) {
 	var s Set
 	if err := json.Unmarshal([]byte(`{}`), &s); err == nil {
@@ -58,17 +245,28 @@ func TestCapabilitiesEmptyObjectWithNoVIsRefused(t *testing.T) {
 }
 
 // TestRuntimeDirCharsetAndReservedNames pins the charset and the reserved
-// list. NOTE: the plan's Step-1 listing included "" in this bad list, but
-// that contradicts both TestNilSetIsValidAndMeansNothing and
-// TestPortsReservedAndNonPrivilegedRefused's final assertion (a Set with
-// only Ports set, RuntimeDir at its zero value "", must be valid) — an
-// empty RuntimeDir means "not declared", not "declared as empty". "" is
-// dropped here and pinned separately as valid below.
+// list, including the names added on review (finding C1). NOTE: the plan's
+// Step-1 listing included "" in this bad list, but that contradicts both
+// TestNilSetIsValidAndMeansNothing and TestPortsReservedAndNonPrivilegedRefused's
+// final assertion (a Set with only Ports set, RuntimeDir at its zero value
+// "", must be valid) — an empty RuntimeDir means "not declared", not
+// "declared as empty". "" is dropped here and pinned separately as valid
+// below.
 func TestRuntimeDirCharsetAndReservedNames(t *testing.T) {
-	for _, bad := range []string{"../etc", "carlos/apps", "/run/keymail", "Keymail", "carlos", "systemd", "systemd-foo", "lock", "log", "user", "dbus", "sshd", "udev", strings.Repeat("a", 33)} {
-		s := &Set{V: 1, RuntimeDir: bad}
+	bad := []string{
+		"../etc", "carlos/apps", "/run/keymail", "Keymail",
+		"carlos", "systemd", "systemd-foo", "lock", "log", "user",
+		"dbus", "sshd", "udev", strings.Repeat("a", 33),
+		// added on review (C1): common OS/tool-owned /run subdirectories,
+		// none of which is a substitute for converge's box-wide existence
+		// check (see the note on reservedRuntimeDir and the Task 6 plan
+		// addendum) — this list can never be exhaustive.
+		"credentials", "sudo", "mount", "network", "host", "netns", "shm",
+	}
+	for _, name := range bad {
+		s := &Set{V: 1, RuntimeDir: name}
 		if err := ValidCapabilities("keymail", s); err == nil {
-			t.Errorf("runtime_dir %q was accepted", bad)
+			t.Errorf("runtime_dir %q was accepted", name)
 		}
 	}
 	if err := ValidCapabilities("keymail", &Set{V: 1, RuntimeDir: "keymail"}); err != nil {
@@ -95,6 +293,15 @@ func TestPortsReservedAndNonPrivilegedRefused(t *testing.T) {
 	}
 	if err := ValidCapabilities("keymail", &Set{V: 1, Ports: []Port{{Port: 25, Name: "mx"}}}); err != nil {
 		t.Fatalf("port 25 refused: %v", err)
+	}
+}
+
+// TestPort1023IsAccepted pins the upper boundary of the privileged range
+// (review MINOR item): 1023 is the last privileged port and must be
+// accepted, not off-by-one refused.
+func TestPort1023IsAccepted(t *testing.T) {
+	if err := ValidCapabilities("keymail", &Set{V: 1, Ports: []Port{{Port: 1023}}}); err != nil {
+		t.Fatalf("port 1023 (upper bound) refused: %v", err)
 	}
 }
 
@@ -135,6 +342,31 @@ func TestHostRoleRefusesAnAppNameTooLongForAUser(t *testing.T) {
 	}
 }
 
+// TestAppUserLengthBoundary pins the exact edge (review MINOR item):
+// carlos-<app> at exactly 32 characters is accepted, 33 is refused.
+func TestAppUserLengthBoundary(t *testing.T) {
+	at32 := strings.Repeat("a", 25) // "carlos-" (7) + 25 = 32
+	if err := ValidCapabilities(at32, &Set{V: 1, HostRole: true}); err != nil {
+		t.Fatalf("app user at exactly 32 chars refused: %v", err)
+	}
+	at33 := strings.Repeat("a", 26) // "carlos-" (7) + 26 = 33
+	if err := ValidCapabilities(at33, &Set{V: 1, HostRole: true}); err == nil {
+		t.Fatal("app user at 33 chars (one over the limit) was accepted")
+	}
+}
+
+// TestHostRoleRefusesAppNameCharsetBeforeLength pins review finding I5: an
+// app name failing the token charset is refused even when it would pass
+// the length check — release.ValidApp's charset is checked first, as
+// defense in depth for the User=<AppUser(app)> sink.
+func TestHostRoleRefusesAppNameCharsetBeforeLength(t *testing.T) {
+	for _, bad := range []string{"Keymail", "1relay", "key_mail", "key mail"} {
+		if err := ValidCapabilities(bad, &Set{V: 1, HostRole: true}); err == nil {
+			t.Errorf("host_role with app name %q (fails the charset) was accepted", bad)
+		}
+	}
+}
+
 // TestNilSetIsValidAndMeansNothing pins today's every-manifest behaviour:
 // no capabilities key parses to a nil *Set, and a nil *Set is valid.
 func TestNilSetIsValidAndMeansNothing(t *testing.T) {
@@ -168,6 +400,17 @@ func TestDataDBsCharsetAndSeparatorRefusals(t *testing.T) {
 	}
 	if err := ValidCapabilities("console", &Set{V: 1, Data: &Data{Replicate: DataReplicatePlatform, DBs: []string{"console.db"}}}); err != nil {
 		t.Fatalf("console.db refused: %v", err)
+	}
+}
+
+// TestDataDBsDuplicateIsRefused pins review finding I4: a repeated dbs name
+// is refused, mirroring validPorts' duplicate check — two litestream
+// entries pointed at one WAL is the checkpoint fight §3a exists to
+// prevent.
+func TestDataDBsDuplicateIsRefused(t *testing.T) {
+	s := &Set{V: 1, Data: &Data{Replicate: DataReplicatePlatform, DBs: []string{"console.db", "console.db"}}}
+	if err := ValidCapabilities("console", s); err == nil {
+		t.Fatal("duplicate dbs entry \"console.db\" was accepted")
 	}
 }
 
