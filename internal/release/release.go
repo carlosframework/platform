@@ -349,8 +349,15 @@ func GenerateKey() (seedB64, pubB64 string, err error) {
 
 // ParseSigningKey turns a base64 Ed25519 seed — from CARLOS_RELEASE_KEY —
 // into the signing key. src only names the origin in the error.
+//
+// A scoped key's seed carries the ScopedKeyPrefix tag, which is stripped
+// here: the bytes are an Ed25519 seed either way, and every root key already
+// in a secret store keeps parsing exactly as it did. Whether the tag was
+// there is a question for the caller (IsScopedSeed), which is the one that
+// knows whether a grant is required.
 func ParseSigningKey(b64, src string) (ed25519.PrivateKey, error) {
-	seed, err := base64.StdEncoding.DecodeString(strings.TrimSpace(b64))
+	seed, err := base64.StdEncoding.DecodeString(
+		strings.TrimPrefix(strings.TrimSpace(b64), ScopedKeyPrefix))
 	if err != nil || len(seed) != ed25519.SeedSize {
 		return nil, fmt.Errorf("%s: expected a base64 %d-byte Ed25519 seed", src, ed25519.SeedSize)
 	}
