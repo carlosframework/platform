@@ -186,10 +186,13 @@ func (s *Server) handleAPIPromote(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	// Keyed on the TOKEN, not the client IP (design §3): a token is the
-	// natural principal for a write a bearer credential is already
-	// authenticating, the same choice handleCLINewAccount makes.
-	if !s.cli.write.allow(hashToken(bearer(r)), time.Now()) {
+	// Keyed on the ADDRESS, not the token: the principal a write budget
+	// belongs to is the PERSON, not the terminal they happen to be typing on
+	// — the same key handleCLINewAccount already uses on this limiter.
+	// Keying by token instead would give someone with several live tokens an
+	// independent budget per token, which is the limit doing less than it
+	// should, not more.
+	if !s.cli.write.allow(addr, time.Now()) {
 		jsonError(w, http.StatusTooManyRequests, "too many requests — wait a minute and try again")
 		return
 	}
@@ -271,10 +274,13 @@ func (s *Server) handleAPIRollback(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	// Keyed on the TOKEN, not the client IP (design §3): a token is the
-	// natural principal for a write a bearer credential is already
-	// authenticating, the same choice handleCLINewAccount makes.
-	if !s.cli.write.allow(hashToken(bearer(r)), time.Now()) {
+	// Keyed on the ADDRESS, not the token: the principal a write budget
+	// belongs to is the PERSON, not the terminal they happen to be typing on
+	// — the same key handleCLINewAccount already uses on this limiter.
+	// Keying by token instead would give someone with several live tokens an
+	// independent budget per token, which is the limit doing less than it
+	// should, not more.
+	if !s.cli.write.allow(addr, time.Now()) {
 		jsonError(w, http.StatusTooManyRequests, "too many requests — wait a minute and try again")
 		return
 	}
