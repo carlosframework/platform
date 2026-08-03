@@ -118,6 +118,14 @@ active alert, and is published to `alerts/boxes/<box>.json`.
 - **Console UI** — the same `alerts/` read shows red state on the
   operator dashboard; this channel needs no configuration.
 
+Implementation note: keymail delivery is retried **per recipient**, not
+all-or-nothing. The console watcher keys its `alert_seen` state by (box,
+rule, recipient address); a failed send to one operator leaves only that
+operator's row unrecorded and retried next minute — healthy operators are
+not re-mailed. When no operator has a mailable address, a sentinel row
+(empty address) records the transition so operators granted later are not
+retroactively paged for an alert that fired before they joined.
+
 Delivery failure never blocks sampling or state transitions; it is logged
 and retried on the next tick while the alert remains active.
 
@@ -139,6 +147,12 @@ where it has band words, per-unit where it has aggregates.
 - Active alerts render red at the top; a cleared alert disappears rather
   than lingering.
 
+Implementation note: the metrics sweep behind this dashboard treats a raw
+chunk that exists but fails to parse as skippable — never fatal to the
+sweep. A transient store read error, by contrast, does fail the sweep, and
+a failed sweep is never cached (the last good cache keeps serving). A
+persistently corrupt chunk must not blank the dashboard for 48 hours.
+
 **Owner metrics** — app owners see their own apps' metrics on the app
 pages they already have (owner gate unchanged): per app, per instance
 (each `carlos-app@<host>` unit, on whichever box runs it), current CPU /
@@ -150,8 +164,26 @@ units, box labels beyond what their app pages already show, or anything
 from `alerts/`. Host needles would leak cross-tenant information; they
 are operator-only.
 
+Implementation note: app names are unique per account, not globally, so
+this view derives an app's units starting from its routes, filtered to
+routes whose stamped account matches the viewing account (fails closed)
+before deriving each instance's `carlos-app@<host>.service` unit name — a
+route stamped for a different account is invisible here even if the app
+name matches.
+
+Implementation note: a box whose newest sample is older than 5 minutes
+(`metricsFreshWindow`) is treated as not-reporting in this view — its
+instances render "asleep — no recent readings" rather than presenting
+stale numbers as current. The operator dashboard, by contrast, shows the
+sample's own timestamp and applies no such cutoff.
+
 House rendering rules for both views: vendored assets only (Lucide-style
 in-code SVG, no CDN); sparklines drawn from inline data.
+
+Implementation note: a series longer than the sparkline's 240px viewBox is
+downsampled inside `sparkPoints` to at most 240 points via bucket means of
+non-nil values; a bucket with no non-nil samples produces a gap, never a
+zero.
 
 ## 5. Testing
 
