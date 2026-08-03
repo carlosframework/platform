@@ -576,7 +576,7 @@ func TestServeHTTPNeverCachesNon2xx(t *testing.T) {
 
 	e.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "http://err.example.com/event", nil))
 
-	if _, ok := e.cache.Get(CacheKey{Host: "err.example.com", Method: "GET", Path: "/event"}); ok {
+	if _, ok := e.cache.get(CacheKey{Host: "err.example.com", Method: "GET", Path: "/event"}); ok {
 		t.Fatal("a 500 response must never be cached")
 	}
 }
@@ -723,7 +723,7 @@ func cacheProbeEdge(t *testing.T, host string, hdr func(path string, h http.Head
 }
 
 func cachedAt(e *Edge, host, path string) bool {
-	_, ok := e.cache.Get(CacheKey{Host: host, Method: "GET", Path: path})
+	_, ok := e.cache.get(CacheKey{Host: host, Method: "GET", Path: path})
 	return ok
 }
 
@@ -807,7 +807,7 @@ func TestServeHTTPClampsMaxAgeToCeiling(t *testing.T) {
 	})
 	e.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "http://ttl.example.com/event", nil))
 
-	resp, ok := e.cache.Get(CacheKey{Host: "ttl.example.com", Method: "GET", Path: "/event"})
+	resp, ok := e.cache.get(CacheKey{Host: "ttl.example.com", Method: "GET", Path: "/event"})
 	if !ok {
 		t.Fatal("expected the response to be cached")
 	}
@@ -837,7 +837,7 @@ func TestServeHTTPRefusesVaryCookie(t *testing.T) {
 
 	e.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "http://cookie.example.com/event", nil))
 
-	if _, ok := e.cache.Get(CacheKey{Host: "cookie.example.com", Method: "GET", Path: "/event"}); ok {
+	if _, ok := e.cache.get(CacheKey{Host: "cookie.example.com", Method: "GET", Path: "/event"}); ok {
 		t.Fatal("a response Vary-ing on Cookie must never be cached — it would defeat per-visitor correctness")
 	}
 }
@@ -909,6 +909,40 @@ func TestServeHTTPRefusesVaryCookieSplitAcrossHeaderLines(t *testing.T) {
 	bob := getWith(t, e, url, "Cookie", "sid=bob").Body.String()
 	if bob != "dashboard for sid=bob" {
 		t.Fatalf("bob was served %q — one visitor's cookie-scoped response was replayed to another", bob)
+	}
+}
+
+// The Vary refusals read the raw field value and compare case-insensitively,
+// so they fire on every spelling a response can use — including the ones the
+// canonicalization downstream would have tidied up anyway. Pinned separately
+// because canonicalization is the kind of change that invites moving the
+// refusals behind it, where a name the canonicalizer does not recognise (or
+// declines to rewrite) would slip past.
+func TestServeHTTPRefusesVaryCookieAndStarInAnySpelling(t *testing.T) {
+	e := cacheProbeEdge(t, "spell.example.com", func(path string, h http.Header) {
+		h.Set("Cache-Control", "max-age=60")
+		switch path {
+		case "/lower":
+			h.Set("Vary", "accept-encoding, cookie")
+		case "/upper":
+			h.Add("Vary", "Accept-Language")
+			h.Add("Vary", "COOKIE")
+		case "/star":
+			h.Set("Vary", "Accept-Encoding ,  * ")
+		case "/ok":
+			h.Set("Vary", "accept-encoding")
+		}
+	})
+	for _, path := range []string{"/lower", "/upper", "/star", "/ok"} {
+		e.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "http://spell.example.com"+path, nil))
+	}
+	for _, path := range []string{"/lower", "/upper", "/star"} {
+		if n := cachedVariants(e, "spell.example.com", path); n != 0 {
+			t.Errorf("%s: %d variants cached, want 0 — Vary: Cookie and Vary: * must be refused whatever their spelling or line", path, n)
+		}
+	}
+	if n := cachedVariants(e, "spell.example.com", "/ok"); n != 1 {
+		t.Errorf("/ok: %d variants cached, want 1 — an ordinary Vary in lower case must still be cached", n)
 	}
 }
 

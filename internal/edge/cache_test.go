@@ -10,7 +10,7 @@ import (
 
 func TestCacheGetMissOnEmpty(t *testing.T) {
 	c := NewCache(10, 1<<20)
-	if _, ok := c.Get(CacheKey{Host: "a", Method: "GET", Path: "/"}); ok {
+	if _, ok := c.get(CacheKey{Host: "a", Method: "GET", Path: "/"}); ok {
 		t.Fatal("expected miss on empty cache")
 	}
 }
@@ -20,7 +20,7 @@ func TestCachePutThenGetHits(t *testing.T) {
 	key := CacheKey{Host: "a", Method: "GET", Path: "/event"}
 	resp := &CachedResponse{StatusCode: 200, Header: http.Header{}, Body: []byte("hi"), StoredAt: time.Now(), TTL: time.Minute}
 	c.Put(key, "", resp)
-	got, ok := c.Get(key)
+	got, ok := c.get(key)
 	if !ok {
 		t.Fatal("expected hit after put")
 	}
@@ -34,7 +34,7 @@ func TestCacheEntryExpiresAfterTTL(t *testing.T) {
 	key := CacheKey{Host: "a", Method: "GET", Path: "/event"}
 	resp := &CachedResponse{StatusCode: 200, Header: http.Header{}, Body: []byte("hi"), StoredAt: time.Now().Add(-2 * time.Minute), TTL: time.Minute}
 	c.Put(key, "", resp)
-	if _, ok := c.Get(key); ok {
+	if _, ok := c.get(key); ok {
 		t.Fatal("expected miss on expired entry")
 	}
 }
@@ -44,7 +44,7 @@ func TestCachePutOverMaxBodyBytesIsDropped(t *testing.T) {
 	key := CacheKey{Host: "a", Method: "GET", Path: "/event"}
 	resp := &CachedResponse{StatusCode: 200, Header: http.Header{}, Body: []byte("way too big"), StoredAt: time.Now(), TTL: time.Minute}
 	c.Put(key, "", resp)
-	if _, ok := c.Get(key); ok {
+	if _, ok := c.get(key); ok {
 		t.Fatal("expected oversized body to never be cached")
 	}
 }
@@ -57,15 +57,15 @@ func TestCacheEvictsLeastRecentlyUsedAtCapacity(t *testing.T) {
 	}
 	put("/one")
 	put("/two")
-	c.Get(mk("/one")) // touch /one so /two becomes the LRU victim
+	c.get(mk("/one")) // touch /one so /two becomes the LRU victim
 	put("/three")
-	if _, ok := c.Get(mk("/two")); ok {
+	if _, ok := c.get(mk("/two")); ok {
 		t.Fatal("expected /two to have been evicted as least-recently-used")
 	}
-	if _, ok := c.Get(mk("/one")); !ok {
+	if _, ok := c.get(mk("/one")); !ok {
 		t.Fatal("expected /one to survive (recently touched)")
 	}
-	if _, ok := c.Get(mk("/three")); !ok {
+	if _, ok := c.get(mk("/three")); !ok {
 		t.Fatal("expected /three to have been inserted")
 	}
 }
@@ -95,7 +95,9 @@ func TestCacheMixedVarySchemesCoexistForOneURL(t *testing.T) {
 		return &CachedResponse{StatusCode: 200, Header: http.Header{}, Body: []byte(b), StoredAt: time.Now(), TTL: time.Minute}
 	}
 
-	varied := CacheKey{Host: "a", Method: "GET", Path: "/page", VaryValue: "Origin=https://x;"}
+	// The VaryValue is spelled the way varyValue renders it: each value carries
+	// its byte length ahead of it ("Origin=" + len("https://x") + ":" + value).
+	varied := CacheKey{Host: "a", Method: "GET", Path: "/page", VaryValue: "Origin=9:https://x;"}
 	c.Put(varied, "Origin", mkResp("cors"))
 	plain := CacheKey{Host: "a", Method: "GET", Path: "/page"}
 	c.Put(plain, "", mkResp("plain"))
@@ -120,18 +122,23 @@ func TestCacheMixedVarySchemesCoexistForOneURL(t *testing.T) {
 }
 
 // Two responses that named different Vary headers must never share a slot,
-// even when their rendered VaryValues collide. varyValue writes "Name=value;"
-// pairs, so `A: b;C=d` under Vary: A renders exactly what `A: b` + `C: d`
-// renders under Vary: A, C. With Vary out of the key the second store would
-// overwrite the first's body while leaving the first's names on the entry, and
-// the next request matching those names would be served a body computed for
-// entirely different headers.
+// even when their rendered VaryValues collide. Length-prefixing now stops real
+// requests from colliding in the first place (see the varyValue tests below),
+// so this test forces the collision directly — both entries stored under one
+// hand-written VaryValue — to pin the structural guarantee behind it: Vary is a
+// key component, so agreement on the rendered values is only ever consulted
+// between entries that already agree on the name list. Without that, the second
+// store would overwrite the first's body while leaving the first's names on the
+// entry, and the next request matching those names would be served a body
+// computed for entirely different headers.
 func TestCacheCollidingVaryValuesUnderDifferentSchemesStaySeparate(t *testing.T) {
 	c := NewCache(10, 1<<20)
 	mkResp := func(b string) *CachedResponse {
 		return &CachedResponse{StatusCode: 200, Header: http.Header{}, Body: []byte(b), StoredAt: time.Now(), TTL: time.Minute}
 	}
-	const collide = "A=b;C=d;"
+	// What a request sending A: "b;C=d" renders under Vary: A — 5 is the length
+	// of that value, so the lookup below reaches the entry stored under it.
+	const collide = "A=5:b;C=d;"
 	key := CacheKey{Host: "a", Method: "GET", Path: "/page", VaryValue: collide}
 	c.Put(key, "A", mkResp("selected-on-A"))
 	c.Put(key, "A, C", mkResp("selected-on-A-and-C"))
@@ -204,6 +211,226 @@ func TestCacheVariantCapSpansVarySchemes(t *testing.T) {
 	}
 }
 
+// The documented cost of most-specific-first selection, pinned so that anyone
+// who "fixes" it has to change this test on purpose: a more-specific variant
+// outranks a strictly NEWER general one that also matches, so the older
+// Vary: Accept-Encoding entry keeps being served to gzip-accepting requests
+// while a fresher no-Vary entry sits beside it — and only its own TTL ends
+// that. The trade is deliberate (selectLocked's doc comment): this staleness is
+// bounded by TTL, whereas "newest wins" would hand the non-varying entry to
+// requests whose stored response actually depended on their headers, for as
+// long as it stayed the newest.
+func TestCacheOlderSpecificVariantShadowsNewerGeneralUntilItExpires(t *testing.T) {
+	c := NewCache(10, 1<<20)
+	base := CacheKey{Host: "a", Method: "GET", Path: "/page"}
+	gz := httptest.NewRequest("GET", "http://a/page", nil)
+	gz.Header.Set("Accept-Encoding", "gzip")
+
+	// The specific entry is stored FIRST and expires soon; the general one is
+	// stored after it and stays live for a minute.
+	specific := base
+	specific.VaryValue = varyValue(gz, "Accept-Encoding")
+	c.Put(specific, "Accept-Encoding", &CachedResponse{
+		StatusCode: 200, Header: http.Header{}, Body: []byte("older-gzip"),
+		StoredAt: time.Now().Add(-10 * time.Millisecond), TTL: 100 * time.Millisecond,
+	})
+	c.Put(base, "", &CachedResponse{
+		StatusCode: 200, Header: http.Header{}, Body: []byte("newer-general"),
+		StoredAt: time.Now(), TTL: time.Minute,
+	})
+
+	if got, ok := c.GetFor(base, gz); !ok || string(got.Body) != "older-gzip" {
+		t.Fatalf("GetFor(Accept-Encoding: gzip) = %v, %v; want older-gzip — the accepted cost: the more-specific variant wins even though the general one is newer", got, ok)
+	}
+
+	// ...until the shadowing entry's own TTL runs out, which is what bounds it.
+	time.Sleep(150 * time.Millisecond)
+	if got, ok := c.GetFor(base, gz); !ok || string(got.Body) != "newer-general" {
+		t.Fatalf("GetFor after the specific variant's TTL = %v, %v; want newer-general — the shadowing is bounded by that TTL, not permanent", got, ok)
+	}
+}
+
+// Two requests that differ only in which side of a Vary pair holds a given
+// substring must not share a cache slot. Under Vary: A, B the unprefixed
+// rendering wrote "A=u;B=v;B=w;" for BOTH `A: "u;B=v", B: "w"` and
+// `A: "u", B: "v;B=w"` — the separators were forgeable from inside a header
+// value, so whichever request stored first had its body served to the other out
+// of a cache shared by every visitor of the host. Length-prefixing each value
+// makes the rendering injective for a given Vary: the reader takes exactly len
+// bytes, so no content can be read as structure.
+func TestVaryValueLengthPrefixSeparatesRequestsThatOnceCollided(t *testing.T) {
+	const vary = "A, B"
+	first := httptest.NewRequest("GET", "http://a/page", nil)
+	first.Header.Set("A", "u;B=v")
+	first.Header.Set("B", "w")
+	second := httptest.NewRequest("GET", "http://a/page", nil)
+	second.Header.Set("A", "u")
+	second.Header.Set("B", "v;B=w")
+
+	if varyValue(first, vary) == varyValue(second, vary) {
+		t.Fatalf("varyValue rendered both requests as %q — a header value must not be able to forge the separators around it", varyValue(first, vary))
+	}
+
+	c := NewCache(10, 1<<20)
+	base := CacheKey{Host: "a", Method: "GET", Path: "/page"}
+	put := func(r *http.Request, body string) {
+		k := base
+		k.VaryValue = varyValue(r, vary)
+		c.Put(k, vary, &CachedResponse{StatusCode: 200, Header: http.Header{}, Body: []byte(body), StoredAt: time.Now(), TTL: time.Minute})
+	}
+	put(first, "for-first")
+	put(second, "for-second")
+
+	c.mu.Lock()
+	variants := len(c.byURL[base.urlKey()])
+	c.mu.Unlock()
+	if variants != 2 {
+		t.Fatalf("URL holds %d entries, want 2 — the two requests select on different values and must occupy different slots", variants)
+	}
+	if got, ok := c.GetFor(base, first); !ok || string(got.Body) != "for-first" {
+		t.Fatalf("GetFor(first) = %v, %v; want for-first", got, ok)
+	}
+	if got, ok := c.GetFor(base, second); !ok || string(got.Body) != "for-second" {
+		t.Fatalf("GetFor(second) = %v, %v; want for-second — the second request must never be served the first's body", got, ok)
+	}
+}
+
+// Header field names are case-insensitive (RFC 9110 §5.1), so a response
+// spelling its Vary "accept-encoding" names the same scheme as one spelling it
+// "Accept-Encoding". They must share one slot — otherwise two middlewares
+// disagreeing on capitalization quietly halve a URL's variant allowance and
+// double the misses.
+func TestCacheVaryNameCaseIsCanonicalizedToOneVariant(t *testing.T) {
+	c := NewCache(10, 1<<20)
+	base := CacheKey{Host: "a", Method: "GET", Path: "/page"}
+	req := httptest.NewRequest("GET", "http://a/page", nil)
+	req.Header.Set("Accept-Encoding", "gzip")
+	put := func(vary, body string) {
+		k := base
+		k.VaryValue = varyValue(req, vary)
+		c.Put(k, vary, &CachedResponse{StatusCode: 200, Header: http.Header{}, Body: []byte(body), StoredAt: time.Now(), TTL: time.Minute})
+	}
+	put("accept-encoding", "lowercase")
+	put("Accept-Encoding", "canonical")
+
+	c.mu.Lock()
+	variants := len(c.byURL[base.urlKey()])
+	c.mu.Unlock()
+	if variants != 1 {
+		t.Fatalf("URL holds %d entries, want 1 — Vary: accept-encoding and Vary: Accept-Encoding are the same scheme", variants)
+	}
+	if got, ok := c.GetFor(base, req); !ok || string(got.Body) != "canonical" {
+		t.Fatalf("GetFor = %v, %v; want canonical — the second store must have replaced the first, not landed beside it", got, ok)
+	}
+}
+
+// The Vary list is a set, not a sequence (RFC 9110 §12.5.5): "Vary: B, A" and
+// "Vary: A, B" select on the same headers. Canonical sorting means they share
+// one slot AND render values in the same order, so an app that emits its Vary
+// through two different middlewares does not split its own cache.
+func TestCacheVaryNameOrderIsCanonicalizedToOneVariant(t *testing.T) {
+	c := NewCache(10, 1<<20)
+	base := CacheKey{Host: "a", Method: "GET", Path: "/page"}
+	req := httptest.NewRequest("GET", "http://a/page", nil)
+	req.Header.Set("A", "one")
+	req.Header.Set("B", "two")
+	if varyValue(req, "B, A") != varyValue(req, "A, B") {
+		t.Fatalf("varyValue(B, A) = %q, varyValue(A, B) = %q; want identical — the Vary list has no ordering meaning", varyValue(req, "B, A"), varyValue(req, "A, B"))
+	}
+	put := func(vary, body string) {
+		k := base
+		k.VaryValue = varyValue(req, vary)
+		c.Put(k, vary, &CachedResponse{StatusCode: 200, Header: http.Header{}, Body: []byte(body), StoredAt: time.Now(), TTL: time.Minute})
+	}
+	put("B, A", "stored-as-B-A")
+	put("A, B", "stored-as-A-B")
+
+	c.mu.Lock()
+	variants := len(c.byURL[base.urlKey()])
+	c.mu.Unlock()
+	if variants != 1 {
+		t.Fatalf("URL holds %d entries, want 1 — Vary: B, A and Vary: A, B are the same scheme", variants)
+	}
+	if got, ok := c.GetFor(base, req); !ok || string(got.Body) != "stored-as-A-B" {
+		t.Fatalf("GetFor = %v, %v; want stored-as-A-B", got, ok)
+	}
+}
+
+// A Vary that is nothing but separators names no headers, so it selects on
+// nothing — which is what "no Vary" means. It must therefore take the no-Vary
+// path exactly: specificity 0, one shared slot with a genuinely Vary-less
+// response, and a match for every request. Left uncanonicalized it rendered
+// four empty names ("=;=;=;=;"), giving a scheme that also matched everything
+// but outranked real single-header variants with a specificity of 4.
+func TestCacheVaryOfOnlySeparatorsIsTreatedAsNoVary(t *testing.T) {
+	c := NewCache(10, 1<<20)
+	base := CacheKey{Host: "a", Method: "GET", Path: "/page"}
+	req := httptest.NewRequest("GET", "http://a/page", nil)
+	if vv := varyValue(req, ", , ,"); vv != "" {
+		t.Fatalf("varyValue(%q) = %q, want \"\" — a Vary naming no headers selects on nothing", ", , ,", vv)
+	}
+	c.Put(base, ", , ,", &CachedResponse{StatusCode: 200, Header: http.Header{}, Body: []byte("separators"), StoredAt: time.Now(), TTL: time.Minute})
+
+	c.mu.Lock()
+	var stored *cacheEntry
+	for _, el := range c.byURL[base.urlKey()] {
+		stored = el.Value.(*cacheEntry)
+	}
+	c.mu.Unlock()
+	if stored == nil {
+		t.Fatal("nothing cached")
+	}
+	if stored.key.Vary != "" {
+		t.Fatalf("stored under Vary %q, want \"\" — a Vary of only separators canonicalizes to no Vary at all", stored.key.Vary)
+	}
+	if s := stored.specificity(); s != 0 {
+		t.Fatalf("specificity = %d, want 0 — it must not outrank variants selected on real headers", s)
+	}
+
+	// Same slot as a genuinely Vary-less response, and a match for any request.
+	c.Put(base, "", &CachedResponse{StatusCode: 200, Header: http.Header{}, Body: []byte("no-vary"), StoredAt: time.Now(), TTL: time.Minute})
+	c.mu.Lock()
+	variants := len(c.byURL[base.urlKey()])
+	c.mu.Unlock()
+	if variants != 1 {
+		t.Fatalf("URL holds %d entries, want 1 — an empty Vary scheme is the no-Vary scheme", variants)
+	}
+	other := httptest.NewRequest("GET", "http://a/page", nil)
+	other.Header.Set("Accept-Language", "fr")
+	if got, ok := c.GetFor(base, other); !ok || string(got.Body) != "no-vary" {
+		t.Fatalf("GetFor = %v, %v; want no-vary for any request shape", got, ok)
+	}
+}
+
+// selectLocked ranges over a map, whose iteration order Go randomizes. Two
+// variants tied on both specificity and StoredAt must still resolve the same
+// way every time: a shared cache that answers one request two ways, run to run,
+// is unreproducible exactly when that matters.
+func TestCacheSelectionIsDeterministicWhenSpecificityAndAgeTie(t *testing.T) {
+	base := CacheKey{Host: "a", Method: "GET", Path: "/page"}
+	// Neither header is sent, so both entries match; both were stored at the
+	// same instant on one selecting header each.
+	req := httptest.NewRequest("GET", "http://a/page", nil)
+	stored := time.Now()
+
+	for i := 0; i < 50; i++ {
+		c := NewCache(10, 1<<20)
+		for _, v := range []struct{ vary, body string }{{"A", "selected-on-A"}, {"B", "selected-on-B"}} {
+			k := base
+			k.VaryValue = varyValue(req, v.vary)
+			c.Put(k, v.vary, &CachedResponse{StatusCode: 200, Header: http.Header{}, Body: []byte(v.body), StoredAt: stored, TTL: time.Minute})
+		}
+		got, ok := c.GetFor(base, req)
+		if !ok {
+			t.Fatal("expected a hit")
+		}
+		// The tie-break is by key, so the A variant wins every round.
+		if string(got.Body) != "selected-on-A" {
+			t.Fatalf("round %d served %q, want selected-on-A every round — a tie must not resolve by map iteration order", i, got.Body)
+		}
+	}
+}
+
 // A deploy replaces the code behind a host, so every cached page for it is
 // suspect — PurgeHost drops all of them, across paths and Vary variants, and
 // nothing belonging to any other host.
@@ -229,11 +456,11 @@ func TestCachePurgeHostRemovesEveryEntryForThatHost(t *testing.T) {
 		t.Fatalf("PurgeHost removed %d entries, want %d", n, len(keys))
 	}
 	for _, k := range keys {
-		if _, ok := c.Get(k); ok {
+		if _, ok := c.get(k); ok {
 			t.Fatalf("entry %+v survived PurgeHost", k)
 		}
 	}
-	if _, ok := c.Get(other); !ok {
+	if _, ok := c.get(other); !ok {
 		t.Fatal("PurgeHost(\"a\") must leave host b's entries untouched")
 	}
 	if n := c.PurgeHost("nobody"); n != 0 {
@@ -277,13 +504,13 @@ func TestCachePurgeURLRemovesAllVaryVariants(t *testing.T) {
 	if n != 2 {
 		t.Fatalf("purged %d entries, want 2", n)
 	}
-	if _, ok := c.Get(en); ok {
+	if _, ok := c.get(en); ok {
 		t.Fatal("expected en variant purged")
 	}
-	if _, ok := c.Get(fr); ok {
+	if _, ok := c.get(fr); ok {
 		t.Fatal("expected fr variant purged")
 	}
-	if _, ok := c.Get(other); !ok {
+	if _, ok := c.get(other); !ok {
 		t.Fatal("expected unrelated URL to survive purge")
 	}
 }
