@@ -204,10 +204,25 @@ func (e *Edge) Reload() error {
 		}
 		var proxy http.Handler
 		switch {
+		// Both reverse proxies get the Carlos-Purge response hook
+		// (purge_header.go): the app declares its own host's cache
+		// invalidations on the response it is already returning, and the edge
+		// applies them and strips the header before any client sees it. The
+		// hook closes over e rather than e.cache, because EnableCache runs
+		// AFTER New's startup Reload — capturing e.cache here would capture
+		// nil and the channel would be permanently inert.
+		//
+		// Static and status routes get no hook: their responses are the
+		// edge's own, built from bucket bytes by static.go/status.go, with no
+		// upstream in a position to declare anything.
 		case t.Socket != "":
-			proxy = unixProxy(t.Socket)
+			p := unixProxy(t.Socket)
+			p.ModifyResponse = e.purgeModifier(t.Host)
+			proxy = p
 		case t.Addr != "":
-			proxy = tcpProxy(t.Addr)
+			p := tcpProxy(t.Addr)
+			p.ModifyResponse = e.purgeModifier(t.Host)
+			proxy = p
 		case t.Kind == "static":
 			proxy = e.staticHandlerFor(t)
 		case t.Kind == "status":

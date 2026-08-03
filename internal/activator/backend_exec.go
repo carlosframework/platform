@@ -255,6 +255,22 @@ func (b *ExecBackend) Start(ctx context.Context, rt registry.Route) (Proc, strin
 	childVars := fileEnv
 	if b.Cache != nil {
 		childVars = withVar(fileEnv, "CARLOS_CONTROL_SOCKET", controlSocket)
+		// CARLOS_PURGE is ADVISORY, and that is the whole point of it: it
+		// tells the app that this box's edge reads the Carlos-Purge response
+		// header (internal/edge/purge_header.go), so the app can log or
+		// branch on it — but the channel works whether or not the app ever
+		// reads the variable, because a header the edge understands is inert
+		// when the app never emits it and honoured when it does. Unlike
+		// CARLOS_CONTROL_SOCKET, which names a listener that must actually
+		// exist and be reachable, an advisory var cannot become a lie.
+		//
+		// Set under the same b.Cache != nil gate for the same reason as the
+		// control socket: with no cache there is nothing to purge, so
+		// claiming a purge channel exists would be false.
+		//
+		// The header channel does not replace the socket one. Both are live
+		// for exec-backed instances; converging them is deferred (spec §10.3).
+		childVars = withVar(childVars, "CARLOS_PURGE", "header")
 	}
 	cmd := exec.Command(bin, "--socket", rt.Socket, "--db", dbPath)
 	cmd.Env = childEnv(childVars)

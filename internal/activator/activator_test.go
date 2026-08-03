@@ -2219,6 +2219,82 @@ func TestExecBackendStartMergesConfigEnvUnderOwnEnv(t *testing.T) {
 	}
 }
 
+// CARLOS_PURGE=header is the advisory half of the response-header purge
+// channel (internal/edge/purge_header.go): it tells the app this box's edge
+// reads Carlos-Purge, so the app can log or branch on it. It is ADDITIVE —
+// CARLOS_CONTROL_SOCKET must still be there beside it, because the header is
+// an additional channel and not a replacement — and it must never be a CLI
+// flag, for the same flag.ExitOnError reason the control socket isn't.
+//
+// The gate matches CARLOS_CONTROL_SOCKET's (b.Cache != nil, i.e. "there is
+// actually a cache to purge"), which is the same no-inert-feature discipline:
+// a variable naming a channel must not be set on a box where that channel
+// does nothing.
+func TestExecBackendStartAdvertisesHeaderPurgeChannel(t *testing.T) {
+	b := testExecBackend(t)
+	b.Cache = edge.NewCache(edge.DefaultCacheMaxEntries, edge.DefaultCacheMaxBodyBytes)
+	host := "purge-header.example.com"
+	argvPath, envPath := stageRecordingLiveFullEnv(t, b, host, "v1")
+
+	rt := registry.Route{
+		Host:   host,
+		Kind:   "instance",
+		Socket: filepath.Join(t.TempDir(), "instance.sock"),
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	proc, _, _ := b.Start(ctx, rt) // health-wait error from the fake binary is expected and irrelevant here
+	if proc != nil {
+		defer proc.Stop(context.Background())
+	}
+
+	child := map[string]string{}
+	for _, line := range strings.Split(waitForFile(t, envPath, time.Second), "\n") {
+		if k, v, ok := strings.Cut(line, "="); ok {
+			child[k] = v
+		}
+	}
+	if got := child["CARLOS_PURGE"]; got != "header" {
+		t.Fatalf("child CARLOS_PURGE = %q, want %q", got, "header")
+	}
+	if got := child["CARLOS_CONTROL_SOCKET"]; got != rt.Socket+".control" {
+		t.Fatalf("child CARLOS_CONTROL_SOCKET = %q, want %q — the header channel is ADDITIONAL, it does not replace the socket", got, rt.Socket+".control")
+	}
+	gotArgv := strings.Fields(waitForFile(t, argvPath, time.Second))
+	wantArgv := []string{"--socket", rt.Socket, "--db", filepath.Join(b.DataDir, rt.Host+".db")}
+	if !slices.Equal(gotArgv, wantArgv) {
+		t.Fatalf("child argv = %v, want %v — a flag the app binary doesn't parse makes it exit 2 at startup", gotArgv, wantArgv)
+	}
+}
+
+// The advisory var is gated on there being a cache at all: with none, there
+// is no purge channel to advertise and setting the var would be a lie.
+func TestExecBackendStartWithNilCacheSetsNoPurgeVar(t *testing.T) {
+	b := testExecBackend(t) // b.Cache left nil
+	host := "no-cache-purge.example.com"
+	_, envPath := stageRecordingLiveFullEnv(t, b, host, "v1")
+
+	rt := registry.Route{
+		Host:   host,
+		Kind:   "instance",
+		Socket: filepath.Join(t.TempDir(), "instance.sock"),
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	proc, _, _ := b.Start(ctx, rt)
+	if proc != nil {
+		defer proc.Stop(context.Background())
+	}
+
+	for _, line := range strings.Split(waitForFile(t, envPath, time.Second), "\n") {
+		if k, _, ok := strings.Cut(line, "="); ok && k == "CARLOS_PURGE" {
+			t.Fatalf("child saw %q with no cache configured", line)
+		}
+	}
+}
+
 // Spawning a fresh process for a host is a deploy boundary: the code behind
 // the host just changed, so every response cached from the old process is
 // stale. Start drops them all before the new process serves anything —
