@@ -700,6 +700,16 @@ func loadAlertState(path, box string) metrics.AlertState {
 // alertTick runs every tick, since a threshold breach deserves faster
 // detection than a metrics flush does.
 func metricsLoop() {
+	// This loop is always on and shares a process with the agent that serves
+	// this box's traffic, so a panic in it — an unreadable cgroup shape, a
+	// nil no one expected — must not take the box down with it. Monitoring
+	// stopping is a bad day; the box stopping is an outage.
+	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("agent: metrics loop panic, monitoring stopped for this process: %v", r)
+		}
+	}()
+
 	ctx := context.Background()
 	bucket := resolveStatusBucket(os.Getenv)
 	if bucket == "" {

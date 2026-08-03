@@ -532,6 +532,12 @@ func TestStatusPublishNeverReadsMetricsPrefixes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Without this the loop below has nothing to inspect and the test passes
+	// no matter what statusTick publishes — a tripwire across a doorway
+	// nobody walks through.
+	if len(keys) == 0 {
+		t.Fatal("no status/ keys after a publish tick — the tripwire is not armed")
+	}
 	for _, k := range keys {
 		body, _, err := store.Get(ctx, k)
 		if err != nil {
