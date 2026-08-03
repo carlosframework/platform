@@ -17,13 +17,16 @@ import (
 	"time"
 )
 
-// clearDeploymentEnv ensures neither direct-mode env var leaks in from the
-// process that's running the test binary — resolveMode must see a clean
-// slate to make its own env check meaningful.
+// clearDeploymentEnv ensures none of the three env vars resolveMode/pick
+// read leak in from the process running the test binary — resolveMode must
+// see a clean slate to make its own env check meaningful, and CARLOS_CONSOLE
+// left set would silently change which pick() branch a "" -console flag
+// takes.
 func clearDeploymentEnv(t *testing.T) {
 	t.Helper()
 	t.Setenv("CARLOS_DEPLOYMENT_BUCKET", "")
 	t.Setenv("CARLOS_DEPLOYMENT_DIR", "")
+	t.Setenv("CARLOS_CONSOLE", "")
 }
 
 func TestResolveModeDirectWins(t *testing.T) {
@@ -104,6 +107,41 @@ func TestResolveModeNothing(t *testing.T) {
 	}
 }
 
+// TestResolveModeExpiredCredentialOnly pins the minor fix: a credential that
+// EXISTS but has expired is a different situation from nothing configured at
+// all, and deserves a message that says so instead of offering to set up
+// direct mode from scratch.
+func TestResolveModeExpiredCredentialOnly(t *testing.T) {
+	useTempCredentials(t)
+	clearDeploymentEnv(t)
+
+	f, _ := loadCredentials()
+	f.put(credential{Console: "https://a.example", Address: "a@keymail.dev", Token: "t1", ExpiresAt: time.Now().Add(-time.Hour)})
+	if err := f.save(); err != nil {
+		t.Fatal(err)
+	}
+
+	sess, err := resolveMode("")
+	if sess != nil {
+		t.Fatalf("resolveMode with only an expired credential = %+v, want nil session", sess)
+	}
+	if err == nil {
+		t.Fatal("resolveMode with only an expired credential must error")
+	}
+	if !strings.Contains(err.Error(), "https://a.example") {
+		t.Fatalf("error %q does not name the expired console", err)
+	}
+	if !strings.Contains(err.Error(), "expired") {
+		t.Fatalf("error %q does not say the credential expired", err)
+	}
+	if !strings.Contains(err.Error(), "carlos auth login") {
+		t.Fatalf("error %q does not name the fix", err)
+	}
+	if strings.Contains(err.Error(), "CARLOS_DEPLOYMENT_BUCKET") {
+		t.Fatalf("error %q wrongly offers direct mode for an expired (not absent) credential", err)
+	}
+}
+
 func newTestSession(base string) *apiSession {
 	return &apiSession{c: newConsoleClient(base, "cli-token"), console: base, address: "a@keymail.dev"}
 }
@@ -120,7 +158,9 @@ func TestAPISessionShipMultipart(t *testing.T) {
 		gotAuth = r.Header.Get("Authorization")
 		mr, err := r.MultipartReader()
 		if err != nil {
-			t.Fatalf("request was not multipart: %v", err)
+			t.Errorf("request was not multipart: %v", err)
+			w.WriteHeader(http.StatusInternalServerError)
+			return
 		}
 		for {
 			part, err := mr.NextPart()
@@ -128,11 +168,15 @@ func TestAPISessionShipMultipart(t *testing.T) {
 				break
 			}
 			if err != nil {
-				t.Fatalf("reading part: %v", err)
+				t.Errorf("reading part: %v", err)
+				w.WriteHeader(http.StatusInternalServerError)
+				return
 			}
 			b, err := io.ReadAll(part)
 			if err != nil {
-				t.Fatalf("reading part body: %v", err)
+				t.Errorf("reading part body: %v", err)
+				w.WriteHeader(http.StatusInternalServerError)
+				return
 			}
 			if part.FormName() == "meta" {
 				metaBody = string(b)
@@ -157,12 +201,15 @@ func TestAPISessionShipMultipart(t *testing.T) {
 	}
 
 	s := newTestSession(ts.URL)
-	err := s.ship(context.Background(), "acct", "app", "1.2.3", "binary", map[string]string{
+	res, err := s.ship(context.Background(), "acct", "app", "1.2.3", "binary", map[string]string{
 		"zeta-amd64":  fileB,
 		"alpha-amd64": fileA,
 	})
 	if err != nil {
 		t.Fatalf("ship: %v", err)
+	}
+	if res.NoOp {
+		t.Fatal("a fresh (201) ship must not report NoOp")
 	}
 	if gotAuth != "Bearer cli-token" {
 		t.Fatalf("Authorization header = %q, want %q", gotAuth, "Bearer cli-token")
@@ -181,6 +228,51 @@ func TestAPISessionShipMultipart(t *testing.T) {
 	}
 }
 
+// TestAPISessionShipNoOp pins handleAPIShip's identical-reship response
+// exactly as apicli.go sends it: still "result": "shipped" — 200 rather
+// than 201 is the ONLY signal that nothing new was written, so NoOp must be
+// keyed off status, not the result string.
+func TestAPISessionShipNoOp(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mr, err := r.MultipartReader()
+		if err != nil {
+			t.Errorf("request was not multipart: %v", err)
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		for {
+			_, err := mr.NextPart()
+			if err == io.EOF {
+				break
+			}
+			if err != nil {
+				t.Errorf("reading part: %v", err)
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+		}
+		w.WriteHeader(http.StatusOK)
+		json.NewEncoder(w).Encode(map[string]any{
+			"result": "shipped", "version": "1.2.3", "artifacts": map[string]any{},
+		})
+	}))
+	defer ts.Close()
+
+	dir := t.TempDir()
+	file := filepath.Join(dir, "a.bin")
+	if err := os.WriteFile(file, []byte("aaa"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s := newTestSession(ts.URL)
+	res, err := s.ship(context.Background(), "acct", "app", "1.2.3", "binary", map[string]string{"alpha-amd64": file})
+	if err != nil {
+		t.Fatalf("ship: %v", err)
+	}
+	if !res.NoOp {
+		t.Fatalf("ship result = %+v, want NoOp true for a 200 identical re-ship", res)
+	}
+}
+
 func TestAPISessionShipErrorSurfacesServerMessage(t *testing.T) {
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusConflict)
@@ -196,10 +288,80 @@ func TestAPISessionShipErrorSurfacesServerMessage(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := newTestSession(ts.URL)
-	err := s.ship(context.Background(), "acct", "app", "1.2.3", "binary", map[string]string{"alpha-amd64": file})
+	_, err := s.ship(context.Background(), "acct", "app", "1.2.3", "binary", map[string]string{"alpha-amd64": file})
 	if err == nil || !strings.Contains(err.Error(), "already shipped with different content") {
 		t.Fatalf("ship error = %v, want the server's conflict message", err)
 	}
+}
+
+// TestAPISessionShipSurvivesSlowServer is the CRITICAL fix's proof: a slow
+// server holds the connection open longer than an old-style absolute client
+// Timeout would tolerate, but well within ship's own generous context.
+// shipHTTPClientTimeout (auth.go) is the injectable seam that lets both
+// halves of the point run fast, without an actual multi-minute sleep:
+// shrunk to a few milliseconds, the request fails exactly the way the
+// pre-fix code (which reused the JSON verbs' 30s-Timeout client) would have
+// on a real large upload; restored to its production zero value, the same
+// slow server succeeds because only the context bounds the request.
+func TestAPISessionShipSurvivesSlowServer(t *testing.T) {
+	t.Run("an absolute client Timeout fails against a slow server", func(t *testing.T) {
+		release := make(chan struct{})
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			<-release
+			io.Copy(io.Discard, r.Body)
+			w.WriteHeader(http.StatusCreated)
+			json.NewEncoder(w).Encode(map[string]any{"result": "shipped", "version": "1.2.3", "artifacts": map[string]any{}})
+		}))
+		defer func() {
+			close(release)
+			ts.Close()
+		}()
+
+		dir := t.TempDir()
+		file := filepath.Join(dir, "a.bin")
+		if err := os.WriteFile(file, []byte("aaa"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		s := newTestSession(ts.URL)
+
+		old := shipHTTPClientTimeout
+		shipHTTPClientTimeout = 30 * time.Millisecond
+		defer func() { shipHTTPClientTimeout = old }()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_, err := s.ship(ctx, "acct", "app", "1.2.3", "binary", map[string]string{"alpha-amd64": file})
+		if err == nil {
+			t.Fatal("ship with a tiny absolute client Timeout against a slow-to-answer server must fail")
+		}
+	})
+
+	t.Run("no absolute timeout survives the same slow server", func(t *testing.T) {
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			time.Sleep(150 * time.Millisecond) // longer than the tiny timeout above; well inside ship's context
+			io.Copy(io.Discard, r.Body)
+			w.WriteHeader(http.StatusCreated)
+			json.NewEncoder(w).Encode(map[string]any{"result": "shipped", "version": "1.2.3", "artifacts": map[string]any{}})
+		}))
+		defer ts.Close()
+
+		dir := t.TempDir()
+		file := filepath.Join(dir, "a.bin")
+		if err := os.WriteFile(file, []byte("aaa"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		s := newTestSession(ts.URL)
+		// shipHTTPClientTimeout is back at its zero production default here
+		// (the sibling subtest above restored it) — only the context bounds
+		// this call.
+		res, err := s.ship(context.Background(), "acct", "app", "1.2.3", "binary", map[string]string{"alpha-amd64": file})
+		if err != nil {
+			t.Fatalf("ship against a slow-but-healthy server = %v, want success", err)
+		}
+		if res.NoOp {
+			t.Fatal("a fresh (201) ship must not report NoOp")
+		}
+	})
 }
 
 // TestAPISessionStableRefusal pins handleAPIPromote's 403 shape: the CLI
@@ -217,7 +379,7 @@ func TestAPISessionStableRefusal(t *testing.T) {
 	defer ts.Close()
 
 	s := newTestSession(ts.URL)
-	err := s.promote(context.Background(), "acct", "app", "1.2.3", "canary")
+	_, err := s.promote(context.Background(), "acct", "app", "1.2.3", "canary")
 	if err == nil {
 		t.Fatal("promote against a stable refusal must error")
 	}
@@ -255,15 +417,83 @@ func TestAPISessionPromoteSuccess(t *testing.T) {
 		var req struct{ Version, Channel string }
 		json.NewDecoder(r.Body).Decode(&req)
 		if req.Version != "1.2.3" || req.Channel != "canary/a" {
-			t.Fatalf("promote body = %+v", req)
+			t.Errorf("promote body = %+v", req)
+			w.WriteHeader(http.StatusInternalServerError)
+			return
 		}
 		json.NewEncoder(w).Encode(map[string]any{"result": "promoted", "from": "", "to": "canary"})
 	}))
 	defer ts.Close()
 
 	s := newTestSession(ts.URL)
-	if err := s.promote(context.Background(), "acct", "app", "1.2.3", "canary/a"); err != nil {
+	res, err := s.promote(context.Background(), "acct", "app", "1.2.3", "canary/a")
+	if err != nil {
 		t.Fatalf("promote: %v", err)
+	}
+	if res.NoOp {
+		t.Fatal(`promote result = NoOp true, want false for a "promoted" result`)
+	}
+}
+
+// TestAPISessionPromoteNoOp pins the noop-parity fix: PromoteOnLadder
+// already found this version on this channel, and handleAPIPromote answers
+// {"result": "noop"} (still 200) — promote() must report that as NoOp true
+// rather than folding it into an ordinary success indistinguishable from an
+// actual promotion.
+func TestAPISessionPromoteNoOp(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		json.NewEncoder(w).Encode(map[string]any{"result": "noop"})
+	}))
+	defer ts.Close()
+
+	s := newTestSession(ts.URL)
+	res, err := s.promote(context.Background(), "acct", "app", "1.2.3", "canary/a")
+	if err != nil {
+		t.Fatalf("promote: %v", err)
+	}
+	if !res.NoOp {
+		t.Fatalf(`promote result = %+v, want NoOp true for a "noop" result`, res)
+	}
+}
+
+// TestAPISessionPromoteUnshippedVersionSurfacesServerText pins the
+// IMPORTANT fix: a 404 with a real JSON diagnosis (an unshipped version,
+// handleAPIPromote's release.GetManifest check) must reach the caller
+// verbatim, not be swallowed into the generic membership message that only
+// belongs to apiAccountApp's gate.
+func TestAPISessionPromoteUnshippedVersionSurfacesServerText(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+		json.NewEncoder(w).Encode(map[string]string{
+			"error": "Version 9.9.9 is not a shipped release of app.",
+		})
+	}))
+	defer ts.Close()
+
+	s := newTestSession(ts.URL)
+	_, err := s.promote(context.Background(), "acct", "app", "9.9.9", "canary/a")
+	if err == nil || !strings.Contains(err.Error(), "not a shipped release") {
+		t.Fatalf("promote 404 with a JSON diagnosis = %v, want the server's own text", err)
+	}
+	if strings.Contains(err.Error(), "check -account and -app") {
+		t.Fatalf("promote 404 with a real diagnosis must not be replaced by the membership message: %v", err)
+	}
+}
+
+// TestAPISessionPromoteAccountGateNotFound is the companion case: the SAME
+// 404 status, but apiAccountApp's gate (an unknown account/app or one the
+// caller doesn't belong to) — a text/plain http.NotFound body with no
+// "error" field at all — must still get the generic membership message.
+func TestAPISessionPromoteAccountGateNotFound(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.NotFound(w, r)
+	}))
+	defer ts.Close()
+
+	s := newTestSession(ts.URL)
+	_, err := s.promote(context.Background(), "nope", "app", "1.2.3", "canary/a")
+	if err == nil || !strings.Contains(err.Error(), "not found") || !strings.Contains(err.Error(), "-account") {
+		t.Fatalf("promote against the account/app gate 404 = %v, want the membership message", err)
 	}
 }
 

@@ -395,6 +395,22 @@ func (c *consoleClient) do(ctx context.Context, method, path string, in, out any
 	return res.StatusCode, nil
 }
 
+// shipHTTPClientTimeout is the ABSOLUTE per-request Timeout doMultipart's own
+// client carries — zero (the production default) means none: a ship relies
+// solely on its caller's context deadline (apimode.go's ship gives itself a
+// generous 15 minutes), because the console's own budget for a big upload —
+// up to 10 minutes to read the body, up to 2 more to store it
+// (internal/console/apicli.go) — already exceeds the 30s absolute Timeout
+// c.httpc carries for the JSON verbs. Reusing that client here would abort a
+// large, still-healthy upload CLIENT-side while the server was still working
+// on it, reporting a live ship as failed.
+//
+// A var only so a test can shrink it far below what any real upload takes —
+// set it small against a deliberately slow server and the request fails
+// fast, proving the failure mode the zero-Timeout client is built to avoid,
+// without an actual multi-minute sleep to demonstrate it.
+var shipHTTPClientTimeout time.Duration
+
 // doMultipart runs one multipart/form-data POST, streaming the body through
 // an io.Pipe rather than buffering it whole: write feeds the multipart.Writer
 // from a goroutine while http.Client reads the other end of the pipe as it
@@ -417,13 +433,22 @@ func (c *consoleClient) doMultipart(ctx context.Context, path string, write func
 	}()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.base+path, pr)
 	if err != nil {
+		// The write goroutine above is already running (or about to run) and
+		// will otherwise block forever trying to write to a pipe nobody ever
+		// reads: closing our end unblocks it with io.ErrClosedPipe instead of
+		// leaking it.
+		pr.Close()
 		return 0, nil, err
 	}
 	req.Header.Set("Content-Type", mw.FormDataContentType())
 	if c.token != "" {
 		req.Header.Set("Authorization", "Bearer "+c.token)
 	}
-	res, err := c.httpc.Do(req)
+	// A client of its own — see shipHTTPClientTimeout above — never c.httpc,
+	// whose 30s absolute Timeout is sized for the JSON verbs, not a large
+	// upload.
+	client := &http.Client{Timeout: shipHTTPClientTimeout}
+	res, err := client.Do(req)
 	if err != nil {
 		return 0, nil, err
 	}

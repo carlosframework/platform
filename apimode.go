@@ -28,6 +28,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"time"
 )
 
 // apiSession is the resolved API mode: which console, as whom. console and
@@ -62,6 +63,17 @@ func resolveMode(consoleFlag string) (*apiSession, error) {
 		// bucket/dir nor a login has TWO ways to fix it, and the naked "not
 		// logged in" message only offers one.
 		if err.Error() == noCredentialsMsg {
+			// But "not logged in" is also what pick() says when a credential
+			// EXISTS but every entry on disk has expired — its live-credential
+			// filter treats an expired entry as absent, so that case reaches
+			// this same string. Those are different problems for a person to
+			// fix ("configure a target" vs. "log back in"), and conflating
+			// them here would tell someone who has in fact logged in before
+			// that nothing is configured at all.
+			if expired := expiredCredentialFirst(); expired != nil {
+				return nil, fmt.Errorf("the credential for %s expired — run: carlos auth login -console %s",
+					expired.Console, expired.Console)
+			}
 			return nil, fmt.Errorf("no deployment target configured: " +
 				"set CARLOS_DEPLOYMENT_BUCKET (or CARLOS_DEPLOYMENT_DIR) for direct bucket access, " +
 				"or run carlos auth login -console <url> to work through a console")
@@ -76,12 +88,40 @@ func resolveMode(consoleFlag string) (*apiSession, error) {
 }
 
 // noCredentialsMsg is (*credentialFile).pick's exact wording (auth.go) for
-// "no -console given and there is nothing to pick from" — the one pick()
-// refusal that never mentions direct mode, since pick has no idea direct
-// mode exists. Matched by exact string rather than a sentinel error because
-// pick constructs a fresh error each call; this is the one pick() message
-// with no interpolated value, so an exact match is precise, not fragile.
+// "no -console given (and no CARLOS_CONSOLE either) and there is nothing
+// live to pick from" — the one pick() refusal that never mentions direct
+// mode, since pick has no idea direct mode exists. Matched by exact string
+// rather than a sentinel error because pick constructs a fresh error each
+// call; this is the one pick() message with no interpolated value, so an
+// exact match is precise, not fragile.
+//
+// It is ALSO the one case pick() reaches both when the credentials file is
+// genuinely empty and when it holds only expired entries (pick's "live"
+// filter excludes expired credentials before counting), which is why
+// resolveMode calls expiredCredentialFirst before treating it as "nothing
+// configured".
 const noCredentialsMsg = "not logged in — run: carlos auth login -console <url>"
+
+// expiredCredentialFirst reports whether the credentials file holds at
+// least one entry and every one of them is expired, returning one such
+// entry if so (and nil otherwise, including when the file is empty or
+// unreadable). Only ever consulted from the noCredentialsMsg branch above,
+// where consoleFlag and CARLOS_CONSOLE are already known to both be empty —
+// pick() would have taken its console!="" branch, and returned its OWN
+// (already specific) expired-credential message, otherwise.
+func expiredCredentialFirst() *credential {
+	f, err := loadCredentials()
+	if err != nil || len(f.Credentials) == 0 {
+		return nil
+	}
+	now := time.Now()
+	for i := range f.Credentials {
+		if !f.Credentials[i].Expired(now) {
+			return nil
+		}
+	}
+	return &f.Credentials[0]
+}
 
 // apiChannel is one row of a channel ladder read back through the console
 // API, mirroring the runChannels per-row ERROR behaviour: a channel whose
@@ -94,6 +134,22 @@ type apiChannel struct {
 	Err        string
 }
 
+// apiPromoteResult and apiShipResult carry the one fact Task 5 needs to
+// print a parity message: whether the console did nothing because the
+// request already matched what's live (a promote of a version already on
+// that channel; a re-ship of bytes already shipped under that version).
+// Every other field of the console's response (rung names, artifact
+// hashes) is deliberately not modelled here — the CLI already knows the
+// version/channel it asked for and prints those, never the server's echo of
+// them.
+type apiPromoteResult struct {
+	NoOp bool
+}
+
+type apiShipResult struct {
+	NoOp bool
+}
+
 // apiPath builds one /api/cli/apps/{account}/{app}/... path. account is
 // passed through verbatim (sqid or name, exactly what -account carried,
 // default "ops") — the console resolves it against the caller's own
@@ -102,30 +158,61 @@ func apiPath(account, app, tail string) string {
 	return "/api/cli/apps/" + url.PathEscape(account) + "/" + url.PathEscape(app) + tail
 }
 
-// notFoundErr is what every call here returns for a 404. apiAccountApp
-// (internal/console/apicli.go) answers an unknown account, an unknown app,
-// and someone else's account with the SAME http.NotFound — a byte-identical
-// text/plain body, not JSON, by design (a token holder must not learn which
-// of those three it was). This is the one sane message for all three.
+// notFoundErr is what every call here returns for a 404 whose body carries
+// no JSON "error" field. apiAccountApp (internal/console/apicli.go) answers
+// an unknown account, an unknown app, and someone else's account with the
+// SAME http.NotFound — a byte-identical text/plain body, not JSON, by design
+// (a token holder must not learn which of those three it was). This is the
+// one sane message for all three. A 404 that DOES carry an "error" field
+// (an unshipped version on promote, a channel with no history on rollback)
+// is a genuine server diagnosis, and apiErrorFromBody surfaces THAT text
+// instead — never rewritten into this one.
 func notFoundErr() error {
 	return errors.New("not found: check -account and -app, and that your token's address is a member")
 }
 
-// apiErrorFromBody turns a non-2xx status and its raw body into an error
-// for the plain {"error": "..."} shape every door but the stable-refusal
-// uses. 404 is special-cased because that body is text/plain, not JSON —
-// json.Unmarshal-ing it would silently produce no error field at all.
+// apiErrorFromBody turns a non-2xx status and its raw body into an error.
+// The JSON {"error": "..."} shape is tried FIRST, whatever the status code —
+// several doors (promote's unshipped-version 404, rollback's no-history 409)
+// answer a real diagnosis worth showing verbatim. Only when the body has no
+// such field at all — exactly what apiAccountApp's gate sends, a text/plain
+// "404 page not found" — does a 404 fall back to the generic membership
+// message; every other unreadable body just reports its status.
 func apiErrorFromBody(status int, body []byte) error {
-	if status == http.StatusNotFound {
-		return notFoundErr()
-	}
 	var e struct {
 		Error string `json:"error"`
 	}
 	if json.Unmarshal(body, &e) == nil && e.Error != "" {
 		return errors.New(e.Error)
 	}
+	if status == http.StatusNotFound {
+		return notFoundErr()
+	}
 	return fmt.Errorf("unexpected response (status %d)", status)
+}
+
+// getJSON runs one JSON GET and hands back the status and raw body without
+// interpreting a non-200 as an error itself, for the same reason postJSON
+// doesn't: a caller here needs the FULL body (to try apiErrorFromBody's
+// json-first decode), not just a pre-picked message.
+func (s *apiSession) getJSON(ctx context.Context, path string) (int, []byte, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, s.c.base+path, nil)
+	if err != nil {
+		return 0, nil, err
+	}
+	if s.c.token != "" {
+		req.Header.Set("Authorization", "Bearer "+s.c.token)
+	}
+	res, err := s.c.httpc.Do(req)
+	if err != nil {
+		return 0, nil, err
+	}
+	defer res.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(res.Body, 1<<20))
+	if err != nil {
+		return res.StatusCode, nil, err
+	}
+	return res.StatusCode, body, nil
 }
 
 // postJSON runs one JSON POST and hands back the status and raw body
@@ -177,29 +264,39 @@ func stableRefusal(status int, body []byte) (error, bool) {
 	return fmt.Errorf("%s\n  %s", refusal.Error, refusal.ConsoleURL), true
 }
 
-// promote asks the console to promote version onto channel. The response
-// carries RUNG names (From/To), not versions or channels — deliberately
-// unused here: the caller already knows the version and channel it asked
-// for and prints those, never res.From/res.To.
-func (s *apiSession) promote(ctx context.Context, account, app, version, channel string) error {
+// promote asks the console to promote version onto channel. The response's
+// "result" is the one field read here — "noop" when the ladder already had
+// this version on this channel — because everything else the response
+// carries (RUNG names in From/To) is not what the caller prints: the CLI
+// already knows the version/channel it asked for and prints those, never
+// res.From/res.To.
+func (s *apiSession) promote(ctx context.Context, account, app, version, channel string) (apiPromoteResult, error) {
 	in := struct {
 		Version string `json:"version"`
 		Channel string `json:"channel"`
 	}{version, channel}
 	status, body, err := s.postJSON(ctx, apiPath(account, app, "/promote"), in)
 	if err != nil {
-		return err
+		return apiPromoteResult{}, err
 	}
 	if status == http.StatusOK {
-		return nil
+		var res struct {
+			Result string `json:"result"`
+		}
+		if err := json.Unmarshal(body, &res); err != nil {
+			return apiPromoteResult{}, fmt.Errorf("promote: unreadable response: %w", err)
+		}
+		return apiPromoteResult{NoOp: res.Result == "noop"}, nil
 	}
 	if refErr, ok := stableRefusal(status, body); ok {
-		return refErr
+		return apiPromoteResult{}, refErr
 	}
-	return apiErrorFromBody(status, body)
+	return apiPromoteResult{}, apiErrorFromBody(status, body)
 }
 
 // rollback asks the console to roll channel back to its previous version.
+// There is no noop case for a rollback — it either has a previous version to
+// land on (409 if not) or it doesn't — so this stays error-only.
 func (s *apiSession) rollback(ctx context.Context, account, app, channel string) error {
 	in := struct {
 		Channel string `json:"channel"`
@@ -219,6 +316,13 @@ func (s *apiSession) rollback(ctx context.Context, account, app, channel string)
 
 // channels reads one app's channel ladder through the console.
 func (s *apiSession) channels(ctx context.Context, account, app string) ([]apiChannel, error) {
+	status, body, err := s.getJSON(ctx, apiPath(account, app, "/channels"))
+	if err != nil {
+		return nil, err
+	}
+	if status != http.StatusOK {
+		return nil, apiErrorFromBody(status, body)
+	}
 	var res struct {
 		Channels []struct {
 			Channel    string `json:"channel"`
@@ -228,12 +332,8 @@ func (s *apiSession) channels(ctx context.Context, account, app string) ([]apiCh
 			Error      string `json:"error"`
 		} `json:"channels"`
 	}
-	status, err := s.c.do(ctx, http.MethodGet, apiPath(account, app, "/channels"), nil, &res)
-	if err != nil {
-		if status == http.StatusNotFound {
-			return nil, notFoundErr()
-		}
-		return nil, err
+	if err := json.Unmarshal(body, &res); err != nil {
+		return nil, fmt.Errorf("channels: unreadable response: %w", err)
 	}
 	out := make([]apiChannel, len(res.Channels))
 	for i, ch := range res.Channels {
@@ -245,11 +345,22 @@ func (s *apiSession) channels(ctx context.Context, account, app string) ([]apiCh
 	return out, nil
 }
 
+// shipTimeout bounds ship's own context — generous on purpose. The console
+// gives itself up to 10 minutes to read the request body and 2 minutes to
+// store it (internal/console/apicli.go), well past the 30s absolute Timeout
+// the JSON verbs' shared client carries; ship must never inherit that 30s
+// cap (doMultipart, auth.go, uses its own client for exactly this reason),
+// but it still needs SOME bound of its own rather than running forever.
+const shipTimeout = 15 * time.Minute
+
 // ship uploads one release's artifacts as a multipart POST: the meta part
 // ({"version","kind"}) first, then one file part per entry in files (partName
 // -> local path), in map-key-sorted order — sorted so the wire bytes are
 // deterministic, since Go's map iteration order is not.
-func (s *apiSession) ship(ctx context.Context, account, app, version, kind string, files map[string]string) error {
+func (s *apiSession) ship(ctx context.Context, account, app, version, kind string, files map[string]string) (apiShipResult, error) {
+	ctx, cancel := context.WithTimeout(ctx, shipTimeout)
+	defer cancel()
+
 	names := make([]string, 0, len(files))
 	for name := range files {
 		names = append(names, name)
@@ -279,12 +390,20 @@ func (s *apiSession) ship(ctx context.Context, account, app, version, kind strin
 		return nil
 	})
 	if err != nil {
-		return err
+		return apiShipResult{}, err
 	}
-	if status == http.StatusOK || status == http.StatusCreated {
-		return nil
+	// handleAPIShip (internal/console/apicli.go) sends "result": "shipped"
+	// on BOTH paths — status is the only signal that distinguishes them: 201
+	// for bytes actually written, 200 when the request matched an identical
+	// version already on record and nothing new was stored.
+	switch status {
+	case http.StatusCreated:
+		return apiShipResult{NoOp: false}, nil
+	case http.StatusOK:
+		return apiShipResult{NoOp: true}, nil
+	default:
+		return apiShipResult{}, apiErrorFromBody(status, body)
 	}
-	return apiErrorFromBody(status, body)
 }
 
 // writeFilePart streams one local file into a multipart part named name, so
