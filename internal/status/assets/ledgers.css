@@ -121,6 +121,107 @@ button.more:hover { border-color: var(--accent); }
   overflow-wrap: anywhere;
 }
 
+/* ---- the typed views ----------------------------------------------------
+
+   Two ledgers get purpose-built pages. Neither gets a louder palette than the
+   generic browser above: a roadmap is a statement of intent and a milestone
+   list is a record of the past, and neither is a status signal. Everything
+   here reads status.css's properties, same as the rest. */
+
+/* The intentions banner. Bordered on the left like a quote, because that is
+   what it is: the project saying what this page does and does not promise. */
+.banner {
+  border-left: 3px solid var(--accent);
+  background: var(--accent-soft);
+  border-radius: 0 0.4rem 0.4rem 0;
+  padding: 0.6rem 0.85rem;
+  margin: 1rem 0;
+  font-size: 0.9rem;
+}
+
+/* A state group: the state as a heading, its size as a quiet counter beside
+   it, and the items as an unbulleted list — the bullet would compete with
+   the left rule each item already carries. */
+.state-heading { text-transform: capitalize; }
+.state-count {
+  font-size: 0.75rem;
+  font-weight: 600;
+  color: var(--muted);
+  margin-left: 0.5rem;
+}
+ul.items { list-style: none; display: flex; flex-direction: column; gap: 0.75rem; }
+.item {
+  border-left: 2px solid var(--rule);
+  padding: 0.1rem 0 0.1rem 0.85rem;
+}
+.item-title { font-weight: 600; }
+.item-note { color: var(--muted); font-size: 0.88rem; margin-top: 0.2rem; }
+.item-refs { margin-top: 0.3rem; display: flex; flex-wrap: wrap; gap: 0.4rem; }
+
+/* Refs are code either way: an https ref is a link inside the code span, a
+   repo-relative path is inert text in the same box. The reader sees the same
+   thing the file says, and can tell at a glance which ones lead anywhere. */
+code.ref {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.72rem;
+  background: var(--accent-soft);
+  border-radius: 0.3rem;
+  padding: 0.1rem 0.4rem;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+code.ref a { color: var(--accent); text-decoration: none; }
+code.ref a:hover { text-decoration: underline; }
+
+/* The change-history row's state counts: chips, so a publish that moved one
+   item from building to shipped is visible without reading numbers twice. */
+.chip-state {
+  background: var(--accent-soft);
+  color: var(--muted);
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+/* Milestones. One row per entry, grouped under the month it happened in. The
+   row is a flex line rather than a table so a long title wraps under itself
+   on a phone instead of pushing the date off the screen. */
+.months { display: flex; flex-direction: column; }
+h2.month {
+  font-size: 0.8rem;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--muted);
+  margin: 1.5rem 0 0.5rem;
+}
+.ms-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.25rem 0.7rem;
+  padding: 0.45rem 0;
+  border-bottom: 1px solid var(--rule);
+  font-size: 0.9rem;
+}
+.ms-date {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.8rem;
+  color: var(--muted);
+  min-width: 5.5rem;
+}
+.ms-repo { color: var(--muted); font-size: 0.8rem; }
+.ms-title { flex: 1 1 18rem; overflow-wrap: anywhere; }
+.ms-title a { color: var(--accent); text-decoration: none; }
+.ms-title a:hover { text-decoration: underline; }
+.ms-key { font-size: 0.75rem; }
+.ms-key a { color: var(--muted); text-decoration: none; }
+.ms-key a:hover { text-decoration: underline; }
+
+/* A curated milestone is bordered rather than filled: it was written by hand
+   rather than collected from a public repo, and the chip says so quietly. */
+.chip-kind { background: var(--accent-soft); color: var(--muted); font-weight: 500; }
+.chip-kind-tag { color: var(--accent); }
+.chip-kind-curated { background: none; border: 1px solid var(--rule); }
+
 footer.page-footer {
   max-width: 56rem;
   margin: 2.5rem auto 0;

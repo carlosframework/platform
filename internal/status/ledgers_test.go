@@ -1055,3 +1055,185 @@ func TestLedgerPageUnknownValuesAreEmDash(t *testing.T) {
 		t.Error("the em-dash must carry the fleet page's title so a reader can hover it")
 	}
 }
+
+// ---- Plan 2 Task 7: the typed renderers ----------------------------------
+//
+// Same asset-grep discipline as Task 6: these read the shipped bytes and
+// assert the properties that keep a typed view from becoming a way around the
+// shell's guards. The typed views are the only part of this page that reads
+// tenant JSON *as a schema* rather than as opaque text, so what they check
+// before they render is the whole contract.
+
+// TestLedgerPageRegistersTypedRenderers: the dispatch table is keyed on the
+// LEDGER NAME (plan ruling 12) and holds exactly the two shapes CARLOS
+// publishes. The lookup goes through an own-property check, because a ledger
+// may legally be named "constructor", "toString" or "valueOf" — all of them
+// match ledger.ValidName — and a bare RENDERERS[name] would hand back a
+// function off Object.prototype for every one of them.
+func TestLedgerPageRegistersTypedRenderers(t *testing.T) {
+	src := readAsset(t, "ledgers.html")
+	if !strings.Contains(src, "var RENDERERS = {") {
+		t.Fatal("ledgers.html must declare the RENDERERS dispatch table")
+	}
+	for _, needle := range []string{"roadmap: renderRoadmap", "milestones: renderMilestones"} {
+		if !strings.Contains(src, needle) {
+			t.Errorf("RENDERERS must register %q", needle)
+		}
+	}
+	for _, decl := range []string{
+		"function renderRoadmap(", "function renderMilestones(", "function renderGeneric(",
+		"function rendererFor(",
+	} {
+		if !strings.Contains(src, decl) {
+			t.Errorf("ledgers.html must define %s", decl)
+		}
+	}
+	lookup := funcBody(t, src, "function rendererFor(")
+	if !strings.Contains(lookup, "hasOwnProperty") {
+		t.Error("rendererFor must look the name up as an OWN property — a ledger named \"constructor\" is a valid ledger name")
+	}
+	// And the table is consulted in exactly one place, so a second lookup
+	// can't skip the own-property check.
+	if got := strings.Count(src, "RENDERERS["); got != 1 {
+		t.Errorf("RENDERERS is indexed %d times, want exactly 1 (inside rendererFor)", got)
+	}
+	if !within(src, "function rendererFor(", "RENDERERS[") {
+		t.Error("the RENDERERS lookup must be inside rendererFor")
+	}
+	// The chain view is what dispatches: a name with no typed renderer keeps
+	// the generic browser.
+	view := funcBody(t, src, "function renderChainView(")
+	for _, needle := range []string{"rendererFor(", "renderGeneric("} {
+		if !strings.Contains(view, needle) {
+			t.Errorf("renderChainView must dispatch through rendererFor and default to the generic browser; missing %q", needle)
+		}
+	}
+}
+
+// TestTypedRenderersFallBackToGeneric: a consumer app may publish a ledger
+// named "roadmap" or "milestones" carrying an entirely different shape (plan
+// design decision 5). Both renderers therefore validate the head entry's
+// payload BEFORE rendering anything, and hand a mismatch to the generic
+// browser — which renders the payload as what it actually is. The shared
+// guard also refuses the three chain-integrity failures a typed view must not
+// paper over: a head key outside this ledger, an unreadable entry, and an
+// entry naming another ledger.
+func TestTypedRenderersFallBackToGeneric(t *testing.T) {
+	src := readAsset(t, "ledgers.html")
+	for _, c := range []struct{ renderer, shape string }{
+		{"function renderRoadmap(", "roadmapPayload"},
+		{"function renderMilestones(", "milestonePayload"},
+	} {
+		body := funcBody(t, src, c.renderer)
+		if !strings.Contains(body, "typedHead(") {
+			t.Errorf("%s must validate the head entry through typedHead before rendering", c.renderer)
+		}
+		if !strings.Contains(body, c.shape) {
+			t.Errorf("%s must pass its own shape validator (%s) to the guard", c.renderer, c.shape)
+		}
+	}
+	guard := funcBody(t, src, "function typedHead(")
+	for _, needle := range []string{"pathForKey(", "renderGeneric(", "shape(", "ctx.ledger"} {
+		if !strings.Contains(guard, needle) {
+			t.Errorf("typedHead must pin the head key, check the entry names this ledger, and fall back; missing %q", needle)
+		}
+	}
+	if got := strings.Count(guard, "renderGeneric("); got < 3 {
+		t.Errorf("typedHead falls back %d times, want one per refusal (bad key, unreadable entry, wrong shape)", got)
+	}
+
+	// Each validator type-checks EVERY field its view renders, and returns
+	// null — never a partially-trusted object — on any mismatch.
+	roadmap := funcBody(t, src, "function roadmapPayload(")
+	for _, needle := range []string{
+		`payload.kind !== "roadmap"`, "blob_sha256", "SHA256_RE", "payload.updated",
+		"payload.items", "payload.counts", "payload.source", "return null;",
+	} {
+		if !strings.Contains(roadmap, needle) {
+			t.Errorf("roadmapPayload must type-check every rendered field; missing %q", needle)
+		}
+	}
+	milestone := funcBody(t, src, "function milestonePayload(")
+	for _, field := range []string{"id", "date", "repo", "title", "ref", "kind"} {
+		if !strings.Contains(milestone, "payload."+field) {
+			t.Errorf("milestonePayload must type-check payload.%s", field)
+		}
+	}
+	if !strings.Contains(milestone, "return null;") {
+		t.Error("milestonePayload must return null on mismatch")
+	}
+	// Kinds are matched against a LIST, not an object: an object lookup says
+	// yes to "constructor" and "toString".
+	if !strings.Contains(src, `var MILESTONE_KINDS = ["tag", "pr", "curated"];`) {
+		t.Error("the kind allowlist must be an array — an object lookup answers for Object.prototype's keys")
+	}
+	if !strings.Contains(milestone, "MILESTONE_KINDS.indexOf(") {
+		t.Error("milestonePayload must check kind against the allowlist array")
+	}
+}
+
+// TestRoadmapRendererBuildsBlobKeyLocally is plan ruling 11 in test form: the
+// payload carries a HASH and no key, and the renderer addresses the corpus by
+// its own <sqid>/<app>/<ledger> plus that hash — so a payload can never steer
+// a reader's browser at another object. The fetch still goes through
+// pathForKey, so the same pin that guards a walked entry guards the corpus.
+func TestRoadmapRendererBuildsBlobKeyLocally(t *testing.T) {
+	src := readAsset(t, "ledgers.html")
+	if strings.Contains(src, "blob_key") {
+		t.Errorf("the roadmap payload carries no key and the page must not look for one: %q must not appear in the asset", "blob_key")
+	}
+	body := funcBody(t, src, "function roadmapView(")
+	for _, needle := range []string{"ctx.sqid", "ctx.app", "ctx.ledger", `"/blobs/"`, "blob_sha256", "pathForKey("} {
+		if !strings.Contains(body, needle) {
+			t.Errorf("roadmapView must build the corpus key from the page's own route plus the payload's hash; missing %q", needle)
+		}
+	}
+	// The corpus is fetched, like everything else, through the one door.
+	if !strings.Contains(body, "fetchJSON(") {
+		t.Error("the corpus must be fetched through fetchJSON")
+	}
+}
+
+// TestRoadmapPageCarriesIntentionsBanner: the standing sentence, verbatim.
+// It is the difference between a roadmap page and a promise page, and the
+// plan pins the wording, so the test pins the bytes.
+func TestRoadmapPageCarriesIntentionsBanner(t *testing.T) {
+	src := readAsset(t, "ledgers.html")
+	const banner = "Roadmap items are intentions, not commitments — every change to this file is recorded in the chain below."
+	if !strings.Contains(src, banner) {
+		t.Errorf("ledgers.html must carry the intentions banner verbatim:\n%s", banner)
+	}
+}
+
+// TestMilestonesRendererGroupsByMonth: the milestones view is a dated feed,
+// so it reads as one — newest first, grouped by YYYY-MM, each row carrying a
+// kind chip and a title linked through safeHref. The month comes from a date
+// this page has already checked the shape of; a payload whose date is
+// anything else never reaches the grouping (it fails validation first).
+func TestMilestonesRendererGroupsByMonth(t *testing.T) {
+	src := readAsset(t, "ledgers.html")
+	body := funcBody(t, src, "function emitMilestone(")
+	for _, needle := range []string{"slice(0, 7)", "state.month", "monthHeading("} {
+		if !strings.Contains(body, needle) {
+			t.Errorf("emitMilestone must group rows by YYYY-MM; missing %q", needle)
+		}
+	}
+	row := funcBody(t, src, "function milestoneRow(")
+	for _, needle := range []string{"chip-kind", "safeHref(", "m.repo", "m.title", "m.date"} {
+		if !strings.Contains(row, needle) {
+			t.Errorf("a milestone row is date + kind chip + repo + linked title; missing %q", needle)
+		}
+	}
+	// The date shape the grouping depends on, lifted out and run for real.
+	re := assetRegexp(t, src, "MILESTONE_DATE_RE")
+	for _, ok := range []string{"2026-08-03", "1999-12-31"} {
+		if !re.MatchString(ok) {
+			t.Errorf("MILESTONE_DATE_RE rejects a real date: %q", ok)
+		}
+	}
+	for _, bad := range []string{"2026-8-3", "20260803", "2026-08-03T00:00:00Z", "x2026-08-03", "2026-08-033"} {
+		if re.MatchString(bad) {
+			t.Errorf("MILESTONE_DATE_RE accepts a date it must refuse: %q", bad)
+		}
+	}
+}
