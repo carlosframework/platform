@@ -98,6 +98,10 @@ commands:
                              -host <h> -hibernate[=false]: hibernate when idle
                               (refused for a route whose release declares the
                               daemon capability)
+                             -host <h> -backing <unit|"">: who owns this
+                              route's process — a carlos-app@<host> systemd
+                              unit, or an exec child of the agent (the
+                              migration's one write; grants need unit backing)
   auth                       login | whoami | logout — who this terminal is
                               (headless? don't log in: pass -owner instead)
   accounts                   create | list | migrate — the tenancy primitive

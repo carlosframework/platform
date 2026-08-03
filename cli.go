@@ -350,14 +350,27 @@ func runRoute(args []string) {
 		log.Fatal("route: -grant and -revoke are mutually exclusive — a grant and a revoke of the same route are two operations, and typing both leaves it ambiguous which one you meant to happen")
 	}
 	grantAxis := *grant != "" || *revoke != ""
+	// -backing is a single-route axis exactly like the other two, and it is
+	// held to the same exclusions (2026-08-03 review, I2). It was not, and
+	// each gap was a SILENT PARTIAL: the switch below runs grantAxis first,
+	// then hibernateSet, then -backing, so `-hibernate=false -backing unit`
+	// wrote the hibernate column and dropped the backing stamp on the floor
+	// without a word, and `-backing unit -channel canary/x` stamped the row
+	// and never repointed it. An operator who typed both wanted both; a
+	// command that does one of them and reports success is worse than one
+	// that refuses.
 	if grantAxis && hibernateSet {
 		log.Fatal("route: -grant/-revoke and -hibernate are mutually exclusive — run them as two commands, so each meets its own rail alone")
 	}
-	if (grantAxis || hibernateSet) && (*channel != "" || *environment != "") {
-		log.Fatal("route: -grant/-revoke/-hibernate cannot be combined with -channel or -environment — a capability grant and a repoint are different operations with different rails, and one command that did both would commit them together")
+	if backingSet && (grantAxis || hibernateSet) {
+		log.Fatal("route: -backing is mutually exclusive with -grant/-revoke and -hibernate — run them as two commands, so each meets its own rail alone. " +
+			"The order is not arbitrary either: -backing unit comes FIRST, because a grant onto a route that is not unit-backed is refused (it would materialize nothing)")
 	}
-	if (grantAxis || hibernateSet) && *host == "" {
-		log.Fatal("route: -grant/-revoke/-hibernate require -host, never -app: grants are per route per box by design, and a bulk grant is precisely the operation nobody should be able to type by accident\n\n" + usage)
+	if (grantAxis || hibernateSet || backingSet) && (*channel != "" || *environment != "") {
+		log.Fatal("route: -grant/-revoke/-hibernate/-backing cannot be combined with -channel or -environment — a capability grant and a repoint are different operations with different rails, and one command that did both would commit them together")
+	}
+	if (grantAxis || hibernateSet || backingSet) && *host == "" {
+		log.Fatal("route: -grant/-revoke/-hibernate/-backing require -host, never -app: grants and process backing are per route per box by design, and a bulk grant is precisely the operation nobody should be able to type by accident\n\n" + usage)
 	}
 	// The token is checked BEFORE the registry is opened for writing: a typo
 	// should cost nothing and reach nothing.
@@ -369,6 +382,18 @@ func runRoute(args []string) {
 		if err := caps.ValidGrantToken(tok); err != nil {
 			log.Fatalf("route: %v", err)
 		}
+	}
+	// And so is -backing's value, for the same reason and at the same moment
+	// (2026-08-03 review, I1): runRouteBacking's doc comment already claimed
+	// this check ("the value is \"\" or BackingUnit, checked at the flag
+	// before the registry is even opened") while nothing performed it, and
+	// registry.SetBacking writes the column verbatim. `-backing unti` was
+	// therefore accepted, wrote "unti", and left the route neither unit-backed
+	// (release.adoptable compares against BackingUnit exactly) nor visibly
+	// wrong — the migration's one write, silently a no-op. Same wording as
+	// runAdd's check, which is the other door onto this column.
+	if backingSet && *backing != "" && *backing != registry.BackingUnit {
+		log.Fatalf("route: backing %q: want %q (a carlos-app@<host> systemd unit) or \"\" (an exec child of the agent)", *backing, registry.BackingUnit)
 	}
 	if *channel == "" && *environment == "" && !grantAxis && !hibernateSet && !backingSet {
 		log.Fatal(`route: at least one of -channel, -environment, -grant, -revoke, -hibernate or -backing is required. "" only means stable-by-default at route CREATION (carlos add) — ` +
