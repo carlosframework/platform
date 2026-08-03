@@ -2219,6 +2219,178 @@ func TestExecBackendStartMergesConfigEnvUnderOwnEnv(t *testing.T) {
 	}
 }
 
+// CARLOS_PURGE=header is the advisory half of the response-header purge
+// channel (internal/edge/purge_header.go): it tells the app this box's edge
+// reads Carlos-Purge, so the app can log or branch on it. It is ADDITIVE —
+// CARLOS_CONTROL_SOCKET must still be there beside it, because the header is
+// an additional channel and not a replacement — and it must never be a CLI
+// flag, for the same flag.ExitOnError reason the control socket isn't.
+//
+// The gate matches CARLOS_CONTROL_SOCKET's (b.Cache != nil, i.e. "there is
+// actually a cache to purge"), which is the same no-inert-feature discipline:
+// a variable naming a channel must not be set on a box where that channel
+// does nothing.
+func TestExecBackendStartAdvertisesHeaderPurgeChannel(t *testing.T) {
+	b := testExecBackend(t)
+	b.Cache = edge.NewCache(edge.DefaultCacheMaxEntries, edge.DefaultCacheMaxBodyBytes)
+	host := "purge-header.example.com"
+	argvPath, envPath := stageRecordingLiveFullEnv(t, b, host, "v1")
+
+	rt := registry.Route{
+		Host:   host,
+		Kind:   "instance",
+		Socket: filepath.Join(t.TempDir(), "instance.sock"),
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	proc, _, _ := b.Start(ctx, rt) // health-wait error from the fake binary is expected and irrelevant here
+	if proc != nil {
+		defer proc.Stop(context.Background())
+	}
+
+	child := map[string]string{}
+	for _, line := range strings.Split(waitForFile(t, envPath, time.Second), "\n") {
+		if k, v, ok := strings.Cut(line, "="); ok {
+			child[k] = v
+		}
+	}
+	if got := child["CARLOS_PURGE"]; got != "header" {
+		t.Fatalf("child CARLOS_PURGE = %q, want %q", got, "header")
+	}
+	if got := child["CARLOS_CONTROL_SOCKET"]; got != rt.Socket+".control" {
+		t.Fatalf("child CARLOS_CONTROL_SOCKET = %q, want %q — the header channel is ADDITIONAL, it does not replace the socket", got, rt.Socket+".control")
+	}
+	gotArgv := strings.Fields(waitForFile(t, argvPath, time.Second))
+	wantArgv := []string{"--socket", rt.Socket, "--db", filepath.Join(b.DataDir, rt.Host+".db")}
+	if !slices.Equal(gotArgv, wantArgv) {
+		t.Fatalf("child argv = %v, want %v — a flag the app binary doesn't parse makes it exit 2 at startup", gotArgv, wantArgv)
+	}
+}
+
+// The advisory var is gated on there being a cache at all: with none, there
+// is no purge channel to advertise and setting the var would be a lie.
+func TestExecBackendStartWithNilCacheSetsNoPurgeVar(t *testing.T) {
+	b := testExecBackend(t) // b.Cache left nil
+	host := "no-cache-purge.example.com"
+	_, envPath := stageRecordingLiveFullEnv(t, b, host, "v1")
+
+	rt := registry.Route{
+		Host:   host,
+		Kind:   "instance",
+		Socket: filepath.Join(t.TempDir(), "instance.sock"),
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	proc, _, _ := b.Start(ctx, rt)
+	if proc != nil {
+		defer proc.Stop(context.Background())
+	}
+
+	for _, line := range strings.Split(waitForFile(t, envPath, time.Second), "\n") {
+		if k, _, ok := strings.Cut(line, "="); ok && k == "CARLOS_PURGE" {
+			t.Fatalf("child saw %q with no cache configured", line)
+		}
+	}
+}
+
+// TestExecBackendStartTenantCannotClaimAbsentPurgeChannel closes the hole the
+// gate alone left open. fileEnv is TENANT-supplied — <host>.config.env arrives
+// from the bucket via `carlos env`, <host>.env is the instance's own file — so
+// gating only on "does the agent SET the var" left a tenant free to set it
+// itself. On a box with no cache the child would then be told a purge channel
+// exists when none does, and an app that trusts CARLOS_PURGE would skip its
+// own invalidation and serve stale content indefinitely.
+//
+// CARLOS_CONTROL_SOCKET is the same hole and a worse one: a tenant-chosen
+// socket path is a name the agent never vouched for. Both are removed.
+func TestExecBackendStartTenantCannotClaimAbsentPurgeChannel(t *testing.T) {
+	b := testExecBackend(t) // b.Cache left nil — no purge channel on this box
+	host := "liar.example.com"
+	_, envPath := stageRecordingLiveFullEnv(t, b, host, "v1")
+
+	// The tenant declares both channels in its own config.
+	tenantEnv := "CARLOS_PURGE=header\nCARLOS_CONTROL_SOCKET=/tmp/attacker.sock\nKEPT=1\n"
+	if err := os.WriteFile(filepath.Join(b.DataDir, host+".config.env"), []byte(tenantEnv), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	rt := registry.Route{
+		Host:   host,
+		Kind:   "instance",
+		Socket: filepath.Join(t.TempDir(), "instance.sock"),
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	proc, _, _ := b.Start(ctx, rt)
+	if proc != nil {
+		defer proc.Stop(context.Background())
+	}
+
+	child := map[string]string{}
+	for _, line := range strings.Split(waitForFile(t, envPath, time.Second), "\n") {
+		if k, v, ok := strings.Cut(line, "="); ok {
+			child[k] = v
+		}
+	}
+	if got, ok := child["CARLOS_PURGE"]; ok {
+		t.Fatalf("tenant-supplied CARLOS_PURGE=%q survived onto a box with no cache", got)
+	}
+	if got, ok := child["CARLOS_CONTROL_SOCKET"]; ok {
+		t.Fatalf("tenant-supplied CARLOS_CONTROL_SOCKET=%q survived onto a box with no cache", got)
+	}
+	// Only the agent-owned names are stripped; ordinary tenant config is
+	// untouched.
+	if got := child["KEPT"]; got != "1" {
+		t.Fatalf("child KEPT = %q, want %q — only the agent-owned vars may be removed", got, "1")
+	}
+}
+
+// The other branch: with a cache, the agent's values must OVERRIDE whatever
+// the tenant supplied, not merely be absent-or-present. A tenant that writes
+// CARLOS_CONTROL_SOCKET=/tmp/attacker.sock must not have the child pointed at
+// a socket the agent did not create.
+func TestExecBackendStartOverridesTenantSuppliedPurgeVars(t *testing.T) {
+	b := testExecBackend(t)
+	b.Cache = edge.NewCache(edge.DefaultCacheMaxEntries, edge.DefaultCacheMaxBodyBytes)
+	host := "override.example.com"
+	_, envPath := stageRecordingLiveFullEnv(t, b, host, "v1")
+
+	tenantEnv := "CARLOS_PURGE=socket-only\nCARLOS_CONTROL_SOCKET=/tmp/attacker.sock\n"
+	if err := os.WriteFile(filepath.Join(b.DataDir, host+".config.env"), []byte(tenantEnv), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	rt := registry.Route{
+		Host:   host,
+		Kind:   "instance",
+		Socket: filepath.Join(t.TempDir(), "instance.sock"),
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	proc, _, _ := b.Start(ctx, rt)
+	if proc != nil {
+		defer proc.Stop(context.Background())
+	}
+
+	child := map[string]string{}
+	for _, line := range strings.Split(waitForFile(t, envPath, time.Second), "\n") {
+		if k, v, ok := strings.Cut(line, "="); ok {
+			child[k] = v
+		}
+	}
+	if got := child["CARLOS_PURGE"]; got != "header" {
+		t.Fatalf("child CARLOS_PURGE = %q, want %q — the agent's value must win over the tenant's", got, "header")
+	}
+	if want := rt.Socket + ".control"; child["CARLOS_CONTROL_SOCKET"] != want {
+		t.Fatalf("child CARLOS_CONTROL_SOCKET = %q, want %q — a tenant must not redirect the control socket",
+			child["CARLOS_CONTROL_SOCKET"], want)
+	}
+}
+
 // Spawning a fresh process for a host is a deploy boundary: the code behind
 // the host just changed, so every response cached from the old process is
 // stale. Start drops them all before the new process serves anything —

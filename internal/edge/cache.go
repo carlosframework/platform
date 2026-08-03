@@ -409,6 +409,34 @@ func (c *Cache) PurgeURL(host, path, rawQuery string) int {
 	return n
 }
 
+// PurgePath drops every cached entry for (host, path) REGARDLESS of query
+// string — every query variant and every Vary variant of each, for both GET
+// and HEAD — and returns how many it removed.
+//
+// This is the primitive behind a bare-path Carlos-Purge target. PurgeURL
+// needs the exact RawQuery, so an app that wrote to /events/42 and purged
+// "/events/42" left /events/42?utm_source=newsletter serving the pre-write
+// body until its TTL ran out — the cached copies a campaign or a locale
+// switcher created are exactly the ones a reader is most likely to land on.
+//
+// It rides the byPath index, which already groups entries by
+// (Host, Method, Path) for the per-path admission cap, so this costs two map
+// lookups rather than a scan. Both method keys are purged for the same reason
+// PurgeURL does it: a write invalidates the GET and the HEAD alike.
+func (c *Cache) PurgePath(host, path string) int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	n := 0
+	for _, method := range [...]string{"GET", "HEAD"} {
+		pk := cachePathKey{Host: host, Method: method, Path: path}
+		for _, el := range elementsOf(c.byPath[pk]) {
+			c.removeLocked(el)
+			n++
+		}
+	}
+	return n
+}
+
 // PurgeHost drops every cached entry for host — all paths, all query strings,
 // all Vary variants — and returns how many it removed. This is what a deploy
 // calls: a fresh process for a host means new code and potentially new
