@@ -97,6 +97,8 @@ func MintKeyGrant(root ed25519.PrivateKey, name string, rungs []string, ttl time
 	}
 	// Checked here as well as in validateGrant so the refusal names the flag
 	// the operator typed rather than the document they never saw.
+	seen := map[string]bool{}
+	deduped := rungs[:0:0]
 	for _, r := range rungs {
 		if r == RungStable {
 			return "", "", fmt.Errorf("mint key grant: %s is never delegable — moving stable requires the root key itself", RungStable)
@@ -104,7 +106,14 @@ func MintKeyGrant(root ed25519.PrivateKey, name string, rungs []string, ttl time
 		if RungIndex(r) < 0 {
 			return "", "", fmt.Errorf("mint key grant: %q is not a rung (%s)", r, strings.Join(delegableRungs(), ", "))
 		}
+		// Deduped at mint (2026-08-03 review, MINOR 6): a repeated rung is
+		// harmless to verify but noise in every grant listing forever.
+		if !seen[r] {
+			seen[r] = true
+			deduped = append(deduped, r)
+		}
 	}
+	rungs = deduped
 	pub, priv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		return "", "", err
@@ -262,6 +271,17 @@ func (g *Grant) allows(channel string, at time.Time) error {
 	if at.After(g.ExpiresAt) {
 		return fmt.Errorf("key grant %q expired at %s, before %s",
 			g.Name, g.ExpiresAt.Format(time.RFC3339), at.UTC().Format(time.RFC3339))
+	}
+	// The lower bound (2026-08-03 review, IMPORTANT 1): a pointer dated
+	// before the grant even existed is forged history — no real promotion by
+	// this key can predate the key. Clock-free and adoption-safe for the same
+	// reason the upper bound is: a genuine promotion always stamps
+	// promoted_at at or after minted_at, so nothing legitimately adopted can
+	// trip this, while a backdated pointer aimed under the grant's floor
+	// fails closed.
+	if at.Before(g.MintedAt) {
+		return fmt.Errorf("key grant %q was minted %s; a pointer dated %s predates the key that signed it",
+			g.Name, g.MintedAt.Format(time.RFC3339), at.UTC().Format(time.RFC3339))
 	}
 	return nil
 }

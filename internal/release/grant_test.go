@@ -374,3 +374,46 @@ func TestGrantBlobParseErrorsNameTheSource(t *testing.T) {
 		}
 	}
 }
+
+// A pointer dated before the grant existed is forged history: no real
+// promotion by a key can predate the key, so the floor refuses it outright
+// (2026-08-03 review, IMPORTANT 1 — before the floor, a scoped key could
+// sign a pointer dated years before its own mint and it verified).
+//
+// Mutation-mindedness: delete the at.Before(g.MintedAt) refusal in allows()
+// and the first half of this test goes green when it must not; the second
+// half pins that the exact mint instant — the earliest honest promotion —
+// stays allowed, so the floor cannot drift into refusing real history.
+func TestGrantRefusesAPointerPredatingTheGrant(t *testing.T) {
+	_, scopedPub := testKeys(t)
+	g := goodGrant(scopedPub)
+	err := g.allows("edge", g.MintedAt.Add(-time.Second))
+	if err == nil {
+		t.Fatal("grant honoured a pointer dated before the grant was minted")
+	}
+	if !strings.Contains(err.Error(), "predates") {
+		t.Errorf("refusal %q does not say the pointer predates the key", err)
+	}
+	if err := g.allows("edge", g.MintedAt); err != nil {
+		t.Errorf("grant refused its own mint instant: %v", err)
+	}
+}
+
+// Duplicate rungs are collapsed at mint (2026-08-03 review, MINOR 6):
+// harmless to verify, noise in every listing of the grant forever.
+func TestMintDeduplicatesRungs(t *testing.T) {
+	root, _ := testKeys(t)
+	rootPub := root.Public().(ed25519.PublicKey)
+	_, blob := mintGrant(t, root, "dupes", []string{"edge", "edge", "canary", "edge"}, time.Hour)
+	sg, err := parseGrantBlob(blob, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	g, err := verifyGrant(rootPub, sg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(g.Rungs) != 2 {
+		t.Fatalf("rungs = %v, want the two distinct ones", g.Rungs)
+	}
+}
