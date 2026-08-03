@@ -37,6 +37,7 @@ package main
 import (
 	"context"
 	"crypto/ed25519"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
@@ -185,6 +186,24 @@ func migrateApp(args []string) {
 	fmt.Printf("moved %s to %s (%s)\n", *app, *to, dst.Name)
 }
 
+// refuseScopedKey is the console's root-key-only guard on CARLOS_RELEASE_KEY:
+// a SCOPED key here would be a silent trap, since the console signs every
+// promotion as if it held the root key, so a scoped seed would produce
+// pointers with no grant attached, which nothing in the fleet accepts — and
+// the operator would learn about it from a box that stopped adopting. Scoped
+// keys are for automation; the console promotes with the deployment's own
+// authority or not at all.
+//
+// raw is exactly what serve() reads from CARLOS_RELEASE_KEY; an empty string
+// is skipped there before this is ever called (an unset key means read-only,
+// not a refusal), so this function itself does not special-case "".
+func refuseScopedKey(raw string) error {
+	if release.IsScopedSeed(raw) {
+		return errors.New("console: CARLOS_RELEASE_KEY holds a scoped key — the console promotes with the deployment's ROOT key or runs read-only with none; a scoped key would sign pointers the fleet refuses")
+	}
+	return nil
+}
+
 func serve() {
 	origin := strings.TrimSuffix(os.Getenv("CONSOLE_ORIGIN"), "/")
 	if origin == "" {
@@ -197,17 +216,11 @@ func serve() {
 	// The signing key is optional: without it the console runs read-only and
 	// the promote/rollback surface is disabled. Never logged, never rendered.
 	var key ed25519.PrivateKey
-	if os.Getenv("CARLOS_RELEASE_KEY") != "" {
-		// A SCOPED key here would be a silent trap: the console signs every
-		// promotion as if it held the root key, so a scoped seed would produce
-		// pointers with no grant attached, which nothing in the fleet accepts
-		// — and the operator would learn about it from a box that stopped
-		// adopting. Scoped keys are for automation; the console promotes with
-		// the deployment's own authority or not at all.
-		if release.IsScopedSeed(os.Getenv("CARLOS_RELEASE_KEY")) {
-			log.Fatal("console: CARLOS_RELEASE_KEY holds a scoped key — the console promotes with the deployment's ROOT key or runs read-only with none; a scoped key would sign pointers the fleet refuses")
+	if raw := os.Getenv("CARLOS_RELEASE_KEY"); raw != "" {
+		if err := refuseScopedKey(raw); err != nil {
+			log.Fatal(err)
 		}
-		key, err = release.ParseSigningKey(os.Getenv("CARLOS_RELEASE_KEY"), "CARLOS_RELEASE_KEY")
+		key, err = release.ParseSigningKey(raw, "CARLOS_RELEASE_KEY")
 		if err != nil {
 			log.Fatal(err)
 		}
