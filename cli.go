@@ -761,6 +761,44 @@ func signingKey() ed25519.PrivateKey {
 	return k
 }
 
+// releaseSigner is the identity the write verbs sign with: the root key, or a
+// scoped key travelling with the grant that authorises it.
+//
+// The grant is discovered from CARLOS_RELEASE_GRANT, exactly as the key is
+// discovered from CARLOS_RELEASE_KEY — secret manager to shell variable to
+// process memory, never disk. A scoped key with no grant beside it is fatal
+// here rather than three machines away: a scoped seed alone proves nothing,
+// so it would sign pointers nothing in the fleet will ever accept, and the
+// failure would surface as an unexplained signature error on a box.
+//
+// That check is only possible because a scoped seed is tagged (release's
+// ScopedKeyPrefix). Both kinds of key are otherwise 32 random bytes.
+func releaseSigner() release.Signer {
+	raw := os.Getenv("CARLOS_RELEASE_KEY")
+	key, err := release.ParseSigningKey(raw, "CARLOS_RELEASE_KEY")
+	if err != nil {
+		log.Fatal(err)
+	}
+	blob := strings.TrimSpace(os.Getenv("CARLOS_RELEASE_GRANT"))
+	if blob == "" {
+		if release.IsScopedSeed(raw) {
+			log.Fatal("CARLOS_RELEASE_KEY holds a scoped key but CARLOS_RELEASE_GRANT is not set — a scoped key alone proves nothing; set the grant blob that was printed beside the key by `carlos release-keygen -scope`")
+		}
+		return release.RootSigner(key)
+	}
+	// A grant is only meaningful against the key the fleet trusts, so scoped
+	// signing needs the deployment's public key too — the same value every box
+	// is configured with, not a new secret.
+	if strings.TrimSpace(os.Getenv("CARLOS_RELEASE_PUBKEY")) == "" {
+		log.Fatal("CARLOS_RELEASE_GRANT is set, so this is a scoped key: signing also needs the deployment's root public key in CARLOS_RELEASE_PUBKEY, which is what the grant is checked against")
+	}
+	sg, err := release.ScopedSigner(key, blob, publicKey())
+	if err != nil {
+		log.Fatal(err)
+	}
+	return sg
+}
+
 func publicKey() ed25519.PublicKey {
 	k, err := release.ParsePublicKey(os.Getenv("CARLOS_RELEASE_PUBKEY"), "CARLOS_RELEASE_PUBKEY")
 	if err != nil {
@@ -976,7 +1014,7 @@ func runPromote(args []string) {
 		return
 	}
 
-	res, err := release.PromoteOnLadder(context.Background(), openStore(), signingKey(),
+	res, err := releaseSigner().PromoteOnLadder(context.Background(), openStore(),
 		acctOf(), *app, channel, version,
 		release.PromoteOptions{Hotfix: *hotfix, Actor: promoteActor()})
 	if err != nil {
@@ -1085,19 +1123,82 @@ func runRollback(args []string) {
 		return
 	}
 
-	if err := release.Rollback(context.Background(), openStore(), signingKey(), acctOf(), *app, fs.Arg(0)); err != nil {
+	if err := releaseSigner().Rollback(context.Background(), openStore(), acctOf(), *app, fs.Arg(0)); err != nil {
 		log.Fatal(err)
 	}
 	fmt.Fprintf(stdout, "rolled back %s %s\n", *app, fs.Arg(0))
 }
 
+// defaultGrantTTL is how long a scoped key lives when the operator does not
+// say: a quarter. Short enough that a forgotten builder key stops working
+// while someone still remembers what it was for, long enough that rotating it
+// is a calendar item rather than a chore.
+const defaultGrantTTL = 90 * 24 * time.Hour
+
+// runKeygen has two modes in one verb, because they mint the same kind of
+// thing for the same deployment.
+//
+// Without -scope it is what it has always been: a fresh root pair, printed as
+// the two variables a deployment is configured with. Nothing about that
+// output or its meaning changes.
+//
+// With -scope it mints a SCOPED key: a fresh pair plus a grant signed by the
+// root key read from CARLOS_RELEASE_KEY (same env discipline as promote — the
+// root key is read, never printed, never written). What comes out is the
+// scoped seed and the grant blob, which travel together. The deployment's
+// CARLOS_RELEASE_PUBKEY does NOT change and is deliberately not reprinted
+// here: the fleet's trust anchor stays exactly one key, and a second pubkey
+// in this output would invite someone to install it on a box.
 func runKeygen(args []string) {
-	seed, pub, err := release.GenerateKey()
+	fs := flag.NewFlagSet("release-keygen", flag.ExitOnError)
+	scope := fs.String("scope", "", "mint a SCOPED key for these rungs, comma separated (canary,edge,beta) — stable is never delegable")
+	name := fs.String("name", "", "label for the scoped key; it appears in every refusal it causes")
+	expires := fs.Duration("expires", defaultGrantTTL, "how long the scoped key may sign for (max 8760h)")
+	fs.Parse(args)
+
+	if *scope == "" {
+		var stray []string
+		fs.Visit(func(f *flag.Flag) { stray = append(stray, "-"+f.Name) })
+		if len(stray) > 0 {
+			log.Fatalf("%s only apply with -scope; without it this mints the deployment's ROOT key", strings.Join(stray, " and "))
+		}
+		seed, pub, err := release.GenerateKey()
+		if err != nil {
+			log.Fatal(err)
+		}
+		fmt.Printf("CARLOS_RELEASE_KEY=%s\nCARLOS_RELEASE_PUBKEY=%s\n", seed, pub)
+		fmt.Fprintln(os.Stderr, "store the KEY in your secret manager; the PUBKEY goes in host config")
+		return
+	}
+
+	if *name == "" {
+		log.Fatal("usage: carlos release-keygen -scope <rungs> -name <label> [-expires <dur>]")
+	}
+	if release.IsScopedSeed(os.Getenv("CARLOS_RELEASE_KEY")) {
+		log.Fatal("CARLOS_RELEASE_KEY holds a scoped key: only the ROOT key can mint a grant, which is what makes a scoped key unable to widen itself")
+	}
+	var rungs []string
+	for _, r := range strings.Split(*scope, ",") {
+		if r = strings.TrimSpace(r); r != "" {
+			rungs = append(rungs, r)
+		}
+	}
+	seed, grant, err := release.MintKeyGrant(signingKey(), *name, rungs, *expires)
 	if err != nil {
 		log.Fatal(err)
 	}
-	fmt.Printf("CARLOS_RELEASE_KEY=%s\nCARLOS_RELEASE_PUBKEY=%s\n", seed, pub)
-	fmt.Fprintln(os.Stderr, "store the KEY in your secret manager; the PUBKEY goes in host config")
+	fmt.Printf("CARLOS_RELEASE_KEY=%s\nCARLOS_RELEASE_GRANT=%s\n", seed, grant)
+	fmt.Fprintf(os.Stderr, `scoped key %q for %s, expiring %s
+
+  The KEY is the secret — store it wherever the builder's secrets live.
+  The GRANT is not secret (public material only) but must travel WITH the
+  key: a scoped key alone signs pointers nothing will accept.
+  CARLOS_RELEASE_PUBKEY does not change; the fleet still trusts one key.
+
+  Deploy order: fleet binaries that understand grants FIRST, this key
+  second. An older binary reads a grant-signed pointer as a bad signature,
+  which is the right way round to fail but will stop that box adopting.
+`, *name, strings.Join(rungs, ", "), time.Now().UTC().Add(*expires).Format(time.RFC3339))
 }
 
 // statusUsage is shared between "no flag given" and "-h/--help" so an

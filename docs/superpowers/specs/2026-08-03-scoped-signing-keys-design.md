@@ -124,6 +124,14 @@ an expired grant fails at promote time and at verify time. (Revocation of
 an actively-misused key is by rotating the ROOT key, which invalidates every
 grant at once — documented as the incident response, not built.)
 
+Stated plainly, because it lives nowhere else: **expiry is evadable by the
+key's own holder** — promoted_at is signer-controlled, so a scoped key can
+backdate a pointer inside its own validity window. Backdating defeats expiry
+only, never scope: stable stays refused whatever the date says. Expiry is
+hygiene against forgotten keys, not revocation against hostile ones. There is
+also a floor: a pointer dated before the grant's minted_at is refused as
+forged history — no real promotion by a key can predate the key.
+
 ## 6. Non-goals
 
 - Per-app or per-account scoping (rung-only for v1; the grant schema's

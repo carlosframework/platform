@@ -176,7 +176,7 @@ func TestLegacyOnlyAppIsInvisibleToTheRuntime(t *testing.T) {
 	if _, err := dir.Put(ctx, LegacyManifestKey("old", "v1"), raw, ""); err != nil {
 		t.Fatal(err)
 	}
-	ptr, err := signPointer(priv, &ChannelPointer{App: "old", Channel: "stable", Version: "v1"})
+	ptr, err := signPointer(RootSigner(priv), &ChannelPointer{App: "old", Channel: "stable", Version: "v1"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -523,7 +523,7 @@ func TestPromoteDoesNotInheritALegacyPointer(t *testing.T) {
 
 	shipRelease(t, s, "kqmv", "myapp", "v1", "linux-amd64", []byte("v1"))
 	shipRelease(t, s, "kqmv", "myapp", "v2", "linux-amd64", []byte("v2"))
-	legacy, err := signPointer(priv, &ChannelPointer{App: "myapp", Channel: "stable", Version: "v1"})
+	legacy, err := signPointer(RootSigner(priv), &ChannelPointer{App: "myapp", Channel: "stable", Version: "v1"})
 	if err != nil {
 		t.Fatal(err)
 	}
