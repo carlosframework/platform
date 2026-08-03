@@ -64,7 +64,7 @@ func seed(t *testing.T, c *Cache, host, path, rawQuery, body string) {
 }
 
 func cached(c *Cache, host, path, rawQuery string) bool {
-	_, ok := c.Get(CacheKey{Host: host, Method: "GET", Path: path, RawQuery: rawQuery})
+	_, ok := c.get(CacheKey{Host: host, Method: "GET", Path: path, RawQuery: rawQuery})
 	return ok
 }
 
@@ -165,7 +165,7 @@ func TestPurgeAppliesBeforeStore(t *testing.T) {
 		t.Fatalf("body = %q, want %q", rec.Body.String(), "fresh")
 	}
 
-	got, ok := e.cache.Get(CacheKey{Host: "order.example.com", Method: "GET", Path: "/page"})
+	got, ok := e.cache.get(CacheKey{Host: "order.example.com", Method: "GET", Path: "/page"})
 	if !ok {
 		t.Fatal("nothing cached: the purge ran AFTER maybeStore and deleted what it just stored")
 	}
@@ -621,7 +621,7 @@ func TestPurgeHeaderPurgesEveryVaryVariant(t *testing.T) {
 	for _, lang := range []string{"en", "fr"} {
 		k := base
 		k.VaryValue = "Accept-Language=" + lang + ";"
-		if _, ok := e.cache.Get(k); ok {
+		if _, ok := e.cache.get(k); ok {
 			t.Fatalf("Vary variant %q survived a URL purge", lang)
 		}
 	}
@@ -641,7 +641,7 @@ func TestPurgeHeaderHEADEntriesToo(t *testing.T) {
 	e.ServeHTTP(rec, httptest.NewRequest("POST", "http://head.example.com/write", nil))
 	_ = rec
 
-	if _, ok := e.cache.Get(k); ok {
+	if _, ok := e.cache.get(k); ok {
 		t.Fatal("the HEAD entry for a purged URL survived")
 	}
 }
@@ -771,7 +771,7 @@ func TestPurgeHeaderBarePathPurgesEveryQueryVariant(t *testing.T) {
 			t.Fatalf("/events/42?%s survived a bare-path purge", rq)
 		}
 	}
-	if _, ok := e.cache.Get(headKey); ok {
+	if _, ok := e.cache.get(headKey); ok {
 		t.Fatal("the HEAD entry under a query survived a bare-path purge")
 	}
 	if !cached(e.cache, "q.example.com", "/events/43", "lang=fr") {
