@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/carlosframework/platform/internal/metrics"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/status"
@@ -1127,5 +1128,76 @@ func TestFleetKeylessReadable(t *testing.T) {
 	status, _, body := get(t, c, fx.ts.URL+"/fleet")
 	if status != 200 || !strings.Contains(body, "Fleet status") {
 		t.Fatalf("keyless /fleet = %d %s, want 200 with Fleet status", status, body)
+	}
+}
+
+// TestFleetMetricsOperatorOnly is Task 11's gate, mirroring TestFleetOperatorOnly
+// for /fleet/metrics: signed out and signed in-but-not-operator both get
+// exactly the same 404 an unrouted URL gets; an operator gets 200 with a
+// seeded box label and unit name in the body.
+func TestFleetMetricsOperatorOnly(t *testing.T) {
+	fx := newConsoleFixture(t)
+
+	ctx := context.Background()
+	at := time.Now().UTC().Add(-5 * time.Minute)
+	chunk := metrics.RawChunk{
+		V:    1,
+		Box:  "box-metrics-a",
+		Hour: metrics.HourOf(at),
+		Samples: []metrics.Sample{
+			{
+				At:   at,
+				Host: metrics.HostSample{CPUFrac: p(0.42), MemFrac: p(0.33), DiskFrac: p(0.5)},
+				Units: map[string]metrics.UnitSample{
+					"carlos-app@widget.service": {CPUFrac: p(0.11), MemBytes: pi64(1024)},
+				},
+			},
+		},
+	}
+	if err := metrics.WriteRaw(ctx, fx.rel, chunk); err != nil {
+		t.Fatal(err)
+	}
+
+	out := newBrowser(t)
+	statusGhost, _, bodyGhost := get(t, out, fx.ts.URL+"/definitely-not-a-route")
+	if statusGhost != http.StatusNotFound {
+		t.Fatalf("sanity: a missing route = %d, want 404", statusGhost)
+	}
+	if status, _, body := get(t, out, fx.ts.URL+"/fleet/metrics"); status != http.StatusNotFound || body != bodyGhost {
+		t.Fatalf("signed-out /fleet/metrics = %d %q, want the same 404 as a missing route (%d %q)", status, body, statusGhost, bodyGhost)
+	}
+
+	// Signed in and owns kass, but is not an operator: still the same 404.
+	owner := signInPaul(t, fx)
+	if status, _, body := get(t, owner, fx.ts.URL+"/fleet/metrics"); status != http.StatusNotFound || body != bodyGhost {
+		t.Fatalf("non-operator /fleet/metrics = %d %q, want the same 404 as a missing route", status, body)
+	}
+
+	if err := fx.st.SetOperator("paul@keymail.dev", true); err != nil {
+		t.Fatal(err)
+	}
+	status, _, body := get(t, owner, fx.ts.URL+"/fleet/metrics")
+	if status != 200 {
+		t.Fatalf("operator /fleet/metrics = %d, want 200: %s", status, body)
+	}
+	for _, want := range []string{"box-metrics-a", "carlos-app@widget.service"} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("/fleet/metrics missing %q in:\n%s", want, body)
+		}
+	}
+}
+
+// TestFleetMetricsEmptyState: no box has ever published metrics — the normal
+// state right after a deployment — renders the page's empty state, never a
+// 500.
+func TestFleetMetricsEmptyState(t *testing.T) {
+	fx := newConsoleFixture(t)
+	c := signInPaul(t, fx)
+	if err := fx.st.SetOperator("paul@keymail.dev", true); err != nil {
+		t.Fatal(err)
+	}
+	status, _, body := get(t, c, fx.ts.URL+"/fleet/metrics")
+	if status != 200 || !strings.Contains(body, "Fleet metrics") {
+		t.Fatalf("empty /fleet/metrics: %d %s", status, body)
 	}
 }

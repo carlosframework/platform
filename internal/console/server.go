@@ -64,6 +64,39 @@ var templates = template.Must(template.New("").Funcs(template.FuncMap{
 		}
 		return s
 	},
+	// pct renders a fraction (0..1, as CPU/Mem/Disk readings and unit CPU
+	// fractions are stored — internal/metrics.HostSample/UnitSample) as a
+	// whole-percent string; nil means no reading, never zero, so it renders
+	// the same em-dash every other "unknown" field on this console does.
+	"pct": func(v *float64) string {
+		if v == nil {
+			return "—"
+		}
+		return fmt.Sprintf("%.0f%%", *v*100)
+	},
+	// pctVal is pct's non-pointer twin for AlertRow.Value: LoadMetrics only
+	// ever returns firing rules, so an alert row always carries a value —
+	// there is no nil case to dash out.
+	"pctVal": func(v float64) string { return fmt.Sprintf("%.0f%%", v*100) },
+	// bytesOrDash renders a byte count in the smallest unit that keeps it
+	// readable; nil (no reading, from a unit that reported CPU but not
+	// memory/IO that tick) is "—", never a fabricated 0 B.
+	"bytesOrDash": func(v *int64) string {
+		if v == nil {
+			return "—"
+		}
+		b := float64(*v)
+		switch {
+		case b >= 1<<30:
+			return fmt.Sprintf("%.1f GB", b/(1<<30))
+		case b >= 1<<20:
+			return fmt.Sprintf("%.1f MB", b/(1<<20))
+		case b >= 1<<10:
+			return fmt.Sprintf("%.1f KB", b/(1<<10))
+		default:
+			return fmt.Sprintf("%d B", *v)
+		}
+	},
 	// mapGet reads one named field out of Fleet.Instances — a map so a
 	// template range would iterate it key-sorted, alphabetically, which
 	// scrambles the static/resident/hibernating/awake/asleep order the
@@ -165,6 +198,7 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	s.mux.HandleFunc("GET /auth/confirm", s.handleConfirm)
 	s.mux.HandleFunc("POST /auth/signout", s.handleSignout)
 	s.mux.HandleFunc("GET /fleet", s.handleFleet)
+	s.mux.HandleFunc("GET /fleet/metrics", s.handleFleetMetrics)
 	// CLI identity: the device-code login `carlos auth login` drives, the
 	// approval page, and the tokens an owner can see and kill (authcli.go).
 	s.registerCLIRoutes()
@@ -254,6 +288,12 @@ type page struct {
 	Invites  []Invite  // account home, owners only: pending invitations
 
 	Fleet *status.Fleet // /fleet: nil means no snapshot published yet
+
+	// /fleet/metrics: the operator dashboard (Task 11), both from LoadMetrics
+	// (metricsview.go) and both nil-safe to render — no boxes and no firing
+	// alerts are the normal, healthy, empty state, not an error.
+	Metrics      []BoxMetricsView
+	MetricAlerts []AlertRow
 }
 
 // IsOwner is the template's one permission question.
@@ -923,6 +963,34 @@ func (s *Server) handleFleet(w http.ResponseWriter, r *http.Request) {
 	}
 	p := page{Title: "Fleet status", Address: addr, CSRF: raw, Fleet: f}
 	s.render(w, http.StatusOK, "fleet", p)
+}
+
+// handleFleetMetrics serves the operator host/process monitoring dashboard —
+// same gate as handleFleet, same reasoning: every non-operator path is a
+// plain http.NotFound so the route's existence is not probeable.
+func (s *Server) handleFleetMetrics(w http.ResponseWriter, r *http.Request) {
+	addr, raw, ok := s.session(r)
+	if !ok {
+		http.NotFound(w, r)
+		return
+	}
+	isOp, err := s.store.IsOperator(addr)
+	if err != nil {
+		log.Printf("console: fleet metrics: is-operator: %v", err)
+		http.NotFound(w, r)
+		return
+	}
+	if !isOp {
+		http.NotFound(w, r)
+		return
+	}
+	boxes, alerts, err := s.LoadMetrics(r.Context())
+	if err != nil {
+		log.Printf("console: fleet metrics: %v", err)
+		s.renderMessage(w, r, http.StatusInternalServerError, "Unavailable", "Metrics could not be read.")
+		return
+	}
+	s.render(w, http.StatusOK, "metrics", page{Title: "Fleet metrics", Address: addr, CSRF: raw, Metrics: boxes, MetricAlerts: alerts})
 }
 
 // ---- app pages --------------------------------------------------------------
