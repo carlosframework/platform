@@ -458,12 +458,17 @@ type ledgerPage struct {
 }
 
 // ledgerEntriesMax bounds the read door's response body. Every other JSON
-// answer this client reads is a summary; a chain page is CONTENT — up to
-// ledger.MaxWalk entries of up to ledger.MaxPayload each — so getJSON's 1 MiB
-// ceiling would silently truncate a page of large payloads into an
-// "unreadable response". This is that page's worst case plus room for the
-// envelope.
-const ledgerEntriesMax = ledger.MaxWalk*ledger.MaxPayload + 1<<20
+// answer this client reads is a summary; a chain page is CONTENT, so
+// getJSON's 1 MiB ceiling would silently truncate a page of large payloads
+// into an "unreadable response".
+//
+// It is derived from ledger.MaxWalkBytes rather than from MaxWalk×MaxPayload
+// because the SERVER now pages by that budget: 200 entries at the payload
+// cap can no longer come back in one response, and a client ceiling of
+// ~13 MiB would be a buffer sized for a body the door will never send.
+// Plus 1 MiB for the JSON envelope — keys, shas and the one entry that is
+// allowed to cross the budget because a page must always make progress.
+const ledgerEntriesMax = ledger.MaxWalkBytes + 1<<20
 
 // ledgerEntries reads one bounded, VERIFIED page of a chain through the
 // console — the read door accrual tools dedup against. Both halves of the
@@ -525,13 +530,24 @@ func (s *apiSession) ledgerEntries(ctx context.Context, account, app, name strin
 // restarting a long-running process) — both are exactly the "chain we
 // cannot fully account for" case Idempotency #1 forbids silently deduping
 // against. Even the first-page case isn't fully trusted here on its
-// own — ledgerSeenIDs below cross-checks the walked count against HEAD's
-// own count, which is what catches a stale console 404ing on page one too.
+// own — ledgerScan below cross-checks the walked count against HEAD's own
+// count, which is what catches a stale console 404ing on page one too.
 func (s *apiSession) ledgerEntriesFunc(account, app, name string) milestones.EntriesFunc {
+	return s.ledgerPageFunc(account, app, name, ledger.Cursor{})
+}
+
+// ledgerPageFunc is the same adapter with the tolerated-404 case pinned to
+// an explicit SEED — the one cursor a given walk starts from. For a walk
+// that starts at the zero cursor (ledgerEntriesFunc above) that is the
+// unwritten-chain case; for ledgerScan, which seeds from HEAD's own cursor,
+// it is the stale-console case, and the count cross-check below turns it
+// into an error naming both counts rather than the vaguer mid-walk one.
+// Every OTHER page's 404 stays a hard error either way.
+func (s *apiSession) ledgerPageFunc(account, app, name string, seed ledger.Cursor) ledger.PageFunc {
 	return func(ctx context.Context, from ledger.Cursor, limit int) ([]ledger.Step, *ledger.Cursor, error) {
 		page, err := s.ledgerEntries(ctx, account, app, name, from, limit)
 		if err != nil {
-			if errors.Is(err, errNoLedgerHead) && from.Key == "" && from.SHA256 == "" {
+			if errors.Is(err, errNoLedgerHead) && from == seed {
 				return nil, nil, nil
 			}
 			if errors.Is(err, errNoLedgerHead) {
@@ -543,35 +559,61 @@ func (s *apiSession) ledgerEntriesFunc(account, app, name string) milestones.Ent
 	}
 }
 
-// ledgerSeenIDs is the accrual chain-scan helper (the "chain-scan helper on
-// apiSession" this package's callers use instead of milestones.SeenIDs
-// directly): it reads HEAD first, then walks the whole chain, and refuses
-// to trust the walk unless it accounted for exactly as many entries as HEAD
-// claims.
+// ledgerScan is THE accrual chain-scan helper (the "chain-scan helper on
+// apiSession" this package's callers use instead of walking a chain
+// themselves): it reads HEAD, then walks the whole chain FROM HEAD'S OWN
+// CURSOR, hands every entry to visit, and refuses to trust the walk unless
+// it accounted for exactly as many entries as that HEAD claimed.
+//
+// Seeding from the cursor rather than the zero cursor is what makes the
+// count check honest. The zero cursor means "start at whatever HEAD says
+// NOW", so a chain that grew between the HEAD read and the walk would be
+// walked from a NEWER head, account for more entries than the HEAD it is
+// checked against claimed, and be refused with "the chain read is
+// incomplete" — about a read that was, if anything, too complete.
 //
 // Both checks matter and neither alone is enough:
 //   - No HEAD at all means genuinely nothing has been appended — the ONLY
-//     case that skips the walk and returns an empty set outright.
+//     case that skips the walk and visits nothing.
 //   - HEAD present but the walk comes up short (a stale console whose
 //     /entries route 404s even on page one, or a page that broke partway)
-//     is a hard error naming both counts — never a partial `seen` set. A
-//     partial set would make accrue re-append every milestone older than
-//     the break, which is the exact duplicate-append this whole package
-//     exists to prevent.
-func (s *apiSession) ledgerSeenIDs(ctx context.Context, account, app, name string, maxWalk int) (map[string]bool, error) {
+//     is a hard error naming both counts — never a partial scan. Dedup
+//     against a partial scan re-appends everything older than the break,
+//     which is the exact duplicate-append accrual exists to prevent.
+//
+// visit sees entries newest-first and may accumulate whatever the feed
+// dedups on: a set of ids (milestones), a set of periods (carbon), the head
+// snapshot (contributors). What it accumulates is only safe to use if this
+// function returns nil.
+func (s *apiSession) ledgerScan(ctx context.Context, account, app, name string, maxWalk int,
+	visit func(ledger.Step) error) error {
 	head, err := s.ledgerHead(ctx, account, app, name)
 	if err != nil {
 		if errors.Is(err, errNoLedgerHead) {
-			return map[string]bool{}, nil
+			return nil
 		}
-		return nil, err
+		return err
 	}
-	seen, walked, err := milestones.SeenIDs(ctx, s.ledgerEntriesFunc(account, app, name), maxWalk)
+	from := ledger.Cursor{Key: head.HeadKey, SHA256: head.HeadSHA256}
+	walked, err := ledger.ScanAll(ctx, s.ledgerPageFunc(account, app, name, from), from, maxWalk, visit)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	if walked != head.Count {
-		return nil, fmt.Errorf("ledger %s: walked %d entries but HEAD claims %d — the chain read is incomplete, refusing to dedup against a partial scan", name, walked, head.Count)
+		return fmt.Errorf("ledger %s: walked %d entries but HEAD claims %d — the chain read is incomplete, refusing to dedup against a partial scan", name, walked, head.Count)
+	}
+	return nil
+}
+
+// ledgerSeenIDs is milestones' shape of that scan: the set of payload ids,
+// with the empty-id refusal that is milestones' own (an entry it cannot
+// identify is an entry it cannot dedup). Everything else — paging, the
+// maxWalk bound, the HEAD cross-check, the no-partial-state guarantee —
+// belongs to ledgerScan and milestones.SeenIDs' visit.
+func (s *apiSession) ledgerSeenIDs(ctx context.Context, account, app, name string, maxWalk int) (map[string]bool, error) {
+	seen := map[string]bool{}
+	if err := s.ledgerScan(ctx, account, app, name, maxWalk, milestones.CollectID(seen)); err != nil {
+		return nil, err
 	}
 	return seen, nil
 }

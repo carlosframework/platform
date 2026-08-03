@@ -134,3 +134,21 @@ func TestVerifyOverHTTP(t *testing.T) {
 		t.Fatalf("res=%+v err=%v", res, err)
 	}
 }
+
+// TestVerifyWalksWholeChainUnderByteBudget: Verify's job is the WHOLE chain,
+// and Walk now stops on SIZE as well as count — so a chain of fat entries
+// comes back short of the limit Verify asked for, page after page. Verify
+// pages from the cursor it was handed, so a byte-budget short page is
+// indistinguishable from any other; this pins that it stays that way.
+func TestVerifyWalksWholeChainUnderByteBudget(t *testing.T) {
+	st := release.NewDirStore(t.TempDir())
+	fatChain(t, st, 40, 60000)
+
+	res, err := Verify(context.Background(), StoreGetter(st), "bab", "platform", "carbon")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Count != 40 {
+		t.Fatalf("count = %d, want the whole 40-entry chain — the byte budget must bound a PAGE, not a verification", res.Count)
+	}
+}

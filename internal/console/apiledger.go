@@ -70,6 +70,16 @@ func (s *Server) ledgerStoreError(w http.ResponseWriter, what string, err error)
 			"the ledger is busy right now — try again in a moment")
 		return
 	}
+	// The store answered and the answer was wrong. Still a 500 — it is not
+	// the caller's fault and it is not retry-worthy — but a member reading
+	// their own app's chain is entitled to know that this is corruption and
+	// not an unreachable bucket, because the two need opposite reactions.
+	// Named without a key, a sha or a bucket: the log above has those.
+	if errors.Is(err, ledger.ErrChain) {
+		jsonError(w, http.StatusInternalServerError,
+			"this ledger's chain failed verification — its stored bytes do not match what the chain claims")
+		return
+	}
 	jsonError(w, http.StatusInternalServerError, "could not reach the ledger store")
 }
 

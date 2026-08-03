@@ -2841,3 +2841,85 @@ func TestRunLedgerMilestonesAccrueSecondRunIsEmpty(t *testing.T) {
 		t.Fatalf("second run stdout = %q, want \"nothing pending\" (idempotent re-run against what run 1 actually wrote)", buf2.String())
 	}
 }
+
+// TestLedgerScanSeedsFromHeadCursor pins the fix for the HEAD-then-zero-
+// cursor race. The scan reads HEAD, then walks FROM HEAD'S OWN CURSOR — not
+// from the zero cursor, which would make the read door start at whatever
+// HEAD says NOW. A chain that grows between the two reads would otherwise be
+// walked from a newer head, the walk would account for more entries than the
+// HEAD it is checked against claimed, and the refusal would say "the chain
+// read is incomplete" about a read that was, if anything, too complete.
+func TestLedgerScanSeedsFromHeadCursor(t *testing.T) {
+	headKey := "ledgers/bab/titogo/milestones/entries/head.json"
+	headSHA := strings.Repeat("a", 64)
+
+	var gotFrom, gotFromSHA string
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /api/cli/apps/bab/titogo/ledgers/milestones/head", func(w http.ResponseWriter, r *http.Request) {
+		json.NewEncoder(w).Encode(ledger.Head{Schema: ledger.Schema, HeadKey: headKey, HeadSHA256: headSHA, Count: 1})
+	})
+	mux.HandleFunc("GET /api/cli/apps/bab/titogo/ledgers/milestones/entries", func(w http.ResponseWriter, r *http.Request) {
+		gotFrom, gotFromSHA = r.URL.Query().Get("from"), r.URL.Query().Get("from_sha256")
+		step := ledger.Step{Key: headKey, SHA256: headSHA, Entry: ledger.Entry{
+			Schema: ledger.Schema, Ledger: "milestones", Payload: json.RawMessage(`{"id":"tag:a/b:v1"}`)}}
+		json.NewEncoder(w).Encode(map[string]any{"entries": []ledger.Step{step}, "next": nil, "count": 1})
+	})
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+
+	s := newTestSession(ts.URL)
+	var visited []string
+	if err := s.ledgerScan(context.Background(), "bab", "titogo", "milestones", 10000,
+		func(st ledger.Step) error { visited = append(visited, st.Key); return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if gotFrom != headKey || gotFromSHA != headSHA {
+		t.Fatalf("first page requested from=%q/%q, want HEAD's own cursor %q/%q", gotFrom, gotFromSHA, headKey, headSHA)
+	}
+	if len(visited) != 1 || visited[0] != headKey {
+		t.Fatalf("visited = %v, want the one entry the door served", visited)
+	}
+}
+
+// TestLedgerScanRefusesShortWalk: the generalised helper keeps the check
+// every accrual tool depends on — a walk that accounted for fewer entries
+// than HEAD claims is a hard error naming both counts, never a partial scan
+// a caller might dedup against.
+func TestLedgerScanRefusesShortWalk(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /api/cli/apps/bab/titogo/ledgers/carbon/head", func(w http.ResponseWriter, r *http.Request) {
+		json.NewEncoder(w).Encode(ledger.Head{Schema: ledger.Schema,
+			HeadKey: "ledgers/bab/titogo/carbon/entries/head.json", HeadSHA256: strings.Repeat("a", 64), Count: 4})
+	})
+	mux.HandleFunc("GET /api/cli/apps/bab/titogo/ledgers/carbon/entries", func(w http.ResponseWriter, r *http.Request) {
+		step := ledger.Step{Key: "ledgers/bab/titogo/carbon/entries/head.json", SHA256: strings.Repeat("a", 64),
+			Entry: ledger.Entry{Schema: ledger.Schema, Ledger: "carbon", Payload: json.RawMessage(`{"period_start":"2026-08-01"}`)}}
+		json.NewEncoder(w).Encode(map[string]any{"entries": []ledger.Step{step}, "next": nil, "count": 1})
+	})
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+
+	visited := 0
+	err := newTestSession(ts.URL).ledgerScan(context.Background(), "bab", "titogo", "carbon", 10000,
+		func(ledger.Step) error { visited++; return nil })
+	if err == nil {
+		t.Fatal("want a hard error when the walk comes up short of HEAD's count, got nil")
+	}
+	if !strings.Contains(err.Error(), "walked 1") || !strings.Contains(err.Error(), "HEAD claims 4") {
+		t.Fatalf("error = %v, want it to name both counts", err)
+	}
+}
+
+// TestLedgerEntriesMaxFollowsTheByteBudget: the client's response ceiling is
+// derived from the SAME budget the server pages by. Two numbers that must
+// agree and are written twice drift; this is the one that would silently
+// turn a legitimate page into an "unreadable response".
+func TestLedgerEntriesMaxFollowsTheByteBudget(t *testing.T) {
+	if ledgerEntriesMax <= ledger.MaxWalkBytes {
+		t.Fatalf("ledgerEntriesMax = %d, must exceed the %d page budget plus envelope room",
+			ledgerEntriesMax, ledger.MaxWalkBytes)
+	}
+	if ledgerEntriesMax != ledger.MaxWalkBytes+1<<20 {
+		t.Fatalf("ledgerEntriesMax = %d, want the byte budget plus 1 MiB of envelope", ledgerEntriesMax)
+	}
+}
