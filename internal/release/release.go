@@ -145,9 +145,13 @@ func AppPrefix(acct, app string) string { return appPrefix(acct, app) }
 func appPrefix(acct, app string) string { return "apps/" + acct + "/" + app + "/" }
 
 // The legacy, account-less key shapes. Since the read-fallback was retired
-// (qualified.go) they exist for exactly one caller: the migration verb, which
-// copies from here to there. Nothing writes them, and no runtime read
-// resolves through them.
+// (qualified.go) they exist for the migration verb, which copies from here to
+// there, and for tests building a pre-accounts bucket. Nothing writes them,
+// and no runtime read resolves through them.
+//
+// The two LIST prefixes that used to live here (channels/, releases/) are
+// gone with the fallback that was their only caller. A dead builder naming a
+// shape nothing may resolve is an invitation to resolve it.
 func LegacyManifestKey(app, version string) string {
 	return legacyAppPrefix(app) + "releases/" + version + "/manifest.json"
 }
@@ -157,10 +161,9 @@ func LegacyArtifactKey(app, version, file string) string {
 func LegacyChannelKey(app, channel string) string {
 	return legacyAppPrefix(app) + "channels/" + channel + ".json"
 }
-func LegacyChannelsPrefix(app string) string { return legacyAppPrefix(app) + "channels/" }
-func LegacyReleasesPrefix(app string) string { return legacyAppPrefix(app) + "releases/" }
 
-// LegacyAppPrefix is everything an unmigrated app owns in the bucket.
+// LegacyAppPrefix is everything an unmigrated app owns in the bucket — what
+// `accounts migrate -from legacy` lists and copies.
 func LegacyAppPrefix(app string) string { return legacyAppPrefix(app) }
 
 func legacyAppPrefix(app string) string { return "apps/" + app + "/" }
