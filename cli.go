@@ -2003,8 +2003,10 @@ const statusUsage = `usage: carlos status -dry-run <dir>
   -dry-run <dir>  build a throwaway fleet stuffed with fixture secrets
                    (hostnames, a machine id, mid-band fractions), run it
                    through the real CollectBox/WriteBox/BuildFleet/
-                   PublishFleet path into <dir>, then read every published
-                   object back and fail if any fixture leaked. The self-
+                   PublishFleet path into <dir> (plus BuildLedgerIndex/
+                   PublishLedgers, the ledger viewer that publishes beside
+                   it), then read every published object back and fail if
+                   any fixture leaked. The self-
                    hoster's "what would I publish?" check, run against a
                    scratch directory before ever pointing this binary at a
                    real bucket.
