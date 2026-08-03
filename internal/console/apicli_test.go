@@ -1115,6 +1115,21 @@ func TestAPIShipConcurrencyLimit(t *testing.T) {
 		t.Fatalf("third concurrent ship error = %q, want it to name the concurrency limit", str(t, out, "error"))
 	}
 
+	// Gate ORDER, pinned while the semaphore is still exhausted: a request
+	// whose capability block is garbage must still be refused 429, not 400.
+	// The capability decode was added inside the handler, AFTER the member
+	// gate, the rate limiter and this semaphore — and it has to stay there. A
+	// validation step that ran before them would let an unauthenticated or
+	// over-budget caller learn things about this server's capability
+	// vocabulary by feeding it blocks, and would do the work of decoding
+	// them, which is precisely what the resource gates exist to refuse.
+	status, out = postShip(t, fx.ts.URL+"/api/cli/apps/bab/titogo/releases", token,
+		[]shipPart{metaPartCaps(t, "abc1234", "binary", `{"v":1,"daemon":true,"gpu":true}`),
+			{name: "linux-arm64", body: randomBytes(t, 64)}})
+	if status != http.StatusTooManyRequests {
+		t.Fatalf("bad-capabilities ship under an exhausted semaphore = %d %v, want 429 — the caps decode must sit AFTER the resource gates", status, out)
+	}
+
 	// Unblock the two held-open requests (each now sees an immediately-EOF
 	// body and is refused as an empty upload) so the test doesn't leak
 	// goroutines, and confirm they actually finish.
@@ -1201,7 +1216,6 @@ func TestAPIShipRefusesABadCapabilityBlock(t *testing.T) {
 	if _, err := fx.st.CreateAppIn(OpsAccountID, "titogo", "paul@keymail.dev", now); err != nil {
 		t.Fatal(err)
 	}
-	token := cliToken(t, fx, "paul@keymail.dev", "code-ship-badcaps")
 	payload := randomBytes(t, 128)
 
 	cases := []struct {
@@ -1221,6 +1235,11 @@ func TestAPIShipRefusesABadCapabilityBlock(t *testing.T) {
 		{"db name with a separator", "cap10009", `{"v":1,"data":{"replicate":"platform","dbs":["a/b.db"]}}`, "a/b.db"},
 		{"explicit null", "cap10010", `null`, "null"},
 	}
+	// One token, and the table is kept at or under cliShipBurst (10 ships per
+	// token per hour) on purpose — an eleventh case would be answered 429 and
+	// would pin nothing. The non-object shapes live in their own test below,
+	// with their own token, for exactly that reason.
+	token := cliToken(t, fx, "paul@keymail.dev", "code-ship-badcaps")
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			status, out := postShip(t, fx.ts.URL+"/api/cli/apps/bab/titogo/releases", token,
@@ -1228,8 +1247,56 @@ func TestAPIShipRefusesABadCapabilityBlock(t *testing.T) {
 			if status != http.StatusBadRequest {
 				t.Fatalf("%s = %d %v, want 400", c.name, status, out)
 			}
-			if msg := str(t, out, "error"); !strings.Contains(msg, c.names) {
+			msg := str(t, out, "error")
+			if !strings.Contains(msg, c.names) {
 				t.Fatalf("%s: refusal %q does not contain %q", c.name, msg, c.names)
+			}
+			// No refusal on this path may leak an internal Go type name — a
+			// caller cannot act on one, and it is not this API's vocabulary.
+			if strings.Contains(msg, "caps.Set") || strings.Contains(msg, "json:") {
+				t.Fatalf("%s: refusal %q leaks the Go decoder's own message", c.name, msg)
+			}
+			if _, err := release.GetManifest(context.Background(), fx.rel, release.OpsAccount, "titogo", c.version); err == nil {
+				t.Fatalf("%s: a manifest exists for %s — release.Ship must never have been reached", c.name, c.version)
+			}
+		})
+	}
+}
+
+// TestAPIShipRefusesANonObjectCapabilityBlock: a "capabilities" value that is
+// not an object at all never reaches caps's own vocabulary — encoding/json
+// refuses it first, and ITS message names an internal Go type ("json: cannot
+// unmarshal number into Go value of type caps.Set"), carries no prefix, and
+// tells the caller nothing they can act on. It is replaced with one fixed
+// line in the same register as this handler's other 400s ("malformed meta
+// part"). Pinned so the raw decoder error can never leak back into the API's
+// vocabulary.
+func TestAPIShipRefusesANonObjectCapabilityBlock(t *testing.T) {
+	fx := newConsoleFixture(t)
+	now := time.Now()
+	if _, err := fx.st.CreateAppIn(OpsAccountID, "titogo", "paul@keymail.dev", now); err != nil {
+		t.Fatal(err)
+	}
+	token := cliToken(t, fx, "paul@keymail.dev", "code-ship-nonobject")
+	payload := randomBytes(t, 128)
+
+	for _, c := range []struct{ name, version, block string }{
+		{"a number", "cap20001", `7`},
+		{"a string", "cap20002", `"daemon"`},
+		{"an array", "cap20003", `[{"v":1}]`},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			status, out := postShip(t, fx.ts.URL+"/api/cli/apps/bab/titogo/releases", token,
+				[]shipPart{metaPartCaps(t, c.version, "binary", c.block), {name: "linux-arm64", body: payload}})
+			if status != http.StatusBadRequest {
+				t.Fatalf("%s = %d %v, want 400", c.name, status, out)
+			}
+			msg := str(t, out, "error")
+			if !strings.Contains(msg, "malformed capabilities block") {
+				t.Fatalf("%s: refusal = %q, want the fixed malformed-block line", c.name, msg)
+			}
+			if strings.Contains(msg, "caps.Set") || strings.Contains(msg, "json:") {
+				t.Fatalf("%s: refusal %q leaks the Go decoder's own message", c.name, msg)
 			}
 			if _, err := release.GetManifest(context.Background(), fx.rel, release.OpsAccount, "titogo", c.version); err == nil {
 				t.Fatalf("%s: a manifest exists for %s — release.Ship must never have been reached", c.name, c.version)
@@ -1341,7 +1408,17 @@ func TestShipCapabilitiesMatchComparesEncodingsNotStructs(t *testing.T) {
 		t.Fatal("the two Sets are DeepEqual — the unexported notes hazard is gone and this test can be simplified")
 	}
 	if !shipCapabilitiesMatch(withNote, plain) {
-		t.Fatal("shipCapabilitiesMatch called two identical-meaning blocks different — an honest re-ship would 409")
+		t.Fatal("shipCapabilitiesMatch called two blocks that reach the manifest as identical bytes different — an honest re-ship would 409")
+	}
+	// List ORDER is significant, and that is the documented, deliberate
+	// behaviour: the question under immutability is "is this the same
+	// declaration", and sorting here would let this function decide that two
+	// manifests an operator can see differ are the same release. Pinned so a
+	// future "helpful" sort is a red test rather than a silent loosening.
+	if shipCapabilitiesMatch(
+		decode(`{"v":1,"ports":[{"port":25},{"port":587}]}`),
+		decode(`{"v":1,"ports":[{"port":587},{"port":25}]}`)) {
+		t.Fatal("reordered ports matched — the comparison must stay order-sensitive")
 	}
 	if !shipCapabilitiesMatch(nil, nil) {
 		t.Fatal("two capability-free manifests must match")

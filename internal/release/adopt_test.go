@@ -624,19 +624,21 @@ func withCapturedStdout(t *testing.T, buf *bytes.Buffer, fn func()) {
 	<-done
 }
 
-// TestAdoptRefusesTheVersionWhenAManifestDeclaresAnUnknownName is the
-// fail-closed direction, and it is the test that matters most in this task.
+// adoptRefusesManifest runs the whole fail-closed scenario for a stored
+// manifest whose capability block this binary will not accept: a box already
+// serving v1, a channel that has moved to v2, and v2's manifest bytes written
+// DIRECTLY to the store (bypassing Ship, which is exactly what a newer
+// platform binary would leave behind). It asserts the four things that make
+// the refusal safe — the live symlink unmoved, nothing staged, no restart,
+// the registry unchanged — and returns what the pass printed.
 //
-// The manifest bytes are written DIRECTLY to the store, bypassing Ship — that
-// is exactly what a newer platform binary would leave behind after shipping a
-// release declaring a capability this binary has never heard of. The box's
-// answer must be to refuse the VERSION: nothing staged, the live symlink
-// unmoved, one printed line naming the capability and the fix. The box keeps
-// serving what it has, which for a daemon is the safe direction; the
-// alternative — materializing a unit that is missing something the app says
-// it needs, and looking healthy — is the config-that-lies failure mode this
-// whole design exists to avoid.
-func TestAdoptRefusesTheVersionWhenAManifestDeclaresAnUnknownName(t *testing.T) {
+// Shared by the two tests below because the two refusals arrive by DIFFERENT
+// routes and both have to land here: one from caps.Set's strict decoder
+// (json.Unmarshal fails), one from ValidCapabilities (the block decodes
+// perfectly and is only then refused). A gate that caught the first and not
+// the second would look correct in a single test.
+func adoptRefusesManifest(t *testing.T, capsJSON string) string {
+	t.Helper()
 	s := NewDirStore(t.TempDir())
 	ctx := context.Background()
 	priv, pub := testKeys(t)
@@ -661,8 +663,7 @@ func TestAdoptRefusesTheVersionWhenAManifestDeclaresAnUnknownName(t *testing.T) 
 		t.Fatalf("Promote v2: %v", err)
 	}
 	// ...and is then replaced by the bytes a NEWER binary would have written:
-	// same artifacts, same sha, plus a capability from a vocabulary this
-	// binary does not have.
+	// same artifacts, same sha, plus a capability block this one refuses.
 	key := ManifestKey("bab", "myapp", "v2")
 	_, etag, err := s.Get(ctx, key)
 	if err != nil {
@@ -674,7 +675,7 @@ func TestAdoptRefusesTheVersionWhenAManifestDeclaresAnUnknownName(t *testing.T) 
   "version": "v2",
   "kind": "binary",
   "artifacts": { "` + adoptPlatform + `": { "file": "` + adoptPlatform + `", "sha256": "` + etagOf(body) + `", "size": ` + strconv.Itoa(len(body)) + ` } },
-  "capabilities": { "v": 1, "daemon": true, "gpu": true }
+  "capabilities": ` + capsJSON + `
 }`)
 	if _, err := s.Put(ctx, key, future, etag); err != nil {
 		t.Fatalf("replace v2 manifest: %v", err)
@@ -703,11 +704,45 @@ func TestAdoptRefusesTheVersionWhenAManifestDeclaresAnUnknownName(t *testing.T) 
 	if rt, _ := reg.Get("h.example.com"); rt == nil || rt.Version == "v2" {
 		t.Fatalf("registry recorded v2 as adopted: %+v", rt)
 	}
-	line := out.String()
+	return out.String()
+}
+
+// TestAdoptRefusesTheVersionWhenAManifestDeclaresAnUnknownName is the
+// fail-closed direction, and it is the test that matters most in this task.
+//
+// The box's answer to a capability name from a vocabulary it does not have
+// must be to refuse the VERSION: nothing staged, the live symlink unmoved,
+// one printed line naming the capability and the fix. The box keeps serving
+// what it has, which for a daemon is the safe direction; the alternative —
+// materializing a unit that is missing something the app says it needs, and
+// looking healthy — is the config-that-lies failure mode this whole design
+// exists to avoid.
+//
+// This refusal comes from caps.Set's strict DECODER: json.Unmarshal never
+// completes, so the manifest never becomes a value at all.
+func TestAdoptRefusesTheVersionWhenAManifestDeclaresAnUnknownName(t *testing.T) {
+	line := adoptRefusesManifest(t, `{ "v": 1, "daemon": true, "gpu": true }`)
 	if !strings.Contains(line, "gpu") {
 		t.Fatalf("printed %q, want a line naming the capability", line)
 	}
 	if !strings.Contains(line, "update the platform binary") {
 		t.Fatalf("printed %q, want a line naming the fix", line)
+	}
+}
+
+// TestAdoptRefusesTheVersionWhenAManifestIsSemanticallyInvalid closes the
+// other half of the gate, and it is the half a decoder-only test would miss:
+// this block decodes PERFECTLY — every name is known, "v" is 1, the shape is
+// right — and is refused only by ValidCapabilities, on a port that is not a
+// capability at all. It is reached because validateManifest runs on every
+// GetManifest, not only at ship; delete that one line and this test goes red
+// while the unknown-name test above stays green.
+func TestAdoptRefusesTheVersionWhenAManifestIsSemanticallyInvalid(t *testing.T) {
+	line := adoptRefusesManifest(t, `{ "v": 1, "daemon": true, "ports": [ { "port": 8080 } ] }`)
+	if !strings.Contains(line, "8080") {
+		t.Fatalf("printed %q, want a line naming the offending port", line)
+	}
+	if !strings.Contains(line, "capabilities") {
+		t.Fatalf("printed %q, want a line naming what was refused", line)
 	}
 }

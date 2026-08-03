@@ -429,15 +429,41 @@ func shipArtifactsMatch(a, b map[string]release.Artifact) bool {
 	return true
 }
 
-// shipCapabilitiesMatch reports whether two capability blocks say the same
-// thing, comparing their CANONICAL JSON ENCODINGS rather than the structs.
+// capsRefusal turns a caps error into the caller-facing 400 body.
 //
-// That is not a stylistic choice. caps.Set carries an unexported notes slice
-// (the unknown-field-inside-a-known-capability lines its decoder collected),
-// so a decoded Set is neither ==-comparable nor reflect.DeepEqual-safe
-// against one built any other way once those notes are non-empty — two blocks
-// that mean identically the same thing would compare unequal because one of
-// them was written with a field this binary ignored. The JSON encoding
+// caps writes its own refusals for a human, and every one of them opens with
+// "capabilities: " — those pass through verbatim, because naming the offending
+// capability and the fix is the whole point of them. What must NOT pass
+// through is encoding/json's own message for a value that is not even an
+// object ("json: cannot unmarshal number into Go value of type caps.Set"):
+// it leaks an internal type name, carries no prefix, and tells the caller
+// nothing they can act on. Those become one fixed line, in the same register
+// as this handler's other 400s ("malformed meta part").
+func capsRefusal(err error) string {
+	if msg := err.Error(); strings.HasPrefix(msg, "capabilities: ") {
+		return msg
+	}
+	return "malformed capabilities block — want the manifest's capabilities object"
+}
+
+// shipCapabilitiesMatch reports whether two capability blocks are the SAME
+// DECLARATION, comparing their CANONICAL JSON ENCODINGS rather than the
+// structs.
+//
+// Same declaration, not "same meaning": list ORDER is significant, so
+// ports [{25},{587}] and [{587},{25}] do not match and a re-ship between them
+// is a 409. That is deliberate and it is the conservative direction — under
+// immutability the question being asked is "are these the same bytes of
+// declaration", and sorting here would be this function quietly deciding that
+// two manifests an operator can see differ are the same release.
+//
+// Comparing ENCODINGS rather than structs is not a stylistic choice either.
+// caps.Set carries an unexported notes slice (the
+// unknown-field-inside-a-known-capability lines its decoder collected), so a
+// decoded Set is neither ==-comparable nor reflect.DeepEqual-safe against one
+// built any other way once those notes are non-empty — two blocks that reach
+// the manifest as identical bytes would compare unequal because one of them
+// was written with a field this binary ignored. The JSON encoding
 // carries exactly the fields that reach the manifest and nothing else, and
 // Set has no custom marshaller, so the encoding is deterministic (struct
 // field order) and total. A nil block encodes as "null" on both sides, which
@@ -576,7 +602,7 @@ func (s *Server) handleAPIShip(w http.ResponseWriter, r *http.Request) {
 	var declared *caps.Set
 	if len(meta.Capabilities) > 0 {
 		if err := json.Unmarshal(meta.Capabilities, &declared); err != nil {
-			jsonError(w, http.StatusBadRequest, err.Error())
+			jsonError(w, http.StatusBadRequest, capsRefusal(err))
 			return
 		}
 		if declared == nil {
@@ -584,7 +610,7 @@ func (s *Server) handleAPIShip(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if err := caps.ValidCapabilities(app, declared); err != nil {
-			jsonError(w, http.StatusBadRequest, err.Error())
+			jsonError(w, http.StatusBadRequest, capsRefusal(err))
 			return
 		}
 	}
