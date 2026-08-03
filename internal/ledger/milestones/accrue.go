@@ -26,33 +26,40 @@ type EntriesFunc func(ctx context.Context, from ledger.Cursor, limit int) ([]led
 // maxWalk entries total is a hard error too (Idempotency #2), and in
 // neither failure case does SeenIDs return a partial set — the caller must
 // never be handed a seen set that only covers part of the chain.
-func SeenIDs(ctx context.Context, entries EntriesFunc, maxWalk int) (map[string]bool, error) {
+//
+// The second return is the total number of entries walked. SeenIDs itself
+// has no way to know whether `entries` stopped early for a legitimate
+// reason (genesis) or an illegitimate one (a broken page silently treated
+// as "no more") — that requires comparing against the chain's own HEAD
+// count, which is the caller's job (apimode.go's ledgerSeenIDs does exactly
+// that). Returning the count is what makes that check possible.
+func SeenIDs(ctx context.Context, entries EntriesFunc, maxWalk int) (map[string]bool, int, error) {
 	seen := make(map[string]bool)
 	var cur ledger.Cursor
 	total := 0
 	for {
 		steps, next, err := entries(ctx, cur, ledger.MaxWalk)
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		for _, s := range steps {
 			total++
 			if total > maxWalk {
-				return nil, fmt.Errorf("milestones: chain has more than %d entries — it outgrew safe deduplication; this is a hard stop, not a partial scan", maxWalk)
+				return nil, 0, fmt.Errorf("milestones: chain has more than %d entries — it outgrew safe deduplication; this is a hard stop, not a partial scan", maxWalk)
 			}
 			var p struct {
 				ID string `json:"id"`
 			}
 			if err := json.Unmarshal(s.Entry.Payload, &p); err != nil {
-				return nil, fmt.Errorf("milestones: entry %s: unreadable payload: %w", s.Key, err)
+				return nil, 0, fmt.Errorf("milestones: entry %s: unreadable payload: %w", s.Key, err)
 			}
 			if p.ID == "" {
-				return nil, fmt.Errorf("milestones: entry %s has an empty id — cannot safely dedup this chain", s.Key)
+				return nil, 0, fmt.Errorf("milestones: entry %s has an empty id — cannot safely dedup this chain", s.Key)
 			}
 			seen[p.ID] = true
 		}
 		if next == nil || len(steps) == 0 {
-			return seen, nil
+			return seen, total, nil
 		}
 		cur = *next
 	}

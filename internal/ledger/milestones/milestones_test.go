@@ -270,7 +270,7 @@ func TestSeenIDsWalksWholeChain(t *testing.T) {
 		{stepWithID("tag:a/b:v3"), stepWithID("tag:a/b:v2")},
 		{stepWithID("tag:a/b:v1")},
 	}
-	seen, err := SeenIDs(context.Background(), fakeEntries(pages), 10000)
+	seen, walked, err := SeenIDs(context.Background(), fakeEntries(pages), 10000)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -282,6 +282,9 @@ func TestSeenIDsWalksWholeChain(t *testing.T) {
 	if len(seen) != 3 {
 		t.Fatalf("seen has %d ids, want exactly 3: %v", len(seen), seen)
 	}
+	if walked != 3 {
+		t.Fatalf("walked = %d, want 3 — the caller needs this to cross-check against HEAD.Count", walked)
+	}
 }
 
 func TestSeenIDsRefusesEntryWithoutID(t *testing.T) {
@@ -290,7 +293,7 @@ func TestSeenIDsRefusesEntryWithoutID(t *testing.T) {
 		Entry: ledger.Entry{Payload: json.RawMessage(`{"date":"2026-08-02"}`)},
 	}
 	pages := [][]ledger.Step{{bad}}
-	_, err := SeenIDs(context.Background(), fakeEntries(pages), 10000)
+	_, _, err := SeenIDs(context.Background(), fakeEntries(pages), 10000)
 	if err == nil {
 		t.Fatal("want error for an entry with no id, got nil")
 	}
@@ -305,7 +308,7 @@ func TestSeenIDsRefusesOverlongChain(t *testing.T) {
 		page = append(page, stepWithID(fmt.Sprintf("tag:a/b:v%d", i)))
 	}
 	pages := [][]ledger.Step{page}
-	_, err := SeenIDs(context.Background(), fakeEntries(pages), 3)
+	_, _, err := SeenIDs(context.Background(), fakeEntries(pages), 3)
 	if err == nil {
 		t.Fatal("want error when the chain exceeds maxWalk, got nil")
 	}

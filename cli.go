@@ -1821,7 +1821,7 @@ func runLedgerMilestonesAccrue(args []string) {
 	// Idempotency #1-2: the whole chain, every time, before collecting
 	// anything new — including under -dry-run, which reads HEAD+entries and
 	// only skips the WRITE at the end.
-	seen, err := milestones.SeenIDs(ctx, sess.ledgerEntriesFunc(*acctRaw, *app, milestonesLedgerName), milestones.MaxChainWalk)
+	seen, err := sess.ledgerSeenIDs(ctx, *acctRaw, *app, milestonesLedgerName, milestones.MaxChainWalk)
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -1835,6 +1835,17 @@ func runLedgerMilestonesAccrue(args []string) {
 		log.Fatal(err)
 	}
 	pending := milestones.Pending(all, seen)
+
+	// Validate the WHOLE pending slice before anything is written — a
+	// locally-detectable invalid milestone must never land a partial write.
+	// The run is refused entirely here, before the table is even printed,
+	// rather than failing partway through the append loop after some
+	// milestones have already landed.
+	for i, m := range pending {
+		if err := m.Valid(); err != nil {
+			log.Fatalf("ledger milestones accrue: pending milestone %d of %d (%q) is invalid, refusing the whole run before appending anything: %v", i+1, len(pending), m.ID, err)
+		}
+	}
 
 	if len(pending) > *max {
 		log.Fatalf("ledger milestones accrue: %d pending milestones exceeds -max %d — raise -max or narrow -since", len(pending), *max)
@@ -1865,9 +1876,8 @@ func runLedgerMilestonesAccrue(args []string) {
 
 	landed := 0
 	for _, m := range pending {
-		if err := m.Valid(); err != nil {
-			log.Fatalf("ledger milestones accrue: appended %d of %d before failing: %v", landed, len(pending), err)
-		}
+		// m.Valid() was already checked for every item in `pending` above,
+		// before the table was even printed — nothing here re-checks it.
 		payload, err := json.Marshal(m)
 		if err != nil {
 			log.Fatalf("ledger milestones accrue: appended %d of %d before failing: %v", landed, len(pending), err)

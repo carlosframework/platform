@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -33,6 +34,16 @@ type fakeGHRun struct {
 	prCalls    int
 	dateCalls  []string // shas fetched, in call order
 	commitData map[string][]byte
+
+	// lastTagsArgs/lastPRArgs/lastDateArgs record the exact args of the most
+	// recent call of each kind — so a test can assert the collector still
+	// issues the EXACT gh command (endpoint and --jq expression) the plan
+	// specifies, not merely that some plausible-looking TSV came back
+	// (which the fixture helpers below would produce regardless of what GH
+	// actually asked for).
+	lastTagsArgs []string
+	lastPRArgs   []string
+	lastDateArgs []string
 }
 
 func newFakeGHRun(t *testing.T) *fakeGHRun {
@@ -45,6 +56,7 @@ func (f *fakeGHRun) Run(ctx context.Context, args ...string) ([]byte, error) {
 	joined := strings.Join(args, " ")
 	switch {
 	case strings.Contains(joined, "/commits/"):
+		f.lastDateArgs = append([]string(nil), args...)
 		var sha string
 		for _, a := range args {
 			if strings.Contains(a, "/commits/") {
@@ -59,9 +71,11 @@ func (f *fakeGHRun) Run(ctx context.Context, args ...string) ([]byte, error) {
 		}
 		return commitDateTSVFromFixture(f.t, data), nil
 	case strings.Contains(joined, "/tags"):
+		f.lastTagsArgs = append([]string(nil), args...)
 		f.tagsCalls++
 		return tagsTSVFromFixture(f.t), nil
 	case strings.Contains(joined, "/pulls"):
+		f.lastPRArgs = append([]string(nil), args...)
 		f.prCalls++
 		return pullsTSVFromFixture(f.t), nil
 	}
@@ -175,6 +189,19 @@ func TestGHTagsParsesFixture(t *testing.T) {
 	if err := m.Valid(); err != nil {
 		t.Fatalf("collected tag milestone failed Valid(): %v", err)
 	}
+
+	// Pin the EXACT gh commands, not just their plausible-looking TSV
+	// output: a silently changed --jq expression or endpoint must fail this
+	// suite, not slip through because the fixture helper still produces
+	// TSV that happens to parse.
+	wantTagsArgs := []string{"api", "repos/" + testRepo + "/tags", "--paginate", "--jq", ".[]|[.name,.commit.sha]|@tsv"}
+	if !reflect.DeepEqual(fake.lastTagsArgs, wantTagsArgs) {
+		t.Fatalf("tags gh args = %v, want %v", fake.lastTagsArgs, wantTagsArgs)
+	}
+	wantDateArgs := []string{"api", "repos/" + testRepo + "/commits/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "--jq", ".commit.committer.date"}
+	if !reflect.DeepEqual(fake.lastDateArgs, wantDateArgs) {
+		t.Fatalf("commit date gh args = %v, want %v", fake.lastDateArgs, wantDateArgs)
+	}
 }
 
 // TestGHTagDatesFetchedOnlyForNewIDs pins the Idempotency section's own
@@ -218,6 +245,13 @@ func TestGHTagDatesFetchedOnlyForNewIDs(t *testing.T) {
 	}
 }
 
+// TestGHMergedPRsSkipsUnmerged proves BOTH halves: the exact gh command GH
+// issues (endpoint and --jq expression, including the select(.merged_at!=
+// null) clause that does the actual unmerged-skipping server-side) and the
+// resulting behaviour. Asserting only the fixture's TSV output would prove
+// pullsTSVFromFixture's own select(.merged_at!=null) filter works, not that
+// GH.MergedPRs still asks gh for it — a silently changed --jq expression
+// must fail this suite.
 func TestGHMergedPRsSkipsUnmerged(t *testing.T) {
 	fake := newFakeGHRun(t)
 	g := &GH{Run: fake.Run, MaxPerRepo: DefaultMax}
@@ -229,6 +263,14 @@ func TestGHMergedPRsSkipsUnmerged(t *testing.T) {
 		if strings.Contains(m.Title, "Unmerged") {
 			t.Fatalf("got %+v, an unmerged PR must never appear in merged PRs", got)
 		}
+	}
+
+	wantArgs := []string{
+		"api", "repos/" + testRepo + "/pulls?state=closed&per_page=100&sort=updated&direction=desc",
+		"--paginate", "--jq", `.[]|select(.merged_at!=null)|[.merged_at,.number,.title,.html_url]|@tsv`,
+	}
+	if !reflect.DeepEqual(fake.lastPRArgs, wantArgs) {
+		t.Fatalf("merged PRs gh args = %v, want %v", fake.lastPRArgs, wantArgs)
 	}
 }
 

@@ -1998,6 +1998,110 @@ func TestLedgerEntriesFuncTreatsNoHeadAsEmptyChain(t *testing.T) {
 	}
 }
 
+// TestLedgerEntriesFuncMidWalk404IsHardError pins the fix for a partial
+// dedup scan: a 404 on any page OTHER than the first (from names a cursor a
+// previous page handed back) must be a hard error, never silently
+// downgraded to "the chain ends here". Converting it to an empty page would
+// leave milestones.SeenIDs with a `seen` set that's short by everything
+// older than the break — and accrue would then re-append all of it.
+func TestLedgerEntriesFuncMidWalk404IsHardError(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(http.NotFound))
+	defer ts.Close()
+
+	s := newTestSession(ts.URL)
+	fn := s.ledgerEntriesFunc("bab", "titogo", "milestones")
+	midWalkCursor := ledger.Cursor{Key: "ledgers/bab/titogo/milestones/entries/older.json", SHA256: strings.Repeat("b", 64)}
+	steps, next, err := fn(context.Background(), midWalkCursor, 25)
+	if err == nil {
+		t.Fatalf("steps=%v next=%v err=nil, want a hard error for a mid-walk 404", steps, next)
+	}
+	if !strings.Contains(err.Error(), "mid-walk") {
+		t.Fatalf("error = %v, want it to say this is a mid-walk failure, not an empty chain", err)
+	}
+}
+
+// TestLedgerSeenIDsGenuinelyEmptyWhenNoHead: a HEAD 404 is the one and only
+// case that short-circuits straight to an empty seen set — no walk is even
+// attempted.
+func TestLedgerSeenIDsGenuinelyEmptyWhenNoHead(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(http.NotFound))
+	defer ts.Close()
+
+	s := newTestSession(ts.URL)
+	seen, err := s.ledgerSeenIDs(context.Background(), "bab", "titogo", "milestones", 10000)
+	if err != nil {
+		t.Fatalf("err = %v, want nil (no HEAD at all means genuinely empty)", err)
+	}
+	if len(seen) != 0 {
+		t.Fatalf("seen = %v, want empty", seen)
+	}
+}
+
+// TestLedgerSeenIDsRefusesHeadCountMismatch: HEAD claims more entries than
+// the walk actually accounted for (a page broke partway and quietly handed
+// back fewer steps than the chain has). ledgerSeenIDs must refuse rather
+// than trust a short `seen` set.
+func TestLedgerSeenIDsRefusesHeadCountMismatch(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /api/cli/apps/bab/titogo/ledgers/milestones/head", func(w http.ResponseWriter, r *http.Request) {
+		json.NewEncoder(w).Encode(ledger.Head{Schema: ledger.Schema, HeadKey: "k", HeadSHA256: strings.Repeat("a", 64), Count: 5})
+	})
+	mux.HandleFunc("GET /api/cli/apps/bab/titogo/ledgers/milestones/entries", func(w http.ResponseWriter, r *http.Request) {
+		// The walk only ever reports 1 entry and claims genesis (next:
+		// null) — short of HEAD's claimed count of 5. A real milestone
+		// payload (with an id) so this fails on the count mismatch this
+		// test is about, not on SeenIDs' separate empty-id check.
+		step := ledger.Step{
+			Key: "ledgers/bab/titogo/milestones/entries/only.json", SHA256: strings.Repeat("c", 64),
+			Entry: ledger.Entry{
+				Schema: ledger.Schema, Ledger: "milestones",
+				Payload: json.RawMessage(`{"id":"tag:a/b:v1","date":"2026-08-01","repo":"a/b","title":"v1","ref":"https://x","kind":"tag"}`),
+			},
+		}
+		json.NewEncoder(w).Encode(map[string]any{"entries": []ledger.Step{step}, "next": nil, "count": 1})
+	})
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+
+	s := newTestSession(ts.URL)
+	_, err := s.ledgerSeenIDs(context.Background(), "bab", "titogo", "milestones", 10000)
+	if err == nil {
+		t.Fatal("want an error when the walked count doesn't match HEAD.Count, got nil")
+	}
+	if !strings.Contains(err.Error(), "walked 1") || !strings.Contains(err.Error(), "HEAD claims 5") {
+		t.Fatalf("error = %v, want it to name both counts", err)
+	}
+}
+
+// TestLedgerSeenIDsRefusesStaleConsoleHeadPresentEntries404 simulates
+// adoption swapping a symlink without restarting a long-running console:
+// the HEAD route (served by older code that already existed) answers fine
+// and reports real entries, but the /entries route (added by Task 1, not
+// yet live in the running process) 404s outright, even on the walk's very
+// first page. The cursor check alone (TestLedgerEntriesFuncMidWalk404IsHardError)
+// cannot catch this — the first page's cursor IS zero. Only the HEAD-count
+// cross-check can, and must.
+func TestLedgerSeenIDsRefusesStaleConsoleHeadPresentEntries404(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /api/cli/apps/bab/titogo/ledgers/milestones/head", func(w http.ResponseWriter, r *http.Request) {
+		json.NewEncoder(w).Encode(ledger.Head{Schema: ledger.Schema, HeadKey: "k", HeadSHA256: strings.Repeat("a", 64), Count: 3})
+	})
+	mux.HandleFunc("GET /api/cli/apps/bab/titogo/ledgers/milestones/entries", func(w http.ResponseWriter, r *http.Request) {
+		http.NotFound(w, r) // the route simply doesn't exist on this box yet
+	})
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+
+	s := newTestSession(ts.URL)
+	seen, err := s.ledgerSeenIDs(context.Background(), "bab", "titogo", "milestones", 10000)
+	if err == nil {
+		t.Fatalf("seen = %v, err = nil — want a hard error for a stale console (HEAD present, entries route 404s), not an empty chain", seen)
+	}
+	if !strings.Contains(err.Error(), "walked 0") || !strings.Contains(err.Error(), "HEAD claims 3") {
+		t.Fatalf("error = %v, want it to name both counts (0 walked vs HEAD's 3)", err)
+	}
+}
+
 // TestLedgerLogVerbAPIMode pins runLedgerLog's wiring: newest-first lines
 // carrying ts, writer, key and a ONE-LINE payload, and -n larger than a
 // single page following the cursor rather than stopping at the first page.
@@ -2442,6 +2546,104 @@ func TestRunLedgerMilestonesAccrueAppendsInOrderWithYes(t *testing.T) {
 	}
 }
 
+// swapStdin replaces os.Stdin with a pipe carrying content, restoring the
+// original on cleanup — the same pattern TestLedgerAppendVerbReadsStdin
+// uses for runLedgerAppend's own "-" stdin argument.
+func swapStdin(t *testing.T, content string) {
+	t.Helper()
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.WriteString(content); err != nil {
+		t.Fatal(err)
+	}
+	w.Close()
+	orig := os.Stdin
+	os.Stdin = r
+	t.Cleanup(func() { os.Stdin = orig })
+}
+
+// TestRunLedgerMilestonesAccrueConfirmNoAppendsNothing: without -yes, the
+// verb asks for confirmation (Idempotency #6) — answering "n" must append
+// nothing.
+func TestRunLedgerMilestonesAccrueConfirmNoAppendsNothing(t *testing.T) {
+	useTempCredentials(t)
+	clearDeploymentEnv(t)
+	stubMilestonesGH(t)
+
+	var appendCalled bool
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /api/cli/apps/"+apiTestAccount+"/platform/ledgers/milestones/head", func(w http.ResponseWriter, r *http.Request) {
+		http.NotFound(w, r)
+	})
+	mux.HandleFunc("GET /api/cli/apps/"+apiTestAccount+"/platform/ledgers/milestones/entries", func(w http.ResponseWriter, r *http.Request) {
+		http.NotFound(w, r)
+	})
+	mux.HandleFunc("POST /api/cli/apps/"+apiTestAccount+"/platform/ledgers/milestones/append", func(w http.ResponseWriter, r *http.Request) {
+		appendCalled = true
+	})
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+	loginTo(t, ts.URL, "vicky@keymail.dev")
+
+	swapStdin(t, "n\n")
+
+	buf := captureStdout(t)
+	runLedgerMilestonesAccrue([]string{
+		"-app", "platform", "-account", apiTestAccount,
+		"-repos", "acme/demo", "-overlay", "",
+	})
+	out := buf.String()
+
+	if appendCalled {
+		t.Fatal("append door called after answering \"n\" to the confirmation prompt")
+	}
+	if !strings.Contains(out, "aborted") {
+		t.Fatalf("stdout = %q, want the aborted message", out)
+	}
+}
+
+// TestRunLedgerMilestonesAccrueConfirmYesAppends: without -yes, answering
+// "y" at the interactive prompt appends the pending milestone.
+func TestRunLedgerMilestonesAccrueConfirmYesAppends(t *testing.T) {
+	useTempCredentials(t)
+	clearDeploymentEnv(t)
+	stubMilestonesGH(t)
+
+	var appendCalled bool
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /api/cli/apps/"+apiTestAccount+"/platform/ledgers/milestones/head", func(w http.ResponseWriter, r *http.Request) {
+		http.NotFound(w, r)
+	})
+	mux.HandleFunc("GET /api/cli/apps/"+apiTestAccount+"/platform/ledgers/milestones/entries", func(w http.ResponseWriter, r *http.Request) {
+		http.NotFound(w, r)
+	})
+	mux.HandleFunc("POST /api/cli/apps/"+apiTestAccount+"/platform/ledgers/milestones/append", func(w http.ResponseWriter, r *http.Request) {
+		appendCalled = true
+		json.NewEncoder(w).Encode(map[string]any{"count": 1, "sha256": strings.Repeat("a", 64)})
+	})
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+	loginTo(t, ts.URL, "vicky@keymail.dev")
+
+	swapStdin(t, "y\n")
+
+	buf := captureStdout(t)
+	runLedgerMilestonesAccrue([]string{
+		"-app", "platform", "-account", apiTestAccount,
+		"-repos", "acme/demo", "-overlay", "",
+	})
+	out := buf.String()
+
+	if !appendCalled {
+		t.Fatal("append door never called after answering \"y\" to the confirmation prompt")
+	}
+	if !strings.Contains(out, "appended 1 milestone") {
+		t.Fatalf("stdout = %q, want the appended summary line", out)
+	}
+}
+
 // TestRunLedgerMilestonesAccrueRequiresApp: -app names which app's chain
 // this is, and there is no default. Without it the verb must refuse BEFORE
 // resolving a session or dialing anything — asserted in a subprocess for
@@ -2462,6 +2664,77 @@ func TestRunLedgerMilestonesAccrueRequiresApp(t *testing.T) {
 	}
 	if strings.Contains(string(out), "carlos auth login") {
 		t.Fatalf("output = %s, want the -app refusal, not a session error", out)
+	}
+}
+
+// TestRunLedgerMilestonesAccrueRefusesInvalidPendingBeforeAppending pins
+// the fix for landing a partial write: a locally-detectable invalid
+// milestone (here, a malformed commit date from a misbehaving `gh`) must
+// refuse the WHOLE run before the first ledgerAppend — never some pending
+// items appended followed by a fatal error on a later one. Asserted in a
+// subprocess because the refusal is a log.Fatal (matches every other
+// -app-less/invalid-input refusal in this file).
+func TestRunLedgerMilestonesAccrueRefusesInvalidPendingBeforeAppending(t *testing.T) {
+	if os.Getenv("CARLOS_TEST_LEDGER_MILESTONES_INVALID_PENDING") == "1" {
+		useTempCredentials(t)
+		clearDeploymentEnv(t)
+
+		orig := newMilestonesGH
+		newMilestonesGH = func() *milestones.GH {
+			return &milestones.GH{
+				Run: func(ctx context.Context, args ...string) ([]byte, error) {
+					joined := strings.Join(args, " ")
+					switch {
+					case strings.Contains(joined, "/commits/"):
+						// Malformed committer date: GH.Tags takes the first
+						// 10 bytes verbatim, so this becomes an invalid
+						// (non-YYYY-MM-DD) Milestone.Date — Valid() must
+						// catch it before anything is appended.
+						return []byte("not-a-real-date\n"), nil
+					case strings.Contains(joined, "/tags"):
+						return []byte("v1.0.0\tdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef\n"), nil
+					case strings.Contains(joined, "/pulls"):
+						return []byte(""), nil
+					}
+					return nil, fmt.Errorf("unexpected args %v", args)
+				},
+				MaxPerRepo: milestones.DefaultMax,
+			}
+		}
+		defer func() { newMilestonesGH = orig }()
+
+		mux := http.NewServeMux()
+		mux.HandleFunc("GET /api/cli/apps/"+apiTestAccount+"/platform/ledgers/milestones/head", func(w http.ResponseWriter, r *http.Request) {
+			http.NotFound(w, r)
+		})
+		mux.HandleFunc("GET /api/cli/apps/"+apiTestAccount+"/platform/ledgers/milestones/entries", func(w http.ResponseWriter, r *http.Request) {
+			http.NotFound(w, r)
+		})
+		mux.HandleFunc("POST /api/cli/apps/"+apiTestAccount+"/platform/ledgers/milestones/append", func(w http.ResponseWriter, r *http.Request) {
+			fmt.Println("APPEND CALLED — this must never happen")
+		})
+		ts := httptest.NewServer(mux)
+		defer ts.Close()
+		loginTo(t, ts.URL, "vicky@keymail.dev")
+
+		runLedgerMilestonesAccrue([]string{
+			"-app", "platform", "-account", apiTestAccount,
+			"-repos", "acme/demo", "-overlay", "", "-yes",
+		})
+		return
+	}
+
+	cmd := exec.Command(os.Args[0], "-test.run=TestRunLedgerMilestonesAccrueRefusesInvalidPendingBeforeAppending", "-test.v")
+	cmd.Env = append(os.Environ(), "CARLOS_TEST_LEDGER_MILESTONES_INVALID_PENDING=1")
+	out, err := cmd.CombinedOutput()
+	if err == nil {
+		t.Fatalf("accrue with an invalid pending milestone succeeded; output:\n%s", out)
+	}
+	if strings.Contains(string(out), "APPEND CALLED") {
+		t.Fatalf("append door was called before validation refused the run:\n%s", out)
+	}
+	if !strings.Contains(string(out), "is invalid, refusing the whole run") {
+		t.Fatalf("output = %s, want the validation-refusal message naming the invalid item", out)
 	}
 }
 
@@ -2487,6 +2760,18 @@ type fakeMilestonesLedger struct {
 
 func (f *fakeMilestonesLedger) handler() http.Handler {
 	mux := http.NewServeMux()
+	mux.HandleFunc("GET /api/cli/apps/"+apiTestAccount+"/platform/ledgers/milestones/head", func(w http.ResponseWriter, r *http.Request) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		if len(f.entries) == 0 {
+			http.NotFound(w, r)
+			return
+		}
+		last := f.entries[len(f.entries)-1]
+		json.NewEncoder(w).Encode(ledger.Head{
+			Schema: ledger.Schema, HeadKey: last.Key, HeadSHA256: last.SHA256, Count: len(f.entries),
+		})
+	})
 	mux.HandleFunc("GET /api/cli/apps/"+apiTestAccount+"/platform/ledgers/milestones/entries", func(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()
 		defer f.mu.Unlock()

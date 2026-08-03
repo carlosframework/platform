@@ -483,22 +483,70 @@ func (s *apiSession) ledgerEntries(ctx context.Context, account, app, name strin
 // seam that lets the milestones package's SeenIDs walk a whole chain
 // through the console's read door without importing apiSession, which lives
 // in this package (main) and can't be imported by internal/ledger/milestones
-// without a cycle. A 404 ("nothing appended yet") becomes an empty first
-// page with no more pages rather than an error: an unwritten chain is the
-// ordinary first-accrual case, matching every other read-door caller in
-// this file (ledgerHead, runLedgerRoadmapPublish's own head check).
+// without a cycle.
+//
+// A 404 becomes an empty page with no more pages ONLY when it answers the
+// very FIRST request of a walk (from is the zero cursor): that is the
+// unwritten-chain case, matching every other read-door caller in this file
+// (ledgerHead, runLedgerRoadmapPublish's own head check). A 404 on any
+// LATER page — from naming a cursor the previous page handed back — is a
+// hard error, never silently treated as "the chain ends here".
+// The console only 404s an in-progress walk if the cursor's object went
+// missing (ledger.Walk wraps os.ErrNotExist) or the route itself vanished
+// out from under it (a stale console: adoption swaps a symlink without
+// restarting a long-running process) — both are exactly the "chain we
+// cannot fully account for" case Idempotency #1 forbids silently deduping
+// against. Even the first-page case isn't fully trusted here on its
+// own — ledgerSeenIDs below cross-checks the walked count against HEAD's
+// own count, which is what catches a stale console 404ing on page one too.
 func (s *apiSession) ledgerEntriesFunc(account, app, name string) milestones.EntriesFunc {
 	noHead := fmt.Sprintf("no %q ledger yet for this app", name)
 	return func(ctx context.Context, from ledger.Cursor, limit int) ([]ledger.Step, *ledger.Cursor, error) {
 		page, err := s.ledgerEntries(ctx, account, app, name, from, limit)
 		if err != nil {
-			if err.Error() == noHead {
+			if err.Error() == noHead && from.Key == "" && from.SHA256 == "" {
 				return nil, nil, nil
+			}
+			if err.Error() == noHead {
+				return nil, nil, fmt.Errorf("ledger %s: entries door 404d mid-walk resuming from %s — the chain is unreadable past this point, not empty", name, from.Key)
 			}
 			return nil, nil, err
 		}
 		return page.Entries, page.Next, nil
 	}
+}
+
+// ledgerSeenIDs is the accrual chain-scan helper (the "chain-scan helper on
+// apiSession" this package's callers use instead of milestones.SeenIDs
+// directly): it reads HEAD first, then walks the whole chain, and refuses
+// to trust the walk unless it accounted for exactly as many entries as HEAD
+// claims.
+//
+// Both checks matter and neither alone is enough:
+//   - No HEAD at all means genuinely nothing has been appended — the ONLY
+//     case that skips the walk and returns an empty set outright.
+//   - HEAD present but the walk comes up short (a stale console whose
+//     /entries route 404s even on page one, or a page that broke partway)
+//     is a hard error naming both counts — never a partial `seen` set. A
+//     partial set would make accrue re-append every milestone older than
+//     the break, which is the exact duplicate-append this whole package
+//     exists to prevent.
+func (s *apiSession) ledgerSeenIDs(ctx context.Context, account, app, name string, maxWalk int) (map[string]bool, error) {
+	head, err := s.ledgerHead(ctx, account, app, name)
+	if err != nil {
+		if err.Error() == fmt.Sprintf("no %q ledger yet for this app", name) {
+			return map[string]bool{}, nil
+		}
+		return nil, err
+	}
+	seen, walked, err := milestones.SeenIDs(ctx, s.ledgerEntriesFunc(account, app, name), maxWalk)
+	if err != nil {
+		return nil, err
+	}
+	if walked != head.Count {
+		return nil, fmt.Errorf("ledger %s: walked %d entries but HEAD claims %d — the chain read is incomplete, refusing to dedup against a partial scan", name, walked, head.Count)
+	}
+	return seen, nil
 }
 
 // ledgerList reads an app's ledger names and its publish manifest through
