@@ -120,6 +120,12 @@ GET  /api/cli/apps/{account}/{app}/ledgers
 POST /api/cli/apps/{account}/{app}/ledgers/publish           {public, ledgers, title}
 ```
 
+Plan 2 adds one more, additive, route for idempotent accrual: `GET
+/api/cli/apps/{account}/{app}/ledgers/{ledger}/entries` — the same
+member-gated auth as every route above, a bounded walk of the chain (backing
+`carlos ledger log`), so a machine with no bucket credentials can know what a
+chain already contains before appending to it.
+
 The account/app pair is in the PATH, not the body — the shape every other
 CLI API route in `internal/console/apicli.go` already uses, so
 `apiAccountApp` is the one gate and the byte-identical 404 comes for free.
