@@ -1043,6 +1043,7 @@ func runRouteBacking(r *registry.Registry, rt registry.Route, backing string, dr
 	// column change sides together.
 	if backing == registry.BackingUnit {
 		fmt.Printf("  the next adopt pass converges this route's capability drop-ins and config sync writes /etc/carlos/apps/%s.env; the agent stops materializing /data/%s.config.env\n", rt.Host, rt.Host)
+		fmt.Printf("  for a daemon route that pass also enables and STARTS carlos-app@%s.service — the adopt timer is hourly, so stamp this only once the data it will serve is in place\n", rt.Host)
 	} else {
 		fmt.Printf("  the next adopt pass stops converging this route's capabilities (any drop-ins already written are left exactly as they are, for an operator to remove) and config delivery returns to the agent's /data/%s.config.env\n", rt.Host)
 	}

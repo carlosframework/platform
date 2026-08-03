@@ -675,7 +675,12 @@ Rollback: stop and disable the templated unit,
 `carlos route -host <host> -backing ""`, re-enable `console.service` (its
 data is untouched at `/data/console`). Console writes made after cutover are
 lost by rolling back — keep the window short, the same posture the keymail
-cutover plan takes about its fork window.
+cutover plan takes about its fork window. Note the grants: they stay in the
+caps column after the un-stamp, reading like live authority, and `-revoke`
+refuses non-unit routes — so to actually clear them the order is re-stamp
+`-backing unit` → `-revoke` each token → `-backing ""`. Harmless if left
+(nothing materializes off a non-unit route), but say so in the ops notes
+rather than let a later reader wonder who granted what.
 
 ### 5c. keymail relay
 
@@ -743,7 +748,9 @@ Rollback: stop the templated unit, `carlos route -host keymail.dev -backing ""`,
 re-enable `keymail-relay.service` — its data is still at `/opt/keymail/data`
 and its own embedded litestream resumes from local files. Mail accepted
 during the window exists only in the streamed lineage; short window, quiet
-hour, same caveat the cutover plan already carries.
+hour, same caveat the cutover plan already carries. The same stranded-grants
+note as §5b's rollback applies: `port:25`/`host-role` stay in the caps
+column and clearing them means re-stamp → revoke → un-stamp.
 
 **Implementation note (2026-08-03): `-backing` and `-grant`/`-revoke` are
 real, and this is their exact syntax.** Both §5b and §5c above reference

@@ -477,7 +477,11 @@ func checkCapabilitiesEcho(sent *caps.Set, body []byte) error {
 		Capabilities json.RawMessage `json:"capabilities"`
 	}
 	if err := json.Unmarshal(body, &echo); err != nil || len(echo.Capabilities) == 0 {
-		return fmt.Errorf("ship: the console accepted this release but its response did not echo the capability block back: %s", updateFirst)
+		// The version is already in the bucket WITHOUT its declaration
+		// (immutable, so a same-version re-ship after the update meets the
+		// 409) — name the whole fix here, not just the console half.
+		return fmt.Errorf("ship: the console accepted this release but its response did not echo the capability block back — "+
+			"the stored manifest carries no capabilities and must not be promoted: %s, then ship again under a new version", updateFirst)
 	}
 	var got *caps.Set
 	if err := json.Unmarshal(echo.Capabilities, &got); err != nil || got == nil {
