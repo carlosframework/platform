@@ -22,6 +22,13 @@ type Appended struct {
 // attempts outlasts any plausible burst without ever spinning.
 const appendAttempts = 4
 
+// ErrBusy marks the one Append failure that is neither the caller's fault
+// nor a broken store: too many writers accruing the same chain at once, so
+// every CAS attempt lost. A caller that retries later succeeds — which is
+// exactly what a caller cannot work out from an error STRING, hence a
+// sentinel to match with errors.Is.
+var ErrBusy = errors.New("ledger: append contention")
+
 // Append validates, chains, and writes one entry, advancing HEAD with CAS.
 // A lost HEAD race re-reads and re-chains (up to 4 attempts). An entry
 // object orphaned by a lost race is harmless: nothing references it, and
@@ -98,5 +105,5 @@ func Append(ctx context.Context, st release.Store, sqid, app, name, writer strin
 		}
 		return Appended{Key: key, SHA256: sha, Count: nh.Count}, nil
 	}
-	return Appended{}, fmt.Errorf("ledger: append lost %d CAS races: %w", appendAttempts, lastErr)
+	return Appended{}, fmt.Errorf("ledger: append lost %d CAS races: %w: %w", appendAttempts, ErrBusy, lastErr)
 }

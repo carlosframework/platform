@@ -23,8 +23,9 @@ func (e *erroringStore) Get(context.Context, string) ([]byte, string, error) {
 func (e *erroringStore) Put(context.Context, string, []byte, string) (string, error) {
 	return "", e.err
 }
-func (e *erroringStore) List(context.Context, string) ([]string, error) { return nil, e.err }
-func (e *erroringStore) Delete(context.Context, string) error           { return e.err }
+func (e *erroringStore) List(context.Context, string) ([]string, error)     { return nil, e.err }
+func (e *erroringStore) ListDirs(context.Context, string) ([]string, error) { return nil, e.err }
+func (e *erroringStore) Delete(context.Context, string) error               { return e.err }
 
 // legacyTripwire fails the test if anything asks the store for a key or
 // prefix under one app's LEGACY unqualified prefix. It is how "the runtime

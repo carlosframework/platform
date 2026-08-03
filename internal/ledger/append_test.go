@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -126,5 +127,43 @@ func TestAppendRetriesLostRace(t *testing.T) {
 	}
 	if e.PrevKey == "" {
 		t.Fatal("retried entry did not re-chain onto the rival's head")
+	}
+}
+
+// alwaysCASStore loses every HEAD race — the shape of a chain under more
+// concurrent writers than the retry loop can outlast.
+type alwaysCASStore struct{ release.Store }
+
+func (a alwaysCASStore) Put(ctx context.Context, key string, body []byte, ifMatch string) (string, error) {
+	if strings.HasSuffix(key, "/HEAD.json") {
+		return "", release.ErrCASConflict
+	}
+	return a.Store.Put(ctx, key, body, ifMatch)
+}
+
+// TestAppendExhaustionIsErrBusy: losing every race is neither the caller's
+// fault nor a broken store — it is retry-worthy, and a caller must be able
+// to tell WITHOUT matching on error text, because callers that match on text
+// break the first time the sentence changes.
+func TestAppendExhaustionIsErrBusy(t *testing.T) {
+	st := alwaysCASStore{Store: release.NewDirStore(t.TempDir())}
+	_, err := Append(context.Background(), st, "bab", "platform", "carbon", "me",
+		json.RawMessage(`{"n":1}`), fixedNow)
+	if err == nil {
+		t.Fatal("Append succeeded against a store that loses every HEAD race")
+	}
+	if !errors.Is(err, ErrBusy) {
+		t.Fatalf("exhaustion err = %v, want it to wrap ErrBusy", err)
+	}
+	// The underlying cause is still reachable — the sentinel adds to the
+	// chain, it does not replace it.
+	if !errors.Is(err, release.ErrCASConflict) {
+		t.Fatalf("exhaustion err = %v, want it to still wrap ErrCASConflict", err)
+	}
+	// A caller-caused failure must NOT look busy.
+	_, err = Append(context.Background(), st, "bab", "platform", "Not Valid", "me",
+		json.RawMessage(`{"n":1}`), fixedNow)
+	if err == nil || errors.Is(err, ErrBusy) {
+		t.Fatalf("invalid-name err = %v, want a non-ErrBusy failure", err)
 	}
 }

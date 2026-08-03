@@ -12,6 +12,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"strings"
@@ -19,6 +20,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/ledger"
+	"github.com/carlosframework/platform/internal/release"
 )
 
 // postBody is postJSON's raw-body cousin: these tests send bodies that are
@@ -246,6 +248,18 @@ func TestAPILedgerPublishAndList(t *testing.T) {
 		t.Fatalf("publish = %d %s", status, out)
 	}
 
+	// A second entry and a blob under the same chain: the listing is
+	// delimiter-aware, so neither the entries/ nor the blobs/ directory may
+	// surface as a ledger name, however much history accrues.
+	if status, out := postBody(t, fx.ts.URL+"/api/cli/apps/bab/titogo/ledgers/carbon/append", token,
+		`{"payload":{"n":2}}`); status != http.StatusOK {
+		t.Fatalf("second append = %d %s", status, out)
+	}
+	if _, err := fx.rel.Put(context.Background(),
+		ledger.BlobKey("bab", "titogo", "carbon", strings.Repeat("a", 64)), []byte("x"), ""); err != nil {
+		t.Fatal(err)
+	}
+
 	status, body = getRaw(t, fx.ts.URL+"/api/cli/apps/bab/titogo/ledgers", token)
 	if status != http.StatusOK || !strings.Contains(body, `"carbon"`) {
 		t.Fatalf("list = %d %s, want carbon among the ledgers", status, body)
@@ -263,6 +277,33 @@ func TestAPILedgerPublishAndList(t *testing.T) {
 	}
 	if post.Manifest.Schema != ledger.Schema {
 		t.Fatalf("manifest schema = %d, want %d (stamped server-side)", post.Manifest.Schema, ledger.Schema)
+	}
+	if len(post.Ledgers) != 1 || post.Ledgers[0] != "carbon" {
+		t.Fatalf("ledgers = %v, want exactly [carbon] — entries/ and blobs/ are not ledgers", post.Ledgers)
+	}
+
+	// Publishing is a visibility change, so it leaves an audit line naming
+	// who did it, the flag, and the ledgers — the same trail promote,
+	// rollback and ship write to.
+	events, err := fx.st.Events(OpsAccountID, "titogo", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var pub *Event
+	for i := range events {
+		if events[i].Action == "ledger-publish" {
+			pub = &events[i]
+		}
+	}
+	if pub == nil {
+		t.Fatalf("events = %v, want a ledger-publish row", events)
+	}
+	if pub.Address != "alice@keymail.dev" {
+		t.Fatalf("ledger-publish address = %q, want the authenticated identity", pub.Address)
+	}
+	if !strings.Contains(pub.Detail, "public=true") || !strings.Contains(pub.Detail, "carbon") ||
+		!strings.Contains(pub.Detail, "(cli)") {
+		t.Fatalf("ledger-publish detail = %q, want the flag, the ledgers and the CLI marker", pub.Detail)
 	}
 
 	// A manifest naming a ledger that isn't a ledger name is refused.
@@ -331,4 +372,141 @@ func TestAPILedgerBlob(t *testing.T) {
 		"corpus"); status != http.StatusBadRequest {
 		t.Fatalf("blob with a bad ledger name = %d %s, want 400", status, out)
 	}
+}
+
+// TestAPILedgerWritesAreRateLimited: every WRITE door here passes the same
+// write budget its promote/rollback/new-account siblings do, keyed on the
+// address. Without it, the one API that appends an object per call is the
+// one API with no bound on how fast a token can fill a bucket.
+func TestAPILedgerWritesAreRateLimited(t *testing.T) {
+	fx, token := ledgerFixture(t, "code-ledger-ratelimit")
+
+	limited := false
+	for i := 0; i < cliWriteBurst+3; i++ {
+		status, _ := postBody(t, fx.ts.URL+"/api/cli/apps/bab/titogo/ledgers/carbon/append", token,
+			`{"payload":{"n":1}}`)
+		if status == http.StatusTooManyRequests {
+			limited = true
+			break
+		}
+	}
+	if !limited {
+		t.Fatalf("append was never rate-limited in %d attempts", cliWriteBurst+3)
+	}
+
+	// The budget is shared across the write doors — an exhausted address
+	// cannot simply switch verb. (Same limiter, same key: this is what
+	// proves publish and blobs pass it too, not just append.)
+	if status, _ := postBody(t, fx.ts.URL+"/api/cli/apps/bab/titogo/ledgers/publish", token,
+		`{"public":true,"ledgers":["carbon"]}`); status != http.StatusTooManyRequests {
+		t.Fatalf("publish on an exhausted budget = %d, want 429", status)
+	}
+	req, err := http.NewRequest(http.MethodPost,
+		fx.ts.URL+"/api/cli/apps/bab/titogo/ledgers/prompts/blobs", bytes.NewReader([]byte("corpus")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	if res.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("blob on an exhausted budget = %d, want 429", res.StatusCode)
+	}
+
+	// The READ doors are unlimited, like their read-only siblings — an
+	// exhausted write budget must not blind a CLI to what it already wrote.
+	if status, body := getRaw(t, fx.ts.URL+"/api/cli/apps/bab/titogo/ledgers", token); status != http.StatusOK {
+		t.Fatalf("list on an exhausted write budget = %d %s, want 200", status, body)
+	}
+	if status, _ := getRaw(t, fx.ts.URL+"/api/cli/apps/bab/titogo/ledgers/carbon/head", token); status != http.StatusOK {
+		t.Fatalf("head on an exhausted write budget = %d, want 200", status)
+	}
+}
+
+// casStore loses every HEAD race, the way a chain under more concurrent
+// writers than the retry loop can outlast behaves.
+type casStore struct{ release.Store }
+
+func (c casStore) Put(ctx context.Context, key string, body []byte, ifMatch string) (string, error) {
+	if strings.HasSuffix(key, "/HEAD.json") || strings.HasSuffix(key, "/ledgers.json") {
+		return "", release.ErrCASConflict
+	}
+	return c.Store.Put(ctx, key, body, ifMatch)
+}
+
+// brokenStore is a bucket the console cannot reach, whose error text is
+// exactly the kind that must never reach a client.
+type brokenStore struct{ release.Store }
+
+const brokenStoreErr = "AccessDenied: s3://carlos-prod-secret-bucket/ledgers request id ABC123"
+
+func (b brokenStore) Put(context.Context, string, []byte, string) (string, error) {
+	return "", errors.New(brokenStoreErr)
+}
+
+func (b brokenStore) ListDirs(context.Context, string) ([]string, error) {
+	return nil, errors.New(brokenStoreErr)
+}
+
+// TestAPILedgerStoreFailureStatuses: a failure that is not the caller's
+// fault must not be reported as if it were. Contention is retry-worthy
+// (503), a broken bucket is not (500), and neither answer may echo the
+// store's own error text — bucket names and request ids are for the log.
+func TestAPILedgerStoreFailureStatuses(t *testing.T) {
+	t.Run("contention is 503", func(t *testing.T) {
+		fx, token := ledgerFixture(t, "code-ledger-busy")
+		fx.srv.cfg.Releases = casStore{fx.rel}
+
+		status, out := postBody(t, fx.ts.URL+"/api/cli/apps/bab/titogo/ledgers/carbon/append", token,
+			`{"payload":{"n":1}}`)
+		if status != http.StatusServiceUnavailable {
+			t.Fatalf("append under total contention = %d %s, want 503", status, out)
+		}
+		if !strings.Contains(string(out), "try again") {
+			t.Fatalf("contention error = %s, want it to invite a retry", out)
+		}
+		if strings.Contains(string(out), "CAS") || strings.Contains(string(out), "HEAD.json") {
+			t.Fatalf("contention error leaks store internals: %s", out)
+		}
+		// Publish's own lost race is the same retry-worthy answer.
+		if status, out := postBody(t, fx.ts.URL+"/api/cli/apps/bab/titogo/ledgers/publish", token,
+			`{"public":true,"ledgers":["carbon"]}`); status != http.StatusServiceUnavailable {
+			t.Fatalf("publish under total contention = %d %s, want 503", status, out)
+		}
+	})
+
+	t.Run("a broken bucket is 500 and says nothing", func(t *testing.T) {
+		fx, token := ledgerFixture(t, "code-ledger-broken")
+		fx.srv.cfg.Releases = brokenStore{fx.rel}
+
+		type answer struct {
+			what   string
+			status int
+			body   string
+		}
+		appendStatus, appendBody := postBody(t,
+			fx.ts.URL+"/api/cli/apps/bab/titogo/ledgers/carbon/append", token, `{"payload":{"n":1}}`)
+		publishStatus, publishBody := postBody(t,
+			fx.ts.URL+"/api/cli/apps/bab/titogo/ledgers/publish", token, `{"public":true,"ledgers":["carbon"]}`)
+		listStatus, listBody := getRaw(t, fx.ts.URL+"/api/cli/apps/bab/titogo/ledgers", token)
+		cases := []answer{
+			{"append", appendStatus, string(appendBody)},
+			{"publish", publishStatus, string(publishBody)},
+			{"list", listStatus, listBody},
+		}
+
+		for _, c := range cases {
+			if c.status != http.StatusInternalServerError {
+				t.Errorf("%s against a broken bucket = %d %s, want 500", c.what, c.status, c.body)
+			}
+			if strings.Contains(c.body, "AccessDenied") ||
+				strings.Contains(c.body, "carlos-prod-secret-bucket") ||
+				strings.Contains(c.body, "ABC123") {
+				t.Errorf("%s leaked the store's error text to the client: %s", c.what, c.body)
+			}
+		}
+	})
 }
