@@ -267,7 +267,7 @@ func TestSignStampsPromotedAt(t *testing.T) {
 	priv, pub := testKeys(t)
 	p := &ChannelPointer{App: "myapp", Channel: "stable", Version: "v1"}
 	before := time.Now().Add(-time.Second)
-	raw, err := signPointer(priv, p)
+	raw, err := signPointer(RootSigner(priv), p)
 	if err != nil {
 		t.Fatalf("signPointer: %v", err)
 	}
