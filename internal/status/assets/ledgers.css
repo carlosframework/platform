@@ -1,14 +1,138 @@
-/* ledgers.css — the ledger pages' one stylesheet, served at /ledgers.css.
+/* ledgers.css — the ledger pages' one stylesheet, served at /ledgers.css and
+   loaded by BOTH status pages: the fleet page takes it for the shared
+   masthead nav, the ledger viewer for everything below.
 
-   SKELETON. Deliberately empty of rules: Tasks 6 and 7 of
-   docs/superpowers/plans/2026-08-03-open-ledgers-pages.md fill it, alongside
-   the markup they add to ledgers.html. It ships now so the publisher writes
-   all three of its keys and the edge's /ledgers.css route has a real object
-   behind it from the first tick — an asset that 404s is not an asset whose
-   route can be tested.
+   It carries no palette of its own. status.css already defines the custom
+   properties (flipped by prefers-color-scheme) and every rule here reads
+   them, so the two pages can never drift into two different greys. Same
+   rules as that file: one stylesheet, no frameworks, and no off-origin
+   reference of any kind — no remote sheet pulled in, no url() pointing at
+   another host. (The contract tests ban both spellings by substring, so
+   neither can be written even in a comment.) */
 
-   When it is filled in: same palette shape as status.css (CSS custom
-   properties flipped by prefers-color-scheme), one file, no frameworks, and
-   no off-origin reference of any kind: no import of a remote sheet, no
-   url() pointing at another host. (The tests ban both spellings by
-   substring, so neither can be written even in a comment.) */
+/* The masthead nav. Groups read as one line of links with a quiet label in
+   front, not as a menu bar: this is a status site, and the nav should be the
+   least loud thing on the page. */
+.site-nav {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem 1.4rem;
+  font-size: 0.85rem;
+  margin-bottom: 0.9rem;
+}
+.nav-group {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.6rem;
+}
+.nav-title {
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  font-size: 0.7rem;
+  font-weight: 600;
+  color: var(--muted);
+}
+.site-nav a { color: var(--accent); text-decoration: none; }
+.site-nav a:hover { text-decoration: underline; }
+
+#page-title { overflow-wrap: anywhere; }
+
+/* A ledger chip is a link, so unlike the fleet page's status chips it gets
+   the accent fill rather than a good/bad colour: it says "there is a chain
+   here", never "this is healthy". */
+.chip-ledger { background: var(--accent-soft); }
+.chip-ledger a { color: var(--accent); text-decoration: none; }
+.chip-ledger a:hover { text-decoration: underline; }
+
+.chain-meta { color: var(--muted); font-size: 0.85rem; margin: 1.25rem 0; }
+.chain-meta a { color: var(--accent); }
+
+.entries { display: flex; flex-direction: column; gap: 0.9rem; }
+
+/* One card per entry. The border-left is the chain: the cards read as links
+   in a single strand down the page, newest first. */
+.card {
+  border: 1px solid var(--rule);
+  border-left: 3px solid var(--accent);
+  border-radius: 0.5rem;
+  padding: 0.85rem 1rem;
+}
+.card-head {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.75rem;
+  align-items: baseline;
+  font-size: 0.9rem;
+}
+.card-ts { font-weight: 600; }
+.card-writer { color: var(--muted); }
+
+/* The key line is the verifiable part — the object this card came from and
+   the hash the chain claims for it — so it is monospaced and allowed to wrap
+   anywhere rather than pushing the card wide. */
+.card-key {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.75rem;
+  color: var(--muted);
+  margin-top: 0.3rem;
+  overflow-wrap: anywhere;
+}
+.card-key a { color: var(--muted); }
+
+/* Payloads are arbitrary tenant JSON: pre-formatted, scrollable, and capped
+   in height so one 64 KiB entry can't bury the rest of the chain. */
+.payload {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.78rem;
+  line-height: 1.45;
+  background: var(--accent-soft);
+  border-radius: 0.4rem;
+  padding: 0.6rem 0.75rem;
+  margin-top: 0.6rem;
+  max-height: 22rem;
+  overflow: auto;
+  white-space: pre;
+}
+
+button.more {
+  align-self: flex-start;
+  margin-top: 1rem;
+  font: inherit;
+  font-size: 0.85rem;
+  color: var(--accent);
+  background: var(--accent-soft);
+  border: 1px solid var(--rule);
+  border-radius: 0.4rem;
+  padding: 0.35rem 0.9rem;
+  cursor: pointer;
+}
+button.more:hover { border-color: var(--accent); }
+
+/* Refusals and read failures. Bordered in the bad colour rather than filled:
+   it is a statement about this page's reading of the chain, not an outage. */
+.problem {
+  border: 1px solid var(--bad);
+  border-radius: 0.4rem;
+  color: var(--bad);
+  font-size: 0.85rem;
+  padding: 0.6rem 0.75rem;
+  margin: 1rem 0;
+  overflow-wrap: anywhere;
+}
+
+footer.page-footer {
+  max-width: 56rem;
+  margin: 2.5rem auto 0;
+  padding-top: 1.25rem;
+  border-top: 1px solid var(--rule);
+  color: var(--muted);
+  font-size: 0.85rem;
+}
+footer.page-footer code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.8rem;
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
+footer.page-footer p + p { margin-top: 0.6rem; }

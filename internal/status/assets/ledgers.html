@@ -8,34 +8,725 @@
      human-facing ledger path (/ledgers, /ledgers/<sqid>/<app>,
      /ledgers/<sqid>/<app>/<ledger>), so a relative stylesheet href would
      resolve to a different, non-existent key at each depth. -->
+<link rel="stylesheet" href="/status.css">
 <link rel="stylesheet" href="/ledgers.css">
 </head>
 <body>
-<!-- SKELETON. This is the one HTML shell the edge serves for every ledger
-     path; it is filled in by Tasks 6 and 7 of
-     docs/superpowers/plans/2026-08-03-open-ledgers-pages.md — Task 6 adds
-     the masthead nav, the discovery list, the app index and the generic
-     chain browser (built client-side from /ledgers/index.json and the
-     chain's own HEAD.json + entries), Task 7 adds the typed roadmap and
-     milestones renderers. It ships now, empty, because the publisher, the
-     edge route and the cache class are what this task is proving, and a
-     page that 404s is not a page whose route can be tested.
-
-     Rules the filled-in version must keep (plan Global Constraints): text
-     nodes only, never innerHTML; every chain key the page follows is
-     prefix-pinned to ledgers/<sqid>/<app>/<ledger>/entries/ before it is
-     fetched; a ref renders as a link only if it is http(s), else as inert
-     text; same-origin only — no absolute URL, no external script element
-     (the nav script is inline, duplicated from index.html), no
-     protocol-relative reference anywhere in this file. -->
+<!-- ONE shell for every ledger path. It reads location.pathname, decides
+     which of the three views it is, and fetches the JSON itself: the
+     discovery index, an app's ledgers.json, or a chain's HEAD.json and the
+     entries it points at. The data is arbitrary TENANT content, which is why
+     the script below has exactly one network door (fetchJSON), one key-to-URL
+     conversion (pathForKey, pinned by keyOK), one href assignment (safeHref),
+     and puts every value on the page as a text node. The contract tests in
+     internal/status/ledgers_test.go assert each of those by reading these
+     bytes. -->
 <header class="masthead">
-  <h1>Ledgers</h1>
+  <nav class="site-nav" id="site-nav" aria-label="Sections"></nav>
+  <h1 id="page-title">Ledgers</h1>
+  <p class="generated" id="page-subtitle"></p>
 </header>
 <main id="ledger-root">
-  <p class="loading">Loading…</p>
+  <p class="small">Loading…</p>
 </main>
 <footer class="page-footer">
-  <p>Open ledgers — append-only, hash-chained, verifiable.</p>
+  <p>
+    Every entry here is append-only and hash-chained: each one carries the key
+    and the sha256 of the entry before it, so a changed or dropped entry
+    breaks the chain. This page shows what the chain claims — it does not
+    re-hash the bytes; the command below does that from your own machine,
+    against this host. Anything the page doesn't know is shown as an em-dash,
+    never guessed.
+  </p>
+  <p id="verify-line" hidden>Verify it yourself: <code id="verify-command"></code></p>
 </footer>
+<script>
+(function () {
+  "use strict";
+
+  // ---- nav block (keep byte-identical with assets/index.html) ----
+  // The masthead nav, carried VERBATIM by both status pages. The fleet
+  // page's same-origin assertion bans loading a script from a URL, and a
+  // shared nav is not worth weakening a privacy test for (plan ruling 7),
+  // so the two copies are kept honest by TestNavBlockIdenticalInBothPages,
+  // which compares exactly these bytes. Everything the nav needs lives
+  // inside the block — the one network door (fetchJSON) and the one href
+  // assignment (safeHref) — which is also why the ledger views below can
+  // use them.
+
+  // The ledger branch is the only thing either page fetches by absolute
+  // path. The discovery index is the one object in it that isn't part of a
+  // chain, and it sits under the same prefix, so one prefix is the whole
+  // allowlist.
+  var LEDGER_PATH_PREFIX = "/ledgers/";
+  var LEDGER_INDEX_PATH = "/ledgers/index.json";
+
+  // Mirrors of the server-side name rules: ledger.ValidName for a chain, and
+  // internal/status/ledgers.go's indexSegmentRe for an account or app. A name
+  // that fails these never becomes a path segment — the values arrive from
+  // published JSON, and a published JSON is a tenant's writing.
+  var LEDGER_NAME_RE = /^[a-z0-9][a-z0-9-]{0,63}$/;
+  var LEDGER_SEG_RE = /^[A-Za-z0-9][A-Za-z0-9-]{0,63}$/;
+
+  // fetchJSON is the ONE fetch call site on the ledger page (asserted by
+  // TestLedgerPageHasExactlyOneFetchCallSite), which is what makes this
+  // check unbypassable: a same-origin absolute path under the ledger branch,
+  // nothing else. No scheme and no host, so it can never leave this origin;
+  // no leading "//", which is another host wearing a path's clothes; no
+  // relative path, which would resolve against whichever depth the shell
+  // happens to be served at; no "..", no query, no fragment. A key out of a
+  // chain reaches here only after keyOK has pinned it — this door is the
+  // second lock, never the first.
+  function fetchJSON(path) {
+    if (typeof path !== "string" || path.charAt(0) !== "/" || path.charAt(1) === "/") {
+      return Promise.reject(new Error("not a same-origin absolute path"));
+    }
+    if (path.indexOf(LEDGER_PATH_PREFIX) !== 0) {
+      return Promise.reject(new Error("path outside the ledger branch"));
+    }
+    if (path.indexOf("..") !== -1 || path.indexOf("?") !== -1 || path.indexOf("#") !== -1) {
+      return Promise.reject(new Error("path carries traversal, a query or a fragment"));
+    }
+    return fetch(path, { credentials: "omit" }).then(function (res) {
+      if (!res.ok) {
+        throw new Error(path + ": " + res.status);
+      }
+      return res.json();
+    });
+  }
+
+  // safeHref is the ONE place either page assigns an href, and so the only
+  // way anything — including a ref out of a tenant's payload — becomes
+  // clickable. Two shapes pass: a path this page built itself (leading "/",
+  // never "//", which is another host), and an absolute URL that spells an
+  // http(s) scheme of its own. Everything else — a javascript: or data: URL,
+  // a repo-relative "docs/x.md", a bare word — renders as INERT TEXT, which
+  // is the honest rendering: the reader still sees exactly what the ledger
+  // said, it just isn't a live link.
+  function safeHref(url, text) {
+    var label = (typeof text === "string" && text !== "") ? text : String(url);
+    var internal = false;
+    var ok = false;
+    if (typeof url === "string" && url !== "") {
+      if (url.charAt(0) === "/" && url.charAt(1) !== "/") {
+        internal = true;
+        ok = true;
+      } else {
+        // Parsed with NO base, deliberately: a relative ref throws here
+        // instead of being silently resolved against this origin, and a
+        // scheme-relative "//host/x" has no scheme of its own to allowlist.
+        var parsed = null;
+        try {
+          parsed = new URL(url);
+        } catch (e) {
+          parsed = null;
+        }
+        ok = parsed !== null && (parsed.protocol === "https:" || parsed.protocol === "http:");
+      }
+    }
+    if (!ok) {
+      return document.createTextNode(label);
+    }
+    var a = document.createElement("a");
+    a.href = url;
+    a.textContent = label;
+    if (!internal) {
+      // The destination came out of a ledger payload: don't hand it the
+      // ledger path the reader was on.
+      a.rel = "noreferrer";
+    }
+    return a;
+  }
+
+  // Group membership is fixed HERE, not taken from the index: the index says
+  // which ledgers exist, this says where each one belongs. Anything the
+  // deployment publishes that isn't named here still appears, alphabetically,
+  // under Ledgers — a nav that silently hid a published chain would be worse
+  // than one that lists an unfamiliar name.
+  var NAV_PLAN = ["roadmap", "milestones"];
+  var NAV_LEDGERS = ["carbon", "contributors", "prompts", "access"];
+
+  function navGroup(title, links) {
+    var group = document.createElement("div");
+    group.className = "nav-group";
+    if (title !== "") {
+      var heading = document.createElement("span");
+      heading.className = "nav-title";
+      heading.textContent = title;
+      group.appendChild(heading);
+    }
+    links.forEach(function (link) {
+      group.appendChild(link);
+    });
+    return group;
+  }
+
+  // navLinks builds one group: the names it owns, in the order written
+  // above, then any extras (the Ledgers group's alphabetical tail).
+  function navLinks(order, have, extras, base) {
+    var links = [];
+    order.forEach(function (name) {
+      if (have[name] === true) {
+        links.push(safeHref(base + name, name));
+      }
+    });
+    extras.forEach(function (name) {
+      links.push(safeHref(base + name, name));
+    });
+    return links;
+  }
+
+  // renderNav draws Operations FIRST and unconditionally, then adds the
+  // ledger groups only if the discovery index says they exist. A group with
+  // nothing in it is omitted entirely: no empty heading, no dead link, and
+  // nothing at all until a deployment actually publishes those chains. If the
+  // index is missing, unreadable, or served by a deployment that predates it,
+  // the nav stays at Operations — the fleet page must never depend on the
+  // ledger index to have a working nav.
+  function renderNav() {
+    var host = document.getElementById("site-nav");
+    if (host === null) {
+      return;
+    }
+    var groups = [navGroup("Operations", [safeHref("/", "Fleet")])];
+    host.replaceChildren.apply(host, groups);
+
+    fetchJSON(LEDGER_INDEX_PATH).then(function (ix) {
+      var apps = (ix !== null && typeof ix === "object" && Array.isArray(ix.apps)) ? ix.apps : [];
+      var self = null;
+      var i;
+      for (i = 0; i < apps.length; i++) {
+        var a = apps[i];
+        if (a === null || typeof a !== "object") {
+          continue;
+        }
+        if (!LEDGER_SEG_RE.test(String(a.account)) || !LEDGER_SEG_RE.test(String(a.app))) {
+          continue;
+        }
+        if (ix.self === a.account + "/" + a.app) {
+          self = a;
+        }
+      }
+      // No "our own ledgers" app to point at (CARLOS_STATUS_LEDGER_APP unset,
+      // or naming an app that isn't public): one honest link to the discovery
+      // page, rather than a guess at whose chains are this deployment's.
+      var fallback = [navGroup("", [safeHref(LEDGER_PATH_PREFIX, "Ledgers")])];
+      if (self === null) {
+        host.replaceChildren.apply(host, groups.concat(fallback));
+        return;
+      }
+      var base = LEDGER_PATH_PREFIX + self.account + "/" + self.app + "/";
+      var have = {};
+      var names = Array.isArray(self.ledgers) ? self.ledgers : [];
+      for (i = 0; i < names.length; i++) {
+        if (typeof names[i] === "string" && LEDGER_NAME_RE.test(names[i])) {
+          have[names[i]] = true;
+        }
+      }
+      var extras = Object.keys(have).filter(function (name) {
+        return NAV_PLAN.indexOf(name) === -1 && NAV_LEDGERS.indexOf(name) === -1;
+      }).sort();
+      var plan = navLinks(NAV_PLAN, have, [], base);
+      var ledgers = navLinks(NAV_LEDGERS, have, extras, base);
+      if (plan.length > 0) {
+        groups.push(navGroup("Plan", plan));
+      }
+      if (ledgers.length > 0) {
+        groups.push(navGroup("Ledgers", ledgers));
+      }
+      if (plan.length === 0 && ledgers.length === 0) {
+        groups = groups.concat(fallback);
+      }
+      host.replaceChildren.apply(host, groups);
+    }, function () {
+      // Index unreadable: Operations only. Saying nothing about ledgers is
+      // better than a nav full of links that 404.
+    });
+  }
+
+  renderNav();
+  // ---- end nav block ----
+
+  // ---- the ledger viewer -------------------------------------------------
+
+  // PAGE_SIZE is how many entries one walk step reads: 25 fetches per click,
+  // each an immutable, year-cached object, so a long chain costs the reader
+  // what they asked for and nothing more. MAX_LEDGER_ROWS mirrors the write
+  // door's 64-ledger publish cap — ledgers.json is tenant-written, and a
+  // list longer than the cap must not turn into an unbounded fan-out of
+  // HEAD.json fetches.
+  var PAGE_SIZE = 25;
+  var MAX_LEDGER_ROWS = 64;
+  var SHA256_RE = /^[0-9a-f]{64}$/;
+
+  // emDash renders an unknown value loudly rather than silently — the fleet
+  // page's convention, kept identical here: a titled "—" a reader can hover,
+  // never a blank cell and never a JS "undefined" on the page.
+  function emDash() {
+    var el = document.createElement("span");
+    el.textContent = "—";
+    el.title = "unknown";
+    return el;
+  }
+
+  // asText is the one value-to-node door: known values become plain text
+  // (never markup — every one of them is tenant writing), null and undefined
+  // become emDash().
+  function asText(value) {
+    if (value === null || value === undefined) {
+      return emDash();
+    }
+    return document.createTextNode(String(value));
+  }
+
+  // asObject guards every value that arrives as parsed JSON before a field is
+  // read off it. A published object that isn't an object at all — a bare
+  // null, a number, an array — would otherwise throw INSIDE a promise
+  // handler, and the page would sit on "Loading…" forever instead of saying
+  // what went wrong.
+  function asObject(value) {
+    return (value !== null && typeof value === "object") ? value : {};
+  }
+
+  function element(tag, className, text) {
+    var node = document.createElement(tag);
+    if (className !== "") {
+      node.className = className;
+    }
+    if (text !== "") {
+      node.textContent = text;
+    }
+    return node;
+  }
+
+  function cell(tag, content) {
+    var node = document.createElement(tag);
+    node.appendChild(content instanceof Node ? content : asText(content));
+    return node;
+  }
+
+  function note(text) {
+    return element("p", "small", text);
+  }
+
+  // problem is the loud channel: anything the page refuses to follow, or
+  // can't read, says so where the data would have been. A silent skip on a
+  // hash-chained log would read as "the chain ends here", which is the one
+  // lie an append-only feed must never tell.
+  function problem(text) {
+    return element("p", "problem", text);
+  }
+
+  function root() {
+    return document.getElementById("ledger-root");
+  }
+
+  function setHeading(title, subtitle) {
+    document.getElementById("page-title").textContent = title;
+    document.getElementById("page-subtitle").textContent = subtitle;
+  }
+
+  // keyOK pins a chain-supplied key to THIS ledger before it can become a
+  // URL — the same prefix pin ledger.Walk applies server-side
+  // (internal/ledger/walk.go). prev_key is tenant content: without this pin
+  // the page would follow it to another app's chain, or to any other key
+  // this origin serves, on the tenant's say-so, turning the viewer into a
+  // same-origin fetch gadget. blobs/ is allowed alongside entries/ because
+  // the roadmap renderer (Task 7) reads its corpus from this same chain's
+  // blob prefix.
+  function keyOK(key, ctx) {
+    if (typeof key !== "string" || key === "" || key.indexOf("..") !== -1) {
+      return false;
+    }
+    var base = "ledgers/" + ctx.sqid + "/" + ctx.app + "/" + ctx.ledger + "/";
+    return key.indexOf(base + "entries/") === 0 || key.indexOf(base + "blobs/") === 0;
+  }
+
+  // pathForKey is the ONE place a bucket key becomes a URL on this page. ""
+  // means refused, and every caller stops loudly on it rather than skipping
+  // ahead. The bucket key IS the path (the edge serves /ledgers/ 1:1 onto
+  // the key), which is the same identity `carlos ledger verify -url` walks.
+  function pathForKey(key, ctx) {
+    if (!keyOK(key, ctx)) {
+      return "";
+    }
+    return "/" + key;
+  }
+
+  function sha12(sha) {
+    if (typeof sha !== "string" || !SHA256_RE.test(sha)) {
+      return null;
+    }
+    return sha.slice(0, 12);
+  }
+
+  // entriesWord keeps a count reading as English rather than as a template
+  // ("1 entries"), the same care the fleet page takes with apps_unlisted.
+  function entriesWord(count) {
+    return count === 1 ? " entry" : " entries";
+  }
+
+  function stringOr(value) {
+    return typeof value === "string" ? value : "";
+  }
+
+  // currentRoute reads the view out of location.pathname — the whole reason
+  // one published shell can serve three page shapes. Segments are validated
+  // against the same rules the write door enforces, so a path this file
+  // can't safely rebuild is "unknown" rather than a fetch at a guessed key.
+  function currentRoute() {
+    var parts = location.pathname.split("/").filter(function (segment) {
+      return segment !== "";
+    });
+    if (parts.length === 0 || parts[0] !== "ledgers") {
+      return { view: "unknown" };
+    }
+    if (parts.length === 1) {
+      return { view: "index" };
+    }
+    if (!LEDGER_SEG_RE.test(parts[1]) || parts.length < 3 || !LEDGER_SEG_RE.test(parts[2])) {
+      return { view: "unknown" };
+    }
+    if (parts.length === 3) {
+      return { view: "app", sqid: parts[1], app: parts[2] };
+    }
+    if (parts.length === 4 && LEDGER_NAME_RE.test(parts[3])) {
+      return { view: "chain", sqid: parts[1], app: parts[2], ledger: parts[3] };
+    }
+    return { view: "unknown" };
+  }
+
+  // renderIndexView: the discovery page. One published object lists every
+  // app that opted in; the chips are built from each app's own manifest
+  // allowlist, so a chain an app accrues privately never appears here.
+  function renderIndexView() {
+    setHeading("Ledgers", "Public chains published by this deployment.");
+    fetchJSON(LEDGER_INDEX_PATH).then(function (raw) {
+      var ix = asObject(raw);
+      var apps = Array.isArray(ix.apps) ? ix.apps : [];
+      var nodes = [];
+      if (apps.length === 0) {
+        nodes.push(note("No app has published a public ledger here yet."));
+      } else {
+        nodes.push(indexTable(apps));
+      }
+      if (ix.truncated === true) {
+        nodes.push(note("This index is truncated — more apps publish ledgers here than are listed."));
+      }
+      nodes.push(note(ix.generated_at ? "Index generated " + String(ix.generated_at) : "Index generation time unknown."));
+      root().replaceChildren.apply(root(), nodes);
+    }, function () {
+      root().replaceChildren(problem("Unable to load the ledger index."));
+    });
+  }
+
+  function indexTable(apps) {
+    var wrap = element("div", "tablewrap", "");
+    var table = document.createElement("table");
+    var thead = document.createElement("thead");
+    var headRow = document.createElement("tr");
+    ["App", "Account", "Ledgers"].forEach(function (title) {
+      headRow.appendChild(cell("th", title));
+    });
+    thead.appendChild(headRow);
+    var body = document.createElement("tbody");
+    apps.forEach(function (app) {
+      if (app === null || typeof app !== "object") {
+        return;
+      }
+      var account = String(app.account);
+      var name = String(app.app);
+      // The path is rebuilt locally from the two validated segments rather
+      // than taken from the index's own "path" field: the page never
+      // navigates by a URL it was handed, even by its own publisher.
+      if (!LEDGER_SEG_RE.test(account) || !LEDGER_SEG_RE.test(name)) {
+        return;
+      }
+      var base = LEDGER_PATH_PREFIX + account + "/" + name + "/";
+      var title = (typeof app.title === "string" && app.title !== "") ? app.title : name;
+      var tr = document.createElement("tr");
+      tr.appendChild(cell("td", safeHref(base, title)));
+      tr.appendChild(cell("td", asText(account + "/" + name)));
+      tr.appendChild(cell("td", ledgerChips(base, app.ledgers)));
+      body.appendChild(tr);
+    });
+    table.appendChild(thead);
+    table.appendChild(body);
+    wrap.appendChild(table);
+    return wrap;
+  }
+
+  function ledgerChips(base, names) {
+    var wrap = element("span", "chips", "");
+    var listed = Array.isArray(names) ? names : [];
+    var shown = 0;
+    listed.forEach(function (name) {
+      if (typeof name !== "string" || !LEDGER_NAME_RE.test(name) || shown >= MAX_LEDGER_ROWS) {
+        return;
+      }
+      shown += 1;
+      var chip = element("span", "chip chip-ledger", "");
+      chip.appendChild(safeHref(base + name, name));
+      wrap.appendChild(chip);
+    });
+    if (shown === 0) {
+      wrap.appendChild(emDash());
+    }
+    return wrap;
+  }
+
+  // renderAppView: one app's published chains, with each chain's own HEAD
+  // fetched for the count and the last update. Bounded by the manifest's
+  // publish cap, and each HEAD rides the edge's 60s cache, so this is one
+  // small fan-out per view rather than a walk of anything.
+  function renderAppView(route) {
+    var base = LEDGER_PATH_PREFIX + route.sqid + "/" + route.app + "/";
+    setHeading(route.app, route.sqid + "/" + route.app);
+    fetchJSON(base + "ledgers.json").then(function (raw) {
+      var manifest = asObject(raw);
+      var title = (typeof manifest.title === "string" && manifest.title !== "") ? manifest.title : route.app;
+      setHeading(title, route.sqid + "/" + route.app);
+      document.title = title + " — ledgers";
+      var names = [];
+      var listed = Array.isArray(manifest.ledgers) ? manifest.ledgers : [];
+      listed.forEach(function (name) {
+        if (typeof name === "string" && LEDGER_NAME_RE.test(name)) {
+          names.push(name);
+        }
+      });
+      var nodes = [];
+      if (names.length === 0) {
+        nodes.push(note("This app publishes no ledgers."));
+        root().replaceChildren.apply(root(), nodes);
+        return;
+      }
+      var overflow = names.length > MAX_LEDGER_ROWS;
+      names = names.slice(0, MAX_LEDGER_ROWS);
+      nodes.push(appTable(base, names));
+      if (overflow) {
+        nodes.push(note("This app lists more ledgers than the published cap — only the first " + MAX_LEDGER_ROWS + " are shown."));
+      }
+      root().replaceChildren.apply(root(), nodes);
+    }, function () {
+      root().replaceChildren(problem("Unable to load this app's ledger index."));
+    });
+  }
+
+  function appTable(base, names) {
+    var wrap = element("div", "tablewrap", "");
+    var table = document.createElement("table");
+    var thead = document.createElement("thead");
+    var headRow = document.createElement("tr");
+    ["Ledger", "Entries", "Updated"].forEach(function (title) {
+      headRow.appendChild(cell("th", title));
+    });
+    thead.appendChild(headRow);
+    var body = document.createElement("tbody");
+    names.forEach(function (name) {
+      var countCell = cell("td", emDash());
+      var updatedCell = cell("td", emDash());
+      var tr = document.createElement("tr");
+      tr.appendChild(cell("td", safeHref(base + name, name)));
+      tr.appendChild(countCell);
+      tr.appendChild(updatedCell);
+      body.appendChild(tr);
+      fetchJSON(base + name + "/HEAD.json").then(function (raw) {
+        var head = asObject(raw);
+        countCell.replaceChildren(asText(head.count));
+        updatedCell.replaceChildren(asText(head.updated_at));
+      }, function () {
+        // Leave the em-dashes: "we couldn't read this HEAD" is not the same
+        // claim as "this ledger has no entries".
+      });
+    });
+    table.appendChild(thead);
+    table.appendChild(body);
+    wrap.appendChild(table);
+    return wrap;
+  }
+
+  // renderChainView: the generic chain browser. HEAD names the newest entry;
+  // every entry names the one before it. The walk is client-side and paged,
+  // which is what keeps the unbounded half of a ledger in browsers and CDNs
+  // (entries are immutable and year-cached) instead of in the edge.
+  function renderChainView(route) {
+    var ctx = {
+      sqid: route.sqid,
+      app: route.app,
+      ledger: route.ledger,
+      base: LEDGER_PATH_PREFIX + route.sqid + "/" + route.app + "/" + route.ledger + "/"
+    };
+    setHeading(route.ledger, route.sqid + "/" + route.app);
+    document.title = route.ledger + " — ledgers";
+
+    var meta = element("p", "chain-meta", "");
+    var list = element("div", "entries", "");
+    var more = element("button", "more", "Load more");
+    more.type = "button";
+    more.hidden = true;
+    var status = element("p", "small", "");
+    root().replaceChildren(meta, list, more, status);
+
+    fetchJSON(ctx.base + "HEAD.json").then(function (raw) {
+      var head = asObject(raw);
+      meta.replaceChildren(
+        asText(head.count),
+        document.createTextNode(entriesWord(head.count) + " · updated "),
+        asText(head.updated_at),
+        document.createTextNode(" · "),
+        safeHref(ctx.base + "HEAD.json", "HEAD.json")
+      );
+      var state = {
+        ctx: ctx,
+        list: list,
+        more: more,
+        status: status,
+        shown: 0,
+        cursor: { key: stringOr(head.head_key), sha: stringOr(head.head_sha256) }
+      };
+      more.addEventListener("click", function () {
+        more.hidden = true;
+        walkBatch(state, PAGE_SIZE);
+      });
+      walkBatch(state, PAGE_SIZE);
+    }, function () {
+      root().replaceChildren(problem("Unable to load this ledger's HEAD."));
+    });
+  }
+
+  // walkBatch reads at most `remaining` entries, newest first, following
+  // prev_key. Every refusal is terminal and visible: a key outside this
+  // ledger, an entry that names another ledger, or an entry that won't read
+  // stops the walk with a message where the next card would have been.
+  function walkBatch(state, remaining) {
+    if (state.cursor.key === "") {
+      state.more.hidden = true;
+      // An entry-less HEAD is not an empty ledger: ledger.Append writes HEAD
+      // only alongside a first entry, so a HEAD naming nothing is a HEAD
+      // that has been damaged, and the page says that rather than inventing
+      // a "no entries yet" that would read as normal.
+      state.status.textContent = state.shown === 0
+        ? "This ledger's HEAD names no entry."
+        : "End of chain — " + state.shown + entriesWord(state.shown) + " shown.";
+      return;
+    }
+    if (remaining <= 0) {
+      state.more.hidden = false;
+      state.status.textContent = state.shown + entriesWord(state.shown) + " shown.";
+      return;
+    }
+    var at = state.cursor;
+    var path = pathForKey(at.key, state.ctx);
+    if (path === "") {
+      stopWalk(state, "The chain leaves this ledger — the next key is outside this ledger's own entries, so the walk stopped here: " + at.key);
+      return;
+    }
+    fetchJSON(path).then(function (raw) {
+      var entry = asObject(raw);
+      // ledger.Walk makes the same check server-side: an entry that doesn't
+      // name the chain it was reached through is a chain that has been
+      // spliced, not a chain with a surprising entry in it.
+      if (typeof entry.ledger !== "string" || entry.ledger !== state.ctx.ledger) {
+        stopWalk(state, "This entry does not name ledger “" + state.ctx.ledger + "” — the walk stopped here: " + at.key);
+        return;
+      }
+      state.list.appendChild(entryCard(entry, at, path));
+      state.shown += 1;
+      state.cursor = { key: stringOr(entry.prev_key), sha: stringOr(entry.prev_sha256) };
+      walkBatch(state, remaining - 1);
+    }, function () {
+      stopWalk(state, "Unable to read the next entry — the walk stopped here: " + at.key);
+    });
+  }
+
+  function stopWalk(state, message) {
+    state.more.hidden = true;
+    state.status.replaceChildren(problem(message));
+  }
+
+  // entryCard is the generic rendering: when, who, which object, and the
+  // payload verbatim as pre-formatted text. Typed renderers (Task 7) read
+  // the two shapes CARLOS publishes; every other payload is shown as exactly
+  // what it is rather than interpreted into a shape it may not have.
+  function entryCard(entry, at, path) {
+    var card = element("article", "card", "");
+
+    var head = element("div", "card-head", "");
+    var ts = element("span", "card-ts", "");
+    ts.appendChild(asText(entry.ts));
+    head.appendChild(ts);
+    var writer = element("span", "card-writer", "");
+    writer.appendChild(asText(entry.writer));
+    head.appendChild(writer);
+    card.appendChild(head);
+
+    var keyLine = element("div", "card-key", "");
+    keyLine.appendChild(safeHref(path, at.key));
+    keyLine.appendChild(document.createTextNode(" · sha256 "));
+    keyLine.appendChild(asText(sha12(at.sha)));
+    card.appendChild(keyLine);
+
+    var pre = element("pre", "payload", "");
+    pre.appendChild(payloadText(entry.payload));
+    card.appendChild(pre);
+    return card;
+  }
+
+  function payloadText(payload) {
+    if (payload === null || payload === undefined) {
+      return emDash();
+    }
+    var text;
+    try {
+      text = JSON.stringify(payload, null, 2);
+    } catch (e) {
+      text = "";
+    }
+    if (typeof text !== "string" || text === "") {
+      return emDash();
+    }
+    return document.createTextNode(text);
+  }
+
+  // renderVerify prints the exact command for THIS host, built from location
+  // at view time. That is what lets this file carry no absolute URL of its
+  // own (the same-origin rule) while still telling a reader — on
+  // status.carlosframework.com or on a self-hoster's own domain — how to
+  // re-derive every hash on the page from the published bytes.
+  function renderVerify(route) {
+    if (route.view !== "app" && route.view !== "chain") {
+      return;
+    }
+    var name = route.view === "chain" ? route.ledger : "<ledger>";
+    document.getElementById("verify-command").textContent =
+      "carlos ledger verify -app " + route.app +
+      " -account " + route.sqid +
+      " -url " + location.origin +
+      " " + name;
+    document.getElementById("verify-line").hidden = false;
+  }
+
+  function start() {
+    var route = currentRoute();
+    renderVerify(route);
+    if (route.view === "index") {
+      renderIndexView();
+      return;
+    }
+    if (route.view === "app") {
+      renderAppView(route);
+      return;
+    }
+    if (route.view === "chain") {
+      renderChainView(route);
+      return;
+    }
+    setHeading("Ledgers", "");
+    root().replaceChildren(problem("This is not a ledger path."));
+  }
+
+  start();
+})();
+</script>
 </body>
 </html>

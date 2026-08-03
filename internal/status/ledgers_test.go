@@ -617,3 +617,301 @@ func TestBuildLedgerIndexSurfacesRootListingError(t *testing.T) {
 		t.Error("a failed root listing must be an error, not an empty index")
 	}
 }
+
+// ---- Plan 2 Task 6: the page shell's guards ------------------------------
+//
+// These are ASSET-GREP contract tests: they read the source of the shipped
+// page assets and assert the properties that keep a page rendering arbitrary
+// tenant JSON from becoming a gadget. The repo deliberately has no JavaScript
+// test runner (plan, "Explicitly out of scope"), so the guards are enforced
+// the way the fleet page's same-origin rule already is — by asserting the
+// bytes, plus review. TestPublishedAssetsMatchEmbeddedBytes below is what
+// makes that honest: the bytes greped here are the bytes published.
+
+// readAsset reads one page asset from the package's own assets/ directory —
+// the same files //go:embed ships, which TestPublishedAssetsMatchEmbeddedBytes
+// pins.
+func readAsset(t *testing.T, name string) string {
+	t.Helper()
+	body, err := os.ReadFile("assets/" + name)
+	if err != nil {
+		t.Fatalf("read assets/%s: %v", name, err)
+	}
+	return string(body)
+}
+
+// bannedOffOrigin is the fleet page's ban list, verbatim (status_test.go's
+// TestPublishWritesPageAssets), plus @import for the stylesheets: every way
+// an asset could reach another host without ever spelling "http".
+var bannedOffOrigin = []string{"http://", "https://", "<script src", `src="//`, `href="//`, `url(//`, "@import"}
+
+// TestLedgerPageIsSameOrigin: the ledger viewer renders arbitrary tenant
+// payloads, so it must never be able to reach off-origin for anything — not
+// a script, not a stylesheet, not a font, not an image. The verify command
+// and every URL the page shows are built from `location` at view time, which
+// is why no http(s):// literal is needed anywhere in the file.
+func TestLedgerPageIsSameOrigin(t *testing.T) {
+	for _, name := range []string{"ledgers.html", "ledgers.css"} {
+		src := readAsset(t, name)
+		for _, banned := range bannedOffOrigin {
+			if strings.Contains(src, banned) {
+				t.Errorf("%s must be same-origin only; found %q", name, banned)
+			}
+		}
+	}
+}
+
+// TestIndexPageStillSameOrigin re-runs the fleet page's own assertion over
+// index.html after this task adds a nav element, a stylesheet link and a
+// second inline script to it: the fleet page's privacy property is not
+// something the ledger nav is allowed to spend (plan ruling 7 — the nav is
+// duplicated inline precisely because <script src> stays banned here).
+func TestIndexPageStillSameOrigin(t *testing.T) {
+	src := readAsset(t, "index.html")
+	for _, banned := range bannedOffOrigin {
+		if banned == "@import" {
+			continue // markup, not a stylesheet
+		}
+		if strings.Contains(src, banned) {
+			t.Errorf("index.html must be same-origin only; found %q", banned)
+		}
+	}
+}
+
+// TestLedgerPageNeverUsesInnerHTML: every value on these pages comes from a
+// tenant's ledger — entry payloads, writer names, titles, refs. They reach
+// the DOM as TEXT NODES or not at all. This bans the whole family, not just
+// innerHTML: the string-to-markup doors (outerHTML, insertAdjacentHTML,
+// document.write, srcdoc), the string-to-code doors (eval, new Function,
+// setTimeout with a string is unenforceable by grep but has no call site
+// here), and setAttribute("href"/"src"), which would route around safeHref.
+func TestLedgerPageNeverUsesInnerHTML(t *testing.T) {
+	src := readAsset(t, "ledgers.html")
+	for _, banned := range []string{
+		"innerHTML", "outerHTML", "insertAdjacentHTML", "document.write",
+		"eval(", "new Function", "srcdoc",
+		`setAttribute("href"`, `setAttribute("src"`,
+	} {
+		if strings.Contains(src, banned) {
+			t.Errorf("ledgers.html renders tenant content: %q must not appear", banned)
+		}
+	}
+}
+
+// TestLedgerPageHasExactlyOneFetchCallSite: one door out to the network,
+// inside fetchJSON, which is where the same-origin path check lives. Two
+// call sites would mean two places to keep that check, and the second one is
+// always the one that forgets. The alternative transports are banned by name
+// for the same reason.
+func TestLedgerPageHasExactlyOneFetchCallSite(t *testing.T) {
+	src := readAsset(t, "ledgers.html")
+	if got := strings.Count(src, "fetch("); got != 1 {
+		t.Errorf("ledgers.html has %d fetch( call sites, want exactly 1 (inside fetchJSON)", got)
+	}
+	if !strings.Contains(src, "function fetchJSON(") {
+		t.Fatal("ledgers.html must define fetchJSON — the single fetch call site")
+	}
+	if !within(src, "function fetchJSON(", "fetch(") {
+		t.Error("the fetch( call site must be inside fetchJSON")
+	}
+	for _, banned := range []string{"XMLHttpRequest", "sendBeacon", "EventSource", "WebSocket", "import("} {
+		if strings.Contains(src, banned) {
+			t.Errorf("ledgers.html must have one network door only; found %q", banned)
+		}
+	}
+	// The door itself: same-origin absolute paths under the ledger branch.
+	// A path that doesn't start with "/" would be resolved against the
+	// current page (wrong object at every depth); one starting with "//" is
+	// another host entirely.
+	body := funcBody(t, src, "function fetchJSON(")
+	for _, needle := range []string{`charAt(0) !== "/"`, `charAt(1) === "/"`, "LEDGER_PATH_PREFIX"} {
+		if !strings.Contains(body, needle) {
+			t.Errorf("fetchJSON must refuse paths that are not same-origin absolute under the ledger branch; missing %q", needle)
+		}
+	}
+}
+
+// TestLedgerPagePinsChainKeys: the chain says where the next entry lives, and
+// the chain is tenant content — so a key becomes a URL in exactly one place,
+// and only after keyOK has pinned it to THIS ledger's entries/ (or blobs/)
+// prefix, exactly as ledger.Walk pins its own walk server-side. Without this
+// the page is a same-origin fetch gadget: a payload could aim the reader's
+// browser at any key in the bucket the edge will serve.
+func TestLedgerPagePinsChainKeys(t *testing.T) {
+	src := readAsset(t, "ledgers.html")
+	if !strings.Contains(src, "function keyOK(") {
+		t.Fatal("ledgers.html must define keyOK")
+	}
+	if !strings.Contains(src, "function pathForKey(") {
+		t.Fatal("ledgers.html must define pathForKey — the one key-to-URL conversion")
+	}
+	if got := strings.Count(src, `"/" + key`); got != 1 {
+		t.Errorf(`ledgers.html turns a key into a path %d times, want exactly 1 (inside pathForKey)`, got)
+	}
+	if !within(src, "function pathForKey(", `"/" + key`) {
+		t.Error(`the "/" + key conversion must be inside pathForKey`)
+	}
+	if !strings.Contains(funcBody(t, src, "function pathForKey("), "keyOK(") {
+		t.Error("pathForKey must refuse a key keyOK rejects")
+	}
+	body := funcBody(t, src, "function keyOK(")
+	for _, needle := range []string{"entries/", "blobs/", ".."} {
+		if !strings.Contains(body, needle) {
+			t.Errorf("keyOK must pin to the ledger's own prefixes; missing %q", needle)
+		}
+	}
+	// A refused key is LOUD: the walk stops and says so. A silently skipped
+	// entry would read as "the chain ends here", which is the one lie an
+	// append-only log must never tell.
+	if !strings.Contains(src, "chain leaves this ledger") {
+		t.Error("a key outside the ledger must render the loud 'chain leaves this ledger' error")
+	}
+}
+
+// TestLedgerPageSanitizesLinks: refs in a payload are tenant content, so an
+// href is assigned in exactly one place — safeHref — which links only
+// http(s) URLs and paths this page built itself, and renders everything else
+// (javascript:, data:, a bare repo-relative path) as inert text.
+func TestLedgerPageSanitizesLinks(t *testing.T) {
+	src := readAsset(t, "ledgers.html")
+	if !strings.Contains(src, "function safeHref(") {
+		t.Fatal("ledgers.html must define safeHref")
+	}
+	if got := strings.Count(src, ".href ="); got != 1 {
+		t.Errorf("ledgers.html assigns .href %d times, want exactly 1 (inside safeHref)", got)
+	}
+	if !within(src, "function safeHref(", ".href =") {
+		t.Error("the only .href assignment must be inside safeHref")
+	}
+	body := funcBody(t, src, "function safeHref(")
+	for _, needle := range []string{`"https:"`, `"http:"`, "protocol"} {
+		if !strings.Contains(body, needle) {
+			t.Errorf("safeHref must allowlist by protocol; missing %q", needle)
+		}
+	}
+	if !strings.Contains(body, "createTextNode") {
+		t.Error("safeHref must render a refused URL as inert text")
+	}
+}
+
+// navSentinelStart / navSentinelEnd delimit the block both pages carry
+// verbatim. The start line names the OTHER file (so a reader of either one
+// is told where its twin is), so it is matched by prefix; everything after
+// that line's newline up to the end sentinel must match byte for byte.
+const (
+	navSentinelStart = "// ---- nav block (keep byte-identical with assets/"
+	navSentinelEnd   = "// ---- end nav block ----"
+)
+
+// TestNavBlockIdenticalInBothPages: the fleet page's same-origin rule bans
+// <script src>, so the two pages share the nav by duplication (plan ruling
+// 7). Duplication only stays safe if drift is caught, which is this test:
+// the sentinel-delimited block is compared as bytes.
+func TestNavBlockIdenticalInBothPages(t *testing.T) {
+	fleet := navBlock(t, readAsset(t, "index.html"), "index.html")
+	ledgers := navBlock(t, readAsset(t, "ledgers.html"), "ledgers.html")
+	if fleet != ledgers {
+		t.Errorf("nav block has drifted between the two pages\nindex.html:\n%s\nledgers.html:\n%s", fleet, ledgers)
+	}
+	if len(fleet) < 200 {
+		t.Errorf("nav block is %d bytes — too small to be the real nav", len(fleet))
+	}
+	// The nav's own contract, asserted once (it is the same bytes in both):
+	// Operations always renders, the ledger groups render only what the
+	// index says exists, and a failed index fetch degrades to Operations.
+	for _, needle := range []string{"Operations", "Plan", "Ledgers", "roadmap", "milestones", "carbon", "contributors", "prompts", "access"} {
+		if !strings.Contains(fleet, needle) {
+			t.Errorf("nav block missing %q", needle)
+		}
+	}
+}
+
+// navBlock returns the bytes between the sentinels, failing the test if the
+// block is missing or doubled.
+func navBlock(t *testing.T, src, name string) string {
+	t.Helper()
+	if got := strings.Count(src, navSentinelStart); got != 1 {
+		t.Fatalf("%s has %d nav-block start sentinels, want 1", name, got)
+	}
+	if got := strings.Count(src, navSentinelEnd); got != 1 {
+		t.Fatalf("%s has %d nav-block end sentinels, want 1", name, got)
+	}
+	start := strings.Index(src, navSentinelStart)
+	nl := strings.Index(src[start:], "\n")
+	if nl < 0 {
+		t.Fatalf("%s: nav-block start sentinel is not a line", name)
+	}
+	start += nl + 1
+	end := strings.Index(src, navSentinelEnd)
+	if end < start {
+		t.Fatalf("%s: nav-block end sentinel comes before the start", name)
+	}
+	return src[start:end]
+}
+
+// TestPublishedAssetsMatchEmbeddedBytes is what makes every grep above a real
+// contract rather than a test of a file nobody ships: the bytes on disk are
+// the bytes //go:embed carries and the publisher writes to the bucket.
+func TestPublishedAssetsMatchEmbeddedBytes(t *testing.T) {
+	ctx := context.Background()
+	s := teststore(t)
+	f, err := status.BuildFleet(ctx, s, nil, time.Unix(1000, 0), 5*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := status.PublishFleet(ctx, s, f); err != nil {
+		t.Fatal(err)
+	}
+	ix, err := status.BuildLedgerIndex(ctx, s, time.Unix(1000, 0), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := status.PublishLedgers(ctx, s, ix); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"index.html", "status.css", "ledgers.html", "ledgers.css"} {
+		published, _, err := s.Get(ctx, "status/"+name)
+		if err != nil {
+			t.Errorf("status/%s not published: %v", name, err)
+			continue
+		}
+		if string(published) != readAsset(t, name) {
+			t.Errorf("published status/%s differs from assets/%s", name, name)
+		}
+	}
+}
+
+// within reports whether needle's single occurrence falls inside the function
+// that starts at decl — "inside" being everything up to the next declaration
+// at the same (two-space) indentation, which is how every function in these
+// assets is written.
+func within(src, decl, needle string) bool {
+	start := strings.Index(src, decl)
+	if start < 0 {
+		return false
+	}
+	end := strings.Index(src[start+len(decl):], "\n  function ")
+	if end < 0 {
+		end = len(src)
+	} else {
+		end += start + len(decl)
+	}
+	idx := strings.Index(src, needle)
+	return idx >= start && idx < end
+}
+
+// funcBody returns the source of the function declared at decl, by the same
+// "up to the next two-space-indented function" rule as within.
+func funcBody(t *testing.T, src, decl string) string {
+	t.Helper()
+	start := strings.Index(src, decl)
+	if start < 0 {
+		t.Fatalf("missing declaration %q", decl)
+	}
+	rest := src[start:]
+	end := strings.Index(rest[len(decl):], "\n  function ")
+	if end < 0 {
+		return rest
+	}
+	return rest[:len(decl)+end]
+}
