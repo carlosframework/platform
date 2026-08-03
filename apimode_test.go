@@ -24,6 +24,7 @@ import (
 
 	"github.com/carlosframework/platform/internal/edge"
 	"github.com/carlosframework/platform/internal/ledger"
+	"github.com/carlosframework/platform/internal/ledger/roadmap"
 	"github.com/carlosframework/platform/internal/release"
 )
 
@@ -2053,5 +2054,221 @@ func TestRunLedgerLogRequiresApp(t *testing.T) {
 func TestLedgerUsageListsLog(t *testing.T) {
 	if !strings.Contains(ledgerUsage, "log     -app") {
 		t.Fatalf("ledgerUsage does not list the log sub-verb:\n%s", ledgerUsage)
+	}
+}
+
+// ---- Task 2: carlos ledger roadmap publish ----
+
+// roadmapFixtureJSON is a small, valid roadmap.File — the input every
+// roadmap-publish CLI test starts from.
+const roadmapFixtureJSON = `{"schema":1,"updated":"2026-08-03","note":"n","items":[{"title":"A","state":"shipped"},{"title":"B","state":"planned"}]}`
+
+// chdirTemp switches the process's working directory to a fresh temp dir for
+// the test's duration, restoring the original on cleanup. runLedgerRoadmapPublish
+// validates its -file argument as a repo-relative "source" path
+// (roadmap.BuildPayload's absolute/escaping guard), so a test that exercises
+// it against a real file on disk needs a relative name under a directory the
+// test controls, rather than t.TempDir()'s absolute path.
+func chdirTemp(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	orig, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(dir); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chdir(orig) })
+	return dir
+}
+
+// roadmapEntriesResponse builds one entries-door page response carrying a
+// single entry whose payload is p — the fixture the unchanged-sha and
+// -force tests read back as "the chain's current head".
+func roadmapEntriesResponse(t *testing.T, p roadmap.Payload) map[string]any {
+	t.Helper()
+	entryPayload, err := json.Marshal(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return map[string]any{
+		"entries": []map[string]any{{
+			"key":    "ledgers/" + apiTestAccount + "/platform/roadmap/entries/x.json",
+			"sha256": strings.Repeat("a", 64),
+			"entry": map[string]any{
+				"schema": 1, "ledger": "roadmap", "writer": "vicky@keymail.dev",
+				"ts": "2026-08-03T00:00:00Z", "payload": json.RawMessage(entryPayload),
+				"prev_key": "", "prev_sha256": "",
+			},
+		}},
+		"next": nil, "count": 1,
+	}
+}
+
+// TestRunLedgerRoadmapDryRunWritesNothing: -dry-run must be fully offline —
+// no console session resolved, no network call — and print a payload whose
+// blob_sha256 is exactly the real seed file's sha256, matching the plan's
+// own "Done when" command (`ledger roadmap publish -dry-run -app platform
+// -file docs/ledgers/roadmap.json`).
+func TestRunLedgerRoadmapDryRunWritesNothing(t *testing.T) {
+	// Deliberately no useTempCredentials/loginTo/clearDeploymentEnv: if
+	// -dry-run touched a console at all, this test would fail with a "not
+	// logged in" fatal instead of asserting anything.
+	raw, err := os.ReadFile("docs/ledgers/roadmap.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	buf := captureStdout(t)
+	runLedgerRoadmapPublish([]string{"-app", "platform", "-file", "docs/ledgers/roadmap.json", "-dry-run"})
+	out := buf.String()
+
+	want := ledger.SHA256Hex(raw)
+	if !strings.Contains(out, want) {
+		t.Fatalf("stdout = %q, want the seed file's sha256 %q", out, want)
+	}
+	if strings.Contains(out, "using ") {
+		t.Fatalf("stdout = %q, want no console banner in -dry-run", out)
+	}
+}
+
+// TestLedgerRoadmapPublishVerbFirstPublish: an unwritten roadmap chain
+// (entries 404s) is not an error — it means "first publish". The blob must
+// go up BEFORE the entry is appended, never the reverse, so the chain can
+// never commit to a blob that isn't stored yet.
+func TestLedgerRoadmapPublishVerbFirstPublish(t *testing.T) {
+	useTempCredentials(t)
+	clearDeploymentEnv(t)
+	dir := chdirTemp(t)
+	if err := os.WriteFile(filepath.Join(dir, "roadmap.json"), []byte(roadmapFixtureJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var order []string
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /api/cli/apps/"+apiTestAccount+"/platform/ledgers/roadmap/entries", func(w http.ResponseWriter, r *http.Request) {
+		http.NotFound(w, r)
+	})
+	mux.HandleFunc("POST /api/cli/apps/"+apiTestAccount+"/platform/ledgers/roadmap/blobs", func(w http.ResponseWriter, r *http.Request) {
+		order = append(order, "blob")
+		b, _ := io.ReadAll(r.Body)
+		json.NewEncoder(w).Encode(map[string]string{"sha256": ledger.SHA256Hex(b)})
+	})
+	mux.HandleFunc("POST /api/cli/apps/"+apiTestAccount+"/platform/ledgers/roadmap/append", func(w http.ResponseWriter, r *http.Request) {
+		order = append(order, "append")
+		json.NewEncoder(w).Encode(map[string]any{"count": 1, "sha256": strings.Repeat("a", 64)})
+	})
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+	loginTo(t, ts.URL, "vicky@keymail.dev")
+
+	buf := captureStdout(t)
+	runLedgerRoadmapPublish([]string{"-app", "platform", "-account", apiTestAccount, "-file", "roadmap.json"})
+
+	if len(order) != 2 || order[0] != "blob" || order[1] != "append" {
+		t.Fatalf("call order = %v, want [blob append]", order)
+	}
+	if !strings.Contains(buf.String(), "published roadmap") {
+		t.Fatalf("stdout = %q, want the published line", buf.String())
+	}
+}
+
+// TestLedgerRoadmapPublishVerbUnchangedIsNoOp: when the chain's head payload
+// already carries this file's sha, publish must touch neither the blobs
+// door nor the append door — just print the friendly no-op line and exit 0.
+func TestLedgerRoadmapPublishVerbUnchangedIsNoOp(t *testing.T) {
+	useTempCredentials(t)
+	clearDeploymentEnv(t)
+	dir := chdirTemp(t)
+	raw := []byte(roadmapFixtureJSON)
+	if err := os.WriteFile(filepath.Join(dir, "roadmap.json"), raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	payload, err := roadmap.BuildPayload(raw, "roadmap.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var blobCalled, appendCalled bool
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /api/cli/apps/"+apiTestAccount+"/platform/ledgers/roadmap/entries", func(w http.ResponseWriter, r *http.Request) {
+		json.NewEncoder(w).Encode(roadmapEntriesResponse(t, payload))
+	})
+	mux.HandleFunc("POST /api/cli/apps/"+apiTestAccount+"/platform/ledgers/roadmap/blobs", func(w http.ResponseWriter, r *http.Request) {
+		blobCalled = true
+	})
+	mux.HandleFunc("POST /api/cli/apps/"+apiTestAccount+"/platform/ledgers/roadmap/append", func(w http.ResponseWriter, r *http.Request) {
+		appendCalled = true
+	})
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+	loginTo(t, ts.URL, "vicky@keymail.dev")
+
+	buf := captureStdout(t)
+	runLedgerRoadmapPublish([]string{"-app", "platform", "-account", apiTestAccount, "-file", "roadmap.json"})
+
+	if blobCalled || appendCalled {
+		t.Fatalf("blobCalled=%v appendCalled=%v, want neither on an unchanged sha", blobCalled, appendCalled)
+	}
+	if !strings.Contains(buf.String(), "roadmap unchanged") {
+		t.Fatalf("stdout = %q, want the no-op message", buf.String())
+	}
+}
+
+// TestLedgerRoadmapPublishVerbForceOverridesUnchanged: -force skips the
+// head-check entirely (the entries door is never called) and always
+// publishes, even over an identical sha.
+func TestLedgerRoadmapPublishVerbForceOverridesUnchanged(t *testing.T) {
+	useTempCredentials(t)
+	clearDeploymentEnv(t)
+	dir := chdirTemp(t)
+	raw := []byte(roadmapFixtureJSON)
+	if err := os.WriteFile(filepath.Join(dir, "roadmap.json"), raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	payload, err := roadmap.BuildPayload(raw, "roadmap.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var blobCalled, appendCalled, entriesCalled bool
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /api/cli/apps/"+apiTestAccount+"/platform/ledgers/roadmap/entries", func(w http.ResponseWriter, r *http.Request) {
+		entriesCalled = true
+		json.NewEncoder(w).Encode(roadmapEntriesResponse(t, payload))
+	})
+	mux.HandleFunc("POST /api/cli/apps/"+apiTestAccount+"/platform/ledgers/roadmap/blobs", func(w http.ResponseWriter, r *http.Request) {
+		blobCalled = true
+		b, _ := io.ReadAll(r.Body)
+		json.NewEncoder(w).Encode(map[string]string{"sha256": ledger.SHA256Hex(b)})
+	})
+	mux.HandleFunc("POST /api/cli/apps/"+apiTestAccount+"/platform/ledgers/roadmap/append", func(w http.ResponseWriter, r *http.Request) {
+		appendCalled = true
+		json.NewEncoder(w).Encode(map[string]any{"count": 2, "sha256": strings.Repeat("b", 64)})
+	})
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+	loginTo(t, ts.URL, "vicky@keymail.dev")
+
+	buf := captureStdout(t)
+	runLedgerRoadmapPublish([]string{"-app", "platform", "-account", apiTestAccount, "-file", "roadmap.json", "-force"})
+
+	if !blobCalled || !appendCalled {
+		t.Fatalf("blobCalled=%v appendCalled=%v, want both when -force is set", blobCalled, appendCalled)
+	}
+	if entriesCalled {
+		t.Fatal("entries door called even though -force was set — the head check must be skipped entirely under -force")
+	}
+	if !strings.Contains(buf.String(), "published roadmap") {
+		t.Fatalf("stdout = %q, want the published line", buf.String())
+	}
+}
+
+// TestLedgerUsageListsRoadmap: the usage text is the only discovery surface
+// a verb has, and a sub-verb missing from it is a sub-verb nobody finds.
+func TestLedgerUsageListsRoadmap(t *testing.T) {
+	if !strings.Contains(ledgerUsage, "roadmap publish") {
+		t.Fatalf("ledgerUsage does not list the roadmap sub-verb:\n%s", ledgerUsage)
 	}
 }

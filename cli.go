@@ -27,6 +27,7 @@ import (
 	"github.com/carlosframework/platform/internal/appconfig"
 	"github.com/carlosframework/platform/internal/edge"
 	"github.com/carlosframework/platform/internal/ledger"
+	"github.com/carlosframework/platform/internal/ledger/roadmap"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/status"
@@ -1170,6 +1171,17 @@ commands:
                                        upload one or more content-addressed
                                        blobs (create-only; re-upload of
                                        identical bytes is a no-op)
+  roadmap publish -app <a> [-account <acct>] [-file docs/ledgers/roadmap.json]
+                  [-note <s>] [-dry-run] [-force]
+                                       publish docs/ledgers/roadmap.json: the
+                                       file's bytes go up as a blob, and one
+                                       chain entry records that blob's hash
+                                       plus the item counts. A publish whose
+                                       sha matches the chain's current head
+                                       is a no-op unless -force is set.
+                                       -dry-run prints the payload and its
+                                       sha and touches nothing — no console
+                                       session, no network call.
   verify  -app <a> -account <sqid> -url <https://status-host> <ledger>
                                        walk a PUBLISHED chain over plain
                                        HTTPS and re-hash every entry — needs
@@ -1203,6 +1215,8 @@ func RunLedger(args []string) {
 		runLedgerPublish(args[1:])
 	case "blob":
 		runLedgerBlob(args[1:])
+	case "roadmap":
+		RunLedgerRoadmap(args[1:])
 	case "verify":
 		runLedgerVerify(args[1:])
 	default:
@@ -1514,6 +1528,130 @@ func runLedgerBlob(args []string) {
 		}
 		fmt.Fprintf(stdout, "%s: %s\n", path, sha)
 	}
+}
+
+// roadmapLedgerName is the one ledger name this sub-verb ever writes to —
+// hardcoded rather than taken as an argument, because "roadmap" is the
+// ledger's identity, not a caller choice (unlike append/blob/publish, which
+// are generic over any ledger name).
+const roadmapLedgerName = "roadmap"
+
+// roadmapLedgerUsage is RunLedgerRoadmap's own usage line, printed for a
+// bare "carlos ledger roadmap", an unrecognized sub, and "-h" — the same
+// bare/unknown/-h convention ledgerUsage itself follows.
+const roadmapLedgerUsage = `usage: carlos ledger roadmap <command>
+
+commands:
+  publish -app <a> [-account <acct>] [-file docs/ledgers/roadmap.json]
+          [-note <s>] [-dry-run] [-force]
+                                       publish the curated roadmap file (see
+                                       carlos ledger -h)
+`
+
+// RunLedgerRoadmap dispatches the roadmap sub-verb group under "ledger".
+func RunLedgerRoadmap(args []string) {
+	if len(args) == 0 {
+		fmt.Fprint(os.Stderr, roadmapLedgerUsage)
+		os.Exit(1)
+	}
+	switch args[0] {
+	case "publish":
+		runLedgerRoadmapPublish(args[1:])
+	default:
+		fmt.Fprint(os.Stderr, roadmapLedgerUsage)
+		os.Exit(1)
+	}
+}
+
+// roadmapNoHeadMsg is the exact text ledgerEntries (apimode.go) returns for
+// a chain with no HEAD yet — the 404 case that means "first publish", not an
+// error. Matched by value rather than a sentinel error because ledgerEntries
+// returns a plain fmt.Errorf here (it answers ledgerHead's own 404 the same
+// way, for the same reason: "nothing appended yet" is the common case a
+// read-door caller must be able to tell apart from a real failure).
+var roadmapNoHeadMsg = fmt.Sprintf("no %q ledger yet for this app", roadmapLedgerName)
+
+// runLedgerRoadmapPublish is the CLI end of §3.5's roadmap chain: the file's
+// bytes go up as a content-addressed blob, and one entry records that blob's
+// hash plus a summary of its items — never the file's bytes twice.
+//
+// Order matters and is fixed: parse+validate the file (so a malformed input
+// is the caller's mistake to see immediately, matching append's own
+// before-dialing check) → BuildPayload → (unless -dry-run) read the current
+// head → blob upload → append. Blob before append, never the other way
+// round: the chain must only ever commit to a blob that is already stored.
+func runLedgerRoadmapPublish(args []string) {
+	fs := flag.NewFlagSet("ledger roadmap publish", flag.ExitOnError)
+	app := fs.String("app", "", "app name")
+	acctRaw := ledgerAccountFlag(fs)
+	file := fs.String("file", "docs/ledgers/roadmap.json", "path to the curated roadmap file (repo-relative)")
+	note := fs.String("note", "", "override the published entry's note (defaults to the file's own note)")
+	dryRun := fs.Bool("dry-run", false, "print the payload and its sha; touch nothing — no console session, no network call")
+	force := fs.Bool("force", false, "append even if the published sha is unchanged")
+	consoleFlag := fs.String("console", "", "console origin to publish through (default: the only logged-in one)")
+	fs.Parse(args)
+	if *app == "" {
+		log.Fatal("usage: carlos ledger roadmap publish -app <a> [-account <acct>] [-file docs/ledgers/roadmap.json] [-note <s>] [-dry-run] [-force]")
+	}
+
+	raw, err := os.ReadFile(*file)
+	if err != nil {
+		log.Fatalf("ledger roadmap publish: %v", err)
+	}
+	if _, err := roadmap.Parse(raw); err != nil {
+		log.Fatalf("ledger roadmap publish: %v", err)
+	}
+	payload, err := roadmap.BuildPayload(raw, *file)
+	if err != nil {
+		log.Fatalf("ledger roadmap publish: %v", err)
+	}
+	if *note != "" {
+		payload.Note = *note
+	}
+
+	if *dryRun {
+		pretty, err := json.MarshalIndent(payload, "", "  ")
+		if err != nil {
+			log.Fatal(err)
+		}
+		fmt.Fprintln(stdout, string(pretty))
+		return
+	}
+
+	payloadJSON, err := json.Marshal(payload)
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	sess := ledgerAPISession(*consoleFlag)
+	fmt.Fprintf(stdout, "using %s as %s\n", sess.console, sess.address)
+
+	if !*force {
+		page, err := sess.ledgerEntries(context.Background(), *acctRaw, *app, roadmapLedgerName, ledger.Cursor{}, 1)
+		if err != nil && err.Error() != roadmapNoHeadMsg {
+			log.Fatal(err)
+		}
+		if err == nil && len(page.Entries) > 0 {
+			var head struct {
+				BlobSHA256 string `json:"blob_sha256"`
+			}
+			if uerr := json.Unmarshal(page.Entries[0].Entry.Payload, &head); uerr == nil &&
+				head.BlobSHA256 != "" && head.BlobSHA256 == payload.BlobSHA256 {
+				fmt.Fprintf(stdout, "roadmap unchanged (sha256 %s) — nothing appended\n", payload.BlobSHA256[:12])
+				return
+			}
+		}
+	}
+
+	if _, err := sess.ledgerBlob(context.Background(), *acctRaw, *app, roadmapLedgerName, raw); err != nil {
+		log.Fatal(err)
+	}
+	a, err := sess.ledgerAppend(context.Background(), *acctRaw, *app, roadmapLedgerName, json.RawMessage(payloadJSON))
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Fprintf(stdout, "published roadmap: entry #%d (sha %s), blob %s\n",
+		a.Count, a.SHA256[:12], payload.BlobSHA256[:12])
 }
 
 // runLedgerVerify never calls resolveMode/ledgerAPISession — verifying a
