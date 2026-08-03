@@ -10,6 +10,7 @@ package console
 
 import (
 	"context"
+	"fmt"
 	"log"
 	"net/http"
 	"strings"
@@ -22,6 +23,13 @@ import (
 // segment accepts a sqid or a name, resolved against the caller's OWN
 // memberships — resolution and membership proof are deliberately the same
 // lookup, so an unknown account and someone else's account are the same 404.
+//
+// Resolution follows the same doctrine as the CLI's own resolveAccount
+// (accounts.go): an exact SQID match wins outright, and only when none
+// matches does a NAME match apply, case-insensitively (EqualFold) — and an
+// ambiguous name (two of the caller's own accounts sharing it) is refused
+// rather than guessed at, because picking the wrong account here would list
+// or promote against the wrong tenant.
 func (s *Server) apiAccountApp(w http.ResponseWriter, r *http.Request) (string, *Account, string, bool) {
 	addr, ok := s.cliUser(w, r)
 	if !ok {
@@ -36,16 +44,43 @@ func (s *Server) apiAccountApp(w http.ResponseWriter, r *http.Request) (string, 
 	}
 	var acct *Account
 	for i := range accts {
-		if accts[i].Sqid == seg || accts[i].Name == seg {
+		if accts[i].Sqid == seg {
 			acct = &accts[i]
 			break
+		}
+	}
+	if acct == nil {
+		var matches []*Account
+		for i := range accts {
+			if strings.EqualFold(accts[i].Name, seg) {
+				matches = append(matches, &accts[i])
+			}
+		}
+		switch len(matches) {
+		case 1:
+			acct = matches[0]
+		case 0:
+			// acct stays nil — the same 404 an unknown or someone-else's
+			// account gets, below.
+		default:
+			sqids := make([]string, len(matches))
+			for i, m := range matches {
+				sqids[i] = m.Sqid
+			}
+			jsonError(w, http.StatusConflict,
+				fmt.Sprintf("account name %q is ambiguous between %s — use a sqid", seg, strings.Join(sqids, ", ")))
+			return "", nil, "", false
 		}
 	}
 	if acct == nil {
 		http.NotFound(w, r)
 		return "", nil, "", false
 	}
-	if has, err := s.store.HasAppIn(acct.ID, app); err != nil || !has {
+	has, err := s.store.HasAppIn(acct.ID, app)
+	if err != nil {
+		log.Printf("console: api has-app %s/%s: %v", acct.Sqid, app, err)
+	}
+	if err != nil || !has {
 		http.NotFound(w, r)
 		return "", nil, "", false
 	}
@@ -113,15 +148,16 @@ func (s *Server) handleAPIChannels(w http.ResponseWriter, r *http.Request) {
 			out = append(out, map[string]any{"channel": name, "error": err.Error()})
 			continue
 		}
-		entry := map[string]any{
+		// rung is always present, "" when the channel name isn't one of the
+		// ladder's rungs — a typed client (later tasks) can rely on the key
+		// existing rather than testing for its absence.
+		rung, _ := release.Rung(name)
+		out = append(out, map[string]any{
 			"channel":     name,
 			"version":     cp.Version,
 			"promoted_at": cp.PromotedAt.UTC().Format(time.RFC3339),
-		}
-		if rung, ok := release.Rung(name); ok {
-			entry["rung"] = rung
-		}
-		out = append(out, entry)
+			"rung":        rung,
+		})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"channels": out})
 }
