@@ -306,6 +306,18 @@ func adoptHost(ctx context.Context, reg *registry.Registry, s Store, optDir stri
 		fmt.Printf("  %s: read live link: %v — skipped\n", rt.Host, err)
 		return
 	}
+	// Repair opportunity for the LIVE version's sibling, every pass, whether
+	// or not this pass moves the symlink. C1 (2026-08-03 review):
+	// ensureStaged's own back-fill only runs from the call below, which sits
+	// behind the cur == ver short-circuit right after this — a version
+	// that's already live never calls ensureStaged again, so a sibling write
+	// that failed once (a full disk, a permissions hiccup) would otherwise
+	// be stuck missing forever for exactly the version actually running.
+	// This call never fails the pass: an absent or unreadable sibling is the
+	// safe leave-alone state, so a repeated failure here is only a log line.
+	if cur != "" {
+		backfillManifest(ctx, s, optDir, RouteAccount(rt), rt.App, cur, rt.Host)
+	}
 	if cur == ver {
 		return // up to date — stay quiet on the periodic tick
 	}
@@ -317,7 +329,7 @@ func adoptHost(ctx context.Context, reg *registry.Registry, s Store, optDir stri
 		fmt.Printf("  %s: skipping %s (failed on another host this pass)\n", rt.Host, ver)
 		return
 	}
-	if err := ensureStaged(ctx, s, optDir, RouteAccount(rt), rt.App, ver); err != nil {
+	if err := ensureStaged(ctx, s, optDir, RouteAccount(rt), rt.App, ver, rt.Host); err != nil {
 		fmt.Printf("  %s: %v\n", rt.Host, err)
 		return
 	}
@@ -352,17 +364,28 @@ func adoptHost(ctx context.Context, reg *registry.Registry, s Store, optDir stri
 // downloading and sha256-verifying it if needed. Idempotent across hosts in
 // one pass. The manifest supplies the sha; the bytes are refused unless they
 // hash to it — the channel pointer's signature plus this gate is the whole
-// trust chain from operator to disk.
+// trust chain from operator to disk. host is used only to prefix this
+// function's own log lines, matching every other line this file prints.
 //
 // It also keeps the staged manifest sibling (versions.go's StageManifest)
 // current: a fresh download writes the sibling alongside the binary, and a
 // binary that is ALREADY staged but missing its sibling gets one written
 // without a re-download — the back-fill for every version staged before this
-// sibling existed. Without the back-fill, the converge pass would be
-// permanently blind on exactly the versions already running: those binaries
-// are staged once, at the version change that put them there, and never
-// touch ensureStaged again on their own account.
-func ensureStaged(ctx context.Context, s Store, optDir, acct, app, ver string) error {
+// sibling existed. That sibling is a deliberately LOSSY re-marshal of the
+// bucket's manifest (see StageManifest's doc); the bucket object stays
+// canonical.
+//
+// The back-fill's own fetch failure is NOT fatal when the binary is already
+// staged (2026-08-03 review, I2): this function's whole promise is "the
+// binary is on disk", and a version already staged must not depend on the
+// bucket answering for a sibling write that can be retried. Without this, a
+// transient GetManifest failure would hard-fail adoption of a binary that
+// needs no adoption at all — and on a canary route's 2-3-second fast loop,
+// flood the journal every tick. adoptHost's backfillManifest (C1, same
+// review) is what makes leaving this non-fatal safe: every subsequent pass
+// gets another chance at the live version's sibling, so a transient failure
+// here heals on its own instead of being permanently missed.
+func ensureStaged(ctx context.Context, s Store, optDir, acct, app, ver, host string) error {
 	staged := false
 	if _, err := os.Stat(VersionPath(optDir, acct, ver, app)); err == nil {
 		staged = true
@@ -376,6 +399,13 @@ func ensureStaged(ctx context.Context, s Store, optDir, acct, app, ver string) e
 	}
 	m, err := GetManifest(ctx, s, acct, app, ver)
 	if err != nil {
+		if staged {
+			// The binary IS staged — this function's whole promise — so a
+			// fetch failure here is only ever worth a log line; see the
+			// doc comment above and backfillManifest's per-pass retry.
+			fmt.Printf("  %s: back-fill manifest for %s: %v\n", host, ver, err)
+			return nil
+		}
 		return fmt.Errorf("manifest for %s/%s: %w", app, ver, err)
 	}
 	if !staged {
@@ -400,14 +430,47 @@ func ensureStaged(ctx context.Context, s Store, optDir, acct, app, ver string) e
 	// The sibling write is best-effort: a failure here is not fatal to
 	// staging the binary — log and continue. A binary that runs with an
 	// unreadable capability sibling is the leave-alone state, which is safe
-	// (ReadStagedManifest's nil-nil-on-absence contract).
+	// (ReadStagedManifest's nil-nil-on-absence contract), and
+	// backfillManifest gets another chance at it on every later pass.
 	raw, err := json.MarshalIndent(m, "", "  ")
 	if err != nil {
-		fmt.Printf("  %s/%s: marshal staged manifest: %v\n", app, ver, err)
+		fmt.Printf("  %s: marshal staged manifest for %s: %v\n", host, ver, err)
 		return nil
 	}
 	if err := StageManifest(optDir, acct, ver, app, raw); err != nil {
-		fmt.Printf("  %s/%s: stage manifest sibling: %v\n", app, ver, err)
+		fmt.Printf("  %s: stage manifest sibling for %s: %v\n", host, ver, err)
 	}
 	return nil
+}
+
+// backfillManifest is adoptHost's per-pass repair for a LIVE version's
+// staged sibling (2026-08-03 review, C1). ensureStaged's own back-fill only
+// fires from the call inside adoptHost that sits behind the cur == ver
+// short-circuit — so a version already live, once adopted, never calls
+// ensureStaged again on its own account, and a sibling write that failed
+// once would stay missing forever for exactly the version actually running.
+// This gives every pass another shot at it: os.Stat first (the steady-state
+// cost — one stat when the sibling is already there), fetch only when
+// absent, and never return an error — an absent or unreadable sibling is
+// the safe leave-alone state (ReadStagedManifest's nil-nil contract; the
+// converge pass treats it as "unknown", never as "no capabilities"), so a
+// repeated failure here is only ever worth a log line, host-prefixed like
+// every other line adoptHost prints.
+func backfillManifest(ctx context.Context, s Store, optDir, acct, app, ver, host string) {
+	if _, err := os.Stat(StagedManifestPath(optDir, acct, ver, app)); err == nil {
+		return
+	}
+	m, err := GetManifest(ctx, s, acct, app, ver)
+	if err != nil {
+		fmt.Printf("  %s: back-fill manifest for %s: %v\n", host, ver, err)
+		return
+	}
+	raw, err := json.MarshalIndent(m, "", "  ")
+	if err != nil {
+		fmt.Printf("  %s: marshal staged manifest for %s: %v\n", host, ver, err)
+		return
+	}
+	if err := StageManifest(optDir, acct, ver, app, raw); err != nil {
+		fmt.Printf("  %s: stage manifest sibling for %s: %v\n", host, ver, err)
+	}
 }

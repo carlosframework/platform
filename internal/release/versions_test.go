@@ -206,10 +206,13 @@ func TestStageManifestRoundTripsCapabilities(t *testing.T) {
 
 // TestReadStagedManifestRunsTheValidationGate pins the Task-2-review
 // backstop: a stale sibling written by a NEWER binary — one that understood
-// a "v" this binary does not — must refuse cleanly here, the same gate
-// GetManifest runs on every bucket read. Written directly to disk (bypassing
-// StageManifest's own marshal), exactly as a newer binary's bytes would
-// arrive.
+// a "v" this binary does not — must refuse cleanly here. This particular
+// "v" is caught by caps.Set's own DECODER (UnmarshalJSON's v-range check)
+// during ReadStagedManifest's json.Unmarshal, before validateManifest is
+// even reached — see TestReadStagedManifestRefusesASemanticallyInvalidSiblingEvenThoughItDecodes
+// below for the sibling that reaches validateManifest's caps.ValidCapabilities
+// call specifically. Written directly to disk (bypassing StageManifest's
+// own marshal), exactly as a newer binary's bytes would arrive.
 func TestReadStagedManifestRunsTheValidationGate(t *testing.T) {
 	opt := t.TempDir()
 	raw := []byte(`{
@@ -228,5 +231,75 @@ func TestReadStagedManifestRunsTheValidationGate(t *testing.T) {
 	}
 	if _, err := ReadStagedManifest(opt, OpsAccount, "v1abc", "keymail"); err == nil {
 		t.Fatal("a sibling declaring a v this binary does not speak was accepted")
+	}
+}
+
+// TestReadStagedManifestRefusesASemanticallyInvalidSiblingEvenThoughItDecodes
+// is the mutation-killing companion to the test above (2026-08-03 review,
+// killing test 1): runtime_dir "systemd" decodes CLEANLY — RuntimeDir is a
+// plain string field with no charset or reserved-word check in caps.Set's
+// decoder — and is refused only by ValidCapabilities' reserved-name check,
+// which ReadStagedManifest reaches exclusively through its validateManifest
+// call. A mutant that deletes that call (while leaving json.Unmarshal in
+// place) would let this exact sibling through; this test is the one that
+// catches it.
+func TestReadStagedManifestRefusesASemanticallyInvalidSiblingEvenThoughItDecodes(t *testing.T) {
+	opt := t.TempDir()
+	raw := []byte(`{
+  "schema": 1,
+  "app": "keymail",
+  "version": "v1abc",
+  "kind": "binary",
+  "artifacts": { "linux-arm64": { "file": "linux-arm64", "sha256": "` + strings.Repeat("ab", 32) + `", "size": 12 } },
+  "capabilities": { "v": 1, "runtime_dir": "systemd" }
+}`)
+	p := StagedManifestPath(opt, OpsAccount, "v1abc", "keymail")
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p, raw, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReadStagedManifest(opt, OpsAccount, "v1abc", "keymail"); err == nil {
+		t.Fatal("a sibling with a reserved runtime_dir (refused only by ValidCapabilities, via validateManifest) was accepted")
+	}
+}
+
+// TestReadStagedManifestRefusesAnIdentityMismatch pins I3 (2026-08-03
+// review): the sibling's OWN App/Version fields must match the path it was
+// read from, in both directions. Without this, a sibling at keymail's path
+// whose body claims a different app or version is trusted against the
+// PATH's identity — so a sibling written for (or by) the wrong app would
+// have its capabilities validated and materialized under keymail's name.
+func TestReadStagedManifestRefusesAnIdentityMismatch(t *testing.T) {
+	opt := t.TempDir()
+	write := func(bodyApp, bodyVer string) {
+		t.Helper()
+		raw := []byte(`{
+  "schema": 1,
+  "app": "` + bodyApp + `",
+  "version": "` + bodyVer + `",
+  "kind": "binary",
+  "artifacts": { "linux-arm64": { "file": "linux-arm64", "sha256": "` + strings.Repeat("ab", 32) + `", "size": 12 } }
+}`)
+		p := StagedManifestPath(opt, OpsAccount, "v1abc", "keymail")
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, raw, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Wrong app: a sibling at keymail's path whose body claims "console".
+	write("console", "v1abc")
+	if _, err := ReadStagedManifest(opt, OpsAccount, "v1abc", "keymail"); err == nil {
+		t.Fatal("a sibling naming a different app than its path was accepted")
+	}
+
+	// Wrong version: same app, a different version in the body.
+	write("keymail", "vOTHER")
+	if _, err := ReadStagedManifest(opt, OpsAccount, "v1abc", "keymail"); err == nil {
+		t.Fatal("a sibling naming a different version than its path was accepted")
 	}
 }

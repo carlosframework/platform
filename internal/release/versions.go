@@ -161,8 +161,29 @@ func StagedManifestPath(optDir, acct, ver, app string) string {
 
 // StageManifest writes the manifest bytes atomically beside the binary,
 // 0644 — root-writable, world-readable, never executable (it's JSON, not a
-// unit the sandboxed service execs).
+// unit the sandboxed service execs). The write is temp-file-then-rename
+// (WriteFileAtomic), so a crashed pass never leaves a truncated sibling —
+// that atomicity is relied on but not itself exercised by this package's
+// suite (no test kills a fault injected between the write and the rename);
+// it is the same primitive StageArtifact already trusts for the binary.
+//
+// raw is whatever bytes the caller already has (ensureStaged's
+// json.MarshalIndent of the fetched Manifest) — this is the ONE write path
+// that skips StageArtifact, so it repeats StageArtifact's three charset
+// gates itself rather than relying on a caller that staged the binary
+// first: the back-fill branch calls this with no StageArtifact call in the
+// same pass, and the reserved-word/traversal protection those gates give
+// the binary's path must cover this sibling path too.
 func StageManifest(optDir, acct, ver, app string, raw []byte) error {
+	if !ValidVersion(ver) {
+		return fmt.Errorf("invalid version %q (allowed: letters, digits, . _ -)", ver)
+	}
+	if !ValidApp(app) {
+		return fmt.Errorf("invalid app %q", app)
+	}
+	if acct != "" && !ValidAccount(acct) {
+		return fmt.Errorf("invalid account %q", acct)
+	}
 	return WriteFileAtomic(StagedManifestPath(optDir, acct, ver, app), raw, 0o644)
 }
 
@@ -180,7 +201,21 @@ func StageManifest(optDir, acct, ver, app string, raw []byte) error {
 // The parsed manifest runs through the same validateManifest gate every
 // other manifest read does (GetManifest's), so a stale sibling written by a
 // NEWER binary — one that understood a capability this binary does not —
-// refuses cleanly here instead of being silently trusted.
+// refuses cleanly here instead of being silently trusted. It also runs
+// GetManifest's identity cross-check: a sibling whose body names a
+// different app or version than the path it was read from is refused,
+// rather than trusted against the PATH's name — without this, a sibling at
+// keymail's path claiming app "console" would pass every charset and
+// reserved-word gate under keymail's own identity, and its capabilities
+// (host_role's User=, runtime_dir, ports) would land on keymail's unit.
+//
+// The sibling is a deliberately LOSSY re-marshal of the bucket's manifest:
+// json.MarshalIndent drops any top-level key this binary's Manifest struct
+// doesn't know, and caps.Set's decoder notes (unknown fields inside a known
+// capability) are unexported and never survive the round trip. The bucket
+// object stays the canonical copy; this sibling exists only so the converge
+// pass can read a running version's capabilities without a bucket round
+// trip on every tick.
 func ReadStagedManifest(optDir, acct, ver, app string) (*Manifest, error) {
 	raw, err := os.ReadFile(StagedManifestPath(optDir, acct, ver, app))
 	if err != nil {
@@ -195,6 +230,9 @@ func ReadStagedManifest(optDir, acct, ver, app string) (*Manifest, error) {
 	}
 	if err := validateManifest(&m); err != nil {
 		return nil, fmt.Errorf("staged manifest %s/%s: %w", app, ver, err)
+	}
+	if m.App != app || m.Version != ver {
+		return nil, fmt.Errorf("staged manifest at %s names %s/%s", StagedManifestPath(optDir, acct, ver, app), m.App, m.Version)
 	}
 	return &m, nil
 }

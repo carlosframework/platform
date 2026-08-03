@@ -768,7 +768,7 @@ func TestEnsureStagedWritesTheSiblingManifest(t *testing.T) {
 		t.Fatalf("Ship: %v", err)
 	}
 
-	if err := ensureStaged(ctx, s, opt, "bab", "keymail", "v1abc"); err != nil {
+	if err := ensureStaged(ctx, s, opt, "bab", "keymail", "v1abc", "keymail.example.com"); err != nil {
 		t.Fatalf("ensureStaged: %v", err)
 	}
 
@@ -822,7 +822,7 @@ func TestEnsureStagedBackfillsASiblingForAnAlreadyStagedBinary(t *testing.T) {
 		t.Fatalf("sibling should be absent before backfill: %+v, %v", m2, err)
 	}
 
-	if err := ensureStaged(ctx, s, opt, "bab", "keymail", "v1abc"); err != nil {
+	if err := ensureStaged(ctx, s, opt, "bab", "keymail", "v1abc", "keymail.example.com"); err != nil {
 		t.Fatalf("ensureStaged (backfill): %v", err)
 	}
 
@@ -847,5 +847,134 @@ func TestEnsureStagedBackfillsASiblingForAnAlreadyStagedBinary(t *testing.T) {
 	}
 	if string(beforeBytes) != string(afterBytes) {
 		t.Fatalf("backfill re-downloaded the binary bytes")
+	}
+}
+
+// TestEnsureStagedSiblingWriteFailureIsNotFatalToStagingTheBinary is
+// killing test 2 from the 2026-08-03 review: a mutant that makes the
+// marshal/StageManifest failure at the end of ensureStaged's fresh-download
+// path fatal must be caught. The binary must stage successfully even when
+// its sibling cannot be written — a missing sibling is the safe leave-alone
+// state, and backfillManifest gets another chance at it every later pass.
+//
+// StageManifest's own write is blocked by pre-creating its ".tmp" rename
+// target AS A DIRECTORY — os.WriteFile then fails to open it, without ever
+// touching StageArtifact's own (different) binary path.
+func TestEnsureStagedSiblingWriteFailureIsNotFatalToStagingTheBinary(t *testing.T) {
+	s := NewDirStore(t.TempDir())
+	ctx := context.Background()
+	opt := t.TempDir()
+
+	m := Manifest{
+		App: "keymail", Version: "v1abc", Kind: "binary",
+		Artifacts:    map[string]Artifact{adoptPlatform: {}},
+		Capabilities: &caps.Set{V: 1, Daemon: true, RuntimeDir: "keymail"},
+	}
+	if err := Ship(ctx, s, "bab", m, map[string][]byte{adoptPlatform: []byte("relay binary")}); err != nil {
+		t.Fatalf("Ship: %v", err)
+	}
+
+	tmpBlock := StagedManifestPath(opt, "bab", "v1abc", "keymail") + ".tmp"
+	if err := os.MkdirAll(tmpBlock, 0o755); err != nil {
+		t.Fatalf("pre-create tmp block: %v", err)
+	}
+
+	if err := ensureStaged(ctx, s, opt, "bab", "keymail", "v1abc", "h.example.com"); err != nil {
+		t.Fatalf("ensureStaged returned an error for a failed SIBLING write: %v — the binary staged fine and that must not be fatal", err)
+	}
+
+	body, err := os.ReadFile(VersionPath(opt, "bab", "v1abc", "keymail"))
+	if err != nil || string(body) != "relay binary" {
+		t.Fatalf("binary did not stage despite the sibling write failing: %q, %v", body, err)
+	}
+	if got, err := ReadStagedManifest(opt, "bab", "v1abc", "keymail"); err != nil || got != nil {
+		t.Fatalf("sibling = %+v, %v; want absent (the write genuinely failed)", got, err)
+	}
+}
+
+// TestEnsureStagedBackfillFetchFailureIsNotFatal is killing test 3 / I2's
+// regression test (2026-08-03 review): ensureStaged's back-fill fetch (a
+// GetManifest for an ALREADY-STAGED binary) must not be fatal to adoption.
+// The store here has no release shipped at all, so GetManifest is
+// guaranteed to fail — simulating a bucket hiccup for a version that is
+// already running and needs no adoption. A mutant that makes this fetch
+// failure fatal again would hard-fail (and, on a canary route's 2-3-second
+// fast loop, journal-flood) adoption of a binary that doesn't need it.
+func TestEnsureStagedBackfillFetchFailureIsNotFatal(t *testing.T) {
+	s := NewDirStore(t.TempDir()) // empty — nothing ever shipped
+	ctx := context.Background()
+	opt := t.TempDir()
+
+	if err := StageArtifact(opt, "bab", "v1abc", "keymail", []byte("relay binary")); err != nil {
+		t.Fatalf("StageArtifact: %v", err)
+	}
+
+	if err := ensureStaged(ctx, s, opt, "bab", "keymail", "v1abc", "h.example.com"); err != nil {
+		t.Fatalf("ensureStaged returned an error for an already-staged binary's failed back-fill fetch: %v — adoption of an already-running version must proceed", err)
+	}
+
+	if got, err := ReadStagedManifest(opt, "bab", "v1abc", "keymail"); err != nil || got != nil {
+		t.Fatalf("sibling = %+v, %v; want absent (the fetch failed, nothing to write)", got, err)
+	}
+}
+
+// TestPassBackfillsTheLiveVersionsSiblingOnAnUnchangedPass pins C1, the
+// critical finding from the 2026-08-03 review: ensureStaged's own back-fill
+// only runs from the call inside adoptHost that sits BEHIND the cur == ver
+// short-circuit, so a version that is already live — with no repoint due
+// this pass — never reaches it on its own. Since the migration path is
+// entirely "a box's CURRENT version was staged before this feature
+// existed," without a separate per-pass repair call the sibling for
+// exactly the version actually running would stay missing forever. This
+// test exercises the real call site (Pass, not ensureStaged directly): the
+// route is already on v1abc, nothing repoints, and the sibling must still
+// appear.
+func TestPassBackfillsTheLiveVersionsSiblingOnAnUnchangedPass(t *testing.T) {
+	s := NewDirStore(t.TempDir())
+	ctx := context.Background()
+	priv, pub := testKeys(t)
+	opt := t.TempDir()
+	reg := testRegistry(t)
+
+	m := Manifest{
+		App: "keymail", Version: "v1abc", Kind: "binary",
+		Artifacts:    map[string]Artifact{adoptPlatform: {}},
+		Capabilities: &caps.Set{V: 1, Daemon: true, RuntimeDir: "keymail"},
+	}
+	if err := Ship(ctx, s, "bab", m, map[string][]byte{adoptPlatform: []byte("relay binary")}); err != nil {
+		t.Fatalf("Ship: %v", err)
+	}
+	if err := Promote(ctx, s, priv, "bab", "keymail", "canary/x", "v1abc"); err != nil {
+		t.Fatalf("Promote: %v", err)
+	}
+
+	// The binary is staged and pointed live BY HAND, exactly as a
+	// pre-Task-3 box would be — no sibling, and no version change due this
+	// pass (the route is already on v1abc).
+	if err := StageArtifact(opt, "bab", "v1abc", "keymail", []byte("relay binary")); err != nil {
+		t.Fatalf("StageArtifact: %v", err)
+	}
+	addRoute(t, reg, "h.example.com", "keymail", "canary/x", false)
+	if err := PointLive(opt, "h.example.com", "bab", "v1abc", "keymail"); err != nil {
+		t.Fatalf("PointLive: %v", err)
+	}
+
+	if m2, err := ReadStagedManifest(opt, "bab", "v1abc", "keymail"); err != nil || m2 != nil {
+		t.Fatalf("sibling should be absent before the pass: %+v, %v", m2, err)
+	}
+
+	if err := Pass(ctx, reg, s, pub, opt, func(string) error { return nil }); err != nil {
+		t.Fatalf("Pass: %v", err)
+	}
+
+	got, err := ReadStagedManifest(opt, "bab", "v1abc", "keymail")
+	if err != nil {
+		t.Fatalf("ReadStagedManifest after Pass: %v", err)
+	}
+	if got == nil || got.Capabilities == nil || !got.Capabilities.Daemon {
+		t.Fatalf("Pass did not back-fill the live version's sibling: %+v", got)
+	}
+	if v, _ := LiveVersion(opt, "h.example.com"); v != "v1abc" {
+		t.Fatalf("live version moved unexpectedly: %q", v)
 	}
 }
