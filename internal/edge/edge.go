@@ -318,7 +318,20 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Cache check happens before the hibernation branch below — a hit must
 	// never reach the activator, since avoiding pointless wakes for
 	// bot/crawler/repeat traffic is the entire point of this cache.
-	cacheable := e.cache != nil && (r.Method == http.MethodGet || r.Method == http.MethodHead)
+	//
+	// Kind=="status" is exempt from the shared cache in both directions: the
+	// status host caches for itself (status.go's per-key store cache) and its
+	// /ledgers/ objects carry a long immutable Cache-Control so browsers and
+	// CDNs cache them. Admitting them HERE would be a different thing
+	// entirely — this LRU is process-global and shared across every host, and
+	// a public ledger chain is unbounded in length, so an anonymous walker
+	// could evict every other tenant's cached responses at will. An evicted
+	// entry for a hibernating route means the next request wakes the instance
+	// instead of being answered from cache, which is the invariant this cache
+	// exists to hold: the status host caches for itself; its responses never
+	// enter the shared response cache.
+	cacheable := e.cache != nil && (r.Method == http.MethodGet || r.Method == http.MethodHead) &&
+		up.route.Kind != "status"
 	var key CacheKey
 	if cacheable {
 		key = CacheKey{Host: host, Method: r.Method, Path: r.URL.Path, RawQuery: r.URL.RawQuery}
@@ -405,6 +418,10 @@ func (e *Edge) cacheMaxBody() int {
 //
 // The stored TTL is clamped to DefaultCacheMaxTTL so a lost purge always
 // self-heals within a bounded window.
+//
+// One refusal is NOT made here because it has to be made earlier, where the
+// route is still in hand: Kind=="status" responses are never admitted at
+// all. See the cacheable computation in ServeHTTP for why.
 func (e *Edge) maybeStore(key CacheKey, rec *recordingResponseWriter) {
 	if e.cache == nil || !rec.cacheable || rec.truncated {
 		return

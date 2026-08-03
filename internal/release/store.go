@@ -40,6 +40,14 @@ type Store interface {
 	Get(ctx context.Context, key string) ([]byte, string, error)                      // body, etag
 	Put(ctx context.Context, key string, body []byte, ifMatch string) (string, error) // new etag
 	List(ctx context.Context, prefix string) ([]string, error)
+	// ListDirs returns the immediate child "directories" of prefix — the
+	// delimiter-aware listing, so a caller that only wants the names one
+	// level down does not pay for every object beneath them. Each result is
+	// a FULL prefix ending in "/" (S3 CommonPrefixes semantics), never a
+	// bare name. A prefix that does not end in "/" is treated as though it
+	// did, so the two implementations answer identically. Objects at the
+	// level itself (files, not directories) are never included.
+	ListDirs(ctx context.Context, prefix string) ([]string, error)
 	Delete(ctx context.Context, key string) error
 }
 
@@ -156,6 +164,42 @@ func (d *DirStore) List(_ context.Context, prefix string) ([]string, error) {
 	})
 	sort.Strings(out)
 	return out, err
+}
+
+// ListDirs is DirStore's delimiter-aware listing: one directory read, no
+// walk. A missing directory lists empty, like a bucket prefix with nothing
+// under it. Only directories are returned, so a file sitting at this level
+// (ledgers.json among them) is never mistaken for a child prefix.
+func (d *DirStore) ListDirs(_ context.Context, prefix string) ([]string, error) {
+	if prefix != "" && !strings.HasSuffix(prefix, "/") {
+		prefix += "/"
+	}
+	dir := d.root
+	if trimmed := strings.TrimSuffix(prefix, "/"); trimmed != "" {
+		p, err := d.path(trimmed)
+		if err != nil {
+			return nil, err
+		}
+		dir = p
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	ents, err := os.ReadDir(dir)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	var out []string
+	for _, e := range ents {
+		if !e.IsDir() {
+			continue
+		}
+		out = append(out, prefix+e.Name()+"/")
+	}
+	sort.Strings(out)
+	return out, nil
 }
 
 func (d *DirStore) Delete(_ context.Context, key string) error {
@@ -294,6 +338,33 @@ func (s *S3Store) List(ctx context.Context, prefix string) ([]string, error) {
 			out = append(out, aws.ToString(o.Key))
 		}
 	}
+	return out, nil
+}
+
+// ListDirs is the Delimiter:"/" listing: S3 rolls everything below one level
+// up into a CommonPrefix, so the response is bounded by the number of child
+// prefixes rather than by the total object count beneath them. Objects AT
+// this level come back in Contents, which this deliberately ignores.
+func (s *S3Store) ListDirs(ctx context.Context, prefix string) ([]string, error) {
+	if prefix != "" && !strings.HasSuffix(prefix, "/") {
+		prefix += "/"
+	}
+	var out []string
+	p := awss3.NewListObjectsV2Paginator(s.Client, &awss3.ListObjectsV2Input{
+		Bucket:    &s.Bucket,
+		Prefix:    &prefix,
+		Delimiter: aws.String("/"),
+	})
+	for p.HasMorePages() {
+		page, err := p.NextPage(ctx)
+		if err != nil {
+			return nil, err
+		}
+		for _, cp := range page.CommonPrefixes {
+			out = append(out, aws.ToString(cp.Prefix))
+		}
+	}
+	sort.Strings(out)
 	return out, nil
 }
 

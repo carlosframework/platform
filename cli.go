@@ -9,11 +9,13 @@ import (
 	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"log"
+	"net/http"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -23,6 +25,7 @@ import (
 
 	"github.com/carlosframework/platform/internal/appconfig"
 	"github.com/carlosframework/platform/internal/edge"
+	"github.com/carlosframework/platform/internal/ledger"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/status"
@@ -1127,6 +1130,334 @@ func runRollback(args []string) {
 		log.Fatal(err)
 	}
 	fmt.Fprintf(stdout, "rolled back %s %s\n", *app, fs.Arg(0))
+}
+
+// ledgerUsage lists every `carlos ledger` sub-verb — printed for a bare
+// `carlos ledger`, an unrecognized sub, and `-h`, matching RunAuth/
+// RunAccounts/RunEnv's own bare/unknown/-h behaviour (auth.go, accounts.go,
+// appconfig_cli.go): "-h" is never special-cased inside a sub's own
+// flag.FlagSet, it just isn't a recognized args[0] here either, so it falls
+// through to this same text.
+const ledgerUsage = `usage: carlos ledger <command>
+
+commands:
+  append  -app <a> [-account <acct>] <ledger> <entry.json|->
+                                       append one JSON entry to the chain —
+                                       reads the file, or stdin with "-";
+                                       validated as JSON before it is sent
+  head    -app <a> [-account <acct>] <ledger>
+                                       print the chain's HEAD.json verbatim
+  list    -app <a> [-account <acct>]
+                                       list this app's ledger names and its
+                                       publish manifest (what's public, if
+                                       anything)
+  publish -app <a> [-account <acct>] [-public=true|false] [-title <t>] <ledger>...
+                                       add these ledgers to what this app
+                                       serves publicly (additive: the ones
+                                       already public stay public, and an
+                                       omitted -title keeps the stored one);
+                                       -public=false removes just these,
+                                       taking the app private only when
+                                       nothing is left
+  blob    -app <a> [-account <acct>] <ledger> <file>...
+                                       upload one or more content-addressed
+                                       blobs (create-only; re-upload of
+                                       identical bytes is a no-op)
+  verify  -app <a> -account <sqid> -url <https://status-host> <ledger>
+                                       walk a PUBLISHED chain over plain
+                                       HTTPS and re-hash every entry — needs
+                                       NO credentials, so anyone can check a
+                                       published ledger. -account here is the
+                                       account SQID, not a name: the public
+                                       status-host path is keyed by sqid.
+
+Every sub above except "verify -url" goes through the console API — this
+terminal never touches bucket credentials directly (spec §2.3,
+docs/superpowers/specs/2026-08-03-open-ledgers-design.md). [-console
+<origin>] picks which logged-in console when more than one is configured.
+`
+
+// RunLedger dispatches the ledger sub-verbs.
+func RunLedger(args []string) {
+	if len(args) == 0 {
+		fmt.Fprint(os.Stderr, ledgerUsage)
+		os.Exit(1)
+	}
+	switch args[0] {
+	case "append":
+		runLedgerAppend(args[1:])
+	case "head":
+		runLedgerHead(args[1:])
+	case "list":
+		runLedgerList(args[1:])
+	case "publish":
+		runLedgerPublish(args[1:])
+	case "blob":
+		runLedgerBlob(args[1:])
+	case "verify":
+		runLedgerVerify(args[1:])
+	default:
+		fmt.Fprint(os.Stderr, ledgerUsage)
+		os.Exit(1)
+	}
+}
+
+// ledgerAPISession resolves this terminal's console session for a ledger
+// sub-verb that writes or reads through the console (every sub except
+// `verify -url`, which never calls this at all). Unlike promote/channels/
+// rollback/ship, ledgers have no direct-bucket mode to fall back to — spec
+// §2.3 is unconditional: a contributor machine gets no bucket credentials,
+// full stop. resolveMode returning (nil, nil) means CARLOS_DEPLOYMENT_BUCKET
+// or _DIR is set, i.e. direct mode is what this terminal is configured for —
+// which for every OTHER release verb is a valid path to take, but for ledger
+// is refused here rather than silently reinterpreted or left for a caller
+// to nil-dereference.
+func ledgerAPISession(consoleFlag string) *apiSession {
+	sess, err := resolveMode(consoleFlag)
+	if err != nil {
+		log.Fatal(err)
+	}
+	if sess == nil {
+		log.Fatal("carlos ledger always goes through the console API — no bucket credentials in a terminal " +
+			"(spec §2.3); run carlos auth login -console <url>, or unset CARLOS_DEPLOYMENT_BUCKET/CARLOS_DEPLOYMENT_DIR")
+	}
+	return sess
+}
+
+// ledgerAccountFlag registers the ONE account flag a ledger verb has, in
+// place of accountFlags. accountFlags also registers -registry, the local
+// registry database that resolves an account name in DIRECT-bucket mode —
+// and ledgerAPISession refuses direct mode outright (spec §2.3: no bucket
+// credentials in a terminal). A -registry flag on these verbs is therefore
+// dead: nothing here ever opens a registry, and offering the flag advertises
+// a mode that does not exist. The account is resolved server-side, by the
+// console, against the caller's own memberships — which is why -account
+// takes a sqid OR a name here and needs no local database to do it.
+func ledgerAccountFlag(fs *flag.FlagSet) *string {
+	return fs.String("account", "ops", "account (sqid or name) the app belongs to — resolved by the console")
+}
+
+func runLedgerAppend(args []string) {
+	fs := flag.NewFlagSet("ledger append", flag.ExitOnError)
+	app := fs.String("app", "", "app name")
+	acctRaw := ledgerAccountFlag(fs)
+	consoleFlag := fs.String("console", "", "console origin to append through (default: the only logged-in one)")
+	fs.Parse(args)
+	if *app == "" || fs.NArg() != 2 {
+		log.Fatal("usage: carlos ledger append -app <a> [-account <acct>] <ledger> <entry.json|->")
+	}
+	name, src := fs.Arg(0), fs.Arg(1)
+	if !ledger.ValidName(name) {
+		log.Fatalf("ledger append: invalid ledger name %q", name)
+	}
+
+	// Read and validate the payload BEFORE ever dialing the console — a
+	// malformed entry is the caller's mistake to see immediately, not a
+	// round trip and a server-side 400.
+	var raw []byte
+	var err error
+	if src == "-" {
+		raw, err = io.ReadAll(os.Stdin)
+	} else {
+		raw, err = os.ReadFile(src)
+	}
+	if err != nil {
+		log.Fatalf("ledger append: %v", err)
+	}
+	if !json.Valid(raw) {
+		log.Fatalf("ledger append: %s is not valid JSON", src)
+	}
+
+	sess := ledgerAPISession(*consoleFlag)
+	fmt.Fprintf(stdout, "using %s as %s\n", sess.console, sess.address)
+	a, err := sess.ledgerAppend(context.Background(), *acctRaw, *app, name, json.RawMessage(raw))
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Fprintf(stdout, "appended to %s: entry #%d (sha %s)\n", name, a.Count, a.SHA256[:12])
+}
+
+// runLedgerHead prints HEAD.json verbatim — no "using ... as ..." banner
+// line first, unlike every other sub here, so the output stays valid JSON a
+// script can pipe straight into `jq` rather than a human-readable line plus
+// a JSON blob.
+func runLedgerHead(args []string) {
+	fs := flag.NewFlagSet("ledger head", flag.ExitOnError)
+	app := fs.String("app", "", "app name")
+	acctRaw := ledgerAccountFlag(fs)
+	consoleFlag := fs.String("console", "", "console origin to read through (default: the only logged-in one)")
+	fs.Parse(args)
+	if *app == "" || fs.NArg() != 1 {
+		log.Fatal("usage: carlos ledger head -app <a> [-account <acct>] <ledger>")
+	}
+	name := fs.Arg(0)
+	if !ledger.ValidName(name) {
+		log.Fatalf("ledger head: invalid ledger name %q", name)
+	}
+
+	sess := ledgerAPISession(*consoleFlag)
+	h, err := sess.ledgerHead(context.Background(), *acctRaw, *app, name)
+	if err != nil {
+		log.Fatal(err)
+	}
+	b, err := json.MarshalIndent(h, "", "  ")
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Fprintln(stdout, string(b))
+}
+
+func runLedgerList(args []string) {
+	fs := flag.NewFlagSet("ledger list", flag.ExitOnError)
+	app := fs.String("app", "", "app name")
+	acctRaw := ledgerAccountFlag(fs)
+	consoleFlag := fs.String("console", "", "console origin to read through (default: the only logged-in one)")
+	fs.Parse(args)
+	if *app == "" {
+		log.Fatal("usage: carlos ledger list -app <a> [-account <acct>]")
+	}
+
+	sess := ledgerAPISession(*consoleFlag)
+	fmt.Fprintf(stdout, "using %s as %s\n", sess.console, sess.address)
+	body, err := sess.ledgerList(context.Background(), *acctRaw, *app)
+	if err != nil {
+		log.Fatal(err)
+	}
+	var res struct {
+		Manifest *ledger.Manifest `json:"manifest"`
+		Ledgers  []string         `json:"ledgers"`
+	}
+	if err := json.Unmarshal(body, &res); err != nil {
+		log.Fatalf("ledger list: unreadable response: %v", err)
+	}
+
+	switch {
+	case res.Manifest == nil:
+		fmt.Fprintln(stdout, "not published — nothing is public for this app yet")
+	case res.Manifest.Public:
+		title := res.Manifest.Title
+		if title == "" {
+			title = *app
+		}
+		fmt.Fprintf(stdout, "published %q: %s\n", title, strings.Join(res.Manifest.Ledgers, ", "))
+	default:
+		fmt.Fprintln(stdout, "unpublished (public=false)")
+	}
+	if len(res.Ledgers) == 0 {
+		fmt.Fprintln(stdout, "no ledgers yet")
+		return
+	}
+	w := tabwriter.NewWriter(stdout, 0, 4, 2, ' ', 0)
+	fmt.Fprintln(w, "LEDGER")
+	for _, n := range res.Ledgers {
+		fmt.Fprintln(w, n)
+	}
+	w.Flush()
+}
+
+func runLedgerPublish(args []string) {
+	fs := flag.NewFlagSet("ledger publish", flag.ExitOnError)
+	app := fs.String("app", "", "app name")
+	acctRaw := ledgerAccountFlag(fs)
+	public := fs.Bool("public", true, "serve these ledgers publicly (-public=false unpublishes)")
+	title := fs.String("title", "", "display title for the published set")
+	consoleFlag := fs.String("console", "", "console origin to publish through (default: the only logged-in one)")
+	fs.Parse(args)
+	if *app == "" || fs.NArg() == 0 {
+		log.Fatal("usage: carlos ledger publish -app <a> [-account <acct>] [-public=true|false] [-title <t>] <ledger>...")
+	}
+	names := fs.Args()
+	for _, n := range names {
+		if !ledger.ValidName(n) {
+			log.Fatalf("ledger publish: invalid ledger name %q", n)
+		}
+	}
+
+	sess := ledgerAPISession(*consoleFlag)
+	fmt.Fprintf(stdout, "using %s as %s\n", sess.console, sess.address)
+	m := ledger.Manifest{Public: *public, Ledgers: names, Title: *title}
+	got, err := sess.ledgerPublish(context.Background(), *acctRaw, *app, m)
+	if err != nil {
+		log.Fatal(err)
+	}
+	// Report the RESULTING public set, never the argument: publish is
+	// additive and unpublish removes by name, so the app's public set after
+	// this call is something only the server can say. Echoing `names` here
+	// would tell a caller who published `prompts` that prompts is what is
+	// public — when carbon is public too, or, on an unpublish, when carbon is
+	// what is left.
+	verb := "published"
+	if !*public {
+		verb = "unpublished"
+	}
+	if len(got.Ledgers) == 0 {
+		fmt.Fprintf(stdout, "%s %s: no public ledgers\n", verb, *app)
+		return
+	}
+	fmt.Fprintf(stdout, "%s %s: public ledgers now [%s]\n", verb, *app, strings.Join(got.Ledgers, " "))
+}
+
+func runLedgerBlob(args []string) {
+	fs := flag.NewFlagSet("ledger blob", flag.ExitOnError)
+	app := fs.String("app", "", "app name")
+	acctRaw := ledgerAccountFlag(fs)
+	consoleFlag := fs.String("console", "", "console origin to upload through (default: the only logged-in one)")
+	fs.Parse(args)
+	if *app == "" || fs.NArg() < 2 {
+		log.Fatal("usage: carlos ledger blob -app <a> [-account <acct>] <ledger> <file>...")
+	}
+	name := fs.Arg(0)
+	if !ledger.ValidName(name) {
+		log.Fatalf("ledger blob: invalid ledger name %q", name)
+	}
+	files := fs.Args()[1:]
+
+	sess := ledgerAPISession(*consoleFlag)
+	fmt.Fprintf(stdout, "using %s as %s\n", sess.console, sess.address)
+	for _, path := range files {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			log.Fatalf("ledger blob: %v", err)
+		}
+		if len(data) > ledger.MaxBlob {
+			log.Fatalf("ledger blob: %s is %d bytes, exceeds the %d byte cap", path, len(data), ledger.MaxBlob)
+		}
+		sha, err := sess.ledgerBlob(context.Background(), *acctRaw, *app, name, data)
+		if err != nil {
+			log.Fatal(err)
+		}
+		fmt.Fprintf(stdout, "%s: %s\n", path, sha)
+	}
+}
+
+// runLedgerVerify never calls resolveMode/ledgerAPISession — verifying a
+// published chain needs no console session and no credential at all (spec
+// §2.5): it is a plain HTTPS walk against the public status-host, which is
+// the entire point of publishing one. -account here is the account SQID,
+// not a name — the public path is keyed by sqid (apimode.go's apiPath, by
+// contrast, accepts either, because the console resolves a name against the
+// caller's own memberships; there is no caller and no membership check
+// here).
+func runLedgerVerify(args []string) {
+	fs := flag.NewFlagSet("ledger verify", flag.ExitOnError)
+	app := fs.String("app", "", "app name")
+	account := fs.String("account", "", "account SQID (not name) — the public status-host path is keyed by sqid")
+	urlBase := fs.String("url", "", "public status-host base URL, e.g. https://status.example.com — no credentials needed")
+	fs.Parse(args)
+	if *app == "" || *account == "" || *urlBase == "" || fs.NArg() != 1 {
+		log.Fatal("usage: carlos ledger verify -app <a> -account <sqid> -url <https://status-host> <ledger>")
+	}
+	name := fs.Arg(0)
+	if !ledger.ValidName(name) {
+		log.Fatalf("ledger verify: invalid ledger name %q", name)
+	}
+
+	g := ledger.HTTPGetter(http.DefaultClient, strings.TrimRight(*urlBase, "/"))
+	res, err := ledger.Verify(context.Background(), g, *account, *app, name)
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Fprintf(stdout, "verified: %d entries, head %s\n", res.Count, res.HeadSHA256[:12])
 }
 
 // defaultGrantTTL is how long a scoped key lives when the operator does not

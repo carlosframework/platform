@@ -29,6 +29,8 @@ import (
 	"path/filepath"
 	"sort"
 	"time"
+
+	"github.com/carlosframework/platform/internal/ledger"
 )
 
 // apiSession is the resolved API mode: which console, as whom. console and
@@ -357,6 +359,123 @@ func (s *apiSession) channels(ctx context.Context, account, app string) ([]apiCh
 		}
 	}
 	return out, nil
+}
+
+// ledgerAppend asks the console to CAS-append one entry to name's chain,
+// stamping writer from the caller's own authenticated identity server-side
+// (never client-supplied — apiledger.go). A 503 here is contention (too many
+// writers accruing the same chain at once, ledger.ErrBusy) — retry-worthy,
+// which is exactly what apiErrorFromBody's json-first decode surfaces, since
+// ledgerStoreError answers it with a real "{"error": "..."}" body, not a bare
+// status.
+func (s *apiSession) ledgerAppend(ctx context.Context, account, app, name string, payload json.RawMessage) (ledger.Appended, error) {
+	var out ledger.Appended
+	status, body, err := s.postJSON(ctx, apiPath(account, app, "/ledgers/"+url.PathEscape(name)+"/append"),
+		map[string]json.RawMessage{"payload": payload})
+	if err != nil {
+		return out, err
+	}
+	if status != http.StatusOK {
+		return out, apiErrorFromBody(status, body)
+	}
+	return out, json.Unmarshal(body, &out)
+}
+
+// ledgerHead reads name's HEAD.json through the console. Its 404 is answered
+// with a dedicated message rather than apiErrorFromBody's generic membership
+// text: an unknown LEDGER under an app the caller does belong to is a
+// different, much more common case ("nothing appended yet") than "check
+// -account and -app", and deserves to say so.
+func (s *apiSession) ledgerHead(ctx context.Context, account, app, name string) (ledger.Head, error) {
+	var out ledger.Head
+	status, body, err := s.getJSON(ctx, apiPath(account, app, "/ledgers/"+url.PathEscape(name)+"/head"))
+	if err != nil {
+		return out, err
+	}
+	if status == http.StatusNotFound {
+		return out, fmt.Errorf("no %q ledger yet for this app", name)
+	}
+	if status != http.StatusOK {
+		return out, apiErrorFromBody(status, body)
+	}
+	return out, json.Unmarshal(body, &out)
+}
+
+// ledgerList reads an app's ledger names and its publish manifest through
+// the console. The raw body is handed back rather than a decoded struct:
+// {"manifest": Manifest|null, "ledgers": [...]} is the caller's shape to
+// interpret (a null manifest means "never published" — a caller-side zero
+// value would erase that distinction), and the CLI print path decodes it
+// itself right where it decides what to show a human.
+func (s *apiSession) ledgerList(ctx context.Context, account, app string) ([]byte, error) {
+	status, body, err := s.getJSON(ctx, apiPath(account, app, "/ledgers"))
+	if err != nil {
+		return nil, err
+	}
+	if status != http.StatusOK {
+		return nil, apiErrorFromBody(status, body)
+	}
+	return body, nil
+}
+
+// ledgerPublish adds (or, with public:false, removes) named ledgers from the
+// set an app serves publicly. The console applies it as a read-modify-write
+// on the stored manifest, so the request says what to CHANGE and only the
+// response says what is public NOW — a set that may well name ledgers this
+// call never mentioned. That resulting manifest is the return value: without
+// it the CLI could only echo the caller's own argument back at them, which
+// is exactly how someone comes to believe they unpublished a chain they
+// didn't.
+func (s *apiSession) ledgerPublish(ctx context.Context, account, app string, m ledger.Manifest) (ledger.Manifest, error) {
+	status, body, err := s.postJSON(ctx, apiPath(account, app, "/ledgers/publish"), m)
+	if err != nil {
+		return ledger.Manifest{}, err
+	}
+	if status != http.StatusOK {
+		return ledger.Manifest{}, apiErrorFromBody(status, body)
+	}
+	var out ledger.Manifest
+	if err := json.Unmarshal(body, &out); err != nil {
+		return ledger.Manifest{}, fmt.Errorf("ledger publish: unreadable response: %w", err)
+	}
+	return out, nil
+}
+
+// ledgerBlob posts raw bytes (not JSON) to the ledger's blobs door — a
+// content-addressed, create-only upload (ledger.PutBlob; a re-post of the
+// same bytes is a no-op, matching ship's artifact semantics). It follows
+// getJSON's own request plumbing exactly — same base URL field, same bearer
+// header (apimode.go:212-230) — but with http.MethodPost and a
+// bytes.Reader body in place of GET/nil, since the wire body here is the
+// blob's raw bytes, never JSON.
+func (s *apiSession) ledgerBlob(ctx context.Context, account, app, name string, body []byte) (string, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost,
+		s.c.base+apiPath(account, app, "/ledgers/"+url.PathEscape(name)+"/blobs"), bytes.NewReader(body))
+	if err != nil {
+		return "", err
+	}
+	if s.c.token != "" {
+		req.Header.Set("Authorization", "Bearer "+s.c.token)
+	}
+	res, err := s.c.httpc.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer res.Body.Close()
+	respBody, err := io.ReadAll(io.LimitReader(res.Body, 1<<20))
+	if err != nil {
+		return "", err
+	}
+	if res.StatusCode != http.StatusOK {
+		return "", apiErrorFromBody(res.StatusCode, respBody)
+	}
+	var out struct {
+		SHA256 string `json:"sha256"`
+	}
+	if err := json.Unmarshal(respBody, &out); err != nil {
+		return "", fmt.Errorf("ledger blob: unreadable response: %w", err)
+	}
+	return out.SHA256, nil
 }
 
 // shipTimeout bounds ship's own context — generous on purpose. The console

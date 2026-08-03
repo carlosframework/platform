@@ -29,6 +29,11 @@ func (s trapStore) List(_ context.Context, prefix string) ([]string, error) {
 	return nil, nil
 }
 
+func (s trapStore) ListDirs(_ context.Context, prefix string) ([]string, error) {
+	s.t.Fatalf("out-of-scope promote listed %s — it must refuse before touching the store", prefix)
+	return nil, nil
+}
+
 func (s trapStore) Delete(_ context.Context, key string) error {
 	s.t.Fatalf("out-of-scope promote DELETED %s — the scope check is not a gate", key)
 	return nil
