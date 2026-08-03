@@ -241,14 +241,35 @@ func validateManifest(m *Manifest) error {
 type signedWrapper struct {
 	Payload string `json:"payload"`
 	Sig     string `json:"sig"`
+	// Grant is ABSENT for a root-signed pointer — omitempty on a nil pointer,
+	// so the bytes a root key writes are byte-identical to the bytes it wrote
+	// before scoped keys existed (golden_test.go pins exactly that). When
+	// present, Sig above is by the SCOPED key and this is the root's
+	// signature over the statement authorising it.
+	//
+	// An old binary reading a new grant-bearing wrapper fails signature
+	// verification, because it checks Sig against the root key. That is the
+	// correct fail-closed direction and it sets the deploy order: binaries
+	// first, scoped keys second.
+	Grant *signedGrant `json:"grant,omitempty"`
 }
 
 // signPointer stamps PromotedAt (now) and wraps the pointer in the signed
-// wire format.
-func signPointer(priv ed25519.PrivateKey, p *ChannelPointer) ([]byte, error) {
+// wire format, attaching the signer's grant when it has one.
+//
+// The scope check lives here as well as at the top of the promote verbs: this
+// is the single place a pointer becomes signed bytes, so a caller that
+// forgets to ask cannot produce a scope-violating pointer even by accident.
+func signPointer(sg Signer, p *ChannelPointer) ([]byte, error) {
+	if err := sg.usable(); err != nil {
+		return nil, err
+	}
 	p.Schema = 1
 	p.PromotedAt = time.Now().UTC().Truncate(time.Second)
 	if err := validatePointer(p, p.App, p.Channel); err != nil {
+		return nil, err
+	}
+	if err := sg.allows(p.Channel, p.PromotedAt); err != nil {
 		return nil, err
 	}
 	payload, err := json.MarshalIndent(p, "", "  ")
@@ -256,10 +277,11 @@ func signPointer(priv ed25519.PrivateKey, p *ChannelPointer) ([]byte, error) {
 		return nil, err
 	}
 	b64 := base64.StdEncoding.EncodeToString(payload)
-	sig := ed25519.Sign(priv, []byte(b64))
+	sig := ed25519.Sign(sg.key, []byte(b64))
 	return json.MarshalIndent(signedWrapper{
 		Payload: b64,
 		Sig:     base64.StdEncoding.EncodeToString(sig),
+		Grant:   sg.grant,
 	}, "", "  ")
 }
 
@@ -268,16 +290,47 @@ func signPointer(priv ed25519.PrivateKey, p *ChannelPointer) ([]byte, error) {
 // signature. wantApp/wantChannel are matched against the SIGNED payload, so
 // a validly-signed pointer copied from another channel's key (a cross-channel
 // replay) is rejected.
+//
+// pub is the deployment's ROOT public key, and it is the only key a box is
+// ever configured with. A wrapper with no grant was signed by that key
+// directly — the shape the whole fleet is on. A wrapper WITH a grant was
+// signed by a scoped key, and the grant is the root's signature saying which
+// rungs that key may reach; so the chain is checked root -> grant -> pointer,
+// and then the pointer's own channel and promoted_at are checked against the
+// scope. Both scope checks read the SIGNED payload, never the caller's
+// arguments — a grant that is honoured on a channel the payload does not name
+// would be no scope at all.
+//
+// This is the single parse site for channel pointers, and it must stay that
+// way: every consumer (Channel, adoption, VersionRung, the console, the edge)
+// inherits grant handling by funnelling through here.
 func verifyPointer(pub ed25519.PublicKey, wrapper []byte, wantApp, wantChannel string) (*ChannelPointer, error) {
 	var sw signedWrapper
 	if err := json.Unmarshal(wrapper, &sw); err != nil {
 		return nil, fmt.Errorf("pointer wrapper: %v", err)
 	}
+	// signer is who must have signed the payload: the root itself, or the
+	// scoped key the root delegated to.
+	signer, scope := pub, (*Grant)(nil)
+	if sw.Grant != nil {
+		g, err := verifyGrant(pub, sw.Grant)
+		if err != nil {
+			return nil, err
+		}
+		gpub, err := ParsePublicKey(g.Pub, "key grant pub")
+		if err != nil {
+			return nil, err
+		}
+		signer, scope = gpub, g
+	}
 	sig, err := base64.StdEncoding.DecodeString(sw.Sig)
 	if err != nil {
 		return nil, fmt.Errorf("pointer sig: %v", err)
 	}
-	if !ed25519.Verify(pub, []byte(sw.Payload), sig) {
+	if len(signer) != ed25519.PublicKeySize {
+		return nil, fmt.Errorf("channel pointer: no usable release public key")
+	}
+	if !ed25519.Verify(signer, []byte(sw.Payload), sig) {
 		return nil, fmt.Errorf("channel pointer signature verification failed")
 	}
 	payload, err := base64.StdEncoding.DecodeString(sw.Payload)
@@ -290,6 +343,15 @@ func verifyPointer(pub ed25519.PublicKey, wrapper []byte, wantApp, wantChannel s
 	}
 	if err := validatePointer(&p, wantApp, wantChannel); err != nil {
 		return nil, err
+	}
+	if scope != nil {
+		// promoted_at, not the wall clock: adoption re-verifies every pass, so
+		// comparing expiry against now would make an expired grant take a
+		// running route's channel resolution dark long after the promotion it
+		// was meant to gate (spec §5).
+		if err := scope.allows(p.Channel, p.PromotedAt); err != nil {
+			return nil, fmt.Errorf("channel pointer %s/%s: %w", p.App, p.Channel, err)
+		}
 	}
 	return &p, nil
 }
@@ -538,7 +600,7 @@ func Promote(ctx context.Context, s Store, priv ed25519.PrivateKey, acct, app, c
 		}
 		next.Audit = prependCapped(e, old.Audit, auditMax)
 	}
-	wrapper, err := signPointer(priv, next)
+	wrapper, err := signPointer(RootSigner(priv), next)
 	if err != nil {
 		return err
 	}
@@ -742,7 +804,7 @@ func Rollback(ctx context.Context, s Store, priv ed25519.PrivateKey, acct, app, 
 		// erase how the channel got here either.
 		Audit: old.Audit,
 	}
-	wrapper, err := signPointer(priv, next)
+	wrapper, err := signPointer(RootSigner(priv), next)
 	if err != nil {
 		return err
 	}
