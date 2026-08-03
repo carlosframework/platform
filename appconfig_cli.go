@@ -271,10 +271,11 @@ func runEnvExecDelivery(args []string) {
 	}
 	if *environment != "" {
 		log.Fatal(`carlos env exec-delivery: -environment is refused — exec_delivery is APP-LEVEL ONLY, read from the ` +
-			"default bundle (config.json) alone. A named environment's manifest is never consulted for it (SyncExec " +
-			"ignores it there with a log, per the issue #18 design comment's \"config-that-lies\" rationale: the reader " +
-			"is the app's own supervisor, one program per app, not per-environment) — so setting it on one would " +
-			"silently do nothing useful. Omit -environment.")
+			"default bundle (config.json) alone. LoadMerged never carries this field from a named environment's " +
+			"manifest into anything the sync path reads — it builds its merged result from Vars alone — so it is not " +
+			"merely ignored there, it is structurally impossible for it to take effect there at all, per the issue #18 " +
+			"design comment's \"config-that-lies\" rationale: the reader is the app's own supervisor, one program per " +
+			"app, not per-environment. Omit -environment.")
 	}
 	var value string
 	switch fs.Arg(0) {
