@@ -125,7 +125,14 @@ func PassFilter(ctx context.Context, reg *registry.Registry, s Store, pub ed2551
 		if err != nil {
 			pointers[k] = nil // resolved-and-failed: don't retry per host
 			if errors.Is(err, os.ErrNotExist) {
-				fmt.Printf("  %s/%s/%s: channel has no release yet\n", k.acct, k.app, k.channel)
+				// SKIP, never abort: one app with no pointer must not stop
+				// every other app on the box from installing. Since the
+				// read-fallback was retired an app still on legacy keys lands
+				// here too, so the store's error is printed rather than
+				// swallowed — it names `accounts migrate -from legacy`, which
+				// is the difference between "nothing promoted yet" and "this
+				// deployment never migrated".
+				fmt.Printf("  %s/%s/%s: channel has no release yet (%v)\n", k.acct, k.app, k.channel, err)
 			} else {
 				fmt.Printf("  %s/%s/%s: channel pointer rejected: %v\n", k.acct, k.app, k.channel, err)
 			}
@@ -322,8 +329,7 @@ func ensureStaged(ctx context.Context, s Store, optDir, acct, app, ver string) e
 		// catches up.
 		return fmt.Errorf("release %s has no %s build — skipping", ver, adoptPlatform)
 	}
-	body, _, _, err := GetWithFallback(ctx, s,
-		ArtifactKey(acct, app, ver, art.File), LegacyArtifactKey(app, ver, art.File))
+	body, _, err := GetQualified(ctx, s, ArtifactKey(acct, app, ver, art.File))
 	if err != nil {
 		return fmt.Errorf("download %s: %w", ver, err)
 	}
