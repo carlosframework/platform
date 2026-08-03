@@ -15,10 +15,12 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io"
 	"mime/multipart"
 	"net/http"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -908,5 +910,225 @@ func TestAPIShipMemberGate(t *testing.T) {
 	}
 	if body != "404 page not found\n" {
 		t.Fatalf("ship as non-member body = %q, want the stdlib http.NotFound output", body)
+	}
+}
+
+// TestAPIShipTooManyParts: apiShipMaxBytes bounds bytes, not COUNT — a body
+// of nothing but tiny, validly-named parts would otherwise fit millions of
+// them in one small request. The ninth binary part (max is
+// apiShipMaxPartsBinary=8) is refused before it is ever read, and nothing
+// from this request reaches release.Ship: no manifest for this version
+// exists afterward.
+func TestAPIShipTooManyParts(t *testing.T) {
+	fx := newConsoleFixture(t)
+	now := time.Now()
+	if _, err := fx.st.CreateAppIn(OpsAccountID, "titogo", "paul@keymail.dev", now); err != nil {
+		t.Fatal(err)
+	}
+	token := cliToken(t, fx, "paul@keymail.dev", "code-ship-toomanyparts")
+
+	parts := []shipPart{metaPart(t, "abc1234", "binary")}
+	for i := 0; i < 9; i++ {
+		parts = append(parts, shipPart{name: fmt.Sprintf("part-%d", i), body: []byte("x")})
+	}
+	status, out := postShip(t, fx.ts.URL+"/api/cli/apps/bab/titogo/releases", token, parts)
+	if status != http.StatusBadRequest {
+		t.Fatalf("9-part ship = %d %v, want 400", status, out)
+	}
+	if _, err := release.GetManifest(context.Background(), fx.rel, release.OpsAccount, "titogo", "abc1234"); err == nil {
+		t.Fatalf("manifest exists after a refused too-many-parts ship, want none — nothing should reach release.Ship")
+	}
+}
+
+// TestAPIShipDuplicatePart: two parts claiming the same artifact name are
+// refused rather than letting the second silently win — both would
+// otherwise be charged against the byte and part-count budgets while only
+// the last one's bytes ever reached the manifest.
+func TestAPIShipDuplicatePart(t *testing.T) {
+	fx := newConsoleFixture(t)
+	now := time.Now()
+	if _, err := fx.st.CreateAppIn(OpsAccountID, "titogo", "paul@keymail.dev", now); err != nil {
+		t.Fatal(err)
+	}
+	token := cliToken(t, fx, "paul@keymail.dev", "code-ship-duplicate")
+
+	status, out := postShip(t, fx.ts.URL+"/api/cli/apps/bab/titogo/releases", token,
+		[]shipPart{
+			metaPart(t, "abc1234", "binary"),
+			{name: "linux-arm64", body: randomBytes(t, 32)},
+			{name: "linux-arm64", body: randomBytes(t, 32)},
+		})
+	if status != http.StatusBadRequest {
+		t.Fatalf("duplicate-named ship = %d %v, want 400", status, out)
+	}
+	if _, err := release.GetManifest(context.Background(), fx.rel, release.OpsAccount, "titogo", "abc1234"); err == nil {
+		t.Fatalf("manifest exists after a refused duplicate-part ship, want none")
+	}
+}
+
+// TestAPIShipTraversalRefusals: every part name that reads like an attempt
+// to escape the artifact's bucket-key segment is refused with 400, and — the
+// point of this test, not just its status code — none of them leave any
+// trace in the release store. Part names become bucket key segments via the
+// manifest (release.ArtifactKey joins them straight into the object path),
+// so this is path-traversal defense, not tidiness.
+func TestAPIShipTraversalRefusals(t *testing.T) {
+	fx := newConsoleFixture(t)
+	now := time.Now()
+	if _, err := fx.st.CreateAppIn(OpsAccountID, "titogo", "paul@keymail.dev", now); err != nil {
+		t.Fatal(err)
+	}
+	token := cliToken(t, fx, "paul@keymail.dev", "code-ship-traversal")
+	payload := randomBytes(t, 64)
+
+	cases := []struct {
+		name    string
+		version string
+		kind    string
+		part    string
+	}{
+		{"dotdot slash etc passwd", "trv00001", "binary", "../../etc/passwd"},
+		{"nested traversal under a valid-looking prefix", "trv00002", "binary", "linux-arm64/../../x"},
+		{"bare dotdot", "trv00003", "binary", ".."},
+		{"empty part name", "trv00004", "binary", ""},
+		{"static traversal", "trv00005", "static", "../site.tar.gz"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			status, out := postShip(t, fx.ts.URL+"/api/cli/apps/bab/titogo/releases", token,
+				[]shipPart{metaPart(t, c.version, c.kind), {name: c.part, body: payload}})
+			if status != http.StatusBadRequest {
+				t.Fatalf("%s = %d %v, want 400", c.name, status, out)
+			}
+			if _, err := release.GetManifest(context.Background(), fx.rel, release.OpsAccount, "titogo", c.version); err == nil {
+				t.Fatalf("%s: manifest exists for version %s, want none — release.Ship must never have been reached",
+					c.name, c.version)
+			}
+		})
+	}
+}
+
+// TestAPIShipImmutableConflict: re-shipping an already-shipped version with
+// DIFFERENT bytes is a permanent 409, not the generic 502 every other
+// release.Ship failure gets — a caller retrying a 502 would re-upload
+// forever and never learn this can't succeed. Re-shipping the exact same
+// bytes, by contrast, must stay a success: it is the one case release.Ship
+// itself calls idempotent, and a caller retrying a dropped connection needs
+// that retry to actually land.
+func TestAPIShipImmutableConflict(t *testing.T) {
+	fx := newConsoleFixture(t)
+	now := time.Now()
+	if _, err := fx.st.CreateAppIn(OpsAccountID, "titogo", "paul@keymail.dev", now); err != nil {
+		t.Fatal(err)
+	}
+	token := cliToken(t, fx, "paul@keymail.dev", "code-ship-immutable")
+	payload := randomBytes(t, 256)
+
+	status, out := postShip(t, fx.ts.URL+"/api/cli/apps/bab/titogo/releases", token,
+		[]shipPart{metaPart(t, "abc1234", "binary"), {name: "linux-arm64", body: payload}})
+	if status != http.StatusCreated {
+		t.Fatalf("first ship = %d %v", status, out)
+	}
+
+	different := randomBytes(t, 256)
+	status, out = postShip(t, fx.ts.URL+"/api/cli/apps/bab/titogo/releases", token,
+		[]shipPart{metaPart(t, "abc1234", "binary"), {name: "linux-arm64", body: different}})
+	if status != http.StatusConflict {
+		t.Fatalf("re-ship with different bytes = %d %v, want 409", status, out)
+	}
+	if !strings.Contains(str(t, out, "error"), "immutable") {
+		t.Fatalf("conflict error = %q, want it to name immutability", str(t, out, "error"))
+	}
+
+	status, out = postShip(t, fx.ts.URL+"/api/cli/apps/bab/titogo/releases", token,
+		[]shipPart{metaPart(t, "abc1234", "binary"), {name: "linux-arm64", body: payload}})
+	if status != http.StatusOK {
+		t.Fatalf("re-ship with identical bytes = %d %v, want 200 (idempotent, nothing created)", status, out)
+	}
+	if str(t, out, "result") != "shipped" || str(t, out, "version") != "abc1234" {
+		t.Fatalf("idempotent re-ship body = %v", out)
+	}
+}
+
+// TestAPIShipConcurrencyLimit: the rate limiter bounds requests over TIME,
+// but says nothing about how many run AT ONCE. Two ships already in flight
+// (each holding the server's ship semaphore while its body trickles in,
+// via an io.Pipe under the test's control) leave a third concurrent
+// request no room — it must be refused immediately with 429, not queued
+// behind either of the first two.
+func TestAPIShipConcurrencyLimit(t *testing.T) {
+	fx := newConsoleFixture(t)
+	now := time.Now()
+	if _, err := fx.st.CreateAppIn(OpsAccountID, "titogo", "paul@keymail.dev", now); err != nil {
+		t.Fatal(err)
+	}
+	token := cliToken(t, fx, "paul@keymail.dev", "code-ship-concurrency")
+
+	// A hook (same shape as cliNotified): signalled once a request has
+	// actually acquired shipSem, so this test waits on a real fact instead
+	// of racing the two background goroutines below with a sleep.
+	fx.srv.shipStarted = make(chan struct{}, 2)
+
+	var wg sync.WaitGroup
+	statuses := make([]int, 2)
+	var closers []func() error
+	for i := 0; i < 2; i++ {
+		pr, pw := io.Pipe()
+		closers = append(closers, pw.Close)
+		req, err := http.NewRequest(http.MethodPost, fx.ts.URL+"/api/cli/apps/bab/titogo/releases", pr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", "multipart/form-data; boundary=xshipboundaryx")
+		req.Header.Set("Authorization", "Bearer "+token)
+		wg.Add(1)
+		idx := i
+		go func() {
+			defer wg.Done()
+			res, err := http.DefaultClient.Do(req)
+			if err != nil {
+				statuses[idx] = -1
+				return
+			}
+			defer res.Body.Close()
+			io.Copy(io.Discard, res.Body)
+			statuses[idx] = res.StatusCode
+		}()
+	}
+
+	for i := 0; i < 2; i++ {
+		select {
+		case <-fx.srv.shipStarted:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for the first two ships to start (acquire shipSem)")
+		}
+	}
+
+	status, out := postShip(t, fx.ts.URL+"/api/cli/apps/bab/titogo/releases", token,
+		[]shipPart{metaPart(t, "abc1234", "binary"), {name: "linux-arm64", body: randomBytes(t, 64)}})
+	if status != http.StatusTooManyRequests {
+		t.Fatalf("third concurrent ship = %d %v, want 429", status, out)
+	}
+	if !strings.Contains(str(t, out, "error"), "in progress") {
+		t.Fatalf("third concurrent ship error = %q, want it to name the concurrency limit", str(t, out, "error"))
+	}
+
+	// Unblock the two held-open requests (each now sees an immediately-EOF
+	// body and is refused as an empty upload) so the test doesn't leak
+	// goroutines, and confirm they actually finish.
+	for _, c := range closers {
+		c()
+	}
+	done := make(chan struct{})
+	go func() { wg.Wait(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for the held-open ships to finish after closing their bodies")
+	}
+	for i, st := range statuses {
+		if st != http.StatusBadRequest {
+			t.Fatalf("held-open ship %d finished with status %d, want 400 (empty upload, once unblocked)", i, st)
+		}
 	}
 }

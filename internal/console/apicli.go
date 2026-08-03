@@ -343,6 +343,24 @@ func (s *Server) handleAPIRollback(w http.ResponseWriter, r *http.Request) {
 // covers today's binaries and a static site tarball in one request.
 var apiShipMaxBytes int64 = 256 << 20
 
+// apiShipMaxPartsStatic and apiShipMaxPartsBinary bound the NUMBER of file
+// parts a ship request may carry: one for a static release (the site.tar.gz
+// name alone), eight for a binary release (comfortably above today's
+// platform count). r.MultipartReader() has no stdlib cap on part count at all — that
+// cap exists only on mime/multipart's ReadForm (1000 parts), which
+// streaming deliberately opts out of. Without a check of our own, a body
+// full of tiny, validly-named parts fits millions of them inside
+// apiShipMaxBytes: each one a map entry on the console's heap, and — had it
+// ever gotten that far — one sequential putImmutable call per part inside
+// release.Ship until the ship context timed out, orphaning however many
+// artifact objects had already landed (Ship writes the manifest LAST by
+// design, so a killed run leaves bytes with no manifest naming them). This
+// check IS the part-count cap; nothing upstream provides one.
+const (
+	apiShipMaxPartsStatic = 1
+	apiShipMaxPartsBinary = 8
+)
+
 // targetRe validates a binary artifact's part NAME before it is used to
 // build a bucket key: release.ArtifactKey joins it straight into the object
 // path, so this check is path-traversal defense, not tidiness — a part
@@ -360,6 +378,53 @@ func shipMaxBytesRefused(w http.ResponseWriter, err error) bool {
 		return true
 	}
 	return false
+}
+
+// shipImmutableConflict reports whether err is release.Ship's refusal to
+// overwrite an existing version's object with DIFFERENT bytes — a
+// permanent conflict a retry can never fix, unlike every other error Ship
+// returns (a store/IO failure, which a retry might actually resolve).
+//
+// release.Ship/putImmutable (internal/release/release.go) expose no
+// sentinel or typed error for this specific case — the only signal
+// available is the literal wording putImmutable formats ("... already
+// exists with different content — refusing to overwrite an immutable
+// release object"), so this is a STRING match against release.go's current
+// wording, not a durable error-type check (errors.Is/As have nothing to
+// grab onto here). If that wording ever changes in release.go, this
+// silently stops firing and the conflict falls back to the 502 below —
+// worth revisiting if release.go ever grows a proper sentinel for it.
+//
+// validateManifest's errors also return from Ship along this same
+// unwrapped path, but none of its messages ("invalid app...", "invalid
+// kind...", "manifest has no artifacts", etc) contain this wording, so they
+// can never match here. They are unreachable in this branch for an
+// unrelated reason: every field validateManifest checks (app, version,
+// kind, artifact file names, sha256, size) was already validated by
+// handleAPIShip itself, using the same rules, before Ship was ever called.
+func shipImmutableConflict(err error) bool {
+	return strings.Contains(err.Error(), "already exists with different content")
+}
+
+// shipArtifactsMatch reports whether two artifact maps describe the exact
+// same shipped CONTENT — same file set, same bytes (by sha256+size) for
+// each. BuiltAt/BuiltBy are deliberately excluded: they are metadata, not
+// content, and both handleAPIShip and the direct `carlos ship` CLI path
+// stamp a fresh BuiltAt into every manifest they build, so comparing
+// manifests wholesale (as release.Ship's own putImmutable does,
+// byte-for-byte) would call a genuinely identical re-ship a conflict for a
+// reason no caller could ever avoid.
+func shipArtifactsMatch(a, b map[string]release.Artifact) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k, av := range a {
+		bv, ok := b[k]
+		if !ok || av.File != bv.File || av.SHA256 != bv.SHA256 || av.Size != bv.Size {
+			return false
+		}
+	}
+	return true
 }
 
 // handleAPIShip answers `carlos ship`: a multipart upload of one release's
@@ -394,6 +459,40 @@ func (s *Server) handleAPIShip(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, http.StatusTooManyRequests, "too many uploads — wait a while and try again")
 		return
 	}
+	// The rate limiter bounds requests over TIME; it says nothing about how
+	// many run AT ONCE. A ship holds a goroutine and a substantial buffer
+	// open for as long as the client trickles bytes in, so a handful of
+	// slow uploads in parallel is a resource-exhaustion path the counter
+	// above does nothing to close. Non-blocking: a full semaphore means
+	// "busy right now", answered immediately, rather than a request that
+	// queues indefinitely behind someone else's slow upload.
+	select {
+	case s.shipSem <- struct{}{}:
+		defer func() { <-s.shipSem }()
+	default:
+		jsonError(w, http.StatusTooManyRequests, "another ship is in progress — try again shortly")
+		return
+	}
+	if s.shipStarted != nil {
+		s.shipStarted <- struct{}{}
+	}
+
+	// Bounds the read side in TIME, not just in bytes: with no deadline, a
+	// client sending one byte a second could hold this goroutine (and
+	// whatever it has already buffered) open for hours — the semaphore
+	// above only bounds how many can do that at once, not for how long.
+	// http.ErrNotSupported is tolerated because some transports (test
+	// servers among them, in principle) don't implement the underlying
+	// deadline setter; the semaphore is still there as a backstop on those.
+	rc := http.NewResponseController(w)
+	if err := rc.SetReadDeadline(time.Now().Add(10 * time.Minute)); err != nil && !errors.Is(err, http.ErrNotSupported) {
+		log.Printf("console: api ship set read deadline: %v", err)
+	}
+	defer func() {
+		if err := rc.SetReadDeadline(time.Time{}); err != nil && !errors.Is(err, http.ErrNotSupported) {
+			log.Printf("console: api ship clear read deadline: %v", err)
+		}
+	}()
 
 	r.Body = http.MaxBytesReader(w, r.Body, apiShipMaxBytes)
 	mr, err := r.MultipartReader()
@@ -431,6 +530,10 @@ func (s *Server) handleAPIShip(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, http.StatusBadRequest, `invalid kind (want "binary" or "static")`)
 		return
 	}
+	maxParts := apiShipMaxPartsBinary
+	if meta.Kind == "static" {
+		maxParts = apiShipMaxPartsStatic
+	}
 
 	files := make(map[string][]byte)
 	artifacts := make(map[string]release.Artifact)
@@ -446,6 +549,16 @@ func (s *Server) handleAPIShip(w http.ResponseWriter, r *http.Request) {
 			jsonError(w, http.StatusBadRequest, "malformed multipart body")
 			return
 		}
+		// Checked before anything else touches this part — including its
+		// name, and certainly before io.ReadAll — because the cost this
+		// guards against is per-PART, not per-byte: a body of nothing but
+		// tiny, validly-named parts must be refused on the (maxParts+1)th
+		// one, not after buffering it.
+		if len(files) >= maxParts {
+			jsonError(w, http.StatusBadRequest,
+				fmt.Sprintf("too many file parts (max %d for a %s release)", maxParts, meta.Kind))
+			return
+		}
 		name := part.FormName()
 		if meta.Kind == "static" {
 			if name != "site.tar.gz" {
@@ -454,6 +567,16 @@ func (s *Server) handleAPIShip(w http.ResponseWriter, r *http.Request) {
 			}
 		} else if !targetRe.MatchString(name) {
 			jsonError(w, http.StatusBadRequest, "invalid artifact name "+name)
+			return
+		}
+		// A second part claiming a name already seen is refused rather than
+		// silently overwriting the first: both would otherwise be charged
+		// against apiShipMaxBytes and apiShipMaxPartsBinary/Static, but only
+		// the last one's bytes would ever reach the manifest — a caller
+		// deserves an error, not a release that quietly ships less than it
+		// paid to upload.
+		if _, dup := files[name]; dup {
+			jsonError(w, http.StatusBadRequest, "duplicate artifact part "+name)
 			return
 		}
 		b, err := io.ReadAll(part)
@@ -491,11 +614,56 @@ func (s *Server) handleAPIShip(w http.ResponseWriter, r *http.Request) {
 	// short strings.
 	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Minute)
 	defer cancel()
+
+	// A version's objects are immutable once shipped, but BOTH callers that
+	// build a manifest like this one (this handler and the direct `carlos
+	// ship` CLI path) stamp BuiltAt with a fresh time.Now() on every
+	// invocation. Comparing the freshly-marshaled manifest byte-for-byte
+	// against whatever release.Ship's own putImmutable finds already
+	// stored — which is exactly what it does — would make a genuinely
+	// identical re-ship register as a "different content" conflict for a
+	// reason no caller could ever avoid: its OWN timestamp. Comparing
+	// ARTIFACTS here first — content, not metadata — is what makes
+	// re-shipping the exact same bytes twice actually succeed instead of
+	// permanently wedging on its own BuiltAt.
+	if existing, gerr := release.GetManifest(ctx, s.cfg.Releases, acct.Sqid, app, ver); gerr == nil {
+		if !shipArtifactsMatch(existing.Artifacts, artifacts) {
+			jsonError(w, http.StatusConflict,
+				"version "+ver+" was already shipped with different content — versions are immutable; ship under a new version")
+			return
+		}
+		// Identical content already shipped: answer success without
+		// writing anything — calling release.Ship again would only
+		// rediscover this the slow way, and would in fact trip its OWN
+		// manifest-level putImmutable conflict (see above), since BuiltAt
+		// drifts every call even when the artifacts don't. 200, not 201:
+		// nothing was created by this request.
+		out := make(map[string]any, len(existing.Artifacts))
+		for name, a := range existing.Artifacts {
+			out[name] = map[string]any{"sha256": a.SHA256, "size": a.Size}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"result": "shipped", "version": ver, "artifacts": out,
+		})
+		return
+	}
+
 	if err := release.Ship(ctx, s.cfg.Releases, acct.Sqid, m, files); err != nil {
 		log.Printf("console: api ship %s %s: %v", app, ver, err)
-		// The store failed, not the caller: a 502, matching the other doors'
-		// convention that a bucket-side error is never described to the
-		// caller in bucket-side terms.
+		if shipImmutableConflict(err) {
+			// A permanent conflict, not a transient one: reachable when this
+			// raced against another ship of the same version (the
+			// GetManifest check above is not atomic with the Ship call
+			// below), not through the common path above. Retrying this
+			// exact request will never succeed, so it gets its own status
+			// rather than the retry-flavored 502 below.
+			jsonError(w, http.StatusConflict,
+				"version "+ver+" was already shipped with different content — versions are immutable; ship under a new version")
+			return
+		}
+		// Anything else is the store failing, not the caller: a 502,
+		// matching the other doors' convention that a bucket-side error is
+		// never described to the caller in bucket-side terms.
 		jsonError(w, http.StatusBadGateway, "could not store the release — try again")
 		return
 	}

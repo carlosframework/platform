@@ -120,6 +120,22 @@ type Server struct {
 	// notification attempt. Tests only — the send is off the request
 	// goroutine, and a test that asserted on it without this would be racing.
 	cliNotified chan struct{}
+	// shipSem bounds how many `carlos ship` uploads (apicli.go,
+	// handleAPIShip) may run AT ONCE, as opposed to s.cli.ship, which
+	// bounds them over TIME. A rate limiter is a counter; it says nothing
+	// about concurrency, and a ship holds a goroutine plus a substantial
+	// buffer open for as long as the client trickles bytes in — a handful
+	// of slow uploads run in parallel is a resource-exhaustion path the
+	// counter alone does nothing to close. Always initialized (never nil):
+	// unlike cliNotified below this is load-bearing in production, not a
+	// test hook.
+	shipSem chan struct{}
+	// shipStarted, when non-nil, is signalled after a ship request
+	// acquires shipSem, before it does any (possibly slow, possibly
+	// blocking) reading of the request body. Tests only, same reasoning as
+	// cliNotified: without this a test racing to fill shipSem would have no
+	// way to know the earlier requests actually hold it yet.
+	shipStarted chan struct{}
 }
 
 // NewServer wires a server over an opened Store, loading (or minting) the
@@ -140,6 +156,11 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 		instances: newInstanceFetcher(cfg.AppClient, cfg.AppScheme),
 		secure:    strings.HasPrefix(cfg.Origin, "https://"),
 		cli:       newCLILimits(),
+		// Two concurrent ships at a time: roomy for one operator's CI plus a
+		// human running `carlos ship` by hand, tight enough that a fleet of
+		// slow-loris uploads against a stolen or shared token can't pile up
+		// goroutines and buffers without bound.
+		shipSem: make(chan struct{}, 2),
 	}
 	s.mux.HandleFunc("GET /{$}", s.handleHome)
 	s.mux.HandleFunc("POST /auth/continue", s.handleContinue)
