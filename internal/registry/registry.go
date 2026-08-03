@@ -69,6 +69,25 @@ type Route struct {
 	// rebuilds is not one this verb should be handing an operator.
 	Environment string
 
+	// Caps is the OPERATOR-granted capability tokens for this route ON THIS
+	// BOX: comma-separated and canonically sorted, so "port:25,host-role"
+	// normalises to "host-role,port:25" (the vocabulary and the formatter are
+	// internal/caps' Grants — this column's only reader and writer). Default
+	// '' = nothing granted = today's behaviour for every row already on every
+	// box.
+	//
+	// Written ONLY by SetCaps, behind `carlos route -grant/-revoke`. A
+	// manifest DECLARES `ports`/`host_role`; nothing materializes until an
+	// operator has granted it here, on this box — which is the whole point of
+	// the column living in the registry, where no tenant can write (see
+	// docs/superpowers/specs/2026-08-03-app-capabilities-design.md §2, §7).
+	// Upsert preserves a non-empty existing value for the same reason it
+	// preserves Environment; see its doc comment.
+	//
+	// Deliberately NOT in Fingerprint(): grants change unit shape, not
+	// routing, and the edge has no reason to reload for one.
+	Caps string
+
 	Hibernate   bool
 	Canary      bool
 	Replication string // "" | "stream" | "batched" | "daily"
@@ -179,6 +198,7 @@ CREATE TABLE IF NOT EXISTS routes (
 		`ALTER TABLE routes ADD COLUMN cert_expires_at INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE routes ADD COLUMN account TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE routes ADD COLUMN environment TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE routes ADD COLUMN caps TEXT NOT NULL DEFAULT ''`,
 	} {
 		if _, err := r.sql.Exec(stmt); err != nil && !strings.Contains(err.Error(), "duplicate column") {
 			return err
@@ -341,10 +361,16 @@ func (r *Registry) Accounts() ([]Account, error) {
 	return out, rows.Err()
 }
 
+// routeCols is the column list every route read and the one route write
+// share — 28 names, in this exact order. scanRoute's destinations, Upsert's
+// placeholder row and Upsert's argument list all count from here: adding a
+// column means adding it in FOUR places, and a miscount is a silent column
+// shift rather than an error (TestUpsertRoundTripsAllColumns is what catches
+// one).
 const routeCols = `host, slug, kind, socket, addr, status, last_error, db_path,
 version, prev_version, app, pool, region, channel, hibernate, canary,
 replication, next_due, backing, status_named, platform, dns_status,
-dns_checked_at, cert_expires_at, account, environment, created_at`
+dns_checked_at, cert_expires_at, account, environment, caps, created_at`
 
 func scanRoute(scan func(...any) error) (Route, error) {
 	var t Route
@@ -353,7 +379,7 @@ func scanRoute(scan func(...any) error) (Route, error) {
 		&t.LastError, &t.DBPath, &t.Version, &t.PrevVersion, &t.App, &t.Pool,
 		&t.Region, &t.Channel, &hib, &can, &t.Replication, &t.NextDue, &t.Backing,
 		&sn, &plat, &t.DNSStatus, &t.DNSCheckedAt, &t.CertExpiresAt, &t.Account,
-		&t.Environment, &t.CreatedAt)
+		&t.Environment, &t.Caps, &t.CreatedAt)
 	t.Hibernate = hib != 0
 	t.Canary = can != 0
 	t.StatusNamed = sn != 0
@@ -413,9 +439,10 @@ func (r *Registry) Delete(host string) error {
 	return err
 }
 
-// Upsert inserts or updates a route by host. One column is deliberately not
-// a plain overwrite: `environment` keeps the existing row's value when the
-// incoming Route carries the zero value (2026-08-02 review, IMPORTANT 3).
+// Upsert inserts or updates a route by host. Two columns are deliberately not
+// a plain overwrite: `environment` and `caps` keep the existing row's value
+// when the incoming Route carries the zero value (2026-08-02 review,
+// IMPORTANT 3, and the same lesson applied to grants).
 // Every full-row Upsert caller — `carlos add` and the domains reconciler's
 // two mint paths — builds its Route without knowing anything about
 // environment bindings, so a plain excluded.environment silently unbound a
@@ -424,6 +451,14 @@ func (r *Registry) Delete(host string) error {
 // explicit non-empty value still wins, and clearing goes through
 // SetEnvironment (what `carlos route -environment -` calls), which is the
 // only place a clear is ever intended.
+//
+// `caps` is the same shape of bug with a worse blast radius: no full-row
+// Upsert caller knows anything about grants either, so a plain excluded.caps
+// would silently REVOKE an operator's `port:25` the next time `carlos add`
+// re-ran or the domains reconciler re-minted the row — a capability
+// disappearing on a re-add nobody connected to it, hours later, when the
+// converge pass next ran. Revoking has exactly one door, SetCaps, behind
+// `carlos route -revoke`.
 func (r *Registry) Upsert(t Route) error {
 	if t.CreatedAt == 0 {
 		t.CreatedAt = time.Now().Unix()
@@ -442,7 +477,7 @@ func (r *Registry) Upsert(t Route) error {
 	}
 	_, err := r.sql.Exec(`
 INSERT INTO routes (`+routeCols+`)
-VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 ON CONFLICT(host) DO UPDATE SET
   slug=excluded.slug, kind=excluded.kind, socket=excluded.socket,
   addr=excluded.addr, status=excluded.status, last_error=excluded.last_error,
@@ -455,12 +490,13 @@ ON CONFLICT(host) DO UPDATE SET
   platform=excluded.platform, dns_status=excluded.dns_status,
   dns_checked_at=excluded.dns_checked_at,
   cert_expires_at=excluded.cert_expires_at, account=excluded.account,
-  environment=CASE WHEN excluded.environment = '' THEN routes.environment ELSE excluded.environment END`,
+  environment=CASE WHEN excluded.environment = '' THEN routes.environment ELSE excluded.environment END,
+  caps=CASE WHEN excluded.caps = '' THEN routes.caps ELSE excluded.caps END`,
 		t.Host, t.Slug, t.Kind, t.Socket, t.Addr, t.Status, t.LastError,
 		t.DBPath, t.Version, t.PrevVersion, t.App, t.Pool, t.Region, t.Channel,
 		b2i(t.Hibernate), b2i(t.Canary), t.Replication, t.NextDue, t.Backing,
 		b2i(t.StatusNamed), b2i(t.Platform), t.DNSStatus, t.DNSCheckedAt,
-		t.CertExpiresAt, t.Account, t.Environment, t.CreatedAt)
+		t.CertExpiresAt, t.Account, t.Environment, t.Caps, t.CreatedAt)
 	return err
 }
 
@@ -481,6 +517,59 @@ func (r *Registry) SetAccount(host, account string) error {
 // is the one setter a human types a hostname into directly.
 func (r *Registry) SetChannel(host, channel string) error {
 	res, err := r.sql.Exec(`UPDATE routes SET channel = ? WHERE host = ?`, channel, host)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return fmt.Errorf("no route for host %q", host)
+	}
+	return nil
+}
+
+// SetCaps writes a route's operator-granted capability tokens — the ONLY
+// writer of that column, and deliberately the only one: `carlos route
+// -grant/-revoke` is the operator's door to a transfer of box authority, and
+// a second writer (a full-row Upsert, a reconcile pass) would be a way for a
+// grant to appear or disappear without anyone typing it. Callers pass the
+// canonical value caps.Grant/caps.Revoke returned; this setter validates
+// nothing, exactly as SetChannel validates no channel name — the rails live
+// at the door.
+//
+// Same contract and same rationale as SetChannel: a narrow UPDATE (so it
+// cannot clobber a concurrent SetVersions or SetNextDue), and an error when
+// no row matched, because a human types a hostname into this one directly
+// and a silent no-op on a typo would be worse than a refusal.
+func (r *Registry) SetCaps(host, caps string) error {
+	res, err := r.sql.Exec(`UPDATE routes SET caps = ? WHERE host = ?`, caps, host)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return fmt.Errorf("no route for host %q", host)
+	}
+	return nil
+}
+
+// SetDBPath stamps a route's database path narrowly. The converge pass uses
+// it to teach ops.FleetDBs (the box-wide litestream unit's config generator)
+// where a `data.replicate: platform` app's databases actually live, instead
+// of depending on an operator having remembered `-db` at `carlos add` — the
+// manifest names the database FILES, the platform knows the state directory,
+// and this is where the two meet.
+//
+// Errors on an unmatched host, like SetChannel and SetCaps: the caller is a
+// pass that has just read the row, so "the row is gone" is a race worth
+// reporting rather than swallowing.
+func (r *Registry) SetDBPath(host, path string) error {
+	res, err := r.sql.Exec(`UPDATE routes SET db_path = ? WHERE host = ?`, path, host)
 	if err != nil {
 		return err
 	}
