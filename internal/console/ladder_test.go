@@ -360,6 +360,63 @@ func TestLadderShowsGrantedCapabilities(t *testing.T) {
 	}
 }
 
+// TestLadderGrantedCapabilitiesNeverCrossAccounts is the scoped guard from the
+// 2026-08-03 review (I4). Assemble groups routes by app NAME with no account
+// filter, and app names are unique per ACCOUNT rather than globally
+// (Store.AppAccounts) — so two accounts each owning an app called "kass" both
+// land in one AppView, and every per-route field rides that bleed. Grants are
+// the sharpest thing to ride it: "granted: port:587, host-role" says which
+// privileged port and which slice of the box's own authority an operator has
+// handed ANOTHER tenant's route.
+//
+// The rest of the bleed (the row itself, its environment chip, its prod-wired
+// badge) is pre-existing and stays until Assemble takes a real account filter.
+// This pins the one field that was never allowed to cross: A's page renders
+// its OWN grants and carries nothing of B's, by any spelling.
+func TestLadderGrantedCapabilitiesNeverCrossAccounts(t *testing.T) {
+	fx := newConsoleFixture(t)
+	if err := fx.st.CreateAccount(42, "cdef", "Rival", "rival@keymail.dev", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fx.st.CreateAppIn(42, "kass", "rival@keymail.dev", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	// paul's own route, with a grant of its own — the guard must not silence
+	// the render it was added for.
+	fx.addRoute(t, registry.Route{Host: "mx.kass.carlosapp.dev", Kind: "instance", Status: "ready",
+		Version: "v1", App: "kass", Channel: "stable", Caps: "port:25", Addr: "127.0.0.1:9014"})
+	// Same app name, another account, paul is not a member of it. Distinct
+	// tokens, so a leak cannot hide behind paul's own.
+	fx.addRoute(t, registry.Route{Host: "rival.kass.example.com", Kind: "instance", Status: "ready",
+		Version: "v1", App: "kass", Channel: "stable", Account: "cdef",
+		Caps: "host-role,port:587", Addr: "127.0.0.1:9015"})
+
+	c := signInPaul(t, fx)
+	_, _, body := get(t, c, fx.u("/apps/kass"))
+
+	block := rungBlock(t, body, "stable")
+	own := routeLine(t, block, "mx.kass.carlosapp.dev")
+	if !strings.Contains(own, "granted: port:25") {
+		t.Errorf("the viewing account's OWN grants stopped rendering:\n%s", own)
+	}
+	// Anywhere on the page, not just in the rival's own row: the tokens
+	// themselves are the secret, and where they are printed does not change
+	// that. (host-role is deliberately not asserted on — paul's fixture is
+	// free to grant it too; the port is the unambiguous sentinel.)
+	if strings.Contains(body, "port:587") {
+		t.Fatalf("the app page leaked another account's grant:\n%s", block)
+	}
+	// The rival's row itself is still expected on the page (the pre-existing
+	// grouping bleed above); it must simply carry no granted: line. Tolerant of
+	// the row being gone entirely, which is what the follow-up account filter
+	// will do — that is also no leak.
+	for _, li := range strings.Split(block, "<li") {
+		if strings.Contains(li, ">rival.kass.example.com</a>") && strings.Contains(li, "granted:") {
+			t.Fatalf("another account's route rendered a granted: line:\n%s", li)
+		}
+	}
+}
+
 // Visibility, not permission (spec §5): a member sees the same environment
 // and prod-wired chrome an owner does. Only the promote control is
 // owner-gated — see TestLadderPromoteControlIsOwnerOnly.
