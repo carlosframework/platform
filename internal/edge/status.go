@@ -9,7 +9,10 @@
 //
 // The same host also publishes open ledgers (internal/ledger) under
 // /ledgers/<sqid>/<app>/..., path-for-key, gated per app by that app's
-// opt-in manifest — see serveLedger.
+// opt-in manifest, plus the human-facing pages that browse them — see
+// serveLedger. The viewer's own assets (ledgers.html via serveLedgerAsset,
+// ledgers.css via statusRoutes) are published objects like the fleet page's,
+// not tenant content.
 package edge
 
 import (
@@ -30,9 +33,33 @@ import (
 )
 
 // ledgerPrefix is the one path prefix on the status host that is NOT the
-// fixed three-object menu: open ledgers (internal/ledger) are served from
-// here, path-for-key, gated per app by that app's opt-in manifest.
-const ledgerPrefix = "/ledgers/"
+// fixed object menu: open ledgers (internal/ledger) are served from here,
+// path-for-key, gated per app by that app's opt-in manifest. ledgerRoot is
+// the same branch's bare discovery path — path.Clean folds "/ledgers/" into
+// "/ledgers", so the prefix test alone would never see it.
+const (
+	ledgerPrefix = "/ledgers/"
+	ledgerRoot   = "/ledgers"
+)
+
+// The human-facing half of the ledger branch. ONE published HTML shell serves
+// every ledger page (/ledgers, /ledgers/<sqid>/<app>, and .../<ledger>); the
+// shell reads location.pathname and fetches the JSON objects itself. That is
+// why serving pages for N apps costs one cached asset read per TTL rather
+// than one key per app, and why there is no per-app page key to invalidate.
+//
+// ledgerIndexSegment is the discovery index, published under status/ (so the
+// publisher keeps its "only ever writes under status/" invariant) and served
+// here so a reader finds it beside the chains. It makes "index.json" a
+// RESERVED segment in the ACCOUNT position — harmless, because sqid alphabets
+// are alphanumeric: no real account can be named "index.json", so no account
+// can ever be shadowed by it.
+const (
+	ledgerPageKey      = "status/ledgers.html"
+	ledgerPageCT       = "text/html; charset=utf-8"
+	ledgerIndexSegment = "index.json"
+	ledgerIndexKey     = "status/ledgers-index.json"
+)
 
 // statusCacheTTL is how long a fetched status object is trusted before the
 // handler re-reads the store — mirrors staticRecheck's "trust briefly, then
@@ -40,19 +67,25 @@ const ledgerPrefix = "/ledgers/"
 // 5 minutes (PublishFleet's publish cadence per the design spec).
 const statusCacheTTL = 60 * time.Second
 
-// statusRoutes is the fleet status page's fixed, allowlisted menu: the
-// public path a browser requests, mapped to the bucket key PublishFleet
-// wrote it under and the Content-Type to serve it with. Unlike static.go's
-// staticSite (an arbitrary extracted file tree), the status route never
-// serves anything outside this map — a request for any other path 404s,
-// same as an unlisted key would on a real file server.
+// statusRoutes is the status page's fixed, allowlisted menu: the public path
+// a browser requests, mapped to the bucket key the publisher wrote it under
+// and the Content-Type to serve it with. Unlike static.go's staticSite (an
+// arbitrary extracted file tree), the status route never serves anything
+// outside this map — a request for any other path 404s, same as an unlisted
+// key would on a real file server.
+//
+// /ledgers.css is the ledger viewer's stylesheet (internal/status's
+// PublishLedgers). It is a publisher asset like the other four, not tenant
+// content, so it belongs here and not behind the manifest gate — and it is a
+// DIFFERENT path from the /ledgers/ prefix, so the two never overlap.
 var statusRoutes = map[string]struct {
 	key   string
 	ctype string
 }{
-	"/":           {"status/index.html", "text/html; charset=utf-8"},
-	"/fleet.json": {"status/fleet.json", "application/json"},
-	"/status.css": {"status/status.css", "text/css; charset=utf-8"},
+	"/":            {"status/index.html", "text/html; charset=utf-8"},
+	"/fleet.json":  {"status/fleet.json", "application/json"},
+	"/status.css":  {"status/status.css", "text/css; charset=utf-8"},
+	"/ledgers.css": {"status/ledgers.css", "text/css; charset=utf-8"},
 }
 
 // statusCached is one fetched-and-cached bucket object.
@@ -154,7 +187,7 @@ func (h *statusHandler) markMiss(key string) {
 
 func (h *statusHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	p := path.Clean(r.URL.Path)
-	if strings.HasPrefix(p, ledgerPrefix) {
+	if p == ledgerRoot || strings.HasPrefix(p, ledgerPrefix) {
 		h.serveLedger(w, r, p)
 		return
 	}
@@ -176,6 +209,23 @@ func (h *statusHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // serveLedger maps /ledgers/<sqid>/<app>/... 1:1 onto the bucket key — that
 // identity is what lets `carlos ledger verify -url` walk a public chain over
 // HTTPS with the very keys the store uses, no URL scheme to keep in sync.
+//
+// The branch serves two kinds of thing, dispatched in this order:
+//
+//	/ledgers                                    discovery page   ungated
+//	/ledgers/index.json                         discovery index  ungated
+//	/ledgers/<sqid>                             404              —
+//	/ledgers/<sqid>/<app>/… a ledgerShape       the object       manifest (+ allowlist)
+//	/ledgers/<sqid>/<app>                       app page         manifest
+//	/ledgers/<sqid>/<app>/<ledger>              chain page       manifest + allowlist
+//	anything else                               404              —
+//
+// OBJECT shapes are resolved before PAGE shapes so a published object can
+// never be reinterpreted as a page. The two ungated shapes serve publisher-
+// built objects from under status/ whose contents are, by construction, only
+// what the publisher already chose to publish; every other shape passes the
+// same manifest gate, through the same negative cache, as the JSON it wraps,
+// so a page URL is never a cheaper existence oracle than an object URL.
 //
 // Everything here is fail-closed: the ONLY way to get a body out of this
 // handler is an app whose manifest reads, parses, says public:true, and —
@@ -224,22 +274,51 @@ func (h *statusHandler) serveLedger(w http.ResponseWriter, r *http.Request, p st
 	// has resolved it out of the /ledgers/ prefix entirely, never reaches
 	// this function at all).
 	parts := strings.Split(strings.TrimPrefix(p, "/"), "/") // ["ledgers", sqid, app, ...]
-	if len(parts) < 4 {
-		http.NotFound(w, r)
-		return
-	}
 	for _, seg := range parts {
 		if seg == "" || seg == "." || seg == ".." {
 			http.NotFound(w, r)
 			return
 		}
 	}
-	obj, ok := ledgerShape(parts[3:])
-	if !ok {
+
+	// The two UNGATED shapes, taken before any account/app is read out of the
+	// path. Both serve a publisher-built object from under status/, whose
+	// contents are by construction only what the publisher already chose to
+	// publish — so gating them would gate nothing (ruling 10).
+	switch {
+	case len(parts) == 1: // /ledgers — path.Clean folds /ledgers/ into this
+		h.serveLedgerAsset(w, r, ledgerPageKey, ledgerPageCT)
+		return
+	case len(parts) == 2 && parts[1] == ledgerIndexSegment: // /ledgers/index.json
+		h.serveLedgerAsset(w, r, ledgerIndexKey, "application/json")
+		return
+	case len(parts) < 3:
+		// /ledgers/<sqid>. There is no account-level shape, page or object:
+		// serving one would answer "does this account exist" in the single
+		// path position that sits ABOVE every manifest gate.
 		http.NotFound(w, r)
 		return
 	}
+
 	sqid, app := parts[1], parts[2]
+	rest := parts[3:]
+	// OBJECT shapes are decided BEFORE page shapes, so a published object can
+	// never be reinterpreted as a page: ledgers.json stays the app's JSON
+	// index rather than becoming a page for a ledger named "ledgers.json"
+	// (which ValidName rejects anyway — no ledger name contains a dot).
+	obj, isObject := ledgerShape(rest)
+	// pageLedger is the chain a page request is for, "" for the app page.
+	pageLedger := ""
+	if !isObject {
+		switch {
+		case len(rest) == 0: // /ledgers/<sqid>/<app> — the app page
+		case len(rest) == 1 && ledger.ValidName(rest[0]): // .../<ledger> — the chain page
+			pageLedger = rest[0]
+		default:
+			http.NotFound(w, r)
+			return
+		}
+	}
 
 	// The negative half of the gate, checked BEFORE the store: a miss is
 	// never recorded by get (it only caches successful reads), and
@@ -273,6 +352,20 @@ func (h *statusHandler) serveLedger(w http.ResponseWriter, r *http.Request, p st
 		http.NotFound(w, r)
 		return
 	}
+	if !isObject {
+		// Page shapes, gated exactly like the objects beside them (ruling
+		// 10): a page URL must never be a cheaper existence oracle than the
+		// JSON it wraps. public:true is the whole gate at the app level; a
+		// chain page also needs the allowlist, because "this app is public"
+		// must not confirm which chains it accrues privately.
+		if pageLedger != "" && !slices.Contains(m.Ledgers, pageLedger) {
+			http.NotFound(w, r)
+			return
+		}
+		h.serveLedgerAsset(w, r, ledgerPageKey, ledgerPageCT)
+		return
+	}
+
 	// obj.ledger is "" only for ledgers.json, the app's OWN published index,
 	// which the app is publishing by setting public:true. Everything else
 	// names a ledger and must be on the allowlist.
@@ -313,6 +406,45 @@ func (h *statusHandler) serveLedger(w http.ResponseWriter, r *http.Request, p st
 		return
 	}
 	w.Header().Set("Content-Type", ctype)
+	w.Write(body)
+}
+
+// serveLedgerAsset serves one publisher-built asset of the ledger branch: the
+// viewer shell (every human-facing ledger path) or the discovery index.
+//
+// The key is a CONSTANT, never derived from the request path. That is what
+// makes every page shape traversal-proof by construction — a page URL selects
+// WHICH GATE applies, never which object comes back — and it is why serving
+// pages for N apps is one cached asset read per TTL rather than one key per
+// app.
+//
+// Both assets are in the MUTABLE cache class: the lease holder republishes
+// them on every 5-minute pass, so they ride h.get's 60s TTL and go out with
+// NO Cache-Control, exactly like HEAD.json. A year-long immutable header here
+// would strand a reader on an old viewer with no way to invalidate it.
+//
+// Size discipline: h.get bounds its cache by EXISTENCE, not by bytes (it
+// records an entry only after a successful read of a key that exists), and
+// these are two fixed keys. The discovery index is the largest object on the
+// branch — a few MiB at the publisher's 1024-app cap — but it is one entry,
+// refreshed once per TTL, that no prober can multiply, which is the same
+// bargain fleet.json already makes. The unbounded object set (entries, blobs)
+// stays uncached, below.
+//
+// A missing or unreadable asset is the branch's usual bare 404, not the fleet
+// page's 503: the "nothing honest left to serve" contract belongs to the
+// fleet page's own objects, and a status host that has not published ledgers
+// yet simply has no ledger pages.
+func (h *statusHandler) serveLedgerAsset(w http.ResponseWriter, r *http.Request, key, ctype string) {
+	body, ct, err := h.get(r.Context(), key, ctype)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	// Same reason as the object shapes: this origin also serves arbitrary
+	// tenant bytes, so every response on the branch pins its declared type.
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Content-Type", ct)
 	w.Write(body)
 }
 
