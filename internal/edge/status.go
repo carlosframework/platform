@@ -6,18 +6,30 @@
 // publish cycle (no signed, versioned channel pointer to resolve), so there
 // is no "which version" question — just "read the key, cache it briefly,
 // serve it, and don't fall over when the bucket hiccups."
+//
+// The same host also publishes open ledgers (internal/ledger) under
+// /ledgers/<sqid>/<app>/..., path-for-key, gated per app by that app's
+// opt-in manifest — see serveLedger.
 package edge
 
 import (
 	"context"
+	"encoding/json"
 	"log"
 	"net/http"
 	"path"
+	"strings"
 	"sync"
 	"time"
 
+	"github.com/carlosframework/platform/internal/ledger"
 	"github.com/carlosframework/platform/internal/release"
 )
+
+// ledgerPrefix is the one path prefix on the status host that is NOT the
+// fixed three-object menu: open ledgers (internal/ledger) are served from
+// here, path-for-key, gated per app by that app's opt-in manifest.
+const ledgerPrefix = "/ledgers/"
 
 // statusCacheTTL is how long a fetched status object is trusted before the
 // handler re-reads the store — mirrors staticRecheck's "trust briefly, then
@@ -91,7 +103,12 @@ func newStatusHandler(store release.Store) *statusHandler {
 }
 
 func (h *statusHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	rt, ok := statusRoutes[path.Clean(r.URL.Path)]
+	p := path.Clean(r.URL.Path)
+	if strings.HasPrefix(p, ledgerPrefix) {
+		h.serveLedger(w, r, p)
+		return
+	}
+	rt, ok := statusRoutes[p]
 	if !ok {
 		http.NotFound(w, r)
 		return
@@ -104,6 +121,93 @@ func (h *statusHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", ctype)
 	w.Write(body)
+}
+
+// serveLedger maps /ledgers/<sqid>/<app>/... 1:1 onto the bucket key — that
+// identity is what lets `carlos ledger verify -url` walk a public chain over
+// HTTPS with the very keys the store uses, no URL scheme to keep in sync.
+//
+// Everything here is fail-closed: the ONLY way to get a body out of this
+// handler is an app whose manifest reads, parses, and says public:true. No
+// manifest, an unreadable one, an unparseable one, or public:false all end
+// in the same plain 404 as an app that was never created — a caller must
+// not be able to probe which apps exist, let alone which have ledgers. A
+// missing object under a public app is a 404 too: the 503 "nothing honest
+// left to serve" contract above belongs to the fleet page's own three
+// objects, which are the page, not arbitrary reads.
+//
+// The manifest read rides the same per-key cache as everything else, so
+// revoking public takes at most one TTL — and, symmetrically, a cached
+// public manifest keeps serving through a store outage exactly like any
+// other cached object (see get's stale-on-error half).
+func (h *statusHandler) serveLedger(w http.ResponseWriter, r *http.Request, p string) {
+	// path.Clean above already collapsed dot and empty segments; re-check
+	// them anyway, because this is the one place where a public request
+	// chooses the bucket key and "the cleaner surely handled it" is how
+	// traversal bugs get written. Note ServeHTTP sees the DECODED path, so
+	// %2e%2e arrives here as ".." and dies on this check (or, once Clean
+	// has resolved it out of the /ledgers/ prefix entirely, never reaches
+	// this function at all).
+	parts := strings.Split(strings.TrimPrefix(p, "/"), "/") // ["ledgers", sqid, app, ...]
+	if len(parts) < 4 {
+		http.NotFound(w, r)
+		return
+	}
+	for _, seg := range parts {
+		if seg == "" || seg == "." || seg == ".." {
+			http.NotFound(w, r)
+			return
+		}
+	}
+	if !ledgerServable(parts[3:]) {
+		http.NotFound(w, r)
+		return
+	}
+	sqid, app := parts[1], parts[2]
+
+	mb, _, err := h.get(r.Context(), ledger.ManifestKey(sqid, app), "application/json")
+	if err != nil {
+		http.NotFound(w, r) // fail-closed: no readable manifest = not public
+		return
+	}
+	var m ledger.Manifest
+	if err := json.Unmarshal(mb, &m); err != nil || !m.Public {
+		http.NotFound(w, r)
+		return
+	}
+
+	key := strings.TrimPrefix(p, "/")
+	ctype := "application/json"
+	if !strings.HasSuffix(key, ".json") {
+		ctype = "application/octet-stream" // blobs are opaque bytes
+	}
+	body, ctype, err := h.get(r.Context(), key, ctype)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	w.Header().Set("Content-Type", ctype)
+	w.Write(body)
+}
+
+// ledgerServable is the object-shape allowlist inside one app's ledger
+// subtree, given the path segments AFTER ledgers/<sqid>/<app>/. The ledger
+// primitive writes exactly four shapes (internal/ledger/ledger.go's key
+// builders) and the edge publishes exactly those: living under a public
+// app's prefix is not, by itself, a reason to hand an object to the
+// internet. Same allowlist spirit as statusRoutes, one level down.
+func ledgerServable(rest []string) bool {
+	switch {
+	case len(rest) == 1: // ledgers/<sqid>/<app>/ledgers.json
+		return rest[0] == "ledgers.json"
+	case len(rest) == 2: // .../<ledger>/HEAD.json
+		return rest[1] == "HEAD.json"
+	case len(rest) == 3 && rest[1] == "entries": // .../<ledger>/entries/<ts>-<sha>.json
+		return strings.HasSuffix(rest[2], ".json")
+	case len(rest) == 3 && rest[1] == "blobs": // .../<ledger>/blobs/<sha>
+		return true
+	}
+	return false
 }
 
 // get implements the cache contract documented on statusHandler: fresh cache
