@@ -64,8 +64,10 @@ semantics — a hand-written request meets exactly the checks a button does:
 - `GET  /api/cli/apps/{account}/{app}/channels` — channel pointers:
   channel, version, promoted_at, rung. Powers `carlos channels`.
 - `POST /api/cli/apps/{account}/{app}/releases` — ship. Multipart:
-  `meta` part (JSON: version, kind binary|static, target per file) then one
-  or more artifact parts. Server computes sha256 and sizes from the bytes it
+  `meta` part (JSON: version, kind binary|static) then one or more artifact
+  parts, each part NAMED by its target (`linux-arm64`, …, or `site.tar.gz`
+  for static) — the part name is the artifact key; meta carries no
+  per-file fields. Server computes sha256 and sizes from the bytes it
   received — the client never states a hash it could lie about — builds the
   manifest exactly as `runShip` does (target-keyed artifacts; `BuiltBy:
   "console-api <console version>"`), and calls `release.Ship` against its
