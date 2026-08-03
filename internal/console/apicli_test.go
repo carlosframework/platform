@@ -11,8 +11,12 @@ package console
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"io"
+	"mime/multipart"
 	"net/http"
 	"strings"
 	"testing"
@@ -652,5 +656,257 @@ func TestAPIRollbackStableRefused(t *testing.T) {
 	}
 	if cp := fx.channelVersion(t, "titogo", "stable"); cp.Version != "def5678" {
 		t.Fatalf("stable channel after two refused rollbacks = %q, want def5678 (unchanged)", cp.Version)
+	}
+}
+
+// ---- ship (apicli.go) -------------------------------------------------------
+//
+// `carlos ship`'s door: a multipart upload whose bytes are hashed and sized
+// HERE, server-side, from what actually arrived on the wire — never from a
+// field a caller could set, because there is no such field on this wire
+// shape (the meta part carries only version and kind).
+
+// shipPart is one part of a multipart ship request, in the order it should
+// be written — order matters, since the handler insists "meta" come first.
+type shipPart struct {
+	name string
+	body []byte
+}
+
+// metaPart builds the JSON "meta" part every ship request starts with.
+func metaPart(t *testing.T, version, kind string) shipPart {
+	t.Helper()
+	raw, err := json.Marshal(map[string]string{"version": version, "kind": kind})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return shipPart{name: "meta", body: raw}
+}
+
+// randomBytes is a stand-in artifact payload: real bytes, not a fixed
+// string, so a hash mismatch would actually be caught rather than a lucky
+// coincidence.
+func randomBytes(t *testing.T, n int) []byte {
+	t.Helper()
+	b := make([]byte, n)
+	if _, err := rand.Read(b); err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+// postShip POSTs a multipart/form-data ship request built from parts, in
+// the order given, and decodes whatever JSON comes back (a refusal that
+// never reaches the handler's own JSON responses — e.g. a body cut short by
+// MaxBytesReader — decodes to an empty map, which the caller only inspects
+// via the status code).
+func postShip(t *testing.T, u, bearer string, parts []shipPart) (int, map[string]any) {
+	t.Helper()
+	var buf bytes.Buffer
+	mw := multipart.NewWriter(&buf)
+	for _, p := range parts {
+		fw, err := mw.CreateFormFile(p.name, p.name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := fw.Write(p.body); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := mw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	req, err := http.NewRequest(http.MethodPost, u, &buf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	if bearer != "" {
+		req.Header.Set("Authorization", "Bearer "+bearer)
+	}
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	raw, err := io.ReadAll(res.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := map[string]any{}
+	_ = json.Unmarshal(raw, &out)
+	return res.StatusCode, out
+}
+
+// TestAPIShipHappy: a fresh binary release ships through the multipart
+// door, lands at the exact bucket key the direct-to-bucket path would use,
+// and the manifest the server writes carries hashes/sizes it computed
+// itself — matching what the artifact bytes actually hash to, and BuiltBy
+// naming the console API as the shipper.
+func TestAPIShipHappy(t *testing.T) {
+	fx := newConsoleFixture(t)
+	now := time.Now()
+	if _, err := fx.st.CreateAppIn(OpsAccountID, "titogo", "paul@keymail.dev", now); err != nil {
+		t.Fatal(err)
+	}
+	token := cliToken(t, fx, "paul@keymail.dev", "code-ship-happy")
+	payload := randomBytes(t, 1024)
+
+	status, out := postShip(t, fx.ts.URL+"/api/cli/apps/bab/titogo/releases", token,
+		[]shipPart{metaPart(t, "abc1234", "binary"), {name: "linux-arm64", body: payload}})
+	if status != http.StatusCreated {
+		t.Fatalf("ship = %d %v", status, out)
+	}
+	if str(t, out, "result") != "shipped" || str(t, out, "version") != "abc1234" {
+		t.Fatalf("ship body = %v", out)
+	}
+	sum := sha256.Sum256(payload)
+	wantSHA := hex.EncodeToString(sum[:])
+	arts, _ := out["artifacts"].(map[string]any)
+	arm64, _ := arts["linux-arm64"].(map[string]any)
+	if arm64 == nil {
+		t.Fatalf("ship artifacts = %v, want linux-arm64", arts)
+	}
+	if str(t, arm64, "sha256") != wantSHA {
+		t.Fatalf("artifact sha256 = %v, want %s (computed from the bytes sent)", arm64["sha256"], wantSHA)
+	}
+	if sz, _ := arm64["size"].(float64); int64(sz) != int64(len(payload)) {
+		t.Fatalf("artifact size = %v, want %d", arm64["size"], len(payload))
+	}
+
+	ctx := context.Background()
+	stored, _, err := fx.rel.Get(ctx, release.ArtifactKey(release.OpsAccount, "titogo", "abc1234", "linux-arm64"))
+	if err != nil {
+		t.Fatalf("stored artifact bytes: %v", err)
+	}
+	if !bytes.Equal(stored, payload) {
+		t.Fatalf("stored artifact bytes differ from what was shipped")
+	}
+	m, err := release.GetManifest(ctx, fx.rel, release.OpsAccount, "titogo", "abc1234")
+	if err != nil {
+		t.Fatalf("manifest: %v", err)
+	}
+	a, ok := m.Artifacts["linux-arm64"]
+	if !ok {
+		t.Fatalf("manifest artifacts = %v, want linux-arm64", m.Artifacts)
+	}
+	if a.SHA256 != wantSHA || a.Size != int64(len(payload)) {
+		t.Fatalf("manifest artifact = %+v, want sha256=%s size=%d", a, wantSHA, len(payload))
+	}
+	if !strings.HasPrefix(m.BuiltBy, "console-api ") {
+		t.Fatalf("manifest built_by = %q, want prefix %q", m.BuiltBy, "console-api ")
+	}
+
+	events, err := fx.st.Events(OpsAccountID, "titogo", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, e := range events {
+		if e.Action == "ship" && strings.Contains(e.Detail, "(cli)") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("events = %v, want a ship row whose detail names the CLI", events)
+	}
+}
+
+// TestAPIShipStatic: a static site release ships under the single
+// "site.tar.gz" artifact name the static kind requires.
+func TestAPIShipStatic(t *testing.T) {
+	fx := newConsoleFixture(t)
+	now := time.Now()
+	if _, err := fx.st.CreateAppIn(OpsAccountID, "website", "paul@keymail.dev", now); err != nil {
+		t.Fatal(err)
+	}
+	token := cliToken(t, fx, "paul@keymail.dev", "code-ship-static")
+	payload := randomBytes(t, 512)
+
+	status, out := postShip(t, fx.ts.URL+"/api/cli/apps/bab/website/releases", token,
+		[]shipPart{metaPart(t, "def5678", "static"), {name: "site.tar.gz", body: payload}})
+	if status != http.StatusCreated {
+		t.Fatalf("ship static = %d %v", status, out)
+	}
+	arts, _ := out["artifacts"].(map[string]any)
+	if _, ok := arts["site.tar.gz"]; !ok {
+		t.Fatalf("ship static artifacts = %v, want site.tar.gz", arts)
+	}
+}
+
+// TestAPIShipRefusals: every malformed shape of a ship request is a 400,
+// and none of them reach release.Ship.
+func TestAPIShipRefusals(t *testing.T) {
+	fx := newConsoleFixture(t)
+	now := time.Now()
+	if _, err := fx.st.CreateAppIn(OpsAccountID, "titogo", "paul@keymail.dev", now); err != nil {
+		t.Fatal(err)
+	}
+	token := cliToken(t, fx, "paul@keymail.dev", "code-ship-refusals")
+	payload := randomBytes(t, 128)
+
+	cases := []struct {
+		name  string
+		parts []shipPart
+	}{
+		{"bad version chars", []shipPart{
+			metaPart(t, "../etc/passwd", "binary"), {name: "linux-arm64", body: payload}}},
+		{"bad kind", []shipPart{
+			metaPart(t, "abc1234", "weird"), {name: "linux-arm64", body: payload}}},
+		{"binary part not a target name", []shipPart{
+			metaPart(t, "abc1234", "binary"), {name: "not-a-target", body: payload}}},
+		{"static part not site.tar.gz", []shipPart{
+			metaPart(t, "abc1234", "static"), {name: "linux-arm64", body: payload}}},
+		{"no file parts", []shipPart{
+			metaPart(t, "abc1234", "binary")}},
+		{"meta not first part", []shipPart{
+			{name: "linux-arm64", body: payload}, metaPart(t, "abc1234", "binary")}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			status, out := postShip(t, fx.ts.URL+"/api/cli/apps/bab/titogo/releases", token, c.parts)
+			if status != http.StatusBadRequest {
+				t.Fatalf("%s = %d %v, want 400", c.name, status, out)
+			}
+		})
+	}
+}
+
+// TestAPIShipTooBig: apiShipMaxBytes bounds the WHOLE request, not any one
+// part — lowered here to 4KiB, an 8KiB artifact part is refused with 413
+// before it is ever handed to release.Ship.
+func TestAPIShipTooBig(t *testing.T) {
+	old := apiShipMaxBytes
+	apiShipMaxBytes = 4 << 10
+	defer func() { apiShipMaxBytes = old }()
+
+	fx := newConsoleFixture(t)
+	now := time.Now()
+	if _, err := fx.st.CreateAppIn(OpsAccountID, "titogo", "paul@keymail.dev", now); err != nil {
+		t.Fatal(err)
+	}
+	token := cliToken(t, fx, "paul@keymail.dev", "code-ship-toobig")
+	payload := randomBytes(t, 8<<10)
+
+	status, out := postShip(t, fx.ts.URL+"/api/cli/apps/bab/titogo/releases", token,
+		[]shipPart{metaPart(t, "abc1234", "binary"), {name: "linux-arm64", body: payload}})
+	if status != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversized ship = %d %v, want 413", status, out)
+	}
+}
+
+// TestAPIShipMemberGate: a non-member token gets the identical 404 every
+// other CLI-API door gives an unknown or someone-else's account — apiAccountApp
+// runs before any multipart parsing, so a garbage body never matters here.
+func TestAPIShipMemberGate(t *testing.T) {
+	fx := newConsoleFixture(t)
+	token := cliToken(t, fx, "eve@keymail.dev", "code-ship-gate")
+
+	status, body := postRaw(t, fx.ts.URL+"/api/cli/apps/bab/titogo/releases", map[string]string{}, token)
+	if status != http.StatusNotFound {
+		t.Fatalf("ship as non-member = %d, want 404", status)
+	}
+	if body != "404 page not found\n" {
+		t.Fatalf("ship as non-member body = %q, want the stdlib http.NotFound output", body)
 	}
 }
