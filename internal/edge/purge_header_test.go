@@ -2,12 +2,20 @@ package edge
 
 import (
 	"bufio"
+	"bytes"
+	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httptrace"
+	"net/textproto"
+	"os"
+	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -654,5 +662,491 @@ func TestValidPurgeTarget(t *testing.T) {
 		if validPurgeTarget(v) {
 			t.Errorf("validPurgeTarget(%q) = true, want false", v)
 		}
+	}
+}
+
+// TestPurgeHeaderScrubbedFromRequestBeforeUpstream — Carlos-Purge is an
+// edge-internal signal in BOTH directions. TestPurgeHeaderNeverReadFromRequest
+// pins that the edge itself ignores a client-supplied one; this pins that the
+// client-supplied one never reaches the APP either.
+//
+// It matters because the app is the other half of this contract. An app that
+// reflects request headers onto its response (a debug echo, a framework's
+// "copy these through" list, a CORS mirror) would turn a client-supplied
+// Carlos-Purge into an app-declared one — and that one IS honoured, which
+// hands any client on the internet the purge channel the whole design exists
+// to keep unreachable. Scrubbing it on the way in means no app can be tricked
+// into laundering it, regardless of how the app behaves.
+func TestPurgeHeaderScrubbedFromRequestBeforeUpstream(t *testing.T) {
+	seen := make(chan string, 1)
+	e, _ := purgeEdge(t, "scrub.example.com", false, func(w http.ResponseWriter, r *http.Request) {
+		seen <- strings.Join(r.Header.Values(PurgeHeader), "|")
+		io.WriteString(w, "ok")
+	})
+
+	req := httptest.NewRequest("POST", "http://scrub.example.com/write", nil)
+	req.Header.Add(PurgeHeader, "*")
+	req.Header.Add(PurgeHeader, "/a")
+	rec := httptest.NewRecorder()
+	e.ServeHTTP(rec, req)
+
+	if got := <-seen; got != "" {
+		t.Fatalf("upstream saw Carlos-Purge %q — an echoing app would launder it into a real purge", got)
+	}
+}
+
+// The same scrub on the unix-socket proxy: unixProxy and tcpProxy have
+// separate Rewrite funcs, so a fix applied to one is not applied to the other.
+func TestPurgeHeaderScrubbedFromRequestOverUnixSocket(t *testing.T) {
+	sock := filepath.Join(t.TempDir(), "u.sock")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		if errors.Is(err, syscall.EPERM) || strings.Contains(err.Error(), "operation not permitted") {
+			t.Skipf("unix-socket listeners not permitted in this environment: %v", err)
+		}
+		t.Fatalf("listen unix: %v", err)
+	}
+	seen := make(chan string, 1)
+	backend := &httptest.Server{
+		Listener: ln,
+		Config: &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			seen <- strings.Join(r.Header.Values(PurgeHeader), "|")
+			io.WriteString(w, "ok")
+		})},
+	}
+	backend.Start()
+	t.Cleanup(backend.Close)
+
+	reg := openReg(t)
+	if err := reg.Upsert(registry.Route{Host: "sockscrub.example.com", Kind: "instance", Socket: sock, Status: "ready"}); err != nil {
+		t.Fatalf("upsert: %v", err)
+	}
+	e, err := New(reg, nil)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	e.EnableCache(NewCache(DefaultCacheMaxEntries, DefaultCacheMaxBodyBytes))
+
+	req := httptest.NewRequest("POST", "http://sockscrub.example.com/write", nil)
+	req.Header.Set(PurgeHeader, "*")
+	rec := httptest.NewRecorder()
+	e.ServeHTTP(rec, req)
+
+	if got := <-seen; got != "" {
+		t.Fatalf("unix-socket upstream saw Carlos-Purge %q", got)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Query-variant semantics: a bare path means EVERY query variant.
+// ---------------------------------------------------------------------------
+
+// TestPurgeHeaderBarePathPurgesEveryQueryVariant is the contract change. An
+// app that writes /events/42 and declares "/events/42" means the page is
+// stale — all of it. Keying the purge on the exact empty query left
+// /events/42?utm_source=… (a campaign link) and /events/42?lang=fr serving the
+// pre-write body until their TTLs expired, which are precisely the copies a
+// reader arrives on.
+func TestPurgeHeaderBarePathPurgesEveryQueryVariant(t *testing.T) {
+	e, _ := purgeEdge(t, "q.example.com", false, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Carlos-Purge", "/events/42")
+		w.WriteHeader(http.StatusOK)
+	})
+	seed(t, e.cache, "q.example.com", "/events/42", "", "bare")
+	seed(t, e.cache, "q.example.com", "/events/42", "utm_source=newsletter", "utm")
+	seed(t, e.cache, "q.example.com", "/events/42", "lang=fr", "fr")
+	// A HEAD entry under a query, to prove both method groups of byPath are
+	// swept and not just GET.
+	headKey := CacheKey{Host: "q.example.com", Method: "HEAD", Path: "/events/42", RawQuery: "lang=fr"}
+	e.cache.Put(headKey, "", &CachedResponse{StatusCode: 200, Header: http.Header{}, StoredAt: time.Now(), TTL: time.Minute})
+	// Neighbours that share a query but not the path must be untouched.
+	seed(t, e.cache, "q.example.com", "/events/43", "lang=fr", "neighbour")
+
+	rec := httptest.NewRecorder()
+	e.ServeHTTP(rec, httptest.NewRequest("POST", "http://q.example.com/events/42/edit", nil))
+	_ = rec
+
+	for _, rq := range []string{"", "utm_source=newsletter", "lang=fr"} {
+		if cached(e.cache, "q.example.com", "/events/42", rq) {
+			t.Fatalf("/events/42?%s survived a bare-path purge", rq)
+		}
+	}
+	if _, ok := e.cache.Get(headKey); ok {
+		t.Fatal("the HEAD entry under a query survived a bare-path purge")
+	}
+	if !cached(e.cache, "q.example.com", "/events/43", "lang=fr") {
+		t.Fatal("a bare-path purge crossed into a different path")
+	}
+}
+
+// TestPurgeHeaderQueryFormPurgesOnlyThatVariant — the other half of the
+// contract: WITH a "?" the target is exact, so an app that really does mean
+// "only the French one" still has that.
+func TestPurgeHeaderQueryFormPurgesOnlyThatVariant(t *testing.T) {
+	e, _ := purgeEdge(t, "qx.example.com", false, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Carlos-Purge", "/events/42?lang=fr")
+		w.WriteHeader(http.StatusOK)
+	})
+	seed(t, e.cache, "qx.example.com", "/events/42", "", "bare")
+	seed(t, e.cache, "qx.example.com", "/events/42", "lang=fr", "fr")
+	seed(t, e.cache, "qx.example.com", "/events/42", "lang=de", "de")
+
+	rec := httptest.NewRecorder()
+	e.ServeHTTP(rec, httptest.NewRequest("POST", "http://qx.example.com/write", nil))
+	_ = rec
+
+	if cached(e.cache, "qx.example.com", "/events/42", "lang=fr") {
+		t.Fatal("the named variant was not purged")
+	}
+	for _, rq := range []string{"", "lang=de"} {
+		if !cached(e.cache, "qx.example.com", "/events/42", rq) {
+			t.Fatalf("/events/42?%s was purged, but a ?-form target is exact", rq)
+		}
+	}
+}
+
+// TestPurgeHeaderEmptyQueryFormIsExact — "/events/42?" is how an app asks for
+// the unqueried variant ALONE, now that the bare form means "all of them".
+func TestPurgeHeaderEmptyQueryFormIsExact(t *testing.T) {
+	e, _ := purgeEdge(t, "qe.example.com", false, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Carlos-Purge", "/events/42?")
+		w.WriteHeader(http.StatusOK)
+	})
+	seed(t, e.cache, "qe.example.com", "/events/42", "", "bare")
+	seed(t, e.cache, "qe.example.com", "/events/42", "lang=fr", "fr")
+
+	rec := httptest.NewRecorder()
+	e.ServeHTTP(rec, httptest.NewRequest("POST", "http://qe.example.com/write", nil))
+	_ = rec
+
+	if cached(e.cache, "qe.example.com", "/events/42", "") {
+		t.Fatal(`"/events/42?" did not purge the empty-query variant`)
+	}
+	if !cached(e.cache, "qe.example.com", "/events/42", "lang=fr") {
+		t.Fatal(`"/events/42?" purged a queried variant — the ?-form is exact`)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Percent-encoding: path decoded, query raw — matching how the key is stored.
+// ---------------------------------------------------------------------------
+
+// TestPurgeHeaderPercentEncodedPathDecodes — edge.go stores CacheKey.Path from
+// r.URL.Path, which net/url has ALREADY decoded. A target is therefore
+// PathUnescape'd before it is used as a key, or "/caf%C3%A9" would purge
+// nothing at all while looking like it worked.
+func TestPurgeHeaderPercentEncodedPathDecodes(t *testing.T) {
+	for _, tc := range []struct{ target, stored string }{
+		{"/a%20b", "/a b"},
+		{"/caf%C3%A9", "/café"},
+		{"/a%2Fb", "/a/b"},
+	} {
+		t.Run(tc.target, func(t *testing.T) {
+			e, _ := purgeEdge(t, "pct.example.com", false, func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Carlos-Purge", tc.target)
+				w.WriteHeader(http.StatusOK)
+			})
+			seed(t, e.cache, "pct.example.com", tc.stored, "", "old")
+
+			rec := httptest.NewRecorder()
+			e.ServeHTTP(rec, httptest.NewRequest("POST", "http://pct.example.com/write", nil))
+			_ = rec
+
+			if cached(e.cache, "pct.example.com", tc.stored, "") {
+				t.Fatalf("target %q did not purge the entry stored under %q", tc.target, tc.stored)
+			}
+		})
+	}
+}
+
+// TestPurgeHeaderQueryIsComparedRaw pins the other side of the asymmetry.
+// CacheKey.RawQuery is r.URL.RawQuery — the query byte-for-byte as received,
+// never decoded — so a declared query must match RAW, not decoded.
+func TestPurgeHeaderQueryIsComparedRaw(t *testing.T) {
+	e, _ := purgeEdge(t, "rawq.example.com", false, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Carlos-Purge", "/s?q=caf%C3%A9, /s2?q=caf%C3%A9")
+		w.WriteHeader(http.StatusOK)
+	})
+	// Stored exactly as a request would arrive percent-encoded: raw matches raw.
+	seed(t, e.cache, "rawq.example.com", "/s", "q=caf%C3%A9", "encoded")
+	// Stored under a DECODED query. Nothing can arrive this way over the wire,
+	// and the raw-vs-raw comparison must not reach it.
+	seed(t, e.cache, "rawq.example.com", "/s2", "q=café", "decoded")
+
+	rec := httptest.NewRecorder()
+	e.ServeHTTP(rec, httptest.NewRequest("POST", "http://rawq.example.com/write", nil))
+	_ = rec
+
+	if cached(e.cache, "rawq.example.com", "/s", "q=caf%C3%A9") {
+		t.Fatal("a raw-encoded query target did not match the raw-encoded stored key")
+	}
+	if !cached(e.cache, "rawq.example.com", "/s2", "q=café") {
+		t.Fatal("the query half was decoded before comparison — store and purge must agree on RAW")
+	}
+}
+
+// TestPurgeTargetKey is the unit table for the decode layer: what survives the
+// raw gate can still be refused once decoded, because decoding manufactures
+// the very shapes the raw gate exists to refuse.
+func TestPurgeTargetKey(t *testing.T) {
+	type want struct {
+		path     string
+		rawQuery string
+		exact    bool
+	}
+	ok := map[string]want{
+		"/a":                 {"/a", "", false},
+		"/events/42":         {"/events/42", "", false},
+		"/events/42?lang=fr": {"/events/42", "lang=fr", true},
+		"/events/42?":        {"/events/42", "", true},
+		"/a%20b":             {"/a b", "", false},         // decoded space is a real path byte
+		"/caf%C3%A9":         {"/café", "", false},        // decoded UTF-8
+		"/a%2Fb":             {"/a/b", "", false},         // encoded slash decodes mid-path
+		"/s?q=caf%C3%A9":     {"/s", "q=caf%C3%A9", true}, // query kept RAW
+		"/a:b":               {"/a:b", "", false},
+	}
+	for target, w := range ok {
+		p, q, exact, good := purgeTargetKey(target)
+		if !good {
+			t.Errorf("purgeTargetKey(%q) refused a valid target", target)
+			continue
+		}
+		if p != w.path || q != w.rawQuery || exact != w.exact {
+			t.Errorf("purgeTargetKey(%q) = (%q, %q, %v), want (%q, %q, %v)",
+				target, p, q, exact, w.path, w.rawQuery, w.exact)
+		}
+	}
+	// Refused: undecodable, and decoded-into-a-smuggle or a control byte.
+	bad := []string{
+		"/a%zz",       // not hex
+		"/a%A",        // truncated escape
+		"/%2Fhost",    // decodes to //host — protocol-relative
+		"/%2F%2Fhost", // decodes to ///host
+		`/%5Chost`,    // decodes to /\host — the backslash smuggle
+		"/a%00b",      // decoded NUL
+		"/a%0ab",      // decoded LF — log-injection shaped
+		"/a%09b",      // decoded TAB
+		"/a%7f",       // decoded DEL
+		"//host",      // refused by the raw gate already
+		"/a b",        // raw space: malformed as declared
+		"",
+		"*",
+	}
+	for _, target := range bad {
+		if _, _, _, good := purgeTargetKey(target); good {
+			t.Errorf("purgeTargetKey(%q) accepted a target it must refuse", target)
+		}
+	}
+}
+
+// TestPurgeHeaderDecodedSmuggleIsRefusedEndToEnd — the decode re-check at the
+// level that matters: a target that decodes into a protocol-relative shape
+// must purge nothing, not be honoured as a path.
+func TestPurgeHeaderDecodedSmuggleIsRefusedEndToEnd(t *testing.T) {
+	// "/%2Fa.example.com/x" decodes to "//a.example.com/x" — leading slash plus
+	// one decoded slash. (Note "/%2F%2F…" would decode to THREE slashes and
+	// match nothing, which would make this test pass vacuously.)
+	e, _ := purgeEdge(t, "dec.example.com", false, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Carlos-Purge", "/%2Fa.example.com/x, /good")
+		w.WriteHeader(http.StatusOK)
+	})
+	seed(t, e.cache, "a.example.com", "/x", "", "host A")
+	seed(t, e.cache, "dec.example.com", "//a.example.com/x", "", "decoded shape")
+	seed(t, e.cache, "dec.example.com", "/good", "", "good")
+
+	rec := httptest.NewRecorder()
+	e.ServeHTTP(rec, httptest.NewRequest("POST", "http://dec.example.com/write", nil))
+	_ = rec
+
+	if !cached(e.cache, "a.example.com", "/x", "") {
+		t.Fatal("a decoded smuggle reached another host")
+	}
+	if !cached(e.cache, "dec.example.com", "//a.example.com/x", "") {
+		t.Fatal("a target that decodes to //host was honoured as a path")
+	}
+	if cached(e.cache, "dec.example.com", "/good", "") {
+		t.Fatal("the valid target beside it was discarded")
+	}
+}
+
+// ---------------------------------------------------------------------------
+// The narrowed contract: FINAL response headers only.
+// ---------------------------------------------------------------------------
+
+// TestPurgeHeaderOn1xxIsNotHonoured pins a documented GAP rather than a fix.
+//
+// ModifyResponse is handed the FINAL response only; the stdlib forwards 1xx
+// informational blocks to the client on a separate path that never reaches
+// this package. So a Carlos-Purge on a 103 Early Hints block is neither
+// honoured NOR stripped — the client sees it, and the assertion below records
+// that as the truth rather than pretending otherwise.
+//
+// It stays a gap on purpose. Catching it would mean wrapping the client's
+// ResponseWriter to filter 1xx writes, and the upgrade path deliberately hands
+// the RAW ResponseWriter to the stdlib — a wrapper there re-opens the
+// WebSocket-breakage class this package has already paid for. Narrowing the
+// promise is the cheaper, honest trade.
+func TestPurgeHeaderOn1xxIsNotHonoured(t *testing.T) {
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Declared on the 103 block only, then removed so the FINAL response
+		// carries nothing — isolating the informational path.
+		w.Header().Set("Carlos-Purge", "/early")
+		w.WriteHeader(http.StatusEarlyHints)
+		w.Header().Del("Carlos-Purge")
+		io.WriteString(w, "ok")
+	}))
+	t.Cleanup(backend.Close)
+
+	reg := openReg(t)
+	if err := reg.Upsert(registry.Route{Host: "early.example.com", Kind: "instance", Addr: backend.Listener.Addr().String(), Status: "ready"}); err != nil {
+		t.Fatalf("upsert: %v", err)
+	}
+	e, err := New(reg, nil)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	e.EnableCache(NewCache(DefaultCacheMaxEntries, DefaultCacheMaxBodyBytes))
+	seed(t, e.cache, "early.example.com", "/early", "", "still here")
+
+	srv := httptest.NewServer(e)
+	t.Cleanup(srv.Close)
+
+	var got1xx string
+	req, err := http.NewRequest("POST", srv.URL+"/write", nil)
+	if err != nil {
+		t.Fatalf("new request: %v", err)
+	}
+	req.Host = "early.example.com"
+	trace := &httptrace.ClientTrace{
+		Got1xxResponse: func(code int, h textproto.MIMEHeader) error {
+			if code == http.StatusEarlyHints {
+				got1xx = h.Get("Carlos-Purge")
+			}
+			return nil
+		},
+	}
+	req = req.WithContext(httptrace.WithClientTrace(req.Context(), trace))
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("do: %v", err)
+	}
+	io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+
+	// The load-bearing assertion: a 1xx declaration purges NOTHING.
+	if !cached(e.cache, "early.example.com", "/early", "") {
+		t.Fatal("a Carlos-Purge on a 103 was honoured — the contract says final-response headers only")
+	}
+	// And the documented consequence, pinned so a future stdlib change that
+	// silently starts stripping it shows up here as a surprise rather than a
+	// quiet behaviour drift.
+	if got1xx != "/early" {
+		t.Logf("note: the 103 block did not carry Carlos-Purge to the client (got %q); "+
+			"the contract permits either, but this used to reach the client", got1xx)
+	}
+	if got := resp.Header.Get("Carlos-Purge"); got != "" {
+		t.Fatalf("the FINAL response carried Carlos-Purge: %q", got)
+	}
+}
+
+// TestPurgeHeaderInTrailerIsNotHonoured — the other half of the narrowing. A
+// header announced via Trailer and sent after the body is not in resp.Header
+// when ModifyResponse runs, so it is neither honoured nor stripped.
+func TestPurgeHeaderInTrailerIsNotHonoured(t *testing.T) {
+	e, _ := purgeEdge(t, "trail.example.com", false, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Trailer", "Carlos-Purge")
+		w.WriteHeader(http.StatusOK)
+		io.WriteString(w, "body")
+		// Set AFTER the body: net/http moves this into the trailer block.
+		w.Header().Set("Carlos-Purge", "/trailed")
+	})
+	seed(t, e.cache, "trail.example.com", "/trailed", "", "still here")
+
+	srv := httptest.NewServer(e)
+	t.Cleanup(srv.Close)
+
+	req, err := http.NewRequest("POST", srv.URL+"/write", nil)
+	if err != nil {
+		t.Fatalf("new request: %v", err)
+	}
+	req.Host = "trail.example.com"
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("do: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+
+	// Proves the backend actually ran and the trailer was actually sent —
+	// without this the assertion below could pass because nothing happened.
+	if string(body) != "body" {
+		t.Fatalf("body = %q, want %q", body, "body")
+	}
+	if got := resp.Trailer.Get("Carlos-Purge"); got != "/trailed" {
+		t.Fatalf("the trailer did not arrive (got %q) — this test proves nothing without it", got)
+	}
+	if !cached(e.cache, "trail.example.com", "/trailed", "") {
+		t.Fatal("a Carlos-Purge sent as a TRAILER was honoured — the contract says final-response headers only")
+	}
+}
+
+// TestPurgeHeaderListedInConnectionIsEatenBeforeTheHook is the footgun the
+// contract now names explicitly. httputil.ReverseProxy calls
+// removeHopByHopHeaders(res.Header) BEFORE ModifyResponse, so an app that
+// names Carlos-Purge in its Connection header has its declaration deleted
+// before this package can ever see it — it purges nothing, silently, and the
+// app author has no way to tell from the outside.
+func TestPurgeHeaderListedInConnectionIsEatenBeforeTheHook(t *testing.T) {
+	e, _ := purgeEdge(t, "conn.example.com", false, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Connection", "Carlos-Purge")
+		w.Header().Set("Carlos-Purge", "/conn")
+		w.WriteHeader(http.StatusOK)
+	})
+	seed(t, e.cache, "conn.example.com", "/conn", "", "still here")
+
+	rec := httptest.NewRecorder()
+	e.ServeHTTP(rec, httptest.NewRequest("POST", "http://conn.example.com/write", nil))
+
+	if !cached(e.cache, "conn.example.com", "/conn", "") {
+		t.Fatal("a Connection-listed Carlos-Purge was honoured — if the stdlib stopped " +
+			"treating it as hop-by-hop, the contract note about Connection is now wrong")
+	}
+	if got := rec.Header().Get("Carlos-Purge"); got != "" {
+		t.Fatalf("Carlos-Purge reached the client: %q", got)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Log rate-limiting.
+// ---------------------------------------------------------------------------
+
+// TestPurgeHeaderComplaintLogIsRateLimited — every one of these lines is
+// triggered by a remote party's response on the request hot path, so an app
+// that emits a malformed declaration on every response would write one journal
+// line per request forever. Same first-then-every-300th shape as the registry
+// watcher in edge.go.
+func TestPurgeHeaderComplaintLogIsRateLimited(t *testing.T) {
+	var buf bytes.Buffer
+	log.SetOutput(&buf)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+
+	e, _ := purgeEdge(t, "noisy.example.com", false, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Carlos-Purge", "a.example.com/smuggled")
+		w.WriteHeader(http.StatusOK)
+	})
+	const requests = 12
+	for i := 0; i < requests; i++ {
+		rec := httptest.NewRecorder()
+		e.ServeHTTP(rec, httptest.NewRequest("POST", "http://noisy.example.com/write", nil))
+	}
+
+	got := strings.Count(buf.String(), "malformed Carlos-Purge target(s)")
+	if got != 1 {
+		t.Fatalf("%d requests produced %d complaint lines, want exactly 1 (the first); log:\n%s",
+			requests, got, buf.String())
+	}
+	// The first is always logged — nothing is silently swallowed.
+	if !strings.Contains(buf.String(), "occurrence #1") {
+		t.Fatalf("the first occurrence was not logged with its count; log:\n%s", buf.String())
 	}
 }

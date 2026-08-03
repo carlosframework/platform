@@ -252,25 +252,34 @@ func (b *ExecBackend) Start(ctx context.Context, rt registry.Route) (Proc, strin
 	// Only set when there's actually a purge listener to talk to, so the
 	// child's environment stays honest about what exists.
 	controlSocket := rt.Socket + ".control"
+	// Both purge-channel vars are AGENT-OWNED in BOTH directions: set when the
+	// channel exists, and REMOVED when it does not. The removal half is not
+	// decoration. fileEnv is tenant-supplied — <host>.config.env comes from the
+	// bucket via `carlos env`, <host>.env is the instance's own file — so
+	// without the else branch a tenant could put CARLOS_PURGE=header (or worse,
+	// CARLOS_CONTROL_SOCKET=/some/path) in its own config and have it survive
+	// into the child on a box with NO cache. The app would then be told a purge
+	// channel exists when none does: an app that trusts the var skips its own
+	// invalidation and serves stale content forever, and a socket path a tenant
+	// chose is a name the agent never vouched for.
+	//
+	// "A variable naming a channel must not be set where that channel does
+	// nothing" only holds if the agent is the sole author of those names.
+	//
+	// CARLOS_PURGE is ADVISORY: it tells the app that this box's edge reads the
+	// Carlos-Purge response header (internal/edge/purge_header.go), so the app
+	// can log or branch on it — but the channel works whether or not the app
+	// ever reads the variable, because a header the edge understands is inert
+	// when the app never emits it and honoured when it does. That is what makes
+	// the rollout ordering harmless. It does not replace the socket channel;
+	// both are live for exec-backed instances, and converging them is deferred
+	// (spec §10.3).
 	childVars := fileEnv
 	if b.Cache != nil {
-		childVars = withVar(fileEnv, "CARLOS_CONTROL_SOCKET", controlSocket)
-		// CARLOS_PURGE is ADVISORY, and that is the whole point of it: it
-		// tells the app that this box's edge reads the Carlos-Purge response
-		// header (internal/edge/purge_header.go), so the app can log or
-		// branch on it — but the channel works whether or not the app ever
-		// reads the variable, because a header the edge understands is inert
-		// when the app never emits it and honoured when it does. Unlike
-		// CARLOS_CONTROL_SOCKET, which names a listener that must actually
-		// exist and be reachable, an advisory var cannot become a lie.
-		//
-		// Set under the same b.Cache != nil gate for the same reason as the
-		// control socket: with no cache there is nothing to purge, so
-		// claiming a purge channel exists would be false.
-		//
-		// The header channel does not replace the socket one. Both are live
-		// for exec-backed instances; converging them is deferred (spec §10.3).
+		childVars = withVar(childVars, "CARLOS_CONTROL_SOCKET", controlSocket)
 		childVars = withVar(childVars, "CARLOS_PURGE", "header")
+	} else {
+		childVars = withoutVars(childVars, "CARLOS_CONTROL_SOCKET", "CARLOS_PURGE")
 	}
 	cmd := exec.Command(bin, "--socket", rt.Socket, "--db", dbPath)
 	cmd.Env = childEnv(childVars)
@@ -353,6 +362,22 @@ func withVar(env map[string]string, key, value string) map[string]string {
 		out[k] = v
 	}
 	out[key] = value
+	return out
+}
+
+// withoutVars returns a copy of env with keys removed — the mirror of withVar,
+// and the half that makes an agent-owned variable actually agent-owned. Absent
+// it, "the agent decides whether this var is set" is only true when the agent
+// sets it; a tenant supplying the same name in its own env file wins by
+// default. Same copy discipline as withVar: the caller's map is never mutated.
+func withoutVars(env map[string]string, keys ...string) map[string]string {
+	out := make(map[string]string, len(env))
+	for k, v := range env {
+		out[k] = v
+	}
+	for _, k := range keys {
+		delete(out, k)
+	}
 	return out
 }
 

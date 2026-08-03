@@ -2295,6 +2295,102 @@ func TestExecBackendStartWithNilCacheSetsNoPurgeVar(t *testing.T) {
 	}
 }
 
+// TestExecBackendStartTenantCannotClaimAbsentPurgeChannel closes the hole the
+// gate alone left open. fileEnv is TENANT-supplied — <host>.config.env arrives
+// from the bucket via `carlos env`, <host>.env is the instance's own file — so
+// gating only on "does the agent SET the var" left a tenant free to set it
+// itself. On a box with no cache the child would then be told a purge channel
+// exists when none does, and an app that trusts CARLOS_PURGE would skip its
+// own invalidation and serve stale content indefinitely.
+//
+// CARLOS_CONTROL_SOCKET is the same hole and a worse one: a tenant-chosen
+// socket path is a name the agent never vouched for. Both are removed.
+func TestExecBackendStartTenantCannotClaimAbsentPurgeChannel(t *testing.T) {
+	b := testExecBackend(t) // b.Cache left nil — no purge channel on this box
+	host := "liar.example.com"
+	_, envPath := stageRecordingLiveFullEnv(t, b, host, "v1")
+
+	// The tenant declares both channels in its own config.
+	tenantEnv := "CARLOS_PURGE=header\nCARLOS_CONTROL_SOCKET=/tmp/attacker.sock\nKEPT=1\n"
+	if err := os.WriteFile(filepath.Join(b.DataDir, host+".config.env"), []byte(tenantEnv), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	rt := registry.Route{
+		Host:   host,
+		Kind:   "instance",
+		Socket: filepath.Join(t.TempDir(), "instance.sock"),
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	proc, _, _ := b.Start(ctx, rt)
+	if proc != nil {
+		defer proc.Stop(context.Background())
+	}
+
+	child := map[string]string{}
+	for _, line := range strings.Split(waitForFile(t, envPath, time.Second), "\n") {
+		if k, v, ok := strings.Cut(line, "="); ok {
+			child[k] = v
+		}
+	}
+	if got, ok := child["CARLOS_PURGE"]; ok {
+		t.Fatalf("tenant-supplied CARLOS_PURGE=%q survived onto a box with no cache", got)
+	}
+	if got, ok := child["CARLOS_CONTROL_SOCKET"]; ok {
+		t.Fatalf("tenant-supplied CARLOS_CONTROL_SOCKET=%q survived onto a box with no cache", got)
+	}
+	// Only the agent-owned names are stripped; ordinary tenant config is
+	// untouched.
+	if got := child["KEPT"]; got != "1" {
+		t.Fatalf("child KEPT = %q, want %q — only the agent-owned vars may be removed", got, "1")
+	}
+}
+
+// The other branch: with a cache, the agent's values must OVERRIDE whatever
+// the tenant supplied, not merely be absent-or-present. A tenant that writes
+// CARLOS_CONTROL_SOCKET=/tmp/attacker.sock must not have the child pointed at
+// a socket the agent did not create.
+func TestExecBackendStartOverridesTenantSuppliedPurgeVars(t *testing.T) {
+	b := testExecBackend(t)
+	b.Cache = edge.NewCache(edge.DefaultCacheMaxEntries, edge.DefaultCacheMaxBodyBytes)
+	host := "override.example.com"
+	_, envPath := stageRecordingLiveFullEnv(t, b, host, "v1")
+
+	tenantEnv := "CARLOS_PURGE=socket-only\nCARLOS_CONTROL_SOCKET=/tmp/attacker.sock\n"
+	if err := os.WriteFile(filepath.Join(b.DataDir, host+".config.env"), []byte(tenantEnv), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	rt := registry.Route{
+		Host:   host,
+		Kind:   "instance",
+		Socket: filepath.Join(t.TempDir(), "instance.sock"),
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	proc, _, _ := b.Start(ctx, rt)
+	if proc != nil {
+		defer proc.Stop(context.Background())
+	}
+
+	child := map[string]string{}
+	for _, line := range strings.Split(waitForFile(t, envPath, time.Second), "\n") {
+		if k, v, ok := strings.Cut(line, "="); ok {
+			child[k] = v
+		}
+	}
+	if got := child["CARLOS_PURGE"]; got != "header" {
+		t.Fatalf("child CARLOS_PURGE = %q, want %q — the agent's value must win over the tenant's", got, "header")
+	}
+	if want := rt.Socket + ".control"; child["CARLOS_CONTROL_SOCKET"] != want {
+		t.Fatalf("child CARLOS_CONTROL_SOCKET = %q, want %q — a tenant must not redirect the control socket",
+			child["CARLOS_CONTROL_SOCKET"], want)
+	}
+}
+
 // Spawning a fresh process for a host is a deploy boundary: the code behind
 // the host just changed, so every response cached from the old process is
 // stale. Start drops them all before the new process serves anything —

@@ -31,6 +31,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -100,6 +101,12 @@ type Edge struct {
 	// invoking the hibernation activator or the backend — the mitigation
 	// this whole feature exists for. nil disables caching entirely.
 	cache *Cache
+	// purgeLogN counts Carlos-Purge complaints per (class, host) so
+	// logPurgeIssue can rate-limit them; those lines are driven by app
+	// responses on the request hot path and would otherwise be one journal
+	// line per request. Lazily created under purgeLogMu.
+	purgeLogMu sync.Mutex
+	purgeLogN  map[string]int
 }
 
 // upstream is one served host: the handler for its backend, plus — when the
@@ -667,6 +674,7 @@ func unixProxy(socketPath string) *httputil.ReverseProxy {
 			pr.Out.URL.Scheme = "http"
 			pr.Out.URL.Host = "carlos" // placeholder; the unix dialer ignores it
 			pr.Out.Host = pr.In.Host   // backend sees the real hostname
+			scrubInboundPurgeHeader(pr)
 		},
 		Transport: &http.Transport{
 			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
@@ -691,6 +699,7 @@ func tcpProxy(addr string) *httputil.ReverseProxy {
 			pr.Out.URL.Scheme = "http"
 			pr.Out.URL.Host = addr
 			pr.Out.Host = pr.In.Host // backend sees the real hostname
+			scrubInboundPurgeHeader(pr)
 		},
 		Transport: &http.Transport{
 			MaxIdleConns:    32,
