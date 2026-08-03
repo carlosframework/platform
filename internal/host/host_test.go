@@ -219,7 +219,7 @@ func TestStatusTickWritesBoxAndPublishesOnlyWhenAsked(t *testing.T) {
 	probes := status.Probes{MachineID: "test-machine"}
 	ctx := context.Background()
 
-	if err := statusTick(ctx, store, reg, probes, false); err != nil {
+	if err := statusTick(ctx, store, reg, probes, false, ""); err != nil {
 		t.Fatalf("statusTick (publish=false): %v", err)
 	}
 	boxes, err := store.List(ctx, "status/boxes/")
@@ -233,7 +233,7 @@ func TestStatusTickWritesBoxAndPublishesOnlyWhenAsked(t *testing.T) {
 		t.Error("publish=false must not write status/fleet.json")
 	}
 
-	if err := statusTick(ctx, store, reg, probes, true); err != nil {
+	if err := statusTick(ctx, store, reg, probes, true, ""); err != nil {
 		t.Fatalf("statusTick (publish=true): %v", err)
 	}
 	for _, key := range []string{"status/fleet.json", "status/index.html", "status/status.css"} {
@@ -527,7 +527,7 @@ func TestStatusPublishNeverReadsMetricsPrefixes(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := statusTick(ctx, store, reg, status.Probes{MachineID: "m"}, true); err != nil {
+	if err := statusTick(ctx, store, reg, status.Probes{MachineID: "m"}, true, ""); err != nil {
 		t.Fatal(err)
 	}
 	keys, err := store.List(ctx, "status/")
@@ -753,5 +753,143 @@ func shipVersion(t *testing.T, s release.Store, acct, app, version string) {
 	}
 	if err := release.Ship(context.Background(), s, acct, m, map[string][]byte{"linux-amd64": []byte("bin")}); err != nil {
 		t.Fatalf("Ship %s/%s: %v", app, version, err)
+	}
+}
+
+// ---- Plan 2 Task 4: the ledger publisher rides the same tick --------------
+
+// TestStatusTickPublishesLedgersOnlyWhenPublishing: the ledger viewer and the
+// discovery index are lease-holder work exactly like fleet.json — a box that
+// lost this tick's election still self-reports and touches nothing else. And
+// when it does publish, the operator's CARLOS_STATUS_LEDGER_APP is stamped
+// into the index as "self" so the nav can mark this deployment's own ledgers.
+func TestStatusTickPublishesLedgersOnlyWhenPublishing(t *testing.T) {
+	reg, err := registry.Open(filepath.Join(t.TempDir(), "registry.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.Upsert(registry.Route{Host: "a.example.com", Kind: "static"}); err != nil {
+		t.Fatal(err)
+	}
+	store := release.NewDirStore(t.TempDir())
+	probes := status.Probes{MachineID: "test-machine"}
+	ctx := context.Background()
+	ledgerKeys := []string{"status/ledgers.css", "status/ledgers.html", "status/ledgers-index.json"}
+
+	if err := statusTick(ctx, store, reg, probes, false, "bab/platform"); err != nil {
+		t.Fatalf("statusTick (publish=false): %v", err)
+	}
+	for _, key := range ledgerKeys {
+		if _, _, err := store.Get(ctx, key); err == nil {
+			t.Errorf("publish=false must not write %s", key)
+		}
+	}
+
+	if err := statusTick(ctx, store, reg, probes, true, "bab/platform"); err != nil {
+		t.Fatalf("statusTick (publish=true): %v", err)
+	}
+	for _, key := range ledgerKeys {
+		if _, _, err := store.Get(ctx, key); err != nil {
+			t.Errorf("publish=true must write %s: %v", key, err)
+		}
+	}
+	body, _, err := store.Get(ctx, "status/ledgers-index.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ix status.LedgerIndex
+	if err := json.Unmarshal(body, &ix); err != nil {
+		t.Fatalf("published index does not parse: %v", err)
+	}
+	if ix.Self != "bab/platform" {
+		t.Errorf("index self = %q, want the tick's configured ledger app", ix.Self)
+	}
+
+	// The fleet objects still land on the same tick, in their own right —
+	// the ledger publisher is beside PublishFleet, never instead of it.
+	for _, key := range []string{"status/fleet.json", "status/index.html", "status/status.css"} {
+		if _, _, err := store.Get(ctx, key); err != nil {
+			t.Errorf("publish=true must still write %s: %v", key, err)
+		}
+	}
+}
+
+// TestParseLedgerAppRejectsMalformed: CARLOS_STATUS_LEDGER_APP is optional
+// and fail-soft. Anything that isn't exactly "<sqid>/<app>" is treated as
+// unset (the nav degrades to a single "Ledgers" link) rather than being
+// stamped into a published object — a typo must not put a bogus path in
+// front of every reader.
+func TestParseLedgerAppRejectsMalformed(t *testing.T) {
+	cases := []struct{ in, want string }{
+		{"", ""},
+		{"bab/platform", "bab/platform"},
+		{"  bab/platform  ", "bab/platform"},
+		{"platform", ""},
+		{"bab/platform/roadmap", ""},
+		{"/platform", ""},
+		{"bab/", ""},
+		{"bab/../etc", ""},
+		{"bab/plat form", ""},
+	}
+	for _, c := range cases {
+		if got := parseLedgerApp(c.in); got != c.want {
+			t.Errorf("parseLedgerApp(%q) = %q, want %q", c.in, got, c.want)
+		}
+	}
+}
+
+// deadlineSpyStore records whether the context each listing arrived with had
+// a deadline — the fleet path's listing and the ledger path's listing are
+// distinguishable by prefix, which is exactly the boundary the timeout is
+// supposed to respect.
+type deadlineSpyStore struct {
+	release.Store
+	sawFleetList      bool
+	fleetHadDeadline  bool
+	sawLedgerDirs     bool
+	ledgerHadDeadline bool
+}
+
+func (d *deadlineSpyStore) List(ctx context.Context, prefix string) ([]string, error) {
+	if prefix == "status/boxes/" {
+		_, ok := ctx.Deadline()
+		d.sawFleetList, d.fleetHadDeadline = true, ok
+	}
+	return d.Store.List(ctx, prefix)
+}
+
+func (d *deadlineSpyStore) ListDirs(ctx context.Context, prefix string) ([]string, error) {
+	if prefix == "ledgers/" {
+		_, ok := ctx.Deadline()
+		d.sawLedgerDirs, d.ledgerHadDeadline = true, ok
+	}
+	return d.Store.ListDirs(ctx, prefix)
+}
+
+// TestStatusTickBoundsOnlyTheLedgerHalfWithADeadline: the ledger index's caps
+// bound how MANY bucket calls a tick makes, not how long they take, and this
+// loop's context has no deadline of its own — so a throttled bucket on the
+// ledger side would delay the next tick's FLEET publish, the one thing the
+// box is here to do on time. The ledger half therefore runs under its own
+// timeout, and the fleet half must keep the caller's context untouched.
+func TestStatusTickBoundsOnlyTheLedgerHalfWithADeadline(t *testing.T) {
+	reg, err := registry.Open(filepath.Join(t.TempDir(), "registry.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	spy := &deadlineSpyStore{Store: release.NewDirStore(t.TempDir())}
+	ctx := context.Background()
+
+	if err := statusTick(ctx, spy, reg, status.Probes{MachineID: "m"}, true, ""); err != nil {
+		t.Fatal(err)
+	}
+	if !spy.sawFleetList || !spy.sawLedgerDirs {
+		t.Fatalf("tripwire not armed: fleet listing seen=%v, ledger listing seen=%v", spy.sawFleetList, spy.sawLedgerDirs)
+	}
+	if !spy.ledgerHadDeadline {
+		t.Error("the ledger half must run under its own deadline")
+	}
+	if spy.fleetHadDeadline {
+		t.Error("the fleet half must run on the caller's context, undeadlined")
 	}
 }

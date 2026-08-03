@@ -9,18 +9,24 @@ import (
 	"context"
 	"encoding/json"
 	"flag"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/carlosframework/platform/internal/edge"
 	"github.com/carlosframework/platform/internal/ledger"
+	"github.com/carlosframework/platform/internal/ledger/milestones"
+	"github.com/carlosframework/platform/internal/ledger/roadmap"
 	"github.com/carlosframework/platform/internal/release"
 )
 
@@ -1839,5 +1845,999 @@ func TestLedgerVerifyVerb(t *testing.T) {
 
 	if !strings.Contains(buf.String(), "verified: 2 entries") {
 		t.Fatalf("stdout = %q, want the verified line", buf.String())
+	}
+}
+
+// ---- the chain read door, client side ------------------------------------
+
+// ledgerStepFixture builds one plausible page entry — the sha is a real
+// sha256 of the entry bytes so nothing here quietly depends on a fake one.
+func ledgerStepFixture(t *testing.T, i int, prev ledger.Cursor) ledger.Step {
+	t.Helper()
+	e := ledger.Entry{
+		Schema: ledger.Schema, Ledger: "carbon", Writer: "vicky@keymail.dev",
+		TS:      time.Date(2026, 8, 3, 12, i, 0, 0, time.UTC).Format(time.RFC3339),
+		Payload: json.RawMessage(fmt.Sprintf(`{"i":%d}`, i)),
+		PrevKey: prev.Key, PrevSHA256: prev.SHA256,
+	}
+	eb, err := json.Marshal(e)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sha := ledger.SHA256Hex(eb)
+	return ledger.Step{Key: ledger.EntryKey("bab", "titogo", "carbon", e.TS, sha), SHA256: sha, Entry: e}
+}
+
+// TestLedgerEntriesDecodesPage: the page comes back decoded — steps with
+// their key and sha, the resume cursor as a POINTER so genesis (null) is
+// distinguishable from a zero cursor — and the request carries the cursor
+// and limit as query parameters the console's read door understands.
+func TestLedgerEntriesDecodesPage(t *testing.T) {
+	step := ledgerStepFixture(t, 2, ledger.Cursor{Key: "ledgers/bab/titogo/carbon/entries/older.json", SHA256: strings.Repeat("b", 64)})
+
+	var gotPath, gotQuery string
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath, gotQuery = r.URL.Path, r.URL.Query().Encode()
+		json.NewEncoder(w).Encode(map[string]any{
+			"entries": []ledger.Step{step},
+			"next":    ledger.Cursor{Key: step.Entry.PrevKey, SHA256: step.Entry.PrevSHA256},
+			"count":   1,
+		})
+	}))
+	defer ts.Close()
+
+	s := newTestSession(ts.URL)
+	from := ledger.Cursor{Key: "ledgers/bab/titogo/carbon/entries/newer.json", SHA256: strings.Repeat("a", 64)}
+	page, err := s.ledgerEntries(context.Background(), "bab", "titogo", "carbon", from, 25)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotPath != "/api/cli/apps/bab/titogo/ledgers/carbon/entries" {
+		t.Fatalf("path = %s", gotPath)
+	}
+	want := url.Values{"from": {from.Key}, "from_sha256": {from.SHA256}, "limit": {"25"}}.Encode()
+	if gotQuery != want {
+		t.Fatalf("query = %s, want %s", gotQuery, want)
+	}
+	if page.Count != 1 || len(page.Entries) != 1 {
+		t.Fatalf("page = %+v, want one entry", page)
+	}
+	if page.Entries[0].Key != step.Key || page.Entries[0].SHA256 != step.SHA256 {
+		t.Fatalf("entry = %+v, want the server's key and sha", page.Entries[0])
+	}
+	if string(page.Entries[0].Entry.Payload) != `{"i":2}` {
+		t.Fatalf("payload = %s", page.Entries[0].Entry.Payload)
+	}
+	if page.Next == nil || page.Next.Key != step.Entry.PrevKey {
+		t.Fatalf("next = %+v, want the resume cursor the server sent", page.Next)
+	}
+
+	// A page at genesis carries null, and that must decode to a nil pointer —
+	// a paging caller stops on exactly this.
+	ts2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, `{"entries":[],"next":null,"count":0}`)
+	}))
+	defer ts2.Close()
+	last, err := newTestSession(ts2.URL).ledgerEntries(context.Background(), "bab", "titogo", "carbon", ledger.Cursor{}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if last.Next != nil {
+		t.Fatalf("next = %+v at genesis, want nil", last.Next)
+	}
+}
+
+// TestLedgerEntriesSurfacesAPIError: the read door's own diagnoses (a limit
+// out of range, a half cursor) are the caller's to see verbatim, and its
+// bare 404 becomes the ledger-shaped message head already gives rather than
+// the generic membership one — an absent chain is by far the likelier case.
+func TestLedgerEntriesSurfacesAPIError(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadRequest)
+		json.NewEncoder(w).Encode(map[string]string{"error": "limit must be a whole number from 1 to 200"})
+	}))
+	defer ts.Close()
+	if _, err := newTestSession(ts.URL).ledgerEntries(context.Background(), "bab", "titogo", "carbon",
+		ledger.Cursor{}, 9999); err == nil || !strings.Contains(err.Error(), "limit must be") {
+		t.Fatalf("ledgerEntries error = %v, want the server's 400 message surfaced", err)
+	}
+
+	missing := httptest.NewServer(http.HandlerFunc(http.NotFound))
+	defer missing.Close()
+	_, err := newTestSession(missing.URL).ledgerEntries(context.Background(), "bab", "titogo", "carbon", ledger.Cursor{}, 0)
+	if err == nil || !strings.Contains(err.Error(), `no "carbon" ledger yet`) {
+		t.Fatalf("ledgerEntries 404 = %v, want the same absent-chain message head gives", err)
+	}
+}
+
+// TestLedgerEntriesFuncWalksPages pins the milestones.EntriesFunc adapter:
+// it returns exactly the entries and next cursor ledgerEntries decoded, so
+// milestones.SeenIDs walking through it sees the same pages a direct
+// ledgerEntries caller would.
+func TestLedgerEntriesFuncWalksPages(t *testing.T) {
+	newer := ledgerStepFixture(t, 1, ledger.Cursor{Key: "ledgers/bab/titogo/milestones/entries/older.json", SHA256: strings.Repeat("b", 64)})
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		json.NewEncoder(w).Encode(map[string]any{
+			"entries": []ledger.Step{newer},
+			"next":    ledger.Cursor{Key: newer.Entry.PrevKey, SHA256: newer.Entry.PrevSHA256},
+			"count":   1,
+		})
+	}))
+	defer ts.Close()
+
+	s := newTestSession(ts.URL)
+	fn := s.ledgerEntriesFunc("bab", "titogo", "milestones")
+	steps, next, err := fn(context.Background(), ledger.Cursor{}, 25)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(steps) != 1 || steps[0].Key != newer.Key {
+		t.Fatalf("steps = %+v, want the one entry the server sent", steps)
+	}
+	if next == nil || next.Key != newer.Entry.PrevKey {
+		t.Fatalf("next = %+v, want the resume cursor", next)
+	}
+}
+
+// TestLedgerEntriesFuncTreatsNoHeadAsEmptyChain pins the first-accrual case:
+// a 404 (no HEAD yet) must come back as an empty page with no more pages,
+// not an error — SeenIDs must be able to run against an app that has never
+// published this ledger before.
+func TestLedgerEntriesFuncTreatsNoHeadAsEmptyChain(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(http.NotFound))
+	defer ts.Close()
+
+	s := newTestSession(ts.URL)
+	fn := s.ledgerEntriesFunc("bab", "titogo", "milestones")
+	steps, next, err := fn(context.Background(), ledger.Cursor{}, 25)
+	if err != nil {
+		t.Fatalf("err = %v, want nil (no HEAD yet is not a failure)", err)
+	}
+	if len(steps) != 0 || next != nil {
+		t.Fatalf("steps=%v next=%v, want an empty page with no more pages", steps, next)
+	}
+}
+
+// TestLedgerEntriesFuncMidWalk404IsHardError pins the fix for a partial
+// dedup scan: a 404 on any page OTHER than the first (from names a cursor a
+// previous page handed back) must be a hard error, never silently
+// downgraded to "the chain ends here". Converting it to an empty page would
+// leave milestones.SeenIDs with a `seen` set that's short by everything
+// older than the break — and accrue would then re-append all of it.
+func TestLedgerEntriesFuncMidWalk404IsHardError(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(http.NotFound))
+	defer ts.Close()
+
+	s := newTestSession(ts.URL)
+	fn := s.ledgerEntriesFunc("bab", "titogo", "milestones")
+	midWalkCursor := ledger.Cursor{Key: "ledgers/bab/titogo/milestones/entries/older.json", SHA256: strings.Repeat("b", 64)}
+	steps, next, err := fn(context.Background(), midWalkCursor, 25)
+	if err == nil {
+		t.Fatalf("steps=%v next=%v err=nil, want a hard error for a mid-walk 404", steps, next)
+	}
+	if !strings.Contains(err.Error(), "mid-walk") {
+		t.Fatalf("error = %v, want it to say this is a mid-walk failure, not an empty chain", err)
+	}
+}
+
+// TestLedgerSeenIDsGenuinelyEmptyWhenNoHead: a HEAD 404 is the one and only
+// case that short-circuits straight to an empty seen set — no walk is even
+// attempted.
+func TestLedgerSeenIDsGenuinelyEmptyWhenNoHead(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(http.NotFound))
+	defer ts.Close()
+
+	s := newTestSession(ts.URL)
+	seen, err := s.ledgerSeenIDs(context.Background(), "bab", "titogo", "milestones", 10000)
+	if err != nil {
+		t.Fatalf("err = %v, want nil (no HEAD at all means genuinely empty)", err)
+	}
+	if len(seen) != 0 {
+		t.Fatalf("seen = %v, want empty", seen)
+	}
+}
+
+// TestLedgerSeenIDsRefusesHeadCountMismatch: HEAD claims more entries than
+// the walk actually accounted for (a page broke partway and quietly handed
+// back fewer steps than the chain has). ledgerSeenIDs must refuse rather
+// than trust a short `seen` set.
+func TestLedgerSeenIDsRefusesHeadCountMismatch(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /api/cli/apps/bab/titogo/ledgers/milestones/head", func(w http.ResponseWriter, r *http.Request) {
+		json.NewEncoder(w).Encode(ledger.Head{Schema: ledger.Schema, HeadKey: "k", HeadSHA256: strings.Repeat("a", 64), Count: 5})
+	})
+	mux.HandleFunc("GET /api/cli/apps/bab/titogo/ledgers/milestones/entries", func(w http.ResponseWriter, r *http.Request) {
+		// The walk only ever reports 1 entry and claims genesis (next:
+		// null) — short of HEAD's claimed count of 5. A real milestone
+		// payload (with an id) so this fails on the count mismatch this
+		// test is about, not on SeenIDs' separate empty-id check.
+		step := ledger.Step{
+			Key: "ledgers/bab/titogo/milestones/entries/only.json", SHA256: strings.Repeat("c", 64),
+			Entry: ledger.Entry{
+				Schema: ledger.Schema, Ledger: "milestones",
+				Payload: json.RawMessage(`{"id":"tag:a/b:v1","date":"2026-08-01","repo":"a/b","title":"v1","ref":"https://x","kind":"tag"}`),
+			},
+		}
+		json.NewEncoder(w).Encode(map[string]any{"entries": []ledger.Step{step}, "next": nil, "count": 1})
+	})
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+
+	s := newTestSession(ts.URL)
+	_, err := s.ledgerSeenIDs(context.Background(), "bab", "titogo", "milestones", 10000)
+	if err == nil {
+		t.Fatal("want an error when the walked count doesn't match HEAD.Count, got nil")
+	}
+	if !strings.Contains(err.Error(), "walked 1") || !strings.Contains(err.Error(), "HEAD claims 5") {
+		t.Fatalf("error = %v, want it to name both counts", err)
+	}
+}
+
+// TestLedgerSeenIDsRefusesStaleConsoleHeadPresentEntries404 simulates
+// adoption swapping a symlink without restarting a long-running console:
+// the HEAD route (served by older code that already existed) answers fine
+// and reports real entries, but the /entries route (added by Task 1, not
+// yet live in the running process) 404s outright, even on the walk's very
+// first page. The cursor check alone (TestLedgerEntriesFuncMidWalk404IsHardError)
+// cannot catch this — the first page's cursor IS zero. Only the HEAD-count
+// cross-check can, and must.
+func TestLedgerSeenIDsRefusesStaleConsoleHeadPresentEntries404(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /api/cli/apps/bab/titogo/ledgers/milestones/head", func(w http.ResponseWriter, r *http.Request) {
+		json.NewEncoder(w).Encode(ledger.Head{Schema: ledger.Schema, HeadKey: "k", HeadSHA256: strings.Repeat("a", 64), Count: 3})
+	})
+	mux.HandleFunc("GET /api/cli/apps/bab/titogo/ledgers/milestones/entries", func(w http.ResponseWriter, r *http.Request) {
+		http.NotFound(w, r) // the route simply doesn't exist on this box yet
+	})
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+
+	s := newTestSession(ts.URL)
+	seen, err := s.ledgerSeenIDs(context.Background(), "bab", "titogo", "milestones", 10000)
+	if err == nil {
+		t.Fatalf("seen = %v, err = nil — want a hard error for a stale console (HEAD present, entries route 404s), not an empty chain", seen)
+	}
+	if !strings.Contains(err.Error(), "walked 0") || !strings.Contains(err.Error(), "HEAD claims 3") {
+		t.Fatalf("error = %v, want it to name both counts (0 walked vs HEAD's 3)", err)
+	}
+}
+
+// TestLedgerLogVerbAPIMode pins runLedgerLog's wiring: newest-first lines
+// carrying ts, writer, key and a ONE-LINE payload, and -n larger than a
+// single page following the cursor rather than stopping at the first page.
+func TestLedgerLogVerbAPIMode(t *testing.T) {
+	useTempCredentials(t)
+	clearDeploymentEnv(t)
+
+	newer := ledgerStepFixture(t, 1, ledger.Cursor{Key: "ledgers/bab/titogo/carbon/entries/older.json", SHA256: strings.Repeat("b", 64)})
+	older := ledgerStepFixture(t, 0, ledger.Cursor{})
+	// A payload with newlines in it: the log prints one line per entry, so
+	// the payload has to be compacted, not echoed.
+	newer.Entry.Payload = json.RawMessage("{\n  \"id\": \"m-1\"\n}")
+
+	var queries []string
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		queries = append(queries, r.URL.Query().Encode())
+		if r.URL.Query().Get("from") == "" {
+			json.NewEncoder(w).Encode(map[string]any{
+				"entries": []ledger.Step{newer},
+				"next":    ledger.Cursor{Key: older.Key, SHA256: older.SHA256},
+				"count":   1,
+			})
+			return
+		}
+		json.NewEncoder(w).Encode(map[string]any{
+			"entries": []ledger.Step{older}, "next": nil, "count": 1,
+		})
+	}))
+	defer ts.Close()
+	loginTo(t, ts.URL, "vicky@keymail.dev")
+
+	buf := captureStdout(t)
+	runLedgerLog([]string{"-app", "titogo", "-account", apiTestAccount, "-n", "2", "carbon"})
+	out := buf.String()
+
+	if !strings.Contains(out, "using "+ts.URL+" as vicky@keymail.dev") {
+		t.Fatalf("stdout = %q, want the console banner", out)
+	}
+	if !strings.Contains(out, `{"id":"m-1"}`) {
+		t.Fatalf("stdout = %q, want the payload compacted onto one line", out)
+	}
+	if !strings.Contains(out, newer.Entry.Writer) || !strings.Contains(out, newer.Key) {
+		t.Fatalf("stdout = %q, want the writer and key on the line", out)
+	}
+	// Newest first: the second page's entry comes after the first page's.
+	if i, j := strings.Index(out, newer.Key), strings.Index(out, older.Key); i < 0 || j < 0 || i > j {
+		t.Fatalf("stdout = %q, want the newest entry printed first", out)
+	}
+	if len(queries) != 2 {
+		t.Fatalf("server saw %d requests (%v), want 2 — -n 2 must follow the cursor past the first page", len(queries), queries)
+	}
+	if !strings.Contains(queries[1], "from=") || !strings.Contains(queries[1], "from_sha256=") {
+		t.Fatalf("second request query = %q, want both halves of the cursor", queries[1])
+	}
+
+	// -json is the script surface: the console's own page object, verbatim,
+	// with no human line in front of it to break a `jq` pipe.
+	jsonBuf := captureStdout(t)
+	runLedgerLog([]string{"-app", "titogo", "-account", apiTestAccount, "-n", "1", "-json", "carbon"})
+	first := strings.SplitN(strings.TrimSpace(jsonBuf.String()), "\n", 2)[0]
+	if strings.Contains(jsonBuf.String(), "using ") {
+		t.Fatalf("-json stdout = %q, want no banner line", jsonBuf.String())
+	}
+	var page struct {
+		Entries []ledger.Step  `json:"entries"`
+		Next    *ledger.Cursor `json:"next"`
+		Count   int            `json:"count"`
+	}
+	if err := json.Unmarshal([]byte(first), &page); err != nil {
+		t.Fatalf("-json stdout %q is not a page object: %v", first, err)
+	}
+	if page.Count != 1 || page.Next == nil {
+		t.Fatalf("-json page = %+v, want the console's own page object", page)
+	}
+}
+
+// TestRunLedgerLogRequiresApp: -app names which app's chain this is, and
+// there is no default. Without it the verb must refuse BEFORE it resolves a
+// session or dials anything — asserted by running the verb in a subprocess
+// (log.Fatal exits the process, which is exactly the behaviour under test)
+// with no console configured at all.
+func TestRunLedgerLogRequiresApp(t *testing.T) {
+	if os.Getenv("CARLOS_TEST_LEDGER_LOG_NO_APP") == "1" {
+		runLedgerLog([]string{"carbon"})
+		return
+	}
+	cmd := exec.Command(os.Args[0], "-test.run=TestRunLedgerLogRequiresApp", "-test.v")
+	cmd.Env = append(os.Environ(), "CARLOS_TEST_LEDGER_LOG_NO_APP=1")
+	out, err := cmd.CombinedOutput()
+	if err == nil {
+		t.Fatalf("ledger log with no -app succeeded; output:\n%s", out)
+	}
+	if !strings.Contains(string(out), "usage: carlos ledger log -app") {
+		t.Fatalf("output = %s, want the usage line naming -app", out)
+	}
+	// It refused before reaching a console: no credential lookup, no dial.
+	if strings.Contains(string(out), "carlos auth login") {
+		t.Fatalf("output = %s, want the -app refusal, not a session error", out)
+	}
+}
+
+// TestLedgerUsageListsLog: the usage text is the only discovery surface a
+// verb has, and a sub-verb missing from it is a sub-verb nobody finds.
+func TestLedgerUsageListsLog(t *testing.T) {
+	if !strings.Contains(ledgerUsage, "log     -app") {
+		t.Fatalf("ledgerUsage does not list the log sub-verb:\n%s", ledgerUsage)
+	}
+}
+
+// ---- Task 2: carlos ledger roadmap publish ----
+
+// roadmapFixtureJSON is a small, valid roadmap.File — the input every
+// roadmap-publish CLI test starts from.
+const roadmapFixtureJSON = `{"schema":1,"updated":"2026-08-03","note":"n","items":[{"title":"A","state":"shipped"},{"title":"B","state":"planned"}]}`
+
+// chdirTemp switches the process's working directory to a fresh temp dir for
+// the test's duration, restoring the original on cleanup. runLedgerRoadmapPublish
+// validates its -file argument as a repo-relative "source" path
+// (roadmap.BuildPayload's absolute/escaping guard), so a test that exercises
+// it against a real file on disk needs a relative name under a directory the
+// test controls, rather than t.TempDir()'s absolute path.
+func chdirTemp(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	orig, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(dir); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chdir(orig) })
+	return dir
+}
+
+// roadmapEntriesResponse builds one entries-door page response carrying a
+// single entry whose payload is p — the fixture the unchanged-sha and
+// -force tests read back as "the chain's current head".
+func roadmapEntriesResponse(t *testing.T, p roadmap.Payload) map[string]any {
+	t.Helper()
+	entryPayload, err := json.Marshal(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return map[string]any{
+		"entries": []map[string]any{{
+			"key":    "ledgers/" + apiTestAccount + "/platform/roadmap/entries/x.json",
+			"sha256": strings.Repeat("a", 64),
+			"entry": map[string]any{
+				"schema": 1, "ledger": "roadmap", "writer": "vicky@keymail.dev",
+				"ts": "2026-08-03T00:00:00Z", "payload": json.RawMessage(entryPayload),
+				"prev_key": "", "prev_sha256": "",
+			},
+		}},
+		"next": nil, "count": 1,
+	}
+}
+
+// TestRunLedgerRoadmapDryRunWritesNothing: -dry-run must be fully offline —
+// no console session resolved, no network call — and print a payload whose
+// blob_sha256 is exactly the real seed file's sha256, matching the plan's
+// own "Done when" command (`ledger roadmap publish -dry-run -app platform
+// -file docs/ledgers/roadmap.json`).
+func TestRunLedgerRoadmapDryRunWritesNothing(t *testing.T) {
+	// Deliberately no useTempCredentials/loginTo/clearDeploymentEnv: if
+	// -dry-run touched a console at all, this test would fail with a "not
+	// logged in" fatal instead of asserting anything.
+	raw, err := os.ReadFile("docs/ledgers/roadmap.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	buf := captureStdout(t)
+	runLedgerRoadmapPublish([]string{"-app", "platform", "-file", "docs/ledgers/roadmap.json", "-dry-run"})
+	out := buf.String()
+
+	want := ledger.SHA256Hex(raw)
+	if !strings.Contains(out, want) {
+		t.Fatalf("stdout = %q, want the seed file's sha256 %q", out, want)
+	}
+	if strings.Contains(out, "using ") {
+		t.Fatalf("stdout = %q, want no console banner in -dry-run", out)
+	}
+}
+
+// TestLedgerRoadmapPublishVerbFirstPublish: an unwritten roadmap chain
+// (entries 404s) is not an error — it means "first publish". The blob must
+// go up BEFORE the entry is appended, never the reverse, so the chain can
+// never commit to a blob that isn't stored yet.
+func TestLedgerRoadmapPublishVerbFirstPublish(t *testing.T) {
+	useTempCredentials(t)
+	clearDeploymentEnv(t)
+	dir := chdirTemp(t)
+	if err := os.WriteFile(filepath.Join(dir, "roadmap.json"), []byte(roadmapFixtureJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var order []string
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /api/cli/apps/"+apiTestAccount+"/platform/ledgers/roadmap/entries", func(w http.ResponseWriter, r *http.Request) {
+		http.NotFound(w, r)
+	})
+	mux.HandleFunc("POST /api/cli/apps/"+apiTestAccount+"/platform/ledgers/roadmap/blobs", func(w http.ResponseWriter, r *http.Request) {
+		order = append(order, "blob")
+		b, _ := io.ReadAll(r.Body)
+		json.NewEncoder(w).Encode(map[string]string{"sha256": ledger.SHA256Hex(b)})
+	})
+	mux.HandleFunc("POST /api/cli/apps/"+apiTestAccount+"/platform/ledgers/roadmap/append", func(w http.ResponseWriter, r *http.Request) {
+		order = append(order, "append")
+		json.NewEncoder(w).Encode(map[string]any{"count": 1, "sha256": strings.Repeat("a", 64)})
+	})
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+	loginTo(t, ts.URL, "vicky@keymail.dev")
+
+	buf := captureStdout(t)
+	runLedgerRoadmapPublish([]string{"-app", "platform", "-account", apiTestAccount, "-file", "roadmap.json"})
+
+	if len(order) != 2 || order[0] != "blob" || order[1] != "append" {
+		t.Fatalf("call order = %v, want [blob append]", order)
+	}
+	if !strings.Contains(buf.String(), "published roadmap") {
+		t.Fatalf("stdout = %q, want the published line", buf.String())
+	}
+}
+
+// TestLedgerRoadmapPublishVerbUnchangedIsNoOp: when the chain's head payload
+// already carries this file's sha, publish must touch neither the blobs
+// door nor the append door — just print the friendly no-op line and exit 0.
+func TestLedgerRoadmapPublishVerbUnchangedIsNoOp(t *testing.T) {
+	useTempCredentials(t)
+	clearDeploymentEnv(t)
+	dir := chdirTemp(t)
+	raw := []byte(roadmapFixtureJSON)
+	if err := os.WriteFile(filepath.Join(dir, "roadmap.json"), raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	payload, err := roadmap.BuildPayload(raw, "roadmap.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var blobCalled, appendCalled bool
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /api/cli/apps/"+apiTestAccount+"/platform/ledgers/roadmap/entries", func(w http.ResponseWriter, r *http.Request) {
+		json.NewEncoder(w).Encode(roadmapEntriesResponse(t, payload))
+	})
+	mux.HandleFunc("POST /api/cli/apps/"+apiTestAccount+"/platform/ledgers/roadmap/blobs", func(w http.ResponseWriter, r *http.Request) {
+		blobCalled = true
+	})
+	mux.HandleFunc("POST /api/cli/apps/"+apiTestAccount+"/platform/ledgers/roadmap/append", func(w http.ResponseWriter, r *http.Request) {
+		appendCalled = true
+	})
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+	loginTo(t, ts.URL, "vicky@keymail.dev")
+
+	buf := captureStdout(t)
+	runLedgerRoadmapPublish([]string{"-app", "platform", "-account", apiTestAccount, "-file", "roadmap.json"})
+
+	if blobCalled || appendCalled {
+		t.Fatalf("blobCalled=%v appendCalled=%v, want neither on an unchanged sha", blobCalled, appendCalled)
+	}
+	if !strings.Contains(buf.String(), "roadmap unchanged") {
+		t.Fatalf("stdout = %q, want the no-op message", buf.String())
+	}
+}
+
+// TestLedgerRoadmapPublishVerbForceOverridesUnchanged: -force skips the
+// head-check entirely (the entries door is never called) and always
+// publishes, even over an identical sha.
+func TestLedgerRoadmapPublishVerbForceOverridesUnchanged(t *testing.T) {
+	useTempCredentials(t)
+	clearDeploymentEnv(t)
+	dir := chdirTemp(t)
+	raw := []byte(roadmapFixtureJSON)
+	if err := os.WriteFile(filepath.Join(dir, "roadmap.json"), raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	payload, err := roadmap.BuildPayload(raw, "roadmap.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var blobCalled, appendCalled, entriesCalled bool
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /api/cli/apps/"+apiTestAccount+"/platform/ledgers/roadmap/entries", func(w http.ResponseWriter, r *http.Request) {
+		entriesCalled = true
+		json.NewEncoder(w).Encode(roadmapEntriesResponse(t, payload))
+	})
+	mux.HandleFunc("POST /api/cli/apps/"+apiTestAccount+"/platform/ledgers/roadmap/blobs", func(w http.ResponseWriter, r *http.Request) {
+		blobCalled = true
+		b, _ := io.ReadAll(r.Body)
+		json.NewEncoder(w).Encode(map[string]string{"sha256": ledger.SHA256Hex(b)})
+	})
+	mux.HandleFunc("POST /api/cli/apps/"+apiTestAccount+"/platform/ledgers/roadmap/append", func(w http.ResponseWriter, r *http.Request) {
+		appendCalled = true
+		json.NewEncoder(w).Encode(map[string]any{"count": 2, "sha256": strings.Repeat("b", 64)})
+	})
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+	loginTo(t, ts.URL, "vicky@keymail.dev")
+
+	buf := captureStdout(t)
+	runLedgerRoadmapPublish([]string{"-app", "platform", "-account", apiTestAccount, "-file", "roadmap.json", "-force"})
+
+	if !blobCalled || !appendCalled {
+		t.Fatalf("blobCalled=%v appendCalled=%v, want both when -force is set", blobCalled, appendCalled)
+	}
+	if entriesCalled {
+		t.Fatal("entries door called even though -force was set — the head check must be skipped entirely under -force")
+	}
+	if !strings.Contains(buf.String(), "published roadmap") {
+		t.Fatalf("stdout = %q, want the published line", buf.String())
+	}
+}
+
+// TestLedgerUsageListsRoadmap: the usage text is the only discovery surface
+// a verb has, and a sub-verb missing from it is a sub-verb nobody finds.
+func TestLedgerUsageListsRoadmap(t *testing.T) {
+	if !strings.Contains(ledgerUsage, "roadmap publish") {
+		t.Fatalf("ledgerUsage does not list the roadmap sub-verb:\n%s", ledgerUsage)
+	}
+}
+
+// ---- Task 3: carlos ledger milestones accrue ----
+
+// fakeMilestonesRun answers the three gh command shapes GH issues with
+// fixed, plausible output — a self-contained fake (not sharing the
+// milestones package's own unexported testdata helpers, which this package
+// cannot reach) exercising the CLI wiring end to end: one new tag,
+// v1.0.0, and no merged PRs.
+func fakeMilestonesRun(t *testing.T) func(ctx context.Context, args ...string) ([]byte, error) {
+	t.Helper()
+	return func(ctx context.Context, args ...string) ([]byte, error) {
+		joined := strings.Join(args, " ")
+		switch {
+		case strings.Contains(joined, "/commits/"):
+			return []byte("2026-08-01T00:00:00Z\n"), nil
+		case strings.Contains(joined, "/tags"):
+			return []byte("v1.0.0\tdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef\n"), nil
+		case strings.Contains(joined, "/pulls"):
+			return []byte(""), nil
+		}
+		return nil, fmt.Errorf("fakeMilestonesRun: unexpected args %v", args)
+	}
+}
+
+// stubMilestonesGH swaps the newMilestonesGH seam for one built on
+// fakeMilestonesRun, so runLedgerMilestonesAccrue never shells out to a real
+// `gh` binary during a test — this sandbox (and most CI) has none installed
+// or authenticated.
+func stubMilestonesGH(t *testing.T) {
+	t.Helper()
+	orig := newMilestonesGH
+	newMilestonesGH = func() *milestones.GH {
+		return &milestones.GH{Run: fakeMilestonesRun(t), MaxPerRepo: milestones.DefaultMax}
+	}
+	t.Cleanup(func() { newMilestonesGH = orig })
+}
+
+// TestRunLedgerMilestonesAccrueDryRunWritesNothing: -dry-run still reads the
+// chain (Idempotency: "-dry-run reads (HEAD + entries) and writes
+// nothing") — unlike roadmap publish's fully-offline -dry-run, this one
+// needs a console session because it needs to know what's already
+// appended. The append door must never be called.
+func TestRunLedgerMilestonesAccrueDryRunWritesNothing(t *testing.T) {
+	useTempCredentials(t)
+	clearDeploymentEnv(t)
+	stubMilestonesGH(t)
+
+	var appendCalled bool
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /api/cli/apps/"+apiTestAccount+"/platform/ledgers/milestones/entries", func(w http.ResponseWriter, r *http.Request) {
+		http.NotFound(w, r) // no HEAD yet: first accrual
+	})
+	mux.HandleFunc("POST /api/cli/apps/"+apiTestAccount+"/platform/ledgers/milestones/append", func(w http.ResponseWriter, r *http.Request) {
+		appendCalled = true
+	})
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+	loginTo(t, ts.URL, "vicky@keymail.dev")
+
+	buf := captureStdout(t)
+	runLedgerMilestonesAccrue([]string{
+		"-app", "platform", "-account", apiTestAccount,
+		"-repos", "acme/demo", "-overlay", "", "-dry-run",
+	})
+	out := buf.String()
+
+	if appendCalled {
+		t.Fatal("append door called under -dry-run")
+	}
+	if !strings.Contains(out, "would be appended") {
+		t.Fatalf("stdout = %q, want the dry-run summary line", out)
+	}
+	if !strings.Contains(out, "v1.0.0") {
+		t.Fatalf("stdout = %q, want the pending table to list the new tag v1.0.0", out)
+	}
+}
+
+// TestRunLedgerMilestonesAccrueAppendsInOrderWithYes: -yes skips the
+// interactive confirmation and appends the pending milestone.
+func TestRunLedgerMilestonesAccrueAppendsInOrderWithYes(t *testing.T) {
+	useTempCredentials(t)
+	clearDeploymentEnv(t)
+	stubMilestonesGH(t)
+
+	var appended []string
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /api/cli/apps/"+apiTestAccount+"/platform/ledgers/milestones/entries", func(w http.ResponseWriter, r *http.Request) {
+		http.NotFound(w, r)
+	})
+	mux.HandleFunc("POST /api/cli/apps/"+apiTestAccount+"/platform/ledgers/milestones/append", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Payload json.RawMessage `json:"payload"`
+		}
+		b, _ := io.ReadAll(r.Body)
+		json.Unmarshal(b, &body)
+		appended = append(appended, string(body.Payload))
+		json.NewEncoder(w).Encode(map[string]any{"count": len(appended), "sha256": strings.Repeat("a", 64)})
+	})
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+	loginTo(t, ts.URL, "vicky@keymail.dev")
+
+	buf := captureStdout(t)
+	runLedgerMilestonesAccrue([]string{
+		"-app", "platform", "-account", apiTestAccount,
+		"-repos", "acme/demo", "-overlay", "", "-yes",
+	})
+	out := buf.String()
+
+	if len(appended) != 1 {
+		t.Fatalf("appended %d entries, want 1: %v", len(appended), appended)
+	}
+	if !strings.Contains(appended[0], `"id":"tag:acme/demo:v1.0.0"`) {
+		t.Fatalf("appended payload = %s, want the tag milestone", appended[0])
+	}
+	if !strings.Contains(out, "appended 1 milestone") {
+		t.Fatalf("stdout = %q, want the appended summary line", out)
+	}
+}
+
+// swapStdin replaces os.Stdin with a pipe carrying content, restoring the
+// original on cleanup — the same pattern TestLedgerAppendVerbReadsStdin
+// uses for runLedgerAppend's own "-" stdin argument.
+func swapStdin(t *testing.T, content string) {
+	t.Helper()
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.WriteString(content); err != nil {
+		t.Fatal(err)
+	}
+	w.Close()
+	orig := os.Stdin
+	os.Stdin = r
+	t.Cleanup(func() { os.Stdin = orig })
+}
+
+// TestRunLedgerMilestonesAccrueConfirmNoAppendsNothing: without -yes, the
+// verb asks for confirmation (Idempotency #6) — answering "n" must append
+// nothing.
+func TestRunLedgerMilestonesAccrueConfirmNoAppendsNothing(t *testing.T) {
+	useTempCredentials(t)
+	clearDeploymentEnv(t)
+	stubMilestonesGH(t)
+
+	var appendCalled bool
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /api/cli/apps/"+apiTestAccount+"/platform/ledgers/milestones/head", func(w http.ResponseWriter, r *http.Request) {
+		http.NotFound(w, r)
+	})
+	mux.HandleFunc("GET /api/cli/apps/"+apiTestAccount+"/platform/ledgers/milestones/entries", func(w http.ResponseWriter, r *http.Request) {
+		http.NotFound(w, r)
+	})
+	mux.HandleFunc("POST /api/cli/apps/"+apiTestAccount+"/platform/ledgers/milestones/append", func(w http.ResponseWriter, r *http.Request) {
+		appendCalled = true
+	})
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+	loginTo(t, ts.URL, "vicky@keymail.dev")
+
+	swapStdin(t, "n\n")
+
+	buf := captureStdout(t)
+	runLedgerMilestonesAccrue([]string{
+		"-app", "platform", "-account", apiTestAccount,
+		"-repos", "acme/demo", "-overlay", "",
+	})
+	out := buf.String()
+
+	if appendCalled {
+		t.Fatal("append door called after answering \"n\" to the confirmation prompt")
+	}
+	if !strings.Contains(out, "aborted") {
+		t.Fatalf("stdout = %q, want the aborted message", out)
+	}
+}
+
+// TestRunLedgerMilestonesAccrueConfirmYesAppends: without -yes, answering
+// "y" at the interactive prompt appends the pending milestone.
+func TestRunLedgerMilestonesAccrueConfirmYesAppends(t *testing.T) {
+	useTempCredentials(t)
+	clearDeploymentEnv(t)
+	stubMilestonesGH(t)
+
+	var appendCalled bool
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /api/cli/apps/"+apiTestAccount+"/platform/ledgers/milestones/head", func(w http.ResponseWriter, r *http.Request) {
+		http.NotFound(w, r)
+	})
+	mux.HandleFunc("GET /api/cli/apps/"+apiTestAccount+"/platform/ledgers/milestones/entries", func(w http.ResponseWriter, r *http.Request) {
+		http.NotFound(w, r)
+	})
+	mux.HandleFunc("POST /api/cli/apps/"+apiTestAccount+"/platform/ledgers/milestones/append", func(w http.ResponseWriter, r *http.Request) {
+		appendCalled = true
+		json.NewEncoder(w).Encode(map[string]any{"count": 1, "sha256": strings.Repeat("a", 64)})
+	})
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+	loginTo(t, ts.URL, "vicky@keymail.dev")
+
+	swapStdin(t, "y\n")
+
+	buf := captureStdout(t)
+	runLedgerMilestonesAccrue([]string{
+		"-app", "platform", "-account", apiTestAccount,
+		"-repos", "acme/demo", "-overlay", "",
+	})
+	out := buf.String()
+
+	if !appendCalled {
+		t.Fatal("append door never called after answering \"y\" to the confirmation prompt")
+	}
+	if !strings.Contains(out, "appended 1 milestone") {
+		t.Fatalf("stdout = %q, want the appended summary line", out)
+	}
+}
+
+// TestRunLedgerMilestonesAccrueRequiresApp: -app names which app's chain
+// this is, and there is no default. Without it the verb must refuse BEFORE
+// resolving a session or dialing anything — asserted in a subprocess for
+// log.Fatal's own reason (TestRunLedgerLogRequiresApp).
+func TestRunLedgerMilestonesAccrueRequiresApp(t *testing.T) {
+	if os.Getenv("CARLOS_TEST_LEDGER_MILESTONES_NO_APP") == "1" {
+		runLedgerMilestonesAccrue([]string{"-overlay", ""})
+		return
+	}
+	cmd := exec.Command(os.Args[0], "-test.run=TestRunLedgerMilestonesAccrueRequiresApp", "-test.v")
+	cmd.Env = append(os.Environ(), "CARLOS_TEST_LEDGER_MILESTONES_NO_APP=1")
+	out, err := cmd.CombinedOutput()
+	if err == nil {
+		t.Fatalf("milestones accrue with no -app succeeded; output:\n%s", out)
+	}
+	if !strings.Contains(string(out), "usage: carlos ledger milestones accrue -app") {
+		t.Fatalf("output = %s, want the usage line naming -app", out)
+	}
+	if strings.Contains(string(out), "carlos auth login") {
+		t.Fatalf("output = %s, want the -app refusal, not a session error", out)
+	}
+}
+
+// TestRunLedgerMilestonesAccrueRefusesInvalidPendingBeforeAppending pins
+// the fix for landing a partial write: a locally-detectable invalid
+// milestone (here, a malformed commit date from a misbehaving `gh`) must
+// refuse the WHOLE run before the first ledgerAppend — never some pending
+// items appended followed by a fatal error on a later one. Asserted in a
+// subprocess because the refusal is a log.Fatal (matches every other
+// -app-less/invalid-input refusal in this file).
+func TestRunLedgerMilestonesAccrueRefusesInvalidPendingBeforeAppending(t *testing.T) {
+	if os.Getenv("CARLOS_TEST_LEDGER_MILESTONES_INVALID_PENDING") == "1" {
+		useTempCredentials(t)
+		clearDeploymentEnv(t)
+
+		orig := newMilestonesGH
+		newMilestonesGH = func() *milestones.GH {
+			return &milestones.GH{
+				Run: func(ctx context.Context, args ...string) ([]byte, error) {
+					joined := strings.Join(args, " ")
+					switch {
+					case strings.Contains(joined, "/commits/"):
+						// Malformed committer date: GH.Tags takes the first
+						// 10 bytes verbatim, so this becomes an invalid
+						// (non-YYYY-MM-DD) Milestone.Date — Valid() must
+						// catch it before anything is appended.
+						return []byte("not-a-real-date\n"), nil
+					case strings.Contains(joined, "/tags"):
+						return []byte("v1.0.0\tdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef\n"), nil
+					case strings.Contains(joined, "/pulls"):
+						return []byte(""), nil
+					}
+					return nil, fmt.Errorf("unexpected args %v", args)
+				},
+				MaxPerRepo: milestones.DefaultMax,
+			}
+		}
+		defer func() { newMilestonesGH = orig }()
+
+		mux := http.NewServeMux()
+		mux.HandleFunc("GET /api/cli/apps/"+apiTestAccount+"/platform/ledgers/milestones/head", func(w http.ResponseWriter, r *http.Request) {
+			http.NotFound(w, r)
+		})
+		mux.HandleFunc("GET /api/cli/apps/"+apiTestAccount+"/platform/ledgers/milestones/entries", func(w http.ResponseWriter, r *http.Request) {
+			http.NotFound(w, r)
+		})
+		mux.HandleFunc("POST /api/cli/apps/"+apiTestAccount+"/platform/ledgers/milestones/append", func(w http.ResponseWriter, r *http.Request) {
+			fmt.Println("APPEND CALLED — this must never happen")
+		})
+		ts := httptest.NewServer(mux)
+		defer ts.Close()
+		loginTo(t, ts.URL, "vicky@keymail.dev")
+
+		runLedgerMilestonesAccrue([]string{
+			"-app", "platform", "-account", apiTestAccount,
+			"-repos", "acme/demo", "-overlay", "", "-yes",
+		})
+		return
+	}
+
+	cmd := exec.Command(os.Args[0], "-test.run=TestRunLedgerMilestonesAccrueRefusesInvalidPendingBeforeAppending", "-test.v")
+	cmd.Env = append(os.Environ(), "CARLOS_TEST_LEDGER_MILESTONES_INVALID_PENDING=1")
+	out, err := cmd.CombinedOutput()
+	if err == nil {
+		t.Fatalf("accrue with an invalid pending milestone succeeded; output:\n%s", out)
+	}
+	if strings.Contains(string(out), "APPEND CALLED") {
+		t.Fatalf("append door was called before validation refused the run:\n%s", out)
+	}
+	if !strings.Contains(string(out), "is invalid, refusing the whole run") {
+		t.Fatalf("output = %s, want the validation-refusal message naming the invalid item", out)
+	}
+}
+
+// TestLedgerUsageListsMilestones: the usage text is the only discovery
+// surface a verb has, and a sub-verb missing from it is a sub-verb nobody
+// finds.
+func TestLedgerUsageListsMilestones(t *testing.T) {
+	if !strings.Contains(ledgerUsage, "milestones accrue") {
+		t.Fatalf("ledgerUsage does not list the milestones sub-verb:\n%s", ledgerUsage)
+	}
+}
+
+// fakeMilestonesLedger is a minimal, STATEFUL in-memory chain for the
+// milestones ledger: it really appends and really answers the entries door
+// from what it holds, so a test can run runLedgerMilestonesAccrue twice in
+// a row and see the second run read what the first run wrote — end-to-end
+// evidence for the plan's own "Done when" bar ("a second accrue over the
+// same fixtures yields zero pending milestones").
+type fakeMilestonesLedger struct {
+	mu      sync.Mutex
+	entries []ledger.Step // append order; last is HEAD
+}
+
+func (f *fakeMilestonesLedger) handler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /api/cli/apps/"+apiTestAccount+"/platform/ledgers/milestones/head", func(w http.ResponseWriter, r *http.Request) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		if len(f.entries) == 0 {
+			http.NotFound(w, r)
+			return
+		}
+		last := f.entries[len(f.entries)-1]
+		json.NewEncoder(w).Encode(ledger.Head{
+			Schema: ledger.Schema, HeadKey: last.Key, HeadSHA256: last.SHA256, Count: len(f.entries),
+		})
+	})
+	mux.HandleFunc("GET /api/cli/apps/"+apiTestAccount+"/platform/ledgers/milestones/entries", func(w http.ResponseWriter, r *http.Request) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		if len(f.entries) == 0 {
+			http.NotFound(w, r)
+			return
+		}
+		steps := make([]ledger.Step, 0, len(f.entries))
+		for i := len(f.entries) - 1; i >= 0; i-- {
+			steps = append(steps, f.entries[i])
+		}
+		json.NewEncoder(w).Encode(map[string]any{"entries": steps, "next": nil, "count": len(steps)})
+	})
+	mux.HandleFunc("POST /api/cli/apps/"+apiTestAccount+"/platform/ledgers/milestones/append", func(w http.ResponseWriter, r *http.Request) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		var body struct {
+			Payload json.RawMessage `json:"payload"`
+		}
+		b, _ := io.ReadAll(r.Body)
+		json.Unmarshal(b, &body)
+		var prevKey, prevSHA string
+		if len(f.entries) > 0 {
+			last := f.entries[len(f.entries)-1]
+			prevKey, prevSHA = last.Key, last.SHA256
+		}
+		e := ledger.Entry{
+			Schema: ledger.Schema, Ledger: milestonesLedgerName, Writer: "vicky@keymail.dev",
+			TS: time.Now().UTC().Format(time.RFC3339), Payload: body.Payload,
+			PrevKey: prevKey, PrevSHA256: prevSHA,
+		}
+		eb, _ := json.Marshal(e)
+		sha := ledger.SHA256Hex(eb)
+		key := ledger.EntryKey(apiTestAccount, "platform", milestonesLedgerName, e.TS, sha)
+		f.entries = append(f.entries, ledger.Step{Key: key, SHA256: sha, Entry: e})
+		json.NewEncoder(w).Encode(map[string]any{"count": len(f.entries), "sha256": sha})
+	})
+	return mux
+}
+
+// TestRunLedgerMilestonesAccrueSecondRunIsEmpty is the CLI-level version of
+// the plan's "Done when" bar: with the SAME fake gh fixtures, a second
+// accrue run over a chain the first run actually wrote to finds nothing
+// pending — proof that SeenIDs re-walking the chain (not any local state)
+// is what makes accrue idempotent.
+func TestRunLedgerMilestonesAccrueSecondRunIsEmpty(t *testing.T) {
+	useTempCredentials(t)
+	clearDeploymentEnv(t)
+	stubMilestonesGH(t)
+
+	fake := &fakeMilestonesLedger{}
+	ts := httptest.NewServer(fake.handler())
+	defer ts.Close()
+	loginTo(t, ts.URL, "vicky@keymail.dev")
+
+	args := []string{"-app", "platform", "-account", apiTestAccount, "-repos", "acme/demo", "-overlay", "", "-yes"}
+
+	buf1 := captureStdout(t)
+	runLedgerMilestonesAccrue(args)
+	if !strings.Contains(buf1.String(), "appended 1 milestone") {
+		t.Fatalf("first run stdout = %q, want it to append 1 milestone", buf1.String())
+	}
+
+	buf2 := captureStdout(t)
+	runLedgerMilestonesAccrue(args)
+	if !strings.Contains(buf2.String(), "nothing pending") {
+		t.Fatalf("second run stdout = %q, want \"nothing pending\" (idempotent re-run against what run 1 actually wrote)", buf2.String())
 	}
 }

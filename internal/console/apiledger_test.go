@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"slices"
 	"strings"
 	"testing"
@@ -725,4 +726,244 @@ func TestAPILedgerStoreFailureStatuses(t *testing.T) {
 			}
 		}
 	})
+}
+
+// ---- the chain read door -------------------------------------------------
+//
+// GET .../ledgers/{ledger}/entries is the one door an accrual tool has: it
+// runs on a contributor machine with NO bucket credentials, and it must be
+// able to see what it already appended before it appends again. Everything
+// it returns has been walked by ledger.Walk — re-hashed, prefix-pinned, and
+// checked to name this ledger — because a dedup decision made on unchecked
+// bytes is not a dedup decision.
+
+// ledgerEntriesPage is the read door's response shape, decoded.
+type ledgerEntriesPage struct {
+	Entries []ledger.Step  `json:"entries"`
+	Next    *ledger.Cursor `json:"next"`
+	Count   int            `json:"count"`
+}
+
+// appendN puts n entries on carbon through the API, so the chain under test
+// is one the write door actually produced.
+func appendN(t *testing.T, fx *consoleFixture, token string, n int) {
+	t.Helper()
+	for i := range n {
+		status, out := postBody(t, fx.ts.URL+"/api/cli/apps/bab/titogo/ledgers/carbon/append", token,
+			fmt.Sprintf(`{"payload":{"i":%d}}`, i))
+		if status != http.StatusOK {
+			t.Fatalf("append %d = %d %s", i, status, out)
+		}
+	}
+}
+
+func getEntries(t *testing.T, fx *consoleFixture, token, query string) (int, string, ledgerEntriesPage) {
+	t.Helper()
+	status, body := getRaw(t, fx.ts.URL+"/api/cli/apps/bab/titogo/ledgers/carbon/entries"+query, token)
+	var page ledgerEntriesPage
+	if status == http.StatusOK {
+		if err := json.Unmarshal([]byte(body), &page); err != nil {
+			t.Fatalf("entries body %s: %v", body, err)
+		}
+	}
+	return status, body, page
+}
+
+// TestAPILedgerEntriesWalksBackFromHead: no cursor means start at HEAD,
+// newest first, and every entry carries the key and sha it was verified
+// against — the two halves a caller needs to resume.
+func TestAPILedgerEntriesWalksBackFromHead(t *testing.T) {
+	fx, token := ledgerFixture(t, "code-ledger-entries")
+	appendN(t, fx, token, 3)
+
+	status, body, page := getEntries(t, fx, token, "")
+	if status != http.StatusOK {
+		t.Fatalf("entries = %d %s", status, body)
+	}
+	if page.Count != 3 || len(page.Entries) != 3 {
+		t.Fatalf("page = %+v, want 3 entries and count 3", page)
+	}
+	if string(page.Entries[0].Entry.Payload) != `{"i":2}` {
+		t.Fatalf("first entry payload = %s, want the newest {\"i\":2}", page.Entries[0].Entry.Payload)
+	}
+	if page.Next != nil {
+		t.Fatalf("next = %+v after walking a 3-entry chain in one page, want null", page.Next)
+	}
+	// Every sha returned is the sha of the stored bytes — the door hands
+	// back nothing it did not re-hash.
+	for _, s := range page.Entries {
+		stored, _, err := fx.rel.Get(context.Background(), s.Key)
+		if err != nil {
+			t.Fatalf("stored %s: %v", s.Key, err)
+		}
+		if ledger.SHA256Hex(stored) != s.SHA256 {
+			t.Fatalf("entry %s carries sha %s, stored bytes hash to %s", s.Key, s.SHA256, ledger.SHA256Hex(stored))
+		}
+		if s.Entry.Writer != "alice@keymail.dev" {
+			t.Fatalf("entry writer = %q, want the authenticated identity", s.Entry.Writer)
+		}
+	}
+}
+
+// TestAPILedgerEntriesPagesWithCursor: limit bounds the page, next names
+// where to resume, and resuming from it sees the rest exactly once.
+func TestAPILedgerEntriesPagesWithCursor(t *testing.T) {
+	fx, token := ledgerFixture(t, "code-ledger-entries-page")
+	appendN(t, fx, token, 4)
+
+	status, body, first := getEntries(t, fx, token, "?limit=2")
+	if status != http.StatusOK {
+		t.Fatalf("entries = %d %s", status, body)
+	}
+	if first.Count != 2 || first.Next == nil {
+		t.Fatalf("first page = %+v, want 2 entries and a cursor", first)
+	}
+
+	q := "?from=" + url.QueryEscape(first.Next.Key) + "&from_sha256=" + url.QueryEscape(first.Next.SHA256) + "&limit=2"
+	status, body, second := getEntries(t, fx, token, q)
+	if status != http.StatusOK {
+		t.Fatalf("resumed entries = %d %s", status, body)
+	}
+	if second.Count != 2 || second.Next != nil {
+		t.Fatalf("second page = %+v, want the last 2 entries and a null cursor", second)
+	}
+
+	var seen []string
+	for _, s := range append(append([]ledger.Step{}, first.Entries...), second.Entries...) {
+		seen = append(seen, string(s.Entry.Payload))
+	}
+	want := `{"i":3},{"i":2},{"i":1},{"i":0}`
+	if strings.Join(seen, ",") != want {
+		t.Fatalf("paged walk saw %v, want %s", seen, want)
+	}
+}
+
+// TestAPILedgerEntriesRejectsBadLimit: the limit a client sends is the work
+// the console does, so it is bounded here — zero, negative, past MaxWalk and
+// non-numeric are all the caller's 400, never a silent substitution.
+func TestAPILedgerEntriesRejectsBadLimit(t *testing.T) {
+	fx, token := ledgerFixture(t, "code-ledger-entries-limit")
+	appendN(t, fx, token, 1)
+
+	for _, q := range []string{"?limit=0", "?limit=-1", "?limit=abc",
+		fmt.Sprintf("?limit=%d", ledger.MaxWalk+1)} {
+		if status, body, _ := getEntries(t, fx, token, q); status != http.StatusBadRequest {
+			t.Errorf("entries%s = %d %s, want 400", q, status, body)
+		}
+	}
+	if status, body, _ := getEntries(t, fx, token, fmt.Sprintf("?limit=%d", ledger.MaxWalk)); status != http.StatusOK {
+		t.Fatalf("entries at the cap itself = %d %s, want 200", status, body)
+	}
+}
+
+// TestAPILedgerEntriesRequiresCursorSHA: a key with no sha is a request to
+// return bytes with nothing to check them against. Refused — and so is a sha
+// with no key, which is the same mistake from the other end.
+func TestAPILedgerEntriesRequiresCursorSHA(t *testing.T) {
+	fx, token := ledgerFixture(t, "code-ledger-entries-cursor")
+	appendN(t, fx, token, 2)
+
+	status, body, page := getEntries(t, fx, token, "")
+	if status != http.StatusOK {
+		t.Fatalf("entries = %d %s", status, body)
+	}
+	key := page.Entries[0].Key
+
+	if status, body, _ := getEntries(t, fx, token, "?from="+url.QueryEscape(key)); status != http.StatusBadRequest {
+		t.Errorf("from with no from_sha256 = %d %s, want 400", status, body)
+	}
+	if status, body, _ := getEntries(t, fx, token, "?from_sha256="+page.Entries[0].SHA256); status != http.StatusBadRequest {
+		t.Errorf("from_sha256 with no from = %d %s, want 400", status, body)
+	}
+
+	// A cursor pointing at an object outside this ledger's own entries/ is
+	// the CALLER's mistake, not a broken bucket: ledger.Walk refuses to
+	// follow it either way, but a 500 "could not reach the ledger store"
+	// would be a lie about whose fault it is and what to do about it.
+	foreign := "?from=" + url.QueryEscape(ledger.Prefix("bab", "titogo", "iron")+"entries/x.json") +
+		"&from_sha256=" + strings.Repeat("a", 64)
+	if status, body, _ := getEntries(t, fx, token, foreign); status != http.StatusBadRequest {
+		t.Errorf("a cursor outside this ledger = %d %s, want 400", status, body)
+	}
+}
+
+// TestAPILedgerEntries404sUnknownChain: a ledger nothing was ever appended
+// to is the same bare 404 head gives — there is nothing to distinguish, and
+// nothing that should be.
+func TestAPILedgerEntries404sUnknownChain(t *testing.T) {
+	fx, token := ledgerFixture(t, "code-ledger-entries-missing")
+
+	status, body := getRaw(t, fx.ts.URL+"/api/cli/apps/bab/titogo/ledgers/nothing-here/entries", token)
+	if status != http.StatusNotFound {
+		t.Fatalf("entries of an unwritten ledger = %d %q, want 404", status, body)
+	}
+	if body != "404 page not found\n" {
+		t.Fatalf("refusal body = %q, want the stdlib http.NotFound output", body)
+	}
+	// A ledger name that isn't one never reaches the store.
+	if status, body := getRaw(t, fx.ts.URL+"/api/cli/apps/bab/titogo/ledgers/Not%20Valid/entries", token); status != http.StatusBadRequest {
+		t.Fatalf("entries with a bad ledger name = %d %s, want 400", status, body)
+	}
+}
+
+// TestAPILedgerEntriesIdentical404ForForeignApp: the read door is gated by
+// apiAccountApp like every other route here, so a non-member's refusal is
+// byte-identical to a real chain's absence. A read door that answered
+// differently would be the probe oracle the write doors are not.
+func TestAPILedgerEntriesIdentical404ForForeignApp(t *testing.T) {
+	fx, token := ledgerFixture(t, "code-ledger-entries-authz")
+	appendN(t, fx, token, 1)
+
+	eve := cliToken(t, fx, "eve@keymail.dev", "code-ledger-entries-eve")
+	statusA, bodyA := getRaw(t, fx.ts.URL+"/api/cli/apps/bab/titogo/ledgers/carbon/entries", eve)
+	if statusA != http.StatusNotFound {
+		t.Fatalf("entries as a non-member = %d %q, want 404", statusA, bodyA)
+	}
+	statusB, bodyB := getRaw(t, fx.ts.URL+"/api/cli/apps/bab/titogo/ledgers/nothing-here/entries", token)
+	if statusB != http.StatusNotFound {
+		t.Fatalf("entries of an absent chain = %d %q, want 404", statusB, bodyB)
+	}
+	if bodyA != bodyB {
+		t.Fatalf("the two refusals differ:\n(non-member) %q\n(absent chain) %q", bodyA, bodyB)
+	}
+	// No token at all is the 401 every CLI door gives.
+	if status, _ := getRaw(t, fx.ts.URL+"/api/cli/apps/bab/titogo/ledgers/carbon/entries", ""); status != http.StatusUnauthorized {
+		t.Fatalf("entries with no token = %d, want 401", status)
+	}
+}
+
+// TestAPILedgerEntriesIgnoresPublicFlag: this is a MEMBER door, not a public
+// one. Accrual must read a chain that was never published — the opt-in
+// manifest gates SERVING at the edge, never a member's own read (spec §2.3).
+func TestAPILedgerEntriesIgnoresPublicFlag(t *testing.T) {
+	fx, token := ledgerFixture(t, "code-ledger-entries-private")
+	appendN(t, fx, token, 1)
+
+	// Nothing published: no ledgers.json exists at all.
+	if _, _, err := fx.rel.Get(context.Background(), ledger.ManifestKey("bab", "titogo")); err == nil {
+		t.Fatal("the fixture published a manifest — this test needs an unpublished app")
+	}
+	status, body, page := getEntries(t, fx, token, "")
+	if status != http.StatusOK {
+		t.Fatalf("entries on an unpublished chain = %d %s, want 200", status, body)
+	}
+	if page.Count != 1 {
+		t.Fatalf("page = %+v, want the one appended entry", page)
+	}
+
+	// Explicitly unpublished is the same: the flag governs the edge, not this.
+	if status, out := postBody(t, fx.ts.URL+"/api/cli/apps/bab/titogo/ledgers/publish", token,
+		`{"public":false,"ledgers":["carbon"]}`); status != http.StatusOK {
+		t.Fatalf("unpublish = %d %s", status, out)
+	}
+	if status, body, page := getEntries(t, fx, token, ""); status != http.StatusOK || page.Count != 1 {
+		t.Fatalf("entries after an unpublish = %d %s (%+v), want 200 with the entry", status, body, page)
+	}
+
+	// And the read door carries no write budget, exactly like head/list.
+	for range 40 {
+		if status, _, _ := getEntries(t, fx, token, ""); status != http.StatusOK {
+			t.Fatalf("entries became %d under repeated reads — the read door must be unlimited", status)
+		}
+	}
 }

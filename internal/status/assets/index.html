@@ -5,9 +5,11 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Fleet status</title>
 <link rel="stylesheet" href="status.css">
+<link rel="stylesheet" href="ledgers.css">
 </head>
 <body>
 <header class="masthead">
+  <nav class="site-nav" id="site-nav" aria-label="Sections"></nav>
   <h1>Fleet status</h1>
   <p class="generated" id="generated">Loading…</p>
 </header>
@@ -262,6 +264,228 @@
     });
 
   renderFallback();
+})();
+</script>
+<script>
+(function () {
+  "use strict";
+
+  // ---- nav block (keep byte-identical with assets/ledgers.html) ----
+  // The masthead nav, carried VERBATIM by both status pages. The fleet
+  // page's same-origin assertion bans loading a script from a URL, and a
+  // shared nav is not worth weakening a privacy test for (plan ruling 7),
+  // so the two copies are kept honest by TestNavBlockIdenticalInBothPages,
+  // which compares exactly these bytes. Everything the nav needs lives
+  // inside the block — the one network door (fetchJSON) and the one href
+  // assignment (safeHref) — which is also why the ledger views below can
+  // use them.
+
+  // The ledger branch is the only thing either page fetches by absolute
+  // path. The discovery index is the one object in it that isn't part of a
+  // chain, and it sits under the same prefix, so one prefix is the whole
+  // allowlist.
+  var LEDGER_PATH_PREFIX = "/ledgers/";
+  var LEDGER_INDEX_PATH = "/ledgers/index.json";
+
+  // Mirrors of the server-side name rules: ledger.ValidName for a chain, and
+  // internal/status/ledgers.go's indexSegmentRe for an account or app. A name
+  // that fails these never becomes a path segment — the values arrive from
+  // published JSON, and a published JSON is a tenant's writing.
+  var LEDGER_NAME_RE = /^[a-z0-9][a-z0-9-]{0,63}$/;
+  var LEDGER_SEG_RE = /^[A-Za-z0-9][A-Za-z0-9-]{0,63}$/;
+
+  // fetchJSON is the ONE fetch call site on the ledger page (asserted by
+  // TestLedgerPageHasExactlyOneFetchCallSite), which is what makes this
+  // check unbypassable: a same-origin absolute path under the ledger branch,
+  // nothing else. No scheme and no host, so it can never leave this origin;
+  // no leading "//", which is another host wearing a path's clothes; no
+  // relative path, which would resolve against whichever depth the shell
+  // happens to be served at; no query, no fragment.
+  //
+  // It decides on the NORMALISED path and then fetches that. Checking the
+  // raw string would not be enough: the URL parser resolves percent-encoded
+  // dot segments ("%2e%2e", ".%2e", case-insensitively) and strips tab, CR
+  // and LF before a request goes out, so a string that reads as pinned can
+  // address a different prefix by the time it is a request. Deciding on
+  // u.pathname and fetching u.pathname closes the gap between what was
+  // checked and what is asked for. A key out of a chain reaches here only
+  // after keyOK has pinned it — this door is the second lock, never the
+  // first.
+  function fetchJSON(path) {
+    if (typeof path !== "string" || path.charAt(0) !== "/" || path.charAt(1) === "/") {
+      return Promise.reject(new Error("not a same-origin absolute path"));
+    }
+    var u;
+    try {
+      u = new URL(path, location.origin);
+    } catch (e) {
+      return Promise.reject(new Error("not a resolvable path"));
+    }
+    if (u.origin !== location.origin || u.search !== "" || u.hash !== "") {
+      return Promise.reject(new Error("path leaves this origin or carries a query"));
+    }
+    if (u.pathname.indexOf(LEDGER_PATH_PREFIX) !== 0 || u.pathname.indexOf("..") !== -1) {
+      return Promise.reject(new Error("path outside the ledger branch"));
+    }
+    return fetch(u.pathname, { credentials: "omit" }).then(function (res) {
+      if (!res.ok) {
+        throw new Error(u.pathname + ": " + res.status);
+      }
+      return res.json();
+    });
+  }
+
+  // safeHref is the ONE place either page assigns an href, and so the only
+  // way anything — including a ref out of a tenant's payload — becomes
+  // clickable. Two shapes pass: a path this page built itself (leading "/",
+  // never "//", which is another host), and an absolute URL that spells an
+  // http(s) scheme of its own. Everything else — a javascript: or data: URL,
+  // a repo-relative "docs/x.md", a bare word — renders as INERT TEXT, which
+  // is the honest rendering: the reader still sees exactly what the ledger
+  // said, it just isn't a live link.
+  function safeHref(url, text) {
+    var label = (typeof text === "string" && text !== "") ? text : String(url);
+    var internal = false;
+    var ok = false;
+    if (typeof url === "string" && url !== "") {
+      if (url.charAt(0) === "/" && url.charAt(1) !== "/") {
+        internal = true;
+        ok = true;
+      } else {
+        // Parsed with NO base, deliberately: a relative ref throws here
+        // instead of being silently resolved against this origin, and a
+        // scheme-relative "//host/x" has no scheme of its own to allowlist.
+        var parsed = null;
+        try {
+          parsed = new URL(url);
+        } catch (e) {
+          parsed = null;
+        }
+        ok = parsed !== null && (parsed.protocol === "https:" || parsed.protocol === "http:");
+      }
+    }
+    if (!ok) {
+      return document.createTextNode(label);
+    }
+    var a = document.createElement("a");
+    a.href = url;
+    a.textContent = label;
+    if (!internal) {
+      // The destination came out of a ledger payload: don't hand it the
+      // ledger path the reader was on.
+      a.rel = "noreferrer";
+    }
+    return a;
+  }
+
+  // Group membership is fixed HERE, not taken from the index: the index says
+  // which ledgers exist, this says where each one belongs. Anything the
+  // deployment publishes that isn't named here still appears, alphabetically,
+  // under Ledgers — a nav that silently hid a published chain would be worse
+  // than one that lists an unfamiliar name.
+  var NAV_PLAN = ["roadmap", "milestones"];
+  var NAV_LEDGERS = ["carbon", "contributors", "prompts", "access"];
+
+  function navGroup(title, links) {
+    var group = document.createElement("div");
+    group.className = "nav-group";
+    if (title !== "") {
+      var heading = document.createElement("span");
+      heading.className = "nav-title";
+      heading.textContent = title;
+      group.appendChild(heading);
+    }
+    links.forEach(function (link) {
+      group.appendChild(link);
+    });
+    return group;
+  }
+
+  // navLinks builds one group: the names it owns, in the order written
+  // above, then any extras (the Ledgers group's alphabetical tail).
+  function navLinks(order, have, extras, base) {
+    var links = [];
+    order.forEach(function (name) {
+      if (have[name] === true) {
+        links.push(safeHref(base + name, name));
+      }
+    });
+    extras.forEach(function (name) {
+      links.push(safeHref(base + name, name));
+    });
+    return links;
+  }
+
+  // renderNav draws Operations FIRST and unconditionally, then adds the
+  // ledger groups only if the discovery index says they exist. A group with
+  // nothing in it is omitted entirely: no empty heading, no dead link, and
+  // nothing at all until a deployment actually publishes those chains. If the
+  // index is missing, unreadable, or served by a deployment that predates it,
+  // the nav stays at Operations — the fleet page must never depend on the
+  // ledger index to have a working nav.
+  function renderNav() {
+    var host = document.getElementById("site-nav");
+    if (host === null) {
+      return;
+    }
+    var groups = [navGroup("Operations", [safeHref("/", "Fleet")])];
+    host.replaceChildren.apply(host, groups);
+
+    fetchJSON(LEDGER_INDEX_PATH).then(function (ix) {
+      var apps = (ix !== null && typeof ix === "object" && Array.isArray(ix.apps)) ? ix.apps : [];
+      var self = null;
+      var i;
+      for (i = 0; i < apps.length; i++) {
+        var a = apps[i];
+        if (a === null || typeof a !== "object") {
+          continue;
+        }
+        if (!LEDGER_SEG_RE.test(String(a.account)) || !LEDGER_SEG_RE.test(String(a.app))) {
+          continue;
+        }
+        if (ix.self === a.account + "/" + a.app) {
+          self = a;
+        }
+      }
+      // No "our own ledgers" app to point at (CARLOS_STATUS_LEDGER_APP unset,
+      // or naming an app that isn't public): one honest link to the discovery
+      // page, rather than a guess at whose chains are this deployment's.
+      var fallback = [navGroup("", [safeHref(LEDGER_PATH_PREFIX, "Ledgers")])];
+      if (self === null) {
+        host.replaceChildren.apply(host, groups.concat(fallback));
+        return;
+      }
+      var base = LEDGER_PATH_PREFIX + self.account + "/" + self.app + "/";
+      var have = {};
+      var names = Array.isArray(self.ledgers) ? self.ledgers : [];
+      for (i = 0; i < names.length; i++) {
+        if (typeof names[i] === "string" && LEDGER_NAME_RE.test(names[i])) {
+          have[names[i]] = true;
+        }
+      }
+      var extras = Object.keys(have).filter(function (name) {
+        return NAV_PLAN.indexOf(name) === -1 && NAV_LEDGERS.indexOf(name) === -1;
+      }).sort();
+      var plan = navLinks(NAV_PLAN, have, [], base);
+      var ledgers = navLinks(NAV_LEDGERS, have, extras, base);
+      if (plan.length > 0) {
+        groups.push(navGroup("Plan", plan));
+      }
+      if (ledgers.length > 0) {
+        groups.push(navGroup("Ledgers", ledgers));
+      }
+      if (plan.length === 0 && ledgers.length === 0) {
+        groups = groups.concat(fallback);
+      }
+      host.replaceChildren.apply(host, groups);
+    }, function () {
+      // Index unreadable: Operations only. Saying nothing about ledgers is
+      // better than a nav full of links that 404.
+    });
+  }
+
+  renderNav();
+  // ---- end nav block ----
 })();
 </script>
 </body>

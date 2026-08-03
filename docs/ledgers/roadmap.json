@@ -1,0 +1,172 @@
+{
+  "schema": 1,
+  "updated": "2026-08-03",
+  "note": "Roadmap items are intentions, not commitments — states change, and every change is recorded in this chain.",
+  "items": [
+    {
+      "title": "Platform core",
+      "state": "shipped",
+      "note": "The carlos binary: registry, edge, lease, activator, releases+channels, static class, host verbs, ops.",
+      "refs": ["docs/superpowers/plans/2026-08-01-plan-a-platform-core.md"]
+    },
+    {
+      "title": "Flagship deployment + Kass migration",
+      "state": "shipped",
+      "note": "Flagship live in the Keymail AWS account; Kass serving production from it.",
+      "refs": ["docs/superpowers/plans/2026-08-01-plan-b-flagship-kass.md"]
+    },
+    {
+      "title": "Tito self-hosted",
+      "state": "shipped",
+      "note": "Tito production running self-hosted CARLOS in the Tito AWS account.",
+      "refs": ["docs/superpowers/plans/2026-08-01-plan-c-tito-selfhosted.md"]
+    },
+    {
+      "title": "Fleet status page",
+      "state": "shipped",
+      "note": "Aggregates only; band words, never needles.",
+      "refs": ["docs/superpowers/specs/2026-08-01-fleet-status-page-design.md"]
+    },
+    {
+      "title": "Host process monitoring",
+      "state": "shipped",
+      "note": "Per-process signal folded into the fleet page.",
+      "refs": ["docs/superpowers/specs/2026-08-02-host-process-monitoring-design.md"]
+    },
+    {
+      "title": "App config + secrets",
+      "state": "shipped",
+      "note": "Encrypted app configuration, synced to the tenant process.",
+      "refs": ["docs/superpowers/specs/2026-08-02-app-config-secrets-design.md"]
+    },
+    {
+      "title": "Custom domains",
+      "state": "shipped",
+      "note": "Per-app minted and bring-your-own domains.",
+      "refs": ["docs/superpowers/specs/2026-08-02-custom-domains-design.md"]
+    },
+    {
+      "title": "Environments",
+      "state": "shipped",
+      "note": "Named config environments per app.",
+      "refs": ["docs/superpowers/plans/2026-08-02-plan-environments.md"]
+    },
+    {
+      "title": "Multi-account",
+      "state": "shipped",
+      "note": "One console, many AWS accounts and tenants, member-gated.",
+      "refs": ["docs/superpowers/specs/2026-08-02-multi-account-design.md"]
+    },
+    {
+      "title": "Pipelines / canaries",
+      "state": "shipped",
+      "note": "Channels, canary routes, expiry.",
+      "refs": ["docs/superpowers/specs/2026-08-02-pipelines-design.md"]
+    },
+    {
+      "title": "Edge cache-before-wake",
+      "state": "shipped",
+      "note": "Serves a cached response while a hibernating tenant wakes.",
+      "refs": ["docs/superpowers/specs/2026-08-02-edge-cache-before-wake-design.md"]
+    },
+    {
+      "title": "Exec config delivery",
+      "state": "shipped",
+      "note": "Config synced into the tenant's exec environment.",
+      "refs": ["docs/superpowers/specs/2026-08-02-exec-config-delivery-design.md"]
+    },
+    {
+      "title": "CLI console API",
+      "state": "shipped",
+      "note": "carlos CLI talks to the console over HTTPS; no bucket credentials on contributor machines.",
+      "refs": ["docs/superpowers/specs/2026-08-03-cli-console-api-design.md"]
+    },
+    {
+      "title": "Scoped signing keys",
+      "state": "shipped",
+      "note": "Time-boxed, scope-limited release-signing keys for builders.",
+      "refs": ["docs/superpowers/specs/2026-08-03-scoped-signing-keys-design.md"]
+    },
+    {
+      "title": "Rastrillo UI component library",
+      "state": "shipped",
+      "note": "v0.5.0 on main.",
+      "refs": ["docs/superpowers/specs/2026-08-02-rastrillo-ui-component-library-design.md"]
+    },
+    {
+      "title": "Rastrillo blog example",
+      "state": "shipped",
+      "note": "Blog example app built on the rastrillo component library.",
+      "refs": ["docs/superpowers/specs/2026-08-03-rastrillo-blog-example-design.md"]
+    },
+    {
+      "title": "Platform dev environment",
+      "state": "shipped",
+      "note": "A CARLOS deployment for building the platform against itself.",
+      "refs": ["docs/superpowers/specs/2026-08-02-platform-dev-environment-design.md"]
+    },
+    {
+      "title": "External socket advisory",
+      "state": "shipped",
+      "note": "Advisory for units that listen on an external socket.",
+      "refs": ["docs/superpowers/specs/2026-08-03-external-socket-advisory-design.md"]
+    },
+    {
+      "title": "Unit tenant purge channel",
+      "state": "shipped",
+      "note": "Bounded, per-tenant cache purge signal at the edge.",
+      "refs": ["docs/superpowers/specs/2026-08-03-unit-tenant-purge-channel.md"]
+    },
+    {
+      "title": "Open ledgers",
+      "state": "building",
+      "note": "Append-only public chains: the primitive shipped (Plan 1); status-site pages, milestones and access ledgers are still building (Plans 2-5).",
+      "refs": [
+        "docs/superpowers/specs/2026-08-03-open-ledgers-design.md",
+        "docs/superpowers/plans/2026-08-03-open-ledgers-pages.md"
+      ]
+    },
+    {
+      "title": "Mergeable stores",
+      "state": "deferred",
+      "note": "Eleven's multi-writer merge is designed, not built.",
+      "refs": ["docs/superpowers/plans/2026-08-01-roadmap.md"]
+    },
+    {
+      "title": "Attached databases",
+      "state": "deferred",
+      "note": "Graduation to attached Postgres/MySQL.",
+      "refs": ["docs/superpowers/plans/2026-08-01-roadmap.md"]
+    },
+    {
+      "title": "svc/mail fronting service",
+      "state": "deferred",
+      "note": "v1 is per-app SES credentials + configuration sets in the flagship account — the same isolation without the service front.",
+      "refs": ["docs/superpowers/plans/2026-08-01-roadmap.md"]
+    },
+    {
+      "title": "Replicated / multi-edge",
+      "state": "deferred",
+      "note": "Single-box-per-deployment first; the mesh code ports later.",
+      "refs": ["docs/superpowers/plans/2026-08-01-roadmap.md"]
+    },
+    {
+      "title": "Root-domain identity",
+      "state": "deferred",
+      "note": "titogo's auth/TOTP/SAML port — needed for Tito full adoption, not for Kass.",
+      "refs": ["docs/superpowers/plans/2026-08-01-roadmap.md"]
+    },
+    {
+      "title": "Money and Music ledgers",
+      "state": "deferred",
+      "note": "Additional ledger kinds and a consumer schema registry.",
+      "refs": ["docs/superpowers/specs/2026-08-03-open-ledgers-design.md"]
+    },
+    {
+      "title": "Per-app minted-domain ledger serving",
+      "state": "deferred",
+      "note": "Status host only in v1.",
+      "refs": ["docs/superpowers/specs/2026-08-03-open-ledgers-design.md"]
+    }
+  ]
+}

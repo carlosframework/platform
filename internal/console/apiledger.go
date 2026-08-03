@@ -154,6 +154,104 @@ func (s *Server) handleAPILedgerHead(w http.ResponseWriter, r *http.Request) {
 	w.Write(b)
 }
 
+// defaultLedgerPage is what a caller that names no limit gets. Small enough
+// that the common read — "what did I append last?" — costs one page, and far
+// enough under ledger.MaxWalk that asking for more is a deliberate act.
+const defaultLedgerPage = 50
+
+// handleAPILedgerEntries is the chain READ door: a bounded, resumable,
+// VERIFYING walk back from HEAD (or from a cursor the caller was handed).
+//
+// It exists because accrual is idempotent only if a tool can see what it
+// already appended, and those tools run on contributor machines with no
+// bucket credentials (spec §2.3) — reading the chain object-by-object is not
+// something they can do. Like head and list it is a read, so it takes the
+// apiAccountApp gate and NO write budget: an exhausted write budget must not
+// blind a caller to what it already wrote.
+//
+// Every entry returned has been re-hashed by ledger.Walk against the sha the
+// chain claims for it, prefix-pinned to this ledger's own entries/, and
+// checked to name this ledger. That is the whole point of routing the read
+// through Walk rather than reading objects directly: a dedup decision made
+// on unchecked bytes is not a dedup decision, and the manifest's public flag
+// has nothing to do with it — it gates SERVING at the edge, never a member's
+// own read.
+func (s *Server) handleAPILedgerEntries(w http.ResponseWriter, r *http.Request) {
+	_, acct, app, ok := s.apiAccountApp(w, r)
+	if !ok {
+		return
+	}
+	name := r.PathValue("ledger")
+	if !ledger.ValidName(name) {
+		jsonError(w, http.StatusBadRequest, "invalid ledger name")
+		return
+	}
+	q := r.URL.Query()
+	// Both halves of a cursor or neither. A key with no sha is a request for
+	// bytes with nothing to check them against, which this API does not
+	// serve; the CLI that sent one would otherwise get a walk it believes was
+	// verified.
+	from := ledger.Cursor{Key: q.Get("from"), SHA256: q.Get("from_sha256")}
+	if (from.Key == "") != (from.SHA256 == "") {
+		jsonError(w, http.StatusBadRequest,
+			"from and from_sha256 go together — a key without the sha the chain claims for it cannot be checked")
+		return
+	}
+	// ledger.Walk pins every key it follows to this ledger's own entries/,
+	// and refuses one that isn't — but a cursor the CALLER typed is the
+	// caller's mistake, not a broken bucket, and it deserves to be told so
+	// rather than laundered into the 500 a store failure gets. (The same
+	// refusal on a key the CHAIN supplied stays a 500: that one is
+	// corruption, and there is nothing the caller can do about it.)
+	if from.Key != "" && !strings.HasPrefix(from.Key, ledger.Prefix(acct.Sqid, app, name)+"entries/") {
+		jsonError(w, http.StatusBadRequest, "from is not an entry key of this ledger")
+		return
+	}
+	limit := defaultLedgerPage
+	if raw := q.Get("limit"); raw != "" {
+		n, err := strconv.Atoi(raw)
+		// Refused, never clamped: the caller's next page depends on how many
+		// entries this one held, so silently substituting a different limit
+		// is how a paging loop comes to skip entries.
+		if err != nil || n < 1 || n > ledger.MaxWalk {
+			jsonError(w, http.StatusBadRequest,
+				fmt.Sprintf("limit must be a whole number from 1 to %d", ledger.MaxWalk))
+			return
+		}
+		limit = n
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), ledgerStoreTimeout)
+	defer cancel()
+	steps, next, err := ledger.Walk(ctx, ledger.StoreGetter(s.cfg.Releases),
+		acct.Sqid, app, name, from, limit)
+	// A chain that was never written, and a cursor naming an object that
+	// isn't there, are the same bare 404 head gives for a missing HEAD —
+	// byte-identical to apiAccountApp's own refusal, so this read door is no
+	// more of a probe oracle than the write doors are.
+	if errors.Is(err, os.ErrNotExist) {
+		http.NotFound(w, r)
+		return
+	}
+	if err != nil {
+		s.ledgerStoreError(w, fmt.Sprintf("ledger entries %s/%s/%s", acct.Sqid, app, name), err)
+		return
+	}
+	out := struct {
+		Entries []ledger.Step  `json:"entries"`
+		Next    *ledger.Cursor `json:"next"`
+		Count   int            `json:"count"`
+	}{Entries: steps, Count: len(steps)}
+	// null, not a zero cursor: "the walk reached genesis" and "resume here"
+	// must not be one value a client has to squint at.
+	if next.Key != "" {
+		c := next
+		out.Next = &c
+	}
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(out)
+}
+
 // handleAPILedgerBlob takes raw bytes. It is rate-limited on the write
 // budget and hard-bounded at 4 MiB by MaxBytesReader, and deliberately does
 // NOT take ship's semaphore: a blob is 64× smaller than a ship's cap, so a

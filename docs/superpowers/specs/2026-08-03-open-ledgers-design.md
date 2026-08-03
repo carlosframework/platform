@@ -120,6 +120,15 @@ GET  /api/cli/apps/{account}/{app}/ledgers
 POST /api/cli/apps/{account}/{app}/ledgers/publish           {public, ledgers, title}
 ```
 
+Plan 2 adds one more, additive, route for idempotent accrual: `GET
+/api/cli/apps/{account}/{app}/ledgers/{ledger}/entries` — the same
+member-gated auth as every route above, a bounded walk of the chain (backing
+`carlos ledger log`), so a machine with no bucket credentials can know what a
+chain already contains before appending to it. Params: `from`/`from_sha256`
+(both or neither, the resume cursor) and `limit` (default 50, max 200);
+response `{entries, next, count}`, `next` being the resume cursor or `null`
+at genesis.
+
 The account/app pair is in the PATH, not the body — the shape every other
 CLI API route in `internal/console/apicli.go` already uses, so
 `apiAccountApp` is the one gate and the byte-identical 404 comes for free.
@@ -165,12 +174,15 @@ repo tamper-evidence mechanism — the chain *is* the tamper evidence.
 ### 2.5 CLI verbs
 
 ```
-carlos ledger append -app <a> [-account <acct>] <ledger> <entry.json|->
-carlos ledger blob   -app <a> <ledger> <file>...
-carlos ledger head   -app <a> <ledger>
-carlos ledger list   -app <a>                             # v1: -app required
-carlos ledger verify -app <a> -account <sqid> -url <base> <ledger>
-carlos ledger check  -app <a>                   # freshness/owed report, §7
+carlos ledger append             -app <a> [-account <acct>] <ledger> <entry.json|->
+carlos ledger blob                -app <a> <ledger> <file>...
+carlos ledger head                -app <a> <ledger>
+carlos ledger log                 -app <a> <ledger>                    # paged chain walk, newest first
+carlos ledger list                -app <a>                             # v1: -app required
+carlos ledger verify              -app <a> -account <sqid> -url <base> <ledger>
+carlos ledger roadmap publish     -app <a> [-file docs/ledgers/roadmap.json]    # §3.5
+carlos ledger milestones accrue   -app <a>                             # §3.6
+carlos ledger check               -app <a>                             # freshness/owed report, §7
 ```
 
 `verify` needs only public reads and must also work against a plain HTTPS
@@ -307,10 +319,15 @@ intentions, and the page says so.
 
 Mostly generated: `carlos ledger milestones accrue` collects git tags
 (rastrillo v0.1.0…v0.5.0 and platform tags as they appear) and merged PRs
-across the four repos into dated `{date, repo, title, ref}` entries, with a
-small curated overlay file for milestones that aren't a tag or PR (first
-real deploy, first self-hosted deployment, first external app). Append-only
-by nature — a milestone, once published, happened.
+across the four repos into dated `{id, kind, date, repo, title, ref}`
+entries, with a small curated overlay file for milestones that aren't a tag
+or PR (first real deploy, first self-hosted deployment, first external app).
+Append-only by nature — a milestone, once published, happened. `id` is
+`"tag:<owner>/<repo>:<name>"` | `"pr:<owner>/<repo>:<number>"` |
+`"curated:<slug>"` and `kind` is `"tag"` | `"pr"` | `"curated"`: `id` is the
+stable dedup key accrue's chain scan checks against so a re-run never
+double-appends the same tag, PR, or curated entry, and `kind` is what the
+page groups by.
 
 ## 4. Consumer apps: the same primitive, opt-in
 

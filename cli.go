@@ -5,6 +5,8 @@
 package main
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/sha256"
@@ -26,6 +28,8 @@ import (
 	"github.com/carlosframework/platform/internal/appconfig"
 	"github.com/carlosframework/platform/internal/edge"
 	"github.com/carlosframework/platform/internal/ledger"
+	"github.com/carlosframework/platform/internal/ledger/milestones"
+	"github.com/carlosframework/platform/internal/ledger/roadmap"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/status"
@@ -1147,6 +1151,12 @@ commands:
                                        validated as JSON before it is sent
   head    -app <a> [-account <acct>] <ledger>
                                        print the chain's HEAD.json verbatim
+  log     -app <a> [-account <acct>] [-n 20] [-json] <ledger>
+                                       print the chain newest first, one line
+                                       per entry (ts, writer, key, payload) —
+                                       every entry re-hashed on the way out,
+                                       so what you read is what was stored;
+                                       -json emits the raw page objects
   list    -app <a> [-account <acct>]
                                        list this app's ledger names and its
                                        publish manifest (what's public, if
@@ -1163,6 +1173,31 @@ commands:
                                        upload one or more content-addressed
                                        blobs (create-only; re-upload of
                                        identical bytes is a no-op)
+  roadmap publish -app <a> [-account <acct>] [-file docs/ledgers/roadmap.json]
+                  [-note <s>] [-dry-run] [-force]
+                                       publish docs/ledgers/roadmap.json: the
+                                       file's bytes go up as a blob, and one
+                                       chain entry records that blob's hash
+                                       plus the item counts. A publish whose
+                                       sha matches the chain's current head
+                                       is a no-op unless -force is set.
+                                       -dry-run prints the payload and its
+                                       sha and touches nothing — no console
+                                       session, no network call.
+  milestones accrue -app <a> [-account <acct>] [-repos <owner/repo,...>]
+                     [-overlay docs/ledgers/milestones.json]
+                     [-since YYYY-MM-DD] [-max 200] [-tags-only]
+                     [-dry-run] [-yes]
+                                       collect git tags and merged PRs across
+                                       -repos (via gh, on THIS machine) plus
+                                       the curated overlay file, and append
+                                       only what the chain doesn't already
+                                       have — idempotent: a re-run over
+                                       unchanged history appends nothing.
+                                       -dry-run reads the chain and prints
+                                       what would be appended but writes
+                                       nothing; without -yes, confirms
+                                       interactively before appending.
   verify  -app <a> -account <sqid> -url <https://status-host> <ledger>
                                        walk a PUBLISHED chain over plain
                                        HTTPS and re-hash every entry — needs
@@ -1188,12 +1223,18 @@ func RunLedger(args []string) {
 		runLedgerAppend(args[1:])
 	case "head":
 		runLedgerHead(args[1:])
+	case "log":
+		runLedgerLog(args[1:])
 	case "list":
 		runLedgerList(args[1:])
 	case "publish":
 		runLedgerPublish(args[1:])
 	case "blob":
 		runLedgerBlob(args[1:])
+	case "roadmap":
+		RunLedgerRoadmap(args[1:])
+	case "milestones":
+		RunLedgerMilestones(args[1:])
 	case "verify":
 		runLedgerVerify(args[1:])
 	default:
@@ -1305,6 +1346,83 @@ func runLedgerHead(args []string) {
 		log.Fatal(err)
 	}
 	fmt.Fprintln(stdout, string(b))
+}
+
+// runLedgerLog walks the chain backwards through the console's read door,
+// newest first. It is the human (and script) end of the same door accrual
+// tools dedup against, so it inherits the property that matters: every entry
+// printed here was re-hashed against what the chain claims for it before the
+// console handed it over.
+//
+// -n larger than one page is not one big request — MaxWalk bounds a page,
+// and this follows the cursor it is handed, which is exactly how a chain is
+// meant to be read.
+func runLedgerLog(args []string) {
+	fs := flag.NewFlagSet("ledger log", flag.ExitOnError)
+	app := fs.String("app", "", "app name")
+	acctRaw := ledgerAccountFlag(fs)
+	n := fs.Int("n", 20, "how many entries to print, newest first")
+	asJSON := fs.Bool("json", false, "print the console's raw page objects instead of one line per entry")
+	consoleFlag := fs.String("console", "", "console origin to read through (default: the only logged-in one)")
+	fs.Parse(args)
+	if *app == "" || fs.NArg() != 1 {
+		log.Fatal("usage: carlos ledger log -app <a> [-account <acct>] [-n 20] [-json] <ledger>")
+	}
+	name := fs.Arg(0)
+	if !ledger.ValidName(name) {
+		log.Fatalf("ledger log: invalid ledger name %q", name)
+	}
+	if *n < 1 {
+		log.Fatalf("ledger log: -n must be at least 1, got %d", *n)
+	}
+
+	sess := ledgerAPISession(*consoleFlag)
+	// No banner in -json mode, for head's reason: the output is something a
+	// script pipes into jq, and a human-readable line would break it.
+	if !*asJSON {
+		fmt.Fprintf(stdout, "using %s as %s\n", sess.console, sess.address)
+	}
+
+	var cur ledger.Cursor
+	left := *n
+	for left > 0 {
+		limit := left
+		if limit > ledger.MaxWalk {
+			limit = ledger.MaxWalk
+		}
+		page, err := sess.ledgerEntries(context.Background(), *acctRaw, *app, name, cur, limit)
+		if err != nil {
+			log.Fatal(err)
+		}
+		if *asJSON {
+			fmt.Fprintln(stdout, strings.TrimRight(string(page.raw), "\n"))
+		} else {
+			for _, s := range page.Entries {
+				fmt.Fprintf(stdout, "%s  %s  %s  %s\n",
+					s.Entry.TS, s.Entry.Writer, s.Key, ledgerPayloadLine(s.Entry.Payload))
+			}
+		}
+		left -= len(page.Entries)
+		// A page with no entries would otherwise spin this loop forever
+		// against a console that keeps handing back the same cursor.
+		if page.Next == nil || len(page.Entries) == 0 {
+			return
+		}
+		cur = *page.Next
+	}
+}
+
+// ledgerPayloadLine compacts a payload onto the single line the log prints.
+// A payload is arbitrary tenant JSON that may well have been appended
+// pretty-printed; one entry per line is what makes the output greppable.
+// Compaction only removes insignificant whitespace — a newline INSIDE a JSON
+// string is already escaped, so nothing here can break the line.
+func ledgerPayloadLine(p json.RawMessage) string {
+	var b bytes.Buffer
+	if err := json.Compact(&b, p); err != nil {
+		return string(p)
+	}
+	return b.String()
 }
 
 func runLedgerList(args []string) {
@@ -1430,6 +1548,340 @@ func runLedgerBlob(args []string) {
 	}
 }
 
+// roadmapLedgerName is the one ledger name this sub-verb ever writes to —
+// hardcoded rather than taken as an argument, because "roadmap" is the
+// ledger's identity, not a caller choice (unlike append/blob/publish, which
+// are generic over any ledger name).
+const roadmapLedgerName = "roadmap"
+
+// roadmapLedgerUsage is RunLedgerRoadmap's own usage line, printed for a
+// bare "carlos ledger roadmap", an unrecognized sub, and "-h" — the same
+// bare/unknown/-h convention ledgerUsage itself follows.
+const roadmapLedgerUsage = `usage: carlos ledger roadmap <command>
+
+commands:
+  publish -app <a> [-account <acct>] [-file docs/ledgers/roadmap.json]
+          [-note <s>] [-dry-run] [-force]
+                                       publish the curated roadmap file (see
+                                       carlos ledger -h)
+`
+
+// RunLedgerRoadmap dispatches the roadmap sub-verb group under "ledger".
+func RunLedgerRoadmap(args []string) {
+	if len(args) == 0 {
+		fmt.Fprint(os.Stderr, roadmapLedgerUsage)
+		os.Exit(1)
+	}
+	switch args[0] {
+	case "publish":
+		runLedgerRoadmapPublish(args[1:])
+	default:
+		fmt.Fprint(os.Stderr, roadmapLedgerUsage)
+		os.Exit(1)
+	}
+}
+
+// runLedgerRoadmapPublish is the CLI end of §3.5's roadmap chain: the file's
+// bytes go up as a content-addressed blob, and one entry records that blob's
+// hash plus a summary of its items — never the file's bytes twice.
+//
+// Order matters and is fixed: parse+validate the file (so a malformed input
+// is the caller's mistake to see immediately, matching append's own
+// before-dialing check) → BuildPayload → (unless -dry-run) read the current
+// head → blob upload → append. Blob before append, never the other way
+// round: the chain must only ever commit to a blob that is already stored.
+func runLedgerRoadmapPublish(args []string) {
+	fs := flag.NewFlagSet("ledger roadmap publish", flag.ExitOnError)
+	app := fs.String("app", "", "app name")
+	acctRaw := ledgerAccountFlag(fs)
+	file := fs.String("file", "docs/ledgers/roadmap.json", "path to the curated roadmap file (repo-relative)")
+	note := fs.String("note", "", "override the published entry's note (defaults to the file's own note)")
+	dryRun := fs.Bool("dry-run", false, "print the payload and its sha; touch nothing — no console session, no network call")
+	force := fs.Bool("force", false, "append even if the published sha is unchanged")
+	consoleFlag := fs.String("console", "", "console origin to publish through (default: the only logged-in one)")
+	fs.Parse(args)
+	if *app == "" {
+		log.Fatal("usage: carlos ledger roadmap publish -app <a> [-account <acct>] [-file docs/ledgers/roadmap.json] [-note <s>] [-dry-run] [-force]")
+	}
+
+	raw, err := os.ReadFile(*file)
+	if err != nil {
+		log.Fatalf("ledger roadmap publish: %v", err)
+	}
+	if _, err := roadmap.Parse(raw); err != nil {
+		log.Fatalf("ledger roadmap publish: %v", err)
+	}
+	payload, err := roadmap.BuildPayload(raw, *file)
+	if err != nil {
+		log.Fatalf("ledger roadmap publish: %v", err)
+	}
+	if *note != "" {
+		payload.Note = *note
+	}
+
+	if *dryRun {
+		pretty, err := json.MarshalIndent(payload, "", "  ")
+		if err != nil {
+			log.Fatal(err)
+		}
+		fmt.Fprintln(stdout, string(pretty))
+		return
+	}
+
+	payloadJSON, err := json.Marshal(payload)
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	sess := ledgerAPISession(*consoleFlag)
+	fmt.Fprintf(stdout, "using %s as %s\n", sess.console, sess.address)
+
+	if !*force {
+		page, err := sess.ledgerEntries(context.Background(), *acctRaw, *app, roadmapLedgerName, ledger.Cursor{}, 1)
+		if err != nil && !errors.Is(err, errNoLedgerHead) {
+			log.Fatal(err)
+		}
+		if err == nil && len(page.Entries) > 0 {
+			var head struct {
+				BlobSHA256 string `json:"blob_sha256"`
+			}
+			if uerr := json.Unmarshal(page.Entries[0].Entry.Payload, &head); uerr == nil &&
+				head.BlobSHA256 != "" && head.BlobSHA256 == payload.BlobSHA256 {
+				fmt.Fprintf(stdout, "roadmap unchanged (sha256 %s) — nothing appended\n", payload.BlobSHA256[:12])
+				return
+			}
+		}
+	}
+
+	if _, err := sess.ledgerBlob(context.Background(), *acctRaw, *app, roadmapLedgerName, raw); err != nil {
+		log.Fatal(err)
+	}
+	a, err := sess.ledgerAppend(context.Background(), *acctRaw, *app, roadmapLedgerName, json.RawMessage(payloadJSON))
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Fprintf(stdout, "published roadmap: entry #%d (sha %s), blob %s\n",
+		a.Count, a.SHA256[:12], payload.BlobSHA256[:12])
+}
+
+// ---- carlos ledger milestones ----
+
+// milestonesLedgerName is the one ledger name this sub-verb ever writes to
+// — hardcoded rather than taken as an argument, for roadmapLedgerName's own
+// reason: "milestones" is the ledger's identity, not a caller choice.
+const milestonesLedgerName = "milestones"
+
+// defaultMilestoneRepos is -repos' default: the four carlosframework repos
+// with public GitHub history worth collecting from at the time this task
+// was written. An operator naming a different set on the command line
+// entirely replaces this list — it is a default, not a floor.
+var defaultMilestoneRepos = []string{
+	"carlosframework/platform",
+	"carlosframework/rastrillo",
+	"carlosframework/website",
+	"carlosframework/skills",
+}
+
+// milestonesLedgerUsage is RunLedgerMilestones' own usage line, printed for
+// a bare "carlos ledger milestones", an unrecognized sub, and "-h" — the
+// same bare/unknown/-h convention ledgerUsage and roadmapLedgerUsage follow.
+var milestonesLedgerUsage = "usage: carlos ledger milestones <command>\n\n" +
+	"commands:\n" +
+	"  accrue -app <a> [-account <acct>] [-repos " + strings.Join(defaultMilestoneRepos, ",") + "]\n" +
+	"         [-overlay docs/ledgers/milestones.json] [-since YYYY-MM-DD] [-max 200]\n" +
+	"         [-tags-only] [-dry-run] [-yes]\n" +
+	"                                       collect and append new milestones (see carlos ledger -h)\n"
+
+// RunLedgerMilestones dispatches the milestones sub-verb group under
+// "ledger".
+func RunLedgerMilestones(args []string) {
+	if len(args) == 0 {
+		fmt.Fprint(os.Stderr, milestonesLedgerUsage)
+		os.Exit(1)
+	}
+	switch args[0] {
+	case "accrue":
+		runLedgerMilestonesAccrue(args[1:])
+	default:
+		fmt.Fprint(os.Stderr, milestonesLedgerUsage)
+		os.Exit(1)
+	}
+}
+
+// newMilestonesGH is the seam runLedgerMilestonesAccrue calls through
+// instead of milestones.NewGH directly, so a test can substitute a *GH
+// whose Run reads fixtures instead of shelling out to a real `gh` (which
+// this sandbox — and most CI — has neither installed nor authenticated).
+var newMilestonesGH = milestones.NewGH
+
+// milestonesTagsOnlySource wraps a milestones.Source so -tags-only skips
+// the merged-PRs gh call ENTIRELY, rather than fetching PRs and discarding
+// them — the whole point of the flag is to spend fewer gh calls.
+type milestonesTagsOnlySource struct {
+	milestones.Source
+}
+
+func (milestonesTagsOnlySource) MergedPRs(ctx context.Context, repo string, since time.Time) ([]milestones.Milestone, error) {
+	return nil, nil
+}
+
+// confirmYes reads one line from stdin and reports whether the operator
+// answered yes ("y" or "yes", case-insensitive) — the interactive
+// confirmation runLedgerMilestonesAccrue uses when -yes is not set
+// (Idempotency #6).
+func confirmYes() bool {
+	line, _ := bufio.NewReader(os.Stdin).ReadString('\n')
+	line = strings.ToLower(strings.TrimSpace(line))
+	return line == "y" || line == "yes"
+}
+
+// splitCommaList splits a comma-separated flag value into its trimmed,
+// non-empty parts — the same convention runReleaseKeygen's -scope parsing
+// uses.
+func splitCommaList(s string) []string {
+	var out []string
+	for _, part := range strings.Split(s, ",") {
+		if part = strings.TrimSpace(part); part != "" {
+			out = append(out, part)
+		}
+	}
+	return out
+}
+
+// runLedgerMilestonesAccrue is the CLI end of §3.6's milestones chain — see
+// the plan's "Idempotency, exactly" subsection, which this implements
+// step by step:
+//
+//  1. Walk the WHOLE chain (SeenIDs, through the console's read door) to
+//     collect what's already appended, before collecting anything new.
+//  2. A chain that outgrew MaxChainWalk, or that has an entry with no id,
+//     is a hard error — never a partial scan, never a partial dedup.
+//  3. Collect candidates (tags, merged PRs, curated overlay); assign ids;
+//     Pending drops seen ids and within-run duplicates (first wins).
+//  4. Pending sorts ascending by (date, id).
+//  5. More than -max pending refuses, naming the count.
+//  6. Print the table; append in order unless -dry-run; confirm unless -yes.
+//  7. A failure mid-run reports exactly how many landed — safe to re-run,
+//     because step 1 always re-reads the chain from scratch.
+func runLedgerMilestonesAccrue(args []string) {
+	fs := flag.NewFlagSet("ledger milestones accrue", flag.ExitOnError)
+	app := fs.String("app", "", "app name")
+	acctRaw := ledgerAccountFlag(fs)
+	repos := fs.String("repos", strings.Join(defaultMilestoneRepos, ","), "comma-separated owner/repo list to collect tags and merged PRs from")
+	overlayPath := fs.String("overlay", "docs/ledgers/milestones.json", "path to the curated milestones overlay file (repo-relative); empty to skip it")
+	since := fs.String("since", "", "only collect merged PRs merged on/after this date (YYYY-MM-DD); default 730 days back")
+	max := fs.Int("max", milestones.DefaultMax, "refuse to append more than this many pending milestones in one run")
+	tagsOnly := fs.Bool("tags-only", false, "skip merged PRs; collect tags and the curated overlay only")
+	dryRun := fs.Bool("dry-run", false, "read the chain and print what would be appended; append nothing")
+	yes := fs.Bool("yes", false, "append without an interactive confirmation")
+	consoleFlag := fs.String("console", "", "console origin to accrue through (default: the only logged-in one)")
+	fs.Parse(args)
+	if *app == "" {
+		log.Fatal("usage: carlos ledger milestones accrue -app <a> [-account <acct>] [-repos <owner/repo,...>] " +
+			"[-overlay docs/ledgers/milestones.json] [-since YYYY-MM-DD] [-max 200] [-tags-only] [-dry-run] [-yes]")
+	}
+	repoList := splitCommaList(*repos)
+
+	sinceTime := time.Now().UTC().AddDate(0, 0, -730)
+	if *since != "" {
+		t, err := time.Parse("2006-01-02", *since)
+		if err != nil {
+			log.Fatalf("ledger milestones accrue: -since: %v", err)
+		}
+		sinceTime = t
+	}
+
+	// The overlay file is read and validated BEFORE ever dialing the
+	// console — a malformed curated file is the operator's mistake to see
+	// immediately, matching roadmap publish's own before-dialing check.
+	var overlay []milestones.Milestone
+	if *overlayPath != "" {
+		raw, err := os.ReadFile(*overlayPath)
+		if err != nil {
+			log.Fatalf("ledger milestones accrue: %v", err)
+		}
+		overlay, err = milestones.ParseOverlay(raw)
+		if err != nil {
+			log.Fatalf("ledger milestones accrue: %v", err)
+		}
+	}
+
+	sess := ledgerAPISession(*consoleFlag)
+	fmt.Fprintf(stdout, "using %s as %s\n", sess.console, sess.address)
+	ctx := context.Background()
+
+	// Idempotency #1-2: the whole chain, every time, before collecting
+	// anything new — including under -dry-run, which reads HEAD+entries and
+	// only skips the WRITE at the end.
+	seen, err := sess.ledgerSeenIDs(ctx, *acctRaw, *app, milestonesLedgerName, milestones.MaxChainWalk)
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	var src milestones.Source = newMilestonesGH()
+	if *tagsOnly {
+		src = milestonesTagsOnlySource{src}
+	}
+	all, err := milestones.Collect(ctx, src, repoList, overlay, sinceTime, seen)
+	if err != nil {
+		log.Fatal(err)
+	}
+	pending := milestones.Pending(all, seen)
+
+	// Validate the WHOLE pending slice before anything is written — a
+	// locally-detectable invalid milestone must never land a partial write.
+	// The run is refused entirely here, before the table is even printed,
+	// rather than failing partway through the append loop after some
+	// milestones have already landed.
+	for i, m := range pending {
+		if err := m.Valid(); err != nil {
+			log.Fatalf("ledger milestones accrue: pending milestone %d of %d (%q) is invalid, refusing the whole run before appending anything: %v", i+1, len(pending), m.ID, err)
+		}
+	}
+
+	if len(pending) > *max {
+		log.Fatalf("ledger milestones accrue: %d pending milestones exceeds -max %d — raise -max or narrow -since", len(pending), *max)
+	}
+
+	w := tabwriter.NewWriter(stdout, 0, 4, 2, ' ', 0)
+	fmt.Fprintln(w, "DATE\tKIND\tREPO\tTITLE")
+	for _, m := range pending {
+		fmt.Fprintf(w, "%s\t%s\t%s\t%s\n", m.Date, m.Kind, m.Repo, m.Title)
+	}
+	w.Flush()
+
+	if len(pending) == 0 {
+		fmt.Fprintln(stdout, "nothing pending — the chain already has everything collected")
+		return
+	}
+	if *dryRun {
+		fmt.Fprintf(stdout, "-dry-run: %d milestone(s) would be appended; nothing written\n", len(pending))
+		return
+	}
+	if !*yes {
+		fmt.Fprintf(stdout, "append %d milestone(s) to %q? [y/N] ", len(pending), milestonesLedgerName)
+		if !confirmYes() {
+			fmt.Fprintln(stdout, "aborted — nothing appended")
+			return
+		}
+	}
+
+	landed := 0
+	for _, m := range pending {
+		// m.Valid() was already checked for every item in `pending` above,
+		// before the table was even printed — nothing here re-checks it.
+		payload, err := json.Marshal(m)
+		if err != nil {
+			log.Fatalf("ledger milestones accrue: appended %d of %d before failing: %v", landed, len(pending), err)
+		}
+		if _, err := sess.ledgerAppend(ctx, *acctRaw, *app, milestonesLedgerName, json.RawMessage(payload)); err != nil {
+			log.Fatalf("ledger milestones accrue: appended %d of %d before failing: %v", landed, len(pending), err)
+		}
+		landed++
+	}
+	fmt.Fprintf(stdout, "appended %d milestone(s)\n", landed)
+}
+
 // runLedgerVerify never calls resolveMode/ledgerAPISession — verifying a
 // published chain needs no console session and no credential at all (spec
 // §2.5): it is a plain HTTPS walk against the public status-host, which is
@@ -1543,8 +1995,10 @@ const statusUsage = `usage: carlos status -dry-run <dir>
   -dry-run <dir>  build a throwaway fleet stuffed with fixture secrets
                    (hostnames, a machine id, mid-band fractions), run it
                    through the real CollectBox/WriteBox/BuildFleet/
-                   PublishFleet path into <dir>, then read every published
-                   object back and fail if any fixture leaked. The self-
+                   PublishFleet path into <dir> (plus BuildLedgerIndex/
+                   PublishLedgers, the ledger viewer that publishes beside
+                   it), then read every published object back and fail if
+                   any fixture leaked. The self-
                    hoster's "what would I publish?" check, run against a
                    scratch directory before ever pointing this binary at a
                    real bucket.
