@@ -48,7 +48,7 @@ func TestListenPurgeRemovesCachedEntry(t *testing.T) {
 		t.Fatalf("purge status = %d, want 200", resp.StatusCode)
 	}
 
-	if _, ok := cache.Get(CacheKey{Host: "a.example", Method: "GET", Path: "/event"}); ok {
+	if _, ok := cache.get(CacheKey{Host: "a.example", Method: "GET", Path: "/event"}); ok {
 		t.Fatal("expected entry to be purged")
 	}
 }
@@ -72,7 +72,7 @@ func TestListenPurgeCannotAffectAnotherHost(t *testing.T) {
 	resp, _ := client.Post("http://unix/purge", "application/json", bytes.NewReader(body))
 	resp.Body.Close()
 
-	if _, ok := cache.Get(CacheKey{Host: "other.example", Method: "GET", Path: "/event"}); !ok {
+	if _, ok := cache.get(CacheKey{Host: "other.example", Method: "GET", Path: "/event"}); !ok {
 		t.Fatal("a purge listener bound to a.example must never affect other.example's cache entries")
 	}
 }

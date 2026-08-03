@@ -30,8 +30,9 @@ func EnvironmentKey(acct, app, name string) string {
 
 // EnvironmentsPrefix is the list prefix behind "what named environments does
 // this app have" — every apps/<acct>/<app>/environments/<name>.json key
-// shares it. Unlike release.ChannelsPrefix there is no legacy fallback:
-// environments are new, so there is nothing pre-migration to fall back to.
+// shares it. Environments were born account-scoped and never had a legacy
+// unqualified shape — which, since the read-fallback's retirement, is now
+// true of every read path rather than a distinction worth drawing.
 func EnvironmentsPrefix(acct, app string) string {
 	return release.AppPrefix(acct, app) + "environments/"
 }

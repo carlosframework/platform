@@ -113,6 +113,19 @@ func PassFilter(ctx context.Context, reg *registry.Registry, s Store, pub ed2551
 	// silently install it on both.
 	type groupKey struct{ acct, app, channel string }
 	pointers := map[groupKey]*ChannelPointer{}
+	// Whether an app has anything under its qualified prefix, cached for the
+	// pass: one listing per (account, app), not one per channel. It decides
+	// which of the two missing-pointer lines below an app gets.
+	type acctApp struct{ acct, app string }
+	// migratedState caches one pass's answer to "has this app anything under
+	// its qualified prefix", together with the listing failure when there was
+	// one — a failed listing must neither invent the migrate advice nor claim
+	// the healthy skip (2026-08-03 review).
+	type migratedState struct {
+		has     bool
+		listErr error
+	}
+	migrated := map[acctApp]migratedState{}
 	for _, rt := range routes {
 		if !adopts(rt) {
 			continue
@@ -125,7 +138,39 @@ func PassFilter(ctx context.Context, reg *registry.Registry, s Store, pub ed2551
 		if err != nil {
 			pointers[k] = nil // resolved-and-failed: don't retry per host
 			if errors.Is(err, os.ErrNotExist) {
-				fmt.Printf("  %s/%s/%s: channel has no release yet\n", k.acct, k.app, k.channel)
+				// SKIP, never abort: one app with no pointer must not stop
+				// every other app on the box from installing.
+				//
+				// Two deployments produce a missing pointer, and only one of
+				// them should be told to migrate. A channel with nothing
+				// promoted yet is ordinary — a migrated app waiting on its
+				// first stable promotion sits here for days — and gets the
+				// plain line. An app with NOTHING under its qualified prefix
+				// upgraded without migrating, and gets the store's error,
+				// which names the verb. Advice that fires every hour on a
+				// healthy fleet is advice nobody reads.
+				ak := acctApp{k.acct, k.app}
+				st, cached := migrated[ak]
+				if !cached {
+					has, lerr := AppHasQualifiedObjects(ctx, s, k.acct, k.app)
+					// A listing we could not perform suppresses the advice
+					// rather than inventing it: a bucket this box cannot list
+					// is not evidence that an app never migrated. It is not
+					// evidence of a healthy skip either, so the failure rides
+					// along and is printed instead of a claim this box never
+					// established (realistic trigger: GetObject IAM without
+					// ListBucket).
+					st = migratedState{has: has || lerr != nil, listErr: lerr}
+					migrated[ak] = st
+				}
+				switch {
+				case st.listErr != nil:
+					fmt.Printf("  %s/%s/%s: channel state unknown (could not list the app's prefix: %v)\n", k.acct, k.app, k.channel, st.listErr)
+				case st.has:
+					fmt.Printf("  %s/%s/%s: channel has no release yet\n", k.acct, k.app, k.channel)
+				default:
+					fmt.Printf("  %s/%s/%s: channel has no release yet (%v)\n", k.acct, k.app, k.channel, err)
+				}
 			} else {
 				fmt.Printf("  %s/%s/%s: channel pointer rejected: %v\n", k.acct, k.app, k.channel, err)
 			}
@@ -322,8 +367,7 @@ func ensureStaged(ctx context.Context, s Store, optDir, acct, app, ver string) e
 		// catches up.
 		return fmt.Errorf("release %s has no %s build — skipping", ver, adoptPlatform)
 	}
-	body, _, _, err := GetWithFallback(ctx, s,
-		ArtifactKey(acct, app, ver, art.File), LegacyArtifactKey(app, ver, art.File))
+	body, _, err := GetQualified(ctx, s, ArtifactKey(acct, app, ver, art.File))
 	if err != nil {
 		return fmt.Errorf("download %s: %w", ver, err)
 	}

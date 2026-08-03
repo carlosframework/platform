@@ -144,9 +144,14 @@ func AppPrefix(acct, app string) string { return appPrefix(acct, app) }
 
 func appPrefix(acct, app string) string { return "apps/" + acct + "/" + app + "/" }
 
-// The legacy, account-less key shapes. They exist for exactly two callers:
-// the read-fallback (fallback.go) and the migration verb, which copies from
-// here to there. Nothing writes them any more.
+// The legacy, account-less key shapes. Since the read-fallback was retired
+// (qualified.go) they exist for the migration verb, which copies from here to
+// there, and for tests building a pre-accounts bucket. Nothing writes them,
+// and no runtime read resolves through them.
+//
+// The two LIST prefixes that used to live here (channels/, releases/) are
+// gone with the fallback that was their only caller. A dead builder naming a
+// shape nothing may resolve is an invitation to resolve it.
 func LegacyManifestKey(app, version string) string {
 	return legacyAppPrefix(app) + "releases/" + version + "/manifest.json"
 }
@@ -156,10 +161,9 @@ func LegacyArtifactKey(app, version, file string) string {
 func LegacyChannelKey(app, channel string) string {
 	return legacyAppPrefix(app) + "channels/" + channel + ".json"
 }
-func LegacyChannelsPrefix(app string) string { return legacyAppPrefix(app) + "channels/" }
-func LegacyReleasesPrefix(app string) string { return legacyAppPrefix(app) + "releases/" }
 
-// LegacyAppPrefix is everything an unmigrated app owns in the bucket.
+// LegacyAppPrefix is everything an unmigrated app owns in the bucket — what
+// `accounts migrate -from legacy` lists and copies.
 func LegacyAppPrefix(app string) string { return legacyAppPrefix(app) }
 
 func legacyAppPrefix(app string) string { return "apps/" + app + "/" }
@@ -438,12 +442,11 @@ func putImmutable(ctx context.Context, s Store, key string, body []byte) error {
 }
 
 // GetManifest fetches and validates a release manifest, requiring it to name
-// the app/version its key claims. Reads the account-qualified key, falling
-// back to the legacy unqualified one for an app that hasn't been migrated
-// yet. Not-found is os.ErrNotExist-wrapped.
+// the app/version its key claims. Reads the account-qualified key and only
+// that one. Not-found is os.ErrNotExist-wrapped, and names `accounts migrate
+// -from legacy` for a deployment whose objects never moved.
 func GetManifest(ctx context.Context, s Store, acct, app, version string) (*Manifest, error) {
-	raw, _, _, err := GetWithFallback(ctx, s,
-		ManifestKey(acct, app, version), LegacyManifestKey(app, version))
+	raw, _, err := GetQualified(ctx, s, ManifestKey(acct, app, version))
 	if err != nil {
 		return nil, err
 	}
@@ -491,21 +494,24 @@ func Promote(ctx context.Context, s Store, priv ed25519.PrivateKey, acct, app, c
 	}
 	pub, _ := priv.Public().(ed25519.PublicKey)
 	key := ChannelKey(acct, app, channel)
-	cur, etag, usedLegacy, err := GetWithFallback(ctx, s, key, LegacyChannelKey(app, channel))
+	// The qualified key and nothing else, so the etag CAS holds against the
+	// object actually being written. An app still on legacy keys reads as a
+	// FIRST promote here and its history does not come forward — carrying
+	// history across the two key spaces is `accounts migrate`'s job, not a
+	// side effect of the next deploy.
+	//
+	// GetQualified for uniform plumbing, though the hint it attaches is
+	// DISCARDED below: an absent pointer is the legitimate first promotion of
+	// a fresh channel, and an app that has never been promoted here is not
+	// thereby unmigrated. PromoteOnLadder makes that distinction, where the
+	// whole app's prefix is in view.
+	cur, etag, err := GetQualified(ctx, s, key)
 	var old *ChannelPointer
 	switch {
 	case err == nil:
 		old, err = verifyPointer(pub, cur, app, channel)
 		if err != nil {
 			return fmt.Errorf("promote: existing pointer at %s: %w", key, err)
-		}
-		// A legacy read's etag belongs to a DIFFERENT object, so the qualified
-		// Put must be create-only. The history still comes forward: promoting
-		// an unmigrated app moves it to the qualified key without losing its
-		// rollback targets, and leaves the legacy object untouched (shadowed,
-		// not deleted — deletion is the operator's gated step).
-		if usedLegacy {
-			etag = ""
 		}
 	case errors.Is(err, os.ErrNotExist):
 		old, etag = &ChannelPointer{}, "" // first promote: create-only Put
@@ -593,10 +599,7 @@ func PromoteOnLadder(ctx context.Context, s Store, priv ed25519.PrivateKey, acct
 	pub, _ := priv.Public().(ed25519.PublicKey)
 
 	// A repeat is a no-op, checked before anything else: re-running a command
-	// must not fail, whichever rung the build has since climbed to. Only the
-	// ACCOUNT-QUALIFIED pointer counts — an app still on a legacy key has not
-	// been written to its qualified key yet, and short-circuiting here would
-	// leave it there.
+	// must not fail, whichever rung the build has since climbed to.
 	if cur, _, err := s.Get(ctx, ChannelKey(acct, app, channel)); err == nil {
 		if p, verr := verifyPointer(pub, cur, app, channel); verr == nil && p.Version == version {
 			res.NoOp = true
@@ -605,6 +608,24 @@ func PromoteOnLadder(ctx context.Context, s Store, priv ed25519.PrivateKey, acct
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return res, fmt.Errorf("promote: read %s: %w", ChannelKey(acct, app, channel), err)
+	}
+
+	// An app with NOTHING under its account-qualified prefix cannot be
+	// promoted — Promote needs a shipped manifest there — so refuse now, while
+	// the reason is still nameable. Left to run on, the ladder answers first
+	// with "this build is on no rung yet", which is true (nothing qualified
+	// means no rung) and entirely beside the point on a deployment that
+	// upgraded from a pre-accounts binary and never migrated. Promote's own
+	// read cannot say it either: an absent pointer is the legitimate first
+	// promotion of a fresh channel, so the miss has to stay silent there.
+	//
+	// AppHasQualifiedObjects is the same test adopt applies to decide whether
+	// a missing pointer deserves the advice — one rule, two callers.
+	if has, err := AppHasQualifiedObjects(ctx, s, acct, app); err != nil {
+		return res, fmt.Errorf("promote: list %s: %w", AppPrefix(acct, app), err)
+	} else if !has {
+		return res, fmt.Errorf("promote: nothing has ever been shipped to %s under account %s%s",
+			app, acct, migrationHint(AppPrefix(acct, app)))
 	}
 
 	from, err := VersionRung(ctx, s, pub, acct, app, version)
@@ -645,7 +666,8 @@ func VersionRung(ctx context.Context, s Store, pub ed25519.PublicKey, acct, app,
 	if len(pub) != ed25519.PublicKeySize {
 		return "", fmt.Errorf("version rung: no usable release public key")
 	}
-	keys, prefix, _, err := ListWithFallback(ctx, s, ChannelsPrefix(acct, app), LegacyChannelsPrefix(app))
+	prefix := ChannelsPrefix(acct, app)
+	keys, err := s.List(ctx, prefix)
 	if err != nil {
 		return "", fmt.Errorf("list channels of %s: %w", app, err)
 	}
@@ -667,10 +689,11 @@ func VersionRung(ctx context.Context, s Store, pub ed25519.PublicKey, acct, app,
 
 // Channel resolves a channel's current pointer, verifying its signature —
 // the one read path the fleet uses, so nothing unsigned ever reaches a box.
-// Not-found is os.ErrNotExist-wrapped.
+// Account-qualified only: an app whose pointer is still at the legacy key
+// does not resolve here, it resolves after `accounts migrate`. Not-found is
+// os.ErrNotExist-wrapped and says exactly that.
 func Channel(ctx context.Context, s Store, pub ed25519.PublicKey, acct, app, channel string) (*ChannelPointer, error) {
-	raw, _, _, err := GetWithFallback(ctx, s,
-		ChannelKey(acct, app, channel), LegacyChannelKey(app, channel))
+	raw, _, err := GetQualified(ctx, s, ChannelKey(acct, app, channel))
 	if err != nil {
 		return nil, err
 	}
@@ -692,16 +715,13 @@ func Rollback(ctx context.Context, s Store, priv ed25519.PrivateKey, acct, app, 
 	}
 	pub, _ := priv.Public().(ed25519.PublicKey)
 	key := ChannelKey(acct, app, channel)
-	cur, etag, usedLegacy, err := GetWithFallback(ctx, s, key, LegacyChannelKey(app, channel))
+	cur, etag, err := GetQualified(ctx, s, key)
 	if err != nil {
 		return fmt.Errorf("rollback: %w", err)
 	}
 	old, err := verifyPointer(pub, cur, app, channel)
 	if err != nil {
 		return fmt.Errorf("rollback: existing pointer at %s: %w", key, err)
-	}
-	if usedLegacy {
-		etag = "" // the qualified key doesn't exist yet: create-only (see Promote)
 	}
 	if len(old.History) == 0 {
 		return fmt.Errorf("rollback: %s/%s has no previous version recorded", app, channel)

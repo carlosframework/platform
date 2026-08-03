@@ -863,8 +863,8 @@ func runChannels(args []string) {
 	}
 	acct := acctOf()
 	s := openStore()
-	keys, prefix, _, err := release.ListWithFallback(context.Background(), s,
-		release.ChannelsPrefix(acct, *app), release.LegacyChannelsPrefix(*app))
+	prefix := release.ChannelsPrefix(acct, *app)
+	keys, err := s.List(context.Background(), prefix)
 	if err != nil {
 		log.Fatal(err)
 	}

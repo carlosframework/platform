@@ -132,10 +132,9 @@ the multi-account migration.
 
 **Bucket layout, and the migration.** App objects live under
 `apps/<account-sqid>/<app>/…`, and that key path *is* the app→account linkage
-— there is no separate manifest. Existing deployments still have their objects
-at the legacy `apps/<app>/…` keys, so **every read path tries the qualified
-key first and falls back to the legacy one**; writes are always qualified.
-Moving an app is a verb:
+— there is no separate manifest. **Every read path resolves those qualified
+keys and nothing else** (the legacy read-fallback was retired on 2026-08-03,
+once both deployments were migrated). Moving an app is a verb:
 
     carlos accounts migrate -app kass -to <sqid> -dry-run   # prints the plan
     carlos accounts migrate -app kass -to <sqid>
@@ -147,10 +146,18 @@ carlos binary deliberately never opens its database — so `console
 migrate-app` completes the move; `carlos accounts migrate` prints that exact
 command when it finishes. Both halves are idempotent.
 
-**It never deletes a legacy object.** Deleting them — and removing the
-fallback code — is a separate operator step, gated on verification: every
-channel pointer must resolve from the qualified keys with the fallback
-disabled, and one adopt pass must be a no-op, first.
+**Upgrading from a pre-accounts binary?** Your objects are all at the old
+account-less `apps/<app>/…` keys, which nothing reads any more — so the apps
+will go quiet rather than serve something stale, and every miss tells you so
+by name:
+
+    carlos accounts migrate -app <app> -from legacy -to bab   # -to <sqid> for a tenant
+
+That `-from legacy` source is permanent. However long a deployment sits on an
+old build, this is the way off those keys.
+
+**It never deletes a legacy object.** Deleting them is a separate operator
+step, and an unhurried one now that nothing resolves through them.
 
 ## App config & secrets
 
