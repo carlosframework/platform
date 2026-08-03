@@ -185,6 +185,10 @@ func (s *Server) registerCLIRoutes() {
 	s.mux.HandleFunc("GET /api/cli/apps/{account}/{app}/ledgers", s.handleAPILedgerList)
 	s.mux.HandleFunc("POST /api/cli/apps/{account}/{app}/ledgers/publish", s.handleAPILedgerPublish)
 	s.mux.HandleFunc("GET /api/cli/apps/{account}/{app}/ledgers/{ledger}/head", s.handleAPILedgerHead)
+	// `entries` sits AFTER the {ledger} wildcard, so it reserves no ledger
+	// name the API hasn't already reserved — unlike `publish`, which is a
+	// segment in the wildcard's own position.
+	s.mux.HandleFunc("GET /api/cli/apps/{account}/{app}/ledgers/{ledger}/entries", s.handleAPILedgerEntries)
 	s.mux.HandleFunc("POST /api/cli/apps/{account}/{app}/ledgers/{ledger}/append", s.handleAPILedgerAppend)
 	s.mux.HandleFunc("POST /api/cli/apps/{account}/{app}/ledgers/{ledger}/blobs", s.handleAPILedgerBlob)
 }

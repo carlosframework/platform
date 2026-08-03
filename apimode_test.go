@@ -9,10 +9,13 @@ import (
 	"context"
 	"encoding/json"
 	"flag"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -1839,5 +1842,216 @@ func TestLedgerVerifyVerb(t *testing.T) {
 
 	if !strings.Contains(buf.String(), "verified: 2 entries") {
 		t.Fatalf("stdout = %q, want the verified line", buf.String())
+	}
+}
+
+// ---- the chain read door, client side ------------------------------------
+
+// ledgerStepFixture builds one plausible page entry — the sha is a real
+// sha256 of the entry bytes so nothing here quietly depends on a fake one.
+func ledgerStepFixture(t *testing.T, i int, prev ledger.Cursor) ledger.Step {
+	t.Helper()
+	e := ledger.Entry{
+		Schema: ledger.Schema, Ledger: "carbon", Writer: "vicky@keymail.dev",
+		TS:      time.Date(2026, 8, 3, 12, i, 0, 0, time.UTC).Format(time.RFC3339),
+		Payload: json.RawMessage(fmt.Sprintf(`{"i":%d}`, i)),
+		PrevKey: prev.Key, PrevSHA256: prev.SHA256,
+	}
+	eb, err := json.Marshal(e)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sha := ledger.SHA256Hex(eb)
+	return ledger.Step{Key: ledger.EntryKey("bab", "titogo", "carbon", e.TS, sha), SHA256: sha, Entry: e}
+}
+
+// TestLedgerEntriesDecodesPage: the page comes back decoded — steps with
+// their key and sha, the resume cursor as a POINTER so genesis (null) is
+// distinguishable from a zero cursor — and the request carries the cursor
+// and limit as query parameters the console's read door understands.
+func TestLedgerEntriesDecodesPage(t *testing.T) {
+	step := ledgerStepFixture(t, 2, ledger.Cursor{Key: "ledgers/bab/titogo/carbon/entries/older.json", SHA256: strings.Repeat("b", 64)})
+
+	var gotPath, gotQuery string
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath, gotQuery = r.URL.Path, r.URL.Query().Encode()
+		json.NewEncoder(w).Encode(map[string]any{
+			"entries": []ledger.Step{step},
+			"next":    ledger.Cursor{Key: step.Entry.PrevKey, SHA256: step.Entry.PrevSHA256},
+			"count":   1,
+		})
+	}))
+	defer ts.Close()
+
+	s := newTestSession(ts.URL)
+	from := ledger.Cursor{Key: "ledgers/bab/titogo/carbon/entries/newer.json", SHA256: strings.Repeat("a", 64)}
+	page, err := s.ledgerEntries(context.Background(), "bab", "titogo", "carbon", from, 25)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotPath != "/api/cli/apps/bab/titogo/ledgers/carbon/entries" {
+		t.Fatalf("path = %s", gotPath)
+	}
+	want := url.Values{"from": {from.Key}, "from_sha256": {from.SHA256}, "limit": {"25"}}.Encode()
+	if gotQuery != want {
+		t.Fatalf("query = %s, want %s", gotQuery, want)
+	}
+	if page.Count != 1 || len(page.Entries) != 1 {
+		t.Fatalf("page = %+v, want one entry", page)
+	}
+	if page.Entries[0].Key != step.Key || page.Entries[0].SHA256 != step.SHA256 {
+		t.Fatalf("entry = %+v, want the server's key and sha", page.Entries[0])
+	}
+	if string(page.Entries[0].Entry.Payload) != `{"i":2}` {
+		t.Fatalf("payload = %s", page.Entries[0].Entry.Payload)
+	}
+	if page.Next == nil || page.Next.Key != step.Entry.PrevKey {
+		t.Fatalf("next = %+v, want the resume cursor the server sent", page.Next)
+	}
+
+	// A page at genesis carries null, and that must decode to a nil pointer —
+	// a paging caller stops on exactly this.
+	ts2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, `{"entries":[],"next":null,"count":0}`)
+	}))
+	defer ts2.Close()
+	last, err := newTestSession(ts2.URL).ledgerEntries(context.Background(), "bab", "titogo", "carbon", ledger.Cursor{}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if last.Next != nil {
+		t.Fatalf("next = %+v at genesis, want nil", last.Next)
+	}
+}
+
+// TestLedgerEntriesSurfacesAPIError: the read door's own diagnoses (a limit
+// out of range, a half cursor) are the caller's to see verbatim, and its
+// bare 404 becomes the ledger-shaped message head already gives rather than
+// the generic membership one — an absent chain is by far the likelier case.
+func TestLedgerEntriesSurfacesAPIError(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadRequest)
+		json.NewEncoder(w).Encode(map[string]string{"error": "limit must be a whole number from 1 to 200"})
+	}))
+	defer ts.Close()
+	if _, err := newTestSession(ts.URL).ledgerEntries(context.Background(), "bab", "titogo", "carbon",
+		ledger.Cursor{}, 9999); err == nil || !strings.Contains(err.Error(), "limit must be") {
+		t.Fatalf("ledgerEntries error = %v, want the server's 400 message surfaced", err)
+	}
+
+	missing := httptest.NewServer(http.HandlerFunc(http.NotFound))
+	defer missing.Close()
+	_, err := newTestSession(missing.URL).ledgerEntries(context.Background(), "bab", "titogo", "carbon", ledger.Cursor{}, 0)
+	if err == nil || !strings.Contains(err.Error(), `no "carbon" ledger yet`) {
+		t.Fatalf("ledgerEntries 404 = %v, want the same absent-chain message head gives", err)
+	}
+}
+
+// TestLedgerLogVerbAPIMode pins runLedgerLog's wiring: newest-first lines
+// carrying ts, writer, key and a ONE-LINE payload, and -n larger than a
+// single page following the cursor rather than stopping at the first page.
+func TestLedgerLogVerbAPIMode(t *testing.T) {
+	useTempCredentials(t)
+	clearDeploymentEnv(t)
+
+	newer := ledgerStepFixture(t, 1, ledger.Cursor{Key: "ledgers/bab/titogo/carbon/entries/older.json", SHA256: strings.Repeat("b", 64)})
+	older := ledgerStepFixture(t, 0, ledger.Cursor{})
+	// A payload with newlines in it: the log prints one line per entry, so
+	// the payload has to be compacted, not echoed.
+	newer.Entry.Payload = json.RawMessage("{\n  \"id\": \"m-1\"\n}")
+
+	var queries []string
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		queries = append(queries, r.URL.Query().Encode())
+		if r.URL.Query().Get("from") == "" {
+			json.NewEncoder(w).Encode(map[string]any{
+				"entries": []ledger.Step{newer},
+				"next":    ledger.Cursor{Key: older.Key, SHA256: older.SHA256},
+				"count":   1,
+			})
+			return
+		}
+		json.NewEncoder(w).Encode(map[string]any{
+			"entries": []ledger.Step{older}, "next": nil, "count": 1,
+		})
+	}))
+	defer ts.Close()
+	loginTo(t, ts.URL, "vicky@keymail.dev")
+
+	buf := captureStdout(t)
+	runLedgerLog([]string{"-app", "titogo", "-account", apiTestAccount, "-n", "2", "carbon"})
+	out := buf.String()
+
+	if !strings.Contains(out, "using "+ts.URL+" as vicky@keymail.dev") {
+		t.Fatalf("stdout = %q, want the console banner", out)
+	}
+	if !strings.Contains(out, `{"id":"m-1"}`) {
+		t.Fatalf("stdout = %q, want the payload compacted onto one line", out)
+	}
+	if !strings.Contains(out, newer.Entry.Writer) || !strings.Contains(out, newer.Key) {
+		t.Fatalf("stdout = %q, want the writer and key on the line", out)
+	}
+	// Newest first: the second page's entry comes after the first page's.
+	if i, j := strings.Index(out, newer.Key), strings.Index(out, older.Key); i < 0 || j < 0 || i > j {
+		t.Fatalf("stdout = %q, want the newest entry printed first", out)
+	}
+	if len(queries) != 2 {
+		t.Fatalf("server saw %d requests (%v), want 2 — -n 2 must follow the cursor past the first page", len(queries), queries)
+	}
+	if !strings.Contains(queries[1], "from=") || !strings.Contains(queries[1], "from_sha256=") {
+		t.Fatalf("second request query = %q, want both halves of the cursor", queries[1])
+	}
+
+	// -json is the script surface: the console's own page object, verbatim,
+	// with no human line in front of it to break a `jq` pipe.
+	jsonBuf := captureStdout(t)
+	runLedgerLog([]string{"-app", "titogo", "-account", apiTestAccount, "-n", "1", "-json", "carbon"})
+	first := strings.SplitN(strings.TrimSpace(jsonBuf.String()), "\n", 2)[0]
+	if strings.Contains(jsonBuf.String(), "using ") {
+		t.Fatalf("-json stdout = %q, want no banner line", jsonBuf.String())
+	}
+	var page struct {
+		Entries []ledger.Step  `json:"entries"`
+		Next    *ledger.Cursor `json:"next"`
+		Count   int            `json:"count"`
+	}
+	if err := json.Unmarshal([]byte(first), &page); err != nil {
+		t.Fatalf("-json stdout %q is not a page object: %v", first, err)
+	}
+	if page.Count != 1 || page.Next == nil {
+		t.Fatalf("-json page = %+v, want the console's own page object", page)
+	}
+}
+
+// TestRunLedgerLogRequiresApp: -app names which app's chain this is, and
+// there is no default. Without it the verb must refuse BEFORE it resolves a
+// session or dials anything — asserted by running the verb in a subprocess
+// (log.Fatal exits the process, which is exactly the behaviour under test)
+// with no console configured at all.
+func TestRunLedgerLogRequiresApp(t *testing.T) {
+	if os.Getenv("CARLOS_TEST_LEDGER_LOG_NO_APP") == "1" {
+		runLedgerLog([]string{"carbon"})
+		return
+	}
+	cmd := exec.Command(os.Args[0], "-test.run=TestRunLedgerLogRequiresApp", "-test.v")
+	cmd.Env = append(os.Environ(), "CARLOS_TEST_LEDGER_LOG_NO_APP=1")
+	out, err := cmd.CombinedOutput()
+	if err == nil {
+		t.Fatalf("ledger log with no -app succeeded; output:\n%s", out)
+	}
+	if !strings.Contains(string(out), "usage: carlos ledger log -app") {
+		t.Fatalf("output = %s, want the usage line naming -app", out)
+	}
+	// It refused before reaching a console: no credential lookup, no dial.
+	if strings.Contains(string(out), "carlos auth login") {
+		t.Fatalf("output = %s, want the -app refusal, not a session error", out)
+	}
+}
+
+// TestLedgerUsageListsLog: the usage text is the only discovery surface a
+// verb has, and a sub-verb missing from it is a sub-verb nobody finds.
+func TestLedgerUsageListsLog(t *testing.T) {
+	if !strings.Contains(ledgerUsage, "log     -app") {
+		t.Fatalf("ledgerUsage does not list the log sub-verb:\n%s", ledgerUsage)
 	}
 }

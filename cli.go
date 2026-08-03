@@ -5,6 +5,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/sha256"
@@ -1147,6 +1148,12 @@ commands:
                                        validated as JSON before it is sent
   head    -app <a> [-account <acct>] <ledger>
                                        print the chain's HEAD.json verbatim
+  log     -app <a> [-account <acct>] [-n 20] [-json] <ledger>
+                                       print the chain newest first, one line
+                                       per entry (ts, writer, key, payload) —
+                                       every entry re-hashed on the way out,
+                                       so what you read is what was stored;
+                                       -json emits the raw page objects
   list    -app <a> [-account <acct>]
                                        list this app's ledger names and its
                                        publish manifest (what's public, if
@@ -1188,6 +1195,8 @@ func RunLedger(args []string) {
 		runLedgerAppend(args[1:])
 	case "head":
 		runLedgerHead(args[1:])
+	case "log":
+		runLedgerLog(args[1:])
 	case "list":
 		runLedgerList(args[1:])
 	case "publish":
@@ -1305,6 +1314,83 @@ func runLedgerHead(args []string) {
 		log.Fatal(err)
 	}
 	fmt.Fprintln(stdout, string(b))
+}
+
+// runLedgerLog walks the chain backwards through the console's read door,
+// newest first. It is the human (and script) end of the same door accrual
+// tools dedup against, so it inherits the property that matters: every entry
+// printed here was re-hashed against what the chain claims for it before the
+// console handed it over.
+//
+// -n larger than one page is not one big request — MaxWalk bounds a page,
+// and this follows the cursor it is handed, which is exactly how a chain is
+// meant to be read.
+func runLedgerLog(args []string) {
+	fs := flag.NewFlagSet("ledger log", flag.ExitOnError)
+	app := fs.String("app", "", "app name")
+	acctRaw := ledgerAccountFlag(fs)
+	n := fs.Int("n", 20, "how many entries to print, newest first")
+	asJSON := fs.Bool("json", false, "print the console's raw page objects instead of one line per entry")
+	consoleFlag := fs.String("console", "", "console origin to read through (default: the only logged-in one)")
+	fs.Parse(args)
+	if *app == "" || fs.NArg() != 1 {
+		log.Fatal("usage: carlos ledger log -app <a> [-account <acct>] [-n 20] [-json] <ledger>")
+	}
+	name := fs.Arg(0)
+	if !ledger.ValidName(name) {
+		log.Fatalf("ledger log: invalid ledger name %q", name)
+	}
+	if *n < 1 {
+		log.Fatalf("ledger log: -n must be at least 1, got %d", *n)
+	}
+
+	sess := ledgerAPISession(*consoleFlag)
+	// No banner in -json mode, for head's reason: the output is something a
+	// script pipes into jq, and a human-readable line would break it.
+	if !*asJSON {
+		fmt.Fprintf(stdout, "using %s as %s\n", sess.console, sess.address)
+	}
+
+	var cur ledger.Cursor
+	left := *n
+	for left > 0 {
+		limit := left
+		if limit > ledger.MaxWalk {
+			limit = ledger.MaxWalk
+		}
+		page, err := sess.ledgerEntries(context.Background(), *acctRaw, *app, name, cur, limit)
+		if err != nil {
+			log.Fatal(err)
+		}
+		if *asJSON {
+			fmt.Fprintln(stdout, strings.TrimRight(string(page.raw), "\n"))
+		} else {
+			for _, s := range page.Entries {
+				fmt.Fprintf(stdout, "%s  %s  %s  %s\n",
+					s.Entry.TS, s.Entry.Writer, s.Key, ledgerPayloadLine(s.Entry.Payload))
+			}
+		}
+		left -= len(page.Entries)
+		// A page with no entries would otherwise spin this loop forever
+		// against a console that keeps handing back the same cursor.
+		if page.Next == nil || len(page.Entries) == 0 {
+			return
+		}
+		cur = *page.Next
+	}
+}
+
+// ledgerPayloadLine compacts a payload onto the single line the log prints.
+// A payload is arbitrary tenant JSON that may well have been appended
+// pretty-printed; one entry per line is what makes the output greppable.
+// Compaction only removes insignificant whitespace — a newline INSIDE a JSON
+// string is already escaped, so nothing here can break the line.
+func ledgerPayloadLine(p json.RawMessage) string {
+	var b bytes.Buffer
+	if err := json.Compact(&b, p); err != nil {
+		return string(p)
+	}
+	return b.String()
 }
 
 func runLedgerList(args []string) {

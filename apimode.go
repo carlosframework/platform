@@ -28,6 +28,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"time"
 
 	"github.com/carlosframework/platform/internal/ledger"
@@ -212,6 +213,16 @@ func apiErrorFromBody(status int, body []byte) error {
 // doesn't: a caller here needs the FULL body (to try apiErrorFromBody's
 // json-first decode), not just a pre-picked message.
 func (s *apiSession) getJSON(ctx context.Context, path string) (int, []byte, error) {
+	return s.getJSONLimit(ctx, path, 1<<20)
+}
+
+// getJSONLimit is getJSON with the response ceiling named by the caller. The
+// 1 MiB every summary door reads under is plenty for a channel list or a
+// manifest and nowhere near enough for a page of chain entries, and a body
+// cut short by a limit decodes as a parse error rather than as the
+// truncation it is — so the one door that can legitimately answer with
+// megabytes says so explicitly instead of the ceiling being a surprise.
+func (s *apiSession) getJSONLimit(ctx context.Context, path string, max int64) (int, []byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, s.c.base+path, nil)
 	if err != nil {
 		return 0, nil, err
@@ -224,7 +235,7 @@ func (s *apiSession) getJSON(ctx context.Context, path string) (int, []byte, err
 		return 0, nil, err
 	}
 	defer res.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(res.Body, 1<<20))
+	body, err := io.ReadAll(io.LimitReader(res.Body, max))
 	if err != nil {
 		return res.StatusCode, nil, err
 	}
@@ -399,6 +410,72 @@ func (s *apiSession) ledgerHead(ctx context.Context, account, app, name string) 
 		return out, apiErrorFromBody(status, body)
 	}
 	return out, json.Unmarshal(body, &out)
+}
+
+// ledgerPage is one answer from the chain read door: entries newest first,
+// the cursor to resume from (nil at genesis — a POINTER, so "the walk
+// reached the end" is not the same value as a zero cursor a caller might
+// have built themselves), and how many entries came back.
+//
+// raw is the response's verbatim bytes, kept so `ledger log -json` can print
+// what the console actually said instead of a re-marshal of this struct. A
+// re-marshal would silently drop any field a newer console adds — and the
+// whole point of a script-facing flag is that the script sees the wire.
+type ledgerPage struct {
+	Entries []ledger.Step  `json:"entries"`
+	Next    *ledger.Cursor `json:"next"`
+	Count   int            `json:"count"`
+	raw     []byte
+}
+
+// ledgerEntriesMax bounds the read door's response body. Every other JSON
+// answer this client reads is a summary; a chain page is CONTENT — up to
+// ledger.MaxWalk entries of up to ledger.MaxPayload each — so getJSON's 1 MiB
+// ceiling would silently truncate a page of large payloads into an
+// "unreadable response". This is that page's worst case plus room for the
+// envelope.
+const ledgerEntriesMax = ledger.MaxWalk*ledger.MaxPayload + 1<<20
+
+// ledgerEntries reads one bounded, VERIFIED page of a chain through the
+// console — the read door accrual tools dedup against. Both halves of the
+// cursor travel or neither: the console refuses a key with no sha, because
+// bytes with nothing to check them against are exactly what that walk never
+// returns.
+//
+// A 404 is answered like ledgerHead's, with the ledger-shaped message rather
+// than apiErrorFromBody's generic membership text: an unwritten chain under
+// an app the caller does belong to is the common case here, and it is the
+// one an accrual tool must be able to read as "nothing appended yet".
+func (s *apiSession) ledgerEntries(ctx context.Context, account, app, name string,
+	from ledger.Cursor, limit int) (ledgerPage, error) {
+	q := url.Values{}
+	if from.Key != "" || from.SHA256 != "" {
+		q.Set("from", from.Key)
+		q.Set("from_sha256", from.SHA256)
+	}
+	if limit > 0 {
+		q.Set("limit", strconv.Itoa(limit))
+	}
+	path := apiPath(account, app, "/ledgers/"+url.PathEscape(name)+"/entries")
+	if len(q) > 0 {
+		path += "?" + q.Encode()
+	}
+	status, body, err := s.getJSONLimit(ctx, path, ledgerEntriesMax)
+	if err != nil {
+		return ledgerPage{}, err
+	}
+	if status == http.StatusNotFound {
+		return ledgerPage{}, fmt.Errorf("no %q ledger yet for this app", name)
+	}
+	if status != http.StatusOK {
+		return ledgerPage{}, apiErrorFromBody(status, body)
+	}
+	var out ledgerPage
+	if err := json.Unmarshal(body, &out); err != nil {
+		return ledgerPage{}, fmt.Errorf("ledger entries: unreadable response: %w", err)
+	}
+	out.raw = body
+	return out, nil
 }
 
 // ledgerList reads an app's ledger names and its publish manifest through

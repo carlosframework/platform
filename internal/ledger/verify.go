@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"strings"
 
 	"github.com/carlosframework/platform/internal/release"
 )
@@ -47,6 +46,12 @@ type VerifyResult struct {
 // byte. It proves: HEAD's sha matches the head entry's bytes, every
 // prev_sha256 matches the previous entry's bytes, the walk terminates at
 // prev_key "", and the walked length equals HEAD's count.
+//
+// The walk itself is Walk's — the prefix pin, the re-hash and the ledger-name
+// check live there now, so a verifier and a reader can never drift apart on
+// what "checked" means. What stays here is the part only a full verification
+// can say: that the chain is exactly as long as HEAD claims. Verify's job is
+// the WHOLE chain, so it pages until the cursor comes back zero.
 func Verify(ctx context.Context, get Getter, sqid, app, name string) (VerifyResult, error) {
 	hb, err := get(ctx, HeadKey(sqid, app, name))
 	if err != nil {
@@ -57,40 +62,35 @@ func Verify(ctx context.Context, get Getter, sqid, app, name string) (VerifyResu
 		return VerifyResult{}, fmt.Errorf("ledger: HEAD corrupt: %w", err)
 	}
 
-	// The walk follows keys the CHAIN supplies (HEAD.json's head_key, then
-	// each entry's prev_key), so those keys are exactly as trustworthy as the
-	// bytes under verification. Pinning them to this ledger's own entries/
-	// prefix is what stops a chain from grafting another ledger's history —
-	// or any other object in the bucket — onto its own and still verifying
-	// clean: every hash would agree, because the hashes are only ever
-	// checked against what the chain itself claims.
-	want := Prefix(sqid, app, name) + "entries/"
-
-	key, wantSHA := head.HeadKey, head.HeadSHA256
+	cur := Cursor{Key: head.HeadKey, SHA256: head.HeadSHA256}
 	walked := 0
-	for key != "" {
-		if walked >= head.Count {
+	for cur.Key != "" {
+		// Ask for ONE more than HEAD says is left. A chain longer than its
+		// count is a corruption Verify must name, and the only way to see it
+		// is to be willing to read past the claimed end — bounded, and only
+		// ever by one.
+		limit := head.Count - walked + 1
+		if limit > MaxWalk {
+			limit = MaxWalk
+		}
+		if limit < 1 {
+			limit = 1
+		}
+		steps, next, err := Walk(ctx, get, sqid, app, name, cur, limit)
+		if err != nil {
+			return VerifyResult{}, err
+		}
+		if len(steps) == 0 {
+			// A live cursor that yields nothing would spin this loop forever.
+			// Walk cannot produce it today; refusing costs one comparison and
+			// means it never can.
+			return VerifyResult{}, fmt.Errorf("ledger: %s: walk made no progress", cur.Key)
+		}
+		walked += len(steps)
+		if walked > head.Count {
 			return VerifyResult{}, fmt.Errorf("ledger: chain longer than HEAD count %d", head.Count)
 		}
-		if !strings.HasPrefix(key, want) {
-			return VerifyResult{}, fmt.Errorf("ledger: %s: chain leaves ledger %q — key is outside %s", key, name, want)
-		}
-		eb, err := get(ctx, key)
-		if err != nil {
-			return VerifyResult{}, fmt.Errorf("ledger: %s: %w", key, err)
-		}
-		if got := SHA256Hex(eb); got != wantSHA {
-			return VerifyResult{}, fmt.Errorf("ledger: %s: sha %s, chain says %s — bytes were altered", key, got, wantSHA)
-		}
-		var e Entry
-		if err := json.Unmarshal(eb, &e); err != nil {
-			return VerifyResult{}, fmt.Errorf("ledger: %s corrupt: %w", key, err)
-		}
-		if e.Ledger != name {
-			return VerifyResult{}, fmt.Errorf("ledger: %s: entry names ledger %q, walking %q", key, e.Ledger, name)
-		}
-		key, wantSHA = e.PrevKey, e.PrevSHA256
-		walked++
+		cur = next
 	}
 	if walked != head.Count {
 		return VerifyResult{}, fmt.Errorf("ledger: walked %d entries, HEAD count %d", walked, head.Count)
