@@ -29,6 +29,8 @@ import (
 	"path/filepath"
 	"sort"
 	"time"
+
+	"github.com/carlosframework/platform/internal/caps"
 )
 
 // apiSession is the resolved API mode: which console, as whom. console and
@@ -368,10 +370,22 @@ func (s *apiSession) channels(ctx context.Context, account, app string) ([]apiCh
 const shipTimeout = 15 * time.Minute
 
 // ship uploads one release's artifacts as a multipart POST: the meta part
-// ({"version","kind"}) first, then one file part per entry in files (partName
-// -> local path), in map-key-sorted order — sorted so the wire bytes are
-// deterministic, since Go's map iteration order is not.
-func (s *apiSession) ship(ctx context.Context, account, app, version, kind string, files map[string]string) (apiShipResult, error) {
+// ({"version","kind"[,"capabilities"]}) first, then one file part per entry
+// in files (partName -> local path), in map-key-sorted order — sorted so the
+// wire bytes are deterministic, since Go's map iteration order is not.
+//
+// capsSet rides in the meta part rather than a part of its own, so the
+// server reads the whole declaration before it reads a single artifact byte
+// and can refuse the upload at its first part. It is the CANONICAL
+// re-marshal of the decoded Set, not the operator's file verbatim: the same
+// bytes that will land in the manifest, bounded (a few hundred) and
+// deterministic, which matters because the server reads meta under an
+// io.LimitReader(first, 8<<10) that a whitespace-heavy file could otherwise
+// blow. Nothing is lost — the fields a re-marshal drops are exactly the
+// unknown-inside-a-known ones the strict decoder already reported and
+// ignored. nil (no -capabilities) omits the key entirely, so the meta part's
+// bytes stay byte-identical to what this verb sent yesterday.
+func (s *apiSession) ship(ctx context.Context, account, app, version, kind string, files map[string]string, capsSet *caps.Set) (apiShipResult, error) {
 	ctx, cancel := context.WithTimeout(ctx, shipTimeout)
 	defer cancel()
 
@@ -382,10 +396,19 @@ func (s *apiSession) ship(ctx context.Context, account, app, version, kind strin
 	sort.Strings(names)
 
 	status, body, err := s.c.doMultipart(ctx, apiPath(account, app, "/releases"), func(mw *multipart.Writer) error {
+		var capsRaw json.RawMessage
+		if capsSet != nil {
+			b, err := json.Marshal(capsSet)
+			if err != nil {
+				return err
+			}
+			capsRaw = b
+		}
 		metaJSON, err := json.Marshal(struct {
-			Version string `json:"version"`
-			Kind    string `json:"kind"`
-		}{version, kind})
+			Version      string          `json:"version"`
+			Kind         string          `json:"kind"`
+			Capabilities json.RawMessage `json:"capabilities,omitempty"`
+		}{version, kind, capsRaw})
 		if err != nil {
 			return err
 		}

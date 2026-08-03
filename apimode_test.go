@@ -19,6 +19,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/carlosframework/platform/internal/caps"
 	"github.com/carlosframework/platform/internal/edge"
 	"github.com/carlosframework/platform/internal/release"
 )
@@ -261,7 +262,7 @@ func TestAPISessionShipMultipart(t *testing.T) {
 	res, err := s.ship(context.Background(), "acct", "app", "1.2.3", "binary", map[string]string{
 		"zeta-amd64":  fileB,
 		"alpha-amd64": fileA,
-	})
+	}, nil)
 	if err != nil {
 		t.Fatalf("ship: %v", err)
 	}
@@ -321,7 +322,7 @@ func TestAPISessionShipNoOp(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := newTestSession(ts.URL)
-	res, err := s.ship(context.Background(), "acct", "app", "1.2.3", "binary", map[string]string{"alpha-amd64": file})
+	res, err := s.ship(context.Background(), "acct", "app", "1.2.3", "binary", map[string]string{"alpha-amd64": file}, nil)
 	if err != nil {
 		t.Fatalf("ship: %v", err)
 	}
@@ -345,7 +346,7 @@ func TestAPISessionShipErrorSurfacesServerMessage(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := newTestSession(ts.URL)
-	_, err := s.ship(context.Background(), "acct", "app", "1.2.3", "binary", map[string]string{"alpha-amd64": file})
+	_, err := s.ship(context.Background(), "acct", "app", "1.2.3", "binary", map[string]string{"alpha-amd64": file}, nil)
 	if err == nil || !strings.Contains(err.Error(), "already shipped with different content") {
 		t.Fatalf("ship error = %v, want the server's conflict message", err)
 	}
@@ -387,7 +388,7 @@ func TestAPISessionShipSurvivesSlowServer(t *testing.T) {
 
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
-		_, err := s.ship(ctx, "acct", "app", "1.2.3", "binary", map[string]string{"alpha-amd64": file})
+		_, err := s.ship(ctx, "acct", "app", "1.2.3", "binary", map[string]string{"alpha-amd64": file}, nil)
 		if err == nil {
 			t.Fatal("ship with a tiny absolute client Timeout against a slow-to-answer server must fail")
 		}
@@ -411,7 +412,7 @@ func TestAPISessionShipSurvivesSlowServer(t *testing.T) {
 		// shipHTTPClientTimeout is back at its zero production default here
 		// (the sibling subtest above restored it) — only the context bounds
 		// this call.
-		res, err := s.ship(context.Background(), "acct", "app", "1.2.3", "binary", map[string]string{"alpha-amd64": file})
+		res, err := s.ship(context.Background(), "acct", "app", "1.2.3", "binary", map[string]string{"alpha-amd64": file}, nil)
 		if err != nil {
 			t.Fatalf("ship against a slow-but-healthy server = %v, want success", err)
 		}
@@ -1042,7 +1043,7 @@ func TestShipAPIStaticNamesSiteTarGz(t *testing.T) {
 
 	sess := newTestSession(ts.URL)
 	fs, acctRaw := newShipFlagSet(t, apiTestAccount, siteDir)
-	if err := runShipAPI(sess, acctRaw, fs, "titesite", "abc1234", "static", ""); err != nil {
+	if err := runShipAPI(sess, acctRaw, fs, "titesite", "abc1234", "static", "", nil); err != nil {
 		t.Fatalf("runShipAPI: %v", err)
 	}
 
@@ -1089,7 +1090,7 @@ func TestShipAPIStaticCleansUpTempFileOnServerError(t *testing.T) {
 
 	sess := newTestSession(ts.URL)
 	fs, acctRaw := newShipFlagSet(t, apiTestAccount, siteDir)
-	if err := runShipAPI(sess, acctRaw, fs, "titesite", "abc1234", "static", ""); err == nil {
+	if err := runShipAPI(sess, acctRaw, fs, "titesite", "abc1234", "static", "", nil); err == nil {
 		t.Fatal("runShipAPI against a failing server must error")
 	}
 
@@ -1155,7 +1156,7 @@ func TestShipAPIMultiFileGoodBasenames(t *testing.T) {
 
 	sess := newTestSession(ts.URL)
 	fs, acctRaw := newShipFlagSet(t, apiTestAccount, fileArm, fileAmd)
-	if err := runShipAPI(sess, acctRaw, fs, "titogo", "abc1234", "binary", "linux-arm64"); err != nil {
+	if err := runShipAPI(sess, acctRaw, fs, "titogo", "abc1234", "binary", "linux-arm64", nil); err != nil {
 		t.Fatalf("runShipAPI: %v", err)
 	}
 
@@ -1197,7 +1198,7 @@ func TestShipAPIMultiFileBadBasenameRefused(t *testing.T) {
 
 	sess := newTestSession(ts.URL)
 	fs, acctRaw := newShipFlagSet(t, apiTestAccount, fileGood, fileBad)
-	err := runShipAPI(sess, acctRaw, fs, "titogo", "abc1234", "binary", "linux-arm64")
+	err := runShipAPI(sess, acctRaw, fs, "titogo", "abc1234", "binary", "linux-arm64", nil)
 	if err == nil {
 		t.Fatal("runShipAPI with a bad basename must error")
 	}
@@ -1232,7 +1233,7 @@ func TestShipAPIMissingArtifactRefusedBeforeDialing(t *testing.T) {
 
 	sess := newTestSession(ts.URL)
 	fs, acctRaw := newShipFlagSet(t, apiTestAccount, missing)
-	err := runShipAPI(sess, acctRaw, fs, "titogo", "abc1234", "binary", "linux-arm64")
+	err := runShipAPI(sess, acctRaw, fs, "titogo", "abc1234", "binary", "linux-arm64", nil)
 	if err == nil {
 		t.Fatal("runShipAPI with a missing artifact path must error")
 	}
@@ -1240,4 +1241,61 @@ func TestShipAPIMissingArtifactRefusedBeforeDialing(t *testing.T) {
 		t.Fatalf("server got %d requests, want 0 — a missing path must be refused before dialing the console", got)
 	}
 	checkNoRegistry()
+}
+
+// TestAPISessionShipCarriesCapabilitiesInMeta pins the API-mode half of the
+// declaration surface: the block rides the EXISTING meta part (so the server
+// has read the whole declaration before it reads an artifact byte and can
+// refuse the upload at its first part), as the CANONICAL re-marshal of the
+// decoded Set rather than the operator's file verbatim — bounded and
+// deterministic, which is what keeps it comfortably inside the 8KiB
+// io.LimitReader handleAPIShip reads meta under.
+//
+// TestAPISessionShipMultipart above pins the other half by omission: with no
+// capabilities the meta part is still exactly {"version":..,"kind":..}, byte
+// for byte what this verb sent before the field existed.
+func TestAPISessionShipCarriesCapabilitiesInMeta(t *testing.T) {
+	var metaBody string
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mr, err := r.MultipartReader()
+		if err != nil {
+			t.Errorf("request was not multipart: %v", err)
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		for {
+			p, err := mr.NextPart()
+			if err != nil {
+				break
+			}
+			b, _ := io.ReadAll(p)
+			if p.FormName() == "meta" {
+				metaBody = string(b)
+			}
+		}
+		w.WriteHeader(http.StatusCreated)
+		w.Write([]byte(`{"result":"shipped"}`))
+	}))
+	defer ts.Close()
+
+	dir := t.TempDir()
+	file := filepath.Join(dir, "a")
+	if err := os.WriteFile(file, []byte("A"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var set *caps.Set
+	if err := json.Unmarshal([]byte(`{"v":1,"daemon":true,"ports":[{"port":25,"name":"mx"}]}`), &set); err != nil {
+		t.Fatal(err)
+	}
+
+	s := newTestSession(ts.URL)
+	if _, err := s.ship(context.Background(), "acct", "app", "1.2.3", "binary",
+		map[string]string{"alpha-amd64": file}, set); err != nil {
+		t.Fatalf("ship: %v", err)
+	}
+	want := `{"version":"1.2.3","kind":"binary","capabilities":{"v":1,"daemon":true,"ports":[{"port":25,"name":"mx"}]}}`
+	if metaBody != want {
+		t.Fatalf("meta part = %q, want %q", metaBody, want)
+	}
 }

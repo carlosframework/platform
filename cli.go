@@ -9,6 +9,7 @@ import (
 	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -22,6 +23,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/appconfig"
+	"github.com/carlosframework/platform/internal/caps"
 	"github.com/carlosframework/platform/internal/edge"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
@@ -815,9 +817,21 @@ func runShip(args []string) {
 	kind := fs.String("kind", "binary", "binary | static")
 	ver := fs.String("version", "", "version (git short sha)")
 	target := fs.String("target", "linux-arm64", "GOOS-GOARCH the binary was built for (binary kind, single file)")
+	capsFile := fs.String("capabilities", "", "path to a JSON capability block (internal/caps) to embed in the manifest")
 	fs.Parse(args)
 	if *app == "" || *ver == "" || fs.NArg() == 0 {
-		log.Fatal("usage: carlos ship -app <a> -version <sha> [-kind binary|static] [-console <origin>] <files-or-site-dir>")
+		log.Fatal("usage: carlos ship -app <a> -version <sha> [-kind binary|static] [-console <origin>] [-capabilities <file.json>] <files-or-site-dir>")
+	}
+
+	// Read and decode the declaration BEFORE the mode split, so both doors
+	// refuse the same bytes with the same message at the operator's terminal
+	// — the strict decoder for an unknown capability name, ValidCapabilities
+	// for anything semantically wrong. Direct mode would find out again in
+	// release.Ship and API mode again in the console, but neither of those is
+	// where a human is standing.
+	capsSet, err := readCapabilities(*capsFile, *app)
+	if err != nil {
+		log.Fatal(err)
 	}
 
 	sess, err := resolveMode(*consoleFlag)
@@ -825,7 +839,7 @@ func runShip(args []string) {
 		log.Fatal(err)
 	}
 	if sess != nil {
-		if err := runShipAPI(sess, acctRaw, fs, *app, *ver, *kind, *target); err != nil {
+		if err := runShipAPI(sess, acctRaw, fs, *app, *ver, *kind, *target, capsSet); err != nil {
 			log.Fatal(err)
 		}
 		return
@@ -872,11 +886,52 @@ func runShip(args []string) {
 		Schema: 1, App: *app, Version: *ver, Kind: *kind,
 		BuiltBy: "carlos " + version.Build, BuiltAt: time.Now().UTC().Format(time.RFC3339),
 		Artifacts: arts,
+		// nil when -capabilities was not given: omitempty then keeps the
+		// manifest bytes byte-identical to what this verb wrote yesterday.
+		Capabilities: capsSet,
 	}
 	if err := release.Ship(context.Background(), openStore(), acctOf(), m, files); err != nil {
 		log.Fatal(err)
 	}
 	fmt.Fprintf(stdout, "shipped %s %s (%d artifacts)\n", *app, *ver, len(files))
+}
+
+// readCapabilities is the ship-time declaration surface: a file holding
+// EXACTLY the manifest's "capabilities" object (not a whole manifest, not a
+// wrapper), decoded through caps.Set's own strict door and then through the
+// same ValidCapabilities gate the box runs at adopt.
+//
+// The file is the whole surface on purpose. There are no per-capability
+// flags, because a flag per capability is a vocabulary that drifts from the
+// one in internal/caps, and the block belongs with the app's source anyway —
+// it is a property of the build, versioned with it.
+//
+// An empty path means no declaration: nil, and a manifest byte-identical to
+// yesterday's. An explicit `null` in the file is refused rather than folded
+// into nil — a human who passed -capabilities meant to declare something, and
+// silently shipping nothing is the config-that-lies failure mode.
+func readCapabilities(path, app string) (*caps.Set, error) {
+	if path == "" {
+		return nil, nil
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("ship: -capabilities: %w", err)
+	}
+	var set *caps.Set
+	if err := json.Unmarshal(raw, &set); err != nil {
+		return nil, fmt.Errorf("ship: -capabilities %s: %w", path, err)
+	}
+	if set == nil {
+		return nil, fmt.Errorf("ship: -capabilities %s: the file declares null — omit the flag to ship no capabilities", path)
+	}
+	if err := caps.ValidCapabilities(app, set); err != nil {
+		return nil, fmt.Errorf("ship: -capabilities %s: %w", path, err)
+	}
+	for _, n := range set.Notes() {
+		fmt.Fprintf(stdout, "%s\n", n)
+	}
+	return set, nil
 }
 
 // shipTargetRe validates a binary artifact's part name client-side, against
@@ -900,7 +955,7 @@ var shipTargetRe = regexp.MustCompile(`^[a-z0-9]+-[a-z0-9]+$`)
 // function — including the static kind's scratch temp file cleanup below,
 // up to 256MiB per invocation. Returning lets that defer actually run on
 // every exit path, fatal or not.
-func runShipAPI(sess *apiSession, acctRaw *string, fs *flag.FlagSet, app, ver, kind, target string) error {
+func runShipAPI(sess *apiSession, acctRaw *string, fs *flag.FlagSet, app, ver, kind, target string, capsSet *caps.Set) error {
 	acct := *acctRaw
 	files := map[string]string{}
 	if kind == "static" {
@@ -957,7 +1012,7 @@ func runShipAPI(sess *apiSession, acctRaw *string, fs *flag.FlagSet, app, ver, k
 	}
 
 	fmt.Fprintf(stdout, "using %s as %s\n", sess.console, sess.address)
-	res, err := sess.ship(context.Background(), acct, app, ver, kind, files)
+	res, err := sess.ship(context.Background(), acct, app, ver, kind, files, capsSet)
 	if err != nil {
 		return err
 	}
