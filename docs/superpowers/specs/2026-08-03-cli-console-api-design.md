@@ -102,8 +102,10 @@ principal here.
 
 - `http.MaxBytesReader` at 256 MiB per request (largest current artifact is
   ~30 MiB; 256 leaves room for multi-target ships without inviting abuse).
-- Artifacts stream to a temp file, hashed while streaming; nothing is
-  buffered whole in memory.
+- Artifacts are read part-by-part from the streaming multipart reader and
+  hashed as read; each artifact is held in memory once (the size cap is the
+  guard) because `release.Ship` takes `map[string][]byte` — the same
+  buffering the direct path's `os.ReadFile` does.
 - `version` and `target` validated against the same charsets ship enforces
   (`release.ValidVersion`; targets `GOOS-GOARCH` shaped) — they become
   bucket key segments, so the validation is path-traversal defense, stated
