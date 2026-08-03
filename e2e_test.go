@@ -2824,3 +2824,108 @@ func TestRouteNeitherChannelNorEnvironmentIsUsageError(t *testing.T) {
 		t.Errorf("refusal does not explain \"\" at route creation vs. this verb:\n%s", out)
 	}
 }
+
+// A legacy-source migration must never move a QUALIFIED pointer backwards.
+// The legacy copy of a channel pointer is stale the moment anything promotes
+// on the qualified key, and "-from legacy" taking legacy as truth converged
+// the flagship console's canary pointer from 3c7c7bc back to a day-old
+// 771c2f0 on 2026-08-03 — a production rollback armed by a routine cleanup,
+// caught only because the next adopt pass printed the downgrade. The verb
+// now keeps a differing qualified pointer and says so.
+func TestAccountsMigrateLegacyKeepsNewerQualifiedPointer(t *testing.T) {
+	goBin, err := exec.LookPath("go")
+	if err != nil {
+		t.Skip("go toolchain not found")
+	}
+	tmp := t.TempDir()
+	carlosBin := filepath.Join(tmp, "carlos")
+	build := exec.Command(goBin, "build", "-o", carlosBin, ".")
+	build.Env = os.Environ()
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("build carlos: %v\n%s", err, out)
+	}
+	storeDir := filepath.Join(tmp, "store")
+	regPath := filepath.Join(tmp, "registry.db")
+	store := release.NewDirStore(storeDir)
+	ctx := context.Background()
+
+	seed, pubB64, err := release.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	priv, err := release.ParseSigningKey(seed, "e2e")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub, err := release.ParsePublicKey(pubB64, "e2e")
+	if err != nil {
+		t.Fatal(err)
+	}
+	env := append(os.Environ(),
+		"CARLOS_DEPLOYMENT_DIR="+storeDir,
+		"CARLOS_RELEASE_PUBKEY="+pubB64)
+	run := func(args ...string) (string, error) {
+		t.Helper()
+		cmd := exec.Command(carlosBin, args...)
+		cmd.Env = env
+		out, err := cmd.CombinedOutput()
+		return string(out), err
+	}
+
+	// The console shape: v1 exists at LEGACY keys (built via scratch store,
+	// same signed-bytes trick as TestAccountsMigrateLegacyIntoOps), and v2 has
+	// since been shipped and promoted on the QUALIFIED key — live state.
+	scratch := release.NewDirStore(filepath.Join(tmp, "scratch"))
+	m1 := release.Manifest{Schema: 1, App: "consoleish", Version: "v1", Kind: "binary",
+		Artifacts: map[string]release.Artifact{"linux-amd64": {File: "consoleish"}}}
+	if err := release.Ship(ctx, scratch, release.OpsAccount, m1, map[string][]byte{"linux-amd64": []byte("v1")}); err != nil {
+		t.Fatal(err)
+	}
+	if err := release.Promote(ctx, scratch, priv, release.OpsAccount, "consoleish", "canary/main", "v1"); err != nil {
+		t.Fatal(err)
+	}
+	qualified, err := scratch.List(ctx, release.AppPrefix(release.OpsAccount, "consoleish"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, k := range qualified {
+		body, _, err := scratch.Get(ctx, k)
+		if err != nil {
+			t.Fatal(err)
+		}
+		legacy := release.LegacyAppPrefix("consoleish") + strings.TrimPrefix(k, release.AppPrefix(release.OpsAccount, "consoleish"))
+		if _, err := store.Put(ctx, legacy, body, ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	m2 := release.Manifest{Schema: 1, App: "consoleish", Version: "v2", Kind: "binary",
+		Artifacts: map[string]release.Artifact{"linux-amd64": {File: "consoleish"}}}
+	if err := release.Ship(ctx, store, release.OpsAccount, m2, map[string][]byte{"linux-amd64": []byte("v2")}); err != nil {
+		t.Fatal(err)
+	}
+	if err := release.Promote(ctx, store, priv, release.OpsAccount, "consoleish", "canary/main", "v2"); err != nil {
+		t.Fatal(err)
+	}
+
+	out, err := run("accounts", "migrate", "-registry", regPath, "-app", "consoleish",
+		"-from", release.LegacySource, "-to", release.OpsAccount)
+	if err != nil {
+		t.Fatalf("migrate: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "KEPT") {
+		t.Errorf("the kept qualified pointer was not announced:\n%s", out)
+	}
+	// THE assertion: the qualified pointer still serves v2. Before the fix it
+	// was converged back to v1 and this resolves the rollback.
+	p, err := release.Channel(ctx, store, pub, release.OpsAccount, "consoleish", "canary/main")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.Version != "v2" {
+		t.Fatalf("qualified pointer rolled back to %s — the legacy copy won", p.Version)
+	}
+	// And v1's artifacts still migrated (rollback targets preserved).
+	if _, _, err := store.Get(ctx, release.AppPrefix(release.OpsAccount, "consoleish")+"releases/v1/manifest.json"); err != nil {
+		t.Errorf("v1's manifest did not migrate: %v", err)
+	}
+}
