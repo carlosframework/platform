@@ -214,23 +214,30 @@ func (e *Edge) Reload() error {
 		var proxy http.Handler
 		switch {
 		// Both reverse proxies get the Carlos-Purge response hook
-		// (purge_header.go): the app declares its own host's cache
-		// invalidations on the response it is already returning, and the edge
-		// applies them and strips the header before any client sees it. The
-		// hook closes over e rather than e.cache, because EnableCache runs
-		// AFTER New's startup Reload — capturing e.cache here would capture
-		// nil and the channel would be permanently inert.
+		// (purge_header.go): the app declares its own cache invalidations on
+		// the response it is already returning, and the edge applies them and
+		// strips the header before any client sees it. The hook closes over e
+		// rather than e.cache, because EnableCache runs AFTER New's startup
+		// Reload — capturing e.cache here would capture nil and the channel
+		// would be permanently inert.
+		//
+		// The whole ROUTE goes in, not just its host: Carlos-Purge-Host lets a
+		// response redirect its declaration at a sibling route, and the edge
+		// validates that against this route's App and Account. Those two are
+		// captured (the tenancy the edge resolved this request to); the sibling
+		// lookup is not — it re-reads e.current() per response, so a route
+		// added after this proxy was built still validates.
 		//
 		// Static and status routes get no hook: their responses are the
 		// edge's own, built from bucket bytes by static.go/status.go, with no
 		// upstream in a position to declare anything.
 		case t.Socket != "":
 			p := unixProxy(t.Socket)
-			p.ModifyResponse = e.purgeModifier(t.Host)
+			p.ModifyResponse = e.purgeModifier(t)
 			proxy = p
 		case t.Addr != "":
 			p := tcpProxy(t.Addr)
-			p.ModifyResponse = e.purgeModifier(t.Host)
+			p.ModifyResponse = e.purgeModifier(t)
 			proxy = p
 		case t.Kind == "static":
 			proxy = e.staticHandlerFor(t)
