@@ -148,6 +148,57 @@ func StageArtifact(optDir, acct, ver, app string, data []byte) error {
 	return WriteFileAtomic(VersionPath(optDir, acct, ver, app), data, 0o755)
 }
 
+// StagedManifestPath is the staged binary's SIBLING file:
+//
+//	<opt>/versions/<ver>/[<acct>/]<app>.manifest.json
+//
+// A sibling, not a new directory, so an old box's tree stays valid and no
+// directory shape changes. This is what lets the converge pass read a
+// RUNNING version's capabilities without a bucket round-trip on every tick.
+func StagedManifestPath(optDir, acct, ver, app string) string {
+	return VersionPath(optDir, acct, ver, app) + ".manifest.json"
+}
+
+// StageManifest writes the manifest bytes atomically beside the binary,
+// 0644 — root-writable, world-readable, never executable (it's JSON, not a
+// unit the sandboxed service execs).
+func StageManifest(optDir, acct, ver, app string, raw []byte) error {
+	return WriteFileAtomic(StagedManifestPath(optDir, acct, ver, app), raw, 0o644)
+}
+
+// ReadStagedManifest parses the sibling. It returns (nil, nil) — NOT an
+// error — when the file is absent: a box staged before this feature existed
+// has a binary and no sibling, and the converge pass must read that as
+// "unknown", not as "no capabilities". The distinction is load-bearing:
+// unknown LEAVES THE DROP-INS ALONE (spec §4d), none REMOVES them.
+//
+// A present-but-unreadable or unparsable sibling is a real error (fail
+// toward leave-alone, the same three-state rule): the caller cannot tell
+// "unknown" from "corrupt" if both return nil, and the converge pass must
+// not treat a half-written file as "nothing declared".
+//
+// The parsed manifest runs through the same validateManifest gate every
+// other manifest read does (GetManifest's), so a stale sibling written by a
+// NEWER binary — one that understood a capability this binary does not —
+// refuses cleanly here instead of being silently trusted.
+func ReadStagedManifest(optDir, acct, ver, app string) (*Manifest, error) {
+	raw, err := os.ReadFile(StagedManifestPath(optDir, acct, ver, app))
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	var m Manifest
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return nil, fmt.Errorf("staged manifest %s/%s: %v", app, ver, err)
+	}
+	if err := validateManifest(&m); err != nil {
+		return nil, fmt.Errorf("staged manifest %s/%s: %w", app, ver, err)
+	}
+	return &m, nil
+}
+
 // PointLive atomically repoints a host's live symlink at ver's build of app.
 // It verifies ver is staged first, so a typo can't leave a dangling link
 // that would fail the unit's ExecStart on the next restart.

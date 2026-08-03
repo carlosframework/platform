@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/carlosframework/platform/internal/caps"
 	"github.com/carlosframework/platform/internal/registry"
 )
 
@@ -744,5 +745,107 @@ func TestAdoptRefusesTheVersionWhenAManifestIsSemanticallyInvalid(t *testing.T) 
 	}
 	if !strings.Contains(line, "capabilities") {
 		t.Fatalf("printed %q, want a line naming what was refused", line)
+	}
+}
+
+// TestEnsureStagedWritesTheSiblingManifest pins the fresh-download half of
+// Task 3: after ensureStaged fetches and stages a version for the first
+// time, ReadStagedManifest returns a manifest whose App/Version match and
+// whose Capabilities round-trip byte for byte — this is what lets the
+// converge pass read a running version's capabilities off disk, with no
+// bucket round-trip on every tick.
+func TestEnsureStagedWritesTheSiblingManifest(t *testing.T) {
+	s := NewDirStore(t.TempDir())
+	ctx := context.Background()
+	opt := t.TempDir()
+
+	m := Manifest{
+		App: "keymail", Version: "v1abc", Kind: "binary",
+		Artifacts:    map[string]Artifact{adoptPlatform: {}},
+		Capabilities: &caps.Set{V: 1, Command: "relay", Daemon: true, RuntimeDir: "keymail"},
+	}
+	if err := Ship(ctx, s, "bab", m, map[string][]byte{adoptPlatform: []byte("relay binary")}); err != nil {
+		t.Fatalf("Ship: %v", err)
+	}
+
+	if err := ensureStaged(ctx, s, opt, "bab", "keymail", "v1abc"); err != nil {
+		t.Fatalf("ensureStaged: %v", err)
+	}
+
+	got, err := ReadStagedManifest(opt, "bab", "v1abc", "keymail")
+	if err != nil {
+		t.Fatalf("ReadStagedManifest: %v", err)
+	}
+	if got == nil || got.App != "keymail" || got.Version != "v1abc" {
+		t.Fatalf("got = %+v, want App/Version to match", got)
+	}
+	if got.Capabilities == nil || got.Capabilities.Command != "relay" || !got.Capabilities.Daemon || got.Capabilities.RuntimeDir != "keymail" {
+		t.Fatalf("Capabilities did not round-trip: %+v", got.Capabilities)
+	}
+}
+
+// TestEnsureStagedBackfillsASiblingForAnAlreadyStagedBinary pins the named
+// finding: a box that staged a version's binary before this feature existed
+// (or before the sibling write otherwise happened) must have the sibling
+// back-filled on the next pass WITHOUT the artifact being re-downloaded —
+// otherwise the converge pass is permanently blind on exactly the versions
+// already running, since a staged binary never touches ensureStaged's
+// download branch again on its own.
+func TestEnsureStagedBackfillsASiblingForAnAlreadyStagedBinary(t *testing.T) {
+	s := NewDirStore(t.TempDir())
+	ctx := context.Background()
+	opt := t.TempDir()
+
+	m := Manifest{
+		App: "keymail", Version: "v1abc", Kind: "binary",
+		Artifacts:    map[string]Artifact{adoptPlatform: {}},
+		Capabilities: &caps.Set{V: 1, Daemon: true, RuntimeDir: "keymail"},
+	}
+	if err := Ship(ctx, s, "bab", m, map[string][]byte{adoptPlatform: []byte("relay binary")}); err != nil {
+		t.Fatalf("Ship: %v", err)
+	}
+
+	// Stage the binary BY HAND, as a pre-Task-3 box would have — no sibling.
+	if err := StageArtifact(opt, "bab", "v1abc", "keymail", []byte("relay binary")); err != nil {
+		t.Fatalf("StageArtifact: %v", err)
+	}
+	binPath := VersionPath(opt, "bab", "v1abc", "keymail")
+	beforeInfo, err := os.Stat(binPath)
+	if err != nil {
+		t.Fatalf("stat before backfill: %v", err)
+	}
+	beforeBytes, err := os.ReadFile(binPath)
+	if err != nil {
+		t.Fatalf("read before backfill: %v", err)
+	}
+	if m2, err := ReadStagedManifest(opt, "bab", "v1abc", "keymail"); err != nil || m2 != nil {
+		t.Fatalf("sibling should be absent before backfill: %+v, %v", m2, err)
+	}
+
+	if err := ensureStaged(ctx, s, opt, "bab", "keymail", "v1abc"); err != nil {
+		t.Fatalf("ensureStaged (backfill): %v", err)
+	}
+
+	got, err := ReadStagedManifest(opt, "bab", "v1abc", "keymail")
+	if err != nil {
+		t.Fatalf("ReadStagedManifest after backfill: %v", err)
+	}
+	if got == nil || got.Capabilities == nil || !got.Capabilities.Daemon || got.Capabilities.RuntimeDir != "keymail" {
+		t.Fatalf("backfilled sibling missing capabilities: %+v", got)
+	}
+
+	afterInfo, err := os.Stat(binPath)
+	if err != nil {
+		t.Fatalf("stat after backfill: %v", err)
+	}
+	afterBytes, err := os.ReadFile(binPath)
+	if err != nil {
+		t.Fatalf("read after backfill: %v", err)
+	}
+	if !beforeInfo.ModTime().Equal(afterInfo.ModTime()) {
+		t.Fatalf("backfill re-touched the binary: mtime %v -> %v", beforeInfo.ModTime(), afterInfo.ModTime())
+	}
+	if string(beforeBytes) != string(afterBytes) {
+		t.Fatalf("backfill re-downloaded the binary bytes")
 	}
 }

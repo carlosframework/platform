@@ -7,6 +7,7 @@ package release
 import (
 	"context"
 	"crypto/ed25519"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -352,27 +353,61 @@ func adoptHost(ctx context.Context, reg *registry.Registry, s Store, optDir stri
 // one pass. The manifest supplies the sha; the bytes are refused unless they
 // hash to it — the channel pointer's signature plus this gate is the whole
 // trust chain from operator to disk.
+//
+// It also keeps the staged manifest sibling (versions.go's StageManifest)
+// current: a fresh download writes the sibling alongside the binary, and a
+// binary that is ALREADY staged but missing its sibling gets one written
+// without a re-download — the back-fill for every version staged before this
+// sibling existed. Without the back-fill, the converge pass would be
+// permanently blind on exactly the versions already running: those binaries
+// are staged once, at the version change that put them there, and never
+// touch ensureStaged again on their own account.
 func ensureStaged(ctx context.Context, s Store, optDir, acct, app, ver string) error {
+	staged := false
 	if _, err := os.Stat(VersionPath(optDir, acct, ver, app)); err == nil {
-		return nil
+		staged = true
+		if _, err := os.Stat(StagedManifestPath(optDir, acct, ver, app)); err == nil {
+			return nil // binary and sibling both present — nothing to do
+		}
+		// Binary staged, sibling missing: fall through to fetch the manifest
+		// and write ONLY the sibling. This is the one path where an
+		// already-staged version's manifest is re-fetched — kept cheap by
+		// only ever taking it when the sibling itself is absent.
 	}
 	m, err := GetManifest(ctx, s, acct, app, ver)
 	if err != nil {
 		return fmt.Errorf("manifest for %s/%s: %w", app, ver, err)
 	}
-	art, ok := m.Artifacts[adoptPlatform]
-	if !ok {
-		// A box facing a release with no build for its platform: skip, never
-		// install the wrong arch. The next release ships it and the box
-		// catches up.
-		return fmt.Errorf("release %s has no %s build — skipping", ver, adoptPlatform)
+	if !staged {
+		art, ok := m.Artifacts[adoptPlatform]
+		if !ok {
+			// A box facing a release with no build for its platform: skip, never
+			// install the wrong arch. The next release ships it and the box
+			// catches up.
+			return fmt.Errorf("release %s has no %s build — skipping", ver, adoptPlatform)
+		}
+		body, _, err := GetQualified(ctx, s, ArtifactKey(acct, app, ver, art.File))
+		if err != nil {
+			return fmt.Errorf("download %s: %w", ver, err)
+		}
+		if got := etagOf(body); got != art.SHA256 {
+			return fmt.Errorf("download %s: sha256 mismatch (refusing to stage)", ver)
+		}
+		if err := StageArtifact(optDir, acct, ver, app, body); err != nil {
+			return err
+		}
 	}
-	body, _, err := GetQualified(ctx, s, ArtifactKey(acct, app, ver, art.File))
+	// The sibling write is best-effort: a failure here is not fatal to
+	// staging the binary — log and continue. A binary that runs with an
+	// unreadable capability sibling is the leave-alone state, which is safe
+	// (ReadStagedManifest's nil-nil-on-absence contract).
+	raw, err := json.MarshalIndent(m, "", "  ")
 	if err != nil {
-		return fmt.Errorf("download %s: %w", ver, err)
+		fmt.Printf("  %s/%s: marshal staged manifest: %v\n", app, ver, err)
+		return nil
 	}
-	if got := etagOf(body); got != art.SHA256 {
-		return fmt.Errorf("download %s: sha256 mismatch (refusing to stage)", ver)
+	if err := StageManifest(optDir, acct, ver, app, raw); err != nil {
+		fmt.Printf("  %s/%s: stage manifest sibling: %v\n", app, ver, err)
 	}
-	return StageArtifact(optDir, acct, ver, app, body)
+	return nil
 }

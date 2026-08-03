@@ -1,6 +1,7 @@
 package release
 
 import (
+	"encoding/json"
 	"errors"
 	"net"
 	"net/http"
@@ -9,6 +10,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/carlosframework/platform/internal/caps"
 )
 
 func TestStagePointLiveRoundTrip(t *testing.T) {
@@ -108,5 +111,122 @@ func TestProbeAndWaitHealthyVersion(t *testing.T) {
 	// A dead socket probes false.
 	if _, ok := ProbeVersion(filepath.Join(t.TempDir(), "dead.sock")); ok {
 		t.Fatalf("ProbeVersion answered on a dead socket")
+	}
+}
+
+// TestStagedManifestPathIsASiblingForBothAccountShapes pins the exact path
+// StageManifest/ReadStagedManifest agree on: the ops account keeps the
+// pre-accounts shape byte for byte (<opt>/versions/<ver>/<app>...), and every
+// other account gets a level in between — the same split VersionPath already
+// makes, so the manifest is always a SIBLING of the binary, never a new
+// directory shape.
+func TestStagedManifestPathIsASiblingForBothAccountShapes(t *testing.T) {
+	opt := t.TempDir()
+	if got, want := StagedManifestPath(opt, OpsAccount, "v1", "myapp"),
+		filepath.Join(opt, "versions", "v1", "myapp.manifest.json"); got != want {
+		t.Fatalf("ops path = %q, want %q", got, want)
+	}
+	if got, want := StagedManifestPath(opt, "acme", "v1", "myapp"),
+		filepath.Join(opt, "versions", "v1", "acme", "myapp.manifest.json"); got != want {
+		t.Fatalf("non-ops path = %q, want %q", got, want)
+	}
+	// It is always exactly VersionPath + ".manifest.json" — a sibling, not a
+	// new directory.
+	if got, want := StagedManifestPath(opt, "acme", "v1", "myapp"), VersionPath(opt, "acme", "v1", "myapp")+".manifest.json"; got != want {
+		t.Fatalf("sibling path = %q, want %q", got, want)
+	}
+}
+
+// TestReadStagedManifestIsNilNilWhenAbsent pins the three-state contract:
+// absence is (nil, nil) — "unknown", not "none" — so a caller can tell a box
+// staged before this feature existed apart from a manifest that legitimately
+// declares no capabilities.
+func TestReadStagedManifestIsNilNilWhenAbsent(t *testing.T) {
+	opt := t.TempDir()
+	m, err := ReadStagedManifest(opt, OpsAccount, "v1", "myapp")
+	if err != nil || m != nil {
+		t.Fatalf("ReadStagedManifest on an absent sibling = %+v, %v; want nil, nil", m, err)
+	}
+}
+
+// TestStageManifestRoundTripsCapabilities exercises the plain write/read
+// path a fresh ensureStaged download takes, including that a re-stage
+// OVERWRITES rather than appending (the reviewer's named concern).
+func TestStageManifestRoundTripsCapabilities(t *testing.T) {
+	opt := t.TempDir()
+	// StageManifest is always called once the version directory exists (via
+	// StageArtifact, or because the binary is already staged in the
+	// back-fill path) — it is a sibling writer, not a directory creator.
+	if err := StageArtifact(opt, OpsAccount, "v1abc", "keymail", []byte("binary")); err != nil {
+		t.Fatalf("StageArtifact: %v", err)
+	}
+	m := Manifest{
+		Schema: 1, App: "keymail", Version: "v1abc", Kind: "binary",
+		Artifacts:    map[string]Artifact{"linux-arm64": {File: "linux-arm64", SHA256: strings.Repeat("ab", 32), Size: 12}},
+		Capabilities: &caps.Set{V: 1, Command: "relay", Daemon: true, RuntimeDir: "keymail"},
+	}
+	raw, err := json.MarshalIndent(&m, "", "  ")
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	if err := StageManifest(opt, OpsAccount, "v1abc", "keymail", raw); err != nil {
+		t.Fatalf("StageManifest: %v", err)
+	}
+	got, err := ReadStagedManifest(opt, OpsAccount, "v1abc", "keymail")
+	if err != nil {
+		t.Fatalf("ReadStagedManifest: %v", err)
+	}
+	if got == nil || got.App != "keymail" || got.Version != "v1abc" {
+		t.Fatalf("got = %+v, want App/Version to round-trip", got)
+	}
+	if got.Capabilities == nil || got.Capabilities.Command != "relay" || !got.Capabilities.Daemon || got.Capabilities.RuntimeDir != "keymail" {
+		t.Fatalf("Capabilities = %+v, did not round-trip", got.Capabilities)
+	}
+
+	// Re-staging the SAME version overwrites, it does not append: a stale
+	// half of an old sibling left dangling after the rename would otherwise
+	// corrupt the JSON.
+	m2 := m
+	m2.Capabilities = &caps.Set{V: 1, Daemon: true}
+	raw2, err := json.MarshalIndent(&m2, "", "  ")
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	if err := StageManifest(opt, OpsAccount, "v1abc", "keymail", raw2); err != nil {
+		t.Fatalf("re-stage: %v", err)
+	}
+	got2, err := ReadStagedManifest(opt, OpsAccount, "v1abc", "keymail")
+	if err != nil {
+		t.Fatalf("ReadStagedManifest after re-stage: %v", err)
+	}
+	if got2.Capabilities.Command != "" || !got2.Capabilities.Daemon {
+		t.Fatalf("re-stage did not overwrite: %+v", got2.Capabilities)
+	}
+}
+
+// TestReadStagedManifestRunsTheValidationGate pins the Task-2-review
+// backstop: a stale sibling written by a NEWER binary — one that understood
+// a "v" this binary does not — must refuse cleanly here, the same gate
+// GetManifest runs on every bucket read. Written directly to disk (bypassing
+// StageManifest's own marshal), exactly as a newer binary's bytes would
+// arrive.
+func TestReadStagedManifestRunsTheValidationGate(t *testing.T) {
+	opt := t.TempDir()
+	raw := []byte(`{
+  "schema": 1,
+  "app": "keymail",
+  "version": "v1abc",
+  "kind": "binary",
+  "artifacts": { "linux-arm64": { "file": "linux-arm64", "sha256": "` + strings.Repeat("ab", 32) + `", "size": 12 } },
+  "capabilities": { "v": 2, "daemon": true }
+}`)
+	if err := os.MkdirAll(filepath.Dir(StagedManifestPath(opt, OpsAccount, "v1abc", "keymail")), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(StagedManifestPath(opt, OpsAccount, "v1abc", "keymail"), raw, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReadStagedManifest(opt, OpsAccount, "v1abc", "keymail"); err == nil {
+		t.Fatal("a sibling declaring a v this binary does not speak was accepted")
 	}
 }
