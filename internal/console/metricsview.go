@@ -159,19 +159,32 @@ func (s *Server) LoadMetrics(ctx context.Context) ([]BoxMetricsView, []AlertRow,
 		done := c.done
 		c.mu.Unlock()
 
-		boxes, alerts, err := s.sweepAll(ctx)
-
-		c.mu.Lock()
-		if err == nil {
-			// Only a fully successful sweep is cached; a failed one
-			// leaves the previous cache exactly as it was.
-			c.at = time.Now()
-			c.boxes = boxes
-			c.alerts = alerts
-		}
-		c.sweeping = false
-		close(done)
-		c.mu.Unlock()
+		// err starts non-nil so that if sweepAll panics (unwinding past the
+		// assignment below), the deferred bookkeeping still sees a failed
+		// sweep: nothing gets cached and the in-flight flag is cleared
+		// instead of wedging every future caller. net/http's per-connection
+		// recover keeps the process up; this keeps the cache usable.
+		var (
+			boxes  []BoxMetricsView
+			alerts []AlertRow
+			err    = errors.New("console: metrics sweep did not complete")
+		)
+		func() {
+			defer func() {
+				c.mu.Lock()
+				if err == nil {
+					// Only a fully successful sweep is cached; a failed
+					// one leaves the previous cache exactly as it was.
+					c.at = time.Now()
+					c.boxes = boxes
+					c.alerts = alerts
+				}
+				c.sweeping = false
+				close(done)
+				c.mu.Unlock()
+			}()
+			boxes, alerts, err = s.sweepAll(ctx)
+		}()
 
 		if err != nil {
 			return nil, nil, err

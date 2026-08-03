@@ -282,7 +282,7 @@ func alertMessage(box, rule string, rs metrics.RuleState, updated time.Time) (su
 		return subject, body
 	}
 	subject = fmt.Sprintf("[carlos] %s: %s cleared", box, rule)
-	body = fmt.Sprintf("The %s alert has cleared on %s.\n\nValue at the transition: %g\nTime (UTC): %s\n\n"+
-		"You are getting this because you hold the CARLOS fleet-operator role.\n", rule, box, rs.Value, stamp)
+	body = fmt.Sprintf("The %s alert has cleared on %s.\n\nValue at the transition: %s\nTime (UTC): %s\n\n"+
+		"You are getting this because you hold the CARLOS fleet-operator role.\n", rule, box, alertValueText(rule, rs.Value), stamp)
 	return subject, body
 }
