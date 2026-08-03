@@ -1352,8 +1352,16 @@ func TestReapSparesLiveRoutesInstanceEnvWithConfigSuffix(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("Upsert: %v", err)
 	}
-	if err := SyncExec(ctx, reg, s, pk, dd, func(string) error { return nil }); err != nil {
-		t.Fatalf("SyncExec: %v", err)
+	out := captureStdout(t, func() {
+		if err := SyncExec(ctx, reg, s, pk, dd, func(string) error { return nil }); err != nil {
+			t.Fatalf("SyncExec: %v", err)
+		}
+	})
+	// Pin the guard's own text, not just the file's survival — a passing
+	// file-survival check alone wouldn't distinguish "the guard fired" from
+	// "reap never ran at all".
+	if !strings.Contains(out, "not reaped") || !strings.Contains(out, "claims this name as its instance env") {
+		t.Fatalf("stdout = %q, want the guard's own refusal text", out)
 	}
 	got, err := os.ReadFile(path)
 	if err != nil {
@@ -1422,8 +1430,11 @@ func TestSyncExecRefusesConfigNamespaceCollision(t *testing.T) {
 	if slices.Contains(bounced, "x") {
 		t.Fatalf("bounced = %v, want route x never bounced (it was refused, not converged)", bounced)
 	}
-	if !strings.Contains(out, "x.config") {
-		t.Fatalf("stdout = %q, want a loud refusal naming the colliding route", out)
+	// "x.config" alone is a vacuous assertion here — route x.config's own
+	// convergence prints "  x.config: config updated" regardless of whether
+	// the guard fired at all. Pin the guard's OWN distinctive text instead.
+	if !strings.Contains(out, "not converging") || !strings.Contains(out, "refusing to write into another owner's namespace") {
+		t.Fatalf("stdout = %q, want the guard's own refusal text", out)
 	}
 	// Route x.config's OWN config file is unrelated to the guard and must
 	// converge exactly as it would with no collision in play.

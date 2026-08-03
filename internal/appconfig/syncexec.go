@@ -591,13 +591,13 @@ func reapConfigEnv(routes []registry.Route, dataDir string) {
 		if live[host] {
 			continue
 		}
-		if live[strings.TrimSuffix(e.Name(), ".env")] {
+		if asInstanceEnvHost := strings.TrimSuffix(e.Name(), ".env"); live[asInstanceEnvHost] {
 			// The name is ambiguous: <x>.config.env is host x's sync-owned
 			// config file AND host x.config's hand-staged instance env
 			// (<host>.env). With no route x but a live route x.config, the
 			// bytes on disk may be the latter — another owner's file, never
 			// deleted here.
-			fmt.Printf("  %s: not reaped — live route %q claims this name as its instance env\n", e.Name(), strings.TrimSuffix(e.Name(), ".env"))
+			fmt.Printf("  %s: not reaped — live route %q claims this name as its instance env\n", e.Name(), asInstanceEnvHost)
 			continue
 		}
 		if err := os.Remove(filepath.Join(dataDir, e.Name())); err != nil {
