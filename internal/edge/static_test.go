@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/carlosframework/platform/internal/registry"
@@ -231,5 +232,80 @@ func TestEdgeServesStaticRouteWhenEnabled(t *testing.T) {
 	code, body := getHost(t, srv.URL, "site.example.com")
 	if code != 200 || body != "via the edge" {
 		t.Fatalf("post-enable GET = %d %q, want 200 %q", code, body, "via the edge")
+	}
+}
+
+// legacyTripwire fails the test if the edge asks the store for anything under
+// one app's LEGACY unqualified prefix. The release package has its own; the
+// edge needs one of its own too, because a tripwire only guards the paths a
+// test actually routes through it — and the static extract is where a
+// fallback would put unmigrated bytes in front of real traffic.
+type legacyTripwire struct {
+	release.Store
+	t   *testing.T
+	app string
+}
+
+func (l *legacyTripwire) trip(what, key string) {
+	l.t.Helper()
+	if strings.HasPrefix(key, release.LegacyAppPrefix(l.app)) {
+		l.t.Errorf("the edge %s a legacy key: %s — the read-fallback is retired", what, key)
+	}
+}
+
+func (l *legacyTripwire) Get(ctx context.Context, key string) ([]byte, string, error) {
+	l.trip("read", key)
+	return l.Store.Get(ctx, key)
+}
+
+func (l *legacyTripwire) List(ctx context.Context, prefix string) ([]string, error) {
+	l.trip("listed", prefix)
+	return l.Store.List(ctx, prefix)
+}
+
+// The static extract never falls back to a legacy artifact. The fixture is
+// the half-migrated shape that makes the read observable: pointer and
+// manifest qualified (so the handler resolves and gets as far as wanting the
+// tar), the tar itself only at the legacy key. A fallback reintroduced in
+// ensureExtracted would serve those bytes; qualified-only serves an error.
+//
+// Without this, a fallback in ensureExtracted passes the whole suite.
+func TestStaticExtractNeverReadsALegacyArtifact(t *testing.T) {
+	ctx := context.Background()
+	dir := release.NewDirStore(filepath.Join(t.TempDir(), "store"))
+	priv, pub := testKeys(t)
+
+	scratch := release.NewDirStore(filepath.Join(t.TempDir(), "scratch"))
+	shipSite(t, scratch, "site", "v1", map[string]string{"index.html": "legacy bytes"})
+	if err := release.Promote(ctx, scratch, priv, release.OpsAccount, "site", "canary/x", "v1"); err != nil {
+		t.Fatalf("Promote: %v", err)
+	}
+	keys, err := scratch.List(ctx, release.AppPrefix(release.OpsAccount, "site"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, k := range keys {
+		body, _, err := scratch.Get(ctx, k)
+		if err != nil {
+			t.Fatal(err)
+		}
+		dst := k
+		if strings.HasSuffix(k, siteArtifactFile) {
+			dst = release.LegacyAppPrefix("site") + strings.TrimPrefix(k, release.AppPrefix(release.OpsAccount, "site"))
+		}
+		if _, err := dir.Put(ctx, dst, body, ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	s := &legacyTripwire{Store: dir, t: t, app: "site"}
+	rt := registry.Route{Host: "site.example.com", Kind: "static", App: "site", Channel: "canary/x", Status: "ready"}
+	h := newStaticHandler(rt, s, pub, filepath.Join(t.TempDir(), "cache"))
+	h.(*staticSite).recheck = 0
+	srv := httptest.NewServer(h)
+	defer srv.Close()
+
+	if code, body := getPath(t, srv.URL, "site.example.com", "/"); code == 200 {
+		t.Errorf("GET / = %d %q — the edge served an artifact that only exists at the legacy key", code, body)
 	}
 }

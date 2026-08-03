@@ -273,12 +273,14 @@ func assembleCanaries(channels []ChannelView, routes []RouteView) []CanaryView {
 	return out
 }
 
-// assembleChannels lists the app's channel pointers — account-qualified,
-// falling back to the legacy unqualified prefix for an app that hasn't been
-// migrated yet — and resolves each one.
+// assembleChannels lists the app's account-qualified channel pointers and
+// resolves each one. An app whose objects are still at the legacy unqualified
+// keys lists as empty here, exactly as the fleet sees it — the console showing
+// channels the boxes cannot follow is the disagreement the retired
+// read-fallback used to create.
 func assembleChannels(ctx context.Context, s release.Store, pub ed25519.PublicKey, acct, app string, now time.Time) []ChannelView {
-	keys, prefix, _, err := release.ListWithFallback(ctx, s,
-		release.ChannelsPrefix(acct, app), release.LegacyChannelsPrefix(app))
+	prefix := release.ChannelsPrefix(acct, app)
+	keys, err := s.List(ctx, prefix)
 	if err != nil {
 		return []ChannelView{{Name: "(all)", Err: "listing channels: " + err.Error()}}
 	}
@@ -354,8 +356,8 @@ const versionsCap = 20
 // capped at versionsCap. Unreadable manifests degrade to a row error.
 func Versions(s release.Store, acct, app string) ([]VersionView, error) {
 	ctx := context.Background()
-	keys, prefix, _, err := release.ListWithFallback(ctx, s,
-		release.ReleasesPrefix(acct, app), release.LegacyReleasesPrefix(app))
+	prefix := release.ReleasesPrefix(acct, app)
+	keys, err := s.List(ctx, prefix)
 	if err != nil {
 		return nil, err
 	}
