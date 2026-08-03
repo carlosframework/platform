@@ -413,9 +413,13 @@ func adoptHost(ctx context.Context, reg *registry.Registry, s Store, optDir stri
 		converged bool
 	)
 	if cfg.capsOps != nil && capabilityRoute(rt) {
-		plan, err = capabilityPlan(rt, m)
+		// restart != nil is what makes the deferral safe: it says somebody is
+		// going to start this daemon after the symlink moves. With no restart
+		// callback at all (a caller with no proc manager) converge keeps
+		// today's behaviour and brings the unit up itself.
+		plan, err = capabilityPlan(rt, m, restart != nil)
+		var res caps.Result
 		if err == nil {
-			var res caps.Result
 			res, err = caps.Converge(*cfg.capsOps, plan)
 			prev = res.Prev
 		}
@@ -427,12 +431,31 @@ func adoptHost(ctx context.Context, reg *registry.Registry, s Store, optDir stri
 			// declined to write. Converge itself has already written nothing
 			// and logged the operator's fix.
 			//
-			// The poison is deliberately pass-wide even though some refusals
-			// are host-shaped (a port another route's drop-in already claims,
-			// a state-directory flip): the refusal this is most likely to be
-			// is version-shaped — a capability block this binary does not
-			// understand — and one skipped pass is the cheap direction.
-			poisoned[ver] = true
+			// The version is deliberately NOT poisoned here (2026-08-03
+			// review). A refusal bounces nothing — no symlink moved, no unit
+			// cycled — so there is no bad build to keep off the next host,
+			// which is the only thing the poison exists for. And the refusal
+			// is often HOST-shaped: a port another route's drop-in already
+			// claims, a state-directory flip mid-migration. Poisoning on one
+			// of those would let a single misconfigured route freeze every
+			// other host on the box out of a version that is fine for them,
+			// pass after pass, until an operator noticed.
+			//
+			// Converge's own contract: bytes are still moved only when it
+			// reports Changed with the error — a failure AFTER its
+			// daemon-reload, which it deliberately does not undo because the
+			// version-change caller owns it. That is here. Without this the
+			// NEW version's unit shape stays on disk under the OLD binary
+			// permanently: the next pass finds no diff, snapshots those bytes
+			// as its Prev, and every later "restore" restores the wrong
+			// shape. Restore is NOT called for an ordinary refusal, where
+			// Prev is empty and would be read as "this route had no drop-ins"
+			// — that is a deletion, not a restore.
+			if res.Changed {
+				if err := caps.Restore(*cfg.capsOps, prev); err != nil {
+					fmt.Printf("  %s: restoring the previous version's capability drop-ins: %v\n", rt.Host, err)
+				}
+			}
 			fmt.Printf("  %s: capabilities for %s were refused: %v — not pointed live\n", rt.Host, ver, err)
 			return
 		}
@@ -440,7 +463,21 @@ func adoptHost(ctx context.Context, reg *registry.Registry, s Store, optDir stri
 	}
 
 	if err := PointLive(optDir, rt.Host, RouteAccount(rt), ver, rt.App); err != nil {
-		fmt.Printf("  %s: repoint failed: %v\n", rt.Host, err)
+		// The symlink did not move, so the box is still serving cur — and the
+		// unit shape on disk is the new version's. Put the old one back, or a
+		// port the running binary never asked for stays publicly bound.
+		// Unlike the restart-failure branch below there is no cur == ""
+		// exception: nothing is live either way, so "restore what the symlink
+		// names" means removing what this pass just wrote.
+		rolled := ""
+		if converged {
+			if rerr := caps.Restore(*cfg.capsOps, prev); rerr != nil {
+				fmt.Printf("  %s: restoring the previous version's capability drop-ins: %v\n", rt.Host, rerr)
+			} else {
+				rolled = " — restored the capability drop-ins the symlink still names"
+			}
+		}
+		fmt.Printf("  %s: repoint failed: %v%s\n", rt.Host, err, rolled)
 		return
 	}
 
@@ -485,15 +522,29 @@ func adoptHost(ctx context.Context, reg *registry.Registry, s Store, optDir stri
 			if cur != "" {
 				_ = PointLive(optDir, rt.Host, RouteAccount(rt), cur, rt.App)
 			}
+			// The rule is one line long: restore the unit shape that matches
+			// whatever the symlink NOW names.
+			//
+			// With cur == "" there was no previous version and the symlink
+			// above could not be rolled back, so it still names ver — and the
+			// drop-ins already match it. Restoring here would hand Restore an
+			// empty snapshot, which it reads as "this route had no generated
+			// drop-ins" and honours by REMOVING the ones this pass wrote,
+			// leaving the live version running with no capability shape at
+			// all until the hourly grant-drift pass rebuilds it.
 			rolled := ""
-			if converged {
+			if converged && cur != "" {
 				// Bytes are not a binding: Restore re-runs the socket
 				// sequence itself when the socket half moves, or the MX
 				// stays off :25 after a rollback.
 				if err := caps.Restore(*cfg.capsOps, prev); err != nil {
 					fmt.Printf("  %s: restoring the previous version's capability drop-ins: %v\n", rt.Host, err)
+					rolled = " but could not restore the previous version's capability drop-ins"
+				} else {
+					rolled = " and restored the previous version's capability drop-ins"
 				}
-				rolled = " and restored the previous version's capability drop-ins"
+			} else if converged {
+				rolled = "; there is no previous version to roll back to, so its capability drop-ins stand as converged"
 			}
 			fmt.Printf("  %s: update to %s failed: %v — rolled the symlink back%s\n", rt.Host, ver, rerr, rolled)
 			return
@@ -537,7 +588,13 @@ func adoptHost(ctx context.Context, reg *registry.Registry, s Store, optDir stri
 // grants: "no grants" is a real instruction that revokes :25 and drops a
 // mail server's listener, and a column this binary cannot read is not
 // evidence that an operator asked for that.
-func capabilityPlan(rt registry.Route, m *Manifest) (caps.Plan, error) {
+//
+// canRestart arms caps.Plan.DeferRestart: this converge runs BEFORE the
+// symlink moves, so a daemon it started would be the OLD binary under the NEW
+// unit shape, and the caller would then cycle it a second time. Deferring is
+// only honest when somebody is actually going to do the restart — with no
+// restart callback at all, converge keeps bringing the unit up itself.
+func capabilityPlan(rt registry.Route, m *Manifest, canRestart bool) (caps.Plan, error) {
 	if m == nil {
 		return caps.Plan{}, fmt.Errorf("the manifest for this version could not be read or fetched, so its unit shape is unknown")
 	}
@@ -550,11 +607,12 @@ func capabilityPlan(rt registry.Route, m *Manifest) (caps.Plan, error) {
 		set = &caps.Set{V: caps.Version}
 	}
 	return caps.Plan{
-		Host:      rt.Host,
-		App:       rt.App,
-		Set:       set,
-		Grants:    g,
-		Hibernate: rt.Hibernate,
+		Host:         rt.Host,
+		App:          rt.App,
+		Set:          set,
+		Grants:       g,
+		Hibernate:    rt.Hibernate,
+		DeferRestart: canRestart,
 	}, nil
 }
 

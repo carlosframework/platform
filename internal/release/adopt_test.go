@@ -1016,10 +1016,12 @@ func TestPassBackfillsTheLiveVersionsSiblingOnAnUnchangedPass(t *testing.T) {
 type capsRecorder struct {
 	opt, host string
 	calls     []string
+	live      []string          // live[i] is LiveVersion when calls[i] ran
 	liveAt    map[string]string // verb+unit -> LiveVersion at its FIRST call
 	active    map[string]bool
 	enabled   map[string]bool
-	fail      map[string]error // "verb unit" -> error
+	fail      map[string]error  // "verb unit" -> error
+	onCall    func(call string) // optional: fires after a call is recorded
 }
 
 func newCapsRecorder(opt, host string) *capsRecorder {
@@ -1034,10 +1036,14 @@ func newCapsRecorder(opt, host string) *capsRecorder {
 
 func (r *capsRecorder) run(args ...string) error {
 	call := strings.Join(args, " ")
+	v, _ := LiveVersion(r.opt, r.host)
 	r.calls = append(r.calls, call)
+	r.live = append(r.live, v)
 	if _, seen := r.liveAt[call]; !seen {
-		v, _ := LiveVersion(r.opt, r.host)
 		r.liveAt[call] = v
+	}
+	if r.onCall != nil {
+		r.onCall(call)
 	}
 	if err := r.fail[call]; err != nil {
 		return err
@@ -1075,6 +1081,38 @@ func (r *capsRecorder) called(call string) bool {
 		}
 	}
 	return false
+}
+
+// lastLiveAt is where the live symlink pointed at the LAST occurrence of a
+// call. liveAt records only the first, which is blind to everything a
+// rollback does after the same verb has already run once — the ordering
+// inside the rollback (symlink first, drop-ins second) is exactly what needs
+// pinning, so it needs the last one.
+func (r *capsRecorder) lastLiveAt(call string) (string, bool) {
+	for i := len(r.calls) - 1; i >= 0; i-- {
+		if r.calls[i] == call {
+			return r.live[i], true
+		}
+	}
+	return "", false
+}
+
+// serviceCycles is every verb that STARTS the service unit — the count that
+// says whether a version change cycled the app once or twice.
+func (r *capsRecorder) serviceCycles(host string) (n int, lastLive string) {
+	for i, c := range r.calls {
+		if c == "start "+caps.ServiceUnit(host) || c == "restart "+caps.ServiceUnit(host) {
+			n++
+			lastLive = r.live[i]
+		}
+	}
+	return n, lastLive
+}
+
+// reset clears the call log between passes.
+func (r *capsRecorder) reset() {
+	r.calls, r.live = nil, nil
+	r.liveAt = map[string]string{}
 }
 
 // capsTestOps wires every caps seam at a temp dir, so a Pass in this package
@@ -1202,6 +1240,13 @@ func TestAdoptConvergesCapabilitiesBeforePointLive(t *testing.T) {
 	if v, seen := rec.liveAt[svcRestart]; !seen || v != "v2" {
 		t.Fatalf("%q observed live=%q (seen=%v), want v2 — the daemon restarts onto the NEW binary", svcRestart, v, seen)
 	}
+	// And exactly ONCE. Converge runs before the symlink moves, so any start
+	// it performs itself boots the OLD binary under the NEW unit shape — a
+	// combination nobody shipped — and then the caller cycles the app a
+	// second time. Plan.DeferRestart is what collapses that to one cycle.
+	if n, last := rec.serviceCycles(host); n != 1 || last != "v2" {
+		t.Fatalf("service started/restarted %d time(s), last at live=%q; want exactly 1, at v2 (calls: %v)", n, last, rec.calls)
+	}
 }
 
 // TestRestartFailureRestoresBothTheSymlinkAndTheDropIns is the rollback that
@@ -1276,6 +1321,15 @@ func TestRestartFailureRestoresBothTheSymlinkAndTheDropIns(t *testing.T) {
 	// asked for.
 	if !rec.called("restart " + caps.SocketUnit(host)) {
 		t.Fatalf("calls = %v, want the socket unit re-bound during the restore", rec.calls)
+	}
+	// The ordering inside the rollback is load-bearing and easy to get
+	// backwards: the symlink goes back FIRST, so the service the restore
+	// starts comes up on the OLD binary. Restoring first would start v2's
+	// binary under v1's unit text — the failure this whole branch exists to
+	// undo. lastLiveAt, not liveAt: the same verb already ran during the
+	// forward converge.
+	if v, seen := rec.lastLiveAt("start " + caps.ServiceUnit(host)); !seen || v != "v1" {
+		t.Fatalf("the restore's service start observed live=%q (seen=%v), want v1 — the symlink must be rolled back BEFORE the drop-ins are", v, seen)
 	}
 	if v, _ := LiveVersion(opt, "b.example.com"); v != "v1" {
 		t.Fatalf("b live = %q, want v1 — the failed version must be poisoned for the rest of the pass", v)
@@ -1690,5 +1744,485 @@ func TestAdoptRemovesDropInsWhenTheNewVersionDeclaresNothing(t *testing.T) {
 	// removed file asked for is still bound.
 	if !rec.called("restart " + caps.SocketUnit(host)) {
 		t.Fatalf("calls = %v, want the socket unit re-bound when its drop-in was removed", rec.calls)
+	}
+}
+
+// TestDaemonVersionChangeStartsTheServiceExactlyOnce covers the other half of
+// the deferred restart: a version change whose SOCKET shape is unchanged, so
+// nothing in converge's socket ordering runs and step 9's service restart is
+// the only thing that would have cycled the unit. Deferred, the app is
+// started exactly once, after the symlink moves — one cycle, on the new
+// binary, instead of two with the first one running the old.
+func TestDaemonVersionChangeStartsTheServiceExactlyOnce(t *testing.T) {
+	s := NewDirStore(t.TempDir())
+	ctx := context.Background()
+	priv, pub := testKeys(t)
+	opt := t.TempDir()
+	reg := testRegistry(t)
+	host := "keymail.dev"
+
+	v1 := &caps.Set{V: 1, Command: "relay", Daemon: true, Ports: []caps.Port{{Port: 25}}}
+	v2 := &caps.Set{V: 1, Command: "relay-two", Daemon: true, Ports: []caps.Port{{Port: 25}}}
+	shipCapRelease(t, s, "bab", "keymail", "v1", v1, []byte("relay one"))
+	shipCapRelease(t, s, "bab", "keymail", "v2", v2, []byte("relay two"))
+	if err := Promote(ctx, s, priv, "bab", "keymail", "canary/x", "v1"); err != nil {
+		t.Fatalf("Promote v1: %v", err)
+	}
+	addCapRoute(t, reg, host, "keymail", "canary/x", registry.BackingUnit, "port:25", false, false)
+
+	rec := newCapsRecorder(opt, host)
+	o, _ := capsTestOps(t, rec)
+	restart := func(string) error { return nil }
+	if err := Pass(ctx, reg, s, pub, opt, restart, WithCapabilities(o)); err != nil {
+		t.Fatalf("Pass v1: %v", err)
+	}
+	if n, _ := rec.serviceCycles(host); n != 1 {
+		t.Fatalf("first adoption started the service %d time(s), want 1 (calls: %v)", n, rec.calls)
+	}
+	rec.reset()
+
+	if err := Promote(ctx, s, priv, "bab", "keymail", "canary/x", "v2"); err != nil {
+		t.Fatalf("Promote v2: %v", err)
+	}
+	if err := Pass(ctx, reg, s, pub, opt, restart, WithCapabilities(o)); err != nil {
+		t.Fatalf("Pass v2: %v", err)
+	}
+
+	if v, _ := LiveVersion(opt, host); v != "v2" {
+		t.Fatalf("live = %q, want v2", v)
+	}
+	if n, last := rec.serviceCycles(host); n != 1 || last != "v2" {
+		t.Fatalf("service started/restarted %d time(s), last at live=%q; want exactly 1, at v2 (calls: %v)", n, last, rec.calls)
+	}
+}
+
+// TestConvergeFailureAfterItsReloadRestoresTheDropIns is the failure the
+// converge contract hands to this caller by name: a systemd verb that fails
+// AFTER the daemon-reload leaves the new version's unit text on disk, loaded,
+// and deliberately un-rolled-back (Converge reports Changed with the error
+// and says the version-change caller owns it). Nothing points live, so those
+// bytes describe a version this box is not running — and they are permanent
+// if nobody undoes them: the next pass finds no diff, snapshots them as its
+// own Prev, and every later "restore" restores the wrong shape.
+//
+// The failing verb here is `enable` on the socket unit, which is post-reload
+// and NOT one of the diverging ones Converge rolls back itself.
+func TestConvergeFailureAfterItsReloadRestoresTheDropIns(t *testing.T) {
+	s := NewDirStore(t.TempDir())
+	ctx := context.Background()
+	priv, pub := testKeys(t)
+	opt := t.TempDir()
+	reg := testRegistry(t)
+	host := "keymail.dev"
+
+	// The box is on v1, which declares nothing, so there are no drop-ins yet.
+	shipRelease(t, s, "bab", "keymail", "v1", adoptPlatform, []byte("old"))
+	if err := StageArtifact(opt, "bab", "v1", "keymail", []byte("old")); err != nil {
+		t.Fatal(err)
+	}
+	addCapRoute(t, reg, host, "keymail", "canary/x", registry.BackingUnit, "port:25", false, false)
+	if err := PointLive(opt, host, "bab", "v1", "keymail"); err != nil {
+		t.Fatal(err)
+	}
+	shipCapRelease(t, s, "bab", "keymail", "v2", relaySet(), []byte("new"))
+	if err := Promote(ctx, s, priv, "bab", "keymail", "canary/x", "v2"); err != nil {
+		t.Fatalf("Promote v2: %v", err)
+	}
+
+	rec := newCapsRecorder(opt, host)
+	o, etc := capsTestOps(t, rec)
+	rec.fail["enable "+caps.SocketUnit(host)] = errors.New("unit masked")
+
+	if err := Pass(ctx, reg, s, pub, opt, func(string) error { return nil }, WithCapabilities(o)); err != nil {
+		t.Fatalf("Pass: %v", err)
+	}
+
+	if v, _ := LiveVersion(opt, host); v != "v1" {
+		t.Fatalf("live = %q, want v1", v)
+	}
+	svcPath, sockPath := caps.DropInPaths(etc, host)
+	for _, p := range []string{svcPath, sockPath} {
+		if b, err := os.ReadFile(p); err == nil {
+			t.Fatalf("%s survives a converge that failed after its reload (%q) — v2's unit shape must not be left on disk under v1's binary", p, b)
+		}
+	}
+}
+
+// TestConvergeRefusalLeavesAnEarlierVersionsDropInsAlone is the other side of
+// that coin, and the reason the restore above is conditional. An ORDINARY
+// refusal writes nothing — and the refusals that fire earliest fire before
+// the drop-ins are even read, so the snapshot is EMPTY. caps.Restore reads an
+// empty snapshot as "this route had no generated drop-ins" and honours it by
+// REMOVING the ones it finds, so restoring unconditionally on a refusal would
+// delete the shape the running version is serving under.
+//
+// The refusal here is spec §4e's daemon + hibernate contradiction, which
+// Converge checks before it reads anything.
+func TestConvergeRefusalLeavesAnEarlierVersionsDropInsAlone(t *testing.T) {
+	s := NewDirStore(t.TempDir())
+	ctx := context.Background()
+	priv, pub := testKeys(t)
+	opt := t.TempDir()
+	reg := testRegistry(t)
+	host := "sleepy.example.com"
+
+	// v1 is a hibernating tenant with a granted port and no daemon: a
+	// perfectly legal shape, and it converges.
+	v1 := &caps.Set{V: 1, Command: "web", Ports: []caps.Port{{Port: 25}}}
+	shipCapRelease(t, s, "bab", "keymail", "v1", v1, []byte("web one"))
+	if err := Promote(ctx, s, priv, "bab", "keymail", "canary/x", "v1"); err != nil {
+		t.Fatalf("Promote v1: %v", err)
+	}
+	addCapRoute(t, reg, host, "keymail", "canary/x", registry.BackingUnit, "port:25", true, false)
+
+	rec := newCapsRecorder(opt, host)
+	o, etc := capsTestOps(t, rec)
+	if err := Pass(ctx, reg, s, pub, opt, func(string) error { return nil }, WithCapabilities(o)); err != nil {
+		t.Fatalf("Pass v1: %v", err)
+	}
+	svcPath, sockPath := caps.DropInPaths(etc, host)
+	wantSvc, err := os.ReadFile(svcPath)
+	if err != nil {
+		t.Fatalf("read v1 service drop-in: %v", err)
+	}
+	wantSock, err := os.ReadFile(sockPath)
+	if err != nil {
+		t.Fatalf("read v1 socket drop-in: %v", err)
+	}
+
+	// v2 adds `daemon` to a hibernating route — refused before anything is
+	// read or written.
+	shipCapRelease(t, s, "bab", "keymail", "v2", relaySet(), []byte("web two"))
+	if err := Promote(ctx, s, priv, "bab", "keymail", "canary/x", "v2"); err != nil {
+		t.Fatalf("Promote v2: %v", err)
+	}
+	if err := Pass(ctx, reg, s, pub, opt, func(string) error { return nil }, WithCapabilities(o)); err != nil {
+		t.Fatalf("Pass v2: %v", err)
+	}
+
+	if v, _ := LiveVersion(opt, host); v != "v1" {
+		t.Fatalf("live = %q, want v1 — the refusal must not point live", v)
+	}
+	gotSvc, _ := os.ReadFile(svcPath)
+	gotSock, _ := os.ReadFile(sockPath)
+	if !bytes.Equal(gotSvc, wantSvc) || !bytes.Equal(gotSock, wantSock) {
+		t.Fatalf("drop-ins after a refusal = %q / %q, want v1's %q / %q left exactly as they were",
+			gotSvc, gotSock, wantSvc, wantSock)
+	}
+}
+
+// TestConvergeRefusalDoesNotPoisonTheVersionForOtherHosts is the 2026-08-03
+// ruling on the poison. A refusal bounces nothing — no symlink moved, no unit
+// cycled — so there is no bad build to keep off the next host, which is the
+// only thing the poison exists for. And the refusal is often HOST-shaped: the
+// one here is a port a third route's drop-in already holds on this box.
+// Poisoning on that would let one misconfigured route freeze every other host
+// out of a version that is fine for them, every pass, until an operator
+// noticed.
+//
+// The ordering is the point: a.example.com is refused FIRST (routes are swept
+// in host order), so a poison set there is what b.example.com would trip over.
+func TestConvergeRefusalDoesNotPoisonTheVersionForOtherHosts(t *testing.T) {
+	s := NewDirStore(t.TempDir())
+	ctx := context.Background()
+	priv, pub := testKeys(t)
+	opt := t.TempDir()
+	reg := testRegistry(t)
+
+	shipCapRelease(t, s, "bab", "keymail", "v1", relaySet(), []byte("relay"))
+	if err := Promote(ctx, s, priv, "bab", "keymail", "canary/x", "v1"); err != nil {
+		t.Fatalf("Promote: %v", err)
+	}
+	// a holds the grant for :25 and is refused, because something else on
+	// this box already claims it. b declares the same port with NO grant, so
+	// it claims nothing, materializes only its service half, and is fine.
+	addCapRoute(t, reg, "a.example.com", "keymail", "canary/x", registry.BackingUnit, "port:25", false, false)
+	addCapRoute(t, reg, "b.example.com", "keymail", "canary/x", registry.BackingUnit, "", false, false)
+
+	rec := newCapsRecorder(opt, "a.example.com")
+	o, etc := capsTestOps(t, rec)
+	// A drop-in belonging to a route this pass never sees, holding :25.
+	incumbent := filepath.Join(etc, caps.SocketUnit("zz.example.com")+".d")
+	if err := os.MkdirAll(incumbent, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(incumbent, caps.DropInName),
+		[]byte(caps.Marker+"\n[Socket]\nListenStream=25\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var out bytes.Buffer
+	withCapturedStdout(t, &out, func() {
+		if err := Pass(ctx, reg, s, pub, opt, func(string) error { return nil }, WithCapabilities(o)); err != nil {
+			t.Fatalf("Pass: %v", err)
+		}
+	})
+
+	if v, _ := LiveVersion(opt, "a.example.com"); v != "" {
+		t.Fatalf("a live = %q, want unset — its own refusal keeps it off the version", v)
+	}
+	if v, _ := LiveVersion(opt, "b.example.com"); v != "v1" {
+		t.Fatalf("b live = %q, want v1 — another host's refusal must not freeze this one out of the version", v)
+	}
+	line := out.String()
+	if strings.Contains(line, "failed on another host this pass") {
+		t.Fatalf("printed %q, want no poison — a refusal is not a bad build", line)
+	}
+	if !strings.Contains(line, "a.example.com: capabilities for v1 were refused") {
+		t.Fatalf("printed %q, want a's own refusal named", line)
+	}
+}
+
+// TestPointLiveFailureRestoresTheDropIns: converge succeeded, the symlink did
+// not move. The box is still serving the previous version, and the unit shape
+// on disk is the new one — a port the running binary never asked for, bound
+// in public. The drop-ins have to follow the symlink, which stayed put.
+//
+// PointLive is failed by parking a non-empty directory at the temp-link path
+// it renames through, which is as close to a disk-level swap failure as this
+// package can get without a fake filesystem.
+func TestPointLiveFailureRestoresTheDropIns(t *testing.T) {
+	s := NewDirStore(t.TempDir())
+	ctx := context.Background()
+	priv, pub := testKeys(t)
+	opt := t.TempDir()
+	reg := testRegistry(t)
+	host := "keymail.dev"
+
+	v1 := &caps.Set{V: 1, Command: "relay", Daemon: true, Ports: []caps.Port{{Port: 25}}}
+	v2 := &caps.Set{V: 1, Command: "relay", Daemon: true, Ports: []caps.Port{{Port: 25}, {Port: 465}}}
+	shipCapRelease(t, s, "bab", "keymail", "v1", v1, []byte("relay one"))
+	shipCapRelease(t, s, "bab", "keymail", "v2", v2, []byte("relay two"))
+	if err := Promote(ctx, s, priv, "bab", "keymail", "canary/x", "v1"); err != nil {
+		t.Fatalf("Promote v1: %v", err)
+	}
+	addCapRoute(t, reg, host, "keymail", "canary/x", registry.BackingUnit, "port:25,port:465", false, false)
+
+	rec := newCapsRecorder(opt, host)
+	o, etc := capsTestOps(t, rec)
+	if err := Pass(ctx, reg, s, pub, opt, func(string) error { return nil }, WithCapabilities(o)); err != nil {
+		t.Fatalf("Pass v1: %v", err)
+	}
+	svcPath, sockPath := caps.DropInPaths(etc, host)
+	wantSvc, _ := os.ReadFile(svcPath)
+	wantSock, _ := os.ReadFile(sockPath)
+	if !strings.Contains(string(wantSock), "ListenStream=25") || strings.Contains(string(wantSock), "465") {
+		t.Fatalf("v1 socket drop-in = %q, want :25 only", wantSock)
+	}
+
+	// Block the symlink swap.
+	blocker := LiveLink(opt, host) + ".tmp"
+	if err := os.MkdirAll(filepath.Join(blocker, "occupied"), 0o755); err != nil {
+		t.Fatalf("park a blocker at %s: %v", blocker, err)
+	}
+	if err := Promote(ctx, s, priv, "bab", "keymail", "canary/x", "v2"); err != nil {
+		t.Fatalf("Promote v2: %v", err)
+	}
+
+	var out bytes.Buffer
+	withCapturedStdout(t, &out, func() {
+		if err := Pass(ctx, reg, s, pub, opt, func(string) error { return nil }, WithCapabilities(o)); err != nil {
+			t.Fatalf("Pass v2: %v", err)
+		}
+	})
+
+	if v, _ := LiveVersion(opt, host); v != "v1" {
+		t.Fatalf("live = %q, want v1 — the repoint was supposed to fail", v)
+	}
+	gotSvc, _ := os.ReadFile(svcPath)
+	gotSock, _ := os.ReadFile(sockPath)
+	if !bytes.Equal(gotSvc, wantSvc) || !bytes.Equal(gotSock, wantSock) {
+		t.Fatalf("drop-ins = %q / %q, want v1's %q / %q — :465 must not stay bound under a binary that never asked for it",
+			gotSvc, gotSock, wantSvc, wantSock)
+	}
+	if line := out.String(); !strings.Contains(line, "repoint failed") || !strings.Contains(line, "capability drop-ins") {
+		t.Fatalf("printed %q, want a line naming both the failed repoint and the restored drop-ins", line)
+	}
+}
+
+// TestArmedPassConvergesFromTheStagedSiblingWhenTheBucketCannotAnswer pins
+// the read ensureStaged does on its already-staged path. The binary is on
+// disk with its sibling beside it and the bucket object is gone: the sibling
+// IS the manifest in hand there, and dropping that read would send this
+// straight to a bucket fetch that cannot answer, then to a refusal of a
+// version whose capabilities are sitting on disk, readable, all along.
+func TestArmedPassConvergesFromTheStagedSiblingWhenTheBucketCannotAnswer(t *testing.T) {
+	dir := t.TempDir()
+	s := NewDirStore(dir)
+	ctx := context.Background()
+	priv, pub := testKeys(t)
+	opt := t.TempDir()
+	reg := testRegistry(t)
+	host := "keymail.dev"
+
+	shipRelease(t, s, "bab", "keymail", "v1", adoptPlatform, []byte("old"))
+	if err := StageArtifact(opt, "bab", "v1", "keymail", []byte("old")); err != nil {
+		t.Fatal(err)
+	}
+	addCapRoute(t, reg, host, "keymail", "canary/x", registry.BackingUnit, "port:25", false, false)
+	if err := PointLive(opt, host, "bab", "v1", "keymail"); err != nil {
+		t.Fatal(err)
+	}
+
+	set := relaySet()
+	shipCapRelease(t, s, "bab", "keymail", "v2", set, []byte("new"))
+	if err := Promote(ctx, s, priv, "bab", "keymail", "canary/x", "v2"); err != nil {
+		t.Fatalf("Promote v2: %v", err)
+	}
+	// v2 is staged the way a box that adopted it once already would have it:
+	// binary AND sibling on disk. Then the bucket object goes away.
+	if err := StageArtifact(opt, "bab", "v2", "keymail", []byte("new")); err != nil {
+		t.Fatal(err)
+	}
+	raw, _, err := s.Get(ctx, ManifestKey("bab", "keymail", "v2"))
+	if err != nil {
+		t.Fatalf("read v2 manifest: %v", err)
+	}
+	if err := StageManifest(opt, "bab", "v2", "keymail", raw); err != nil {
+		t.Fatalf("StageManifest: %v", err)
+	}
+	if err := os.Remove(filepath.Join(dir, filepath.FromSlash(ManifestKey("bab", "keymail", "v2")))); err != nil {
+		t.Fatalf("remove v2 manifest: %v", err)
+	}
+
+	rec := newCapsRecorder(opt, host)
+	o, etc := capsTestOps(t, rec)
+	if err := Pass(ctx, reg, s, pub, opt, func(string) error { return nil }, WithCapabilities(o)); err != nil {
+		t.Fatalf("Pass: %v", err)
+	}
+
+	if v, _ := LiveVersion(opt, host); v != "v2" {
+		t.Fatalf("live = %q, want v2 — the sibling answered, so nothing needed the bucket", v)
+	}
+	g := caps.Grants{Ports: map[int]bool{25: true}}
+	svcPath, _ := caps.DropInPaths(etc, host)
+	wantSvc, err := caps.RenderService("keymail", set, g)
+	if err != nil {
+		t.Fatalf("RenderService: %v", err)
+	}
+	gotSvc, err := os.ReadFile(svcPath)
+	if err != nil || !bytes.Equal(gotSvc, wantSvc) {
+		t.Fatalf("service drop-in = %q (%v), want the sibling's capabilities materialized: %q", gotSvc, err, wantSvc)
+	}
+}
+
+// TestRestartFailureSaysSoWhenTheRestoreAlsoFails: the summary line is the
+// only thing most operators read, and it must not claim a restore that did
+// not happen. A rollback that could not put the drop-ins back is the worst
+// state this path can end in — the symlink says v1, the unit text says v2 —
+// so it is exactly the case that must not be reported as a tidy rollback.
+//
+// The restore is failed by making the socket drop-in's directory unwritable
+// at the moment the daemon restart fails, i.e. after the forward converge has
+// written it and before the rollback tries to.
+func TestRestartFailureSaysSoWhenTheRestoreAlsoFails(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("running as root: directory permissions do not refuse a write")
+	}
+	s := NewDirStore(t.TempDir())
+	ctx := context.Background()
+	priv, pub := testKeys(t)
+	opt := t.TempDir()
+	reg := testRegistry(t)
+	host := "keymail.dev"
+
+	v1 := &caps.Set{V: 1, Command: "relay", Daemon: true, Ports: []caps.Port{{Port: 25}}}
+	v2 := &caps.Set{V: 1, Command: "relay", Daemon: true, Ports: []caps.Port{{Port: 25}, {Port: 465}}}
+	shipCapRelease(t, s, "bab", "keymail", "v1", v1, []byte("relay one"))
+	shipCapRelease(t, s, "bab", "keymail", "v2", v2, []byte("relay two"))
+	if err := Promote(ctx, s, priv, "bab", "keymail", "canary/x", "v1"); err != nil {
+		t.Fatalf("Promote v1: %v", err)
+	}
+	addCapRoute(t, reg, host, "keymail", "canary/x", registry.BackingUnit, "port:25,port:465", false, false)
+
+	rec := newCapsRecorder(opt, host)
+	o, etc := capsTestOps(t, rec)
+	if err := Pass(ctx, reg, s, pub, opt, func(string) error { return nil }, WithCapabilities(o)); err != nil {
+		t.Fatalf("Pass v1: %v", err)
+	}
+
+	_, sockPath := caps.DropInPaths(etc, host)
+	sockDir := filepath.Dir(sockPath)
+	t.Cleanup(func() { os.Chmod(sockDir, 0o755) })
+	rec.fail["restart "+caps.ServiceUnit(host)] = errors.New("relay failed to start")
+	rec.onCall = func(call string) {
+		if call == "restart "+caps.ServiceUnit(host) {
+			if err := os.Chmod(sockDir, 0o555); err != nil {
+				t.Errorf("chmod %s: %v", sockDir, err)
+			}
+		}
+	}
+
+	if err := Promote(ctx, s, priv, "bab", "keymail", "canary/x", "v2"); err != nil {
+		t.Fatalf("Promote v2: %v", err)
+	}
+	var out bytes.Buffer
+	withCapturedStdout(t, &out, func() {
+		if err := Pass(ctx, reg, s, pub, opt, func(string) error { return nil }, WithCapabilities(o)); err != nil {
+			t.Fatalf("Pass v2: %v", err)
+		}
+	})
+
+	line := out.String()
+	if !strings.Contains(line, "could not restore") {
+		t.Fatalf("printed %q, want the summary to say the restore failed", line)
+	}
+	if strings.Contains(line, "and restored the previous version's capability drop-ins") {
+		t.Fatalf("printed %q, want no claim of a restore that did not happen", line)
+	}
+	if v, _ := LiveVersion(opt, host); v != "v1" {
+		t.Fatalf("live = %q, want v1 — the symlink half of the rollback still has to happen", v)
+	}
+}
+
+// TestFirstAdoptionRestartFailureLeavesTheConvergedDropIns: with no previous
+// version there is no symlink to roll back — the box stays live on the
+// version whose restart just failed. Handing caps.Restore the empty snapshot
+// that describes "this route had no drop-ins" would then REMOVE the shape the
+// live version needs, leaving it unconfigured until the hourly grant-drift
+// pass rebuilds it. The honest state is the one the symlink names.
+func TestFirstAdoptionRestartFailureLeavesTheConvergedDropIns(t *testing.T) {
+	s := NewDirStore(t.TempDir())
+	ctx := context.Background()
+	priv, pub := testKeys(t)
+	opt := t.TempDir()
+	reg := testRegistry(t)
+	host := "keymail.dev"
+
+	set := relaySet()
+	shipCapRelease(t, s, "bab", "keymail", "v1", set, []byte("relay"))
+	if err := Promote(ctx, s, priv, "bab", "keymail", "canary/x", "v1"); err != nil {
+		t.Fatalf("Promote: %v", err)
+	}
+	addCapRoute(t, reg, host, "keymail", "canary/x", registry.BackingUnit, "port:25", false, false)
+
+	rec := newCapsRecorder(opt, host)
+	o, etc := capsTestOps(t, rec)
+	rec.fail["restart "+caps.ServiceUnit(host)] = errors.New("relay failed to start")
+
+	var out bytes.Buffer
+	withCapturedStdout(t, &out, func() {
+		if err := Pass(ctx, reg, s, pub, opt, func(string) error { return nil }, WithCapabilities(o)); err != nil {
+			t.Fatalf("Pass: %v", err)
+		}
+	})
+
+	if v, _ := LiveVersion(opt, host); v != "v1" {
+		t.Fatalf("live = %q, want v1 — there is no previous version to roll back to", v)
+	}
+	g := caps.Grants{Ports: map[int]bool{25: true}}
+	svcPath, sockPath := caps.DropInPaths(etc, host)
+	wantSvc, _ := caps.RenderService("keymail", set, g)
+	wantSock, _ := caps.RenderSocket(set, g)
+	gotSvc, err := os.ReadFile(svcPath)
+	if err != nil || !bytes.Equal(gotSvc, wantSvc) {
+		t.Fatalf("service drop-in = %q (%v), want the converged shape the live version needs: %q", gotSvc, err, wantSvc)
+	}
+	gotSock, err := os.ReadFile(sockPath)
+	if err != nil || !bytes.Equal(gotSock, wantSock) {
+		t.Fatalf("socket drop-in = %q (%v), want %q", gotSock, err, wantSock)
+	}
+	if line := out.String(); !strings.Contains(line, "no previous version to roll back to") {
+		t.Fatalf("printed %q, want the line to say why nothing was rolled back", line)
 	}
 }

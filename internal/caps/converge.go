@@ -57,6 +57,28 @@ type Plan struct {
 	Set       *Set // NIL means the manifest did not resolve — LEAVE THE DROP-INS ALONE
 	Grants    Grants
 	Hibernate bool
+
+	// DeferRestart says the CALLER will start this route's service itself,
+	// after this converge returns, so nothing here may bring it up.
+	//
+	// It exists for exactly one caller: release.adoptHost's version-change
+	// converge, which runs BEFORE the live symlink moves. Without it a daemon
+	// version change cycles the unit twice, and the first cycle runs the OLD
+	// binary under the NEW unit shape — a boot of a combination nobody
+	// shipped, on a mail server, for the width of a symlink swap. With it the
+	// service stays down across the swap and comes up exactly once, on the
+	// new binary, through Restart.
+	//
+	// It only ever affects a DAEMON plan's service verbs (step 8's start,
+	// step 9's restart, and socketSequence's trailing start). A non-daemon
+	// route's service is not started here with or without it, and the socket
+	// unit's own verbs are never deferred — a listener the caller is not
+	// going to re-bind must be re-bound here.
+	//
+	// The grant-drift pass (host.capabilityPass) leaves this FALSE and must:
+	// restarting the live binary to pick up a new unit shape is the entire
+	// point of that pass, and nothing there follows up with a Restart.
+	DeferRestart bool
 }
 
 // Snapshot is what was on disk before Converge wrote, enough to put it back.
@@ -138,6 +160,21 @@ func DropInPaths(etcDir, host string) (service, socket string) {
 // there would flap the unit text between two shapes on every pass, and the
 // version-change caller already owns that case (it rolls back the symlink and
 // calls Restore).
+//
+// That hand-off has a signal, and a caller that ignores it leaves the NEW
+// version's unit shape on disk under the OLD binary forever — the next pass
+// finds no diff, snapshots those bytes as Prev, and "restores" them:
+//
+//	Changed == true together with a non-nil error means BYTES ARE STILL MOVED
+//	and this function is not going to move them back.
+//
+// A version-change caller must answer that with Restore(o, res.Prev). Changed
+// == false with an error is a refusal (or a roll-back this function already
+// performed) and needs nothing: Prev is then either empty — because the
+// refusal came before the drop-ins were even read — or already on disk. Do
+// not call Restore unconditionally on a refusal; an empty Prev says "this
+// route had no generated drop-ins", and Restore honours that by REMOVING the
+// ones it finds.
 //
 // Concurrency, stated rather than solved: two converges in one process (the
 // hourly RunAdopt and the version-change converge inside Pass) are
@@ -387,6 +424,13 @@ type unitState struct {
 // applyUnitState is steps 7-9: the socket restart ordering, the enable/start
 // a daemon route's drift repair needs, and the service restart. Every verb
 // here runs AFTER Converge's daemon-reload, never before it.
+//
+// p.DeferRestart suppresses every verb that would BRING A DAEMON UP — step
+// 8's start, step 9's restart, and socketSequence's trailing start — and
+// nothing else. The socket unit's own verbs, the enables, and the service
+// STOP still happen: a listener has to be re-bound here because the caller
+// will not do it, and leaving the service down across the caller's symlink
+// swap is the entire point. See Plan.DeferRestart.
 func (o Ops) applyUnitState(p Plan, sockLive, svcChanged, sockChanged bool) unitState {
 	svcUnit, sockUnit := ServiceUnit(p.Host), SocketUnit(p.Host)
 	var st unitState
@@ -407,7 +451,7 @@ func (o Ops) applyUnitState(p Plan, sockLive, svcChanged, sockChanged bool) unit
 	// has to actually drop :25 — a rewrite nobody reloads into a running
 	// socket unit is a revoke that did nothing.
 	if sockChanged {
-		err := o.socketSequence(p.Host, p.Set.Daemon, "restart")
+		err := o.socketSequence(p.Host, p.Set.Daemon, p.DeferRestart, "restart")
 		note(err)
 		if err != nil {
 			st.diverged = true
@@ -430,7 +474,7 @@ func (o Ops) applyUnitState(p Plan, sockLive, svcChanged, sockChanged bool) unit
 			// the service may be holding the port itself today (keymail binds
 			// :25 until its LISTEN_FDS change lands), and a bare socket start
 			// under it is the EADDRINUSE race again.
-			note(o.socketSequence(p.Host, p.Set.Daemon, "start"))
+			note(o.socketSequence(p.Host, p.Set.Daemon, p.DeferRestart, "start"))
 			restartedService = true
 		}
 	}
@@ -438,10 +482,14 @@ func (o Ops) applyUnitState(p Plan, sockLive, svcChanged, sockChanged bool) unit
 		if !o.query("is-enabled", svcUnit) {
 			note(o.systemctl("enable", svcUnit))
 		}
-		if !o.query("is-active", svcUnit) {
+		if !o.query("is-active", svcUnit) && !p.DeferRestart {
 			// enable+start, not try-restart: a daemon that crashed into a
 			// stopped state comes back rather than being left down by a
 			// try-restart no-op (spec §4d).
+			//
+			// Deferred, this is the start that would run the OLD binary: the
+			// service is inactive here precisely because step 7 just stopped
+			// it, and the caller's Restart is one symlink swap away.
 			note(o.systemctl("start", svcUnit))
 			restartedService = true
 		}
@@ -449,7 +497,10 @@ func (o Ops) applyUnitState(p Plan, sockLive, svcChanged, sockChanged bool) unit
 
 	// Step 9. A non-daemon route's restart is not this function's business:
 	// the caller's existing try-restart owns it, byte-identically to today.
-	if svcChanged && p.Set.Daemon && !restartedService {
+	// Nor is a DEFERRED daemon's: restarting it here would cycle the old
+	// binary under the new unit text, and the caller restarts it once, after
+	// the symlink moves.
+	if svcChanged && p.Set.Daemon && !restartedService && !p.DeferRestart {
 		note(o.systemctl("restart", svcUnit))
 		restartedService = true
 	}
@@ -487,7 +538,15 @@ func (o Ops) applyUnitState(p Plan, sockLive, svcChanged, sockChanged bool) unit
 //
 // A route that is neither a daemon nor currently running is neither stopped
 // nor started: a hibernating tenant's drop-ins are unit text, not a wake.
-func (o Ops) socketSequence(host string, daemon bool, verb string) error {
+//
+// deferStart drops the trailing service start for a DAEMON whose caller is
+// about to start it itself (Plan.DeferRestart) — the service is then stopped
+// here and stays stopped until the caller's Restart, which is what keeps the
+// old binary from ever running under the new unit shape. It is deliberately
+// ignored for a non-daemon route: there the caller's follow-up is a
+// try-restart, which is a no-op on a stopped unit, so skipping the start
+// would leave the app down.
+func (o Ops) socketSequence(host string, daemon, deferStart bool, verb string) error {
 	svcUnit, sockUnit := ServiceUnit(host), SocketUnit(host)
 	shouldRun := daemon || o.query("is-active", svcUnit)
 
@@ -500,7 +559,7 @@ func (o Ops) socketSequence(host string, daemon bool, verb string) error {
 	if err := o.systemctl(verb, sockUnit); err != nil {
 		errs = append(errs, err)
 	}
-	if shouldRun {
+	if shouldRun && !(daemon && deferStart) {
 		if err := o.systemctl("start", svcUnit); err != nil {
 			errs = append(errs, err)
 		}
@@ -847,7 +906,10 @@ func Restore(o Ops, prev Snapshot) error {
 		o.logf("  %s: capability drop-ins rolled back to the previous version's", prev.Host)
 	}
 	if sockChanged {
-		if err := o.socketSequence(prev.Host, prev.Daemon, "restart"); err != nil {
+		// Never deferred: a restore is the end of the line, and its caller
+		// has already rolled the symlink back to the binary this shape
+		// belongs to.
+		if err := o.socketSequence(prev.Host, prev.Daemon, false, "restart"); err != nil {
 			o.logf("  %s: rebinding the previous version's listeners: %v", prev.Host, err)
 			errs = append(errs, err)
 		}
