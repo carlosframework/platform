@@ -107,6 +107,14 @@ holds. If that is a scoped seed, the accompanying `CARLOS_RELEASE_GRANT`
 outside the grant fails LOCALLY with a clear error before any write —
 matching the ladder's refusal style.
 
+That sentence is DIRECT-mode truth only. In the CLI's API mode (a stored
+`carlos auth login` credential and no store env — see the cli-console-api
+spec §1) a `CARLOS_RELEASE_KEY` in the environment is INERT: the console
+signs with the deployment's root key and authority is membership + the rung
+gate, so a "canary-only" scoped key on a laptop does not constrain what
+that laptop's console credential can promote. Scoped keys constrain the
+direct path; memberships constrain the API path.
+
 ## 5. Verification surface
 
 One function change: `verifyPointer` grows grant handling. Its callers —

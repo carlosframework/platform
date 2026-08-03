@@ -126,7 +126,9 @@ refusal prints.
 CI and operators keep the existing path unchanged: set
 `CARLOS_DEPLOYMENT_BUCKET` (or `_DIR`) and every verb goes straight at the
 bucket, exactly as before — logging in is for a human at a laptop, never a box
-or a pipeline.
+or a pipeline. Note the modes carry different authority: a scoped
+`CARLOS_RELEASE_KEY` constrains the direct path only — in API mode it is
+ignored and your console membership (plus the rung gates) is what decides.
 
 **On a box, or in CI, don't log in.** There is no browser and no human, and a
 long-lived token sitting on a box is a standing credential nobody is watching.
