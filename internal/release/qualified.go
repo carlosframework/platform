@@ -129,6 +129,29 @@ func migrationHint(key string) string {
 		legacyAppPrefix(app), app, acct)
 }
 
+// AppHasQualifiedObjects reports whether app has ANYTHING under its
+// account-qualified prefix. It is the whole distinction between the two
+// deployments a missing object can mean:
+//
+//   - nothing there at all — this deployment upgraded from a pre-accounts
+//     binary and never migrated. `accounts migrate -from legacy` is the fix,
+//     and saying so is the point of the hint.
+//   - something there, but not this key — ordinary. A migrated app waiting on
+//     its first promotion to a channel is in exactly this state, and telling
+//     it to migrate would be wrong every hour of every day until somebody
+//     promotes.
+//
+// "Anything at all" rather than "any releases": an app that has shipped since
+// accounts landed is not unmigrated however new the channel is. Both readings
+// come from the qualified prefix; neither touches a legacy key.
+//
+// Callers that ask per channel should cache it per (account, app) — one
+// listing answers for every channel an app has.
+func AppHasQualifiedObjects(ctx context.Context, s Store, acct, app string) (bool, error) {
+	keys, err := s.List(ctx, AppPrefix(acct, app))
+	return len(keys) > 0, err
+}
+
 // GetMigrationSource reads key, and on NOT-FOUND reads legacy instead. It is
 // the shape the retired read-fallback had, kept for the ONE caller whose
 // access to the account-less key space is explicit and permanent: `carlos

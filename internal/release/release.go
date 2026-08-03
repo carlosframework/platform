@@ -619,13 +619,11 @@ func PromoteOnLadder(ctx context.Context, s Store, priv ed25519.PrivateKey, acct
 	// read cannot say it either: an absent pointer is the legitimate first
 	// promotion of a fresh channel, so the miss has to stay silent there.
 	//
-	// "Nothing qualified AT ALL" rather than "no qualified releases": an app
-	// that has shipped since accounts landed is not unmigrated, however new
-	// this channel is, and must not be told to migrate. Both readings are
-	// computed from the qualified prefix — no legacy key is touched.
-	if objs, err := s.List(ctx, AppPrefix(acct, app)); err != nil {
+	// AppHasQualifiedObjects is the same test adopt applies to decide whether
+	// a missing pointer deserves the advice — one rule, two callers.
+	if has, err := AppHasQualifiedObjects(ctx, s, acct, app); err != nil {
 		return res, fmt.Errorf("promote: list %s: %w", AppPrefix(acct, app), err)
-	} else if len(objs) == 0 {
+	} else if !has {
 		return res, fmt.Errorf("promote: nothing has ever been shipped to %s under account %s%s",
 			app, acct, migrationHint(AppPrefix(acct, app)))
 	}

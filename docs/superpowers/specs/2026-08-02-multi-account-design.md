@@ -405,10 +405,22 @@ job, not a side effect of the next deploy — and it is why a miss names that
 verb. In exchange, promote and rollback hold a real etag for the object they
 write, so the CAS is honest rather than a create-only workaround.
 
-**Adopt skips, loudly.** A legacy-only app leaves adopt printing the store's
-error — which carries the hint — and moving on. It never fails the pass: one
-app's missing pointer must not stop every other app on the box from
-installing, which is already how a channel with nothing promoted behaves.
+**Adopt skips, loudly — but only where the advice applies.** A legacy-only app
+leaves adopt printing the store's error, which carries the hint, and moving on.
+It never fails the pass: one app's missing pointer must not stop every other
+app on the box from installing, which is already how a channel with nothing
+promoted behaves.
+
+A missing pointer has two causes and only one of them is a migration. A
+MIGRATED app waiting on its first promotion to a channel is ordinary — kass
+follows `stable` on the flagship, whose pointer does not exist until the bake
+window ends — and an hourly pass that told it to migrate would be wrong every
+hour for days. So adopt applies `AppHasQualifiedObjects`, the same rule
+`PromoteOnLadder` uses: nothing under the qualified prefix gets the hint,
+anything under it gets the plain "channel has no release yet". One listing per
+(account, app) per pass, cached; a listing that FAILS suppresses the advice
+rather than inventing it, since a bucket the box cannot list is not evidence
+an app never migrated.
 
 **Deleting the legacy objects is still a separate operator step.** No code
 path has ever removed one and none does now. They are inert.

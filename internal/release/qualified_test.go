@@ -1,12 +1,16 @@
 package release
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"strings"
 	"testing"
+
+	"github.com/carlosframework/platform/internal/registry"
 )
 
 // erroringStore is a Store whose every operation fails with a NON-not-found
@@ -286,6 +290,139 @@ func TestGetMigrationSourceStillReadsLegacy(t *testing.T) {
 		ChannelKey(OpsAccount, "old", "stable"), LegacyChannelKey("old", "stable"))
 	if err != nil || string(body) != "qualified" || usedLegacy {
 		t.Fatalf("qualified must win: body=%q usedLegacy=%v err=%v", body, usedLegacy, err)
+	}
+}
+
+// A MIGRATED app waiting on its first promotion to a channel is ordinary,
+// and must not be told to migrate. This is kass's live shape on the flagship:
+// fully migrated to its own account, with a route following stable whose
+// pointer does not exist until the bake window ends — so the hourly adopt
+// would otherwise nag about migrating an app that is already migrated, every
+// hour, forever.
+//
+// The distinction is the same one PromoteOnLadder makes, and it is computed
+// from the qualified prefix alone: nothing there at all means the deployment
+// never migrated; anything there means this channel simply has no pointer yet.
+func TestAdoptDoesNotSuggestMigrationForAMigratedApp(t *testing.T) {
+	s := NewDirStore(t.TempDir())
+	ctx := context.Background()
+	priv, pub := testKeys(t)
+	opt, reg := t.TempDir(), testRegistry(t)
+
+	// Migrated and live on its own account — just not on stable yet.
+	shipRelease(t, s, "bad", "kass", "v1", adoptPlatform, []byte("build one"))
+	if err := Promote(ctx, s, priv, "bad", "kass", "canary/x", "v1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.Upsert(registry.Route{Host: "kass.bad.oncarlos.test", Kind: "instance",
+		App: "kass", Account: "bad", Channel: "stable"}); err != nil {
+		t.Fatal(err)
+	}
+
+	var out bytes.Buffer
+	withCapturedStdout(t, &out, func() {
+		if err := Pass(ctx, reg, s, pub, opt, func(string) error { return nil }); err != nil {
+			t.Errorf("Pass: %v", err)
+		}
+	})
+	if !strings.Contains(out.String(), "channel has no release yet") {
+		t.Errorf("want the plain skip line, got:\n%s", out.String())
+	}
+	if strings.Contains(out.String(), "accounts migrate") {
+		t.Errorf("a migrated app was told to migrate:\n%s", out.String())
+	}
+}
+
+// countingStore counts listings of one exact prefix.
+type countingStore struct {
+	Store
+	prefix string
+	n      int
+}
+
+func (c *countingStore) List(ctx context.Context, prefix string) ([]string, error) {
+	if prefix == c.prefix {
+		c.n++
+	}
+	return c.Store.List(ctx, prefix)
+}
+
+// The check that decides the line costs one listing per (account, app) per
+// pass, not one per channel. A box following several of an app's channels —
+// the ordinary shape for a canary fleet — must not pay for the distinction
+// once per route.
+func TestAdoptListsAnAppsPrefixOncePerPass(t *testing.T) {
+	dir := NewDirStore(t.TempDir())
+	ctx := context.Background()
+	priv, pub := testKeys(t)
+	opt, reg := t.TempDir(), testRegistry(t)
+
+	shipRelease(t, dir, "bad", "kass", "v1", adoptPlatform, []byte("build one"))
+	if err := Promote(ctx, dir, priv, "bad", "kass", "canary/x", "v1"); err != nil {
+		t.Fatal(err)
+	}
+	// Three routes, three channels with no pointer, one app.
+	for i, ch := range []string{"stable", "beta", "edge"} {
+		if err := reg.Upsert(registry.Route{Host: fmt.Sprintf("h%d.example.com", i),
+			Kind: "instance", App: "kass", Account: "bad", Channel: ch}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	s := &countingStore{Store: dir, prefix: AppPrefix("bad", "kass")}
+	var out bytes.Buffer
+	withCapturedStdout(t, &out, func() {
+		if err := Pass(ctx, reg, s, pub, opt, func(string) error { return nil }); err != nil {
+			t.Errorf("Pass: %v", err)
+		}
+	})
+	if s.n != 1 {
+		t.Errorf("listed %s %d times in one pass, want 1", s.prefix, s.n)
+	}
+	if strings.Contains(out.String(), "accounts migrate") {
+		t.Errorf("a migrated app was told to migrate:\n%s", out.String())
+	}
+}
+
+// The other side of the same line: an app with NOTHING under its qualified
+// prefix is the deployment that upgraded without migrating, and it gets the
+// verb by name. Reserving the advice is what makes it worth reading.
+func TestAdoptSuggestsMigrationForAnUnmigratedApp(t *testing.T) {
+	dir := NewDirStore(t.TempDir())
+	ctx := context.Background()
+	priv, pub := testKeys(t)
+	opt, reg := t.TempDir(), testRegistry(t)
+
+	scratch := NewDirStore(t.TempDir())
+	shipRelease(t, scratch, OpsAccount, "old", "v1", adoptPlatform, []byte("build one"))
+	if err := Promote(ctx, scratch, priv, OpsAccount, "old", "stable", "v1"); err != nil {
+		t.Fatal(err)
+	}
+	keys, err := scratch.List(ctx, AppPrefix(OpsAccount, "old"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, k := range keys {
+		body, _, err := scratch.Get(ctx, k)
+		if err != nil {
+			t.Fatal(err)
+		}
+		legacy := LegacyAppPrefix("old") + strings.TrimPrefix(k, AppPrefix(OpsAccount, "old"))
+		if _, err := dir.Put(ctx, legacy, body, ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	s := &legacyTripwire{Store: dir, t: t, app: "old"}
+	addRoute(t, reg, "old.example.com", "old", "stable", false)
+	var out bytes.Buffer
+	withCapturedStdout(t, &out, func() {
+		if err := Pass(ctx, reg, s, pub, opt, func(string) error { return nil }); err != nil {
+			t.Errorf("Pass: %v", err)
+		}
+	})
+	if !strings.Contains(out.String(), "carlos accounts migrate -app old -from legacy -to bab") {
+		t.Errorf("an unmigrated app was not told how to migrate:\n%s", out.String())
 	}
 }
 

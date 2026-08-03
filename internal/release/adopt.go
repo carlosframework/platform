@@ -113,6 +113,11 @@ func PassFilter(ctx context.Context, reg *registry.Registry, s Store, pub ed2551
 	// silently install it on both.
 	type groupKey struct{ acct, app, channel string }
 	pointers := map[groupKey]*ChannelPointer{}
+	// Whether an app has anything under its qualified prefix, cached for the
+	// pass: one listing per (account, app), not one per channel. It decides
+	// which of the two missing-pointer lines below an app gets.
+	type acctApp struct{ acct, app string }
+	migrated := map[acctApp]bool{}
 	for _, rt := range routes {
 		if !adopts(rt) {
 			continue
@@ -126,13 +131,32 @@ func PassFilter(ctx context.Context, reg *registry.Registry, s Store, pub ed2551
 			pointers[k] = nil // resolved-and-failed: don't retry per host
 			if errors.Is(err, os.ErrNotExist) {
 				// SKIP, never abort: one app with no pointer must not stop
-				// every other app on the box from installing. Since the
-				// read-fallback was retired an app still on legacy keys lands
-				// here too, so the store's error is printed rather than
-				// swallowed — it names `accounts migrate -from legacy`, which
-				// is the difference between "nothing promoted yet" and "this
-				// deployment never migrated".
-				fmt.Printf("  %s/%s/%s: channel has no release yet (%v)\n", k.acct, k.app, k.channel, err)
+				// every other app on the box from installing.
+				//
+				// Two deployments produce a missing pointer, and only one of
+				// them should be told to migrate. A channel with nothing
+				// promoted yet is ordinary — a migrated app waiting on its
+				// first stable promotion sits here for days — and gets the
+				// plain line. An app with NOTHING under its qualified prefix
+				// upgraded without migrating, and gets the store's error,
+				// which names the verb. Advice that fires every hour on a
+				// healthy fleet is advice nobody reads.
+				ak := acctApp{k.acct, k.app}
+				has, cached := migrated[ak]
+				if !cached {
+					var lerr error
+					has, lerr = AppHasQualifiedObjects(ctx, s, k.acct, k.app)
+					// A listing we could not perform suppresses the advice
+					// rather than inventing it: a bucket this box cannot list
+					// is not evidence that an app never migrated.
+					has = has || lerr != nil
+					migrated[ak] = has
+				}
+				if has {
+					fmt.Printf("  %s/%s/%s: channel has no release yet\n", k.acct, k.app, k.channel)
+				} else {
+					fmt.Printf("  %s/%s/%s: channel has no release yet (%v)\n", k.acct, k.app, k.channel, err)
+				}
 			} else {
 				fmt.Printf("  %s/%s/%s: channel pointer rejected: %v\n", k.acct, k.app, k.channel, err)
 			}
