@@ -140,17 +140,17 @@ const PurgeHostHeader = "Carlos-Purge-Host"
 // path: without them a single response could name a million targets and drive
 // a million locked cache operations before the client gets its bytes.
 //
-// Degrading is NOT the cheap path — it is the SIMPLE one, and it is more
-// expensive than honouring the declaration. Honouring 64 targets is 128 map
-// lookups (each target hits the GET and HEAD index groups); PurgeHost takes
-// the same global lock and scans EVERY entry in the cache, which at
-// DefaultCacheMaxEntries (4096) is an order of magnitude more work — roughly
-// 32x at a full cache, and worse the fuller the cache is. So an app gains
-// nothing by exceeding the bound except a bigger blast radius on its own
-// cache; the bound is a cliff in behaviour (targeted -> whole host), not an
-// invitation. What the caps genuinely buy is that the per-response cost has a
-// CEILING that does not scale with the header's length — one host scan
-// instead of unbounded lookups.
+// Degrading is NOT the cheap path — it is the SIMPLE one. Honouring 64
+// targets is a bounded operation: up to 128 map lookups (each target hits
+// the GET and HEAD index groups) plus parsing each target string. PurgeHost
+// is bounded too — it rides the byHost index (see cache.go), a single map
+// lookup for the whole host's entry set, not a scan of the cache. Neither
+// path's cost is the point of the caps; what they genuinely buy is that the
+// per-response cost has a CEILING that does not scale with how much the
+// header declares, whichever path is taken. So an app gains nothing by
+// exceeding the bound except a bigger blast radius on its own cache — the
+// coarser whole-host purge, not a more precise one; the bound is a cliff in
+// behaviour (targeted -> whole host), not an invitation.
 //
 // 64 targets is well above what a real write invalidates (a page, its
 // paginated index, a couple of locale variants). 8 KiB bounds the joined
