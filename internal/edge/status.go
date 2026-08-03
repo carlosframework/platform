@@ -431,6 +431,11 @@ func (h *statusHandler) serveLedger(w http.ResponseWriter, r *http.Request, p st
 // bargain fleet.json already makes. The unbounded object set (entries, blobs)
 // stays uncached, below.
 //
+// That same 1024-app cap is also a CLIENT cost, not just a server one: the
+// nav fetches this index on every fleet/ledger page load, so its size is
+// bandwidth every visiting browser pays, not only memory this handler's
+// cache holds.
+//
 // A missing or unreadable asset is the branch's usual bare 404, not the fleet
 // page's 503: the "nothing honest left to serve" contract belongs to the
 // fleet page's own objects, and a status host that has not published ledgers

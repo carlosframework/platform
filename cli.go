@@ -1581,14 +1581,6 @@ func RunLedgerRoadmap(args []string) {
 	}
 }
 
-// roadmapNoHeadMsg is the exact text ledgerEntries (apimode.go) returns for
-// a chain with no HEAD yet — the 404 case that means "first publish", not an
-// error. Matched by value rather than a sentinel error because ledgerEntries
-// returns a plain fmt.Errorf here (it answers ledgerHead's own 404 the same
-// way, for the same reason: "nothing appended yet" is the common case a
-// read-door caller must be able to tell apart from a real failure).
-var roadmapNoHeadMsg = fmt.Sprintf("no %q ledger yet for this app", roadmapLedgerName)
-
 // runLedgerRoadmapPublish is the CLI end of §3.5's roadmap chain: the file's
 // bytes go up as a content-addressed blob, and one entry records that blob's
 // hash plus a summary of its items — never the file's bytes twice.
@@ -1646,7 +1638,7 @@ func runLedgerRoadmapPublish(args []string) {
 
 	if !*force {
 		page, err := sess.ledgerEntries(context.Background(), *acctRaw, *app, roadmapLedgerName, ledger.Cursor{}, 1)
-		if err != nil && err.Error() != roadmapNoHeadMsg {
+		if err != nil && !errors.Is(err, errNoLedgerHead) {
 			log.Fatal(err)
 		}
 		if err == nil && len(page.Entries) > 0 {

@@ -393,6 +393,34 @@ func (s *apiSession) ledgerAppend(ctx context.Context, account, app, name string
 	return out, json.Unmarshal(body, &out)
 }
 
+// errNoLedgerHead is the sentinel behind every "nothing appended yet" 404 the
+// read door gives back — an unknown LEDGER under an app the caller does
+// belong to, which is a different, much more common case than "check
+// -account and -app" and deserves a dedicated answer rather than
+// apiErrorFromBody's generic membership text. Producers (ledgerHead,
+// ledgerEntries, via noLedgerHeadErr) fold the ledger name into the
+// user-visible text while staying errors.Is-matchable against this sentinel
+// through Unwrap; consumers use errors.Is rather than comparing error
+// strings.
+var errNoLedgerHead = errors.New("no ledger yet for this app")
+
+// noLedgerHeadErrWithName is errNoLedgerHead named for one ledger. Its
+// Error() text is exactly what every caller printed before the sentinel
+// existed ("no %q ledger yet for this app"); Unwrap lets
+// errors.Is(err, errNoLedgerHead) match without that text growing a
+// duplicated tail.
+type noLedgerHeadErrWithName struct{ name string }
+
+func (e noLedgerHeadErrWithName) Error() string {
+	return fmt.Sprintf("no %q ledger yet for this app", e.name)
+}
+
+func (e noLedgerHeadErrWithName) Unwrap() error { return errNoLedgerHead }
+
+func noLedgerHeadErr(name string) error {
+	return noLedgerHeadErrWithName{name: name}
+}
+
 // ledgerHead reads name's HEAD.json through the console. Its 404 is answered
 // with a dedicated message rather than apiErrorFromBody's generic membership
 // text: an unknown LEDGER under an app the caller does belong to is a
@@ -405,7 +433,7 @@ func (s *apiSession) ledgerHead(ctx context.Context, account, app, name string) 
 		return out, err
 	}
 	if status == http.StatusNotFound {
-		return out, fmt.Errorf("no %q ledger yet for this app", name)
+		return out, noLedgerHeadErr(name)
 	}
 	if status != http.StatusOK {
 		return out, apiErrorFromBody(status, body)
@@ -466,7 +494,7 @@ func (s *apiSession) ledgerEntries(ctx context.Context, account, app, name strin
 		return ledgerPage{}, err
 	}
 	if status == http.StatusNotFound {
-		return ledgerPage{}, fmt.Errorf("no %q ledger yet for this app", name)
+		return ledgerPage{}, noLedgerHeadErr(name)
 	}
 	if status != http.StatusOK {
 		return ledgerPage{}, apiErrorFromBody(status, body)
@@ -500,14 +528,13 @@ func (s *apiSession) ledgerEntries(ctx context.Context, account, app, name strin
 // own — ledgerSeenIDs below cross-checks the walked count against HEAD's
 // own count, which is what catches a stale console 404ing on page one too.
 func (s *apiSession) ledgerEntriesFunc(account, app, name string) milestones.EntriesFunc {
-	noHead := fmt.Sprintf("no %q ledger yet for this app", name)
 	return func(ctx context.Context, from ledger.Cursor, limit int) ([]ledger.Step, *ledger.Cursor, error) {
 		page, err := s.ledgerEntries(ctx, account, app, name, from, limit)
 		if err != nil {
-			if err.Error() == noHead && from.Key == "" && from.SHA256 == "" {
+			if errors.Is(err, errNoLedgerHead) && from.Key == "" && from.SHA256 == "" {
 				return nil, nil, nil
 			}
-			if err.Error() == noHead {
+			if errors.Is(err, errNoLedgerHead) {
 				return nil, nil, fmt.Errorf("ledger %s: entries door 404d mid-walk resuming from %s — the chain is unreadable past this point, not empty", name, from.Key)
 			}
 			return nil, nil, err
@@ -534,7 +561,7 @@ func (s *apiSession) ledgerEntriesFunc(account, app, name string) milestones.Ent
 func (s *apiSession) ledgerSeenIDs(ctx context.Context, account, app, name string, maxWalk int) (map[string]bool, error) {
 	head, err := s.ledgerHead(ctx, account, app, name)
 	if err != nil {
-		if err.Error() == fmt.Sprintf("no %q ledger yet for this app", name) {
+		if errors.Is(err, errNoLedgerHead) {
 			return map[string]bool{}, nil
 		}
 		return nil, err

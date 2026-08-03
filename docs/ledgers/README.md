@@ -66,6 +66,11 @@ carlos ledger verify  -app platform -account bab \
   -url https://status.carlosframework.com roadmap
 ```
 
+A **500** from the entries read door (`carlos ledger log`, `milestones
+accrue`'s dedup scan, or `verify`) can mean chain corruption rather than
+bucket unavailability — check the console's own log for the underlying
+error before assuming it's a transient bucket issue.
+
 ### `milestones accrue` prerequisites
 
 - `gh` must be **authenticated on the machine running the command** — the
@@ -76,6 +81,10 @@ carlos ledger verify  -app platform -account bab \
   Narrow it with `-tags-only` (git tags only, skips the PR walk entirely) or
   `-since <date>` (defaults to 730 days back) if a full accrual run is
   taking too long.
+- A PR title over 200 bytes refuses the **entire run**, naming the offending
+  milestone `id` in the error. Fix the title on GitHub (or narrow `-since` to
+  exclude that PR) and re-run — truncation is a planned improvement, not
+  today's behavior.
 
 ### The second accrual must be a no-op
 
