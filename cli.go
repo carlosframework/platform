@@ -38,6 +38,13 @@ import (
 // it on purpose, exactly as they were before.
 var stdout io.Writer = os.Stdout
 
+// stderr is stdout's sibling seam for the same four API-mode verbs: the one
+// warning printed there today (resolveMode, apimode.go — a CARLOS_RELEASE_KEY
+// left set while running in API mode) is worth a test assertion exactly like
+// the stdout lines above are, so it gets the same swappable var rather than a
+// bare os.Stderr literal.
+var stderr io.Writer = os.Stderr
+
 func dataDir() string {
 	if d := os.Getenv("CARLOS_DATA_DIR"); d != "" {
 		return d
