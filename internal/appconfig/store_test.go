@@ -195,6 +195,92 @@ func TestSetEnvRejectsUnrepresentableValue(t *testing.T) {
 	}
 }
 
+func TestSetExecDeliveryRoundTrips(t *testing.T) {
+	s := release.NewDirStore(t.TempDir())
+	ctx := context.Background()
+	if err := SetEnv(ctx, s, "bab", "titogo", map[string]string{"K": "1"}); err != nil {
+		t.Fatalf("SetEnv: %v", err)
+	}
+	if err := SetExecDelivery(ctx, s, "bab", "titogo", ExecDeliveryFile); err != nil {
+		t.Fatalf("SetExecDelivery(file): %v", err)
+	}
+	m, err := Get(ctx, s, "bab", "titogo")
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	if m.ExecDelivery != ExecDeliveryFile {
+		t.Fatalf("ExecDelivery = %q, want %q", m.ExecDelivery, ExecDeliveryFile)
+	}
+	// The var set earlier survives — SetExecDelivery is a field write, not
+	// a bundle replace.
+	if m.Vars["K"].Value != "1" {
+		t.Fatalf("Vars[K] = %+v, want value 1 (SetExecDelivery must not clobber existing vars)", m.Vars["K"])
+	}
+	if err := SetExecDelivery(ctx, s, "bab", "titogo", ""); err != nil {
+		t.Fatalf("SetExecDelivery(off): %v", err)
+	}
+	m, err = Get(ctx, s, "bab", "titogo")
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	if m.ExecDelivery != "" {
+		t.Fatalf("ExecDelivery after off = %q, want empty", m.ExecDelivery)
+	}
+}
+
+func TestSetExecDeliveryRejectsUnknownValue(t *testing.T) {
+	s := release.NewDirStore(t.TempDir())
+	ctx := context.Background()
+	if err := SetEnv(ctx, s, "bab", "titogo", map[string]string{"K": "1"}); err != nil {
+		t.Fatalf("SetEnv: %v", err)
+	}
+	for _, bad := range []string{"grpc", "FILE", "true", "yes"} {
+		if err := SetExecDelivery(ctx, s, "bab", "titogo", bad); err == nil {
+			t.Fatalf("SetExecDelivery(%q) succeeded, want a refusal", bad)
+		}
+	}
+	// The refusal must not have touched the bucket object at all.
+	m, err := Get(ctx, s, "bab", "titogo")
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	if m.ExecDelivery != "" {
+		t.Fatalf("ExecDelivery = %q after a refused set, want untouched (empty)", m.ExecDelivery)
+	}
+}
+
+func TestSetExecDeliveryOffOnNeverConfiguredAppIsRefused(t *testing.T) {
+	// Mirrors TestUnsetOnNeverConfiguredAppErrorsAndWritesNothing: turning
+	// the field off must not mint an empty default bundle just to hold an
+	// absent flag.
+	s := release.NewDirStore(t.TempDir())
+	ctx := context.Background()
+	if err := SetExecDelivery(ctx, s, "bab", "titogo", ""); err == nil {
+		t.Fatal("SetExecDelivery(off) on a never-configured app succeeded, want a refusal")
+	}
+	if _, found, gerr := getIfExists(ctx, s, "bab", "titogo"); gerr != nil || found {
+		t.Fatalf("SetExecDelivery(off) created a manifest object (found = %v, err = %v)", found, gerr)
+	}
+}
+
+func TestSetExecDeliveryOnNeverConfiguredAppCreatesTheBundle(t *testing.T) {
+	// The "file" direction DOES create a bundle on first use — same as
+	// SetEnv/SetSecret already do — since "file" is genuine content to
+	// store, not an unset-only call against nothing.
+	s := release.NewDirStore(t.TempDir())
+	ctx := context.Background()
+	if err := SetExecDelivery(ctx, s, "bab", "titogo", ExecDeliveryFile); err != nil {
+		t.Fatalf("SetExecDelivery(file): %v", err)
+	}
+	m, err := Get(ctx, s, "bab", "titogo")
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	if m.ExecDelivery != ExecDeliveryFile {
+		t.Fatalf("ExecDelivery = %q, want %q", m.ExecDelivery, ExecDeliveryFile)
+	}
+}
+
 func TestNewerSchemaIsRefusedNotDowngraded(t *testing.T) {
 	// json.Unmarshal drops fields this binary doesn't know; acting on a
 	// newer manifest would silently discard them — and a write-back would
@@ -210,6 +296,9 @@ func TestNewerSchemaIsRefusedNotDowngraded(t *testing.T) {
 	}
 	if err := SetEnv(ctx, s, "bab", "keymail", map[string]string{"A": "1"}); err == nil {
 		t.Fatal("SetEnv wrote over a schema-2 manifest, want a refusal")
+	}
+	if err := SetExecDelivery(ctx, s, "bab", "keymail", ExecDeliveryFile); err == nil {
+		t.Fatal("SetExecDelivery wrote over a schema-2 manifest, want a refusal")
 	}
 	got, _, err := s.Get(ctx, Key("bab", "keymail"))
 	if err != nil {

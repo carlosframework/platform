@@ -1606,6 +1606,111 @@ func TestEnvironmentBundlesCLI(t *testing.T) {
 	}
 }
 
+// TestExecDeliveryCLI exercises `carlos env exec-delivery` (issue #18):
+// the app-level opt-in that lets SyncExec materialize
+// /data/<host>.config.env for TCP-addr exec routes — round-trip, unknown
+// value refusal, and named-environment placement refusal, following
+// TestEnvCLI's build-a-real-binary pattern.
+func TestExecDeliveryCLI(t *testing.T) {
+	goBin, err := exec.LookPath("go")
+	if err != nil {
+		t.Skip("go toolchain not found")
+	}
+	tmp := t.TempDir()
+	carlosBin := filepath.Join(tmp, "carlos")
+	build := exec.Command(goBin, "build", "-o", carlosBin, ".")
+	build.Env = os.Environ()
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("build carlos: %v\n%s", err, out)
+	}
+	storeDir := filepath.Join(tmp, "store")
+	env := append(os.Environ(), "CARLOS_DEPLOYMENT_DIR="+storeDir)
+	run := func(args ...string) string {
+		t.Helper()
+		cmd := exec.Command(carlosBin, args...)
+		cmd.Env = env
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("carlos %s: %v\n%s", strings.Join(args, " "), err, out)
+		}
+		return string(out)
+	}
+	runFails := func(args ...string) string {
+		t.Helper()
+		cmd := exec.Command(carlosBin, args...)
+		cmd.Env = env
+		out, err := cmd.CombinedOutput()
+		if err == nil {
+			t.Fatalf("carlos %s: succeeded, want a refusal\n%s", strings.Join(args, " "), out)
+		}
+		return string(out)
+	}
+
+	// Round trip: off by default (not mentioned in a plain list), "file"
+	// turns it on and a plain `env list` mentions it, "off" clears it
+	// again and the mention disappears.
+	run("env", "set", "-account", "bab", "-app", "titogo", "K=1")
+	out := run("env", "list", "-account", "bab", "-app", "titogo")
+	if strings.Contains(out, "exec-delivery") {
+		t.Fatalf("env list before opt-in = %q, must not mention exec-delivery", out)
+	}
+
+	out = run("env", "exec-delivery", "-account", "bab", "-app", "titogo", "file")
+	if !strings.Contains(out, "titogo") || !strings.Contains(out, "file") {
+		t.Fatalf("env exec-delivery file = %q, want a confirmation naming the app and the value", out)
+	}
+	out = run("env", "list", "-account", "bab", "-app", "titogo")
+	if !regexp.MustCompile(`(?m)^exec-delivery:\s*file$`).MatchString(out) {
+		t.Fatalf("env list after opt-in = %q, want an exec-delivery: file line", out)
+	}
+	// The var set earlier survives — exec-delivery is a field write, not a
+	// bundle replace.
+	if !regexp.MustCompile(`(?m)^K\s+1$`).MatchString(out) {
+		t.Fatalf("env list after opt-in = %q, lost K=1 (exec-delivery must not clobber existing vars)", out)
+	}
+
+	out = run("env", "exec-delivery", "-account", "bab", "-app", "titogo", "off")
+	if !strings.Contains(out, "off") {
+		t.Fatalf("env exec-delivery off = %q, want a confirmation", out)
+	}
+	out = run("env", "list", "-account", "bab", "-app", "titogo")
+	if strings.Contains(out, "exec-delivery") {
+		t.Fatalf("env list after off = %q, must no longer mention exec-delivery", out)
+	}
+
+	// Unknown values are refused at set time, naming the bad value.
+	msg := runFails("env", "exec-delivery", "-account", "bab", "-app", "titogo", "grpc")
+	if !strings.Contains(msg, "grpc") {
+		t.Fatalf("env exec-delivery grpc = %q, want a refusal naming the bad value", msg)
+	}
+	msg = runFails("env", "exec-delivery", "-account", "bab", "-app", "titogo", "on") // not the spelling
+	if !strings.Contains(msg, "on") {
+		t.Fatalf("env exec-delivery on = %q, want a refusal naming the bad value", msg)
+	}
+
+	// Named-environment placement is refused before it ever reaches the
+	// store: -environment is app-level only for this verb.
+	msg = runFails("env", "exec-delivery", "-account", "bab", "-app", "titogo", "-environment", "demo", "file")
+	if !strings.Contains(strings.ToLower(msg), "app-level") {
+		t.Fatalf("env exec-delivery -environment demo file = %q, want a refusal explaining it's app-level only", msg)
+	}
+	store := release.NewDirStore(storeDir)
+	if _, _, err := store.Get(context.Background(), "apps/bab/titogo/environments/demo.json"); err == nil {
+		t.Fatal("env exec-delivery -environment demo wrote a named environment bundle despite the refusal")
+	}
+
+	// Turning off against an app that was never configured at all is
+	// refused, not a silent create — same idiom as `env unset` on a
+	// nonexistent bundle.
+	msg = runFails("env", "exec-delivery", "-account", "bab", "-app", "titogo-never-configured", "off")
+	if !strings.Contains(msg, "nothing to turn off") {
+		t.Fatalf("env exec-delivery off on a never-configured app = %q, want a refusal", msg)
+	}
+	if _, _, err := store.Get(context.Background(), "apps/bab/titogo-never-configured/config.json"); err == nil {
+		t.Fatal("env exec-delivery off on a never-configured app created its config.json")
+	}
+}
+
 // TestEnvironmentMergeVisibleFromCLI is the merge-visible check the plan
 // asks for: set the default bundle plus a named override through the CLI
 // exactly as an operator would, then verify — via the library's LoadMerged,
