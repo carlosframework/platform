@@ -41,6 +41,8 @@ func main() {
 		runChannels(args)
 	case "rollback":
 		runRollback(args)
+	case "ledger":
+		RunLedger(args)
 	case "auth":
 		RunAuth(args)
 	case "accounts":
@@ -98,6 +100,12 @@ commands:
   ship | promote | channels  publish and promote releases (-account <sqid|name>)
                               promote climbs the ladder canary -> edge -> beta
                               -> stable; -hotfix is the recorded bypass
+  ledger                     append | head | list | publish | blob | verify —
+                              the open-ledger primitive (carlos ledger -h for
+                              the full usage); every sub but "verify -url"
+                              goes through the console API, never bucket
+                              credentials — verify -url needs no credentials
+                              at all
   release-keygen             mint the deployment's root signing key, or with
                               -scope <rungs> -name <label> [-expires <dur>] a
                               SCOPED key that can only sign those rungs
