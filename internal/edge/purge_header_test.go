@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/registry"
+	"github.com/carlosframework/platform/internal/release"
 )
 
 // purgeEdge builds an edge with a cache in front of one addr-backed route for
@@ -1193,8 +1194,8 @@ func route(host, app, account string) registry.Route {
 // left alone, because the app named exactly one host and it was not this one.
 func TestPurgeHostOverridePurgesTheSiblingRoute(t *testing.T) {
 	e, _ := purgeOverrideEdge(t,
-		route("go.tito.example", "tito", "acct-1"),
-		route("acme.go.tito.example", "tito", "acct-1"),
+		route("go.tito.example", "tito", "tenanta"),
+		route("acme.go.tito.example", "tito", "tenanta"),
 		func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Carlos-Purge-Host", "acme.go.tito.example")
 			w.Header().Set("Carlos-Purge", "/events/42, /events/42?lang=fr")
@@ -1231,8 +1232,8 @@ func TestPurgeHostOverridePurgesTheSiblingRoute(t *testing.T) {
 // half-honoured purge is worse than none, because it looks like it worked.
 func TestPurgeHostOverrideRefusedAcrossApps(t *testing.T) {
 	e, _ := purgeOverrideEdge(t,
-		route("a.example.com", "app-x", "acct-1"),
-		route("b.example.com", "app-y", "acct-1"),
+		route("a.example.com", "app-x", "tenanta"),
+		route("b.example.com", "app-y", "tenanta"),
 		func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Carlos-Purge-Host", "b.example.com")
 			w.Header().Set("Carlos-Purge", "/x")
@@ -1258,10 +1259,16 @@ func TestPurgeHostOverrideRefusedAcrossApps(t *testing.T) {
 // TestPurgeHostOverrideRefusedAcrossAccounts — same app name, different
 // account. App equality alone is not the boundary: two accounts can run the
 // same app, and one tenant's admin must not reach the other's cache.
+//
+// Both fixture accounts must be VALID sqids (release.ValidAccount —
+// ^[a-z]{3,16}$). The comparison runs through release.RouteAccount, which maps
+// anything unset or name-shaped onto the built-in ops account, so two
+// placeholder spellings like "acct-1"/"acct-2" would both resolve to ops and
+// this test would assert a boundary it was not actually crossing.
 func TestPurgeHostOverrideRefusedAcrossAccounts(t *testing.T) {
 	e, _ := purgeOverrideEdge(t,
-		route("one.example.com", "tito", "acct-1"),
-		route("two.example.com", "tito", "acct-2"),
+		route("one.example.com", "tito", "tenanta"),
+		route("two.example.com", "tito", "tenantb"),
 		func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Carlos-Purge-Host", "two.example.com")
 			w.Header().Set("Carlos-Purge", "/x")
@@ -1288,8 +1295,8 @@ func TestPurgeHostOverrideRefusedAcrossAccounts(t *testing.T) {
 // no route at all.
 func TestPurgeHostOverrideUnknownHostIsRefused(t *testing.T) {
 	e, _ := purgeOverrideEdge(t,
-		route("known.example.com", "tito", "acct-1"),
-		route("sibling.example.com", "tito", "acct-1"),
+		route("known.example.com", "tito", "tenanta"),
+		route("sibling.example.com", "tito", "tenanta"),
 		func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Carlos-Purge-Host", "ghost.example.com")
 			w.Header().Set("Carlos-Purge", "/x")
@@ -1328,8 +1335,8 @@ func TestPurgeHostOverrideConflictingValuesRefused(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			e, _ := purgeOverrideEdge(t,
-				route("a.example.com", "tito", "acct-1"),
-				route("b.example.com", "tito", "acct-1"),
+				route("a.example.com", "tito", "tenanta"),
+				route("b.example.com", "tito", "tenanta"),
 				func(w http.ResponseWriter, r *http.Request) {
 					tc.set(w.Header())
 					w.Header().Set("Carlos-Purge", "/x")
@@ -1373,8 +1380,8 @@ func TestPurgeHostOverrideMalformedValuesRefused(t *testing.T) {
 	} {
 		t.Run(fmt.Sprintf("%q", bad), func(t *testing.T) {
 			e, _ := purgeOverrideEdge(t,
-				route("a.example.com", "tito", "acct-1"),
-				route("b.example.com", "tito", "acct-1"),
+				route("a.example.com", "tito", "tenanta"),
+				route("b.example.com", "tito", "tenanta"),
 				func(w http.ResponseWriter, r *http.Request) {
 					w.Header().Set("Carlos-Purge-Host", bad)
 					w.Header().Set("Carlos-Purge", "/x")
@@ -1401,8 +1408,8 @@ func TestPurgeHostOverrideMalformedValuesRefused(t *testing.T) {
 // and the serving host is untouched.
 func TestPurgeHostOverrideStarPurgesTheOverrideHost(t *testing.T) {
 	e, _ := purgeOverrideEdge(t,
-		route("a.example.com", "tito", "acct-1"),
-		route("b.example.com", "tito", "acct-1"),
+		route("a.example.com", "tito", "tenanta"),
+		route("b.example.com", "tito", "tenanta"),
 		func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Carlos-Purge-Host", "b.example.com")
 			w.Header().Set("Carlos-Purge", "*")
@@ -1433,8 +1440,8 @@ func TestPurgeHostOverrideCapDegradeHitsTheOverrideHost(t *testing.T) {
 		targets[i] = fmt.Sprintf("/p/%d", i)
 	}
 	e, _ := purgeOverrideEdge(t,
-		route("a.example.com", "tito", "acct-1"),
-		route("b.example.com", "tito", "acct-1"),
+		route("a.example.com", "tito", "tenanta"),
+		route("b.example.com", "tito", "tenanta"),
 		func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Carlos-Purge-Host", "b.example.com")
 			w.Header().Set("Carlos-Purge", strings.Join(targets, ", "))
@@ -1468,7 +1475,7 @@ func TestPurgeHostOverrideResolvesAgainstTheCurrentRouteTable(t *testing.T) {
 	t.Cleanup(backend.Close)
 	reg := openReg(t)
 	addr := backend.Listener.Addr().String()
-	if err := reg.Upsert(registry.Route{Host: "early.example.com", App: "tito", Account: "acct-1", Kind: "instance", Addr: addr, Status: "ready"}); err != nil {
+	if err := reg.Upsert(registry.Route{Host: "early.example.com", App: "tito", Account: "tenanta", Kind: "instance", Addr: addr, Status: "ready"}); err != nil {
 		t.Fatalf("upsert: %v", err)
 	}
 	e, err := New(reg, nil)
@@ -1480,7 +1487,7 @@ func TestPurgeHostOverrideResolvesAgainstTheCurrentRouteTable(t *testing.T) {
 
 	// The sibling arrives after the edge was built, exactly as `carlos add`
 	// does in production; the watcher's Reload picks it up.
-	if err := reg.Upsert(registry.Route{Host: "late.example.com", App: "tito", Account: "acct-1", Kind: "instance", Addr: addr, Status: "ready"}); err != nil {
+	if err := reg.Upsert(registry.Route{Host: "late.example.com", App: "tito", Account: "tenanta", Kind: "instance", Addr: addr, Status: "ready"}); err != nil {
 		t.Fatalf("upsert late: %v", err)
 	}
 	if err := e.Reload(); err != nil {
@@ -1500,8 +1507,8 @@ func TestPurgeHostOverrideResolvesAgainstTheCurrentRouteTable(t *testing.T) {
 // header still must not reach a client.
 func TestPurgeHostHeaderStrippedWithNoTargets(t *testing.T) {
 	e, _ := purgeOverrideEdge(t,
-		route("a.example.com", "tito", "acct-1"),
-		route("b.example.com", "tito", "acct-1"),
+		route("a.example.com", "tito", "tenanta"),
+		route("b.example.com", "tito", "tenanta"),
 		func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Carlos-Purge-Host", "b.example.com")
 			io.WriteString(w, "ok")
@@ -1547,8 +1554,8 @@ func TestPurgeHostHeaderWithoutCacheIsStillStripped(t *testing.T) {
 func TestPurgeHostHeaderScrubbedFromRequestBeforeUpstream(t *testing.T) {
 	seen := make(chan string, 1)
 	e, _ := purgeOverrideEdge(t,
-		route("a.example.com", "tito", "acct-1"),
-		route("b.example.com", "tito", "acct-1"),
+		route("a.example.com", "tito", "tenanta"),
+		route("b.example.com", "tito", "tenanta"),
 		func(w http.ResponseWriter, r *http.Request) {
 			seen <- strings.Join(r.Header.Values(PurgeHostHeader), "|")
 			io.WriteString(w, "ok")
@@ -1616,8 +1623,8 @@ func TestPurgeHostOverrideRefusalIsLoggedRateLimited(t *testing.T) {
 	t.Cleanup(func() { log.SetOutput(os.Stderr) })
 
 	e, _ := purgeOverrideEdge(t,
-		route("a.example.com", "app-x", "acct-1"),
-		route("b.example.com", "app-y", "acct-1"),
+		route("a.example.com", "app-x", "tenanta"),
+		route("b.example.com", "app-y", "tenanta"),
 		func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Carlos-Purge-Host", "b.example.com")
 			w.Header().Set("Carlos-Purge", "/x")
@@ -1644,8 +1651,8 @@ func TestPurgeHostOverrideRefusalIsLoggedRateLimited(t *testing.T) {
 // all, so an app can emit the header unconditionally from shared code.
 func TestPurgeHostOverrideNamingTheServingHostIsANoOp(t *testing.T) {
 	e, _ := purgeOverrideEdge(t,
-		route("a.example.com", "tito", "acct-1"),
-		route("b.example.com", "tito", "acct-1"),
+		route("a.example.com", "tito", "tenanta"),
+		route("b.example.com", "tito", "tenanta"),
 		func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Carlos-Purge-Host", "a.example.com")
 			w.Header().Set("Carlos-Purge", "/x")
@@ -1685,6 +1692,264 @@ func TestPurgeHostOverrideRefusedWithoutAnApp(t *testing.T) {
 
 	if !cached(e.cache, "b.example.com", "/x", "") {
 		t.Fatal("two App-less routes purged each other")
+	}
+	if !cached(e.cache, "a.example.com", "/x", "") {
+		t.Fatal("the refused declaration fell back to the serving host")
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Carlos-Purge-Host: the review wave's additions (findings 1-4, 7).
+// ---------------------------------------------------------------------------
+
+// TestPurgeHostHeaderListedInConnectionRetargetsAtTheServingHost pins the
+// worst footgun this header has, and it is deliberately an assertion of
+// TODAY'S behaviour rather than a fix.
+//
+// httputil.ReverseProxy calls removeHopByHopHeaders(res.Header) BEFORE
+// ModifyResponse. An app that names Carlos-Purge-Host in its Connection header
+// therefore has the REDIRECT deleted while the Carlos-Purge line beside it
+// SURVIVES — so the declaration is silently retargeted at the serving host.
+// That is a half-honoured purge, the exact outcome the all-or-nothing rule
+// exists to prevent, and the edge cannot refuse it: the evidence was destroyed
+// before this package was ever called, so there is nothing left to detect. It
+// is a contract obligation on the app (see PurgeHostHeader's doc comment and
+// spec §6.4), not something the edge can enforce.
+//
+// Compare TestPurgeHeaderListedInConnectionIsEatenBeforeTheHook: naming
+// Carlos-Purge that way merely LOSES the purge, which is the benign direction.
+// Naming this one clears the wrong host and looks like it worked.
+func TestPurgeHostHeaderListedInConnectionRetargetsAtTheServingHost(t *testing.T) {
+	e, _ := purgeOverrideEdge(t,
+		route("a.example.com", "tito", "tenanta"),
+		route("b.example.com", "tito", "tenanta"),
+		func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Connection", "Carlos-Purge-Host")
+			w.Header().Set("Carlos-Purge-Host", "b.example.com")
+			w.Header().Set("Carlos-Purge", "/x")
+			w.WriteHeader(http.StatusOK)
+		})
+	seed(t, e.cache, "a.example.com", "/x", "", "A")
+	seed(t, e.cache, "b.example.com", "/x", "", "B")
+
+	rec := httptest.NewRecorder()
+	e.ServeHTTP(rec, httptest.NewRequest("POST", "http://a.example.com/write", nil))
+
+	if cached(e.cache, "a.example.com", "/x", "") {
+		t.Fatal("the SERVING host was NOT purged — the stdlib appears to have stopped " +
+			"deleting Connection-listed headers before ModifyResponse, which would make " +
+			"the Connection warning in PurgeHostHeader's contract and spec §6.4 wrong")
+	}
+	if !cached(e.cache, "b.example.com", "/x", "") {
+		t.Fatal("the OVERRIDE host was purged — the hop-by-hop strip no longer eats " +
+			"Carlos-Purge-Host, so the half-honoured-purge footgun is gone and the " +
+			"contract note about it should be revisited")
+	}
+	if got := rec.Header().Get("Carlos-Purge"); got != "" {
+		t.Fatalf("Carlos-Purge reached the client: %q", got)
+	}
+	if got := rec.Header().Get("Carlos-Purge-Host"); got != "" {
+		t.Fatalf("Carlos-Purge-Host reached the client: %q", got)
+	}
+}
+
+// TestPurgeHostOverrideAccountIsResolvedNotComparedRaw — the account halves
+// are compared through release.RouteAccount, the same function that decides
+// which account's bucket keys a route's app lives under, not as raw column
+// bytes.
+//
+// An unset account column resolves to the built-in ops account
+// (release.OpsAccount), so a route stamped "" and a route stamped "bab" are
+// the SAME tenant everywhere else on the box — same key space, same releases.
+// A raw comparison splits that one account in two and refuses a purge between
+// two routes that provably share everything. This is the pre-multi-account
+// registry state a real box can still be carrying.
+func TestPurgeHostOverrideAccountIsResolvedNotComparedRaw(t *testing.T) {
+	e, _ := purgeOverrideEdge(t,
+		route("a.example.com", "tito", ""),
+		route("b.example.com", "tito", release.OpsAccount),
+		func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Carlos-Purge-Host", "b.example.com")
+			w.Header().Set("Carlos-Purge", "/x")
+			w.WriteHeader(http.StatusOK)
+		})
+	seed(t, e.cache, "a.example.com", "/x", "", "A")
+	seed(t, e.cache, "b.example.com", "/x", "", "B")
+
+	rec := httptest.NewRecorder()
+	e.ServeHTTP(rec, httptest.NewRequest("POST", "http://a.example.com/write", nil))
+
+	if cached(e.cache, "b.example.com", "/x", "") {
+		t.Fatalf("the override was refused between account %q and account %q, which "+
+			"release.RouteAccount resolves to the same account (%q)",
+			"", release.OpsAccount, release.RouteAccount(route("b.example.com", "tito", "")))
+	}
+	if !cached(e.cache, "a.example.com", "/x", "") {
+		t.Fatal("the SERVING host was purged too — the override redirects, it does not fan out")
+	}
+}
+
+// TestPurgeHostOverrideMalformedShapesRefusedEvenAsRealRouteKeys makes the
+// shape gate's table NON-VACUOUS.
+//
+// TestPurgeHostOverrideMalformedValuesRefused above proves the 12 shapes are
+// refused, but it cannot prove WHO refuses them: none of those strings is a
+// route key in its fixture, so the e.current() lookup would reject every one
+// of them even with validPurgeOverrideHost deleted entirely. Replace the
+// gate's body with `return true` and that test stays green.
+//
+// These two shapes are the ones a route table can genuinely contain — nothing
+// validates a host column, so an uppercase key or a host:port key can be
+// upserted — so here they ARE real routes, with a matching app and account.
+// The lookup now SUCCEEDS and the tenancy check PASSES; the shape gate is the
+// only thing left that can refuse them. The same mutation turns this test red.
+func TestPurgeHostOverrideMalformedShapesRefusedEvenAsRealRouteKeys(t *testing.T) {
+	for _, bad := range []string{"B.example.com", "b.example.com:8443"} {
+		t.Run(fmt.Sprintf("%q", bad), func(t *testing.T) {
+			e, _ := purgeOverrideEdge(t,
+				route("a.example.com", "tito", "tenanta"),
+				route(bad, "tito", "tenanta"),
+				func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Set("Carlos-Purge-Host", bad)
+					w.Header().Set("Carlos-Purge", "/x")
+					w.WriteHeader(http.StatusOK)
+				})
+			// The guard that keeps this test honest: if the fixture ever stops
+			// putting the malformed spelling into the table as a real route, the
+			// lookup starts doing the refusing again and the assertions below go
+			// back to proving nothing.
+			if _, ok := e.current()[bad]; !ok {
+				t.Fatalf("fixture is vacuous: %q is not a route key, so the route-table "+
+					"lookup would refuse it whatever the shape gate does", bad)
+			}
+			seed(t, e.cache, "a.example.com", "/x", "", "A")
+			seed(t, e.cache, bad, "/x", "", "B")
+
+			rec := httptest.NewRecorder()
+			e.ServeHTTP(rec, httptest.NewRequest("POST", "http://a.example.com/write", nil))
+
+			if !cached(e.cache, bad, "/x", "") {
+				t.Fatalf("Carlos-Purge-Host %q was honoured — it resolves to a real route "+
+					"with a matching app and account, so only validPurgeOverrideHost "+
+					"stands between this declaration and a purge", bad)
+			}
+			if !cached(e.cache, "a.example.com", "/x", "") {
+				t.Fatalf("Carlos-Purge-Host %q fell back to the serving host", bad)
+			}
+		})
+	}
+}
+
+// TestPurgeHostOverrideRefusedWhenTheServingRouteChangedSinceCapture — the
+// serving route is a value CAPTURED when the proxy was built, and a reload can
+// land between that capture and this response.
+//
+// The backend below re-stamps the serving route into a different account and
+// reloads the edge WHILE the request is in flight — the proxy running
+// ModifyResponse for this response still carries the pre-swap identity. That
+// stale identity must not be enough to authorise a cross-host purge: the edge
+// re-reads the serving host from e.current() and refuses when it has changed
+// or gone. Without that check the captured (tito, tenanta) still matches the
+// sibling, and the sibling is purged on the strength of an identity the box no
+// longer serves.
+func TestPurgeHostOverrideRefusedWhenTheServingRouteChangedSinceCapture(t *testing.T) {
+	var (
+		e    *Edge
+		reg  *registry.Registry
+		addr string
+	)
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// The route table moves under the in-flight request.
+		if err := reg.Upsert(registry.Route{
+			Host: "a.example.com", App: "tito", Account: "tenantb",
+			Kind: "instance", Addr: addr, Status: "ready",
+		}); err != nil {
+			t.Errorf("upsert during flight: %v", err)
+		}
+		if err := e.Reload(); err != nil {
+			t.Errorf("reload during flight: %v", err)
+		}
+		w.Header().Set("Carlos-Purge-Host", "b.example.com")
+		w.Header().Set("Carlos-Purge", "/x")
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(backend.Close)
+	addr = backend.Listener.Addr().String()
+	reg = openReg(t)
+	for _, h := range []string{"a.example.com", "b.example.com"} {
+		if err := reg.Upsert(registry.Route{
+			Host: h, App: "tito", Account: "tenanta",
+			Kind: "instance", Addr: addr, Status: "ready",
+		}); err != nil {
+			t.Fatalf("upsert %s: %v", h, err)
+		}
+	}
+	var err error
+	if e, err = New(reg, nil); err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	e.EnableCache(NewCache(DefaultCacheMaxEntries, DefaultCacheMaxBodyBytes))
+	seed(t, e.cache, "a.example.com", "/x", "", "A")
+	seed(t, e.cache, "b.example.com", "/x", "", "B")
+
+	rec := httptest.NewRecorder()
+	e.ServeHTTP(rec, httptest.NewRequest("POST", "http://a.example.com/write", nil))
+
+	if !cached(e.cache, "b.example.com", "/x", "") {
+		t.Fatal("the sibling was purged on the strength of a STALE captured identity — " +
+			"the serving route had already moved to another account")
+	}
+	if !cached(e.cache, "a.example.com", "/x", "") {
+		t.Fatal("the refused declaration fell back to the serving host")
+	}
+}
+
+// TestPurgeHostOverrideNonReadyRouteIsRefused — the override resolves against
+// e.current(), which Reload builds from READY routes only. A route that exists
+// in the registry but is still 'creating' (or has 'failed') is therefore not
+// nameable, and this pins that the ready-filter is load-bearing for the gate
+// rather than incidental: an unready route has no working backend, so purging
+// its cache would be acting on a tenancy the edge is not currently serving.
+func TestPurgeHostOverrideNonReadyRouteIsRefused(t *testing.T) {
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Carlos-Purge-Host", "creating.example.com")
+		w.Header().Set("Carlos-Purge", "/x")
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(backend.Close)
+	reg := openReg(t)
+	addr := backend.Listener.Addr().String()
+	if err := reg.Upsert(registry.Route{
+		Host: "a.example.com", App: "tito", Account: "tenanta",
+		Kind: "instance", Addr: addr, Status: "ready",
+	}); err != nil {
+		t.Fatalf("upsert serving: %v", err)
+	}
+	// Same app, same account: the ONLY thing wrong with it is that it is not
+	// ready, so it would sail through the tenancy check if Reload had let it in.
+	if err := reg.Upsert(registry.Route{
+		Host: "creating.example.com", App: "tito", Account: "tenanta",
+		Kind: "instance", Addr: addr, Status: "creating",
+	}); err != nil {
+		t.Fatalf("upsert sibling: %v", err)
+	}
+	e, err := New(reg, nil)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	e.EnableCache(NewCache(DefaultCacheMaxEntries, DefaultCacheMaxBodyBytes))
+	if _, ok := e.current()["creating.example.com"]; ok {
+		t.Fatal("fixture: the unready route reached the served map, so this proves nothing")
+	}
+	seed(t, e.cache, "a.example.com", "/x", "", "A")
+	seed(t, e.cache, "creating.example.com", "/x", "", "B")
+
+	rec := httptest.NewRecorder()
+	e.ServeHTTP(rec, httptest.NewRequest("POST", "http://a.example.com/write", nil))
+
+	if !cached(e.cache, "creating.example.com", "/x", "") {
+		t.Fatal("a registry route that is NOT ready was purged — Reload's ready-filter " +
+			"is what confines the override to hosts this edge actually serves")
 	}
 	if !cached(e.cache, "a.example.com", "/x", "") {
 		t.Fatal("the refused declaration fell back to the serving host")

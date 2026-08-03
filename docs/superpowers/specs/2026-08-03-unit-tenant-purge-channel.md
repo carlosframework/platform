@@ -563,6 +563,20 @@ it is the only boundary relaxed here.
   header redirects, it does not fan out.
 - **Naming your own host** is a no-op equivalent to omitting the header, so
   an app can emit it unconditionally from shared code.
+- **Never name either purge header in `Connection`.** `Connection` marks a
+  header hop-by-hop, and `net/http/httputil` deletes hop-by-hop headers
+  *before* the edge's response hook runs, so the edge never sees them. Naming
+  `Carlos-Purge` that way silently loses the declaration and nothing is
+  purged. Naming `Carlos-Purge-Host` is **worse than losing it**: the
+  `Carlos-Purge` line survives while its redirect is deleted, so the
+  declaration is silently **retargeted at the serving host** — a half-honoured
+  purge that clears the wrong host and looks like it worked, which is exactly
+  the outcome the all-or-nothing rule below exists to prevent. The edge cannot
+  refuse it: the evidence is destroyed before this code is reached, making the
+  mistake undetectable edge-side. This is therefore an obligation on the app,
+  pinned edge-side only as an assertion of today's stdlib behaviour
+  (`TestPurgeHostHeaderListedInConnectionRetargetsAtTheServingHost`), so that
+  a change in it is noticed rather than discovered in production.
 
 #### Validation — the rule, exactly
 
@@ -583,11 +597,31 @@ live from the current table.
 `App != ""` is part of the rule, not an implementation detail: a route with
 no App has no releases and no provable tenancy, so `"" == ""` is not an app
 match and two unrelated App-less routes on a box cannot purge each other.
-`Account == ""` *is* a legitimate value (the built-in `ops` account) and is
-compared as-is.
+`Account == ""` *is* a legitimate value — it is the built-in `ops` account —
+so the two account halves are compared through **`release.RouteAccount`**, the
+same resolver that decides which account's bucket keys a route's app lives
+under, and not as raw column bytes. An unset account, or a pre-multi-account
+name-shaped one (`"ops"`, an email address), resolves to `ops`; a route
+stamped `""` and a route stamped `"bab"` are therefore the same tenant here
+exactly as they already are everywhere else on the box. Comparing raw would
+never let a purge cross a *real* account boundary, but it would split one
+account in two and refuse a purge between two routes that provably share one
+key space — a live possibility on any box whose registry predates accounts.
+
+The captured serving identity is itself **re-checked against the live table**
+before any override is honoured. A reload can land between the capture and the
+response — the request is in flight, its proxy already resolved, while `carlos
+add` or an adopt re-stamps the row — so the edge re-reads the serving host from
+`e.current()` and refuses when it has left the table or its App/Account no
+longer match what was captured. Honouring an override on the strength of an
+identity the box no longer serves would purge a sibling for a tenancy that has
+expired; this is the all-or-nothing rule applied to the capture itself. Naming
+your own host is unaffected, and stays exactly equivalent to omitting the
+header.
 
 **Any failure discards the entire declaration** — unknown host, different
-app, different account, malformed value, more than one value. Targets and
+app, different account, malformed value, more than one value, a serving route
+that changed underneath the request. Targets and
 all, with **no fallback to the serving host**. A half-honoured purge is worse
 than a refused one: it clears something, so it looks like it worked, and the
 thing it cleared is not the thing that was stale. Every refusal is logged
@@ -602,6 +636,18 @@ remote party cannot grow the counter map).
   including when the edge has no cache at all, and including when there is no
   `Carlos-Purge` beside it. The 1xx and trailer carve-outs in §6.1 apply
   identically and for the same reason.
+
+  One consequence of those carve-outs is **new to this header**. A
+  `Carlos-Purge-Host` declared on a 103 Early Hints block, or in a trailer, is
+  neither honoured nor stripped, so it can reach the client — and what it
+  discloses is a **sibling hostname**, where §6.1's header could only ever
+  disclose paths. The hostname is necessarily one of the app's own: the
+  validation rule above means an app has no way to name a host outside its own
+  app and account, so the leak is bounded to the tenant's own topology, which a
+  client can already observe in links and redirects. This is **accepted, not
+  fixed**, on exactly the rationale §6.1 gives for the carve-out: the fix is a
+  ResponseWriter wrapper on a path that deliberately hands the raw writer to the
+  stdlib, and re-opening that class costs more than the disclosure does.
 - It is **scrubbed off every proxied request** in *both* `Rewrite` funcs
   (unix and TCP), exactly like `Carlos-Purge`, and it is Critical for the
   same reason: an app that reflects request headers would launder a
@@ -748,6 +794,38 @@ privileges.**
     rate-limited; and an override resolves against a sibling added by a
     `Reload` that happened after the serving proxy was built. Every one of
     these was red-proven before the implementation landed.
+
+    Added in review:
+
+    - **The malformed-shape table is proven non-vacuous.** The twelve shapes
+      above are all absent from their fixture's route table, so the
+      `e.current()` lookup refuses every one of them even with the shape gate
+      deleted — the table passes with `validPurgeOverrideHost` replaced by
+      `return true`. `…MalformedShapesRefusedEvenAsRealRouteKeys` puts the two
+      shapes a route table can genuinely contain (`B.example.com`,
+      `b.example.com:8443` — nothing validates a host column) *into* the table
+      as real routes with a matching app and account, so the lookup succeeds
+      and the tenancy check passes and only the gate can refuse them. It goes
+      red under that same mutation, and carries a guard that fails loudly if
+      the fixture ever stops being non-vacuous.
+    - **Account comparison** (`…AccountIsResolvedNotComparedRaw`) — a serving
+      route with `Account: ""` and a sibling with `Account: "bab"`, same app,
+      is **honoured**: both resolve to `ops` through `release.RouteAccount`.
+      Red against the raw comparison. Note the fixture accounts elsewhere in
+      this suite must be valid sqids (`^[a-z]{3,16}$`), or a "different
+      account" test resolves both sides to `ops` and asserts nothing.
+    - **Stale capture** (`…RefusedWhenTheServingRouteChangedSinceCapture`) —
+      the backend re-stamps the serving route into another account and reloads
+      the edge *while the request is in flight*; the override is refused and
+      neither host is purged.
+    - **Non-ready sibling** (`…NonReadyRouteIsRefused`) — a route in the
+      registry with `Status: "creating"`, same app and account, is not
+      nameable, pinning `Reload`'s ready-filter as load-bearing for the gate.
+    - **The `Connection` footgun** (`…ListedInConnectionRetargetsAtTheServingHost`)
+      — asserts *today's* behaviour rather than fixing it: with
+      `Connection: Carlos-Purge-Host` the serving host **is** purged and the
+      override host is **not**. Not red-provable (it pins existing stdlib
+      behaviour); it exists so that a change in it screams.
 
 ## 9. Deliberately not built
 

@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/carlosframework/platform/internal/registry"
+	"github.com/carlosframework/platform/internal/release"
 )
 
 // PurgeHeader is the response header an app sets to invalidate its OWN
@@ -109,6 +110,18 @@ const PurgeHeader = "Carlos-Purge"
 //     inbound (scrubInboundPurgeHeader). Reflection matters here for exactly
 //     the reason it matters for Carlos-Purge: a cross-host purge within one
 //     app is still a purge an outsider must not be able to trigger.
+//   - An app must NEVER name EITHER purge header in the response's Connection
+//     header, and naming this one is the worse of the two. Connection marks a
+//     header hop-by-hop, and net/http/httputil deletes hop-by-hop headers
+//     BEFORE ModifyResponse runs, so the edge never sees it. For Carlos-Purge
+//     that silently loses the declaration and nothing is purged. For
+//     Carlos-Purge-Host the Carlos-Purge line SURVIVES while its redirect is
+//     deleted, so the declaration is silently RETARGETED at the serving host —
+//     a half-honoured purge of exactly the kind the all-or-nothing rule above
+//     exists to prevent, except that the edge cannot refuse it, because the
+//     evidence was destroyed before this package was called. It clears the
+//     wrong host and looks like it worked. Pinned by
+//     TestPurgeHostHeaderListedInConnectionRetargetsAtTheServingHost.
 //
 // # Non-goal, permanently
 //
@@ -337,7 +350,27 @@ func (e *Edge) resolvePurgeHost(rt registry.Route, declared []string) (string, b
 	}
 	// e.current(), not a captured map: the route table is live, and a sibling
 	// added after this proxy was built must still validate.
-	up, ok := e.current()[host]
+	cur := e.current()
+	// The SERVING side is a value captured when this proxy was built, and a
+	// reload can land between that capture and this response — the request is
+	// in flight, its proxy already resolved, while `carlos add` or an adopt
+	// re-stamps the row. Re-read it: if the serving host has left the table, or
+	// its App/Account no longer match what was captured, the tenancy this
+	// declaration would be validated against is one the edge no longer serves,
+	// and honouring it would purge a sibling on the strength of an identity
+	// that has expired. Refuse instead — the all-or-nothing rule applied to the
+	// capture itself.
+	//
+	// Only genuine cross-host overrides reach here: naming your own host
+	// returned above, and stays exactly equivalent to omitting the header.
+	if live, ok := cur[rt.Host]; !ok || live.route.App != rt.App ||
+		release.RouteAccount(live.route) != release.RouteAccount(rt) {
+		e.logPurgeIssue("override-stale", rt.Host, fmt.Sprintf(
+			"%s declared Carlos-Purge-Host %q, but the serving route changed or left the route table while the request was in flight — the whole purge declaration is ignored",
+			rt.Host, truncateForLog(host)))
+		return "", false
+	}
+	up, ok := cur[host]
 	if !ok {
 		e.logPurgeIssue("override-unknown", rt.Host, fmt.Sprintf(
 			"%s declared Carlos-Purge-Host %q, which is not a route this edge serves — the whole purge declaration is ignored",
@@ -347,9 +380,18 @@ func (e *Edge) resolvePurgeHost(rt registry.Route, declared []string) (string, b
 	// App AND Account, both, and App must be a real one: a route with no App
 	// has no releases and no provable tenancy, so ""=="" is not a match — two
 	// unrelated App-less routes on one box must not be able to purge each
-	// other. Account "" IS a legitimate value (the built-in "ops" account), so
-	// it is compared as-is.
-	if rt.App == "" || up.route.App != rt.App || up.route.Account != rt.Account {
+	// other.
+	//
+	// Account is compared through release.RouteAccount, not raw, because that
+	// is how the rest of the platform resolves a route's account — it is the
+	// sqid that keys the app's bucket objects. An unset account column, or a
+	// pre-multi-account name-shaped one, resolves to the built-in ops account,
+	// so a route stamped "" and a route stamped "bab" are the SAME tenant
+	// everywhere else on this box. A raw comparison never lets a purge cross a
+	// real account boundary, but it does split one account in two and refuse a
+	// purge between two routes that demonstrably share one key space.
+	if rt.App == "" || up.route.App != rt.App ||
+		release.RouteAccount(up.route) != release.RouteAccount(rt) {
 		e.logPurgeIssue("override-tenancy", rt.Host, fmt.Sprintf(
 			"%s (app %q, account %q) declared Carlos-Purge-Host %q, which belongs to app %q, account %q — a purge never crosses an app or account boundary; the whole declaration is ignored",
 			rt.Host, rt.App, rt.Account, truncateForLog(host), up.route.App, up.route.Account))
@@ -367,7 +409,11 @@ func (e *Edge) resolvePurgeHost(rt registry.Route, declared []string) (string, b
 // them down to it is how a purge lands somewhere its author did not name.
 // Uppercase is refused rather than folded because the map lookup below is
 // byte-exact — folding would honour a spelling the route table never used, and
-// refusing keeps the honoured set identical to the set of literal route keys.
+// refusing keeps the honoured set identical to the set of LOWERCASE literal
+// route keys. A route key that does carry an uppercase byte is therefore
+// unreachable by override at all: it can never be named here, only served.
+// That is fail-closed and accepted — the failure is a purge that does not
+// happen, not one that lands somewhere unnamed.
 //
 // It is a blocklist rather than a hostname allowlist deliberately: an unusual
 // but genuine route key (a punycode label, a trailing-dot-free IDN form) must
