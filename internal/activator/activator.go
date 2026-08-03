@@ -686,6 +686,19 @@ func (a *Service) beginStopLocked(e *actEntry) {
 	go a.stop(e)
 }
 
+// Owns reports whether host has a live entry in ANY state — waking,
+// awake, or stopping. This is the external-socket advisory's predicate
+// (issue #17): while an entry exists, whatever is serving the host's
+// socket is this activator's own child — possibly still binding its
+// listener, or draining SIGTERM — so any-state presence, not awake-only,
+// is what keeps the advisory from calling the activator's own children
+// strays.
+func (a *Service) Owns(host string) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.entries[host] != nil
+}
+
 // Bounce initiates a graceful stop of host's RUNNING instance so that
 // its next wake — the next request, or its schedule — respawns it with
 // a freshly composed environment. This is config delivery's restart
