@@ -214,3 +214,52 @@ func SetSecret(ctx context.Context, s release.Store, acct, app string, sealed ma
 func Unset(ctx context.Context, s release.Store, acct, app string, keys []string) (int, error) {
 	return apply(ctx, s, acct, app, DefaultBundle, nil, keys)
 }
+
+// SetExecDelivery writes (`file`) or clears (`""`) the default bundle's
+// exec_delivery field — issue #18's TCP-addr exec route opt-in (see
+// Manifest.ExecDelivery) — via the same CAS read-modify-write path
+// SetEnv/SetSecret/Unset use. value must be ValidExecDelivery; anything
+// else is refused here, before it ever reaches the bucket, mirroring
+// applyAt's var-name/var-value validation.
+//
+// APP-LEVEL ONLY, structurally: unlike apply's applyAt generalization,
+// there is no environment-scoped variant of this function — it always
+// writes Key(acct, app), never EnvironmentKey(acct, app, name). A named
+// environment's manifest is never a valid place for this field (Manifest.
+// ExecDelivery's doc comment has the "config-that-lies" rationale); the
+// CLI's -environment flag is refused before it can reach here at all
+// (appconfig_cli.go's runEnvExecDelivery).
+//
+// Turning the field off (value == "") against an app with no default
+// bundle at all is refused, not silently turned into a create — the same
+// "unset-only against a nonexistent object" refusal applyAt documents, for
+// the same reason: minting an empty bundle just to hold an absent flag
+// would satisfy `carlos route -environment`'s existence rail and Sync's
+// "configured, then fully unset" state for nothing the operator asked for.
+func SetExecDelivery(ctx context.Context, s release.Store, acct, app, value string) error {
+	if !release.ValidAccount(acct) {
+		return fmt.Errorf("config: invalid account %q", acct)
+	}
+	if !release.ValidApp(app) {
+		return fmt.Errorf("config: invalid app %q", app)
+	}
+	if !ValidExecDelivery(value) {
+		return fmt.Errorf("config: invalid exec_delivery %q — want %q or \"\" (off)", value, ExecDeliveryFile)
+	}
+	key := Key(acct, app)
+	m, etag, found, err := getForWriteAt(ctx, s, key, app)
+	if err != nil {
+		return err
+	}
+	if !found && value == "" {
+		return fmt.Errorf("config: %s has no default bundle — nothing to turn off", app)
+	}
+	m.ExecDelivery = value
+	m.Schema, m.App = 1, app
+	raw, err := json.MarshalIndent(m, "", "  ")
+	if err != nil {
+		return err
+	}
+	_, err = s.Put(ctx, key, raw, etag)
+	return err
+}
