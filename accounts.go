@@ -403,18 +403,20 @@ func putOverwrite(ctx context.Context, s release.Store, key string, body []byte)
 // most dangerous decision the verb makes.
 //
 // Once this binary is adopted, every ship and promote writes to the
-// account-qualified keys and every read resolves qualified-first — so an app
-// that has not been migrated yet ends up with objects at BOTH prefixes, and
-// its LEGACY pointer goes stale the first time anyone deploys. Copying the
-// legacy prefix at that point would move a stale pointer into the new
-// account, lose every post-adopt release, and let the next agent tick
-// silently downgrade the app to a pre-adopt build.
+// account-qualified keys — so an app that was half-migrated when the
+// accounts build landed has objects at BOTH prefixes, and its LEGACY pointer
+// went stale the first time anyone deployed. Copying the legacy prefix at
+// that point would move a stale pointer into the new account, lose every
+// post-adopt release, and let the next agent tick silently downgrade the app
+// to a pre-adopt build.
 //
-// So the default source is not a prefix but the same PER-KEY PRECEDENCE the
-// runtime uses (release.GetWithFallback): for each relative key, the
-// ops-qualified object wins, and legacy-only objects still come across so no
-// rollback target is lost. `-from` overrides it with a single explicit
-// prefix, for moving between two non-ops accounts.
+// So the default source is not a prefix but a PER-KEY PRECEDENCE: for each
+// relative key, the ops-qualified object wins, and legacy-only objects still
+// come across so no rollback target is lost. (That precedence outlived the
+// read-fallback it was modelled on — the runtime resolves qualified keys only
+// now, but the buckets this verb repairs are exactly the ones with objects
+// under both.) `-from` overrides it with a single explicit prefix, for moving
+// between two non-ops accounts.
 //
 // Returns the copies to make and the account the app is being moved FROM (for
 // the post-copy verification).
@@ -487,7 +489,7 @@ func migrationPlan(ctx context.Context, store release.Store, app, from, to, dst 
 	}
 
 	// Qualified first, then legacy for anything it did not cover — the
-	// per-key precedence GetWithFallback applies on every read.
+	// per-key precedence described above.
 	seen := map[string]bool{}
 	var out []copyOp
 	for _, k := range opsKeys {
@@ -532,16 +534,17 @@ func verifyMigratedPointers(ctx context.Context, store release.Store, app, srcAc
 		if err != nil {
 			log.Fatalf("accounts migrate: verify %s: %v", key, err)
 		}
-		// What a reader on the OLD account resolves right now, by the same
-		// precedence the runtime uses. A legacy source has no qualified key at
-		// all, so both halves of the fallback are the legacy one — passing the
+		// What the OLD account still holds, by this verb's own per-key
+		// precedence — the migration's explicit read of the legacy space,
+		// which outlives the retired runtime fallback. A legacy source has no
+		// qualified key at all, so both halves are the legacy one: passing the
 		// sentinel to ChannelKey would build apps/legacy/… and quietly depend
 		// on that never existing.
 		srcKey := release.ChannelKey(srcAcct, app, channel)
 		if srcAcct == release.LegacySource {
 			srcKey = release.LegacyChannelKey(app, channel)
 		}
-		want, _, _, err := release.GetWithFallback(ctx, store,
+		want, _, _, err := release.GetMigrationSource(ctx, store,
 			srcKey, release.LegacyChannelKey(app, channel))
 		if err != nil {
 			log.Fatalf("accounts migrate: verify: re-read %s/%s at the source: %v", app, channel, err)

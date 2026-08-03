@@ -1122,11 +1122,13 @@ func (s *Server) handleNewApp(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
 	// The account's own prefix, plus — for ops only — the legacy unqualified
-	// one an unmigrated app's objects are still at. Missing the legacy prefix
-	// would hand out a name whose releases already exist, which is precisely
-	// the "orphan bucket objects" case this check was added for. For a
-	// non-ops account the legacy prefix belongs to somebody else's app and
-	// must NOT block the name.
+	// one an unmigrated app's objects are still at. This one legacy read
+	// OUTLIVES the retired read-fallback, and deliberately: it is explicit
+	// rather than a resolution path, and a name whose legacy objects still
+	// exist is not free. Handing it out would put a stranger's app in the way
+	// of the `accounts migrate -from legacy` that is still owed to those
+	// objects. For a non-ops account the legacy prefix belongs to somebody
+	// else's app and must NOT block the name.
 	prefixes := []string{release.AppPrefix(acct.Sqid, name)}
 	if acct.ID == OpsAccountID {
 		prefixes = append(prefixes, release.LegacyAppPrefix(name))

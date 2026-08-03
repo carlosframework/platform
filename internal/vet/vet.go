@@ -64,9 +64,7 @@ func Check(ctx context.Context, s release.Store, pub ed25519.PublicKey, acct, ap
 	platform := runtime.GOOS + "-" + runtime.GOARCH
 	for _, k := range keys {
 		a := m.Artifacts[k]
-		b, _, _, err := release.GetWithFallback(ctx, s,
-			release.ArtifactKey(acct, app, version, a.File),
-			release.LegacyArtifactKey(app, version, a.File))
+		b, _, err := release.GetQualified(ctx, s, release.ArtifactKey(acct, app, version, a.File))
 		if err != nil {
 			problems = append(problems, fmt.Sprintf("artifact %s (%s): %v", k, a.File, err))
 			continue
