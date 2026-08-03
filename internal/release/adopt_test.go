@@ -1,11 +1,17 @@
 package release
 
 import (
+	"bytes"
 	"context"
+	"crypto/ed25519"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/carlosframework/platform/internal/registry"
 )
@@ -369,4 +375,250 @@ func TestPassFilterOnlyTouchesRoutesExtraAccepts(t *testing.T) {
 	if v, _ := LiveVersion(opt, "stable.example.com"); v != "" {
 		t.Errorf("stable.example.com live = %q, want unmoved — PassFilter must not touch a route extra rejects", v)
 	}
+}
+
+// writeBackdatedPointer signs and writes a channel pointer with an arbitrary
+// PromotedAt, bypassing Promote/signPointer's own "stamp now" behavior — the
+// only way to get an EXPIRED canary pointer into a store under test, since
+// every public promotion path stamps the real clock. Kept in this internal
+// test package (never exported) precisely because forging a pointer's lease
+// is not something production code should ever be able to do.
+func writeBackdatedPointer(t *testing.T, s Store, priv ed25519.PrivateKey, acct, app, channel, version string, promotedAt time.Time) {
+	t.Helper()
+	p := &ChannelPointer{Schema: 1, App: app, Channel: channel, Version: version, PromotedAt: promotedAt}
+	payload, err := json.MarshalIndent(p, "", "  ")
+	if err != nil {
+		t.Fatalf("marshal backdated pointer: %v", err)
+	}
+	b64 := base64.StdEncoding.EncodeToString(payload)
+	sig := ed25519.Sign(priv, []byte(b64))
+	wrapper, err := json.MarshalIndent(signedWrapper{
+		Payload: b64, Sig: base64.StdEncoding.EncodeToString(sig),
+	}, "", "  ")
+	if err != nil {
+		t.Fatalf("marshal backdated wrapper: %v", err)
+	}
+	if _, err := s.Put(context.Background(), ChannelKey(acct, app, channel), wrapper, ""); err != nil {
+		t.Fatalf("write backdated pointer: %v", err)
+	}
+}
+
+// TestPassAdoptsAnExpiredCanary pins spec §5's core promise: expiry is
+// VISIBILITY, not enforcement. A canary/* route whose pointer is well past
+// CanaryTTL must still adopt exactly like a fresh one — nothing about
+// expiry may block a repoint, a restart, or a rollback/promote (the same
+// signed-pointer plumbing every other channel uses; expiry checks nothing
+// about the ladder or the CAS path).
+func TestPassAdoptsAnExpiredCanary(t *testing.T) {
+	s := NewDirStore(t.TempDir())
+	ctx := context.Background()
+	priv, pub := testKeys(t)
+	opt := t.TempDir()
+	reg := testRegistry(t)
+
+	shipRelease(t, s, "bab", "myapp", "v1", adoptPlatform, []byte("build one"))
+	writeBackdatedPointer(t, s, priv, "bab", "myapp", "canary/x", "v1",
+		time.Now().Add(-(CanaryTTL + 30*24*time.Hour))) // long expired
+	addRoute(t, reg, "old-canary.example.com", "myapp", "canary/x", false)
+
+	var restarted []string
+	restart := func(host string) error { restarted = append(restarted, host); return nil }
+	if err := Pass(ctx, reg, s, pub, opt, restart); err != nil {
+		t.Fatalf("Pass: %v", err)
+	}
+
+	if v, _ := LiveVersion(opt, "old-canary.example.com"); v != "v1" {
+		t.Fatalf("an expired canary route did not adopt: live = %q, want v1", v)
+	}
+	if len(restarted) != 1 || restarted[0] != "old-canary.example.com" {
+		t.Fatalf("an expired canary route was not restarted: restarted = %v", restarted)
+	}
+	rt, err := reg.Get("old-canary.example.com")
+	if err != nil || rt == nil || rt.Version != "v1" {
+		t.Fatalf("registry version after adopting an expired canary = %+v, %v", rt, err)
+	}
+
+	// Promotion off (or onto) an expired canary channel is unaffected too —
+	// expiry is computed from PromotedAt at read time, never stored, so
+	// nothing about a pointer's own expiry state can gate a write to it.
+	shipRelease(t, s, "bab", "myapp", "v2", adoptPlatform, []byte("build two"))
+	if err := Promote(ctx, s, priv, "bab", "myapp", "canary/x", "v2"); err != nil {
+		t.Fatalf("promoting a new version onto an expired canary channel: %v", err)
+	}
+	p, err := Channel(ctx, s, pub, "bab", "myapp", "canary/x")
+	if err != nil {
+		t.Fatalf("Channel after re-promoting an expired canary: %v", err)
+	}
+	if p.Version != "v2" {
+		t.Fatalf("channel = %q after promote, want v2", p.Version)
+	}
+	// And the re-promotion refreshed the lease — CanaryExpired.go's whole
+	// point: an actively-updated canary never expires.
+	if CanaryExpired(p, time.Now()) {
+		t.Error("re-promoting an expired canary must refresh its lease, not leave it expired")
+	}
+}
+
+// TestPassFilterDoesNotNagWithoutTheOption pins the fast-loop half of the
+// nag's scoping (2026-08-03 review): internal/host/agent.go's canaryAdoptLoop
+// calls PassFilter every 2-3 seconds for canary/* routes only, and NEVER
+// passes NagExpiredCanaries — so an expired canary that is sitting still
+// must produce ZERO nag lines from that path, not one every few seconds.
+// This is PassFilter called exactly the way canaryAdoptLoop calls it (no
+// options) against the same expired fixture TestPassAdoptsAnExpiredCanary
+// uses.
+func TestPassFilterDoesNotNagWithoutTheOption(t *testing.T) {
+	s := NewDirStore(t.TempDir())
+	ctx := context.Background()
+	priv, pub := testKeys(t)
+	opt := t.TempDir()
+	reg := testRegistry(t)
+
+	shipRelease(t, s, "bab", "myapp", "v1", adoptPlatform, []byte("build one"))
+	writeBackdatedPointer(t, s, priv, "bab", "myapp", "canary/x", "v1",
+		time.Now().Add(-(CanaryTTL + 30*24*time.Hour)))
+	addRoute(t, reg, "old-canary.example.com", "myapp", "canary/x", false)
+
+	var buf bytes.Buffer
+	withCapturedStdout(t, &buf, func() {
+		if err := PassFilter(ctx, reg, s, pub, opt, func(string) error { return nil }, isCanaryTestRoute); err != nil {
+			t.Fatalf("PassFilter: %v", err)
+		}
+	})
+	if strings.Contains(buf.String(), "expired") {
+		t.Errorf("PassFilter without NagExpiredCanaries printed a nag line:\n%s", buf.String())
+	}
+}
+
+// TestPassNagsOncePerExpiredCanaryRoute pins the root path's half: RunAdopt
+// (carlos-adopt.service, hourly) passes NagExpiredCanaries(os.Stdout) to
+// Pass, and that call must print ONE nag line PER EXPIRED CANARY ROUTE it
+// sees — not one per hourly pass regardless of how many routes follow the
+// expired channel. Three routes (two awake, one hibernating — the awake and
+// hibernating lists are walked separately in Pass/PassFilter, so this is
+// also the regression test for "hibernating routes get skipped" and
+// "a route is visited twice") on ONE expired canary channel must produce
+// exactly three lines, each naming its own host.
+//
+// (2026-08-03 review, MINOR 6: this test used to be named
+// TestPassNagsExactlyOnceWithTheOption and only ever exercised one route,
+// so "not once per host revisit" was asserted by name only, never proven.)
+func TestPassNagsOncePerExpiredCanaryRoute(t *testing.T) {
+	s := NewDirStore(t.TempDir())
+	ctx := context.Background()
+	priv, pub := testKeys(t)
+	opt := t.TempDir()
+	reg := testRegistry(t)
+
+	shipRelease(t, s, "bab", "myapp", "v1", adoptPlatform, []byte("build one"))
+	writeBackdatedPointer(t, s, priv, "bab", "myapp", "canary/x", "v1",
+		time.Now().Add(-(CanaryTTL + 30*24*time.Hour)))
+	addRoute(t, reg, "awake-a.example.com", "myapp", "canary/x", false)
+	addRoute(t, reg, "awake-b.example.com", "myapp", "canary/x", false)
+	addRoute(t, reg, "sleepy.example.com", "myapp", "canary/x", true)
+
+	var buf bytes.Buffer
+	if err := Pass(ctx, reg, s, pub, opt, func(string) error { return nil }, NagExpiredCanaries(&buf)); err != nil {
+		t.Fatalf("Pass: %v", err)
+	}
+	out := buf.String()
+	if got := strings.Count(out, "expired"); got != 3 {
+		t.Errorf("nag lines containing \"expired\" = %d, want exactly 3 (one per route, awake and hibernating alike):\n%s", got, out)
+	}
+	for _, host := range []string{"awake-a.example.com", "awake-b.example.com", "sleepy.example.com"} {
+		if !strings.Contains(out, host) {
+			t.Errorf("nag output does not name %s:\n%s", host, out)
+		}
+	}
+}
+
+// TestNagReportsTimePastTTLNotTotalAge pins the 2026-08-03 review's
+// IMPORTANT 2 fix: the nag must report how long PAST CanaryTTL a canary is,
+// not its total age. A pointer promoted CanaryTTL+1h ago has been EXPIRED
+// for about an hour, not 169 hours (7 days 1 hour, its total age) — the
+// second number is real but answers a different question, and printing it
+// under "has been expired" is the bug the review caught. It must also
+// disagree with nothing the console shows for the same pointer
+// (internal/console/ladder_test.go's TestLadderExpiredCanaryIsBadgedWithAge
+// exercises the same release.CanaryAge/FormatCanaryAge pair).
+func TestNagReportsTimePastTTLNotTotalAge(t *testing.T) {
+	s := NewDirStore(t.TempDir())
+	ctx := context.Background()
+	priv, pub := testKeys(t)
+	opt := t.TempDir()
+	reg := testRegistry(t)
+
+	shipRelease(t, s, "bab", "myapp", "v1", adoptPlatform, []byte("build one"))
+	writeBackdatedPointer(t, s, priv, "bab", "myapp", "canary/x", "v1",
+		time.Now().Add(-(CanaryTTL + time.Hour)))
+	addRoute(t, reg, "old-canary.example.com", "myapp", "canary/x", false)
+
+	var buf bytes.Buffer
+	if err := Pass(ctx, reg, s, pub, opt, func(string) error { return nil }, NagExpiredCanaries(&buf)); err != nil {
+		t.Fatalf("Pass: %v", err)
+	}
+	out := buf.String()
+	if !strings.Contains(out, "1h") {
+		t.Errorf("nag does not say 1h (time past TTL) for a canary expired ~1h ago:\n%s", out)
+	}
+	if strings.Contains(out, "169h") {
+		t.Errorf("nag reports total age (169h) instead of time past TTL:\n%s", out)
+	}
+}
+
+// TestPassDoesNotNagAFreshCanaryEvenWithTheOption: the option opts a CALL
+// into nagging; it does not turn every canary into a nag target. A fresh
+// canary must stay silent whether or not NagExpiredCanaries is set.
+func TestPassDoesNotNagAFreshCanaryEvenWithTheOption(t *testing.T) {
+	s := NewDirStore(t.TempDir())
+	ctx := context.Background()
+	priv, pub := testKeys(t)
+	opt := t.TempDir()
+	reg := testRegistry(t)
+
+	shipRelease(t, s, "bab", "myapp", "v1", adoptPlatform, []byte("build one"))
+	if err := Promote(ctx, s, priv, "bab", "myapp", "canary/x", "v1"); err != nil {
+		t.Fatalf("Promote: %v", err)
+	}
+	addRoute(t, reg, "fresh-canary.example.com", "myapp", "canary/x", false)
+
+	var buf bytes.Buffer
+	if err := Pass(ctx, reg, s, pub, opt, func(string) error { return nil }, NagExpiredCanaries(&buf)); err != nil {
+		t.Fatalf("Pass: %v", err)
+	}
+	if strings.Contains(buf.String(), "expired") {
+		t.Errorf("a freshly-promoted canary produced a nag line:\n%s", buf.String())
+	}
+}
+
+// isCanaryTestRoute mirrors host.isCanaryRoute (unexported, different
+// package) for the one fast-loop-shaped test above that needs a canary-only
+// filter without importing internal/host.
+func isCanaryTestRoute(rt registry.Route) bool { return strings.HasPrefix(rt.Channel, "canary/") }
+
+// withCapturedStdout redirects os.Stdout to buf for the duration of fn —
+// used ONLY to prove PassFilter's default (no NagExpiredCanaries) path
+// prints nothing canary-related even via the package's ordinary fmt.Printf
+// progress lines, which is the honest thing to assert against (adoptHost's
+// other progress lines still go to os.Stdout; NagExpiredCanaries is what
+// redirects the NAG line specifically to an injected writer instead).
+func withCapturedStdout(t *testing.T, buf *bytes.Buffer, fn func()) {
+	t.Helper()
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("os.Pipe: %v", err)
+	}
+	orig := os.Stdout
+	os.Stdout = w
+	defer func() { os.Stdout = orig }()
+
+	done := make(chan struct{})
+	go func() {
+		buf.ReadFrom(r)
+		close(done)
+	}()
+
+	fn()
+	w.Close()
+	<-done
 }

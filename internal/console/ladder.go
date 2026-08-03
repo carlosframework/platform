@@ -19,6 +19,11 @@ package console
 // and prodWiredCanaryHosts below answers "production" from that AND from
 // which host is the app's apex: the environment says what glue a canary is
 // wired to, the apex says whether it is in front of everybody.
+//
+// canaryExpiry answers a different question (spec §5 "Canaries expire"):
+// not whether a canary is dangerous, but whether it has been sitting there
+// so long it stopped being a canary and became infrastructure nobody
+// remembers deploying. Visibility only — an expired canary keeps serving.
 
 import (
 	"sort"
@@ -73,6 +78,15 @@ type LadderRoute struct {
 	// environment as one of the app's stable routes, OR sitting on the app's
 	// apex host. See prodWiredCanaryHosts for why it is both.
 	ProdWired bool
+	// Expired is whether this route's canary/* channel has outlived
+	// release.CanaryTTL, measured from the pointer's own PromotedAt (spec
+	// §5 "Canaries expire"). Always false for a non-canary route. Visibility
+	// only: an expired canary keeps serving, keeps adopting and stays
+	// promotable — this badges it, nothing more.
+	Expired bool
+	// ExpiredFor is how long past the TTL the channel is, formatted for a
+	// human ("9d", "6h") — valid only when Expired is true.
+	ExpiredFor string
 }
 
 // LadderStep is the move from one rung to the one above it.
@@ -107,16 +121,20 @@ var gates = map[string]string{
 // lists it. A host following a rung channel that has no pointer DOES appear,
 // as an error line: a host serving nothing is exactly the kind of thing this
 // section exists to stop being invisible.
-func assembleLadder(channels []ChannelView, routes []RouteView) []LadderRung {
+func assembleLadder(channels []ChannelView, routes []RouteView, now time.Time) []LadderRung {
 	prod := prodWiredCanaryHosts(routes)
+	expiredFor := canaryExpiry(channels, now)
 	byChannel := map[string][]LadderRoute{}
 	for _, rt := range routes {
 		rung, ok := release.Rung(rt.Channel)
+		age := expiredFor[rt.Channel]
 		byChannel[rt.Channel] = append(byChannel[rt.Channel], LadderRoute{
 			Host:        rt.Host,
 			Environment: rt.Environment,
 			Canary:      ok && rung == release.RungCanary,
 			ProdWired:   prod[rt.Host],
+			Expired:     age != "",
+			ExpiredFor:  age,
 		})
 	}
 	entries := map[string][]LadderChannel{}
@@ -247,6 +265,44 @@ func prodWiredCanaryHosts(routes []RouteView) map[string]bool {
 		if stableEnvs[rt.Environment] || rt.Host == apex {
 			out[rt.Host] = true
 		}
+	}
+	return out
+}
+
+// canaryExpiry maps each canary/* channel with a readable pointer to how
+// long past release.CanaryTTL it is, formatted for a human — spec §5
+// "Canaries expire". A channel that has not (yet) expired, or whose pointer
+// carries an Err (assembleChannels degraded it to one bad row already), is
+// simply absent from the map, which is exactly what LadderRoute.Expired
+// reads as false.
+//
+// Built once per ladder assembly, keyed by channel name rather than host,
+// because expiry is a property of the CHANNEL's PromotedAt — every route
+// following the same canary shares one answer, computed once rather than
+// re-derived per host.
+//
+// Formatting goes through release.CanaryAge + release.FormatCanaryAge —
+// the SAME pair the adopt pass's nag calls (internal/release/adopt.go) —
+// rather than computing a duration here and rendering it locally. That used
+// to be two independent implementations that quietly disagreed by exactly
+// CanaryTTL (2026-08-03 review, IMPORTANT 2): sharing the formatter is what
+// makes "the nag and the badge cannot drift apart" a structural fact
+// instead of a coincidence two people have to keep re-verifying.
+func canaryExpiry(channels []ChannelView, now time.Time) map[string]string {
+	out := map[string]string{}
+	for _, cv := range channels {
+		if cv.Err != "" {
+			continue
+		}
+		// A synthetic pointer carrying only the two fields release.CanaryExpired
+		// reads: the channel's name (so it recognizes canary/*) and the
+		// promotion timestamp ChannelView already carries. No pointer re-read —
+		// expiry is computed from data the console already has in hand.
+		ptr := &release.ChannelPointer{Channel: cv.Name, PromotedAt: cv.PromotedAt}
+		if !release.CanaryExpired(ptr, now) {
+			continue
+		}
+		out[cv.Name] = release.FormatCanaryAge(release.CanaryAge(ptr, now))
 	}
 	return out
 }

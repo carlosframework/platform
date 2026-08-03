@@ -635,6 +635,113 @@ func TestFleetAdoptionWorstOf(t *testing.T) {
 // number says SOMETHING is not adopting, the boxes table says which label —
 // without it, an operator reading "not running" on a two-box fleet has to go
 // SSH into both to find out where the dead timer is.
+// ---- Pipelines Task: canary TTL (spec §5 "Canaries expire") ---------------
+
+// TestExpiredCanariesUnknownIsANull mirrors TestAdoptionUnknownIsANull: a box
+// whose probe never resolved its canary channel pointers (e.g. no deployment
+// store configured) publishes null, exactly like every other unmeasured
+// quantity here. A default 0 would read as "no expired canaries on this
+// box" when the honest answer is "this box couldn't check" — precisely the
+// reassuring-wrong-answer failure the rest of this package refuses to make.
+func TestExpiredCanariesUnknownIsANull(t *testing.T) {
+	b := status.CollectBox(nil, status.Probes{MachineID: "m"}, time.Now()) // nil ExpiredCanaries
+	if b.ExpiredCanaries != nil {
+		t.Errorf("expired_canaries = %v, want null — an unasked question is not a healthy answer", *b.ExpiredCanaries)
+	}
+	for _, want := range []int{0, 3} {
+		got := status.CollectBox(nil, status.Probes{MachineID: "m", ExpiredCanaries: &want}, time.Now()).ExpiredCanaries
+		if got == nil || *got != want {
+			t.Errorf("ExpiredCanaries=%d: expired_canaries = %v, want %d", want, got, want)
+		}
+	}
+}
+
+// TestFleetExpiredCanariesSums proves the fleet-wide count is the sum across
+// boxes when every box's own count is known — the aggregate an operator
+// actually wants ("how many expired canaries are running anywhere"), not a
+// per-box worst-of.
+func TestFleetExpiredCanariesSums(t *testing.T) {
+	s := teststore(t)
+	now := time.Now()
+	two, one := 2, 1
+	for _, b := range []status.Box{
+		status.CollectBox(nil, status.Probes{MachineID: "a", ExpiredCanaries: &two}, now),
+		status.CollectBox(nil, status.Probes{MachineID: "b", ExpiredCanaries: &one}, now),
+	} {
+		if err := status.WriteBox(context.Background(), s, b); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f, err := status.BuildFleet(context.Background(), s, nil, now, 5*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f.ExpiredCanaries == nil || *f.ExpiredCanaries != 3 {
+		t.Errorf("fleet expired_canaries = %v, want 3", f.ExpiredCanaries)
+	}
+}
+
+// TestFleetExpiredCanariesNullPropagates: one box that couldn't check nulls
+// the fleet-wide sum, the same null-propagation rule sumInstances applies to
+// Awake/Asleep — a partial sum would read as more certain than it is.
+func TestFleetExpiredCanariesNullPropagates(t *testing.T) {
+	s := teststore(t)
+	now := time.Now()
+	two := 2
+	known := status.CollectBox(nil, status.Probes{MachineID: "known", ExpiredCanaries: &two}, now)
+	unknown := status.CollectBox(nil, status.Probes{MachineID: "unknown"}, now) // nil probe
+	for _, b := range []status.Box{known, unknown} {
+		if err := status.WriteBox(context.Background(), s, b); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f, err := status.BuildFleet(context.Background(), s, nil, now, 5*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f.ExpiredCanaries != nil {
+		t.Errorf("fleet expired_canaries = %v, want nil (one box could not check)", *f.ExpiredCanaries)
+	}
+}
+
+// TestFleetEmptyExpiredCanariesIsZero: no boxes at all is not "unknown", the
+// same rule TestFleetEmptyIsValid pins for instances — there is nothing
+// unknown about an empty fleet.
+func TestFleetEmptyExpiredCanariesIsZero(t *testing.T) {
+	s := teststore(t)
+	f, err := status.BuildFleet(context.Background(), s, nil, time.Now(), 5*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f.ExpiredCanaries == nil || *f.ExpiredCanaries != 0 {
+		t.Errorf("expired_canaries = %v, want 0 with no boxes", f.ExpiredCanaries)
+	}
+}
+
+// TestFleetBoxCarriesExpiredCanaries keeps the per-box row honest too — the
+// fleet-wide number says something is expired somewhere, the boxes table
+// says which box, the same reasoning TestFleetBoxCarriesAdoption pins for
+// the adoption-timer reading.
+func TestFleetBoxCarriesExpiredCanaries(t *testing.T) {
+	s := teststore(t)
+	now := time.Now()
+	three := 3
+	if err := status.WriteBox(context.Background(), s,
+		status.CollectBox(nil, status.Probes{MachineID: "leaky", ExpiredCanaries: &three}, now)); err != nil {
+		t.Fatal(err)
+	}
+	f, err := status.BuildFleet(context.Background(), s, nil, now, 5*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(f.Boxes) != 1 {
+		t.Fatalf("boxes = %d, want 1", len(f.Boxes))
+	}
+	if f.Boxes[0].ExpiredCanaries == nil || *f.Boxes[0].ExpiredCanaries != 3 {
+		t.Errorf("boxes[0].expired_canaries = %v, want 3", f.Boxes[0].ExpiredCanaries)
+	}
+}
+
 func TestFleetBoxCarriesAdoption(t *testing.T) {
 	s := teststore(t)
 	now := time.Now()

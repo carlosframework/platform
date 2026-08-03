@@ -2,6 +2,9 @@ package host
 
 import (
 	"context"
+	"crypto/ed25519"
+	"encoding/base64"
+	"encoding/json"
 	"net"
 	"os"
 	"path/filepath"
@@ -485,3 +488,208 @@ func TestAdoptTimerStateReading(t *testing.T) {
 }
 
 func boolPtr(v bool) *bool { return &v }
+
+// ---- Pipelines: canary TTL, the status loop's expired-canary count --------
+
+// wireWrapper mirrors release's unexported signedWrapper wire shape
+// (payload/sig) — duplicated here rather than imported (it isn't exported,
+// deliberately: forging a pointer's PromotedAt is not something production
+// code anywhere should be able to do) so this test can write a validly
+// SIGNED but arbitrarily-dated channel pointer straight into a DirStore,
+// the only way to get an actually-expired pointer under test since every
+// public promotion path (release.Promote) stamps the real clock.
+type wireWrapper struct {
+	Payload string `json:"payload"`
+	Sig     string `json:"sig"`
+}
+
+// writeBackdatedPointer signs and writes a channel pointer with an
+// arbitrary PromotedAt directly to key release.ChannelKey(acct, app,
+// channel), bypassing Promote's clock stamp.
+func writeBackdatedPointer(t *testing.T, s release.Store, priv ed25519.PrivateKey, acct, app, channel, version string, promotedAt time.Time) {
+	t.Helper()
+	p := struct {
+		Schema     int       `json:"schema"`
+		App        string    `json:"app"`
+		Channel    string    `json:"channel"`
+		Version    string    `json:"version"`
+		PromotedAt time.Time `json:"promoted_at"`
+	}{Schema: 1, App: app, Channel: channel, Version: version, PromotedAt: promotedAt}
+	payload, err := json.Marshal(p)
+	if err != nil {
+		t.Fatalf("marshal backdated pointer: %v", err)
+	}
+	b64 := base64.StdEncoding.EncodeToString(payload)
+	sig := ed25519.Sign(priv, []byte(b64))
+	wrapper, err := json.Marshal(wireWrapper{Payload: b64, Sig: base64.StdEncoding.EncodeToString(sig)})
+	if err != nil {
+		t.Fatalf("marshal backdated wrapper: %v", err)
+	}
+	if _, err := s.Put(context.Background(), release.ChannelKey(acct, app, channel), wrapper, ""); err != nil {
+		t.Fatalf("write backdated pointer: %v", err)
+	}
+}
+
+func testCanaryKeys(t *testing.T) (ed25519.PrivateKey, ed25519.PublicKey) {
+	t.Helper()
+	seedB64, pubB64, err := release.GenerateKey()
+	if err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+	priv, err := release.ParseSigningKey(seedB64, "test")
+	if err != nil {
+		t.Fatalf("ParseSigningKey: %v", err)
+	}
+	pub, err := release.ParsePublicKey(pubB64, "test")
+	if err != nil {
+		t.Fatalf("ParsePublicKey: %v", err)
+	}
+	return priv, pub
+}
+
+// No canary routes at all needs no store to answer "none" — a confident,
+// known 0, not the unknown/nil path a missing store would otherwise imply.
+func TestCountExpiredCanariesNoCanaryRoutesIsZero(t *testing.T) {
+	routes := []registry.Route{
+		{Host: "a.example.com", Kind: "instance", App: "myapp", Channel: "stable"},
+		{Host: "b.example.com", Kind: "static"},
+	}
+	got := countExpiredCanaries(context.Background(), routes, nil, nil, time.Now())
+	if got == nil || *got != 0 {
+		t.Errorf("count = %v, want 0 (no canary routes, no store needed)", got)
+	}
+}
+
+// A canary route exists but there is no deployment store to resolve its
+// pointer against — the "routes managed by hand" box shape adoptLoop's own
+// doc comment names. That must publish unknown, never a guessed 0.
+func TestCountExpiredCanariesNilStoreIsUnknown(t *testing.T) {
+	routes := []registry.Route{{Host: "rc.example.com", Kind: "instance", App: "myapp", Channel: "canary/x"}}
+	if got := countExpiredCanaries(context.Background(), routes, nil, nil, time.Now()); got != nil {
+		t.Errorf("count = %v, want nil (no store to resolve the pointer against)", *got)
+	}
+}
+
+// A canary route whose channel was never actually promoted (no pointer at
+// that key) is the same "can't answer" case as no store at all — release.
+// Channel returns os.ErrNotExist, and that must null the count too, not
+// silently skip the route and undercount.
+func TestCountExpiredCanariesUnresolvablePointerIsUnknown(t *testing.T) {
+	s := release.NewDirStore(t.TempDir())
+	_, pub := testCanaryKeys(t)
+	routes := []registry.Route{{Host: "rc.example.com", Kind: "instance", App: "myapp", Channel: "canary/x", Account: "bab"}}
+	if got := countExpiredCanaries(context.Background(), routes, s, pub, time.Now()); got != nil {
+		t.Errorf("count = %v, want nil (channel was never promoted)", *got)
+	}
+}
+
+// A fresh canary (real Promote, real clock) counts as 0 — not expired, and
+// known.
+func TestCountExpiredCanariesFreshCanaryIsZero(t *testing.T) {
+	s := release.NewDirStore(t.TempDir())
+	ctx := context.Background()
+	priv, pub := testCanaryKeys(t)
+	shipVersion(t, s, "bab", "myapp", "v1")
+	if err := release.Promote(ctx, s, priv, "bab", "myapp", "canary/x", "v1"); err != nil {
+		t.Fatalf("Promote: %v", err)
+	}
+	routes := []registry.Route{{Host: "rc.example.com", Kind: "instance", App: "myapp", Channel: "canary/x", Account: "bab"}}
+	got := countExpiredCanaries(ctx, routes, s, pub, time.Now())
+	if got == nil || *got != 0 {
+		t.Errorf("count = %v, want 0 (freshly promoted)", got)
+	}
+}
+
+// The core case: a backdated (expired) canary pointer counts as 1; a second,
+// unexpired canary route on a different channel does not add to it.
+func TestCountExpiredCanariesCountsExpiredOnly(t *testing.T) {
+	s := release.NewDirStore(t.TempDir())
+	ctx := context.Background()
+	priv, pub := testCanaryKeys(t)
+	writeBackdatedPointer(t, s, priv, "bab", "myapp", "canary/old", "v1",
+		time.Now().Add(-(release.CanaryTTL + 24*time.Hour)))
+	shipVersion(t, s, "bab", "myapp", "v2")
+	if err := release.Promote(ctx, s, priv, "bab", "myapp", "canary/fresh", "v2"); err != nil {
+		t.Fatalf("Promote: %v", err)
+	}
+	routes := []registry.Route{
+		{Host: "old.example.com", Kind: "instance", App: "myapp", Channel: "canary/old", Account: "bab"},
+		{Host: "fresh.example.com", Kind: "instance", App: "myapp", Channel: "canary/fresh", Account: "bab"},
+	}
+	got := countExpiredCanaries(ctx, routes, s, pub, time.Now())
+	if got == nil || *got != 1 {
+		t.Errorf("count = %v, want 1 (only the old channel's route is expired)", got)
+	}
+}
+
+// A platform-minted alias is a second NAME for a route already counted, not
+// a second canary route — same convention CollectBox uses to avoid
+// double-counting aliases (host_test.go's own
+// TestCollectBoxSkipsPlatformMintedRoutes in internal/status covers that
+// half; this pins the same rule for the expired-canary count).
+func TestCountExpiredCanariesSkipsPlatformAliases(t *testing.T) {
+	s := release.NewDirStore(t.TempDir())
+	priv, pub := testCanaryKeys(t)
+	writeBackdatedPointer(t, s, priv, "bab", "myapp", "canary/old", "v1",
+		time.Now().Add(-(release.CanaryTTL + 24*time.Hour)))
+	routes := []registry.Route{
+		{Host: "alias.example.com", Kind: "instance", App: "myapp", Channel: "canary/old", Account: "bab", Platform: true},
+	}
+	got := countExpiredCanaries(context.Background(), routes, s, pub, time.Now())
+	if got == nil || *got != 0 {
+		t.Errorf("count = %v, want 0 — a platform alias must not be counted", got)
+	}
+}
+
+// getCountingStore wraps a real release.Store and counts Get calls — used to
+// prove countExpiredCanaries' per-call cache actually dedupes store reads,
+// not just channel-pointer resolutions in memory.
+type getCountingStore struct {
+	release.Store
+	gets int
+}
+
+func (s *getCountingStore) Get(ctx context.Context, key string) ([]byte, string, error) {
+	s.gets++
+	return s.Store.Get(ctx, key)
+}
+
+// TestCountExpiredCanariesReadsEachChannelOnce pins the caching half of the
+// 2026-08-03 review: statusLoop calls countExpiredCanaries once per
+// 5-minute tick, and this function must resolve a given canary channel's
+// pointer AT MOST ONCE per call however many of this box's routes follow
+// it — N routes sharing one channel costs one store.Get, not N.
+func TestCountExpiredCanariesReadsEachChannelOnce(t *testing.T) {
+	real := release.NewDirStore(t.TempDir())
+	priv, pub := testCanaryKeys(t)
+	writeBackdatedPointer(t, real, priv, "bab", "myapp", "canary/old", "v1",
+		time.Now().Add(-(release.CanaryTTL + 24*time.Hour)))
+	counting := &getCountingStore{Store: real}
+
+	routes := []registry.Route{
+		{Host: "a.example.com", Kind: "instance", App: "myapp", Channel: "canary/old", Account: "bab"},
+		{Host: "b.example.com", Kind: "instance", App: "myapp", Channel: "canary/old", Account: "bab"},
+		{Host: "c.example.com", Kind: "instance", App: "myapp", Channel: "canary/old", Account: "bab"},
+	}
+	got := countExpiredCanaries(context.Background(), routes, counting, pub, time.Now())
+	if got == nil || *got != 3 {
+		t.Fatalf("count = %v, want 3 (all three routes share the one expired channel)", got)
+	}
+	if counting.gets != 1 {
+		t.Errorf("store.Get called %d times for 3 routes on ONE channel, want exactly 1 — the per-tick cache must dedupe by (account, app, channel)", counting.gets)
+	}
+}
+
+// shipVersion ships a minimal one-artifact release so Promote has something
+// real to point at — release.Promote refuses to point a channel at a
+// version nothing shipped.
+func shipVersion(t *testing.T, s release.Store, acct, app, version string) {
+	t.Helper()
+	m := release.Manifest{
+		Schema: 1, App: app, Version: version, Kind: "binary",
+		Artifacts: map[string]release.Artifact{"linux-amd64": {File: app}},
+	}
+	if err := release.Ship(context.Background(), s, acct, m, map[string][]byte{"linux-amd64": []byte("bin")}); err != nil {
+		t.Fatalf("Ship %s/%s: %v", app, version, err)
+	}
+}
