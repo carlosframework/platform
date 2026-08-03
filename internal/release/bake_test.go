@@ -1,6 +1,7 @@
 package release
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"os"
@@ -243,4 +244,73 @@ func TestBakeClockReadsPreAccountRecordsAsOps(t *testing.T) {
 	if hold := Hold(st, "kqmv", "blog", "stable", "v1", DefaultHolds, false, time.Now()); hold == "" {
 		t.Fatal("a pre-accounts record satisfied a different account's window")
 	}
+}
+
+func TestLoadFirstSeenMigrating(t *testing.T) {
+	now := time.Date(2026, 8, 3, 12, 0, 0, 0, time.UTC)
+
+	t.Run("prefers the new path when it exists", func(t *testing.T) {
+		dir := t.TempDir()
+		newPath := filepath.Join(dir, "new.json")
+		oldPath := filepath.Join(dir, "old.json")
+		stNew := LoadFirstSeen(newPath)
+		stNew.Observe("acct", "app", "stable", "v-new", now)
+		if err := stNew.Save(); err != nil {
+			t.Fatal(err)
+		}
+		stOld := LoadFirstSeen(oldPath)
+		stOld.Observe("acct", "app", "stable", "v-old", now)
+		if err := stOld.Save(); err != nil {
+			t.Fatal(err)
+		}
+		st := LoadFirstSeenMigrating(newPath, oldPath)
+		if _, ok := st.EligibleAt("acct", "app", "stable", "v-new", nil); !ok {
+			t.Fatal("new path's observation missing")
+		}
+		if _, ok := st.EligibleAt("acct", "app", "stable", "v-old", nil); ok {
+			t.Fatal("legacy content leaked in despite the new path existing")
+		}
+	})
+
+	t.Run("falls back to legacy content, saves to the new path, leaves legacy untouched", func(t *testing.T) {
+		dir := t.TempDir()
+		newPath := filepath.Join(dir, "new.json")
+		oldPath := filepath.Join(dir, "old.json")
+		stOld := LoadFirstSeen(oldPath)
+		stOld.Observe("acct", "app", "stable", "v1", now)
+		if err := stOld.Save(); err != nil {
+			t.Fatal(err)
+		}
+		legacyRaw, err := os.ReadFile(oldPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		st := LoadFirstSeenMigrating(newPath, oldPath)
+		if _, ok := st.EligibleAt("acct", "app", "stable", "v1", nil); !ok {
+			t.Fatal("legacy observation not carried over")
+		}
+		if err := st.Save(); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Stat(newPath); err != nil {
+			t.Fatalf("Save did not write the new path: %v", err)
+		}
+		afterRaw, err := os.ReadFile(oldPath)
+		if err != nil || !bytes.Equal(legacyRaw, afterRaw) {
+			t.Fatalf("legacy file must be byte-identical after migration (err %v)", err)
+		}
+	})
+
+	t.Run("both missing is a fresh clock at the new path", func(t *testing.T) {
+		dir := t.TempDir()
+		newPath := filepath.Join(dir, "new.json")
+		st := LoadFirstSeenMigrating(newPath, filepath.Join(dir, "absent.json"))
+		st.Observe("acct", "app", "stable", "v1", now)
+		if err := st.Save(); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Stat(newPath); err != nil {
+			t.Fatalf("Save must create the new path: %v", err)
+		}
+	})
 }

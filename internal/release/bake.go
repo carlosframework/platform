@@ -129,6 +129,22 @@ func LoadFirstSeen(path string) *FirstSeen {
 	return st
 }
 
+// LoadFirstSeenMigrating reads the bake clock from path, reaching back to
+// legacyPath for its CONTENT when path does not exist yet — the one-time
+// migration off /opt/carlos (issue #13: the sandboxed edge cannot write the
+// version store, and must not be able to; the clock belongs in the data
+// dir). Save always writes path. The legacy file is never written or
+// deleted: an older binary still running against it keeps a working clock,
+// and this binary simply stops advancing it.
+func LoadFirstSeenMigrating(path, legacyPath string) *FirstSeen {
+	if _, err := os.Stat(path); os.IsNotExist(err) {
+		st := LoadFirstSeen(legacyPath)
+		st.path = path
+		return st
+	}
+	return LoadFirstSeen(path)
+}
+
 // Observe records a channel head this box hasn't seen at that head before.
 // Returns whether anything changed (the caller persists via Save). Never
 // call it on a pointer that failed verification — the clock only ever ticks

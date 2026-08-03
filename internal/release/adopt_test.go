@@ -76,6 +76,34 @@ func TestPassRepointsAwakeAndHibernating(t *testing.T) {
 	}
 }
 
+// TestPassBakeDirMovesTheClock proves the BakeDir option's whole point
+// (issue #13): the bake clock lands under the given dir, not optDir's
+// legacy /opt-dir location.
+func TestPassBakeDirMovesTheClock(t *testing.T) {
+	s := NewDirStore(t.TempDir())
+	ctx := context.Background()
+	priv, pub := testKeys(t)
+	opt := t.TempDir()
+	bakeDir := t.TempDir()
+	reg := testRegistry(t)
+
+	shipRelease(t, s, "bab", "myapp", "v1", adoptPlatform, []byte("build one"))
+	if err := Promote(ctx, s, priv, "bab", "myapp", "canary/x", "v1"); err != nil {
+		t.Fatalf("Promote: %v", err)
+	}
+	addRoute(t, reg, "awake.example.com", "myapp", "canary/x", false)
+
+	if err := Pass(ctx, reg, s, pub, opt, func(string) error { return nil }, BakeDir(bakeDir)); err != nil {
+		t.Fatalf("Pass: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(bakeDir, "channel-first-seen.json")); err != nil {
+		t.Fatalf("BakeDir option did not land the clock in bakeDir: %v", err)
+	}
+	if _, err := os.Stat(FirstSeenPath(opt)); !os.IsNotExist(err) {
+		t.Fatalf("bake clock also written to the legacy opt dir despite BakeDir (stat err %v)", err)
+	}
+}
+
 func TestPassPoisonedBuildSkipsRemainingHosts(t *testing.T) {
 	s := NewDirStore(t.TempDir())
 	ctx := context.Background()
