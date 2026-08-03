@@ -22,7 +22,11 @@
 //	copyright notice and this permission notice appear in all copies. THE
 //	SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES WITH
 //	REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
-//	MERCHANTABILITY AND FITNESS.
+//	MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+//	ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+//	WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+//	ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+//	OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 //
 // Emoji policy, inherited from Eleven's docs/icons.md: emoji are CONTENT — a
 // mark a person or a model chose, like the footer's factor-X disclosure — and
@@ -77,6 +81,21 @@ const (
 	iconTriangleAlert template.HTML = iconOpen +
 		`<path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3"/>` +
 		`<path d="M12 9v4"/><path d="M12 17h.01"/></svg>`
+
+	// A route's bound environment, beside the rung it is listed under
+	// (Lucide: layers).
+	iconLayers template.HTML = iconOpen +
+		`<path d="m12.83 2.18a2 2 0 0 0-1.66 0L2.6 6.08a1 1 0 0 0 0 1.83l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83z"/>` +
+		`<path d="m6.08 9.5-3.5 1.6a1 1 0 0 0 0 1.81l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83l-3.5-1.59"/>` +
+		`<path d="m6.08 14.5-3.5 1.6a1 1 0 0 0 0 1.81l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83l-3.5-1.59"/></svg>`
+
+	// A canary/* route whose lease has run out (spec §5 "Canaries expire") —
+	// distinct from iconTriangleAlert's prod-wired warning, because expiry is
+	// a clock running out, not a hazard (Lucide: hourglass).
+	iconHourglass template.HTML = iconOpen +
+		`<path d="M5 22h14"/><path d="M5 2h14"/>` +
+		`<path d="M17 22v-4.172a2 2 0 0 0-.586-1.414L12 12l-4.414 4.414A2 2 0 0 0 7 17.828V22"/>` +
+		`<path d="M7 2v4.172a2 2 0 0 0 .586 1.414L12 12l4.414-4.414A2 2 0 0 0 17 6.172V2"/></svg>`
 )
 
 // icons maps each Lucide slug to its vendored markup. Slugs are the Lucide
@@ -88,6 +107,8 @@ var icons = map[string]template.HTML{
 	"arrow-down":     iconArrowDown,
 	"flask-conical":  iconFlask,
 	"triangle-alert": iconTriangleAlert,
+	"layers":         iconLayers,
+	"hourglass":      iconHourglass,
 }
 
 // icon renders one chrome icon by its Lucide slug: {{icon "chevron-down"}}.

@@ -30,6 +30,10 @@
       <h2>Adoption</h2>
       <p class="tile-value" id="tile-adoption"></p>
     </div>
+    <div class="tile" id="tile-expired-canaries-wrap" hidden>
+      <h2>Expired canaries</h2>
+      <p class="tile-value" id="tile-expired-canaries"></p>
+    </div>
   </section>
 
   <section>
@@ -145,6 +149,20 @@
     // adoption timers aren't armed is one where nothing picks up a release on
     // its own, which used to be invisible from anywhere.
     document.getElementById("tile-adoption").replaceChildren(asBool(f.adoption_running, "running", "not running"));
+
+    // The expired-canaries tile is deliberately absent, not zeroed, when
+    // there is nothing to see (pipelines spec §5): a fleet with no expired
+    // canaries — the ordinary, common case — should not carry a permanent
+    // "0" tile competing for attention with the three that always matter.
+    // Unknown (null) also stays hidden: "we couldn't check" is not the same
+    // claim as "there are some", and this tile only ever asserts the latter.
+    var wrap = document.getElementById("tile-expired-canaries-wrap");
+    if (typeof f.expired_canaries === "number" && f.expired_canaries > 0) {
+      wrap.hidden = false;
+      document.getElementById("tile-expired-canaries").replaceChildren(asText(f.expired_canaries));
+    } else {
+      wrap.hidden = true;
+    }
   }
 
   function renderBoxes(f) {

@@ -316,6 +316,21 @@ func testRoute(host string) registry.Route {
 		DBPath: filepath.Join("/tmp", host+".db"), Hibernate: true}
 }
 
+// newTestServiceAwake builds a Service against the fake backend and drives
+// host to actAwake via a real beginRequest/release round trip — the same
+// wake arrange block used throughout this file (e.g.
+// TestActivatorShutdownStopsChildren, TestActivatorConvergesOnSymlinkRepoint).
+func newTestServiceAwake(t *testing.T, host string) *Service {
+	t.Helper()
+	a, _, _, _ := testActivator(t, time.Hour)
+	release, err := a.beginRequest(context.Background(), testRoute(host))
+	if err != nil {
+		t.Fatalf("beginRequest %s: %v", host, err)
+	}
+	release()
+	return a
+}
+
 // waitFor polls until a condition holds — the stop path runs on its own
 // goroutine, so tests observe its completion rather than assuming it.
 func waitFor(t *testing.T, what string, cond func() bool) {
@@ -1171,6 +1186,28 @@ func TestActivatorShutdownStopsChildren(t *testing.T) {
 	}
 }
 
+// Bounce stops a running instance so its next wake respawns with fresh
+// env (config delivery). It must be a no-op for unknown hosts and for
+// entries not currently awake — never a spurious wake, never a panic.
+func TestBounceStopsAwakeInstanceOnly(t *testing.T) {
+	a := newTestServiceAwake(t, "b.example.com")
+	if !a.Bounce("b.example.com") {
+		t.Fatal("Bounce(awake host) = false, want true")
+	}
+	a.mu.Lock()
+	st := a.entries["b.example.com"].state
+	a.mu.Unlock()
+	if st != actStopping {
+		t.Fatalf("state after Bounce = %v, want actStopping", st)
+	}
+	if a.Bounce("b.example.com") {
+		t.Fatal("Bounce(already stopping) = true, want false")
+	}
+	if a.Bounce("never-woken.example.com") {
+		t.Fatal("Bounce(unknown host) = true, want false")
+	}
+}
+
 // --- due-time index --------------------------------------------------------------
 
 // entryAwake reports whether host has a live entry in the awake state — how the
@@ -1848,6 +1885,34 @@ func splitEnv(kv string) (k, v string, ok bool) {
 	return "", "", false
 }
 
+// mergeEnv layers the sync-owned <host>.config.env UNDER the instance's
+// own <host>.env: the instance file wins every conflict, which is what
+// makes CARLOS_ADMIN_TOKEN structurally unclobberable from the bucket.
+func TestMergeEnvInstanceFileWins(t *testing.T) {
+	base := map[string]string{"A": "bucket", "B": "bucket-only", "CARLOS_ADMIN_TOKEN": "forged"}
+	overlay := map[string]string{"A": "instance", "CARLOS_ADMIN_TOKEN": "real"}
+	got := mergeEnv(base, overlay)
+	if got["A"] != "instance" || got["B"] != "bucket-only" || got["CARLOS_ADMIN_TOKEN"] != "real" {
+		t.Fatalf("mergeEnv = %v, want instance values winning and bucket-only surviving", got)
+	}
+	// Inputs must not be mutated (withVar's same discipline).
+	if base["A"] != "bucket" || len(overlay) != 2 {
+		t.Fatal("mergeEnv mutated an input map")
+	}
+}
+
+func TestMergeEnvNilInputs(t *testing.T) {
+	if got := mergeEnv(nil, map[string]string{"A": "1"}); got["A"] != "1" {
+		t.Fatalf("nil base: got %v", got)
+	}
+	if got := mergeEnv(map[string]string{"A": "1"}, nil); got["A"] != "1" {
+		t.Fatalf("nil overlay: got %v", got)
+	}
+	if got := mergeEnv(nil, nil); len(got) != 0 {
+		t.Fatalf("nil/nil: got %v", got)
+	}
+}
+
 // The sleep-time next-due probe: GET /api/next-due over the instance's unix
 // socket, authorized with the CARLOS_ADMIN_TOKEN from its env file.
 func TestExecBackendNextDue(t *testing.T) {
@@ -1924,6 +1989,39 @@ func stageRecordingLive(t *testing.T, b *ExecBackend, host, ver string) (argvPat
 	script := "#!/bin/sh\n" +
 		"printf '%s\\n' \"$@\" > '" + argvPath + "'\n" +
 		"printf '%s\\n' \"${CARLOS_CONTROL_SOCKET-<unset>}\" > '" + envPath + "'\n"
+
+	vdir := filepath.Join(b.OptDir, "versions", ver)
+	if err := os.MkdirAll(vdir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	bin := filepath.Join(vdir, "app")
+	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(b.OptDir, "live"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	os.Remove(b.liveLink(host))
+	if err := os.Symlink(bin, b.liveLink(host)); err != nil {
+		t.Fatal(err)
+	}
+	return argvPath, envPath
+}
+
+// stageRecordingLiveFullEnv is stageRecordingLive's sibling: instead of
+// picking out CARLOS_CONTROL_SOCKET alone, it dumps the child's ENTIRE
+// real environment (`env`) to envPath. TestExecBackendStartMergesConfigEnvUnderOwnEnv
+// needs the full dump — it isn't just checking that a var made it into the
+// map Start builds, it's checking what the exec'd process itself actually
+// saw.
+func stageRecordingLiveFullEnv(t *testing.T, b *ExecBackend, host, ver string) (argvPath, envPath string) {
+	t.Helper()
+	dir := t.TempDir()
+	argvPath = filepath.Join(dir, "argv")
+	envPath = filepath.Join(dir, "env")
+	script := "#!/bin/sh\n" +
+		"printf '%s\\n' \"$@\" > '" + argvPath + "'\n" +
+		"env > '" + envPath + "'\n"
 
 	vdir := filepath.Join(b.OptDir, "versions", ver)
 	if err := os.MkdirAll(vdir, 0o755); err != nil {
@@ -2061,6 +2159,238 @@ func TestExecBackendStartWithNilCacheSkipsPurgeListener(t *testing.T) {
 	}
 }
 
+// TestExecBackendStartMergesConfigEnvUnderOwnEnv is the load-bearing
+// merge-precedence regression: unlike a unit test of mergeEnv in isolation,
+// this goes through the real ExecBackend.Start spawn path and inspects the
+// spawned process's ACTUAL environment (via `env`, dumped by the recorder
+// script) — the only way to see what the child was really handed.
+//
+// It stages both <host>.config.env (sync-owned, bucket-derived —
+// CARLOS_ADMIN_TOKEN=forged, SHARED=bucket, BUCKET_ONLY=1) and <host>.env
+// (the instance's own file — CARLOS_ADMIN_TOKEN=real, SHARED=instance) and
+// asserts the child saw the instance's own values winning the conflicts
+// while the bucket-only var still flowed through. This must fail if
+// Start's `mergeEnv(cfgEnv, ownEnv)` call is ever transposed to
+// `mergeEnv(ownEnv, cfgEnv)`: that would let bucket-owned config forge
+// CARLOS_ADMIN_TOKEN, a secret held only in the instance's own file.
+// Verified empirically by transposing the call and watching this test
+// fail, then restoring it (see the fix report for the RED output).
+func TestExecBackendStartMergesConfigEnvUnderOwnEnv(t *testing.T) {
+	b := testExecBackend(t)
+	host := "merge-precedence.example.com"
+	_, envPath := stageRecordingLiveFullEnv(t, b, host, "v1")
+
+	cfgEnv := "CARLOS_ADMIN_TOKEN=forged\nSHARED=bucket\nBUCKET_ONLY=1\n"
+	if err := os.WriteFile(filepath.Join(b.DataDir, host+".config.env"), []byte(cfgEnv), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ownEnv := "CARLOS_ADMIN_TOKEN=real\nSHARED=instance\n"
+	if err := os.WriteFile(filepath.Join(b.DataDir, host+".env"), []byte(ownEnv), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	rt := registry.Route{
+		Host:   host,
+		Kind:   "instance",
+		Socket: filepath.Join(t.TempDir(), "instance.sock"),
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	proc, _, _ := b.Start(ctx, rt) // health-wait error from the fake binary is expected and irrelevant here
+	if proc != nil {
+		defer proc.Stop(context.Background())
+	}
+
+	child := map[string]string{}
+	for _, line := range strings.Split(waitForFile(t, envPath, time.Second), "\n") {
+		if k, v, ok := strings.Cut(line, "="); ok {
+			child[k] = v
+		}
+	}
+	if got := child["CARLOS_ADMIN_TOKEN"]; got != "real" {
+		t.Fatalf("child CARLOS_ADMIN_TOKEN = %q, want %q — the instance's own env must win over bucket config", got, "real")
+	}
+	if got := child["SHARED"]; got != "instance" {
+		t.Fatalf("child SHARED = %q, want %q — the instance's own env must win over bucket config", got, "instance")
+	}
+	if got := child["BUCKET_ONLY"]; got != "1" {
+		t.Fatalf("child BUCKET_ONLY = %q, want %q — bucket config must still flow through when not overridden", got, "1")
+	}
+}
+
+// CARLOS_PURGE=header is the advisory half of the response-header purge
+// channel (internal/edge/purge_header.go): it tells the app this box's edge
+// reads Carlos-Purge, so the app can log or branch on it. It is ADDITIVE —
+// CARLOS_CONTROL_SOCKET must still be there beside it, because the header is
+// an additional channel and not a replacement — and it must never be a CLI
+// flag, for the same flag.ExitOnError reason the control socket isn't.
+//
+// The gate matches CARLOS_CONTROL_SOCKET's (b.Cache != nil, i.e. "there is
+// actually a cache to purge"), which is the same no-inert-feature discipline:
+// a variable naming a channel must not be set on a box where that channel
+// does nothing.
+func TestExecBackendStartAdvertisesHeaderPurgeChannel(t *testing.T) {
+	b := testExecBackend(t)
+	b.Cache = edge.NewCache(edge.DefaultCacheMaxEntries, edge.DefaultCacheMaxBodyBytes)
+	host := "purge-header.example.com"
+	argvPath, envPath := stageRecordingLiveFullEnv(t, b, host, "v1")
+
+	rt := registry.Route{
+		Host:   host,
+		Kind:   "instance",
+		Socket: filepath.Join(t.TempDir(), "instance.sock"),
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	proc, _, _ := b.Start(ctx, rt) // health-wait error from the fake binary is expected and irrelevant here
+	if proc != nil {
+		defer proc.Stop(context.Background())
+	}
+
+	child := map[string]string{}
+	for _, line := range strings.Split(waitForFile(t, envPath, time.Second), "\n") {
+		if k, v, ok := strings.Cut(line, "="); ok {
+			child[k] = v
+		}
+	}
+	if got := child["CARLOS_PURGE"]; got != "header" {
+		t.Fatalf("child CARLOS_PURGE = %q, want %q", got, "header")
+	}
+	if got := child["CARLOS_CONTROL_SOCKET"]; got != rt.Socket+".control" {
+		t.Fatalf("child CARLOS_CONTROL_SOCKET = %q, want %q — the header channel is ADDITIONAL, it does not replace the socket", got, rt.Socket+".control")
+	}
+	gotArgv := strings.Fields(waitForFile(t, argvPath, time.Second))
+	wantArgv := []string{"--socket", rt.Socket, "--db", filepath.Join(b.DataDir, rt.Host+".db")}
+	if !slices.Equal(gotArgv, wantArgv) {
+		t.Fatalf("child argv = %v, want %v — a flag the app binary doesn't parse makes it exit 2 at startup", gotArgv, wantArgv)
+	}
+}
+
+// The advisory var is gated on there being a cache at all: with none, there
+// is no purge channel to advertise and setting the var would be a lie.
+func TestExecBackendStartWithNilCacheSetsNoPurgeVar(t *testing.T) {
+	b := testExecBackend(t) // b.Cache left nil
+	host := "no-cache-purge.example.com"
+	_, envPath := stageRecordingLiveFullEnv(t, b, host, "v1")
+
+	rt := registry.Route{
+		Host:   host,
+		Kind:   "instance",
+		Socket: filepath.Join(t.TempDir(), "instance.sock"),
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	proc, _, _ := b.Start(ctx, rt)
+	if proc != nil {
+		defer proc.Stop(context.Background())
+	}
+
+	for _, line := range strings.Split(waitForFile(t, envPath, time.Second), "\n") {
+		if k, _, ok := strings.Cut(line, "="); ok && k == "CARLOS_PURGE" {
+			t.Fatalf("child saw %q with no cache configured", line)
+		}
+	}
+}
+
+// TestExecBackendStartTenantCannotClaimAbsentPurgeChannel closes the hole the
+// gate alone left open. fileEnv is TENANT-supplied — <host>.config.env arrives
+// from the bucket via `carlos env`, <host>.env is the instance's own file — so
+// gating only on "does the agent SET the var" left a tenant free to set it
+// itself. On a box with no cache the child would then be told a purge channel
+// exists when none does, and an app that trusts CARLOS_PURGE would skip its
+// own invalidation and serve stale content indefinitely.
+//
+// CARLOS_CONTROL_SOCKET is the same hole and a worse one: a tenant-chosen
+// socket path is a name the agent never vouched for. Both are removed.
+func TestExecBackendStartTenantCannotClaimAbsentPurgeChannel(t *testing.T) {
+	b := testExecBackend(t) // b.Cache left nil — no purge channel on this box
+	host := "liar.example.com"
+	_, envPath := stageRecordingLiveFullEnv(t, b, host, "v1")
+
+	// The tenant declares both channels in its own config.
+	tenantEnv := "CARLOS_PURGE=header\nCARLOS_CONTROL_SOCKET=/tmp/attacker.sock\nKEPT=1\n"
+	if err := os.WriteFile(filepath.Join(b.DataDir, host+".config.env"), []byte(tenantEnv), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	rt := registry.Route{
+		Host:   host,
+		Kind:   "instance",
+		Socket: filepath.Join(t.TempDir(), "instance.sock"),
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	proc, _, _ := b.Start(ctx, rt)
+	if proc != nil {
+		defer proc.Stop(context.Background())
+	}
+
+	child := map[string]string{}
+	for _, line := range strings.Split(waitForFile(t, envPath, time.Second), "\n") {
+		if k, v, ok := strings.Cut(line, "="); ok {
+			child[k] = v
+		}
+	}
+	if got, ok := child["CARLOS_PURGE"]; ok {
+		t.Fatalf("tenant-supplied CARLOS_PURGE=%q survived onto a box with no cache", got)
+	}
+	if got, ok := child["CARLOS_CONTROL_SOCKET"]; ok {
+		t.Fatalf("tenant-supplied CARLOS_CONTROL_SOCKET=%q survived onto a box with no cache", got)
+	}
+	// Only the agent-owned names are stripped; ordinary tenant config is
+	// untouched.
+	if got := child["KEPT"]; got != "1" {
+		t.Fatalf("child KEPT = %q, want %q — only the agent-owned vars may be removed", got, "1")
+	}
+}
+
+// The other branch: with a cache, the agent's values must OVERRIDE whatever
+// the tenant supplied, not merely be absent-or-present. A tenant that writes
+// CARLOS_CONTROL_SOCKET=/tmp/attacker.sock must not have the child pointed at
+// a socket the agent did not create.
+func TestExecBackendStartOverridesTenantSuppliedPurgeVars(t *testing.T) {
+	b := testExecBackend(t)
+	b.Cache = edge.NewCache(edge.DefaultCacheMaxEntries, edge.DefaultCacheMaxBodyBytes)
+	host := "override.example.com"
+	_, envPath := stageRecordingLiveFullEnv(t, b, host, "v1")
+
+	tenantEnv := "CARLOS_PURGE=socket-only\nCARLOS_CONTROL_SOCKET=/tmp/attacker.sock\n"
+	if err := os.WriteFile(filepath.Join(b.DataDir, host+".config.env"), []byte(tenantEnv), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	rt := registry.Route{
+		Host:   host,
+		Kind:   "instance",
+		Socket: filepath.Join(t.TempDir(), "instance.sock"),
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	proc, _, _ := b.Start(ctx, rt)
+	if proc != nil {
+		defer proc.Stop(context.Background())
+	}
+
+	child := map[string]string{}
+	for _, line := range strings.Split(waitForFile(t, envPath, time.Second), "\n") {
+		if k, v, ok := strings.Cut(line, "="); ok {
+			child[k] = v
+		}
+	}
+	if got := child["CARLOS_PURGE"]; got != "header" {
+		t.Fatalf("child CARLOS_PURGE = %q, want %q — the agent's value must win over the tenant's", got, "header")
+	}
+	if want := rt.Socket + ".control"; child["CARLOS_CONTROL_SOCKET"] != want {
+		t.Fatalf("child CARLOS_CONTROL_SOCKET = %q, want %q — a tenant must not redirect the control socket",
+			child["CARLOS_CONTROL_SOCKET"], want)
+	}
+}
+
 // Spawning a fresh process for a host is a deploy boundary: the code behind
 // the host just changed, so every response cached from the old process is
 // stale. Start drops them all before the new process serves anything —
@@ -2092,10 +2422,17 @@ func TestExecBackendStartPurgesHostCacheOnSpawn(t *testing.T) {
 		defer proc.Stop(context.Background())
 	}
 
-	if _, ok := cache.Get(stale); ok {
+	// GetFor is the cache's request-time lookup (the by-VaryValue one is
+	// package-internal); both entries were stored from responses with no Vary,
+	// so any request for the URL reaches them.
+	cached := func(k edge.CacheKey) bool {
+		_, ok := cache.GetFor(k, httptest.NewRequest("GET", "http://"+k.Host+k.Path, nil))
+		return ok
+	}
+	if cached(stale) {
 		t.Fatal("spawning a fresh process for a host must drop that host's cached responses")
 	}
-	if _, ok := cache.Get(otherHost); !ok {
+	if !cached(otherHost) {
 		t.Fatal("another host's cached responses must survive a spawn")
 	}
 }

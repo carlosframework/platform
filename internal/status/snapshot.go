@@ -33,6 +33,16 @@ type Probes struct {
 	// "never asked / couldn't tell", and like every other nil here it must
 	// publish as null: a box that can't answer is not a box that is fine.
 	AdoptRunning *bool
+	// ExpiredCanaries is how many of this box's own canary/* routes have
+	// passed release.CanaryTTL (pipelines spec §5 "Canaries expire"),
+	// pre-computed by the caller against the release store — CollectBox
+	// stays pure and never resolves a channel pointer itself, the same
+	// reason every other field here arrives pre-resolved. nil means this
+	// box could not determine the answer (no deployment store configured,
+	// or a channel pointer it needed wouldn't verify), never a guessed
+	// zero; 0 is itself a real, confident answer when every canary route on
+	// the box is fresh, or there are none at all.
+	ExpiredCanaries *int
 }
 
 // RouteCounts is aggregate-only: no host, no socket path, just how many.
@@ -76,6 +86,11 @@ type Box struct {
 	// flagship spent weeks in the false state with no way to see it; this
 	// field is the way to see it.
 	AdoptionRunning *bool `json:"adoption_running"`
+	// ExpiredCanaries publishes Probes.ExpiredCanaries straight through — a
+	// count, never hostnames (pipelines spec §5): which canary route expired
+	// is exactly the kind of identifying detail this package's whole design
+	// refuses to carry, but how many is aggregate and safe.
+	ExpiredCanaries *int `json:"expired_canaries"`
 }
 
 // replHealthyWithin is the lag under which replication counts as healthy.
@@ -240,6 +255,7 @@ func CollectBox(routes []registry.Route, p Probes, now time.Time) Box {
 		Capacity:        bandWord(worst, capacityWords),
 		Replication:     Replication{Healthy: healthy, LagSecs: p.LagSecs},
 		AdoptionRunning: p.AdoptRunning,
+		ExpiredCanaries: p.ExpiredCanaries,
 	}
 }
 

@@ -6,7 +6,11 @@ package console
 // passkey, and a skip up the ladder is refused however it is posted.
 
 import (
+	"bytes"
 	"context"
+	"crypto/ed25519"
+	"encoding/base64"
+	"encoding/json"
 	"net/http"
 	"net/url"
 	"strings"
@@ -209,33 +213,326 @@ func TestLadderRefusesASkip(t *testing.T) {
 	}
 }
 
-// A canary is badged; a canary on the app's primary host is badged
-// unmissably, because that is an unreviewed build serving everybody
-// (spec §5). Both badges are chrome, so both are icons, not glyphs.
+// A canary is badged; a canary that binds the SAME ENVIRONMENT as the app's
+// stable route is badged unmissably, because that is an unreviewed build
+// wired to production glue (spec §4a, §5) — whichever host it happens to be
+// on. A canary bound to a genuinely different environment is the ordinary,
+// unremarkable case. Both badges are chrome, so both are icons, not glyphs.
 func TestProdWiredCanaryIsBadgedDistinctly(t *testing.T) {
 	fx := newConsoleFixture(t)
-	// The app's apex host follows a canary channel — and a side host follows
-	// the same one, which is the ordinary, unremarkable case.
-	fx.addRoute(t, registry.Route{Host: "kass.carlosapp.dev", Kind: "instance", Status: "ready",
-		Version: "v2", App: "kass", Channel: "canary/x", Addr: "127.0.0.1:9001"})
+	// The fixture's own kass.carlosapp.dev is already on stable, unbound
+	// (Environment ""). A canary that is ALSO unbound binds the same
+	// environment as stable ("default" both times) and is prod-wired; one
+	// bound to a real, different environment is not — regardless of which
+	// host either is on.
 	fx.addRoute(t, registry.Route{Host: "rc.kass.carlosapp.dev", Kind: "instance", Status: "ready",
 		Version: "v2", App: "kass", Channel: "canary/x", Addr: "127.0.0.1:9002"})
+	fx.addRoute(t, registry.Route{Host: "side.kass.carlosapp.dev", Kind: "instance", Status: "ready",
+		Version: "v2", App: "kass", Channel: "canary/x", Environment: "sandbox", Addr: "127.0.0.1:9003"})
 	c := signInPaul(t, fx)
 	_, _, body := get(t, c, fx.u("/apps/kass"))
 	block := rungBlock(t, body, "canary")
 
-	apex := routeLine(t, block, "kass.carlosapp.dev")
-	if !strings.Contains(apex, "chip-prod") {
-		t.Errorf("the app's primary host on a canary channel is not flagged:\n%s", apex)
+	sameEnv := routeLine(t, block, "rc.kass.carlosapp.dev")
+	if !strings.Contains(sameEnv, "chip-prod") {
+		t.Errorf("a canary binding the same (default) environment as stable is not flagged:\n%s", sameEnv)
 	}
-	side := routeLine(t, block, "rc.kass.carlosapp.dev")
-	if !strings.Contains(side, "chip-canary") {
-		t.Errorf("a canary route carries no canary badge:\n%s", side)
+	diffEnv := routeLine(t, block, "side.kass.carlosapp.dev")
+	if !strings.Contains(diffEnv, "chip-canary") {
+		t.Errorf("a canary route carries no canary badge:\n%s", diffEnv)
 	}
-	if strings.Contains(side, "chip-prod") {
-		t.Errorf("a side canary is flagged as production-wired:\n%s", side)
+	if strings.Contains(diffEnv, "chip-prod") {
+		t.Errorf("a canary bound to a DIFFERENT environment than stable is flagged as production-wired:\n%s", diffEnv)
 	}
-	if !strings.Contains(apex, "<svg") || !strings.Contains(side, "<svg") {
+	if !strings.Contains(sameEnv, "<svg") || !strings.Contains(diffEnv, "<svg") {
 		t.Error("the badges are text glyphs, not icons")
+	}
+}
+
+// A canary on the app's APEX host serves everybody, whatever it binds — so
+// it stays flagged even when its environment differs from stable's (review
+// IMPORTANT 5). The environment set-membership rule is the honest definition
+// of "wired to production glue"; the apex signal is the honest definition of
+// "in front of production traffic". Losing the second one when the first
+// landed would have shipped a silent reduction in warning coverage.
+func TestProdWiredCanaryOnTheApexHostIsFlaggedWhateverItBinds(t *testing.T) {
+	fx := newConsoleFixture(t)
+	reg, err := registry.Open(fx.regPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Put a canary on the apex host, bound to an environment nothing on
+	// stable binds; docs.kass.carlosapp.dev stays as the app's stable route.
+	if err := reg.Delete("kass.carlosapp.dev"); err != nil {
+		t.Fatal(err)
+	}
+	fx.addRoute(t, registry.Route{Host: "kass.carlosapp.dev", Kind: "instance", Status: "ready",
+		Version: "v2", App: "kass", Channel: "canary/x", Environment: "sandbox", Addr: "127.0.0.1:9007"})
+
+	c := signInPaul(t, fx)
+	_, _, body := get(t, c, fx.u("/apps/kass"))
+	block := rungBlock(t, body, "canary")
+	line := routeLine(t, block, "kass.carlosapp.dev")
+	if !strings.Contains(line, "chip-prod") {
+		t.Errorf("a canary on the apex host is not flagged prod-wired:\n%s", line)
+	}
+}
+
+// No stable route at all means no production environment to be wired in
+// front of — a canary is never flagged by the ENVIRONMENT signal in that
+// case, whatever it binds.
+func TestProdWiredCanaryNeedsAStableRouteToCompareAgainst(t *testing.T) {
+	fx := newConsoleFixture(t)
+	reg, err := registry.Open(fx.regPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Remove the fixture's two stable-channel kass routes so the app has no
+	// stable route left to compare a canary against.
+	if err := reg.Delete("kass.carlosapp.dev"); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.Delete("docs.kass.carlosapp.dev"); err != nil {
+		t.Fatal(err)
+	}
+	// A non-canary route holds the apex, so the OTHER prod-wired signal (the
+	// apex-host one, review IMPORTANT 5) cannot fire and this test stays
+	// about the environment rule alone.
+	fx.addRoute(t, registry.Route{Host: "kass.carlosapp.dev", Kind: "instance", Status: "ready",
+		Version: "v2", App: "kass", Channel: "beta", Addr: "127.0.0.1:9005"})
+	fx.addRoute(t, registry.Route{Host: "rc.kass.carlosapp.dev", Kind: "instance", Status: "ready",
+		Version: "v2", App: "kass", Channel: "canary/x", Addr: "127.0.0.1:9004"})
+
+	c := signInPaul(t, fx)
+	_, _, body := get(t, c, fx.u("/apps/kass"))
+	block := rungBlock(t, body, "canary")
+	line := routeLine(t, block, "rc.kass.carlosapp.dev")
+	if strings.Contains(line, "chip-prod") {
+		t.Errorf("a canary is flagged prod-wired on an app with no stable route:\n%s", line)
+	}
+}
+
+// Every route on the page shows the environment it is bound to, beside the
+// channel it is listed under — "default" for an unbound route, the bundle
+// name for a bound one (spec §4a, plan Task 5).
+func TestLadderShowsEachRoutesEnvironment(t *testing.T) {
+	fx := newConsoleFixture(t)
+	fx.addRoute(t, registry.Route{Host: "eu.kass.carlosapp.dev", Kind: "instance", Status: "ready",
+		Version: "v1", App: "kass", Channel: "stable", Environment: "eu-prod", Addr: "127.0.0.1:9011"})
+
+	c := signInPaul(t, fx)
+	_, _, body := get(t, c, fx.u("/apps/kass"))
+	block := rungBlock(t, body, "stable")
+
+	unbound := routeLine(t, block, "kass.carlosapp.dev")
+	if !strings.Contains(unbound, "chip-env") || !strings.Contains(unbound, "default") {
+		t.Errorf("an unbound route does not show \"default\" as its environment:\n%s", unbound)
+	}
+	bound := routeLine(t, block, "eu.kass.carlosapp.dev")
+	if !strings.Contains(bound, "chip-env") || !strings.Contains(bound, "eu-prod") {
+		t.Errorf("a bound route does not show its environment name:\n%s", bound)
+	}
+}
+
+// Visibility, not permission (spec §5): a member sees the same environment
+// and prod-wired chrome an owner does. Only the promote control is
+// owner-gated — see TestLadderPromoteControlIsOwnerOnly.
+func TestLadderEnvironmentAndProdWiredVisibleToNonOwner(t *testing.T) {
+	fx := newConsoleFixture(t)
+	fx.addRoute(t, registry.Route{Host: "rc.kass.carlosapp.dev", Kind: "instance", Status: "ready",
+		Version: "v2", App: "kass", Channel: "canary/x", Addr: "127.0.0.1:9002"})
+	if err := fx.st.AddMember(OpsAccountID, "sam@keymail.dev", RoleMember, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	fx.setUser("sam@keymail.dev")
+	cm := newBrowser(t)
+	signUp(t, fx, cm, "code-sam-envs")
+	status, _, body := get(t, cm, fx.u("/apps/kass"))
+	if status != http.StatusOK {
+		t.Fatalf("member app page = %d, want 200", status)
+	}
+	canaryBlock := rungBlock(t, body, "canary")
+	line := routeLine(t, canaryBlock, "rc.kass.carlosapp.dev")
+	if !strings.Contains(line, "chip-prod") {
+		t.Errorf("a member does not see the prod-wired badge:\n%s", line)
+	}
+	stableBlock := rungBlock(t, body, "stable")
+	if !strings.Contains(stableBlock, "chip-env") {
+		t.Errorf("a member does not see route environment chrome:\n%s", stableBlock)
+	}
+}
+
+// ---- Canary TTL (spec §5 "Canaries expire") --------------------------------
+
+// A canary promoted moments ago — exactly what every real promotion through
+// this console produces, Promote always stamping "now" — must carry no
+// expired badge. This is the case CLAUDE.md's own console route is in on
+// every deploy (canary/console, re-promoted each time): a false positive
+// here would badge the console's own production traffic as neglected.
+func TestLadderFreshCanaryCarriesNoExpiredBadge(t *testing.T) {
+	fx := newConsoleFixture(t)
+	fx.addRoute(t, registry.Route{Host: "rc.kass.carlosapp.dev", Kind: "instance", Status: "ready",
+		Version: "v2", App: "kass", Channel: "canary/x", Addr: "127.0.0.1:9002"})
+	seedChannel(t, fx, "kass", "canary/x", "v2") // stamps PromotedAt = now
+
+	c := signInPaul(t, fx)
+	_, _, body := get(t, c, fx.u("/apps/kass"))
+	block := rungBlock(t, body, "canary")
+	line := routeLine(t, block, "rc.kass.carlosapp.dev")
+
+	if strings.Contains(line, "chip-expired") {
+		t.Errorf("a freshly-promoted canary is badged expired:\n%s", line)
+	}
+	// This route binds the same (default) environment as the fixture's
+	// stable route, so it is ALSO prod-wired (TestProdWiredCanaryIsBadgedDistinctly
+	// covers that badge on its own) — chip-prod or chip-canary, either is the
+	// "this is a canary" badge the expired flag would sit beside; the point
+	// of this test is only that neither carries chip-expired.
+	if !strings.Contains(line, "chip-prod") && !strings.Contains(line, "chip-canary") {
+		t.Errorf("the fresh canary lost its canary-family badge entirely:\n%s", line)
+	}
+}
+
+// assembleLadder is exercised directly here (no store, no signing) because
+// there is no way to get a genuinely aged, verifiably-signed pointer through
+// the public Promote path — it always stamps the real clock, deliberately
+// (release.TestSignStampsPromotedAt pins that). Constructing the ChannelView
+// by hand is the same input assembleChannels would have produced from a
+// pointer that really was promoted eight days ago.
+func TestLadderExpiredCanaryIsBadgedWithAge(t *testing.T) {
+	now := time.Now()
+	old := now.Add(-(release.CanaryTTL + 8*24*time.Hour)) // 8 days past the TTL
+	channels := []ChannelView{{Name: "canary/x", Version: "v9", PromotedAt: old}}
+	// A stable route on a DIFFERENT, non-apex, non-matching-environment host
+	// keeps this canary out of BOTH prod-wired signals (prodWiredCanaryHosts
+	// is exercised on its own elsewhere) — this test is about the expired
+	// badge specifically, so it stays clear of the prod-wired one.
+	routes := []RouteView{
+		{Host: "a.example.com", Channel: "stable", Environment: "prod-env"},
+		{Host: "rc.example.com", Channel: "canary/x"},
+	}
+
+	rungs := assembleLadder(channels, routes, now)
+	var canary *LadderRung
+	for i := range rungs {
+		if rungs[i].Rung == release.RungCanary {
+			canary = &rungs[i]
+		}
+	}
+	if canary == nil || len(canary.Channels) != 1 || len(canary.Channels[0].Routes) != 1 {
+		t.Fatalf("canary rung = %+v, want one channel with one route", canary)
+	}
+	rt := canary.Channels[0].Routes[0]
+	if !rt.Expired {
+		t.Fatal("a canary promoted more than CanaryTTL ago must be marked Expired")
+	}
+	if rt.ExpiredFor != "8d" {
+		t.Errorf("ExpiredFor = %q, want \"8d\"", rt.ExpiredFor)
+	}
+	if !rt.Canary {
+		t.Error("an expired canary route must still carry the ordinary canary flag")
+	}
+
+	// Render it through the real template — proves the badge actually
+	// reaches the page, with the icon and the age, beside the plain canary
+	// badge rather than instead of it.
+	p := page{Base: "/a/bab", Role: RoleOwner, CanPromote: true,
+		Detail: &AppView{App: "demo", Ladder: rungs}}
+	var buf bytes.Buffer
+	if err := templates.ExecuteTemplate(&buf, "ladder", p); err != nil {
+		t.Fatalf("render ladder: %v", err)
+	}
+	html := buf.String()
+	line := routeLine(t, rungBlock(t, html, "canary"), "rc.example.com")
+	if !strings.Contains(line, "chip-expired") {
+		t.Errorf("rendered route carries no chip-expired badge:\n%s", line)
+	}
+	if !strings.Contains(line, "8d") {
+		t.Errorf("rendered badge does not show the age:\n%s", line)
+	}
+	if !strings.Contains(line, "chip-canary") {
+		t.Errorf("the expired badge replaced the ordinary canary badge instead of sitting beside it:\n%s", line)
+	}
+	if !strings.Contains(line, "<svg") {
+		t.Error("the expired badge is a text glyph, not an icon")
+	}
+}
+
+// A channel that has not yet reached CanaryTTL contributes nothing to
+// canaryExpiry's map — the direct unit-level twin of the fixture-based fresh
+// test above, pinned at the function boundary rather than through HTTP.
+func TestCanaryExpiryOmitsUnexpiredChannels(t *testing.T) {
+	now := time.Now()
+	channels := []ChannelView{
+		{Name: "canary/fresh", PromotedAt: now},
+		{Name: "canary/old", PromotedAt: now.Add(-(release.CanaryTTL + time.Hour))},
+		{Name: "stable", PromotedAt: now.Add(-365 * 24 * time.Hour)}, // no TTL at all
+		{Name: "canary/broken", PromotedAt: now.Add(-365 * 24 * time.Hour), Err: "unreadable"},
+	}
+	got := canaryExpiry(channels, now)
+	if _, ok := got["canary/fresh"]; ok {
+		t.Error("a fresh canary must not appear in the expiry map")
+	}
+	if _, ok := got["stable"]; ok {
+		t.Error("stable carries no TTL and must never appear in the expiry map")
+	}
+	if _, ok := got["canary/broken"]; ok {
+		t.Error("a channel whose pointer errored must not be guessed at as expired")
+	}
+	if _, ok := got["canary/old"]; !ok {
+		t.Error("an old canary must appear in the expiry map")
+	}
+}
+
+// seedExpiredCanary hand-signs a canary pointer whose lease ran out long
+// ago — every public promotion path stamps the real clock, so forging
+// PromotedAt in the wrapper is the only way to put an EXPIRED canary in
+// front of a console under test (the same technique, for the same reason,
+// as internal/release's writeBackdatedPointer, which is deliberately not
+// exported).
+func seedExpiredCanary(t *testing.T, fx *consoleFixture, app, channel, version string) {
+	t.Helper()
+	p := &release.ChannelPointer{Schema: 1, App: app, Channel: channel,
+		Version: version, PromotedAt: time.Now().Add(-(release.CanaryTTL + 30*24*time.Hour))}
+	payload, err := json.Marshal(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b64 := base64.StdEncoding.EncodeToString(payload)
+	wrapper, err := json.Marshal(struct {
+		Payload string `json:"payload"`
+		Sig     string `json:"sig"`
+	}{b64, base64.StdEncoding.EncodeToString(ed25519.Sign(fx.priv, []byte(b64)))})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fx.rel.Put(context.Background(),
+		release.ChannelKey(release.OpsAccount, app, channel), wrapper, ""); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestLadderPromotesOntoAnExpiredCanary pins spec §5's visibility-only
+// contract at the one surface the release-layer pins cannot reach: the
+// console's promote handler. An expired canary is exactly where the next
+// build lands when work on that branch resumes, and a "this canary expired"
+// gate here — however well-meant a confirmation might look — would turn a
+// guard rail into an obstacle at the moment it is least wanted. (2026-08-03
+// review, IMPORTANT 1: a mutation gating handlePromote on expiry failed
+// zero tests before this one existed.)
+func TestLadderPromotesOntoAnExpiredCanary(t *testing.T) {
+	fx := newConsoleFixture(t)
+	shipVersion(t, fx, "kass", "v8")
+	seedExpiredCanary(t, fx, "kass", "canary/old-branch", "v1")
+	c := signInPaul(t, fx)
+	csrf := sessionToken(t, fx, c)
+
+	status, _, body := postForm(t, c, fx.u("/apps/kass/promote"),
+		url.Values{"csrf": {csrf}, "channel": {"canary/old-branch"}, "version": {"v8"}})
+	if status != http.StatusSeeOther {
+		t.Fatalf("promotion onto an expired canary = %d, want 303:\n%s", status, body)
+	}
+	if p := fx.channelVersion(t, "kass", "canary/old-branch"); p.Version != "v8" {
+		t.Fatalf("expired canary still holds %s — expiry has become a gate", p.Version)
 	}
 }

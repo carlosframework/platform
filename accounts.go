@@ -19,6 +19,7 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"slices"
 	"strings"
 	"text/tabwriter"
 	"time"
@@ -272,6 +273,10 @@ func runAccountsMigrate(args []string) {
 	if len(plan) == 0 {
 		fmt.Printf("nothing under %s — nothing to copy\n", release.AppPrefix(srcAcct, *app))
 	}
+	// Pointers the legacy-source path refused to overwrite because a newer
+	// qualified pointer already exists; verification must not compare these
+	// against the legacy copy they deliberately did not take.
+	var keptPointers []string
 	for _, c := range plan {
 		if *dryRun {
 			fmt.Printf("would copy %s -> %s\n", c.from, c.to)
@@ -293,6 +298,26 @@ func runAccountsMigrate(args []string) {
 		// again, with no way forward that did not involve hand-deleting
 		// objects mid-migration.
 		if c.pointer {
+			// EXCEPT when the source is the legacy key space. There, the
+			// converge rationale inverts: an ordinary migration's destination
+			// pointer can only be this migration's own leftover, but a
+			// QUALIFIED pointer that already exists alongside legacy keys is
+			// live state — promotes have been landing on it — and the legacy
+			// copy is the stale one. Converging would move production
+			// BACKWARDS, which is precisely what happened to the console on
+			// 2026-08-03 (qualified canary/console at 3c7c7bc overwritten by a
+			// day-old legacy 771c2f0; caught by the next adopt pass's
+			// "updated" line reading like a rollback). Keep the qualified
+			// pointer, say so, and count it — the operator is told the legacy
+			// pointer was NOT taken rather than left to find out from adopt.
+			if srcAcct == release.LegacySource {
+				if cur, _, err := store.Get(ctx, c.to); err == nil && string(cur) != string(body) {
+					fmt.Printf("KEPT %s — a qualified pointer already exists and differs from the legacy\n"+
+						"copy; the qualified one is live state and wins. The legacy pointer was not taken.\n", c.to)
+					keptPointers = append(keptPointers, c.to)
+					continue
+				}
+			}
 			switch changed, err := putOverwrite(ctx, store, c.to, body); {
 			case err != nil:
 				log.Fatalf("accounts migrate: write %s: %v", c.to, err)
@@ -319,7 +344,7 @@ func runAccountsMigrate(args []string) {
 		fmt.Printf("copied %s -> %s\n", c.from, c.to)
 	}
 	if !*dryRun {
-		verifyMigratedPointers(ctx, store, *app, srcAcct, *to)
+		verifyMigratedPointers(ctx, store, *app, srcAcct, *to, keptPointers)
 	}
 
 	// The routes' account column: what adopt and the edge build keys from.
@@ -403,18 +428,20 @@ func putOverwrite(ctx context.Context, s release.Store, key string, body []byte)
 // most dangerous decision the verb makes.
 //
 // Once this binary is adopted, every ship and promote writes to the
-// account-qualified keys and every read resolves qualified-first — so an app
-// that has not been migrated yet ends up with objects at BOTH prefixes, and
-// its LEGACY pointer goes stale the first time anyone deploys. Copying the
-// legacy prefix at that point would move a stale pointer into the new
-// account, lose every post-adopt release, and let the next agent tick
-// silently downgrade the app to a pre-adopt build.
+// account-qualified keys — so an app that was half-migrated when the
+// accounts build landed has objects at BOTH prefixes, and its LEGACY pointer
+// went stale the first time anyone deployed. Copying the legacy prefix at
+// that point would move a stale pointer into the new account, lose every
+// post-adopt release, and let the next agent tick silently downgrade the app
+// to a pre-adopt build.
 //
-// So the default source is not a prefix but the same PER-KEY PRECEDENCE the
-// runtime uses (release.GetWithFallback): for each relative key, the
-// ops-qualified object wins, and legacy-only objects still come across so no
-// rollback target is lost. `-from` overrides it with a single explicit
-// prefix, for moving between two non-ops accounts.
+// So the default source is not a prefix but a PER-KEY PRECEDENCE: for each
+// relative key, the ops-qualified object wins, and legacy-only objects still
+// come across so no rollback target is lost. (That precedence outlived the
+// read-fallback it was modelled on — the runtime resolves qualified keys only
+// now, but the buckets this verb repairs are exactly the ones with objects
+// under both.) `-from` overrides it with a single explicit prefix, for moving
+// between two non-ops accounts.
 //
 // Returns the copies to make and the account the app is being moved FROM (for
 // the post-copy verification).
@@ -487,7 +514,7 @@ func migrationPlan(ctx context.Context, store release.Store, app, from, to, dst 
 	}
 
 	// Qualified first, then legacy for anything it did not cover — the
-	// per-key precedence GetWithFallback applies on every read.
+	// per-key precedence described above.
 	seen := map[string]bool{}
 	var out []copyOp
 	for _, k := range opsKeys {
@@ -514,7 +541,7 @@ func migrationPlan(ctx context.Context, store release.Store, app, from, to, dst 
 // Byte comparison is the gate, so no signing key is needed. When
 // CARLOS_RELEASE_PUBKEY is set the versions are resolved and printed too, so
 // the operator sees what they just moved rather than a bare "ok".
-func verifyMigratedPointers(ctx context.Context, store release.Store, app, srcAcct, dstAcct string) {
+func verifyMigratedPointers(ctx context.Context, store release.Store, app, srcAcct, dstAcct string, kept []string) {
 	prefix := release.ChannelsPrefix(dstAcct, app)
 	keys, err := store.List(ctx, prefix)
 	if err != nil {
@@ -527,21 +554,31 @@ func verifyMigratedPointers(ctx context.Context, store release.Store, app, srcAc
 		}
 	}
 	for _, key := range keys {
+		// A pointer the legacy-source path deliberately KEPT (a newer
+		// qualified pointer outranked the stale legacy copy) must not be
+		// compared against the source it refused — it is exempt by
+		// construction, and the exemption was already printed.
+		if slices.Contains(kept, key) {
+			channel := strings.TrimSuffix(strings.TrimPrefix(key, prefix), ".json")
+			fmt.Printf("verified %s: kept the existing qualified pointer (legacy copy was stale)\n", channel)
+			continue
+		}
 		channel := strings.TrimSuffix(strings.TrimPrefix(key, prefix), ".json")
 		got, _, err := store.Get(ctx, key)
 		if err != nil {
 			log.Fatalf("accounts migrate: verify %s: %v", key, err)
 		}
-		// What a reader on the OLD account resolves right now, by the same
-		// precedence the runtime uses. A legacy source has no qualified key at
-		// all, so both halves of the fallback are the legacy one — passing the
+		// What the OLD account still holds, by this verb's own per-key
+		// precedence — the migration's explicit read of the legacy space,
+		// which outlives the retired runtime fallback. A legacy source has no
+		// qualified key at all, so both halves are the legacy one: passing the
 		// sentinel to ChannelKey would build apps/legacy/… and quietly depend
 		// on that never existing.
 		srcKey := release.ChannelKey(srcAcct, app, channel)
 		if srcAcct == release.LegacySource {
 			srcKey = release.LegacyChannelKey(app, channel)
 		}
-		want, _, _, err := release.GetWithFallback(ctx, store,
+		want, _, _, err := release.GetMigrationSource(ctx, store,
 			srcKey, release.LegacyChannelKey(app, channel))
 		if err != nil {
 			log.Fatalf("accounts migrate: verify: re-read %s/%s at the source: %v", app, channel, err)

@@ -229,9 +229,7 @@ func (s *staticSite) ensureExtracted(ctx context.Context, version string) error 
 	if art == nil {
 		return fmt.Errorf("release %s/%s has no %s artifact", s.app, version, siteArtifactFile)
 	}
-	data, _, _, err := release.GetWithFallback(ctx, s.store,
-		release.ArtifactKey(s.acct, s.app, version, art.File),
-		release.LegacyArtifactKey(s.app, version, art.File))
+	data, _, err := release.GetQualified(ctx, s.store, release.ArtifactKey(s.acct, s.app, version, art.File))
 	if err != nil {
 		return err
 	}

@@ -144,9 +144,14 @@ func AppPrefix(acct, app string) string { return appPrefix(acct, app) }
 
 func appPrefix(acct, app string) string { return "apps/" + acct + "/" + app + "/" }
 
-// The legacy, account-less key shapes. They exist for exactly two callers:
-// the read-fallback (fallback.go) and the migration verb, which copies from
-// here to there. Nothing writes them any more.
+// The legacy, account-less key shapes. Since the read-fallback was retired
+// (qualified.go) they exist for the migration verb, which copies from here to
+// there, and for tests building a pre-accounts bucket. Nothing writes them,
+// and no runtime read resolves through them.
+//
+// The two LIST prefixes that used to live here (channels/, releases/) are
+// gone with the fallback that was their only caller. A dead builder naming a
+// shape nothing may resolve is an invitation to resolve it.
 func LegacyManifestKey(app, version string) string {
 	return legacyAppPrefix(app) + "releases/" + version + "/manifest.json"
 }
@@ -156,10 +161,9 @@ func LegacyArtifactKey(app, version, file string) string {
 func LegacyChannelKey(app, channel string) string {
 	return legacyAppPrefix(app) + "channels/" + channel + ".json"
 }
-func LegacyChannelsPrefix(app string) string { return legacyAppPrefix(app) + "channels/" }
-func LegacyReleasesPrefix(app string) string { return legacyAppPrefix(app) + "releases/" }
 
-// LegacyAppPrefix is everything an unmigrated app owns in the bucket.
+// LegacyAppPrefix is everything an unmigrated app owns in the bucket — what
+// `accounts migrate -from legacy` lists and copies.
 func LegacyAppPrefix(app string) string { return legacyAppPrefix(app) }
 
 func legacyAppPrefix(app string) string { return "apps/" + app + "/" }
@@ -237,14 +241,35 @@ func validateManifest(m *Manifest) error {
 type signedWrapper struct {
 	Payload string `json:"payload"`
 	Sig     string `json:"sig"`
+	// Grant is ABSENT for a root-signed pointer — omitempty on a nil pointer,
+	// so the bytes a root key writes are byte-identical to the bytes it wrote
+	// before scoped keys existed (golden_test.go pins exactly that). When
+	// present, Sig above is by the SCOPED key and this is the root's
+	// signature over the statement authorising it.
+	//
+	// An old binary reading a new grant-bearing wrapper fails signature
+	// verification, because it checks Sig against the root key. That is the
+	// correct fail-closed direction and it sets the deploy order: binaries
+	// first, scoped keys second.
+	Grant *signedGrant `json:"grant,omitempty"`
 }
 
 // signPointer stamps PromotedAt (now) and wraps the pointer in the signed
-// wire format.
-func signPointer(priv ed25519.PrivateKey, p *ChannelPointer) ([]byte, error) {
+// wire format, attaching the signer's grant when it has one.
+//
+// The scope check lives here as well as at the top of the promote verbs: this
+// is the single place a pointer becomes signed bytes, so a caller that
+// forgets to ask cannot produce a scope-violating pointer even by accident.
+func signPointer(sg Signer, p *ChannelPointer) ([]byte, error) {
+	if err := sg.usable(); err != nil {
+		return nil, err
+	}
 	p.Schema = 1
 	p.PromotedAt = time.Now().UTC().Truncate(time.Second)
 	if err := validatePointer(p, p.App, p.Channel); err != nil {
+		return nil, err
+	}
+	if err := sg.allows(p.Channel, p.PromotedAt); err != nil {
 		return nil, err
 	}
 	payload, err := json.MarshalIndent(p, "", "  ")
@@ -252,10 +277,11 @@ func signPointer(priv ed25519.PrivateKey, p *ChannelPointer) ([]byte, error) {
 		return nil, err
 	}
 	b64 := base64.StdEncoding.EncodeToString(payload)
-	sig := ed25519.Sign(priv, []byte(b64))
+	sig := ed25519.Sign(sg.key, []byte(b64))
 	return json.MarshalIndent(signedWrapper{
 		Payload: b64,
 		Sig:     base64.StdEncoding.EncodeToString(sig),
+		Grant:   sg.grant,
 	}, "", "  ")
 }
 
@@ -264,16 +290,47 @@ func signPointer(priv ed25519.PrivateKey, p *ChannelPointer) ([]byte, error) {
 // signature. wantApp/wantChannel are matched against the SIGNED payload, so
 // a validly-signed pointer copied from another channel's key (a cross-channel
 // replay) is rejected.
+//
+// pub is the deployment's ROOT public key, and it is the only key a box is
+// ever configured with. A wrapper with no grant was signed by that key
+// directly — the shape the whole fleet is on. A wrapper WITH a grant was
+// signed by a scoped key, and the grant is the root's signature saying which
+// rungs that key may reach; so the chain is checked root -> grant -> pointer,
+// and then the pointer's own channel and promoted_at are checked against the
+// scope. Both scope checks read the SIGNED payload, never the caller's
+// arguments — a grant that is honoured on a channel the payload does not name
+// would be no scope at all.
+//
+// This is the single parse site for channel pointers, and it must stay that
+// way: every consumer (Channel, adoption, VersionRung, the console, the edge)
+// inherits grant handling by funnelling through here.
 func verifyPointer(pub ed25519.PublicKey, wrapper []byte, wantApp, wantChannel string) (*ChannelPointer, error) {
 	var sw signedWrapper
 	if err := json.Unmarshal(wrapper, &sw); err != nil {
 		return nil, fmt.Errorf("pointer wrapper: %v", err)
 	}
+	// signer is who must have signed the payload: the root itself, or the
+	// scoped key the root delegated to.
+	signer, scope := pub, (*Grant)(nil)
+	if sw.Grant != nil {
+		g, err := verifyGrant(pub, sw.Grant)
+		if err != nil {
+			return nil, err
+		}
+		gpub, err := ParsePublicKey(g.Pub, "key grant pub")
+		if err != nil {
+			return nil, err
+		}
+		signer, scope = gpub, g
+	}
 	sig, err := base64.StdEncoding.DecodeString(sw.Sig)
 	if err != nil {
 		return nil, fmt.Errorf("pointer sig: %v", err)
 	}
-	if !ed25519.Verify(pub, []byte(sw.Payload), sig) {
+	if len(signer) != ed25519.PublicKeySize {
+		return nil, fmt.Errorf("channel pointer: no usable release public key")
+	}
+	if !ed25519.Verify(signer, []byte(sw.Payload), sig) {
 		return nil, fmt.Errorf("channel pointer signature verification failed")
 	}
 	payload, err := base64.StdEncoding.DecodeString(sw.Payload)
@@ -286,6 +343,15 @@ func verifyPointer(pub ed25519.PublicKey, wrapper []byte, wantApp, wantChannel s
 	}
 	if err := validatePointer(&p, wantApp, wantChannel); err != nil {
 		return nil, err
+	}
+	if scope != nil {
+		// promoted_at, not the wall clock: adoption re-verifies every pass, so
+		// comparing expiry against now would make an expired grant take a
+		// running route's channel resolution dark long after the promotion it
+		// was meant to gate (spec §5).
+		if err := scope.allows(p.Channel, p.PromotedAt); err != nil {
+			return nil, fmt.Errorf("channel pointer %s/%s: %w", p.App, p.Channel, err)
+		}
 	}
 	return &p, nil
 }
@@ -345,8 +411,15 @@ func GenerateKey() (seedB64, pubB64 string, err error) {
 
 // ParseSigningKey turns a base64 Ed25519 seed — from CARLOS_RELEASE_KEY —
 // into the signing key. src only names the origin in the error.
+//
+// A scoped key's seed carries the ScopedKeyPrefix tag, which is stripped
+// here: the bytes are an Ed25519 seed either way, and every root key already
+// in a secret store keeps parsing exactly as it did. Whether the tag was
+// there is a question for the caller (IsScopedSeed), which is the one that
+// knows whether a grant is required.
 func ParseSigningKey(b64, src string) (ed25519.PrivateKey, error) {
-	seed, err := base64.StdEncoding.DecodeString(strings.TrimSpace(b64))
+	seed, err := base64.StdEncoding.DecodeString(
+		strings.TrimPrefix(strings.TrimSpace(b64), ScopedKeyPrefix))
 	if err != nil || len(seed) != ed25519.SeedSize {
 		return nil, fmt.Errorf("%s: expected a base64 %d-byte Ed25519 seed", src, ed25519.SeedSize)
 	}
@@ -438,12 +511,11 @@ func putImmutable(ctx context.Context, s Store, key string, body []byte) error {
 }
 
 // GetManifest fetches and validates a release manifest, requiring it to name
-// the app/version its key claims. Reads the account-qualified key, falling
-// back to the legacy unqualified one for an app that hasn't been migrated
-// yet. Not-found is os.ErrNotExist-wrapped.
+// the app/version its key claims. Reads the account-qualified key and only
+// that one. Not-found is os.ErrNotExist-wrapped, and names `accounts migrate
+// -from legacy` for a deployment whose objects never moved.
 func GetManifest(ctx context.Context, s Store, acct, app, version string) (*Manifest, error) {
-	raw, _, _, err := GetWithFallback(ctx, s,
-		ManifestKey(acct, app, version), LegacyManifestKey(app, version))
+	raw, _, err := GetQualified(ctx, s, ManifestKey(acct, app, version))
 	if err != nil {
 		return nil, err
 	}
@@ -460,19 +532,27 @@ func GetManifest(ctx context.Context, s Store, acct, app, version string) (*Mani
 	return &m, nil
 }
 
+// Promote points a channel at a shipped version with the deployment's root
+// key. It is Signer.Promote with RootSigner — the shape every caller that
+// holds the root key (the console, the migration verb, the tests) keeps using
+// unchanged.
+func Promote(ctx context.Context, s Store, priv ed25519.PrivateKey, acct, app, channel, version string, rec ...Promotion) error {
+	return RootSigner(priv).Promote(ctx, s, acct, app, channel, version, rec...)
+}
+
 // Promote points a channel at a shipped version, signing the new pointer and
 // swapping it in via CAS (a concurrent promote surfaces as ErrCASConflict —
 // re-read and retry, never overwrite blind). The outgoing version is
 // prepended to History (capped at historyMax), which is what Rollback
-// consumes. An existing pointer must verify against this key's public half
-// before it is replaced: history from a document we can't trust doesn't get
-// carried forward.
+// consumes. An existing pointer must verify against the deployment's ROOT
+// public key before it is replaced: history from a document we can't trust
+// doesn't get carried forward.
 //
 // An optional rec appends an entry to the pointer's audit trail (who, from
 // which rung, hotfix or not). It is variadic because most callers — the
 // migration verb, the tests, anything moving a pointer mechanically — have no
 // promotion to record; a promotion a person made does.
-func Promote(ctx context.Context, s Store, priv ed25519.PrivateKey, acct, app, channel, version string, rec ...Promotion) error {
+func (sg Signer) Promote(ctx context.Context, s Store, acct, app, channel, version string, rec ...Promotion) error {
 	if !ValidAccount(acct) {
 		return fmt.Errorf("promote: invalid account %q", acct)
 	}
@@ -485,27 +565,38 @@ func Promote(ctx context.Context, s Store, priv ed25519.PrivateKey, acct, app, c
 	if !ValidVersion(version) || version == "dev" {
 		return fmt.Errorf("promote: invalid version %q", version)
 	}
+	// A scoped key learns it may not touch this channel HERE, before a single
+	// byte moves in either direction: no manifest read, no pointer read, and
+	// above all no write. The ladder refuses in the same style, and for the
+	// same reason — an operator finding out from a verifier three machines
+	// away has already been told the wrong thing about what happened.
+	if err := sg.allows(channel, time.Now().UTC()); err != nil {
+		return fmt.Errorf("promote: %w", err)
+	}
 	// A channel only ever points at a version that was actually shipped.
 	if _, err := GetManifest(ctx, s, acct, app, version); err != nil {
 		return fmt.Errorf("promote: version %s is not shipped: %w", version, err)
 	}
-	pub, _ := priv.Public().(ed25519.PublicKey)
+	pub := sg.verifyPub()
 	key := ChannelKey(acct, app, channel)
-	cur, etag, usedLegacy, err := GetWithFallback(ctx, s, key, LegacyChannelKey(app, channel))
+	// The qualified key and nothing else, so the etag CAS holds against the
+	// object actually being written. An app still on legacy keys reads as a
+	// FIRST promote here and its history does not come forward — carrying
+	// history across the two key spaces is `accounts migrate`'s job, not a
+	// side effect of the next deploy.
+	//
+	// GetQualified for uniform plumbing, though the hint it attaches is
+	// DISCARDED below: an absent pointer is the legitimate first promotion of
+	// a fresh channel, and an app that has never been promoted here is not
+	// thereby unmigrated. PromoteOnLadder makes that distinction, where the
+	// whole app's prefix is in view.
+	cur, etag, err := GetQualified(ctx, s, key)
 	var old *ChannelPointer
 	switch {
 	case err == nil:
 		old, err = verifyPointer(pub, cur, app, channel)
 		if err != nil {
 			return fmt.Errorf("promote: existing pointer at %s: %w", key, err)
-		}
-		// A legacy read's etag belongs to a DIFFERENT object, so the qualified
-		// Put must be create-only. The history still comes forward: promoting
-		// an unmigrated app moves it to the qualified key without losing its
-		// rollback targets, and leaves the legacy object untouched (shadowed,
-		// not deleted — deletion is the operator's gated step).
-		if usedLegacy {
-			etag = ""
 		}
 	case errors.Is(err, os.ErrNotExist):
 		old, etag = &ChannelPointer{}, "" // first promote: create-only Put
@@ -525,7 +616,7 @@ func Promote(ctx context.Context, s Store, priv ed25519.PrivateKey, acct, app, c
 		}
 		next.Audit = prependCapped(e, old.Audit, auditMax)
 	}
-	wrapper, err := signPointer(priv, next)
+	wrapper, err := signPointer(sg, next)
 	if err != nil {
 		return err
 	}
@@ -576,6 +667,15 @@ type PromoteResult struct {
 // replacement, so nothing that legitimately points a channel outside the
 // ladder (a migration, the console's canary flow) changes behaviour.
 func PromoteOnLadder(ctx context.Context, s Store, priv ed25519.PrivateKey, acct, app, channel, version string, opt PromoteOptions) (PromoteResult, error) {
+	return RootSigner(priv).PromoteOnLadder(ctx, s, acct, app, channel, version, opt)
+}
+
+// PromoteOnLadder as a scoped or root identity. A scoped key meets TWO gates
+// here, and they answer different questions: the ladder asks whether this
+// BUILD is mature enough for the rung, the grant asks whether this KEY may
+// reach it at all. -hotfix bypasses the first and can never bypass the
+// second — a bypass an operator can type is not a way to widen a delegation.
+func (sg Signer) PromoteOnLadder(ctx context.Context, s Store, acct, app, channel, version string, opt PromoteOptions) (PromoteResult, error) {
 	res := PromoteResult{Hotfix: opt.Hotfix}
 	if !ValidAccount(acct) {
 		return res, fmt.Errorf("promote: invalid account %q", acct)
@@ -589,14 +689,16 @@ func PromoteOnLadder(ctx context.Context, s Store, priv ed25519.PrivateKey, acct
 	if !ValidVersion(version) || version == "dev" {
 		return res, fmt.Errorf("promote: invalid version %q", version)
 	}
+	// Before the no-op read, before the prefix listing, before anything: a key
+	// that may not sign this channel is told so without touching the bucket.
+	if err := sg.allows(channel, time.Now().UTC()); err != nil {
+		return res, fmt.Errorf("promote: %w", err)
+	}
 	res.To, _ = Rung(channel)
-	pub, _ := priv.Public().(ed25519.PublicKey)
+	pub := sg.verifyPub()
 
 	// A repeat is a no-op, checked before anything else: re-running a command
-	// must not fail, whichever rung the build has since climbed to. Only the
-	// ACCOUNT-QUALIFIED pointer counts — an app still on a legacy key has not
-	// been written to its qualified key yet, and short-circuiting here would
-	// leave it there.
+	// must not fail, whichever rung the build has since climbed to.
 	if cur, _, err := s.Get(ctx, ChannelKey(acct, app, channel)); err == nil {
 		if p, verr := verifyPointer(pub, cur, app, channel); verr == nil && p.Version == version {
 			res.NoOp = true
@@ -605,6 +707,24 @@ func PromoteOnLadder(ctx context.Context, s Store, priv ed25519.PrivateKey, acct
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return res, fmt.Errorf("promote: read %s: %w", ChannelKey(acct, app, channel), err)
+	}
+
+	// An app with NOTHING under its account-qualified prefix cannot be
+	// promoted — Promote needs a shipped manifest there — so refuse now, while
+	// the reason is still nameable. Left to run on, the ladder answers first
+	// with "this build is on no rung yet", which is true (nothing qualified
+	// means no rung) and entirely beside the point on a deployment that
+	// upgraded from a pre-accounts binary and never migrated. Promote's own
+	// read cannot say it either: an absent pointer is the legitimate first
+	// promotion of a fresh channel, so the miss has to stay silent there.
+	//
+	// AppHasQualifiedObjects is the same test adopt applies to decide whether
+	// a missing pointer deserves the advice — one rule, two callers.
+	if has, err := AppHasQualifiedObjects(ctx, s, acct, app); err != nil {
+		return res, fmt.Errorf("promote: list %s: %w", AppPrefix(acct, app), err)
+	} else if !has {
+		return res, fmt.Errorf("promote: nothing has ever been shipped to %s under account %s%s",
+			app, acct, migrationHint(AppPrefix(acct, app)))
 	}
 
 	from, err := VersionRung(ctx, s, pub, acct, app, version)
@@ -624,7 +744,7 @@ func PromoteOnLadder(ctx context.Context, s Store, priv ed25519.PrivateKey, acct
 		}
 	}
 	rec := Promotion{From: res.From, To: res.To, Actor: opt.Actor, Hotfix: opt.Hotfix}
-	if err := Promote(ctx, s, priv, acct, app, channel, version, rec); err != nil {
+	if err := sg.Promote(ctx, s, acct, app, channel, version, rec); err != nil {
 		return res, err
 	}
 	return res, nil
@@ -645,7 +765,8 @@ func VersionRung(ctx context.Context, s Store, pub ed25519.PublicKey, acct, app,
 	if len(pub) != ed25519.PublicKeySize {
 		return "", fmt.Errorf("version rung: no usable release public key")
 	}
-	keys, prefix, _, err := ListWithFallback(ctx, s, ChannelsPrefix(acct, app), LegacyChannelsPrefix(app))
+	prefix := ChannelsPrefix(acct, app)
+	keys, err := s.List(ctx, prefix)
 	if err != nil {
 		return "", fmt.Errorf("list channels of %s: %w", app, err)
 	}
@@ -667,10 +788,11 @@ func VersionRung(ctx context.Context, s Store, pub ed25519.PublicKey, acct, app,
 
 // Channel resolves a channel's current pointer, verifying its signature —
 // the one read path the fleet uses, so nothing unsigned ever reaches a box.
-// Not-found is os.ErrNotExist-wrapped.
+// Account-qualified only: an app whose pointer is still at the legacy key
+// does not resolve here, it resolves after `accounts migrate`. Not-found is
+// os.ErrNotExist-wrapped and says exactly that.
 func Channel(ctx context.Context, s Store, pub ed25519.PublicKey, acct, app, channel string) (*ChannelPointer, error) {
-	raw, _, _, err := GetWithFallback(ctx, s,
-		ChannelKey(acct, app, channel), LegacyChannelKey(app, channel))
+	raw, _, err := GetQualified(ctx, s, ChannelKey(acct, app, channel))
 	if err != nil {
 		return nil, err
 	}
@@ -684,24 +806,33 @@ func Channel(ctx context.Context, s Store, pub ed25519.PublicKey, acct, app, cha
 // (that's how it got installed the first time), so evacuating a bad release
 // never itself sits in a bake window (bake.go).
 func Rollback(ctx context.Context, s Store, priv ed25519.PrivateKey, acct, app, channel string) error {
+	return RootSigner(priv).Rollback(ctx, s, acct, app, channel)
+}
+
+// Rollback as a scoped or root identity. A rollback signs a new pointer for
+// the same channel, so it is bounded by the same grant: a key that cannot
+// promote to stable cannot roll stable back either. Rolling back a channel
+// outside the scope needs the root key, which is the same answer as moving it
+// forward.
+func (sg Signer) Rollback(ctx context.Context, s Store, acct, app, channel string) error {
 	if !ValidAccount(acct) {
 		return fmt.Errorf("rollback: invalid account %q", acct)
 	}
 	if !ValidApp(app) || !ValidChannel(channel) {
 		return fmt.Errorf("rollback: invalid app/channel %s/%s", app, channel)
 	}
-	pub, _ := priv.Public().(ed25519.PublicKey)
+	if err := sg.allows(channel, time.Now().UTC()); err != nil {
+		return fmt.Errorf("rollback: %w", err)
+	}
+	pub := sg.verifyPub()
 	key := ChannelKey(acct, app, channel)
-	cur, etag, usedLegacy, err := GetWithFallback(ctx, s, key, LegacyChannelKey(app, channel))
+	cur, etag, err := GetQualified(ctx, s, key)
 	if err != nil {
 		return fmt.Errorf("rollback: %w", err)
 	}
 	old, err := verifyPointer(pub, cur, app, channel)
 	if err != nil {
 		return fmt.Errorf("rollback: existing pointer at %s: %w", key, err)
-	}
-	if usedLegacy {
-		etag = "" // the qualified key doesn't exist yet: create-only (see Promote)
 	}
 	if len(old.History) == 0 {
 		return fmt.Errorf("rollback: %s/%s has no previous version recorded", app, channel)
@@ -715,7 +846,7 @@ func Rollback(ctx context.Context, s Store, priv ed25519.PrivateKey, acct, app, 
 		// erase how the channel got here either.
 		Audit: old.Audit,
 	}
-	wrapper, err := signPointer(priv, next)
+	wrapper, err := signPointer(sg, next)
 	if err != nil {
 		return err
 	}

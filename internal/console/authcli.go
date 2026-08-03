@@ -62,6 +62,18 @@ const (
 	cliWriteBurst = 30
 	// cliPollInterval is the wait the console asks the CLI to keep, seconds.
 	cliPollInterval = 2
+
+	// cliShipWindow is ship's own budget window — an hour, not the minute
+	// every other CLI limiter uses: a ship is a deliberate release cut, not
+	// a poll or a login guess, so the window matches how often a human (or
+	// a CI job) actually does this.
+	cliShipWindow = time.Hour
+	// cliShipBurst bounds ship uploads per TOKEN (see handleAPIShip) within
+	// that hour. Ships are rare: a build-and-ship is a deliberate act run a
+	// handful of times a day at most, so ten in an hour is roomy for
+	// legitimate use while making a stolen token's usefulness for flooding
+	// storage negligible.
+	cliShipBurst = 10
 )
 
 // rateLimiter is a fixed-window counter, keyed by whatever the caller thinks
@@ -126,7 +138,7 @@ func (l *rateLimiter) allow(key string, now time.Time) bool {
 // cliLimits is the set of limiters the CLI endpoints share, hung off the
 // Server so a test gets a fresh set per fixture.
 type cliLimits struct {
-	start, poll, pollIP, guessAddr, guessIP, write *rateLimiter
+	start, poll, pollIP, guessAddr, guessIP, write, ship *rateLimiter
 }
 
 func newCLILimits() *cliLimits {
@@ -140,6 +152,10 @@ func newCLILimits() *cliLimits {
 		guessAddr: newRateLimiter(cliGuessBurst, cliRateWindow),
 		guessIP:   newRateLimiter(cliGuessBurst, cliRateWindow),
 		write:     newRateLimiter(cliWriteBurst, cliRateWindow),
+		// Ship gets its own budget, on its own window, keyed by token rather
+		// than address (see handleAPIShip) — an upload is a different shape
+		// of cost (bandwidth, storage) from the JSON mutations write covers.
+		ship: newRateLimiter(cliShipBurst, cliShipWindow),
 	}
 }
 
@@ -154,6 +170,14 @@ func (s *Server) registerCLIRoutes() {
 	s.mux.HandleFunc("GET /auth/cli/whoami", s.handleCLIWhoami)
 	s.mux.HandleFunc("POST /auth/cli/revoke", s.handleCLIRevoke)
 	s.mux.HandleFunc("POST /auth/cli/accounts", s.handleCLINewAccount)
+	// The CLI's read-only API (apicli.go) — deliberately a different prefix
+	// (/api/cli/) from the identity routes above (/auth/cli/), which must not
+	// move now that CLIs depend on them.
+	s.mux.HandleFunc("GET /api/cli/apps", s.handleAPIApps)
+	s.mux.HandleFunc("GET /api/cli/apps/{account}/{app}/channels", s.handleAPIChannels)
+	s.mux.HandleFunc("POST /api/cli/apps/{account}/{app}/promote", s.handleAPIPromote)
+	s.mux.HandleFunc("POST /api/cli/apps/{account}/{app}/rollback", s.handleAPIRollback)
+	s.mux.HandleFunc("POST /api/cli/apps/{account}/{app}/releases", s.handleAPIShip)
 }
 
 // clientIP is who the rate limiter counts against.

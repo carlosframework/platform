@@ -1,0 +1,1332 @@
+package appconfig
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"io"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/carlosframework/platform/internal/registry"
+	"github.com/carlosframework/platform/internal/release"
+)
+
+// execKit is the shared setup: store, registry, dataDir, keypair.
+func execKit(t *testing.T) (ctx context.Context, s release.Store, reg *registry.Registry, dataDir, priv, pub string) {
+	t.Helper()
+	s = release.NewDirStore(t.TempDir())
+	ctx = context.Background()
+	reg = testRegistry(t)
+	dataDir = t.TempDir()
+	var err error
+	priv, pub, err = GenerateKey()
+	if err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+	return
+}
+
+// captureStdout runs fn with os.Stdout redirected to a pipe and returns
+// everything fn printed. SyncExec logs via fmt.Printf directly to
+// os.Stdout, matching every other pass in this package — this is the only
+// way to pin a log line's presence without restructuring every call site
+// to take a Writer, so it's used sparingly: only where a test's whole
+// point IS that a specific line got printed (a `fmt.Printf` deleted by a
+// future edit would otherwise go unnoticed by every other test, which
+// only assert on the filesystem).
+func captureStdout(t *testing.T, fn func()) string {
+	t.Helper()
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("os.Pipe: %v", err)
+	}
+	old := os.Stdout
+	os.Stdout = w
+	defer func() { os.Stdout = old }()
+	fn()
+	if err := w.Close(); err != nil {
+		t.Fatalf("close pipe writer: %v", err)
+	}
+	var buf bytes.Buffer
+	if _, err := io.Copy(&buf, r); err != nil {
+		t.Fatalf("read captured stdout: %v", err)
+	}
+	return buf.String()
+}
+
+// failingKeyStore wraps a release.Store and makes Get fail with a fixed
+// error for exactly one key — simulating a transient bucket blip against a
+// single app's default bundle while every other key (other apps' bundles,
+// including in the SAME pass) resolves normally, the shape a real S3
+// SlowDown/503 against one object takes.
+type failingKeyStore struct {
+	release.Store
+	failKey string
+	err     error
+}
+
+func (f *failingKeyStore) Get(ctx context.Context, key string) ([]byte, string, error) {
+	if key == f.failKey {
+		return nil, "", f.err
+	}
+	return f.Store.Get(ctx, key)
+}
+
+func TestSyncExecWritesConfigFileAndBouncesOnChange(t *testing.T) {
+	ctx, s, reg, dd, priv, _ := execKit(t)
+	pk, err := ParsePrivateKey(priv, "test")
+	if err != nil {
+		t.Fatalf("ParsePrivateKey: %v", err)
+	}
+	if err := SetEnv(ctx, s, "bab", "eleven", map[string]string{"LOG_LEVEL": "debug"}); err != nil {
+		t.Fatalf("SetEnv: %v", err)
+	}
+	if err := reg.Upsert(registry.Route{
+		Host: "inst.example.com", Kind: "instance", App: "eleven", Account: "bab",
+		Status: "ready", Socket: "/run/carlos/inst.sock",
+	}); err != nil {
+		t.Fatalf("Upsert: %v", err)
+	}
+	var bounced []string
+	bounce := func(h string) error { bounced = append(bounced, h); return nil }
+	if err := SyncExec(ctx, reg, s, pk, dd, bounce); err != nil {
+		t.Fatalf("SyncExec: %v", err)
+	}
+	got, err := os.ReadFile(filepath.Join(dd, "inst.example.com.config.env"))
+	if err != nil {
+		t.Fatalf("read config env: %v", err)
+	}
+	if string(got) != "LOG_LEVEL=debug\n" {
+		t.Fatalf("config env = %q, want LOG_LEVEL=debug", got)
+	}
+	if fi, _ := os.Stat(filepath.Join(dd, "inst.example.com.config.env")); fi.Mode().Perm() != 0o600 {
+		t.Fatalf("config env mode = %v, want 0600", fi.Mode().Perm())
+	}
+	if len(bounced) != 1 || bounced[0] != "inst.example.com" {
+		t.Fatalf("bounced = %v, want exactly [inst.example.com]", bounced)
+	}
+	// Second pass, nothing changed: no bounce.
+	bounced = nil
+	if err := SyncExec(ctx, reg, s, pk, dd, bounce); err != nil {
+		t.Fatalf("SyncExec (second): %v", err)
+	}
+	if len(bounced) != 0 {
+		t.Fatalf("unchanged pass bounced %v, want none", bounced)
+	}
+}
+
+func TestSyncExecRemovesFileWhenManifestDeleted(t *testing.T) {
+	ctx, s, reg, dd, priv, _ := execKit(t)
+	pk, _ := ParsePrivateKey(priv, "test")
+	if err := reg.Upsert(registry.Route{
+		Host: "inst.example.com", Kind: "instance", App: "eleven", Account: "bab",
+		Status: "ready", Socket: "/run/carlos/inst.sock",
+	}); err != nil {
+		t.Fatalf("Upsert: %v", err)
+	}
+	// A config file sync wrote earlier, whose manifest object is now gone:
+	// only sync writes this namespace, so it must be removed — and the
+	// running instance bounced, or it keeps stale config until next wake.
+	path := filepath.Join(dd, "inst.example.com.config.env")
+	if err := os.WriteFile(path, []byte("OLD=1\n"), 0o600); err != nil {
+		t.Fatalf("stage: %v", err)
+	}
+	var bounced []string
+	if err := SyncExec(ctx, reg, s, pk, dd, func(h string) error {
+		bounced = append(bounced, h)
+		return nil
+	}); err != nil {
+		t.Fatalf("SyncExec: %v", err)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("config file survived manifest deletion, stat err = %v", err)
+	}
+	if len(bounced) != 1 {
+		t.Fatalf("bounced = %v, want the stale-config instance bounced once", bounced)
+	}
+}
+
+// TestSyncExecMassRemovalGuardRefusesWhenEveryGroupResolvesAbsent covers
+// F4's misconfiguration guard: two distinct apps' groups both resolve
+// "manifest absent" in the same pass (the shape a mangled registry account
+// column produces — release.RouteAccount falls back to "ops" for every
+// route at once, so every group's bucket key 404s together). Both
+// existing config files must survive, and neither instance is bounced —
+// an unguarded pass would otherwise wipe every config file on the box in
+// one sweep from what might be a registry fault, not a real deletion.
+func TestSyncExecMassRemovalGuardRefusesWhenEveryGroupResolvesAbsent(t *testing.T) {
+	ctx, s, reg, dd, priv, _ := execKit(t)
+	pk, _ := ParsePrivateKey(priv, "test")
+	// Neither app ever had SetEnv called: both groups' manifest objects are
+	// genuinely absent from the bucket.
+	routes := []registry.Route{
+		{Host: "a.example.com", Kind: "instance", App: "eleven", Account: "bab", Status: "ready", Socket: "/run/carlos/a.sock"},
+		{Host: "b.example.com", Kind: "instance", App: "titogo", Account: "bab", Status: "ready", Socket: "/run/carlos/b.sock"},
+	}
+	for _, rt := range routes {
+		if err := reg.Upsert(rt); err != nil {
+			t.Fatalf("Upsert %s: %v", rt.Host, err)
+		}
+	}
+	pathA := filepath.Join(dd, "a.example.com.config.env")
+	pathB := filepath.Join(dd, "b.example.com.config.env")
+	if err := os.WriteFile(pathA, []byte("OLD=1\n"), 0o600); err != nil {
+		t.Fatalf("stage a: %v", err)
+	}
+	if err := os.WriteFile(pathB, []byte("OLD=2\n"), 0o600); err != nil {
+		t.Fatalf("stage b: %v", err)
+	}
+	var bounced []string
+	if err := SyncExec(ctx, reg, s, pk, dd, func(h string) error {
+		bounced = append(bounced, h)
+		return nil
+	}); err != nil {
+		t.Fatalf("SyncExec: %v", err)
+	}
+	if _, err := os.Stat(pathA); err != nil {
+		t.Fatalf("a's config file was removed despite the mass-removal guard: %v", err)
+	}
+	if _, err := os.Stat(pathB); err != nil {
+		t.Fatalf("b's config file was removed despite the mass-removal guard: %v", err)
+	}
+	if len(bounced) != 0 {
+		t.Fatalf("bounced = %v, want none — the guard must hold back both the removal and the bounce", bounced)
+	}
+}
+
+// TestSyncExecMassRemovalGuardDoesNotBlockNormalConvergence covers the
+// guard's other edge: with two apps in the pass but only ONE absent, that
+// one's file is still removed normally — the guard only fires when EVERY
+// group is absent, so a real single-app deletion on a multi-app box must
+// keep converging.
+func TestSyncExecMassRemovalGuardDoesNotBlockNormalConvergence(t *testing.T) {
+	ctx, s, reg, dd, priv, _ := execKit(t)
+	pk, _ := ParsePrivateKey(priv, "test")
+	if err := SetEnv(ctx, s, "bab", "eleven", map[string]string{"LOG_LEVEL": "debug"}); err != nil {
+		t.Fatalf("SetEnv: %v", err)
+	}
+	// titogo's manifest is never set: absent, but eleven's is present, so
+	// this pass is NOT unanimous.
+	routes := []registry.Route{
+		{Host: "a.example.com", Kind: "instance", App: "eleven", Account: "bab", Status: "ready", Socket: "/run/carlos/a.sock"},
+		{Host: "b.example.com", Kind: "instance", App: "titogo", Account: "bab", Status: "ready", Socket: "/run/carlos/b.sock"},
+	}
+	for _, rt := range routes {
+		if err := reg.Upsert(rt); err != nil {
+			t.Fatalf("Upsert %s: %v", rt.Host, err)
+		}
+	}
+	pathA := filepath.Join(dd, "a.example.com.config.env")
+	pathB := filepath.Join(dd, "b.example.com.config.env")
+	if err := os.WriteFile(pathB, []byte("OLD=2\n"), 0o600); err != nil {
+		t.Fatalf("stage b: %v", err)
+	}
+	var bounced []string
+	if err := SyncExec(ctx, reg, s, pk, dd, func(h string) error {
+		bounced = append(bounced, h)
+		return nil
+	}); err != nil {
+		t.Fatalf("SyncExec: %v", err)
+	}
+	if _, err := os.Stat(pathA); err != nil {
+		t.Fatalf("a's config file wasn't written: %v", err)
+	}
+	if _, err := os.Stat(pathB); !os.IsNotExist(err) {
+		t.Fatalf("b's config file survived its manifest's absence, stat err = %v", err)
+	}
+	// a's file is a fresh write (its manifest has real content, unlike
+	// b's), so it bounces too — both changes converge normally.
+	if !slices.Contains(bounced, "a.example.com") || !slices.Contains(bounced, "b.example.com") || len(bounced) != 2 {
+		t.Fatalf("bounced = %v, want exactly [a.example.com b.example.com] (order not guaranteed)", bounced)
+	}
+}
+
+// TestSyncExecRendersEachRoutesBoundEnvironment is the exec-path twin of
+// sync.go's TestSyncRendersEachRoutesBoundEnvironment: two instances of ONE
+// app, one bound to a named environment and one unbound, must land
+// DIFFERENT files in the same pass — the bound one gets the default bundle
+// overlaid by its environment (environment wins per key), the unbound one
+// gets the default bundle alone. Grouping on (acct, app) alone would render
+// whichever route came first into both.
+func TestSyncExecRendersEachRoutesBoundEnvironment(t *testing.T) {
+	ctx, s, reg, dd, priv, _ := execKit(t)
+	pk, err := ParsePrivateKey(priv, "test")
+	if err != nil {
+		t.Fatalf("ParsePrivateKey: %v", err)
+	}
+	if err := SetEnv(ctx, s, "bab", "eleven", map[string]string{
+		"LOG_LEVEL": "info",
+		"BASE_ONLY": "1",
+	}); err != nil {
+		t.Fatalf("SetEnv: %v", err)
+	}
+	if err := SaveEnvironment(ctx, s, "bab", "eleven", "demo", map[string]Var{
+		"LOG_LEVEL": {Kind: "env", Value: "debug"}, // overrides the default
+		"DEMO_ONLY": {Kind: "env", Value: "yes"},   // adds
+	}, nil); err != nil {
+		t.Fatalf("SaveEnvironment: %v", err)
+	}
+	routes := []registry.Route{
+		{Host: "demo.example.com", Kind: "instance", App: "eleven", Account: "bab",
+			Status: "ready", Socket: "/run/carlos/demo.sock", Environment: "demo"},
+		{Host: "plain.example.com", Kind: "instance", App: "eleven", Account: "bab",
+			Status: "ready", Socket: "/run/carlos/plain.sock"},
+	}
+	for _, rt := range routes {
+		if err := reg.Upsert(rt); err != nil {
+			t.Fatalf("Upsert %s: %v", rt.Host, err)
+		}
+	}
+	if err := SyncExec(ctx, reg, s, pk, dd, func(string) error { return nil }); err != nil {
+		t.Fatalf("SyncExec: %v", err)
+	}
+	want := map[string]string{
+		"demo.example.com":  "BASE_ONLY=1\nDEMO_ONLY=yes\nLOG_LEVEL=debug\n",
+		"plain.example.com": "BASE_ONLY=1\nLOG_LEVEL=info\n",
+	}
+	for host, w := range want {
+		got, err := os.ReadFile(filepath.Join(dd, host+".config.env"))
+		if err != nil {
+			t.Fatalf("read %s config env: %v", host, err)
+		}
+		if string(got) != w {
+			t.Fatalf("%s config env = %q, want %q", host, got, w)
+		}
+	}
+}
+
+// TestSyncExecLeavesFileUntouchedWhenBoundEnvironmentIsMissing pins the
+// distinction that matters most on this path: a bound environment that is
+// not in the bucket is an ERROR, never absence. Absence removes the config
+// file here (sync owns the namespace) — so folding the two together would
+// strip a live instance's whole config, and bounce it onto the stripped
+// file, because someone deleted a bundle. The file must survive untouched
+// and the route must not be bounced.
+func TestSyncExecLeavesFileUntouchedWhenBoundEnvironmentIsMissing(t *testing.T) {
+	ctx, s, reg, dd, priv, _ := execKit(t)
+	pk, _ := ParsePrivateKey(priv, "test")
+	if err := SetEnv(ctx, s, "bab", "eleven", map[string]string{"LOG_LEVEL": "info"}); err != nil {
+		t.Fatalf("SetEnv: %v", err)
+	}
+	if err := reg.Upsert(registry.Route{
+		Host: "ghost.example.com", Kind: "instance", App: "eleven", Account: "bab",
+		Status: "ready", Socket: "/run/carlos/g.sock", Environment: "never-created",
+	}); err != nil {
+		t.Fatalf("Upsert: %v", err)
+	}
+	// The last good render, from before the bundle went missing.
+	path := filepath.Join(dd, "ghost.example.com.config.env")
+	const lastGood = "LOG_LEVEL=trace\n"
+	if err := os.WriteFile(path, []byte(lastGood), 0o600); err != nil {
+		t.Fatalf("stage: %v", err)
+	}
+	var bounced []string
+	if err := SyncExec(ctx, reg, s, pk, dd, func(h string) error {
+		bounced = append(bounced, h)
+		return nil
+	}); err != nil {
+		t.Fatalf("SyncExec: %v", err)
+	}
+	got, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("config file removed on an unresolved environment: %v", err)
+	}
+	if string(got) != lastGood {
+		t.Fatalf("config env = %q, want it left exactly as-is (%q)", got, lastGood)
+	}
+	if len(bounced) != 0 {
+		t.Fatalf("bounced = %v, want none — an unresolved route is not a changed route", bounced)
+	}
+}
+
+// TestSyncExecOverlayOnlyAppDropsStaleKeys pins the deliberate divergence
+// from the unit path: SyncExec has NO lostKeys/defaultMissing guard, and
+// must not grow one.
+//
+// This is the exact shape sync.go REFUSES (2026-08-02 review, CRITICAL 1):
+// a route bound to an environment whose app has no default config.json at
+// all, so the merged view is the overlay bundle ALONE, dropping a key the
+// file on disk already holds. On the unit path that refusal is right —
+// /etc/carlos/apps/<host>.env may have been hand-staged by an operator
+// before the app's config was ever imported into the bucket, so those keys
+// are not sync's to delete, and the documented migration step (create a
+// small override, bind the routes) would otherwise wipe them as root.
+//
+// Here it is wrong. Every byte of a .config.env was rendered by a previous
+// pass of SyncExec from a manifest — the namespace is sync-owned by
+// construction, nothing hand-staged can be in it — so a key the merged
+// view no longer contains is stale config that was removed from the
+// bucket, and dropping it IS the convergence. The instance's own
+// <host>.env, the one hand-staged file in this directory, is a separate
+// file layered on top at spawn and never read or written by this sweep.
+//
+// Import the guard and this test fails, which is the point.
+func TestSyncExecOverlayOnlyAppDropsStaleKeys(t *testing.T) {
+	ctx, s, reg, dd, priv, _ := execKit(t)
+	pk, _ := ParsePrivateKey(priv, "test")
+	// No SetEnv for eleven: the app has NO default bundle, only an
+	// environment overlay. STALE is in neither.
+	if err := SaveEnvironment(ctx, s, "bab", "eleven", "demo", map[string]Var{
+		"KEPT": {Kind: "env", Value: "1"},
+	}, nil); err != nil {
+		t.Fatalf("SaveEnvironment: %v", err)
+	}
+	if err := reg.Upsert(registry.Route{
+		Host: "inst.example.com", Kind: "instance", App: "eleven", Account: "bab",
+		Status: "ready", Socket: "/run/carlos/inst.sock", Environment: "demo",
+	}); err != nil {
+		t.Fatalf("Upsert: %v", err)
+	}
+	// A file an earlier pass rendered, back when STALE was still in the
+	// bundle. Sync wrote it, so sync gets to drop it.
+	path := filepath.Join(dd, "inst.example.com.config.env")
+	if err := os.WriteFile(path, []byte("KEPT=1\nSTALE=old\n"), 0o600); err != nil {
+		t.Fatalf("stage: %v", err)
+	}
+	var bounced []string
+	if err := SyncExec(ctx, reg, s, pk, dd, func(h string) error {
+		bounced = append(bounced, h)
+		return nil
+	}); err != nil {
+		t.Fatalf("SyncExec: %v", err)
+	}
+	got, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read config env: %v", err)
+	}
+	if string(got) != "KEPT=1\n" {
+		t.Fatalf("config env = %q, want the overlay ALONE (KEPT=1) — a key-loss guard must not be imported onto this path", got)
+	}
+	if len(bounced) != 1 || bounced[0] != "inst.example.com" {
+		t.Fatalf("bounced = %v, want exactly one bounce for the dropped key", bounced)
+	}
+}
+
+// TestSyncExecMassRemovalGuardIgnoresErroredGroups: an app whose bound
+// environment is missing is in neither the absent nor the present column,
+// so it must not sit in the guard's denominator and disarm it. Two
+// genuinely-absent groups plus one errored group is still "every resolvable
+// group is absent" — the guard fires, and the errored route's file is left
+// alone by the error path regardless.
+func TestSyncExecMassRemovalGuardIgnoresErroredGroups(t *testing.T) {
+	ctx, s, reg, dd, priv, _ := execKit(t)
+	pk, _ := ParsePrivateKey(priv, "test")
+	// keymail has a default bundle but its bound environment is missing:
+	// that group resolves to an error, not to absence.
+	if err := SetEnv(ctx, s, "bab", "keymail", map[string]string{"K": "1"}); err != nil {
+		t.Fatalf("SetEnv: %v", err)
+	}
+	routes := []registry.Route{
+		{Host: "a.example.com", Kind: "instance", App: "eleven", Account: "bab", Status: "ready", Socket: "/run/carlos/a.sock"},
+		{Host: "b.example.com", Kind: "instance", App: "titogo", Account: "bab", Status: "ready", Socket: "/run/carlos/b.sock"},
+		{Host: "c.example.com", Kind: "instance", App: "keymail", Account: "bab", Status: "ready", Socket: "/run/carlos/c.sock", Environment: "gone"},
+	}
+	for _, rt := range routes {
+		if err := reg.Upsert(rt); err != nil {
+			t.Fatalf("Upsert %s: %v", rt.Host, err)
+		}
+	}
+	for _, h := range []string{"a.example.com", "b.example.com", "c.example.com"} {
+		if err := os.WriteFile(filepath.Join(dd, h+".config.env"), []byte("OLD=1\n"), 0o600); err != nil {
+			t.Fatalf("stage %s: %v", h, err)
+		}
+	}
+	var bounced []string
+	if err := SyncExec(ctx, reg, s, pk, dd, func(h string) error {
+		bounced = append(bounced, h)
+		return nil
+	}); err != nil {
+		t.Fatalf("SyncExec: %v", err)
+	}
+	for _, h := range []string{"a.example.com", "b.example.com", "c.example.com"} {
+		if _, err := os.Stat(filepath.Join(dd, h+".config.env")); err != nil {
+			t.Fatalf("%s: config file removed despite the mass-removal guard: %v", h, err)
+		}
+	}
+	if len(bounced) != 0 {
+		t.Fatalf("bounced = %v, want none", bounced)
+	}
+}
+
+func TestSyncExecNeverTouchesInstanceEnvOrOutOfScopeRoutes(t *testing.T) {
+	ctx, s, reg, dd, priv, _ := execKit(t)
+	pk, _ := ParsePrivateKey(priv, "test")
+	if err := SetEnv(ctx, s, "bab", "eleven", map[string]string{"A": "1"}); err != nil {
+		t.Fatalf("SetEnv: %v", err)
+	}
+	// The instance's own env file must never be read, changed, or reaped.
+	own := filepath.Join(dd, "inst.example.com.env")
+	if err := os.WriteFile(own, []byte("CARLOS_ADMIN_TOKEN=tok\n"), 0o600); err != nil {
+		t.Fatalf("stage own env: %v", err)
+	}
+	routes := []registry.Route{
+		{Host: "inst.example.com", Kind: "instance", App: "eleven", Account: "bab", Status: "ready", Socket: "/run/carlos/inst.sock"},
+		{Host: "unit.example.com", Kind: "instance", App: "eleven", Account: "bab", Status: "ready", Socket: "/run/carlos/u.sock", Backing: registry.BackingUnit},
+		{Host: "proxy.example.com", Kind: "instance", App: "eleven", Account: "bab", Status: "ready", Addr: "127.0.0.1:8444"},
+		{Host: "alias.example.com", Kind: "instance", App: "eleven", Account: "bab", Status: "ready", Socket: "/run/carlos/a.sock", Platform: true},
+		{Host: "pending.example.com", Kind: "instance", App: "eleven", Account: "bab", Status: "provisioning", Socket: "/run/carlos/p.sock"},
+	}
+	for _, rt := range routes {
+		if err := reg.Upsert(rt); err != nil {
+			t.Fatalf("Upsert %s: %v", rt.Host, err)
+		}
+	}
+	if err := SyncExec(ctx, reg, s, pk, dd, func(string) error { return nil }); err != nil {
+		t.Fatalf("SyncExec: %v", err)
+	}
+	if got, _ := os.ReadFile(own); string(got) != "CARLOS_ADMIN_TOKEN=tok\n" {
+		t.Fatalf("instance env file was touched: %q", got)
+	}
+	if _, err := os.Stat(filepath.Join(dd, "inst.example.com.config.env")); err != nil {
+		t.Fatalf("in-scope route got no config file: %v", err)
+	}
+	for _, h := range []string{"unit.example.com", "proxy.example.com", "alias.example.com", "pending.example.com"} {
+		if _, err := os.Stat(filepath.Join(dd, h+".config.env")); !os.IsNotExist(err) {
+			t.Fatalf("out-of-scope route %s got a config file, stat err = %v", h, err)
+		}
+	}
+}
+
+func TestSyncExecReapsOnlyItsOwnNamespace(t *testing.T) {
+	ctx, s, reg, dd, priv, _ := execKit(t)
+	pk, _ := ParsePrivateKey(priv, "test")
+	if err := SetEnv(ctx, s, "bab", "eleven", map[string]string{"X": "1"}); err != nil {
+		t.Fatalf("SetEnv: %v", err)
+	}
+	if err := reg.Upsert(registry.Route{
+		Host: "live.example.com", Kind: "instance", App: "eleven", Account: "bab",
+		Status: "ready", Socket: "/run/carlos/l.sock",
+	}); err != nil {
+		t.Fatalf("Upsert: %v", err)
+	}
+	files := map[string]bool{ // name -> should survive
+		"live.example.com.config.env":     true,  // has a route
+		"gone.example.com.config.env":     false, // no route: reaped
+		"gone.example.com.config.env.tmp": false, // stale tmp: reaped
+		"gone.example.com.env":            true,  // NOT ours: instance file, never reaped
+		"gone.example.com-sidecar.env":    true,  // NOT ours: sidecar file, never reaped
+	}
+	for name := range files {
+		if err := os.WriteFile(filepath.Join(dd, name), []byte("X=1\n"), 0o600); err != nil {
+			t.Fatalf("stage %s: %v", name, err)
+		}
+	}
+	if err := SyncExec(ctx, reg, s, pk, dd, func(string) error { return nil }); err != nil {
+		t.Fatalf("SyncExec: %v", err)
+	}
+	for name, keep := range files {
+		_, err := os.Stat(filepath.Join(dd, name))
+		if keep && err != nil {
+			t.Fatalf("%s: want kept, got %v", name, err)
+		}
+		if !keep && !os.IsNotExist(err) {
+			t.Fatalf("%s: want reaped, stat err = %v", name, err)
+		}
+	}
+}
+
+// TestSyncExecReapsOnlyItsOwnNamespaceWithAddrShapeInTheMix is the reap
+// test's issue #18 twin: an opted-in addr route's own file survives reap
+// (it has a route row, same as any in-scope route), and a stray
+// *.config.env with NO route row at all is reaped regardless of which
+// exec shape produced it in some earlier pass — reap keys purely on
+// (namespace suffix, route existence), never on shape or opt-in.
+func TestSyncExecReapsOnlyItsOwnNamespaceWithAddrShapeInTheMix(t *testing.T) {
+	ctx, s, reg, dd, priv, _ := execKit(t)
+	pk, _ := ParsePrivateKey(priv, "test")
+	if err := SetEnv(ctx, s, "bab", "titogo", map[string]string{"X": "1"}); err != nil {
+		t.Fatalf("SetEnv: %v", err)
+	}
+	if err := SetExecDelivery(ctx, s, "bab", "titogo", ExecDeliveryFile); err != nil {
+		t.Fatalf("SetExecDelivery: %v", err)
+	}
+	if err := reg.Upsert(registry.Route{
+		Host: "live.go.tito.io", Kind: "instance", App: "titogo", Account: "bab",
+		Status: "ready", Addr: "127.0.0.1:8444",
+	}); err != nil {
+		t.Fatalf("Upsert: %v", err)
+	}
+	files := map[string]bool{ // name -> should survive
+		"live.go.tito.io.config.env": true,  // opted-in addr route, has a route row
+		"gone.go.tito.io.config.env": false, // no route row at all: reaped, whatever shape wrote it
+	}
+	for name := range files {
+		if err := os.WriteFile(filepath.Join(dd, name), []byte("X=1\n"), 0o600); err != nil {
+			t.Fatalf("stage %s: %v", name, err)
+		}
+	}
+	var bounced []string
+	if err := SyncExec(ctx, reg, s, pk, dd, func(h string) error {
+		bounced = append(bounced, h)
+		return nil
+	}); err != nil {
+		t.Fatalf("SyncExec: %v", err)
+	}
+	for name, keep := range files {
+		_, err := os.Stat(filepath.Join(dd, name))
+		if keep && err != nil {
+			t.Fatalf("%s: want kept, got %v", name, err)
+		}
+		if !keep && !os.IsNotExist(err) {
+			t.Fatalf("%s: want reaped, stat err = %v", name, err)
+		}
+	}
+	// The reap pass itself must never bounce — reap's log line says "no
+	// route on this box", never "bounce"; and the addr route's own
+	// convergence (a fresh, unchanged-content write above) must not
+	// bounce either.
+	if len(bounced) != 0 {
+		t.Fatalf("bounced = %v, want none", bounced)
+	}
+}
+
+func TestSyncExecEmptyRegistryRemovesNothing(t *testing.T) {
+	ctx, s, reg, dd, priv, _ := execKit(t)
+	pk, _ := ParsePrivateKey(priv, "test")
+	path := filepath.Join(dd, "orphan.example.com.config.env")
+	if err := os.WriteFile(path, []byte("X=1\n"), 0o600); err != nil {
+		t.Fatalf("stage: %v", err)
+	}
+	if err := SyncExec(ctx, reg, s, pk, dd, func(string) error { return nil }); err != nil {
+		t.Fatalf("SyncExec: %v", err)
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("empty registry removed a config file: %v", err)
+	}
+}
+
+func TestSyncExecRefusesNonBareHostname(t *testing.T) {
+	_, _, _, dd, priv, _ := execKit(t) // routes injected directly via the per-route helper below
+	pk, _ := ParsePrivateKey(priv, "test")
+	m := &Manifest{Schema: 1, App: "eleven", Vars: map[string]Var{"A": {Kind: "env", Value: "1"}}}
+	for _, host := range []string{"../escape", "a/b", "", ".", ".."} {
+		syncExecHost(registry.Route{Host: host}, m, "apps/bab/eleven/config.json", pk, dd, func(string) error { return nil }, "")
+	}
+	ents, err := os.ReadDir(dd)
+	if err != nil {
+		t.Fatalf("read dataDir: %v", err)
+	}
+	if len(ents) != 0 {
+		t.Fatalf("dataDir = %v, want nothing written for non-bare hostnames", ents)
+	}
+}
+
+// TestSyncExecOptedInAddrRouteMaterializesFile is issue #18's core case:
+// a TCP-addr route (Socket == "", Addr != "") whose app opted in via
+// ExecDeliveryFile in its default bundle gets the identical
+// <host>.config.env a socket-exec route would — same rendering, same
+// layering guarantees — even though carlos neither spawned nor owns the
+// process behind it.
+func TestSyncExecOptedInAddrRouteMaterializesFile(t *testing.T) {
+	ctx, s, reg, dd, priv, _ := execKit(t)
+	pk, err := ParsePrivateKey(priv, "test")
+	if err != nil {
+		t.Fatalf("ParsePrivateKey: %v", err)
+	}
+	if err := SetEnv(ctx, s, "bab", "titogo", map[string]string{"TITOGO_DEMO_BANNER": "1"}); err != nil {
+		t.Fatalf("SetEnv: %v", err)
+	}
+	if err := SetExecDelivery(ctx, s, "bab", "titogo", ExecDeliveryFile); err != nil {
+		t.Fatalf("SetExecDelivery: %v", err)
+	}
+	if err := reg.Upsert(registry.Route{
+		Host: "demo.go.tito.io", Kind: "instance", App: "titogo", Account: "bab",
+		Status: "ready", Addr: "127.0.0.1:8444",
+	}); err != nil {
+		t.Fatalf("Upsert: %v", err)
+	}
+	if err := SyncExec(ctx, reg, s, pk, dd, func(string) error { return nil }); err != nil {
+		t.Fatalf("SyncExec: %v", err)
+	}
+	got, err := os.ReadFile(filepath.Join(dd, "demo.go.tito.io.config.env"))
+	if err != nil {
+		t.Fatalf("opted-in TCP-addr route got no config file: %v", err)
+	}
+	want := execAddrConfigHeader + "TITOGO_DEMO_BANNER=1\n"
+	if string(got) != want {
+		t.Fatalf("config env = %q, want %q (issue #18's required header, then the vars)", got, want)
+	}
+
+	// Idempotence must survive the header (2026-08-03 re-review, IMPORTANT
+	// 7): the up-to-date comparison has to include the header bytes, or an
+	// unchanged pass rewrites this secrets-bearing root-owned file every
+	// tick forever. The socket shape has this pin; before this assertion,
+	// moving the header prepend after the comparison left the whole suite
+	// green. mtime is the observable: a second pass over unchanged config
+	// must not touch the file.
+	path := filepath.Join(dd, "demo.go.tito.io.config.env")
+	before, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(10 * time.Millisecond) // ensure a rewrite would move mtime
+	if err := SyncExec(ctx, reg, s, pk, dd, func(string) error { return nil }); err != nil {
+		t.Fatalf("SyncExec (second pass): %v", err)
+	}
+	after, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !after.ModTime().Equal(before.ModTime()) {
+		t.Fatalf("an unchanged second pass rewrote the config file (mtime %v -> %v)", before.ModTime(), after.ModTime())
+	}
+}
+
+// TestSyncExecUnoptedAddrRouteIsSkipped pins the un-opted case: the exact
+// same TCP-addr route shape, but its app never set exec_delivery, is
+// skipped exactly as before issue #18's third case existed — no file, no
+// error, nothing to converge or remove.
+func TestSyncExecUnoptedAddrRouteIsSkipped(t *testing.T) {
+	ctx, s, reg, dd, priv, _ := execKit(t)
+	pk, err := ParsePrivateKey(priv, "test")
+	if err != nil {
+		t.Fatalf("ParsePrivateKey: %v", err)
+	}
+	if err := SetEnv(ctx, s, "bab", "titogo", map[string]string{"TITOGO_DEMO_BANNER": "1"}); err != nil {
+		t.Fatalf("SetEnv: %v", err)
+	}
+	// Deliberately no SetExecDelivery call.
+	if err := reg.Upsert(registry.Route{
+		Host: "demo.go.tito.io", Kind: "instance", App: "titogo", Account: "bab",
+		Status: "ready", Addr: "127.0.0.1:8444",
+	}); err != nil {
+		t.Fatalf("Upsert: %v", err)
+	}
+	if err := SyncExec(ctx, reg, s, pk, dd, func(string) error { return nil }); err != nil {
+		t.Fatalf("SyncExec: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dd, "demo.go.tito.io.config.env")); !os.IsNotExist(err) {
+		t.Fatalf("un-opted TCP-addr route got a config file, stat err = %v", err)
+	}
+}
+
+// TestSyncExecUnrecognizedExecDeliveryValueIgnoredNotFatal covers additive
+// discipline (CLAUDE.md): a manifest a NEWER carlos wrote, carrying an
+// exec_delivery value this binary doesn't understand, must not brick this
+// box's sync — the whole pass must still succeed, the unknown value must
+// be treated as "not opted in" (not a fatal error, not silently treated
+// as "file"), and OTHER apps' routes in the same pass must converge
+// normally.
+func TestSyncExecUnrecognizedExecDeliveryValueIgnoredNotFatal(t *testing.T) {
+	ctx, s, reg, dd, priv, _ := execKit(t)
+	pk, err := ParsePrivateKey(priv, "test")
+	if err != nil {
+		t.Fatalf("ParsePrivateKey: %v", err)
+	}
+	// Written directly, bypassing SetExecDelivery's set-time refusal — the
+	// shape of a manifest a newer binary produced.
+	raw := []byte(`{"schema":1,"app":"titogo","vars":{"K":{"kind":"env","value":"1"}},"exec_delivery":"grpc"}`)
+	if _, err := s.Put(ctx, Key("bab", "titogo"), raw, ""); err != nil {
+		t.Fatalf("Put: %v", err)
+	}
+	// A second, ordinary socket-exec app in the same pass, to prove the
+	// unknown value doesn't abort or otherwise disturb the rest of the
+	// sweep.
+	if err := SetEnv(ctx, s, "bab", "eleven", map[string]string{"LOG_LEVEL": "debug"}); err != nil {
+		t.Fatalf("SetEnv: %v", err)
+	}
+	routes := []registry.Route{
+		{Host: "demo.go.tito.io", Kind: "instance", App: "titogo", Account: "bab", Status: "ready", Addr: "127.0.0.1:8444"},
+		{Host: "inst.example.com", Kind: "instance", App: "eleven", Account: "bab", Status: "ready", Socket: "/run/carlos/inst.sock"},
+	}
+	for _, rt := range routes {
+		if err := reg.Upsert(rt); err != nil {
+			t.Fatalf("Upsert %s: %v", rt.Host, err)
+		}
+	}
+	var syncErr error
+	out := captureStdout(t, func() {
+		syncErr = SyncExec(ctx, reg, s, pk, dd, func(string) error { return nil })
+	})
+	if syncErr != nil {
+		t.Fatalf("SyncExec: %v", syncErr)
+	}
+	if _, err := os.Stat(filepath.Join(dd, "demo.go.tito.io.config.env")); !os.IsNotExist(err) {
+		t.Fatalf("unrecognized exec_delivery value was treated as opted-in, stat err = %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dd, "inst.example.com.config.env")); err != nil {
+		t.Fatalf("eleven's ordinary socket route did not converge despite titogo's unrecognized value: %v", err)
+	}
+	// MINOR 5 (2026-08-03 review): the whole safety story for this case is
+	// "ignored LOUDLY" — pin the loudness itself, not just the tolerance,
+	// so a future edit that quietly dropped the fmt.Printf would fail a
+	// test instead of only being noticed by someone reading a log by hand.
+	if !strings.Contains(out, "titogo") || !strings.Contains(out, "grpc") {
+		t.Fatalf("stdout = %q, want a line naming the app (titogo) and the unrecognized value (grpc)", out)
+	}
+}
+
+// TestSyncExecOptedInAddrRouteFetchFailureLogsAndLeavesFileAsIs is
+// IMPORTANT 1 from the 2026-08-03 review: a transient default-bundle read
+// failure against an ALREADY-opted-in app must not go silent. Before this
+// fix, checkOptedIn folded def.err != nil into the same "not opted in,
+// say nothing" branch as a genuinely never-configured app — so an opted-in
+// app whose bucket blips became indistinguishable, in the log, from an
+// app that was never opted in at all, on the exact path this feature
+// exists to make observable. The safety property (the file survives
+// byte-identical) was already correct; only the silence was the bug.
+func TestSyncExecOptedInAddrRouteFetchFailureLogsAndLeavesFileAsIs(t *testing.T) {
+	ctx, s, reg, dd, priv, _ := execKit(t)
+	pk, err := ParsePrivateKey(priv, "test")
+	if err != nil {
+		t.Fatalf("ParsePrivateKey: %v", err)
+	}
+	if err := SetEnv(ctx, s, "bab", "titogo", map[string]string{"TITOGO_DEMO_BANNER": "1"}); err != nil {
+		t.Fatalf("SetEnv: %v", err)
+	}
+	if err := SetExecDelivery(ctx, s, "bab", "titogo", ExecDeliveryFile); err != nil {
+		t.Fatalf("SetExecDelivery: %v", err)
+	}
+	if err := reg.Upsert(registry.Route{
+		Host: "demo.go.tito.io", Kind: "instance", App: "titogo", Account: "bab",
+		Status: "ready", Addr: "127.0.0.1:8444",
+	}); err != nil {
+		t.Fatalf("Upsert: %v", err)
+	}
+	// First pass materializes normally — this is the file a transient
+	// blip must leave exactly as it is.
+	if err := SyncExec(ctx, reg, s, pk, dd, func(string) error { return nil }); err != nil {
+		t.Fatalf("SyncExec (initial): %v", err)
+	}
+	path := filepath.Join(dd, "demo.go.tito.io.config.env")
+	original, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read initial config env: %v", err)
+	}
+
+	blipErr := errors.New("s3: transient 503 SlowDown")
+	failing := &failingKeyStore{Store: s, failKey: Key("bab", "titogo"), err: blipErr}
+	var bounced []string
+	bounce := func(h string) error { bounced = append(bounced, h); return nil }
+	var syncErr error
+	out := captureStdout(t, func() {
+		syncErr = SyncExec(ctx, reg, failing, pk, dd, bounce)
+	})
+	if syncErr != nil {
+		t.Fatalf("SyncExec (blip): %v", syncErr)
+	}
+	got, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read config env after the blip: %v", err)
+	}
+	if string(got) != string(original) {
+		t.Fatalf("config env changed across a transient fetch failure: got %q, want the original %q untouched", got, original)
+	}
+	if len(bounced) != 0 {
+		t.Fatalf("bounced = %v, want none — a fetch failure is not a change", bounced)
+	}
+	// The fix: this must no longer be silent. Name the app and the
+	// underlying error, the same "unresolved ... left as-is" contract the
+	// socket path's resolution loop already gives an ordinary fetch
+	// failure.
+	if !strings.Contains(out, "titogo") {
+		t.Fatalf("stdout = %q, want a line naming the app (titogo)", out)
+	}
+	if !strings.Contains(out, "SlowDown") {
+		t.Fatalf("stdout = %q, want the underlying fetch error surfaced", out)
+	}
+	// The mutual exclusion the ruling depends on (2026-08-03 re-review,
+	// IMPORTANT 6): a transient blip must print ONLY the unresolved line —
+	// never the stale-secrets notice, whose remedy is "delete this file by
+	// hand". Dropping !c.known from that notice's guard would turn every
+	// bucket blip into an instruction to rm a live production file
+	// mid-incident, and before this assertion the whole suite stayed green
+	// under exactly that mutation.
+	if strings.Contains(out, "delete it by hand") {
+		t.Fatalf("stdout = %q — a transient fetch failure produced the stale-file removal advice", out)
+	}
+}
+
+// TestSyncExecOptedInAddrRouteIsNeverBounced is the structural pin the
+// issue's design comment demands: carlos does not own an app-supervised
+// process, so an opted-in TCP-addr route's bounce callback must not even
+// be invoked — not "invoked and then skipped by a flag", genuinely never
+// called. The recorder below would append on any call at all; it must
+// stay empty across a pass that DOES change the route's file content
+// (proving the file write path ran) and a second pass where content is
+// unchanged (proving the still-quiet path also never bounces).
+func TestSyncExecOptedInAddrRouteIsNeverBounced(t *testing.T) {
+	ctx, s, reg, dd, priv, _ := execKit(t)
+	pk, err := ParsePrivateKey(priv, "test")
+	if err != nil {
+		t.Fatalf("ParsePrivateKey: %v", err)
+	}
+	if err := SetEnv(ctx, s, "bab", "titogo", map[string]string{"TITOGO_DEMO_BANNER": "1"}); err != nil {
+		t.Fatalf("SetEnv: %v", err)
+	}
+	if err := SetExecDelivery(ctx, s, "bab", "titogo", ExecDeliveryFile); err != nil {
+		t.Fatalf("SetExecDelivery: %v", err)
+	}
+	if err := reg.Upsert(registry.Route{
+		Host: "demo.go.tito.io", Kind: "instance", App: "titogo", Account: "bab",
+		Status: "ready", Addr: "127.0.0.1:8444",
+	}); err != nil {
+		t.Fatalf("Upsert: %v", err)
+	}
+	var bounced []string
+	bounce := func(h string) error {
+		bounced = append(bounced, h)
+		return nil
+	}
+	if err := SyncExec(ctx, reg, s, pk, dd, bounce); err != nil {
+		t.Fatalf("SyncExec (initial write): %v", err)
+	}
+	if len(bounced) != 0 {
+		t.Fatalf("bounced = %v, want none — carlos does not own this process", bounced)
+	}
+	// Change the config so the file's content changes on the next pass —
+	// the socket-exec equivalent of this WOULD bounce.
+	if err := SetEnv(ctx, s, "bab", "titogo", map[string]string{"TITOGO_DEMO_BANNER": "2"}); err != nil {
+		t.Fatalf("SetEnv (change): %v", err)
+	}
+	if err := SyncExec(ctx, reg, s, pk, dd, bounce); err != nil {
+		t.Fatalf("SyncExec (changed content): %v", err)
+	}
+	if len(bounced) != 0 {
+		t.Fatalf("bounced = %v after a content change, want none", bounced)
+	}
+	got, err := os.ReadFile(filepath.Join(dd, "demo.go.tito.io.config.env"))
+	if err != nil {
+		t.Fatalf("read config env: %v", err)
+	}
+	want := execAddrConfigHeader + "TITOGO_DEMO_BANNER=2\n"
+	if string(got) != want {
+		t.Fatalf("config env = %q, want %q — the changed content, header included — the write path must still run", got, want)
+	}
+}
+
+// TestSyncExecSocketRouteStillBouncesAlongsideOptedInAddrRoute proves the
+// addr shape's no-bounce rule is scoped to addr routes ONLY: a socket-exec
+// route for a DIFFERENT app in the same pass must still bounce on change,
+// unaffected by the addr route sharing the sweep.
+func TestSyncExecSocketRouteStillBouncesAlongsideOptedInAddrRoute(t *testing.T) {
+	ctx, s, reg, dd, priv, _ := execKit(t)
+	pk, err := ParsePrivateKey(priv, "test")
+	if err != nil {
+		t.Fatalf("ParsePrivateKey: %v", err)
+	}
+	if err := SetEnv(ctx, s, "bab", "titogo", map[string]string{"A": "1"}); err != nil {
+		t.Fatalf("SetEnv: %v", err)
+	}
+	if err := SetExecDelivery(ctx, s, "bab", "titogo", ExecDeliveryFile); err != nil {
+		t.Fatalf("SetExecDelivery: %v", err)
+	}
+	if err := SetEnv(ctx, s, "bab", "eleven", map[string]string{"B": "1"}); err != nil {
+		t.Fatalf("SetEnv: %v", err)
+	}
+	routes := []registry.Route{
+		{Host: "demo.go.tito.io", Kind: "instance", App: "titogo", Account: "bab", Status: "ready", Addr: "127.0.0.1:8444"},
+		{Host: "inst.example.com", Kind: "instance", App: "eleven", Account: "bab", Status: "ready", Socket: "/run/carlos/inst.sock"},
+	}
+	for _, rt := range routes {
+		if err := reg.Upsert(rt); err != nil {
+			t.Fatalf("Upsert %s: %v", rt.Host, err)
+		}
+	}
+	var bounced []string
+	bounce := func(h string) error {
+		bounced = append(bounced, h)
+		return nil
+	}
+	if err := SyncExec(ctx, reg, s, pk, dd, bounce); err != nil {
+		t.Fatalf("SyncExec: %v", err)
+	}
+	if !slices.Contains(bounced, "inst.example.com") {
+		t.Fatalf("bounced = %v, want the socket-exec route bounced (unaffected by the addr route sharing the pass)", bounced)
+	}
+	if slices.Contains(bounced, "demo.go.tito.io") {
+		t.Fatalf("bounced = %v, the opted-in addr route must never be bounced", bounced)
+	}
+	if len(bounced) != 1 {
+		t.Fatalf("bounced = %v, want exactly one bounce", bounced)
+	}
+}
+
+// TestSyncExecOptedInAddrRouteHonorsBoundEnvironment: environments-
+// awareness applies identically to the addr shape — a route bound to a
+// named environment resolves via LoadMerged (default overlaid by the
+// environment, environment winning per key), exactly like a socket-exec
+// route bound the same way.
+func TestSyncExecOptedInAddrRouteHonorsBoundEnvironment(t *testing.T) {
+	ctx, s, reg, dd, priv, _ := execKit(t)
+	pk, err := ParsePrivateKey(priv, "test")
+	if err != nil {
+		t.Fatalf("ParsePrivateKey: %v", err)
+	}
+	if err := SetEnv(ctx, s, "bab", "titogo", map[string]string{
+		"LOG_LEVEL": "info",
+		"BASE_ONLY": "1",
+	}); err != nil {
+		t.Fatalf("SetEnv: %v", err)
+	}
+	if err := SetExecDelivery(ctx, s, "bab", "titogo", ExecDeliveryFile); err != nil {
+		t.Fatalf("SetExecDelivery: %v", err)
+	}
+	if err := SaveEnvironment(ctx, s, "bab", "titogo", "demo", map[string]Var{
+		"LOG_LEVEL": {Kind: "env", Value: "debug"},
+		"DEMO_ONLY": {Kind: "env", Value: "yes"},
+	}, nil); err != nil {
+		t.Fatalf("SaveEnvironment: %v", err)
+	}
+	if err := reg.Upsert(registry.Route{
+		Host: "demo.go.tito.io", Kind: "instance", App: "titogo", Account: "bab",
+		Status: "ready", Addr: "127.0.0.1:8444", Environment: "demo",
+	}); err != nil {
+		t.Fatalf("Upsert: %v", err)
+	}
+	if err := SyncExec(ctx, reg, s, pk, dd, func(string) error { return nil }); err != nil {
+		t.Fatalf("SyncExec: %v", err)
+	}
+	got, err := os.ReadFile(filepath.Join(dd, "demo.go.tito.io.config.env"))
+	if err != nil {
+		t.Fatalf("read config env: %v", err)
+	}
+	want := execAddrConfigHeader + "BASE_ONLY=1\nDEMO_ONLY=yes\nLOG_LEVEL=debug\n"
+	if string(got) != want {
+		t.Fatalf("config env = %q, want %q", got, want)
+	}
+}
+
+// TestSyncExecOptedInAddrAppWithNoVarsConvergesToEmptyFile: opting in
+// (SetExecDelivery alone, no SetEnv) creates the default bundle with an
+// empty Vars map — found=true, so this is the "configured, then nothing
+// set" state, not "absent". The route must get an EMPTY file, not have
+// none written at all and not have the mass-removal guard's absent
+// bucket confused by it. This is also the reason
+// "opted-in AND the group resolves absent" is unreachable by
+// construction: checkOptedIn requires the default bundle to exist
+// (found=true) before an addr route is ever added to resolved, and a
+// present-but-empty bundle is exactly resolution{m: <empty manifest>},
+// never resolution{} (nil, absent).
+func TestSyncExecOptedInAddrAppWithNoVarsConvergesToEmptyFile(t *testing.T) {
+	ctx, s, reg, dd, priv, _ := execKit(t)
+	pk, err := ParsePrivateKey(priv, "test")
+	if err != nil {
+		t.Fatalf("ParsePrivateKey: %v", err)
+	}
+	if err := SetExecDelivery(ctx, s, "bab", "titogo", ExecDeliveryFile); err != nil {
+		t.Fatalf("SetExecDelivery: %v", err)
+	}
+	if err := reg.Upsert(registry.Route{
+		Host: "demo.go.tito.io", Kind: "instance", App: "titogo", Account: "bab",
+		Status: "ready", Addr: "127.0.0.1:8444",
+	}); err != nil {
+		t.Fatalf("Upsert: %v", err)
+	}
+	if err := SyncExec(ctx, reg, s, pk, dd, func(string) error { return nil }); err != nil {
+		t.Fatalf("SyncExec: %v", err)
+	}
+	got, err := os.ReadFile(filepath.Join(dd, "demo.go.tito.io.config.env"))
+	if err != nil {
+		t.Fatalf("opted-in-but-unconfigured app's route got no file at all (want the header alone, not none): %v", err)
+	}
+	// No vars, but never a truly empty file: the header (issue #18) is
+	// unconditional for this shape, whether or not the app has any vars
+	// set yet.
+	if string(got) != execAddrConfigHeader {
+		t.Fatalf("config env = %q, want just the header (%q)", got, execAddrConfigHeader)
+	}
+}
+
+// TestSyncExecMassRemovalGuardUnaffectedByOptedInAddrAppWithContent
+// exercises the mass-removal guard sharing its EXACT code path with the
+// addr shape (no addr-specific carve-out): an opted-in addr app WITH
+// content sits in the pass alongside a socket app that is genuinely
+// never configured. Only the socket app's group is absent — the guard
+// must not fire (only one of two eligible groups is absent, same as
+// TestSyncExecMassRemovalGuardDoesNotBlockNormalConvergence pins for two
+// socket apps), so the socket app's stale file is removed normally while
+// the addr app's file converges with its content, unaffected by sharing
+// the pass.
+func TestSyncExecMassRemovalGuardUnaffectedByOptedInAddrAppWithContent(t *testing.T) {
+	ctx, s, reg, dd, priv, _ := execKit(t)
+	pk, err := ParsePrivateKey(priv, "test")
+	if err != nil {
+		t.Fatalf("ParsePrivateKey: %v", err)
+	}
+	if err := SetEnv(ctx, s, "bab", "titogo", map[string]string{"A": "1"}); err != nil {
+		t.Fatalf("SetEnv: %v", err)
+	}
+	if err := SetExecDelivery(ctx, s, "bab", "titogo", ExecDeliveryFile); err != nil {
+		t.Fatalf("SetExecDelivery: %v", err)
+	}
+	// eleven is never configured at all: genuinely absent.
+	routes := []registry.Route{
+		{Host: "demo.go.tito.io", Kind: "instance", App: "titogo", Account: "bab", Status: "ready", Addr: "127.0.0.1:8444"},
+		{Host: "b.example.com", Kind: "instance", App: "eleven", Account: "bab", Status: "ready", Socket: "/run/carlos/b.sock"},
+	}
+	for _, rt := range routes {
+		if err := reg.Upsert(rt); err != nil {
+			t.Fatalf("Upsert %s: %v", rt.Host, err)
+		}
+	}
+	pathEleven := filepath.Join(dd, "b.example.com.config.env")
+	if err := os.WriteFile(pathEleven, []byte("OLD=2\n"), 0o600); err != nil {
+		t.Fatalf("stage eleven: %v", err)
+	}
+	var bounced []string
+	if err := SyncExec(ctx, reg, s, pk, dd, func(h string) error {
+		bounced = append(bounced, h)
+		return nil
+	}); err != nil {
+		t.Fatalf("SyncExec: %v", err)
+	}
+	got, err := os.ReadFile(filepath.Join(dd, "demo.go.tito.io.config.env"))
+	if err != nil {
+		t.Fatalf("titogo's config file wasn't written: %v", err)
+	}
+	want := execAddrConfigHeader + "A=1\n"
+	if string(got) != want {
+		t.Fatalf("titogo config env = %q, want %q", got, want)
+	}
+	if _, err := os.Stat(pathEleven); !os.IsNotExist(err) {
+		t.Fatalf("eleven's config file survived its manifest's genuine absence, stat err = %v (guard incorrectly disarmed convergence, or incorrectly held it back)", err)
+	}
+	// eleven's file is a removal (bounceLogged fires); titogo's is a
+	// fresh write, socket-shape rules would bounce it too, but titogo is
+	// the addr shape — it must never appear here.
+	if !slices.Contains(bounced, "b.example.com") {
+		t.Fatalf("bounced = %v, want eleven's removal bounce", bounced)
+	}
+	if slices.Contains(bounced, "demo.go.tito.io") {
+		t.Fatalf("bounced = %v, the opted-in addr route must never be bounced", bounced)
+	}
+	if len(bounced) != 1 {
+		t.Fatalf("bounced = %v, want exactly one bounce", bounced)
+	}
+}
+
+// TestSyncExecOptOutLeavesStaleFileButWarnsEveryPass is IMPORTANT 2 from
+// the 2026-08-03 review's ruling: turning exec_delivery off does NOT
+// delete an already-materialized <host>.config.env (deleting it would
+// change what the app's own supervisor layers in on its next respawn, at
+// a moment carlos does not control and cannot announce — worse than a
+// stale file, and consistent with every other ineligibility transition in
+// this file). But the file holds DECRYPTED secrets and nothing will ever
+// update it again once opted out, so the silence itself was the bug:
+// every pass must name the stale file and the manual remedy.
+func TestSyncExecOptOutLeavesStaleFileButWarnsEveryPass(t *testing.T) {
+	ctx, s, reg, dd, priv, _ := execKit(t)
+	pk, err := ParsePrivateKey(priv, "test")
+	if err != nil {
+		t.Fatalf("ParsePrivateKey: %v", err)
+	}
+	if err := SetEnv(ctx, s, "bab", "titogo", map[string]string{"TITOGO_DEMO_BANNER": "1"}); err != nil {
+		t.Fatalf("SetEnv: %v", err)
+	}
+	if err := SetExecDelivery(ctx, s, "bab", "titogo", ExecDeliveryFile); err != nil {
+		t.Fatalf("SetExecDelivery: %v", err)
+	}
+	if err := reg.Upsert(registry.Route{
+		Host: "demo.go.tito.io", Kind: "instance", App: "titogo", Account: "bab",
+		Status: "ready", Addr: "127.0.0.1:8444",
+	}); err != nil {
+		t.Fatalf("Upsert: %v", err)
+	}
+	if err := SyncExec(ctx, reg, s, pk, dd, func(string) error { return nil }); err != nil {
+		t.Fatalf("SyncExec (opted in): %v", err)
+	}
+	path := filepath.Join(dd, "demo.go.tito.io.config.env")
+	staged, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read staged config env: %v", err)
+	}
+
+	if err := SetExecDelivery(ctx, s, "bab", "titogo", ""); err != nil {
+		t.Fatalf("SetExecDelivery (off): %v", err)
+	}
+	var bounced []string
+	bounce := func(h string) error { bounced = append(bounced, h); return nil }
+	var syncErr error
+	out := captureStdout(t, func() {
+		syncErr = SyncExec(ctx, reg, s, pk, dd, bounce)
+	})
+	if syncErr != nil {
+		t.Fatalf("SyncExec (opted out): %v", syncErr)
+	}
+	got, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("stale config env was deleted on opt-out, want it left in place: %v", err)
+	}
+	if string(got) != string(staged) {
+		t.Fatalf("stale config env changed on opt-out: got %q, want the untouched original %q", got, staged)
+	}
+	if len(bounced) != 0 {
+		t.Fatalf("bounced = %v, want none", bounced)
+	}
+	if !strings.Contains(out, "demo.go.tito.io") || !strings.Contains(out, path) {
+		t.Fatalf("stdout = %q, want a line naming the host and the stale file's path", out)
+	}
+	if !strings.Contains(strings.ToLower(out), "secret") {
+		t.Fatalf("stdout = %q, want the warning to say the file holds secrets", out)
+	}
+
+	// The warning is PER PASS, not one-shot: a second pass with nothing
+	// changed must repeat it, since nothing about the risk (stale
+	// plaintext secrets, forever) has gone away.
+	out2 := captureStdout(t, func() {
+		syncErr = SyncExec(ctx, reg, s, pk, dd, bounce)
+	})
+	if syncErr != nil {
+		t.Fatalf("SyncExec (opted out, second pass): %v", syncErr)
+	}
+	if !strings.Contains(out2, "demo.go.tito.io") {
+		t.Fatalf("second pass stdout = %q, want the warning repeated", out2)
+	}
+	if len(bounced) != 0 {
+		t.Fatalf("bounced = %v after the second pass, want none", bounced)
+	}
+}
+
+// TestSyncExecNoOptOutWarningWhenNeverOptedIn: the stale-file warning
+// fires only when a file actually exists — an app that was simply NEVER
+// opted in must stay exactly as quiet as it was before issue #18 existed,
+// not gain a new per-pass line for a file it never had.
+func TestSyncExecNoOptOutWarningWhenNeverOptedIn(t *testing.T) {
+	ctx, s, reg, dd, priv, _ := execKit(t)
+	pk, err := ParsePrivateKey(priv, "test")
+	if err != nil {
+		t.Fatalf("ParsePrivateKey: %v", err)
+	}
+	if err := SetEnv(ctx, s, "bab", "titogo", map[string]string{"K": "1"}); err != nil {
+		t.Fatalf("SetEnv: %v", err)
+	}
+	// No SetExecDelivery call at all.
+	if err := reg.Upsert(registry.Route{
+		Host: "demo.go.tito.io", Kind: "instance", App: "titogo", Account: "bab",
+		Status: "ready", Addr: "127.0.0.1:8444",
+	}); err != nil {
+		t.Fatalf("Upsert: %v", err)
+	}
+	var syncErr error
+	out := captureStdout(t, func() {
+		syncErr = SyncExec(ctx, reg, s, pk, dd, func(string) error { return nil })
+	})
+	if syncErr != nil {
+		t.Fatalf("SyncExec: %v", syncErr)
+	}
+	if strings.Contains(out, "demo.go.tito.io") {
+		t.Fatalf("stdout = %q, want no mention of a route that never had a file", out)
+	}
+}
+
+// TestSyncExecAddrFileCarriesHeaderSocketFileDoesNot is IMPORTANT 3 from
+// the 2026-08-03 review: the issue #18 design comment's contract line —
+// "the file's header comment says so" — pinned directly. The addr shape's
+// file must carry it; the socket shape's file (same function, same pass)
+// must NOT, so an existing fleet's socket-exec files never churn or bounce
+// on upgrade (see execAddrConfigHeader's doc comment for the full reason).
+func TestSyncExecAddrFileCarriesHeaderSocketFileDoesNot(t *testing.T) {
+	ctx, s, reg, dd, priv, _ := execKit(t)
+	pk, err := ParsePrivateKey(priv, "test")
+	if err != nil {
+		t.Fatalf("ParsePrivateKey: %v", err)
+	}
+	if err := SetEnv(ctx, s, "bab", "titogo", map[string]string{"A": "1"}); err != nil {
+		t.Fatalf("SetEnv: %v", err)
+	}
+	if err := SetExecDelivery(ctx, s, "bab", "titogo", ExecDeliveryFile); err != nil {
+		t.Fatalf("SetExecDelivery: %v", err)
+	}
+	if err := SetEnv(ctx, s, "bab", "eleven", map[string]string{"B": "1"}); err != nil {
+		t.Fatalf("SetEnv: %v", err)
+	}
+	routes := []registry.Route{
+		{Host: "demo.go.tito.io", Kind: "instance", App: "titogo", Account: "bab", Status: "ready", Addr: "127.0.0.1:8444"},
+		{Host: "inst.example.com", Kind: "instance", App: "eleven", Account: "bab", Status: "ready", Socket: "/run/carlos/inst.sock"},
+	}
+	for _, rt := range routes {
+		if err := reg.Upsert(rt); err != nil {
+			t.Fatalf("Upsert %s: %v", rt.Host, err)
+		}
+	}
+	if err := SyncExec(ctx, reg, s, pk, dd, func(string) error { return nil }); err != nil {
+		t.Fatalf("SyncExec: %v", err)
+	}
+	addrGot, err := os.ReadFile(filepath.Join(dd, "demo.go.tito.io.config.env"))
+	if err != nil {
+		t.Fatalf("read addr config env: %v", err)
+	}
+	if !strings.HasPrefix(string(addrGot), "#") {
+		t.Fatalf("addr config env = %q, want it to start with a header comment", addrGot)
+	}
+	if !strings.Contains(string(addrGot), "carlos") {
+		t.Fatalf("addr config env = %q, want the header to say carlos wrote it", addrGot)
+	}
+	if !strings.Contains(strings.ToLower(string(addrGot)), "never") || !strings.Contains(strings.ToLower(string(addrGot)), "restart") {
+		t.Fatalf("addr config env = %q, want the header to say carlos never restarts this process", addrGot)
+	}
+	if !strings.Contains(strings.ToLower(string(addrGot)), "supervisor") {
+		t.Fatalf("addr config env = %q, want the header to say the app's supervisor owns restarts", addrGot)
+	}
+	socketGot, err := os.ReadFile(filepath.Join(dd, "inst.example.com.config.env"))
+	if err != nil {
+		t.Fatalf("read socket config env: %v", err)
+	}
+	if want := "B=1\n"; string(socketGot) != want {
+		t.Fatalf("socket config env = %q, want exactly %q — no header on this shape, ever", socketGot, want)
+	}
+}
+
+// TestSyncExecConvergesToEmptyFileWhenAllVarsUnset covers the lifecycle
+// F8 flagged as missing: a manifest object that still EXISTS but has had
+// every var unset must converge its route to an EMPTY file, not have the
+// file removed — removal is reserved for a manifest object that is
+// entirely ABSENT from the bucket (see syncExecHost's m == nil branch).
+// Blurring those two states would make "unset every var" behave like
+// deleting the manifest, which it structurally is not.
+func TestSyncExecConvergesToEmptyFileWhenAllVarsUnset(t *testing.T) {
+	ctx, s, reg, dd, priv, _ := execKit(t)
+	pk, err := ParsePrivateKey(priv, "test")
+	if err != nil {
+		t.Fatalf("ParsePrivateKey: %v", err)
+	}
+	if err := SetEnv(ctx, s, "bab", "eleven", map[string]string{"LOG_LEVEL": "debug"}); err != nil {
+		t.Fatalf("SetEnv: %v", err)
+	}
+	if err := reg.Upsert(registry.Route{
+		Host: "inst.example.com", Kind: "instance", App: "eleven", Account: "bab",
+		Status: "ready", Socket: "/run/carlos/inst.sock",
+	}); err != nil {
+		t.Fatalf("Upsert: %v", err)
+	}
+	path := filepath.Join(dd, "inst.example.com.config.env")
+
+	var bounced []string
+	bounce := func(h string) error { bounced = append(bounced, h); return nil }
+	if err := SyncExec(ctx, reg, s, pk, dd, bounce); err != nil {
+		t.Fatalf("SyncExec (set): %v", err)
+	}
+	got, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read config env: %v", err)
+	}
+	if string(got) != "LOG_LEVEL=debug\n" {
+		t.Fatalf("config env = %q, want LOG_LEVEL=debug", got)
+	}
+
+	// Unset every var — the manifest object itself still exists (Unset
+	// rewrites it with an empty Vars map; it does not delete the object).
+	if _, err := Unset(ctx, s, "bab", "eleven", []string{"LOG_LEVEL"}); err != nil {
+		t.Fatalf("Unset (all vars): %v", err)
+	}
+	bounced = nil
+	if err := SyncExec(ctx, reg, s, pk, dd, bounce); err != nil {
+		t.Fatalf("SyncExec (unset): %v", err)
+	}
+	got, err = os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("config file removed instead of converged to empty: %v", err)
+	}
+	if string(got) != "" {
+		t.Fatalf("config env = %q, want empty", got)
+	}
+	if len(bounced) != 1 || bounced[0] != "inst.example.com" {
+		t.Fatalf("bounced = %v, want exactly one bounce for the change to empty", bounced)
+	}
+}

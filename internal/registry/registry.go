@@ -45,6 +45,29 @@ type Route struct {
 	Pool    string // placement pool ("" = shared)
 	Region  string // residency region code ("" = unconstrained)
 	Channel string // release channel this route follows ("" = stable)
+	// Environment is the named config bundle this route is wired to ("" =
+	// the app's default bundle, config.json, alone — see
+	// internal/appconfig.LoadMerged). Independent of Channel: channel is
+	// how mature a build is, environment is what glue it's wired to
+	// (2026-08-02-pipelines-design.md §2/§4a).
+	//
+	// Written INTENTIONALLY only by `carlos route -environment` (cli.go's
+	// runRoute), through the narrow setters below (SetEnvironment,
+	// SetEnvironments, SetChannelsAndEnvironments). An earlier revision of
+	// this comment claimed that was the only writer at all; it was wrong —
+	// every full-row Upsert (`carlos add`, reconcile.go's two mint paths)
+	// also writes this column, and did so with the zero value, silently
+	// unbinding a route on re-add or re-mint (2026-08-02 review, IMPORTANT
+	// 3). Upsert now preserves a non-empty existing value instead; see its
+	// doc comment. Clearing therefore has exactly one door: `-environment -`.
+	//
+	// Platform+Canary routes are refused by `carlos route -environment`
+	// (platformCanaryOwnedRow, cli.go) for the same structural reason
+	// Channel is: the reconciler owns those rows and re-Upserts them
+	// whenever its `followed` check goes false. Upsert's preservation makes
+	// that survivable rather than silent, but a column the reconciler
+	// rebuilds is not one this verb should be handing an operator.
+	Environment string
 
 	Hibernate   bool
 	Canary      bool
@@ -155,6 +178,7 @@ CREATE TABLE IF NOT EXISTS routes (
 		`ALTER TABLE routes ADD COLUMN dns_checked_at INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE routes ADD COLUMN cert_expires_at INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE routes ADD COLUMN account TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE routes ADD COLUMN environment TEXT NOT NULL DEFAULT ''`,
 	} {
 		if _, err := r.sql.Exec(stmt); err != nil && !strings.Contains(err.Error(), "duplicate column") {
 			return err
@@ -320,7 +344,7 @@ func (r *Registry) Accounts() ([]Account, error) {
 const routeCols = `host, slug, kind, socket, addr, status, last_error, db_path,
 version, prev_version, app, pool, region, channel, hibernate, canary,
 replication, next_due, backing, status_named, platform, dns_status,
-dns_checked_at, cert_expires_at, account, created_at`
+dns_checked_at, cert_expires_at, account, environment, created_at`
 
 func scanRoute(scan func(...any) error) (Route, error) {
 	var t Route
@@ -329,7 +353,7 @@ func scanRoute(scan func(...any) error) (Route, error) {
 		&t.LastError, &t.DBPath, &t.Version, &t.PrevVersion, &t.App, &t.Pool,
 		&t.Region, &t.Channel, &hib, &can, &t.Replication, &t.NextDue, &t.Backing,
 		&sn, &plat, &t.DNSStatus, &t.DNSCheckedAt, &t.CertExpiresAt, &t.Account,
-		&t.CreatedAt)
+		&t.Environment, &t.CreatedAt)
 	t.Hibernate = hib != 0
 	t.Canary = can != 0
 	t.StatusNamed = sn != 0
@@ -389,7 +413,17 @@ func (r *Registry) Delete(host string) error {
 	return err
 }
 
-// Upsert inserts or updates a route by host.
+// Upsert inserts or updates a route by host. One column is deliberately not
+// a plain overwrite: `environment` keeps the existing row's value when the
+// incoming Route carries the zero value (2026-08-02 review, IMPORTANT 3).
+// Every full-row Upsert caller — `carlos add` and the domains reconciler's
+// two mint paths — builds its Route without knowing anything about
+// environment bindings, so a plain excluded.environment silently unbound a
+// route on any re-add or re-mint, and the next config sync then rendered the
+// default bundle over that route's env file and restarted its unit. An
+// explicit non-empty value still wins, and clearing goes through
+// SetEnvironment (what `carlos route -environment -` calls), which is the
+// only place a clear is ever intended.
 func (r *Registry) Upsert(t Route) error {
 	if t.CreatedAt == 0 {
 		t.CreatedAt = time.Now().Unix()
@@ -408,7 +442,7 @@ func (r *Registry) Upsert(t Route) error {
 	}
 	_, err := r.sql.Exec(`
 INSERT INTO routes (`+routeCols+`)
-VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 ON CONFLICT(host) DO UPDATE SET
   slug=excluded.slug, kind=excluded.kind, socket=excluded.socket,
   addr=excluded.addr, status=excluded.status, last_error=excluded.last_error,
@@ -420,12 +454,13 @@ ON CONFLICT(host) DO UPDATE SET
   backing=excluded.backing, status_named=excluded.status_named,
   platform=excluded.platform, dns_status=excluded.dns_status,
   dns_checked_at=excluded.dns_checked_at,
-  cert_expires_at=excluded.cert_expires_at, account=excluded.account`,
+  cert_expires_at=excluded.cert_expires_at, account=excluded.account,
+  environment=CASE WHEN excluded.environment = '' THEN routes.environment ELSE excluded.environment END`,
 		t.Host, t.Slug, t.Kind, t.Socket, t.Addr, t.Status, t.LastError,
 		t.DBPath, t.Version, t.PrevVersion, t.App, t.Pool, t.Region, t.Channel,
 		b2i(t.Hibernate), b2i(t.Canary), t.Replication, t.NextDue, t.Backing,
 		b2i(t.StatusNamed), b2i(t.Platform), t.DNSStatus, t.DNSCheckedAt,
-		t.CertExpiresAt, t.Account, t.CreatedAt)
+		t.CertExpiresAt, t.Account, t.Environment, t.CreatedAt)
 	return err
 }
 
@@ -484,6 +519,114 @@ func (r *Registry) SetChannels(hosts []string, channel string) error {
 	}
 	for _, h := range hosts {
 		res, err := stmt.Exec(channel, h)
+		if err != nil {
+			stmt.Close()
+			tx.Rollback()
+			return err
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			stmt.Close()
+			tx.Rollback()
+			return err
+		}
+		if n == 0 {
+			stmt.Close()
+			tx.Rollback()
+			return fmt.Errorf("no route for host %q", h)
+		}
+	}
+	stmt.Close()
+	return tx.Commit()
+}
+
+// SetEnvironment repoints a route's named-environment binding as a narrow
+// UPDATE — same rationale and same "error on an unmatched host" contract as
+// SetChannel (a human types a hostname into `carlos route -environment`
+// directly, and a silent no-op on a typo would be worse than a refusal).
+// env == "" clears the binding back to the app's default bundle alone; the
+// CLI's "-environment -" sentinel resolves to that before calling here, so
+// this function itself has no notion of "clear" beyond writing "".
+func (r *Registry) SetEnvironment(host, env string) error {
+	res, err := r.sql.Exec(`UPDATE routes SET environment = ? WHERE host = ?`, env, host)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return fmt.Errorf("no route for host %q", host)
+	}
+	return nil
+}
+
+// SetEnvironments is SetEnvironment's bulk sibling, mirroring SetChannels:
+// one transaction across every host in hosts, so `carlos route -app
+// -environment` can never leave an app split across two environments the
+// moment one route mid-batch fails — the caller (cli.go's runRoute) runs
+// every route's existence-rail check to completion FIRST, and only once
+// every route has cleared it does it call this to write.
+func (r *Registry) SetEnvironments(hosts []string, env string) error {
+	if len(hosts) == 0 {
+		return nil
+	}
+	tx, err := r.sql.Begin()
+	if err != nil {
+		return err
+	}
+	stmt, err := tx.Prepare(`UPDATE routes SET environment = ? WHERE host = ?`)
+	if err != nil {
+		tx.Rollback()
+		return err
+	}
+	for _, h := range hosts {
+		res, err := stmt.Exec(env, h)
+		if err != nil {
+			stmt.Close()
+			tx.Rollback()
+			return err
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			stmt.Close()
+			tx.Rollback()
+			return err
+		}
+		if n == 0 {
+			stmt.Close()
+			tx.Rollback()
+			return fmt.Errorf("no route for host %q", h)
+		}
+	}
+	stmt.Close()
+	return tx.Commit()
+}
+
+// SetChannelsAndEnvironments is SetChannels and SetEnvironments' combined
+// sibling for `carlos route -channel X -environment Y`: BOTH columns, for
+// every host in hosts, in ONE transaction — so a combined move can never
+// commit the channel repoint and then fail the environment repoint (or vice
+// versa), leaving a route split between the two writes the caller asked for
+// as a single atomic change. Same all-or-nothing contract as its two
+// single-column siblings; the caller (runRoute) has already run both rails'
+// checks to completion before this is called.
+func (r *Registry) SetChannelsAndEnvironments(hosts []string, channel, env string) error {
+	if len(hosts) == 0 {
+		return nil
+	}
+	tx, err := r.sql.Begin()
+	if err != nil {
+		return err
+	}
+	stmt, err := tx.Prepare(`UPDATE routes SET channel = ?, environment = ? WHERE host = ?`)
+	if err != nil {
+		tx.Rollback()
+		return err
+	}
+	for _, h := range hosts {
+		res, err := stmt.Exec(channel, env, h)
 		if err != nil {
 			stmt.Close()
 			tx.Rollback()

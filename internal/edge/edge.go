@@ -26,11 +26,14 @@ import (
 	"net"
 	"net/http"
 	"net/http/httputil"
+	"net/textproto"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -100,6 +103,12 @@ type Edge struct {
 	// invoking the hibernation activator or the backend — the mitigation
 	// this whole feature exists for. nil disables caching entirely.
 	cache *Cache
+	// purgeLogN counts Carlos-Purge complaints per (class, host) so
+	// logPurgeIssue can rate-limit them; those lines are driven by app
+	// responses on the request hot path and would otherwise be one journal
+	// line per request. Lazily created under purgeLogMu.
+	purgeLogMu sync.Mutex
+	purgeLogN  map[string]int
 }
 
 // upstream is one served host: the handler for its backend, plus — when the
@@ -204,10 +213,32 @@ func (e *Edge) Reload() error {
 		}
 		var proxy http.Handler
 		switch {
+		// Both reverse proxies get the Carlos-Purge response hook
+		// (purge_header.go): the app declares its own cache invalidations on
+		// the response it is already returning, and the edge applies them and
+		// strips the header before any client sees it. The hook closes over e
+		// rather than e.cache, because EnableCache runs AFTER New's startup
+		// Reload — capturing e.cache here would capture nil and the channel
+		// would be permanently inert.
+		//
+		// The whole ROUTE goes in, not just its host: Carlos-Purge-Host lets a
+		// response redirect its declaration at a sibling route, and the edge
+		// validates that against this route's App and Account. Those two are
+		// captured (the tenancy the edge resolved this request to); the sibling
+		// lookup is not — it re-reads e.current() per response, so a route
+		// added after this proxy was built still validates.
+		//
+		// Static and status routes get no hook: their responses are the
+		// edge's own, built from bucket bytes by static.go/status.go, with no
+		// upstream in a position to declare anything.
 		case t.Socket != "":
-			proxy = unixProxy(t.Socket)
+			p := unixProxy(t.Socket)
+			p.ModifyResponse = e.purgeModifier(t)
+			proxy = p
 		case t.Addr != "":
-			proxy = tcpProxy(t.Addr)
+			p := tcpProxy(t.Addr)
+			p.ModifyResponse = e.purgeModifier(t)
+			proxy = p
 		case t.Kind == "static":
 			proxy = e.staticHandlerFor(t)
 		case t.Kind == "status":
@@ -291,10 +322,11 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	var key CacheKey
 	if cacheable {
 		key = CacheKey{Host: host, Method: r.Method, Path: r.URL.Path, RawQuery: r.URL.RawQuery}
-		// GetFor, not Get: the variant this request belongs to depends on the
-		// response's Vary header, which doesn't exist yet — GetFor resolves it
-		// from the Vary names the last response for this URL recorded, so the
-		// lookup key matches the key maybeStore stored under.
+		// GetFor, not get: the variant this request belongs to depends on the
+		// response's Vary header, which doesn't exist yet — GetFor matches r
+		// against the Vary names each stored variant recorded for itself, so
+		// the entry it returns is one maybeStore stored under exactly these
+		// request headers.
 		if resp, hit := e.cache.GetFor(key, r); hit {
 			writeCached(w, resp)
 			return
@@ -330,9 +362,12 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // isUpgradeRequest reports whether r is a protocol-upgrade request (e.g. a
 // WebSocket handshake) per the Connection header's token list (RFC 7230
 // §6.7: comma-separated, case-insensitive — "Upgrade", "keep-alive, Upgrade",
-// etc. all qualify).
+// etc. all qualify). Connection is list-valued (RFC 9110 §5.3), so this reads
+// every line via joinHeader rather than r.Header.Get, which returns only the
+// first — the same class of bug joinHeader's doc comment describes for Vary
+// and Cache-Control, here on the request's Connection header instead.
 func isUpgradeRequest(r *http.Request) bool {
-	for _, token := range strings.Split(r.Header.Get("Connection"), ",") {
+	for _, token := range strings.Split(joinHeader(r.Header, "Connection"), ",") {
 		if strings.EqualFold(strings.TrimSpace(token), "Upgrade") {
 			return true
 		}
@@ -391,6 +426,10 @@ func (e *Edge) maybeStore(key CacheKey, rec *recordingResponseWriter) {
 	if ttl > DefaultCacheMaxTTL {
 		ttl = DefaultCacheMaxTTL
 	}
+	// The refusals below read the RAW joined field value, before any
+	// canonicalization, and compare case-insensitively: whatever normalizing
+	// happens downstream, "Vary: *" and "Vary: cookie" must be refused in every
+	// spelling and on every line they can arrive in.
 	vary := joinHeader(rec.Header(), "Vary")
 	if vary != "" {
 		for _, h := range strings.Split(vary, ",") {
@@ -400,12 +439,16 @@ func (e *Edge) maybeStore(key CacheKey, rec *recordingResponseWriter) {
 			}
 		}
 		// The same computation GetFor replays at lookup time — both call
-		// varyValue so the store key and the lookup key can never drift.
+		// varyValue, which canonicalizes the name list itself, so the store key
+		// and the lookup key can never drift on either count.
 		key.VaryValue = varyValue(rec.request, vary)
 	}
-	// vary is handed to Put as well as consumed here: it is what Put records
-	// (or, when empty, clears) as this URL's Vary scheme, so the next request's
-	// GetFor resolves the very variant this store used.
+	// vary is handed to Put as well as consumed here: Put canonicalizes it the
+	// same way varyValue just did and stores it with the entry, as part of its
+	// key, so a later GetFor can replay this exact selection against a later
+	// request — and so a response that varies by different headers, or doesn't
+	// vary at all, becomes a variant beside this one rather than a replacement
+	// for it.
 	e.cache.Put(key, vary, &CachedResponse{
 		StatusCode: rec.status,
 		Header:     rec.Header().Clone(),
@@ -432,22 +475,73 @@ func joinHeader(h http.Header, name string) string {
 	return strings.Join(h.Values(name), ", ")
 }
 
-// varyValue concatenates r's values for each header named in the response's
-// Vary list, in the order Vary names them — the same raw string always
-// produces the same bucket, which is all correctness requires (standard HTTP
-// Vary semantics; RFC 7234 §4.1).
+// canonicalVaryNames reduces a Vary field value to the set of header names it
+// selects on, in one canonical form: split on commas (a Vary may be comma-
+// joined from several lines — see joinHeader), trimmed, empty tokens dropped,
+// case-canonicalized, deduplicated and sorted.
 //
-// vary itself may be a comma-joined multi-line field (see joinHeader); the
-// split-and-trim below handles that form identically to a single line. The
-// request side reads all of a header's lines too, so two requests that differ
-// only in how they split a varied-on header still land in different buckets.
-func varyValue(r *http.Request, vary string) string {
-	var b strings.Builder
+// Everything downstream — the Vary component of the cache key, the specificity
+// count, and the order varyValue renders values in — is derived from THIS list
+// rather than from the raw field value, so spellings that mean the same thing
+// share one cache slot instead of splitting the URL's variant allowance into
+// near-duplicates: "Vary: accept-encoding" and "Vary: Accept-Encoding" are one
+// scheme, and so are "Vary: A, B" and "Vary: B, A" (RFC 9110 §5.1: field names
+// are case-insensitive; §12.5.5 gives the Vary list no ordering meaning).
+//
+// A Vary of only separators ("Vary: , , ,") yields no names at all, which is
+// exactly a response that selects on nothing: it canonicalizes to "", takes the
+// no-Vary path through Put and matches(), and has specificity 0.
+func canonicalVaryNames(vary string) []string {
+	var names []string
 	for _, h := range strings.Split(vary, ",") {
 		h = strings.TrimSpace(h)
+		if h == "" {
+			continue
+		}
+		h = textproto.CanonicalMIMEHeaderKey(h)
+		if slices.Contains(names, h) {
+			continue
+		}
+		names = append(names, h)
+	}
+	slices.Sort(names)
+	return names
+}
+
+// canonicalVary renders canonicalVaryNames back as a field value. This is the
+// form stored in cacheFullKey.Vary, so key equality is spelling-independent.
+func canonicalVary(vary string) string {
+	return strings.Join(canonicalVaryNames(vary), ", ")
+}
+
+// varyValue concatenates r's values for each header the response's Vary list
+// names, in canonical name order, so the same selecting headers with the same
+// request values always produce the same bucket (standard HTTP Vary semantics;
+// RFC 7234 §4.1). Both the store path (maybeStore) and the lookup path
+// (cacheEntry.matches) render through this one function, so the two can never
+// disagree about either the canonicalization or the rendering.
+//
+// Each value is LENGTH-PREFIXED — "Name=<len>:<value>;" — which is what makes
+// the rendering injective for a given name list. Without the prefix the
+// separators were forgeable from inside a header value: under Vary: A, B a
+// request sending A: "u;B=v", B: "w" rendered "A=u;B=v;B=w;", byte-identical to
+// A: "u", B: "v;B=w" — two different requests sharing one cache slot, so
+// whichever stored first had its body served to the other. A length prefix
+// cannot be forged from within the value it measures: the reader takes exactly
+// len bytes, so no content can be mistaken for structure.
+//
+// The request side reads all of a header's lines (joinHeader), so two requests
+// that differ only in how they split a varied-on header still land in the same
+// bucket, which is what RFC 9110 §5.3 says they mean.
+func varyValue(r *http.Request, vary string) string {
+	var b strings.Builder
+	for _, h := range canonicalVaryNames(vary) {
+		v := joinHeader(r.Header, h)
 		b.WriteString(h)
 		b.WriteByte('=')
-		b.WriteString(joinHeader(r.Header, h))
+		b.WriteString(strconv.Itoa(len(v)))
+		b.WriteByte(':')
+		b.WriteString(v)
 		b.WriteByte(';')
 	}
 	return b.String()
@@ -649,6 +743,7 @@ func unixProxy(socketPath string) *httputil.ReverseProxy {
 			pr.Out.URL.Scheme = "http"
 			pr.Out.URL.Host = "carlos" // placeholder; the unix dialer ignores it
 			pr.Out.Host = pr.In.Host   // backend sees the real hostname
+			scrubInboundPurgeHeader(pr)
 		},
 		Transport: &http.Transport{
 			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
@@ -673,6 +768,7 @@ func tcpProxy(addr string) *httputil.ReverseProxy {
 			pr.Out.URL.Scheme = "http"
 			pr.Out.URL.Host = addr
 			pr.Out.Host = pr.In.Host // backend sees the real hostname
+			scrubInboundPurgeHeader(pr)
 		},
 		Transport: &http.Transport{
 			MaxIdleConns:    32,

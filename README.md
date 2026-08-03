@@ -109,6 +109,27 @@ origin), expires in 90 days, and is listed with a revoke button at
     carlos auth whoami                       # who this terminal is, per the console
     carlos auth logout                       # revokes the token, then forgets it
 
+**Shipping from a logged-in laptop.** Once you're logged in, `ship`,
+`promote`, `rollback` and `channels` speak through the console instead of the
+bucket directly — no `CARLOS_DEPLOYMENT_BUCKET`/`_DIR` on a developer's
+machine at all:
+
+    carlos ship -app blog -version $(git rev-parse --short HEAD) -target linux-arm64 blog-linux-arm64
+    carlos promote -app blog abc1234 canary/my-branch
+    carlos channels -app blog
+
+Canary and edge promote exactly as before; **promoting onto `stable` is
+refused** — the console names itself in the refusal, because moving `stable`
+needs a passkey step-up only a browser can do. Finish it at the URL the
+refusal prints.
+
+CI and operators keep the existing path unchanged: set
+`CARLOS_DEPLOYMENT_BUCKET` (or `_DIR`) and every verb goes straight at the
+bucket, exactly as before — logging in is for a human at a laptop, never a box
+or a pipeline. Note the modes carry different authority: a scoped
+`CARLOS_RELEASE_KEY` constrains the direct path only — in API mode it is
+ignored and your console membership (plus the rung gates) is what decides.
+
 **On a box, or in CI, don't log in.** There is no browser and no human, and a
 long-lived token sitting on a box is a standing credential nobody is watching.
 Name the owner outright instead — it needs no identity of its own and takes
@@ -132,10 +153,9 @@ the multi-account migration.
 
 **Bucket layout, and the migration.** App objects live under
 `apps/<account-sqid>/<app>/…`, and that key path *is* the app→account linkage
-— there is no separate manifest. Existing deployments still have their objects
-at the legacy `apps/<app>/…` keys, so **every read path tries the qualified
-key first and falls back to the legacy one**; writes are always qualified.
-Moving an app is a verb:
+— there is no separate manifest. **Every read path resolves those qualified
+keys and nothing else** (the legacy read-fallback was retired on 2026-08-03,
+once both deployments were migrated). Moving an app is a verb:
 
     carlos accounts migrate -app kass -to <sqid> -dry-run   # prints the plan
     carlos accounts migrate -app kass -to <sqid>
@@ -147,10 +167,18 @@ carlos binary deliberately never opens its database — so `console
 migrate-app` completes the move; `carlos accounts migrate` prints that exact
 command when it finishes. Both halves are idempotent.
 
-**It never deletes a legacy object.** Deleting them — and removing the
-fallback code — is a separate operator step, gated on verification: every
-channel pointer must resolve from the qualified keys with the fallback
-disabled, and one adopt pass must be a no-op, first.
+**Upgrading from a pre-accounts binary?** Your objects are all at the old
+account-less `apps/<app>/…` keys, which nothing reads any more — so the apps
+will go quiet rather than serve something stale, and every miss tells you so
+by name:
+
+    carlos accounts migrate -app <app> -from legacy -to bab   # -to <sqid> for a tenant
+
+That `-from legacy` source is permanent. However long a deployment sits on an
+old build, this is the way off those keys.
+
+**It never deletes a legacy object.** Deleting them is a separate operator
+step, and an unhurried one now that nothing resolves through them.
 
 ## App config & secrets
 
@@ -177,9 +205,16 @@ config sync is inert — the same convention as every other optional loop.
 
 Operational notes:
 
-- Config sync reaches **unit-backed routes only** (`Backing: "unit"`).
-  Exec-backed routes read `/data/<host>.env` and keep their hand-staged
-  files untouched; the adopt log says so per pass.
+- Delivery is split by backing: unit-backed routes (`Backing: "unit"`)
+  materialize to `/etc/carlos/apps/<host>.env` via the hourly root
+  `carlos adopt`; exec-backed instance routes (socket-upstream)
+  materialize to `/data/<host>.config.env` via the agent's in-process
+  hourly loop, which also bounces a running instance when its config
+  changes. At spawn the instance's own `/data/<host>.env` is layered on
+  top — it wins every conflict, so `CARLOS_ADMIN_TOKEN` and box-local
+  overrides are never clobbered from the bucket. Addr-upstream
+  (proxy-only) routes get no delivery — the process behind them is
+  externally managed.
 - Migrate an app's config into the bucket *before* enabling
   `CARLOS_SECRETS_KEY` on its hosts: once a manifest object exists for an
   app, the bucket is authoritative for its env files (fully unset ⇒

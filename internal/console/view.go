@@ -115,6 +115,11 @@ type RouteView struct {
 	// boundary off this list must compare this field against the account
 	// being viewed. See handleApp's owner-metrics allowlist.
 	Account string
+	// Environment is the named config bundle this route is wired to — ""
+	// means the app's default bundle alone (registry.Route's own
+	// convention; see internal/appconfig.LoadMerged). Rendered as "default"
+	// rather than left blank, in ladder.html.
+	Environment string
 }
 
 // ChannelView is one row of the channels table.
@@ -186,6 +191,18 @@ func Assemble(regPath string, s release.Store, pub ed25519.PublicKey, acct strin
 	if err != nil {
 		return nil, err
 	}
+	// byApp is keyed on app NAME with no account filter, so two accounts that
+	// happen to name an app the same way share these buckets — pre-existing
+	// (Host/Version/Channel/Status already cross that boundary, which is why
+	// the RouteAccount mismatch machinery below exists) and gated: the app
+	// page runs session → membership → HasAppIn → byte-identical 404 before
+	// reaching here, so this is not a non-member leak. Recorded because the
+	// blast radius grew rather than the gate weakening (2026-08-02 review,
+	// MINOR 8): the Environment chip now shows one tenant's bundle NAMES to
+	// the other, and prodWiredCanaryHosts' stable-environment set reads
+	// across the same boundary, so one tenant's stable route can make
+	// another's canary badge prod-wired. The fix is at this source — filter
+	// by release.RouteAccount(rt) == acct — not further downstream.
 	byApp := map[string][]RouteView{}
 	domainsByApp := map[string][]DomainView{}
 	// What the ROUTES say each app's account is. A disagreement with the
@@ -207,7 +224,8 @@ func Assemble(regPath string, s release.Store, pub ed25519.PublicKey, acct strin
 		byApp[rt.App] = append(byApp[rt.App], RouteView{
 			Host: rt.Host, Kind: rt.Kind, Status: rt.Status,
 			Version: rt.Version, Channel: ch, Hibernate: rt.Hibernate,
-			Account: release.RouteAccount(rt),
+			Account:     release.RouteAccount(rt),
+			Environment: rt.Environment,
 		})
 		domainsByApp[rt.App] = append(domainsByApp[rt.App], domainView(rt, edgeIPs))
 	}
@@ -232,7 +250,7 @@ func Assemble(regPath string, s release.Store, pub ed25519.PublicKey, acct strin
 			Domains:      domainsByApp[app],
 			Channels:     channels,
 			Canaries:     assembleCanaries(channels, byApp[app]),
-			Ladder:       assembleLadder(channels, byApp[app]),
+			Ladder:       assembleLadder(channels, byApp[app], now),
 			RouteAccount: mismatch,
 		})
 	}
@@ -264,12 +282,14 @@ func assembleCanaries(channels []ChannelView, routes []RouteView) []CanaryView {
 	return out
 }
 
-// assembleChannels lists the app's channel pointers — account-qualified,
-// falling back to the legacy unqualified prefix for an app that hasn't been
-// migrated yet — and resolves each one.
+// assembleChannels lists the app's account-qualified channel pointers and
+// resolves each one. An app whose objects are still at the legacy unqualified
+// keys lists as empty here, exactly as the fleet sees it — the console showing
+// channels the boxes cannot follow is the disagreement the retired
+// read-fallback used to create.
 func assembleChannels(ctx context.Context, s release.Store, pub ed25519.PublicKey, acct, app string, now time.Time) []ChannelView {
-	keys, prefix, _, err := release.ListWithFallback(ctx, s,
-		release.ChannelsPrefix(acct, app), release.LegacyChannelsPrefix(app))
+	prefix := release.ChannelsPrefix(acct, app)
+	keys, err := s.List(ctx, prefix)
 	if err != nil {
 		return []ChannelView{{Name: "(all)", Err: "listing channels: " + err.Error()}}
 	}
@@ -345,8 +365,8 @@ const versionsCap = 20
 // capped at versionsCap. Unreadable manifests degrade to a row error.
 func Versions(s release.Store, acct, app string) ([]VersionView, error) {
 	ctx := context.Background()
-	keys, prefix, _, err := release.ListWithFallback(ctx, s,
-		release.ReleasesPrefix(acct, app), release.LegacyReleasesPrefix(app))
+	prefix := release.ReleasesPrefix(acct, app)
+	keys, err := s.List(ctx, prefix)
 	if err != nil {
 		return nil, err
 	}

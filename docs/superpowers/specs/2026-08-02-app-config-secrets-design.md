@@ -194,6 +194,9 @@ Recorded after the whole-branch review, before merge:
   Until that's designed, `Sync` skips exec-backed routes with a log line
   rather than writing a file nothing reads. Extending config sync to the
   exec backend is explicitly future work.
+  *Addressed 2026-08-02 by `2026-08-02-exec-config-delivery-design.md`:
+  exec delivery ships via a sync-owned `/data/<host>.config.env` layered
+  under the instance's own env file at spawn.*
 - **Sync runs before release adoption in the pass**, so a newly adopted
   route's first start already sees its env file and a pass carrying both
   a release and a config change never starts the new binary against stale

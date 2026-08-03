@@ -9,6 +9,7 @@ import (
 	"crypto/ed25519"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"runtime"
 	"time"
@@ -19,6 +20,43 @@ import (
 // adoptPlatform picks which manifest artifact a box installs — a var so
 // tests can exercise resolution without faking runtime.GOOS/GOARCH.
 var adoptPlatform = runtime.GOOS + "-" + runtime.GOARCH
+
+// PassOption configures one call to Pass or PassFilter beyond their required
+// arguments. Currently the only option is NagExpiredCanaries; the type
+// exists so a call site opts in explicitly and a future option composes
+// the same way, rather than every option becoming its own trailing
+// parameter.
+type PassOption func(*passConfig)
+
+type passConfig struct {
+	// nag is where the canary-TTL nag (spec §5) is printed; nil (the
+	// default — every call site that does not pass NagExpiredCanaries)
+	// means the nag never fires at all, not even to a discarded writer.
+	nag io.Writer
+}
+
+// NagExpiredCanaries opts a Pass/PassFilter call into spec §5's nag: one
+// line per expired canary/* route the call sees, written to w.
+//
+// DO NOT pass this to a fast/frequent adoption loop. It belongs to the
+// HOURLY ROOT adopt pass ALONE — carlos-adopt.service's RunAdopt
+// (internal/host/agent.go), the only caller that sets it (2026-08-03
+// review), and every future caller must keep it that way. The same split
+// PR #9's config sync uses, for the same reason: the in-process adoptLoop
+// (hourly + jitter, inside the sandboxed carlos-edge.service) and
+// canaryAdoptLoop (every 2-3 SECONDS, canary/* routes only — the whole
+// point of which is fast pickup of a freshly-promoted canary) must NEVER
+// set this. An expired canary sitting still on that fast loop would
+// otherwise nag every 2-3 seconds forever, turning a visibility feature
+// into a journal-flooding one; gating it to the hourly root pass keeps the
+// nag journal-friendly — once an hour, not a poll-storm of log lines. This
+// is enforced by convention (which call sites pass the option), not by the
+// type system — see agent.go's adoptLoop/canaryAdoptLoop for the loud
+// "never add this" comments at the two places it would be easiest to add
+// by accident.
+func NagExpiredCanaries(w io.Writer) PassOption {
+	return func(c *passConfig) { c.nag = w }
+}
 
 // Pass is one full adoption sweep: group instance routes by (App, Channel),
 // resolve each channel pointer once, verify signatures and artifact sha256s,
@@ -38,8 +76,8 @@ var adoptPlatform = runtime.GOOS + "-" + runtime.GOARCH
 // surfaces at wake, recovered by Rollback, which repoints back. Hibernating
 // hosts are processed AFTER every awake host, so an awake host discovers a
 // boot-broken build (and poisons it) before any sleeper is moved onto it.
-func Pass(ctx context.Context, reg *registry.Registry, s Store, pub ed25519.PublicKey, optDir string, restart func(host string) error) error {
-	return PassFilter(ctx, reg, s, pub, optDir, restart, nil)
+func Pass(ctx context.Context, reg *registry.Registry, s Store, pub ed25519.PublicKey, optDir string, restart func(host string) error, opts ...PassOption) error {
+	return PassFilter(ctx, reg, s, pub, optDir, restart, nil, opts...)
 }
 
 // PassFilter is Pass narrowed to the routes extra additionally accepts
@@ -52,7 +90,11 @@ func Pass(ctx context.Context, reg *registry.Registry, s Store, pub ed25519.Publ
 // no window"), so sweeping just them every few seconds instead of hourly
 // can't turn into a fleet-wide poll storm the way sweeping every route
 // that fast would.
-func PassFilter(ctx context.Context, reg *registry.Registry, s Store, pub ed25519.PublicKey, optDir string, restart func(host string) error, extra func(registry.Route) bool) error {
+func PassFilter(ctx context.Context, reg *registry.Registry, s Store, pub ed25519.PublicKey, optDir string, restart func(host string) error, extra func(registry.Route) bool, opts ...PassOption) error {
+	var cfg passConfig
+	for _, opt := range opts {
+		opt(&cfg)
+	}
 	routes, err := reg.List()
 	if err != nil {
 		return err
@@ -71,6 +113,19 @@ func PassFilter(ctx context.Context, reg *registry.Registry, s Store, pub ed2551
 	// silently install it on both.
 	type groupKey struct{ acct, app, channel string }
 	pointers := map[groupKey]*ChannelPointer{}
+	// Whether an app has anything under its qualified prefix, cached for the
+	// pass: one listing per (account, app), not one per channel. It decides
+	// which of the two missing-pointer lines below an app gets.
+	type acctApp struct{ acct, app string }
+	// migratedState caches one pass's answer to "has this app anything under
+	// its qualified prefix", together with the listing failure when there was
+	// one — a failed listing must neither invent the migrate advice nor claim
+	// the healthy skip (2026-08-03 review).
+	type migratedState struct {
+		has     bool
+		listErr error
+	}
+	migrated := map[acctApp]migratedState{}
 	for _, rt := range routes {
 		if !adopts(rt) {
 			continue
@@ -83,7 +138,39 @@ func PassFilter(ctx context.Context, reg *registry.Registry, s Store, pub ed2551
 		if err != nil {
 			pointers[k] = nil // resolved-and-failed: don't retry per host
 			if errors.Is(err, os.ErrNotExist) {
-				fmt.Printf("  %s/%s/%s: channel has no release yet\n", k.acct, k.app, k.channel)
+				// SKIP, never abort: one app with no pointer must not stop
+				// every other app on the box from installing.
+				//
+				// Two deployments produce a missing pointer, and only one of
+				// them should be told to migrate. A channel with nothing
+				// promoted yet is ordinary — a migrated app waiting on its
+				// first stable promotion sits here for days — and gets the
+				// plain line. An app with NOTHING under its qualified prefix
+				// upgraded without migrating, and gets the store's error,
+				// which names the verb. Advice that fires every hour on a
+				// healthy fleet is advice nobody reads.
+				ak := acctApp{k.acct, k.app}
+				st, cached := migrated[ak]
+				if !cached {
+					has, lerr := AppHasQualifiedObjects(ctx, s, k.acct, k.app)
+					// A listing we could not perform suppresses the advice
+					// rather than inventing it: a bucket this box cannot list
+					// is not evidence that an app never migrated. It is not
+					// evidence of a healthy skip either, so the failure rides
+					// along and is printed instead of a claim this box never
+					// established (realistic trigger: GetObject IAM without
+					// ListBucket).
+					st = migratedState{has: has || lerr != nil, listErr: lerr}
+					migrated[ak] = st
+				}
+				switch {
+				case st.listErr != nil:
+					fmt.Printf("  %s/%s/%s: channel state unknown (could not list the app's prefix: %v)\n", k.acct, k.app, k.channel, st.listErr)
+				case st.has:
+					fmt.Printf("  %s/%s/%s: channel has no release yet\n", k.acct, k.app, k.channel)
+				default:
+					fmt.Printf("  %s/%s/%s: channel has no release yet (%v)\n", k.acct, k.app, k.channel, err)
+				}
 			} else {
 				fmt.Printf("  %s/%s/%s: channel pointer rejected: %v\n", k.acct, k.app, k.channel, err)
 			}
@@ -127,12 +214,12 @@ func PassFilter(ctx context.Context, reg *registry.Registry, s Store, pub ed2551
 			continue
 		}
 		ptr := pointers[groupKey{RouteAccount(rt), rt.App, routeChannel(rt)}]
-		adoptHost(ctx, reg, s, optDir, bake, poisoned, rt, ptr, restart, now)
+		adoptHost(ctx, reg, s, optDir, bake, poisoned, rt, ptr, restart, now, cfg.nag)
 	}
 	for _, rt := range hibernating {
 		ptr := pointers[groupKey{RouteAccount(rt), rt.App, routeChannel(rt)}]
 		// restart=nil: hibernating hosts get the pure repoint — never woken.
-		adoptHost(ctx, reg, s, optDir, bake, poisoned, rt, ptr, nil, now)
+		adoptHost(ctx, reg, s, optDir, bake, poisoned, rt, ptr, nil, now, cfg.nag)
 	}
 	return nil
 }
@@ -182,9 +269,34 @@ func RouteAccount(rt registry.Route) string {
 // pointer didn't resolve; skip quietly, the group phase already logged).
 // restart==nil is the symlink-only path (hibernating hosts, or a caller with
 // no proc manager): repoint and record, never wake, never health-gate.
-func adoptHost(ctx context.Context, reg *registry.Registry, s Store, optDir string, bake *FirstSeen, poisoned map[string]bool, rt registry.Route, ptr *ChannelPointer, restart func(host string) error, now time.Time) {
+// nag is passConfig.nag from the call's PassOptions — nil (the ordinary
+// case) means the canary-TTL nag below never fires, never even builds its
+// string; see NagExpiredCanaries for who sets it and why.
+func adoptHost(ctx context.Context, reg *registry.Registry, s Store, optDir string, bake *FirstSeen, poisoned map[string]bool, rt registry.Route, ptr *ChannelPointer, restart func(host string) error, now time.Time, nag io.Writer) {
 	if ptr == nil {
 		return
+	}
+	// The nag (spec §5 "Canaries expire"): visibility only, and deliberately
+	// BEFORE the up-to-date short-circuit below — an expired canary that
+	// isn't moving (the common case: the branch shipped once and nobody
+	// touched it since) must still be seen every pass it's part of, not just
+	// the passes that happen to change something. Nothing here blocks adopt,
+	// restart or promote; it only (optionally) prints. Gated on nag != nil
+	// rather than always printing to os.Stdout: see NagExpiredCanaries — this
+	// must stay silent on the 2-3-second canary fast loop and speak only on
+	// the hourly root adopt pass, or an expired canary sitting still would
+	// nag every few seconds forever instead of once an hour.
+	if nag != nil && CanaryExpired(ptr, now) {
+		// FormatCanaryAge(CanaryAge(...)), NOT a raw now.Sub(ptr.PromotedAt):
+		// that would print the pointer's TOTAL age (CanaryAge + CanaryTTL),
+		// overstating how long it's been expired by exactly one lease length
+		// (2026-08-03 review, IMPORTANT 2) — and disagreeing with the
+		// console's badge, which renders the same CanaryAge/FormatCanaryAge
+		// pair (internal/console/ladder.go's canaryExpiry). One formatter,
+		// shared, so the two operator-facing surfaces of this feature cannot
+		// drift apart on what a duration means.
+		fmt.Fprintf(nag, "  %s: canary %s (%s) has been expired %s — still serving, nothing blocked\n",
+			rt.Host, ptr.Channel, ptr.Version, FormatCanaryAge(CanaryAge(ptr, now)))
 	}
 	channel := routeChannel(rt)
 	ver := ptr.Version
@@ -255,8 +367,7 @@ func ensureStaged(ctx context.Context, s Store, optDir, acct, app, ver string) e
 		// catches up.
 		return fmt.Errorf("release %s has no %s build — skipping", ver, adoptPlatform)
 	}
-	body, _, _, err := GetWithFallback(ctx, s,
-		ArtifactKey(acct, app, ver, art.File), LegacyArtifactKey(app, ver, art.File))
+	body, _, err := GetQualified(ctx, s, ArtifactKey(acct, app, ver, art.File))
 	if err != nil {
 		return fmt.Errorf("download %s: %w", ver, err)
 	}

@@ -9,12 +9,21 @@ package console
 // reads — the app's channel pointers and its registry routes — so it can
 // disagree with neither.
 //
-// Two things it deliberately is not. It is not a second promote path: the
-// controls post to the app's one promote endpoint, which enforces the ladder
-// and the passkey gate for everybody, so a hand-written POST meets the same
-// doors as a button. And it is not an environment view — environments do not
-// exist yet (spec §4, deferred), which is why the one place this file guesses
-// at "production" is quarantined in prodWiredCanaryHosts below.
+// One thing it deliberately is not: a second promote path. The controls post
+// to the app's one promote endpoint, which enforces the ladder and the
+// passkey gate for everybody, so a hand-written POST meets the same doors as
+// a button.
+//
+// Every route also shows the environment it is wired to (spec §4a) beside
+// the channel it is listed under — "default" for a route with no binding —
+// and prodWiredCanaryHosts below answers "production" from that AND from
+// which host is the app's apex: the environment says what glue a canary is
+// wired to, the apex says whether it is in front of everybody.
+//
+// canaryExpiry answers a different question (spec §5 "Canaries expire"):
+// not whether a canary is dangerous, but whether it has been sitting there
+// so long it stopped being a canary and became infrastructure nobody
+// remembers deploying. Visibility only — an expired canary keeps serving.
 
 import (
 	"sort"
@@ -59,11 +68,25 @@ type LadderChannel struct {
 // LadderRoute is one host under the channel it follows.
 type LadderRoute struct {
 	Host string
+	// Environment is the named config bundle this route is wired to — ""
+	// (rendered "default" in ladder.html) means the app's default bundle
+	// alone. Independent of the channel it is listed under (spec §4a).
+	Environment string
 	// Canary is whether this host follows a canary channel at all.
 	Canary bool
-	// ProdWired is the conspicuous case: a canary in front of everybody. See
-	// prodWiredCanaryHosts for exactly how much this claim is worth.
+	// ProdWired is the conspicuous case: a canary bound to the same
+	// environment as one of the app's stable routes, OR sitting on the app's
+	// apex host. See prodWiredCanaryHosts for why it is both.
 	ProdWired bool
+	// Expired is whether this route's canary/* channel has outlived
+	// release.CanaryTTL, measured from the pointer's own PromotedAt (spec
+	// §5 "Canaries expire"). Always false for a non-canary route. Visibility
+	// only: an expired canary keeps serving, keeps adopting and stays
+	// promotable — this badges it, nothing more.
+	Expired bool
+	// ExpiredFor is how long past the TTL the channel is, formatted for a
+	// human ("9d", "6h") — valid only when Expired is true.
+	ExpiredFor string
 }
 
 // LadderStep is the move from one rung to the one above it.
@@ -98,15 +121,20 @@ var gates = map[string]string{
 // lists it. A host following a rung channel that has no pointer DOES appear,
 // as an error line: a host serving nothing is exactly the kind of thing this
 // section exists to stop being invisible.
-func assembleLadder(channels []ChannelView, routes []RouteView) []LadderRung {
+func assembleLadder(channels []ChannelView, routes []RouteView, now time.Time) []LadderRung {
 	prod := prodWiredCanaryHosts(routes)
+	expiredFor := canaryExpiry(channels, now)
 	byChannel := map[string][]LadderRoute{}
 	for _, rt := range routes {
 		rung, ok := release.Rung(rt.Channel)
+		age := expiredFor[rt.Channel]
 		byChannel[rt.Channel] = append(byChannel[rt.Channel], LadderRoute{
-			Host:      rt.Host,
-			Canary:    ok && rung == release.RungCanary,
-			ProdWired: prod[rt.Host],
+			Host:        rt.Host,
+			Environment: rt.Environment,
+			Canary:      ok && rung == release.RungCanary,
+			ProdWired:   prod[rt.Host],
+			Expired:     age != "",
+			ExpiredFor:  age,
 		})
 	}
 	entries := map[string][]LadderChannel{}
@@ -174,27 +202,42 @@ func stepUp(from, to string, chans []LadderChannel) *LadderStep {
 	return s
 }
 
-// prodWiredCanaryHosts is THE INFERENCE, and it is alone in this file on
-// purpose.
+// prodWiredCanaryHosts is spec §4a's honest definition of "prod-wired",
+// replacing the apex-host guess this function used before named
+// environments existed (2026-08-02-pipelines-design.md §4a, last
+// paragraph): a canary/* route is prod-wired when it binds the SAME
+// ENVIRONMENT as the app's stable route — an unbound route binds "" (the
+// default bundle), so two unbound routes count as matching, exactly as the
+// spec says "or both bind default".
 //
-// Spec §5 wants a canary wired to a production environment flagged
-// conspicuously, because an unreviewed build serving everybody must not be
-// discoverable only by reading the registry. But environments (spec §4) do
-// not exist yet — they are a subsystem with their own plan — so there is
-// nothing on a route that says "production" today.
+// An app can have more than one stable-channel route (e.g. two hosts both
+// following `stable`); this treats stable's set of bound environments as
+// "production", so a canary matching ANY of them is flagged. An app with no
+// stable route at all has no production environment to be wired in front of,
+// so that signal flags nothing — the correct answer, not a gap.
 //
-// Until there is, production is inferred from the route being the app's
-// PRIMARY host: the apex it is reached at, picked as fewest labels, then
-// shortest, then alphabetical. A canary on `keymail.dev` is in front of
-// everybody; a canary on `rc.keymail.dev` is a side door somebody opened on
-// purpose. It is a heuristic and it is allowed to be wrong in both directions
-// — it flags, it never restricts.
+// The apex-host heuristic this replaced is KEPT as a second signal, OR'd in
+// (2026-08-02 review, IMPORTANT 5). The two answer different halves of §5's
+// worry and neither is a superset of the other: the environment set says
+// "wired to production GLUE", the apex host says "in front of production
+// TRAFFIC". A canary on the app's apex bound to `sandbox` serves everybody
+// and binds nothing production — the environment rule alone would say
+// nothing about it, which is a warning the console used to give and would
+// have silently stopped giving. Production is the app's PRIMARY host: fewest
+// labels, then shortest, then alphabetical.
 //
-// WHEN ENVIRONMENTS LAND: delete the heuristic and answer from the route's
-// environment instead. This function is the whole of what has to change; its
-// callers only ever ask "is this host a prod-wired canary".
+// It flags, it never restricts: callers only ever ask "is this host a
+// prod-wired canary", and both signals are allowed to be wrong in the
+// flagging direction. More flags, never fewer, is the conservative side of
+// this particular trade.
 func prodWiredCanaryHosts(routes []RouteView) map[string]bool {
-	primary := ""
+	stableEnvs := map[string]bool{}
+	for _, rt := range routes {
+		if rung, ok := release.Rung(rt.Channel); ok && rung == release.RungStable {
+			stableEnvs[rt.Environment] = true
+		}
+	}
+	apex := ""
 	better := func(a, b string) bool {
 		la, lb := strings.Count(a, "."), strings.Count(b, ".")
 		if la != lb {
@@ -209,18 +252,57 @@ func prodWiredCanaryHosts(routes []RouteView) map[string]bool {
 		if rt.Host == "" {
 			continue
 		}
-		if primary == "" || better(rt.Host, primary) {
-			primary = rt.Host
+		if apex == "" || better(rt.Host, apex) {
+			apex = rt.Host
 		}
 	}
 	out := map[string]bool{}
 	for _, rt := range routes {
-		if rt.Host != primary {
+		rung, ok := release.Rung(rt.Channel)
+		if !ok || rung != release.RungCanary {
 			continue
 		}
-		if rung, ok := release.Rung(rt.Channel); ok && rung == release.RungCanary {
+		if stableEnvs[rt.Environment] || rt.Host == apex {
 			out[rt.Host] = true
 		}
+	}
+	return out
+}
+
+// canaryExpiry maps each canary/* channel with a readable pointer to how
+// long past release.CanaryTTL it is, formatted for a human — spec §5
+// "Canaries expire". A channel that has not (yet) expired, or whose pointer
+// carries an Err (assembleChannels degraded it to one bad row already), is
+// simply absent from the map, which is exactly what LadderRoute.Expired
+// reads as false.
+//
+// Built once per ladder assembly, keyed by channel name rather than host,
+// because expiry is a property of the CHANNEL's PromotedAt — every route
+// following the same canary shares one answer, computed once rather than
+// re-derived per host.
+//
+// Formatting goes through release.CanaryAge + release.FormatCanaryAge —
+// the SAME pair the adopt pass's nag calls (internal/release/adopt.go) —
+// rather than computing a duration here and rendering it locally. That used
+// to be two independent implementations that quietly disagreed by exactly
+// CanaryTTL (2026-08-03 review, IMPORTANT 2): sharing the formatter is what
+// makes "the nag and the badge cannot drift apart" a structural fact
+// instead of a coincidence two people have to keep re-verifying.
+func canaryExpiry(channels []ChannelView, now time.Time) map[string]string {
+	out := map[string]string{}
+	for _, cv := range channels {
+		if cv.Err != "" {
+			continue
+		}
+		// A synthetic pointer carrying only the two fields release.CanaryExpired
+		// reads: the channel's name (so it recognizes canary/*) and the
+		// promotion timestamp ChannelView already carries. No pointer re-read —
+		// expiry is computed from data the console already has in hand.
+		ptr := &release.ChannelPointer{Channel: cv.Name, PromotedAt: cv.PromotedAt}
+		if !release.CanaryExpired(ptr, now) {
+			continue
+		}
+		out[cv.Name] = release.FormatCanaryAge(release.CanaryAge(ptr, now))
 	}
 	return out
 }
