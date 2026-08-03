@@ -6,7 +6,10 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"slices"
 	"strings"
+
+	"github.com/carlosframework/platform/internal/registry"
 )
 
 // PurgeHeader is the response header an app sets to invalidate its OWN
@@ -22,11 +25,13 @@ import (
 //	Carlos-Purge: /events/42, /events/42?lang=fr
 //
 // Why a header rather than a socket, a port, or a token: the tenant-isolation
-// invariant ("a tenant may purge only its own host's entries") holds here by
+// invariant ("a tenant may purge only its OWN entries") holds here by
 // CONSTRUCTION, not by permission bookkeeping. The host is the one the edge
-// already resolved this request to out of its own routing table — the header
-// carries no host field and the edge never accepts one, so there is no field
-// in which one tenant could address another. There is also nothing to reach:
+// already resolved this request to out of its own routing table, and the only
+// way to name a different one — Carlos-Purge-Host, below — is resolved against
+// that same table and refused unless it lands on the same app AND the same
+// account, so there remains no field in which one TENANT could address
+// another. There is also nothing to reach:
 // no socket, no port, no path, no secret, so "which tenants can reach this
 // channel" has no answer beyond "each tenant's own responses." That closes
 // the reachability half of the invariant, which the exec-backed control
@@ -55,6 +60,62 @@ import (
 //   - It is never read from a REQUEST, and is scrubbed off every proxied
 //     request before the app sees it (scrubInboundPurgeHeader).
 const PurgeHeader = "Carlos-Purge"
+
+// PurgeHostHeader lets one response redirect its whole Carlos-Purge
+// declaration at a SIBLING route of the same app and account — spec §6.4.
+//
+//	HTTP/1.1 302 Found
+//	Carlos-Purge-Host: acme.go.tito.io
+//	Carlos-Purge: /events/42
+//
+// # Why the host-confinement above had to be relaxed, and along which seam
+//
+// Tito's production topology splits one app across two route groups: admin
+// UIs and Stripe webhooks ride the root domain (go.tito.io) while the cached
+// public pages live on per-tenant routes ({slug}.go.tito.io). Every write
+// therefore arrives on a host where nothing relevant is cached, so a purge
+// confined to r.Host lands on an empty shelf and the edited page stays stale
+// for its full TTL — which is precisely the product promise ("admin changes
+// show up immediately") this cache was allowed to exist under.
+//
+// The seam relaxed is APP + ACCOUNT, both, and it is the boundary the rest of
+// the platform already treats as one tenant: the same app, deployed by the
+// same account, on the same box. Crucially the header still names no host the
+// EDGE does not already serve — the value is resolved against the edge's own
+// routing table and refused unless the route it names carries the same App and
+// the same Account as the route being served. So the invariant does not become
+// permission bookkeeping; it stays structural, just with "its own host" widened
+// to "its own app's hosts on this box."
+//
+// # The contract, precisely
+//
+//   - AT MOST ONE host. The value is a bare hostname. Several lines, or a
+//     comma-joined list, naming more than one distinct host is a MALFORMED
+//     declaration, not a request to purge several.
+//   - ALL-OR-NOTHING. Any failure — unknown host, different app, different
+//     account, malformed value — discards the ENTIRE purge declaration for
+//     this response, targets and all. There is deliberately no fallback to the
+//     serving host: a half-honoured purge is worse than a refused one, because
+//     it clears something and so looks like it worked.
+//   - It redirects EVERY target in the same response, "*" and the cap-degrade
+//     path included. The override decides WHICH host; §6.1 still decides which
+//     entries of it.
+//   - Resolved against the CURRENT route table at response time (e.current()),
+//     never a snapshot taken when the proxy was built — a sibling added by the
+//     very reload that rebuilt this proxy must still validate.
+//   - Stripped from the response UNCONDITIONALLY, in the same place
+//     Carlos-Purge is, including when the edge has no cache at all.
+//   - Never read from a request, and scrubbed off every proxied request
+//     inbound (scrubInboundPurgeHeader). Reflection matters here for exactly
+//     the reason it matters for Carlos-Purge: a cross-host purge within one
+//     app is still a purge an outsider must not be able to trigger.
+//
+// # Non-goal, permanently
+//
+// There is no cross-APP and no cross-ACCOUNT purge, and no mechanism is
+// planned that would add one. This header widens a purge's reach within one
+// tenant; it is not an addressing scheme.
+const PurgeHostHeader = "Carlos-Purge-Host"
 
 // Bounds on one response's purge declaration. Beyond either, the edge
 // degrades to a whole-host purge rather than partially applying — the
@@ -100,8 +161,15 @@ const (
 // unreachable, and it would do it through a bug in the tenant's code that the
 // edge cannot audit. Deleting the header on the way in makes the laundering
 // impossible regardless of how any app behaves.
+//
+// Carlos-Purge-Host is scrubbed on the same line and for the same reason. It
+// is the Critical class too: on its own it purges nothing, but reflected
+// ALONGSIDE a reflected (or app-declared) Carlos-Purge it redirects that purge
+// at a sibling host — and a cross-host purge inside one app is still a purge
+// an outsider must not be able to trigger.
 func scrubInboundPurgeHeader(pr *httputil.ProxyRequest) {
 	pr.Out.Header.Del(PurgeHeader)
+	pr.Out.Header.Del(PurgeHostHeader)
 }
 
 // purgeModifier builds the httputil.ReverseProxy ModifyResponse hook for one
@@ -164,25 +232,41 @@ func scrubInboundPurgeHeader(pr *httputil.ProxyRequest) {
 // signals on its 302. This is deliberately decoupled from cacheability, which
 // stays 2xx-only.
 //
-// host is the route's own host — the key Edge.ServeHTTP resolved r.Host to in
-// the upstream map, and therefore byte-identical to the Host component of
-// every cache key this request could touch. Taking it from the routing table
-// rather than re-reading it off the proxied response means no header, on
-// either side, can influence which host gets purged.
-func (e *Edge) purgeModifier(host string) func(*http.Response) error {
+// rt is the route this proxy was built for, captured by VALUE at reload time.
+// Three of its fields matter here:
+//
+//   - Host — the key Edge.ServeHTTP resolved r.Host to in the upstream map,
+//     and therefore byte-identical to the Host component of every cache key
+//     this request could touch. Taking it from the routing table rather than
+//     re-reading it off the proxied response means no header, on either side,
+//     can invent the default purge host.
+//   - App and Account — the tenancy this response is allowed to purge within.
+//     A captured copy is exactly right: the identity being asserted is the one
+//     the edge resolved this request to, not whatever the table says by the
+//     time the response comes back.
+//
+// The OVERRIDE side is deliberately the other way round: the named host is
+// looked up in e.current() at response time (see resolvePurgeHost), because
+// the route table is live and a sibling added since this proxy was built must
+// still validate. e.current() is an atomic pointer load, so reading it from
+// this hook needs no lock and cannot tear against a concurrent Reload.
+func (e *Edge) purgeModifier(rt registry.Route) func(*http.Response) error {
 	return func(resp *http.Response) error {
-		e.applyPurgeHeader(host, resp.Header)
+		e.applyPurgeHeader(rt, resp.Header)
 		return nil
 	}
 }
 
-// applyPurgeHeader honours and then removes h's Carlos-Purge lines.
+// applyPurgeHeader honours and then removes h's Carlos-Purge and
+// Carlos-Purge-Host lines.
 //
-// The strip is unconditional — before the cache nil-check, before parsing,
-// and even when the value is unusable. Carlos-Purge is an edge-internal
-// signal; a box with caching disabled must not forward it to clients any more
-// than a box with a cache does.
-func (e *Edge) applyPurgeHeader(host string, h http.Header) {
+// Both strips are unconditional — before the cache nil-check, before parsing,
+// and even when the values are unusable. These are edge-internal signals; a
+// box with caching disabled must not forward them to clients any more than a
+// box with a cache does. Carlos-Purge-Host is stripped even when there is no
+// Carlos-Purge beside it: a response that names a sibling host and asks for
+// nothing is a no-op purge, not a header a client may see.
+func (e *Edge) applyPurgeHeader(rt registry.Route, h http.Header) {
 	// joinHeader, never h.Get: Carlos-Purge is legitimately list-valued and
 	// may arrive on several lines (RFC 9110 §5.3 — one comma-joined line and
 	// several lines mean the same thing, and http.Header.Add produces the
@@ -191,15 +275,141 @@ func (e *Edge) applyPurgeHeader(host string, h http.Header) {
 	// would silently drop every target after the first line — an under-purge,
 	// i.e. a stale page nobody notices until a customer does.
 	joined := joinHeader(h, PurgeHeader)
+	// Every line, for the opposite reason: Carlos-Purge-Host is SINGLE-valued,
+	// so reading only the first line would let a second line pass unnoticed —
+	// and "the app named two hosts" must be detected, not silently resolved to
+	// whichever came first.
+	declared := h.Values(PurgeHostHeader)
 	h.Del(PurgeHeader)
+	h.Del(PurgeHostHeader)
 	if joined == "" || e.cache == nil {
+		return
+	}
+	host, ok := e.resolvePurgeHost(rt, declared)
+	if !ok {
 		return
 	}
 	e.applyPurgeTargets(host, joined)
 }
 
+// resolvePurgeHost decides which host this response's purge targets apply to:
+// the serving route's own host, or the sibling a valid Carlos-Purge-Host names.
+// ok=false means the whole declaration is refused (see PurgeHostHeader's
+// all-or-nothing note) — the caller must purge nothing at all, not fall back.
+//
+// declared is every Carlos-Purge-Host LINE, already removed from the response.
+func (e *Edge) resolvePurgeHost(rt registry.Route, declared []string) (string, bool) {
+	if len(declared) == 0 {
+		return rt.Host, true
+	}
+	// Distinct values across every line, comma-split (a single-valued field
+	// arriving comma-joined is the same declaration as two lines, RFC 9110
+	// §5.3 — so both spellings of "two hosts" have to be refused, and both
+	// spellings of "the same host twice" have to be tolerated).
+	var vals []string
+	for _, line := range declared {
+		for _, v := range strings.Split(line, ",") {
+			if v = strings.TrimSpace(v); v != "" && !slices.Contains(vals, v) {
+				vals = append(vals, v)
+			}
+		}
+	}
+	if len(vals) != 1 {
+		// Includes the header-present-but-empty case (len 0): a declaration
+		// that names no host is malformed, not absent.
+		e.logPurgeIssue("override-shape", rt.Host, fmt.Sprintf(
+			"%s declared %d Carlos-Purge-Host value(s) (exactly one host is allowed) — the whole purge declaration is ignored",
+			rt.Host, len(vals)))
+		return "", false
+	}
+	host := vals[0]
+	if !validPurgeOverrideHost(host) {
+		e.logPurgeIssue("override-shape", rt.Host, fmt.Sprintf(
+			"%s declared a malformed Carlos-Purge-Host %q — the value must be a bare lowercase hostname, with no scheme, port or path; the whole purge declaration is ignored",
+			rt.Host, truncateForLog(host)))
+		return "", false
+	}
+	if host == rt.Host {
+		// Naming your own host is trivially in-tenancy and needs no lookup, so
+		// an app can emit the header unconditionally from shared code even on
+		// the route whose pages it is already allowed to purge.
+		return rt.Host, true
+	}
+	// e.current(), not a captured map: the route table is live, and a sibling
+	// added after this proxy was built must still validate.
+	up, ok := e.current()[host]
+	if !ok {
+		e.logPurgeIssue("override-unknown", rt.Host, fmt.Sprintf(
+			"%s declared Carlos-Purge-Host %q, which is not a route this edge serves — the whole purge declaration is ignored",
+			rt.Host, truncateForLog(host)))
+		return "", false
+	}
+	// App AND Account, both, and App must be a real one: a route with no App
+	// has no releases and no provable tenancy, so ""=="" is not a match — two
+	// unrelated App-less routes on one box must not be able to purge each
+	// other. Account "" IS a legitimate value (the built-in "ops" account), so
+	// it is compared as-is.
+	if rt.App == "" || up.route.App != rt.App || up.route.Account != rt.Account {
+		e.logPurgeIssue("override-tenancy", rt.Host, fmt.Sprintf(
+			"%s (app %q, account %q) declared Carlos-Purge-Host %q, which belongs to app %q, account %q — a purge never crosses an app or account boundary; the whole declaration is ignored",
+			rt.Host, rt.App, rt.Account, truncateForLog(host), up.route.App, up.route.Account))
+		return "", false
+	}
+	return host, true
+}
+
+// validPurgeOverrideHost reports whether h is shaped like a host key in the
+// edge's routing table: a bare hostname, nothing else.
+//
+// It is a REFUSAL gate, not a normaliser, for the same reason validPurgeTarget
+// is. "b.example.com:443", "https://b.example.com" and "b.example.com/x" are
+// each a different string from the host key "b.example.com", and stripping
+// them down to it is how a purge lands somewhere its author did not name.
+// Uppercase is refused rather than folded because the map lookup below is
+// byte-exact — folding would honour a spelling the route table never used, and
+// refusing keeps the honoured set identical to the set of literal route keys.
+//
+// It is a blocklist rather than a hostname allowlist deliberately: an unusual
+// but genuine route key (a punycode label, a trailing-dot-free IDN form) must
+// stay purgeable, and anything the gate lets through still has to survive the
+// route-table lookup, which is the real check. Bytes at or below SP and DEL go
+// for the same reason they do in validPurgeTarget — a real hostname has none,
+// and refusing them keeps anything log-injection-shaped out.
+//
+// One class is excluded outright and knowingly: an IP-LITERAL host. ":" is
+// refused (it is how a port arrives), which already rules every IPv6 literal
+// out, and "["/"]" are refused with it for consistency. Route keys are the
+// hosts ServeHTTP matches r.Host against — DNS names, in every deployment this
+// platform has — so the exclusion costs nothing real.
+func validPurgeOverrideHost(h string) bool {
+	if h == "" {
+		return false
+	}
+	for i := 0; i < len(h); i++ {
+		c := h[i]
+		if c <= ' ' || c == 0x7f {
+			return false
+		}
+		if c >= 'A' && c <= 'Z' {
+			return false
+		}
+		switch c {
+		case ':', '/', '\\', '@', '?', '#', '%', '[', ']':
+			return false
+		}
+	}
+	return true
+}
+
 // applyPurgeTargets parses one response's joined Carlos-Purge value and
 // applies it to host's entries.
+//
+// host has already been decided by resolvePurgeHost — the serving route's own
+// host, or the sibling a valid Carlos-Purge-Host named. Everything below,
+// including "*" and both cap degrades, therefore follows the override by
+// construction: degrading to the SERVING host instead would be the worst of
+// both, wiping a host nobody asked about while leaving the stale pages the app
+// was trying to invalidate.
 func (e *Edge) applyPurgeTargets(host, joined string) {
 	if len(joined) > maxPurgeHeaderBytes {
 		e.logPurgeIssue("oversize", host, fmt.Sprintf(

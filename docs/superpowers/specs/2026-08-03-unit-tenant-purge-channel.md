@@ -421,9 +421,12 @@ conflict with it.
   entry stored under `/café`, and `?q=caf%C3%A9` matches a request whose
   query was literally `q=caf%C3%A9` — raw against raw. A path that will not
   decode is refused rather than guessed at.
-- **No host field exists.** The edge purges only `r.Host` for the request
-  it is serving. A target containing a scheme or an authority is
-  **rejected** and a warning logged, never interpreted.
+- **A target carries no host.** The edge purges `r.Host` for the request it
+  is serving. A target containing a scheme or an authority is **rejected**
+  and a warning logged, never interpreted. The one way to name a different
+  host is the separate `Carlos-Purge-Host` field (§6.4), which is validated
+  against the route table and confined to the serving route's own app *and*
+  account; a target is never the place it can be smuggled.
 - **Rejection is per-target, not per-line.** One malformed target does
   **not** discard the valid targets beside it — the edge ignores the bad one
   and honours the rest. Under-purging the whole declaration because one
@@ -518,6 +521,110 @@ conflict with it.
 Unchanged. No manifest field, no route field, no pointer field. Nothing
 written by an older `carlos` needs to parse differently, because nothing
 new is written.
+
+### 6.4 `Carlos-Purge-Host` — redirecting a declaration inside one app
+
+*Added 2026-08-03, after §6.1 shipped (PR #22). Purely additive: a response
+without this header behaves byte-identically to §6.1, and an app binary that
+never emits it is unaffected.*
+
+#### Why
+
+Tito's production topology splits **one app across two route groups**. Admin
+UIs and Stripe webhooks ride the root-domain route (`go.tito.io`); the cached
+public pages live on per-tenant routes (`{slug}.go.tito.io`). Every write
+therefore arrives on a host where nothing relevant is cached, so a purge
+confined to `r.Host` — which is exactly what §6.1 specifies — lands on an
+empty shelf. The edited page then serves its pre-write body for the full TTL
+ceiling, which breaks the product requirement ("admin changes show up
+immediately") the cache was allowed to exist under in the first place.
+
+The two route groups belong to the **same app and the same account** on the
+same box. That is a boundary this platform already treats as one tenant, and
+it is the only boundary relaxed here.
+
+#### Contract
+
+- **Name:** `Carlos-Purge-Host`. Response only.
+- **Value:** exactly **one** bare hostname — `acme.go.tito.io`. Not a URL,
+  not an authority: no scheme, no port, no path, no userinfo, no query or
+  fragment, no whitespace, and lowercase (the route table is matched
+  byte-exactly, so a folded spelling would be honoured under a key the table
+  never used).
+- **At most one host, in every spelling.** Several lines and a comma-joined
+  list mean the same thing (RFC 9110 §5.3), so *both* are read and *both* are
+  refused when they name more than one distinct host. Repeating the same host
+  is tolerated; naming two is a malformed declaration, never "purge both".
+  A header present with an empty value is malformed, not absent.
+- **Effect.** It redirects **all** of this response's `Carlos-Purge` targets
+  — including `*`, and including the §6.1 cap degrades — at the named host
+  instead of the serving route's host. It decides *which host*; §6.1 still
+  decides *which entries of it*. The serving host is **not** also purged: the
+  header redirects, it does not fan out.
+- **Naming your own host** is a no-op equivalent to omitting the header, so
+  an app can emit it unconditionally from shared code.
+
+#### Validation — the rule, exactly
+
+Edge-side, against the **current** route table (`e.current()`, re-read at
+response time, never a snapshot captured when the proxy was built — a
+sibling route added by the very reload that rebuilt this proxy must still
+validate):
+
+> the named host must resolve to a route whose **App** *and* **Account** both
+> equal the serving route's App and Account, and that App must be non-empty.
+
+The App/Account of the **serving** side are taken from the route the edge
+resolved this request to, captured when its proxy was built — the identity
+the request was actually served under, not whatever the table says by the
+time the response comes back. The App/Account of the **named** side are read
+live from the current table.
+
+`App != ""` is part of the rule, not an implementation detail: a route with
+no App has no releases and no provable tenancy, so `"" == ""` is not an app
+match and two unrelated App-less routes on a box cannot purge each other.
+`Account == ""` *is* a legitimate value (the built-in `ops` account) and is
+compared as-is.
+
+**Any failure discards the entire declaration** — unknown host, different
+app, different account, malformed value, more than one value. Targets and
+all, with **no fallback to the serving host**. A half-honoured purge is worse
+than a refused one: it clears something, so it looks like it worked, and the
+thing it cleared is not the thing that was stale. Every refusal is logged
+through the same rate-limited channel as §6.1's complaints (first, then every
+300th, keyed per class per serving host — the key is a route-table host, so a
+remote party cannot grow the counter map).
+
+#### Stripping and the inbound scrub
+
+- `Carlos-Purge-Host` is stripped from the response **unconditionally**, in
+  the same place and under the same rules as `Carlos-Purge` (§6.1) —
+  including when the edge has no cache at all, and including when there is no
+  `Carlos-Purge` beside it. The 1xx and trailer carve-outs in §6.1 apply
+  identically and for the same reason.
+- It is **scrubbed off every proxied request** in *both* `Rewrite` funcs
+  (unix and TCP), exactly like `Carlos-Purge`, and it is Critical for the
+  same reason: an app that reflects request headers would launder a
+  client-supplied one into an app-*declared* one, and a cross-host purge
+  inside an app is still a purge an outsider must not be able to trigger.
+
+#### Non-goal, permanently
+
+**There is no cross-app and no cross-account purge, ever.** Not by syntax,
+not by a privileged tenant, not by an admin override. This header widens a
+purge's reach *within* one tenant; it is not an addressing scheme, and no
+mechanism is planned that would make it one. It is also **never read from a
+request** — see the scrub above.
+
+#### Old-edge behaviour
+
+An edge predating this change does not know the header, so it neither honours
+**nor strips** it: an app that emits `Carlos-Purge-Host` while a box is still
+on the old binary will have the header forwarded to clients. The disclosure
+is one of the app's own hostnames, which the client can already see in links
+and redirects, so it is harmless — and it stops the moment the box's edge is
+upgraded. Note this is the mirror of `Carlos-Purge` itself, which an old edge
+also forwarded; the fix in both cases is upgrading the edge, not the app.
 
 ## 7. Migration and rollout
 
@@ -627,6 +734,20 @@ privileges.**
 9. **A no-inert-feature assertion** — `CARLOS_PURGE` is set only when
    `Edge.cache != nil`, mirroring `backend_exec.go`'s existing "only set
    when there's actually a purge listener to talk to" discipline.
+10. **`Carlos-Purge-Host` (§6.4)** — the honour case (a response on route A
+    naming sibling route B of the same app and account purges B's entries
+    and leaves A's alone), and one refusal case per failure mode, each
+    asserting that **neither** host was touched: different app, different
+    account, unknown host, App-less routes, two conflicting values (on two
+    lines *and* comma-joined on one), and each malformed value shape
+    (port, scheme, protocol-relative, trailing backslash, uppercase, path,
+    space, userinfo, query, fragment, empty). Plus: `*` and the cap degrade
+    both follow the override rather than the serving host; both headers are
+    stripped from the client's view including with a nil cache; both are
+    scrubbed inbound on the unix *and* TCP proxies; the refusal log is
+    rate-limited; and an override resolves against a sibling added by a
+    `Reload` that happened after the serving proxy was built. Every one of
+    these was red-proven before the implementation landed.
 
 ## 9. Deliberately not built
 
@@ -634,11 +755,16 @@ privileges.**
   HTTP response the edge proxied cannot purge. Scheduled transitions,
   background jobs, and app-CLI writes stay TTL-bounded. This is the
   design's headline cost, accepted here and escalated in §10.
-- **Cross-host purge, in any form.** No syntax for it, no privileged
-  tenant, no admin override. If a legitimate need appears it is a
-  different feature with a different authorisation story.
-- **`Carlos-Purge` on requests.** Read only from upstream responses, and
-  **deleted from every proxied request before the app sees it** (§6.1). A
+- **Cross-APP and cross-ACCOUNT purge, in any form.** No syntax for it, no
+  privileged tenant, no admin override. (Cross-*host* purge was on this
+  list until Tito's split root-domain/per-tenant topology made the
+  legitimate need concrete; it became its own feature with its own
+  authorisation story — `Carlos-Purge-Host`, §6.4 — which relaxes host
+  confinement to **app + account** and nothing wider. The tenancy boundary
+  itself stays on this list permanently.)
+- **`Carlos-Purge` (and `Carlos-Purge-Host`) on requests.** Read only from
+  upstream responses, and **deleted from every proxied request before the
+  app sees it** (§6.1, §6.4). A
   client-supplied purge header is exactly the externally-reachable purge
   endpoint the parent spec §7 rejects as a wake-storm vector; ignoring it at
   the edge is necessary but not sufficient, because an app that echoes
