@@ -1,0 +1,14 @@
+{
+  "schema": 1,
+  "milestones": [
+    { "slug": "first-real-deploy", "date": "2026-08-02",
+      "title": "First real deploy on flagship infrastructure",
+      "ref": "docs/superpowers/plans/2026-08-01-plan-b-flagship-kass.md" },
+    { "slug": "tito-self-hosted", "date": "2026-08-01",
+      "title": "Tito's own CARLOS deployment live in the Tito AWS account",
+      "ref": "docs/superpowers/plans/2026-08-01-plan-c-tito-selfhosted.md" },
+    { "slug": "host-process-monitoring-shipped", "date": "2026-08-03",
+      "title": "Host & process monitoring shipped and deployed to flagship and Tito",
+      "ref": "docs/superpowers/plans/2026-08-02-host-process-monitoring.md" }
+  ]
+}

@@ -1,0 +1,26 @@
+[
+  {
+    "number": 42,
+    "title": "Add fleet status page",
+    "html_url": "https://github.com/carlosframework/platform/pull/42",
+    "state": "closed",
+    "merged_at": "2026-07-15T10:00:00Z",
+    "user": { "login": "octocat", "email": "octocat@example.com" }
+  },
+  {
+    "number": 41,
+    "title": "Unmerged PR, closed without merging",
+    "html_url": "https://github.com/carlosframework/platform/pull/41",
+    "state": "closed",
+    "merged_at": null,
+    "user": { "login": "octocat", "email": "octocat@example.com" }
+  },
+  {
+    "number": 40,
+    "title": "Old PR, merged before the since window",
+    "html_url": "https://github.com/carlosframework/platform/pull/40",
+    "state": "closed",
+    "merged_at": "2020-01-01T00:00:00Z",
+    "user": { "login": "octocat", "email": "octocat@example.com" }
+  }
+]

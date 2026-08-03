@@ -18,12 +18,14 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/carlosframework/platform/internal/edge"
 	"github.com/carlosframework/platform/internal/ledger"
+	"github.com/carlosframework/platform/internal/ledger/milestones"
 	"github.com/carlosframework/platform/internal/ledger/roadmap"
 	"github.com/carlosframework/platform/internal/release"
 )
@@ -1948,6 +1950,54 @@ func TestLedgerEntriesSurfacesAPIError(t *testing.T) {
 	}
 }
 
+// TestLedgerEntriesFuncWalksPages pins the milestones.EntriesFunc adapter:
+// it returns exactly the entries and next cursor ledgerEntries decoded, so
+// milestones.SeenIDs walking through it sees the same pages a direct
+// ledgerEntries caller would.
+func TestLedgerEntriesFuncWalksPages(t *testing.T) {
+	newer := ledgerStepFixture(t, 1, ledger.Cursor{Key: "ledgers/bab/titogo/milestones/entries/older.json", SHA256: strings.Repeat("b", 64)})
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		json.NewEncoder(w).Encode(map[string]any{
+			"entries": []ledger.Step{newer},
+			"next":    ledger.Cursor{Key: newer.Entry.PrevKey, SHA256: newer.Entry.PrevSHA256},
+			"count":   1,
+		})
+	}))
+	defer ts.Close()
+
+	s := newTestSession(ts.URL)
+	fn := s.ledgerEntriesFunc("bab", "titogo", "milestones")
+	steps, next, err := fn(context.Background(), ledger.Cursor{}, 25)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(steps) != 1 || steps[0].Key != newer.Key {
+		t.Fatalf("steps = %+v, want the one entry the server sent", steps)
+	}
+	if next == nil || next.Key != newer.Entry.PrevKey {
+		t.Fatalf("next = %+v, want the resume cursor", next)
+	}
+}
+
+// TestLedgerEntriesFuncTreatsNoHeadAsEmptyChain pins the first-accrual case:
+// a 404 (no HEAD yet) must come back as an empty page with no more pages,
+// not an error — SeenIDs must be able to run against an app that has never
+// published this ledger before.
+func TestLedgerEntriesFuncTreatsNoHeadAsEmptyChain(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(http.NotFound))
+	defer ts.Close()
+
+	s := newTestSession(ts.URL)
+	fn := s.ledgerEntriesFunc("bab", "titogo", "milestones")
+	steps, next, err := fn(context.Background(), ledger.Cursor{}, 25)
+	if err != nil {
+		t.Fatalf("err = %v, want nil (no HEAD yet is not a failure)", err)
+	}
+	if len(steps) != 0 || next != nil {
+		t.Fatalf("steps=%v next=%v, want an empty page with no more pages", steps, next)
+	}
+}
+
 // TestLedgerLogVerbAPIMode pins runLedgerLog's wiring: newest-first lines
 // carrying ts, writer, key and a ONE-LINE payload, and -n larger than a
 // single page following the cursor rather than stopping at the first page.
@@ -2270,5 +2320,239 @@ func TestLedgerRoadmapPublishVerbForceOverridesUnchanged(t *testing.T) {
 func TestLedgerUsageListsRoadmap(t *testing.T) {
 	if !strings.Contains(ledgerUsage, "roadmap publish") {
 		t.Fatalf("ledgerUsage does not list the roadmap sub-verb:\n%s", ledgerUsage)
+	}
+}
+
+// ---- Task 3: carlos ledger milestones accrue ----
+
+// fakeMilestonesRun answers the three gh command shapes GH issues with
+// fixed, plausible output — a self-contained fake (not sharing the
+// milestones package's own unexported testdata helpers, which this package
+// cannot reach) exercising the CLI wiring end to end: one new tag,
+// v1.0.0, and no merged PRs.
+func fakeMilestonesRun(t *testing.T) func(ctx context.Context, args ...string) ([]byte, error) {
+	t.Helper()
+	return func(ctx context.Context, args ...string) ([]byte, error) {
+		joined := strings.Join(args, " ")
+		switch {
+		case strings.Contains(joined, "/commits/"):
+			return []byte("2026-08-01T00:00:00Z\n"), nil
+		case strings.Contains(joined, "/tags"):
+			return []byte("v1.0.0\tdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef\n"), nil
+		case strings.Contains(joined, "/pulls"):
+			return []byte(""), nil
+		}
+		return nil, fmt.Errorf("fakeMilestonesRun: unexpected args %v", args)
+	}
+}
+
+// stubMilestonesGH swaps the newMilestonesGH seam for one built on
+// fakeMilestonesRun, so runLedgerMilestonesAccrue never shells out to a real
+// `gh` binary during a test — this sandbox (and most CI) has none installed
+// or authenticated.
+func stubMilestonesGH(t *testing.T) {
+	t.Helper()
+	orig := newMilestonesGH
+	newMilestonesGH = func() *milestones.GH {
+		return &milestones.GH{Run: fakeMilestonesRun(t), MaxPerRepo: milestones.DefaultMax}
+	}
+	t.Cleanup(func() { newMilestonesGH = orig })
+}
+
+// TestRunLedgerMilestonesAccrueDryRunWritesNothing: -dry-run still reads the
+// chain (Idempotency: "-dry-run reads (HEAD + entries) and writes
+// nothing") — unlike roadmap publish's fully-offline -dry-run, this one
+// needs a console session because it needs to know what's already
+// appended. The append door must never be called.
+func TestRunLedgerMilestonesAccrueDryRunWritesNothing(t *testing.T) {
+	useTempCredentials(t)
+	clearDeploymentEnv(t)
+	stubMilestonesGH(t)
+
+	var appendCalled bool
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /api/cli/apps/"+apiTestAccount+"/platform/ledgers/milestones/entries", func(w http.ResponseWriter, r *http.Request) {
+		http.NotFound(w, r) // no HEAD yet: first accrual
+	})
+	mux.HandleFunc("POST /api/cli/apps/"+apiTestAccount+"/platform/ledgers/milestones/append", func(w http.ResponseWriter, r *http.Request) {
+		appendCalled = true
+	})
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+	loginTo(t, ts.URL, "vicky@keymail.dev")
+
+	buf := captureStdout(t)
+	runLedgerMilestonesAccrue([]string{
+		"-app", "platform", "-account", apiTestAccount,
+		"-repos", "acme/demo", "-overlay", "", "-dry-run",
+	})
+	out := buf.String()
+
+	if appendCalled {
+		t.Fatal("append door called under -dry-run")
+	}
+	if !strings.Contains(out, "would be appended") {
+		t.Fatalf("stdout = %q, want the dry-run summary line", out)
+	}
+	if !strings.Contains(out, "v1.0.0") {
+		t.Fatalf("stdout = %q, want the pending table to list the new tag v1.0.0", out)
+	}
+}
+
+// TestRunLedgerMilestonesAccrueAppendsInOrderWithYes: -yes skips the
+// interactive confirmation and appends the pending milestone.
+func TestRunLedgerMilestonesAccrueAppendsInOrderWithYes(t *testing.T) {
+	useTempCredentials(t)
+	clearDeploymentEnv(t)
+	stubMilestonesGH(t)
+
+	var appended []string
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /api/cli/apps/"+apiTestAccount+"/platform/ledgers/milestones/entries", func(w http.ResponseWriter, r *http.Request) {
+		http.NotFound(w, r)
+	})
+	mux.HandleFunc("POST /api/cli/apps/"+apiTestAccount+"/platform/ledgers/milestones/append", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Payload json.RawMessage `json:"payload"`
+		}
+		b, _ := io.ReadAll(r.Body)
+		json.Unmarshal(b, &body)
+		appended = append(appended, string(body.Payload))
+		json.NewEncoder(w).Encode(map[string]any{"count": len(appended), "sha256": strings.Repeat("a", 64)})
+	})
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+	loginTo(t, ts.URL, "vicky@keymail.dev")
+
+	buf := captureStdout(t)
+	runLedgerMilestonesAccrue([]string{
+		"-app", "platform", "-account", apiTestAccount,
+		"-repos", "acme/demo", "-overlay", "", "-yes",
+	})
+	out := buf.String()
+
+	if len(appended) != 1 {
+		t.Fatalf("appended %d entries, want 1: %v", len(appended), appended)
+	}
+	if !strings.Contains(appended[0], `"id":"tag:acme/demo:v1.0.0"`) {
+		t.Fatalf("appended payload = %s, want the tag milestone", appended[0])
+	}
+	if !strings.Contains(out, "appended 1 milestone") {
+		t.Fatalf("stdout = %q, want the appended summary line", out)
+	}
+}
+
+// TestRunLedgerMilestonesAccrueRequiresApp: -app names which app's chain
+// this is, and there is no default. Without it the verb must refuse BEFORE
+// resolving a session or dialing anything — asserted in a subprocess for
+// log.Fatal's own reason (TestRunLedgerLogRequiresApp).
+func TestRunLedgerMilestonesAccrueRequiresApp(t *testing.T) {
+	if os.Getenv("CARLOS_TEST_LEDGER_MILESTONES_NO_APP") == "1" {
+		runLedgerMilestonesAccrue([]string{"-overlay", ""})
+		return
+	}
+	cmd := exec.Command(os.Args[0], "-test.run=TestRunLedgerMilestonesAccrueRequiresApp", "-test.v")
+	cmd.Env = append(os.Environ(), "CARLOS_TEST_LEDGER_MILESTONES_NO_APP=1")
+	out, err := cmd.CombinedOutput()
+	if err == nil {
+		t.Fatalf("milestones accrue with no -app succeeded; output:\n%s", out)
+	}
+	if !strings.Contains(string(out), "usage: carlos ledger milestones accrue -app") {
+		t.Fatalf("output = %s, want the usage line naming -app", out)
+	}
+	if strings.Contains(string(out), "carlos auth login") {
+		t.Fatalf("output = %s, want the -app refusal, not a session error", out)
+	}
+}
+
+// TestLedgerUsageListsMilestones: the usage text is the only discovery
+// surface a verb has, and a sub-verb missing from it is a sub-verb nobody
+// finds.
+func TestLedgerUsageListsMilestones(t *testing.T) {
+	if !strings.Contains(ledgerUsage, "milestones accrue") {
+		t.Fatalf("ledgerUsage does not list the milestones sub-verb:\n%s", ledgerUsage)
+	}
+}
+
+// fakeMilestonesLedger is a minimal, STATEFUL in-memory chain for the
+// milestones ledger: it really appends and really answers the entries door
+// from what it holds, so a test can run runLedgerMilestonesAccrue twice in
+// a row and see the second run read what the first run wrote — end-to-end
+// evidence for the plan's own "Done when" bar ("a second accrue over the
+// same fixtures yields zero pending milestones").
+type fakeMilestonesLedger struct {
+	mu      sync.Mutex
+	entries []ledger.Step // append order; last is HEAD
+}
+
+func (f *fakeMilestonesLedger) handler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /api/cli/apps/"+apiTestAccount+"/platform/ledgers/milestones/entries", func(w http.ResponseWriter, r *http.Request) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		if len(f.entries) == 0 {
+			http.NotFound(w, r)
+			return
+		}
+		steps := make([]ledger.Step, 0, len(f.entries))
+		for i := len(f.entries) - 1; i >= 0; i-- {
+			steps = append(steps, f.entries[i])
+		}
+		json.NewEncoder(w).Encode(map[string]any{"entries": steps, "next": nil, "count": len(steps)})
+	})
+	mux.HandleFunc("POST /api/cli/apps/"+apiTestAccount+"/platform/ledgers/milestones/append", func(w http.ResponseWriter, r *http.Request) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		var body struct {
+			Payload json.RawMessage `json:"payload"`
+		}
+		b, _ := io.ReadAll(r.Body)
+		json.Unmarshal(b, &body)
+		var prevKey, prevSHA string
+		if len(f.entries) > 0 {
+			last := f.entries[len(f.entries)-1]
+			prevKey, prevSHA = last.Key, last.SHA256
+		}
+		e := ledger.Entry{
+			Schema: ledger.Schema, Ledger: milestonesLedgerName, Writer: "vicky@keymail.dev",
+			TS: time.Now().UTC().Format(time.RFC3339), Payload: body.Payload,
+			PrevKey: prevKey, PrevSHA256: prevSHA,
+		}
+		eb, _ := json.Marshal(e)
+		sha := ledger.SHA256Hex(eb)
+		key := ledger.EntryKey(apiTestAccount, "platform", milestonesLedgerName, e.TS, sha)
+		f.entries = append(f.entries, ledger.Step{Key: key, SHA256: sha, Entry: e})
+		json.NewEncoder(w).Encode(map[string]any{"count": len(f.entries), "sha256": sha})
+	})
+	return mux
+}
+
+// TestRunLedgerMilestonesAccrueSecondRunIsEmpty is the CLI-level version of
+// the plan's "Done when" bar: with the SAME fake gh fixtures, a second
+// accrue run over a chain the first run actually wrote to finds nothing
+// pending — proof that SeenIDs re-walking the chain (not any local state)
+// is what makes accrue idempotent.
+func TestRunLedgerMilestonesAccrueSecondRunIsEmpty(t *testing.T) {
+	useTempCredentials(t)
+	clearDeploymentEnv(t)
+	stubMilestonesGH(t)
+
+	fake := &fakeMilestonesLedger{}
+	ts := httptest.NewServer(fake.handler())
+	defer ts.Close()
+	loginTo(t, ts.URL, "vicky@keymail.dev")
+
+	args := []string{"-app", "platform", "-account", apiTestAccount, "-repos", "acme/demo", "-overlay", "", "-yes"}
+
+	buf1 := captureStdout(t)
+	runLedgerMilestonesAccrue(args)
+	if !strings.Contains(buf1.String(), "appended 1 milestone") {
+		t.Fatalf("first run stdout = %q, want it to append 1 milestone", buf1.String())
+	}
+
+	buf2 := captureStdout(t)
+	runLedgerMilestonesAccrue(args)
+	if !strings.Contains(buf2.String(), "nothing pending") {
+		t.Fatalf("second run stdout = %q, want \"nothing pending\" (idempotent re-run against what run 1 actually wrote)", buf2.String())
 	}
 }

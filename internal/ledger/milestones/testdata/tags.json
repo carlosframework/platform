@@ -1,0 +1,23 @@
+[
+  {
+    "name": "v0.5.0",
+    "commit": {
+      "sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "url": "https://api.github.com/repos/carlosframework/platform/commits/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    }
+  },
+  {
+    "name": "v0.4.0",
+    "commit": {
+      "sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "url": "https://api.github.com/repos/carlosframework/platform/commits/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    }
+  },
+  {
+    "name": "v0.3.0",
+    "commit": {
+      "sha": "cccccccccccccccccccccccccccccccccccccccc",
+      "url": "https://api.github.com/repos/carlosframework/platform/commits/cccccccccccccccccccccccccccccccccccccccc"
+    }
+  }
+]

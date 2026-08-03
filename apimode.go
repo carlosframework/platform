@@ -32,6 +32,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/ledger"
+	"github.com/carlosframework/platform/internal/ledger/milestones"
 )
 
 // apiSession is the resolved API mode: which console, as whom. console and
@@ -476,6 +477,28 @@ func (s *apiSession) ledgerEntries(ctx context.Context, account, app, name strin
 	}
 	out.raw = body
 	return out, nil
+}
+
+// ledgerEntriesFunc adapts ledgerEntries into milestones.EntriesFunc — the
+// seam that lets the milestones package's SeenIDs walk a whole chain
+// through the console's read door without importing apiSession, which lives
+// in this package (main) and can't be imported by internal/ledger/milestones
+// without a cycle. A 404 ("nothing appended yet") becomes an empty first
+// page with no more pages rather than an error: an unwritten chain is the
+// ordinary first-accrual case, matching every other read-door caller in
+// this file (ledgerHead, runLedgerRoadmapPublish's own head check).
+func (s *apiSession) ledgerEntriesFunc(account, app, name string) milestones.EntriesFunc {
+	noHead := fmt.Sprintf("no %q ledger yet for this app", name)
+	return func(ctx context.Context, from ledger.Cursor, limit int) ([]ledger.Step, *ledger.Cursor, error) {
+		page, err := s.ledgerEntries(ctx, account, app, name, from, limit)
+		if err != nil {
+			if err.Error() == noHead {
+				return nil, nil, nil
+			}
+			return nil, nil, err
+		}
+		return page.Entries, page.Next, nil
+	}
 }
 
 // ledgerList reads an app's ledger names and its publish manifest through
