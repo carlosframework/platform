@@ -683,11 +683,12 @@ also forwarded; the fix in both cases is upgrading the edge, not the app.
    that restart, the box's edge does not read the header and apps that
    emit it are simply not purging — which is exactly today's behaviour, so
    the intermediate state is safe.
-3. **`CARLOS_PURGE=header`** — **DEFERRED, and exec-only as shipped.** The
-   var is currently set by `internal/activator`'s exec backend for
-   exec-backed instances only. Delivery to **unit** tenants via the
-   `internal/appconfig` sync into `/etc/carlos/apps/<host>.env` on the root
-   adopt path is *not* built yet; it is tracked as follow-on work.
+3. **`CARLOS_PURGE=header`** — **Landed 2026-08-03** (was deferred at ship):
+   the appconfig sync appends the var to every unit tenant's env file — see
+   `internal/appconfig/agentvars.go`. The var was already set by
+   `internal/activator`'s exec backend for exec-backed instances; delivery to
+   **unit** tenants via the `internal/appconfig` sync into
+   `/etc/carlos/apps/<host>.env` on the root adopt path has now been built.
 
    This costs the feature nothing, which is the point of the var being
    advisory: **the channel works whether or not the app ever sees it**, so a

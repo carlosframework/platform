@@ -259,6 +259,12 @@ func lostKeys(cur []byte, m *Manifest) (lost []string, parsed bool) {
 		if !ok || name == "" {
 			return nil, false
 		}
+		if agentOwned(name) {
+			// The render is post-processed by applyAgentVars, which appends
+			// CARLOS_PURGE=header to every file this sync writes: counting
+			// it as lost would refuse every previously-converged route.
+			continue
+		}
 		if _, kept := m.Vars[name]; !kept {
 			lost = append(lost, name)
 		}
@@ -356,6 +362,13 @@ func syncHost(rt registry.Route, m *Manifest, defaultMissing bool, priv *ecdh.Pr
 		fmt.Printf("  %s: render config: %v\n", rt.Host, err)
 		return
 	}
+	// Spec §7.3: deliver CARLOS_PURGE=header to unit tenants the same way
+	// the exec backend already does for exec-backed ones (withoutVars /
+	// CARLOS_PURGE in internal/activator/backend_exec.go's Start) — strip
+	// any tenant-supplied agent-owned vars and append the agent's own.
+	// Deterministic and idempotent (agentvars.go), so the bytes.Equal
+	// check below still short-circuits the steady state.
+	rendered = applyAgentVars(rendered)
 	if existed && bytes.Equal(cur, rendered) {
 		return // up to date — stay quiet on the periodic tick
 	}
