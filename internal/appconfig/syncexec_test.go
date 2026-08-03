@@ -1330,3 +1330,170 @@ func TestSyncExecConvergesToEmptyFileWhenAllVarsUnset(t *testing.T) {
 		t.Fatalf("bounced = %v, want exactly one bounce for the change to empty", bounced)
 	}
 }
+
+// TestReapSparesLiveRoutesInstanceEnvWithConfigSuffix covers the PR #16
+// deferred namespace-collision hazard: host "x.config"'s hand-staged
+// instance env is named "x.config.env" (<host>.env for host "x.config"),
+// which is byte-identical to what host "x"'s SYNC-OWNED file would be
+// named. With no route "x" at all, the naive reap trims configEnvSuffix off
+// "x.config.env", sees host "x", finds it not live, and deletes what is
+// actually route "x.config"'s own instance env — another owner's file.
+func TestReapSparesLiveRoutesInstanceEnvWithConfigSuffix(t *testing.T) {
+	ctx, s, reg, dd, priv, _ := execKit(t)
+	pk, _ := ParsePrivateKey(priv, "test")
+	path := filepath.Join(dd, "x.config.env")
+	sentinel := []byte("SENTINEL=owned-by-x-config\n")
+	if err := os.WriteFile(path, sentinel, 0o600); err != nil {
+		t.Fatalf("stage: %v", err)
+	}
+	// A live route named "x.config" and, critically, no route "x" at all.
+	if err := reg.Upsert(registry.Route{
+		Host: "x.config", Kind: "instance", App: "eleven", Account: "bab", Status: "ready",
+	}); err != nil {
+		t.Fatalf("Upsert: %v", err)
+	}
+	if err := SyncExec(ctx, reg, s, pk, dd, func(string) error { return nil }); err != nil {
+		t.Fatalf("SyncExec: %v", err)
+	}
+	got, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("x.config's instance env was reaped: %v", err)
+	}
+	if !bytes.Equal(got, sentinel) {
+		t.Fatalf("x.config's instance env bytes changed: got %q, want %q", got, sentinel)
+	}
+}
+
+// TestSyncExecRefusesConfigNamespaceCollision covers the other half of the
+// same hazard: route "x" IS live (an ordinary socket-exec route) alongside
+// route "x.config". Converging route x would write/rename into
+// "x.config.env" — route x.config's hand-staged instance env, not route x's
+// own namespace. Route x must be refused, loudly, and route x.config's OWN
+// config file ("x.config.config.env") must still converge normally: the
+// guard protects one file without collaterally blocking the unrelated
+// route that happens to produce the colliding name.
+func TestSyncExecRefusesConfigNamespaceCollision(t *testing.T) {
+	ctx, s, reg, dd, priv, _ := execKit(t)
+	pk, err := ParsePrivateKey(priv, "test")
+	if err != nil {
+		t.Fatalf("ParsePrivateKey: %v", err)
+	}
+	if err := SetEnv(ctx, s, "bab", "eleven", map[string]string{"X": "1"}); err != nil {
+		t.Fatalf("SetEnv (x's app): %v", err)
+	}
+	if err := SetEnv(ctx, s, "bab", "titogo", map[string]string{"Y": "2"}); err != nil {
+		t.Fatalf("SetEnv (x.config's app): %v", err)
+	}
+	if err := reg.Upsert(registry.Route{
+		Host: "x", Kind: "instance", App: "eleven", Account: "bab", Status: "ready",
+		Socket: "/run/carlos/x.sock",
+	}); err != nil {
+		t.Fatalf("Upsert x: %v", err)
+	}
+	if err := reg.Upsert(registry.Route{
+		Host: "x.config", Kind: "instance", App: "titogo", Account: "bab", Status: "ready",
+		Socket: "/run/carlos/xc.sock",
+	}); err != nil {
+		t.Fatalf("Upsert x.config: %v", err)
+	}
+	// x.config's hand-staged instance env, pre-staged with sentinel bytes:
+	// its name ("x.config.env") is exactly what route x's own sync-owned
+	// config file would be named.
+	collidingPath := filepath.Join(dd, "x.config.env")
+	sentinel := []byte("SENTINEL=owned-by-x-config\n")
+	if err := os.WriteFile(collidingPath, sentinel, 0o600); err != nil {
+		t.Fatalf("stage: %v", err)
+	}
+	var out string
+	var bounced []string
+	bounce := func(h string) error { bounced = append(bounced, h); return nil }
+	out = captureStdout(t, func() {
+		if err := SyncExec(ctx, reg, s, pk, dd, bounce); err != nil {
+			t.Fatalf("SyncExec: %v", err)
+		}
+	})
+	got, err := os.ReadFile(collidingPath)
+	if err != nil {
+		t.Fatalf("read colliding file: %v", err)
+	}
+	if !bytes.Equal(got, sentinel) {
+		t.Fatalf("x.config's instance env was overwritten by route x's convergence: got %q, want %q", got, sentinel)
+	}
+	if slices.Contains(bounced, "x") {
+		t.Fatalf("bounced = %v, want route x never bounced (it was refused, not converged)", bounced)
+	}
+	if !strings.Contains(out, "x.config") {
+		t.Fatalf("stdout = %q, want a loud refusal naming the colliding route", out)
+	}
+	// Route x.config's OWN config file is unrelated to the guard and must
+	// converge exactly as it would with no collision in play.
+	xConfigOwn, err := os.ReadFile(filepath.Join(dd, "x.config.config.env"))
+	if err != nil {
+		t.Fatalf("x.config's own config file did not converge: %v", err)
+	}
+	if string(xConfigOwn) != "Y=2\n" {
+		t.Fatalf("x.config's own config file = %q, want Y=2", xConfigOwn)
+	}
+}
+
+// TestSyncExecFetchFailureLeavesOtherGroupsConverging is the M4
+// cross-group half TestSyncExecOptedInAddrRouteFetchFailureLogsAndLeavesFileAsIs
+// doesn't cover (that test has exactly one group in the pass): one app's
+// manifest fetch fails while a DIFFERENT app's group, in the SAME pass,
+// converges normally. A fetch failure must stay scoped to its own group —
+// it must neither remove/leave-stale the failing group's file (error is not
+// absence) NOR abort the sweep for every other group on the box.
+func TestSyncExecFetchFailureLeavesOtherGroupsConverging(t *testing.T) {
+	ctx, s, reg, dd, priv, _ := execKit(t)
+	pk, err := ParsePrivateKey(priv, "test")
+	if err != nil {
+		t.Fatalf("ParsePrivateKey: %v", err)
+	}
+	if err := SetEnv(ctx, s, "bab", "appa", map[string]string{"A": "1"}); err != nil {
+		t.Fatalf("SetEnv appa: %v", err)
+	}
+	if err := SetEnv(ctx, s, "bab", "appb", map[string]string{"B": "2"}); err != nil {
+		t.Fatalf("SetEnv appb: %v", err)
+	}
+	if err := reg.Upsert(registry.Route{
+		Host: "hosta", Kind: "instance", App: "appa", Account: "bab", Status: "ready",
+		Socket: "/run/carlos/a.sock",
+	}); err != nil {
+		t.Fatalf("Upsert hosta: %v", err)
+	}
+	if err := reg.Upsert(registry.Route{
+		Host: "hostb", Kind: "instance", App: "appb", Account: "bab", Status: "ready",
+		Socket: "/run/carlos/b.sock",
+	}); err != nil {
+		t.Fatalf("Upsert hostb: %v", err)
+	}
+	stalePath := filepath.Join(dd, "hosta.config.env")
+	stale := []byte("STALE=1\n")
+	if err := os.WriteFile(stalePath, stale, 0o600); err != nil {
+		t.Fatalf("stage: %v", err)
+	}
+	blipErr := errors.New("s3: transient 503 SlowDown")
+	failing := &failingKeyStore{Store: s, failKey: Key("bab", "appa"), err: blipErr}
+	var bounced []string
+	bounce := func(h string) error { bounced = append(bounced, h); return nil }
+	if err := SyncExec(ctx, reg, failing, pk, dd, bounce); err != nil {
+		t.Fatalf("SyncExec: %v", err)
+	}
+	got, err := os.ReadFile(stalePath)
+	if err != nil {
+		t.Fatalf("read hosta config: %v", err)
+	}
+	if !bytes.Equal(got, stale) {
+		t.Fatalf("hosta's config changed despite its own group's fetch failure: got %q, want %q", got, stale)
+	}
+	gotB, err := os.ReadFile(filepath.Join(dd, "hostb.config.env"))
+	if err != nil {
+		t.Fatalf("hostb's config didn't converge in the same pass: %v", err)
+	}
+	if string(gotB) != "B=2\n" {
+		t.Fatalf("hostb config = %q, want B=2", gotB)
+	}
+	if !slices.Contains(bounced, "hostb") || slices.Contains(bounced, "hosta") {
+		t.Fatalf("bounced = %v, want exactly [hostb] — appa's route left untouched, appb's route converged", bounced)
+	}
+}

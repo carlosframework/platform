@@ -60,6 +60,15 @@ func SyncExec(ctx context.Context, reg *registry.Registry, s release.Store, priv
 	if err != nil {
 		return err
 	}
+	// hostSet names every route on this box, in or out of scope, so the
+	// namespace-collision guard below sees a route x.config even though
+	// x.config itself may never reach syncExecHost. Built once: the guard
+	// runs once per in-scope route in the materialization loop, and every
+	// route's Host is fixed for the pass.
+	hostSet := make(map[string]bool, len(routes))
+	for _, rt := range routes {
+		hostSet[rt.Host] = true
+	}
 	type groupKey struct{ acct, app, env string }
 	// The same three states Sync resolves to, with this path's own file
 	// semantics for the middle one: a manifest to converge to; "never
@@ -291,6 +300,18 @@ func SyncExec(ctx context.Context, reg *registry.Registry, s release.Store, priv
 			continue
 		}
 		if r.m == nil && skipRemovals {
+			continue
+		}
+		// Namespace-collision guard, checked before EITHER shape can reach
+		// syncExecHost below (the single call site both shapes share): if a
+		// route "<rt.Host>.config" also lives on this box, its hand-staged
+		// instance env (<host>.env for THAT route) is named
+		// "<rt.Host>.config.env" — byte-identical to what converging rt
+		// would write here. Refuse loudly rather than clobber another
+		// owner's file; see reapConfigEnv's twin guard for the
+		// deletion-side half of the same hazard.
+		if hostSet[rt.Host+".config"] {
+			fmt.Printf("  %s: not converging — route %q exists on this box and %s%s is its instance-env file (<host>.env); refusing to write into another owner's namespace\n", rt.Host, rt.Host+".config", rt.Host, configEnvSuffix)
 			continue
 		}
 		// The bucket key whose absence would drive a removal, named in the
@@ -568,6 +589,15 @@ func reapConfigEnv(routes []registry.Route, dataDir string) {
 		}
 		host := strings.TrimSuffix(e.Name(), configEnvSuffix)
 		if live[host] {
+			continue
+		}
+		if live[strings.TrimSuffix(e.Name(), ".env")] {
+			// The name is ambiguous: <x>.config.env is host x's sync-owned
+			// config file AND host x.config's hand-staged instance env
+			// (<host>.env). With no route x but a live route x.config, the
+			// bytes on disk may be the latter — another owner's file, never
+			// deleted here.
+			fmt.Printf("  %s: not reaped — live route %q claims this name as its instance env\n", e.Name(), strings.TrimSuffix(e.Name(), ".env"))
 			continue
 		}
 		if err := os.Remove(filepath.Join(dataDir, e.Name())); err != nil {
