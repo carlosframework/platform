@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/carlosframework/platform/internal/metrics"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/status"
@@ -44,18 +45,8 @@ func newConsoleFixture(t *testing.T) *consoleFixture {
 // newConsoleFixtureKeyed builds the fixture with or without the channel
 // signing key (withKey=false is the read-only deployment shape).
 func newConsoleFixtureKeyed(t *testing.T, withKey bool) *consoleFixture {
-	return newConsoleFixtureWith(t, withKey, nil)
-}
-
-// newConsoleFixtureWith additionally lets a test wrap the release store the
-// server sees (e.g. hide the Delete primitive).
-func newConsoleFixtureWith(t *testing.T, withKey bool, wrap func(release.Store) release.Store) *consoleFixture {
 	t.Helper()
 	regPath, relStore, priv, pub := buildFixtures(t)
-	serverStore := relStore
-	if wrap != nil {
-		serverStore = wrap(relStore)
-	}
 	st, err := Open(filepath.Join(t.TempDir(), "console.db"))
 	if err != nil {
 		t.Fatal(err)
@@ -73,7 +64,7 @@ func newConsoleFixtureWith(t *testing.T, withKey bool, wrap func(release.Store) 
 		Origin:     ts.URL,
 		Keymail:    fk.srv.URL,
 		Registry:   regPath,
-		Releases:   serverStore,
+		Releases:   relStore,
 		ReleasePub: pub,
 		AppScheme:  "http", // instance polls reach httptest apps, not TLS
 	}
@@ -776,23 +767,6 @@ func TestRetireCanaryFailsClosedOnRegistryError(t *testing.T) {
 	}
 }
 
-func TestRetireWithoutDeletePrimitive(t *testing.T) {
-	// A release store without Delete (today's release.Store exactly): the UI
-	// stays, retirement degrades to a polite refusal, nothing changes.
-	fx := newConsoleFixtureWith(t, true, func(s release.Store) release.Store {
-		return struct{ release.Store }{s}
-	})
-	c := signInPaul(t, fx)
-	csrf := sessionToken(t, fx, c)
-	postForm(t, c, fx.u("/apps/kass/canary/retire"), url.Values{"csrf": {csrf}, "name": {"x"}})
-	if _, _, body := get(t, c, fx.u("/apps/kass")); !strings.Contains(body, "retire channels yet") {
-		t.Fatal("no unsupported-store flash")
-	}
-	if p := fx.channelVersion(t, "kass", "canary/x"); p.Version != "v2" {
-		t.Fatal("unsupported store still lost the pointer")
-	}
-}
-
 func TestAppPageInstances(t *testing.T) {
 	fx := newConsoleFixture(t)
 	c := signInPaul(t, fx)
@@ -1154,5 +1128,340 @@ func TestFleetKeylessReadable(t *testing.T) {
 	status, _, body := get(t, c, fx.ts.URL+"/fleet")
 	if status != 200 || !strings.Contains(body, "Fleet status") {
 		t.Fatalf("keyless /fleet = %d %s, want 200 with Fleet status", status, body)
+	}
+}
+
+// TestFleetMetricsOperatorOnly is Task 11's gate, mirroring TestFleetOperatorOnly
+// for /fleet/metrics: signed out and signed in-but-not-operator both get
+// exactly the same 404 an unrouted URL gets; an operator gets 200 with a
+// seeded box label and unit name in the body.
+func TestFleetMetricsOperatorOnly(t *testing.T) {
+	fx := newConsoleFixture(t)
+
+	ctx := context.Background()
+	at := time.Now().UTC().Add(-5 * time.Minute)
+	chunk := metrics.RawChunk{
+		V:    1,
+		Box:  "box-metrics-a",
+		Hour: metrics.HourOf(at),
+		Samples: []metrics.Sample{
+			{
+				At:   at,
+				Host: metrics.HostSample{CPUFrac: p(0.42), MemFrac: p(0.33), DiskFrac: p(0.5)},
+				Units: map[string]metrics.UnitSample{
+					"carlos-app@widget.service": {CPUFrac: p(0.11), MemBytes: pi64(1024)},
+				},
+			},
+		},
+	}
+	if err := metrics.WriteRaw(ctx, fx.rel, chunk); err != nil {
+		t.Fatal(err)
+	}
+
+	out := newBrowser(t)
+	statusGhost, _, bodyGhost := get(t, out, fx.ts.URL+"/definitely-not-a-route")
+	if statusGhost != http.StatusNotFound {
+		t.Fatalf("sanity: a missing route = %d, want 404", statusGhost)
+	}
+	if status, _, body := get(t, out, fx.ts.URL+"/fleet/metrics"); status != http.StatusNotFound || body != bodyGhost {
+		t.Fatalf("signed-out /fleet/metrics = %d %q, want the same 404 as a missing route (%d %q)", status, body, statusGhost, bodyGhost)
+	}
+
+	// Signed in and owns kass, but is not an operator: still the same 404.
+	owner := signInPaul(t, fx)
+	if status, _, body := get(t, owner, fx.ts.URL+"/fleet/metrics"); status != http.StatusNotFound || body != bodyGhost {
+		t.Fatalf("non-operator /fleet/metrics = %d %q, want the same 404 as a missing route", status, body)
+	}
+
+	if err := fx.st.SetOperator("paul@keymail.dev", true); err != nil {
+		t.Fatal(err)
+	}
+	status, _, body := get(t, owner, fx.ts.URL+"/fleet/metrics")
+	if status != 200 {
+		t.Fatalf("operator /fleet/metrics = %d, want 200: %s", status, body)
+	}
+	for _, want := range []string{"box-metrics-a", "carlos-app@widget.service"} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("/fleet/metrics missing %q in:\n%s", want, body)
+		}
+	}
+}
+
+// TestFleetMetricsEmptyState: no box has ever published metrics — the normal
+// state right after a deployment — renders the page's empty state, never a
+// 500.
+func TestFleetMetricsEmptyState(t *testing.T) {
+	fx := newConsoleFixture(t)
+	c := signInPaul(t, fx)
+	if err := fx.st.SetOperator("paul@keymail.dev", true); err != nil {
+		t.Fatal(err)
+	}
+	status, _, body := get(t, c, fx.ts.URL+"/fleet/metrics")
+	if status != 200 || !strings.Contains(body, "Fleet metrics") {
+		t.Fatalf("empty /fleet/metrics: %d %s", status, body)
+	}
+}
+
+// TestAppPageOwnerMetricsBoundary is Task 12's boundary, end to end: one box
+// carries this owner's unit, ANOTHER tenant's unit, and host-level readings.
+// The owner's app page shows their own instance's numbers and nothing else —
+// no other tenant's unit, no host totals, no box name. A route with no unit
+// data in the sweep (hibernating) renders as asleep, never as zeros.
+func TestAppPageOwnerMetricsBoundary(t *testing.T) {
+	fx := newConsoleFixture(t)
+	fx.addRoute(t, registry.Route{Host: "owned.example.com", Kind: "instance",
+		Status: "ready", App: "kass", Backing: registry.BackingUnit})
+	fx.addRoute(t, registry.Route{Host: "asleep.example.com", Kind: "instance",
+		Status: "ready", App: "kass", Backing: registry.BackingUnit, Hibernate: true})
+
+	ctx := context.Background()
+	at := time.Now().UTC().Add(-time.Minute) // inside metricsFreshWindow
+	if err := metrics.WriteRaw(ctx, fx.rel, metrics.RawChunk{
+		V: 1, Box: "box-secret-a", Hour: metrics.HourOf(at),
+		Samples: []metrics.Sample{{
+			At: at,
+			// Host sentinels chosen so their rendered forms ("78%", "89%",
+			// "44%") cannot collide with any unit number on this page — and
+			// deliberately NOT 0.999, whose "100%" collides with the
+			// layout's own `width: 100%` CSS.
+			Host: metrics.HostSample{CPUFrac: p(0.777), MemFrac: p(0.888), DiskFrac: p(0.444)},
+			Units: map[string]metrics.UnitSample{
+				"carlos-app@owned.example.com.service":        {CPUFrac: p(0.11), MemBytes: pi64(1024)},
+				"carlos-app@other-tenant.example.com.service": {CPUFrac: p(0.55), MemBytes: pi64(4096)},
+			},
+		}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	c := signInPaul(t, fx)
+	status, _, body := get(t, c, fx.u("/apps/kass"))
+	if status != http.StatusOK {
+		t.Fatalf("/apps/kass = %d, want 200: %s", status, body)
+	}
+	for _, want := range []string{
+		"Resources", "owned.example.com", "11%", "1.0 KB",
+		"asleep.example.com", "asleep — no recent readings",
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("app page missing %q in:\n%s", want, body)
+		}
+	}
+	// The boundary: nothing about the other tenant, the host, or the box.
+	for _, forbidden := range []string{
+		"other-tenant", "box-secret-a", // other tenant's unit, the box's name
+		"55%", "4.0 KB", // the other tenant's readings
+		"77.7", "78%", "89%", "44%", // host CPU/mem/disk totals
+	} {
+		if strings.Contains(body, forbidden) {
+			t.Fatalf("app page leaked %q in:\n%s", forbidden, body)
+		}
+	}
+}
+
+// TestAppPageSurvivesMetricsFailure: metrics are decoration. A bucket that
+// fails every read must still leave the owner a fully rendered app page.
+func TestAppPageSurvivesMetricsFailure(t *testing.T) {
+	fx := newConsoleFixture(t)
+	fx.addRoute(t, registry.Route{Host: "owned.example.com", Kind: "instance",
+		Status: "ready", App: "kass", Backing: registry.BackingUnit})
+	fx.srv.cfg.Releases = failingListStore{fx.rel}
+	c := signInPaul(t, fx)
+	status, _, body := get(t, c, fx.u("/apps/kass"))
+	if status != http.StatusOK {
+		t.Fatalf("/apps/kass with a broken metrics read = %d, want 200: %s", status, body)
+	}
+	if !strings.Contains(body, "Domains") {
+		t.Fatalf("app page did not render its normal sections: %s", body)
+	}
+}
+
+// failingListStore fails exactly the List the metrics sweep starts with,
+// leaving every other read (channels, manifests) working — the shape of a
+// bucket permission gap on metrics/ alone.
+type failingListStore struct{ release.Store }
+
+func (s failingListStore) List(ctx context.Context, prefix string) ([]string, error) {
+	if strings.HasPrefix(prefix, "metrics/") {
+		return nil, errors.New("boom")
+	}
+	return s.Store.List(ctx, prefix)
+}
+
+// TestAppPageOwnerMetricsCrossAccountAppName is the app-NAME collision: app
+// names are unique per account, not globally (store.AppAccounts), so two
+// accounts can each own an app called "kass". Assemble groups routes by app
+// name alone, so account B's routes arrive in account A's AppView — and the
+// metrics allowlist must not follow them. A's page must carry none of B's
+// instance readings.
+func TestAppPageOwnerMetricsCrossAccountAppName(t *testing.T) {
+	fx := newConsoleFixture(t)
+	if err := fx.st.CreateAccount(42, "cdef", "Rival", "rival@keymail.dev", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fx.st.CreateAppIn(42, "kass", "rival@keymail.dev", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	fx.addRoute(t, registry.Route{Host: "owned.example.com", Kind: "instance",
+		Status: "ready", App: "kass", Backing: registry.BackingUnit})
+	// Same app name, different account — paul is not a member of cdef.
+	fx.addRoute(t, registry.Route{Host: "rival.example.com", Kind: "instance",
+		Status: "ready", App: "kass", Account: "cdef", Backing: registry.BackingUnit})
+
+	at := time.Now().UTC().Add(-time.Minute)
+	if err := metrics.WriteRaw(context.Background(), fx.rel, metrics.RawChunk{
+		V: 1, Box: "box-shared", Hour: metrics.HourOf(at),
+		Samples: []metrics.Sample{{
+			At: at,
+			Units: map[string]metrics.UnitSample{
+				"carlos-app@owned.example.com.service": {CPUFrac: p(0.11), MemBytes: pi64(1024)},
+				"carlos-app@rival.example.com.service": {CPUFrac: p(0.33), MemBytes: pi64(8192)},
+			},
+		}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	c := signInPaul(t, fx)
+	status, _, body := get(t, c, fx.u("/apps/kass"))
+	if status != http.StatusOK {
+		t.Fatalf("/apps/kass = %d, want 200", status)
+	}
+	if !strings.Contains(body, "11%") {
+		t.Fatalf("own instance's metrics missing in:\n%s", body)
+	}
+	// The other account's readings, by any spelling.
+	for _, forbidden := range []string{"33%", "8.0 KB"} {
+		if strings.Contains(body, forbidden) {
+			t.Fatalf("app page leaked another account's reading %q in:\n%s", forbidden, body)
+		}
+	}
+	// And the other account's host is not in the Resources section at all.
+	//
+	// NOTE: the assertion is scoped to Resources on purpose. Assemble groups
+	// routes by app NAME with no account filter (view.go), so rival's host
+	// already renders in this page's Domains/ladder tables — a PRE-EXISTING
+	// cross-account leak this task neither introduces nor fixes (fixing it
+	// there would also decide what the half-migrated AccountMismatch banner
+	// shows, which is a separate call). See the task report.
+	if res := resourcesSection(t, body); strings.Contains(res, "rival.example.com") {
+		t.Fatalf("Resources section leaked another account's host:\n%s", res)
+	}
+}
+
+// resourcesSection returns just the app page's Resources block.
+func resourcesSection(t *testing.T, body string) string {
+	t.Helper()
+	i := strings.Index(body, "<h2>Resources</h2>")
+	if i < 0 {
+		t.Fatalf("no Resources section in:\n%s", body)
+	}
+	j := strings.Index(body[i:], "<h2>Channels</h2>")
+	if j < 0 {
+		t.Fatalf("Resources section never ended:\n%s", body[i:])
+	}
+	return body[i : i+j]
+}
+
+// TestAppPageOwnerMetricsStaleBoxIsNotCurrent: a box that stopped publishing
+// keeps its last sample inside the 48h sweep window forever. Rendering that
+// as the instance's CURRENT figure would be a lie with no expiry, so a box
+// whose newest sample is older than the freshness window reads as no recent
+// readings — the same state a hibernating instance gets.
+func TestAppPageOwnerMetricsStaleBoxIsNotCurrent(t *testing.T) {
+	fx := newConsoleFixture(t)
+	fx.addRoute(t, registry.Route{Host: "owned.example.com", Kind: "instance",
+		Status: "ready", App: "kass", Backing: registry.BackingUnit})
+
+	at := time.Now().UTC().Add(-3 * time.Hour) // inside the sweep, far outside fresh
+	if err := metrics.WriteRaw(context.Background(), fx.rel, metrics.RawChunk{
+		V: 1, Box: "box-dead", Hour: metrics.HourOf(at),
+		Samples: []metrics.Sample{{
+			At: at,
+			Units: map[string]metrics.UnitSample{
+				"carlos-app@owned.example.com.service": {CPUFrac: p(0.23), MemBytes: pi64(2048)},
+			},
+		}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	c := signInPaul(t, fx)
+	status, _, body := get(t, c, fx.u("/apps/kass"))
+	if status != http.StatusOK {
+		t.Fatalf("/apps/kass = %d, want 200", status)
+	}
+	if !strings.Contains(body, "asleep — no recent readings") {
+		t.Fatalf("stale box did not render as no-recent-readings:\n%s", resourcesSection(t, body))
+	}
+	for _, forbidden := range []string{"23%", "2.0 KB"} {
+		if strings.Contains(body, forbidden) {
+			t.Fatalf("app page rendered a %v-old reading as current (%q):\n%s",
+				time.Since(at).Truncate(time.Hour), forbidden, resourcesSection(t, body))
+		}
+	}
+}
+
+// TestFleetMetricsRendersFiringAlertsWithUnits pins two things the alerts
+// section had never actually been rendered in a test for: it appears ABOVE
+// the box cards (an operator opening the page sees what is on fire before
+// scrolling anything), and each rule's value carries ITS OWN unit. Every
+// alert value used to render through the percent formatter, so the first lag
+// alert to fire — lag is seconds, not a fraction — would have read
+// "92000%" instead of "920s".
+func TestFleetMetricsRendersFiringAlertsWithUnits(t *testing.T) {
+	fx := newConsoleFixture(t)
+	ctx := context.Background()
+
+	at := time.Now().UTC().Add(-2 * time.Minute)
+	if err := metrics.WriteRaw(ctx, fx.rel, metrics.RawChunk{
+		V: 1, Box: "box-alerting", Hour: metrics.HourOf(at),
+		Samples: []metrics.Sample{{At: at, Host: metrics.HostSample{CPUFrac: p(0.42), DiskFrac: p(0.95)}}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	state := metrics.AlertState{
+		V: 1, Box: "box-alerting", UpdatedAt: at,
+		Rules: map[string]metrics.RuleState{
+			"disk": {Firing: true, Value: 0.95, FiredAt: at},
+			"lag":  {Firing: true, Value: 920, FiredAt: at},
+		},
+	}
+	body, err := json.Marshal(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fx.rel.Put(ctx, metrics.AlertKey("box-alerting"), body, ""); err != nil {
+		t.Fatal(err)
+	}
+
+	c := signInPaul(t, fx)
+	if err := fx.st.SetOperator("paul@keymail.dev", true); err != nil {
+		t.Fatal(err)
+	}
+	status, _, page := get(t, c, fx.ts.URL+"/fleet/metrics")
+	if status != 200 {
+		t.Fatalf("/fleet/metrics = %d: %s", status, page)
+	}
+
+	alertsAt := strings.Index(page, ">Alerts<")
+	cardAt := strings.Index(page, "<h2>box-alerting</h2>")
+	if alertsAt < 0 {
+		t.Fatalf("no alerts section rendered for a firing box:\n%s", page)
+	}
+	if cardAt < 0 {
+		t.Fatalf("no box card rendered:\n%s", page)
+	}
+	if alertsAt > cardAt {
+		t.Errorf("alerts section renders after the first box card (%d > %d) — firing alerts belong at the top", alertsAt, cardAt)
+	}
+	if !strings.Contains(page, "95%") {
+		t.Errorf("disk alert value not rendered as a percent:\n%s", page)
+	}
+	if !strings.Contains(page, "920s") {
+		t.Errorf("lag alert value not rendered in seconds:\n%s", page)
+	}
+	if strings.Contains(page, "92000%") {
+		t.Errorf("lag alert value rendered as a percentage — lag is seconds:\n%s", page)
 	}
 }

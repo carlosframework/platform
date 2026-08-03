@@ -64,6 +64,39 @@ var templates = template.Must(template.New("").Funcs(template.FuncMap{
 		}
 		return s
 	},
+	// pct renders a fraction (0..1, as CPU/Mem/Disk readings and unit CPU
+	// fractions are stored — internal/metrics.HostSample/UnitSample) as a
+	// whole-percent string; nil means no reading, never zero, so it renders
+	// the same em-dash every other "unknown" field on this console does.
+	"pct": func(v *float64) string {
+		if v == nil {
+			return "—"
+		}
+		return fmt.Sprintf("%.0f%%", *v*100)
+	},
+	// alertVal renders one AlertRow's value in ITS OWN rule's unit —
+	// see alertValueText. LoadMetrics only ever returns firing rules, so an
+	// alert row always carries a value; there is no nil case to dash out.
+	"alertVal": alertValueText,
+	// bytesOrDash renders a byte count in the smallest unit that keeps it
+	// readable; nil (no reading, from a unit that reported CPU but not
+	// memory/IO that tick) is "—", never a fabricated 0 B.
+	"bytesOrDash": func(v *int64) string {
+		if v == nil {
+			return "—"
+		}
+		b := float64(*v)
+		switch {
+		case b >= 1<<30:
+			return fmt.Sprintf("%.1f GB", b/(1<<30))
+		case b >= 1<<20:
+			return fmt.Sprintf("%.1f MB", b/(1<<20))
+		case b >= 1<<10:
+			return fmt.Sprintf("%.1f KB", b/(1<<10))
+		default:
+			return fmt.Sprintf("%d B", *v)
+		}
+	},
 	// mapGet reads one named field out of Fleet.Instances — a map so a
 	// template range would iterate it key-sorted, alphabetically, which
 	// scrambles the static/resident/hibernating/awake/asleep order the
@@ -120,6 +153,15 @@ type Server struct {
 	// notification attempt. Tests only — the send is off the request
 	// goroutine, and a test that asserted on it without this would be racing.
 	cliNotified chan struct{}
+	// sendApp is how the alert watcher (alertwatch.go) delivers keymail:
+	// km.SendApp in production, a capture in tests. A field rather than a
+	// direct call so an alertPass assertion needs no keymail server.
+	sendApp func(ctx context.Context, token, to, subject, body string) (string, error)
+	// metricsCache holds the result of LoadMetrics's last successful bucket
+	// sweep (metricsview.go), shared across callers for metricsCacheTTL so
+	// the operator dashboard and every owner's app-metrics page don't each
+	// re-sweep 48h of chunks per request.
+	metricsCache metricsCache
 	// shipSem bounds how many `carlos ship` uploads (apicli.go,
 	// handleAPIShip) may run AT ONCE, as opposed to s.cli.ship, which
 	// bounds them over TIME. A rate limiter is a counter; it says nothing
@@ -162,6 +204,11 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 		// goroutines and buffers without bound.
 		shipSem: make(chan struct{}, 2),
 	}
+	if s.km != nil {
+		s.sendApp = s.km.SendApp
+	}
+	// No goroutine is started here: StartAlertWatcher is serve()'s job, so a
+	// test that constructs a Server gets a Server and nothing else.
 	s.mux.HandleFunc("GET /{$}", s.handleHome)
 	s.mux.HandleFunc("POST /auth/continue", s.handleContinue)
 	s.mux.HandleFunc("GET /auth/signin", s.handleSignin)
@@ -172,6 +219,7 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	s.mux.HandleFunc("GET /auth/confirm", s.handleConfirm)
 	s.mux.HandleFunc("POST /auth/signout", s.handleSignout)
 	s.mux.HandleFunc("GET /fleet", s.handleFleet)
+	s.mux.HandleFunc("GET /fleet/metrics", s.handleFleetMetrics)
 	// CLI identity: the device-code login `carlos auth login` drives, the
 	// approval page, and the tokens an owner can see and kill (authcli.go).
 	s.registerCLIRoutes()
@@ -261,6 +309,17 @@ type page struct {
 	Invites  []Invite  // account home, owners only: pending invitations
 
 	Fleet *status.Fleet // /fleet: nil means no snapshot published yet
+
+	// /fleet/metrics: the operator dashboard (Task 11), both from LoadMetrics
+	// (metricsview.go) and both nil-safe to render — no boxes and no firing
+	// alerts are the normal, healthy, empty state, not an error.
+	Metrics      []BoxMetricsView
+	MetricAlerts []AlertRow
+
+	// App page, "Resources": this app's OWN instances' unit readings (Task
+	// 12), one row per route host. Nil renders no section at all — metrics
+	// are decoration on this page and must never be the reason it fails.
+	AppMetrics []InstanceMetrics
 }
 
 // IsOwner is the template's one permission question.
@@ -932,6 +991,34 @@ func (s *Server) handleFleet(w http.ResponseWriter, r *http.Request) {
 	s.render(w, http.StatusOK, "fleet", p)
 }
 
+// handleFleetMetrics serves the operator host/process monitoring dashboard —
+// same gate as handleFleet, same reasoning: every non-operator path is a
+// plain http.NotFound so the route's existence is not probeable.
+func (s *Server) handleFleetMetrics(w http.ResponseWriter, r *http.Request) {
+	addr, raw, ok := s.session(r)
+	if !ok {
+		http.NotFound(w, r)
+		return
+	}
+	isOp, err := s.store.IsOperator(addr)
+	if err != nil {
+		log.Printf("console: fleet metrics: is-operator: %v", err)
+		http.NotFound(w, r)
+		return
+	}
+	if !isOp {
+		http.NotFound(w, r)
+		return
+	}
+	boxes, alerts, err := s.LoadMetrics(r.Context())
+	if err != nil {
+		log.Printf("console: fleet metrics: %v", err)
+		s.renderMessage(w, r, http.StatusInternalServerError, "Unavailable", "Metrics could not be read.")
+		return
+	}
+	s.render(w, http.StatusOK, "metrics", page{Title: "Fleet metrics", Address: addr, CSRF: raw, Metrics: boxes, MetricAlerts: alerts})
+}
+
 // ---- app pages --------------------------------------------------------------
 
 // handleAccountHome is the account's app list, its switcher, its members and
@@ -1053,6 +1140,33 @@ func (s *Server) handleApp(w http.ResponseWriter, r *http.Request) {
 	}
 	p.Versions = versions
 	p.Instances = s.instances.Report(r.Context(), views[0].Routes)
+	// Resources: the app's own instances only. The allowlist is built HERE,
+	// from the routes this account's app owns and nothing else — that slice
+	// is the entire tenant boundary on the metrics read, so it must never be
+	// widened to "all routes" or taken from the request. A failed sweep
+	// costs the section, never the page.
+	//
+	// The account comparison is load-bearing and not redundant with the
+	// accountApp gate above: Assemble groups routes by app NAME, and app
+	// names are unique per ACCOUNT, not globally (Store.AppAccounts) — two
+	// accounts may each own an app called "api", and both accounts' routes
+	// arrive in this one AppView. Comparing each route's own account is what
+	// keeps one tenant's cgroup readings off the other's page. It fails
+	// closed: a route stamped with an account the console record disagrees
+	// with (the half-migrated state AccountMismatch describes) yields no
+	// metrics rather than someone else's.
+	hosts := make([]string, 0, len(views[0].Routes))
+	for _, rt := range views[0].Routes {
+		if rt.Account != acct.Sqid {
+			continue
+		}
+		hosts = append(hosts, rt.Host)
+	}
+	if am, err := s.OwnerAppMetrics(r.Context(), hosts); err != nil {
+		log.Printf("console: app metrics %s: %v", app, err)
+	} else {
+		p.AppMetrics = am
+	}
 	if events, err := s.store.Events(acct.ID, app, eventsCap); err != nil {
 		log.Printf("console: events %s: %v", app, err)
 	} else {
@@ -1330,14 +1444,6 @@ func (s *Server) handleRollback(w http.ResponseWriter, r *http.Request) {
 // name becomes a channel path segment and an on-box state file name.
 var canaryNameRe = regexp.MustCompile(`^[a-z][a-z0-9-]{0,31}$`)
 
-// channelDeleter is the retirement primitive the console needs from the
-// release store: remove one channel-pointer key. release.Store does not
-// carry it yet (see the slice-3 report) — stores that grow it get canary
-// retirement enabled, everything else degrades to a polite refusal.
-type channelDeleter interface {
-	Delete(ctx context.Context, key string) error
-}
-
 // channelHosts lists the registry hosts whose routes follow app's channel,
 // and reports whether the registry could be read at all. The two call sites
 // deliberately treat that error differently: handleNewCanary's use is
@@ -1486,12 +1592,7 @@ func (s *Server) handleRetireCanary(w http.ResponseWriter, r *http.Request) {
 		back("err", "Could not read the release store. Please try again.")
 		return
 	}
-	del, canDelete := s.cfg.Releases.(channelDeleter)
-	if !canDelete {
-		back("err", "This deployment's release store can't retire channels yet — ask an operator to remove "+key+".")
-		return
-	}
-	if err := del.Delete(ctx, key); err != nil {
+	if err := s.cfg.Releases.Delete(ctx, key); err != nil {
 		log.Printf("console: retire %s %s: %v", app, channel, err)
 		back("err", "Retiring the canary failed: "+err.Error())
 		return

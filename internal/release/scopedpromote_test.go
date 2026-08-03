@@ -29,6 +29,11 @@ func (s trapStore) List(_ context.Context, prefix string) ([]string, error) {
 	return nil, nil
 }
 
+func (s trapStore) Delete(_ context.Context, key string) error {
+	s.t.Fatalf("out-of-scope promote DELETED %s — the scope check is not a gate", key)
+	return nil
+}
+
 // An out-of-scope channel is refused locally, by every write verb, before the
 // store is touched — and the refusal names the scope, so the operator can see
 // which key they are holding.

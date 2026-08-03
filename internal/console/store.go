@@ -161,6 +161,24 @@ func (s *Store) migrate() error {
   expires_at  INTEGER NOT NULL,
   accepted_at INTEGER NOT NULL DEFAULT 0
 );`,
+		// The alert watcher's memory (alertwatch.go): the firing state the
+		// console last told ONE operator about, per (box, rule, address). A
+		// row's absence means "never told them", which is why AlertSeen
+		// reports known separately — a first sighting of a firing rule is
+		// news, a first sighting of a quiet one is not.
+		//
+		// Per-recipient rather than per-rule because delivery fails per
+		// recipient: one operator's revoked keymail grant must not re-page
+		// every healthy operator on the next pass. The empty address is a
+		// synthetic row meaning "nobody was mailable when this transition
+		// happened" (see alertwatch.go).
+		`CREATE TABLE IF NOT EXISTS alert_seen (
+  box     TEXT NOT NULL,
+  rule    TEXT NOT NULL,
+  address TEXT NOT NULL,
+  firing  INTEGER NOT NULL,
+  PRIMARY KEY (box, rule, address)
+);`,
 	} {
 		if _, err := s.db.Exec(stmt); err != nil {
 			return err
@@ -1062,6 +1080,63 @@ func (s *Store) IsOperator(address string) (bool, error) {
 		return false, err
 	}
 	return v != 0, nil
+}
+
+// Operators lists every address holding the fleet-operator bit, sorted —
+// the alert watcher's recipient list. Sorted so a pass mails people in a
+// stable order and a test can assert on it.
+func (s *Store) Operators() ([]string, error) {
+	rows, err := s.db.Query(`SELECT address FROM users WHERE operator != 0 ORDER BY address`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var a string
+		if err := rows.Scan(&a); err != nil {
+			return nil, err
+		}
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
+// ---- alert watcher state (alertwatch.go) ------------------------------------
+
+// AlertSeen reports the firing state the console last NOTIFIED address
+// about for (box, rule), and whether it has ever told them anything about
+// that rule. known=false is not the same as firing=false: a rule this
+// operator has never been told about fires as news, while one they were
+// last told was quiet stays quiet.
+//
+// The empty address is the watcher's synthetic "nobody was mailable"
+// recipient (alertwatch.go), not a real user.
+func (s *Store) AlertSeen(box, rule, address string) (firing bool, known bool, err error) {
+	var v int
+	err = s.db.QueryRow(`SELECT firing FROM alert_seen WHERE box = ? AND rule = ? AND address = ?`,
+		box, rule, address).Scan(&v)
+	if err == sql.ErrNoRows {
+		return false, false, nil
+	}
+	if err != nil {
+		return false, false, err
+	}
+	return v != 0, true, nil
+}
+
+// SetAlertSeen records that address has been told (box, rule) is in this
+// state. Written per recipient, only after THAT recipient's send succeeded,
+// so one dead grant leaves one row unrecorded and the next pass retries
+// that operator alone.
+func (s *Store) SetAlertSeen(box, rule, address string, firing bool) error {
+	v := 0
+	if firing {
+		v = 1
+	}
+	_, err := s.db.Exec(`INSERT INTO alert_seen (box, rule, address, firing) VALUES (?, ?, ?, ?)
+ON CONFLICT(box, rule, address) DO UPDATE SET firing = excluded.firing`, box, rule, address, v)
+	return err
 }
 
 // ---- grants (the console's Keymail access tokens) ---------------------------

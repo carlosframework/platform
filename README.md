@@ -378,3 +378,42 @@ reading raw JSON already expects to view its own headers).
 A fully-private deployment (`STATUS_PUBLIC` unset) whose console is down has
 no page at all — the `aws s3 cp` fallback above is the entire story there;
 nothing papers over it.
+
+## Host & process monitoring
+
+Operator-grade monitoring layered on top of fleet status: real CPU, memory,
+and disk numbers per host and per process, with history, alerting, and a
+console dashboard — needles where the public status page shows only band
+words. See
+[`docs/superpowers/specs/2026-08-02-host-process-monitoring-design.md`](docs/superpowers/specs/2026-08-02-host-process-monitoring-design.md)
+for the full design.
+
+**Bucket layout:**
+
+- `metrics/boxes/<box>/raw/<YYYY-MM-DD-HH>.json` — 60-second host + per-unit
+  samples, one object per UTC hour, retained 48 hours.
+- `metrics/boxes/<box>/days/<YYYY-MM-DD>.json` — hourly min/avg/max rollups,
+  kept forever (the capacity/trend history).
+- `alerts/boxes/<box>.json` — on-box alert state (fire/clear, hysteresis).
+
+**Config surface** — read by the box agent from `/etc/carlos/host.env`:
+
+- `CARLOS_ALERT_WEBHOOK` — optional; the agent POSTs the alert JSON here on
+  fire and on clear. Unset simply skips the webhook channel (keymail
+  delivery and the console UI channel are unaffected).
+- `CARLOS_ALERT_DISK_PCT` / `CARLOS_ALERT_MEM_PCT` / `CARLOS_ALERT_CPU_PCT` —
+  optional threshold overrides for the built-in disk / memory / host-CPU
+  rules, as percent integers 0-100 (e.g. `95`). Anything else is ignored
+  with a log line, and that rule keeps its built-in default.
+
+**Console surfaces:**
+
+- `GET /fleet/metrics` — operator-only dashboard: per-box needles and
+  48-hour sparklines, a per-box per-unit table (ordered by CPU, busiest
+  first), and active alerts at the top.
+- A "Resources" section on each app's own page — owner-facing, scoped to
+  that app's own instances only (current CPU and memory plus 48-hour
+  sparklines); never host-level totals or other tenants' units.
+
+The `days/` rollups are written from the first flush onward but nothing
+renders them yet — they are the history a later trend view will read.

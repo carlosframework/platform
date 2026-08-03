@@ -227,6 +227,11 @@ func serve() {
 	if err != nil {
 		log.Fatal(err)
 	}
+	// The alert watcher polls alerts/boxes/*.json every minute and keymails
+	// operators on each fire/clear (internal/console/alertwatch.go). Started
+	// here rather than in NewServer so constructing a Server — which every
+	// console test does — never starts a goroutine or sends mail.
+	go srv.StartAlertWatcher(context.Background())
 	addr := envOr("CONSOLE_ADDR", "127.0.0.1:8090")
 	log.Printf("console: %s listening on %s", origin, addr)
 	log.Fatal(http.ListenAndServe(addr, srv))

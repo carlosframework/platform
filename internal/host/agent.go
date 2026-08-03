@@ -147,6 +147,7 @@ func RunAgent(args []string) {
 	go canaryAdoptLoop(reg)
 	go statusLoop(reg)
 	go domainsLoop(reg, peekAcmeCache(args))
+	go metricsLoop()
 	go configSyncLoop(reg, svc, dd)
 
 	// The same serving loop as `carlos edge`, with the activator injected.

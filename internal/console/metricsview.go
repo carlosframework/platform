@@ -1,0 +1,616 @@
+// Console-side read path for host/process monitoring: assembling what the
+// operator dashboard (Task 11) and owner app-metrics page (Task 12) render
+// out of what the box agent publishes (internal/metrics). Nothing here
+// writes anything — it is a bucket sweep plus an in-process cache, and the
+// wire shapes it reads (metrics.RawChunk, metrics.AlertState) are read
+// defensively: an unparsable object is skipped, never fatal to the sweep,
+// mirroring alertwatch.go's "never go silent" posture on the same bucket
+// prefixes.
+package console
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/carlosframework/platform/internal/activator"
+	"github.com/carlosframework/platform/internal/metrics"
+)
+
+// UnitRow is one systemd unit's latest reading, ready to render, plus its
+// own 48h sparklines (the owner app-metrics view renders a unit on its own,
+// with no host row to borrow a shape from).
+type UnitRow struct {
+	Unit                  string // full unit name
+	CPUFrac               *float64
+	MemBytes              *int64
+	ReadBytes, WriteBytes *int64
+	SparkCPU, SparkMem    string // SVG polyline points, "" when no data
+}
+
+// BoxMetricsView is one box's assembled dashboard row: latest host readings
+// plus a 48h sparkline per metric plus its units, sorted.
+type BoxMetricsView struct {
+	Box                           string
+	At                            time.Time // latest sample time
+	CPU, Mem, Disk                *float64
+	SparkCPU, SparkMem, SparkDisk string    // SVG polyline points, "" when no data
+	Units                         []UnitRow // sorted by CPUFrac desc, nil-CPU rows last
+}
+
+// AlertRow is one currently-firing rule on one box. LoadMetrics only ever
+// returns firing rules — a quiet rule has nothing to show.
+type AlertRow struct {
+	Box, Rule string
+	Value     float64
+	FiredAt   time.Time
+}
+
+// metricsCacheTTL bounds how long LoadMetrics reuses its last successful
+// sweep before touching the bucket again. All callers within the window
+// share the one sweep — the operator dashboard and every owner's app-metrics
+// page render off the same read.
+const metricsCacheTTL = 60 * time.Second
+
+// metricsSweepHours is how far back LoadMetrics reads raw chunks: the last
+// 48 UTC hours, days/ rollups untouched (a later task's job).
+const metricsSweepHours = 48
+
+// metricsFreshWindow is how old a box's newest sample may be before its
+// readings stop being anyone's CURRENT figure. The agent samples once a
+// minute, so five minutes is five consecutively missed samples — past any
+// normal hiccup, and the point at which a box has plainly stopped
+// publishing. It matters because the 48h sweep keeps serving a dead box's
+// final sample for two days: without this bound an instance that vanished
+// on Monday still reads "11% / 1.0 KB, current" on Wednesday. Owners get the
+// no-recent-readings state instead (they have no timestamp on the page to
+// judge staleness for themselves; the operator dashboard prints "Latest
+// <time>" and so is deliberately left unbounded).
+const metricsFreshWindow = 5 * time.Minute
+
+// metricsBoxesPrefix is where a box publishes its raw chunks and day
+// rollups (internal/metrics.RawKey / DayKey); box discovery lists this
+// prefix and reads the path segment right after "boxes/".
+const metricsBoxesPrefix = "metrics/boxes/"
+
+// metricsSweepTimeout bounds one whole bucket sweep: a List plus 48 Gets per
+// box plus the alerts pass. It exists because the sweep no longer runs on the
+// requesting page's context (see LoadMetrics) and so has no deadline of its
+// own to inherit — a store that accepts connections and then hangs would
+// otherwise pin the in-flight flag forever and every later caller with it.
+// Fifteen seconds is far beyond a healthy sweep of a fleet this size and far
+// short of any browser's patience.
+const metricsSweepTimeout = 15 * time.Second
+
+// metricsCache holds the result of the last successful bucket sweep. A
+// failed sweep never reaches here — LoadMetrics returns the error to its
+// caller and leaves the previous (possibly stale-but-valid, possibly zero)
+// cache exactly as it was.
+//
+// mu guards the fields and is deliberately NOT held across the sweep's bucket
+// IO; sweeping/done are what serialise the IO instead, so that a cold sweep
+// delays only the callers that actually need its result rather than every
+// caller that touches the cache. sweeping is true while one goroutine is out
+// at the bucket, and done is the channel it closes when it comes back.
+type metricsCache struct {
+	mu       sync.Mutex
+	at       time.Time
+	boxes    []BoxMetricsView
+	alerts   []AlertRow
+	sweeping bool
+	done     chan struct{}
+}
+
+// LoadMetrics reads every box under metrics/boxes/, the raw chunks of the
+// last 48 hours (missing hours skipped silently), and alerts/boxes/*.json,
+// caching the result in-process for 60s so concurrent callers — the
+// dashboard page and every owner's app-metrics page — share one sweep.
+//
+// Two properties matter beyond the cache itself, both learned from the shape
+// this replaced (mutex held across the whole sweep, on the request's own
+// context):
+//
+//   - The cache mutex is never held across bucket IO. Only the goroutine that
+//     actually sweeps is slow; everyone else either takes the cached answer
+//     immediately or waits on the in-flight sweep's channel, and neither
+//     blocks a caller whose cache is fresh. handleApp calls this on every
+//     tenant's app page, so a cold sweep must not become a queue every page
+//     on the console stands in.
+//   - The sweep runs on its own context — context.WithoutCancel of the
+//     caller's, plus metricsSweepTimeout — never the request's. A request
+//     cancelled mid-sweep (a reload, a navigate-away) would otherwise abort
+//     the shared sweep AND, since a failed sweep is never cached, leave the
+//     next request to start from scratch: reload impatiently enough and the
+//     cache never populates at all. The caller's own context still governs
+//     WAITING (a cancelled waiter gives up rather than hanging), it just no
+//     longer governs the sweep.
+func (s *Server) LoadMetrics(ctx context.Context) ([]BoxMetricsView, []AlertRow, error) {
+	c := &s.metricsCache
+	for {
+		c.mu.Lock()
+		if !c.at.IsZero() && time.Since(c.at) < metricsCacheTTL {
+			boxes, alerts := c.boxes, c.alerts
+			c.mu.Unlock()
+			return boxes, alerts, nil
+		}
+		if c.sweeping {
+			// Someone is already at the bucket: wait for their result
+			// rather than duplicating the sweep, then re-check (their
+			// sweep may have failed, in which case this iteration takes
+			// the work over).
+			wait := c.done
+			c.mu.Unlock()
+			select {
+			case <-wait:
+				continue
+			case <-ctx.Done():
+				return nil, nil, ctx.Err()
+			}
+		}
+		c.sweeping = true
+		c.done = make(chan struct{})
+		done := c.done
+		c.mu.Unlock()
+
+		// err starts non-nil so that if sweepAll panics (unwinding past the
+		// assignment below), the deferred bookkeeping still sees a failed
+		// sweep: nothing gets cached and the in-flight flag is cleared
+		// instead of wedging every future caller. net/http's per-connection
+		// recover keeps the process up; this keeps the cache usable.
+		var (
+			boxes  []BoxMetricsView
+			alerts []AlertRow
+			err    = errors.New("console: metrics sweep did not complete")
+		)
+		func() {
+			defer func() {
+				c.mu.Lock()
+				if err == nil {
+					// Only a fully successful sweep is cached; a failed
+					// one leaves the previous cache exactly as it was.
+					c.at = time.Now()
+					c.boxes = boxes
+					c.alerts = alerts
+				}
+				c.sweeping = false
+				close(done)
+				c.mu.Unlock()
+			}()
+			boxes, alerts, err = s.sweepAll(ctx)
+		}()
+
+		if err != nil {
+			return nil, nil, err
+		}
+		return boxes, alerts, nil
+	}
+}
+
+// sweepAll is the bucket half of LoadMetrics: discovery, every box's 48h raw
+// sweep, then the alerts pass, on a context detached from the caller's
+// (WithoutCancel) and bounded by metricsSweepTimeout. It holds no lock — see
+// LoadMetrics's doc comment for why that is the point.
+func (s *Server) sweepAll(ctx context.Context) ([]BoxMetricsView, []AlertRow, error) {
+	sweepCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), metricsSweepTimeout)
+	defer cancel()
+
+	boxNames, err := s.discoverBoxes(sweepCtx)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	views := make([]BoxMetricsView, 0, len(boxNames))
+	for _, box := range boxNames {
+		view, err := s.sweepBox(sweepCtx, box)
+		if err != nil {
+			return nil, nil, err
+		}
+		views = append(views, view)
+	}
+
+	alerts, err := s.sweepAlerts(sweepCtx)
+	if err != nil {
+		return nil, nil, err
+	}
+	return views, alerts, nil
+}
+
+// discoverBoxes lists metrics/boxes/ and returns the deduped, sorted set of
+// box names — the path segment right after "boxes/".
+func (s *Server) discoverBoxes(ctx context.Context) ([]string, error) {
+	keys, err := s.cfg.Releases.List(ctx, metricsBoxesPrefix)
+	if err != nil {
+		return nil, fmt.Errorf("list %s: %w", metricsBoxesPrefix, err)
+	}
+	seen := make(map[string]bool)
+	var boxes []string
+	for _, key := range keys {
+		rest := strings.TrimPrefix(key, metricsBoxesPrefix)
+		idx := strings.Index(rest, "/")
+		if idx <= 0 {
+			continue // malformed/unexpected key shape directly under the prefix
+		}
+		box := rest[:idx]
+		if seen[box] {
+			continue
+		}
+		seen[box] = true
+		boxes = append(boxes, box)
+	}
+	sort.Strings(boxes)
+	return boxes, nil
+}
+
+// sweepBox reads box's raw chunks for the last 48 UTC hours and assembles
+// its BoxMetricsView. A missing hour (os.ErrNotExist) or an unparsable chunk
+// is skipped silently — a box that has been up for under 48h, or whose
+// agent hiccuped on one hour, still renders on what it does have. Any other
+// read error fails the whole sweep (and so is never cached).
+func (s *Server) sweepBox(ctx context.Context, box string) (BoxMetricsView, error) {
+	now := time.Now().UTC()
+	var samples []metrics.Sample
+	for i := 0; i < metricsSweepHours; i++ {
+		hour := metrics.HourOf(now.Add(-time.Duration(i) * time.Hour))
+		key := metrics.RawKey(box, hour)
+		body, _, err := s.cfg.Releases.Get(ctx, key)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			return BoxMetricsView{}, fmt.Errorf("read %s: %w", key, err)
+		}
+		var chunk metrics.RawChunk
+		if err := json.Unmarshal(body, &chunk); err != nil {
+			continue // unparsable chunk: skip, don't fail the sweep
+		}
+		samples = append(samples, chunk.Samples...)
+	}
+	sort.Slice(samples, func(i, j int) bool { return samples[i].At.Before(samples[j].At) })
+	return buildBoxView(box, samples), nil
+}
+
+// buildBoxView assembles one box's view from its swept samples, oldest
+// first. The latest sample's own values are used as-is for CPU/Mem/Disk/At
+// — nil stays nil; this is deliberately NOT "each field's newest non-nil
+// reading independently", which would quietly mix readings from different
+// points in time.
+func buildBoxView(box string, samples []metrics.Sample) BoxMetricsView {
+	view := BoxMetricsView{Box: box}
+	if len(samples) == 0 {
+		return view
+	}
+	latest := samples[len(samples)-1]
+	view.At = latest.At
+	view.CPU = latest.Host.CPUFrac
+	view.Mem = latest.Host.MemFrac
+	view.Disk = latest.Host.DiskFrac
+
+	cpu := make([]*float64, len(samples))
+	mem := make([]*float64, len(samples))
+	disk := make([]*float64, len(samples))
+	for i, sm := range samples {
+		cpu[i] = sm.Host.CPUFrac
+		mem[i] = sm.Host.MemFrac
+		disk[i] = sm.Host.DiskFrac
+	}
+	view.SparkCPU = sparkPoints(cpu, 240, 40)
+	view.SparkMem = sparkPoints(mem, 240, 40)
+	view.SparkDisk = sparkPoints(disk, 240, 40)
+
+	view.Units = buildUnitRows(samples)
+	return view
+}
+
+// buildUnitRows turns the latest sample's Units map into rows sorted by
+// CPUFrac descending, nil-CPU rows last, stable by unit name within ties,
+// each carrying its own sparklines drawn across the whole swept window. A
+// unit absent from the latest sample's map simply isn't in this slice —
+// never rendered, never aggregated as a zero (Task 4's "missing map key is
+// no reading" ruling, same map shape here) — even if it appears in older
+// samples: the row set is "what is running now", not "what ever ran".
+func buildUnitRows(samples []metrics.Sample) []UnitRow {
+	if len(samples) == 0 {
+		return nil
+	}
+	units := samples[len(samples)-1].Units
+	rows := make([]UnitRow, 0, len(units))
+	for name, u := range units {
+		rows = append(rows, UnitRow{
+			Unit:       name,
+			CPUFrac:    u.CPUFrac,
+			MemBytes:   u.MemBytes,
+			ReadBytes:  u.ReadBytes,
+			WriteBytes: u.WriteBytes,
+			SparkCPU:   sparkPoints(unitCPUSeries(samples, name), 240, 40),
+			SparkMem:   sparkPoints(unitMemSeries(samples, name), 240, 40),
+		})
+	}
+	// Name order first so the CPU-desc sort below, being stable, ties out
+	// alphabetically rather than on map iteration order.
+	sort.Slice(rows, func(i, j int) bool { return rows[i].Unit < rows[j].Unit })
+	sort.SliceStable(rows, func(i, j int) bool {
+		a, b := rows[i].CPUFrac, rows[j].CPUFrac
+		if a == nil {
+			return false // nil never sorts before anything, including another nil
+		}
+		if b == nil {
+			return true
+		}
+		return *a > *b
+	})
+	return rows
+}
+
+// unitCPUSeries is one unit's CPU fraction at each swept sample index. A
+// sample where the unit is absent, or present without a CPU reading, stays
+// nil — sparkPoints draws a gap, never a zero.
+func unitCPUSeries(samples []metrics.Sample, unit string) []*float64 {
+	out := make([]*float64, len(samples))
+	for i, sm := range samples {
+		if u, ok := sm.Units[unit]; ok {
+			out[i] = u.CPUFrac
+		}
+	}
+	return out
+}
+
+// unitMemSeries is one unit's memory at each swept sample index, scaled to
+// its OWN 48h peak. Unlike CPU, a unit's memory has no 0..1 ceiling the
+// console can know — the cgroup limit isn't published, and the box's total
+// RAM is deliberately not in an owner's view — so the sparkline shows the
+// shape of this instance's memory against its own high-water mark, and the
+// number beside it stays the absolute byte count. Absent/nil readings stay
+// nil; a unit that never reported memory gets no line at all.
+func unitMemSeries(samples []metrics.Sample, unit string) []*float64 {
+	var peak int64
+	for _, sm := range samples {
+		if u, ok := sm.Units[unit]; ok && u.MemBytes != nil && *u.MemBytes > peak {
+			peak = *u.MemBytes
+		}
+	}
+	if peak <= 0 {
+		return nil
+	}
+	out := make([]*float64, len(samples))
+	for i, sm := range samples {
+		u, ok := sm.Units[unit]
+		if !ok || u.MemBytes == nil {
+			continue
+		}
+		f := float64(*u.MemBytes) / float64(peak)
+		out[i] = &f
+	}
+	return out
+}
+
+// InstanceMetrics is one of an APP OWNER's instances, named the way owners
+// name their instances: by route host. It carries that instance's unit
+// readings and nothing else — no host totals, no sibling units, no alerts.
+// Box is here for internal use (picking the freshest reporting box when a
+// host has moved); the app page must not print it, because which box a
+// tenant sits on is not an owner's business.
+type InstanceMetrics struct {
+	Host     string // the route host — how owners name their instances
+	Box      string
+	CPUFrac  *float64
+	MemBytes *int64
+
+	SparkCPU, SparkMem string
+}
+
+// Reporting is the template's one question: did any box report this
+// instance's unit in the last sweep? False is the hibernating/absent case —
+// rendered as "asleep — no recent readings", never as zeros. (Reporting with
+// nil readings is a different, honest state: the unit is up but that metric
+// was unreadable, which renders as the usual em-dash.)
+func (m InstanceMetrics) Reporting() bool { return m.Box != "" }
+
+// OwnerAppMetrics filters the cached 48h sweep down to EXACTLY the units
+// carlos-app@<host>.service for the given hosts. It returns unit-level rows
+// only — no host totals, no other units, no alert data. The allowlist is the
+// hosts slice the caller derived from the app's OWN routes; nothing else can
+// enter the view.
+//
+// Every allowlisted host gets exactly one row, in host order, whether or not
+// the sweep saw it: a host with no unit data is an UNKNOWN row (nil
+// readings, Reporting false), never zeros and never silently dropped — an
+// owner whose instance is asleep must still see it listed.
+func (s *Server) OwnerAppMetrics(ctx context.Context, hosts []string) ([]InstanceMetrics, error) {
+	// The allowlist, keyed by the one unit name each host can legally match.
+	// Matching is exact-string on this map: a unit the caller did not ask
+	// for cannot be reached by any path below.
+	want := make(map[string]string, len(hosts))
+	for _, h := range hosts {
+		if h == "" {
+			continue
+		}
+		want[activator.UnitName(h)] = h
+	}
+	if len(want) == 0 {
+		return nil, nil
+	}
+
+	boxes, _, err := s.LoadMetrics(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	found := make(map[string]InstanceMetrics, len(want))
+	at := make(map[string]time.Time, len(want))
+	now := time.Now()
+	for _, box := range boxes {
+		// A box that stopped publishing keeps its final sample inside the
+		// 48h sweep for two days; those numbers are history, not this
+		// instance's current figure, so the whole box drops out of the
+		// owner view and its instances read as no-recent-readings.
+		if box.At.IsZero() || now.Sub(box.At) > metricsFreshWindow {
+			continue
+		}
+		for _, u := range box.Units {
+			host, ok := want[u.Unit]
+			if !ok {
+				continue // not this app's — the whole boundary is this line
+			}
+			// A host that reports on two boxes at once (a move in flight)
+			// shows the freshest box's reading, not whichever sorted first.
+			if prev, taken := at[host]; taken && !box.At.After(prev) {
+				continue
+			}
+			at[host] = box.At
+			found[host] = InstanceMetrics{
+				Host:     host,
+				Box:      box.Box,
+				CPUFrac:  u.CPUFrac,
+				MemBytes: u.MemBytes,
+				SparkCPU: u.SparkCPU,
+				SparkMem: u.SparkMem,
+			}
+		}
+	}
+
+	rows := make([]InstanceMetrics, 0, len(want))
+	for _, host := range want {
+		if row, ok := found[host]; ok {
+			rows = append(rows, row)
+		} else {
+			rows = append(rows, InstanceMetrics{Host: host})
+		}
+	}
+	sort.Slice(rows, func(i, j int) bool { return rows[i].Host < rows[j].Host })
+	return rows, nil
+}
+
+// sweepAlerts reads every alerts/boxes/*.json and returns one AlertRow per
+// currently-firing rule. Unreadable-but-present keys fail the sweep (so it
+// is never cached half-done); an unparsable object is skipped, matching
+// alertPass's posture on the same prefix.
+func (s *Server) sweepAlerts(ctx context.Context) ([]AlertRow, error) {
+	keys, err := s.cfg.Releases.List(ctx, alertPrefix)
+	if err != nil {
+		return nil, fmt.Errorf("list %s: %w", alertPrefix, err)
+	}
+	var rows []AlertRow
+	for _, key := range keys {
+		if !strings.HasSuffix(key, ".json") {
+			continue
+		}
+		body, _, err := s.cfg.Releases.Get(ctx, key)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			return nil, fmt.Errorf("read %s: %w", key, err)
+		}
+		var st metrics.AlertState
+		if err := json.Unmarshal(body, &st); err != nil {
+			continue // unparsable: skip, don't fail the sweep
+		}
+		box := st.Box
+		if box == "" {
+			// Trust the key over an empty body field, same as alertPass.
+			box = strings.TrimSuffix(strings.TrimPrefix(key, alertPrefix), ".json")
+		}
+		names := make([]string, 0, len(st.Rules))
+		for name := range st.Rules {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		for _, name := range names {
+			rs := st.Rules[name]
+			if !rs.Firing {
+				continue
+			}
+			rows = append(rows, AlertRow{Box: box, Rule: name, Value: rs.Value, FiredAt: rs.FiredAt})
+		}
+	}
+	return rows, nil
+}
+
+// sparkPoints maps vals (up to 48h of minute samples, one slot per sample
+// index) onto an SVG polyline "points" string on a w x h viewBox. Values are
+// fractions and clamp into [0,1] if out of range; y is inverted (SVG's y
+// axis points down, so a higher fraction plots at a SMALLER y — visually
+// "up"); x is spread evenly across the width by the sample's index, not by
+// elapsed time. A nil sample contributes no pair at all — its x slot is
+// simply skipped, so the polyline draws a straight line across the gap;
+// breaking the line at gaps is not attempted in v1 (documented here per the
+// brief). Empty input or input that is nil throughout returns "".
+//
+// Input longer than w is bucketed down to w points first (see downsample):
+// 48h of minute samples is ~2880 readings into a 240px box — twelve points
+// per pixel of detail nobody can see, paid for in a coordinate string held
+// in the shared cache for every metric of every unit on every box.
+func sparkPoints(vals []*float64, w, h int) string {
+	if len(vals) == 0 {
+		return ""
+	}
+	vals = downsample(vals, w)
+	var b strings.Builder
+	n := len(vals)
+	for i, v := range vals {
+		if v == nil {
+			continue
+		}
+		f := *v
+		if f < 0 {
+			f = 0
+		} else if f > 1 {
+			f = 1
+		}
+		x := 0.0
+		if n > 1 {
+			x = float64(i) / float64(n-1) * float64(w)
+		}
+		y := float64(h) - f*float64(h)
+		if b.Len() > 0 {
+			b.WriteByte(' ')
+		}
+		b.WriteString(strconv.FormatFloat(x, 'f', 2, 64))
+		b.WriteByte(',')
+		b.WriteString(strconv.FormatFloat(y, 'f', 2, 64))
+	}
+	return b.String()
+}
+
+// downsample buckets vals into at most max evenly-sized buckets, each
+// bucket's value being the MEAN of its non-nil readings — a spike lifts its
+// bucket rather than disappearing, and a bucket with nothing readable in it
+// stays nil, so "unknown" survives bucketing as a gap and never becomes a
+// zero. Input at or under max is returned untouched (the common case: a box
+// that has been up for minutes, and every unit test's handful of samples).
+func downsample(vals []*float64, max int) []*float64 {
+	if max <= 0 || len(vals) <= max {
+		return vals
+	}
+	n := len(vals)
+	out := make([]*float64, max)
+	for b := 0; b < max; b++ {
+		lo := b * n / max
+		hi := (b + 1) * n / max
+		if hi > n {
+			hi = n
+		}
+		var sum float64
+		var cnt int
+		for _, v := range vals[lo:hi] {
+			if v == nil {
+				continue
+			}
+			sum += *v
+			cnt++
+		}
+		if cnt == 0 {
+			continue // nothing readable in this bucket: a gap, not a zero
+		}
+		mean := sum / float64(cnt)
+		out[b] = &mean
+	}
+	return out
+}
