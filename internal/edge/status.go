@@ -18,6 +18,7 @@ import (
 	"log"
 	"net/http"
 	"path"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -128,13 +129,21 @@ func (h *statusHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // HTTPS with the very keys the store uses, no URL scheme to keep in sync.
 //
 // Everything here is fail-closed: the ONLY way to get a body out of this
-// handler is an app whose manifest reads, parses, and says public:true. No
-// manifest, an unreadable one, an unparseable one, or public:false all end
-// in the same plain 404 as an app that was never created — a caller must
-// not be able to probe which apps exist, let alone which have ledgers. A
-// missing object under a public app is a 404 too: the 503 "nothing honest
-// left to serve" contract above belongs to the fleet page's own three
-// objects, which are the page, not arbitrary reads.
+// handler is an app whose manifest reads, parses, says public:true, and —
+// for anything below the app level — names that ledger in its Ledgers list.
+// No manifest, an unreadable one, an unparseable one, public:false, or a
+// ledger the manifest doesn't name all end in the same plain 404 as an app
+// that was never created: a caller must not be able to probe which apps
+// exist, let alone which of their ledgers do. A missing object under a
+// public app is a 404 too: the 503 "nothing honest left to serve" contract
+// above belongs to the fleet page's own three objects, which are the page,
+// not arbitrary reads.
+//
+// Manifest.Ledgers is read as an ALLOWLIST, not as a convenience index: an
+// account accrues ledgers privately (the console writes chains whether or
+// not anything is published), so "the app is public" cannot be allowed to
+// mean "every chain it has ever written is public". Publishing is per
+// ledger, by name; an empty list publishes nothing but the index itself.
 //
 // Ledger objects fall into two cache classes, because unlike the fleet
 // page's three fixed objects a public ledger has unboundedly many:
@@ -173,8 +182,8 @@ func (h *statusHandler) serveLedger(w http.ResponseWriter, r *http.Request, p st
 			return
 		}
 	}
-	servable, immutable := ledgerShape(parts[3:])
-	if !servable {
+	obj, ok := ledgerShape(parts[3:])
+	if !ok {
 		http.NotFound(w, r)
 		return
 	}
@@ -190,14 +199,23 @@ func (h *statusHandler) serveLedger(w http.ResponseWriter, r *http.Request, p st
 		http.NotFound(w, r)
 		return
 	}
-
-	key := strings.TrimPrefix(p, "/")
-	ctype := "application/json"
-	if !strings.HasSuffix(key, ".json") {
-		ctype = "application/octet-stream" // blobs are opaque bytes
+	// obj.ledger is "" only for ledgers.json, the app's OWN published index,
+	// which the app is publishing by setting public:true. Everything else
+	// names a ledger and must be on the allowlist.
+	if obj.ledger != "" && !slices.Contains(m.Ledgers, obj.ledger) {
+		http.NotFound(w, r)
+		return
 	}
 
-	if immutable {
+	key := strings.TrimPrefix(p, "/")
+	ctype := obj.ctype
+	// Sniffing is what would turn an opaque blob into something a browser
+	// executes in this origin's context; the ledger's bytes are arbitrary
+	// tenant content, so pin the declared type on every response, both
+	// classes.
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+
+	if obj.immutable {
 		// Uncached class: straight to the store, and let the caller cache
 		// it forever — an entry key commits to its own bytes (the ts-sha
 		// key) and a blob key IS its sha256, so neither can ever change
@@ -232,28 +250,41 @@ func (h *statusHandler) serveLedger(w http.ResponseWriter, r *http.Request, p st
 // is the 60s server-side TTL's job, not a client's.
 const ledgerImmutableCacheControl = "public, max-age=31536000, immutable"
 
+// ledgerObject is everything the path shape alone decides about a servable
+// ledger object — before any manifest is consulted.
+type ledgerObject struct {
+	// ctype comes from the SHAPE, never from the key's suffix: a blob is
+	// named by its sha256 and a tenant may well upload one whose sha ends
+	// ".json". Blobs are opaque bytes, and the shape is what knows that.
+	ctype string
+	// immutable selects the cache class documented on serveLedger.
+	immutable bool
+	// ledger is the ledger name this object belongs to, or "" for the
+	// app-level index (ledgers.json) — the allowlist gate keys off it.
+	ledger string
+}
+
 // ledgerShape is the object-shape allowlist inside one app's ledger subtree,
 // given the path segments AFTER ledgers/<sqid>/<app>/. The ledger primitive
 // writes exactly four shapes (internal/ledger/ledger.go's key builders) and
 // the edge publishes exactly those: living under a public app's prefix is
 // not, by itself, a reason to hand an object to the internet. Same allowlist
-// spirit as statusRoutes, one level down.
-//
-// immutable splits the two cache classes documented on serveLedger — true
-// for content-addressed entries and blobs, false for the mutable
-// ledgers.json/HEAD.json pair. It is only meaningful when servable is true.
-func ledgerShape(rest []string) (servable, immutable bool) {
+// spirit as statusRoutes, one level down. One switch decides shape, content
+// type, cache class and owning ledger together, so those four cannot drift
+// apart as shapes are added.
+func ledgerShape(rest []string) (ledgerObject, bool) {
+	const jsonCT, blobCT = "application/json", "application/octet-stream"
 	switch {
-	case len(rest) == 1: // ledgers/<sqid>/<app>/ledgers.json
-		return rest[0] == "ledgers.json", false
-	case len(rest) == 2: // .../<ledger>/HEAD.json
-		return rest[1] == "HEAD.json", false
-	case len(rest) == 3 && rest[1] == "entries": // .../<ledger>/entries/<ts>-<sha>.json
-		return strings.HasSuffix(rest[2], ".json"), true
+	case len(rest) == 1 && rest[0] == "ledgers.json": // ledgers/<sqid>/<app>/ledgers.json
+		return ledgerObject{ctype: jsonCT}, true
+	case len(rest) == 2 && rest[1] == "HEAD.json": // .../<ledger>/HEAD.json
+		return ledgerObject{ctype: jsonCT, ledger: rest[0]}, true
+	case len(rest) == 3 && rest[1] == "entries" && strings.HasSuffix(rest[2], ".json"):
+		return ledgerObject{ctype: jsonCT, immutable: true, ledger: rest[0]}, true
 	case len(rest) == 3 && rest[1] == "blobs": // .../<ledger>/blobs/<sha>
-		return true, true
+		return ledgerObject{ctype: blobCT, immutable: true, ledger: rest[0]}, true
 	}
-	return false, false
+	return ledgerObject{}, false
 }
 
 // get implements the cache contract documented on statusHandler: fresh cache

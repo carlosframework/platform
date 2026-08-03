@@ -153,8 +153,12 @@ The edge's `Kind=="status"` route (`internal/edge/status.go`) currently
 serves a fixed allowlisted key→path map from the `status/` prefix with a 60s
 cache and stale-serves-while-store-hiccups. It gains one prefix rule:
 `GET /ledgers/<sqid>/<app>/...` maps to the same bucket key **iff** the
-ledger opt-in manifest (§4.1) marks that app public — checked from a cached
-copy on the same 60s tick, fail-closed (no manifest → 404). JSON and blobs
+ledger opt-in manifest (§4.1) marks that app public AND, for everything
+below the app level, names that ledger in its `ledgers` array — the array is
+the per-ledger allowlist, not merely an index, because an account accrues
+chains privately and publishing is per ledger by name (an empty array
+publishes nothing but `ledgers.json` itself). Checked from a cached copy on
+the same 60s tick, fail-closed (no manifest → 404). JSON and blobs
 only, plus the static ledger pages (§4.3) which ship inside the status
 site's existing page set. No new timers, no publish train: an appended entry
 is publicly readable on the next cache tick. The fleet renderer's lease and

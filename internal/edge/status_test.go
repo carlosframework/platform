@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/ledger"
+	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 )
 
@@ -77,6 +78,11 @@ func TestLedgerServingPublic(t *testing.T) {
 		if cc := rr.Header().Get("Cache-Control"); cc != want[1] {
 			t.Errorf("GET %s Cache-Control = %q, want %q", path, cc, want[1])
 		}
+		// Ledger bytes are arbitrary tenant content served from the status
+		// host's own origin: every shape must refuse content sniffing.
+		if xcto := rr.Header().Get("X-Content-Type-Options"); xcto != "nosniff" {
+			t.Errorf("GET %s X-Content-Type-Options = %q, want nosniff", path, xcto)
+		}
 	}
 	if body := getStatus(t, h, "/ledgers/bab/platform/carbon/blobs/"+blobSHA).Body.String(); body != "blobby" {
 		t.Errorf("blob body = %q, want %q", body, "blobby")
@@ -120,6 +126,90 @@ func TestLedgerServingFailClosed(t *testing.T) {
 	absent := getStatus(t, h, "/ledgers/nope/nothing/ledgers.json")
 	if private.Body.String() != absent.Body.String() {
 		t.Errorf("404 bodies differ: private %q vs absent %q", private.Body.String(), absent.Body.String())
+	}
+}
+
+// appendTo adds one entry to another ledger of the same app, so a test can
+// have a published and an unpublished chain side by side.
+func appendTo(t *testing.T, st release.Store, name string) string {
+	t.Helper()
+	a, err := ledger.Append(context.Background(), st, "bab", "platform", name, "w",
+		json.RawMessage(`{"n":2}`),
+		func() time.Time { return time.Date(2026, 8, 3, 22, 0, 0, 0, time.UTC) })
+	if err != nil {
+		t.Fatalf("append %s: %v", name, err)
+	}
+	return a.Key
+}
+
+// TestLedgerAllowlistIsPerLedger: Manifest.Ledgers is an allowlist, not an
+// index. An account accrues chains privately, so public:true on the app must
+// not publish every chain it has ever written — only the ones it names.
+func TestLedgerAllowlistIsPerLedger(t *testing.T) {
+	st := release.NewDirStore(t.TempDir())
+	seedLedger(t, st, true) // manifest publishes "carbon" only
+	ironEntry := appendTo(t, st, "iron")
+	ironSHA, err := ledger.PutBlob(context.Background(), st, "bab", "platform", "iron", []byte("ironblob"))
+	if err != nil {
+		t.Fatalf("put iron blob: %v", err)
+	}
+	h := newStatusHandler(st)
+
+	if rr := getStatus(t, h, "/ledgers/bab/platform/carbon/HEAD.json"); rr.Code != http.StatusOK {
+		t.Fatalf("published ledger = %d, want 200", rr.Code)
+	}
+	absent := getStatus(t, h, "/ledgers/nope/nothing/carbon/HEAD.json")
+	for _, path := range []string{
+		"/ledgers/bab/platform/iron/HEAD.json",
+		"/" + ironEntry,
+		"/ledgers/bab/platform/iron/blobs/" + ironSHA,
+	} {
+		rr := getStatus(t, h, path)
+		if rr.Code != http.StatusNotFound {
+			t.Errorf("unpublished ledger GET %s = %d, want 404", path, rr.Code)
+			continue
+		}
+		if rr.Body.String() != absent.Body.String() {
+			t.Errorf("GET %s 404 body %q differs from an absent app's %q",
+				path, rr.Body.String(), absent.Body.String())
+		}
+	}
+
+	// An empty list publishes nothing but the app's own index.
+	if err := ledger.WriteManifest(context.Background(), st, "bab", "platform",
+		ledger.Manifest{Public: true, Ledgers: nil, Title: "CARLOS"}); err != nil {
+		t.Fatalf("rewrite manifest: %v", err)
+	}
+	h2 := newStatusHandler(st) // fresh handler: don't wait out the 60s TTL
+	if rr := getStatus(t, h2, "/ledgers/bab/platform/ledgers.json"); rr.Code != http.StatusOK {
+		t.Errorf("ledgers.json with an empty list = %d, want 200 (the app's own index)", rr.Code)
+	}
+	for _, path := range []string{
+		"/ledgers/bab/platform/carbon/HEAD.json",
+		"/ledgers/bab/platform/iron/HEAD.json",
+	} {
+		if rr := getStatus(t, h2, path); rr.Code != http.StatusNotFound {
+			t.Errorf("GET %s with an empty allowlist = %d, want 404", path, rr.Code)
+		}
+	}
+}
+
+// TestLedgerBlobContentTypeComesFromShape: a blob is named by its sha256 and
+// nothing stops a tenant uploading one whose name ends ".json" — the content
+// type must come from the path SHAPE, not from a suffix probe on the key.
+func TestLedgerBlobContentTypeComesFromShape(t *testing.T) {
+	st := release.NewDirStore(t.TempDir())
+	seedLedger(t, st, true)
+	if _, err := st.Put(context.Background(),
+		"ledgers/bab/platform/carbon/blobs/deadbeef.json", []byte(`{"not":"json-typed"}`), ""); err != nil {
+		t.Fatalf("seed blob: %v", err)
+	}
+	rr := getStatus(t, newStatusHandler(st), "/ledgers/bab/platform/carbon/blobs/deadbeef.json")
+	if rr.Code != http.StatusOK {
+		t.Fatalf("blob = %d, want 200", rr.Code)
+	}
+	if ct := rr.Header().Get("Content-Type"); ct != "application/octet-stream" {
+		t.Errorf("blob Content-Type = %q, want application/octet-stream", ct)
 	}
 }
 
@@ -313,6 +403,75 @@ func TestLedgerServingStaleManifestHonored(t *testing.T) {
 	// conjure a body for it.
 	if rr := getStatus(t, h, "/"+entryKey); rr.Code != http.StatusNotFound {
 		t.Errorf("uncached entry during outage = %d, want 404", rr.Code)
+	}
+}
+
+// statusEdgeWithCache wires a full Edge (Host dispatch, shared response
+// cache) in front of one status route — testEdgeWithStore's shape, but
+// returning the *Edge so a test can look inside e.cache.
+func statusEdgeWithCache(t *testing.T) (release.Store, *Edge) {
+	t.Helper()
+	reg := openReg(t)
+	if err := reg.Upsert(registry.Route{Host: "status.test", Kind: "status", Status: "ready"}); err != nil {
+		t.Fatalf("upsert: %v", err)
+	}
+	e, err := New(reg, nil)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	store := release.NewDirStore(filepath.Join(t.TempDir(), "store"))
+	_, pubB64, err := release.GenerateKey()
+	if err != nil {
+		t.Fatalf("generate key: %v", err)
+	}
+	pub, err := release.ParsePublicKey(pubB64, "test")
+	if err != nil {
+		t.Fatalf("parse public key: %v", err)
+	}
+	e.EnableStatic(store, pub, filepath.Join(t.TempDir(), "cache"))
+	e.EnableCache(NewCache(DefaultCacheMaxEntries, DefaultCacheMaxBodyBytes))
+	if err := e.Reload(); err != nil {
+		t.Fatalf("Reload: %v", err)
+	}
+	return store, e
+}
+
+// TestStatusResponsesNeverEnterSharedCache: the shared response cache is
+// process-global and shared across every host, and a public ledger chain is
+// unbounded in length — so a stranger walking one must not be able to admit
+// (and thereby evict) anything in it. An evicted entry for a hibernating
+// route is a wake that the cache existed to prevent. The client-facing
+// immutable Cache-Control still goes out: browsers and CDNs do the caching.
+func TestStatusResponsesNeverEnterSharedCache(t *testing.T) {
+	store, e := statusEdgeWithCache(t)
+	entryKey, blobSHA := seedLedger(t, store, true)
+	if _, err := store.Put(context.Background(), "status/fleet.json", []byte(`{"ok":true}`), ""); err != nil {
+		t.Fatalf("seed fleet: %v", err)
+	}
+
+	for _, path := range []string{
+		"/" + entryKey,
+		"/ledgers/bab/platform/carbon/blobs/" + blobSHA,
+		"/ledgers/bab/platform/carbon/HEAD.json",
+		"/ledgers/bab/platform/ledgers.json",
+		"/fleet.json",
+	} {
+		rec := httptest.NewRecorder()
+		e.ServeHTTP(rec, httptest.NewRequest("GET", "http://status.test"+path, nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s = %d, want 200", path, rec.Code)
+		}
+		if _, ok := e.cache.get(CacheKey{Host: "status.test", Method: "GET", Path: path}); ok {
+			t.Errorf("GET %s entered the shared edge response cache", path)
+		}
+	}
+
+	// The header a client sees is unchanged — only the edge's own admission
+	// is refused.
+	rec := httptest.NewRecorder()
+	e.ServeHTTP(rec, httptest.NewRequest("GET", "http://status.test/"+entryKey, nil))
+	if cc := rec.Header().Get("Cache-Control"); cc != ledgerImmutableCacheControl {
+		t.Errorf("entry Cache-Control = %q, want %q", cc, ledgerImmutableCacheControl)
 	}
 }
 
