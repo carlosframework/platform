@@ -532,19 +532,27 @@ func GetManifest(ctx context.Context, s Store, acct, app, version string) (*Mani
 	return &m, nil
 }
 
+// Promote points a channel at a shipped version with the deployment's root
+// key. It is Signer.Promote with RootSigner — the shape every caller that
+// holds the root key (the console, the migration verb, the tests) keeps using
+// unchanged.
+func Promote(ctx context.Context, s Store, priv ed25519.PrivateKey, acct, app, channel, version string, rec ...Promotion) error {
+	return RootSigner(priv).Promote(ctx, s, acct, app, channel, version, rec...)
+}
+
 // Promote points a channel at a shipped version, signing the new pointer and
 // swapping it in via CAS (a concurrent promote surfaces as ErrCASConflict —
 // re-read and retry, never overwrite blind). The outgoing version is
 // prepended to History (capped at historyMax), which is what Rollback
-// consumes. An existing pointer must verify against this key's public half
-// before it is replaced: history from a document we can't trust doesn't get
-// carried forward.
+// consumes. An existing pointer must verify against the deployment's ROOT
+// public key before it is replaced: history from a document we can't trust
+// doesn't get carried forward.
 //
 // An optional rec appends an entry to the pointer's audit trail (who, from
 // which rung, hotfix or not). It is variadic because most callers — the
 // migration verb, the tests, anything moving a pointer mechanically — have no
 // promotion to record; a promotion a person made does.
-func Promote(ctx context.Context, s Store, priv ed25519.PrivateKey, acct, app, channel, version string, rec ...Promotion) error {
+func (sg Signer) Promote(ctx context.Context, s Store, acct, app, channel, version string, rec ...Promotion) error {
 	if !ValidAccount(acct) {
 		return fmt.Errorf("promote: invalid account %q", acct)
 	}
@@ -557,11 +565,19 @@ func Promote(ctx context.Context, s Store, priv ed25519.PrivateKey, acct, app, c
 	if !ValidVersion(version) || version == "dev" {
 		return fmt.Errorf("promote: invalid version %q", version)
 	}
+	// A scoped key learns it may not touch this channel HERE, before a single
+	// byte moves in either direction: no manifest read, no pointer read, and
+	// above all no write. The ladder refuses in the same style, and for the
+	// same reason — an operator finding out from a verifier three machines
+	// away has already been told the wrong thing about what happened.
+	if err := sg.allows(channel, time.Now().UTC()); err != nil {
+		return fmt.Errorf("promote: %w", err)
+	}
 	// A channel only ever points at a version that was actually shipped.
 	if _, err := GetManifest(ctx, s, acct, app, version); err != nil {
 		return fmt.Errorf("promote: version %s is not shipped: %w", version, err)
 	}
-	pub, _ := priv.Public().(ed25519.PublicKey)
+	pub := sg.verifyPub()
 	key := ChannelKey(acct, app, channel)
 	// The qualified key and nothing else, so the etag CAS holds against the
 	// object actually being written. An app still on legacy keys reads as a
@@ -600,7 +616,7 @@ func Promote(ctx context.Context, s Store, priv ed25519.PrivateKey, acct, app, c
 		}
 		next.Audit = prependCapped(e, old.Audit, auditMax)
 	}
-	wrapper, err := signPointer(RootSigner(priv), next)
+	wrapper, err := signPointer(sg, next)
 	if err != nil {
 		return err
 	}
@@ -651,6 +667,15 @@ type PromoteResult struct {
 // replacement, so nothing that legitimately points a channel outside the
 // ladder (a migration, the console's canary flow) changes behaviour.
 func PromoteOnLadder(ctx context.Context, s Store, priv ed25519.PrivateKey, acct, app, channel, version string, opt PromoteOptions) (PromoteResult, error) {
+	return RootSigner(priv).PromoteOnLadder(ctx, s, acct, app, channel, version, opt)
+}
+
+// PromoteOnLadder as a scoped or root identity. A scoped key meets TWO gates
+// here, and they answer different questions: the ladder asks whether this
+// BUILD is mature enough for the rung, the grant asks whether this KEY may
+// reach it at all. -hotfix bypasses the first and can never bypass the
+// second — a bypass an operator can type is not a way to widen a delegation.
+func (sg Signer) PromoteOnLadder(ctx context.Context, s Store, acct, app, channel, version string, opt PromoteOptions) (PromoteResult, error) {
 	res := PromoteResult{Hotfix: opt.Hotfix}
 	if !ValidAccount(acct) {
 		return res, fmt.Errorf("promote: invalid account %q", acct)
@@ -664,8 +689,13 @@ func PromoteOnLadder(ctx context.Context, s Store, priv ed25519.PrivateKey, acct
 	if !ValidVersion(version) || version == "dev" {
 		return res, fmt.Errorf("promote: invalid version %q", version)
 	}
+	// Before the no-op read, before the prefix listing, before anything: a key
+	// that may not sign this channel is told so without touching the bucket.
+	if err := sg.allows(channel, time.Now().UTC()); err != nil {
+		return res, fmt.Errorf("promote: %w", err)
+	}
 	res.To, _ = Rung(channel)
-	pub, _ := priv.Public().(ed25519.PublicKey)
+	pub := sg.verifyPub()
 
 	// A repeat is a no-op, checked before anything else: re-running a command
 	// must not fail, whichever rung the build has since climbed to.
@@ -714,7 +744,7 @@ func PromoteOnLadder(ctx context.Context, s Store, priv ed25519.PrivateKey, acct
 		}
 	}
 	rec := Promotion{From: res.From, To: res.To, Actor: opt.Actor, Hotfix: opt.Hotfix}
-	if err := Promote(ctx, s, priv, acct, app, channel, version, rec); err != nil {
+	if err := sg.Promote(ctx, s, acct, app, channel, version, rec); err != nil {
 		return res, err
 	}
 	return res, nil
@@ -776,13 +806,25 @@ func Channel(ctx context.Context, s Store, pub ed25519.PublicKey, acct, app, cha
 // (that's how it got installed the first time), so evacuating a bad release
 // never itself sits in a bake window (bake.go).
 func Rollback(ctx context.Context, s Store, priv ed25519.PrivateKey, acct, app, channel string) error {
+	return RootSigner(priv).Rollback(ctx, s, acct, app, channel)
+}
+
+// Rollback as a scoped or root identity. A rollback signs a new pointer for
+// the same channel, so it is bounded by the same grant: a key that cannot
+// promote to stable cannot roll stable back either. Rolling back a channel
+// outside the scope needs the root key, which is the same answer as moving it
+// forward.
+func (sg Signer) Rollback(ctx context.Context, s Store, acct, app, channel string) error {
 	if !ValidAccount(acct) {
 		return fmt.Errorf("rollback: invalid account %q", acct)
 	}
 	if !ValidApp(app) || !ValidChannel(channel) {
 		return fmt.Errorf("rollback: invalid app/channel %s/%s", app, channel)
 	}
-	pub, _ := priv.Public().(ed25519.PublicKey)
+	if err := sg.allows(channel, time.Now().UTC()); err != nil {
+		return fmt.Errorf("rollback: %w", err)
+	}
+	pub := sg.verifyPub()
 	key := ChannelKey(acct, app, channel)
 	cur, etag, err := GetQualified(ctx, s, key)
 	if err != nil {
@@ -804,7 +846,7 @@ func Rollback(ctx context.Context, s Store, priv ed25519.PrivateKey, acct, app, 
 		// erase how the channel got here either.
 		Audit: old.Audit,
 	}
-	wrapper, err := signPointer(RootSigner(priv), next)
+	wrapper, err := signPointer(sg, next)
 	if err != nil {
 		return err
 	}

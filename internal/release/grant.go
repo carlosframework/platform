@@ -252,8 +252,8 @@ func (g *Grant) allows(channel string, at time.Time) error {
 	// outright there; if that check were ever lost, this one still means no
 	// grant reaches stable.
 	if rung == RungStable {
-		return fmt.Errorf("key grant %q cannot reach %s: %s is never delegable — moving it requires the root key itself",
-			g.Name, RungStable, RungStable)
+		return fmt.Errorf("key grant %q covers %s and cannot reach %q: %s is never delegable — moving it requires the root key itself",
+			g.Name, strings.Join(g.Rungs, ", "), channel, RungStable)
 	}
 	if !g.covers(rung) {
 		return fmt.Errorf("key grant %q covers %s; channel %q is on rung %s",
