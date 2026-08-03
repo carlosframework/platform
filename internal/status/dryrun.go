@@ -183,6 +183,22 @@ func DryRun(dir string, out io.Writer) error {
 		return fmt.Errorf("dry run: publish fleet: %w", err)
 	}
 
+	// The ledger half of the publisher, run for the same reason: "what would
+	// I publish?" must cover every object a real tick lands, and the leak
+	// scan below then covers them too. self is "" — the operator's
+	// CARLOS_STATUS_LEDGER_APP is a deployment setting, and a dry run over a
+	// scratch directory has no deployment. The scratch store has no ledgers/
+	// prefix, so the index comes back empty: what this previews is the page
+	// assets, the key names, and the shape of the object, which is exactly
+	// what an operator is checking before pointing the binary at a bucket.
+	ledgerIndex, err := BuildLedgerIndex(ctx, s, now, "")
+	if err != nil {
+		return fmt.Errorf("dry run: build ledger index: %w", err)
+	}
+	if err := PublishLedgers(ctx, s, ledgerIndex); err != nil {
+		return fmt.Errorf("dry run: publish ledgers: %w", err)
+	}
+
 	// The positive check: opt-in is the one exception a leak-scan can't
 	// prove by itself (absence of a leak says nothing about whether the
 	// thing that SHOULD be there actually is).

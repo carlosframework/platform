@@ -43,6 +43,18 @@
 //     free text chosen by the operator, never derived from cloud metadata —
 //     the public commitment is a human-readable region, not a specific
 //     datacenter.
+//   - CARLOS_STATUS_LEDGER_APP — read by statusLoop, optional,
+//     "<account-sqid>/<app>" (flagship: bab/platform). It names which app's
+//     open ledgers are THIS deployment's own, stamped into the published
+//     status/ledgers-index.json as "self" so the ledger pages' nav can mark
+//     them; it does not decide which apps are indexed (every public app in
+//     the bucket is, per its own manifest). Unset is a valid deployment
+//     shape — the nav then offers a single "Ledgers" link instead of named
+//     ledgers — and so, deliberately, is malformed: anything that isn't
+//     exactly "<sqid>/<app>" gets one log line and is treated as unset
+//     (parseLedgerApp), never published as a path readers would follow.
+//     Hardcoding the flagship's own account in an asset that self-hosters
+//     also ship is the alternative this env var exists to avoid.
 //   - STATUS_HOST / STATUS_PUBLIC — NOT read anywhere in this file. They
 //     gate whether ops/tofu fronts the bucket's published status/ prefix
 //     with a public hostname; recorded here only so the fleet status
@@ -76,6 +88,7 @@ import (
 	"os/exec"
 	"path"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
@@ -570,6 +583,14 @@ func statusLoop(reg *registry.Registry) {
 	prefix := os.Getenv("CARLOS_STATUS_PREFIX")
 	region := os.Getenv("CARLOS_STATUS_REGION")
 	boxRegion := os.Getenv("STATUS_BOX_REGION")
+	// Read once here rather than per tick: it is deployment config, and one
+	// log line about a typo at startup is worth more than the same line every
+	// five minutes forever.
+	rawLedgerApp := os.Getenv("CARLOS_STATUS_LEDGER_APP")
+	ledgerApp := parseLedgerApp(rawLedgerApp)
+	if rawLedgerApp != "" && ledgerApp == "" {
+		log.Printf("agent: CARLOS_STATUS_LEDGER_APP=%q is not \"<sqid>/<app>\"; treating it as unset (the ledger nav will offer a single Ledgers link)", rawLedgerApp)
+	}
 
 	s, err := release.NewS3Store(ctx, bucket)
 	if err != nil {
@@ -657,7 +678,7 @@ func statusLoop(reg *registry.Registry) {
 			}
 		}
 
-		if err := statusTick(ctx, s, reg, p, publish); err != nil {
+		if err := statusTick(ctx, s, reg, p, publish, ledgerApp); err != nil {
 			log.Printf("agent: status tick: %v", err)
 		}
 
@@ -679,7 +700,12 @@ func statusLoop(reg *registry.Registry) {
 // only run when publish is true, which for a DirStore-backed dev/test caller
 // with no lease in play at all just means "always true, no election needed"
 // (a lone box is its own only publisher).
-func statusTick(ctx context.Context, s release.Store, reg *registry.Registry, p status.Probes, publish bool) error {
+// ledgerApp is the operator's CARLOS_STATUS_LEDGER_APP, already parsed by
+// statusLoop ("" when unset or malformed): it names which "<sqid>/<app>" is
+// THIS deployment's own ledger publisher, stamped into the discovery index
+// as "self" so the page's nav can mark it. It changes nothing about which
+// apps get indexed — every public app in the bucket is listed either way.
+func statusTick(ctx context.Context, s release.Store, reg *registry.Registry, p status.Probes, publish bool, ledgerApp string) error {
 	routes, err := reg.List()
 	if err != nil {
 		return err
@@ -699,8 +725,52 @@ func statusTick(ctx context.Context, s release.Store, reg *registry.Registry, p 
 	if err != nil {
 		return err
 	}
-	return status.PublishFleet(ctx, s, fleet)
+	if err := status.PublishFleet(ctx, s, fleet); err != nil {
+		return err
+	}
+
+	// The open-ledger viewer and its discovery index, published BESIDE the
+	// fleet feed and strictly after it — never inside PublishFleet, whose
+	// contract tests own what fleet.json contains. Failures here are logged,
+	// not returned: the fleet page is the one this box exists to keep up, and
+	// a bucket hiccup while indexing somebody's ledgers must not read to the
+	// caller as "the status tick failed" or stop the next tick from trying
+	// again. Both halves are bounded (delimiter-aware listing under explicit
+	// caps — see status.BuildLedgerIndex).
+	ix, err := status.BuildLedgerIndex(ctx, s, now, ledgerApp)
+	if err != nil {
+		log.Printf("agent: status tick: build ledger index: %v", err)
+		return nil
+	}
+	if err := status.PublishLedgers(ctx, s, ix); err != nil {
+		log.Printf("agent: status tick: publish ledgers: %v", err)
+	}
+	return nil
 }
+
+// parseLedgerApp validates CARLOS_STATUS_LEDGER_APP: exactly "<sqid>/<app>",
+// each segment a plain name, or "" for unset. Malformed input is treated as
+// unset by the caller (with one log line) rather than being stamped into a
+// published object — an operator typo must not put a bogus path in front of
+// every reader of the status site, and "no self" is a valid deployment shape
+// that degrades to a single "Ledgers" nav link.
+func parseLedgerApp(v string) string {
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return ""
+	}
+	sqid, app, ok := strings.Cut(v, "/")
+	if !ok || !ledgerAppSegRe.MatchString(sqid) || !ledgerAppSegRe.MatchString(app) {
+		return ""
+	}
+	return sqid + "/" + app
+}
+
+// ledgerAppSegRe is the shape each half of CARLOS_STATUS_LEDGER_APP must
+// have: account sqids are alphanumeric and app names are release.ValidApp's
+// lowercase words, so this is a superset of both and admits nothing with a
+// slash, a dot or a space in it.
+var ledgerAppSegRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9-]{0,63}$`)
 
 // restartRoute cycles a route's process onto its freshly-repointed live
 // symlink. Only systemd-managed routes need anything done here: hibernating

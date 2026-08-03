@@ -1,0 +1,13 @@
+/* ledgers.css — the ledger pages' one stylesheet, served at /ledgers.css.
+
+   SKELETON. Deliberately empty of rules: Tasks 6 and 7 of
+   docs/superpowers/plans/2026-08-03-open-ledgers-pages.md fill it, alongside
+   the markup they add to ledgers.html. It ships now so the publisher writes
+   all three of its keys and the edge's /ledgers.css route has a real object
+   behind it from the first tick — an asset that 404s is not an asset whose
+   route can be tested.
+
+   When it is filled in: same palette shape as status.css (CSS custom
+   properties flipped by prefers-color-scheme), one file, no frameworks, and
+   no off-origin reference of any kind — no @import of a remote sheet, no
+   url() at another host. */

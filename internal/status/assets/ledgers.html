@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ledgers</title>
+<!-- Root-relative, NOT "ledgers.css": this one shell is served for every
+     human-facing ledger path (/ledgers, /ledgers/<sqid>/<app>,
+     /ledgers/<sqid>/<app>/<ledger>), so a relative stylesheet href would
+     resolve to a different, non-existent key at each depth. -->
+<link rel="stylesheet" href="/ledgers.css">
+</head>
+<body>
+<!-- SKELETON. This is the one HTML shell the edge serves for every ledger
+     path; it is filled in by Tasks 6 and 7 of
+     docs/superpowers/plans/2026-08-03-open-ledgers-pages.md — Task 6 adds
+     the masthead nav, the discovery list, the app index and the generic
+     chain browser (built client-side from /ledgers/index.json and the
+     chain's own HEAD.json + entries), Task 7 adds the typed roadmap and
+     milestones renderers. It ships now, empty, because the publisher, the
+     edge route and the cache class are what this task is proving, and a
+     page that 404s is not a page whose route can be tested.
+
+     Rules the filled-in version must keep (plan Global Constraints): text
+     nodes only, never innerHTML; every chain key the page follows is
+     prefix-pinned to ledgers/<sqid>/<app>/<ledger>/entries/ before it is
+     fetched; a ref renders as a link only if it is http(s), else as inert
+     text; same-origin only — no absolute URL, no external script element
+     (the nav script is inline, duplicated from index.html), no
+     protocol-relative reference anywhere in this file. -->
+<header class="masthead">
+  <h1>Ledgers</h1>
+</header>
+<main id="ledger-root">
+  <p class="loading">Loading…</p>
+</main>
+<footer class="page-footer">
+  <p>Open ledgers — append-only, hash-chained, verifiable.</p>
+</footer>
+</body>
+</html>
