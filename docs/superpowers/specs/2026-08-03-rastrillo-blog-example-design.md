@@ -4,6 +4,10 @@
 was made before writing; see §14 for the ones made while the user was
 away.
 
+**Amended 2026-08-03:** §11 verification commands corrected per F9 —
+`go build/vet/test ./...` all fail on multi-action apps; scoped commands
+are the supported form (found during plan review).
+
 **Builds on** `2026-08-02-rastrillo-ui-component-library-design.md` (the
 "library spec") — the eight partials, `tokens.css`, `Funcs()`, and its §5
 data contracts are this app's entire component vocabulary — and on
@@ -631,8 +635,24 @@ for; it is friction finding F2's smaller half.
 Plain stdlib — `testing`, `net/http/httptest`, `strings` — mirroring
 `ui/ui_test.go` and `icons_test.go`. All tests live in
 `examples/blog/internal/blogtest/`, a directory containing only `_test.go`
-files. That is a valid Go package: `go test ./...` runs it and
-`go build ./...`/`go vet ./...` pass over it silently (verified).
+files. That is a valid Go package: `go test ./internal/...` runs it, and
+`go build ./cmd/blog` and `go vet ./cmd/... ./gen/... ./internal/...`
+pass over it silently.
+
+**The package patterns must be scoped, not `./...`.** The original
+wording here claimed `go test ./...` runs these tests and
+`go build ./...`/`go vet ./...` pass silently. That was verified against
+`internal/blogtest/` alone and is false for the module as a whole:
+`actions/` is generator input, not a compilable package. Two actions in
+one directory both declare `Handle` (`actions/admin/posts/` holds three),
+and a `[id]` directory is a malformed Go import path — which is what
+every `./...` invocation trips over first, `vet` included. So all three
+of `go build ./...`, `go vet ./...` and `go test ./...` fail in this app,
+and in any rastrillo app with more than one action; `helloworld` never
+hit it because it has exactly one. The supported commands are the scoped
+ones above, and §13's acceptance criterion (which repeats the old
+`go test ./...` wording) reads with them. This is friction finding
+**F9**, recorded in the example's README beside F1–F8.
 
 The tests import `blog/gen`, which imports the generated actions, which
 import `blog/internal/blog` — so they cannot be an *internal* test of
