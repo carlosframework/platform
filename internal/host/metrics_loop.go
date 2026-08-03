@@ -63,6 +63,7 @@ type sampler struct {
 	prevAt       time.Time
 	buf          []metrics.Sample
 	writtenHours map[string]bool // hour -> this process has written/merged it at least once
+	backfilled   bool            // the one-shot previous-hour rollup repair has run (see backfillPrevHourRollup)
 }
 
 // tick reads p once and appends one metrics.Sample to sm.buf. The very
@@ -159,6 +160,19 @@ func metricsRawPrefix(box string) string {
 // would silently clobber that hour's pre-crash samples and permanently
 // corrupt its day rollup the moment RollupHour runs over the truncated set.
 func metricsFlush(ctx context.Context, s release.Store, box string, sm *sampler, now time.Time) error {
+	// Once per process, before anything else: repair the hour a restart may
+	// have left un-rolled-up (see backfillPrevHourRollup). It is deliberately
+	// not allowed to fail the flush — it is repair work for an hour that is
+	// already over, and this flush's own samples matter more. A failure just
+	// leaves the flag unset so the next flush tries again.
+	if !sm.backfilled {
+		if err := backfillPrevHourRollup(ctx, s, box, now); err != nil {
+			log.Printf("host: previous-hour rollup backfill for %s failed, retrying next flush: %v", box, err)
+		} else {
+			sm.backfilled = true
+		}
+	}
+
 	if len(sm.buf) == 0 {
 		return nil
 	}
@@ -226,6 +240,80 @@ func metricsFlush(ctx context.Context, s release.Store, box string, sm *sampler,
 
 	sm.buf = curSamples
 	return nil
+}
+
+// backfillPrevHourRollup rolls up the PREVIOUS hour's stored raw chunk if the
+// day object has no entry for that hour yet. It runs once per process, on the
+// first flush.
+//
+// The gap it closes: rollups are otherwise derived only from what this
+// process itself buffered. An agent that stops at 09:58 and starts again at
+// 10:07 never has an hour-09 sample in buf, so nothing ever calls RollupHour
+// for hour 09 — the raw chunk written before the stop sits there with no day
+// entry, and 48h later pruneStaleRaw deletes it. The hour is then gone from
+// the trend history permanently, silently, and only for the hours that
+// contain a restart (i.e. exactly the interesting ones).
+//
+// Deliberately narrow, in three ways. Only the immediately previous hour is
+// considered: a longer outage has no raw chunk to recover from anyway, since
+// the agent that would have written it was down. An hour whose rollup already
+// exists is left completely alone — this repairs a gap, it never rewrites a
+// closed hour. And a missing chunk, an empty one, or an unreadable one is a
+// no-op rather than an error: there is simply nothing to recover.
+func backfillPrevHourRollup(ctx context.Context, s release.Store, box string, now time.Time) error {
+	prev := now.Add(-time.Hour)
+	hour := metrics.HourOf(prev)
+	key := metrics.RawKey(box, hour)
+
+	body, _, err := s.Get(ctx, key)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil // no chunk for that hour: nothing to roll up
+		}
+		return err
+	}
+	var chunk metrics.RawChunk
+	if err := json.Unmarshal(body, &chunk); err != nil {
+		log.Printf("host: raw chunk %s unreadable, skipping rollup backfill: %v", key, err)
+		return nil
+	}
+	if len(chunk.Samples) == 0 {
+		return nil
+	}
+
+	has, err := rollupHasHour(ctx, s, box, prev)
+	if err != nil {
+		return err
+	}
+	if has {
+		return nil
+	}
+
+	log.Printf("host: hour %s has a raw chunk but no day rollup (restart across the boundary) — rolling it up now", hour)
+	return metrics.UpsertRollup(ctx, s, box, prev, metrics.RollupHour(chunk.Samples))
+}
+
+// rollupHasHour reports whether box's day object already carries hour's UTC
+// hour bucket. A missing day object is a plain "no". An unreadable one
+// reports "yes": UpsertRollup would fail on the same unmarshal anyway, and a
+// corrupt day object is a separate problem the normal rollover path will
+// surface — the backfill must not spin on it every flush.
+func rollupHasHour(ctx context.Context, s release.Store, box string, hour time.Time) (bool, error) {
+	key := metrics.DayKey(box, hour.UTC().Format("2006-01-02"))
+	body, _, err := s.Get(ctx, key)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, err
+	}
+	var day metrics.DayRollup
+	if err := json.Unmarshal(body, &day); err != nil {
+		log.Printf("host: day rollup %s unreadable, skipping rollup backfill: %v", key, err)
+		return true, nil
+	}
+	_, ok := day.Hours[hour.UTC().Format("15")]
+	return ok, nil
 }
 
 // writeHourChunk writes samples as hour's raw chunk, merging in whatever

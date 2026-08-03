@@ -644,3 +644,129 @@ func TestMetricsFlushPartialFailureDoesNotRegressEarlierHour(t *testing.T) {
 		t.Errorf("day rollup hour 09 cpu N=%d, want 2 (merged count)", n)
 	}
 }
+
+// TestMetricsFlushBackfillsPrevHourRollupAfterRestart pins the round-3 review
+// fix: rollups were derived only from in-memory buf, so an agent that stopped
+// at 09:58 and came back at 10:07 left hour 09's raw chunk — durably written
+// before the stop — with no day-rollup entry, ever. Nothing else rolls that
+// hour up afterwards, and the 48h prune deletes the chunk two days later, so
+// the hour was permanently lost from the trend history. The first flush of a
+// process now looks back one hour and rolls up the stored chunk if the day
+// object lacks it.
+func TestMetricsFlushBackfillsPrevHourRollupAfterRestart(t *testing.T) {
+	ctx := context.Background()
+	store := release.NewDirStore(t.TempDir())
+	box := "box-a"
+
+	hour09Start := time.Date(2026, 8, 2, 9, 0, 0, 0, time.UTC)
+	cpu := 0.4
+	preStop := make([]metrics.Sample, 0, 10)
+	for i := 0; i < 10; i++ {
+		v := cpu
+		preStop = append(preStop, metrics.Sample{
+			At:   hour09Start.Add(time.Duration(i) * time.Minute),
+			Host: metrics.HostSample{CPUFrac: &v},
+		})
+	}
+	if err := metrics.WriteRaw(ctx, store, metrics.RawChunk{
+		V: 1, Box: box, Hour: metrics.HourOf(hour09Start), Samples: preStop,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// No day rollup at all: the agent stopped before hour 09 ever closed.
+	if _, _, err := store.Get(ctx, metrics.DayKey(box, "2026-08-02")); err == nil {
+		t.Fatal("fixture invalid: a day rollup already exists")
+	}
+
+	// Restart at 10:07: a fresh sampler with one hour-10 tick, so the flush
+	// itself never touches hour 09.
+	postCPU := 0.9
+	sm := &sampler{buf: []metrics.Sample{
+		{At: time.Date(2026, 8, 2, 10, 7, 0, 0, time.UTC), Host: metrics.HostSample{CPUFrac: &postCPU}},
+	}}
+	now := time.Date(2026, 8, 2, 10, 7, 0, 0, time.UTC)
+	if err := metricsFlush(ctx, store, box, sm, now); err != nil {
+		t.Fatal(err)
+	}
+
+	body, _, err := store.Get(ctx, metrics.DayKey(box, "2026-08-02"))
+	if err != nil {
+		t.Fatalf("day rollup missing — hour 09 was never rolled up: %v", err)
+	}
+	var day metrics.DayRollup
+	if err := json.Unmarshal(body, &day); err != nil {
+		t.Fatal(err)
+	}
+	agg, ok := day.Hours["09"]
+	if !ok {
+		t.Fatalf("day rollup has no hour 09: %+v", day.Hours)
+	}
+	if n := agg.Host["cpu"].N; n != 10 {
+		t.Fatalf("hour 09 cpu N=%d, want 10 (rolled up from the stored raw chunk)", n)
+	}
+	if avg := agg.Host["cpu"].Avg; avg < 0.399 || avg > 0.401 {
+		t.Fatalf("hour 09 cpu avg=%v, want ~0.4 (the stored chunk's readings)", avg)
+	}
+}
+
+// TestMetricsFlushBackfillLeavesExistingRollupAlone: the backfill is repair
+// work for a gap, not a rewrite. An hour whose rollup is already present —
+// the normal case, written when the hour closed under the previous process —
+// must be left exactly as it is, and the backfill must not run again on
+// later flushes of the same process.
+func TestMetricsFlushBackfillLeavesExistingRollupAlone(t *testing.T) {
+	ctx := context.Background()
+	store := release.NewDirStore(t.TempDir())
+	box := "box-a"
+
+	hour09Start := time.Date(2026, 8, 2, 9, 0, 0, 0, time.UTC)
+	cpu := 0.4
+	if err := metrics.WriteRaw(ctx, store, metrics.RawChunk{
+		V: 1, Box: box, Hour: metrics.HourOf(hour09Start),
+		Samples: []metrics.Sample{
+			{At: hour09Start, Host: metrics.HostSample{CPUFrac: &cpu}},
+			{At: hour09Start.Add(time.Minute), Host: metrics.HostSample{CPUFrac: &cpu}},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// A rollup that plainly did NOT come from the two samples above, so a
+	// clobber is unmistakable.
+	sentinel := metrics.HourAgg{Host: map[string]metrics.Agg{"cpu": {Min: 0.1, Avg: 0.2, Max: 0.3, N: 57}}}
+	if err := metrics.UpsertRollup(ctx, store, box, hour09Start, sentinel); err != nil {
+		t.Fatal(err)
+	}
+
+	postCPU := 0.9
+	sm := &sampler{buf: []metrics.Sample{
+		{At: time.Date(2026, 8, 2, 10, 7, 0, 0, time.UTC), Host: metrics.HostSample{CPUFrac: &postCPU}},
+	}}
+	if err := metricsFlush(ctx, store, box, sm, time.Date(2026, 8, 2, 10, 7, 0, 0, time.UTC)); err != nil {
+		t.Fatal(err)
+	}
+
+	readHour09 := func() metrics.HourAgg {
+		t.Helper()
+		body, _, err := store.Get(ctx, metrics.DayKey(box, "2026-08-02"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var day metrics.DayRollup
+		if err := json.Unmarshal(body, &day); err != nil {
+			t.Fatal(err)
+		}
+		return day.Hours["09"]
+	}
+	if got := readHour09().Host["cpu"]; got != sentinel.Host["cpu"] {
+		t.Fatalf("hour 09 cpu = %+v, want the pre-existing %+v untouched", got, sentinel.Host["cpu"])
+	}
+
+	// A second flush must not reconsider it either.
+	sm.buf = []metrics.Sample{{At: time.Date(2026, 8, 2, 10, 12, 0, 0, time.UTC), Host: metrics.HostSample{CPUFrac: &postCPU}}}
+	if err := metricsFlush(ctx, store, box, sm, time.Date(2026, 8, 2, 10, 12, 0, 0, time.UTC)); err != nil {
+		t.Fatal(err)
+	}
+	if got := readHour09().Host["cpu"]; got != sentinel.Host["cpu"] {
+		t.Fatalf("second flush changed hour 09 to %+v", got)
+	}
+}
