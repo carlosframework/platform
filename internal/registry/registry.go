@@ -593,8 +593,58 @@ func capsOrNone(caps string) string {
 // Errors on an unmatched host, like SetChannel and SetCaps: the caller is a
 // pass that has just read the row, so "the row is gone" is a race worth
 // reporting rather than swallowing.
-func (r *Registry) SetDBPath(host, path string) error {
-	res, err := r.sql.Exec(`UPDATE routes SET db_path = ? WHERE host = ?`, path, host)
+//
+// Compare-and-swap on the column's prior value, the same shape and the same
+// reason as SetCaps: the caller decided to write `to` BECAUSE it read `from`
+// — the whole stamp rule is "only when it differs, and only over a value this
+// pass recognises". An hourly root pass racing an operator's `carlos add -db`
+// (or a second box's pass against a shared registry) would otherwise overwrite
+// a path nobody has looked at, and the column decides which file the box-wide
+// replicator streams. A lost race is a refusal naming the current value, and
+// the next pass re-decides against reality.
+func (r *Registry) SetDBPath(host, from, to string) error {
+	res, err := r.sql.Exec(`UPDATE routes SET db_path = ? WHERE host = ? AND db_path = ?`, to, host, from)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		var cur string
+		serr := r.sql.QueryRow(`SELECT db_path FROM routes WHERE host = ?`, host).Scan(&cur)
+		if serr == sql.ErrNoRows {
+			return fmt.Errorf("no route for host %q", host)
+		}
+		if serr != nil {
+			return serr
+		}
+		return fmt.Errorf("db_path for %q changed underneath this pass (now %q) — leaving it alone; the next pass decides against the new value", host, cur)
+	}
+	return nil
+}
+
+// SetBacking stamps who owns a route's process: "" (an exec child of the
+// agent) or BackingUnit (a carlos-app@<host> systemd unit). It is the door
+// the app-capabilities migration (design §5b, §5c) needs and did not have:
+// backing could be chosen at `carlos add` and never changed afterwards, so
+// the reversible cutover — stop the hand-provisioned unit, copy the data,
+// stamp the row, let the adopt pass converge it — had no way to stamp, and
+// the reverse move no way to undo.
+//
+// Narrow UPDATE with an error on an unmatched host, like SetChannel and
+// SetCaps: a human types the hostname into this one directly, and a silent
+// no-op on a typo would be worse than a refusal. It validates nothing — the
+// value rail and the row-ownership rails live at the door in cli.go, exactly
+// as they do for the caps column.
+//
+// Deliberately NOT a compare-and-swap. Backing is not a set an operator
+// merges into (SetCaps's case) and not a value an hourly pass rewrites
+// (SetDBPath's): it is one operator, at one step of a documented migration,
+// naming the value they want.
+func (r *Registry) SetBacking(host, backing string) error {
+	res, err := r.sql.Exec(`UPDATE routes SET backing = ? WHERE host = ?`, backing, host)
 	if err != nil {
 		return err
 	}

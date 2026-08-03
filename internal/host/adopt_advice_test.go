@@ -103,11 +103,21 @@ func TestParseNftSkuids(t *testing.T) {
 		tcp dport 22 skuid 1000 accept
 	}
 }`
+	// The shape the infra repo's scripts/harden-host.sh actually writes:
+	// inline, numeric, `meta skuid <n> accept`, one rule per allowed uid,
+	// with a bare drop closing the gate. No named sets today.
+	hardenHost := `ip daddr 169.254.169.254 meta skuid 0 accept
+ip daddr 169.254.169.254 meta skuid 998 accept
+ip daddr 169.254.169.254 drop`
 	cases := []struct {
 		name string
 		out  string
 		want map[int]bool
 	}{
+		{"harden-host.sh's own rule shape", hardenHost, map[int]bool{0: true, 998: true}},
+		{"a DROP rule is not an allowlist entry", "ip daddr 169.254.169.254 meta skuid 998 drop\n", map[int]bool{}},
+		{"a REJECT rule is not one either", "ip daddr 169.254.169.254 meta skuid 998 reject\n", map[int]bool{}},
+		{"a rule with no verdict allows nothing", "ip daddr 169.254.169.254 meta skuid 998 counter\n", map[int]bool{}},
 		{"two IMDS rules, and an unrelated skuid rule ignored", realistic, map[int]bool{0: true, 998: true}},
 		{"set form", "ip daddr 169.254.169.254 skuid { 998, 999 } accept\n", map[int]bool{998: true, 999: true}},
 		{"no IMDS rule at all", "tcp dport 22 skuid 1000 accept\n", map[int]bool{}},
@@ -220,5 +230,27 @@ func TestAdviseHostRoleGateMissingIsQuietWithNothingToSay(t *testing.T) {
 				t.Errorf("log = %q, want silence", out)
 			}
 		})
+	}
+}
+
+// A readable ruleset with NO IMDS gate in it is a third fact, with a third
+// fix: the box is not gated at all, so the answer is not "add a uid" but
+// "harden this box first" (tito has no gate today). It must not be folded
+// into either of the other two lines, and it must not go quiet — a host_role
+// app on an ungated box is F1's exposure with nothing in front of it.
+func TestAdviseHostRoleGateMissingNamesAnUngatedBox(t *testing.T) {
+	granted := registry.Route{Host: "keymail.dev", Kind: "instance", App: "keymail", Backing: registry.BackingUnit, Status: "ready", Caps: "host-role"}
+	logged := captureLog(t)
+	adviseHostRoleGateMissing([]registry.Route{granted},
+		func(string) (int, bool) { return 998, true },
+		func() (map[int]bool, bool) { return map[int]bool{}, true })
+	out := logged()
+	for _, w := range []string{"no IMDS uid gate found", "scripts/harden-host.sh", "uid 998"} {
+		if !strings.Contains(out, w) {
+			t.Errorf("log = %q, want it to contain %q", out, w)
+		}
+	}
+	if strings.Contains(out, "could not be read") {
+		t.Errorf("log = %q, want the ungated-box claim, not the unreadable-gate one", out)
 	}
 }

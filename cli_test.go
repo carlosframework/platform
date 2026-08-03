@@ -374,3 +374,61 @@ func TestRouteDaemonCheck(t *testing.T) {
 		t.Fatal("a pointer signed by another key must not prove anything")
 	}
 }
+
+// TestBackingRailRefusals: `carlos route -backing` is the migration door
+// (app-capabilities design §5b/§5c), and its two row-shape refusals are
+// structural — no flag overrides either. It is STRICTER than the channel and
+// environment axes on platform rows: those refuse only Platform+Canary
+// (rebuilt by the reconciler), this refuses a plain platform apex too,
+// because a second carlos-app@ unit under an alias would claim ports and a
+// state directory the real route already holds.
+func TestBackingRailRefusals(t *testing.T) {
+	instance := registry.Route{Host: "console.example.com", Kind: "instance", App: "console"}
+	cases := []struct {
+		name string
+		rt   registry.Route
+		says string
+	}{
+		{"platform apex", func() registry.Route {
+			rt := instance
+			rt.Platform = true
+			return rt
+		}(), "does not own"},
+		{"platform+canary row", func() registry.Route {
+			rt := instance
+			rt.Platform, rt.Canary = true, true
+			return rt
+		}(), "does not own"},
+		{"service route", func() registry.Route {
+			rt := instance
+			rt.Kind = "service"
+			return rt
+		}(), "only meaningful for an instance route"},
+		{"static route", func() registry.Route {
+			rt := instance
+			rt.Kind = "static"
+			return rt
+		}(), "only meaningful for an instance route"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			err := backingRail(c.rt)
+			if err == nil {
+				t.Fatalf("backingRail(%+v) accepted; want a refusal", c.rt)
+			}
+			if !strings.Contains(err.Error(), c.says) {
+				t.Fatalf("refusal %q does not say %q", err, c.says)
+			}
+		})
+	}
+	// Both directions of the migration are the same verb on the same row, so
+	// both must clear the rail from either starting value.
+	if err := backingRail(instance); err != nil {
+		t.Fatalf("backingRail(exec-backed instance) = %v, want accepted", err)
+	}
+	unit := instance
+	unit.Backing = registry.BackingUnit
+	if err := backingRail(unit); err != nil {
+		t.Fatalf("backingRail(unit-backed instance) = %v, want accepted", err)
+	}
+}

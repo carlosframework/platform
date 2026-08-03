@@ -908,7 +908,7 @@ func TestSetDBPathIsNarrowAndErrorsOnAnUnknownHost(t *testing.T) {
 	if err := reg.SetCaps("console.example.com", "", "host-role"); err != nil {
 		t.Fatal(err)
 	}
-	if err := reg.SetDBPath("console.example.com", "/var/lib/carlos-app/console.example.com/console.db"); err != nil {
+	if err := reg.SetDBPath("console.example.com", "", "/var/lib/carlos-app/console.example.com/console.db"); err != nil {
 		t.Fatal(err)
 	}
 	got, err := reg.Get("console.example.com")
@@ -922,8 +922,57 @@ func TestSetDBPathIsNarrowAndErrorsOnAnUnknownHost(t *testing.T) {
 	if *got != want {
 		t.Fatalf("SetDBPath was not narrow:\n got  %+v\n want %+v", *got, want)
 	}
-	if err := reg.SetDBPath("nope.example.com", "/x"); err == nil {
+	if err := reg.SetDBPath("nope.example.com", "", "/x"); err == nil {
 		t.Fatal("SetDBPath on an unknown host must error")
+	}
+	// Compare-and-swap, like SetCaps: the hourly pass decided to write
+	// BECAUSE of the value it read, so a value that moved underneath it is a
+	// refusal naming the current one — never a blind overwrite of a path
+	// somebody else just set, which decides which file gets replicated.
+	if err := reg.SetDBPath("console.example.com", "/data/stale.db", "/var/lib/carlos-app/console.example.com/other.db"); err == nil {
+		t.Fatal("SetDBPath with a stale prior value must refuse, not overwrite")
+	} else if !strings.Contains(err.Error(), "changed underneath") || !strings.Contains(err.Error(), "console.db") {
+		t.Fatalf("a lost race should name the condition and the current value, got: %v", err)
+	}
+}
+
+// SetBacking is the migration door (app-capabilities design §5b/§5c): it
+// moves a route between an exec child of the agent and a carlos-app@<host>
+// unit, in both directions, narrowly — every other column of the row is
+// untouched, so a stamp mid-migration cannot lose a grant or a version.
+func TestSetBackingIsNarrowAndReversible(t *testing.T) {
+	reg, err := Open(filepath.Join(t.TempDir(), "registry.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := Route{Host: "console.example.com", Kind: "instance", App: "console", Channel: "canary/console", Status: "ready", DBPath: "/data/console.db"}
+	if err := reg.Upsert(base); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.SetBacking("console.example.com", BackingUnit); err != nil {
+		t.Fatal(err)
+	}
+	got, err := reg.Get("console.example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := base
+	want.Backing = BackingUnit
+	want.CreatedAt = got.CreatedAt
+	if *got != want {
+		t.Fatalf("SetBacking was not narrow:\n got  %+v\n want %+v", *got, want)
+	}
+	// Reversible: the migration's rollback step is the same verb, back.
+	if err := reg.SetBacking("console.example.com", ""); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := reg.Get("console.example.com"); err != nil {
+		t.Fatal(err)
+	} else if got.Backing != "" {
+		t.Fatalf("backing = %q, want it back to the exec child", got.Backing)
+	}
+	if err := reg.SetBacking("nope.example.com", BackingUnit); err == nil {
+		t.Fatal("SetBacking on an unknown host must error")
 	}
 }
 

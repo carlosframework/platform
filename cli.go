@@ -305,6 +305,7 @@ func runRoute(args []string) {
 	grant := fs.String("grant", "", "capability token to grant this route ON THIS BOX: port:<n> (privileged, never 22/80/443) | host-role")
 	revoke := fs.String("revoke", "", "capability token to revoke from this route on this box")
 	hibernate := fs.Bool("hibernate", false, "hibernate this route when idle; -hibernate=false stops it hibernating")
+	backing := fs.String("backing", "", `who owns this route's process: "unit" (a carlos-app@<host> systemd unit) | "" (an exec child of the agent)`)
 	allowVersionChange := fs.Bool("allow-version-change", false,
 		"allow repointing to a channel that RESOLVES but holds a different version than the route currently serves "+
 			"(never overrides an unresolvable target, a bad signature, or a missing pubkey)")
@@ -316,17 +317,24 @@ func runRoute(args []string) {
 	// fs.Visit reports only the flags actually present on the command line,
 	// which keeps the operator's syntax the natural `-hibernate` /
 	// `-hibernate=false` rather than a quoted tri-state string.
-	hibernateSet := false
+	// -backing is tri-state for the same reason, and more sharply: "" is a
+	// LEGAL VALUE of that column (an exec child), so a flag left unmentioned
+	// and a flag set to "" cannot be told apart by the value alone.
+	hibernateSet, backingSet := false, false
 	fs.Visit(func(f *flag.Flag) {
-		if f.Name == "hibernate" {
+		switch f.Name {
+		case "hibernate":
 			hibernateSet = true
+		case "backing":
+			backingSet = true
 		}
 	})
 
 	const usage = "usage: carlos route -host <host> [-channel <channel>] [-environment <name>] [-registry <db>] [-allow-version-change] [-dry-run]\n" +
 		"   or: carlos route -app <app> [-channel <channel>] [-environment <name>] [-account <sqid|name|all>] [-registry <db>] [-allow-version-change] [-dry-run]\n" +
 		"   or: carlos route -host <host> (-grant | -revoke) <port:n|host-role> [-registry <db>] [-dry-run]\n" +
-		"   or: carlos route -host <host> -hibernate[=false] [-registry <db>] [-dry-run]"
+		"   or: carlos route -host <host> -hibernate[=false] [-registry <db>] [-dry-run]\n" +
+		`   or: carlos route -host <host> -backing <unit|""> [-registry <db>] [-dry-run]`
 	if *host == "" && *app == "" {
 		log.Fatal(usage)
 	}
@@ -362,8 +370,8 @@ func runRoute(args []string) {
 			log.Fatalf("route: %v", err)
 		}
 	}
-	if *channel == "" && *environment == "" && !grantAxis && !hibernateSet {
-		log.Fatal(`route: at least one of -channel, -environment, -grant, -revoke or -hibernate is required. "" only means stable-by-default at route CREATION (carlos add) — ` +
+	if *channel == "" && *environment == "" && !grantAxis && !hibernateSet && !backingSet {
+		log.Fatal(`route: at least one of -channel, -environment, -grant, -revoke, -hibernate or -backing is required. "" only means stable-by-default at route CREATION (carlos add) — ` +
 			"this verb sets an explicit binding, and needs an explicit target to set it to.")
 	}
 	if *channel != "" && !release.ValidChannel(*channel) {
@@ -408,7 +416,7 @@ func runRoute(args []string) {
 	// The single-route axes short-circuit here, before the channel/environment
 	// machinery below: they write one column of one row, through one narrow
 	// setter, and share none of that batch's all-or-nothing plumbing.
-	if grantAxis || hibernateSet {
+	if grantAxis || hibernateSet || backingSet {
 		rt, err := r.Get(*host)
 		if err != nil {
 			log.Fatal(err)
@@ -416,10 +424,13 @@ func runRoute(args []string) {
 		if rt == nil {
 			log.Fatalf("route: no route for host %q", *host)
 		}
-		if grantAxis {
+		switch {
+		case grantAxis:
 			runRouteGrant(r, *rt, *grant, *revoke, *dryRun)
-		} else {
+		case hibernateSet:
 			runRouteHibernate(r, *rt, *hibernate, *dryRun)
+		default:
+			runRouteBacking(r, *rt, *backing, *dryRun)
 		}
 		return
 	}
@@ -957,6 +968,92 @@ func runRouteHibernate(r *registry.Registry, rt registry.Route, on, dryRun bool)
 		}
 	}
 	fmt.Printf("%s%s: hibernate %v -> %v\n", prefix, rt.Host, rt.Hibernate, on)
+}
+
+// runRouteBacking stamps who owns a route's process — the door design §5b
+// and §5c reference and the code did not have: backing was choosable at
+// `carlos add` and never afterwards, so the migration's stamp step (stop the
+// hand-provisioned unit, copy the data, stamp the row, let the next adopt
+// pass converge its capabilities) had no command, and neither did the
+// reverse move the migration's reversibility depends on.
+//
+// Three rails, all structural, none overridable:
+//
+//   - a Platform route is refused. A platform ALIAS materializes nothing by
+//     design (a second carlos-app@ unit claiming :25 would break the real
+//     one), and the domains reconciler rebuilds these rows from mintedRoute
+//     — which sets backing from its own derivation, so a stamp here is
+//     reverted on the next pass. Same refusal, same reason, as the other
+//     single-route axes.
+//   - kind != "instance" is refused: only an instance has a process for
+//     anything to back. A service or static route has no ExecStart to move.
+//   - the value is "" or BackingUnit, checked at the flag before the
+//     registry is even opened.
+//
+// It does NOT check whether the data has been copied, or whether a unit
+// exists — it cannot, and pretending to would be worse than not trying. The
+// migration checklist is the operator's; this verb is the one write in it,
+// and it prints what the next adopt pass will do with the new value so the
+// operator can decide whether they are ready for it.
+func runRouteBacking(r *registry.Registry, rt registry.Route, backing string, dryRun bool) {
+	if err := backingRail(rt); err != nil {
+		log.Fatalf("route: %s: %v", rt.Host, err)
+	}
+	prefix := ""
+	if dryRun {
+		prefix = "(dry run) "
+	}
+	if rt.Backing == backing {
+		fmt.Printf("%s: backing already %s — nothing to do\n", rt.Host, backingWord(backing))
+		return
+	}
+	if !dryRun {
+		if err := r.SetBacking(rt.Host, backing); err != nil {
+			log.Fatalf("route: write: %v", err)
+		}
+	}
+	fmt.Printf("%s%s: backing %s -> %s\n", prefix, rt.Host, backingWord(rt.Backing), backingWord(backing))
+	// The consequence, named at the moment of typing rather than discovered
+	// in an hourly log: the two halves of the platform that branch on this
+	// column change sides together.
+	if backing == registry.BackingUnit {
+		fmt.Printf("  the next adopt pass converges this route's capability drop-ins and config sync writes /etc/carlos/apps/%s.env; the agent stops materializing /data/%s.config.env\n", rt.Host, rt.Host)
+	} else {
+		fmt.Printf("  the next adopt pass stops converging this route's capabilities (any drop-ins already written are left exactly as they are, for an operator to remove) and config delivery returns to the agent's /data/%s.config.env\n", rt.Host)
+	}
+}
+
+// backingRail is the row-shape half of runRouteBacking's refusals, split out
+// as a pure function for the same reason grantRail is: a rail nobody can
+// exercise without running the process is a rail nobody tests.
+//
+// Refusing EVERY Platform row (not only Platform+Canary, as the channel and
+// environment axes do) is deliberate and stricter. Those axes refuse the
+// canary-minted rows because the reconciler re-derives them; this one refuses
+// a plain platform apex too, because backing is not merely rebuilt for those
+// rows — it is meaningless. A platform alias is a second name for one
+// process, and a second carlos-app@ unit under it would claim ports and a
+// state directory the real route already owns.
+func backingRail(rt registry.Route) error {
+	if rt.Platform {
+		return fmt.Errorf("Platform route — a platform alias is a second name for one process, so a unit of its own would " +
+			"claim ports and a state directory the real route already holds; and the domains reconciler rebuilds these rows " +
+			"from values it derives itself. This verb does not own this row")
+	}
+	if rt.Kind != "instance" {
+		return fmt.Errorf("backing is only meaningful for an instance route (kind %q) — a %s route has no process of its own to back", rt.Kind, rt.Kind)
+	}
+	return nil
+}
+
+// backingWord renders a backing column value for an operator — the empty
+// string is a real value of this column, and printing it as "" reads as a
+// bug rather than as an answer.
+func backingWord(backing string) string {
+	if backing == "" {
+		return `"" (exec child of the agent)`
+	}
+	return backing
 }
 
 // daemonHibernateRefusal is the one sentence both doors say — `carlos route

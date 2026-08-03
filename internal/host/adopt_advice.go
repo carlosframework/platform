@@ -5,7 +5,6 @@
 package host
 
 import (
-	"bytes"
 	"log"
 	"os/exec"
 	"os/user"
@@ -112,10 +111,13 @@ const imdsAddr = "169.254.169.254"
 //     means nothing is running under it yet and there is nothing for the gate
 //     to be missing. Advising then would be an hourly line about a uid that
 //     does not exist.
-//   - gateUIDs answers (uids, ok). ok == false is "I could not read a gate",
-//     which is NOT the same claim as "the uid is absent from the gate" and
-//     gets its own line, because acting on the wrong one of those two sends
-//     an operator to edit a firewall that is fine.
+//   - gateUIDs answers (uids, ok), and three different things can be true.
+//     ok == false is "I could not read a gate". A readable ruleset with NO
+//     IMDS gate in it at all is a third claim again — the box is ungated, and
+//     the fix is not "add a uid" but "harden this box first" (tito has no
+//     gate today). Each gets its own line, because acting on the wrong one of
+//     the three sends an operator to edit a firewall that is fine, or to add
+//     a uid to a gate that does not exist.
 //
 // A route whose grants column does not parse is skipped in silence here:
 // buildPlans already says so once, naming the row and the fix, and repeating
@@ -147,7 +149,11 @@ func adviseHostRoleGateMissing(routes []registry.Route, uidOf func(user string) 
 			continue
 		}
 		if !ok {
-			log.Printf("adopt: %s holds the host_role grant on %s but this box's IMDS gate could not be read (nft absent, unreadable, or carrying no rule naming %s) — confirm by hand that the uid is allowed (see the app-capabilities design §4b)", u, rt.Host, imdsAddr)
+			log.Printf("adopt: %s holds the host_role grant on %s but this box's nft ruleset could not be read (nft absent, or this pass is not root) — confirm by hand that uid %d is allowed to reach %s (see the app-capabilities design §4b)", u, rt.Host, uid, imdsAddr)
+			continue
+		}
+		if len(uids) == 0 {
+			log.Printf("adopt: %s (uid %d) holds the host_role grant on %s but no IMDS uid gate found in the nft ruleset — this box does not gate %s at all, so every process on it can reach the instance role; run platform-infrastructure scripts/harden-host.sh on this box, then add uid %d", u, uid, rt.Host, imdsAddr, uid)
 			continue
 		}
 		if !uids[uid] {
@@ -178,34 +184,45 @@ func lookupUID(name string) (int, bool) {
 // the parse never has to resolve a printed account NAME back to a number and
 // can never mistake one for the other.
 //
-// ok is false when nft cannot run (absent binary, not root, no ruleset) AND
-// when the ruleset carries no rule naming the metadata address at all — a box
-// with no IMDS gate is one this advisory cannot make the "uid is missing"
-// claim about, and saying "could not read a gate" of it is the honest answer
-// rather than telling an operator to add a rule to a firewall that gates
-// nothing.
+// ok is false ONLY when the ruleset could not be read at all (absent binary,
+// not root, nft error). A ruleset that reads fine and carries no IMDS gate is
+// (empty, true) — a different fact, with a different fix, and one this
+// advisory must not go quiet about: a host_role app on a box with no IMDS
+// gate is not safe, it is ungated, which is F1's exposure with nothing in
+// front of it.
 func nftGateUIDs() (map[int]bool, bool) {
 	out, err := exec.Command("nft", "-n", "list", "ruleset").Output()
-	if err != nil || !bytes.Contains(out, []byte(imdsAddr)) {
+	if err != nil {
 		return nil, false
 	}
 	return parseNftSkuids(out), true
 }
 
-// parseNftSkuids reads the uids allowed to reach the metadata address out of
+// parseNftSkuids reads the uids ALLOWED to reach the metadata address out of
 // `nft -n list ruleset` output.
 //
-// Scoped to lines naming imdsAddr on purpose: a box has other skuid rules
-// (SSH, a backup agent), and counting those would report a gate that allows
-// uids it does not allow — the fail-OPEN direction, where this advisory goes
-// quiet about a starvation it should be shouting about.
+// The production gate is inline and numeric — `ip daddr 169.254.169.254 meta
+// skuid <n> accept`, one rule per allowed uid, written by the infra repo's
+// scripts/harden-host.sh, with no named sets today — so that is the shape
+// this reads, plus nft's `skuid { a, b }` set spelling for free.
 //
-// Both spellings nft prints are read: `skuid 998` and the set form
-// `skuid { 998, 999 }`. Negated and range matches (`skuid != 0`,
-// `skuid 100-200`) are deliberately not interpreted — neither is an
-// allowlist of one uid, and guessing at one would be the fail-open direction
-// again; an unparsed rule simply leaves the uid looking absent, which at
-// worst produces one advisory line an operator can dismiss.
+// Two rails, both in the fail-CLOSED direction, because every mistake this
+// function can make ends in an advisory that stays quiet about a silent
+// starvation:
+//
+//   - scoped to lines naming imdsAddr: a box has other skuid rules (SSH, a
+//     backup agent) and counting those would report a gate allowing uids it
+//     does not.
+//   - scoped to lines whose VERDICT accepts. `... meta skuid 998 drop` is the
+//     opposite of an allowlist entry, and reading it as one would report the
+//     gate as open for exactly the uid it blocks. A jump/goto/return is
+//     counted as accepting: it hands the packet to another chain rather than
+//     dropping it here, and over-reporting a uid as gated is the direction
+//     that costs one dismissed advisory line rather than a silent outage.
+//
+// Negated and range matches (`skuid != 0`, `skuid 100-200`) are deliberately
+// not interpreted: neither is an allowlist of one uid, and guessing would be
+// the fail-open direction again.
 func parseNftSkuids(out []byte) map[int]bool {
 	uids := map[int]bool{}
 	for _, line := range strings.Split(string(out), "\n") {
@@ -213,6 +230,9 @@ func parseNftSkuids(out []byte) map[int]bool {
 			continue
 		}
 		fields := strings.Fields(line)
+		if !acceptingVerdict(fields) {
+			continue
+		}
 		for i := 0; i < len(fields); i++ {
 			if fields[i] != "skuid" || i+1 >= len(fields) {
 				continue
@@ -230,6 +250,23 @@ func parseNftSkuids(out []byte) map[int]bool {
 		}
 	}
 	return uids
+}
+
+// acceptingVerdict reports whether a rule's verdict lets the packet through.
+// A rule that drops or rejects is never read for allowed uids, whatever else
+// it says — and a rule with no verdict at all (a counter, a comment) allows
+// nothing either.
+func acceptingVerdict(fields []string) bool {
+	accepting := false
+	for _, f := range fields {
+		switch strings.Trim(f, `",;`) {
+		case "drop", "reject":
+			return false
+		case "accept", "return", "goto", "jump":
+			accepting = true
+		}
+	}
+	return accepting
 }
 
 // addUID records one uid token, tolerating the punctuation nft's set syntax

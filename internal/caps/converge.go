@@ -421,6 +421,27 @@ type unitState struct {
 	err       error
 }
 
+// repaired announces a drift repair — a verb this pass issued because
+// systemd's RUNNING state disagreed with what the route declares, not because
+// any byte changed.
+//
+// It is deliberately not folded into Converge's trailing "converged" line,
+// which is gated on res.Changed: the repairs below fire on passes where
+// nothing was written at all, and reporting them there made the most
+// surprising thing this pass does — starting a unit an operator stopped by
+// hand ten minutes ago to debug it — completely silent. Whoever stopped that
+// unit needs the hourly log to say which verb ran and why.
+//
+// Only a repair that SUCCEEDED is announced; a failed one is already reported
+// by applyUnitState's error line, and "started it" is not a claim to make
+// about a start that did not.
+func (o Ops) announceRepair(host string, err error, format string, a ...any) {
+	if err != nil {
+		return
+	}
+	o.logf("  %s: %s", host, fmt.Sprintf(format, a...))
+}
+
 // applyUnitState is steps 7-9: the socket restart ordering, the enable/start
 // a daemon route's drift repair needs, and the service restart. Every verb
 // here runs AFTER Converge's daemon-reload, never before it.
@@ -467,20 +488,26 @@ func (o Ops) applyUnitState(p Plan, sockLive, svcChanged, sockChanged bool) unit
 	// nothing" true for a daemon route, not just for a quiet one).
 	if sockLive {
 		if !o.query("is-enabled", sockUnit) {
-			note(o.systemctl("enable", sockUnit))
+			err := o.systemctl("enable", sockUnit)
+			note(err)
+			o.announceRepair(p.Host, err, "%s was not enabled — enabled it, or its ListenStream binds nothing after a reboot", sockUnit)
 		}
 		if !o.query("is-active", sockUnit) && !restartedService {
 			// Bringing an inactive socket up goes through the same ordering:
 			// the service may be holding the port itself today (keymail binds
 			// :25 until its LISTEN_FDS change lands), and a bare socket start
 			// under it is the EADDRINUSE race again.
-			note(o.socketSequence(p.Host, p.Set.Daemon, p.DeferRestart, "start"))
+			err := o.socketSequence(p.Host, p.Set.Daemon, p.DeferRestart, "start")
+			note(err)
+			o.announceRepair(p.Host, err, "%s was not active — started it through the stop → socket → start ordering, so nothing races the service for the port", sockUnit)
 			restartedService = true
 		}
 	}
 	if p.Set.Daemon {
 		if !o.query("is-enabled", svcUnit) {
-			note(o.systemctl("enable", svcUnit))
+			err := o.systemctl("enable", svcUnit)
+			note(err)
+			o.announceRepair(p.Host, err, "%s was not enabled — enabled it, so it comes back after a reboot", svcUnit)
 		}
 		if !o.query("is-active", svcUnit) && !p.DeferRestart {
 			// enable+start, not try-restart: a daemon that crashed into a
@@ -490,7 +517,9 @@ func (o Ops) applyUnitState(p Plan, sockLive, svcChanged, sockChanged bool) unit
 			// Deferred, this is the start that would run the OLD binary: the
 			// service is inactive here precisely because step 7 just stopped
 			// it, and the caller's Restart is one symlink swap away.
-			note(o.systemctl("start", svcUnit))
+			err := o.systemctl("start", svcUnit)
+			note(err)
+			o.announceRepair(p.Host, err, "the service was not running and this route declares daemon — started it")
 			restartedService = true
 		}
 	}

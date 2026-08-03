@@ -25,6 +25,7 @@ import (
 	"log"
 	"path/filepath"
 	"sort"
+	"strings"
 
 	"github.com/carlosframework/platform/internal/caps"
 	"github.com/carlosframework/platform/internal/registry"
@@ -77,6 +78,17 @@ func capabilityPass(reg *registry.Registry, optDir string, o caps.Ops) error {
 		// here. DeferRestart stays FALSE (caps.Plan's contract): restarting
 		// the live binary to pick up a new unit shape is the entire point of
 		// this pass, and nothing here follows up with a Restart.
+		//
+		// Both returns are discarded ON PURPOSE, and that is correct FOR THIS
+		// CALLER only. Result.Changed together with an error means bytes are
+		// still moved and Converge will not move them back — which a
+		// version-change caller must answer with caps.Restore, because there
+		// the moved bytes are the NEW version's shape under the OLD binary.
+		// Here there is no version change and no old binary: the bytes moved
+		// are this route's own live shape, which is the steady state this
+		// pass is converging TOWARD, and the next pass simply finds whatever
+		// diff remains and retries it. Adding a Restore here would undo a
+		// correct repair every time a post-reload verb failed.
 		_, _ = caps.Converge(o, p)
 	}
 
@@ -138,10 +150,12 @@ func buildPlans(routes []registry.Route, load func(rt registry.Route) (*release.
 	var advice []string
 	for _, rt := range routes {
 		unitRoute := release.CapabilityRoute(rt)
-		// The exec-backed candidate set is warnBackingMismatch's, exactly:
-		// an instance route of a known app that is not a platform alias and
-		// is not unit-backed. It materializes nothing (release.CapabilityRoute
-		// excludes it) and is told so once per pass.
+		// The exec-backed candidate set is warnBackingMismatch's plus one
+		// condition: an instance route that is not a platform alias and is
+		// not unit-backed, AND that names an app — without an app there is no
+		// release, so nothing could declare a capability to advise about. It
+		// materializes nothing (release.CapabilityRoute excludes it) and is
+		// told so once per pass.
 		execCandidate := !unitRoute && rt.Kind == "instance" && rt.App != "" && !rt.Platform && rt.Backing != registry.BackingUnit
 		if !unitRoute && !execCandidate {
 			continue
@@ -149,7 +163,16 @@ func buildPlans(routes []registry.Route, load func(rt registry.Route) (*release.
 
 		m, err := load(rt)
 		if err != nil {
-			advice = append(advice, fmt.Sprintf("adopt: %s: the staged manifest of its live version could not be read (%v) — its capability drop-ins are left exactly as they are until it can be", rt.Host, err))
+			// Two different consequences, so two different sentences: a unit
+			// route HAS drop-ins that are being left alone, an exec-backed
+			// route has none and never did — telling its operator that
+			// something is being left as it is would describe a file that
+			// does not exist.
+			if unitRoute {
+				advice = append(advice, fmt.Sprintf("adopt: %s: the staged manifest of its live version could not be read (%v) — its capability drop-ins are left exactly as they are until it can be", rt.Host, err))
+			} else {
+				advice = append(advice, fmt.Sprintf("adopt: %s: the staged manifest of its live version could not be read (%v) — this pass cannot tell whether it declares capabilities; it is exec-backed, so nothing is materialized for it either way", rt.Host, err))
+			}
 			continue
 		}
 
@@ -224,7 +247,7 @@ func dataAdvice(rt registry.Route, s *caps.Set) []string {
 	}
 	var out []string
 	if s.Data.Replicate == caps.DataReplicatePlatform && len(s.Data.DBs) > 1 {
-		for _, extra := range sortedDBs(s.Data.DBs)[1:] {
+		for _, extra := range s.Data.DBs[1:] {
 			out = append(out, fmt.Sprintf("adopt: %s declares data.dbs %q, but a route replicates exactly one database (DBPath is single-valued) — %q is NOT replicated by the box-wide litestream unit",
 				rt.Host, extra, extra))
 		}
@@ -241,16 +264,33 @@ func dataAdvice(rt registry.Route, s *caps.Set) []string {
 // current code documents as "silently replicated by nobody" (spec §6).
 //
 // Only `data.replicate: "platform"` with a non-empty dbs list stamps, only
-// the first name in sorted order, and only when the value would actually
-// change: this runs hourly, and a write per pass would be a registry
-// heartbeat nobody asked for.
+// dbs[0] AS DECLARED, and only when the value would actually change: this
+// runs hourly, and a write per pass would be a registry heartbeat nobody
+// asked for.
+//
+// dbs[0] as declared, NOT sorted (orchestrator ruling, 2026-08-03,
+// overruling the plan): an author writing ["console.db", "audit.db"] means
+// console.db is the one that matters, and lexicographic order would have
+// replicated audit.db instead — the platform silently picking a different
+// database than the app named. Declaration order is the app's own statement
+// of which database is primary; nothing else in the manifest carries it.
+//
+// The overwrite rule is the sharp one, and it is deliberately conservative
+// (2026-08-03 review, I3). An existing NON-EMPTY db_path this pass does not
+// recognise — anything not already under this box's state root for this host
+// — is an operator's `-db`, pointing at where the data lives RIGHT NOW. On a
+// pre-migration route (design §5) that is /data/<host>.db, the file the
+// box-wide replicator is streaming today; overwriting it with the
+// post-migration path would point litestream at a file that does not exist
+// yet and silently stop replicating a live database. So it is advised and
+// left alone, and the stamp follows the operator's data copy.
 //
 // It is deliberately NOT gated on the route's converge succeeding. The state
 // directory is the unchanged template's own StateDirectory=carlos-app/%i, so
 // the path is right whether or not a drop-in was written this pass, and a
 // route refused for an unrelated reason (a port another route already claims)
-// should still have its database replicated. FleetDBs stats every path and
-// skips what is not there, so a stamp that precedes the file is harmless.
+// must still have its database replicated — a capability refusal is not a
+// reason to stop backing up somebody's data.
 //
 // The state root comes from the same Ops the converge used, so a test's temp
 // dir is stamped rather than a production path a test never wrote to.
@@ -271,23 +311,35 @@ func stampDBPaths(reg *registry.Registry, routes []registry.Route, plans []caps.
 		if d.Replicate != caps.DataReplicatePlatform || len(d.DBs) == 0 {
 			continue
 		}
-		want := filepath.Join(root, p.Host, sortedDBs(d.DBs)[0])
-		if cur[p.Host] == want {
+		want := filepath.Join(root, p.Host, d.DBs[0])
+		from := cur[p.Host]
+		if from == want {
 			continue
 		}
-		if err := reg.SetDBPath(p.Host, want); err != nil {
+		if from != "" && !ownStateDirPath(from, root, p.Host) {
+			log.Printf("adopt: %s carries db_path %s, which is not under this box's state directory for it; the manifest expects %s — leaving the operator's value alone, because repointing the replicator at a file the §5 data copy has not created yet would silently stop replicating a live database. The stamp follows the copy",
+				p.Host, from, want)
+			continue
+		}
+		if err := reg.SetDBPath(p.Host, from, want); err != nil {
 			log.Printf("adopt: %s: recording db_path %s: %v", p.Host, want, err)
 			continue
 		}
-		log.Printf("adopt: %s: db_path recorded as %s from the app's data.dbs — the box-wide litestream unit replicates it from the next `carlos ops litestream` run", p.Host, want)
+		if from == "" {
+			log.Printf("adopt: %s: db_path recorded as %s from the app's data.dbs — the box-wide litestream unit replicates it from the next `carlos ops litestream` run", p.Host, want)
+		} else {
+			log.Printf("adopt: %s: db_path %s -> %s, following the app's data.dbs — the box-wide litestream unit picks the new file up on the next `carlos ops litestream` run", p.Host, from, want)
+		}
 	}
 }
 
-// sortedDBs is data.dbs in a deterministic order, on a COPY: the slice
-// belongs to a decoded manifest that other readers share, and an in-place
-// sort here would reorder what they see.
-func sortedDBs(dbs []string) []string {
-	out := append([]string(nil), dbs...)
-	sort.Strings(out)
-	return out
+// ownStateDirPath reports whether path is a file this box's own state
+// directory for host owns — i.e. a value some pass of this function wrote,
+// or would write. Compared as a cleaned path prefix so a trailing slash or a
+// "." segment cannot dodge it, and never as a substring: /var/lib/carlos-app/
+// <host>-old/x must not read as this host's.
+func ownStateDirPath(path, root, host string) bool {
+	dir := filepath.Clean(filepath.Join(root, host))
+	rel, err := filepath.Rel(dir, filepath.Clean(path))
+	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }

@@ -25,11 +25,16 @@ type passRec struct {
 	calls [][]string
 	users []string
 	logs  []string
+	// query is what systemd would answer for is-enabled/is-active. It
+	// defaults to "yes to everything" — a converged, running box, where the
+	// pass has no drift to repair — and a test swaps it to make systemd
+	// disagree with the declaration.
+	query func(args ...string) bool
 }
 
 func passOps(t *testing.T) (caps.Ops, *passRec) {
 	t.Helper()
-	rec := &passRec{}
+	rec := &passRec{query: func(...string) bool { return true }}
 	return caps.Ops{
 		EtcDir:    t.TempDir(),
 		StateRoot: t.TempDir(),
@@ -38,7 +43,7 @@ func passOps(t *testing.T) (caps.Ops, *passRec) {
 			rec.calls = append(rec.calls, args)
 			return nil
 		},
-		Query:      func(args ...string) bool { return true },
+		Query:      func(args ...string) bool { return rec.query(args...) },
 		EnsureUser: func(name string) error { rec.users = append(rec.users, name); return nil },
 		Logf:       func(f string, a ...any) { rec.logs = append(rec.logs, strings.TrimSpace(fmt.Sprintf(f, a...))) },
 	}, rec
@@ -289,7 +294,11 @@ func TestCapabilityPassStampsDBPathFromDataDBs(t *testing.T) {
 	o, _ := passOps(t)
 	stageVersion(t, optDir, "console", "aaaaaaa", &caps.Set{
 		V: 1, Daemon: true,
-		Data: &caps.Data{Replicate: caps.DataReplicatePlatform, DBs: []string{"zebra.db", "console.db"}},
+		// Declared order, NOT sorted: an author writing console.db first
+		// means console.db is the one that matters, and a lexicographic sort
+		// would have replicated audit.db instead — the platform silently
+		// picking a different database than the app named.
+		Data: &caps.Data{Replicate: caps.DataReplicatePlatform, DBs: []string{"console.db", "audit.db"}},
 	})
 	if err := release.PointLive(optDir, "console.example.com", release.OpsAccount, "aaaaaaa", "console"); err != nil {
 		t.Fatal(err)
@@ -304,7 +313,7 @@ func TestCapabilityPassStampsDBPathFromDataDBs(t *testing.T) {
 	}
 	want := filepath.Join(o.StateRoot, "console.example.com", "console.db")
 	if got.DBPath != want {
-		t.Errorf("DBPath = %q, want %q (dbs[0] sorted, under the state dir)", got.DBPath, want)
+		t.Errorf("DBPath = %q, want %q (dbs[0] AS DECLARED, under the state dir)", got.DBPath, want)
 	}
 }
 
@@ -568,17 +577,170 @@ func TestBuildPlansAdvisesUnreplicatedExtraDBs(t *testing.T) {
 			V: 1, Data: &caps.Data{Replicate: caps.DataReplicatePlatform, DBs: []string{"console.db", "sessions.db", "audit.db"}},
 		})}, nil))
 	joined := strings.Join(advice, "\n")
-	// Sorted, so audit.db is the one that gets the DBPath stamp and the other
-	// two are the ones an operator has to hear about by name.
-	for _, w := range []string{`"console.db" is NOT replicated`, `"sessions.db" is NOT replicated`} {
+	// dbs[0] AS DECLARED is the replicated one, so the two the operator has
+	// to hear about by name are the ones after it — in declaration order,
+	// not lexicographic order.
+	for _, w := range []string{`"sessions.db" is NOT replicated`, `"audit.db" is NOT replicated`} {
 		if !strings.Contains(joined, w) {
 			t.Errorf("advice =\n%s\nwant a line containing %q", joined, w)
 		}
 	}
-	if strings.Contains(joined, `"audit.db" is NOT replicated`) {
-		t.Errorf("advice =\n%s\nwant the FIRST db (audit.db, sorted) treated as replicated", joined)
+	if strings.Contains(joined, `"console.db" is NOT replicated`) {
+		t.Errorf("advice =\n%s\nwant the FIRST db AS DECLARED (console.db) treated as replicated", joined)
 	}
 	if len(advice) != 2 {
 		t.Errorf("advice = %v, want exactly one line per unreplicated extra", advice)
+	}
+}
+
+// A pass that writes no bytes still repairs UNIT STATE — and until the review
+// that found this, it did so in total silence. The scenario is an operator
+// who stopped carlos-app@keymail.dev by hand to debug it: an hour later the
+// pass starts it again, correctly, and the log said nothing at all about the
+// most surprising thing this pass does. The start must happen AND be
+// announced with the verb and the reason.
+func TestCapabilityPassAnnouncesARepairOnABytesUnchangedPass(t *testing.T) {
+	optDir := t.TempDir()
+	o, rec := passOps(t)
+	stageVersion(t, optDir, "keymail", "aaaaaaa", &caps.Set{V: 1, Daemon: true, Children: true})
+	if err := release.PointLive(optDir, "keymail.dev", release.OpsAccount, "aaaaaaa", "keymail"); err != nil {
+		t.Fatal(err)
+	}
+	reg := openReg(t, unitRoute("keymail.dev", "keymail"))
+	if err := capabilityPass(reg, optDir, o); err != nil {
+		t.Fatal(err)
+	}
+
+	// Second pass: byte-identical drop-ins, but systemd says the service is
+	// not running.
+	rec.calls, rec.logs = nil, nil
+	rec.query = func(args ...string) bool {
+		return !(len(args) == 2 && args[0] == "is-active" && args[1] == caps.ServiceUnit("keymail.dev"))
+	}
+	if err := capabilityPass(reg, optDir, o); err != nil {
+		t.Fatal(err)
+	}
+	if !recordedVerb(rec, "start", caps.ServiceUnit("keymail.dev")) {
+		t.Errorf("systemctl calls = %v, want the stopped daemon started", rec.calls)
+	}
+	joined := strings.Join(rec.logs, "\n")
+	if !strings.Contains(joined, "was not running") || !strings.Contains(joined, "started it") {
+		t.Errorf("logs = %v, want a line naming the verb and why it fired", rec.logs)
+	}
+}
+
+// An operator's -db value is a path to where the data lives RIGHT NOW. On a
+// pre-migration route that is /data/<host>.db, the file the box-wide
+// replicator is streaming today — repointing it at the post-migration path
+// before the §5 copy has happened would silently stop replicating a live
+// database. So it is advised and left alone.
+func TestCapabilityPassLeavesAnOperatorsDBPathAloneAndSaysWhy(t *testing.T) {
+	optDir := t.TempDir()
+	o, _ := passOps(t)
+	stageVersion(t, optDir, "console", "aaaaaaa", &caps.Set{
+		V: 1, Data: &caps.Data{Replicate: caps.DataReplicatePlatform, DBs: []string{"console.db"}},
+	})
+	if err := release.PointLive(optDir, "console.example.com", release.OpsAccount, "aaaaaaa", "console"); err != nil {
+		t.Fatal(err)
+	}
+	rt := unitRoute("console.example.com", "console")
+	rt.DBPath = "/data/console.example.com.db"
+	reg := openReg(t, rt)
+
+	logged := captureLog(t)
+	if err := capabilityPass(reg, optDir, o); err != nil {
+		t.Fatal(err)
+	}
+	got, err := reg.Get("console.example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.DBPath != "/data/console.example.com.db" {
+		t.Errorf("DBPath = %q, want the operator's value untouched", got.DBPath)
+	}
+	out := logged()
+	for _, w := range []string{"/data/console.example.com.db", filepath.Join(o.StateRoot, "console.example.com", "console.db"), "stamp follows the copy"} {
+		if !strings.Contains(out, w) {
+			t.Errorf("log = %q, want it to name %q", out, w)
+		}
+	}
+}
+
+// A value this pass itself wrote — under the box's own state dir for this
+// host — IS corrected when the manifest's first database changes, and the log
+// names the old value, because "db_path changed" with no `from` is
+// unreviewable in an hourly log.
+func TestCapabilityPassCorrectsItsOwnStaleDBPathNamingTheOldValue(t *testing.T) {
+	optDir := t.TempDir()
+	o, _ := passOps(t)
+	stageVersion(t, optDir, "console", "aaaaaaa", &caps.Set{
+		V: 1, Data: &caps.Data{Replicate: caps.DataReplicatePlatform, DBs: []string{"console.db"}},
+	})
+	if err := release.PointLive(optDir, "console.example.com", release.OpsAccount, "aaaaaaa", "console"); err != nil {
+		t.Fatal(err)
+	}
+	stale := filepath.Join(o.StateRoot, "console.example.com", "old.db")
+	rt := unitRoute("console.example.com", "console")
+	rt.DBPath = stale
+	reg := openReg(t, rt)
+
+	logged := captureLog(t)
+	if err := capabilityPass(reg, optDir, o); err != nil {
+		t.Fatal(err)
+	}
+	got, err := reg.Get("console.example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := filepath.Join(o.StateRoot, "console.example.com", "console.db")
+	if got.DBPath != want {
+		t.Errorf("DBPath = %q, want %q — a value under this box's own state dir is this pass's to correct", got.DBPath, want)
+	}
+	if out := logged(); !strings.Contains(out, stale) || !strings.Contains(out, want) {
+		t.Errorf("log = %q, want it to name both the old and the new value", out)
+	}
+}
+
+// A route whose converge was REFUSED still gets its database replicated. The
+// refusal here is the box-wide port claim (two routes granted :25, the
+// lexicographically later one refused), and it says nothing about the app's
+// data: gating the stamp on converge success would stop backing up a live
+// database because of an unrelated capability conflict.
+func TestCapabilityPassStampsDBPathEvenWhenConvergeIsRefused(t *testing.T) {
+	optDir := t.TempDir()
+	o, _ := passOps(t)
+	set := &caps.Set{
+		V: 1, Daemon: true,
+		Ports: []caps.Port{{Port: 25}},
+		Data:  &caps.Data{Replicate: caps.DataReplicatePlatform, DBs: []string{"console.db"}},
+	}
+	stageVersion(t, optDir, "console", "aaaaaaa", set)
+	for _, h := range []string{"a.example.com", "b.example.com"} {
+		if err := release.PointLive(optDir, h, release.OpsAccount, "aaaaaaa", "console"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	routes := make([]registry.Route, 0, 2)
+	for _, h := range []string{"a.example.com", "b.example.com"} {
+		rt := unitRoute(h, "console")
+		rt.Caps = "port:25"
+		routes = append(routes, rt)
+	}
+	reg := openReg(t, routes...)
+
+	if err := capabilityPass(reg, optDir, o); err != nil {
+		t.Fatal(err)
+	}
+	// b sorts later, so CheckClaims refuses it and nothing is written for it.
+	if _, sock := readDropIns(t, o, "b.example.com"); sock != "" {
+		t.Fatalf("b.example.com socket drop-in = %q, want nothing written for a refused route", sock)
+	}
+	got, err := reg.Get("b.example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := filepath.Join(o.StateRoot, "b.example.com", "console.db")
+	if got.DBPath != want {
+		t.Errorf("DBPath = %q, want %q — a capability refusal is not a reason to stop replicating data", got.DBPath, want)
 	}
 }
