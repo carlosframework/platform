@@ -9,6 +9,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -621,4 +622,92 @@ func withCapturedStdout(t *testing.T, buf *bytes.Buffer, fn func()) {
 	fn()
 	w.Close()
 	<-done
+}
+
+// TestAdoptRefusesTheVersionWhenAManifestDeclaresAnUnknownName is the
+// fail-closed direction, and it is the test that matters most in this task.
+//
+// The manifest bytes are written DIRECTLY to the store, bypassing Ship — that
+// is exactly what a newer platform binary would leave behind after shipping a
+// release declaring a capability this binary has never heard of. The box's
+// answer must be to refuse the VERSION: nothing staged, the live symlink
+// unmoved, one printed line naming the capability and the fix. The box keeps
+// serving what it has, which for a daemon is the safe direction; the
+// alternative — materializing a unit that is missing something the app says
+// it needs, and looking healthy — is the config-that-lies failure mode this
+// whole design exists to avoid.
+func TestAdoptRefusesTheVersionWhenAManifestDeclaresAnUnknownName(t *testing.T) {
+	s := NewDirStore(t.TempDir())
+	ctx := context.Background()
+	priv, pub := testKeys(t)
+	opt := t.TempDir()
+	reg := testRegistry(t)
+
+	// The box is up and running on v1.
+	shipRelease(t, s, "bab", "myapp", "v1", adoptPlatform, []byte("good"))
+	if err := StageArtifact(opt, "bab", "v1", "myapp", []byte("good")); err != nil {
+		t.Fatal(err)
+	}
+	addRoute(t, reg, "h.example.com", "myapp", "canary/x", false)
+	if err := PointLive(opt, "h.example.com", "bab", "v1", "myapp"); err != nil {
+		t.Fatal(err)
+	}
+
+	// v2 ships and the channel moves onto it while it is still a manifest this
+	// binary understands...
+	body := []byte("newer")
+	shipRelease(t, s, "bab", "myapp", "v2", adoptPlatform, body)
+	if err := Promote(ctx, s, priv, "bab", "myapp", "canary/x", "v2"); err != nil {
+		t.Fatalf("Promote v2: %v", err)
+	}
+	// ...and is then replaced by the bytes a NEWER binary would have written:
+	// same artifacts, same sha, plus a capability from a vocabulary this
+	// binary does not have.
+	key := ManifestKey("bab", "myapp", "v2")
+	_, etag, err := s.Get(ctx, key)
+	if err != nil {
+		t.Fatalf("read v2 manifest: %v", err)
+	}
+	future := []byte(`{
+  "schema": 1,
+  "app": "myapp",
+  "version": "v2",
+  "kind": "binary",
+  "artifacts": { "` + adoptPlatform + `": { "file": "` + adoptPlatform + `", "sha256": "` + etagOf(body) + `", "size": ` + strconv.Itoa(len(body)) + ` } },
+  "capabilities": { "v": 1, "daemon": true, "gpu": true }
+}`)
+	if _, err := s.Put(ctx, key, future, etag); err != nil {
+		t.Fatalf("replace v2 manifest: %v", err)
+	}
+
+	var out bytes.Buffer
+	var restarted []string
+	withCapturedStdout(t, &out, func() {
+		if err := Pass(ctx, reg, s, pub, opt, func(h string) error {
+			restarted = append(restarted, h)
+			return nil
+		}); err != nil {
+			t.Fatalf("Pass: %v", err)
+		}
+	})
+
+	if v, _ := LiveVersion(opt, "h.example.com"); v != "v1" {
+		t.Fatalf("live = %q, want v1 — the box must keep serving what it has", v)
+	}
+	if _, err := os.Stat(VersionPath(opt, "bab", "v2", "myapp")); !os.IsNotExist(err) {
+		t.Fatalf("v2 was staged (stat err = %v); a refused version must never reach disk", err)
+	}
+	if len(restarted) != 0 {
+		t.Fatalf("restarted = %v, want none", restarted)
+	}
+	if rt, _ := reg.Get("h.example.com"); rt == nil || rt.Version == "v2" {
+		t.Fatalf("registry recorded v2 as adopted: %+v", rt)
+	}
+	line := out.String()
+	if !strings.Contains(line, "gpu") {
+		t.Fatalf("printed %q, want a line naming the capability", line)
+	}
+	if !strings.Contains(line, "update the platform binary") {
+		t.Fatalf("printed %q, want a line naming the fix", line)
+	}
 }
