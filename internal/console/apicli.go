@@ -186,6 +186,13 @@ func (s *Server) handleAPIPromote(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	// Keyed on the TOKEN, not the client IP (design §3): a token is the
+	// natural principal for a write a bearer credential is already
+	// authenticating, the same choice handleCLINewAccount makes.
+	if !s.cli.write.allow(hashToken(bearer(r)), time.Now()) {
+		jsonError(w, http.StatusTooManyRequests, "too many requests — wait a minute and try again")
+		return
+	}
 	if s.cfg.Key == nil {
 		jsonError(w, http.StatusServiceUnavailable,
 			"no signing key on this host — the console is running read-only")
@@ -248,12 +255,27 @@ func (s *Server) handleAPIPromote(w http.ResponseWriter, r *http.Request) {
 
 // handleAPIRollback answers `carlos rollback`: the CLI's write door onto the
 // same swap-to-previous-version primitive as the console's own rollback
-// button (handleRollback, server.go). No rung gate here, matching the
-// browser door — rolling back never climbs the ladder, so nothing about
-// maturity has a say over it.
+// button (handleRollback, server.go). Below stable there is no rung gate,
+// matching the browser door — rolling back never climbs the ladder, so
+// nothing about maturity has a say over it.
+//
+// Stable is the one exception, and it is Paul's ruling (2026-08-03): a
+// rollback that lands on stable puts a build in front of every user of the
+// app exactly as a promotion onto it would (§8's no-stable blast radius
+// governs regardless of which verb got there), so it is refused with the
+// SAME byte-identical 403 handleAPIPromote gives stable — before
+// release.Rollback is ever called, and before the channel's current pointer
+// is even read, so the refusal cannot vary with what that pointer contains.
 func (s *Server) handleAPIRollback(w http.ResponseWriter, r *http.Request) {
 	addr, acct, app, ok := s.apiAccountApp(w, r)
 	if !ok {
+		return
+	}
+	// Keyed on the TOKEN, not the client IP (design §3): a token is the
+	// natural principal for a write a bearer credential is already
+	// authenticating, the same choice handleCLINewAccount makes.
+	if !s.cli.write.allow(hashToken(bearer(r)), time.Now()) {
+		jsonError(w, http.StatusTooManyRequests, "too many requests — wait a minute and try again")
 		return
 	}
 	if s.cfg.Key == nil {
@@ -270,6 +292,13 @@ func (s *Server) handleAPIRollback(w http.ResponseWriter, r *http.Request) {
 	channel := strings.TrimSpace(req.Channel)
 	if !release.ValidChannel(channel) {
 		jsonError(w, http.StatusBadRequest, "invalid channel name")
+		return
+	}
+	if rung, _ := release.Rung(channel); rung == release.RungStable {
+		writeJSON(w, http.StatusForbidden, map[string]string{
+			"error":       "stable needs a passkey — finish in the console",
+			"console_url": s.cfg.Origin + "/a/" + url.PathEscape(acct.Sqid) + "/apps/" + url.PathEscape(app),
+		})
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)

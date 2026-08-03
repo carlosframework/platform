@@ -440,6 +440,14 @@ func TestAPIPromoteStableRefused(t *testing.T) {
 	if !strings.Contains(outO, "passkey") {
 		t.Fatalf("stable refusal = %q, want it to name the passkey requirement", outO)
 	}
+	// The refusal must be true, not just spoken: neither call may have moved
+	// the rung gate to a spot where PromoteOnLadder ran first and the 403 was
+	// merely decorative. If a future edit reordered the gate below
+	// PromoteOnLadder, this is what would catch it — the test above would
+	// still pass on status and body alone.
+	if _, err := release.Channel(context.Background(), fx.rel, fx.pub, release.OpsAccount, "titogo", "stable"); err == nil {
+		t.Fatalf("stable channel exists after two refused promotions, want it absent")
+	}
 }
 
 // TestAPIPromoteNoKey: a read-only deployment (no signing key) refuses every
@@ -533,20 +541,21 @@ func TestAPIPromoteNoHotfix(t *testing.T) {
 	shipVersion(t, fx, "titogo", "abc1234")
 	token := cliToken(t, fx, "paul@keymail.dev", "code-promote-nohotfix")
 
-	// "beta/x" is on no rung yet (nothing has promoted it there), so this is
-	// the ladder's plain refusal, sent alongside a hotfix:true the handler
-	// must never act on.
+	// abc1234 is on no rung yet (nothing has promoted it there), so promoting
+	// straight to "beta" is the ladder-ORDERING refusal (beta is entered from
+	// edge only) — not the "not a rung" arm a nested non-canary segment like
+	// "beta/x" would hit instead. hotfix:true rides along and must be inert.
 	status, out := postJSON(t, fx.ts.URL+"/api/cli/apps/bab/titogo/promote",
-		map[string]any{"version": "abc1234", "channel": "beta/x", "hotfix": true}, token)
+		map[string]any{"version": "abc1234", "channel": "beta", "hotfix": true}, token)
 	if status != http.StatusConflict {
 		t.Fatalf("ladder-skip promote with hotfix:true = %d %v, want 409 (hotfix must be inert)", status, out)
 	}
-	if !strings.Contains(str(t, out, "error"), "rung") {
-		t.Fatalf("ladder-skip error = %q, want the ladder's own refusal text", str(t, out, "error"))
+	if !strings.Contains(str(t, out, "error"), "beta is entered from edge only") {
+		t.Fatalf("ladder-skip error = %q, want the ladder-ordering refusal text", str(t, out, "error"))
 	}
 	// And the pointer must not exist — the promotion truly never happened.
-	if _, err := release.Channel(context.Background(), fx.rel, fx.pub, release.OpsAccount, "titogo", "beta/x"); err == nil {
-		t.Fatalf("beta/x channel exists after a refused promotion, want it absent")
+	if _, err := release.Channel(context.Background(), fx.rel, fx.pub, release.OpsAccount, "titogo", "beta"); err == nil {
+		t.Fatalf("beta channel exists after a refused promotion, want it absent")
 	}
 }
 
@@ -599,5 +608,49 @@ func TestAPIRollbackHappy(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("events = %v, want a rollback row whose detail names the CLI", events)
+	}
+}
+
+// TestAPIRollbackStableRefused: Paul's ruling (2026-08-03) — a rollback that
+// would land on stable is refused with the SAME byte-identical 403 as a
+// stable promote, for a member token and an owner token alike, and the
+// pointer it would have touched is left exactly as it was.
+func TestAPIRollbackStableRefused(t *testing.T) {
+	fx := newConsoleFixture(t)
+	now := time.Now()
+	if _, err := fx.st.CreateAppIn(OpsAccountID, "titogo", "paul@keymail.dev", now); err != nil {
+		t.Fatal(err)
+	}
+	shipVersion(t, fx, "titogo", "abc1234")
+	shipVersion(t, fx, "titogo", "def5678")
+	// A stable channel with a real history to roll back to — so a refusal
+	// that let the rollback through would be visible in what "stable" points
+	// at afterwards, not just in a channel that never existed.
+	seedChannel(t, fx, "titogo", "stable", "abc1234")
+	seedChannel(t, fx, "titogo", "stable", "def5678")
+	if err := fx.st.AddMember(OpsAccountID, "alice@keymail.dev", RoleMember, now); err != nil {
+		t.Fatal(err)
+	}
+	owner := cliToken(t, fx, "paul@keymail.dev", "code-rollback-stable-owner")
+	member := cliToken(t, fx, "alice@keymail.dev", "code-rollback-stable-member")
+
+	body := map[string]string{"channel": "stable"}
+	statusO, outO := postRaw(t, fx.ts.URL+"/api/cli/apps/bab/titogo/rollback", body, owner)
+	statusM, outM := postRaw(t, fx.ts.URL+"/api/cli/apps/bab/titogo/rollback", body, member)
+	if statusO != http.StatusForbidden || statusM != http.StatusForbidden {
+		t.Fatalf("stable rollback = owner %d, member %d, want both 403", statusO, statusM)
+	}
+	if outO != outM {
+		t.Fatalf("stable rollback refusal not byte-identical:\nowner:  %q\nmember: %q", outO, outM)
+	}
+	wantURL := fx.ts.URL + "/a/bab/apps/titogo"
+	if !strings.Contains(outO, wantURL) {
+		t.Fatalf("stable rollback refusal = %q, want console_url %q", outO, wantURL)
+	}
+	if !strings.Contains(outO, "passkey") {
+		t.Fatalf("stable rollback refusal = %q, want it to name the passkey requirement", outO)
+	}
+	if cp := fx.channelVersion(t, "titogo", "stable"); cp.Version != "def5678" {
+		t.Fatalf("stable channel after two refused rollbacks = %q, want def5678 (unchanged)", cp.Version)
 	}
 }

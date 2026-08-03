@@ -74,7 +74,9 @@ semantics — a hand-written request meets exactly the checks a button does:
   this slice — a recorded ladder bypass is an operator act, and operators
   have direct mode.
 - `POST /api/cli/apps/{account}/{app}/rollback` — body {channel}. Mirrors
-  the browser rollback door (rollback never bakes).
+  the browser rollback door (rollback never bakes); stable is refused with
+  the same 403 as promote (Paul's ruling 2026-08-03 — §8's no-stable blast
+  radius governs).
 
 ## §3 Authorization and refusal order
 
