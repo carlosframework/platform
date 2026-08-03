@@ -55,7 +55,7 @@ illustration assets; stat tiles/dashboard band (not in §9's list);
 titogo's cornflower skin (we keep rastrillo's ink-on-paper +
 iron-gall violet tokens).
 
-## 3. New partials (12)
+## 3. New partials (13)
 
 Data keys follow the List slice's conventions: strings the app supplies
 (translated by the app), `dict`/`list` composition, one partial per
@@ -126,7 +126,9 @@ file except trivially colocated pairs.
     `CancelLabel`), the ← return
     link (`Href`, `Label`), and the two one-line status/error paragraphs
     (`role="status"` / `role="alert"`). Cancel renders before the
-    submit button visually (`order: -1`) regardless of source order.
+    submit button in the DOM, so visual order, DOM order, and tab order
+    all agree — an earlier `order: -1` visual-only flip was rejected in
+    review as a WCAG 2.4.3 focus-order hazard.
 
 Also new in the root package: vendored Lucide icon constants the
 partials and idioms need — `kebab` (ellipsis-vertical), `x`, `info`,
