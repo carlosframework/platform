@@ -109,6 +109,27 @@ origin), expires in 90 days, and is listed with a revoke button at
     carlos auth whoami                       # who this terminal is, per the console
     carlos auth logout                       # revokes the token, then forgets it
 
+**Shipping from a logged-in laptop.** Once you're logged in, `ship`,
+`promote`, `rollback` and `channels` speak through the console instead of the
+bucket directly — no `CARLOS_DEPLOYMENT_BUCKET`/`_DIR` on a developer's
+machine at all:
+
+    carlos ship -app blog -version $(git rev-parse --short HEAD) -target linux-arm64 blog-linux-arm64
+    carlos promote -app blog abc1234 canary/my-branch
+    carlos channels -app blog
+
+Canary and edge promote exactly as before; **promoting onto `stable` is
+refused** — the console names itself in the refusal, because moving `stable`
+needs a passkey step-up only a browser can do. Finish it at the URL the
+refusal prints.
+
+CI and operators keep the existing path unchanged: set
+`CARLOS_DEPLOYMENT_BUCKET` (or `_DIR`) and every verb goes straight at the
+bucket, exactly as before — logging in is for a human at a laptop, never a box
+or a pipeline. Note the modes carry different authority: a scoped
+`CARLOS_RELEASE_KEY` constrains the direct path only — in API mode it is
+ignored and your console membership (plus the rung gates) is what decides.
+
 **On a box, or in CI, don't log in.** There is no browser and no human, and a
 long-lived token sitting on a box is a standing credential nobody is watching.
 Name the owner outright instead — it needs no identity of its own and takes

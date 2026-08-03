@@ -1,0 +1,1243 @@
+// Tests for API mode resolution and the console API client the other CLI
+// verbs (Task 5) build on: which mode the CLI is in (direct bucket access or
+// through a console it holds a credential for), and the four calls a session
+// in API mode can make.
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"flag"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/carlosframework/platform/internal/edge"
+	"github.com/carlosframework/platform/internal/release"
+)
+
+// captureStdout swaps the package-level stdout var (cli.go — the seam the
+// four API-aware verbs print through) for a buffer, restoring it on cleanup.
+// log.Fatal paths are untouched by this seam on purpose — those still exit
+// the process, exactly as before.
+func captureStdout(t *testing.T) *bytes.Buffer {
+	t.Helper()
+	var buf bytes.Buffer
+	orig := stdout
+	stdout = &buf
+	t.Cleanup(func() { stdout = orig })
+	return &buf
+}
+
+// clearDeploymentEnv ensures none of the three env vars resolveMode/pick
+// read leak in from the process running the test binary — resolveMode must
+// see a clean slate to make its own env check meaningful, and CARLOS_CONSOLE
+// left set would silently change which pick() branch a "" -console flag
+// takes.
+func clearDeploymentEnv(t *testing.T) {
+	t.Helper()
+	t.Setenv("CARLOS_DEPLOYMENT_BUCKET", "")
+	t.Setenv("CARLOS_DEPLOYMENT_DIR", "")
+	t.Setenv("CARLOS_CONSOLE", "")
+}
+
+func TestResolveModeDirectWins(t *testing.T) {
+	useTempCredentials(t)
+	clearDeploymentEnv(t)
+	t.Setenv("CARLOS_DEPLOYMENT_BUCKET", "some-bucket")
+
+	// A credential is present too — direct mode must win regardless, since a
+	// box can be both logged in and configured for direct bucket access, and
+	// existing direct-mode behaviour must not change out from under it.
+	f, _ := loadCredentials()
+	f.put(credential{Console: "https://a.example", Address: "a@keymail.dev", Token: "t1", ExpiresAt: time.Now().Add(time.Hour)})
+	if err := f.save(); err != nil {
+		t.Fatal(err)
+	}
+
+	sess, err := resolveMode("")
+	if err != nil || sess != nil {
+		t.Fatalf("resolveMode with CARLOS_DEPLOYMENT_BUCKET set = (%+v, %v), want (nil, nil)", sess, err)
+	}
+}
+
+func TestResolveModeDirWins(t *testing.T) {
+	useTempCredentials(t)
+	clearDeploymentEnv(t)
+	t.Setenv("CARLOS_DEPLOYMENT_DIR", t.TempDir())
+
+	sess, err := resolveMode("")
+	if err != nil || sess != nil {
+		t.Fatalf("resolveMode with CARLOS_DEPLOYMENT_DIR set = (%+v, %v), want (nil, nil)", sess, err)
+	}
+}
+
+func TestResolveModeAPI(t *testing.T) {
+	useTempCredentials(t)
+	clearDeploymentEnv(t)
+
+	f, _ := loadCredentials()
+	f.put(credential{Console: "https://a.example", Address: "a@keymail.dev", Token: "t1", ExpiresAt: time.Now().Add(time.Hour)})
+	if err := f.save(); err != nil {
+		t.Fatal(err)
+	}
+
+	sess, err := resolveMode("")
+	if err != nil {
+		t.Fatalf("resolveMode: %v", err)
+	}
+	if sess == nil {
+		t.Fatal("resolveMode with one credential = nil session, want one")
+	}
+	if sess.console != "https://a.example" {
+		t.Fatalf("session console = %q, want https://a.example", sess.console)
+	}
+	if sess.address != "a@keymail.dev" {
+		t.Fatalf("session address = %q, want a@keymail.dev", sess.address)
+	}
+	if sess.c == nil {
+		t.Fatal("session has no console client")
+	}
+}
+
+func TestResolveModeNothing(t *testing.T) {
+	useTempCredentials(t)
+	clearDeploymentEnv(t)
+
+	sess, err := resolveMode("")
+	if sess != nil {
+		t.Fatalf("resolveMode with nothing configured = %+v, want nil session", sess)
+	}
+	if err == nil {
+		t.Fatal("resolveMode with nothing configured must error")
+	}
+	if !strings.Contains(err.Error(), "CARLOS_DEPLOYMENT_BUCKET") {
+		t.Fatalf("error %q does not mention CARLOS_DEPLOYMENT_BUCKET", err)
+	}
+	if !strings.Contains(err.Error(), "carlos auth login") {
+		t.Fatalf("error %q does not mention carlos auth login", err)
+	}
+}
+
+// TestResolveModeExpiredCredentialOnly pins the minor fix: a credential that
+// EXISTS but has expired is a different situation from nothing configured at
+// all, and deserves a message that says so instead of offering to set up
+// direct mode from scratch.
+func TestResolveModeExpiredCredentialOnly(t *testing.T) {
+	useTempCredentials(t)
+	clearDeploymentEnv(t)
+
+	f, _ := loadCredentials()
+	f.put(credential{Console: "https://a.example", Address: "a@keymail.dev", Token: "t1", ExpiresAt: time.Now().Add(-time.Hour)})
+	if err := f.save(); err != nil {
+		t.Fatal(err)
+	}
+
+	sess, err := resolveMode("")
+	if sess != nil {
+		t.Fatalf("resolveMode with only an expired credential = %+v, want nil session", sess)
+	}
+	if err == nil {
+		t.Fatal("resolveMode with only an expired credential must error")
+	}
+	if !strings.Contains(err.Error(), "https://a.example") {
+		t.Fatalf("error %q does not name the expired console", err)
+	}
+	if !strings.Contains(err.Error(), "expired") {
+		t.Fatalf("error %q does not say the credential expired", err)
+	}
+	if !strings.Contains(err.Error(), "carlos auth login") {
+		t.Fatalf("error %q does not name the fix", err)
+	}
+	if strings.Contains(err.Error(), "CARLOS_DEPLOYMENT_BUCKET") {
+		t.Fatalf("error %q wrongly offers direct mode for an expired (not absent) credential", err)
+	}
+}
+
+// TestResolveModeConsoleFlagRefusedWithStoreEnv pins the design ruling from
+// the review round (2026-08-03): an explicit -console alongside a store env
+// is refused outright, rather than silently winning as direct mode with
+// -console quietly ignored — the spec's "the two modes never mix in one
+// invocation" intent (§1) would otherwise be violated invisibly. Both store
+// env vars are checked; a BARE env with no -console still wins silently,
+// unchanged (already pinned by TestResolveModeDirectWins/TestResolveModeDirWins,
+// both of which call resolveMode("")).
+func TestResolveModeConsoleFlagRefusedWithStoreEnv(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		envVar string
+	}{
+		{"bucket", "CARLOS_DEPLOYMENT_BUCKET"},
+		{"dir", "CARLOS_DEPLOYMENT_DIR"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			useTempCredentials(t)
+			clearDeploymentEnv(t)
+			t.Setenv(tc.envVar, "something")
+
+			sess, err := resolveMode("https://a.example")
+			if sess != nil {
+				t.Fatalf("resolveMode with -console AND %s set = %+v, want nil session", tc.envVar, sess)
+			}
+			if err == nil {
+				t.Fatalf("resolveMode with -console AND %s set must error", tc.envVar)
+			}
+			if !strings.Contains(err.Error(), "-console") {
+				t.Fatalf("error %q does not mention -console", err)
+			}
+			if !strings.Contains(err.Error(), tc.envVar) {
+				t.Fatalf("error %q does not mention %s", err, tc.envVar)
+			}
+		})
+	}
+}
+
+func newTestSession(base string) *apiSession {
+	return &apiSession{c: newConsoleClient(base, "cli-token"), console: base, address: "a@keymail.dev"}
+}
+
+// TestAPISessionShipMultipart pins the wire shape handleAPIShip
+// (internal/console/apicli.go) requires: bearer auth, the meta part first
+// with exact JSON, then artifact parts in map-key-sorted order (so the wire
+// bytes are deterministic instead of depending on map iteration order).
+func TestAPISessionShipMultipart(t *testing.T) {
+	var gotAuth string
+	var partNames []string
+	var metaBody string
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth = r.Header.Get("Authorization")
+		mr, err := r.MultipartReader()
+		if err != nil {
+			t.Errorf("request was not multipart: %v", err)
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		for {
+			part, err := mr.NextPart()
+			if err == io.EOF {
+				break
+			}
+			if err != nil {
+				t.Errorf("reading part: %v", err)
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			b, err := io.ReadAll(part)
+			if err != nil {
+				t.Errorf("reading part body: %v", err)
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			if part.FormName() == "meta" {
+				metaBody = string(b)
+			}
+			partNames = append(partNames, part.FormName())
+		}
+		w.WriteHeader(http.StatusCreated)
+		json.NewEncoder(w).Encode(map[string]any{
+			"result": "shipped", "version": "1.2.3", "artifacts": map[string]any{},
+		})
+	}))
+	defer ts.Close()
+
+	dir := t.TempDir()
+	fileA := filepath.Join(dir, "a.bin")
+	fileB := filepath.Join(dir, "b.bin")
+	if err := os.WriteFile(fileA, []byte("aaa"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(fileB, []byte("bbb"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	s := newTestSession(ts.URL)
+	res, err := s.ship(context.Background(), "acct", "app", "1.2.3", "binary", map[string]string{
+		"zeta-amd64":  fileB,
+		"alpha-amd64": fileA,
+	})
+	if err != nil {
+		t.Fatalf("ship: %v", err)
+	}
+	if res.NoOp {
+		t.Fatal("a fresh (201) ship must not report NoOp")
+	}
+	if gotAuth != "Bearer cli-token" {
+		t.Fatalf("Authorization header = %q, want %q", gotAuth, "Bearer cli-token")
+	}
+	if want := `{"version":"1.2.3","kind":"binary"}`; metaBody != want {
+		t.Fatalf("meta part = %q, want %q", metaBody, want)
+	}
+	wantOrder := []string{"meta", "alpha-amd64", "zeta-amd64"}
+	if len(partNames) != len(wantOrder) {
+		t.Fatalf("part names = %v, want %v", partNames, wantOrder)
+	}
+	for i := range wantOrder {
+		if partNames[i] != wantOrder[i] {
+			t.Fatalf("part order = %v, want %v", partNames, wantOrder)
+		}
+	}
+}
+
+// TestAPISessionShipNoOp pins handleAPIShip's identical-reship response
+// exactly as apicli.go sends it: still "result": "shipped" — 200 rather
+// than 201 is the ONLY signal that nothing new was written, so NoOp must be
+// keyed off status, not the result string.
+func TestAPISessionShipNoOp(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mr, err := r.MultipartReader()
+		if err != nil {
+			t.Errorf("request was not multipart: %v", err)
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		for {
+			_, err := mr.NextPart()
+			if err == io.EOF {
+				break
+			}
+			if err != nil {
+				t.Errorf("reading part: %v", err)
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+		}
+		w.WriteHeader(http.StatusOK)
+		json.NewEncoder(w).Encode(map[string]any{
+			"result": "shipped", "version": "1.2.3", "artifacts": map[string]any{},
+		})
+	}))
+	defer ts.Close()
+
+	dir := t.TempDir()
+	file := filepath.Join(dir, "a.bin")
+	if err := os.WriteFile(file, []byte("aaa"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s := newTestSession(ts.URL)
+	res, err := s.ship(context.Background(), "acct", "app", "1.2.3", "binary", map[string]string{"alpha-amd64": file})
+	if err != nil {
+		t.Fatalf("ship: %v", err)
+	}
+	if !res.NoOp {
+		t.Fatalf("ship result = %+v, want NoOp true for a 200 identical re-ship", res)
+	}
+}
+
+func TestAPISessionShipErrorSurfacesServerMessage(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusConflict)
+		json.NewEncoder(w).Encode(map[string]string{
+			"error": "version 1.2.3 was already shipped with different content",
+		})
+	}))
+	defer ts.Close()
+
+	dir := t.TempDir()
+	file := filepath.Join(dir, "a.bin")
+	if err := os.WriteFile(file, []byte("aaa"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s := newTestSession(ts.URL)
+	_, err := s.ship(context.Background(), "acct", "app", "1.2.3", "binary", map[string]string{"alpha-amd64": file})
+	if err == nil || !strings.Contains(err.Error(), "already shipped with different content") {
+		t.Fatalf("ship error = %v, want the server's conflict message", err)
+	}
+}
+
+// TestAPISessionShipSurvivesSlowServer is the CRITICAL fix's proof: a slow
+// server holds the connection open longer than an old-style absolute client
+// Timeout would tolerate, but well within ship's own generous context.
+// shipHTTPClientTimeout (auth.go) is the injectable seam that lets both
+// halves of the point run fast, without an actual multi-minute sleep:
+// shrunk to a few milliseconds, the request fails exactly the way the
+// pre-fix code (which reused the JSON verbs' 30s-Timeout client) would have
+// on a real large upload; restored to its production zero value, the same
+// slow server succeeds because only the context bounds the request.
+func TestAPISessionShipSurvivesSlowServer(t *testing.T) {
+	t.Run("an absolute client Timeout fails against a slow server", func(t *testing.T) {
+		release := make(chan struct{})
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			<-release
+			io.Copy(io.Discard, r.Body)
+			w.WriteHeader(http.StatusCreated)
+			json.NewEncoder(w).Encode(map[string]any{"result": "shipped", "version": "1.2.3", "artifacts": map[string]any{}})
+		}))
+		defer func() {
+			close(release)
+			ts.Close()
+		}()
+
+		dir := t.TempDir()
+		file := filepath.Join(dir, "a.bin")
+		if err := os.WriteFile(file, []byte("aaa"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		s := newTestSession(ts.URL)
+
+		old := shipHTTPClientTimeout
+		shipHTTPClientTimeout = 30 * time.Millisecond
+		defer func() { shipHTTPClientTimeout = old }()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_, err := s.ship(ctx, "acct", "app", "1.2.3", "binary", map[string]string{"alpha-amd64": file})
+		if err == nil {
+			t.Fatal("ship with a tiny absolute client Timeout against a slow-to-answer server must fail")
+		}
+	})
+
+	t.Run("no absolute timeout survives the same slow server", func(t *testing.T) {
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			time.Sleep(150 * time.Millisecond) // longer than the tiny timeout above; well inside ship's context
+			io.Copy(io.Discard, r.Body)
+			w.WriteHeader(http.StatusCreated)
+			json.NewEncoder(w).Encode(map[string]any{"result": "shipped", "version": "1.2.3", "artifacts": map[string]any{}})
+		}))
+		defer ts.Close()
+
+		dir := t.TempDir()
+		file := filepath.Join(dir, "a.bin")
+		if err := os.WriteFile(file, []byte("aaa"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		s := newTestSession(ts.URL)
+		// shipHTTPClientTimeout is back at its zero production default here
+		// (the sibling subtest above restored it) — only the context bounds
+		// this call.
+		res, err := s.ship(context.Background(), "acct", "app", "1.2.3", "binary", map[string]string{"alpha-amd64": file})
+		if err != nil {
+			t.Fatalf("ship against a slow-but-healthy server = %v, want success", err)
+		}
+		if res.NoOp {
+			t.Fatal("a fresh (201) ship must not report NoOp")
+		}
+	})
+}
+
+// TestAPISessionStableRefusal pins handleAPIPromote's 403 shape: the CLI
+// never resolves stable itself — it surfaces the console's own error AND the
+// console_url it hands back, because do() only keeps the bare "error"
+// string and a promote() caller needs the link too.
+func TestAPISessionStableRefusal(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+		json.NewEncoder(w).Encode(map[string]string{
+			"error":       "stable needs a passkey — finish in the console",
+			"console_url": "http://x/a/b",
+		})
+	}))
+	defer ts.Close()
+
+	s := newTestSession(ts.URL)
+	_, err := s.promote(context.Background(), "acct", "app", "1.2.3", "canary")
+	if err == nil {
+		t.Fatal("promote against a stable refusal must error")
+	}
+	if !strings.Contains(err.Error(), "http://x/a/b") {
+		t.Fatalf("promote error %q does not contain the console_url", err)
+	}
+	if !strings.Contains(err.Error(), "passkey") {
+		t.Fatalf("promote error %q does not contain the console's refusal text", err)
+	}
+}
+
+func TestAPISessionRollbackStableRefusal(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+		json.NewEncoder(w).Encode(map[string]string{
+			"error":       "stable needs a passkey — finish in the console",
+			"console_url": "http://x/a/b",
+		})
+	}))
+	defer ts.Close()
+
+	s := newTestSession(ts.URL)
+	err := s.rollback(context.Background(), "acct", "app", "stable")
+	if err == nil || !strings.Contains(err.Error(), "http://x/a/b") {
+		t.Fatalf("rollback error = %v, want it to contain the console_url", err)
+	}
+}
+
+func TestAPISessionPromoteSuccess(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer cli-token" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		var req struct{ Version, Channel string }
+		json.NewDecoder(r.Body).Decode(&req)
+		if req.Version != "1.2.3" || req.Channel != "canary/a" {
+			t.Errorf("promote body = %+v", req)
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		json.NewEncoder(w).Encode(map[string]any{"result": "promoted", "from": "", "to": "canary"})
+	}))
+	defer ts.Close()
+
+	s := newTestSession(ts.URL)
+	res, err := s.promote(context.Background(), "acct", "app", "1.2.3", "canary/a")
+	if err != nil {
+		t.Fatalf("promote: %v", err)
+	}
+	if res.NoOp {
+		t.Fatal(`promote result = NoOp true, want false for a "promoted" result`)
+	}
+}
+
+// TestAPISessionPromoteNoOp pins the noop-parity fix: PromoteOnLadder
+// already found this version on this channel, and handleAPIPromote answers
+// {"result": "noop"} (still 200) — promote() must report that as NoOp true
+// rather than folding it into an ordinary success indistinguishable from an
+// actual promotion.
+func TestAPISessionPromoteNoOp(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		json.NewEncoder(w).Encode(map[string]any{"result": "noop"})
+	}))
+	defer ts.Close()
+
+	s := newTestSession(ts.URL)
+	res, err := s.promote(context.Background(), "acct", "app", "1.2.3", "canary/a")
+	if err != nil {
+		t.Fatalf("promote: %v", err)
+	}
+	if !res.NoOp {
+		t.Fatalf(`promote result = %+v, want NoOp true for a "noop" result`, res)
+	}
+}
+
+// TestAPISessionPromoteUnshippedVersionSurfacesServerText pins the
+// IMPORTANT fix: a 404 with a real JSON diagnosis (an unshipped version,
+// handleAPIPromote's release.GetManifest check) must reach the caller
+// verbatim, not be swallowed into the generic membership message that only
+// belongs to apiAccountApp's gate.
+func TestAPISessionPromoteUnshippedVersionSurfacesServerText(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+		json.NewEncoder(w).Encode(map[string]string{
+			"error": "Version 9.9.9 is not a shipped release of app.",
+		})
+	}))
+	defer ts.Close()
+
+	s := newTestSession(ts.URL)
+	_, err := s.promote(context.Background(), "acct", "app", "9.9.9", "canary/a")
+	if err == nil || !strings.Contains(err.Error(), "not a shipped release") {
+		t.Fatalf("promote 404 with a JSON diagnosis = %v, want the server's own text", err)
+	}
+	if strings.Contains(err.Error(), "check -account and -app") {
+		t.Fatalf("promote 404 with a real diagnosis must not be replaced by the membership message: %v", err)
+	}
+}
+
+// TestAPISessionPromoteAccountGateNotFound is the companion case: the SAME
+// 404 status, but apiAccountApp's gate (an unknown account/app or one the
+// caller doesn't belong to) — a text/plain http.NotFound body with no
+// "error" field at all — must still get the generic membership message.
+func TestAPISessionPromoteAccountGateNotFound(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.NotFound(w, r)
+	}))
+	defer ts.Close()
+
+	s := newTestSession(ts.URL)
+	_, err := s.promote(context.Background(), "nope", "app", "1.2.3", "canary/a")
+	if err == nil || !strings.Contains(err.Error(), "not found") || !strings.Contains(err.Error(), "-account") {
+		t.Fatalf("promote against the account/app gate 404 = %v, want the membership message", err)
+	}
+}
+
+// TestAPISessionChannelsNotFound pins the 404 case the parent task called
+// out specifically: apiAccountApp's gate answers http.NotFound, a
+// text/plain body, not JSON — the client must not choke on that and must
+// leave the caller with a sane, actionable message instead of the raw
+// "404 page not found" body.
+func TestAPISessionChannelsNotFound(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.NotFound(w, r)
+	}))
+	defer ts.Close()
+
+	s := newTestSession(ts.URL)
+	_, err := s.channels(context.Background(), "nope", "app")
+	if err == nil {
+		t.Fatal("channels against a 404 must error")
+	}
+	if !strings.Contains(err.Error(), "not found") || !strings.Contains(err.Error(), "-account") {
+		t.Fatalf("channels 404 error = %q, want a message naming -account/-app", err)
+	}
+}
+
+func TestAPISessionChannels(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		json.NewEncoder(w).Encode(map[string]any{
+			"channels": []map[string]any{
+				{"channel": "canary/a", "version": "1.2.3", "promoted_at": "2026-08-03T00:00:00Z", "rung": "canary"},
+				{"channel": "broken", "error": "signature mismatch"},
+			},
+		})
+	}))
+	defer ts.Close()
+
+	s := newTestSession(ts.URL)
+	chans, err := s.channels(context.Background(), "acct", "app")
+	if err != nil {
+		t.Fatalf("channels: %v", err)
+	}
+	if len(chans) != 2 {
+		t.Fatalf("channels = %+v, want 2 rows", chans)
+	}
+	if chans[0].Channel != "canary/a" || chans[0].Version != "1.2.3" || chans[0].Rung != "canary" {
+		t.Fatalf("row 0 = %+v", chans[0])
+	}
+	if chans[1].Channel != "broken" || chans[1].Err != "signature mismatch" {
+		t.Fatalf("row 1 = %+v", chans[1])
+	}
+}
+
+// ---- Task 5: the four verbs wired to resolveMode --------------------------
+
+// loginTo saves one live credential for origin/address and returns it, so a
+// verb-level test can log in without going through `carlos auth login`.
+func loginTo(t *testing.T, origin, address string) {
+	t.Helper()
+	f, err := loadCredentials()
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.put(credential{Console: origin, Address: address, Token: "cli-token", ExpiresAt: time.Now().Add(time.Hour)})
+	if err := f.save(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// apiTestAccount is the -account value every API-mode verb test below uses.
+// Deliberately NOT sqid-shaped and not "ops": every prior round of these
+// tests happened to pass an -account value ("acct") that resolveAccount
+// would have resolved WITHOUT error had it wrongly been called (release.
+// ValidAccount("acct") happens to be true, so a stray resolveAccount call
+// would have silently "worked" and gone unnoticed). "vickys-team" fails
+// that same check, so a regression that starts calling acctOf()/
+// resolveAccount in API mode again is loud (log.Fatal, or at minimum the
+// registry.db file requireNoRegistryTouch below watches for) rather than
+// silently passing.
+const apiTestAccount = "vickys-team"
+
+// requireNoRegistryTouch points CARLOS_DATA_DIR at a fresh, empty temp
+// directory and returns a func the caller runs AFTER the verb under test:
+// it fails the test if registry.db appeared there. accountFlags' resolver
+// (resolveAccount) is the only thing in this file that ever opens the
+// registry, and registry.Open creates the file on first open even if
+// resolution goes on to fail — so its presence is direct, mechanical proof
+// that API mode reached into the local registry, which it must never do
+// (there is no registry on a developer laptop to reach into).
+func requireNoRegistryTouch(t *testing.T) func() {
+	t.Helper()
+	dir := t.TempDir()
+	t.Setenv("CARLOS_DATA_DIR", dir)
+	return func() {
+		t.Helper()
+		path := filepath.Join(dir, "registry.db")
+		if _, err := os.Stat(path); err == nil {
+			t.Fatalf("%s was created — API mode must never open the local registry", path)
+		} else if !os.IsNotExist(err) {
+			t.Fatalf("stat %s: %v", path, err)
+		}
+	}
+}
+
+// newShipFlagSet builds the -account/-registry flags runShipAPI's callers
+// register in production (accountFlags), parses account plus the given
+// positional file/dir args exactly as fs.Parse(os.Args) would, and returns
+// the FlagSet and the raw -account pointer runShipAPI expects — letting a
+// test drive runShipAPI directly (bypassing runShip's own flag set and,
+// crucially, its log.Fatal on error) so a refusal can be asserted as a
+// returned error instead of a process exit.
+func newShipFlagSet(t *testing.T, account string, args ...string) (*flag.FlagSet, *string) {
+	t.Helper()
+	fs := flag.NewFlagSet("ship", flag.ContinueOnError)
+	acctRaw, _ := accountFlags(fs)
+	full := append([]string{"-account", account}, args...)
+	if err := fs.Parse(full); err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	return fs, acctRaw
+}
+
+// TestShipVerbAPIMode pins runShip's API-mode wiring end to end: with a live
+// credential and neither store env set, it must ship through the console
+// (not openStore/release.Ship) and print the first-use "using <origin> as
+// <address>" line ahead of the ordinary "shipped" line — no artifact count,
+// per the noop-parity amendment, since the API-mode message is deliberately
+// its own shape.
+func TestShipVerbAPIMode(t *testing.T) {
+	useTempCredentials(t)
+	clearDeploymentEnv(t)
+	checkNoRegistry := requireNoRegistryTouch(t)
+
+	var reqCount int32
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /api/cli/apps/"+apiTestAccount+"/titogo/releases", func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&reqCount, 1)
+		mr, err := r.MultipartReader()
+		if err != nil {
+			t.Errorf("not multipart: %v", err)
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		for {
+			_, err := mr.NextPart()
+			if err == io.EOF {
+				break
+			}
+			if err != nil {
+				t.Errorf("part: %v", err)
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+		}
+		w.WriteHeader(http.StatusCreated)
+		json.NewEncoder(w).Encode(map[string]any{
+			"result": "shipped", "version": "abc1234", "artifacts": map[string]any{},
+		})
+	})
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+
+	loginTo(t, ts.URL, "vicky@keymail.dev")
+
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "carlos")
+	if err := os.WriteFile(bin, []byte("binary bytes"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	buf := captureStdout(t)
+	runShip([]string{"-app", "titogo", "-account", apiTestAccount, "-version", "abc1234", "-target", "linux-arm64", bin})
+
+	out := buf.String()
+	if want := "using " + ts.URL + " as vicky@keymail.dev"; !strings.Contains(out, want) {
+		t.Fatalf("stdout = %q, want it to contain %q", out, want)
+	}
+	if !strings.Contains(out, "shipped titogo abc1234") {
+		t.Fatalf("stdout = %q, want the shipped line", out)
+	}
+	if got := atomic.LoadInt32(&reqCount); got != 1 {
+		t.Fatalf("server got %d requests, want 1", got)
+	}
+	checkNoRegistry()
+}
+
+// TestShipVerbAPIModeNoOp pins the ship side of the noop-parity amendment: a
+// 200 (rather than 201) response is a re-ship of identical content, and the
+// verb must print the specified "already shipped ... nothing to do" line, not
+// the ordinary "shipped" line.
+func TestShipVerbAPIModeNoOp(t *testing.T) {
+	useTempCredentials(t)
+	clearDeploymentEnv(t)
+	checkNoRegistry := requireNoRegistryTouch(t)
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mr, err := r.MultipartReader()
+		if err != nil {
+			t.Fatalf("not multipart: %v", err)
+		}
+		for {
+			if _, err := mr.NextPart(); err == io.EOF {
+				break
+			} else if err != nil {
+				t.Fatalf("part: %v", err)
+			}
+		}
+		w.WriteHeader(http.StatusOK)
+		json.NewEncoder(w).Encode(map[string]any{
+			"result": "shipped", "version": "abc1234", "artifacts": map[string]any{},
+		})
+	}))
+	defer ts.Close()
+
+	loginTo(t, ts.URL, "vicky@keymail.dev")
+
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "carlos")
+	if err := os.WriteFile(bin, []byte("binary bytes"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	buf := captureStdout(t)
+	runShip([]string{"-app", "titogo", "-account", apiTestAccount, "-version", "abc1234", "-target", "linux-arm64", bin})
+
+	out := buf.String()
+	if want := "already shipped titogo abc1234 — identical content, nothing to do"; !strings.Contains(out, want) {
+		t.Fatalf("stdout = %q, want %q", out, want)
+	}
+	if strings.Contains(out, "shipped titogo abc1234\n") {
+		t.Fatalf("stdout = %q, must not ALSO print the ordinary shipped line", out)
+	}
+	checkNoRegistry()
+}
+
+// TestPromoteVerbAPIMode pins runPromote's API-mode wiring: it must promote
+// through the console and print the SAME "promoted" line the direct path
+// prints (cli.go's runPromote default case) — the verb, not the transport,
+// owns that wording.
+func TestPromoteVerbAPIMode(t *testing.T) {
+	useTempCredentials(t)
+	clearDeploymentEnv(t)
+	checkNoRegistry := requireNoRegistryTouch(t)
+
+	var reqCount int32
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&reqCount, 1)
+		if r.URL.Path != "/api/cli/apps/"+apiTestAccount+"/titogo/promote" {
+			t.Errorf("path = %s", r.URL.Path)
+		}
+		var req struct{ Version, Channel string }
+		json.NewDecoder(r.Body).Decode(&req)
+		if req.Version != "abc1234" || req.Channel != "canary/x" {
+			t.Errorf("promote body = %+v", req)
+		}
+		json.NewEncoder(w).Encode(map[string]any{"result": "promoted", "from": "", "to": ""})
+	}))
+	defer ts.Close()
+
+	loginTo(t, ts.URL, "vicky@keymail.dev")
+
+	buf := captureStdout(t)
+	runPromote([]string{"-app", "titogo", "-account", apiTestAccount, "abc1234", "canary/x"})
+
+	out := buf.String()
+	if want := "using " + ts.URL + " as vicky@keymail.dev"; !strings.Contains(out, want) {
+		t.Fatalf("stdout = %q, want it to contain %q", out, want)
+	}
+	if want := "promoted titogo abc1234 -> canary/x"; !strings.Contains(out, want) {
+		t.Fatalf("stdout = %q, want %q", out, want)
+	}
+	if got := atomic.LoadInt32(&reqCount); got != 1 {
+		t.Fatalf("server got %d requests, want 1", got)
+	}
+	checkNoRegistry()
+}
+
+// TestPromoteVerbAPIModeNoOp pins the noop-parity amendment itself: API-mode
+// promote must print the byte-identical "already on X — nothing to do" shape
+// direct mode prints (runPromote's res.NoOp branch), not a differently-worded
+// API-mode-only message.
+func TestPromoteVerbAPIModeNoOp(t *testing.T) {
+	useTempCredentials(t)
+	clearDeploymentEnv(t)
+	checkNoRegistry := requireNoRegistryTouch(t)
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		json.NewEncoder(w).Encode(map[string]any{"result": "noop"})
+	}))
+	defer ts.Close()
+
+	loginTo(t, ts.URL, "vicky@keymail.dev")
+
+	buf := captureStdout(t)
+	runPromote([]string{"-app", "titogo", "-account", apiTestAccount, "abc1234", "canary/x"})
+
+	out := buf.String()
+	if want := "titogo abc1234 is already on canary/x — nothing to do"; !strings.Contains(out, want) {
+		t.Fatalf("stdout = %q, want %q", out, want)
+	}
+	checkNoRegistry()
+}
+
+// TestChannelsVerbAPIMode pins runChannels' API-mode wiring: it must read the
+// ladder through the console and print the same tabwriter table direct mode
+// prints, ERROR rows included (apiChannel.Err mirrors runChannels' per-row
+// ERROR behaviour, per apimode.go's doc comment).
+func TestChannelsVerbAPIMode(t *testing.T) {
+	useTempCredentials(t)
+	clearDeploymentEnv(t)
+	checkNoRegistry := requireNoRegistryTouch(t)
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/cli/apps/"+apiTestAccount+"/titogo/channels" {
+			t.Errorf("path = %s", r.URL.Path)
+		}
+		json.NewEncoder(w).Encode(map[string]any{
+			"channels": []map[string]any{
+				{"channel": "canary/a", "version": "1.2.3", "promoted_at": "2026-08-03T00:00:00Z", "rung": "canary"},
+				{"channel": "broken", "error": "signature mismatch"},
+			},
+		})
+	}))
+	defer ts.Close()
+
+	loginTo(t, ts.URL, "vicky@keymail.dev")
+
+	buf := captureStdout(t)
+	runChannels([]string{"-app", "titogo", "-account", apiTestAccount})
+
+	out := buf.String()
+	if want := "using " + ts.URL + " as vicky@keymail.dev"; !strings.Contains(out, want) {
+		t.Fatalf("stdout = %q, want it to contain %q", out, want)
+	}
+	if !strings.Contains(out, "CHANNEL") || !strings.Contains(out, "VERSION") || !strings.Contains(out, "PROMOTED") {
+		t.Fatalf("stdout = %q, want the tabwriter header", out)
+	}
+	if !strings.Contains(out, "canary/a") || !strings.Contains(out, "1.2.3") {
+		t.Fatalf("stdout = %q, want the canary/a row", out)
+	}
+	if !strings.Contains(out, "broken") || !strings.Contains(out, "ERROR: signature mismatch") {
+		t.Fatalf("stdout = %q, want the broken row's ERROR text", out)
+	}
+	checkNoRegistry()
+}
+
+// TestRollbackVerbAPIMode pins runRollback's API-mode wiring.
+func TestRollbackVerbAPIMode(t *testing.T) {
+	useTempCredentials(t)
+	clearDeploymentEnv(t)
+	checkNoRegistry := requireNoRegistryTouch(t)
+
+	var reqCount int32
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&reqCount, 1)
+		if r.URL.Path != "/api/cli/apps/"+apiTestAccount+"/titogo/rollback" {
+			t.Errorf("path = %s", r.URL.Path)
+		}
+		var req struct{ Channel string }
+		json.NewDecoder(r.Body).Decode(&req)
+		if req.Channel != "canary/x" {
+			t.Errorf("rollback body = %+v", req)
+		}
+		json.NewEncoder(w).Encode(map[string]string{"result": "rolled back"})
+	}))
+	defer ts.Close()
+
+	loginTo(t, ts.URL, "vicky@keymail.dev")
+
+	buf := captureStdout(t)
+	runRollback([]string{"-app", "titogo", "-account", apiTestAccount, "canary/x"})
+
+	out := buf.String()
+	if want := "using " + ts.URL + " as vicky@keymail.dev"; !strings.Contains(out, want) {
+		t.Fatalf("stdout = %q, want it to contain %q", out, want)
+	}
+	if want := "rolled back titogo canary/x"; !strings.Contains(out, want) {
+		t.Fatalf("stdout = %q, want %q", out, want)
+	}
+	if got := atomic.LoadInt32(&reqCount); got != 1 {
+		t.Fatalf("server got %d requests, want 1", got)
+	}
+	checkNoRegistry()
+}
+
+// TestPromoteVerbDirectUnchanged pins the other half of resolveMode's
+// contract: with CARLOS_DEPLOYMENT_DIR set, runPromote must take the existing
+// direct-bucket path unchanged and never dial a console at all — even one it
+// holds a live (and, if it mistakenly used it, perfectly usable) credential
+// for. The httptest server's request counter is the proof: it must stay 0.
+func TestPromoteVerbDirectUnchanged(t *testing.T) {
+	useTempCredentials(t)
+	clearDeploymentEnv(t)
+
+	var reqCount int32
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&reqCount, 1)
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer ts.Close()
+	// A live credential pointed AT the counting server: direct mode must win
+	// regardless (CARLOS_DEPLOYMENT_DIR set below), so this must never be
+	// dialed — if it ever were, reqCount would catch it.
+	loginTo(t, ts.URL, "vicky@keymail.dev")
+
+	dir := t.TempDir()
+	t.Setenv("CARLOS_DEPLOYMENT_DIR", dir)
+
+	seed, pub, err := release.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CARLOS_RELEASE_KEY", seed)
+	t.Setenv("CARLOS_RELEASE_PUBKEY", pub)
+
+	bin := filepath.Join(t.TempDir(), "carlos")
+	if err := os.WriteFile(bin, []byte("binary bytes"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	buf := captureStdout(t)
+	runShip([]string{"-app", "demoapp", "-version", "abc1234", "-target", "linux-arm64", bin})
+	runPromote([]string{"-app", "demoapp", "abc1234", "canary/x"})
+
+	out := buf.String()
+	// Pins ship's direct-mode print format exactly (review round, MINOR 8):
+	// unlike API mode's deliberately different "shipped <app> <version>"
+	// (no count), direct mode still names the artifact count — this must
+	// stay byte-identical to what it printed before Task 5 touched this verb.
+	if want := "shipped demoapp abc1234 (1 artifacts)"; !strings.Contains(out, want) {
+		t.Fatalf("stdout = %q, want the direct-mode shipped line", out)
+	}
+	if want := "promoted demoapp abc1234 -> canary/x"; !strings.Contains(out, want) {
+		t.Fatalf("stdout = %q, want the direct-mode promoted line", out)
+	}
+	if got := atomic.LoadInt32(&reqCount); got != 0 {
+		t.Fatalf("server got %d requests, want 0 — direct mode must never dial the console", got)
+	}
+}
+
+// ---- Task 5 review round: runShipAPI's static/multi-file/pre-flight paths -
+
+// TestShipAPIStaticNamesSiteTarGz pins runShipAPI's static branch end to end
+// (review round, IMPORTANT 2 — previously zero coverage): the packed tarball
+// must reach the server in a part named EXACTLY "site.tar.gz", carrying the
+// same bytes edge.PackDir itself produces for the same directory — proof the
+// scratch-temp-file plumbing (PackDir -> temp file -> multipart part) does
+// not mangle anything in between.
+func TestShipAPIStaticNamesSiteTarGz(t *testing.T) {
+	useTempCredentials(t)
+	clearDeploymentEnv(t)
+	checkNoRegistry := requireNoRegistryTouch(t)
+
+	siteDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(siteDir, "index.html"), []byte("<h1>hi</h1>"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	wantBytes, err := edge.PackDir(siteDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var gotName string
+	var gotBytes []byte
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mr, err := r.MultipartReader()
+		if err != nil {
+			t.Fatalf("not multipart: %v", err)
+		}
+		for {
+			part, err := mr.NextPart()
+			if err == io.EOF {
+				break
+			}
+			if err != nil {
+				t.Fatalf("part: %v", err)
+			}
+			b, err := io.ReadAll(part)
+			if err != nil {
+				t.Fatalf("read part: %v", err)
+			}
+			if part.FormName() != "meta" {
+				gotName = part.FormName()
+				gotBytes = b
+			}
+		}
+		w.WriteHeader(http.StatusCreated)
+		json.NewEncoder(w).Encode(map[string]any{"result": "shipped", "version": "abc1234", "artifacts": map[string]any{}})
+	}))
+	defer ts.Close()
+
+	sess := newTestSession(ts.URL)
+	fs, acctRaw := newShipFlagSet(t, apiTestAccount, siteDir)
+	if err := runShipAPI(sess, acctRaw, fs, "titesite", "abc1234", "static", ""); err != nil {
+		t.Fatalf("runShipAPI: %v", err)
+	}
+
+	if gotName != "site.tar.gz" {
+		t.Fatalf("server received artifact part named %q, want %q", gotName, "site.tar.gz")
+	}
+	if !bytes.Equal(gotBytes, wantBytes) {
+		t.Fatalf("server received %d bytes, want the %d bytes edge.PackDir produced for the same directory", len(gotBytes), len(wantBytes))
+	}
+	checkNoRegistry()
+}
+
+// TestShipAPIStaticCleansUpTempFileOnServerError pins the temp-file-leak fix
+// (review round, MINOR 4): runShipAPI used to call log.Fatal on a failing
+// sess.ship, which calls os.Exit and skips every deferred function —
+// including the static kind's scratch temp file cleanup, up to 256MiB per
+// invocation. Returning an error instead (the caller log.Fatals) lets that
+// defer actually run.
+func TestShipAPIStaticCleansUpTempFileOnServerError(t *testing.T) {
+	useTempCredentials(t)
+	clearDeploymentEnv(t)
+	checkNoRegistry := requireNoRegistryTouch(t)
+
+	siteDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(siteDir, "index.html"), []byte("hi"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.Copy(io.Discard, r.Body)
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer ts.Close()
+
+	tmpParent := os.TempDir()
+	before, err := os.ReadDir(tmpParent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	beforeNames := map[string]bool{}
+	for _, e := range before {
+		beforeNames[e.Name()] = true
+	}
+
+	sess := newTestSession(ts.URL)
+	fs, acctRaw := newShipFlagSet(t, apiTestAccount, siteDir)
+	if err := runShipAPI(sess, acctRaw, fs, "titesite", "abc1234", "static", ""); err == nil {
+		t.Fatal("runShipAPI against a failing server must error")
+	}
+
+	after, err := os.ReadDir(tmpParent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range after {
+		if beforeNames[e.Name()] {
+			continue
+		}
+		if strings.HasPrefix(e.Name(), "carlos-ship-") {
+			t.Fatalf("temp file %s leaked after a failed ship", e.Name())
+		}
+	}
+	checkNoRegistry()
+}
+
+// TestShipAPIMultiFileGoodBasenames pins the multi-file binary ship path
+// (review round, IMPORTANT 2 + MINOR 7's good case): every basename shaped
+// like a GOOS-GOARCH target ships as its own part, named exactly its
+// basename.
+func TestShipAPIMultiFileGoodBasenames(t *testing.T) {
+	useTempCredentials(t)
+	clearDeploymentEnv(t)
+	checkNoRegistry := requireNoRegistryTouch(t)
+
+	dir := t.TempDir()
+	fileArm := filepath.Join(dir, "linux-arm64")
+	fileAmd := filepath.Join(dir, "linux-amd64")
+	if err := os.WriteFile(fileArm, []byte("arm bytes"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(fileAmd, []byte("amd bytes"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	var reqCount int32
+	gotParts := map[string]bool{}
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&reqCount, 1)
+		mr, err := r.MultipartReader()
+		if err != nil {
+			t.Fatalf("not multipart: %v", err)
+		}
+		for {
+			part, err := mr.NextPart()
+			if err == io.EOF {
+				break
+			}
+			if err != nil {
+				t.Fatalf("part: %v", err)
+			}
+			io.Copy(io.Discard, part)
+			if part.FormName() != "meta" {
+				gotParts[part.FormName()] = true
+			}
+		}
+		w.WriteHeader(http.StatusCreated)
+		json.NewEncoder(w).Encode(map[string]any{"result": "shipped", "version": "abc1234", "artifacts": map[string]any{}})
+	}))
+	defer ts.Close()
+
+	sess := newTestSession(ts.URL)
+	fs, acctRaw := newShipFlagSet(t, apiTestAccount, fileArm, fileAmd)
+	if err := runShipAPI(sess, acctRaw, fs, "titogo", "abc1234", "binary", "linux-arm64"); err != nil {
+		t.Fatalf("runShipAPI: %v", err)
+	}
+
+	if !gotParts["linux-arm64"] || !gotParts["linux-amd64"] || len(gotParts) != 2 {
+		t.Fatalf("server received parts %v, want exactly linux-arm64 and linux-amd64", gotParts)
+	}
+	if got := atomic.LoadInt32(&reqCount); got != 1 {
+		t.Fatalf("server got %d requests, want 1", got)
+	}
+	checkNoRegistry()
+}
+
+// TestShipAPIMultiFileBadBasenameRefused pins the client-side name check
+// (review round, MINOR 7's bad case): a multi-file binary ship whose
+// basename doesn't fit the server's own GOOS-GOARCH shape (targetRe,
+// internal/console/apicli.go) must be refused before ever dialing the
+// console, naming the offending file.
+func TestShipAPIMultiFileBadBasenameRefused(t *testing.T) {
+	useTempCredentials(t)
+	clearDeploymentEnv(t)
+	checkNoRegistry := requireNoRegistryTouch(t)
+
+	dir := t.TempDir()
+	fileGood := filepath.Join(dir, "linux-arm64")
+	fileBad := filepath.Join(dir, "output.bin")
+	if err := os.WriteFile(fileGood, []byte("arm bytes"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(fileBad, []byte("bad bytes"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	var reqCount int32
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&reqCount, 1)
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer ts.Close()
+
+	sess := newTestSession(ts.URL)
+	fs, acctRaw := newShipFlagSet(t, apiTestAccount, fileGood, fileBad)
+	err := runShipAPI(sess, acctRaw, fs, "titogo", "abc1234", "binary", "linux-arm64")
+	if err == nil {
+		t.Fatal("runShipAPI with a bad basename must error")
+	}
+	if !strings.Contains(err.Error(), "output.bin") {
+		t.Fatalf("error %q does not name the offending file", err)
+	}
+	if !strings.Contains(err.Error(), "invalid artifact name") {
+		t.Fatalf("error %q does not explain the refusal", err)
+	}
+	if got := atomic.LoadInt32(&reqCount); got != 0 {
+		t.Fatalf("server got %d requests, want 0 — a bad basename must be refused before dialing the console", got)
+	}
+	checkNoRegistry()
+}
+
+// TestShipAPIMissingArtifactRefusedBeforeDialing pins the pre-flight stat
+// (review round, MINOR 6): a typo'd artifact path must fail clean before the
+// console is ever dialed, not after.
+func TestShipAPIMissingArtifactRefusedBeforeDialing(t *testing.T) {
+	useTempCredentials(t)
+	clearDeploymentEnv(t)
+	checkNoRegistry := requireNoRegistryTouch(t)
+
+	missing := filepath.Join(t.TempDir(), "linux-arm64") // never created
+
+	var reqCount int32
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&reqCount, 1)
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer ts.Close()
+
+	sess := newTestSession(ts.URL)
+	fs, acctRaw := newShipFlagSet(t, apiTestAccount, missing)
+	err := runShipAPI(sess, acctRaw, fs, "titogo", "abc1234", "binary", "linux-arm64")
+	if err == nil {
+		t.Fatal("runShipAPI with a missing artifact path must error")
+	}
+	if got := atomic.LoadInt32(&reqCount); got != 0 {
+		t.Fatalf("server got %d requests, want 0 — a missing path must be refused before dialing the console", got)
+	}
+	checkNoRegistry()
+}
