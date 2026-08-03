@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -835,7 +836,7 @@ VALUES ('legacy.example.com', 'instance', 'ready', 1700000000)`); err != nil {
 		t.Fatalf("the migrated row shifted columns: %+v", *got)
 	}
 	// And the new column is writable on that same row.
-	if err := reg.SetCaps("legacy.example.com", "port:25"); err != nil {
+	if err := reg.SetCaps("legacy.example.com", "", "port:25"); err != nil {
 		t.Fatal(err)
 	}
 	got, err = reg.Get("legacy.example.com")
@@ -864,7 +865,7 @@ func TestSetCapsIsNarrowAndErrorsOnAnUnknownHost(t *testing.T) {
 	if err := reg.Upsert(base); err != nil {
 		t.Fatal(err)
 	}
-	if err := reg.SetCaps("keymail.dev", "port:25"); err != nil {
+	if err := reg.SetCaps("keymail.dev", "", "port:25"); err != nil {
 		t.Fatal(err)
 	}
 	got, err := reg.Get("keymail.dev")
@@ -877,8 +878,15 @@ func TestSetCapsIsNarrowAndErrorsOnAnUnknownHost(t *testing.T) {
 	if *got != want {
 		t.Fatalf("SetCaps was not narrow:\n got  %+v\n want %+v", *got, want)
 	}
-	if err := reg.SetCaps("nope.example.com", "port:25"); err == nil {
+	if err := reg.SetCaps("nope.example.com", "", "port:25"); err == nil {
 		t.Fatal("SetCaps on an unknown host must error, not silently write nothing")
+	}
+	// The compare-and-swap: a write built on a stale read refuses, naming the
+	// current value, instead of merging over a concurrent grant/revoke.
+	if err := reg.SetCaps("keymail.dev", "stale-read", "host-role"); err == nil {
+		t.Fatal("SetCaps with a stale prior value must refuse, not overwrite")
+	} else if !strings.Contains(err.Error(), "changed underneath") || !strings.Contains(err.Error(), "port:25") {
+		t.Fatalf("a lost race should name the condition and the current value, got: %v", err)
 	}
 }
 
@@ -897,7 +905,7 @@ func TestSetDBPathIsNarrowAndErrorsOnAnUnknownHost(t *testing.T) {
 	if err := reg.Upsert(base); err != nil {
 		t.Fatal(err)
 	}
-	if err := reg.SetCaps("console.example.com", "host-role"); err != nil {
+	if err := reg.SetCaps("console.example.com", "", "host-role"); err != nil {
 		t.Fatal(err)
 	}
 	if err := reg.SetDBPath("console.example.com", "/var/lib/carlos-app/console.example.com/console.db"); err != nil {
@@ -933,7 +941,7 @@ func TestUpsertPreservesAnExistingGrant(t *testing.T) {
 	if err := reg.Upsert(base); err != nil {
 		t.Fatal(err)
 	}
-	if err := reg.SetCaps("keymail.dev", "host-role,port:25"); err != nil {
+	if err := reg.SetCaps("keymail.dev", "", "host-role,port:25"); err != nil {
 		t.Fatal(err)
 	}
 	// The re-add / the re-mint: same row, no grants in hand.
@@ -961,7 +969,7 @@ func TestUpsertPreservesAnExistingGrant(t *testing.T) {
 		t.Fatalf("Caps = %q, want an explicit Upsert value to win", got.Caps)
 	}
 	// Revoking to nothing has exactly one door, and it is not Upsert.
-	if err := reg.SetCaps("keymail.dev", ""); err != nil {
+	if err := reg.SetCaps("keymail.dev", "port:25", ""); err != nil {
 		t.Fatal(err)
 	}
 	got, err = reg.Get("keymail.dev")
@@ -989,7 +997,7 @@ func TestFingerprintIgnoresAGrant(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := reg.SetCaps("keymail.dev", "host-role,port:25"); err != nil {
+	if err := reg.SetCaps("keymail.dev", "", "host-role,port:25"); err != nil {
 		t.Fatal(err)
 	}
 	after, err := reg.Fingerprint()

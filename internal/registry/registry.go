@@ -543,8 +543,16 @@ func (r *Registry) SetChannel(host, channel string) error {
 // cannot clobber a concurrent SetVersions or SetNextDue), and an error when
 // no row matched, because a human types a hostname into this one directly
 // and a silent no-op on a typo would be worse than a refusal.
-func (r *Registry) SetCaps(host, caps string) error {
-	res, err := r.sql.Exec(`UPDATE routes SET caps = ? WHERE host = ?`, caps, host)
+//
+// The write is a compare-and-swap on the column's prior value, because the
+// caller computed `to` FROM `from`: two operators racing this door (or one
+// racing a slow shell) would otherwise merge stale reads — B's grant built on
+// a read taken before A's revoke would silently re-assert the very token A
+// just removed, on the column that hands out :25 and the box's IAM role. A
+// lost race is a refusal that names the current value; the operator re-runs
+// against reality.
+func (r *Registry) SetCaps(host, from, to string) error {
+	res, err := r.sql.Exec(`UPDATE routes SET caps = ? WHERE host = ? AND caps = ?`, to, host, from)
 	if err != nil {
 		return err
 	}
@@ -553,9 +561,26 @@ func (r *Registry) SetCaps(host, caps string) error {
 		return err
 	}
 	if n == 0 {
-		return fmt.Errorf("no route for host %q", host)
+		var cur string
+		serr := r.sql.QueryRow(`SELECT caps FROM routes WHERE host = ?`, host).Scan(&cur)
+		if serr == sql.ErrNoRows {
+			return fmt.Errorf("no route for host %q", host)
+		}
+		if serr != nil {
+			return serr
+		}
+		return fmt.Errorf("grants for %q changed underneath this command (now %q) — re-run it", host, capsOrNone(cur))
 	}
 	return nil
+}
+
+// capsOrNone renders a caps column value for an error message — "none"
+// rather than "" so a lost race against a revoke reads as an answer.
+func capsOrNone(caps string) string {
+	if caps == "" {
+		return "none"
+	}
+	return caps
 }
 
 // SetDBPath stamps a route's database path narrowly. The converge pass uses

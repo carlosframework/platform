@@ -827,7 +827,10 @@ func runRouteGrant(r *registry.Registry, rt registry.Route, grantTok, revokeTok 
 		}
 	}
 	if !dryRun {
-		if err := r.SetCaps(rt.Host, next); err != nil {
+		// Compare-and-swap on the value this command computed `next` FROM:
+		// losing a race against another operator's grant/revoke refuses with
+		// the current value rather than merging a stale read over it.
+		if err := r.SetCaps(rt.Host, rt.Caps, next); err != nil {
 			log.Fatalf("route: write: %v", err)
 		}
 	}
