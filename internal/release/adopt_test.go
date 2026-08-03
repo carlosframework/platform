@@ -76,6 +76,73 @@ func TestPassRepointsAwakeAndHibernating(t *testing.T) {
 	}
 }
 
+// TestPassBakeDirMovesTheClock proves the BakeDir option's whole point
+// (issue #13): the bake clock lands under the given dir, not optDir's
+// legacy /opt-dir location.
+func TestPassBakeDirMovesTheClock(t *testing.T) {
+	s := NewDirStore(t.TempDir())
+	ctx := context.Background()
+	priv, pub := testKeys(t)
+	opt := t.TempDir()
+	bakeDir := t.TempDir()
+	reg := testRegistry(t)
+
+	shipRelease(t, s, "bab", "myapp", "v1", adoptPlatform, []byte("build one"))
+	if err := Promote(ctx, s, priv, "bab", "myapp", "canary/x", "v1"); err != nil {
+		t.Fatalf("Promote: %v", err)
+	}
+	addRoute(t, reg, "awake.example.com", "myapp", "canary/x", false)
+
+	if err := Pass(ctx, reg, s, pub, opt, func(string) error { return nil }, BakeDir(bakeDir)); err != nil {
+		t.Fatalf("Pass: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(bakeDir, "channel-first-seen.json")); err != nil {
+		t.Fatalf("BakeDir option did not land the clock in bakeDir: %v", err)
+	}
+	if _, err := os.Stat(FirstSeenPath(opt)); !os.IsNotExist(err) {
+		t.Fatalf("bake clock also written to the legacy opt dir despite BakeDir (stat err %v)", err)
+	}
+}
+
+// TestPassMigratesBakeClockDurably proves the migration off the legacy path
+// completes in ONE pass even when nothing new was observed (2026-08-03
+// review, IMPORTANT): Save is changed-gated, so with the head already
+// recorded in the legacy clock, Observe reports no change this pass and the
+// ordinary "tick and save" path would never write the new location — a box
+// could run for days with the new path absent, and deleting the legacy file
+// in that window would silently reset the channel's bake window. The legacy
+// clock here already has this exact head, so the ONLY way the new path ends
+// up populated is the migration forcing its own first Save.
+func TestPassMigratesBakeClockDurably(t *testing.T) {
+	s := NewDirStore(t.TempDir())
+	ctx := context.Background()
+	priv, pub := testKeys(t)
+	opt := t.TempDir()
+	bakeDir := t.TempDir()
+	reg := testRegistry(t)
+
+	shipRelease(t, s, "bab", "myapp", "v1", adoptPlatform, []byte("build one"))
+	if err := Promote(ctx, s, priv, "bab", "myapp", "canary/x", "v1"); err != nil {
+		t.Fatalf("Promote: %v", err)
+	}
+	addRoute(t, reg, "awake.example.com", "myapp", "canary/x", false)
+
+	legacy := LoadFirstSeen(FirstSeenPath(opt))
+	legacy.Observe("bab", "myapp", "canary/x", "v1", time.Now())
+	if err := legacy.Save(); err != nil {
+		t.Fatalf("seed legacy clock: %v", err)
+	}
+
+	if err := Pass(ctx, reg, s, pub, opt, func(string) error { return nil }, BakeDir(bakeDir)); err != nil {
+		t.Fatalf("Pass: %v", err)
+	}
+
+	st := LoadFirstSeen(filepath.Join(bakeDir, "channel-first-seen.json"))
+	if _, ok := st.EligibleAt("bab", "myapp", "canary/x", "v1", DefaultHolds); !ok {
+		t.Fatal("migrated content did not land in the new path after one pass with no new head observed")
+	}
+}
+
 func TestPassPoisonedBuildSkipsRemainingHosts(t *testing.T) {
 	s := NewDirStore(t.TempDir())
 	ctx := context.Background()

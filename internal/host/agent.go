@@ -215,7 +215,7 @@ func adoptLoop(reg *registry.Registry) {
 		// hourly callers both nagging would double the log line every hour;
 		// worse, if this loop's cadence ever changes, a nag wired here changes
 		// frequency with it silently. One caller, one nag.
-		if err := release.Pass(ctx, reg, store, pub, optDir, restartRoute); err != nil {
+		if err := release.Pass(ctx, reg, store, pub, optDir, restartRoute, release.BakeDir(dataDir())); err != nil {
 			log.Printf("agent: adopt pass: %v", err)
 		}
 	}
@@ -299,7 +299,7 @@ func canaryAdoptLoop(reg *registry.Registry) {
 		// still would nag on every single tick — a journal-flooding poll storm
 		// out of what is supposed to be an hourly, easy-to-skim log line. The
 		// nag belongs to RunAdopt (carlos-adopt.service) alone.
-		if err := release.PassFilter(ctx, reg, store, pub, optDir, restartRoute, isCanaryRoute); err != nil {
+		if err := release.PassFilter(ctx, reg, store, pub, optDir, restartRoute, isCanaryRoute, release.BakeDir(dataDir())); err != nil {
 			log.Printf("agent: canary adopt pass: %v", err)
 		}
 	}
@@ -777,10 +777,10 @@ func RunAdopt(args []string) {
 	// canary-TTL nag (spec §5) belongs to the hourly root pass
 	// (carlos-adopt.service, this verb's ExecStart), the same split PR #9's
 	// config sync above uses. adoptLoop and canaryAdoptLoop in this same
-	// package call release.Pass/PassFilter with no options at all, so an
-	// expired canary nags once an hour from here, never every 2-3 seconds
-	// from the in-process fast loop.
-	if err := release.Pass(ctx, reg, store, pub, release.OptDir(), restartRoute, release.NagExpiredCanaries(os.Stdout)); err != nil {
+	// package call release.Pass/PassFilter without the nag option (they pass
+	// BakeDir only), so an expired canary nags once an hour from here, never
+	// every 2-3 seconds from the in-process fast loop.
+	if err := release.Pass(ctx, reg, store, pub, release.OptDir(), restartRoute, release.NagExpiredCanaries(os.Stdout), release.BakeDir(dataDir())); err != nil {
 		log.Fatalf("adopt: %v", err)
 	}
 

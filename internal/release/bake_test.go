@@ -1,6 +1,7 @@
 package release
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"os"
@@ -242,5 +243,116 @@ func TestBakeClockReadsPreAccountRecordsAsOps(t *testing.T) {
 	// A non-ops account gets no free ride from it.
 	if hold := Hold(st, "kqmv", "blog", "stable", "v1", DefaultHolds, false, time.Now()); hold == "" {
 		t.Fatal("a pre-accounts record satisfied a different account's window")
+	}
+}
+
+func TestLoadFirstSeenMigrating(t *testing.T) {
+	now := time.Date(2026, 8, 3, 12, 0, 0, 0, time.UTC)
+
+	t.Run("prefers the new path when it exists", func(t *testing.T) {
+		dir := t.TempDir()
+		newPath := filepath.Join(dir, "new.json")
+		oldPath := filepath.Join(dir, "old.json")
+		stNew := LoadFirstSeen(newPath)
+		stNew.Observe("acct", "app", "stable", "v-new", now)
+		if err := stNew.Save(); err != nil {
+			t.Fatal(err)
+		}
+		stOld := LoadFirstSeen(oldPath)
+		stOld.Observe("acct", "app", "stable", "v-old", now)
+		if err := stOld.Save(); err != nil {
+			t.Fatal(err)
+		}
+		st := LoadFirstSeenMigrating(newPath, oldPath)
+		if _, ok := st.EligibleAt("acct", "app", "stable", "v-new", nil); !ok {
+			t.Fatal("new path's observation missing")
+		}
+		if _, ok := st.EligibleAt("acct", "app", "stable", "v-old", nil); ok {
+			t.Fatal("legacy content leaked in despite the new path existing")
+		}
+	})
+
+	t.Run("falls back to legacy content, saves to the new path, leaves legacy untouched", func(t *testing.T) {
+		dir := t.TempDir()
+		newPath := filepath.Join(dir, "new.json")
+		oldPath := filepath.Join(dir, "old.json")
+		stOld := LoadFirstSeen(oldPath)
+		stOld.Observe("acct", "app", "stable", "v1", now)
+		if err := stOld.Save(); err != nil {
+			t.Fatal(err)
+		}
+		legacyRaw, err := os.ReadFile(oldPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		st := LoadFirstSeenMigrating(newPath, oldPath)
+		if _, ok := st.EligibleAt("acct", "app", "stable", "v1", nil); !ok {
+			t.Fatal("legacy observation not carried over")
+		}
+		if err := st.Save(); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Stat(newPath); err != nil {
+			t.Fatalf("Save did not write the new path: %v", err)
+		}
+		afterRaw, err := os.ReadFile(oldPath)
+		if err != nil || !bytes.Equal(legacyRaw, afterRaw) {
+			t.Fatalf("legacy file must be byte-identical after migration (err %v)", err)
+		}
+	})
+
+	t.Run("both missing is a fresh clock at the new path", func(t *testing.T) {
+		dir := t.TempDir()
+		newPath := filepath.Join(dir, "new.json")
+		st := LoadFirstSeenMigrating(newPath, filepath.Join(dir, "absent.json"))
+		st.Observe("acct", "app", "stable", "v1", now)
+		if err := st.Save(); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Stat(newPath); err != nil {
+			t.Fatalf("Save must create the new path: %v", err)
+		}
+	})
+}
+
+// TestFirstSeenSaveReplacesFileItCannotWriteInPlace stands in for the real
+// production race (2026-08-03 review, CRITICAL): carlos-edge.service writes
+// this path as user `carlos`, the root adopt one-shot writes it as root —
+// whichever creates the file first locks the other uid out, because an
+// in-place O_TRUNC write needs write permission on the FILE, and a 0644 file
+// owned by the other uid has none for anyone else. A file this process
+// cannot open for writing (0o444, no write bit for anyone, including its own
+// owner) reproduces the same "cannot write in place" shape without needing a
+// second uid: rename(2) only requires write permission on the containing
+// directory, never on the file being replaced, so a Save implemented as
+// temp-file+rename must still succeed here where a truncating write cannot.
+func TestFirstSeenSaveReplacesFileItCannotWriteInPlace(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "clock.json")
+	if err := os.WriteFile(path, []byte("{}"), 0o444); err != nil {
+		t.Fatal(err)
+	}
+	st := LoadFirstSeen(path)
+	st.Observe("acct", "app", "stable", "v1", time.Now())
+	if err := st.Save(); err != nil {
+		t.Fatalf("Save must replace via rename, not an in-place write: %v", err)
+	}
+	// The temp name is minted fresh per attempt (CreateTemp's
+	// "channel-first-seen-*.json"), not a fixed "<path>.tmp" — glob for the
+	// pattern rather than stat-ing one fixed name.
+	if matches, err := filepath.Glob(filepath.Join(filepath.Dir(path), "channel-first-seen-*.json")); err != nil {
+		t.Fatalf("glob for stray temp files: %v", err)
+	} else if len(matches) != 0 {
+		t.Fatalf("Save left a temp file behind: %v", matches)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var reloaded FirstSeen
+	if err := json.Unmarshal(raw, &reloaded); err != nil {
+		t.Fatalf("Save produced invalid/partial content: %v", err)
+	}
+	if _, ok := reloaded.Channels[channelClockKey("acct", "app", "stable")]["v1"]; !ok {
+		t.Fatal("observation missing after Save")
 	}
 }

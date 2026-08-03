@@ -627,6 +627,14 @@ type recordingResponseWriter struct {
 }
 
 func (r *recordingResponseWriter) WriteHeader(status int) {
+	// 1xx responses (103 Early Hints, forwarded by httputil.ReverseProxy)
+	// precede the final status; latching one would record it as THE status
+	// and maybeStore's 2xx check would then refuse the real response that
+	// follows. Pass them through and keep waiting for the final one.
+	if status < 200 {
+		r.ResponseWriter.WriteHeader(status)
+		return
+	}
 	if !r.wroteHdr {
 		r.status = status
 		r.wroteHdr = true

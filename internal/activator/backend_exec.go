@@ -370,6 +370,11 @@ func withVar(env map[string]string, key, value string) map[string]string {
 // it, "the agent decides whether this var is set" is only true when the agent
 // sets it; a tenant supplying the same name in its own env file wins by
 // default. Same copy discipline as withVar: the caller's map is never mutated.
+//
+// This package keeps its own agent-owned list inline (the two names above,
+// at the b.Cache != nil branch) rather than sharing one with
+// internal/appconfig's agentOwned (agentvars.go), which the unit-tenant sync
+// path uses for the same purpose — the two lists must not drift apart.
 func withoutVars(env map[string]string, keys ...string) map[string]string {
 	out := make(map[string]string, len(env))
 	for k, v := range env {

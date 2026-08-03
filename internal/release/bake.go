@@ -55,7 +55,14 @@ func HoldFor(holds map[string]time.Duration, channel string) time.Duration {
 	return 72 * time.Hour
 }
 
-// FirstSeenPath is where a box persists its bake clock, under its opt dir.
+// FirstSeenPath is the LEGACY bake clock location, under the box's opt dir.
+// It is read-only for every production caller now: BakeDir moved the
+// writable clock to the data dir (issue #13 — the sandboxed edge unit
+// cannot write under optDir, and must not be able to), and
+// LoadFirstSeenMigrating reaches back to this path only to carry an
+// existing box's observations across that move. Nothing in production
+// writes here anymore; a box still on the legacy path only reads it once,
+// on the pass that migrates it.
 func FirstSeenPath(optDir string) string {
 	return filepath.Join(optDir, "channel-first-seen.json")
 }
@@ -78,6 +85,13 @@ type FirstSeen struct {
 	Channels map[string]map[string]time.Time `json:"channels"`
 
 	path string // where Save persists; set by LoadFirstSeen
+
+	// migrated marks a clock LoadFirstSeenMigrating built from its
+	// legacy-fallback branch (the new path didn't exist yet). PassFilter
+	// checks this to force an immediate Save even when Observe reports no
+	// change this pass — see LoadFirstSeenMigrating's doc comment for why
+	// a changed-gated Save alone isn't enough to make the migration durable.
+	migrated bool
 }
 
 // channelClockKey identifies one channel head's clock. The ACCOUNT is part of
@@ -129,6 +143,34 @@ func LoadFirstSeen(path string) *FirstSeen {
 	return st
 }
 
+// LoadFirstSeenMigrating reads the bake clock from path, reaching back to
+// legacyPath for its CONTENT when path does not exist yet — the one-time
+// migration off /opt/carlos (issue #13: the sandboxed edge cannot write the
+// version store, and must not be able to; the clock belongs in the data
+// dir). Save always writes path. The legacy file is never written or
+// deleted: an older binary still running against it keeps a working clock,
+// and this binary simply stops advancing it.
+//
+// The returned clock is marked migrated, which its caller (PassFilter) uses
+// to force that first Save even when nothing new was observed this pass —
+// Save is otherwise changed-gated (bake.go/adopt.go), and a box whose fleet
+// happens to see no new channel head could otherwise run for days with path
+// still absent, still re-reading legacyPath every pass. That window matters
+// because it invites deleting the legacy file as soon as this binary ships,
+// which — before the migrated Save lands — would silently wipe every stable
+// channel's observations and freeze the fleet on a fresh 72h window. Forcing
+// the first Save makes migration complete (path fully populated,
+// legacyPath now provably disposable) after exactly one pass.
+func LoadFirstSeenMigrating(path, legacyPath string) *FirstSeen {
+	if _, err := os.Stat(path); os.IsNotExist(err) {
+		st := LoadFirstSeen(legacyPath)
+		st.path = path
+		st.migrated = true
+		return st
+	}
+	return LoadFirstSeen(path)
+}
+
 // Observe records a channel head this box hasn't seen at that head before.
 // Returns whether anything changed (the caller persists via Save). Never
 // call it on a pointer that failed verification — the clock only ever ticks
@@ -166,13 +208,64 @@ func (st *FirstSeen) Observe(acct, app, channel, version string, now time.Time) 
 	return changed
 }
 
-// Save persists the clock back to the path it was loaded from.
+// Save persists the clock back to the path it was loaded from, via a
+// temp-file-in-the-same-dir + rename — the same co-written-file pattern
+// internal/appconfig/sync.go and syncexec.go already use for /data files
+// more than one uid writes (2026-08-03 review, issue #13): carlos-edge.service
+// runs as `carlos`, the root adopt one-shot runs as root, and BakeDir makes
+// both write this same path. An in-place O_TRUNC write needs write
+// permission on the EXISTING file, so whichever uid creates it first (0644,
+// owned by that uid) locks the other one out — EACCES with nothing to
+// repair the ownership (bootstrap only chowns /data once, at bootstrap).
+// rename(2), by contrast, only requires write permission on the containing
+// directory, which both uids have on /data, so either side can always
+// replace the file — and a crash mid-write leaves the old content intact
+// rather than a torn, half-written file.
+//
+// The temp name is minted fresh per attempt (os.CreateTemp's "channel-
+// first-seen-*.json"), never a fixed "<path>.tmp": two uids can each crash
+// between write and rename, and a fixed name would leave cross-uid residue —
+// a root-owned 0644 leftover that the carlos-uid loop then fails to
+// O_TRUNC-rewrite forever (EACCES, no repair path short of root's next
+// pass), aborting its whole Pass every tick until then. A unique name per
+// attempt means a crash never leaves a temp file another uid's next Save
+// must contend with. CreateTemp also mints its file 0600, which this
+// explicitly widens to 0644 with Chmod BEFORE the rename: a 0600 root:root
+// clock is unreadable by the carlos-uid loop, and LoadFirstSeen turns that
+// read failure into a silently EMPTY clock — not an error, just every
+// channel head baking from "now" again, freezing stable adoption for a
+// fresh 72h. Any failure path removes the temp file rather than leaving it
+// behind for the next Save to trip over.
 func (st *FirstSeen) Save() error {
 	raw, err := json.MarshalIndent(st, "", "  ")
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(st.path, append(raw, '\n'), 0o644)
+	raw = append(raw, '\n')
+	f, err := os.CreateTemp(filepath.Dir(st.path), "channel-first-seen-*.json")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	_, writeErr := f.Write(raw)
+	closeErr := f.Close()
+	if writeErr != nil {
+		os.Remove(tmp)
+		return writeErr
+	}
+	if closeErr != nil {
+		os.Remove(tmp)
+		return closeErr
+	}
+	if err := os.Chmod(tmp, 0o644); err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, st.path); err != nil {
+		os.Remove(tmp) // don't leave a stray temp file behind
+		return err
+	}
+	return nil
 }
 
 // EligibleAt is the moment a version first seen at a channel head may be

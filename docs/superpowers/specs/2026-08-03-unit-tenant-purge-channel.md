@@ -683,19 +683,34 @@ also forwarded; the fix in both cases is upgrading the edge, not the app.
    that restart, the box's edge does not read the header and apps that
    emit it are simply not purging — which is exactly today's behaviour, so
    the intermediate state is safe.
-3. **`CARLOS_PURGE=header`** — **DEFERRED, and exec-only as shipped.** The
-   var is currently set by `internal/activator`'s exec backend for
-   exec-backed instances only. Delivery to **unit** tenants via the
-   `internal/appconfig` sync into `/etc/carlos/apps/<host>.env` on the root
-   adopt path is *not* built yet; it is tracked as follow-on work.
+3. **`CARLOS_PURGE=header`** — **Landed 2026-08-03** (was deferred at ship):
+   the appconfig sync appends the var to every unit tenant's env file — see
+   `internal/appconfig/agentvars.go`. The var was already set by
+   `internal/activator`'s exec backend for exec-backed instances; delivery to
+   **unit** tenants via the `internal/appconfig` sync into
+   `/etc/carlos/apps/<host>.env` on the root adopt path has now been built.
 
-   This costs the feature nothing, which is the point of the var being
-   advisory: **the channel works whether or not the app ever sees it**, so a
-   unit tenant that emits `Carlos-Purge` today is honoured today, variable
-   or no variable. When the sync does land it takes effect on that unit's
+   Deferring this cost the feature nothing while it was deferred, which is
+   the point of the var being advisory: **the channel works whether or not
+   the app ever sees it**, so a unit tenant that emits `Carlos-Purge` was
+   honoured before this landed, variable or no variable, just as it is now.
+   Now that the sync appends it, delivery takes effect on each unit tenant's
    next restart — hibernating tenants pick it up on wake, per the standard
    rule — and because the var is advisory there is no window in which it
    means something untrue.
+
+   Landing it is not free of side effects, though: because every existing
+   `/etc/carlos/apps/<host>.env` on the fleet gains this line, the *first*
+   sync pass after this ships will change the byte content of every active
+   unit tenant's file — `syncHost`'s `bytes.Equal` convergence check will see
+   a diff for each one and will restart each once (hibernated routes are
+   unaffected; `try-restart` is a no-op on an inactive unit). That one-time
+   fleet-wide restart is weighed and accepted deliberately, not an
+   overlooked side effect: the var cannot take effect without a restart.
+   Contrast `internal/appconfig/syncexec.go`'s `execAddrConfigHeader`,
+   which declines this exact trade for the socket-exec shape — a bare
+   comment header isn't worth bouncing every instance on the fleet. Here
+   the restart is not a cost of the payload, it *is* the payload landing.
 
    Where the var *is* set, it is **agent-owned in both directions**: set
    when there is a cache, and **removed** from the child's environment when
@@ -873,6 +888,20 @@ privileges.**
    ships (it is cheap and strictly better isolation) and candidate (a)'s
    per-route group machinery has to be built alongside it. **This is
    Paul's call and it is the only thing blocking a plan.**
+
+   **Resolved 2026-08-03: request-coupled purge ships alone.** TTL-bounded
+   staleness (≤ `DefaultCacheMaxTTL`, 300s) for scheduled sales open/close
+   transitions is accepted: the parent spec's `SalesEndAt` default change
+   already covers the common case, and a scheduled transition being up to
+   five minutes stale on a cached public page is within the same tolerance
+   the TTL already imposes on every uncached-to-cached transition; the
+   effective bound per page is the app's own max-age when smaller (titogo's
+   public pages set max-age=120, so its transitions bound at two minutes).
+   Candidate (a)'s per-route group machinery is the documented escalation if
+   production contradicts this. Decision taken in-session under delegated
+   authority (Paul: "keep going until all those are done"), recorded here
+   for veto.
+
 2. **Header name.** `Carlos-Purge` versus reusing the de-facto
    `Surrogate-Key` vocabulary, which some app frameworks already emit and
    which would make an app portable between CARLOS and a Fastly-style CDN.
