@@ -136,10 +136,24 @@ func (h *statusHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // left to serve" contract above belongs to the fleet page's own three
 // objects, which are the page, not arbitrary reads.
 //
-// The manifest read rides the same per-key cache as everything else, so
-// revoking public takes at most one TTL — and, symmetrically, a cached
-// public manifest keeps serving through a store outage exactly like any
-// other cached object (see get's stale-on-error half).
+// Ledger objects fall into two cache classes, because unlike the fleet
+// page's three fixed objects a public ledger has unboundedly many:
+//
+//   - ledgers.json and HEAD.json are MUTABLE and few — one manifest per
+//     public app, one HEAD per ledger — so they ride h.get's shared 60s
+//     cache. Revoking public therefore takes at most one TTL, and a cached
+//     public manifest keeps serving through a store outage exactly like any
+//     other cached object (get's stale-on-error half). The cache map cannot
+//     be grown by a stranger probing random sqids: get only writes an entry
+//     AFTER a successful store read (see its tail), so a miss — the whole
+//     of "no such app" — is never cached. Bounded by what actually exists.
+//   - entries/*.json and blobs/* are IMMUTABLE and unbounded in number
+//     (an entry per append, blobs up to ledger.MaxBlob each), so they are
+//     NOT cached in this process at all: a direct store read plus a
+//     year-long immutable Cache-Control, which puts the caching in browsers
+//     and CDNs where the memory isn't ours. That is deliberate: a public
+//     chain walker must not be able to pin arbitrary edge memory by simply
+//     reading every entry of a public ledger.
 func (h *statusHandler) serveLedger(w http.ResponseWriter, r *http.Request, p string) {
 	// path.Clean above already collapsed dot and empty segments; re-check
 	// them anyway, because this is the one place where a public request
@@ -159,7 +173,8 @@ func (h *statusHandler) serveLedger(w http.ResponseWriter, r *http.Request, p st
 			return
 		}
 	}
-	if !ledgerServable(parts[3:]) {
+	servable, immutable := ledgerShape(parts[3:])
+	if !servable {
 		http.NotFound(w, r)
 		return
 	}
@@ -181,6 +196,25 @@ func (h *statusHandler) serveLedger(w http.ResponseWriter, r *http.Request, p st
 	if !strings.HasSuffix(key, ".json") {
 		ctype = "application/octet-stream" // blobs are opaque bytes
 	}
+
+	if immutable {
+		// Uncached class: straight to the store, and let the caller cache
+		// it forever — an entry key commits to its own bytes (the ts-sha
+		// key) and a blob key IS its sha256, so neither can ever change
+		// meaning. A store error here is the same plain 404 as a key that
+		// was never written; nothing is logged, for the same reason the
+		// rest of this handler logs nothing.
+		body, _, err := h.store.Get(r.Context(), key)
+		if err != nil {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", ctype)
+		w.Header().Set("Cache-Control", ledgerImmutableCacheControl)
+		w.Write(body)
+		return
+	}
+
 	body, ctype, err := h.get(r.Context(), key, ctype)
 	if err != nil {
 		http.NotFound(w, r)
@@ -190,24 +224,36 @@ func (h *statusHandler) serveLedger(w http.ResponseWriter, r *http.Request, p st
 	w.Write(body)
 }
 
-// ledgerServable is the object-shape allowlist inside one app's ledger
-// subtree, given the path segments AFTER ledgers/<sqid>/<app>/. The ledger
-// primitive writes exactly four shapes (internal/ledger/ledger.go's key
-// builders) and the edge publishes exactly those: living under a public
-// app's prefix is not, by itself, a reason to hand an object to the
-// internet. Same allowlist spirit as statusRoutes, one level down.
-func ledgerServable(rest []string) bool {
+// ledgerImmutableCacheControl is what entries and blobs are served with: a
+// year, immutable. Content-addressed keys make that safe, and it is what
+// keeps the caching of an unbounded object set in browsers and CDNs instead
+// of this process's memory. ledgers.json and HEAD.json deliberately get NO
+// Cache-Control — they are the mutable head of the chain and their freshness
+// is the 60s server-side TTL's job, not a client's.
+const ledgerImmutableCacheControl = "public, max-age=31536000, immutable"
+
+// ledgerShape is the object-shape allowlist inside one app's ledger subtree,
+// given the path segments AFTER ledgers/<sqid>/<app>/. The ledger primitive
+// writes exactly four shapes (internal/ledger/ledger.go's key builders) and
+// the edge publishes exactly those: living under a public app's prefix is
+// not, by itself, a reason to hand an object to the internet. Same allowlist
+// spirit as statusRoutes, one level down.
+//
+// immutable splits the two cache classes documented on serveLedger — true
+// for content-addressed entries and blobs, false for the mutable
+// ledgers.json/HEAD.json pair. It is only meaningful when servable is true.
+func ledgerShape(rest []string) (servable, immutable bool) {
 	switch {
 	case len(rest) == 1: // ledgers/<sqid>/<app>/ledgers.json
-		return rest[0] == "ledgers.json"
+		return rest[0] == "ledgers.json", false
 	case len(rest) == 2: // .../<ledger>/HEAD.json
-		return rest[1] == "HEAD.json"
+		return rest[1] == "HEAD.json", false
 	case len(rest) == 3 && rest[1] == "entries": // .../<ledger>/entries/<ts>-<sha>.json
-		return strings.HasSuffix(rest[2], ".json")
+		return strings.HasSuffix(rest[2], ".json"), true
 	case len(rest) == 3 && rest[1] == "blobs": // .../<ledger>/blobs/<sha>
-		return true
+		return true, true
 	}
-	return false
+	return false, false
 }
 
 // get implements the cache contract documented on statusHandler: fresh cache

@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -55,19 +56,26 @@ func TestLedgerServingPublic(t *testing.T) {
 	entryKey, blobSHA := seedLedger(t, st, true)
 	h := newStatusHandler(st)
 
-	for path, wantCT := range map[string]string{
-		"/ledgers/bab/platform/ledgers.json":            "application/json",
-		"/ledgers/bab/platform/carbon/HEAD.json":        "application/json",
-		"/" + entryKey:                                  "application/json",
-		"/ledgers/bab/platform/carbon/blobs/" + blobSHA: "application/octet-stream",
+	// [contentType, cacheControl]: the mutable pair carries no Cache-Control
+	// (freshness is the handler's own 60s TTL); the content-addressed pair
+	// carries the immutable year, because it is cached by clients and CDNs
+	// instead of in this process.
+	for path, want := range map[string][2]string{
+		"/ledgers/bab/platform/ledgers.json":            {"application/json", ""},
+		"/ledgers/bab/platform/carbon/HEAD.json":        {"application/json", ""},
+		"/" + entryKey:                                  {"application/json", ledgerImmutableCacheControl},
+		"/ledgers/bab/platform/carbon/blobs/" + blobSHA: {"application/octet-stream", ledgerImmutableCacheControl},
 	} {
 		rr := getStatus(t, h, path)
 		if rr.Code != http.StatusOK {
 			t.Errorf("GET %s = %d, want 200", path, rr.Code)
 			continue
 		}
-		if ct := rr.Header().Get("Content-Type"); ct != wantCT {
-			t.Errorf("GET %s Content-Type = %q, want %q", path, ct, wantCT)
+		if ct := rr.Header().Get("Content-Type"); ct != want[0] {
+			t.Errorf("GET %s Content-Type = %q, want %q", path, ct, want[0])
+		}
+		if cc := rr.Header().Get("Cache-Control"); cc != want[1] {
+			t.Errorf("GET %s Cache-Control = %q, want %q", path, cc, want[1])
 		}
 	}
 	if body := getStatus(t, h, "/ledgers/bab/platform/carbon/blobs/"+blobSHA).Body.String(); body != "blobby" {
@@ -189,6 +197,83 @@ func TestLedgerServingMissingObjectIs404(t *testing.T) {
 		if rr := getStatus(t, h, path); rr.Code != http.StatusNotFound {
 			t.Errorf("GET %s = %d, want 404", path, rr.Code)
 		}
+	}
+}
+
+// cacheKeys snapshots the handler's in-memory cache under its own lock.
+func cacheKeys(h *statusHandler) map[string]bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	keys := make(map[string]bool, len(h.cache))
+	for k := range h.cache {
+		keys[k] = true
+	}
+	return keys
+}
+
+// TestLedgerCacheClasses is the memory-safety pin: a public ledger has
+// unboundedly many entries and blobs (blobs up to 4 MiB), so serving them
+// must NOT put anything in the handler's never-evicting cache — otherwise
+// anyone on the internet could pin arbitrary edge memory just by walking a
+// public chain. Only the mutable, bounded set (one ledgers.json per public
+// app, one HEAD.json per ledger) is cached.
+func TestLedgerCacheClasses(t *testing.T) {
+	dir := t.TempDir()
+	st := release.NewDirStore(dir)
+	entryKey, blobSHA := seedLedger(t, st, true)
+	h := newStatusHandler(st)
+
+	entryPath, blobPath := "/"+entryKey, "/ledgers/bab/platform/carbon/blobs/"+blobSHA
+	if rr := getStatus(t, h, entryPath); rr.Code != http.StatusOK {
+		t.Fatalf("GET %s = %d, want 200", entryPath, rr.Code)
+	}
+	if rr := getStatus(t, h, blobPath); rr.Code != http.StatusOK {
+		t.Fatalf("GET %s = %d, want 200", blobPath, rr.Code)
+	}
+	keys := cacheKeys(h)
+	if keys[entryKey] || keys["ledgers/bab/platform/carbon/blobs/"+blobSHA] {
+		t.Errorf("immutable objects were cached in-process: %v", keys)
+	}
+	// The gate itself is cached — that read is what bounds the map.
+	if want := ledger.ManifestKey("bab", "platform"); !keys[want] {
+		t.Errorf("manifest %s not cached: %v", want, keys)
+	}
+	if len(keys) != 1 {
+		t.Errorf("cache holds %d keys, want only the manifest: %v", len(keys), keys)
+	}
+
+	// Serving HEAD.json adds exactly one more key (the mutable class).
+	if rr := getStatus(t, h, "/ledgers/bab/platform/carbon/HEAD.json"); rr.Code != http.StatusOK {
+		t.Fatalf("GET HEAD.json = %d, want 200", rr.Code)
+	}
+	if keys = cacheKeys(h); len(keys) != 2 || !keys[ledger.HeadKey("bab", "platform", "carbon")] {
+		t.Errorf("after HEAD.json the cache holds %v, want manifest + HEAD", keys)
+	}
+
+	// A miss never grows the map: probing sqids that do not exist must not
+	// be a way to allocate memory in the edge (get only records an entry
+	// after a SUCCESSFUL store read).
+	for i, p := range []string{
+		"/ledgers/nope/nothing/ledgers.json",
+		"/ledgers/nope/nothing/carbon/HEAD.json",
+		"/ledgers/bab/platform/carbon/entries/20260101T000000Z-000000000000.json",
+	} {
+		if rr := getStatus(t, h, p); rr.Code != http.StatusNotFound {
+			t.Fatalf("probe %d (%s) = %d, want 404", i, p, rr.Code)
+		}
+	}
+	if after := cacheKeys(h); len(after) != 2 {
+		t.Errorf("probing grew the cache to %v", after)
+	}
+
+	// And because entries are not cached at all, removing the backing
+	// object is visible immediately — no stale copy is held anywhere in
+	// this process, even though the manifest gate is still cached.
+	if err := os.Remove(filepath.Join(dir, filepath.FromSlash(entryKey))); err != nil {
+		t.Fatalf("remove entry: %v", err)
+	}
+	if rr := getStatus(t, h, entryPath); rr.Code != http.StatusNotFound {
+		t.Errorf("removed entry = %d, want 404 (nothing cached in-process)", rr.Code)
 	}
 }
 
