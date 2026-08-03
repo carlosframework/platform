@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -729,6 +730,20 @@ func TestLedgerPageHasExactlyOneFetchCallSite(t *testing.T) {
 			t.Errorf("fetchJSON must refuse paths that are not same-origin absolute under the ledger branch; missing %q", needle)
 		}
 	}
+	// And it must decide on the path it will ACTUALLY fetch. A raw-string
+	// prefix check is not enough: the URL parser resolves percent-encoded
+	// dot segments (%2e%2e, .%2e) and strips tab/CR/LF before the request
+	// goes out, so bytes that look pinned can address another prefix by the
+	// time they are a request. Normalise first, check the normalised
+	// pathname, fetch that.
+	for _, needle := range []string{"new URL(path", "u.origin", "u.pathname", "u.search", "u.hash"} {
+		if !strings.Contains(body, needle) {
+			t.Errorf("fetchJSON must normalise the path before deciding on it; missing %q", needle)
+		}
+	}
+	if !strings.Contains(body, "fetch(u.pathname") {
+		t.Error("fetchJSON must fetch the NORMALISED pathname — the thing it checked")
+	}
 }
 
 // TestLedgerPagePinsChainKeys: the chain says where the next entry lives, and
@@ -755,9 +770,43 @@ func TestLedgerPagePinsChainKeys(t *testing.T) {
 		t.Error("pathForKey must refuse a key keyOK rejects")
 	}
 	body := funcBody(t, src, "function keyOK(")
-	for _, needle := range []string{"entries/", "blobs/", ".."} {
+	for _, needle := range []string{"entries/", "blobs/", "CHAIN_KEY_RE"} {
 		if !strings.Contains(body, needle) {
 			t.Errorf("keyOK must pin to the ledger's own prefixes; missing %q", needle)
+		}
+	}
+
+	// The pin is ANCHORED and whole-string, not a substring test: a
+	// prefix-only check passes on "…/entries/%2e%2e/x", which the URL parser
+	// then resolves back out of the prefix. Lifted out of the asset and run
+	// against the attack vectors here — the repo has no JavaScript runner
+	// (plan, "Explicitly out of scope"), but the pattern is plain
+	// RE2-compatible syntax, so Go can answer exactly the question the
+	// browser will.
+	re := assetRegexp(t, src, "CHAIN_KEY_RE")
+	for _, ok := range []string{
+		"ledgers/bab/platform/roadmap/entries/20260801T090000Z-022f0ab631a5.json",
+		"ledgers/bab/platform/roadmap/blobs/" + strings.Repeat("a", 64),
+	} {
+		if !re.MatchString(ok) {
+			t.Errorf("CHAIN_KEY_RE rejects a real chain key: %q", ok)
+		}
+	}
+	for _, bad := range []string{
+		"ledgers/bab/platform/roadmap/entries/%2e%2e/x.json",    // percent-encoded ".."
+		"ledgers/bab/platform/roadmap/entries/.%2e/%2e./x.json", // the mixed spellings
+		"ledgers/bab/platform/roadmap/entries/..",               // a bare dot segment
+		"ledgers/bab/platform/roadmap/entries/.hidden.json",     // leading dot
+		"ledgers/bab/platform/roadmap/entries/a\tb.json",        // tab: stripped before parsing
+		"ledgers/bab/platform/roadmap/entries/a\nb.json",
+		"ledgers/bab/platform/roadmap/entries/sub/dir.json",  // more than one tail segment
+		"ledgers/bab/platform/roadmap/entries/a\\..\\b.json", // backslash
+		"ledgers/bab/platform/roadmap/HEAD.json",             // not under entries/ or blobs/
+		"status/fleet.json",                                  // not a chain key at all
+		"/ledgers/bab/platform/roadmap/entries/x.json",       // already a path, not a key
+	} {
+		if re.MatchString(bad) {
+			t.Errorf("CHAIN_KEY_RE accepts a key it must refuse: %q", bad)
 		}
 	}
 	// A refused key is LOUD: the walk stops and says so. A silently skipped
@@ -777,11 +826,22 @@ func TestLedgerPageSanitizesLinks(t *testing.T) {
 	if !strings.Contains(src, "function safeHref(") {
 		t.Fatal("ledgers.html must define safeHref")
 	}
-	if got := strings.Count(src, ".href ="); got != 1 {
-		t.Errorf("ledgers.html assigns .href %d times, want exactly 1 (inside safeHref)", got)
+	// Matched as a PATTERN, not as the string ".href =": "a.href=url" is the
+	// same assignment with the spaces taken out, and a count that missed it
+	// would be a guard that any reformat could walk through. The trailing
+	// [^=] keeps a comparison (===, ==) from reading as an assignment.
+	hrefAssign := regexp.MustCompile(`\.href\s*=[^=]`)
+	found := hrefAssign.FindAllStringIndex(src, -1)
+	if len(found) != 1 {
+		t.Errorf("ledgers.html assigns .href %d times, want exactly 1 (inside safeHref)", len(found))
 	}
-	if !within(src, "function safeHref(", ".href =") {
+	if len(found) == 1 && !withinAt(src, "function safeHref(", found[0][0]) {
 		t.Error("the only .href assignment must be inside safeHref")
+	}
+	for _, banned := range []string{`["href"]`, `['href']`, "setAttribute('href'"} {
+		if strings.Contains(src, banned) {
+			t.Errorf("%q would route around safeHref", banned)
+		}
 	}
 	body := funcBody(t, src, "function safeHref(")
 	for _, needle := range []string{`"https:"`, `"http:"`, "protocol"} {
@@ -900,6 +960,48 @@ func within(src, decl, needle string) bool {
 	return idx >= start && idx < end
 }
 
+// withinAt reports whether the byte at idx falls inside the function declared
+// at decl — the index form of within, for needles found by regexp.
+func withinAt(src, decl string, idx int) bool {
+	start := strings.Index(src, decl)
+	if start < 0 {
+		return false
+	}
+	end := strings.Index(src[start+len(decl):], "\n  function ")
+	if end < 0 {
+		end = len(src)
+	} else {
+		end += start + len(decl)
+	}
+	return idx >= start && idx < end
+}
+
+// assetRegexp lifts a named JavaScript regexp literal out of an asset and
+// compiles it with Go's engine, so a pattern the page depends on can be
+// tested against real inputs without a JavaScript runtime. Only sound for
+// patterns in the common subset — anchors, classes, alternation, bounded
+// repeats — which is all these are; a pattern using lookaround or
+// backreferences would fail to compile here rather than pass silently.
+func assetRegexp(t *testing.T, src, name string) *regexp.Regexp {
+	t.Helper()
+	decl := "var " + name + " = /"
+	start := strings.Index(src, decl)
+	if start < 0 {
+		t.Fatalf("asset does not declare %s", name)
+	}
+	rest := src[start+len(decl):]
+	end := strings.Index(rest, "/;")
+	if end < 0 {
+		t.Fatalf("%s is not a regexp literal ending in /;", name)
+	}
+	pattern := strings.ReplaceAll(rest[:end], "\\/", "/")
+	re, err := regexp.Compile(pattern)
+	if err != nil {
+		t.Fatalf("compiling %s (%s): %v", name, pattern, err)
+	}
+	return re
+}
+
 // funcBody returns the source of the function declared at decl, by the same
 // "up to the next two-space-indented function" rule as within.
 func funcBody(t *testing.T, src, decl string) string {
@@ -914,4 +1016,42 @@ func funcBody(t *testing.T, src, decl string) string {
 		return rest
 	}
 	return rest[:len(decl)+end]
+}
+
+// TestLedgerPageBoundsTheWalk: prev_key is tenant content, so a chain can
+// point back at an entry the walk has already shown. Nothing in the hash
+// chain forbids it (each entry commits to the bytes before it, not to being
+// reached once), so the PAGE must: a repeated key stops the walk loudly,
+// the same way a key outside the ledger does. Without this, "Load more"
+// walks a loop forever, fetching the same entries and growing the page until
+// the tab dies.
+func TestLedgerPageBoundsTheWalk(t *testing.T) {
+	src := readAsset(t, "ledgers.html")
+	body := funcBody(t, src, "function walkBatch(")
+	for _, needle := range []string{"seen", "stopWalk("} {
+		if !strings.Contains(body, needle) {
+			t.Errorf("walkBatch must refuse to revisit a key; missing %q", needle)
+		}
+	}
+	if !strings.Contains(src, "chain loops") {
+		t.Error("a repeated key must render the loud 'chain loops' error")
+	}
+}
+
+// TestLedgerPageUnknownValuesAreEmDash: the fleet page's convention, held to
+// on a page whose values are tenant JSON. asText renders only strings and
+// finite numbers; an empty string, an object, a boolean, a NaN — anything
+// that would otherwise print as a blank cell or "[object Object]" — becomes
+// the titled em-dash instead.
+func TestLedgerPageUnknownValuesAreEmDash(t *testing.T) {
+	src := readAsset(t, "ledgers.html")
+	body := funcBody(t, src, "function asText(")
+	for _, needle := range []string{`typeof value === "number"`, `typeof value === "string"`, "return emDash();"} {
+		if !strings.Contains(body, needle) {
+			t.Errorf("asText must render only strings and numbers as text; missing %q", needle)
+		}
+	}
+	if !strings.Contains(funcBody(t, src, "function emDash("), `title = "unknown"`) {
+		t.Error("the em-dash must carry the fleet page's title so a reader can hover it")
+	}
 }

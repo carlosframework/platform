@@ -74,22 +74,36 @@
   // nothing else. No scheme and no host, so it can never leave this origin;
   // no leading "//", which is another host wearing a path's clothes; no
   // relative path, which would resolve against whichever depth the shell
-  // happens to be served at; no "..", no query, no fragment. A key out of a
-  // chain reaches here only after keyOK has pinned it — this door is the
-  // second lock, never the first.
+  // happens to be served at; no query, no fragment.
+  //
+  // It decides on the NORMALISED path and then fetches that. Checking the
+  // raw string would not be enough: the URL parser resolves percent-encoded
+  // dot segments ("%2e%2e", ".%2e", case-insensitively) and strips tab, CR
+  // and LF before a request goes out, so a string that reads as pinned can
+  // address a different prefix by the time it is a request. Deciding on
+  // u.pathname and fetching u.pathname closes the gap between what was
+  // checked and what is asked for. A key out of a chain reaches here only
+  // after keyOK has pinned it — this door is the second lock, never the
+  // first.
   function fetchJSON(path) {
     if (typeof path !== "string" || path.charAt(0) !== "/" || path.charAt(1) === "/") {
       return Promise.reject(new Error("not a same-origin absolute path"));
     }
-    if (path.indexOf(LEDGER_PATH_PREFIX) !== 0) {
+    var u;
+    try {
+      u = new URL(path, location.origin);
+    } catch (e) {
+      return Promise.reject(new Error("not a resolvable path"));
+    }
+    if (u.origin !== location.origin || u.search !== "" || u.hash !== "") {
+      return Promise.reject(new Error("path leaves this origin or carries a query"));
+    }
+    if (u.pathname.indexOf(LEDGER_PATH_PREFIX) !== 0 || u.pathname.indexOf("..") !== -1) {
       return Promise.reject(new Error("path outside the ledger branch"));
     }
-    if (path.indexOf("..") !== -1 || path.indexOf("?") !== -1 || path.indexOf("#") !== -1) {
-      return Promise.reject(new Error("path carries traversal, a query or a fragment"));
-    }
-    return fetch(path, { credentials: "omit" }).then(function (res) {
+    return fetch(u.pathname, { credentials: "omit" }).then(function (res) {
       if (!res.ok) {
-        throw new Error(path + ": " + res.status);
+        throw new Error(u.pathname + ": " + res.status);
       }
       return res.json();
     });
@@ -269,14 +283,21 @@
     return el;
   }
 
-  // asText is the one value-to-node door: known values become plain text
-  // (never markup — every one of them is tenant writing), null and undefined
-  // become emDash().
+  // asText is the one value-to-node door, and it renders only the two shapes
+  // a published field is ever meant to be: a non-empty string, or a finite
+  // number. Everything else — null, undefined, an empty string, an object,
+  // an array, a boolean, a NaN — is UNKNOWN and becomes the em-dash. The
+  // narrow reading is deliberate: the values are tenant JSON, and String()
+  // on the wrong shape prints "[object Object]" or a blank cell, both of
+  // which read as data rather than as "we didn't get this".
   function asText(value) {
-    if (value === null || value === undefined) {
-      return emDash();
+    if (typeof value === "number" && isFinite(value)) {
+      return document.createTextNode(String(value));
     }
-    return document.createTextNode(String(value));
+    if (typeof value === "string" && value !== "") {
+      return document.createTextNode(value);
+    }
+    return emDash();
   }
 
   // asObject guards every value that arrives as parsed JSON before a field is
@@ -326,16 +347,29 @@
     document.getElementById("page-subtitle").textContent = subtitle;
   }
 
+  // CHAIN_KEY_RE is the whole shape a chain-supplied key may have: the
+  // ledgers/ prefix, three name segments, entries/ or blobs/, and exactly
+  // ONE final segment out of a deliberately small charset. Anchored and
+  // whole-string on purpose — a prefix-only test passes on
+  // ".../entries/%2e%2e/x", which the URL parser resolves straight back out
+  // of the prefix, and it passes on keys carrying a tab or a newline, which
+  // the parser strips before the request goes out. The charset also has no
+  // "%", no backslash and no "/", so none of those spellings can be built,
+  // and the tail may not start with a dot, so a bare ".." or a hidden file
+  // is out too.
+  var CHAIN_KEY_RE = /^ledgers\/[A-Za-z0-9][A-Za-z0-9-]{0,63}\/[A-Za-z0-9][A-Za-z0-9-]{0,63}\/[a-z0-9][a-z0-9-]{0,63}\/(entries|blobs)\/[A-Za-z0-9_-][A-Za-z0-9._-]{0,127}$/;
+
   // keyOK pins a chain-supplied key to THIS ledger before it can become a
   // URL — the same prefix pin ledger.Walk applies server-side
-  // (internal/ledger/walk.go). prev_key is tenant content: without this pin
-  // the page would follow it to another app's chain, or to any other key
-  // this origin serves, on the tenant's say-so, turning the viewer into a
-  // same-origin fetch gadget. blobs/ is allowed alongside entries/ because
-  // the roadmap renderer (Task 7) reads its corpus from this same chain's
-  // blob prefix.
+  // (internal/ledger/walk.go), tightened for a browser: the shape check
+  // above first, then the key's own prefix must be this page's own chain.
+  // prev_key is tenant content, and without this pin the page would follow
+  // it to another app's chain, or to any other key this origin serves, on
+  // the tenant's say-so — a same-origin fetch gadget. blobs/ is allowed
+  // alongside entries/ because the roadmap renderer (Task 7) reads its
+  // corpus from this same chain's blob prefix.
   function keyOK(key, ctx) {
-    if (typeof key !== "string" || key === "" || key.indexOf("..") !== -1) {
+    if (typeof key !== "string" || !CHAIN_KEY_RE.test(key)) {
       return false;
     }
     var base = "ledgers/" + ctx.sqid + "/" + ctx.app + "/" + ctx.ledger + "/";
@@ -582,6 +616,10 @@
         more: more,
         status: status,
         shown: 0,
+        // Prototype-less on purpose: the keys are chain-supplied, and a
+        // plain object would answer "seen" for "constructor" and refuse to
+        // record "__proto__".
+        seen: Object.create(null),
         cursor: { key: stringOr(head.head_key), sha: stringOr(head.head_sha256) }
       };
       more.addEventListener("click", function () {
@@ -616,6 +654,18 @@
       return;
     }
     var at = state.cursor;
+    // A chain may point back at an entry already shown: the hash chain
+    // forbids altering an entry, not being REACHED twice, and prev_key is
+    // tenant content either way. Unbounded, that walk fetches the same
+    // entries forever and grows the page until the tab dies, so a repeat is
+    // terminal and says so. (The bound is the seen set, not HEAD's count:
+    // HEAD rides a 60s cache while entries are immutable, so a reader can
+    // legitimately see entries a cached HEAD hasn't counted yet.)
+    if (state.seen[at.key] === true) {
+      stopWalk(state, "This chain loops — it points back at an entry already shown, so the walk stopped here: " + at.key);
+      return;
+    }
+    state.seen[at.key] = true;
     var path = pathForKey(at.key, state.ctx);
     if (path === "") {
       stopWalk(state, "The chain leaves this ledger — the next key is outside this ledger's own entries, so the walk stopped here: " + at.key);
