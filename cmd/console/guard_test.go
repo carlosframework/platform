@@ -27,6 +27,13 @@ func TestRefuseScopedKeyRefusesScopedSeed(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Confirmed BEFORE the assertion it explains: if MintKeyGrant ever
+	// stopped emitting the scoped prefix, refuseScopedKey would return nil
+	// and the assertion below would already fail on its own (misleadingly,
+	// as "no refusal") — this check is what would tell someone WHY.
+	if !strings.HasPrefix(scopedSeed, release.ScopedKeyPrefix) {
+		t.Fatalf("test setup: MintKeyGrant seed %q does not carry the scoped prefix — this test would pass for the wrong reason", scopedSeed)
+	}
 
 	err = refuseScopedKey(scopedSeed)
 	if err == nil {
@@ -35,9 +42,6 @@ func TestRefuseScopedKeyRefusesScopedSeed(t *testing.T) {
 	want := "console: CARLOS_RELEASE_KEY holds a scoped key — the console promotes with the deployment's ROOT key or runs read-only with none; a scoped key would sign pointers the fleet refuses"
 	if err.Error() != want {
 		t.Fatalf("refuseScopedKey error = %q, want the exact message %q", err.Error(), want)
-	}
-	if !strings.HasPrefix(scopedSeed, release.ScopedKeyPrefix) {
-		t.Fatalf("test setup: MintKeyGrant seed %q does not carry the scoped prefix — this test would pass for the wrong reason", scopedSeed)
 	}
 }
 

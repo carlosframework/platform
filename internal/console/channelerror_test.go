@@ -148,3 +148,45 @@ func TestAPIChannelsErrorRowHidesGrantDetails(t *testing.T) {
 		t.Fatalf("console log = %q, want the detailed (grant-naming) error logged server-side", logBuf.String())
 	}
 }
+
+// TestAPIPromoteHidesGrantDetailsOnExistingPointer: the same class of leak as
+// TestAPIChannelsErrorRowHidesGrantDetails, reached through a different door.
+// Promoting a fresh version onto a channel whose CURRENT pointer fails
+// verification (an expired grant, here) makes Signer.Promote's own
+// re-verification of that existing pointer fail (internal/release/release.go),
+// and its wrapped error — same verifyPointer text, same grant label and
+// timestamps — used to ride the 409 body straight back to the caller
+// unchanged (review round, issue #26 item 4 follow-up: the fix originally
+// only covered handleAPIChannels).
+func TestAPIPromoteHidesGrantDetailsOnExistingPointer(t *testing.T) {
+	fx := newConsoleFixture(t)
+	now := time.Now()
+	if _, err := fx.st.CreateAppIn(OpsAccountID, "titogo", "paul@keymail.dev", now); err != nil {
+		t.Fatal(err)
+	}
+	shipVersion(t, fx, "titogo", "abc1234")
+
+	const grantName = "topsecret-promote-label"
+	// canary/x already holds a pointer (some earlier version) whose grant has
+	// expired — the promote below targets the SAME channel with a different,
+	// freshly-shipped version, so PromoteOnLadder's write step must read and
+	// re-verify this exact pointer before replacing it.
+	plantExpiredGrantPointer(t, fx, "titogo", "canary/x", "def5678", grantName)
+
+	token := cliToken(t, fx, "paul@keymail.dev", "code-promote-hide-grant")
+	status, out := postJSON(t, fx.ts.URL+"/api/cli/apps/bab/titogo/promote",
+		map[string]string{"version": "abc1234", "channel": "canary/x"}, token)
+	if status != http.StatusConflict {
+		t.Fatalf("promote over an unverifiable existing pointer = %d %v, want 409", status, out)
+	}
+	errText := str(t, out, "error")
+	if strings.Contains(errText, grantName) {
+		t.Fatalf("promote error = %q, leaks the grant label %q", errText, grantName)
+	}
+	if strings.Contains(errText, "expired") {
+		t.Fatalf("promote error = %q, leaks grant expiry detail", errText)
+	}
+	if errText == "" {
+		t.Fatal("promote error is empty, want a generic refusal naming the failure")
+	}
+}
