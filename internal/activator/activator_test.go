@@ -2250,10 +2250,17 @@ func TestExecBackendStartPurgesHostCacheOnSpawn(t *testing.T) {
 		defer proc.Stop(context.Background())
 	}
 
-	if _, ok := cache.Get(stale); ok {
+	// GetFor is the cache's request-time lookup (the by-VaryValue one is
+	// package-internal); both entries were stored from responses with no Vary,
+	// so any request for the URL reaches them.
+	cached := func(k edge.CacheKey) bool {
+		_, ok := cache.GetFor(k, httptest.NewRequest("GET", "http://"+k.Host+k.Path, nil))
+		return ok
+	}
+	if cached(stale) {
 		t.Fatal("spawning a fresh process for a host must drop that host's cached responses")
 	}
-	if _, ok := cache.Get(otherHost); !ok {
+	if !cached(otherHost) {
 		t.Fatal("another host's cached responses must survive a spawn")
 	}
 }
