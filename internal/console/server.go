@@ -124,6 +124,11 @@ type Server struct {
 	// km.SendApp in production, a capture in tests. A field rather than a
 	// direct call so an alertPass assertion needs no keymail server.
 	sendApp func(ctx context.Context, token, to, subject, body string) (string, error)
+	// metricsCache holds the result of LoadMetrics's last successful bucket
+	// sweep (metricsview.go), shared across callers for metricsCacheTTL so
+	// the operator dashboard and every owner's app-metrics page don't each
+	// re-sweep 48h of chunks per request.
+	metricsCache metricsCache
 }
 
 // NewServer wires a server over an opened Store, loading (or minting) the
