@@ -22,6 +22,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"text/tabwriter"
 	"time"
@@ -33,6 +34,12 @@ import (
 	"github.com/carlosframework/platform/internal/ledger/check"
 	"github.com/carlosframework/platform/internal/ledger/contributors"
 	"github.com/carlosframework/platform/internal/ledger/milestones"
+	"github.com/carlosframework/platform/internal/ledger/prompts"
+	"github.com/carlosframework/platform/internal/ledger/prompts/control"
+	"github.com/carlosframework/platform/internal/ledger/prompts/redact"
+	"github.com/carlosframework/platform/internal/ledger/prompts/store"
+	"github.com/carlosframework/platform/internal/ledger/prompts/summarise"
+	"github.com/carlosframework/platform/internal/ledger/prompts/transcript"
 	"github.com/carlosframework/platform/internal/ledger/roadmap"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
@@ -1238,6 +1245,25 @@ commands:
                                        snapshot but writes nothing; without
                                        -yes, confirms interactively before
                                        appending.
+  prompts sweep [-transcripts <dir>] [-terms <file>] [-threshold 3]
+                 [-sessions <file>]
+  prompts build -contributor <name> [-transcripts <dir>] [-personal <file>]
+                 [-sessions <file>] [-terms <file>] [-threshold 3]
+                 [-source <label>] [-no-summaries] [-max-calls N] [-dry-run]
+                                       the prompt registry's two OFFLINE verbs
+                                       (§3.3), run on the machine the
+                                       transcripts are on and nowhere else.
+                                       sweep scores every raw transcript
+                                       against the crown-jewel term list and
+                                       prints proposed sessions-file lines; it
+                                       appends nothing itself. build redacts,
+                                       summarises, re-scans its own output with
+                                       an independently written scanner and
+                                       promotes — writing local state only.
+                                       Neither verb publishes anything: that is
+                                       "prompts publish", and there is no
+                                       --force and no --skip-scan on either
+                                       side of it.
   check   -app <a> [-account <acct>] [-transcripts <dir>] [-horizon 7]
                    [-timeout 10s] [-json]
                                        §5.3's freshness verb: one line per
@@ -1296,6 +1322,8 @@ func RunLedger(args []string) {
 		RunLedgerCarbon(args[1:])
 	case "contributors":
 		RunLedgerContributors(args[1:])
+	case "prompts":
+		RunLedgerPrompts(args[1:])
 	case "check":
 		runLedgerCheck(args[1:])
 	case "verify":
@@ -2579,6 +2607,574 @@ func runLedgerContributorsAccrue(args []string) {
 		log.Fatalf("ledger contributors accrue: %v", err)
 	}
 	fmt.Fprintf(stdout, "appended %d contributor(s)\n", len(payload.Contributors))
+}
+
+// ---- carlos ledger prompts ----
+
+// defaultCrownJewelsFile is the committed, PR-reviewed §6.3 term list. It is a
+// repo-relative default for the same reason -overlay's is: the file is part of
+// the project's reviewed surface, and changing what counts as a crown jewel is
+// a pull request rather than a flag value someone types once.
+const defaultCrownJewelsFile = "docs/ledgers/prompts-crownjewels.txt"
+
+// promptsNow is the build clock as a seam. A corpus is content-addressed, so
+// two builds over identical inputs must produce a byte-identical manifest —
+// generated_at is the one field that moves on its own, and a test that asserts
+// "an unchanged tree promotes the same manifest sha" has to be able to hold it
+// still.
+var promptsNow = time.Now
+
+// The two Summariser interfaces in this tree are declared INDEPENDENTLY:
+// internal/ledger/prompts declares its own so it never imports the package that
+// dials the network, and internal/ledger/prompts/summarise declares its own so
+// its client is checkable against its own seam. Go's structural typing is what
+// lets both be true — and this line is what makes it a compile error rather
+// than a runtime surprise the first time one of them gains a method or changes
+// a signature.
+var _ prompts.Summariser = (*summarise.Haiku)(nil)
+
+// newPromptsSummariser is the §8 seam. summarise.NewHaiku returns a TYPED nil
+// when there is no ANTHROPIC_API_KEY, and assigning that straight into an
+// interface variable would produce a NON-nil interface holding a nil pointer —
+// which BuildCorpus's `Summariser != nil` no-key gate would then happily call
+// through, panicking on a box that simply has no key. The explicit conversion
+// below is the whole reason this is a function rather than an expression, and
+// the reason it is a var is so a test can substitute a summariser with no
+// network behind it.
+var newPromptsSummariser = func() prompts.Summariser {
+	if h := summarise.NewHaiku(); h != nil {
+		return h
+	}
+	return nil
+}
+
+// promptsLedgerUsage is RunLedgerPrompts' own usage line, printed for a bare
+// "carlos ledger prompts", an unrecognized sub, and "-h" — the same
+// bare/unknown/-h convention every other ledger usage constant follows.
+const promptsLedgerUsage = `usage: carlos ledger prompts <command>
+
+commands:
+  sweep [-transcripts <dir>] [-terms ` + defaultCrownJewelsFile + `]
+        [-threshold 3] [-sessions <file>]
+                                       §6.3's mandatory centralised-service
+                                       sweep: score every RAW transcript
+                                       against the crown-jewel term list and
+                                       print one proposed sessions-file line
+                                       per flagged session. It appends NOTHING
+                                       itself — ">>" into your sessions file is
+                                       your own act. With -sessions it prints
+                                       only flags that carry no disposition
+                                       yet, so a second sweep after review is
+                                       silent.
+  build -contributor <name> [-transcripts <dir>] [-personal <file>]
+        [-sessions <file>] [-terms <file>] [-threshold 3] [-source <label>]
+        [-no-summaries] [-max-calls N] [-dry-run]
+                                       redact this machine's sessions, merge
+                                       them into the retained corpus, summarise
+                                       (cache-first), re-scan the finished
+                                       bytes with an independently written
+                                       scanner, and promote — writing LOCAL
+                                       STATE ONLY. This verb never publishes
+                                       and never touches the network except to
+                                       summarise; "carlos ledger prompts
+                                       publish" is the verb that uploads.
+                                       -dry-run stages and scans and promotes
+                                       nothing. -contributor is required on a
+                                       first build and remembered afterwards.
+`
+
+// RunLedgerPrompts dispatches the prompts sub-verb group under "ledger".
+func RunLedgerPrompts(args []string) {
+	if len(args) == 0 {
+		fmt.Fprint(os.Stderr, promptsLedgerUsage)
+		os.Exit(1)
+	}
+	switch args[0] {
+	case "sweep":
+		runLedgerPromptsSweep(args[1:])
+	case "build":
+		runLedgerPromptsBuild(args[1:])
+	default:
+		fmt.Fprint(os.Stderr, promptsLedgerUsage)
+		os.Exit(1)
+	}
+}
+
+// promptsSweepHeader is every line of it a `#` comment, deliberately: the whole
+// point of this verb's output is that an operator can review it and then append
+// it verbatim, and control.ParseSessions is STRICT — a bare header line would
+// make `carlos ledger prompts sweep >> ~/.carlos/prompts-sessions.txt` produce
+// a file the next build refuses to parse.
+const promptsSweepHeader = `# carlos ledger prompts sweep — spec §6.3's mandatory centralised-service check.
+#
+# Each session below has at least the threshold number of DISTINCT crown-jewel
+# terms in its RAW transcript and carries no disposition yet, so
+# "carlos ledger prompts build" refuses until it does. Nothing has been written
+# to any file: review each one, keep or change the proposed line, then append
+# them yourself —
+#
+#   carlos ledger prompts sweep >> ~/.carlos/prompts-sessions.txt
+#
+# The three dispositions:
+#
+#   withhold <id> <personal-safety|security|third-party|beyond-intent>
+#                          publish a tombstone: date, prompt count and reason,
+#                          no content
+#   omit <id>              publish nothing at all; only the omitted count moves
+#   reviewed <id> <note>   publish it; the count publishes too, as
+#                          security_reviewed
+#
+# The proposal below is always "withhold ... security", because over-withholding
+# is recoverable and publication is not (§6). "reviewed" is the one you will
+# most often want, and deciding that is a judgment this tool will not make for
+# you.
+#
+`
+
+func runLedgerPromptsSweep(args []string) {
+	if err := ledgerPromptsSweep(args); err != nil {
+		log.Fatalf("ledger prompts sweep: %v", err)
+	}
+}
+
+// ledgerPromptsSweep is the sweep with its failures RETURNED rather than
+// Fatal-ed, so the tests can assert on them in-process; runLedgerPromptsSweep
+// is the thin process-exiting wrapper, matching runShipAPI's own split.
+func ledgerPromptsSweep(args []string) error {
+	fs := flag.NewFlagSet("ledger prompts sweep", flag.ExitOnError)
+	transcripts := fs.String("transcripts", "", "local transcript root (default: $CLAUDE_PROJECTS_DIR, else ~/.claude/projects)")
+	termsPath := fs.String("terms", defaultCrownJewelsFile, "crown-jewel term list (one term per line; #-comments and blanks skipped)")
+	threshold := fs.Int("threshold", control.DefaultThreshold, "flag a session at this many DISTINCT terms")
+	sessionsPath := fs.String("sessions", "", "sessions file to read dispositions from — a flag that already carries one is not printed")
+	fs.Parse(args)
+
+	terms, err := readCrownJewels(*termsPath)
+	if err != nil {
+		return err
+	}
+	ctl, err := readPromptsSessions(*sessionsPath)
+	if err != nil {
+		return err
+	}
+	root, err := promptsTranscriptRoot(*transcripts)
+	if err != nil {
+		return err
+	}
+	paths, err := promptsSessionPaths(root)
+	if err != nil {
+		return err
+	}
+	flags, err := control.Sweep(terms, paths, *threshold)
+	if err != nil {
+		return err
+	}
+	undisposed := control.Undisposed(flags, ctl)
+	if len(undisposed) == 0 {
+		// Silence, not "nothing to do": this output is appended, and a
+		// reassuring line would be appended too.
+		return nil
+	}
+
+	fmt.Fprint(stdout, promptsSweepHeader)
+	for _, f := range undisposed {
+		// The terms go on their OWN line rather than trailing the disposition.
+		// control.ParseSessions refuses any field after a withhold's reason
+		// (a run-on line silently drops a second disposition), so a same-line
+		// comment would make this output unappendable — which would defeat the
+		// only reason it is shaped like a sessions file at all.
+		fmt.Fprintf(stdout, "# %s — %d distinct crown-jewel term(s): %s\n", f.SessionID, len(f.Terms), strings.Join(f.Terms, ", "))
+		fmt.Fprintf(stdout, "withhold %s %s\n", f.SessionID, control.Security)
+	}
+	return nil
+}
+
+func runLedgerPromptsBuild(args []string) {
+	if err := ledgerPromptsBuild(args); err != nil {
+		log.Fatalf("ledger prompts build: %v", err)
+	}
+}
+
+// ledgerPromptsBuild is §5.2's offline verb. The steps below are the plan's
+// "build flow, exactly", numbered to match:
+//
+//  1. Resolve the source label and the contributor slug BEFORE anything else.
+//     -contributor is required on a first build and remembered in state.json
+//     after; a -contributor that drifts from the recorded one is store.Open's
+//     hard error, never a second empty corpus beside the real one.
+//  2. Parse -personal, -sessions and -terms BEFORE any transcript is opened.
+//     A malformed control file must not be discovered halfway through a
+//     redaction pass (Plan 2's before-dialing convention, applied to
+//     before-reading).
+//  3. Discover + the crown-jewel sweep + the undisposed refusal, all of which
+//     BuildCorpus does before it reads a single line of content into a corpus.
+//  4. BuildCorpus: redact, merge, re-pass, summarise (cache-first, skipped
+//     entirely under -no-summaries or with no key — a keyless run still carries
+//     every CACHED summary and gist forward through today's rules), shard,
+//     stage.
+//  5. leakscan over the staged bytes. Any hit and BuildCorpus returns an error
+//     naming each hit's rule, file and MASKED path, leaves staging in place for
+//     inspection, and promotes nothing; this function's job is to surface that
+//     verbatim and exit non-zero.
+//  6. Print the table. -dry-run stops here, having written nothing outside
+//     staging.
+//  7. Promote (BuildCorpus's own last step) and print the summary line, plus —
+//     when anything is unsummarised — the exact re-run line that would fill
+//     them in.
+func ledgerPromptsBuild(args []string) error {
+	fs := flag.NewFlagSet("ledger prompts build", flag.ExitOnError)
+	contributor := fs.String("contributor", "", "who is publishing this corpus — required on a first build, remembered in state.json afterwards")
+	transcripts := fs.String("transcripts", "", "local transcript root (default: $CLAUDE_PROJECTS_DIR, else ~/.claude/projects)")
+	personalPath := fs.String("personal", "", "personal redaction budget file (§6.3) — one literal or /regexp/ per line")
+	sessionsPath := fs.String("sessions", "", "sessions file: withhold/omit/reviewed dispositions, one per line")
+	termsPath := fs.String("terms", defaultCrownJewelsFile, "crown-jewel term list (one term per line; #-comments and blanks skipped)")
+	threshold := fs.Int("threshold", control.DefaultThreshold, "flag a session at this many DISTINCT crown-jewel terms")
+	sourceFlag := fs.String("source", "", "override the source label (default: $CARLOS_LEDGER_SOURCE, else the salt file)")
+	noSummaries := fs.Bool("no-summaries", false, "make no Haiku calls at all; cached summaries and gists are still carried forward")
+	maxCalls := fs.Int("max-calls", 0, "cap the number of Haiku calls this run may make (0: no cap)")
+	dryRun := fs.Bool("dry-run", false, "build and scan into staging, print the table, and promote nothing")
+	fs.Parse(args)
+
+	// Step 1. -source is checked against the same shape carbon.SourceLabel
+	// holds $CARLOS_LEDGER_SOURCE to: prompts and carbon share one label space
+	// per machine, so a typo'd label here would publish a corpus attributed to
+	// a machine that has never published a carbon row.
+	src := *sourceFlag
+	if src != "" {
+		if !carbon.ValidSourceLabel(src) {
+			return fmt.Errorf("-source %q is not a name-pair label like ada-stargazing", src)
+		}
+	} else {
+		var err error
+		if src, err = carbon.SourceLabel(); err != nil {
+			return err
+		}
+	}
+
+	dir, err := store.DefaultDir()
+	if err != nil {
+		return err
+	}
+	name := strings.TrimSpace(*contributor)
+	if name == "" {
+		recorded, cerr := store.Contributor(dir)
+		if os.IsNotExist(cerr) {
+			return fmt.Errorf("-contributor is required on this machine's first build: it names who is publishing and fixes the slug the corpus lives under, and there is no safe default for either. It is remembered in %s afterwards, so this is the only run that needs it", filepath.Join(dir, "state.json"))
+		}
+		if cerr != nil {
+			return cerr
+		}
+		name = recorded
+	}
+	st, err := store.Open(dir, name)
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(stdout, "source: %s\ncontributor: %s (slug %s)\n", src, name, st.Slug)
+
+	// Step 2 — every control file, parsed, before a transcript is opened.
+	personal, err := readPromptsPersonal(*personalPath)
+	if err != nil {
+		return err
+	}
+	ctl, err := readPromptsSessions(*sessionsPath)
+	if err != nil {
+		return err
+	}
+	terms, err := readCrownJewels(*termsPath)
+	if err != nil {
+		return err
+	}
+	root, err := promptsTranscriptRoot(*transcripts)
+	if err != nil {
+		return err
+	}
+	// A stat, not a read — and it earns its place here because "no such file or
+	// directory" against a path the operator never typed is the least
+	// actionable failure this verb has.
+	if fi, serr := os.Stat(root); serr != nil || !fi.IsDir() {
+		return fmt.Errorf("no transcript directory at %s — point -transcripts at this machine's ~/.claude/projects, or set $CLAUDE_PROJECTS_DIR", root)
+	}
+
+	// Steps 3-5, all inside BuildCorpus: the sweep and its undisposed refusal
+	// come before any content is read, and the post-build scan comes before
+	// anything is promoted.
+	var summariser prompts.Summariser
+	var budget *promptsCallCap
+	if !*noSummaries {
+		summariser = newPromptsSummariser()
+		if summariser != nil && *maxCalls > 0 {
+			budget = &promptsCallCap{inner: summariser, left: *maxCalls}
+			summariser = budget
+		}
+	}
+	res, err := prompts.BuildCorpus(context.Background(), st, prompts.BuildOpts{
+		Root:        root,
+		Contributor: name,
+		Source:      src,
+		Personal:    personal,
+		Controls:    ctl,
+		CrownJewels: terms,
+		Threshold:   *threshold,
+		Summariser:  summariser,
+		Now:         promptsNow,
+		DryRun:      *dryRun,
+	})
+	if err != nil {
+		return err
+	}
+
+	// Step 6.
+	printPromptsTable(res)
+	if budget != nil && budget.refused > 0 {
+		fmt.Fprintf(stdout, "-max-calls %d: %d further summary call(s) were not made — re-run to fill in the rest; a cached summary or gist is never paid for twice\n", *maxCalls, budget.refused)
+	}
+	if *dryRun {
+		fmt.Fprintf(stdout, "-dry-run: nothing promoted and nothing retained; the staged, scanned corpus is at %s — read it, then re-run without -dry-run\n", res.Dir)
+		return nil
+	}
+
+	// Step 7.
+	t := res.Index.Totals
+	fmt.Fprintf(stdout, "built corpus %s: %d sessions, %d prompts, %d summarised, %d redactions — manifest %s\n",
+		st.Slug, t.Sessions, t.Prompts, t.Summarised, t.Redactions, res.Payload.ManifestSHA256[:12])
+	// A tombstone has no summary by design (§6.3 publishes its date, prompt
+	// count and reason and nothing else), so it is not a gap to nag about.
+	if missing := t.Sessions - t.Withheld - t.Summarised; missing > 0 {
+		fmt.Fprintf(stdout, "%d session(s) carry no summary — set ANTHROPIC_API_KEY and re-run:\n  %s\n", missing, promptsRebuildLine(fs, name))
+	}
+	return nil
+}
+
+// promptsCallCap enforces -max-calls. It refuses rather than fails: a
+// summariser error is never a build failure (a row with no line falls back to
+// its first prompt), so exhausting the budget leaves an honest, unsummarised
+// corpus and a count of what was skipped — which is what makes -max-calls a
+// cost lever rather than a way to break a build halfway.
+type promptsCallCap struct {
+	inner   prompts.Summariser
+	left    int
+	refused int
+}
+
+// errPromptsCallCap is deliberately swallowed by BuildCorpus like any other
+// summariser failure. It exists to be counted here, not to be surfaced there.
+var errPromptsCallCap = errors.New("ledger prompts build: -max-calls budget spent")
+
+func (c *promptsCallCap) take() bool {
+	if c.left <= 0 {
+		c.refused++
+		return false
+	}
+	c.left--
+	return true
+}
+
+func (c *promptsCallCap) Session(ctx context.Context, p []string) (string, error) {
+	if !c.take() {
+		return "", errPromptsCallCap
+	}
+	return c.inner.Session(ctx, p)
+}
+
+func (c *promptsCallCap) Gists(ctx context.Context, replies []string) ([]string, error) {
+	if !c.take() {
+		return nil, errPromptsCallCap
+	}
+	return c.inner.Gists(ctx, replies)
+}
+
+// printPromptsTable is the plan's step 6. The per-category breakdown prints
+// only the categories that actually fired: the PUBLISHED payload carries all
+// fourteen with their zeros (an aggregate is a statement about the whole
+// vocabulary), but fourteen mostly-zero rows in a terminal is noise an operator
+// stops reading, and the corpus itself is where the honest full vocabulary
+// lives.
+func printPromptsTable(res *prompts.BuildResult) {
+	t := res.Index.Totals
+	w := tabwriter.NewWriter(stdout, 0, 4, 2, ' ', 0)
+	fmt.Fprintf(w, "sessions\t%d\n", t.Sessions)
+	fmt.Fprintf(w, "prompts\t%d\n", t.Prompts)
+	fmt.Fprintf(w, "summarised\t%d\n", t.Summarised)
+	fmt.Fprintf(w, "redactions\t%d\n", t.Redactions)
+	for _, cat := range sortedNonZeroKeys(res.Payload.Redacted) {
+		// session-withheld's unit is a SESSION, not a marker, so it is the one
+		// category that does not add into the redactions total above it. Said
+		// plainly here, because a breakdown that sums to more than its own
+		// heading reads as an arithmetic bug rather than as two units.
+		unit := ""
+		if cat == string(redact.SessionWithheld) {
+			unit = " (whole sessions, not in-line markers)"
+		}
+		fmt.Fprintf(w, "  %s\t%d%s\n", cat, res.Payload.Redacted[cat], unit)
+	}
+	fmt.Fprintf(w, "withheld\t%d\n", t.Withheld)
+	fmt.Fprintf(w, "omitted\t%d\n", t.Omitted)
+	fmt.Fprintf(w, "security-reviewed\t%d\n", t.SecurityReviewed)
+	fmt.Fprintf(w, "corpus bytes\t%d in %d file(s)\n", res.Payload.Bytes, res.Payload.Files)
+	if name, size := largestCorpusFile(res.Dir); name != "" {
+		fmt.Fprintf(w, "largest file\t%s (%d bytes)\n", name, size)
+	}
+	// The reader's refusals, by reason. A corpus that silently drops lines is
+	// not a working record; these are the lines it dropped and why.
+	skipped := map[string]int{}
+	for _, row := range res.Index.Sessions {
+		for reason, n := range row.Skipped {
+			skipped[reason] += n
+		}
+	}
+	for _, reason := range sortedNonZeroKeys(skipped) {
+		fmt.Fprintf(w, "  skipped %s\t%d\n", reason, skipped[reason])
+	}
+	w.Flush()
+}
+
+func sortedNonZeroKeys(m map[string]int) []string {
+	var out []string
+	for k, v := range m {
+		if v > 0 {
+			out = append(out, k)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// largestCorpusFile is the number the shard cap and the blob cap are both about
+// — an operator watching it climb toward 4 MiB is an operator who finds out
+// before the write door does.
+func largestCorpusFile(dir string) (string, int64) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return "", 0
+	}
+	var name string
+	var size int64
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		fi, err := e.Info()
+		if err != nil {
+			continue
+		}
+		if name == "" || fi.Size() > size || (fi.Size() == size && e.Name() < name) {
+			name, size = e.Name(), fi.Size()
+		}
+	}
+	return name, size
+}
+
+// promptsRebuildLine reconstructs the invocation that would fill the missing
+// summaries in, from the flags this run was actually given (flag.Visit reports
+// only the ones the operator set, in name order). The three flags that CAUSE
+// unsummarised rows are dropped from it — printing "re-run with -no-summaries"
+// as the remedy for having no summaries would be a joke at the operator's
+// expense — and -contributor is always spelled out even when it came from
+// state.json, so the line can be pasted onto any machine.
+func promptsRebuildLine(fs *flag.FlagSet, contributor string) string {
+	skip := map[string]bool{"contributor": true, "no-summaries": true, "max-calls": true, "dry-run": true}
+	parts := []string{"carlos", "ledger", "prompts", "build", "-contributor", strconv.Quote(contributor)}
+	fs.Visit(func(f *flag.Flag) {
+		if skip[f.Name] {
+			return
+		}
+		v := f.Value.String()
+		if strings.ContainsAny(v, " \t\"'") {
+			v = strconv.Quote(v)
+		}
+		parts = append(parts, "-"+f.Name, v)
+	})
+	return strings.Join(parts, " ")
+}
+
+// promptsTranscriptRoot resolves -transcripts, else this machine's default.
+func promptsTranscriptRoot(flagValue string) (string, error) {
+	if strings.TrimSpace(flagValue) != "" {
+		return flagValue, nil
+	}
+	return transcript.DefaultRoot()
+}
+
+// promptsSessionPaths is Discover filtered to files whose basename is actually
+// a session id. A stray .jsonl under the transcript root — an export, an
+// editor's droppings — is walked past for the same reason BuildCorpus walks
+// past it: flagging one would propose a sessions-file line whose id
+// control.ParseSessions refuses, leaving the operator with a refusal whose own
+// remedy the parser rejects. Sweep and build must agree about what a session
+// is, or the sweep proposes work the build will not accept.
+func promptsSessionPaths(root string) ([]string, error) {
+	paths, err := transcript.Discover(root, 0)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]string, 0, len(paths))
+	for _, p := range paths {
+		base := filepath.Base(p)
+		if promptsSessionIDRe.MatchString(strings.TrimSuffix(base, filepath.Ext(base))) {
+			out = append(out, p)
+		}
+	}
+	return out, nil
+}
+
+// promptsSessionIDRe is the same shape store, control and prompts each pin for
+// themselves, duplicated here for the same reason they duplicate it from each
+// other: this is a fourth question ("would the build treat this file as a
+// session?"), and a shared constant would tie four independent decisions to one
+// definition.
+var promptsSessionIDRe = regexp.MustCompile(`^(?:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|agent-[0-9a-f]{6,64})$`)
+
+// readCrownJewels reads the §6.3 term list. An unreadable or EMPTY list is a
+// hard error here as well as inside BuildCorpus: the sweep is mandatory in
+// code, and zero terms is the state a forgotten flag produces — the one state
+// that must never read as "no crown jewels to worry about".
+func readCrownJewels(path string) ([]string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, fmt.Errorf("crown-jewel term list: %w — §6.3's centralised-service sweep is mandatory, so there is no building without one (the reviewed list is %s)", err, defaultCrownJewelsFile)
+	}
+	defer f.Close()
+	terms, err := control.ParseTerms(f)
+	if err != nil {
+		return nil, err
+	}
+	if len(terms) == 0 {
+		return nil, fmt.Errorf("%s holds no terms — an empty list would silently disable both §6.3's mandatory sweep and the post-build scanner's literal check", path)
+	}
+	return terms, nil
+}
+
+// readPromptsSessions parses the dispositions file. No -sessions means no
+// dispositions, which is a normal first run — not an empty file to complain
+// about.
+func readPromptsSessions(path string) (map[string]control.Control, error) {
+	if strings.TrimSpace(path) == "" {
+		return map[string]control.Control{}, nil
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, fmt.Errorf("sessions file: %w", err)
+	}
+	defer f.Close()
+	ctl, err := control.ParseSessions(f)
+	if err != nil {
+		return nil, err
+	}
+	return ctl, nil
+}
+
+// readPromptsPersonal parses the personal redaction budget (§6.3). Its count
+// publishes, which is what keeps it a budget rather than a hole.
+func readPromptsPersonal(path string) (control.Personal, error) {
+	if strings.TrimSpace(path) == "" {
+		return control.Personal{}, nil
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return control.Personal{}, fmt.Errorf("personal budget file: %w", err)
+	}
+	defer f.Close()
+	return control.ParsePersonal(f)
 }
 
 // ---- carlos ledger check ----

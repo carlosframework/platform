@@ -1072,3 +1072,50 @@ func TestSummaryRedactionsAreCounted(t *testing.T) {
 		t.Fatalf("the summary's redaction was not counted: %v", row.Redacted)
 	}
 }
+
+// TestBuildDryRunWritesNothingButStaging: DryRun is what makes `carlos ledger
+// prompts build -dry-run` a preview rather than a fait accompli. It still
+// redacts, still stages and still SCANS — a dry run that skipped §6.5 would
+// report a corpus nobody had checked — and it writes nothing else: no retained
+// session, no summary or gist cache entry, and no promotion.
+func TestBuildDryRunWritesNothingButStaging(t *testing.T) {
+	root := t.TempDir()
+	st := newStore(t)
+	defaultSession(t, root, sessionOne)
+
+	o := testOpts(root)
+	o.Summariser = &fakeSummariser{}
+	o.DryRun = true
+	res := mustBuild(t, st, o)
+
+	if _, err := st.Build(); !os.IsNotExist(err) {
+		t.Fatalf("a dry run promoted a corpus (Build err = %v)", err)
+	}
+	if res.Dir != filepath.Join(st.Root, st.Slug, "staging") {
+		t.Fatalf("a dry run reported %s, want the staging directory the numbers describe", res.Dir)
+	}
+	if files := stagedFiles(t, res.Dir); len(files) == 0 {
+		t.Fatal("a dry run staged nothing — there is nothing to read before committing to it")
+	}
+	ids, err := st.SessionIDs()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ids) != 0 {
+		t.Fatalf("a dry run retained %v — the corpus must not grow on a preview", ids)
+	}
+	cached, err := st.Summaries()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cached) != 0 {
+		t.Fatalf("a dry run wrote %d summary cache entries — a first run's Haiku spend must not survive a preview the operator then decides against", len(cached))
+	}
+
+	// And the very next real build is a first build in every way that matters.
+	o.DryRun = false
+	real := mustBuild(t, st, o)
+	if len(real.New) != 1 || real.New[0] != sessionOne {
+		t.Fatalf("the real build saw New = %v, want the session the dry run previewed", real.New)
+	}
+}

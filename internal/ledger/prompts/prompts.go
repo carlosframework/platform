@@ -195,16 +195,27 @@ type BuildOpts struct {
 	Sentinels   []string
 	Summariser  Summariser // nil ⇒ no-key fallback
 	Now         func() time.Time
+
+	// DryRun builds, scans and reports, and writes NOTHING outside the staging
+	// directory: no retained session, no summary or gist cache entry, and no
+	// promotion. It exists because `carlos ledger prompts build -dry-run` is
+	// the step the runbook tells an operator to read the corpus at, and a
+	// "preview" that had already replaced the live corpus — or that had
+	// spent a first run's Haiku budget into a cache the operator then decided
+	// against — would not be one. The scan still runs: a dry run that skipped
+	// §6.5 would report a corpus nobody had checked.
+	DryRun bool
 }
 
 // BuildResult is what a successful build produced. Dir is the PROMOTED corpus,
 // resolved through the live-build symlink, because that is the directory
-// leakscan and an uploader can actually walk.
+// leakscan and an uploader can actually walk — or, under DryRun, the staging
+// directory, which is the corpus the rest of this result describes.
 type BuildResult struct {
 	Index    Index
 	Manifest Manifest
 	Payload  Payload
-	Dir      string   // the staged, leakscan-verified, promoted corpus
+	Dir      string   // the staged, leakscan-verified corpus (promoted unless DryRun)
 	New      []string // sessions first seen this build
 }
 

@@ -168,8 +168,10 @@ func (b *builder) run(ctx context.Context) (*BuildResult, error) {
 	// Written back with the LIVE keys only. store prunes nothing itself, so a
 	// grown session's stale "<id>:<turns>" entry is dropped by being left out
 	// of the map that replaces the file.
-	if err := b.st.SaveSummaries(b.summaries); err != nil {
-		return nil, err
+	if !b.opts.DryRun {
+		if err := b.st.SaveSummaries(b.summaries); err != nil {
+			return nil, err
+		}
 	}
 
 	sortRows(b.rows)
@@ -184,12 +186,18 @@ func (b *builder) run(ctx context.Context) (*BuildResult, error) {
 	if err := b.verify(stage); err != nil {
 		return nil, err
 	}
-	if err := b.st.Promote(); err != nil {
-		return nil, err
-	}
-	dir, err := b.st.Build()
-	if err != nil {
-		return nil, err
+	// The scan has passed either way; only the promotion is conditional. Under
+	// -dry-run the caller is handed the STAGING directory, because that is the
+	// corpus these numbers describe and the one the runbook says to read.
+	dir := stage.dir
+	if !b.opts.DryRun {
+		if err := b.st.Promote(); err != nil {
+			return nil, err
+		}
+		var err error
+		if dir, err = b.st.Build(); err != nil {
+			return nil, err
+		}
 	}
 
 	// The manifest and its sha are read back from STAGING rather than
@@ -340,8 +348,10 @@ func (b *builder) session(ctx context.Context, id string, prior SessionRow) erro
 	// stay in local state (which holds redacted material only) so that a later
 	// `reviewed` disposition can publish it even after the raw transcript has
 	// pruned. Withholding is a publishing decision, not a deletion.
-	if err := b.st.SaveSession(id, turns); err != nil {
-		return err
+	if !b.opts.DryRun {
+		if err := b.st.SaveSession(id, turns); err != nil {
+			return err
+		}
 	}
 
 	if hasCtl && ctl.Mode == control.ModeWithhold {
@@ -563,6 +573,9 @@ func (b *builder) gists(ctx context.Context, id string, turns []transcript.Turn,
 	}
 	// Written back with the live keys only, for the same reason the summary
 	// cache is: a gist for a turn no longer in the session is dead weight.
+	if b.opts.DryRun {
+		return nil
+	}
 	return b.st.SaveGists(id, live)
 }
 

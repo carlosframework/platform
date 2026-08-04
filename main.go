@@ -102,11 +102,13 @@ commands:
                               -> stable; -hotfix is the recorded bypass
   ledger                     append | head | log | list | publish | blob |
                               roadmap | milestones | carbon | contributors |
-                              check | verify — the open-ledger primitive
-                              (carlos ledger -h for the full usage); every
-                              sub but "verify -url" goes through the console
-                              API, never bucket credentials — verify -url
-                              needs no credentials at all
+                              prompts | check | verify — the open-ledger
+                              primitive (carlos ledger -h for the full usage);
+                              every sub but "verify -url" and "prompts
+                              sweep|build" goes through the console API, never
+                              bucket credentials — verify -url needs no
+                              credentials at all, and the two prompts verbs
+                              above are offline and local-only
   release-keygen             mint the deployment's root signing key, or with
                               -scope <rungs> -name <label> [-expires <dur>] a
                               SCOPED key that can only sign those rungs

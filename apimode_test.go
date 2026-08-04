@@ -7,6 +7,8 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -30,6 +32,9 @@ import (
 	"github.com/carlosframework/platform/internal/ledger/carbon"
 	"github.com/carlosframework/platform/internal/ledger/contributors"
 	"github.com/carlosframework/platform/internal/ledger/milestones"
+	"github.com/carlosframework/platform/internal/ledger/prompts"
+	"github.com/carlosframework/platform/internal/ledger/prompts/control"
+	"github.com/carlosframework/platform/internal/ledger/prompts/store"
 	"github.com/carlosframework/platform/internal/ledger/roadmap"
 	"github.com/carlosframework/platform/internal/release"
 )
@@ -4540,5 +4545,631 @@ func TestCheckCarbonScanHasItsOwnBudgetSeparateFromConsoleTimeout(t *testing.T) 
 	}
 	if strings.Contains(out, "context deadline exceeded") {
 		t.Fatalf("output = %s, want the actionable wording, not the bare context error", out)
+	}
+}
+
+// ---- carlos ledger prompts sweep | build (Plan 4, Task 8) ----
+
+const (
+	promptsSessionA = "aaaaaaaa-0000-0000-0000-00000000000a"
+	promptsSessionB = "aaaaaaaa-0000-0000-0000-00000000000b"
+	promptsAuthor   = "Ada Lovelace"
+	promptsSlug     = "ada-lovelace"
+
+	// promptsBlindSpotToken is a 30-character mixed-class token this repo's
+	// REDACTOR provably misses (its high-entropy class test only runs at 36
+	// characters and above) and leakscan provably catches (Shannon entropy over
+	// a 24-character window). It is lifted verbatim from
+	// leakscan/blindspot_test.go so the fail-closed CLI tests below exercise a
+	// confirmed gap rather than an invented one.
+	promptsBlindSpotToken = "Ab3xK9qW7zLm2PvRt5Ns8Yc1Ue6Ih4"
+)
+
+// promptsEnv points every resolver the prompts verbs read at temp directories:
+// the registry state root ($CARLOS_PROMPTS_DIR), the transcript root
+// ($CLAUDE_PROJECTS_DIR) and the carbon source label. ANTHROPIC_API_KEY is
+// explicitly cleared, so the default summariser seam resolves to the no-key
+// path unless a test replaces it.
+func promptsEnv(t *testing.T) (storeDir, root string) {
+	t.Helper()
+	storeDir = filepath.Join(t.TempDir(), "prompts")
+	root = t.TempDir()
+	t.Setenv("CARLOS_PROMPTS_DIR", storeDir)
+	t.Setenv("CLAUDE_PROJECTS_DIR", root)
+	t.Setenv("ANTHROPIC_API_KEY", "")
+	setCarbonSourceEnv(t)
+	return storeDir, root
+}
+
+func promptsUserLine(ts, text string) string {
+	b, err := json.Marshal(map[string]any{
+		"type":         "user",
+		"timestamp":    ts,
+		"promptSource": "typed",
+		"message":      map[string]any{"role": "user", "content": text},
+	})
+	if err != nil {
+		panic(err)
+	}
+	return string(b)
+}
+
+func promptsAssistantLine(ts, text string, tools ...string) string {
+	blocks := []any{map[string]any{"type": "text", "text": text}}
+	for _, tl := range tools {
+		blocks = append(blocks, map[string]any{"type": "tool_use", "name": tl, "input": map[string]any{"command": "ls"}})
+	}
+	b, err := json.Marshal(map[string]any{
+		"type":      "assistant",
+		"timestamp": ts,
+		"message":   map[string]any{"role": "assistant", "model": "claude-opus-4-5", "content": blocks},
+	})
+	if err != nil {
+		panic(err)
+	}
+	return string(b)
+}
+
+func writePromptsSession(t *testing.T, root, id string, lines ...string) string {
+	t.Helper()
+	dir := filepath.Join(root, "-home-ada-project")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, id+".jsonl")
+	if err := os.WriteFile(path, []byte(strings.Join(lines, "\n")+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+// promptsReply is 440 characters, comfortably over transcript.MinReplyChars, so
+// the session has a gist-eligible assistant turn.
+func promptsReply() string { return strings.Repeat("worked on the ledger. ", 20) }
+
+func promptsDefaultSession(t *testing.T, root, id string) {
+	t.Helper()
+	writePromptsSession(t, root, id,
+		promptsUserLine("2026-08-03T09:14:02Z", "add a ledger for prompts"),
+		promptsAssistantLine("2026-08-03T09:14:31Z", promptsReply(), "Bash", "Read"),
+		promptsUserLine("2026-08-03T09:15:02Z", "now write the tests"),
+	)
+}
+
+// writePromptsTerms writes a crown-jewel term list. Every build needs one:
+// §6.3's sweep is mandatory in code and an empty list is a refusal.
+func writePromptsTerms(t *testing.T, terms ...string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "crownjewels.txt")
+	if err := os.WriteFile(path, []byte(strings.Join(terms, "\n")+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func writePromptsSessionsFile(t *testing.T, lines ...string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "prompts-sessions.txt")
+	if err := os.WriteFile(path, []byte(strings.Join(lines, "\n")+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+// promptsCleanTerms are three terms that appear in no fixture here, so an
+// ordinary build neither flags a session nor trips the scanner's literal set.
+func promptsCleanTerms(t *testing.T) string {
+	t.Helper()
+	return writePromptsTerms(t, "ZZCROWNAZZ", "ZZCROWNBZZ", "ZZCROWNCZZ")
+}
+
+func readPromptsIndex(t *testing.T, storeDir string) prompts.Index {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join(storeDir, promptsSlug, "build", prompts.IndexFile))
+	if err != nil {
+		t.Fatalf("reading the promoted index: %v", err)
+	}
+	var idx prompts.Index
+	if err := json.Unmarshal(raw, &idx); err != nil {
+		t.Fatalf("decoding the promoted index: %v", err)
+	}
+	return idx
+}
+
+func promptsManifestSHA(t *testing.T, storeDir string) string {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join(storeDir, promptsSlug, "build", prompts.ManifestFile))
+	if err != nil {
+		t.Fatalf("reading the promoted manifest: %v", err)
+	}
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:])
+}
+
+func promptsBuildPromoted(storeDir string) bool {
+	_, err := os.Lstat(filepath.Join(storeDir, promptsSlug, "build"))
+	return err == nil
+}
+
+// countingSummariser is the §8 seam with no network behind it, counting every
+// call that actually reached it — which is how the -max-calls and cache tests
+// prove what was and was not paid for.
+type countingSummariser struct {
+	sessions int
+	gists    int
+}
+
+func (c *countingSummariser) Session(_ context.Context, p []string) (string, error) {
+	c.sessions++
+	return fmt.Sprintf("summary of %d prompts", len(p)), nil
+}
+
+func (c *countingSummariser) Gists(_ context.Context, replies []string) ([]string, error) {
+	c.gists++
+	out := make([]string, len(replies))
+	for i := range replies {
+		out[i] = fmt.Sprintf("gist %d", i)
+	}
+	return out, nil
+}
+
+func (c *countingSummariser) calls() int { return c.sessions + c.gists }
+
+// usePromptsSummariser replaces the summariser seam for one test.
+func usePromptsSummariser(t *testing.T, s prompts.Summariser) {
+	t.Helper()
+	orig := newPromptsSummariser
+	newPromptsSummariser = func() prompts.Summariser { return s }
+	t.Cleanup(func() { newPromptsSummariser = orig })
+}
+
+// usePromptsClock pins the build clock. Two builds over identical inputs must
+// produce a byte-identical manifest, and generated_at is the one field that
+// would otherwise move on its own.
+func usePromptsClock(t *testing.T) {
+	t.Helper()
+	orig := promptsNow
+	at := time.Date(2026, 8, 4, 12, 0, 0, 0, time.UTC)
+	promptsNow = func() time.Time { return at }
+	t.Cleanup(func() { promptsNow = orig })
+}
+
+// TestRunLedgerPromptsBuildRequiresContributorOnFirstRun: the contributor names
+// who is publishing and fixes the slug the corpus lives under, so a first build
+// has no safe default. Asserted in a subprocess for log.Fatal's own reason
+// (TestRunLedgerCarbonAccrueRequiresApp).
+func TestRunLedgerPromptsBuildRequiresContributorOnFirstRun(t *testing.T) {
+	if os.Getenv("CARLOS_TEST_PROMPTS_NO_CONTRIBUTOR") == "1" {
+		runLedgerPromptsBuild([]string{"-terms", os.Getenv("CARLOS_TEST_PROMPTS_TERMS")})
+		return
+	}
+	storeDir, root := promptsEnv(t)
+	promptsDefaultSession(t, root, promptsSessionA)
+	terms := promptsCleanTerms(t)
+
+	cmd := exec.Command(os.Args[0], "-test.run=TestRunLedgerPromptsBuildRequiresContributorOnFirstRun", "-test.v")
+	cmd.Env = append(os.Environ(),
+		"CARLOS_TEST_PROMPTS_NO_CONTRIBUTOR=1",
+		"CARLOS_TEST_PROMPTS_TERMS="+terms,
+		"CARLOS_PROMPTS_DIR="+storeDir,
+		"CLAUDE_PROJECTS_DIR="+root,
+	)
+	out, err := cmd.CombinedOutput()
+	if err == nil {
+		t.Fatalf("a first build with no -contributor succeeded; output:\n%s", out)
+	}
+	if !strings.Contains(string(out), "-contributor") {
+		t.Fatalf("output = %s, want the refusal to name -contributor", out)
+	}
+}
+
+// TestPromptsBuildRemembersContributor: -contributor is required on a first
+// build and remembered in state.json after, so the routine invocation is the
+// short one and the slug can never drift silently.
+func TestPromptsBuildRemembersContributor(t *testing.T) {
+	storeDir, root := promptsEnv(t)
+	promptsDefaultSession(t, root, promptsSessionA)
+	terms := promptsCleanTerms(t)
+	captureStdout(t)
+
+	if err := ledgerPromptsBuild([]string{"-contributor", promptsAuthor, "-terms", terms}); err != nil {
+		t.Fatalf("first build: %v", err)
+	}
+	if err := ledgerPromptsBuild([]string{"-terms", terms}); err != nil {
+		t.Fatalf("second build with no -contributor: %v", err)
+	}
+
+	got, err := store.Contributor(storeDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != promptsAuthor {
+		t.Fatalf("state.json records contributor %q, want %q", got, promptsAuthor)
+	}
+	if idx := readPromptsIndex(t, storeDir); idx.Contributor != promptsAuthor || idx.Slug != promptsSlug {
+		t.Fatalf("index contributor/slug = %q/%q, want %q/%q", idx.Contributor, idx.Slug, promptsAuthor, promptsSlug)
+	}
+}
+
+// TestPromptsSweepPrintsSessionsFileSyntax: the sweep's whole output is
+// appendable — `carlos ledger prompts sweep >> ~/.carlos/prompts-sessions.txt`
+// is the operator's own act, and a header or a comment the strict parser
+// rejects would make that act produce an unbuildable file.
+func TestPromptsSweepPrintsSessionsFileSyntax(t *testing.T) {
+	_, root := promptsEnv(t)
+	writePromptsSession(t, root, promptsSessionA,
+		promptsUserLine("2026-08-03T09:14:02Z",
+			"we ran ship-app.sh and promote-app.sh with CARLOS_RELEASE_KEY set"),
+	)
+	terms := writePromptsTerms(t, "ship-app.sh", "promote-app.sh", "CARLOS_RELEASE_KEY")
+
+	buf := captureStdout(t)
+	if err := ledgerPromptsSweep([]string{"-terms", terms}); err != nil {
+		t.Fatalf("sweep: %v", err)
+	}
+	out := buf.String()
+
+	if !strings.Contains(out, "withhold "+promptsSessionA+" security") {
+		t.Fatalf("stdout = %q, want a proposed withhold line for the flagged session", out)
+	}
+	for _, verb := range []string{"withhold", "omit", "reviewed"} {
+		if !strings.Contains(out, verb) {
+			t.Fatalf("stdout = %q, want the header to explain the %q disposition", out, verb)
+		}
+	}
+	for _, term := range []string{"ship-app.sh", "promote-app.sh", "CARLOS_RELEASE_KEY"} {
+		if !strings.Contains(out, term) {
+			t.Fatalf("stdout = %q, want the distinct terms named as a comment", out)
+		}
+	}
+	ctl, err := control.ParseSessions(strings.NewReader(out))
+	if err != nil {
+		t.Fatalf("the sweep's own output does not parse as a sessions file (%v):\n%s", err, out)
+	}
+	c, ok := ctl[promptsSessionA]
+	if !ok || c.Mode != control.ModeWithhold || c.Reason != control.Security {
+		t.Fatalf("parsed disposition = %+v (present %v), want a withhold/security line", c, ok)
+	}
+}
+
+// TestPromptsSweepIsSilentWhenAllFlagsAreDisposed: with -sessions the sweep
+// prints only flags that have no disposition yet, so a second sweep after
+// review appends nothing at all through `>>`.
+func TestPromptsSweepIsSilentWhenAllFlagsAreDisposed(t *testing.T) {
+	_, root := promptsEnv(t)
+	writePromptsSession(t, root, promptsSessionA,
+		promptsUserLine("2026-08-03T09:14:02Z",
+			"we ran ship-app.sh and promote-app.sh with CARLOS_RELEASE_KEY set"),
+	)
+	terms := writePromptsTerms(t, "ship-app.sh", "promote-app.sh", "CARLOS_RELEASE_KEY")
+	sessions := writePromptsSessionsFile(t, "reviewed "+promptsSessionA+" checked by hand, nothing published names a secret")
+
+	buf := captureStdout(t)
+	if err := ledgerPromptsSweep([]string{"-terms", terms, "-sessions", sessions}); err != nil {
+		t.Fatalf("sweep: %v", err)
+	}
+	if out := buf.String(); out != "" {
+		t.Fatalf("stdout = %q, want complete silence once every flag is disposed", out)
+	}
+}
+
+// TestPromptsBuildRefusesUndisposedFlagBeforeReadingContent: §6.3's disposition
+// requirement, and the refusal lands BEFORE a transcript's content is read into
+// a corpus — nothing is retained, nothing is staged, nothing is promoted.
+func TestPromptsBuildRefusesUndisposedFlagBeforeReadingContent(t *testing.T) {
+	storeDir, root := promptsEnv(t)
+	writePromptsSession(t, root, promptsSessionA,
+		promptsUserLine("2026-08-03T09:14:02Z",
+			"we ran ship-app.sh and promote-app.sh with CARLOS_RELEASE_KEY set"),
+	)
+	terms := writePromptsTerms(t, "ship-app.sh", "promote-app.sh", "CARLOS_RELEASE_KEY")
+	captureStdout(t)
+
+	err := ledgerPromptsBuild([]string{"-contributor", promptsAuthor, "-terms", terms})
+	if err == nil {
+		t.Fatal("a build over an undisposed crown-jewel flag succeeded")
+	}
+	msg := err.Error()
+	if !strings.Contains(msg, promptsSessionA) {
+		t.Fatalf("the refusal does not name the flagged session:\n%s", msg)
+	}
+	for _, verb := range []string{"withhold", "omit", "reviewed"} {
+		if !strings.Contains(msg, verb) {
+			t.Fatalf("the refusal does not offer the %q disposition:\n%s", verb, msg)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(storeDir, promptsSlug, "sessions")); !os.IsNotExist(err) {
+		t.Fatalf("a retained sessions directory exists (%v) — content was read into a corpus before the sweep refused", err)
+	}
+	if _, err := os.Stat(filepath.Join(storeDir, promptsSlug, "staging")); !os.IsNotExist(err) {
+		t.Fatalf("a staging directory exists (%v) — the refusal came after staging", err)
+	}
+	if promptsBuildPromoted(storeDir) {
+		t.Fatal("a corpus was promoted despite an undisposed crown-jewel flag")
+	}
+}
+
+// TestPromptsBuildRefusesMalformedSessionsFileBeforeReadingTranscripts: Plan 2's
+// before-dialing convention applied to before-reading. The transcript root here
+// does not exist at all, so a build that touched transcripts first would fail
+// with a filesystem error instead of the parse error the operator needs.
+func TestPromptsBuildRefusesMalformedSessionsFileBeforeReadingTranscripts(t *testing.T) {
+	_, root := promptsEnv(t)
+	terms := promptsCleanTerms(t)
+	sessions := writePromptsSessionsFile(t, "withold "+promptsSessionA+" security")
+	missing := filepath.Join(root, "does-not-exist")
+	captureStdout(t)
+
+	err := ledgerPromptsBuild([]string{
+		"-contributor", promptsAuthor, "-terms", terms,
+		"-sessions", sessions, "-transcripts", missing,
+	})
+	if err == nil {
+		t.Fatal("a build with a malformed sessions file succeeded")
+	}
+	msg := err.Error()
+	if !strings.Contains(msg, "withold") {
+		t.Fatalf("the refusal does not name the unrecognised verb:\n%s", msg)
+	}
+	if strings.Contains(msg, missing) {
+		t.Fatalf("the build reached the transcript root before parsing its control files:\n%s", msg)
+	}
+}
+
+// TestPromptsBuildFailsClosedOnLeakscanHit: §6.5. The planted token is a
+// confirmed redactor blind spot, so it reaches the staged corpus and the
+// independently-written scanner is the thing that stops it.
+func TestPromptsBuildFailsClosedOnLeakscanHit(t *testing.T) {
+	storeDir, root := promptsEnv(t)
+	writePromptsSession(t, root, promptsSessionA,
+		promptsUserLine("2026-08-03T09:14:02Z", "try "+promptsBlindSpotToken+" next"),
+	)
+	terms := promptsCleanTerms(t)
+	captureStdout(t)
+
+	err := ledgerPromptsBuild([]string{"-contributor", promptsAuthor, "-terms", terms})
+	if err == nil {
+		t.Fatal("a corpus carrying a high-entropy token was promoted")
+	}
+	msg := err.Error()
+	if !strings.Contains(msg, "entropy") {
+		t.Fatalf("the refusal does not name the rule that tripped:\n%s", msg)
+	}
+	if !strings.Contains(msg, promptsSessionA+".jsonl") {
+		t.Fatalf("the refusal does not name the file:\n%s", msg)
+	}
+	if promptsBuildPromoted(storeDir) {
+		t.Fatal("a corpus was promoted despite a leakscan hit")
+	}
+}
+
+// TestPromptsBuildLeavesStagingOnFailure: a refused corpus is the thing an
+// operator most needs to read, so staging survives and the refusal says where
+// it is.
+func TestPromptsBuildLeavesStagingOnFailure(t *testing.T) {
+	storeDir, root := promptsEnv(t)
+	writePromptsSession(t, root, promptsSessionA,
+		promptsUserLine("2026-08-03T09:14:02Z", "try "+promptsBlindSpotToken+" next"),
+	)
+	terms := promptsCleanTerms(t)
+	captureStdout(t)
+
+	err := ledgerPromptsBuild([]string{"-contributor", promptsAuthor, "-terms", terms})
+	if err == nil {
+		t.Fatal("the build succeeded")
+	}
+	staging := filepath.Join(storeDir, promptsSlug, "staging")
+	entries, rerr := os.ReadDir(staging)
+	if rerr != nil {
+		t.Fatalf("staging was not left in place for inspection: %v", rerr)
+	}
+	if len(entries) == 0 {
+		t.Fatal("staging is empty — there is nothing for an operator to inspect")
+	}
+	if !strings.Contains(err.Error(), staging) {
+		t.Fatalf("the refusal does not say where staging is:\n%s", err)
+	}
+}
+
+// TestPromptsBuildNeverPrintsASecret: a verifier that echoes the credential
+// into a terminal is its own leak. Rule, file and path are printed; the
+// excerpt is masked.
+func TestPromptsBuildNeverPrintsASecret(t *testing.T) {
+	_, root := promptsEnv(t)
+	writePromptsSession(t, root, promptsSessionA,
+		promptsUserLine("2026-08-03T09:14:02Z", "try "+promptsBlindSpotToken+" next"),
+	)
+	terms := promptsCleanTerms(t)
+
+	buf := captureStdout(t)
+	err := ledgerPromptsBuild([]string{"-contributor", promptsAuthor, "-terms", terms})
+	if err == nil {
+		t.Fatal("the build succeeded")
+	}
+	printed := buf.String() + "\n" + err.Error()
+	for _, secret := range []string{promptsBlindSpotToken, promptsBlindSpotToken[:12], promptsBlindSpotToken[10:22]} {
+		if strings.Contains(printed, secret) {
+			t.Fatalf("the refusal printed the secret (%q):\n%s", secret, printed)
+		}
+	}
+	if !strings.Contains(printed, "entropy") {
+		t.Fatalf("the refusal names no rule at all — masking must not cost the operator the finding:\n%s", printed)
+	}
+}
+
+// TestPromptsBuildDryRunPromotesNothing: -dry-run stages, scans and prints the
+// table, and leaves the live corpus exactly as it was (here: absent).
+func TestPromptsBuildDryRunPromotesNothing(t *testing.T) {
+	storeDir, root := promptsEnv(t)
+	promptsDefaultSession(t, root, promptsSessionA)
+	terms := promptsCleanTerms(t)
+
+	buf := captureStdout(t)
+	if err := ledgerPromptsBuild([]string{"-contributor", promptsAuthor, "-terms", terms, "-dry-run"}); err != nil {
+		t.Fatalf("dry-run build: %v", err)
+	}
+	out := buf.String()
+
+	if promptsBuildPromoted(storeDir) {
+		t.Fatal("-dry-run promoted a corpus")
+	}
+	if !strings.Contains(out, "-dry-run") {
+		t.Fatalf("stdout = %q, want the dry-run line", out)
+	}
+	if strings.Contains(out, "built corpus") {
+		t.Fatalf("stdout = %q, -dry-run must not claim a corpus was built into place", out)
+	}
+	for _, want := range []string{"sessions", "prompts", "summarised", "redactions", "withheld", "omitted", "security-reviewed"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("stdout = %q, want the table to carry the %q row", out, want)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(storeDir, promptsSlug, "sessions")); !os.IsNotExist(err) {
+		t.Fatalf("-dry-run wrote retained sessions (%v) — it must write nothing outside staging", err)
+	}
+
+	// And the same invocation without -dry-run does promote.
+	if err := ledgerPromptsBuild([]string{"-contributor", promptsAuthor, "-terms", terms}); err != nil {
+		t.Fatalf("build: %v", err)
+	}
+	if !promptsBuildPromoted(storeDir) {
+		t.Fatal("the real build promoted nothing")
+	}
+}
+
+// TestPromptsBuildWithoutKeyStillBuilds: a nil Summariser IS the no-key path.
+// `carlos` must build and run on a box with no key, forever.
+func TestPromptsBuildWithoutKeyStillBuilds(t *testing.T) {
+	storeDir, root := promptsEnv(t)
+	promptsDefaultSession(t, root, promptsSessionA)
+	terms := promptsCleanTerms(t)
+
+	buf := captureStdout(t)
+	if err := ledgerPromptsBuild([]string{"-contributor", promptsAuthor, "-terms", terms}); err != nil {
+		t.Fatalf("keyless build: %v", err)
+	}
+	out := buf.String()
+
+	idx := readPromptsIndex(t, storeDir)
+	if idx.Totals.Sessions != 1 {
+		t.Fatalf("index totals sessions = %d, want 1", idx.Totals.Sessions)
+	}
+	if idx.Totals.Summarised != 0 {
+		t.Fatalf("index totals summarised = %d, want 0 with no key", idx.Totals.Summarised)
+	}
+	if !strings.Contains(out, "built corpus "+promptsSlug) {
+		t.Fatalf("stdout = %q, want the built-corpus summary line", out)
+	}
+	if !strings.Contains(out, "carlos ledger prompts build") {
+		t.Fatalf("stdout = %q, want the exact re-run line that would fill the summaries in", out)
+	}
+}
+
+// TestPromptsBuildWithoutKeyCarriesCachedSummariesForward: §5.2 — a keyless run
+// still carries every cached summary and gist forward, through TODAY's rules.
+func TestPromptsBuildWithoutKeyCarriesCachedSummariesForward(t *testing.T) {
+	storeDir, root := promptsEnv(t)
+	promptsDefaultSession(t, root, promptsSessionA)
+	terms := promptsCleanTerms(t)
+	captureStdout(t)
+
+	fake := &countingSummariser{}
+	usePromptsSummariser(t, fake)
+	if err := ledgerPromptsBuild([]string{"-contributor", promptsAuthor, "-terms", terms}); err != nil {
+		t.Fatalf("first build: %v", err)
+	}
+	if idx := readPromptsIndex(t, storeDir); idx.Totals.Summarised != 1 {
+		t.Fatalf("first build summarised = %d, want 1", idx.Totals.Summarised)
+	}
+	before := fake.calls()
+
+	// Now the key is gone: the seam resolves to nil, exactly as it does on a
+	// box with no ANTHROPIC_API_KEY.
+	usePromptsSummariser(t, nil)
+	if err := ledgerPromptsBuild([]string{"-terms", terms}); err != nil {
+		t.Fatalf("keyless rebuild: %v", err)
+	}
+	idx := readPromptsIndex(t, storeDir)
+	if idx.Totals.Summarised != 1 {
+		t.Fatalf("keyless rebuild summarised = %d, want the cached summary carried forward", idx.Totals.Summarised)
+	}
+	if len(idx.Sessions) != 1 || !strings.Contains(idx.Sessions[0].Summary, "summary of") {
+		t.Fatalf("the cached summary did not survive the keyless rebuild: %+v", idx.Sessions)
+	}
+	if fake.calls() != before {
+		t.Fatalf("the keyless rebuild made %d further calls, want 0", fake.calls()-before)
+	}
+}
+
+// TestPromptsBuildRespectsMaxCalls: -max-calls is the cost lever, and it caps
+// API calls without failing the build — an unsummarised row is a row, and the
+// operator is told how many were skipped.
+func TestPromptsBuildRespectsMaxCalls(t *testing.T) {
+	_, root := promptsEnv(t)
+	promptsDefaultSession(t, root, promptsSessionA)
+	promptsDefaultSession(t, root, promptsSessionB)
+	terms := promptsCleanTerms(t)
+
+	fake := &countingSummariser{}
+	usePromptsSummariser(t, fake)
+	buf := captureStdout(t)
+	if err := ledgerPromptsBuild([]string{"-contributor", promptsAuthor, "-terms", terms, "-max-calls", "1"}); err != nil {
+		t.Fatalf("build: %v", err)
+	}
+	if got := fake.calls(); got != 1 {
+		t.Fatalf("the summariser was called %d times under -max-calls 1", got)
+	}
+	if out := buf.String(); !strings.Contains(out, "-max-calls") {
+		t.Fatalf("stdout = %q, want the skipped-call count named", out)
+	}
+}
+
+// TestPromptsBuildSecondRunAddsOnlyNewSessions: the build is cumulative and
+// idempotent. A second run over an unchanged tree promotes a byte-identical
+// manifest and pays for nothing; a new session moves the manifest and is the
+// only thing summarised.
+func TestPromptsBuildSecondRunAddsOnlyNewSessions(t *testing.T) {
+	storeDir, root := promptsEnv(t)
+	usePromptsClock(t)
+	promptsDefaultSession(t, root, promptsSessionA)
+	terms := promptsCleanTerms(t)
+
+	fake := &countingSummariser{}
+	usePromptsSummariser(t, fake)
+	captureStdout(t)
+
+	args := []string{"-contributor", promptsAuthor, "-terms", terms}
+	if err := ledgerPromptsBuild(args); err != nil {
+		t.Fatalf("first build: %v", err)
+	}
+	first := promptsManifestSHA(t, storeDir)
+	afterFirst := fake.calls()
+	if afterFirst == 0 {
+		t.Fatal("the first build made no summariser calls at all — the fixture is not exercising the seam")
+	}
+
+	if err := ledgerPromptsBuild(args); err != nil {
+		t.Fatalf("second build: %v", err)
+	}
+	if got := promptsManifestSHA(t, storeDir); got != first {
+		t.Fatalf("a second build over an unchanged tree moved the manifest: %s then %s", first, got)
+	}
+	if fake.calls() != afterFirst {
+		t.Fatalf("the second build made %d further summariser calls, want 0", fake.calls()-afterFirst)
+	}
+
+	promptsDefaultSession(t, root, promptsSessionB)
+	if err := ledgerPromptsBuild(args); err != nil {
+		t.Fatalf("third build: %v", err)
+	}
+	if got := promptsManifestSHA(t, storeDir); got == first {
+		t.Fatalf("a new session did not move the manifest (%s)", got)
+	}
+	idx := readPromptsIndex(t, storeDir)
+	if idx.Totals.Sessions != 2 {
+		t.Fatalf("index totals sessions = %d, want 2", idx.Totals.Sessions)
+	}
+	if fake.calls() != 2*afterFirst {
+		t.Fatalf("the third build made %d calls in total, want %d — only the new session should have been paid for", fake.calls(), 2*afterFirst)
 	}
 }
