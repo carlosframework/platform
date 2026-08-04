@@ -778,3 +778,56 @@ func TestUpsertPreservesAnExistingEnvironmentBinding(t *testing.T) {
 		t.Fatalf("Environment = %q after an explicit clear, want it cleared", got.Environment)
 	}
 }
+
+func TestTunnelColumnRoundTrips(t *testing.T) {
+	reg := openTestRegistry(t)
+	if err := reg.Upsert(Route{Host: "demo.example", Kind: "instance", Status: "ready"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.SetTunnel("demo.example", "pi-box"); err != nil {
+		t.Fatal(err)
+	}
+	got, err := reg.Get("demo.example")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Tunnel != "pi-box" {
+		t.Fatalf("Tunnel = %q, want pi-box", got.Tunnel)
+	}
+}
+
+// Same rationale as TestUpsertPreservesAnExistingEnvironmentBinding: a
+// full-row Upsert caller that does not know about tunnel bindings must not
+// silently unbind one by re-writing the zero value.
+func TestUpsertPreservesTunnel(t *testing.T) {
+	reg := openTestRegistry(t)
+	base := Route{Host: "demo.example", Kind: "instance", Status: "ready"}
+	if err := reg.Upsert(base); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.SetTunnel("demo.example", "pi-box"); err != nil {
+		t.Fatal(err)
+	}
+	// A full-row re-Upsert with zero-value Tunnel must not unbind.
+	if err := reg.Upsert(base); err != nil {
+		t.Fatal(err)
+	}
+	got, err := reg.Get("demo.example")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Tunnel != "pi-box" {
+		t.Fatalf("Upsert clobbered Tunnel: %q", got.Tunnel)
+	}
+	// Clearing has exactly one door: SetTunnel(host, "").
+	if err := reg.SetTunnel("demo.example", ""); err != nil {
+		t.Fatal(err)
+	}
+	got, err = reg.Get("demo.example")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Tunnel != "" {
+		t.Fatalf("SetTunnel clear failed: %q", got.Tunnel)
+	}
+}

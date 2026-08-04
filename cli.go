@@ -217,7 +217,19 @@ func runInstances(args []string) {
 // back to the app's default bundle and needs no bucket check — there is
 // nothing to prove exists.
 //
-// When BOTH flags are given, both rails must resolve cleanly before EITHER
+// A third, independent axis, -tunnel, names the reverse channel a route is
+// bound to at the edge (registry.Route.Tunnel — backing for later work in
+// the remote-host-agent feature, issue #53). It is simpler still: no bucket
+// to check existence against (a tunnel only becomes real once a host-agent
+// dials in under that name), and -host only — there is no bulk sibling to
+// SetTunnel, so -app + -tunnel is refused outright rather than silently
+// doing nothing. Same "-tunnel -" clear sentinel and the same
+// platformCanaryOwnedRow refusal as -channel/-environment, for the same
+// structural reason. It writes through its own SetTunnel call, independent
+// of the -channel/-environment switch below — with only ever one candidate,
+// there is no combined transaction for it to join.
+//
+// When BOTH -channel and -environment are given, both rails must resolve cleanly before EITHER
 // axis writes: a single combined transaction (SetChannelsAndEnvironments)
 // commits both columns for every candidate together, so a combined move can
 // never leave a route repointed on one axis but not the other.
@@ -270,23 +282,28 @@ func runRoute(args []string) {
 	channel := fs.String("channel", "", "release channel to subscribe the route(s) to")
 	environment := fs.String("environment", "",
 		`named config environment to bind the route(s) to (must already exist in the bucket); "-" clears to default`)
+	tunnel := fs.String("tunnel", "",
+		`name of the reverse channel backing this route at the edge; "-" clears to a Socket/Addr-routed upstream (host only, no -app)`)
 	allowVersionChange := fs.Bool("allow-version-change", false,
 		"allow repointing to a channel that RESOLVES but holds a different version than the route currently serves "+
 			"(never overrides an unresolvable target, a bad signature, or a missing pubkey)")
 	dryRun := fs.Bool("dry-run", false, "run the full safety-rail check and print the plan, but write nothing")
 	fs.Parse(args)
 
-	const usage = "usage: carlos route -host <host> [-channel <channel>] [-environment <name>] [-registry <db>] [-allow-version-change] [-dry-run]\n" +
+	const usage = "usage: carlos route -host <host> [-channel <channel>] [-environment <name>] [-tunnel <name>] [-registry <db>] [-allow-version-change] [-dry-run]\n" +
 		"   or: carlos route -app <app> [-channel <channel>] [-environment <name>] [-account <sqid|name|all>] [-account-id <sqid>] [-registry <db>] [-allow-version-change] [-dry-run]\n" +
-		"       (-account-id names ONE account by sqid and supersedes -account, \"all\" included)"
+		"       (-account-id names ONE account by sqid and supersedes -account, \"all\" included; -tunnel is -host only)"
 	if *host == "" && *app == "" {
 		log.Fatal(usage)
 	}
 	if *host != "" && *app != "" {
 		log.Fatal("route: -host and -app are mutually exclusive — name the one route, or the app whose routes to move\n\n" + usage)
 	}
-	if *channel == "" && *environment == "" {
-		log.Fatal(`route: at least one of -channel or -environment is required. "" only means stable-by-default at route CREATION (carlos add) — ` +
+	if *tunnel != "" && *app != "" {
+		log.Fatal("route: -tunnel is only supported with -host — bulk -app tunnel repointing is not implemented\n\n" + usage)
+	}
+	if *channel == "" && *environment == "" && *tunnel == "" {
+		log.Fatal(`route: at least one of -channel, -environment, or -tunnel is required. "" only means stable-by-default at route CREATION (carlos add) — ` +
 			"this verb sets an explicit binding, and needs an explicit target to set it to.")
 	}
 	if *channel != "" && !release.ValidChannel(*channel) {
@@ -320,6 +337,16 @@ func runRoute(args []string) {
 	resolvedEnv := *environment
 	if envClear {
 		resolvedEnv = ""
+	}
+	// tunnelClear is the same "-" clear sentinel as -environment's. Unlike
+	// -environment there is no reserved name and no bucket to validate
+	// against here — a tunnel name only becomes real once the host-agent
+	// dials in under it (later work in this feature), so there is nothing to
+	// check existence of yet.
+	tunnelClear := *tunnel == "-"
+	resolvedTunnel := *tunnel
+	if tunnelClear {
+		resolvedTunnel = ""
 	}
 
 	r, err := registry.Open(*regPath)
@@ -594,6 +621,30 @@ func runRoute(args []string) {
 				"%s: %s — no flag overrides a row this verb does not own", v.rt.Host, v.note))
 		}
 	}
+	// The tunnel rail: -host only (the -app refusal above guarantees exactly
+	// one candidate whenever -tunnel is set), and unlike -channel/-environment
+	// there is no existence check — a tunnel only becomes real once the
+	// host-agent dials in under that name, so there is no bucket store to
+	// consult yet. Same Platform+Canary refusal as the other two axes, for
+	// the same structural reason (platformCanaryOwnedRow's doc comment covers
+	// all three columns it guards).
+	var tunnelFrom string
+	tunnelNoop, tunnelWillWrite := false, false
+	if *tunnel != "" {
+		rt := candidates[0]
+		tunnelFrom = rt.Tunnel
+		switch {
+		case tunnelFrom == resolvedTunnel:
+			tunnelNoop = true
+		case platformCanaryOwnedRow(rt):
+			refusals = append(refusals, fmt.Sprintf(
+				"%s: Platform+Canary route — its whole row is rebuilt by the domains reconciler's canary-minting "+
+					"pass (internal/domains/reconcile.go) — this verb does not own this row, no flag overrides that",
+				rt.Host))
+		default:
+			tunnelWillWrite = true
+		}
+	}
 	if len(refusals) > 0 {
 		for _, msg := range refusals {
 			fmt.Fprintln(os.Stderr, msg)
@@ -631,6 +682,15 @@ func runRoute(args []string) {
 			}
 		}
 	}
+	// The tunnel axis writes independently of the channel/environment switch
+	// above — it has no bulk sibling to combine into their transactions (it
+	// is always exactly one candidate; see the -app refusal above), so there
+	// is nothing for it to be atomic WITH.
+	if tunnelWillWrite && !*dryRun {
+		if err := r.SetTunnel(candidates[0].Host, resolvedTunnel); err != nil {
+			log.Fatalf("route: write: %v", err)
+		}
+	}
 
 	prefix := ""
 	if *dryRun {
@@ -641,6 +701,12 @@ func runRoute(args []string) {
 			return "default"
 		}
 		return e
+	}
+	tunnelLabel := func(t string) string {
+		if t == "" {
+			return "none"
+		}
+		return t
 	}
 	for i := range candidates {
 		if chanVerdicts != nil {
@@ -657,6 +723,13 @@ func runRoute(args []string) {
 				fmt.Printf("%s: environment already %s — nothing to do\n", v.rt.Host, envLabel(resolvedEnv))
 			} else {
 				fmt.Printf("%s%s: environment %s -> %s\n", prefix, v.rt.Host, envLabel(v.from), envLabel(resolvedEnv))
+			}
+		}
+		if *tunnel != "" && i == 0 {
+			if tunnelNoop {
+				fmt.Printf("%s: tunnel already %s — nothing to do\n", candidates[0].Host, tunnelLabel(resolvedTunnel))
+			} else {
+				fmt.Printf("%s%s: tunnel %s -> %s\n", prefix, candidates[0].Host, tunnelLabel(tunnelFrom), tunnelLabel(resolvedTunnel))
 			}
 		}
 	}
