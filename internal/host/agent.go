@@ -389,10 +389,18 @@ func peekAcmeCache(args []string) string {
 // nil so DNS stamping stands down: with nothing to compare a resolution
 // against, "pointing" vs "elsewhere" would be a guess, and unknowns are
 // never guessed.
-func domainsTickConfig(getenv func(string) string, publicIP string) domains.Config {
+//
+// The error return is ADVISORY, never fatal: it is non-nil only when
+// CARLOS_RELEASE_PUBKEY was SET but would not parse, and it exists so the
+// caller can log the real cause. release.ParsePublicKey says the same sentence
+// for an empty value as for a typo'd one, so an unset key is reported as nil
+// error and a nil ReleasePub — the two are different operator problems and the
+// one log line about them must not name the wrong one. The Config is fully
+// usable either way; only the auto-purge is off.
+func domainsTickConfig(getenv func(string) string, publicIP string) (domains.Config, error) {
 	domain := strings.TrimSpace(getenv("PLATFORM_APPS_DOMAIN"))
 	if domain == "" {
-		return domains.Config{}
+		return domains.Config{}, nil
 	}
 	var ips []string
 	for _, ip := range strings.Split(getenv("PLATFORM_EDGE_IPS"), ",") {
@@ -423,11 +431,18 @@ func domainsTickConfig(getenv func(string) string, publicIP string) domains.Conf
 	// Absence is TOLERATED and leaves ReleasePub nil, which switches the
 	// auto-purge off: a box that cannot verify an app's production flag must
 	// not destroy its objects. Everything else about the pass — including
-	// hiding trashed apps, the reversible half — carries on regardless.
-	if pub, err := release.ParsePublicKey(getenv("CARLOS_RELEASE_PUBKEY"), "CARLOS_RELEASE_PUBKEY"); err == nil {
+	// hiding trashed apps, the reversible half — carries on regardless. A key
+	// that is SET but unparseable is tolerated the same way, and RETURNED, so
+	// the operator who typo'd it hears about the typo rather than being told
+	// the variable is unset.
+	if raw := strings.TrimSpace(getenv("CARLOS_RELEASE_PUBKEY")); raw != "" {
+		pub, err := release.ParsePublicKey(raw, "CARLOS_RELEASE_PUBKEY")
+		if err != nil {
+			return cfg, err
+		}
 		cfg.ReleasePub = pub
 	}
-	return cfg
+	return cfg, nil
 }
 
 // resolveHost is the production DNS seam: the default resolver with a hard
@@ -500,7 +515,7 @@ func domainsLoop(reg *registry.Registry, acmeCacheFlag string) {
 		log.Printf("agent: domains loop disabled: PLATFORM_APPS_DOMAIN is not set")
 		return
 	}
-	cfg := domainsTickConfig(os.Getenv, readPublicIP())
+	cfg, keyErr := domainsTickConfig(os.Getenv, readPublicIP())
 	if cfg.AppsDomain == "" {
 		log.Printf("agent: domains loop disabled: PLATFORM_APPS_DOMAIN is not set")
 		return
@@ -514,7 +529,12 @@ func domainsLoop(reg *registry.Registry, acmeCacheFlag string) {
 		return
 	}
 	log.Printf("agent: domains loop armed (5min + jitter), apps domain %s, edge IPs %v", cfg.AppsDomain, cfg.EdgeIPs)
-	if cfg.ReleasePub == nil {
+	// One line, and it must name the REAL cause: a typo'd key and an absent
+	// one are different problems with different fixes, and this is the only
+	// place an operator learns that purging is not happening.
+	if keyErr != nil {
+		log.Printf("agent: domains loop auto-purge disabled: %v — trashed apps will be hidden but never destroyed", keyErr)
+	} else if cfg.ReleasePub == nil {
 		log.Printf("agent: domains loop auto-purge disabled: CARLOS_RELEASE_PUBKEY is not set — trashed apps will be hidden but never destroyed")
 	}
 	delay := time.Minute
