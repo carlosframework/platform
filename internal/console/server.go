@@ -308,6 +308,11 @@ type page struct {
 	Members  []Account // account home: memberships (Name carries the address)
 	Invites  []Invite  // account home, owners only: pending invitations
 
+	// The picker: /a/{seg}/ where seg matches more than one of the viewer's
+	// accounts, as a name, a sqid, or one of each.
+	PickerSeg      string    // the ambiguous segment the picker is disambiguating
+	PickerAccounts []Account // every account of the viewer's that segment matches
+
 	Fleet *status.Fleet // /fleet: nil means no snapshot published yet
 
 	// /fleet/metrics: the operator dashboard (Task 11), both from LoadMetrics
@@ -522,39 +527,54 @@ func (s *Server) mintAccount(ctx context.Context, name, ownerAddr string) (*Acco
 	return &Account{ID: id, Sqid: sqid, Name: name, Role: RoleOwner, CreatedAt: now}, nil
 }
 
-// account is the gate on every /a/{sqid}/… route: a session, an account that
-// exists, and a membership in it. All three failures answer with the
-// BYTE-IDENTICAL http.NotFound an unrouted URL gets — account existence is
-// not probeable, matching /fleet's operator gate. Signed-out users are sent
-// to the front page instead, which reveals nothing either way because it
-// happens for every sqid, real or not.
+// account is the gate on every /a/{seg}/… route: a session, and a segment
+// that resolves — as a sqid OR a name, symmetrically — to an account the
+// viewer belongs to. Resolution and membership proof are deliberately the
+// same lookup (the membership set IS the resolution scope), so an unknown
+// account, someone else's account, and a name that resolves to nothing all
+// answer with the BYTE-IDENTICAL http.NotFound an unrouted URL gets —
+// account existence is not probeable, matching /fleet's operator gate.
+// Several matches (a shared name, or a name colliding with a sqid) render
+// the picker on GET and the same 404 otherwise — forms always post to sqid
+// paths, so an ambiguous mutation has no legitimate author.
+//
+// Signed-out users are sent to the front page instead, which reveals nothing
+// either way because it happens for every segment, real or not.
 func (s *Server) account(w http.ResponseWriter, r *http.Request) (addr, raw string, acct *Account, role string, ok bool) {
 	addr, raw, sok := s.session(r)
 	if !sok {
 		http.Redirect(w, r, "/", http.StatusFound)
 		return "", "", nil, "", false
 	}
-	a, err := s.store.AccountBySqid(r.PathValue("sqid"))
+	accts, err := s.store.AccountsFor(addr)
 	if err != nil {
 		log.Printf("console: account lookup: %v", err)
 		http.NotFound(w, r)
 		return "", "", nil, "", false
 	}
-	if a == nil {
+	seg := r.PathValue("sqid")
+	matches := matchAccounts(accts, seg)
+	switch len(matches) {
+	case 1:
+		a := matches[0]
+		return addr, raw, a, a.Role, true
+	case 0:
 		http.NotFound(w, r)
 		return "", "", nil, "", false
-	}
-	role, err = s.store.Role(a.ID, addr)
-	if err != nil {
-		log.Printf("console: role lookup: %v", err)
-		http.NotFound(w, r)
+	default:
+		if r.Method != http.MethodGet {
+			http.NotFound(w, r)
+			return "", "", nil, "", false
+		}
+		p := s.basePage(r)
+		p.Title = "Which " + seg + "?"
+		p.PickerSeg = seg
+		for _, m := range matches {
+			p.PickerAccounts = append(p.PickerAccounts, *m)
+		}
+		s.render(w, http.StatusOK, "picker", p)
 		return "", "", nil, "", false
 	}
-	if role == "" {
-		http.NotFound(w, r)
-		return "", "", nil, "", false
-	}
-	return addr, raw, a, role, true
 }
 
 // owner is account plus the owner-only gate. A member who probes an

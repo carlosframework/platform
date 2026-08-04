@@ -41,6 +41,26 @@ func TestNonMemberGetsIdenticalNotFound(t *testing.T) {
 	}
 }
 
+// A member can address an account by its name; the page is the same page
+// its sqid serves.
+func TestAccountNameResolvesForMember(t *testing.T) {
+	fx := newConsoleFixture(t)
+	c := newBrowser(t)
+	signUp(t, fx, c, "code-1")
+	id := testAccountID()
+	sqid := accountSqid(id)
+	if err := fx.st.CreateAccount(id, sqid, "amadan", "paul@keymail.dev", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	st, _, byName := get(t, c, fx.ts.URL+"/a/amadan/")
+	if st != http.StatusOK {
+		t.Fatalf("GET /a/amadan/ = %d, want 200", st)
+	}
+	if !strings.Contains(byName, "amadan") {
+		t.Fatalf("name-resolved page does not mention the account")
+	}
+}
+
 func TestLandingRedirectsToLastAccount(t *testing.T) {
 	fx := newConsoleFixture(t)
 	c := newBrowser(t)
@@ -67,6 +87,83 @@ func TestLandingRedirectsToLastAccount(t *testing.T) {
 
 // A user with no memberships at all gets a personal account minted on the
 // spot — with a bucket manifest, so every box materializes the same identity.
+// A name the viewer cannot resolve — someone ELSE's account — answers with
+// the byte-identical 404 an unknown page gets, exactly as sqids do.
+func TestAccountNameNotProbeable(t *testing.T) {
+	fx := newConsoleFixture(t)
+	id := testAccountID()
+	if err := fx.st.CreateAccount(id, accountSqid(id), "secretco", "paul@keymail.dev", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	fx.setUser("bob@keymail.dev")
+	c := newBrowser(t)
+	signUp(t, fx, c, "code-bob")
+	st, _, body := get(t, c, fx.ts.URL+"/a/secretco/")
+	_, _, ghost := get(t, c, fx.ts.URL+"/definitely-not-a-page")
+	if st != http.StatusNotFound || body != ghost {
+		t.Fatalf("non-member name lookup: status %d, body match %v — want the byte-identical 404", st, body == ghost)
+	}
+}
+
+// Two memberships sharing a name: GET renders the picker naming both sqids;
+// a POST to the ambiguous segment is refused with the same 404 — even with a
+// good CSRF token and an owner behind it, so the refusal is resolution's and
+// not some other gate's.
+func TestAmbiguousNameRendersPicker(t *testing.T) {
+	fx := newConsoleFixture(t)
+	c := newBrowser(t)
+	signUp(t, fx, c, "code-1")
+	csrf := sessionToken(t, fx, c)
+	idA, idB := testAccountID(), testAccountID()
+	sqidA, sqidB := accountSqid(idA), accountSqid(idB)
+	for _, x := range []struct {
+		id   int64
+		sqid string
+	}{{idA, sqidA}, {idB, sqidB}} {
+		if err := fx.st.CreateAccount(x.id, x.sqid, "amadan", "paul@keymail.dev", time.Now()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	st, _, body := get(t, c, fx.ts.URL+"/a/amadan/")
+	if st != http.StatusOK {
+		t.Fatalf("ambiguous GET = %d, want 200 picker", st)
+	}
+	if !strings.Contains(body, "/a/"+sqidA+"/") || !strings.Contains(body, "/a/"+sqidB+"/") {
+		t.Fatalf("picker must link both candidates by sqid:\n%s", body)
+	}
+	if st, _, _ := postForm(t, c, fx.ts.URL+"/a/amadan/invite",
+		url.Values{"csrf": {csrf}, "address": {"x@keymail.dev"}}); st != http.StatusNotFound {
+		t.Errorf("POST to ambiguous segment = %d, want 404", st)
+	}
+	// And the refused POST did nothing: no invite in either account.
+	for _, id := range []int64{idA, idB} {
+		if pending, _ := fx.st.PendingInvites(id); len(pending) != 0 {
+			t.Errorf("ambiguous POST still invited into account %d: %+v", id, pending)
+		}
+	}
+}
+
+// A name that equals another membership's SQID is ambiguous the same way —
+// symmetric resolution never silently prefers one space over the other.
+func TestNameSqidCollisionRendersPicker(t *testing.T) {
+	fx := newConsoleFixture(t)
+	c := newBrowser(t)
+	signUp(t, fx, c, "code-1")
+	idA := testAccountID()
+	sqidA := accountSqid(idA)
+	if err := fx.st.CreateAccount(idA, sqidA, "amadan", "paul@keymail.dev", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	idB := testAccountID()
+	if err := fx.st.CreateAccount(idB, accountSqid(idB), sqidA, "paul@keymail.dev", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	st, _, body := get(t, c, fx.ts.URL+"/a/"+sqidA+"/")
+	if st != http.StatusOK || !strings.Contains(body, "/a/"+accountSqid(idB)+"/") {
+		t.Fatalf("sqid-vs-name collision: status %d — want the picker listing both", st)
+	}
+}
+
 func TestLandingMintsPersonalAccountWhenNoMemberships(t *testing.T) {
 	fx := newConsoleFixture(t)
 	fx.setUser("newbie@keymail.dev")
