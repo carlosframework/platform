@@ -52,7 +52,7 @@ keeps baking.
 envelope as channel pointers, root-key-signed:
 
 ```json
-{"account": "<sqid>", "app": "<app>", "production": true,
+{"schema": 1, "account": "<sqid>", "app": "<app>", "production": true,
  "actor": "<address>", "set_at": "<rfc3339>"}
 ```
 
