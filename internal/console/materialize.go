@@ -272,6 +272,10 @@ func materializeOwner(st *Store, key string, m accountManifest, created time.Tim
 // whose sqid this console does not know contribute nothing to anything —
 // another deployment's tenants are not this console's business.
 //
+// Case (c) is the only one that reasons from absence, and it is held back
+// entirely when the apps/ listing comes back EMPTY — see the tripwire below,
+// which is what stops a mistyped bucket name from releasing every held name.
+//
 // Best-effort like the rest of this file: a nil store or a failed listing is
 // "nothing to catch up on", never a reason to stop the console.
 func MaterializeApps(ctx context.Context, s release.Store, st *Store) error {
@@ -288,6 +292,36 @@ func MaterializeApps(ctx context.Context, s release.Store, st *Store) error {
 	keys, err := s.List(ctx, "apps/")
 	if err != nil {
 		return err
+	}
+	// THE EMPTY-BUCKET TRIPWIRE. Case (c) reasons from ABSENCE, and absence is
+	// exactly what a mistyped CARLOS_DEPLOYMENT_BUCKET produces: a listing that
+	// succeeds and returns nothing. Without this, one wrong environment
+	// variable purges every trashed row on the first pass and frees every held
+	// name — unrecoverably, because this pass is row-driven and a marker with
+	// no row is invisible to it forever.
+	//
+	// So a completely empty apps/ listing is treated as no evidence rather
+	// than as evidence of destruction: cases (a), (b) and (d) act on PRESENCE
+	// and are unaffected, and only the purges are held back.
+	//
+	// The accepted corner: a deployment whose every app really was purged
+	// keeps its trashed names reserved until anything ships again. A
+	// reservation outliving its need is a small annoyance; names released
+	// because the console was pointed at the wrong bucket are gone.
+	purgesHeld := len(keys) == 0
+	if purgesHeld {
+		trashed := 0
+		for _, r := range rows {
+			if r.Deleted {
+				trashed++
+			}
+		}
+		if trashed == 0 {
+			purgesHeld = false // nothing to hold back; stay quiet
+		} else {
+			log.Printf("console: the apps/ listing is empty but %d trashed row(s) exist here — "+
+				"refusing to release their names; is CARLOS_DEPLOYMENT_BUCKET pointing at the right bucket?", trashed)
+		}
 	}
 	// One listing, indexed by app prefix. The prefixes come from the ROWS, so
 	// an unknown account's keys simply never find a home here.
@@ -351,6 +385,9 @@ func MaterializeApps(ctx context.Context, s release.Store, st *Store) error {
 			// trashed here — so this frees the name rather than destroying
 			// anything. PurgeAppRow is guarded to refuse a live row even if
 			// this reasoning is ever wrong.
+			if purgesHeld {
+				continue // an empty listing is no evidence; see the tripwire above
+			}
 			if err := st.PurgeAppRow(r.AccountID, r.App); err != nil {
 				log.Printf("console: purge %s/%s: %v", r.Sqid, r.App, err)
 				continue
