@@ -619,11 +619,55 @@ func verifyMigratedPointers(ctx context.Context, store release.Store, app, srcAc
 	}
 }
 
-// resolveAccount turns a -account value into an account sqid: an exact sqid
-// match wins, then a unique name match; an ambiguous name is an error that
-// lists the candidates rather than picking one. Friendly without being
-// guessy — picking the wrong account here would ship to the wrong tenant.
-func resolveAccount(regPath, want string) string {
+// pickAccount is resolveAccount's core, symmetric over the two identity
+// spaces: want matches an account by sqid OR by name (case-insensitively),
+// with NO precedence between them. Precedence is how a script's -account
+// silently changes target the day a colliding account materializes; a
+// conflict here is loud instead, and names -account-id, the reference that
+// never guesses. A sqid-shaped want that matches nothing passes through (a
+// fresh box may not have reconciled; CI has no registry at all).
+func pickAccount(accts []registry.Account, want string) (string, error) {
+	var candidates []registry.Account
+	for _, a := range accts {
+		if a.Sqid == want || strings.EqualFold(a.Name, want) {
+			candidates = append(candidates, a)
+		}
+	}
+	switch len(candidates) {
+	case 1:
+		return candidates[0].Sqid, nil
+	case 0:
+		// A sqid this registry hasn't materialized yet is still usable: the
+		// bucket is the control plane, and a fresh box may simply not have
+		// reconciled. A NAME, though, can only ever be resolved here.
+		if release.ValidAccount(want) {
+			return want, nil
+		}
+		return "", fmt.Errorf("no account %q here — `carlos accounts list` shows what this box knows", want)
+	default:
+		alts := make([]string, len(candidates))
+		for i, a := range candidates {
+			alts[i] = fmt.Sprintf("%s (%q)", a.Sqid, a.Name)
+		}
+		return "", fmt.Errorf("account %q is ambiguous — pass -account-id with one of: %s",
+			want, strings.Join(alts, ", "))
+	}
+}
+
+// resolveAccount turns a -account/-account-id pair into an account sqid.
+// -account-id supersedes -account outright: it is a sqid, matched as a sqid
+// only, never consulted against the registry at all — the reference that
+// cannot be shadowed by a name. Otherwise -account resolves through
+// pickAccount, symmetrically over sqids and names, and an ambiguity is fatal
+// rather than guessed: picking the wrong account here would ship to the
+// wrong tenant.
+func resolveAccount(regPath, want, wantID string) string {
+	if wantID = strings.TrimSpace(wantID); wantID != "" {
+		if !release.ValidAccount(wantID) {
+			log.Fatalf("-account-id %q is not a sqid — it is matched exactly, never as a name", wantID)
+		}
+		return wantID
+	}
 	want = strings.TrimSpace(want)
 	if want == "" || want == "ops" {
 		return release.OpsAccount
@@ -644,34 +688,9 @@ func resolveAccount(regPath, want string) string {
 	if err != nil {
 		log.Fatal(err)
 	}
-	for _, a := range accts {
-		if a.Sqid == want {
-			return a.Sqid
-		}
+	sqid, err := pickAccount(accts, want)
+	if err != nil {
+		log.Fatal(err)
 	}
-	var matches []registry.Account
-	for _, a := range accts {
-		if strings.EqualFold(a.Name, want) {
-			matches = append(matches, a)
-		}
-	}
-	switch len(matches) {
-	case 1:
-		return matches[0].Sqid
-	case 0:
-		// A sqid this registry hasn't materialized yet is still usable: the
-		// bucket is the control plane, and a fresh box may simply not have
-		// reconciled. A NAME, though, can only ever be resolved here.
-		if release.ValidAccount(want) {
-			return want
-		}
-		log.Fatalf("no account %q here — `carlos accounts list` shows what this box knows", want)
-	default:
-		var names []string
-		for _, a := range matches {
-			names = append(names, fmt.Sprintf("%s (%s)", a.Sqid, a.Name))
-		}
-		log.Fatalf("account %q is ambiguous — use a sqid: %s", want, strings.Join(names, ", "))
-	}
-	return release.OpsAccount
+	return sqid
 }

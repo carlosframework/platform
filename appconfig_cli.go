@@ -177,7 +177,7 @@ func runEnvSet(args []string) {
 	fs := flag.NewFlagSet("env set", flag.ExitOnError)
 	app := fs.String("app", "", "app name")
 	environment := fs.String("environment", "", "named environment bundle to set in (omit for the default bundle)")
-	_, acctOf := accountFlags(fs)
+	_, _, acctOf := accountFlags(fs)
 	fs.Parse(args)
 	if *app == "" {
 		log.Fatal("usage: carlos env set -app <a> [-environment <name>] KEY=value [KEY2=value2 ...]")
@@ -197,7 +197,7 @@ func runEnvUnset(args []string) {
 	fs := flag.NewFlagSet("env unset", flag.ExitOnError)
 	app := fs.String("app", "", "app name")
 	environment := fs.String("environment", "", "named environment bundle to remove from (omit for the default bundle)")
-	_, acctOf := accountFlags(fs)
+	_, _, acctOf := accountFlags(fs)
 	fs.Parse(args)
 	if *app == "" || fs.NArg() == 0 {
 		log.Fatal("usage: carlos env unset -app <a> [-environment <name>] KEY [KEY2 ...]")
@@ -214,7 +214,7 @@ func runEnvList(args []string) {
 	fs := flag.NewFlagSet("env list", flag.ExitOnError)
 	app := fs.String("app", "", "app name")
 	environment := fs.String("environment", "", "named environment bundle to list (omit for the default bundle)")
-	_, acctOf := accountFlags(fs)
+	_, _, acctOf := accountFlags(fs)
 	fs.Parse(args)
 	if *app == "" {
 		log.Fatal("usage: carlos env list -app <a> [-environment <name>]")
@@ -264,7 +264,7 @@ func runEnvExecDelivery(args []string) {
 	// below. There is no environment-scoped variant to route it to:
 	// appconfig.SetExecDelivery has no environment parameter at all.
 	environment := fs.String("environment", "", "refused: exec_delivery is app-level only (default bundle), never a named environment")
-	_, acctOf := accountFlags(fs)
+	_, _, acctOf := accountFlags(fs)
 	fs.Parse(args)
 	if *app == "" || fs.NArg() != 1 {
 		log.Fatal("usage: carlos env exec-delivery -app <a> file|off")
@@ -299,7 +299,7 @@ func runEnvExecDelivery(args []string) {
 func runEnvEnvironments(args []string) {
 	fs := flag.NewFlagSet("env environments", flag.ExitOnError)
 	app := fs.String("app", "", "app name")
-	_, acctOf := accountFlags(fs)
+	_, _, acctOf := accountFlags(fs)
 	fs.Parse(args)
 	if *app == "" {
 		log.Fatal("usage: carlos env environments -app <a>")
@@ -362,7 +362,7 @@ func runSecretsSet(args []string) {
 	fs := flag.NewFlagSet("secrets set", flag.ExitOnError)
 	app := fs.String("app", "", "app name")
 	environment := fs.String("environment", "", "named environment bundle to set in (omit for the default bundle)")
-	_, acctOf := accountFlags(fs)
+	_, _, acctOf := accountFlags(fs)
 	fs.Parse(args)
 	if *app == "" {
 		log.Fatal("usage: carlos secrets set -app <a> [-environment <name>] KEY=value [KEY2=value2 ...]")
@@ -399,7 +399,7 @@ func runSecretsUnset(args []string) {
 	fs := flag.NewFlagSet("secrets unset", flag.ExitOnError)
 	app := fs.String("app", "", "app name")
 	environment := fs.String("environment", "", "named environment bundle to remove from (omit for the default bundle)")
-	_, acctOf := accountFlags(fs)
+	_, _, acctOf := accountFlags(fs)
 	fs.Parse(args)
 	if *app == "" || fs.NArg() == 0 {
 		log.Fatal("usage: carlos secrets unset -app <a> [-environment <name>] KEY [KEY2 ...]")
@@ -416,7 +416,7 @@ func runSecretsList(args []string) {
 	fs := flag.NewFlagSet("secrets list", flag.ExitOnError)
 	app := fs.String("app", "", "app name")
 	environment := fs.String("environment", "", "named environment bundle to list (omit for the default bundle)")
-	_, acctOf := accountFlags(fs)
+	_, _, acctOf := accountFlags(fs)
 	fs.Parse(args)
 	if *app == "" {
 		log.Fatal("usage: carlos secrets list -app <a> [-environment <name>]")

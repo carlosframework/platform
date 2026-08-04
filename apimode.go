@@ -22,15 +22,18 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"mime/multipart"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/carlosframework/platform/internal/ledger"
+	"github.com/carlosframework/platform/internal/release"
 )
 
 // apiSession is the resolved API mode: which console, as whom. console and
@@ -166,12 +169,41 @@ type apiShipResult struct {
 	NoOp bool
 }
 
-// apiPath builds one /api/cli/apps/{account}/{app}/... path. account is
+// apiAcct is one resolved -account/-account-id pair, API-mode: the segment
+// the console will resolve, and whether it must match as a sqid only.
+type apiAcct struct {
+	Seg   string
+	Exact bool
+}
+
+// apiAccount is resolveAccount's API-mode counterpart. Names resolve
+// SERVER-side against the caller's memberships, so -account travels
+// verbatim; -account-id travels as the segment plus exact=sqid, so the
+// console never name-matches it.
+func apiAccount(raw, rawID *string) apiAcct {
+	if id := strings.TrimSpace(*rawID); id != "" {
+		if !release.ValidAccount(id) {
+			log.Fatalf("-account-id %q is not a sqid — it is matched exactly, never as a name", id)
+		}
+		return apiAcct{Seg: id, Exact: true}
+	}
+	return apiAcct{Seg: *raw}
+}
+
+// apiPath builds one /api/cli/apps/{account}/{app}/... path. The segment is
 // passed through verbatim (sqid or name, exactly what -account carried,
 // default "ops") — the console resolves it against the caller's own
 // memberships; this client must never resolve it against a local registry.
-func apiPath(account, app, tail string) string {
-	return "/api/cli/apps/" + url.PathEscape(account) + "/" + url.PathEscape(app) + tail
+// -account-id adds ?exact=sqid, the console-side switch that makes the
+// segment match as a sqid ONLY (internal/console/apicli.go). Plain string
+// concatenation is safe here because no tail this package builds carries a
+// query string of its own — every one is a bare path.
+func apiPath(a apiAcct, app, tail string) string {
+	p := "/api/cli/apps/" + url.PathEscape(a.Seg) + "/" + url.PathEscape(app) + tail
+	if a.Exact {
+		p += "?exact=sqid"
+	}
+	return p
 }
 
 // notFoundErr is what every call here returns for a 404 whose body carries
@@ -286,12 +318,12 @@ func stableRefusal(status int, body []byte) (error, bool) {
 // carries (RUNG names in From/To) is not what the caller prints: the CLI
 // already knows the version/channel it asked for and prints those, never
 // res.From/res.To.
-func (s *apiSession) promote(ctx context.Context, account, app, version, channel string) (apiPromoteResult, error) {
+func (s *apiSession) promote(ctx context.Context, a apiAcct, app, version, channel string) (apiPromoteResult, error) {
 	in := struct {
 		Version string `json:"version"`
 		Channel string `json:"channel"`
 	}{version, channel}
-	status, body, err := s.postJSON(ctx, apiPath(account, app, "/promote"), in)
+	status, body, err := s.postJSON(ctx, apiPath(a, app, "/promote"), in)
 	if err != nil {
 		return apiPromoteResult{}, err
 	}
@@ -313,11 +345,11 @@ func (s *apiSession) promote(ctx context.Context, account, app, version, channel
 // rollback asks the console to roll channel back to its previous version.
 // There is no noop case for a rollback — it either has a previous version to
 // land on (409 if not) or it doesn't — so this stays error-only.
-func (s *apiSession) rollback(ctx context.Context, account, app, channel string) error {
+func (s *apiSession) rollback(ctx context.Context, a apiAcct, app, channel string) error {
 	in := struct {
 		Channel string `json:"channel"`
 	}{channel}
-	status, body, err := s.postJSON(ctx, apiPath(account, app, "/rollback"), in)
+	status, body, err := s.postJSON(ctx, apiPath(a, app, "/rollback"), in)
 	if err != nil {
 		return err
 	}
@@ -331,8 +363,8 @@ func (s *apiSession) rollback(ctx context.Context, account, app, channel string)
 }
 
 // channels reads one app's channel ladder through the console.
-func (s *apiSession) channels(ctx context.Context, account, app string) ([]apiChannel, error) {
-	status, body, err := s.getJSON(ctx, apiPath(account, app, "/channels"))
+func (s *apiSession) channels(ctx context.Context, a apiAcct, app string) ([]apiChannel, error) {
+	status, body, err := s.getJSON(ctx, apiPath(a, app, "/channels"))
 	if err != nil {
 		return nil, err
 	}
@@ -368,9 +400,9 @@ func (s *apiSession) channels(ctx context.Context, account, app string) ([]apiCh
 // which is exactly what apiErrorFromBody's json-first decode surfaces, since
 // ledgerStoreError answers it with a real "{"error": "..."}" body, not a bare
 // status.
-func (s *apiSession) ledgerAppend(ctx context.Context, account, app, name string, payload json.RawMessage) (ledger.Appended, error) {
+func (s *apiSession) ledgerAppend(ctx context.Context, a apiAcct, app, name string, payload json.RawMessage) (ledger.Appended, error) {
 	var out ledger.Appended
-	status, body, err := s.postJSON(ctx, apiPath(account, app, "/ledgers/"+url.PathEscape(name)+"/append"),
+	status, body, err := s.postJSON(ctx, apiPath(a, app, "/ledgers/"+url.PathEscape(name)+"/append"),
 		map[string]json.RawMessage{"payload": payload})
 	if err != nil {
 		return out, err
@@ -386,9 +418,9 @@ func (s *apiSession) ledgerAppend(ctx context.Context, account, app, name string
 // text: an unknown LEDGER under an app the caller does belong to is a
 // different, much more common case ("nothing appended yet") than "check
 // -account and -app", and deserves to say so.
-func (s *apiSession) ledgerHead(ctx context.Context, account, app, name string) (ledger.Head, error) {
+func (s *apiSession) ledgerHead(ctx context.Context, a apiAcct, app, name string) (ledger.Head, error) {
 	var out ledger.Head
-	status, body, err := s.getJSON(ctx, apiPath(account, app, "/ledgers/"+url.PathEscape(name)+"/head"))
+	status, body, err := s.getJSON(ctx, apiPath(a, app, "/ledgers/"+url.PathEscape(name)+"/head"))
 	if err != nil {
 		return out, err
 	}
@@ -407,8 +439,8 @@ func (s *apiSession) ledgerHead(ctx context.Context, account, app, name string) 
 // interpret (a null manifest means "never published" — a caller-side zero
 // value would erase that distinction), and the CLI print path decodes it
 // itself right where it decides what to show a human.
-func (s *apiSession) ledgerList(ctx context.Context, account, app string) ([]byte, error) {
-	status, body, err := s.getJSON(ctx, apiPath(account, app, "/ledgers"))
+func (s *apiSession) ledgerList(ctx context.Context, a apiAcct, app string) ([]byte, error) {
+	status, body, err := s.getJSON(ctx, apiPath(a, app, "/ledgers"))
 	if err != nil {
 		return nil, err
 	}
@@ -426,8 +458,8 @@ func (s *apiSession) ledgerList(ctx context.Context, account, app string) ([]byt
 // it the CLI could only echo the caller's own argument back at them, which
 // is exactly how someone comes to believe they unpublished a chain they
 // didn't.
-func (s *apiSession) ledgerPublish(ctx context.Context, account, app string, m ledger.Manifest) (ledger.Manifest, error) {
-	status, body, err := s.postJSON(ctx, apiPath(account, app, "/ledgers/publish"), m)
+func (s *apiSession) ledgerPublish(ctx context.Context, a apiAcct, app string, m ledger.Manifest) (ledger.Manifest, error) {
+	status, body, err := s.postJSON(ctx, apiPath(a, app, "/ledgers/publish"), m)
 	if err != nil {
 		return ledger.Manifest{}, err
 	}
@@ -448,9 +480,9 @@ func (s *apiSession) ledgerPublish(ctx context.Context, account, app string, m l
 // header (apimode.go:212-230) — but with http.MethodPost and a
 // bytes.Reader body in place of GET/nil, since the wire body here is the
 // blob's raw bytes, never JSON.
-func (s *apiSession) ledgerBlob(ctx context.Context, account, app, name string, body []byte) (string, error) {
+func (s *apiSession) ledgerBlob(ctx context.Context, a apiAcct, app, name string, body []byte) (string, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost,
-		s.c.base+apiPath(account, app, "/ledgers/"+url.PathEscape(name)+"/blobs"), bytes.NewReader(body))
+		s.c.base+apiPath(a, app, "/ledgers/"+url.PathEscape(name)+"/blobs"), bytes.NewReader(body))
 	if err != nil {
 		return "", err
 	}
@@ -490,7 +522,7 @@ const shipTimeout = 15 * time.Minute
 // ({"version","kind"}) first, then one file part per entry in files (partName
 // -> local path), in map-key-sorted order — sorted so the wire bytes are
 // deterministic, since Go's map iteration order is not.
-func (s *apiSession) ship(ctx context.Context, account, app, version, kind string, files map[string]string) (apiShipResult, error) {
+func (s *apiSession) ship(ctx context.Context, a apiAcct, app, version, kind string, files map[string]string) (apiShipResult, error) {
 	ctx, cancel := context.WithTimeout(ctx, shipTimeout)
 	defer cancel()
 
@@ -500,7 +532,7 @@ func (s *apiSession) ship(ctx context.Context, account, app, version, kind strin
 	}
 	sort.Strings(names)
 
-	status, body, err := s.c.doMultipart(ctx, apiPath(account, app, "/releases"), func(mw *multipart.Writer) error {
+	status, body, err := s.c.doMultipart(ctx, apiPath(a, app, "/releases"), func(mw *multipart.Writer) error {
 		metaJSON, err := json.Marshal(struct {
 			Version string `json:"version"`
 			Kind    string `json:"kind"`
