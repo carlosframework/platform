@@ -460,12 +460,27 @@ prompts* (not just which session the sweep flagged) contain that string.
 ### Local state: back it up like you mean it
 
 `~/.carlos/prompts/` (0700, files 0600) holds the retained **redacted**
-corpus, the summary/gist caches, and the publish record. Two things to
+sessions, the summary/gist caches, and the publish record. Two things to
 internalize before you touch it:
 
-- **It holds nothing you have not already decided to publish.** Back it up,
-  but treat the backup as publishable material — it is the redacted corpus,
-  not a private cache.
+- **It holds strictly MORE than the corpus publishes. It is redacted LOCAL
+  STATE, not publishable material.** Two ways, both deliberate:
+  - `<slug>/sessions/<id>.jsonl` retains whole `transcript.Turn` values, and
+    an assistant turn's `Text` is its **full joined reply text** — the exact
+    thing the published corpus exists to keep out (a published assistant turn
+    carries a one-line gist and tool names, and `corpusTurn` has nowhere to
+    put a reply). Redacted, yes. Retained, also yes.
+  - Retention happens **before** the withheld check, on purpose: a `withhold`
+    is a publishing decision rather than a deletion, so a later `reviewed`
+    can still publish the session after the raw transcript has pruned. The
+    consequence is that `<slug>/sessions/` holds the complete content of
+    every session you chose to withhold. (`omit` is the disposition that
+    retains nothing — it is not read, not retained, and counted only in the
+    omitted total. That is what makes it the strongest one.)
+
+  So: back it up, and **protect the backup the way you protect
+  `~/.claude/projects`** — same disk, same encryption, same access. A backup
+  of this directory is not a copy of the published corpus.
 - **It is the only copy of any session the prune horizon has already eaten
   from `~/.claude/projects`.** Delete `~/.carlos/prompts/` and every session
   already built into the corpus — but no longer present on disk — is gone
@@ -512,6 +527,37 @@ those hashes and refuses if they've moved since the last `build` — telling
 you to rebuild. If `docs/ledgers/prompts-crownjewels.txt` picks up a new term
 by ordinary PR between your last build and your publish, this is exactly the
 refusal you should expect, and rebuilding is exactly the fix.
+
+### A reordered gist batch is wrong forever, and nothing can see it
+
+Known limitation, on the same shelf as the revisit note below. Gists are
+batched: one call carries N substantial replies and expects an array of N
+lines back, mapped onto the turns **positionally**. `Haiku.Gists` fails the
+whole batch when the count is wrong (`len(arr) != len(replies)`), which is
+the right refusal — but a **right-length, reordered** array passes every
+check there is. Nothing in the array identifies which reply a line describes,
+so a batch that comes back shuffled silently publishes the machine's summary
+of turn 7 under turn 3.
+
+Three things make it worth writing down rather than shrugging at:
+
+- **It is undetectable by construction.** There is no key to check, no
+  ordinal to compare, no second signal. Length is the only invariant on the
+  wire and it holds.
+- **It is not unsafe, just false.** Every gist is redacted and scanned like
+  any other published string, so a shuffle leaks nothing — it publishes a
+  true sentence about the wrong turn.
+- **It is permanent.** Gists cache on the turn ordinal (a turn's bytes never
+  change, so the key never invalidates), the corpus is cumulative, and the
+  chain has no delete verb. A shuffled batch is cached, re-published on every
+  later build, and wrong on a public page for good. Deleting that session's
+  `<slug>/gists/<id>.json` and rebuilding is the only repair, and only if you
+  notice.
+
+The fix, if this ever bites, is to make the batch self-identifying — ask for
+`{"n": <ordinal>, "gist": "…"}` objects and map by `n`, refusing any response
+whose `n` set does not match the request's — which is an additive change to
+`buildGistPrompt`/`Gists` and nothing else.
 
 ### Haiku over raw `net/http`, not the SDK — a named revisit point
 

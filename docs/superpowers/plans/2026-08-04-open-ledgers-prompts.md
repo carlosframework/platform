@@ -30,13 +30,13 @@ Carried from Plans 1–3, plus this plan's own. The transcript-content rules are
 
 ### Carried
 
-- **The fleet pipeline is not touched.** `status.Fleet`, `BuildFleet`, `PublishFleet`, `pageAssets`, `snapshot.go`, `contract_test.go` are read-only. This plan's only `internal/status` edits are `assets/ledgers.html`, `assets/ledgers.css`, `ledgers_test.go`.
+- **The fleet pipeline is not touched.** `status.Fleet`, `BuildFleet`, `PublishFleet`, `pageAssets`, `snapshot.go`, `contract_test.go` are read-only. **Final-review correction — this constraint was broken as written, and the breach was accepted.** `internal/status/assets/index.html` WAS edited by Task 11 (commits `6d528e0`, `969fbf9`): `fetchJSON`'s NDJSON `lines` mode — the reader for a `<session>.jsonl`, which `res.json()` cannot parse — lives inside the shared **nav block**, and `TestNavBlockIdenticalInBothPages` compares those bytes exactly, so a change to the door in `ledgers.html` is not optional in `index.html`. The controller accepted it: the alternative was a second network door on the ledger page, which is worse than an unused branch on the fleet page (the fleet page never asks for `lines`). **No fleet-pipeline file was touched** — the read-only list above held, and `internal/status/dryrun.go`'s change on this branch is Plan 2's (`d30e29a`), not this plan's. The corrected statement: this plan's `internal/status` edits are `assets/ledgers.html`, `assets/ledgers.css`, `ledgers_test.go`, **and the nav block of `assets/index.html`**. Recorded here rather than only in a commit message, because a Global Constraint that is false and looks true is what the next plan inherits.
 - **Fail-closed, indistinguishably.** Every ledger path 404s unless the manifest reads, parses, says `public: true`, and names the ledger. `prompts` serves nothing until an operator runs `carlos ledger publish`.
 - **Console-API-only writes, all-or-nothing chain accounting.** Blob uploads and appends go through the member-gated door; a chain scan that cannot account for every entry HEAD claims is a hard error.
 - **Wire shapes are additive forever; published payload shapes get a contract test that IS the allowlist.** Adding a field means updating the test first (§6.5).
 - **Repo-local and contributor-local input files are strict.** `DisallowUnknownFields` for JSON; the line-oriented `--personal`/`--sessions` files reject any line they do not fully understand rather than skipping it (a silently-ignored `withold` typo is a leaked session).
 - **Page rules, non-negotiable:** text nodes only, never `innerHTML`; every chain-supplied key prefix-pinned through `keyOK`/`pathForKey`; every rendered URL through `safeHref`; same-origin only; **no remote images, ever** (carried verbatim from Plan 3 and load-bearing again here — a prompt can contain an image URL).
-- Payload cap 64 KiB, **blob cap 4 MiB**, ledger names `^[a-z0-9][a-z0-9-]{0,63}$`, ≤64 published ledgers — enforced at the write door; nothing here relaxes them, and the corpus sharding rule (ruling 5) exists because of the blob cap.
+- Payload cap 64 KiB, **blob cap 4 MiB**, ledger names `^[a-z0-9][a-z0-9-]{0,63}$`, ≤64 published ledgers — enforced at the write door; nothing here relaxes them. (Ruling 5's corpus sharding existed because of the blob cap and was dropped at final review; the blob cap now bites only on a single `<session>.jsonl`, which `checkCaps` enforces.)
 - Build gates before any commit: `go build ./... && go vet ./... && go test ./... -count=1` clean; `gofmt -l` clean for touched files. Sandbox: `GOCACHE=/tmp/claude-1001/gocache GOFLAGS=-mod=mod GOPROXY=off`.
 - Commit messages area-prefixed (`ledger:`, `console:`, `status:`, `cli:`, `docs:`), ending with `Co-Authored-By: Claude Fable 5 <noreply@anthropic.com>`.
 - **No new module dependency.** `GOPROXY=off` in the build sandbox is not the only reason (see ruling 9), but it is a sufficient one.
@@ -63,7 +63,7 @@ Carried from Plans 1–3, plus this plan's own. The transcript-content rules are
 
 4. **Cache keys: session summaries key on `<id>:<turns>`, reply gists key on `<id>:<n>`.** §5.2's guarantee is that append-only transcripts make cache keys never go stale. A session *summary* is a function of all of that session's prompts, so it must invalidate when the session grows — the published turn count is the cheapest honest version-of-the-whole (Eleven used `id:lines`). A *gist* is a function of one turn whose bytes never change once written, so the turn ordinal alone is a permanent key and a growing session never re-pays for gists it already has. Both caches survive transcript pruning because they live in `~/.carlos/prompts/`, and both re-pass through today's redaction rules on every load.
 
-5. **`prompts.json` shards; `index.json` refuses rather than truncating.** `prompts.json` accumulates every prompt at a 1 200-byte text cap — measured, ~1 MiB per week of this machine's work, so it crosses the 4 MiB blob cap inside a quarter. It is written as `prompts-000.json`, `prompts-001.json`, … each capped at 2 MiB, newest-first, listed in order in the manifest; the page fetches shard 0 for its first screen and the rest on demand. `index.json` (one row per session, ~400 B) crosses 2 MiB at roughly 5 000 sessions; rather than shard a document the page needs whole, `BuildCorpus` **refuses** over `MaxSessions` naming the number and the remedy (omit or archive older sessions), because §6.1's "omitted, never zeroed or guessed" applies to a truncated index just as much as to a truncated count.
+5. **~~`prompts.json` shards~~; `index.json` refuses rather than truncating.** **Final-review ruling: the shards were dropped.** The page never reads a prompts document — it walks manifest → index.json for the session list and fetches one `<session>.jsonl` on click, which is lazy, bounded by the session the reader opened, and already the whole access pattern. A denormalised prompts.json was an inheritance from Eleven's page, not a CARLOS requirement, and publishing it would put every prompt in the corpus **twice, permanently, in a store with no delete verb**. So: no `prompts.json`, no `prompts-NNN.json`, no `MaxPromptsShard`, no `Index.PromptShards`. The corpus is the session files, `index.json` and the manifest. The `index.json` half of this ruling stands unchanged. Originally: `prompts.json` accumulates every prompt at a 1 200-byte text cap — measured, ~1 MiB per week of this machine's work, so it crosses the 4 MiB blob cap inside a quarter — written as `prompts-000.json`, `prompts-001.json`, … each capped at 2 MiB, newest-first. `index.json` (one row per session, ~400 B) crosses 2 MiB at roughly 5 000 sessions; rather than shard a document the page needs whole, `BuildCorpus` **refuses** over `MaxSessions` naming the number and the remedy (omit or archive older sessions), because §6.1's "omitted, never zeroed or guessed" applies to a truncated index just as much as to a truncated count.
 
 6. **The detector chain is an ordered slice of `{Category, Detector}` because RE2 cannot express three of Eleven's eleven rules.** Go's `regexp` has no lookahead and no lazy-with-lookahead, so `high-entropy` (two rules built entirely from three lookaheads), `auth-header` (negative lookahead on the value), and `claude-local-md` (lazy body terminated by a lookahead alternation) cannot be ported as regexes. `Detector` is therefore an interface returning match spans, satisfied by a regexp adapter *and* by hand-written scanners — which is also what makes the chain inspectable as data, orderable, and testable rule-by-rule. This is a hard technical finding, not an aesthetic preference, and it is why "detector chain as data" is the design rather than a `[]*regexp.Regexp`.
 
@@ -278,7 +278,13 @@ func Chain(personal []Rule) []Rule
 // Redactor holds the compiled chain plus the CLAUDE.local.md sentinels.
 type Redactor struct{ rules []Rule; sentinels []string }
 
-func New(personal Personal, sentinels []string) *Redactor
+func New(personal PersonalBudget, sentinels []string) (*Redactor, error)
+// (Final-review correction: the plan's own API block self-collided — `Personal`
+// in this package is the Category constant `Personal Category = "personal"`
+// above, so the budget type is `redact.PersonalBudget`. `control.Personal` is
+// an alias to it. New also returns an error: it refuses a personal entry that
+// collides with a label keyword, and a sentinel too short to be anything but a
+// corpus-wide delete.)
 
 // Tally is the per-category count published per session. It is §6.3's honesty
 // mechanism for the personal budget and §6.2's for everything else: a row with
@@ -426,7 +432,12 @@ func ParseSessions(r io.Reader) (map[string]Control, error)
 
 // Personal is the contributor's redaction budget (§6.3). No justification is
 // owed for an entry; the per-session count is the honesty mechanism.
-type Personal struct{ Entries []PersonalEntry }
+// (Final-review correction: as shipped this is `type Personal =
+// redact.PersonalBudget`, an ALIAS — the budget is declared in redact, because
+// redact is what compiles it into rules, and `redact.Personal` was already
+// taken by the Category constant. An alias keeps this package's signature
+// reading as `Personal` without a second type the caller has to convert.)
+type Personal = redact.PersonalBudget
 type PersonalEntry struct{ Raw string; IsPattern bool }
 func ParsePersonal(r io.Reader) (Personal, error) // strict: a /re/ that won't compile is an error
 
@@ -540,7 +551,6 @@ package prompts
 const Schema = 1
 const (
     MaxSessions     = 5000            // index.json refuses above this rather than truncating
-    MaxPromptsShard = 2 << 20         // prompts-NNN.json shard cap, half the blob cap
     MaxCorpusFile   = ledger.MaxBlob  // nothing may exceed the write door's own cap
     LedgerName      = "prompts"
 )
@@ -577,9 +587,17 @@ type Totals struct {
 // Index is <slug>/index.json: the session list, the published reason for every
 // category, and the honesty note. `why` ships here rather than in the viewer
 // because a redaction whose reason lives inside a binary is not published.
+// Final-review correction: there is NO generated_at on Index (nor on Manifest
+// below) as shipped, and the absence is load-bearing. Both are content-
+// addressed BLOBS, so a wall clock inside them makes every rebuild a new sha
+// for a corpus that has not changed — new blobs uploaded into a versioned
+// bucket with no delete verb, once per build, forever — and it makes
+// `publish`'s "the head entry's manifest_sha256 equals this corpus's"
+// short-circuit structurally incapable of ever being true. Payload KEEPS its
+// generated_at: it is a per-publish row, not a hashed object. The corpus's
+// timestamp of record is the chain entry's signed ts.
 type Index struct {
     Schema       int               `json:"schema"`
-    GeneratedAt  string            `json:"generated_at"`
     Source       string            `json:"source"`
     Contributor  string            `json:"contributor"`
     Slug         string            `json:"slug"`
@@ -587,7 +605,6 @@ type Index struct {
     Why          map[string]string `json:"why"`
     Totals       Totals            `json:"totals"`
     Sessions     []SessionRow      `json:"sessions"`
-    PromptShards int               `json:"prompt_shards"`
 }
 
 // Manifest is the corpus manifest BLOB — the object the chain commits to.
@@ -595,7 +612,6 @@ type Index struct {
 // and never becomes part of a URL (ruling 2).
 type Manifest struct {
     Schema      int               `json:"schema"`
-    GeneratedAt string            `json:"generated_at"`
     Contributor string            `json:"contributor"`
     Slug        string            `json:"slug"`
     Source      string            `json:"source"`
@@ -648,7 +664,7 @@ type BuildResult struct {
 
 // BuildCorpus is the whole §5.2 pipeline: discover → read content → redact →
 // merge into the retained corpus → re-pass the WHOLE retained corpus through
-// today's rules → summarise (cache-first) → shard → write staging → leakscan →
+// today's rules → summarise (cache-first) → write staging → leakscan →
 // promote. It returns an error and promotes NOTHING on any leakscan hit, on
 // any undisposed crown-jewel flag, and on any corpus file over the blob cap.
 func BuildCorpus(ctx context.Context, st *store.Store, o BuildOpts) (*BuildResult, error)
@@ -670,8 +686,8 @@ The `note`, pinned verbatim by contract test the way Plan 3 pinned `not_counted`
 
 > Every Claude Code session on this machine that the contributor chose to publish, as the prompts they typed and one-line machine-written gists of the replies. Credentials are redacted in place and counted per category below; personal redactions are the contributor's own and are counted the same way. Withheld sessions appear as tombstones with a reason and no content; omitted sessions appear only in the omitted count. Not published: assistant replies in full, tool inputs, tool results, and anything the reader could not confirm a human typed. Local transcripts prune after roughly a week, so the registry accrues per run and sessions predating this machine's first build are lost to pruning; sessions already published stay published, because the corpus is cumulative and the chain is append-only.
 
-**Test cases (by name):** `TestBuildRedactsEveryPublishedTurn`, `TestBuildMergesNewSessionsIntoRetainedCorpus`, `TestBuildRePassesRetainedCorpusThroughNewRules` (add a category between two builds; a string redacted only by the new rule is gone from the second build's output), `TestBuildKeepsPrunedSessions`, `TestBuildWithheldSessionEmitsTombstoneOnly` (no `.jsonl`, no snippets, no summary, no bytes), `TestBuildOmittedSessionHasNoRow`, `TestBuildRefusesUndisposedCrownJewelFlag`, `TestBuildAcceptsReviewedDisposition`, `TestBuildPromotesNothingOnLeakscanHit` (plant a secret the redactor misses; staging survives for inspection, the live corpus is untouched, the error names the file), `TestBuildShardsPromptsAtCap`, `TestBuildRefusesOverMaxSessions`, `TestBuildRefusesAnyCorpusFileOverBlobCap`, `TestBuildIsDeterministic` (two builds over identical inputs at a fixed clock produce byte-identical files and the same manifest sha), `TestManifestNamesEveryStagedFile`
-Contract: `TestPromptsPayloadKeysAllowlisted` (exactly the seventeen keys), `TestPromptsPayloadCarriesNoBlobKey` (no `/` and no `ledgers/` anywhere in the marshalled bytes), `TestPromptsPayloadRedactedCarriesAllFourteenCategories`, `TestIndexNoteVerbatim`, `TestIndexCarriesEveryWhy`, `TestCorpusCarriesNoAssistantReplyText` (the fixture's assistant text is 400 chars of a distinctive marker string; it appears in no staged file), `TestCorpusCarriesNoToolResults`, `TestCorpusCarriesNoThinking`, `TestCorpusCarriesNoHarnessWrappers`, `TestPayloadFitsPayloadCap` (at `MaxSessions`-shaped totals)
+**Test cases (by name):** `TestBuildRedactsEveryPublishedTurn`, `TestBuildMergesNewSessionsIntoRetainedCorpus`, `TestBuildRePassesRetainedCorpusThroughNewRules` (add a category between two builds; a string redacted only by the new rule is gone from the second build's output), `TestBuildKeepsPrunedSessions`, `TestBuildWithheldSessionEmitsTombstoneOnly` (no `.jsonl`, no snippets, no summary, no bytes), `TestBuildOmittedSessionHasNoRow`, `TestBuildRefusesUndisposedCrownJewelFlag`, `TestBuildAcceptsReviewedDisposition`, `TestBuildPromotesNothingOnLeakscanHit` (plant a secret the redactor misses; staging survives for inspection, the live corpus is untouched, the error names the file), `TestBuildPublishesEveryPromptExactlyOnce` (replaced `TestBuildShardsPromptsAtCap` when the shards were dropped: the staged set is exactly the session files, index.json and the manifest, and a prompt's text appears in one file), `TestBuildRefusesOverMaxSessions`, `TestBuildRefusesAnyCorpusFileOverBlobCap`, `TestBuildIsDeterministic` (two builds over identical inputs at a fixed clock produce byte-identical files and the same manifest sha), `TestManifestNamesEveryStagedFile`
+Contract: `TestPromptsPayloadKeysAllowlisted` (exactly the sixteen keys — final-review correction: the plan said seventeen; `contract_test.go` is the record and the shipped `Payload` has sixteen), `TestPromptsPayloadCarriesNoBlobKey` (no `/` and no `ledgers/` anywhere in the marshalled bytes), `TestPromptsPayloadRedactedCarriesAllFourteenCategories`, `TestIndexNoteVerbatim`, `TestIndexCarriesEveryWhy`, `TestCorpusCarriesNoAssistantReplyText` (the fixture's assistant text is 400 chars of a distinctive marker string; it appears in no staged file), `TestCorpusCarriesNoToolResults`, `TestCorpusCarriesNoThinking`, `TestCorpusCarriesNoHarnessWrappers`, `TestPayloadFitsPayloadCap` (at `MaxSessions`-shaped totals)
 
 **Done when:** `go test ./internal/ledger/prompts/ -count=1` green; a build of the real `~/.claude/projects` (manual, not in CI) with `-dry-run` produces a staged corpus that `leakscan` passes and whose largest file is under 2 MiB.
 
@@ -795,7 +811,7 @@ carlos ledger prompts build  -contributor <name>
 1. Resolve the source label (`carbon.SourceLabel()` — one label space per machine, so carbon and prompts agree about which machine this is) and the contributor slug **before** anything else; `-contributor` is required on a first build and remembered in `state.json` after.
 2. Parse `-personal`, `-sessions`, `-terms` — **before** any transcript is opened. A malformed control file must not be discovered halfway through a redaction pass (Plan 2's before-dialing convention, applied to before-reading).
 3. `Discover` + `control.Sweep`; `control.Undisposed` non-empty → hard exit naming every flagged session and the three dispositions, having read no content into a corpus.
-4. `prompts.BuildCorpus` — redact, merge, re-pass, summarise (skipped entirely under `-no-summaries` or with no key; a keyless run still carries every cached summary and gist forward through today's rules), shard, stage.
+4. `prompts.BuildCorpus` — redact, merge, re-pass, summarise (skipped entirely under `-no-summaries` or with no key; a keyless run still carries every cached summary and gist forward through today's rules), stage.
 5. `leakscan` over the staged directory. Any hit → print each hit's rule, file and path (never the excerpt's raw bytes — the masked window only), leave staging in place for inspection, exit non-zero, promote nothing.
 6. Print the table: sessions / prompts / summarised / redactions with the per-category breakdown / withheld / omitted / security-reviewed / corpus bytes / largest file, plus the skipped-line counts by reason. `-dry-run` stops here having written nothing outside staging.
 7. Promote. Print `built corpus <slug>: <n> sessions, <p> prompts, <s> summarised, <r> redactions — manifest <sha12>` and, when anything is unsummarised, the exact `carlos ledger prompts build` line that would fill them in.
@@ -882,6 +898,7 @@ Note what this line **does not** do: it never reads transcript content, never re
 
 **Files:**
 - Modify: `internal/status/assets/ledgers.html` (`promptsPayload`, `renderPrompts`, `promptsView`, `corpusManifest`, `promptsIndex`, `emitSessionRow`, `sessionView`, `RENDERERS`), `internal/status/assets/ledgers.css`
+- Modify (final-review correction — not in the original list, and it breaks the Global Constraint above): `internal/status/assets/index.html`, **nav block only**. `fetchJSON` gains an NDJSON `lines` mode for `<session>.jsonl`, and `fetchJSON` lives in the nav block that `TestNavBlockIdenticalInBothPages` requires to be byte-identical in both assets — so the edit is forced, not optional. Accepted rather than adding a second network door to the ledger page. The fleet page never requests `lines`. No fleet-pipeline file (`status.Fleet`, `BuildFleet`, `PublishFleet`, `pageAssets`, `snapshot.go`, `contract_test.go`) was touched.
 - Test: `internal/status/ledgers_test.go`
 
 **Dispatch:** `RENDERERS` gains `prompts: renderPrompts`. One table, one `rendererFor`, unchanged own-property lookup.
@@ -925,7 +942,7 @@ Guard: `TestKeyOKUnchangedByPromptsRenderer` (the `CHAIN_KEY_RE` and `keyOK` sou
 - [x] **Calibrate the crown-jewel threshold against the real corpus.** Run `carlos ledger prompts sweep` over the author's actual tree at thresholds 2, 3, 4 and 5; record the distribution in the runbook alongside the measured baseline in this plan (35 of 91 files hit ≥1 term when scored raw; 1 of 91 when scored against published prompts). Keep 3 unless the data says otherwise, and write down *why* whichever number wins. **Done:** ran over the full local `~/.claude/projects` archive (1 778 `.jsonl` files) — 249/193/135/84 flagged at thresholds 2/3/4/5 (14.0%/10.9%/7.6%/4.7%). Smooth curve, no elbow; default kept at 3. Table and rationale in `docs/ledgers/README.md`.
 - [x] Retire `ledgerEntriesFunc` and `milestones.SeenIDs`; `milestones.EntriesFunc` stays as the `ledger.PageFunc` alias its tests use.
 - [x] `go build ./... && go vet ./... && go test ./... -count=1` clean; `gofmt -l internal/ledger internal/status internal/console cli.go apimode.go main.go` silent. (`TestAccountsCLI` fails identically at the branch point — pre-existing, unrelated, see Task 12 report.)
-- [x] Runbook gains: what the registry publishes and what it does not, with the byte table from ruling 1; the sweep → review → build → publish loop; the three sessions-file dispositions and when each is right; the personal budget and why its count is public; where local state lives, that it holds redacted material only, that it is what makes the corpus survive pruning, and that **backing it up is backing up a publishable corpus — treat it accordingly**; that deleting it loses every session already pruned from `~/.claude/projects`; the no-key path and what a keyless build does and does not carry forward; the ~$2 first-run cost and `-max-calls`; that blob upload is idempotent so a failed publish is safe to re-run; that `leakscan` runs twice on purpose; and the SDK-vs-net/http note from ruling 9 as a named revisit point.
+- [x] Runbook gains: what the registry publishes and what it does not, with the byte table from ruling 1; the sweep → review → build → publish loop; the three sessions-file dispositions and when each is right; the personal budget and why its count is public; where local state lives, that it holds redacted material only, that it is what makes the corpus survive pruning, and that **backing it up is backing up redacted local state that is strictly larger than what publishes — full reply text and every withheld session's content — so the backup gets `~/.claude/projects`-grade protection, not publishable-material treatment** (final-review correction: this step originally said "backing it up is backing up a publishable corpus", which was wrong; the runbook carries the corrected wording); that deleting it loses every session already pruned from `~/.claude/projects`; the no-key path and what a keyless build does and does not carry forward; the ~$2 first-run cost and `-max-calls`; that blob upload is idempotent so a failed publish is safe to re-run; that `leakscan` runs twice on purpose; and the SDK-vs-net/http note from ruling 9 as a named revisit point.
 - [x] Operator sequence documented (operator-run, needs real console credentials and a real key — NOT run by this task):
 
 ```bash
@@ -970,7 +987,7 @@ carlos ledger verify  -app platform -account bab \
 - **The security sweep is a judgment call and the tool refuses to make it for you.** That is the design, not a gap. Eleven's own doc says the same thing about its nudge: "the security sweep and the withhold decisions are judgment calls." What CARLOS adds is that the build *stops* until you have made them.
 - **`reviewed` is the disposition you will use most, and it is on the record.** Its count publishes as `security_reviewed`, so a corpus where the number is large is a corpus that says so.
 - **The prune horizon is real, and this is the ledger it bites hardest.** Carbon can be extrapolated from memory; a prompt cannot. A session pruned before its first build is gone from the registry forever. Once built, it is retained locally and stays in the corpus — but the first build is the deadline, which is exactly what the `check` line exists to make un-silent.
-- **Back up `~/.carlos/prompts/` — and treat the backup as publishable material.** It holds the redacted corpus, so it holds nothing you have not already decided to publish; but it is also the only copy of sessions the prune horizon has eaten.
+- **Back up `~/.carlos/prompts/` — and protect the backup the way you protect `~/.claude/projects`.** (Final-review correction: this line said "treat the backup as publishable material… it holds nothing you have not already decided to publish", which is false in the exact direction this plan exists to prevent. `store.SaveSession` retains whole `transcript.Turn` values, and an assistant turn's `Text` is the **full joined reply text** — the thing ruling 1 and `corpusTurn` keep OUT of the corpus, redacted but retained. And retention runs BEFORE the withheld check, deliberately, so a later `reviewed` can still publish a pruned session — which means `<slug>/sessions/` holds the complete content of every session the contributor chose to WITHHOLD. It is redacted LOCAL STATE, strictly larger than what publishes.) It is also the only copy of sessions the prune horizon has eaten.
 - **Cost is not the reason to skip summaries.** A full first run is under $2 at Haiku 4.5's $1/$5 per MTok. Skip them because you have no key, not because of the bill — and know that a keyless build carries every summary you already have forward through today's rules.
 - **Two `leakscan` passes is deliberate.** The build gates what it produced; the publish gates the bytes actually going up. They are the same code and different moments, and the second one is the one that catches a hand-edited corpus.
 - **The tofu change extending the public-read prefix to `ledgers/` remains the operator's**, in the private infra repo (spec §9.7).
@@ -983,7 +1000,7 @@ Each is a decision the operator can overturn.
 2. **`promptSource ∈ {typed, queued, suggestion_accepted}` is an allowlist, and an absent value excludes.** Measured over 91 files: 511 allowlisted human prompts against 411 `system` (`<task-notification>`), 311 absent (slash commands, compact continuations, interrupt stubs) and 220 `isMeta`. Every transcript inside the prune horizon carries the field. A denylist would publish tomorrow's new machine-injected line shape by default; an allowlist withholds it.
 3. **The corpus is cumulative from retained *redacted* material.** Eleven rebuilt from raw and its corpus shrank as transcripts pruned. Here the chain is append-only, so a shrinking manifest would publish a record of material being withdrawn. Retaining the redacted build output also means §5.2's cached-summary re-pass generalises to the whole corpus, and the local state directory provably never holds unredacted content.
 4. **The crown-jewel sweep scores raw transcripts, and produces a disposition requirement rather than an auto-withhold — with a third verb, `reviewed`.** Measured: 35 of 91 files flag when scored raw, 1 of 91 when scored against published prompts. Scoring published bytes makes a §6.3-mandatory check decorative; auto-withholding on the raw score blacks out 38% of sessions over material that never publishes. `reviewed <id> <note>` is a CARLOS addition to Eleven's two-verb sessions file, and its count publishes so the escape hatch carries the same honesty mechanism the personal budget does. The term list is **secret-location shaped, never component-name shaped**: this repo *is* the console and the edge, so a component-name rule would publish only the sessions that touch nothing.
-5. **`prompts.json` shards at 2 MiB; `index.json` refuses above `MaxSessions` rather than truncating.** ~1 MiB of prompts per week crosses the 4 MiB blob cap inside a quarter. §6.1's "omitted, never zeroed or guessed" applies to a truncated index as much as to a truncated count, so the index refuses loudly and names the remedy.
+5. **~~`prompts.json` shards at 2 MiB~~; `index.json` refuses above `MaxSessions` rather than truncating.** **Final-review ruling: the shards were dropped.** The page never reads a prompts document — it walks manifest → index.json for the session list and fetches one `<session>.jsonl` on click, which is lazy, bounded by the session the reader opened, and already the whole access pattern. A denormalised prompts.json was an inheritance from Eleven's page, not a CARLOS requirement, and publishing it would put every prompt in the corpus **twice, permanently, in a store with no delete verb**. So: no `prompts.json`, no `prompts-NNN.json`, no `MaxPromptsShard`, no `Index.PromptShards`. The corpus is the session files, `index.json` and the manifest. The `index.json` half of this ruling stands unchanged. ~1 MiB of prompts per week would have crossed the 4 MiB blob cap inside a quarter, which is why sharding was designed; nothing consumes the document, so nothing is published. §6.1's "omitted, never zeroed or guessed" applies to a truncated index as much as to a truncated count, so the index refuses loudly and names the remedy.
 6. **The chain entry carries `manifest_sha256` and aggregate counts; no blob key, no file name.** Roadmap's steering rule one level deeper. The page builds every key from its own URL plus a sha, so `keyOK` and `CHAIN_KEY_RE` are untouched — a guard system that absorbs the largest feed without widening is evidence the boundary was drawn right.
 7. **Summary cache keys on `<id>:<turns>`, gist cache keys on `<id>:<n>`.** A summary is a function of the whole session and must invalidate as it grows; a gist is a function of one immutable turn and never needs to.
 8. **The detector chain is an ordered slice of `{Category, Detector}` with an interface, not a `[]*regexp.Regexp`** — Go's RE2 has no lookahead, and three of Eleven's rules (`high-entropy` ×2, `auth-header`, `claude-local-md`) are built from lookaheads or lazy-with-lookahead. Hand-written scanners for those three, regexp adapters for the rest.
