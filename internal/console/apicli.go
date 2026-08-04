@@ -32,12 +32,19 @@ import (
 // memberships — resolution and membership proof are deliberately the same
 // lookup, so an unknown account and someone else's account are the same 404.
 //
-// Resolution follows the same doctrine as the CLI's own resolveAccount
-// (accounts.go): an exact SQID match wins outright, and only when none
-// matches does a NAME match apply, case-insensitively (EqualFold) — and an
-// ambiguous name (two of the caller's own accounts sharing it) is refused
-// rather than guessed at, because picking the wrong account here would list
-// or promote against the wrong tenant.
+// Resolution is SYMMETRIC (matchAccounts, resolve.go): the segment matches
+// as a sqid or as a name — case-insensitively — with no precedence between
+// the two spaces, exactly as the browser's /a/{seg} resolves it. A sqid
+// match no longer wins outright over a name match, because precedence is how
+// a reference silently changes meaning the day a colliding account appears:
+// the caller who typed a name would start acting on someone else's tenant
+// without the wording of their command changing at all. Two candidates are
+// refused (409) rather than guessed at.
+//
+// `?exact=sqid` is the transport for the CLI's -account-id flag: it matches
+// the segment as a sqid ONLY, so the reference a person reaches for to
+// settle an ambiguity can never itself be ambiguous. It never widens access
+// — a non-member's probe meets the same 404 either way.
 func (s *Server) apiAccountApp(w http.ResponseWriter, r *http.Request) (string, *Account, string, bool) {
 	addr, ok := s.cliUser(w, r)
 	if !ok {
@@ -50,35 +57,34 @@ func (s *Server) apiAccountApp(w http.ResponseWriter, r *http.Request) (string, 
 		jsonError(w, http.StatusInternalServerError, "could not load accounts")
 		return "", nil, "", false
 	}
-	var acct *Account
-	for i := range accts {
-		if accts[i].Sqid == seg {
-			acct = &accts[i]
-			break
-		}
-	}
-	if acct == nil {
-		var matches []*Account
+	var matches []*Account
+	if r.URL.Query().Get("exact") == "sqid" {
+		// -account-id: the reference that never guesses. Match the segment
+		// as a sqid only — a name, however unique, does not answer.
 		for i := range accts {
-			if strings.EqualFold(accts[i].Name, seg) {
+			if accts[i].Sqid == seg {
 				matches = append(matches, &accts[i])
+				break
 			}
 		}
-		switch len(matches) {
-		case 1:
-			acct = matches[0]
-		case 0:
-			// acct stays nil — the same 404 an unknown or someone-else's
-			// account gets, below.
-		default:
-			sqids := make([]string, len(matches))
-			for i, m := range matches {
-				sqids[i] = m.Sqid
-			}
-			jsonError(w, http.StatusConflict,
-				fmt.Sprintf("account name %q is ambiguous between %s — use a sqid", seg, strings.Join(sqids, ", ")))
-			return "", nil, "", false
+	} else {
+		matches = matchAccounts(accts, seg)
+	}
+	var acct *Account
+	switch len(matches) {
+	case 1:
+		acct = matches[0]
+	case 0:
+		// acct stays nil — the same 404 an unknown or someone-else's
+		// account gets, below.
+	default:
+		alts := make([]string, len(matches))
+		for i, m := range matches {
+			alts[i] = fmt.Sprintf("%s (%q)", m.Sqid, m.Name)
 		}
+		jsonError(w, http.StatusConflict,
+			fmt.Sprintf("account %q is ambiguous — pass -account-id with one of: %s", seg, strings.Join(alts, ", ")))
+		return "", nil, "", false
 	}
 	if acct == nil {
 		http.NotFound(w, r)
