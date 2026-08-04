@@ -701,6 +701,29 @@ func TestReconcileTrashedAppDropsAllRoutesAndMintsNothing(t *testing.T) {
 	}
 }
 
+// "ALL of them" includes a route that never got its account column stamped.
+// Such a row reads as ops until step 1b stamps it, so the removal lookup would
+// miss a marker written under the tenant's account — the app would keep
+// serving from its custom domain forever. The stamp has to land FIRST, from
+// the account the bucket actually asserts, and then the removal matches.
+func TestReconcileTrashedAppWithUnstampedRouteStillDrops(t *testing.T) {
+	s, reg := dirStore(t), regWith(t,
+		registry.Route{Host: "derp.custom", Kind: "static", App: "derp",
+			Status: "ready", Channel: "stable"}, // no Account column at all
+	)
+	sqid := writeAccountManifest(t, s, 793481920157, "Kass")
+	putKey(t, s, "apps/"+sqid+"/derp/channels/stable.json")
+	if err := release.TrashApp(ctx, s, sqid, "derp", "paul@keymail.dev", time.Unix(1753900000, 0)); err != nil {
+		t.Fatal(err)
+	}
+	if err := domains.Reconcile(ctx, s, reg, cfg(t)); err != nil {
+		t.Fatal(err)
+	}
+	if got := routesFor(t, reg, "derp"); len(got) != 0 {
+		t.Errorf("unstamped route of a trashed app survived: %+v", got)
+	}
+}
+
 // A marker we cannot fully believe must not destroy routes: ReadAppTombstone
 // errors, reconcile logs it and treats the app as live, every pass, until
 // someone fixes or removes the object.

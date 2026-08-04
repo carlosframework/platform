@@ -140,9 +140,9 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 	// believe must not destroy routes, so the app stays live and the log
 	// says why, every pass, until someone fixes or removes the object.
 	//
-	// Read BEFORE the linkage below so a trashed app can be excluded from it:
-	// nothing should be re-homing, minting for, or otherwise reasoning about
-	// an app whose owner has already said stop.
+	// Collected before the linkage below purely so the set is complete when
+	// the removal pass (right after 1b's stamping) reads it. The linkage
+	// itself does NOT skip trashed apps — see the stamping loop for why.
 	trashed := map[appKey]*release.AppTombstone{}
 	for _, key := range keys {
 		acct, app, prefix, ok := appKeyOwner(key, known)
@@ -176,13 +176,17 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 		if !ok {
 			continue
 		}
-		if trashed[appKey{acct, app}] != nil {
-			continue // a trashed app owns nothing here; its routes are going
-		}
 		if !slices.Contains(owners[app], acct) {
 			owners[app] = append(owners[app], acct)
 		}
 	}
+	// Trashed apps are stamped here like any other, deliberately: the stamp is
+	// what makes the removal lookup below match. A route with an empty account
+	// column resolves to ops until 1b writes the account the BUCKET asserts,
+	// so skipping trashed apps here would leave such a row reading "ops" while
+	// its marker sits under the tenant's sqid — and the app would go on
+	// serving from its custom domain forever. Stamping a row that is about to
+	// be deleted costs one write and buys "ALL of them".
 	for i := range routes {
 		if routes[i].App == "" {
 			continue // an app-less route (status page, bare proxy) has no account
