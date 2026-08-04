@@ -427,7 +427,9 @@ Update the function's doc comment: resolution is now symmetric (no sqid preceden
 - [ ] **Step 4: Run new tests + console package + full suite.**
 - [ ] **Step 5: Commit** — `feat(console): API account resolution goes symmetric; exact=sqid carries -account-id`
 
----### Task 4: Preferred segments — links pretty, actions canonical (model: Sonnet)
+---
+
+### Task 4: Preferred segments — links pretty, actions canonical (model: Sonnet)
 
 **Files:**
 - Modify: `internal/console/server.go` (`accountPage` ~1068, `redirectToCurrentAccount` ~430, `page` struct — add `Nav`; every `Base:` assignment gets a `Nav:` sibling — grep `Base:`)
