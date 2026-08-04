@@ -350,13 +350,17 @@
         return res.json();
       }
       return res.text().then(function (body) {
-        var out = { rows: [], unread: 0 };
+        var out = { rows: [], unread: 0, beyond: 0 };
         body.split("\n").forEach(function (line) {
           if (line === "") {
             return;
           }
+          // Counted apart from unread on purpose: a line past the cap is one
+          // this page CHOSE not to draw, and a caller that reported it as a
+          // line it could not read would be blaming the corpus for its own
+          // budget.
           if (out.rows.length >= MAX_JSON_LINES) {
-            out.unread += 1;
+            out.beyond += 1;
             return;
           }
           try {

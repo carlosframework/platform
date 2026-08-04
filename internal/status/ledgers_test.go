@@ -2081,9 +2081,20 @@ func TestPromptsPageRendersTombstonesDistinctly(t *testing.T) {
 	// A withheld row takes its own branch before anything a published session
 	// gets is built — the fields differ, not just the styling.
 	row := funcBody(t, src, "function emitSessionRow(")
-	for _, needle := range []string{"row.withheld", "tombstoneRow("} {
+	for _, needle := range []string{"withheldReasonOf(", "tombstoneRow(", "problem("} {
 		if !strings.Contains(row, needle) {
 			t.Errorf("emitSessionRow must send a withheld row down its own branch; missing %q", needle)
+		}
+	}
+	// A `withheld` that is present but is not a reason word — true, 0, an
+	// object, "" — must NOT take the ordinary-session branch. That direction
+	// loses the chip, the reason and the standing line, which is a withheld
+	// session rendering as a published one: the exact failure ruling 14 exists
+	// to prevent. It fails loudly the other way instead.
+	kind := funcBody(t, src, "function withheldReasonOf(")
+	for _, needle := range []string{"row.withheld", `typeof row.withheld !== "string"`, "return null;", `return "";`} {
+		if !strings.Contains(kind, needle) {
+			t.Errorf("withheldReasonOf must separate absent, a reason word, and a malformed field; missing %q", needle)
 		}
 	}
 	tomb := funcBody(t, src, "function tombstoneRow(")
@@ -2139,9 +2150,13 @@ func TestPromptsPageNamesTheOmittedCount(t *testing.T) {
 		t.Errorf("ledgers.html must name the omitted count verbatim:\n%s", sentence)
 	}
 	body := funcBody(t, src, "function omittedNodes(")
-	for _, needle := range []string{"totals.omitted", "asText(", "sessionsWord("} {
+	// isNumber, because it is the one published figure with no row to check it
+	// against: asText renders a non-empty string as itself, so an omitted count
+	// of "hundreds" would print as a published count rather than as a corpus
+	// this page could not read.
+	for _, needle := range []string{"totals.omitted", "asText(", "sessionsWord(", "isNumber(", "emDash()"} {
 		if !strings.Contains(body, needle) {
-			t.Errorf("the omitted line must come from the index's own totals; missing %q", needle)
+			t.Errorf("the omitted line must come from the index's own totals, as a number; missing %q", needle)
 		}
 	}
 	if got := strings.Count(src, sentence); got != 1 {
@@ -2228,6 +2243,37 @@ func TestPromptsPageRendersMarkersAsTextNodes(t *testing.T) {
 		if !strings.Contains(body, needle) {
 			t.Errorf("markerNodes must split published text by walking it; missing %q", needle)
 		}
+	}
+	// The walk is BOUNDED. A closer is looked for inside a MAX_MARK_NAME
+	// window, not down the rest of the string: unbounded, an opener with no
+	// closer after it rescans to end-of-string once per opener, and a 4 MiB
+	// session turn made of nothing but openers freezes the tab for eleven
+	// seconds. Measured on the shipped bytes; the repo has no JS runner, so the
+	// constant and the window are pinned by grep.
+	if !strings.Contains(body, "MAX_MARK_NAME") {
+		t.Error("markerNodes must bound how far past an opener it will look for a closer")
+	}
+	if !strings.Contains(body, "at = open + MARK_OPEN.length;") {
+		t.Error("a window with no closer means THIS opener is not a marker: the walk must step past it, never stop")
+	}
+	m := regexp.MustCompile(`var MAX_MARK_NAME = (\d+);`).FindStringSubmatch(src)
+	if m == nil {
+		t.Fatal("ledgers.html: no `var MAX_MARK_NAME = <n>;` literal found")
+	}
+	bound, err := strconv.Atoi(m[1])
+	if err != nil {
+		t.Fatalf("MAX_MARK_NAME literal %q: %v", m[1], err)
+	}
+	// Wide enough for every published category — a bound that clipped a real
+	// marker would silently render a redaction as prose — and small enough to
+	// be a bound at all.
+	for _, c := range redact.Categories() {
+		if len(string(c)) > bound {
+			t.Errorf("MAX_MARK_NAME = %d is shorter than the published category %q (%d)", bound, c, len(string(c)))
+		}
+	}
+	if bound > 64 {
+		t.Errorf("MAX_MARK_NAME = %d is too wide to bound the scan", bound)
 	}
 	tok := funcBody(t, src, "function redactionToken(")
 	if !strings.Contains(tok, ".title = ") {

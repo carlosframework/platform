@@ -124,13 +124,17 @@
         return res.json();
       }
       return res.text().then(function (body) {
-        var out = { rows: [], unread: 0 };
+        var out = { rows: [], unread: 0, beyond: 0 };
         body.split("\n").forEach(function (line) {
           if (line === "") {
             return;
           }
+          // Counted apart from unread on purpose: a line past the cap is one
+          // this page CHOSE not to draw, and a caller that reported it as a
+          // line it could not read would be blaming the corpus for its own
+          // budget.
           if (out.rows.length >= MAX_JSON_LINES) {
-            out.unread += 1;
+            out.beyond += 1;
             return;
           }
           try {
@@ -1871,6 +1875,16 @@
   var MARK_OPEN = "⟦redacted: ";
   var MARK_CLOSE = "⟧";
 
+  // MAX_MARK_NAME is how far past an opener a closer may be for the two to be
+  // one marker. It is a BOUND, not a shape check — REDACTION_CATEGORIES is
+  // still what decides whether a marker is real — and it exists because
+  // without it the split is quadratic: an opener with no closer after it
+  // rescans to end-of-string, once per opener, so a 4 MiB session turn made of
+  // nothing but openers freezes the tab for eleven seconds. The longest
+  // published category is "session-withheld" at 16 characters, so 32 is twice
+  // the room any real marker can need and no real rendering changes.
+  var MAX_MARK_NAME = 32;
+
   // The corpus's logical names. They are used to LOOK UP a sha in the
   // manifest and are rendered as text; neither ever becomes part of a path.
   var INDEX_FILE = "index.json";
@@ -2229,7 +2243,12 @@
         list.appendChild(problem("This index row is not a session row, so it is inside the totals above but is not shown here."));
         return;
       }
-      if (stringOr(row.withheld) !== "") {
+      // Only a genuine tombstone earns the standing line below the rows: a
+      // row whose withheld field is malformed renders as a problem(), and a
+      // sentence explaining tombstones would be explaining something that is
+      // not on the page.
+      var reason = withheldReasonOf(row);
+      if (reason !== null && reason !== "") {
         withheld += 1;
       }
       emitSessionRow(ctx, manifest, row, list);
@@ -2247,10 +2266,14 @@
   // omitted, never zeroed or guessed — carried to the page: the count comes
   // from the index's own totals, never from the row list, which is precisely
   // the document an omitted session is absent from.
+  // It is the one figure on this page with no row to check it against, so it
+  // is checked as a NUMBER before it is printed: asText renders a non-empty
+  // string as itself, and "hundreds sessions omitted entirely" would read as
+  // a published count rather than as a corpus this page could not read.
   function omittedNodes(totals) {
     var line = element("p", "small omitted", "");
-    var count = totals.omitted;
-    line.appendChild(asText(count));
+    var count = isNumber(totals.omitted) ? totals.omitted : null;
+    line.appendChild(count === null ? emDash() : asText(count));
     line.appendChild(document.createTextNode(sessionsWord(count) + " omitted entirely — only this count is published."));
     return line;
   }
@@ -2283,8 +2306,13 @@
   // prompt, labelled, when there is none), and a button that fetches its turns
   // on demand. A withheld session takes the other branch entirely.
   function emitSessionRow(ctx, manifest, row, list) {
-    if (stringOr(row.withheld) !== "") {
-      list.appendChild(tombstoneRow(row));
+    var reason = withheldReasonOf(row);
+    if (reason === null) {
+      list.appendChild(problem("This index row declares a withheld session but names no reason word, so it is drawn as neither a tombstone nor a published session: " + row.id));
+      return;
+    }
+    if (reason !== "") {
+      list.appendChild(tombstoneRow(row, reason));
       return;
     }
     var el = element("div", "ps-row", "");
@@ -2326,19 +2354,42 @@
     list.appendChild(el);
   }
 
+  // withheldReasonOf answers what kind of row this is, in the only three
+  // answers there are: "" for an ordinary published session (the field is
+  // `omitempty`, so absent is the normal way to say "not withheld"), the
+  // reason word for a tombstone, and null for a row whose `withheld` is
+  // PRESENT but is not a reason word at all — `true`, `0`, an object, an
+  // empty string.
+  //
+  // That last case is why this is a function rather than a stringOr: a
+  // truthiness test would send it down the ordinary branch, where it would
+  // lose its chip, its reason and the standing line, and a withheld session
+  // would render as a published one with nothing to open. That is failing in
+  // the exact direction ruling 14 exists to prevent, so it fails loudly the
+  // other way instead.
+  function withheldReasonOf(row) {
+    if (row.withheld === undefined || row.withheld === null) {
+      return "";
+    }
+    if (typeof row.withheld !== "string" || row.withheld === "") {
+      return null;
+    }
+    return row.withheld;
+  }
+
   // tombstoneRow is §6.4's principle in a row: a declared absence must not
   // look like silence, and it must not look like a published session either.
   // Date, prompt count, a chip and the contributor's reason word — no link, no
   // snippet, no summary, nothing to open. There is nothing published to show,
   // and a tombstone that offered a preview would be publishing the thing it
   // says it withheld.
-  function tombstoneRow(row) {
+  function tombstoneRow(row, reason) {
     var el = element("div", "ps-row ps-withheld", "");
     var date = element("span", "ps-date", "");
     date.appendChild(asText(row.started_at));
     el.appendChild(date);
     el.appendChild(element("span", "chip chip-withheld", "withheld"));
-    el.appendChild(withheldReason(row.withheld));
+    el.appendChild(withheldReason(reason));
     el.appendChild(labelledCount(row.prompts, promptsWord(row.prompts)));
     return el;
   }
@@ -2419,6 +2470,13 @@
   // marker-shaped string the redactor never wrote is telling the reader
   // something, and drawing it as a real redaction would be the page inventing
   // the one claim it must not.
+  //
+  // The closer is looked for inside a MAX_MARK_NAME window rather than down
+  // the rest of the string, which is what keeps this linear on a 4 MiB blob;
+  // see that constant for the measurement. A window with no closer in it means
+  // THIS opener is not a marker, so the walk steps past it and carries on —
+  // never a break, because a bounded miss says nothing about the rest of the
+  // text, and stopping would silently drop every real marker after it.
   function markerNodes(value) {
     var text = typeof value === "string" ? value : "";
     var nodes = [];
@@ -2429,10 +2487,13 @@
       if (open === -1) {
         break;
       }
-      var close = text.indexOf(MARK_CLOSE, open + MARK_OPEN.length);
-      if (close === -1) {
-        break;
+      var win = text.slice(open, open + MARK_OPEN.length + MAX_MARK_NAME + MARK_CLOSE.length);
+      var rel = win.indexOf(MARK_CLOSE, MARK_OPEN.length);
+      if (rel === -1) {
+        at = open + MARK_OPEN.length;
+        continue;
       }
+      var close = open + rel;
       var name = text.slice(open + MARK_OPEN.length, close);
       if (REDACTION_CATEGORIES.indexOf(name) === -1) {
         at = open + MARK_OPEN.length;
@@ -2499,6 +2560,13 @@
     }
     if (unread > 0) {
       nodes.push(problem(unread + " line(s) of this session's file are not turns this page can read, so they are not shown."));
+    }
+    // Said separately from the line above, because they are different
+    // admissions: those lines the page could not read, these it could and
+    // did not draw. A reader deciding whether to fetch the raw object needs
+    // to know which of the two they are looking at.
+    if (doc.beyond > 0) {
+      nodes.push(problem(doc.beyond + " further line(s) of this session's file are beyond the " + MAX_JSON_LINES + " turns this page draws from one file, so they are not shown here. The published object holds them all."));
     }
     return nodes;
   }
