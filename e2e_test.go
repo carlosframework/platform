@@ -685,7 +685,17 @@ func TestAccountsCLI(t *testing.T) {
 	}
 	storeDir := filepath.Join(tmp, "store")
 	regPath := filepath.Join(tmp, "registry.db")
-	env := append(os.Environ(), "CARLOS_DEPLOYMENT_DIR="+storeDir)
+	// The subprocess must never see the operator's real ~/.carlos — a genuine
+	// login on the developer's machine makes ownerless `accounts create`
+	// succeed (the logged-in identity becomes the owner, by design) and
+	// flips this test's answer. os/exec keeps the LAST duplicate key, so
+	// appending overrides the inherited values.
+	env := append(os.Environ(),
+		"CARLOS_DEPLOYMENT_DIR="+storeDir,
+		"HOME="+tmp,
+		"CARLOS_CREDENTIALS="+filepath.Join(tmp, "no-credentials"),
+		"CARLOS_CONSOLE=",
+	)
 	run := func(args ...string) string {
 		t.Helper()
 		cmd := exec.Command(carlosBin, args...)
