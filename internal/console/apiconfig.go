@@ -257,7 +257,11 @@ func (s *Server) handleAPIConfigGet(w http.ResponseWriter, r *http.Request) {
 // EVERY REFUSAL RUNS BEFORE THE FIRST STORE CALL. That is not tidiness: a
 // request carrying one good var and one malformed one must leave the bundle
 // exactly as it found it, or an operator retrying a corrected request would
-// be reasoning about a bundle that already half-moved. It also means a
+// be reasoning about a bundle that already half-moved. (The invariant is
+// about REFUSALS, not store failures: a request carrying both a set/unset
+// half and exec_delivery is two CAS writes — see the comment at the second
+// one — so a store failure between them can land the first half alone. The
+// CLI never sends both halves in one request.) It also means a
 // garbage envelope is caught HERE, while the person who pasted it is still
 // looking at their terminal — accepted now, it would stall the app's whole
 // config at render time, hours later, on every host, out of sight

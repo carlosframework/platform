@@ -210,3 +210,43 @@ func testEnvelope(t *testing.T) string {
 	}
 	return envelope
 }
+
+// genFailingStore fails Put only for one app's GENERATION key — the shape
+// TestTouchFailureNeverFailsTheWrite needs: the manifest write must succeed
+// while the follow-up touch cannot.
+type genFailingStore struct {
+	release.Store
+	genKey string
+	err    error
+}
+
+func (g *genFailingStore) Put(ctx context.Context, key string, body []byte, ifMatch string) (string, error) {
+	if key == g.genKey {
+		return "", g.err
+	}
+	return g.Store.Put(ctx, key, body, ifMatch)
+}
+
+// TestTouchFailureNeverFailsTheWrite pins the spec §1 property touchLogged
+// exists for: when the manifest write LANDS and only the generation touch
+// fails, the caller sees success — returning an error would send an operator
+// re-running a write that is already live, and the real cost of the failed
+// touch is only that convergence falls back to the hourly pass.
+func TestTouchFailureNeverFailsTheWrite(t *testing.T) {
+	ctx := context.Background()
+	s := &genFailingStore{
+		Store:  release.NewDirStore(t.TempDir()),
+		genKey: GenKey("bab", "keymail"),
+		err:    errors.New("bucket is on fire"),
+	}
+	if err := SetEnv(ctx, s, "bab", "keymail", map[string]string{"PORT": "8080"}); err != nil {
+		t.Fatalf("SetEnv with a failing generation touch = %v, want nil (the manifest write landed)", err)
+	}
+	m, err := Get(ctx, s, "bab", "keymail")
+	if err != nil || m.Vars["PORT"].Value != "8080" {
+		t.Fatalf("manifest did not land: %v %v", m, err)
+	}
+	if _, _, err := s.Get(ctx, GenKey("bab", "keymail")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("generation object exists despite the failing Put — the fixture proves nothing")
+	}
+}

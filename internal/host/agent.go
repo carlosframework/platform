@@ -64,6 +64,7 @@ package host
 
 import (
 	"context"
+	"crypto/ecdh"
 	"crypto/ed25519"
 	"errors"
 	"flag"
@@ -78,6 +79,7 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/carlosframework/platform/internal/activator"
@@ -254,10 +256,31 @@ func configSyncLoop(reg *registry.Registry, svc *activator.Service, dd string) {
 	for {
 		time.Sleep(delay)
 		delay = time.Hour + rand.N(10*time.Minute)
-		if err := appconfig.SyncExec(ctx, reg, store, priv, dd, bounce(svc)); err != nil {
+		if err := syncExecSerialized(ctx, reg, store, priv, dd, svc); err != nil {
 			log.Printf("agent: config sync: %v", err)
 		}
 	}
+}
+
+// configSyncMu serializes the two config loops' SyncExec passes against each
+// other. They can genuinely overlap — hourly pass mid-flight when the 3s
+// loop notices a fresh generation — and syncExecHost writes every route's
+// file through a FIXED temp path (<host>.config.env.tmp, syncexec.go), so
+// two interleaved passes could cross-rename each other's content: the loser
+// lands STALE bytes after the winner's fresh ones, with the generation cache
+// already advanced past the change, leaving nothing to re-fire until the
+// next hourly pass. Serializing in-process closes that outright; the root
+// adopt path is a different process writing a different namespace
+// (/etc/carlos/apps) and is not this mutex's problem.
+var configSyncMu sync.Mutex
+
+// syncExecSerialized is the one way either config loop runs SyncExec — the
+// mutex lives in a shared wrapper, not at the call sites, so a future third
+// caller cannot forget it.
+func syncExecSerialized(ctx context.Context, reg *registry.Registry, store release.Store, priv *ecdh.PrivateKey, dd string, svc *activator.Service) error {
+	configSyncMu.Lock()
+	defer configSyncMu.Unlock()
+	return appconfig.SyncExec(ctx, reg, store, priv, dd, bounce(svc))
 }
 
 // bounce builds the restart callback SyncExec calls for a route whose
@@ -435,7 +458,7 @@ func configGenLoop(reg *registry.Registry, svc *activator.Service, dd string) {
 		if !changed {
 			continue
 		}
-		if err := appconfig.SyncExec(ctx, reg, store, priv, dd, bounce(svc)); err != nil {
+		if err := syncExecSerialized(ctx, reg, store, priv, dd, svc); err != nil {
 			log.Printf("agent: config generation sync: %v", err)
 		}
 	}
