@@ -42,6 +42,34 @@ outbound 443, which survives venue Wi-Fi.
   `applyPurgeHeader` outbound. **A tunnel-backed host is exactly as
   untrusted as an addr-backed one.**
 
+  **Known limitations (final review, 2026-08-04):**
+  - **Second-hop header fidelity.** That inherited-discipline claim holds
+    for the first hop (client → edge) but not the second: a tunnel-backed
+    request also crosses the remote host's OWN `*edge.Edge` — the same
+    `ReverseProxy` code, but a second, independent hop with its own
+    `SetXForwarded` call. Stdlib `Rewrite`-mode proxying deletes any
+    inbound `X-Forwarded-For`/`X-Forwarded-Proto` and re-stamps them from
+    the immediate peer, so the app on the remote host sees the edge's own
+    IP as client (not the real one) and `X-Forwarded-Proto: http` (h2
+    `ServeConn` over the hijacked tunnel conn has `r.TLS == nil`, even
+    though the original client-to-edge hop was TLS). This fails in the
+    safe direction — client identity is DROPPED, never spoofed; a
+    tunnel-backed app cannot be tricked into trusting a forged
+    `X-Forwarded-*` from outside. Future fix: the remote host's edge could
+    special-case its own tunnel listener and trust/forward the inbound
+    `X-Forwarded-*` it already received over that hijacked conn, since
+    that hop terminates the same `TunnelHub` handshake this file
+    implements — not general inbound trust.
+  - **No WebSockets over a tunnel-backed route.** The edge's upgrade path
+    hands `Connection: Upgrade` requests straight to the route's
+    `ReverseProxy`; a tunnel's transport is an `http2.ClientConn`
+    (`RoundTrip`), which rejects connection-specific headers, so every
+    WebSocket handshake to a tunnel-backed host fails closed — a loud 502,
+    never a silent hang or a downgraded connection. Future door: RFC 8441
+    extended CONNECT, which carries a bidirectional stream inside h2 and
+    is the standards-track way to tunnel a WebSocket over an HTTP/2
+    connection.
+
 ### Transport: reverse HTTP/2 over a host-dialed TLS connection
 
 Decision (the in-repo judgment call #53 asks for, recorded): we port the

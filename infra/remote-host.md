@@ -73,6 +73,22 @@ In `-dev` (HTTP) edge mode the registration bearer token travels in clear
 text. Tunnel hosts must only ever dial a real-TLS edge in production —
 never point `CARLOS_TUNNEL_URL` at an HTTP edge outside a dev sandbox.
 
+## Known limitations
+
+- **Apps see the edge's IP, not the real client's.** A tunnel-backed request
+  crosses two reverse-proxy hops: client → edge (over the internet), then
+  edge → app (over the tunnel, on the remote host's own local edge). The
+  second hop re-stamps `X-Forwarded-For`/`X-Forwarded-Proto` from its own
+  immediate peer, so an app on a tunnel-backed host sees the edge's IP as
+  client, and `X-Forwarded-Proto: http` even though the original request was
+  TLS. This fails safe — client identity is dropped, never spoofed — but any
+  app on a tunnel-backed host that logs or gates on client IP will be wrong
+  today.
+- **No WebSockets to a tunnel-backed host.** The tunnel transport can't carry
+  a `Connection: Upgrade` handshake; every WebSocket attempt to an app on a
+  tunnel-backed host fails with a 502 (loud, not a hang). Plain HTTP request/
+  response is unaffected. RFC 8441 extended CONNECT is the likely future fix.
+
 ## Related
 
 The hq PHYSICAL half (racking, power, network uplink for a region-hq box)

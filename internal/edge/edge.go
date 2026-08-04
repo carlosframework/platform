@@ -261,6 +261,14 @@ func (e *Edge) Reload() error {
 		// previous backend, never take the host off the air); a tunnel-only
 		// route on such an edge matches nothing and falls to
 		// `default: continue`, un-served and un-certed, until the hub lands.
+		//
+		// That degrade path only covers a HUB-LESS edge (e.tunnels == nil).
+		// A hub-configured edge whose client set doesn't (yet) include this
+		// route's channel name still takes this branch — e.tunnels != nil is
+		// all this case checks — and the built proxy 502s every request, even
+		// though t.Addr may hold a perfectly working backend. Deliberate: once
+		// a hub exists, a `-tunnel` binding is the newest operator intent and
+		// wins outright rather than silently falling back to a stale Addr.
 		case t.Tunnel != "" && e.tunnels != nil:
 			p := tunnelProxy(t.Tunnel, e.tunnels)
 			p.ModifyResponse = e.purgeModifier(t)

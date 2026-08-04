@@ -47,6 +47,20 @@ func TestTunnelRegisterRejectsBadToken(t *testing.T) {
 	}
 }
 
+// Scheme-less credential: "Authorization: sekrit" must not authenticate even
+// though "sekrit" is the correct configured token — TrimPrefix would have let
+// this through unchanged (nothing to strip), which is the bug this pins.
+func TestTunnelRegisterRejectsSchemelessAuthorization(t *testing.T) {
+	hub := NewTunnelHub("tunnel.test", map[string]string{"pi-box": "sekrit"})
+	req := tunnelReq("pi-box", "")
+	req.Header.Set("Authorization", "sekrit") // no "Bearer " prefix
+	rec := httptest.NewRecorder()
+	hub.ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("scheme-less Authorization: got %d, want 401", rec.Code)
+	}
+}
+
 func TestTunnelRegisterAuthPrecedesUpgradeCheck(t *testing.T) {
 	hub := NewTunnelHub("tunnel.test", map[string]string{"pi-box": "sekrit"})
 	req := httptest.NewRequest("GET", "/register", nil) // no upgrade headers at all

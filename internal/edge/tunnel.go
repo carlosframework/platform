@@ -91,7 +91,11 @@ func (h *TunnelHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	name := r.Header.Get("Carlos-Tunnel-Name")
-	token := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+	// CutPrefix's ok is load-bearing: TrimPrefix would return a scheme-less
+	// header (e.g. "Authorization: sekrit") unchanged, letting a credential
+	// that never claimed to be a bearer token compare equal to a configured
+	// one. No "Bearer " prefix is an outright 401, not a token of "".
+	token, hasBearer := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
 	want, ok := h.clients[name]
 	// Constant-time compare; the name lookup happening first is fine — the
 	// name is not the secret, the token is. A token is bound to exactly one
@@ -99,7 +103,7 @@ func (h *TunnelHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// An empty configured token never authenticates anything: parseTunnelClients
 	// rejects one, and a hub built some other way must not turn a blank config
 	// value into a channel that answers to "Authorization: Bearer ".
-	if name == "" || !ok || want == "" || subtle.ConstantTimeCompare([]byte(token), []byte(want)) != 1 {
+	if name == "" || !ok || want == "" || !hasBearer || subtle.ConstantTimeCompare([]byte(token), []byte(want)) != 1 {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
@@ -193,7 +197,9 @@ func (h *TunnelHub) conn(name string) *http2.ClientConn {
 	return nil
 }
 
-// State reports "connected" or "" — consumed by fleet status rendering.
+// State reports "connected" or "". The heartbeat's tunnel-state field comes
+// from the host-side dial loop, not from here; today this is test-consumed
+// only — no production caller reads it.
 func (h *TunnelHub) State(name string) string {
 	if h.conn(name) != nil {
 		return "connected"
