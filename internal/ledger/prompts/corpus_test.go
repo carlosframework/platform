@@ -1,0 +1,900 @@
+package prompts
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/carlosframework/platform/internal/ledger/prompts/control"
+	"github.com/carlosframework/platform/internal/ledger/prompts/leakscan"
+	"github.com/carlosframework/platform/internal/ledger/prompts/redact"
+)
+
+func TestBuildRedactsEveryPublishedTurn(t *testing.T) {
+	root := t.TempDir()
+	writeSession(t, root, sessionOne,
+		userLine("2026-08-03T09:14:02Z", "mail me at ada@example.com about it"),
+		assistantLine("2026-08-03T09:14:31Z", longReply()+" ada@example.com", "Bash"),
+	)
+	res := mustBuild(t, newStore(t), testOpts(root))
+
+	text := corpusText(t, res.Dir)
+	if strings.Contains(text, "ada@example.com") {
+		t.Fatalf("an unredacted email reached the corpus:\n%s", text)
+	}
+	if !strings.Contains(text, redact.Mark(redact.Email)) {
+		t.Fatal("the redaction left no marker — the corpus must say what was removed")
+	}
+	row := rowFor(t, res.Index, sessionOne)
+	if row.Redacted[string(redact.Email)] < 1 {
+		t.Fatalf("the row does not count the email redaction: %v", row.Redacted)
+	}
+	if row.Redactions < 1 {
+		t.Fatalf("row redactions is %d", row.Redactions)
+	}
+}
+
+func TestBuildMergesNewSessionsIntoRetainedCorpus(t *testing.T) {
+	root := t.TempDir()
+	st := newStore(t)
+	defaultSession(t, root, sessionOne)
+
+	first := mustBuild(t, st, testOpts(root))
+	if len(first.New) != 1 || first.New[0] != sessionOne {
+		t.Fatalf("first build's new sessions: %v", first.New)
+	}
+
+	defaultSession(t, root, sessionTwo)
+	second := mustBuild(t, st, testOpts(root))
+	if len(second.New) != 1 || second.New[0] != sessionTwo {
+		t.Fatalf("second build's new sessions: %v", second.New)
+	}
+	if second.Index.Totals.Sessions != 2 {
+		t.Fatalf("the corpus has %d sessions, want both", second.Index.Totals.Sessions)
+	}
+	if !hasRow(second.Index, sessionOne) || !hasRow(second.Index, sessionTwo) {
+		t.Fatal("the merged corpus lost a session")
+	}
+}
+
+// TestBuildRePassesRetainedCorpusThroughNewRules is §5.2's whole point: a
+// category added between two builds reaches material redacted before it
+// existed. The raw transcript is PRUNED between the builds, so the only path
+// to the string is the retained redacted corpus.
+func TestBuildRePassesRetainedCorpusThroughNewRules(t *testing.T) {
+	root := t.TempDir()
+	st := newStore(t)
+	path := writeSession(t, root, sessionOne,
+		userLine("2026-08-03T09:14:02Z", "the codename is bletchley and it matters"),
+	)
+
+	first := mustBuild(t, st, testOpts(root))
+	if !strings.Contains(corpusText(t, first.Dir), "bletchley") {
+		t.Fatal("the first build was supposed to publish the string")
+	}
+
+	// The transcript prunes, and the contributor adds a personal entry.
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	o := testOpts(root)
+	o.Personal = control.Personal{Entries: []control.PersonalEntry{{Raw: "bletchley"}}}
+	second := mustBuild(t, st, o)
+
+	text := corpusText(t, second.Dir)
+	if strings.Contains(text, "bletchley") {
+		t.Fatalf("a rule added after the material was retained did not reach it:\n%s", text)
+	}
+	if !strings.Contains(text, redact.Mark(redact.Personal)) {
+		t.Fatal("the re-pass redacted the string without leaving a marker")
+	}
+	row := rowFor(t, second.Index, sessionOne)
+	if row.Redacted[string(redact.Personal)] < 1 {
+		t.Fatalf("the re-pass's redaction was not counted: %v", row.Redacted)
+	}
+}
+
+func TestBuildKeepsPrunedSessions(t *testing.T) {
+	root := t.TempDir()
+	st := newStore(t)
+	path := defaultSession(t, root, sessionOne)
+	first := mustBuild(t, st, testOpts(root))
+	firstRow := rowFor(t, first.Index, sessionOne)
+
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	defaultSession(t, root, sessionTwo)
+	second := mustBuild(t, st, testOpts(root))
+
+	if !hasRow(second.Index, sessionOne) {
+		t.Fatal("a pruned session vanished from the corpus — the chain is append-only, so a shrinking manifest publishes a record of material being withdrawn")
+	}
+	row := rowFor(t, second.Index, sessionOne)
+	if row.StartedAt != firstRow.StartedAt || row.EndedAt != firstRow.EndedAt {
+		t.Fatalf("the pruned session lost its dates: %+v", row)
+	}
+	if row.Prompts != firstRow.Prompts {
+		t.Fatalf("the pruned session's prompt count changed: %d then %d", firstRow.Prompts, row.Prompts)
+	}
+	if len(row.Models) != len(firstRow.Models) {
+		t.Fatalf("the pruned session lost its models: %v", row.Models)
+	}
+}
+
+func TestBuildWithheldSessionEmitsTombstoneOnly(t *testing.T) {
+	root := t.TempDir()
+	defaultSession(t, root, sessionOne)
+	o := testOpts(root)
+	o.Controls = map[string]control.Control{
+		sessionOne: {Mode: control.ModeWithhold, Reason: control.ThirdParty},
+	}
+	res := mustBuild(t, newStore(t), o)
+
+	row := rowFor(t, res.Index, sessionOne)
+	if row.Withheld != string(control.ThirdParty) {
+		t.Fatalf("the tombstone's reason is %q", row.Withheld)
+	}
+	if row.StartedAt == "" || row.Prompts == 0 {
+		t.Fatalf("the tombstone lost its date or prompt count: %+v", row)
+	}
+	if row.Summary != "" || row.FirstPrompt != "" || row.LastPrompt != "" {
+		t.Fatalf("the tombstone carries content: %+v", row)
+	}
+	if row.Bytes != 0 || row.Turns != 0 || row.Redactions != 0 || len(row.Redacted) != 0 {
+		t.Fatalf("the tombstone carries a byte or redaction count: %+v", row)
+	}
+	if _, ok := stagedFiles(t, res.Dir)[sessionOne+".jsonl"]; ok {
+		t.Fatal("a withheld session got a corpus file")
+	}
+	if _, ok := res.Manifest.Files[sessionOne+".jsonl"]; ok {
+		t.Fatal("the manifest names a withheld session's file")
+	}
+	if res.Index.Totals.Withheld != 1 {
+		t.Fatalf("totals.withheld is %d", res.Index.Totals.Withheld)
+	}
+	if got := res.Payload.Redacted[string(redact.SessionWithheld)]; got != 1 {
+		t.Fatalf("session-withheld counts %d, want the withheld session — a category published as a permanent zero beside a non-zero withheld count reads as a lie", got)
+	}
+}
+
+func TestBuildOmittedSessionHasNoRow(t *testing.T) {
+	root := t.TempDir()
+	defaultSession(t, root, sessionOne)
+	defaultSession(t, root, sessionTwo)
+	o := testOpts(root)
+	o.Controls = map[string]control.Control{sessionTwo: {Mode: control.ModeOmit}}
+	res := mustBuild(t, newStore(t), o)
+
+	if hasRow(res.Index, sessionTwo) {
+		t.Fatal("an omitted session has a row — only the omitted count moves")
+	}
+	if res.Index.Totals.Omitted != 1 {
+		t.Fatalf("totals.omitted is %d", res.Index.Totals.Omitted)
+	}
+	if strings.Contains(corpusText(t, res.Dir), sessionTwo) {
+		t.Fatal("an omitted session's id reached the corpus")
+	}
+}
+
+func TestBuildRefusesUndisposedCrownJewelFlag(t *testing.T) {
+	root := t.TempDir()
+	writeSession(t, root, sessionOne,
+		userLine("2026-08-03T09:14:02Z", "run ship-app.sh then check the signing key and the ssm parameter"),
+	)
+	o := testOpts(root)
+	o.CrownJewels = []string{"ship-app.sh", "signing key", "ssm parameter"}
+	o.Threshold = 3
+
+	_, err := BuildCorpus(t.Context(), newStore(t), o)
+	if err == nil {
+		t.Fatal("a flagged session with no disposition built")
+	}
+	msg := err.Error()
+	for _, want := range []string{sessionOne, "withhold", "omit", "reviewed"} {
+		if !strings.Contains(msg, want) {
+			t.Fatalf("the refusal does not name %q — an operator has to be told what to do: %s", want, msg)
+		}
+	}
+}
+
+func TestBuildAcceptsReviewedDisposition(t *testing.T) {
+	root := t.TempDir()
+	// The terms live where the sweep looks (the RAW transcript) and where the
+	// corpus never does (a tool result), which is the realistic shape: §6.3's
+	// hazard is the narrative, and the narrative is not the published material.
+	writeSession(t, root, sessionOne,
+		userLine("2026-08-03T09:14:02Z", "have another look at that"),
+		toolResultLine("2026-08-03T09:14:10Z", "ship-app.sh + signing key + ssm parameter"),
+	)
+	o := testOpts(root)
+	o.CrownJewels = []string{"ship-app.sh", "signing key", "ssm parameter"}
+	o.Threshold = 3
+	o.Controls = map[string]control.Control{
+		sessionOne: {Mode: control.ModeReviewed, Note: "no defence detail"},
+	}
+
+	res := mustBuild(t, newStore(t), o)
+	row := rowFor(t, res.Index, sessionOne)
+	if !row.Reviewed {
+		t.Fatal("a reviewed session does not publish its security_reviewed flag — the escape hatch carries the same honesty mechanism the personal budget does")
+	}
+	if res.Index.Totals.SecurityReviewed != 1 {
+		t.Fatalf("totals.security_reviewed is %d", res.Index.Totals.SecurityReviewed)
+	}
+}
+
+// TestBuildPromotesNothingOnLeakscanHit plants material the redactor has no
+// rule for and the scanner does: a crown-jewel term in a published prompt.
+func TestBuildPromotesNothingOnLeakscanHit(t *testing.T) {
+	root := t.TempDir()
+	st := newStore(t)
+	defaultSession(t, root, sessionOne)
+	clean := mustBuild(t, st, testOpts(root))
+	cleanFiles := stagedFiles(t, clean.Dir)
+
+	writeSession(t, root, sessionTwo,
+		userLine("2026-08-03T10:14:02Z", "remember to run ship-app.sh when the tag lands"),
+	)
+	o := testOpts(root)
+	o.CrownJewels = []string{"ship-app.sh"}
+	o.Threshold = 3 // one term: NOT flagged by the sweep, but still scanned
+
+	_, err := BuildCorpus(t.Context(), st, o)
+	if err == nil {
+		t.Fatal("a corpus carrying a crown-jewel term was promoted")
+	}
+	msg := err.Error()
+	for _, want := range []string{"ship-app.sh", sessionTwo, "withhold", "omit", "reviewed"} {
+		if !strings.Contains(msg, want) {
+			t.Fatalf("the leakscan refusal does not name %q — without it an operator reads this as the tool being broken:\n%s", want, msg)
+		}
+	}
+
+	// The live corpus is untouched…
+	live, err := st.Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if live != clean.Dir {
+		t.Fatalf("the live build moved: %s then %s", clean.Dir, live)
+	}
+	got := stagedFiles(t, live)
+	if len(got) != len(cleanFiles) {
+		t.Fatalf("the live corpus changed: %d files, want %d", len(got), len(cleanFiles))
+	}
+	for name, body := range cleanFiles {
+		if got[name] != body {
+			t.Fatalf("the live corpus's %s changed under a failed build", name)
+		}
+	}
+	// …and staging survives for inspection.
+	staging := filepath.Join(filepath.Dir(live), "staging")
+	if _, serr := os.Stat(staging); serr != nil {
+		t.Fatalf("staging was cleaned up, leaving nothing to inspect: %v", serr)
+	}
+}
+
+func TestBuildShardsPromptsAtCap(t *testing.T) {
+	root := t.TempDir()
+	var lines []string
+	for i := 0; i < 40; i++ {
+		lines = append(lines, userLine(fmt.Sprintf("2026-08-03T09:%02d:02Z", i), strings.Repeat("x", 300)+fmt.Sprint(i)))
+	}
+	writeSession(t, root, sessionOne, lines...)
+
+	old := maxPromptsShard
+	maxPromptsShard = 2000
+	defer func() { maxPromptsShard = old }()
+
+	res := mustBuild(t, newStore(t), testOpts(root))
+	if res.Index.PromptShards < 2 {
+		t.Fatalf("40 prompts at a 2000-byte shard cap produced %d shard(s)", res.Index.PromptShards)
+	}
+	staged := stagedFiles(t, res.Dir)
+	seen := 0
+	for name, body := range staged {
+		if !strings.HasPrefix(name, "prompts-") {
+			continue
+		}
+		seen++
+		if len(body) > maxPromptsShard {
+			t.Fatalf("%s is %d bytes, over the %d shard cap", name, len(body), maxPromptsShard)
+		}
+	}
+	if seen != res.Index.PromptShards {
+		t.Fatalf("the index claims %d shards, the corpus has %d", res.Index.PromptShards, seen)
+	}
+	if _, ok := staged["prompts-000.json"]; !ok {
+		t.Fatalf("shard 0 is not named prompts-000.json: %v", staged)
+	}
+}
+
+func TestBuildRefusesOverMaxSessions(t *testing.T) {
+	root := t.TempDir()
+	defaultSession(t, root, sessionOne)
+	defaultSession(t, root, sessionTwo)
+
+	old := maxSessions
+	maxSessions = 1
+	defer func() { maxSessions = old }()
+
+	_, err := BuildCorpus(t.Context(), newStore(t), testOpts(root))
+	if err == nil {
+		t.Fatal("the index truncated rather than refusing")
+	}
+	for _, want := range []string{"1", "omit"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("the refusal does not name %q (the number and the remedy): %v", want, err)
+		}
+	}
+}
+
+func TestBuildRefusesAnyCorpusFileOverBlobCap(t *testing.T) {
+	root := t.TempDir()
+	defaultSession(t, root, sessionOne)
+
+	old := maxCorpusFile
+	maxCorpusFile = 200
+	defer func() { maxCorpusFile = old }()
+
+	st := newStore(t)
+	_, err := BuildCorpus(t.Context(), st, testOpts(root))
+	if err == nil {
+		t.Fatal("a corpus file over the blob cap was promoted — the write door would refuse it and the chain would already be committed")
+	}
+	if !strings.Contains(err.Error(), "200") {
+		t.Fatalf("the refusal does not name the cap: %v", err)
+	}
+	if _, berr := st.Build(); berr == nil {
+		t.Fatal("something was promoted")
+	}
+}
+
+func TestBuildIsDeterministic(t *testing.T) {
+	root := t.TempDir()
+	defaultSession(t, root, sessionOne)
+	defaultSession(t, root, sessionTwo)
+
+	st := newStore(t)
+	first := mustBuild(t, st, testOpts(root))
+	firstFiles := stagedFiles(t, first.Dir)
+	firstSHA := first.Payload.ManifestSHA256
+
+	second := mustBuild(t, st, testOpts(root))
+	secondFiles := stagedFiles(t, second.Dir)
+
+	if second.Payload.ManifestSHA256 != firstSHA {
+		t.Fatalf("two builds over identical inputs produced different manifests: %s vs %s", firstSHA, second.Payload.ManifestSHA256)
+	}
+	if len(secondFiles) != len(firstFiles) {
+		t.Fatalf("file count changed: %d then %d", len(firstFiles), len(secondFiles))
+	}
+	for name, body := range firstFiles {
+		if secondFiles[name] != body {
+			t.Fatalf("%s is not byte-identical between two builds", name)
+		}
+	}
+}
+
+func TestManifestNamesEveryStagedFile(t *testing.T) {
+	root := t.TempDir()
+	defaultSession(t, root, sessionOne)
+	defaultSession(t, root, sessionTwo)
+	res := mustBuild(t, newStore(t), testOpts(root))
+
+	want := []string{IndexFile, "prompts-000.json", sessionOne + ".jsonl", sessionTwo + ".jsonl"}
+	for _, name := range want {
+		sha, ok := res.Manifest.Files[name]
+		if !ok {
+			t.Fatalf("the manifest does not name %q: %v", name, res.Manifest.Files)
+		}
+		if len(sha) != 64 {
+			t.Fatalf("the manifest's sha for %q is %q", name, sha)
+		}
+	}
+	if res.Payload.Files != len(res.Manifest.Files) {
+		t.Fatalf("the payload claims %d files, the manifest names %d", res.Payload.Files, len(res.Manifest.Files))
+	}
+}
+
+// TestBuildRefusesASessionsFileIDThatNamesNoSession is the typo guard: a
+// well-shaped but wrong id silently publishes the session it meant to withhold.
+func TestBuildRefusesASessionsFileIDThatNamesNoSession(t *testing.T) {
+	root := t.TempDir()
+	defaultSession(t, root, sessionOne)
+	o := testOpts(root)
+	o.Controls = map[string]control.Control{
+		sessionThree: {Mode: control.ModeWithhold, Reason: control.Security},
+	}
+	_, err := BuildCorpus(t.Context(), newStore(t), o)
+	if err == nil {
+		t.Fatal("a sessions-file id matching no session built silently")
+	}
+	if !strings.Contains(err.Error(), sessionThree) {
+		t.Fatalf("the refusal does not name the id: %v", err)
+	}
+}
+
+// A control line for a session that has been PRUNED but is still retained is
+// not a typo, and must not be refused.
+func TestBuildAcceptsAControlLineForARetainedPrunedSession(t *testing.T) {
+	root := t.TempDir()
+	st := newStore(t)
+	path := defaultSession(t, root, sessionOne)
+	mustBuild(t, st, testOpts(root))
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	o := testOpts(root)
+	o.Controls = map[string]control.Control{
+		sessionOne: {Mode: control.ModeWithhold, Reason: control.Security},
+	}
+	res := mustBuild(t, st, o)
+	if rowFor(t, res.Index, sessionOne).Withheld == "" {
+		t.Fatal("a pruned-but-retained session could not be withheld")
+	}
+}
+
+func TestBuildRefusesALabelCollidingPersonalEntry(t *testing.T) {
+	root := t.TempDir()
+	defaultSession(t, root, sessionOne)
+	o := testOpts(root)
+	o.Personal = control.Personal{Entries: []control.PersonalEntry{{Raw: "thor"}}}
+	_, err := BuildCorpus(t.Context(), newStore(t), o)
+	if err == nil {
+		t.Fatal("a personal entry that disarms the auth-header rule built")
+	}
+	if !strings.Contains(err.Error(), "authorization") {
+		t.Fatalf("the refusal does not name the label keyword: %v", err)
+	}
+}
+
+// TestBuildFeedsPersonalPatternsToLeakscanWithoutTheirSlashes is the binding
+// note: a literal of "/ada/" does not match the bare text a pattern rule
+// leaves behind.
+func TestBuildFeedsPersonalPatternsToLeakscanWithoutTheirSlashes(t *testing.T) {
+	cfg := leakConfig(control.Personal{Entries: []control.PersonalEntry{
+		{Raw: "/blet.hley/", IsPattern: true},
+		{Raw: "plain", IsPattern: false},
+	}}, []string{"ship-app.sh"}, []string{"a sentinel phrase"})
+
+	want := map[string]bool{"/blet.hley/": false, "blet.hley": false, "plain": false, "ship-app.sh": false}
+	for _, l := range cfg.Literals {
+		if _, ok := want[l]; !ok {
+			t.Fatalf("unexpected literal %q in %v", l, cfg.Literals)
+		}
+		want[l] = true
+	}
+	for l, seen := range want {
+		if !seen {
+			t.Fatalf("literal %q is missing from %v — a /re/ line matches itself literally AND as its bare pattern text", l, cfg.Literals)
+		}
+	}
+	if len(cfg.Sentinels) != 1 || cfg.Sentinels[0] != "a sentinel phrase" {
+		t.Fatalf("sentinels: %v", cfg.Sentinels)
+	}
+}
+
+func TestBuildPublishesGistsAndToolNamesButNoReplyText(t *testing.T) {
+	root := t.TempDir()
+	defaultSession(t, root, sessionOne)
+	o := testOpts(root)
+	o.Summariser = &fakeSummariser{}
+	res := mustBuild(t, newStore(t), o)
+
+	body := stagedFiles(t, res.Dir)[sessionOne+".jsonl"]
+	var sawGist, sawTools bool
+	for _, l := range strings.Split(strings.TrimSpace(body), "\n") {
+		var turn map[string]any
+		mustJSON(t, l, &turn)
+		if turn["role"] != "assistant" {
+			continue
+		}
+		if _, ok := turn["text"]; ok {
+			t.Fatalf("an assistant turn carries text: %s", l)
+		}
+		if g, ok := turn["gist"].(string); ok && g != "" {
+			sawGist = true
+		}
+		if tl, ok := turn["tools"].([]any); ok && len(tl) > 0 {
+			sawTools = true
+		}
+	}
+	if !sawGist {
+		t.Fatal("no assistant turn carries a gist")
+	}
+	if !sawTools {
+		t.Fatal("no assistant turn carries tool names — they are ops narrative, which §6.2 keeps")
+	}
+	if res.Index.Totals.Summarised != 1 {
+		t.Fatalf("totals.summarised is %d", res.Index.Totals.Summarised)
+	}
+}
+
+func TestBuildWithNoSummariserStillBuilds(t *testing.T) {
+	root := t.TempDir()
+	defaultSession(t, root, sessionOne)
+	res := mustBuild(t, newStore(t), testOpts(root))
+	if res.Index.Totals.Summarised != 0 {
+		t.Fatalf("a keyless build claims %d summarised sessions", res.Index.Totals.Summarised)
+	}
+	row := rowFor(t, res.Index, sessionOne)
+	if row.Summary != "" {
+		t.Fatalf("a keyless build invented a summary: %q", row.Summary)
+	}
+	if row.FirstPrompt == "" {
+		t.Fatal("a keyless row has no first prompt to fall back to")
+	}
+}
+
+func TestBuildCachesSummariesAndGistsAcrossRuns(t *testing.T) {
+	root := t.TempDir()
+	st := newStore(t)
+	defaultSession(t, root, sessionOne)
+
+	fake := &fakeSummariser{}
+	o := testOpts(root)
+	o.Summariser = fake
+	mustBuild(t, st, o)
+	calls := fake.sessionCalls + fake.gistCalls
+	if calls == 0 {
+		t.Fatal("the first build summarised nothing")
+	}
+	mustBuild(t, st, o)
+	if fake.sessionCalls+fake.gistCalls != calls {
+		t.Fatalf("a second build over unchanged input paid again: %d calls, want %d", fake.sessionCalls+fake.gistCalls, calls)
+	}
+}
+
+func TestBuildPrunesStaleSummaryKeys(t *testing.T) {
+	root := t.TempDir()
+	st := newStore(t)
+	defaultSession(t, root, sessionOne)
+	o := testOpts(root)
+	o.Summariser = &fakeSummariser{}
+	mustBuild(t, st, o)
+
+	// The session grows: its turn count changes, so its summary key does.
+	writeSession(t, root, sessionOne,
+		userLine("2026-08-03T09:14:02Z", "add a ledger for prompts"),
+		assistantLine("2026-08-03T09:14:31Z", longReply(), "Bash", "Read"),
+		userLine("2026-08-03T09:15:02Z", "now write the tests"),
+		assistantLine("2026-08-03T09:15:31Z", longReply(), "Write"),
+		userLine("2026-08-03T09:16:02Z", "and the docs"),
+	)
+	mustBuild(t, st, o)
+
+	sums, err := st.Summaries()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(sums) != 1 {
+		t.Fatalf("the cache holds %d keys after the session grew, want only the live one: %v", len(sums), sums)
+	}
+}
+
+func TestBuildSummaryFailureDoesNotFailTheBuild(t *testing.T) {
+	root := t.TempDir()
+	defaultSession(t, root, sessionOne)
+	o := testOpts(root)
+	o.Summariser = &fakeSummariser{fail: true}
+	res := mustBuild(t, newStore(t), o)
+	if rowFor(t, res.Index, sessionOne).FirstPrompt == "" {
+		t.Fatal("a failed summary must fall back to the first prompt, never fail the build")
+	}
+}
+
+func TestBuildSnippetTruncationNeverSplitsAMarker(t *testing.T) {
+	mark := redact.Mark(redact.Email)
+	s := strings.Repeat("a", 235) + mark + strings.Repeat("b", 50)
+	got := snippet(s)
+	if len(got) > 240 {
+		t.Fatalf("snippet is %d bytes, over the %d cap", len(got), 240)
+	}
+	if strings.Contains(got, "⟦") && !strings.Contains(got, mark) {
+		t.Fatalf("the snippet cut a marker in half: %q", got)
+	}
+	if !strings.HasPrefix(s, got[:len(got)-len("…")]) {
+		t.Fatalf("the snippet is not a prefix of the text: %q", got)
+	}
+}
+
+func TestBuildIndexTotalsAgreeWithTheRows(t *testing.T) {
+	root := t.TempDir()
+	defaultSession(t, root, sessionOne)
+	defaultSession(t, root, sessionTwo)
+	writeSession(t, root, sessionThree, userLine("2026-08-03T11:00:00Z", "third"))
+	o := testOpts(root)
+	o.Controls = map[string]control.Control{
+		sessionThree: {Mode: control.ModeWithhold, Reason: control.BeyondIntent},
+	}
+	res := mustBuild(t, newStore(t), o)
+
+	prompts, redactions := 0, 0
+	for _, r := range res.Index.Sessions {
+		prompts += r.Prompts
+		redactions += r.Redactions
+	}
+	if res.Index.Totals.Prompts != prompts {
+		t.Fatalf("totals.prompts is %d, the rows sum to %d — a reader must be able to add the column", res.Index.Totals.Prompts, prompts)
+	}
+	if res.Index.Totals.Redactions != redactions {
+		t.Fatalf("totals.redactions is %d, the rows sum to %d", res.Index.Totals.Redactions, redactions)
+	}
+	if res.Index.Totals.Sessions != len(res.Index.Sessions) {
+		t.Fatalf("totals.sessions is %d, the index has %d rows", res.Index.Totals.Sessions, len(res.Index.Sessions))
+	}
+}
+
+func TestBuildPayloadMatchesTheIndex(t *testing.T) {
+	root := t.TempDir()
+	defaultSession(t, root, sessionOne)
+	res := mustBuild(t, newStore(t), testOpts(root))
+
+	if res.Payload.Kind != LedgerName {
+		t.Fatalf("kind is %q", res.Payload.Kind)
+	}
+	if res.Payload.Sessions != res.Index.Totals.Sessions ||
+		res.Payload.Prompts != res.Index.Totals.Prompts ||
+		res.Payload.Redactions != res.Index.Totals.Redactions {
+		t.Fatalf("the payload disagrees with the index: %+v vs %+v", res.Payload, res.Index.Totals)
+	}
+	if res.Payload.GeneratedAt != res.Index.GeneratedAt {
+		t.Fatal("the payload and the index disagree about when the build happened")
+	}
+	// The manifest sha the payload carries must be the sha of the manifest
+	// BLOB the corpus actually holds.
+	raw, err := os.ReadFile(filepath.Join(res.Dir, ManifestFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := sha256Hex(raw); got != res.Payload.ManifestSHA256 {
+		t.Fatalf("manifest_sha256 is %s, the staged manifest hashes to %s", res.Payload.ManifestSHA256, got)
+	}
+	var m Manifest
+	mustJSON(t, string(raw), &m)
+	if m.Slug != res.Manifest.Slug || len(m.Files) != len(res.Manifest.Files) {
+		t.Fatalf("the staged manifest is not the returned one: %+v", m)
+	}
+}
+
+func TestBuildStagedFilesAreOwnerOnly(t *testing.T) {
+	root := t.TempDir()
+	defaultSession(t, root, sessionOne)
+	res := mustBuild(t, newStore(t), testOpts(root))
+	entries, err := os.ReadDir(res.Dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		fi, err := e.Info()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if perm := fi.Mode().Perm(); perm != 0o600 {
+			t.Fatalf("%s is mode %04o, want 0600", e.Name(), perm)
+		}
+	}
+}
+
+func TestBuildEmptyTurnTextIsToolOnlyNotMissing(t *testing.T) {
+	root := t.TempDir()
+	writeSession(t, root, sessionOne,
+		userLine("2026-08-03T09:14:02Z", "run it"),
+		// An assistant turn with tools and no text at all.
+		`{"type":"assistant","timestamp":"2026-08-03T09:14:31Z","message":{"role":"assistant","model":"claude-opus-4-5","content":[{"type":"tool_use","name":"Bash","input":{"command":"`+toolMarker+`"}}]}}`,
+	)
+	res := mustBuild(t, newStore(t), testOpts(root))
+	body := stagedFiles(t, res.Dir)[sessionOne+".jsonl"]
+	if !strings.Contains(body, `"tools":["Bash"]`) {
+		t.Fatalf("a tool-only assistant turn lost its tool names — the ordinals are the permanent gist cache key:\n%s", body)
+	}
+	lines := strings.Split(strings.TrimSpace(body), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("the corpus has %d turns, want both:\n%s", len(lines), body)
+	}
+}
+
+// The harness writes an error line in the assistant's voice under the model
+// name <synthetic>. It IS a turn — something happened at that ordinal — and
+// the MinReplyChars gate is what keeps it out of the gist pipeline, rather
+// than a special case that would have to know what an error line looks like.
+func TestBuildSyntheticErrorTurnIsATurnWithNoGist(t *testing.T) {
+	root := t.TempDir()
+	writeSession(t, root, sessionOne,
+		userLine("2026-08-03T09:14:02Z", "go on"),
+		`{"type":"assistant","timestamp":"2026-08-03T09:14:31Z","message":{"role":"assistant","model":"<synthetic>","content":[{"type":"text","text":"API Error: overloaded"}]}}`,
+	)
+	fake := &fakeSummariser{}
+	o := testOpts(root)
+	o.Summariser = fake
+	res := mustBuild(t, newStore(t), o)
+
+	body := stagedFiles(t, res.Dir)[sessionOne+".jsonl"]
+	if !strings.Contains(body, `"n":2,"role":"assistant"`) {
+		t.Fatalf("the synthetic line did not become a turn — the ordinals are the permanent gist cache key and a hole in them shifts every later one:\n%s", body)
+	}
+	if strings.Contains(body, `"gist"`) {
+		t.Fatalf("a 20-character error line was sent for a gist:\n%s", body)
+	}
+	if fake.gistCalls != 0 {
+		t.Fatalf("the summariser was called %d time(s) for a reply under the substantiality floor", fake.gistCalls)
+	}
+	if row := rowFor(t, res.Index, sessionOne); len(row.Models) != 0 {
+		t.Fatalf("<synthetic> published as a model that ran: %v", row.Models)
+	}
+}
+
+// A refusal is printed in a terminal, and terminals get pasted. The crown
+// jewel terms are a PR-reviewed file in this repo and naming one saves the
+// build; a personal-budget entry is the contributor's own string and is named
+// only by the list it came from.
+func TestLeakErrNeverEchoesAPersonalEntry(t *testing.T) {
+	s := newStaging(t.TempDir())
+	if err := s.add("x.jsonl", []byte(`{"text":"my-secret-nickname and ship-app.sh"}`)); err != nil {
+		t.Fatal(err)
+	}
+	hits := []leakscan.Hit{{Rule: "literal", File: "x.jsonl", Path: "text", Excerpt: "aa.aaaaaa.aaaaaaaa"}}
+	err := leakErr(hits, s, []string{"ship-app.sh"})
+	msg := err.Error()
+
+	if strings.Contains(msg, "my-secret-nickname") {
+		t.Fatalf("the refusal echoed a personal-budget entry:\n%s", msg)
+	}
+	if !strings.Contains(msg, "ship-app.sh") {
+		t.Fatalf("the refusal does not name the crown-jewel term that caused it:\n%s", msg)
+	}
+	for _, want := range []string{"withhold", "omit", "reviewed", "NOTHING was promoted"} {
+		if !strings.Contains(msg, want) {
+			t.Fatalf("the refusal does not say %q:\n%s", want, msg)
+		}
+	}
+}
+
+// A session whose every line the reader refused still gets a row — the skip
+// counts are what explain it — but staging an EMPTY .jsonl would be a file
+// leakscan cannot decode, and an unparseable staged file is a refusal.
+func TestBuildSessionWithNothingPublishableStagesNoFile(t *testing.T) {
+	root := t.TempDir()
+	writeSession(t, root, sessionOne,
+		toolResultLine("2026-08-03T09:14:02Z", toolMarker),
+		metaUserLine("2026-08-03T09:14:10Z", harnessTag),
+	)
+	res := mustBuild(t, newStore(t), testOpts(root))
+
+	row := rowFor(t, res.Index, sessionOne)
+	if row.Prompts != 0 || row.Bytes != 0 {
+		t.Fatalf("a session that published nothing claims content: %+v", row)
+	}
+	if row.Skipped["tool_results"] != 1 || row.Skipped["harness_lines"] != 1 {
+		t.Fatalf("the row does not explain itself: %v", row.Skipped)
+	}
+	if _, ok := stagedFiles(t, res.Dir)[sessionOne+".jsonl"]; ok {
+		t.Fatal("an empty corpus file was staged — leakscan refuses a file it cannot decode")
+	}
+}
+
+// A .jsonl under the transcript root that is not a session must not take the
+// whole build down.
+func TestBuildWalksPastAStrayJSONLFile(t *testing.T) {
+	root := t.TempDir()
+	defaultSession(t, root, sessionOne)
+	writeSession(t, root, "notes", userLine("2026-08-03T09:14:02Z", "ZZSTRAYZZ"))
+
+	res := mustBuild(t, newStore(t), testOpts(root))
+	if len(res.Index.Sessions) != 1 {
+		t.Fatalf("the corpus has %d rows, want only the real session", len(res.Index.Sessions))
+	}
+	if strings.Contains(corpusText(t, res.Dir), "ZZSTRAYZZ") {
+		t.Fatal("a file that is not a session was published as one")
+	}
+}
+
+func TestBuildWithNoSessionsAtAllStillProducesACorpus(t *testing.T) {
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, "empty"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	res := mustBuild(t, newStore(t), testOpts(root))
+	if res.Index.Totals.Sessions != 0 {
+		t.Fatalf("totals: %+v", res.Index.Totals)
+	}
+	if err := res.Payload.Valid(); err != nil {
+		t.Fatalf("an empty corpus produced an invalid payload: %v", err)
+	}
+	if _, ok := res.Manifest.Files["prompts-000.json"]; !ok {
+		t.Fatalf("shard 0 is missing — the page fetches it for its first screen: %v", res.Manifest.Files)
+	}
+	staged := stagedFiles(t, res.Dir)
+	for _, name := range []string{IndexFile, "prompts-000.json"} {
+		if strings.Contains(staged[name], "null") {
+			t.Fatalf("%s publishes a null array — a page that iterates it throws where an empty list would render nothing:\n%s", name, staged[name])
+		}
+	}
+}
+
+// No published array is ever null, empty corpus or not: a tombstone's models,
+// an empty shard's prompts and a session-less index all render as [].
+func TestBuildNeverPublishesANullArray(t *testing.T) {
+	root := t.TempDir()
+	defaultSession(t, root, sessionOne)
+	writeSession(t, root, sessionTwo, userLine("2026-08-03T11:00:00Z", "second"))
+	o := testOpts(root)
+	o.Controls = map[string]control.Control{
+		sessionTwo: {Mode: control.ModeWithhold, Reason: control.Security},
+	}
+	res := mustBuild(t, newStore(t), o)
+	for name, body := range stagedFiles(t, res.Dir) {
+		if strings.Contains(body, ": null") {
+			t.Fatalf("%s publishes a null:\n%s", name, body)
+		}
+	}
+}
+
+// A withheld session's content is not published, so it is not summarised
+// either: its prompts must never be handed to an API. An omitted session is
+// not even read.
+func TestBuildNeverSummarisesWithheldOrOmittedSessions(t *testing.T) {
+	root := t.TempDir()
+	defaultSession(t, root, sessionOne)
+	defaultSession(t, root, sessionTwo)
+	fake := &fakeSummariser{}
+	o := testOpts(root)
+	o.Summariser = fake
+	o.Controls = map[string]control.Control{
+		sessionOne: {Mode: control.ModeWithhold, Reason: control.PersonalSafety},
+		sessionTwo: {Mode: control.ModeOmit},
+	}
+	res := mustBuild(t, newStore(t), o)
+
+	if fake.sessionCalls != 0 || fake.gistCalls != 0 {
+		t.Fatalf("withheld or omitted material was sent for summarisation: %d session call(s), %d gist call(s)", fake.sessionCalls, fake.gistCalls)
+	}
+	if res.Index.Totals.Summarised != 0 {
+		t.Fatalf("totals.summarised is %d", res.Index.Totals.Summarised)
+	}
+}
+
+func TestBuildResultDirIsThePromotedCorpus(t *testing.T) {
+	root := t.TempDir()
+	defaultSession(t, root, sessionOne)
+	st := newStore(t)
+	res := mustBuild(t, st, testOpts(root))
+	live, err := st.Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Dir != live {
+		t.Fatalf("BuildResult.Dir is %s, the promoted corpus is %s", res.Dir, live)
+	}
+	fi, err := os.Stat(res.Dir)
+	if err != nil || !fi.IsDir() {
+		t.Fatalf("the promoted corpus is not a real directory leakscan can walk: %v", err)
+	}
+}
+
+func TestIndexRoundTripsThroughItsOwnFile(t *testing.T) {
+	root := t.TempDir()
+	defaultSession(t, root, sessionOne)
+	res := mustBuild(t, newStore(t), testOpts(root))
+	var idx Index
+	mustJSON(t, stagedFiles(t, res.Dir)[IndexFile], &idx)
+	if idx.Schema != Schema {
+		t.Fatalf("index schema is %d", idx.Schema)
+	}
+	want, err := json.Marshal(res.Index)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := json.Marshal(idx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(want) != string(got) {
+		t.Fatalf("the staged index is not the returned one:\n%s\n%s", want, got)
+	}
+}
