@@ -15,9 +15,6 @@ func TestCapsAreTheWriteDoorsOwn(t *testing.T) {
 	if MaxCorpusFile != ledger.MaxBlob {
 		t.Fatalf("MaxCorpusFile is %d, the write door's blob cap is %d — nothing may exceed the door that has to accept it", MaxCorpusFile, ledger.MaxBlob)
 	}
-	if MaxPromptsShard*2 != ledger.MaxBlob {
-		t.Fatalf("the shard cap %d is not half the blob cap %d", MaxPromptsShard, ledger.MaxBlob)
-	}
 	if LedgerName != "prompts" {
 		t.Fatalf("LedgerName is %q", LedgerName)
 	}
@@ -94,23 +91,13 @@ func TestTruncateLeavesShortTextAlone(t *testing.T) {
 }
 
 func TestPromptTextCapIsTheReadersOwn(t *testing.T) {
-	// The published per-prompt cap belongs to the reader (it is what a prompt
-	// shard was measured against); restating it here would let the two drift.
+	// The published per-prompt cap belongs to the reader (it is what a session
+	// file was measured against); restating it here would let the two drift.
 	if promptTextCap != transcript.MaxPromptText {
 		t.Fatalf("the prompt text cap is %d, the reader's is %d", promptTextCap, transcript.MaxPromptText)
 	}
 	if snippetCap != transcript.MaxSnippet {
 		t.Fatalf("the snippet cap is %d, the reader's is %d", snippetCap, transcript.MaxSnippet)
-	}
-}
-
-func TestShardNamesSortInOrder(t *testing.T) {
-	got := []string{shardName(0), shardName(1), shardName(10)}
-	want := []string{"prompts-000.json", "prompts-001.json", "prompts-010.json"}
-	for i := range want {
-		if got[i] != want[i] {
-			t.Fatalf("shardName(%d) is %q, want %q", i, got[i], want[i])
-		}
 	}
 }
 

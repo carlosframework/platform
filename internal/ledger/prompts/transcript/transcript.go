@@ -27,7 +27,7 @@ import (
 const (
 	MaxLineBytes   = 16 << 20
 	MaxFiles       = 20000
-	MaxPromptText  = 1200 // published per-prompt cap (prompts.json)
+	MaxPromptText  = 1200 // published per-prompt cap (<session>.jsonl)
 	MaxSnippet     = 240  // index.json first/last prompt snippet
 	MaxReplySource = 1500 // assistant text handed to the gist summariser
 	MinReplyChars  = 200  // below this a reply is not "substantial" (§8)

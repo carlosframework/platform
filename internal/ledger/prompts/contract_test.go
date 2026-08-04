@@ -122,7 +122,7 @@ func TestPayloadFitsPayloadCap(t *testing.T) {
 	p.Sessions = MaxSessions
 	p.Prompts = MaxSessions * 200
 	p.Files = MaxSessions + 8
-	p.Bytes = MaxSessions * MaxPromptsShard
+	p.Bytes = MaxSessions * MaxCorpusFile
 	p.Redactions = MaxSessions * 1000
 	for k := range p.Redacted {
 		p.Redacted[k] = MaxSessions * 1000

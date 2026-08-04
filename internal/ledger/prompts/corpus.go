@@ -24,7 +24,7 @@ import (
 //
 //	discover → read content → redact → merge into the retained corpus →
 //	re-pass the WHOLE retained corpus through today's rules → summarise
-//	(cache-first) → shard → write staging → leakscan → promote
+//	(cache-first) → write staging → leakscan → promote
 //
 // It returns an error and promotes NOTHING on any leakscan hit, on any
 // undisposed crown-jewel flag, and on any corpus file over the blob cap.
@@ -136,16 +136,14 @@ type builder struct {
 	discovered map[string]string // id → raw transcript path
 	retained   map[string]bool   // id → retained before this build
 
-	rows       []SessionRow
-	turns      map[string][]corpusTurn // published turns, per session
-	prompts    []promptEntry
-	cached     map[string]string // the summary cache as it was found
-	summaries  map[string]string // the live summary cache, rebuilt from scratch
-	totals     Totals
-	staged     Manifest // the manifest as staged — never re-derived afterwards
-	redacted   map[string]int
-	shardCount int
-	newIDs     []string
+	rows      []SessionRow
+	turns     map[string][]corpusTurn // published turns, per session
+	cached    map[string]string       // the summary cache as it was found
+	summaries map[string]string       // the live summary cache, rebuilt from scratch
+	totals    Totals
+	staged    Manifest // the manifest as staged — never re-derived afterwards
+	redacted  map[string]int
+	newIDs    []string
 }
 
 func (b *builder) run(ctx context.Context) (*BuildResult, error) {
@@ -385,9 +383,8 @@ func (b *builder) session(ctx context.Context, id string, prior SessionRow) erro
 	row.Reviewed = hasCtl && ctl.Mode == control.ModeReviewed
 	row.Turns = len(turns)
 
-	published, entries := b.publish(id, turns)
+	published := b.publish(turns)
 	b.turns[id] = published
-	b.prompts = append(b.prompts, entries...)
 
 	if err := b.summarise(ctx, id, &row, turns, published); err != nil {
 		return err
@@ -499,20 +496,18 @@ func markerFloor(counts map[string]int, turns []corpusTurn, extra ...string) map
 // user turn's text, an assistant turn's tool names, and (once summarise has
 // run) its gist. The assistant's own words are dropped here, and corpusTurn
 // has nowhere to put them back.
-func (b *builder) publish(id string, turns []transcript.Turn) ([]corpusTurn, []promptEntry) {
+func (b *builder) publish(turns []transcript.Turn) []corpusTurn {
 	out := make([]corpusTurn, 0, len(turns))
-	var entries []promptEntry
 	for _, t := range turns {
 		ct := corpusTurn{N: t.N, Role: t.Role, TS: t.TS}
 		if t.Role == "user" {
 			ct.Text = truncate(t.Text, promptTextCap)
-			entries = append(entries, promptEntry{Session: id, N: t.N, TS: t.TS, Text: ct.Text})
 		} else {
 			ct.Tools = t.Tools
 		}
 		out = append(out, ct)
 	}
-	return out, entries
+	return out
 }
 
 // summarise fills the row's session line and every eligible reply's gist,
@@ -589,8 +584,9 @@ func (b *builder) gists(ctx context.Context, id string, turns []transcript.Turn,
 }
 
 // stage writes every corpus file into a fresh staging directory: one
-// <session>.jsonl per published session, the prompt shards, index.json, and
-// the manifest that names all of them.
+// <session>.jsonl per published session, index.json, and the manifest that
+// names all of them. Nothing else — there is no denormalised prompts document,
+// for the reason recorded on prompts.go's Index.
 func (b *builder) stage() (*staging, error) {
 	dir, err := b.st.Staging()
 	if err != nil {
@@ -633,17 +629,6 @@ func (b *builder) stage() (*staging, error) {
 		b.rows[i].Bytes = byteFor[b.rows[i].ID]
 	}
 
-	shards, err := b.shards()
-	if err != nil {
-		return nil, err
-	}
-	for i, body := range shards {
-		if err := s.add(shardName(i), body); err != nil {
-			return nil, err
-		}
-	}
-	b.shardCount = len(shards)
-
 	idxRaw, err := marshalDoc(b.index())
 	if err != nil {
 		return nil, err
@@ -672,71 +657,6 @@ func (b *builder) stage() (*staging, error) {
 	return s, nil
 }
 
-// shards splits the prompt list, newest first, at the shard cap (ruling 5).
-func (b *builder) shards() ([][]byte, error) {
-	entries := append([]promptEntry(nil), b.prompts...)
-	sort.SliceStable(entries, func(i, j int) bool {
-		if entries[i].TS != entries[j].TS {
-			return entries[i].TS > entries[j].TS
-		}
-		if entries[i].Session != entries[j].Session {
-			return entries[i].Session < entries[j].Session
-		}
-		return entries[i].N < entries[j].N
-	})
-
-	// Each entry is measured ONCE, as the difference an empty shard and a
-	// one-entry shard make. Indented JSON renders an array element the same
-	// way whatever its siblings are, so the sum over-estimates a real shard by
-	// exactly the closing indent it counts per entry rather than once — an
-	// over-estimate is the safe direction, and it costs one small marshal per
-	// prompt rather than one whole-shard marshal per prompt.
-	empty, err := marshalDoc(promptShard{Schema: Schema, Prompts: []promptEntry{}})
-	if err != nil {
-		return nil, err
-	}
-	base := len(empty)
-
-	var out [][]byte
-	shard := promptShard{Schema: Schema, Shard: 0, Prompts: []promptEntry{}}
-	size := base
-	flush := func() error {
-		shard.Shard = len(out)
-		body, err := marshalDoc(shard)
-		if err != nil {
-			return err
-		}
-		if len(body) > maxPromptsShard {
-			return fmt.Errorf("prompts: %s came out at %d bytes against a %d byte shard cap", shardName(len(out)), len(body), maxPromptsShard)
-		}
-		out = append(out, body)
-		shard = promptShard{Schema: Schema, Prompts: []promptEntry{}}
-		size = base
-		return nil
-	}
-	for _, e := range entries {
-		one, err := marshalDoc(promptShard{Schema: Schema, Prompts: []promptEntry{e}})
-		if err != nil {
-			return nil, err
-		}
-		cost := len(one) - base + 2 // +2 for the separator this measurement omits
-		if len(shard.Prompts) > 0 && size+cost > maxPromptsShard {
-			if err := flush(); err != nil {
-				return nil, err
-			}
-		}
-		shard.Prompts = append(shard.Prompts, e)
-		size += cost
-	}
-	// Shard 0 always exists, even empty: the page fetches it for its first
-	// screen, and a missing file is a harder thing for a reader to interpret
-	// than an empty list.
-	if err := flush(); err != nil {
-		return nil, err
-	}
-	return out, nil
-}
-
 func (b *builder) index() Index {
 	why := make(map[string]string, len(redact.Categories()))
 	for _, c := range redact.Categories() {
@@ -747,15 +667,14 @@ func (b *builder) index() Index {
 		rows = []SessionRow{}
 	}
 	return Index{
-		Schema:       Schema,
-		Source:       b.opts.Source,
-		Contributor:  b.opts.Contributor,
-		Slug:         b.st.Slug,
-		Note:         Note,
-		Why:          why,
-		Totals:       b.totals,
-		Sessions:     rows,
-		PromptShards: b.shardCount,
+		Schema:      Schema,
+		Source:      b.opts.Source,
+		Contributor: b.opts.Contributor,
+		Slug:        b.st.Slug,
+		Note:        Note,
+		Why:         why,
+		Totals:      b.totals,
+		Sessions:    rows,
 	}
 }
 

@@ -115,8 +115,8 @@ func sha256Hex(b []byte) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// marshalDoc encodes a whole-document corpus file (index.json, the manifest, a
-// prompts shard). marshalLine encodes one <session>.jsonl line. Both turn HTML
+// marshalDoc encodes a whole-document corpus file (index.json, the manifest).
+// marshalLine encodes one <session>.jsonl line. Both turn HTML
 // escaping OFF: a prompt containing `<` or `&` must publish as the contributor
 // typed it rather than as `<`. Escaping is a RENDERING concern, and the
 // page handles it by never using innerHTML; escaping here would corrupt the

@@ -2164,6 +2164,37 @@ func TestPromptsPageNamesTheOmittedCount(t *testing.T) {
 	}
 }
 
+// TestPromptsPageNamesTheSecurityReviewedCount: `reviewed` is the mandatory
+// crown-jewel sweep's escape hatch — a session it flagged and the contributor
+// published anyway. The count is on the wire so the hatch carries the same
+// honesty mechanism the personal budget does; a page that never renders it
+// makes a flagged-and-published session byte-identical to one never flagged.
+func TestPromptsPageNamesTheSecurityReviewedCount(t *testing.T) {
+	src := readAsset(t, "ledgers.html")
+	const sentence = " flagged by the security sweep and published after review."
+	if !strings.Contains(src, sentence) {
+		t.Errorf("ledgers.html must name the security-reviewed count verbatim:\n%s", sentence)
+	}
+	body := funcBody(t, src, "function reviewedNodes(")
+	// isNumber for omittedNodes' reason: this is a published figure the reader
+	// cannot recount off the rows, so a non-number must render as emDash()
+	// rather than print itself as though it were a count.
+	for _, needle := range []string{"totals.security_reviewed", "asText(", "sessionsWord(", "isNumber(", "emDash()"} {
+		if !strings.Contains(body, needle) {
+			t.Errorf("the security-reviewed line must come from the index's own totals, as a number; missing %q", needle)
+		}
+	}
+	if got := strings.Count(src, sentence); got != 1 {
+		t.Errorf("the security-reviewed count is named %d times, want exactly 1", got)
+	}
+	if !strings.Contains(funcBody(t, src, "function promptsSessionNodes("), "reviewedNodes(") {
+		t.Error("promptsSessionNodes must render the security-reviewed line beside the omitted one")
+	}
+	if !strings.Contains(readAsset(t, "ledgers.css"), ".reviewed") {
+		t.Error("ledgers.css must style .reviewed")
+	}
+}
+
 // TestPromptsPageShowsWhyFromThePayload is ruling 13 in test form: §6.2 wants a
 // published per-category reason, and a reason that ships inside a binary is not
 // published. The note and the why map are rendered from index.json as text

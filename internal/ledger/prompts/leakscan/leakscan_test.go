@@ -357,8 +357,8 @@ func TestScanLiteralsSurviveAZeroWidthSplit(t *testing.T) {
 }
 
 func TestScanReportsTheFileName(t *testing.T) {
-	hits := Scan(testConfig(), "prompts-000.json", jsonDoc(t, "AKIAFIXTUREEXAMPLE123"))
-	if len(hits) == 0 || hits[0].File != "prompts-000.json" {
+	hits := Scan(testConfig(), "index.json", jsonDoc(t, "AKIAFIXTUREEXAMPLE123"))
+	if len(hits) == 0 || hits[0].File != "index.json" {
 		t.Fatalf("hits must name their file, got %+v", hits)
 	}
 }
@@ -383,7 +383,7 @@ func TestScanDirRefusesOnASingleHit(t *testing.T) {
 		t.Fatalf("a clean staged corpus must scan clean — a shipped manifest of sha256s and a UUID index cannot be a refusal: %v", hits)
 	}
 
-	write("prompts-000.json", `[{"text":"call it with TOKEN=hunter2sekritFIXTURE"}]`)
+	write("index.json", `[{"text":"call it with TOKEN=hunter2sekritFIXTURE"}]`)
 	hits, err = ScanDir(testConfig(), dir)
 	if err != nil {
 		t.Fatalf("ScanDir: %v", err)
@@ -392,7 +392,7 @@ func TestScanDirRefusesOnASingleHit(t *testing.T) {
 		t.Fatal("one hit anywhere in the staged directory is a refusal; got none")
 	}
 	for _, h := range hits {
-		if h.File != "prompts-000.json" {
+		if h.File != "index.json" {
 			t.Fatalf("hit named the wrong file: %+v", h)
 		}
 	}
@@ -436,19 +436,19 @@ func TestScanReadsJSONLLineByLine(t *testing.T) {
 	}
 }
 
-// Benchmarks pin the cost of the two shapes a 2 MiB corpus shard actually
+// Benchmarks pin the cost of the two shapes a 2 MiB corpus file actually
 // takes: a wall of content hashes that can never match, and a wall of base64
 // that matches immediately. The first is why entropyHits checks the character
 // classes of the whole RUN before it slides a single window.
 func BenchmarkScanHexBlob(b *testing.B) {
-	// 2 MiB of lowercase hex in one unbroken run — a shard full of content
+	// 2 MiB of lowercase hex in one unbroken run — a corpus file full of content
 	// hashes. Two character classes, so nothing can ever match; the question is
 	// how long it takes to decide that.
 	blob := strings.Repeat("0123456789abcdef", 2<<20/16)
 	doc, _ := json.Marshal(map[string]any{"text": blob})
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		Scan(Config{}, "prompts-000.json", doc)
+		Scan(Config{}, "index.json", doc)
 	}
 }
 
@@ -459,7 +459,7 @@ func BenchmarkScanBase64Blob(b *testing.B) {
 	doc, _ := json.Marshal(map[string]any{"text": blob})
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		Scan(Config{}, "prompts-000.json", doc)
+		Scan(Config{}, "index.json", doc)
 	}
 }
 
@@ -468,6 +468,6 @@ func BenchmarkScanProse(b *testing.B) {
 	doc, _ := json.Marshal(map[string]any{"text": blob})
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		Scan(Config{Literals: []string{"Rushed Sunlight (FIXTURE)"}}, "prompts-000.json", doc)
+		Scan(Config{Literals: []string{"Rushed Sunlight (FIXTURE)"}}, "index.json", doc)
 	}
 }

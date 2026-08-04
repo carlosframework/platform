@@ -238,7 +238,7 @@ type doc struct {
 }
 
 // decode reads the corpus's two real shapes — one JSON document per file
-// (index.json, the manifest, a prompts shard) and one JSON object per line
+// (index.json, the manifest) and one JSON object per line
 // (<session>.jsonl) — and nothing else. A file that is neither is unparseable,
 // which is a refusal.
 func decode(data []byte) ([]doc, error) {

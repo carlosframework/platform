@@ -19,7 +19,6 @@ package prompts
 
 import (
 	"context"
-	"fmt"
 	"sort"
 	"strings"
 	"time"
@@ -34,20 +33,18 @@ import (
 const Schema = 1
 
 const (
-	MaxSessions     = 5000           // index.json refuses above this rather than truncating
-	MaxPromptsShard = 2 << 20        // prompts-NNN.json shard cap, half the blob cap
-	MaxCorpusFile   = ledger.MaxBlob // nothing may exceed the write door's own cap
-	LedgerName      = "prompts"
+	MaxSessions   = 5000           // index.json refuses above this rather than truncating
+	MaxCorpusFile = ledger.MaxBlob // nothing may exceed the write door's own cap
+	LedgerName    = "prompts"
 )
 
-// The three caps as variables, so the refusal paths can be exercised against
+// The two caps as variables, so the refusal paths can be exercised against
 // fixtures small enough to check into a repo. Nothing outside this package's
 // tests changes them, and the tests that do are not parallel — the same trick
 // transcript.maxLineBytes uses, for the same reason.
 var (
-	maxSessions     = MaxSessions
-	maxPromptsShard = MaxPromptsShard
-	maxCorpusFile   = MaxCorpusFile
+	maxSessions   = MaxSessions
+	maxCorpusFile = MaxCorpusFile
 )
 
 // The corpus's file names. IndexFile and ManifestFile are logical names: they
@@ -62,7 +59,7 @@ const (
 
 // The published text caps are the READER's, not restated numbers: a per-prompt
 // cap that drifted from the one the corpus was measured against would silently
-// change how much a shard holds.
+// change how much a session file holds.
 const (
 	promptTextCap = transcript.MaxPromptText
 	snippetCap    = transcript.MaxSnippet
@@ -127,15 +124,14 @@ type Totals struct {
 // this corpus was published. See Manifest for the same absence and the same
 // reason.
 type Index struct {
-	Schema       int               `json:"schema"`
-	Source       string            `json:"source"`
-	Contributor  string            `json:"contributor"`
-	Slug         string            `json:"slug"`
-	Note         string            `json:"note"`
-	Why          map[string]string `json:"why"`
-	Totals       Totals            `json:"totals"`
-	Sessions     []SessionRow      `json:"sessions"`
-	PromptShards int               `json:"prompt_shards"`
+	Schema      int               `json:"schema"`
+	Source      string            `json:"source"`
+	Contributor string            `json:"contributor"`
+	Slug        string            `json:"slug"`
+	Note        string            `json:"note"`
+	Why         map[string]string `json:"why"`
+	Totals      Totals            `json:"totals"`
+	Sessions    []SessionRow      `json:"sessions"`
 }
 
 // Manifest is the corpus manifest BLOB — the object the chain commits to.
@@ -280,23 +276,15 @@ type corpusTurn struct {
 	Tools []string `json:"tools,omitempty"` // assistant only
 }
 
-// promptEntry is one row of a prompts shard: the same redacted text the
-// session file carries, denormalised so the page's first screen is one fetch.
-type promptEntry struct {
-	Session string `json:"session"`
-	N       int    `json:"n"`
-	TS      string `json:"ts"`
-	Text    string `json:"text"`
-}
-
-type promptShard struct {
-	Schema  int           `json:"schema"`
-	Shard   int           `json:"shard"`
-	Prompts []promptEntry `json:"prompts"`
-}
-
-func shardName(i int) string { return fmt.Sprintf("prompts-%03d.json", i) }
-
+// There is no denormalised prompts document here, and that absence is a
+// decision. Eleven published a whole-corpus `prompts.json` (sharded, here, to
+// fit the blob cap) so its page could draw a first screen from one fetch; this
+// page never reads one. It walks manifest → index.json for the list and
+// fetches a single <session>.jsonl on click, which is lazy, bounded by the
+// session the reader actually opened, and already the whole access pattern.
+// Publishing the shards as well would put every prompt in the corpus TWICE,
+// permanently, in a store with no delete verb — an inheritance, not a
+// requirement.
 // skipMap publishes the reader's refusals by reason, zeros omitted. A corpus
 // that silently drops lines is not a working record; a map of six zeroes on
 // every clean row is noise.
@@ -435,7 +423,7 @@ func truncate(s string, max int) string {
 func snippet(s string) string { return truncate(s, snippetCap) }
 
 // sortRows orders the index newest-first, which is the order the page reads
-// and the order the prompt shards are filled in. The id is the tie-break so
+// and the order a reader reads them in. The id is the tie-break so
 // two sessions that started in the same second do not swap places between
 // builds — a corpus that differs run to run cannot be content-addressed.
 func sortRows(rows []SessionRow) {

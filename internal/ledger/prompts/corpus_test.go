@@ -2,9 +2,9 @@ package prompts
 
 import (
 	"encoding/json"
-	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -289,39 +289,54 @@ func TestBuildPromotesNothingOnLeakscanHit(t *testing.T) {
 	}
 }
 
-func TestBuildShardsPromptsAtCap(t *testing.T) {
+// TestBuildPublishesEveryPromptExactlyOnce is the ruling that dropped Eleven's
+// denormalised prompts.json: the page walks manifest → index.json → one
+// <session>.jsonl on click and never asked for a whole-corpus prompt list, so
+// publishing one would put every prompt in the corpus TWICE, permanently, in a
+// store that has no delete verb. The staged set is exactly the session files,
+// index.json and the manifest — and each prompt's text appears in one file.
+func TestBuildPublishesEveryPromptExactlyOnce(t *testing.T) {
 	root := t.TempDir()
-	var lines []string
-	for i := 0; i < 40; i++ {
-		lines = append(lines, userLine(fmt.Sprintf("2026-08-03T09:%02d:02Z", i), strings.Repeat("x", 300)+fmt.Sprint(i)))
-	}
-	writeSession(t, root, sessionOne, lines...)
-
-	old := maxPromptsShard
-	maxPromptsShard = 2000
-	defer func() { maxPromptsShard = old }()
+	// Padded past snippetCap so index.json's first/last-prompt snippets cannot
+	// carry it: the only thing that should hold this string is the session file.
+	const needle = "kkarnaugh-distinctive-prompt-text"
+	writeSession(t, root, sessionOne, userLine("2026-08-03T09:00:02Z", strings.Repeat("y", 300)+needle))
+	writeSession(t, root, sessionTwo, userLine("2026-08-03T11:00:00Z", "second"))
 
 	res := mustBuild(t, newStore(t), testOpts(root))
-	if res.Index.PromptShards < 2 {
-		t.Fatalf("40 prompts at a 2000-byte shard cap produced %d shard(s)", res.Index.PromptShards)
-	}
 	staged := stagedFiles(t, res.Dir)
-	seen := 0
-	for name, body := range staged {
-		if !strings.HasPrefix(name, "prompts-") {
-			continue
+
+	want := map[string]bool{
+		IndexFile: true, ManifestFile: true,
+		sessionOne + sessionExt: true, sessionTwo + sessionExt: true,
+	}
+	for name := range staged {
+		if !want[name] {
+			t.Fatalf("the corpus staged %q — the published set is the session files, %s and %s, and nothing else: %v",
+				name, IndexFile, ManifestFile, keysOf(staged))
 		}
-		seen++
-		if len(body) > maxPromptsShard {
-			t.Fatalf("%s is %d bytes, over the %d shard cap", name, len(body), maxPromptsShard)
+	}
+	for name := range want {
+		if _, ok := staged[name]; !ok {
+			t.Fatalf("the corpus is missing %q: %v", name, keysOf(staged))
 		}
 	}
-	if seen != res.Index.PromptShards {
-		t.Fatalf("the index claims %d shards, the corpus has %d", res.Index.PromptShards, seen)
+	carrying := 0
+	for _, body := range staged {
+		carrying += strings.Count(body, needle)
 	}
-	if _, ok := staged["prompts-000.json"]; !ok {
-		t.Fatalf("shard 0 is not named prompts-000.json: %v", staged)
+	if carrying != 1 {
+		t.Fatalf("a prompt's text appears %d times across the corpus, want 1 — a second copy is a byte published twice into a bucket with no delete verb", carrying)
 	}
+}
+
+func keysOf(m map[string]string) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
 }
 
 func TestBuildRefusesOverMaxSessions(t *testing.T) {
@@ -397,7 +412,7 @@ func TestManifestNamesEveryStagedFile(t *testing.T) {
 	defaultSession(t, root, sessionTwo)
 	res := mustBuild(t, newStore(t), testOpts(root))
 
-	want := []string{IndexFile, "prompts-000.json", sessionOne + ".jsonl", sessionTwo + ".jsonl"}
+	want := []string{IndexFile, sessionOne + ".jsonl", sessionTwo + ".jsonl"}
 	for _, name := range want {
 		sha, ok := res.Manifest.Files[name]
 		if !ok {
@@ -820,14 +835,15 @@ func TestBuildWithNoSessionsAtAllStillProducesACorpus(t *testing.T) {
 	if err := res.Payload.Valid(); err != nil {
 		t.Fatalf("an empty corpus produced an invalid payload: %v", err)
 	}
-	if _, ok := res.Manifest.Files["prompts-000.json"]; !ok {
-		t.Fatalf("shard 0 is missing — the page fetches it for its first screen: %v", res.Manifest.Files)
+	// index.json is the corpus's own first screen — the page's second hop and
+	// the only document it needs whole — so a session-less corpus still
+	// publishes one, and the manifest still names it.
+	if _, ok := res.Manifest.Files[IndexFile]; !ok {
+		t.Fatalf("%s is missing — the page reads it for its session list: %v", IndexFile, res.Manifest.Files)
 	}
 	staged := stagedFiles(t, res.Dir)
-	for _, name := range []string{IndexFile, "prompts-000.json"} {
-		if strings.Contains(staged[name], "null") {
-			t.Fatalf("%s publishes a null array — a page that iterates it throws where an empty list would render nothing:\n%s", name, staged[name])
-		}
+	if strings.Contains(staged[IndexFile], "null") {
+		t.Fatalf("%s publishes a null array — a page that iterates it throws where an empty list would render nothing:\n%s", IndexFile, staged[IndexFile])
 	}
 }
 

@@ -2258,8 +2258,25 @@
       nodes.push(element("p", "banner tombstone-line", "This session is on the record and its content is not published. The reason is the contributor's, from a fixed four-word vocabulary."));
     }
     nodes.push(omittedNodes(asObject(index.totals)));
+    nodes.push(reviewedNodes(asObject(index.totals)));
     nodes.push(corpusFilesLine(manifest));
     return nodes;
+  }
+
+  // reviewedNodes names the sweep's escape hatch. `reviewed` is the disposition
+  // a contributor gives a session the mandatory centralised-service sweep
+  // flagged and they chose to publish anyway — so the count publishes for the
+  // same reason the personal budget's does: an escape hatch nobody can count is
+  // an escape hatch nobody can audit. Without this line a flagged-and-published
+  // session renders byte-identically to one that was never flagged.
+  // Drawn at zero as well, and checked as a NUMBER before it is printed, for
+  // omittedNodes' own two reasons.
+  function reviewedNodes(totals) {
+    var line = element("p", "small reviewed", "");
+    var count = isNumber(totals.security_reviewed) ? totals.security_reviewed : null;
+    line.appendChild(count === null ? emDash() : asText(count));
+    line.appendChild(document.createTextNode(sessionsWord(count) + " flagged by the security sweep and published after review."));
+    return line;
   }
 
   // omittedNodes names the one absence that has no row at all. §6.1's rule —

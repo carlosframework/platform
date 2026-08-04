@@ -6586,6 +6586,55 @@ func TestPromptsPublishNamesWhoseCorpusItIs(t *testing.T) {
 	}
 }
 
+// TestPromptsPublishNamesWhatItWasScannedAgainst: the counts below say what the
+// rules FOUND; these lines say what the rules WERE. Without them, "built on
+// Monday with no -personal, budget written on Tuesday, published on Wednesday"
+// publishes a corpus with zero personal redactions and nothing objects — and
+// because the table suppresses a zero `personal` row, a forgotten flag and a
+// budget that matched nothing render identically at the last human gate.
+func TestPromptsPublishNamesWhatItWasScannedAgainst(t *testing.T) {
+	_, root := promptsEnv(t)
+	promptsDefaultSession(t, root, promptsSessionA)
+	terms := promptsCleanTerms(t)
+	newPromptsConsole(t)
+	buf := captureStdout(t)
+	promptsBuilt(t, terms) // deliberately no -personal
+
+	buf.Reset()
+	if err := ledgerPromptsPublish([]string{"-app", "platform", "-account", apiTestAccount, "-dry-run"}); err != nil {
+		t.Fatalf("dry-run publish: %v", err)
+	}
+	// A build with no budget must SAY so, in words that separate the empty rule
+	// set from a rule set that fired zero times.
+	for _, want := range []string{
+		"personal budget: none",
+		"a zero personal count is an empty rule set and not a budget that matched nothing",
+		"crown-jewel terms: " + terms,
+		"sweep threshold: 3",
+	} {
+		if !strings.Contains(buf.String(), want) {
+			t.Fatalf("stdout = %q, want %q", buf.String(), want)
+		}
+	}
+
+	// And a build WITH one names the file, so an operator can see it is the one
+	// they meant.
+	personal := filepath.Join(t.TempDir(), "prompts-personal.txt")
+	if err := os.WriteFile(personal, []byte("ZZBUDGETZZ\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := ledgerPromptsBuild([]string{"-contributor", promptsAuthor, "-terms", terms, "-personal", personal}); err != nil {
+		t.Fatalf("build with a budget: %v", err)
+	}
+	buf.Reset()
+	if err := ledgerPromptsPublish([]string{"-app", "platform", "-account", apiTestAccount, "-dry-run"}); err != nil {
+		t.Fatalf("dry-run publish: %v", err)
+	}
+	if !strings.Contains(buf.String(), "personal budget: "+personal) {
+		t.Fatalf("stdout = %q, want the recorded budget path", buf.String())
+	}
+}
+
 // TestPromptsPublishSurvivesACorruptPublishRecord: published.json is an
 // optimisation and never a source of truth, so one this verb cannot read costs
 // re-uploaded bandwidth and a warning — not a publish that will not run.

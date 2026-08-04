@@ -2842,8 +2842,7 @@ func runLedgerPromptsBuild(args []string) {
 //     BuildCorpus does before it reads a single line of content into a corpus.
 //  4. BuildCorpus: redact, merge, re-pass, summarise (cache-first, skipped
 //     entirely under -no-summaries or with no key — a keyless run still carries
-//     every CACHED summary and gist forward through today's rules), shard,
-//     stage.
+//     every CACHED summary and gist forward through today's rules), stage.
 //  5. leakscan over the staged bytes. Any hit and BuildCorpus returns an error
 //     naming each hit's rule, file and MASKED path, leaves staging in place for
 //     inspection, and promotes nothing; this function's job is to surface that
@@ -3081,7 +3080,7 @@ func ledgerPromptsPublish(args []string) error {
 	// Step 2, before a session is resolved and before a socket is opened. The
 	// scan is run with the configuration the BUILD used, rebuilt from the
 	// control files it recorded — see promptsRecordedLeakConfig.
-	cfg, err := promptsRecordedLeakConfig(st)
+	cfg, inputs, err := promptsRecordedLeakConfig(st)
 	if err != nil {
 		return err
 	}
@@ -3159,6 +3158,7 @@ func ledgerPromptsPublish(args []string) error {
 	// says which contributor, which machine, or which slug is going public.
 	fmt.Fprintf(stdout, "slug: %s\ncontributor: %s\nsource: %s\n",
 		c.Manifest.Slug, c.Manifest.Contributor, c.Manifest.Source)
+	printPromptsScannedAgainst(inputs)
 	printPromptsTable(c.Index, payload, c.Dir)
 	if *dryRun {
 		fmt.Fprintf(stdout, "-dry-run: nothing uploaded and nothing appended; re-run without -dry-run to publish manifest %s\n", c.ManifestSHA256[:12])
@@ -3244,44 +3244,64 @@ func ledgerPromptsPublish(args []string) error {
 // This is why the publish takes no -personal and no -terms of its own. A
 // forgotten flag would hand this pass a silently empty literal set, which is
 // exactly the failure the recorded hashes exist to make impossible.
-func promptsRecordedLeakConfig(st *store.Store) (leakscan.Config, error) {
+func promptsRecordedLeakConfig(st *store.Store) (leakscan.Config, store.BuildInputs, error) {
 	in, err := st.BuildInputs()
 	if os.IsNotExist(err) {
-		return leakscan.Config{}, fmt.Errorf("this corpus predates the recorded build inputs, so there is no way to re-scan it with the rules it was built under — run `carlos ledger prompts build` to rebuild and record them. The publish will not scan with a weaker configuration than the build did")
+		return leakscan.Config{}, in, fmt.Errorf("this corpus predates the recorded build inputs, so there is no way to re-scan it with the rules it was built under — run `carlos ledger prompts build` to rebuild and record them. The publish will not scan with a weaker configuration than the build did")
 	}
 	if err != nil {
-		return leakscan.Config{}, err
+		return leakscan.Config{}, in, err
 	}
 
 	var personal control.Personal
 	if in.Personal.Path != "" {
 		if personal, err = readPromptsPersonal(in.Personal.Path); err != nil {
-			return leakscan.Config{}, err
+			return leakscan.Config{}, in, err
 		}
 		if err := promptsInputUnchanged(in.Personal); err != nil {
-			return leakscan.Config{}, err
+			return leakscan.Config{}, in, err
 		}
 	}
 	if in.Terms.Path == "" {
-		return leakscan.Config{}, fmt.Errorf("the recorded build inputs name no crown-jewel term list, which §6.3 makes mandatory — run `carlos ledger prompts build` to rebuild and record one")
+		return leakscan.Config{}, in, fmt.Errorf("the recorded build inputs name no crown-jewel term list, which §6.3 makes mandatory — run `carlos ledger prompts build` to rebuild and record one")
 	}
 	// Read FIRST, hash second: a term list that has gone missing or gone empty
 	// deserves readCrownJewels' own wording, which names the remedy, rather
 	// than a hash mismatch that reads as a content change.
 	terms, err := readCrownJewels(in.Terms.Path)
 	if err != nil {
-		return leakscan.Config{}, err
+		return leakscan.Config{}, in, err
 	}
 	if err := promptsInputUnchanged(in.Terms); err != nil {
-		return leakscan.Config{}, err
+		return leakscan.Config{}, in, err
 	}
 	// The build records the sentinel list's hash from the same expression this
 	// compares against, so the day a -sentinels flag exists the two ends move
 	// together or this refuses.
 	if got := promptsSentinelsSHA(nil); got != in.Sentinels {
-		return leakscan.Config{}, fmt.Errorf("the sentinel list changed since this corpus was built; re-run `carlos ledger prompts build`")
+		return leakscan.Config{}, in, fmt.Errorf("the sentinel list changed since this corpus was built; re-run `carlos ledger prompts build`")
 	}
-	return prompts.LeakConfig(personal, terms, nil), nil
+	return prompts.LeakConfig(personal, terms, nil), in, nil
+}
+
+// printPromptsScannedAgainst names the recorded build inputs at the last human
+// gate. The corpus's counts say what the rules FOUND; these three lines say
+// what the rules WERE, and without them the ordinary sequence — build on
+// Monday without -personal, write a budget on Tuesday, publish on Wednesday —
+// publishes a corpus with zero personal redactions and nothing objects.
+//
+// The no-budget case gets a sentence rather than a blank, because the table
+// below suppresses a zero `personal` row: "I forgot -personal" and "my budget
+// matched nothing" would otherwise render identically, and they are opposite
+// facts about how much of this corpus a contributor actually reviewed.
+func printPromptsScannedAgainst(in store.BuildInputs) {
+	if in.Personal.Path == "" {
+		fmt.Fprintln(stdout, "personal budget: none — this corpus was built with no -personal file, so a zero personal count is an empty rule set and not a budget that matched nothing")
+	} else {
+		fmt.Fprintf(stdout, "personal budget: %s\n", in.Personal.Path)
+	}
+	fmt.Fprintf(stdout, "crown-jewel terms: %s\n", in.Terms.Path)
+	fmt.Fprintf(stdout, "sweep threshold: %d\n", in.Threshold)
 }
 
 // promptsInputUnchanged is the drift check: a control file that still reads but
@@ -3534,7 +3554,7 @@ func sortedNonZeroKeys(m map[string]int) []string {
 	return out
 }
 
-// largestCorpusFile is the number the shard cap and the blob cap are both about
+// largestCorpusFile is the number the blob cap is about
 // — an operator watching it climb toward 4 MiB is an operator who finds out
 // before the write door does.
 func largestCorpusFile(dir string) (string, int64) {
@@ -4173,8 +4193,8 @@ func checkPromptsDiscoverWithTimeout(root string, timeout time.Duration) ([]stri
 }
 
 // checkPromptsReadIndex reads a promoted corpus's index.json directly — not
-// prompts.LoadCorpus, which hashes and holds every corpus file (including
-// the prompt shards) in memory to verify manifest/file agreement. check only
+// prompts.LoadCorpus, which hashes and holds every corpus file (every
+// session included) in memory to verify manifest/file agreement. check only
 // needs the totals and the row ids, and this line's whole point is to stay
 // as fast as carbon's (no content read, no redaction pass, no Haiku call).
 func checkPromptsReadIndex(corpusDir string) (prompts.Index, error) {

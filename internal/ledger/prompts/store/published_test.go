@@ -36,8 +36,8 @@ func TestPublishedRecordRoundTrips(t *testing.T) {
 		Ledger:         "prompts",
 		ManifestSHA256: strings.Repeat("b", 64),
 		Files: map[string]string{
-			"index.json":       strings.Repeat("2", 64),
-			"prompts-000.json": strings.Repeat("3", 64),
+			"index.json": strings.Repeat("2", 64),
+			"9f2c.jsonl": strings.Repeat("3", 64),
 		},
 	}
 	if err := st.RecordPublish(e2); err != nil {

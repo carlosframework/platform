@@ -545,7 +545,8 @@ dl.why dd { color: var(--muted); overflow-wrap: anywhere; }
   white-space: nowrap;
 }
 
-.omitted { color: var(--muted); overflow-wrap: anywhere; }
+.omitted,
+.reviewed { color: var(--muted); overflow-wrap: anywhere; }
 
 /* The manifest's logical names, as text. They are the one thing on this page
    that looks like it should be a link and deliberately is not. */
