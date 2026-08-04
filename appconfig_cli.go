@@ -44,8 +44,9 @@ when set.
 
 sync touches apps/<acct>/<app>/config-gen.json — the agent's fast poll loop
 (host package) notices within ~3s and re-renders exec-backed instances;
-unit-backed routes still wait for the next root adopt pass. It never
-restarts a box's shared edge service, only the one app's own delivery.
+unit-backed routes converge in seconds too, via a root adopt pass the same
+loop requests (the agent cannot write /etc or restart units itself). It
+never restarts a box's shared edge service, only the one app's own delivery.
 
 Every command above also works through a logged-in console
 (carlos auth login) when CARLOS_DEPLOYMENT_BUCKET/CARLOS_DEPLOYMENT_DIR are
@@ -448,8 +449,11 @@ func runEnvEnvironments(args []string) {
 // config write that needs to reach a running instance faster than
 // configSyncLoop's hourly floor: it touches apps/<acct>/<app>/config-gen.json
 // (appconfig.GenKey), which the agent's configGenLoop polls every ~3s and
-// treats a moved etag as "run SyncExec now". It never restarts a box's
-// shared edge service and never targets a bundle directly — the generation
+// treats a moved etag as "run SyncExec now" for the app's exec-backed
+// instances and "ask the root adopt pass to run now" (carlos-adopt.path) for
+// its unit-backed ones, so both shapes converge in seconds rather than one
+// waiting out the hour. It never restarts a box's shared edge service and
+// never targets a bundle directly — the generation
 // object covers every bundle an app has (default plus every environment) in
 // one touch, matching TouchGeneration's own "app granularity, not
 // per-bundle" design (generation.go).
@@ -476,7 +480,7 @@ func runEnvSync(args []string) {
 		log.Fatal(err)
 	}
 	fmt.Printf("config sync requested for %s — exec-backed instances converge within seconds; "+
-		"unit-backed routes on the next root adopt pass\n", *app)
+		"unit-backed routes within seconds too, on the root adopt pass the agent requests\n", *app)
 }
 
 const secretsUsage = `usage: carlos secrets <command>

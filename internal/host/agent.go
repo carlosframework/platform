@@ -314,9 +314,10 @@ func bounce(svc *activator.Service) func(string) error {
 // DirStore's is hex).
 const genAbsent = "\x00absent"
 
-// genPollPass is one tick of configGenLoop, split out for tests: read every
-// exec-config app's generation etag and report whether ANY moved since the
-// cache was built.
+// genPollPass is one tick of configGenLoop, split out for tests: read the
+// generation etag of every app the box can converge — exec-config apps and
+// unit-backed apps alike — and report which HALVES moved since the cache
+// was built.
 //
 // Semantics, each of which is a deliberate choice:
 //
@@ -333,9 +334,17 @@ const genAbsent = "\x00absent"
 //     created and overwritten, never deleted), but it's treated as a change
 //     too — one extra SyncExec pass is cheap, and pretending we didn't see
 //     it would be a lie about the only thing this function reports.
-//   - ONE bool for the whole pass, however many apps moved: the caller runs
-//     one SyncExec, which resolves every route itself. Per-app syncs would
-//     multiply bucket reads to deliver exactly the same files.
+//   - ONE bool PER HALF for the whole pass, however many apps moved: the
+//     caller runs one SyncExec (which resolves every route itself) and asks
+//     for at most one root adopt pass (which sweeps every unit route
+//     itself). Per-app syncs would multiply bucket reads to deliver exactly
+//     the same files, and per-app root requests would ask the same pass to
+//     run several times over.
+//   - The halves are independent: an app whose routes are all exec-backed
+//     sets execChanged alone, an all-unit app sets unitChanged alone, and an
+//     app holding both shapes at once sets both — off the SAME single read,
+//     because its whole config lives in one generation object however its
+//     routes are backed.
 //   - Apps that vanish from the route set lose their cache entries, so a
 //     re-added app is a first sight again rather than a comparison against
 //     an etag remembered from before it left (a route being re-added gets
@@ -349,11 +358,28 @@ const genAbsent = "\x00absent"
 // The cache is mutated in place — it lives across ticks in the loop, which
 // is the whole point (there is nowhere else to remember what "changed"
 // means).
-func genPollPass(ctx context.Context, routes []registry.Route, store release.Store, cache map[[2]string]string) (bool, []error) {
-	apps := appconfig.ExecConfigApps(routes)
+func genPollPass(ctx context.Context, routes []registry.Route, store release.Store, cache map[[2]string]string) (execChanged, unitChanged bool, readErrs []error) {
+	execApps := appconfig.ExecConfigApps(routes)
+	unitApps := appconfig.UnitConfigApps(routes)
+	// The poll set is the UNION, read once per app: the two sets overlap
+	// whenever an app has both route shapes, and its config is one object
+	// either way. inExec/inUnit then say which half a movement belongs to.
+	inExec := make(map[[2]string]bool, len(execApps))
+	for _, k := range execApps {
+		inExec[k] = true
+	}
+	inUnit := make(map[[2]string]bool, len(unitApps))
+	for _, k := range unitApps {
+		inUnit[k] = true
+	}
+	apps := make([][2]string, 0, len(execApps)+len(unitApps))
+	apps = append(apps, execApps...)
+	for _, k := range unitApps {
+		if !inExec[k] {
+			apps = append(apps, k)
+		}
+	}
 	live := make(map[[2]string]bool, len(apps))
-	changed := false
-	var readErrs []error
 	for _, k := range apps {
 		live[k] = true
 		_, etag, err := store.Get(ctx, appconfig.GenKey(k[0], k[1]))
@@ -367,7 +393,8 @@ func genPollPass(ctx context.Context, routes []registry.Route, store release.Sto
 		prev, seen := cache[k]
 		cache[k] = etag
 		if seen && prev != etag {
-			changed = true
+			execChanged = execChanged || inExec[k]
+			unitChanged = unitChanged || inUnit[k]
 		}
 	}
 	for k := range cache {
@@ -375,27 +402,53 @@ func genPollPass(ctx context.Context, routes []registry.Route, store release.Sto
 			delete(cache, k)
 		}
 	}
-	return changed, readErrs
+	return execChanged, unitChanged, readErrs
+}
+
+// configSyncMarker is the file configGenLoop touches to ask the ROOT adopt
+// pass to run now: carlos-adopt.path watches it (PathChanged) and starts
+// carlos-adopt.service, which owns the unit half of config delivery
+// (/etc/carlos/apps + try-restart) that this unprivileged process cannot.
+// It lives in the data dir, deliberately outside the *.config.env namespace
+// reapConfigEnv sweeps — the reaper matches that suffix alone and must go
+// on ignoring this.
+const configSyncMarker = "config-sync-requested"
+
+// requestRootSync touches the marker. The content is a timestamp only so an
+// operator reading /data can see when the last request went out; systemd
+// watches the path, not the bytes. Errors are the caller's to log and
+// swallow: a request that cannot be written costs latency, not correctness,
+// because carlos-adopt.timer's hourly pass is the floor underneath it.
+func requestRootSync(dd string) error {
+	return os.WriteFile(filepath.Join(dd, configSyncMarker),
+		[]byte(time.Now().UTC().Format(time.RFC3339)+"\n"), 0o644)
 }
 
 // configGenLoop is canaryAdoptLoop's shape applied to issue #44: a config
 // set should converge like a canary adopts — seconds, not the next hour.
-// Every ~3s it reads one small object per exec-config app (the generation
-// object every config write touches) and, on any movement, runs ONE
-// SyncExec pass for the whole tick. Spurious movement costs a pass that
-// finds nothing to write: SyncExec bounces only routes whose rendered file
+// Every ~3s it reads one small object per config-carrying app (the
+// generation object every config write touches) and, on movement, delivers
+// the halves it can: ONE SyncExec pass for the whole tick for exec-backed
+// instances, and one touch of the root-sync marker for unit-backed ones.
+// Spurious movement costs a pass that finds nothing to write: SyncExec (and
+// the root pass's appconfig.Sync) bounces only routes whose rendered file
 // actually changed, so a redundant touch can never cost a restart.
 //
 // Gated on CARLOS_SECRETS_KEY exactly as configSyncLoop is, for a reason
 // beyond convention: without the key SyncExec cannot render an app's
 // environment at all, so this loop would poll the bucket every 3 seconds
 // forever to signal no one. openDeployStore failing is the same story with
-// nothing to read.
+// nothing to read. The gate covers the unit half too, which is an accepted
+// asymmetry rather than a considered one: a box whose agent lacks the key
+// gets no fast path for its unit apps either, even though the root pass
+// that would run holds its own key. In practice both units read the same
+// /etc/carlos/host.env, so the case is theoretical — and the hourly timer
+// floor stands regardless.
 //
 // Cardinality: unlike canaryAdoptLoop, which is bounded to the deliberately
-// rare canary/* routes, this watches EVERY exec-config app on the box. That
-// is accepted knowingly — one GET of the smallest object in the bucket per
-// app per 3s, against the store canaryAdoptLoop already hits every 2s. What
+// rare canary/* routes, this watches EVERY config-carrying app on the box.
+// That is accepted knowingly — one GET of the smallest object in the bucket
+// per app per 3s, against the store canaryAdoptLoop already hits every 2s. What
 // keeps it bounded is that the pass reads generation objects only: no
 // manifests, no pointers, no per-environment resolution. All of that
 // happens inside the SyncExec a real change triggers.
@@ -407,8 +460,13 @@ func genPollPass(ctx context.Context, routes []registry.Route, store release.Sto
 //     convergence belongs to configSyncLoop's ~1min first pass, and a box
 //     coming up must not bounce every instance it has because it has never
 //     seen their etags before.
-//   - No unit-backed routes. This process cannot restart units (see
-//     RunAdopt); the root adopt path keeps that half, at its own cadence.
+//   - No unit-backed rendering or restarting. This process still writes
+//     nothing under /etc and restarts no unit (see RunAdopt): a unit app's
+//     movement only touches <dataDir>/config-sync-requested, which
+//     carlos-adopt.path relays into a root carlos-adopt.service run that
+//     does both. The relay can drop an event that lands while that service
+//     is mid-run — accepted: the next config write re-touches the marker,
+//     and the timer floor delivers within the hour regardless.
 //   - No hourly floor replaced. configSyncLoop stays exactly as it was: it
 //     catches apps written by older CLIs (no generation object at all),
 //     ticks this loop missed, and the boot-retry gap of issue #27.
@@ -435,7 +493,7 @@ func configGenLoop(reg *registry.Registry, svc *activator.Service, dd string) {
 	// One cache for the life of the process: what "changed" means is
 	// exactly "differs from the last tick that could read it".
 	cache := map[[2]string]string{}
-	log.Printf("agent: config generation loop armed (3s + jitter, exec-config apps)")
+	log.Printf("agent: config generation loop armed (3s + jitter, exec-config and unit-backed apps)")
 	for {
 		time.Sleep(3*time.Second + rand.N(time.Second))
 		routes, err := reg.List()
@@ -447,7 +505,7 @@ func configGenLoop(reg *registry.Registry, svc *activator.Service, dd string) {
 			log.Printf("agent: config generation poll: list routes: %v", err)
 			continue
 		}
-		changed, readErrs := genPollPass(ctx, routes, store, cache)
+		execChanged, unitChanged, readErrs := genPollPass(ctx, routes, store, cache)
 		if len(readErrs) > 0 {
 			// ONE line per pass, never one per app: a bucket having a bad
 			// minute would otherwise flood the journal at 20 lines a minute
@@ -455,7 +513,19 @@ func configGenLoop(reg *registry.Registry, svc *activator.Service, dd string) {
 			// the cause; they are the same cause in practice.
 			log.Printf("agent: config generation poll: %d apps unreadable: %v", len(readErrs), readErrs[0])
 		}
-		if !changed {
+		if unitChanged {
+			// Requested first and never fatal: the write is instant while
+			// syncExecSerialized can block on a serialized pass, so the root
+			// run gets to start alongside it rather than behind it. A failed
+			// marker write costs those apps the wait until
+			// carlos-adopt.timer's next hourly pass — never correctness.
+			if err := requestRootSync(dd); err != nil {
+				log.Printf("agent: request root config sync: %v", err)
+			} else {
+				log.Printf("agent: config changed for unit-backed app(s), requested root adopt pass")
+			}
+		}
+		if !execChanged {
 			continue
 		}
 		if err := syncExecSerialized(ctx, reg, store, priv, dd, svc); err != nil {

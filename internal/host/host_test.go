@@ -24,6 +24,7 @@ import (
 // must be added here (and a removed one taken out) or TestUnitsEmbedComplete
 // fails, so the embed directive and the fleet's unit set can't drift apart.
 var expectedUnits = []string{
+	"carlos-adopt.path",
 	"carlos-adopt.service",
 	"carlos-adopt.timer",
 	"carlos-app@.service",
@@ -401,6 +402,11 @@ func TestIsCanaryRoute(t *testing.T) {
 // Every timer bootstrap enables must therefore also be started, and no
 // SERVICE may be (carlos-edge needs its binary and host.env staged first —
 // bootstrap's own closing line tells the operator to start it).
+//
+// PATH units are the same trap with the same fix: an enabled-but-unstarted
+// carlos-adopt.path watches nothing until the next reboot, so the agent's
+// config-sync marker would be written to a file no one reads and unit-backed
+// apps would silently keep only the hourly floor.
 func TestSystemctlPlanArmsTimers(t *testing.T) {
 	plan := systemctlPlan(enabledUnits)
 	if len(plan) == 0 || plan[0][0] != "daemon-reload" {
@@ -423,8 +429,8 @@ func TestSystemctlPlanArmsTimers(t *testing.T) {
 		if !enabled[u] {
 			t.Errorf("%s: enabled by the plan? no — bootstrap must still enable everything it did before", u)
 		}
-		if strings.HasSuffix(u, ".timer") && !started[u] {
-			t.Errorf("%s: enabled but never started — that is exactly the bug (enable only symlinks; the timer arms at the next boot)", u)
+		if (strings.HasSuffix(u, ".timer") || strings.HasSuffix(u, ".path")) && !started[u] {
+			t.Errorf("%s: enabled but never started — that is exactly the bug (enable only symlinks; the unit arms at the next boot)", u)
 		}
 		if strings.HasSuffix(u, ".service") && started[u] {
 			t.Errorf("%s: bootstrap must not start a service — the binary and /etc/carlos/host.env may not be staged yet", u)

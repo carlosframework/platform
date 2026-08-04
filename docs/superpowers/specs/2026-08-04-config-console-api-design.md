@@ -161,8 +161,30 @@ silently (boot must not re-bounce the world; `configSyncLoop`'s ~1min first
 pass owns boot convergence). Any etag change — including absent→present —
 triggers ONE `SyncExec` pass for the tick, not one per app. Absent stays
 absent silently. Hourly `configSyncLoop` stays as the floor (old CLIs,
-missed ticks, #27's boot-retry gap). Unit-backed routes keep the root adopt
-path — the agent cannot restart units, and this spec does not try.
+missed ticks, #27's boot-retry gap).
+
+Unit-backed apps join the same fast path (amended 2026-08-04, approved).
+The poll set is the UNION of `appconfig.ExecConfigApps` and the new
+`appconfig.UnitConfigApps`, read once per app (one generation object per
+app however its routes are backed), and `genPollPass` reports two bools:
+`execChanged` runs `SyncExec` as before; `unitChanged` touches
+`<dataDir>/config-sync-requested`, which a new `carlos-adopt.path`
+(`PathChanged=/data/config-sync-requested` → `Unit=carlos-adopt.service`)
+relays into the ROOT pass that already owns the unit half — `appconfig.Sync`
+into `/etc/carlos/apps` plus try-restart. No new privileged code: the agent
+still writes nothing under `/etc` and restarts no unit; it only asks. An app
+holding both route shapes sets both halves off the one read.
+
+Two consequences, both accepted:
+
+- A `PathChanged` event landing while `carlos-adopt.service` is mid-run can
+  be lost (systemd does not queue it). The next config write re-touches the
+  marker, the exec half converged in-process regardless, and
+  `carlos-adopt.timer` delivers within the hour.
+- The loop stays gated on `CARLOS_SECRETS_KEY`, so a box whose AGENT lacks
+  the key gets no fast path for its unit apps either, even though the root
+  pass that would run holds its own key. In practice both units read the
+  same `/etc/carlos/host.env`; the timer floor stands regardless.
 
 Cardinality note: unlike canary channels this polls every exec-config app,
 but one small GET per app per 3s against the store the canary loop already
@@ -171,7 +193,9 @@ the read is the cheapest object in the bucket.
 
 ## §5 Out of scope (recorded, deliberate)
 
-- Unit-backed route fast convergence (root adopt path owns it).
+- ~~Unit-backed route fast convergence (root adopt path owns it).~~ Closed
+  by the §4 amendment above: the root adopt path still owns the delivery,
+  the agent just asks it to run now.
 - `#27` (configSyncLoop boot retry) — narrowed by this spec (the gen loop
   re-arms convergence on the next write) but not fixed by it.
 - Browser console config UI — CLI-only surface today, same as ledgers.
@@ -192,7 +216,11 @@ the read is the cheapest object in the bucket.
   order (env → console → fatal).
 - agent: the per-tick decision extracted as a pure-ish helper
   (`genPollPass`) and tested (first-sight silent, change triggers, absent
-  stays silent, one sync per tick); the loop itself stays untested by
-  convention like adoptLoop/statusLoop.
+  stays silent, one sync per tick; and per half — unit movement requests the
+  root pass only, exec movement syncs only, a both-shapes app sets both off
+  ONE read, cache pruning covers the union); the loop itself stays untested
+  by convention like adoptLoop/statusLoop. `UnitConfigApps` mirrors
+  `ExecConfigApps`' own test; the bootstrap unit-list and arm-the-timers
+  tests cover `carlos-adopt.path` being installed, enabled AND started.
 - e2e (auth_e2e_test.go pattern): login → env set → list → secrets set
   (console-served pubkey) → list names → unset → sync → gen object moved.

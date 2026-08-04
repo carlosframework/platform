@@ -31,6 +31,32 @@ func execRoute(host, acct, app string) registry.Route {
 	}
 }
 
+// unitRoute is the carlos-app@ shape appconfig.UnitConfigApps accepts: the
+// same syncable instance, backed by a systemd unit whose env file only the
+// root adopt pass can write. The agent's half of a change to one of these
+// is the marker file, never a render.
+func unitRoute(host, acct, app string) registry.Route {
+	rt := execRoute(host, acct, app)
+	rt.Backing = registry.BackingUnit
+	return rt
+}
+
+// countingStore records how many times each key was read, so a test can
+// pin that an app carrying BOTH route shapes still costs ONE generation
+// read per tick — the whole economy of the poll set being a union.
+type countingStore struct {
+	release.Store
+	gets map[string]int
+}
+
+func (c *countingStore) Get(ctx context.Context, key string) ([]byte, string, error) {
+	if c.gets == nil {
+		c.gets = map[string]int{}
+	}
+	c.gets[key]++
+	return c.Store.Get(ctx, key)
+}
+
 // genEtag reads the app's generation etag straight from the store, so a
 // test can assert the cache holds what the bucket actually reports rather
 // than a value the test made up.
@@ -74,8 +100,8 @@ func TestGenPollPassFirstSightIsSilent(t *testing.T) {
 	routes := []registry.Route{execRoute("a.example.com", "bab", "eleven")}
 	cache := map[[2]string]string{}
 
-	changed, errs := genPollPass(ctx, routes, s, cache)
-	if changed {
+	execChanged, unitChanged, errs := genPollPass(ctx, routes, s, cache)
+	if execChanged || unitChanged {
 		t.Fatal("first sight of an app must not trigger a sync (boot would re-bounce the world)")
 	}
 	if len(errs) != 0 {
@@ -94,8 +120,8 @@ func TestGenPollPassUnchangedIsSilent(t *testing.T) {
 	cache := map[[2]string]string{}
 
 	genPollPass(ctx, routes, s, cache)
-	changed, errs := genPollPass(ctx, routes, s, cache)
-	if changed {
+	execChanged, unitChanged, errs := genPollPass(ctx, routes, s, cache)
+	if execChanged || unitChanged {
 		t.Fatal("an unmoved generation etag must not trigger a sync")
 	}
 	if len(errs) != 0 {
@@ -111,9 +137,12 @@ func TestGenPollPassTouchedGenerationTriggersSync(t *testing.T) {
 	genPollPass(ctx, routes, s, cache)
 
 	touch(t, ctx, s, "bab", "eleven")
-	changed, errs := genPollPass(ctx, routes, s, cache)
-	if !changed {
+	execChanged, unitChanged, errs := genPollPass(ctx, routes, s, cache)
+	if !execChanged {
 		t.Fatal("a moved generation etag must trigger a sync")
+	}
+	if unitChanged {
+		t.Fatal("an exec-only app must never ask for a root adopt pass")
 	}
 	if len(errs) != 0 {
 		t.Fatalf("unexpected read errors: %v", errs)
@@ -122,7 +151,7 @@ func TestGenPollPassTouchedGenerationTriggersSync(t *testing.T) {
 	if got := cache[[2]string{"bab", "eleven"}]; got != want {
 		t.Fatalf("cache etag = %q, want the new %q (a stale cache would re-sync forever)", got, want)
 	}
-	if changed, _ := genPollPass(ctx, routes, s, cache); changed {
+	if execChanged, unitChanged, _ := genPollPass(ctx, routes, s, cache); execChanged || unitChanged {
 		t.Fatal("the pass after a change must be silent again")
 	}
 }
@@ -135,8 +164,8 @@ func TestGenPollPassAbsentGenerationStaysSilent(t *testing.T) {
 	cache := map[[2]string]string{}
 
 	for i := range 2 {
-		changed, errs := genPollPass(ctx, routes, s, cache)
-		if changed {
+		execChanged, unitChanged, errs := genPollPass(ctx, routes, s, cache)
+		if execChanged || unitChanged {
 			t.Fatalf("pass %d: an app with no generation object must never trigger a sync", i)
 		}
 		if len(errs) != 0 {
@@ -155,8 +184,8 @@ func TestGenPollPassAbsentToPresentTriggersSync(t *testing.T) {
 	genPollPass(ctx, routes, s, cache) // records known-absent
 
 	touch(t, ctx, s, "bab", "eleven") // the app's first ever config write
-	changed, errs := genPollPass(ctx, routes, s, cache)
-	if !changed {
+	execChanged, _, errs := genPollPass(ctx, routes, s, cache)
+	if !execChanged {
 		t.Fatal("absent -> present is the first write to an old app: it must sync")
 	}
 	if len(errs) != 0 {
@@ -176,8 +205,8 @@ func TestGenPollPassOneChangedAppSyncsOnce(t *testing.T) {
 	genPollPass(ctx, routes, s, cache)
 
 	touch(t, ctx, s, "bab", "titogo")
-	changed, errs := genPollPass(ctx, routes, s, cache)
-	if !changed {
+	execChanged, _, errs := genPollPass(ctx, routes, s, cache)
+	if !execChanged {
 		t.Fatal("one moved app in the set must report the pass as changed")
 	}
 	if len(errs) != 0 {
@@ -189,7 +218,7 @@ func TestGenPollPassOneChangedAppSyncsOnce(t *testing.T) {
 	if got, want := cache[[2]string{"bab", "eleven"}], genEtag(t, ctx, s, "bab", "eleven"); got != want {
 		t.Fatalf("unchanged app's cache = %q, want %q", got, want)
 	}
-	if changed, _ := genPollPass(ctx, routes, s, cache); changed {
+	if execChanged, _, _ := genPollPass(ctx, routes, s, cache); execChanged {
 		t.Fatal("the next pass must be silent for both apps")
 	}
 }
@@ -215,8 +244,8 @@ func TestGenPollPassDropsVanishedApps(t *testing.T) {
 	// again), not fire a sync off a remembered etag — a route being
 	// re-added already gets fresh config from the spawn path.
 	touch(t, ctx, s, "bab", "titogo")
-	changed, errs := genPollPass(ctx, both, s, cache)
-	if changed {
+	execChanged, unitChanged, errs := genPollPass(ctx, both, s, cache)
+	if execChanged || unitChanged {
 		t.Fatal("a re-added app is a first sight, not a change")
 	}
 	if len(errs) != 0 {
@@ -241,8 +270,8 @@ func TestGenPollPassReadErrorLeavesCacheAndKeepsGoing(t *testing.T) {
 	s := &failingKeyStore{Store: dir, failKey: appconfig.GenKey("bab", "eleven"), err: boom}
 	touch(t, ctx, dir, "bab", "titogo")
 
-	changed, errs := genPollPass(ctx, routes, s, cache)
-	if !changed {
+	execChanged, _, errs := genPollPass(ctx, routes, s, cache)
+	if !execChanged {
 		t.Fatal("one app failing must not stop the others being evaluated")
 	}
 	if len(errs) != 1 {
@@ -253,5 +282,107 @@ func TestGenPollPassReadErrorLeavesCacheAndKeepsGoing(t *testing.T) {
 	}
 	if got := cache[[2]string{"bab", "eleven"}]; got != elevenEtag {
 		t.Fatalf("unreadable app's cache = %q, want it untouched at %q (a cleared entry would re-fire on recovery)", got, elevenEtag)
+	}
+}
+
+func TestGenPollPassUnitFirstSightIsSilent(t *testing.T) {
+	ctx, s := genKit(t)
+	touch(t, ctx, s, "bab", "unitapp")
+	routes := []registry.Route{unitRoute("u.example.com", "bab", "unitapp")}
+	cache := map[[2]string]string{}
+
+	execChanged, unitChanged, errs := genPollPass(ctx, routes, s, cache)
+	if execChanged || unitChanged {
+		t.Fatal("first sight of a unit-backed app must not request a root pass (boot would restart every tenant)")
+	}
+	if len(errs) != 0 {
+		t.Fatalf("unexpected read errors: %v", errs)
+	}
+	want := genEtag(t, ctx, s, "bab", "unitapp")
+	if got := cache[[2]string{"bab", "unitapp"}]; got != want {
+		t.Fatalf("cache etag = %q, want the store's %q", got, want)
+	}
+}
+
+func TestGenPollPassUnitMovementRequestsRootPassOnly(t *testing.T) {
+	ctx, s := genKit(t)
+	touch(t, ctx, s, "bab", "unitapp")
+	touch(t, ctx, s, "bab", "eleven")
+	routes := []registry.Route{
+		unitRoute("u.example.com", "bab", "unitapp"),
+		execRoute("a.example.com", "bab", "eleven"),
+	}
+	cache := map[[2]string]string{}
+	genPollPass(ctx, routes, s, cache)
+
+	touch(t, ctx, s, "bab", "unitapp")
+	execChanged, unitChanged, errs := genPollPass(ctx, routes, s, cache)
+	if !unitChanged {
+		t.Fatal("a moved generation for a unit-backed app must request the root adopt pass")
+	}
+	if execChanged {
+		t.Fatal("the exec half must stay quiet: no exec-config app moved, so SyncExec would find nothing to write")
+	}
+	if len(errs) != 0 {
+		t.Fatalf("unexpected read errors: %v", errs)
+	}
+	if execChanged, unitChanged, _ := genPollPass(ctx, routes, s, cache); execChanged || unitChanged {
+		t.Fatal("the pass after a change must be silent again (a stale cache would re-touch the marker forever)")
+	}
+}
+
+func TestGenPollPassBothShapesSetBothHalvesOnOneRead(t *testing.T) {
+	ctx, dir := genKit(t)
+	touch(t, ctx, dir, "zed", "mixed")
+	// One app, two routes: the activator spawns one, systemd owns the other.
+	// Its config lives in ONE generation object, so the union must read that
+	// object once per tick and report both halves off it.
+	routes := []registry.Route{
+		execRoute("mixed-exec.example.com", "zed", "mixed"),
+		unitRoute("mixed-unit.example.com", "zed", "mixed"),
+	}
+	s := &countingStore{Store: dir}
+	cache := map[[2]string]string{}
+	genPollPass(ctx, routes, s, cache)
+
+	touch(t, ctx, dir, "zed", "mixed")
+	execChanged, unitChanged, errs := genPollPass(ctx, routes, s, cache)
+	if !execChanged || !unitChanged {
+		t.Fatalf("execChanged=%v unitChanged=%v, want both — the app has both route shapes", execChanged, unitChanged)
+	}
+	if len(errs) != 0 {
+		t.Fatalf("unexpected read errors: %v", errs)
+	}
+	if got := s.gets[appconfig.GenKey("zed", "mixed")]; got != 2 {
+		t.Fatalf("generation object read %d times over 2 ticks, want 2 — an app in both sets must cost one read per tick", got)
+	}
+}
+
+func TestGenPollPassPrunesUnitAppsToo(t *testing.T) {
+	ctx, s := genKit(t)
+	touch(t, ctx, s, "bab", "unitapp")
+	both := []registry.Route{
+		execRoute("a.example.com", "bab", "eleven"),
+		unitRoute("u.example.com", "bab", "unitapp"),
+	}
+	one := both[:1]
+	cache := map[[2]string]string{}
+	genPollPass(ctx, both, s, cache)
+
+	// The live set the cache is pruned against is the UNION: a unit app whose
+	// last route left must lose its entry exactly as an exec app does, or its
+	// remembered etag would fire a bogus root-pass request when the route
+	// comes back (adoption already delivers fresh config on the way in).
+	genPollPass(ctx, one, s, cache)
+	if _, ok := cache[[2]string{"bab", "unitapp"}]; ok {
+		t.Fatal("a unit-backed route that left the registry must leave no cache entry behind")
+	}
+	touch(t, ctx, s, "bab", "unitapp")
+	execChanged, unitChanged, errs := genPollPass(ctx, both, s, cache)
+	if execChanged || unitChanged {
+		t.Fatal("a re-added unit-backed app is a first sight, not a change")
+	}
+	if len(errs) != 0 {
+		t.Fatalf("unexpected read errors: %v", errs)
 	}
 }
