@@ -798,7 +798,7 @@
   // and hands the chain to renderGeneric on any mismatch. A consumer app that
   // publishes its own differently-shaped "roadmap" gets the generic browser,
   // not this deployment's roadmap page drawn over its data.
-  var RENDERERS = { roadmap: renderRoadmap, milestones: renderMilestones, carbon: renderCarbon };
+  var RENDERERS = { roadmap: renderRoadmap, milestones: renderMilestones, carbon: renderCarbon, contributors: renderContributors };
 
   // rendererFor is the ONE lookup into that table, and it is an own-property
   // lookup: "constructor", "toString" and "valueOf" are all valid ledger
@@ -965,7 +965,7 @@
     var history = element("h2", "", "Change history");
     var body = document.createElement("tbody");
     var parts = chainScaffold(ctx, head, body);
-    root().replaceChildren(meta, banner, source, items, history, parts.meta, historyTable(body), parts.more, parts.status);
+    root().replaceChildren(meta, banner, source, items, history, parts.meta, historyTable(body, ["Published", "Entry", "Items", "States"]), parts.more, parts.status);
 
     if (corpusPath === "") {
       items.replaceChildren(problem("The corpus this entry commits to is not addressable from this ledger, so nothing was fetched."));
@@ -985,12 +985,17 @@
     walkBatch(chainState(ctx, head, body, parts.more, parts.status, emitRoadmapRow), PAGE_SIZE);
   }
 
-  function historyTable(body) {
+  // historyTable is the change-history shell both the roadmap and the
+  // contributors view put their chain under: the same table, told what its
+  // columns are called. The two views record different things about an entry,
+  // but they record them the same way — one row per entry, newest first, each
+  // one linking the object it came from.
+  function historyTable(body, titles) {
     var wrap = element("div", "tablewrap", "");
     var table = document.createElement("table");
     var thead = document.createElement("thead");
     var headRow = document.createElement("tr");
-    ["Published", "Entry", "Items", "States"].forEach(function (title) {
+    titles.forEach(function (title) {
       headRow.appendChild(cell("th", title));
     });
     thead.appendChild(headRow);
@@ -1338,7 +1343,7 @@
     notCounted.appendChild(asText(payload.not_counted));
 
     var state = chainState(ctx, head, rows, parts.more, parts.status, emitCarbonRow);
-    state.totals = { periods: 0, sessions: 0, output: 0, fresh: 0, cache: 0, low: 0, central: 0, high: 0, whole: false };
+    state.totals = { periods: 0, sessions: 0, output: 0, fresh: 0, cache: 0, low: 0, central: 0, high: 0, whole: false, covered: 0 };
     state.strip = strip;
     renderCarbonTotals(state);
 
@@ -1381,6 +1386,13 @@
     // far the walk got, not about whether every row it passed was readable.
     if (stringOr(entry.prev_key) === "") {
       state.totals.whole = true;
+      // How many entries the walk actually passed to get here, THIS one
+      // included — walkBatch increments state.shown only after emit returns,
+      // so a raw read would be one short and would make every complete walk
+      // look truncated. Genesis is a tenant's claim (an empty prev_key), so
+      // the strongest label on the page is checked against a second claim —
+      // HEAD's own count — before it is made.
+      state.totals.covered = state.shown + 1;
     }
     var p = carbonPayload(entry.payload);
     if (p === null) {
@@ -1460,6 +1472,19 @@
       // rides a 60s cache while entries are immutable, so a reader can reach
       // genesis having summed more periods than a stale HEAD counted.
       line.appendChild(document.createTextNode("totals over the whole chain (" + t.periods + periodsWord(t.periods) + ")"));
+      // Which is exactly why a walk that came up SHORT of HEAD's count is
+      // reported rather than assumed to be a stale HEAD: "whole chain" rests
+      // on one tenant-written empty prev_key, so a chain damaged into ending
+      // early could otherwise present five periods as a lifetime figure. The
+      // page can't tell which of the two it is looking at, so it says both
+      // numbers and lets the reader see the gap. Over-counting the other way
+      // (a fresh entry a cached HEAD hasn't seen) stays silent — that one is
+      // routine, and the page's own sum is the one it stands behind.
+      if (isNumber(state.head.count) && t.covered < state.head.count) {
+        line.appendChild(document.createTextNode(" — HEAD claims "));
+        line.appendChild(asText(state.head.count));
+        line.appendChild(document.createTextNode(entriesWord(state.head.count)));
+      }
       return line;
     }
     line.appendChild(document.createTextNode("totals over the " + t.periods + periodsWord(t.periods) + " loaded so far — the chain holds "));
@@ -1530,6 +1555,228 @@
     key.appendChild(safeHref(path, "entry"));
     row.appendChild(key);
     return row;
+  }
+
+  // ---- contributors ------------------------------------------------------
+
+  // Matched as a LIST, for the same reason MILESTONE_KINDS and CARBON_BASES
+  // are: an object lookup answers yes for "constructor", "toString" and
+  // "valueOf", every one of which is a string a payload may carry — and kind
+  // reaches a CSS class name below.
+  var CONTRIBUTOR_KINDS = ["human", "ai"];
+
+  // MAX_CONTRIBUTOR_ROWS mirrors contributors.MaxContributors, the cap the
+  // generator refuses past. Like the factors cap it is a SHAPE check rather
+  // than a size limit — the write door already caps a payload at 64 KiB — and
+  // it bounds the one place on this page where a single payload becomes an
+  // unbounded number of DOM nodes.
+  var MAX_CONTRIBUTOR_ROWS = 200;
+
+  // contributorsPayload validates the whole snapshot document
+  // (internal/ledger/contributors/contributors.go's Payload): the envelope AND
+  // every row, before a single card exists. Whole, because this payload is not
+  // a summary of the page's content — it IS the content (ruling 12: a full
+  // replacement snapshot, not a diff to apply). The roadmap corpus is checked
+  // item by item as it renders, because one odd line in a 4 MiB tenant blob
+  // must not cost the reader the page; here a row that isn't a contributor
+  // means this document is not a contributors snapshot at all, and the generic
+  // browser renders it honestly as whatever it actually is.
+  function contributorsPayload(payload) {
+    if (!isRecord(payload)) {
+      return null;
+    }
+    if (typeof payload.updated_at !== "string" || payload.updated_at === "") {
+      return null;
+    }
+    if (typeof payload.repo !== "string" || payload.repo === "") {
+      return null;
+    }
+    if (typeof payload.metric !== "string" || payload.metric === "") {
+      return null;
+    }
+    if (!Array.isArray(payload.contributors) || payload.contributors.length > MAX_CONTRIBUTOR_ROWS) {
+      return null;
+    }
+    var i;
+    for (i = 0; i < payload.contributors.length; i++) {
+      if (contributorRow(payload.contributors[i]) === null) {
+        return null;
+      }
+    }
+    return payload;
+  }
+
+  // contributorRow validates one person's row: every field the card renders,
+  // checked for the type it is rendered as. bio and url are TYPED rather than
+  // required — a contributor with no profile text, or none this page is willing
+  // to link, is a normal row and not a broken one — while commits is a finite
+  // number because it is printed as a count.
+  //
+  // The published portrait URL is not read here, or anywhere else in this file
+  // (ruling 19). A privacy ledger that fetched a third-party image to draw a
+  // face would hand every reader's IP address and user agent to another host;
+  // never naming that field is the version of the promise a grep can hold.
+  //
+  // The hidden flag is not read either. The generator drops such a row from the
+  // list entirely rather than publishing it flagged (ruling 16), so honouring
+  // it here would be a page-side skip that put the visible card count at odds
+  // with the payload the reader can open in one more click.
+  function contributorRow(row) {
+    if (!isRecord(row)) {
+      return null;
+    }
+    if (typeof row.id !== "string" || row.id === "") {
+      return null;
+    }
+    if (typeof row.kind !== "string" || CONTRIBUTOR_KINDS.indexOf(row.kind) === -1) {
+      return null;
+    }
+    if (typeof row.name !== "string" || row.name === "") {
+      return null;
+    }
+    if (typeof row.bio !== "string" || typeof row.url !== "string") {
+      return null;
+    }
+    if (!isNumber(row.commits)) {
+      return null;
+    }
+    return row;
+  }
+
+  function renderContributors(ctx, head) {
+    typedHead(ctx, head, contributorsPayload, function (payload) {
+      contributorsView(ctx, head, payload);
+    });
+  }
+
+  function contributorsWord(count) {
+    return count === 1 ? " contributor" : " contributors";
+  }
+
+  function commitsWord(count) {
+    return count === 1 ? " commit" : " commits";
+  }
+
+  // contributorsView: the head entry's payload IS the current list, so everyone
+  // on this page arrives in the one fetch typedHead already made — no walk is
+  // spent on the page's main content. The chain below it is the record of how
+  // that list changed, paged 25 at a time through the same scaffold every other
+  // view walks with.
+  function contributorsView(ctx, head, payload) {
+    var people = payload.contributors;
+
+    var meta = element("p", "chain-meta", "");
+    meta.replaceChildren(
+      document.createTextNode("updated "),
+      asText(payload.updated_at),
+      document.createTextNode(" · "),
+      asText(people.length),
+      document.createTextNode(contributorsWord(people.length) + " · metric "),
+      asText(payload.metric),
+      document.createTextNode(" · repos "),
+      asText(payload.repo)
+    );
+
+    // The standing line. A page that names people owes them the sentence that
+    // says how to stop being named on it, in the same place every time.
+    var standing = element("p", "banner", "Names, links and biographies are public GitHub identity, published by the person they describe. Anyone listed can remove themselves; a hidden contributor appears nowhere in this feed.");
+
+    var cards = element("div", "people", "");
+    if (people.length === 0) {
+      cards.appendChild(note("This snapshot lists nobody."));
+    } else {
+      people.forEach(function (c) {
+        cards.appendChild(contributorCard(c));
+      });
+    }
+
+    var history = element("h2", "", "Change history");
+    var body = document.createElement("tbody");
+    var parts = chainScaffold(ctx, head, body);
+    root().replaceChildren(
+      meta, standing, cards, history, parts.meta,
+      historyTable(body, ["Appended", "Entry", "Contributors", "Updated"]),
+      parts.more, parts.status
+    );
+    walkBatch(chainState(ctx, head, body, parts.more, parts.status, emitContributorsRow), PAGE_SIZE);
+  }
+
+  // contributorCard: one person, drawn entirely out of letters and CSS. The
+  // disc is the name's own initials, which is how this page carries a
+  // face-shaped thing beside every name while making no request to anyone.
+  function contributorCard(c) {
+    var card = element("article", "person", "");
+    var mark = initials(c.name);
+    if (mark !== "") {
+      card.appendChild(element("span", "person-initials", mark));
+    }
+
+    var body = element("div", "person-body", "");
+    var name = element("p", "person-name", "");
+    // The one way a contributor's own link becomes clickable. A row with no
+    // url renders its name as inert text rather than as a dead link — the
+    // reader still sees exactly what the ledger said.
+    name.appendChild(safeHref(c.url, c.name));
+    body.appendChild(name);
+
+    var facts = element("p", "person-facts", "");
+    // kind reaches a class name, which is why contributorRow allowlists it
+    // rather than merely typing it. Which contributions were made by a person
+    // and which by a model is the fact this ledger exists to publish (ruling
+    // 15), so it is a chip on the card and not a footnote.
+    facts.appendChild(element("span", "chip chip-who chip-who-" + c.kind, c.kind));
+    var commits = element("span", "person-commits", "");
+    commits.appendChild(asText(c.commits));
+    commits.appendChild(document.createTextNode(commitsWord(c.commits)));
+    facts.appendChild(commits);
+    body.appendChild(facts);
+
+    // An absent bio is not an unknown one — plenty of people write none — so
+    // nothing is drawn for it.
+    if (c.bio !== "") {
+      body.appendChild(element("p", "person-bio", c.bio));
+    }
+    card.appendChild(body);
+    return card;
+  }
+
+  // initials takes the first letter of each of the first two words of a name,
+  // by CODE POINT rather than by charAt: a name whose first character lives
+  // outside the basic plane would otherwise be cut in half and drawn as a
+  // replacement character. A name this page can take no letter from yields ""
+  // and simply gets no disc — an empty circle beside a name is chrome that says
+  // nothing.
+  function initials(name) {
+    if (typeof name !== "string") {
+      return "";
+    }
+    var words = name.split(/\s+/);
+    var out = "";
+    var i;
+    for (i = 0; i < words.length && out.length < 2; i++) {
+      if (words[i] === "") {
+        continue;
+      }
+      out += String.fromCodePoint(words[i].codePointAt(0));
+    }
+    return out.toUpperCase();
+  }
+
+  // emitContributorsRow: one row per accrual — when it was appended, which
+  // entry it is, how many people it listed, and what that snapshot claimed as
+  // its own update time. An entry whose payload isn't a contributors snapshot
+  // keeps em-dashes in those two cells rather than vanishing: the entry is in
+  // the chain either way, and the chain is the record.
+  function emitContributorsRow(state, entry, at, path) {
+    var p = contributorsPayload(entry.payload);
+    var short = sha12(at.sha);
+    var tr = document.createElement("tr");
+    tr.appendChild(cell("td", asText(entry.ts)));
+    tr.appendChild(cell("td", short === null ? emDash() : safeHref(path, short)));
+    tr.appendChild(cell("td", p === null ? emDash() : asText(p.contributors.length)));
+    tr.appendChild(cell("td", p === null ? emDash() : asText(p.updated_at)));
+    state.list.appendChild(tr);
+    return true;
   }
 
   // renderVerify prints the exact command for THIS host, built from location
