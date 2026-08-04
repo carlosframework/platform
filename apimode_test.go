@@ -11,6 +11,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -24,7 +25,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/carlosframework/platform/internal/console"
 	"github.com/carlosframework/platform/internal/edge"
 	"github.com/carlosframework/platform/internal/ledger"
 	"github.com/carlosframework/platform/internal/ledger/carbon"
@@ -4400,16 +4400,64 @@ func (failingWriter) Write(p []byte) (int, error) {
 	return 0, fmt.Errorf("failingWriter: simulated write failure")
 }
 
-// TestChainVerificationFailedMsgMatchesConsole (review IMPORTANT 1a):
-// apimode.go's chainVerificationFailedMsg IS console.ChainVerificationFailedMsg
-// — a const-to-const reference, not a second copy of the sentence, so the
-// two can never drift apart at runtime. This test documents that fact and
-// would fail to COMPILE (not just fail to pass) if a future edit ever broke
-// the reference and reintroduced a second literal.
-func TestChainVerificationFailedMsgMatchesConsole(t *testing.T) {
-	if chainVerificationFailedMsg != console.ChainVerificationFailedMsg {
-		t.Fatalf("chainVerificationFailedMsg = %q, want console.ChainVerificationFailedMsg = %q",
-			chainVerificationFailedMsg, console.ChainVerificationFailedMsg)
+// TestChainVerificationMessageHasOneDefinition (review IMPORTANT 1a, carried
+// into Plan 4 Task 1): the sentence the console sends and the CLI matches
+// exists as ONE string literal, in internal/ledger, and everything else
+// references that constant.
+//
+// It lives in internal/ledger rather than internal/console because Plan 4
+// adds a third console-API-reading consumer, and the CLI→console import edge
+// existed for nothing but this one string: a command-line binary importing
+// the whole web console to learn a sentence is an import edge that will
+// eventually carry something heavier. ledger is the package both sides
+// already depend on for ErrChain, which is the very error this sentence
+// describes.
+//
+// The check is over the source itself, not over two constants compared at
+// runtime, because the failure mode being prevented is a SECOND literal
+// appearing — a copy that compiles fine, passes an equality test that never
+// mentions it, and drifts by one character the day someone rewords the
+// console's copy.
+func TestChainVerificationMessageHasOneDefinition(t *testing.T) {
+	if chainVerificationFailedMsg != ledger.ChainVerificationFailedMsg {
+		t.Fatalf("chainVerificationFailedMsg = %q, want ledger.ChainVerificationFailedMsg = %q",
+			chainVerificationFailedMsg, ledger.ChainVerificationFailedMsg)
+	}
+
+	const wantHome = "internal/ledger/ledger.go"
+	var found []string
+	err := filepath.WalkDir(".", func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			switch d.Name() {
+			case ".git", "node_modules", "vendor":
+				return fs.SkipDir
+			}
+			return nil
+		}
+		// _test.go files are exempt: this one has to contain the sentence to
+		// look for it, and a test that pins published wording is the place a
+		// reword is argued, not a second definition.
+		if !strings.HasSuffix(p, ".go") || strings.HasSuffix(p, "_test.go") {
+			return nil
+		}
+		body, err := os.ReadFile(p)
+		if err != nil {
+			return err
+		}
+		if strings.Contains(string(body), ledger.ChainVerificationFailedMsg) {
+			found = append(found, filepath.ToSlash(p))
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(found) != 1 || found[0] != wantHome {
+		t.Fatalf("the chain-verification sentence is written out in %v, want exactly [%s] — every other user must reference ledger.ChainVerificationFailedMsg",
+			found, wantHome)
 	}
 }
 

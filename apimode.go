@@ -31,7 +31,6 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/carlosframework/platform/internal/console"
 	"github.com/carlosframework/platform/internal/ledger"
 	"github.com/carlosframework/platform/internal/ledger/milestones"
 )
@@ -190,7 +189,7 @@ func notFoundErr() error {
 	return errors.New("not found: check -account and -app, and that your token's address is a member")
 }
 
-// chainVerificationFailedMsg IS console.ChainVerificationFailedMsg — not a
+// chainVerificationFailedMsg IS ledger.ChainVerificationFailedMsg — not a
 // second copy of the sentence, but the same constant expression, so a
 // producer/consumer drift is a compile error rather than a silently
 // unmatched string comparison at runtime. This client never sees the
@@ -201,7 +200,11 @@ func notFoundErr() error {
 // unknown-line wording) can tell chain corruption from an unreachable
 // console the same way a direct-Walk caller (ledger verify) already can,
 // via errors.Is.
-const chainVerificationFailedMsg = console.ChainVerificationFailedMsg
+//
+// It reads from internal/ledger rather than internal/console (Plan 4 Task 1):
+// the console package is the whole web server, and this CLI imported it for
+// this sentence and nothing else.
+const chainVerificationFailedMsg = ledger.ChainVerificationFailedMsg
 
 // chainVerificationFailedErr wraps chainVerificationFailedMsg with
 // ledger.ErrChain the way noLedgerHeadErrWithName (above) wraps

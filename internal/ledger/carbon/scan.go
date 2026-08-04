@@ -279,7 +279,20 @@ func trimLine(line []byte) []byte {
 // Sum totals an inclusive day range. Sessions is the size of the UNION of
 // the range's session sets, not the sum of per-day counts: one session that
 // ran across midnight is one session, and adding the days would publish two.
+//
+// WARNING: the range test below is a LEXICOGRAPHIC string comparison. That is
+// exact for zero-padded YYYY-MM-DD — and meaningless for anything else, which
+// is why p is validated here rather than trusted. An invalid period yields a
+// ZERO Usage, including a zero SkippedLines: nothing was summed, so there is
+// no total to qualify, and a caller that skipped Period.Valid() gets an
+// obviously-empty answer instead of whatever happened to sort inside a
+// garbage bound. Sum has no error to return by design — every publishing path
+// calls Valid() first and reports its own message — so this is the shape the
+// refusal has to take.
 func (s *Scan) Sum(p Period) Usage {
+	if err := p.Valid(); err != nil {
+		return Usage{}
+	}
 	u := Usage{SkippedLines: s.SkippedLines}
 	sessions := map[string]struct{}{}
 	for date, d := range s.Days {

@@ -57,15 +57,6 @@ func (s *Server) ledgerWriteAllowed(w http.ResponseWriter, addr string) bool {
 	return true
 }
 
-// ChainVerificationFailedMsg is the exact 500 body ledgerStoreError sends
-// when errors.Is(err, ledger.ErrChain) — a chain that answered and answered
-// wrong. Exported so the console-API CLIENT (apimode.go, which only ever
-// sees this JSON body and never the typed Go error that produced it) can
-// pin its own re-wrapping to the SAME string a producer/consumer test
-// checks byte-for-byte, rather than two copies of this sentence drifting
-// apart silently.
-const ChainVerificationFailedMsg = "this ledger's chain failed verification — its stored bytes do not match what the chain claims"
-
 // ledgerStoreError answers a failure that is NOT the caller's fault. Two
 // things matter here. First, contention is retry-worthy and a broken bucket
 // is not, so they must not share a status: a 503 tells a CLI to try again,
@@ -84,8 +75,10 @@ func (s *Server) ledgerStoreError(w http.ResponseWriter, what string, err error)
 	// their own app's chain is entitled to know that this is corruption and
 	// not an unreachable bucket, because the two need opposite reactions.
 	// Named without a key, a sha or a bucket: the log above has those.
+	// The sentence itself lives in internal/ledger, next to the ErrChain it
+	// describes, so the CLI can match it without importing this package.
 	if errors.Is(err, ledger.ErrChain) {
-		jsonError(w, http.StatusInternalServerError, ChainVerificationFailedMsg)
+		jsonError(w, http.StatusInternalServerError, ledger.ChainVerificationFailedMsg)
 		return
 	}
 	jsonError(w, http.StatusInternalServerError, "could not reach the ledger store")
