@@ -1,0 +1,62 @@
+[
+  {
+    "sha": "1111111111111111111111111111111111aaaa",
+    "commit": {
+      "author": { "name": "Paul Campbell", "email": "paulca@example.com", "date": "2026-08-01T09:00:00Z" },
+      "committer": { "name": "Paul Campbell", "email": "paulca@example.com", "date": "2026-08-01T09:00:00Z" },
+      "message": "cli: carlos ledger — append/head/list/publish/blob via the console API"
+    },
+    "author": { "login": "paulca", "id": 1001, "type": "User", "site_admin": false },
+    "committer": { "login": "paulca", "id": 1001, "type": "User", "site_admin": false }
+  },
+  {
+    "sha": "2222222222222222222222222222222222bbbb",
+    "commit": {
+      "author": { "name": "Paul Campbell", "email": "paulca@example.com", "date": "2026-08-02T10:00:00Z" },
+      "committer": { "name": "Paul Campbell", "email": "paulca@example.com", "date": "2026-08-02T10:00:00Z" },
+      "message": "ledger: carbon accrue — per-source watermark, overlap refusal\n\nCo-Authored-By: Claude Fable 5 <noreply@anthropic.com>"
+    },
+    "author": { "login": "paulca", "id": 1001, "type": "User", "site_admin": false },
+    "committer": { "login": "paulca", "id": 1001, "type": "User", "site_admin": false }
+  },
+  {
+    "sha": "3333333333333333333333333333333333cccc",
+    "commit": {
+      "author": { "name": "Paul Campbell", "email": "paulca@example.com", "date": "2026-08-02T11:00:00Z" },
+      "committer": { "name": "Paul Campbell", "email": "paulca@example.com", "date": "2026-08-02T11:00:00Z" },
+      "message": "console: rate-limit ledger writes, delimiter-aware listing\n\nCo-authored-by: Claude Opus 5 <noreply@anthropic.com>"
+    },
+    "author": { "login": "paulca", "id": 1001, "type": "User", "site_admin": false },
+    "committer": { "login": "paulca", "id": 1001, "type": "User", "site_admin": false }
+  },
+  {
+    "sha": "4444444444444444444444444444444444dddd",
+    "commit": {
+      "author": { "name": "Paul Campbell", "email": "paulca@example.com", "date": "2026-08-03T12:00:00Z" },
+      "committer": { "name": "Paul Campbell", "email": "paulca@example.com", "date": "2026-08-03T12:00:00Z" },
+      "message": "status: ledger pages, typed-renderer dispatch\n\nSquashed from two commits, both by the same model.\n\nCo-Authored-By: Claude Sonnet 5 <noreply@anthropic.com>\nCo-Authored-By: Claude Sonnet 5 <noreply@anthropic.com>"
+    },
+    "author": { "login": "paulca", "id": 1001, "type": "User", "site_admin": false },
+    "committer": { "login": "paulca", "id": 1001, "type": "User", "site_admin": false }
+  },
+  {
+    "sha": "5555555555555555555555555555555555eeee",
+    "commit": {
+      "author": { "name": "dependabot[bot]", "email": "support@github.com", "date": "2026-08-01T08:00:00Z" },
+      "committer": { "name": "dependabot[bot]", "email": "support@github.com", "date": "2026-08-01T08:00:00Z" },
+      "message": "chore: bump golang.org/x/net"
+    },
+    "author": { "login": "dependabot[bot]", "id": 49699333, "type": "Bot", "site_admin": false },
+    "committer": { "login": "web-flow", "id": 19864447, "type": "User", "site_admin": false }
+  },
+  {
+    "sha": "6666666666666666666666666666666666ffff",
+    "commit": {
+      "author": { "name": "Someone Departed", "email": "octocat@example.com", "date": "2026-07-15T08:00:00Z" },
+      "committer": { "name": "Someone Departed", "email": "octocat@example.com", "date": "2026-07-15T08:00:00Z" },
+      "message": "docs: fix typo in README"
+    },
+    "author": null,
+    "committer": null
+  }
+]

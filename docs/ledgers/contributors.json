@@ -1,0 +1,8 @@
+{
+  "schema": 1,
+  "contributors": [
+    { "id": "ai:claude-fable-5", "bio": "Anthropic's Claude Fable 5 model, contributing via Claude Code.", "url": "https://claude.com/claude-code" },
+    { "id": "ai:claude-opus-5", "bio": "Anthropic's Claude Opus 5 model, contributing via Claude Code.", "url": "https://claude.com/claude-code" },
+    { "id": "ai:claude-sonnet-5", "bio": "Anthropic's Claude Sonnet 5 model, contributing via Claude Code.", "url": "https://claude.com/claude-code" }
+  ]
+}
