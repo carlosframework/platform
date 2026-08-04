@@ -866,7 +866,9 @@ p := status.Probes{
 - [ ] **Step 5: Run tests** — `go test ./internal/host/ -count=1` → PASS.
 - [ ] **Step 6: Full gate + commit** — `host: raw metric probes (mem/load/disk/release/tunnel) into the heartbeat Box`.
 
----### Task 7: Render metrics + staleness — console fleet view and `carlos status -live`
+---
+
+### Task 7: Render metrics + staleness — console fleet view and `carlos status -live`
 
 **Files:**
 - Modify: `internal/status/fleet.go` (export a box loader), `internal/console/view.go` + `internal/console/server.go` (fleet view, anchor `view.go:344` FleetView / `server.go:961` handleFleet — read both first), `cli.go` (RunStatus ~line 1587, statusUsage ~line 1568)
