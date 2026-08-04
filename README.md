@@ -76,9 +76,11 @@ Clicking it while signed in as that address creates the membership.
 defaulting to `ops`:
 
     carlos auth login -console https://platform.carlosframework.com
-    carlos accounts create -name Kass        # you own it
-    carlos accounts create -name Kass -owner paul@keymail.dev   # headless
+    carlos accounts create -name kass        # you own it
+    carlos accounts create -name kass -owner paul@keymail.dev   # headless
     carlos accounts list                     # sqid, name, app count
+    carlos apps create -account kass -app blog   # claim the name (rate limited;
+                                             # the console's New app form is not)
     carlos ship -account kass -app blog ...
     carlos add -account kass -app blog blog.example.com
 
@@ -135,7 +137,7 @@ long-lived token sitting on a box is a standing credential nobody is watching.
 Name the owner outright instead — it needs no identity of its own and takes
 precedence over any logged-in one:
 
-    carlos accounts create -name Kass -owner paul@keymail.dev
+    carlos accounts create -name kass -owner paul@keymail.dev
 
 Either way an owner is named. `carlos accounts create` **refuses** with no
 login and no `-owner`: an account with no owner materializes into the console
