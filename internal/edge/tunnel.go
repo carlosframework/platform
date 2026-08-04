@@ -19,11 +19,26 @@ import (
 	"sync"
 	"time"
 
+	"golang.org/x/net/http/httpguts"
 	"golang.org/x/net/http2"
 )
 
 const (
 	tunnelRegisterPath = "/register"
+	// tunnelUpgradeProto is the wire contract the host dialer codes against:
+	//
+	//	GET /register
+	//	Authorization: Bearer <token>
+	//	Carlos-Tunnel-Name: <name>
+	//	Connection: Upgrade
+	//	Upgrade: carlos-tunnel/1
+	//
+	// The dialer MUST also pin NextProtos to {"http/1.1"} on its TLS config.
+	// The edge's 443 listener advertises h2, and a dialer that lets ALPN pick
+	// it authenticates fine and then dies on "hijack unsupported": HTTP/2
+	// response writers are not http.Hijacker, and hijacking is how this
+	// handshake gets the raw conn. The h2 session begins only AFTER the 101,
+	// on that raw conn, with the roles inverted.
 	tunnelUpgradeProto = "carlos-tunnel/1"
 	// tunnelPingEvery / tunnelPingTimeout bound how long a half-dead channel
 	// can look connected: a failed or timed-out ping tears it down, the host
@@ -86,6 +101,19 @@ func (h *TunnelHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// value into a channel that answers to "Authorization: Bearer ".
 	if name == "" || !ok || want == "" || subtle.ConstantTimeCompare([]byte(token), []byte(want)) != 1 {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+	// Wire-contract gate, deliberately AFTER auth: an unauthenticated caller
+	// gets 401 whatever it sends, so probing cannot discover which protocols
+	// this endpoint speaks. Checking it at all is what keeps a version skew
+	// diagnosable — without it we would answer "101 carlos-tunnel/1" to a
+	// client that never asked, and a future carlos-tunnel/2 host would see a
+	// mystery h2-preface failure instead of a refusal naming the version.
+	// Connection is matched token-wise and Upgrade case-insensitively, both
+	// per RFC 7230; the version suffix is what must match exactly.
+	if !httpguts.HeaderValuesContainsToken(r.Header["Connection"], "Upgrade") ||
+		!strings.EqualFold(strings.TrimSpace(r.Header.Get("Upgrade")), tunnelUpgradeProto) {
+		http.Error(w, "expected Connection: Upgrade with Upgrade: "+tunnelUpgradeProto, http.StatusBadRequest)
 		return
 	}
 	hj, ok := w.(http.Hijacker)
