@@ -25,6 +25,7 @@ import (
 
 	"github.com/carlosframework/platform/internal/edge"
 	"github.com/carlosframework/platform/internal/ledger"
+	"github.com/carlosframework/platform/internal/ledger/carbon"
 	"github.com/carlosframework/platform/internal/ledger/milestones"
 	"github.com/carlosframework/platform/internal/ledger/roadmap"
 	"github.com/carlosframework/platform/internal/release"
@@ -2923,4 +2924,536 @@ func TestLedgerEntriesMaxFollowsTheByteBudget(t *testing.T) {
 	if ledgerEntriesMax != ledger.MaxWalkBytes+1<<20 {
 		t.Fatalf("ledgerEntriesMax = %d, want the byte budget plus 1 MiB of envelope", ledgerEntriesMax)
 	}
+}
+
+// ---- Task 3: carlos ledger carbon accrue ----
+
+const testCarbonSource = "ada-stargazing"
+
+// setCarbonSourceEnv pins the source label to a fixed, known value so a test
+// can seed a fake chain with "this source's" own periods — carbon.SourceLabel
+// reads $CARLOS_LEDGER_SOURCE before ever touching a salt file.
+func setCarbonSourceEnv(t *testing.T) {
+	t.Helper()
+	t.Setenv("CARLOS_LEDGER_SOURCE_FILE", filepath.Join(t.TempDir(), "ledger-source"))
+	t.Setenv("CARLOS_LEDGER_SOURCE", testCarbonSource)
+}
+
+// writeCarbonTranscriptLine writes one minimal assistant-message JSONL line
+// at path, creating parent directories, and stamps the file's mtime to
+// day+10:00 UTC.
+func writeCarbonTranscriptLine(t *testing.T, path, day, sessionID, msgID string, outputTokens int64) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	line := fmt.Sprintf(`{"type":"assistant","timestamp":%q,"sessionId":%q,"message":{"id":%q,"usage":{"input_tokens":5,"output_tokens":%d,"cache_creation_input_tokens":2,"cache_read_input_tokens":3}}}`+"\n",
+		day+"T10:00:00Z", sessionID, msgID, outputTokens)
+	if err := os.WriteFile(path, []byte(line), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	when, err := time.Parse("2006-01-02", day)
+	if err != nil {
+		t.Fatal(err)
+	}
+	when = when.Add(10 * time.Hour)
+	if err := os.Chtimes(path, when, when); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// mustCarbonPayload builds and marshals a valid carbon payload for seeding a
+// fake chain in tests, failing the test on any BuildPayload error.
+func mustCarbonPayload(t *testing.T, start, end, source string, outputTokens int64) json.RawMessage {
+	t.Helper()
+	p, err := carbon.BuildPayload(
+		carbon.Usage{Sessions: 1, OutputTokens: outputTokens, FreshInputTokens: 10, CacheReadTokens: 10},
+		carbon.Period{Start: start, End: end}, source, carbon.BasisMeasured, "")
+	if err != nil {
+		t.Fatalf("mustCarbonPayload(%s..%s, %s): %v", start, end, source, err)
+	}
+	b, err := json.Marshal(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+// fakeCarbonLedger is a minimal, stateful in-memory carbon chain — the same
+// shape as fakeMilestonesLedger, generalized to accept pre-seeded entries so
+// watermark and overlap tests can set up "this source already published X"
+// without a real accrue run.
+type fakeCarbonLedger struct {
+	mu       sync.Mutex
+	entries  []ledger.Step
+	appended []string // raw payload JSON, one per successful append through the handler
+}
+
+func newFakeCarbonLedger(t *testing.T, seedPayloads ...json.RawMessage) *fakeCarbonLedger {
+	t.Helper()
+	f := &fakeCarbonLedger{}
+	for _, p := range seedPayloads {
+		f.appendRaw(p)
+	}
+	return f
+}
+
+func (f *fakeCarbonLedger) appendRaw(payload json.RawMessage) ledger.Step {
+	var prevKey, prevSHA string
+	if len(f.entries) > 0 {
+		last := f.entries[len(f.entries)-1]
+		prevKey, prevSHA = last.Key, last.SHA256
+	}
+	e := ledger.Entry{
+		Schema: ledger.Schema, Ledger: carbonLedgerName, Writer: "vicky@keymail.dev",
+		TS: time.Now().UTC().Format(time.RFC3339), Payload: payload,
+		PrevKey: prevKey, PrevSHA256: prevSHA,
+	}
+	eb, _ := json.Marshal(e)
+	sha := ledger.SHA256Hex(eb)
+	key := ledger.EntryKey(apiTestAccount, "platform", carbonLedgerName, e.TS, sha)
+	step := ledger.Step{Key: key, SHA256: sha, Entry: e}
+	f.entries = append(f.entries, step)
+	return step
+}
+
+func (f *fakeCarbonLedger) handler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /api/cli/apps/"+apiTestAccount+"/platform/ledgers/carbon/head", func(w http.ResponseWriter, r *http.Request) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		if len(f.entries) == 0 {
+			http.NotFound(w, r)
+			return
+		}
+		last := f.entries[len(f.entries)-1]
+		json.NewEncoder(w).Encode(ledger.Head{
+			Schema: ledger.Schema, HeadKey: last.Key, HeadSHA256: last.SHA256, Count: len(f.entries),
+		})
+	})
+	mux.HandleFunc("GET /api/cli/apps/"+apiTestAccount+"/platform/ledgers/carbon/entries", func(w http.ResponseWriter, r *http.Request) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		if len(f.entries) == 0 {
+			http.NotFound(w, r)
+			return
+		}
+		steps := make([]ledger.Step, 0, len(f.entries))
+		for i := len(f.entries) - 1; i >= 0; i-- {
+			steps = append(steps, f.entries[i])
+		}
+		json.NewEncoder(w).Encode(map[string]any{"entries": steps, "next": nil, "count": len(steps)})
+	})
+	mux.HandleFunc("POST /api/cli/apps/"+apiTestAccount+"/platform/ledgers/carbon/append", func(w http.ResponseWriter, r *http.Request) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		var body struct {
+			Payload json.RawMessage `json:"payload"`
+		}
+		b, _ := io.ReadAll(r.Body)
+		json.Unmarshal(b, &body)
+		f.appendRaw(body.Payload)
+		f.appended = append(f.appended, string(body.Payload))
+		json.NewEncoder(w).Encode(map[string]any{"count": len(f.entries), "sha256": f.entries[len(f.entries)-1].SHA256})
+	})
+	return mux
+}
+
+// TestRunLedgerCarbonAccrueRequiresApp: -app names which app's chain this
+// is, and there is no default — refused BEFORE resolving a source label or
+// a session, asserted in a subprocess for log.Fatal's own reason
+// (TestRunLedgerMilestonesAccrueRequiresApp).
+func TestRunLedgerCarbonAccrueRequiresApp(t *testing.T) {
+	if os.Getenv("CARLOS_TEST_LEDGER_CARBON_NO_APP") == "1" {
+		runLedgerCarbonAccrue([]string{})
+		return
+	}
+	cmd := exec.Command(os.Args[0], "-test.run=TestRunLedgerCarbonAccrueRequiresApp", "-test.v")
+	cmd.Env = append(os.Environ(), "CARLOS_TEST_LEDGER_CARBON_NO_APP=1")
+	out, err := cmd.CombinedOutput()
+	if err == nil {
+		t.Fatalf("carbon accrue with no -app succeeded; output:\n%s", out)
+	}
+	if !strings.Contains(string(out), "usage: carlos ledger carbon accrue -app") {
+		t.Fatalf("output = %s, want the usage line naming -app", out)
+	}
+	if strings.Contains(string(out), "carlos auth login") {
+		t.Fatalf("output = %s, want the -app refusal, not a session error", out)
+	}
+}
+
+// TestCarbonAccrueDryRunWritesNothing: -dry-run reads the chain and local
+// transcripts and prints the row, but the append door must never be called.
+func TestCarbonAccrueDryRunWritesNothing(t *testing.T) {
+	useTempCredentials(t)
+	clearDeploymentEnv(t)
+	setCarbonSourceEnv(t)
+
+	dir := t.TempDir()
+	writeCarbonTranscriptLine(t, filepath.Join(dir, "proj", "s1.jsonl"), "2026-07-01", "sess-1", "msg-1", 1000)
+
+	fake := newFakeCarbonLedger(t)
+	ts := httptest.NewServer(fake.handler())
+	defer ts.Close()
+	loginTo(t, ts.URL, "vicky@keymail.dev")
+
+	buf := captureStdout(t)
+	runLedgerCarbonAccrue([]string{
+		"-app", "platform", "-account", apiTestAccount,
+		"-transcripts", dir, "-from", "2026-07-01", "-to", "2026-07-01", "-dry-run",
+	})
+	out := buf.String()
+
+	if len(fake.appended) != 0 {
+		t.Fatalf("append door called under -dry-run: %v", fake.appended)
+	}
+	if !strings.Contains(out, "-dry-run:") {
+		t.Fatalf("stdout = %q, want the dry-run summary line", out)
+	}
+	if !strings.Contains(out, "2026-07-01..2026-07-01") {
+		t.Fatalf("stdout = %q, want the printed row to name the period", out)
+	}
+}
+
+// TestCarbonAccrueContinuesFromThisSourcesWatermark: with no -from, the next
+// period_start is the day after THIS source's newest already-published
+// period_end (NextStart) — not the day the operator happens to run on.
+func TestCarbonAccrueContinuesFromThisSourcesWatermark(t *testing.T) {
+	useTempCredentials(t)
+	clearDeploymentEnv(t)
+	setCarbonSourceEnv(t)
+
+	dir := t.TempDir()
+	writeCarbonTranscriptLine(t, filepath.Join(dir, "proj", "s1.jsonl"), "2026-07-28", "sess-1", "msg-1", 500)
+
+	fake := newFakeCarbonLedger(t, mustCarbonPayload(t, "2026-07-25", "2026-07-27", testCarbonSource, 42))
+	ts := httptest.NewServer(fake.handler())
+	defer ts.Close()
+	loginTo(t, ts.URL, "vicky@keymail.dev")
+
+	buf := captureStdout(t)
+	runLedgerCarbonAccrue([]string{
+		"-app", "platform", "-account", apiTestAccount,
+		"-transcripts", dir, "-to", "2026-07-28", "-yes",
+	})
+	out := buf.String()
+
+	if len(fake.appended) != 1 {
+		t.Fatalf("appended %d entries, want 1: %v", len(fake.appended), fake.appended)
+	}
+	var got carbon.Payload
+	if err := json.Unmarshal([]byte(fake.appended[0]), &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.PeriodStart != "2026-07-28" || got.PeriodEnd != "2026-07-28" {
+		t.Fatalf("appended period = %s..%s, want 2026-07-28..2026-07-28 (the day after the watermark's 2026-07-27)", got.PeriodStart, got.PeriodEnd)
+	}
+	if !strings.Contains(out, "appended carbon 2026-07-28..2026-07-28") {
+		t.Fatalf("stdout = %q, want the appended summary line", out)
+	}
+}
+
+// TestCarbonAccrueIgnoresAnotherSourcesWatermark: a period published by a
+// DIFFERENT source must never move THIS source's watermark — ruling 5. At
+// genesis for this source, period_start falls back to the earliest local
+// transcript day regardless of what another source already published.
+func TestCarbonAccrueIgnoresAnotherSourcesWatermark(t *testing.T) {
+	useTempCredentials(t)
+	clearDeploymentEnv(t)
+	setCarbonSourceEnv(t)
+
+	dir := t.TempDir()
+	writeCarbonTranscriptLine(t, filepath.Join(dir, "proj", "s1.jsonl"), "2026-07-20", "sess-1", "msg-1", 700)
+
+	// A different source's period, LATER than the local transcript's only
+	// day — if this leaked into this source's watermark, period_start would
+	// come out after 2026-07-20 and the run would find nothing to accrue.
+	fake := newFakeCarbonLedger(t, mustCarbonPayload(t, "2026-07-29", "2026-07-30", "bea-foraging", 99))
+	ts := httptest.NewServer(fake.handler())
+	defer ts.Close()
+	loginTo(t, ts.URL, "vicky@keymail.dev")
+
+	buf := captureStdout(t)
+	runLedgerCarbonAccrue([]string{
+		"-app", "platform", "-account", apiTestAccount,
+		"-transcripts", dir, "-to", "2026-07-20", "-yes",
+	})
+	out := buf.String()
+
+	if len(fake.appended) != 1 {
+		t.Fatalf("appended %d entries, want 1: %v", len(fake.appended), fake.appended)
+	}
+	var got carbon.Payload
+	if err := json.Unmarshal([]byte(fake.appended[0]), &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.PeriodStart != "2026-07-20" {
+		t.Fatalf("appended period_start = %s, want 2026-07-20 (the earliest local transcript day, ignoring the other source's later watermark)", got.PeriodStart)
+	}
+	if !strings.Contains(out, "appended carbon 2026-07-20..2026-07-20") {
+		t.Fatalf("stdout = %q, want the appended summary line", out)
+	}
+}
+
+// TestCarbonAccrueRefusesOverlappingPeriod: a proposed period intersecting
+// one this source already published is refused, naming both periods — and
+// the refusal happens BEFORE any transcript scanning (an unreachable
+// -transcripts path here must not matter).
+func TestCarbonAccrueRefusesOverlappingPeriod(t *testing.T) {
+	if os.Getenv("CARLOS_TEST_LEDGER_CARBON_OVERLAP") == "1" {
+		useTempCredentials(t)
+		clearDeploymentEnv(t)
+		setCarbonSourceEnv(t)
+
+		fake := newFakeCarbonLedger(t, mustCarbonPayload(t, "2026-07-25", "2026-07-27", testCarbonSource, 42))
+		ts := httptest.NewServer(fake.handler())
+		defer ts.Close()
+		loginTo(t, ts.URL, "vicky@keymail.dev")
+
+		runLedgerCarbonAccrue([]string{
+			"-app", "platform", "-account", apiTestAccount,
+			"-transcripts", filepath.Join(t.TempDir(), "does-not-exist"),
+			"-from", "2026-07-26", "-to", "2026-07-28", "-yes",
+		})
+		return
+	}
+
+	cmd := exec.Command(os.Args[0], "-test.run=TestCarbonAccrueRefusesOverlappingPeriod", "-test.v")
+	cmd.Env = append(os.Environ(), "CARLOS_TEST_LEDGER_CARBON_OVERLAP=1")
+	out, err := cmd.CombinedOutput()
+	if err == nil {
+		t.Fatalf("overlapping accrue succeeded; output:\n%s", out)
+	}
+	want := "refusing to append 2026-07-26..2026-07-28: it overlaps 2026-07-25..2026-07-27 already published by this source (ada-stargazing)"
+	if !strings.Contains(string(out), want) {
+		t.Fatalf("output = %s, want it to contain %q", out, want)
+	}
+}
+
+// TestCarbonAccrueNothingToAccrueExitsClean: when the auto-computed
+// period_start lands after period_end, the run says so and exits 0 —
+// appending nothing and never touching local transcripts (an unreachable
+// -transcripts path here must not matter either).
+func TestCarbonAccrueNothingToAccrueExitsClean(t *testing.T) {
+	useTempCredentials(t)
+	clearDeploymentEnv(t)
+	setCarbonSourceEnv(t)
+
+	fake := newFakeCarbonLedger(t, mustCarbonPayload(t, "2026-07-01", "2026-07-05", testCarbonSource, 42))
+	ts := httptest.NewServer(fake.handler())
+	defer ts.Close()
+	loginTo(t, ts.URL, "vicky@keymail.dev")
+
+	buf := captureStdout(t)
+	runLedgerCarbonAccrue([]string{
+		"-app", "platform", "-account", apiTestAccount,
+		"-transcripts", filepath.Join(t.TempDir(), "does-not-exist"),
+		"-to", "2026-07-05", "-yes",
+	})
+	out := buf.String()
+
+	if len(fake.appended) != 0 {
+		t.Fatalf("append door called when nothing was pending: %v", fake.appended)
+	}
+	if !strings.Contains(out, "nothing to accrue — this source's chain is current through 2026-07-05") {
+		t.Fatalf("stdout = %q, want the nothing-to-accrue line naming 2026-07-05", out)
+	}
+}
+
+// TestCarbonAccrueRefusesUnaccountableChainEntry: an entry that doesn't
+// parse as a carbon row is a hard error naming the key — all-or-nothing
+// chain accounting, and it fires at the chain-scan step, before -from/-to
+// or transcripts are even considered.
+func TestCarbonAccrueRefusesUnaccountableChainEntry(t *testing.T) {
+	if os.Getenv("CARLOS_TEST_LEDGER_CARBON_BADENTRY") == "1" {
+		useTempCredentials(t)
+		clearDeploymentEnv(t)
+		setCarbonSourceEnv(t)
+
+		fake := newFakeCarbonLedger(t, json.RawMessage(`{"not":"a carbon row"}`))
+		ts := httptest.NewServer(fake.handler())
+		defer ts.Close()
+		loginTo(t, ts.URL, "vicky@keymail.dev")
+
+		runLedgerCarbonAccrue([]string{
+			"-app", "platform", "-account", apiTestAccount,
+			"-transcripts", filepath.Join(t.TempDir(), "does-not-exist"), "-yes",
+		})
+		return
+	}
+
+	cmd := exec.Command(os.Args[0], "-test.run=TestCarbonAccrueRefusesUnaccountableChainEntry", "-test.v")
+	cmd.Env = append(os.Environ(), "CARLOS_TEST_LEDGER_CARBON_BADENTRY=1")
+	out, err := cmd.CombinedOutput()
+	if err == nil {
+		t.Fatalf("accrue over an unaccountable chain entry succeeded; output:\n%s", out)
+	}
+	if !strings.Contains(string(out), "is not a carbon row this tool can account for") {
+		t.Fatalf("output = %s, want the unaccountable-entry refusal", out)
+	}
+}
+
+// TestCarbonAccrueWarnsWhenTranscriptsWerePruned: when this source's
+// watermark is older than the oldest transcript still on the machine, the
+// gap between them is printed loudly — the days in between are gone and can
+// only be published with -extrapolated.
+func TestCarbonAccrueWarnsWhenTranscriptsWerePruned(t *testing.T) {
+	useTempCredentials(t)
+	clearDeploymentEnv(t)
+	setCarbonSourceEnv(t)
+
+	dir := t.TempDir()
+	// Only a 2026-07-10 transcript survives; the watermark resumes at
+	// 2026-07-06 (the day after the seeded period's 2026-07-05), so
+	// 2026-07-06..2026-07-09 is a gap this machine can no longer see.
+	writeCarbonTranscriptLine(t, filepath.Join(dir, "proj", "s1.jsonl"), "2026-07-10", "sess-1", "msg-1", 300)
+
+	fake := newFakeCarbonLedger(t, mustCarbonPayload(t, "2026-07-01", "2026-07-05", testCarbonSource, 42))
+	ts := httptest.NewServer(fake.handler())
+	defer ts.Close()
+	loginTo(t, ts.URL, "vicky@keymail.dev")
+
+	buf := captureStdout(t)
+	runLedgerCarbonAccrue([]string{
+		"-app", "platform", "-account", apiTestAccount,
+		"-transcripts", dir, "-to", "2026-07-10", "-yes",
+	})
+	out := buf.String()
+
+	want := "warning: this source's chain is current through 2026-07-05, but the oldest transcript still on this machine is 2026-07-10 — the days between are gone from here and can only be published with -extrapolated"
+	if !strings.Contains(out, want) {
+		t.Fatalf("stdout = %q, want it to contain %q", out, want)
+	}
+	if len(fake.appended) != 1 {
+		t.Fatalf("appended %d entries, want 1 (the warning does not stop the run): %v", len(fake.appended), fake.appended)
+	}
+}
+
+// TestCarbonAccrueExtrapolatedRequiresNote: an -extrapolated row with no
+// note (or a blank one) is refused — an estimate with no stated method is a
+// number pretending to be a measurement.
+func TestCarbonAccrueExtrapolatedRequiresNote(t *testing.T) {
+	if os.Getenv("CARLOS_TEST_LEDGER_CARBON_EXTRAPOLATED_NOTE") == "1" {
+		useTempCredentials(t)
+		clearDeploymentEnv(t)
+		setCarbonSourceEnv(t)
+
+		row := filepath.Join(t.TempDir(), "row.json")
+		if err := os.WriteFile(row, []byte(`{"period_start":"2026-07-01","period_end":"2026-07-02","sessions":1,"output_tokens":10,"fresh_input_tokens":1,"cache_read_tokens":1,"note":"   "}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		runLedgerCarbonAccrue([]string{
+			"-app", "platform", "-account", apiTestAccount, "-extrapolated", row, "-yes",
+		})
+		return
+	}
+
+	cmd := exec.Command(os.Args[0], "-test.run=TestCarbonAccrueExtrapolatedRequiresNote", "-test.v")
+	cmd.Env = append(os.Environ(), "CARLOS_TEST_LEDGER_CARBON_EXTRAPOLATED_NOTE=1")
+	out, err := cmd.CombinedOutput()
+	if err == nil {
+		t.Fatalf("-extrapolated with a blank note succeeded; output:\n%s", out)
+	}
+	if !strings.Contains(string(out), "note is required and must be non-empty") {
+		t.Fatalf("output = %s, want the required-note refusal", out)
+	}
+}
+
+// TestCarbonAccrueExtrapolatedRejectsUnknownField: the -extrapolated row is
+// a strict parse (DisallowUnknownFields) — a typo'd key is the operator's
+// mistake to see, not a silently-ignored field.
+func TestCarbonAccrueExtrapolatedRejectsUnknownField(t *testing.T) {
+	if os.Getenv("CARLOS_TEST_LEDGER_CARBON_EXTRAPOLATED_UNKNOWN") == "1" {
+		useTempCredentials(t)
+		clearDeploymentEnv(t)
+		setCarbonSourceEnv(t)
+
+		row := filepath.Join(t.TempDir(), "row.json")
+		if err := os.WriteFile(row, []byte(`{"period_start":"2026-07-01","period_end":"2026-07-02","sessions":1,"output_tokens":10,"fresh_input_tokens":1,"cache_read_tokens":1,"note":"backfilled by hand","basis":"measured"}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		runLedgerCarbonAccrue([]string{
+			"-app", "platform", "-account", apiTestAccount, "-extrapolated", row, "-yes",
+		})
+		return
+	}
+
+	cmd := exec.Command(os.Args[0], "-test.run=TestCarbonAccrueExtrapolatedRejectsUnknownField", "-test.v")
+	cmd.Env = append(os.Environ(), "CARLOS_TEST_LEDGER_CARBON_EXTRAPOLATED_UNKNOWN=1")
+	out, err := cmd.CombinedOutput()
+	if err == nil {
+		t.Fatalf("-extrapolated with an unknown field succeeded; output:\n%s", out)
+	}
+	if !strings.Contains(string(out), "not a valid extrapolated row") {
+		t.Fatalf("output = %s, want the strict-parse refusal", out)
+	}
+}
+
+// TestCarbonAccrueGeneratesSourceLabelOnce: with no -source and no
+// $CARLOS_LEDGER_SOURCE, the first run generates the salt file and the
+// second run reuses it — the same label both times.
+func TestCarbonAccrueGeneratesSourceLabelOnce(t *testing.T) {
+	useTempCredentials(t)
+	clearDeploymentEnv(t)
+	saltFile := filepath.Join(t.TempDir(), "ledger-source")
+	t.Setenv("CARLOS_LEDGER_SOURCE_FILE", saltFile)
+	t.Setenv("CARLOS_LEDGER_SOURCE", "")
+
+	fake := newFakeCarbonLedger(t)
+	ts := httptest.NewServer(fake.handler())
+	defer ts.Close()
+	loginTo(t, ts.URL, "vicky@keymail.dev")
+
+	if _, err := os.Stat(saltFile); err == nil {
+		t.Fatal("salt file already exists before the first run")
+	}
+
+	emptyTranscripts := t.TempDir()
+
+	buf1 := captureStdout(t)
+	runLedgerCarbonAccrue([]string{
+		"-app", "platform", "-account", apiTestAccount,
+		"-transcripts", emptyTranscripts,
+		"-from", "2026-07-01", "-to", "2026-07-01", "-dry-run",
+	})
+	out1 := buf1.String()
+
+	first, err := os.ReadFile(saltFile)
+	if err != nil {
+		t.Fatalf("salt file was not created by the first run: %v", err)
+	}
+
+	buf2 := captureStdout(t)
+	runLedgerCarbonAccrue([]string{
+		"-app", "platform", "-account", apiTestAccount,
+		"-transcripts", emptyTranscripts,
+		"-from", "2026-07-01", "-to", "2026-07-01", "-dry-run",
+	})
+	out2 := buf2.String()
+
+	second, err := os.ReadFile(saltFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(first) != string(second) {
+		t.Fatalf("salt file changed between runs: %q vs %q", first, second)
+	}
+
+	line1 := firstLine(out1, "source: ")
+	line2 := firstLine(out2, "source: ")
+	if line1 == "" || line1 != line2 {
+		t.Fatalf("source label differs across runs: run 1 = %q, run 2 = %q", out1, out2)
+	}
+}
+
+// firstLine returns the first line of s that starts with prefix, or "".
+func firstLine(s, prefix string) string {
+	for _, line := range strings.Split(s, "\n") {
+		if strings.HasPrefix(line, prefix) {
+			return line
+		}
+	}
+	return ""
 }
