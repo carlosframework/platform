@@ -107,7 +107,14 @@ func findChannel(t *testing.T, chans []ChannelView, name string) ChannelView {
 }
 
 func TestAssemble(t *testing.T) {
-	regPath, store, _, pub := buildFixtures(t)
+	regPath, store, priv, pub := buildFixtures(t)
+	// Bake estimates only render for an app the flag marks as production
+	// (2026-08-04 console bake controls spec §7) — seed it so the
+	// BakedUntil assertions below still exercise the "still baking" path
+	// rather than the new "nothing bakes without the flag" zeroing.
+	if err := release.SetProduction(context.Background(), store, priv, release.OpsAccount, "kass", true, "test"); err != nil {
+		t.Fatal(err)
+	}
 	views, err := Assemble(regPath, store, pub, release.OpsAccount, []string{"kass"}, nil)
 	if err != nil {
 		t.Fatal(err)

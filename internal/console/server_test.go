@@ -234,6 +234,14 @@ func TestConsoleE2E(t *testing.T) {
 		t.Fatal("welcome flash survived a second page view")
 	}
 
+	// Bake estimates only render for an app the production flag marks on
+	// (2026-08-04 console bake controls spec §7) — seed it so the "bakes
+	// until ~" assertion below still exercises the baking path rather than
+	// the new "nothing bakes without the flag" zeroing.
+	if err := release.SetProduction(context.Background(), fx.rel, fx.priv, release.OpsAccount, "kass", true, "test"); err != nil {
+		t.Fatal(err)
+	}
+
 	// Detail page: routes and channels, with the bake approximation labeled.
 	status, _, body := get(t, c, fx.u("/apps/kass"))
 	if status != 200 {

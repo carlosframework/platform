@@ -57,6 +57,10 @@ type LadderChannel struct {
 	Actor string
 	// Hotfix records that this promotion bypassed the ladder.
 	Hotfix bool
+	// FastTrack and BakedUntil carry the channel's waiver and its ~hold
+	// estimate into the rung row, where the fast-track control lives.
+	FastTrack  bool
+	BakedUntil time.Time
 	// Err carries a pointer that would not read or verify, and a channel that
 	// hosts follow but that nothing has ever been published to. Both are one
 	// line of bad news on one rung, never a failed page.
@@ -146,6 +150,7 @@ func assembleLadder(channels []ChannelView, routes []RouteView, now time.Time) [
 		entries[rung] = append(entries[rung], LadderChannel{
 			Channel: cv.Name, Version: cv.Version, PromotedAt: cv.PromotedAt,
 			Actor: cv.Actor, Hotfix: cv.Hotfix, Err: cv.Err,
+			FastTrack: cv.FastTrack, BakedUntil: cv.BakedUntil,
 			Routes: byChannel[cv.Name],
 		})
 		delete(byChannel, cv.Name)
