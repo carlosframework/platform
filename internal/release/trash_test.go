@@ -2,9 +2,16 @@ package release
 
 import (
 	"context"
+	"crypto/ed25519"
+	"errors"
+	"slices"
 	"testing"
 	"time"
 )
+
+// ctx is the package's test context; the older tests in this file shadow it
+// with their own local one, harmlessly.
+var ctx = context.Background()
 
 func TestTrashAppRoundTrip(t *testing.T) {
 	ctx := context.Background()
@@ -99,5 +106,201 @@ func TestReadAppTombstoneRefusesDisagreement(t *testing.T) {
 	}
 	if _, err := ReadAppTombstone(ctx, s, "bab", "noat"); err == nil {
 		t.Fatal("marker with zero deleted_at was not refused")
+	}
+}
+
+// recordingStore is a Store that remembers the ORDER of Delete calls. The
+// purge's marker-last discipline is not observable from final state (in the
+// happy path everything is gone either way) — only from the sequence.
+type recordingStore struct {
+	Store
+	deletes *[]string
+}
+
+func (r recordingStore) Delete(ctx context.Context, key string) error {
+	*r.deletes = append(*r.deletes, key)
+	return r.Store.Delete(ctx, key)
+}
+
+// seedApp lays down a plausible app: two channel pointers, a manifest, an
+// artifact. The purge has to take all of them.
+func seedApp(t *testing.T, s Store, acct, app string) []string {
+	t.Helper()
+	keys := []string{
+		"apps/" + acct + "/" + app + "/channels/stable.json",
+		"apps/" + acct + "/" + app + "/channels/canary/x.json",
+		"apps/" + acct + "/" + app + "/releases/1.0.0/manifest.json",
+		"apps/" + acct + "/" + app + "/releases/1.0.0/app.tar.gz",
+	}
+	for _, k := range keys {
+		if _, err := s.Put(context.Background(), k, []byte("{}"), ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return keys
+}
+
+func listUnder(t *testing.T, s Store, prefix string) []string {
+	t.Helper()
+	keys, err := s.List(context.Background(), prefix)
+	if err != nil {
+		t.Fatal(err)
+	}
+	slices.Sort(keys)
+	return keys
+}
+
+// Contract 1: purge without a marker is destruction without an instruction.
+func TestPurgeAppRefusesWhenNotTrashed(t *testing.T) {
+	s := NewDirStore(t.TempDir())
+	_, pub := testKeys(t)
+	keys := seedApp(t, s, "bab", "derp")
+	err := PurgeApp(ctx, s, pub, "bab", "derp", time.Now())
+	if !errors.Is(err, ErrNotTrashed) {
+		t.Fatalf("PurgeApp on a live app = %v, want ErrNotTrashed", err)
+	}
+	if got := listUnder(t, s, "apps/bab/derp/"); len(got) != len(keys) {
+		t.Fatalf("a refused purge destroyed objects: %v", got)
+	}
+	// A marker that exists but cannot be believed is not an instruction
+	// either: ReadAppTombstone's error propagates and nothing is destroyed.
+	if _, err := s.Put(ctx, AppTombstoneKey("bab", "derp"), []byte("{"), ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := PurgeApp(ctx, s, pub, "bab", "derp", time.Now()); err == nil {
+		t.Fatal("purge acted on an unparseable marker")
+	}
+	if got := listUnder(t, s, "apps/bab/derp/"); len(got) != len(keys)+1 {
+		t.Fatalf("a refused purge destroyed objects: %v", got)
+	}
+}
+
+// Contract 2: no public key means the production flag cannot be verified,
+// which means the app cannot be PROVEN non-production. Refuse.
+func TestPurgeAppRefusesWithoutAPublicKey(t *testing.T) {
+	s := NewDirStore(t.TempDir())
+	keys := seedApp(t, s, "bab", "derp")
+	if err := TrashApp(ctx, s, "bab", "derp", "paul@keymail.dev", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	for _, pub := range []ed25519.PublicKey{nil, {}, make([]byte, 8)} {
+		if err := PurgeApp(ctx, s, pub, "bab", "derp", time.Now()); err == nil {
+			t.Fatalf("purge with a %d-byte key was allowed", len(pub))
+		}
+	}
+	if got := listUnder(t, s, "apps/bab/derp/"); len(got) != len(keys)+1 {
+		t.Fatalf("a refused purge destroyed objects: %v", got)
+	}
+}
+
+// Contract 3: production ON refuses; an UNREADABLE flag refuses (unreadable
+// is not off); ABSENT is fine, because most apps never had a flag at all.
+func TestPurgeAppRefusesProductionAndUnreadableFlags(t *testing.T) {
+	priv, pub := testKeys(t)
+
+	// ON.
+	s := NewDirStore(t.TempDir())
+	seedApp(t, s, "bab", "derp")
+	if err := SetProduction(ctx, s, priv, "bab", "derp", true, "paul@keymail.dev"); err != nil {
+		t.Fatal(err)
+	}
+	if err := TrashApp(ctx, s, "bab", "derp", "paul@keymail.dev", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if err := PurgeApp(ctx, s, pub, "bab", "derp", time.Now()); err == nil {
+		t.Fatal("purge destroyed a production-flagged app")
+	}
+	if got := listUnder(t, s, "apps/bab/derp/"); len(got) == 0 {
+		t.Fatal("a refused purge destroyed objects")
+	}
+
+	// UNREADABLE: the object is there but does not verify.
+	s = NewDirStore(t.TempDir())
+	seedApp(t, s, "bab", "derp")
+	if _, err := s.Put(ctx, ProductionKey("bab", "derp"), []byte(`{"payload":"zz","sig":"zz"}`), ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := TrashApp(ctx, s, "bab", "derp", "paul@keymail.dev", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if err := PurgeApp(ctx, s, pub, "bab", "derp", time.Now()); err == nil {
+		t.Fatal("purge treated an unreadable production flag as off")
+	}
+	if got := listUnder(t, s, "apps/bab/derp/"); len(got) == 0 {
+		t.Fatal("a refused purge destroyed objects")
+	}
+
+	// OFF, explicitly: purges.
+	s = NewDirStore(t.TempDir())
+	seedApp(t, s, "bab", "derp")
+	if err := SetProduction(ctx, s, priv, "bab", "derp", false, "paul@keymail.dev"); err != nil {
+		t.Fatal(err)
+	}
+	if err := TrashApp(ctx, s, "bab", "derp", "paul@keymail.dev", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if err := PurgeApp(ctx, s, pub, "bab", "derp", time.Now()); err != nil {
+		t.Fatalf("purge of an explicitly non-production app: %v", err)
+	}
+	if got := listUnder(t, s, "apps/bab/derp/"); len(got) != 0 {
+		t.Fatalf("purge left objects behind: %v", got)
+	}
+}
+
+// Contract 4: everything under the prefix goes, and the MARKER GOES LAST, so
+// a purge that dies half-way leaves a trashed app with fewer objects rather
+// than a live app with holes.
+func TestPurgeAppDestroysEverythingMarkerLast(t *testing.T) {
+	base := NewDirStore(t.TempDir())
+	var deletes []string
+	s := recordingStore{Store: base, deletes: &deletes}
+	_, pub := testKeys(t)
+	seedApp(t, s, "bab", "derp")
+	// A neighbouring app in the same account must be untouched: the prefix
+	// ends in "/" precisely so "derp" never reaches "derpy".
+	seedApp(t, s, "bab", "derpy")
+	if err := TrashApp(ctx, s, "bab", "derp", "paul@keymail.dev", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if err := PurgeApp(ctx, s, pub, "bab", "derp", time.Now()); err != nil {
+		t.Fatalf("PurgeApp: %v", err)
+	}
+	if got := listUnder(t, s, "apps/bab/derp/"); len(got) != 0 {
+		t.Fatalf("purge left objects behind: %v", got)
+	}
+	if got := listUnder(t, s, "apps/bab/derpy/"); len(got) != 4 {
+		t.Fatalf("purge reached the neighbouring app: %v", got)
+	}
+	marker := AppTombstoneKey("bab", "derp")
+	if len(deletes) == 0 || deletes[len(deletes)-1] != marker {
+		t.Fatalf("delete order %v — the marker must go LAST", deletes)
+	}
+	if slices.Index(deletes, marker) != len(deletes)-1 {
+		t.Fatalf("marker deleted more than once / early: %v", deletes)
+	}
+}
+
+// Contract 5: idempotent. A half-purged app converges on a second pass, and
+// an already-purged one reports ErrNotTrashed — which the caller reads as
+// "done", not as a failure.
+func TestPurgeAppIsIdempotent(t *testing.T) {
+	s := NewDirStore(t.TempDir())
+	_, pub := testKeys(t)
+	seedApp(t, s, "bab", "derp")
+	if err := TrashApp(ctx, s, "bab", "derp", "paul@keymail.dev", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	// Half-purged: some objects already gone, marker still standing.
+	if err := s.Delete(ctx, "apps/bab/derp/channels/stable.json"); err != nil {
+		t.Fatal(err)
+	}
+	if err := PurgeApp(ctx, s, pub, "bab", "derp", time.Now()); err != nil {
+		t.Fatalf("purge of a half-purged app: %v", err)
+	}
+	if got := listUnder(t, s, "apps/bab/derp/"); len(got) != 0 {
+		t.Fatalf("purge left objects behind: %v", got)
+	}
+	if err := PurgeApp(ctx, s, pub, "bab", "derp", time.Now()); !errors.Is(err, ErrNotTrashed) {
+		t.Fatalf("second purge = %v, want ErrNotTrashed", err)
 	}
 }

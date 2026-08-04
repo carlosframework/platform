@@ -2,6 +2,7 @@ package release
 
 import (
 	"context"
+	"crypto/ed25519"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -85,4 +86,69 @@ func ReadAppTombstone(ctx context.Context, s Store, acct, app string) (*AppTombs
 // restoring an app that is not in the trash is a no-op, not an error.
 func RestoreApp(ctx context.Context, s Store, acct, app string) error {
 	return s.Delete(ctx, AppTombstoneKey(acct, app))
+}
+
+// ErrNotTrashed is PurgeApp's refusal to destroy an app that has no valid
+// trash marker: purge without an instruction is not a purge, it is a bug.
+// Distinguishable on purpose — a caller sweeping the trash reads it as
+// "already done", not as a failure worth alarming about.
+var ErrNotTrashed = errors.New("release: app is not in the trash")
+
+// PurgeApp irreversibly destroys a trashed app's bucket objects: every key
+// under apps/<acct>/<app>/, the trash marker LAST, so a purge that dies
+// half-way leaves a trashed app with fewer objects rather than a live app
+// with holes — the next pass finishes the job.
+//
+// This is the platform's first destructive automation surface, so every
+// guard fails toward keeping data:
+//   - no valid marker → ErrNotTrashed (re-read HERE, immediately before
+//     destruction — a restore that landed after the caller's listing wins);
+//   - nil pub, production flag ON, or production flag UNREADABLE → refuse.
+//     Flag ABSENT is fine: most apps never had one, and GetProduction says so
+//     with (nil, nil).
+//
+// The AGE of the marker is deliberately the caller's decision, not this
+// function's: the auto-purge pass enforces TrashCooloff, and the console's
+// "Delete now" purges early behind its own ceremony. now is therefore taken
+// and not read — it is here so that every caller passes its OWN clock seam
+// and no future guard added inside this function has to reach for
+// time.Now() behind the tests' backs.
+func PurgeApp(ctx context.Context, s Store, pub ed25519.PublicKey, acct, app string, now time.Time) error {
+	tomb, err := ReadAppTombstone(ctx, s, acct, app)
+	if err != nil {
+		return err
+	}
+	if tomb == nil {
+		return ErrNotTrashed
+	}
+	if len(pub) != ed25519.PublicKeySize {
+		return fmt.Errorf("release: no release public key — cannot prove %s/%s is not in production, refusing to purge", acct, app)
+	}
+	// (nil, nil) here means the object is genuinely absent, which is the
+	// default and not production. Every other outcome — unreadable,
+	// unverifiable, misnamed — arrives as an error and refuses, because an
+	// unreadable flag is exactly the state an attacker who can delete but not
+	// sign can create.
+	flag, err := GetProduction(ctx, s, pub, acct, app)
+	if err != nil {
+		return fmt.Errorf("release: cannot read the production flag for %s/%s — refusing to purge: %w", acct, app, err)
+	}
+	if flag != nil && flag.Production {
+		return fmt.Errorf("release: %s/%s is flagged production — a trashed production app should be impossible; refusing to purge", acct, app)
+	}
+	prefix := appPrefix(acct, app)
+	marker := AppTombstoneKey(acct, app)
+	keys, err := s.List(ctx, prefix)
+	if err != nil {
+		return fmt.Errorf("release: list %s: %w", prefix, err)
+	}
+	for _, key := range keys {
+		if key == marker {
+			continue // last, below
+		}
+		if err := s.Delete(ctx, key); err != nil {
+			return fmt.Errorf("release: purge %s: %w", key, err)
+		}
+	}
+	return s.Delete(ctx, marker)
 }

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/ecdsa"
+	"crypto/ed25519"
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/x509"
@@ -829,4 +830,170 @@ func TestReconcileIgnoresRetiredAppAccountManifests(t *testing.T) {
 		t.Errorf("retired linkage manifest re-homed the app: %+v", src)
 	}
 	mustGet(t, reg, "kass.bab.oncarlos.test")
+}
+
+// releaseKeys mints a root release key pair the way the deployment does, so
+// the purge pass has something real to verify a production flag against.
+func releaseKeys(t *testing.T) (ed25519.PrivateKey, ed25519.PublicKey) {
+	t.Helper()
+	seedB64, pubB64, err := release.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	priv, err := release.ParseSigningKey(seedB64, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub, err := release.ParsePublicKey(pubB64, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return priv, pub
+}
+
+// appKeysLeft is what is still in the bucket under an app — the purge's only
+// observable effect.
+func appKeysLeft(t *testing.T, s release.Store, acct, app string) []string {
+	t.Helper()
+	keys, err := s.List(ctx, "apps/"+acct+"/"+app+"/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	slices.Sort(keys)
+	return keys
+}
+
+// Past the cooloff, the pass DESTROYS: the app's objects and, last, its
+// marker. The neighbour app in the same account is untouched, and the pass
+// converges — a second run over an empty prefix changes nothing and does not
+// error.
+func TestReconcilePurgesAppsPastTheCooloff(t *testing.T) {
+	_, pub := releaseKeys(t)
+	s, reg := dirStore(t), regWith(t,
+		registry.Route{Host: "derp.custom", Kind: "static", App: "derp",
+			Status: "ready", Channel: "stable", Account: domains.Sqid(793481920157)},
+	)
+	sqid := writeAccountManifest(t, s, 793481920157, "Kass")
+	putKey(t, s, "apps/"+sqid+"/derp/channels/stable.json")
+	putKey(t, s, "apps/"+sqid+"/derp/releases/1.0.0/manifest.json")
+	putKey(t, s, "apps/"+sqid+"/keep/channels/stable.json")
+	// Trashed 31 days before the config's clock.
+	deleted := time.Unix(1754000000, 0).Add(-31 * 24 * time.Hour)
+	if err := release.TrashApp(ctx, s, sqid, "derp", "paul@keymail.dev", deleted); err != nil {
+		t.Fatal(err)
+	}
+
+	c := cfg(t)
+	c.ReleasePub = pub
+	for pass := 1; pass <= 2; pass++ {
+		if err := domains.Reconcile(ctx, s, reg, c); err != nil {
+			t.Fatalf("pass %d: %v", pass, err)
+		}
+		if got := appKeysLeft(t, s, sqid, "derp"); len(got) != 0 {
+			t.Fatalf("pass %d: purge left objects behind: %v", pass, got)
+		}
+		if got := routesFor(t, reg, "derp"); len(got) != 0 {
+			t.Errorf("pass %d: purged app still routed: %+v", pass, got)
+		}
+		if got := appKeysLeft(t, s, sqid, "keep"); len(got) != 1 {
+			t.Fatalf("pass %d: the purge reached the neighbour app: %v", pass, got)
+		}
+	}
+}
+
+// Inside the cooloff the app is hidden but INTACT — that window is the whole
+// point of a trash, and restoring it must give the owner their bytes back.
+func TestReconcileDoesNotPurgeInsideTheCooloff(t *testing.T) {
+	_, pub := releaseKeys(t)
+	s, reg := dirStore(t), regWith(t,
+		registry.Route{Host: "derp.custom", Kind: "static", App: "derp",
+			Status: "ready", Channel: "stable", Account: domains.Sqid(793481920157)},
+	)
+	sqid := writeAccountManifest(t, s, 793481920157, "Kass")
+	putKey(t, s, "apps/"+sqid+"/derp/channels/stable.json")
+	deleted := time.Unix(1754000000, 0).Add(-29 * 24 * time.Hour)
+	if err := release.TrashApp(ctx, s, sqid, "derp", "paul@keymail.dev", deleted); err != nil {
+		t.Fatal(err)
+	}
+
+	c := cfg(t)
+	c.ReleasePub = pub
+	if err := domains.Reconcile(ctx, s, reg, c); err != nil {
+		t.Fatal(err)
+	}
+	// Routes gone (the app is hidden), objects and marker still there.
+	if got := routesFor(t, reg, "derp"); len(got) != 0 {
+		t.Errorf("trashed app still routed: %+v", got)
+	}
+	want := []string{
+		"apps/" + sqid + "/derp/channels/stable.json",
+		release.AppTombstoneKey(sqid, "derp"),
+	}
+	slices.Sort(want)
+	if got := appKeysLeft(t, s, sqid, "derp"); !reflect.DeepEqual(got, want) {
+		t.Fatalf("inside the cooloff the bucket = %v, want %v — nothing may be destroyed yet", got, want)
+	}
+	if tomb, err := release.ReadAppTombstone(ctx, s, sqid, "derp"); err != nil || tomb == nil {
+		t.Fatalf("marker gone inside the cooloff: %v, %v", tomb, err)
+	}
+}
+
+// A box with no release public key cannot verify a production flag, so it
+// cannot prove an app is safe to destroy: purging is OFF. Hiding still
+// happens — that is reversible, destruction is not.
+func TestReconcileWithoutAReleaseKeyHidesButNeverDestroys(t *testing.T) {
+	s, reg := dirStore(t), regWith(t,
+		registry.Route{Host: "derp.custom", Kind: "static", App: "derp",
+			Status: "ready", Channel: "stable", Account: domains.Sqid(793481920157)},
+	)
+	sqid := writeAccountManifest(t, s, 793481920157, "Kass")
+	putKey(t, s, "apps/"+sqid+"/derp/channels/stable.json")
+	deleted := time.Unix(1754000000, 0).Add(-31 * 24 * time.Hour)
+	if err := release.TrashApp(ctx, s, sqid, "derp", "paul@keymail.dev", deleted); err != nil {
+		t.Fatal(err)
+	}
+
+	c := cfg(t) // no ReleasePub
+	if err := domains.Reconcile(ctx, s, reg, c); err != nil {
+		t.Fatal(err)
+	}
+	if got := routesFor(t, reg, "derp"); len(got) != 0 {
+		t.Errorf("trashed app still routed: %+v", got)
+	}
+	if got := appKeysLeft(t, s, sqid, "derp"); len(got) != 2 {
+		t.Fatalf("a keyless box destroyed objects: %v", got)
+	}
+}
+
+// A trashed app that is ALSO flagged production is a contradiction the
+// console refuses to create — but if one ever exists in a bucket, the flag
+// wins and the bytes stay. Same for a flag that will not verify.
+func TestReconcileNeverPurgesAProductionFlaggedApp(t *testing.T) {
+	priv, pub := releaseKeys(t)
+	s, reg := dirStore(t), regWith(t,
+		registry.Route{Host: "derp.custom", Kind: "static", App: "derp",
+			Status: "ready", Channel: "stable", Account: domains.Sqid(793481920157)},
+	)
+	sqid := writeAccountManifest(t, s, 793481920157, "Kass")
+	putKey(t, s, "apps/"+sqid+"/derp/channels/stable.json")
+	// The flag goes on FIRST: SetProduction refuses a trashed app.
+	if err := release.SetProduction(ctx, s, priv, sqid, "derp", true, "paul@keymail.dev"); err != nil {
+		t.Fatal(err)
+	}
+	deleted := time.Unix(1754000000, 0).Add(-31 * 24 * time.Hour)
+	if err := release.TrashApp(ctx, s, sqid, "derp", "paul@keymail.dev", deleted); err != nil {
+		t.Fatal(err)
+	}
+
+	c := cfg(t)
+	c.ReleasePub = pub
+	if err := domains.Reconcile(ctx, s, reg, c); err != nil {
+		t.Fatal(err)
+	}
+	if got := appKeysLeft(t, s, sqid, "derp"); len(got) != 3 {
+		t.Fatalf("a production-flagged app was purged: %v", got)
+	}
+	if tomb, err := release.ReadAppTombstone(ctx, s, sqid, "derp"); err != nil || tomb == nil {
+		t.Fatalf("marker gone: %v, %v", tomb, err)
+	}
 }

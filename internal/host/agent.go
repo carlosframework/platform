@@ -419,6 +419,14 @@ func domainsTickConfig(getenv func(string) string, publicIP string) domains.Conf
 	if len(ips) > 0 {
 		cfg.Resolve = resolveHost
 	}
+	// The root release public key, same source and same parser as adoptLoop's.
+	// Absence is TOLERATED and leaves ReleasePub nil, which switches the
+	// auto-purge off: a box that cannot verify an app's production flag must
+	// not destroy its objects. Everything else about the pass — including
+	// hiding trashed apps, the reversible half — carries on regardless.
+	if pub, err := release.ParsePublicKey(getenv("CARLOS_RELEASE_PUBKEY"), "CARLOS_RELEASE_PUBKEY"); err == nil {
+		cfg.ReleasePub = pub
+	}
 	return cfg
 }
 
@@ -506,6 +514,9 @@ func domainsLoop(reg *registry.Registry, acmeCacheFlag string) {
 		return
 	}
 	log.Printf("agent: domains loop armed (5min + jitter), apps domain %s, edge IPs %v", cfg.AppsDomain, cfg.EdgeIPs)
+	if cfg.ReleasePub == nil {
+		log.Printf("agent: domains loop auto-purge disabled: CARLOS_RELEASE_PUBKEY is not set — trashed apps will be hidden but never destroyed")
+	}
 	delay := time.Minute
 	for {
 		time.Sleep(delay)

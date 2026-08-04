@@ -354,6 +354,46 @@ func TestDomainsTickConfig(t *testing.T) {
 	}
 }
 
+// TestDomainsTickConfigReleasePubKey pins the auto-purge's arming condition.
+// The reconcile pass destroys objects only when it can VERIFY an app's
+// production flag, so the key is what switches purging on — and a missing or
+// unparseable one leaves it off rather than failing the loop, because hiding
+// a trashed app (reversible) must keep working on a box that may not destroy
+// anything (irreversible).
+func TestDomainsTickConfigReleasePubKey(t *testing.T) {
+	env := func(m map[string]string) func(string) string {
+		return func(k string) string { return m[k] }
+	}
+	_, pubB64, err := release.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := domainsTickConfig(env(map[string]string{
+		"PLATFORM_APPS_DOMAIN":  "oncarlos.test",
+		"CARLOS_RELEASE_PUBKEY": pubB64,
+	}), "9.9.9.9")
+	want, err := release.ParsePublicKey(pubB64, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !got.ReleasePub.Equal(want) {
+		t.Errorf("ReleasePub = %x, want %x", got.ReleasePub, want)
+	}
+
+	for _, key := range []string{"", "not-base64!!", base64.StdEncoding.EncodeToString([]byte("short"))} {
+		got = domainsTickConfig(env(map[string]string{
+			"PLATFORM_APPS_DOMAIN":  "oncarlos.test",
+			"CARLOS_RELEASE_PUBKEY": key,
+		}), "9.9.9.9")
+		if got.ReleasePub != nil {
+			t.Errorf("CARLOS_RELEASE_PUBKEY=%q armed purging with %x", key, got.ReleasePub)
+		}
+		if got.AppsDomain != "oncarlos.test" {
+			t.Errorf("CARLOS_RELEASE_PUBKEY=%q disabled the whole pass", key)
+		}
+	}
+}
+
 func TestBootstrapIdempotent(t *testing.T) {
 	root := t.TempDir()
 	if err := bootstrap(root); err != nil {

@@ -2,6 +2,7 @@ package domains
 
 import (
 	"context"
+	"crypto/ed25519"
 	"crypto/x509"
 	"encoding/json"
 	"encoding/pem"
@@ -37,6 +38,11 @@ type Config struct {
 	AcmeDir string
 	// Now is the clock seam; nil = time.Now.
 	Now func() time.Time
+	// ReleasePub verifies the production flag before the auto-purge pass
+	// destroys anything. nil disables purging entirely — a box that cannot
+	// verify must not destroy — and the app simply stays hidden, which is
+	// the reversible half of deletion and costs nothing to leave in place.
+	ReleasePub ed25519.PublicKey
 }
 
 // Reconcile runs the spec §3 steps in order, idempotently: bucket account
@@ -220,6 +226,26 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 			keptLive = append(keptLive, rt)
 		}
 		routes = keptLive
+	}
+
+	// --- 1d. auto-purge ------------------------------------------------------
+	// Trashed longer than TrashCooloff → destroy. The marker's own deleted_at
+	// is the clock (bucket-side; restore deletes the marker, so there is
+	// nothing to replay). PurgeApp RE-READS the marker immediately before
+	// destroying — this listing is only a hint — and re-checks the production
+	// flag; both guards fail toward keeping data. Idempotent and race-proof:
+	// concurrent boxes converge because every step tolerates already-gone and
+	// the marker goes last.
+	for k, tomb := range trashed {
+		if cfg.Now().Sub(tomb.DeletedAt) < release.TrashCooloff {
+			continue
+		}
+		if err := release.PurgeApp(ctx, s, cfg.ReleasePub, k.acct, k.app, cfg.Now()); err != nil {
+			log.Printf("domains: auto-purge %s/%s: %v", k.acct, k.app, err)
+			continue
+		}
+		log.Printf("domains: purged %s/%s — trashed %s, past the %s cooloff",
+			k.acct, k.app, tomb.DeletedAt.Format(time.RFC3339), release.TrashCooloff)
 	}
 
 	// --- 2. platform-domain minting ------------------------------------------
