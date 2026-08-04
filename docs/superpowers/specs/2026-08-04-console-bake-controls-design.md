@@ -122,12 +122,13 @@ the ratchet honest about what it protects.
 ## 5. Fast-track a release
 
 For a production app whose beta or stable head is inside its window, the
-console offers **fast-track**: re-promote the same version with
-`FastTrack: true`, rewriting the pointer in place. Boxes then skip the hold
-for exactly that version on that channel.
+console offers **fast-track**: a dedicated `FastTrack` verb re-signs the
+channel's current pointer in place — same version, same history, the waiver
+set, one new audit entry (the `Rollback` precedent: a write that is not a
+promotion stays out of the ladder). Boxes then skip the hold for exactly
+that version on that channel.
 
-- `PromoteOptions` gains `FastTrack bool`. The promote no-op check learns one
-  nuance: same version but *gaining* fast_track is a write, not a repeat.
+- An already-fast-tracked head is a no-op success, like a repeated promote.
 - **Root key only, enforced at verification, not just at mint** — a
   scoped-key-signed pointer bearing `fast_track` is refused by verifiers,
   matching the grant model's mint-AND-verify rule. Otherwise one leaked
@@ -188,9 +189,11 @@ of the existing step-up gate.
   (a route bound to the same environment as a stable route, or sitting on the
   app's apex) plus "has a stable route at all": an app tripping them while
   bake is off gets a persistent line on its ladder section — "this app looks
-  production-wired but adopts releases immediately" — and the same line in
-  the fleet view. Detection recommends; it never flips the flag (implicit
-  gates are the thing this platform keeps refusing).
+  production-wired but adopts releases immediately". Detection recommends;
+  it never flips the flag (implicit gates are the thing this platform keeps
+  refusing). The fleet page renders the published status snapshot, not
+  console-assembled state, so the nudge lives on the app page; a fleet-page
+  line can follow whenever the snapshot shape next changes.
 
 ## 8. The edge fix
 
