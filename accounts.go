@@ -79,13 +79,19 @@ func RunAccounts(args []string) {
 func runAccountsCreate(args []string) {
 	fs := flag.NewFlagSet("accounts create", flag.ExitOnError)
 	regPath := fs.String("registry", defaultRegistry(), "registry database")
-	name := fs.String("name", "", "account name (free text, need not be unique)")
+	name := fs.String("name", "", "account name (a-z, 0-9, hyphen; need not be unique)")
 	owner := fs.String("owner", "", "keymail address that owns the account — the box-side/headless path, "+
 		"and what to use when this terminal is not logged in")
 	console := fs.String("console", "", "which logged-in console to create it through (only needed with several)")
 	fs.Parse(args)
-	if strings.TrimSpace(*name) == "" {
+	*name = strings.TrimSpace(*name)
+	if *name == "" {
 		log.Fatal("usage: carlos accounts create -name <name> [-owner <address>]")
+	}
+	if !domains.ValidAccountName(*name) {
+		log.Fatalf("accounts create: %q is not a usable account name — 1-63 characters of a-z, 0-9\n"+
+			"and hyphen, no leading or trailing hyphen. The name appears in console URLs and\n"+
+			"resolves -account.", *name)
 	}
 
 	// An ownerless account is the failure this whole path exists to prevent:
@@ -269,7 +275,7 @@ func runAccountsMigrate(args []string) {
 	// Where the app's objects are RIGHT NOW. This is the whole hazard of the
 	// verb, so it is resolved the way the runtime resolves them and not by
 	// assuming a prefix.
-	plan, srcAcct := migrationPlan(ctx, store, *app, *from, *to, dst)
+	plan, srcAcct, hadProduction := migrationPlan(ctx, store, *app, *from, *to, dst)
 	if len(plan) == 0 {
 		fmt.Printf("nothing under %s — nothing to copy\n", release.AppPrefix(srcAcct, *app))
 	}
@@ -343,6 +349,14 @@ func runAccountsMigrate(args []string) {
 		}
 		fmt.Printf("copied %s -> %s\n", c.from, c.to)
 	}
+	// The one object that does not travel. Loud, because nothing downstream
+	// will notice: a destination with no flag simply defaults to "not
+	// production", so the app stops baking silently rather than failing.
+	if hadProduction {
+		fmt.Println("\nNOT COPIED:")
+		fmt.Printf("  %s: carried a production declaration — re-declare it at the destination "+
+			"(the flag is signed per-account and cannot be copied)\n", *app)
+	}
 	if !*dryRun {
 		verifyMigratedPointers(ctx, store, *app, srcAcct, *to, keptPointers)
 	}
@@ -395,6 +409,26 @@ type copyOp struct {
 // pointer rather than an immutable release object.
 func isChannelPointer(rel string) bool { return strings.HasPrefix(rel, "channels/") }
 
+// productionFlagRel is the production flag's key relative to an app prefix —
+// the ONE object this verb must not carry across. Its signed payload NAMES
+// the source account, so a byte copy fails validateProductionFlag at the
+// destination forever: the console shows an unreadable flag, and every box
+// fails toward baking, holding the app's beta and stable heads with no expiry
+// and nothing that reads like an error (verifyMigratedPointers checks channel
+// pointers only). It is re-declared at the destination instead — one POST on
+// the app page, or the same by hand.
+const productionFlagRel = "production.json"
+
+// planCopy adds one object to the migration plan, dropping the production
+// flag and recording that the source had one so the verb can say so.
+func planCopy(out []copyOp, hadProduction *bool, from, rel, dst string) []copyOp {
+	if rel == productionFlagRel {
+		*hadProduction = true
+		return out
+	}
+	return append(out, copyOp{from, dst + rel, isChannelPointer(rel)})
+}
+
 // putOverwrite writes body at key whatever is there now: read the etag, put
 // with it, one retry on a lost race (the CAS-guarded read-then-write the
 // fleet publisher and the console's manifest writer both use). Reports
@@ -443,9 +477,13 @@ func putOverwrite(ctx context.Context, s release.Store, key string, body []byte)
 // under both.) `-from` overrides it with a single explicit prefix, for moving
 // between two non-ops accounts.
 //
-// Returns the copies to make and the account the app is being moved FROM (for
-// the post-copy verification).
-func migrationPlan(ctx context.Context, store release.Store, app, from, to, dst string) ([]copyOp, string) {
+// The production flag is the one object deliberately NOT copied — see
+// productionFlagRel. The third return says the source carried one, so the
+// verb can tell the operator to re-declare it.
+//
+// Returns the copies to make, the account the app is being moved FROM (for
+// the post-copy verification), and whether a production flag was skipped.
+func migrationPlan(ctx context.Context, store release.Store, app, from, to, dst string) ([]copyOp, string, bool) {
 	// The account-less keys, named explicitly. Checked BEFORE ValidAccount:
 	// acctRe is [a-z]{3,16}, which "legacy" satisfies, so the order is what
 	// keeps the sentinel from being read as an account sqid.
@@ -460,11 +498,12 @@ func migrationPlan(ctx context.Context, store release.Store, app, from, to, dst 
 		}
 		fmt.Printf("source: %s (the legacy, account-less keys)\n", src)
 		var out []copyOp
+		hadProduction := false
 		for _, k := range keys {
 			rel := strings.TrimPrefix(k, src)
-			out = append(out, copyOp{k, dst + rel, isChannelPointer(rel)})
+			out = planCopy(out, &hadProduction, k, rel, dst)
 		}
-		return out, release.LegacySource
+		return out, release.LegacySource, hadProduction
 	}
 	if from != "" {
 		if !release.ValidAccount(from) {
@@ -479,11 +518,12 @@ func migrationPlan(ctx context.Context, store release.Store, app, from, to, dst 
 			log.Fatalf("accounts migrate: list %s: %v", src, err)
 		}
 		var out []copyOp
+		hadProduction := false
 		for _, k := range keys {
 			rel := strings.TrimPrefix(k, src)
-			out = append(out, copyOp{k, dst + rel, isChannelPointer(rel)})
+			out = planCopy(out, &hadProduction, k, rel, dst)
 		}
-		return out, from
+		return out, from, hadProduction
 	}
 
 	if to == release.OpsAccount {
@@ -517,19 +557,20 @@ func migrationPlan(ctx context.Context, store release.Store, app, from, to, dst 
 	// per-key precedence described above.
 	seen := map[string]bool{}
 	var out []copyOp
+	hadProduction := false
 	for _, k := range opsKeys {
 		rel := strings.TrimPrefix(k, opsPrefix)
 		seen[rel] = true
-		out = append(out, copyOp{k, dst + rel, isChannelPointer(rel)})
+		out = planCopy(out, &hadProduction, k, rel, dst)
 	}
 	for _, k := range legacyKeys {
 		rel := strings.TrimPrefix(k, legacyPrefix)
 		if seen[rel] {
 			continue // the qualified copy is the live one
 		}
-		out = append(out, copyOp{k, dst + rel, isChannelPointer(rel)})
+		out = planCopy(out, &hadProduction, k, rel, dst)
 	}
-	return out, release.OpsAccount
+	return out, release.OpsAccount, hadProduction
 }
 
 // verifyMigratedPointers re-reads every channel pointer after the copy and
@@ -619,11 +660,81 @@ func verifyMigratedPointers(ctx context.Context, store release.Store, app, srcAc
 	}
 }
 
-// resolveAccount turns a -account value into an account sqid: an exact sqid
-// match wins, then a unique name match; an ambiguous name is an error that
-// lists the candidates rather than picking one. Friendly without being
-// guessy — picking the wrong account here would ship to the wrong tenant.
-func resolveAccount(regPath, want string) string {
+// pickAccount is resolveAccount's core, symmetric over the two identity
+// spaces: want matches an account by sqid OR by name (case-insensitively),
+// with NO precedence between them. Precedence is how a script's -account
+// silently changes target the day a colliding account materializes; a
+// conflict here is loud instead, and names -account-id, the reference that
+// never guesses. A sqid-shaped want that matches nothing passes through (a
+// fresh box may not have reconciled; CI has no registry at all).
+func pickAccount(accts []registry.Account, want string) (string, error) {
+	var candidates []registry.Account
+	for _, a := range accts {
+		if a.Sqid == want || strings.EqualFold(a.Name, want) {
+			candidates = append(candidates, a)
+		}
+	}
+	switch len(candidates) {
+	case 1:
+		return candidates[0].Sqid, nil
+	case 0:
+		// A sqid this registry hasn't materialized yet is still usable: the
+		// bucket is the control plane, and a fresh box may simply not have
+		// reconciled. A NAME, though, can only ever be resolved here.
+		if release.ValidAccount(want) {
+			return want, nil
+		}
+		return "", fmt.Errorf("no account %q here — `carlos accounts list` shows what this box knows", want)
+	default:
+		alts := make([]string, len(candidates))
+		for i, a := range candidates {
+			alts[i] = fmt.Sprintf("%s (%q)", a.Sqid, a.Name)
+		}
+		return "", fmt.Errorf("account %q is ambiguous — pass -account-id with one of: %s",
+			want, strings.Join(alts, ", "))
+	}
+}
+
+// checkAccountID is the ONE gate -account-id passes through, shared by
+// resolveAccount (direct-bucket mode) and apiAccount (API mode) so the two
+// modes can never disagree about what a sqid is. It returns the trimmed id,
+// or "" when the flag was not given.
+//
+// The check is domains.ValidSqid, NOT release.ValidAccount. ValidAccount
+// accepts any lowercase word because it gates bucket path segments, and
+// every account NAME is one — so it accepts "ops", which the frozen encoder
+// (no i, l, o) can never emit for any id. Waved through here, `-account-id
+// ops` would have shipped to apps/ops/..., exited 0, and served nothing: the
+// real ops account is "bab". A name in -account-id is a mistake with no
+// honest reading, so it is refused by shape before anything else happens.
+func checkAccountID(wantID string) string {
+	wantID = strings.TrimSpace(wantID)
+	if wantID == "" || domains.ValidSqid(wantID) {
+		return wantID
+	}
+	// "ops" is THE trap: it is the default -account value, the one account
+	// name every operator types, and it is name-shaped in a way that reads
+	// exactly like a short sqid. Name its actual sqid rather than making
+	// someone go look it up.
+	if wantID == "ops" {
+		log.Fatalf(`-account-id takes a sqid; "ops" is a name — use -account ops, or -account-id %s`, release.OpsAccount)
+	}
+	log.Fatalf("-account-id %q is not a sqid (sqids use only the letters %s — no i, l, o) — "+
+		"it looks like a NAME; names go in -account", wantID, domains.SqidAlphabet)
+	return ""
+}
+
+// resolveAccount turns a -account/-account-id pair into an account sqid.
+// -account-id supersedes -account outright: it is a sqid, matched as a sqid
+// only, never consulted against the registry at all — the reference that
+// cannot be shadowed by a name. Otherwise -account resolves through
+// pickAccount, symmetrically over sqids and names, and an ambiguity is fatal
+// rather than guessed: picking the wrong account here would ship to the
+// wrong tenant.
+func resolveAccount(regPath, want, wantID string) string {
+	if wantID = checkAccountID(wantID); wantID != "" {
+		return wantID
+	}
 	want = strings.TrimSpace(want)
 	if want == "" || want == "ops" {
 		return release.OpsAccount
@@ -644,34 +755,9 @@ func resolveAccount(regPath, want string) string {
 	if err != nil {
 		log.Fatal(err)
 	}
-	for _, a := range accts {
-		if a.Sqid == want {
-			return a.Sqid
-		}
+	sqid, err := pickAccount(accts, want)
+	if err != nil {
+		log.Fatal(err)
 	}
-	var matches []registry.Account
-	for _, a := range accts {
-		if strings.EqualFold(a.Name, want) {
-			matches = append(matches, a)
-		}
-	}
-	switch len(matches) {
-	case 1:
-		return matches[0].Sqid
-	case 0:
-		// A sqid this registry hasn't materialized yet is still usable: the
-		// bucket is the control plane, and a fresh box may simply not have
-		// reconciled. A NAME, though, can only ever be resolved here.
-		if release.ValidAccount(want) {
-			return want
-		}
-		log.Fatalf("no account %q here — `carlos accounts list` shows what this box knows", want)
-	default:
-		var names []string
-		for _, a := range matches {
-			names = append(names, fmt.Sprintf("%s (%s)", a.Sqid, a.Name))
-		}
-		log.Fatalf("account %q is ambiguous — use a sqid: %s", want, strings.Join(names, ", "))
-	}
-	return release.OpsAccount
+	return sqid
 }

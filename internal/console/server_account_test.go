@@ -41,6 +41,26 @@ func TestNonMemberGetsIdenticalNotFound(t *testing.T) {
 	}
 }
 
+// A member can address an account by its name; the page is the same page
+// its sqid serves.
+func TestAccountNameResolvesForMember(t *testing.T) {
+	fx := newConsoleFixture(t)
+	c := newBrowser(t)
+	signUp(t, fx, c, "code-1")
+	id := testAccountID()
+	sqid := accountSqid(id)
+	if err := fx.st.CreateAccount(id, sqid, "amadan", "paul@keymail.dev", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	st, _, byName := get(t, c, fx.ts.URL+"/a/amadan/")
+	if st != http.StatusOK {
+		t.Fatalf("GET /a/amadan/ = %d, want 200", st)
+	}
+	if !strings.Contains(byName, "amadan") {
+		t.Fatalf("name-resolved page does not mention the account")
+	}
+}
+
 func TestLandingRedirectsToLastAccount(t *testing.T) {
 	fx := newConsoleFixture(t)
 	c := newBrowser(t)
@@ -65,8 +85,160 @@ func TestLandingRedirectsToLastAccount(t *testing.T) {
 	}
 }
 
+// Landing prefers the readable URL: a viewer whose account has a unique
+// slug-shaped name lands on /a/<name>/, and the page's nav links use it,
+// while its forms keep posting to the sqid path.
+func TestLandingPrefersNameSegment(t *testing.T) {
+	fx := newConsoleFixture(t)
+	fx.setUser("solo@keymail.dev")
+	c := newBrowser(t)
+	signUp(t, fx, c, "code-solo")
+	id := testAccountID()
+	sqid := accountSqid(id)
+	if err := fx.st.CreateAccount(id, sqid, "amadan", "solo@keymail.dev", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if st, _, _ := get(t, c, fx.ts.URL+"/a/"+sqid+"/"); st != http.StatusOK {
+		t.Fatal("visit to set MRU")
+	}
+	st, loc, _ := get(t, c, fx.ts.URL+"/")
+	if st != http.StatusFound || loc != "/a/amadan/" {
+		t.Fatalf("landing = %d -> %q, want 302 -> /a/amadan/", st, loc)
+	}
+	_, _, body := get(t, c, fx.ts.URL+"/a/amadan/")
+	if !strings.Contains(body, `href="/a/amadan/"`) {
+		t.Errorf("nav links should use the name segment")
+	}
+	if !strings.Contains(body, `action="/a/`+sqid+`/`) {
+		t.Errorf("form actions must stay on the sqid path")
+	}
+}
+
+// The switcher's non-current rows must link somewhere real on every page that
+// renders it — not just the pages that happen to load Accounts through
+// accountPage. /accounts/new fills its own Accounts (for the switcher's
+// trigger, not chrome accountPage builds), and it must fill Seg on each row
+// too, or the link degenerates to href="/a//" for any account whose name
+// isn't its own preferred segment.
+func TestSwitcherLinksUsePreferredSegmentsEverywhere(t *testing.T) {
+	fx := newConsoleFixture(t)
+	fx.setUser("duo@keymail.dev")
+	c := newBrowser(t)
+	signUp(t, fx, c, "code-duo") // mints a personal account named by address (not slug-shaped)
+
+	accts, err := fx.st.AccountsFor("duo@keymail.dev")
+	if err != nil || len(accts) != 1 {
+		t.Fatalf("AccountsFor = %+v %v, want one minted account", accts, err)
+	}
+	personalSqid := accts[0].Sqid
+
+	id := testAccountID()
+	sqid := accountSqid(id)
+	if err := fx.st.CreateAccount(id, sqid, "amadan", "duo@keymail.dev", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+
+	// On the personal account's own page, "amadan" is the non-current row —
+	// its href must be the name, not a dead "/a//".
+	if st, _, _ := get(t, c, fx.ts.URL+"/a/"+personalSqid+"/"); st != http.StatusOK {
+		t.Fatalf("personal account page = %d", st)
+	}
+	_, _, body := get(t, c, fx.ts.URL+"/a/"+personalSqid+"/")
+	if !strings.Contains(body, `href="/a/amadan/"`) {
+		t.Errorf("account page switcher: non-current row for the named account has no usable href:\n%s", body)
+	}
+
+	// /accounts/new builds its own Accounts list (not through accountPage).
+	// The MRU is still the personal account, so "amadan" is again the
+	// non-current row there too.
+	_, _, body = get(t, c, fx.ts.URL+"/accounts/new")
+	if !strings.Contains(body, `href="/a/amadan/"`) {
+		t.Errorf("/accounts/new switcher: non-current row for the named account has no usable href:\n%s", body)
+	}
+	if strings.Contains(body, `href="/a//"`) {
+		t.Errorf("/accounts/new switcher rendered a dead href:\n%s", body)
+	}
+}
+
 // A user with no memberships at all gets a personal account minted on the
 // spot — with a bucket manifest, so every box materializes the same identity.
+// A name the viewer cannot resolve — someone ELSE's account — answers with
+// the byte-identical 404 an unknown page gets, exactly as sqids do.
+func TestAccountNameNotProbeable(t *testing.T) {
+	fx := newConsoleFixture(t)
+	id := testAccountID()
+	if err := fx.st.CreateAccount(id, accountSqid(id), "secretco", "paul@keymail.dev", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	fx.setUser("bob@keymail.dev")
+	c := newBrowser(t)
+	signUp(t, fx, c, "code-bob")
+	st, _, body := get(t, c, fx.ts.URL+"/a/secretco/")
+	_, _, ghost := get(t, c, fx.ts.URL+"/definitely-not-a-page")
+	if st != http.StatusNotFound || body != ghost {
+		t.Fatalf("non-member name lookup: status %d, body match %v — want the byte-identical 404", st, body == ghost)
+	}
+}
+
+// Two memberships sharing a name: GET renders the picker naming both sqids;
+// a POST to the ambiguous segment is refused with the same 404 — even with a
+// good CSRF token and an owner behind it, so the refusal is resolution's and
+// not some other gate's.
+func TestAmbiguousNameRendersPicker(t *testing.T) {
+	fx := newConsoleFixture(t)
+	c := newBrowser(t)
+	signUp(t, fx, c, "code-1")
+	csrf := sessionToken(t, fx, c)
+	idA, idB := testAccountID(), testAccountID()
+	sqidA, sqidB := accountSqid(idA), accountSqid(idB)
+	for _, x := range []struct {
+		id   int64
+		sqid string
+	}{{idA, sqidA}, {idB, sqidB}} {
+		if err := fx.st.CreateAccount(x.id, x.sqid, "amadan", "paul@keymail.dev", time.Now()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	st, _, body := get(t, c, fx.ts.URL+"/a/amadan/")
+	if st != http.StatusOK {
+		t.Fatalf("ambiguous GET = %d, want 200 picker", st)
+	}
+	if !strings.Contains(body, "/a/"+sqidA+"/") || !strings.Contains(body, "/a/"+sqidB+"/") {
+		t.Fatalf("picker must link both candidates by sqid:\n%s", body)
+	}
+	if st, _, _ := postForm(t, c, fx.ts.URL+"/a/amadan/invite",
+		url.Values{"csrf": {csrf}, "address": {"x@keymail.dev"}}); st != http.StatusNotFound {
+		t.Errorf("POST to ambiguous segment = %d, want 404", st)
+	}
+	// And the refused POST did nothing: no invite in either account.
+	for _, id := range []int64{idA, idB} {
+		if pending, _ := fx.st.PendingInvites(id); len(pending) != 0 {
+			t.Errorf("ambiguous POST still invited into account %d: %+v", id, pending)
+		}
+	}
+}
+
+// A name that equals another membership's SQID is ambiguous the same way —
+// symmetric resolution never silently prefers one space over the other.
+func TestNameSqidCollisionRendersPicker(t *testing.T) {
+	fx := newConsoleFixture(t)
+	c := newBrowser(t)
+	signUp(t, fx, c, "code-1")
+	idA := testAccountID()
+	sqidA := accountSqid(idA)
+	if err := fx.st.CreateAccount(idA, sqidA, "amadan", "paul@keymail.dev", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	idB := testAccountID()
+	if err := fx.st.CreateAccount(idB, accountSqid(idB), sqidA, "paul@keymail.dev", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	st, _, body := get(t, c, fx.ts.URL+"/a/"+sqidA+"/")
+	if st != http.StatusOK || !strings.Contains(body, "/a/"+accountSqid(idB)+"/") {
+		t.Fatalf("sqid-vs-name collision: status %d — want the picker listing both", st)
+	}
+}
+
 func TestLandingMintsPersonalAccountWhenNoMemberships(t *testing.T) {
 	fx := newConsoleFixture(t)
 	fx.setUser("newbie@keymail.dev")
@@ -342,26 +514,26 @@ func TestNewAccountScreen(t *testing.T) {
 	// Creating from the screen lands you in the account it made.
 	csrf := sessionToken(t, fx, c)
 	st, loc, _ := postForm(t, c, fx.ts.URL+"/accounts/new",
-		url.Values{"csrf": {csrf}, "name": {"Woodstar"}})
+		url.Values{"csrf": {csrf}, "name": {"woodstar"}})
 	if st != http.StatusSeeOther {
 		t.Fatalf("create = %d -> %q, want 303", st, loc)
 	}
 	accts, _ := fx.st.AccountsFor("paul@keymail.dev")
 	var made *Account
 	for i := range accts {
-		if accts[i].Name == "Woodstar" {
+		if accts[i].Name == "woodstar" {
 			made = &accts[i]
 		}
 	}
 	if made == nil {
-		t.Fatalf("AccountsFor = %+v, want a Woodstar", accts)
+		t.Fatalf("AccountsFor = %+v, want a woodstar", accts)
 	}
 	if loc != "/a/"+made.Sqid+"/" {
 		t.Fatalf("landed at %q, want /a/%s/", loc, made.Sqid)
 	}
 	// And the account you landed in is the one the header now names.
 	_, _, body = get(t, c, fx.ts.URL+loc)
-	if h := header(t, body); !strings.Contains(h, "Woodstar") {
+	if h := header(t, body); !strings.Contains(h, "woodstar") {
 		t.Errorf("the header does not name the account just created:\n%s", h)
 	}
 }
@@ -377,8 +549,36 @@ func TestNewAccountScreenRejectsAnEmptyNameInPlace(t *testing.T) {
 	if st != http.StatusSeeOther || loc != "/accounts/new" {
 		t.Fatalf("empty name = %d -> %q, want 303 -> /accounts/new", st, loc)
 	}
-	if _, _, body := get(t, c, fx.ts.URL+"/accounts/new"); !strings.Contains(body, "needs a name") {
+	if _, _, body := get(t, c, fx.ts.URL+"/accounts/new"); !strings.Contains(body, "Account names appear in URLs") {
 		t.Errorf("the screen does not say why it refused:\n%s", body)
+	}
+}
+
+// The three edges where a human types a name all refuse a non-slug; the
+// auto-mint path (address-named personal accounts) must NOT be validated —
+// a mint that can refuse strands a signed-in user.
+func TestNewAccountNameValidated(t *testing.T) {
+	fx := newConsoleFixture(t)
+	c := newBrowser(t)
+	signUp(t, fx, c, "code-1")
+	csrf := sessionToken(t, fx, c)
+	before, err := fx.st.AccountsFor("paul@keymail.dev")
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, loc, _ := postForm(t, c, fx.ts.URL+"/accounts/new", url.Values{"csrf": {csrf}, "name": {"Paul's Stuff!"}})
+	if st != http.StatusSeeOther || loc != "/accounts/new" {
+		t.Fatalf("bad name = %d -> %q, want 303 back to the form", st, loc)
+	}
+	after, err := fx.st.AccountsFor("paul@keymail.dev")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(after) != len(before) {
+		t.Fatal("a rejected name must not create an account")
+	}
+	if st, _, _ := postForm(t, c, fx.ts.URL+"/accounts/new", url.Values{"csrf": {csrf}, "name": {"amadan"}}); st != http.StatusSeeOther {
+		t.Fatalf("good name = %d, want 303 into the new account", st)
 	}
 }
 
@@ -503,19 +703,19 @@ func TestCreateAccountFromConsole(t *testing.T) {
 	csrf := sessionToken(t, fx, c)
 
 	st, loc, _ := postForm(t, c, fx.ts.URL+"/accounts/new",
-		url.Values{"csrf": {csrf}, "name": {"Kass"}})
+		url.Values{"csrf": {csrf}, "name": {"kass"}})
 	if st != http.StatusSeeOther || !strings.HasPrefix(loc, "/a/") {
 		t.Fatalf("create account = %d -> %q", st, loc)
 	}
 	accts, _ := fx.st.AccountsFor("paul@keymail.dev")
 	var made *Account
 	for i := range accts {
-		if accts[i].Name == "Kass" {
+		if accts[i].Name == "kass" {
 			made = &accts[i]
 		}
 	}
 	if made == nil || made.Role != RoleOwner {
-		t.Fatalf("AccountsFor = %+v, want an owned Kass", accts)
+		t.Fatalf("AccountsFor = %+v, want an owned kass", accts)
 	}
 	if _, _, err := fx.rel.Get(t.Context(), AccountManifestKey(made.Sqid)); err != nil {
 		t.Errorf("no manifest for the new account: %v", err)

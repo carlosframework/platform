@@ -135,7 +135,7 @@ func TestAccountsCreateNeedsAnOwner(t *testing.T) {
 		"HOME="+tmp,
 		"CARLOS_CONSOLE=",
 	)
-	cmd := exec.Command(bin, "accounts", "create", "-name", "Orphan")
+	cmd := exec.Command(bin, "accounts", "create", "-name", "orphan")
 	cmd.Env = env
 	// pick() walks cwd ancestors for .carlos/config, so the subprocess must not run from the real checkout.
 	cmd.Dir = tmp
@@ -154,13 +154,43 @@ func TestAccountsCreateNeedsAnOwner(t *testing.T) {
 	}
 }
 
+// A non-slug name is refused before anything is minted — this is the third
+// (and only bucket-writing) door, so a shape mistake here must not reach
+// domains.MintAccount at all. -owner is supplied so the refusal is
+// unambiguously about the NAME, not the ownerless-account path above.
+func TestAccountsCreateRefusesANonSlugName(t *testing.T) {
+	bin := buildCarlos(t)
+	tmp := t.TempDir()
+	storeDir := filepath.Join(tmp, "store")
+	env := carlosTestEnv(t,
+		"CARLOS_DEPLOYMENT_DIR="+storeDir,
+		"CARLOS_DATA_DIR="+tmp,
+	)
+	cmd := exec.Command(bin, "accounts", "create", "-name", "Paul's Stuff!", "-owner", "paul@keymail.dev")
+	cmd.Env = env
+	// pick() walks cwd ancestors for .carlos/config, so the subprocess must not run from the real checkout.
+	cmd.Dir = tmp
+	out, err := cmd.CombinedOutput()
+	if err == nil {
+		t.Fatalf("non-slug accounts create exited 0:\n%s", out)
+	}
+	if !strings.Contains(string(out), "not a usable account name") {
+		t.Fatalf("refusal does not name the shape rule:\n%s", out)
+	}
+	// Nothing was minted: a rejected name must not burn an id or leave a
+	// half-made account in the bucket.
+	if keys, err := release.NewDirStore(storeDir).List(t.Context(), "accounts/"); err != nil || len(keys) != 0 {
+		t.Fatalf("a refused create left %v behind (%v)", keys, err)
+	}
+}
+
 // The headless path: -owner names the owner outright, no login, no browser,
 // and the address lands in the manifest every box materializes identity from.
 func TestAccountsCreateWithOwnerFlag(t *testing.T) {
 	bin := buildCarlos(t)
 	tmp := t.TempDir()
 	storeDir := filepath.Join(tmp, "store")
-	cmd := exec.Command(bin, "accounts", "create", "-name", "Kass", "-owner", "paul@keymail.dev")
+	cmd := exec.Command(bin, "accounts", "create", "-name", "kass", "-owner", "paul@keymail.dev")
 	cmd.Env = append(os.Environ(),
 		"CARLOS_DEPLOYMENT_DIR="+storeDir,
 		"CARLOS_CREDENTIALS="+filepath.Join(tmp, "credentials"),
@@ -190,8 +220,46 @@ func TestAccountsCreateWithOwnerFlag(t *testing.T) {
 	if err := json.Unmarshal(body, &m); err != nil {
 		t.Fatal(err)
 	}
-	if m.Owner != "paul@keymail.dev" || m.Name != "Kass" {
-		t.Fatalf("manifest = %+v, want Kass owned by paul", m)
+	if m.Owner != "paul@keymail.dev" || m.Name != "kass" {
+		t.Fatalf("manifest = %+v, want kass owned by paul", m)
+	}
+}
+
+// A padded name is trimmed BEFORE it is validated or minted — the gate and
+// the write must agree on what "the name" is. Before this fix, -name "
+// kass " passed ValidAccountName on the trimmed copy but handed the
+// untrimmed original to MintAccount, landing padding in the manifest
+// through the one edge that writes straight to the bucket.
+func TestAccountsCreateTrimsTheNameBeforeMinting(t *testing.T) {
+	bin := buildCarlos(t)
+	tmp := t.TempDir()
+	storeDir := filepath.Join(tmp, "store")
+	cmd := exec.Command(bin, "accounts", "create", "-name", " kass ", "-owner", "paul@keymail.dev")
+	cmd.Env = carlosTestEnv(t,
+		"CARLOS_DEPLOYMENT_DIR="+storeDir,
+		"CARLOS_DATA_DIR="+tmp,
+	)
+	// pick() walks cwd ancestors for .carlos/config, so the subprocess must not run from the real checkout.
+	cmd.Dir = tmp
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("carlos accounts create -name ' kass ': %v\n%s", err, out)
+	}
+	store := release.NewDirStore(storeDir)
+	keys, err := store.List(t.Context(), "accounts/")
+	if err != nil || len(keys) != 1 {
+		t.Fatalf("account manifests = %v (%v), want exactly one", keys, err)
+	}
+	body, _, err := store.Get(t.Context(), keys[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	var m domains.AccountManifest
+	if err := json.Unmarshal(body, &m); err != nil {
+		t.Fatal(err)
+	}
+	if m.Name != "kass" {
+		t.Fatalf("manifest name = %q, want the trimmed %q", m.Name, "kass")
 	}
 }
 
@@ -213,7 +281,7 @@ func TestAccountsCreateUsesTheLoggedInIdentity(t *testing.T) {
 	if err := os.WriteFile(creds, raw, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	cmd := exec.Command(bin, "accounts", "create", "-name", "Kass")
+	cmd := exec.Command(bin, "accounts", "create", "-name", "kass")
 	cmd.Env = append(os.Environ(),
 		"CARLOS_CREDENTIALS="+creds,
 		"CARLOS_DATA_DIR="+tmp,
@@ -483,7 +551,7 @@ func TestE2ECLIThroughConsole(t *testing.T) {
 	// apiSession level instead: the exact call runPromote's API-mode branch
 	// makes, against the same real server, over the same credential.
 	sess := &apiSession{c: newConsoleClient(ts.URL, token), console: ts.URL, address: addr}
-	if _, err := sess.promote(context.Background(), "ops", "titogo", "abc1234", "stable"); err == nil {
+	if _, err := sess.promote(context.Background(), apiAcct{Seg: "ops"}, "titogo", "abc1234", "stable"); err == nil {
 		t.Fatal("promote to stable must refuse")
 	} else {
 		if !strings.Contains(err.Error(), ts.URL) {

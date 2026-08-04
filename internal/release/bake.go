@@ -13,7 +13,8 @@
 // promote`). beta's 24h absorbs the caught-within-a-day mass of real
 // supply-chain incidents; stable's 72h additionally spans a weekend, so a
 // Friday-night malicious publish is seen by a human on Monday with margin to
-// pull it back.
+// pull it back. edge has no window either — merged to main is picked up as it
+// lands (pipelines spec §3).
 //
 // There is deliberately NO publisher-side bypass ("critical fix, skip the
 // hold") — that flag is the first thing an attacker sets. The bypass is
@@ -23,6 +24,7 @@ package release
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math/rand"
 	"os"
@@ -35,6 +37,7 @@ import (
 // overrides come from host config as a replacement map passed by the caller.
 var DefaultHolds = map[string]time.Duration{
 	"canary/*": 0,
+	"edge":     0,
 	"beta":     24 * time.Hour,
 	"stable":   72 * time.Hour,
 }
@@ -84,6 +87,27 @@ type FirstSeen struct {
 	// channelClockKey.
 	Channels map[string]map[string]time.Time `json:"channels"`
 
+	// Production is the per-app production-flag memory (2026-08-04 console
+	// bake controls spec §4), keyed with clockSep — the same SEPARATOR
+	// argument as channelClockKey (a channel segment may contain "/"; an
+	// account or app name never contains clockSep). prodKey folds "" and
+	// OpsAccount to the same key — there is no legacy bare shape to
+	// preserve here, this memory is new, so callers can pass whatever
+	// RouteAccount(rt) (adopt.go) returns and land on the right memory
+	// either way.
+	//
+	// ADDITIVE, but only one pass deep: an OLD binary that Saves this file
+	// re-marshals the struct IT knows about, which has no Production field —
+	// its write DELETES every app's production memory from the shared file.
+	// That is not silently unsafe: the latch re-latches from the bucket flag
+	// the very next pass a new binary reads it (true stays true), and a lost
+	// ratchet clock simply restarts from that pass's sighting (an
+	// in-progress off-ratchet gets pushed out, never skipped) — both are the
+	// closed direction on their own. A mixed-version rollout only ever costs
+	// up to one pass of this memory; it never lets an off-flag through
+	// early, and never lets a deleted true downgrade anything either.
+	Production map[string]*prodMemory `json:"production,omitempty"`
+
 	path string // where Save persists; set by LoadFirstSeen
 
 	// migrated marks a clock LoadFirstSeenMigrating built from its
@@ -92,6 +116,12 @@ type FirstSeen struct {
 	// change this pass — see LoadFirstSeenMigrating's doc comment for why
 	// a changed-gated Save alone isn't enough to make the migration durable.
 	migrated bool
+
+	// tainted marks a clock whose file read succeeded but did NOT parse as
+	// JSON — distinct from a missing file, which is just a fresh, empty
+	// clock. Never serialized (unexported); see LoadFirstSeen and
+	// ProductionBake for why the two failure modes must be told apart.
+	tainted bool
 }
 
 // channelClockKey identifies one channel head's clock. The ACCOUNT is part of
@@ -126,16 +156,44 @@ func channelClockKey(acct, app, channel string) string {
 // name (appRe) or a channel segment (channelSegRe).
 const clockSep = "|"
 
-// LoadFirstSeen reads the bake clock from path. A missing or corrupt file is
-// an empty clock — every head then bakes from "now", which fails closed (a
-// wiped clock delays updates; it never lets one through early).
+// LoadFirstSeen reads the bake clock from path. For the CHANNEL clock, a
+// missing OR corrupt file is simply an empty clock — every head then bakes
+// from "now", which fails closed (a wiped clock delays updates; it never
+// lets one through early either way).
+//
+// For the PRODUCTION memory (§4), those two failure modes must be told
+// apart. A file that reads but does not PARSE marks the clock tainted, and
+// ProductionBake fails toward baking for every held head on a tainted
+// clock — the same closed direction, reached differently, because an
+// unmarshal error can leave Production nil or half-written rather than
+// usably empty. A file that is simply ABSENT, though, is indistinguishable
+// from a fresh box: the same read that lets the channel clock safely
+// restart "from now" also silently loses the production latch and the
+// off-ratchet's replay floor, because there is nothing on disk to say a
+// latch ever existed. That gap is accepted: the latch defends against
+// BUCKET-side tampering (someone with bucket write but no key deleting the
+// flag object) — a box's own /data is a different trust boundary. Whatever
+// already has write access there already holds adopt authority, i.e.
+// already controls what this box installs; deleting its bake-clock file
+// buys it nothing a corrupt bucket object would.
 func LoadFirstSeen(path string) *FirstSeen {
 	st := &FirstSeen{path: path}
 	if raw, err := os.ReadFile(path); err == nil {
-		_ = json.Unmarshal(raw, st)
+		if err := json.Unmarshal(raw, st); err != nil {
+			st.tainted = true
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		// The file EXISTS but this process could not read it (EACCES,
+		// EISDIR, an I/O error) — a different failure than "no file", and
+		// one this box cannot tell apart from a bucket object it can't
+		// trust either. Same taint, same fail-toward-baking direction.
+		st.tainted = true
 	}
 	if st.Channels == nil {
 		st.Channels = map[string]map[string]time.Time{}
+	}
+	if st.Production == nil {
+		st.Production = map[string]*prodMemory{}
 	}
 	if st.Jitter < 0 || st.Jitter >= 0.25 {
 		st.Jitter = 0
@@ -301,4 +359,119 @@ func Hold(st *FirstSeen, acct, app, channel, version string, holds map[string]ti
 		return fmt.Sprintf("in its supply-chain bake window until %s", at.UTC().Format("2006-01-02 15:04 MST"))
 	}
 	return ""
+}
+
+// ---- production memory ------------------------------------------------------
+
+// prodMemory is one app's production-flag memory on this box. It exists to
+// hold two properties no bucket read can: DELETION IS NOT A DOWNGRADE (once
+// a verified production: true is seen, absence never clears it — anyone
+// with bucket write but no key can delete an object), and A STALE FLAG
+// CANNOT BE REPLAYED (an off from a past era, re-written by someone with
+// bucket access alone, must not roll back a newer on).
+type prodMemory struct {
+	// WasProduction latches on the first verified production: true.
+	WasProduction bool `json:"was_production,omitempty"`
+	// NewestSetAt is the replay floor: the newest set_at this box has
+	// honored. Anything at or below it is old news.
+	NewestSetAt time.Time `json:"newest_set_at,omitzero"`
+	// OffSetAt is the discriminator: non-zero means the newest verified word
+	// for this app is off (only ever read via IsZero — its VALUE isn't
+	// otherwise consulted; NewestSetAt already carries the replay floor).
+	// OffFirstSeen is when THIS BOX first saw that off-flag edition — the
+	// ratchet clock, the box's own observation, never the flag's own
+	// timestamp (same argument as the bake clock itself).
+	OffSetAt     time.Time `json:"off_set_at,omitzero"`
+	OffFirstSeen time.Time `json:"off_first_seen,omitzero"`
+}
+
+// prodKey identifies one app's production memory. Joined with clockSep for
+// the same reason channelClockKey is (an app or account name can never
+// contain it, unlike a channel segment), and it folds "" and OpsAccount to
+// the same key — unlike channelClockKey there's no legacy bare shape to
+// keep separate, this memory is new, so RouteAccount(rt)'s either form
+// always resolves to the one record.
+func prodKey(acct, app string) string {
+	if acct == "" || acct == OpsAccount {
+		acct = OpsAccount
+	}
+	return acct + clockSep + app
+}
+
+// ObserveProduction folds one VERIFIED flag read into this box's memory.
+// nil (no object in the bucket) changes nothing — absence is not evidence.
+// Returns whether anything changed; the caller persists via Save. Never
+// call it with a flag that failed verification: like Observe, the memory
+// only ever ticks for signed documents.
+func (st *FirstSeen) ObserveProduction(acct, app string, flag *ProductionFlag, now time.Time) bool {
+	if flag == nil {
+		return false
+	}
+	key := prodKey(acct, app)
+	mem := st.Production[key]
+	if mem == nil {
+		mem = &prodMemory{}
+	}
+	// The replay floor. Equal set_at is the object already recorded — the
+	// every-pass re-read — so nothing changes; older is a replay and is
+	// ignored outright.
+	if !flag.SetAt.After(mem.NewestSetAt) {
+		return false
+	}
+	mem.NewestSetAt = flag.SetAt
+	if flag.Production {
+		mem.WasProduction = true
+		mem.OffSetAt, mem.OffFirstSeen = time.Time{}, time.Time{}
+	} else {
+		mem.OffSetAt = flag.SetAt
+		mem.OffFirstSeen = now.UTC().Truncate(time.Second)
+	}
+	st.Production[key] = mem
+	return true
+}
+
+// ProductionBake is the adopt pass's one question: does the supply-chain
+// window apply to this app on this box right now? Call ObserveProduction
+// first — this reads memory, plus flagErr, which is non-nil when a flag
+// object EXISTS but would not read or verify: that fails toward baking (an
+// attacker who can corrupt but not sign must not shorten anything).
+// hasBakeableHead is the spec §4 carve-out: with no held channel head
+// resolved this pass, an off-flag needs no ratchet — there is nothing at a
+// baked head to protect.
+func (st *FirstSeen) ProductionBake(acct, app string, flagErr error, hasBakeableHead bool, holds map[string]time.Duration, now time.Time) bool {
+	if st.tainted {
+		// This box's own clock file existed but couldn't be read or didn't
+		// parse — untrustworthy in a way absence never is. Fail toward
+		// baking for every held head, same direction as flagErr, for the
+		// lifetime of THIS load: tainted is set once, in LoadFirstSeen, and
+		// nothing clears it in memory afterward. Save rewrites the file
+		// from this struct's current (now-valid, in-memory) content, so the
+		// NEXT LoadFirstSeen of that path starts clean.
+		return true
+	}
+	if flagErr != nil {
+		return true
+	}
+	mem := st.Production[prodKey(acct, app)]
+	if mem == nil {
+		return false // never declared production — the default
+	}
+	if mem.OffSetAt.IsZero() {
+		// The newest verified word is production: true — or the flag has
+		// vanished since, which never downgrades (WasProduction latches).
+		return mem.WasProduction
+	}
+	// The newest verified word is production: false.
+	if !mem.WasProduction {
+		return false // off, and never was on: nothing to ratchet
+	}
+	if !hasBakeableHead {
+		return false // the carve-out
+	}
+	// The ratchet: off is honored only after the stable window has elapsed
+	// on this box's own sighting of the off-flag, jittered like any hold —
+	// the flag defends itself with the mechanism it controls.
+	d := HoldFor(holds, RungStable)
+	eligible := mem.OffFirstSeen.Add(time.Duration(float64(d) * (1 + st.Jitter)))
+	return now.Before(eligible)
 }
