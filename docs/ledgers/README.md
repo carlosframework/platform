@@ -13,7 +13,10 @@ design), `docs/superpowers/plans/2026-08-03-open-ledgers-primitive.md` (Plan
 `docs/superpowers/plans/2026-08-03-open-ledgers-pages.md` (Plan 2 — roadmap,
 milestones, the typed pages, the discovery index) and
 `docs/superpowers/plans/2026-08-04-open-ledgers-carbon-contributors.md`
-(Plan 3 — carbon, contributors, `carlos ledger check`).
+(Plan 3 — carbon, contributors, `carlos ledger check`), and
+`docs/superpowers/plans/2026-08-04-open-ledgers-prompts.md` (Plan 4 — the
+prompt registry: `carlos ledger prompts sweep|build|publish`, §6's redaction
+and fail-closed re-scan, Haiku summarisation).
 
 ## Before the first publish: confirm the roadmap seed
 
@@ -217,6 +220,7 @@ One table, one line per ledger this binary knows how to check:
 | --- | --- | --- |
 | `carbon` | `ok` / `owed` / `warn` / `unknown` | local transcript days this source has usage for that aren't in any published period yet; `warn` once the oldest of those crosses the prune horizon |
 | `contributors` | `ok` / `n/a` / `unknown` | **never** `owed` or `warn` (ruling 22 — staleness costs nothing here, so there is no nag) |
+| `prompts` | `ok` / `owed` / `n/a` / `unknown` | local sessions absent from the published corpus, or published but unsummarised; `n/a` on a machine with no `~/.carlos/prompts/` state — the nag follows the choice to publish, never precedes it (ruling 12) |
 
 `unknown` (an unreachable console, an unparseable head entry, a local scan
 that timed out) **never** sets the exit code — ruling 21: a nag that fires on
@@ -306,6 +310,291 @@ line near the running total is the most recent entry's, while the kilograms
 it sits above are summed across every period the page has read so far. Two
 different scopes on the same screen, on purpose — reading them as the same
 scope would misattribute an older period's kilograms to a newer factor set.
+
+## Prompts — the prompt registry (Plan 4)
+
+The fourth and last of the open-ledgers chains, and the only one that reads
+transcript **content** rather than usage numbers. It is a contributor-machine
+command: it runs where the transcripts are, reads only the machine it runs
+on, and publishing it is that contributor's own choice (§3.3) — a machine
+with no `~/.carlos/prompts/` state hears nothing from `carlos ledger check`
+about it, ever.
+
+### What publishes, and what does not
+
+The registry publishes **the prompts a human typed, and machine-written
+one-line gists of the replies** — not whole redacted transcripts. Measured on
+the plan's own calibration machine over a 7-day window (91 transcript files):
+
+| material | count | bytes |
+|---|---:|---:|
+| human prompts (`typed`/`queued`/`suggestion_accepted`) | 863 | 0.15 MiB |
+| assistant text blocks | 5 687 | 2.49 MiB |
+| assistant `tool_use` inputs | 20 510 | 18.32 MiB |
+| user `tool_result` + other user lines | 22 130 | 93.67 MiB |
+| non-message meta lines | 53 067 | 29.55 MiB |
+
+That machine's whole transcript tree was 872 MiB across 1 643 files, with a
+single session at 18.55 MiB against the primitive's 4 MiB blob cap.
+Publishing whole redacted transcripts would not fit the cap, would put
+multi-GB/year into a versioned bucket with no delete verb, and 99.8% of those
+bytes are machine-generated tool output — the material a credential detector
+is worst at. **Never published, ever:** raw assistant replies, tool inputs,
+tool results, attachments, thinking blocks, or any line the reader could not
+positively confirm a human typed (an *absent* `promptSource` excludes and
+counts, it is never guessed at as human). This is the plan's biggest ruling
+(ruling 1) and the one most worth overturning if you disagree with it — doing
+so means raising the blob cap and accepting much larger annual publication
+first.
+
+### The loop: sweep → review → build → publish
+
+```
+carlos ledger prompts sweep     # read-only, offline: proposes withhold lines
+# you edit ~/.carlos/prompts-sessions.txt by hand
+carlos ledger prompts build     # offline: redacts, merges, summarises, verifies
+carlos ledger prompts publish   # the ONE networked verb: uploads + appends
+```
+
+`build` never publishes and `publish` never builds — `-dry-run` exists on
+both. Every flagged session from the crown-jewel sweep (below) must carry
+one of three dispositions in the sessions file before `build` will proceed
+at all:
+
+| verb | what it publishes | when to use it |
+|---|---|---|
+| `withhold <id> <reason>` | a tombstone only: date, prompt count, one of `personal-safety`/`security`/`third-party`/`beyond-intent` — no content | the session's narrative itself is the risk, regardless of what got redacted |
+| `omit <id>` | nothing — not even a tombstone; only the aggregate omitted count moves | you don't want this session on the record at all, tombstone included |
+| `reviewed <id> <note>` | publishes normally; the count publishes too, as `security_reviewed` | you read the session's *published* material (not the raw transcript) and judged it safe |
+
+`reviewed` is the one you will use most, and its count is on the record for
+exactly the reason the personal budget's count is: an escape hatch with no
+honesty mechanism is just a way to make the mandatory check optional.
+
+**The sweep's terms go on the line BEFORE the disposition, not trailing it**
+— `control.ParseSessions` refuses any field after a `withhold`'s reason, so a
+same-line trailing comment would make the sweep's own output unappendable.
+(The plan text originally said "trailing comment"; that was wrong and has
+been corrected in the plan document itself as part of this task.)
+
+### The personal budget
+
+`-personal <file>` is your own list of phrases to redact, one per line
+(`/regex/` lines redact both the literal text and the pattern). No
+justification is owed for an entry — the per-session redaction count is the
+honesty mechanism, the same as every mechanical category's count. **Do not
+put your own name, or anything that also appears in the corpus's own
+structural metadata (the `contributor` field, a source label), into this
+list** — `leakscan`'s literal set is built from every personal entry, so a
+personal entry that matches text the corpus is *supposed* to carry makes the
+corpus permanently unbuildable, not just that one session.
+
+**The sentinel half of §6.2's `claude-local-md` rule has no CLI flag** — there
+is no `-sentinels`, so a `CLAUDE.local.md` phrase surviving the block
+scanner cannot be swept up by a sentinel list from this binary today. The
+personal budget is the operator's actual route to the same outcome, with two
+differences: `-personal` redacts only the *matched text*, not the whole
+containing string the sentinel mechanism would nuke, and it always
+publishes a visible count. If a phrase from `CLAUDE.local.md` needs to be
+guaranteed gone rather than merely caught by pattern, add it to `-personal`
+directly.
+
+### Known redaction blind spots — read before your first build
+
+The detector chain (`redact`) and the independent verifier (`leakscan`) are
+good, not omniscient. These are documented gaps, not bugs to file:
+
+- **Single-case alphanumeric secrets are invisible to BOTH packages, by
+  construction.** The class test that spares git SHAs and UUIDs (pure hex,
+  or all-lowercase/all-uppercase never mixing case) is the same test that
+  spares a lowercase-hex API key or a base32 TOTP seed — neither scanner can
+  tell "this run of characters is a git SHA" from "this run of characters is
+  a secret that happens to look like one" without knowing what it is. If you
+  work with secrets that are single-case alphanumeric, put them in
+  `-personal` explicitly; the mechanical chain will not catch them.
+- **Unicode-obfuscated keys** (a credential typed or pasted with
+  visually-similar non-ASCII characters standing in for some of its ASCII
+  characters) survive both scanners — neither does NFKC normalization before
+  matching. Not observed in practice; worth knowing if you ever paste from a
+  source that could have mangled encoding.
+- **Specific redactor misses, chosen and accepted:** a secret inside a raw
+  `Cookie:` header value; a **lowercase** `github_token=` (the `env-secret`
+  rule's name-class is uppercase-only); a secret inside **single-quoted**
+  JSON (the `kv-secret` rule matches double-quoted keys/values only); a
+  `password : value` with a space before the colon. All four are covered by
+  `-personal` if you know you have one; none is covered automatically.
+
+### The refusal-rate arithmetic — a design consequence worth knowing
+
+`leakscan.ScanDir` refuses the whole build on **one** hit, over the
+**cumulative** retained corpus, re-scanned in full on every build, with no
+allowlist and no `--force`. Calibrated during Task 3's own fix-verification:
+roughly **5 permanent refusal-shaped strings per week** of ordinary work
+land in a typical corpus with no way to allowlist them — a `module@version`
+string in a prompt, `KEY=value` written in prose (not as an actual secret),
+and even a pasted `⟦redacted: …⟧` marker written in prose about the tool
+itself are all permanent generators of a scan hit once they're in a session
+you build. The only remedy today is withholding or omitting the session that
+contains the offending string — there is no narrower unit of refusal. This
+is a real design consequence of "one hit refuses everything, forever," not a
+defect, and it is worth flagging to whoever owns this plan's direction: a
+future revision might want a narrower refusal unit (per-session rather than
+whole-corpus) or a reviewed-and-allowlisted-string mechanism. Today, neither
+exists.
+
+### The crown-jewel sweep and `leakscan` share a term list — mind the coupling
+
+`docs/ledgers/prompts-crownjewels.txt` feeds **both** the mandatory §6.3
+sweep above and `leakscan`'s literal set. That means a prompt that merely
+*mentions* a crown-jewel term — for example, the literal string
+`ship-app.sh` — makes the corpus **unbuildable** the moment that text is
+published, regardless of the sweep's own disposition for that session.
+**`reviewed` does not clear this.** `reviewed` only satisfies the sweep's
+"every flag needs a disposition" gate; it does nothing to the text itself,
+which is still in the published corpus and will still trip `leakscan`'s
+literal-hit refusal on every subsequent build. Only `withhold` or `omit`
+— which actually remove the content — clear a crown-jewel-literal scan hit.
+If a build refuses on a crown-jewel term, look at which session's *published
+prompts* (not just which session the sweep flagged) contain that string.
+
+### Local state: back it up like you mean it
+
+`~/.carlos/prompts/` (0700, files 0600) holds the retained **redacted**
+corpus, the summary/gist caches, and the publish record. Two things to
+internalize before you touch it:
+
+- **It holds nothing you have not already decided to publish.** Back it up,
+  but treat the backup as publishable material — it is the redacted corpus,
+  not a private cache.
+- **It is the only copy of any session the prune horizon has already eaten
+  from `~/.claude/projects`.** Delete `~/.carlos/prompts/` and every session
+  already built into the corpus — but no longer present on disk — is gone
+  from the registry forever. The corpus is cumulative specifically so that a
+  pruned raw transcript doesn't silently vanish from the next build; deleting
+  the state directory defeats that by throwing away the retained copy.
+
+### The no-key path, and cost
+
+`carlos ledger prompts build` never *requires* an API key. With no
+`ANTHROPIC_API_KEY` (or with `-no-summaries`), the build still redacts,
+merges, verifies and promotes — every row that already has a cached summary
+or gist carries it forward through today's redaction rules, and every row
+that doesn't falls back to its first prompt. Nothing about the corpus's
+correctness depends on Haiku; only its readability does.
+
+When you do have a key, a full first run over a machine's whole retained
+corpus is roughly **1.7M input tokens, under $2** at Haiku 4.5's $1/$5-per-MTok
+pricing — cost is not the reason to skip summaries. The build is resumable by
+construction (every summary/gist is cached as it lands), and `-max-calls N`
+caps a single run's Haiku spend explicitly if you want to spread a large
+first run across several invocations rather than bound by wall-clock alone.
+
+### `leakscan` runs twice, on purpose
+
+`build` re-scans the staged corpus before promoting it; `publish` re-scans
+the **live** corpus again before uploading a single byte. This is the one
+duplicated check in the whole plan and it is deliberate: the build gates
+what it *produced*, the publish gates the bytes *actually going up* — which
+is the only one of the two that catches a hand-edited corpus, a partially
+restored backup, or a stale `build` binary. Do not "optimize" this into one
+scan.
+
+**`publish -dry-run` is zero writes, not zero network.** It still reads the
+chain's HEAD entry before stopping (to report whether the manifest would be
+a no-op) — that read happens before the dry-run short-circuit, by design, so
+a dry-run still needs a reachable console and valid credentials even though
+it sends nothing.
+
+**A `build-inputs.json` drift refusal is the term-list-grew case, not a
+bug.** `build` records the paths and content hashes of `-personal`,
+`-sessions` and `-terms` outside the corpus directory; `publish` recomputes
+those hashes and refuses if they've moved since the last `build` — telling
+you to rebuild. If `docs/ledgers/prompts-crownjewels.txt` picks up a new term
+by ordinary PR between your last build and your publish, this is exactly the
+refusal you should expect, and rebuilding is exactly the fix.
+
+### Haiku over raw `net/http`, not the SDK — a named revisit point
+
+Ruling 9: the registry's Haiku client is a hand-rolled `net/http` caller, not
+the official Anthropic Go SDK, because `carlos` is one static binary shipped
+everywhere, the build sandbox runs with no module proxy, and the call is one
+request shape. **This is explicitly the operator's to overturn** if the
+registry ever needs streaming, batching, or tool use against the Messages
+API — none of which this plan's Haiku usage needs today.
+
+### Crown-jewel threshold calibration (2026-08-04)
+
+The plan shipped with `DefaultThreshold = 3`, calibrated against a 91-file,
+7-day sample of this repo's own recent sessions (35/91 flagged scoring raw
+transcripts at threshold 1, 1/91 flagging the published material — the
+argument for scoring raw and requiring a disposition rather than
+auto-withholding). This task re-ran `carlos ledger prompts sweep` at
+thresholds 2–5 over the full local `~/.claude/projects` archive — every
+project, the whole retained history, not just this repo's last week — to
+check the default against real breadth rather than one narrow sample:
+
+| threshold | sessions flagged | % of 1 778 total |
+|---:|---:|---:|
+| 2 | 249 | 14.0% |
+| 3 | 193 | 10.9% |
+| 4 | 135 | 7.6% |
+| 5 | 84 | 4.7% |
+
+(Counts only — no term values or session content are reported here, matching
+what the sweep itself prints.) The curve is smooth across all four
+thresholds with no elbow that argues for a different cutoff, and the
+full-archive rate at 3 (10.9%) lands close to the original calibration
+sample's order of magnitude once you account for the sample being a narrow,
+high-relevance week of work on the ledger feature itself (which mentions
+credential-adjacent terms far more densely than an unrelated project would).
+**Verdict: keep the default at 3.** It matches Eleven's own deliberately
+conservative bar, threshold 2 nearly doubles the operator's disposition
+workload for a small specificity gain, and 4–5 under-flag relative to §6.3's
+"mandatory, not decorative" intent — a session naming just 3–4 distinct
+crown-jewel terms is exactly the kind of borderline case the mandatory sweep
+exists to force a human to look at, not skip.
+
+### Operator sequence (needs real console credentials and a real key)
+
+```bash
+carlos ledger prompts sweep                                             # review every flag by hand
+#   → append withhold/omit/reviewed lines to ~/.carlos/prompts-sessions.txt
+carlos ledger prompts build -contributor "Paul Campbell" \
+  -personal ~/.carlos/prompts-personal.txt \
+  -sessions ~/.carlos/prompts-sessions.txt -dry-run                     # read the table, read the corpus
+carlos ledger prompts build -contributor "Paul Campbell" \
+  -personal ~/.carlos/prompts-personal.txt \
+  -sessions ~/.carlos/prompts-sessions.txt                              # with ANTHROPIC_API_KEY set
+carlos ledger prompts publish -app platform -account ops                # review, confirm
+carlos ledger publish -app platform -account ops prompts                # additive; the others stay
+carlos ledger check   -app platform -account ops                        # clean straight after
+carlos ledger verify  -app platform -account bab \
+  -url https://status.carlosframework.com prompts                       # anyone can run this
+```
+
+**Read the corpus before publishing it.** Open the staged `index.json` and
+at least five `<session>.jsonl` files by hand. `leakscan` is the floor, not
+the ceiling — it catches credential *shapes*; only a person catches "this
+prompt names a third party who did not opt in."
+
+### Browser verification (Plan 4)
+
+- The masthead's **Ledgers** group shows **Prompts**.
+- `/ledgers/bab/platform/prompts` renders the session list, the `why` block
+  and the redaction strip (every category, zeros included).
+- A tombstone (withheld session) renders visibly differently from an
+  ordinary row — date, prompt count, a `withheld` chip and the reason word,
+  no link, no snippet.
+- Opening a session shows prompts and gists — no reply text, ever.
+- The network panel shows zero third-party requests.
+
+### The second build and publish must both be no-ops
+
+Re-run `build` with no new sessions: identical manifest sha, zero Haiku
+calls. Re-run `publish` immediately after: `prompts unchanged (manifest
+<sha12>) — nothing appended`. A non-empty second run of either means
+something is wrong with dedup, not expected behavior — the same rule Plan 2
+and Plan 3's own re-run checks follow.
 
 ## Raw-bucket fallback caveat
 
