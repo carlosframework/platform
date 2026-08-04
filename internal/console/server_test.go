@@ -497,7 +497,7 @@ func TestPromoteFlow(t *testing.T) {
 	_, _, body = get(t, c, fx.u("/apps/kass"))
 	// edge holds zero — pipelines spec: merged to main is picked up as it lands.
 	// The flash for an edge promotion contains only "Promoted v3 to edge." without
-	// the "bake window" text that appears for channels with a hold (beta, stable).
+	// the "bake window" text that a held channel gets on a PRODUCTION app.
 	if !strings.Contains(body, `<p class="banner">Promoted v3 to edge.</p>`) {
 		t.Fatalf("edge promotion flash incorrect:\n%s", body)
 	}
@@ -509,8 +509,12 @@ func TestPromoteFlow(t *testing.T) {
 	if p := fx.channelVersion(t, "kass", "beta"); p.Version != "v3" {
 		t.Fatalf("beta pointer = %+v, want v3", p)
 	}
-	if _, _, body := get(t, c, fx.u("/apps/kass")); !strings.Contains(body, "Promoted v3 to beta.") {
-		t.Fatal("no beta promote flash")
+	// beta HOLDS, but this app has no production flag — the default is not
+	// production (bake controls spec §2), so its boxes adopt beta immediately
+	// and the flash must not promise a window. The exact banner is asserted,
+	// not a substring: "no bake note here" is the property under test.
+	if _, _, body := get(t, c, fx.u("/apps/kass")); !strings.Contains(body, `<p class="banner">Promoted v3 to beta.</p>`) {
+		t.Fatalf("beta promotion flash incorrect (a flagless app must not be promised a bake window):\n%s", body)
 	}
 	postGated(t, fx, c, fx.u("/apps/kass/promote"),
 		url.Values{"csrf": {csrf}, "version": {"v3"}, "channel": {"stable"}})
