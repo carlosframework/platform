@@ -340,30 +340,46 @@ func TestNewRefusesADangerousSentinel(t *testing.T) {
 	}
 }
 
-// TestResolveRefusesToDropALabelledSpan pins minor 5. resolve unions
-// overlapping whole-match spans, but silently dropping one of two overlapping
-// LABEL-anchored spans would publish the value the dropped one covered. The
-// label scanners emit strictly ordered disjoint spans, so this is unreachable
-// today — and the panic is what keeps it unreachable.
-func TestResolveRefusesToDropALabelledSpan(t *testing.T) {
-	defer func() {
-		got := recover()
-		if got == nil {
-			t.Fatal("resolve silently dropped an overlapping label-anchored span")
-		}
-		if msg, ok := got.(string); !ok || !strings.Contains(msg, "overlapping label-anchored spans") {
-			t.Fatalf("panicked with %v, want the OverlappingLabelledMsg text", got)
-		}
-	}()
-	resolve([]Span{
-		{Start: 0, End: 10, Keep: `"password":"`, Tail: `"`},
-		{Start: 5, End: 20, Keep: `"token":"`, Tail: `"`},
-	})
+// badDetector breaks the Detector contract on purpose.
+type badDetector []Span
+
+func (b badDetector) Find(string) []Span { return []Span(b) }
+
+// TestApplyRefusesASpanItWouldHaveToDrop pins where the SILENT drop actually
+// was. apply used to `continue` past a span that overlapped the previous one,
+// ran past the end of the input, or was empty — and a dropped span publishes
+// the material it covered. resolve's own guard was on a path nothing reaches;
+// this is the one on the path everything reaches.
+func TestApplyRefusesASpanItWouldHaveToDrop(t *testing.T) {
+	const in = "aaaabbbbccccdddd"
+	for _, tc := range []struct {
+		name  string
+		spans []Span
+	}{
+		{"overlapping", []Span{{Start: 0, End: 10}, {Start: 5, End: 12}}},
+		{"out of order", []Span{{Start: 8, End: 12}, {Start: 0, End: 4}}},
+		{"past the end", []Span{{Start: 0, End: len(in) + 1}}},
+		{"empty", []Span{{Start: 4, End: 4}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			defer func() {
+				got := recover()
+				if got == nil {
+					t.Fatal("apply silently dropped the span")
+				}
+				if msg, ok := got.(string); !ok || !strings.Contains(msg, "Skipping it would silently publish") {
+					t.Fatalf("panicked with %v, want the DetectorContractMsg text", got)
+				}
+			}()
+			apply(in, Rule{Personal, badDetector(tc.spans)}, Tally{})
+		})
+	}
 }
 
-// TestEveryLabelScannerEmitsDisjointSpans is the other half of minor 5: the
-// panic above is only safe because the scanners cannot trip it. Malformed
-// structured output is where they would, so that is what this feeds them.
+// TestEveryLabelScannerEmitsDisjointSpans is what makes that panic safe to
+// add: the four label scanners hold to the Detector contract by construction,
+// including on the malformed structured output where they are likeliest not
+// to. If this test fails, apply panics on real input.
 func TestEveryLabelScannerEmitsDisjointSpans(t *testing.T) {
 	inputs := []string{
 		`{"password":"aaaaaaa,"token":"bbbbbbb","secret":"ccccccc"}`,
@@ -509,15 +525,15 @@ func TestASpanThatContainsAMarkerWholeStillSwallowsIt(t *testing.T) {
 // retained redacted corpus through today's rules on every build, without the
 // invariant a contributor's own budget would slowly digest their own markers.
 func TestAPersonalLiteralInsideAMarkerIsNotRedacted(t *testing.T) {
-	r := mustNew(t, PersonalBudget{Entries: []PersonalEntry{{Raw: "key"}, {Raw: "redacted"}}}, nil)
-	in := Mark(PrivateKey) + " and " + Mark(APIKey)
+	r := mustNew(t, PersonalBudget{Entries: []PersonalEntry{{Raw: "redacted"}, {Raw: "personal"}}}, nil)
+	in := Mark(Personal) + " and " + Mark(APIKey)
 	tally := Tally{}
 	if got := r.String(in, tally); got != in || len(tally) != 0 {
 		t.Errorf("%q → %q (tally %v), want it untouched", in, got, tally)
 	}
 	// The same entry still redacts real material.
 	tally = Tally{}
-	if got := r.String("the key is here", tally); tally[Personal] != 1 {
+	if got := r.String("the personal note is here", tally); tally[Personal] != 1 {
 		t.Errorf("%q (tally %v), want the literal redacted", got, tally)
 	}
 }
@@ -527,7 +543,10 @@ func TestAPersonalLiteralInsideAMarkerIsNotRedacted(t *testing.T) {
 // material wearing a costume, and the chain redacts straight through it —
 // which is also why leakscan can treat an unknown category name as a hit.
 func TestAForgedMarkerIsNotAMarker(t *testing.T) {
-	r := testRedactor(t)
+	// No personal budget: this is about what the CHAIN considers a marker,
+	// and a contributor pattern claiming the forged text first would prove
+	// nothing about that.
+	r := mustNew(t, PersonalBudget{}, nil)
 	in := "⟦redacted: sk-ant-fixture-AAAA1111bbbb2222⟧"
 	tally := Tally{}
 	got := r.String(in, tally)
@@ -565,4 +584,121 @@ func mustNew(t *testing.T, p PersonalBudget, sentinels []string) *Redactor {
 		t.Fatalf("New: %v", err)
 	}
 	return r
+}
+
+// TestNewRefusesAPersonalEntryThatCollidesWithALabelKeyword. The personal
+// budget runs FIRST. An entry that matches inside a word the rest of the
+// chain has to read redacts part of that label, and the rule that owned the
+// value then never fires — while the tally reports `personal: 1` and the
+// build looks clean. Silent, not loud.
+//
+// The four confirmed leaks, each reproduced before this check existed:
+//
+//	ken   → {"to⟦personal⟧":"Xy7zQq2Ww9pLr6t5"}                  kv-secret disarmed
+//	ken   → ?to⟦personal⟧=Xy7zQq2Ww9pLr6t5                        url-token disarmed
+//	ken   → API_TO⟦personal⟧="Xy7zQq2Ww9pLr6t5"                   env-secret disarmed
+//	thor  → Au⟦personal⟧ization: Bearer Xy7zQq2Ww9pLr6t5          auth-header disarmed
+//	sword → {"pas⟦personal⟧":"Xy7zQq2Ww9pLr6t5"}                  kv-secret disarmed
+//	aude  → Contents of …/CL⟦personal⟧.local.md … RUNBOOK PUBLISHES
+func TestNewRefusesAPersonalEntryThatCollidesWithALabelKeyword(t *testing.T) {
+	for _, tc := range []struct{ entry, keyword string }{
+		{"ken", "token"},
+		{"thor", "authorization"},
+		{"sword", "password"},
+		{"aude", "claude.local.md"},
+		{"local", "claude.local.md"},
+		{"tents", "contents of"},
+		{"claude", "claude.local.md"},
+		{"/[a-z]ecret/", "secret"}, // a PATTERN that reaches inside a keyword
+		{"/b.arer/", "bearer"},
+	} {
+		t.Run(tc.entry, func(t *testing.T) {
+			r, err := New(PersonalBudget{Entries: []PersonalEntry{ParsePersonalEntry(tc.entry)}}, nil)
+			if err == nil {
+				t.Fatalf("New accepted %q, which disarms the rule that reads %q", tc.entry, tc.keyword)
+			}
+			if r != nil {
+				t.Error("New returned a redactor alongside its error")
+			}
+			if !strings.Contains(err.Error(), tc.entry) || !strings.Contains(err.Error(), tc.keyword) {
+				t.Errorf("error %q names neither the entry nor %q", err, tc.keyword)
+			}
+		})
+	}
+
+	// Entries that collide with nothing are accepted, including the ones the
+	// shared fixture budget uses.
+	for _, ok := range []string{
+		"fixture-personal-phrase", "/srv/fixture+data/", "/fixture-pattern-[0-9]+/",
+		"/dacted.{0,20}/", "redacted", "personal", "Ada Lovelace", "22 Acacia Avenue",
+	} {
+		if _, err := New(PersonalBudget{Entries: []PersonalEntry{ParsePersonalEntry(ok)}}, nil); err != nil {
+			t.Errorf("New refused the harmless entry %q: %v", ok, err)
+		}
+	}
+}
+
+// TestAPersonalPatternCannotAnchorOnMarkerLetters is the fixed-point bug the
+// re-review found, and the proof that masking fixes it INDEPENDENTLY of the
+// keyword check above: `/n.{0,4}/` is refused by New (an `n` lives inside
+// `token`), so this builds the chain directly to get a redactor that the
+// validation would never hand out.
+//
+// Before masking, the `n` in `⟦redacted: personal⟧` anchored the match, the
+// span ran past the marker into `TAIL`, clipping redacted the material either
+// side, and the next rebuild did it again: counts [1 1 1 1 0]. §5.2 re-passes
+// the retained corpus on every build, so the published bytes never settled.
+func TestAPersonalPatternCannotAnchorOnMarkerLetters(t *testing.T) {
+	for _, pat := range []string{"/n.{0,4}/", "/dacted.{0,20}/", "/[a-z]al.{0,8}/", "/ersona./"} {
+		t.Run(pat, func(t *testing.T) {
+			r := &Redactor{rules: Chain(PersonalRules(
+				PersonalBudget{Entries: []PersonalEntry{ParsePersonalEntry(pat)}}))}
+
+			in := Mark(Personal) + "TAIL"
+			s := in
+			var counts []int
+			for i := 0; i < 5; i++ {
+				tally := Tally{}
+				s = r.String(s, tally)
+				counts = append(counts, tally.Total())
+			}
+			if s != in {
+				t.Errorf("a pattern that can only match marker text rewrote the string:\n from %q\n to   %q", in, s)
+			}
+			for i, n := range counts {
+				if n != 0 {
+					t.Errorf("rebuild %d redacted %d time(s) — counts %v, want all zero", i+1, n, counts)
+				}
+			}
+		})
+	}
+}
+
+// TestMaskingDoesNotWeakenAnyRule: markers are masked out for the detectors
+// that must not read them, and the mask must not become material, join two
+// runs into a match, or hide one.
+func TestMaskingDoesNotWeakenAnyRule(t *testing.T) {
+	r := testRedactor(t)
+
+	// A secret abutting a marker on each side is still found.
+	for _, in := range []string{
+		Mark(Personal) + "sk-ant-fixture-AAAA1111bbbb2222",
+		"sk-ant-fixture-AAAA1111bbbb2222" + Mark(Personal),
+		Mark(Personal) + "fixture.person@example.invalid" + Mark(Email),
+	} {
+		tally := Tally{}
+		got := r.String(in, tally)
+		if strings.Contains(got, "sk-ant-fixture") || strings.Contains(got, "fixture.person") {
+			t.Errorf("%q → %q: a secret abutting a marker survived", in, got)
+		}
+	}
+
+	// The mask must not JOIN two innocent runs into a high-entropy hit: 20
+	// chars either side of a marker is 40 together, over the 36 floor.
+	side := "Fixture0Fixture1Fix1"
+	in := side + Mark(Personal) + side
+	tally := Tally{}
+	if got := r.String(in, tally); tally[HighEntropy] != 0 {
+		t.Errorf("%q → %q (tally %v): the mask joined two runs into a match", in, got, tally)
+	}
 }

@@ -50,6 +50,9 @@ type labelled struct {
 	finish  func(s string, m []int, valEnd int, material string) (Span, bool)
 }
 
+// markerAware: a label scanner reads real markers on purpose — see scanValue.
+func (labelled) markerAware() {}
+
 func (l labelled) Find(s string) []Span {
 	var out []Span
 	last := 0

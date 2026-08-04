@@ -14,3 +14,14 @@ fixture-personal-phrase
 
 # Genuinely a pattern.
 /fixture-pattern-[0-9]+/
+
+# A pattern that can only anchor on a MARKER's own letters: the string
+# "dacted" occurs in every redaction marker and nowhere else in this corpus.
+# Such a pattern used to match inside a marker and run past it into real
+# material, and clipping then redacted a little more text on every rebuild —
+# the published bytes never settled. Detectors are handed a marker-masked
+# view now, so it matches nothing. TestRedactionIsIdempotent carries the
+# shape permanently. (No marker is written out literally in this file: a
+# stray bracket in a fixture is not a redaction and would confuse the
+# well-formedness check.)
+/dacted.{0,20}/

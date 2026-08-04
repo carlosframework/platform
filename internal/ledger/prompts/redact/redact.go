@@ -173,6 +173,46 @@ func findMarkers(s string) [][2]int {
 	return out
 }
 
+// maskByte is what a marker looks like to a detector that has no business
+// reading one. Markers are replaced by an equal number of NUL bytes before a
+// non-marker-aware detector sees the text, so offsets stay exactly aligned
+// while the marker's LETTERS disappear.
+//
+// This is not belt-and-braces for the no-split invariant; it fixes a distinct
+// bug. A personal PATTERN can anchor on a marker's own letters — `/n.{0,4}/`
+// finds the `n` in `⟦redacted: personal⟧` — and then run past the marker into
+// real material. Clipping that span to the material either side redacts a
+// little more of the text on EVERY rebuild, so the published bytes never
+// settle: measured at one extra marker per pass, counts [1 1 1 1 0]. That
+// breaks this package's first invariant, and §5.2 re-passes the retained
+// corpus on every build, so it breaks it in production rather than in theory.
+//
+// NUL is the placeholder because it is in no detector's character class, it
+// is not a base64, hex, identifier or URL byte, and it cannot appear in the
+// JSON-decoded strings this package is handed.
+const maskByte = 0x00
+
+// maskMarkers replaces every marker's bytes with maskByte, preserving length.
+func maskMarkers(s string, marks [][2]int) string {
+	if len(marks) == 0 {
+		return s
+	}
+	b := []byte(s)
+	for _, m := range marks {
+		for i := m[0]; i < m[1]; i++ {
+			b[i] = maskByte
+		}
+	}
+	return string(b)
+}
+
+// markerAware is implemented by the detectors that MUST see real markers: the
+// label-anchored scanners, which treat a whole marker as an opaque value atom
+// and would otherwise mistake the mask for material. Every other detector —
+// including any added later, which is the point of defaulting this way — is
+// handed the masked view and cannot anchor on a marker's letters.
+type markerAware interface{ markerAware() }
+
 // minValueBytes is how many NON-MARKER bytes a label-anchored value must have
 // before its rule will claim it. It is Eleven's `{6,}` floor, restated in
 // terms of material rather than characters — which is what stops
@@ -307,12 +347,24 @@ type Redactor struct {
 const MinSentinelLen = 8
 
 // New builds a redactor from a contributor's personal budget and their
-// CLAUDE.local.md sentinel phrases. It ERRORS on a sentinel that is too
-// short, or that occurs inside a redaction marker — `redacted` is the
+// CLAUDE.local.md sentinel phrases. It is the package's validation gate, and
+// it ERRORS rather than building a redactor that would fail SILENTLY:
+//
+//   - a personal entry that matches inside one of the label keywords the rest
+//     of the chain reads (see labelKeywords) — it would redact part of a
+//     label and disarm the rule that owns the value, while reporting a
+//     successful personal redaction;
+//   - a sentinel that is too short, or that occurs inside a redaction marker — `redacted` is the
+//
 // obvious one, and it would blank every string the chain had already
 // redacted anything in, which is most of a corpus. Both are silent
 // catastrophes at build time and loud ones here.
 func New(personal PersonalBudget, sentinels []string) (*Redactor, error) {
+	for _, e := range personal.Entries {
+		if err := checkPersonalEntry(e); err != nil {
+			return nil, err
+		}
+	}
 	r := &Redactor{rules: Chain(PersonalRules(personal))}
 	for _, raw := range sentinels {
 		s := strings.TrimSpace(raw)
@@ -474,17 +526,21 @@ func (r *Redactor) sentinelHit(s string) bool {
 // apply runs one rule over s, honouring the marker invariant and counting
 // what it replaced.
 func apply(s string, rule Rule, tally Tally) string {
-	spans := rule.Detector.Find(s)
+	marks := findMarkers(s)
+	probe := s
+	if _, ok := rule.Detector.(markerAware); !ok {
+		probe = maskMarkers(s, marks)
+	}
+	spans := rule.Detector.Find(probe)
 	if len(spans) == 0 {
 		return s
 	}
-	marks := findMarkers(s)
 	var b strings.Builder
 	last := 0
 	wrote := false
 	for _, sp := range spans {
 		if sp.Start < last || sp.End > len(s) || sp.Start >= sp.End {
-			continue // a detector that returns overlap or nonsense loses the span
+			panic(fmt.Sprintf(DetectorContractMsg, rule.Category, sp.Start, sp.End, last, len(s)))
 		}
 		for _, piece := range clipToMarkers(sp, marks) {
 			if piece.Start < last || piece.Start >= piece.End {
@@ -559,21 +615,23 @@ func clipToMarkers(sp Span, marks [][2]int) []Span {
 	return out
 }
 
-// OverlappingLabelledMsg is the panic resolve raises rather than silently
-// dropping one of two overlapping label-anchored spans. It is unreachable
-// today — every Keep/Tail-bearing detector is a label scanner that emits
-// strictly ordered, disjoint spans by construction — and the panic is what
-// keeps it that way: a discarded label span means the value it covered
-// publishes, which is exactly the class of silent fail-open this package
-// exists to prevent.
-const OverlappingLabelledMsg = "redact: a detector returned overlapping label-anchored spans " +
-	"(%d-%d then %d-%d); dropping one would publish the value it covers. " +
-	"Label scanners must emit strictly ordered, disjoint spans."
+// DetectorContractMsg is the panic apply raises when a Detector breaks its
+// contract — ascending, disjoint, in-range, non-empty spans. It panics rather
+// than skipping the span, because skipping is a SILENT drop and a dropped
+// span publishes the material it covered. This is the real guard; the label
+// scanners hold to the contract by construction and
+// TestEveryLabelScannerEmitsDisjointSpans is what proves they do, including
+// on malformed structured output.
+const DetectorContractMsg = "redact: the %s detector returned a span (%d-%d) that is out of order, " +
+	"empty, or past the end of the input (previous span ended at %d, input is %d bytes). " +
+	"Skipping it would silently publish the material it covers."
 
-// resolve sorts spans into the order Detector promises — ascending, non-
-// overlapping. Overlapping spans that both replace their whole match are
-// UNIONED (redacting more is always the safe direction); a Keep or Tail in
-// the overlap is a detector bug and panics.
+// resolve sorts a detector's own spans into the order Detector promises —
+// ascending, disjoint. Overlapping spans are UNIONED, because redacting more
+// is always the safe direction and a half-redacted token is the one outcome
+// worse than either. Only whole-match detectors call it; the label scanners
+// emit ordered spans directly, because a union of two labelled spans would
+// strand a label from its value.
 func resolve(spans []Span) []Span {
 	if len(spans) < 2 {
 		return spans
@@ -594,9 +652,6 @@ func resolve(spans []Span) []Span {
 		if sp.Start >= prev.End {
 			out = append(out, sp)
 			continue
-		}
-		if prev.Keep != "" || prev.Tail != "" || sp.Keep != "" || sp.Tail != "" {
-			panic(fmt.Sprintf(OverlappingLabelledMsg, prev.Start, prev.End, sp.Start, sp.End))
 		}
 		if sp.End > prev.End {
 			prev.End = sp.End
