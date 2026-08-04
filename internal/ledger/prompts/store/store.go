@@ -28,6 +28,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/carlosframework/platform/internal/ledger/carbon"
 	"github.com/carlosframework/platform/internal/ledger/prompts/transcript"
 )
 
@@ -69,44 +70,114 @@ type stateFile struct {
 // package path-joins is checked against this pattern FIRST, and a `/`, a
 // `..`, or an uppercase letter simply does not match it — the check happens
 // before any path is built, so a crafted id never reaches a filesystem call.
-var sessionIDRe = regexp.MustCompile(`^(?:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|agent-[0-9a-f]{6,})$`)
+// sessionIDRe's hex runs are bounded, not just floored ({6,64}, not {6,}):
+// this pattern is also this package's whole path-traversal defence, and an
+// unbounded quantifier lets a crafted id be arbitrarily long for no
+// legitimate reason — 64 comfortably covers every real agent-<hex> basename
+// (observed: 17 hex characters) with headroom to spare.
+var sessionIDRe = regexp.MustCompile(`^(?:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|agent-[0-9a-f]{6,64})$`)
 
 // slugSep is every run of characters Slugify does not keep.
 var slugSep = regexp.MustCompile(`[^a-z0-9]+`)
 
-const (
-	// fallbackSlug is what Slugify returns for a contributor name that
-	// kebabs to nothing at all (empty, whitespace, or no ASCII alnum
-	// characters) — a machine still needs a slug to key its state on.
-	fallbackSlug = "source"
-	maxSlugLen   = 64
-)
+const maxSlugLen = 64
 
 // Slugify kebab-cases a contributor name into the directory-safe slug their
-// registry state lives under. It falls back to fallbackSlug when nothing
-// alphanumeric survives, rather than returning an empty string a caller
-// might path-join without checking.
+// registry state lives under. It returns "" when nothing alphanumeric
+// survives — any name with no Latin letters or digits at all ("李雷"), or
+// one that is pure punctuation — rather than inventing a fallback slug
+// itself. A single fixed literal fallback here would merge EVERY such
+// contributor, on every machine that ever ran this tool, into one shared,
+// indistinguishable published identity: Index.Slug/Manifest.Slug/
+// Payload.Slug are unioned across the whole chain by the viewer, so two
+// unrelated contributors both landing on the same literal slug is not a
+// cosmetic collision, it is one contributor's corpus silently absorbing
+// another's. Open is where an empty result gets a fallback, because only
+// Open can reach for something anonymous but per-MACHINE
+// (carbon.SourceLabel()) — Slugify itself stays a pure function of its
+// argument.
 func Slugify(contributor string) string {
 	kebab := slugSep.ReplaceAllString(strings.ToLower(contributor), "-")
 	kebab = strings.Trim(kebab, "-")
 	if len(kebab) > maxSlugLen {
 		kebab = strings.Trim(kebab[:maxSlugLen], "-")
 	}
-	if kebab == "" {
-		return fallbackSlug
-	}
 	return kebab
 }
 
-// Open resolves Root=dir and Slug=Slugify(contributor), creating state.json
-// and the slug directory on first use. dir must already be the fully
-// resolved root ($CARLOS_PROMPTS_DIR or ~/.carlos/prompts is the caller's
-// job, exactly as carbon.SourceFile resolves its own path) — Open itself
-// never reads the environment.
+// DefaultDir mirrors carbon.SourceFile's resolution for this package's own
+// root: $CARLOS_PROMPTS_DIR if set, else ~/.carlos/prompts — the rule the
+// package doc above promises. Open itself deliberately does NOT resolve
+// this (it takes a fully-resolved dir so its own tests never depend on
+// $HOME or the environment); a caller — the CLI — calls DefaultDir first.
+func DefaultDir() (string, error) {
+	if dir := strings.TrimSpace(os.Getenv("CARLOS_PROMPTS_DIR")); dir != "" {
+		return dir, nil
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", fmt.Errorf("store: cannot locate the home directory holding ~/.carlos/prompts: %w", err)
+	}
+	return filepath.Join(home, ".carlos", "prompts"), nil
+}
+
+// readState reads and parses state.json at path. A missing file reports
+// (stateFile{}, false, nil) — not an error — so both Open and the
+// package-level Contributor helper can tell "never initialised" apart from
+// every other failure with one shared implementation.
+func readState(path string) (stateFile, bool, error) {
+	data, err := readFileChecked(path, fileMode)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return stateFile{}, false, nil
+		}
+		return stateFile{}, false, err
+	}
+	var sf stateFile
+	if err := json.Unmarshal(data, &sf); err != nil {
+		return stateFile{}, false, fmt.Errorf("store: decoding %s: %w", path, err)
+	}
+	return sf, true, nil
+}
+
+// Contributor reads back the contributor name state.json already remembers
+// for dir, without opening or creating anything — the read side of the
+// plan's "-contributor is required on a first build and remembered after."
+// A dir with no state.json yet reports through os.IsNotExist, the same
+// shape Build uses for "nothing promoted yet": both are normal states on a
+// fresh or not-yet-built machine, not faults.
+func Contributor(dir string) (string, error) {
+	statePath := filepath.Join(dir, "state.json")
+	sf, exists, err := readState(statePath)
+	if err != nil {
+		return "", err
+	}
+	if !exists {
+		// A real *os.PathError, not a fmt.Errorf-wrapped one: os.IsNotExist
+		// only unwraps a handful of concrete types (it predates errors.Is),
+		// so a %w-wrapped os.ErrNotExist would silently fail every
+		// os.IsNotExist check a caller makes — this is the same shape
+		// os.Stat itself returns for a missing file.
+		return "", &os.PathError{Op: "open", Path: statePath, Err: os.ErrNotExist}
+	}
+	return sf.Contributor, nil
+}
+
+// Open resolves Root=dir and Slug=Slugify(contributor) (falling back, only
+// when Slugify returns "", to this machine's carbon.SourceLabel() — see
+// Slugify's doc for why that fallback does NOT live in Slugify itself),
+// creating state.json and the slug directory on first use. dir must already
+// be the fully resolved root (DefaultDir, or $CARLOS_PROMPTS_DIR / the
+// caller's own choice) — Open itself never reads the environment.
 //
-// A second Open against the same dir is idempotent: an existing state.json
-// is verified (mode, and that it parses) but never overwritten, so
-// created_at survives every subsequent run.
+// A second Open against the same dir is idempotent ONLY when contributor
+// resolves to the slug state.json already recorded: an existing state.json
+// is parsed and its Slug compared against what THIS call resolves to.
+// A mismatch is a hard error naming both, refused before anything is
+// touched — a typo'd -contributor ("Ada Lovelace" vs "Ada L") would
+// otherwise silently open a second, empty slug directory next to the real
+// one, and every following build would look like it has zero sessions and
+// go on to publish a manifest that appears to withdraw the whole corpus.
 func Open(dir, contributor string) (*Store, error) {
 	if strings.TrimSpace(dir) == "" {
 		return nil, fmt.Errorf("store: no root directory given")
@@ -114,29 +185,38 @@ func Open(dir, contributor string) (*Store, error) {
 	if err := ensureDir(dir, dirMode); err != nil {
 		return nil, err
 	}
+
+	statePath := filepath.Join(dir, "state.json")
+	existing, exists, err := readState(statePath)
+	if err != nil {
+		return nil, err
+	}
+
 	slug := Slugify(contributor)
+	if slug == "" {
+		label, lerr := carbon.SourceLabel()
+		if lerr != nil {
+			return nil, fmt.Errorf("store: %q has no usable slug (no Latin letters or digits) and this machine has no source label to fall back to: %w", contributor, lerr)
+		}
+		slug = label
+	}
+
+	if exists {
+		if existing.Slug != slug {
+			return nil, fmt.Errorf("store: %s already records slug %q for contributor %q, but %q resolves to slug %q — refusing: continuing would silently start a second, empty corpus next to the retained one. Pass the same -contributor as before (or the recorded one, %q), or move the existing state aside deliberately if the contributor genuinely changed",
+				statePath, existing.Slug, existing.Contributor, contributor, slug, existing.Contributor)
+		}
+		st := &Store{Root: dir, Slug: slug}
+		if err := ensureDir(st.slugDir(), dirMode); err != nil {
+			return nil, err
+		}
+		return st, nil
+	}
+
 	st := &Store{Root: dir, Slug: slug}
 	if err := ensureDir(st.slugDir(), dirMode); err != nil {
 		return nil, err
 	}
-
-	statePath := filepath.Join(dir, "state.json")
-	switch _, err := os.Stat(statePath); {
-	case err == nil:
-		// Already initialised. Read it back through the same mode check
-		// every read in this package gets — a state.json that arrived by
-		// backup restore or copy could be world-readable even though this
-		// package never writes it that way.
-		if _, err := readFileChecked(statePath, fileMode); err != nil {
-			return nil, err
-		}
-		return st, nil
-	case os.IsNotExist(err):
-		// fall through to create it below
-	default:
-		return nil, fmt.Errorf("store: stat %s: %w", statePath, err)
-	}
-
 	sf := stateFile{
 		Schema:      stateSchema,
 		Contributor: contributor,
@@ -273,7 +353,28 @@ func (s *Store) stagingDir() string { return filepath.Join(s.slugDir(), "staging
 // one directory entry (the link) is the one rename that can never be
 // observed half-done, whereas renaming a directory itself over a non-empty
 // one of the same name is not something rename(2) can do atomically at all.
+// The symlink's TARGET is written relative (just the content dir's
+// basename, resolved against buildLink's own directory) rather than an
+// absolute path, so a copied or restored ~/.carlos/prompts still resolves
+// correctly at a different absolute location.
 func (s *Store) buildLink() string { return filepath.Join(s.slugDir(), "build") }
+
+// Build returns the resolved, real path of the currently-promoted corpus —
+// buildLink's symlink target, followed via filepath.EvalSymlinks rather
+// than handed back as the symlink path itself. That distinction matters to
+// a caller: leakscan.ScanDir (and anything else that walks the corpus with
+// filepath.WalkDir) does not follow a symlinked ROOT — given the link path
+// directly it reads the link as a single file rather than walking into what
+// it points at. A machine that has never promoted a build reports through
+// os.IsNotExist — "nothing to publish yet," the same shape Contributor uses
+// for "never opted in."
+func (s *Store) Build() (string, error) {
+	resolved, err := filepath.EvalSymlinks(s.buildLink())
+	if err != nil {
+		return "", err
+	}
+	return resolved, nil
+}
 
 // Staging returns a fresh, empty staging directory — the in-progress build
 // area a corpus build writes into before leakscan re-scans it. Any leftover
@@ -310,6 +411,18 @@ func (s *Store) Promote() error {
 		return fmt.Errorf("store: nothing staged to promote — call Staging first")
 	}
 
+	link := s.buildLink()
+	// Lstat, not Stat: a REAL directory sitting at the build path (a
+	// partially restored backup that didn't restore the symlink, or
+	// something that landed there by hand) must be caught here, before
+	// staging is touched at all. Left undetected, the rename below would
+	// fail every time Promote is ever called again on this machine — a
+	// symlink cannot be renamed over an existing non-empty directory — and
+	// nothing about that failure would tell an operator what to fix.
+	if fi, err := os.Lstat(link); err == nil && fi.Mode()&os.ModeSymlink == 0 {
+		return fmt.Errorf("store: %s exists and is a real directory, not the live-build symlink this package manages (a partially restored backup is the likely cause) — move it aside by hand before promoting again", link)
+	}
+
 	slugDir := s.slugDir()
 	tmpDir, err := os.MkdirTemp(slugDir, ".build-*")
 	if err != nil {
@@ -324,20 +437,20 @@ func (s *Store) Promote() error {
 	if err := os.Rename(staging, tmpDir); err != nil {
 		return fmt.Errorf("store: promoting staged build: %w", err)
 	}
+	rel := filepath.Base(tmpDir)
 
-	link := s.buildLink()
-	old, _ := os.Readlink(link) // "" if this machine has never promoted before
+	oldRel, _ := os.Readlink(link) // "" if this machine has never promoted before
 	tmpLink := link + ".tmp"
 	_ = os.Remove(tmpLink) // a leftover temp link from a crashed swap
-	if err := os.Symlink(tmpDir, tmpLink); err != nil {
+	if err := os.Symlink(rel, tmpLink); err != nil {
 		return fmt.Errorf("store: staging the live-build pointer: %w", err)
 	}
 	if err := os.Rename(tmpLink, link); err != nil {
 		_ = os.Remove(tmpLink)
 		return fmt.Errorf("store: swapping the live-build pointer: %w", err)
 	}
-	if old != "" && old != tmpDir {
-		_ = os.RemoveAll(old) // best-effort; the pointer has already moved
+	if oldRel != "" && oldRel != rel {
+		_ = os.RemoveAll(filepath.Join(slugDir, oldRel)) // best-effort; the pointer has already moved
 	}
 	return nil
 }

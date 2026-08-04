@@ -20,10 +20,14 @@ import (
 //     so the map inside it needs only "<n>" as the key.
 //
 // Both survive transcript pruning because they live here, in
-// ~/.carlos/prompts, never in ~/.claude/projects; and both re-pass through
-// today's redaction rules on every load, same as the retained sessions do —
-// this package stores exactly what the caller hands it and redacts nothing
-// itself either way.
+// ~/.carlos/prompts, never in ~/.claude/projects. Neither is re-redacted BY
+// THIS PACKAGE on load — store stores exactly what the caller hands it and
+// redacts nothing itself, on save or on load, same as SaveSession/
+// LoadSession. It is the CALLER (a build) that re-passes retained sessions
+// and cached values through today's redaction rules every time it runs,
+// which is what makes §5.2's "a category added later reaches material
+// redacted before it existed" true — a guarantee this package's silence
+// makes possible, but does not itself provide.
 
 func (s *Store) summariesPath() string { return filepath.Join(s.slugDir(), "summaries.json") }
 

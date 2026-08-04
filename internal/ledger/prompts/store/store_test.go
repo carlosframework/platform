@@ -196,11 +196,115 @@ func TestSlugifyKebabsAContributorName(t *testing.T) {
 	}
 }
 
+// TestSlugifyFallsBackWhenNameHasNoAlnum: after the review fix, Slugify
+// itself does NOT fall back to anything — it returns "" and leaves the
+// fallback to Open, which can reach for something anonymous but
+// per-MACHINE (carbon.SourceLabel()) rather than a single global literal
+// that would merge every unslugifiable contributor, on every machine, into
+// one shared identity. This test keeps its original (plan-given) name and
+// verifies the half of "falls back" that is still Slugify's job: producing
+// the "" signal Open acts on. TestOpenFallsBackToMachineSourceLabel below
+// covers the other half.
 func TestSlugifyFallsBackWhenNameHasNoAlnum(t *testing.T) {
-	for _, in := range []string{"", "   ", "!!!", "---", "\U0001F389\U0001F389"} {
-		if got := Slugify(in); got != fallbackSlug {
-			t.Errorf("Slugify(%q) = %q, want fallback %q", in, got, fallbackSlug)
+	for _, in := range []string{"", "   ", "!!!", "---", "\U0001F389\U0001F389", "李雷"} {
+		if got := Slugify(in); got != "" {
+			t.Errorf("Slugify(%q) = %q, want \"\" (Open resolves the fallback, not Slugify)", in, got)
 		}
+	}
+}
+
+// TestOpenFallsBackToMachineSourceLabel: an unslugifiable contributor name
+// gets THIS MACHINE's anonymous source label, not a fixed global literal —
+// review Important 1. CARLOS_LEDGER_SOURCE lets the test pin the label
+// deterministically without touching $HOME or generating a real salt file
+// (carbon.SourceLabel's own env override, checked first).
+func TestOpenFallsBackToMachineSourceLabel(t *testing.T) {
+	t.Setenv("CARLOS_LEDGER_SOURCE", "ada-stargazing")
+	dir := filepath.Join(t.TempDir(), "prompts")
+	st, err := Open(dir, "李雷")
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	if st.Slug != "ada-stargazing" {
+		t.Errorf("Slug = %q, want the machine source label %q, not a fixed literal", st.Slug, "ada-stargazing")
+	}
+}
+
+// TestOpenRejectsContributorDrift is review Important 4: a typo'd
+// -contributor between runs must be a hard, named error, not a silently
+// opened second (empty) corpus next to the real one.
+func TestOpenRejectsContributorDrift(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "prompts")
+	if _, err := Open(dir, "Ada Lovelace"); err != nil {
+		t.Fatalf("first Open: %v", err)
+	}
+	_, err := Open(dir, "Ada L")
+	if err == nil {
+		t.Fatal("want error opening with a drifted contributor name, got nil")
+	}
+	for _, want := range []string{"ada-lovelace", "ada-l"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error does not name %q: %v", want, err)
+		}
+	}
+
+	// The recorded state must be completely untouched by the rejected call.
+	sf, exists, rerr := readState(filepath.Join(dir, "state.json"))
+	if rerr != nil || !exists {
+		t.Fatalf("state.json unreadable after rejected drift: exists=%v err=%v", exists, rerr)
+	}
+	if sf.Contributor != "Ada Lovelace" || sf.Slug != "ada-lovelace" {
+		t.Errorf("state.json was mutated by a rejected Open: %+v", sf)
+	}
+}
+
+// TestContributorReadsBackRecordedName is review Important 3.
+func TestContributorReadsBackRecordedName(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "prompts")
+	if _, err := os.Stat(dir); !os.IsNotExist(err) {
+		t.Fatalf("test setup: %s should not exist yet", dir)
+	}
+	if _, err := Contributor(dir); !os.IsNotExist(err) {
+		t.Errorf("Contributor on a never-opened dir: err = %v, want os.IsNotExist", err)
+	}
+
+	if _, err := Open(dir, "Grace Hopper"); err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	got, err := Contributor(dir)
+	if err != nil {
+		t.Fatalf("Contributor: %v", err)
+	}
+	if got != "Grace Hopper" {
+		t.Errorf("Contributor(dir) = %q, want %q", got, "Grace Hopper")
+	}
+}
+
+// TestDefaultDirResolvesEnvOrHome is a minor from the review: DefaultDir
+// wasn't in the original 14 named tests, but the package doc has always
+// promised the $CARLOS_PROMPTS_DIR / ~/.carlos/prompts resolution rule.
+func TestDefaultDirResolvesEnvOrHome(t *testing.T) {
+	t.Setenv("CARLOS_PROMPTS_DIR", "/tmp/example-prompts-dir")
+	got, err := DefaultDir()
+	if err != nil {
+		t.Fatalf("DefaultDir: %v", err)
+	}
+	if got != "/tmp/example-prompts-dir" {
+		t.Errorf("DefaultDir() = %q, want the env override", got)
+	}
+
+	t.Setenv("CARLOS_PROMPTS_DIR", "")
+	home, herr := os.UserHomeDir()
+	if herr != nil {
+		t.Skipf("no home directory available in this environment: %v", herr)
+	}
+	got2, err := DefaultDir()
+	if err != nil {
+		t.Fatalf("DefaultDir (home fallback): %v", err)
+	}
+	want := filepath.Join(home, ".carlos", "prompts")
+	if got2 != want {
+		t.Errorf("DefaultDir() = %q, want %q", got2, want)
 	}
 }
 
@@ -254,6 +358,9 @@ func TestSessionIDPathTraversalIsRejected(t *testing.T) {
 	bad := []string{
 		"../escape",
 		"../../etc/passwd",
+		"..",
+		"/etc/passwd", // absolute
+		"/tmp/escape", // absolute
 		"a/b",
 		"./x",
 		"",
@@ -340,6 +447,20 @@ func TestPromoteIsAtomicAndReplacesTheLiveBuild(t *testing.T) {
 		t.Errorf("got %q, want %q", got, "first")
 	}
 
+	// Build resolves to a REAL directory (not the symlink itself) — the
+	// shape leakscan.ScanDir's filepath.WalkDir needs, since WalkDir does
+	// not follow a symlinked root.
+	built, err := st.Build()
+	if err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+	if fi, err := os.Lstat(built); err != nil || fi.Mode()&os.ModeSymlink != 0 {
+		t.Errorf("Build() = %q is not a resolved real directory (mode %v, err %v)", built, fi.Mode(), err)
+	}
+	if gotBuilt, err := os.ReadFile(filepath.Join(built, "a.txt")); err != nil || string(gotBuilt) != "first" {
+		t.Errorf("Build()'s resolved path does not serve the promoted content: %q, err %v", gotBuilt, err)
+	}
+
 	// A second stage+promote atomically replaces it.
 	dir2, err := st.Staging()
 	if err != nil {
@@ -390,5 +511,101 @@ func TestPromoteLeavesLiveBuildIntactOnFailure(t *testing.T) {
 	}
 	if string(got) != "kept" {
 		t.Errorf("got %q, want %q", got, "kept")
+	}
+}
+
+// TestBuildReportsNotExistBeforeAnyPromote is review Important 2's other
+// half: a machine that has never promoted a build must report through
+// os.IsNotExist, the "nothing to publish yet" predicate Task 9 step 1 needs.
+func TestBuildReportsNotExistBeforeAnyPromote(t *testing.T) {
+	st, _ := openTestStore(t, "contributor")
+	if _, err := st.Build(); !os.IsNotExist(err) {
+		t.Errorf("Build() before any Promote: err = %v, want os.IsNotExist", err)
+	}
+}
+
+// TestPromoteSymlinkTargetIsRelative is a review minor: the build symlink's
+// target must be relative (just the content dir's basename), not an
+// absolute path baked to this machine's directory layout — so a restored
+// or relocated ~/.carlos/prompts still resolves.
+func TestPromoteSymlinkTargetIsRelative(t *testing.T) {
+	st, _ := openTestStore(t, "contributor")
+	dir, err := st.Staging()
+	if err != nil {
+		t.Fatalf("Staging: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "a.txt"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Promote(); err != nil {
+		t.Fatalf("Promote: %v", err)
+	}
+	target, err := os.Readlink(st.buildLink())
+	if err != nil {
+		t.Fatalf("Readlink: %v", err)
+	}
+	if filepath.IsAbs(target) {
+		t.Errorf("build symlink target %q is absolute, want relative", target)
+	}
+}
+
+// TestPromoteRefusesARealDirectoryAtTheBuildPath is a review minor: a real
+// directory sitting at the build path (a partially restored backup that
+// didn't restore the symlink) must be a named, actionable error — not a
+// Promote that fails the same opaque way forever after.
+func TestPromoteRefusesARealDirectoryAtTheBuildPath(t *testing.T) {
+	st, _ := openTestStore(t, "contributor")
+	if err := os.MkdirAll(st.buildLink(), 0o700); err != nil {
+		t.Fatalf("simulating a restored-backup real directory: %v", err)
+	}
+
+	dir, err := st.Staging()
+	if err != nil {
+		t.Fatalf("Staging: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "a.txt"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	err = st.Promote()
+	if err == nil {
+		t.Fatal("want error promoting over a real (non-symlink) directory, got nil")
+	}
+	if !strings.Contains(err.Error(), "real directory") {
+		t.Errorf("error does not name the actual problem: %v", err)
+	}
+
+	// Staging must survive the refusal — the whole point is that a fixed
+	// build path lets the operator retry, not lose the staged work.
+	if _, err := os.Stat(filepath.Join(dir, "a.txt")); err != nil {
+		t.Errorf("staged content was lost on the refused promote: %v", err)
+	}
+}
+
+// TestStagingIsFreshEachCall is review Important 5: this is the test that
+// fails if Staging's os.RemoveAll is ever dropped (the existing Promote
+// tests don't catch that mutation, because Promote itself renames staging
+// away before a second Staging() call would ever see leftover content).
+func TestStagingIsFreshEachCall(t *testing.T) {
+	st, _ := openTestStore(t, "contributor")
+
+	dir, err := st.Staging()
+	if err != nil {
+		t.Fatalf("Staging: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "leftover.txt"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	dir2, err := st.Staging()
+	if err != nil {
+		t.Fatalf("Staging (2nd, no Promote in between): %v", err)
+	}
+	entries, err := os.ReadDir(dir2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		t.Errorf("Staging() did not clear a leftover file from an aborted build: %v", entries)
 	}
 }
