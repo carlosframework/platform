@@ -114,6 +114,52 @@ func TestLandingPrefersNameSegment(t *testing.T) {
 	}
 }
 
+// The switcher's non-current rows must link somewhere real on every page that
+// renders it — not just the pages that happen to load Accounts through
+// accountPage. /accounts/new fills its own Accounts (for the switcher's
+// trigger, not chrome accountPage builds), and it must fill Seg on each row
+// too, or the link degenerates to href="/a//" for any account whose name
+// isn't its own preferred segment.
+func TestSwitcherLinksUsePreferredSegmentsEverywhere(t *testing.T) {
+	fx := newConsoleFixture(t)
+	fx.setUser("duo@keymail.dev")
+	c := newBrowser(t)
+	signUp(t, fx, c, "code-duo") // mints a personal account named by address (not slug-shaped)
+
+	accts, err := fx.st.AccountsFor("duo@keymail.dev")
+	if err != nil || len(accts) != 1 {
+		t.Fatalf("AccountsFor = %+v %v, want one minted account", accts, err)
+	}
+	personalSqid := accts[0].Sqid
+
+	id := testAccountID()
+	sqid := accountSqid(id)
+	if err := fx.st.CreateAccount(id, sqid, "amadan", "duo@keymail.dev", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+
+	// On the personal account's own page, "amadan" is the non-current row —
+	// its href must be the name, not a dead "/a//".
+	if st, _, _ := get(t, c, fx.ts.URL+"/a/"+personalSqid+"/"); st != http.StatusOK {
+		t.Fatalf("personal account page = %d", st)
+	}
+	_, _, body := get(t, c, fx.ts.URL+"/a/"+personalSqid+"/")
+	if !strings.Contains(body, `href="/a/amadan/"`) {
+		t.Errorf("account page switcher: non-current row for the named account has no usable href:\n%s", body)
+	}
+
+	// /accounts/new builds its own Accounts list (not through accountPage).
+	// The MRU is still the personal account, so "amadan" is again the
+	// non-current row there too.
+	_, _, body = get(t, c, fx.ts.URL+"/accounts/new")
+	if !strings.Contains(body, `href="/a/amadan/"`) {
+		t.Errorf("/accounts/new switcher: non-current row for the named account has no usable href:\n%s", body)
+	}
+	if strings.Contains(body, `href="/a//"`) {
+		t.Errorf("/accounts/new switcher rendered a dead href:\n%s", body)
+	}
+}
+
 // A user with no memberships at all gets a personal account minted on the
 // spot — with a bucket manifest, so every box materializes the same identity.
 // A name the viewer cannot resolve — someone ELSE's account — answers with

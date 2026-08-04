@@ -646,6 +646,9 @@ func (s *Server) handleNewAccountForm(w http.ResponseWriter, r *http.Request) {
 	} else {
 		p.Accounts = accts
 	}
+	for i := range p.Accounts {
+		p.Accounts[i].Seg = preferredSeg(p.Accounts, &p.Accounts[i])
+	}
 	// The header chrome wants an account to name in the switcher's trigger.
 	// memberAccount, not currentAccount: looking at this page must never mint.
 	// A user with no memberships at all simply gets the wordmark header.
@@ -655,7 +658,11 @@ func (s *Server) handleNewAccountForm(w http.ResponseWriter, r *http.Request) {
 		p.Account = a
 		p.Role = a.Role
 		p.Base = "/a/" + url.PathEscape(a.Sqid)
-		p.Nav = "/a/" + url.PathEscape(preferredSeg(p.Accounts, a))
+		if len(p.Accounts) == 0 {
+			p.Nav = p.Base
+		} else {
+			p.Nav = "/a/" + url.PathEscape(preferredSeg(p.Accounts, a))
+		}
 	}
 	s.render(w, http.StatusOK, "newaccount", p)
 }
