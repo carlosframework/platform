@@ -75,11 +75,17 @@ exists *is* the current state.
   stop serving this app — so acting on it is executing owner intent, not
   overriding it. A custom domain that kept serving a "deleted" app would be
   the worse betrayal.
-- Restore re-mints platform domains automatically (§2 of reconcile, from the
-  channel pointers that never moved). Custom-domain routes are NOT
-  resurrected — the registry rows are per-box and gone — so they need
-  `carlos add` again; the Trash page and `apps restore`'s output both say
-  so, at trash time and at restore time.
+- Restore does NOT resurrect routes — none of them, the platform apex
+  included. Registry rows are per-box and gone, and reconcile's minting is
+  deliberately route-driven (the anti-ghost rule: an app whose only routes
+  are minted ones has been removed by its operator, and re-minting from
+  pointers alone would resurrect every deliberately-retired app forever).
+  A restored app is exactly as routed as a newborn one: visible, claimable,
+  shippable — and dark until `carlos add <host>`, which re-arms apex
+  minting the same way it did at the app's birth. The Trash page and `apps
+  restore`'s output both print the command, at trash time and at restore
+  time. (Ruled 2026-08-04 during implementation: the alternative — a
+  pointer-driven mint path — breaks the anti-ghost invariant.)
 - Running tenant units need no synchronous kill: units are socket-activated
   and hibernate when idle, and with every route gone nothing ever wakes one
   again. Long-running platform units are the platform's own and never
@@ -96,10 +102,10 @@ exists *is* the current state.
 
 **Restore** deletes the marker (idempotent — `Store.Delete` on a missing key
 is not an error). The channel pointers, payloads and production flag never
-went anywhere, so the next reconcile tick re-mints the platform domains from
-the same objects it always read (custom domains excepted, per above).
-Restore is conflict-free *by construction*: the name was never released
-(§4), so nothing can have taken it.
+went anywhere, so ship, promote and the console pick the app up exactly
+where it left off; routing restarts with `carlos add`, per above. Restore
+is conflict-free *by construction*: the name was never released (§4), so
+nothing can have taken it.
 
 **Purge** is the irreversible end, reached two ways — "Delete now" in the
 console Trash (§6) or the 30-day automatic pass (§7). A purge deletes every
@@ -284,8 +290,10 @@ headless — while this console was down).
   is NOT re-materialized (no row revival, no owner adoption) and is logged;
   same via `DeleteAccount` — a console-deleted account whose manifest is
   rewritten live again stays deleted in the console.
-- Trash removes custom-domain routes too; restore re-mints only platform
-  domains and says custom domains need `carlos add` again.
+- Trash removes ALL routes (custom and platform); restore resurrects none —
+  the restored app routes again only after `carlos add`, and both surfaces
+  say so. A marker under one account never touches a same-named app in
+  another account.
 - Console gates in order, byte-identical 404 for non-members of the Trash
   page, step-up on Delete now only.
 - Every test that shells out to the carlos binary uses `carlosTestEnv` — the
