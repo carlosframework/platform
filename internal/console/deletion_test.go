@@ -48,6 +48,12 @@ func TestDeletedAccountDoesNotComeBack(t *testing.T) {
 	if a, _ := fx.st.AccountBySqid(sqid); a != nil {
 		t.Fatal("the account survived its own deletion")
 	}
+	// Invisible, but not forgotten: the console must remember the tombstone
+	// (see DeleteAccount) or the next materialize pass could be tricked into
+	// re-birthing it.
+	if a, deleted, err := fx.st.AccountAnyBySqid(sqid); err != nil || a == nil || !deleted {
+		t.Fatalf("AccountAnyBySqid after delete = %+v %v %v, want a marked row", a, deleted, err)
+	}
 
 	// The next console start. Nothing may bring it back.
 	if n, err := MaterializeAccounts(ctx, fx.rel, fx.st); err != nil || n != 0 {

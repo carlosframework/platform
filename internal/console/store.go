@@ -199,6 +199,13 @@ func (s *Store) migrate() error {
 		// ops, which is where every pre-accounts app lived — so no history is
 		// lost and none of it lands in somebody else's account.
 		`ALTER TABLE audit ADD COLUMN account_id INTEGER NOT NULL DEFAULT 1;`,
+		// Trash state for apps (30-day cooloff; the row IS the name
+		// reservation, so it survives trash and dies at purge) and tombstone
+		// MEMORY for accounts: a marked account row is never re-materialized,
+		// which is what stops a rewritten bucket manifest resurrecting a
+		// deleted account — see MaterializeAccounts.
+		`ALTER TABLE apps ADD COLUMN deleted_at INTEGER NOT NULL DEFAULT 0;`,
+		`ALTER TABLE accounts ADD COLUMN deleted_at INTEGER NOT NULL DEFAULT 0;`,
 	} {
 		if _, err := s.db.Exec(stmt); err != nil && !strings.Contains(err.Error(), "duplicate column") {
 			return err
@@ -249,10 +256,15 @@ func (s *Store) migrateAppsKey() error {
   account_id INTEGER NOT NULL DEFAULT 1,
   created_by TEXT NOT NULL,
   created_at INTEGER NOT NULL,
+  deleted_at INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (account_id, app)
 );`,
-		`INSERT INTO apps_new (app, account_id, created_by, created_at)
-   SELECT app, account_id, created_by, created_at FROM apps;`,
+		// The ALTERs above run before migrateAppsKey in migrate(), so
+		// deleted_at already exists on the old table by the time this rebuild
+		// copies it — a row already trashed when the rebuild runs must not
+		// have its trash state silently dropped.
+		`INSERT INTO apps_new (app, account_id, created_by, created_at, deleted_at)
+   SELECT app, account_id, created_by, created_at, deleted_at FROM apps;`,
 		`DROP TABLE apps;`,
 		`ALTER TABLE apps_new RENAME TO apps;`,
 	} {
@@ -644,10 +656,15 @@ ON CONFLICT(account_id, address) DO UPDATE SET role = excluded.role`,
 // AccountBySqid returns the account with that public identity, or (nil, nil)
 // when there is none — "no such account" is an answer, not an error, and the
 // caller renders it as the same 404 a nonexistent page gets.
+//
+// A marked (deleted) row is filtered out here: a tombstoned account must be
+// invisible everywhere a console door looks one up, exactly like a row that
+// was never inserted. AccountAnyBySqid is the one exception, and it exists
+// for a different question — "has this sqid ever been seen" — not this one.
 func (s *Store) AccountBySqid(sqid string) (*Account, error) {
 	var a Account
 	var created int64
-	err := s.db.QueryRow(`SELECT id, sqid, name, created_at FROM accounts WHERE sqid = ?`, sqid).
+	err := s.db.QueryRow(`SELECT id, sqid, name, created_at FROM accounts WHERE sqid = ? AND deleted_at = 0`, sqid).
 		Scan(&a.ID, &a.Sqid, &a.Name, &created)
 	if err == sql.ErrNoRows {
 		return nil, nil
@@ -663,7 +680,7 @@ func (s *Store) AccountBySqid(sqid string) (*Account, error) {
 func (s *Store) AccountByID(id int64) (*Account, error) {
 	var a Account
 	var created int64
-	err := s.db.QueryRow(`SELECT id, sqid, name, created_at FROM accounts WHERE id = ?`, id).
+	err := s.db.QueryRow(`SELECT id, sqid, name, created_at FROM accounts WHERE id = ? AND deleted_at = 0`, id).
 		Scan(&a.ID, &a.Sqid, &a.Name, &created)
 	if err == sql.ErrNoRows {
 		return nil, nil
@@ -675,6 +692,30 @@ func (s *Store) AccountByID(id int64) (*Account, error) {
 	return &a, nil
 }
 
+// AccountAnyBySqid is AccountBySqid WITHOUT the deleted_at filter — it sees a
+// marked row instead of pretending it does not exist. deleted reports which
+// case this was, so the account struct itself needs no new field for it.
+//
+// The ONLY caller is meant to be materialization: the whole point of keeping
+// a tombstoned row (see DeleteAccount) is that the pass which decides whether
+// to re-birth an account from its bucket manifest must be able to tell "never
+// seen" from "seen, and deleted" — every other door in the console asks the
+// filtered question instead.
+func (s *Store) AccountAnyBySqid(sqid string) (*Account, bool, error) {
+	var a Account
+	var created, deletedAt int64
+	err := s.db.QueryRow(`SELECT id, sqid, name, created_at, deleted_at FROM accounts WHERE sqid = ?`, sqid).
+		Scan(&a.ID, &a.Sqid, &a.Name, &created, &deletedAt)
+	if err == sql.ErrNoRows {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	a.CreatedAt = time.Unix(created, 0).UTC()
+	return &a, deletedAt != 0, nil
+}
+
 // AccountsFor returns the accounts address is a member of, in creation order
 // — the switcher's list, and the "your first membership" fallback when there
 // is no MRU history. Ordered by created_at then id so two accounts created in
@@ -682,7 +723,7 @@ func (s *Store) AccountByID(id int64) (*Account, error) {
 func (s *Store) AccountsFor(address string) ([]Account, error) {
 	rows, err := s.db.Query(`SELECT a.id, a.sqid, a.name, a.created_at, m.role
 FROM accounts a JOIN memberships m ON m.account_id = a.id
-WHERE m.address = ? ORDER BY a.created_at, a.id`, address)
+WHERE m.address = ? AND a.deleted_at = 0 ORDER BY a.created_at, a.id`, address)
 	if err != nil {
 		return nil, err
 	}
@@ -920,6 +961,54 @@ FROM invites WHERE account_id = ? AND accepted_at = 0 ORDER BY created_at, addre
 	return out, rows.Err()
 }
 
+// ReapAccount is materialization's verb for a tombstoned bucket manifest
+// found on a LATER pass than the one that first materialized the account
+// (see MaterializeAccounts §8 of the deletion-policy spec): memberships,
+// invites and apps rows are deleted outright — this account's authority and
+// its name-reservations are gone — but the accounts ROW itself is marked,
+// never removed, for the identical reason DeleteAccount marks it: deleting
+// the row forgets the sqid was ever seen, and a console that forgets is one
+// where a rewritten manifest un-tombstoning itself would re-birth the
+// account, same id, same sqid, with whoever wrote the manifest as owner. A
+// marked row closes that: AccountAnyBySqid always sees it, and nothing ever
+// re-materializes over it.
+//
+// An account tombstoned while still holding app rows was tombstoned by
+// something other than the console's own guarded path (DeleteAccount refuses
+// while apps remain) — so those rows are reaped with it rather than left
+// stranded pointing at a dead account.
+//
+// One transaction: a crash partway through must never leave memberships live
+// against an account whose row is already marked, which would be access with
+// nothing left to be a member OF.
+func (s *Store) ReapAccount(accountID int64, now time.Time) error {
+	if accountID == OpsAccountID {
+		return fmt.Errorf("console: the ops account cannot be reaped")
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for _, stmt := range []string{
+		`DELETE FROM memberships WHERE account_id = ?`,
+		`DELETE FROM invites WHERE account_id = ?`,
+		`DELETE FROM apps WHERE account_id = ?`,
+	} {
+		if _, err := tx.Exec(stmt, accountID); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.Exec(`UPDATE users SET last_account = 0 WHERE last_account = ?`, accountID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`UPDATE accounts SET deleted_at = ? WHERE id = ? AND deleted_at = 0`,
+		now.Unix(), accountID); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 // ---- apps (claim-once names) ------------------------------------------------
 
 // OpsAccountID is the built-in operator account's id, pinned by registry
@@ -946,9 +1035,13 @@ VALUES (?, ?, ?, ?) ON CONFLICT(account_id, app) DO NOTHING`,
 	return n > 0, err
 }
 
-// AppsIn lists an account's claimed app names, sorted.
+// AppsIn lists an account's claimed app names, sorted. Trashed apps are
+// filtered out — every door this feeds (API resolution, ship claim, account
+// page listings) is a door a trashed app must vanish from automatically,
+// without each caller having to remember to ask. TrashedAppsIn is the
+// dedicated listing for the Trash page itself.
 func (s *Store) AppsIn(accountID int64) ([]string, error) {
-	rows, err := s.db.Query(`SELECT app FROM apps WHERE account_id = ? ORDER BY app`, accountID)
+	rows, err := s.db.Query(`SELECT app FROM apps WHERE account_id = ? AND deleted_at = 0 ORDER BY app`, accountID)
 	if err != nil {
 		return nil, err
 	}
@@ -964,10 +1057,78 @@ func (s *Store) AppsIn(accountID int64) ([]string, error) {
 	return out, rows.Err()
 }
 
-// HasAppIn reports whether an account already claims an app name.
+// HasAppIn reports whether an account already claims a LIVE app name.
+// Filtered the same way as AppsIn: a trashed name still occupies the row (see
+// CreateAppIn / the name-reservation rule) but must read as absent to a caller
+// asking "is this name in use right now".
 func (s *Store) HasAppIn(accountID int64, app string) (bool, error) {
 	var n int
-	err := s.db.QueryRow(`SELECT COUNT(*) FROM apps WHERE account_id = ? AND app = ?`,
+	err := s.db.QueryRow(`SELECT COUNT(*) FROM apps WHERE account_id = ? AND app = ? AND deleted_at = 0`,
+		accountID, app).Scan(&n)
+	return n > 0, err
+}
+
+// TrashAppRow marks an app trashed. Trashing twice keeps the FIRST timestamp
+// (guarded by `deleted_at = 0`) — the cooloff clock starts once, and a second
+// trash call (racing UI, a retried request) must not push the purge deadline
+// out again.
+func (s *Store) TrashAppRow(accountID int64, app string, now time.Time) error {
+	_, err := s.db.Exec(`UPDATE apps SET deleted_at = ? WHERE account_id = ? AND app = ? AND deleted_at = 0`,
+		now.Unix(), accountID, app)
+	return err
+}
+
+// RestoreAppRow un-trashes an app. Restoring something that was never trashed
+// is harmless — deleted_at was already 0 — so there is no guard to fight a
+// race with.
+func (s *Store) RestoreAppRow(accountID int64, app string) error {
+	_, err := s.db.Exec(`UPDATE apps SET deleted_at = 0 WHERE account_id = ? AND app = ?`, accountID, app)
+	return err
+}
+
+// PurgeAppRow deletes the row outright — the one place trash state actually
+// ends. The row IS the name reservation (see CreateAppIn), so this is also
+// the moment the name frees for reuse; nothing before it may delete the row.
+func (s *Store) PurgeAppRow(accountID int64, app string) error {
+	_, err := s.db.Exec(`DELETE FROM apps WHERE account_id = ? AND app = ?`, accountID, app)
+	return err
+}
+
+// TrashedApp is one app in an account's Trash: past-tense on purpose, since a
+// trashed row is inert until restored or purged.
+type TrashedApp struct {
+	App       string
+	DeletedAt time.Time
+}
+
+// TrashedAppsIn lists an account's trashed apps, sorted by name — the Trash
+// page's listing, and the mirror image of AppsIn's "live only" filter.
+func (s *Store) TrashedAppsIn(accountID int64) ([]TrashedApp, error) {
+	rows, err := s.db.Query(`SELECT app, deleted_at FROM apps WHERE account_id = ? AND deleted_at != 0 ORDER BY app`,
+		accountID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []TrashedApp
+	for rows.Next() {
+		var t TrashedApp
+		var deletedAt int64
+		if err := rows.Scan(&t.App, &deletedAt); err != nil {
+			return nil, err
+		}
+		t.DeletedAt = time.Unix(deletedAt, 0).UTC()
+		out = append(out, t)
+	}
+	return out, rows.Err()
+}
+
+// HasTrashedAppIn reports whether an account holds a TRASHED row for app —
+// the check the claim-once door uses to explain a refusal ("that name is in
+// the trash") rather than just saying no.
+func (s *Store) HasTrashedAppIn(accountID int64, app string) (bool, error) {
+	var n int
+	err := s.db.QueryRow(`SELECT COUNT(*) FROM apps WHERE account_id = ? AND app = ? AND deleted_at != 0`,
 		accountID, app).Scan(&n)
 	return n > 0, err
 }

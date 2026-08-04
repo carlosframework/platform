@@ -406,6 +406,202 @@ func TestAlertSeenRoundTrip(t *testing.T) {
 	}
 }
 
+// TestTrashAppRowRoundTrip: a trashed app vanishes from the live listings but
+// stays visible — and its name stays claimed — in the trashed ones, until
+// restore or purge.
+func TestTrashAppRowRoundTrip(t *testing.T) {
+	s := openTestStore(t)
+	now := time.Now()
+	acct := testAccountID()
+	if created, err := s.CreateAppIn(acct, "zephyr", "paul@keymail.dev", now); err != nil || !created {
+		t.Fatalf("CreateAppIn = %v %v, want true nil", created, err)
+	}
+	if err := s.TrashAppRow(acct, "zephyr", now); err != nil {
+		t.Fatal(err)
+	}
+	// Gone from the live doors.
+	if apps, err := s.AppsIn(acct); err != nil || len(apps) != 0 {
+		t.Fatalf("AppsIn after trash = %v %v, want empty", apps, err)
+	}
+	if has, err := s.HasAppIn(acct, "zephyr"); err != nil || has {
+		t.Fatalf("HasAppIn after trash = %v %v, want false", has, err)
+	}
+	// Still visible via the trash doors.
+	if has, err := s.HasTrashedAppIn(acct, "zephyr"); err != nil || !has {
+		t.Fatalf("HasTrashedAppIn after trash = %v %v, want true", has, err)
+	}
+	trashed, err := s.TrashedAppsIn(acct)
+	if err != nil || len(trashed) != 1 || trashed[0].App != "zephyr" {
+		t.Fatalf("TrashedAppsIn = %+v %v, want one zephyr row", trashed, err)
+	}
+	if !trashed[0].DeletedAt.Equal(time.Unix(now.Unix(), 0).UTC()) {
+		t.Fatalf("TrashedAppsIn DeletedAt = %v, want %v", trashed[0].DeletedAt, now)
+	}
+	// The name is still claimed — claim-once still refuses it. The PK row
+	// exists; this is not a fresh claim succeeding by accident.
+	if created, err := s.CreateAppIn(acct, "zephyr", "bob@keymail.dev", now); err != nil || created {
+		t.Fatalf("CreateAppIn on a trashed name = %v %v, want false nil", created, err)
+	}
+	// Trashing again does NOT move the cooloff clock.
+	later := now.Add(time.Hour)
+	if err := s.TrashAppRow(acct, "zephyr", later); err != nil {
+		t.Fatal(err)
+	}
+	trashed, err = s.TrashedAppsIn(acct)
+	if err != nil || len(trashed) != 1 || !trashed[0].DeletedAt.Equal(time.Unix(now.Unix(), 0).UTC()) {
+		t.Fatalf("second TrashAppRow moved the timestamp: %+v %v", trashed, err)
+	}
+	// Restore: visible again everywhere live, gone from trash.
+	if err := s.RestoreAppRow(acct, "zephyr"); err != nil {
+		t.Fatal(err)
+	}
+	if apps, err := s.AppsIn(acct); err != nil || len(apps) != 1 || apps[0] != "zephyr" {
+		t.Fatalf("AppsIn after restore = %v %v, want [zephyr]", apps, err)
+	}
+	if has, err := s.HasTrashedAppIn(acct, "zephyr"); err != nil || has {
+		t.Fatalf("HasTrashedAppIn after restore = %v %v, want false", has, err)
+	}
+	// Purge: the row is gone outright, and the name frees for reclaiming.
+	if err := s.TrashAppRow(acct, "zephyr", now); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.PurgeAppRow(acct, "zephyr"); err != nil {
+		t.Fatal(err)
+	}
+	if has, err := s.HasTrashedAppIn(acct, "zephyr"); err != nil || has {
+		t.Fatalf("HasTrashedAppIn after purge = %v %v, want false", has, err)
+	}
+	if created, err := s.CreateAppIn(acct, "zephyr", "carol@keymail.dev", now); err != nil || !created {
+		t.Fatalf("CreateAppIn after purge = %v %v, want true nil — the name should be free", created, err)
+	}
+}
+
+// TestAppCountCountsTrashedRows: account deletion's pre-flight must keep
+// refusing while a trashed app's payload still exists, so the count is
+// deliberately unfiltered by deleted_at.
+func TestAppCountCountsTrashedRows(t *testing.T) {
+	s := openTestStore(t)
+	now := time.Now()
+	acct := testAccountID()
+	if _, err := s.CreateAppIn(acct, "kass", "paul@keymail.dev", now); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.TrashAppRow(acct, "kass", now); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := s.AppCount(acct); err != nil || n != 1 {
+		t.Fatalf("AppCount with only a trashed row = %d %v, want 1", n, err)
+	}
+}
+
+// TestDeleteAccountMarksNotRemoves: the console must remember tombstones —
+// deleting the row would forget the account was ever seen and re-arm the
+// resurrection attack the spec's §8 describes (see DeleteAccount's comment).
+func TestDeleteAccountMarksNotRemoves(t *testing.T) {
+	s := openTestStore(t)
+	now := time.Now()
+	id := testAccountID()
+	sqid := "test-del-1"
+	if err := s.CreateAccount(id, sqid, "Testco", "paul@keymail.dev", now); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DeleteAccount(id, now); err != nil {
+		t.Fatal(err)
+	}
+	// Invisible via every filtered door.
+	if a, err := s.AccountBySqid(sqid); err != nil || a != nil {
+		t.Fatalf("AccountBySqid after delete = %+v %v, want nil nil", a, err)
+	}
+	if a, err := s.AccountByID(id); err != nil || a != nil {
+		t.Fatalf("AccountByID after delete = %+v %v, want nil nil", a, err)
+	}
+	// But the console still remembers it: the row is marked, not gone.
+	a, deleted, err := s.AccountAnyBySqid(sqid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a == nil {
+		t.Fatal("AccountAnyBySqid after delete = nil, want the marked row")
+	}
+	if !deleted {
+		t.Fatal("AccountAnyBySqid after delete reports deleted=false")
+	}
+	if a.ID != id || a.Sqid != sqid || a.Name != "Testco" {
+		t.Fatalf("AccountAnyBySqid = %+v, want id=%d sqid=%s name=Testco", a, id, sqid)
+	}
+}
+
+func TestDeleteAccountRefusesOps(t *testing.T) {
+	s := openTestStore(t)
+	if err := s.DeleteAccount(OpsAccountID, time.Now()); err == nil {
+		t.Fatal("DeleteAccount(ops) succeeded, want a refusal")
+	}
+}
+
+// TestReapAccountClearsAndMarks: materialization's verb for a manifest
+// tombstoned on a LATER pass — memberships, invites and apps rows are
+// deleted outright, last_account references are cleared, and the accounts
+// row is marked, never removed, for the same tombstone-memory reason
+// DeleteAccount marks it.
+func TestReapAccountClearsAndMarks(t *testing.T) {
+	s := openTestStore(t)
+	now := time.Now()
+	id := testAccountID()
+	sqid := "test-reap-1"
+	if err := s.CreateAccount(id, sqid, "Reapco", "paul@keymail.dev", now); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.AddMember(id, "bob@keymail.dev", RoleMember, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.CreateAppIn(id, "leftover", "paul@keymail.dev", now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.CreateInvite(id, "carol@keymail.dev", "paul@keymail.dev", now); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetLastAccount("bob@keymail.dev", id); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := s.ReapAccount(id, now); err != nil {
+		t.Fatal(err)
+	}
+
+	if role, err := s.Role(id, "paul@keymail.dev"); err != nil || role != "" {
+		t.Fatalf("Role(owner) after reap = %q %v, want empty", role, err)
+	}
+	if role, err := s.Role(id, "bob@keymail.dev"); err != nil || role != "" {
+		t.Fatalf("Role(member) after reap = %q %v, want empty", role, err)
+	}
+	if apps, err := s.AppsIn(id); err != nil || len(apps) != 0 {
+		t.Fatalf("AppsIn after reap = %v %v, want empty", apps, err)
+	}
+	if trashed, err := s.TrashedAppsIn(id); err != nil || len(trashed) != 0 {
+		t.Fatalf("TrashedAppsIn after reap = %v %v, want empty — reap deletes app rows, it does not trash them", trashed, err)
+	}
+	if invites, err := s.PendingInvites(id); err != nil || len(invites) != 0 {
+		t.Fatalf("PendingInvites after reap = %v %v, want empty", invites, err)
+	}
+	if last, err := s.LastAccount("bob@keymail.dev"); err != nil || last != 0 {
+		t.Fatalf("LastAccount after reap = %d %v, want 0", last, err)
+	}
+	if a, err := s.AccountBySqid(sqid); err != nil || a != nil {
+		t.Fatalf("AccountBySqid after reap = %+v %v, want nil nil", a, err)
+	}
+	a, deleted, err := s.AccountAnyBySqid(sqid)
+	if err != nil || a == nil || !deleted {
+		t.Fatalf("AccountAnyBySqid after reap = %+v %v %v, want a marked row", a, deleted, err)
+	}
+}
+
+func TestReapAccountRefusesOps(t *testing.T) {
+	s := openTestStore(t)
+	if err := s.ReapAccount(OpsAccountID, time.Now()); err == nil {
+		t.Fatal("ReapAccount(ops) succeeded, want a refusal")
+	}
+}
+
 func TestCreateAppClaimOnce(t *testing.T) {
 	s := openTestStore(t)
 	now := time.Now()

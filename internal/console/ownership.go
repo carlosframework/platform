@@ -144,7 +144,7 @@ func (s *Server) handleDeleteAccount(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/a/"+acct.Sqid+"/", http.StatusSeeOther)
 		return
 	}
-	if err := s.store.DeleteAccount(acct.ID); err != nil {
+	if err := s.store.DeleteAccount(acct.ID, time.Now()); err != nil {
 		log.Printf("console: delete account: %v", err)
 		s.setFlash(w, "err", deletionAdvice(err))
 		http.Redirect(w, r, "/a/"+acct.Sqid+"/", http.StatusSeeOther)
@@ -168,6 +168,14 @@ func (s *Server) tombstoneAccount(ctx context.Context, acct *Account) error {
 // AppCount reports how many apps are homed in an account. Read-only pre-flight
 // for deletion; DeleteAccount re-checks it inside its own transaction, which is
 // the check that actually binds.
+//
+// Deliberately UNFILTERED by deleted_at, unlike AppsIn/HasAppIn: a trashed
+// app's payload — its objects, routes, everything that made it expensive in
+// the first place — still exists until purge, so account deletion must keep
+// refusing while trashed rows remain. Counting only live apps would let an
+// owner trash every app, delete the account out from under them, and strand
+// a name-reservation (and, before purge, real bucket state) with no account
+// left to hold it accountable.
 func (s *Store) AppCount(accountID int64) (int, error) {
 	var n int
 	err := s.db.QueryRow(`SELECT COUNT(*) FROM apps WHERE account_id = ?`, accountID).Scan(&n)
@@ -249,9 +257,21 @@ func (s *Store) TransferOwnership(accountID int64, from, to string, now time.Tim
 // homed here — an account row is cheap to delete and an app's objects, routes
 // and domains are not, so the two are never destroyed by one click.
 //
+// The accounts ROW is MARKED (deleted_at set), never removed — this is the
+// console's own path, and the identical resurrection hole the spec's §8
+// describes for materialization exists here too if the row simply vanishes:
+// account identity is minted into the bucket and re-read into this table on
+// every start (MaterializeAccounts), so a console that forgets a sqid was
+// ever seen would let anyone with bucket write access rewrite the manifest
+// un-tombstoned, name themselves owner, and get the account BACK on the next
+// restart — same id, same sqid, same platform hostnames. Keeping the marked
+// row is what lets AccountAnyBySqid answer "seen, and deleted" instead of
+// "never seen", which is the only way materialization's birth-only adoption
+// rule stays safe. An account id is spent once; there is no un-deleting one.
+//
 // Audit rows are deliberately left behind: they are the record of what was
 // done, and a deletion is not a reason to lose it.
-func (s *Store) DeleteAccount(accountID int64) error {
+func (s *Store) DeleteAccount(accountID int64, now time.Time) error {
 	if accountID == OpsAccountID {
 		return fmt.Errorf("console: the ops account cannot be deleted")
 	}
@@ -270,11 +290,13 @@ func (s *Store) DeleteAccount(accountID int64) error {
 	for _, stmt := range []string{
 		`DELETE FROM memberships WHERE account_id = ?`,
 		`DELETE FROM invites WHERE account_id = ?`,
-		`DELETE FROM accounts WHERE id = ?`,
 	} {
 		if _, err := tx.Exec(stmt, accountID); err != nil {
 			return err
 		}
+	}
+	if _, err := tx.Exec(`UPDATE accounts SET deleted_at = ? WHERE id = ?`, now.Unix(), accountID); err != nil {
+		return err
 	}
 	// Anyone whose landing spot was this account gets sent back to the picker
 	// rather than to a 404 they cannot explain.
