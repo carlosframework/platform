@@ -901,16 +901,111 @@ func TestCanaryFastLoopPaysNoProductionRead(t *testing.T) {
 		t.Fatalf("canary-only pass read the production flag %d times, want 0 — the fast loop must not pay bucket reads for a window canary/* does not have", s.n)
 	}
 
-	// Not vacuous: the full pass, which does resolve a held head, reads it —
-	// once, for two channels and three routes.
-	if err := Pass(ctx, reg, dir, pub, opt, func(string) error { return nil }); err != nil {
-		t.Fatalf("Pass: %v", err)
-	}
-	s.n = 0
+	// Not vacuous: the full pass, which DOES resolve a held head, reads it —
+	// once, for two canary channels, a stable one and three routes.
 	if err := Pass(ctx, reg, s, pub, opt, func(string) error { return nil }); err != nil {
 		t.Fatalf("Pass: %v", err)
 	}
 	if s.n != 1 {
 		t.Fatalf("full pass read the production flag %d times, want exactly 1 per (account, app)", s.n)
+	}
+}
+
+// A NARROWED pass (the canary fast loop) must never repair a tainted clock:
+// it fetched no production flags, so its Production map is empty, and writing
+// it would replace the corrupt file with that emptiness AND clear the taint
+// that is currently failing closed — before anything re-observed the flags.
+// The full pass, which holds the flags, does the repair.
+func TestNarrowedPassNeverRepairsATaintedClock(t *testing.T) {
+	s := NewDirStore(t.TempDir())
+	ctx := context.Background()
+	priv, pub := testKeys(t)
+	opt := t.TempDir()
+	reg := testRegistry(t)
+
+	shipRelease(t, s, "bab", "myapp", "v1", adoptPlatform, []byte("bin"))
+	for _, ch := range []string{"canary/x", "stable"} {
+		if err := Promote(ctx, s, priv, "bab", "myapp", ch, "v1"); err != nil {
+			t.Fatalf("Promote %s: %v", ch, err)
+		}
+	}
+	if err := SetProduction(ctx, s, priv, "bab", "myapp", true, "test"); err != nil {
+		t.Fatal(err)
+	}
+	addRoute(t, reg, "cx.example.com", "myapp", "canary/x", false)
+	addRoute(t, reg, "s.example.com", "myapp", "stable", false)
+
+	if err := os.WriteFile(FirstSeenPath(opt), []byte("{not json"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := PassFilter(ctx, reg, s, pub, opt, func(string) error { return nil }, isCanaryTestRoute); err != nil {
+		t.Fatalf("PassFilter: %v", err)
+	}
+	if raw, err := os.ReadFile(FirstSeenPath(opt)); err != nil {
+		t.Fatal(err)
+	} else if json.Valid(raw) {
+		t.Fatalf("the canary fast loop overwrote a tainted clock — a pass that fetched no flags cannot repair what it would overwrite; file is now %q", raw)
+	}
+
+	// The hourly pass has the flags in hand, so it repairs — and the app's
+	// production state survives, re-latched from the bucket in that same pass.
+	if err := Pass(ctx, reg, s, pub, opt, func(string) error { return nil }); err != nil {
+		t.Fatalf("Pass: %v", err)
+	}
+	st := LoadFirstSeen(FirstSeenPath(opt))
+	if st.tainted {
+		t.Fatalf("the full pass did not repair the tainted clock")
+	}
+	if mem := st.Production[prodKey("bab", "myapp")]; mem == nil || !mem.WasProduction {
+		t.Fatalf("production memory = %+v, want the latch re-established by the repairing pass", mem)
+	}
+}
+
+// The off-ratchet, end to end on the adopt path: flipping production OFF does
+// not release a held head immediately — the off is honored only after the
+// stable window has elapsed on this box's own sighting of it (spec §4). This
+// is the dangerous direction, so it is pinned here and not only in bake_test:
+// it is also what fails if ProductionBake's hasBakeableHead carve-out is ever
+// passed a constant false from this call site.
+func TestPassProductionOffStillRatchets(t *testing.T) {
+	s := NewDirStore(t.TempDir())
+	ctx := context.Background()
+	priv, pub := testKeys(t)
+	opt := t.TempDir()
+	reg := testRegistry(t)
+
+	shipRelease(t, s, "bab", "myapp", "v1", adoptPlatform, []byte("bin"))
+	if err := Promote(ctx, s, priv, "bab", "myapp", "stable", "v1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := SetProduction(ctx, s, priv, "bab", "myapp", true, "test"); err != nil {
+		t.Fatal(err)
+	}
+	addRoute(t, reg, "h.example.com", "myapp", "", false)
+
+	if err := Pass(ctx, reg, s, pub, opt, func(string) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if v, _ := LiveVersion(opt, "h.example.com"); v != "" {
+		t.Fatalf("live = %q, want held (declared production)", v)
+	}
+
+	// Flip it off. An operator who can flip the flag must not thereby have a
+	// same-minute bypass of the window their held head is sitting in.
+	if err := SetProduction(ctx, s, priv, "bab", "myapp", false, "test"); err != nil {
+		t.Fatal(err)
+	}
+	if err := Pass(ctx, reg, s, pub, opt, func(string) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if v, _ := LiveVersion(opt, "h.example.com"); v != "" {
+		t.Fatalf("live = %q, want STILL held — production: false must ratchet through the stable window, never release a held head on sight", v)
+	}
+	// And the box recorded the off-sighting, which is what the ratchet is
+	// measured from — its own clock, never the flag's timestamp.
+	mem := LoadFirstSeen(FirstSeenPath(opt)).Production[prodKey("bab", "myapp")]
+	if mem == nil || mem.OffFirstSeen.IsZero() || !mem.WasProduction {
+		t.Fatalf("production memory = %+v, want a latched app with an off-sighting recorded", mem)
 	}
 }
