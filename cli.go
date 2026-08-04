@@ -1216,7 +1216,9 @@ commands:
                                        -extrapolated hand-writes a row
                                        (basis=extrapolated, note required)
                                        for a window local transcripts have
-                                       already been pruned from.
+                                       already been pruned from — it ignores
+                                       -from/-to/-transcripts entirely; the
+                                       row file names its own period.
   verify  -app <a> -account <sqid> -url <https://status-host> <ledger>
                                        walk a PUBLISHED chain over plain
                                        HTTPS and re-hash every entry — needs
@@ -1921,7 +1923,10 @@ var carbonLedgerUsage = "usage: carlos ledger carbon <command>\n\n" +
 	"         [-dry-run] [-yes]\n" +
 	"                                       accrue local transcript usage or\n" +
 	"                                       hand-write a pruned window (see\n" +
-	"                                       carlos ledger -h)\n"
+	"                                       carlos ledger -h). -extrapolated\n" +
+	"                                       ignores -from/-to/-transcripts —\n" +
+	"                                       the row file names its own period\n" +
+	"                                       and reads no local transcripts.\n"
 
 // RunLedgerCarbon dispatches the carbon sub-verb group under "ledger".
 func RunLedgerCarbon(args []string) {
@@ -1982,6 +1987,20 @@ func carbonDayEnd(day string) (time.Time, error) {
 	return t.UTC().Add(24*time.Hour - time.Nanosecond), nil
 }
 
+// carbonDayStart is the first instant of a YYYY-MM-DD UTC day — the lower
+// bound a scan uses once period_start is already known (every case except
+// genesis, which has nothing to bound by yet and passes the zero Time
+// instead). ScanTranscripts skips a file by mtime before ever reading it, so
+// bounding this tightly is what keeps a routine watermark-continuation run
+// from re-reading a machine's entire local archive every time.
+func carbonDayStart(day string) (time.Time, error) {
+	t, err := time.Parse("2006-01-02", day)
+	if err != nil {
+		return time.Time{}, fmt.Errorf("%q is not a YYYY-MM-DD UTC day", day)
+	}
+	return t.UTC(), nil
+}
+
 // runLedgerCarbonAccrue is the CLI end of §3.1's carbon chain. The steps
 // below are the plan's "Flow, exactly", numbered to match:
 //
@@ -2010,14 +2029,17 @@ func carbonDayEnd(day string) (time.Time, error) {
 // -extrapolated replaces steps 3, 6 and 7 with a strict parse of a
 // hand-written row: basis is forced to "extrapolated", note is required
 // (parseCarbonExtrapolatedRow), and the same overlap refusal (step 5)
-// applies against the period the file itself names.
+// applies against the period the file itself names. -from, -to and
+// -transcripts are all ignored with -extrapolated — the row file names its
+// own period and carries its own numbers, and there is no local transcript
+// scan on this path at all.
 func runLedgerCarbonAccrue(args []string) {
 	fs := flag.NewFlagSet("ledger carbon accrue", flag.ExitOnError)
 	app := fs.String("app", "", "app name")
 	acctRaw := ledgerAccountFlag(fs)
-	transcripts := fs.String("transcripts", "", "local transcript root (default: $CLAUDE_PROJECTS_DIR, else ~/.claude/projects)")
-	from := fs.String("from", "", "period_start override (YYYY-MM-DD UTC); default: the day after this source's newest period, or the earliest local transcript day at genesis")
-	to := fs.String("to", "", "period_end override (YYYY-MM-DD UTC); default: yesterday (UTC)")
+	transcripts := fs.String("transcripts", "", "local transcript root (default: $CLAUDE_PROJECTS_DIR, else ~/.claude/projects); ignored with -extrapolated, which reads no local transcripts at all")
+	from := fs.String("from", "", "period_start override (YYYY-MM-DD UTC); default: the day after this source's newest period, or the earliest local transcript day at genesis; ignored with -extrapolated, whose period comes from the row file")
+	to := fs.String("to", "", "period_end override (YYYY-MM-DD UTC); default: yesterday (UTC); ignored with -extrapolated, whose period comes from the row file")
 	sourceFlag := fs.String("source", "", "override the source label (default: $CARLOS_LEDGER_SOURCE, else the salt file, generated on first use)")
 	note := fs.String("note", "", "optional note carried on a measured row (ignored with -extrapolated, whose note comes from the row file and is required there)")
 	extrapolatedPath := fs.String("extrapolated", "", "path to a hand-written {period_start,period_end,sessions,output_tokens,fresh_input_tokens,cache_read_tokens,note} row — publishes basis=extrapolated for a window local transcripts no longer cover")
@@ -2031,9 +2053,18 @@ func runLedgerCarbonAccrue(args []string) {
 			"   or: carlos ledger carbon accrue -extrapolated <row.json> -app <a> [-account <acct>] [-note <s>] [-dry-run] [-yes]")
 	}
 
-	// Step 1.
+	// Step 1. -source is checked against the SAME shape SourceLabel already
+	// holds $CARLOS_LEDGER_SOURCE to — a typo'd flag value must be refused
+	// here, not silently accepted as a brand-new source with no overlap
+	// protection of its own (it would still pass Payload's laxer wire-shape
+	// allowlist, which exists to accept ANY future SourceLabel output, not
+	// to validate an operator's typing).
 	src := *sourceFlag
-	if src == "" {
+	if src != "" {
+		if !carbon.ValidSourceLabel(src) {
+			log.Fatalf("ledger carbon accrue: -source %q is not a name-pair label like ada-stargazing", src)
+		}
+	} else {
 		var err error
 		src, err = carbon.SourceLabel()
 		if err != nil {
@@ -2113,13 +2144,18 @@ func runLedgerCarbonAccrue(args []string) {
 			}
 		}
 
-		// doScan runs ScanTranscripts at most once: the common re-accrual
-		// case (period_start known from the watermark) never needs it
-		// before the overlap refusal at all, and genesis needs it only to
-		// answer "what's the earliest day" — the same scan then answers
-		// Sum() below without walking the tree twice.
+		// doScan runs ScanTranscripts at most once, ignoring `from` on any
+		// call after the first (the memoized cache): the common re-accrual
+		// case (period_start known from the watermark) calls it exactly
+		// once, at step 6, bounded from period_start's own day — reading
+		// this machine's whole local archive every routine run is what
+		// made MaxTranscriptFiles reachable by archive size rather than by
+		// anything the accrual actually needed. Genesis is the one caller
+		// that must pass the zero Time: it doesn't know period_start yet,
+		// because ITS scan is how that day gets found — and the same scan
+		// then answers Sum() below without walking the tree twice.
 		var scan *carbon.Scan
-		doScan := func() *carbon.Scan {
+		doScan := func(from time.Time) *carbon.Scan {
 			if scan != nil {
 				return scan
 			}
@@ -2127,7 +2163,7 @@ func runLedgerCarbonAccrue(args []string) {
 			if err != nil {
 				log.Fatalf("ledger carbon accrue: -to %q: %v", periodEnd, err)
 			}
-			s, err := carbon.ScanTranscripts(ctx, root, time.Time{}, toTime)
+			s, err := carbon.ScanTranscripts(ctx, root, from, toTime)
 			if err != nil {
 				if errors.Is(err, os.ErrNotExist) {
 					log.Fatalf("ledger carbon accrue: no transcript directory at %s — point -transcripts at this machine's ~/.claude/projects, or set $CLAUDE_PROJECTS_DIR", root)
@@ -2144,7 +2180,7 @@ func runLedgerCarbonAccrue(args []string) {
 			if len(covered) > 0 {
 				periodStart = carbon.NextStart(covered[len(covered)-1])
 			} else {
-				days := doScan().DaysWithUsage()
+				days := doScan(time.Time{}).DaysWithUsage()
 				if len(days) == 0 {
 					fmt.Fprintln(stdout, "nothing to accrue — no local transcript usage found")
 					return
@@ -2194,8 +2230,15 @@ func runLedgerCarbonAccrue(args []string) {
 			}
 		}
 
-		// Step 6.
-		s := doScan()
+		// Step 6. scanFrom only matters if doScan hasn't already run at
+		// genesis above (the memoized cache ignores it otherwise) — it is
+		// periodStart's own day, already format-validated above, so the
+		// parse here cannot fail.
+		scanFrom, err := carbonDayStart(periodStart)
+		if err != nil {
+			log.Fatalf("ledger carbon accrue: %v", err)
+		}
+		s := doScan(scanFrom)
 
 		// Step 7.
 		if len(covered) > 0 {

@@ -40,6 +40,17 @@ var labelRe = regexp.MustCompile(`^[a-z]+-[a-z]+$`)
 
 var saltRe = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
+// ValidSourceLabel reports whether s has the exact shape SourceLabel and
+// $CARLOS_LEDGER_SOURCE both require: a name-pair like "ada-stargazing".
+// Exported so the accrue verb can hold -source to the SAME check the env
+// var already gets — without it, a typo'd -source would only ever meet
+// Payload's laxer wire-shape allowlist (sourceRe: lowercase/digits/hyphens,
+// no two-word shape required) and present as a brand-new source with none
+// of that source's overlap protection, silently.
+func ValidSourceLabel(s string) bool {
+	return len(s) <= MaxSourceLabel && labelRe.MatchString(s)
+}
+
 // SourceFile is the path the salt lives at: $CARLOS_LEDGER_SOURCE_FILE, else
 // ~/.carlos/ledger-source. Exported so the accrue verb can name it when it
 // reports having generated one.

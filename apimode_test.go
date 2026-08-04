@@ -3154,9 +3154,12 @@ func TestCarbonAccrueContinuesFromThisSourcesWatermark(t *testing.T) {
 }
 
 // TestCarbonAccrueIgnoresAnotherSourcesWatermark: a period published by a
-// DIFFERENT source must never move THIS source's watermark — ruling 5. At
-// genesis for this source, period_start falls back to the earliest local
-// transcript day regardless of what another source already published.
+// DIFFERENT source must never move THIS source's watermark, and must never
+// trigger the overlap refusal either — ruling 5, and "Periods ignores other
+// sources" from plan step 5. At genesis for this source, period_start falls
+// back to the earliest local transcript day regardless of what another
+// source already published, and the other source's period is seeded to
+// OVERLAP that day, so a leak into either check would fail this test.
 func TestCarbonAccrueIgnoresAnotherSourcesWatermark(t *testing.T) {
 	useTempCredentials(t)
 	clearDeploymentEnv(t)
@@ -3165,10 +3168,14 @@ func TestCarbonAccrueIgnoresAnotherSourcesWatermark(t *testing.T) {
 	dir := t.TempDir()
 	writeCarbonTranscriptLine(t, filepath.Join(dir, "proj", "s1.jsonl"), "2026-07-20", "sess-1", "msg-1", 700)
 
-	// A different source's period, LATER than the local transcript's only
-	// day — if this leaked into this source's watermark, period_start would
-	// come out after 2026-07-20 and the run would find nothing to accrue.
-	fake := newFakeCarbonLedger(t, mustCarbonPayload(t, "2026-07-29", "2026-07-30", "bea-foraging", 99))
+	// A different source's period, deliberately OVERLAPPING the window this
+	// run is about to propose (2026-07-20..2026-07-20) — proving two things
+	// at once: if it leaked into this source's watermark, period_start
+	// would come out after 2026-07-20 and the run would find nothing to
+	// accrue; if it leaked into the overlap refusal (step 5), the run would
+	// log.Fatal instead of appending. Neither may happen — Periods() only
+	// ever returns THIS source's own periods.
+	fake := newFakeCarbonLedger(t, mustCarbonPayload(t, "2026-07-19", "2026-07-21", "bea-foraging", 99))
 	ts := httptest.NewServer(fake.handler())
 	defer ts.Close()
 	loginTo(t, ts.URL, "vicky@keymail.dev")
@@ -3456,4 +3463,135 @@ func firstLine(s, prefix string) string {
 		}
 	}
 	return ""
+}
+
+// TestRunLedgerCarbonAccrueRefusesInvalidSourceFlag: -source is checked
+// against the same name-pair shape $CARLOS_LEDGER_SOURCE already gets
+// (carbon.ValidSourceLabel) — a typo must be refused here, at step 1,
+// rather than silently accepted as a brand-new source with no overlap
+// protection of its own (it would otherwise only ever meet Payload's laxer
+// wire-shape allowlist). Two malformed shapes: a character labelRe forbids,
+// and a single word with no hyphen.
+func TestRunLedgerCarbonAccrueRefusesInvalidSourceFlag(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		bad  string
+	}{
+		{"badchar", "not_valid!"},
+		{"nohyphen", "foo"},
+	} {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			envVar := "CARLOS_TEST_LEDGER_CARBON_BAD_SOURCE_" + tc.name
+			if os.Getenv(envVar) == "1" {
+				useTempCredentials(t)
+				clearDeploymentEnv(t)
+				t.Setenv("CARLOS_LEDGER_SOURCE_FILE", filepath.Join(t.TempDir(), "ledger-source"))
+				t.Setenv("CARLOS_LEDGER_SOURCE", "")
+
+				runLedgerCarbonAccrue([]string{"-app", "platform", "-source", tc.bad, "-dry-run"})
+				return
+			}
+
+			cmd := exec.Command(os.Args[0], "-test.run=TestRunLedgerCarbonAccrueRefusesInvalidSourceFlag/"+tc.name, "-test.v")
+			cmd.Env = append(os.Environ(), envVar+"=1")
+			out, err := cmd.CombinedOutput()
+			if err == nil {
+				t.Fatalf("-source %q succeeded; output:\n%s", tc.bad, out)
+			}
+			if !strings.Contains(string(out), "is not a name-pair label like ada-stargazing") {
+				t.Fatalf("output = %s, want the invalid -source refusal", out)
+			}
+		})
+	}
+}
+
+// TestCarbonAccrueScanStartsFromResolvedPeriodStart: a routine watermark-
+// continuation run must scan from period_start's own day, not from the
+// zero Time — otherwise every accrual re-reads the machine's whole local
+// transcript archive, which is both wasted work and what makes
+// MaxTranscriptFiles reachable by archive size rather than by anything the
+// accrual actually needed.
+//
+// Proven behaviorally: "stale.jsonl" carries a message TIMESTAMPED inside
+// the proposed period (2026-07-06) but its file MTIME is stamped a month
+// earlier. ScanTranscripts skips a file by mtime BEFORE ever reading it, so
+// if the scan's `from` really is period_start (not zero), this file's 9999
+// tokens must never reach the sum — only "recent.jsonl"'s 500 should.
+func TestCarbonAccrueScanStartsFromResolvedPeriodStart(t *testing.T) {
+	useTempCredentials(t)
+	clearDeploymentEnv(t)
+	setCarbonSourceEnv(t)
+
+	dir := t.TempDir()
+	recent := filepath.Join(dir, "proj", "recent.jsonl")
+	writeCarbonTranscriptLine(t, recent, "2026-07-06", "sess-recent", "msg-recent", 500)
+
+	stale := filepath.Join(dir, "proj", "stale.jsonl")
+	writeCarbonTranscriptLine(t, stale, "2026-07-06", "sess-stale", "msg-stale", 9999)
+	oldMtime := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)
+	if err := os.Chtimes(stale, oldMtime, oldMtime); err != nil {
+		t.Fatal(err)
+	}
+
+	fake := newFakeCarbonLedger(t, mustCarbonPayload(t, "2026-07-01", "2026-07-05", testCarbonSource, 42))
+	ts := httptest.NewServer(fake.handler())
+	defer ts.Close()
+	loginTo(t, ts.URL, "vicky@keymail.dev")
+
+	buf := captureStdout(t)
+	runLedgerCarbonAccrue([]string{
+		"-app", "platform", "-account", apiTestAccount,
+		"-transcripts", dir, "-to", "2026-07-06", "-yes",
+	})
+	_ = buf.String()
+
+	if len(fake.appended) != 1 {
+		t.Fatalf("appended %d entries, want 1: %v", len(fake.appended), fake.appended)
+	}
+	var got carbon.Payload
+	if err := json.Unmarshal([]byte(fake.appended[0]), &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.OutputTokens != 500 {
+		t.Fatalf("appended output_tokens = %d, want 500 — the stale-mtime file (9999 tokens) should have been skipped by the scan's from bound before it was ever read, not merely filtered after reading", got.OutputTokens)
+	}
+}
+
+// TestCarbonAccrueRefusesMalformedFromBeforeNothingToAccrue pins the
+// 596e209 self-review fix: "-from banana" sorts lexicographically AFTER a
+// normal YYYY-MM-DD period_end ('b' > '2' in ASCII), so before that fix it
+// would trip the periodStart > periodEnd comparison first and be silently
+// misreported as "nothing to accrue" rather than refused as malformed.
+func TestCarbonAccrueRefusesMalformedFromBeforeNothingToAccrue(t *testing.T) {
+	if os.Getenv("CARLOS_TEST_LEDGER_CARBON_BAD_FROM") == "1" {
+		useTempCredentials(t)
+		clearDeploymentEnv(t)
+		setCarbonSourceEnv(t)
+
+		fake := newFakeCarbonLedger(t)
+		ts := httptest.NewServer(fake.handler())
+		defer ts.Close()
+		loginTo(t, ts.URL, "vicky@keymail.dev")
+
+		runLedgerCarbonAccrue([]string{
+			"-app", "platform", "-account", apiTestAccount,
+			"-transcripts", filepath.Join(t.TempDir(), "does-not-exist"),
+			"-from", "banana", "-to", "2026-07-05", "-yes",
+		})
+		return
+	}
+
+	cmd := exec.Command(os.Args[0], "-test.run=TestCarbonAccrueRefusesMalformedFromBeforeNothingToAccrue", "-test.v")
+	cmd.Env = append(os.Environ(), "CARLOS_TEST_LEDGER_CARBON_BAD_FROM=1")
+	out, err := cmd.CombinedOutput()
+	if err == nil {
+		t.Fatalf("-from banana succeeded; output:\n%s", out)
+	}
+	if strings.Contains(string(out), "nothing to accrue") {
+		t.Fatalf("output = %s, want a format refusal, not the nothing-to-accrue message", out)
+	}
+	if !strings.Contains(string(out), "not a YYYY-MM-DD UTC day") {
+		t.Fatalf("output = %s, want the malformed-date refusal", out)
+	}
 }
