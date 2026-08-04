@@ -510,6 +510,10 @@ type Account struct {
 	Name      string
 	Role      string
 	CreatedAt time.Time
+
+	// Seg is the path segment the console generates for this account in the
+	// viewer's chrome (preferredSeg) — display state, never stored.
+	Seg string
 }
 
 // Invite is one pending invitation.

@@ -1,0 +1,22 @@
+{{define "picker"}}{{template "top" .}}
+<h1>Which “{{.PickerSeg}}”?</h1>
+<p class="lede">More than one of your accounts answers to
+<code>{{.PickerSeg}}</code>. Pick the one you meant — a sqid link is
+permanent and never asks this question.</p>
+<div class="tablewrap">
+<table>
+  <tr><th>Name</th><th>Sqid</th><th>Your role</th><th>Created</th></tr>
+  {{range .PickerAccounts}}
+  <tr>
+    <td><a href="/a/{{.Sqid}}/">{{.Name}}</a></td>
+    <td><code>/a/{{.Sqid}}/</code></td>
+    <td>{{.Role}}</td>
+    <td>{{.CreatedAt.Format "2006-01-02"}}</td>
+  </tr>
+  {{end}}
+</table>
+</div>
+<p class="small">Account names are deliberately not unique, so a name can mean
+more than one thing to you. The short id in the URL is the identity, and it
+only ever means one account.</p>
+{{template "bottom" .}}{{end}}

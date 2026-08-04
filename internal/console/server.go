@@ -304,9 +304,15 @@ type page struct {
 	Account  *Account  // the account being viewed
 	Role     string    // the viewer's role in it: owner | member
 	Base     string    // "/a/<sqid>" — what every form on the page posts under
+	Nav      string    // "/a/<name-or-sqid>" — what LINKS use; forms keep posting to Base
 	Accounts []Account // the switcher: every account the viewer belongs to
 	Members  []Account // account home: memberships (Name carries the address)
 	Invites  []Invite  // account home, owners only: pending invitations
+
+	// The picker: /a/{seg}/ where seg matches more than one of the viewer's
+	// accounts, as a name, a sqid, or one of each.
+	PickerSeg      string    // the ambiguous segment the picker is disambiguating
+	PickerAccounts []Account // every account of the viewer's that segment matches
 
 	Fleet *status.Fleet // /fleet: nil means no snapshot published yet
 
@@ -436,7 +442,16 @@ func (s *Server) redirectToCurrentAccount(w http.ResponseWriter, r *http.Request
 		s.renderMessage(w, r, http.StatusInternalServerError, "Error", "Could not open your account. Please try again.")
 		return
 	}
-	http.Redirect(w, r, "/a/"+url.PathEscape(sqid)+"/", code)
+	seg := sqid
+	if accts, err := s.store.AccountsFor(addr); err == nil {
+		for i := range accts {
+			if accts[i].Sqid == sqid {
+				seg = preferredSeg(accts, &accts[i])
+				break
+			}
+		}
+	}
+	http.Redirect(w, r, "/a/"+url.PathEscape(seg)+"/", code)
 }
 
 // currentAccount resolves the three landing cases in order: MRU history (only
@@ -497,6 +512,9 @@ func (s *Server) memberAccount(addr string) (*Account, error) {
 // what stops two boxes minting the same integer at the same moment. A console
 // row whose manifest never landed would be an account that vanishes on the
 // next rebuild — worse than a "new account" button that reports the outage.
+//
+// The name is NOT validated here: auto-mint names personal accounts by
+// keymail address, and landing must never refuse to mint (spec §1).
 func (s *Server) mintAccount(ctx context.Context, name, ownerAddr string) (*Account, error) {
 	now := time.Now()
 	id, sqid, err := domains.MintAccount(ctx, s.cfg.Releases, name, ownerAddr, now)
@@ -522,39 +540,54 @@ func (s *Server) mintAccount(ctx context.Context, name, ownerAddr string) (*Acco
 	return &Account{ID: id, Sqid: sqid, Name: name, Role: RoleOwner, CreatedAt: now}, nil
 }
 
-// account is the gate on every /a/{sqid}/… route: a session, an account that
-// exists, and a membership in it. All three failures answer with the
-// BYTE-IDENTICAL http.NotFound an unrouted URL gets — account existence is
-// not probeable, matching /fleet's operator gate. Signed-out users are sent
-// to the front page instead, which reveals nothing either way because it
-// happens for every sqid, real or not.
+// account is the gate on every /a/{seg}/… route: a session, and a segment
+// that resolves — as a sqid OR a name, symmetrically — to an account the
+// viewer belongs to. Resolution and membership proof are deliberately the
+// same lookup (the membership set IS the resolution scope), so an unknown
+// account, someone else's account, and a name that resolves to nothing all
+// answer with the BYTE-IDENTICAL http.NotFound an unrouted URL gets —
+// account existence is not probeable, matching /fleet's operator gate.
+// Several matches (a shared name, or a name colliding with a sqid) render
+// the picker on GET and the same 404 otherwise — forms always post to sqid
+// paths, so an ambiguous mutation has no legitimate author.
+//
+// Signed-out users are sent to the front page instead, which reveals nothing
+// either way because it happens for every segment, real or not.
 func (s *Server) account(w http.ResponseWriter, r *http.Request) (addr, raw string, acct *Account, role string, ok bool) {
 	addr, raw, sok := s.session(r)
 	if !sok {
 		http.Redirect(w, r, "/", http.StatusFound)
 		return "", "", nil, "", false
 	}
-	a, err := s.store.AccountBySqid(r.PathValue("sqid"))
+	accts, err := s.store.AccountsFor(addr)
 	if err != nil {
 		log.Printf("console: account lookup: %v", err)
 		http.NotFound(w, r)
 		return "", "", nil, "", false
 	}
-	if a == nil {
+	seg := r.PathValue("sqid")
+	matches := matchAccounts(accts, seg)
+	switch len(matches) {
+	case 1:
+		a := matches[0]
+		return addr, raw, a, a.Role, true
+	case 0:
 		http.NotFound(w, r)
 		return "", "", nil, "", false
-	}
-	role, err = s.store.Role(a.ID, addr)
-	if err != nil {
-		log.Printf("console: role lookup: %v", err)
-		http.NotFound(w, r)
+	default:
+		if r.Method != http.MethodGet {
+			http.NotFound(w, r)
+			return "", "", nil, "", false
+		}
+		p := s.basePage(r)
+		p.Title = "Which " + seg + "?"
+		p.PickerSeg = seg
+		for _, m := range matches {
+			p.PickerAccounts = append(p.PickerAccounts, *m)
+		}
+		s.render(w, http.StatusOK, "picker", p)
 		return "", "", nil, "", false
 	}
-	if role == "" {
-		http.NotFound(w, r)
-		return "", "", nil, "", false
-	}
-	return addr, raw, a, role, true
 }
 
 // owner is account plus the owner-only gate. A member who probes an
@@ -616,6 +649,9 @@ func (s *Server) handleNewAccountForm(w http.ResponseWriter, r *http.Request) {
 	} else {
 		p.Accounts = accts
 	}
+	for i := range p.Accounts {
+		p.Accounts[i].Seg = preferredSeg(p.Accounts, &p.Accounts[i])
+	}
 	// The header chrome wants an account to name in the switcher's trigger.
 	// memberAccount, not currentAccount: looking at this page must never mint.
 	// A user with no memberships at all simply gets the wordmark header.
@@ -625,6 +661,11 @@ func (s *Server) handleNewAccountForm(w http.ResponseWriter, r *http.Request) {
 		p.Account = a
 		p.Role = a.Role
 		p.Base = "/a/" + url.PathEscape(a.Sqid)
+		if len(p.Accounts) == 0 {
+			p.Nav = p.Base
+		} else {
+			p.Nav = "/a/" + url.PathEscape(preferredSeg(p.Accounts, a))
+		}
 	}
 	s.render(w, http.StatusOK, "newaccount", p)
 }
@@ -641,10 +682,10 @@ func (s *Server) handleNewAccount(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	name := strings.TrimSpace(r.FormValue("name"))
-	if name == "" || len(name) > 64 {
+	if !domains.ValidAccountName(name) {
 		// Back to the screen the mistake was made on, not off to some other
 		// account: the form is a page now, and a page can show its own error.
-		s.setFlash(w, "err", "An account needs a name (up to 64 characters).")
+		s.setFlash(w, "err", "Account names appear in URLs: 1–63 characters of a-z, 0-9 and hyphen, no leading or trailing hyphen.")
 		http.Redirect(w, r, "/accounts/new", http.StatusSeeOther)
 		return
 	}
@@ -1090,6 +1131,10 @@ func (s *Server) accountPage(w http.ResponseWriter, r *http.Request, addr, raw s
 	if len(p.Accounts) == 0 {
 		p.Accounts = []Account{*acct}
 	}
+	for i := range p.Accounts {
+		p.Accounts[i].Seg = preferredSeg(p.Accounts, &p.Accounts[i])
+	}
+	p.Nav = "/a/" + url.PathEscape(preferredSeg(p.Accounts, acct))
 	return p
 }
 

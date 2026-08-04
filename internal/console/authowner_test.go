@@ -117,7 +117,7 @@ func TestMaterializeRefusesAnUnusableOwner(t *testing.T) {
 func TestConsoleMintStampsTheOwner(t *testing.T) {
 	fx := newConsoleFixture(t)
 	token := cliToken(t, fx, "paul@keymail.dev", "code-owner")
-	_, out := postJSON(t, fx.ts.URL+"/auth/cli/accounts", map[string]string{"name": "Kass"}, token)
+	_, out := postJSON(t, fx.ts.URL+"/auth/cli/accounts", map[string]string{"name": "kass"}, token)
 	sqid := str(t, out, "sqid")
 	body, _, err := fx.rel.Get(context.Background(), AccountManifestKey(sqid))
 	if err != nil {

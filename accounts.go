@@ -79,13 +79,19 @@ func RunAccounts(args []string) {
 func runAccountsCreate(args []string) {
 	fs := flag.NewFlagSet("accounts create", flag.ExitOnError)
 	regPath := fs.String("registry", defaultRegistry(), "registry database")
-	name := fs.String("name", "", "account name (free text, need not be unique)")
+	name := fs.String("name", "", "account name (a-z, 0-9, hyphen; need not be unique)")
 	owner := fs.String("owner", "", "keymail address that owns the account — the box-side/headless path, "+
 		"and what to use when this terminal is not logged in")
 	console := fs.String("console", "", "which logged-in console to create it through (only needed with several)")
 	fs.Parse(args)
-	if strings.TrimSpace(*name) == "" {
+	*name = strings.TrimSpace(*name)
+	if *name == "" {
 		log.Fatal("usage: carlos accounts create -name <name> [-owner <address>]")
+	}
+	if !domains.ValidAccountName(*name) {
+		log.Fatalf("accounts create: %q is not a usable account name — 1-63 characters of a-z, 0-9\n"+
+			"and hyphen, no leading or trailing hyphen. The name appears in console URLs and\n"+
+			"resolves -account.", *name)
 	}
 
 	// An ownerless account is the failure this whole path exists to prevent:
@@ -619,11 +625,81 @@ func verifyMigratedPointers(ctx context.Context, store release.Store, app, srcAc
 	}
 }
 
-// resolveAccount turns a -account value into an account sqid: an exact sqid
-// match wins, then a unique name match; an ambiguous name is an error that
-// lists the candidates rather than picking one. Friendly without being
-// guessy — picking the wrong account here would ship to the wrong tenant.
-func resolveAccount(regPath, want string) string {
+// pickAccount is resolveAccount's core, symmetric over the two identity
+// spaces: want matches an account by sqid OR by name (case-insensitively),
+// with NO precedence between them. Precedence is how a script's -account
+// silently changes target the day a colliding account materializes; a
+// conflict here is loud instead, and names -account-id, the reference that
+// never guesses. A sqid-shaped want that matches nothing passes through (a
+// fresh box may not have reconciled; CI has no registry at all).
+func pickAccount(accts []registry.Account, want string) (string, error) {
+	var candidates []registry.Account
+	for _, a := range accts {
+		if a.Sqid == want || strings.EqualFold(a.Name, want) {
+			candidates = append(candidates, a)
+		}
+	}
+	switch len(candidates) {
+	case 1:
+		return candidates[0].Sqid, nil
+	case 0:
+		// A sqid this registry hasn't materialized yet is still usable: the
+		// bucket is the control plane, and a fresh box may simply not have
+		// reconciled. A NAME, though, can only ever be resolved here.
+		if release.ValidAccount(want) {
+			return want, nil
+		}
+		return "", fmt.Errorf("no account %q here — `carlos accounts list` shows what this box knows", want)
+	default:
+		alts := make([]string, len(candidates))
+		for i, a := range candidates {
+			alts[i] = fmt.Sprintf("%s (%q)", a.Sqid, a.Name)
+		}
+		return "", fmt.Errorf("account %q is ambiguous — pass -account-id with one of: %s",
+			want, strings.Join(alts, ", "))
+	}
+}
+
+// checkAccountID is the ONE gate -account-id passes through, shared by
+// resolveAccount (direct-bucket mode) and apiAccount (API mode) so the two
+// modes can never disagree about what a sqid is. It returns the trimmed id,
+// or "" when the flag was not given.
+//
+// The check is domains.ValidSqid, NOT release.ValidAccount. ValidAccount
+// accepts any lowercase word because it gates bucket path segments, and
+// every account NAME is one — so it accepts "ops", which the frozen encoder
+// (no i, l, o) can never emit for any id. Waved through here, `-account-id
+// ops` would have shipped to apps/ops/..., exited 0, and served nothing: the
+// real ops account is "bab". A name in -account-id is a mistake with no
+// honest reading, so it is refused by shape before anything else happens.
+func checkAccountID(wantID string) string {
+	wantID = strings.TrimSpace(wantID)
+	if wantID == "" || domains.ValidSqid(wantID) {
+		return wantID
+	}
+	// "ops" is THE trap: it is the default -account value, the one account
+	// name every operator types, and it is name-shaped in a way that reads
+	// exactly like a short sqid. Name its actual sqid rather than making
+	// someone go look it up.
+	if wantID == "ops" {
+		log.Fatalf(`-account-id takes a sqid; "ops" is a name — use -account ops, or -account-id %s`, release.OpsAccount)
+	}
+	log.Fatalf("-account-id %q is not a sqid (sqids use only the letters %s — no i, l, o) — "+
+		"it looks like a NAME; names go in -account", wantID, domains.SqidAlphabet)
+	return ""
+}
+
+// resolveAccount turns a -account/-account-id pair into an account sqid.
+// -account-id supersedes -account outright: it is a sqid, matched as a sqid
+// only, never consulted against the registry at all — the reference that
+// cannot be shadowed by a name. Otherwise -account resolves through
+// pickAccount, symmetrically over sqids and names, and an ambiguity is fatal
+// rather than guessed: picking the wrong account here would ship to the
+// wrong tenant.
+func resolveAccount(regPath, want, wantID string) string {
+	if wantID = checkAccountID(wantID); wantID != "" {
+		return wantID
+	}
 	want = strings.TrimSpace(want)
 	if want == "" || want == "ops" {
 		return release.OpsAccount
@@ -644,34 +720,9 @@ func resolveAccount(regPath, want string) string {
 	if err != nil {
 		log.Fatal(err)
 	}
-	for _, a := range accts {
-		if a.Sqid == want {
-			return a.Sqid
-		}
+	sqid, err := pickAccount(accts, want)
+	if err != nil {
+		log.Fatal(err)
 	}
-	var matches []registry.Account
-	for _, a := range accts {
-		if strings.EqualFold(a.Name, want) {
-			matches = append(matches, a)
-		}
-	}
-	switch len(matches) {
-	case 1:
-		return matches[0].Sqid
-	case 0:
-		// A sqid this registry hasn't materialized yet is still usable: the
-		// bucket is the control plane, and a fresh box may simply not have
-		// reconciled. A NAME, though, can only ever be resolved here.
-		if release.ValidAccount(want) {
-			return want
-		}
-		log.Fatalf("no account %q here — `carlos accounts list` shows what this box knows", want)
-	default:
-		var names []string
-		for _, a := range matches {
-			names = append(names, fmt.Sprintf("%s (%s)", a.Sqid, a.Name))
-		}
-		log.Fatalf("account %q is ambiguous — use a sqid: %s", want, strings.Join(names, ", "))
-	}
-	return release.OpsAccount
+	return sqid
 }
