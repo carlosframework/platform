@@ -330,6 +330,17 @@ follow-up, not this task): signup validates its own reserved slugs, calls
 systemd-per-instance and generated litestream config retire per tito spec
 §4 as instances migrate to activator management.
 
+**Follow-up (Task 7 review): app-token authority does not re-derive from
+membership.** An app token authorizes the instance-create/list/delete verbs
+for its own app regardless of who currently belongs to the account: a
+member who mints one and is later removed from the account keeps a token
+that still works, and only that ex-member (holding the token) can revoke
+it — there is no account-scoped listing of outstanding app tokens an
+operator can use to find and kill it after the fact. Follow-up is one of:
+an account-scoped token listing (so a remaining member can enumerate and
+revoke), or a gate-time membership re-check for the minter on every use
+(which trades a cheap gate for a lookup per call). Not built here.
+
 ## 13. Testing
 
 - `internal/provision`: record/manifest validation matrices, key parsing
