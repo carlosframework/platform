@@ -1963,76 +1963,6 @@ func TestLedgerEntriesSurfacesAPIError(t *testing.T) {
 	}
 }
 
-// TestLedgerEntriesFuncWalksPages pins the milestones.EntriesFunc adapter:
-// it returns exactly the entries and next cursor ledgerEntries decoded, so
-// milestones.SeenIDs walking through it sees the same pages a direct
-// ledgerEntries caller would.
-func TestLedgerEntriesFuncWalksPages(t *testing.T) {
-	newer := ledgerStepFixture(t, 1, ledger.Cursor{Key: "ledgers/bab/titogo/milestones/entries/older.json", SHA256: strings.Repeat("b", 64)})
-	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		json.NewEncoder(w).Encode(map[string]any{
-			"entries": []ledger.Step{newer},
-			"next":    ledger.Cursor{Key: newer.Entry.PrevKey, SHA256: newer.Entry.PrevSHA256},
-			"count":   1,
-		})
-	}))
-	defer ts.Close()
-
-	s := newTestSession(ts.URL)
-	fn := s.ledgerEntriesFunc("bab", "titogo", "milestones")
-	steps, next, err := fn(context.Background(), ledger.Cursor{}, 25)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(steps) != 1 || steps[0].Key != newer.Key {
-		t.Fatalf("steps = %+v, want the one entry the server sent", steps)
-	}
-	if next == nil || next.Key != newer.Entry.PrevKey {
-		t.Fatalf("next = %+v, want the resume cursor", next)
-	}
-}
-
-// TestLedgerEntriesFuncTreatsNoHeadAsEmptyChain pins the first-accrual case:
-// a 404 (no HEAD yet) must come back as an empty page with no more pages,
-// not an error — SeenIDs must be able to run against an app that has never
-// published this ledger before.
-func TestLedgerEntriesFuncTreatsNoHeadAsEmptyChain(t *testing.T) {
-	ts := httptest.NewServer(http.HandlerFunc(http.NotFound))
-	defer ts.Close()
-
-	s := newTestSession(ts.URL)
-	fn := s.ledgerEntriesFunc("bab", "titogo", "milestones")
-	steps, next, err := fn(context.Background(), ledger.Cursor{}, 25)
-	if err != nil {
-		t.Fatalf("err = %v, want nil (no HEAD yet is not a failure)", err)
-	}
-	if len(steps) != 0 || next != nil {
-		t.Fatalf("steps=%v next=%v, want an empty page with no more pages", steps, next)
-	}
-}
-
-// TestLedgerEntriesFuncMidWalk404IsHardError pins the fix for a partial
-// dedup scan: a 404 on any page OTHER than the first (from names a cursor a
-// previous page handed back) must be a hard error, never silently
-// downgraded to "the chain ends here". Converting it to an empty page would
-// leave milestones.SeenIDs with a `seen` set that's short by everything
-// older than the break — and accrue would then re-append all of it.
-func TestLedgerEntriesFuncMidWalk404IsHardError(t *testing.T) {
-	ts := httptest.NewServer(http.HandlerFunc(http.NotFound))
-	defer ts.Close()
-
-	s := newTestSession(ts.URL)
-	fn := s.ledgerEntriesFunc("bab", "titogo", "milestones")
-	midWalkCursor := ledger.Cursor{Key: "ledgers/bab/titogo/milestones/entries/older.json", SHA256: strings.Repeat("b", 64)}
-	steps, next, err := fn(context.Background(), midWalkCursor, 25)
-	if err == nil {
-		t.Fatalf("steps=%v next=%v err=nil, want a hard error for a mid-walk 404", steps, next)
-	}
-	if !strings.Contains(err.Error(), "mid-walk") {
-		t.Fatalf("error = %v, want it to say this is a mid-walk failure, not an empty chain", err)
-	}
-}
-
 // TestLedgerSeenIDsGenuinelyEmptyWhenNoHead: a HEAD 404 is the one and only
 // case that short-circuits straight to an empty seen set — no walk is even
 // attempted.
@@ -2091,10 +2021,10 @@ func TestLedgerSeenIDsRefusesHeadCountMismatch(t *testing.T) {
 // the HEAD route (served by older code that already existed) answers fine
 // and reports real entries, but the /entries route (added by Task 1, not
 // yet live in the running process) 404s outright, even on the walk's very
-// first page. The cursor check alone (TestLedgerEntriesFuncMidWalk404IsHardError)
-// cannot catch this — the walk's first page is the one page whose 404 is
-// tolerated, because at genesis it is the honest answer. Only the HEAD-count
-// cross-check can tell the two apart, and must.
+// first page. ledgerPageFunc's own cursor check cannot catch this — the
+// walk's first page is the one page whose 404 is tolerated, because at
+// genesis it is the honest answer. Only the HEAD-count cross-check can tell
+// the two apart, and must.
 func TestLedgerSeenIDsRefusesStaleConsoleHeadPresentEntries404(t *testing.T) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/cli/apps/bab/titogo/ledgers/milestones/head", func(w http.ResponseWriter, r *http.Request) {

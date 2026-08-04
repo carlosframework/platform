@@ -545,14 +545,16 @@ func (s *apiSession) ledgerEntries(ctx context.Context, account, app, name strin
 	return out, nil
 }
 
-// ledgerEntriesFunc adapts ledgerEntries into milestones.EntriesFunc — the
-// seam that lets the milestones package's SeenIDs walk a whole chain
-// through the console's read door without importing apiSession, which lives
-// in this package (main) and can't be imported by internal/ledger/milestones
-// without a cycle.
+// ledgerPageFunc adapts ledgerEntries into ledger.PageFunc, with the
+// tolerated-404 case pinned to an explicit SEED — the one cursor a given
+// walk starts from. For ledgerScan, which seeds from HEAD's own cursor, a
+// 404 on that seed page is the stale-console case, and the count
+// cross-check below turns it into an error naming both counts rather than
+// the vaguer mid-walk one. Every OTHER page's 404 stays a hard error
+// either way.
 //
 // A 404 becomes an empty page with no more pages ONLY when it answers the
-// very FIRST request of a walk (from is the zero cursor): that is the
+// very FIRST request of a walk (from equals seed): that is the
 // unwritten-chain case, matching every other read-door caller in this file
 // (ledgerHead, runLedgerRoadmapPublish's own head check). A 404 on any
 // LATER page — from naming a cursor the previous page handed back — is a
@@ -562,20 +564,9 @@ func (s *apiSession) ledgerEntries(ctx context.Context, account, app, name strin
 // out from under it (a stale console: adoption swaps a symlink without
 // restarting a long-running process) — both are exactly the "chain we
 // cannot fully account for" case Idempotency #1 forbids silently deduping
-// against. Even the first-page case isn't fully trusted here on its
+// against. Even the seed-page case isn't fully trusted here on its
 // own — ledgerScan below cross-checks the walked count against HEAD's own
 // count, which is what catches a stale console 404ing on page one too.
-func (s *apiSession) ledgerEntriesFunc(account, app, name string) milestones.EntriesFunc {
-	return s.ledgerPageFunc(account, app, name, ledger.Cursor{})
-}
-
-// ledgerPageFunc is the same adapter with the tolerated-404 case pinned to
-// an explicit SEED — the one cursor a given walk starts from. For a walk
-// that starts at the zero cursor (ledgerEntriesFunc above) that is the
-// unwritten-chain case; for ledgerScan, which seeds from HEAD's own cursor,
-// it is the stale-console case, and the count cross-check below turns it
-// into an error naming both counts rather than the vaguer mid-walk one.
-// Every OTHER page's 404 stays a hard error either way.
 func (s *apiSession) ledgerPageFunc(account, app, name string, seed ledger.Cursor) ledger.PageFunc {
 	return func(ctx context.Context, from ledger.Cursor, limit int) ([]ledger.Step, *ledger.Cursor, error) {
 		page, err := s.ledgerEntries(ctx, account, app, name, from, limit)
@@ -642,7 +633,7 @@ func (s *apiSession) ledgerScan(ctx context.Context, account, app, name string, 
 // with the empty-id refusal that is milestones' own (an entry it cannot
 // identify is an entry it cannot dedup). Everything else — paging, the
 // maxWalk bound, the HEAD cross-check, the no-partial-state guarantee —
-// belongs to ledgerScan and milestones.SeenIDs' visit.
+// belongs to ledgerScan and milestones.CollectID's visit.
 func (s *apiSession) ledgerSeenIDs(ctx context.Context, account, app, name string, maxWalk int) (map[string]bool, error) {
 	seen := map[string]bool{}
 	if err := s.ledgerScan(ctx, account, app, name, maxWalk, milestones.CollectID(seen)); err != nil {
