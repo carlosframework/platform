@@ -155,7 +155,11 @@ func TestAccountsCreateWithOwnerFlag(t *testing.T) {
 		"CARLOS_DEPLOYMENT_DIR="+storeDir,
 		"CARLOS_CREDENTIALS="+filepath.Join(tmp, "credentials"),
 		"CARLOS_DATA_DIR="+tmp,
+		"HOME="+tmp,
+		"CARLOS_CONSOLE=",
 	)
+	// pick() walks cwd ancestors for .carlos/config, so the subprocess must not run from the real checkout.
+	cmd.Dir = tmp
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("carlos accounts create -owner: %v\n%s", err, out)
@@ -203,9 +207,13 @@ func TestAccountsCreateUsesTheLoggedInIdentity(t *testing.T) {
 	cmd.Env = append(os.Environ(),
 		"CARLOS_CREDENTIALS="+creds,
 		"CARLOS_DATA_DIR="+tmp,
+		"HOME="+tmp,
+		"CARLOS_CONSOLE=",
 		// Deliberately no CARLOS_DEPLOYMENT_DIR: the console owns the bucket
 		// write on this path, and a laptop has no deployment store configured.
 	)
+	// pick() walks cwd ancestors for .carlos/config, so the subprocess must not run from the real checkout.
+	cmd.Dir = tmp
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("carlos accounts create (logged in): %v\n%s", err, out)
