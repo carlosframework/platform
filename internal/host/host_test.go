@@ -457,6 +457,33 @@ func TestBootstrapStagingRunsNoSystemctl(t *testing.T) {
 	}
 }
 
+// TestBootstrapOffcloudRequiresCredentialsFile pins the off-cloud precondition
+// (issue #53 point 4): a box with no EC2 instance profile must have its scoped
+// credentials staged — and staged at 0600 — before bootstrap proceeds. This is
+// the staging-root path (no root privileges available in tests), so the
+// service-user chown below never runs; that only happens on a live root.
+func TestBootstrapOffcloudRequiresCredentialsFile(t *testing.T) {
+	root := t.TempDir()
+	if err := bootstrapOffcloud(root); err == nil {
+		t.Fatal("want error when <root>/etc/carlos/credentials is absent")
+	}
+	credDir := filepath.Join(root, "etc", "carlos")
+	os.MkdirAll(credDir, 0o755)
+	credFile := filepath.Join(credDir, "credentials")
+	os.WriteFile(credFile, []byte("[default]\naws_access_key_id=X\naws_secret_access_key=Y\n"), 0o644)
+	if err := bootstrapOffcloud(root); err == nil {
+		t.Fatal("want error on 0644 credentials (must be 0600)")
+	}
+	os.Chmod(credFile, 0o600)
+	if err := bootstrapOffcloud(root); err != nil {
+		t.Fatalf("offcloud bootstrap with staged 0600 credentials: %v", err)
+	}
+	// The normal bootstrap artifacts must exist too — offcloud is a superset.
+	if _, err := os.Stat(filepath.Join(root, "etc", "systemd", "system", "carlos-edge.service")); err != nil {
+		t.Fatalf("units not installed: %v", err)
+	}
+}
+
 // TestAdoptTimerStateReading pins the probe's honesty rules at the seam that
 // needs no systemd to test: systemd's own word for the timer's state maps to
 // running/not-running, and anything this probe cannot interpret — no systemd

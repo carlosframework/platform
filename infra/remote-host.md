@@ -1,0 +1,79 @@
+# Remote host runbook (software half)
+
+A CARLOS host is anything that can reach the deployment bucket. A remote
+host is OUTBOUND-ONLY: its whole network surface is outbound 443 to S3 and
+the edge tunnel. No inbound port, no SSH path required by the platform.
+
+Prereqs: systemd Debian-family OS, 64-bit (the artifact key is
+GOOS-GOARCH — linux-arm64 or linux-amd64; a 32-bit OS resolves nothing).
+
+## Steps
+
+1. Provision the IAM principal + region data bucket
+   (`infra/modules/region-remote-host`). Scope: deployment bucket + this
+   host's own region bucket, and NOTHING else — wrong-region-fails-at-IAM
+   holds off-cloud too. A scoped access key is acceptable to start; IAM
+   Roles Anywhere is the long-term, hq-grade alternative (no long-lived
+   key on the box at all).
+
+2. Stage `/etc/carlos/credentials` (mode 0600):
+
+       [default]
+       aws_access_key_id=...
+       aws_secret_access_key=...
+
+   `carlos bootstrap -offcloud` refuses to proceed if this file is
+   missing or not exactly 0600 — it will name this path in the error.
+
+3. Stage `/etc/carlos/host.env` — the usual agent env, plus the
+   credentials pointer and the three tunnel variables. All three tunnel
+   variables are required together; if any is missing the dial-out loop
+   stays inert (no crash, no retry storm — it just never dials):
+
+       AWS_SHARED_CREDENTIALS_FILE=/etc/carlos/credentials
+       CARLOS_TUNNEL_URL=https://<edge's reserved tunnel hostname>
+       CARLOS_TUNNEL_TOKEN=<this host's token>
+       CARLOS_TUNNEL_NAME=<this host's channel name>
+
+4. Stage the binary at `/opt/carlos/carlos` (matching GOOS-GOARCH).
+
+5. Run: `carlos bootstrap -offcloud`
+
+   This does everything the normal `carlos bootstrap` does (units, dirs,
+   service user, timers) and, before any of it, checks the credentials
+   precondition from step 2 — a failed check leaves the box untouched. On
+   a live root it also chowns the credentials file to the service user
+   (still mode 0600).
+
+6. `systemctl start carlos-edge.service`
+
+7. Verify:
+   - `journalctl -u carlos-edge` shows "tunnel connected".
+   - The box appears in `carlos status -live` within one heartbeat
+     (5 minutes + jitter).
+
+## Edge side (once per edge box, not per remote host)
+
+Set in the edge box's `host.env`:
+
+    CARLOS_TUNNEL_HOST=<reserved hostname>
+    CARLOS_TUNNEL_CLIENTS=name=token,name2=token2,...
+
+`CARLOS_TUNNEL_HOST` must be a bare hostname — no port, no scheme. Each
+name in `CARLOS_TUNNEL_CLIENTS` must match `^[a-z0-9-]{1,32}$` or the edge
+refuses to boot.
+
+Back routes to a tunneled host with:
+
+    carlos route -host <h> -tunnel <name>
+
+## Security note
+
+In `-dev` (HTTP) edge mode the registration bearer token travels in clear
+text. Tunnel hosts must only ever dial a real-TLS edge in production —
+never point `CARLOS_TUNNEL_URL` at an HTTP edge outside a dev sandbox.
+
+## Related
+
+The hq PHYSICAL half (racking, power, network uplink for a region-hq box)
+lands separately in `infra/tito/region-hq.md`.

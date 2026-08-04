@@ -89,10 +89,49 @@ func systemctlPlan(units []string) [][]string {
 func RunBootstrap(args []string) {
 	fs := flag.NewFlagSet("bootstrap", flag.ExitOnError)
 	root := fs.String("root", "/", "install root; a staging dir writes files only (no user creation, no systemctl)")
+	offcloud := fs.Bool("offcloud", false, "off-cloud box: require a staged 0600 credentials file instead of an EC2 instance profile")
 	_ = fs.Parse(args)
+	if *offcloud {
+		if err := bootstrapOffcloud(*root); err != nil {
+			log.Fatalf("bootstrap: %v", err)
+		}
+		return
+	}
 	if err := bootstrap(*root); err != nil {
 		log.Fatalf("bootstrap: %v", err)
 	}
+}
+
+// bootstrapOffcloud is bootstrap for a box with no EC2 instance profile
+// (issue #53 point 4): identical structural work, plus the credential
+// preconditions — a staged 0600 credentials file scoped (at IAM) to the
+// deployment bucket + this host's own region bucket and nothing else, so
+// wrong-region-fails-at-IAM holds off-cloud too. The flag is explicit; no
+// IMDS sniffing (the agent's one IMDS probe is already gated for non-EC2).
+//
+// The credential check runs BEFORE any system mutation: a failed precondition
+// leaves the box untouched, same as a failed bootstrap() would.
+func bootstrapOffcloud(root string) error {
+	cred := filepath.Join(root, "etc", "carlos", "credentials")
+	fi, err := os.Stat(cred)
+	if err != nil {
+		return fmt.Errorf("offcloud: stage the scoped credentials file first: %s (0600, see infra/remote-host.md): %w", cred, err)
+	}
+	if fi.Mode().Perm() != 0o600 {
+		return fmt.Errorf("offcloud: %s must be mode 0600, is %o", cred, fi.Mode().Perm())
+	}
+	if err := bootstrap(root); err != nil {
+		return err
+	}
+	// Ownership is a live-box-only step, same as ensureServiceUser/chownToService
+	// in bootstrap() above — a staging root has no service user to chown to.
+	if filepath.Clean(root) == "/" {
+		if err := chownToService(cred); err != nil { // same helper the data dirs use
+			return err
+		}
+	}
+	fmt.Printf("offcloud bootstrap complete.\n  ensure /etc/carlos/host.env sets:\n    AWS_SHARED_CREDENTIALS_FILE=/etc/carlos/credentials\n  then stage /opt/carlos/carlos and start carlos-edge.service (see infra/remote-host.md)\n")
+	return nil
 }
 
 // bootstrap provisions (or re-converges) a box under root: units into
