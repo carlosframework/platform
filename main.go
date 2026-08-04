@@ -107,8 +107,9 @@ commands:
                               every sub but "verify -url" and "prompts
                               sweep|build" goes through the console API, never
                               bucket credentials — verify -url needs no
-                              credentials at all, and the two prompts verbs
-                              above are offline and local-only
+                              credentials at all, and those two prompts verbs
+                              are offline and local-only ("prompts publish" is
+                              the one that uploads)
   release-keygen             mint the deployment's root signing key, or with
                               -scope <rungs> -name <label> [-expires <dur>] a
                               SCOPED key that can only sign those rungs

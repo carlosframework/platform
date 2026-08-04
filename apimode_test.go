@@ -20,6 +20,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -5297,5 +5298,601 @@ func TestPromptsMissingTermsFileNamesTheRemedy(t *testing.T) {
 		if !strings.Contains(err.Error(), want) {
 			t.Fatalf("the refusal does not carry %q:\n%s", want, err)
 		}
+	}
+}
+
+// ---- carlos ledger prompts publish (Plan 4, Task 9) ----
+
+// promptsConsole is a stateful fake of the three ledger doors a prompts
+// publish touches, for as many apps as a test names. It stores every blob it
+// is posted, serves the entries door out of what it has actually been
+// appended, and records the ORDER of every write — which is the only way
+// "blobs first, every one, then the manifest blob, then the append" can be
+// asserted rather than assumed.
+//
+// It counts EVERY request, including the ones it does not route, so a test can
+// assert that a refusal happened before anything was dialed at all.
+type promptsConsole struct {
+	t          *testing.T
+	url        string
+	requests   int
+	order      []string // "blob:<sha256>" / "append", in the order the doors saw them
+	blobs      map[string][]byte
+	appends    map[string][]json.RawMessage // per APP: a blob namespace and a chain belong to one app
+	blobStatus int                          // non-zero: answer every blob POST with this status
+	blobBody   string                       // ... and this body
+}
+
+// appended is one app's chain, in append order.
+func (c *promptsConsole) appended(app string) []json.RawMessage { return c.appends[app] }
+
+// promptsEntriesResponse is one entries-door page carrying a single entry
+// whose payload is raw — the head a second publish reads back to decide
+// whether anything changed.
+func promptsEntriesResponse(raw json.RawMessage) map[string]any {
+	return map[string]any{
+		"entries": []map[string]any{{
+			"key":    "ledgers/" + apiTestAccount + "/platform/prompts/entries/x.json",
+			"sha256": strings.Repeat("a", 64),
+			"entry": map[string]any{
+				"schema": 1, "ledger": prompts.LedgerName, "writer": "vicky@keymail.dev",
+				"ts": "2026-08-04T00:00:00Z", "payload": raw,
+				"prev_key": "", "prev_sha256": "",
+			},
+		}},
+		"next": nil, "count": 1,
+	}
+}
+
+func newPromptsConsole(t *testing.T, apps ...string) *promptsConsole {
+	t.Helper()
+	if len(apps) == 0 {
+		apps = []string{"platform"}
+	}
+	c := &promptsConsole{t: t, blobs: map[string][]byte{}, appends: map[string][]json.RawMessage{}}
+	mux := http.NewServeMux()
+	for _, app := range apps {
+		app := app
+		base := "/api/cli/apps/" + apiTestAccount + "/" + app + "/ledgers/" + prompts.LedgerName
+		mux.HandleFunc("GET "+base+"/entries", func(w http.ResponseWriter, r *http.Request) {
+			chain := c.appends[app]
+			if len(chain) == 0 {
+				// An unwritten chain is genesis, not a failure.
+				http.NotFound(w, r)
+				return
+			}
+			json.NewEncoder(w).Encode(promptsEntriesResponse(chain[len(chain)-1]))
+		})
+		mux.HandleFunc("POST "+base+"/blobs", func(w http.ResponseWriter, r *http.Request) {
+			body, err := io.ReadAll(r.Body)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			sha := ledger.SHA256Hex(body)
+			c.order = append(c.order, "blob:"+sha)
+			if c.blobStatus != 0 {
+				w.WriteHeader(c.blobStatus)
+				io.WriteString(w, c.blobBody)
+				return
+			}
+			c.blobs[sha] = body
+			json.NewEncoder(w).Encode(map[string]string{"sha256": sha})
+		})
+		mux.HandleFunc("POST "+base+"/append", func(w http.ResponseWriter, r *http.Request) {
+			c.order = append(c.order, "append")
+			var in struct {
+				Payload json.RawMessage `json:"payload"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+				t.Error(err)
+				return
+			}
+			c.appends[app] = append(c.appends[app], in.Payload)
+			json.NewEncoder(w).Encode(map[string]any{"count": len(c.appends[app]), "sha256": strings.Repeat("c", 64)})
+		})
+	}
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c.requests++
+		mux.ServeHTTP(w, r)
+	}))
+	t.Cleanup(ts.Close)
+	c.url = ts.URL
+
+	useTempCredentials(t)
+	clearDeploymentEnv(t)
+	loginTo(t, ts.URL, "vicky@keymail.dev")
+	return c
+}
+
+// writes reports the door-order slice since index from — how every ordering
+// assertion below reads one publish's writes out of a whole test's history.
+func (c *promptsConsole) writes(from int) []string { return c.order[from:] }
+
+// readPromptsManifest reads the promoted corpus's manifest — the name → sha
+// map a publish's upload set is diffed against.
+func readPromptsManifest(t *testing.T, storeDir string) prompts.Manifest {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join(storeDir, promptsSlug, "build", prompts.ManifestFile))
+	if err != nil {
+		t.Fatalf("reading the promoted manifest: %v", err)
+	}
+	var m prompts.Manifest
+	if err := json.Unmarshal(raw, &m); err != nil {
+		t.Fatalf("decoding the promoted manifest: %v", err)
+	}
+	return m
+}
+
+// promptsBuilt runs one build over root's transcripts and fails the test if it
+// refuses — every publish test starts from a corpus, and a build that broke is
+// not a publish result worth reading.
+func promptsBuilt(t *testing.T, terms string) {
+	t.Helper()
+	if err := ledgerPromptsBuild([]string{"-contributor", promptsAuthor, "-terms", terms}); err != nil {
+		t.Fatalf("build: %v", err)
+	}
+}
+
+func promptsPublishArgs(extra ...string) []string {
+	return append([]string{"-app", "platform", "-account", apiTestAccount, "-yes"}, extra...)
+}
+
+// TestPromptsPublishRequiresApp: -app names the chain this corpus goes on and
+// has no safe default. The refusal must come before anything else — there are
+// deliberately no credentials in this test, so a publish that resolved a
+// console session would log.Fatal the whole test binary rather than fail here.
+func TestPromptsPublishRequiresApp(t *testing.T) {
+	promptsEnv(t)
+	captureStdout(t)
+
+	err := ledgerPromptsPublish([]string{"-account", apiTestAccount, "-yes"})
+	if err == nil || !strings.Contains(err.Error(), "-app") {
+		t.Fatalf("publish with no -app returned %v, want a usage refusal naming -app", err)
+	}
+}
+
+// TestPromptsPublishRefusesWithoutABuild: the publish never builds (ruling
+// 11). A machine with no promoted corpus is not an error — it is a machine
+// that has not run the offline verb yet — so this exits 0 naming the verb that
+// would fix it, and dials nothing.
+func TestPromptsPublishRefusesWithoutABuild(t *testing.T) {
+	_, root := promptsEnv(t)
+	promptsDefaultSession(t, root, promptsSessionA)
+	terms := promptsCleanTerms(t)
+	c := newPromptsConsole(t)
+	buf := captureStdout(t)
+
+	const want = "nothing to publish — run carlos ledger prompts build first"
+	if err := ledgerPromptsPublish(promptsPublishArgs()); err != nil {
+		t.Fatalf("publish on a machine with no registry state: %v — that is a normal state, not a fault", err)
+	}
+	if !strings.Contains(buf.String(), want) {
+		t.Fatalf("stdout = %q, want %q", buf.String(), want)
+	}
+
+	// A -dry-run build writes state.json and the caches but promotes nothing,
+	// so this is the other half of "no built corpus": state exists, a live
+	// build does not.
+	buf.Reset()
+	if err := ledgerPromptsBuild([]string{"-contributor", promptsAuthor, "-terms", terms, "-dry-run"}); err != nil {
+		t.Fatalf("dry-run build: %v", err)
+	}
+	buf.Reset()
+	if err := ledgerPromptsPublish(promptsPublishArgs()); err != nil {
+		t.Fatalf("publish after a dry-run build: %v", err)
+	}
+	if !strings.Contains(buf.String(), want) {
+		t.Fatalf("stdout = %q, want %q", buf.String(), want)
+	}
+	if c.requests != 0 {
+		t.Fatalf("the console saw %d request(s); a publish with nothing to publish must dial nothing", c.requests)
+	}
+}
+
+// TestPromptsPublishReVerifiesBeforeDialing: the gate is on the bytes going
+// up, not on bytes that passed an hour ago (ruling 11). A corpus hand-edited
+// after a clean build must refuse — before a console session is resolved, and
+// without echoing the planted secret into the terminal.
+func TestPromptsPublishReVerifiesBeforeDialing(t *testing.T) {
+	storeDir, root := promptsEnv(t)
+	promptsDefaultSession(t, root, promptsSessionA)
+	terms := promptsCleanTerms(t)
+	captureStdout(t)
+	promptsBuilt(t, terms)
+
+	c := newPromptsConsole(t)
+
+	// The live corpus, edited by hand after the build passed its own scan.
+	live := filepath.Join(storeDir, promptsSlug, "build", promptsSessionA+".jsonl")
+	raw, err := os.ReadFile(live)
+	if err != nil {
+		t.Fatal(err)
+	}
+	planted := fmt.Sprintf("{\"n\":99,\"role\":\"user\",\"ts\":\"2026-08-03T10:00:00Z\",\"text\":%q}\n", "token "+promptsBlindSpotToken)
+	if err := os.WriteFile(live, append(raw, []byte(planted)...), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	err = ledgerPromptsPublish(promptsPublishArgs())
+	if err == nil {
+		t.Fatal("publish accepted a corpus with a planted secret — the second leakscan pass is the one that catches a hand-edited corpus")
+	}
+	if c.requests != 0 {
+		t.Fatalf("the console saw %d request(s); the re-scan must refuse BEFORE anything is dialed", c.requests)
+	}
+	if strings.Contains(err.Error(), promptsBlindSpotToken) {
+		t.Fatalf("the refusal echoed the planted secret into the terminal:\n%s", err)
+	}
+	if !strings.Contains(err.Error(), "entropy") {
+		t.Fatalf("the refusal does not name the rule that fired:\n%s", err)
+	}
+}
+
+// TestPromptsPublishUnchangedManifestAppendsNothing: the operator's real
+// sequence is build → publish → BUILD AGAIN → publish, and the second publish
+// must append nothing. The rebuild is the point: Task 8 took the wall clock
+// out of the manifest so that a rebuild over an unchanged tree produces an
+// identical sha, and a test that re-published one build's frozen output would
+// pass even if it had not. The clock is deliberately NOT pinned here.
+func TestPromptsPublishUnchangedManifestAppendsNothing(t *testing.T) {
+	storeDir, root := promptsEnv(t)
+	promptsDefaultSession(t, root, promptsSessionA)
+	terms := promptsCleanTerms(t)
+	c := newPromptsConsole(t)
+	buf := captureStdout(t)
+
+	promptsBuilt(t, terms)
+	first := promptsManifestSHA(t, storeDir)
+	if err := ledgerPromptsPublish(promptsPublishArgs()); err != nil {
+		t.Fatalf("first publish: %v", err)
+	}
+	if len(c.appended("platform")) != 1 {
+		t.Fatalf("the first publish appended %d entries, want 1", len(c.appended("platform")))
+	}
+	mark := len(c.order)
+
+	promptsBuilt(t, terms)
+	if second := promptsManifestSHA(t, storeDir); second != first {
+		t.Fatalf("a rebuild over an unchanged tree moved the manifest sha (%s → %s) — the publish short-circuit is unreachable if it does", first[:12], second[:12])
+	}
+
+	buf.Reset()
+	if err := ledgerPromptsPublish(promptsPublishArgs()); err != nil {
+		t.Fatalf("second publish: %v", err)
+	}
+	if want := "prompts unchanged (manifest " + first[:12] + ") — nothing appended"; !strings.Contains(buf.String(), want) {
+		t.Fatalf("stdout = %q, want %q", buf.String(), want)
+	}
+	if got := c.writes(mark); len(got) != 0 {
+		t.Fatalf("the second publish wrote %v, want nothing — no blob, no append", got)
+	}
+}
+
+// TestPromptsPublishSkipsAlreadyUploadedBlobs: a blob is content-addressed, so
+// "already uploaded" is exactly "same sha". A second publish after a rebuild
+// that added one session must upload the new material and not the old.
+func TestPromptsPublishSkipsAlreadyUploadedBlobs(t *testing.T) {
+	storeDir, root := promptsEnv(t)
+	promptsDefaultSession(t, root, promptsSessionA)
+	terms := promptsCleanTerms(t)
+	c := newPromptsConsole(t)
+	buf := captureStdout(t)
+
+	promptsBuilt(t, terms)
+	firstManifest := readPromptsManifest(t, storeDir)
+	sessionASHA := firstManifest.Files[promptsSessionA+".jsonl"]
+	if sessionASHA == "" {
+		t.Fatalf("the first build's manifest has no row for session A: %v", firstManifest.Files)
+	}
+	if err := ledgerPromptsPublish(promptsPublishArgs()); err != nil {
+		t.Fatalf("first publish: %v", err)
+	}
+	mark := len(c.order)
+
+	// Session B's own content: two sessions with identical bytes would produce
+	// ONE blob (content addressing), and this test would be asserting nothing.
+	writePromptsSession(t, root, promptsSessionB,
+		promptsUserLine("2026-08-04T09:14:02Z", "add the publish verb"),
+		promptsAssistantLine("2026-08-04T09:14:31Z", promptsReply(), "Edit"),
+	)
+	promptsBuilt(t, terms)
+	second := readPromptsManifest(t, storeDir)
+	if second.Files[promptsSessionA+".jsonl"] != sessionASHA {
+		t.Fatal("session A's blob changed across the rebuild — this test can prove nothing about skipping")
+	}
+
+	buf.Reset()
+	if err := ledgerPromptsPublish(promptsPublishArgs()); err != nil {
+		t.Fatalf("second publish: %v", err)
+	}
+	for _, w := range c.writes(mark) {
+		if w == "blob:"+sessionASHA {
+			t.Fatal("the second publish re-uploaded session A's unchanged blob")
+		}
+	}
+	if !strings.Contains(buf.String(), "blob:"+second.Files[promptsSessionB+".jsonl"]) &&
+		!containsBlobWrite(c.writes(mark), second.Files[promptsSessionB+".jsonl"]) {
+		t.Fatalf("the second publish did not upload session B's new blob; writes = %v", c.writes(mark))
+	}
+	// The line says what it is about to spend, and it must be honest about
+	// both numbers: k of n, not n of n.
+	if !strings.Contains(buf.String(), "uploading ") {
+		t.Fatalf("stdout = %q, want the uploading line", buf.String())
+	}
+	k, n := promptsUploadCounts(t, buf.String())
+	if k >= n {
+		t.Fatalf("uploading %d of %d blobs — a rebuild that changed one session must skip the rest", k, n)
+	}
+}
+
+func containsBlobWrite(writes []string, sha string) bool {
+	for _, w := range writes {
+		if w == "blob:"+sha {
+			return true
+		}
+	}
+	return false
+}
+
+// promptsUploadCounts reads "uploading <k> of <n> blobs" back off stdout.
+func promptsUploadCounts(t *testing.T, out string) (int, int) {
+	t.Helper()
+	m := regexp.MustCompile(`uploading (\d+) of (\d+) blobs`).FindStringSubmatch(out)
+	if m == nil {
+		t.Fatalf("stdout = %q, want an \"uploading <k> of <n> blobs\" line", out)
+	}
+	k, _ := strconv.Atoi(m[1])
+	n, _ := strconv.Atoi(m[2])
+	return k, n
+}
+
+// TestPromptsPublishUploadsManifestBeforeAppending: the manifest is the object
+// the chain commits to, so it goes up LAST of the blobs and before the append
+// — an entry naming a manifest that is not stored is the one failure the chain
+// cannot survive.
+func TestPromptsPublishUploadsManifestBeforeAppending(t *testing.T) {
+	storeDir, root := promptsEnv(t)
+	promptsDefaultSession(t, root, promptsSessionA)
+	terms := promptsCleanTerms(t)
+	c := newPromptsConsole(t)
+	captureStdout(t)
+
+	promptsBuilt(t, terms)
+	manifestSHA := promptsManifestSHA(t, storeDir)
+	if err := ledgerPromptsPublish(promptsPublishArgs()); err != nil {
+		t.Fatalf("publish: %v", err)
+	}
+
+	writes := c.writes(0)
+	if len(writes) < 2 || writes[len(writes)-1] != "append" {
+		t.Fatalf("writes = %v, want the append last", writes)
+	}
+	if got := writes[len(writes)-2]; got != "blob:"+manifestSHA {
+		t.Fatalf("the write before the append was %q, want the manifest blob %q", got, "blob:"+manifestSHA)
+	}
+	if _, ok := c.blobs[manifestSHA]; !ok {
+		t.Fatal("the manifest blob never reached the door")
+	}
+}
+
+// TestPromptsPublishAppendsAfterEveryBlob: every object the manifest names is
+// stored before the chain commits to the manifest. A partial publish leaves
+// orphan blobs — harmless, unreferenced and content-addressed — never an entry
+// pointing at nothing.
+func TestPromptsPublishAppendsAfterEveryBlob(t *testing.T) {
+	storeDir, root := promptsEnv(t)
+	promptsDefaultSession(t, root, promptsSessionA)
+	promptsDefaultSession(t, root, promptsSessionB)
+	terms := promptsCleanTerms(t)
+	c := newPromptsConsole(t)
+	captureStdout(t)
+
+	promptsBuilt(t, terms)
+	m := readPromptsManifest(t, storeDir)
+	if len(m.Files) < 3 {
+		t.Fatalf("the corpus has only %d files; this test needs several to mean anything", len(m.Files))
+	}
+	if err := ledgerPromptsPublish(promptsPublishArgs()); err != nil {
+		t.Fatalf("publish: %v", err)
+	}
+
+	writes := c.writes(0)
+	appendAt := -1
+	for i, w := range writes {
+		if w == "append" {
+			appendAt = i
+		}
+	}
+	if appendAt != len(writes)-1 {
+		t.Fatalf("writes = %v, want exactly one append, last", writes)
+	}
+	for name, sha := range m.Files {
+		if !containsBlobWrite(writes[:appendAt], sha) {
+			t.Fatalf("%s (sha %s) was not uploaded before the append; writes = %v", name, sha[:12], writes)
+		}
+	}
+}
+
+// TestPromptsPublishDryRunSendsNothing: -dry-run reads the chain's head and
+// prints exactly what a real run would spend, and writes nothing at all — no
+// blob, no entry, no publish record.
+func TestPromptsPublishDryRunSendsNothing(t *testing.T) {
+	storeDir, root := promptsEnv(t)
+	promptsDefaultSession(t, root, promptsSessionA)
+	terms := promptsCleanTerms(t)
+	c := newPromptsConsole(t)
+	buf := captureStdout(t)
+
+	promptsBuilt(t, terms)
+	buf.Reset()
+	if err := ledgerPromptsPublish([]string{"-app", "platform", "-account", apiTestAccount, "-dry-run"}); err != nil {
+		t.Fatalf("dry-run publish: %v", err)
+	}
+
+	for _, w := range c.writes(0) {
+		t.Fatalf("-dry-run wrote %q — it must send nothing", w)
+	}
+	if len(c.appended("platform")) != 0 {
+		t.Fatalf("-dry-run appended %d entries", len(c.appended("platform")))
+	}
+	out := buf.String()
+	if !strings.Contains(out, "uploading ") || !strings.Contains(out, "-dry-run") {
+		t.Fatalf("stdout = %q, want the upload line and a -dry-run stop", out)
+	}
+	st, err := store.Open(storeDir, promptsAuthor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub, err := st.Published()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pub.Entries) != 0 {
+		t.Fatalf("-dry-run recorded %d publish entries", len(pub.Entries))
+	}
+}
+
+// TestPromptsPublishConfirmNoSendsNothing: without -yes the verb confirms
+// interactively, and "n" must send nothing. Publication is not recoverable;
+// the confirmation is the last place a contributor can still say no.
+func TestPromptsPublishConfirmNoSendsNothing(t *testing.T) {
+	_, root := promptsEnv(t)
+	promptsDefaultSession(t, root, promptsSessionA)
+	terms := promptsCleanTerms(t)
+	c := newPromptsConsole(t)
+	captureStdout(t)
+	promptsBuilt(t, terms)
+	swapStdin(t, "n\n")
+
+	if err := ledgerPromptsPublish([]string{"-app", "platform", "-account", apiTestAccount}); err != nil {
+		t.Fatalf("answering no is not an error: %v", err)
+	}
+	for _, w := range c.writes(0) {
+		t.Fatalf("answering no still wrote %q", w)
+	}
+}
+
+// TestPromptsPublishRecordsWhatItPublished: published.json is what makes the
+// next publish cheap, and it records the manifest the chain committed to plus
+// the sha of every file this machine put up.
+func TestPromptsPublishRecordsWhatItPublished(t *testing.T) {
+	storeDir, root := promptsEnv(t)
+	promptsDefaultSession(t, root, promptsSessionA)
+	terms := promptsCleanTerms(t)
+	c := newPromptsConsole(t)
+	buf := captureStdout(t)
+
+	promptsBuilt(t, terms)
+	m := readPromptsManifest(t, storeDir)
+	manifestSHA := promptsManifestSHA(t, storeDir)
+	buf.Reset()
+	if err := ledgerPromptsPublish(promptsPublishArgs()); err != nil {
+		t.Fatalf("publish: %v", err)
+	}
+
+	st, err := store.Open(storeDir, promptsAuthor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub, err := st.Published()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pub.Entries) != 1 {
+		t.Fatalf("published.json holds %d entries, want 1", len(pub.Entries))
+	}
+	e := pub.Entries[0]
+	if e.ManifestSHA256 != manifestSHA {
+		t.Fatalf("recorded manifest %q, want %q", e.ManifestSHA256, manifestSHA)
+	}
+	if e.TS == "" {
+		t.Fatal("the record carries no timestamp")
+	}
+	for name, sha := range m.Files {
+		if e.Files[name] != sha {
+			t.Fatalf("recorded %s = %q, want %q", name, e.Files[name], sha)
+		}
+	}
+	// The published payload is what a reader of the chain sees, and it must
+	// carry this corpus's own manifest hash and counts.
+	if len(c.appended("platform")) != 1 {
+		t.Fatalf("the console saw %d appends, want 1", len(c.appended("platform")))
+	}
+	p, err := prompts.ParsePayload(c.appended("platform")[0])
+	if err != nil {
+		t.Fatalf("the appended payload does not validate: %v", err)
+	}
+	idx := readPromptsIndex(t, storeDir)
+	if p.ManifestSHA256 != manifestSHA || p.Sessions != idx.Totals.Sessions || p.Prompts != idx.Totals.Prompts {
+		t.Fatalf("payload = %+v, want manifest %s and the index's own totals %+v", p, manifestSHA[:12], idx.Totals)
+	}
+	want := fmt.Sprintf("published prompts: entry #1 (sha %s), manifest %s", strings.Repeat("c", 64)[:12], manifestSHA[:12])
+	if !strings.Contains(buf.String(), want) {
+		t.Fatalf("stdout = %q, want %q", buf.String(), want)
+	}
+}
+
+// TestPromptsPublishRecordIsScopedToItsTarget: blob storage is per-app, so
+// "already uploaded" is a fact about ONE app's blob namespace. Publishing the
+// same corpus to a second app must upload everything again — skipping there
+// would append an entry naming objects that app has never stored.
+func TestPromptsPublishRecordIsScopedToItsTarget(t *testing.T) {
+	_, root := promptsEnv(t)
+	promptsDefaultSession(t, root, promptsSessionA)
+	terms := promptsCleanTerms(t)
+	newPromptsConsole(t, "platform", "sidecar")
+	buf := captureStdout(t)
+
+	promptsBuilt(t, terms)
+	if err := ledgerPromptsPublish(promptsPublishArgs()); err != nil {
+		t.Fatalf("first publish: %v", err)
+	}
+
+	buf.Reset()
+	if err := ledgerPromptsPublish([]string{"-app", "sidecar", "-account", apiTestAccount, "-yes"}); err != nil {
+		t.Fatalf("publish to a second app: %v", err)
+	}
+	k, n := promptsUploadCounts(t, buf.String())
+	if k != n {
+		t.Fatalf("uploading %d of %d blobs to an app that has never seen this corpus — a skipped blob there is an entry pointing at nothing", k, n)
+	}
+}
+
+// TestPromptsPublishSurfacesBlobCapRefusal: the write door's caps are the
+// authority, and a refusal from it must reach the operator verbatim rather
+// than as a bare status — and must never be followed by an append.
+func TestPromptsPublishSurfacesBlobCapRefusal(t *testing.T) {
+	_, root := promptsEnv(t)
+	promptsDefaultSession(t, root, promptsSessionA)
+	terms := promptsCleanTerms(t)
+	c := newPromptsConsole(t)
+	captureStdout(t)
+
+	promptsBuilt(t, terms)
+	c.blobStatus = http.StatusRequestEntityTooLarge
+	c.blobBody = `{"error":"blob is 5242881 bytes, over the 4194304 byte cap"}`
+
+	err := ledgerPromptsPublish(promptsPublishArgs())
+	if err == nil {
+		t.Fatal("publish succeeded even though every blob upload was refused")
+	}
+	if !strings.Contains(err.Error(), "over the 4194304 byte cap") {
+		t.Fatalf("the door's own refusal did not reach the operator:\n%s", err)
+	}
+	if len(c.appended("platform")) != 0 {
+		t.Fatal("an entry was appended after a blob upload failed — the chain committed to an object that was never stored")
+	}
+}
+
+// TestLedgerUsageListsPromptsPublish: the usage text is a verb's only
+// discovery surface, and the one networked prompts verb is the one an operator
+// most needs to find deliberately.
+func TestLedgerUsageListsPromptsPublish(t *testing.T) {
+	if !strings.Contains(ledgerUsage, "prompts publish -app") {
+		t.Fatalf("ledgerUsage does not list the prompts publish sub-verb:\n%s", ledgerUsage)
+	}
+	if !strings.Contains(promptsLedgerUsage, "publish -app") {
+		t.Fatalf("promptsLedgerUsage does not list publish:\n%s", promptsLedgerUsage)
 	}
 }

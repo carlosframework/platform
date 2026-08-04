@@ -19,6 +19,9 @@ func TestPublishedRecordRoundTrips(t *testing.T) {
 
 	e1 := PublishedEntry{
 		TS:             "2026-08-04T00:00:00Z",
+		Account:        "ops",
+		App:            "platform",
+		Ledger:         "prompts",
 		ManifestSHA256: strings.Repeat("a", 64),
 		Files:          map[string]string{"index.json": strings.Repeat("1", 64)},
 	}
@@ -28,6 +31,9 @@ func TestPublishedRecordRoundTrips(t *testing.T) {
 
 	e2 := PublishedEntry{
 		TS:             "2026-08-05T00:00:00Z",
+		Account:        "ops",
+		App:            "platform",
+		Ledger:         "prompts",
 		ManifestSHA256: strings.Repeat("b", 64),
 		Files: map[string]string{
 			"index.json":       strings.Repeat("2", 64),
@@ -50,5 +56,33 @@ func TestPublishedRecordRoundTrips(t *testing.T) {
 	}
 	if !reflect.DeepEqual(p.Entries[1], e2) {
 		t.Errorf("entry 1 = %+v, want %+v", p.Entries[1], e2)
+	}
+}
+
+// TestPublishedLastForIsScopedToItsTarget: blob storage is per app, so a
+// record from one target must never be read as "already uploaded" for
+// another. The zero value is the answer for an unknown target, and it skips
+// nothing.
+func TestPublishedLastForIsScopedToItsTarget(t *testing.T) {
+	p := Published{Entries: []PublishedEntry{
+		{TS: "1", Account: "ops", App: "platform", Ledger: "prompts", ManifestSHA256: strings.Repeat("a", 64)},
+		{TS: "2", Account: "ops", App: "sidecar", Ledger: "prompts", ManifestSHA256: strings.Repeat("b", 64)},
+		{TS: "3", Account: "ops", App: "platform", Ledger: "prompts", ManifestSHA256: strings.Repeat("c", 64)},
+	}}
+
+	if got := p.LastFor("ops", "platform", "prompts"); got.TS != "3" {
+		t.Errorf("LastFor(platform) = %+v, want the NEWEST platform entry", got)
+	}
+	if got := p.LastFor("ops", "sidecar", "prompts"); got.TS != "2" {
+		t.Errorf("LastFor(sidecar) = %+v, want the sidecar entry", got)
+	}
+	for _, miss := range [][3]string{
+		{"other", "platform", "prompts"},
+		{"ops", "unknown-app", "prompts"},
+		{"ops", "platform", "roadmap"},
+	} {
+		if got := p.LastFor(miss[0], miss[1], miss[2]); len(got.Files) != 0 || got.TS != "" {
+			t.Errorf("LastFor%v = %+v, want the zero entry — an unknown target skips nothing", miss, got)
+		}
 	}
 }

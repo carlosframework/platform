@@ -36,6 +36,7 @@ import (
 	"github.com/carlosframework/platform/internal/ledger/milestones"
 	"github.com/carlosframework/platform/internal/ledger/prompts"
 	"github.com/carlosframework/platform/internal/ledger/prompts/control"
+	"github.com/carlosframework/platform/internal/ledger/prompts/leakscan"
 	"github.com/carlosframework/platform/internal/ledger/prompts/redact"
 	"github.com/carlosframework/platform/internal/ledger/prompts/store"
 	"github.com/carlosframework/platform/internal/ledger/prompts/summarise"
@@ -1261,9 +1262,26 @@ commands:
                                        an independently written scanner and
                                        promotes — writing local state only.
                                        Neither verb publishes anything: that is
-                                       "prompts publish", and there is no
-                                       --force and no --skip-scan on either
-                                       side of it.
+                                       the third verb below, and there is no
+                                       --force and no --skip-scan on any side
+                                       of it.
+  prompts publish -app <a> [-account <acct>] [-yes] [-dry-run]
+                                       the registry's one NETWORKED verb: it
+                                       re-scans the built corpus with the same
+                                       scanner the build used — the pass that
+                                       gates the bytes actually going up —
+                                       uploads every blob this machine has not
+                                       already put up, then appends ONE entry
+                                       carrying the manifest's hash and the
+                                       aggregate counts. It never builds; a
+                                       publish whose manifest matches the
+                                       chain's head appends nothing; blobs go
+                                       up before the entry that names them, so
+                                       a failure leaves orphan blobs rather
+                                       than an entry pointing at nothing.
+                                       -dry-run reads the head and prints what
+                                       it would spend, sending nothing; without
+                                       -yes, confirms interactively.
   check   -app <a> [-account <acct>] [-transcripts <dir>] [-horizon 7]
                    [-timeout 10s] [-json]
                                        §5.3's freshness verb: one line per
@@ -2681,6 +2699,19 @@ commands:
                                        -dry-run stages and scans and promotes
                                        nothing. -contributor is required on a
                                        first build and remembered afterwards.
+  publish -app <a> [-account <acct>] [-yes] [-dry-run]
+                                       the registry's ONE networked verb:
+                                       re-scan the built corpus, upload every
+                                       blob it does not already have up, then
+                                       append one entry carrying the manifest's
+                                       hash. It never builds — a corpus that is
+                                       not there is "run build first", and the
+                                       bytes that go up are the bytes leakscan
+                                       just passed, not the ones it passed an
+                                       hour ago. A publish whose manifest sha
+                                       matches the chain's head appends
+                                       nothing. -dry-run stops before the first
+                                       upload; without -yes, confirms.
 `
 
 // RunLedgerPrompts dispatches the prompts sub-verb group under "ledger".
@@ -2694,6 +2725,8 @@ func RunLedgerPrompts(args []string) {
 		runLedgerPromptsSweep(args[1:])
 	case "build":
 		runLedgerPromptsBuild(args[1:])
+	case "publish":
+		runLedgerPromptsPublish(args[1:])
 	default:
 		fmt.Fprint(os.Stderr, promptsLedgerUsage)
 		os.Exit(1)
@@ -2936,7 +2969,7 @@ func ledgerPromptsBuild(args []string) error {
 	}
 
 	// Step 6.
-	printPromptsTable(res)
+	printPromptsTable(res.Index, res.Payload, res.Dir)
 	if budget != nil && budget.refused > 0 {
 		fmt.Fprintf(stdout, "-max-calls %d: %d further summary call(s) were not made — re-run to fill in the rest; a cached summary or gist is never paid for twice\n", *maxCalls, budget.refused)
 	}
@@ -2953,6 +2986,273 @@ func ledgerPromptsBuild(args []string) error {
 	// count and reason and nothing else), so it is not a gap to nag about.
 	if missing := t.Sessions - t.Withheld - t.Summarised; missing > 0 {
 		fmt.Fprintf(stdout, "%d session(s) carry no summary — set ANTHROPIC_API_KEY and re-run:\n  %s\n", missing, promptsRebuildLine(fs, name))
+	}
+	return nil
+}
+
+// promptsNothingToPublish is step 1's whole answer. A machine that has not
+// built is not a machine in trouble — it is one that has not run the offline
+// verb yet — so this exits 0 naming the verb that fixes it. The publish never
+// builds (ruling 12): building here would make a networked verb read
+// transcripts and call Haiku as a side effect of an operator asking to upload.
+const promptsNothingToPublish = "nothing to publish — run carlos ledger prompts build first"
+
+func runLedgerPromptsPublish(args []string) {
+	if err := ledgerPromptsPublish(args); err != nil {
+		log.Fatalf("ledger prompts publish: %v", err)
+	}
+}
+
+// ledgerPromptsPublish is the registry's one networked verb, and the last gate
+// before a contributor's corpus is permanently public. The steps below are the
+// plan's "flow, exactly", numbered to match:
+//
+//  1. Open the store; no built corpus → say so and exit 0.
+//  2. RE-RUN leakscan over the LIVE corpus, before dialing anything. This is
+//     the plan's one deliberately duplicated check (ruling 11): the build gated
+//     what it produced, and this gates the bytes actually going up. A hand-
+//     edited corpus, a partially restored backup and a build from a stale
+//     binary all fail here and nowhere else.
+//  3. Session; head entry via ledgerEntries limit 1 (errNoLedgerHead is
+//     genesis). A head whose manifest_sha256 is this corpus's means nothing
+//     changed: say so and append nothing. Roadmap's precedent, one field over
+//     — and it only works because neither the manifest nor index.json carries
+//     a clock, so a rebuild over an unchanged tree re-produces the same sha.
+//  4. Diff this corpus's file shas against published.json's last entry FOR
+//     THIS TARGET to get the upload set, and say what it is about to spend.
+//  5. The row, then -dry-run's stop (having sent nothing), then confirmYes
+//     unless -yes.
+//  6. Blobs first, every one, then the manifest blob, then the append. The
+//     chain must only ever commit to objects that are already stored, so a
+//     partial publish leaves orphan blobs — harmless, unreferenced,
+//     content-addressed — rather than an entry pointing at nothing.
+//  7. RecordPublish, then the summary line.
+func ledgerPromptsPublish(args []string) error {
+	fs := flag.NewFlagSet("ledger prompts publish", flag.ExitOnError)
+	app := fs.String("app", "", "app name")
+	acctRaw := ledgerAccountFlag(fs)
+	yes := fs.Bool("yes", false, "skip the confirmation prompt")
+	dryRun := fs.Bool("dry-run", false, "read the chain, print what would be uploaded and appended, and send nothing")
+	consoleFlag := fs.String("console", "", "console origin to publish through (default: the only logged-in one)")
+	fs.Parse(args)
+	if *app == "" {
+		return fmt.Errorf("usage: carlos ledger prompts publish -app <a> [-account <acct>] [-yes] [-dry-run]")
+	}
+
+	// Step 1.
+	dir, err := store.DefaultDir()
+	if err != nil {
+		return err
+	}
+	contributor, err := store.Contributor(dir)
+	if os.IsNotExist(err) {
+		fmt.Fprintln(stdout, promptsNothingToPublish)
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	st, err := store.Open(dir, contributor)
+	if err != nil {
+		return err
+	}
+	// The RESOLVED build directory, not the symlink: leakscan.ScanDir walks
+	// with filepath.WalkDir, which reads a symlinked root as a single file
+	// rather than descending into it — a scan that silently examined nothing
+	// is worse than no scan at all.
+	corpusDir, err := st.Build()
+	if os.IsNotExist(err) {
+		fmt.Fprintln(stdout, promptsNothingToPublish)
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+
+	// Step 2, before a session is resolved and before a socket is opened.
+	if err := promptsRescan(corpusDir); err != nil {
+		return err
+	}
+	c, err := prompts.LoadCorpus(corpusDir)
+	if err != nil {
+		return err
+	}
+	payload := c.Payload(promptsNow().UTC().Format(time.RFC3339))
+	// Validated here, before dialing, for roadmap publish's own reason: a
+	// payload the write door would refuse is the caller's problem to see
+	// immediately, not after k blobs have been uploaded.
+	if err := payload.Valid(); err != nil {
+		return err
+	}
+	payloadJSON, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+
+	// Step 3.
+	sess := ledgerAPISession(*consoleFlag)
+	fmt.Fprintf(stdout, "using %s as %s\n", sess.console, sess.address)
+	ctx := context.Background()
+	page, err := sess.ledgerEntries(ctx, *acctRaw, *app, prompts.LedgerName, ledger.Cursor{}, 1)
+	if err != nil && !errors.Is(err, errNoLedgerHead) {
+		return err
+	}
+	if err == nil && len(page.Entries) > 0 {
+		// An unreadable or invalid head is NOT evidence that nothing changed,
+		// so it falls through to a normal publish rather than short-circuiting
+		// — the same shape runLedgerRoadmapPublish's own head peek has.
+		if head, perr := prompts.ParsePayload(page.Entries[0].Entry.Payload); perr == nil &&
+			head.ManifestSHA256 == c.ManifestSHA256 {
+			fmt.Fprintf(stdout, "prompts unchanged (manifest %s) — nothing appended\n", c.ManifestSHA256[:12])
+			return nil
+		}
+	}
+
+	// Step 4.
+	pub, err := st.Published()
+	if err != nil {
+		return err
+	}
+	upload, spend := promptsUploadSet(c, pub.LastFor(*acctRaw, *app, prompts.LedgerName))
+	// +1 on both sides: the manifest is a blob like any other and is uploaded
+	// on every publish, so counting it in the total and not in the spend would
+	// make the line read as if something were being skipped that is not.
+	fmt.Fprintf(stdout, "uploading %d of %d blobs (%d bytes)\n", len(upload)+1, len(c.Names)+1, spend)
+
+	// Step 5.
+	printPromptsTable(c.Index, payload, c.Dir)
+	if *dryRun {
+		fmt.Fprintf(stdout, "-dry-run: nothing uploaded and nothing appended; re-run without -dry-run to publish manifest %s\n", c.ManifestSHA256[:12])
+		return nil
+	}
+	if !*yes {
+		fmt.Fprintf(stdout, "publish %s's corpus to %s/%s as %s? This is permanent: the bucket has no delete verb. [y/N] ",
+			st.Slug, *acctRaw, *app, prompts.LedgerName)
+		if !confirmYes() {
+			fmt.Fprintln(stdout, "aborted — nothing uploaded and nothing appended")
+			return nil
+		}
+	}
+
+	// Step 6. Every corpus blob, THEN the manifest, THEN the append.
+	for _, name := range upload {
+		if err := promptsUploadBlob(ctx, sess, *acctRaw, *app, name, c.Files[name], c.SHAs[name]); err != nil {
+			return err
+		}
+	}
+	// The manifest is uploaded on EVERY publish, never skipped by the diff: it
+	// is the one object the chain itself commits to, and a create-only blob PUT
+	// of bytes that are already stored is a no-op at the door. The publish
+	// record is an optimisation, and this is the one place where its being
+	// wrong would not be recoverable.
+	if err := promptsUploadBlob(ctx, sess, *acctRaw, *app, prompts.ManifestFile,
+		c.Files[prompts.ManifestFile], c.ManifestSHA256); err != nil {
+		return err
+	}
+	a, err := sess.ledgerAppend(ctx, *acctRaw, *app, prompts.LedgerName, json.RawMessage(payloadJSON))
+	if err != nil {
+		return fmt.Errorf("appending the entry: %w — every blob is already stored and, with no entry naming them, unreferenced; re-running this publish is safe and re-uploads nothing", err)
+	}
+
+	// Step 7. The record is written AFTER the append, and its loss costs the
+	// next publish some re-uploaded bandwidth and nothing else.
+	files := make(map[string]string, len(c.SHAs))
+	for name, sha := range c.SHAs {
+		files[name] = sha
+	}
+	if rerr := st.RecordPublish(store.PublishedEntry{
+		TS:             promptsNow().UTC().Format(time.RFC3339),
+		Account:        *acctRaw,
+		App:            *app,
+		Ledger:         prompts.LedgerName,
+		ManifestSHA256: c.ManifestSHA256,
+		Files:          files,
+	}); rerr != nil {
+		// The entry LANDED. Saying so matters: this failure costs the next
+		// publish some re-uploaded bandwidth and nothing else, and an operator
+		// who reads it as "the publish failed" will go looking for a way to
+		// undo a chain that has no delete verb.
+		return fmt.Errorf("the entry landed (entry #%d, manifest %s) and recording it locally failed: %w — the published chain is correct; the next publish will re-upload blobs it need not",
+			a.Count, c.ManifestSHA256[:12], rerr)
+	}
+	fmt.Fprintf(stdout, "published prompts: entry #%d (sha %s), manifest %s, %d new blobs\n",
+		a.Count, a.SHA256[:12], c.ManifestSHA256[:12], len(upload)+1)
+	return nil
+}
+
+// promptsRescan is the plan's step 2 — §6.5's scanner, run a second time, over
+// the corpus that is about to be uploaded rather than over the one a build
+// staged.
+//
+// The Config differs from the build's (corpus.go's leakConfig) in exactly one
+// input, and the difference is stated here rather than discovered: this verb's
+// flag set carries no -personal and no -terms, so the LITERAL set is empty and
+// the pattern rules carry the pass on their own. That is the honest shape.
+// Those two files are the contributor's and the repo's, not local state; a
+// publish that took them again would be scanning against whatever they say
+// TODAY — an emptied personal file or a `-terms` path that resolves to nothing
+// outside a platform checkout would both weaken this pass while looking
+// identical to a strong one. What this pass is FOR is the corpus that changed
+// after a clean build, and every rule that catches a credential — entropy,
+// key formats, PEM blocks, JWTs, base64 runs, emails — is a pattern rule that
+// needs no configuration. The literal set's own job (a crown-jewel term or a
+// personal string reaching published bytes) was done by the build, which
+// refuses to promote a corpus carrying either — and prompts.LoadCorpus, which
+// runs immediately after this, refuses ANY corpus whose bytes no longer hash
+// to what its own manifest names, whatever those bytes contain. Between them
+// the only edit that reaches the wire is one that regenerated the manifest
+// too, which is the case this pass exists for.
+func promptsRescan(dir string) error {
+	hits, err := leakscan.ScanDir(leakscan.Config{}, dir)
+	if err != nil {
+		return fmt.Errorf("re-scanning the corpus at %s: %w", dir, err)
+	}
+	if len(hits) == 0 {
+		return nil
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "the corpus at %s does not pass the scanner, so NOTHING was uploaded and nothing was appended. %d finding(s), each with its rule, file and masked path — never the matched bytes:\n", dir, len(hits))
+	for _, h := range hits {
+		fmt.Fprintf(&b, "  %s\n", h.String())
+	}
+	b.WriteString("This is the second leakscan pass, and it is the one that gates the bytes going up: the corpus on disk has changed since the build that promoted it, or it was built by a binary older than these rules. Re-run `carlos ledger prompts build` and read the refusal it gives.\n")
+	b.WriteString("There is no --force and no --skip-scan: over-withholding is recoverable, publication is not (§6).")
+	return fmt.Errorf("%s", b.String())
+}
+
+// promptsUploadSet is the plan's step 4: every corpus file whose sha is not
+// already recorded as uploaded TO THIS TARGET, in sorted order, plus the bytes
+// they add up to. The manifest is not in it — it is uploaded unconditionally
+// (see the call site).
+//
+// Skipping is safe in exactly one direction. A blob PUT is create-only and
+// content-addressed, so re-uploading one this machine already sent is a no-op
+// at the door, while skipping one it did not send would leave the manifest
+// naming an object nobody has.
+func promptsUploadSet(c *prompts.Corpus, last store.PublishedEntry) ([]string, int) {
+	var names []string
+	spend := len(c.Files[prompts.ManifestFile])
+	for _, name := range c.Names {
+		if last.Files[name] == c.SHAs[name] {
+			continue
+		}
+		names = append(names, name)
+		spend += len(c.Files[name])
+	}
+	return names, spend
+}
+
+// promptsUploadBlob puts one corpus file up and checks the door's own answer
+// against the sha this machine computed. They can only disagree if the bytes
+// on the wire were not the bytes read off disk, and the manifest that is about
+// to be committed to names the local one.
+func promptsUploadBlob(ctx context.Context, sess *apiSession, account, app, name string, body []byte, want string) error {
+	got, err := sess.ledgerBlob(ctx, account, app, prompts.LedgerName, body)
+	if err != nil {
+		return fmt.Errorf("uploading %s: %w — no entry was appended, so whatever did go up is unreferenced; fix the cause and re-run, which re-uploads nothing that already landed", name, err)
+	}
+	if got != want {
+		return fmt.Errorf("uploading %s: the console stored sha %s and these bytes hash to %s — nothing further was uploaded and no entry was appended", name, got, want)
 	}
 	return nil
 }
@@ -3001,14 +3301,18 @@ func (c *promptsCallCap) Gists(ctx context.Context, replies []string) ([]string,
 // vocabulary), but fourteen mostly-zero rows in a terminal is noise an operator
 // stops reading, and the corpus itself is where the honest full vocabulary
 // lives.
-func printPromptsTable(res *prompts.BuildResult) {
-	t := res.Index.Totals
+// It takes the three things it reads rather than a *BuildResult, because the
+// publish prints the same row from a corpus it loaded off disk and a row that
+// disagreed between the two verbs would be a row an operator learns to
+// distrust.
+func printPromptsTable(idx prompts.Index, payload prompts.Payload, dir string) {
+	t := idx.Totals
 	w := tabwriter.NewWriter(stdout, 0, 4, 2, ' ', 0)
 	fmt.Fprintf(w, "sessions\t%d\n", t.Sessions)
 	fmt.Fprintf(w, "prompts\t%d\n", t.Prompts)
 	fmt.Fprintf(w, "summarised\t%d\n", t.Summarised)
 	fmt.Fprintf(w, "redactions\t%d\n", t.Redactions)
-	for _, cat := range sortedNonZeroKeys(res.Payload.Redacted) {
+	for _, cat := range sortedNonZeroKeys(payload.Redacted) {
 		// session-withheld's unit is a SESSION, not a marker, so it is the one
 		// category that does not add into the redactions total above it. Said
 		// plainly here, because a breakdown that sums to more than its own
@@ -3017,19 +3321,19 @@ func printPromptsTable(res *prompts.BuildResult) {
 		if cat == string(redact.SessionWithheld) {
 			unit = " (whole sessions, not in-line markers)"
 		}
-		fmt.Fprintf(w, "  %s\t%d%s\n", cat, res.Payload.Redacted[cat], unit)
+		fmt.Fprintf(w, "  %s\t%d%s\n", cat, payload.Redacted[cat], unit)
 	}
 	fmt.Fprintf(w, "withheld\t%d\n", t.Withheld)
 	fmt.Fprintf(w, "omitted\t%d\n", t.Omitted)
 	fmt.Fprintf(w, "security-reviewed\t%d\n", t.SecurityReviewed)
-	fmt.Fprintf(w, "corpus bytes\t%d in %d file(s)\n", res.Payload.Bytes, res.Payload.Files)
-	if name, size := largestCorpusFile(res.Dir); name != "" {
+	fmt.Fprintf(w, "corpus bytes\t%d in %d file(s)\n", payload.Bytes, payload.Files)
+	if name, size := largestCorpusFile(dir); name != "" {
 		fmt.Fprintf(w, "largest file\t%s (%d bytes)\n", name, size)
 	}
 	// The reader's refusals, by reason. A corpus that silently drops lines is
 	// not a working record; these are the lines it dropped and why.
 	skipped := map[string]int{}
-	for _, row := range res.Index.Sessions {
+	for _, row := range idx.Sessions {
 		for reason, n := range row.Skipped {
 			skipped[reason] += n
 		}

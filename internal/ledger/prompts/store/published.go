@@ -15,20 +15,46 @@ import (
 // duplicated by re-appending the same bytes, because the console door's own
 // idempotency is what actually protects correctness here, not this file.
 type Published struct {
-	Account string           `json:"account"`
-	App     string           `json:"app"`
-	Ledger  string           `json:"ledger"`
 	Entries []PublishedEntry `json:"entries"`
 }
 
-// PublishedEntry is one publish: the manifest's hash (what the chain entry
-// carries) and the sha256 this machine last uploaded for each logical
-// corpus file, so a re-publish can skip re-uploading a blob it already put
-// up (blob addressing means "already uploaded" is exactly "same sha").
+// PublishedEntry is one publish: where it went, the manifest's hash (what the
+// chain entry carries) and the sha256 this machine last uploaded for each
+// logical corpus file, so a re-publish can skip re-uploading a blob it
+// already put up (blob addressing means "already uploaded" is exactly "same
+// sha").
+//
+// The TARGET is part of the entry rather than of the file, and that is the
+// load-bearing detail: blob storage is per app
+// (ledgers/<account>/<app>/<ledger>/blobs/<sha>), so "this sha is already
+// uploaded" is a fact about ONE app's namespace. A record keyed by the
+// machine alone would let a publish to a second app skip a blob that app has
+// never stored, and the entry appended after it would name an object nobody
+// can fetch — the one failure an append-only chain cannot survive.
 type PublishedEntry struct {
 	TS             string            `json:"ts"`
+	Account        string            `json:"account"`
+	App            string            `json:"app"`
+	Ledger         string            `json:"ledger"`
 	ManifestSHA256 string            `json:"manifest_sha256"`
 	Files          map[string]string `json:"files"` // logical name → sha256
+}
+
+// LastFor is the newest entry recorded for one target, or the zero
+// PublishedEntry when this machine has published nothing there. A zero value
+// is the honest answer: it has no Files, so a publish reading it skips
+// nothing and uploads the whole corpus, which is the safe direction (a blob
+// PUT is create-only and idempotent, so re-uploading costs bandwidth, while
+// wrongly skipping costs an entry naming an object that app has never
+// stored).
+func (p Published) LastFor(account, app, name string) PublishedEntry {
+	for i := len(p.Entries) - 1; i >= 0; i-- {
+		e := p.Entries[i]
+		if e.Account == account && e.App == app && e.Ledger == name {
+			return e
+		}
+	}
+	return PublishedEntry{}
 }
 
 func (s *Store) publishedPath() string { return filepath.Join(s.slugDir(), "published.json") }
