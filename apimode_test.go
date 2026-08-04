@@ -4107,3 +4107,190 @@ func TestLedgerUsageListsContributors(t *testing.T) {
 		t.Fatalf("ledgerUsage does not list the contributors sub-verb:\n%s", ledgerUsage)
 	}
 }
+
+// ---- carlos ledger check ---------------------------------------------
+
+// TestRunLedgerCheckExitsNonZeroWhenOwed: a local transcript day with usage
+// that no chain entry covers is real owed work — check must exit non-zero,
+// with the carbon line in the printed table.
+func TestRunLedgerCheckExitsNonZeroWhenOwed(t *testing.T) {
+	if os.Getenv("CARLOS_TEST_LEDGER_CHECK_OWED") == "1" {
+		useTempCredentials(t)
+		clearDeploymentEnv(t)
+		setCarbonSourceEnv(t)
+
+		dir := t.TempDir()
+		yesterday := time.Now().UTC().AddDate(0, 0, -1).Format("2006-01-02")
+		writeCarbonTranscriptLine(t, filepath.Join(dir, "proj", "s1.jsonl"), yesterday, "sess-1", "msg-1", 1000)
+
+		// An empty mux: both ledgers 404 on every request, which is genesis
+		// for both — carbon has no published periods at all, so yesterday's
+		// local usage is unaccrued, and contributors has no head to compare
+		// against (n/a, never owed on its own).
+		ts := httptest.NewServer(http.NewServeMux())
+		defer ts.Close()
+		loginTo(t, ts.URL, "vicky@keymail.dev")
+
+		runLedgerCheck([]string{"-app", "platform", "-account", apiTestAccount, "-transcripts", dir})
+		return
+	}
+
+	cmd := exec.Command(os.Args[0], "-test.run=TestRunLedgerCheckExitsNonZeroWhenOwed", "-test.v")
+	cmd.Env = append(os.Environ(), "CARLOS_TEST_LEDGER_CHECK_OWED=1")
+	out, err := cmd.CombinedOutput()
+	if err == nil {
+		t.Fatalf("check with an unaccrued transcript day exited 0; output:\n%s", out)
+	}
+	if !strings.Contains(string(out), "carbon") {
+		t.Fatalf("output = %s, want the carbon line", out)
+	}
+	if !strings.Contains(string(out), "unaccrued") {
+		t.Fatalf("output = %s, want it to name the unaccrued day(s)", out)
+	}
+}
+
+// TestRunLedgerCheckCleanExitsZero: no local transcript usage at all means
+// nothing is owed regardless of what either chain holds — clean, exit 0.
+func TestRunLedgerCheckCleanExitsZero(t *testing.T) {
+	if os.Getenv("CARLOS_TEST_LEDGER_CHECK_CLEAN") == "1" {
+		useTempCredentials(t)
+		clearDeploymentEnv(t)
+		setCarbonSourceEnv(t)
+
+		dir := t.TempDir() // exists, empty — no local transcript usage at all
+
+		ts := httptest.NewServer(http.NewServeMux())
+		defer ts.Close()
+		loginTo(t, ts.URL, "vicky@keymail.dev")
+
+		runLedgerCheck([]string{"-app", "platform", "-account", apiTestAccount, "-transcripts", dir})
+		return
+	}
+
+	cmd := exec.Command(os.Args[0], "-test.run=TestRunLedgerCheckCleanExitsZero", "-test.v")
+	cmd.Env = append(os.Environ(), "CARLOS_TEST_LEDGER_CHECK_CLEAN=1")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("clean check exited non-zero (%v); output:\n%s", err, out)
+	}
+	if !strings.Contains(string(out), "carbon") {
+		t.Fatalf("output = %s, want the carbon line", out)
+	}
+}
+
+// TestRunLedgerCheckUnknownChainExitsZero: neither a chain that failed
+// verification, an unreachable console, nor a missing console session may
+// ever set the exit code — ruling 21, "unknown is never owed" — but each
+// must render its line unknown, with a reason distinguishing corruption from
+// an unreachable console (the carried review note from Task 1).
+func TestRunLedgerCheckUnknownChainExitsZero(t *testing.T) {
+	if kase := os.Getenv("CARLOS_TEST_LEDGER_CHECK_UNKNOWN"); kase != "" {
+		clearDeploymentEnv(t)
+		switch kase {
+		case "corruption":
+			useTempCredentials(t)
+			setCarbonSourceEnv(t)
+			mux := http.NewServeMux()
+			mux.HandleFunc("GET /api/cli/apps/"+apiTestAccount+"/platform/ledgers/carbon/head", func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(http.StatusInternalServerError)
+				json.NewEncoder(w).Encode(map[string]string{"error": chainVerificationFailedMsg})
+			})
+			ts := httptest.NewServer(mux)
+			defer ts.Close()
+			loginTo(t, ts.URL, "vicky@keymail.dev")
+			runLedgerCheck([]string{"-app", "platform", "-account", apiTestAccount, "-json"})
+		case "network":
+			useTempCredentials(t)
+			setCarbonSourceEnv(t)
+			ts := httptest.NewServer(http.NewServeMux())
+			loginTo(t, ts.URL, "vicky@keymail.dev")
+			ts.Close() // credential now names an address nothing is listening on
+			runLedgerCheck([]string{"-app", "platform", "-account", apiTestAccount, "-json"})
+		case "nosession":
+			// clearDeploymentEnv above plus a fresh, empty credentials file:
+			// no console session at all.
+			useTempCredentials(t)
+			runLedgerCheck([]string{"-app", "platform", "-account", apiTestAccount, "-json"})
+		default:
+			t.Fatalf("unknown case %q", kase)
+		}
+		return
+	}
+
+	wantDetail := map[string]string{
+		"corruption": "chain failed verification",
+		"network":    "console unreachable",
+		"nosession":  "no deployment target configured",
+	}
+	for _, kase := range []string{"corruption", "network", "nosession"} {
+		t.Run(kase, func(t *testing.T) {
+			cmd := exec.Command(os.Args[0], "-test.run=TestRunLedgerCheckUnknownChainExitsZero", "-test.v")
+			cmd.Env = append(os.Environ(), "CARLOS_TEST_LEDGER_CHECK_UNKNOWN="+kase)
+			out, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("check case %s exited non-zero (%v); output:\n%s", kase, err, out)
+			}
+			if !strings.Contains(string(out), `"state":"unknown"`) {
+				t.Fatalf("output = %s, want an unknown line", out)
+			}
+			if !strings.Contains(string(out), wantDetail[kase]) {
+				t.Fatalf("output = %s, want the detail to mention %q", out, wantDetail[kase])
+			}
+		})
+	}
+}
+
+// TestRunLedgerCheckJSONShape: -json emits {"lines":[{"ledger","state",
+// "detail"}, ...]} — the wire shape a script (or the SessionStart hook the
+// spec's /end-session skill installs) reads — and the exit-worthy report
+// underneath it is exactly what an owed carbon day plus an untouched
+// contributors chain should produce.
+func TestRunLedgerCheckJSONShape(t *testing.T) {
+	useTempCredentials(t)
+	clearDeploymentEnv(t)
+	setCarbonSourceEnv(t)
+
+	dir := t.TempDir()
+	yesterday := time.Now().UTC().AddDate(0, 0, -1).Format("2006-01-02")
+	writeCarbonTranscriptLine(t, filepath.Join(dir, "proj", "s1.jsonl"), yesterday, "sess-1", "msg-1", 1000)
+
+	ts := httptest.NewServer(http.NewServeMux())
+	defer ts.Close()
+	loginTo(t, ts.URL, "vicky@keymail.dev")
+
+	var exitCalled bool
+	var exitCode int
+	origExit := ledgerCheckExit
+	ledgerCheckExit = func(code int) { exitCalled = true; exitCode = code }
+	defer func() { ledgerCheckExit = origExit }()
+
+	buf := captureStdout(t)
+	runLedgerCheck([]string{"-app", "platform", "-account", apiTestAccount, "-transcripts", dir, "-json"})
+
+	var report struct {
+		Lines []struct {
+			Ledger string `json:"ledger"`
+			State  string `json:"state"`
+			Detail string `json:"detail"`
+		} `json:"lines"`
+	}
+	if err := json.Unmarshal(buf.Bytes(), &report); err != nil {
+		t.Fatalf("output = %s, not valid JSON: %v", buf.String(), err)
+	}
+	if len(report.Lines) != 2 {
+		t.Fatalf("lines = %+v, want exactly 2 (carbon, contributors)", report.Lines)
+	}
+	byLedger := map[string]string{}
+	for _, l := range report.Lines {
+		byLedger[l.Ledger] = l.State
+	}
+	if byLedger["carbon"] != "owed" {
+		t.Fatalf("carbon state = %q, want owed", byLedger["carbon"])
+	}
+	if byLedger["contributors"] != "n/a" {
+		t.Fatalf("contributors state = %q, want n/a (genesis)", byLedger["contributors"])
+	}
+	if !exitCalled || exitCode != 1 {
+		t.Fatalf("ledgerCheckExit called=%v code=%d, want called with 1 (carbon is owed)", exitCalled, exitCode)
+	}
+}

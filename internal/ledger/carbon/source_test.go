@@ -1,6 +1,7 @@
 package carbon
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -258,5 +259,82 @@ func TestSourceLabelRefusesCorruptSaltFile(t *testing.T) {
 	}
 	if got, err := SourceLabel(); err == nil {
 		t.Fatalf("a corrupt salt file was accepted, giving %q", got)
+	}
+}
+
+// TestPeekSourceLabelNoFileReturnsSentinelWithoutCreatingOne: `carlos ledger
+// check` must be able to ask whether a source label exists yet without the
+// asking itself generating one — PeekSourceLabel's whole reason to exist.
+func TestPeekSourceLabelNoFileReturnsSentinelWithoutCreatingOne(t *testing.T) {
+	path := saltFileIn(t)
+
+	_, err := PeekSourceLabel()
+	if !errors.Is(err, ErrNoSourceLabel) {
+		t.Fatalf("err = %v, want ErrNoSourceLabel", err)
+	}
+	if _, statErr := os.Stat(path); !os.IsNotExist(statErr) {
+		t.Fatal("PeekSourceLabel created the salt file — it must only ever read")
+	}
+}
+
+// TestPeekSourceLabelMatchesSourceLabelOnceOneExists: once a salt file (or
+// an env override) exists, PeekSourceLabel must answer exactly what
+// SourceLabel would — it is a read-only VIEW of the same state, not a
+// second source of truth.
+func TestPeekSourceLabelMatchesSourceLabelOnceOneExists(t *testing.T) {
+	saltFileIn(t)
+	want, err := SourceLabel() // generates the salt file
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := PeekSourceLabel()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != want {
+		t.Fatalf("PeekSourceLabel = %q, want SourceLabel's %q", got, want)
+	}
+
+	// The env override path too.
+	saltFileIn(t)
+	t.Setenv("CARLOS_LEDGER_SOURCE", "bea-foraging")
+	got, err = PeekSourceLabel()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != "bea-foraging" {
+		t.Fatalf("PeekSourceLabel = %q, want the override", got)
+	}
+}
+
+// TestPeekSourceLabelRefusesCorruptOrWorldReadableSaltFileLikeSourceLabel:
+// every OTHER error SourceLabel reports (a corrupt salt, a world-readable
+// one) PeekSourceLabel reports identically — only the "no file yet" case
+// differs between them.
+func TestPeekSourceLabelRefusesCorruptOrWorldReadableSaltFileLikeSourceLabel(t *testing.T) {
+	path := saltFileIn(t)
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("not hex at all\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := PeekSourceLabel(); err == nil {
+		t.Fatalf("a corrupt salt file was accepted, giving %q", got)
+	} else if errors.Is(err, ErrNoSourceLabel) {
+		t.Fatalf("a corrupt salt file was reported as ErrNoSourceLabel — that sentinel means no file at all, not a bad one: %v", err)
+	}
+
+	salt := strings.Repeat("ab", 32)
+	if err := os.WriteFile(path, []byte(salt+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(path, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := PeekSourceLabel(); err == nil {
+		t.Fatalf("a world-readable salt file was accepted, giving %q", got)
+	} else if !strings.Contains(err.Error(), "chmod 600") {
+		t.Fatalf("error %q does not name the fix", err)
 	}
 }

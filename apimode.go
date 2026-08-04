@@ -189,6 +189,18 @@ func notFoundErr() error {
 	return errors.New("not found: check -account and -app, and that your token's address is a member")
 }
 
+// chainVerificationFailedMsg is ledgerStoreError's exact wording
+// (internal/console/apiledger.go) for a 500 caused server-side by
+// errors.Is(err, ledger.ErrChain) — a chain that answered and answered
+// wrong. This client never sees the server's typed error, only the JSON
+// body it sent back, so string-matching that one known message is the only
+// way to bridge the boundary: it lets apiErrorFromBody re-wrap the message
+// with ledger.ErrChain, so every console-API caller downstream (starting
+// with `carlos ledger check`'s unknown-line wording) can tell chain
+// corruption from an unreachable console the same way a direct-Walk caller
+// (ledger verify) already can, via errors.Is.
+const chainVerificationFailedMsg = "this ledger's chain failed verification — its stored bytes do not match what the chain claims"
+
 // apiErrorFromBody turns a non-2xx status and its raw body into an error.
 // The JSON {"error": "..."} shape is tried FIRST, whatever the status code —
 // several doors (promote's unshipped-version 404, rollback's no-history 409)
@@ -201,6 +213,9 @@ func apiErrorFromBody(status int, body []byte) error {
 		Error string `json:"error"`
 	}
 	if json.Unmarshal(body, &e) == nil && e.Error != "" {
+		if e.Error == chainVerificationFailedMsg {
+			return fmt.Errorf("%s: %w", e.Error, ledger.ErrChain)
+		}
 		return errors.New(e.Error)
 	}
 	if status == http.StatusNotFound {

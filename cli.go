@@ -30,6 +30,7 @@ import (
 	"github.com/carlosframework/platform/internal/edge"
 	"github.com/carlosframework/platform/internal/ledger"
 	"github.com/carlosframework/platform/internal/ledger/carbon"
+	"github.com/carlosframework/platform/internal/ledger/check"
 	"github.com/carlosframework/platform/internal/ledger/contributors"
 	"github.com/carlosframework/platform/internal/ledger/milestones"
 	"github.com/carlosframework/platform/internal/ledger/roadmap"
@@ -1237,6 +1238,23 @@ commands:
                                        snapshot but writes nothing; without
                                        -yes, confirms interactively before
                                        appending.
+  check   -app <a> [-account <acct>] [-transcripts <dir>] [-horizon 7]
+                   [-timeout 10s] [-json]
+                                       §5.3's freshness verb: one line per
+                                       ledger this binary knows how to check
+                                       — owed work, not file age. Exits 1
+                                       only when a line is genuinely owed or
+                                       warn; an unreachable console or a
+                                       chain that failed verification renders
+                                       that line unknown and NEVER sets the
+                                       exit code (a nag that fires on a
+                                       flaky console trains people to ignore
+                                       it). -horizon is the local transcript
+                                       prune horizon in days, past which an
+                                       unaccrued carbon day warns rather than
+                                       just owes; -json prints
+                                       {"lines":[{"ledger","state","detail"}]}
+                                       instead of the table.
   verify  -app <a> -account <sqid> -url <https://status-host> <ledger>
                                        walk a PUBLISHED chain over plain
                                        HTTPS and re-hash every entry — needs
@@ -1278,6 +1296,8 @@ func RunLedger(args []string) {
 		RunLedgerCarbon(args[1:])
 	case "contributors":
 		RunLedgerContributors(args[1:])
+	case "check":
+		runLedgerCheck(args[1:])
 	case "verify":
 		runLedgerVerify(args[1:])
 	default:
@@ -2555,6 +2575,195 @@ func runLedgerContributorsAccrue(args []string) {
 		log.Fatalf("ledger contributors accrue: %v", err)
 	}
 	fmt.Fprintf(stdout, "appended %d contributor(s)\n", len(payload.Contributors))
+}
+
+// ---- carlos ledger check ----
+
+// checkLedgerUsage is runLedgerCheck's own usage line — printed on a missing
+// -app, matching every other ledger verb's before-dialing usage refusal.
+const checkLedgerUsage = "usage: carlos ledger check -app <a> [-account <acct>] [-transcripts <dir>] " +
+	"[-horizon 7] [-timeout 10s] [-json]"
+
+// ledgerCheckExit is the process-exit seam runLedgerCheck calls through
+// instead of os.Exit directly, matching the stdout seam above: an in-process
+// test (TestRunLedgerCheckJSONShape) swaps this to inspect the report's
+// exit-worthy shape without killing the test binary. Every subprocess-based
+// test still observes the real process exit code, because the real binary
+// never overrides this var.
+var ledgerCheckExit = os.Exit
+
+// checkUnknownDetail turns a console-API error into the wording the plan's
+// carried review note asks for: a chain that answered and answered wrong
+// reads differently from a console this terminal simply could not reach.
+// errors.Is(err, ledger.ErrChain) works here because apiErrorFromBody
+// re-wraps the console's one known "chain failed verification" message with
+// ledger.ErrChain on the way in (apimode.go) — the one place that
+// server/client boundary is bridged.
+func checkUnknownDetail(err error) string {
+	if errors.Is(err, ledger.ErrChain) {
+		return "chain failed verification — see console logs"
+	}
+	return "console unreachable: " + err.Error()
+}
+
+// ledgerCheckSession resolves this terminal's console session the same way
+// ledgerAPISession does, but RETURNS a failure instead of log.Fatal-ing on
+// one. check's whole point is to report what it knows, and a console this
+// terminal cannot reach is not a reason to demand a login before it can even
+// say "unknown" — every other ledger verb writes, and a write with no
+// session is meaningless; check only reads, and "no session" is itself an
+// answerable line.
+func ledgerCheckSession(consoleFlag string) (*apiSession, error) {
+	sess, err := resolveMode(consoleFlag)
+	if err != nil {
+		return nil, err
+	}
+	if sess == nil {
+		return nil, errors.New("carlos ledger always goes through the console API — no bucket credentials in a terminal " +
+			"(spec §2.3); run carlos auth login -console <url>, or unset CARLOS_DEPLOYMENT_BUCKET/CARLOS_DEPLOYMENT_DIR")
+	}
+	return sess, nil
+}
+
+// checkCarbonLine is check's carbon check.Line producer: resolve the source
+// label READ-ONLY (carbon.PeekSourceLabel, never carbon.SourceLabel — check
+// reports and never mutates; generating a salt file just because someone ran
+// `check` would be a side effect nobody asked for), scan the whole chain the
+// same way accrue does, scan local transcripts for usage days, and hand
+// everything to check.Carbon. Any failure along the way becomes
+// check.StateUnknown — check.Carbon itself is only ever reached once every
+// input it needs is known good, so it can never itself return unknown.
+func checkCarbonLine(ctx context.Context, sess *apiSession, sessErr error, account, app, transcriptsFlag string, horizonDays int) check.Line {
+	if sessErr != nil {
+		return check.Line{Ledger: carbonLedgerName, State: check.StateUnknown, Detail: sessErr.Error()}
+	}
+
+	src, err := carbon.PeekSourceLabel()
+	if err != nil {
+		if errors.Is(err, carbon.ErrNoSourceLabel) {
+			return check.Line{Ledger: carbonLedgerName, State: check.StateUnknown,
+				Detail: "no source label yet — run carlos ledger carbon accrue once"}
+		}
+		return check.Line{Ledger: carbonLedgerName, State: check.StateUnknown, Detail: err.Error()}
+	}
+
+	var steps []ledger.Step
+	if err := sess.ledgerScan(ctx, account, app, carbonLedgerName, carbon.MaxChainWalk, func(s ledger.Step) error {
+		steps = append(steps, s)
+		return nil
+	}); err != nil {
+		return check.Line{Ledger: carbonLedgerName, State: check.StateUnknown, Detail: checkUnknownDetail(err)}
+	}
+	covered, err := carbon.Periods(steps, src)
+	if err != nil {
+		return check.Line{Ledger: carbonLedgerName, State: check.StateUnknown, Detail: checkUnknownDetail(err)}
+	}
+
+	root := transcriptsFlag
+	if root == "" {
+		r, err := carbon.DefaultRoot()
+		if err != nil {
+			return check.Line{Ledger: carbonLedgerName, State: check.StateUnknown, Detail: err.Error()}
+		}
+		root = r
+	}
+	today := time.Now().UTC().Format("2006-01-02")
+	todayEnd, err := carbonDayEnd(today)
+	if err != nil {
+		return check.Line{Ledger: carbonLedgerName, State: check.StateUnknown, Detail: err.Error()}
+	}
+	// From the zero Time: check has no watermark of its own to bound from —
+	// unlike accrue's routine case, it must see every local usage day still
+	// on the machine to know what is unaccrued, the same as accrue's own
+	// genesis scan does.
+	scan, err := carbon.ScanTranscripts(ctx, root, time.Time{}, todayEnd)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return check.Line{Ledger: carbonLedgerName, State: check.StateUnknown,
+				Detail: fmt.Sprintf("no transcript directory at %s — point -transcripts at this machine's ~/.claude/projects, or set $CLAUDE_PROJECTS_DIR", root)}
+		}
+		return check.Line{Ledger: carbonLedgerName, State: check.StateUnknown, Detail: err.Error()}
+	}
+
+	return check.Carbon(src, scan.DaysWithUsage(), covered, today, horizonDays)
+}
+
+// checkContributorsLine is check's contributors check.Line producer: peek
+// the head entry only (limit=1 — the same shape runLedgerContributorsAccrue
+// itself reads, never a whole-chain walk) and hand its updated_at to
+// check.Contributors, which never returns owed or warn (§3.2). Genesis (no
+// head yet) and any read/parse failure both reach a Line — genesis through
+// check.Contributors' own zero-Time case (StateNA, not unknown: "nothing
+// published yet" is a known, answerable fact), everything else as
+// StateUnknown.
+func checkContributorsLine(ctx context.Context, sess *apiSession, sessErr error, account, app string) check.Line {
+	if sessErr != nil {
+		return check.Line{Ledger: contributorsLedgerName, State: check.StateUnknown, Detail: sessErr.Error()}
+	}
+
+	page, err := sess.ledgerEntries(ctx, account, app, contributorsLedgerName, ledger.Cursor{}, 1)
+	if err != nil {
+		if errors.Is(err, errNoLedgerHead) {
+			return check.Contributors(time.Time{}, time.Now())
+		}
+		return check.Line{Ledger: contributorsLedgerName, State: check.StateUnknown, Detail: checkUnknownDetail(err)}
+	}
+	if len(page.Entries) == 0 {
+		return check.Contributors(time.Time{}, time.Now())
+	}
+	payload, err := contributors.ParsePayload(page.Entries[0].Entry.Payload)
+	if err != nil {
+		return check.Line{Ledger: contributorsLedgerName, State: check.StateUnknown, Detail: err.Error()}
+	}
+	updatedAt, err := time.Parse(time.RFC3339, payload.UpdatedAt)
+	if err != nil {
+		return check.Line{Ledger: contributorsLedgerName, State: check.StateUnknown, Detail: err.Error()}
+	}
+	return check.Contributors(updatedAt, time.Now())
+}
+
+// runLedgerCheck is §5.3's freshness verb: one line per ledger this binary
+// knows how to check, exit 1 only when a line names REAL owed work. Unlike
+// every other ledger verb, a console session failure here is not fatal — it
+// renders both lines unknown, with the reason, and check still exits 0
+// (ruling 21: unknown is never owed, so a flaky console must never train an
+// operator to ignore the exit code).
+func runLedgerCheck(args []string) {
+	fs := flag.NewFlagSet("ledger check", flag.ExitOnError)
+	app := fs.String("app", "", "app name")
+	acctRaw := ledgerAccountFlag(fs)
+	transcripts := fs.String("transcripts", "", "local transcript root (default: $CLAUDE_PROJECTS_DIR, else ~/.claude/projects)")
+	horizon := fs.Int("horizon", carbon.PruneHorizonDays, "days before the oldest unaccrued carbon day counts as past the local prune horizon (warn, not just owed)")
+	timeout := fs.Duration("timeout", 10*time.Second, "how long to wait on the console before rendering a line unknown")
+	jsonOut := fs.Bool("json", false, `print the report as JSON ({"lines":[{"ledger","state","detail"}]}) instead of a table`)
+	consoleFlag := fs.String("console", "", "console origin to check through (default: the only logged-in one)")
+	fs.Parse(args)
+	if *app == "" {
+		log.Fatal(checkLedgerUsage)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), *timeout)
+	defer cancel()
+
+	sess, sessErr := ledgerCheckSession(*consoleFlag)
+
+	var report check.Report
+	report.Add(checkCarbonLine(ctx, sess, sessErr, *acctRaw, *app, *transcripts, *horizon))
+	report.Add(checkContributorsLine(ctx, sess, sessErr, *acctRaw, *app))
+
+	var werr error
+	if *jsonOut {
+		werr = report.WriteJSON(stdout)
+	} else {
+		werr = report.Write(stdout)
+	}
+	if werr != nil {
+		log.Fatalf("ledger check: %v", werr)
+	}
+
+	if report.Owed() {
+		ledgerCheckExit(1)
+	}
 }
 
 // runLedgerVerify never calls resolveMode/ledgerAPISession — verifying a

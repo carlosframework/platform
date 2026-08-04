@@ -3,6 +3,7 @@ package carbon
 import (
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -97,22 +98,68 @@ func SourceLabel() (string, error) {
 		// use it. Refuse in the same spirit as the corrupt-salt refusal —
 		// loudly, naming the file and the fix — rather than silently
 		// deriving a public label from a secret anyone on the box can read.
-		if fi, serr := os.Stat(path); serr != nil {
-			return "", fmt.Errorf("carbon: %s: %w", path, serr)
-		} else if perm := fi.Mode().Perm(); perm != 0o600 {
-			return "", fmt.Errorf("carbon: %s is mode %04o, want 0600 — this salt is a secret whose only job is to make a public label reveal nothing; run: chmod 600 %s", path, perm, path)
-		}
-		salt := strings.TrimSpace(string(raw))
-		if !saltRe.MatchString(salt) {
-			return "", fmt.Errorf("carbon: %s does not hold a %d-byte hex salt — refusing to guess a replacement, which would silently split this machine's published history; move it aside deliberately if the label is meant to change", path, saltBytes)
-		}
-		return status.Label(salt), nil
+		return validateSaltFile(path, raw)
 	case os.IsNotExist(err):
 		salt, err := newSalt(path)
 		if err != nil {
 			return "", err
 		}
 		return status.Label(salt), nil
+	default:
+		return "", fmt.Errorf("carbon: reading %s: %w", path, err)
+	}
+}
+
+// validateSaltFile checks an on-disk salt file's permissions and shape and
+// derives the label it holds — the "file exists" half SourceLabel and
+// PeekSourceLabel share byte-for-byte; only what happens when the file does
+// NOT exist differs between them.
+func validateSaltFile(path string, raw []byte) (string, error) {
+	if fi, serr := os.Stat(path); serr != nil {
+		return "", fmt.Errorf("carbon: %s: %w", path, serr)
+	} else if perm := fi.Mode().Perm(); perm != 0o600 {
+		return "", fmt.Errorf("carbon: %s is mode %04o, want 0600 — this salt is a secret whose only job is to make a public label reveal nothing; run: chmod 600 %s", path, perm, path)
+	}
+	salt := strings.TrimSpace(string(raw))
+	if !saltRe.MatchString(salt) {
+		return "", fmt.Errorf("carbon: %s does not hold a %d-byte hex salt — refusing to guess a replacement, which would silently split this machine's published history; move it aside deliberately if the label is meant to change", path, saltBytes)
+	}
+	return status.Label(salt), nil
+}
+
+// ErrNoSourceLabel is PeekSourceLabel's answer when no salt file exists yet
+// and none was generated — the read-only counterpart to SourceLabel's
+// generate-on-first-use default.
+var ErrNoSourceLabel = errors.New("carbon: no source label yet")
+
+// PeekSourceLabel is SourceLabel's read-only twin: it resolves
+// $CARLOS_LEDGER_SOURCE and an existing, valid salt file exactly as
+// SourceLabel does, with exactly the same errors for exactly the same
+// reasons — but where SourceLabel generates a fresh salt file on first use,
+// PeekSourceLabel returns ErrNoSourceLabel instead and touches no state at
+// all. `carlos ledger check` is a reporting tool: it must be able to ask
+// "does this machine have a source label yet" without the asking itself
+// creating one — generating a salt file as a side effect of a status check
+// nobody asked to mutate anything would be exactly the surprise the salt's
+// own doc comment warns about.
+func PeekSourceLabel() (string, error) {
+	if lbl := strings.TrimSpace(os.Getenv(saltLabelEnv)); lbl != "" {
+		if !labelRe.MatchString(lbl) || len(lbl) > MaxSourceLabel {
+			return "", fmt.Errorf("carbon: %s=%q is not a name-pair label like ada-stargazing", saltLabelEnv, lbl)
+		}
+		return lbl, nil
+	}
+
+	path, err := SourceFile()
+	if err != nil {
+		return "", err
+	}
+	raw, err := os.ReadFile(path)
+	switch {
+	case err == nil:
+		return validateSaltFile(path, raw)
+	case os.IsNotExist(err):
+		return "", ErrNoSourceLabel
 	default:
 		return "", fmt.Errorf("carbon: reading %s: %w", path, err)
 	}
