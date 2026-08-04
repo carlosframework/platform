@@ -15,10 +15,14 @@
 # nothing important — the exact inverse of a transparency ledger.
 # TestCrownJewelListHasNoComponentNameTerms guards this rule mechanically.
 #
-# Every term here already appears in this public repo's own code or docs —
-# verified by grep, term by term, as part of the Task 4 review (see the
-# task's report for the per-term citation). Nothing below is itself a secret;
-# each names WHERE a secret lives, not the secret's value.
+# CONDITION ON INCLUSION: every term below must already appear in this
+# repo's own code or docs before it is added — verified by grep, term by
+# term, as part of the Task 4 review (see the task's report for the
+# per-term citation). This is a rule about what may be ADDED, not a claim
+# about who can currently read this repository (carlosframework/platform is
+# private today; the condition holds regardless of that, and would still
+# hold if the repo's visibility ever changed). Nothing below is itself a
+# secret; each names WHERE a secret lives, not the secret's value.
 
 # Release signing key: the env vars that hold and verify it
 # (internal/release/release.go, signer.go, grant.go; internal/edge/edge.go;

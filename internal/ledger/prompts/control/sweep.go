@@ -18,8 +18,17 @@ import (
 // the fail-closed-on-a-typo posture those two need does not apply here — a
 // malformed line in a reviewed file is a review-time defect, not a
 // publish-time one.
+//
+// Duplicate lines ARE deduplicated, silently, rather than erroring or being
+// counted twice. A duplicated term is not a typo worth failing a review over,
+// but Sweep counts DISTINCT terms — a term that reached this slice twice
+// would count as two "different" terms toward the threshold and lower the
+// real bar without anyone intending it (a 3-term threshold effectively
+// becoming 2 if one term is accidentally pasted in twice). Deduplicating here
+// keeps ParseTerms's output honest about how many real terms it holds.
 func ParseTerms(r io.Reader) ([]string, error) {
 	var out []string
+	seen := make(map[string]bool)
 	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 0, 64*1024), 1<<20)
 	for sc.Scan() {
@@ -27,6 +36,10 @@ func ParseTerms(r io.Reader) ([]string, error) {
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
+		if seen[line] {
+			continue
+		}
+		seen[line] = true
 		out = append(out, line)
 	}
 	if err := sc.Err(); err != nil {
@@ -55,6 +68,16 @@ func sessionIDFromPath(path string) string {
 	return strings.TrimSuffix(base, filepath.Ext(base))
 }
 
+// DefaultThreshold is §6.3's deliberately conservative bar: 3 distinct
+// crown-jewel terms. Sweep falls back to it whenever threshold <= 0, the
+// same "<= 0 means the default" convention transcript.Discover uses for
+// max — because a caller's zero-valued struct field (Task 6's
+// BuildOpts.Threshold defaults to Go's zero value, 0, unless explicitly
+// set) must never silently mean "flag every path": with the raw len(hit) >=
+// threshold test, threshold 0 flags every session that contains zero of the
+// listed terms too, which is every session on the machine.
+const DefaultThreshold = 3
+
 // Sweep is §6.3's mandatory centralised-service check. It scores the RAW
 // transcript bytes, not the published material — the hazard §6.3 names is
 // the narrative, and the narrative lives in the session the contributor
@@ -72,6 +95,9 @@ func sessionIDFromPath(path string) string {
 // to catch a session that touches several different pieces of the platform's
 // own defences at once.
 func Sweep(terms []string, paths []string, threshold int) ([]Flag, error) {
+	if threshold <= 0 {
+		threshold = DefaultThreshold
+	}
 	var out []Flag
 	for _, path := range paths {
 		data, err := os.ReadFile(path)

@@ -10,6 +10,14 @@ const idA = "aaaaaaaa-0000-0000-0000-000000000001"
 const idB = "bbbbbbbb-0000-0000-0000-000000000002"
 const idC = "cccccccc-0000-0000-0000-000000000003"
 
+// idAgent is a REAL subagent transcript basename shape — observed on a live
+// machine at internal/ledger/prompts/transcript's own subagents/ walk target
+// (17 lowercase hex characters after "agent-"). 92%+ of files on a real
+// ~/.claude/projects tree are this shape, not a UUID: transcript.Discover
+// deliberately walks into <session>/subagents/*.jsonl, and a sessions-file
+// parser that only accepted UUIDs could never dispose one of them.
+const idAgent = "agent-a2ec7bbf8b7cac75c"
+
 func TestParseSessionsAcceptsAllThreeVerbs(t *testing.T) {
 	in := strings.Join([]string{
 		"withhold " + idA + " security",
@@ -76,6 +84,47 @@ func TestParseSessionsRejectsMalformedSessionID(t *testing.T) {
 	_, err := ParseSessions(strings.NewReader("omit not-a-uuid"))
 	if err == nil {
 		t.Fatal("want error for malformed session id, got nil")
+	}
+}
+
+// TestParseSessionsAcceptsSubagentSessionID is the CRITICAL fix: a real
+// subagent transcript's basename ("agent-<hex>", not a UUID) must be
+// dispositionable, or every one of the 92%+ of files that are subagent
+// transcripts is permanently Undisposed and BuildCorpus fails closed
+// forever, with §6.3's withhold/omit/reviewed escape hatch unreachable for
+// almost the whole corpus.
+func TestParseSessionsAcceptsSubagentSessionID(t *testing.T) {
+	for _, line := range []string{
+		"withhold " + idAgent + " security",
+		"omit " + idAgent,
+		"reviewed " + idAgent + " checked the published turns",
+	} {
+		ctl, err := ParseSessions(strings.NewReader(line))
+		if err != nil {
+			t.Fatalf("ParseSessions(%q): %v", line, err)
+		}
+		if _, ok := ctl[idAgent]; !ok {
+			t.Fatalf("ParseSessions(%q) = %+v, want an entry for %s", line, ctl, idAgent)
+		}
+	}
+}
+
+// TestParseSessionsRejectsWithholdWithTrailingFields is IMPORTANT fix 2:
+// withhold used to fold any field past the reason into Note, so a run-on
+// line — two dispositions concatenated by a missing newline, or a
+// same-line "comment" this parser does not actually treat as a comment —
+// parsed clean and silently dropped whatever followed the reason. Both
+// shapes must now error.
+func TestParseSessionsRejectsWithholdWithTrailingFields(t *testing.T) {
+	cases := map[string]string{
+		"joined-line (two dispositions on one line)": "withhold " + idA + " security omit " + idB,
+		"trailing same-line comment":                 "withhold " + idA + " security # why this was withheld",
+	}
+	for name, in := range cases {
+		ctl, err := ParseSessions(strings.NewReader(in))
+		if err == nil {
+			t.Errorf("%s: ParseSessions(%q) = %+v, want error", name, in, ctl)
+		}
 	}
 }
 

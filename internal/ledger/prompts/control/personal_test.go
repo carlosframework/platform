@@ -46,6 +46,22 @@ func TestParsePersonalRejectsAnEmptyEntry(t *testing.T) {
 	}
 }
 
+// TestParsePersonalRejectsAnEmptyMatchingPattern is IMPORTANT fix 3: a
+// pattern like /(a)?/ compiles fine (it is not "//"), but it CAN match zero
+// characters, and redact.personalEntryRules silently drops any pattern rule
+// that matches "" rather than let it mark every offset in every string.
+// Without this check the contributor's budget entry parses clean, compiles
+// clean, and then vanishes at redaction time with no error and no count —
+// the exact silent-leak shape ParsePersonal exists to prevent.
+func TestParsePersonalRejectsAnEmptyMatchingPattern(t *testing.T) {
+	for _, line := range []string{"/(a)?/", "/x*/", "/(foo)?/"} {
+		_, err := ParsePersonal(strings.NewReader(line))
+		if err == nil {
+			t.Errorf("ParsePersonal(%q): want error for an empty-matching pattern, got nil", line)
+		}
+	}
+}
+
 func TestParsePersonalRejectsLabelKeywordCollision(t *testing.T) {
 	// "token" is one of redact's labelKeywords (a kv-secret field name); a
 	// personal entry of "token" would defeat {"token":"..."} redaction. This

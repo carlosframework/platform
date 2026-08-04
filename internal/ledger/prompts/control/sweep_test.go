@@ -3,6 +3,7 @@ package control
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -124,5 +125,73 @@ func TestUndisposedAcceptsOmitAsADisposition(t *testing.T) {
 	got := Undisposed(flags, ctl)
 	if len(got) != 0 {
 		t.Fatalf("Undisposed = %+v, want empty (omit is a valid disposition)", got)
+	}
+}
+
+// TestSubagentTranscriptFlagCanBeDisposed is the end-to-end proof for
+// CRITICAL fix 1: a REAL subagent transcript basename ("agent-<hex>", the
+// shape 92%+ of a real tree's files actually have) gets flagged by Sweep and
+// can then be cleared by a sessions-file disposition — before the id-shape
+// fix, ParseSessions would have rejected every line naming this id, making
+// the session permanently Undisposed regardless of what the contributor
+// wrote.
+func TestSubagentTranscriptFlagCanBeDisposed(t *testing.T) {
+	dir := t.TempDir()
+	path := writeFixtureTranscript(t, dir, idAgent, `alpha beta gamma`)
+
+	flags, err := Sweep([]string{"alpha", "beta", "gamma"}, []string{path}, 3)
+	if err != nil {
+		t.Fatalf("Sweep: %v", err)
+	}
+	if len(flags) != 1 || flags[0].SessionID != idAgent {
+		t.Fatalf("Sweep = %+v, want one flag for %s", flags, idAgent)
+	}
+
+	ctl, err := ParseSessions(strings.NewReader("withhold " + idAgent + " security"))
+	if err != nil {
+		t.Fatalf("ParseSessions: %v", err)
+	}
+	if got := Undisposed(flags, ctl); len(got) != 0 {
+		t.Fatalf("Undisposed = %+v, want empty — the withhold line should have disposed it", got)
+	}
+}
+
+// TestSweepThresholdZeroOrNegativeUsesDefault is IMPORTANT fix 4:
+// threshold <= 0 must fall back to DefaultThreshold, not flag every path
+// that contains zero of the listed terms (len(hit) >= 0 is always true).
+// This matters because Task 6's BuildOpts.Threshold zero-values to 0 unless
+// explicitly set.
+func TestSweepThresholdZeroOrNegativeUsesDefault(t *testing.T) {
+	dir := t.TempDir()
+	// Only 2 distinct terms present — below DefaultThreshold (3), so a
+	// caller passing 0 or a negative number must NOT get a flag.
+	path := writeFixtureTranscript(t, dir, idA, `alpha beta`)
+
+	for _, threshold := range []int{0, -1, -100} {
+		flags, err := Sweep([]string{"alpha", "beta", "gamma"}, []string{path}, threshold)
+		if err != nil {
+			t.Fatalf("Sweep(threshold=%d): %v", threshold, err)
+		}
+		if len(flags) != 0 {
+			t.Errorf("Sweep(threshold=%d) = %+v, want no flags (default threshold is %d, only 2 distinct terms present)",
+				threshold, flags, DefaultThreshold)
+		}
+	}
+}
+
+func TestParseTermsDedupesDuplicateLines(t *testing.T) {
+	in := "alpha\nbeta\nalpha\n# comment\nbeta\ngamma\n"
+	terms, err := ParseTerms(strings.NewReader(in))
+	if err != nil {
+		t.Fatalf("ParseTerms: %v", err)
+	}
+	want := []string{"alpha", "beta", "gamma"}
+	if len(terms) != len(want) {
+		t.Fatalf("ParseTerms = %v, want %v (a duplicated line must not silently lower Sweep's effective threshold)", terms, want)
+	}
+	for i, term := range want {
+		if terms[i] != term {
+			t.Errorf("terms[%d] = %q, want %q", i, terms[i], term)
+		}
 	}
 }

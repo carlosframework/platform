@@ -72,8 +72,28 @@ func ParsePersonal(r io.Reader) (Personal, error) {
 		}
 		e := redact.ParsePersonalEntry(line)
 		if e.IsPattern {
-			if _, err := regexp.Compile(`(?i)(?:` + e.Pattern() + `)`); err != nil {
+			re, err := regexp.Compile(`(?i)(?:` + e.Pattern() + `)`)
+			if err != nil {
 				return Personal{}, fmt.Errorf("control: personal line %d: pattern %q does not compile: %w", n, line, err)
+			}
+			// An empty-MATCHING pattern (e.g. /(a)?/) compiles fine but is not
+			// the same failure as "//" — it isn't a bare empty pattern, it's a
+			// pattern that CAN match zero characters. redact's own
+			// personalEntryRules silently drops any pattern rule that matches
+			// "" (re.MatchString("")), on the grounds that a pattern matching
+			// every offset in every string is not a redaction. That drop is
+			// SILENT: the contributor's budget entry compiles, the literal rule
+			// alone survives, and the pattern half vanishes with no error and
+			// no published count — and because leakscan's literal for a `/re/`
+			// entry is the slashed or unslashed TEXT, not the pattern's
+			// semantics, it cannot catch what the vanished rule would have.
+			// Reject here, same as "//": both are patterns that promise
+			// redaction and deliver none.
+			if re.MatchString("") {
+				return Personal{}, fmt.Errorf("control: personal line %d: pattern %q matches the empty string — "+
+					"redact silently drops an empty-matching pattern rule rather than publish every offset in every "+
+					"string, so this entry's pattern half would redact nothing and count nothing; "+
+					"use a pattern that requires at least one character", n, line)
 			}
 		}
 		p.Entries = append(p.Entries, e)

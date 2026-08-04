@@ -72,12 +72,26 @@ type Control struct {
 	Note   string // set only for ModeReviewed
 }
 
-// sessionIDRe is a Claude Code transcript id: the file's basename, which is
-// always a UUID (see transcript.Session.ID — "the file's basename"). A line
-// naming anything else is not a session this machine could ever have, and
-// STRICT means catching that at parse time rather than at the sweep, where a
-// typo'd id would silently fail to match any flagged session and publish it.
-var sessionIDRe = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+// sessionIDRe is a Claude Code transcript id: the file's basename
+// (transcript.Session.ID — "the file's basename"). There are TWO real
+// shapes on disk, not one: a top-level session is a UUID
+// (aaaaaaaa-0000-0000-0000-000000000001), but 92%+ of files on a real
+// machine are subagent transcripts under <session>/subagents/*.jsonl —
+// transcript.Discover deliberately walks into that directory — and their
+// basenames are `agent-<hex>` (observed on real trees as 17 lowercase hex
+// characters after the prefix; `{6,}` here is a floor, not a pin, so a
+// length change upstream does not need a code change here).
+//
+// This is a SHAPE check, not an existence check: it catches a typo'd or
+// hand-invented id at parse time (a `#` swapped for nothing, a truncated
+// paste), which is cheap to do here and expensive to debug at the sweep.
+// It does NOT and cannot confirm the id names a session this machine
+// actually has — that requires the discovered session list, which this
+// package never reads (§3.3: control parses files, it doesn't walk
+// transcripts). Whether a well-shaped id matches no real session is Task 6's
+// problem, at the point it has both the sessions file and Discover's output
+// in hand.
+var sessionIDRe = regexp.MustCompile(`^(?:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|agent-[0-9a-f]{6,})$`)
 
 // ParseSessions is STRICT: an unrecognised verb, an unknown reason, a
 // withhold with no reason, a duplicate id, or a malformed session id is a
@@ -129,8 +143,15 @@ func ParseSessions(r io.Reader) (map[string]Control, error) {
 				return nil, fmt.Errorf("control: sessions line %d: %q is not a recognised reason — want one of %s", n, fields[2], reasonList())
 			}
 			c.Reason = reason
+			// "withhold <id> <reason>" carries NO note (§6.3: "tombstone: date,
+			// prompt count, reason — no content"). A trailing field used to be
+			// folded into Note, which meant a second line concatenated onto
+			// this one by a missing newline — "withhold X security omit Y" —
+			// parsed clean, silently swallowed "omit Y", and published Y in
+			// full. Extra fields here are an error, exactly like omit's.
 			if len(fields) > 3 {
-				c.Note = strings.Join(fields[3:], " ")
+				return nil, fmt.Errorf("control: sessions line %d: withhold %s takes no fields after the reason — got %q; "+
+					"a run-on line (e.g. two dispositions joined onto one line) silently drops the extra id from this file", n, id, strings.Join(fields[3:], " "))
 			}
 		case ModeOmit:
 			// "omit <id> leaves only the aggregate omitted count" — no reason,
