@@ -445,20 +445,33 @@ func (s *Server) handleAPITrashApp(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, http.StatusBadGateway, "could not write the trash marker — nothing was deleted; try again")
 		return
 	}
-	// Re-read, because TrashApp is create-only: an app already in the trash
-	// keeps its ORIGINAL clock, and the caller must be told the deadline that
-	// actually applies rather than the one this request would have set. A
-	// marker that cannot be re-read is not worth failing over — it is
-	// WRITTEN, the app is trashed — so the answer falls back to this
-	// request's own clock, which is right in every case but the idempotent
-	// re-trash.
-	deletedAt := now
+	// Re-read, because TrashApp is create-only: an app already in the trash —
+	// trashed headless, or by a racing request — keeps its ORIGINAL clock,
+	// and that marker is the ONLY clock in this feature. The auto-purge pass
+	// destroys at the marker's DeletedAt + TrashCooloff, so a window invented
+	// here would over-promise the deadline, and a row stamped with this
+	// request's time would never self-heal: materialize's trash case
+	// short-circuits on an already-trashed row, and TrashAppRow is guarded by
+	// deleted_at = 0.
+	//
+	// So a marker that cannot be re-read is a 502 with NOTHING written to the
+	// row. The marker is on disk either way — the app IS trashed — and the
+	// retry takes the idempotent path and reads the true window out of it.
+	// Answering "trashed, until <a date nobody will honour>" is the one
+	// outcome a deletion feature must not produce.
 	tomb, err := release.ReadAppTombstone(ctx, s.cfg.Releases, acct.Sqid, app)
-	if err != nil {
-		log.Printf("console: api trash %s/%s: re-read marker: %v", acct.Sqid, app, err)
-	} else if tomb != nil {
-		deletedAt = tomb.DeletedAt
+	if err != nil || tomb == nil {
+		if err != nil {
+			log.Printf("console: api trash %s/%s: re-read marker: %v", acct.Sqid, app, err)
+		} else {
+			// Written and already gone: a restore raced this trash. Same
+			// answer — this request cannot say what the window is.
+			log.Printf("console: api trash %s/%s: marker vanished between write and read", acct.Sqid, app)
+		}
+		jsonError(w, http.StatusBadGateway, "could not confirm the trash window — try again")
+		return
 	}
+	deletedAt := tomb.DeletedAt
 	if err := s.store.TrashAppRow(acct.ID, app, deletedAt); err != nil {
 		log.Printf("console: api trash row %s/%s: %v", acct.Sqid, app, err)
 		jsonError(w, http.StatusInternalServerError,
