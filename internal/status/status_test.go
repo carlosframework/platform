@@ -215,6 +215,64 @@ func TestWriteBoxRetriesOnceOnCASConflict(t *testing.T) {
 	}
 }
 
+// ---- Task 5: raw Metrics block (private to the bucket) --------------------
+
+// TestCollectBoxCarriesRawMetrics proves CollectBox attaches an unbanded
+// Metrics block straight through from Probes when the six fields are known —
+// the one deliberate exception to this package's band-everything rule (see
+// snapshot.go's package doc).
+func TestCollectBoxCarriesRawMetrics(t *testing.T) {
+	mt, ma, df := int64(4056547328), int64(2028273664), int64(9999999)
+	l1 := 0.42
+	b := status.CollectBox(nil, status.Probes{
+		MachineID: "m", MemTotalBytes: &mt, MemAvailBytes: &ma, Load1: &l1, DiskFreeBytes: &df,
+		Release: "abc1234", Tunnel: "connected",
+	}, time.Now())
+	m := b.Metrics
+	if m == nil || *m.MemTotalBytes != mt || *m.Load1 != l1 || m.Release != "abc1234" || m.Tunnel != "connected" {
+		t.Fatalf("metrics block wrong: %+v", m)
+	}
+}
+
+// TestCollectBoxOmitsMetricsWhenAllUnknown proves the all-unknown case
+// really omits the block rather than attaching an empty-but-present
+// BoxMetrics{} — the same "unknown stays absent" rule every other Box field
+// follows, and what makes an old parser's absent-key shape and a
+// can't-answer box's shape identical on the wire.
+func TestCollectBoxOmitsMetricsWhenAllUnknown(t *testing.T) {
+	b := status.CollectBox(nil, status.Probes{MachineID: "m"}, time.Now())
+	if b.Metrics != nil {
+		t.Fatalf("metrics block should be nil when nothing is known, got %+v", b.Metrics)
+	}
+}
+
+// TestBoxBackCompatParse: yesterday's Box shape (no metrics key) must parse
+// today, and a FUTURE box's unknown keys (inside or alongside metrics) must
+// not break today's parse either — additive wire shape, per CLAUDE.md's
+// "consumer = everything that PARSES the shape" rule.
+func TestBoxBackCompatParse(t *testing.T) {
+	yesterday := []byte(`{"generated_at":"2026-08-03T10:00:00Z","label":"ada-stargazing",
+		"routes":{"static":1,"resident":2,"hibernating":3,"awake":null,"asleep":null},
+		"load":"comfortable","capacity":"plenty",
+		"replication":{"healthy":true,"lag_seconds":5},
+		"adoption_running":true,"expired_canaries":0}`)
+	var b status.Box
+	if err := json.Unmarshal(yesterday, &b); err != nil {
+		t.Fatalf("yesterday's shape failed to parse: %v", err)
+	}
+	if b.Metrics != nil {
+		t.Fatal("absent metrics must decode as nil, not zero-value")
+	}
+	tomorrow := []byte(`{"generated_at":"2026-08-05T10:00:00Z","label":"ada-stargazing",
+		"routes":{"static":0,"resident":0,"hibernating":0,"awake":null,"asleep":null},
+		"load":null,"capacity":null,"replication":{"healthy":null,"lag_seconds":null},
+		"adoption_running":null,"expired_canaries":null,
+		"metrics":{"mem_total_bytes":1,"some_future_field":true}}`)
+	if err := json.Unmarshal(tomorrow, &b); err != nil {
+		t.Fatalf("tomorrow's shape failed to parse: %v", err)
+	}
+}
+
 // ---- Task 3: fleet merge + publisher --------------------------------------
 
 // teststore is a fresh DirStore over a scratch directory — every fleet test
