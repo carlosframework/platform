@@ -138,6 +138,13 @@ type Config struct {
 	// point-your-DNS-here guidance. nil is legal: guidance then says
 	// "this deployment's edge IP" instead of inventing an address.
 	EdgeIPs []string
+	// SecretsPub is the deployment's CARLOS_SECRETS_PUBKEY, served (never
+	// used) by the CLI config door so `carlos secrets set` can seal
+	// client-side with `carlos auth login` alone. Public material by
+	// design — it only encrypts; the console cannot decrypt anything with
+	// or without it. Optional: "" omits the field from the API response
+	// and the CLI falls back to requiring the env var.
+	SecretsPub string
 }
 
 // Server is the console's http.Handler.
