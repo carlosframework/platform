@@ -180,6 +180,13 @@ func (b bufferedConn) Read(p []byte) (int, error) { return b.r.Read(p) }
 // Dial performs the registration handshake and returns the raw conn, ready to
 // serve h2 on. https URLs use real TLS (the edge's public cert — server auth
 // by PKI, client auth by bearer token); http is for tests.
+//
+// ctx bounds the TCP connect and the TLS handshake. The /register round trip
+// after that is bounded by HandshakeTimeout instead, not by ctx: a cancel
+// arriving mid-handshake is therefore observed within HandshakeTimeout rather
+// than immediately, which is the one place cancellation is not instant and is
+// deliberately left simple — the alternative is a watchdog goroutine per dial
+// to buy 10 seconds on a shutdown path.
 func Dial(ctx context.Context, rawURL, name, token string) (net.Conn, error) {
 	u, err := url.Parse(rawURL)
 	if err != nil {
