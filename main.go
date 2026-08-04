@@ -47,6 +47,8 @@ func main() {
 		RunAuth(args)
 	case "accounts":
 		RunAccounts(args)
+	case "apps":
+		RunApps(args)
 	case "env":
 		RunEnv(args)
 	case "secrets":
@@ -95,6 +97,9 @@ commands:
   auth                       login | whoami | logout — who this terminal is
                               (headless? don't log in: pass -owner instead)
   accounts                   create | list | migrate — the tenancy primitive
+  apps                       create — claim a new app name in an account,
+                              through the console API (rate limited per
+                              address per day; the console form is not)
   env                        set | unset | list — plain per-app config vars
   secrets                    set | unset | list | genkey — sealed per-app secrets
   ship | promote | channels  publish and promote releases (-account <sqid|name>)

@@ -46,16 +46,37 @@ import (
 // settle an ambiguity can never itself be ambiguous. It never widens access
 // — a non-member's probe meets the same 404 either way.
 func (s *Server) apiAccountApp(w http.ResponseWriter, r *http.Request) (string, *Account, string, bool) {
-	addr, ok := s.cliUser(w, r)
+	addr, acct, ok := s.apiAccount(w, r)
 	if !ok {
 		return "", nil, "", false
 	}
-	seg := r.PathValue("account")
 	app := r.PathValue("app")
+	has, err := s.store.HasAppIn(acct.ID, app)
+	if err != nil {
+		log.Printf("console: api has-app %s/%s: %v", acct.Sqid, app, err)
+	}
+	if err != nil || !has {
+		http.NotFound(w, r)
+		return "", nil, "", false
+	}
+	return addr, acct, app, true
+}
+
+// apiAccount is the account half of apiAccountApp: bearer → address, then
+// the {account} segment resolved against the caller's OWN memberships.
+// Split out for the one route that has no app to check — create, where the
+// app is what's being made — so its unknown-account and someone-else's-
+// account refusals stay byte-identical with every other route's.
+func (s *Server) apiAccount(w http.ResponseWriter, r *http.Request) (string, *Account, bool) {
+	addr, ok := s.cliUser(w, r)
+	if !ok {
+		return "", nil, false
+	}
+	seg := r.PathValue("account")
 	accts, err := s.store.AccountsFor(addr)
 	if err != nil {
 		jsonError(w, http.StatusInternalServerError, "could not load accounts")
-		return "", nil, "", false
+		return "", nil, false
 	}
 	var matches []*Account
 	if r.URL.Query().Get("exact") == "sqid" {
@@ -84,21 +105,66 @@ func (s *Server) apiAccountApp(w http.ResponseWriter, r *http.Request) (string, 
 		}
 		jsonError(w, http.StatusConflict,
 			fmt.Sprintf("account %q is ambiguous — pass -account-id with one of: %s", seg, strings.Join(alts, ", ")))
-		return "", nil, "", false
+		return "", nil, false
 	}
 	if acct == nil {
 		http.NotFound(w, r)
-		return "", nil, "", false
+		return "", nil, false
 	}
-	has, err := s.store.HasAppIn(acct.ID, app)
-	if err != nil {
-		log.Printf("console: api has-app %s/%s: %v", acct.Sqid, app, err)
+	return addr, acct, true
+}
+
+// handleAPICreateApp answers `carlos apps create`: the CLI door onto the
+// same claim the browser's New app form posts to. claimApp holds the checks
+// for both doors — including the ops account's legacy claim-proofing — so
+// lifting the parent spec's §7 exclusion changes where a claim can come
+// from, never what a claim will refuse
+// (docs/superpowers/specs/2026-08-04-cli-app-create-design.md).
+//
+// The rate limit is create's OWN budget, not the shared `write` one, and it
+// is spent per ATTEMPT, before the name is even read — a refused probe that
+// cost nothing would leave the limiter bounding nothing a stolen token's
+// holder cares about. For a non-ops account every refusal below reveals
+// only the caller's own account's state, so the 409 is not the cross-tenant
+// oracle the parent spec's §3 guards against.
+func (s *Server) handleAPICreateApp(w http.ResponseWriter, r *http.Request) {
+	addr, acct, ok := s.apiAccount(w, r)
+	if !ok {
+		return
 	}
-	if err != nil || !has {
-		http.NotFound(w, r)
-		return "", nil, "", false
+	// Keyed on the ADDRESS, like every write budget here: a token-keyed
+	// counter is one the holder of several tokens resets at will.
+	if !s.cli.create.allow(addr, time.Now()) {
+		jsonError(w, http.StatusTooManyRequests,
+			"app creation limit reached for today — use the console's New app form")
+		return
 	}
-	return addr, acct, app, true
+	var req struct {
+		Name string `json:"name"`
+	}
+	if !readJSON(w, r, &req) {
+		return
+	}
+	name := normalizeAppName(req.Name)
+	switch s.claimApp(r.Context(), acct, name, addr) {
+	case claimInvalid:
+		jsonError(w, http.StatusBadRequest,
+			"invalid app name — lowercase letters, digits, and dashes, starting with a letter")
+	case claimTaken:
+		jsonError(w, http.StatusConflict, "that name is taken")
+	case claimCheckFailed, claimCreateFailed:
+		jsonError(w, http.StatusInternalServerError, "could not create the app — try again")
+	case claimStoreFailed:
+		// A bucket error, like handleCLINewAccount's: the detail stays on
+		// the box (key names and endpoints don't belong in API bodies).
+		jsonError(w, http.StatusBadGateway, "could not check the release store — try again")
+	case claimOK:
+		s.audit(acct, name, addr, "create", "created app "+name+" (cli)")
+		writeJSON(w, http.StatusOK, map[string]any{
+			"account": acct.Sqid, "app": name,
+			"url": s.cfg.Origin + "/a/" + url.PathEscape(acct.Sqid) + "/apps/" + url.PathEscape(name),
+		})
+	}
 }
 
 // handleAPIApps answers `carlos apps`: every account the token's holder

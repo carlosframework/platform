@@ -1886,3 +1886,63 @@ func TestLedgerVerifyVerb(t *testing.T) {
 		t.Fatalf("stdout = %q, want the verified line", buf.String())
 	}
 }
+
+// TestAPISessionCreateApp: the createApp client sends the claim to the
+// literal `new` door with the name in the body, honours -account-id's
+// exact=sqid transport, surfaces the server's own refusal sentence, and
+// rewrites the bare 404 into create's account-only wording (there is no
+// -app to second-guess on this verb).
+func TestAPISessionCreateApp(t *testing.T) {
+	var gotPath, gotQuery, gotName string
+	status := http.StatusOK
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath, gotQuery = r.URL.Path, r.URL.RawQuery
+		var req struct {
+			Name string `json:"name"`
+		}
+		json.NewDecoder(r.Body).Decode(&req)
+		gotName = req.Name
+		if status != http.StatusOK {
+			w.WriteHeader(status)
+			if status == http.StatusConflict {
+				json.NewEncoder(w).Encode(map[string]string{"error": "that name is taken"})
+			}
+			return
+		}
+		json.NewEncoder(w).Encode(map[string]any{
+			"account": "bae", "app": req.Name, "url": "https://console.example/a/bae/apps/" + req.Name,
+		})
+	}))
+	defer ts.Close()
+	s := newTestSession(ts.URL)
+
+	res, err := s.createApp(context.Background(), apiAcct{Seg: "keymail"}, "paul")
+	if err != nil {
+		t.Fatalf("createApp: %v", err)
+	}
+	if gotPath != "/api/cli/apps/keymail/new" || gotQuery != "" || gotName != "paul" {
+		t.Fatalf("request = %s?%s name=%q", gotPath, gotQuery, gotName)
+	}
+	if res.Account != "bae" || res.App != "paul" || res.URL != "https://console.example/a/bae/apps/paul" {
+		t.Fatalf("result = %+v", res)
+	}
+
+	if _, err := s.createApp(context.Background(), apiAcct{Seg: "bae", Exact: true}, "paul"); err != nil {
+		t.Fatalf("createApp exact: %v", err)
+	}
+	if gotQuery != "exact=sqid" {
+		t.Fatalf("exact query = %q, want exact=sqid", gotQuery)
+	}
+
+	status = http.StatusConflict
+	if _, err := s.createApp(context.Background(), apiAcct{Seg: "bae"}, "paul"); err == nil ||
+		err.Error() != "that name is taken" {
+		t.Fatalf("409 err = %v, want the server's sentence", err)
+	}
+
+	status = http.StatusNotFound
+	if _, err := s.createApp(context.Background(), apiAcct{Seg: "nope"}, "paul"); err == nil ||
+		!strings.Contains(err.Error(), "check -account,") {
+		t.Fatalf("404 err = %v, want create's account-only wording", err)
+	}
+}
