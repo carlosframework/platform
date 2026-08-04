@@ -1087,10 +1087,17 @@ func (s *Store) RestoreAppRow(accountID int64, app string) error {
 }
 
 // PurgeAppRow deletes the row outright — the one place trash state actually
-// ends. The row IS the name reservation (see CreateAppIn), so this is also
-// the moment the name frees for reuse; nothing before it may delete the row.
+// ends, and the only irreversible verb in this set. The row IS the name
+// reservation (see CreateAppIn), so this is also the moment the name frees
+// for reuse.
+//
+// Guarded by `deleted_at != 0`: a live row must be structurally unpurgeable,
+// because the console row and the bucket marker can diverge (a restore wrote
+// the row back while a marker delete failed elsewhere, or raced it) and the
+// auto-purge pass this feeds must never be the thing that frees a serving
+// app's name out from under it.
 func (s *Store) PurgeAppRow(accountID int64, app string) error {
-	_, err := s.db.Exec(`DELETE FROM apps WHERE account_id = ? AND app = ?`, accountID, app)
+	_, err := s.db.Exec(`DELETE FROM apps WHERE account_id = ? AND app = ? AND deleted_at != 0`, accountID, app)
 	return err
 }
 
