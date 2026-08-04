@@ -46,7 +46,10 @@ promotions; its boxes just don't sit out the hold.
 Live pointers and manifests exist in production buckets; everything written
 before this change must still parse (repo rule). Both shapes here are
 additive, and both fail SAFE on old binaries: a box that predates this feature
-keeps baking.
+keeps baking. The same additive rule applies to the box's own bake-clock
+file: an old binary that Saves it drops the production key it doesn't know
+about until that box is restarted onto the new binary; the loss self-heals
+in the closed direction (§4).
 
 **The flag object** is a new signed bucket object per app, in the same Ed25519
 envelope as channel pointers, root-key-signed:

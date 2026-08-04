@@ -62,15 +62,26 @@ func SetProduction(ctx context.Context, s Store, priv ed25519.PrivateKey, acct, 
 		return fmt.Errorf("set production: invalid app %q", app)
 	}
 	key := ProductionKey(acct, app)
-	_, etag, err := s.Get(ctx, key)
+	raw, etag, err := s.Get(ctx, key)
 	if errors.Is(err, os.ErrNotExist) {
 		etag = "" // first write: create-only
 	} else if err != nil {
 		return fmt.Errorf("set production: read %s: %w", key, err)
 	}
+	setAt := time.Now().UTC().Truncate(time.Second)
+	if err == nil {
+		// SetAt is truncated to the second; two flips inside one wall-clock
+		// second would otherwise share a value, and the box-side replay
+		// floor (bake.go's NewestSetAt) treats an equal set_at as nothing
+		// new — silently swallowing the second flip on every box. Bump
+		// strictly past whatever this key's own last signed write recorded.
+		if existing, verr := verifyProductionFlag(priv.Public().(ed25519.PublicKey), raw, acct, app); verr == nil && !existing.SetAt.Before(setAt) {
+			setAt = existing.SetAt.Add(time.Second)
+		}
+	}
 	f := &ProductionFlag{
 		Schema: 1, Account: acct, App: app, Production: production,
-		Actor: actor, SetAt: time.Now().UTC().Truncate(time.Second),
+		Actor: actor, SetAt: setAt,
 	}
 	if err := validateProductionFlag(f, acct, app); err != nil {
 		return fmt.Errorf("set production: %w", err)
