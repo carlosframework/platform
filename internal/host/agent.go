@@ -67,6 +67,7 @@ import (
 	"crypto/ed25519"
 	"errors"
 	"flag"
+	"fmt"
 	"io"
 	"log"
 	"math/rand/v2"
@@ -149,6 +150,7 @@ func RunAgent(args []string) {
 	go domainsLoop(reg, peekAcmeCache(args))
 	go metricsLoop()
 	go configSyncLoop(reg, svc, dd)
+	go configGenLoop(reg, svc, dd)
 	go socketAdvisoryLoop(reg, svc)
 
 	// The same serving loop as `carlos edge`, with the activator injected.
@@ -247,22 +249,194 @@ func configSyncLoop(reg *registry.Registry, svc *activator.Service, dd string) {
 		log.Printf("agent: config sync loop disabled: %v", err)
 		return
 	}
-	bounce := func(host string) error {
+	log.Printf("agent: config sync loop armed (hourly + jitter)")
+	delay := time.Minute
+	for {
+		time.Sleep(delay)
+		delay = time.Hour + rand.N(10*time.Minute)
+		if err := appconfig.SyncExec(ctx, reg, store, priv, dd, bounce(svc)); err != nil {
+			log.Printf("agent: config sync: %v", err)
+		}
+	}
+}
+
+// bounce builds the restart callback SyncExec calls for a route whose
+// rendered config actually changed. Shared by BOTH config loops (hourly
+// configSyncLoop and the fast configGenLoop) rather than duplicated per
+// loop, unlike the adopt pair: those two differ from each other (filter,
+// nag) where these two must not — the delivery must be identical whichever
+// loop happened to notice a change first, and a divergence would mean an
+// app converges one way at 3s and another way on the hour. A nil svc (no
+// activator armed) still returns a working no-op: the files converge for
+// future spawns, there is simply nothing running to restart.
+func bounce(svc *activator.Service) func(string) error {
+	return func(host string) error {
 		if svc == nil {
-			return nil // no activator: files still converge for future spawns
+			return nil
 		}
 		if svc.Bounce(host) {
 			log.Printf("agent: config changed, bounced %s", host)
 		}
 		return nil
 	}
-	log.Printf("agent: config sync loop armed (hourly + jitter)")
-	delay := time.Minute
+}
+
+// genAbsent marks an app whose generation object was READ and found
+// missing, distinguishing it from an app never seen at all — the two are
+// different in the only way this loop cares about: a never-seen app must
+// record silently (first sight), while a known-absent app that suddenly
+// has a generation object is an app whose config was just written for the
+// first time, which must sync. A real etag can never collide with it: no
+// store produces one containing a NUL byte (S3 etags are hex/quoted,
+// DirStore's is hex).
+const genAbsent = "\x00absent"
+
+// genPollPass is one tick of configGenLoop, split out for tests: read every
+// exec-config app's generation etag and report whether ANY moved since the
+// cache was built.
+//
+// Semantics, each of which is a deliberate choice:
+//
+//   - First sight of an app (no cache entry) records silently and does NOT
+//     sync. Boot must not re-bounce the world — every app would look
+//     "changed" on the first tick after a restart. configSyncLoop's ~1min
+//     first pass owns boot convergence.
+//   - An unchanged etag does nothing.
+//   - Absent that stays absent does nothing, forever: an app last written
+//     by a pre-generation CLI has no generation object and never will
+//     until someone writes its config again. That is legal, not a fault.
+//   - Any movement syncs: the etag changed, or absent -> present.
+//     present -> absent shouldn't happen (generation objects are only ever
+//     created and overwritten, never deleted), but it's treated as a change
+//     too — one extra SyncExec pass is cheap, and pretending we didn't see
+//     it would be a lie about the only thing this function reports.
+//   - ONE bool for the whole pass, however many apps moved: the caller runs
+//     one SyncExec, which resolves every route itself. Per-app syncs would
+//     multiply bucket reads to deliver exactly the same files.
+//   - Apps that vanish from the route set lose their cache entries, so a
+//     re-added app is a first sight again rather than a comparison against
+//     an etag remembered from before it left (a route being re-added gets
+//     fresh config from the spawn path anyway).
+//   - A read error that isn't "not found" leaves that app's cache entry
+//     exactly as it was and keeps evaluating the rest: the errors come back
+//     for the caller to aggregate into ONE log line per pass, never one per
+//     app per tick. Clearing the entry instead would turn a recovered blip
+//     into a bogus first sight or a bogus change.
+//
+// The cache is mutated in place — it lives across ticks in the loop, which
+// is the whole point (there is nowhere else to remember what "changed"
+// means).
+func genPollPass(ctx context.Context, routes []registry.Route, store release.Store, cache map[[2]string]string) (bool, []error) {
+	apps := appconfig.ExecConfigApps(routes)
+	live := make(map[[2]string]bool, len(apps))
+	changed := false
+	var readErrs []error
+	for _, k := range apps {
+		live[k] = true
+		_, etag, err := store.Get(ctx, appconfig.GenKey(k[0], k[1]))
+		switch {
+		case errors.Is(err, os.ErrNotExist):
+			etag = genAbsent
+		case err != nil:
+			readErrs = append(readErrs, fmt.Errorf("%s/%s: %w", k[0], k[1], err))
+			continue // cache entry untouched: this app is unknown this tick, not changed
+		}
+		prev, seen := cache[k]
+		cache[k] = etag
+		if seen && prev != etag {
+			changed = true
+		}
+	}
+	for k := range cache {
+		if !live[k] {
+			delete(cache, k)
+		}
+	}
+	return changed, readErrs
+}
+
+// configGenLoop is canaryAdoptLoop's shape applied to issue #44: a config
+// set should converge like a canary adopts — seconds, not the next hour.
+// Every ~3s it reads one small object per exec-config app (the generation
+// object every config write touches) and, on any movement, runs ONE
+// SyncExec pass for the whole tick. Spurious movement costs a pass that
+// finds nothing to write: SyncExec bounces only routes whose rendered file
+// actually changed, so a redundant touch can never cost a restart.
+//
+// Gated on CARLOS_SECRETS_KEY exactly as configSyncLoop is, for a reason
+// beyond convention: without the key SyncExec cannot render an app's
+// environment at all, so this loop would poll the bucket every 3 seconds
+// forever to signal no one. openDeployStore failing is the same story with
+// nothing to read.
+//
+// Cardinality: unlike canaryAdoptLoop, which is bounded to the deliberately
+// rare canary/* routes, this watches EVERY exec-config app on the box. That
+// is accepted knowingly — one GET of the smallest object in the bucket per
+// app per 3s, against the store canaryAdoptLoop already hits every 2s. What
+// keeps it bounded is that the pass reads generation objects only: no
+// manifests, no pointers, no per-environment resolution. All of that
+// happens inside the SyncExec a real change triggers.
+//
+// Deliberately NOT done here:
+//
+//   - No fast first pass. The loop sleeps BEFORE its first tick and the
+//     first sight of every app is silent (see genPollPass) — boot
+//     convergence belongs to configSyncLoop's ~1min first pass, and a box
+//     coming up must not bounce every instance it has because it has never
+//     seen their etags before.
+//   - No unit-backed routes. This process cannot restart units (see
+//     RunAdopt); the root adopt path keeps that half, at its own cadence.
+//   - No hourly floor replaced. configSyncLoop stays exactly as it was: it
+//     catches apps written by older CLIs (no generation object at all),
+//     ticks this loop missed, and the boot-retry gap of issue #27.
+//
+// Thin and untested by convention, like adoptLoop/statusLoop — the tick's
+// whole decision lives in genPollPass, which is tested.
+func configGenLoop(reg *registry.Registry, svc *activator.Service, dd string) {
+	raw := os.Getenv("CARLOS_SECRETS_KEY")
+	if raw == "" {
+		log.Printf("agent: config generation loop disabled: CARLOS_SECRETS_KEY not set")
+		return
+	}
+	priv, err := appconfig.ParsePrivateKey(raw, "CARLOS_SECRETS_KEY")
+	if err != nil {
+		log.Printf("agent: config generation loop disabled: %v", err)
+		return
+	}
+	ctx := context.Background()
+	store, err := openDeployStore(ctx)
+	if err != nil {
+		log.Printf("agent: config generation loop disabled: %v", err)
+		return
+	}
+	// One cache for the life of the process: what "changed" means is
+	// exactly "differs from the last tick that could read it".
+	cache := map[[2]string]string{}
+	log.Printf("agent: config generation loop armed (3s + jitter, exec-config apps)")
 	for {
-		time.Sleep(delay)
-		delay = time.Hour + rand.N(10*time.Minute)
-		if err := appconfig.SyncExec(ctx, reg, store, priv, dd, bounce); err != nil {
-			log.Printf("agent: config sync: %v", err)
+		time.Sleep(3*time.Second + rand.N(time.Second))
+		routes, err := reg.List()
+		if err != nil {
+			// The registry is a local file this process already holds open;
+			// a failing List is a broken box, not a passing blip, so it is
+			// worth a line even at this cadence (the same call is logged per
+			// tick by statusLoop).
+			log.Printf("agent: config generation poll: list routes: %v", err)
+			continue
+		}
+		changed, readErrs := genPollPass(ctx, routes, store, cache)
+		if len(readErrs) > 0 {
+			// ONE line per pass, never one per app: a bucket having a bad
+			// minute would otherwise flood the journal at 20 lines a minute
+			// per app. The count carries the scale, the first error carries
+			// the cause; they are the same cause in practice.
+			log.Printf("agent: config generation poll: %d apps unreadable: %v", len(readErrs), readErrs[0])
+		}
+		if !changed {
+			continue
+		}
+		if err := appconfig.SyncExec(ctx, reg, store, priv, dd, bounce(svc)); err != nil {
+			log.Printf("agent: config generation sync: %v", err)
 		}
 	}
 }
