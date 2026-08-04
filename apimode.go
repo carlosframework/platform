@@ -392,6 +392,78 @@ func (s *apiSession) channels(ctx context.Context, a apiAcct, app string) ([]api
 	return out, nil
 }
 
+// apiTrashResult is handleAPITrashApp's success shape: the confirmed cooloff
+// deadline. The SERVER computes it (it re-reads the marker's own DeletedAt
+// after writing — TrashApp is create-only, so an app already in the trash
+// keeps its ORIGINAL clock), so this client prints exactly what the server
+// confirmed rather than a locally-guessed window.
+type apiTrashResult struct {
+	RestorableUntil string
+}
+
+// apiRestoreResult is handleAPIRestoreApp's success shape: the server's own
+// reminder that restoring resurrects no routes (spec §3), carried verbatim
+// so the signed-in and headless paths do not drift apart on wording by
+// accident — one is the console's copy, the other this binary's own.
+type apiRestoreResult struct {
+	Note string
+}
+
+// trashApp asks the console to move app to the Trash (carlos apps delete,
+// signed-in mode). Mirrors promote/rollback's shape exactly: postJSON, a 200
+// decodes, anything else is apiErrorFromBody's job — trash's 409 (production
+// on or unreadable) and 502 (trash window unconfirmed; retrying is safe,
+// since TrashApp is create-only and idempotent) both carry a real
+// {"error": ...} body, so the json-first decode surfaces them verbatim.
+func (s *apiSession) trashApp(ctx context.Context, a apiAcct, app string) (apiTrashResult, error) {
+	status, body, err := s.postJSON(ctx, apiPath(a, app, "/delete"), struct{}{})
+	if err != nil {
+		return apiTrashResult{}, err
+	}
+	if status != http.StatusOK {
+		return apiTrashResult{}, apiErrorFromBody(status, body)
+	}
+	var res struct {
+		RestorableUntil string `json:"restorable_until"`
+	}
+	if err := json.Unmarshal(body, &res); err != nil {
+		return apiTrashResult{}, fmt.Errorf("apps delete: unreadable response: %w", err)
+	}
+	return apiTrashResult{RestorableUntil: res.RestorableUntil}, nil
+}
+
+// restoreApp asks the console to restore app from the Trash (carlos apps
+// restore, signed-in mode). It resolves through apiTrashedApp server-side, so
+// an app that is not (or no longer) in the trash gets the same
+// byte-identical 404 apiAccountApp's gate answers for an unknown account or
+// app — notFoundErr's generic membership text. That 404 is ALSO what a
+// headlessly-trashed app produces while this console's own row has not yet
+// materialized from the bucket (the KNOWN WINDOW the brief calls out), so
+// this is the one call in this file that widens a 404 rather than passing
+// notFoundErr through unchanged — naming the headless retry as a second way
+// through, not just "try again".
+func (s *apiSession) restoreApp(ctx context.Context, a apiAcct, app string) (apiRestoreResult, error) {
+	status, body, err := s.postJSON(ctx, apiPath(a, app, "/restore"), struct{}{})
+	if err != nil {
+		return apiRestoreResult{}, err
+	}
+	if status != http.StatusOK {
+		if status == http.StatusNotFound {
+			return apiRestoreResult{}, fmt.Errorf("%w — if %s was trashed headlessly (bucket-direct, no console), "+
+				"this console's own record of it may not have caught up yet; try again shortly, or restore it "+
+				"headlessly instead (CARLOS_DEPLOYMENT_BUCKET/CARLOS_DEPLOYMENT_DIR and -account-id)", notFoundErr(), app)
+		}
+		return apiRestoreResult{}, apiErrorFromBody(status, body)
+	}
+	var res struct {
+		Note string `json:"note"`
+	}
+	if err := json.Unmarshal(body, &res); err != nil {
+		return apiRestoreResult{}, fmt.Errorf("apps restore: unreadable response: %w", err)
+	}
+	return apiRestoreResult{Note: res.Note}, nil
+}
+
 // ledgerAppend asks the console to CAS-append one entry to name's chain,
 // stamping writer from the caller's own authenticated identity server-side
 // (never client-supplied — apiledger.go). A 503 here is contention (too many
