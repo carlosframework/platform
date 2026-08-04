@@ -175,7 +175,7 @@ func TestConfigE2EThroughConsole(t *testing.T) {
 	// --- (1) `env set PORT=8080` through the real CLI path ------------------
 	runEnvSet([]string{"-app", app, "PORT=8080"})
 
-	cfg, err := sess.configGet(context.Background(), acctFlag, app, "")
+	cfg, err := sess.configGet(context.Background(), apiAcct{Seg: acctFlag}, app, "")
 	if err != nil {
 		t.Fatalf("config GET after env set: %v", err)
 	}
@@ -200,7 +200,7 @@ func TestConfigE2EThroughConsole(t *testing.T) {
 	// var one.
 	runSecretsSet([]string{"-app", app, "BANK_KEY=hunter2-e2e"})
 
-	cfg, err = sess.configGet(context.Background(), acctFlag, app, "")
+	cfg, err = sess.configGet(context.Background(), apiAcct{Seg: acctFlag}, app, "")
 	if err != nil {
 		t.Fatalf("config GET after secrets set: %v", err)
 	}
@@ -264,7 +264,7 @@ func TestConfigE2EThroughConsole(t *testing.T) {
 	if !strings.Contains(unsetOut, "unset 1 of 1") {
 		t.Fatalf("env unset stdout = %q, want it to say \"unset 1 of 1\"", unsetOut)
 	}
-	cfg, err = sess.configGet(context.Background(), acctFlag, app, "")
+	cfg, err = sess.configGet(context.Background(), apiAcct{Seg: acctFlag}, app, "")
 	if err != nil {
 		t.Fatalf("config GET after env unset: %v", err)
 	}
@@ -308,7 +308,7 @@ func TestConfigE2EThroughConsole(t *testing.T) {
 		console: ts.URL,
 		address: outsider,
 	}
-	if _, err := outsiderSess.configApply(context.Background(), acctFlag, app,
+	if _, err := outsiderSess.configApply(context.Background(), apiAcct{Seg: acctFlag}, app,
 		apiConfigApply{Set: map[string]appconfig.Var{"X": {Kind: "env", Value: "1"}}}); err == nil {
 		t.Fatal("configApply for a non-member address must refuse")
 	} else if !strings.Contains(err.Error(), "not found: check -account and -app") {

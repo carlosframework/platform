@@ -50,6 +50,12 @@ capable model — exact values, file paths and interfaces go in the brief.
   "verified" reports in one day.
 - Icons are vendored Lucide (in-code SVG constants, never CDN); emoji is
   content, icons are chrome.
+- **A test that shells out to the carlos binary must build its env through
+  `carlosTestEnv`** (masks `CARLOS_CREDENTIALS`, `HOME`, `CARLOS_CONSOLE`)
+  **and set `cmd.Dir` to a scratch dir** — the binary walks cwd ancestors for
+  `.carlos/config`. The fallback is the operator's real login and default
+  console; a logged-in laptop running `go test ./...` minted 40+ real accounts
+  on the production console before this was isolated.
 
 ## Deploy reality (2026-08-02)
 

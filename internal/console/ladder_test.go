@@ -536,3 +536,209 @@ func TestLadderPromotesOntoAnExpiredCanary(t *testing.T) {
 		t.Fatalf("expired canary still holds %s — expiry has become a gate", p.Version)
 	}
 }
+
+// The bake status line and its controls (spec §7): off-by-default says so;
+// an owner gets the turn-on/turn-off controls; a held channel row offers
+// the owner fast-track; the stable promote form carries the enable_bake
+// prompt while the flag is off.
+func TestLadderShowsBakeStateAndControls(t *testing.T) {
+	fx := newConsoleFixture(t)
+	shipVersion(t, fx, "kass", "v3")
+	seedChannel(t, fx, "kass", "beta", "v3")
+	c := signInPaul(t, fx)
+
+	_, _, body := get(t, c, fx.u("/apps/kass"))
+	if !strings.Contains(body, "Supply-chain bake") {
+		t.Fatalf("no bake status line:\n%s", body)
+	}
+	if !strings.Contains(body, `action="/a/bab/apps/kass/production"`) {
+		t.Fatal("owner is offered no production toggle")
+	}
+	// Off by default, and the stable promote form asks the question.
+	if !strings.Contains(body, `name="enable_bake"`) {
+		t.Fatal("the stable promote form does not carry the enable_bake prompt")
+	}
+
+	// Flip on; the held beta head now shows its window and the fast-track
+	// control appears on it.
+	if err := release.SetProduction(context.Background(), fx.rel, fx.priv,
+		release.OpsAccount, "kass", true, "test"); err != nil {
+		t.Fatal(err)
+	}
+	_, _, body = get(t, c, fx.u("/apps/kass"))
+	if !strings.Contains(body, `action="/a/bab/apps/kass/fasttrack"`) {
+		t.Fatalf("no fast-track control on a held head:\n%s", rungBlock(t, body, "beta"))
+	}
+	if !strings.Contains(body, `name="production" value="off"`) {
+		t.Fatal("owner is offered no turn-off control once bake is on")
+	}
+	if strings.Contains(body, `name="enable_bake"`) {
+		t.Fatal("the enable_bake prompt survived the flag turning on")
+	}
+
+	// Waive it; the badge is permanent and the control is gone.
+	if _, err := release.FastTrack(context.Background(), fx.rel, fx.priv,
+		release.OpsAccount, "kass", "beta", "test"); err != nil {
+		t.Fatal(err)
+	}
+	_, _, body = get(t, c, fx.u("/apps/kass"))
+	b := rungBlock(t, body, "beta")
+	if !strings.Contains(b, "fast-tracked") {
+		t.Errorf("no permanent fast-tracked badge:\n%s", b)
+	}
+	if strings.Contains(b, `action="/a/bab/apps/kass/fasttrack"`) {
+		t.Error("a waived head still offers the fast-track control")
+	}
+}
+
+// A member sees state, never the owner-only controls (off / fast-track) —
+// but IS offered turn-on, the safe direction. Off-state alone would make
+// the turn-off/fast-track assertions tautological (neither control is
+// eligible to render for ANYONE — owner included — when the flag is off
+// and no channel is held): so this also flips the flag on and confirms
+// through the OWNER's own browser, first, that the controls DO render in
+// that state, before checking the member does not get them in the same
+// state. That ordering is what keeps the member-side absence checks from
+// passing vacuously.
+func TestLadderBakeControlsMemberView(t *testing.T) {
+	fx := newConsoleFixture(t)
+	shipVersion(t, fx, "kass", "v9")
+	seedChannel(t, fx, "kass", "beta", "v9")
+	c := signInPaul(t, fx)
+
+	if err := fx.st.AddMember(OpsAccountID, "sam@keymail.dev", RoleMember, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	fx.setUser("sam@keymail.dev")
+	cm := newBrowser(t)
+	signUp(t, fx, cm, "code-sam-baketpl")
+
+	_, _, mbody := get(t, cm, fx.u("/apps/kass"))
+	if !strings.Contains(mbody, "Supply-chain bake") {
+		t.Fatal("member sees no bake status")
+	}
+	if !strings.Contains(mbody, `name="production" value="on"`) {
+		t.Error("member is not offered the turn-on control")
+	}
+	if strings.Contains(mbody, `name="production" value="off"`) {
+		t.Error("member is offered the owner-only turn-off control")
+	}
+	if strings.Contains(mbody, `/fasttrack"`) {
+		t.Error("member is offered the owner-only fast-track control")
+	}
+
+	// Put the page into the state where turn-off and fast-track are
+	// ELIGIBLE to render: flag on, with a held beta head. Confirm the
+	// OWNER gets both controls in this state...
+	if err := release.SetProduction(context.Background(), fx.rel, fx.priv,
+		release.OpsAccount, "kass", true, "test"); err != nil {
+		t.Fatal(err)
+	}
+	_, _, obody := get(t, c, fx.u("/apps/kass"))
+	if !strings.Contains(obody, `name="production" value="off"`) {
+		t.Fatal("owner is not offered the turn-off control once bake is eligible — the member-only checks below would be vacuous")
+	}
+	if !strings.Contains(obody, `action="/a/bab/apps/kass/fasttrack"`) {
+		t.Fatalf("owner is not offered the fast-track control on a held head — the member-only checks below would be vacuous:\n%s", rungBlock(t, obody, "beta"))
+	}
+
+	// ...then confirm the member does NOT, in that same eligible state.
+	_, _, mbody = get(t, cm, fx.u("/apps/kass"))
+	if strings.Contains(mbody, `name="production" value="off"`) {
+		t.Error("member is offered the owner-only turn-off control once bake is on")
+	}
+	if strings.Contains(mbody, `action="/a/bab/apps/kass/fasttrack"`) {
+		t.Error("member is offered the owner-only fast-track control on a held head")
+	}
+}
+
+// An UNREADABLE flag must not strand the app. The boxes fail toward baking
+// (spec §4), so an app whose flag object will not verify — a root key
+// rotation makes this every production app at once — bakes forever, and the
+// page's error text alone offers no way out. Re-declaring is the repair:
+// SetProduction CASes over whatever unverifiable bytes are there.
+func TestLadderUnreadableFlagOffersRepair(t *testing.T) {
+	fx := newConsoleFixture(t)
+	c := signInPaul(t, fx)
+	if _, err := fx.rel.Put(context.Background(),
+		release.ProductionKey(release.OpsAccount, "kass"), []byte("{not a wrapper"), ""); err != nil {
+		t.Fatal(err)
+	}
+	_, _, body := get(t, c, fx.u("/apps/kass"))
+	if !strings.Contains(body, "Production flag unreadable") {
+		t.Fatalf("no error line for an unverifiable flag:\n%s", body)
+	}
+	if !strings.Contains(body, `action="/a/bab/apps/kass/production"`) ||
+		!strings.Contains(body, `name="production" value="on"`) {
+		t.Fatalf("an unreadable flag offers no repair form — the app bakes forever:\n%s", body)
+	}
+	if !strings.Contains(body, "Re-declare production") {
+		t.Fatalf("the repair control is not named as a re-declaration:\n%s", body)
+	}
+	// The safe direction only: turning OFF over an unverifiable flag is still
+	// the owner's, through the ordinary control, and is not offered here.
+	if strings.Contains(body, `name="production" value="off"`) {
+		t.Error("the error branch offers turn-off; only the safe direction belongs here")
+	}
+	// And the repair actually lands: a member's plain POST replaces the
+	// garbage with a verifiable flag.
+	csrf := sessionToken(t, fx, c)
+	if status, _, b := postForm(t, c, fx.u("/apps/kass/production"),
+		url.Values{"csrf": {csrf}, "production": {"on"}}); status != http.StatusSeeOther {
+		t.Fatalf("re-declare = %d, want 303:\n%s", status, b)
+	}
+	if f, err := release.GetProduction(context.Background(), fx.rel, fx.pub,
+		release.OpsAccount, "kass"); err != nil || f == nil || !f.Production {
+		t.Fatalf("flag = %+v, %v after the re-declaration, want a verifiable production: true", f, err)
+	}
+}
+
+// The turning-off branch, through the HTML: an off-flag younger than the
+// ratchet on an app with a held channel says hosts are still ratcheting, and
+// offers the instant way back on (any member's, the safe direction).
+func TestLadderTurningOffOffersTurnBackOn(t *testing.T) {
+	fx := newConsoleFixture(t)
+	shipVersion(t, fx, "kass", "v3")
+	seedChannel(t, fx, "kass", "beta", "v3") // a held channel: beta bakes
+	c := signInPaul(t, fx)
+	ctx := context.Background()
+	if err := release.SetProduction(ctx, fx.rel, fx.priv, release.OpsAccount, "kass", true, "test"); err != nil {
+		t.Fatal(err)
+	}
+	if err := release.SetProduction(ctx, fx.rel, fx.priv, release.OpsAccount, "kass", false, "test"); err != nil {
+		t.Fatal(err)
+	}
+	_, _, body := get(t, c, fx.u("/apps/kass"))
+	if !strings.Contains(body, "turning off") {
+		t.Fatalf("a fresh off-flag on a held app does not say hosts are still ratcheting:\n%s", body)
+	}
+	if !strings.Contains(body, `name="production" value="on"`) ||
+		!strings.Contains(body, "Turn back on") {
+		t.Fatalf("the turning-off state offers no way back on:\n%s", body)
+	}
+	// Not the default-off line: this app has an off-flag mid-ratchet, and
+	// telling the operator hosts adopt immediately would be false for ~72h.
+	if strings.Contains(body, "hosts adopt releases immediately") {
+		t.Error("mid-ratchet, the page claims hosts already adopt immediately")
+	}
+}
+
+// The prod-wiring nudge: a stable route with bake off gets the persistent
+// recommendation line.
+func TestLadderNudgesProdWiredBakeOff(t *testing.T) {
+	fx := newConsoleFixture(t)
+	c := signInPaul(t, fx)
+	// The fixture's kass.carlosapp.dev is on stable and the flag is off (the
+	// default): that IS the nudge condition.
+	_, _, body := get(t, c, fx.u("/apps/kass"))
+	if !strings.Contains(body, "adopts releases immediately") {
+		t.Fatalf("no prod-wiring nudge:\n%s", body)
+	}
+	if err := release.SetProduction(context.Background(), fx.rel, fx.priv,
+		release.OpsAccount, "kass", true, "test"); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, body := get(t, c, fx.u("/apps/kass")); strings.Contains(body, "adopts releases immediately") {
+		t.Fatal("the nudge survived the flag turning on")
+	}
+}

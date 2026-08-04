@@ -67,6 +67,7 @@ func runAdd(args []string) {
 	reg := fs.String("registry", defaultRegistry(), "registry database")
 	app := fs.String("app", "", "app whose releases this route runs")
 	acct := fs.String("account", "ops", "account (sqid or name) the app belongs to")
+	acctID := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes -account")
 	slug := fs.String("slug", "", "root-domain short name (optional)")
 	kind := fs.String("kind", "instance", "instance | service | static")
 	socket := fs.String("socket", "", "unix socket upstream")
@@ -127,7 +128,7 @@ func runAdd(args []string) {
 	// unqualified keys, so an unmigrated app added here keeps working.
 	if err := r.Upsert(registry.Route{
 		Host: host, Slug: *slug, Kind: *kind, Socket: *socket, Addr: *addr,
-		App: *app, Account: resolveAccount(*reg, *acct),
+		App: *app, Account: resolveAccount(*reg, *acct, *acctID),
 		Channel: *channel, Hibernate: *hibernate, StatusNamed: *statusNamed, Backing: *backing,
 		DBPath: *dbPath, Status: "ready",
 	}); err != nil {
@@ -265,6 +266,7 @@ func runRoute(args []string) {
 	host := fs.String("host", "", "the one route to repoint")
 	app := fs.String("app", "", "repoint every non-platform route of this app")
 	acctFilter := fs.String("account", "ops", `account (sqid or name) to filter -app routes by; "all" for every account`)
+	acctIDFilter := fs.String("account-id", "", "account sqid to filter -app routes by, matched as a sqid ONLY — supersedes -account")
 	channel := fs.String("channel", "", "release channel to subscribe the route(s) to")
 	environment := fs.String("environment", "",
 		`named config environment to bind the route(s) to (must already exist in the bucket); "-" clears to default`)
@@ -275,7 +277,8 @@ func runRoute(args []string) {
 	fs.Parse(args)
 
 	const usage = "usage: carlos route -host <host> [-channel <channel>] [-environment <name>] [-registry <db>] [-allow-version-change] [-dry-run]\n" +
-		"   or: carlos route -app <app> [-channel <channel>] [-environment <name>] [-account <sqid|name|all>] [-registry <db>] [-allow-version-change] [-dry-run]"
+		"   or: carlos route -app <app> [-channel <channel>] [-environment <name>] [-account <sqid|name|all>] [-account-id <sqid>] [-registry <db>] [-allow-version-change] [-dry-run]\n" +
+		"       (-account-id names ONE account by sqid and supersedes -account, \"all\" included)"
 	if *host == "" && *app == "" {
 		log.Fatal(usage)
 	}
@@ -340,9 +343,15 @@ func runRoute(args []string) {
 		if err != nil {
 			log.Fatal(err)
 		}
+		// -account-id supersedes -account here as everywhere, including
+		// over the "all" escape hatch: someone who names one account by
+		// its sqid means that account, not every account, whatever -account
+		// happens to still hold from a script's defaults.
 		var wantAcct string
-		if !strings.EqualFold(*acctFilter, "all") {
-			wantAcct = resolveAccount(*regPath, *acctFilter)
+		if strings.TrimSpace(*acctIDFilter) != "" {
+			wantAcct = resolveAccount(*regPath, "", *acctIDFilter)
+		} else if !strings.EqualFold(*acctFilter, "all") {
+			wantAcct = resolveAccount(*regPath, *acctFilter, "")
 		}
 		for _, rt := range routes {
 			if rt.App != *app {
@@ -719,13 +728,17 @@ func routeVersionCheck(ctx context.Context, store release.Store, pub ed25519.Pub
 		current.Version, target.Version, fromChannel, current.Version, toChannel, target.Version), false, true
 }
 
-// accountFlags registers the -account (and its -registry seam) every app verb
-// carries. -account takes a sqid OR a name, resolved against the registry's
-// materialized accounts; it defaults to the built-in ops account, so a
-// single-tenant deployment never types it. Reads fall back to the legacy
-// unqualified keys either way, so an unmigrated app keeps working.
+// accountFlags registers the -account/-account-id pair (and the -registry
+// seam) every app verb carries. -account takes a sqid OR a name, resolved
+// symmetrically against the registry's materialized accounts — neither space
+// wins, so a name that collides with some other account's sqid is refused,
+// not silently redirected. -account-id is the way out of that refusal, and
+// the reference a script should carry: a sqid, matched as a sqid only, never
+// looked up as a name. -account defaults to the built-in ops account, so a
+// single-tenant deployment never types either flag. Reads fall back to the
+// legacy unqualified keys either way, so an unmigrated app keeps working.
 //
-// Returns the raw flag value alongside a resolver thunk, rather than the
+// Returns the raw flag values alongside a resolver thunk, rather than the
 // resolved value alone, because resolution has to happen AFTER fs.Parse —
 // and it opens the registry, which a verb that never uses the account should
 // not pay for. The raw pointer exists for API mode (cli.go's four
@@ -735,10 +748,11 @@ func routeVersionCheck(ctx context.Context, store release.Store, pub ed25519.Pub
 // reading it straight off this return value keeps that path from being
 // string-coupled to this function's internal flag name the way
 // fs.Lookup("account") would be.
-func accountFlags(fs *flag.FlagSet) (raw *string, resolve func() string) {
+func accountFlags(fs *flag.FlagSet) (raw, rawID *string, resolve func() string) {
 	acct := fs.String("account", "ops", "account (sqid or name) the app belongs to")
+	acctID := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes -account; this is the flag an ambiguity error tells you to use")
 	regPath := fs.String("registry", defaultRegistry(), "registry database (resolves -account)")
-	return acct, func() string { return resolveAccount(*regPath, *acct) }
+	return acct, acctID, func() string { return resolveAccount(*regPath, *acct, *acctID) }
 }
 
 func openStore() release.Store {
@@ -813,14 +827,14 @@ func publicKey() ed25519.PublicKey {
 func runShip(args []string) {
 	fs := flag.NewFlagSet("ship", flag.ExitOnError)
 	app := fs.String("app", "", "app name")
-	acctRaw, acctOf := accountFlags(fs)
+	acctRaw, acctIDRaw, acctOf := accountFlags(fs)
 	consoleFlag := fs.String("console", "", "console origin to ship through (API mode only; default: the only logged-in one)")
 	kind := fs.String("kind", "binary", "binary | static")
 	ver := fs.String("version", "", "version (git short sha)")
 	target := fs.String("target", "linux-arm64", "GOOS-GOARCH the binary was built for (binary kind, single file)")
 	fs.Parse(args)
 	if *app == "" || *ver == "" || fs.NArg() == 0 {
-		log.Fatal("usage: carlos ship -app <a> -version <sha> [-kind binary|static] [-console <origin>] <files-or-site-dir>")
+		log.Fatal("usage: carlos ship -app <a> -version <sha> [-kind binary|static] [-account <sqid-or-name>] [-account-id <sqid>] [-console <origin>] <files-or-site-dir>")
 	}
 
 	sess, err := resolveMode(*consoleFlag)
@@ -828,7 +842,13 @@ func runShip(args []string) {
 		log.Fatal(err)
 	}
 	if sess != nil {
-		if err := runShipAPI(sess, acctRaw, fs, *app, *ver, *kind, *target); err != nil {
+		// apiAccount is resolved HERE, not inside runShipAPI: it fatals on a
+		// name in -account-id, and log.Fatal skips every deferred function —
+		// which is the one thing runShipAPI exists to avoid (its static
+		// branch defers the cleanup of a scratch tarball up to 256MiB).
+		// Evaluated as an argument, the refusal lands before runShipAPI's
+		// body has registered a defer at all.
+		if err := runShipAPI(sess, apiAccount(acctRaw, acctIDRaw), fs, *app, *ver, *kind, *target); err != nil {
 			log.Fatal(err)
 		}
 		return
@@ -889,9 +909,12 @@ func runShip(args []string) {
 // than after paying for the whole upload and hitting the server's own 400.
 var shipTargetRe = regexp.MustCompile(`^[a-z0-9]+-[a-z0-9]+$`)
 
-// runShipAPI is runShip's API-mode body: the raw -account flag value goes
-// straight to the console (never acctOf/resolveAccount — there is no local
-// registry to resolve against on a developer laptop). Unlike the direct-mode
+// runShipAPI is runShip's API-mode body: acct is the caller's -account /
+// -account-id as apiAccount read them, and goes straight to the console
+// (never acctOf/resolveAccount — there is no local registry to resolve
+// against on a developer laptop). It arrives already resolved because
+// apiAccount can fatal, and nothing that fatals may run inside this
+// function — see the deferred-cleanup note below. Unlike the direct-mode
 // body above, artifacts are streamed from disk by path (apiSession.ship
 // reads them lazily) rather than buffered into memory here first — for a
 // static release, whose bytes only exist in memory (edge.PackDir's tarball),
@@ -903,8 +926,7 @@ var shipTargetRe = regexp.MustCompile(`^[a-z0-9]+-[a-z0-9]+$`)
 // function — including the static kind's scratch temp file cleanup below,
 // up to 256MiB per invocation. Returning lets that defer actually run on
 // every exit path, fatal or not.
-func runShipAPI(sess *apiSession, acctRaw *string, fs *flag.FlagSet, app, ver, kind, target string) error {
-	acct := *acctRaw
+func runShipAPI(sess *apiSession, acct apiAcct, fs *flag.FlagSet, app, ver, kind, target string) error {
 	files := map[string]string{}
 	if kind == "static" {
 		if fs.NArg() != 1 {
@@ -981,11 +1003,11 @@ func runPromote(args []string) {
 	fs := flag.NewFlagSet("promote", flag.ExitOnError)
 	app := fs.String("app", "", "app name")
 	hotfix := fs.Bool("hotfix", false, "bypass the channel ladder (recorded as a hotfix)")
-	acctRaw, acctOf := accountFlags(fs)
+	acctRaw, acctIDRaw, acctOf := accountFlags(fs)
 	consoleFlag := fs.String("console", "", "console origin to promote through (API mode only; default: the only logged-in one)")
 	fs.Parse(args)
 	if *app == "" || fs.NArg() != 2 {
-		log.Fatal("usage: carlos promote -app <a> [-hotfix] [-console <origin>] <version> <channel>")
+		log.Fatal("usage: carlos promote -app <a> [-hotfix] [-account <sqid-or-name>] [-account-id <sqid>] [-console <origin>] <version> <channel>")
 	}
 	version, channel := fs.Arg(0), fs.Arg(1)
 
@@ -1003,7 +1025,7 @@ func runPromote(args []string) {
 			// flag silently do nothing.
 			log.Fatal("hotfix is an operator act — use the direct path (CARLOS_DEPLOYMENT_BUCKET) or the console")
 		}
-		acct := *acctRaw
+		acct := apiAccount(acctRaw, acctIDRaw)
 		fmt.Fprintf(stdout, "using %s as %s\n", sess.console, sess.address)
 		res, err := sess.promote(context.Background(), acct, *app, version, channel)
 		if err != nil {
@@ -1049,11 +1071,11 @@ func promoteActor() string {
 func runChannels(args []string) {
 	fs := flag.NewFlagSet("channels", flag.ExitOnError)
 	app := fs.String("app", "", "app name")
-	acctRaw, acctOf := accountFlags(fs)
+	acctRaw, acctIDRaw, acctOf := accountFlags(fs)
 	consoleFlag := fs.String("console", "", "console origin to read through (API mode only; default: the only logged-in one)")
 	fs.Parse(args)
 	if *app == "" {
-		log.Fatal("usage: carlos channels -app <a> [-account <sqid-or-name>] [-console <origin>]")
+		log.Fatal("usage: carlos channels -app <a> [-account <sqid-or-name>] [-account-id <sqid>] [-console <origin>]")
 	}
 
 	sess, err := resolveMode(*consoleFlag)
@@ -1061,7 +1083,7 @@ func runChannels(args []string) {
 		log.Fatal(err)
 	}
 	if sess != nil {
-		acct := *acctRaw
+		acct := apiAccount(acctRaw, acctIDRaw)
 		fmt.Fprintf(stdout, "using %s as %s\n", sess.console, sess.address)
 		chans, err := sess.channels(context.Background(), acct, *app)
 		if err != nil {
@@ -1105,11 +1127,11 @@ func runChannels(args []string) {
 func runRollback(args []string) {
 	fs := flag.NewFlagSet("rollback", flag.ExitOnError)
 	app := fs.String("app", "", "app name")
-	acctRaw, acctOf := accountFlags(fs)
+	acctRaw, acctIDRaw, acctOf := accountFlags(fs)
 	consoleFlag := fs.String("console", "", "console origin to roll back through (API mode only; default: the only logged-in one)")
 	fs.Parse(args)
 	if *app == "" || fs.NArg() != 1 {
-		log.Fatal("usage: carlos rollback -app <a> [-console <origin>] <channel>")
+		log.Fatal("usage: carlos rollback -app <a> [-account <sqid-or-name>] [-account-id <sqid>] [-console <origin>] <channel>")
 	}
 
 	sess, err := resolveMode(*consoleFlag)
@@ -1117,7 +1139,7 @@ func runRollback(args []string) {
 		log.Fatal(err)
 	}
 	if sess != nil {
-		acct := *acctRaw
+		acct := apiAccount(acctRaw, acctIDRaw)
 		fmt.Fprintf(stdout, "using %s as %s\n", sess.console, sess.address)
 		if err := sess.rollback(context.Background(), acct, *app, fs.Arg(0)); err != nil {
 			log.Fatal(err)
@@ -1141,17 +1163,17 @@ func runRollback(args []string) {
 const ledgerUsage = `usage: carlos ledger <command>
 
 commands:
-  append  -app <a> [-account <acct>] <ledger> <entry.json|->
+  append  -app <a> [-account <acct>] [-account-id <sqid>] <ledger> <entry.json|->
                                        append one JSON entry to the chain —
                                        reads the file, or stdin with "-";
                                        validated as JSON before it is sent
-  head    -app <a> [-account <acct>] <ledger>
+  head    -app <a> [-account <acct>] [-account-id <sqid>] <ledger>
                                        print the chain's HEAD.json verbatim
-  list    -app <a> [-account <acct>]
+  list    -app <a> [-account <acct>] [-account-id <sqid>]
                                        list this app's ledger names and its
                                        publish manifest (what's public, if
                                        anything)
-  publish -app <a> [-account <acct>] [-public=true|false] [-title <t>] <ledger>...
+  publish -app <a> [-account <acct>] [-account-id <sqid>] [-public=true|false] [-title <t>] <ledger>...
                                        add these ledgers to what this app
                                        serves publicly (additive: the ones
                                        already public stay public, and an
@@ -1159,7 +1181,7 @@ commands:
                                        -public=false removes just these,
                                        taking the app private only when
                                        nothing is left
-  blob    -app <a> [-account <acct>] <ledger> <file>...
+  blob    -app <a> [-account <acct>] [-account-id <sqid>] <ledger> <file>...
                                        upload one or more content-addressed
                                        blobs (create-only; re-upload of
                                        identical bytes is a no-op)
@@ -1224,7 +1246,7 @@ func ledgerAPISession(consoleFlag string) *apiSession {
 	return sess
 }
 
-// ledgerAccountFlag registers the ONE account flag a ledger verb has, in
+// ledgerAccountFlags registers the account flags a ledger verb has, in
 // place of accountFlags. accountFlags also registers -registry, the local
 // registry database that resolves an account name in DIRECT-bucket mode —
 // and ledgerAPISession refuses direct mode outright (spec §2.3: no bucket
@@ -1232,19 +1254,24 @@ func ledgerAPISession(consoleFlag string) *apiSession {
 // dead: nothing here ever opens a registry, and offering the flag advertises
 // a mode that does not exist. The account is resolved server-side, by the
 // console, against the caller's own memberships — which is why -account
-// takes a sqid OR a name here and needs no local database to do it.
-func ledgerAccountFlag(fs *flag.FlagSet) *string {
-	return fs.String("account", "ops", "account (sqid or name) the app belongs to — resolved by the console")
+// takes a sqid OR a name here and needs no local database to do it —
+// and why -account-id needs no local database either: it rides the wire as
+// ?exact=sqid, the console-side switch that makes the segment match as a
+// sqid only, so the console's own symmetric resolution can never name-match
+// it.
+func ledgerAccountFlags(fs *flag.FlagSet) (raw, rawID *string) {
+	return fs.String("account", "ops", "account (sqid or name) the app belongs to — resolved by the console"),
+		fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes -account")
 }
 
 func runLedgerAppend(args []string) {
 	fs := flag.NewFlagSet("ledger append", flag.ExitOnError)
 	app := fs.String("app", "", "app name")
-	acctRaw := ledgerAccountFlag(fs)
+	acctRaw, acctIDRaw := ledgerAccountFlags(fs)
 	consoleFlag := fs.String("console", "", "console origin to append through (default: the only logged-in one)")
 	fs.Parse(args)
 	if *app == "" || fs.NArg() != 2 {
-		log.Fatal("usage: carlos ledger append -app <a> [-account <acct>] <ledger> <entry.json|->")
+		log.Fatal("usage: carlos ledger append -app <a> [-account <acct>] [-account-id <sqid>] <ledger> <entry.json|->")
 	}
 	name, src := fs.Arg(0), fs.Arg(1)
 	if !ledger.ValidName(name) {
@@ -1270,7 +1297,7 @@ func runLedgerAppend(args []string) {
 
 	sess := ledgerAPISession(*consoleFlag)
 	fmt.Fprintf(stdout, "using %s as %s\n", sess.console, sess.address)
-	a, err := sess.ledgerAppend(context.Background(), *acctRaw, *app, name, json.RawMessage(raw))
+	a, err := sess.ledgerAppend(context.Background(), apiAccount(acctRaw, acctIDRaw), *app, name, json.RawMessage(raw))
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -1284,11 +1311,11 @@ func runLedgerAppend(args []string) {
 func runLedgerHead(args []string) {
 	fs := flag.NewFlagSet("ledger head", flag.ExitOnError)
 	app := fs.String("app", "", "app name")
-	acctRaw := ledgerAccountFlag(fs)
+	acctRaw, acctIDRaw := ledgerAccountFlags(fs)
 	consoleFlag := fs.String("console", "", "console origin to read through (default: the only logged-in one)")
 	fs.Parse(args)
 	if *app == "" || fs.NArg() != 1 {
-		log.Fatal("usage: carlos ledger head -app <a> [-account <acct>] <ledger>")
+		log.Fatal("usage: carlos ledger head -app <a> [-account <acct>] [-account-id <sqid>] <ledger>")
 	}
 	name := fs.Arg(0)
 	if !ledger.ValidName(name) {
@@ -1296,7 +1323,7 @@ func runLedgerHead(args []string) {
 	}
 
 	sess := ledgerAPISession(*consoleFlag)
-	h, err := sess.ledgerHead(context.Background(), *acctRaw, *app, name)
+	h, err := sess.ledgerHead(context.Background(), apiAccount(acctRaw, acctIDRaw), *app, name)
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -1310,16 +1337,16 @@ func runLedgerHead(args []string) {
 func runLedgerList(args []string) {
 	fs := flag.NewFlagSet("ledger list", flag.ExitOnError)
 	app := fs.String("app", "", "app name")
-	acctRaw := ledgerAccountFlag(fs)
+	acctRaw, acctIDRaw := ledgerAccountFlags(fs)
 	consoleFlag := fs.String("console", "", "console origin to read through (default: the only logged-in one)")
 	fs.Parse(args)
 	if *app == "" {
-		log.Fatal("usage: carlos ledger list -app <a> [-account <acct>]")
+		log.Fatal("usage: carlos ledger list -app <a> [-account <acct>] [-account-id <sqid>]")
 	}
 
 	sess := ledgerAPISession(*consoleFlag)
 	fmt.Fprintf(stdout, "using %s as %s\n", sess.console, sess.address)
-	body, err := sess.ledgerList(context.Background(), *acctRaw, *app)
+	body, err := sess.ledgerList(context.Background(), apiAccount(acctRaw, acctIDRaw), *app)
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -1358,13 +1385,13 @@ func runLedgerList(args []string) {
 func runLedgerPublish(args []string) {
 	fs := flag.NewFlagSet("ledger publish", flag.ExitOnError)
 	app := fs.String("app", "", "app name")
-	acctRaw := ledgerAccountFlag(fs)
+	acctRaw, acctIDRaw := ledgerAccountFlags(fs)
 	public := fs.Bool("public", true, "serve these ledgers publicly (-public=false unpublishes)")
 	title := fs.String("title", "", "display title for the published set")
 	consoleFlag := fs.String("console", "", "console origin to publish through (default: the only logged-in one)")
 	fs.Parse(args)
 	if *app == "" || fs.NArg() == 0 {
-		log.Fatal("usage: carlos ledger publish -app <a> [-account <acct>] [-public=true|false] [-title <t>] <ledger>...")
+		log.Fatal("usage: carlos ledger publish -app <a> [-account <acct>] [-account-id <sqid>] [-public=true|false] [-title <t>] <ledger>...")
 	}
 	names := fs.Args()
 	for _, n := range names {
@@ -1376,7 +1403,7 @@ func runLedgerPublish(args []string) {
 	sess := ledgerAPISession(*consoleFlag)
 	fmt.Fprintf(stdout, "using %s as %s\n", sess.console, sess.address)
 	m := ledger.Manifest{Public: *public, Ledgers: names, Title: *title}
-	got, err := sess.ledgerPublish(context.Background(), *acctRaw, *app, m)
+	got, err := sess.ledgerPublish(context.Background(), apiAccount(acctRaw, acctIDRaw), *app, m)
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -1400,11 +1427,11 @@ func runLedgerPublish(args []string) {
 func runLedgerBlob(args []string) {
 	fs := flag.NewFlagSet("ledger blob", flag.ExitOnError)
 	app := fs.String("app", "", "app name")
-	acctRaw := ledgerAccountFlag(fs)
+	acctRaw, acctIDRaw := ledgerAccountFlags(fs)
 	consoleFlag := fs.String("console", "", "console origin to upload through (default: the only logged-in one)")
 	fs.Parse(args)
 	if *app == "" || fs.NArg() < 2 {
-		log.Fatal("usage: carlos ledger blob -app <a> [-account <acct>] <ledger> <file>...")
+		log.Fatal("usage: carlos ledger blob -app <a> [-account <acct>] [-account-id <sqid>] <ledger> <file>...")
 	}
 	name := fs.Arg(0)
 	if !ledger.ValidName(name) {
@@ -1422,7 +1449,7 @@ func runLedgerBlob(args []string) {
 		if len(data) > ledger.MaxBlob {
 			log.Fatalf("ledger blob: %s is %d bytes, exceeds the %d byte cap", path, len(data), ledger.MaxBlob)
 		}
-		sha, err := sess.ledgerBlob(context.Background(), *acctRaw, *app, name, data)
+		sha, err := sess.ledgerBlob(context.Background(), apiAccount(acctRaw, acctIDRaw), *app, name, data)
 		if err != nil {
 			log.Fatal(err)
 		}

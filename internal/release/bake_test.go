@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -354,5 +355,255 @@ func TestFirstSeenSaveReplacesFileItCannotWriteInPlace(t *testing.T) {
 	}
 	if _, ok := reloaded.Channels[channelClockKey("acct", "app", "stable")]["v1"]; !ok {
 		t.Fatal("observation missing after Save")
+	}
+}
+
+// The pipelines spec defines edge as "picked up as it lands — no human in
+// the loop, by definition". Without its own entry, HoldFor fail-closes edge
+// to 72h — longer than beta, and a spec violation (2026-08-04 console bake
+// controls spec, §1/§8).
+func TestHoldForEdgeIsZero(t *testing.T) {
+	if d := HoldFor(DefaultHolds, "edge"); d != 0 {
+		t.Fatalf("edge hold = %v, want 0", d)
+	}
+}
+
+// The box-side production memory (2026-08-04 console bake controls spec §4).
+// Scenario table, because the security content IS the state machine: the
+// default is off; on is instant; off ratchets on the box's own clock; a
+// DELETED flag never downgrades a box that saw true; a stale replayed off
+// cannot roll back a newer on.
+func TestProductionMemoryRatchet(t *testing.T) {
+	base := time.Date(2026, 8, 4, 12, 0, 0, 0, time.UTC)
+	flag := func(prod bool, setAt time.Time) *ProductionFlag {
+		return &ProductionFlag{Schema: 1, Account: "bab", App: "kass",
+			Production: prod, SetAt: setAt}
+	}
+	newClock := func() *FirstSeen {
+		st := LoadFirstSeen(filepath.Join(t.TempDir(), "clock.json"))
+		st.Jitter = 0 // determinism: eligibility is exactly firstSeen + hold
+		return st
+	}
+
+	t.Run("default is off", func(t *testing.T) {
+		st := newClock()
+		if st.ProductionBake("bab", "kass", nil, true, DefaultHolds, base) {
+			t.Fatal("an app with no flag ever seen bakes")
+		}
+	})
+
+	t.Run("unverifiable flag fails toward baking", func(t *testing.T) {
+		st := newClock()
+		if !st.ProductionBake("bab", "kass", fmt.Errorf("sig"), true, DefaultHolds, base) {
+			t.Fatal("a corrupt flag read as the default instead of production")
+		}
+	})
+
+	t.Run("on is instant, deletion is not a downgrade", func(t *testing.T) {
+		st := newClock()
+		if !st.ObserveProduction("bab", "kass", flag(true, base), base) {
+			t.Fatal("first observation did not change the clock")
+		}
+		if !st.ProductionBake("bab", "kass", nil, true, DefaultHolds, base) {
+			t.Fatal("production: true did not apply immediately")
+		}
+		// The object vanishes from the bucket (flag == nil every later pass):
+		// the box holds its verdict.
+		st.ObserveProduction("bab", "kass", nil, base.Add(time.Hour))
+		if !st.ProductionBake("bab", "kass", nil, true, DefaultHolds, base.Add(time.Hour)) {
+			t.Fatal("deleting the flag object downgraded a box that saw true")
+		}
+	})
+
+	t.Run("off ratchets for the stable window", func(t *testing.T) {
+		st := newClock()
+		st.ObserveProduction("bab", "kass", flag(true, base), base)
+		off := flag(false, base.Add(time.Hour))
+		st.ObserveProduction("bab", "kass", off, base.Add(2*time.Hour)) // box sees it an hour late
+		hold := HoldFor(DefaultHolds, RungStable)
+		// Still baking just inside the window, measured from the box's OWN
+		// sighting (base+2h), not the flag's set_at (base+1h).
+		if !st.ProductionBake("bab", "kass", nil, true, DefaultHolds, base.Add(2*time.Hour).Add(hold-time.Minute)) {
+			t.Fatal("off was honored before the ratchet elapsed")
+		}
+		if st.ProductionBake("bab", "kass", nil, true, DefaultHolds, base.Add(2*time.Hour).Add(hold+time.Minute)) {
+			t.Fatal("off was not honored after the ratchet elapsed")
+		}
+	})
+
+	t.Run("no bakeable head skips the ratchet", func(t *testing.T) {
+		st := newClock()
+		st.ObserveProduction("bab", "kass", flag(true, base), base)
+		st.ObserveProduction("bab", "kass", flag(false, base.Add(time.Hour)), base.Add(time.Hour))
+		if st.ProductionBake("bab", "kass", nil, false, DefaultHolds, base.Add(time.Hour)) {
+			t.Fatal("carve-out: nothing at a held head, yet off still ratcheted")
+		}
+	})
+
+	t.Run("a stale off cannot be replayed over a newer on", func(t *testing.T) {
+		st := newClock()
+		staleOff := flag(false, base)
+		st.ObserveProduction("bab", "kass", staleOff, base)
+		st.ObserveProduction("bab", "kass", flag(true, base.Add(time.Hour)), base.Add(time.Hour))
+		// Attacker re-writes the old signed off object; the box refuses to
+		// regress below the newest set_at it has honored.
+		if st.ObserveProduction("bab", "kass", staleOff, base.Add(2*time.Hour)) {
+			t.Fatal("a replayed stale flag changed the clock")
+		}
+		if !st.ProductionBake("bab", "kass", nil, true, DefaultHolds, base.Add(100*time.Hour)) {
+			t.Fatal("a replayed stale off eventually turned the bake off")
+		}
+	})
+
+	t.Run("memory survives a save/load round trip", func(t *testing.T) {
+		st := newClock()
+		st.ObserveProduction("bab", "kass", flag(true, base), base)
+		if err := st.Save(); err != nil {
+			t.Fatal(err)
+		}
+		st2 := LoadFirstSeen(st.path)
+		if !st2.ProductionBake("bab", "kass", nil, true, DefaultHolds, base) {
+			t.Fatal("production memory did not survive persistence")
+		}
+	})
+
+	// Task-4-review fix 2: prodKey must fold the ops account the same way
+	// channelClockKey does, or an app addressed as "" (the pre-accounts
+	// bare shape some callers still use) and the same app addressed as
+	// OpsAccount silently keep SEPARATE production memories.
+	t.Run("prodKey folds the ops account like channelClockKey", func(t *testing.T) {
+		st := newClock()
+		st.ObserveProduction(OpsAccount, "kass", flag(true, base), base)
+		if !st.ProductionBake("", "kass", nil, true, DefaultHolds, base) {
+			t.Fatal(`observed under OpsAccount, not found evaluating under ""`)
+		}
+
+		st2 := newClock()
+		st2.ObserveProduction("", "kass", flag(true, base), base)
+		if !st2.ProductionBake(OpsAccount, "kass", nil, true, DefaultHolds, base) {
+			t.Fatal(`observed under "", not found evaluating under OpsAccount`)
+		}
+		// No free ride for an unrelated account: "bab"/"kass" (the ops
+		// account) must not satisfy "zzz"/"kass".
+		if st2.ProductionBake("zzz", "kass", nil, true, DefaultHolds, base) {
+			t.Fatal("an unrelated account satisfied the ops account's production memory")
+		}
+	})
+
+	// Task-4-review fix 3a: re-reading the SAME off object (the every-pass
+	// re-read, not a fresh sighting) must not change anything — in
+	// particular must not push the ratchet clock forward from the box's
+	// FIRST sighting to whatever pass happens to re-read it.
+	t.Run("equal set_at re-read does not reset the ratchet clock", func(t *testing.T) {
+		st := newClock()
+		st.ObserveProduction("bab", "kass", flag(true, base), base)
+		off := flag(false, base.Add(time.Hour))
+		st.ObserveProduction("bab", "kass", off, base.Add(2*time.Hour)) // first sighting
+		if st.ObserveProduction("bab", "kass", off, base.Add(3*time.Hour)) {
+			t.Fatal("re-reading the identical off object reported a change")
+		}
+		hold := HoldFor(DefaultHolds, RungStable)
+		// Still measured from the FIRST sighting (base+2h), not the re-read
+		// (base+3h) — a re-read one hour later must not buy the flag one
+		// more hour of ratchet.
+		if !st.ProductionBake("bab", "kass", nil, true, DefaultHolds, base.Add(2*time.Hour).Add(hold-time.Minute)) {
+			t.Fatal("off honored before the ratchet from its first sighting elapsed")
+		}
+		if st.ProductionBake("bab", "kass", nil, true, DefaultHolds, base.Add(2*time.Hour).Add(hold+time.Minute)) {
+			t.Fatal("re-reading the same object pushed the ratchet clock forward")
+		}
+	})
+
+	// Task-4-review fix 3b: an in-progress off-ratchet (not just a bare
+	// "on" latch) must itself survive Save/LoadFirstSeen.
+	t.Run("off-state ratchet survives a save/load round trip", func(t *testing.T) {
+		st := newClock()
+		st.ObserveProduction("bab", "kass", flag(true, base), base)
+		st.ObserveProduction("bab", "kass", flag(false, base.Add(time.Hour)), base.Add(time.Hour))
+		if err := st.Save(); err != nil {
+			t.Fatal(err)
+		}
+		st2 := LoadFirstSeen(st.path)
+		hold := HoldFor(DefaultHolds, RungStable)
+		if !st2.ProductionBake("bab", "kass", nil, true, DefaultHolds, base.Add(time.Hour).Add(hold-time.Minute)) {
+			t.Fatal("off-state ratchet lost on reload: should still be baking mid-window")
+		}
+		if st2.ProductionBake("bab", "kass", nil, true, DefaultHolds, base.Add(time.Hour).Add(hold+time.Minute)) {
+			t.Fatal("off-state ratchet lost on reload: should be off past the window")
+		}
+	})
+
+	// Task-4-review fix 3c: the ratchet is jittered exactly like any other
+	// hold (HoldFor's formula), not a bare, un-jittered 72h.
+	t.Run("the ratchet is jittered like any other hold", func(t *testing.T) {
+		st := LoadFirstSeen(filepath.Join(t.TempDir(), "clock.json"))
+		st.Jitter = 0.2
+		st.ObserveProduction("bab", "kass", flag(true, base), base)
+		st.ObserveProduction("bab", "kass", flag(false, base.Add(time.Hour)), base.Add(time.Hour))
+		hold := HoldFor(DefaultHolds, RungStable) // 72h, unjittered
+		if !st.ProductionBake("bab", "kass", nil, true, DefaultHolds, base.Add(time.Hour).Add(hold).Add(time.Minute)) {
+			t.Fatal("jitter not applied: off honored right at the un-jittered window")
+		}
+		jittered := time.Duration(float64(hold) * 1.2)
+		if st.ProductionBake("bab", "kass", nil, true, DefaultHolds, base.Add(time.Hour).Add(jittered).Add(time.Minute)) {
+			t.Fatal("jitter not applied: off still honored past the jittered window")
+		}
+	})
+
+	// Task-4-review fix 3d: an app declared off and NEVER on has nothing to
+	// ratchet — it must never bake, immediately and forever.
+	t.Run("an app declared off and never on never bakes", func(t *testing.T) {
+		st := newClock()
+		st.ObserveProduction("bab", "kass", flag(false, base), base)
+		if st.ProductionBake("bab", "kass", nil, true, DefaultHolds, base) {
+			t.Fatal("an app declared off, never on, baked immediately")
+		}
+		if st.ProductionBake("bab", "kass", nil, true, DefaultHolds, base.Add(1000*time.Hour)) {
+			t.Fatal("an app declared off, never on, baked eventually")
+		}
+	})
+}
+
+// Task-4-review fix 1 (Critical): LoadFirstSeen must distinguish a file that
+// read but did not PARSE from a file that is simply absent. Before this fix
+// both collapsed to the same "empty clock" result, which for the CHANNEL
+// clock is fine (fails closed either way — everything re-bakes from now),
+// but for the PRODUCTION memory silently failed OPEN: a corrupt clock file
+// (mem == nil for every app) made ProductionBake return false, instantly
+// un-baking every production app on the box. A corrupt file must instead
+// fail TOWARD baking (st.tainted), while an absent file — a genuinely fresh
+// box — still gets the ordinary false default.
+func TestCorruptClockFailsTowardBakingNotAwayFromIt(t *testing.T) {
+	base := time.Date(2026, 8, 4, 12, 0, 0, 0, time.UTC)
+
+	path := filepath.Join(t.TempDir(), "clock.json")
+	if err := os.WriteFile(path, []byte("{ this is not json"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	st := LoadFirstSeen(path)
+	if !st.ProductionBake("bab", "kass", nil, true, DefaultHolds, base) {
+		t.Fatal("a corrupt clock file did not fail toward baking")
+	}
+
+	// A genuinely fresh box (no file at all) is a different case entirely —
+	// still the ordinary false default, not tainted.
+	fresh := LoadFirstSeen(filepath.Join(t.TempDir(), "absent.json"))
+	if fresh.ProductionBake("bab", "kass", nil, true, DefaultHolds, base) {
+		t.Fatal("a fresh box with no clock file baked by default")
+	}
+
+	// A file that EXISTS but can't be read at all (not "did not parse") is
+	// a different os.ReadFile failure mode than os.ErrNotExist — a
+	// directory sitting at the clock path is the easiest way to reproduce
+	// it portably (EISDIR), and review found the first cut of this fix only
+	// tainted the "read OK, parse failed" branch, leaving this one to
+	// silently fail open.
+	dirPath := filepath.Join(t.TempDir(), "clock.json")
+	if err := os.Mkdir(dirPath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	unreadable := LoadFirstSeen(dirPath)
+	if !unreadable.ProductionBake("bab", "kass", nil, true, DefaultHolds, base) {
+		t.Fatal("an unreadable (directory-at-path) clock file did not fail toward baking")
 	}
 }

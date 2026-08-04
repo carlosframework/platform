@@ -234,6 +234,14 @@ func TestConsoleE2E(t *testing.T) {
 		t.Fatal("welcome flash survived a second page view")
 	}
 
+	// Bake estimates only render for an app the production flag marks on
+	// (2026-08-04 console bake controls spec §7) — seed it so the "bakes
+	// until ~" assertion below still exercises the baking path rather than
+	// the new "nothing bakes without the flag" zeroing.
+	if err := release.SetProduction(context.Background(), fx.rel, fx.priv, release.OpsAccount, "kass", true, "test"); err != nil {
+		t.Fatal(err)
+	}
+
 	// Detail page: routes and channels, with the bake approximation labeled.
 	status, _, body := get(t, c, fx.u("/apps/kass"))
 	if status != 200 {
@@ -298,9 +306,11 @@ func TestReturningSignInViaConfirmationLink(t *testing.T) {
 		t.Fatalf("no confirmation link in sealed body: %q", sent.Body)
 	}
 
-	// The link mints a session — once.
-	if status, loc, _ := get(t, c, link); status != http.StatusSeeOther || loc != fx.path("/") {
-		t.Fatalf("confirm = %d -> %q, want 303 -> /apps", status, loc)
+	// The link mints a session — once. Landing prefers the readable segment:
+	// the fixture's only account for paul is named "ops", slug-shaped and
+	// unique for him, so preferredSeg picks the name over fx.sqid ("bab").
+	if status, loc, _ := get(t, c, link); status != http.StatusSeeOther || loc != "/a/ops/" {
+		t.Fatalf("confirm = %d -> %q, want 303 -> /a/ops/", status, loc)
 	}
 	_, _, body = get(t, c, fx.u("/"))
 	if !strings.Contains(body, "kass") {
@@ -487,9 +497,11 @@ func TestPromoteFlow(t *testing.T) {
 		t.Fatalf("edge pointer = %+v, want v3", p)
 	}
 	_, _, body = get(t, c, fx.u("/apps/kass"))
-	if !strings.Contains(body, "Promoted v3 to edge.") ||
-		!strings.Contains(body, "bake window") || !strings.Contains(body, "rollback never bakes") {
-		t.Fatalf("promote flash missing bake note:\n%s", body)
+	// edge holds zero — pipelines spec: merged to main is picked up as it lands.
+	// The flash for an edge promotion contains only "Promoted v3 to edge." without
+	// the "bake window" text that a held channel gets on a PRODUCTION app.
+	if !strings.Contains(body, `<p class="banner">Promoted v3 to edge.</p>`) {
+		t.Fatalf("edge promotion flash incorrect:\n%s", body)
 	}
 
 	// One rung at a time, up to stable — which is the rung that asks for a
@@ -499,8 +511,12 @@ func TestPromoteFlow(t *testing.T) {
 	if p := fx.channelVersion(t, "kass", "beta"); p.Version != "v3" {
 		t.Fatalf("beta pointer = %+v, want v3", p)
 	}
-	if _, _, body := get(t, c, fx.u("/apps/kass")); !strings.Contains(body, "Promoted v3 to beta.") {
-		t.Fatal("no beta promote flash")
+	// beta HOLDS, but this app has no production flag — the default is not
+	// production (bake controls spec §2), so its boxes adopt beta immediately
+	// and the flash must not promise a window. The exact banner is asserted,
+	// not a substring: "no bake note here" is the property under test.
+	if _, _, body := get(t, c, fx.u("/apps/kass")); !strings.Contains(body, `<p class="banner">Promoted v3 to beta.</p>`) {
+		t.Fatalf("beta promotion flash incorrect (a flagless app must not be promised a bake window):\n%s", body)
 	}
 	postGated(t, fx, c, fx.u("/apps/kass/promote"),
 		url.Values{"csrf": {csrf}, "version": {"v3"}, "channel": {"stable"}})
@@ -865,6 +881,20 @@ func TestPromotionsDisabledWithoutKey(t *testing.T) {
 	if status, _, _ := postForm(t, c, fx.u("/apps/kass/canary/retire"),
 		url.Values{"csrf": {csrf}, "name": {"x"}}); status != http.StatusServiceUnavailable {
 		t.Fatalf("keyless canary retire = %d, want 503", status)
+	}
+	// The bake controls sign too — the flag is a root-signed object and
+	// fast-track re-signs a pointer, so both are mutations a keyless console
+	// must refuse rather than fail halfway through.
+	if status, _, _ := postForm(t, c, fx.u("/apps/kass/production"),
+		url.Values{"csrf": {csrf}, "production": {"on"}}); status != http.StatusServiceUnavailable {
+		t.Fatalf("keyless production flag = %d, want 503", status)
+	}
+	if status, _, _ := postForm(t, c, fx.u("/apps/kass/fasttrack"),
+		url.Values{"csrf": {csrf}, "channel": {"stable"}}); status != http.StatusServiceUnavailable {
+		t.Fatalf("keyless fast-track = %d, want 503", status)
+	}
+	if f, err := release.GetProduction(context.Background(), fx.rel, fx.pub, release.OpsAccount, "kass"); err != nil || f != nil {
+		t.Fatalf("keyless console wrote a production flag: %+v (%v)", f, err)
 	}
 	if p := fx.channelVersion(t, "kass", "stable"); p.Version != "v1" {
 		t.Fatalf("keyless console moved a pointer to %s", p.Version)

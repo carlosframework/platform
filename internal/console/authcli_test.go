@@ -412,12 +412,12 @@ func TestCLICreatesAccountOwnedByTheToken(t *testing.T) {
 	fx := newConsoleFixture(t)
 	token := cliToken(t, fx, "paul@keymail.dev", "code-acct")
 
-	status, out := postJSON(t, fx.ts.URL+"/auth/cli/accounts", map[string]string{"name": "Kass"}, token)
+	status, out := postJSON(t, fx.ts.URL+"/auth/cli/accounts", map[string]string{"name": "kass"}, token)
 	if status != http.StatusOK {
 		t.Fatalf("accounts create = %d %v", status, out)
 	}
 	sqid := str(t, out, "sqid")
-	if sqid == "" || str(t, out, "name") != "Kass" || str(t, out, "owner") != "paul@keymail.dev" {
+	if sqid == "" || str(t, out, "name") != "kass" || str(t, out, "owner") != "paul@keymail.dev" {
 		t.Fatalf("accounts create returned %v", out)
 	}
 	acct, err := fx.st.AccountBySqid(sqid)
@@ -439,6 +439,12 @@ func TestCLICreatesAccountOwnedByTheToken(t *testing.T) {
 	}
 	if status, _ := postJSON(t, fx.ts.URL+"/auth/cli/accounts", map[string]string{"name": ""}, token); status != http.StatusBadRequest {
 		t.Fatalf("nameless accounts create = %d, want 400", status)
+	}
+	// A non-slug name is refused the same way: it would appear in URLs and
+	// -account exactly as typed.
+	if status, _ := postJSON(t, fx.ts.URL+"/auth/cli/accounts",
+		map[string]string{"name": "Paul's Stuff!"}, token); status != http.StatusBadRequest {
+		t.Fatalf("non-slug accounts create = %d, want 400", status)
 	}
 }
 
