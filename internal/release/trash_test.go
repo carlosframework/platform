@@ -5,6 +5,7 @@ import (
 	"crypto/ed25519"
 	"errors"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 )
@@ -76,6 +77,46 @@ func TestReadAppTombstoneParsesWireShape(t *testing.T) {
 	want := time.Date(2026, 8, 4, 16, 0, 0, 0, time.UTC)
 	if tomb.Account != "bab" || tomb.App != "derp" || tomb.Actor != "paul@keymail.dev" || !tomb.DeletedAt.Equal(want) {
 		t.Fatalf("tombstone fields: %+v", tomb)
+	}
+	// The schema is part of the shape, not decoration: the refusal below
+	// only means anything if the happy path really carries a 1.
+	if tomb.Schema != 1 {
+		t.Fatalf("schema = %d, want 1", tomb.Schema)
+	}
+}
+
+// A marker written by a future box, in a shape this one has never seen, is
+// refused — and refusal is the safe direction: the app keeps serving and
+// keeps its bytes until this box is upgraded. Believing an unknown schema
+// would hide or destroy on terms nobody here can read.
+func TestReadAppTombstoneRefusesUnknownSchema(t *testing.T) {
+	ctx := context.Background()
+	s := NewDirStore(t.TempDir())
+	body := []byte(`{"schema":2,"account":"bab","app":"derp","deleted_at":"2026-08-04T16:00:00Z","actor":"paul@keymail.dev"}`)
+	if _, err := s.Put(ctx, AppTombstoneKey("bab", "derp"), body, ""); err != nil {
+		t.Fatal(err)
+	}
+	tomb, err := ReadAppTombstone(ctx, s, "bab", "derp")
+	if err == nil {
+		t.Fatalf("schema 2 marker was believed: %+v", tomb)
+	}
+	if !strings.Contains(err.Error(), "schema 2") {
+		t.Errorf("error %q does not name the schema it refused", err)
+	}
+	// And the refusal must reach the destructive path as a refusal, not as
+	// "no marker" — PurgeApp errors rather than deciding there is nothing
+	// to purge.
+	if err := PurgeApp(ctx, s, nil, "bab", "derp", time.Now()); err == nil || errors.Is(err, ErrNotTrashed) {
+		t.Errorf("PurgeApp on an unreadable-schema marker: %v, want a refusal", err)
+	}
+	// A schema-0 body (the field missing entirely) is refused for the same
+	// reason: a marker that does not say what it is, is not a marker.
+	if _, err := s.Put(ctx, AppTombstoneKey("bab", "noschema"),
+		[]byte(`{"account":"bab","app":"noschema","deleted_at":"2026-08-04T16:00:00Z"}`), ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReadAppTombstone(ctx, s, "bab", "noschema"); err == nil {
+		t.Fatal("schema-less marker was not refused")
 	}
 }
 

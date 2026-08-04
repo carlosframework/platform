@@ -38,10 +38,11 @@ type Config struct {
 	AcmeDir string
 	// Now is the clock seam; nil = time.Now.
 	Now func() time.Time
-	// ReleasePub verifies the production flag before the auto-purge pass
-	// destroys anything. nil disables purging entirely — a box that cannot
-	// verify must not destroy — and the app simply stays hidden, which is
-	// the reversible half of deletion and costs nothing to leave in place.
+	// ReleasePub verifies the production flag: before a trash marker is
+	// allowed to drop an app's routes (§1c) and again before the auto-purge
+	// pass destroys anything (§1d). nil disables purging entirely — a box
+	// that cannot verify must not destroy — and leaves the route-drop
+	// unguarded, which §1c explains and accepts.
 	ReleasePub ed25519.PublicKey
 }
 
@@ -58,7 +59,8 @@ type Config struct {
 // INSTRUCTED: every route of an app carrying a valid trash marker, custom
 // domains included. The marker is not something this pass inferred; it is the
 // owner saying stop serving this app, and a custom domain still serving a
-// "deleted" app would be the worse betrayal (§1c).
+// "deleted" app would be the worse betrayal (§1c) — unless the app is flagged
+// production, which outranks the marker on any box that can verify the flag.
 func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg Config) error {
 	if cfg.AppsDomain == "" {
 		return nil // inert until configured
@@ -146,6 +148,15 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 	// believe must not destroy routes, so the app stays live and the log
 	// says why, every pass, until someone fixes or removes the object.
 	//
+	// And a valid marker does NOT outrank the production flag. The marker is
+	// unsigned by design — anything holding PutObject on the bucket can write
+	// one — so without this check a writer with no signing key could park a
+	// marker on a production app and take its routes down fleet-wide, on
+	// every box, at the next tick. Dropping every route of a production app
+	// is an outage, which is precisely what the flag exists to prevent, so
+	// the same contradiction the purge path refuses (§1d) is refused here:
+	// flag ON, or flag UNREADABLE, and the marker is not acted on at all.
+	//
 	// Collected before the linkage below purely so the set is complete when
 	// the removal pass (right after 1b's stamping) reads it. The linkage
 	// itself does NOT skip trashed apps — see the stamping loop for why.
@@ -160,9 +171,28 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 			log.Printf("domains: ignoring trash marker for %s/%s: %v", acct, app, err)
 			continue
 		}
-		if tomb != nil {
-			trashed[appKey{acct, app}] = tomb
+		if tomb == nil {
+			continue
 		}
+		// A KEYLESS box acts on the marker, deliberately. It cannot verify a
+		// flag, and the alternative — hold every trash forever wherever there
+		// is no pubkey — would break hiding entirely on legitimately keyless
+		// deployments, whose owners have no way to make the guard pass. The
+		// guard is where it matters: every SERVING box carries the pubkey
+		// already (adoption needs it), so production traffic is covered, and
+		// the destructive half (§1d) refuses outright without a key.
+		if cfg.ReleasePub != nil {
+			flag, err := release.GetProduction(ctx, s, cfg.ReleasePub, acct, app)
+			if err != nil {
+				log.Printf("domains: cannot read the production flag for %s/%s — refusing to act on the trash marker: %v", acct, app, err)
+				continue
+			}
+			if flag != nil && flag.Production {
+				log.Printf("domains: trash marker on production app %s/%s — refusing to act on it; turn production off first", acct, app)
+				continue
+			}
+		}
+		trashed[appKey{acct, app}] = tomb
 	}
 
 	// --- 1b. app→account linkage, from the KEY PATH --------------------------

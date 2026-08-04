@@ -72,6 +72,17 @@ func ReadAppTombstone(ctx context.Context, s Store, acct, app string) (*AppTombs
 	if err := json.Unmarshal(body, &t); err != nil {
 		return nil, fmt.Errorf("release: malformed trash marker for %s/%s: %w", acct, app, err)
 	}
+	// The schema is PINNED, and an unknown one refuses. A future schema 2
+	// could mean anything — a scoped marker, a partial deletion, an expiry
+	// this box has never heard of — and the two things a marker drives are
+	// hiding an app and destroying it. Refusing fails additive-safe, the way
+	// the whole wire rule wants: an old box keeps serving and keeps the
+	// bytes, loudly, until it is upgraded. Believing a shape we cannot read
+	// would be the one direction that is not recoverable.
+	if t.Schema != 1 {
+		return nil, fmt.Errorf("release: trash marker for %s/%s has schema %d — this box only understands schema 1; refusing to act on it",
+			acct, app, t.Schema)
+	}
 	if t.Account != acct || t.App != app {
 		return nil, fmt.Errorf("release: trash marker at %s claims %s/%s — path and body disagree",
 			AppTombstoneKey(acct, app), t.Account, t.App)

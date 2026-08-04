@@ -12,11 +12,13 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"log"
 	"math/big"
 	"os"
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -995,5 +997,112 @@ func TestReconcileNeverPurgesAProductionFlaggedApp(t *testing.T) {
 	}
 	if tomb, err := release.ReadAppTombstone(ctx, s, sqid, "derp"); err != nil || tomb == nil {
 		t.Fatalf("marker gone: %v, %v", tomb, err)
+	}
+}
+
+// The route-drop is as dangerous as the purge, and cheaper to reach: a trash
+// marker is UNSIGNED, so anyone holding PutObject can write one. If a marker
+// alone could take a production app's routes down, a bucket writer with no
+// signing key would have a fleet-wide outage button. So on a box that can
+// verify, the flag outranks the marker: nothing is dropped, nothing is
+// destroyed, and the contradiction is said out loud every pass.
+func TestReconcileNeverDropsRoutesOfAProductionFlaggedApp(t *testing.T) {
+	priv, pub := releaseKeys(t)
+	s, reg := dirStore(t), regWith(t,
+		registry.Route{Host: "derp.custom", Kind: "static", App: "derp",
+			Status: "ready", Channel: "stable", Account: domains.Sqid(793481920157)},
+	)
+	sqid := writeAccountManifest(t, s, 793481920157, "Kass")
+	putKey(t, s, "apps/"+sqid+"/derp/channels/stable.json")
+	// The flag goes on FIRST: SetProduction refuses a trashed app.
+	if err := release.SetProduction(ctx, s, priv, sqid, "derp", true, "paul@keymail.dev"); err != nil {
+		t.Fatal(err)
+	}
+	// Past the cooloff too, so a guard that only covered hiding would show up
+	// here as destroyed bytes.
+	deleted := time.Unix(1754000000, 0).Add(-31 * 24 * time.Hour)
+	if err := release.TrashApp(ctx, s, sqid, "derp", "eve@evil.example", deleted); err != nil {
+		t.Fatal(err)
+	}
+
+	var logged bytes.Buffer
+	log.SetOutput(&logged)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+
+	c := cfg(t)
+	c.ReleasePub = pub
+	apex := "derp." + sqid + ".oncarlos.test"
+	for pass := 1; pass <= 2; pass++ {
+		if err := domains.Reconcile(ctx, s, reg, c); err != nil {
+			t.Fatalf("pass %d: %v", pass, err)
+		}
+		// The custom domain survives, and the app is treated as live in every
+		// other respect — its platform apex mints once and is not re-minted.
+		mustGet(t, reg, "derp.custom")
+		mustGet(t, reg, apex)
+		if got := routesFor(t, reg, "derp"); len(got) != 2 {
+			t.Fatalf("pass %d: routes = %+v, want the custom domain and exactly one apex", pass, got)
+		}
+		if got := appKeysLeft(t, s, sqid, "derp"); len(got) != 3 {
+			t.Fatalf("pass %d: bytes destroyed under a production flag: %v", pass, got)
+		}
+	}
+	// The refusal is the contract, not a side effect of some later check: an
+	// operator who wrote that marker on purpose has to be told why nothing
+	// happened, every pass, or they will assume deletion is broken.
+	if !strings.Contains(logged.String(), "trash marker on production app") {
+		t.Errorf("no refusal logged; log was:\n%s", logged.String())
+	}
+}
+
+// flagUnreadableStore breaks exactly one read — the app's production flag —
+// the way an attacker with delete-but-not-sign, or a half-broken bucket,
+// would. Everything else reads normally, so the marker is perfectly valid
+// and only the flag is in doubt.
+type flagUnreadableStore struct {
+	release.Store
+	key string
+}
+
+func (s flagUnreadableStore) Get(ctx context.Context, key string) ([]byte, string, error) {
+	if key == s.key {
+		return nil, "", errors.New("bucket refused the read")
+	}
+	return s.Store.Get(ctx, key)
+}
+
+// An UNREADABLE flag refuses in the same direction as an ON one. "Cannot
+// prove it is not production" and "is production" get the same answer on
+// every destructive path in this platform, because the state an attacker can
+// manufacture is exactly the unreadable one.
+func TestReconcileDoesNotDropRoutesWhenTheProductionFlagIsUnreadable(t *testing.T) {
+	_, pub := releaseKeys(t)
+	dir, reg := dirStore(t), regWith(t,
+		registry.Route{Host: "derp.custom", Kind: "static", App: "derp",
+			Status: "ready", Channel: "stable", Account: domains.Sqid(793481920157)},
+	)
+	sqid := writeAccountManifest(t, dir, 793481920157, "Kass")
+	putKey(t, dir, "apps/"+sqid+"/derp/channels/stable.json")
+	deleted := time.Unix(1754000000, 0).Add(-31 * 24 * time.Hour)
+	if err := release.TrashApp(ctx, dir, sqid, "derp", "paul@keymail.dev", deleted); err != nil {
+		t.Fatal(err)
+	}
+	s := flagUnreadableStore{Store: dir, key: release.ProductionKey(sqid, "derp")}
+
+	var logged bytes.Buffer
+	log.SetOutput(&logged)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+
+	c := cfg(t)
+	c.ReleasePub = pub
+	if err := domains.Reconcile(ctx, s, reg, c); err != nil {
+		t.Fatal(err)
+	}
+	mustGet(t, reg, "derp.custom")
+	if got := appKeysLeft(t, dir, sqid, "derp"); len(got) != 2 {
+		t.Fatalf("bytes destroyed while the flag was unreadable: %v", got)
+	}
+	if !strings.Contains(logged.String(), "cannot read the production flag") {
+		t.Errorf("no refusal logged; log was:\n%s", logged.String())
 	}
 }
