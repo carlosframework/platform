@@ -16,6 +16,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -121,15 +122,15 @@ func (l *execLease) Replicate(ctx context.Context, dbPath string, syncInterval t
 
 func (l *execLease) Release(ctx context.Context) error { return l.held.Release(ctx) }
 
-func (b *ExecBackend) Restore(ctx context.Context, rt registry.Route) error {
+func (b *ExecBackend) Restore(ctx context.Context, rt registry.Route) (bool, error) {
 	host, dbPath := rt.Host, rt.DBPath
 	if dbPath == "" {
 		dbPath = b.defaultDBPath(host)
 	}
 	if _, err := os.Stat(dbPath); err == nil {
-		return nil // warm cache — see doWake
+		return false, nil // warm cache — see doWake
 	} else if !os.IsNotExist(err) {
-		return err
+		return false, err
 	}
 	// The DB is gone, so any leftover litestream sidecar state (meta dirs,
 	// WAL/SHM) describes a database that no longer exists — litestream's own
@@ -144,19 +145,151 @@ func (b *ExecBackend) Restore(ctx context.Context, rt registry.Route) error {
 	_ = os.RemoveAll(dbPath + "-litestream")
 	_ = os.RemoveAll(filepath.Join(filepath.Dir(dbPath), ".activator-"+filepath.Base(dbPath)+"-litestream"))
 
-	restored, err := lease.Restore(ctx, dbPath, b.Cfg.Bucket, b.Cfg.hibernatePrefix(host), b.Cfg.Region)
+	restored, err := restoreReplica(ctx, dbPath, b.Cfg.Bucket, b.Cfg.hibernatePrefix(host), b.Cfg.Region)
 	if err != nil {
-		return err
+		// "We couldn't tell" is never reported as "there was nothing there":
+		// fresh stays false on every error path, so a bucket outage can't
+		// route a live instance into the seed.
+		return false, err
 	}
 	if restored {
 		log.Printf("activator: restored %s from s3://%s/%s", host, b.Cfg.Bucket, b.Cfg.hibernatePrefix(host))
 	} else {
 		// Never replicated: a brand-new instance boots fresh and creates its
 		// own DB — the register-only create path (provisioning as a metadata
-		// write) landing on its first wake.
+		// write) landing on its first wake. This — DB absent AND no replica —
+		// is the ONLY fresh boot, and the one moment the route's seed runs.
 		log.Printf("activator: no replica for %s in s3://%s/%s — booting fresh", host, b.Cfg.Bucket, b.Cfg.hibernatePrefix(host))
 	}
+	return !restored, nil
+}
+
+// restoreReplica is lease.Restore behind a package var so the fresh-detection
+// matrix (replica present / absent / unreachable) is testable without S3.
+var restoreReplica = lease.Restore
+
+// Seed runs the route's first-boot initialization, once, before the instance
+// has ever been spawned (doWake calls it only when Restore reported fresh).
+//
+// THE CONTRACT, FOR APP AUTHORS: the platform invokes your binary with your
+// manifest's `seed` argv followed by `--db <path>` — you create your schema
+// and starter content in that database and exit 0. (`titogo seed` is the shape
+// this was named for.) It runs under the same merged env layers the instance
+// itself gets, so the credentials and config in your env file are there; it
+// does NOT get the purge-channel vars, which describe a serving process's
+// cache and mean nothing to a one-shot init. A non-zero exit fails the wake:
+// a half-seeded instance must not serve.
+func (b *ExecBackend) Seed(ctx context.Context, rt registry.Route) error {
+	host := rt.Host
+	var seedArgs []string
+	if err := json.Unmarshal([]byte(rt.Seed), &seedArgs); err != nil {
+		// Never a silent skip: a mangled seed column must fail the wake
+		// loudly, not boot an empty instance that looks healthy.
+		return fmt.Errorf("parse seed argv for %s (%q): %w", host, rt.Seed, err)
+	}
+	if len(seedArgs) == 0 {
+		return nil // defensive: doWake only calls us for a non-empty seed
+	}
+	if err := b.ensureLiveLink(ctx, host); err != nil {
+		return err
+	}
+	fileEnv, err := b.instanceEnv(host)
+	if err != nil {
+		return err
+	}
+	dbPath := rt.DBPath
+	if dbPath == "" {
+		dbPath = b.defaultDBPath(host)
+	}
+
+	// Whether the database existed BEFORE the seed ran decides whether a
+	// failed seed may clean up after itself (below). On the wake path it never
+	// does — Restore reported fresh — so the normal answer is false.
+	_, statErr := os.Stat(dbPath)
+	dbPreexisting := statErr == nil
+
+	ctx, cancel := context.WithTimeout(ctx, seedTimeout)
+	defer cancel()
+	argv := append(seedArgs, "--db", dbPath)
+	cmd := exec.CommandContext(ctx, b.liveLink(host), argv...)
+	cmd.Env = childEnv(fileEnv)
+	// Like the instance child, the seed logs through the agent's own streams
+	// (journald under systemd) — and its stderr is ALSO teed into a bounded
+	// buffer, because the wake error this returns is the whole diagnosis an
+	// operator gets for a host that refuses to come up.
+	var stderr capBuffer
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = io.MultiWriter(os.Stderr, &stderr)
+	// WaitDelay is what makes seedTimeout real. Because Stderr is a plain
+	// io.Writer (the tee), os/exec pipes it and Run waits for that pipe to
+	// close — and a seed that spawned its own grandchild holds the write end
+	// open long after the timeout killed the seed itself. Without this, a
+	// wedged seed would hold the lease until the wake's own 5m budget expired.
+	cmd.WaitDelay = seedDrainGrace
+	log.Printf("activator: seeding %s: %s %s", host, b.liveLink(host), strings.Join(argv, " "))
+	if err := cmd.Run(); err != nil {
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			err = fmt.Errorf("timed out after %s and was killed: %w", seedTimeout, err)
+		}
+		// Take the half-built database with the failure. Failing the wake is
+		// only half the promise: the file a crashed seed left behind would
+		// look like a warm cache to the NEXT wake — DB present, so not fresh,
+		// so no seed — and the instance would boot on it, which is the
+		// half-seeded instance this whole path exists to prevent. Only a
+		// database that wasn't there when we started is ours to remove, and
+		// under the lease nothing else can have written it.
+		if !dbPreexisting {
+			for _, p := range []string{dbPath, dbPath + "-wal", dbPath + "-shm"} {
+				_ = os.Remove(p)
+			}
+		}
+		if tail := strings.TrimSpace(stderr.String()); tail != "" {
+			return fmt.Errorf("seeding %s: %w: %s", host, err, tail)
+		}
+		return fmt.Errorf("seeding %s: %w", host, err)
+	}
+	log.Printf("activator: seeded %s", host)
 	return nil
+}
+
+// seedTimeout bounds a first-boot seed run — a wedged seed must fail the wake
+// (which releases the lease) rather than sit on it. seedDrainGrace is how long
+// Run then waits for the killed seed's output pipes to close before giving up
+// on them (cmd.WaitDelay). Both vars so tests can shrink them.
+var (
+	seedTimeout    = 2 * time.Minute
+	seedDrainGrace = 10 * time.Second
+)
+
+// capBuffer keeps at most capBufferMax bytes of what's written to it and
+// discards the rest, so quoting a child's stderr in an error can never turn a
+// chatty seed into an unbounded string. Locked because it is read after
+// cmd.Run returns while os/exec's own copy goroutine may still be writing: on
+// a WaitDelay expiry (the wedged-seed path) Run returns without waiting for
+// that copy to finish.
+type capBuffer struct {
+	mu sync.Mutex
+	b  []byte
+}
+
+const capBufferMax = 4 << 10
+
+func (c *capBuffer) Write(p []byte) (int, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if room := capBufferMax - len(c.b); room > 0 {
+		if len(p) < room {
+			room = len(p)
+		}
+		c.b = append(c.b, p[:room]...)
+	}
+	return len(p), nil
+}
+
+func (c *capBuffer) String() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return string(c.b)
 }
 
 // NextDue asks the (still-running) instance for its earliest pending scheduled
@@ -230,18 +363,10 @@ func (b *ExecBackend) Start(ctx context.Context, rt registry.Route) (Proc, strin
 		return nil, "", err
 	}
 
-	// Two env layers, both optional like the unit's "-" prefix: the
-	// sync-owned bucket config underneath, the instance's own file on
-	// top (it wins conflicts — see mergeEnv).
-	cfgEnv, err := readEnvFile(filepath.Join(b.DataDir, host+".config.env"))
-	if err != nil && !os.IsNotExist(err) {
-		return nil, "", fmt.Errorf("read config env file: %w", err)
+	fileEnv, err := b.instanceEnv(host)
+	if err != nil {
+		return nil, "", err
 	}
-	ownEnv, err := readEnvFile(filepath.Join(b.DataDir, host+".env"))
-	if err != nil && !os.IsNotExist(err) {
-		return nil, "", fmt.Errorf("read env file: %w", err)
-	}
-	fileEnv := mergeEnv(cfgEnv, ownEnv)
 
 	// The control socket reaches the child through its ENVIRONMENT, never as a
 	// CLI flag: every app binary built before this feature existed parses its
@@ -333,6 +458,26 @@ func (b *ExecBackend) Start(ctx context.Context, rt registry.Route) (Proc, strin
 		return nil, "", err
 	}
 	return p, spawnVer, nil
+}
+
+// instanceEnv composes the host's two EnvironmentFile layers, both optional
+// like a unit's "-" prefix: the sync-owned bucket config (<host>.config.env)
+// underneath, the instance's own file (<host>.env) on top — it wins conflicts,
+// see mergeEnv. Shared by Start and Seed precisely so a seed sees the SAME
+// environment the instance will: a seed that read different credentials, or a
+// different database URL, than the process it initializes would be a trap.
+// (Start layers its agent-owned purge vars on top of this; those belong to a
+// serving process, not to a one-shot init.)
+func (b *ExecBackend) instanceEnv(host string) (map[string]string, error) {
+	cfgEnv, err := readEnvFile(filepath.Join(b.DataDir, host+".config.env"))
+	if err != nil && !os.IsNotExist(err) {
+		return nil, fmt.Errorf("read config env file: %w", err)
+	}
+	ownEnv, err := readEnvFile(filepath.Join(b.DataDir, host+".env"))
+	if err != nil && !os.IsNotExist(err) {
+		return nil, fmt.Errorf("read env file: %w", err)
+	}
+	return mergeEnv(cfgEnv, ownEnv), nil
 }
 
 // childEnv approximates a systemd unit's environment from inside the agent:
