@@ -1,0 +1,17 @@
+# testdata/personal.txt — a contributor's §6.3 personal redaction budget.
+#
+# One entry per non-blank, non-comment line. A line wrapped in slashes is a
+# regular expression AND a literal: the literal rule is emitted first, so a
+# path-shaped line is never silently reinterpreted as a pattern it cannot
+# match. Every entry here is a fixture, not anybody's real string, and none
+# collides with a §6.2 rule's label keywords (ParsePersonal validates that
+# via redact.New).
+
+fixture-personal-phrase
+
+# Path-shaped, slash-wrapped: as a pattern this does not match its own text,
+# so the literal rule is what catches it.
+/srv/fixture-data/
+
+# Genuinely a pattern.
+/fixture-pattern-[0-9]+/

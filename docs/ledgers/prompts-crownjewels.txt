@@ -1,0 +1,61 @@
+# docs/ledgers/prompts-crownjewels.txt — CARLOS's §6.3 mandatory
+# centralised-service sweep term list.
+#
+# This is a committed, PR-reviewed file: changing what counts as a crown
+# jewel is a reviewed act, not a tuning knob a build can adjust on its own.
+#
+# THE RULE THAT MAKES THIS WORK: every term below is SECRET-LOCATION shaped —
+# a signing-key env var name, an SSM path prefix, a session-cookie name, a
+# credential-loading mechanism, a provisioning script or IAM role that
+# reaches real credentials — never a COMPONENT-NAME. "console", "edge",
+# "host agent", and "bucket" as bare terms would flag every platform session,
+# because this repo IS the console, the edge, and the host agent; a
+# project-path or component-name rule would withhold every session that
+# touches this codebase at all and publish only the sessions that touch
+# nothing important — the exact inverse of a transparency ledger.
+# TestCrownJewelListHasNoComponentNameTerms guards this rule mechanically.
+#
+# Every term here already appears in this public repo's own code or docs —
+# verified by grep, term by term, as part of the Task 4 review (see the
+# task's report for the per-term citation). Nothing below is itself a secret;
+# each names WHERE a secret lives, not the secret's value.
+
+# Release signing key: the env vars that hold and verify it
+# (internal/release/release.go, signer.go, grant.go; internal/edge/edge.go;
+# internal/host/agent.go; internal/vet/vet.go).
+CARLOS_RELEASE_KEY
+CARLOS_RELEASE_PUBKEY
+CARLOS_RELEASE_GRANT
+
+# Console session cookie name (internal/console/server.go).
+carlos_console_session
+
+# Direct-mode deployment credentials (internal/console/materialize.go;
+# docs/superpowers/specs/2026-08-03-cli-console-api-design.md).
+CARLOS_DEPLOYMENT_BUCKET
+CARLOS_DEPLOYMENT_DIR
+
+# SSM path prefix and the credential-loading call that reads it
+# (docs/superpowers/plans/2026-08-01-plan-b-flagship-kass.md,
+# 2026-08-01-plan-c-tito-selfhosted.md).
+parameter/carlos
+ssm:GetParameter
+ssm get-parameter
+
+# The carbon source salt: the one piece of local state whose only job is to
+# make a public label irreversible (internal/ledger/carbon/source.go;
+# docs/ledgers/README.md).
+.carlos/ledger-source
+
+# Host provisioning: the IAM roles that hold real bucket/SSM credentials, and
+# the script that bootstraps a box into holding them
+# (docs/superpowers/plans/2026-08-01-plan-b-flagship-kass.md,
+# 2026-08-01-plan-c-tito-selfhosted.md, 2026-08-02-plan-keymail-flagship.md).
+carlos-flagship-host
+carlos-tito-ie
+host-init.sh
+
+# The signing tools that hold the release key material at deploy time
+# (CLAUDE.md; docs/superpowers/plans/2026-08-02-platform-dev-environment.md).
+ship-app.sh
+promote-app.sh
