@@ -87,6 +87,7 @@ import (
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/status"
+	"github.com/carlosframework/platform/internal/version"
 )
 
 // dataDir resolves the fleet data directory (CARLOS_DATA_DIR, default /data).
@@ -624,6 +625,7 @@ func statusLoop(reg *registry.Registry) {
 			continue
 		}
 
+		memTotal, memAvail := readMemBytes()
 		p := status.Probes{
 			MachineID: readMachineID(),
 			Region:    boxRegion,
@@ -647,6 +649,12 @@ func statusLoop(reg *registry.Registry) {
 			// skew?) would be worse than the honest null CollectBox already
 			// knows how to carry — wiring this up is a seam for later, not
 			// a gap to paper over now.
+			MemTotalBytes: memTotal,
+			MemAvailBytes: memAvail,
+			Load1:         readLoad1(),
+			DiskFreeBytes: readDiskFreeBytes(),
+			Release:       version.Build,
+			Tunnel:        tunnelState(),
 		}
 
 		// path.Join (an S3 key, not a filesystem path — matches

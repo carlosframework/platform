@@ -490,6 +490,26 @@ func TestAdoptTimerStateReading(t *testing.T) {
 
 func boolPtr(v bool) *bool { return &v }
 
+func TestParseMeminfoBytes(t *testing.T) {
+	total, avail := parseMeminfoBytes(strings.NewReader(
+		"MemTotal:       3961472 kB\nMemFree:  100 kB\nMemAvailable:   1980736 kB\n"))
+	if total == nil || *total != 3961472*1024 || avail == nil || *avail != 1980736*1024 {
+		t.Fatalf("got %v %v", total, avail)
+	}
+	if tt, aa := parseMeminfoBytes(strings.NewReader("garbage")); tt != nil || aa != nil {
+		t.Fatal("unparseable meminfo must yield nil, not zero")
+	}
+}
+
+func TestParseLoad1(t *testing.T) {
+	if l := parseLoad1("0.42 0.36 0.30 1/234 5678\n"); l == nil || *l != 0.42 {
+		t.Fatalf("got %v", l)
+	}
+	if l := parseLoad1(""); l != nil {
+		t.Fatal("empty loadavg must yield nil")
+	}
+}
+
 // TestStatusPublishNeverReadsMetricsPrefixes is the privacy tripwire the
 // monitoring spec commits to: operator-grade needles live under metrics/ and
 // alerts/, and nothing the public status publisher writes may ever be
