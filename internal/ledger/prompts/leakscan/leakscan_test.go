@@ -191,6 +191,29 @@ func TestScanUnparseableFileIsAHit(t *testing.T) {
 	}
 }
 
+func TestScanUnparseablePathNamesThePositionAndNothingElse(t *testing.T) {
+	// The operator needs to find the broken line; they do not need the decoder's
+	// message, which quotes the offending character back at them.
+	hits := Scan(testConfig(), "s1.jsonl", []byte("{\"n\":1}\n{\"n\":\n"))
+	var got string
+	for _, h := range hits {
+		if h.Rule == "unparseable" {
+			got = h.Path
+		}
+	}
+	if got != RawPath+":line=2" {
+		t.Fatalf("want the failing line named, got %q from %v", got, hits)
+	}
+
+	// A single-document file that does not parse is retried as one line and
+	// fails there, so it too reports a line rather than an offset.
+	for _, h := range Scan(testConfig(), "index.json", []byte(`{"a":`)) {
+		if h.Rule == "unparseable" && h.Path != RawPath+":line=1" {
+			t.Fatalf("want the failing line named, got %q", h.Path)
+		}
+	}
+}
+
 func TestScanUnparseableFileStillGetsTheFullRuleSet(t *testing.T) {
 	// Refusing on the parse error alone would leave the bytes unscanned; a
 	// truncated file is exactly where a half-written secret sits.
@@ -327,5 +350,41 @@ func TestScanReadsJSONLLineByLine(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("a JSONL hit's path must name its line, got %+v", hits)
+	}
+}
+
+// Benchmarks pin the cost of the two shapes a 2 MiB corpus shard actually
+// takes: a wall of content hashes that can never match, and a wall of base64
+// that matches immediately. The first is why entropyHits checks the character
+// classes of the whole RUN before it slides a single window.
+func BenchmarkScanHexBlob(b *testing.B) {
+	// 2 MiB of lowercase hex in one unbroken run — a shard full of content
+	// hashes. Two character classes, so nothing can ever match; the question is
+	// how long it takes to decide that.
+	blob := strings.Repeat("0123456789abcdef", 2<<20/16)
+	doc, _ := json.Marshal(map[string]any{"text": blob})
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		Scan(Config{}, "prompts-000.json", doc)
+	}
+}
+
+func BenchmarkScanBase64Blob(b *testing.B) {
+	// 2 MiB of real-shaped base64 in one run: the case that DOES match, so the
+	// per-run break is what has to keep it cheap.
+	blob := strings.Repeat("aG7xQ2mZ9pR4tB6vN1kL8sD3wF5yJ0", 2<<20/30)
+	doc, _ := json.Marshal(map[string]any{"text": blob})
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		Scan(Config{}, "prompts-000.json", doc)
+	}
+}
+
+func BenchmarkScanProse(b *testing.B) {
+	blob := strings.Repeat("please fix the failing test in internal/ledger and push it. ", 2<<20/60)
+	doc, _ := json.Marshal(map[string]any{"text": blob})
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		Scan(Config{Literals: []string{"Rushed Sunlight (FIXTURE)"}}, "prompts-000.json", doc)
 	}
 }

@@ -87,6 +87,14 @@ func entropyHits(s string) []finding {
 		if len(run) < EntropyWindow {
 			continue
 		}
+		// Hoisted out of the window loop: a window is a SUBSET of its run, so a
+		// run that does not mix MinCharClasses classes has no window that does.
+		// Without this, a 2 MiB shard of lowercase content hashes — two classes,
+		// nothing it could ever match — costs 1.3 seconds of sliding windows to
+		// decide, twice, because the corpus is scanned again at publish.
+		if charClasses(run) < MinCharClasses {
+			continue
+		}
 		b := []byte(run)
 		for i := 0; i+EntropyWindow <= len(b); i++ {
 			w := b[i : i+EntropyWindow]

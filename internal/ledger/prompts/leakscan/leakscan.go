@@ -240,7 +240,10 @@ func decode(data []byte) ([]doc, error) {
 		}
 		var v any
 		if err := json.Unmarshal([]byte(ln), &v); err != nil {
-			return nil, err
+			// The wrapped *json.SyntaxError carries an offset relative to THIS
+			// LINE, which rawPathAt would print as if it were a file offset. The
+			// line number is what the operator can act on, so it replaces it.
+			return nil, positionErr{where: "line=" + strconv.Itoa(i+1)}
 		}
 		seen = true
 		docs = append(docs, doc{path: "/" + strconv.Itoa(i), value: v})
@@ -252,12 +255,21 @@ func decode(data []byte) ([]doc, error) {
 	return docs, nil
 }
 
-// rawPathAt names the byte offset of a decode failure when the decoder gives
-// one. Offsets are position, not content, so they are safe to print.
+// positionErr carries WHERE a file failed to decode and nothing about what was
+// there. A decoder's own message quotes the offending character, and a staged
+// corpus file is the last place to start echoing bytes into a terminal.
+type positionErr struct{ where string }
+
+func (e positionErr) Error() string { return "does not decode at " + e.where }
+
+// rawPathAt names the position of a decode failure. A position is position, not
+// content, so it is safe to print. Every failure decode reports comes from the
+// line loop — a whole-file document that does not parse is retried as a single
+// line and fails there — so a line number is always what there is to say.
 func rawPathAt(err error) string {
-	var syn *json.SyntaxError
-	if errors.As(err, &syn) {
-		return RawPath + ":offset=" + strconv.FormatInt(syn.Offset, 10)
+	var pos positionErr
+	if errors.As(err, &pos) {
+		return RawPath + ":" + pos.where
 	}
 	return RawPath
 }
