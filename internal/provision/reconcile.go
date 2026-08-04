@@ -70,6 +70,17 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 		return fmt.Errorf("provision: list apps: %w", err)
 	}
 	recs := map[string]Record{} // host -> record, in-scope only
+	// protect holds hosts whose record KEY parsed (ParseRecordKey succeeded)
+	// but whose body could not be trusted — unparseable JSON, or a body that
+	// disagrees with its own path. Such a host must NEVER be treated as "the
+	// bucket retired it": a non-additive Record encoding change reaching an
+	// older binary would make EVERY existing record fail exactly this way,
+	// and without this guard one tick would delete every provisioned route
+	// in scope. This is narrower than readFailed (which vetoes removal for
+	// the WHOLE pass): only the specific host with the unusable body is held
+	// back — every other record still converges/removes normally the same
+	// pass.
+	protect := map[string]bool{}
 	for _, key := range keys {
 		acct, app, host, ok := ParseRecordKey(key, known)
 		if !ok {
@@ -87,15 +98,26 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 		var rec Record
 		if err := json.Unmarshal(raw, &rec); err != nil {
 			log.Printf("provision: skipping record %s: malformed: %v", key, err)
+			protect[host] = true
 			continue
 		}
 		if rec.Host != host || rec.Account != acct || rec.App != app {
 			log.Printf("provision: skipping record %s: disagrees with its own path (host=%q account=%q app=%q)",
 				key, rec.Host, rec.Account, rec.App)
+			protect[host] = true
 			continue
 		}
 		if rec.Region != cfg.Region || !poolServed(cfg.Pools, rec.Pool) {
 			continue // another agent's jurisdiction, not this pass's business
+		}
+		// Two accounts writing the same host is a collision this pass
+		// cannot arbitrate silently: whichever record this listing reaches
+		// FIRST wins the host, and the loser is skipped loudly rather than
+		// overwriting the winner in the map with no trace of the conflict.
+		if prev, dup := recs[rec.Host]; dup {
+			log.Printf("provision: duplicate host %s: keeping %s, skipping %s", rec.Host,
+				RecordKey(prev.Account, prev.App, prev.Host), RecordKey(rec.Account, rec.App, rec.Host))
+			continue
 		}
 		recs[rec.Host] = rec
 	}
@@ -195,6 +217,10 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 				continue
 			}
 			if _, ok := recs[rt.Host]; ok {
+				continue
+			}
+			if protect[rt.Host] {
+				log.Printf("provision: not removing %s: its record exists but could not be read cleanly this pass", rt.Host)
 				continue
 			}
 			if err := reg.Delete(rt.Host); err != nil {
