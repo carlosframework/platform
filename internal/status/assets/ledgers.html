@@ -746,9 +746,9 @@
   }
 
   // entryCard is the generic rendering: when, who, which object, and the
-  // payload verbatim as pre-formatted text. The typed renderers below read
-  // the two shapes CARLOS publishes; every other payload is shown as exactly
-  // what it is rather than interpreted into a shape it may not have.
+  // payload verbatim as pre-formatted text. The typed renderers below read the
+  // shapes CARLOS publishes; every other payload is shown as exactly what it
+  // is rather than interpreted into a shape it may not have.
   function entryCard(entry, at, path) {
     var card = element("article", "card", "");
 
@@ -791,14 +791,14 @@
 
   // ---- typed renderers ---------------------------------------------------
   //
-  // Two ledger NAMES get purpose-built pages; every other name keeps the
+  // Some ledger NAMES get purpose-built pages; every other name keeps the
   // generic browser (plan ruling 12). The name is a tenant's choice, so
   // selecting a renderer is never the same thing as trusting a payload: each
   // renderer validates the head entry's payload against the shape it knows
   // and hands the chain to renderGeneric on any mismatch. A consumer app that
   // publishes its own differently-shaped "roadmap" gets the generic browser,
   // not this deployment's roadmap page drawn over its data.
-  var RENDERERS = { roadmap: renderRoadmap, milestones: renderMilestones };
+  var RENDERERS = { roadmap: renderRoadmap, milestones: renderMilestones, carbon: renderCarbon };
 
   // rendererFor is the ONE lookup into that table, and it is an own-property
   // lookup: "constructor", "toString" and "valueOf" are all valid ledger
@@ -850,6 +850,16 @@
   // and both would otherwise sail through a field check as undefined.
   function isRecord(value) {
     return value !== null && typeof value === "object" && !Array.isArray(value);
+  }
+
+  // isNumber is the one question the typed views ask of a published FIGURE.
+  // Number.isFinite rather than the global isFinite, which coerces first:
+  // isFinite("") and isFinite(null) are both true, and neither is a token
+  // count. The wire carries Go's int64 and float64, but a browser is handed
+  // whatever the chain holds, and a string that adds by concatenating would
+  // turn a total into a sentence.
+  function isNumber(value) {
+    return Number.isFinite(value);
   }
 
   function codeText(value) {
@@ -1206,6 +1216,317 @@
     title.appendChild(safeHref(m.ref, m.title));
     row.appendChild(title);
     var key = element("span", "ms-key", "");
+    key.appendChild(safeHref(path, "entry"));
+    row.appendChild(key);
+    return row;
+  }
+
+  // ---- carbon ------------------------------------------------------------
+
+  // The same YYYY-MM-DD shape milestones checks, declared again rather than
+  // shared: the two validators guard different fields of different schemas,
+  // and one name over both would mean a change made for one silently retyping
+  // the other.
+  var CARBON_DAY_RE = /^[0-9]{4}-[0-9]{2}-[0-9]{2}$/;
+
+  // Matched as a LIST, for the same reason MILESTONE_KINDS is one: an object
+  // lookup answers yes for "constructor", "toString" and "valueOf", every one
+  // of which is a string a payload may carry — and basis reaches a CSS class
+  // name below.
+  var CARBON_BASES = ["measured", "extrapolated"];
+
+  // A factor set is a handful of named figures. The cap is not a size limit —
+  // the write door already caps a payload at 64 KiB — it is a shape check: a
+  // record with hundreds of keys is not the block this page knows how to draw
+  // in one line, so it falls back rather than drawing it badly.
+  var MAX_CARBON_FACTORS = 8;
+
+  // carbonPayload validates one carbon entry payload
+  // (internal/ledger/carbon/carbon.go's Payload): every field this view
+  // renders, checked for the type it is rendered as. The figures are checked
+  // as FINITE NUMBERS specifically — they are summed into running totals, and
+  // a token count that arrived as a string would concatenate rather than add.
+  // null means "not this shape", and the caller falls back to the generic
+  // browser rather than drawing a carbon page over someone else's data.
+  function carbonPayload(payload) {
+    if (!isRecord(payload)) {
+      return null;
+    }
+    if (typeof payload.period_start !== "string" || !CARBON_DAY_RE.test(payload.period_start)) {
+      return null;
+    }
+    if (typeof payload.period_end !== "string" || !CARBON_DAY_RE.test(payload.period_end)) {
+      return null;
+    }
+    if (typeof payload.source !== "string" || payload.source === "") {
+      return null;
+    }
+    if (typeof payload.basis !== "string" || CARBON_BASES.indexOf(payload.basis) === -1) {
+      return null;
+    }
+    // A row with nothing to say publishes an empty note rather than omitting
+    // the field, so "a string" is the check and "" is a legitimate value.
+    if (typeof payload.note !== "string") {
+      return null;
+    }
+    // The honesty statement is published data, not viewer chrome (plan ruling
+    // 6): a carbon row without one is not a carbon row this page will draw.
+    if (typeof payload.not_counted !== "string" || payload.not_counted === "") {
+      return null;
+    }
+    if (!isNumber(payload.sessions) || !isNumber(payload.output_tokens)) {
+      return null;
+    }
+    if (!isNumber(payload.fresh_input_tokens) || !isNumber(payload.cache_read_tokens)) {
+      return null;
+    }
+    if (!isNumber(payload.kg_low) || !isNumber(payload.kg_central) || !isNumber(payload.kg_high)) {
+      return null;
+    }
+    if (carbonFactors(payload.factors_mg_co2e_per_output_token) === null) {
+      return null;
+    }
+    return payload;
+  }
+
+  // carbonFactors checks the block a row's kilograms were derived from: a
+  // RECORD of finite numbers, not an array of three (which would index and
+  // render just fine while not being the shape carbon publishes) and not an
+  // empty object (which would render a line that says nothing). Returns the
+  // record so the caller reads exactly what was checked.
+  function carbonFactors(factors) {
+    if (!isRecord(factors)) {
+      return null;
+    }
+    var names = Object.keys(factors);
+    if (names.length === 0 || names.length > MAX_CARBON_FACTORS) {
+      return null;
+    }
+    var i;
+    for (i = 0; i < names.length; i++) {
+      if (!isNumber(factors[names[i]])) {
+        return null;
+      }
+    }
+    return factors;
+  }
+
+  function renderCarbon(ctx, head) {
+    typedHead(ctx, head, carbonPayload, function (payload) {
+      carbonView(ctx, head, payload);
+    });
+  }
+
+  // carbonView: what the accrued periods add up to, what they were computed
+  // with, what they leave out, and then one row per period. The totals are
+  // RUNNING totals (plan ruling 20) — the page never walks an unbounded chain
+  // to produce a headline, it says how much of the chain it has actually added
+  // up — and the factors and the honesty string come from the head entry's own
+  // payload, so this file carries no carbon figure of its own to contradict
+  // the chain it is drawn beside.
+  function carbonView(ctx, head, payload) {
+    var rows = element("div", "carbon-rows", "");
+    var parts = chainScaffold(ctx, head, rows);
+
+    var strip = element("div", "totals", "");
+    var factors = element("p", "factors", "");
+    factors.replaceChildren.apply(factors, carbonFactorNodes(payload));
+    // Its own class beside the shared banner style: the roadmap's banner is
+    // this page's own sentence, and this one is a tenant's, so it is the one
+    // that has to be able to wrap anywhere.
+    var notCounted = element("p", "banner not-counted", "");
+    notCounted.appendChild(asText(payload.not_counted));
+
+    var state = chainState(ctx, head, rows, parts.more, parts.status, emitCarbonRow);
+    state.totals = { periods: 0, sessions: 0, output: 0, fresh: 0, cache: 0, low: 0, central: 0, high: 0, whole: false };
+    state.strip = strip;
+    renderCarbonTotals(state);
+
+    root().replaceChildren(parts.meta, strip, factors, notCounted, rows, parts.more, parts.status);
+    walkBatch(state, PAGE_SIZE);
+  }
+
+  // carbonFactorNodes draws the factors line from the head entry's OWN
+  // payload. Every key it holds is rendered, in the order the entry wrote
+  // them, rather than three names this file knows: kg_* are derived numbers
+  // whose derivation travels with the row (plan ruling 6), so a revised factor
+  // set — or a consumer app publishing its own — shows its own figures here.
+  function carbonFactorNodes(payload) {
+    var factors = carbonFactors(payload.factors_mg_co2e_per_output_token);
+    if (factors === null) {
+      return [emDash()];
+    }
+    var nodes = [];
+    Object.keys(factors).forEach(function (name) {
+      if (nodes.length > 0) {
+        nodes.push(document.createTextNode(" · "));
+      }
+      nodes.push(document.createTextNode(name + " "));
+      nodes.push(asText(factors[name]));
+    });
+    nodes.push(document.createTextNode(" mg CO₂e per output token"));
+    return nodes;
+  }
+
+  function periodsWord(count) {
+    return count === 1 ? " period" : " periods";
+  }
+
+  // emitCarbonRow: one row per period, and the running totals moved on by it.
+  function emitCarbonRow(state, entry, at, path) {
+    // prev_key is what walkBatch follows next, so an empty one means this
+    // entry is genesis and the totals below now cover the whole chain. Read
+    // here because the walk's end is not an event this page is told about —
+    // and read BEFORE the shape check, because coverage is a fact about how
+    // far the walk got, not about whether every row it passed was readable.
+    if (stringOr(entry.prev_key) === "") {
+      state.totals.whole = true;
+    }
+    var p = carbonPayload(entry.payload);
+    if (p === null) {
+      // Reported where its row would be, never skipped. By this point the
+      // chain's newest entry has already validated, so a mismatch here is a
+      // mixed chain rather than the wrong renderer — and a reader who can see
+      // how many entries the chain claims would read a silent skip as totals
+      // covering rows that were never added.
+      state.list.appendChild(problem("This entry is not a carbon row, so it is in the chain below but not in the totals above: " + at.key));
+      renderCarbonTotals(state);
+      return true;
+    }
+    state.list.appendChild(carbonRow(p, path));
+    addCarbonTotals(state.totals, p);
+    renderCarbonTotals(state);
+    return true;
+  }
+
+  // addCarbonTotals sums one validated row into the running totals.
+  function addCarbonTotals(t, p) {
+    t.periods += 1;
+    t.sessions = addNumber(t.sessions, p.sessions);
+    t.output = addNumber(t.output, p.output_tokens);
+    t.fresh = addNumber(t.fresh, p.fresh_input_tokens);
+    t.cache = addNumber(t.cache, p.cache_read_tokens);
+    t.low = addNumber(t.low, p.kg_low);
+    t.central = addNumber(t.central, p.kg_central);
+    t.high = addNumber(t.high, p.kg_high);
+  }
+
+  // addNumber returns null the moment a sum stops being a finite number, and
+  // stays null once it is: JSON carries no integer type, so a chain can hold
+  // figures whose sum overflows to Infinity, and a headline reading "Infinity"
+  // or "NaN" is worse than one reading "—". null renders as the em-dash, which
+  // is this deployment's word for "we don't have this".
+  function addNumber(sum, value) {
+    if (sum === null || !isNumber(value)) {
+      return null;
+    }
+    var next = sum + value;
+    return isNumber(next) ? next : null;
+  }
+
+  // roundKg trims a float sum for display only. Adding a hundred six-decimal
+  // kilogram figures leaves the reader with a fifteen-decimal tail that is an
+  // artefact of binary floating point and not a measurement; the chain's own
+  // numbers are rounded to six decimals (internal/ledger/carbon's round6), so
+  // their sum is shown to the same six.
+  function roundKg(v) {
+    return isNumber(v) ? Math.round(v * 1000000) / 1000000 : v;
+  }
+
+  function renderCarbonTotals(state) {
+    var t = state.totals;
+    var figs = element("div", "totals-figs", "");
+    figs.appendChild(carbonFigure("periods", t.periods));
+    figs.appendChild(carbonFigure("sessions", t.sessions));
+    figs.appendChild(carbonFigure("output tokens", t.output));
+    figs.appendChild(carbonFigure("fresh input tokens", t.fresh));
+    figs.appendChild(carbonFigure("cache-read tokens", t.cache));
+    figs.appendChild(carbonFigure("kg CO₂e central", roundKg(t.central)));
+    figs.appendChild(carbonFigure("kg low", roundKg(t.low)));
+    figs.appendChild(carbonFigure("kg high", roundKg(t.high)));
+    state.strip.replaceChildren(figs, carbonTotalsLabel(state));
+  }
+
+  // carbonTotalsLabel is the honest half of the strip: totals a reader can act
+  // on need to say what they are totals OF. Two wordings, because there are
+  // two different claims — "this is some of the chain" and "this is all of
+  // it" — and a page that used one label for both would be inviting the reader
+  // to mistake a first page for a lifetime figure.
+  function carbonTotalsLabel(state) {
+    var t = state.totals;
+    var line = element("p", "totals-label", "");
+    if (t.whole === true) {
+      // Counted from what this page actually added up, not from HEAD: HEAD
+      // rides a 60s cache while entries are immutable, so a reader can reach
+      // genesis having summed more periods than a stale HEAD counted.
+      line.appendChild(document.createTextNode("totals over the whole chain (" + t.periods + periodsWord(t.periods) + ")"));
+      return line;
+    }
+    line.appendChild(document.createTextNode("totals over the " + t.periods + periodsWord(t.periods) + " loaded so far — the chain holds "));
+    line.appendChild(asText(state.head.count));
+    line.appendChild(document.createTextNode(entriesWord(state.head.count)));
+    return line;
+  }
+
+  // carbonFigure: one labelled number. Rendered through asText, so a figure
+  // the page does not have is the em-dash rather than a blank or a "null" —
+  // and printed with String(), never toLocaleString(), for the same reason
+  // every other number on these pages is: a published figure must read the
+  // same to every reader, whatever their browser's locale says a thousands
+  // separator is.
+  function carbonFigure(label, value) {
+    var wrap = element("span", "fig", "");
+    wrap.appendChild(element("span", "fig-label", label));
+    var v = element("span", "fig-value", "");
+    v.appendChild(asText(value));
+    wrap.appendChild(v);
+    return wrap;
+  }
+
+  // carbonRow: what one period cost and where that claim came from — the
+  // window, which machine measured it, whether it was measured at all, the
+  // three token sums, the kilograms with their low-high range, the row's own
+  // note, and a link to the entry all of it is published in.
+  function carbonRow(p, path) {
+    var row = element("div", "cb-row", "");
+
+    var period = element("span", "cb-period", "");
+    period.appendChild(asText(p.period_start));
+    period.appendChild(document.createTextNode(" … "));
+    period.appendChild(asText(p.period_end));
+    row.appendChild(period);
+
+    // The source is an anonymous name-pair label, never a hostname — see
+    // internal/ledger/carbon/source.go for why that distinction is load
+    // bearing. The basis reaches a class name, which is why carbonPayload
+    // allowlists it rather than merely typing it.
+    row.appendChild(element("span", "chip chip-source", p.source));
+    row.appendChild(element("span", "chip chip-basis chip-basis-" + p.basis, p.basis));
+
+    var figs = element("span", "cb-figs", "");
+    figs.appendChild(carbonFigure("sessions", p.sessions));
+    figs.appendChild(carbonFigure("output", p.output_tokens));
+    figs.appendChild(carbonFigure("fresh input", p.fresh_input_tokens));
+    figs.appendChild(carbonFigure("cache read", p.cache_read_tokens));
+    row.appendChild(figs);
+
+    // The kilograms the ENTRY published, not kilograms this page worked out:
+    // that is what makes them checkable against the bytes the row links to.
+    var kg = element("span", "cb-kg", "");
+    kg.appendChild(asText(p.kg_central));
+    kg.appendChild(document.createTextNode(" kg CO₂e ("));
+    kg.appendChild(asText(p.kg_low));
+    kg.appendChild(document.createTextNode("–"));
+    kg.appendChild(asText(p.kg_high));
+    kg.appendChild(document.createTextNode(")"));
+    row.appendChild(kg);
+
+    // An absent note is not an unknown one, so nothing is drawn for it.
+    if (p.note !== "") {
+      row.appendChild(element("p", "cb-note", p.note));
+    }
+
+    var key = element("span", "cb-key", "");
     key.appendChild(safeHref(path, "entry"));
     row.appendChild(key);
     return row;

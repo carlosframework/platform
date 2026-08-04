@@ -1123,6 +1123,7 @@ func TestTypedRenderersFallBackToGeneric(t *testing.T) {
 	for _, c := range []struct{ renderer, shape string }{
 		{"function renderRoadmap(", "roadmapPayload"},
 		{"function renderMilestones(", "milestonePayload"},
+		{"function renderCarbon(", "carbonPayload"},
 	} {
 		body := funcBody(t, src, c.renderer)
 		if !strings.Contains(body, "typedHead(") {
@@ -1235,5 +1236,263 @@ func TestMilestonesRendererGroupsByMonth(t *testing.T) {
 		if re.MatchString(bad) {
 			t.Errorf("MILESTONE_DATE_RE accepts a date it must refuse: %q", bad)
 		}
+	}
+}
+
+// ---- Plan 3 Task 7: the carbon typed renderer ----------------------------
+//
+// Same asset-grep discipline as Plan 2's Tasks 6-7: these read the shipped
+// bytes. Carbon is the first typed view whose page shows DERIVED numbers —
+// kilograms, and running totals over them — so what it may derive, and from
+// whose numbers, is most of what there is to assert.
+
+// renderersTable lifts the one-line RENDERERS declaration out of the asset as
+// a name -> function map, so the dispatch table can be checked as a table
+// rather than by substring. Task 8's contributors entry is read by the same
+// parser, which is why this is not a list of expected pairs.
+func renderersTable(t *testing.T, src string) map[string]string {
+	t.Helper()
+	const decl = "var RENDERERS = {"
+	i := strings.Index(src, decl)
+	if i < 0 {
+		t.Fatal("ledgers.html must declare the RENDERERS dispatch table")
+	}
+	rest := src[i+len(decl):]
+	j := strings.Index(rest, "}")
+	if j < 0 {
+		t.Fatal("the RENDERERS declaration is not closed")
+	}
+	out := map[string]string{}
+	for _, pair := range strings.Split(rest[:j], ",") {
+		name, fn, ok := strings.Cut(pair, ":")
+		if !ok {
+			continue
+		}
+		out[strings.TrimSpace(name)] = strings.TrimSpace(fn)
+	}
+	return out
+}
+
+// TestLedgerPageRegistersCarbonRenderer: carbon joins the dispatch table, and
+// joining it changes nothing about how the table is read — one own-property
+// lookup, in one place. Every name in the table must also name a function this
+// asset actually defines: a key whose renderer is missing would dispatch a
+// ledger name at `undefined` and leave the reader on "Loading…" forever.
+func TestLedgerPageRegistersCarbonRenderer(t *testing.T) {
+	src := readAsset(t, "ledgers.html")
+	table := renderersTable(t, src)
+	if table["carbon"] != "renderCarbon" {
+		t.Errorf("RENDERERS[carbon] = %q, want renderCarbon", table["carbon"])
+	}
+	for name, fn := range table {
+		if !strings.Contains(src, "function "+fn+"(") {
+			t.Errorf("RENDERERS registers %q => %s, but ledgers.html defines no such function", name, fn)
+		}
+	}
+	for _, decl := range []string{
+		"function renderCarbon(", "function carbonView(", "function carbonPayload(",
+		"function emitCarbonRow(", "function carbonRow(",
+	} {
+		if !strings.Contains(src, decl) {
+			t.Errorf("ledgers.html must define %s", decl)
+		}
+	}
+	// Growing the table must not grow the number of lookups into it: a second
+	// index would be a second place to forget the own-property check, and
+	// "constructor" is a valid ledger name.
+	if got := strings.Count(src, "RENDERERS["); got != 1 {
+		t.Errorf("RENDERERS is indexed %d times, want exactly 1 (inside rendererFor)", got)
+	}
+}
+
+// TestCarbonRendererFallsBackToGeneric: a consumer app may publish a ledger
+// named "carbon" carrying an entirely different shape, so renderCarbon draws
+// NOTHING itself — it hands the head entry to typedHead with its own
+// validator and only the callback reaches the view. Falling back before
+// anything is drawn is the point: a carbon page half-rendered over a foreign
+// shape would be a claim about someone else's kilograms.
+func TestCarbonRendererFallsBackToGeneric(t *testing.T) {
+	src := readAsset(t, "ledgers.html")
+	body := funcBody(t, src, "function renderCarbon(")
+	for _, needle := range []string{"typedHead(", "carbonPayload", "carbonView("} {
+		if !strings.Contains(body, needle) {
+			t.Errorf("renderCarbon must validate the head entry through typedHead before rendering; missing %q", needle)
+		}
+	}
+	if strings.Contains(body, "root()") {
+		t.Error("renderCarbon must not touch the page itself — typedHead decides whether the typed view runs at all")
+	}
+	// Its declaration plus exactly one call site, inside that callback. A
+	// second call site would be a way onto the page around the guard.
+	if got := strings.Count(src, "carbonView("); got != 2 {
+		t.Errorf("carbonView appears %d times, want its declaration plus exactly one call from renderCarbon", got)
+	}
+}
+
+// TestCarbonPayloadValidatorChecksEveryRenderedField: the wire carries int64
+// and float64 out of Go, but arbitrary JSON into a browser. Every field this
+// view renders is checked for the type it is rendered AS — and the figures are
+// checked as finite numbers, because a token count that arrived as a string
+// would concatenate into the running totals rather than adding to them.
+func TestCarbonPayloadValidatorChecksEveryRenderedField(t *testing.T) {
+	src := readAsset(t, "ledgers.html")
+	body := funcBody(t, src, "function carbonPayload(")
+	for _, field := range []string{
+		"period_start", "period_end", "source", "basis", "note", "not_counted",
+		"sessions", "output_tokens", "fresh_input_tokens", "cache_read_tokens",
+		"kg_low", "kg_central", "kg_high", "factors_mg_co2e_per_output_token",
+	} {
+		if !strings.Contains(body, "payload."+field) {
+			t.Errorf("carbonPayload must type-check payload.%s", field)
+		}
+	}
+	for _, needle := range []string{"isRecord(", "isNumber(", "return null;"} {
+		if !strings.Contains(body, needle) {
+			t.Errorf("carbonPayload must refuse a non-object and return null on mismatch; missing %q", needle)
+		}
+	}
+	// The factors block is a RECORD of finite numbers. An array of three
+	// numbers would index and render just fine, and would not be the shape
+	// carbon publishes.
+	factors := funcBody(t, src, "function carbonFactors(")
+	for _, needle := range []string{"isRecord(", "isNumber(", "Object.keys("} {
+		if !strings.Contains(factors, needle) {
+			t.Errorf("carbonFactors must check a record of finite numbers; missing %q", needle)
+		}
+	}
+	if !strings.Contains(funcBody(t, src, "function isNumber("), "Number.isFinite") {
+		t.Error(`isNumber must use Number.isFinite — the global isFinite coerces, and isFinite("") is true`)
+	}
+	// The period shape the row renders as a date range, lifted out and run
+	// against real inputs the way the milestone date is.
+	re := assetRegexp(t, src, "CARBON_DAY_RE")
+	for _, ok := range []string{"2026-08-01", "1999-12-31"} {
+		if !re.MatchString(ok) {
+			t.Errorf("CARBON_DAY_RE rejects a real UTC day: %q", ok)
+		}
+	}
+	for _, bad := range []string{"2026-8-1", "20260801", "2026-08-01T00:00:00Z", "x2026-08-01", "2026-08-011"} {
+		if re.MatchString(bad) {
+			t.Errorf("CARBON_DAY_RE accepts a day it must refuse: %q", bad)
+		}
+	}
+}
+
+// TestCarbonTotalsLabelStatesItsCoverage is plan ruling 20 in test form. The
+// page never walks an unbounded chain to produce a headline, so the totals are
+// running totals — and the label says exactly what they cover, in two
+// different wordings depending on whether the walk has reached genesis.
+func TestCarbonTotalsLabelStatesItsCoverage(t *testing.T) {
+	src := readAsset(t, "ledgers.html")
+	for _, wording := range []string{"loaded so far", "totals over the whole chain"} {
+		if !strings.Contains(src, wording) {
+			t.Errorf("the totals strip must state its coverage; missing the %q wording", wording)
+		}
+	}
+	label := funcBody(t, src, "function carbonTotalsLabel(")
+	if !strings.Contains(label, "head.count") {
+		t.Error("the partial label must say how many entries the chain claims, from HEAD's own count")
+	}
+	// The totals accumulate on the WALK's own state, so "Load more" adds to
+	// them instead of restarting them and no extra fetch is spent on a
+	// headline number.
+	emit := funcBody(t, src, "function emitCarbonRow(")
+	for _, needle := range []string{"state.totals", "prev_key", "renderCarbonTotals("} {
+		if !strings.Contains(emit, needle) {
+			t.Errorf("emitCarbonRow must accumulate on state and re-label as the walk moves; missing %q", needle)
+		}
+	}
+	add := funcBody(t, src, "function addCarbonTotals(")
+	for _, field := range []string{
+		"sessions", "output_tokens", "fresh_input_tokens", "cache_read_tokens",
+		"kg_low", "kg_central", "kg_high",
+	} {
+		if !strings.Contains(add, field) {
+			t.Errorf("the running totals must sum %s", field)
+		}
+	}
+	if !strings.Contains(funcBody(t, src, "function addNumber("), "isNumber(") {
+		t.Error("a running sum must stop being a number the moment it stops being finite — Infinity is not a total")
+	}
+	// An entry that fails validation is REPORTED where its row would be, never
+	// skipped: the reader can see how many entries the chain claims, so a
+	// silent skip would make the totals a lie about a length they can count.
+	if !strings.Contains(emit, "problem(") {
+		t.Error("an entry that is not a carbon row must render a problem() where its row would be")
+	}
+}
+
+// TestCarbonPageShowsFactorsFromThePayload: kg_* are derived numbers, and the
+// numbers they were derived from travel in every entry (plan ruling 6). The
+// page renders THOSE, and carries no factor of its own — a constant here could
+// contradict the chain it is drawn beside, and would go stale the day the
+// factors are revised.
+func TestCarbonPageShowsFactorsFromThePayload(t *testing.T) {
+	src := readAsset(t, "ledgers.html")
+	body := funcBody(t, src, "function carbonFactorNodes(")
+	for _, needle := range []string{
+		"factors_mg_co2e_per_output_token", "carbonFactors(", "Object.keys(",
+		"mg CO₂e per output token",
+	} {
+		if !strings.Contains(body, needle) {
+			t.Errorf("the factors line must come from the head entry's own payload; missing %q", needle)
+		}
+	}
+	for _, constant := range []string{"0.55", "3.0", "0.1", "FactorCentral", "FactorLow", "FactorHigh"} {
+		if strings.Contains(src, constant) {
+			t.Errorf("ledgers.html must carry no carbon factor of its own; found %q", constant)
+		}
+	}
+	// And the page never re-derives kilograms either: it shows the ones the
+	// entry published, which is exactly what a reader can check against the
+	// entry bytes the row links to.
+	row := funcBody(t, src, "function carbonRow(")
+	for _, needle := range []string{"p.kg_central", "p.kg_low", "p.kg_high"} {
+		if !strings.Contains(row, needle) {
+			t.Errorf("a row must show the kilograms the entry itself published; missing %q", needle)
+		}
+	}
+	// The row shape the plan names, end to end.
+	for _, needle := range []string{
+		"p.period_start", "p.period_end", "p.source", "p.basis", "p.sessions",
+		"p.output_tokens", "p.fresh_input_tokens", "p.cache_read_tokens", "p.note",
+		`safeHref(path, "entry")`,
+	} {
+		if !strings.Contains(row, needle) {
+			t.Errorf("carbonRow must render %q", needle)
+		}
+	}
+}
+
+// TestCarbonPageShowsNotCounted: the honesty statement is PUBLISHED DATA
+// (plan ruling 6), so it is rendered from the entry's own payload as a text
+// node. The wording itself is not in this asset — internal/ledger/carbon
+// holds it and its own contract test pins it — because a second copy here
+// would be an unpinned version that could drift from the numbers it qualifies.
+func TestCarbonPageShowsNotCounted(t *testing.T) {
+	src := readAsset(t, "ledgers.html")
+	body := funcBody(t, src, "function carbonView(")
+	if !strings.Contains(body, "asText(payload.not_counted)") {
+		t.Error("carbonView must render the entry's own not_counted string as a text node")
+	}
+	if strings.Contains(src, "Not counted:") {
+		t.Error("the not_counted wording lives in the chain, not in this asset")
+	}
+}
+
+// TestCarbonBasisMatchedAgainstArray: basis reaches a CSS class name, so it is
+// allowlisted rather than merely typed — and the allowlist is an ARRAY. An
+// object lookup answers yes for "constructor", "toString" and "valueOf", every
+// one of which is a string a payload may carry.
+func TestCarbonBasisMatchedAgainstArray(t *testing.T) {
+	src := readAsset(t, "ledgers.html")
+	if !strings.Contains(src, `var CARBON_BASES = ["measured", "extrapolated"];`) {
+		t.Error("the basis allowlist must be an array — an object lookup answers for Object.prototype's keys")
+	}
+	if !strings.Contains(funcBody(t, src, "function carbonPayload("), "CARBON_BASES.indexOf(") {
+		t.Error("carbonPayload must check basis against the allowlist array")
+	}
+	if !strings.Contains(funcBody(t, src, "function carbonRow("), "chip-basis-") {
+		t.Error("the basis chip's class is built from the allowlisted value, which is why it is allowlisted")
 	}
 }
