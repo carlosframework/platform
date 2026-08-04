@@ -219,15 +219,18 @@ func runInstances(args []string) {
 //
 // A third, independent axis, -tunnel, names the reverse channel a route is
 // bound to at the edge (registry.Route.Tunnel — backing for later work in
-// the remote-host-agent feature, issue #53). It is simpler still: no bucket
-// to check existence against (a tunnel only becomes real once a host-agent
-// dials in under that name), and -host only — there is no bulk sibling to
-// SetTunnel, so -app + -tunnel is refused outright rather than silently
-// doing nothing. Same "-tunnel -" clear sentinel and the same
-// platformCanaryOwnedRow refusal as -channel/-environment, for the same
-// structural reason. It writes through its own SetTunnel call, independent
-// of the -channel/-environment switch below — with only ever one candidate,
-// there is no combined transaction for it to join.
+// the remote-host-agent feature, issue #53). It is simpler than -environment
+// in one way and matches it in another: shape is checked the same way
+// (registry.ValidTunnelName, same [a-z0-9-]{1,32} pattern as
+// ValidEnvironmentName), but there is no bucket to check EXISTENCE against
+// (a tunnel only becomes real once a host-agent dials in under that name) —
+// and it is -host only, since there is no bulk sibling to SetTunnel, so -app
+// + -tunnel is refused outright rather than silently doing nothing. Same
+// "-tunnel -" clear sentinel and the same platformCanaryOwnedRow refusal as
+// -channel/-environment, for the same structural reason. It writes through
+// its own SetTunnel call, independent of the -channel/-environment switch
+// below — with only ever one candidate, there is no combined transaction for
+// it to join.
 //
 // When BOTH -channel and -environment are given, both rails must resolve cleanly before EITHER
 // axis writes: a single combined transaction (SetChannelsAndEnvironments)
@@ -338,12 +341,19 @@ func runRoute(args []string) {
 	if envClear {
 		resolvedEnv = ""
 	}
-	// tunnelClear is the same "-" clear sentinel as -environment's. Unlike
-	// -environment there is no reserved name and no bucket to validate
-	// against here — a tunnel name only becomes real once the host-agent
-	// dials in under it (later work in this feature), so there is nothing to
-	// check existence of yet.
+	// tunnelClear is the same "-" clear sentinel as -environment's, checked
+	// before ValidTunnelName for the same reason envClear precedes
+	// ValidEnvironmentName above: a bare hyphen fits [a-z0-9-]{1,32} and
+	// would otherwise be treated as a real tunnel name. Unlike -environment
+	// there is no reserved name and no bucket to validate EXISTENCE against
+	// here — a tunnel name only becomes real once the host-agent dials in
+	// under it (later work in this feature) — but the shape itself is
+	// checked, same as -environment's, since this name is later matched
+	// against a dialed-in identity and may build keys.
 	tunnelClear := *tunnel == "-"
+	if *tunnel != "" && !tunnelClear && !registry.ValidTunnelName(*tunnel) {
+		log.Fatalf("route: %q is not a valid tunnel name — want [a-z0-9-]{1,32}", *tunnel)
+	}
 	resolvedTunnel := *tunnel
 	if tunnelClear {
 		resolvedTunnel = ""

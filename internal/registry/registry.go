@@ -12,6 +12,7 @@ package registry
 import (
 	"database/sql"
 	"fmt"
+	"regexp"
 	"strings"
 	"time"
 
@@ -111,6 +112,26 @@ type Route struct {
 // rather than an exec child of the agent. The empty string stays the exec
 // default so pre-existing rows keep today's behavior byte-identical.
 const BackingUnit = "unit"
+
+// tunnelNameRe: lowercase letters, digits and hyphens, 1-32 characters — the
+// same shape as appconfig.ValidEnvironmentName, for the same reason: this
+// name travels through a CLI argument an operator types by hand, and later
+// work in the remote-host-agent feature (issue #53) matches it against a
+// dialed-in tunnel identity and may build keys from it — a permissive shape
+// (path separators, spaces, "..") would let a bad value reach the column
+// verbatim with nothing downstream able to retroactively fix it.
+var tunnelNameRe = regexp.MustCompile(`^[a-z0-9-]{1,32}$`)
+
+// ValidTunnelName reports whether name is usable as a route's Tunnel
+// binding. "" is refused as a NAME here — it is how callers ask for "no
+// tunnel" (Route.Tunnel's zero value), never a tunnel to bind to; the CLI's
+// "-tunnel -" clear sentinel resolves to "" before this is ever called on
+// it, the same way -environment's envClear does for ValidEnvironmentName.
+// Lives here rather than in a CLI or edge package because Tunnel is this
+// package's column — same precedent as BackingUnit above it.
+func ValidTunnelName(name string) bool {
+	return tunnelNameRe.MatchString(name)
+}
 
 func Open(path string) (*Registry, error) {
 	d, err := sql.Open("sqlite", path)

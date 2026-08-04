@@ -831,3 +831,57 @@ func TestUpsertPreservesTunnel(t *testing.T) {
 		t.Fatalf("SetTunnel clear failed: %q", got.Tunnel)
 	}
 }
+
+// Same contract as TestSetEnvironmentUnknownHostErrors: a human types a
+// hostname into `carlos route -tunnel` directly, and a silent no-op on a
+// typo would be worse than a refusal.
+func TestSetTunnelUnknownHostErrors(t *testing.T) {
+	reg := openTestRegistry(t)
+	if err := reg.SetTunnel("nope.example.com", "pi-box"); err == nil {
+		t.Fatal("SetTunnel on an unknown host: got nil error, want one")
+	}
+}
+
+// Mirrors appconfig.TestValidEnvironmentName: ValidTunnelName gates what
+// reaches the `tunnel` column before it does — a name later matched against
+// a dialed-in tunnel identity and used to build keys (remote-host-agent
+// feature, issue #53), so path separators, spaces, and "" must never reach
+// SetTunnel/Upsert unvalidated. Unlike ValidEnvironmentName there is no
+// reserved name (no "default" tunnel), so "" is invalid only because it
+// fails the character class, not a separate reservation.
+func TestValidTunnelName(t *testing.T) {
+	valid := []string{"demo", "a", "pi-box", "connect-timeslots", "0-9"}
+	invalid := []string{
+		"",          // empty
+		"Demo",      // uppercase
+		"has space", // space
+		"has_us",    // underscore not allowed
+		"../../x",   // path traversal
+		"UP",
+		string(make([]byte, 33)), // too long (33 NUL bytes, also fails the char class)
+	}
+	for _, n := range valid {
+		if !ValidTunnelName(n) {
+			t.Errorf("ValidTunnelName(%q) = false, want true", n)
+		}
+	}
+	for _, n := range invalid {
+		if ValidTunnelName(n) {
+			t.Errorf("ValidTunnelName(%q) = true, want false", n)
+		}
+	}
+}
+
+func TestValidTunnelNameLengthBoundary(t *testing.T) {
+	ok32 := "01234567890123456789012345678901" // 32 chars
+	if len(ok32) != 32 {
+		t.Fatalf("test fixture is %d chars, want 32", len(ok32))
+	}
+	if !ValidTunnelName(ok32) {
+		t.Errorf("ValidTunnelName(32 chars) = false, want true")
+	}
+	tooLong := ok32 + "x"
+	if ValidTunnelName(tooLong) {
+		t.Errorf("ValidTunnelName(33 chars) = true, want false")
+	}
+}
