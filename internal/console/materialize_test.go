@@ -383,6 +383,229 @@ func TestMaterializeLeavesAnOwnerlessManifestOwnerless(t *testing.T) {
 	}
 }
 
+// THE KASS GAP, closed: a deletion performed anywhere becomes real here.
+//
+// Before this, MaterializeAccounts merely SKIPPED a tombstoned manifest, so an
+// account deleted on another box (or by `carlos accounts delete`) kept its
+// console row, its memberships and its apps forever — the console said the
+// account was live, the control plane said it was gone, and only hand-run SQL
+// could settle it. The bucket is the control plane: it has already ruled.
+func TestMaterializeReapsTombstonedAccounts(t *testing.T) {
+	st := openTestStore(t)
+	rel := release.NewDirStore(t.TempDir())
+	ctx := t.Context()
+	now := time.Unix(1700000000, 0).UTC()
+
+	id, sqid, err := domains.MintAccount(ctx, rel, "Testco", "paul@keymail.dev", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n, err := MaterializeAccounts(ctx, rel, st); err != nil || n != 1 {
+		t.Fatalf("materialized %d (%v), want the new account", n, err)
+	}
+	if _, err := st.CreateAppIn(id, "blog", "paul@keymail.dev", now); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetLastAccount("paul@keymail.dev", id); err != nil {
+		t.Fatal(err)
+	}
+
+	// Deleted somewhere else entirely, while this console knew nothing about it.
+	if err := domains.TombstoneAccount(ctx, rel, sqid, now); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := MaterializeAccounts(ctx, rel, st); err != nil || n != 0 {
+		t.Fatalf("materialized %d (%v) on the reaping pass, want 0 — a reap is not a birth", n, err)
+	}
+
+	if a, err := st.AccountBySqid(sqid); err != nil || a != nil {
+		t.Errorf("AccountBySqid after the tombstone = %+v %v, want nothing: the control plane has ruled", a, err)
+	}
+	// Invisible, but REMEMBERED — see the resurrection test for what forgetting costs.
+	if a, deleted, err := st.AccountAnyBySqid(sqid); err != nil || a == nil || !deleted {
+		t.Fatalf("AccountAnyBySqid = %+v %v %v, want a marked row", a, deleted, err)
+	}
+	if members, _ := st.Members(id); len(members) != 0 {
+		t.Errorf("Members = %+v, want none — membership against a dead account is access to nothing", members)
+	}
+	if apps, _ := st.AppsIn(id); len(apps) != 0 {
+		t.Errorf("AppsIn = %v, want none", apps)
+	}
+	if trashed, _ := st.TrashedAppsIn(id); len(trashed) != 0 {
+		t.Errorf("TrashedAppsIn = %+v, want none — the app rows are reaped with the account", trashed)
+	}
+	if last, err := st.LastAccount("paul@keymail.dev"); err != nil || last != 0 {
+		t.Errorf("LastAccount = %d %v, want 0 — the MRU must not land anyone in a reaped account", last, err)
+	}
+	// Stable: a second pass finds a marked row and a tombstoned manifest agreeing.
+	if n, err := MaterializeAccounts(ctx, rel, st); err != nil || n != 0 {
+		t.Errorf("second pass materialized %d (%v), want 0", n, err)
+	}
+}
+
+// THE SECURITY TEST. Owner adoption is birth-only, and "birth" must mean
+// FIRST-EVER — not "first since the row went away".
+//
+// Deleting the row would forget the account was ever seen, and forgetting
+// re-arms the whole attack materializeOwner exists to prevent: tombstone an
+// account (or wait for someone to delete one), let the console reap it, then
+// rewrite the manifest un-tombstoned with yourself as owner. A console that
+// treats that as a first materialization re-births the account — same id, same
+// sqid, same platform hostnames, same apps prefix — and adopts the attacker.
+// Bucket write access, no signing key, a whole account.
+//
+// So a marked row is tombstone MEMORY, and memory does not argue with a
+// rewritten manifest. An account id is spent once.
+func TestMaterializeRefusesResurrection(t *testing.T) {
+	st := openTestStore(t)
+	rel := release.NewDirStore(t.TempDir())
+	ctx := t.Context()
+	now := time.Unix(1700000000, 0).UTC()
+
+	id, sqid, err := domains.MintAccount(ctx, rel, "Testco", "paul@keymail.dev", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n, err := MaterializeAccounts(ctx, rel, st); err != nil || n != 1 {
+		t.Fatalf("materialized %d (%v), want the new account", n, err)
+	}
+	if err := domains.TombstoneAccount(ctx, rel, sqid, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := MaterializeAccounts(ctx, rel, st); err != nil {
+		t.Fatal(err)
+	}
+	if _, deleted, _ := st.AccountAnyBySqid(sqid); !deleted {
+		t.Fatal("the account was not reaped, so this test is not testing what it says")
+	}
+
+	// Somebody with plain s3:PutObject — no CARLOS_RELEASE_KEY, no console
+	// session — writes the manifest back, live, naming themselves.
+	rewriteManifest(t, rel, id, "eve@evil.example")
+
+	// Every console start runs this pass, and so does every `console member`.
+	for i := 0; i < 2; i++ {
+		if n, err := MaterializeAccounts(ctx, rel, st); err != nil || n != 0 {
+			t.Fatalf("pass %d materialized %d (%v) — a spent account id was re-birthed from a rewritten manifest", i, n, err)
+		}
+	}
+	if a, _ := st.AccountBySqid(sqid); a != nil {
+		t.Errorf("the account came back as %+v — reap, rewrite, re-birth is an account takeover", a)
+	}
+	if _, deleted, _ := st.AccountAnyBySqid(sqid); !deleted {
+		t.Error("the marked row lost its mark — the console has forgotten the tombstone")
+	}
+	if role, _ := st.Role(id, "eve@evil.example"); role != "" {
+		t.Errorf("the rewritten manifest granted %q — bucket write became console authority", role)
+	}
+	if accts, _ := st.AccountsFor("eve@evil.example"); len(accts) != 0 {
+		t.Errorf("AccountsFor(attacker) = %+v, want nothing adopted", accts)
+	}
+	if members, _ := st.Members(id); len(members) != 0 {
+		t.Errorf("Members = %+v, want none", members)
+	}
+}
+
+// App-row convergence: the console's rows follow the bucket, because trash and
+// purge can both happen while this console is down (headless `carlos`, another
+// box, the auto-purge pass). Four cases, and case (d) is the one that keeps
+// convergence honest.
+func TestMaterializeAppsConverges(t *testing.T) {
+	st := openTestStore(t)
+	rel := release.NewDirStore(t.TempDir())
+	ctx := t.Context()
+	now := time.Unix(1700000000, 0).UTC()
+	trashedAt := now.Add(-48 * time.Hour)
+
+	id, sqid, err := domains.MintAccount(ctx, rel, "Testco", "paul@keymail.dev", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n, err := MaterializeAccounts(ctx, rel, st); err != nil || n != 1 {
+		t.Fatalf("materialized %d (%v), want the account", n, err)
+	}
+	for _, app := range []string{"alpha", "beta", "gamma", "delta"} {
+		if _, err := st.CreateAppIn(id, app, "paul@keymail.dev", now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	shipped := func(app string) {
+		t.Helper()
+		if _, err := rel.Put(ctx, "apps/"+sqid+"/"+app+"/channels/stable.json", []byte(`{}`), ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// (a) live row, trashed headlessly: the marker exists in the bucket.
+	shipped("alpha")
+	if err := release.TrashApp(ctx, rel, sqid, "alpha", "paul@keymail.dev", trashedAt); err != nil {
+		t.Fatal(err)
+	}
+	// (b) marked row, restored headlessly: marker gone, objects still there.
+	shipped("beta")
+	if err := st.TrashAppRow(id, "beta", trashedAt); err != nil {
+		t.Fatal(err)
+	}
+	// (c) marked row, purged: no marker and no objects at all.
+	if err := st.TrashAppRow(id, "gamma", trashedAt); err != nil {
+		t.Fatal(err)
+	}
+	// (d) live row, never shipped: no marker, no objects — a legitimate claim.
+	// Nothing about it is distinguishable from (c) except that its row is LIVE.
+
+	// Another account's keys, for a sqid this console has never heard of: they
+	// must contribute nothing to anybody's decision.
+	if _, err := rel.Put(ctx, "apps/"+domains.Sqid(999999)+"/alpha/channels/stable.json", []byte(`{}`), ""); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := MaterializeApps(ctx, rel, st); err != nil {
+		t.Fatal(err)
+	}
+
+	if live, _ := st.HasAppIn(id, "alpha"); live {
+		t.Error("(a) alpha has a trash marker in the bucket but its row is still live")
+	}
+	if trashed, _ := st.HasTrashedAppIn(id, "alpha"); !trashed {
+		t.Error("(a) alpha was not marked trashed from its bucket marker")
+	}
+	if live, _ := st.HasAppIn(id, "beta"); !live {
+		t.Error("(b) beta's marker is gone and its objects remain — the row should be live again")
+	}
+	if trashed, _ := st.HasTrashedAppIn(id, "gamma"); trashed {
+		t.Error("(c) gamma is purged in the bucket but its row still holds the name")
+	}
+	if live, _ := st.HasAppIn(id, "gamma"); live {
+		t.Error("(c) gamma came back to life")
+	}
+	if accts, _ := st.AppAccounts("gamma"); len(accts) != 0 {
+		t.Errorf("(c) gamma still has rows %v — the row IS the name reservation, so purge must free it", accts)
+	}
+	if live, _ := st.HasAppIn(id, "delta"); !live {
+		t.Error("(d) a claimed-but-never-shipped app was eaten by convergence — " +
+			"an app with no objects is indistinguishable from a purged one except by its own row")
+	}
+
+	// The cooloff clock comes from the MARKER, not from this pass: the bucket
+	// records when the app was trashed, and a console catching up days later
+	// must not restart the 30 days.
+	trashedRows, err := st.TrashedAppsIn(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(trashedRows) != 1 || trashedRows[0].App != "alpha" || !trashedRows[0].DeletedAt.Equal(trashedAt) {
+		t.Errorf("TrashedAppsIn = %+v, want alpha trashed at %v", trashedRows, trashedAt)
+	}
+
+	// Idempotent: convergence has converged.
+	if err := MaterializeApps(ctx, rel, st); err != nil {
+		t.Fatal(err)
+	}
+	apps, _ := st.AppsIn(id)
+	if len(apps) != 2 || apps[0] != "beta" || apps[1] != "delta" {
+		t.Errorf("AppsIn after a second pass = %v, want [beta delta]", apps)
+	}
+}
+
 // rewriteManifest overwrites a live account manifest with one naming owner —
 // what a bucket-writer does, and the thing MintAccount's create-only Put does
 // NOT prevent anyone else from doing. The etag is read and passed because the
@@ -414,5 +637,10 @@ func TestMaterializeWithNoStoreIsANoOp(t *testing.T) {
 	st := openTestStore(t)
 	if n, err := MaterializeAccounts(t.Context(), nil, st); err != nil || n != 0 {
 		t.Errorf("MaterializeAccounts(nil store) = %d %v, want 0 nil", n, err)
+	}
+	// And app convergence above all: with no bucket to compare against, "no
+	// keys" would otherwise read as "purged everywhere".
+	if err := MaterializeApps(t.Context(), nil, st); err != nil {
+		t.Errorf("MaterializeApps(nil store) = %v, want nil", err)
 	}
 }

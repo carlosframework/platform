@@ -1140,6 +1140,47 @@ func (s *Store) HasTrashedAppIn(accountID int64, app string) (bool, error) {
 	return n > 0, err
 }
 
+// AppRow is one apps row carrying its account's SQID — the coordinate the
+// bucket is keyed by. The console's own tables key apps by account id, but
+// every object belonging to an app lives under apps/<sqid>/<app>/, so a pass
+// that compares rows against the control plane needs both.
+type AppRow struct {
+	AccountID int64
+	Sqid      string
+	App       string
+	Deleted   bool // trashed here (deleted_at != 0), not purged
+}
+
+// AppRows lists every app row of every LIVE account, trashed ones included —
+// the input to MaterializeApps, which is the one caller.
+//
+// It has to be row-driven rather than bucket-driven: a purged app has no keys
+// left to list, so the only evidence it ever existed is the row still holding
+// its name. The join drops rows belonging to a marked account, which ReapAccount
+// already deletes — a straggler must never be converged against a dead
+// account's prefix, and freeing its name is that account's business, not this
+// pass's.
+func (s *Store) AppRows() ([]AppRow, error) {
+	rows, err := s.db.Query(`SELECT p.account_id, a.sqid, p.app, p.deleted_at
+FROM apps p JOIN accounts a ON a.id = p.account_id
+WHERE a.deleted_at = 0 ORDER BY a.sqid, p.app`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []AppRow
+	for rows.Next() {
+		var r AppRow
+		var deletedAt int64
+		if err := rows.Scan(&r.AccountID, &r.Sqid, &r.App, &deletedAt); err != nil {
+			return nil, err
+		}
+		r.Deleted = deletedAt != 0
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
 // AppAccounts lists the accounts that claim an app NAME, ascending. Usually
 // one; several is legitimate (names are unique per account, not globally) and
 // is what makes MoveApp require an explicit source.
