@@ -7,11 +7,16 @@ package main
 
 import (
 	"context"
+	"crypto/ed25519"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/carlosframework/platform/internal/release"
 )
 
 // TestAppsMode is Step 1's failing-test-first table: signed-in wins
@@ -213,5 +218,153 @@ func TestAPISessionRestoreAppServerError(t *testing.T) {
 	_, err := s.restoreApp(context.Background(), apiAcct{Seg: "acct"}, "app")
 	if err == nil || !strings.Contains(err.Error(), "nothing was restored") {
 		t.Fatalf("restoreApp against a 502 = %v, want the server's own text", err)
+	}
+}
+
+// ---- review round: app-name validation and the headless trash gate --------
+
+// TestValidAppNameRejectsWhatReleaseWouldAccidentallyMint pins the review
+// finding: MyApp is not release.ValidApp (uppercase), but nothing about the
+// bucket key shape itself would stop `apps/<sqid>/MyApp/deleted.json` from
+// being written — the real app "myapp" would keep serving, untouched, while
+// the CLI printed success for a name that can never be a real app.
+func TestValidAppNameRejectsWhatReleaseWouldAccidentallyMint(t *testing.T) {
+	for _, bad := range []string{"MyApp", "", "-leadinghyphen", "has spaces", strings.Repeat("a", 33)} {
+		if err := validAppName(bad); err == nil {
+			t.Errorf("validAppName(%q) = nil, want an error", bad)
+		}
+	}
+	for _, good := range []string{"myapp", "a", "my-app-2", strings.Repeat("a", 32)} {
+		if err := validAppName(good); err != nil {
+			t.Errorf("validAppName(%q) = %v, want nil", good, err)
+		}
+	}
+}
+
+// newHeadlessTestStore returns a fresh DirStore plus a parsed keypair
+// (release.GenerateKey base64-encoded, parsed the same way the CLI parses
+// CARLOS_RELEASE_PUBKEY/CARLOS_RELEASE_KEY) for headlessTrash's direct tests.
+func newHeadlessTestStore(t *testing.T) (release.Store, ed25519.PrivateKey, ed25519.PublicKey) {
+	t.Helper()
+	seed, pubB64, err := release.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	priv, err := release.ParseSigningKey(seed, "CARLOS_RELEASE_KEY")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub, err := release.ParsePublicKey(pubB64, "CARLOS_RELEASE_PUBKEY")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return release.NewDirStore(t.TempDir()), priv, pub
+}
+
+// TestHeadlessTrashNoKeyRefusesBeforeAnyWrite pins gate order: an absent (or
+// too-short) public key refuses before the store is asked anything at all,
+// and nothing is written.
+func TestHeadlessTrashNoKeyRefusesBeforeAnyWrite(t *testing.T) {
+	store, _, _ := newHeadlessTestStore(t)
+	_, err := headlessTrash(context.Background(), store, nil, "bab", "myapp", time.Now())
+	if err == nil || !strings.Contains(err.Error(), "CARLOS_RELEASE_PUBKEY") {
+		t.Fatalf("headlessTrash with no key = %v, want it to name CARLOS_RELEASE_PUBKEY", err)
+	}
+	if tomb, terr := release.ReadAppTombstone(context.Background(), store, "bab", "myapp"); terr != nil || tomb != nil {
+		t.Fatalf("no key must not write a marker: tomb=%+v err=%v", tomb, terr)
+	}
+}
+
+// TestHeadlessTrashInvalidAppRefuses ties this gate to the app-name-shape
+// finding: an unusable app name refuses even in headless mode, before the
+// store is touched.
+func TestHeadlessTrashInvalidAppRefuses(t *testing.T) {
+	store, _, pub := newHeadlessTestStore(t)
+	_, err := headlessTrash(context.Background(), store, pub, "bab", "MyApp", time.Now())
+	if err == nil || !strings.Contains(err.Error(), "not a usable app name") {
+		t.Fatalf("headlessTrash(%q) = %v, want the app-name refusal", "MyApp", err)
+	}
+}
+
+// TestHeadlessTrashProductionOnRefusesNoWrite pins the production-ON gate:
+// refuses, and writes NOTHING — the whole point of checking before TrashApp.
+func TestHeadlessTrashProductionOnRefusesNoWrite(t *testing.T) {
+	store, priv, pub := newHeadlessTestStore(t)
+	ctx := context.Background()
+	if err := release.SetProduction(ctx, store, priv, "bab", "myapp", true, "paul@keymail.dev"); err != nil {
+		t.Fatal(err)
+	}
+	_, err := headlessTrash(ctx, store, pub, "bab", "myapp", time.Now())
+	if err == nil || !strings.Contains(err.Error(), "flagged production") {
+		t.Fatalf("headlessTrash against a production app = %v, want the production refusal", err)
+	}
+	if tomb, terr := release.ReadAppTombstone(ctx, store, "bab", "myapp"); terr != nil || tomb != nil {
+		t.Fatalf("production-ON must not write a marker: tomb=%+v err=%v", tomb, terr)
+	}
+}
+
+// unreadableProductionStore wraps a release.Store and fails every Get for
+// one app's production.json — the "flag exists but cannot be verified" case
+// production.go's GetProduction turns into an error, which headlessTrash
+// must treat exactly like flag-ON (refuse, write nothing), never like
+// flag-absent.
+type unreadableProductionStore struct {
+	release.Store
+	acct, app string
+}
+
+func (u unreadableProductionStore) Get(ctx context.Context, key string) ([]byte, string, error) {
+	if key == release.ProductionKey(u.acct, u.app) {
+		return nil, "", errUnreadableProduction
+	}
+	return u.Store.Get(ctx, key)
+}
+
+var errUnreadableProduction = errors.New("simulated unreadable production flag")
+
+// TestHeadlessTrashProductionUnreadableRefusesNoWrite pins the "unreadable
+// fails toward refusal" rule (spec §5): a production flag this call cannot
+// read is treated as production, not as absent, and nothing is written.
+func TestHeadlessTrashProductionUnreadableRefusesNoWrite(t *testing.T) {
+	store, _, pub := newHeadlessTestStore(t)
+	wrapped := unreadableProductionStore{Store: store, acct: "bab", app: "myapp"}
+	ctx := context.Background()
+	_, err := headlessTrash(ctx, wrapped, pub, "bab", "myapp", time.Now())
+	if err == nil || !strings.Contains(err.Error(), "unreadable") {
+		t.Fatalf("headlessTrash with an unreadable flag = %v, want the unreadable-flag refusal", err)
+	}
+	if tomb, terr := release.ReadAppTombstone(ctx, store, "bab", "myapp"); terr != nil || tomb != nil {
+		t.Fatalf("an unreadable flag must not write a marker: tomb=%+v err=%v", tomb, terr)
+	}
+}
+
+// TestHeadlessTrashHappyPathWritesMarkerAndReturnsItsWindow pins the success
+// path end to end: no production flag at all (absent is fine, per
+// GetProduction's (nil,nil) contract), TrashApp writes the marker, and the
+// returned window is the MARKER's own DeletedAt + TrashCooloff — not just
+// `now` + TrashCooloff, so a re-trash of an already-trashed app (create-only)
+// would still report the original clock.
+func TestHeadlessTrashHappyPathWritesMarkerAndReturnsItsWindow(t *testing.T) {
+	store, _, pub := newHeadlessTestStore(t)
+	ctx := context.Background()
+	now := time.Date(2026, 8, 4, 12, 0, 0, 0, time.UTC)
+
+	restorableUntil, err := headlessTrash(ctx, store, pub, "bab", "myapp", now)
+	if err != nil {
+		t.Fatalf("headlessTrash: %v", err)
+	}
+	tomb, terr := release.ReadAppTombstone(ctx, store, "bab", "myapp")
+	if terr != nil {
+		t.Fatalf("ReadAppTombstone: %v", terr)
+	}
+	if tomb == nil {
+		t.Fatal("headlessTrash succeeded but wrote no marker")
+	}
+	want := tomb.DeletedAt.Add(release.TrashCooloff)
+	if !restorableUntil.Equal(want) {
+		t.Fatalf("restorableUntil = %v, want the marker's own DeletedAt+TrashCooloff = %v", restorableUntil, want)
+	}
+	if !tomb.DeletedAt.Equal(now) {
+		t.Fatalf("marker DeletedAt = %v, want %v", tomb.DeletedAt, now)
 	}
 }
