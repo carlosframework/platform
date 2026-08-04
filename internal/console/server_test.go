@@ -880,6 +880,20 @@ func TestPromotionsDisabledWithoutKey(t *testing.T) {
 		url.Values{"csrf": {csrf}, "name": {"x"}}); status != http.StatusServiceUnavailable {
 		t.Fatalf("keyless canary retire = %d, want 503", status)
 	}
+	// The bake controls sign too — the flag is a root-signed object and
+	// fast-track re-signs a pointer, so both are mutations a keyless console
+	// must refuse rather than fail halfway through.
+	if status, _, _ := postForm(t, c, fx.u("/apps/kass/production"),
+		url.Values{"csrf": {csrf}, "production": {"on"}}); status != http.StatusServiceUnavailable {
+		t.Fatalf("keyless production flag = %d, want 503", status)
+	}
+	if status, _, _ := postForm(t, c, fx.u("/apps/kass/fasttrack"),
+		url.Values{"csrf": {csrf}, "channel": {"stable"}}); status != http.StatusServiceUnavailable {
+		t.Fatalf("keyless fast-track = %d, want 503", status)
+	}
+	if f, err := release.GetProduction(context.Background(), fx.rel, fx.pub, release.OpsAccount, "kass"); err != nil || f != nil {
+		t.Fatalf("keyless console wrote a production flag: %+v (%v)", f, err)
+	}
 	if p := fx.channelVersion(t, "kass", "stable"); p.Version != "v1" {
 		t.Fatalf("keyless console moved a pointer to %s", p.Version)
 	}

@@ -1469,8 +1469,14 @@ func (s *Server) handleRollback(w http.ResponseWriter, r *http.Request) {
 // controls spec §7). ON is any member's to do, instantly — the safe
 // direction stays cheap. OFF removes a supply-chain guard from every
 // subscriber of the app, so it is the owner's, behind the passkey, and the
-// fleet ratchets it in on each box's own clock. Gate order is the mandated
-// one: session → CSRF → owner (byte-identical 404) → requireFreshAuth LAST.
+// fleet ratchets it in on each box's own clock.
+//
+// Gate order is the mandated one, and the two owner-side gates apply to the
+// OFF direction ONLY: session/membership (accountApp) → CSRF → signing-key
+// availability → value parse → for OFF: owner (byte-identical 404) →
+// requireFreshAuth LAST. The refusals that cost nothing and reveal nothing
+// come first; the 404 comes before any step-up redirect, which would
+// otherwise confirm to a member-probing-as-stranger that the account exists.
 func (s *Server) handleProduction(w http.ResponseWriter, r *http.Request) {
 	addr, raw, acct, role, app, ok := s.accountApp(w, r)
 	if !ok {
