@@ -336,7 +336,7 @@ const genAbsent = "\x00absent"
 //     it would be a lie about the only thing this function reports.
 //   - ONE bool PER HALF for the whole pass, however many apps moved: the
 //     caller runs one SyncExec (which resolves every route itself) and asks
-//     for at most one root adopt pass (which sweeps every unit route
+//     for at most one root config pass (which sweeps every unit route
 //     itself). Per-app syncs would multiply bucket reads to deliver exactly
 //     the same files, and per-app root requests would ask the same pass to
 //     run several times over.
@@ -405,10 +405,11 @@ func genPollPass(ctx context.Context, routes []registry.Route, store release.Sto
 	return execChanged, unitChanged, readErrs
 }
 
-// configSyncMarker is the file configGenLoop touches to ask the ROOT adopt
+// configSyncMarker is the file configGenLoop touches to ask a root config
 // pass to run now: carlos-adopt.path watches it (PathChanged) and starts
-// carlos-adopt.service, which owns the unit half of config delivery
-// (/etc/carlos/apps + try-restart) that this unprivileged process cannot.
+// carlos-config-sync.service (`carlos adopt -config-only`), which owns the
+// unit half of config delivery (/etc/carlos/apps + try-restart) that this
+// unprivileged process cannot — and only that half.
 // It lives in the data dir, deliberately outside the *.config.env namespace
 // reapConfigEnv sweeps — the reaper matches that suffix alone and must go
 // on ignoring this.
@@ -463,10 +464,13 @@ func requestRootSync(dd string) error {
 //   - No unit-backed rendering or restarting. This process still writes
 //     nothing under /etc and restarts no unit (see RunAdopt): a unit app's
 //     movement only touches <dataDir>/config-sync-requested, which
-//     carlos-adopt.path relays into a root carlos-adopt.service run that
-//     does both. The relay can drop an event that lands while that service
-//     is mid-run — accepted: the next config write re-touches the marker,
-//     and the timer floor delivers within the hour regardless.
+//     carlos-adopt.path relays into a root carlos-config-sync.service run
+//     (`carlos adopt -config-only`) that does both. The relay reaches ONLY
+//     the config half — never release adoption, never the canary-TTL nag,
+//     which would otherwise fire off an unrelated app's config write
+//     instead of hourly. The relay can drop an event that lands while that
+//     service is mid-run — accepted: the next config write re-touches the
+//     marker, and the timer floor delivers within the hour regardless.
 //   - No hourly floor replaced. configSyncLoop stays exactly as it was: it
 //     catches apps written by older CLIs (no generation object at all),
 //     ticks this loop missed, and the boot-retry gap of issue #27.
@@ -522,7 +526,7 @@ func configGenLoop(reg *registry.Registry, svc *activator.Service, dd string) {
 			if err := requestRootSync(dd); err != nil {
 				log.Printf("agent: request root config sync: %v", err)
 			} else {
-				log.Printf("agent: config changed for unit-backed app(s), requested root adopt pass")
+				log.Printf("agent: config changed for unit-backed app(s), requested root config sync pass")
 			}
 		}
 		if !execChanged {
@@ -897,6 +901,11 @@ func statusLoop(reg *registry.Registry) {
 			// flagship's silent no-adopt state, which nothing on any page
 			// could see before this.
 			AdoptRunning: adoptTimerActive(),
+			// A second systemctl call per tick, asking the same question of
+			// the config-sync trigger: an enabled-but-unstarted
+			// carlos-adopt.path is a box whose unit-backed config silently
+			// waits for the hourly timer (issue #44).
+			ConfigPathRunning: configPathActive(),
 			// ExpiredCanaries answers spec §5 for this box's own routes; see
 			// countExpiredCanaries and the canaryStore/canaryPub comment above.
 			ExpiredCanaries: countExpiredCanaries(ctx, routes, canaryStore, canaryPub, time.Now()),
@@ -1009,9 +1018,20 @@ func openDeployStore(ctx context.Context) (release.Store, error) {
 // (appconfig.SyncExec) runs elsewhere, in the agent's in-process
 // configSyncLoop: it needs neither root nor /etc access, because it only
 // ever writes under /data and bounces its own children.
+//
+// -config-only runs the UNIT-BACKED CONFIG half ALONE: appconfig.Sync plus
+// its restarts, no release.Pass, no canary nag, no backing advice. That is
+// what carlos-config-sync.service execs, and it exists because the trigger
+// behind it is a per-config-write path unit, not the hourly timer. Letting
+// that trigger run a full adoption pass would mean one tenant's `carlos env
+// set` could stage and cut over a DIFFERENT app's pending release within
+// seconds of an unrelated write, and would fire the canary-TTL nag per
+// config write instead of hourly — the "hourly root pass alone" split
+// release/adopt.go and the nag comment below both depend on.
 func RunAdopt(args []string) {
 	fs := flag.NewFlagSet("adopt", flag.ExitOnError)
 	regPath := fs.String("registry", filepath.Join(dataDir(), "registry.db"), "registry database")
+	configOnly := fs.Bool("config-only", false, "sync unit-backed config and restart changed routes only: no release adoption, no canary nag")
 	_ = fs.Parse(args)
 	reg, err := registry.Open(*regPath)
 	if err != nil {
@@ -1022,9 +1042,17 @@ func RunAdopt(args []string) {
 	if err != nil {
 		log.Fatalf("adopt: %v", err)
 	}
-	pub, err := release.ParsePublicKey(os.Getenv("CARLOS_RELEASE_PUBKEY"), "CARLOS_RELEASE_PUBKEY")
-	if err != nil {
-		log.Fatalf("adopt: %v", err)
+	// Parsed here, before config sync, exactly as the full pass always has
+	// (a box with an unusable release key must die before it converges
+	// anything), but SKIPPED entirely for -config-only: that mode never
+	// verifies a signature, and making a config-sync trigger fatal on a
+	// release-key problem would fail every config write on a box whose
+	// releases were already going nowhere.
+	var pub ed25519.PublicKey
+	if !*configOnly {
+		if pub, err = release.ParsePublicKey(os.Getenv("CARLOS_RELEASE_PUBKEY"), "CARLOS_RELEASE_PUBKEY"); err != nil {
+			log.Fatalf("adopt: %v", err)
+		}
 	}
 	// Config sync is optional — inert until CARLOS_SECRETS_KEY is set, the
 	// same convention every other optional loop in this package follows. It
@@ -1038,6 +1066,12 @@ func RunAdopt(args []string) {
 		} else if err := appconfig.Sync(ctx, reg, store, secretsPriv, appconfig.DefaultEnvDir, restartRoute); err != nil {
 			log.Printf("adopt: config sync: %v", err)
 		}
+	}
+	if *configOnly {
+		// Everything below is release adoption and its reporting — the half
+		// carlos-config-sync.service must never reach, however often a
+		// config write triggers it.
+		return
 	}
 
 	// NagExpiredCanaries(os.Stdout) is set HERE ONLY (2026-08-03 review) — the

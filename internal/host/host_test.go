@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -29,6 +30,7 @@ var expectedUnits = []string{
 	"carlos-adopt.timer",
 	"carlos-app@.service",
 	"carlos-app@.socket",
+	"carlos-config-sync.service",
 	"carlos-edge.service",
 	"carlos-litestream.service",
 	"carlos-restore-verify.service",
@@ -130,6 +132,54 @@ func TestBootstrapWritesUnitsToStagingDir(t *testing.T) {
 	} {
 		if !strings.Contains(string(sockUnit), want) {
 			t.Errorf("carlos-app@.socket: missing %q", want)
+		}
+	}
+
+	// The config fast-convergence relay (issue #44). The invariant worth a
+	// test is WHICH unit the path starts: carlos-adopt.service also runs
+	// release.Pass and the canary-TTL nag, so aiming a per-config-write
+	// trigger at it would let one app's `carlos env set` cut over another
+	// app's pending release seconds later and nag on every write instead of
+	// hourly. The relay must reach the config half alone.
+	pathUnit, err := os.ReadFile(filepath.Join(unitDir, "carlos-adopt.path"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"PathChanged=/data/config-sync-requested",
+		"Unit=carlos-config-sync.service",
+		"WantedBy=multi-user.target",
+	} {
+		if !strings.Contains(string(pathUnit), want) {
+			t.Errorf("carlos-adopt.path: missing %q", want)
+		}
+	}
+	if strings.Contains(string(pathUnit), "Unit=carlos-adopt.service") {
+		t.Error("carlos-adopt.path must not start carlos-adopt.service — that unit adopts releases and nags on expired canaries")
+	}
+
+	syncUnit, err := os.ReadFile(filepath.Join(unitDir, "carlos-config-sync.service"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"ExecStart=/opt/carlos/carlos adopt -config-only",
+		"Type=oneshot",
+		"EnvironmentFile=-/etc/carlos/host.env",
+		// A path-triggered unit must never latch into start-limit-hit after a
+		// burst of config writes and then ignore every later trigger.
+		"StartLimitIntervalSec=0",
+	} {
+		if !strings.Contains(string(syncUnit), want) {
+			t.Errorf("carlos-config-sync.service: missing %q", want)
+		}
+	}
+	// Started only by the path unit: an [Install] section would invite an
+	// operator to enable a oneshot that has nothing to do at boot. Matched
+	// as a whole line, since the unit's own comment names the section.
+	for _, line := range strings.Split(string(syncUnit), "\n") {
+		if strings.TrimSpace(line) == "[Install]" {
+			t.Error("carlos-config-sync.service must have no [Install] section — carlos-adopt.path is its only starter")
 		}
 	}
 
@@ -495,6 +545,23 @@ func TestAdoptTimerStateReading(t *testing.T) {
 }
 
 func boolPtr(v bool) *bool { return &v }
+
+// TestProbedUnitsAreTheOnesBootstrapArms pins the pairing that makes both
+// systemd probes meaningful: each one must name a unit bootstrap actually
+// installs AND arms. A probe pointed at a unit no box has answers "unknown"
+// (systemd's own word for "no such unit"), which this package maps to a
+// confident false — so a typo here would report every box in the fleet as
+// broken, and a renamed unit would report a live box as dead.
+func TestProbedUnitsAreTheOnesBootstrapArms(t *testing.T) {
+	for _, unit := range []string{adoptTimerUnit, configPathUnit} {
+		if !slices.Contains(enabledUnits, unit) {
+			t.Errorf("%s: probed but not in enabledUnits — bootstrap never arms it", unit)
+		}
+		if !slices.Contains(expectedUnits, unit) {
+			t.Errorf("%s: probed but not an installed unit", unit)
+		}
+	}
+}
 
 // TestStatusPublishNeverReadsMetricsPrefixes is the privacy tripwire the
 // monitoring spec commits to: operator-grade needles live under metrics/ and

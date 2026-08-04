@@ -42,6 +42,14 @@ type FleetBox struct {
 	// only whether the platform's own timer is armed on an opaquely-labelled
 	// machine.
 	AdoptionRunning *bool `json:"adoption_running"`
+	// ConfigPathRunning appears per-box for exactly the reason
+	// AdoptionRunning does: the value of the reading is knowing WHICH box
+	// lost its config-sync trigger, since "somewhere in the fleet config is
+	// an hour late" is a search, not an answer. Deliberately NOT rolled up
+	// into a fleet-wide field: worst-of aggregates exist here only where the
+	// page shows a tile for them, and this one is a per-box operational
+	// fact, not a headline about the fleet.
+	ConfigPathRunning *bool `json:"config_path_running"`
 	// ExpiredCanaries appears per-box for the same reason AdoptionRunning
 	// does: the fleet-wide sum says something is expired somewhere, this
 	// says on which box, without naming which route. Published in the FEED
@@ -114,13 +122,14 @@ func BuildFleet(ctx context.Context, s release.Store, routes []registry.Route, n
 	for i, b := range boxes {
 		stale[i] = now.Sub(b.GeneratedAt) > 3*period
 		f.Boxes = append(f.Boxes, FleetBox{
-			Label:           b.Label,
-			Region:          b.Region,
-			Load:            b.Load,
-			Stale:           stale[i],
-			Routes:          b.Routes,
-			AdoptionRunning: b.AdoptionRunning,
-			ExpiredCanaries: b.ExpiredCanaries,
+			Label:             b.Label,
+			Region:            b.Region,
+			Load:              b.Load,
+			Stale:             stale[i],
+			Routes:            b.Routes,
+			AdoptionRunning:   b.AdoptionRunning,
+			ConfigPathRunning: b.ConfigPathRunning,
+			ExpiredCanaries:   b.ExpiredCanaries,
 		})
 	}
 

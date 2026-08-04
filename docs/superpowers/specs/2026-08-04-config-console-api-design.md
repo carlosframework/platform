@@ -169,22 +169,52 @@ The poll set is the UNION of `appconfig.ExecConfigApps` and the new
 app however its routes are backed), and `genPollPass` reports two bools:
 `execChanged` runs `SyncExec` as before; `unitChanged` touches
 `<dataDir>/config-sync-requested`, which a new `carlos-adopt.path`
-(`PathChanged=/data/config-sync-requested` → `Unit=carlos-adopt.service`)
-relays into the ROOT pass that already owns the unit half — `appconfig.Sync`
-into `/etc/carlos/apps` plus try-restart. No new privileged code: the agent
-still writes nothing under `/etc` and restarts no unit; it only asks. An app
-holding both route shapes sets both halves off the one read.
+(`PathChanged=/data/config-sync-requested`) relays into a root pass that
+does the unit half — `appconfig.Sync` into `/etc/carlos/apps` plus
+try-restart. No new privileged code: the agent still writes nothing under
+`/etc` and restarts no unit; it only asks. An app holding both route shapes
+sets both halves off the one read.
 
-Two consequences, both accepted:
+The relay's target is `carlos-config-sync.service`, a new oneshot running
+`carlos adopt -config-only` — deliberately NOT `carlos-adopt.service`
+(2026-08-04 review, finding 1). That unit's `RunAdopt` also runs
+`release.Pass` and `NagExpiredCanaries`, so pointing a per-config-write
+trigger at it would let one app's `carlos env set` stage and cut over a
+DIFFERENT app's pending release seconds later, and would fire the canary-TTL
+nag per config write instead of hourly — breaking the "the nag belongs to
+the hourly root pass alone" split `release/adopt.go` and `RunAdopt` both
+depend on. `-config-only` returns immediately after the config half; release
+adoption stays entirely on `carlos-adopt.timer`. The new service carries
+`StartLimitIntervalSec=0` (a path-triggered unit must not latch into
+start-limit-hit after a burst of writes and then ignore every later trigger)
+and no `[Install]` section (the path unit is its only starter).
 
-- A `PathChanged` event landing while `carlos-adopt.service` is mid-run can
-  be lost (systemd does not queue it). The next config write re-touches the
-  marker, the exec half converged in-process regardless, and
+Liveness is probed like the timer's: `configPathActive()` asks
+`systemctl is-active carlos-adopt.path` each status tick, published as
+`config_path_running` on the box snapshot and per-box in the fleet feed and
+boxes table. Same failure mode as the timer's (enabled ≠ armed) and the same
+argument for publishing it — an unarmed path unit degrades silently, which
+is exactly what the status page exists to catch. Not rolled up into a
+fleet-wide field: worst-of aggregates exist only where the page shows a
+tile.
+
+Three consequences, all accepted:
+
+- A `PathChanged` event landing while `carlos-config-sync.service` is
+  mid-run can be lost (systemd does not queue it). The next config write
+  re-touches the marker, the exec half converged in-process regardless, and
   `carlos-adopt.timer` delivers within the hour.
 - The loop stays gated on `CARLOS_SECRETS_KEY`, so a box whose AGENT lacks
   the key gets no fast path for its unit apps either, even though the root
   pass that would run holds its own key. In practice both units read the
   same `/etc/carlos/host.env`; the timer floor stands regardless.
+- DEPLOY PREREQUISITE: the unit half is inert until a box gets a unit
+  refresh installing `carlos-adopt.path` + `carlos-config-sync.service` and
+  then `systemctl enable --now carlos-adopt.path` (the .service needs
+  install only — no enable, no start). Shipping the binary alone changes
+  nothing: the agent writes the marker, nothing watches it, and unit-backed
+  config keeps the hourly floor. `config_path_running` is how an operator
+  sees which boxes still need that step.
 
 Cardinality note: unlike canary channels this polls every exec-config app,
 but one small GET per app per 3s against the store the canary loop already
@@ -194,8 +224,9 @@ the read is the cheapest object in the bucket.
 ## §5 Out of scope (recorded, deliberate)
 
 - ~~Unit-backed route fast convergence (root adopt path owns it).~~ Closed
-  by the §4 amendment above: the root adopt path still owns the delivery,
-  the agent just asks it to run now.
+  by the §4 amendment above: a root pass still owns the delivery, the agent
+  just asks it to run now — and it is the config-only pass, never release
+  adoption.
 - `#27` (configSyncLoop boot retry) — narrowed by this spec (the gen loop
   re-arms convergence on the next write) but not fixed by it.
 - Browser console config UI — CLI-only surface today, same as ledgers.
@@ -221,6 +252,15 @@ the read is the cheapest object in the bucket.
   ONE read, cache pruning covers the union); the loop itself stays untested
   by convention like adoptLoop/statusLoop. `UnitConfigApps` mirrors
   `ExecConfigApps`' own test; the bootstrap unit-list and arm-the-timers
-  tests cover `carlos-adopt.path` being installed, enabled AND started.
+  tests cover `carlos-adopt.path` being installed, enabled AND started, and
+  the staging-dir test pins the relay's target (`carlos-config-sync.service`,
+  never `carlos-adopt.service`), its `-config-only` ExecStart, its
+  `StartLimitIntervalSec=0` and its lack of `[Install]`. A host test pins
+  that every probed unit name is one bootstrap installs and arms; a status
+  test pins `config_path_running` travelling Probes → Box → FleetBox, and
+  that a pre-#44 snapshot without the key still parses as null.
+- CLI wire: `?exact=sqid` and `?environment=` TOGETHER on a config read —
+  both as the raw query string and as the two values the server parses —
+  pinned at the client seam and end-to-end from `env list -account-id`.
 - e2e (auth_e2e_test.go pattern): login → env set → list → secrets set
   (console-served pubkey) → list names → unset → sync → gen object moved.

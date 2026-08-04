@@ -1995,6 +1995,87 @@ func TestAPISessionConfigGetEnvironmentQueryParam(t *testing.T) {
 	}
 }
 
+// TestAPISessionConfigGetExactAndEnvironment pins the COMBINATION, which
+// neither single-parameter test covers: apiPath already appended
+// ?exact=sqid for an -account-id call, so configGet's own append has to
+// pick "&" instead of assuming "?" — get that wrong and the environment
+// name is swallowed into the exact value, silently reading the DEFAULT
+// bundle while the console name-matches a segment it was told not to.
+func TestAPISessionConfigGetExactAndEnvironment(t *testing.T) {
+	var gotRawQuery, gotExact, gotEnvironment, gotPath string
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotRawQuery, gotPath = r.URL.RawQuery, r.URL.Path
+		gotExact = r.URL.Query().Get("exact")
+		gotEnvironment = r.URL.Query().Get("environment")
+		json.NewEncoder(w).Encode(map[string]any{"bundle": "staging", "environments": []string{}, "vars": []any{}})
+	}))
+	defer ts.Close()
+
+	s := newTestSession(ts.URL)
+	if _, err := s.configGet(context.Background(), apiAcct{Seg: "bah", Exact: true}, "app", "staging"); err != nil {
+		t.Fatalf("configGet: %v", err)
+	}
+	if want := "exact=sqid&environment=staging"; gotRawQuery != want {
+		t.Fatalf("query = %q, want %q", gotRawQuery, want)
+	}
+	// The server's own view: both parameters parse as their own values,
+	// which is the property the separator choice actually protects.
+	if gotExact != "sqid" || gotEnvironment != "staging" {
+		t.Fatalf("server saw exact=%q environment=%q, want exact=sqid environment=staging", gotExact, gotEnvironment)
+	}
+	if want := "/api/cli/apps/bah/app/config"; gotPath != want {
+		t.Fatalf("path = %q, want %q", gotPath, want)
+	}
+}
+
+// TestEnvListVerbAPIModeAccountIDAndEnvironment is
+// TestPromoteVerbAPIModeAccountID's shape for the config surface: -account-id
+// must reach the wire from an env/secrets verb too — sqid in the segment,
+// ?exact=sqid alongside, and the colliding -account name never sent — with a
+// -environment in play at the same time, which is the config verbs' own
+// wrinkle.
+func TestEnvListVerbAPIModeAccountIDAndEnvironment(t *testing.T) {
+	useTempCredentials(t)
+	clearDeploymentEnv(t)
+	checkNoRegistry := requireNoRegistryTouch(t)
+
+	var reqCount int32
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&reqCount, 1)
+		if want := "/api/cli/apps/bah/titogo/config"; r.URL.Path != want {
+			t.Errorf("path = %s, want %s (the -account-id sqid as the segment)", r.URL.Path, want)
+		}
+		if got := r.URL.Query().Get("exact"); got != "sqid" {
+			t.Errorf("exact = %q, want %q — -account-id must never be name-matched", got, "sqid")
+		}
+		if got := r.URL.Query().Get("environment"); got != "staging" {
+			t.Errorf("environment = %q, want %q", got, "staging")
+		}
+		if strings.Contains(r.URL.String(), apiTestAccount) {
+			t.Errorf("url %s carries the superseded -account name", r.URL.String())
+		}
+		json.NewEncoder(w).Encode(map[string]any{
+			"bundle":       "staging",
+			"environments": []string{"staging"},
+			"vars":         []map[string]string{{"key": "PORT", "kind": "env", "value": "8080"}},
+		})
+	}))
+	defer ts.Close()
+
+	loginTo(t, ts.URL, "vicky@keymail.dev")
+
+	// No captureStdout here: runEnvList's printing goes to os.Stdout
+	// directly (printEnvList's tabwriter), not the swappable stdout var the
+	// promote-family tests capture. The assertions that matter are the wire
+	// ones above, inside the handler.
+	runEnvList([]string{"-app", "titogo", "-environment", "staging", "-account", apiTestAccount, "-account-id", "bah"})
+
+	if got := atomic.LoadInt32(&reqCount); got != 1 {
+		t.Fatalf("server got %d requests, want 1", got)
+	}
+	checkNoRegistry()
+}
+
 // TestAPISessionConfigGetNotFound pins the gate's byte-identical 404 —
 // http.NotFound's text/plain body, no JSON "error" field — reaching the
 // same generic membership message every other client method here falls

@@ -43,6 +43,24 @@ func adoptTimerActive() *bool {
 	return parseIsActive(string(out))
 }
 
+// configPathUnit is the unit whose liveness IS "config reaches this box's
+// unit-backed routes in seconds" (issue #44): the path unit watching
+// /data/config-sync-requested, which the agent touches and which starts
+// carlos-config-sync.service. Installed and armed by bootstrap alongside the
+// timer (see enabledUnits).
+const configPathUnit = "carlos-adopt.path"
+
+// configPathActive asks the same question adoptTimerActive asks, about the
+// unit with the same failure mode: `systemctl enable` on a path unit writes a
+// .wants symlink and watches nothing until the box next reboots. An unarmed
+// path unit is invisible from inside the agent — it writes its marker file
+// happily, and nothing ever reads it — so this probe is the only thing that
+// can tell an operator the box quietly fell back to the hourly config floor.
+func configPathActive() *bool {
+	out, _ := exec.Command("systemctl", "is-active", configPathUnit).Output()
+	return parseIsActive(string(out))
+}
+
 // parseIsActive maps systemd's is-active vocabulary onto the tri-state the
 // status page publishes. "unknown" — systemd's answer when it has no such unit
 // loaded — is a genuine false: a box with no adoption timer adopts nothing.
