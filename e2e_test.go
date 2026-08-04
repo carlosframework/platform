@@ -1025,6 +1025,100 @@ func TestAccountsMigrateTakesTheLiveObjects(t *testing.T) {
 	}
 }
 
+// The production flag does NOT travel. Its signed payload names the account,
+// so a byte copy is unverifiable at the destination forever — and an
+// unverifiable flag is exactly what every box reads as "keep baking", so the
+// migrated app's held heads would sit in a window with no expiry, silently
+// (verifyMigratedPointers checks channel pointers, not this). The verb skips
+// it and says so, loudly, because the alternative failure is invisible.
+func TestAccountsMigrateDoesNotCopyTheProductionFlag(t *testing.T) {
+	goBin, err := exec.LookPath("go")
+	if err != nil {
+		t.Skip("go toolchain not found")
+	}
+	tmp := t.TempDir()
+	carlosBin := filepath.Join(tmp, "carlos")
+	build := exec.Command(goBin, "build", "-o", carlosBin, ".")
+	build.Env = os.Environ()
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("build carlos: %v\n%s", err, out)
+	}
+	storeDir := filepath.Join(tmp, "store")
+	regPath := filepath.Join(tmp, "registry.db")
+	store := release.NewDirStore(storeDir)
+	ctx := context.Background()
+
+	seed, pubB64, err := release.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	priv, err := release.ParseSigningKey(seed, "e2e")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub, err := release.ParsePublicKey(pubB64, "e2e")
+	if err != nil {
+		t.Fatal(err)
+	}
+	env := append(os.Environ(),
+		"CARLOS_DEPLOYMENT_DIR="+storeDir,
+		"CARLOS_RELEASE_PUBKEY="+pubB64)
+	run := func(args ...string) (string, error) {
+		t.Helper()
+		cmd := exec.Command(carlosBin, args...)
+		cmd.Env = env
+		out, err := cmd.CombinedOutput()
+		return string(out), err
+	}
+
+	m := release.Manifest{Schema: 1, App: "demo", Version: "v1", Kind: "binary",
+		Artifacts: map[string]release.Artifact{"linux-amd64": {File: "demo"}}}
+	if err := release.Ship(ctx, store, release.OpsAccount, m, map[string][]byte{"linux-amd64": []byte("v1 bytes")}); err != nil {
+		t.Fatal(err)
+	}
+	if err := release.Promote(ctx, store, priv, release.OpsAccount, "demo", "stable", "v1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := release.SetProduction(ctx, store, priv, release.OpsAccount, "demo", true, "paul@keymail.dev"); err != nil {
+		t.Fatal(err)
+	}
+
+	out, err := run("accounts", "create", "-registry", regPath, "-name", "Kass", "-owner", "paul@keymail.dev")
+	if err != nil {
+		t.Fatalf("accounts create: %v\n%s", err, out)
+	}
+	sqid := regexp.MustCompile(`(?m)^\s*sqid:\s*(\S+)`).FindStringSubmatch(out)[1]
+
+	out, err = run("accounts", "migrate", "-registry", regPath, "-app", "demo", "-to", sqid)
+	if err != nil {
+		t.Fatalf("migrate: %v\n%s", err, out)
+	}
+	// No flag object at the destination at all — a copied one would be worse
+	// than none: none defaults to "not production", a copy bakes forever.
+	if _, _, err := store.Get(ctx, release.ProductionKey(sqid, "demo")); err == nil {
+		t.Fatal("the migration copied production.json — the copy names the source account and can never verify")
+	}
+	if f, err := release.GetProduction(ctx, store, pub, sqid, "demo"); err != nil || f != nil {
+		t.Fatalf("destination flag = %+v, %v — want the clean default (no object, no error)", f, err)
+	}
+	// And the operator is TOLD, because nothing downstream will notice.
+	want := "demo: carried a production declaration — re-declare it at the destination"
+	if !strings.Contains(out, want) {
+		t.Fatalf("migrate output does not name the flag it left behind (%q):\n%s", want, out)
+	}
+	// The source is untouched, as with every other object this verb moves.
+	if f, err := release.GetProduction(ctx, store, pub, release.OpsAccount, "demo"); err != nil || f == nil || !f.Production {
+		t.Fatalf("source flag = %+v, %v after the move, want it untouched and still on", f, err)
+	}
+	// The rest of the app still came across.
+	if _, err := release.GetManifest(ctx, store, sqid, "demo", "v1"); err != nil {
+		t.Errorf("manifest missing after the move: %v", err)
+	}
+	if p, err := release.Channel(ctx, store, pub, sqid, "demo", "stable"); err != nil || p.Version != "v1" {
+		t.Errorf("migrated stable = %+v, %v, want v1", p, err)
+	}
+}
+
 // A destination channel pointer that disagrees with the source must CONVERGE,
 // not strand the operator. Channel pointers are the one mutable thing in the
 // bucket — they move on every promote — so a stale or half-written one at the

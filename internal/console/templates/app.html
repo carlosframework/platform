@@ -95,7 +95,7 @@
     {{else}}
     <td><code>{{.Version}}</code></td>
     <td>{{fmtTime .PromotedAt}}</td>
-    <td>{{if .BakedUntil.IsZero}}live{{else}}bakes until ~{{fmtTime .BakedUntil}}{{end}}</td>
+    <td>{{if .BakedUntil.IsZero}}live{{else}}bakes until ~{{fmtTime .BakedUntil}}{{end}}{{if .FastTrack}} · fast-tracked{{end}}</td>
     {{end}}
     <td>{{if and $.CanPromote .HasHistory (not .Err)}}
       <form method="post" action="{{$.Base}}/apps/{{$.Detail.App}}/rollback">
