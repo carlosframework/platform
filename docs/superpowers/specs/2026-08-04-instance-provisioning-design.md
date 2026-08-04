@@ -330,6 +330,22 @@ follow-up, not this task): signup validates its own reserved slugs, calls
 systemd-per-instance and generated litestream config retire per tito spec
 §4 as instances migrate to activator management.
 
+**Known gap (Task 8 review): a minted route has no binary until the next
+adopt pass.** Provisioning is seconds; being *wakeable* is not. Minting
+writes a route, and nothing stages `live/<host>` — that is the hourly
+adoption pass's job (`adoptLoop`, hourly + jitter), and
+`ExecBackend.Materialize` is nil in production, so the wake path has no
+on-demand fallback: it fails with "no live binary for <host>" and the edge
+answers a 503 "instance failed to wake". First-wake latency for a brand new
+instance is therefore up to ~1h + jitter today, and the instance looks
+broken to its first visitor for that whole window. Follow-up, one of: wire
+`Materialize` to stage the route's channel head on demand (which retires "no
+live binary" as a wake-failure class entirely, for hand-added routes too), or
+kick a targeted adopt for newly minted hosts from the provision pass.
+Until one lands, titogo's signup UX has to account for it — tell the user
+their instance is being prepared rather than linking them straight at a host
+that will 503.
+
 **Follow-up (Task 7 review): app-token authority does not re-derive from
 membership.** An app token authorizes the instance-create/list/delete verbs
 for its own app regardless of who currently belongs to the account: a
