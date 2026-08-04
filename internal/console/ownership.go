@@ -18,10 +18,12 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
 	"github.com/carlosframework/platform/internal/domains"
+	"github.com/carlosframework/platform/internal/release"
 )
 
 // handleRemoveMember drops someone's membership. Owner-only, CSRF-checked and
@@ -152,6 +154,211 @@ func (s *Server) handleDeleteAccount(w http.ResponseWriter, r *http.Request) {
 	}
 	s.setFlash(w, "ok", "Deleted “"+acct.Name+"”.")
 	s.redirectToCurrentAccount(w, r, addr, http.StatusSeeOther)
+}
+
+// ---- the Trash --------------------------------------------------------------
+
+// handleTrash is the account's Trash: what has been deleted, who deleted it,
+// when the platform will destroy it unasked, and the two buttons that end the
+// wait early in either direction.
+//
+// Any MEMBER may look, through the SAME gate the account home opens with
+// (s.account) — so account names resolve here exactly as they do everywhere
+// else, and a non-member gets the byte-identical 404 an unrouted URL gets
+// rather than anything that confirms this account, or its trash, exists.
+func (s *Server) handleTrash(w http.ResponseWriter, r *http.Request) {
+	addr, raw, acct, role, ok := s.account(w, r)
+	if !ok {
+		return
+	}
+	rows, err := s.store.TrashedAppsIn(acct.ID)
+	if err != nil {
+		log.Printf("console: trash %s: %v", acct.Sqid, err)
+		s.renderMessage(w, r, http.StatusInternalServerError, "Error",
+			"Could not read this account's trash. Please try again.")
+		return
+	}
+	p := s.accountPage(w, r, addr, raw, acct, role)
+	p.Title = "Trash"
+	p.Trashed = TrashedApps(r.Context(), s.cfg.Releases, acct.Sqid, rows)
+	s.render(w, http.StatusOK, "trash", p)
+}
+
+// handleRestoreApp is the undo button, and it is priced like one: a member, a
+// CSRF token, and nothing else.
+//
+// The gates, in this order and for these reasons:
+//
+//	member (s.account) — first, always: a non-member must meet the
+//	                     byte-identical 404 before any other answer exists.
+//	CSRF               — constant-time, before anything is written.
+//	in this trash?     — the app arrives in the FORM, not the path, so it is
+//	                     checked here. A refusal is a FLASH, not a 404: the
+//	                     viewer already proved membership, so a name that is
+//	                     not in this trash is a mistake to explain rather than
+//	                     a fact to withhold.
+//	bucket, then row   — the marker IS the trash state and rows are
+//	                     materialized from it (materialize.go), so a row
+//	                     restored while the marker survived would un-restore
+//	                     itself on the next pass.
+//
+// There is deliberately NO step-up. A passkey demand on the one action that
+// puts things back would make the cheap half of this feature expensive, and
+// restoring destroys nothing that a second restore could not undo.
+func (s *Server) handleRestoreApp(w http.ResponseWriter, r *http.Request) {
+	addr, raw, acct, _, ok := s.account(w, r)
+	if !ok {
+		return
+	}
+	if subtle.ConstantTimeCompare([]byte(r.FormValue("csrf")), []byte(raw)) != 1 {
+		s.renderMessage(w, r, http.StatusForbidden, "Refused", "Cross-site request blocked.")
+		return
+	}
+	fail := s.trashFailure(w, r, acct)
+	app := strings.TrimSpace(r.FormValue("app"))
+	has, err := s.store.HasTrashedAppIn(acct.ID, app)
+	if err != nil {
+		log.Printf("console: restore %s/%s: %v", acct.Sqid, app, err)
+		fail("Could not read this account's trash. Nothing was restored.")
+		return
+	}
+	if !has {
+		fail("There is nothing called “" + app + "” in this account's trash.")
+		return
+	}
+	if s.cfg.Releases == nil {
+		fail("There is no deployment bucket on this host, so nothing can be restored here.")
+		return
+	}
+	if err := release.RestoreApp(r.Context(), s.cfg.Releases, acct.Sqid, app); err != nil {
+		log.Printf("console: restore %s/%s: %v", acct.Sqid, app, err)
+		fail("Could not remove the trash marker, so nothing was restored. Try again once the bucket is reachable.")
+		return
+	}
+	if err := s.store.RestoreAppRow(acct.ID, app); err != nil {
+		log.Printf("console: restore row %s/%s: %v", acct.Sqid, app, err)
+		fail("The trash marker was removed, but this console's own record did not update — " +
+			"it will catch up on the next restart.")
+		return
+	}
+	s.audit(acct, app, addr, "restore", "restored "+app+" from the trash")
+	// The anti-ghost rule, said where the person can read it: restoring brings
+	// back releases and channels and no routes at all (spec §3), so an app
+	// restored and left alone serves nothing and nobody can tell why.
+	s.setFlash(w, "ok", "Restored “"+app+"”, with its releases and channels intact and with NO routes: "+
+		"run `carlos add <host>` to serve it again.")
+	// Home, not back to the Trash: the app is not in the trash any more, and
+	// the list it rejoined is the thing worth looking at.
+	http.Redirect(w, r, "/a/"+url.PathEscape(acct.Sqid)+"/", http.StatusSeeOther)
+}
+
+// handlePurgeApp is "Delete now" — the one irreversible button in the
+// console, and the only one that destroys an app's objects rather than
+// marking them.
+//
+// The gates are handleDeleteAccount's idiom (see above) applied to an app,
+// in exactly this order:
+//
+//	owner (s.owner)   — a member probing this gets the same 404 a stranger
+//	                    does; "not allowed" and "no such account" are one
+//	                    answer.
+//	CSRF              — constant-time, before any pending action can be
+//	                    parked by a cross-site post.
+//	type the APP name — not a security control, a "did you mean this app?"
+//	                    control, and checked BEFORE step-up so a slip does not
+//	                    cost a passkey touch.
+//	requireFreshAuth  — LAST of the auth gates, so no redirect into Keymail
+//	                    ever happens for someone who should have got a 404.
+//
+// Only then does anything get destroyed, and PurgeApp re-reads the marker and
+// re-checks the production flag itself, immediately before deleting: a
+// restore that landed while this form sat open wins, and an app somebody
+// flagged production after trashing it survives its own deletion ceremony.
+func (s *Server) handlePurgeApp(w http.ResponseWriter, r *http.Request) {
+	addr, raw, acct, ok := s.owner(w, r)
+	if !ok {
+		return
+	}
+	if subtle.ConstantTimeCompare([]byte(r.FormValue("csrf")), []byte(raw)) != 1 {
+		s.renderMessage(w, r, http.StatusForbidden, "Refused", "Cross-site request blocked.")
+		return
+	}
+	fail := s.trashFailure(w, r, acct)
+	app := strings.TrimSpace(r.FormValue("app"))
+	// An empty app name would make the confirmation below compare "" against
+	// "" and pass — a ceremony that confirms nothing. Refused here rather than
+	// left to PurgeApp, which would only fail later and after a passkey.
+	if app == "" {
+		fail("Choose an app to delete permanently.")
+		return
+	}
+	if strings.TrimSpace(r.FormValue("confirm")) != app {
+		fail("Type “" + app + "” exactly to delete it permanently. Nothing was deleted.")
+		return
+	}
+	if !s.requireFreshAuth(w, r, addr, raw) {
+		return
+	}
+	if s.cfg.Releases == nil {
+		fail("There is no deployment bucket on this host, so nothing can be deleted here.")
+		return
+	}
+	if err := release.PurgeApp(r.Context(), s.cfg.Releases, s.cfg.ReleasePub, acct.Sqid, app, time.Now()); err != nil {
+		log.Printf("console: purge %s/%s: %v", acct.Sqid, app, err)
+		fail(purgeAdvice(err, app))
+		return
+	}
+	// The row LAST, mirroring the bucket-first rule the rest of this feature
+	// keeps: the row is the name reservation, and freeing a name while objects
+	// survived would let the next claim ship into another app's prefix.
+	if err := s.store.PurgeAppRow(acct.ID, app); err != nil {
+		log.Printf("console: purge row %s/%s: %v", acct.Sqid, app, err)
+		fail("“" + app + "” was deleted from the deployment bucket, but this console's own record " +
+			"did not update — it will catch up on the next restart.")
+		return
+	}
+	s.audit(acct, app, addr, "purge", "permanently deleted "+app)
+	s.setFlash(w, "ok", "Deleted “"+app+"” permanently. The name is free to claim again.")
+	http.Redirect(w, r, "/a/"+url.PathEscape(acct.Sqid)+"/trash", http.StatusSeeOther)
+}
+
+// trashFailure is the shared refusal for both trash actions: a flash and a
+// redirect back to the Trash page. It is not a 404 — every caller has already
+// passed the membership or ownership gate, so the person reading it is
+// entitled to know what went wrong.
+func (s *Server) trashFailure(w http.ResponseWriter, r *http.Request, acct *Account) func(string) {
+	return func(msg string) {
+		s.setFlash(w, "err", msg)
+		http.Redirect(w, r, "/a/"+url.PathEscape(acct.Sqid)+"/trash", http.StatusSeeOther)
+	}
+}
+
+// purgeAdvice turns release.PurgeApp's refusals into something the person who
+// pressed the button can act on. The production wording is deliberately the
+// same sentence the CLI's 409 gives (apicli.go), so an operator who meets both
+// doors hears one instruction rather than two.
+func purgeAdvice(err error, app string) string {
+	switch {
+	case errors.Is(err, release.ErrNotTrashed):
+		return "“" + app + "” is not in the trash, so nothing was deleted. It may have been " +
+			"restored, or already deleted, since this page was loaded."
+	case strings.Contains(err.Error(), "cannot read the production flag"):
+		return "Could not read the production flag for “" + app + "” — an unreadable flag is treated " +
+			"as production, so deleting is refused. Re-declare it with the production switch on the " +
+			"app page, then try again."
+	case strings.Contains(err.Error(), "flagged production"):
+		return "“" + app + "” is flagged production, so deleting is refused. Turn production off " +
+			"first — the off-switch on the app page (account owner, passkey, and a hold on every box) " +
+			"is the only way through — then try again."
+	case strings.Contains(err.Error(), "no release public key"):
+		return "This console has no release public key, so it cannot prove “" + app + "” is out of " +
+			"production. Nothing was deleted."
+	}
+	// Mid-purge failures land here. The marker is deleted LAST, so the app is
+	// still in the trash and a retry finishes the job — which is what this
+	// says, rather than claiming nothing happened.
+	return "Could not finish deleting “" + app + "”. It is still in the trash — try again once the " +
+		"deployment bucket is reachable."
 }
 
 // tombstoneAccount retires the account where identity actually lives. A

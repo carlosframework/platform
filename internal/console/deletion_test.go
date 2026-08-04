@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/url"
+	"strings"
 	"testing"
 	"time"
 
@@ -134,4 +135,303 @@ func readManifest(t *testing.T, s release.Store, sqid string) domains.AccountMan
 		t.Fatal(err)
 	}
 	return m
+}
+
+// ---- the Trash page ---------------------------------------------------------
+//
+// Restore is the undo button — any member, no passkey. "Delete now" is the
+// ceremonial end of the feature: owner, the app's own name typed out, a
+// passkey, and only then is anything destroyed. The tests below are mostly
+// about what must NOT happen, because every refusal here is the difference
+// between a recoverable mistake and an unrecoverable one.
+
+// trashKass puts the fixture's app in the Trash the way every other door
+// does: the bucket marker first, then the row, both carrying one clock.
+func trashKass(t *testing.T, fx *consoleFixture, actor string, now time.Time) {
+	t.Helper()
+	ctx := context.Background()
+	if err := release.TrashApp(ctx, fx.rel, fx.sqid, "kass", actor, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := fx.st.TrashAppRow(OpsAccountID, "kass", now); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// trashPageFixture is the owner signed in with kass already in the Trash.
+func trashPageFixture(t *testing.T) (*consoleFixture, *http.Client, string) {
+	t.Helper()
+	fx := newConsoleFixture(t)
+	c := newBrowser(t)
+	signUp(t, fx, c, "code-trash")
+	trashKass(t, fx, "paul@keymail.dev", time.Now())
+	return fx, c, sessionToken(t, fx, c)
+}
+
+// appKeys is everything the bucket still holds for an app — the yardstick for
+// "nothing was destroyed" and for "everything was".
+func appKeys(t *testing.T, fx *consoleFixture, app string) []string {
+	t.Helper()
+	keys, err := fx.rel.List(context.Background(), "apps/"+fx.sqid+"/"+app+"/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return keys
+}
+
+// The page itself: the trashed app, who trashed it, when the platform will
+// destroy it on its own, and the one thing a restore does not bring back.
+func TestTrashPageListsWhatIsInIt(t *testing.T) {
+	fx, c, _ := trashPageFixture(t)
+
+	status, _, body := get(t, c, fx.u("/trash"))
+	if status != http.StatusOK {
+		t.Fatalf("trash page = %d:\n%s", status, body)
+	}
+	tomb, err := release.ReadAppTombstone(context.Background(), fx.rel, fx.sqid, "kass")
+	if err != nil || tomb == nil {
+		t.Fatalf("marker = %+v %v", tomb, err)
+	}
+	purgesAt := tomb.DeletedAt.Add(release.TrashCooloff).UTC().Format("2006-01-02 15:04 UTC")
+	for _, want := range []string{"kass", "paul@keymail.dev", purgesAt, "carlos add"} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("trash page missing %q in:\n%s", want, body)
+		}
+	}
+
+	// The account home links here — and only while there is something to see.
+	_, _, home := get(t, c, fx.u("/"))
+	if !strings.Contains(home, "Trash (1)") {
+		t.Fatalf("account home has no Trash link:\n%s", home)
+	}
+	if strings.Contains(home, `<a href="`+fx.path("")+`/apps/kass">`) {
+		t.Fatal("a trashed app is still listed among the live ones")
+	}
+	if err := fx.st.RestoreAppRow(OpsAccountID, "kass"); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, home := get(t, c, fx.u("/")); strings.Contains(home, "Trash (") {
+		t.Fatalf("an empty trash still advertises itself:\n%s", home)
+	}
+}
+
+// The page renders when the bucket cannot be read: the actor is unknown, the
+// row's own date stands in, and nothing about the page is destructive. Only
+// destruction requires believing the marker.
+func TestTrashPageSurvivesAnUnreadableMarker(t *testing.T) {
+	fx, c, _ := trashPageFixture(t)
+	ctx := context.Background()
+	key := release.AppTombstoneKey(fx.sqid, "kass")
+	if err := fx.rel.Delete(ctx, key); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fx.rel.Put(ctx, key, []byte("{ not json"), ""); err != nil {
+		t.Fatal(err)
+	}
+
+	status, _, body := get(t, c, fx.u("/trash"))
+	if status != http.StatusOK {
+		t.Fatalf("trash page with an unreadable marker = %d:\n%s", status, body)
+	}
+	if !strings.Contains(body, "kass") || !strings.Contains(body, "<td>—</td>") {
+		t.Fatalf("trash page did not degrade to an em-dash actor:\n%s", body)
+	}
+	// The ROW's own date stands in, so the page still says when this will be
+	// destroyed rather than showing the zero time.
+	rows, err := fx.st.TrashedAppsIn(OpsAccountID)
+	if err != nil || len(rows) != 1 {
+		t.Fatalf("TrashedAppsIn = %+v %v", rows, err)
+	}
+	fromRow := rows[0].DeletedAt.Add(release.TrashCooloff).UTC().Format("2006-01-02 15:04 UTC")
+	if !strings.Contains(body, fromRow) {
+		t.Fatalf("trash page did not fall back to the row's date (%s):\n%s", fromRow, body)
+	}
+}
+
+// Neither the page nor either action may tell a stranger this account exists.
+func TestTrashIsNotAnOracle(t *testing.T) {
+	fx, _, _ := trashPageFixture(t)
+	stranger := newBrowser(t)
+	fx.setUser("stranger@keymail.dev")
+	signUp(t, fx, stranger, "code-trash-stranger")
+	csrf := sessionToken(t, fx, stranger)
+
+	_, _, missingGet := get(t, stranger, fx.ts.URL+"/a/zzzzz/trash")
+	if _, _, body := get(t, stranger, fx.u("/trash")); body != missingGet {
+		t.Fatalf("the trash page answers a non-member differently from a nonexistent account:\n%q\nvs\n%q",
+			body, missingGet)
+	}
+	_, _, missingPost := postForm(t, stranger, fx.ts.URL+"/a/zzzzz/trash/restore",
+		url.Values{"csrf": {csrf}, "app": {"kass"}})
+	for _, path := range []string{"/trash/restore", "/trash/delete"} {
+		status, loc, body := postForm(t, stranger, fx.u(path),
+			url.Values{"csrf": {csrf}, "app": {"kass"}, "confirm": {"kass"}})
+		if status != http.StatusNotFound {
+			t.Fatalf("%s as a non-member = %d -> %q, want 404", path, status, loc)
+		}
+		if body != missingPost {
+			t.Fatalf("%s as a non-member answers differently from a nonexistent account:\n%q\nvs\n%q",
+				path, body, missingPost)
+		}
+	}
+	if len(appKeys(t, fx, "kass")) == 0 {
+		t.Fatal("a stranger's post destroyed something")
+	}
+}
+
+// Restore is cheap: any member, no passkey, and it says what it did not do.
+func TestRestoreNeedsNoPasskey(t *testing.T) {
+	fx, _, _ := trashPageFixture(t)
+	if err := fx.st.AddMember(OpsAccountID, "sam@keymail.dev", RoleMember, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	fx.setUser("sam@keymail.dev")
+	c := newBrowser(t)
+	signUp(t, fx, c, "code-sam-restore")
+	csrf := sessionToken(t, fx, c)
+
+	// postForm, deliberately: a step-up redirect here would be a bug.
+	status, loc, body := postForm(t, c, fx.u("/trash/restore"), url.Values{"csrf": {csrf}, "app": {"kass"}})
+	if status != http.StatusSeeOther || strings.HasPrefix(loc, fx.fk.srv.URL) {
+		t.Fatalf("restore = %d -> %q, want a plain redirect with no passkey:\n%s", status, loc, body)
+	}
+	if tomb, err := release.ReadAppTombstone(context.Background(), fx.rel, fx.sqid, "kass"); err != nil || tomb != nil {
+		t.Fatalf("the trash marker survived the restore: %+v %v", tomb, err)
+	}
+	if has, err := fx.st.HasAppIn(OpsAccountID, "kass"); err != nil || !has {
+		t.Fatalf("HasAppIn after restore = %v %v, want the row live again", has, err)
+	}
+	// The one thing restore does NOT do, said where the person can read it.
+	_, _, page := get(t, c, fx.ts.URL+loc)
+	if !strings.Contains(page, "carlos add") {
+		t.Fatalf("the restore flash does not mention that routes need carlos add:\n%s", page)
+	}
+	auditedBy(t, fx, "kass", "restore", "sam@keymail.dev", "kass")
+}
+
+// A member who is not an owner meets the 404, before a passkey redirect could
+// confirm anything.
+func TestDeleteNowIsOwnerOnly(t *testing.T) {
+	fx, _, _ := trashPageFixture(t)
+	if err := fx.st.AddMember(OpsAccountID, "sam@keymail.dev", RoleMember, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	fx.setUser("sam@keymail.dev")
+	c := newBrowser(t)
+	signUp(t, fx, c, "code-sam-purge")
+	csrf := sessionToken(t, fx, c)
+
+	before := appKeys(t, fx, "kass")
+	status, _, memberBody := postForm(t, c, fx.u("/trash/delete"),
+		url.Values{"csrf": {csrf}, "app": {"kass"}, "confirm": {"kass"}})
+	if status != http.StatusNotFound {
+		t.Fatalf("member deleting permanently = %d, want 404", status)
+	}
+	strangerBody := strangerRefusal(t, fx, "code-zoe-purge", fx.u("/trash/delete"),
+		url.Values{"app": {"kass"}, "confirm": {"kass"}})
+	if memberBody != strangerBody {
+		t.Fatalf("the two refusals are not byte-identical:\n(member) %q\n(stranger) %q", memberBody, strangerBody)
+	}
+	if len(appKeys(t, fx, "kass")) != len(before) {
+		t.Fatal("a member's refused delete destroyed objects")
+	}
+	if has, err := fx.st.HasTrashedAppIn(OpsAccountID, "kass"); err != nil || !has {
+		t.Fatalf("HasTrashedAppIn = %v %v, want the row untouched", has, err)
+	}
+}
+
+// The typed name is checked BEFORE the passkey, so a slip costs nothing but a
+// retry — and destroys nothing.
+func TestDeleteNowRequiresTheAppsOwnName(t *testing.T) {
+	fx, c, csrf := trashPageFixture(t)
+	before := appKeys(t, fx, "kass")
+
+	status, loc, body := postForm(t, c, fx.u("/trash/delete"),
+		url.Values{"csrf": {csrf}, "app": {"kass"}, "confirm": {"kas"}})
+	if status != http.StatusSeeOther || strings.HasPrefix(loc, fx.fk.srv.URL) {
+		t.Fatalf("mistyped delete = %d -> %q, want a flash and no passkey demand:\n%s", status, loc, body)
+	}
+	if len(appKeys(t, fx, "kass")) != len(before) {
+		t.Fatal("a mistyped delete destroyed objects")
+	}
+	if has, err := fx.st.HasTrashedAppIn(OpsAccountID, "kass"); err != nil || !has {
+		t.Fatalf("HasTrashedAppIn = %v %v, want the row untouched", has, err)
+	}
+	var stashed int
+	fx.st.db.QueryRow(`SELECT COUNT(*) FROM pending_actions`).Scan(&stashed)
+	if stashed != 0 {
+		t.Fatal("a mistyped delete parked a pending action — the passkey was asked for anyway")
+	}
+}
+
+// The whole ceremony, and what is left afterwards: nothing in the bucket, no
+// row, and a name anyone in the account may claim again.
+func TestDeleteNowDestroysEverythingAndFreesTheName(t *testing.T) {
+	fx, c, csrf := trashPageFixture(t)
+
+	// Without the passkey, nothing moves.
+	status, loc, _ := postForm(t, c, fx.u("/trash/delete"),
+		url.Values{"csrf": {csrf}, "app": {"kass"}, "confirm": {"kass"}})
+	if status != http.StatusSeeOther || !strings.HasPrefix(loc, fx.fk.srv.URL) {
+		t.Fatalf("un-stepped-up delete = %d -> %q, want a redirect into Keymail", status, loc)
+	}
+	if len(appKeys(t, fx, "kass")) == 0 {
+		t.Fatal("objects were destroyed before the passkey confirmation")
+	}
+
+	// With it, the held action resumes and lands.
+	status, loc, body := completeStepUp(t, fx, c, loc)
+	if status != http.StatusSeeOther {
+		t.Fatalf("resumed delete = %d:\n%s", status, body)
+	}
+	if keys := appKeys(t, fx, "kass"); len(keys) != 0 {
+		t.Fatalf("the bucket still holds %v", keys)
+	}
+	if has, err := fx.st.HasTrashedAppIn(OpsAccountID, "kass"); err != nil || has {
+		t.Fatalf("HasTrashedAppIn after purge = %v %v, want the row gone", has, err)
+	}
+	created, err := fx.st.CreateAppIn(OpsAccountID, "kass", "paul@keymail.dev", time.Now())
+	if err != nil || !created {
+		t.Fatalf("re-claiming the purged name = %v %v, want it free", created, err)
+	}
+	auditedBy(t, fx, "kass", "purge", "paul@keymail.dev", "kass")
+	if _, _, page := get(t, c, fx.ts.URL+loc); !strings.Contains(page, "free to claim again") {
+		t.Fatalf("the purge flash does not say the name is free:\n%s", page)
+	}
+}
+
+// The production flag is the deletion protection, all the way to the last
+// door: a trashed app that is flagged production is not destroyed, however
+// much ceremony is performed at it.
+func TestDeleteNowRefusesAProductionApp(t *testing.T) {
+	fx := newConsoleFixture(t)
+	ctx := context.Background()
+	// Flagged BEFORE the trash, bucket-direct: the API door refuses to trash a
+	// production app at all, so this is the state that can only arrive by a
+	// flag set after the fact — the impossible one the purge path still guards.
+	if err := release.SetProduction(ctx, fx.rel, fx.priv, release.OpsAccount, "kass", true, "test"); err != nil {
+		t.Fatal(err)
+	}
+	c := newBrowser(t)
+	signUp(t, fx, c, "code-trash-prod")
+	trashKass(t, fx, "paul@keymail.dev", time.Now())
+	csrf := sessionToken(t, fx, c)
+	before := appKeys(t, fx, "kass")
+
+	status, loc, body := postGated(t, fx, c, fx.u("/trash/delete"),
+		url.Values{"csrf": {csrf}, "app": {"kass"}, "confirm": {"kass"}})
+	if status != http.StatusSeeOther {
+		t.Fatalf("delete of a production app = %d:\n%s", status, body)
+	}
+	if keys := appKeys(t, fx, "kass"); len(keys) != len(before) {
+		t.Fatalf("a refused delete destroyed objects: %v -> %v", before, keys)
+	}
+	if has, err := fx.st.HasTrashedAppIn(OpsAccountID, "kass"); err != nil || !has {
+		t.Fatalf("HasTrashedAppIn = %v %v, want the row still trashed", has, err)
+	}
+	// The same sentence the CLI's 409 gives, so an operator meeting both hears
+	// one instruction.
+	if _, _, page := get(t, c, fx.ts.URL+loc); !strings.Contains(page, "the off-switch on the app page") {
+		t.Fatalf("the refusal does not name the off-switch on the app page:\n%s", page)
+	}
 }
