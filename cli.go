@@ -21,6 +21,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 	"text/tabwriter"
 	"time"
@@ -28,6 +29,9 @@ import (
 	"github.com/carlosframework/platform/internal/appconfig"
 	"github.com/carlosframework/platform/internal/edge"
 	"github.com/carlosframework/platform/internal/ledger"
+	"github.com/carlosframework/platform/internal/ledger/carbon"
+	"github.com/carlosframework/platform/internal/ledger/check"
+	"github.com/carlosframework/platform/internal/ledger/contributors"
 	"github.com/carlosframework/platform/internal/ledger/milestones"
 	"github.com/carlosframework/platform/internal/ledger/roadmap"
 	"github.com/carlosframework/platform/internal/registry"
@@ -1198,6 +1202,59 @@ commands:
                                        what would be appended but writes
                                        nothing; without -yes, confirms
                                        interactively before appending.
+  carbon accrue -app <a> [-account <acct>] [-transcripts <dir>]
+                [-from YYYY-MM-DD] [-to YYYY-MM-DD] [-source <label>]
+                [-note <s>] [-dry-run] [-yes]
+                carbon accrue -extrapolated <row.json> -app <a>
+                [-account <acct>] [-note <s>] [-dry-run] [-yes]
+                                       accrue THIS machine's local Claude
+                                       transcript token usage (never web/app
+                                       sessions) into one day-aligned period
+                                       per run. Dedup is per-source interval
+                                       overlap, not an id: re-running with
+                                       nothing new since this source's last
+                                       period says so and appends nothing;
+                                       a period intersecting one already
+                                       published is refused, naming both.
+                                       -extrapolated hand-writes a row
+                                       (basis=extrapolated, note required)
+                                       for a window local transcripts have
+                                       already been pruned from — it ignores
+                                       -from/-to/-transcripts entirely; the
+                                       row file names its own period.
+  contributors accrue -app <a> [-account <acct>] [-repos <owner/repo,...>]
+                       [-overlay docs/ledgers/contributors.json]
+                       [-since YYYY-MM-DD] [-dry-run] [-yes] [-force]
+                                       collect commits and public profiles
+                                       (via gh, on THIS machine) across
+                                       -repos, apply the curated overlay,
+                                       and publish the current contributor
+                                       snapshot as one full-replacement
+                                       entry — idempotent: a re-run whose
+                                       snapshot is unchanged from the head
+                                       entry appends nothing. -force appends
+                                       even when unchanged. -dry-run reads
+                                       the head entry and prints the
+                                       snapshot but writes nothing; without
+                                       -yes, confirms interactively before
+                                       appending.
+  check   -app <a> [-account <acct>] [-transcripts <dir>] [-horizon 7]
+                   [-timeout 10s] [-json]
+                                       §5.3's freshness verb: one line per
+                                       ledger this binary knows how to check
+                                       — owed work, not file age. Exits 1
+                                       only when a line is genuinely owed or
+                                       warn; an unreachable console or a
+                                       chain that failed verification renders
+                                       that line unknown and NEVER sets the
+                                       exit code (a nag that fires on a
+                                       flaky console trains people to ignore
+                                       it). -horizon is the local transcript
+                                       prune horizon in days, past which an
+                                       unaccrued carbon day warns rather than
+                                       just owes; -json prints
+                                       {"lines":[{"ledger","state","detail"}]}
+                                       instead of the table.
   verify  -app <a> -account <sqid> -url <https://status-host> <ledger>
                                        walk a PUBLISHED chain over plain
                                        HTTPS and re-hash every entry — needs
@@ -1235,6 +1292,12 @@ func RunLedger(args []string) {
 		RunLedgerRoadmap(args[1:])
 	case "milestones":
 		RunLedgerMilestones(args[1:])
+	case "carbon":
+		RunLedgerCarbon(args[1:])
+	case "contributors":
+		RunLedgerContributors(args[1:])
+	case "check":
+		runLedgerCheck(args[1:])
 	case "verify":
 		runLedgerVerify(args[1:])
 	default:
@@ -1843,12 +1906,14 @@ func runLedgerMilestonesAccrue(args []string) {
 		log.Fatalf("ledger milestones accrue: %d pending milestones exceeds -max %d — raise -max or narrow -since", len(pending), *max)
 	}
 
-	w := tabwriter.NewWriter(stdout, 0, 4, 2, ' ', 0)
-	fmt.Fprintln(w, "DATE\tKIND\tREPO\tTITLE")
-	for _, m := range pending {
-		fmt.Fprintf(w, "%s\t%s\t%s\t%s\n", m.Date, m.Kind, m.Repo, m.Title)
+	if len(pending) > 0 {
+		w := tabwriter.NewWriter(stdout, 0, 4, 2, ' ', 0)
+		fmt.Fprintln(w, "DATE\tKIND\tREPO\tTITLE")
+		for _, m := range pending {
+			fmt.Fprintf(w, "%s\t%s\t%s\t%s\n", m.Date, m.Kind, m.Repo, m.Title)
+		}
+		w.Flush()
 	}
-	w.Flush()
 
 	if len(pending) == 0 {
 		fmt.Fprintln(stdout, "nothing pending — the chain already has everything collected")
@@ -1880,6 +1945,896 @@ func runLedgerMilestonesAccrue(args []string) {
 		landed++
 	}
 	fmt.Fprintf(stdout, "appended %d milestone(s)\n", landed)
+}
+
+// ---- carlos ledger carbon ----
+
+// carbonLedgerName is the one ledger name this sub-verb ever writes to —
+// hardcoded for milestonesLedgerName's own reason: "carbon" is the ledger's
+// identity, not a caller choice.
+const carbonLedgerName = "carbon"
+
+// carbonLedgerUsage is RunLedgerCarbon's own usage line, printed for a bare
+// "carlos ledger carbon", an unrecognized sub, and "-h" — the same
+// bare/unknown/-h convention every other ledger usage constant follows.
+var carbonLedgerUsage = "usage: carlos ledger carbon <command>\n\n" +
+	"commands:\n" +
+	"  accrue -app <a> [-account <acct>] [-transcripts <dir>] [-from YYYY-MM-DD]\n" +
+	"         [-to YYYY-MM-DD] [-source <label>] [-note <s>] [-dry-run] [-yes]\n" +
+	"  accrue -extrapolated <row.json> -app <a> [-account <acct>] [-note <s>]\n" +
+	"         [-dry-run] [-yes]\n" +
+	"                                       accrue local transcript usage or\n" +
+	"                                       hand-write a pruned window (see\n" +
+	"                                       carlos ledger -h). -extrapolated\n" +
+	"                                       ignores -from/-to/-transcripts —\n" +
+	"                                       the row file names its own period\n" +
+	"                                       and reads no local transcripts.\n"
+
+// RunLedgerCarbon dispatches the carbon sub-verb group under "ledger".
+func RunLedgerCarbon(args []string) {
+	if len(args) == 0 {
+		fmt.Fprint(os.Stderr, carbonLedgerUsage)
+		os.Exit(1)
+	}
+	switch args[0] {
+	case "accrue":
+		runLedgerCarbonAccrue(args[1:])
+	default:
+		fmt.Fprint(os.Stderr, carbonLedgerUsage)
+		os.Exit(1)
+	}
+}
+
+// carbonExtrapolatedRow is the hand-written shape "-extrapolated <file>"
+// reads: Eleven's row minus everything this tool derives itself (source,
+// basis, the kg figures, factors, not_counted). Parsed strict
+// (DisallowUnknownFields, plan §Task 3) so a typo'd key is the operator's
+// mistake to see immediately rather than a silently-ignored field.
+type carbonExtrapolatedRow struct {
+	PeriodStart      string `json:"period_start"`
+	PeriodEnd        string `json:"period_end"`
+	Sessions         int    `json:"sessions"`
+	OutputTokens     int64  `json:"output_tokens"`
+	FreshInputTokens int64  `json:"fresh_input_tokens"`
+	CacheReadTokens  int64  `json:"cache_read_tokens"`
+	Note             string `json:"note"`
+}
+
+// parseCarbonExtrapolatedRow strictly parses an -extrapolated file and
+// requires a non-empty note BEFORE carbon.BuildPayload ever sees it — the
+// same reason BuildPayload's own basis-conditional check exists, checked
+// here too so the operator sees it as the very first thing wrong with the
+// file, before period or token fields are even considered.
+func parseCarbonExtrapolatedRow(raw []byte) (carbonExtrapolatedRow, error) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	var row carbonExtrapolatedRow
+	if err := dec.Decode(&row); err != nil {
+		return carbonExtrapolatedRow{}, fmt.Errorf("not a valid extrapolated row: %w", err)
+	}
+	if strings.TrimSpace(row.Note) == "" {
+		return carbonExtrapolatedRow{}, fmt.Errorf("note is required and must be non-empty for an extrapolated row — an estimate with no stated method is a number pretending to be a measurement")
+	}
+	return row, nil
+}
+
+// carbonDayEnd is the last instant of a YYYY-MM-DD UTC day, inclusive — the
+// upper bound ScanTranscripts' [from,to] window needs to count every message
+// written on period_end without reaching into the next day.
+func carbonDayEnd(day string) (time.Time, error) {
+	t, err := time.Parse("2006-01-02", day)
+	if err != nil {
+		return time.Time{}, fmt.Errorf("%q is not a YYYY-MM-DD UTC day", day)
+	}
+	return t.UTC().Add(24*time.Hour - time.Nanosecond), nil
+}
+
+// carbonDayStart is the first instant of a YYYY-MM-DD UTC day — the lower
+// bound a scan uses once period_start is already known (every case except
+// genesis, which has nothing to bound by yet and passes the zero Time
+// instead). ScanTranscripts skips a file by mtime before ever reading it, so
+// bounding this tightly is what keeps a routine watermark-continuation run
+// from re-reading a machine's entire local archive every time.
+func carbonDayStart(day string) (time.Time, error) {
+	t, err := time.Parse("2006-01-02", day)
+	if err != nil {
+		return time.Time{}, fmt.Errorf("%q is not a YYYY-MM-DD UTC day", day)
+	}
+	return t.UTC(), nil
+}
+
+// runLedgerCarbonAccrue is the CLI end of §3.1's carbon chain. The steps
+// below are the plan's "Flow, exactly", numbered to match:
+//
+//  1. Resolve the source label — -source, else $CARLOS_LEDGER_SOURCE, else
+//     the salt file (generated on first use) — BEFORE dialing the console,
+//     so a first run's file creation is visible in its own right.
+//  2. Walk the WHOLE chain (ledgerScan, cross-checked against HEAD's own
+//     count) and turn it into THIS source's periods (carbon.Periods) — an
+//     entry that doesn't parse as a carbon row is a hard error naming the
+//     key, no matter which source it belongs to (all-or-nothing accounting).
+//  3. Resolve period_end (-to, else yesterday UTC) and period_start (-from,
+//     else the day after this source's newest period, else — at genesis —
+//     the earliest local transcript day, which is the one case that forces
+//     a transcript scan before the period is even known).
+//  4. period_start > period_end: nothing to accrue, exit clean.
+//  5. Refuse a period that intersects any of THIS source's existing
+//     periods, naming both.
+//  6. Scan transcripts over the period (reusing genesis's scan if one
+//     already happened); build and validate the payload.
+//  7. Warn if this source's watermark is older than the oldest local
+//     transcript day — a gap only -extrapolated can fill.
+//  8. Print the row; -dry-run stops here having written nothing but the
+//     salt file; confirm unless -yes.
+//  9. Append one entry.
+//
+// -extrapolated replaces steps 3, 6 and 7 with a strict parse of a
+// hand-written row: basis is forced to "extrapolated", note is required
+// (parseCarbonExtrapolatedRow), and the same overlap refusal (step 5)
+// applies against the period the file itself names. -from, -to and
+// -transcripts are all ignored with -extrapolated — the row file names its
+// own period and carries its own numbers, and there is no local transcript
+// scan on this path at all.
+func runLedgerCarbonAccrue(args []string) {
+	fs := flag.NewFlagSet("ledger carbon accrue", flag.ExitOnError)
+	app := fs.String("app", "", "app name")
+	acctRaw := ledgerAccountFlag(fs)
+	transcripts := fs.String("transcripts", "", "local transcript root (default: $CLAUDE_PROJECTS_DIR, else ~/.claude/projects); ignored with -extrapolated, which reads no local transcripts at all")
+	from := fs.String("from", "", "period_start override (YYYY-MM-DD UTC); default: the day after this source's newest period, or the earliest local transcript day at genesis; ignored with -extrapolated, whose period comes from the row file")
+	to := fs.String("to", "", "period_end override (YYYY-MM-DD UTC); default: yesterday (UTC); ignored with -extrapolated, whose period comes from the row file")
+	sourceFlag := fs.String("source", "", "override the source label (default: $CARLOS_LEDGER_SOURCE, else the salt file, generated on first use)")
+	note := fs.String("note", "", "optional note carried on a measured row (ignored with -extrapolated, whose note comes from the row file and is required there)")
+	extrapolatedPath := fs.String("extrapolated", "", "path to a hand-written {period_start,period_end,sessions,output_tokens,fresh_input_tokens,cache_read_tokens,note} row — publishes basis=extrapolated for a window local transcripts no longer cover")
+	dryRun := fs.Bool("dry-run", false, "print what would be appended; append nothing")
+	yes := fs.Bool("yes", false, "append without an interactive confirmation")
+	consoleFlag := fs.String("console", "", "console origin to accrue through (default: the only logged-in one)")
+	fs.Parse(args)
+	if *app == "" {
+		log.Fatal("usage: carlos ledger carbon accrue -app <a> [-account <acct>] [-transcripts <dir>] " +
+			"[-from YYYY-MM-DD] [-to YYYY-MM-DD] [-source <label>] [-note <s>] [-dry-run] [-yes]\n" +
+			"   or: carlos ledger carbon accrue -extrapolated <row.json> -app <a> [-account <acct>] [-note <s>] [-dry-run] [-yes]")
+	}
+
+	// Step 1. -source is checked against the SAME shape SourceLabel already
+	// holds $CARLOS_LEDGER_SOURCE to — a typo'd flag value must be refused
+	// here, not silently accepted as a brand-new source with no overlap
+	// protection of its own (it would still pass Payload's laxer wire-shape
+	// allowlist, which exists to accept ANY future SourceLabel output, not
+	// to validate an operator's typing).
+	src := *sourceFlag
+	if src != "" {
+		if !carbon.ValidSourceLabel(src) {
+			log.Fatalf("ledger carbon accrue: -source %q is not a name-pair label like ada-stargazing", src)
+		}
+	} else {
+		var err error
+		src, err = carbon.SourceLabel()
+		if err != nil {
+			log.Fatalf("ledger carbon accrue: %v", err)
+		}
+	}
+	fmt.Fprintf(stdout, "source: %s\n", src)
+
+	// -extrapolated's file is read and strictly parsed before dialing too —
+	// a malformed hand-written row is the operator's mistake to see
+	// immediately, matching every other before-dialing check in this file.
+	var extraRow *carbonExtrapolatedRow
+	if *extrapolatedPath != "" {
+		raw, err := os.ReadFile(*extrapolatedPath)
+		if err != nil {
+			log.Fatalf("ledger carbon accrue: %v", err)
+		}
+		row, err := parseCarbonExtrapolatedRow(raw)
+		if err != nil {
+			log.Fatalf("ledger carbon accrue: -extrapolated %s: %v", *extrapolatedPath, err)
+		}
+		extraRow = &row
+	}
+
+	sess := ledgerAPISession(*consoleFlag)
+	fmt.Fprintf(stdout, "using %s as %s\n", sess.console, sess.address)
+	ctx := context.Background()
+
+	// Step 2.
+	var steps []ledger.Step
+	if err := sess.ledgerScan(ctx, *acctRaw, *app, carbonLedgerName, carbon.MaxChainWalk, func(s ledger.Step) error {
+		steps = append(steps, s)
+		return nil
+	}); err != nil {
+		log.Fatalf("ledger carbon accrue: %v", err)
+	}
+	covered, err := carbon.Periods(steps, src)
+	if err != nil {
+		log.Fatalf("ledger carbon accrue: %v", err)
+	}
+
+	var payload carbon.Payload
+	var skippedLines int
+
+	if extraRow != nil {
+		proposed := carbon.Period{Start: extraRow.PeriodStart, End: extraRow.PeriodEnd}
+		if err := proposed.Valid(); err != nil {
+			log.Fatalf("ledger carbon accrue: -extrapolated %s: %v", *extrapolatedPath, err)
+		}
+		for _, c := range covered {
+			if proposed.Overlaps(c) {
+				log.Fatalf("ledger carbon accrue: refusing to append %s: it overlaps %s already published by this source (%s) — narrow -from, or publish a correction as a new period",
+					proposed, c, src)
+			}
+		}
+		u := carbon.Usage{
+			Sessions: extraRow.Sessions, OutputTokens: extraRow.OutputTokens,
+			FreshInputTokens: extraRow.FreshInputTokens, CacheReadTokens: extraRow.CacheReadTokens,
+		}
+		payload, err = carbon.BuildPayload(u, proposed, src, carbon.BasisExtrapolated, extraRow.Note)
+		if err != nil {
+			log.Fatalf("ledger carbon accrue: %v", err)
+		}
+	} else {
+		// Step 3 (period_end half) — independent of transcripts.
+		periodEnd := *to
+		if periodEnd == "" {
+			periodEnd = time.Now().UTC().AddDate(0, 0, -1).Format("2006-01-02")
+		}
+
+		root := *transcripts
+		if root == "" {
+			var err error
+			root, err = carbon.DefaultRoot()
+			if err != nil {
+				log.Fatalf("ledger carbon accrue: %v", err)
+			}
+		}
+
+		// doScan runs ScanTranscripts at most once, ignoring `from` on any
+		// call after the first (the memoized cache): the common re-accrual
+		// case (period_start known from the watermark) calls it exactly
+		// once, at step 6, bounded from period_start's own day — reading
+		// this machine's whole local archive every routine run is what
+		// made MaxTranscriptFiles reachable by archive size rather than by
+		// anything the accrual actually needed. Genesis is the one caller
+		// that must pass the zero Time: it doesn't know period_start yet,
+		// because ITS scan is how that day gets found — and the same scan
+		// then answers Sum() below without walking the tree twice.
+		var scan *carbon.Scan
+		doScan := func(from time.Time) *carbon.Scan {
+			if scan != nil {
+				return scan
+			}
+			toTime, err := carbonDayEnd(periodEnd)
+			if err != nil {
+				log.Fatalf("ledger carbon accrue: -to %q: %v", periodEnd, err)
+			}
+			s, err := carbon.ScanTranscripts(ctx, root, from, toTime)
+			if err != nil {
+				if errors.Is(err, os.ErrNotExist) {
+					log.Fatalf("ledger carbon accrue: no transcript directory at %s — point -transcripts at this machine's ~/.claude/projects, or set $CLAUDE_PROJECTS_DIR", root)
+				}
+				log.Fatalf("ledger carbon accrue: %v", err)
+			}
+			scan = s
+			return scan
+		}
+
+		// Step 3 (period_start half).
+		periodStart := *from
+		if periodStart == "" {
+			if len(covered) > 0 {
+				periodStart = carbon.NextStart(covered[len(covered)-1])
+			} else {
+				days := doScan(time.Time{}).DaysWithUsage()
+				if len(days) == 0 {
+					fmt.Fprintln(stdout, "nothing to accrue — no local transcript usage found")
+					return
+				}
+				periodStart = days[0]
+			}
+		}
+
+		// Each bound is checked as its OWN one-day period — format only,
+		// not ordering — before step 4's comparison: a malformed -from
+		// that happens to sort lexicographically after periodEnd must
+		// still be refused as malformed, not misreported as "nothing to
+		// accrue".
+		for _, d := range []string{periodStart, periodEnd} {
+			if err := (carbon.Period{Start: d, End: d}).Valid(); err != nil {
+				log.Fatalf("ledger carbon accrue: %v", err)
+			}
+		}
+
+		// Step 4. periodStart > periodEnd is the ordinary "already caught
+		// up" case (e.g. re-running against a watermark with nothing new
+		// since) — checked AFTER the format-only check above, but before
+		// the full proposed.Valid() below, which would otherwise reject
+		// this same, perfectly legitimate, reversed pair as "ends before
+		// it starts".
+		if periodStart > periodEnd {
+			currentThrough := periodEnd
+			if len(covered) > 0 {
+				currentThrough = covered[len(covered)-1].End
+			}
+			fmt.Fprintf(stdout, "nothing to accrue — this source's chain is current through %s\n", currentThrough)
+			return
+		}
+
+		// Step 5. Validated here — before the overlap check and before
+		// Scan.Sum below, which does not validate its argument itself —
+		// so a malformed -from/-to (not just a reversed one, already ruled
+		// out above) is refused on its own terms.
+		proposed := carbon.Period{Start: periodStart, End: periodEnd}
+		if err := proposed.Valid(); err != nil {
+			log.Fatalf("ledger carbon accrue: %v", err)
+		}
+		for _, c := range covered {
+			if proposed.Overlaps(c) {
+				log.Fatalf("ledger carbon accrue: refusing to append %s: it overlaps %s already published by this source (%s) — narrow -from, or publish a correction as a new period",
+					proposed, c, src)
+			}
+		}
+
+		// Step 6. scanFrom only matters if doScan hasn't already run at
+		// genesis above (the memoized cache ignores it otherwise) — it is
+		// periodStart's own day, already format-validated above, so the
+		// parse here cannot fail.
+		scanFrom, err := carbonDayStart(periodStart)
+		if err != nil {
+			log.Fatalf("ledger carbon accrue: %v", err)
+		}
+		s := doScan(scanFrom)
+
+		// Step 7.
+		if len(covered) > 0 {
+			last := covered[len(covered)-1]
+			resume := carbon.NextStart(last)
+			if s.OldestFileDay != "" && resume < s.OldestFileDay {
+				fmt.Fprintf(stdout, "warning: this source's chain is current through %s, but the oldest transcript still on this machine is %s — the days between are gone from here and can only be published with -extrapolated\n",
+					last.End, s.OldestFileDay)
+			}
+		}
+
+		u := s.Sum(proposed)
+		skippedLines = u.SkippedLines
+		payload, err = carbon.BuildPayload(u, proposed, src, carbon.BasisMeasured, *note)
+		if err != nil {
+			log.Fatalf("ledger carbon accrue: %v", err)
+		}
+	}
+
+	// Step 8.
+	w := tabwriter.NewWriter(stdout, 0, 4, 2, ' ', 0)
+	fmt.Fprintln(w, "PERIOD\tSOURCE\tBASIS\tSESSIONS\tOUTPUT\tFRESH-INPUT\tCACHE-READ\tKG-LOW\tKG-CENTRAL\tKG-HIGH")
+	fmt.Fprintf(w, "%s..%s\t%s\t%s\t%d\t%d\t%d\t%d\t%v\t%v\t%v\n",
+		payload.PeriodStart, payload.PeriodEnd, payload.Source, payload.Basis, payload.Sessions,
+		payload.OutputTokens, payload.FreshInputTokens, payload.CacheReadTokens,
+		payload.KgLow, payload.KgCentral, payload.KgHigh)
+	w.Flush()
+	if skippedLines > 0 {
+		fmt.Fprintf(stdout, "%d overlong transcript line(s) skipped during the scan — their usage is not in this row\n", skippedLines)
+	}
+
+	if *dryRun {
+		fmt.Fprintf(stdout, "-dry-run: carbon %s..%s would be appended; nothing written\n", payload.PeriodStart, payload.PeriodEnd)
+		return
+	}
+	if !*yes {
+		fmt.Fprintf(stdout, "append carbon %s..%s to %q? [y/N] ", payload.PeriodStart, payload.PeriodEnd, carbonLedgerName)
+		if !confirmYes() {
+			fmt.Fprintln(stdout, "aborted — nothing appended")
+			return
+		}
+	}
+
+	payloadJSON, err := json.Marshal(payload)
+	if err != nil {
+		log.Fatalf("ledger carbon accrue: %v", err)
+	}
+	if _, err := sess.ledgerAppend(ctx, *acctRaw, *app, carbonLedgerName, json.RawMessage(payloadJSON)); err != nil {
+		log.Fatalf("ledger carbon accrue: %v", err)
+	}
+	fmt.Fprintf(stdout, "appended carbon %s..%s (%d sessions, %d output tokens, %v kg central)\n",
+		payload.PeriodStart, payload.PeriodEnd, payload.Sessions, payload.OutputTokens, payload.KgCentral)
+}
+
+// ---- carlos ledger contributors ----
+
+// contributorsLedgerName is the one ledger name this sub-verb ever writes
+// to — hardcoded for carbonLedgerName's own reason: "contributors" is the
+// ledger's identity, not a caller choice.
+const contributorsLedgerName = "contributors"
+
+// contributorsAIDomain is the email domain Aggregate treats as this
+// project's own AI trailers (spec §6.1, plan ruling #15) — Anthropic's,
+// verbatim.
+const contributorsAIDomain = "anthropic.com"
+
+// defaultContributorsRepos is -repos' default — the same four
+// carlosframework repos milestones accrues from by default, named again
+// here rather than shared: each verb owns its own default list, matching
+// defaultMilestoneRepos' own convention, so one verb's default can move
+// without silently moving the other's.
+var defaultContributorsRepos = []string{
+	"carlosframework/platform",
+	"carlosframework/rastrillo",
+	"carlosframework/website",
+	"carlosframework/skills",
+}
+
+// contributorsLedgerUsage is RunLedgerContributors' own usage line, printed
+// for a bare "carlos ledger contributors", an unrecognized sub, and "-h" —
+// the same bare/unknown/-h convention every other ledger usage constant
+// follows.
+var contributorsLedgerUsage = "usage: carlos ledger contributors <command>\n\n" +
+	"commands:\n" +
+	"  accrue -app <a> [-account <acct>] [-repos " + strings.Join(defaultContributorsRepos, ",") + "]\n" +
+	"         [-overlay docs/ledgers/contributors.json] [-since YYYY-MM-DD]\n" +
+	"         [-dry-run] [-yes] [-force]\n" +
+	"                                       collect and publish the current\n" +
+	"                                       contributor snapshot (see carlos\n" +
+	"                                       ledger -h)\n"
+
+// RunLedgerContributors dispatches the contributors sub-verb group under
+// "ledger".
+func RunLedgerContributors(args []string) {
+	if len(args) == 0 {
+		fmt.Fprint(os.Stderr, contributorsLedgerUsage)
+		os.Exit(1)
+	}
+	switch args[0] {
+	case "accrue":
+		runLedgerContributorsAccrue(args[1:])
+	default:
+		fmt.Fprint(os.Stderr, contributorsLedgerUsage)
+		os.Exit(1)
+	}
+}
+
+// newContributorsGH is the seam runLedgerContributorsAccrue calls through
+// instead of contributors.NewGH directly — newMilestonesGH's own reason: a
+// test substitutes a *GH whose Run reads fixtures instead of shelling out
+// to a real `gh` binary (which this sandbox, and most CI, has neither
+// installed nor authenticated).
+var newContributorsGH = contributors.NewGH
+
+// runLedgerContributorsAccrue is the CLI end of §3.2's contributors chain.
+// Unlike milestones and carbon, this feed's idempotency is not a chain
+// scan: it is a full-replacement snapshot, so the only entry that can ever
+// differ from a fresh collect is the newest one (Architecture: "contributors
+// dedups on 'is this snapshot different from the head one'"). The steps,
+// in order:
+//
+//  1. Parse the overlay file BEFORE dialing the console — a malformed
+//     curated file is the operator's mistake to see immediately, matching
+//     roadmap publish's and milestones accrue's own before-dialing checks.
+//  2. Resolve the console session.
+//  3. Unless -force: read the HEAD entry only, through ledgerEntries with
+//     limit=1 (never a whole-chain walk — there is nothing to dedup against
+//     but the newest entry). errNoLedgerHead means genesis: no head to
+//     compare against. This whole peek is SKIPPED under -force, not just
+//     its result ignored: a head entry that doesn't parse as this
+//     package's own Payload shape (a foreign payload appended to this
+//     ledger name via generic `carlos ledger append`, or a later binary's
+//     stricter-shaped payload) would otherwise Fatal here unconditionally,
+//     and -force could never rescue an accrual that a broken head entry
+//     had permanently bricked (review fix).
+//  4. Collect commits per repo, then public profiles for every surviving
+//     human login, through the injected Source.
+//  5. Aggregate, then apply the overlay.
+//  6. BuildPayload — which is also where the payload-size refusal lives
+//     (Task 4 review: the budget is BuildPayload's own job, not re-derived
+//     here). Its error is surfaced with the operator's levers: narrow the
+//     window with -since, or hide someone in the overlay who genuinely
+//     asked — never as a size tool.
+//  7. Same(new, head): nothing appended, exit clean. Always false under
+//     -force, since step 3 left head nil.
+//  8. Print the table; -dry-run stops here; confirm unless -yes.
+//  9. One append.
+func runLedgerContributorsAccrue(args []string) {
+	fs := flag.NewFlagSet("ledger contributors accrue", flag.ExitOnError)
+	app := fs.String("app", "", "app name")
+	acctRaw := ledgerAccountFlag(fs)
+	repos := fs.String("repos", strings.Join(defaultContributorsRepos, ","), "comma-separated owner/repo list to collect commits and profiles from")
+	overlayPath := fs.String("overlay", "docs/ledgers/contributors.json", "path to the curated contributors overlay file (repo-relative); empty to skip it")
+	since := fs.String("since", "", "only count commits on/after this date (YYYY-MM-DD); default: full history")
+	dryRun := fs.Bool("dry-run", false, "read the head entry and collect the current snapshot; append nothing")
+	yes := fs.Bool("yes", false, "append without an interactive confirmation")
+	force := fs.Bool("force", false, "skip the head-entry check entirely and always append — the only way to accrue past a head entry that doesn't parse as a contributors snapshot")
+	consoleFlag := fs.String("console", "", "console origin to accrue through (default: the only logged-in one)")
+	fs.Parse(args)
+	if *app == "" {
+		log.Fatal("usage: carlos ledger contributors accrue -app <a> [-account <acct>] [-repos <owner/repo,...>] " +
+			"[-overlay docs/ledgers/contributors.json] [-since YYYY-MM-DD] [-dry-run] [-yes] [-force]")
+	}
+	repoList := splitCommaList(*repos)
+
+	var sinceTime time.Time
+	if *since != "" {
+		t, err := time.Parse("2006-01-02", *since)
+		if err != nil {
+			log.Fatalf("ledger contributors accrue: -since: %v", err)
+		}
+		sinceTime = t
+	}
+
+	// Step 1.
+	var overlay contributors.Overlay
+	if *overlayPath != "" {
+		raw, err := os.ReadFile(*overlayPath)
+		if err != nil {
+			log.Fatalf("ledger contributors accrue: %v", err)
+		}
+		overlay, err = contributors.ParseOverlay(raw)
+		if err != nil {
+			log.Fatalf("ledger contributors accrue: %v", err)
+		}
+	}
+
+	// Step 2.
+	sess := ledgerAPISession(*consoleFlag)
+	fmt.Fprintf(stdout, "using %s as %s\n", sess.console, sess.address)
+	ctx := context.Background()
+
+	// Step 3. The whole peek — not just its result — is skipped under
+	// -force: see the function doc's step 3 for why.
+	var head *contributors.Payload
+	if !*force {
+		page, err := sess.ledgerEntries(ctx, *acctRaw, *app, contributorsLedgerName, ledger.Cursor{}, 1)
+		if err != nil && !errors.Is(err, errNoLedgerHead) {
+			log.Fatalf("ledger contributors accrue: %v", err)
+		}
+		if err == nil && len(page.Entries) > 0 {
+			h, perr := contributors.ParsePayload(page.Entries[0].Entry.Payload)
+			if perr != nil {
+				log.Fatalf("ledger contributors accrue: head entry: %v", perr)
+			}
+			head = &h
+		}
+	}
+
+	// Step 4.
+	src := contributors.Source(newContributorsGH())
+	commitsByRepo := make(map[string][]contributors.Commit, len(repoList))
+	for _, r := range repoList {
+		cs, err := src.Commits(ctx, r, sinceTime)
+		if err != nil {
+			log.Fatalf("ledger contributors accrue: %v", err)
+		}
+		commitsByRepo[r] = cs
+	}
+
+	logins := map[string]bool{}
+	for _, cs := range commitsByRepo {
+		for _, c := range cs {
+			if c.IsBot || c.Login == "" {
+				continue
+			}
+			logins[c.Login] = true
+		}
+	}
+	loginList := make([]string, 0, len(logins))
+	for l := range logins {
+		loginList = append(loginList, l)
+	}
+	sort.Strings(loginList)
+
+	profiles := make(map[string]contributors.Profile, len(loginList))
+	for _, l := range loginList {
+		p, err := src.User(ctx, l)
+		if err != nil {
+			log.Fatalf("ledger contributors accrue: %v", err)
+		}
+		profiles[l] = p
+	}
+
+	// Step 5.
+	rows, err := contributors.Aggregate(commitsByRepo, profiles, contributorsAIDomain)
+	if err != nil {
+		log.Fatalf("ledger contributors accrue: %v", err)
+	}
+	rows = overlay.Apply(rows)
+
+	// Step 6. BuildPayload's own error already names the measured size, the
+	// cap and the row count (Task 4 review fix) — this wraps it with the
+	// levers an operator actually has, rather than re-deriving the check.
+	payload, err := contributors.BuildPayload(rows, repoList, sinceTime, time.Now())
+	if err != nil {
+		log.Fatalf("ledger contributors accrue: %v — narrow the window with -since (the metric label follows), "+
+			"or set \"hidden\" in the overlay ONLY for someone who genuinely asked to be removed (never as a size lever); "+
+			"if this fires on real data, the payload-vs-blob design decision is what gets revisited, not the list — truncation is not an option", err)
+	}
+
+	// Step 7.
+	if head != nil && !*force && contributors.Same(payload, *head) {
+		fmt.Fprintf(stdout, "contributors unchanged (%d contributors) — nothing appended\n", len(payload.Contributors))
+		return
+	}
+
+	// Step 8.
+	if len(payload.Contributors) > 0 {
+		w := tabwriter.NewWriter(stdout, 0, 4, 2, ' ', 0)
+		fmt.Fprintln(w, "ID\tKIND\tNAME\tCOMMITS")
+		for _, c := range payload.Contributors {
+			fmt.Fprintf(w, "%s\t%s\t%s\t%d\n", c.ID, c.Kind, c.Name, c.Commits)
+		}
+		w.Flush()
+	}
+
+	if *dryRun {
+		fmt.Fprintf(stdout, "-dry-run: %d contributor(s) would be appended; nothing written\n", len(payload.Contributors))
+		return
+	}
+	if !*yes {
+		fmt.Fprintf(stdout, "append %d contributor(s) to %q? [y/N] ", len(payload.Contributors), contributorsLedgerName)
+		if !confirmYes() {
+			fmt.Fprintln(stdout, "aborted — nothing appended")
+			return
+		}
+	}
+
+	// Step 9.
+	payloadJSON, err := json.Marshal(payload)
+	if err != nil {
+		log.Fatalf("ledger contributors accrue: %v", err)
+	}
+	if _, err := sess.ledgerAppend(ctx, *acctRaw, *app, contributorsLedgerName, json.RawMessage(payloadJSON)); err != nil {
+		log.Fatalf("ledger contributors accrue: %v", err)
+	}
+	fmt.Fprintf(stdout, "appended %d contributor(s)\n", len(payload.Contributors))
+}
+
+// ---- carlos ledger check ----
+
+// checkLedgerUsage is runLedgerCheck's own usage line — printed on a missing
+// -app, matching every other ledger verb's before-dialing usage refusal.
+const checkLedgerUsage = "usage: carlos ledger check -app <a> [-account <acct>] [-transcripts <dir>] " +
+	"[-horizon 7] [-timeout 10s] [-json]"
+
+// carbonLocalScanTimeout bounds ONLY the local transcript disk walk
+// checkCarbonLine runs, on its own context — deliberately not the same
+// context -timeout builds for the console round trip. The two are unrelated
+// clocks: a slow console must not eat into the local scan's budget, and a
+// slow local scan (a machine with an unusually large archive, or one still
+// being written to) must not present as a slow console either. Longer than
+// -timeout's own 10s default because a bounded local disk walk (Task 6's
+// fix: from the watermark, not the zero Time) is ordinarily fast, but a
+// cold read of a genesis machine's whole archive is real work worth a
+// longer allowance before it gives up.
+//
+// A var, not a const, matching carbon.ScanTranscripts' own
+// maxLineBytes/maxTranscriptFiles convention: a test overrides it to
+// something tiny to exercise the expiry path without needing an archive
+// large enough to actually take 30 real seconds to read.
+var carbonLocalScanTimeout = 30 * time.Second
+
+// ledgerCheckExit is the process-exit seam runLedgerCheck calls through
+// instead of os.Exit directly, matching the stdout seam above: an in-process
+// test (TestRunLedgerCheckJSONShape) swaps this to inspect the report's
+// exit-worthy shape without killing the test binary. Every subprocess-based
+// test still observes the real process exit code, because the real binary
+// never overrides this var.
+var ledgerCheckExit = os.Exit
+
+// checkUnknownDetail turns a console-API error into the wording the plan's
+// carried review note asks for: a chain that answered and answered wrong
+// reads differently from a console this terminal simply could not reach.
+// errors.Is(err, ledger.ErrChain) works here because apiErrorFromBody
+// re-wraps the console's one known "chain failed verification" message with
+// ledger.ErrChain on the way in (apimode.go) — the one place that
+// server/client boundary is bridged.
+func checkUnknownDetail(err error) string {
+	if errors.Is(err, ledger.ErrChain) {
+		return "chain failed verification — see console logs"
+	}
+	return "console unreachable: " + err.Error()
+}
+
+// ledgerCheckSession resolves this terminal's console session the same way
+// ledgerAPISession does, but RETURNS a failure instead of log.Fatal-ing on
+// one. check's whole point is to report what it knows, and a console this
+// terminal cannot reach is not a reason to demand a login before it can even
+// say "unknown" — every other ledger verb writes, and a write with no
+// session is meaningless; check only reads, and "no session" is itself an
+// answerable line.
+func ledgerCheckSession(consoleFlag string) (*apiSession, error) {
+	sess, err := resolveMode(consoleFlag)
+	if err != nil {
+		return nil, err
+	}
+	if sess == nil {
+		return nil, errors.New("carlos ledger always goes through the console API — no bucket credentials in a terminal " +
+			"(spec §2.3); run carlos auth login -console <url>, or unset CARLOS_DEPLOYMENT_BUCKET/CARLOS_DEPLOYMENT_DIR")
+	}
+	return sess, nil
+}
+
+// carbonCheckScanFrom is the lower bound checkCarbonLine passes to
+// carbon.ScanTranscripts: the day AFTER this source's newest published
+// period — mirroring accrue's own watermark-continuation default — or the
+// zero Time at genesis (nothing published yet for this source, so there is
+// no watermark to bound from; matches accrue's own genesis case, which pays
+// the same archive-size cost but only ever once).
+//
+// Extracted to its own function so the bound is directly testable without
+// needing an archive large enough to actually trip carbon's
+// MaxTranscriptFiles cap: old, already-covered transcript days are exactly
+// what accrue's own watermark skips by mtime, and scanning them again here
+// on every check run is what turns a machine with a long archive into a
+// hard error every single time — ScanTranscripts' cap counts every file
+// whose mtime is at or after `from`, and from the zero Time that is the
+// WHOLE archive.
+func carbonCheckScanFrom(covered []carbon.Period) (time.Time, error) {
+	if len(covered) == 0 {
+		return time.Time{}, nil
+	}
+	next := carbon.NextStart(covered[len(covered)-1])
+	return carbonDayStart(next)
+}
+
+// checkCarbonLine is check's carbon check.Line producer: resolve the source
+// label READ-ONLY (carbon.PeekSourceLabel, never carbon.SourceLabel — check
+// reports and never mutates; generating a salt file just because someone ran
+// `check` would be a side effect nobody asked for), scan the whole chain the
+// same way accrue does, scan local transcripts for usage days, and hand
+// everything to check.Carbon. Any failure along the way becomes
+// check.StateUnknown — check.Carbon itself is only ever reached once every
+// input it needs is known good, so it can never itself return unknown.
+func checkCarbonLine(ctx context.Context, sess *apiSession, sessErr error, account, app, transcriptsFlag string, horizonDays int) check.Line {
+	if sessErr != nil {
+		return check.Line{Ledger: carbonLedgerName, State: check.StateUnknown, Detail: sessErr.Error()}
+	}
+
+	src, err := carbon.PeekSourceLabel()
+	if err != nil {
+		if errors.Is(err, carbon.ErrNoSourceLabel) {
+			return check.Line{Ledger: carbonLedgerName, State: check.StateUnknown,
+				Detail: "no source label yet — run carlos ledger carbon accrue once"}
+		}
+		return check.Line{Ledger: carbonLedgerName, State: check.StateUnknown, Detail: err.Error()}
+	}
+
+	var steps []ledger.Step
+	if err := sess.ledgerScan(ctx, account, app, carbonLedgerName, carbon.MaxChainWalk, func(s ledger.Step) error {
+		steps = append(steps, s)
+		return nil
+	}); err != nil {
+		return check.Line{Ledger: carbonLedgerName, State: check.StateUnknown, Detail: checkUnknownDetail(err)}
+	}
+	covered, err := carbon.Periods(steps, src)
+	if err != nil {
+		return check.Line{Ledger: carbonLedgerName, State: check.StateUnknown, Detail: checkUnknownDetail(err)}
+	}
+
+	root := transcriptsFlag
+	if root == "" {
+		r, err := carbon.DefaultRoot()
+		if err != nil {
+			return check.Line{Ledger: carbonLedgerName, State: check.StateUnknown, Detail: err.Error()}
+		}
+		root = r
+	}
+	today := time.Now().UTC().Format("2006-01-02")
+	todayEnd, err := carbonDayEnd(today)
+	if err != nil {
+		return check.Line{Ledger: carbonLedgerName, State: check.StateUnknown, Detail: err.Error()}
+	}
+
+	scanFrom, err := carbonCheckScanFrom(covered)
+	if err != nil {
+		return check.Line{Ledger: carbonLedgerName, State: check.StateUnknown, Detail: err.Error()}
+	}
+
+	// The local disk walk gets its OWN budget, separate from -timeout
+	// (which paces the console round trip only): the two are unrelated
+	// clocks, and a slow local scan must never masquerade as a slow
+	// console, or burn the console's own deadline before a single console
+	// call has even happened. On expiry this says so in words an operator
+	// can act on, rather than surfacing a bare "context deadline exceeded"
+	// that reads like a network problem.
+	scanCtx, scanCancel := context.WithTimeout(context.Background(), carbonLocalScanTimeout)
+	defer scanCancel()
+	scan, err := carbon.ScanTranscripts(scanCtx, root, scanFrom, todayEnd)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return check.Line{Ledger: carbonLedgerName, State: check.StateUnknown,
+				Detail: fmt.Sprintf("no transcript directory at %s — point -transcripts at this machine's ~/.claude/projects, or set $CLAUDE_PROJECTS_DIR", root)}
+		}
+		if errors.Is(err, context.DeadlineExceeded) {
+			return check.Line{Ledger: carbonLedgerName, State: check.StateUnknown,
+				Detail: fmt.Sprintf("local transcript scan did not finish within %s — narrow -transcripts, or this machine's archive may need pruning", carbonLocalScanTimeout)}
+		}
+		return check.Line{Ledger: carbonLedgerName, State: check.StateUnknown, Detail: err.Error()}
+	}
+
+	return check.Carbon(src, scan.DaysWithUsage(), covered, today, horizonDays)
+}
+
+// checkContributorsLine is check's contributors check.Line producer: peek
+// the head entry only (limit=1 — the same shape runLedgerContributorsAccrue
+// itself reads, never a whole-chain walk) and hand its updated_at to
+// check.Contributors, which never returns owed or warn (§3.2). Genesis (no
+// head yet) and any read/parse failure both reach a Line — genesis through
+// check.Contributors' own zero-Time case (StateNA, not unknown: "nothing
+// published yet" is a known, answerable fact), everything else as
+// StateUnknown.
+func checkContributorsLine(ctx context.Context, sess *apiSession, sessErr error, account, app string) check.Line {
+	if sessErr != nil {
+		return check.Line{Ledger: contributorsLedgerName, State: check.StateUnknown, Detail: sessErr.Error()}
+	}
+
+	page, err := sess.ledgerEntries(ctx, account, app, contributorsLedgerName, ledger.Cursor{}, 1)
+	if err != nil {
+		if errors.Is(err, errNoLedgerHead) {
+			return check.Contributors(time.Time{}, time.Now())
+		}
+		return check.Line{Ledger: contributorsLedgerName, State: check.StateUnknown, Detail: checkUnknownDetail(err)}
+	}
+	if len(page.Entries) == 0 {
+		return check.Contributors(time.Time{}, time.Now())
+	}
+	payload, err := contributors.ParsePayload(page.Entries[0].Entry.Payload)
+	if err != nil {
+		return check.Line{Ledger: contributorsLedgerName, State: check.StateUnknown, Detail: err.Error()}
+	}
+	updatedAt, err := time.Parse(time.RFC3339, payload.UpdatedAt)
+	if err != nil {
+		return check.Line{Ledger: contributorsLedgerName, State: check.StateUnknown, Detail: err.Error()}
+	}
+	return check.Contributors(updatedAt, time.Now())
+}
+
+// runLedgerCheck is §5.3's freshness verb: one line per ledger this binary
+// knows how to check, exit 1 only when a line names REAL owed work. Unlike
+// every other ledger verb, a console session failure here is not fatal — it
+// renders both lines unknown, with the reason, and check still exits 0
+// (ruling 21: unknown is never owed, so a flaky console must never train an
+// operator to ignore the exit code).
+func runLedgerCheck(args []string) {
+	fs := flag.NewFlagSet("ledger check", flag.ExitOnError)
+	app := fs.String("app", "", "app name")
+	acctRaw := ledgerAccountFlag(fs)
+	transcripts := fs.String("transcripts", "", "local transcript root (default: $CLAUDE_PROJECTS_DIR, else ~/.claude/projects)")
+	horizon := fs.Int("horizon", carbon.PruneHorizonDays, "days before the oldest unaccrued carbon day counts as past the local prune horizon (warn, not just owed)")
+	timeout := fs.Duration("timeout", 10*time.Second, "how long to wait on the console before rendering a line unknown")
+	jsonOut := fs.Bool("json", false, `print the report as JSON ({"lines":[{"ledger","state","detail"}]}) instead of a table`)
+	consoleFlag := fs.String("console", "", "console origin to check through (default: the only logged-in one)")
+	fs.Parse(args)
+	if *app == "" {
+		// Not ledgerCheckExit(1): check's exit code has exactly one meaning
+		// — "real owed work" — and an operator mistake (no -app) must never
+		// share it, or a script that greps the exit code alone could read a
+		// forgotten flag as "you owe carbon". 2 matches flag.ExitOnError's
+		// own convention for a bad invocation (see flag.FlagSet).
+		fmt.Fprintln(os.Stderr, checkLedgerUsage)
+		ledgerCheckExit(2)
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), *timeout)
+	defer cancel()
+
+	sess, sessErr := ledgerCheckSession(*consoleFlag)
+
+	var report check.Report
+	report.Add(checkCarbonLine(ctx, sess, sessErr, *acctRaw, *app, *transcripts, *horizon))
+	report.Add(checkContributorsLine(ctx, sess, sessErr, *acctRaw, *app))
+
+	var werr error
+	if *jsonOut {
+		werr = report.WriteJSON(stdout)
+	} else {
+		werr = report.Write(stdout)
+	}
+	if werr != nil {
+		// Same reasoning as the -app refusal above: a broken pipe or a full
+		// disk on the way out is a tool failure, not owed work, so it must
+		// not exit 1 either.
+		fmt.Fprintf(os.Stderr, "ledger check: %v\n", werr)
+		ledgerCheckExit(2)
+		return
+	}
+
+	if report.Owed() {
+		ledgerCheckExit(1)
+	}
 }
 
 // runLedgerVerify never calls resolveMode/ledgerAPISession — verifying a

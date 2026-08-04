@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // GH shells out to `gh` on the OPERATOR's machine — never on a box (Global
@@ -129,12 +130,29 @@ func (g *GH) MergedPRs(ctx context.Context, repo string, since time.Time) ([]Mil
 			ID:    "pr:" + repo + ":" + number,
 			Date:  t.UTC().Format("2006-01-02"),
 			Repo:  repo,
-			Title: title,
+			Title: truncateTitle(title),
 			Ref:   htmlURL,
 			Kind:  "pr",
 		})
 	}
 	return result, nil
+}
+
+// truncateTitle keeps a PR title within MaxTitle bytes so an overlong title
+// never makes Valid() refuse the milestone and take the whole accrual run
+// down with it — the full title is still one click away at Ref on GitHub.
+// The cut lands on a rune boundary at MaxTitle-3, backing up over any UTF-8
+// continuation bytes, then appends "…" (3 bytes), so the result is always
+// <= MaxTitle bytes and never splits a multi-byte rune.
+func truncateTitle(title string) string {
+	if len(title) <= MaxTitle {
+		return title
+	}
+	limit := MaxTitle - 3
+	for limit > 0 && !utf8.RuneStart(title[limit]) {
+		limit--
+	}
+	return title[:limit] + "…"
 }
 
 // normalizeDate takes an RFC3339 timestamp (what gh's committer.date field

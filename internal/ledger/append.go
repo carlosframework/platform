@@ -58,7 +58,12 @@ func Append(ctx context.Context, st release.Store, sqid, app, name, writer strin
 			return Appended{}, err
 		default:
 			if err := json.Unmarshal(hb, &head); err != nil {
-				return Appended{}, fmt.Errorf("ledger: %s corrupt: %w", headKey, err)
+				// ErrChain, not a store failure: the bucket answered and the
+				// answer was not a HEAD. Retrying an unparseable HEAD retries
+				// forever, so the write door must be able to tell a writer
+				// that this chain is broken rather than that we could not
+				// reach it.
+				return Appended{}, fmt.Errorf("ledger: %s corrupt: %w: %w", headKey, err, ErrChain)
 			}
 		}
 

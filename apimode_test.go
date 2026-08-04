@@ -17,14 +17,18 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/carlosframework/platform/internal/console"
 	"github.com/carlosframework/platform/internal/edge"
 	"github.com/carlosframework/platform/internal/ledger"
+	"github.com/carlosframework/platform/internal/ledger/carbon"
+	"github.com/carlosframework/platform/internal/ledger/contributors"
 	"github.com/carlosframework/platform/internal/ledger/milestones"
 	"github.com/carlosframework/platform/internal/ledger/roadmap"
 	"github.com/carlosframework/platform/internal/release"
@@ -2079,8 +2083,9 @@ func TestLedgerSeenIDsRefusesHeadCountMismatch(t *testing.T) {
 // and reports real entries, but the /entries route (added by Task 1, not
 // yet live in the running process) 404s outright, even on the walk's very
 // first page. The cursor check alone (TestLedgerEntriesFuncMidWalk404IsHardError)
-// cannot catch this — the first page's cursor IS zero. Only the HEAD-count
-// cross-check can, and must.
+// cannot catch this — the walk's first page is the one page whose 404 is
+// tolerated, because at genesis it is the honest answer. Only the HEAD-count
+// cross-check can tell the two apart, and must.
 func TestLedgerSeenIDsRefusesStaleConsoleHeadPresentEntries404(t *testing.T) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/cli/apps/bab/titogo/ledgers/milestones/head", func(w http.ResponseWriter, r *http.Request) {
@@ -2839,5 +2844,1647 @@ func TestRunLedgerMilestonesAccrueSecondRunIsEmpty(t *testing.T) {
 	runLedgerMilestonesAccrue(args)
 	if !strings.Contains(buf2.String(), "nothing pending") {
 		t.Fatalf("second run stdout = %q, want \"nothing pending\" (idempotent re-run against what run 1 actually wrote)", buf2.String())
+	}
+}
+
+// TestLedgerScanSeedsFromHeadCursor pins the fix for the HEAD-then-zero-
+// cursor race. The scan reads HEAD, then walks FROM HEAD'S OWN CURSOR — not
+// from the zero cursor, which would make the read door start at whatever
+// HEAD says NOW. A chain that grows between the two reads would otherwise be
+// walked from a newer head, the walk would account for more entries than the
+// HEAD it is checked against claimed, and the refusal would say "the chain
+// read is incomplete" about a read that was, if anything, too complete.
+func TestLedgerScanSeedsFromHeadCursor(t *testing.T) {
+	headKey := "ledgers/bab/titogo/milestones/entries/head.json"
+	headSHA := strings.Repeat("a", 64)
+
+	var gotFrom, gotFromSHA string
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /api/cli/apps/bab/titogo/ledgers/milestones/head", func(w http.ResponseWriter, r *http.Request) {
+		json.NewEncoder(w).Encode(ledger.Head{Schema: ledger.Schema, HeadKey: headKey, HeadSHA256: headSHA, Count: 1})
+	})
+	mux.HandleFunc("GET /api/cli/apps/bab/titogo/ledgers/milestones/entries", func(w http.ResponseWriter, r *http.Request) {
+		gotFrom, gotFromSHA = r.URL.Query().Get("from"), r.URL.Query().Get("from_sha256")
+		step := ledger.Step{Key: headKey, SHA256: headSHA, Entry: ledger.Entry{
+			Schema: ledger.Schema, Ledger: "milestones", Payload: json.RawMessage(`{"id":"tag:a/b:v1"}`)}}
+		json.NewEncoder(w).Encode(map[string]any{"entries": []ledger.Step{step}, "next": nil, "count": 1})
+	})
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+
+	s := newTestSession(ts.URL)
+	var visited []string
+	if err := s.ledgerScan(context.Background(), "bab", "titogo", "milestones", 10000,
+		func(st ledger.Step) error { visited = append(visited, st.Key); return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if gotFrom != headKey || gotFromSHA != headSHA {
+		t.Fatalf("first page requested from=%q/%q, want HEAD's own cursor %q/%q", gotFrom, gotFromSHA, headKey, headSHA)
+	}
+	if len(visited) != 1 || visited[0] != headKey {
+		t.Fatalf("visited = %v, want the one entry the door served", visited)
+	}
+}
+
+// TestLedgerScanRefusesShortWalk: the generalised helper keeps the check
+// every accrual tool depends on — a walk that accounted for fewer entries
+// than HEAD claims is a hard error naming both counts, never a partial scan
+// a caller might dedup against.
+func TestLedgerScanRefusesShortWalk(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /api/cli/apps/bab/titogo/ledgers/carbon/head", func(w http.ResponseWriter, r *http.Request) {
+		json.NewEncoder(w).Encode(ledger.Head{Schema: ledger.Schema,
+			HeadKey: "ledgers/bab/titogo/carbon/entries/head.json", HeadSHA256: strings.Repeat("a", 64), Count: 4})
+	})
+	mux.HandleFunc("GET /api/cli/apps/bab/titogo/ledgers/carbon/entries", func(w http.ResponseWriter, r *http.Request) {
+		step := ledger.Step{Key: "ledgers/bab/titogo/carbon/entries/head.json", SHA256: strings.Repeat("a", 64),
+			Entry: ledger.Entry{Schema: ledger.Schema, Ledger: "carbon", Payload: json.RawMessage(`{"period_start":"2026-08-01"}`)}}
+		json.NewEncoder(w).Encode(map[string]any{"entries": []ledger.Step{step}, "next": nil, "count": 1})
+	})
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+
+	visited := 0
+	err := newTestSession(ts.URL).ledgerScan(context.Background(), "bab", "titogo", "carbon", 10000,
+		func(ledger.Step) error { visited++; return nil })
+	if err == nil {
+		t.Fatal("want a hard error when the walk comes up short of HEAD's count, got nil")
+	}
+	if !strings.Contains(err.Error(), "walked 1") || !strings.Contains(err.Error(), "HEAD claims 4") {
+		t.Fatalf("error = %v, want it to name both counts", err)
+	}
+}
+
+// TestLedgerEntriesMaxFollowsTheByteBudget: the client's response ceiling is
+// derived from the SAME budget the server pages by. Two numbers that must
+// agree and are written twice drift; this is the one that would silently
+// turn a legitimate page into an "unreadable response".
+func TestLedgerEntriesMaxFollowsTheByteBudget(t *testing.T) {
+	if ledgerEntriesMax <= ledger.MaxWalkBytes {
+		t.Fatalf("ledgerEntriesMax = %d, must exceed the %d page budget plus envelope room",
+			ledgerEntriesMax, ledger.MaxWalkBytes)
+	}
+	if ledgerEntriesMax != ledger.MaxWalkBytes+1<<20 {
+		t.Fatalf("ledgerEntriesMax = %d, want the byte budget plus 1 MiB of envelope", ledgerEntriesMax)
+	}
+}
+
+// ---- Task 3: carlos ledger carbon accrue ----
+
+const testCarbonSource = "ada-stargazing"
+
+// setCarbonSourceEnv pins the source label to a fixed, known value so a test
+// can seed a fake chain with "this source's" own periods — carbon.SourceLabel
+// reads $CARLOS_LEDGER_SOURCE before ever touching a salt file.
+func setCarbonSourceEnv(t *testing.T) {
+	t.Helper()
+	t.Setenv("CARLOS_LEDGER_SOURCE_FILE", filepath.Join(t.TempDir(), "ledger-source"))
+	t.Setenv("CARLOS_LEDGER_SOURCE", testCarbonSource)
+}
+
+// writeCarbonTranscriptLine writes one minimal assistant-message JSONL line
+// at path, creating parent directories, and stamps the file's mtime to
+// day+10:00 UTC.
+func writeCarbonTranscriptLine(t *testing.T, path, day, sessionID, msgID string, outputTokens int64) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	line := fmt.Sprintf(`{"type":"assistant","timestamp":%q,"sessionId":%q,"message":{"id":%q,"usage":{"input_tokens":5,"output_tokens":%d,"cache_creation_input_tokens":2,"cache_read_input_tokens":3}}}`+"\n",
+		day+"T10:00:00Z", sessionID, msgID, outputTokens)
+	if err := os.WriteFile(path, []byte(line), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	when, err := time.Parse("2006-01-02", day)
+	if err != nil {
+		t.Fatal(err)
+	}
+	when = when.Add(10 * time.Hour)
+	if err := os.Chtimes(path, when, when); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// mustCarbonPayload builds and marshals a valid carbon payload for seeding a
+// fake chain in tests, failing the test on any BuildPayload error.
+func mustCarbonPayload(t *testing.T, start, end, source string, outputTokens int64) json.RawMessage {
+	t.Helper()
+	p, err := carbon.BuildPayload(
+		carbon.Usage{Sessions: 1, OutputTokens: outputTokens, FreshInputTokens: 10, CacheReadTokens: 10},
+		carbon.Period{Start: start, End: end}, source, carbon.BasisMeasured, "")
+	if err != nil {
+		t.Fatalf("mustCarbonPayload(%s..%s, %s): %v", start, end, source, err)
+	}
+	b, err := json.Marshal(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+// fakeCarbonLedger is a minimal, stateful in-memory carbon chain — the same
+// shape as fakeMilestonesLedger, generalized to accept pre-seeded entries so
+// watermark and overlap tests can set up "this source already published X"
+// without a real accrue run.
+type fakeCarbonLedger struct {
+	mu       sync.Mutex
+	entries  []ledger.Step
+	appended []string // raw payload JSON, one per successful append through the handler
+}
+
+func newFakeCarbonLedger(t *testing.T, seedPayloads ...json.RawMessage) *fakeCarbonLedger {
+	t.Helper()
+	f := &fakeCarbonLedger{}
+	for _, p := range seedPayloads {
+		f.appendRaw(p)
+	}
+	return f
+}
+
+func (f *fakeCarbonLedger) appendRaw(payload json.RawMessage) ledger.Step {
+	var prevKey, prevSHA string
+	if len(f.entries) > 0 {
+		last := f.entries[len(f.entries)-1]
+		prevKey, prevSHA = last.Key, last.SHA256
+	}
+	e := ledger.Entry{
+		Schema: ledger.Schema, Ledger: carbonLedgerName, Writer: "vicky@keymail.dev",
+		TS: time.Now().UTC().Format(time.RFC3339), Payload: payload,
+		PrevKey: prevKey, PrevSHA256: prevSHA,
+	}
+	eb, _ := json.Marshal(e)
+	sha := ledger.SHA256Hex(eb)
+	key := ledger.EntryKey(apiTestAccount, "platform", carbonLedgerName, e.TS, sha)
+	step := ledger.Step{Key: key, SHA256: sha, Entry: e}
+	f.entries = append(f.entries, step)
+	return step
+}
+
+func (f *fakeCarbonLedger) handler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /api/cli/apps/"+apiTestAccount+"/platform/ledgers/carbon/head", func(w http.ResponseWriter, r *http.Request) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		if len(f.entries) == 0 {
+			http.NotFound(w, r)
+			return
+		}
+		last := f.entries[len(f.entries)-1]
+		json.NewEncoder(w).Encode(ledger.Head{
+			Schema: ledger.Schema, HeadKey: last.Key, HeadSHA256: last.SHA256, Count: len(f.entries),
+		})
+	})
+	mux.HandleFunc("GET /api/cli/apps/"+apiTestAccount+"/platform/ledgers/carbon/entries", func(w http.ResponseWriter, r *http.Request) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		if len(f.entries) == 0 {
+			http.NotFound(w, r)
+			return
+		}
+		steps := make([]ledger.Step, 0, len(f.entries))
+		for i := len(f.entries) - 1; i >= 0; i-- {
+			steps = append(steps, f.entries[i])
+		}
+		json.NewEncoder(w).Encode(map[string]any{"entries": steps, "next": nil, "count": len(steps)})
+	})
+	mux.HandleFunc("POST /api/cli/apps/"+apiTestAccount+"/platform/ledgers/carbon/append", func(w http.ResponseWriter, r *http.Request) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		var body struct {
+			Payload json.RawMessage `json:"payload"`
+		}
+		b, _ := io.ReadAll(r.Body)
+		json.Unmarshal(b, &body)
+		f.appendRaw(body.Payload)
+		f.appended = append(f.appended, string(body.Payload))
+		json.NewEncoder(w).Encode(map[string]any{"count": len(f.entries), "sha256": f.entries[len(f.entries)-1].SHA256})
+	})
+	return mux
+}
+
+// TestRunLedgerCarbonAccrueRequiresApp: -app names which app's chain this
+// is, and there is no default — refused BEFORE resolving a source label or
+// a session, asserted in a subprocess for log.Fatal's own reason
+// (TestRunLedgerMilestonesAccrueRequiresApp).
+func TestRunLedgerCarbonAccrueRequiresApp(t *testing.T) {
+	if os.Getenv("CARLOS_TEST_LEDGER_CARBON_NO_APP") == "1" {
+		runLedgerCarbonAccrue([]string{})
+		return
+	}
+	cmd := exec.Command(os.Args[0], "-test.run=TestRunLedgerCarbonAccrueRequiresApp", "-test.v")
+	cmd.Env = append(os.Environ(), "CARLOS_TEST_LEDGER_CARBON_NO_APP=1")
+	out, err := cmd.CombinedOutput()
+	if err == nil {
+		t.Fatalf("carbon accrue with no -app succeeded; output:\n%s", out)
+	}
+	if !strings.Contains(string(out), "usage: carlos ledger carbon accrue -app") {
+		t.Fatalf("output = %s, want the usage line naming -app", out)
+	}
+	if strings.Contains(string(out), "carlos auth login") {
+		t.Fatalf("output = %s, want the -app refusal, not a session error", out)
+	}
+}
+
+// TestCarbonAccrueDryRunWritesNothing: -dry-run reads the chain and local
+// transcripts and prints the row, but the append door must never be called.
+func TestCarbonAccrueDryRunWritesNothing(t *testing.T) {
+	useTempCredentials(t)
+	clearDeploymentEnv(t)
+	setCarbonSourceEnv(t)
+
+	dir := t.TempDir()
+	writeCarbonTranscriptLine(t, filepath.Join(dir, "proj", "s1.jsonl"), "2026-07-01", "sess-1", "msg-1", 1000)
+
+	fake := newFakeCarbonLedger(t)
+	ts := httptest.NewServer(fake.handler())
+	defer ts.Close()
+	loginTo(t, ts.URL, "vicky@keymail.dev")
+
+	buf := captureStdout(t)
+	runLedgerCarbonAccrue([]string{
+		"-app", "platform", "-account", apiTestAccount,
+		"-transcripts", dir, "-from", "2026-07-01", "-to", "2026-07-01", "-dry-run",
+	})
+	out := buf.String()
+
+	if len(fake.appended) != 0 {
+		t.Fatalf("append door called under -dry-run: %v", fake.appended)
+	}
+	if !strings.Contains(out, "-dry-run:") {
+		t.Fatalf("stdout = %q, want the dry-run summary line", out)
+	}
+	if !strings.Contains(out, "2026-07-01..2026-07-01") {
+		t.Fatalf("stdout = %q, want the printed row to name the period", out)
+	}
+}
+
+// TestCarbonAccrueContinuesFromThisSourcesWatermark: with no -from, the next
+// period_start is the day after THIS source's newest already-published
+// period_end (NextStart) — not the day the operator happens to run on.
+func TestCarbonAccrueContinuesFromThisSourcesWatermark(t *testing.T) {
+	useTempCredentials(t)
+	clearDeploymentEnv(t)
+	setCarbonSourceEnv(t)
+
+	dir := t.TempDir()
+	writeCarbonTranscriptLine(t, filepath.Join(dir, "proj", "s1.jsonl"), "2026-07-28", "sess-1", "msg-1", 500)
+
+	fake := newFakeCarbonLedger(t, mustCarbonPayload(t, "2026-07-25", "2026-07-27", testCarbonSource, 42))
+	ts := httptest.NewServer(fake.handler())
+	defer ts.Close()
+	loginTo(t, ts.URL, "vicky@keymail.dev")
+
+	buf := captureStdout(t)
+	runLedgerCarbonAccrue([]string{
+		"-app", "platform", "-account", apiTestAccount,
+		"-transcripts", dir, "-to", "2026-07-28", "-yes",
+	})
+	out := buf.String()
+
+	if len(fake.appended) != 1 {
+		t.Fatalf("appended %d entries, want 1: %v", len(fake.appended), fake.appended)
+	}
+	var got carbon.Payload
+	if err := json.Unmarshal([]byte(fake.appended[0]), &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.PeriodStart != "2026-07-28" || got.PeriodEnd != "2026-07-28" {
+		t.Fatalf("appended period = %s..%s, want 2026-07-28..2026-07-28 (the day after the watermark's 2026-07-27)", got.PeriodStart, got.PeriodEnd)
+	}
+	if !strings.Contains(out, "appended carbon 2026-07-28..2026-07-28") {
+		t.Fatalf("stdout = %q, want the appended summary line", out)
+	}
+}
+
+// TestCarbonAccrueIgnoresAnotherSourcesWatermark: a period published by a
+// DIFFERENT source must never move THIS source's watermark, and must never
+// trigger the overlap refusal either — ruling 5, and "Periods ignores other
+// sources" from plan step 5. At genesis for this source, period_start falls
+// back to the earliest local transcript day regardless of what another
+// source already published, and the other source's period is seeded to
+// OVERLAP that day, so a leak into either check would fail this test.
+func TestCarbonAccrueIgnoresAnotherSourcesWatermark(t *testing.T) {
+	useTempCredentials(t)
+	clearDeploymentEnv(t)
+	setCarbonSourceEnv(t)
+
+	dir := t.TempDir()
+	writeCarbonTranscriptLine(t, filepath.Join(dir, "proj", "s1.jsonl"), "2026-07-20", "sess-1", "msg-1", 700)
+
+	// A different source's period, deliberately OVERLAPPING the window this
+	// run is about to propose (2026-07-20..2026-07-20) — proving two things
+	// at once: if it leaked into this source's watermark, period_start
+	// would come out after 2026-07-20 and the run would find nothing to
+	// accrue; if it leaked into the overlap refusal (step 5), the run would
+	// log.Fatal instead of appending. Neither may happen — Periods() only
+	// ever returns THIS source's own periods.
+	fake := newFakeCarbonLedger(t, mustCarbonPayload(t, "2026-07-19", "2026-07-21", "bea-foraging", 99))
+	ts := httptest.NewServer(fake.handler())
+	defer ts.Close()
+	loginTo(t, ts.URL, "vicky@keymail.dev")
+
+	buf := captureStdout(t)
+	runLedgerCarbonAccrue([]string{
+		"-app", "platform", "-account", apiTestAccount,
+		"-transcripts", dir, "-to", "2026-07-20", "-yes",
+	})
+	out := buf.String()
+
+	if len(fake.appended) != 1 {
+		t.Fatalf("appended %d entries, want 1: %v", len(fake.appended), fake.appended)
+	}
+	var got carbon.Payload
+	if err := json.Unmarshal([]byte(fake.appended[0]), &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.PeriodStart != "2026-07-20" {
+		t.Fatalf("appended period_start = %s, want 2026-07-20 (the earliest local transcript day, ignoring the other source's later watermark)", got.PeriodStart)
+	}
+	if !strings.Contains(out, "appended carbon 2026-07-20..2026-07-20") {
+		t.Fatalf("stdout = %q, want the appended summary line", out)
+	}
+}
+
+// TestCarbonAccrueRefusesOverlappingPeriod: a proposed period intersecting
+// one this source already published is refused, naming both periods — and
+// the refusal happens BEFORE any transcript scanning (an unreachable
+// -transcripts path here must not matter).
+func TestCarbonAccrueRefusesOverlappingPeriod(t *testing.T) {
+	if os.Getenv("CARLOS_TEST_LEDGER_CARBON_OVERLAP") == "1" {
+		useTempCredentials(t)
+		clearDeploymentEnv(t)
+		setCarbonSourceEnv(t)
+
+		fake := newFakeCarbonLedger(t, mustCarbonPayload(t, "2026-07-25", "2026-07-27", testCarbonSource, 42))
+		ts := httptest.NewServer(fake.handler())
+		defer ts.Close()
+		loginTo(t, ts.URL, "vicky@keymail.dev")
+
+		runLedgerCarbonAccrue([]string{
+			"-app", "platform", "-account", apiTestAccount,
+			"-transcripts", filepath.Join(t.TempDir(), "does-not-exist"),
+			"-from", "2026-07-26", "-to", "2026-07-28", "-yes",
+		})
+		return
+	}
+
+	cmd := exec.Command(os.Args[0], "-test.run=TestCarbonAccrueRefusesOverlappingPeriod", "-test.v")
+	cmd.Env = append(os.Environ(), "CARLOS_TEST_LEDGER_CARBON_OVERLAP=1")
+	out, err := cmd.CombinedOutput()
+	if err == nil {
+		t.Fatalf("overlapping accrue succeeded; output:\n%s", out)
+	}
+	want := "refusing to append 2026-07-26..2026-07-28: it overlaps 2026-07-25..2026-07-27 already published by this source (ada-stargazing)"
+	if !strings.Contains(string(out), want) {
+		t.Fatalf("output = %s, want it to contain %q", out, want)
+	}
+}
+
+// TestCarbonAccrueNothingToAccrueExitsClean: when the auto-computed
+// period_start lands after period_end, the run says so and exits 0 —
+// appending nothing and never touching local transcripts (an unreachable
+// -transcripts path here must not matter either).
+func TestCarbonAccrueNothingToAccrueExitsClean(t *testing.T) {
+	useTempCredentials(t)
+	clearDeploymentEnv(t)
+	setCarbonSourceEnv(t)
+
+	fake := newFakeCarbonLedger(t, mustCarbonPayload(t, "2026-07-01", "2026-07-05", testCarbonSource, 42))
+	ts := httptest.NewServer(fake.handler())
+	defer ts.Close()
+	loginTo(t, ts.URL, "vicky@keymail.dev")
+
+	buf := captureStdout(t)
+	runLedgerCarbonAccrue([]string{
+		"-app", "platform", "-account", apiTestAccount,
+		"-transcripts", filepath.Join(t.TempDir(), "does-not-exist"),
+		"-to", "2026-07-05", "-yes",
+	})
+	out := buf.String()
+
+	if len(fake.appended) != 0 {
+		t.Fatalf("append door called when nothing was pending: %v", fake.appended)
+	}
+	if !strings.Contains(out, "nothing to accrue — this source's chain is current through 2026-07-05") {
+		t.Fatalf("stdout = %q, want the nothing-to-accrue line naming 2026-07-05", out)
+	}
+}
+
+// TestCarbonAccrueRefusesUnaccountableChainEntry: an entry that doesn't
+// parse as a carbon row is a hard error naming the key — all-or-nothing
+// chain accounting, and it fires at the chain-scan step, before -from/-to
+// or transcripts are even considered.
+func TestCarbonAccrueRefusesUnaccountableChainEntry(t *testing.T) {
+	if os.Getenv("CARLOS_TEST_LEDGER_CARBON_BADENTRY") == "1" {
+		useTempCredentials(t)
+		clearDeploymentEnv(t)
+		setCarbonSourceEnv(t)
+
+		fake := newFakeCarbonLedger(t, json.RawMessage(`{"not":"a carbon row"}`))
+		ts := httptest.NewServer(fake.handler())
+		defer ts.Close()
+		loginTo(t, ts.URL, "vicky@keymail.dev")
+
+		runLedgerCarbonAccrue([]string{
+			"-app", "platform", "-account", apiTestAccount,
+			"-transcripts", filepath.Join(t.TempDir(), "does-not-exist"), "-yes",
+		})
+		return
+	}
+
+	cmd := exec.Command(os.Args[0], "-test.run=TestCarbonAccrueRefusesUnaccountableChainEntry", "-test.v")
+	cmd.Env = append(os.Environ(), "CARLOS_TEST_LEDGER_CARBON_BADENTRY=1")
+	out, err := cmd.CombinedOutput()
+	if err == nil {
+		t.Fatalf("accrue over an unaccountable chain entry succeeded; output:\n%s", out)
+	}
+	if !strings.Contains(string(out), "is not a carbon row this tool can account for") {
+		t.Fatalf("output = %s, want the unaccountable-entry refusal", out)
+	}
+}
+
+// TestCarbonAccrueWarnsWhenTranscriptsWerePruned: when this source's
+// watermark is older than the oldest transcript still on the machine, the
+// gap between them is printed loudly — the days in between are gone and can
+// only be published with -extrapolated.
+func TestCarbonAccrueWarnsWhenTranscriptsWerePruned(t *testing.T) {
+	useTempCredentials(t)
+	clearDeploymentEnv(t)
+	setCarbonSourceEnv(t)
+
+	dir := t.TempDir()
+	// Only a 2026-07-10 transcript survives; the watermark resumes at
+	// 2026-07-06 (the day after the seeded period's 2026-07-05), so
+	// 2026-07-06..2026-07-09 is a gap this machine can no longer see.
+	writeCarbonTranscriptLine(t, filepath.Join(dir, "proj", "s1.jsonl"), "2026-07-10", "sess-1", "msg-1", 300)
+
+	fake := newFakeCarbonLedger(t, mustCarbonPayload(t, "2026-07-01", "2026-07-05", testCarbonSource, 42))
+	ts := httptest.NewServer(fake.handler())
+	defer ts.Close()
+	loginTo(t, ts.URL, "vicky@keymail.dev")
+
+	buf := captureStdout(t)
+	runLedgerCarbonAccrue([]string{
+		"-app", "platform", "-account", apiTestAccount,
+		"-transcripts", dir, "-to", "2026-07-10", "-yes",
+	})
+	out := buf.String()
+
+	want := "warning: this source's chain is current through 2026-07-05, but the oldest transcript still on this machine is 2026-07-10 — the days between are gone from here and can only be published with -extrapolated"
+	if !strings.Contains(out, want) {
+		t.Fatalf("stdout = %q, want it to contain %q", out, want)
+	}
+	if len(fake.appended) != 1 {
+		t.Fatalf("appended %d entries, want 1 (the warning does not stop the run): %v", len(fake.appended), fake.appended)
+	}
+}
+
+// TestCarbonAccrueExtrapolatedRequiresNote: an -extrapolated row with no
+// note (or a blank one) is refused — an estimate with no stated method is a
+// number pretending to be a measurement.
+func TestCarbonAccrueExtrapolatedRequiresNote(t *testing.T) {
+	if os.Getenv("CARLOS_TEST_LEDGER_CARBON_EXTRAPOLATED_NOTE") == "1" {
+		useTempCredentials(t)
+		clearDeploymentEnv(t)
+		setCarbonSourceEnv(t)
+
+		row := filepath.Join(t.TempDir(), "row.json")
+		if err := os.WriteFile(row, []byte(`{"period_start":"2026-07-01","period_end":"2026-07-02","sessions":1,"output_tokens":10,"fresh_input_tokens":1,"cache_read_tokens":1,"note":"   "}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		runLedgerCarbonAccrue([]string{
+			"-app", "platform", "-account", apiTestAccount, "-extrapolated", row, "-yes",
+		})
+		return
+	}
+
+	cmd := exec.Command(os.Args[0], "-test.run=TestCarbonAccrueExtrapolatedRequiresNote", "-test.v")
+	cmd.Env = append(os.Environ(), "CARLOS_TEST_LEDGER_CARBON_EXTRAPOLATED_NOTE=1")
+	out, err := cmd.CombinedOutput()
+	if err == nil {
+		t.Fatalf("-extrapolated with a blank note succeeded; output:\n%s", out)
+	}
+	if !strings.Contains(string(out), "note is required and must be non-empty") {
+		t.Fatalf("output = %s, want the required-note refusal", out)
+	}
+}
+
+// TestCarbonAccrueExtrapolatedRejectsUnknownField: the -extrapolated row is
+// a strict parse (DisallowUnknownFields) — a typo'd key is the operator's
+// mistake to see, not a silently-ignored field.
+func TestCarbonAccrueExtrapolatedRejectsUnknownField(t *testing.T) {
+	if os.Getenv("CARLOS_TEST_LEDGER_CARBON_EXTRAPOLATED_UNKNOWN") == "1" {
+		useTempCredentials(t)
+		clearDeploymentEnv(t)
+		setCarbonSourceEnv(t)
+
+		row := filepath.Join(t.TempDir(), "row.json")
+		if err := os.WriteFile(row, []byte(`{"period_start":"2026-07-01","period_end":"2026-07-02","sessions":1,"output_tokens":10,"fresh_input_tokens":1,"cache_read_tokens":1,"note":"backfilled by hand","basis":"measured"}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		runLedgerCarbonAccrue([]string{
+			"-app", "platform", "-account", apiTestAccount, "-extrapolated", row, "-yes",
+		})
+		return
+	}
+
+	cmd := exec.Command(os.Args[0], "-test.run=TestCarbonAccrueExtrapolatedRejectsUnknownField", "-test.v")
+	cmd.Env = append(os.Environ(), "CARLOS_TEST_LEDGER_CARBON_EXTRAPOLATED_UNKNOWN=1")
+	out, err := cmd.CombinedOutput()
+	if err == nil {
+		t.Fatalf("-extrapolated with an unknown field succeeded; output:\n%s", out)
+	}
+	if !strings.Contains(string(out), "not a valid extrapolated row") {
+		t.Fatalf("output = %s, want the strict-parse refusal", out)
+	}
+}
+
+// TestCarbonAccrueGeneratesSourceLabelOnce: with no -source and no
+// $CARLOS_LEDGER_SOURCE, the first run generates the salt file and the
+// second run reuses it — the same label both times.
+func TestCarbonAccrueGeneratesSourceLabelOnce(t *testing.T) {
+	useTempCredentials(t)
+	clearDeploymentEnv(t)
+	saltFile := filepath.Join(t.TempDir(), "ledger-source")
+	t.Setenv("CARLOS_LEDGER_SOURCE_FILE", saltFile)
+	t.Setenv("CARLOS_LEDGER_SOURCE", "")
+
+	fake := newFakeCarbonLedger(t)
+	ts := httptest.NewServer(fake.handler())
+	defer ts.Close()
+	loginTo(t, ts.URL, "vicky@keymail.dev")
+
+	if _, err := os.Stat(saltFile); err == nil {
+		t.Fatal("salt file already exists before the first run")
+	}
+
+	emptyTranscripts := t.TempDir()
+
+	buf1 := captureStdout(t)
+	runLedgerCarbonAccrue([]string{
+		"-app", "platform", "-account", apiTestAccount,
+		"-transcripts", emptyTranscripts,
+		"-from", "2026-07-01", "-to", "2026-07-01", "-dry-run",
+	})
+	out1 := buf1.String()
+
+	first, err := os.ReadFile(saltFile)
+	if err != nil {
+		t.Fatalf("salt file was not created by the first run: %v", err)
+	}
+
+	buf2 := captureStdout(t)
+	runLedgerCarbonAccrue([]string{
+		"-app", "platform", "-account", apiTestAccount,
+		"-transcripts", emptyTranscripts,
+		"-from", "2026-07-01", "-to", "2026-07-01", "-dry-run",
+	})
+	out2 := buf2.String()
+
+	second, err := os.ReadFile(saltFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(first) != string(second) {
+		t.Fatalf("salt file changed between runs: %q vs %q", first, second)
+	}
+
+	line1 := firstLine(out1, "source: ")
+	line2 := firstLine(out2, "source: ")
+	if line1 == "" || line1 != line2 {
+		t.Fatalf("source label differs across runs: run 1 = %q, run 2 = %q", out1, out2)
+	}
+}
+
+// firstLine returns the first line of s that starts with prefix, or "".
+func firstLine(s, prefix string) string {
+	for _, line := range strings.Split(s, "\n") {
+		if strings.HasPrefix(line, prefix) {
+			return line
+		}
+	}
+	return ""
+}
+
+// TestRunLedgerCarbonAccrueRefusesInvalidSourceFlag: -source is checked
+// against the same name-pair shape $CARLOS_LEDGER_SOURCE already gets
+// (carbon.ValidSourceLabel) — a typo must be refused here, at step 1,
+// rather than silently accepted as a brand-new source with no overlap
+// protection of its own (it would otherwise only ever meet Payload's laxer
+// wire-shape allowlist). Two malformed shapes: a character labelRe forbids,
+// and a single word with no hyphen.
+func TestRunLedgerCarbonAccrueRefusesInvalidSourceFlag(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		bad  string
+	}{
+		{"badchar", "not_valid!"},
+		{"nohyphen", "foo"},
+	} {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			envVar := "CARLOS_TEST_LEDGER_CARBON_BAD_SOURCE_" + tc.name
+			if os.Getenv(envVar) == "1" {
+				useTempCredentials(t)
+				clearDeploymentEnv(t)
+				t.Setenv("CARLOS_LEDGER_SOURCE_FILE", filepath.Join(t.TempDir(), "ledger-source"))
+				t.Setenv("CARLOS_LEDGER_SOURCE", "")
+
+				runLedgerCarbonAccrue([]string{"-app", "platform", "-source", tc.bad, "-dry-run"})
+				return
+			}
+
+			cmd := exec.Command(os.Args[0], "-test.run=TestRunLedgerCarbonAccrueRefusesInvalidSourceFlag/"+tc.name, "-test.v")
+			cmd.Env = append(os.Environ(), envVar+"=1")
+			out, err := cmd.CombinedOutput()
+			if err == nil {
+				t.Fatalf("-source %q succeeded; output:\n%s", tc.bad, out)
+			}
+			if !strings.Contains(string(out), "is not a name-pair label like ada-stargazing") {
+				t.Fatalf("output = %s, want the invalid -source refusal", out)
+			}
+		})
+	}
+}
+
+// TestCarbonAccrueScanStartsFromResolvedPeriodStart: a routine watermark-
+// continuation run must scan from period_start's own day, not from the
+// zero Time — otherwise every accrual re-reads the machine's whole local
+// transcript archive, which is both wasted work and what makes
+// MaxTranscriptFiles reachable by archive size rather than by anything the
+// accrual actually needed.
+//
+// Proven behaviorally: "stale.jsonl" carries a message TIMESTAMPED inside
+// the proposed period (2026-07-06) but its file MTIME is stamped a month
+// earlier. ScanTranscripts skips a file by mtime BEFORE ever reading it, so
+// if the scan's `from` really is period_start (not zero), this file's 9999
+// tokens must never reach the sum — only "recent.jsonl"'s 500 should.
+func TestCarbonAccrueScanStartsFromResolvedPeriodStart(t *testing.T) {
+	useTempCredentials(t)
+	clearDeploymentEnv(t)
+	setCarbonSourceEnv(t)
+
+	dir := t.TempDir()
+	recent := filepath.Join(dir, "proj", "recent.jsonl")
+	writeCarbonTranscriptLine(t, recent, "2026-07-06", "sess-recent", "msg-recent", 500)
+
+	stale := filepath.Join(dir, "proj", "stale.jsonl")
+	writeCarbonTranscriptLine(t, stale, "2026-07-06", "sess-stale", "msg-stale", 9999)
+	oldMtime := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)
+	if err := os.Chtimes(stale, oldMtime, oldMtime); err != nil {
+		t.Fatal(err)
+	}
+
+	fake := newFakeCarbonLedger(t, mustCarbonPayload(t, "2026-07-01", "2026-07-05", testCarbonSource, 42))
+	ts := httptest.NewServer(fake.handler())
+	defer ts.Close()
+	loginTo(t, ts.URL, "vicky@keymail.dev")
+
+	buf := captureStdout(t)
+	runLedgerCarbonAccrue([]string{
+		"-app", "platform", "-account", apiTestAccount,
+		"-transcripts", dir, "-to", "2026-07-06", "-yes",
+	})
+	_ = buf.String()
+
+	if len(fake.appended) != 1 {
+		t.Fatalf("appended %d entries, want 1: %v", len(fake.appended), fake.appended)
+	}
+	var got carbon.Payload
+	if err := json.Unmarshal([]byte(fake.appended[0]), &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.OutputTokens != 500 {
+		t.Fatalf("appended output_tokens = %d, want 500 — the stale-mtime file (9999 tokens) should have been skipped by the scan's from bound before it was ever read, not merely filtered after reading", got.OutputTokens)
+	}
+}
+
+// TestCarbonAccrueRefusesMalformedFromBeforeNothingToAccrue pins the
+// 596e209 self-review fix: "-from banana" sorts lexicographically AFTER a
+// normal YYYY-MM-DD period_end ('b' > '2' in ASCII), so before that fix it
+// would trip the periodStart > periodEnd comparison first and be silently
+// misreported as "nothing to accrue" rather than refused as malformed.
+func TestCarbonAccrueRefusesMalformedFromBeforeNothingToAccrue(t *testing.T) {
+	if os.Getenv("CARLOS_TEST_LEDGER_CARBON_BAD_FROM") == "1" {
+		useTempCredentials(t)
+		clearDeploymentEnv(t)
+		setCarbonSourceEnv(t)
+
+		fake := newFakeCarbonLedger(t)
+		ts := httptest.NewServer(fake.handler())
+		defer ts.Close()
+		loginTo(t, ts.URL, "vicky@keymail.dev")
+
+		runLedgerCarbonAccrue([]string{
+			"-app", "platform", "-account", apiTestAccount,
+			"-transcripts", filepath.Join(t.TempDir(), "does-not-exist"),
+			"-from", "banana", "-to", "2026-07-05", "-yes",
+		})
+		return
+	}
+
+	cmd := exec.Command(os.Args[0], "-test.run=TestCarbonAccrueRefusesMalformedFromBeforeNothingToAccrue", "-test.v")
+	cmd.Env = append(os.Environ(), "CARLOS_TEST_LEDGER_CARBON_BAD_FROM=1")
+	out, err := cmd.CombinedOutput()
+	if err == nil {
+		t.Fatalf("-from banana succeeded; output:\n%s", out)
+	}
+	if strings.Contains(string(out), "nothing to accrue") {
+		t.Fatalf("output = %s, want a format refusal, not the nothing-to-accrue message", out)
+	}
+	if !strings.Contains(string(out), "not a YYYY-MM-DD UTC day") {
+		t.Fatalf("output = %s, want the malformed-date refusal", out)
+	}
+}
+
+// ---- Task 5: carlos ledger contributors accrue ----
+
+// loginFromArgs pulls the login a `gh api users/<login> --jq ...` call
+// named, out of the args GH.User builds — the fake Run functions below use
+// it so a users/ response echoes back the login it was asked about.
+func loginFromArgs(args []string) string {
+	for _, a := range args {
+		if strings.HasPrefix(a, "users/") {
+			return strings.TrimPrefix(a, "users/")
+		}
+	}
+	return ""
+}
+
+// fakeContributorsRun answers contributors' two gh call shapes — a commits
+// page and a user profile — from a small, fixed fixture: one login
+// (paulca) with two commits, one plain and one carrying a Claude Fable 5
+// AI trailer. This is the SAME shape contributorsFixtureRows() below
+// documents as what Aggregate produces from it, so a test can seed a fake
+// chain's head with exactly what a fresh collect against this fixture will
+// produce.
+func fakeContributorsRun(t *testing.T) func(ctx context.Context, args ...string) ([]byte, error) {
+	t.Helper()
+	return func(ctx context.Context, args ...string) ([]byte, error) {
+		joined := strings.Join(args, " ")
+		switch {
+		case strings.Contains(joined, "/commits?"):
+			return []byte(
+				`{"sha":"c1","login":"paulca","bot":false,"trailers":[]}` + "\n" +
+					`{"sha":"c2","login":"paulca","bot":false,"trailers":["Co-Authored-By: Claude Fable 5 <noreply@anthropic.com>"]}` + "\n",
+			), nil
+		case strings.Contains(joined, "users/"):
+			login := loginFromArgs(args)
+			return []byte(fmt.Sprintf(
+				`{"login":%q,"name":"Paul Campbell","bio":"builds things","html_url":"https://github.com/paulca","avatar_url":"https://avatars.githubusercontent.com/u/1"}`,
+				login)), nil
+		}
+		return nil, fmt.Errorf("fakeContributorsRun: unexpected args %v", args)
+	}
+}
+
+// contributorsFixtureRows is exactly what Aggregate produces from
+// fakeContributorsRun's fixture over -repos acme/demo: gh:paulca counted
+// once per commit (2), ai:claude-fable-5 counted once (the trailer appears
+// on one of the two commits) — sorted commits desc, matching Aggregate's
+// own published order.
+func contributorsFixtureRows() []contributors.Contributor {
+	return []contributors.Contributor{
+		{ID: "gh:paulca", Kind: "human", Name: "Paul Campbell", Bio: "builds things", Commits: 2,
+			URL: "https://github.com/paulca", Avatar: "https://avatars.githubusercontent.com/u/1"},
+		{ID: "ai:claude-fable-5", Kind: "ai", Name: "Claude Fable 5", Commits: 1, URL: contributors.DefaultAIURL},
+	}
+}
+
+// fakeContributorsOversizeRun answers the same two call shapes with 60
+// distinct human logins, each carrying a profile at every field's literal
+// structural cap — the SAME worst case
+// internal/ledger/contributors/contributors_test.go's own
+// TestBuildPayloadRefusesOversizePayload proves crosses ledger.MaxPayload
+// at 55 rows (Task 4's fix), not a second invented worst-case shape: this
+// fixture just drives that same shape through the real collector path
+// (gh Run -> Aggregate -> BuildPayload) instead of constructing a Payload
+// by hand.
+func fakeContributorsOversizeRun(t *testing.T) func(ctx context.Context, args ...string) ([]byte, error) {
+	t.Helper()
+	const n = 60
+	name := strings.Repeat("N", contributors.MaxName)
+	bio := strings.Repeat("B", contributors.MaxBio)
+	url := "https://" + strings.Repeat("u", contributors.MaxURL-len("https://"))
+	avatar := "https://" + strings.Repeat("a", contributors.MaxURL-len("https://"))
+	return func(ctx context.Context, args ...string) ([]byte, error) {
+		joined := strings.Join(args, " ")
+		switch {
+		case strings.Contains(joined, "/commits?"):
+			lines := make([]string, 0, n)
+			for i := 0; i < n; i++ {
+				lines = append(lines, fmt.Sprintf(`{"sha":"c%03d","login":"contrib%03d","bot":false,"trailers":[]}`, i, i))
+			}
+			return []byte(strings.Join(lines, "\n") + "\n"), nil
+		case strings.Contains(joined, "users/"):
+			login := loginFromArgs(args)
+			return []byte(fmt.Sprintf(`{"login":%q,"name":%q,"bio":%q,"html_url":%q,"avatar_url":%q}`,
+				login, name, bio, url, avatar)), nil
+		}
+		return nil, fmt.Errorf("fakeContributorsOversizeRun: unexpected args %v", args)
+	}
+}
+
+// stubContributorsGH swaps the newContributorsGH seam for one built on run,
+// so runLedgerContributorsAccrue never shells out to a real `gh` binary
+// during a test — newMilestonesGH's own reason.
+func stubContributorsGH(t *testing.T, run func(ctx context.Context, args ...string) ([]byte, error)) {
+	t.Helper()
+	orig := newContributorsGH
+	newContributorsGH = func() *contributors.GH {
+		return &contributors.GH{Run: run, MaxPerRepo: contributors.MaxCommitsPerRepo}
+	}
+	t.Cleanup(func() { newContributorsGH = orig })
+}
+
+// mustContributorsPayload builds and marshals a valid contributors payload
+// for seeding a fake chain's head in tests, failing the test on any
+// BuildPayload error — mustCarbonPayload's own shape.
+func mustContributorsPayload(t *testing.T, rows []contributors.Contributor, repos []string, since, now time.Time) json.RawMessage {
+	t.Helper()
+	p, err := contributors.BuildPayload(rows, repos, since, now)
+	if err != nil {
+		t.Fatalf("mustContributorsPayload: %v", err)
+	}
+	b, err := json.Marshal(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+// fakeContributorsLedger is a minimal, stateful in-memory contributors
+// chain — fakeCarbonLedger's own shape, but serving only the /entries door:
+// runLedgerContributorsAccrue never walks the whole chain (Architecture:
+// this feed dedups on "is this snapshot different from the head one"), so
+// it never calls /head either.
+type fakeContributorsLedger struct {
+	mu       sync.Mutex
+	entries  []ledger.Step
+	appended []string // raw payload JSON, one per successful append through the handler
+}
+
+func newFakeContributorsLedger(t *testing.T, seedPayloads ...json.RawMessage) *fakeContributorsLedger {
+	t.Helper()
+	f := &fakeContributorsLedger{}
+	for _, p := range seedPayloads {
+		f.appendRaw(p)
+	}
+	return f
+}
+
+func (f *fakeContributorsLedger) appendRaw(payload json.RawMessage) ledger.Step {
+	var prevKey, prevSHA string
+	if len(f.entries) > 0 {
+		last := f.entries[len(f.entries)-1]
+		prevKey, prevSHA = last.Key, last.SHA256
+	}
+	e := ledger.Entry{
+		Schema: ledger.Schema, Ledger: contributorsLedgerName, Writer: "vicky@keymail.dev",
+		TS: time.Now().UTC().Format(time.RFC3339), Payload: payload,
+		PrevKey: prevKey, PrevSHA256: prevSHA,
+	}
+	eb, _ := json.Marshal(e)
+	sha := ledger.SHA256Hex(eb)
+	key := ledger.EntryKey(apiTestAccount, "platform", contributorsLedgerName, e.TS, sha)
+	step := ledger.Step{Key: key, SHA256: sha, Entry: e}
+	f.entries = append(f.entries, step)
+	return step
+}
+
+func (f *fakeContributorsLedger) handler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /api/cli/apps/"+apiTestAccount+"/platform/ledgers/contributors/entries", func(w http.ResponseWriter, r *http.Request) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		if len(f.entries) == 0 {
+			http.NotFound(w, r)
+			return
+		}
+		limit := 1
+		if l := r.URL.Query().Get("limit"); l != "" {
+			if n, err := strconv.Atoi(l); err == nil && n > 0 {
+				limit = n
+			}
+		}
+		steps := make([]ledger.Step, 0, limit)
+		for i := len(f.entries) - 1; i >= 0 && len(steps) < limit; i-- {
+			steps = append(steps, f.entries[i])
+		}
+		json.NewEncoder(w).Encode(map[string]any{"entries": steps, "next": nil, "count": len(steps)})
+	})
+	mux.HandleFunc("POST /api/cli/apps/"+apiTestAccount+"/platform/ledgers/contributors/append", func(w http.ResponseWriter, r *http.Request) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		var body struct {
+			Payload json.RawMessage `json:"payload"`
+		}
+		b, _ := io.ReadAll(r.Body)
+		json.Unmarshal(b, &body)
+		f.appendRaw(body.Payload)
+		f.appended = append(f.appended, string(body.Payload))
+		json.NewEncoder(w).Encode(map[string]any{"count": len(f.entries), "sha256": f.entries[len(f.entries)-1].SHA256})
+	})
+	return mux
+}
+
+// TestRunLedgerContributorsAccrueRequiresApp: -app names which app's chain
+// this is, and there is no default — refused BEFORE resolving a session,
+// asserted in a subprocess for log.Fatal's own reason
+// (TestRunLedgerMilestonesAccrueRequiresApp).
+func TestRunLedgerContributorsAccrueRequiresApp(t *testing.T) {
+	if os.Getenv("CARLOS_TEST_LEDGER_CONTRIBUTORS_NO_APP") == "1" {
+		runLedgerContributorsAccrue([]string{"-overlay", ""})
+		return
+	}
+	cmd := exec.Command(os.Args[0], "-test.run=TestRunLedgerContributorsAccrueRequiresApp", "-test.v")
+	cmd.Env = append(os.Environ(), "CARLOS_TEST_LEDGER_CONTRIBUTORS_NO_APP=1")
+	out, err := cmd.CombinedOutput()
+	if err == nil {
+		t.Fatalf("contributors accrue with no -app succeeded; output:\n%s", out)
+	}
+	if !strings.Contains(string(out), "usage: carlos ledger contributors accrue -app") {
+		t.Fatalf("output = %s, want the usage line naming -app", out)
+	}
+	if strings.Contains(string(out), "carlos auth login") {
+		t.Fatalf("output = %s, want the -app refusal, not a session error", out)
+	}
+}
+
+// TestContributorsAccrueDryRunWritesNothing: -dry-run reads the head entry
+// and collects, but the append door must never be called.
+func TestContributorsAccrueDryRunWritesNothing(t *testing.T) {
+	useTempCredentials(t)
+	clearDeploymentEnv(t)
+	stubContributorsGH(t, fakeContributorsRun(t))
+
+	fake := newFakeContributorsLedger(t) // genesis: no head yet
+	ts := httptest.NewServer(fake.handler())
+	defer ts.Close()
+	loginTo(t, ts.URL, "vicky@keymail.dev")
+
+	buf := captureStdout(t)
+	runLedgerContributorsAccrue([]string{
+		"-app", "platform", "-account", apiTestAccount,
+		"-repos", "acme/demo", "-overlay", "", "-dry-run",
+	})
+	out := buf.String()
+
+	if len(fake.appended) != 0 {
+		t.Fatalf("append door called under -dry-run: %v", fake.appended)
+	}
+	if !strings.Contains(out, "would be appended") {
+		t.Fatalf("stdout = %q, want the dry-run summary line", out)
+	}
+	if !strings.Contains(out, "gh:paulca") {
+		t.Fatalf("stdout = %q, want the printed table to list gh:paulca", out)
+	}
+}
+
+// TestContributorsAccrueUnchangedSnapshotAppendsNothing: a head entry
+// carrying EXACTLY what a fresh collect would produce (ignoring
+// updated_at) must append nothing, and say so.
+func TestContributorsAccrueUnchangedSnapshotAppendsNothing(t *testing.T) {
+	useTempCredentials(t)
+	clearDeploymentEnv(t)
+	stubContributorsGH(t, fakeContributorsRun(t))
+
+	seed := mustContributorsPayload(t, contributorsFixtureRows(), []string{"acme/demo"}, time.Time{}, time.Now().Add(-time.Hour))
+	fake := newFakeContributorsLedger(t, seed)
+	ts := httptest.NewServer(fake.handler())
+	defer ts.Close()
+	loginTo(t, ts.URL, "vicky@keymail.dev")
+
+	buf := captureStdout(t)
+	runLedgerContributorsAccrue([]string{
+		"-app", "platform", "-account", apiTestAccount,
+		"-repos", "acme/demo", "-overlay", "", "-yes",
+	})
+	out := buf.String()
+
+	if len(fake.appended) != 0 {
+		t.Fatalf("append door called for an unchanged snapshot: %v", fake.appended)
+	}
+	if !strings.Contains(out, "contributors unchanged (2 contributors) — nothing appended") {
+		t.Fatalf("stdout = %q, want the unchanged message naming 2 contributors", out)
+	}
+}
+
+// TestContributorsAccrueForceAppendsUnchangedSnapshot: -force appends even
+// when the collected snapshot is unchanged from the head entry.
+func TestContributorsAccrueForceAppendsUnchangedSnapshot(t *testing.T) {
+	useTempCredentials(t)
+	clearDeploymentEnv(t)
+	stubContributorsGH(t, fakeContributorsRun(t))
+
+	seed := mustContributorsPayload(t, contributorsFixtureRows(), []string{"acme/demo"}, time.Time{}, time.Now().Add(-time.Hour))
+	fake := newFakeContributorsLedger(t, seed)
+	ts := httptest.NewServer(fake.handler())
+	defer ts.Close()
+	loginTo(t, ts.URL, "vicky@keymail.dev")
+
+	buf := captureStdout(t)
+	runLedgerContributorsAccrue([]string{
+		"-app", "platform", "-account", apiTestAccount,
+		"-repos", "acme/demo", "-overlay", "", "-yes", "-force",
+	})
+	out := buf.String()
+
+	if len(fake.appended) != 1 {
+		t.Fatalf("appended %d entries under -force, want 1: %v", len(fake.appended), fake.appended)
+	}
+	if strings.Contains(out, "unchanged") {
+		t.Fatalf("stdout = %q, want no unchanged message under -force", out)
+	}
+	if !strings.Contains(out, "appended 2 contributor") {
+		t.Fatalf("stdout = %q, want the appended summary line", out)
+	}
+}
+
+// TestContributorsAccrueAppendsOnCountChange: a head entry describing a
+// DIFFERENT snapshot must append the freshly collected one.
+func TestContributorsAccrueAppendsOnCountChange(t *testing.T) {
+	useTempCredentials(t)
+	clearDeploymentEnv(t)
+	stubContributorsGH(t, fakeContributorsRun(t))
+
+	oldRows := []contributors.Contributor{
+		{ID: "gh:someoneelse", Kind: "human", Name: "Someone Else", Commits: 5, URL: "https://github.com/someoneelse"},
+	}
+	seed := mustContributorsPayload(t, oldRows, []string{"acme/demo"}, time.Time{}, time.Now().Add(-time.Hour))
+	fake := newFakeContributorsLedger(t, seed)
+	ts := httptest.NewServer(fake.handler())
+	defer ts.Close()
+	loginTo(t, ts.URL, "vicky@keymail.dev")
+
+	buf := captureStdout(t)
+	runLedgerContributorsAccrue([]string{
+		"-app", "platform", "-account", apiTestAccount,
+		"-repos", "acme/demo", "-overlay", "", "-yes",
+	})
+	out := buf.String()
+
+	if len(fake.appended) != 1 {
+		t.Fatalf("appended %d entries, want 1: %v", len(fake.appended), fake.appended)
+	}
+	var got contributors.Payload
+	if err := json.Unmarshal([]byte(fake.appended[0]), &got); err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Contributors) != 2 {
+		t.Fatalf("appended Contributors = %d, want 2 (the fresh collect, not the old 1-row snapshot)", len(got.Contributors))
+	}
+	if !strings.Contains(out, "appended 2 contributor") {
+		t.Fatalf("stdout = %q, want the appended summary line", out)
+	}
+}
+
+// TestContributorsAccrueRefusesOversizePayloadLocally: a collected snapshot
+// whose marshalled bytes are at or over ledger.MaxPayload must be refused
+// LOCALLY, before any append reaches the console — asserted in a
+// subprocess so the process's own non-zero exit and refusal text are what
+// the test checks, matching TestRunLedgerMilestonesAccrueRefusesInvalidPendingBeforeAppending's
+// own pattern for a before-append refusal.
+func TestContributorsAccrueRefusesOversizePayloadLocally(t *testing.T) {
+	if os.Getenv("CARLOS_TEST_LEDGER_CONTRIBUTORS_OVERSIZE") == "1" {
+		useTempCredentials(t)
+		clearDeploymentEnv(t)
+		stubContributorsGH(t, fakeContributorsOversizeRun(t))
+
+		mux := http.NewServeMux()
+		mux.HandleFunc("GET /api/cli/apps/"+apiTestAccount+"/platform/ledgers/contributors/entries", func(w http.ResponseWriter, r *http.Request) {
+			http.NotFound(w, r) // genesis
+		})
+		mux.HandleFunc("POST /api/cli/apps/"+apiTestAccount+"/platform/ledgers/contributors/append", func(w http.ResponseWriter, r *http.Request) {
+			fmt.Println("APPEND CALLED — this must never happen")
+		})
+		ts := httptest.NewServer(mux)
+		defer ts.Close()
+		loginTo(t, ts.URL, "vicky@keymail.dev")
+
+		runLedgerContributorsAccrue([]string{
+			"-app", "platform", "-account", apiTestAccount,
+			"-repos", "acme/demo", "-overlay", "", "-yes",
+		})
+		return
+	}
+
+	cmd := exec.Command(os.Args[0], "-test.run=TestContributorsAccrueRefusesOversizePayloadLocally", "-test.v")
+	cmd.Env = append(os.Environ(), "CARLOS_TEST_LEDGER_CONTRIBUTORS_OVERSIZE=1")
+	out, err := cmd.CombinedOutput()
+	if err == nil {
+		t.Fatalf("accrue with an oversize collected snapshot succeeded; output:\n%s", out)
+	}
+	if strings.Contains(string(out), "APPEND CALLED") {
+		t.Fatalf("append door was called before the oversize refusal:\n%s", out)
+	}
+	// Pinned to the ledger cap itself (65536), not the bare substring
+	// "bytes" — several of BuildPayload's per-field errors also contain
+	// "bytes" (e.g. "name exceeds N bytes"), so a loose match could pass
+	// against the wrong refusal entirely. This is the exact phrase
+	// contributors.BuildPayload's own oversize error uses.
+	wantCap := fmt.Sprintf("%d byte ledger cap", ledger.MaxPayload)
+	if !strings.Contains(string(out), wantCap) {
+		t.Fatalf("output = %s, want BuildPayload's refusal to name the ledger cap (%q)", out, wantCap)
+	}
+	if !strings.Contains(string(out), "-since") || !strings.Contains(string(out), "hidden") {
+		t.Fatalf("output = %s, want the wrapped refusal to name the operator's levers (-since, hidden)", out)
+	}
+}
+
+// TestContributorsAccrueGenesisAppends: no head entry at all appends the
+// freshly collected snapshot.
+func TestContributorsAccrueGenesisAppends(t *testing.T) {
+	useTempCredentials(t)
+	clearDeploymentEnv(t)
+	stubContributorsGH(t, fakeContributorsRun(t))
+
+	fake := newFakeContributorsLedger(t) // genesis: no head yet
+	ts := httptest.NewServer(fake.handler())
+	defer ts.Close()
+	loginTo(t, ts.URL, "vicky@keymail.dev")
+
+	buf := captureStdout(t)
+	runLedgerContributorsAccrue([]string{
+		"-app", "platform", "-account", apiTestAccount,
+		"-repos", "acme/demo", "-overlay", "", "-yes",
+	})
+	out := buf.String()
+
+	if len(fake.appended) != 1 {
+		t.Fatalf("appended %d entries at genesis, want 1: %v", len(fake.appended), fake.appended)
+	}
+	var got contributors.Payload
+	if err := json.Unmarshal([]byte(fake.appended[0]), &got); err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Contributors) != 2 {
+		t.Fatalf("appended Contributors = %d, want 2 (gh:paulca, ai:claude-fable-5)", len(got.Contributors))
+	}
+	if !strings.Contains(out, "appended 2 contributor") {
+		t.Fatalf("stdout = %q, want the appended summary line", out)
+	}
+}
+
+// contributorsForeignHeadPayload is a head entry that does NOT parse as
+// this package's own Payload shape — the same situation a foreign payload
+// appended to the "contributors" ledger name via generic
+// `carlos ledger append`, or a future binary's stricter-shaped payload,
+// would produce. Unmarshalling it leaves every field at its zero value, so
+// Payload.Valid() refuses it on "empty repo" — a real, named failure, not
+// malformed JSON.
+var contributorsForeignHeadPayload = json.RawMessage(`{"totally":"different","shape":true}`)
+
+// TestContributorsAccrueRefusesUnparseableHeadEntry: WITHOUT -force, a head
+// entry that fails contributors.ParsePayload must hard-fail naming the
+// problem — never silently treated as genesis, which would republish over
+// whatever the foreign entry actually was.
+func TestContributorsAccrueRefusesUnparseableHeadEntry(t *testing.T) {
+	if os.Getenv("CARLOS_TEST_LEDGER_CONTRIBUTORS_BAD_HEAD") == "1" {
+		useTempCredentials(t)
+		clearDeploymentEnv(t)
+		stubContributorsGH(t, fakeContributorsRun(t))
+
+		fake := newFakeContributorsLedger(t, contributorsForeignHeadPayload)
+		ts := httptest.NewServer(fake.handler())
+		defer ts.Close()
+		loginTo(t, ts.URL, "vicky@keymail.dev")
+
+		runLedgerContributorsAccrue([]string{
+			"-app", "platform", "-account", apiTestAccount,
+			"-repos", "acme/demo", "-overlay", "", "-yes",
+		})
+		return
+	}
+
+	cmd := exec.Command(os.Args[0], "-test.run=TestContributorsAccrueRefusesUnparseableHeadEntry", "-test.v")
+	cmd.Env = append(os.Environ(), "CARLOS_TEST_LEDGER_CONTRIBUTORS_BAD_HEAD=1")
+	out, err := cmd.CombinedOutput()
+	if err == nil {
+		t.Fatalf("accrue against an unparseable head entry succeeded without -force; output:\n%s", out)
+	}
+	if !strings.Contains(string(out), "head entry:") {
+		t.Fatalf("output = %s, want the refusal to name it as a head-entry problem", out)
+	}
+}
+
+// TestContributorsAccrueForceRescuesUnparseableHeadEntry: the review fix —
+// -force must rescue an accrual whose head entry doesn't parse, by
+// skipping the peek entirely (not just ignoring its result), since without
+// this the same head entry that -force is meant to work around would have
+// already Fatal'd before -force's own check was ever reached.
+func TestContributorsAccrueForceRescuesUnparseableHeadEntry(t *testing.T) {
+	useTempCredentials(t)
+	clearDeploymentEnv(t)
+	stubContributorsGH(t, fakeContributorsRun(t))
+
+	fake := newFakeContributorsLedger(t, contributorsForeignHeadPayload)
+	ts := httptest.NewServer(fake.handler())
+	defer ts.Close()
+	loginTo(t, ts.URL, "vicky@keymail.dev")
+
+	buf := captureStdout(t)
+	runLedgerContributorsAccrue([]string{
+		"-app", "platform", "-account", apiTestAccount,
+		"-repos", "acme/demo", "-overlay", "", "-yes", "-force",
+	})
+	out := buf.String()
+
+	if len(fake.appended) != 1 {
+		t.Fatalf("appended %d entries under -force against an unparseable head, want 1: %v", len(fake.appended), fake.appended)
+	}
+	if !strings.Contains(out, "appended 2 contributor") {
+		t.Fatalf("stdout = %q, want the appended summary line", out)
+	}
+}
+
+// TestLedgerUsageListsContributors: the usage text is the only discovery
+// surface a verb has, and a sub-verb missing from it is a sub-verb nobody
+// finds.
+func TestLedgerUsageListsContributors(t *testing.T) {
+	if !strings.Contains(ledgerUsage, "contributors accrue") {
+		t.Fatalf("ledgerUsage does not list the contributors sub-verb:\n%s", ledgerUsage)
+	}
+}
+
+// ---- carlos ledger check ---------------------------------------------
+
+// TestRunLedgerCheckExitsNonZeroWhenOwed: a local transcript day with usage
+// that no chain entry covers is real owed work — check must exit non-zero,
+// with the carbon line in the printed table.
+func TestRunLedgerCheckExitsNonZeroWhenOwed(t *testing.T) {
+	if os.Getenv("CARLOS_TEST_LEDGER_CHECK_OWED") == "1" {
+		useTempCredentials(t)
+		clearDeploymentEnv(t)
+		setCarbonSourceEnv(t)
+
+		dir := t.TempDir()
+		yesterday := time.Now().UTC().AddDate(0, 0, -1).Format("2006-01-02")
+		writeCarbonTranscriptLine(t, filepath.Join(dir, "proj", "s1.jsonl"), yesterday, "sess-1", "msg-1", 1000)
+
+		// An empty mux: both ledgers 404 on every request, which is genesis
+		// for both — carbon has no published periods at all, so yesterday's
+		// local usage is unaccrued, and contributors has no head to compare
+		// against (n/a, never owed on its own).
+		ts := httptest.NewServer(http.NewServeMux())
+		defer ts.Close()
+		loginTo(t, ts.URL, "vicky@keymail.dev")
+
+		runLedgerCheck([]string{"-app", "platform", "-account", apiTestAccount, "-transcripts", dir})
+		return
+	}
+
+	cmd := exec.Command(os.Args[0], "-test.run=TestRunLedgerCheckExitsNonZeroWhenOwed", "-test.v")
+	cmd.Env = append(os.Environ(), "CARLOS_TEST_LEDGER_CHECK_OWED=1")
+	out, err := cmd.CombinedOutput()
+	if err == nil {
+		t.Fatalf("check with an unaccrued transcript day exited 0; output:\n%s", out)
+	}
+	if !strings.Contains(string(out), "carbon") {
+		t.Fatalf("output = %s, want the carbon line", out)
+	}
+	if !strings.Contains(string(out), "unaccrued") {
+		t.Fatalf("output = %s, want it to name the unaccrued day(s)", out)
+	}
+}
+
+// TestRunLedgerCheckCleanExitsZero: no local transcript usage at all means
+// nothing is owed regardless of what either chain holds — clean, exit 0.
+func TestRunLedgerCheckCleanExitsZero(t *testing.T) {
+	if os.Getenv("CARLOS_TEST_LEDGER_CHECK_CLEAN") == "1" {
+		useTempCredentials(t)
+		clearDeploymentEnv(t)
+		setCarbonSourceEnv(t)
+
+		dir := t.TempDir() // exists, empty — no local transcript usage at all
+
+		ts := httptest.NewServer(http.NewServeMux())
+		defer ts.Close()
+		loginTo(t, ts.URL, "vicky@keymail.dev")
+
+		runLedgerCheck([]string{"-app", "platform", "-account", apiTestAccount, "-transcripts", dir})
+		return
+	}
+
+	cmd := exec.Command(os.Args[0], "-test.run=TestRunLedgerCheckCleanExitsZero", "-test.v")
+	cmd.Env = append(os.Environ(), "CARLOS_TEST_LEDGER_CHECK_CLEAN=1")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("clean check exited non-zero (%v); output:\n%s", err, out)
+	}
+	if !strings.Contains(string(out), "carbon") {
+		t.Fatalf("output = %s, want the carbon line", out)
+	}
+}
+
+// TestRunLedgerCheckUnknownChainExitsZero: neither a chain that failed
+// verification, an unreachable console, nor a missing console session may
+// ever set the exit code — ruling 21, "unknown is never owed" — but each
+// must render its line unknown, with a reason distinguishing corruption from
+// an unreachable console (the carried review note from Task 1).
+func TestRunLedgerCheckUnknownChainExitsZero(t *testing.T) {
+	if kase := os.Getenv("CARLOS_TEST_LEDGER_CHECK_UNKNOWN"); kase != "" {
+		clearDeploymentEnv(t)
+		switch kase {
+		case "corruption":
+			useTempCredentials(t)
+			setCarbonSourceEnv(t)
+			mux := http.NewServeMux()
+			mux.HandleFunc("GET /api/cli/apps/"+apiTestAccount+"/platform/ledgers/carbon/head", func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(http.StatusInternalServerError)
+				json.NewEncoder(w).Encode(map[string]string{"error": chainVerificationFailedMsg})
+			})
+			ts := httptest.NewServer(mux)
+			defer ts.Close()
+			loginTo(t, ts.URL, "vicky@keymail.dev")
+			runLedgerCheck([]string{"-app", "platform", "-account", apiTestAccount, "-json"})
+		case "network":
+			useTempCredentials(t)
+			setCarbonSourceEnv(t)
+			ts := httptest.NewServer(http.NewServeMux())
+			loginTo(t, ts.URL, "vicky@keymail.dev")
+			ts.Close() // credential now names an address nothing is listening on
+			runLedgerCheck([]string{"-app", "platform", "-account", apiTestAccount, "-json"})
+		case "nosession":
+			// clearDeploymentEnv above plus a fresh, empty credentials file:
+			// no console session at all.
+			useTempCredentials(t)
+			runLedgerCheck([]string{"-app", "platform", "-account", apiTestAccount, "-json"})
+		case "nosourcelabel":
+			// MINOR 2 (review): pin check's purity at the wiring, not just in
+			// carbon's own package tests — CARLOS_LEDGER_SOURCE unset and a
+			// salt path that does not exist yet must still not exist after
+			// runLedgerCheck returns. t.Fatal here fails INSIDE this
+			// subprocess, which the parent below observes as a non-zero
+			// exit — exactly the same signal an unmet exit-0 expectation
+			// would give, so no separate marker plumbing is needed.
+			useTempCredentials(t)
+			saltPath := filepath.Join(t.TempDir(), "ledger-source")
+			t.Setenv("CARLOS_LEDGER_SOURCE_FILE", saltPath)
+			t.Setenv("CARLOS_LEDGER_SOURCE", "")
+			ts := httptest.NewServer(http.NewServeMux())
+			defer ts.Close()
+			loginTo(t, ts.URL, "vicky@keymail.dev")
+			runLedgerCheck([]string{"-app", "platform", "-account", apiTestAccount, "-json"})
+			if _, err := os.Stat(saltPath); !os.IsNotExist(err) {
+				t.Fatalf("runLedgerCheck created a salt file at %s — check must only ever read, never mutate", saltPath)
+			}
+		default:
+			t.Fatalf("unknown case %q", kase)
+		}
+		return
+	}
+
+	wantDetail := map[string]string{
+		"corruption":    "chain failed verification",
+		"network":       "console unreachable",
+		"nosession":     "no deployment target configured",
+		"nosourcelabel": "no source label yet",
+	}
+	for _, kase := range []string{"corruption", "network", "nosession", "nosourcelabel"} {
+		t.Run(kase, func(t *testing.T) {
+			cmd := exec.Command(os.Args[0], "-test.run=TestRunLedgerCheckUnknownChainExitsZero", "-test.v")
+			cmd.Env = append(os.Environ(), "CARLOS_TEST_LEDGER_CHECK_UNKNOWN="+kase)
+			out, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("check case %s exited non-zero (%v); output:\n%s", kase, err, out)
+			}
+			if !strings.Contains(string(out), `"state":"unknown"`) {
+				t.Fatalf("output = %s, want an unknown line", out)
+			}
+			if !strings.Contains(string(out), wantDetail[kase]) {
+				t.Fatalf("output = %s, want the detail to mention %q", out, wantDetail[kase])
+			}
+			// Review fix: a substring match on "chain failed verification"
+			// alone cannot tell the ErrChain branch from the fallback one —
+			// "console unreachable: <the console's own body>" embeds that
+			// same phrase too, since the console body IS that sentence. The
+			// corruption case must show the ONE tail only checkUnknownDetail's
+			// ErrChain branch produces, and must NOT show the fallback's own
+			// distinguishing tail; the reverse holds for every other case.
+			switch kase {
+			case "corruption":
+				if !strings.Contains(string(out), "see console logs") {
+					t.Fatalf("output = %s, want the ErrChain-specific tail \"see console logs\"", out)
+				}
+				if strings.Contains(string(out), "console unreachable") {
+					t.Fatalf("output = %s, a chain-corruption line must not read as an unreachable console", out)
+				}
+			default:
+				if strings.Contains(string(out), "see console logs") {
+					t.Fatalf("output = %s, want the ErrChain-specific tail NOT present outside the corruption case", out)
+				}
+			}
+		})
+	}
+}
+
+// TestRunLedgerCheckJSONShape: -json emits {"lines":[{"ledger","state",
+// "detail"}, ...]} — the wire shape a script (or the SessionStart hook the
+// spec's /end-session skill installs) reads — and the exit-worthy report
+// underneath it is exactly what an owed carbon day plus an untouched
+// contributors chain should produce.
+func TestRunLedgerCheckJSONShape(t *testing.T) {
+	useTempCredentials(t)
+	clearDeploymentEnv(t)
+	setCarbonSourceEnv(t)
+
+	dir := t.TempDir()
+	yesterday := time.Now().UTC().AddDate(0, 0, -1).Format("2006-01-02")
+	writeCarbonTranscriptLine(t, filepath.Join(dir, "proj", "s1.jsonl"), yesterday, "sess-1", "msg-1", 1000)
+
+	ts := httptest.NewServer(http.NewServeMux())
+	defer ts.Close()
+	loginTo(t, ts.URL, "vicky@keymail.dev")
+
+	var exitCalled bool
+	var exitCode int
+	origExit := ledgerCheckExit
+	ledgerCheckExit = func(code int) { exitCalled = true; exitCode = code }
+	defer func() { ledgerCheckExit = origExit }()
+
+	buf := captureStdout(t)
+	runLedgerCheck([]string{"-app", "platform", "-account", apiTestAccount, "-transcripts", dir, "-json"})
+
+	var report struct {
+		Lines []struct {
+			Ledger string `json:"ledger"`
+			State  string `json:"state"`
+			Detail string `json:"detail"`
+		} `json:"lines"`
+	}
+	if err := json.Unmarshal(buf.Bytes(), &report); err != nil {
+		t.Fatalf("output = %s, not valid JSON: %v", buf.String(), err)
+	}
+	if len(report.Lines) != 2 {
+		t.Fatalf("lines = %+v, want exactly 2 (carbon, contributors)", report.Lines)
+	}
+	byLedger := map[string]string{}
+	for _, l := range report.Lines {
+		byLedger[l.Ledger] = l.State
+	}
+	if byLedger["carbon"] != "owed" {
+		t.Fatalf("carbon state = %q, want owed", byLedger["carbon"])
+	}
+	if byLedger["contributors"] != "n/a" {
+		t.Fatalf("contributors state = %q, want n/a (genesis)", byLedger["contributors"])
+	}
+	if !exitCalled || exitCode != 1 {
+		t.Fatalf("ledgerCheckExit called=%v code=%d, want called with 1 (carbon is owed)", exitCalled, exitCode)
+	}
+}
+
+// TestRunLedgerCheckRequiresAppExitsTwo (review MINOR 1): exit 1 means
+// exactly "owed work" — a missing -app is an operator mistake, not owed
+// work, and must exit with a DIFFERENT code (2, matching flag.ExitOnError's
+// own bad-invocation convention) so a script that greps the exit code alone
+// can never read "forgot -app" as "carbon is owed".
+func TestRunLedgerCheckRequiresAppExitsTwo(t *testing.T) {
+	if os.Getenv("CARLOS_TEST_LEDGER_CHECK_NO_APP") == "1" {
+		runLedgerCheck([]string{})
+		return
+	}
+	cmd := exec.Command(os.Args[0], "-test.run=TestRunLedgerCheckRequiresAppExitsTwo", "-test.v")
+	cmd.Env = append(os.Environ(), "CARLOS_TEST_LEDGER_CHECK_NO_APP=1")
+	out, err := cmd.CombinedOutput()
+	exitErr, ok := err.(*exec.ExitError)
+	if !ok {
+		t.Fatalf("check with no -app did not exit non-zero via a normal exit; err=%v, output:\n%s", err, out)
+	}
+	if code := exitErr.ExitCode(); code != 2 {
+		t.Fatalf("exit code = %d, want 2 (not 1 — 1 means owed work, this is a usage mistake); output:\n%s", code, out)
+	}
+	if !strings.Contains(string(out), "usage: carlos ledger check -app") {
+		t.Fatalf("output = %s, want the usage line naming -app", out)
+	}
+}
+
+// TestRunLedgerCheckWriteFailureExitsTwo (review MINOR 1): a failure writing
+// the report itself (a broken pipe, a full disk) is a tool failure, not
+// owed work — it must not exit 1 either, even though the write happens
+// after both Line producers already ran and even if the report they built
+// would otherwise have been Owed().
+func TestRunLedgerCheckWriteFailureExitsTwo(t *testing.T) {
+	useTempCredentials(t)
+	clearDeploymentEnv(t)
+	setCarbonSourceEnv(t)
+
+	ts := httptest.NewServer(http.NewServeMux())
+	defer ts.Close()
+	loginTo(t, ts.URL, "vicky@keymail.dev")
+
+	origStdout := stdout
+	stdout = failingWriter{}
+	defer func() { stdout = origStdout }()
+
+	var exitCalled bool
+	var exitCode int
+	origExit := ledgerCheckExit
+	ledgerCheckExit = func(code int) { exitCalled = true; exitCode = code }
+	defer func() { ledgerCheckExit = origExit }()
+
+	runLedgerCheck([]string{"-app", "platform", "-account", apiTestAccount, "-transcripts", t.TempDir()})
+
+	if !exitCalled || exitCode != 2 {
+		t.Fatalf("ledgerCheckExit called=%v code=%d, want called with 2 (a write failure, not owed work)", exitCalled, exitCode)
+	}
+}
+
+// failingWriter is TestRunLedgerCheckWriteFailureExitsTwo's stdout stand-in:
+// every Write fails, the way a broken pipe or a full disk would.
+type failingWriter struct{}
+
+func (failingWriter) Write(p []byte) (int, error) {
+	return 0, fmt.Errorf("failingWriter: simulated write failure")
+}
+
+// TestChainVerificationFailedMsgMatchesConsole (review IMPORTANT 1a):
+// apimode.go's chainVerificationFailedMsg IS console.ChainVerificationFailedMsg
+// — a const-to-const reference, not a second copy of the sentence, so the
+// two can never drift apart at runtime. This test documents that fact and
+// would fail to COMPILE (not just fail to pass) if a future edit ever broke
+// the reference and reintroduced a second literal.
+func TestChainVerificationFailedMsgMatchesConsole(t *testing.T) {
+	if chainVerificationFailedMsg != console.ChainVerificationFailedMsg {
+		t.Fatalf("chainVerificationFailedMsg = %q, want console.ChainVerificationFailedMsg = %q",
+			chainVerificationFailedMsg, console.ChainVerificationFailedMsg)
+	}
+}
+
+// TestCarbonCheckScanFromBoundsToWatermark (review IMPORTANT 3, half one):
+// the local transcript scan's lower bound is this source's watermark — the
+// day after its newest published period's end — never the zero Time once
+// anything has been published. Pinned directly, without needing an archive
+// large enough to trip carbon.MaxTranscriptFiles, which is the actual
+// failure mode an unbounded scan produces on a machine that has been
+// accruing for a while (every file's mtime is "at or after the zero Time",
+// so nothing is ever skipped and the whole archive counts against the cap).
+func TestCarbonCheckScanFromBoundsToWatermark(t *testing.T) {
+	from, err := carbonCheckScanFrom(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !from.IsZero() {
+		t.Fatalf("genesis scanFrom = %v, want the zero Time (accrue's own genesis case scans everything too)", from)
+	}
+
+	from, err = carbonCheckScanFrom([]carbon.Period{
+		{Start: "2026-06-01", End: "2026-06-10"},
+		{Start: "2026-07-01", End: "2026-07-27"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, perr := time.Parse("2006-01-02", "2026-07-28")
+	if perr != nil {
+		t.Fatal(perr)
+	}
+	if !from.Equal(want) {
+		t.Fatalf("scanFrom = %v, want %v (the day after the NEWEST covered period's end, not the first one)", from, want)
+	}
+}
+
+// TestCheckCarbonScanHasItsOwnBudgetSeparateFromConsoleTimeout (review
+// IMPORTANT 3, half two): the local disk walk's deadline is not the same
+// clock -timeout paces the console round trip with. Shrinking
+// carbonLocalScanTimeout to effectively nothing, with a generous -timeout
+// and a genesis (near-instant) console, must still produce the local-scan's
+// own actionable wording — never a bare "context deadline exceeded" and
+// never the console-unreachable wording, because the console was never the
+// problem here.
+func TestCheckCarbonScanHasItsOwnBudgetSeparateFromConsoleTimeout(t *testing.T) {
+	useTempCredentials(t)
+	clearDeploymentEnv(t)
+	setCarbonSourceEnv(t)
+
+	dir := t.TempDir()
+	yesterday := time.Now().UTC().AddDate(0, 0, -1).Format("2006-01-02")
+	writeCarbonTranscriptLine(t, filepath.Join(dir, "proj", "s1.jsonl"), yesterday, "sess-1", "msg-1", 100)
+
+	ts := httptest.NewServer(http.NewServeMux()) // genesis: no routes, but fast
+	defer ts.Close()
+	loginTo(t, ts.URL, "vicky@keymail.dev")
+
+	origTimeout := carbonLocalScanTimeout
+	carbonLocalScanTimeout = 1 // 1ns: expired before the first file is read
+	defer func() { carbonLocalScanTimeout = origTimeout }()
+
+	buf := captureStdout(t)
+	runLedgerCheck([]string{
+		"-app", "platform", "-account", apiTestAccount,
+		"-transcripts", dir, "-timeout", "10s", "-json",
+	})
+	out := buf.String()
+
+	if !strings.Contains(out, "did not finish within") {
+		t.Fatalf("output = %s, want the local-scan timeout's own actionable wording", out)
+	}
+	if strings.Contains(out, "console unreachable") {
+		t.Fatalf("output = %s, a local scan timeout must not read as a console problem — the console (genesis, no routes) answered instantly", out)
+	}
+	if strings.Contains(out, "context deadline exceeded") {
+		t.Fatalf("output = %s, want the actionable wording, not the bare context error", out)
 	}
 }

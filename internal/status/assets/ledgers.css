@@ -222,6 +222,189 @@ h2.month {
 .chip-kind-tag { color: var(--accent); }
 .chip-kind-curated { background: none; border: 1px solid var(--rule); }
 
+/* Carbon. The page's job is to make three things impossible to read past: what
+   the numbers are, what they were computed with, and what they leave out. So
+   the totals strip is the loudest thing on it, the factors line and the
+   honesty string sit directly underneath, and the per-period rows are quiet. */
+
+.totals {
+  border: 1px solid var(--rule);
+  border-left: 3px solid var(--accent);
+  border-radius: 0 0.5rem 0.5rem 0;
+  padding: 0.85rem 1rem 0.7rem;
+  margin: 1.25rem 0 1rem;
+}
+.totals-figs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.6rem 1.6rem;
+}
+
+/* A figure reads label-over-value: the numbers are the point, and stacking
+   them lets a row of eight wrap on a phone without the labels detaching from
+   what they name. */
+.fig { display: inline-flex; flex-direction: column; gap: 0.1rem; }
+.fig-label {
+  font-size: 0.7rem;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--muted);
+}
+.fig-value {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 1rem;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+/* The coverage label. Quiet, but never optional: it is the difference between
+   "this is the first page of a chain" and "this is the whole footprint". */
+.totals-label {
+  color: var(--muted);
+  font-size: 0.8rem;
+  margin-top: 0.7rem;
+  overflow-wrap: anywhere;
+}
+
+/* The honesty string. Same banner treatment as the roadmap's, but this one is
+   TENANT text rather than this page's own sentence, so it is allowed to break
+   anywhere rather than push the layout wide. */
+.not-counted { overflow-wrap: anywhere; }
+
+/* The factors the kilograms were derived from, straight off the entry. */
+.factors {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.8rem;
+  color: var(--muted);
+  margin: 0 0 0.75rem;
+  overflow-wrap: anywhere;
+}
+
+/* One row per accrued period. A flex line rather than a table: ten fields
+   would push a table off a phone, and these are read as a block per period
+   rather than compared column by column. */
+.carbon-rows { display: flex; flex-direction: column; }
+.cb-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.3rem 0.9rem;
+  padding: 0.7rem 0;
+  border-bottom: 1px solid var(--rule);
+  font-size: 0.9rem;
+}
+.cb-period {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.8rem;
+  font-weight: 600;
+  min-width: 12rem;
+}
+.cb-figs { display: flex; flex-wrap: wrap; gap: 0.3rem 1.1rem; }
+.cb-figs .fig-value { font-size: 0.85rem; font-weight: 500; }
+.cb-kg {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.85rem;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+.cb-note {
+  flex-basis: 100%;
+  color: var(--muted);
+  font-size: 0.85rem;
+  overflow-wrap: anywhere;
+}
+.cb-key { font-size: 0.75rem; }
+.cb-key a { color: var(--muted); text-decoration: none; }
+.cb-key a:hover { text-decoration: underline; }
+
+/* The source label is anonymous by construction, so it reads as a quiet tag
+   and not as an identity. An extrapolated row is bordered rather than filled,
+   the same way a curated milestone is: it was worked out by hand, and the
+   chip should say so without shouting. */
+.chip-source {
+  background: var(--accent-soft);
+  color: var(--muted);
+  font-weight: 500;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+.chip-basis { background: var(--accent-soft); color: var(--accent); font-weight: 500; }
+.chip-basis-extrapolated {
+  background: none;
+  border: 1px solid var(--warn);
+  color: var(--warn);
+}
+
+/* Contributors. A page about people, drawn with no picture of anyone: the disc
+   beside each name is that name's own initials, set in the accent, and nothing
+   here fetches or draws an image of any kind (plan ruling 19 — a third-party
+   portrait would hand every reader's address to another host to draw a face).
+   Cards rather than rows, because a list of people reads as people. */
+
+.people {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.75rem;
+  margin: 1rem 0;
+}
+.person {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.7rem;
+  flex: 1 1 17rem;
+  min-width: 0;
+  border: 1px solid var(--rule);
+  border-radius: 0.5rem;
+  padding: 0.75rem 0.85rem;
+}
+
+/* The disc. Drawn, never loaded — a circle, a background and two letters. */
+.person-initials {
+  flex: 0 0 auto;
+  width: 2.25rem;
+  height: 2.25rem;
+  border-radius: 50%;
+  background: var(--accent-soft);
+  color: var(--accent);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 0.85rem;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+}
+
+/* min-width: 0 on the body is what lets a long login wrap inside the card
+   instead of pushing the flex line wider than the page. */
+.person-body { flex: 1 1 auto; min-width: 0; }
+.person-name { font-weight: 600; overflow-wrap: anywhere; }
+.person-name a { color: var(--accent); text-decoration: none; }
+.person-name a:hover { text-decoration: underline; }
+.person-facts {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.3rem 0.6rem;
+  margin-top: 0.25rem;
+}
+.person-commits {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.78rem;
+  color: var(--muted);
+}
+.person-bio {
+  color: var(--muted);
+  font-size: 0.85rem;
+  margin-top: 0.35rem;
+  overflow-wrap: anywhere;
+}
+
+/* Human or model. The AI chip carries the accent and the human chip does not —
+   not because one matters more, but because "which of these was a model" is the
+   question this ledger was published to answer (plan ruling 15). */
+.chip-who { background: var(--accent-soft); color: var(--muted); font-weight: 500; }
+.chip-who-ai { color: var(--accent); }
+
 footer.page-footer {
   max-width: 56rem;
   margin: 2.5rem auto 0;

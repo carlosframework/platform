@@ -10,10 +10,13 @@ package ledger
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/carlosframework/platform/internal/release"
 )
@@ -266,5 +269,280 @@ func TestWalkRejectsBadLimit(t *testing.T) {
 	}
 	if _, _, err := Walk(ctx, StoreGetter(st), "bab", "platform", "carbon", Cursor{}, MaxWalk); err != nil {
 		t.Fatalf("limit %d (the cap itself) = %v, want it accepted", MaxWalk, err)
+	}
+}
+
+// ---- the byte budget ----------------------------------------------------
+//
+// MaxWalk entries of MaxPayload each is ~12.8 MiB: a response body no reader
+// asked for. These pin the second bound — that a page stops at a SIZE too,
+// and that stopping is an ordinary short page the existing resume contract
+// already covers.
+
+// fatChain appends n entries whose payloads are `pad` bytes of filler, so a
+// handful of entries crosses MaxWalkBytes. The index goes in the payload so
+// a resumed walk can be checked for gaps and repeats.
+func fatChain(t *testing.T, st release.Store, n, pad int) {
+	t.Helper()
+	filler := strings.Repeat("x", pad)
+	for i := range n {
+		at := func() time.Time { return fixedNow().Add(time.Duration(i) * time.Minute) }
+		p := json.RawMessage(fmt.Sprintf(`{"i":%d,"pad":%q}`, i, filler))
+		if _, err := Append(context.Background(), st, "bab", "platform", "carbon", "w", p, at); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// storedBytes is how many bytes a page actually costs a client: the stored
+// entry objects the walk read, which is exactly what the budget counts.
+func storedBytes(t *testing.T, st release.Store, steps []Step) int {
+	t.Helper()
+	total := 0
+	for _, s := range steps {
+		b, _, err := st.Get(context.Background(), s.Key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		total += len(b)
+	}
+	return total
+}
+
+func TestWalkStopsAtByteBudget(t *testing.T) {
+	ctx := context.Background()
+	st := release.NewDirStore(t.TempDir())
+	fatChain(t, st, 40, 60000)
+
+	steps, next, err := Walk(ctx, StoreGetter(st), "bab", "platform", "carbon", Cursor{}, MaxWalk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(steps) == 0 || len(steps) >= 40 {
+		t.Fatalf("walked %d of 40 entries, want a short page — the limit alone would have returned all 40", len(steps))
+	}
+	if next == (Cursor{}) {
+		t.Fatal("next = zero cursor, but the walk stopped short of genesis — a client would believe it had the whole chain")
+	}
+	total := storedBytes(t, st, steps)
+	if total < MaxWalkBytes {
+		t.Fatalf("page is %d bytes, under the %d budget — it stopped before it had to", total, MaxWalkBytes)
+	}
+	withoutLast := total - storedBytes(t, st, steps[len(steps)-1:])
+	if withoutLast >= MaxWalkBytes {
+		t.Fatalf("page without its last entry is already %d bytes ≥ %d — the budget is checked before the append, not after",
+			withoutLast, MaxWalkBytes)
+	}
+}
+
+// TestWalkReturnsOneOversizeEntryRatherThanNone: the budget is checked AFTER
+// an entry is appended, so an entry bigger than the whole budget still comes
+// back — alone. A page that could return nothing would be a walk that cannot
+// make progress, and Verify's own no-progress guard would turn it into a
+// permanent failure on a chain that is otherwise perfectly readable.
+func TestWalkReturnsOneOversizeEntryRatherThanNone(t *testing.T) {
+	ctx := context.Background()
+	st := release.NewDirStore(t.TempDir())
+
+	e := Entry{Schema: Schema, Ledger: "carbon", Writer: "w", TS: "2026-08-03T21:00:00Z",
+		Payload: json.RawMessage(fmt.Sprintf(`{"pad":%q}`, strings.Repeat("x", MaxWalkBytes+1)))}
+	eb, err := json.Marshal(e)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sha := SHA256Hex(eb)
+	key := EntryKey("bab", "platform", "carbon", e.TS, sha)
+	if _, err := st.Put(ctx, key, eb, ""); err != nil {
+		t.Fatal(err)
+	}
+	hb, err := json.Marshal(Head{Schema: Schema, UpdatedAt: e.TS, HeadKey: key, HeadSHA256: sha, Count: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.Put(ctx, HeadKey("bab", "platform", "carbon"), hb, ""); err != nil {
+		t.Fatal(err)
+	}
+
+	steps, next, err := Walk(ctx, StoreGetter(st), "bab", "platform", "carbon", Cursor{}, MaxWalk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(steps) != 1 {
+		t.Fatalf("walked %d steps, want the one oversize entry — a page that returns nothing cannot make progress", len(steps))
+	}
+	if next != (Cursor{}) {
+		t.Fatalf("next = %+v, want the zero cursor (that entry is genesis)", next)
+	}
+}
+
+// TestWalkByteBudgetCursorResumesWithoutGaps: a page cut short by the budget
+// resumes exactly like a page cut short by the limit — no entry repeated,
+// none skipped, genesis reached.
+func TestWalkByteBudgetCursorResumesWithoutGaps(t *testing.T) {
+	ctx := context.Background()
+	st := release.NewDirStore(t.TempDir())
+	fatChain(t, st, 40, 60000)
+
+	var seen []int
+	cur := Cursor{}
+	for pages := 0; ; pages++ {
+		if pages > 40 {
+			t.Fatal("walk never reached genesis")
+		}
+		steps, next, err := Walk(ctx, StoreGetter(st), "bab", "platform", "carbon", cur, MaxWalk)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(steps) == 0 {
+			t.Fatal("a page came back empty before genesis — the walk cannot make progress")
+		}
+		for _, s := range steps {
+			var p struct {
+				I int `json:"i"`
+			}
+			if err := json.Unmarshal(s.Entry.Payload, &p); err != nil {
+				t.Fatal(err)
+			}
+			seen = append(seen, p.I)
+		}
+		if next == (Cursor{}) {
+			break
+		}
+		cur = next
+	}
+	if len(seen) != 40 {
+		t.Fatalf("saw %d entries across the paged walk, want all 40: %v", len(seen), seen)
+	}
+	for i, got := range seen {
+		if want := 39 - i; got != want {
+			t.Fatalf("entry %d of the paged walk is i=%d, want i=%d — newest first, no gaps, no repeats: %v", i, got, want, seen)
+		}
+	}
+}
+
+// ---- ErrChain -----------------------------------------------------------
+
+// TestWalkIntegrityFailuresAreErrChain: every way the CHAIN can be wrong —
+// as opposed to the store being unreachable — is one sentinel a caller can
+// match. "The bucket is unreachable" invites a retry; "these bytes are not
+// what the chain says they are" never should.
+func TestWalkIntegrityFailuresAreErrChain(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("a key outside this ledger", func(t *testing.T) {
+		st := release.NewDirStore(t.TempDir())
+		if _, err := Append(ctx, st, "bab", "platform", "iron", "w",
+			json.RawMessage(`{"i":0}`), fixedNow); err != nil {
+			t.Fatal(err)
+		}
+		ib, _, err := st.Get(ctx, HeadKey("bab", "platform", "iron"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var ih Head
+		if err := json.Unmarshal(ib, &ih); err != nil {
+			t.Fatal(err)
+		}
+		_, _, err = Walk(ctx, StoreGetter(st), "bab", "platform", "carbon",
+			Cursor{Key: ih.HeadKey, SHA256: ih.HeadSHA256}, 10)
+		if !errors.Is(err, ErrChain) {
+			t.Fatalf("err = %v, want it to match ErrChain", err)
+		}
+	})
+
+	t.Run("bytes that do not hash to what the chain claims", func(t *testing.T) {
+		dir := t.TempDir()
+		st := release.NewDirStore(dir)
+		chainOf(t, st, 2)
+		keys, err := st.List(ctx, Prefix("bab", "platform", "carbon")+"entries/")
+		if err != nil || len(keys) != 2 {
+			t.Fatalf("entries: %v %v", keys, err)
+		}
+		p := filepath.Join(dir, filepath.FromSlash(keys[1]))
+		b, err := os.ReadFile(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b[len(b)-2] ^= 1
+		if err := os.WriteFile(p, b, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		_, _, err = Walk(ctx, StoreGetter(st), "bab", "platform", "carbon", Cursor{}, 10)
+		if !errors.Is(err, ErrChain) {
+			t.Fatalf("err = %v, want it to match ErrChain", err)
+		}
+	})
+
+	t.Run("an entry that is not JSON", func(t *testing.T) {
+		st := release.NewDirStore(t.TempDir())
+		junk := []byte("{not an entry")
+		sha := SHA256Hex(junk)
+		key := EntryKey("bab", "platform", "carbon", "2026-08-03T21:00:00Z", sha)
+		if _, err := st.Put(ctx, key, junk, ""); err != nil {
+			t.Fatal(err)
+		}
+		_, _, err := Walk(ctx, StoreGetter(st), "bab", "platform", "carbon", Cursor{Key: key, SHA256: sha}, 10)
+		if !errors.Is(err, ErrChain) {
+			t.Fatalf("err = %v, want it to match ErrChain", err)
+		}
+	})
+
+	t.Run("an entry naming another ledger", func(t *testing.T) {
+		st := release.NewDirStore(t.TempDir())
+		e := Entry{Schema: Schema, Ledger: "iron", Writer: "w", TS: "2026-08-03T21:00:00Z",
+			Payload: json.RawMessage(`{"i":0}`)}
+		eb, err := json.Marshal(e)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sha := SHA256Hex(eb)
+		key := EntryKey("bab", "platform", "carbon", e.TS, sha)
+		if _, err := st.Put(ctx, key, eb, ""); err != nil {
+			t.Fatal(err)
+		}
+		_, _, err = Walk(ctx, StoreGetter(st), "bab", "platform", "carbon", Cursor{Key: key, SHA256: sha}, 10)
+		if !errors.Is(err, ErrChain) {
+			t.Fatalf("err = %v, want it to match ErrChain", err)
+		}
+	})
+
+	t.Run("a HEAD that is not JSON", func(t *testing.T) {
+		st := release.NewDirStore(t.TempDir())
+		if _, err := st.Put(ctx, HeadKey("bab", "platform", "carbon"), []byte("{not a head"), ""); err != nil {
+			t.Fatal(err)
+		}
+		_, _, err := Walk(ctx, StoreGetter(st), "bab", "platform", "carbon", Cursor{}, 10)
+		if !errors.Is(err, ErrChain) {
+			t.Fatalf("err = %v, want it to match ErrChain", err)
+		}
+	})
+}
+
+// TestWalkStoreFailureIsNotErrChain is the other half of the sentinel's
+// meaning, and the one the console's read door depends on: a missing object
+// is still os.ErrNotExist all the way out (the 404), and it is NOT chain
+// corruption — a chain nobody has written yet is not a chain that lies.
+func TestWalkStoreFailureIsNotErrChain(t *testing.T) {
+	ctx := context.Background()
+
+	st := release.NewDirStore(t.TempDir())
+	_, _, err := Walk(ctx, StoreGetter(st), "bab", "platform", "carbon", Cursor{}, 10)
+	if !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("missing HEAD = %v, want os.ErrNotExist — the read door's 404 depends on it", err)
+	}
+	if errors.Is(err, ErrChain) {
+		t.Fatalf("missing HEAD = %v, want it NOT to match ErrChain", err)
+	}
+
+	// A cursor naming an object that isn't there: the get failure path is
+	// untouched by the wrapping, so this too stays os.ErrNotExist.
+	chainOf(t, st, 1)
+	gone := Cursor{Key: Prefix("bab", "platform", "carbon") + "entries/nope.json", SHA256: strings.Repeat("a", 64)}
+	_, _, err = Walk(ctx, StoreGetter(st), "bab", "platform", "carbon", gone, 10)
+	if !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("missing entry = %v, want os.ErrNotExist", err)
+	}
+	if errors.Is(err, ErrChain) {
+		t.Fatalf("missing entry = %v, want it NOT to match ErrChain", err)
 	}
 }

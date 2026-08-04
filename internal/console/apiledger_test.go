@@ -668,6 +668,14 @@ func (b brokenStore) ListDirs(context.Context, string) ([]string, error) {
 	return nil, errors.New(brokenStoreErr)
 }
 
+// Get fails too, because a bucket the console cannot reach cannot be read
+// either — and the READ door has to answer that the same way the write
+// doors do. It must NOT be os.ErrNotExist: "there is nothing here" is a
+// 404, and a bucket that is refusing us is not the same fact.
+func (b brokenStore) Get(context.Context, string) ([]byte, string, error) {
+	return nil, "", errors.New(brokenStoreErr)
+}
+
 // TestAPILedgerStoreFailureStatuses: a failure that is not the caller's
 // fault must not be reported as if it were. Contention is retry-worthy
 // (503), a broken bucket is not (500), and neither answer may echo the
@@ -709,10 +717,16 @@ func TestAPILedgerStoreFailureStatuses(t *testing.T) {
 		publishStatus, publishBody := postBody(t,
 			fx.ts.URL+"/api/cli/apps/bab/titogo/ledgers/publish", token, `{"public":true,"ledgers":["carbon"]}`)
 		listStatus, listBody := getRaw(t, fx.ts.URL+"/api/cli/apps/bab/titogo/ledgers", token)
+		// The read door is the fourth: a broken bucket is a 500 there too,
+		// and specifically NOT the 404 a chain nobody has written yet gets.
+		// Answering "no such ledger" to "we could not reach the store" is
+		// how an accrual tool comes to believe a chain is empty.
+		entriesStatus, entriesBody := getRaw(t, fx.ts.URL+"/api/cli/apps/bab/titogo/ledgers/carbon/entries", token)
 		cases := []answer{
 			{"append", appendStatus, string(appendBody)},
 			{"publish", publishStatus, string(publishBody)},
 			{"list", listStatus, listBody},
+			{"entries", entriesStatus, entriesBody},
 		}
 
 		for _, c := range cases {
@@ -964,6 +978,124 @@ func TestAPILedgerEntriesIgnoresPublicFlag(t *testing.T) {
 	for range 40 {
 		if status, _, _ := getEntries(t, fx, token, ""); status != http.StatusOK {
 			t.Fatalf("entries became %d under repeated reads — the read door must be unlimited", status)
+		}
+	}
+}
+
+// TestAPILedgerEntriesRespectsByteBudget: limit is not the only bound. A
+// page of 200 entries at the payload cap is ~13 MiB of response body nobody
+// asked for, so ledger.Walk stops at MaxWalkBytes too — and the read door
+// hands back the short page with the cursor to resume from, exactly as it
+// does for a page cut short by limit.
+func TestAPILedgerEntriesRespectsByteBudget(t *testing.T) {
+	fx, token := ledgerFixture(t, "code-ledger-budget")
+
+	// Written straight to the store rather than through the append door: the
+	// per-person write budget is 30 requests a window and this chain needs
+	// more entries than that, and the door under test here is the READ one.
+	const n, pad = 40, 60000
+	filler := strings.Repeat("x", pad)
+	for i := range n {
+		p := json.RawMessage(fmt.Sprintf(`{"i":%d,"pad":%q}`, i, filler))
+		if _, err := ledger.Append(context.Background(), fx.rel, "bab", "titogo", "carbon",
+			"alice@keymail.dev", p, time.Now); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	status, body := getRaw(t, fx.ts.URL+
+		fmt.Sprintf("/api/cli/apps/bab/titogo/ledgers/carbon/entries?limit=%d", ledger.MaxWalk), token)
+	if status != http.StatusOK {
+		t.Fatalf("entries = %d %s", status, body)
+	}
+	var page ledgerEntriesPage
+	if err := json.Unmarshal([]byte(body), &page); err != nil {
+		t.Fatalf("entries body: %v", err)
+	}
+	if page.Count == 0 || page.Count >= n {
+		t.Fatalf("count = %d of %d entries at limit %d, want a page cut short by the byte budget",
+			page.Count, n, ledger.MaxWalk)
+	}
+	if page.Next == nil {
+		t.Fatal("next = null on a page that stopped short of genesis — a client would believe it had the whole chain")
+	}
+	if len(body) > ledger.MaxWalkBytes+1<<20 {
+		t.Fatalf("response body is %d bytes, want it bounded near the %d budget", len(body), ledger.MaxWalkBytes)
+	}
+}
+
+// alteringStore answers reads with bytes the chain never hashed — the shape
+// of every real corruption, whether a hand-edited object or a half-written
+// upload. Only the entries are altered; HEAD still parses, so the failure is
+// the walk's re-hash and not a missing object.
+type alteringStore struct{ release.Store }
+
+func (a alteringStore) Get(ctx context.Context, key string) ([]byte, string, error) {
+	b, etag, err := a.Store.Get(ctx, key)
+	if err == nil && strings.Contains(key, "/entries/") {
+		b = append(append([]byte{}, b...), ' ')
+	}
+	return b, etag, err
+}
+
+// TestAPILedgerEntriesChainIntegrityFailureIs500AndNamesTheProblem: a member
+// reading their own app's chain is entitled to know the difference between
+// "we could not reach the store" and "the store answered and the answer was
+// wrong" — while still learning no key, no sha, no bucket and no request id.
+// It stays a 500: it is not the caller's fault, and it is not retry-worthy.
+func TestAPILedgerEntriesChainIntegrityFailureIs500AndNamesTheProblem(t *testing.T) {
+	fx, token := ledgerFixture(t, "code-ledger-tampered")
+	appendN(t, fx, token, 2)
+	fx.srv.cfg.Releases = alteringStore{fx.rel}
+
+	status, body := getRaw(t, fx.ts.URL+"/api/cli/apps/bab/titogo/ledgers/carbon/entries", token)
+	if status != http.StatusInternalServerError {
+		t.Fatalf("entries over a tampered chain = %d %s, want 500", status, body)
+	}
+	if !strings.Contains(body, "failed verification") {
+		t.Fatalf("body = %s, want it to say the chain failed verification rather than that the store was unreachable", body)
+	}
+	if strings.Contains(body, "could not reach") {
+		t.Fatalf("body = %s, want the integrity answer, not the generic store one", body)
+	}
+	for _, leak := range []string{"entries/", "sha", "ledgers/bab"} {
+		if strings.Contains(body, leak) {
+			t.Fatalf("body = %s, want no store internals (%q leaked)", body, leak)
+		}
+	}
+}
+
+// TestAPILedgerAppendCorruptHeadIsChainFailureNot500Retry: the WRITE door has
+// the same distinction to make as the read door, and more at stake. A HEAD
+// the store answers with but that does not parse is corruption; answering
+// "could not reach the ledger store" tells a writer to retry, and a retry
+// against an unparseable HEAD retries forever.
+func TestAPILedgerAppendCorruptHeadIsChainFailureNot500Retry(t *testing.T) {
+	fx, token := ledgerFixture(t, "code-ledger-badhead")
+	appendN(t, fx, token, 1)
+	headKey := ledger.HeadKey("bab", "titogo", "carbon")
+	_, etag, err := fx.rel.Get(context.Background(), headKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fx.rel.Put(context.Background(), headKey, []byte("{not a head"), etag); err != nil {
+		t.Fatal(err)
+	}
+
+	status, out := postBody(t, fx.ts.URL+"/api/cli/apps/bab/titogo/ledgers/carbon/append", token,
+		`{"payload":{"n":1}}`)
+	if status != http.StatusInternalServerError {
+		t.Fatalf("append against a corrupt HEAD = %d %s, want 500", status, out)
+	}
+	if !strings.Contains(string(out), "failed verification") {
+		t.Fatalf("body = %s, want the chain-verification answer — a writer told to retry an unparseable HEAD retries forever", out)
+	}
+	if strings.Contains(string(out), "could not reach") || strings.Contains(string(out), "try again") {
+		t.Fatalf("body = %s, want no invitation to retry", out)
+	}
+	for _, leak := range []string{"HEAD.json", "ledgers/bab"} {
+		if strings.Contains(string(out), leak) {
+			t.Fatalf("body = %s, want no store internals (%q leaked)", out, leak)
 		}
 	}
 }
