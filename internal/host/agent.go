@@ -154,7 +154,12 @@ func RunAgent(args []string) {
 	// The same serving loop as `carlos edge`, with the activator injected.
 	// Caching applies here too: cached hits still avoid the activator, which
 	// is the entire point of checking the cache before the hibernation branch.
-	edge.RunWithActivator(args, act, cache)
+	// The ready hook fires synchronously, just before the blocking serve, so
+	// tunnelLoop is handed off to its own goroutine rather than called here —
+	// calling it directly would block the front door forever.
+	edge.RunWithActivatorReady(args, act, cache, func(e *edge.Edge) {
+		go tunnelLoop(e)
+	})
 
 	// The edge has drained; take the children down too (they're this process's
 	// children — orphaning them would strand their leases until TTL expiry).
