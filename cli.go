@@ -2080,6 +2080,9 @@ func runLedgerCarbonAccrue(args []string) {
 
 	if extraRow != nil {
 		proposed := carbon.Period{Start: extraRow.PeriodStart, End: extraRow.PeriodEnd}
+		if err := proposed.Valid(); err != nil {
+			log.Fatalf("ledger carbon accrue: -extrapolated %s: %v", *extrapolatedPath, err)
+		}
 		for _, c := range covered {
 			if proposed.Overlaps(c) {
 				log.Fatalf("ledger carbon accrue: refusing to append %s: it overlaps %s already published by this source (%s) — narrow -from, or publish a correction as a new period",
@@ -2150,7 +2153,23 @@ func runLedgerCarbonAccrue(args []string) {
 			}
 		}
 
-		// Step 4.
+		// Each bound is checked as its OWN one-day period — format only,
+		// not ordering — before step 4's comparison: a malformed -from
+		// that happens to sort lexicographically after periodEnd must
+		// still be refused as malformed, not misreported as "nothing to
+		// accrue".
+		for _, d := range []string{periodStart, periodEnd} {
+			if err := (carbon.Period{Start: d, End: d}).Valid(); err != nil {
+				log.Fatalf("ledger carbon accrue: %v", err)
+			}
+		}
+
+		// Step 4. periodStart > periodEnd is the ordinary "already caught
+		// up" case (e.g. re-running against a watermark with nothing new
+		// since) — checked AFTER the format-only check above, but before
+		// the full proposed.Valid() below, which would otherwise reject
+		// this same, perfectly legitimate, reversed pair as "ends before
+		// it starts".
 		if periodStart > periodEnd {
 			currentThrough := periodEnd
 			if len(covered) > 0 {
@@ -2160,8 +2179,14 @@ func runLedgerCarbonAccrue(args []string) {
 			return
 		}
 
-		// Step 5.
+		// Step 5. Validated here — before the overlap check and before
+		// Scan.Sum below, which does not validate its argument itself —
+		// so a malformed -from/-to (not just a reversed one, already ruled
+		// out above) is refused on its own terms.
 		proposed := carbon.Period{Start: periodStart, End: periodEnd}
+		if err := proposed.Valid(); err != nil {
+			log.Fatalf("ledger carbon accrue: %v", err)
+		}
 		for _, c := range covered {
 			if proposed.Overlaps(c) {
 				log.Fatalf("ledger carbon accrue: refusing to append %s: it overlaps %s already published by this source (%s) — narrow -from, or publish a correction as a new period",
