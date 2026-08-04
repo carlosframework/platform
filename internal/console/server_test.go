@@ -487,9 +487,11 @@ func TestPromoteFlow(t *testing.T) {
 		t.Fatalf("edge pointer = %+v, want v3", p)
 	}
 	_, _, body = get(t, c, fx.u("/apps/kass"))
-	if !strings.Contains(body, "Promoted v3 to edge.") ||
-		!strings.Contains(body, "bake window") || !strings.Contains(body, "rollback never bakes") {
-		t.Fatalf("promote flash missing bake note:\n%s", body)
+	// edge holds zero — pipelines spec: merged to main is picked up as it lands.
+	// The flash for an edge promotion contains only "Promoted v3 to edge." without
+	// the "bake window" text that appears for channels with a hold (beta, stable).
+	if !strings.Contains(body, `<p class="banner">Promoted v3 to edge.</p>`) {
+		t.Fatalf("edge promotion flash incorrect:\n%s", body)
 	}
 
 	// One rung at a time, up to stable — which is the rung that asks for a
