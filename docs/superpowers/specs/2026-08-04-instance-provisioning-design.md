@@ -259,6 +259,23 @@ Additive `cli_tokens` columns: `kind` (`''` = user token, `'app'`),
   create/list/delete instance records of that one app. No key material, no
   releases, no other app, no AWS.
 
+**Rollout note — the purge guard is a one-way door.** `expires_at = 0`
+("never") is only safe because `PurgeCLIAuth`'s sweep excludes it; a console
+binary from *before* that guard runs the unguarded
+`DELETE FROM cli_tokens WHERE expires_at < now`, and 0 is less than every
+now — so it deletes **every app token in the deployment** within
+`cliPurgeEvery` (60s) of its first write request. Consequences, both
+operational:
+
+- Do not mint app tokens until the guarded console is adopted **fleet-wide**
+  (adoption swaps a symlink and does not restart the console — promote →
+  adopt → **restart** is the order that actually puts the new binary in
+  front of traffic).
+- A rollback past that console is a **credential-rotation event**, not a
+  revert: every app token is gone, every signup path holding one starts
+  failing, and recovery is re-minting and re-delivering each one via
+  `carlos env set` + a bounce. Roll forward instead where there is a choice.
+
 ## 9. `carlos add` and the shared core
 
 The honest shared core is the **route conventions**: socket and DB path

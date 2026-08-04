@@ -384,3 +384,44 @@ func TestCLITokenMigrationReopens(t *testing.T) {
 		t.Fatal("after reopen an app token authenticated at a user door")
 	}
 }
+
+// TestCLITokensReportsKind: the listing an owner acts on must say WHAT each
+// row is. An app token has no expiry (expires_at 0), so a page that reads
+// only ExpiresAt renders it as 1 Jan 1970 — a credential that reads as
+// long-expired is one nobody thinks to rotate. Kind and App are what make
+// the row honest.
+func TestCLITokensReportsKind(t *testing.T) {
+	s := openTestStore(t)
+	now := time.Now()
+	mintUserToken(t, s, "paul@keymail.dev", now)
+	if _, err := s.NewAppToken(7, "tito", "paul@keymail.dev", "tito signup", now); err != nil {
+		t.Fatal(err)
+	}
+	toks, err := s.CLITokens("paul@keymail.dev")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(toks) != 2 {
+		t.Fatalf("CLITokens = %d rows, want the user token and the app token", len(toks))
+	}
+	var user, app *CLIToken
+	for i := range toks {
+		if toks[i].Kind == cliKindApp {
+			app = &toks[i]
+		} else {
+			user = &toks[i]
+		}
+	}
+	if user == nil || app == nil {
+		t.Fatalf("CLITokens = %+v, want one row of each kind", toks)
+	}
+	if app.App != "tito" || app.AccountID != 7 {
+		t.Errorf("app token row = %+v, want it bound to account 7 / tito", app)
+	}
+	if !app.NeverExpires() {
+		t.Errorf("app token row = %+v, want NeverExpires (expires_at 0 is \"never\")", app)
+	}
+	if user.NeverExpires() {
+		t.Errorf("user token row = %+v, want a real expiry", user)
+	}
+}

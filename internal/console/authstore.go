@@ -88,15 +88,37 @@ type CLIAuthRequest struct {
 // CLIToken is one issued credential as its owner sees it on the console. ID
 // is the token's sha256, which is safe to put in a page and in a form: it
 // names the row without being the bearer secret.
+//
+// Kind/AccountID/App carry what an app token IS, because a listing that
+// showed only Label and ExpiresAt would render a never-expiring app token
+// (expires_at 0) as expiring on 1 Jan 1970 — a credential that reads as
+// long dead is one nobody thinks to rotate, and one whose "Revoke" button
+// gets pressed by somebody who thinks it does nothing.
 type CLIToken struct {
 	ID         string
 	Address    string
 	Label      string
 	RemoteAddr string
+	Kind       string // "" = a person's token, "app" = app-held (see NewAppToken)
+	AccountID  int64  // app tokens only: the account it is bound to
+	App        string // app tokens only: the app it is bound to
 	CreatedAt  time.Time
 	ExpiresAt  time.Time
 	LastUsed   time.Time
 }
+
+// NeverExpires reports whether this credential has no expiry — true only
+// for app tokens, whose expires_at is 0 by design (spec §8). The page asks
+// this rather than testing ExpiresAt against the epoch itself, so the "0
+// means never" convention lives in exactly one place.
+func (t CLIToken) NeverExpires() bool {
+	return t.Kind == cliKindApp && (t.ExpiresAt.IsZero() || t.ExpiresAt.Unix() == 0)
+}
+
+// IsApp reports whether this row is an app-held token, for the page's
+// label. A template cannot see cliKindApp, so it asks here instead of
+// comparing against a string literal of its own.
+func (t CLIToken) IsApp() bool { return t.Kind == cliKindApp }
 
 // migrateCLIAuth creates the CLI-identity tables. Additive and idempotent,
 // called from Store.migrate.
@@ -486,7 +508,8 @@ func (s *Store) CLITokenAddress(rawToken string, now time.Time) (string, bool) {
 // listing the tokens page renders so an owner can see, and kill, every
 // terminal that speaks as them.
 func (s *Store) CLITokens(address string) ([]CLIToken, error) {
-	rows, err := s.db.Query(`SELECT token_hash, address, label, remote_addr, created_at, expires_at, last_used
+	rows, err := s.db.Query(`SELECT token_hash, address, label, remote_addr, kind, account_id, app,
+created_at, expires_at, last_used
 FROM cli_tokens WHERE address = ? ORDER BY created_at DESC, token_hash`, address)
 	if err != nil {
 		return nil, err
@@ -496,7 +519,8 @@ FROM cli_tokens WHERE address = ? ORDER BY created_at DESC, token_hash`, address
 	for rows.Next() {
 		var t CLIToken
 		var created, expires, used int64
-		if err := rows.Scan(&t.ID, &t.Address, &t.Label, &t.RemoteAddr, &created, &expires, &used); err != nil {
+		if err := rows.Scan(&t.ID, &t.Address, &t.Label, &t.RemoteAddr, &t.Kind, &t.AccountID, &t.App,
+			&created, &expires, &used); err != nil {
 			return nil, err
 		}
 		t.CreatedAt = time.Unix(created, 0).UTC()
