@@ -4432,7 +4432,13 @@ func TestChainVerificationMessageHasOneDefinition(t *testing.T) {
 		}
 		if d.IsDir() {
 			switch d.Name() {
-			case ".git", "node_modules", "vendor":
+			// .claude holds worktrees/ — the main checkout carries ~25 full
+			// copies of this repository under it, so a walk that descended
+			// would find this file's own sentence in every branch that has
+			// merged or is about to, and report a "second definition" that is
+			// the same one seen twice. Skipped for the same reason .git is:
+			// it is not this checkout's source.
+			case ".git", ".claude", "node_modules", "vendor":
 				return fs.SkipDir
 			}
 			return nil

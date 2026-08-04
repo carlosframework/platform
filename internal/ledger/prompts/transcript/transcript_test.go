@@ -22,6 +22,7 @@ const (
 	plantedArray      = "ARRAYCONTENT-PLANTED"
 	plantedTornTail   = "TORNTAIL-PLANTED"
 	plantedOverlong   = "OVERLONG-PLANTED"
+	plantedObject     = "OBJECTCONTENT-PLANTED"
 )
 
 const (
@@ -92,6 +93,32 @@ func TestReadSessionKeepsOnlyAllowlistedPromptSources(t *testing.T) {
 	}
 }
 
+// TestReadSessionSkipCountsAreExactForFixtureA pins the WHOLE SkipCounts
+// struct, not one field at a time. The per-counter tests above each prove
+// their own line was refused; only a total pins the counters against drift in
+// the other direction — a line counted TWICE, or a line counted that was never
+// refused at all.
+//
+// Unparseable == 0 is the load-bearing zero. Fixture A ends with a trailing
+// newline, so the final read yields an empty line; drop consume's blank-line
+// case and every well-formed transcript in the fleet would report one
+// unparseable line it never had. That is the same class of dishonesty as the
+// overlong refusal going missing, pointed the opposite way, and nothing else
+// in this file would notice it.
+func TestReadSessionSkipCountsAreExactForFixtureA(t *testing.T) {
+	want := SkipCounts{
+		ToolResults:    1, // the planted-secret tool result
+		HarnessLines:   7, // six wrappers + one isMeta line
+		NoPromptSource: 1,
+		ArrayContent:   1,
+		Overlong:       0, // no line here is near the 16 MiB cap
+		Unparseable:    0, // see above: the trailing newline is not a refusal
+	}
+	if got := read(t, fileA).Skipped; got != want {
+		t.Fatalf("SkipCounts = %+v, want %+v", got, want)
+	}
+}
+
 func TestReadSessionExcludesAbsentPromptSourceAndCountsIt(t *testing.T) {
 	s := read(t, fileA)
 	if strings.Contains(body(s), plantedNoSource) {
@@ -154,6 +181,26 @@ func TestReadSessionExcludesArrayContentUserLines(t *testing.T) {
 	}
 	if s.Skipped.ArrayContent != 1 {
 		t.Fatalf("Skipped.ArrayContent = %d, want 1 — a user line whose content is not a plain string is an unrecognised shape and fails closed", s.Skipped.ArrayContent)
+	}
+}
+
+// TestReadSessionCountsObjectShapedContentAsUnparseable pins the fifth
+// classification gate's else-branch. A user line whose message.content is
+// neither a string nor an array of blocks — an object, a number, a null, an
+// absent field — is an UNRECOGNISED shape, not a known-and-declined one, so it
+// counts as Unparseable rather than ArrayContent. Both exclude; the difference
+// is what the operator reads in the numbers, and an unrecognised shape filed
+// under a shape we do recognise would hide the arrival of a new line format.
+func TestReadSessionCountsObjectShapedContentAsUnparseable(t *testing.T) {
+	s := read(t, fileB)
+	if strings.Contains(body(s), plantedObject) {
+		t.Fatalf("an object-shaped user line reached a Turn: %s", body(s))
+	}
+	if s.Skipped.Unparseable != 1 {
+		t.Fatalf("Skipped.Unparseable = %d, want 1", s.Skipped.Unparseable)
+	}
+	if s.Skipped.ArrayContent != 0 {
+		t.Fatalf("Skipped.ArrayContent = %d, want 0 — an object is not an array, and filing it as one would hide a new line shape arriving", s.Skipped.ArrayContent)
 	}
 }
 
@@ -358,7 +405,7 @@ func TestReadSessionRecordsModels(t *testing.T) {
 func TestReadSessionNeverSurfacesToolResultContent(t *testing.T) {
 	planted := []string{
 		plantedToolResult, plantedToolInput, plantedThinking, plantedAttachment,
-		plantedIsMeta, plantedNoSource, plantedArray, plantedTornTail,
+		plantedIsMeta, plantedNoSource, plantedArray, plantedTornTail, plantedObject,
 	}
 	for _, path := range []string{fileA, fileB, fileC, fileD} {
 		s := read(t, path)
