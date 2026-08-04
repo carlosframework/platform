@@ -262,3 +262,66 @@ func TestAuthLoginUsesConfiguredDefault(t *testing.T) {
 		t.Fatalf("credential stored = %+v, want one for the configured console", c)
 	}
 }
+
+func TestAuthDefaultVerb(t *testing.T) {
+	useTempCredentials(t)
+	cwd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+
+	// Nothing configured: the report explains the built-in behavior rather
+	// than printing an empty string.
+	if err := authDefault(&out, nil); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"no default", defaultConsole, "carlos auth default"} {
+		if !strings.Contains(out.String(), want) {
+			t.Fatalf("bare report missing %q:\n%s", want, out.String())
+		}
+	}
+
+	// Set the global; the value is normalized on write and read back with
+	// its source.
+	out.Reset()
+	if err := authDefault(&out, []string{"https://global.example/"}); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	if err := authDefault(&out, nil); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), "https://global.example") ||
+		!strings.Contains(out.String(), filepath.Join(".carlos", "config")) {
+		t.Fatalf("report after set:\n%s", out.String())
+	}
+
+	// -project writes ./.carlos/config, which then overrides the global.
+	out.Reset()
+	if err := authDefault(&out, []string{"-project", "https://project.example"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(cwd, ".carlos", "config")); err != nil {
+		t.Fatalf("-project did not write ./.carlos/config: %v", err)
+	}
+	out.Reset()
+	if err := authDefault(&out, nil); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), "https://project.example") {
+		t.Fatalf("project default not effective:\n%s", out.String())
+	}
+
+	// A bad URL is refused at set time, and -project with nothing to set
+	// is a usage error, not a silent no-op.
+	if err := authDefault(&out, []string{"ftp://nope"}); err == nil {
+		t.Fatal("setting an invalid console must fail")
+	}
+	if err := authDefault(&out, []string{"-project"}); err == nil {
+		t.Fatal("-project with no URL must be a usage error")
+	}
+	if err := authDefault(&out, []string{"a", "b"}); err == nil {
+		t.Fatal("two positional args must be a usage error")
+	}
+}
