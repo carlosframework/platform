@@ -17,6 +17,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -26,6 +27,7 @@ import (
 	"github.com/carlosframework/platform/internal/edge"
 	"github.com/carlosframework/platform/internal/ledger"
 	"github.com/carlosframework/platform/internal/ledger/carbon"
+	"github.com/carlosframework/platform/internal/ledger/contributors"
 	"github.com/carlosframework/platform/internal/ledger/milestones"
 	"github.com/carlosframework/platform/internal/ledger/roadmap"
 	"github.com/carlosframework/platform/internal/release"
@@ -3593,5 +3595,437 @@ func TestCarbonAccrueRefusesMalformedFromBeforeNothingToAccrue(t *testing.T) {
 	}
 	if !strings.Contains(string(out), "not a YYYY-MM-DD UTC day") {
 		t.Fatalf("output = %s, want the malformed-date refusal", out)
+	}
+}
+
+// ---- Task 5: carlos ledger contributors accrue ----
+
+// loginFromArgs pulls the login a `gh api users/<login> --jq ...` call
+// named, out of the args GH.User builds — the fake Run functions below use
+// it so a users/ response echoes back the login it was asked about.
+func loginFromArgs(args []string) string {
+	for _, a := range args {
+		if strings.HasPrefix(a, "users/") {
+			return strings.TrimPrefix(a, "users/")
+		}
+	}
+	return ""
+}
+
+// fakeContributorsRun answers contributors' two gh call shapes — a commits
+// page and a user profile — from a small, fixed fixture: one login
+// (paulca) with two commits, one plain and one carrying a Claude Fable 5
+// AI trailer. This is the SAME shape contributorsFixtureRows() below
+// documents as what Aggregate produces from it, so a test can seed a fake
+// chain's head with exactly what a fresh collect against this fixture will
+// produce.
+func fakeContributorsRun(t *testing.T) func(ctx context.Context, args ...string) ([]byte, error) {
+	t.Helper()
+	return func(ctx context.Context, args ...string) ([]byte, error) {
+		joined := strings.Join(args, " ")
+		switch {
+		case strings.Contains(joined, "/commits?"):
+			return []byte(
+				`{"sha":"c1","login":"paulca","bot":false,"trailers":[]}` + "\n" +
+					`{"sha":"c2","login":"paulca","bot":false,"trailers":["Co-Authored-By: Claude Fable 5 <noreply@anthropic.com>"]}` + "\n",
+			), nil
+		case strings.Contains(joined, "users/"):
+			login := loginFromArgs(args)
+			return []byte(fmt.Sprintf(
+				`{"login":%q,"name":"Paul Campbell","bio":"builds things","html_url":"https://github.com/paulca","avatar_url":"https://avatars.githubusercontent.com/u/1"}`,
+				login)), nil
+		}
+		return nil, fmt.Errorf("fakeContributorsRun: unexpected args %v", args)
+	}
+}
+
+// contributorsFixtureRows is exactly what Aggregate produces from
+// fakeContributorsRun's fixture over -repos acme/demo: gh:paulca counted
+// once per commit (2), ai:claude-fable-5 counted once (the trailer appears
+// on one of the two commits) — sorted commits desc, matching Aggregate's
+// own published order.
+func contributorsFixtureRows() []contributors.Contributor {
+	return []contributors.Contributor{
+		{ID: "gh:paulca", Kind: "human", Name: "Paul Campbell", Bio: "builds things", Commits: 2,
+			URL: "https://github.com/paulca", Avatar: "https://avatars.githubusercontent.com/u/1"},
+		{ID: "ai:claude-fable-5", Kind: "ai", Name: "Claude Fable 5", Commits: 1, URL: contributors.DefaultAIURL},
+	}
+}
+
+// fakeContributorsOversizeRun answers the same two call shapes with 60
+// distinct human logins, each carrying a profile at every field's literal
+// structural cap — the SAME worst case
+// internal/ledger/contributors/contributors_test.go's own
+// TestBuildPayloadRefusesOversizePayload proves crosses ledger.MaxPayload
+// at 55 rows (Task 4's fix), not a second invented worst-case shape: this
+// fixture just drives that same shape through the real collector path
+// (gh Run -> Aggregate -> BuildPayload) instead of constructing a Payload
+// by hand.
+func fakeContributorsOversizeRun(t *testing.T) func(ctx context.Context, args ...string) ([]byte, error) {
+	t.Helper()
+	const n = 60
+	name := strings.Repeat("N", contributors.MaxName)
+	bio := strings.Repeat("B", contributors.MaxBio)
+	url := "https://" + strings.Repeat("u", contributors.MaxURL-len("https://"))
+	avatar := "https://" + strings.Repeat("a", contributors.MaxURL-len("https://"))
+	return func(ctx context.Context, args ...string) ([]byte, error) {
+		joined := strings.Join(args, " ")
+		switch {
+		case strings.Contains(joined, "/commits?"):
+			lines := make([]string, 0, n)
+			for i := 0; i < n; i++ {
+				lines = append(lines, fmt.Sprintf(`{"sha":"c%03d","login":"contrib%03d","bot":false,"trailers":[]}`, i, i))
+			}
+			return []byte(strings.Join(lines, "\n") + "\n"), nil
+		case strings.Contains(joined, "users/"):
+			login := loginFromArgs(args)
+			return []byte(fmt.Sprintf(`{"login":%q,"name":%q,"bio":%q,"html_url":%q,"avatar_url":%q}`,
+				login, name, bio, url, avatar)), nil
+		}
+		return nil, fmt.Errorf("fakeContributorsOversizeRun: unexpected args %v", args)
+	}
+}
+
+// stubContributorsGH swaps the newContributorsGH seam for one built on run,
+// so runLedgerContributorsAccrue never shells out to a real `gh` binary
+// during a test — newMilestonesGH's own reason.
+func stubContributorsGH(t *testing.T, run func(ctx context.Context, args ...string) ([]byte, error)) {
+	t.Helper()
+	orig := newContributorsGH
+	newContributorsGH = func() *contributors.GH {
+		return &contributors.GH{Run: run, MaxPerRepo: contributors.MaxCommitsPerRepo}
+	}
+	t.Cleanup(func() { newContributorsGH = orig })
+}
+
+// mustContributorsPayload builds and marshals a valid contributors payload
+// for seeding a fake chain's head in tests, failing the test on any
+// BuildPayload error — mustCarbonPayload's own shape.
+func mustContributorsPayload(t *testing.T, rows []contributors.Contributor, repos []string, since, now time.Time) json.RawMessage {
+	t.Helper()
+	p, err := contributors.BuildPayload(rows, repos, since, now)
+	if err != nil {
+		t.Fatalf("mustContributorsPayload: %v", err)
+	}
+	b, err := json.Marshal(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+// fakeContributorsLedger is a minimal, stateful in-memory contributors
+// chain — fakeCarbonLedger's own shape, but serving only the /entries door:
+// runLedgerContributorsAccrue never walks the whole chain (Architecture:
+// this feed dedups on "is this snapshot different from the head one"), so
+// it never calls /head either.
+type fakeContributorsLedger struct {
+	mu       sync.Mutex
+	entries  []ledger.Step
+	appended []string // raw payload JSON, one per successful append through the handler
+}
+
+func newFakeContributorsLedger(t *testing.T, seedPayloads ...json.RawMessage) *fakeContributorsLedger {
+	t.Helper()
+	f := &fakeContributorsLedger{}
+	for _, p := range seedPayloads {
+		f.appendRaw(p)
+	}
+	return f
+}
+
+func (f *fakeContributorsLedger) appendRaw(payload json.RawMessage) ledger.Step {
+	var prevKey, prevSHA string
+	if len(f.entries) > 0 {
+		last := f.entries[len(f.entries)-1]
+		prevKey, prevSHA = last.Key, last.SHA256
+	}
+	e := ledger.Entry{
+		Schema: ledger.Schema, Ledger: contributorsLedgerName, Writer: "vicky@keymail.dev",
+		TS: time.Now().UTC().Format(time.RFC3339), Payload: payload,
+		PrevKey: prevKey, PrevSHA256: prevSHA,
+	}
+	eb, _ := json.Marshal(e)
+	sha := ledger.SHA256Hex(eb)
+	key := ledger.EntryKey(apiTestAccount, "platform", contributorsLedgerName, e.TS, sha)
+	step := ledger.Step{Key: key, SHA256: sha, Entry: e}
+	f.entries = append(f.entries, step)
+	return step
+}
+
+func (f *fakeContributorsLedger) handler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /api/cli/apps/"+apiTestAccount+"/platform/ledgers/contributors/entries", func(w http.ResponseWriter, r *http.Request) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		if len(f.entries) == 0 {
+			http.NotFound(w, r)
+			return
+		}
+		limit := 1
+		if l := r.URL.Query().Get("limit"); l != "" {
+			if n, err := strconv.Atoi(l); err == nil && n > 0 {
+				limit = n
+			}
+		}
+		steps := make([]ledger.Step, 0, limit)
+		for i := len(f.entries) - 1; i >= 0 && len(steps) < limit; i-- {
+			steps = append(steps, f.entries[i])
+		}
+		json.NewEncoder(w).Encode(map[string]any{"entries": steps, "next": nil, "count": len(steps)})
+	})
+	mux.HandleFunc("POST /api/cli/apps/"+apiTestAccount+"/platform/ledgers/contributors/append", func(w http.ResponseWriter, r *http.Request) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		var body struct {
+			Payload json.RawMessage `json:"payload"`
+		}
+		b, _ := io.ReadAll(r.Body)
+		json.Unmarshal(b, &body)
+		f.appendRaw(body.Payload)
+		f.appended = append(f.appended, string(body.Payload))
+		json.NewEncoder(w).Encode(map[string]any{"count": len(f.entries), "sha256": f.entries[len(f.entries)-1].SHA256})
+	})
+	return mux
+}
+
+// TestRunLedgerContributorsAccrueRequiresApp: -app names which app's chain
+// this is, and there is no default — refused BEFORE resolving a session,
+// asserted in a subprocess for log.Fatal's own reason
+// (TestRunLedgerMilestonesAccrueRequiresApp).
+func TestRunLedgerContributorsAccrueRequiresApp(t *testing.T) {
+	if os.Getenv("CARLOS_TEST_LEDGER_CONTRIBUTORS_NO_APP") == "1" {
+		runLedgerContributorsAccrue([]string{"-overlay", ""})
+		return
+	}
+	cmd := exec.Command(os.Args[0], "-test.run=TestRunLedgerContributorsAccrueRequiresApp", "-test.v")
+	cmd.Env = append(os.Environ(), "CARLOS_TEST_LEDGER_CONTRIBUTORS_NO_APP=1")
+	out, err := cmd.CombinedOutput()
+	if err == nil {
+		t.Fatalf("contributors accrue with no -app succeeded; output:\n%s", out)
+	}
+	if !strings.Contains(string(out), "usage: carlos ledger contributors accrue -app") {
+		t.Fatalf("output = %s, want the usage line naming -app", out)
+	}
+	if strings.Contains(string(out), "carlos auth login") {
+		t.Fatalf("output = %s, want the -app refusal, not a session error", out)
+	}
+}
+
+// TestContributorsAccrueDryRunWritesNothing: -dry-run reads the head entry
+// and collects, but the append door must never be called.
+func TestContributorsAccrueDryRunWritesNothing(t *testing.T) {
+	useTempCredentials(t)
+	clearDeploymentEnv(t)
+	stubContributorsGH(t, fakeContributorsRun(t))
+
+	fake := newFakeContributorsLedger(t) // genesis: no head yet
+	ts := httptest.NewServer(fake.handler())
+	defer ts.Close()
+	loginTo(t, ts.URL, "vicky@keymail.dev")
+
+	buf := captureStdout(t)
+	runLedgerContributorsAccrue([]string{
+		"-app", "platform", "-account", apiTestAccount,
+		"-repos", "acme/demo", "-overlay", "", "-dry-run",
+	})
+	out := buf.String()
+
+	if len(fake.appended) != 0 {
+		t.Fatalf("append door called under -dry-run: %v", fake.appended)
+	}
+	if !strings.Contains(out, "would be appended") {
+		t.Fatalf("stdout = %q, want the dry-run summary line", out)
+	}
+	if !strings.Contains(out, "gh:paulca") {
+		t.Fatalf("stdout = %q, want the printed table to list gh:paulca", out)
+	}
+}
+
+// TestContributorsAccrueUnchangedSnapshotAppendsNothing: a head entry
+// carrying EXACTLY what a fresh collect would produce (ignoring
+// updated_at) must append nothing, and say so.
+func TestContributorsAccrueUnchangedSnapshotAppendsNothing(t *testing.T) {
+	useTempCredentials(t)
+	clearDeploymentEnv(t)
+	stubContributorsGH(t, fakeContributorsRun(t))
+
+	seed := mustContributorsPayload(t, contributorsFixtureRows(), []string{"acme/demo"}, time.Time{}, time.Now().Add(-time.Hour))
+	fake := newFakeContributorsLedger(t, seed)
+	ts := httptest.NewServer(fake.handler())
+	defer ts.Close()
+	loginTo(t, ts.URL, "vicky@keymail.dev")
+
+	buf := captureStdout(t)
+	runLedgerContributorsAccrue([]string{
+		"-app", "platform", "-account", apiTestAccount,
+		"-repos", "acme/demo", "-overlay", "", "-yes",
+	})
+	out := buf.String()
+
+	if len(fake.appended) != 0 {
+		t.Fatalf("append door called for an unchanged snapshot: %v", fake.appended)
+	}
+	if !strings.Contains(out, "contributors unchanged (2 contributors) — nothing appended") {
+		t.Fatalf("stdout = %q, want the unchanged message naming 2 contributors", out)
+	}
+}
+
+// TestContributorsAccrueForceAppendsUnchangedSnapshot: -force appends even
+// when the collected snapshot is unchanged from the head entry.
+func TestContributorsAccrueForceAppendsUnchangedSnapshot(t *testing.T) {
+	useTempCredentials(t)
+	clearDeploymentEnv(t)
+	stubContributorsGH(t, fakeContributorsRun(t))
+
+	seed := mustContributorsPayload(t, contributorsFixtureRows(), []string{"acme/demo"}, time.Time{}, time.Now().Add(-time.Hour))
+	fake := newFakeContributorsLedger(t, seed)
+	ts := httptest.NewServer(fake.handler())
+	defer ts.Close()
+	loginTo(t, ts.URL, "vicky@keymail.dev")
+
+	buf := captureStdout(t)
+	runLedgerContributorsAccrue([]string{
+		"-app", "platform", "-account", apiTestAccount,
+		"-repos", "acme/demo", "-overlay", "", "-yes", "-force",
+	})
+	out := buf.String()
+
+	if len(fake.appended) != 1 {
+		t.Fatalf("appended %d entries under -force, want 1: %v", len(fake.appended), fake.appended)
+	}
+	if strings.Contains(out, "unchanged") {
+		t.Fatalf("stdout = %q, want no unchanged message under -force", out)
+	}
+	if !strings.Contains(out, "appended 2 contributor") {
+		t.Fatalf("stdout = %q, want the appended summary line", out)
+	}
+}
+
+// TestContributorsAccrueAppendsOnCountChange: a head entry describing a
+// DIFFERENT snapshot must append the freshly collected one.
+func TestContributorsAccrueAppendsOnCountChange(t *testing.T) {
+	useTempCredentials(t)
+	clearDeploymentEnv(t)
+	stubContributorsGH(t, fakeContributorsRun(t))
+
+	oldRows := []contributors.Contributor{
+		{ID: "gh:someoneelse", Kind: "human", Name: "Someone Else", Commits: 5, URL: "https://github.com/someoneelse"},
+	}
+	seed := mustContributorsPayload(t, oldRows, []string{"acme/demo"}, time.Time{}, time.Now().Add(-time.Hour))
+	fake := newFakeContributorsLedger(t, seed)
+	ts := httptest.NewServer(fake.handler())
+	defer ts.Close()
+	loginTo(t, ts.URL, "vicky@keymail.dev")
+
+	buf := captureStdout(t)
+	runLedgerContributorsAccrue([]string{
+		"-app", "platform", "-account", apiTestAccount,
+		"-repos", "acme/demo", "-overlay", "", "-yes",
+	})
+	out := buf.String()
+
+	if len(fake.appended) != 1 {
+		t.Fatalf("appended %d entries, want 1: %v", len(fake.appended), fake.appended)
+	}
+	var got contributors.Payload
+	if err := json.Unmarshal([]byte(fake.appended[0]), &got); err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Contributors) != 2 {
+		t.Fatalf("appended Contributors = %d, want 2 (the fresh collect, not the old 1-row snapshot)", len(got.Contributors))
+	}
+	if !strings.Contains(out, "appended 2 contributor") {
+		t.Fatalf("stdout = %q, want the appended summary line", out)
+	}
+}
+
+// TestContributorsAccrueRefusesOversizePayloadLocally: a collected snapshot
+// whose marshalled bytes are at or over ledger.MaxPayload must be refused
+// LOCALLY, before any append reaches the console — asserted in a
+// subprocess so the process's own non-zero exit and refusal text are what
+// the test checks, matching TestRunLedgerMilestonesAccrueRefusesInvalidPendingBeforeAppending's
+// own pattern for a before-append refusal.
+func TestContributorsAccrueRefusesOversizePayloadLocally(t *testing.T) {
+	if os.Getenv("CARLOS_TEST_LEDGER_CONTRIBUTORS_OVERSIZE") == "1" {
+		useTempCredentials(t)
+		clearDeploymentEnv(t)
+		stubContributorsGH(t, fakeContributorsOversizeRun(t))
+
+		mux := http.NewServeMux()
+		mux.HandleFunc("GET /api/cli/apps/"+apiTestAccount+"/platform/ledgers/contributors/entries", func(w http.ResponseWriter, r *http.Request) {
+			http.NotFound(w, r) // genesis
+		})
+		mux.HandleFunc("POST /api/cli/apps/"+apiTestAccount+"/platform/ledgers/contributors/append", func(w http.ResponseWriter, r *http.Request) {
+			fmt.Println("APPEND CALLED — this must never happen")
+		})
+		ts := httptest.NewServer(mux)
+		defer ts.Close()
+		loginTo(t, ts.URL, "vicky@keymail.dev")
+
+		runLedgerContributorsAccrue([]string{
+			"-app", "platform", "-account", apiTestAccount,
+			"-repos", "acme/demo", "-overlay", "", "-yes",
+		})
+		return
+	}
+
+	cmd := exec.Command(os.Args[0], "-test.run=TestContributorsAccrueRefusesOversizePayloadLocally", "-test.v")
+	cmd.Env = append(os.Environ(), "CARLOS_TEST_LEDGER_CONTRIBUTORS_OVERSIZE=1")
+	out, err := cmd.CombinedOutput()
+	if err == nil {
+		t.Fatalf("accrue with an oversize collected snapshot succeeded; output:\n%s", out)
+	}
+	if strings.Contains(string(out), "APPEND CALLED") {
+		t.Fatalf("append door was called before the oversize refusal:\n%s", out)
+	}
+	if !strings.Contains(string(out), "bytes") {
+		t.Fatalf("output = %s, want BuildPayload's refusal to name the measured size", out)
+	}
+	if !strings.Contains(string(out), "-since") || !strings.Contains(string(out), "hidden") {
+		t.Fatalf("output = %s, want the wrapped refusal to name the operator's levers (-since, hidden)", out)
+	}
+}
+
+// TestContributorsAccrueGenesisAppends: no head entry at all appends the
+// freshly collected snapshot.
+func TestContributorsAccrueGenesisAppends(t *testing.T) {
+	useTempCredentials(t)
+	clearDeploymentEnv(t)
+	stubContributorsGH(t, fakeContributorsRun(t))
+
+	fake := newFakeContributorsLedger(t) // genesis: no head yet
+	ts := httptest.NewServer(fake.handler())
+	defer ts.Close()
+	loginTo(t, ts.URL, "vicky@keymail.dev")
+
+	buf := captureStdout(t)
+	runLedgerContributorsAccrue([]string{
+		"-app", "platform", "-account", apiTestAccount,
+		"-repos", "acme/demo", "-overlay", "", "-yes",
+	})
+	out := buf.String()
+
+	if len(fake.appended) != 1 {
+		t.Fatalf("appended %d entries at genesis, want 1: %v", len(fake.appended), fake.appended)
+	}
+	var got contributors.Payload
+	if err := json.Unmarshal([]byte(fake.appended[0]), &got); err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Contributors) != 2 {
+		t.Fatalf("appended Contributors = %d, want 2 (gh:paulca, ai:claude-fable-5)", len(got.Contributors))
+	}
+	if !strings.Contains(out, "appended 2 contributor") {
+		t.Fatalf("stdout = %q, want the appended summary line", out)
+	}
+}
+
+// TestLedgerUsageListsContributors: the usage text is the only discovery
+// surface a verb has, and a sub-verb missing from it is a sub-verb nobody
+// finds.
+func TestLedgerUsageListsContributors(t *testing.T) {
+	if !strings.Contains(ledgerUsage, "contributors accrue") {
+		t.Fatalf("ledgerUsage does not list the contributors sub-verb:\n%s", ledgerUsage)
 	}
 }

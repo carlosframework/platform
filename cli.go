@@ -21,6 +21,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 	"text/tabwriter"
 	"time"
@@ -29,6 +30,7 @@ import (
 	"github.com/carlosframework/platform/internal/edge"
 	"github.com/carlosframework/platform/internal/ledger"
 	"github.com/carlosframework/platform/internal/ledger/carbon"
+	"github.com/carlosframework/platform/internal/ledger/contributors"
 	"github.com/carlosframework/platform/internal/ledger/milestones"
 	"github.com/carlosframework/platform/internal/ledger/roadmap"
 	"github.com/carlosframework/platform/internal/registry"
@@ -1219,6 +1221,22 @@ commands:
                                        already been pruned from — it ignores
                                        -from/-to/-transcripts entirely; the
                                        row file names its own period.
+  contributors accrue -app <a> [-account <acct>] [-repos <owner/repo,...>]
+                       [-overlay docs/ledgers/contributors.json]
+                       [-since YYYY-MM-DD] [-dry-run] [-yes] [-force]
+                                       collect commits and public profiles
+                                       (via gh, on THIS machine) across
+                                       -repos, apply the curated overlay,
+                                       and publish the current contributor
+                                       snapshot as one full-replacement
+                                       entry — idempotent: a re-run whose
+                                       snapshot is unchanged from the head
+                                       entry appends nothing. -force appends
+                                       even when unchanged. -dry-run reads
+                                       the head entry and prints the
+                                       snapshot but writes nothing; without
+                                       -yes, confirms interactively before
+                                       appending.
   verify  -app <a> -account <sqid> -url <https://status-host> <ledger>
                                        walk a PUBLISHED chain over plain
                                        HTTPS and re-hash every entry — needs
@@ -1258,6 +1276,8 @@ func RunLedger(args []string) {
 		RunLedgerMilestones(args[1:])
 	case "carbon":
 		RunLedgerCarbon(args[1:])
+	case "contributors":
+		RunLedgerContributors(args[1:])
 	case "verify":
 		runLedgerVerify(args[1:])
 	default:
@@ -2291,6 +2311,239 @@ func runLedgerCarbonAccrue(args []string) {
 	}
 	fmt.Fprintf(stdout, "appended carbon %s..%s (%d sessions, %d output tokens, %v kg central)\n",
 		payload.PeriodStart, payload.PeriodEnd, payload.Sessions, payload.OutputTokens, payload.KgCentral)
+}
+
+// ---- carlos ledger contributors ----
+
+// contributorsLedgerName is the one ledger name this sub-verb ever writes
+// to — hardcoded for carbonLedgerName's own reason: "contributors" is the
+// ledger's identity, not a caller choice.
+const contributorsLedgerName = "contributors"
+
+// contributorsAIDomain is the email domain Aggregate treats as this
+// project's own AI trailers (spec §6.1, plan ruling #15) — Anthropic's,
+// verbatim.
+const contributorsAIDomain = "anthropic.com"
+
+// defaultContributorsRepos is -repos' default — the same four
+// carlosframework repos milestones accrues from by default, named again
+// here rather than shared: each verb owns its own default list, matching
+// defaultMilestoneRepos' own convention, so one verb's default can move
+// without silently moving the other's.
+var defaultContributorsRepos = []string{
+	"carlosframework/platform",
+	"carlosframework/rastrillo",
+	"carlosframework/website",
+	"carlosframework/skills",
+}
+
+// contributorsLedgerUsage is RunLedgerContributors' own usage line, printed
+// for a bare "carlos ledger contributors", an unrecognized sub, and "-h" —
+// the same bare/unknown/-h convention every other ledger usage constant
+// follows.
+var contributorsLedgerUsage = "usage: carlos ledger contributors <command>\n\n" +
+	"commands:\n" +
+	"  accrue -app <a> [-account <acct>] [-repos " + strings.Join(defaultContributorsRepos, ",") + "]\n" +
+	"         [-overlay docs/ledgers/contributors.json] [-since YYYY-MM-DD]\n" +
+	"         [-dry-run] [-yes] [-force]\n" +
+	"                                       collect and publish the current\n" +
+	"                                       contributor snapshot (see carlos\n" +
+	"                                       ledger -h)\n"
+
+// RunLedgerContributors dispatches the contributors sub-verb group under
+// "ledger".
+func RunLedgerContributors(args []string) {
+	if len(args) == 0 {
+		fmt.Fprint(os.Stderr, contributorsLedgerUsage)
+		os.Exit(1)
+	}
+	switch args[0] {
+	case "accrue":
+		runLedgerContributorsAccrue(args[1:])
+	default:
+		fmt.Fprint(os.Stderr, contributorsLedgerUsage)
+		os.Exit(1)
+	}
+}
+
+// newContributorsGH is the seam runLedgerContributorsAccrue calls through
+// instead of contributors.NewGH directly — newMilestonesGH's own reason: a
+// test substitutes a *GH whose Run reads fixtures instead of shelling out
+// to a real `gh` binary (which this sandbox, and most CI, has neither
+// installed nor authenticated).
+var newContributorsGH = contributors.NewGH
+
+// runLedgerContributorsAccrue is the CLI end of §3.2's contributors chain.
+// Unlike milestones and carbon, this feed's idempotency is not a chain
+// scan: it is a full-replacement snapshot, so the only entry that can ever
+// differ from a fresh collect is the newest one (Architecture: "contributors
+// dedups on 'is this snapshot different from the head one'"). The steps,
+// in order:
+//
+//  1. Parse the overlay file BEFORE dialing the console — a malformed
+//     curated file is the operator's mistake to see immediately, matching
+//     roadmap publish's and milestones accrue's own before-dialing checks.
+//  2. Resolve the console session.
+//  3. Read the HEAD entry only, through ledgerEntries with limit=1 (never a
+//     whole-chain walk — there is nothing to dedup against but the newest
+//     entry). errNoLedgerHead means genesis: no head to compare against.
+//  4. Collect commits per repo, then public profiles for every surviving
+//     human login, through the injected Source.
+//  5. Aggregate, then apply the overlay.
+//  6. BuildPayload — which is also where the payload-size refusal lives
+//     (Task 4 review: the budget is BuildPayload's own job, not re-derived
+//     here). Its error is surfaced with the operator's levers: narrow the
+//     window with -since, or hide someone in the overlay who genuinely
+//     asked — never as a size tool.
+//  7. Same(new, head) and not -force: nothing appended, exit clean.
+//  8. Print the table; -dry-run stops here; confirm unless -yes.
+//  9. One append.
+func runLedgerContributorsAccrue(args []string) {
+	fs := flag.NewFlagSet("ledger contributors accrue", flag.ExitOnError)
+	app := fs.String("app", "", "app name")
+	acctRaw := ledgerAccountFlag(fs)
+	repos := fs.String("repos", strings.Join(defaultContributorsRepos, ","), "comma-separated owner/repo list to collect commits and profiles from")
+	overlayPath := fs.String("overlay", "docs/ledgers/contributors.json", "path to the curated contributors overlay file (repo-relative); empty to skip it")
+	since := fs.String("since", "", "only count commits on/after this date (YYYY-MM-DD); default: full history")
+	dryRun := fs.Bool("dry-run", false, "read the head entry and collect the current snapshot; append nothing")
+	yes := fs.Bool("yes", false, "append without an interactive confirmation")
+	force := fs.Bool("force", false, "append even if the collected snapshot is unchanged from the head entry")
+	consoleFlag := fs.String("console", "", "console origin to accrue through (default: the only logged-in one)")
+	fs.Parse(args)
+	if *app == "" {
+		log.Fatal("usage: carlos ledger contributors accrue -app <a> [-account <acct>] [-repos <owner/repo,...>] " +
+			"[-overlay docs/ledgers/contributors.json] [-since YYYY-MM-DD] [-dry-run] [-yes] [-force]")
+	}
+	repoList := splitCommaList(*repos)
+
+	var sinceTime time.Time
+	if *since != "" {
+		t, err := time.Parse("2006-01-02", *since)
+		if err != nil {
+			log.Fatalf("ledger contributors accrue: -since: %v", err)
+		}
+		sinceTime = t
+	}
+
+	// Step 1.
+	var overlay contributors.Overlay
+	if *overlayPath != "" {
+		raw, err := os.ReadFile(*overlayPath)
+		if err != nil {
+			log.Fatalf("ledger contributors accrue: %v", err)
+		}
+		overlay, err = contributors.ParseOverlay(raw)
+		if err != nil {
+			log.Fatalf("ledger contributors accrue: %v", err)
+		}
+	}
+
+	// Step 2.
+	sess := ledgerAPISession(*consoleFlag)
+	fmt.Fprintf(stdout, "using %s as %s\n", sess.console, sess.address)
+	ctx := context.Background()
+
+	// Step 3.
+	var head *contributors.Payload
+	page, err := sess.ledgerEntries(ctx, *acctRaw, *app, contributorsLedgerName, ledger.Cursor{}, 1)
+	if err != nil && !errors.Is(err, errNoLedgerHead) {
+		log.Fatal(err)
+	}
+	if err == nil && len(page.Entries) > 0 {
+		h, perr := contributors.ParsePayload(page.Entries[0].Entry.Payload)
+		if perr != nil {
+			log.Fatalf("ledger contributors accrue: head entry: %v", perr)
+		}
+		head = &h
+	}
+
+	// Step 4.
+	src := contributors.Source(newContributorsGH())
+	commitsByRepo := make(map[string][]contributors.Commit, len(repoList))
+	for _, r := range repoList {
+		cs, err := src.Commits(ctx, r, sinceTime)
+		if err != nil {
+			log.Fatalf("ledger contributors accrue: %v", err)
+		}
+		commitsByRepo[r] = cs
+	}
+
+	logins := map[string]bool{}
+	for _, cs := range commitsByRepo {
+		for _, c := range cs {
+			if c.IsBot || c.Login == "" {
+				continue
+			}
+			logins[c.Login] = true
+		}
+	}
+	loginList := make([]string, 0, len(logins))
+	for l := range logins {
+		loginList = append(loginList, l)
+	}
+	sort.Strings(loginList)
+
+	profiles := make(map[string]contributors.Profile, len(loginList))
+	for _, l := range loginList {
+		p, err := src.User(ctx, l)
+		if err != nil {
+			log.Fatalf("ledger contributors accrue: %v", err)
+		}
+		profiles[l] = p
+	}
+
+	// Step 5.
+	rows, err := contributors.Aggregate(commitsByRepo, profiles, contributorsAIDomain)
+	if err != nil {
+		log.Fatalf("ledger contributors accrue: %v", err)
+	}
+	rows = overlay.Apply(rows)
+
+	// Step 6. BuildPayload's own error already names the measured size, the
+	// cap and the row count (Task 4 review fix) — this wraps it with the
+	// levers an operator actually has, rather than re-deriving the check.
+	payload, err := contributors.BuildPayload(rows, repoList, sinceTime, time.Now())
+	if err != nil {
+		log.Fatalf("ledger contributors accrue: %v — narrow the window with -since (the metric label follows), "+
+			"or set \"hidden\" in the overlay ONLY for someone who genuinely asked to be removed (never as a size lever); "+
+			"if this fires on real data, the payload-vs-blob design decision is what gets revisited, not the list — truncation is not an option", err)
+	}
+
+	// Step 7.
+	if head != nil && !*force && contributors.Same(payload, *head) {
+		fmt.Fprintf(stdout, "contributors unchanged (%d contributors) — nothing appended\n", len(payload.Contributors))
+		return
+	}
+
+	// Step 8.
+	w := tabwriter.NewWriter(stdout, 0, 4, 2, ' ', 0)
+	fmt.Fprintln(w, "ID\tKIND\tNAME\tCOMMITS")
+	for _, c := range payload.Contributors {
+		fmt.Fprintf(w, "%s\t%s\t%s\t%d\n", c.ID, c.Kind, c.Name, c.Commits)
+	}
+	w.Flush()
+
+	if *dryRun {
+		fmt.Fprintf(stdout, "-dry-run: %d contributor(s) would be appended; nothing written\n", len(payload.Contributors))
+		return
+	}
+	if !*yes {
+		fmt.Fprintf(stdout, "append %d contributor(s) to %q? [y/N] ", len(payload.Contributors), contributorsLedgerName)
+		if !confirmYes() {
+			fmt.Fprintln(stdout, "aborted — nothing appended")
+			return
+		}
+	}
+
+	// Step 9.
+	payloadJSON, err := json.Marshal(payload)
+	if err != nil {
+		log.Fatalf("ledger contributors accrue: %v", err)
+	}
+	if _, err := sess.ledgerAppend(ctx, *acctRaw, *app, contributorsLedgerName, json.RawMessage(payloadJSON)); err != nil {
+		log.Fatalf("ledger contributors accrue: %v", err)
+	}
+	fmt.Fprintf(stdout, "appended %d contributor(s)\n", len(payload.Contributors))
 }
 
 // runLedgerVerify never calls resolveMode/ledgerAPISession — verifying a
