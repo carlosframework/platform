@@ -54,6 +54,7 @@ func BuildCorpus(ctx context.Context, st *store.Store, o BuildOpts) (*BuildResul
 		return nil, err
 	}
 	discovered := make(map[string]string, len(paths))
+	sessionPaths := make([]string, 0, len(paths))
 	for _, p := range paths {
 		id := sessionIDFromPath(p)
 		if !sessionIDRe.MatchString(id) {
@@ -67,6 +68,7 @@ func BuildCorpus(ctx context.Context, st *store.Store, o BuildOpts) (*BuildResul
 			continue
 		}
 		discovered[id] = p
+		sessionPaths = append(sessionPaths, p)
 	}
 	retained, err := st.SessionIDs()
 	if err != nil {
@@ -85,14 +87,29 @@ func BuildCorpus(ctx context.Context, st *store.Store, o BuildOpts) (*BuildResul
 	// transcripts and BEFORE any content is read into a corpus. A flagged
 	// session is unpublishable until the contributor has said what to do
 	// about it; there is no fourth option and no --force.
-	if len(o.CrownJewels) > 0 {
-		flags, err := control.Sweep(o.CrownJewels, paths, o.Threshold)
-		if err != nil {
-			return nil, err
-		}
-		if undisposed := control.Undisposed(flags, o.Controls); len(undisposed) > 0 {
-			return nil, undisposedErr(undisposed)
-		}
+	//
+	// An EMPTY term list is refused rather than treated as "nothing to check".
+	// Design decision 8 makes this check mandatory IN CODE, and a build that
+	// skipped it on an empty slice would make it mandatory only in a caller —
+	// with the second consequence that the terms would also be missing from
+	// leakscan's literal set, so a corpus naming three crown jewels in a
+	// published prompt would promote cleanly. Zero terms is the state a
+	// forgotten flag produces, and it is the one state that must not read as
+	// "no crown jewels to worry about".
+	if len(o.CrownJewels) == 0 {
+		return nil, fmt.Errorf("prompts: no crown-jewel term list — §6.3's centralised-service sweep is mandatory and an empty list would silently disable both it and the scanner's literal check. Pass the reviewed list (docs/ledgers/prompts-crownjewels.txt)")
+	}
+	// Scored over SESSION paths only: a stray .jsonl is not a session, and
+	// flagging one produces a "session id" no sessions-file verb can dispose
+	// of — control's parser rejects every id that is not a UUID or an
+	// agent-<hex>, so the build would be permanently stuck behind a refusal
+	// whose own remedy the parser refuses to accept.
+	flags, err := control.Sweep(o.CrownJewels, sessionPaths, o.Threshold)
+	if err != nil {
+		return nil, err
+	}
+	if undisposed := control.Undisposed(flags, o.Controls); len(undisposed) > 0 {
+		return nil, undisposedErr(undisposed)
 	}
 
 	b := &builder{
@@ -124,6 +141,7 @@ type builder struct {
 	cached     map[string]string // the summary cache as it was found
 	summaries  map[string]string // the live summary cache, rebuilt from scratch
 	totals     Totals
+	staged     Manifest // the manifest as staged — never re-derived afterwards
 	redacted   map[string]int
 	shardCount int
 	newIDs     []string
@@ -174,16 +192,15 @@ func (b *builder) run(ctx context.Context) (*BuildResult, error) {
 		return nil, err
 	}
 
-	idx := b.index()
-	man := b.manifest(stage)
-	manRaw, err := marshalDoc(man)
-	if err != nil {
-		return nil, err
-	}
+	// The manifest and its sha are read back from STAGING rather than
+	// re-derived. Re-marshalling would be the same bytes today and a silent
+	// divergence the first time the manifest gained a field that depends on
+	// the staging directory — publishing a hash of a blob that was never
+	// uploaded, which is the one error the chain cannot survive.
 	return &BuildResult{
-		Index:    idx,
-		Manifest: man,
-		Payload:  buildPayload(man, sha256Hex(manRaw), stage.bytes(), b.redacted),
+		Index:    b.index(),
+		Manifest: b.staged,
+		Payload:  buildPayload(b.staged, stage.shas[ManifestFile], stage.bytes(), b.redacted),
 		Dir:      dir,
 		New:      b.newIDs,
 	}, nil
@@ -263,7 +280,15 @@ func (b *builder) session(ctx context.Context, id string, prior SessionRow) erro
 
 	row := SessionRow{ID: id, Source: b.opts.Source, Contributor: b.opts.Contributor}
 	var turns []transcript.Turn
+	// One tally for the WHOLE session, closed only after summarisation: a
+	// summary or a gist that comes back carrying an email is redacted like any
+	// other published string, and a redaction the row does not count is a
+	// marker the reader is shown beside a number that denies it.
 	tally := redact.Tally{}
+	// carried is what a PRUNED session already published, per category. A
+	// discovered session is redacted from raw with today's rules, so its tally
+	// is the whole count and there is nothing to carry.
+	var carried map[string]int
 
 	if path, ok := b.discovered[id]; ok {
 		// On disk: redact from RAW, with today's rules, from scratch. The
@@ -275,33 +300,30 @@ func (b *builder) session(ctx context.Context, id string, prior SessionRow) erro
 			return err
 		}
 		turns = b.redactTurns(s.Turns, tally)
-		row.Models = orEmpty(s.Models)
+		row.Models = b.redactStrings(s.Models, tally)
 		row.StartedAt, row.EndedAt = s.StartedAt, s.EndedAt
 		row.Prompts = s.Prompts
 		row.Skipped = skipMap(s.Skipped)
-		row.Redacted = tallyMap(tally)
 	} else {
 		// Pruned: the retained corpus is all there is. It is ALREADY redacted,
 		// so this pass is §5.2's re-pass — it finds only what a rule added
 		// since the last build finds, and those counts ADD to the ones already
 		// published rather than replacing them.
 		//
-		// Counting the markers in the retained text instead would be exact for
-		// THIS build and inconsistent with every discovered session, which
+		// Counting the markers in the retained text INSTEAD would be exact for
+		// this build and inconsistent with every discovered session, which
 		// counts redactions PERFORMED: a structural rule that swallows an
 		// earlier rule's marker performs two redactions and leaves one marker,
 		// and the published prompt cap can truncate a marker away entirely. A
 		// count that changed the first time a session pruned would be the
-		// worse dishonesty. The one case the carry undercounts is a session
-		// that was withheld (so its tombstone published no counts), then
-		// pruned, then re-dispositioned `reviewed`: its content publishes
-		// fully redacted, with only the redactions this build's re-pass found.
+		// worse dishonesty. So the carry is the number, and markerFloor below
+		// is what stops the carry from ever contradicting the material.
 		loaded, err := b.st.LoadSession(id)
 		if err != nil {
 			return fmt.Errorf("prompts: loading retained session %s: %w", id, err)
 		}
 		turns = b.redactTurns(loaded, tally)
-		row.Models = orEmpty(prior.Models)
+		row.Models = b.redactStrings(prior.Models, tally)
 		row.StartedAt, row.EndedAt = prior.StartedAt, prior.EndedAt
 		row.Skipped = prior.Skipped
 		row.Prompts = countPrompts(turns)
@@ -311,7 +333,7 @@ func (b *builder) session(ctx context.Context, id string, prior SessionRow) erro
 			// and honest about being all there is.
 			row.StartedAt, row.EndedAt = turns[0].TS, turns[len(turns)-1].TS
 		}
-		row.Redacted = addCounts(copyCounts(prior.Redacted), tallyMap(tally))
+		carried = copyCounts(prior.Redacted)
 	}
 
 	// Retained BEFORE the withheld check: a withheld session's redacted turns
@@ -341,7 +363,6 @@ func (b *builder) session(ctx context.Context, id string, prior SessionRow) erro
 	}
 
 	row.Reviewed = hasCtl && ctl.Mode == control.ModeReviewed
-	row.Redactions = sumCounts(row.Redacted)
 	row.Turns = len(turns)
 
 	published, entries := b.publish(id, turns)
@@ -357,6 +378,12 @@ func (b *builder) session(ctx context.Context, id string, prior SessionRow) erro
 	if p := lastPrompt(turns); p != "" {
 		row.LastPrompt = snippet(p)
 	}
+
+	// The tally is closed here, after summarisation, and floored by what the
+	// published material visibly shows.
+	row.Redacted = addCounts(carried, tallyMap(tally))
+	row.Redacted = markerFloor(row.Redacted, published, row.Summary, row.FirstPrompt, row.LastPrompt)
+	row.Redactions = sumCounts(row.Redacted)
 
 	b.rows = append(b.rows, row)
 	b.totals.Sessions++
@@ -389,6 +416,63 @@ func (b *builder) redactTurns(in []transcript.Turn, tally redact.Tally) []transc
 		}
 	}
 	return out
+}
+
+// redactStrings passes a published []string through the chain. Models go
+// through it for the same reason tool names do: a model id is a string the
+// corpus publishes, and the one published field that skipped the chain would
+// be the one field an odd value could ride out on — today an unredactable
+// model string would fail the leakscan instead of being redacted.
+func (b *builder) redactStrings(v []string, tally redact.Tally) []string {
+	if len(v) == 0 {
+		return []string{}
+	}
+	return b.red.Walk(v, tally).([]string)
+}
+
+// markerFloor raises a row's per-category counts to at least the number of
+// markers the PUBLISHED material actually shows.
+//
+// It is a no-op for every ordinary session — a tally of redactions performed
+// is always >= the markers that survive, since a structural rule can swallow
+// an earlier marker and the prompt cap can truncate one away. It exists for
+// the one sequence where the carry has nothing to carry: a session withheld
+// (its tombstone publishes no counts by design), then pruned, then
+// re-dispositioned `reviewed`. Without this floor that row publishes
+// `redactions: 0` in the same file as a `first_prompt` reading
+// "mail me at ⟦redacted: email⟧" — not an undercount but a visible
+// self-contradiction, which is worse than either number alone.
+func markerFloor(counts map[string]int, turns []corpusTurn, extra ...string) map[string]int {
+	seen := map[string]int{}
+	count := func(s string) {
+		for i := 0; i < len(s); {
+			if cat, n := markerCatAt(s, i); n > 0 {
+				seen[cat]++
+				i += n
+				continue
+			}
+			i++
+		}
+	}
+	for _, t := range turns {
+		count(t.Text)
+		count(t.Gist)
+		for _, name := range t.Tools {
+			count(name)
+		}
+	}
+	for _, s := range extra {
+		count(s)
+	}
+	if counts == nil {
+		counts = map[string]int{}
+	}
+	for cat, n := range seen {
+		if counts[cat] < n {
+			counts[cat] = n
+		}
+	}
+	return counts
 }
 
 // publish turns redacted turns into the lines the corpus actually carries: a
@@ -500,9 +584,14 @@ func (b *builder) stage() (*staging, error) {
 		if !ok || len(turns) == 0 {
 			// A tombstone has no file, and neither does a session whose every
 			// line the reader refused — its row still publishes, with the skip
-			// counts that explain it. An EMPTY .jsonl would be a file leakscan
-			// cannot decode, and an unparseable staged file is a refusal: a
-			// session that published nothing would take the whole build down.
+			// counts that explain it.
+			//
+			// leakscan reads an empty staged file as "carries nothing to leak"
+			// and returns no hits, so this is not a fail-closed requirement: it
+			// is that a zero-byte blob is an object uploaded, hashed and
+			// committed to by an append-only chain for the sake of holding
+			// nothing. The row's skip counts say what happened; an empty file
+			// would only say it again, permanently.
 			continue
 		}
 		var body []byte
@@ -541,7 +630,8 @@ func (b *builder) stage() (*staging, error) {
 		return nil, err
 	}
 
-	manRaw, err := marshalDoc(b.manifest(s))
+	b.staged = b.manifest(s)
+	manRaw, err := marshalDoc(b.staged)
 	if err != nil {
 		return nil, err
 	}
@@ -722,15 +812,27 @@ func undisposedErr(flags []control.Flag) error {
 	return fmt.Errorf("%s", b.String())
 }
 
-// dispositions is the one paragraph every crown-jewel refusal ends with. It is
-// shared between the sweep refusal and the leakscan refusal because they are
-// the same decision at two different moments, and an operator who has read one
-// should recognise the other rather than think the tool broke.
+// dispositions is what the SWEEP refusal ends with: the sweep scored the raw
+// transcript, and all three verbs answer it because all three are decisions
+// about whether that session publishes.
 const dispositions = "Add one line per session to the sessions file, then build again:\n" +
 	"  withhold <id> <personal-safety|security|third-party|beyond-intent>   publish a tombstone: date, prompt count and reason, no content\n" +
 	"  omit <id>                                                            publish nothing at all; only the omitted count moves\n" +
 	"  reviewed <id> <note>                                                 publish it; the count publishes too, as security_reviewed\n" +
 	"There is no --force: over-withholding is recoverable, publication is not (§6)."
+
+// scanRemedies is what the SCAN refusal ends with, and it is deliberately NOT
+// the paragraph above. The sweep asks "does this session's narrative touch the
+// crown jewels?", which `reviewed` answers. The scanner asks "is a crown-jewel
+// term in the bytes about to be published?", which `reviewed` does not answer
+// at all — a session already marked reviewed still refuses here, because the
+// term is still in the corpus. Only removing the term from the published
+// material, or the session from the corpus, clears it.
+const scanRemedies = "Only two things clear this, and `reviewed` is not one of them — it answers the sweep's question (does this session's narrative touch the crown jewels), not the scanner's (is the term in the bytes going up):\n" +
+	"  withhold <id> <reason>   publish a tombstone; the session's content, term and all, does not publish\n" +
+	"  omit <id>                publish nothing at all for that session\n" +
+	"Or, if the term is too broad to be worth withholding a session over, take it out of the crown-jewel term list — that is a reviewed file and a PR, which is the right weight for widening what publishes.\n" +
+	"There is no --force and no --skip-scan: over-withholding is recoverable, publication is not (§6)."
 
 // leakErr renders a scanner refusal. It prints each hit's rule, file and
 // MASKED path — never the matched bytes; a verifier that echoes the credential
@@ -748,7 +850,7 @@ func leakErr(hits []leakscan.Hit, s *staging, crownJewels []string) error {
 		for _, f := range found {
 			fmt.Fprintf(&b, "  %q appears in %s\n", f.term, f.file)
 		}
-		b.WriteString(dispositions)
+		b.WriteString(scanRemedies)
 	}
 	return fmt.Errorf("%s", b.String())
 }

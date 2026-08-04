@@ -306,26 +306,33 @@ func sumCounts(m map[string]int) int {
 	return n
 }
 
-// markers is the published marker vocabulary as literal strings, built from
-// the redactor's own category list so the two can never disagree about what a
-// marker looks like.
-var markers = func() []string {
+// markers is the published marker vocabulary as literal strings paired with
+// the category each one names, built from the redactor's own category list so
+// the two can never disagree about what a marker looks like.
+var markers = func() []struct{ text, category string } {
 	cats := redact.Categories()
-	out := make([]string, len(cats))
+	out := make([]struct{ text, category string }, len(cats))
 	for i, c := range cats {
-		out[i] = redact.Mark(c)
+		out[i] = struct{ text, category string }{redact.Mark(c), string(c)}
 	}
 	return out
 }()
 
-// markerAt returns the byte length of a marker beginning exactly at s[i:], or 0.
-func markerAt(s string, i int) int {
+// markerCatAt returns the category and byte length of a marker beginning
+// exactly at s[i:], or ("", 0).
+func markerCatAt(s string, i int) (string, int) {
 	for _, m := range markers {
-		if strings.HasPrefix(s[i:], m) {
-			return len(m)
+		if strings.HasPrefix(s[i:], m.text) {
+			return m.category, len(m.text)
 		}
 	}
-	return 0
+	return "", 0
+}
+
+// markerAt returns the byte length of a marker beginning exactly at s[i:], or 0.
+func markerAt(s string, i int) int {
+	_, n := markerCatAt(s, i)
+	return n
 }
 
 // truncate caps s at max BYTES without ever cutting a ⟦redacted: …⟧ marker in

@@ -150,11 +150,18 @@ func newStore(t *testing.T) *store.Store {
 	return st
 }
 
+// testTerms is the crown-jewel list every build needs, because §6.3's sweep is
+// mandatory in code and an empty list is a refusal. These three strings occur
+// in no fixture, so an ordinary test build neither flags nor trips the
+// scanner; the tests that want either supply their own list.
+var testTerms = []string{"ZZCROWNAZZ", "ZZCROWNBZZ", "ZZCROWNCZZ"}
+
 func testOpts(root string) BuildOpts {
 	return BuildOpts{
 		Root:        root,
 		Contributor: testAuthor,
 		Source:      testSource,
+		CrownJewels: testTerms,
 		Now:         fixedClock(),
 	}
 }
@@ -244,4 +251,20 @@ func mustJSON(t *testing.T, raw string, v any) {
 	if err := json.Unmarshal([]byte(raw), v); err != nil {
 		t.Fatalf("decoding: %v\n%s", err, raw)
 	}
+}
+
+// leakySummariser returns what an unlucky model returns: the very thing the
+// prompt asked it not to echo.
+type leakySummariser struct{}
+
+func (leakySummariser) Session(context.Context, []string) (string, error) {
+	return "worked with ada@example.com on the ledger", nil
+}
+
+func (leakySummariser) Gists(_ context.Context, replies []string) ([]string, error) {
+	out := make([]string, len(replies))
+	for i := range replies {
+		out[i] = "replied to ada@example.com"
+	}
+	return out, nil
 }

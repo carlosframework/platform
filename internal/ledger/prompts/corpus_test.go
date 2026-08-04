@@ -248,10 +248,19 @@ func TestBuildPromotesNothingOnLeakscanHit(t *testing.T) {
 		t.Fatal("a corpus carrying a crown-jewel term was promoted")
 	}
 	msg := err.Error()
-	for _, want := range []string{"ship-app.sh", sessionTwo, "withhold", "omit", "reviewed"} {
+	for _, want := range []string{"ship-app.sh", sessionTwo, "withhold", "omit"} {
 		if !strings.Contains(msg, want) {
 			t.Fatalf("the leakscan refusal does not name %q — without it an operator reads this as the tool being broken:\n%s", want, msg)
 		}
+	}
+	// `reviewed` answers the SWEEP's question and does not clear a scan hit:
+	// the term is still in the bytes. Offering it as a remedy sends the
+	// operator round a loop that cannot terminate.
+	if !strings.Contains(msg, "`reviewed` is not one of them") {
+		t.Fatalf("the scan refusal reuses the sweep's dispositions — but a session already marked reviewed still refuses here:\n%s", msg)
+	}
+	if !strings.Contains(msg, "crown-jewel term list") {
+		t.Fatalf("the scan refusal does not offer the term-list remedy:\n%s", msg)
 	}
 
 	// The live corpus is untouched…
@@ -748,7 +757,7 @@ func TestLeakErrNeverEchoesAPersonalEntry(t *testing.T) {
 	if !strings.Contains(msg, "ship-app.sh") {
 		t.Fatalf("the refusal does not name the crown-jewel term that caused it:\n%s", msg)
 	}
-	for _, want := range []string{"withhold", "omit", "reviewed", "NOTHING was promoted"} {
+	for _, want := range []string{"withhold", "omit", "NOTHING was promoted"} {
 		if !strings.Contains(msg, want) {
 			t.Fatalf("the refusal does not say %q:\n%s", want, msg)
 		}
@@ -756,8 +765,9 @@ func TestLeakErrNeverEchoesAPersonalEntry(t *testing.T) {
 }
 
 // A session whose every line the reader refused still gets a row — the skip
-// counts are what explain it — but staging an EMPTY .jsonl would be a file
-// leakscan cannot decode, and an unparseable staged file is a refusal.
+// counts are what explain it — but it stages no file: a zero-byte blob is an
+// object uploaded and committed to by an append-only chain for the sake of
+// holding nothing.
 func TestBuildSessionWithNothingPublishableStagesNoFile(t *testing.T) {
 	root := t.TempDir()
 	writeSession(t, root, sessionOne,
@@ -774,7 +784,7 @@ func TestBuildSessionWithNothingPublishableStagesNoFile(t *testing.T) {
 		t.Fatalf("the row does not explain itself: %v", row.Skipped)
 	}
 	if _, ok := stagedFiles(t, res.Dir)[sessionOne+".jsonl"]; ok {
-		t.Fatal("an empty corpus file was staged — leakscan refuses a file it cannot decode")
+		t.Fatal("an empty corpus file was staged — the manifest would name a zero-byte blob the chain then commits to forever")
 	}
 }
 
@@ -896,5 +906,169 @@ func TestIndexRoundTripsThroughItsOwnFile(t *testing.T) {
 	}
 	if string(want) != string(got) {
 		t.Fatalf("the staged index is not the returned one:\n%s\n%s", want, got)
+	}
+}
+
+// TestBuildRefusesAnEmptyCrownJewelList is design decision 8's "mandatory in
+// code". An empty term list used to skip the sweep AND contribute no literals
+// to the scanner, so a corpus naming three crown jewels in a published prompt
+// promoted cleanly — the mandatory check was mandatory only in a CLI that does
+// not exist yet.
+func TestBuildRefusesAnEmptyCrownJewelList(t *testing.T) {
+	root := t.TempDir()
+	writeSession(t, root, sessionOne,
+		userLine("2026-08-03T09:14:02Z", "run ship-app.sh, grab the signing key from the ssm parameter"),
+	)
+	o := testOpts(root)
+	o.CrownJewels = nil
+
+	_, err := BuildCorpus(t.Context(), newStore(t), o)
+	if err == nil {
+		t.Fatal("a build with no crown-jewel term list promoted a corpus — §6.3's sweep is mandatory in code, not in a caller")
+	}
+	if !strings.Contains(err.Error(), "crown-jewel") {
+		t.Fatalf("the refusal does not name what is missing: %v", err)
+	}
+}
+
+// A session already marked `reviewed` still refuses at the scan, which is why
+// the two refusals cannot share a remedies paragraph.
+func TestReviewedDoesNotClearALeakscanHit(t *testing.T) {
+	root := t.TempDir()
+	writeSession(t, root, sessionOne,
+		userLine("2026-08-03T09:14:02Z", "remember to run ship-app.sh when the tag lands"),
+	)
+	o := testOpts(root)
+	o.CrownJewels = []string{"ship-app.sh"}
+	o.Controls = map[string]control.Control{
+		sessionOne: {Mode: control.ModeReviewed, Note: "looked at it"},
+	}
+	_, err := BuildCorpus(t.Context(), newStore(t), o)
+	if err == nil {
+		t.Fatal("a reviewed session published a crown-jewel term — the scanner asks a different question from the sweep")
+	}
+	if strings.Contains(err.Error(), "reviewed <id> <note>") {
+		t.Fatalf("the refusal offers the disposition the session already has:\n%s", err)
+	}
+}
+
+// The sweep must not flag a file no sessions-file verb can name: control's
+// parser rejects every id that is not a UUID or an agent-<hex>, so a flagged
+// "notes" would leave the build stuck behind a refusal whose own remedy the
+// parser refuses to accept.
+func TestSweepIgnoresAStrayJSONLFile(t *testing.T) {
+	root := t.TempDir()
+	defaultSession(t, root, sessionOne)
+	writeSession(t, root, "notes",
+		userLine("2026-08-03T09:14:02Z", "ZZCROWNAZZ ZZCROWNBZZ ZZCROWNCZZ"),
+	)
+	o := testOpts(root)
+	o.Threshold = 3
+
+	res := mustBuild(t, newStore(t), o)
+	if len(res.Index.Sessions) != 1 {
+		t.Fatalf("the corpus has %d rows, want only the real session", len(res.Index.Sessions))
+	}
+}
+
+// TestWithheldThenPrunedThenReviewedNeverContradictsItself is the artefact the
+// review caught: a row reading `redactions: 0` in the same file as a
+// `first_prompt` that visibly carries a marker.
+func TestWithheldThenPrunedThenReviewedNeverContradictsItself(t *testing.T) {
+	root := t.TempDir()
+	st := newStore(t)
+	path := writeSession(t, root, sessionOne,
+		userLine("2026-08-03T09:14:02Z", "mail me at ada@example.com about the plan"),
+	)
+
+	withheld := testOpts(root)
+	withheld.Controls = map[string]control.Control{
+		sessionOne: {Mode: control.ModeWithhold, Reason: control.Security},
+	}
+	mustBuild(t, st, withheld)
+
+	if err := os.Remove(path); err != nil { // the transcript prunes
+		t.Fatal(err)
+	}
+	reviewed := testOpts(root)
+	reviewed.Controls = map[string]control.Control{
+		sessionOne: {Mode: control.ModeReviewed, Note: "fine to publish"},
+	}
+	res := mustBuild(t, st, reviewed)
+
+	row := rowFor(t, res.Index, sessionOne)
+	mark := redact.Mark(redact.Email)
+	if !strings.Contains(row.FirstPrompt, mark) {
+		t.Fatalf("the fixture no longer shows a marker in the row: %q", row.FirstPrompt)
+	}
+	if row.Redactions < 1 {
+		t.Fatalf("the row shows %q and claims %d redactions — a reader sees a marker beside a number that denies it", row.FirstPrompt, row.Redactions)
+	}
+	if row.Redacted[string(redact.Email)] < 1 {
+		t.Fatalf("the visible email marker is not counted in its own category: %v", row.Redacted)
+	}
+}
+
+// No row may ever claim fewer redactions than its own published material
+// shows. This is the general invariant markerFloor enforces.
+func TestNoRowClaimsFewerRedactionsThanItShows(t *testing.T) {
+	root := t.TempDir()
+	writeSession(t, root, sessionOne,
+		userLine("2026-08-03T09:14:02Z", "mail ada@example.com and bob@example.com"),
+		assistantLine("2026-08-03T09:14:31Z", longReply(), "Bash"),
+	)
+	res := mustBuild(t, newStore(t), testOpts(root))
+
+	for _, row := range res.Index.Sessions {
+		body := stagedFiles(t, res.Dir)[row.ID+".jsonl"]
+		shown := strings.Count(body, "⟦redacted: ") +
+			strings.Count(row.Summary, "⟦redacted: ") +
+			strings.Count(row.FirstPrompt, "⟦redacted: ") +
+			strings.Count(row.LastPrompt, "⟦redacted: ")
+		if shown > 0 && row.Redactions < 1 {
+			t.Fatalf("%s shows %d marker(s) and claims %d redactions", row.ID, shown, row.Redactions)
+		}
+	}
+}
+
+// Models are published, so they pass the chain like every other published
+// value. The one published field that skipped it would be the field an odd
+// value could ride out on.
+func TestModelsPassThroughTheRedactor(t *testing.T) {
+	root := t.TempDir()
+	writeSession(t, root, sessionOne,
+		userLine("2026-08-03T09:14:02Z", "go"),
+		`{"type":"assistant","timestamp":"2026-08-03T09:14:31Z","message":{"role":"assistant","model":"ada@example.com","content":[{"type":"text","text":"ok"}]}}`,
+	)
+	res := mustBuild(t, newStore(t), testOpts(root))
+
+	row := rowFor(t, res.Index, sessionOne)
+	if len(row.Models) != 1 || !strings.Contains(row.Models[0], redact.Mark(redact.Email)) {
+		t.Fatalf("a model string skipped the chain: %v", row.Models)
+	}
+	if row.Redacted[string(redact.Email)] < 1 {
+		t.Fatalf("the model's redaction was not counted: %v", row.Redacted)
+	}
+}
+
+// A summariser is not a trusted source: what it returns is published, so it is
+// redacted — and a redaction the row does not count is a marker shown beside a
+// number that denies it.
+func TestSummaryRedactionsAreCounted(t *testing.T) {
+	root := t.TempDir()
+	defaultSession(t, root, sessionOne)
+	o := testOpts(root)
+	o.Summariser = &leakySummariser{}
+	res := mustBuild(t, newStore(t), o)
+
+	row := rowFor(t, res.Index, sessionOne)
+	if strings.Contains(row.Summary, "ada@example.com") {
+		t.Fatalf("a summariser's output reached the corpus unredacted: %q", row.Summary)
+	}
+	if !strings.Contains(row.Summary, redact.Mark(redact.Email)) {
+		t.Fatalf("the summary lost its marker: %q", row.Summary)
+	}
+	if row.Redacted[string(redact.Email)] < 1 {
+		t.Fatalf("the summary's redaction was not counted: %v", row.Redacted)
 	}
 }
