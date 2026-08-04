@@ -24,6 +24,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -2993,5 +2994,55 @@ func TestExecBackendSeedFailureKeepsPreexistingDB(t *testing.T) {
 	got, err := os.ReadFile(b.defaultDBPath(host))
 	if err != nil || string(got) != "live data" {
 		t.Fatalf("pre-existing database = %q, %v; want it untouched by a failed seed", got, err)
+	}
+}
+
+// A seed that exits 0 but backgrounds a child holding its stderr pipe open is
+// a SUCCESS. os/exec's WaitDelay fires on the success path too — Run returns
+// ErrWaitDelay instead of nil — and treating that as a failure would fail the
+// wake and delete the database the seed had just correctly built, leaving the
+// host fresh again on the next wake: permanently un-wakeable.
+func TestExecBackendSeedSucceedsDespiteLingeringChild(t *testing.T) {
+	b := testExecBackend(t)
+	host := "leaky-seed.example.com"
+	// argv is: seed --db <path> → $3 is the database path. The backgrounded
+	// sleeper inherits stderr and holds the pipe open past the drain grace.
+	stageSeedScript(t, b, host, "v1", "printf seeded > \"$3\"\nsleep 5 &\nexit 0\n")
+
+	prevTimeout, prevGrace := seedTimeout, seedDrainGrace
+	seedTimeout, seedDrainGrace = 10*time.Second, 200*time.Millisecond
+	t.Cleanup(func() { seedTimeout, seedDrainGrace = prevTimeout, prevGrace })
+
+	if err := b.Seed(context.Background(), registry.Route{Host: host, Kind: "instance", Seed: `["seed"]`}); err != nil {
+		t.Fatalf("Seed = %v, want nil — the seed exited 0; a leaked output pipe is not a failed seed", err)
+	}
+	got, err := os.ReadFile(b.defaultDBPath(host))
+	if err != nil || string(got) != "seeded" {
+		t.Fatalf("seeded database = %q, %v; want it kept — deleting it would make the host fresh again next wake", got, err)
+	}
+}
+
+// The delete guard is fail-safe by construction: it arms ONLY on a definite
+// "not there". Asserted on the rule itself, because the interesting inputs —
+// a stat that failed for a reason other than absence — are exactly the ones an
+// integration test can't stage reliably.
+func TestSeedCreatedTheDB(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		statErr error
+		want    bool
+	}{
+		{"database is there", nil, false},
+		{"definitely absent", &os.PathError{Op: "stat", Path: "/data/x.db", Err: syscall.ENOENT}, true},
+		{"bare ErrNotExist", os.ErrNotExist, true},
+		{"unreadable", &os.PathError{Op: "stat", Path: "/data/x.db", Err: syscall.EACCES}, false},
+		{"path not traversable", &os.PathError{Op: "stat", Path: "/data/x.db", Err: syscall.ENOTDIR}, false},
+		{"i/o error", &os.PathError{Op: "stat", Path: "/data/x.db", Err: syscall.EIO}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := seedCreatedTheDB(tc.statErr); got != tc.want {
+				t.Fatalf("seedCreatedTheDB(%v) = %v, want %v — an inconclusive stat must never arm the removal of a database", tc.statErr, got, tc.want)
+			}
+		})
 	}
 }

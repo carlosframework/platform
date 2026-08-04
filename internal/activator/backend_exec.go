@@ -203,10 +203,10 @@ func (b *ExecBackend) Seed(ctx context.Context, rt registry.Route) error {
 	}
 
 	// Whether the database existed BEFORE the seed ran decides whether a
-	// failed seed may clean up after itself (below). On the wake path it never
-	// does — Restore reported fresh — so the normal answer is false.
+	// failed seed may clean up after itself (below). On the wake path it is
+	// always absent — Restore reported fresh.
 	_, statErr := os.Stat(dbPath)
-	dbPreexisting := statErr == nil
+	seedOwnsDB := seedCreatedTheDB(statErr)
 
 	ctx, cancel := context.WithTimeout(ctx, seedTimeout)
 	defer cancel()
@@ -228,6 +228,18 @@ func (b *ExecBackend) Seed(ctx context.Context, rt registry.Route) error {
 	cmd.WaitDelay = seedDrainGrace
 	log.Printf("activator: seeding %s: %s %s", host, b.liveLink(host), strings.Join(argv, " "))
 	if err := cmd.Run(); err != nil {
+		// WaitDelay reports on the SUCCESS path too: a seed that exits 0 after
+		// backgrounding something (a helper, a stray `&`) leaves the inherited
+		// stderr pipe open, and Run then returns ErrWaitDelay INSTEAD of nil
+		// even though the process exited 0. Treating that as a failure would
+		// fail the wake AND delete the database the seed had just correctly
+		// built — leaving the host fresh again next wake, i.e. permanently
+		// un-wakeable. The exit status is the verdict; the leaked pipe is a
+		// log line.
+		if errors.Is(err, exec.ErrWaitDelay) && cmd.ProcessState != nil && cmd.ProcessState.Success() {
+			log.Printf("activator: seeded %s (it exited 0 but left a child holding its output pipe open for more than %s)", host, seedDrainGrace)
+			return nil
+		}
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 			err = fmt.Errorf("timed out after %s and was killed: %w", seedTimeout, err)
 		}
@@ -238,7 +250,7 @@ func (b *ExecBackend) Seed(ctx context.Context, rt registry.Route) error {
 		// half-seeded instance this whole path exists to prevent. Only a
 		// database that wasn't there when we started is ours to remove, and
 		// under the lease nothing else can have written it.
-		if !dbPreexisting {
+		if seedOwnsDB {
 			for _, p := range []string{dbPath, dbPath + "-wal", dbPath + "-shm"} {
 				_ = os.Remove(p)
 			}
@@ -251,6 +263,16 @@ func (b *ExecBackend) Seed(ctx context.Context, rt registry.Route) error {
 	log.Printf("activator: seeded %s", host)
 	return nil
 }
+
+// seedCreatedTheDB decides, from the stat taken just BEFORE a seed ran,
+// whether the database at that path can only be the seed's own work — the
+// single condition under which a failed seed's cleanup may delete it.
+//
+// Fail-safe by construction: ONLY a definite "not there" says yes. A stat that
+// merely failed — a permission error, an I/O error, a path that stopped being
+// traversable — means "there might be data here", and a guard on deleting live
+// data must never arm itself because we couldn't look.
+func seedCreatedTheDB(statErr error) bool { return os.IsNotExist(statErr) }
 
 // seedTimeout bounds a first-boot seed run — a wedged seed must fail the wake
 // (which releases the lease) rather than sit on it. seedDrainGrace is how long
