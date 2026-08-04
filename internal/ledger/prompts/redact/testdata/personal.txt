@@ -1,0 +1,16 @@
+# testdata/personal.txt — a contributor's §6.3 personal redaction budget.
+#
+# One entry per non-blank, non-comment line. A line wrapped in slashes is a
+# regular expression AND a literal: the literal rule is emitted first, so a
+# path-shaped line is never silently reinterpreted as a pattern it cannot
+# match. Every entry here is a fixture, not anybody's real string.
+
+fixture-personal-phrase
+
+# Path-shaped, slash-wrapped: as a pattern `srv/fixture+data` means "srv/fixtur
+# followed by one or more e followed by data", which does NOT match the line's
+# own text. The literal rule is what catches it.
+/srv/fixture+data/
+
+# Genuinely a pattern.
+/fixture-pattern-[0-9]+/
