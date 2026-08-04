@@ -33,6 +33,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/carlosframework/platform/internal/domains"
 )
 
 // Rate limits. Deliberately generous for humans and tight for scripts: the
@@ -699,8 +701,9 @@ func (s *Server) handleCLINewAccount(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	name := strings.TrimSpace(req.Name)
-	if name == "" || len(name) > 64 {
-		jsonError(w, http.StatusBadRequest, "an account needs a name (up to 64 characters)")
+	if !domains.ValidAccountName(name) {
+		jsonError(w, http.StatusBadRequest,
+			"an account name appears in URLs and -account: 1-63 characters of a-z, 0-9 and hyphen, no leading or trailing hyphen")
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)

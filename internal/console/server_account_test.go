@@ -514,26 +514,26 @@ func TestNewAccountScreen(t *testing.T) {
 	// Creating from the screen lands you in the account it made.
 	csrf := sessionToken(t, fx, c)
 	st, loc, _ := postForm(t, c, fx.ts.URL+"/accounts/new",
-		url.Values{"csrf": {csrf}, "name": {"Woodstar"}})
+		url.Values{"csrf": {csrf}, "name": {"woodstar"}})
 	if st != http.StatusSeeOther {
 		t.Fatalf("create = %d -> %q, want 303", st, loc)
 	}
 	accts, _ := fx.st.AccountsFor("paul@keymail.dev")
 	var made *Account
 	for i := range accts {
-		if accts[i].Name == "Woodstar" {
+		if accts[i].Name == "woodstar" {
 			made = &accts[i]
 		}
 	}
 	if made == nil {
-		t.Fatalf("AccountsFor = %+v, want a Woodstar", accts)
+		t.Fatalf("AccountsFor = %+v, want a woodstar", accts)
 	}
 	if loc != "/a/"+made.Sqid+"/" {
 		t.Fatalf("landed at %q, want /a/%s/", loc, made.Sqid)
 	}
 	// And the account you landed in is the one the header now names.
 	_, _, body = get(t, c, fx.ts.URL+loc)
-	if h := header(t, body); !strings.Contains(h, "Woodstar") {
+	if h := header(t, body); !strings.Contains(h, "woodstar") {
 		t.Errorf("the header does not name the account just created:\n%s", h)
 	}
 }
@@ -549,8 +549,36 @@ func TestNewAccountScreenRejectsAnEmptyNameInPlace(t *testing.T) {
 	if st != http.StatusSeeOther || loc != "/accounts/new" {
 		t.Fatalf("empty name = %d -> %q, want 303 -> /accounts/new", st, loc)
 	}
-	if _, _, body := get(t, c, fx.ts.URL+"/accounts/new"); !strings.Contains(body, "needs a name") {
+	if _, _, body := get(t, c, fx.ts.URL+"/accounts/new"); !strings.Contains(body, "Account names appear in URLs") {
 		t.Errorf("the screen does not say why it refused:\n%s", body)
+	}
+}
+
+// The three edges where a human types a name all refuse a non-slug; the
+// auto-mint path (address-named personal accounts) must NOT be validated —
+// a mint that can refuse strands a signed-in user.
+func TestNewAccountNameValidated(t *testing.T) {
+	fx := newConsoleFixture(t)
+	c := newBrowser(t)
+	signUp(t, fx, c, "code-1")
+	csrf := sessionToken(t, fx, c)
+	before, err := fx.st.AccountsFor("paul@keymail.dev")
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, loc, _ := postForm(t, c, fx.ts.URL+"/accounts/new", url.Values{"csrf": {csrf}, "name": {"Paul's Stuff!"}})
+	if st != http.StatusSeeOther || loc != "/accounts/new" {
+		t.Fatalf("bad name = %d -> %q, want 303 back to the form", st, loc)
+	}
+	after, err := fx.st.AccountsFor("paul@keymail.dev")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(after) != len(before) {
+		t.Fatal("a rejected name must not create an account")
+	}
+	if st, _, _ := postForm(t, c, fx.ts.URL+"/accounts/new", url.Values{"csrf": {csrf}, "name": {"amadan"}}); st != http.StatusSeeOther {
+		t.Fatalf("good name = %d, want 303 into the new account", st)
 	}
 }
 
@@ -675,19 +703,19 @@ func TestCreateAccountFromConsole(t *testing.T) {
 	csrf := sessionToken(t, fx, c)
 
 	st, loc, _ := postForm(t, c, fx.ts.URL+"/accounts/new",
-		url.Values{"csrf": {csrf}, "name": {"Kass"}})
+		url.Values{"csrf": {csrf}, "name": {"kass"}})
 	if st != http.StatusSeeOther || !strings.HasPrefix(loc, "/a/") {
 		t.Fatalf("create account = %d -> %q", st, loc)
 	}
 	accts, _ := fx.st.AccountsFor("paul@keymail.dev")
 	var made *Account
 	for i := range accts {
-		if accts[i].Name == "Kass" {
+		if accts[i].Name == "kass" {
 			made = &accts[i]
 		}
 	}
 	if made == nil || made.Role != RoleOwner {
-		t.Fatalf("AccountsFor = %+v, want an owned Kass", accts)
+		t.Fatalf("AccountsFor = %+v, want an owned kass", accts)
 	}
 	if _, _, err := fx.rel.Get(t.Context(), AccountManifestKey(made.Sqid)); err != nil {
 		t.Errorf("no manifest for the new account: %v", err)

@@ -79,13 +79,18 @@ func RunAccounts(args []string) {
 func runAccountsCreate(args []string) {
 	fs := flag.NewFlagSet("accounts create", flag.ExitOnError)
 	regPath := fs.String("registry", defaultRegistry(), "registry database")
-	name := fs.String("name", "", "account name (free text, need not be unique)")
+	name := fs.String("name", "", "account name (a-z, 0-9, hyphen; need not be unique)")
 	owner := fs.String("owner", "", "keymail address that owns the account — the box-side/headless path, "+
 		"and what to use when this terminal is not logged in")
 	console := fs.String("console", "", "which logged-in console to create it through (only needed with several)")
 	fs.Parse(args)
 	if strings.TrimSpace(*name) == "" {
 		log.Fatal("usage: carlos accounts create -name <name> [-owner <address>]")
+	}
+	if !domains.ValidAccountName(strings.TrimSpace(*name)) {
+		log.Fatalf("accounts create: %q is not a usable account name — 1-63 characters of a-z, 0-9\n"+
+			"and hyphen, no leading or trailing hyphen. The name appears in console URLs and\n"+
+			"resolves -account.", *name)
 	}
 
 	// An ownerless account is the failure this whole path exists to prevent:

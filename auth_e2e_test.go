@@ -117,7 +117,7 @@ func TestAccountsCreateNeedsAnOwner(t *testing.T) {
 		"CARLOS_CREDENTIALS="+filepath.Join(tmp, "credentials"),
 		"CARLOS_DATA_DIR="+tmp,
 	)
-	cmd := exec.Command(bin, "accounts", "create", "-name", "Orphan")
+	cmd := exec.Command(bin, "accounts", "create", "-name", "orphan")
 	cmd.Env = env
 	out, err := cmd.CombinedOutput()
 	if err == nil {
@@ -140,7 +140,7 @@ func TestAccountsCreateWithOwnerFlag(t *testing.T) {
 	bin := buildCarlos(t)
 	tmp := t.TempDir()
 	storeDir := filepath.Join(tmp, "store")
-	cmd := exec.Command(bin, "accounts", "create", "-name", "Kass", "-owner", "paul@keymail.dev")
+	cmd := exec.Command(bin, "accounts", "create", "-name", "kass", "-owner", "paul@keymail.dev")
 	cmd.Env = append(os.Environ(),
 		"CARLOS_DEPLOYMENT_DIR="+storeDir,
 		"CARLOS_CREDENTIALS="+filepath.Join(tmp, "credentials"),
@@ -166,8 +166,8 @@ func TestAccountsCreateWithOwnerFlag(t *testing.T) {
 	if err := json.Unmarshal(body, &m); err != nil {
 		t.Fatal(err)
 	}
-	if m.Owner != "paul@keymail.dev" || m.Name != "Kass" {
-		t.Fatalf("manifest = %+v, want Kass owned by paul", m)
+	if m.Owner != "paul@keymail.dev" || m.Name != "kass" {
+		t.Fatalf("manifest = %+v, want kass owned by paul", m)
 	}
 }
 
@@ -189,7 +189,7 @@ func TestAccountsCreateUsesTheLoggedInIdentity(t *testing.T) {
 	if err := os.WriteFile(creds, raw, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	cmd := exec.Command(bin, "accounts", "create", "-name", "Kass")
+	cmd := exec.Command(bin, "accounts", "create", "-name", "kass")
 	cmd.Env = append(os.Environ(),
 		"CARLOS_CREDENTIALS="+creds,
 		"CARLOS_DATA_DIR="+tmp,

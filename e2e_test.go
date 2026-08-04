@@ -725,7 +725,7 @@ func TestAccountsCLI(t *testing.T) {
 	// membership is authorization, so the operator could not open either one in
 	// the console. -owner is required, and its absence has to name the flag
 	// rather than print a shrug.
-	failed := exec.Command(carlosBin, "accounts", "create", "-registry", regPath, "-name", "Kass")
+	failed := exec.Command(carlosBin, "accounts", "create", "-registry", regPath, "-name", "kass")
 	failed.Env = env
 	refusal, err := failed.CombinedOutput()
 	if err == nil {
@@ -742,14 +742,14 @@ func TestAccountsCLI(t *testing.T) {
 	// A typo'd address is refused with the same rule the console's sign-in form
 	// uses — an owner keymail could never authenticate is a door that does not
 	// open either.
-	failed = exec.Command(carlosBin, "accounts", "create", "-registry", regPath, "-name", "Kass", "-owner", "paul")
+	failed = exec.Command(carlosBin, "accounts", "create", "-registry", regPath, "-name", "kass", "-owner", "paul")
 	failed.Env = env
 	if refusal, err := failed.CombinedOutput(); err == nil {
 		t.Errorf("accounts create accepted the non-address owner %q:\n%s", "paul", refusal)
 	}
 
 	// create: a minted id, its frozen sqid printed for the operator to use.
-	out := run("accounts", "create", "-registry", regPath, "-name", "Kass", "-owner", "Paul@Keymail.dev")
+	out := run("accounts", "create", "-registry", regPath, "-name", "kass", "-owner", "Paul@Keymail.dev")
 	m := regexp.MustCompile(`(?m)^\s*sqid:\s*(\S+)`).FindStringSubmatch(out)
 	if m == nil {
 		t.Fatalf("accounts create printed no sqid:\n%s", out)
@@ -780,7 +780,7 @@ func TestAccountsCLI(t *testing.T) {
 	}
 
 	if out := run("accounts", "list", "-registry", regPath); !strings.Contains(out, sqid) ||
-		!strings.Contains(out, "Kass") || !strings.Contains(out, "ops") {
+		!strings.Contains(out, "kass") || !strings.Contains(out, "ops") {
 		t.Fatalf("accounts list = %q, want ops and the new account", out)
 	}
 
@@ -964,7 +964,7 @@ func TestAccountsMigrateTakesTheLiveObjects(t *testing.T) {
 	}
 	reg.Close()
 
-	out, err := run("accounts", "create", "-registry", regPath, "-name", "Kass", "-owner", "paul@keymail.dev")
+	out, err := run("accounts", "create", "-registry", regPath, "-name", "kass", "-owner", "paul@keymail.dev")
 	if err != nil {
 		t.Fatalf("accounts create: %v\n%s", err, out)
 	}
@@ -1073,7 +1073,7 @@ func TestAccountsMigrateConvergesADivergedPointer(t *testing.T) {
 	}
 	reg.Close()
 
-	out, err := run("accounts", "create", "-registry", regPath, "-name", "Kass", "-owner", "paul@keymail.dev")
+	out, err := run("accounts", "create", "-registry", regPath, "-name", "kass", "-owner", "paul@keymail.dev")
 	if err != nil {
 		t.Fatalf("accounts create: %v\n%s", err, out)
 	}
@@ -2098,7 +2098,7 @@ func TestRouteCLI(t *testing.T) {
 	})
 
 	t.Run("-app form optionally filtered by -account", func(t *testing.T) {
-		accOut, err := run("accounts", "create", "-registry", regPath, "-name", "Second", "-owner", "second@keymail.dev")
+		accOut, err := run("accounts", "create", "-registry", regPath, "-name", "second", "-owner", "second@keymail.dev")
 		if err != nil {
 			t.Fatalf("accounts create: %v\n%s", err, accOut)
 		}
@@ -2537,7 +2537,7 @@ func TestRoutePlatformCanaryRefusesMoveBetweenCanaryChannels(t *testing.T) {
 // all opts into the cross-account sweep Tito's eighteen routes need.
 func TestRouteAccountDefaultsToOpsAndAllOptsIn(t *testing.T) {
 	f := newRouteTestFixture(t)
-	accOut, err := f.run(f.fullEnv(), "accounts", "create", "-registry", f.regPath, "-name", "Second", "-owner", "second@keymail.dev")
+	accOut, err := f.run(f.fullEnv(), "accounts", "create", "-registry", f.regPath, "-name", "second", "-owner", "second@keymail.dev")
 	if err != nil {
 		t.Fatalf("accounts create: %v\n%s", err, accOut)
 	}
@@ -2788,7 +2788,7 @@ func TestRouteChannelAloneNeverTouchesEnvironment(t *testing.T) {
 // whose bundle genuinely exists.
 func TestRouteEnvironmentAppBulkAllOrNothingAcrossAccounts(t *testing.T) {
 	f := newRouteTestFixture(t)
-	accOut, err := f.run(f.fullEnv(), "accounts", "create", "-registry", f.regPath, "-name", "Second", "-owner", "second@keymail.dev")
+	accOut, err := f.run(f.fullEnv(), "accounts", "create", "-registry", f.regPath, "-name", "second", "-owner", "second@keymail.dev")
 	if err != nil {
 		t.Fatalf("accounts create: %v\n%s", err, accOut)
 	}

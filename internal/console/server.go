@@ -512,6 +512,9 @@ func (s *Server) memberAccount(addr string) (*Account, error) {
 // what stops two boxes minting the same integer at the same moment. A console
 // row whose manifest never landed would be an account that vanishes on the
 // next rebuild — worse than a "new account" button that reports the outage.
+//
+// The name is NOT validated here: auto-mint names personal accounts by
+// keymail address, and landing must never refuse to mint (spec §1).
 func (s *Server) mintAccount(ctx context.Context, name, ownerAddr string) (*Account, error) {
 	now := time.Now()
 	id, sqid, err := domains.MintAccount(ctx, s.cfg.Releases, name, ownerAddr, now)
@@ -679,10 +682,10 @@ func (s *Server) handleNewAccount(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	name := strings.TrimSpace(r.FormValue("name"))
-	if name == "" || len(name) > 64 {
+	if !domains.ValidAccountName(name) {
 		// Back to the screen the mistake was made on, not off to some other
 		// account: the form is a page now, and a page can show its own error.
-		s.setFlash(w, "err", "An account needs a name (up to 64 characters).")
+		s.setFlash(w, "err", "Account names appear in URLs: 1–63 characters of a-z, 0-9 and hyphen, no leading or trailing hyphen.")
 		http.Redirect(w, r, "/accounts/new", http.StatusSeeOther)
 		return
 	}
