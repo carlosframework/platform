@@ -243,7 +243,17 @@ func GetRecord(ctx context.Context, s release.Store, acct, app, host string) (*R
 // extra keys past the cap to compensate, and truncated must not depend on
 // which records happen to be malformed today. A malformed or
 // path-disagreeing body (GetRecord's own checks) is skipped, not fatal.
+//
+// A negative max is clamped to 0 rather than treated as "no cap" (a caller
+// passing an unvalidated int — a console handler's query param, most
+// likely — must degrade safely, not panic on the slice below or list
+// everything by accident). max=0 lists nothing but still reports
+// truncated when any keys exist, the same "cap decided on key count" rule
+// applied at its floor.
 func ListRecords(ctx context.Context, s release.Store, acct, app string, max int) (recs []Record, truncated bool, err error) {
+	if max < 0 {
+		max = 0
+	}
 	prefix := RecordsPrefix(acct, app)
 	keys, err := s.List(ctx, prefix)
 	if err != nil {

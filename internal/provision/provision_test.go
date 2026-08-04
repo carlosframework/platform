@@ -252,6 +252,22 @@ func TestListRecords(t *testing.T) {
 	if len(recs) != 3 {
 		t.Fatalf("ListRecords with a malformed body: got %d records, want 3 (malformed skipped)", len(recs))
 	}
+
+	// max=0 and a negative max must both degrade to "list nothing", never
+	// panic on the slice bound — a console handler hands this an
+	// unvalidated int.
+	for _, max := range []int{0, -1} {
+		recs, truncated, err := ListRecords(ctx, s, "bad", "tito", max)
+		if err != nil {
+			t.Fatalf("ListRecords with max=%d: %v", max, err)
+		}
+		if len(recs) != 0 {
+			t.Errorf("ListRecords with max=%d: got %d records, want 0", max, len(recs))
+		}
+		if !truncated {
+			t.Errorf("ListRecords with max=%d: truncated = false, want true (keys exist)", max)
+		}
+	}
 }
 
 func TestGetRecord(t *testing.T) {
