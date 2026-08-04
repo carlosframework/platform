@@ -762,6 +762,15 @@ WHERE kind = 'instance' AND next_due > 0 AND next_due <= ? ORDER BY host`, now)
 // edge's cheap change poll. It must change on any row insert/delete and on
 // the column writes reloads care about; it must see other processes' commits
 // (fresh connection, same WAL-snapshot quirk as List).
+//
+// Text columns contribute their LENGTH under a per-column weight, so a rewrite
+// to a DIFFERENT value of the SAME length (channel canary/1 -> canary/2,
+// tunnel pi-box -> hq-box) is invisible to this poll. That is a deliberate
+// cost of keeping it a single cheap aggregate: an operator's `carlos route`
+// runs beside an edge they can SIGHUP, and every same-length rewrite reaches
+// the fleet on the next reload for any other reason. Weights (3,5,7,11,13…)
+// keep DIFFERENT columns from cancelling each other out, which is the failure
+// that would actually hide a change forever.
 func (r *Registry) Fingerprint() (string, error) {
 	db, err := sql.Open("sqlite", r.path)
 	if err != nil {
@@ -776,7 +785,7 @@ func (r *Registry) Fingerprint() (string, error) {
 SELECT COUNT(*) || ':' || COALESCE(MAX(rowid),0) || ':' ||
        COALESCE(SUM(rowid*17 + LENGTH(status)*3 + LENGTH(socket) + LENGTH(addr)
                  + LENGTH(version)*5 + hibernate*7 + LENGTH(channel)
-                 + LENGTH(backing)*11),0)
+                 + LENGTH(backing)*11 + LENGTH(tunnel)*13),0)
 FROM routes`).Scan(&fp)
 	return fp, err
 }

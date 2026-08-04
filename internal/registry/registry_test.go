@@ -168,6 +168,19 @@ func TestFingerprintChangesOnWrite(t *testing.T) {
 	if withBacking == final {
 		t.Fatal("fingerprint blind to a backing flip")
 	}
+	// Tunnel bindings must reload the edge too: this poll is the ONLY thing
+	// that notices a `carlos route -tunnel` written by another process, and a
+	// route the edge never reloads stays pointed at its old backend.
+	if err := reg.SetTunnel("c.example.com", "pi-box"); err != nil {
+		t.Fatal(err)
+	}
+	withTunnel, err := reg.Fingerprint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if withTunnel == withBacking {
+		t.Fatal("fingerprint blind to a tunnel binding")
+	}
 }
 
 func TestSetVersionsAndHibernateAreNarrow(t *testing.T) {
