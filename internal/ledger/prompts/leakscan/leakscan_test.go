@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -165,6 +166,88 @@ func TestScanChecksRawBytesForLiterals(t *testing.T) {
 	for _, h := range hits {
 		if h.Rule == "literal" && h.Path != RawPath {
 			t.Fatalf("expected the raw pass to find it (path %q), got path %q", RawPath, h.Path)
+		}
+	}
+}
+
+// A duplicate JSON key is a BYPASS, not a curiosity: encoding/json keeps the
+// last value, so everything behind the first one is invisible to the decoded
+// walk — and the raw pass runs literals only, so a secret with no literal
+// behind it produced ZERO hits. A Go-marshalled corpus can never emit a
+// repeated key, so refusing on one costs nothing and closes the hole.
+func TestScanDuplicateKeyIsAHit(t *testing.T) {
+	for _, secret := range []string{
+		"AKIAFIXTUREEXAMPLE123",
+		"sk-ant-FIXTURE",
+		"-----BEGIN FIXTURE PRIVATE KEY-----",
+		"TOKEN=hunter2sekritFIXTURE",
+		"Zml4dHVyZVNlY3JldEExQg/Q2hlY2tGaXh0dXJlWFla",
+	} {
+		t.Run(secret, func(t *testing.T) {
+			doc := []byte(`{"note":` + strconv.Quote(secret) + `,"note":"clean"}`)
+			// The bypass is real: prove the decoded walk cannot see it.
+			var m map[string]any
+			if err := json.Unmarshal(doc, &m); err != nil {
+				t.Fatalf("fixture must parse: %v", err)
+			}
+			if got := m["note"]; got != "clean" {
+				t.Fatalf("fixture is not sharp: the decoder kept %q, so nothing was hidden", got)
+			}
+			hits := Scan(testConfig(), "corpus.json", doc)
+			if !hasRule(hits, "duplicate-key") {
+				t.Fatalf("a repeated key hid %q from the walk and was not refused: %v", secret, rules(hits))
+			}
+		})
+	}
+}
+
+func TestScanDuplicateKeyOnlyWithinOneObject(t *testing.T) {
+	// The same key at different levels, and in sibling array elements, is
+	// ordinary JSON. Refusing on those would refuse every corpus file there is.
+	for _, doc := range []string{
+		`{"text":"a","inner":{"text":"b"}}`,
+		`[{"text":"a"},{"text":"b"}]`,
+		`{"turns":[{"n":1,"text":"a"},{"n":2,"text":"b"}]}`,
+		`{"a":{"x":1},"b":{"x":2}}`,
+	} {
+		if hits := Scan(testConfig(), "corpus.json", []byte(doc)); len(hits) != 0 {
+			t.Fatalf("%s must scan clean, got %v", doc, hits)
+		}
+	}
+}
+
+func TestScanDuplicateKeyFoundAtDepth(t *testing.T) {
+	doc := []byte(`{"turns":[{"n":1},{"n":2,"text":"a","text":"b"}]}`)
+	hits := Scan(testConfig(), "s1.jsonl", doc)
+	if !hasRule(hits, "duplicate-key") {
+		t.Fatalf("a repeated key nested in an array element must be found, got %v", rules(hits))
+	}
+	for _, h := range hits {
+		if h.Rule == "duplicate-key" && h.Path != "/turns/1/text" {
+			t.Fatalf("want the repeated key's own path, got %q", h.Path)
+		}
+	}
+}
+
+func TestScanPathNeverCarriesARiskyKeyVerbatim(t *testing.T) {
+	// Excerpts are masked; paths were not, and Hit.Path is printed to the
+	// operator's terminal too. A key that trips no rule can still be secret.
+	// The key trips no rule of its own (19 chars, under every floor), so the
+	// old code emitted it into the path verbatim. The VALUE is what hits.
+	doc := []byte(`{"Kf3xQ9zRt5NsYc1UeIh":"AKIAFIXTUREEXAMPLE123"}`)
+	hits := Scan(testConfig(), "corpus.json", doc)
+	if len(hits) == 0 {
+		t.Fatal("fixture is not sharp: nothing hit, so no path was ever built")
+	}
+	for _, h := range hits {
+		if strings.Contains(h.Path, "Kf3xQ9") {
+			t.Fatalf("path leaked a mixed-class key verbatim: %q", h.Path)
+		}
+	}
+	// And an ordinary schema key stays readable, or the paths are useless.
+	for _, h := range Scan(testConfig(), "corpus.json", []byte(`{"text":"AKIAFIXTUREEXAMPLE123"}`)) {
+		if h.Path != "/text" {
+			t.Fatalf("an ordinary key must stay readable in the path, got %q", h.Path)
 		}
 	}
 }

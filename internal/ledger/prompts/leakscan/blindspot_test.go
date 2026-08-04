@@ -20,7 +20,13 @@ import (
 // test goes red on the first case.
 func TestLeakscanCatchesKnownRedactorBlindSpots(t *testing.T) {
 	cfg := Config{
-		Literals:  []string{"p*ul the FIXTURE alias"},
+		// NOTE FOR THE CALLER (Task 6): a /re/ personal entry must arrive here
+		// with its SLASHES STRIPPED. The redactor keeps the slashed spelling as
+		// one of its two rules; a leakscan literal of "/paul+campbell/" would
+		// not match the bare "paul+campbell" that the pattern rule leaves
+		// behind, which is the exact miss this case exists to catch.
+		// TestLiteralsMustArriveWithSlashesStripped pins that.
+		Literals:  []string{"paul+campbell"},
 		Sentinels: []string{"the FIXTURE sentinel phrase"},
 	}
 
@@ -45,10 +51,19 @@ func TestLeakscanCatchesKnownRedactorBlindSpots(t *testing.T) {
 			input:          "try Ab3xK9qW7zLm2PvRt5Ns8Yc1Ue6Ih4 next",
 		},
 		{
-			name:           "personal literal spelled with a regex metacharacter",
-			redactorMisses: "a personal entry compiled as a pattern cannot match its own text once it contains '*'.",
+			name: "/re/ personal entry whose pattern cannot match its own text",
+			// Verified empirically against this repo's redactor, not assumed: a
+			// plain literal entry is QuoteMeta-wrapped and IS redacted, so the
+			// metacharacter-in-a-literal case is NOT a local blind spot. The /re/
+			// form is. `/paul+campbell/` yields two rules — the literal slashed
+			// text, and the compiled pattern `paul+campbell`, which as a regex
+			// means "pau", one-or-more "l", "campbell". It matches `paulcampbell`
+			// and never its own source text, so the bare form survives the chain
+			// untouched. Measured: redact leaves "ask paul+campbell about it"
+			// completely unredacted.
+			redactorMisses: "a /re/ entry compiles to a pattern that cannot match its own source text; '+' is a quantifier, so `paul+campbell` never matches `paul+campbell`.",
 			wantRule:       "literal",
-			input:          "ask p*ul the FIXTURE alias about it",
+			input:          "ask paul+campbell about it",
 		},
 		{
 			name:           "bare TOKEN= with no name prefix",
@@ -165,6 +180,53 @@ func TestLeakscanIsLooserThanTheRedactorsPublishedFloors(t *testing.T) {
 		if !hasRule(Scan(cfg, "c.json", jsonDoc(t, "value "+s+" here")), "api-key-prefix") {
 			t.Fatalf("prefix %q must hit with no length floor", s)
 		}
+	}
+}
+
+// TestLiteralsMustArriveWithSlashesStripped is a CONTRACT ON THE CALLER, and
+// the reason blind-spot #3 above is spelled the way it is. The redactor turns a
+// `/re/` personal entry into two rules: the literal slashed text, and the
+// compiled pattern. The material that survives is the pattern's SOURCE TEXT
+// with no slashes, so that is the string leakscan has to be given. Hand it the
+// raw file line and the net has a hole exactly where the redactor does.
+func TestLiteralsMustArriveWithSlashesStripped(t *testing.T) {
+	bare := "ask paul+campbell about it"
+	if hits := Scan(Config{Literals: []string{"/paul+campbell/"}}, "c.json", jsonDoc(t, bare)); hasRule(hits, "literal") {
+		t.Fatal("fixture drifted: a slashed literal is not supposed to match the bare text — if it did, the caller contract would not matter")
+	}
+	if hits := Scan(Config{Literals: []string{"paul+campbell"}}, "c.json", jsonDoc(t, bare)); !hasRule(hits, "literal") {
+		t.Fatal("a stripped literal must match the bare text the redactor leaves behind")
+	}
+}
+
+// TestLeakscanTokenCharsetCoversTheRedactors is the charset half of the
+// superset claim, and it exists because the floors alone were not enough: the
+// redactor's entropy run charset includes '-', and while leakscan's did not, a
+// hyphenated urlsafe token split into runs too short to reach the window. The
+// redactor caught it at 36 and leakscan did not catch it at all — a superset
+// falsified by a character class rather than by a number.
+func TestLeakscanTokenCharsetCoversTheRedactors(t *testing.T) {
+	// Every character in the redactor's own token charset must join a run here,
+	// or a token spelled with it can split below this package's window.
+	for _, c := range []byte("abzABZ019_+-") {
+		if !isTokenChar(c) {
+			t.Fatalf("%q is in the redactor's entropy charset [A-Za-z0-9_+-] and must be a token char here too", c)
+		}
+	}
+
+	// A 36-char token — exactly the redactor's floor — hyphenated so that no
+	// segment reaches this package's 24-char window.
+	const hyphenated = "Ab3xK9qW7z-Lm2PvRt5Ns-8Yc1Ue6Ih4Qp7Z"
+	if len(hyphenated) != 36 {
+		t.Fatalf("fixture drifted: %d chars, the redactor's floor is 36", len(hyphenated))
+	}
+	for _, seg := range strings.Split(hyphenated, "-") {
+		if len(seg) >= EntropyWindow {
+			t.Fatalf("fixture is not sharp: segment %q already reaches the %d-char window on its own", seg, EntropyWindow)
+		}
+	}
+	if !hasRule(Scan(Config{}, "c.json", jsonDoc(t, "token "+hyphenated)), "entropy") {
+		t.Fatal("a hyphenated token the redactor catches at 36 must not walk past a verifier that claims a looser net")
 	}
 }
 

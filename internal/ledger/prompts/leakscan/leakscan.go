@@ -20,7 +20,14 @@
 //	    a sliding window, not a charset
 //	    run plus a class test              — entropy.go
 //	(d) both representations scanned:
-//	    decoded strings AND raw bytes      — Scan, below
+//	    decoded strings AND raw bytes,
+//	    plus a token pass, because a
+//	    repeated key hides a value from
+//	    the decoder entirely             — Scan / duplicateKeys, below
+//
+// The pair's ONE shared blind spot — both entropy rules gate on a multi-class
+// character test, so a single-case alphanumeric secret is invisible to both at
+// any length — is written up in full at charClasses in entropy.go.
 //
 // It is a leaf package on purpose. Everything it needs about the contributor's
 // budget, the CLAUDE.local.md sentinels and the crown-jewel list arrives as
@@ -29,6 +36,7 @@
 package leakscan
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -137,6 +145,12 @@ func Scan(cfg Config, name string, data []byte) []Hit {
 	// The raw pass runs whatever the file's shape turns out to be.
 	for _, f := range literalFindings(cfg, blanked) {
 		out.add(Hit{Rule: f.rule, File: name, Path: RawPath, Excerpt: mask(f.text)})
+	}
+
+	// A repeated key inside one object is a BYPASS of the decoded walk, and it
+	// has to be found before the walk, because the walk is what it defeats.
+	for _, p := range duplicateKeys(data) {
+		out.add(Hit{Rule: "duplicate-key", File: name, Path: p})
 	}
 
 	docs, err := decode(data)
@@ -262,6 +276,95 @@ type positionErr struct{ where string }
 
 func (e positionErr) Error() string { return "does not decode at " + e.where }
 
+// duplicateKeys reports every object key that appears more than once in the
+// SAME object, as a path.
+//
+// This closes a real bypass. encoding/json keeps the LAST value for a repeated
+// key, so `{"note":"<secret>","note":"clean"}` decodes to a map that has never
+// heard of the secret: the walk cannot scan what the decoder threw away, and
+// the raw pass runs only the literal set, so a secret with no literal behind it
+// scored zero hits of any kind.
+//
+// The fix is a token pass, because tokens are the only view of the document
+// that still contains both values. It does not try to scan the shadowed value —
+// it refuses the file. A corpus marshalled by encoding/json can never contain a
+// repeated key, so this is a pure fail-closed signal with no false-positive
+// cost: the only things that produce one are a hand-edited corpus and a forgery,
+// and both are reasons to stop.
+//
+// The same key at different nesting levels, or in sibling array elements, is
+// ordinary JSON and is not a duplicate — `seen` is per open object.
+func duplicateKeys(data []byte) []string {
+	type frame struct {
+		isObj     bool
+		expectKey bool
+		seen      map[string]bool
+		path      string
+		idx       int
+	}
+	var stack []frame
+	var out []string
+	pending := "" // path of the value about to be read
+
+	dec := json.NewDecoder(bytes.NewReader(data))
+	for {
+		tok, err := dec.Token()
+		if err != nil {
+			// EOF, or a parse failure the unparseable rule already refuses.
+			return out
+		}
+		var top *frame
+		if len(stack) > 0 {
+			top = &stack[len(stack)-1]
+		}
+
+		// Closing delimiters are checked BEFORE key position: an object that has
+		// just finished a value is waiting for a key, and its own '}' arrives in
+		// exactly that state. Treating it as a key name would record an empty
+		// key and — far worse — never pop the frame, so every later token would
+		// be attributed to a container that had already closed.
+		if d, ok := tok.(json.Delim); ok && (d == '}' || d == ']') {
+			stack = stack[:len(stack)-1]
+			if len(stack) > 0 && stack[len(stack)-1].isObj {
+				stack[len(stack)-1].expectKey = true
+			}
+			continue
+		}
+
+		// Key position: inside an object, waiting for a field name.
+		if top != nil && top.isObj && top.expectKey {
+			k, _ := tok.(string)
+			seg := keySegment(k, false)
+			if top.seen[k] {
+				out = append(out, top.path+"/"+seg)
+			}
+			top.seen[k] = true
+			pending = top.path + "/" + seg
+			top.expectKey = false
+			continue
+		}
+
+		// Value position. An array element's path comes from its index.
+		valPath := pending
+		if top != nil && !top.isObj {
+			valPath = top.path + "/" + strconv.Itoa(top.idx)
+			top.idx++
+		}
+		if d, ok := tok.(json.Delim); ok {
+			switch d {
+			case '{':
+				stack = append(stack, frame{isObj: true, expectKey: true, seen: map[string]bool{}, path: valPath})
+			case '[':
+				stack = append(stack, frame{path: valPath})
+			}
+			continue
+		}
+		if top != nil && top.isObj {
+			top.expectKey = true
+		}
+	}
+}
+
 // rawPathAt names the position of a decode failure. A position is position, not
 // content, so it is safe to print. Every failure decode reports comes from the
 // line loop — a whole-file document that does not parse is retried as a single
@@ -292,10 +395,7 @@ func walk(cfg Config, name, path string, v any, out *hits) {
 			kf := scanString(cfg, k)
 			// A key that is itself secret material must not be echoed into the
 			// path, which the operator's terminal prints.
-			seg := escapeSegment(k)
-			if len(kf) > 0 {
-				seg = mask(k)
-			}
+			seg := keySegment(k, len(kf) > 0)
 			for _, f := range kf {
 				out.add(Hit{Rule: f.rule, File: name, Path: path + "/" + seg + KeySuffix, Excerpt: mask(f.text)})
 			}
@@ -323,6 +423,29 @@ func scanString(cfg Config, s string) []finding {
 		out = append(out, finding{"unknown-marker", cat})
 	}
 	return append(out, allFindings(cfg, blanked)...)
+}
+
+// MaxPlainSegment is the longest object key reproduced verbatim in a Hit.Path.
+const MaxPlainSegment = 40
+
+// keySegment renders an object key for a Hit.Path.
+//
+// Hit.Path is printed to the operator's terminal alongside the masked excerpt,
+// so it is an output channel too — and a key can be content. A key is left
+// readable only when it looks like a schema name: short, and not mixing three
+// character classes. Everything else is masked to its shape, on the same
+// reasoning as the excerpt: a verifier that prints the credential is its own
+// leak, and a key that trips no rule of its own is not thereby innocent.
+//
+// The corpus's real keys — n, role, ts, text, gist, tools, id, started_at,
+// prompts-000.json, a turn ordinal, a session UUID, a sha256 — are all one or
+// two character classes, so paths stay readable where readability is worth
+// anything.
+func keySegment(k string, tripped bool) string {
+	if tripped || len(k) > MaxPlainSegment || charClasses(k) >= MinCharClasses {
+		return mask(k)
+	}
+	return escapeSegment(k)
 }
 
 // escapeSegment is RFC 6901's pointer escaping, so a key containing a slash

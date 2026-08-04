@@ -142,6 +142,38 @@ func shannon(w []byte) float64 {
 
 // charClasses counts how many of lower, upper, digit and base64 symbol appear.
 //
+// ---------------------------------------------------------------------------
+// THE ONE BLIND SPOT THIS PACKAGE SHARES WITH THE REDACTOR. Read this before
+// changing MinCharClasses, and carry it into the runbook rather than rely on
+// anyone finding it here.
+//
+// Independence is real everywhere else — different floors, different charsets,
+// a different algorithm, no import edge. But BOTH packages gate their entropy
+// rules on a multi-class character test, and that is a shared assumption, not
+// two independent ones. Anything SINGLE-CASE and alphanumeric is therefore
+// invisible to both, at ANY length:
+//
+//   - lowercase-hex API keys and tokens (many providers issue exactly this)
+//   - base32 secrets: TOTP seeds, recovery codes, some AWS-adjacent formats
+//   - all-uppercase or all-lowercase alphanumeric keys of any length
+//
+// The redactor spares them because its class test wants an upper, a lower and
+// a digit. This package spares them because MinCharClasses is 3. A 64-character
+// lowercase hex secret passes both without being seen once.
+//
+// It is not fixable here at an acceptable price: dropping to two classes would
+// refuse every git SHA, every content hash in the manifest and every session
+// UUID — which are exactly what a prompt corpus and its own index are full of,
+// so the verifier would refuse every build and be switched off. The honest
+// mitigations live elsewhere and none of them is this function: the literal
+// set (a contributor who knows the format can name it), the api-key prefix
+// rules (which are class-blind and catch the labelled formats), and the
+// contributor's own eyes at review time.
+//
+// If a provider CARLOS uses ever issues single-case alphanumeric credentials,
+// the answer is a named prefix rule in rules.go, not a lower class floor.
+// ---------------------------------------------------------------------------
+//
 // Two characters are deliberately in the run charsets but count towards no
 // class, both for the same measured reason: '_' would make every
 // Mixed_Case_Identifier_Like_This a refusal, and '=' would make every
@@ -209,8 +241,18 @@ func isBase64Char(c byte) bool {
 	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '+' || c == '='
 }
 
+// isTokenChar is the entropy rule's run charset, and it must COVER the
+// redactor's own ([A-Za-z0-9_+-]) character for character. '-' is here because
+// leaving it out falsified the superset claim outright: a hyphenated urlsafe
+// token split into segments shorter than the window, so the redactor caught it
+// at 36 and this package caught it not at all. Adding a character to a run
+// charset only ever JOINS runs, so it can only ever find more.
+//
+// '-' is safe to join on because it costs nothing at the class test: a UUID
+// becomes one 36-character run and is still two character classes, and a
+// date-stamped slug like 2026-08-04-open-ledgers-prompts is still two.
 func isTokenChar(c byte) bool {
-	return isBase64Char(c) || c == '_'
+	return isBase64Char(c) || c == '_' || c == '-'
 }
 
 // maximalRuns splits s into the longest stretches of bytes satisfying keep.
@@ -237,10 +279,21 @@ func maximalRuns(s string, keep func(byte) bool) []string {
 	return out
 }
 
-// stripInvisible removes Unicode format characters — zero-width spaces, joiners,
-// the byte-order mark, soft hyphens, the bidi controls. They render as nothing
-// and break every byte-matching rule in both implementations, so a scan that
-// only sees the bytes as pasted is a scan with a documented hole in it.
+// stripInvisible removes Unicode FORMAT characters — category Cf, which is
+// zero-width spaces and joiners, the byte-order mark, soft hyphens and the bidi
+// controls. They render as nothing and break every byte-matching rule in both
+// implementations, so a scan that only sees the bytes as pasted has a hole in
+// it.
+//
+// It is category Cf and nothing more, and the difference matters. Characters
+// that also render as nothing or near-nothing but are NOT Cf survive this
+// untouched — U+3164 HANGUL FILLER (Lo), U+2800 BRAILLE PATTERN BLANK (So),
+// the variation selectors U+FE00–U+FE0F (Mn), U+115F and U+1160. Any of them
+// placed inside `sk-ant-` would still defeat the prefix rules. Closing that
+// properly is NFKC plus a confusables fold, which needs golang.org/x/text and
+// therefore a module dependency this plan does not take; Cf is what the
+// standard library can express, and it covers the paste-a-zero-width-space
+// case that has actually been seen.
 func stripInvisible(s string) string {
 	if !strings.ContainsFunc(s, func(r rune) bool { return unicode.Is(unicode.Cf, r) }) {
 		return s
