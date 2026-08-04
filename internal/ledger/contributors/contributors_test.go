@@ -208,3 +208,34 @@ func TestContributorValidRejectsNonHTTPSURL(t *testing.T) {
 		t.Fatalf("Valid() = %v, want an error naming the https:// requirement", err)
 	}
 }
+
+// TestZeroValueContributorMarshalsBioAndURLPresent (Task 8 review pin):
+// bio and url carry no `omitempty` (unlike hidden, which is optional and
+// must vanish at its zero value) — the page's contributorRow must be able
+// to tell "this row has no bio" from "this key is absent", and a consumer
+// parsing the schema must see the same two keys on every row, never a
+// row-shaped hole where an empty one used to be. A human with no bio and
+// no profile URL is still a row with "bio":"" and "url":"" present, not a
+// row missing them.
+func TestZeroValueContributorMarshalsBioAndURLPresent(t *testing.T) {
+	var c Contributor
+	c.ID, c.Kind, c.Name, c.Commits = "gh:x", "human", "X", 1
+
+	raw, err := json.Marshal(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var m map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &m); err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"bio", "url"} {
+		v, ok := m[key]
+		if !ok {
+			t.Fatalf("zero-value Contributor marshalled without %q present at all: %s", key, raw)
+		}
+		if string(v) != `""` {
+			t.Fatalf("zero-value Contributor's %q = %s, want the empty string \"\"", key, v)
+		}
+	}
+}

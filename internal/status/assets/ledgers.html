@@ -1607,10 +1607,12 @@
   }
 
   // contributorRow validates one person's row: every field the card renders,
-  // checked for the type it is rendered as. bio and url are TYPED rather than
-  // required — a contributor with no profile text, or none this page is willing
-  // to link, is a normal row and not a broken one — while commits is a finite
-  // number because it is printed as a count.
+  // checked for the type it is rendered as. bio and url are required to be
+  // present, permitted to be empty — the generator never omits either key
+  // (internal/ledger/contributors.Contributor carries no `omitempty` on
+  // either field), so a row missing one is a malformed payload, not a
+  // contributor with nothing to say; "" is the normal way to say that
+  // instead. commits is a finite number because it is printed as a count.
   //
   // The published portrait URL is not read here, or anywhere else in this file
   // (ruling 19). A privacy ledger that fetched a third-party image to draw a
@@ -1708,7 +1710,14 @@
     var card = element("article", "person", "");
     var mark = initials(c.name);
     if (mark !== "") {
-      card.appendChild(element("span", "person-initials", mark));
+      var disc = element("span", "person-initials", mark);
+      // The disc is decorative — the name right beside it already carries
+      // the same information as text — so it is hidden from assistive tech
+      // via the reflected IDL property (no setAttribute needed, matching
+      // .hidden elsewhere on this page) rather than left to be announced as
+      // a one- or two-letter word.
+      disc.ariaHidden = "true";
+      card.appendChild(disc);
     }
 
     var body = element("div", "person-body", "");

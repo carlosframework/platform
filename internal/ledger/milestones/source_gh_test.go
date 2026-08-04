@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 func mustReadTestdata(t *testing.T, name string) []byte {
@@ -290,6 +291,74 @@ func TestGHMergedPRsRespectsSince(t *testing.T) {
 	}
 	if err := got[0].Valid(); err != nil {
 		t.Fatalf("collected PR milestone failed Valid(): %v", err)
+	}
+}
+
+// overlongTitleRun is a fakeGHRun that answers the merged-PRs shape with a
+// single row whose title is deliberately over MaxTitle bytes and ends in a
+// multi-byte rune, so a naive byte-slice truncation would split it.
+type overlongTitleRun struct {
+	title string
+}
+
+func (o overlongTitleRun) Run(ctx context.Context, args ...string) ([]byte, error) {
+	joined := strings.Join(args, " ")
+	if !strings.Contains(joined, "/pulls") {
+		return nil, fmt.Errorf("overlongTitleRun: unexpected args %v", args)
+	}
+	line := fmt.Sprintf("2026-07-15T00:00:00Z\t42\t%s\thttps://github.com/%s/pull/42\n", o.title, testRepo)
+	return []byte(line), nil
+}
+
+func TestGHMergedPRsTruncatesOverlongTitleOnRuneBoundary(t *testing.T) {
+	// Build a title well over MaxTitle bytes with a two-byte rune (é)
+	// straddling byte offset MaxTitle-3=197 (196 ASCII bytes, then é's two
+	// bytes at 196-197) — a blind byte cut at MaxTitle-3 would keep é's
+	// leading byte but drop its continuation byte, producing invalid UTF-8.
+	title := strings.Repeat("a", 196) + "é" + strings.Repeat("b", 10)
+	g := &GH{Run: overlongTitleRun{title: title}.Run, MaxPerRepo: DefaultMax}
+
+	got, err := g.MergedPRs(context.Background(), testRepo, time.Time{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 {
+		t.Fatalf("got %d milestones, want 1", len(got))
+	}
+	gotTitle := got[0].Title
+	if len(gotTitle) > MaxTitle {
+		t.Fatalf("truncated title is %d bytes, want <= MaxTitle=%d", len(gotTitle), MaxTitle)
+	}
+	if !strings.HasSuffix(gotTitle, "…") {
+		t.Fatalf("truncated title = %q, want it to end in the ellipsis", gotTitle)
+	}
+	if !utf8.ValidString(gotTitle) {
+		t.Fatalf("truncated title %q is not valid UTF-8 — the cut split a rune", gotTitle)
+	}
+	// The original title must not itself have been valid UTF-8-safe to
+	// slice blindly at MaxTitle-3 — assert the truncation actually
+	// shortened it, so this test would fail if truncation were a no-op.
+	if len(gotTitle) >= len(title) {
+		t.Fatalf("title was not truncated: got %d bytes, original was %d", len(gotTitle), len(title))
+	}
+	if got[0].Ref != "https://github.com/"+testRepo+"/pull/42" {
+		t.Fatalf("ref = %q, want the full PR URL regardless of title truncation", got[0].Ref)
+	}
+}
+
+func TestGHMergedPRsTruncationStillValidates(t *testing.T) {
+	title := strings.Repeat("x", MaxTitle+50)
+	g := &GH{Run: overlongTitleRun{title: title}.Run, MaxPerRepo: DefaultMax}
+
+	got, err := g.MergedPRs(context.Background(), testRepo, time.Time{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 {
+		t.Fatalf("got %d milestones, want 1", len(got))
+	}
+	if err := got[0].Valid(); err != nil {
+		t.Fatalf("truncated milestone failed Valid(): %v — an overlong title must not refuse the whole accrual", err)
 	}
 }
 

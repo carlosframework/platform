@@ -9,12 +9,14 @@ import (
 	"os"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/carlosframework/platform/internal/ledger"
+	"github.com/carlosframework/platform/internal/ledger/contributors"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/status"
 )
@@ -1648,6 +1650,30 @@ func TestContributorsPayloadValidatorChecksEveryRenderedField(t *testing.T) {
 	}
 }
 
+// TestContributorsMaxRowsMatchesPackageCap (Task 8 review pin): the asset's
+// MAX_CONTRIBUTOR_ROWS is a hand-copied literal, not a generated one — its
+// own comment says it "mirrors contributors.MaxContributors". A page that
+// silently drifted from the package's cap would either refuse a payload the
+// generator considers valid, or (the more dangerous direction) accept more
+// rows than the generator's own worst-case-size contract test proves fit in
+// the payload cap. This test fails the moment the two numbers disagree,
+// which is the only thing standing between a package-side cap change and a
+// page that quietly stops matching it.
+func TestContributorsMaxRowsMatchesPackageCap(t *testing.T) {
+	src := readAsset(t, "ledgers.html")
+	m := regexp.MustCompile(`var MAX_CONTRIBUTOR_ROWS = (\d+);`).FindStringSubmatch(src)
+	if m == nil {
+		t.Fatal("ledgers.html: no `var MAX_CONTRIBUTOR_ROWS = <n>;` literal found")
+	}
+	got, err := strconv.Atoi(m[1])
+	if err != nil {
+		t.Fatalf("MAX_CONTRIBUTOR_ROWS literal %q: %v", m[1], err)
+	}
+	if got != contributors.MaxContributors {
+		t.Errorf("MAX_CONTRIBUTOR_ROWS = %d, want contributors.MaxContributors = %d", got, contributors.MaxContributors)
+	}
+}
+
 // TestContributorsPageNeverLoadsARemoteImage is plan ruling 19 in test form,
 // and it is the whole reason this page exists in the shape it does. A privacy
 // ledger that loaded a third-party portrait would hand every reader's IP
@@ -1660,11 +1686,23 @@ func TestContributorsPageNeverLoadsARemoteImage(t *testing.T) {
 		src := readAsset(t, name)
 		for _, banned := range []string{
 			"<img", "createElement(\"img\")", "createElement('img')", "new Image",
-			"background-image", "list-style-image", "<picture", "<svg", "srcset",
+			"background-image", "list-style-image", "<picture", "srcset",
 		} {
 			if strings.Contains(src, banned) {
 				t.Errorf("%s must never load or draw an image; found %q", name, banned)
 			}
+		}
+		// <svg is banned separately, and for a different reason than the
+		// image checks above: inline SVG makes no network request of its
+		// own, so it is not a fetch risk. It is banned because this page's
+		// nav block must stay byte-identical with index.html's
+		// (TestNavBlockIdenticalInBothPages) — any hand-rolled SVG here, in
+		// the nav or anywhere else, would be a second copy of markup with no
+		// test holding it in sync, exactly the drift the sentinel-delimited
+		// block exists to catch. Icons live in internal/console/icons.go as
+		// vendored Lucide chrome; this status page carries none.
+		if strings.Contains(src, "<svg") {
+			t.Errorf("%s must never draw inline SVG — not a fetch risk, but untracked markup the nav byte-identity tripwire can't hold in sync", name)
 		}
 		// The field name itself, case-insensitively, anywhere in the file.
 		if strings.Contains(strings.ToLower(src), "avatar") {

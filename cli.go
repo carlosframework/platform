@@ -1906,12 +1906,14 @@ func runLedgerMilestonesAccrue(args []string) {
 		log.Fatalf("ledger milestones accrue: %d pending milestones exceeds -max %d — raise -max or narrow -since", len(pending), *max)
 	}
 
-	w := tabwriter.NewWriter(stdout, 0, 4, 2, ' ', 0)
-	fmt.Fprintln(w, "DATE\tKIND\tREPO\tTITLE")
-	for _, m := range pending {
-		fmt.Fprintf(w, "%s\t%s\t%s\t%s\n", m.Date, m.Kind, m.Repo, m.Title)
+	if len(pending) > 0 {
+		w := tabwriter.NewWriter(stdout, 0, 4, 2, ' ', 0)
+		fmt.Fprintln(w, "DATE\tKIND\tREPO\tTITLE")
+		for _, m := range pending {
+			fmt.Fprintf(w, "%s\t%s\t%s\t%s\n", m.Date, m.Kind, m.Repo, m.Title)
+		}
+		w.Flush()
 	}
-	w.Flush()
 
 	if len(pending) == 0 {
 		fmt.Fprintln(stdout, "nothing pending — the chain already has everything collected")
@@ -2547,12 +2549,14 @@ func runLedgerContributorsAccrue(args []string) {
 	}
 
 	// Step 8.
-	w := tabwriter.NewWriter(stdout, 0, 4, 2, ' ', 0)
-	fmt.Fprintln(w, "ID\tKIND\tNAME\tCOMMITS")
-	for _, c := range payload.Contributors {
-		fmt.Fprintf(w, "%s\t%s\t%s\t%d\n", c.ID, c.Kind, c.Name, c.Commits)
+	if len(payload.Contributors) > 0 {
+		w := tabwriter.NewWriter(stdout, 0, 4, 2, ' ', 0)
+		fmt.Fprintln(w, "ID\tKIND\tNAME\tCOMMITS")
+		for _, c := range payload.Contributors {
+			fmt.Fprintf(w, "%s\t%s\t%s\t%d\n", c.ID, c.Kind, c.Name, c.Commits)
+		}
+		w.Flush()
 	}
-	w.Flush()
 
 	if *dryRun {
 		fmt.Fprintf(stdout, "-dry-run: %d contributor(s) would be appended; nothing written\n", len(payload.Contributors))
