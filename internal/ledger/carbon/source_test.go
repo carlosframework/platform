@@ -202,6 +202,49 @@ func TestSourceLabelEnvOverride(t *testing.T) {
 	}
 }
 
+// TestSourceLabelRefusesWorldReadableSaltFile: writing it 0600 is only half
+// the guarantee. A salt restored from a backup, copied between machines, or
+// left by an earlier tool can be world-readable — and a secret whose only
+// job is to make a public label reveal nothing reveals everything once
+// anyone on the box can read it.
+func TestSourceLabelRefusesWorldReadableSaltFile(t *testing.T) {
+	path := saltFileIn(t)
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	salt := strings.Repeat("ab", 32)
+
+	for _, mode := range []os.FileMode{0o644, 0o640, 0o604, 0o666} {
+		if err := os.WriteFile(path, []byte(salt+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		// WriteFile's mode is masked by the umask, so set it explicitly.
+		if err := os.Chmod(path, mode); err != nil {
+			t.Fatal(err)
+		}
+		got, err := SourceLabel()
+		if err == nil {
+			t.Fatalf("a %04o salt file was accepted, giving %q", mode, got)
+		}
+		if !strings.Contains(err.Error(), path) {
+			t.Fatalf("error %q does not name the file", err)
+		}
+		if !strings.Contains(err.Error(), "chmod 600") {
+			t.Fatalf("error %q does not name the fix", err)
+		}
+	}
+
+	// Fixed, it is used.
+	if err := os.Chmod(path, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := SourceLabel(); err != nil {
+		t.Fatalf("a 0600 salt file was refused: %v", err)
+	} else if got != status.Label(salt) {
+		t.Fatalf("label = %q, want status.Label(salt) = %q", got, status.Label(salt))
+	}
+}
+
 // TestSourceLabelRefusesCorruptSaltFile: a salt file that is not what this
 // package wrote means the label is not what the chain's history was written
 // under. Guessing a replacement would silently split the feed.

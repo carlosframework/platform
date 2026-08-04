@@ -80,6 +80,17 @@ func SourceLabel() (string, error) {
 	raw, err := os.ReadFile(path)
 	switch {
 	case err == nil:
+		// Writing it 0600 is only half the guarantee: a salt file that was
+		// restored from a backup, copied between machines, or created by an
+		// earlier tool can be world-readable, and this package would happily
+		// use it. Refuse in the same spirit as the corrupt-salt refusal —
+		// loudly, naming the file and the fix — rather than silently
+		// deriving a public label from a secret anyone on the box can read.
+		if fi, serr := os.Stat(path); serr != nil {
+			return "", fmt.Errorf("carbon: %s: %w", path, serr)
+		} else if perm := fi.Mode().Perm(); perm != 0o600 {
+			return "", fmt.Errorf("carbon: %s is mode %04o, want 0600 — this salt is a secret whose only job is to make a public label reveal nothing; run: chmod 600 %s", path, perm, path)
+		}
 		salt := strings.TrimSpace(string(raw))
 		if !saltRe.MatchString(salt) {
 			return "", fmt.Errorf("carbon: %s does not hold a %d-byte hex salt — refusing to guess a replacement, which would silently split this machine's published history; move it aside deliberately if the label is meant to change", path, saltBytes)

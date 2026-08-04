@@ -211,6 +211,18 @@ func BuildPayload(u Usage, p Period, source, basis, note string) (Payload, error
 	if err := pl.Valid(); err != nil {
 		return Payload{}, err
 	}
+	// The future-period check lives HERE, on the write path, and nowhere
+	// else. A period that has not happened yet cannot have been measured —
+	// but this is a fact about the clock of the machine WRITING the row, not
+	// about the row. On the read path it would be a live hazard: Periods()
+	// parses every entry in the chain, including other sources', and
+	// all-or-nothing accounting turns one refusal into "this whole chain is
+	// unaccountable". A machine whose clock lags a few hours would then be
+	// unable to accrue at all, blaming the chain for its own clock.
+	today := time.Now().UTC().Format(dateLayout)
+	if pl.PeriodEnd > today {
+		return Payload{}, fmt.Errorf("carbon: period_end %s is in the future (today is %s on this machine) — a period that has not finished cannot have been measured", pl.PeriodEnd, today)
+	}
 	return pl, nil
 }
 
@@ -227,17 +239,16 @@ const kgTolerance = 5e-7
 // package does exactly that on the way in and on the way out. Using the
 // row's own factors rather than this package's constants is what lets a
 // revised factor set leave the chain's history valid (ruling 6).
+//
+// Valid is CLOCK-FREE, deliberately. Every check here is a property of the
+// row itself, so two machines reading the same chain agree about it no
+// matter how their clocks are set. The one clock-dependent rule — a period
+// cannot end in the future — is a writer's rule and lives in BuildPayload,
+// with the reasoning at that call site.
 func (p Payload) Valid() error {
 	period := Period{Start: p.PeriodStart, End: p.PeriodEnd}
 	if err := period.Valid(); err != nil {
 		return err
-	}
-	// A period that has not finished cannot have been measured. Today is
-	// allowed — an operator may deliberately accrue a partial day — but
-	// tomorrow is not a window anything could have happened in yet.
-	today := time.Now().UTC().Format(dateLayout)
-	if p.PeriodEnd > today {
-		return fmt.Errorf("carbon: period_end %s is in the future (today is %s)", p.PeriodEnd, today)
 	}
 	if !sourceRe.MatchString(p.Source) {
 		return fmt.Errorf("carbon: source %q must be lowercase letters, digits and hyphens, 1-%d bytes", p.Source, MaxSourceLabel)

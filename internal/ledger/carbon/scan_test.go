@@ -119,9 +119,10 @@ func TestScanSumsUsagePerUTCDay(t *testing.T) {
 		"2026-08-01": {out: 11, fresh: 10, cacheRead: 5, msgs: 1, sessions: 1},
 		// msg_a1 counted ONCE despite three streaming writes and a fork copy.
 		"2026-08-02": {out: 1000, fresh: 300, cacheRead: 5000, msgs: 1, sessions: 1},
-		// msg_a2 (2000) + msg_a3 (3) + subagent msg_b1 (500) + fork's own
-		// msg_c1 (7); three distinct sessions touched the day.
-		"2026-08-03": {out: 2510, fresh: 1043, cacheRead: 163, msgs: 4, sessions: 3},
+		// msg_a2 (2000) + the long msg_a4 (100) + msg_a3 (3) + subagent
+		// msg_b1 (500) + the fork's own msg_c1 (7); three distinct sessions
+		// touched the day.
+		"2026-08-03": {out: 2610, fresh: 1053, cacheRead: 183, msgs: 5, sessions: 3},
 	}
 	if got := len(s.Days); got != len(want) {
 		t.Fatalf("scanned %d days %v, want %d", got, s.DaysWithUsage(), len(want))
@@ -144,11 +145,11 @@ func TestScanSumsUsagePerUTCDay(t *testing.T) {
 
 	// And the same numbers summed over the whole inclusive period.
 	u := s.Sum(Period{Start: "2026-08-01", End: "2026-08-03"})
-	if u.OutputTokens != 3521 || u.FreshInputTokens != 1353 || u.CacheReadTokens != 5168 {
-		t.Fatalf("period sum = %+v, want out 3521 / fresh 1353 / cache-read 5168", u)
+	if u.OutputTokens != 3621 || u.FreshInputTokens != 1363 || u.CacheReadTokens != 5188 {
+		t.Fatalf("period sum = %+v, want out 3621 / fresh 1363 / cache-read 5188", u)
 	}
-	if u.Messages != 6 {
-		t.Fatalf("period messages = %d, want 6", u.Messages)
+	if u.Messages != 7 {
+		t.Fatalf("period messages = %d, want 7", u.Messages)
 	}
 	// Four distinct sessions across the range: A, B (subagent), C (fork), D.
 	if u.Sessions != 4 {
@@ -185,8 +186,8 @@ func TestScanDedupsAcrossForkedSessionFiles(t *testing.T) {
 	// The fork copied msg_a1 (1000 out) and msg_a2 (2000 out) and added
 	// msg_c1 (7 out). Only msg_c1 is new work.
 	d := day(t, s, "2026-08-03")
-	if d.OutputTokens != 2510 {
-		t.Fatalf("2026-08-03 output tokens = %d, want 2510 — the fork's copies of msg_a2 must not count again", d.OutputTokens)
+	if d.OutputTokens != 2610 {
+		t.Fatalf("2026-08-03 output tokens = %d, want 2610 — the fork's copies of msg_a2 must not count again", d.OutputTokens)
 	}
 
 	// Deleting the fork removes msg_c1's 7 output tokens and its session,
@@ -199,8 +200,8 @@ func TestScanDedupsAcrossForkedSessionFiles(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := day(t, s2, "2026-08-03").OutputTokens; got != 2503 {
-		t.Fatalf("without the fork, 2026-08-03 output tokens = %d, want 2503 (2510 - msg_c1's 7)", got)
+	if got := day(t, s2, "2026-08-03").OutputTokens; got != 2603 {
+		t.Fatalf("without the fork, 2026-08-03 output tokens = %d, want 2603 (2610 - msg_c1's 7)", got)
 	}
 	if got := day(t, s2, "2026-08-02").OutputTokens; got != 1000 {
 		t.Fatalf("without the fork, 2026-08-02 output tokens = %d, want 1000 unchanged", got)
@@ -237,10 +238,10 @@ func TestScanCountsSubagentTranscripts(t *testing.T) {
 func TestScanCountsDistinctSessionsNotMessages(t *testing.T) {
 	s, _ := scanFixture(t)
 
-	// 2026-08-03 has four counted messages across three sessions.
+	// 2026-08-03 has five counted messages across three sessions.
 	u := s.Sum(Period{Start: "2026-08-03", End: "2026-08-03"})
-	if u.Messages != 4 {
-		t.Fatalf("messages = %d, want 4", u.Messages)
+	if u.Messages != 5 {
+		t.Fatalf("messages = %d, want 5", u.Messages)
 	}
 	if u.Sessions != 3 {
 		t.Fatalf("sessions = %d, want 3 (A, the subagent B, the fork C)", u.Sessions)
@@ -300,8 +301,8 @@ func TestScanSurvivesMalformedLines(t *testing.T) {
 
 	// msg_a3 sits AFTER the malformed line and after the blank line in file A.
 	d := day(t, s, "2026-08-03")
-	if d.OutputTokens != 2510 {
-		t.Fatalf("2026-08-03 output tokens = %d, want 2510 — lines after the malformed one were dropped", d.OutputTokens)
+	if d.OutputTokens != 2610 {
+		t.Fatalf("2026-08-03 output tokens = %d, want 2610 — lines after the malformed one were dropped", d.OutputTokens)
 	}
 	if s.FilesScanned != 4 {
 		t.Fatalf("FilesScanned = %d, want 4 — a malformed line must not abandon the file", s.FilesScanned)
@@ -309,12 +310,25 @@ func TestScanSurvivesMalformedLines(t *testing.T) {
 }
 
 // TestScanCountsOverlongLinesLoudly: a line past the cap is skipped, COUNTED,
-// and the rest of the file still read. Silently truncating a line would make
-// the day's number wrong with nothing to show for it.
+// and the rest of the file still read. The fixture's long line is an
+// ASSISTANT line carrying real usage (msg_a4: 100 output tokens), so the
+// skip shows up as a measurable hole in the day rather than as nothing at
+// all — silently truncating would make the day's number wrong with nothing
+// to show for it.
 func TestScanCountsOverlongLinesLoudly(t *testing.T) {
+	// With the real 16 MiB cap, nothing in the fixture is overlong and
+	// msg_a4's tokens are counted like any other message.
+	full, _ := scanFixture(t)
+	if full.SkippedLines != 0 {
+		t.Fatalf("SkippedLines = %d under the real cap, want 0", full.SkippedLines)
+	}
+	if got := day(t, full, "2026-08-03").OutputTokens; got != 2610 {
+		t.Fatalf("2026-08-03 output tokens = %d, want 2610", got)
+	}
+
 	// The real cap is 16 MiB; a fixture that large has no business in a repo,
-	// so the cap is lowered for this test and the fixture carries a 2 KB line.
-	restore := swapMaxLineBytes(t, 1024)
+	// so the cap is lowered here and the fixture carries a 2 KB line.
+	swapMaxLineBytes(t, 1024)
 
 	root := copyFixture(t)
 	s, err := ScanTranscripts(context.Background(), root, fixtureFrom, fixtureTo)
@@ -324,18 +338,95 @@ func TestScanCountsOverlongLinesLoudly(t *testing.T) {
 	if s.SkippedLines != 1 {
 		t.Fatalf("SkippedLines = %d, want 1", s.SkippedLines)
 	}
-	// msg_a3 comes after the overlong line: 2510 still, not 2507.
-	if got := day(t, s, "2026-08-03").OutputTokens; got != 2510 {
-		t.Fatalf("2026-08-03 output tokens = %d, want 2510 — the scan stopped at the overlong line", got)
+	// Exactly msg_a4's 100 output tokens are missing — and msg_a3, which
+	// comes AFTER the overlong line, is still counted, so the scan did not
+	// abandon the rest of the file.
+	got := day(t, s, "2026-08-03")
+	if got.OutputTokens != 2510 {
+		t.Fatalf("2026-08-03 output tokens = %d, want 2510 (2610 less msg_a4's 100)", got.OutputTokens)
 	}
-	// And with the real 16 MiB cap back in force, nothing in the fixture is
-	// overlong — so the counter above was the cap firing, not the scanner
-	// tripping over an ordinary line.
-	restore()
-	s2, _ := scanFixture(t)
-	if s2.SkippedLines != 0 {
-		t.Fatalf("SkippedLines = %d under the real cap, want 0", s2.SkippedLines)
+	if got.FreshInputTokens != 1043 {
+		t.Fatalf("2026-08-03 fresh input = %d, want 1043 (1053 less msg_a4's 10)", got.FreshInputTokens)
 	}
+	if got.Messages != 4 {
+		t.Fatalf("2026-08-03 messages = %d, want 4 — msg_a3 comes after the overlong line and must still be counted", got.Messages)
+	}
+}
+
+// TestScanReadsLinesLongerThanTheReadBuffer covers the accumulation path the
+// checked-in fixture cannot reach: a line longer than the 64 KiB bufio read
+// buffer, which arrives in fragments through bufio.ErrBufferFull. Both
+// sub-cases matter — under the cap the fragments must be reassembled into
+// one decodable line, over it they must be discarded to the next newline
+// rather than mistaken for several lines.
+//
+// bufio.Scanner is the thing NOT being used here: it abandons the rest of
+// the file on ErrTooLong, which would cost every message after a long line.
+func TestScanReadsLinesLongerThanTheReadBuffer(t *testing.T) {
+	// ~128 KiB, twice the read buffer. The padding sits in a field the record
+	// struct has no place for, so it is parsed past and never retained.
+	pad := strings.Repeat("x", 128<<10)
+	huge := `{"type":"assistant","timestamp":"2026-08-03T15:00:00Z","sessionId":"` + fixtureSessionA +
+		`","pad":"` + pad + `","message":{"id":"msg_huge","usage":{"input_tokens":1,"output_tokens":9000,` +
+		`"cache_creation_input_tokens":2,"cache_read_input_tokens":3}}}`
+	after := `{"type":"assistant","timestamp":"2026-08-03T16:00:00Z","sessionId":"` + fixtureSessionA +
+		`","message":{"id":"msg_after","usage":{"input_tokens":1,"output_tokens":5,` +
+		`"cache_creation_input_tokens":0,"cache_read_input_tokens":0}}}`
+
+	root := filepath.Join(t.TempDir(), "projects", "-home-user-huge")
+	if err := os.MkdirAll(root, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(root, "eeeeeeee-0000-0000-0000-000000000005.jsonl")
+	if err := os.WriteFile(path, []byte(huge+"\n"+after+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(path, fixtureMtime, fixtureMtime); err != nil {
+		t.Fatal(err)
+	}
+	if fi, err := os.Stat(path); err != nil {
+		t.Fatal(err)
+	} else if fi.Size() < 64<<10 {
+		t.Fatalf("the fixture line is %d bytes — it must exceed the 64 KiB read buffer or this test proves nothing", fi.Size())
+	}
+
+	t.Run("under the cap, the fragments are reassembled", func(t *testing.T) {
+		s, err := ScanTranscripts(context.Background(), root, fixtureFrom, fixtureTo)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if s.SkippedLines != 0 {
+			t.Fatalf("SkippedLines = %d, want 0 — a 128 KiB line is well under the 16 MiB cap", s.SkippedLines)
+		}
+		d := day(t, s, "2026-08-03")
+		if d.OutputTokens != 9005 {
+			t.Fatalf("output tokens = %d, want 9005 (the 128 KiB line's 9000 plus the next line's 5)", d.OutputTokens)
+		}
+		if d.Messages != 2 {
+			t.Fatalf("messages = %d, want 2 — the fragments must reassemble into ONE line, not several", d.Messages)
+		}
+	})
+
+	t.Run("over the cap, it is skipped and reading continues", func(t *testing.T) {
+		// Above the 64 KiB read buffer so the ErrBufferFull path still runs,
+		// below the 128 KiB line so the cap actually fires.
+		swapMaxLineBytes(t, 100<<10)
+
+		s, err := ScanTranscripts(context.Background(), root, fixtureFrom, fixtureTo)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if s.SkippedLines != 1 {
+			t.Fatalf("SkippedLines = %d, want 1 — the oversize line must be counted, not silently dropped", s.SkippedLines)
+		}
+		d := day(t, s, "2026-08-03")
+		if d.OutputTokens != 5 {
+			t.Fatalf("output tokens = %d, want 5 — only the line AFTER the oversize one", d.OutputTokens)
+		}
+		if d.Messages != 1 {
+			t.Fatalf("messages = %d, want 1 — the discarded fragments must not be read as lines of their own", d.Messages)
+		}
+	})
 }
 
 // TestScanRefusesTooManyFiles: "every published number is an aggregate over a
@@ -419,18 +510,26 @@ func TestScanDaysWithUsageIsSorted(t *testing.T) {
 // refusal thresholds so the cases they guard can be exercised against a
 // fixture small enough to check into a repo. They return a restore func;
 // these tests are deliberately not parallel.
+// The restore is registered with t.Cleanup as well as returned, so a Fatalf
+// between the swap and an inline restore cannot leak a lowered cap into
+// every test that runs after it. Restoring is idempotent, so calling the
+// returned func early is safe.
 func swapMaxLineBytes(t *testing.T, n int) func() {
 	t.Helper()
 	prev := maxLineBytes
 	maxLineBytes = n
-	return func() { maxLineBytes = prev }
+	restore := func() { maxLineBytes = prev }
+	t.Cleanup(restore)
+	return restore
 }
 
 func swapMaxTranscriptFiles(t *testing.T, n int) func() {
 	t.Helper()
 	prev := maxTranscriptFiles
 	maxTranscriptFiles = n
-	return func() { maxTranscriptFiles = prev }
+	restore := func() { maxTranscriptFiles = prev }
+	t.Cleanup(restore)
+	return restore
 }
 
 // TestDefaultRootPrefersEnv keeps the fixture door open for the CLI without

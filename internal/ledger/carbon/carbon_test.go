@@ -127,6 +127,9 @@ func TestPayloadValidRejectsReversedPeriod(t *testing.T) {
 	}
 }
 
+// TestPayloadValidRejectsFuturePeriod: a period that has not finished cannot
+// have been measured — on the WRITE path. See the read-path half below for
+// why the same check must not run in Valid().
 func TestPayloadValidRejectsFuturePeriod(t *testing.T) {
 	tomorrow := time.Now().UTC().AddDate(0, 0, 1).Format(dateLayout)
 	_, err := BuildPayload(sampleUsage(), Period{Start: tomorrow, End: tomorrow}, testSource, "measured", "")
@@ -140,6 +143,46 @@ func TestPayloadValidRejectsFuturePeriod(t *testing.T) {
 	yesterday := time.Now().UTC().AddDate(0, 0, -1).Format(dateLayout)
 	if _, err := BuildPayload(sampleUsage(), Period{Start: yesterday, End: yesterday}, testSource, "measured", ""); err != nil {
 		t.Fatalf("yesterday was refused: %v", err)
+	}
+	today := time.Now().UTC().Format(dateLayout)
+	if _, err := BuildPayload(sampleUsage(), Period{Start: today, End: today}, testSource, "measured", ""); err != nil {
+		t.Fatalf("today was refused: %v — an operator may deliberately accrue a partial day", err)
+	}
+}
+
+// TestReadPathIsClockFree is the other half, and the more important one.
+// Periods() parses EVERY entry in the chain, including rows other sources
+// wrote, and all-or-nothing accounting turns a single refusal into "this
+// whole chain is unaccountable". If the future check ran on the read path, a
+// machine whose clock lagged — or one legitimately reading a row appended
+// minutes ago from a timezone-confused peer — could not accrue at all, and
+// the error would blame the chain for the clock.
+func TestReadPathIsClockFree(t *testing.T) {
+	tomorrow := time.Now().UTC().AddDate(0, 0, 1).Format(dateLayout)
+	nextYear := time.Now().UTC().AddDate(1, 0, 0).Format(dateLayout)
+
+	for _, end := range []string{tomorrow, nextYear} {
+		// Built by hand, because BuildPayload is exactly what refuses it.
+		pl := mustPayload(t, sampleUsage(), Period{Start: "2026-08-01", End: "2026-08-03"}, testSource, "measured", "")
+		pl.PeriodStart, pl.PeriodEnd = end, end
+		if err := pl.Valid(); err != nil {
+			t.Fatalf("Valid() refused a row dated %s: %v — Valid must be clock-free", end, err)
+		}
+		raw, err := json.Marshal(pl)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ParsePayload(raw); err != nil {
+			t.Fatalf("ParsePayload refused a row dated %s: %v", end, err)
+		}
+		// And the whole-chain scan accounts for it rather than refusing.
+		got, err := Periods([]ledger.Step{step(t, "entries/0001.json", pl)}, testSource)
+		if err != nil {
+			t.Fatalf("Periods refused a chain holding a row dated %s: %v — one peer's clock must not lock this machine out of accruing", end, err)
+		}
+		if len(got) != 1 || got[0].End != end {
+			t.Fatalf("Periods returned %v, want the single period ending %s", got, end)
+		}
 	}
 }
 
