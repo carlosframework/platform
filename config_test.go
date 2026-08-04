@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // writeConfig plants a .carlos/config under dir, the way a checked-in
@@ -126,5 +127,83 @@ func TestSaveConfigFile(t *testing.T) {
 	}
 	if fi.Mode().Perm() != 0o644 {
 		t.Fatalf("config mode = %v, want 0644", fi.Mode().Perm())
+	}
+}
+
+func TestPickHonorsConfigDefault(t *testing.T) {
+	useTempCredentials(t)
+	home := os.Getenv("HOME")
+	cwd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	f, _ := loadCredentials()
+	f.put(credential{Console: "https://flagship.example", Address: "p@keymail.dev",
+		Token: "t-flag", ExpiresAt: now.Add(time.Hour)})
+	f.put(credential{Console: "https://tito.example", Address: "p@keymail.dev",
+		Token: "t-tito", ExpiresAt: now.Add(time.Hour)})
+
+	// Two credentials, no default: today's refusal — and it now also says
+	// how to stop having to choose.
+	if _, err := f.pick(""); err == nil || !strings.Contains(err.Error(), "carlos auth default") {
+		t.Fatalf("multi-credential refusal = %v, want the set-a-default hint", err)
+	}
+
+	// A global default resolves the ambiguity.
+	writeConfig(t, home, `{"console": "https://tito.example"}`)
+	c, err := f.pick("")
+	if err != nil || c.Token != "t-tito" {
+		t.Fatalf("pick with global default = %+v %v, want the tito credential", c, err)
+	}
+
+	// A project default overrides the global.
+	writeConfig(t, cwd, `{"console": "https://flagship.example"}`)
+	if c, err = f.pick(""); err != nil || c.Token != "t-flag" {
+		t.Fatalf("pick with project default = %+v %v, want the flagship credential", c, err)
+	}
+
+	// CARLOS_CONSOLE still beats any config.
+	t.Setenv("CARLOS_CONSOLE", "https://tito.example")
+	if c, err = f.pick(""); err != nil || c.Token != "t-tito" {
+		t.Fatalf("env over config = %+v %v", c, err)
+	}
+	t.Setenv("CARLOS_CONSOLE", "")
+
+	// An explicit flag still beats everything.
+	if c, err = f.pick("https://tito.example"); err != nil || c.Token != "t-tito" {
+		t.Fatalf("flag over config = %+v %v", c, err)
+	}
+}
+
+func TestConfigDefaultIsAuthoritative(t *testing.T) {
+	useTempCredentials(t)
+	cwd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The titogo case: the checkout is pinned to a stack this machine holds
+	// no credential for, and the only credential is for a DIFFERENT console.
+	// Falling back to it would quietly ship the project to the wrong
+	// deployment — the exact mistake the default exists to prevent.
+	f, _ := loadCredentials()
+	f.put(credential{Console: "https://flagship.example", Address: "p@keymail.dev",
+		Token: "t-flag", ExpiresAt: time.Now().Add(time.Hour)})
+	src := writeConfig(t, cwd, `{"console": "https://tito.example"}`)
+
+	_, err = f.pick("")
+	if err == nil {
+		t.Fatal("a set default with no credential must refuse, not fall back")
+	}
+	for _, want := range []string{"https://tito.example", src} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("authoritative refusal %q does not name %q", err, want)
+		}
+	}
+
+	// A malformed config is an error even though a usable credential exists.
+	os.WriteFile(src, []byte(`{`), 0o644)
+	if _, err := f.pick(""); err == nil {
+		t.Fatal("malformed config must be an error, not a skip to the credential")
 	}
 }

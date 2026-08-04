@@ -700,6 +700,8 @@ func TestAccountsCLI(t *testing.T) {
 		t.Helper()
 		cmd := exec.Command(carlosBin, args...)
 		cmd.Env = env
+		// The binary now walks cwd ancestors for .carlos/config, so the subprocess must not run from the real checkout.
+		cmd.Dir = tmp
 		out, err := cmd.CombinedOutput()
 		if err != nil {
 			t.Fatalf("carlos %s: %v\n%s", strings.Join(args, " "), err, out)
@@ -737,6 +739,7 @@ func TestAccountsCLI(t *testing.T) {
 	// rather than print a shrug.
 	failed := exec.Command(carlosBin, "accounts", "create", "-registry", regPath, "-name", "Kass")
 	failed.Env = env
+	failed.Dir = tmp
 	refusal, err := failed.CombinedOutput()
 	if err == nil {
 		t.Fatalf("accounts create with no -owner succeeded — that is the ownerless account bug:\n%s", refusal)
@@ -754,6 +757,7 @@ func TestAccountsCLI(t *testing.T) {
 	// open either.
 	failed = exec.Command(carlosBin, "accounts", "create", "-registry", regPath, "-name", "Kass", "-owner", "paul")
 	failed.Env = env
+	failed.Dir = tmp
 	if refusal, err := failed.CombinedOutput(); err == nil {
 		t.Errorf("accounts create accepted the non-address owner %q:\n%s", "paul", refusal)
 	}

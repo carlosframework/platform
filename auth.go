@@ -236,13 +236,36 @@ func (f *credentialFile) remove(console string) bool {
 	return false
 }
 
-// pick resolves which credential a verb should use. An explicit -console
-// wins; otherwise the only credential is used, and several is a refusal
-// rather than a guess — shipping to the wrong deployment because the CLI
-// picked one for you is not a mistake worth being convenient about.
+// pick resolves which credential a verb should use: an explicit -console,
+// else CARLOS_CONSOLE, else the configured default (.carlos/config walking
+// up from cwd, then ~/.carlos/config — config.go), else the only live
+// credential. Several with no default is a refusal rather than a guess —
+// shipping to the wrong deployment because the CLI picked one for you is
+// not a mistake worth being convenient about.
+//
+// Any explicitly named console — flag, env, or config — is authoritative:
+// it resolves against credentials for THAT console or errors. It never
+// falls back to "the only credential", because inside a checkout pinned to
+// one stack, quietly using a credential for a different stack is the wrong
+// deployment with extra steps.
 func (f *credentialFile) pick(console string) (*credential, error) {
 	if console == "" {
 		console = os.Getenv("CARLOS_CONSOLE")
+	}
+	from := ""
+	if console == "" {
+		var src string
+		var err error
+		console, src, err = configDefault()
+		if err != nil {
+			return nil, err
+		}
+		if console != "" {
+			// Only a config-sourced console gets the clause: whoever typed
+			// -console or exported CARLOS_CONSOLE knows where it came from,
+			// but a default set weeks ago in a file needs naming.
+			from = fmt.Sprintf(" (the default from %s)", src)
+		}
 	}
 	if console != "" {
 		want, err := normalizeConsole(console)
@@ -251,11 +274,11 @@ func (f *credentialFile) pick(console string) (*credential, error) {
 		}
 		c := f.find(want)
 		if c == nil {
-			return nil, fmt.Errorf("not logged in to %s — run: carlos auth login -console %s", want, want)
+			return nil, fmt.Errorf("not logged in to %s%s — run: carlos auth login -console %s", want, from, want)
 		}
 		if c.Expired(time.Now()) {
-			return nil, fmt.Errorf("the credential for %s expired %s — run: carlos auth login -console %s",
-				want, c.ExpiresAt.Format(time.RFC3339), want)
+			return nil, fmt.Errorf("the credential for %s%s expired %s — run: carlos auth login -console %s",
+				want, from, c.ExpiresAt.Format(time.RFC3339), want)
 		}
 		return c, nil
 	}
@@ -269,13 +292,15 @@ func (f *credentialFile) pick(console string) (*credential, error) {
 	case 1:
 		return live[0], nil
 	case 0:
+		// EXACT wording — apimode.go's noCredentialsMsg matches this string.
 		return nil, errors.New("not logged in — run: carlos auth login -console <url>")
 	default:
 		var names []string
 		for _, c := range live {
 			names = append(names, c.Console)
 		}
-		return nil, fmt.Errorf("logged in to several consoles — say which with -console: %s",
+		return nil, fmt.Errorf("logged in to several consoles — say which with -console, "+
+			"or set a default with `carlos auth default <url>`: %s",
 			strings.Join(names, ", "))
 	}
 }
