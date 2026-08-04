@@ -13,13 +13,20 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"github.com/carlosframework/platform/internal/ledger"
 )
 
 const Schema = 1
 
 const (
-	MaxContributors   = 200
-	MaxName           = 100
+	MaxContributors = 200
+	// MaxName is GitHub's own display-name limit (github.com/settings/profile
+	// caps it at 255 bytes). A published payload cap that's tighter than
+	// GitHub's own would hard-error a whole accrual over one long CJK name
+	// with no operator remedy short of asking the contributor to shorten
+	// their own profile.
+	MaxName           = 255
 	MaxBio            = 280
 	MaxURL            = 300
 	MaxRepos          = 16
@@ -149,6 +156,14 @@ func (p Payload) Valid() error {
 // names its window (ruling #14): "commits" for full history, "commits since
 // YYYY-MM-DD" when since narrows it — a label that says "commits" over a
 // windowed count is a small lie that compounds.
+//
+// The FINAL check is the marshalled payload's own byte size against
+// ledger.MaxPayload — deliberately done HERE, after every per-field cap has
+// already passed, because per-field caps (MaxName, MaxBio, MaxURL ×2) times
+// MaxContributors rows can still sum past the wire cap even when no single
+// row is individually invalid. Refusing locally, naming the measured size,
+// the cap and the row count, is what lets an operator narrow -repos or
+// -since instead of getting an opaque 413 from the write door.
 func BuildPayload(rows []Contributor, repos []string, since time.Time, now time.Time) (Payload, error) {
 	if len(repos) == 0 {
 		return Payload{}, fmt.Errorf("contributors: no repos given")
@@ -171,6 +186,14 @@ func BuildPayload(rows []Contributor, repos []string, since time.Time, now time.
 	}
 	if err := p.Valid(); err != nil {
 		return Payload{}, err
+	}
+	raw, err := json.Marshal(p)
+	if err != nil {
+		return Payload{}, fmt.Errorf("contributors: marshalling payload: %w", err)
+	}
+	if len(raw) >= ledger.MaxPayload {
+		return Payload{}, fmt.Errorf("contributors: payload is %d bytes, at or over the %d byte ledger cap, with %d contributors — narrow -repos or -since",
+			len(raw), ledger.MaxPayload, len(rows))
 	}
 	return p, nil
 }

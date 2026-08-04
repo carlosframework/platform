@@ -57,6 +57,29 @@ func ParseOverlay(raw []byte) (Overlay, error) {
 		if !strings.HasPrefix(it.ID, idAIPrefix) && (it.Bio != "" || it.URL != "" || it.Avatar != "") {
 			return Overlay{}, fmt.Errorf("contributors overlay: item %d (%q): bio/url/avatar may only be set for %q ids, not a human's own", i, it.ID, idAIPrefix)
 		}
+		// Validate shape and size at PARSE time, not apply time: a bad
+		// overlay must fail before `carlos ledger contributors accrue` ever
+		// dials the console, matching every other before-dialing check this
+		// plan follows (Plan 2's convention).
+		if len(it.Bio) > MaxBio {
+			return Overlay{}, fmt.Errorf("contributors overlay: item %d (%q): bio exceeds %d bytes", i, it.ID, MaxBio)
+		}
+		if it.URL != "" {
+			if !strings.HasPrefix(it.URL, "https://") {
+				return Overlay{}, fmt.Errorf("contributors overlay: item %d (%q): url %q must be an https:// URL", i, it.ID, it.URL)
+			}
+			if len(it.URL) > MaxURL {
+				return Overlay{}, fmt.Errorf("contributors overlay: item %d (%q): url exceeds %d bytes", i, it.ID, MaxURL)
+			}
+		}
+		if it.Avatar != "" {
+			if !strings.HasPrefix(it.Avatar, "https://") {
+				return Overlay{}, fmt.Errorf("contributors overlay: item %d (%q): avatar %q must be an https:// URL", i, it.ID, it.Avatar)
+			}
+			if len(it.Avatar) > MaxURL {
+				return Overlay{}, fmt.Errorf("contributors overlay: item %d (%q): avatar exceeds %d bytes", i, it.ID, MaxURL)
+			}
+		}
 		items[it.ID] = it
 	}
 	return Overlay{items: items}, nil
@@ -66,6 +89,13 @@ func ParseOverlay(raw []byte) (Overlay, error) {
 // is dropped entirely (ruling #16 — not published with a flag), and an
 // "ai:" row's bio/url/avatar are overridden when the overlay sets them.
 // Rows the overlay never mentions pass through unchanged.
+//
+// The ai: prefix is re-checked HERE as well as at ParseOverlay time —
+// defense in depth: ParseOverlay is the only exported way to build a
+// non-zero Overlay from an untrusted file today, but Apply must not rely on
+// that being the only path forever, and a human's bio/url/avatar must never
+// be writable by this function no matter how its Overlay argument was
+// constructed.
 func (o Overlay) Apply(in []Contributor) []Contributor {
 	out := make([]Contributor, 0, len(in))
 	for _, c := range in {
@@ -73,7 +103,7 @@ func (o Overlay) Apply(in []Contributor) []Contributor {
 		if ok && ov.Hidden {
 			continue
 		}
-		if ok {
+		if ok && strings.HasPrefix(c.ID, idAIPrefix) {
 			if ov.Bio != "" {
 				c.Bio = ov.Bio
 			}

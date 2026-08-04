@@ -33,23 +33,46 @@ func slug(name string) string {
 //     aiDomain, case-insensitively on both the trailer keyword (handled by
 //     ParseTrailer) and the domain; id = "ai:" + slug(name). Which model did
 //     the work is the interesting fact, so distinct display names never
-//     merge into one row.
+//     merge into one row. Two spellings that slug to the same id (e.g.
+//     "claude fable 5" vs "Claude Fable 5") publish the LEXICOGRAPHICALLY
+//     SMALLEST spelling seen, deterministically — never first-occurrence,
+//     which over a map keyed by repo would depend on Go's randomized map
+//     iteration order and make the published Name flip between accruals for
+//     no reason a reader could see.
 //   - A commit counts once per identity: a commit naming the same identity
 //     twice (two trailers for the same AI name, or a human login that is
 //     also its own committer) still adds exactly one to that identity's
 //     count.
-//   - Bot accounts and commits GitHub could not attribute count toward
-//     nobody and appear nowhere — there is no repo total for that omission
-//     to silently shrink.
+//   - Bot accounts are dropped WHOLE, trailers included: a bot commit is
+//     automation, not contribution, and nothing about it — human or AI —
+//     counts toward anyone.
+//   - Commits GitHub could not attribute to a human still count their AI
+//     trailers, if any: the AI's contribution is real even when the human
+//     co-author isn't identifiable. Only the human side of such a commit
+//     counts toward nobody. This is a deliberate asymmetry with bots, not
+//     an oversight — bots aren't contributors at all, but an
+//     un-attributable human commit can still be genuinely AI-authored work.
+//   - There is no repo total published, so none of the above omissions
+//     silently shrink one.
 //
 // Sort is (commits desc, id asc), matching the published order.
 func Aggregate(commits map[string][]Commit, profiles map[string]Profile, aiDomain string) ([]Contributor, error) {
 	counts := make(map[string]int)
 	kind := make(map[string]string)
-	aiName := make(map[string]string) // id -> display name, first occurrence wins
+	aiName := make(map[string]string) // id -> lexicographically smallest display name seen
 
-	for _, repoCommits := range commits {
-		for _, c := range repoCommits {
+	// Iterate repos in SORTED order — belt and suspenders alongside the
+	// smallest-name tie-break below, since Go's map iteration order over
+	// `commits` is randomized per run and this function's result must not
+	// depend on it (CRITICAL review finding #2).
+	repos := make([]string, 0, len(commits))
+	for r := range commits {
+		repos = append(repos, r)
+	}
+	sort.Strings(repos)
+
+	for _, repo := range repos {
+		for _, c := range commits[repo] {
 			if c.IsBot {
 				continue
 			}
@@ -77,7 +100,11 @@ func Aggregate(commits map[string][]Commit, profiles map[string]Profile, aiDomai
 					kind[id] = KindAI
 					countedThisCommit[id] = true
 				}
-				if _, ok := aiName[id]; !ok {
+				// Deterministic regardless of encounter order: always keep
+				// the lexicographically smallest spelling, never "whichever
+				// came first" (which a randomized map iteration order would
+				// make nondeterministic across runs).
+				if cur, ok := aiName[id]; !ok || tr.Name < cur {
 					aiName[id] = tr.Name
 				}
 			}

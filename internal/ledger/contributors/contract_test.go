@@ -132,14 +132,25 @@ func pipelineFixture(t *testing.T) Payload {
 	return payload
 }
 
-// TestContributorsPayloadCarriesNoEmail proves the privacy boundary end to
-// end (Global Constraints §6.1): testdata/commits.json and testdata/user.json
-// plant "octocat@example.com" (a departed contributor's commit email, and
-// paulca's profile email) and "noreply@anthropic.com" (the AI trailer
-// email) in REAL GitHub-API-shaped JSON, and neither reaches the marshalled
-// payload — not because the structs happen not to declare an email field
-// (necessary but not sufficient), but because the bytes literally don't
-// contain either address, or an "@" at all.
+// TestContributorsPayloadCarriesNoEmail proves the COLLECTOR'S OWN
+// redaction, for THIS fixture, end to end (Global Constraints §6.1):
+// testdata/commits.json and testdata/user.json plant "octocat@example.com"
+// (a departed contributor's commit email, and paulca's profile email) and
+// "noreply@anthropic.com" (the AI trailer email) in REAL GitHub-API-shaped
+// JSON, and neither reaches the marshalled payload — not because the
+// structs happen not to declare an email field (necessary but not
+// sufficient), but because the bytes literally don't contain either
+// address, or an "@" at all, after going through the real jq projection
+// (source_gh.go) and ParseTrailer.
+//
+// Scope: this is a fixture-level guarantee about what THIS package fetches
+// and redacts (gh's commit/user API responses), not a runtime guarantee
+// about arbitrary bio text. A human's bio comes verbatim from their own
+// GitHub profile (§6.1's "public GitHub identity + self-written bio only")
+// and free text a person writes about themselves could itself contain an
+// "@" they chose to publish (a contact address in a bio, say) — that is
+// their own published choice, not a leak this package is redacting, and
+// this test does not and cannot rule it out.
 func TestContributorsPayloadCarriesNoEmail(t *testing.T) {
 	payload := pipelineFixture(t)
 	raw, err := json.Marshal(payload)

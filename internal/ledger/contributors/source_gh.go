@@ -47,9 +47,8 @@ type Source interface {
 // Constraints, Tech Stack). Run is injectable so every collector test is a
 // fixture, matching internal/ledger/milestones/source_gh.go's pattern.
 type GH struct {
-	Run          func(ctx context.Context, args ...string) ([]byte, error)
-	MaxPerRepo   int // 0 means MaxCommitsPerRepo
-	AICommitOnly bool
+	Run        func(ctx context.Context, args ...string) ([]byte, error)
+	MaxPerRepo int // 0 means MaxCommitsPerRepo
 }
 
 // NewGH builds a GH that shells out to the real `gh` binary.
@@ -115,10 +114,16 @@ func (g *GH) Commits(ctx context.Context, repo string, since time.Time) ([]Commi
 	}
 
 	var result []Commit
-	for _, ln := range ndjsonLines(out) {
+	for i, ln := range ndjsonLines(out) {
 		var rc rawCommit
 		if err := json.Unmarshal([]byte(ln), &rc); err != nil {
-			return nil, fmt.Errorf("contributors: gh commits %s: malformed line %q: %w", repo, ln, err)
+			// Never the line's own content: a malformed line's trailers
+			// field can carry a full "Co-Authored-By: Name <local@domain>"
+			// string, including a real personal email address that must
+			// never reach an error message (let alone a log or a report).
+			// The index plus the repo is enough for an operator to find the
+			// bad response by re-running with -v or against the real gh CLI.
+			return nil, fmt.Errorf("contributors: gh commits %s: malformed line %d: %w", repo, i, err)
 		}
 		c := Commit{SHA: rc.SHA, Login: rc.Login, IsBot: rc.Bot}
 		for _, t := range rc.Trailers {
@@ -192,6 +197,13 @@ func ParseTrailer(line string) (Trailer, bool) {
 	name := strings.TrimSpace(rest[:lt])
 	email := strings.TrimSpace(rest[lt+1 : gt])
 	if name == "" || email == "" {
+		return Trailer{}, false
+	}
+	// A display name that is itself an address (a pasted email used as a
+	// name, deliberately or not) must never be accepted: Name is published
+	// verbatim, and an "@" in it would leak an address into the payload
+	// through a field this package doesn't otherwise redact at all.
+	if strings.Contains(name, "@") {
 		return Trailer{}, false
 	}
 	at := strings.LastIndex(email, "@")

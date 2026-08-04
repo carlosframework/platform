@@ -45,6 +45,56 @@ func TestParseOverlayAllowsHidingAHuman(t *testing.T) {
 	}
 }
 
+// TestParseOverlayRejectsNonHTTPSURL is a MINOR review fix: a bad overlay
+// URL must fail at parse time (before `carlos ledger contributors accrue`
+// ever dials the console), not merely surface later as an unusable link.
+func TestParseOverlayRejectsNonHTTPSURL(t *testing.T) {
+	raw := `{"schema":1,"contributors":[{"id":"ai:claude-fable-5","url":"http://claude.com/claude-code"}]}`
+	if _, err := ParseOverlay([]byte(raw)); err == nil {
+		t.Fatal("want error for a non-https overlay url, got nil")
+	}
+}
+
+func TestParseOverlayRejectsNonHTTPSAvatar(t *testing.T) {
+	raw := `{"schema":1,"contributors":[{"id":"ai:claude-fable-5","avatar":"ftp://claude.com/a.png"}]}`
+	if _, err := ParseOverlay([]byte(raw)); err == nil {
+		t.Fatal("want error for a non-https overlay avatar, got nil")
+	}
+}
+
+func TestParseOverlayRejectsOverlongBio(t *testing.T) {
+	raw := `{"schema":1,"contributors":[{"id":"ai:claude-fable-5","bio":"` + strings.Repeat("b", MaxBio+1) + `"}]}`
+	if _, err := ParseOverlay([]byte(raw)); err == nil {
+		t.Fatal("want error for an overlong overlay bio, got nil")
+	}
+}
+
+func TestParseOverlayRejectsOverlongURL(t *testing.T) {
+	raw := `{"schema":1,"contributors":[{"id":"ai:claude-fable-5","url":"https://claude.com/` + strings.Repeat("x", MaxURL) + `"}]}`
+	if _, err := ParseOverlay([]byte(raw)); err == nil {
+		t.Fatal("want error for an overlong overlay url, got nil")
+	}
+}
+
+// TestApplyNeverWritesBioURLAvatarOntoAHumanRow is a MINOR review fix:
+// defense in depth in Apply itself, re-checking the ai: prefix even though
+// ParseOverlay already refuses to construct an Overlay carrying bio/url/
+// avatar for a non-ai: id. Built by hand (bypassing ParseOverlay) so this
+// test exercises Apply's own guard, not ParseOverlay's.
+func TestApplyNeverWritesBioURLAvatarOntoAHumanRow(t *testing.T) {
+	overlay := Overlay{items: map[string]overlayItem{
+		"gh:paulca": {ID: "gh:paulca", Bio: "smuggled bio", URL: "https://evil.example", Avatar: "https://evil.example/a.png"},
+	}}
+	in := []Contributor{{ID: "gh:paulca", Kind: "human", Name: "Paul Campbell", Commits: 1}}
+	out := overlay.Apply(in)
+	if len(out) != 1 {
+		t.Fatalf("out = %+v, want one row", out)
+	}
+	if out[0].Bio != "" || out[0].URL != "" || out[0].Avatar != "" {
+		t.Fatalf("row = %+v, want bio/url/avatar untouched on a human row regardless of how the Overlay was built", out[0])
+	}
+}
+
 func TestParseOverlayRejectsWrongSchema(t *testing.T) {
 	raw := `{"schema":2,"contributors":[]}`
 	if _, err := ParseOverlay([]byte(raw)); err == nil {

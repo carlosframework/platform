@@ -2,6 +2,7 @@ package contributors
 
 import (
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -74,6 +75,55 @@ func TestSameIgnoresUpdatedAt(t *testing.T) {
 func TestBuildPayloadRejectsNoRepos(t *testing.T) {
 	if _, err := BuildPayload(validRows(), nil, time.Time{}, fixedNow); err == nil {
 		t.Fatal("want an error for zero repos, got nil")
+	}
+}
+
+// maxFieldContributor builds a Contributor with EVERY field literally at
+// its own structural cap — unlike contract_test.go's worstCaseRow (which
+// deliberately uses realistic-worst-case sizes, not simultaneous per-field
+// maxing, matching design decision #5's own arithmetic). This helper exists
+// only to prove BuildPayload's size refusal actually fires when per-field
+// caps compound past ledger.MaxPayload, which they can even though no
+// single row is individually invalid.
+func maxFieldContributor(i int) Contributor {
+	prefix, kind := "gh:", "human"
+	if i%2 == 0 {
+		prefix, kind = "ai:", "ai"
+	}
+	return Contributor{
+		ID:      prefix + fmt.Sprintf("c%03d", i),
+		Kind:    kind,
+		Name:    strings.Repeat("N", MaxName),
+		Bio:     strings.Repeat("B", MaxBio),
+		Commits: 999999,
+		URL:     "https://" + strings.Repeat("u", MaxURL-len("https://")),
+		Avatar:  "https://" + strings.Repeat("a", MaxURL-len("https://")),
+	}
+}
+
+// TestBuildPayloadRefusesOversizePayload is IMPORTANT review findings #3/#4:
+// the payload budget check moved INTO BuildPayload (after Valid() passes),
+// because per-row caps times enough rows can sum past ledger.MaxPayload even
+// when every individual row is valid on its own. 55 rows at every field's
+// structural cap is comfortably within MaxContributors (200) but, measured,
+// is over ledger.MaxPayload — this is the case TestSnapshotAtCapFitsPayloadCap
+// deliberately does NOT construct (that test proves realistic-worst-case
+// headroom; this one proves the refusal path actually fires).
+func TestBuildPayloadRefusesOversizePayload(t *testing.T) {
+	const n = 55
+	rows := make([]Contributor, n)
+	for i := range rows {
+		rows[i] = maxFieldContributor(i)
+	}
+	_, err := BuildPayload(rows, []string{"carlosframework/platform"}, time.Time{}, fixedNow)
+	if err == nil {
+		t.Fatal("want an error for a payload over ledger.MaxPayload, got nil")
+	}
+	if !strings.Contains(err.Error(), "bytes") {
+		t.Fatalf("error = %v, want it to name the measured size", err)
+	}
+	if !strings.Contains(err.Error(), fmt.Sprintf("%d contributors", n)) {
+		t.Fatalf("error = %v, want it to name the row count (%d)", err, n)
 	}
 }
 

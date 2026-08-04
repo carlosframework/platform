@@ -128,11 +128,20 @@ func TestAggregateSkipsBotAccounts(t *testing.T) {
 	}
 }
 
+// TestAggregateOmitsUnattributedCommits pins the ruling from IMPORTANT
+// review finding #5: a commit GitHub could not attribute to a human counts
+// toward nobody on the HUMAN side — but if that same commit carries a real
+// AI trailer, the AI's contribution is still real even though the human
+// co-author isn't identifiable, so it still counts. This is deliberately
+// asymmetric with bot commits (Aggregate, doc comment): a bot commit is
+// automation, not contribution, and is dropped whole, trailers included.
 func TestAggregateOmitsUnattributedCommits(t *testing.T) {
 	commits := map[string][]Commit{
 		"carlosframework/platform": {
 			{SHA: "1", Login: ""}, // GitHub could not attribute this commit
 			{SHA: "2", Login: "paulca"},
+			// Also unattributed to a human, but carries a real AI trailer.
+			{SHA: "3", Login: "", CoAuthors: []Trailer{{Name: "Claude Fable 5", EmailDomain: "anthropic.com"}}},
 		},
 	}
 	profiles := map[string]Profile{"paulca": {Login: "paulca", Name: "Paul Campbell"}}
@@ -141,8 +150,64 @@ func TestAggregateOmitsUnattributedCommits(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(rows) != 1 || rows[0].ID != "gh:paulca" || rows[0].Commits != 1 {
-		t.Fatalf("rows = %+v, want exactly one row (gh:paulca, commits=1) — the unattributed commit counts toward nobody", rows)
+	byID := map[string]Contributor{}
+	for _, r := range rows {
+		byID[r.ID] = r
+	}
+	if len(rows) != 2 {
+		t.Fatalf("rows = %+v, want exactly 2 (gh:paulca and ai:claude-fable-5)", rows)
+	}
+	if p, ok := byID["gh:paulca"]; !ok || p.Commits != 1 {
+		t.Fatalf("gh:paulca = %+v (present=%v), want commits=1 — the human-unattributed commits count toward nobody", p, ok)
+	}
+	if a, ok := byID["ai:claude-fable-5"]; !ok || a.Commits != 1 {
+		t.Fatalf("ai:claude-fable-5 = %+v (present=%v), want commits=1 — an AI trailer on a human-unattributed commit still counts", a, ok)
+	}
+}
+
+// TestAggregateAINameDeterministicAcrossRepetitionsAndSpellingOrder is
+// CRITICAL review finding #2: Aggregate must not depend on Go's randomized
+// map iteration order. Two repos carry case-variant spellings of the same
+// AI identity ("claude fable 5" vs "Claude Fable 5", same slug either way);
+// repeated calls must always publish the same Name, and it must be the
+// lexicographically smallest spelling (deterministic tie-break, not
+// first-occurrence-wins over a randomized map).
+func TestAggregateAINameDeterministicAcrossRepetitionsAndSpellingOrder(t *testing.T) {
+	commits := map[string][]Commit{
+		"zzz-repo": {{SHA: "1", Login: "paulca", CoAuthors: []Trailer{{Name: "claude fable 5", EmailDomain: "anthropic.com"}}}},
+		"aaa-repo": {{SHA: "2", Login: "paulca", CoAuthors: []Trailer{{Name: "Claude Fable 5", EmailDomain: "anthropic.com"}}}},
+	}
+	profiles := map[string]Profile{"paulca": {Login: "paulca", Name: "Paul Campbell"}}
+
+	var want string
+	for i := 0; i < 20; i++ {
+		rows, err := Aggregate(commits, profiles, "anthropic.com")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got string
+		found := false
+		for _, r := range rows {
+			if r.ID == "ai:claude-fable-5" {
+				got, found = r.Name, true
+			}
+		}
+		if !found {
+			t.Fatalf("iteration %d: no ai:claude-fable-5 row produced: %+v", i, rows)
+		}
+		if i == 0 {
+			want = got
+			continue
+		}
+		if got != want {
+			t.Fatalf("iteration %d: Name = %q, want %q (must be deterministic across repeated calls over a map input)", i, got, want)
+		}
+	}
+	// Uppercase 'C' (0x43) sorts before lowercase 'c' (0x63): "Claude Fable
+	// 5" is lexicographically smaller than "claude fable 5", and that's the
+	// spelling that must win, every time.
+	if want != "Claude Fable 5" {
+		t.Fatalf("Name = %q, want the lexicographically smallest spelling %q", want, "Claude Fable 5")
 	}
 }
 

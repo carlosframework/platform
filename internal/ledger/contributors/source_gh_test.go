@@ -272,9 +272,58 @@ func TestParseTrailerRejectsMalformedLines(t *testing.T) {
 		"Co-Authored-By: no angle brackets at all",
 		"Co-Authored-By: Name <no-at-sign>",
 		"Signed-off-by: Someone <someone@example.com>",
+		"Co-Authored-By: someone@evil.example <noreply@anthropic.com>",
 	} {
 		if _, ok := ParseTrailer(line); ok {
 			t.Fatalf("ParseTrailer(%q) = ok, want a rejection", line)
 		}
+	}
+}
+
+// TestParseTrailerRejectsNameContainingAt is IMPORTANT review finding #6: a
+// display name that is itself an address (e.g. copy-pasted email-as-name)
+// must not publish an @ into the payload via the name field — ParseTrailer
+// is the one place that can catch it, so it refuses the whole trailer
+// rather than accept a name carrying one.
+func TestParseTrailerRejectsNameContainingAt(t *testing.T) {
+	if _, ok := ParseTrailer("Co-Authored-By: someone@evil.example <noreply@anthropic.com>"); ok {
+		t.Fatal("ParseTrailer accepted a display name containing @ — want ok=false")
+	}
+}
+
+// TestGHCommitsMalformedLineErrorNamesIndexNotContent is CRITICAL review
+// finding #1: the raw NDJSON line for a malformed commit can carry a full
+// "Co-Authored-By: Name <local@domain>" trailer string — including a real
+// personal email address that was never meant to leave this process. The
+// error must name the line's index and the repo, never the line's content.
+func TestGHCommitsMalformedLineErrorNamesIndexNotContent(t *testing.T) {
+	const plantedEmail = "leaked-personal-address@example.com"
+	g := &GH{
+		Run: func(ctx context.Context, args ...string) ([]byte, error) {
+			// First line is well-formed; the second is malformed JSON that
+			// still carries a planted email in its raw bytes — the shape a
+			// truncated or corrupted gh response could plausibly take.
+			return []byte(
+				`{"sha":"a","login":"x","bot":false,"trailers":[]}` + "\n" +
+					`{"sha":"b","login":"y","bot":false,"trailers":["Co-Authored-By: Someone <` + plantedEmail + `>"]` + "\n", // missing closing brace
+			), nil
+		},
+		MaxPerRepo: MaxCommitsPerRepo,
+	}
+	_, err := g.Commits(context.Background(), testRepo, time.Time{})
+	if err == nil {
+		t.Fatal("want an error for a malformed NDJSON line, got nil")
+	}
+	if strings.Contains(err.Error(), "@") {
+		t.Fatalf("error = %v, must never contain an @ — the raw line content (which can carry a real email) must not be echoed into an error message", err)
+	}
+	if strings.Contains(err.Error(), plantedEmail) {
+		t.Fatalf("error = %v, must never contain the planted email", err)
+	}
+	if !strings.Contains(err.Error(), "1") {
+		t.Fatalf("error = %v, want it to name the malformed line's index (1, the second line)", err)
+	}
+	if !strings.Contains(err.Error(), testRepo) {
+		t.Fatalf("error = %v, want it to name the repo", err)
 	}
 }
