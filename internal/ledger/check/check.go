@@ -126,6 +126,9 @@ func Carbon(source string, days []string, covered []carbon.Period, today string,
 // would have used.
 func currentThrough(covered []carbon.Period, today string) string {
 	if len(covered) > 0 {
+		// covered[len(covered)-1].End is the newest end only because
+		// per-source periods are non-overlapping (enforced by the accrue
+		// tool's refusal, maintained in internal/ledger/carbon).
 		return covered[len(covered)-1].End
 	}
 	t, err := time.Parse(dateLayout, today)

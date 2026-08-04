@@ -662,3 +662,17 @@ Each is a decision the operator can overturn.
 22. **Contributors never makes `check` exit non-zero** (§3.2, verbatim: a check line but no nag).
 23. **`-dry-run` stays a boolean and fixture input comes from `-transcripts <dir>`**, keeping Plan 2's flag shape rather than §6.5's `-dry-run <dir>` spelling; `carlos status -dry-run <dir>` takes a directory because it *writes* a publish set there, which is a different operation.
 24. **Four Plan-2 carries land in Task 1 and one in Task 9.** `ErrChain` and the `Walk` byte budget are on the read path both new feeds use — and a 200-entry page of *contributors* payloads is precisely the ~13 MiB worst case the budget exists for, which is why it lands with the feed that creates it rather than as housekeeping. PR-title truncation is milestones-owned and lands in the sweep because refusing an entire accrual over one long title is a live bug and this is the next plan to touch that file.
+
+### Errata (post-review)
+
+- **`GH.AICommitOnly` was deleted.** Task 2 (line ~410) declared it with no
+  behavior anywhere behind it; review ruled an inert field out rather than
+  ship it unspecified.
+- **`MaxName` is 255, not 100.** 100 was this plan's original guess; review
+  raised it to GitHub's own display-name limit — a published payload cap
+  tighter than GitHub's own would deny the whole ledger over one contributor
+  whose real, GitHub-accepted name happens to be long.
+- **The payload byte-budget check moved into `BuildPayload`.** Rather than
+  the CLI verb re-deriving it, `BuildPayload` itself marshals the assembled
+  payload and refuses at or over `ledger.MaxPayload`, naming the measured
+  size and row count in the error.

@@ -242,9 +242,11 @@ Eleven's schema verbatim: `entries[]` of `{period_start, period_end, source,
 basis: "measured"|"extrapolated", sessions, output_tokens,
 fresh_input_tokens, cache_read_tokens, kg_low, kg_central, kg_high, note}`,
 factors block `factors_mg_co2e_per_output_token: {low: 0.1, central: 0.55,
-high: 3}`, a `totals` block, and the `not_counted` honesty string. `source`
-is an anonymous hashed name-pair label, never a hostname. Each accrual run
-appends one entry per period; the page sums the chain.
+high: 3}`, and the `not_counted` honesty string. `source` is an anonymous
+hashed name-pair label, never a hostname. Each accrual run appends one entry
+per period; the page sums the chain. The totals block is rendered by the
+page summing the chain — the published entry itself carries the per-period
+row plus factors and `not_counted`, not a `totals` field.
 
 Accrual: `carlos ledger carbon accrue` (a subcommand of the tool in §5.1)
 reads token usage numbers from local Claude transcripts — usage sums only,

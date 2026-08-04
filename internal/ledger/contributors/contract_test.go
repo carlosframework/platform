@@ -210,8 +210,8 @@ func TestHiddenContributorNeverAppearsInPayload(t *testing.T) {
 // field sizes — a full name, a one-sentence bio, and real-shaped GitHub
 // URLs — alternating kind so the worst case isn't an artifact of one kind's
 // id prefix. This is deliberately NOT every field saturated to its
-// structural byte cap simultaneously (MaxName=100 + MaxBio=280 + two
-// MaxURL=300 fields, all at once, marshals to ~220 KiB for 200 rows — over
+// structural byte cap simultaneously (MaxName=255 + MaxBio=280 + two
+// MaxURL=300 fields, all at once, marshals to ~240 KiB for 200 rows — over
 // 3x ledger.MaxPayload on its own, and not a shape any real GitHub profile
 // or overlay entry produces). Design decision #5's own arithmetic
 // ("the package's own 200-contributor cap tests out at ~45 KiB") is the

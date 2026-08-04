@@ -161,6 +161,12 @@ accrue per day across 18–24 sessions — a month is roughly 40–60 kg central
 which is why running `check` a few times a week, rather than once a quarter,
 is the practice this horizon assumes.
 
+An explicit forward `-from` that skips days ahead of the watermark opens a
+gap that neither a later `accrue` (which resumes from the newest watermark)
+nor `carlos ledger check` (whose scan starts at that same watermark) will
+ever surface — narrow `-from` deliberately, never to skip days you mean to
+come back for.
+
 ### The `-extrapolated` path
 
 If a day falls off the local prune horizon before it was accrued, its exact
@@ -191,6 +197,17 @@ empty). Two rules, enforced at **parse time**, not at render time:
   field — a human's bio comes from their own GitHub profile and nowhere
   else; nobody else gets to write it for them in a file anyone with repo
   access can edit.
+
+The `accrue` verb also refuses to publish a snapshot whose marshalled
+payload reaches the ledger's 64 KiB cap, naming the measured bytes, the cap,
+and the contributor count in the error rather than failing opaquely at the
+write door. The levers are `-since` (narrowing the window relabels `metric`
+itself, so the published data never claims a wider scope than it covers) or
+`hidden` in the overlay — and `hidden` only for a contributor who genuinely
+asked to be left off, never as a workaround for size. If this ever fires
+against a real snapshot, that is the moment to revisit the payload-vs-blob
+design decision (ruling #12), not to truncate the contributor list —
+truncating the list is banned.
 
 ### `carlos ledger check`
 
