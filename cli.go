@@ -2584,6 +2584,23 @@ func runLedgerContributorsAccrue(args []string) {
 const checkLedgerUsage = "usage: carlos ledger check -app <a> [-account <acct>] [-transcripts <dir>] " +
 	"[-horizon 7] [-timeout 10s] [-json]"
 
+// carbonLocalScanTimeout bounds ONLY the local transcript disk walk
+// checkCarbonLine runs, on its own context — deliberately not the same
+// context -timeout builds for the console round trip. The two are unrelated
+// clocks: a slow console must not eat into the local scan's budget, and a
+// slow local scan (a machine with an unusually large archive, or one still
+// being written to) must not present as a slow console either. Longer than
+// -timeout's own 10s default because a bounded local disk walk (Task 6's
+// fix: from the watermark, not the zero Time) is ordinarily fast, but a
+// cold read of a genesis machine's whole archive is real work worth a
+// longer allowance before it gives up.
+//
+// A var, not a const, matching carbon.ScanTranscripts' own
+// maxLineBytes/maxTranscriptFiles convention: a test overrides it to
+// something tiny to exercise the expiry path without needing an archive
+// large enough to actually take 30 real seconds to read.
+var carbonLocalScanTimeout = 30 * time.Second
+
 // ledgerCheckExit is the process-exit seam runLedgerCheck calls through
 // instead of os.Exit directly, matching the stdout seam above: an in-process
 // test (TestRunLedgerCheckJSONShape) swaps this to inspect the report's
@@ -2623,6 +2640,29 @@ func ledgerCheckSession(consoleFlag string) (*apiSession, error) {
 			"(spec §2.3); run carlos auth login -console <url>, or unset CARLOS_DEPLOYMENT_BUCKET/CARLOS_DEPLOYMENT_DIR")
 	}
 	return sess, nil
+}
+
+// carbonCheckScanFrom is the lower bound checkCarbonLine passes to
+// carbon.ScanTranscripts: the day AFTER this source's newest published
+// period — mirroring accrue's own watermark-continuation default — or the
+// zero Time at genesis (nothing published yet for this source, so there is
+// no watermark to bound from; matches accrue's own genesis case, which pays
+// the same archive-size cost but only ever once).
+//
+// Extracted to its own function so the bound is directly testable without
+// needing an archive large enough to actually trip carbon's
+// MaxTranscriptFiles cap: old, already-covered transcript days are exactly
+// what accrue's own watermark skips by mtime, and scanning them again here
+// on every check run is what turns a machine with a long archive into a
+// hard error every single time — ScanTranscripts' cap counts every file
+// whose mtime is at or after `from`, and from the zero Time that is the
+// WHOLE archive.
+func carbonCheckScanFrom(covered []carbon.Period) (time.Time, error) {
+	if len(covered) == 0 {
+		return time.Time{}, nil
+	}
+	next := carbon.NextStart(covered[len(covered)-1])
+	return carbonDayStart(next)
 }
 
 // checkCarbonLine is check's carbon check.Line producer: resolve the source
@@ -2672,15 +2712,30 @@ func checkCarbonLine(ctx context.Context, sess *apiSession, sessErr error, accou
 	if err != nil {
 		return check.Line{Ledger: carbonLedgerName, State: check.StateUnknown, Detail: err.Error()}
 	}
-	// From the zero Time: check has no watermark of its own to bound from —
-	// unlike accrue's routine case, it must see every local usage day still
-	// on the machine to know what is unaccrued, the same as accrue's own
-	// genesis scan does.
-	scan, err := carbon.ScanTranscripts(ctx, root, time.Time{}, todayEnd)
+
+	scanFrom, err := carbonCheckScanFrom(covered)
+	if err != nil {
+		return check.Line{Ledger: carbonLedgerName, State: check.StateUnknown, Detail: err.Error()}
+	}
+
+	// The local disk walk gets its OWN budget, separate from -timeout
+	// (which paces the console round trip only): the two are unrelated
+	// clocks, and a slow local scan must never masquerade as a slow
+	// console, or burn the console's own deadline before a single console
+	// call has even happened. On expiry this says so in words an operator
+	// can act on, rather than surfacing a bare "context deadline exceeded"
+	// that reads like a network problem.
+	scanCtx, scanCancel := context.WithTimeout(context.Background(), carbonLocalScanTimeout)
+	defer scanCancel()
+	scan, err := carbon.ScanTranscripts(scanCtx, root, scanFrom, todayEnd)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return check.Line{Ledger: carbonLedgerName, State: check.StateUnknown,
 				Detail: fmt.Sprintf("no transcript directory at %s — point -transcripts at this machine's ~/.claude/projects, or set $CLAUDE_PROJECTS_DIR", root)}
+		}
+		if errors.Is(err, context.DeadlineExceeded) {
+			return check.Line{Ledger: carbonLedgerName, State: check.StateUnknown,
+				Detail: fmt.Sprintf("local transcript scan did not finish within %s — narrow -transcripts, or this machine's archive may need pruning", carbonLocalScanTimeout)}
 		}
 		return check.Line{Ledger: carbonLedgerName, State: check.StateUnknown, Detail: err.Error()}
 	}
@@ -2739,7 +2794,14 @@ func runLedgerCheck(args []string) {
 	consoleFlag := fs.String("console", "", "console origin to check through (default: the only logged-in one)")
 	fs.Parse(args)
 	if *app == "" {
-		log.Fatal(checkLedgerUsage)
+		// Not ledgerCheckExit(1): check's exit code has exactly one meaning
+		// — "real owed work" — and an operator mistake (no -app) must never
+		// share it, or a script that greps the exit code alone could read a
+		// forgotten flag as "you owe carbon". 2 matches flag.ExitOnError's
+		// own convention for a bad invocation (see flag.FlagSet).
+		fmt.Fprintln(os.Stderr, checkLedgerUsage)
+		ledgerCheckExit(2)
+		return
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), *timeout)
@@ -2758,7 +2820,12 @@ func runLedgerCheck(args []string) {
 		werr = report.Write(stdout)
 	}
 	if werr != nil {
-		log.Fatalf("ledger check: %v", werr)
+		// Same reasoning as the -app refusal above: a broken pipe or a full
+		// disk on the way out is a tool failure, not owed work, so it must
+		// not exit 1 either.
+		fmt.Fprintf(os.Stderr, "ledger check: %v\n", werr)
+		ledgerCheckExit(2)
+		return
 	}
 
 	if report.Owed() {

@@ -24,6 +24,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/carlosframework/platform/internal/console"
 	"github.com/carlosframework/platform/internal/edge"
 	"github.com/carlosframework/platform/internal/ledger"
 	"github.com/carlosframework/platform/internal/ledger/carbon"
@@ -4211,6 +4212,25 @@ func TestRunLedgerCheckUnknownChainExitsZero(t *testing.T) {
 			// no console session at all.
 			useTempCredentials(t)
 			runLedgerCheck([]string{"-app", "platform", "-account", apiTestAccount, "-json"})
+		case "nosourcelabel":
+			// MINOR 2 (review): pin check's purity at the wiring, not just in
+			// carbon's own package tests — CARLOS_LEDGER_SOURCE unset and a
+			// salt path that does not exist yet must still not exist after
+			// runLedgerCheck returns. t.Fatal here fails INSIDE this
+			// subprocess, which the parent below observes as a non-zero
+			// exit — exactly the same signal an unmet exit-0 expectation
+			// would give, so no separate marker plumbing is needed.
+			useTempCredentials(t)
+			saltPath := filepath.Join(t.TempDir(), "ledger-source")
+			t.Setenv("CARLOS_LEDGER_SOURCE_FILE", saltPath)
+			t.Setenv("CARLOS_LEDGER_SOURCE", "")
+			ts := httptest.NewServer(http.NewServeMux())
+			defer ts.Close()
+			loginTo(t, ts.URL, "vicky@keymail.dev")
+			runLedgerCheck([]string{"-app", "platform", "-account", apiTestAccount, "-json"})
+			if _, err := os.Stat(saltPath); !os.IsNotExist(err) {
+				t.Fatalf("runLedgerCheck created a salt file at %s — check must only ever read, never mutate", saltPath)
+			}
 		default:
 			t.Fatalf("unknown case %q", kase)
 		}
@@ -4218,11 +4238,12 @@ func TestRunLedgerCheckUnknownChainExitsZero(t *testing.T) {
 	}
 
 	wantDetail := map[string]string{
-		"corruption": "chain failed verification",
-		"network":    "console unreachable",
-		"nosession":  "no deployment target configured",
+		"corruption":    "chain failed verification",
+		"network":       "console unreachable",
+		"nosession":     "no deployment target configured",
+		"nosourcelabel": "no source label yet",
 	}
-	for _, kase := range []string{"corruption", "network", "nosession"} {
+	for _, kase := range []string{"corruption", "network", "nosession", "nosourcelabel"} {
 		t.Run(kase, func(t *testing.T) {
 			cmd := exec.Command(os.Args[0], "-test.run=TestRunLedgerCheckUnknownChainExitsZero", "-test.v")
 			cmd.Env = append(os.Environ(), "CARLOS_TEST_LEDGER_CHECK_UNKNOWN="+kase)
@@ -4235,6 +4256,26 @@ func TestRunLedgerCheckUnknownChainExitsZero(t *testing.T) {
 			}
 			if !strings.Contains(string(out), wantDetail[kase]) {
 				t.Fatalf("output = %s, want the detail to mention %q", out, wantDetail[kase])
+			}
+			// Review fix: a substring match on "chain failed verification"
+			// alone cannot tell the ErrChain branch from the fallback one —
+			// "console unreachable: <the console's own body>" embeds that
+			// same phrase too, since the console body IS that sentence. The
+			// corruption case must show the ONE tail only checkUnknownDetail's
+			// ErrChain branch produces, and must NOT show the fallback's own
+			// distinguishing tail; the reverse holds for every other case.
+			switch kase {
+			case "corruption":
+				if !strings.Contains(string(out), "see console logs") {
+					t.Fatalf("output = %s, want the ErrChain-specific tail \"see console logs\"", out)
+				}
+				if strings.Contains(string(out), "console unreachable") {
+					t.Fatalf("output = %s, a chain-corruption line must not read as an unreachable console", out)
+				}
+			default:
+				if strings.Contains(string(out), "see console logs") {
+					t.Fatalf("output = %s, want the ErrChain-specific tail NOT present outside the corruption case", out)
+				}
 			}
 		})
 	}
@@ -4292,5 +4333,158 @@ func TestRunLedgerCheckJSONShape(t *testing.T) {
 	}
 	if !exitCalled || exitCode != 1 {
 		t.Fatalf("ledgerCheckExit called=%v code=%d, want called with 1 (carbon is owed)", exitCalled, exitCode)
+	}
+}
+
+// TestRunLedgerCheckRequiresAppExitsTwo (review MINOR 1): exit 1 means
+// exactly "owed work" — a missing -app is an operator mistake, not owed
+// work, and must exit with a DIFFERENT code (2, matching flag.ExitOnError's
+// own bad-invocation convention) so a script that greps the exit code alone
+// can never read "forgot -app" as "carbon is owed".
+func TestRunLedgerCheckRequiresAppExitsTwo(t *testing.T) {
+	if os.Getenv("CARLOS_TEST_LEDGER_CHECK_NO_APP") == "1" {
+		runLedgerCheck([]string{})
+		return
+	}
+	cmd := exec.Command(os.Args[0], "-test.run=TestRunLedgerCheckRequiresAppExitsTwo", "-test.v")
+	cmd.Env = append(os.Environ(), "CARLOS_TEST_LEDGER_CHECK_NO_APP=1")
+	out, err := cmd.CombinedOutput()
+	exitErr, ok := err.(*exec.ExitError)
+	if !ok {
+		t.Fatalf("check with no -app did not exit non-zero via a normal exit; err=%v, output:\n%s", err, out)
+	}
+	if code := exitErr.ExitCode(); code != 2 {
+		t.Fatalf("exit code = %d, want 2 (not 1 — 1 means owed work, this is a usage mistake); output:\n%s", code, out)
+	}
+	if !strings.Contains(string(out), "usage: carlos ledger check -app") {
+		t.Fatalf("output = %s, want the usage line naming -app", out)
+	}
+}
+
+// TestRunLedgerCheckWriteFailureExitsTwo (review MINOR 1): a failure writing
+// the report itself (a broken pipe, a full disk) is a tool failure, not
+// owed work — it must not exit 1 either, even though the write happens
+// after both Line producers already ran and even if the report they built
+// would otherwise have been Owed().
+func TestRunLedgerCheckWriteFailureExitsTwo(t *testing.T) {
+	useTempCredentials(t)
+	clearDeploymentEnv(t)
+	setCarbonSourceEnv(t)
+
+	ts := httptest.NewServer(http.NewServeMux())
+	defer ts.Close()
+	loginTo(t, ts.URL, "vicky@keymail.dev")
+
+	origStdout := stdout
+	stdout = failingWriter{}
+	defer func() { stdout = origStdout }()
+
+	var exitCalled bool
+	var exitCode int
+	origExit := ledgerCheckExit
+	ledgerCheckExit = func(code int) { exitCalled = true; exitCode = code }
+	defer func() { ledgerCheckExit = origExit }()
+
+	runLedgerCheck([]string{"-app", "platform", "-account", apiTestAccount, "-transcripts", t.TempDir()})
+
+	if !exitCalled || exitCode != 2 {
+		t.Fatalf("ledgerCheckExit called=%v code=%d, want called with 2 (a write failure, not owed work)", exitCalled, exitCode)
+	}
+}
+
+// failingWriter is TestRunLedgerCheckWriteFailureExitsTwo's stdout stand-in:
+// every Write fails, the way a broken pipe or a full disk would.
+type failingWriter struct{}
+
+func (failingWriter) Write(p []byte) (int, error) {
+	return 0, fmt.Errorf("failingWriter: simulated write failure")
+}
+
+// TestChainVerificationFailedMsgMatchesConsole (review IMPORTANT 1a):
+// apimode.go's chainVerificationFailedMsg IS console.ChainVerificationFailedMsg
+// — a const-to-const reference, not a second copy of the sentence, so the
+// two can never drift apart at runtime. This test documents that fact and
+// would fail to COMPILE (not just fail to pass) if a future edit ever broke
+// the reference and reintroduced a second literal.
+func TestChainVerificationFailedMsgMatchesConsole(t *testing.T) {
+	if chainVerificationFailedMsg != console.ChainVerificationFailedMsg {
+		t.Fatalf("chainVerificationFailedMsg = %q, want console.ChainVerificationFailedMsg = %q",
+			chainVerificationFailedMsg, console.ChainVerificationFailedMsg)
+	}
+}
+
+// TestCarbonCheckScanFromBoundsToWatermark (review IMPORTANT 3, half one):
+// the local transcript scan's lower bound is this source's watermark — the
+// day after its newest published period's end — never the zero Time once
+// anything has been published. Pinned directly, without needing an archive
+// large enough to trip carbon.MaxTranscriptFiles, which is the actual
+// failure mode an unbounded scan produces on a machine that has been
+// accruing for a while (every file's mtime is "at or after the zero Time",
+// so nothing is ever skipped and the whole archive counts against the cap).
+func TestCarbonCheckScanFromBoundsToWatermark(t *testing.T) {
+	from, err := carbonCheckScanFrom(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !from.IsZero() {
+		t.Fatalf("genesis scanFrom = %v, want the zero Time (accrue's own genesis case scans everything too)", from)
+	}
+
+	from, err = carbonCheckScanFrom([]carbon.Period{
+		{Start: "2026-06-01", End: "2026-06-10"},
+		{Start: "2026-07-01", End: "2026-07-27"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, perr := time.Parse("2006-01-02", "2026-07-28")
+	if perr != nil {
+		t.Fatal(perr)
+	}
+	if !from.Equal(want) {
+		t.Fatalf("scanFrom = %v, want %v (the day after the NEWEST covered period's end, not the first one)", from, want)
+	}
+}
+
+// TestCheckCarbonScanHasItsOwnBudgetSeparateFromConsoleTimeout (review
+// IMPORTANT 3, half two): the local disk walk's deadline is not the same
+// clock -timeout paces the console round trip with. Shrinking
+// carbonLocalScanTimeout to effectively nothing, with a generous -timeout
+// and a genesis (near-instant) console, must still produce the local-scan's
+// own actionable wording — never a bare "context deadline exceeded" and
+// never the console-unreachable wording, because the console was never the
+// problem here.
+func TestCheckCarbonScanHasItsOwnBudgetSeparateFromConsoleTimeout(t *testing.T) {
+	useTempCredentials(t)
+	clearDeploymentEnv(t)
+	setCarbonSourceEnv(t)
+
+	dir := t.TempDir()
+	yesterday := time.Now().UTC().AddDate(0, 0, -1).Format("2006-01-02")
+	writeCarbonTranscriptLine(t, filepath.Join(dir, "proj", "s1.jsonl"), yesterday, "sess-1", "msg-1", 100)
+
+	ts := httptest.NewServer(http.NewServeMux()) // genesis: no routes, but fast
+	defer ts.Close()
+	loginTo(t, ts.URL, "vicky@keymail.dev")
+
+	origTimeout := carbonLocalScanTimeout
+	carbonLocalScanTimeout = 1 // 1ns: expired before the first file is read
+	defer func() { carbonLocalScanTimeout = origTimeout }()
+
+	buf := captureStdout(t)
+	runLedgerCheck([]string{
+		"-app", "platform", "-account", apiTestAccount,
+		"-transcripts", dir, "-timeout", "10s", "-json",
+	})
+	out := buf.String()
+
+	if !strings.Contains(out, "did not finish within") {
+		t.Fatalf("output = %s, want the local-scan timeout's own actionable wording", out)
+	}
+	if strings.Contains(out, "console unreachable") {
+		t.Fatalf("output = %s, a local scan timeout must not read as a console problem — the console (genesis, no routes) answered instantly", out)
+	}
+	if strings.Contains(out, "context deadline exceeded") {
+		t.Fatalf("output = %s, want the actionable wording, not the bare context error", out)
 	}
 }

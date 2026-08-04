@@ -31,6 +31,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/carlosframework/platform/internal/console"
 	"github.com/carlosframework/platform/internal/ledger"
 	"github.com/carlosframework/platform/internal/ledger/milestones"
 )
@@ -189,17 +190,31 @@ func notFoundErr() error {
 	return errors.New("not found: check -account and -app, and that your token's address is a member")
 }
 
-// chainVerificationFailedMsg is ledgerStoreError's exact wording
-// (internal/console/apiledger.go) for a 500 caused server-side by
-// errors.Is(err, ledger.ErrChain) — a chain that answered and answered
-// wrong. This client never sees the server's typed error, only the JSON
-// body it sent back, so string-matching that one known message is the only
-// way to bridge the boundary: it lets apiErrorFromBody re-wrap the message
-// with ledger.ErrChain, so every console-API caller downstream (starting
-// with `carlos ledger check`'s unknown-line wording) can tell chain
-// corruption from an unreachable console the same way a direct-Walk caller
-// (ledger verify) already can, via errors.Is.
-const chainVerificationFailedMsg = "this ledger's chain failed verification — its stored bytes do not match what the chain claims"
+// chainVerificationFailedMsg IS console.ChainVerificationFailedMsg — not a
+// second copy of the sentence, but the same constant expression, so a
+// producer/consumer drift is a compile error rather than a silently
+// unmatched string comparison at runtime. This client never sees the
+// server's typed error, only the JSON body it sent back, so string-matching
+// this one known message is the only way to bridge the boundary: it lets
+// apiErrorFromBody re-wrap the message with ledger.ErrChain, so every
+// console-API caller downstream (starting with `carlos ledger check`'s
+// unknown-line wording) can tell chain corruption from an unreachable
+// console the same way a direct-Walk caller (ledger verify) already can,
+// via errors.Is.
+const chainVerificationFailedMsg = console.ChainVerificationFailedMsg
+
+// chainVerificationFailedErr wraps chainVerificationFailedMsg with
+// ledger.ErrChain the way noLedgerHeadErrWithName (above) wraps
+// errNoLedgerHead: Error() is exactly the console's own wording, with no
+// extra tail appended — a bare fmt.Errorf("%w") here would give every
+// ledger verb a duplicated "...: ledger: chain integrity failure" suffix on
+// top of a sentence that already says the chain failed verification.
+// Unwrap() is what makes errors.Is(err, ledger.ErrChain) true past the HTTP
+// boundary.
+type chainVerificationFailedErr struct{}
+
+func (chainVerificationFailedErr) Error() string { return chainVerificationFailedMsg }
+func (chainVerificationFailedErr) Unwrap() error { return ledger.ErrChain }
 
 // apiErrorFromBody turns a non-2xx status and its raw body into an error.
 // The JSON {"error": "..."} shape is tried FIRST, whatever the status code —
@@ -214,7 +229,7 @@ func apiErrorFromBody(status int, body []byte) error {
 	}
 	if json.Unmarshal(body, &e) == nil && e.Error != "" {
 		if e.Error == chainVerificationFailedMsg {
-			return fmt.Errorf("%s: %w", e.Error, ledger.ErrChain)
+			return chainVerificationFailedErr{}
 		}
 		return errors.New(e.Error)
 	}
