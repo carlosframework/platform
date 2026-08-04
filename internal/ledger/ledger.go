@@ -21,6 +21,25 @@ const (
 	MaxBlob    = 4 << 20
 )
 
+// ChainVerificationFailedMsg is the exact body the console's ledger doors
+// send when errors.Is(err, ErrChain) — a chain that answered and answered
+// wrong — and the exact string the console-API CLIENT matches to re-wrap that
+// body with ErrChain again on the far side of HTTP. The client only ever sees
+// JSON, never the typed Go error that produced it, so this one sentence is
+// the whole bridge: it is what lets every ledger verb tell chain corruption
+// from an unreachable console via errors.Is, the same way a direct-store
+// caller already can.
+//
+// It lives HERE, in the package that defines ErrChain, rather than in
+// internal/console where it started. Both sides of the wire already depend on
+// this package, and putting the string in the console made a command-line
+// binary import the whole web console to learn a sentence — an import edge
+// with no other cargo, which is the kind that eventually acquires some.
+// Producer and consumer must name this constant, never re-type its text:
+// TestChainVerificationMessageHasOneDefinition checks the source for a second
+// literal, because a copy compiles fine and drifts silently.
+const ChainVerificationFailedMsg = "this ledger's chain failed verification — its stored bytes do not match what the chain claims"
+
 type Entry struct {
 	Schema     int             `json:"schema"`
 	Ledger     string          `json:"ledger"`

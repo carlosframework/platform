@@ -270,10 +270,15 @@ costs nothing (no pruning window), so it gets a `check` line but no nag hook.
 ### 3.3 Prompts
 
 The full Eleven prompt-registry model, ported (§5.1): per-contributor
-corpus — `contributors.json` manifest, per-slug `index.json`, `prompts.json`,
-`<session>.jsonl` (redacted transcript), `<session>.sum.json` (reply gists) —
-published as blobs (§2.4) with each publish appending one chain entry
-carrying the corpus manifest hash. Publishing a machine's registry is **that
+corpus — a manifest, a per-slug `index.json`, and one `<session>.jsonl` per
+published session (redacted prompts, plus a machine-written gist per reply)
+— published as blobs (§2.4) with each publish appending one chain entry
+carrying the corpus manifest hash. Eleven's `prompts.json` and
+`<session>.sum.json` are **not** published: the page reads the index for its
+list and one session file on click, so a denormalised prompt document would
+publish every prompt a second time, permanently, in a store with no delete
+verb, and a session's summary lives on its index row
+(2026-08-04-open-ledgers-prompts.md ruling 5). Publishing a machine's registry is **that
 contributor's choice**; the tool reads only the machine it runs on; nothing
 auto-collects anyone's transcripts.
 

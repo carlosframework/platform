@@ -17,6 +17,9 @@ import (
 
 	"github.com/carlosframework/platform/internal/ledger"
 	"github.com/carlosframework/platform/internal/ledger/contributors"
+	"github.com/carlosframework/platform/internal/ledger/prompts"
+	"github.com/carlosframework/platform/internal/ledger/prompts/control"
+	"github.com/carlosframework/platform/internal/ledger/prompts/redact"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/status"
 )
@@ -1783,5 +1786,618 @@ func TestContributorsPageCarriesSelfHideSentence(t *testing.T) {
 	const line = "Names, links and biographies are public GitHub identity, published by the person they describe. Anyone listed can remove themselves; a hidden contributor appears nowhere in this feed."
 	if !strings.Contains(src, line) {
 		t.Errorf("ledgers.html must carry the self-hide sentence verbatim:\n%s", line)
+	}
+}
+
+// ---- Plan 4 Task 11: the prompts typed renderer --------------------------
+//
+// Same asset-grep discipline as every typed view before it. Prompts is the
+// first view whose page content is a CORPUS OF BLOBS rather than a payload —
+// three fetches deep, every one of them addressed by a sha out of a document
+// the tenant wrote — and the first whose rendered text is a human's own
+// prose. So most of what there is to assert is about where a key may come
+// from, and about what the page is allowed to say about material it does not
+// show.
+
+// promptsAssetStrings lifts a named JavaScript array-of-strings literal out of
+// an asset, so a vocabulary the page hard-codes can be compared against the
+// Go package that defines it. Same idea as assetRegexp: the asset is the
+// shipped artefact, so the test reads its bytes rather than a copy.
+func promptsAssetStrings(t *testing.T, src, name string) []string {
+	t.Helper()
+	decl := "var " + name + " = ["
+	start := strings.Index(src, decl)
+	if start < 0 {
+		t.Fatalf("asset does not declare %s", name)
+	}
+	rest := src[start+len(decl):]
+	end := strings.Index(rest, "];")
+	if end < 0 {
+		t.Fatalf("%s is not an array literal ending in ];", name)
+	}
+	var out []string
+	for _, m := range regexp.MustCompile(`"([^"]*)"`).FindAllStringSubmatch(rest[:end], -1) {
+		out = append(out, m[1])
+	}
+	return out
+}
+
+// TestLedgerPageRegistersPromptsRenderer: prompts joins the dispatch table,
+// and joining it changes nothing about how the table is read — one
+// own-property lookup, in one place. The view itself walks its change history
+// through the same scaffold every other view uses, and labels that walk's
+// coverage with Plan 3's hardening: "the whole chain" rests on one
+// tenant-written empty prev_key, so a walk that reached genesis having passed
+// fewer entries than HEAD counts has to say so.
+func TestLedgerPageRegistersPromptsRenderer(t *testing.T) {
+	src := readAsset(t, "ledgers.html")
+	table := renderersTable(t, src)
+	if table["prompts"] != "renderPrompts" {
+		t.Errorf("RENDERERS[prompts] = %q, want renderPrompts", table["prompts"])
+	}
+	for name, fn := range table {
+		if !strings.Contains(src, "function "+fn+"(") {
+			t.Errorf("RENDERERS registers %q => %s, but ledgers.html defines no such function", name, fn)
+		}
+	}
+	for _, decl := range []string{
+		"function renderPrompts(", "function promptsView(", "function promptsPayload(",
+		"function corpusManifest(", "function promptsIndex(", "function emitSessionRow(",
+		"function sessionView(", "function emitPromptsRow(", "function markerNodes(",
+		"function promptsBlobPath(",
+	} {
+		if !strings.Contains(src, decl) {
+			t.Errorf("ledgers.html must define %s", decl)
+		}
+	}
+	if got := strings.Count(src, "RENDERERS["); got != 1 {
+		t.Errorf("RENDERERS is indexed %d times, want exactly 1 (inside rendererFor)", got)
+	}
+
+	// The header commits to what the CHAIN ENTRY claims — the corpus below it
+	// is fetched, and a header drawn from the fetched corpus would be the
+	// corpus vouching for itself.
+	view := funcBody(t, src, "function promptsMetaNodes(")
+	for _, needle := range []string{
+		"payload.contributor", "payload.source", "payload.sessions", "payload.prompts",
+		"payload.summarised", "payload.redactions", "payload.manifest_sha256", "HEAD.json",
+	} {
+		if !strings.Contains(view, needle) {
+			t.Errorf("the header must name the contributor, the source, the four counts, the manifest sha and the HEAD object; missing %q", needle)
+		}
+	}
+	body := funcBody(t, src, "function promptsView(")
+	for _, needle := range []string{"chainScaffold(", "chainState(", "walkBatch(", "PAGE_SIZE", "emitPromptsRow"} {
+		if !strings.Contains(body, needle) {
+			t.Errorf("promptsView must page its change history through the shared walk; missing %q", needle)
+		}
+	}
+
+	// One history row per chain entry. A row whose payload doesn't validate
+	// keeps em-dashes rather than vanishing: the entry is in the chain either
+	// way, and the chain is the record.
+	row := funcBody(t, src, "function emitPromptsRow(")
+	for _, needle := range []string{"entry.ts", "sha12(", "safeHref(path", "p.sessions", "p.prompts", "p.redactions", "emDash()"} {
+		if !strings.Contains(row, needle) {
+			t.Errorf("a change-history row is ts + entry + sessions + prompts + redactions; missing %q", needle)
+		}
+	}
+
+	// Plan 3's whole-chain-coverage hardening, carried: the strongest label on
+	// the page is checked against HEAD's own count before it is made, and
+	// coverage counts THIS entry because walkBatch has not counted it yet.
+	label := funcBody(t, src, "function promptsCoverageNodes(")
+	for _, needle := range []string{"HEAD claims ", "t.covered", "head.count", "isNumber(", "loaded so far"} {
+		if !strings.Contains(label, needle) {
+			t.Errorf("the coverage label must compare what the walk covered against HEAD's own count; missing %q", needle)
+		}
+	}
+	if !strings.Contains(row, "state.shown + 1") {
+		t.Error("emitPromptsRow must record coverage as state.shown + 1 — walkBatch has not counted this entry yet")
+	}
+	if !strings.Contains(row, "prev_key") {
+		t.Error("emitPromptsRow must read genesis off prev_key, before the shape check")
+	}
+}
+
+// TestPromptsRendererFallsBackToGeneric: a consumer app may publish a ledger
+// named "prompts" carrying an entirely different shape, so renderPrompts draws
+// NOTHING itself — it hands the head entry to typedHead with its own
+// validator, and only the callback reaches the view.
+func TestPromptsRendererFallsBackToGeneric(t *testing.T) {
+	src := readAsset(t, "ledgers.html")
+	body := funcBody(t, src, "function renderPrompts(")
+	for _, needle := range []string{"typedHead(", "promptsPayload", "promptsView("} {
+		if !strings.Contains(body, needle) {
+			t.Errorf("renderPrompts must validate the head entry through typedHead before rendering; missing %q", needle)
+		}
+	}
+	if strings.Contains(body, "root()") {
+		t.Error("renderPrompts must not touch the page itself — typedHead decides whether the typed view runs at all")
+	}
+	if got := strings.Count(src, "promptsView("); got != 2 {
+		t.Errorf("promptsView appears %d times, want its declaration plus exactly one call from renderPrompts", got)
+	}
+}
+
+// TestPromptsPayloadValidatorChecksEveryRenderedField: the chain entry is the
+// only thing this view renders before it fetches anything, so every field of
+// it that reaches the page is checked for the type it is rendered as — and
+// manifest_sha256 is checked against SHA256_RE specifically, because it is the
+// one field that becomes part of a URL.
+func TestPromptsPayloadValidatorChecksEveryRenderedField(t *testing.T) {
+	src := readAsset(t, "ledgers.html")
+	body := funcBody(t, src, "function promptsPayload(")
+	for _, field := range []string{
+		"kind", "manifest_sha256", "contributor", "source",
+		"sessions", "prompts", "summarised", "redactions", "redacted",
+	} {
+		if !strings.Contains(body, "payload."+field) {
+			t.Errorf("promptsPayload must type-check payload.%s", field)
+		}
+	}
+	for _, needle := range []string{"isRecord(", "isNumber(", "SHA256_RE", "return null;"} {
+		if !strings.Contains(body, needle) {
+			t.Errorf("promptsPayload must refuse a non-object, a non-sha manifest hash and a non-number count; missing %q", needle)
+		}
+	}
+	// redacted is a RECORD of finite numbers, the same shape check carbon's
+	// factors block gets: an array of fourteen numbers would index and render
+	// just fine while not being the shape the registry publishes.
+	red := funcBody(t, src, "function promptsRedacted(")
+	for _, needle := range []string{"isRecord(", "isNumber(", "Object.keys("} {
+		if !strings.Contains(red, needle) {
+			t.Errorf("promptsRedacted must check a record of finite numbers; missing %q", needle)
+		}
+	}
+	// The two fetched documents are validated too, before a single row exists.
+	man := funcBody(t, src, "function corpusManifest(")
+	for _, needle := range []string{"isRecord(", "files", "return null;"} {
+		if !strings.Contains(man, needle) {
+			t.Errorf("corpusManifest must check the manifest is an object naming a files map; missing %q", needle)
+		}
+	}
+	ix := funcBody(t, src, "function promptsIndex(")
+	for _, field := range []string{"note", "why", "totals", "sessions"} {
+		if !strings.Contains(ix, "raw."+field) {
+			t.Errorf("promptsIndex must type-check raw.%s", field)
+		}
+	}
+	for _, needle := range []string{"isRecord(", "Array.isArray(", "MAX_SESSION_ROWS", "return null;"} {
+		if !strings.Contains(ix, needle) {
+			t.Errorf("promptsIndex must refuse a non-object, a non-array session list and an oversize one; missing %q", needle)
+		}
+	}
+	row := funcBody(t, src, "function promptsSessionRow(")
+	for _, field := range []string{"id", "started_at", "prompts"} {
+		if !strings.Contains(row, "row."+field) {
+			t.Errorf("promptsSessionRow must type-check row.%s", field)
+		}
+	}
+	turn := funcBody(t, src, "function promptsTurn(")
+	for _, field := range []string{"n", "role", "ts"} {
+		if !strings.Contains(turn, "turn."+field) {
+			t.Errorf("promptsTurn must type-check turn.%s", field)
+		}
+	}
+	if !strings.Contains(turn, "PROMPT_ROLES.indexOf(") {
+		t.Error("a turn's role reaches a CSS class name, so it must be allowlisted against the array")
+	}
+	if !strings.Contains(src, `var PROMPT_ROLES = ["user", "assistant"];`) {
+		t.Error("the role allowlist must be an array — an object lookup answers for Object.prototype's keys")
+	}
+}
+
+// TestPromptsMaxSessionRowsMatchesPackageCap: MAX_SESSION_ROWS is a
+// hand-copied literal mirroring prompts.MaxSessions, the number index.json
+// refuses past rather than truncating. A page that accepted more rows than the
+// generator will ever write would be drawing an unbounded tenant list.
+func TestPromptsMaxSessionRowsMatchesPackageCap(t *testing.T) {
+	src := readAsset(t, "ledgers.html")
+	m := regexp.MustCompile(`var MAX_SESSION_ROWS = (\d+);`).FindStringSubmatch(src)
+	if m == nil {
+		t.Fatal("ledgers.html: no `var MAX_SESSION_ROWS = <n>;` literal found")
+	}
+	got, err := strconv.Atoi(m[1])
+	if err != nil {
+		t.Fatalf("MAX_SESSION_ROWS literal %q: %v", m[1], err)
+	}
+	if got != prompts.MaxSessions {
+		t.Errorf("MAX_SESSION_ROWS = %d, want prompts.MaxSessions = %d", got, prompts.MaxSessions)
+	}
+}
+
+// TestPromptsPageBuildsBlobKeysFromItsOwnContext is plan ruling 6 in test form,
+// one level deeper than the roadmap's: the corpus is a MAP of shas written by
+// a tenant, and every one of them is addressed by this page's own
+// <sqid>/<app>/<ledger> plus that sha, through the same pathForKey pin. A
+// manifest carrying an absolute path, a foreign key, or anything else that is
+// not a bare sha256 therefore produces no fetch at all.
+func TestPromptsPageBuildsBlobKeysFromItsOwnContext(t *testing.T) {
+	src := readAsset(t, "ledgers.html")
+	body := funcBody(t, src, "function promptsBlobPath(")
+	for _, needle := range []string{"ctx.sqid", "ctx.app", "ctx.ledger", `"/blobs/"`, "SHA256_RE", "pathForKey("} {
+		if !strings.Contains(body, needle) {
+			t.Errorf("promptsBlobPath must build the key from the page's own route plus a checked sha; missing %q", needle)
+		}
+	}
+	// Every prompts-side fetch goes through it, and nothing in the prompts view
+	// reaches pathForKey with a tenant value of its own.
+	for _, fn := range []string{"function promptsCorpus(", "function emitSessionRow(", "function sessionView("} {
+		part := funcBody(t, src, fn)
+		if !strings.Contains(part, "promptsBlobPath(") {
+			t.Errorf("%s must address a blob through promptsBlobPath", fn)
+		}
+		if strings.Contains(part, "pathForKey(") {
+			t.Errorf("%s must not call pathForKey directly — promptsBlobPath is where a sha is checked", fn)
+		}
+	}
+	// A logical file NAME out of the manifest is a text node and never a path
+	// segment: the only thing the page takes out of that map is the sha it
+	// maps to, read as an own property.
+	lookup := funcBody(t, src, "function corpusFileSHA(")
+	if !strings.Contains(lookup, "hasOwnProperty") {
+		t.Error("the manifest's files map is tenant JSON — a name must be read as an OWN property")
+	}
+	if got := strings.Count(src, `"/blobs/"`); got != 2 {
+		t.Errorf(`ledgers.html builds a blobs/ key in %d places, want exactly 2 (roadmapView and promptsBlobPath)`, got)
+	}
+}
+
+// TestPromptsPageRefusesANonSHAManifestEntry: a sha that fails SHA256_RE
+// renders a problem() where its row would be, never a skip. The manifest is a
+// map a tenant wrote, and a silently-dropped entry on a page that also prints
+// how many files the corpus holds would read as "that session has no content".
+func TestPromptsPageRefusesANonSHAManifestEntry(t *testing.T) {
+	src := readAsset(t, "ledgers.html")
+	body := funcBody(t, src, "function promptsBlobPath(")
+	if !strings.Contains(body, `return "";`) {
+		t.Error("promptsBlobPath must return the empty string — the page's word for refused — rather than a guessed path")
+	}
+	for _, fn := range []string{"function promptsCorpus(", "function emitSessionRow(", "function sessionView("} {
+		part := funcBody(t, src, fn)
+		if !strings.Contains(part, `=== ""`) {
+			t.Errorf("%s must test promptsBlobPath's refusal", fn)
+		}
+		if !strings.Contains(part, "problem(") {
+			t.Errorf("%s must render a problem() where the refused object's content would be", fn)
+		}
+	}
+	// And the refusal names the file it refused — as TEXT, which is the only
+	// thing a manifest name is ever allowed to become.
+	if !strings.Contains(funcBody(t, src, "function emitSessionRow("), "name") {
+		t.Error("the refusal must name the corpus file it would not fetch")
+	}
+}
+
+// TestPromptsPageRendersTombstonesDistinctly is ruling 14 in test form: a
+// withheld session is a DECLARED absence and must not look like silence. Its
+// row carries the date, the prompt count, a withheld chip and the reason word
+// — and no link, no snippet and no summary, because there is nothing published
+// to link to and a tombstone that offered a preview would be publishing the
+// thing it says it withheld.
+func TestPromptsPageRendersTombstonesDistinctly(t *testing.T) {
+	src := readAsset(t, "ledgers.html")
+	// A withheld row takes its own branch before anything a published session
+	// gets is built — the fields differ, not just the styling.
+	row := funcBody(t, src, "function emitSessionRow(")
+	for _, needle := range []string{"withheldReasonOf(", "tombstoneRow(", "problem("} {
+		if !strings.Contains(row, needle) {
+			t.Errorf("emitSessionRow must send a withheld row down its own branch; missing %q", needle)
+		}
+	}
+	// A `withheld` that is present but is not a reason word — true, 0, an
+	// object, "" — must NOT take the ordinary-session branch. That direction
+	// loses the chip, the reason and the standing line, which is a withheld
+	// session rendering as a published one: the exact failure ruling 14 exists
+	// to prevent. It fails loudly the other way instead.
+	kind := funcBody(t, src, "function withheldReasonOf(")
+	for _, needle := range []string{"row.withheld", `typeof row.withheld !== "string"`, "return null;", `return "";`} {
+		if !strings.Contains(kind, needle) {
+			t.Errorf("withheldReasonOf must separate absent, a reason word, and a malformed field; missing %q", needle)
+		}
+	}
+	tomb := funcBody(t, src, "function tombstoneRow(")
+	for _, needle := range []string{"chip-withheld", "row.started_at", "row.prompts", "withheldReason("} {
+		if !strings.Contains(tomb, needle) {
+			t.Errorf("a tombstone is date + prompt count + withheld chip + reason; missing %q", needle)
+		}
+	}
+	for _, banned := range []string{"safeHref(", "row.summary", "row.first_prompt", "sessionView("} {
+		if strings.Contains(tomb, banned) {
+			t.Errorf("a tombstone must carry no link and no snippet; found %q", banned)
+		}
+	}
+	// The reason is one of four words and reaches a CSS class name, so it is
+	// allowlisted against an ARRAY — an object lookup answers yes for
+	// "constructor", "toString" and "valueOf".
+	if !strings.Contains(src, `var WITHHELD_REASONS = ["personal-safety", "security", "third-party", "beyond-intent"];`) {
+		t.Error("the reason allowlist must be an array of exactly §6.3's four words")
+	}
+	got := promptsAssetStrings(t, src, "WITHHELD_REASONS")
+	var want []string
+	for _, r := range control.Reasons() {
+		want = append(want, string(r))
+	}
+	if len(got) != len(want) {
+		t.Fatalf("WITHHELD_REASONS has %d entries, want control.Reasons()'s %d: %v vs %v", len(got), len(want), got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Errorf("WITHHELD_REASONS[%d] = %q, want %q", i, got[i], want[i])
+		}
+	}
+	const standing = "This session is on the record and its content is not published. The reason is the contributor's, from a fixed four-word vocabulary."
+	if !strings.Contains(src, standing) {
+		t.Errorf("ledgers.html must carry the tombstone standing line verbatim:\n%s", standing)
+	}
+	css := readAsset(t, "ledgers.css")
+	for _, class := range []string{".chip-withheld", ".ps-row", ".ps-reason"} {
+		if !strings.Contains(css, class) {
+			t.Errorf("ledgers.css must style %s", class)
+		}
+	}
+}
+
+// TestPromptsPageNamesTheOmittedCount: an omitted session has no row at all,
+// so the only honest thing the page can do is say how many there were. Named
+// once, as a count, from the index's own totals — never derived from the row
+// list, which is precisely the document omitted sessions are absent from.
+func TestPromptsPageNamesTheOmittedCount(t *testing.T) {
+	src := readAsset(t, "ledgers.html")
+	const sentence = " omitted entirely — only this count is published."
+	if !strings.Contains(src, sentence) {
+		t.Errorf("ledgers.html must name the omitted count verbatim:\n%s", sentence)
+	}
+	body := funcBody(t, src, "function omittedNodes(")
+	// isNumber, because it is the one published figure with no row to check it
+	// against: asText renders a non-empty string as itself, so an omitted count
+	// of "hundreds" would print as a published count rather than as a corpus
+	// this page could not read.
+	for _, needle := range []string{"totals.omitted", "asText(", "sessionsWord(", "isNumber(", "emDash()"} {
+		if !strings.Contains(body, needle) {
+			t.Errorf("the omitted line must come from the index's own totals, as a number; missing %q", needle)
+		}
+	}
+	if got := strings.Count(src, sentence); got != 1 {
+		t.Errorf("the omitted count is named %d times, want exactly 1", got)
+	}
+}
+
+// TestPromptsPageNamesTheSecurityReviewedCount: `reviewed` is the mandatory
+// crown-jewel sweep's escape hatch — a session it flagged and the contributor
+// published anyway. The count is on the wire so the hatch carries the same
+// honesty mechanism the personal budget does; a page that never renders it
+// makes a flagged-and-published session byte-identical to one never flagged.
+func TestPromptsPageNamesTheSecurityReviewedCount(t *testing.T) {
+	src := readAsset(t, "ledgers.html")
+	const sentence = " flagged by the security sweep and published after review."
+	if !strings.Contains(src, sentence) {
+		t.Errorf("ledgers.html must name the security-reviewed count verbatim:\n%s", sentence)
+	}
+	body := funcBody(t, src, "function reviewedNodes(")
+	// isNumber for omittedNodes' reason: this is a published figure the reader
+	// cannot recount off the rows, so a non-number must render as emDash()
+	// rather than print itself as though it were a count.
+	for _, needle := range []string{"totals.security_reviewed", "asText(", "sessionsWord(", "isNumber(", "emDash()"} {
+		if !strings.Contains(body, needle) {
+			t.Errorf("the security-reviewed line must come from the index's own totals, as a number; missing %q", needle)
+		}
+	}
+	if got := strings.Count(src, sentence); got != 1 {
+		t.Errorf("the security-reviewed count is named %d times, want exactly 1", got)
+	}
+	if !strings.Contains(funcBody(t, src, "function promptsSessionNodes("), "reviewedNodes(") {
+		t.Error("promptsSessionNodes must render the security-reviewed line beside the omitted one")
+	}
+	if !strings.Contains(readAsset(t, "ledgers.css"), ".reviewed") {
+		t.Error("ledgers.css must style .reviewed")
+	}
+}
+
+// TestPromptsPageShowsWhyFromThePayload is ruling 13 in test form: §6.2 wants a
+// published per-category reason, and a reason that ships inside a binary is not
+// published. The note and the why map are rendered from index.json as text
+// nodes, and NOT ONE of those strings appears in this asset — the same argument
+// Plan 3 made for carbon's not_counted, held here against fourteen reasons.
+func TestPromptsPageShowsWhyFromThePayload(t *testing.T) {
+	src := readAsset(t, "ledgers.html")
+	body := funcBody(t, src, "function promptsHonestyNodes(")
+	for _, needle := range []string{"index.note", "index.why", "asText("} {
+		if !strings.Contains(body, needle) {
+			t.Errorf("the honesty block must render the index's own note and why map; missing %q", needle)
+		}
+	}
+	why := funcBody(t, src, "function promptsWhyList(")
+	for _, needle := range []string{"Object.keys(", "asText(", `"dt"`, `"dd"`} {
+		if !strings.Contains(why, needle) {
+			t.Errorf("the why map must render as a definition list of text nodes; missing %q", needle)
+		}
+	}
+	for c, reason := range redact.Why {
+		if strings.Contains(src, reason) {
+			t.Errorf("the reason for %q is published in index.json, not in this asset; found it in ledgers.html", c)
+		}
+	}
+	if strings.Contains(src, prompts.Note) {
+		t.Error("the corpus note is published in index.json, not in this asset")
+	}
+}
+
+// TestPromptsPageShowsEveryRedactionCategory: the strip renders every category
+// the entry published, zeros included, so the contributor's personal budget is
+// visible beside the mechanical categories exactly as §6.3 intends. The counts
+// come from the entry's own map — this asset carries no category count of its
+// own — and the marker vocabulary it does carry is pinned to the package that
+// defines it.
+func TestPromptsPageShowsEveryRedactionCategory(t *testing.T) {
+	src := readAsset(t, "ledgers.html")
+	body := funcBody(t, src, "function promptsRedactionNodes(")
+	for _, needle := range []string{"payload.redacted", "Object.keys(", "promptsRedacted("} {
+		if !strings.Contains(body, needle) {
+			t.Errorf("the redaction strip must render every key of the entry's own map; missing %q", needle)
+		}
+	}
+	// Zeros are the point of the strip: a category filtered out because it is
+	// zero would make a corpus with no personal redactions look like one that
+	// does not have the budget at all.
+	for _, banned := range []string{"> 0", "!== 0"} {
+		if strings.Contains(body, banned) {
+			t.Errorf("the redaction strip must include zeros; found a filter %q", banned)
+		}
+	}
+	got := promptsAssetStrings(t, src, "REDACTION_CATEGORIES")
+	var want []string
+	for _, c := range redact.Categories() {
+		want = append(want, string(c))
+	}
+	if len(got) != len(want) {
+		t.Fatalf("REDACTION_CATEGORIES has %d entries, want redact.Categories()'s %d: %v vs %v", len(got), len(want), got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Errorf("REDACTION_CATEGORIES[%d] = %q, want %q", i, got[i], want[i])
+		}
+	}
+}
+
+// TestPromptsPageRendersMarkersAsTextNodes: a ⟦redacted: …⟧ marker is the one
+// piece of published prose this page interprets, and it interprets it by
+// WALKING THE TEXT — indexOf and slice, text node either side — never by
+// building markup out of a string a human typed. A marker naming a category
+// the redactor does not publish is not a marker at all: it stays plain text,
+// so material wearing a costume is shown as exactly what it is.
+func TestPromptsPageRendersMarkersAsTextNodes(t *testing.T) {
+	src := readAsset(t, "ledgers.html")
+	body := funcBody(t, src, "function markerNodes(")
+	for _, needle := range []string{"indexOf(", "slice(", "createTextNode(", "REDACTION_CATEGORIES.indexOf("} {
+		if !strings.Contains(body, needle) {
+			t.Errorf("markerNodes must split published text by walking it; missing %q", needle)
+		}
+	}
+	// The walk is BOUNDED. A closer is looked for inside a MAX_MARK_NAME
+	// window, not down the rest of the string: unbounded, an opener with no
+	// closer after it rescans to end-of-string once per opener, and a 4 MiB
+	// session turn made of nothing but openers freezes the tab for eleven
+	// seconds. Measured on the shipped bytes; the repo has no JS runner, so the
+	// constant and the window are pinned by grep.
+	if !strings.Contains(body, "MAX_MARK_NAME") {
+		t.Error("markerNodes must bound how far past an opener it will look for a closer")
+	}
+	if !strings.Contains(body, "at = open + MARK_OPEN.length;") {
+		t.Error("a window with no closer means THIS opener is not a marker: the walk must step past it, never stop")
+	}
+	m := regexp.MustCompile(`var MAX_MARK_NAME = (\d+);`).FindStringSubmatch(src)
+	if m == nil {
+		t.Fatal("ledgers.html: no `var MAX_MARK_NAME = <n>;` literal found")
+	}
+	bound, err := strconv.Atoi(m[1])
+	if err != nil {
+		t.Fatalf("MAX_MARK_NAME literal %q: %v", m[1], err)
+	}
+	// Wide enough for every published category — a bound that clipped a real
+	// marker would silently render a redaction as prose — and small enough to
+	// be a bound at all.
+	for _, c := range redact.Categories() {
+		if len(string(c)) > bound {
+			t.Errorf("MAX_MARK_NAME = %d is shorter than the published category %q (%d)", bound, c, len(string(c)))
+		}
+	}
+	if bound > 64 {
+		t.Errorf("MAX_MARK_NAME = %d is too wide to bound the scan", bound)
+	}
+	tok := funcBody(t, src, "function redactionToken(")
+	if !strings.Contains(tok, ".title = ") {
+		t.Error("a marker token must carry its category as a title, so a reader sees what was removed")
+	}
+	// The marker's own bytes, pinned against the package that writes them —
+	// split out of a real marker rather than retyped, so a change to the
+	// brackets on either side fails here instead of silently rendering the
+	// redactor's output as ordinary prose.
+	mark := redact.Mark(redact.Personal)
+	head, tail, ok := strings.Cut(mark, string(redact.Personal))
+	if !ok {
+		t.Fatalf("redact.Mark(%q) = %q does not contain the category", redact.Personal, mark)
+	}
+	if !strings.Contains(src, `var MARK_OPEN = "`+head+`";`) {
+		t.Errorf("MARK_OPEN must be the redactor's own marker opener %q (from %q)", head, mark)
+	}
+	if !strings.Contains(src, `var MARK_CLOSE = "`+tail+`";`) {
+		t.Errorf("MARK_CLOSE must be the redactor's own marker closer %q (from %q)", tail, mark)
+	}
+	// Both halves of a turn go through it: a gist is machine-written from
+	// redacted text and carries markers of its own.
+	turn := funcBody(t, src, "function turnNode(")
+	if got := strings.Count(turn, "markerNodes("); got != 2 {
+		t.Errorf("turnNode calls markerNodes %d times, want 2 — a user's prompt and an assistant's gist both carry markers", got)
+	}
+}
+
+// TestPromptsPageNeverLoadsARemoteImage: Plan 3's assertion, re-run because
+// this page's material makes it load-bearing again — a human's prompt can
+// contain an image URL, and a page that drew it would hand every reader's
+// address to whatever host the prompt named.
+func TestPromptsPageNeverLoadsARemoteImage(t *testing.T) {
+	for _, name := range []string{"ledgers.html", "ledgers.css"} {
+		src := readAsset(t, name)
+		for _, banned := range []string{
+			"<img", "createElement(\"img\")", "createElement('img')", "new Image",
+			"background-image", "list-style-image", "<picture", "srcset", "<svg",
+		} {
+			if strings.Contains(src, banned) {
+				t.Errorf("%s must never load or draw an image; found %q", name, banned)
+			}
+		}
+		srcAssign := regexp.MustCompile(`\.src\s*=[^=]`)
+		if found := srcAssign.FindAllStringIndex(src, -1); len(found) != 0 {
+			t.Errorf("%s assigns .src %d times, want 0 — nothing on this page loads a resource by URL", name, len(found))
+		}
+	}
+}
+
+// TestPromptsPageLinksThroughSafeHref: a session summary is machine-written
+// from a human's prompts and may end in a repository URL. That URL becomes
+// clickable the one way anything on this page does — safeHref — and the rest
+// of the sentence stays text. Nothing else in the view builds a link out of
+// published prose.
+func TestPromptsPageLinksThroughSafeHref(t *testing.T) {
+	src := readAsset(t, "ledgers.html")
+	body := funcBody(t, src, "function summaryNodes(")
+	for _, needle := range []string{"safeHref(", "markerNodes(", "lastIndexOf("} {
+		if !strings.Contains(body, needle) {
+			t.Errorf("a summary's trailing URL must go through safeHref and the rest stay text; missing %q", needle)
+		}
+	}
+	if !strings.Contains(body, `"://"`) {
+		t.Error("only a token spelling a scheme of its own is offered to safeHref — a bare path must stay text")
+	}
+}
+
+// TestKeyOKUnchangedByPromptsRenderer is the plan's strongest claim about this
+// task, kept as bytes: the largest feed CARLOS publishes reads a map of shas
+// three fetches deep, and the guard system absorbed it WITHOUT WIDENING.
+// CHAIN_KEY_RE already allowed a bare 64-hex tail and keyOK already allowed
+// blobs/, because Plan 2 drew the boundary in the right place. A future
+// renderer that needs a wider key must argue for it in a diff a reviewer can
+// see, which is what this test makes unavoidable.
+func TestKeyOKUnchangedByPromptsRenderer(t *testing.T) {
+	src := readAsset(t, "ledgers.html")
+	const chainKeyRE = `  var CHAIN_KEY_RE = /^ledgers\/[A-Za-z0-9][A-Za-z0-9-]{0,63}\/[A-Za-z0-9][A-Za-z0-9-]{0,63}\/[a-z0-9][a-z0-9-]{0,63}\/(entries|blobs)\/[A-Za-z0-9_-][A-Za-z0-9._-]{0,127}$/;`
+	if !strings.Contains(src, chainKeyRE) {
+		t.Errorf("CHAIN_KEY_RE has changed. The prompts renderer needed no widening; Plan 2's declaration is:\n%s", chainKeyRE)
+	}
+	const keyOK = `  function keyOK(key, ctx) {
+    if (typeof key !== "string" || !CHAIN_KEY_RE.test(key)) {
+      return false;
+    }
+    var base = "ledgers/" + ctx.sqid + "/" + ctx.app + "/" + ctx.ledger + "/";
+    return key.indexOf(base + "entries/") === 0 || key.indexOf(base + "blobs/") === 0;
+  }`
+	if !strings.Contains(src, keyOK) {
+		t.Errorf("keyOK has changed. The prompts renderer needed no widening; Plan 2's function is:\n%s", keyOK)
+	}
+	// And pathForKey is still the one door a key goes through.
+	if got := strings.Count(src, `"/" + key`); got != 1 {
+		t.Errorf(`ledgers.html turns a key into a path %d times, want exactly 1 (inside pathForKey)`, got)
 	}
 }

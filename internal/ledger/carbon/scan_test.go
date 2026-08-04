@@ -544,3 +544,37 @@ func TestDefaultRootPrefersEnv(t *testing.T) {
 		t.Fatalf("DefaultRoot() = %q, want the env override", got)
 	}
 }
+
+// TestSumRefusesAnInvalidPeriod is the Plan 3 carry: Sum's day comparison is
+// LEXICOGRAPHIC, which is exact for zero-padded ISO dates and meaningless for
+// anything else. Handed a period that Valid() would reject — a backwards
+// range, an empty bound, a string that is not a day at all — the old code
+// happily returned a total: an empty range summed to zero and a garbage bound
+// summed whatever sorted inside it, both indistinguishable from an honest
+// answer at the call site.
+//
+// The guard makes the refusal legible: a period this package cannot read
+// yields a ZERO Usage, never a partial one. Production already calls Valid()
+// before Sum (cli.go's accrue path), so this is defence in depth for the next
+// caller — including the ones Plan 4 adds.
+func TestSumRefusesAnInvalidPeriod(t *testing.T) {
+	s, _ := scanFixture(t)
+	// The fixture really does have numbers to lose, or this test proves
+	// nothing about the guard.
+	if got := s.Sum(Period{Start: "2026-08-01", End: "2026-08-03"}); got.OutputTokens == 0 {
+		t.Fatal("the fixture scan summed to nothing over a valid period")
+	}
+
+	for _, p := range []Period{
+		{Start: "2026-08-03", End: "2026-08-01"}, // ends before it starts
+		{Start: "", End: ""},                     // no bounds at all
+		{Start: "2026-08-01", End: ""},           // half a range
+		{Start: "not-a-day", End: "2026-08-03"},  // not a date
+		{Start: "2026-08-01", End: "2026-13-99"}, // shaped like one, isn't one
+	} {
+		got := s.Sum(p)
+		if got != (Usage{}) {
+			t.Fatalf("Sum(%+v) = %+v, want a zero Usage — a period this package cannot read must produce no number at all, not a lexicographic accident", p, got)
+		}
+	}
+}

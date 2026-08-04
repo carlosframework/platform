@@ -7,16 +7,20 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -24,12 +28,17 @@ import (
 	"testing"
 	"time"
 
-	"github.com/carlosframework/platform/internal/console"
 	"github.com/carlosframework/platform/internal/edge"
 	"github.com/carlosframework/platform/internal/ledger"
 	"github.com/carlosframework/platform/internal/ledger/carbon"
+	"github.com/carlosframework/platform/internal/ledger/check"
 	"github.com/carlosframework/platform/internal/ledger/contributors"
 	"github.com/carlosframework/platform/internal/ledger/milestones"
+	"github.com/carlosframework/platform/internal/ledger/prompts"
+	"github.com/carlosframework/platform/internal/ledger/prompts/control"
+	"github.com/carlosframework/platform/internal/ledger/prompts/leakscan"
+	"github.com/carlosframework/platform/internal/ledger/prompts/redact"
+	"github.com/carlosframework/platform/internal/ledger/prompts/store"
 	"github.com/carlosframework/platform/internal/ledger/roadmap"
 	"github.com/carlosframework/platform/internal/release"
 )
@@ -1954,76 +1963,6 @@ func TestLedgerEntriesSurfacesAPIError(t *testing.T) {
 	}
 }
 
-// TestLedgerEntriesFuncWalksPages pins the milestones.EntriesFunc adapter:
-// it returns exactly the entries and next cursor ledgerEntries decoded, so
-// milestones.SeenIDs walking through it sees the same pages a direct
-// ledgerEntries caller would.
-func TestLedgerEntriesFuncWalksPages(t *testing.T) {
-	newer := ledgerStepFixture(t, 1, ledger.Cursor{Key: "ledgers/bab/titogo/milestones/entries/older.json", SHA256: strings.Repeat("b", 64)})
-	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		json.NewEncoder(w).Encode(map[string]any{
-			"entries": []ledger.Step{newer},
-			"next":    ledger.Cursor{Key: newer.Entry.PrevKey, SHA256: newer.Entry.PrevSHA256},
-			"count":   1,
-		})
-	}))
-	defer ts.Close()
-
-	s := newTestSession(ts.URL)
-	fn := s.ledgerEntriesFunc("bab", "titogo", "milestones")
-	steps, next, err := fn(context.Background(), ledger.Cursor{}, 25)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(steps) != 1 || steps[0].Key != newer.Key {
-		t.Fatalf("steps = %+v, want the one entry the server sent", steps)
-	}
-	if next == nil || next.Key != newer.Entry.PrevKey {
-		t.Fatalf("next = %+v, want the resume cursor", next)
-	}
-}
-
-// TestLedgerEntriesFuncTreatsNoHeadAsEmptyChain pins the first-accrual case:
-// a 404 (no HEAD yet) must come back as an empty page with no more pages,
-// not an error — SeenIDs must be able to run against an app that has never
-// published this ledger before.
-func TestLedgerEntriesFuncTreatsNoHeadAsEmptyChain(t *testing.T) {
-	ts := httptest.NewServer(http.HandlerFunc(http.NotFound))
-	defer ts.Close()
-
-	s := newTestSession(ts.URL)
-	fn := s.ledgerEntriesFunc("bab", "titogo", "milestones")
-	steps, next, err := fn(context.Background(), ledger.Cursor{}, 25)
-	if err != nil {
-		t.Fatalf("err = %v, want nil (no HEAD yet is not a failure)", err)
-	}
-	if len(steps) != 0 || next != nil {
-		t.Fatalf("steps=%v next=%v, want an empty page with no more pages", steps, next)
-	}
-}
-
-// TestLedgerEntriesFuncMidWalk404IsHardError pins the fix for a partial
-// dedup scan: a 404 on any page OTHER than the first (from names a cursor a
-// previous page handed back) must be a hard error, never silently
-// downgraded to "the chain ends here". Converting it to an empty page would
-// leave milestones.SeenIDs with a `seen` set that's short by everything
-// older than the break — and accrue would then re-append all of it.
-func TestLedgerEntriesFuncMidWalk404IsHardError(t *testing.T) {
-	ts := httptest.NewServer(http.HandlerFunc(http.NotFound))
-	defer ts.Close()
-
-	s := newTestSession(ts.URL)
-	fn := s.ledgerEntriesFunc("bab", "titogo", "milestones")
-	midWalkCursor := ledger.Cursor{Key: "ledgers/bab/titogo/milestones/entries/older.json", SHA256: strings.Repeat("b", 64)}
-	steps, next, err := fn(context.Background(), midWalkCursor, 25)
-	if err == nil {
-		t.Fatalf("steps=%v next=%v err=nil, want a hard error for a mid-walk 404", steps, next)
-	}
-	if !strings.Contains(err.Error(), "mid-walk") {
-		t.Fatalf("error = %v, want it to say this is a mid-walk failure, not an empty chain", err)
-	}
-}
-
 // TestLedgerSeenIDsGenuinelyEmptyWhenNoHead: a HEAD 404 is the one and only
 // case that short-circuits straight to an empty seen set — no walk is even
 // attempted.
@@ -2082,10 +2021,10 @@ func TestLedgerSeenIDsRefusesHeadCountMismatch(t *testing.T) {
 // the HEAD route (served by older code that already existed) answers fine
 // and reports real entries, but the /entries route (added by Task 1, not
 // yet live in the running process) 404s outright, even on the walk's very
-// first page. The cursor check alone (TestLedgerEntriesFuncMidWalk404IsHardError)
-// cannot catch this — the walk's first page is the one page whose 404 is
-// tolerated, because at genesis it is the honest answer. Only the HEAD-count
-// cross-check can tell the two apart, and must.
+// first page. ledgerPageFunc's own cursor check cannot catch this — the
+// walk's first page is the one page whose 404 is tolerated, because at
+// genesis it is the honest answer. Only the HEAD-count cross-check can tell
+// the two apart, and must.
 func TestLedgerSeenIDsRefusesStaleConsoleHeadPresentEntries404(t *testing.T) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/cli/apps/bab/titogo/ledgers/milestones/head", func(w http.ResponseWriter, r *http.Request) {
@@ -2940,6 +2879,16 @@ func setCarbonSourceEnv(t *testing.T) {
 	t.Helper()
 	t.Setenv("CARLOS_LEDGER_SOURCE_FILE", filepath.Join(t.TempDir(), "ledger-source"))
 	t.Setenv("CARLOS_LEDGER_SOURCE", testCarbonSource)
+}
+
+// noPromptsStoreEnv points $CARLOS_PROMPTS_DIR at an empty, never-initialised
+// temp directory — store.Exists() false, check's "n/a" gate (design decision
+// 10) — so a runLedgerCheck test that only cares about the carbon/
+// contributors lines gets a deterministic prompts row regardless of what
+// this machine's own real ~/.carlos/prompts happens to hold.
+func noPromptsStoreEnv(t *testing.T) {
+	t.Helper()
+	t.Setenv("CARLOS_PROMPTS_DIR", filepath.Join(t.TempDir(), "prompts"))
 }
 
 // writeCarbonTranscriptLine writes one minimal assistant-message JSONL line
@@ -4119,6 +4068,7 @@ func TestRunLedgerCheckExitsNonZeroWhenOwed(t *testing.T) {
 		useTempCredentials(t)
 		clearDeploymentEnv(t)
 		setCarbonSourceEnv(t)
+		noPromptsStoreEnv(t)
 
 		dir := t.TempDir()
 		yesterday := time.Now().UTC().AddDate(0, 0, -1).Format("2006-01-02")
@@ -4157,6 +4107,7 @@ func TestRunLedgerCheckCleanExitsZero(t *testing.T) {
 		useTempCredentials(t)
 		clearDeploymentEnv(t)
 		setCarbonSourceEnv(t)
+		noPromptsStoreEnv(t)
 
 		dir := t.TempDir() // exists, empty — no local transcript usage at all
 
@@ -4187,6 +4138,7 @@ func TestRunLedgerCheckCleanExitsZero(t *testing.T) {
 func TestRunLedgerCheckUnknownChainExitsZero(t *testing.T) {
 	if kase := os.Getenv("CARLOS_TEST_LEDGER_CHECK_UNKNOWN"); kase != "" {
 		clearDeploymentEnv(t)
+		noPromptsStoreEnv(t)
 		switch kase {
 		case "corruption":
 			useTempCredentials(t)
@@ -4281,15 +4233,18 @@ func TestRunLedgerCheckUnknownChainExitsZero(t *testing.T) {
 	}
 }
 
-// TestRunLedgerCheckJSONShape: -json emits {"lines":[{"ledger","state",
-// "detail"}, ...]} — the wire shape a script (or the SessionStart hook the
-// spec's /end-session skill installs) reads — and the exit-worthy report
-// underneath it is exactly what an owed carbon day plus an untouched
-// contributors chain should produce.
-func TestRunLedgerCheckJSONShape(t *testing.T) {
+// TestRunLedgerCheckJSONShapeHasThreeLines: -json emits {"lines":[{"ledger",
+// "state","detail"}, ...]} — the wire shape a script (or the SessionStart
+// hook the spec's /end-session skill installs) reads — and Task 10 grows the
+// report to three lines: carbon, contributors, and now prompts, silent (n/a)
+// on this test's store-less machine. The exit-worthy report underneath it is
+// exactly what an owed carbon day plus an untouched contributors chain
+// should still produce — prompts' own n/a must never affect the exit code.
+func TestRunLedgerCheckJSONShapeHasThreeLines(t *testing.T) {
 	useTempCredentials(t)
 	clearDeploymentEnv(t)
 	setCarbonSourceEnv(t)
+	noPromptsStoreEnv(t)
 
 	dir := t.TempDir()
 	yesterday := time.Now().UTC().AddDate(0, 0, -1).Format("2006-01-02")
@@ -4318,8 +4273,8 @@ func TestRunLedgerCheckJSONShape(t *testing.T) {
 	if err := json.Unmarshal(buf.Bytes(), &report); err != nil {
 		t.Fatalf("output = %s, not valid JSON: %v", buf.String(), err)
 	}
-	if len(report.Lines) != 2 {
-		t.Fatalf("lines = %+v, want exactly 2 (carbon, contributors)", report.Lines)
+	if len(report.Lines) != 3 {
+		t.Fatalf("lines = %+v, want exactly 3 (carbon, contributors, prompts)", report.Lines)
 	}
 	byLedger := map[string]string{}
 	for _, l := range report.Lines {
@@ -4330,6 +4285,9 @@ func TestRunLedgerCheckJSONShape(t *testing.T) {
 	}
 	if byLedger["contributors"] != "n/a" {
 		t.Fatalf("contributors state = %q, want n/a (genesis)", byLedger["contributors"])
+	}
+	if byLedger["prompts"] != "n/a" {
+		t.Fatalf("prompts state = %q, want n/a (no registry state on this machine)", byLedger["prompts"])
 	}
 	if !exitCalled || exitCode != 1 {
 		t.Fatalf("ledgerCheckExit called=%v code=%d, want called with 1 (carbon is owed)", exitCalled, exitCode)
@@ -4370,6 +4328,7 @@ func TestRunLedgerCheckWriteFailureExitsTwo(t *testing.T) {
 	useTempCredentials(t)
 	clearDeploymentEnv(t)
 	setCarbonSourceEnv(t)
+	noPromptsStoreEnv(t)
 
 	ts := httptest.NewServer(http.NewServeMux())
 	defer ts.Close()
@@ -4400,16 +4359,680 @@ func (failingWriter) Write(p []byte) (int, error) {
 	return 0, fmt.Errorf("failingWriter: simulated write failure")
 }
 
-// TestChainVerificationFailedMsgMatchesConsole (review IMPORTANT 1a):
-// apimode.go's chainVerificationFailedMsg IS console.ChainVerificationFailedMsg
-// — a const-to-const reference, not a second copy of the sentence, so the
-// two can never drift apart at runtime. This test documents that fact and
-// would fail to COMPILE (not just fail to pass) if a future edit ever broke
-// the reference and reintroduced a second literal.
-func TestChainVerificationFailedMsgMatchesConsole(t *testing.T) {
-	if chainVerificationFailedMsg != console.ChainVerificationFailedMsg {
-		t.Fatalf("chainVerificationFailedMsg = %q, want console.ChainVerificationFailedMsg = %q",
-			chainVerificationFailedMsg, console.ChainVerificationFailedMsg)
+// ---- carlos ledger check: the prompts line (Plan 4, Task 10) --------------
+
+// checkReportLine is the JSON shape one row of `carlos ledger check -json`
+// decodes into — used by every prompts-line test below that needs to pick
+// one ledger's row out of the report rather than assume it is the only one.
+type checkReportLine struct {
+	Ledger string `json:"ledger"`
+	State  string `json:"state"`
+	Detail string `json:"detail"`
+}
+
+func decodeCheckReport(t *testing.T, raw []byte) []checkReportLine {
+	t.Helper()
+	var r struct {
+		Lines []checkReportLine `json:"lines"`
+	}
+	if err := json.Unmarshal(raw, &r); err != nil {
+		t.Fatalf("output = %s, not valid JSON: %v", raw, err)
+	}
+	return r.Lines
+}
+
+func checkReportLineFor(t *testing.T, lines []checkReportLine, ledger string) checkReportLine {
+	t.Helper()
+	for _, l := range lines {
+		if l.Ledger == ledger {
+			return l
+		}
+	}
+	t.Fatalf("report has no %q line: %+v", ledger, lines)
+	return checkReportLine{}
+}
+
+// mustPromptsPayload builds and marshals a valid prompts.Payload for seeding
+// a fake head entry — every field Payload.Valid() checks, filled with
+// otherwise-arbitrary but self-consistent values so only the two counts a
+// test cares about (sessions, summarised) vary.
+func mustPromptsPayload(t *testing.T, slug, source string, sessions, summarised int) json.RawMessage {
+	t.Helper()
+	redacted := make(map[string]int, len(redact.Categories()))
+	for _, c := range redact.Categories() {
+		redacted[string(c)] = 0
+	}
+	p := prompts.Payload{
+		Kind:           prompts.LedgerName,
+		Slug:           slug,
+		Contributor:    promptsAuthor,
+		Source:         source,
+		ManifestSHA256: strings.Repeat("a", 64),
+		Files:          1,
+		Bytes:          128,
+		Sessions:       sessions,
+		Prompts:        sessions,
+		Summarised:     summarised,
+		Redacted:       redacted,
+		GeneratedAt:    time.Now().UTC().Format(time.RFC3339),
+	}
+	if err := p.Valid(); err != nil {
+		t.Fatalf("mustPromptsPayload: %v", err)
+	}
+	b, err := json.Marshal(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+// fakePromptsLedger is a minimal, stateful in-memory prompts chain serving
+// both /head and /entries — the same shape fakeCarbonLedger already gives
+// the carbon ledger — because checkPromptsHeadForSlug walks via ledgerScan,
+// which reads HEAD first to seed the walk's cursor and cross-checks the
+// walked count against it. Entries append in call order (oldest first);
+// both routes answer newest-first, matching the console's own contract.
+type fakePromptsLedger struct {
+	mu      sync.Mutex
+	entries []ledger.Step
+}
+
+func newFakePromptsLedger(t *testing.T, seedPayloads ...json.RawMessage) *fakePromptsLedger {
+	t.Helper()
+	f := &fakePromptsLedger{}
+	for _, p := range seedPayloads {
+		f.appendRaw(p)
+	}
+	return f
+}
+
+func (f *fakePromptsLedger) appendRaw(payload json.RawMessage) ledger.Step {
+	var prevKey, prevSHA string
+	if len(f.entries) > 0 {
+		last := f.entries[len(f.entries)-1]
+		prevKey, prevSHA = last.Key, last.SHA256
+	}
+	e := ledger.Entry{
+		Schema: ledger.Schema, Ledger: prompts.LedgerName, Writer: "vicky@keymail.dev",
+		TS: time.Now().UTC().Format(time.RFC3339), Payload: payload,
+		PrevKey: prevKey, PrevSHA256: prevSHA,
+	}
+	eb, _ := json.Marshal(e)
+	sha := ledger.SHA256Hex(eb)
+	key := ledger.EntryKey(apiTestAccount, "platform", prompts.LedgerName, e.TS, sha)
+	step := ledger.Step{Key: key, SHA256: sha, Entry: e}
+	f.entries = append(f.entries, step)
+	return step
+}
+
+func (f *fakePromptsLedger) handler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /api/cli/apps/"+apiTestAccount+"/platform/ledgers/"+prompts.LedgerName+"/head", func(w http.ResponseWriter, r *http.Request) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		if len(f.entries) == 0 {
+			http.NotFound(w, r)
+			return
+		}
+		last := f.entries[len(f.entries)-1]
+		json.NewEncoder(w).Encode(ledger.Head{
+			Schema: ledger.Schema, HeadKey: last.Key, HeadSHA256: last.SHA256, Count: len(f.entries),
+		})
+	})
+	mux.HandleFunc("GET /api/cli/apps/"+apiTestAccount+"/platform/ledgers/"+prompts.LedgerName+"/entries", func(w http.ResponseWriter, r *http.Request) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		if len(f.entries) == 0 {
+			http.NotFound(w, r)
+			return
+		}
+		steps := make([]ledger.Step, 0, len(f.entries))
+		for i := len(f.entries) - 1; i >= 0; i-- {
+			steps = append(steps, f.entries[i])
+		}
+		json.NewEncoder(w).Encode(map[string]any{"entries": steps, "next": nil, "count": len(steps)})
+	})
+	return mux
+}
+
+// writePromptsManualBuild hand-writes a promoted corpus holding only
+// index.json — checkPromptsReadIndex's whole input — behind the same
+// symlink-named-"build" store.Build() reads, without running a real corpus
+// build (which needs a full transcript, a crown-jewel list and a redaction
+// pass this test has no reason to pay for).
+func writePromptsManualBuild(t *testing.T, storeDir, slug string, idx prompts.Index) {
+	t.Helper()
+	target := filepath.Join(storeDir, slug, "manual-build")
+	if err := os.MkdirAll(target, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	b, err := json.MarshalIndent(idx, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(target, prompts.IndexFile), b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(storeDir, slug, "build")
+	_ = os.Remove(link)
+	if err := os.Symlink("manual-build", link); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestRunLedgerCheckIncludesPromptsLine: a registry machine (state.json
+// exists) with nothing local yet gets a third, clean report line — the
+// simplest proof the producer is wired into runLedgerCheck's composition at
+// all, alongside carbon and contributors.
+func TestRunLedgerCheckIncludesPromptsLine(t *testing.T) {
+	useTempCredentials(t)
+	clearDeploymentEnv(t)
+	setCarbonSourceEnv(t)
+
+	storeDir := filepath.Join(t.TempDir(), "prompts")
+	t.Setenv("CARLOS_PROMPTS_DIR", storeDir)
+	if _, err := store.Open(storeDir, promptsAuthor); err != nil {
+		t.Fatal(err)
+	}
+	transcriptsDir := t.TempDir() // exists, empty — nothing local to discover
+
+	ts := httptest.NewServer(http.NewServeMux()) // genesis: every ledger 404s
+	defer ts.Close()
+	loginTo(t, ts.URL, "vicky@keymail.dev")
+
+	buf := captureStdout(t)
+	runLedgerCheck([]string{"-app", "platform", "-account", apiTestAccount, "-transcripts", transcriptsDir, "-json"})
+
+	lines := decodeCheckReport(t, buf.Bytes())
+	if len(lines) != 3 {
+		t.Fatalf("lines = %+v, want exactly 3 (carbon, contributors, prompts)", lines)
+	}
+	got := checkReportLineFor(t, lines, "prompts")
+	if got.State != "ok" {
+		t.Fatalf("prompts state = %q, want ok (a registry machine with nothing local yet)", got.State)
+	}
+	if want := "no local sessions to publish"; got.Detail != want {
+		t.Fatalf("prompts detail = %q, want %q", got.Detail, want)
+	}
+}
+
+// TestRunLedgerCheckPromptsUnknownExitsZero: a registry machine — WITH a
+// promoted local build, so checkPromptsLine actually has a reason to reach
+// the console (a machine with nothing built locally short-circuits before
+// ever dialing, see checkPromptsLine's own doc) — whose console has gone
+// unreachable renders the prompts line unknown, like carbon and
+// contributors do in the same situation; ruling 21 (unknown is never owed)
+// means ledgerCheckExit must not be called at all when every line is
+// unknown.
+func TestRunLedgerCheckPromptsUnknownExitsZero(t *testing.T) {
+	useTempCredentials(t)
+	clearDeploymentEnv(t)
+	setCarbonSourceEnv(t)
+
+	storeDir := filepath.Join(t.TempDir(), "prompts")
+	t.Setenv("CARLOS_PROMPTS_DIR", storeDir)
+	if _, err := store.Open(storeDir, promptsAuthor); err != nil {
+		t.Fatal(err)
+	}
+	writePromptsManualBuild(t, storeDir, promptsSlug, prompts.Index{
+		Schema: prompts.Schema, Source: testCarbonSource, Contributor: promptsAuthor, Slug: promptsSlug,
+		Note: prompts.Note, Why: map[string]string{},
+		Totals:   prompts.Totals{Sessions: 1, Prompts: 1, Summarised: 1},
+		Sessions: []prompts.SessionRow{{ID: promptsSessionA, Prompts: 1, Summary: "s"}},
+	})
+
+	ts := httptest.NewServer(http.NewServeMux())
+	loginTo(t, ts.URL, "vicky@keymail.dev")
+	ts.Close() // credential now names an address nothing is listening on
+
+	var exitCalled bool
+	origExit := ledgerCheckExit
+	ledgerCheckExit = func(code int) { exitCalled = true }
+	defer func() { ledgerCheckExit = origExit }()
+
+	buf := captureStdout(t)
+	runLedgerCheck([]string{"-app", "platform", "-account", apiTestAccount, "-transcripts", t.TempDir(), "-json"})
+
+	lines := decodeCheckReport(t, buf.Bytes())
+	got := checkReportLineFor(t, lines, "prompts")
+	if got.State != "unknown" {
+		t.Fatalf("prompts state = %q, want unknown (console unreachable)", got.State)
+	}
+	if !strings.Contains(got.Detail, "console unreachable") {
+		t.Fatalf("prompts detail = %q, want it to say the console is unreachable", got.Detail)
+	}
+	if exitCalled {
+		t.Fatal("ledgerCheckExit was called even though every line is unknown — unknown must never be owed")
+	}
+}
+
+// TestCheckPromptsLineExcludesActiveSession (review IMPORTANT 3): the very
+// session `carlos ledger check` is run from is on disk and, by
+// construction, cannot have been captured by any finished build yet — it
+// must not read as owed the instant it starts. A session whose transcript
+// file was last modified a while ago is real, uncounted work and must
+// still be named — the filter has to be selective, not blanket.
+func TestCheckPromptsLineExcludesActiveSession(t *testing.T) {
+	useTempCredentials(t)
+	clearDeploymentEnv(t)
+
+	storeDir := filepath.Join(t.TempDir(), "prompts")
+	root := t.TempDir()
+	t.Setenv("CARLOS_PROMPTS_DIR", storeDir)
+	if _, err := store.Open(storeDir, promptsAuthor); err != nil {
+		t.Fatal(err)
+	}
+
+	activePath := writePromptsSession(t, root, promptsSessionA, promptsUserLine("2026-08-04T09:00:00Z", "still typing"))
+	now := time.Now()
+	if err := os.Chtimes(activePath, now, now); err != nil {
+		t.Fatal(err)
+	}
+	oldPath := writePromptsSession(t, root, promptsSessionB, promptsUserLine("2026-08-01T09:00:00Z", "finished a while ago"))
+	old := now.Add(-2 * time.Hour)
+	if err := os.Chtimes(oldPath, old, old); err != nil {
+		t.Fatal(err)
+	}
+
+	ts := httptest.NewServer(http.NewServeMux()) // genesis prompts ledger — never reached (no local build)
+	defer ts.Close()
+	loginTo(t, ts.URL, "vicky@keymail.dev")
+
+	sess, sessErr := ledgerCheckSession("")
+	if sessErr != nil {
+		t.Fatal(sessErr)
+	}
+	line := checkPromptsLine(context.Background(), sess, nil, apiTestAccount, "platform", root, "")
+
+	if line.State != check.StateOwed {
+		t.Fatalf("state = %q, want owed (the old session is real unpublished work): %+v", line.State, line)
+	}
+	want := "1 local session(s) not in the published corpus"
+	if line.Detail != want {
+		t.Fatalf("detail = %q, want %q (the active session excluded, the old one counted)", line.Detail, want)
+	}
+}
+
+// TestCheckPromptsLineExcludesOmittedSessions (review IMPORTANT 2): a
+// session the operator has explicitly and permanently disposed of with
+// `omit <id>` in the sessions file is never retained and never gets an
+// index row — corpus.go's builder treats ModeOmit as "not read, not
+// retained", counted only in the aggregate omitted total — so without this
+// exclusion the raw transcript alone would read as owed forever, with a
+// remedy ("publish") that can never satisfy it. An omitted session must not
+// count; an ordinary session with no disposition at all, sitting right
+// beside it, still must.
+func TestCheckPromptsLineExcludesOmittedSessions(t *testing.T) {
+	useTempCredentials(t)
+	clearDeploymentEnv(t)
+
+	storeDir := filepath.Join(t.TempDir(), "prompts")
+	root := t.TempDir()
+	t.Setenv("CARLOS_PROMPTS_DIR", storeDir)
+	if _, err := store.Open(storeDir, promptsAuthor); err != nil {
+		t.Fatal(err)
+	}
+
+	old := time.Now().Add(-2 * time.Hour) // well outside checkPromptsActiveWindow
+	omittedPath := writePromptsSession(t, root, promptsSessionA, promptsUserLine("2026-08-01T09:00:00Z", "a crown-jewel-flagged session"))
+	if err := os.Chtimes(omittedPath, old, old); err != nil {
+		t.Fatal(err)
+	}
+	keptPath := writePromptsSession(t, root, promptsSessionB, promptsUserLine("2026-08-01T09:05:00Z", "an ordinary session"))
+	if err := os.Chtimes(keptPath, old, old); err != nil {
+		t.Fatal(err)
+	}
+	sessionsFile := writePromptsSessionsFile(t, "omit "+promptsSessionA)
+
+	ts := httptest.NewServer(http.NewServeMux())
+	defer ts.Close()
+	loginTo(t, ts.URL, "vicky@keymail.dev")
+
+	sess, sessErr := ledgerCheckSession("")
+	if sessErr != nil {
+		t.Fatal(sessErr)
+	}
+	line := checkPromptsLine(context.Background(), sess, nil, apiTestAccount, "platform", root, sessionsFile)
+
+	if line.State != check.StateOwed {
+		t.Fatalf("state = %q, want owed (the non-omitted session is real unpublished work): %+v", line.State, line)
+	}
+	want := "1 local session(s) not in the published corpus"
+	if line.Detail != want {
+		t.Fatalf("detail = %q, want %q (the omitted session excluded, the ordinary one counted)", line.Detail, want)
+	}
+}
+
+// TestCheckPromptsLineNeverCreatesTheSaltFile (review MINOR 4): store.Open's
+// Slugify(contributor) fallback — reached only when Slugify returns "" —
+// calls carbon.SourceLabel(), which GENERATES a fresh salt file on a
+// machine that has never run carbon accrue. checkPromptsLine must never
+// reach that path: it reads the slug state.json already recorded
+// (store.Peek) rather than re-deriving it from the contributor name, so a
+// contributor whose current name no longer slugifies to anything (renamed
+// to something with no Latin letters or digits, here) still resolves
+// through the RECORDED slug and touches no salt file at all.
+func TestCheckPromptsLineNeverCreatesTheSaltFile(t *testing.T) {
+	useTempCredentials(t)
+	clearDeploymentEnv(t)
+
+	storeDir := filepath.Join(t.TempDir(), "prompts")
+	root := t.TempDir()
+	t.Setenv("CARLOS_PROMPTS_DIR", storeDir)
+	if _, err := store.Open(storeDir, promptsAuthor); err != nil {
+		t.Fatal(err)
+	}
+	// Mutate state.json's contributor to something Slugify reduces to "" —
+	// no Latin letters or digits — while leaving the RECORDED slug alone.
+	// Slugify(contributor) would trigger Open's SourceLabel fallback; Peek
+	// must never re-derive at all.
+	statePath := filepath.Join(storeDir, "state.json")
+	raw, err := os.ReadFile(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sf map[string]any
+	if err := json.Unmarshal(raw, &sf); err != nil {
+		t.Fatal(err)
+	}
+	sf["contributor"] = "???" // Slugify("???") == ""
+	mutated, err := json.MarshalIndent(sf, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(statePath, mutated, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	saltPath := filepath.Join(t.TempDir(), "ledger-source")
+	t.Setenv("CARLOS_LEDGER_SOURCE_FILE", saltPath)
+	t.Setenv("CARLOS_LEDGER_SOURCE", "")
+
+	ts := httptest.NewServer(http.NewServeMux())
+	defer ts.Close()
+	loginTo(t, ts.URL, "vicky@keymail.dev")
+
+	sess, sessErr := ledgerCheckSession("")
+	if sessErr != nil {
+		t.Fatal(sessErr)
+	}
+	_ = checkPromptsLine(context.Background(), sess, nil, apiTestAccount, "platform", root, "")
+
+	if _, err := os.Stat(saltPath); !os.IsNotExist(err) {
+		t.Fatalf("checkPromptsLine created a salt file at %s — check must only ever read, never mutate", saltPath)
+	}
+}
+
+// TestCheckPromptsScanHasItsOwnBudgetSeparateFromConsoleTimeout (review
+// MINOR 6): checkPromptsLocalIDs' own disk walk has a budget separate from
+// -timeout's console clock, mirroring carbonLocalScanTimeout exactly.
+// Shrinking promptsLocalScanTimeout to effectively nothing must produce the
+// local-scan's own actionable wording, never the console-unreachable one —
+// this test's console never even gets dialed (no local build to trigger
+// checkPromptsHeadForSlug), so a wrong wording here could only come from
+// misattributing the local walk's own timeout.
+func TestCheckPromptsScanHasItsOwnBudgetSeparateFromConsoleTimeout(t *testing.T) {
+	useTempCredentials(t)
+	clearDeploymentEnv(t)
+
+	storeDir := filepath.Join(t.TempDir(), "prompts")
+	root := t.TempDir()
+	t.Setenv("CARLOS_PROMPTS_DIR", storeDir)
+	if _, err := store.Open(storeDir, promptsAuthor); err != nil {
+		t.Fatal(err)
+	}
+	promptsDefaultSession(t, root, promptsSessionA)
+
+	ts := httptest.NewServer(http.NewServeMux())
+	defer ts.Close()
+	loginTo(t, ts.URL, "vicky@keymail.dev")
+
+	origTimeout := promptsLocalScanTimeout
+	promptsLocalScanTimeout = 1 // 1ns: expired before the walk can finish
+	defer func() { promptsLocalScanTimeout = origTimeout }()
+
+	sess, sessErr := ledgerCheckSession("")
+	if sessErr != nil {
+		t.Fatal(sessErr)
+	}
+	line := checkPromptsLine(context.Background(), sess, nil, apiTestAccount, "platform", root, "")
+
+	if line.State != check.StateUnknown {
+		t.Fatalf("state = %q, want unknown (the local scan timed out): %+v", line.State, line)
+	}
+	if !strings.Contains(line.Detail, "did not finish within") {
+		t.Fatalf("detail = %q, want the local-scan timeout's own actionable wording", line.Detail)
+	}
+	if strings.Contains(line.Detail, "console unreachable") {
+		t.Fatalf("detail = %q, a local scan timeout must not read as a console problem", line.Detail)
+	}
+}
+
+// TestRunLedgerCheckSourceFlagOverridesLabel: the Plan-3 -source carry
+// (design decision 11 / ruling 16). Without it, this machine's own salt
+// label has no published carbon periods (they were published under a
+// DIFFERENT label), so a local transcript day reads as unaccrued — a
+// spurious owed for a machine that carried its label somewhere new. With
+// -source naming the label it actually published under, the same local day
+// reads as already covered.
+func TestRunLedgerCheckSourceFlagOverridesLabel(t *testing.T) {
+	useTempCredentials(t)
+	clearDeploymentEnv(t)
+	setCarbonSourceEnv(t) // this machine's own label: testCarbonSource
+	noPromptsStoreEnv(t)
+
+	const otherSource = "wilbur-nightowl"
+
+	dir := t.TempDir()
+	yesterday := time.Now().UTC().AddDate(0, 0, -1).Format("2006-01-02")
+	writeCarbonTranscriptLine(t, filepath.Join(dir, "proj", "s1.jsonl"), yesterday, "sess-1", "msg-1", 1000)
+
+	// Published under a source OTHER than this machine's own label.
+	fake := newFakeCarbonLedger(t, mustCarbonPayload(t, yesterday, yesterday, otherSource, 1000))
+	ts := httptest.NewServer(fake.handler())
+	defer ts.Close()
+	loginTo(t, ts.URL, "vicky@keymail.dev")
+
+	// The first call is expected to be owed (real work), which would
+	// otherwise call the real os.Exit(1) and kill this whole test binary.
+	origExit := ledgerCheckExit
+	ledgerCheckExit = func(int) {}
+	defer func() { ledgerCheckExit = origExit }()
+
+	buf := captureStdout(t)
+	runLedgerCheck([]string{"-app", "platform", "-account", apiTestAccount, "-transcripts", dir, "-json"})
+	without := checkReportLineFor(t, decodeCheckReport(t, buf.Bytes()), "carbon")
+	if without.State != "owed" {
+		t.Fatalf("without -source, carbon state = %q, want owed (this machine's own label has no published periods)", without.State)
+	}
+
+	buf.Reset()
+	runLedgerCheck([]string{"-app", "platform", "-account", apiTestAccount, "-transcripts", dir, "-source", otherSource, "-json"})
+	with := checkReportLineFor(t, decodeCheckReport(t, buf.Bytes()), "carbon")
+	if with.State != "ok" {
+		t.Fatalf("with -source %s, carbon state = %q, want ok (truthful against the label it actually published under)", otherSource, with.State)
+	}
+	if !strings.Contains(with.Detail, otherSource) {
+		t.Fatalf("with -source, carbon detail = %q, want it to name %s", with.Detail, otherSource)
+	}
+}
+
+// TestPromptsLineReportsHeadIndexDrift: this contributor's own newest entry
+// on the shared ledger disagrees with the promoted build's local index.json
+// (design decision 10's own text: "A head that disagrees with the local
+// index renders owed naming the drift"). The local index says 2 sessions/1
+// summarised and this contributor's own published entry says 6/5 — DISTINCT
+// numbers on both sides of the comparison, so the assertion below cannot
+// pass by accident on a duplicate. A corpus published from a different
+// machine's build under the same slug is exactly the situation
+// check.Prompts' own six wordings cannot express (it only ever sees id
+// sets, never a foreign build's counts), so this must be caught before
+// check.Prompts is even called, naming both sets of numbers.
+func TestPromptsLineReportsHeadIndexDrift(t *testing.T) {
+	useTempCredentials(t)
+	clearDeploymentEnv(t)
+
+	storeDir := filepath.Join(t.TempDir(), "prompts")
+	root := t.TempDir() // exists, empty — the local walk itself is not what's under test
+	t.Setenv("CARLOS_PROMPTS_DIR", storeDir)
+
+	if _, err := store.Open(storeDir, promptsAuthor); err != nil {
+		t.Fatal(err)
+	}
+	writePromptsManualBuild(t, storeDir, promptsSlug, prompts.Index{
+		Schema: prompts.Schema, Source: testCarbonSource, Contributor: promptsAuthor, Slug: promptsSlug,
+		Note: prompts.Note, Why: map[string]string{},
+		Totals:   prompts.Totals{Sessions: 2, Prompts: 2, Summarised: 1},
+		Sessions: []prompts.SessionRow{{ID: promptsSessionA, Prompts: 1, Summary: "s"}, {ID: promptsSessionB, Prompts: 1}},
+	})
+
+	fake := newFakePromptsLedger(t, mustPromptsPayload(t, promptsSlug, testCarbonSource, 6, 5))
+	ts := httptest.NewServer(fake.handler())
+	defer ts.Close()
+	loginTo(t, ts.URL, "vicky@keymail.dev")
+
+	sess, sessErr := ledgerCheckSession("")
+	if sessErr != nil {
+		t.Fatal(sessErr)
+	}
+	line := checkPromptsLine(context.Background(), sess, nil, apiTestAccount, "platform", root, "")
+
+	if line.State != check.StateOwed {
+		t.Fatalf("state = %q, want owed (head/index drift): %+v", line.State, line)
+	}
+	for _, want := range []string{"6", "5", "2", "1"} {
+		if !strings.Contains(line.Detail, want) {
+			t.Fatalf("detail = %q, want it to name both the head's (6/5) and the local index's (2/1) counts", line.Detail)
+		}
+	}
+}
+
+// TestCheckPromptsLineSkipsForeignContributorDrift (review IMPORTANT 1): the
+// prompts ledger is multi-contributor — any contributor's `prompts publish`
+// appends to the SAME chain — so its raw HEAD can belong to someone else
+// entirely. A foreign head with wildly different counts (9 sessions/9
+// summarised, against this contributor's own local index of 2/1) must NOT
+// be compared against this machine's index: this contributor has never
+// published to this ledger at all, as far as the console can say, so the
+// correct line is "owed: unpublished" naming this contributor's own local
+// sessions — never the drift wording, and never a permanent false owed
+// against numbers that were never this contributor's to begin with.
+func TestCheckPromptsLineSkipsForeignContributorDrift(t *testing.T) {
+	useTempCredentials(t)
+	clearDeploymentEnv(t)
+
+	storeDir := filepath.Join(t.TempDir(), "prompts")
+	root := t.TempDir()
+	t.Setenv("CARLOS_PROMPTS_DIR", storeDir)
+
+	if _, err := store.Open(storeDir, promptsAuthor); err != nil {
+		t.Fatal(err)
+	}
+	writePromptsManualBuild(t, storeDir, promptsSlug, prompts.Index{
+		Schema: prompts.Schema, Source: testCarbonSource, Contributor: promptsAuthor, Slug: promptsSlug,
+		Note: prompts.Note, Why: map[string]string{},
+		Totals:   prompts.Totals{Sessions: 2, Prompts: 2, Summarised: 1},
+		Sessions: []prompts.SessionRow{{ID: promptsSessionA, Prompts: 1, Summary: "s"}, {ID: promptsSessionB, Prompts: 1}},
+	})
+	// Two LOCAL sessions the manual build above never actually retained (it
+	// only hand-writes index.json) — old mtimes, well outside
+	// checkPromptsActiveWindow, so both genuinely count as local.
+	old := time.Now().Add(-2 * time.Hour)
+	for _, id := range []string{promptsSessionA, promptsSessionB} {
+		p := writePromptsSession(t, root, id, promptsUserLine("2026-08-01T09:00:00Z", "content"))
+		if err := os.Chtimes(p, old, old); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	const foreignSlug = "grace-hopper"
+	fake := newFakePromptsLedger(t, mustPromptsPayload(t, foreignSlug, "grace-compiling", 9, 9))
+	ts := httptest.NewServer(fake.handler())
+	defer ts.Close()
+	loginTo(t, ts.URL, "vicky@keymail.dev")
+
+	sess, sessErr := ledgerCheckSession("")
+	if sessErr != nil {
+		t.Fatal(sessErr)
+	}
+	line := checkPromptsLine(context.Background(), sess, nil, apiTestAccount, "platform", root, "")
+
+	if line.State != check.StateOwed {
+		t.Fatalf("state = %q, want owed (this contributor's own sessions are genuinely unpublished): %+v", line.State, line)
+	}
+	if strings.Contains(line.Detail, "9") {
+		t.Fatalf("detail = %q, leaked the foreign contributor's counts — a foreign head must never enter this comparison at all", line.Detail)
+	}
+	want := "2 local session(s) not in the published corpus"
+	if line.Detail != want {
+		t.Fatalf("detail = %q, want the plain unpublished wording %q, not a drift message compared against a stranger's head", line.Detail, want)
+	}
+}
+
+// TestChainVerificationMessageHasOneDefinition (review IMPORTANT 1a, carried
+// into Plan 4 Task 1): the sentence the console sends and the CLI matches
+// exists as ONE string literal, in internal/ledger, and everything else
+// references that constant.
+//
+// It lives in internal/ledger rather than internal/console because Plan 4
+// adds a third console-API-reading consumer, and the CLI→console import edge
+// existed for nothing but this one string: a command-line binary importing
+// the whole web console to learn a sentence is an import edge that will
+// eventually carry something heavier. ledger is the package both sides
+// already depend on for ErrChain, which is the very error this sentence
+// describes.
+//
+// The check is over the source itself, not over two constants compared at
+// runtime, because the failure mode being prevented is a SECOND literal
+// appearing — a copy that compiles fine, passes an equality test that never
+// mentions it, and drifts by one character the day someone rewords the
+// console's copy.
+func TestChainVerificationMessageHasOneDefinition(t *testing.T) {
+	if chainVerificationFailedMsg != ledger.ChainVerificationFailedMsg {
+		t.Fatalf("chainVerificationFailedMsg = %q, want ledger.ChainVerificationFailedMsg = %q",
+			chainVerificationFailedMsg, ledger.ChainVerificationFailedMsg)
+	}
+
+	const wantHome = "internal/ledger/ledger.go"
+	var found []string
+	err := filepath.WalkDir(".", func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			switch d.Name() {
+			// .claude holds worktrees/ — the main checkout carries ~25 full
+			// copies of this repository under it, so a walk that descended
+			// would find this file's own sentence in every branch that has
+			// merged or is about to, and report a "second definition" that is
+			// the same one seen twice. Skipped for the same reason .git is:
+			// it is not this checkout's source.
+			case ".git", ".claude", "node_modules", "vendor":
+				return fs.SkipDir
+			}
+			return nil
+		}
+		// _test.go files are exempt: this one has to contain the sentence to
+		// look for it, and a test that pins published wording is the place a
+		// reword is argued, not a second definition.
+		if !strings.HasSuffix(p, ".go") || strings.HasSuffix(p, "_test.go") {
+			return nil
+		}
+		body, err := os.ReadFile(p)
+		if err != nil {
+			return err
+		}
+		if strings.Contains(string(body), ledger.ChainVerificationFailedMsg) {
+			found = append(found, filepath.ToSlash(p))
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(found) != 1 || found[0] != wantHome {
+		t.Fatalf("the chain-verification sentence is written out in %v, want exactly [%s] — every other user must reference ledger.ChainVerificationFailedMsg",
+			found, wantHome)
 	}
 }
 
@@ -4458,6 +5081,7 @@ func TestCheckCarbonScanHasItsOwnBudgetSeparateFromConsoleTimeout(t *testing.T) 
 	useTempCredentials(t)
 	clearDeploymentEnv(t)
 	setCarbonSourceEnv(t)
+	noPromptsStoreEnv(t)
 
 	dir := t.TempDir()
 	yesterday := time.Now().UTC().AddDate(0, 0, -1).Format("2006-01-02")
@@ -4486,5 +5110,1565 @@ func TestCheckCarbonScanHasItsOwnBudgetSeparateFromConsoleTimeout(t *testing.T) 
 	}
 	if strings.Contains(out, "context deadline exceeded") {
 		t.Fatalf("output = %s, want the actionable wording, not the bare context error", out)
+	}
+}
+
+// ---- carlos ledger prompts sweep | build (Plan 4, Task 8) ----
+
+const (
+	promptsSessionA = "aaaaaaaa-0000-0000-0000-00000000000a"
+	promptsSessionB = "aaaaaaaa-0000-0000-0000-00000000000b"
+	promptsAuthor   = "Ada Lovelace"
+	promptsSlug     = "ada-lovelace"
+
+	// promptsBlindSpotToken is a 30-character mixed-class token this repo's
+	// REDACTOR provably misses (its high-entropy class test only runs at 36
+	// characters and above) and leakscan provably catches (Shannon entropy over
+	// a 24-character window). It is lifted verbatim from
+	// leakscan/blindspot_test.go so the fail-closed CLI tests below exercise a
+	// confirmed gap rather than an invented one.
+	promptsBlindSpotToken = "Ab3xK9qW7zLm2PvRt5Ns8Yc1Ue6Ih4"
+)
+
+// promptsEnv points every resolver the prompts verbs read at temp directories:
+// the registry state root ($CARLOS_PROMPTS_DIR), the transcript root
+// ($CLAUDE_PROJECTS_DIR) and the carbon source label. ANTHROPIC_API_KEY is
+// explicitly cleared, so the default summariser seam resolves to the no-key
+// path unless a test replaces it.
+func promptsEnv(t *testing.T) (storeDir, root string) {
+	t.Helper()
+	storeDir = filepath.Join(t.TempDir(), "prompts")
+	root = t.TempDir()
+	t.Setenv("CARLOS_PROMPTS_DIR", storeDir)
+	t.Setenv("CLAUDE_PROJECTS_DIR", root)
+	t.Setenv("ANTHROPIC_API_KEY", "")
+	setCarbonSourceEnv(t)
+	return storeDir, root
+}
+
+func promptsUserLine(ts, text string) string {
+	b, err := json.Marshal(map[string]any{
+		"type":         "user",
+		"timestamp":    ts,
+		"promptSource": "typed",
+		"message":      map[string]any{"role": "user", "content": text},
+	})
+	if err != nil {
+		panic(err)
+	}
+	return string(b)
+}
+
+func promptsAssistantLine(ts, text string, tools ...string) string {
+	blocks := []any{map[string]any{"type": "text", "text": text}}
+	for _, tl := range tools {
+		blocks = append(blocks, map[string]any{"type": "tool_use", "name": tl, "input": map[string]any{"command": "ls"}})
+	}
+	b, err := json.Marshal(map[string]any{
+		"type":      "assistant",
+		"timestamp": ts,
+		"message":   map[string]any{"role": "assistant", "model": "claude-opus-4-5", "content": blocks},
+	})
+	if err != nil {
+		panic(err)
+	}
+	return string(b)
+}
+
+func writePromptsSession(t *testing.T, root, id string, lines ...string) string {
+	t.Helper()
+	dir := filepath.Join(root, "-home-ada-project")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, id+".jsonl")
+	if err := os.WriteFile(path, []byte(strings.Join(lines, "\n")+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+// promptsReply is 440 characters, comfortably over transcript.MinReplyChars, so
+// the session has a gist-eligible assistant turn.
+func promptsReply() string { return strings.Repeat("worked on the ledger. ", 20) }
+
+func promptsDefaultSession(t *testing.T, root, id string) {
+	t.Helper()
+	writePromptsSession(t, root, id,
+		promptsUserLine("2026-08-03T09:14:02Z", "add a ledger for prompts"),
+		promptsAssistantLine("2026-08-03T09:14:31Z", promptsReply(), "Bash", "Read"),
+		promptsUserLine("2026-08-03T09:15:02Z", "now write the tests"),
+	)
+}
+
+// writePromptsTerms writes a crown-jewel term list. Every build needs one:
+// §6.3's sweep is mandatory in code and an empty list is a refusal.
+func writePromptsTerms(t *testing.T, terms ...string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "crownjewels.txt")
+	if err := os.WriteFile(path, []byte(strings.Join(terms, "\n")+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func writePromptsSessionsFile(t *testing.T, lines ...string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "prompts-sessions.txt")
+	if err := os.WriteFile(path, []byte(strings.Join(lines, "\n")+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+// promptsCleanTerms are three terms that appear in no fixture here, so an
+// ordinary build neither flags a session nor trips the scanner's literal set.
+func promptsCleanTerms(t *testing.T) string {
+	t.Helper()
+	return writePromptsTerms(t, "ZZCROWNAZZ", "ZZCROWNBZZ", "ZZCROWNCZZ")
+}
+
+func readPromptsIndex(t *testing.T, storeDir string) prompts.Index {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join(storeDir, promptsSlug, "build", prompts.IndexFile))
+	if err != nil {
+		t.Fatalf("reading the promoted index: %v", err)
+	}
+	var idx prompts.Index
+	if err := json.Unmarshal(raw, &idx); err != nil {
+		t.Fatalf("decoding the promoted index: %v", err)
+	}
+	return idx
+}
+
+func promptsManifestSHA(t *testing.T, storeDir string) string {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join(storeDir, promptsSlug, "build", prompts.ManifestFile))
+	if err != nil {
+		t.Fatalf("reading the promoted manifest: %v", err)
+	}
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:])
+}
+
+func promptsBuildPromoted(storeDir string) bool {
+	_, err := os.Lstat(filepath.Join(storeDir, promptsSlug, "build"))
+	return err == nil
+}
+
+// countingSummariser is the §8 seam with no network behind it, counting every
+// call that actually reached it — which is how the -max-calls and cache tests
+// prove what was and was not paid for.
+type countingSummariser struct {
+	sessions int
+	gists    int
+}
+
+func (c *countingSummariser) Session(_ context.Context, p []string) (string, error) {
+	c.sessions++
+	return fmt.Sprintf("summary of %d prompts", len(p)), nil
+}
+
+func (c *countingSummariser) Gists(_ context.Context, replies []string) ([]string, error) {
+	c.gists++
+	out := make([]string, len(replies))
+	for i := range replies {
+		out[i] = fmt.Sprintf("gist %d", i)
+	}
+	return out, nil
+}
+
+func (c *countingSummariser) calls() int { return c.sessions + c.gists }
+
+// usePromptsSummariser replaces the summariser seam for one test.
+func usePromptsSummariser(t *testing.T, s prompts.Summariser) {
+	t.Helper()
+	orig := newPromptsSummariser
+	newPromptsSummariser = func() prompts.Summariser { return s }
+	t.Cleanup(func() { newPromptsSummariser = orig })
+}
+
+// usePromptsClock pins the build clock. Two builds over identical inputs must
+// produce a byte-identical manifest, and generated_at is the one field that
+// would otherwise move on its own.
+func usePromptsClock(t *testing.T) {
+	t.Helper()
+	orig := promptsNow
+	at := time.Date(2026, 8, 4, 12, 0, 0, 0, time.UTC)
+	promptsNow = func() time.Time { return at }
+	t.Cleanup(func() { promptsNow = orig })
+}
+
+// TestRunLedgerPromptsBuildRequiresContributorOnFirstRun: the contributor names
+// who is publishing and fixes the slug the corpus lives under, so a first build
+// has no safe default. Asserted in a subprocess for log.Fatal's own reason
+// (TestRunLedgerCarbonAccrueRequiresApp).
+func TestRunLedgerPromptsBuildRequiresContributorOnFirstRun(t *testing.T) {
+	if os.Getenv("CARLOS_TEST_PROMPTS_NO_CONTRIBUTOR") == "1" {
+		runLedgerPromptsBuild([]string{"-terms", os.Getenv("CARLOS_TEST_PROMPTS_TERMS")})
+		return
+	}
+	storeDir, root := promptsEnv(t)
+	promptsDefaultSession(t, root, promptsSessionA)
+	terms := promptsCleanTerms(t)
+
+	cmd := exec.Command(os.Args[0], "-test.run=TestRunLedgerPromptsBuildRequiresContributorOnFirstRun", "-test.v")
+	cmd.Env = append(os.Environ(),
+		"CARLOS_TEST_PROMPTS_NO_CONTRIBUTOR=1",
+		"CARLOS_TEST_PROMPTS_TERMS="+terms,
+		"CARLOS_PROMPTS_DIR="+storeDir,
+		"CLAUDE_PROJECTS_DIR="+root,
+	)
+	out, err := cmd.CombinedOutput()
+	if err == nil {
+		t.Fatalf("a first build with no -contributor succeeded; output:\n%s", out)
+	}
+	if !strings.Contains(string(out), "-contributor") {
+		t.Fatalf("output = %s, want the refusal to name -contributor", out)
+	}
+}
+
+// TestPromptsBuildRemembersContributor: -contributor is required on a first
+// build and remembered in state.json after, so the routine invocation is the
+// short one and the slug can never drift silently.
+func TestPromptsBuildRemembersContributor(t *testing.T) {
+	storeDir, root := promptsEnv(t)
+	promptsDefaultSession(t, root, promptsSessionA)
+	terms := promptsCleanTerms(t)
+	captureStdout(t)
+
+	if err := ledgerPromptsBuild([]string{"-contributor", promptsAuthor, "-terms", terms}); err != nil {
+		t.Fatalf("first build: %v", err)
+	}
+	if err := ledgerPromptsBuild([]string{"-terms", terms}); err != nil {
+		t.Fatalf("second build with no -contributor: %v", err)
+	}
+
+	got, err := store.Contributor(storeDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != promptsAuthor {
+		t.Fatalf("state.json records contributor %q, want %q", got, promptsAuthor)
+	}
+	if idx := readPromptsIndex(t, storeDir); idx.Contributor != promptsAuthor || idx.Slug != promptsSlug {
+		t.Fatalf("index contributor/slug = %q/%q, want %q/%q", idx.Contributor, idx.Slug, promptsAuthor, promptsSlug)
+	}
+}
+
+// TestPromptsSweepPrintsSessionsFileSyntax: the sweep's whole output is
+// appendable — `carlos ledger prompts sweep >> ~/.carlos/prompts-sessions.txt`
+// is the operator's own act, and a header or a comment the strict parser
+// rejects would make that act produce an unbuildable file.
+func TestPromptsSweepPrintsSessionsFileSyntax(t *testing.T) {
+	_, root := promptsEnv(t)
+	writePromptsSession(t, root, promptsSessionA,
+		promptsUserLine("2026-08-03T09:14:02Z",
+			"we ran ship-app.sh and promote-app.sh with CARLOS_RELEASE_KEY set"),
+	)
+	terms := writePromptsTerms(t, "ship-app.sh", "promote-app.sh", "CARLOS_RELEASE_KEY")
+
+	buf := captureStdout(t)
+	if err := ledgerPromptsSweep([]string{"-terms", terms}); err != nil {
+		t.Fatalf("sweep: %v", err)
+	}
+	out := buf.String()
+
+	if !strings.Contains(out, "withhold "+promptsSessionA+" security") {
+		t.Fatalf("stdout = %q, want a proposed withhold line for the flagged session", out)
+	}
+	for _, verb := range []string{"withhold", "omit", "reviewed"} {
+		if !strings.Contains(out, verb) {
+			t.Fatalf("stdout = %q, want the header to explain the %q disposition", out, verb)
+		}
+	}
+	for _, term := range []string{"ship-app.sh", "promote-app.sh", "CARLOS_RELEASE_KEY"} {
+		if !strings.Contains(out, term) {
+			t.Fatalf("stdout = %q, want the distinct terms named as a comment", out)
+		}
+	}
+	ctl, err := control.ParseSessions(strings.NewReader(out))
+	if err != nil {
+		t.Fatalf("the sweep's own output does not parse as a sessions file (%v):\n%s", err, out)
+	}
+	c, ok := ctl[promptsSessionA]
+	if !ok || c.Mode != control.ModeWithhold || c.Reason != control.Security {
+		t.Fatalf("parsed disposition = %+v (present %v), want a withhold/security line", c, ok)
+	}
+}
+
+// TestPromptsSweepIsSilentWhenAllFlagsAreDisposed: with -sessions the sweep
+// prints only flags that have no disposition yet, so a second sweep after
+// review appends nothing at all through `>>`.
+func TestPromptsSweepIsSilentWhenAllFlagsAreDisposed(t *testing.T) {
+	_, root := promptsEnv(t)
+	writePromptsSession(t, root, promptsSessionA,
+		promptsUserLine("2026-08-03T09:14:02Z",
+			"we ran ship-app.sh and promote-app.sh with CARLOS_RELEASE_KEY set"),
+	)
+	terms := writePromptsTerms(t, "ship-app.sh", "promote-app.sh", "CARLOS_RELEASE_KEY")
+	sessions := writePromptsSessionsFile(t, "reviewed "+promptsSessionA+" checked by hand, nothing published names a secret")
+
+	buf := captureStdout(t)
+	if err := ledgerPromptsSweep([]string{"-terms", terms, "-sessions", sessions}); err != nil {
+		t.Fatalf("sweep: %v", err)
+	}
+	if out := buf.String(); out != "" {
+		t.Fatalf("stdout = %q, want complete silence once every flag is disposed", out)
+	}
+}
+
+// TestPromptsBuildRefusesUndisposedFlagBeforeReadingContent: §6.3's disposition
+// requirement, and the refusal lands BEFORE a transcript's content is read into
+// a corpus — nothing is retained, nothing is staged, nothing is promoted.
+func TestPromptsBuildRefusesUndisposedFlagBeforeReadingContent(t *testing.T) {
+	storeDir, root := promptsEnv(t)
+	writePromptsSession(t, root, promptsSessionA,
+		promptsUserLine("2026-08-03T09:14:02Z",
+			"we ran ship-app.sh and promote-app.sh with CARLOS_RELEASE_KEY set"),
+	)
+	terms := writePromptsTerms(t, "ship-app.sh", "promote-app.sh", "CARLOS_RELEASE_KEY")
+	captureStdout(t)
+
+	err := ledgerPromptsBuild([]string{"-contributor", promptsAuthor, "-terms", terms})
+	if err == nil {
+		t.Fatal("a build over an undisposed crown-jewel flag succeeded")
+	}
+	msg := err.Error()
+	if !strings.Contains(msg, promptsSessionA) {
+		t.Fatalf("the refusal does not name the flagged session:\n%s", msg)
+	}
+	for _, verb := range []string{"withhold", "omit", "reviewed"} {
+		if !strings.Contains(msg, verb) {
+			t.Fatalf("the refusal does not offer the %q disposition:\n%s", verb, msg)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(storeDir, promptsSlug, "sessions")); !os.IsNotExist(err) {
+		t.Fatalf("a retained sessions directory exists (%v) — content was read into a corpus before the sweep refused", err)
+	}
+	if _, err := os.Stat(filepath.Join(storeDir, promptsSlug, "staging")); !os.IsNotExist(err) {
+		t.Fatalf("a staging directory exists (%v) — the refusal came after staging", err)
+	}
+	if promptsBuildPromoted(storeDir) {
+		t.Fatal("a corpus was promoted despite an undisposed crown-jewel flag")
+	}
+}
+
+// TestPromptsBuildRefusesMalformedSessionsFileBeforeReadingTranscripts: Plan 2's
+// before-dialing convention applied to before-reading. The transcript root here
+// does not exist at all, so a build that touched transcripts first would fail
+// with a filesystem error instead of the parse error the operator needs.
+func TestPromptsBuildRefusesMalformedSessionsFileBeforeReadingTranscripts(t *testing.T) {
+	_, root := promptsEnv(t)
+	terms := promptsCleanTerms(t)
+	sessions := writePromptsSessionsFile(t, "withold "+promptsSessionA+" security")
+	missing := filepath.Join(root, "does-not-exist")
+	captureStdout(t)
+
+	err := ledgerPromptsBuild([]string{
+		"-contributor", promptsAuthor, "-terms", terms,
+		"-sessions", sessions, "-transcripts", missing,
+	})
+	if err == nil {
+		t.Fatal("a build with a malformed sessions file succeeded")
+	}
+	msg := err.Error()
+	if !strings.Contains(msg, "withold") {
+		t.Fatalf("the refusal does not name the unrecognised verb:\n%s", msg)
+	}
+	if strings.Contains(msg, missing) {
+		t.Fatalf("the build reached the transcript root before parsing its control files:\n%s", msg)
+	}
+}
+
+// TestPromptsBuildFailsClosedOnLeakscanHit: §6.5. The planted token is a
+// confirmed redactor blind spot, so it reaches the staged corpus and the
+// independently-written scanner is the thing that stops it.
+func TestPromptsBuildFailsClosedOnLeakscanHit(t *testing.T) {
+	storeDir, root := promptsEnv(t)
+	writePromptsSession(t, root, promptsSessionA,
+		promptsUserLine("2026-08-03T09:14:02Z", "try "+promptsBlindSpotToken+" next"),
+	)
+	terms := promptsCleanTerms(t)
+	captureStdout(t)
+
+	err := ledgerPromptsBuild([]string{"-contributor", promptsAuthor, "-terms", terms})
+	if err == nil {
+		t.Fatal("a corpus carrying a high-entropy token was promoted")
+	}
+	msg := err.Error()
+	if !strings.Contains(msg, "entropy") {
+		t.Fatalf("the refusal does not name the rule that tripped:\n%s", msg)
+	}
+	if !strings.Contains(msg, promptsSessionA+".jsonl") {
+		t.Fatalf("the refusal does not name the file:\n%s", msg)
+	}
+	if promptsBuildPromoted(storeDir) {
+		t.Fatal("a corpus was promoted despite a leakscan hit")
+	}
+}
+
+// TestPromptsBuildLeavesStagingOnFailure: a refused corpus is the thing an
+// operator most needs to read, so staging survives and the refusal says where
+// it is.
+func TestPromptsBuildLeavesStagingOnFailure(t *testing.T) {
+	storeDir, root := promptsEnv(t)
+	writePromptsSession(t, root, promptsSessionA,
+		promptsUserLine("2026-08-03T09:14:02Z", "try "+promptsBlindSpotToken+" next"),
+	)
+	terms := promptsCleanTerms(t)
+	captureStdout(t)
+
+	err := ledgerPromptsBuild([]string{"-contributor", promptsAuthor, "-terms", terms})
+	if err == nil {
+		t.Fatal("the build succeeded")
+	}
+	staging := filepath.Join(storeDir, promptsSlug, "staging")
+	entries, rerr := os.ReadDir(staging)
+	if rerr != nil {
+		t.Fatalf("staging was not left in place for inspection: %v", rerr)
+	}
+	if len(entries) == 0 {
+		t.Fatal("staging is empty — there is nothing for an operator to inspect")
+	}
+	if !strings.Contains(err.Error(), staging) {
+		t.Fatalf("the refusal does not say where staging is:\n%s", err)
+	}
+}
+
+// TestPromptsBuildNeverPrintsASecret: a verifier that echoes the credential
+// into a terminal is its own leak. Rule, file and path are printed; the
+// excerpt is masked.
+func TestPromptsBuildNeverPrintsASecret(t *testing.T) {
+	_, root := promptsEnv(t)
+	writePromptsSession(t, root, promptsSessionA,
+		promptsUserLine("2026-08-03T09:14:02Z", "try "+promptsBlindSpotToken+" next"),
+	)
+	terms := promptsCleanTerms(t)
+
+	buf := captureStdout(t)
+	err := ledgerPromptsBuild([]string{"-contributor", promptsAuthor, "-terms", terms})
+	if err == nil {
+		t.Fatal("the build succeeded")
+	}
+	printed := buf.String() + "\n" + err.Error()
+	for _, secret := range []string{promptsBlindSpotToken, promptsBlindSpotToken[:12], promptsBlindSpotToken[10:22]} {
+		if strings.Contains(printed, secret) {
+			t.Fatalf("the refusal printed the secret (%q):\n%s", secret, printed)
+		}
+	}
+	if !strings.Contains(printed, "entropy") {
+		t.Fatalf("the refusal names no rule at all — masking must not cost the operator the finding:\n%s", printed)
+	}
+}
+
+// TestPromptsBuildDryRunPromotesNothing: -dry-run stages, scans and prints the
+// table, and leaves the live corpus exactly as it was (here: absent).
+func TestPromptsBuildDryRunPromotesNothing(t *testing.T) {
+	storeDir, root := promptsEnv(t)
+	promptsDefaultSession(t, root, promptsSessionA)
+	terms := promptsCleanTerms(t)
+
+	buf := captureStdout(t)
+	if err := ledgerPromptsBuild([]string{"-contributor", promptsAuthor, "-terms", terms, "-dry-run"}); err != nil {
+		t.Fatalf("dry-run build: %v", err)
+	}
+	out := buf.String()
+
+	if promptsBuildPromoted(storeDir) {
+		t.Fatal("-dry-run promoted a corpus")
+	}
+	if !strings.Contains(out, "-dry-run") {
+		t.Fatalf("stdout = %q, want the dry-run line", out)
+	}
+	if strings.Contains(out, "built corpus") {
+		t.Fatalf("stdout = %q, -dry-run must not claim a corpus was built into place", out)
+	}
+	for _, want := range []string{"sessions", "prompts", "summarised", "redactions", "withheld", "omitted", "security-reviewed"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("stdout = %q, want the table to carry the %q row", out, want)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(storeDir, promptsSlug, "sessions")); !os.IsNotExist(err) {
+		t.Fatalf("-dry-run wrote retained sessions (%v) — it must write nothing outside staging", err)
+	}
+
+	// And the same invocation without -dry-run does promote.
+	if err := ledgerPromptsBuild([]string{"-contributor", promptsAuthor, "-terms", terms}); err != nil {
+		t.Fatalf("build: %v", err)
+	}
+	if !promptsBuildPromoted(storeDir) {
+		t.Fatal("the real build promoted nothing")
+	}
+}
+
+// TestPromptsBuildWithoutKeyStillBuilds: a nil Summariser IS the no-key path.
+// `carlos` must build and run on a box with no key, forever.
+func TestPromptsBuildWithoutKeyStillBuilds(t *testing.T) {
+	storeDir, root := promptsEnv(t)
+	promptsDefaultSession(t, root, promptsSessionA)
+	terms := promptsCleanTerms(t)
+
+	buf := captureStdout(t)
+	if err := ledgerPromptsBuild([]string{"-contributor", promptsAuthor, "-terms", terms}); err != nil {
+		t.Fatalf("keyless build: %v", err)
+	}
+	out := buf.String()
+
+	idx := readPromptsIndex(t, storeDir)
+	if idx.Totals.Sessions != 1 {
+		t.Fatalf("index totals sessions = %d, want 1", idx.Totals.Sessions)
+	}
+	if idx.Totals.Summarised != 0 {
+		t.Fatalf("index totals summarised = %d, want 0 with no key", idx.Totals.Summarised)
+	}
+	if !strings.Contains(out, "built corpus "+promptsSlug) {
+		t.Fatalf("stdout = %q, want the built-corpus summary line", out)
+	}
+	if !strings.Contains(out, "carlos ledger prompts build") {
+		t.Fatalf("stdout = %q, want the exact re-run line that would fill the summaries in", out)
+	}
+}
+
+// TestPromptsBuildWithoutKeyCarriesCachedSummariesForward: §5.2 — a keyless run
+// still carries every cached summary and gist forward, through TODAY's rules.
+func TestPromptsBuildWithoutKeyCarriesCachedSummariesForward(t *testing.T) {
+	storeDir, root := promptsEnv(t)
+	promptsDefaultSession(t, root, promptsSessionA)
+	terms := promptsCleanTerms(t)
+	captureStdout(t)
+
+	fake := &countingSummariser{}
+	usePromptsSummariser(t, fake)
+	if err := ledgerPromptsBuild([]string{"-contributor", promptsAuthor, "-terms", terms}); err != nil {
+		t.Fatalf("first build: %v", err)
+	}
+	if idx := readPromptsIndex(t, storeDir); idx.Totals.Summarised != 1 {
+		t.Fatalf("first build summarised = %d, want 1", idx.Totals.Summarised)
+	}
+	before := fake.calls()
+
+	// Now the key is gone: the seam resolves to nil, exactly as it does on a
+	// box with no ANTHROPIC_API_KEY.
+	usePromptsSummariser(t, nil)
+	if err := ledgerPromptsBuild([]string{"-terms", terms}); err != nil {
+		t.Fatalf("keyless rebuild: %v", err)
+	}
+	idx := readPromptsIndex(t, storeDir)
+	if idx.Totals.Summarised != 1 {
+		t.Fatalf("keyless rebuild summarised = %d, want the cached summary carried forward", idx.Totals.Summarised)
+	}
+	if len(idx.Sessions) != 1 || !strings.Contains(idx.Sessions[0].Summary, "summary of") {
+		t.Fatalf("the cached summary did not survive the keyless rebuild: %+v", idx.Sessions)
+	}
+	if fake.calls() != before {
+		t.Fatalf("the keyless rebuild made %d further calls, want 0", fake.calls()-before)
+	}
+}
+
+// TestPromptsBuildRespectsMaxCalls: -max-calls is the cost lever, and it caps
+// API calls without failing the build — an unsummarised row is a row, and the
+// operator is told how many were skipped.
+func TestPromptsBuildRespectsMaxCalls(t *testing.T) {
+	_, root := promptsEnv(t)
+	promptsDefaultSession(t, root, promptsSessionA)
+	promptsDefaultSession(t, root, promptsSessionB)
+	terms := promptsCleanTerms(t)
+
+	fake := &countingSummariser{}
+	usePromptsSummariser(t, fake)
+	buf := captureStdout(t)
+	if err := ledgerPromptsBuild([]string{"-contributor", promptsAuthor, "-terms", terms, "-max-calls", "1"}); err != nil {
+		t.Fatalf("build: %v", err)
+	}
+	if got := fake.calls(); got != 1 {
+		t.Fatalf("the summariser was called %d times under -max-calls 1", got)
+	}
+	if out := buf.String(); !strings.Contains(out, "-max-calls") {
+		t.Fatalf("stdout = %q, want the skipped-call count named", out)
+	}
+}
+
+// TestPromptsBuildSecondRunAddsOnlyNewSessions: the build is cumulative and
+// idempotent. A second run over an unchanged tree promotes a byte-identical
+// manifest and pays for nothing; a new session moves the manifest and is the
+// only thing summarised.
+func TestPromptsBuildSecondRunAddsOnlyNewSessions(t *testing.T) {
+	storeDir, root := promptsEnv(t)
+	usePromptsClock(t)
+	promptsDefaultSession(t, root, promptsSessionA)
+	terms := promptsCleanTerms(t)
+
+	fake := &countingSummariser{}
+	usePromptsSummariser(t, fake)
+	captureStdout(t)
+
+	args := []string{"-contributor", promptsAuthor, "-terms", terms}
+	if err := ledgerPromptsBuild(args); err != nil {
+		t.Fatalf("first build: %v", err)
+	}
+	first := promptsManifestSHA(t, storeDir)
+	afterFirst := fake.calls()
+	if afterFirst == 0 {
+		t.Fatal("the first build made no summariser calls at all — the fixture is not exercising the seam")
+	}
+
+	if err := ledgerPromptsBuild(args); err != nil {
+		t.Fatalf("second build: %v", err)
+	}
+	if got := promptsManifestSHA(t, storeDir); got != first {
+		t.Fatalf("a second build over an unchanged tree moved the manifest: %s then %s", first, got)
+	}
+	if fake.calls() != afterFirst {
+		t.Fatalf("the second build made %d further summariser calls, want 0", fake.calls()-afterFirst)
+	}
+
+	promptsDefaultSession(t, root, promptsSessionB)
+	if err := ledgerPromptsBuild(args); err != nil {
+		t.Fatalf("third build: %v", err)
+	}
+	if got := promptsManifestSHA(t, storeDir); got == first {
+		t.Fatalf("a new session did not move the manifest (%s)", got)
+	}
+	idx := readPromptsIndex(t, storeDir)
+	if idx.Totals.Sessions != 2 {
+		t.Fatalf("index totals sessions = %d, want 2", idx.Totals.Sessions)
+	}
+	if fake.calls() != 2*afterFirst {
+		t.Fatalf("the third build made %d calls in total, want %d — only the new session should have been paid for", fake.calls(), 2*afterFirst)
+	}
+}
+
+// TestPromptsBuildDryRunStillScans: §6.5 is not a promotion-time check, it is a
+// build-time one, and -dry-run is a build. The staged bytes an operator is
+// about to read by hand — and the ones a later real build would promote — must
+// have passed the scanner before the table claims anything about them.
+//
+// This exists because the property was true only by STRUCTURE: the scan sits
+// before the promote inside BuildCorpus, so a refactor that moved verify into
+// the !DryRun branch would be a silent hole with every other test still green.
+func TestPromptsBuildDryRunStillScans(t *testing.T) {
+	storeDir, root := promptsEnv(t)
+	writePromptsSession(t, root, promptsSessionA,
+		promptsUserLine("2026-08-03T09:14:02Z", "try "+promptsBlindSpotToken+" next"),
+	)
+	terms := promptsCleanTerms(t)
+
+	buf := captureStdout(t)
+	err := ledgerPromptsBuild([]string{"-contributor", promptsAuthor, "-terms", terms, "-dry-run"})
+	if err == nil {
+		t.Fatal("-dry-run reported a corpus the scanner had never seen")
+	}
+	if !strings.Contains(err.Error(), "entropy") {
+		t.Fatalf("the dry run's refusal does not name the rule that tripped:\n%s", err)
+	}
+	if promptsBuildPromoted(storeDir) {
+		t.Fatal("-dry-run promoted a corpus")
+	}
+	// A refused dry run prints no table: the numbers would describe a corpus
+	// that is not allowed to exist.
+	if out := buf.String(); strings.Contains(out, "-dry-run:") {
+		t.Fatalf("stdout = %q, want no dry-run summary for a corpus that failed the scan", out)
+	}
+}
+
+// TestPromptsBuildDryRunKeepsWhatItPaidFor: the runbook says dry-run first,
+// then build. If the dry run discarded its summary cache, that sequence would
+// buy every summary twice and -max-calls would be measuring the wrong number.
+// The rule the exception follows: a dry run skips the writes that change WHAT
+// is built, and keeps the write that only changes what it COSTS.
+func TestPromptsBuildDryRunKeepsWhatItPaidFor(t *testing.T) {
+	storeDir, root := promptsEnv(t)
+	promptsDefaultSession(t, root, promptsSessionA)
+	terms := promptsCleanTerms(t)
+	captureStdout(t)
+
+	fake := &countingSummariser{}
+	usePromptsSummariser(t, fake)
+
+	args := []string{"-contributor", promptsAuthor, "-terms", terms}
+	if err := ledgerPromptsBuild(append(append([]string{}, args...), "-dry-run")); err != nil {
+		t.Fatalf("dry-run build: %v", err)
+	}
+	spent := fake.calls()
+	if spent == 0 {
+		t.Fatal("the dry run made no summariser calls — the fixture is not exercising the seam")
+	}
+
+	if err := ledgerPromptsBuild(args); err != nil {
+		t.Fatalf("build: %v", err)
+	}
+	if fake.calls() != spent {
+		t.Fatalf("the build after a dry run made %d further call(s) — the dry run's spend must carry", fake.calls()-spent)
+	}
+	if idx := readPromptsIndex(t, storeDir); idx.Totals.Summarised != 1 {
+		t.Fatalf("summarised = %d, want the dry run's cached line in the promoted corpus", idx.Totals.Summarised)
+	}
+}
+
+// TestPromptsSweepRefusesAMissingTranscriptRoot: sweep is the FIRST prompts
+// command a new contributor runs, so it is the one that most needs the
+// actionable wording. The guard lives in the shared resolver rather than beside
+// build's caller precisely so this verb cannot be the one that misses it.
+func TestPromptsSweepRefusesAMissingTranscriptRoot(t *testing.T) {
+	_, root := promptsEnv(t)
+	terms := promptsCleanTerms(t)
+	missing := filepath.Join(root, "not-a-transcript-root")
+	captureStdout(t)
+
+	err := ledgerPromptsSweep([]string{"-terms", terms, "-transcripts", missing})
+	if err == nil {
+		t.Fatal("the sweep accepted a transcript root that does not exist")
+	}
+	for _, want := range []string{missing, "-transcripts", "CLAUDE_PROJECTS_DIR"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("the refusal does not mention %q — a raw walk error names a path the operator never typed and no way to fix it:\n%s", want, err)
+		}
+	}
+}
+
+// TestPromptsBuildRefusesANegativeMaxCalls: 0 means no cap, so a negative
+// budget would read as one and silently make every summary call.
+func TestPromptsBuildRefusesANegativeMaxCalls(t *testing.T) {
+	_, root := promptsEnv(t)
+	promptsDefaultSession(t, root, promptsSessionA)
+	terms := promptsCleanTerms(t)
+	captureStdout(t)
+
+	err := ledgerPromptsBuild([]string{"-contributor", promptsAuthor, "-terms", terms, "-max-calls", "-1"})
+	if err == nil || !strings.Contains(err.Error(), "-max-calls") {
+		t.Fatalf("a negative -max-calls was accepted (err = %v)", err)
+	}
+}
+
+// TestPromptsMissingTermsFileNamesTheRemedy: the default -terms path is
+// repo-relative, so the usual cause of this failure is a working directory
+// outside a platform checkout. Naming the file back to the operator, which is
+// what an earlier draft did, is the one thing that cannot help.
+func TestPromptsMissingTermsFileNamesTheRemedy(t *testing.T) {
+	_, root := promptsEnv(t)
+	promptsDefaultSession(t, root, promptsSessionA)
+	// t.Chdir, not os.Chdir with a cleanup: it restores the directory itself and
+	// refuses outright in a parallel test, which is the failure mode a
+	// hand-rolled chdir hides until some unrelated test starts failing.
+	t.Chdir(t.TempDir())
+	captureStdout(t)
+
+	err := ledgerPromptsBuild([]string{"-contributor", promptsAuthor})
+	if err == nil {
+		t.Fatal("a build with no reachable crown-jewel list succeeded — §6.3's sweep is mandatory")
+	}
+	for _, want := range []string{"platform checkout", "-terms", "mandatory"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("the refusal does not carry %q:\n%s", want, err)
+		}
+	}
+}
+
+// ---- carlos ledger prompts publish (Plan 4, Task 9) ----
+
+// promptsConsole is a stateful fake of the three ledger doors a prompts
+// publish touches, for as many apps as a test names. It stores every blob it
+// is posted, serves the entries door out of what it has actually been
+// appended, and records the ORDER of every write — which is the only way
+// "blobs first, every one, then the manifest blob, then the append" can be
+// asserted rather than assumed.
+//
+// It counts EVERY request, including the ones it does not route, so a test can
+// assert that a refusal happened before anything was dialed at all.
+type promptsConsole struct {
+	t          *testing.T
+	url        string
+	requests   int
+	order      []string // "blob:<sha256>" / "append", in the order the doors saw them
+	blobs      map[string][]byte
+	appends    map[string][]json.RawMessage // per APP: a blob namespace and a chain belong to one app
+	blobStatus int                          // non-zero: answer every blob POST with this status
+	blobBody   string                       // ... and this body
+}
+
+// appended is one app's chain, in append order.
+func (c *promptsConsole) appended(app string) []json.RawMessage { return c.appends[app] }
+
+// promptsEntriesResponse is one entries-door page carrying a single entry
+// whose payload is raw — the head a second publish reads back to decide
+// whether anything changed.
+func promptsEntriesResponse(raw json.RawMessage) map[string]any {
+	return map[string]any{
+		"entries": []map[string]any{{
+			"key":    "ledgers/" + apiTestAccount + "/platform/prompts/entries/x.json",
+			"sha256": strings.Repeat("a", 64),
+			"entry": map[string]any{
+				"schema": 1, "ledger": prompts.LedgerName, "writer": "vicky@keymail.dev",
+				"ts": "2026-08-04T00:00:00Z", "payload": raw,
+				"prev_key": "", "prev_sha256": "",
+			},
+		}},
+		"next": nil, "count": 1,
+	}
+}
+
+func newPromptsConsole(t *testing.T, apps ...string) *promptsConsole {
+	t.Helper()
+	if len(apps) == 0 {
+		apps = []string{"platform"}
+	}
+	c := &promptsConsole{t: t, blobs: map[string][]byte{}, appends: map[string][]json.RawMessage{}}
+	mux := http.NewServeMux()
+	for _, app := range apps {
+		app := app
+		base := "/api/cli/apps/" + apiTestAccount + "/" + app + "/ledgers/" + prompts.LedgerName
+		mux.HandleFunc("GET "+base+"/entries", func(w http.ResponseWriter, r *http.Request) {
+			chain := c.appends[app]
+			if len(chain) == 0 {
+				// An unwritten chain is genesis, not a failure.
+				http.NotFound(w, r)
+				return
+			}
+			json.NewEncoder(w).Encode(promptsEntriesResponse(chain[len(chain)-1]))
+		})
+		mux.HandleFunc("POST "+base+"/blobs", func(w http.ResponseWriter, r *http.Request) {
+			body, err := io.ReadAll(r.Body)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			sha := ledger.SHA256Hex(body)
+			c.order = append(c.order, "blob:"+sha)
+			if c.blobStatus != 0 {
+				w.WriteHeader(c.blobStatus)
+				io.WriteString(w, c.blobBody)
+				return
+			}
+			c.blobs[sha] = body
+			json.NewEncoder(w).Encode(map[string]string{"sha256": sha})
+		})
+		mux.HandleFunc("POST "+base+"/append", func(w http.ResponseWriter, r *http.Request) {
+			c.order = append(c.order, "append")
+			var in struct {
+				Payload json.RawMessage `json:"payload"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+				t.Error(err)
+				return
+			}
+			c.appends[app] = append(c.appends[app], in.Payload)
+			json.NewEncoder(w).Encode(map[string]any{"count": len(c.appends[app]), "sha256": strings.Repeat("c", 64)})
+		})
+	}
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c.requests++
+		mux.ServeHTTP(w, r)
+	}))
+	t.Cleanup(ts.Close)
+	c.url = ts.URL
+
+	useTempCredentials(t)
+	clearDeploymentEnv(t)
+	loginTo(t, ts.URL, "vicky@keymail.dev")
+	return c
+}
+
+// writes reports the door-order slice since index from — how every ordering
+// assertion below reads one publish's writes out of a whole test's history.
+func (c *promptsConsole) writes(from int) []string { return c.order[from:] }
+
+// readPromptsManifest reads the promoted corpus's manifest — the name → sha
+// map a publish's upload set is diffed against.
+func readPromptsManifest(t *testing.T, storeDir string) prompts.Manifest {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join(storeDir, promptsSlug, "build", prompts.ManifestFile))
+	if err != nil {
+		t.Fatalf("reading the promoted manifest: %v", err)
+	}
+	var m prompts.Manifest
+	if err := json.Unmarshal(raw, &m); err != nil {
+		t.Fatalf("decoding the promoted manifest: %v", err)
+	}
+	return m
+}
+
+// promptsBuilt runs one build over root's transcripts and fails the test if it
+// refuses — every publish test starts from a corpus, and a build that broke is
+// not a publish result worth reading.
+func promptsBuilt(t *testing.T, terms string) {
+	t.Helper()
+	if err := ledgerPromptsBuild([]string{"-contributor", promptsAuthor, "-terms", terms}); err != nil {
+		t.Fatalf("build: %v", err)
+	}
+}
+
+func promptsPublishArgs(extra ...string) []string {
+	return append([]string{"-app", "platform", "-account", apiTestAccount, "-yes"}, extra...)
+}
+
+// TestPromptsPublishRequiresApp: -app names the chain this corpus goes on and
+// has no safe default. The refusal must come before anything else — there are
+// deliberately no credentials in this test, so a publish that resolved a
+// console session would log.Fatal the whole test binary rather than fail here.
+func TestPromptsPublishRequiresApp(t *testing.T) {
+	promptsEnv(t)
+	captureStdout(t)
+
+	err := ledgerPromptsPublish([]string{"-account", apiTestAccount, "-yes"})
+	if err == nil || !strings.Contains(err.Error(), "-app") {
+		t.Fatalf("publish with no -app returned %v, want a usage refusal naming -app", err)
+	}
+}
+
+// TestPromptsPublishRefusesWithoutABuild: the publish never builds (ruling
+// 11). A machine with no promoted corpus is not an error — it is a machine
+// that has not run the offline verb yet — so this exits 0 naming the verb that
+// would fix it, and dials nothing.
+func TestPromptsPublishRefusesWithoutABuild(t *testing.T) {
+	_, root := promptsEnv(t)
+	promptsDefaultSession(t, root, promptsSessionA)
+	terms := promptsCleanTerms(t)
+	c := newPromptsConsole(t)
+	buf := captureStdout(t)
+
+	const want = "nothing to publish — run carlos ledger prompts build first"
+	if err := ledgerPromptsPublish(promptsPublishArgs()); err != nil {
+		t.Fatalf("publish on a machine with no registry state: %v — that is a normal state, not a fault", err)
+	}
+	if !strings.Contains(buf.String(), want) {
+		t.Fatalf("stdout = %q, want %q", buf.String(), want)
+	}
+
+	// A -dry-run build writes state.json and the caches but promotes nothing,
+	// so this is the other half of "no built corpus": state exists, a live
+	// build does not.
+	buf.Reset()
+	if err := ledgerPromptsBuild([]string{"-contributor", promptsAuthor, "-terms", terms, "-dry-run"}); err != nil {
+		t.Fatalf("dry-run build: %v", err)
+	}
+	buf.Reset()
+	if err := ledgerPromptsPublish(promptsPublishArgs()); err != nil {
+		t.Fatalf("publish after a dry-run build: %v", err)
+	}
+	if !strings.Contains(buf.String(), want) {
+		t.Fatalf("stdout = %q, want %q", buf.String(), want)
+	}
+	if c.requests != 0 {
+		t.Fatalf("the console saw %d request(s); a publish with nothing to publish must dial nothing", c.requests)
+	}
+}
+
+// TestPromptsPublishReVerifiesBeforeDialing: the gate is on the bytes going
+// up, not on bytes that passed an hour ago (ruling 11). A corpus hand-edited
+// after a clean build must refuse — before a console session is resolved, and
+// without echoing the planted secret into the terminal.
+func TestPromptsPublishReVerifiesBeforeDialing(t *testing.T) {
+	storeDir, root := promptsEnv(t)
+	promptsDefaultSession(t, root, promptsSessionA)
+	terms := promptsCleanTerms(t)
+	captureStdout(t)
+	promptsBuilt(t, terms)
+
+	c := newPromptsConsole(t)
+
+	// The live corpus, edited by hand after the build passed its own scan.
+	live := filepath.Join(storeDir, promptsSlug, "build", promptsSessionA+".jsonl")
+	raw, err := os.ReadFile(live)
+	if err != nil {
+		t.Fatal(err)
+	}
+	planted := fmt.Sprintf("{\"n\":99,\"role\":\"user\",\"ts\":\"2026-08-03T10:00:00Z\",\"text\":%q}\n", "token "+promptsBlindSpotToken)
+	if err := os.WriteFile(live, append(raw, []byte(planted)...), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	err = ledgerPromptsPublish(promptsPublishArgs())
+	if err == nil {
+		t.Fatal("publish accepted a corpus with a planted secret — the second leakscan pass is the one that catches a hand-edited corpus")
+	}
+	if c.requests != 0 {
+		t.Fatalf("the console saw %d request(s); the re-scan must refuse BEFORE anything is dialed", c.requests)
+	}
+	if strings.Contains(err.Error(), promptsBlindSpotToken) {
+		t.Fatalf("the refusal echoed the planted secret into the terminal:\n%s", err)
+	}
+	if !strings.Contains(err.Error(), "entropy") {
+		t.Fatalf("the refusal does not name the rule that fired:\n%s", err)
+	}
+}
+
+// TestPromptsPublishUnchangedManifestAppendsNothing: the operator's real
+// sequence is build → publish → BUILD AGAIN → publish, and the second publish
+// must append nothing. The rebuild is the point: Task 8 took the wall clock
+// out of the manifest so that a rebuild over an unchanged tree produces an
+// identical sha, and a test that re-published one build's frozen output would
+// pass even if it had not. The clock is deliberately NOT pinned here.
+func TestPromptsPublishUnchangedManifestAppendsNothing(t *testing.T) {
+	storeDir, root := promptsEnv(t)
+	promptsDefaultSession(t, root, promptsSessionA)
+	terms := promptsCleanTerms(t)
+	c := newPromptsConsole(t)
+	buf := captureStdout(t)
+
+	promptsBuilt(t, terms)
+	first := promptsManifestSHA(t, storeDir)
+	if err := ledgerPromptsPublish(promptsPublishArgs()); err != nil {
+		t.Fatalf("first publish: %v", err)
+	}
+	if len(c.appended("platform")) != 1 {
+		t.Fatalf("the first publish appended %d entries, want 1", len(c.appended("platform")))
+	}
+	mark := len(c.order)
+
+	promptsBuilt(t, terms)
+	if second := promptsManifestSHA(t, storeDir); second != first {
+		t.Fatalf("a rebuild over an unchanged tree moved the manifest sha (%s → %s) — the publish short-circuit is unreachable if it does", first[:12], second[:12])
+	}
+
+	buf.Reset()
+	if err := ledgerPromptsPublish(promptsPublishArgs()); err != nil {
+		t.Fatalf("second publish: %v", err)
+	}
+	if want := "prompts unchanged (manifest " + first[:12] + ") — nothing appended"; !strings.Contains(buf.String(), want) {
+		t.Fatalf("stdout = %q, want %q", buf.String(), want)
+	}
+	if got := c.writes(mark); len(got) != 0 {
+		t.Fatalf("the second publish wrote %v, want nothing — no blob, no append", got)
+	}
+}
+
+// TestPromptsPublishSkipsAlreadyUploadedBlobs: a blob is content-addressed, so
+// "already uploaded" is exactly "same sha". A second publish after a rebuild
+// that added one session must upload the new material and not the old.
+func TestPromptsPublishSkipsAlreadyUploadedBlobs(t *testing.T) {
+	storeDir, root := promptsEnv(t)
+	promptsDefaultSession(t, root, promptsSessionA)
+	terms := promptsCleanTerms(t)
+	c := newPromptsConsole(t)
+	buf := captureStdout(t)
+
+	promptsBuilt(t, terms)
+	firstManifest := readPromptsManifest(t, storeDir)
+	sessionASHA := firstManifest.Files[promptsSessionA+".jsonl"]
+	if sessionASHA == "" {
+		t.Fatalf("the first build's manifest has no row for session A: %v", firstManifest.Files)
+	}
+	if err := ledgerPromptsPublish(promptsPublishArgs()); err != nil {
+		t.Fatalf("first publish: %v", err)
+	}
+	mark := len(c.order)
+
+	// Session B's own content: two sessions with identical bytes would produce
+	// ONE blob (content addressing), and this test would be asserting nothing.
+	writePromptsSession(t, root, promptsSessionB,
+		promptsUserLine("2026-08-04T09:14:02Z", "add the publish verb"),
+		promptsAssistantLine("2026-08-04T09:14:31Z", promptsReply(), "Edit"),
+	)
+	promptsBuilt(t, terms)
+	second := readPromptsManifest(t, storeDir)
+	if second.Files[promptsSessionA+".jsonl"] != sessionASHA {
+		t.Fatal("session A's blob changed across the rebuild — this test can prove nothing about skipping")
+	}
+
+	buf.Reset()
+	if err := ledgerPromptsPublish(promptsPublishArgs()); err != nil {
+		t.Fatalf("second publish: %v", err)
+	}
+	for _, w := range c.writes(mark) {
+		if w == "blob:"+sessionASHA {
+			t.Fatal("the second publish re-uploaded session A's unchanged blob")
+		}
+	}
+	if !strings.Contains(buf.String(), "blob:"+second.Files[promptsSessionB+".jsonl"]) &&
+		!containsBlobWrite(c.writes(mark), second.Files[promptsSessionB+".jsonl"]) {
+		t.Fatalf("the second publish did not upload session B's new blob; writes = %v", c.writes(mark))
+	}
+	// The line says what it is about to spend, and it must be honest about
+	// both numbers: k of n, not n of n.
+	if !strings.Contains(buf.String(), "uploading ") {
+		t.Fatalf("stdout = %q, want the uploading line", buf.String())
+	}
+	k, n := promptsUploadCounts(t, buf.String())
+	if k >= n {
+		t.Fatalf("uploading %d of %d blobs — a rebuild that changed one session must skip the rest", k, n)
+	}
+}
+
+func containsBlobWrite(writes []string, sha string) bool {
+	for _, w := range writes {
+		if w == "blob:"+sha {
+			return true
+		}
+	}
+	return false
+}
+
+// promptsUploadCounts reads "uploading <k> of <n> blobs" back off stdout.
+func promptsUploadCounts(t *testing.T, out string) (int, int) {
+	t.Helper()
+	m := regexp.MustCompile(`uploading (\d+) of (\d+) blobs`).FindStringSubmatch(out)
+	if m == nil {
+		t.Fatalf("stdout = %q, want an \"uploading <k> of <n> blobs\" line", out)
+	}
+	k, _ := strconv.Atoi(m[1])
+	n, _ := strconv.Atoi(m[2])
+	return k, n
+}
+
+// TestPromptsPublishUploadsManifestBeforeAppending: the manifest is the object
+// the chain commits to, so it goes up LAST of the blobs and before the append
+// — an entry naming a manifest that is not stored is the one failure the chain
+// cannot survive.
+func TestPromptsPublishUploadsManifestBeforeAppending(t *testing.T) {
+	storeDir, root := promptsEnv(t)
+	promptsDefaultSession(t, root, promptsSessionA)
+	terms := promptsCleanTerms(t)
+	c := newPromptsConsole(t)
+	captureStdout(t)
+
+	promptsBuilt(t, terms)
+	manifestSHA := promptsManifestSHA(t, storeDir)
+	if err := ledgerPromptsPublish(promptsPublishArgs()); err != nil {
+		t.Fatalf("publish: %v", err)
+	}
+
+	writes := c.writes(0)
+	if len(writes) < 2 || writes[len(writes)-1] != "append" {
+		t.Fatalf("writes = %v, want the append last", writes)
+	}
+	if got := writes[len(writes)-2]; got != "blob:"+manifestSHA {
+		t.Fatalf("the write before the append was %q, want the manifest blob %q", got, "blob:"+manifestSHA)
+	}
+	if _, ok := c.blobs[manifestSHA]; !ok {
+		t.Fatal("the manifest blob never reached the door")
+	}
+}
+
+// TestPromptsPublishAppendsAfterEveryBlob: every object the manifest names is
+// stored before the chain commits to the manifest. A partial publish leaves
+// orphan blobs — harmless, unreferenced and content-addressed — never an entry
+// pointing at nothing.
+func TestPromptsPublishAppendsAfterEveryBlob(t *testing.T) {
+	storeDir, root := promptsEnv(t)
+	promptsDefaultSession(t, root, promptsSessionA)
+	promptsDefaultSession(t, root, promptsSessionB)
+	terms := promptsCleanTerms(t)
+	c := newPromptsConsole(t)
+	captureStdout(t)
+
+	promptsBuilt(t, terms)
+	m := readPromptsManifest(t, storeDir)
+	if len(m.Files) < 3 {
+		t.Fatalf("the corpus has only %d files; this test needs several to mean anything", len(m.Files))
+	}
+	if err := ledgerPromptsPublish(promptsPublishArgs()); err != nil {
+		t.Fatalf("publish: %v", err)
+	}
+
+	writes := c.writes(0)
+	appendAt := -1
+	for i, w := range writes {
+		if w == "append" {
+			appendAt = i
+		}
+	}
+	if appendAt != len(writes)-1 {
+		t.Fatalf("writes = %v, want exactly one append, last", writes)
+	}
+	for name, sha := range m.Files {
+		if !containsBlobWrite(writes[:appendAt], sha) {
+			t.Fatalf("%s (sha %s) was not uploaded before the append; writes = %v", name, sha[:12], writes)
+		}
+	}
+}
+
+// TestPromptsPublishDryRunSendsNothing: -dry-run reads the chain's head and
+// prints exactly what a real run would spend, and writes nothing at all — no
+// blob, no entry, no publish record.
+func TestPromptsPublishDryRunSendsNothing(t *testing.T) {
+	storeDir, root := promptsEnv(t)
+	promptsDefaultSession(t, root, promptsSessionA)
+	terms := promptsCleanTerms(t)
+	c := newPromptsConsole(t)
+	buf := captureStdout(t)
+
+	promptsBuilt(t, terms)
+	buf.Reset()
+	if err := ledgerPromptsPublish([]string{"-app", "platform", "-account", apiTestAccount, "-dry-run"}); err != nil {
+		t.Fatalf("dry-run publish: %v", err)
+	}
+
+	for _, w := range c.writes(0) {
+		t.Fatalf("-dry-run wrote %q — it must send nothing", w)
+	}
+	if len(c.appended("platform")) != 0 {
+		t.Fatalf("-dry-run appended %d entries", len(c.appended("platform")))
+	}
+	out := buf.String()
+	if !strings.Contains(out, "uploading ") || !strings.Contains(out, "-dry-run") {
+		t.Fatalf("stdout = %q, want the upload line and a -dry-run stop", out)
+	}
+	st, err := store.Open(storeDir, promptsAuthor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub, err := st.Published()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pub.Entries) != 0 {
+		t.Fatalf("-dry-run recorded %d publish entries", len(pub.Entries))
+	}
+}
+
+// TestPromptsPublishConfirmNoSendsNothing: without -yes the verb confirms
+// interactively, and "n" must send nothing. Publication is not recoverable;
+// the confirmation is the last place a contributor can still say no.
+func TestPromptsPublishConfirmNoSendsNothing(t *testing.T) {
+	_, root := promptsEnv(t)
+	promptsDefaultSession(t, root, promptsSessionA)
+	terms := promptsCleanTerms(t)
+	c := newPromptsConsole(t)
+	captureStdout(t)
+	promptsBuilt(t, terms)
+	swapStdin(t, "n\n")
+
+	if err := ledgerPromptsPublish([]string{"-app", "platform", "-account", apiTestAccount}); err != nil {
+		t.Fatalf("answering no is not an error: %v", err)
+	}
+	for _, w := range c.writes(0) {
+		t.Fatalf("answering no still wrote %q", w)
+	}
+}
+
+// TestPromptsPublishRecordsWhatItPublished: published.json is what makes the
+// next publish cheap, and it records the manifest the chain committed to plus
+// the sha of every file this machine put up.
+func TestPromptsPublishRecordsWhatItPublished(t *testing.T) {
+	storeDir, root := promptsEnv(t)
+	promptsDefaultSession(t, root, promptsSessionA)
+	terms := promptsCleanTerms(t)
+	c := newPromptsConsole(t)
+	buf := captureStdout(t)
+
+	promptsBuilt(t, terms)
+	m := readPromptsManifest(t, storeDir)
+	manifestSHA := promptsManifestSHA(t, storeDir)
+	buf.Reset()
+	if err := ledgerPromptsPublish(promptsPublishArgs()); err != nil {
+		t.Fatalf("publish: %v", err)
+	}
+
+	st, err := store.Open(storeDir, promptsAuthor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub, err := st.Published()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pub.Entries) != 1 {
+		t.Fatalf("published.json holds %d entries, want 1", len(pub.Entries))
+	}
+	e := pub.Entries[0]
+	if e.ManifestSHA256 != manifestSHA {
+		t.Fatalf("recorded manifest %q, want %q", e.ManifestSHA256, manifestSHA)
+	}
+	if e.TS == "" {
+		t.Fatal("the record carries no timestamp")
+	}
+	for name, sha := range m.Files {
+		if e.Files[name] != sha {
+			t.Fatalf("recorded %s = %q, want %q", name, e.Files[name], sha)
+		}
+	}
+	// The published payload is what a reader of the chain sees, and it must
+	// carry this corpus's own manifest hash and counts.
+	if len(c.appended("platform")) != 1 {
+		t.Fatalf("the console saw %d appends, want 1", len(c.appended("platform")))
+	}
+	p, err := prompts.ParsePayload(c.appended("platform")[0])
+	if err != nil {
+		t.Fatalf("the appended payload does not validate: %v", err)
+	}
+	idx := readPromptsIndex(t, storeDir)
+	if p.ManifestSHA256 != manifestSHA || p.Sessions != idx.Totals.Sessions || p.Prompts != idx.Totals.Prompts {
+		t.Fatalf("payload = %+v, want manifest %s and the index's own totals %+v", p, manifestSHA[:12], idx.Totals)
+	}
+	want := fmt.Sprintf("published prompts: entry #1 (sha %s), manifest %s", strings.Repeat("c", 64)[:12], manifestSHA[:12])
+	if !strings.Contains(buf.String(), want) {
+		t.Fatalf("stdout = %q, want %q", buf.String(), want)
+	}
+}
+
+// TestPromptsPublishRecordIsScopedToItsTarget: blob storage is per-app, so
+// "already uploaded" is a fact about ONE app's blob namespace. Publishing the
+// same corpus to a second app must upload everything again — skipping there
+// would append an entry naming objects that app has never stored.
+func TestPromptsPublishRecordIsScopedToItsTarget(t *testing.T) {
+	_, root := promptsEnv(t)
+	promptsDefaultSession(t, root, promptsSessionA)
+	terms := promptsCleanTerms(t)
+	newPromptsConsole(t, "platform", "sidecar")
+	buf := captureStdout(t)
+
+	promptsBuilt(t, terms)
+	if err := ledgerPromptsPublish(promptsPublishArgs()); err != nil {
+		t.Fatalf("first publish: %v", err)
+	}
+
+	buf.Reset()
+	if err := ledgerPromptsPublish([]string{"-app", "sidecar", "-account", apiTestAccount, "-yes"}); err != nil {
+		t.Fatalf("publish to a second app: %v", err)
+	}
+	k, n := promptsUploadCounts(t, buf.String())
+	if k != n {
+		t.Fatalf("uploading %d of %d blobs to an app that has never seen this corpus — a skipped blob there is an entry pointing at nothing", k, n)
+	}
+}
+
+// TestPromptsPublishSurfacesBlobCapRefusal: the write door's caps are the
+// authority, and a refusal from it must reach the operator verbatim rather
+// than as a bare status — and must never be followed by an append.
+func TestPromptsPublishSurfacesBlobCapRefusal(t *testing.T) {
+	_, root := promptsEnv(t)
+	promptsDefaultSession(t, root, promptsSessionA)
+	terms := promptsCleanTerms(t)
+	c := newPromptsConsole(t)
+	captureStdout(t)
+
+	promptsBuilt(t, terms)
+	c.blobStatus = http.StatusRequestEntityTooLarge
+	c.blobBody = `{"error":"blob is 5242881 bytes, over the 4194304 byte cap"}`
+
+	err := ledgerPromptsPublish(promptsPublishArgs())
+	if err == nil {
+		t.Fatal("publish succeeded even though every blob upload was refused")
+	}
+	if !strings.Contains(err.Error(), "over the 4194304 byte cap") {
+		t.Fatalf("the door's own refusal did not reach the operator:\n%s", err)
+	}
+	if len(c.appended("platform")) != 0 {
+		t.Fatal("an entry was appended after a blob upload failed — the chain committed to an object that was never stored")
+	}
+}
+
+// TestPromptsPublishRefusesWhenTheCrownJewelListHasChanged: the live case is
+// ordinary workflow, not an adversary — a corpus built on Monday, a new
+// crown-jewel term merged by PR on Wednesday, a publish on Friday. Scanning
+// against TODAY's list is the strong direction, and the honest answer to drift
+// is a rebuild rather than a publish nothing objected to.
+func TestPromptsPublishRefusesWhenTheCrownJewelListHasChanged(t *testing.T) {
+	_, root := promptsEnv(t)
+	promptsDefaultSession(t, root, promptsSessionA)
+	terms := promptsCleanTerms(t)
+	c := newPromptsConsole(t)
+	captureStdout(t)
+	promptsBuilt(t, terms)
+
+	// Wednesday's PR.
+	raw, err := os.ReadFile(terms)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(terms, append(raw, []byte("ZZCROWNDZZ\n")...), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	err = ledgerPromptsPublish(promptsPublishArgs())
+	if err == nil {
+		t.Fatal("publish accepted a corpus scanned against an older crown-jewel list")
+	}
+	for _, want := range []string{"changed since this corpus was built", terms, "carlos ledger prompts build"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("the refusal does not carry %q:\n%s", want, err)
+		}
+	}
+	if c.requests != 0 {
+		t.Fatalf("the console saw %d request(s); drift is caught before anything is dialed", c.requests)
+	}
+}
+
+// TestPromptsPublishRescanUsesTheBuildsLiteralSet: the publish-time scan runs
+// with the build's own configuration, so the three classes no pattern rule can
+// stand in for — the personal budget, the sentinels, the crown-jewel terms —
+// are live at the LAST gate too. The planted string is deliberately one no
+// pattern rule can see, which the test asserts rather than assumes.
+func TestPromptsPublishRescanUsesTheBuildsLiteralSet(t *testing.T) {
+	storeDir, root := promptsEnv(t)
+	promptsDefaultSession(t, root, promptsSessionA)
+	terms := promptsCleanTerms(t)
+	personal := filepath.Join(t.TempDir(), "prompts-personal.txt")
+	const secret = "the cottage on quarry lane"
+	if err := os.WriteFile(personal, []byte(secret+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c := newPromptsConsole(t)
+	captureStdout(t)
+	if err := ledgerPromptsBuild([]string{"-contributor", promptsAuthor, "-terms", terms, "-personal", personal}); err != nil {
+		t.Fatalf("build: %v", err)
+	}
+
+	live := filepath.Join(storeDir, promptsSlug, "build", promptsSessionA+".jsonl")
+	raw, err := os.ReadFile(live)
+	if err != nil {
+		t.Fatal(err)
+	}
+	planted := fmt.Sprintf("{\"n\":99,\"role\":\"user\",\"ts\":\"2026-08-03T10:00:00Z\",\"text\":%q}\n", "meet me at "+secret)
+	body := append(raw, []byte(planted)...)
+	if err := os.WriteFile(live, body, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// The load-bearing half: with no literal set, this corpus passes. Only the
+	// build's recorded personal budget catches it.
+	if hits := leakscan.Scan(leakscan.Config{}, promptsSessionA+".jsonl", body); len(hits) != 0 {
+		t.Fatalf("a pattern rule already catches the planted string (%v) — this test would pass without the literal set and prove nothing", hits)
+	}
+
+	err = ledgerPromptsPublish(promptsPublishArgs())
+	if err == nil {
+		t.Fatal("publish accepted a corpus carrying a personal-budget string")
+	}
+	if !strings.Contains(err.Error(), "literal") {
+		t.Fatalf("the refusal does not name the literal rule — the publish scanned with an empty literal set:\n%s", err)
+	}
+	if strings.Contains(err.Error(), secret) {
+		t.Fatalf("the refusal echoed the contributor's own personal string:\n%s", err)
+	}
+	if c.requests != 0 {
+		t.Fatalf("the console saw %d request(s)", c.requests)
+	}
+}
+
+// TestPromptsPublishRefusesACorpusWithNoRecordedInputs: a corpus built before
+// the record existed cannot be re-scanned with the rules it was built under,
+// and the publish will not quietly scan with a weaker configuration instead.
+func TestPromptsPublishRefusesACorpusWithNoRecordedInputs(t *testing.T) {
+	storeDir, root := promptsEnv(t)
+	promptsDefaultSession(t, root, promptsSessionA)
+	terms := promptsCleanTerms(t)
+	c := newPromptsConsole(t)
+	captureStdout(t)
+	promptsBuilt(t, terms)
+	if err := os.Remove(filepath.Join(storeDir, promptsSlug, "build-inputs.json")); err != nil {
+		t.Fatal(err)
+	}
+
+	err := ledgerPromptsPublish(promptsPublishArgs())
+	if err == nil {
+		t.Fatal("publish accepted a corpus with no recorded build inputs")
+	}
+	for _, want := range []string{"predates the recorded build inputs", "carlos ledger prompts build"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("the refusal does not carry %q:\n%s", want, err)
+		}
+	}
+	if c.requests != 0 {
+		t.Fatalf("the console saw %d request(s)", c.requests)
+	}
+}
+
+// TestPromptsPublishNamesWhoseCorpusItIs: -dry-run and -yes both skip the
+// confirmation line, so the review path the runbook sends an operator down
+// must say which contributor, machine and slug are about to go public.
+func TestPromptsPublishNamesWhoseCorpusItIs(t *testing.T) {
+	_, root := promptsEnv(t)
+	promptsDefaultSession(t, root, promptsSessionA)
+	terms := promptsCleanTerms(t)
+	newPromptsConsole(t)
+	buf := captureStdout(t)
+	promptsBuilt(t, terms)
+
+	buf.Reset()
+	if err := ledgerPromptsPublish([]string{"-app", "platform", "-account", apiTestAccount, "-dry-run"}); err != nil {
+		t.Fatalf("dry-run publish: %v", err)
+	}
+	for _, want := range []string{"slug: " + promptsSlug, "contributor: " + promptsAuthor, "source: "} {
+		if !strings.Contains(buf.String(), want) {
+			t.Fatalf("stdout = %q, want %q", buf.String(), want)
+		}
+	}
+}
+
+// TestPromptsPublishNamesWhatItWasScannedAgainst: the counts below say what the
+// rules FOUND; these lines say what the rules WERE. Without them, "built on
+// Monday with no -personal, budget written on Tuesday, published on Wednesday"
+// publishes a corpus with zero personal redactions and nothing objects — and
+// because the table suppresses a zero `personal` row, a forgotten flag and a
+// budget that matched nothing render identically at the last human gate.
+func TestPromptsPublishNamesWhatItWasScannedAgainst(t *testing.T) {
+	_, root := promptsEnv(t)
+	promptsDefaultSession(t, root, promptsSessionA)
+	terms := promptsCleanTerms(t)
+	newPromptsConsole(t)
+	buf := captureStdout(t)
+	promptsBuilt(t, terms) // deliberately no -personal
+
+	buf.Reset()
+	if err := ledgerPromptsPublish([]string{"-app", "platform", "-account", apiTestAccount, "-dry-run"}); err != nil {
+		t.Fatalf("dry-run publish: %v", err)
+	}
+	// A build with no budget must SAY so, in words that separate the empty rule
+	// set from a rule set that fired zero times.
+	for _, want := range []string{
+		"personal budget: none",
+		"a zero personal count is an empty rule set and not a budget that matched nothing",
+		"crown-jewel terms: " + terms,
+		"sweep threshold: 3",
+	} {
+		if !strings.Contains(buf.String(), want) {
+			t.Fatalf("stdout = %q, want %q", buf.String(), want)
+		}
+	}
+
+	// And a build WITH one names the file, so an operator can see it is the one
+	// they meant.
+	personal := filepath.Join(t.TempDir(), "prompts-personal.txt")
+	if err := os.WriteFile(personal, []byte("ZZBUDGETZZ\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := ledgerPromptsBuild([]string{"-contributor", promptsAuthor, "-terms", terms, "-personal", personal}); err != nil {
+		t.Fatalf("build with a budget: %v", err)
+	}
+	buf.Reset()
+	if err := ledgerPromptsPublish([]string{"-app", "platform", "-account", apiTestAccount, "-dry-run"}); err != nil {
+		t.Fatalf("dry-run publish: %v", err)
+	}
+	if !strings.Contains(buf.String(), "personal budget: "+personal) {
+		t.Fatalf("stdout = %q, want the recorded budget path", buf.String())
+	}
+}
+
+// TestPromptsPublishSurvivesACorruptPublishRecord: published.json is an
+// optimisation and never a source of truth, so one this verb cannot read costs
+// re-uploaded bandwidth and a warning — not a publish that will not run.
+func TestPromptsPublishSurvivesACorruptPublishRecord(t *testing.T) {
+	storeDir, root := promptsEnv(t)
+	promptsDefaultSession(t, root, promptsSessionA)
+	terms := promptsCleanTerms(t)
+	c := newPromptsConsole(t)
+	buf := captureStdout(t)
+	promptsBuilt(t, terms)
+	if err := os.WriteFile(filepath.Join(storeDir, promptsSlug, "published.json"), []byte("{not json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	buf.Reset()
+	if err := ledgerPromptsPublish(promptsPublishArgs()); err != nil {
+		t.Fatalf("a corrupt publish record blocked the publish: %v", err)
+	}
+	if !strings.Contains(buf.String(), "warning:") {
+		t.Fatalf("stdout = %q, want the warning that the record was ignored", buf.String())
+	}
+	if len(c.appended("platform")) != 1 {
+		t.Fatalf("the entry did not land: %d appends", len(c.appended("platform")))
+	}
+}
+
+// TestLedgerUsageListsPromptsPublish: the usage text is a verb's only
+// discovery surface, and the one networked prompts verb is the one an operator
+// most needs to find deliberately.
+func TestLedgerUsageListsPromptsPublish(t *testing.T) {
+	if !strings.Contains(ledgerUsage, "prompts publish -app") {
+		t.Fatalf("ledgerUsage does not list the prompts publish sub-verb:\n%s", ledgerUsage)
+	}
+	if !strings.Contains(promptsLedgerUsage, "publish -app") {
+		t.Fatalf("promptsLedgerUsage does not list publish:\n%s", promptsLedgerUsage)
 	}
 }

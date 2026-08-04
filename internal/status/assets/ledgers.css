@@ -420,3 +420,139 @@ footer.page-footer code {
   overflow-wrap: anywhere;
 }
 footer.page-footer p + p { margin-top: 0.6rem; }
+
+/* Prompts. A working record of a person's own sessions, so the page is quiet
+   and dense: rows rather than cards, the honesty block and the redaction strip
+   before anything a reader could mistake for content, and a marker styled just
+   loudly enough that a redaction can never be read as prose. Nothing here
+   fetches or draws anything — a prompt can contain an image URL, and it stays
+   text like every other published value on these pages. */
+
+/* The published reasons, one per category. A definition list rather than a
+   table: the terms are short, the sentences are not, and on a phone the pair
+   reads better stacked than squeezed into two columns. */
+dl.why {
+  margin: 1rem 0;
+  font-size: 0.85rem;
+  border-left: 2px solid var(--rule);
+  padding-left: 0.85rem;
+}
+dl.why dt {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.78rem;
+  font-weight: 600;
+  color: var(--accent);
+  margin-top: 0.5rem;
+}
+dl.why dd { color: var(--muted); overflow-wrap: anywhere; }
+
+.ps-rows { display: flex; flex-direction: column; }
+.ps-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.3rem 0.9rem;
+  padding: 0.7rem 0;
+  border-bottom: 1px solid var(--rule);
+  font-size: 0.9rem;
+}
+.ps-date {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.8rem;
+  font-weight: 600;
+  min-width: 12rem;
+}
+.ps-count {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.78rem;
+  color: var(--muted);
+}
+
+/* The summary line takes the full width of the row so a sentence wraps under
+   itself rather than pushing the counts off a phone. */
+.ps-summary { flex-basis: 100%; overflow-wrap: anywhere; }
+
+/* Which of the two a reader is looking at — a machine-written summary or the
+   first thing the human typed — set as a quiet tag in front of it. */
+.ps-kind {
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  font-size: 0.7rem;
+  font-weight: 600;
+  color: var(--muted);
+  margin-right: 0.15rem;
+}
+.ps-none { flex-basis: 100%; color: var(--muted); font-size: 0.8rem; }
+
+/* A tombstone. Bordered in the warn colour and unfilled: it is not an error —
+   the row is doing exactly what the ledger promises — but it must be
+   impossible to mistake for a session whose content is published. */
+.ps-withheld { border-left: 3px solid var(--warn); padding-left: 0.7rem; }
+.chip-withheld {
+  background: none;
+  border: 1px solid var(--warn);
+  color: var(--warn);
+  font-weight: 500;
+}
+.ps-reason {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.78rem;
+  color: var(--warn);
+}
+.tombstone-line { border-left-color: var(--warn); font-size: 0.85rem; }
+
+.chip-model { background: var(--accent-soft); color: var(--muted); font-weight: 500; }
+.chip-tool {
+  background: none;
+  border: 1px solid var(--rule);
+  color: var(--muted);
+  font-weight: 500;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.7rem;
+}
+
+/* One session's turns, opened on demand. Indented under the row they belong
+   to, with the human's turns marked by the accent rule and the machine's left
+   plain — the page's one visual claim about who wrote what. */
+.ps-turns { flex-basis: 100%; display: flex; flex-direction: column; gap: 0.5rem; }
+.ps-turns:not(:empty) { margin: 0.6rem 0 0.2rem; }
+.turn {
+  border-left: 2px solid var(--rule);
+  padding: 0.1rem 0 0.1rem 0.85rem;
+}
+.turn-user { border-left-color: var(--accent); }
+.turn-head {
+  font-size: 0.7rem;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--muted);
+}
+.turn-role { font-weight: 600; }
+.turn-text { font-size: 0.88rem; overflow-wrap: anywhere; white-space: pre-wrap; }
+.turn-tools { display: flex; flex-wrap: wrap; gap: 0.3rem; margin-top: 0.25rem; }
+
+/* A redaction, inline. Monospaced and boxed so it reads as a hole in the text
+   rather than as something the person wrote, and titled with the category so
+   hovering says what kind of thing was removed. */
+.redaction {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.8rem;
+  background: var(--accent-soft);
+  border: 1px solid var(--rule);
+  border-radius: 0.3rem;
+  padding: 0 0.25rem;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.omitted,
+.reviewed { color: var(--muted); overflow-wrap: anywhere; }
+
+/* The manifest's logical names, as text. They are the one thing on this page
+   that looks like it should be a link and deliberately is not. */
+.corpus-files {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.72rem;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}

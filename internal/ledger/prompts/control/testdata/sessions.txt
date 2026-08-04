@@ -1,0 +1,14 @@
+# testdata/sessions.txt — a contributor's §6.3 session escape hatches.
+#
+# withhold <id> <reason>  → tombstone: date, prompt count, reason. No content.
+# omit <id>               → not even a tombstone; only the aggregate count.
+# reviewed <id> <note>    → a crown-jewel-flagged session judged safe as
+#                           published; counted publicly as security_reviewed.
+#
+# Every id here is a fixture UUID, not a real transcript.
+
+withhold aaaaaaaa-0000-0000-0000-000000000001 security
+
+omit bbbbbbbb-0000-0000-0000-000000000002
+
+reviewed cccccccc-0000-0000-0000-000000000003 crown-jewel sweep flagged this session; the published prompts name no credential or path, only the fact that a deploy happened

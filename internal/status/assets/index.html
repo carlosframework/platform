@@ -294,6 +294,12 @@
   var LEDGER_NAME_RE = /^[a-z0-9][a-z0-9-]{0,63}$/;
   var LEDGER_SEG_RE = /^[A-Za-z0-9][A-Za-z0-9-]{0,63}$/;
 
+  // MAX_JSON_LINES bounds the line-oriented reading below. A prompt corpus's
+  // <session>.jsonl is one published turn per line and it is a tenant's blob,
+  // so how many lines this page will turn into objects is a number it decides
+  // rather than one the object gets to choose.
+  var MAX_JSON_LINES = 2000;
+
   // fetchJSON is the ONE fetch call site on the ledger page (asserted by
   // TestLedgerPageHasExactlyOneFetchCallSite), which is what makes this
   // check unbypassable: a same-origin absolute path under the ledger branch,
@@ -301,6 +307,15 @@
   // no leading "//", which is another host wearing a path's clothes; no
   // relative path, which would resolve against whichever depth the shell
   // happens to be served at; no query, no fragment.
+  //
+  // `lines` asks for the other shape a published object comes in: NDJSON, one
+  // JSON value per line, which is what a prompt corpus's session file is and
+  // what res.json() cannot read. It is read HERE rather than behind a second
+  // network door, because a second door is a second place to keep the path
+  // check above and the second one is always the one that forgets. The
+  // reading is total on purpose: a line that will not parse, and a line past
+  // the cap, is COUNTED and reported by the caller rather than dropped —
+  // silently losing a turn is the one thing a published record must not do.
   //
   // It decides on the NORMALISED path and then fetches that. Checking the
   // raw string would not be enough: the URL parser resolves percent-encoded
@@ -311,7 +326,7 @@
   // checked and what is asked for. A key out of a chain reaches here only
   // after keyOK has pinned it — this door is the second lock, never the
   // first.
-  function fetchJSON(path) {
+  function fetchJSON(path, lines) {
     if (typeof path !== "string" || path.charAt(0) !== "/" || path.charAt(1) === "/") {
       return Promise.reject(new Error("not a same-origin absolute path"));
     }
@@ -331,7 +346,31 @@
       if (!res.ok) {
         throw new Error(u.pathname + ": " + res.status);
       }
-      return res.json();
+      if (lines !== true) {
+        return res.json();
+      }
+      return res.text().then(function (body) {
+        var out = { rows: [], unread: 0, beyond: 0 };
+        body.split("\n").forEach(function (line) {
+          if (line === "") {
+            return;
+          }
+          // Counted apart from unread on purpose: a line past the cap is one
+          // this page CHOSE not to draw, and a caller that reported it as a
+          // line it could not read would be blaming the corpus for its own
+          // budget.
+          if (out.rows.length >= MAX_JSON_LINES) {
+            out.beyond += 1;
+            return;
+          }
+          try {
+            out.rows.push(JSON.parse(line));
+          } catch (e) {
+            out.unread += 1;
+          }
+        });
+        return out;
+      });
     });
   }
 

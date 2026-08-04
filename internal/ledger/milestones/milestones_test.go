@@ -230,7 +230,14 @@ func TestPendingSkipsSeenIDs(t *testing.T) {
 	}
 }
 
-// ---- SeenIDs (chain dedup) ----
+// ---- CollectID (chain dedup) ----
+//
+// apimode.go no longer walks a chain through a standalone SeenIDs helper —
+// ledgerScan seeds the walk from HEAD's own cursor and calls CollectID
+// directly, so ledger.ScanAll itself is what carries the paging, the
+// maxWalk bound, and the all-or-nothing guarantee. These tests exercise
+// CollectID the same way: through ledger.ScanAll over a fixture EntriesFunc,
+// starting from the zero cursor (the first-accrual case that seed matches).
 
 // fakeEntries builds an EntriesFunc that pages through pages in order,
 // mimicking apiSession.ledgerEntries's page-then-cursor shape.
@@ -265,12 +272,13 @@ func stepWithID(id string) ledger.Step {
 	}
 }
 
-func TestSeenIDsWalksWholeChain(t *testing.T) {
+func TestCollectIDWalksWholeChainAcrossPages(t *testing.T) {
 	pages := [][]ledger.Step{
 		{stepWithID("tag:a/b:v3"), stepWithID("tag:a/b:v2")},
 		{stepWithID("tag:a/b:v1")},
 	}
-	seen, walked, err := SeenIDs(context.Background(), fakeEntries(pages), 10000)
+	seen := map[string]bool{}
+	walked, err := ledger.ScanAll(context.Background(), fakeEntries(pages), ledger.Cursor{}, 10000, CollectID(seen))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -287,13 +295,14 @@ func TestSeenIDsWalksWholeChain(t *testing.T) {
 	}
 }
 
-func TestSeenIDsRefusesEntryWithoutID(t *testing.T) {
+func TestCollectIDRefusesEntryWithoutID(t *testing.T) {
 	bad := ledger.Step{
 		Key: "ledgers/acct/app/milestones/entries/bad.json", SHA256: "x",
 		Entry: ledger.Entry{Payload: json.RawMessage(`{"date":"2026-08-02"}`)},
 	}
 	pages := [][]ledger.Step{{bad}}
-	_, _, err := SeenIDs(context.Background(), fakeEntries(pages), 10000)
+	seen := map[string]bool{}
+	_, err := ledger.ScanAll(context.Background(), fakeEntries(pages), ledger.Cursor{}, 10000, CollectID(seen))
 	if err == nil {
 		t.Fatal("want error for an entry with no id, got nil")
 	}
@@ -302,13 +311,14 @@ func TestSeenIDsRefusesEntryWithoutID(t *testing.T) {
 	}
 }
 
-func TestSeenIDsRefusesOverlongChain(t *testing.T) {
+func TestCollectIDRefusesOverlongChain(t *testing.T) {
 	var page []ledger.Step
 	for i := 0; i < 5; i++ {
 		page = append(page, stepWithID(fmt.Sprintf("tag:a/b:v%d", i)))
 	}
 	pages := [][]ledger.Step{page}
-	_, _, err := SeenIDs(context.Background(), fakeEntries(pages), 3)
+	seen := map[string]bool{}
+	_, err := ledger.ScanAll(context.Background(), fakeEntries(pages), ledger.Cursor{}, 3, CollectID(seen))
 	if err == nil {
 		t.Fatal("want error when the chain exceeds maxWalk, got nil")
 	}
@@ -355,7 +365,7 @@ func TestAccrueIsIdempotentAcrossRuns(t *testing.T) {
 	}
 
 	// Simulate every pending milestone from run 1 having been appended: seen
-	// now has their ids, exactly as SeenIDs would report after re-walking
+	// now has their ids, exactly as CollectID would report after re-walking
 	// the chain.
 	seen := map[string]bool{}
 	for _, m := range pending1 {

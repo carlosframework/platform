@@ -1,0 +1,36 @@
+# Planted secret shapes for TestScanFindsEveryPlantedSecretShape.
+#
+# One per line: <expected rule> | <input string>. Every value is obviously
+# fake — FIXTURE appears in the material and every domain is example.invalid
+# or an unresolvable label. A shape may trip more than one rule; the test
+# asserts the named rule is AMONG the hits, never that it is the only one,
+# because overlapping nets are the point of a deliberately loose verifier.
+#
+# Several of these are BELOW the redactor's own floors on purpose (sk-ant- with
+# 7 tail chars against its {8,}, ghp_ with 12 against its {20,}, a 21-char AKIA
+# against its \b…{16}\b). Those are the shapes a length-anchored rule misses
+# and an unanchored prefix rule does not.
+
+pem | -----BEGIN FIXTURE PRIVATE KEY-----
+pem | -----BEGIN OPENSSH FIXTURE KEY BLOCK-----
+email | fixture-user@example.invalid
+email | fixture-user@internal-mailhost
+api-key-prefix | sk-ant-FIXTURE
+api-key-prefix | AKIAFIXTUREEXAMPLE123
+api-key-prefix | ghp_FIXTUREshort
+api-key-prefix | github_pat_FIXTURE12
+api-key-prefix | xoxb-FIXTURE-1
+api-key-prefix | whsec_FIXTURE
+api-key-prefix | sk_live_FIXTURE
+api-key-prefix | AGE-SECRET-KEY-1FIXTURE
+jwt | eyJmaXh0dXJlSGRy.eyJGSVhUVVJFcGF5.c2lnRklYVFVSRQ
+base64-run | FIXTUREaBcDeF12345678
+entropy | Ab3xK9_qW7zLm2Pv_Rt5Ns8Yc1
+env-secret | TOKEN=hunter2sekritFIXTURE
+url-token | https://example.invalid/x?token=FIXTUREabc1
+kv-secret | {"password": "FIXTUREpw1"}
+auth-header | Authorization: Bearer FIXTUREtok1
+literal | a line mentioning Rushed Sunlight (FIXTURE) in passing
+literal | and one spelling the alias p*ul the FIXTURE alias out loud
+sentinel | a line quoting the FIXTURE sentinel phrase verbatim
+unknown-marker | a forged marker ⟦redacted: not-a-real-category⟧ here

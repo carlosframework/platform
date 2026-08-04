@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"strings"
 	"text/tabwriter"
 	"time"
 
@@ -179,4 +180,56 @@ func Contributors(updatedAt, now time.Time) Line {
 		detail = fmt.Sprintf("updated %dh ago", int(age/time.Hour))
 	}
 	return Line{Ledger: "contributors", State: StateOK, Detail: detail}
+}
+
+// Prompts is §5.3's freshness for the registry: sessions present locally but
+// ABSENT or UNSUMMARISED in the published corpus — closing Eleven's
+// documented gap where a recently published corpus with skipped summaries
+// passed silently because the check only looked at a build timestamp.
+//
+// hasStore is the opt-in gate. §3.3 makes publishing a contributor's own
+// choice, so a machine with no registry state hears NOTHING — the nudge
+// follows that choice and never precedes it (ruling 12). Every failure the
+// caller might hit reading the head entry belongs to StateUnknown, which
+// this function never produces: only the caller knows whether a failure was
+// that kind or a genuine, answerable fact about local/published state.
+//
+// This function is pure and does no I/O: localIDs, publishedIDs and
+// unsummarised are already-resolved facts handed in by the caller, which is
+// what makes it fast (no content read, no redaction pass, no Haiku call) and
+// makes its six wordings exhaustively testable without a filesystem or a
+// console in the picture.
+func Prompts(hasStore bool, localIDs, publishedIDs []string, unsummarised int) Line {
+	if !hasStore {
+		return Line{Ledger: "prompts", State: StateNA,
+			Detail: "this machine has no prompt corpus — publishing is a contributor's own choice"}
+	}
+	if len(localIDs) == 0 {
+		return Line{Ledger: "prompts", State: StateOK, Detail: "no local sessions to publish"}
+	}
+
+	published := make(map[string]bool, len(publishedIDs))
+	for _, id := range publishedIDs {
+		published[id] = true
+	}
+	var unpublished int
+	for _, id := range localIDs {
+		if !published[id] {
+			unpublished++
+		}
+	}
+
+	if unpublished == 0 && unsummarised == 0 {
+		return Line{Ledger: "prompts", State: StateOK,
+			Detail: fmt.Sprintf("%d session(s) published and summarised", len(localIDs))}
+	}
+
+	var clauses []string
+	if unpublished > 0 {
+		clauses = append(clauses, fmt.Sprintf("%d local session(s) not in the published corpus", unpublished))
+	}
+	if unsummarised > 0 {
+		clauses = append(clauses, fmt.Sprintf("%d published session(s) have no summary — rebuild with ANTHROPIC_API_KEY set, then publish", unsummarised))
+	}
+	return Line{Ledger: "prompts", State: StateOwed, Detail: strings.Join(clauses, "; ")}
 }

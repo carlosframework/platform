@@ -235,3 +235,110 @@ func TestContributorsLineReportsAge(t *testing.T) {
 		t.Fatal("genesis detail is empty")
 	}
 }
+
+// ---- Prompts --------------------------------------------------------------
+
+// TestPromptsLineSilentWithoutAStore: §3.3 makes publishing a contributor's
+// own choice — a machine with no registry state gets n/a, never owed, no
+// matter what the (unused) id arguments say.
+func TestPromptsLineSilentWithoutAStore(t *testing.T) {
+	l := Prompts(false, []string{"a", "b"}, nil, 5)
+	if l.Ledger != "prompts" {
+		t.Fatalf("ledger = %q, want prompts", l.Ledger)
+	}
+	if l.State != StateNA {
+		t.Fatalf("state = %q, want n/a", l.State)
+	}
+	want := "this machine has no prompt corpus — publishing is a contributor's own choice"
+	if l.Detail != want {
+		t.Fatalf("detail = %q, want %q", l.Detail, want)
+	}
+}
+
+// TestPromptsLineCleanWhenAllPublishedAndSummarised covers both clean
+// wordings: a store with nothing local yet ("no local sessions to
+// publish"), and a store whose every local session is both published and
+// summarised ("<n> session(s) published and summarised").
+func TestPromptsLineCleanWhenAllPublishedAndSummarised(t *testing.T) {
+	l := Prompts(true, nil, nil, 0)
+	if l.State != StateOK {
+		t.Fatalf("nothing-local state = %q, want ok", l.State)
+	}
+	if want := "no local sessions to publish"; l.Detail != want {
+		t.Fatalf("nothing-local detail = %q, want %q", l.Detail, want)
+	}
+
+	l = Prompts(true, []string{"a", "b"}, []string{"b", "a"}, 0)
+	if l.State != StateOK {
+		t.Fatalf("clean state = %q, want ok: %+v", l.State, l)
+	}
+	if want := "2 session(s) published and summarised"; l.Detail != want {
+		t.Fatalf("clean detail = %q, want %q", l.Detail, want)
+	}
+}
+
+// TestPromptsLineOwedOnUnpublishedSessions: a local session absent from the
+// published corpus is real owed work, named by count.
+func TestPromptsLineOwedOnUnpublishedSessions(t *testing.T) {
+	l := Prompts(true, []string{"a", "b", "c"}, []string{"a"}, 0)
+	if l.State != StateOwed {
+		t.Fatalf("state = %q, want owed: %+v", l.State, l)
+	}
+	want := "2 local session(s) not in the published corpus"
+	if l.Detail != want {
+		t.Fatalf("detail = %q, want %q", l.Detail, want)
+	}
+}
+
+// TestPromptsLineOwedOnUnsummarisedSessions: every local session published,
+// but the corpus carries no Haiku summary for some — the no-key or
+// interrupted-build gap.
+func TestPromptsLineOwedOnUnsummarisedSessions(t *testing.T) {
+	l := Prompts(true, []string{"a"}, []string{"a"}, 1)
+	if l.State != StateOwed {
+		t.Fatalf("state = %q, want owed: %+v", l.State, l)
+	}
+	want := "1 published session(s) have no summary — rebuild with ANTHROPIC_API_KEY set, then publish"
+	if l.Detail != want {
+		t.Fatalf("detail = %q, want %q", l.Detail, want)
+	}
+}
+
+// TestPromptsLineOwedOnBoth: unpublished AND unsummarised at once joins both
+// clauses rather than picking one.
+func TestPromptsLineOwedOnBoth(t *testing.T) {
+	l := Prompts(true, []string{"a", "b"}, []string{"a"}, 1)
+	if l.State != StateOwed {
+		t.Fatalf("state = %q, want owed: %+v", l.State, l)
+	}
+	for _, want := range []string{
+		"1 local session(s) not in the published corpus",
+		"1 published session(s) have no summary — rebuild with ANTHROPIC_API_KEY set, then publish",
+	} {
+		if !strings.Contains(l.Detail, want) {
+			t.Fatalf("detail = %q, want it to contain %q", l.Detail, want)
+		}
+	}
+}
+
+// TestPromptsLineNeverReadsTranscriptContent: the producer is pure and takes
+// only ids and a count — there is no seam for it to read content through,
+// and its output must depend on nothing but set membership and counts, never
+// on what an id or a count "looks like". A crafted id embedding what would
+// be a leak if this function ever inspected bytes must produce EXACTLY the
+// same shape of line as an innocuous one, and the id text itself must never
+// appear verbatim in the detail.
+func TestPromptsLineNeverReadsTranscriptContent(t *testing.T) {
+	suspicious := "sk-live-should-never-be-echoed-0000000000000000"
+	l := Prompts(true, []string{suspicious}, nil, 0)
+	if l.State != StateOwed {
+		t.Fatalf("state = %q, want owed", l.State)
+	}
+	if strings.Contains(l.Detail, suspicious) {
+		t.Fatalf("detail = %q, leaked the id's own text — the producer must reason about ids as opaque, counted values only", l.Detail)
+	}
+	want := "1 local session(s) not in the published corpus"
+	if l.Detail != want {
+		t.Fatalf("detail = %q, want the same count-only wording as any other single unpublished id: %q", l.Detail, want)
+	}
+}
