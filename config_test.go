@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"os"
 	"path/filepath"
 	"strings"
@@ -205,5 +206,59 @@ func TestConfigDefaultIsAuthoritative(t *testing.T) {
 	os.WriteFile(src, []byte(`{`), 0o644)
 	if _, err := f.pick(""); err == nil {
 		t.Fatal("malformed config must be an error, not a skip to the credential")
+	}
+}
+
+// The login chain: flag → CARLOS_CONSOLE → project config → global config →
+// the flagship. Login is the one verb with a built-in landing place; there
+// may be no credential yet, and the flagship is the product answer.
+func TestLoginConsoleChain(t *testing.T) {
+	useTempCredentials(t)
+	home := os.Getenv("HOME")
+	cwd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if got, err := loginConsole(""); err != nil || got != defaultConsole {
+		t.Fatalf("bare loginConsole = %q %v, want the flagship", got, err)
+	}
+	writeConfig(t, home, `{"console": "https://global.example"}`)
+	if got, err := loginConsole(""); err != nil || got != "https://global.example" {
+		t.Fatalf("global config = %q %v", got, err)
+	}
+	writeConfig(t, cwd, `{"console": "https://project.example"}`)
+	if got, err := loginConsole(""); err != nil || got != "https://project.example" {
+		t.Fatalf("project config = %q %v", got, err)
+	}
+	t.Setenv("CARLOS_CONSOLE", "https://env.example")
+	if got, err := loginConsole(""); err != nil || got != "https://env.example" {
+		t.Fatalf("env = %q %v", got, err)
+	}
+	if got, err := loginConsole("https://flag.example"); err != nil || got != "https://flag.example" {
+		t.Fatalf("flag = %q %v", got, err)
+	}
+	// A malformed config fails the login rather than silently logging in
+	// to the flagship.
+	t.Setenv("CARLOS_CONSOLE", "")
+	os.WriteFile(filepath.Join(cwd, ".carlos", "config"), []byte(`{`), 0o644)
+	if _, err := loginConsole(""); err == nil {
+		t.Fatal("malformed config must fail the login, not skip to the flagship")
+	}
+}
+
+// End to end: with a configured default and no -console at all, login goes
+// where the config points.
+func TestAuthLoginUsesConfiguredDefault(t *testing.T) {
+	useTempCredentials(t)
+	fc := newFakeConsole(t)
+	writeConfig(t, os.Getenv("HOME"), `{"console": "`+fc.ts.URL+`"}`)
+	var out bytes.Buffer
+	if err := authLogin(&out, nil); err != nil {
+		t.Fatalf("authLogin via config default: %v\n%s", err, out.String())
+	}
+	f, _ := loadCredentials()
+	if c := f.find(fc.ts.URL); c == nil || c.Token != "cli-token" {
+		t.Fatalf("credential stored = %+v, want one for the configured console", c)
 	}
 }

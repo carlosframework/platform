@@ -558,20 +558,37 @@ func loginDeadline(now time.Time, expiresIn int) time.Time {
 	return now.Add(d)
 }
 
+// loginConsole is login's resolution chain: flag → CARLOS_CONSOLE → the
+// configured default → the flagship. Login alone gets the built-in landing
+// place: there may be no credential yet to pick from, and the flagship is
+// the product answer. Every other verb resolves through pick(), which
+// assumes nothing.
+func loginConsole(flagValue string) (string, error) {
+	base := flagValue
+	if base == "" {
+		base = os.Getenv("CARLOS_CONSOLE")
+	}
+	if base == "" {
+		var err error
+		if base, _, err = configDefault(); err != nil {
+			return "", err
+		}
+	}
+	if base == "" {
+		base = defaultConsole
+	}
+	return normalizeConsole(base)
+}
+
 func authLogin(out io.Writer, args []string) error {
 	fs := flag.NewFlagSet("auth login", flag.ContinueOnError)
 	fs.SetOutput(out)
-	console := fs.String("console", os.Getenv("CARLOS_CONSOLE"), "the console to log in to (https://…)")
+	console := fs.String("console", "", "the console to log in to (default: the configured default, else "+defaultConsole+")")
 	label := fs.String("label", "", "what to call this terminal on the console (default: user@host)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	if *console == "" {
-		return errors.New("which console? pass -console https://platform.carlosframework.com " +
-			"(or set CARLOS_CONSOLE). On a box with no browser, don't log in at all — " +
-			"pass -owner <address> to `carlos accounts create` instead")
-	}
-	base, err := normalizeConsole(*console)
+	base, err := loginConsole(*console)
 	if err != nil {
 		return err
 	}

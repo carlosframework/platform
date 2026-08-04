@@ -340,14 +340,6 @@ func TestAuthLoginDenied(t *testing.T) {
 	}
 }
 
-func TestAuthLoginNeedsAConsole(t *testing.T) {
-	useTempCredentials(t)
-	var out bytes.Buffer
-	if err := authLogin(&out, nil); err == nil || !strings.Contains(err.Error(), "-console") {
-		t.Fatalf("login with no console = %v, want a refusal naming -console", err)
-	}
-}
-
 // A credentials file anyone can read is a credential anyone can steal: the
 // CLI says so rather than pretending it is fine.
 func TestLooseCredentialPermissionsAreReported(t *testing.T) {
