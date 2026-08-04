@@ -59,3 +59,34 @@ func TestMatchAccountsKeepsRole(t *testing.T) {
 		t.Errorf("matchAccounts dropped the role: %+v", got)
 	}
 }
+
+func TestPreferredSeg(t *testing.T) {
+	accts := []Account{
+		{ID: 1, Sqid: "bab", Name: "ops"},
+		{ID: 2, Sqid: "bah", Name: "amadan"},
+		{ID: 3, Sqid: "bad", Name: "amadan"},
+		{ID: 4, Sqid: "baf", Name: "paul@keymail.dev"},
+		{ID: 5, Sqid: "bag", Name: "bah"}, // collides with #2's sqid
+	}
+	cases := []struct {
+		id   int64
+		want string
+	}{
+		{1, "ops"}, // unique slug-shaped name → the name
+		{2, "bah"}, // name shared with #3 → sqid
+		{3, "bad"}, // same
+		{4, "baf"}, // address-named (auto-mint) → sqid
+		{5, "bag"}, // name equals #2's sqid → sqid
+	}
+	for _, c := range cases {
+		var a *Account
+		for i := range accts {
+			if accts[i].ID == c.id {
+				a = &accts[i]
+			}
+		}
+		if got := preferredSeg(accts, a); got != c.want {
+			t.Errorf("preferredSeg(#%d) = %q, want %q", c.id, got, c.want)
+		}
+	}
+}

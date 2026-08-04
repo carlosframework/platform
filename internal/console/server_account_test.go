@@ -85,6 +85,35 @@ func TestLandingRedirectsToLastAccount(t *testing.T) {
 	}
 }
 
+// Landing prefers the readable URL: a viewer whose account has a unique
+// slug-shaped name lands on /a/<name>/, and the page's nav links use it,
+// while its forms keep posting to the sqid path.
+func TestLandingPrefersNameSegment(t *testing.T) {
+	fx := newConsoleFixture(t)
+	fx.setUser("solo@keymail.dev")
+	c := newBrowser(t)
+	signUp(t, fx, c, "code-solo")
+	id := testAccountID()
+	sqid := accountSqid(id)
+	if err := fx.st.CreateAccount(id, sqid, "amadan", "solo@keymail.dev", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if st, _, _ := get(t, c, fx.ts.URL+"/a/"+sqid+"/"); st != http.StatusOK {
+		t.Fatal("visit to set MRU")
+	}
+	st, loc, _ := get(t, c, fx.ts.URL+"/")
+	if st != http.StatusFound || loc != "/a/amadan/" {
+		t.Fatalf("landing = %d -> %q, want 302 -> /a/amadan/", st, loc)
+	}
+	_, _, body := get(t, c, fx.ts.URL+"/a/amadan/")
+	if !strings.Contains(body, `href="/a/amadan/"`) {
+		t.Errorf("nav links should use the name segment")
+	}
+	if !strings.Contains(body, `action="/a/`+sqid+`/`) {
+		t.Errorf("form actions must stay on the sqid path")
+	}
+}
+
 // A user with no memberships at all gets a personal account minted on the
 // spot — with a bucket manifest, so every box materializes the same identity.
 // A name the viewer cannot resolve — someone ELSE's account — answers with

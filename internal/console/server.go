@@ -304,6 +304,7 @@ type page struct {
 	Account  *Account  // the account being viewed
 	Role     string    // the viewer's role in it: owner | member
 	Base     string    // "/a/<sqid>" — what every form on the page posts under
+	Nav      string    // "/a/<name-or-sqid>" — what LINKS use; forms keep posting to Base
 	Accounts []Account // the switcher: every account the viewer belongs to
 	Members  []Account // account home: memberships (Name carries the address)
 	Invites  []Invite  // account home, owners only: pending invitations
@@ -441,7 +442,16 @@ func (s *Server) redirectToCurrentAccount(w http.ResponseWriter, r *http.Request
 		s.renderMessage(w, r, http.StatusInternalServerError, "Error", "Could not open your account. Please try again.")
 		return
 	}
-	http.Redirect(w, r, "/a/"+url.PathEscape(sqid)+"/", code)
+	seg := sqid
+	if accts, err := s.store.AccountsFor(addr); err == nil {
+		for i := range accts {
+			if accts[i].Sqid == sqid {
+				seg = preferredSeg(accts, &accts[i])
+				break
+			}
+		}
+	}
+	http.Redirect(w, r, "/a/"+url.PathEscape(seg)+"/", code)
 }
 
 // currentAccount resolves the three landing cases in order: MRU history (only
@@ -645,6 +655,7 @@ func (s *Server) handleNewAccountForm(w http.ResponseWriter, r *http.Request) {
 		p.Account = a
 		p.Role = a.Role
 		p.Base = "/a/" + url.PathEscape(a.Sqid)
+		p.Nav = "/a/" + url.PathEscape(preferredSeg(p.Accounts, a))
 	}
 	s.render(w, http.StatusOK, "newaccount", p)
 }
@@ -1110,6 +1121,10 @@ func (s *Server) accountPage(w http.ResponseWriter, r *http.Request, addr, raw s
 	if len(p.Accounts) == 0 {
 		p.Accounts = []Account{*acct}
 	}
+	for i := range p.Accounts {
+		p.Accounts[i].Seg = preferredSeg(p.Accounts, &p.Accounts[i])
+	}
+	p.Nav = "/a/" + url.PathEscape(preferredSeg(p.Accounts, acct))
 	return p
 }
 

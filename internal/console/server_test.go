@@ -298,9 +298,11 @@ func TestReturningSignInViaConfirmationLink(t *testing.T) {
 		t.Fatalf("no confirmation link in sealed body: %q", sent.Body)
 	}
 
-	// The link mints a session — once.
-	if status, loc, _ := get(t, c, link); status != http.StatusSeeOther || loc != fx.path("/") {
-		t.Fatalf("confirm = %d -> %q, want 303 -> /apps", status, loc)
+	// The link mints a session — once. Landing prefers the readable segment:
+	// the fixture's only account for paul is named "ops", slug-shaped and
+	// unique for him, so preferredSeg picks the name over fx.sqid ("bab").
+	if status, loc, _ := get(t, c, link); status != http.StatusSeeOther || loc != "/a/ops/" {
+		t.Fatalf("confirm = %d -> %q, want 303 -> /a/ops/", status, loc)
 	}
 	_, _, body = get(t, c, fx.u("/"))
 	if !strings.Contains(body, "kass") {
