@@ -915,11 +915,16 @@ func TestAccountsMigrateTakesTheLiveObjects(t *testing.T) {
 	}
 	env := append(os.Environ(),
 		"CARLOS_DEPLOYMENT_DIR="+storeDir,
-		"CARLOS_RELEASE_PUBKEY="+pubB64)
+		"CARLOS_RELEASE_PUBKEY="+pubB64,
+		"HOME="+tmp,
+		"CARLOS_CONSOLE=",
+	)
 	run := func(args ...string) (string, error) {
 		t.Helper()
 		cmd := exec.Command(carlosBin, args...)
 		cmd.Env = env
+		// pick() walks cwd ancestors for .carlos/config, so the subprocess must not run from the real checkout.
+		cmd.Dir = tmp
 		out, err := cmd.CombinedOutput()
 		return string(out), err
 	}
@@ -1069,11 +1074,16 @@ func TestAccountsMigrateConvergesADivergedPointer(t *testing.T) {
 	}
 	env := append(os.Environ(),
 		"CARLOS_DEPLOYMENT_DIR="+storeDir,
-		"CARLOS_RELEASE_PUBKEY="+pubB64)
+		"CARLOS_RELEASE_PUBKEY="+pubB64,
+		"HOME="+tmp,
+		"CARLOS_CONSOLE=",
+	)
 	run := func(args ...string) (string, error) {
 		t.Helper()
 		cmd := exec.Command(carlosBin, args...)
 		cmd.Env = env
+		// pick() walks cwd ancestors for .carlos/config, so the subprocess must not run from the real checkout.
+		cmd.Dir = tmp
 		out, err := cmd.CombinedOutput()
 		return string(out), err
 	}
@@ -1265,11 +1275,16 @@ func TestAccountsMigrateLegacyIntoOps(t *testing.T) {
 	}
 	env := append(os.Environ(),
 		"CARLOS_DEPLOYMENT_DIR="+storeDir,
-		"CARLOS_RELEASE_PUBKEY="+pubB64)
+		"CARLOS_RELEASE_PUBKEY="+pubB64,
+		"HOME="+tmp,
+		"CARLOS_CONSOLE=",
+	)
 	run := func(args ...string) (string, error) {
 		t.Helper()
 		cmd := exec.Command(carlosBin, args...)
 		cmd.Env = env
+		// pick() walks cwd ancestors for .carlos/config, so the subprocess must not run from the real checkout.
+		cmd.Dir = tmp
 		out, err := cmd.CombinedOutput()
 		return string(out), err
 	}
@@ -1433,11 +1448,16 @@ func TestSecretsCLI(t *testing.T) {
 	}
 	storeDir := filepath.Join(tmp, "store")
 	regPath := filepath.Join(tmp, "registry.db")
-	baseEnv := os.Environ()
+	baseEnv := append(os.Environ(),
+		"HOME="+tmp,
+		"CARLOS_CONSOLE=",
+	)
 	run := func(env []string, args ...string) string {
 		t.Helper()
 		cmd := exec.Command(carlosBin, args...)
 		cmd.Env = env
+		// pick() walks cwd ancestors for .carlos/config, so the subprocess must not run from the real checkout.
+		cmd.Dir = tmp
 		out, err := cmd.CombinedOutput()
 		if err != nil {
 			t.Fatalf("carlos %s: %v\n%s", strings.Join(args, " "), err, out)
@@ -2140,6 +2160,7 @@ type routeTestFixture struct {
 	bin      string
 	storeDir string
 	regPath  string
+	tmpDir   string
 	store    release.Store
 	priv     ed25519.PrivateKey
 	pubB64   string
@@ -2169,7 +2190,7 @@ func newRouteTestFixture(t *testing.T) *routeTestFixture {
 	}
 	return &routeTestFixture{
 		t: t, bin: bin, storeDir: storeDir, regPath: filepath.Join(tmp, "registry.db"),
-		store: release.NewDirStore(storeDir), priv: priv, pubB64: pubB64,
+		tmpDir: tmp, store: release.NewDirStore(storeDir), priv: priv, pubB64: pubB64,
 	}
 }
 
@@ -2180,6 +2201,8 @@ func (f *routeTestFixture) run(env []string, args ...string) (string, error) {
 	f.t.Helper()
 	cmd := exec.Command(f.bin, args...)
 	cmd.Env = env
+	// pick() walks cwd ancestors for .carlos/config, so the subprocess must not run from the real checkout.
+	cmd.Dir = f.tmpDir
 	out, err := cmd.CombinedOutput()
 	return string(out), err
 }
@@ -2187,7 +2210,10 @@ func (f *routeTestFixture) run(env []string, args ...string) (string, error) {
 func (f *routeTestFixture) fullEnv() []string {
 	return append(os.Environ(),
 		"CARLOS_DEPLOYMENT_DIR="+f.storeDir,
-		"CARLOS_RELEASE_PUBKEY="+f.pubB64)
+		"CARLOS_RELEASE_PUBKEY="+f.pubB64,
+		"HOME="+f.tmpDir,
+		"CARLOS_CONSOLE=",
+	)
 }
 
 func (f *routeTestFixture) ship(acct, app, version string) {
