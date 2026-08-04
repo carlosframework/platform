@@ -116,9 +116,18 @@ type Totals struct {
 // Index is <slug>/index.json: the session list, the published reason for every
 // category, and the honesty note. `why` ships here rather than in the viewer
 // because a redaction whose reason lives inside a binary is not published.
+//
+// There is NO generated_at here, and that absence is load-bearing: index.json
+// is a content-addressed BLOB, so a wall clock inside it makes every rebuild a
+// new sha for a corpus that has not changed — a manifest that names a different
+// index, a chain entry that commits to a different manifest, and a fresh pair
+// of blobs uploaded into a versioned bucket with no delete verb, once per
+// build, forever. The corpus's timestamp of record is the CHAIN ENTRY's ts,
+// which is signed, ordered, and already exactly the thing a reader wants: when
+// this corpus was published. See Manifest for the same absence and the same
+// reason.
 type Index struct {
 	Schema       int               `json:"schema"`
-	GeneratedAt  string            `json:"generated_at"`
 	Source       string            `json:"source"`
 	Contributor  string            `json:"contributor"`
 	Slug         string            `json:"slug"`
@@ -132,9 +141,16 @@ type Index struct {
 // Manifest is the corpus manifest BLOB — the object the chain commits to.
 // Files maps logical name → sha256; the name is rendered as TEXT by the page
 // and never becomes part of a URL (ruling 2).
+//
+// Clock-free, for Index's reason and one more: `carlos ledger prompts publish`
+// short-circuits on "the head entry's manifest_sha256 equals this corpus's".
+// A wall clock in here makes that comparison structurally incapable of ever
+// being true — every build would move the sha, every publish would append, and
+// an append-only chain would fill with entries recording that nothing changed.
+// The Payload keeps its generated_at: it is a per-publish row, not a hashed
+// object, and nothing is content-addressed by it.
 type Manifest struct {
 	Schema      int               `json:"schema"`
-	GeneratedAt string            `json:"generated_at"`
 	Contributor string            `json:"contributor"`
 	Slug        string            `json:"slug"`
 	Source      string            `json:"source"`
@@ -192,18 +208,47 @@ type BuildOpts struct {
 	Controls    map[string]control.Control
 	CrownJewels []string
 	Threshold   int
-	Sentinels   []string
-	Summariser  Summariser // nil ⇒ no-key fallback
-	Now         func() time.Time
+	// Sentinels are the CLAUDE.local.md phrases the §6.2 chain blanks whole and
+	// leakscan re-checks by literal. It is EMPTY from every caller in this
+	// tree today: `carlos ledger prompts build` has no -sentinels flag, because
+	// the plan's flag set does not name one. Two consequences worth knowing
+	// rather than discovering. The structural claude-local-md rule still runs
+	// (it matches the harness's own "Contents of ...CLAUDE.local.md" block
+	// shape, which needs no configuration), but the SENTINEL half of §6.2 rule
+	// 1 — a phrase from that file resurfacing in prose somewhere else — and
+	// leakscan's sentinel rule are both production-dead. The operator's route
+	// to the same protection is -personal: it redacts a narrower span (the
+	// matched text, not the whole containing string) and, unlike a sentinel,
+	// its count publishes. A later plan adding -sentinels is the fix; nothing
+	// here silently pretends the field is wired.
+	Sentinels []string
 
-	// DryRun builds, scans and reports, and writes NOTHING outside the staging
-	// directory: no retained session, no summary or gist cache entry, and no
-	// promotion. It exists because `carlos ledger prompts build -dry-run` is
-	// the step the runbook tells an operator to read the corpus at, and a
-	// "preview" that had already replaced the live corpus — or that had
-	// spent a first run's Haiku budget into a cache the operator then decided
-	// against — would not be one. The scan still runs: a dry run that skipped
-	// §6.5 would report a corpus nobody had checked.
+	// NameCrownJewels permits a scan refusal to print the crown-jewel term it
+	// matched, verbatim. True only for the repo's committed, PR-reviewed term
+	// list, where the term is already public to everyone who can read the
+	// refusal and naming it is what turns a correct fail-closed stop into an
+	// actionable one. A caller-supplied list is the CONTRIBUTOR's, may hold
+	// their own strings, and is masked instead — a terminal is a place output
+	// gets pasted.
+	NameCrownJewels bool
+
+	Summariser Summariser // nil ⇒ no-key fallback
+	Now        func() time.Time
+
+	// DryRun builds, scans and reports without changing WHAT this machine has
+	// built: no retained session and no promotion, so the live corpus a publish
+	// would upload is exactly as it was. It exists because `carlos ledger
+	// prompts build -dry-run` is the step the runbook tells an operator to read
+	// the corpus at, and a "preview" that had already replaced the live corpus
+	// would not be one.
+	//
+	// Two things a dry run still does, both deliberate. It SCANS: a preview
+	// that skipped §6.5 would report a corpus nobody had checked. And it writes
+	// the summary and gist CACHES: the API budget is spent when the request
+	// goes out, so discarding the answer costs money and buys nothing, and a
+	// runbook that says "dry-run first" would otherwise charge for every
+	// summary twice. The line is "skip the writes that change what is built;
+	// keep the write that only changes what it costs."
 	DryRun bool
 }
 

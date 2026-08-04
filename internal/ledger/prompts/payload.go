@@ -127,7 +127,13 @@ func ParsePayload(raw json.RawMessage) (Payload, error) {
 // buildPayload derives the chain entry from the manifest the corpus produced.
 // It carries the manifest's HASH and aggregate counts, and deliberately no
 // blob key and no file name (ruling 6).
-func buildPayload(m Manifest, sha string, bytes int, redacted map[string]int) Payload {
+//
+// generatedAt arrives as an argument rather than off the manifest, because the
+// manifest is a hashed object and deliberately carries no clock (see its doc).
+// The payload is the one place a build's wall clock still publishes, and it is
+// safe there: a chain entry is written once per publish and nothing is
+// content-addressed by it.
+func buildPayload(m Manifest, sha string, bytes int, redacted map[string]int, generatedAt string) Payload {
 	return Payload{
 		Kind:             LedgerName,
 		Slug:             m.Slug,
@@ -144,6 +150,6 @@ func buildPayload(m Manifest, sha string, bytes int, redacted map[string]int) Pa
 		Withheld:         m.Totals.Withheld,
 		Omitted:          m.Totals.Omitted,
 		SecurityReviewed: m.Totals.SecurityReviewed,
-		GeneratedAt:      m.GeneratedAt,
+		GeneratedAt:      generatedAt,
 	}
 }

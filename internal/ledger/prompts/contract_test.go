@@ -19,6 +19,11 @@ import (
 // blob KEY and no file NAME anywhere in it (ruling 6). The page builds every
 // key from its own URL plus a sha out of the manifest, so a payload can never
 // steer a reader's browser at another object.
+//
+// generated_at is HERE and in neither hashed document. A chain entry is written
+// once per publish, so a clock in it costs nothing; a clock inside index.json
+// or the manifest would re-address both blobs on every rebuild of an unchanged
+// corpus. TestManifestAndIndexCarryNoClock pins the other half of that.
 var allowedPayloadKeys = []string{
 	"kind", "slug", "contributor", "source", "manifest_sha256",
 	"files", "bytes", "sessions", "prompts", "summarised",

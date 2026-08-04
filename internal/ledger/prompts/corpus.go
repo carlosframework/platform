@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/carlosframework/platform/internal/ledger/prompts/control"
 	"github.com/carlosframework/platform/internal/ledger/prompts/leakscan"
@@ -168,10 +169,19 @@ func (b *builder) run(ctx context.Context) (*BuildResult, error) {
 	// Written back with the LIVE keys only. store prunes nothing itself, so a
 	// grown session's stale "<id>:<turns>" entry is dropped by being left out
 	// of the map that replaces the file.
-	if !b.opts.DryRun {
-		if err := b.st.SaveSummaries(b.summaries); err != nil {
-			return nil, err
-		}
+	//
+	// This write happens under DryRun TOO, and that is the one deliberate
+	// exception to "a dry run writes nothing outside staging". The budget is
+	// spent the moment the request goes out; throwing the ANSWER away is
+	// strictly more expensive than keeping it, and it would make the runbook's
+	// own dry-run-first sequence pay for every summary twice — which is exactly
+	// what -max-calls exists to stop. The rule the exception follows: skip the
+	// writes that change WHAT is built (the retained session, the promotion);
+	// keep the write that only changes what it COSTS. Nothing about a cached
+	// summary publishes it — a session later withheld publishes a tombstone
+	// whatever the cache holds.
+	if err := b.st.SaveSummaries(b.summaries); err != nil {
+		return nil, err
 	}
 
 	sortRows(b.rows)
@@ -208,7 +218,7 @@ func (b *builder) run(ctx context.Context) (*BuildResult, error) {
 	return &BuildResult{
 		Index:    b.index(),
 		Manifest: b.staged,
-		Payload:  buildPayload(b.staged, stage.shas[ManifestFile], stage.bytes(), b.redacted),
+		Payload:  buildPayload(b.staged, stage.shas[ManifestFile], stage.bytes(), b.redacted, b.generatedAt),
 		Dir:      dir,
 		New:      b.newIDs,
 	}, nil
@@ -572,10 +582,9 @@ func (b *builder) gists(ctx context.Context, id string, turns []transcript.Turn,
 		}
 	}
 	// Written back with the live keys only, for the same reason the summary
-	// cache is: a gist for a turn no longer in the session is dead weight.
-	if b.opts.DryRun {
-		return nil
-	}
+	// cache is: a gist for a turn no longer in the session is dead weight. It
+	// is written under DryRun as well — see SaveSummaries above for why a
+	// preview keeps what it has already paid for.
 	return b.st.SaveGists(id, live)
 }
 
@@ -739,7 +748,6 @@ func (b *builder) index() Index {
 	}
 	return Index{
 		Schema:       Schema,
-		GeneratedAt:  b.generatedAt,
 		Source:       b.opts.Source,
 		Contributor:  b.opts.Contributor,
 		Slug:         b.st.Slug,
@@ -756,7 +764,6 @@ func (b *builder) manifest(s *staging) Manifest {
 	delete(files, ManifestFile)
 	return Manifest{
 		Schema:      Schema,
-		GeneratedAt: b.generatedAt,
 		Contributor: b.opts.Contributor,
 		Slug:        b.st.Slug,
 		Source:      b.opts.Source,
@@ -777,7 +784,7 @@ func (b *builder) verify(s *staging) error {
 	if len(hits) == 0 {
 		return nil
 	}
-	return leakErr(hits, s, b.opts.CrownJewels)
+	return leakErr(hits, s, b.opts.CrownJewels, b.opts.NameCrownJewels)
 }
 
 // leakConfig builds the scanner's literal set. Three things go in, and each
@@ -832,6 +839,9 @@ const dispositions = "Add one line per session to the sessions file, then build 
 	"  withhold <id> <personal-safety|security|third-party|beyond-intent>   publish a tombstone: date, prompt count and reason, no content\n" +
 	"  omit <id>                                                            publish nothing at all; only the omitted count moves\n" +
 	"  reviewed <id> <note>                                                 publish it; the count publishes too, as security_reviewed\n" +
+	"To get the lines to review rather than typing the ids out by hand:\n" +
+	"  carlos ledger prompts sweep -sessions <file> >> <file>\n" +
+	"which prints only the flags that file does not already dispose of, so it appends nothing once every one is reviewed.\n" +
 	"There is no --force: over-withholding is recoverable, publication is not (§6)."
 
 // scanRemedies is what the SCAN refusal ends with, and it is deliberately NOT
@@ -852,7 +862,10 @@ const scanRemedies = "Only two things clear this, and `reviewed` is not one of t
 // into a terminal is its own leak — and then, when the cause is a crown-jewel
 // term, it names the term and the three dispositions. Without that an operator
 // reads a correct fail-closed refusal as the tool being broken.
-func leakErr(hits []leakscan.Hit, s *staging, crownJewels []string) error {
+//
+// nameThem is BuildOpts.NameCrownJewels: verbatim for the repo's reviewed list,
+// masked for a caller-supplied one.
+func leakErr(hits []leakscan.Hit, s *staging, crownJewels []string, nameThem bool) error {
 	var b strings.Builder
 	fmt.Fprintf(&b, "prompts: the post-build scan found %d finding(s) in the staged corpus, so NOTHING was promoted (§6.5). Staging is left at %s for inspection:\n", len(hits), s.dir)
 	for _, h := range hits {
@@ -861,7 +874,14 @@ func leakErr(hits []leakscan.Hit, s *staging, crownJewels []string) error {
 	if found := crownJewelHits(hits, s, crownJewels); len(found) > 0 {
 		b.WriteString("\nThis is the crown-jewel term list matching PUBLISHED material, not a bug:\n")
 		for _, f := range found {
-			fmt.Fprintf(&b, "  %q appears in %s\n", f.term, f.file)
+			term := f.term
+			if !nameThem {
+				// A custom term list is the contributor's own file. The mask
+				// keeps the refusal actionable — a term's shape and length are
+				// enough to recognise your own entry — without printing it.
+				term = maskTerm(term)
+			}
+			fmt.Fprintf(&b, "  %q appears in %s\n", term, f.file)
 		}
 		b.WriteString(scanRemedies)
 	}
@@ -870,15 +890,39 @@ func leakErr(hits []leakscan.Hit, s *staging, crownJewels []string) error {
 
 type crownHit struct{ term, file string }
 
+// maskTerm renders a term by character CLASS — the same Aa0. convention
+// leakscan masks its own excerpts with, deliberately, so one masked string in a
+// refusal reads the same as another. It is duplicated rather than exported from
+// leakscan because leakscan's is about an excerpt of a corpus and this is about
+// an entry in a caller's file: same rendering, different subject, and tying
+// them together would make one package's display choice the other's contract.
+func maskTerm(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		switch {
+		case unicode.IsUpper(r):
+			b.WriteByte('A')
+		case unicode.IsLower(r):
+			b.WriteByte('a')
+		case unicode.IsDigit(r):
+			b.WriteByte('0')
+		default:
+			b.WriteByte('.')
+		}
+	}
+	return b.String()
+}
+
 // crownJewelHits recovers WHICH crown-jewel term tripped a literal hit. The
 // scanner masks its excerpts by design, so the term has to be found again
 // here — over the staged bytes this build produced, with the term list a
 // PR-reviewed file in this repo already publishes. Naming it in the
 // contributor's own terminal costs nothing and saves the build.
 //
-// Personal-budget literals are deliberately NOT named: they are the
+// Personal-budget literals are deliberately NOT named at all: they are the
 // contributor's own strings, they are already known to whoever wrote them, and
-// a terminal is a place output gets pasted.
+// a terminal is a place output gets pasted. A caller-supplied crown-jewel list
+// is the same kind of file, which is why it is masked rather than quoted.
 func crownJewelHits(hits []leakscan.Hit, s *staging, crownJewels []string) []crownHit {
 	if len(crownJewels) == 0 {
 		return nil

@@ -5173,3 +5173,129 @@ func TestPromptsBuildSecondRunAddsOnlyNewSessions(t *testing.T) {
 		t.Fatalf("the third build made %d calls in total, want %d — only the new session should have been paid for", fake.calls(), 2*afterFirst)
 	}
 }
+
+// TestPromptsBuildDryRunStillScans: §6.5 is not a promotion-time check, it is a
+// build-time one, and -dry-run is a build. The staged bytes an operator is
+// about to read by hand — and the ones a later real build would promote — must
+// have passed the scanner before the table claims anything about them.
+//
+// This exists because the property was true only by STRUCTURE: the scan sits
+// before the promote inside BuildCorpus, so a refactor that moved verify into
+// the !DryRun branch would be a silent hole with every other test still green.
+func TestPromptsBuildDryRunStillScans(t *testing.T) {
+	storeDir, root := promptsEnv(t)
+	writePromptsSession(t, root, promptsSessionA,
+		promptsUserLine("2026-08-03T09:14:02Z", "try "+promptsBlindSpotToken+" next"),
+	)
+	terms := promptsCleanTerms(t)
+
+	buf := captureStdout(t)
+	err := ledgerPromptsBuild([]string{"-contributor", promptsAuthor, "-terms", terms, "-dry-run"})
+	if err == nil {
+		t.Fatal("-dry-run reported a corpus the scanner had never seen")
+	}
+	if !strings.Contains(err.Error(), "entropy") {
+		t.Fatalf("the dry run's refusal does not name the rule that tripped:\n%s", err)
+	}
+	if promptsBuildPromoted(storeDir) {
+		t.Fatal("-dry-run promoted a corpus")
+	}
+	// A refused dry run prints no table: the numbers would describe a corpus
+	// that is not allowed to exist.
+	if out := buf.String(); strings.Contains(out, "-dry-run:") {
+		t.Fatalf("stdout = %q, want no dry-run summary for a corpus that failed the scan", out)
+	}
+}
+
+// TestPromptsBuildDryRunKeepsWhatItPaidFor: the runbook says dry-run first,
+// then build. If the dry run discarded its summary cache, that sequence would
+// buy every summary twice and -max-calls would be measuring the wrong number.
+// The rule the exception follows: a dry run skips the writes that change WHAT
+// is built, and keeps the write that only changes what it COSTS.
+func TestPromptsBuildDryRunKeepsWhatItPaidFor(t *testing.T) {
+	storeDir, root := promptsEnv(t)
+	promptsDefaultSession(t, root, promptsSessionA)
+	terms := promptsCleanTerms(t)
+	captureStdout(t)
+
+	fake := &countingSummariser{}
+	usePromptsSummariser(t, fake)
+
+	args := []string{"-contributor", promptsAuthor, "-terms", terms}
+	if err := ledgerPromptsBuild(append(append([]string{}, args...), "-dry-run")); err != nil {
+		t.Fatalf("dry-run build: %v", err)
+	}
+	spent := fake.calls()
+	if spent == 0 {
+		t.Fatal("the dry run made no summariser calls — the fixture is not exercising the seam")
+	}
+
+	if err := ledgerPromptsBuild(args); err != nil {
+		t.Fatalf("build: %v", err)
+	}
+	if fake.calls() != spent {
+		t.Fatalf("the build after a dry run made %d further call(s) — the dry run's spend must carry", fake.calls()-spent)
+	}
+	if idx := readPromptsIndex(t, storeDir); idx.Totals.Summarised != 1 {
+		t.Fatalf("summarised = %d, want the dry run's cached line in the promoted corpus", idx.Totals.Summarised)
+	}
+}
+
+// TestPromptsSweepRefusesAMissingTranscriptRoot: sweep is the FIRST prompts
+// command a new contributor runs, so it is the one that most needs the
+// actionable wording. The guard lives in the shared resolver rather than beside
+// build's caller precisely so this verb cannot be the one that misses it.
+func TestPromptsSweepRefusesAMissingTranscriptRoot(t *testing.T) {
+	_, root := promptsEnv(t)
+	terms := promptsCleanTerms(t)
+	missing := filepath.Join(root, "not-a-transcript-root")
+	captureStdout(t)
+
+	err := ledgerPromptsSweep([]string{"-terms", terms, "-transcripts", missing})
+	if err == nil {
+		t.Fatal("the sweep accepted a transcript root that does not exist")
+	}
+	for _, want := range []string{missing, "-transcripts", "CLAUDE_PROJECTS_DIR"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("the refusal does not mention %q — a raw walk error names a path the operator never typed and no way to fix it:\n%s", want, err)
+		}
+	}
+}
+
+// TestPromptsBuildRefusesANegativeMaxCalls: 0 means no cap, so a negative
+// budget would read as one and silently make every summary call.
+func TestPromptsBuildRefusesANegativeMaxCalls(t *testing.T) {
+	_, root := promptsEnv(t)
+	promptsDefaultSession(t, root, promptsSessionA)
+	terms := promptsCleanTerms(t)
+	captureStdout(t)
+
+	err := ledgerPromptsBuild([]string{"-contributor", promptsAuthor, "-terms", terms, "-max-calls", "-1"})
+	if err == nil || !strings.Contains(err.Error(), "-max-calls") {
+		t.Fatalf("a negative -max-calls was accepted (err = %v)", err)
+	}
+}
+
+// TestPromptsMissingTermsFileNamesTheRemedy: the default -terms path is
+// repo-relative, so the usual cause of this failure is a working directory
+// outside a platform checkout. Naming the file back to the operator, which is
+// what an earlier draft did, is the one thing that cannot help.
+func TestPromptsMissingTermsFileNamesTheRemedy(t *testing.T) {
+	_, root := promptsEnv(t)
+	promptsDefaultSession(t, root, promptsSessionA)
+	// t.Chdir, not os.Chdir with a cleanup: it restores the directory itself and
+	// refuses outright in a parallel test, which is the failure mode a
+	// hand-rolled chdir hides until some unrelated test starts failing.
+	t.Chdir(t.TempDir())
+	captureStdout(t)
+
+	err := ledgerPromptsBuild([]string{"-contributor", promptsAuthor})
+	if err == nil {
+		t.Fatal("a build with no reachable crown-jewel list succeeded — §6.3's sweep is mandatory")
+	}
+	for _, want := range []string{"platform checkout", "-terms", "mandatory"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("the refusal does not carry %q:\n%s", want, err)
+		}
+	}
+}

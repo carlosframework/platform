@@ -2850,10 +2850,20 @@ func ledgerPromptsBuild(args []string) error {
 		}
 	}
 
+	if *maxCalls < 0 {
+		return fmt.Errorf("-max-calls %d is negative — 0 means no cap, and a negative budget would silently read as one", *maxCalls)
+	}
+
 	dir, err := store.DefaultDir()
 	if err != nil {
 		return err
 	}
+	// RESOLVING the contributor is step 1; CREATING the store is not. This read
+	// is what makes "-contributor is required on a first build" a step-1
+	// refusal, and store.Contributor mutates nothing — so a run that is about
+	// to fail on a malformed control file fails without having permanently
+	// recorded a typo'd -contributor in state.json, which store.Open would then
+	// refuse to let the operator correct.
 	name := strings.TrimSpace(*contributor)
 	if name == "" {
 		recorded, cerr := store.Contributor(dir)
@@ -2865,11 +2875,7 @@ func ledgerPromptsBuild(args []string) error {
 		}
 		name = recorded
 	}
-	st, err := store.Open(dir, name)
-	if err != nil {
-		return err
-	}
-	fmt.Fprintf(stdout, "source: %s\ncontributor: %s (slug %s)\n", src, name, st.Slug)
+	fmt.Fprintf(stdout, "source: %s\ncontributor: %s\n", src, name)
 
 	// Step 2 — every control file, parsed, before a transcript is opened.
 	personal, err := readPromptsPersonal(*personalPath)
@@ -2888,13 +2894,15 @@ func ledgerPromptsBuild(args []string) error {
 	if err != nil {
 		return err
 	}
-	// A stat, not a read — and it earns its place here because "no such file or
-	// directory" against a path the operator never typed is the least
-	// actionable failure this verb has.
-	if fi, serr := os.Stat(root); serr != nil || !fi.IsDir() {
-		return fmt.Errorf("no transcript directory at %s — point -transcripts at this machine's ~/.claude/projects, or set $CLAUDE_PROJECTS_DIR", root)
-	}
 
+	// Only now is anything created on disk. A -contributor that drifts from the
+	// recorded one is store.Open's hard error, never a second empty corpus
+	// beside the real one.
+	st, err := store.Open(dir, name)
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(stdout, "slug: %s\n", st.Slug)
 	// Steps 3-5, all inside BuildCorpus: the sweep and its undisposed refusal
 	// come before any content is read, and the post-build scan comes before
 	// anything is promoted.
@@ -2914,10 +2922,14 @@ func ledgerPromptsBuild(args []string) error {
 		Personal:    personal,
 		Controls:    ctl,
 		CrownJewels: terms,
-		Threshold:   *threshold,
-		Summariser:  summariser,
-		Now:         promptsNow,
-		DryRun:      *dryRun,
+		// Naming a crown-jewel term back to the operator is safe only when the
+		// list is the repo's own reviewed, committed file. A custom -terms list
+		// is the contributor's, may hold their own strings, and is masked.
+		NameCrownJewels: *termsPath == defaultCrownJewelsFile,
+		Threshold:       *threshold,
+		Summariser:      summariser,
+		Now:             promptsNow,
+		DryRun:          *dryRun,
 	})
 	if err != nil {
 		return err
@@ -3087,12 +3099,28 @@ func promptsRebuildLine(fs *flag.FlagSet, contributor string) string {
 	return strings.Join(parts, " ")
 }
 
-// promptsTranscriptRoot resolves -transcripts, else this machine's default.
+// promptsTranscriptRoot resolves -transcripts (else this machine's default) AND
+// checks the directory is there, because both prompts verbs need both and the
+// guard belongs with the resolution rather than beside one caller.
+//
+// The stat is the whole point of the pairing: the sweep is the FIRST command a
+// new contributor runs, and the raw walk error it would otherwise surface names
+// a path the operator never typed and no way to fix it. It is a stat, not a
+// read, so it does not violate the build's parse-control-files-before-touching-
+// transcripts ordering — the caller still runs this after the control files
+// have parsed.
 func promptsTranscriptRoot(flagValue string) (string, error) {
-	if strings.TrimSpace(flagValue) != "" {
-		return flagValue, nil
+	root := strings.TrimSpace(flagValue)
+	if root == "" {
+		var err error
+		if root, err = transcript.DefaultRoot(); err != nil {
+			return "", err
+		}
 	}
-	return transcript.DefaultRoot()
+	if fi, err := os.Stat(root); err != nil || !fi.IsDir() {
+		return "", fmt.Errorf("no transcript directory at %s — point -transcripts at this machine's ~/.claude/projects, or set $CLAUDE_PROJECTS_DIR", root)
+	}
+	return root, nil
 }
 
 // promptsSessionPaths is Discover filtered to files whose basename is actually
@@ -3131,12 +3159,18 @@ var promptsSessionIDRe = regexp.MustCompile(`^(?:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f
 func readCrownJewels(path string) ([]string, error) {
 	f, err := os.Open(path)
 	if err != nil {
-		return nil, fmt.Errorf("crown-jewel term list: %w — §6.3's centralised-service sweep is mandatory, so there is no building without one (the reviewed list is %s)", err, defaultCrownJewelsFile)
+		if path == defaultCrownJewelsFile {
+			// The default is repo-relative, so the overwhelmingly likely cause
+			// is a working directory outside a platform checkout — and naming
+			// the file the operator already knows is missing is no help at all.
+			return nil, fmt.Errorf("no crown-jewel term list at %s — run this from a platform checkout, or pass -terms <path to %s>. §6.3's centralised-service sweep is mandatory, so there is no building without one", path, defaultCrownJewelsFile)
+		}
+		return nil, fmt.Errorf("crown-jewel term list %s: %w — §6.3's centralised-service sweep is mandatory, so there is no building without one", path, err)
 	}
 	defer f.Close()
 	terms, err := control.ParseTerms(f)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("crown-jewel term list %s: %w", path, err)
 	}
 	if len(terms) == 0 {
 		return nil, fmt.Errorf("%s holds no terms — an empty list would silently disable both §6.3's mandatory sweep and the post-build scanner's literal check", path)
@@ -3158,7 +3192,10 @@ func readPromptsSessions(path string) (map[string]control.Control, error) {
 	defer f.Close()
 	ctl, err := control.ParseSessions(f)
 	if err != nil {
-		return nil, err
+		// The parser numbers the line; only this layer knows the file. A
+		// contributor with more than one sessions file (per-machine, or a
+		// staging copy mid-review) otherwise gets a line number and no file.
+		return nil, fmt.Errorf("sessions file %s: %w", path, err)
 	}
 	return ctl, nil
 }
@@ -3174,7 +3211,11 @@ func readPromptsPersonal(path string) (control.Personal, error) {
 		return control.Personal{}, fmt.Errorf("personal budget file: %w", err)
 	}
 	defer f.Close()
-	return control.ParsePersonal(f)
+	p, err := control.ParsePersonal(f)
+	if err != nil {
+		return control.Personal{}, fmt.Errorf("personal budget file %s: %w", path, err)
+	}
+	return p, nil
 }
 
 // ---- carlos ledger check ----

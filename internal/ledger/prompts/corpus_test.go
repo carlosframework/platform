@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/carlosframework/platform/internal/ledger/prompts/control"
 	"github.com/carlosframework/platform/internal/ledger/prompts/leakscan"
@@ -241,7 +242,8 @@ func TestBuildPromotesNothingOnLeakscanHit(t *testing.T) {
 	)
 	o := testOpts(root)
 	o.CrownJewels = []string{"ship-app.sh"}
-	o.Threshold = 3 // one term: NOT flagged by the sweep, but still scanned
+	o.NameCrownJewels = true // the repo's own reviewed list: the term is quotable
+	o.Threshold = 3          // one term: NOT flagged by the sweep, but still scanned
 
 	_, err := BuildCorpus(t.Context(), st, o)
 	if err == nil {
@@ -652,8 +654,10 @@ func TestBuildPayloadMatchesTheIndex(t *testing.T) {
 		res.Payload.Redactions != res.Index.Totals.Redactions {
 		t.Fatalf("the payload disagrees with the index: %+v vs %+v", res.Payload, res.Index.Totals)
 	}
-	if res.Payload.GeneratedAt != res.Index.GeneratedAt {
-		t.Fatal("the payload and the index disagree about when the build happened")
+	// The payload is the ONLY published object carrying a build clock; the
+	// index and the manifest are hashed blobs and deliberately carry none.
+	if res.Payload.GeneratedAt == "" {
+		t.Fatal("the payload carries no generated_at — the chain row is where a build's clock publishes")
 	}
 	// The manifest sha the payload carries must be the sha of the manifest
 	// BLOB the corpus actually holds.
@@ -748,7 +752,7 @@ func TestLeakErrNeverEchoesAPersonalEntry(t *testing.T) {
 		t.Fatal(err)
 	}
 	hits := []leakscan.Hit{{Rule: "literal", File: "x.jsonl", Path: "text", Excerpt: "aa.aaaaaa.aaaaaaaa"}}
-	err := leakErr(hits, s, []string{"ship-app.sh"})
+	err := leakErr(hits, s, []string{"ship-app.sh"}, true)
 	msg := err.Error()
 
 	if strings.Contains(msg, "my-secret-nickname") {
@@ -1073,12 +1077,20 @@ func TestSummaryRedactionsAreCounted(t *testing.T) {
 	}
 }
 
-// TestBuildDryRunWritesNothingButStaging: DryRun is what makes `carlos ledger
+// TestBuildDryRunChangesNothingItBuilt: DryRun is what makes `carlos ledger
 // prompts build -dry-run` a preview rather than a fait accompli. It still
 // redacts, still stages and still SCANS — a dry run that skipped §6.5 would
-// report a corpus nobody had checked — and it writes nothing else: no retained
-// session, no summary or gist cache entry, and no promotion.
-func TestBuildDryRunWritesNothingButStaging(t *testing.T) {
+// report a corpus nobody had checked — and it changes nothing about what this
+// machine has built: no retained session, no promotion.
+//
+// It DOES write the summary and gist caches, which is why this test asserts
+// their presence rather than their absence. An earlier draft suppressed them
+// and asserted the cache was empty, which read as tidy and was the expensive
+// mistake: the API budget is spent when the request goes out, so a dry run that
+// discarded its answers made the runbook's own dry-run-then-build sequence pay
+// for every summary twice and quietly defeated -max-calls. Nothing about a
+// cached summary publishes it.
+func TestBuildDryRunChangesNothingItBuilt(t *testing.T) {
 	root := t.TempDir()
 	st := newStore(t)
 	defaultSession(t, root, sessionOne)
@@ -1108,14 +1120,121 @@ func TestBuildDryRunWritesNothingButStaging(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(cached) != 0 {
-		t.Fatalf("a dry run wrote %d summary cache entries — a first run's Haiku spend must not survive a preview the operator then decides against", len(cached))
+	if len(cached) == 0 {
+		t.Fatal("a dry run threw its summary cache away — the call was already paid for, so the next build would buy the same answer again")
 	}
 
-	// And the very next real build is a first build in every way that matters.
+	// The very next real build still treats the session as new (nothing was
+	// retained) and must not re-pay for the summary the dry run already bought.
 	o.DryRun = false
+	fake := o.Summariser.(*fakeSummariser)
+	spent := fake.sessionCalls
 	real := mustBuild(t, st, o)
 	if len(real.New) != 1 || real.New[0] != sessionOne {
 		t.Fatalf("the real build saw New = %v, want the session the dry run previewed", real.New)
+	}
+	if fake.sessionCalls != spent {
+		t.Fatalf("the build after a dry run made %d further session call(s) — the dry run's spend must carry", fake.sessionCalls-spent)
+	}
+	if real.Index.Totals.Summarised != 1 {
+		t.Fatalf("summarised = %d after a dry run then a build, want the cached line carried into the promoted corpus", real.Index.Totals.Summarised)
+	}
+}
+
+// TestPromptsBuildIsByteIdenticalAcrossTheClock is TestBuildIsDeterministic's
+// harder half. That test freezes the clock and proves the build has no other
+// source of nondeterminism; this one ADVANCES the clock a minute between two
+// builds over an unchanged tree and requires the manifest sha not to move.
+//
+// It is the assertion the whole no-clock-in-a-hashed-document rule exists for.
+// With a generated_at inside index.json and the manifest, an unchanged corpus
+// re-addresses both blobs on every rebuild — so `carlos ledger prompts publish`
+// can never take its "manifest unchanged, nothing appended" branch, and every
+// no-op build uploads a fresh index and manifest into a versioned bucket that
+// has no delete verb. Freezing the clock would hide exactly that.
+func TestPromptsBuildIsByteIdenticalAcrossTheClock(t *testing.T) {
+	root := t.TempDir()
+	defaultSession(t, root, sessionOne)
+	st := newStore(t)
+
+	at := time.Date(2026, 8, 4, 12, 0, 0, 0, time.UTC)
+	o := testOpts(root)
+	o.Now = func() time.Time { return at }
+	first := mustBuild(t, st, o)
+	firstFiles := stagedFiles(t, first.Dir)
+
+	at = at.Add(time.Minute)
+	second := mustBuild(t, st, o)
+	secondFiles := stagedFiles(t, second.Dir)
+
+	if second.Payload.ManifestSHA256 != first.Payload.ManifestSHA256 {
+		t.Fatalf("a minute on the clock moved the manifest sha (%s then %s) — an unchanged corpus must address the same blobs however long the operator waited between builds",
+			first.Payload.ManifestSHA256, second.Payload.ManifestSHA256)
+	}
+	for name, body := range firstFiles {
+		if secondFiles[name] != body {
+			t.Fatalf("%s is not byte-identical across a clock advance", name)
+		}
+	}
+	// The payload is the one place the clock still shows, and it MUST move:
+	// the chain entry is the corpus's timestamp of record.
+	if second.Payload.GeneratedAt == first.Payload.GeneratedAt {
+		t.Fatal("the payload's generated_at did not move — the chain row is where a build's clock is supposed to publish")
+	}
+}
+
+// TestManifestAndIndexCarryNoClock pins the absence itself, at the JSON level,
+// on the staged bytes. The struct-level absence is easy to undo by hand; this
+// is the test that goes red when someone does.
+func TestManifestAndIndexCarryNoClock(t *testing.T) {
+	root := t.TempDir()
+	defaultSession(t, root, sessionOne)
+	res := mustBuild(t, newStore(t), testOpts(root))
+
+	for _, name := range []string{ManifestFile, IndexFile} {
+		raw, err := os.ReadFile(filepath.Join(res.Dir, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var doc map[string]json.RawMessage
+		mustJSON(t, string(raw), &doc)
+		if _, ok := doc["generated_at"]; ok {
+			t.Fatalf("%s carries a generated_at — it is a content-addressed blob, so a wall clock in it re-addresses the whole corpus on every rebuild and defeats publish's unchanged-manifest short-circuit", name)
+		}
+	}
+}
+
+// TestLeakscanRefusalMasksACallerSuppliedCrownJewelTerm: naming the term back
+// to the operator is what turns a correct fail-closed stop into an actionable
+// one, and it is safe for the repo's committed, PR-reviewed list — everyone who
+// can read the refusal can already read the file. A CALLER-supplied list is a
+// different kind of file: it is the contributor's, it may hold their own
+// strings, and a terminal is a place output gets pasted. So it is masked by
+// character class, which is still enough to recognise your own entry.
+func TestLeakscanRefusalMasksACallerSuppliedCrownJewelTerm(t *testing.T) {
+	root := t.TempDir()
+	writeSession(t, root, sessionOne,
+		userLine("2026-08-03T10:14:02Z", "remember to run ship-app.sh when the tag lands"),
+	)
+	o := testOpts(root)
+	o.CrownJewels = []string{"ship-app.sh"}
+	o.NameCrownJewels = false
+
+	_, err := BuildCorpus(t.Context(), newStore(t), o)
+	if err == nil {
+		t.Fatal("a corpus carrying a crown-jewel term was promoted")
+	}
+	msg := err.Error()
+	if strings.Contains(msg, "ship-app.sh") {
+		t.Fatalf("a caller-supplied term was printed verbatim:\n%s", msg)
+	}
+	if !strings.Contains(msg, `"aaaa.aaa.aa"`) {
+		t.Fatalf("the refusal does not carry the masked term, so the operator cannot tell WHICH of their entries tripped:\n%s", msg)
+	}
+	// Masking must not cost the rest of the refusal.
+	for _, want := range []string{"crown-jewel term list", "withhold", "omit"} {
+		if !strings.Contains(msg, want) {
+			t.Fatalf("the masked refusal lost %q:\n%s", want, msg)
+		}
 	}
 }
