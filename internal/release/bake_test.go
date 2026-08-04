@@ -591,4 +591,19 @@ func TestCorruptClockFailsTowardBakingNotAwayFromIt(t *testing.T) {
 	if fresh.ProductionBake("bab", "kass", nil, true, DefaultHolds, base) {
 		t.Fatal("a fresh box with no clock file baked by default")
 	}
+
+	// A file that EXISTS but can't be read at all (not "did not parse") is
+	// a different os.ReadFile failure mode than os.ErrNotExist — a
+	// directory sitting at the clock path is the easiest way to reproduce
+	// it portably (EISDIR), and review found the first cut of this fix only
+	// tainted the "read OK, parse failed" branch, leaving this one to
+	// silently fail open.
+	dirPath := filepath.Join(t.TempDir(), "clock.json")
+	if err := os.Mkdir(dirPath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	unreadable := LoadFirstSeen(dirPath)
+	if !unreadable.ProductionBake("bab", "kass", nil, true, DefaultHolds, base) {
+		t.Fatal("an unreadable (directory-at-path) clock file did not fail toward baking")
+	}
 }

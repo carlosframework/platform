@@ -24,6 +24,7 @@ package release
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math/rand"
 	"os"
@@ -181,6 +182,12 @@ func LoadFirstSeen(path string) *FirstSeen {
 		if err := json.Unmarshal(raw, st); err != nil {
 			st.tainted = true
 		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		// The file EXISTS but this process could not read it (EACCES,
+		// EISDIR, an I/O error) — a different failure than "no file", and
+		// one this box cannot tell apart from a bucket object it can't
+		// trust either. Same taint, same fail-toward-baking direction.
+		st.tainted = true
 	}
 	if st.Channels == nil {
 		st.Channels = map[string]map[string]time.Time{}
@@ -433,10 +440,13 @@ func (st *FirstSeen) ObserveProduction(acct, app string, flag *ProductionFlag, n
 // baked head to protect.
 func (st *FirstSeen) ProductionBake(acct, app string, flagErr error, hasBakeableHead bool, holds map[string]time.Duration, now time.Time) bool {
 	if st.tainted {
-		// This box's own clock file read but did not parse — untrustworthy
-		// in a way absence never is. Fail toward baking for every held
-		// head, same direction as flagErr, until the next Save overwrites
-		// it with something this binary wrote.
+		// This box's own clock file existed but couldn't be read or didn't
+		// parse — untrustworthy in a way absence never is. Fail toward
+		// baking for every held head, same direction as flagErr, for the
+		// lifetime of THIS load: tainted is set once, in LoadFirstSeen, and
+		// nothing clears it in memory afterward. Save rewrites the file
+		// from this struct's current (now-valid, in-memory) content, so the
+		// NEXT LoadFirstSeen of that path starts clean.
 		return true
 	}
 	if flagErr != nil {

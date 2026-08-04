@@ -206,32 +206,35 @@ func TestProductionFlagRefusesTamperedPayload(t *testing.T) {
 // itself writes — for tests that hand-build payloads.
 func timeNowTestHelper() time.Time { return time.Now().UTC().Truncate(time.Second) }
 
-// Task-4-review fix 5 (Minor, promoted): SetAt is truncated to the second,
-// so two flips within the same wall-clock second would otherwise share a
-// set_at — and the box-side replay floor (bake.go's NewestSetAt) treats an
-// equal set_at as nothing new, silently swallowing the second flip on every
-// box that already saw the first. Two back-to-back SetProduction calls (as
-// fast as a test loop runs them, i.e. very likely within one truncated
-// second) must still produce strictly increasing set_ats.
+// Task-4-review fix 5 (Minor, promoted), tightened by re-review: SetAt is
+// truncated to the second, so two flips within the same wall-clock second
+// would otherwise share a set_at — and the box-side replay floor (bake.go's
+// NewestSetAt) treats an equal set_at as nothing new, silently swallowing
+// the second flip on every box that already saw the first. A single
+// before/after pair is vacuous if the two calls happen to straddle a
+// second boundary (it would pass with or without the bump). Looping several
+// rapid flips and requiring EVERY consecutive pair to be strictly
+// increasing removes that escape: the bump guarantees strict monotonicity
+// regardless of whether any given pair lands in the same truncated second
+// or crosses one, so this holds deterministically with the fix in place.
 func TestSetProductionMonotonicSetAtOnRapidFlip(t *testing.T) {
 	s := NewDirStore(t.TempDir())
 	ctx := context.Background()
 	priv, pub := testKeys(t)
-	if err := SetProduction(ctx, s, priv, "bab", "kass", true, "paul@keymail.dev"); err != nil {
-		t.Fatalf("SetProduction on: %v", err)
-	}
-	f1, err := GetProduction(ctx, s, pub, "bab", "kass")
-	if err != nil || f1 == nil {
-		t.Fatalf("GetProduction after first flip: %v, %v", f1, err)
-	}
-	if err := SetProduction(ctx, s, priv, "bab", "kass", false, "paul@keymail.dev"); err != nil {
-		t.Fatalf("SetProduction off: %v", err)
-	}
-	f2, err := GetProduction(ctx, s, pub, "bab", "kass")
-	if err != nil || f2 == nil {
-		t.Fatalf("GetProduction after second flip: %v, %v", f2, err)
-	}
-	if !f2.SetAt.After(f1.SetAt) {
-		t.Fatalf("second flip's set_at %v not strictly after first's %v (same-second collision not bumped)", f2.SetAt, f1.SetAt)
+
+	var prev time.Time
+	for i := 0; i < 3; i++ {
+		if err := SetProduction(ctx, s, priv, "bab", "kass", i%2 == 0, "paul@keymail.dev"); err != nil {
+			t.Fatalf("SetProduction flip %d: %v", i, err)
+		}
+		f, err := GetProduction(ctx, s, pub, "bab", "kass")
+		if err != nil || f == nil {
+			t.Fatalf("GetProduction after flip %d: %v, %v", i, f, err)
+		}
+		if i > 0 && !f.SetAt.After(prev) {
+			t.Fatalf("flip %d's set_at %v not strictly after flip %d's %v (same-second collision not bumped)",
+				i, f.SetAt, i-1, prev)
+		}
+		prev = f.SetAt
 	}
 }
