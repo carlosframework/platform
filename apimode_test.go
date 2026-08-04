@@ -4496,6 +4496,75 @@ func mustPromptsPayload(t *testing.T, slug, source string, sessions, summarised 
 	return b
 }
 
+// fakePromptsLedger is a minimal, stateful in-memory prompts chain serving
+// both /head and /entries — the same shape fakeCarbonLedger already gives
+// the carbon ledger — because checkPromptsHeadForSlug walks via ledgerScan,
+// which reads HEAD first to seed the walk's cursor and cross-checks the
+// walked count against it. Entries append in call order (oldest first);
+// both routes answer newest-first, matching the console's own contract.
+type fakePromptsLedger struct {
+	mu      sync.Mutex
+	entries []ledger.Step
+}
+
+func newFakePromptsLedger(t *testing.T, seedPayloads ...json.RawMessage) *fakePromptsLedger {
+	t.Helper()
+	f := &fakePromptsLedger{}
+	for _, p := range seedPayloads {
+		f.appendRaw(p)
+	}
+	return f
+}
+
+func (f *fakePromptsLedger) appendRaw(payload json.RawMessage) ledger.Step {
+	var prevKey, prevSHA string
+	if len(f.entries) > 0 {
+		last := f.entries[len(f.entries)-1]
+		prevKey, prevSHA = last.Key, last.SHA256
+	}
+	e := ledger.Entry{
+		Schema: ledger.Schema, Ledger: prompts.LedgerName, Writer: "vicky@keymail.dev",
+		TS: time.Now().UTC().Format(time.RFC3339), Payload: payload,
+		PrevKey: prevKey, PrevSHA256: prevSHA,
+	}
+	eb, _ := json.Marshal(e)
+	sha := ledger.SHA256Hex(eb)
+	key := ledger.EntryKey(apiTestAccount, "platform", prompts.LedgerName, e.TS, sha)
+	step := ledger.Step{Key: key, SHA256: sha, Entry: e}
+	f.entries = append(f.entries, step)
+	return step
+}
+
+func (f *fakePromptsLedger) handler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /api/cli/apps/"+apiTestAccount+"/platform/ledgers/"+prompts.LedgerName+"/head", func(w http.ResponseWriter, r *http.Request) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		if len(f.entries) == 0 {
+			http.NotFound(w, r)
+			return
+		}
+		last := f.entries[len(f.entries)-1]
+		json.NewEncoder(w).Encode(ledger.Head{
+			Schema: ledger.Schema, HeadKey: last.Key, HeadSHA256: last.SHA256, Count: len(f.entries),
+		})
+	})
+	mux.HandleFunc("GET /api/cli/apps/"+apiTestAccount+"/platform/ledgers/"+prompts.LedgerName+"/entries", func(w http.ResponseWriter, r *http.Request) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		if len(f.entries) == 0 {
+			http.NotFound(w, r)
+			return
+		}
+		steps := make([]ledger.Step, 0, len(f.entries))
+		for i := len(f.entries) - 1; i >= 0; i-- {
+			steps = append(steps, f.entries[i])
+		}
+		json.NewEncoder(w).Encode(map[string]any{"entries": steps, "next": nil, "count": len(steps)})
+	})
+	return mux
+}
+
 // writePromptsManualBuild hand-writes a promoted corpus holding only
 // index.json — checkPromptsReadIndex's whole input — behind the same
 // symlink-named-"build" store.Build() reads, without running a real corpus
@@ -4557,11 +4626,14 @@ func TestRunLedgerCheckIncludesPromptsLine(t *testing.T) {
 	}
 }
 
-// TestRunLedgerCheckPromptsUnknownExitsZero: a registry machine whose
-// console has gone unreachable renders the prompts line unknown, like
-// carbon and contributors do in the same situation — and ruling 21 (unknown
-// is never owed) means ledgerCheckExit must not be called at all when every
-// line is unknown.
+// TestRunLedgerCheckPromptsUnknownExitsZero: a registry machine — WITH a
+// promoted local build, so checkPromptsLine actually has a reason to reach
+// the console (a machine with nothing built locally short-circuits before
+// ever dialing, see checkPromptsLine's own doc) — whose console has gone
+// unreachable renders the prompts line unknown, like carbon and
+// contributors do in the same situation; ruling 21 (unknown is never owed)
+// means ledgerCheckExit must not be called at all when every line is
+// unknown.
 func TestRunLedgerCheckPromptsUnknownExitsZero(t *testing.T) {
 	useTempCredentials(t)
 	clearDeploymentEnv(t)
@@ -4572,6 +4644,12 @@ func TestRunLedgerCheckPromptsUnknownExitsZero(t *testing.T) {
 	if _, err := store.Open(storeDir, promptsAuthor); err != nil {
 		t.Fatal(err)
 	}
+	writePromptsManualBuild(t, storeDir, promptsSlug, prompts.Index{
+		Schema: prompts.Schema, Source: testCarbonSource, Contributor: promptsAuthor, Slug: promptsSlug,
+		Note: prompts.Note, Why: map[string]string{},
+		Totals:   prompts.Totals{Sessions: 1, Prompts: 1, Summarised: 1},
+		Sessions: []prompts.SessionRow{{ID: promptsSessionA, Prompts: 1, Summary: "s"}},
+	})
 
 	ts := httptest.NewServer(http.NewServeMux())
 	loginTo(t, ts.URL, "vicky@keymail.dev")
@@ -4595,6 +4673,208 @@ func TestRunLedgerCheckPromptsUnknownExitsZero(t *testing.T) {
 	}
 	if exitCalled {
 		t.Fatal("ledgerCheckExit was called even though every line is unknown — unknown must never be owed")
+	}
+}
+
+// TestCheckPromptsLineExcludesActiveSession (review IMPORTANT 3): the very
+// session `carlos ledger check` is run from is on disk and, by
+// construction, cannot have been captured by any finished build yet — it
+// must not read as owed the instant it starts. A session whose transcript
+// file was last modified a while ago is real, uncounted work and must
+// still be named — the filter has to be selective, not blanket.
+func TestCheckPromptsLineExcludesActiveSession(t *testing.T) {
+	useTempCredentials(t)
+	clearDeploymentEnv(t)
+
+	storeDir := filepath.Join(t.TempDir(), "prompts")
+	root := t.TempDir()
+	t.Setenv("CARLOS_PROMPTS_DIR", storeDir)
+	if _, err := store.Open(storeDir, promptsAuthor); err != nil {
+		t.Fatal(err)
+	}
+
+	activePath := writePromptsSession(t, root, promptsSessionA, promptsUserLine("2026-08-04T09:00:00Z", "still typing"))
+	now := time.Now()
+	if err := os.Chtimes(activePath, now, now); err != nil {
+		t.Fatal(err)
+	}
+	oldPath := writePromptsSession(t, root, promptsSessionB, promptsUserLine("2026-08-01T09:00:00Z", "finished a while ago"))
+	old := now.Add(-2 * time.Hour)
+	if err := os.Chtimes(oldPath, old, old); err != nil {
+		t.Fatal(err)
+	}
+
+	ts := httptest.NewServer(http.NewServeMux()) // genesis prompts ledger — never reached (no local build)
+	defer ts.Close()
+	loginTo(t, ts.URL, "vicky@keymail.dev")
+
+	sess, sessErr := ledgerCheckSession("")
+	if sessErr != nil {
+		t.Fatal(sessErr)
+	}
+	line := checkPromptsLine(context.Background(), sess, nil, apiTestAccount, "platform", root, "")
+
+	if line.State != check.StateOwed {
+		t.Fatalf("state = %q, want owed (the old session is real unpublished work): %+v", line.State, line)
+	}
+	want := "1 local session(s) not in the published corpus"
+	if line.Detail != want {
+		t.Fatalf("detail = %q, want %q (the active session excluded, the old one counted)", line.Detail, want)
+	}
+}
+
+// TestCheckPromptsLineExcludesOmittedSessions (review IMPORTANT 2): a
+// session the operator has explicitly and permanently disposed of with
+// `omit <id>` in the sessions file is never retained and never gets an
+// index row — corpus.go's builder treats ModeOmit as "not read, not
+// retained", counted only in the aggregate omitted total — so without this
+// exclusion the raw transcript alone would read as owed forever, with a
+// remedy ("publish") that can never satisfy it. An omitted session must not
+// count; an ordinary session with no disposition at all, sitting right
+// beside it, still must.
+func TestCheckPromptsLineExcludesOmittedSessions(t *testing.T) {
+	useTempCredentials(t)
+	clearDeploymentEnv(t)
+
+	storeDir := filepath.Join(t.TempDir(), "prompts")
+	root := t.TempDir()
+	t.Setenv("CARLOS_PROMPTS_DIR", storeDir)
+	if _, err := store.Open(storeDir, promptsAuthor); err != nil {
+		t.Fatal(err)
+	}
+
+	old := time.Now().Add(-2 * time.Hour) // well outside checkPromptsActiveWindow
+	omittedPath := writePromptsSession(t, root, promptsSessionA, promptsUserLine("2026-08-01T09:00:00Z", "a crown-jewel-flagged session"))
+	if err := os.Chtimes(omittedPath, old, old); err != nil {
+		t.Fatal(err)
+	}
+	keptPath := writePromptsSession(t, root, promptsSessionB, promptsUserLine("2026-08-01T09:05:00Z", "an ordinary session"))
+	if err := os.Chtimes(keptPath, old, old); err != nil {
+		t.Fatal(err)
+	}
+	sessionsFile := writePromptsSessionsFile(t, "omit "+promptsSessionA)
+
+	ts := httptest.NewServer(http.NewServeMux())
+	defer ts.Close()
+	loginTo(t, ts.URL, "vicky@keymail.dev")
+
+	sess, sessErr := ledgerCheckSession("")
+	if sessErr != nil {
+		t.Fatal(sessErr)
+	}
+	line := checkPromptsLine(context.Background(), sess, nil, apiTestAccount, "platform", root, sessionsFile)
+
+	if line.State != check.StateOwed {
+		t.Fatalf("state = %q, want owed (the non-omitted session is real unpublished work): %+v", line.State, line)
+	}
+	want := "1 local session(s) not in the published corpus"
+	if line.Detail != want {
+		t.Fatalf("detail = %q, want %q (the omitted session excluded, the ordinary one counted)", line.Detail, want)
+	}
+}
+
+// TestCheckPromptsLineNeverCreatesTheSaltFile (review MINOR 4): store.Open's
+// Slugify(contributor) fallback — reached only when Slugify returns "" —
+// calls carbon.SourceLabel(), which GENERATES a fresh salt file on a
+// machine that has never run carbon accrue. checkPromptsLine must never
+// reach that path: it reads the slug state.json already recorded
+// (store.Peek) rather than re-deriving it from the contributor name, so a
+// contributor whose current name no longer slugifies to anything (renamed
+// to something with no Latin letters or digits, here) still resolves
+// through the RECORDED slug and touches no salt file at all.
+func TestCheckPromptsLineNeverCreatesTheSaltFile(t *testing.T) {
+	useTempCredentials(t)
+	clearDeploymentEnv(t)
+
+	storeDir := filepath.Join(t.TempDir(), "prompts")
+	root := t.TempDir()
+	t.Setenv("CARLOS_PROMPTS_DIR", storeDir)
+	if _, err := store.Open(storeDir, promptsAuthor); err != nil {
+		t.Fatal(err)
+	}
+	// Mutate state.json's contributor to something Slugify reduces to "" —
+	// no Latin letters or digits — while leaving the RECORDED slug alone.
+	// Slugify(contributor) would trigger Open's SourceLabel fallback; Peek
+	// must never re-derive at all.
+	statePath := filepath.Join(storeDir, "state.json")
+	raw, err := os.ReadFile(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sf map[string]any
+	if err := json.Unmarshal(raw, &sf); err != nil {
+		t.Fatal(err)
+	}
+	sf["contributor"] = "???" // Slugify("???") == ""
+	mutated, err := json.MarshalIndent(sf, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(statePath, mutated, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	saltPath := filepath.Join(t.TempDir(), "ledger-source")
+	t.Setenv("CARLOS_LEDGER_SOURCE_FILE", saltPath)
+	t.Setenv("CARLOS_LEDGER_SOURCE", "")
+
+	ts := httptest.NewServer(http.NewServeMux())
+	defer ts.Close()
+	loginTo(t, ts.URL, "vicky@keymail.dev")
+
+	sess, sessErr := ledgerCheckSession("")
+	if sessErr != nil {
+		t.Fatal(sessErr)
+	}
+	_ = checkPromptsLine(context.Background(), sess, nil, apiTestAccount, "platform", root, "")
+
+	if _, err := os.Stat(saltPath); !os.IsNotExist(err) {
+		t.Fatalf("checkPromptsLine created a salt file at %s — check must only ever read, never mutate", saltPath)
+	}
+}
+
+// TestCheckPromptsScanHasItsOwnBudgetSeparateFromConsoleTimeout (review
+// MINOR 6): checkPromptsLocalIDs' own disk walk has a budget separate from
+// -timeout's console clock, mirroring carbonLocalScanTimeout exactly.
+// Shrinking promptsLocalScanTimeout to effectively nothing must produce the
+// local-scan's own actionable wording, never the console-unreachable one —
+// this test's console never even gets dialed (no local build to trigger
+// checkPromptsHeadForSlug), so a wrong wording here could only come from
+// misattributing the local walk's own timeout.
+func TestCheckPromptsScanHasItsOwnBudgetSeparateFromConsoleTimeout(t *testing.T) {
+	useTempCredentials(t)
+	clearDeploymentEnv(t)
+
+	storeDir := filepath.Join(t.TempDir(), "prompts")
+	root := t.TempDir()
+	t.Setenv("CARLOS_PROMPTS_DIR", storeDir)
+	if _, err := store.Open(storeDir, promptsAuthor); err != nil {
+		t.Fatal(err)
+	}
+	promptsDefaultSession(t, root, promptsSessionA)
+
+	ts := httptest.NewServer(http.NewServeMux())
+	defer ts.Close()
+	loginTo(t, ts.URL, "vicky@keymail.dev")
+
+	origTimeout := promptsLocalScanTimeout
+	promptsLocalScanTimeout = 1 // 1ns: expired before the walk can finish
+	defer func() { promptsLocalScanTimeout = origTimeout }()
+
+	sess, sessErr := ledgerCheckSession("")
+	if sessErr != nil {
+		t.Fatal(sessErr)
+	}
+	line := checkPromptsLine(context.Background(), sess, nil, apiTestAccount, "platform", root, "")
+
+	if line.State != check.StateUnknown {
+		t.Fatalf("state = %q, want unknown (the local scan timed out): %+v", line.State, line)
+	}
+	if !strings.Contains(line.Detail, "did not finish within") {
+		t.Fatalf("detail = %q, want the local-scan timeout's own actionable wording", line.Detail)
+	}
+	if strings.Contains(line.Detail, "console unreachable") {
+		t.Fatalf("detail = %q, a local scan timeout must not read as a console problem", line.Detail)
 	}
 }
 
@@ -4647,15 +4927,17 @@ func TestRunLedgerCheckSourceFlagOverridesLabel(t *testing.T) {
 	}
 }
 
-// TestPromptsLineReportsHeadIndexDrift: the head entry's own aggregate
-// counts are cross-checked against the promoted build's local index.json
+// TestPromptsLineReportsHeadIndexDrift: this contributor's own newest entry
+// on the shared ledger disagrees with the promoted build's local index.json
 // (design decision 10's own text: "A head that disagrees with the local
-// index renders owed naming the drift"). Here the local index says 2
-// sessions/1 summarised and the published head says 5/5 — a corpus
-// published from a different machine's build under the same slug is
-// exactly the situation check.Prompts' own six wordings cannot express (it
-// only ever sees id sets, never a foreign build's counts), so this must be
-// caught before check.Prompts is even called, naming both sets of numbers.
+// index renders owed naming the drift"). The local index says 2 sessions/1
+// summarised and this contributor's own published entry says 6/5 — DISTINCT
+// numbers on both sides of the comparison, so the assertion below cannot
+// pass by accident on a duplicate. A corpus published from a different
+// machine's build under the same slug is exactly the situation
+// check.Prompts' own six wordings cannot express (it only ever sees id
+// sets, never a foreign build's counts), so this must be caught before
+// check.Prompts is even called, naming both sets of numbers.
 func TestPromptsLineReportsHeadIndexDrift(t *testing.T) {
 	useTempCredentials(t)
 	clearDeploymentEnv(t)
@@ -4674,13 +4956,8 @@ func TestPromptsLineReportsHeadIndexDrift(t *testing.T) {
 		Sessions: []prompts.SessionRow{{ID: promptsSessionA, Prompts: 1, Summary: "s"}, {ID: promptsSessionB, Prompts: 1}},
 	})
 
-	head := mustPromptsPayload(t, promptsSlug, testCarbonSource, 5, 5)
-	mux := http.NewServeMux()
-	mux.HandleFunc("GET /api/cli/apps/"+apiTestAccount+"/platform/ledgers/"+prompts.LedgerName+"/entries",
-		func(w http.ResponseWriter, r *http.Request) {
-			json.NewEncoder(w).Encode(promptsEntriesResponse(head))
-		})
-	ts := httptest.NewServer(mux)
+	fake := newFakePromptsLedger(t, mustPromptsPayload(t, promptsSlug, testCarbonSource, 6, 5))
+	ts := httptest.NewServer(fake.handler())
 	defer ts.Close()
 	loginTo(t, ts.URL, "vicky@keymail.dev")
 
@@ -4688,15 +4965,77 @@ func TestPromptsLineReportsHeadIndexDrift(t *testing.T) {
 	if sessErr != nil {
 		t.Fatal(sessErr)
 	}
-	line := checkPromptsLine(context.Background(), sess, nil, apiTestAccount, "platform", root)
+	line := checkPromptsLine(context.Background(), sess, nil, apiTestAccount, "platform", root, "")
 
 	if line.State != check.StateOwed {
 		t.Fatalf("state = %q, want owed (head/index drift): %+v", line.State, line)
 	}
-	for _, want := range []string{"5", "5", "2", "1"} {
+	for _, want := range []string{"6", "5", "2", "1"} {
 		if !strings.Contains(line.Detail, want) {
-			t.Fatalf("detail = %q, want it to name both the head's and the local index's counts", line.Detail)
+			t.Fatalf("detail = %q, want it to name both the head's (6/5) and the local index's (2/1) counts", line.Detail)
 		}
+	}
+}
+
+// TestCheckPromptsLineSkipsForeignContributorDrift (review IMPORTANT 1): the
+// prompts ledger is multi-contributor — any contributor's `prompts publish`
+// appends to the SAME chain — so its raw HEAD can belong to someone else
+// entirely. A foreign head with wildly different counts (9 sessions/9
+// summarised, against this contributor's own local index of 2/1) must NOT
+// be compared against this machine's index: this contributor has never
+// published to this ledger at all, as far as the console can say, so the
+// correct line is "owed: unpublished" naming this contributor's own local
+// sessions — never the drift wording, and never a permanent false owed
+// against numbers that were never this contributor's to begin with.
+func TestCheckPromptsLineSkipsForeignContributorDrift(t *testing.T) {
+	useTempCredentials(t)
+	clearDeploymentEnv(t)
+
+	storeDir := filepath.Join(t.TempDir(), "prompts")
+	root := t.TempDir()
+	t.Setenv("CARLOS_PROMPTS_DIR", storeDir)
+
+	if _, err := store.Open(storeDir, promptsAuthor); err != nil {
+		t.Fatal(err)
+	}
+	writePromptsManualBuild(t, storeDir, promptsSlug, prompts.Index{
+		Schema: prompts.Schema, Source: testCarbonSource, Contributor: promptsAuthor, Slug: promptsSlug,
+		Note: prompts.Note, Why: map[string]string{},
+		Totals:   prompts.Totals{Sessions: 2, Prompts: 2, Summarised: 1},
+		Sessions: []prompts.SessionRow{{ID: promptsSessionA, Prompts: 1, Summary: "s"}, {ID: promptsSessionB, Prompts: 1}},
+	})
+	// Two LOCAL sessions the manual build above never actually retained (it
+	// only hand-writes index.json) — old mtimes, well outside
+	// checkPromptsActiveWindow, so both genuinely count as local.
+	old := time.Now().Add(-2 * time.Hour)
+	for _, id := range []string{promptsSessionA, promptsSessionB} {
+		p := writePromptsSession(t, root, id, promptsUserLine("2026-08-01T09:00:00Z", "content"))
+		if err := os.Chtimes(p, old, old); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	const foreignSlug = "grace-hopper"
+	fake := newFakePromptsLedger(t, mustPromptsPayload(t, foreignSlug, "grace-compiling", 9, 9))
+	ts := httptest.NewServer(fake.handler())
+	defer ts.Close()
+	loginTo(t, ts.URL, "vicky@keymail.dev")
+
+	sess, sessErr := ledgerCheckSession("")
+	if sessErr != nil {
+		t.Fatal(sessErr)
+	}
+	line := checkPromptsLine(context.Background(), sess, nil, apiTestAccount, "platform", root, "")
+
+	if line.State != check.StateOwed {
+		t.Fatalf("state = %q, want owed (this contributor's own sessions are genuinely unpublished): %+v", line.State, line)
+	}
+	if strings.Contains(line.Detail, "9") {
+		t.Fatalf("detail = %q, leaked the foreign contributor's counts — a foreign head must never enter this comparison at all", line.Detail)
+	}
+	want := "2 local session(s) not in the published corpus"
+	if line.Detail != want {
+		t.Fatalf("detail = %q, want the plain unpublished wording %q, not a drift message compared against a stranger's head", line.Detail, want)
 	}
 }
 

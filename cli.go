@@ -3706,7 +3706,7 @@ func readPromptsPersonal(path string) (control.Personal, error) {
 // checkLedgerUsage is runLedgerCheck's own usage line — printed on a missing
 // -app, matching every other ledger verb's before-dialing usage refusal.
 const checkLedgerUsage = "usage: carlos ledger check -app <a> [-account <acct>] [-transcripts <dir>] " +
-	"[-horizon 7] [-timeout 10s] [-source <label>] [-json]"
+	"[-horizon 7] [-timeout 10s] [-source <label>] [-sessions <file>] [-json]"
 
 // carbonLocalScanTimeout bounds ONLY the local transcript disk walk
 // checkCarbonLine runs, on its own context — deliberately not the same
@@ -3919,30 +3919,57 @@ func checkContributorsLine(ctx context.Context, sess *apiSession, sessErr error,
 	return check.Contributors(updatedAt, time.Now())
 }
 
+// checkPromptsActiveWindow excludes a DISCOVERED-but-not-yet-retained
+// session from the local set when its transcript file was modified more
+// recently than this — check.Carbon's own "a day still being lived in is
+// not owed work" (check.Carbon excludes today from unaccrued days by
+// construction), restated at session grain rather than day grain. Without
+// it, the very session `carlos ledger check` is being run from (most
+// commonly a SessionStart/end-of-session hook) is on disk and unretained BY
+// CONSTRUCTION — no finished build could ever have captured it — and the
+// line would read owed the instant a session starts, no matter how recently
+// the contributor last published. A var, not a const, so a test can shrink
+// it rather than needing a real 10-minute-old fixture file.
+var checkPromptsActiveWindow = 10 * time.Minute
+
+// promptsLocalScanTimeout bounds ONLY checkPromptsLocalIDs' own disk walk,
+// on its own clock — carbonLocalScanTimeout's reasoning, restated: -timeout
+// paces the console round trip alone, and a slow local walk (an unusually
+// large local transcript archive) must not consume that budget before a
+// single console call has even happened, nor read as a slow console when it
+// is not one.
+var promptsLocalScanTimeout = 30 * time.Second
+
 // checkPromptsLine is check's prompts check.Line producer (§5.3, design
 // decision 10, ruling 12). A machine with no ~/.carlos/prompts state hears
 // NOTHING at all — §3.3 makes publishing a contributor's own choice, and the
-// nudge must never precede it — checked with a plain, read-only
-// store.Contributor peek that needs no console session at all, the same
-// posture carbon.PeekSourceLabel takes for exactly the same reason.
+// nudge must never precede it — checked with a plain, read-only store.Peek
+// that needs no console session at all and, unlike store.Open, can never
+// create a salt file or a directory: the same posture carbon.PeekSourceLabel
+// takes for exactly the same reason.
 //
 // Once a registry machine is confirmed, everything else needs the console:
 // the local id set (store.SessionIDs, the retained corpus, plus a bounded
 // transcript.Discover via promptsSessionPaths for sessions not yet
-// retained — no content read, either way) and the head entry's own
-// aggregate counts, cross-checked against the promoted build's local
-// index.json. A head that disagrees with the local index (different
-// sessions/summarised counts — a stale local build, or a corpus last
-// published from a different machine sharing this slug) renders owed naming
-// the drift directly, rather than handing check.Prompts numbers this line
-// already knows cannot be trusted. Everything else funnels into
-// check.Prompts, which is pure and never itself returns unknown.
-func checkPromptsLine(ctx context.Context, sess *apiSession, sessErr error, account, app, transcriptsFlag string) check.Line {
+// retained — no content read, either way) and — ONLY once a local build
+// exists to cross-check against — this contributor's own newest entry on
+// the shared prompts ledger, found via checkPromptsHeadForSlug rather than
+// the raw HEAD: the ledger is multi-contributor by design (any
+// contributor's `prompts publish` appends to the SAME chain), so the raw
+// HEAD can belong to someone else entirely, and comparing this machine's
+// local index against a stranger's counts is not a comparison that means
+// anything. An entry that IS this contributor's own but disagrees with the
+// local index (a stale local build, or a corpus last published from a
+// DIFFERENT machine sharing this slug) renders owed naming the drift
+// directly, rather than handing check.Prompts numbers this line already
+// knows cannot be trusted. Everything else funnels into check.Prompts,
+// which is pure and never itself returns unknown.
+func checkPromptsLine(ctx context.Context, sess *apiSession, sessErr error, account, app, transcriptsFlag, sessionsFlag string) check.Line {
 	dir, err := store.DefaultDir()
 	if err != nil {
 		return check.Line{Ledger: prompts.LedgerName, State: check.StateUnknown, Detail: err.Error()}
 	}
-	contributor, err := store.Contributor(dir)
+	_, slug, err := store.Peek(dir) // the contributor name is not this line's business, only the slug
 	if os.IsNotExist(err) {
 		return check.Prompts(false, nil, nil, 0)
 	}
@@ -3956,33 +3983,17 @@ func checkPromptsLine(ctx context.Context, sess *apiSession, sessErr error, acco
 		return check.Line{Ledger: prompts.LedgerName, State: check.StateUnknown, Detail: sessErr.Error()}
 	}
 
-	st, err := store.Open(dir, contributor)
-	if err != nil {
-		return check.Line{Ledger: prompts.LedgerName, State: check.StateUnknown, Detail: err.Error()}
-	}
-	localIDs, err := checkPromptsLocalIDs(st, transcriptsFlag)
-	if err != nil {
-		return check.Line{Ledger: prompts.LedgerName, State: check.StateUnknown, Detail: err.Error()}
-	}
-
-	page, err := sess.ledgerEntries(ctx, account, app, prompts.LedgerName, ledger.Cursor{}, 1)
-	if err != nil && !errors.Is(err, errNoLedgerHead) {
-		return check.Line{Ledger: prompts.LedgerName, State: check.StateUnknown, Detail: checkUnknownDetail(err)}
-	}
-	if err != nil || len(page.Entries) == 0 {
-		// Nothing published yet — every local session reads as unpublished.
-		return check.Prompts(true, localIDs, nil, 0)
-	}
-	head, err := prompts.ParsePayload(page.Entries[0].Entry.Payload)
+	st := &store.Store{Root: dir, Slug: slug}
+	localIDs, err := checkPromptsLocalIDs(st, transcriptsFlag, sessionsFlag)
 	if err != nil {
 		return check.Line{Ledger: prompts.LedgerName, State: check.StateUnknown, Detail: err.Error()}
 	}
 
 	corpusDir, err := st.Build()
 	if os.IsNotExist(err) {
-		// A head is published, but this machine has never promoted a build
-		// of its own to cross-check it against — every local session still
-		// reads as unpublished from here.
+		// Nothing promoted locally to cross-check against — every local
+		// session reads as unpublished, with no need to touch the console
+		// at all to say so.
 		return check.Prompts(true, localIDs, nil, 0)
 	}
 	if err != nil {
@@ -3991,6 +4002,16 @@ func checkPromptsLine(ctx context.Context, sess *apiSession, sessErr error, acco
 	idx, err := checkPromptsReadIndex(corpusDir)
 	if err != nil {
 		return check.Line{Ledger: prompts.LedgerName, State: check.StateUnknown, Detail: err.Error()}
+	}
+
+	head, ok, err := checkPromptsHeadForSlug(ctx, sess, account, app, slug)
+	if err != nil {
+		return check.Line{Ledger: prompts.LedgerName, State: check.StateUnknown, Detail: checkUnknownDetail(err)}
+	}
+	if !ok {
+		// This contributor has never published to this ledger, as far as
+		// the chain can say — every local session reads as unpublished.
+		return check.Prompts(true, localIDs, nil, 0)
 	}
 
 	if idx.Totals.Sessions != head.Sessions || idx.Totals.Summarised != head.Summarised {
@@ -4012,14 +4033,60 @@ func checkPromptsLine(ctx context.Context, sess *apiSession, sessErr error, acco
 	return check.Prompts(true, localIDs, publishedIDs, unsummarised)
 }
 
+// checkPromptsHeadForSlug walks the prompts ledger — bounded by
+// carbon.MaxChainWalk, the same all-or-nothing precedent checkCarbonLine's
+// own scan already uses for the carbon ledger — and returns the NEWEST
+// entry whose own Payload.Slug names this contributor. The prompts ledger
+// is one chain shared by every contributor of an app (any contributor's
+// `carlos ledger prompts publish` appends to it), so its raw HEAD is
+// whoever published most recently, not necessarily this contributor — a
+// foreign entry is skipped rather than compared against. ok is false when
+// no entry names this slug at all (an empty chain, or one holding only
+// other contributors' entries): this contributor has never published here,
+// as far as the console can say.
+func checkPromptsHeadForSlug(ctx context.Context, sess *apiSession, account, app, slug string) (prompts.Payload, bool, error) {
+	var found prompts.Payload
+	var ok bool
+	err := sess.ledgerScan(ctx, account, app, prompts.LedgerName, carbon.MaxChainWalk, func(s ledger.Step) error {
+		if ok {
+			return nil // already have the newest match; visit order is newest-first
+		}
+		p, perr := prompts.ParsePayload(s.Entry.Payload)
+		if perr != nil {
+			return nil // a foreign or unparseable entry is not this contributor's own
+		}
+		if p.Slug == slug {
+			found, ok = p, true
+		}
+		return nil
+	})
+	if err != nil {
+		return prompts.Payload{}, false, err
+	}
+	return found, ok, nil
+}
+
 // checkPromptsLocalIDs is checkPromptsLine's local id set: every session
 // this machine has already retained (store.SessionIDs) unioned with every
-// session a bounded transcript.Discover can still see on disk
+// session a bounded, timed transcript.Discover can still see on disk
 // (promptsSessionPaths, which filters to files that look like session ids —
 // the same filter the build itself uses). Neither reads a file's content —
 // only its path — matching the "no transcript content" constraint the whole
 // prompts check line is held to.
-func checkPromptsLocalIDs(st *store.Store, transcriptsFlag string) ([]string, error) {
+//
+// Two things are excluded from the DISCOVERED half on purpose (retained ids
+// need neither: an omitted session is never retained — corpus.go's builder
+// treats ModeOmit as "not read, not retained" — and a retained id was, by
+// definition, already captured by a finished build, so it cannot be "still
+// being lived in"):
+//
+//   - an id the sessions file (sessionsFlag, same shape and parser as
+//     `prompts build -sessions`) disposes of as `omit` — an operator's
+//     deliberate, permanent withholding is not owed work no rebuild will
+//     ever clear;
+//   - an id whose transcript file's mtime is within checkPromptsActiveWindow
+//     of now — see that var's own doc.
+func checkPromptsLocalIDs(st *store.Store, transcriptsFlag, sessionsFlag string) ([]string, error) {
 	retained, err := st.SessionIDs()
 	if err != nil {
 		return nil, err
@@ -4028,17 +4095,30 @@ func checkPromptsLocalIDs(st *store.Store, transcriptsFlag string) ([]string, er
 	if err != nil {
 		return nil, err
 	}
-	paths, err := promptsSessionPaths(root)
+	omitted, err := checkPromptsOmittedIDs(sessionsFlag)
 	if err != nil {
 		return nil, err
 	}
+	paths, err := checkPromptsDiscoverWithTimeout(root, promptsLocalScanTimeout)
+	if err != nil {
+		return nil, err
+	}
+
+	now := promptsNow()
 	set := make(map[string]bool, len(retained)+len(paths))
 	for _, id := range retained {
 		set[id] = true
 	}
 	for _, p := range paths {
 		base := filepath.Base(p)
-		set[strings.TrimSuffix(base, filepath.Ext(base))] = true
+		id := strings.TrimSuffix(base, filepath.Ext(base))
+		if omitted[id] {
+			continue
+		}
+		if fi, statErr := os.Stat(p); statErr == nil && now.Sub(fi.ModTime()) < checkPromptsActiveWindow {
+			continue // still being lived in — no finished build could have this yet
+		}
+		set[id] = true
 	}
 	ids := make([]string, 0, len(set))
 	for id := range set {
@@ -4046,6 +4126,50 @@ func checkPromptsLocalIDs(st *store.Store, transcriptsFlag string) ([]string, er
 	}
 	sort.Strings(ids)
 	return ids, nil
+}
+
+// checkPromptsOmittedIDs reads sessionsFlag (empty means no dispositions
+// file, matching readPromptsSessions' own default) and returns the set of
+// ids disposed of as `omit`. Withheld ids are deliberately NOT included
+// here: a withheld session still gets a tombstone ROW in the index (an id
+// with no content, but an id), so it already surfaces correctly through
+// publishedIDs without needing a second exclusion path.
+func checkPromptsOmittedIDs(sessionsFlag string) (map[string]bool, error) {
+	ctl, err := readPromptsSessions(sessionsFlag)
+	if err != nil {
+		return nil, err
+	}
+	omitted := make(map[string]bool, len(ctl))
+	for id, c := range ctl {
+		if c.Mode == control.ModeOmit {
+			omitted[id] = true
+		}
+	}
+	return omitted, nil
+}
+
+// checkPromptsDiscoverWithTimeout runs promptsSessionPaths on its own clock
+// (promptsLocalScanTimeout), separate from -timeout's console budget —
+// carbonLocalScanTimeout's own reasoning. transcript.Discover takes no
+// context, so the walk itself cannot be cancelled; a timeout here bounds
+// how long THIS call waits on it, the same shape a context-less library
+// gets wrapped in anywhere else in this tree.
+func checkPromptsDiscoverWithTimeout(root string, timeout time.Duration) ([]string, error) {
+	type result struct {
+		paths []string
+		err   error
+	}
+	ch := make(chan result, 1)
+	go func() {
+		paths, err := promptsSessionPaths(root)
+		ch <- result{paths, err}
+	}()
+	select {
+	case r := <-ch:
+		return r.paths, r.err
+	case <-time.After(timeout):
+		return nil, fmt.Errorf("local transcript scan did not finish within %s — narrow -transcripts, or this machine's archive may need pruning", timeout)
+	}
 }
 
 // checkPromptsReadIndex reads a promoted corpus's index.json directly — not
@@ -4080,6 +4204,7 @@ func runLedgerCheck(args []string) {
 	horizon := fs.Int("horizon", carbon.PruneHorizonDays, "days before the oldest unaccrued carbon day counts as past the local prune horizon (warn, not just owed)")
 	timeout := fs.Duration("timeout", 10*time.Second, "how long to wait on the console before rendering a line unknown")
 	sourceFlag := fs.String("source", "", "override the carbon source label this check reports and scans against (default: $CARLOS_LEDGER_SOURCE, else the salt file) — matches carlos ledger carbon accrue -source")
+	sessionsFlag := fs.String("sessions", "", "prompts sessions file: withhold/omit/reviewed dispositions, one per line — same file `prompts build -sessions` reads; an omitted id is excluded from the prompts line's owed count rather than nagging forever")
 	jsonOut := fs.Bool("json", false, `print the report as JSON ({"lines":[{"ledger","state","detail"}]}) instead of a table`)
 	consoleFlag := fs.String("console", "", "console origin to check through (default: the only logged-in one)")
 	fs.Parse(args)
@@ -4102,7 +4227,7 @@ func runLedgerCheck(args []string) {
 	var report check.Report
 	report.Add(checkCarbonLine(ctx, sess, sessErr, *acctRaw, *app, *transcripts, *horizon, *sourceFlag))
 	report.Add(checkContributorsLine(ctx, sess, sessErr, *acctRaw, *app))
-	report.Add(checkPromptsLine(ctx, sess, sessErr, *acctRaw, *app, *transcripts))
+	report.Add(checkPromptsLine(ctx, sess, sessErr, *acctRaw, *app, *transcripts, *sessionsFlag))
 
 	var werr error
 	if *jsonOut {

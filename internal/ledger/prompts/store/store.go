@@ -163,6 +163,29 @@ func Contributor(dir string) (string, error) {
 	return sf.Contributor, nil
 }
 
+// Peek reads back state.json's contributor AND slug together, without
+// opening or creating anything — Contributor's sibling, for a caller that
+// needs the SLUG state.json already recorded rather than re-deriving it
+// through Slugify(contributor). Open re-derives on purpose (a build wants to
+// CATCH a drifted -contributor), but that re-derivation has a side effect a
+// read-only caller must never trigger: when Slugify returns "" its fallback
+// is carbon.SourceLabel(), which GENERATES a fresh salt file on a machine
+// that has never run carbon accrue. `carlos ledger check` only ever reads,
+// so it calls Peek, never Open. A dir with no state.json yet reports through
+// os.IsNotExist, the same shape Contributor and Build use for "this has not
+// happened yet".
+func Peek(dir string) (contributor, slug string, err error) {
+	statePath := filepath.Join(dir, "state.json")
+	sf, exists, err := readState(statePath)
+	if err != nil {
+		return "", "", err
+	}
+	if !exists {
+		return "", "", &os.PathError{Op: "open", Path: statePath, Err: os.ErrNotExist}
+	}
+	return sf.Contributor, sf.Slug, nil
+}
+
 // Open resolves Root=dir and Slug=Slugify(contributor) (falling back, only
 // when Slugify returns "", to this machine's carbon.SourceLabel() — see
 // Slugify's doc for why that fallback does NOT live in Slugify itself),

@@ -280,6 +280,34 @@ func TestContributorReadsBackRecordedName(t *testing.T) {
 	}
 }
 
+// TestPeekReadsBackContributorAndSlug (review MINOR 4, carlos ledger check
+// Task 10 follow-up): Peek is Contributor's sibling for a caller that also
+// needs the recorded slug WITHOUT re-deriving it through Slugify — the
+// re-derivation Open does on every call, whose own fallback (when Slugify
+// returns "") generates a fresh salt file. A read-only caller must get both
+// fields from state.json exactly as recorded, and a never-opened dir must
+// report the same os.IsNotExist shape Contributor's own genesis case does.
+func TestPeekReadsBackContributorAndSlug(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "prompts")
+	if _, _, err := Peek(dir); !os.IsNotExist(err) {
+		t.Errorf("Peek on a never-opened dir: err = %v, want os.IsNotExist", err)
+	}
+
+	if _, err := Open(dir, "Grace Hopper"); err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	contributor, slug, err := Peek(dir)
+	if err != nil {
+		t.Fatalf("Peek: %v", err)
+	}
+	if contributor != "Grace Hopper" {
+		t.Errorf("Peek contributor = %q, want %q", contributor, "Grace Hopper")
+	}
+	if slug != "grace-hopper" {
+		t.Errorf("Peek slug = %q, want %q", slug, "grace-hopper")
+	}
+}
+
 // TestDefaultDirResolvesEnvOrHome is a minor from the review: DefaultDir
 // wasn't in the original 14 named tests, but the package doc has always
 // promised the $CARLOS_PROMPTS_DIR / ~/.carlos/prompts resolution rule.
