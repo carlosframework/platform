@@ -31,11 +31,13 @@ import (
 	"github.com/carlosframework/platform/internal/edge"
 	"github.com/carlosframework/platform/internal/ledger"
 	"github.com/carlosframework/platform/internal/ledger/carbon"
+	"github.com/carlosframework/platform/internal/ledger/check"
 	"github.com/carlosframework/platform/internal/ledger/contributors"
 	"github.com/carlosframework/platform/internal/ledger/milestones"
 	"github.com/carlosframework/platform/internal/ledger/prompts"
 	"github.com/carlosframework/platform/internal/ledger/prompts/control"
 	"github.com/carlosframework/platform/internal/ledger/prompts/leakscan"
+	"github.com/carlosframework/platform/internal/ledger/prompts/redact"
 	"github.com/carlosframework/platform/internal/ledger/prompts/store"
 	"github.com/carlosframework/platform/internal/ledger/roadmap"
 	"github.com/carlosframework/platform/internal/release"
@@ -2949,6 +2951,16 @@ func setCarbonSourceEnv(t *testing.T) {
 	t.Setenv("CARLOS_LEDGER_SOURCE", testCarbonSource)
 }
 
+// noPromptsStoreEnv points $CARLOS_PROMPTS_DIR at an empty, never-initialised
+// temp directory — store.Exists() false, check's "n/a" gate (design decision
+// 10) — so a runLedgerCheck test that only cares about the carbon/
+// contributors lines gets a deterministic prompts row regardless of what
+// this machine's own real ~/.carlos/prompts happens to hold.
+func noPromptsStoreEnv(t *testing.T) {
+	t.Helper()
+	t.Setenv("CARLOS_PROMPTS_DIR", filepath.Join(t.TempDir(), "prompts"))
+}
+
 // writeCarbonTranscriptLine writes one minimal assistant-message JSONL line
 // at path, creating parent directories, and stamps the file's mtime to
 // day+10:00 UTC.
@@ -4126,6 +4138,7 @@ func TestRunLedgerCheckExitsNonZeroWhenOwed(t *testing.T) {
 		useTempCredentials(t)
 		clearDeploymentEnv(t)
 		setCarbonSourceEnv(t)
+		noPromptsStoreEnv(t)
 
 		dir := t.TempDir()
 		yesterday := time.Now().UTC().AddDate(0, 0, -1).Format("2006-01-02")
@@ -4164,6 +4177,7 @@ func TestRunLedgerCheckCleanExitsZero(t *testing.T) {
 		useTempCredentials(t)
 		clearDeploymentEnv(t)
 		setCarbonSourceEnv(t)
+		noPromptsStoreEnv(t)
 
 		dir := t.TempDir() // exists, empty — no local transcript usage at all
 
@@ -4194,6 +4208,7 @@ func TestRunLedgerCheckCleanExitsZero(t *testing.T) {
 func TestRunLedgerCheckUnknownChainExitsZero(t *testing.T) {
 	if kase := os.Getenv("CARLOS_TEST_LEDGER_CHECK_UNKNOWN"); kase != "" {
 		clearDeploymentEnv(t)
+		noPromptsStoreEnv(t)
 		switch kase {
 		case "corruption":
 			useTempCredentials(t)
@@ -4288,15 +4303,18 @@ func TestRunLedgerCheckUnknownChainExitsZero(t *testing.T) {
 	}
 }
 
-// TestRunLedgerCheckJSONShape: -json emits {"lines":[{"ledger","state",
-// "detail"}, ...]} — the wire shape a script (or the SessionStart hook the
-// spec's /end-session skill installs) reads — and the exit-worthy report
-// underneath it is exactly what an owed carbon day plus an untouched
-// contributors chain should produce.
-func TestRunLedgerCheckJSONShape(t *testing.T) {
+// TestRunLedgerCheckJSONShapeHasThreeLines: -json emits {"lines":[{"ledger",
+// "state","detail"}, ...]} — the wire shape a script (or the SessionStart
+// hook the spec's /end-session skill installs) reads — and Task 10 grows the
+// report to three lines: carbon, contributors, and now prompts, silent (n/a)
+// on this test's store-less machine. The exit-worthy report underneath it is
+// exactly what an owed carbon day plus an untouched contributors chain
+// should still produce — prompts' own n/a must never affect the exit code.
+func TestRunLedgerCheckJSONShapeHasThreeLines(t *testing.T) {
 	useTempCredentials(t)
 	clearDeploymentEnv(t)
 	setCarbonSourceEnv(t)
+	noPromptsStoreEnv(t)
 
 	dir := t.TempDir()
 	yesterday := time.Now().UTC().AddDate(0, 0, -1).Format("2006-01-02")
@@ -4325,8 +4343,8 @@ func TestRunLedgerCheckJSONShape(t *testing.T) {
 	if err := json.Unmarshal(buf.Bytes(), &report); err != nil {
 		t.Fatalf("output = %s, not valid JSON: %v", buf.String(), err)
 	}
-	if len(report.Lines) != 2 {
-		t.Fatalf("lines = %+v, want exactly 2 (carbon, contributors)", report.Lines)
+	if len(report.Lines) != 3 {
+		t.Fatalf("lines = %+v, want exactly 3 (carbon, contributors, prompts)", report.Lines)
 	}
 	byLedger := map[string]string{}
 	for _, l := range report.Lines {
@@ -4337,6 +4355,9 @@ func TestRunLedgerCheckJSONShape(t *testing.T) {
 	}
 	if byLedger["contributors"] != "n/a" {
 		t.Fatalf("contributors state = %q, want n/a (genesis)", byLedger["contributors"])
+	}
+	if byLedger["prompts"] != "n/a" {
+		t.Fatalf("prompts state = %q, want n/a (no registry state on this machine)", byLedger["prompts"])
 	}
 	if !exitCalled || exitCode != 1 {
 		t.Fatalf("ledgerCheckExit called=%v code=%d, want called with 1 (carbon is owed)", exitCalled, exitCode)
@@ -4377,6 +4398,7 @@ func TestRunLedgerCheckWriteFailureExitsTwo(t *testing.T) {
 	useTempCredentials(t)
 	clearDeploymentEnv(t)
 	setCarbonSourceEnv(t)
+	noPromptsStoreEnv(t)
 
 	ts := httptest.NewServer(http.NewServeMux())
 	defer ts.Close()
@@ -4405,6 +4427,277 @@ type failingWriter struct{}
 
 func (failingWriter) Write(p []byte) (int, error) {
 	return 0, fmt.Errorf("failingWriter: simulated write failure")
+}
+
+// ---- carlos ledger check: the prompts line (Plan 4, Task 10) --------------
+
+// checkReportLine is the JSON shape one row of `carlos ledger check -json`
+// decodes into — used by every prompts-line test below that needs to pick
+// one ledger's row out of the report rather than assume it is the only one.
+type checkReportLine struct {
+	Ledger string `json:"ledger"`
+	State  string `json:"state"`
+	Detail string `json:"detail"`
+}
+
+func decodeCheckReport(t *testing.T, raw []byte) []checkReportLine {
+	t.Helper()
+	var r struct {
+		Lines []checkReportLine `json:"lines"`
+	}
+	if err := json.Unmarshal(raw, &r); err != nil {
+		t.Fatalf("output = %s, not valid JSON: %v", raw, err)
+	}
+	return r.Lines
+}
+
+func checkReportLineFor(t *testing.T, lines []checkReportLine, ledger string) checkReportLine {
+	t.Helper()
+	for _, l := range lines {
+		if l.Ledger == ledger {
+			return l
+		}
+	}
+	t.Fatalf("report has no %q line: %+v", ledger, lines)
+	return checkReportLine{}
+}
+
+// mustPromptsPayload builds and marshals a valid prompts.Payload for seeding
+// a fake head entry — every field Payload.Valid() checks, filled with
+// otherwise-arbitrary but self-consistent values so only the two counts a
+// test cares about (sessions, summarised) vary.
+func mustPromptsPayload(t *testing.T, slug, source string, sessions, summarised int) json.RawMessage {
+	t.Helper()
+	redacted := make(map[string]int, len(redact.Categories()))
+	for _, c := range redact.Categories() {
+		redacted[string(c)] = 0
+	}
+	p := prompts.Payload{
+		Kind:           prompts.LedgerName,
+		Slug:           slug,
+		Contributor:    promptsAuthor,
+		Source:         source,
+		ManifestSHA256: strings.Repeat("a", 64),
+		Files:          1,
+		Bytes:          128,
+		Sessions:       sessions,
+		Prompts:        sessions,
+		Summarised:     summarised,
+		Redacted:       redacted,
+		GeneratedAt:    time.Now().UTC().Format(time.RFC3339),
+	}
+	if err := p.Valid(); err != nil {
+		t.Fatalf("mustPromptsPayload: %v", err)
+	}
+	b, err := json.Marshal(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+// writePromptsManualBuild hand-writes a promoted corpus holding only
+// index.json — checkPromptsReadIndex's whole input — behind the same
+// symlink-named-"build" store.Build() reads, without running a real corpus
+// build (which needs a full transcript, a crown-jewel list and a redaction
+// pass this test has no reason to pay for).
+func writePromptsManualBuild(t *testing.T, storeDir, slug string, idx prompts.Index) {
+	t.Helper()
+	target := filepath.Join(storeDir, slug, "manual-build")
+	if err := os.MkdirAll(target, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	b, err := json.MarshalIndent(idx, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(target, prompts.IndexFile), b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(storeDir, slug, "build")
+	_ = os.Remove(link)
+	if err := os.Symlink("manual-build", link); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestRunLedgerCheckIncludesPromptsLine: a registry machine (state.json
+// exists) with nothing local yet gets a third, clean report line — the
+// simplest proof the producer is wired into runLedgerCheck's composition at
+// all, alongside carbon and contributors.
+func TestRunLedgerCheckIncludesPromptsLine(t *testing.T) {
+	useTempCredentials(t)
+	clearDeploymentEnv(t)
+	setCarbonSourceEnv(t)
+
+	storeDir := filepath.Join(t.TempDir(), "prompts")
+	t.Setenv("CARLOS_PROMPTS_DIR", storeDir)
+	if _, err := store.Open(storeDir, promptsAuthor); err != nil {
+		t.Fatal(err)
+	}
+	transcriptsDir := t.TempDir() // exists, empty — nothing local to discover
+
+	ts := httptest.NewServer(http.NewServeMux()) // genesis: every ledger 404s
+	defer ts.Close()
+	loginTo(t, ts.URL, "vicky@keymail.dev")
+
+	buf := captureStdout(t)
+	runLedgerCheck([]string{"-app", "platform", "-account", apiTestAccount, "-transcripts", transcriptsDir, "-json"})
+
+	lines := decodeCheckReport(t, buf.Bytes())
+	if len(lines) != 3 {
+		t.Fatalf("lines = %+v, want exactly 3 (carbon, contributors, prompts)", lines)
+	}
+	got := checkReportLineFor(t, lines, "prompts")
+	if got.State != "ok" {
+		t.Fatalf("prompts state = %q, want ok (a registry machine with nothing local yet)", got.State)
+	}
+	if want := "no local sessions to publish"; got.Detail != want {
+		t.Fatalf("prompts detail = %q, want %q", got.Detail, want)
+	}
+}
+
+// TestRunLedgerCheckPromptsUnknownExitsZero: a registry machine whose
+// console has gone unreachable renders the prompts line unknown, like
+// carbon and contributors do in the same situation — and ruling 21 (unknown
+// is never owed) means ledgerCheckExit must not be called at all when every
+// line is unknown.
+func TestRunLedgerCheckPromptsUnknownExitsZero(t *testing.T) {
+	useTempCredentials(t)
+	clearDeploymentEnv(t)
+	setCarbonSourceEnv(t)
+
+	storeDir := filepath.Join(t.TempDir(), "prompts")
+	t.Setenv("CARLOS_PROMPTS_DIR", storeDir)
+	if _, err := store.Open(storeDir, promptsAuthor); err != nil {
+		t.Fatal(err)
+	}
+
+	ts := httptest.NewServer(http.NewServeMux())
+	loginTo(t, ts.URL, "vicky@keymail.dev")
+	ts.Close() // credential now names an address nothing is listening on
+
+	var exitCalled bool
+	origExit := ledgerCheckExit
+	ledgerCheckExit = func(code int) { exitCalled = true }
+	defer func() { ledgerCheckExit = origExit }()
+
+	buf := captureStdout(t)
+	runLedgerCheck([]string{"-app", "platform", "-account", apiTestAccount, "-transcripts", t.TempDir(), "-json"})
+
+	lines := decodeCheckReport(t, buf.Bytes())
+	got := checkReportLineFor(t, lines, "prompts")
+	if got.State != "unknown" {
+		t.Fatalf("prompts state = %q, want unknown (console unreachable)", got.State)
+	}
+	if !strings.Contains(got.Detail, "console unreachable") {
+		t.Fatalf("prompts detail = %q, want it to say the console is unreachable", got.Detail)
+	}
+	if exitCalled {
+		t.Fatal("ledgerCheckExit was called even though every line is unknown — unknown must never be owed")
+	}
+}
+
+// TestRunLedgerCheckSourceFlagOverridesLabel: the Plan-3 -source carry
+// (design decision 11 / ruling 16). Without it, this machine's own salt
+// label has no published carbon periods (they were published under a
+// DIFFERENT label), so a local transcript day reads as unaccrued — a
+// spurious owed for a machine that carried its label somewhere new. With
+// -source naming the label it actually published under, the same local day
+// reads as already covered.
+func TestRunLedgerCheckSourceFlagOverridesLabel(t *testing.T) {
+	useTempCredentials(t)
+	clearDeploymentEnv(t)
+	setCarbonSourceEnv(t) // this machine's own label: testCarbonSource
+	noPromptsStoreEnv(t)
+
+	const otherSource = "wilbur-nightowl"
+
+	dir := t.TempDir()
+	yesterday := time.Now().UTC().AddDate(0, 0, -1).Format("2006-01-02")
+	writeCarbonTranscriptLine(t, filepath.Join(dir, "proj", "s1.jsonl"), yesterday, "sess-1", "msg-1", 1000)
+
+	// Published under a source OTHER than this machine's own label.
+	fake := newFakeCarbonLedger(t, mustCarbonPayload(t, yesterday, yesterday, otherSource, 1000))
+	ts := httptest.NewServer(fake.handler())
+	defer ts.Close()
+	loginTo(t, ts.URL, "vicky@keymail.dev")
+
+	// The first call is expected to be owed (real work), which would
+	// otherwise call the real os.Exit(1) and kill this whole test binary.
+	origExit := ledgerCheckExit
+	ledgerCheckExit = func(int) {}
+	defer func() { ledgerCheckExit = origExit }()
+
+	buf := captureStdout(t)
+	runLedgerCheck([]string{"-app", "platform", "-account", apiTestAccount, "-transcripts", dir, "-json"})
+	without := checkReportLineFor(t, decodeCheckReport(t, buf.Bytes()), "carbon")
+	if without.State != "owed" {
+		t.Fatalf("without -source, carbon state = %q, want owed (this machine's own label has no published periods)", without.State)
+	}
+
+	buf.Reset()
+	runLedgerCheck([]string{"-app", "platform", "-account", apiTestAccount, "-transcripts", dir, "-source", otherSource, "-json"})
+	with := checkReportLineFor(t, decodeCheckReport(t, buf.Bytes()), "carbon")
+	if with.State != "ok" {
+		t.Fatalf("with -source %s, carbon state = %q, want ok (truthful against the label it actually published under)", otherSource, with.State)
+	}
+	if !strings.Contains(with.Detail, otherSource) {
+		t.Fatalf("with -source, carbon detail = %q, want it to name %s", with.Detail, otherSource)
+	}
+}
+
+// TestPromptsLineReportsHeadIndexDrift: the head entry's own aggregate
+// counts are cross-checked against the promoted build's local index.json
+// (design decision 10's own text: "A head that disagrees with the local
+// index renders owed naming the drift"). Here the local index says 2
+// sessions/1 summarised and the published head says 5/5 — a corpus
+// published from a different machine's build under the same slug is
+// exactly the situation check.Prompts' own six wordings cannot express (it
+// only ever sees id sets, never a foreign build's counts), so this must be
+// caught before check.Prompts is even called, naming both sets of numbers.
+func TestPromptsLineReportsHeadIndexDrift(t *testing.T) {
+	useTempCredentials(t)
+	clearDeploymentEnv(t)
+
+	storeDir := filepath.Join(t.TempDir(), "prompts")
+	root := t.TempDir() // exists, empty — the local walk itself is not what's under test
+	t.Setenv("CARLOS_PROMPTS_DIR", storeDir)
+
+	if _, err := store.Open(storeDir, promptsAuthor); err != nil {
+		t.Fatal(err)
+	}
+	writePromptsManualBuild(t, storeDir, promptsSlug, prompts.Index{
+		Schema: prompts.Schema, Source: testCarbonSource, Contributor: promptsAuthor, Slug: promptsSlug,
+		Note: prompts.Note, Why: map[string]string{},
+		Totals:   prompts.Totals{Sessions: 2, Prompts: 2, Summarised: 1},
+		Sessions: []prompts.SessionRow{{ID: promptsSessionA, Prompts: 1, Summary: "s"}, {ID: promptsSessionB, Prompts: 1}},
+	})
+
+	head := mustPromptsPayload(t, promptsSlug, testCarbonSource, 5, 5)
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /api/cli/apps/"+apiTestAccount+"/platform/ledgers/"+prompts.LedgerName+"/entries",
+		func(w http.ResponseWriter, r *http.Request) {
+			json.NewEncoder(w).Encode(promptsEntriesResponse(head))
+		})
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+	loginTo(t, ts.URL, "vicky@keymail.dev")
+
+	sess, sessErr := ledgerCheckSession("")
+	if sessErr != nil {
+		t.Fatal(sessErr)
+	}
+	line := checkPromptsLine(context.Background(), sess, nil, apiTestAccount, "platform", root)
+
+	if line.State != check.StateOwed {
+		t.Fatalf("state = %q, want owed (head/index drift): %+v", line.State, line)
+	}
+	for _, want := range []string{"5", "5", "2", "1"} {
+		if !strings.Contains(line.Detail, want) {
+			t.Fatalf("detail = %q, want it to name both the head's and the local index's counts", line.Detail)
+		}
+	}
 }
 
 // TestChainVerificationMessageHasOneDefinition (review IMPORTANT 1a, carried
@@ -4519,6 +4812,7 @@ func TestCheckCarbonScanHasItsOwnBudgetSeparateFromConsoleTimeout(t *testing.T) 
 	useTempCredentials(t)
 	clearDeploymentEnv(t)
 	setCarbonSourceEnv(t)
+	noPromptsStoreEnv(t)
 
 	dir := t.TempDir()
 	yesterday := time.Now().UTC().AddDate(0, 0, -1).Format("2006-01-02")

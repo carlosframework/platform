@@ -3706,7 +3706,7 @@ func readPromptsPersonal(path string) (control.Personal, error) {
 // checkLedgerUsage is runLedgerCheck's own usage line — printed on a missing
 // -app, matching every other ledger verb's before-dialing usage refusal.
 const checkLedgerUsage = "usage: carlos ledger check -app <a> [-account <acct>] [-transcripts <dir>] " +
-	"[-horizon 7] [-timeout 10s] [-json]"
+	"[-horizon 7] [-timeout 10s] [-source <label>] [-json]"
 
 // carbonLocalScanTimeout bounds ONLY the local transcript disk walk
 // checkCarbonLine runs, on its own context — deliberately not the same
@@ -3797,18 +3797,36 @@ func carbonCheckScanFrom(covered []carbon.Period) (time.Time, error) {
 // everything to check.Carbon. Any failure along the way becomes
 // check.StateUnknown — check.Carbon itself is only ever reached once every
 // input it needs is known good, so it can never itself return unknown.
-func checkCarbonLine(ctx context.Context, sess *apiSession, sessErr error, account, app, transcriptsFlag string, horizonDays int) check.Line {
+//
+// sourceOverride is the Plan-3 carry (design decision 11 / ruling 16):
+// -source on `carlos ledger check`, matching `carlos ledger carbon accrue
+// -source` exactly — same shape check (carbon.ValidSourceLabel), same
+// skip-the-salt-file behaviour. Empty means "read the salt file", the
+// existing default; a non-empty value is validated and used as-is, so a
+// machine carrying its label elsewhere (moved, cloned, restored) reports a
+// truthful carbon line instead of a spurious owed against a label nothing
+// here ever published under.
+func checkCarbonLine(ctx context.Context, sess *apiSession, sessErr error, account, app, transcriptsFlag string, horizonDays int, sourceOverride string) check.Line {
 	if sessErr != nil {
 		return check.Line{Ledger: carbonLedgerName, State: check.StateUnknown, Detail: sessErr.Error()}
 	}
 
-	src, err := carbon.PeekSourceLabel()
-	if err != nil {
-		if errors.Is(err, carbon.ErrNoSourceLabel) {
+	src := sourceOverride
+	if src != "" {
+		if !carbon.ValidSourceLabel(src) {
 			return check.Line{Ledger: carbonLedgerName, State: check.StateUnknown,
-				Detail: "no source label yet — run carlos ledger carbon accrue once"}
+				Detail: fmt.Sprintf("-source %q is not a name-pair label like ada-stargazing", src)}
 		}
-		return check.Line{Ledger: carbonLedgerName, State: check.StateUnknown, Detail: err.Error()}
+	} else {
+		var err error
+		src, err = carbon.PeekSourceLabel()
+		if err != nil {
+			if errors.Is(err, carbon.ErrNoSourceLabel) {
+				return check.Line{Ledger: carbonLedgerName, State: check.StateUnknown,
+					Detail: "no source label yet — run carlos ledger carbon accrue once"}
+			}
+			return check.Line{Ledger: carbonLedgerName, State: check.StateUnknown, Detail: err.Error()}
+		}
 	}
 
 	var steps []ledger.Step
@@ -3901,6 +3919,153 @@ func checkContributorsLine(ctx context.Context, sess *apiSession, sessErr error,
 	return check.Contributors(updatedAt, time.Now())
 }
 
+// checkPromptsLine is check's prompts check.Line producer (§5.3, design
+// decision 10, ruling 12). A machine with no ~/.carlos/prompts state hears
+// NOTHING at all — §3.3 makes publishing a contributor's own choice, and the
+// nudge must never precede it — checked with a plain, read-only
+// store.Contributor peek that needs no console session at all, the same
+// posture carbon.PeekSourceLabel takes for exactly the same reason.
+//
+// Once a registry machine is confirmed, everything else needs the console:
+// the local id set (store.SessionIDs, the retained corpus, plus a bounded
+// transcript.Discover via promptsSessionPaths for sessions not yet
+// retained — no content read, either way) and the head entry's own
+// aggregate counts, cross-checked against the promoted build's local
+// index.json. A head that disagrees with the local index (different
+// sessions/summarised counts — a stale local build, or a corpus last
+// published from a different machine sharing this slug) renders owed naming
+// the drift directly, rather than handing check.Prompts numbers this line
+// already knows cannot be trusted. Everything else funnels into
+// check.Prompts, which is pure and never itself returns unknown.
+func checkPromptsLine(ctx context.Context, sess *apiSession, sessErr error, account, app, transcriptsFlag string) check.Line {
+	dir, err := store.DefaultDir()
+	if err != nil {
+		return check.Line{Ledger: prompts.LedgerName, State: check.StateUnknown, Detail: err.Error()}
+	}
+	contributor, err := store.Contributor(dir)
+	if os.IsNotExist(err) {
+		return check.Prompts(false, nil, nil, 0)
+	}
+	if err != nil {
+		return check.Line{Ledger: prompts.LedgerName, State: check.StateUnknown, Detail: err.Error()}
+	}
+	// hasStore is true from here on: every remaining input needs either a
+	// console session or a local build, so a session failure now DOES belong
+	// to this line — unlike the n/a case above, which needs neither.
+	if sessErr != nil {
+		return check.Line{Ledger: prompts.LedgerName, State: check.StateUnknown, Detail: sessErr.Error()}
+	}
+
+	st, err := store.Open(dir, contributor)
+	if err != nil {
+		return check.Line{Ledger: prompts.LedgerName, State: check.StateUnknown, Detail: err.Error()}
+	}
+	localIDs, err := checkPromptsLocalIDs(st, transcriptsFlag)
+	if err != nil {
+		return check.Line{Ledger: prompts.LedgerName, State: check.StateUnknown, Detail: err.Error()}
+	}
+
+	page, err := sess.ledgerEntries(ctx, account, app, prompts.LedgerName, ledger.Cursor{}, 1)
+	if err != nil && !errors.Is(err, errNoLedgerHead) {
+		return check.Line{Ledger: prompts.LedgerName, State: check.StateUnknown, Detail: checkUnknownDetail(err)}
+	}
+	if err != nil || len(page.Entries) == 0 {
+		// Nothing published yet — every local session reads as unpublished.
+		return check.Prompts(true, localIDs, nil, 0)
+	}
+	head, err := prompts.ParsePayload(page.Entries[0].Entry.Payload)
+	if err != nil {
+		return check.Line{Ledger: prompts.LedgerName, State: check.StateUnknown, Detail: err.Error()}
+	}
+
+	corpusDir, err := st.Build()
+	if os.IsNotExist(err) {
+		// A head is published, but this machine has never promoted a build
+		// of its own to cross-check it against — every local session still
+		// reads as unpublished from here.
+		return check.Prompts(true, localIDs, nil, 0)
+	}
+	if err != nil {
+		return check.Line{Ledger: prompts.LedgerName, State: check.StateUnknown, Detail: err.Error()}
+	}
+	idx, err := checkPromptsReadIndex(corpusDir)
+	if err != nil {
+		return check.Line{Ledger: prompts.LedgerName, State: check.StateUnknown, Detail: err.Error()}
+	}
+
+	if idx.Totals.Sessions != head.Sessions || idx.Totals.Summarised != head.Summarised {
+		return check.Line{Ledger: prompts.LedgerName, State: check.StateOwed, Detail: fmt.Sprintf(
+			"the published corpus reports %d session(s)/%d summarised but this machine's local index reports %d/%d — republish from this machine, or the last publish came from a different one",
+			head.Sessions, head.Summarised, idx.Totals.Sessions, idx.Totals.Summarised)}
+	}
+
+	publishedIDs := make([]string, 0, len(idx.Sessions))
+	for _, row := range idx.Sessions {
+		publishedIDs = append(publishedIDs, row.ID)
+	}
+	// Withheld sessions are tombstones — §6.3's rows with no summary field at
+	// all, never counted against "no summary yet".
+	unsummarised := idx.Totals.Sessions - idx.Totals.Withheld - idx.Totals.Summarised
+	if unsummarised < 0 {
+		unsummarised = 0
+	}
+	return check.Prompts(true, localIDs, publishedIDs, unsummarised)
+}
+
+// checkPromptsLocalIDs is checkPromptsLine's local id set: every session
+// this machine has already retained (store.SessionIDs) unioned with every
+// session a bounded transcript.Discover can still see on disk
+// (promptsSessionPaths, which filters to files that look like session ids —
+// the same filter the build itself uses). Neither reads a file's content —
+// only its path — matching the "no transcript content" constraint the whole
+// prompts check line is held to.
+func checkPromptsLocalIDs(st *store.Store, transcriptsFlag string) ([]string, error) {
+	retained, err := st.SessionIDs()
+	if err != nil {
+		return nil, err
+	}
+	root, err := promptsTranscriptRoot(transcriptsFlag)
+	if err != nil {
+		return nil, err
+	}
+	paths, err := promptsSessionPaths(root)
+	if err != nil {
+		return nil, err
+	}
+	set := make(map[string]bool, len(retained)+len(paths))
+	for _, id := range retained {
+		set[id] = true
+	}
+	for _, p := range paths {
+		base := filepath.Base(p)
+		set[strings.TrimSuffix(base, filepath.Ext(base))] = true
+	}
+	ids := make([]string, 0, len(set))
+	for id := range set {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	return ids, nil
+}
+
+// checkPromptsReadIndex reads a promoted corpus's index.json directly — not
+// prompts.LoadCorpus, which hashes and holds every corpus file (including
+// the prompt shards) in memory to verify manifest/file agreement. check only
+// needs the totals and the row ids, and this line's whole point is to stay
+// as fast as carbon's (no content read, no redaction pass, no Haiku call).
+func checkPromptsReadIndex(corpusDir string) (prompts.Index, error) {
+	path := filepath.Join(corpusDir, prompts.IndexFile)
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return prompts.Index{}, err
+	}
+	var idx prompts.Index
+	if err := json.Unmarshal(raw, &idx); err != nil {
+		return prompts.Index{}, fmt.Errorf("prompts: decoding %s: %w", path, err)
+	}
+	return idx, nil
+}
+
 // runLedgerCheck is §5.3's freshness verb: one line per ledger this binary
 // knows how to check, exit 1 only when a line names REAL owed work. Unlike
 // every other ledger verb, a console session failure here is not fatal — it
@@ -3914,6 +4079,7 @@ func runLedgerCheck(args []string) {
 	transcripts := fs.String("transcripts", "", "local transcript root (default: $CLAUDE_PROJECTS_DIR, else ~/.claude/projects)")
 	horizon := fs.Int("horizon", carbon.PruneHorizonDays, "days before the oldest unaccrued carbon day counts as past the local prune horizon (warn, not just owed)")
 	timeout := fs.Duration("timeout", 10*time.Second, "how long to wait on the console before rendering a line unknown")
+	sourceFlag := fs.String("source", "", "override the carbon source label this check reports and scans against (default: $CARLOS_LEDGER_SOURCE, else the salt file) — matches carlos ledger carbon accrue -source")
 	jsonOut := fs.Bool("json", false, `print the report as JSON ({"lines":[{"ledger","state","detail"}]}) instead of a table`)
 	consoleFlag := fs.String("console", "", "console origin to check through (default: the only logged-in one)")
 	fs.Parse(args)
@@ -3934,8 +4100,9 @@ func runLedgerCheck(args []string) {
 	sess, sessErr := ledgerCheckSession(*consoleFlag)
 
 	var report check.Report
-	report.Add(checkCarbonLine(ctx, sess, sessErr, *acctRaw, *app, *transcripts, *horizon))
+	report.Add(checkCarbonLine(ctx, sess, sessErr, *acctRaw, *app, *transcripts, *horizon, *sourceFlag))
 	report.Add(checkContributorsLine(ctx, sess, sessErr, *acctRaw, *app))
+	report.Add(checkPromptsLine(ctx, sess, sessErr, *acctRaw, *app, *transcripts))
 
 	var werr error
 	if *jsonOut {
