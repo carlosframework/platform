@@ -1118,7 +1118,7 @@ func TestAccountsMigrateDoesNotCopyTheProductionFlag(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	out, err := run("accounts", "create", "-registry", regPath, "-name", "Kass", "-owner", "paul@keymail.dev")
+	out, err := run("accounts", "create", "-registry", regPath, "-name", "kass", "-owner", "paul@keymail.dev")
 	if err != nil {
 		t.Fatalf("accounts create: %v\n%s", err, out)
 	}
