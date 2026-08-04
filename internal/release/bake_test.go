@@ -356,3 +356,13 @@ func TestFirstSeenSaveReplacesFileItCannotWriteInPlace(t *testing.T) {
 		t.Fatal("observation missing after Save")
 	}
 }
+
+// The pipelines spec defines edge as "picked up as it lands — no human in
+// the loop, by definition". Without its own entry, HoldFor fail-closes edge
+// to 72h — longer than beta, and a spec violation (2026-08-04 console bake
+// controls spec, §1/§8).
+func TestHoldForEdgeIsZero(t *testing.T) {
+	if d := HoldFor(DefaultHolds, "edge"); d != 0 {
+		t.Fatalf("edge hold = %v, want 0", d)
+	}
+}

@@ -13,7 +13,8 @@
 // promote`). beta's 24h absorbs the caught-within-a-day mass of real
 // supply-chain incidents; stable's 72h additionally spans a weekend, so a
 // Friday-night malicious publish is seen by a human on Monday with margin to
-// pull it back.
+// pull it back. edge has no window either — merged to main is picked up as it
+// lands (pipelines spec §3).
 //
 // There is deliberately NO publisher-side bypass ("critical fix, skip the
 // hold") — that flag is the first thing an attacker sets. The bypass is
@@ -35,6 +36,7 @@ import (
 // overrides come from host config as a replacement map passed by the caller.
 var DefaultHolds = map[string]time.Duration{
 	"canary/*": 0,
+	"edge":     0,
 	"beta":     24 * time.Hour,
 	"stable":   72 * time.Hour,
 }
