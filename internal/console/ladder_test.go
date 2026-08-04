@@ -652,6 +652,77 @@ func TestLadderBakeControlsMemberView(t *testing.T) {
 	}
 }
 
+// An UNREADABLE flag must not strand the app. The boxes fail toward baking
+// (spec §4), so an app whose flag object will not verify — a root key
+// rotation makes this every production app at once — bakes forever, and the
+// page's error text alone offers no way out. Re-declaring is the repair:
+// SetProduction CASes over whatever unverifiable bytes are there.
+func TestLadderUnreadableFlagOffersRepair(t *testing.T) {
+	fx := newConsoleFixture(t)
+	c := signInPaul(t, fx)
+	if _, err := fx.rel.Put(context.Background(),
+		release.ProductionKey(release.OpsAccount, "kass"), []byte("{not a wrapper"), ""); err != nil {
+		t.Fatal(err)
+	}
+	_, _, body := get(t, c, fx.u("/apps/kass"))
+	if !strings.Contains(body, "Production flag unreadable") {
+		t.Fatalf("no error line for an unverifiable flag:\n%s", body)
+	}
+	if !strings.Contains(body, `action="/a/bab/apps/kass/production"`) ||
+		!strings.Contains(body, `name="production" value="on"`) {
+		t.Fatalf("an unreadable flag offers no repair form — the app bakes forever:\n%s", body)
+	}
+	if !strings.Contains(body, "Re-declare production") {
+		t.Fatalf("the repair control is not named as a re-declaration:\n%s", body)
+	}
+	// The safe direction only: turning OFF over an unverifiable flag is still
+	// the owner's, through the ordinary control, and is not offered here.
+	if strings.Contains(body, `name="production" value="off"`) {
+		t.Error("the error branch offers turn-off; only the safe direction belongs here")
+	}
+	// And the repair actually lands: a member's plain POST replaces the
+	// garbage with a verifiable flag.
+	csrf := sessionToken(t, fx, c)
+	if status, _, b := postForm(t, c, fx.u("/apps/kass/production"),
+		url.Values{"csrf": {csrf}, "production": {"on"}}); status != http.StatusSeeOther {
+		t.Fatalf("re-declare = %d, want 303:\n%s", status, b)
+	}
+	if f, err := release.GetProduction(context.Background(), fx.rel, fx.pub,
+		release.OpsAccount, "kass"); err != nil || f == nil || !f.Production {
+		t.Fatalf("flag = %+v, %v after the re-declaration, want a verifiable production: true", f, err)
+	}
+}
+
+// The turning-off branch, through the HTML: an off-flag younger than the
+// ratchet on an app with a held channel says hosts are still ratcheting, and
+// offers the instant way back on (any member's, the safe direction).
+func TestLadderTurningOffOffersTurnBackOn(t *testing.T) {
+	fx := newConsoleFixture(t)
+	shipVersion(t, fx, "kass", "v3")
+	seedChannel(t, fx, "kass", "beta", "v3") // a held channel: beta bakes
+	c := signInPaul(t, fx)
+	ctx := context.Background()
+	if err := release.SetProduction(ctx, fx.rel, fx.priv, release.OpsAccount, "kass", true, "test"); err != nil {
+		t.Fatal(err)
+	}
+	if err := release.SetProduction(ctx, fx.rel, fx.priv, release.OpsAccount, "kass", false, "test"); err != nil {
+		t.Fatal(err)
+	}
+	_, _, body := get(t, c, fx.u("/apps/kass"))
+	if !strings.Contains(body, "turning off") {
+		t.Fatalf("a fresh off-flag on a held app does not say hosts are still ratcheting:\n%s", body)
+	}
+	if !strings.Contains(body, `name="production" value="on"`) ||
+		!strings.Contains(body, "Turn back on") {
+		t.Fatalf("the turning-off state offers no way back on:\n%s", body)
+	}
+	// Not the default-off line: this app has an off-flag mid-ratchet, and
+	// telling the operator hosts adopt immediately would be false for ~72h.
+	if strings.Contains(body, "hosts adopt releases immediately") {
+		t.Error("mid-ratchet, the page claims hosts already adopt immediately")
+	}
+}
+
 // The prod-wiring nudge: a stable route with bake off gets the persistent
 // recommendation line.
 func TestLadderNudgesProdWiredBakeOff(t *testing.T) {

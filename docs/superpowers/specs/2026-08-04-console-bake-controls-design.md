@@ -226,6 +226,20 @@ Console compromise short of the root key gets nothing: every control sits
 behind owner + fresh passkey, server-side, fail-closed when Keymail is
 unreachable (stepup.go's existing properties).
 
+The member-race asymmetry is accepted, not overlooked. Turning the flag ON is
+any member's and takes effect immediately; turning it OFF is owner + passkey
+and then a 72h ratchet on every box. So a member who wants the window kept can
+re-impose it the instant an owner removes it, and can keep doing so — each
+flip costing them one click and the owner a passkey confirmation plus another
+three days. That asymmetry is the same fail-safe direction the rest of the
+design leans on (the cheap, instant move is always the protective one), and
+the remedies are the ordinary ones: remove the member, and fast-track the
+individual releases that need to ship meanwhile — fast-track is per release
+and unaffected by the standing flag. Nothing here is quiet: every flip in
+either direction is audited with its actor and displayed on the app page, so a
+member re-imposing the window against an owner is visible in the trail rather
+than a mystery about why the fleet will not adopt.
+
 ## 10. Non-goals
 
 - CLI fast-track flag (a root-key holder at a terminal has stronger powers

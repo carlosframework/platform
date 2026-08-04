@@ -269,7 +269,7 @@ func runAccountsMigrate(args []string) {
 	// Where the app's objects are RIGHT NOW. This is the whole hazard of the
 	// verb, so it is resolved the way the runtime resolves them and not by
 	// assuming a prefix.
-	plan, srcAcct := migrationPlan(ctx, store, *app, *from, *to, dst)
+	plan, srcAcct, hadProduction := migrationPlan(ctx, store, *app, *from, *to, dst)
 	if len(plan) == 0 {
 		fmt.Printf("nothing under %s — nothing to copy\n", release.AppPrefix(srcAcct, *app))
 	}
@@ -343,6 +343,14 @@ func runAccountsMigrate(args []string) {
 		}
 		fmt.Printf("copied %s -> %s\n", c.from, c.to)
 	}
+	// The one object that does not travel. Loud, because nothing downstream
+	// will notice: a destination with no flag simply defaults to "not
+	// production", so the app stops baking silently rather than failing.
+	if hadProduction {
+		fmt.Println("\nNOT COPIED:")
+		fmt.Printf("  %s: carried a production declaration — re-declare it at the destination "+
+			"(the flag is signed per-account and cannot be copied)\n", *app)
+	}
 	if !*dryRun {
 		verifyMigratedPointers(ctx, store, *app, srcAcct, *to, keptPointers)
 	}
@@ -395,6 +403,26 @@ type copyOp struct {
 // pointer rather than an immutable release object.
 func isChannelPointer(rel string) bool { return strings.HasPrefix(rel, "channels/") }
 
+// productionFlagRel is the production flag's key relative to an app prefix —
+// the ONE object this verb must not carry across. Its signed payload NAMES
+// the source account, so a byte copy fails validateProductionFlag at the
+// destination forever: the console shows an unreadable flag, and every box
+// fails toward baking, holding the app's beta and stable heads with no expiry
+// and nothing that reads like an error (verifyMigratedPointers checks channel
+// pointers only). It is re-declared at the destination instead — one POST on
+// the app page, or the same by hand.
+const productionFlagRel = "production.json"
+
+// planCopy adds one object to the migration plan, dropping the production
+// flag and recording that the source had one so the verb can say so.
+func planCopy(out []copyOp, hadProduction *bool, from, rel, dst string) []copyOp {
+	if rel == productionFlagRel {
+		*hadProduction = true
+		return out
+	}
+	return append(out, copyOp{from, dst + rel, isChannelPointer(rel)})
+}
+
 // putOverwrite writes body at key whatever is there now: read the etag, put
 // with it, one retry on a lost race (the CAS-guarded read-then-write the
 // fleet publisher and the console's manifest writer both use). Reports
@@ -443,9 +471,13 @@ func putOverwrite(ctx context.Context, s release.Store, key string, body []byte)
 // under both.) `-from` overrides it with a single explicit prefix, for moving
 // between two non-ops accounts.
 //
-// Returns the copies to make and the account the app is being moved FROM (for
-// the post-copy verification).
-func migrationPlan(ctx context.Context, store release.Store, app, from, to, dst string) ([]copyOp, string) {
+// The production flag is the one object deliberately NOT copied — see
+// productionFlagRel. The third return says the source carried one, so the
+// verb can tell the operator to re-declare it.
+//
+// Returns the copies to make, the account the app is being moved FROM (for
+// the post-copy verification), and whether a production flag was skipped.
+func migrationPlan(ctx context.Context, store release.Store, app, from, to, dst string) ([]copyOp, string, bool) {
 	// The account-less keys, named explicitly. Checked BEFORE ValidAccount:
 	// acctRe is [a-z]{3,16}, which "legacy" satisfies, so the order is what
 	// keeps the sentinel from being read as an account sqid.
@@ -460,11 +492,12 @@ func migrationPlan(ctx context.Context, store release.Store, app, from, to, dst 
 		}
 		fmt.Printf("source: %s (the legacy, account-less keys)\n", src)
 		var out []copyOp
+		hadProduction := false
 		for _, k := range keys {
 			rel := strings.TrimPrefix(k, src)
-			out = append(out, copyOp{k, dst + rel, isChannelPointer(rel)})
+			out = planCopy(out, &hadProduction, k, rel, dst)
 		}
-		return out, release.LegacySource
+		return out, release.LegacySource, hadProduction
 	}
 	if from != "" {
 		if !release.ValidAccount(from) {
@@ -479,11 +512,12 @@ func migrationPlan(ctx context.Context, store release.Store, app, from, to, dst 
 			log.Fatalf("accounts migrate: list %s: %v", src, err)
 		}
 		var out []copyOp
+		hadProduction := false
 		for _, k := range keys {
 			rel := strings.TrimPrefix(k, src)
-			out = append(out, copyOp{k, dst + rel, isChannelPointer(rel)})
+			out = planCopy(out, &hadProduction, k, rel, dst)
 		}
-		return out, from
+		return out, from, hadProduction
 	}
 
 	if to == release.OpsAccount {
@@ -517,19 +551,20 @@ func migrationPlan(ctx context.Context, store release.Store, app, from, to, dst 
 	// per-key precedence described above.
 	seen := map[string]bool{}
 	var out []copyOp
+	hadProduction := false
 	for _, k := range opsKeys {
 		rel := strings.TrimPrefix(k, opsPrefix)
 		seen[rel] = true
-		out = append(out, copyOp{k, dst + rel, isChannelPointer(rel)})
+		out = planCopy(out, &hadProduction, k, rel, dst)
 	}
 	for _, k := range legacyKeys {
 		rel := strings.TrimPrefix(k, legacyPrefix)
 		if seen[rel] {
 			continue // the qualified copy is the live one
 		}
-		out = append(out, copyOp{k, dst + rel, isChannelPointer(rel)})
+		out = planCopy(out, &hadProduction, k, rel, dst)
 	}
-	return out, release.OpsAccount
+	return out, release.OpsAccount, hadProduction
 }
 
 // verifyMigratedPointers re-reads every channel pointer after the copy and

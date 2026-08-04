@@ -1383,13 +1383,29 @@ func (s *Server) handlePromote(w http.ResponseWriter, r *http.Request) {
 	// now?" and the human said yes — in the same passkey-confirmed action.
 	// Turning ON is any member's anyway, so no extra gate; flips only when
 	// the flag is actually off, so a stray field on a repeat is a no-op.
-	if r.FormValue("enable_bake") == "1" && ferr == nil && !baking {
-		if err := release.SetProduction(ctx, s.cfg.Releases, s.cfg.Key, acct.Sqid, app, true, addr); err != nil {
-			log.Printf("console: enable_bake %s: %v", app, err)
-		} else {
-			s.audit(acct, app, addr, "production", "enabled the supply-chain bake (production: on, at stable promote)")
-			msg += " Supply-chain bake enabled."
-			baking = true
+	// Both failure paths SAY so. The human ticked a box in a passkey-confirmed
+	// action; a log line they will never read is not an answer, and a silent
+	// skip leaves them believing the app bakes when it does not.
+	if r.FormValue("enable_bake") == "1" {
+		switch {
+		case ferr != nil:
+			// The read failed, so the flip was never attempted: writing over a
+			// flag nobody could read is the repair path's job (the app page's
+			// re-declare control), not a promote's side effect. baking is true
+			// here only because an unreadable flag fails TOWARD baking — which
+			// settles nothing about what this app has declared.
+			msg += " The production flag could not be read, so the bake was not enabled — use the toggle on the app page."
+		case baking:
+			// Already on: a stray checkbox on a repeat is a no-op, as before.
+		default:
+			if err := release.SetProduction(ctx, s.cfg.Releases, s.cfg.Key, acct.Sqid, app, true, addr); err != nil {
+				log.Printf("console: enable_bake %s: %v", app, err)
+				msg += " Enabling the supply-chain bake failed — use the toggle on the app page."
+			} else {
+				s.audit(acct, app, addr, "production", "enabled the supply-chain bake (production: on, at stable promote)")
+				msg += " Supply-chain bake enabled."
+				baking = true
+			}
 		}
 	}
 	if baking && release.HoldFor(release.DefaultHolds, channel) > 0 {
@@ -1561,6 +1577,23 @@ func (s *Server) handleFastTrack(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !s.requireFreshAuth(w, r, addr, raw) {
+		return
+	}
+	// A channel with no bake window has nothing to waive, and the waiver is
+	// not inert on it: FastTrack re-signs the pointer, which re-stamps
+	// PromotedAt — and PromotedAt is what CanaryExpired reads, so waiving a
+	// canary would silently renew its TTL lease and badge a channel that
+	// never bakes as "fast-tracked past the bake window", forever.
+	//
+	// Placed HERE, after both owner gates, and not with the cheap refusals
+	// above: HoldFor is pure vocabulary and leaks nothing on its own, but a
+	// refusal that fires before the owner check would make this endpoint's
+	// response vary with the channel name for a NON-OWNER, who must see the
+	// byte-identical 404 and nothing else. The mandated order (session → CSRF
+	// → owner 404 → requireFreshAuth LAST) then leaves only this spot. The
+	// cost is a passkey tap spent on a refusal; the alternative is an oracle.
+	if release.HoldFor(release.DefaultHolds, channel) == 0 {
+		back("err", "Channel "+channel+" has no bake window — there is nothing to fast-track.")
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)

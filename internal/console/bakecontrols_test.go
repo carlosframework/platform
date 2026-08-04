@@ -190,6 +190,41 @@ func TestFastTrackIsOwnerPasskeyGatedAndLands(t *testing.T) {
 	auditedBy(t, fx, "kass", "fast-track", "paul@keymail.dev", "waived the bake window for v1 on stable")
 }
 
+// Fast-tracking a channel that never bakes is refused. It looks inert —
+// adopt ignores the waiver on a zero-hold channel — but the re-sign stamps a
+// fresh PromotedAt, which is exactly what the canary TTL lease is measured
+// from: the post would quietly renew the lease and leave a permanent
+// "fast-tracked past the bake window" badge on a channel that has no window.
+func TestFastTrackRefusesAChannelWithNoBakeWindow(t *testing.T) {
+	fx := newConsoleFixture(t)
+	shipVersion(t, fx, "kass", "v3")
+	seedChannel(t, fx, "kass", "canary/x", "v3")
+	before := fx.channelVersion(t, "kass", "canary/x")
+	c := signInPaul(t, fx)
+	csrf := sessionToken(t, fx, c)
+
+	status, _, _ := postGated(t, fx, c, fx.u("/apps/kass/fasttrack"),
+		url.Values{"csrf": {csrf}, "channel": {"canary/x"}})
+	if status != http.StatusSeeOther {
+		t.Fatalf("fast-track of a bake-free channel = %d, want the flash redirect", status)
+	}
+	if _, _, body := get(t, c, fx.u("/apps/kass")); !strings.Contains(body,
+		"Channel canary/x has no bake window — there is nothing to fast-track.") {
+		t.Fatalf("no refusal flash:\n%s", body)
+	}
+	after := fx.channelVersion(t, "kass", "canary/x")
+	if after.FastTrack {
+		t.Fatal("a bake-free channel wears the waiver badge")
+	}
+	if !after.PromotedAt.Equal(before.PromotedAt) {
+		t.Fatalf("PromotedAt moved %s -> %s — the refused post renewed the canary's TTL lease",
+			before.PromotedAt, after.PromotedAt)
+	}
+	if len(after.Audit) != len(before.Audit) {
+		t.Fatalf("audit trail grew from %d to %d on a refused fast-track", len(before.Audit), len(after.Audit))
+	}
+}
+
 // A MEMBER probing fast-track meets the byte-identical 404 — the loud
 // instant path past the window is the owner's alone.
 func TestFastTrackMemberGets404(t *testing.T) {
@@ -245,6 +280,34 @@ func TestPromoteEnableBakeFlipsTheFlag(t *testing.T) {
 	if _, _, body := get(t, c, fx.u("/apps/kass")); !strings.Contains(body, "Supply-chain bake enabled.") ||
 		!strings.Contains(body, "Adopts after the bake window") {
 		t.Fatalf("enable_bake flash missing its two halves:\n%s", body)
+	}
+}
+
+// A checkbox that could not be honored SAYS so. When the flag will not read,
+// the flip is never attempted — and the promote flash used to carry no trace
+// of that, leaving the human who ticked the box believing the app now bakes.
+func TestPromoteEnableBakeSaysWhenItCouldNotRead(t *testing.T) {
+	fx := newConsoleFixture(t)
+	shipVersion(t, fx, "kass", "v3")
+	seedChannel(t, fx, "kass", "beta", "v3")
+	c := signInPaul(t, fx)
+	csrf := sessionToken(t, fx, c)
+	if _, err := fx.rel.Put(context.Background(),
+		release.ProductionKey(release.OpsAccount, "kass"), []byte("{not a wrapper"), ""); err != nil {
+		t.Fatal(err)
+	}
+
+	postGated(t, fx, c, fx.u("/apps/kass/promote"),
+		url.Values{"csrf": {csrf}, "channel": {"stable"}, "version": {"v3"}, "enable_bake": {"1"}})
+	if p := fx.channelVersion(t, "kass", "stable"); p.Version != "v3" {
+		t.Fatalf("stable = %s, want v3 — the promote itself must not depend on the flag", p.Version)
+	}
+	_, _, body := get(t, c, fx.u("/apps/kass"))
+	if !strings.Contains(body, "could not be read, so the bake was not enabled") {
+		t.Fatalf("the flash is silent about the unhonored checkbox:\n%s", body)
+	}
+	if strings.Contains(body, "Supply-chain bake enabled.") {
+		t.Fatal("the flash claims the bake was enabled over an unreadable flag")
 	}
 }
 

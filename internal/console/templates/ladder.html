@@ -6,7 +6,17 @@ touching what any host is wired to.</p>
 {{with .Detail.Production}}
 <div class="bake">
   {{if .Err}}
-  <p class="error">Production flag unreadable: {{.Err}} — hosts treat this app as in production and keep baking.</p>
+  <p class="error">Production flag unreadable: {{.Err}} — hosts treat this app as in production and keep baking.
+    {{if $.CanPromote}}
+    <form method="post" action="{{$.Base}}/apps/{{$.Detail.App}}/production" class="inline">
+      <input type="hidden" name="csrf" value="{{$.CSRF}}">
+      <input type="hidden" name="production" value="on">
+      <button type="submit" class="linkish">Re-declare production</button>
+    </form>
+    <span class="small">— writes a fresh signed flag over the unreadable one. Without this the app
+      bakes forever; turning it off afterwards is the owner's, through the ordinary control.</span>
+    {{end}}
+  </p>
   {{else if .On}}
   <p class="small">Supply-chain bake: <strong>on</strong> — beta holds 24h and stable 72h on each host before it adopts.
     {{if and $.CanPromote $.IsOwner}}

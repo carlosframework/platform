@@ -160,9 +160,10 @@ type ProductionView struct {
 	On bool
 	// TurningOff marks an off-flag younger than the stable window while the
 	// app still has held channels: hosts may still be ratcheting.
-	// EffectiveAt is the ~estimate shown (set_at + the stable hold) — each
-	// box's own clock and jitter govern, exactly as BakedUntil is only ever
-	// an approximation.
+	// EffectiveAt is the ~estimate shown (set_at + the stable hold at the
+	// MAXIMUM jitter, 1.25x) — each box's own clock and jitter govern,
+	// exactly as BakedUntil is only ever an approximation, and this one errs
+	// late on purpose (see assembleProduction).
 	TurningOff  bool
 	EffectiveAt time.Time
 	SetAt       time.Time
@@ -398,8 +399,16 @@ func assembleProduction(ctx context.Context, s release.Store, pub ed25519.Public
 		}
 	}
 	if flag != nil && !flag.Production && held {
+		// The estimate errs LATE, deliberately. A box ratchets from its OWN
+		// first sighting of the off-flag, not from set_at, and it waits
+		// hold*(1+jitter) with jitter in [0, 0.25) — so set_at + the bare hold
+		// is the earliest any box could possibly honor it, and the console
+		// would go on to claim "off — hosts adopt immediately" for up to
+		// another 19 hours while the slowest boxes were still baking. Quoting
+		// the maximum (1.25x) means the line is late rather than wrong; each
+		// box's own clock still governs, as the wording says.
 		hold := release.HoldFor(release.DefaultHolds, release.RungStable)
-		if until := flag.SetAt.Add(hold); now.Before(until) {
+		if until := flag.SetAt.Add(time.Duration(float64(hold) * 1.25)); now.Before(until) {
 			pv.TurningOff, pv.EffectiveAt = true, until
 		}
 	}
