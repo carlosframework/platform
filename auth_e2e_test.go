@@ -48,25 +48,41 @@ func TestAuthCLI(t *testing.T) {
 	fc := newFakeConsole(t)
 	home := t.TempDir()
 	creds := filepath.Join(home, ".carlos", "credentials")
-	env := append(os.Environ(), "CARLOS_CREDENTIALS="+creds)
+	env := append(os.Environ(),
+		"CARLOS_CREDENTIALS="+creds,
+		"HOME="+home,
+		"CARLOS_CONSOLE=",
+	)
 
 	run := func(args ...string) (string, error) {
 		cmd := exec.Command(bin, args...)
 		cmd.Env = env
+		// pick() walks cwd ancestors for .carlos/config, so the subprocess must not run from the real checkout.
+		cmd.Dir = home
 		out, err := cmd.CombinedOutput()
 		return string(out), err
 	}
 
-	// A login with no console at all refuses, and names both ways out.
-	out, err := run("auth", "login")
-	if err == nil {
-		t.Fatalf("carlos auth login with no -console exited 0:\n%s", out)
+	// A login with no console anywhere now lands on the BUILT-IN default —
+	// the production flagship — which this test must never talk to. Prove
+	// the default chain is consulted without crossing the network: a config
+	// default in the scratch home points at the fake console, and login
+	// with no -console follows it.
+	if err := os.MkdirAll(filepath.Join(home, ".carlos"), 0o755); err != nil {
+		t.Fatal(err)
 	}
-	if !strings.Contains(out, "-console") || !strings.Contains(out, "-owner") {
-		t.Fatalf("refusal does not name both options:\n%s", out)
+	if err := os.WriteFile(filepath.Join(home, ".carlos", "config"),
+		[]byte(`{"console": "`+fc.ts.URL+`"}`+"\n"), 0o644); err != nil {
+		t.Fatal(err)
 	}
-
 	fc.approved.Store(true)
+	out, err := run("auth", "login", "-label", "e2e@box")
+	if err != nil {
+		t.Fatalf("carlos auth login via config default: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, fc.ts.URL) {
+		t.Fatalf("login did not follow the config default to the fake console:\n%s", out)
+	}
 	out, err = run("auth", "login", "-console", fc.ts.URL, "-label", "e2e@box")
 	if err != nil {
 		t.Fatalf("carlos auth login: %v\n%s", err, out)
@@ -116,9 +132,13 @@ func TestAccountsCreateNeedsAnOwner(t *testing.T) {
 		"CARLOS_DEPLOYMENT_DIR="+filepath.Join(tmp, "store"),
 		"CARLOS_CREDENTIALS="+filepath.Join(tmp, "credentials"),
 		"CARLOS_DATA_DIR="+tmp,
+		"HOME="+tmp,
+		"CARLOS_CONSOLE=",
 	)
 	cmd := exec.Command(bin, "accounts", "create", "-name", "orphan")
 	cmd.Env = env
+	// pick() walks cwd ancestors for .carlos/config, so the subprocess must not run from the real checkout.
+	cmd.Dir = tmp
 	out, err := cmd.CombinedOutput()
 	if err == nil {
 		t.Fatalf("ownerless accounts create exited 0:\n%s", out)
@@ -142,13 +162,14 @@ func TestAccountsCreateRefusesANonSlugName(t *testing.T) {
 	bin := buildCarlos(t)
 	tmp := t.TempDir()
 	storeDir := filepath.Join(tmp, "store")
-	env := append(os.Environ(),
+	env := carlosTestEnv(t,
 		"CARLOS_DEPLOYMENT_DIR="+storeDir,
-		"CARLOS_CREDENTIALS="+filepath.Join(tmp, "credentials"),
 		"CARLOS_DATA_DIR="+tmp,
 	)
 	cmd := exec.Command(bin, "accounts", "create", "-name", "Paul's Stuff!", "-owner", "paul@keymail.dev")
 	cmd.Env = env
+	// pick() walks cwd ancestors for .carlos/config, so the subprocess must not run from the real checkout.
+	cmd.Dir = tmp
 	out, err := cmd.CombinedOutput()
 	if err == nil {
 		t.Fatalf("non-slug accounts create exited 0:\n%s", out)
@@ -174,7 +195,11 @@ func TestAccountsCreateWithOwnerFlag(t *testing.T) {
 		"CARLOS_DEPLOYMENT_DIR="+storeDir,
 		"CARLOS_CREDENTIALS="+filepath.Join(tmp, "credentials"),
 		"CARLOS_DATA_DIR="+tmp,
+		"HOME="+tmp,
+		"CARLOS_CONSOLE=",
 	)
+	// pick() walks cwd ancestors for .carlos/config, so the subprocess must not run from the real checkout.
+	cmd.Dir = tmp
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("carlos accounts create -owner: %v\n%s", err, out)
@@ -210,11 +235,12 @@ func TestAccountsCreateTrimsTheNameBeforeMinting(t *testing.T) {
 	tmp := t.TempDir()
 	storeDir := filepath.Join(tmp, "store")
 	cmd := exec.Command(bin, "accounts", "create", "-name", " kass ", "-owner", "paul@keymail.dev")
-	cmd.Env = append(os.Environ(),
+	cmd.Env = carlosTestEnv(t,
 		"CARLOS_DEPLOYMENT_DIR="+storeDir,
-		"CARLOS_CREDENTIALS="+filepath.Join(tmp, "credentials"),
 		"CARLOS_DATA_DIR="+tmp,
 	)
+	// pick() walks cwd ancestors for .carlos/config, so the subprocess must not run from the real checkout.
+	cmd.Dir = tmp
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("carlos accounts create -name ' kass ': %v\n%s", err, out)
@@ -259,9 +285,13 @@ func TestAccountsCreateUsesTheLoggedInIdentity(t *testing.T) {
 	cmd.Env = append(os.Environ(),
 		"CARLOS_CREDENTIALS="+creds,
 		"CARLOS_DATA_DIR="+tmp,
+		"HOME="+tmp,
+		"CARLOS_CONSOLE=",
 		// Deliberately no CARLOS_DEPLOYMENT_DIR: the console owns the bucket
 		// write on this path, and a laptop has no deployment store configured.
 	)
+	// pick() walks cwd ancestors for .carlos/config, so the subprocess must not run from the real checkout.
+	cmd.Dir = tmp
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("carlos accounts create (logged in): %v\n%s", err, out)

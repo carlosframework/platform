@@ -13,10 +13,17 @@ import (
 	"time"
 )
 
-// useTempCredentials points the credentials file at a scratch path for the
-// length of one test.
+// useTempCredentials points everything the CLI's console resolution reads —
+// the credentials file, $HOME, the working directory, CARLOS_CONSOLE — at
+// scratch space for the length of one test. Config resolution (config.go)
+// consults all four; a developer's real ~/.carlos/config must never change
+// a test's answer.
 func useTempCredentials(t *testing.T) string {
 	t.Helper()
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("CARLOS_CONSOLE", "")
+	t.Chdir(t.TempDir())
 	path := filepath.Join(t.TempDir(), "carlos", "credentials")
 	t.Setenv("CARLOS_CREDENTIALS", path)
 	return path
@@ -330,14 +337,6 @@ func TestAuthLoginDenied(t *testing.T) {
 	f, _ := loadCredentials()
 	if len(f.Credentials) != 0 {
 		t.Fatal("a denied login stored a credential")
-	}
-}
-
-func TestAuthLoginNeedsAConsole(t *testing.T) {
-	useTempCredentials(t)
-	var out bytes.Buffer
-	if err := authLogin(&out, nil); err == nil || !strings.Contains(err.Error(), "-console") {
-		t.Fatalf("login with no console = %v, want a refusal naming -console", err)
 	}
 }
 
