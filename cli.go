@@ -2384,9 +2384,16 @@ var newContributorsGH = contributors.NewGH
 //     curated file is the operator's mistake to see immediately, matching
 //     roadmap publish's and milestones accrue's own before-dialing checks.
 //  2. Resolve the console session.
-//  3. Read the HEAD entry only, through ledgerEntries with limit=1 (never a
-//     whole-chain walk — there is nothing to dedup against but the newest
-//     entry). errNoLedgerHead means genesis: no head to compare against.
+//  3. Unless -force: read the HEAD entry only, through ledgerEntries with
+//     limit=1 (never a whole-chain walk — there is nothing to dedup against
+//     but the newest entry). errNoLedgerHead means genesis: no head to
+//     compare against. This whole peek is SKIPPED under -force, not just
+//     its result ignored: a head entry that doesn't parse as this
+//     package's own Payload shape (a foreign payload appended to this
+//     ledger name via generic `carlos ledger append`, or a later binary's
+//     stricter-shaped payload) would otherwise Fatal here unconditionally,
+//     and -force could never rescue an accrual that a broken head entry
+//     had permanently bricked (review fix).
 //  4. Collect commits per repo, then public profiles for every surviving
 //     human login, through the injected Source.
 //  5. Aggregate, then apply the overlay.
@@ -2395,7 +2402,8 @@ var newContributorsGH = contributors.NewGH
 //     here). Its error is surfaced with the operator's levers: narrow the
 //     window with -since, or hide someone in the overlay who genuinely
 //     asked — never as a size tool.
-//  7. Same(new, head) and not -force: nothing appended, exit clean.
+//  7. Same(new, head): nothing appended, exit clean. Always false under
+//     -force, since step 3 left head nil.
 //  8. Print the table; -dry-run stops here; confirm unless -yes.
 //  9. One append.
 func runLedgerContributorsAccrue(args []string) {
@@ -2407,7 +2415,7 @@ func runLedgerContributorsAccrue(args []string) {
 	since := fs.String("since", "", "only count commits on/after this date (YYYY-MM-DD); default: full history")
 	dryRun := fs.Bool("dry-run", false, "read the head entry and collect the current snapshot; append nothing")
 	yes := fs.Bool("yes", false, "append without an interactive confirmation")
-	force := fs.Bool("force", false, "append even if the collected snapshot is unchanged from the head entry")
+	force := fs.Bool("force", false, "skip the head-entry check entirely and always append — the only way to accrue past a head entry that doesn't parse as a contributors snapshot")
 	consoleFlag := fs.String("console", "", "console origin to accrue through (default: the only logged-in one)")
 	fs.Parse(args)
 	if *app == "" {
@@ -2443,18 +2451,21 @@ func runLedgerContributorsAccrue(args []string) {
 	fmt.Fprintf(stdout, "using %s as %s\n", sess.console, sess.address)
 	ctx := context.Background()
 
-	// Step 3.
+	// Step 3. The whole peek — not just its result — is skipped under
+	// -force: see the function doc's step 3 for why.
 	var head *contributors.Payload
-	page, err := sess.ledgerEntries(ctx, *acctRaw, *app, contributorsLedgerName, ledger.Cursor{}, 1)
-	if err != nil && !errors.Is(err, errNoLedgerHead) {
-		log.Fatal(err)
-	}
-	if err == nil && len(page.Entries) > 0 {
-		h, perr := contributors.ParsePayload(page.Entries[0].Entry.Payload)
-		if perr != nil {
-			log.Fatalf("ledger contributors accrue: head entry: %v", perr)
+	if !*force {
+		page, err := sess.ledgerEntries(ctx, *acctRaw, *app, contributorsLedgerName, ledger.Cursor{}, 1)
+		if err != nil && !errors.Is(err, errNoLedgerHead) {
+			log.Fatalf("ledger contributors accrue: %v", err)
 		}
-		head = &h
+		if err == nil && len(page.Entries) > 0 {
+			h, perr := contributors.ParsePayload(page.Entries[0].Entry.Payload)
+			if perr != nil {
+				log.Fatalf("ledger contributors accrue: head entry: %v", perr)
+			}
+			head = &h
+		}
 	}
 
 	// Step 4.

@@ -3979,8 +3979,14 @@ func TestContributorsAccrueRefusesOversizePayloadLocally(t *testing.T) {
 	if strings.Contains(string(out), "APPEND CALLED") {
 		t.Fatalf("append door was called before the oversize refusal:\n%s", out)
 	}
-	if !strings.Contains(string(out), "bytes") {
-		t.Fatalf("output = %s, want BuildPayload's refusal to name the measured size", out)
+	// Pinned to the ledger cap itself (65536), not the bare substring
+	// "bytes" — several of BuildPayload's per-field errors also contain
+	// "bytes" (e.g. "name exceeds N bytes"), so a loose match could pass
+	// against the wrong refusal entirely. This is the exact phrase
+	// contributors.BuildPayload's own oversize error uses.
+	wantCap := fmt.Sprintf("%d byte ledger cap", ledger.MaxPayload)
+	if !strings.Contains(string(out), wantCap) {
+		t.Fatalf("output = %s, want BuildPayload's refusal to name the ledger cap (%q)", out, wantCap)
 	}
 	if !strings.Contains(string(out), "-since") || !strings.Contains(string(out), "hidden") {
 		t.Fatalf("output = %s, want the wrapped refusal to name the operator's levers (-since, hidden)", out)
@@ -4015,6 +4021,78 @@ func TestContributorsAccrueGenesisAppends(t *testing.T) {
 	}
 	if len(got.Contributors) != 2 {
 		t.Fatalf("appended Contributors = %d, want 2 (gh:paulca, ai:claude-fable-5)", len(got.Contributors))
+	}
+	if !strings.Contains(out, "appended 2 contributor") {
+		t.Fatalf("stdout = %q, want the appended summary line", out)
+	}
+}
+
+// contributorsForeignHeadPayload is a head entry that does NOT parse as
+// this package's own Payload shape — the same situation a foreign payload
+// appended to the "contributors" ledger name via generic
+// `carlos ledger append`, or a future binary's stricter-shaped payload,
+// would produce. Unmarshalling it leaves every field at its zero value, so
+// Payload.Valid() refuses it on "empty repo" — a real, named failure, not
+// malformed JSON.
+var contributorsForeignHeadPayload = json.RawMessage(`{"totally":"different","shape":true}`)
+
+// TestContributorsAccrueRefusesUnparseableHeadEntry: WITHOUT -force, a head
+// entry that fails contributors.ParsePayload must hard-fail naming the
+// problem — never silently treated as genesis, which would republish over
+// whatever the foreign entry actually was.
+func TestContributorsAccrueRefusesUnparseableHeadEntry(t *testing.T) {
+	if os.Getenv("CARLOS_TEST_LEDGER_CONTRIBUTORS_BAD_HEAD") == "1" {
+		useTempCredentials(t)
+		clearDeploymentEnv(t)
+		stubContributorsGH(t, fakeContributorsRun(t))
+
+		fake := newFakeContributorsLedger(t, contributorsForeignHeadPayload)
+		ts := httptest.NewServer(fake.handler())
+		defer ts.Close()
+		loginTo(t, ts.URL, "vicky@keymail.dev")
+
+		runLedgerContributorsAccrue([]string{
+			"-app", "platform", "-account", apiTestAccount,
+			"-repos", "acme/demo", "-overlay", "", "-yes",
+		})
+		return
+	}
+
+	cmd := exec.Command(os.Args[0], "-test.run=TestContributorsAccrueRefusesUnparseableHeadEntry", "-test.v")
+	cmd.Env = append(os.Environ(), "CARLOS_TEST_LEDGER_CONTRIBUTORS_BAD_HEAD=1")
+	out, err := cmd.CombinedOutput()
+	if err == nil {
+		t.Fatalf("accrue against an unparseable head entry succeeded without -force; output:\n%s", out)
+	}
+	if !strings.Contains(string(out), "head entry:") {
+		t.Fatalf("output = %s, want the refusal to name it as a head-entry problem", out)
+	}
+}
+
+// TestContributorsAccrueForceRescuesUnparseableHeadEntry: the review fix —
+// -force must rescue an accrual whose head entry doesn't parse, by
+// skipping the peek entirely (not just ignoring its result), since without
+// this the same head entry that -force is meant to work around would have
+// already Fatal'd before -force's own check was ever reached.
+func TestContributorsAccrueForceRescuesUnparseableHeadEntry(t *testing.T) {
+	useTempCredentials(t)
+	clearDeploymentEnv(t)
+	stubContributorsGH(t, fakeContributorsRun(t))
+
+	fake := newFakeContributorsLedger(t, contributorsForeignHeadPayload)
+	ts := httptest.NewServer(fake.handler())
+	defer ts.Close()
+	loginTo(t, ts.URL, "vicky@keymail.dev")
+
+	buf := captureStdout(t)
+	runLedgerContributorsAccrue([]string{
+		"-app", "platform", "-account", apiTestAccount,
+		"-repos", "acme/demo", "-overlay", "", "-yes", "-force",
+	})
+	out := buf.String()
+
+	if len(fake.appended) != 1 {
+		t.Fatalf("appended %d entries under -force against an unparseable head, want 1: %v", len(fake.appended), fake.appended)
 	}
 	if !strings.Contains(out, "appended 2 contributor") {
 		t.Fatalf("stdout = %q, want the appended summary line", out)
