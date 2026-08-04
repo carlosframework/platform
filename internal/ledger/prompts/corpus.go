@@ -776,7 +776,7 @@ func (b *builder) manifest(s *staging) Manifest {
 // scanner that has never heard of the redactor. One hit is a refusal, staging
 // is left where it is for inspection, and nothing is promoted.
 func (b *builder) verify(s *staging) error {
-	cfg := leakConfig(b.opts.Personal, b.opts.CrownJewels, b.opts.Sentinels)
+	cfg := LeakConfig(b.opts.Personal, b.opts.CrownJewels, b.opts.Sentinels)
 	hits, err := leakscan.ScanDir(cfg, s.dir)
 	if err != nil {
 		return fmt.Errorf("prompts: re-scanning the staged corpus: %w", err)
@@ -787,7 +787,7 @@ func (b *builder) verify(s *staging) error {
 	return leakErr(hits, s, b.opts.CrownJewels, b.opts.NameCrownJewels)
 }
 
-// leakConfig builds the scanner's literal set. Three things go in, and each
+// LeakConfig builds the scanner's literal set. Three things go in, and each
 // one is a class the pattern rules cannot be trusted with:
 //
 //   - every personal entry, as its LITERAL text. A `/re/` line contributes
@@ -802,7 +802,14 @@ func (b *builder) verify(s *staging) error {
 //     names the term.
 //   - every CLAUDE.local.md sentinel, kept separate only so a hit can say
 //     which list it came from; the operator's remedy differs.
-func leakConfig(p control.Personal, crownJewels, sentinels []string) leakscan.Config {
+//
+// It is EXPORTED because there are two scans and they must be the same scan.
+// `carlos ledger prompts publish` re-runs leakscan over the bytes it is about
+// to upload, and it rebuilds this exact configuration from the control files
+// the build recorded — so the literal classes below are live at the last gate
+// as well as at the first, and neither pass is a re-implementation of the
+// other (ruling 11).
+func LeakConfig(p control.Personal, crownJewels, sentinels []string) leakscan.Config {
 	var lits []string
 	for _, e := range p.Entries {
 		raw := strings.TrimSpace(e.Raw)

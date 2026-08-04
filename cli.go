@@ -2978,7 +2978,16 @@ func ledgerPromptsBuild(args []string) error {
 		return nil
 	}
 
-	// Step 7.
+	// Step 7. The inputs are recorded BEFORE the summary line and only on a
+	// run that promoted: `carlos ledger prompts publish` re-runs this build's
+	// scan over the bytes it uploads, and three of leakscan's classes are
+	// literal sets that live in these files rather than in the corpus. A
+	// promoted corpus with no record is one the publish will refuse, which is
+	// why a failure here is an error and not a warning.
+	if err := promptsRecordBuildInputs(st, *personalPath, *termsPath, *threshold); err != nil {
+		return fmt.Errorf("%w — the corpus IS built and promoted; `carlos ledger prompts publish` will refuse until a rebuild records what it was scanned against", err)
+	}
+
 	t := res.Index.Totals
 	fmt.Fprintf(stdout, "built corpus %s: %d sessions, %d prompts, %d summarised, %d redactions — manifest %s\n",
 		st.Slug, t.Sessions, t.Prompts, t.Summarised, t.Redactions, res.Payload.ManifestSHA256[:12])
@@ -3069,13 +3078,34 @@ func ledgerPromptsPublish(args []string) error {
 		return err
 	}
 
-	// Step 2, before a session is resolved and before a socket is opened.
-	if err := promptsRescan(corpusDir); err != nil {
+	// Step 2, before a session is resolved and before a socket is opened. The
+	// scan is run with the configuration the BUILD used, rebuilt from the
+	// control files it recorded — see promptsRecordedLeakConfig.
+	cfg, err := promptsRecordedLeakConfig(st)
+	if err != nil {
+		return err
+	}
+	if err := promptsRescan(cfg, corpusDir); err != nil {
 		return err
 	}
 	c, err := prompts.LoadCorpus(corpusDir)
 	if err != nil {
 		return err
+	}
+	// And again over the bytes actually held for upload. The walk above is what
+	// catches a stray file the manifest never named (and runs first, so that is
+	// the diagnostic an operator sees); this is what guarantees the SCANNED
+	// bytes and the SENT bytes are the same bytes rather than two reads of the
+	// same paths.
+	if err := promptsRescanBytes(cfg, c); err != nil {
+		return err
+	}
+	// A corpus that publishes under a different slug than this machine's own
+	// state records is a restored or copied one. Left alone, the confirmation
+	// below would name this machine's contributor while the manifest published
+	// somebody else's.
+	if c.Manifest.Slug != st.Slug {
+		return fmt.Errorf("the corpus at %s publishes as slug %q and this machine's state records %q — a copied or restored corpus is the likely cause. Move it aside and rebuild rather than publish one contributor's corpus under another's confirmation", corpusDir, c.Manifest.Slug, st.Slug)
 	}
 	payload := c.Payload(promptsNow().UTC().Format(time.RFC3339))
 	// Validated here, before dialing, for roadmap publish's own reason: a
@@ -3108,10 +3138,14 @@ func ledgerPromptsPublish(args []string) error {
 		}
 	}
 
-	// Step 4.
+	// Step 4. A publish record this verb cannot read is NOT a reason to refuse:
+	// its own doc calls it an optimisation and never a source of truth, and the
+	// safe direction is to upload everything — a create-only blob PUT of bytes
+	// that are already stored is a no-op at the door.
 	pub, err := st.Published()
 	if err != nil {
-		return err
+		fmt.Fprintf(stdout, "warning: %v\n  treating the publish record as empty and re-uploading every blob; it is an optimisation, never a source of truth, and re-uploading identical bytes is a no-op at the write door\n", err)
+		pub = store.Published{}
 	}
 	upload, spend := promptsUploadSet(c, pub.LastFor(*acctRaw, *app, prompts.LedgerName))
 	// +1 on both sides: the manifest is a blob like any other and is uploaded
@@ -3119,7 +3153,12 @@ func ledgerPromptsPublish(args []string) error {
 	// make the line read as if something were being skipped that is not.
 	fmt.Fprintf(stdout, "uploading %d of %d blobs (%d bytes)\n", len(upload)+1, len(c.Names)+1, spend)
 
-	// Step 5.
+	// Step 5. Whose corpus this is comes FIRST and unconditionally: -dry-run
+	// and -yes both skip the confirmation line, so without this the review path
+	// — the one the runbook tells an operator to read before publishing — never
+	// says which contributor, which machine, or which slug is going public.
+	fmt.Fprintf(stdout, "slug: %s\ncontributor: %s\nsource: %s\n",
+		c.Manifest.Slug, c.Manifest.Contributor, c.Manifest.Source)
 	printPromptsTable(c.Index, payload, c.Dir)
 	if *dryRun {
 		fmt.Fprintf(stdout, "-dry-run: nothing uploaded and nothing appended; re-run without -dry-run to publish manifest %s\n", c.ManifestSHA256[:12])
@@ -3180,33 +3219,117 @@ func ledgerPromptsPublish(args []string) error {
 	return nil
 }
 
+// promptsRecordedLeakConfig rebuilds the EXACT scanner configuration the build
+// that promoted this corpus used, from the control files it recorded
+// (store.BuildInputs).
+//
+// Three of leakscan's classes are literal sets no pattern rule can be trusted
+// with — the contributor's personal budget, the CLAUDE.local.md sentinels and
+// the crown-jewel terms (rules.go's literalFindings, blind-spot #3, one of the
+// four legs the scanner's independence stands on). Dropping them at the last
+// gate before irreversible publication would leave that gate weaker than the
+// first one, and the case is ordinary workflow rather than an adversary: a
+// corpus built on Monday, a crown-jewel term merged by PR on Wednesday, a
+// publish on Friday — and nothing objects.
+//
+// Every failure here is a REFUSAL, and every refusal's remedy is a rebuild:
+//
+//   - no record at all → the corpus predates it;
+//   - a recorded file that no longer reads, or reads empty → readCrownJewels'
+//     and readPromptsPersonal's own wording, which already names the remedy;
+//   - a file whose CONTENT has changed → drift, converted into a rebuild
+//     rather than a publish. This is the live case, and refusing is the strong
+//     direction: today's term list is the one the operator means.
+//
+// This is why the publish takes no -personal and no -terms of its own. A
+// forgotten flag would hand this pass a silently empty literal set, which is
+// exactly the failure the recorded hashes exist to make impossible.
+func promptsRecordedLeakConfig(st *store.Store) (leakscan.Config, error) {
+	in, err := st.BuildInputs()
+	if os.IsNotExist(err) {
+		return leakscan.Config{}, fmt.Errorf("this corpus predates the recorded build inputs, so there is no way to re-scan it with the rules it was built under — run `carlos ledger prompts build` to rebuild and record them. The publish will not scan with a weaker configuration than the build did")
+	}
+	if err != nil {
+		return leakscan.Config{}, err
+	}
+
+	var personal control.Personal
+	if in.Personal.Path != "" {
+		if personal, err = readPromptsPersonal(in.Personal.Path); err != nil {
+			return leakscan.Config{}, err
+		}
+		if err := promptsInputUnchanged(in.Personal); err != nil {
+			return leakscan.Config{}, err
+		}
+	}
+	if in.Terms.Path == "" {
+		return leakscan.Config{}, fmt.Errorf("the recorded build inputs name no crown-jewel term list, which §6.3 makes mandatory — run `carlos ledger prompts build` to rebuild and record one")
+	}
+	// Read FIRST, hash second: a term list that has gone missing or gone empty
+	// deserves readCrownJewels' own wording, which names the remedy, rather
+	// than a hash mismatch that reads as a content change.
+	terms, err := readCrownJewels(in.Terms.Path)
+	if err != nil {
+		return leakscan.Config{}, err
+	}
+	if err := promptsInputUnchanged(in.Terms); err != nil {
+		return leakscan.Config{}, err
+	}
+	// The build records the sentinel list's hash from the same expression this
+	// compares against, so the day a -sentinels flag exists the two ends move
+	// together or this refuses.
+	if got := promptsSentinelsSHA(nil); got != in.Sentinels {
+		return leakscan.Config{}, fmt.Errorf("the sentinel list changed since this corpus was built; re-run `carlos ledger prompts build`")
+	}
+	return prompts.LeakConfig(personal, terms, nil), nil
+}
+
+// promptsInputUnchanged is the drift check: a control file that still reads but
+// no longer hashes to what the build recorded.
+func promptsInputUnchanged(f store.InputFile) error {
+	data, err := os.ReadFile(f.Path)
+	if err != nil {
+		return fmt.Errorf("%s was read by the build that produced this corpus and cannot be read now: %w — re-run `carlos ledger prompts build`", f.Path, err)
+	}
+	if got := ledger.SHA256Hex(data); got != f.SHA256 {
+		return fmt.Errorf("the control files changed since this corpus was built (%s); re-run `carlos ledger prompts build`", f.Path)
+	}
+	return nil
+}
+
 // promptsRescan is the plan's step 2 — §6.5's scanner, run a second time, over
 // the corpus that is about to be uploaded rather than over the one a build
-// staged.
+// staged. cfg is the build's own configuration, rebuilt above, so this is the
+// same scan at a later moment rather than a second, weaker one (ruling 11).
 //
-// The Config differs from the build's (corpus.go's leakConfig) in exactly one
-// input, and the difference is stated here rather than discovered: this verb's
-// flag set carries no -personal and no -terms, so the LITERAL set is empty and
-// the pattern rules carry the pass on their own. That is the honest shape.
-// Those two files are the contributor's and the repo's, not local state; a
-// publish that took them again would be scanning against whatever they say
-// TODAY — an emptied personal file or a `-terms` path that resolves to nothing
-// outside a platform checkout would both weaken this pass while looking
-// identical to a strong one. What this pass is FOR is the corpus that changed
-// after a clean build, and every rule that catches a credential — entropy,
-// key formats, PEM blocks, JWTs, base64 runs, emails — is a pattern rule that
-// needs no configuration. The literal set's own job (a crown-jewel term or a
-// personal string reaching published bytes) was done by the build, which
-// refuses to promote a corpus carrying either — and prompts.LoadCorpus, which
-// runs immediately after this, refuses ANY corpus whose bytes no longer hash
-// to what its own manifest names, whatever those bytes contain. Between them
-// the only edit that reaches the wire is one that regenerated the manifest
-// too, which is the case this pass exists for.
-func promptsRescan(dir string) error {
-	hits, err := leakscan.ScanDir(leakscan.Config{}, dir)
+// The walk runs before anything parses the corpus, so a stray file the
+// manifest never named is scanned and reported as a scanner finding rather
+// than as a structural complaint from prompts.LoadCorpus.
+func promptsRescan(cfg leakscan.Config, dir string) error {
+	hits, err := leakscan.ScanDir(cfg, dir)
 	if err != nil {
 		return fmt.Errorf("re-scanning the corpus at %s: %w", dir, err)
 	}
+	return promptsScanRefusal(dir, hits)
+}
+
+// promptsRescanBytes scans the bytes held for upload rather than the paths they
+// came from. It is not a duplicate of the walk: what the door receives is this
+// map, and a scan of the same files read twice is a scan of two reads.
+func promptsRescanBytes(cfg leakscan.Config, c *prompts.Corpus) error {
+	var hits []leakscan.Hit
+	names := append([]string{prompts.ManifestFile}, c.Names...)
+	sort.Strings(names)
+	for _, name := range names {
+		hits = append(hits, leakscan.Scan(cfg, name, c.Files[name])...)
+	}
+	return promptsScanRefusal(c.Dir, hits)
+}
+
+// promptsScanRefusal renders a publish-time scanner refusal: each hit's rule,
+// file and MASKED path, never the matched bytes — a verifier that echoes a
+// credential into a terminal is its own leak.
+func promptsScanRefusal(dir string, hits []leakscan.Hit) error {
 	if len(hits) == 0 {
 		return nil
 	}
@@ -3215,7 +3338,7 @@ func promptsRescan(dir string) error {
 	for _, h := range hits {
 		fmt.Fprintf(&b, "  %s\n", h.String())
 	}
-	b.WriteString("This is the second leakscan pass, and it is the one that gates the bytes going up: the corpus on disk has changed since the build that promoted it, or it was built by a binary older than these rules. Re-run `carlos ledger prompts build` and read the refusal it gives.\n")
+	b.WriteString("This is the second leakscan pass, run with the same configuration the build used, and it is the one that gates the bytes going up: the corpus on disk has changed since the build that promoted it, or it was built by a binary older than these rules. Re-run `carlos ledger prompts build` and read the refusal it gives.\n")
 	b.WriteString("There is no --force and no --skip-scan: over-withholding is recoverable, publication is not (§6).")
 	return fmt.Errorf("%s", b.String())
 }
@@ -3255,6 +3378,62 @@ func promptsUploadBlob(ctx context.Context, sess *apiSession, account, app, name
 		return fmt.Errorf("uploading %s: the console stored sha %s and these bytes hash to %s — nothing further was uploaded and no entry was appended", name, got, want)
 	}
 	return nil
+}
+
+// promptsRecordBuildInputs writes down what this build was scanned against —
+// paths and content hashes, never content (store.BuildInputs' doc has the
+// argument). It is the whole mechanism behind the publish being able to run
+// the SAME scan the build ran: leakscan's personal, sentinel and crown-jewel
+// classes are literal sets no pattern rule can stand in for, and they come
+// from files on this machine rather than from the corpus.
+//
+// Paths are recorded ABSOLUTE. The default -terms path is repo-relative and a
+// publish is routinely run from somewhere else; a relative path recorded here
+// would resolve to a different file, or to none, on the next invocation.
+func promptsRecordBuildInputs(st *store.Store, personalPath, termsPath string, threshold int) error {
+	personal, err := promptsInputFile(personalPath)
+	if err != nil {
+		return err
+	}
+	terms, err := promptsInputFile(termsPath)
+	if err != nil {
+		return err
+	}
+	return st.SaveBuildInputs(store.BuildInputs{
+		Personal: personal,
+		Terms:    terms,
+		// Recorded from the same expression the publish compares against, so
+		// the day -sentinels exists the two ends move together or the publish
+		// refuses. It is empty from every caller today (BuildOpts.Sentinels'
+		// own doc says so and why).
+		Sentinels: promptsSentinelsSHA(nil),
+		Threshold: threshold,
+	})
+}
+
+// promptsInputFile is one control file as this build read it. An empty path
+// records an empty InputFile — the build was given no such file, which is a
+// recorded fact and not a gap: only a recorded value can tell it apart from a
+// file that has since been deleted.
+func promptsInputFile(path string) (store.InputFile, error) {
+	if strings.TrimSpace(path) == "" {
+		return store.InputFile{}, nil
+	}
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return store.InputFile{}, err
+	}
+	data, err := os.ReadFile(abs)
+	if err != nil {
+		return store.InputFile{}, fmt.Errorf("recording the build's inputs: %w", err)
+	}
+	return store.InputFile{Path: abs, SHA256: ledger.SHA256Hex(data)}, nil
+}
+
+// promptsSentinelsSHA hashes a sentinel list. One expression, called from both
+// ends, so "the same list" is a comparison rather than a claim.
+func promptsSentinelsSHA(sentinels []string) string {
+	return ledger.SHA256Hex([]byte(strings.Join(sentinels, "\n")))
 }
 
 // promptsCallCap enforces -max-calls. It refuses rather than fails: a

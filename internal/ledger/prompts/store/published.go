@@ -82,10 +82,18 @@ func (s *Store) Published() (Published, error) {
 // not a case this package guards against, because publishing is a
 // one-contributor, one-machine, operator-run action (§3.3) — never a
 // background process two invocations could overlap on.
+//
+// A record that cannot be read is REPLACED rather than refused. Its contents
+// are already lost to every reader, this file is an optimisation by its own
+// definition, and refusing would make one corrupt local file a permanent
+// blocker on publishing — while the thing being recorded (a chain entry that
+// has already landed) is not something a later run can redo. The caller reads
+// the record first and is the one that can say so out loud; this is the write
+// side of that same judgment.
 func (s *Store) RecordPublish(e PublishedEntry) error {
 	p, err := s.Published()
 	if err != nil {
-		return err
+		p = Published{}
 	}
 	p.Entries = append(p.Entries, e)
 	b, err := json.MarshalIndent(p, "", "  ")

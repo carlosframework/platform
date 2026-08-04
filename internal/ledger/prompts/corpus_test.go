@@ -468,7 +468,7 @@ func TestBuildRefusesALabelCollidingPersonalEntry(t *testing.T) {
 // note: a literal of "/ada/" does not match the bare text a pattern rule
 // leaves behind.
 func TestBuildFeedsPersonalPatternsToLeakscanWithoutTheirSlashes(t *testing.T) {
-	cfg := leakConfig(control.Personal{Entries: []control.PersonalEntry{
+	cfg := LeakConfig(control.Personal{Entries: []control.PersonalEntry{
 		{Raw: "/blet.hley/", IsPattern: true},
 		{Raw: "plain", IsPattern: false},
 	}}, []string{"ship-app.sh"}, []string{"a sentinel phrase"})

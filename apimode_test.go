@@ -35,6 +35,7 @@ import (
 	"github.com/carlosframework/platform/internal/ledger/milestones"
 	"github.com/carlosframework/platform/internal/ledger/prompts"
 	"github.com/carlosframework/platform/internal/ledger/prompts/control"
+	"github.com/carlosframework/platform/internal/ledger/prompts/leakscan"
 	"github.com/carlosframework/platform/internal/ledger/prompts/store"
 	"github.com/carlosframework/platform/internal/ledger/roadmap"
 	"github.com/carlosframework/platform/internal/release"
@@ -5882,6 +5883,169 @@ func TestPromptsPublishSurfacesBlobCapRefusal(t *testing.T) {
 	}
 	if len(c.appended("platform")) != 0 {
 		t.Fatal("an entry was appended after a blob upload failed — the chain committed to an object that was never stored")
+	}
+}
+
+// TestPromptsPublishRefusesWhenTheCrownJewelListHasChanged: the live case is
+// ordinary workflow, not an adversary — a corpus built on Monday, a new
+// crown-jewel term merged by PR on Wednesday, a publish on Friday. Scanning
+// against TODAY's list is the strong direction, and the honest answer to drift
+// is a rebuild rather than a publish nothing objected to.
+func TestPromptsPublishRefusesWhenTheCrownJewelListHasChanged(t *testing.T) {
+	_, root := promptsEnv(t)
+	promptsDefaultSession(t, root, promptsSessionA)
+	terms := promptsCleanTerms(t)
+	c := newPromptsConsole(t)
+	captureStdout(t)
+	promptsBuilt(t, terms)
+
+	// Wednesday's PR.
+	raw, err := os.ReadFile(terms)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(terms, append(raw, []byte("ZZCROWNDZZ\n")...), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	err = ledgerPromptsPublish(promptsPublishArgs())
+	if err == nil {
+		t.Fatal("publish accepted a corpus scanned against an older crown-jewel list")
+	}
+	for _, want := range []string{"changed since this corpus was built", terms, "carlos ledger prompts build"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("the refusal does not carry %q:\n%s", want, err)
+		}
+	}
+	if c.requests != 0 {
+		t.Fatalf("the console saw %d request(s); drift is caught before anything is dialed", c.requests)
+	}
+}
+
+// TestPromptsPublishRescanUsesTheBuildsLiteralSet: the publish-time scan runs
+// with the build's own configuration, so the three classes no pattern rule can
+// stand in for — the personal budget, the sentinels, the crown-jewel terms —
+// are live at the LAST gate too. The planted string is deliberately one no
+// pattern rule can see, which the test asserts rather than assumes.
+func TestPromptsPublishRescanUsesTheBuildsLiteralSet(t *testing.T) {
+	storeDir, root := promptsEnv(t)
+	promptsDefaultSession(t, root, promptsSessionA)
+	terms := promptsCleanTerms(t)
+	personal := filepath.Join(t.TempDir(), "prompts-personal.txt")
+	const secret = "the cottage on quarry lane"
+	if err := os.WriteFile(personal, []byte(secret+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c := newPromptsConsole(t)
+	captureStdout(t)
+	if err := ledgerPromptsBuild([]string{"-contributor", promptsAuthor, "-terms", terms, "-personal", personal}); err != nil {
+		t.Fatalf("build: %v", err)
+	}
+
+	live := filepath.Join(storeDir, promptsSlug, "build", promptsSessionA+".jsonl")
+	raw, err := os.ReadFile(live)
+	if err != nil {
+		t.Fatal(err)
+	}
+	planted := fmt.Sprintf("{\"n\":99,\"role\":\"user\",\"ts\":\"2026-08-03T10:00:00Z\",\"text\":%q}\n", "meet me at "+secret)
+	body := append(raw, []byte(planted)...)
+	if err := os.WriteFile(live, body, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// The load-bearing half: with no literal set, this corpus passes. Only the
+	// build's recorded personal budget catches it.
+	if hits := leakscan.Scan(leakscan.Config{}, promptsSessionA+".jsonl", body); len(hits) != 0 {
+		t.Fatalf("a pattern rule already catches the planted string (%v) — this test would pass without the literal set and prove nothing", hits)
+	}
+
+	err = ledgerPromptsPublish(promptsPublishArgs())
+	if err == nil {
+		t.Fatal("publish accepted a corpus carrying a personal-budget string")
+	}
+	if !strings.Contains(err.Error(), "literal") {
+		t.Fatalf("the refusal does not name the literal rule — the publish scanned with an empty literal set:\n%s", err)
+	}
+	if strings.Contains(err.Error(), secret) {
+		t.Fatalf("the refusal echoed the contributor's own personal string:\n%s", err)
+	}
+	if c.requests != 0 {
+		t.Fatalf("the console saw %d request(s)", c.requests)
+	}
+}
+
+// TestPromptsPublishRefusesACorpusWithNoRecordedInputs: a corpus built before
+// the record existed cannot be re-scanned with the rules it was built under,
+// and the publish will not quietly scan with a weaker configuration instead.
+func TestPromptsPublishRefusesACorpusWithNoRecordedInputs(t *testing.T) {
+	storeDir, root := promptsEnv(t)
+	promptsDefaultSession(t, root, promptsSessionA)
+	terms := promptsCleanTerms(t)
+	c := newPromptsConsole(t)
+	captureStdout(t)
+	promptsBuilt(t, terms)
+	if err := os.Remove(filepath.Join(storeDir, promptsSlug, "build-inputs.json")); err != nil {
+		t.Fatal(err)
+	}
+
+	err := ledgerPromptsPublish(promptsPublishArgs())
+	if err == nil {
+		t.Fatal("publish accepted a corpus with no recorded build inputs")
+	}
+	for _, want := range []string{"predates the recorded build inputs", "carlos ledger prompts build"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("the refusal does not carry %q:\n%s", want, err)
+		}
+	}
+	if c.requests != 0 {
+		t.Fatalf("the console saw %d request(s)", c.requests)
+	}
+}
+
+// TestPromptsPublishNamesWhoseCorpusItIs: -dry-run and -yes both skip the
+// confirmation line, so the review path the runbook sends an operator down
+// must say which contributor, machine and slug are about to go public.
+func TestPromptsPublishNamesWhoseCorpusItIs(t *testing.T) {
+	_, root := promptsEnv(t)
+	promptsDefaultSession(t, root, promptsSessionA)
+	terms := promptsCleanTerms(t)
+	newPromptsConsole(t)
+	buf := captureStdout(t)
+	promptsBuilt(t, terms)
+
+	buf.Reset()
+	if err := ledgerPromptsPublish([]string{"-app", "platform", "-account", apiTestAccount, "-dry-run"}); err != nil {
+		t.Fatalf("dry-run publish: %v", err)
+	}
+	for _, want := range []string{"slug: " + promptsSlug, "contributor: " + promptsAuthor, "source: "} {
+		if !strings.Contains(buf.String(), want) {
+			t.Fatalf("stdout = %q, want %q", buf.String(), want)
+		}
+	}
+}
+
+// TestPromptsPublishSurvivesACorruptPublishRecord: published.json is an
+// optimisation and never a source of truth, so one this verb cannot read costs
+// re-uploaded bandwidth and a warning — not a publish that will not run.
+func TestPromptsPublishSurvivesACorruptPublishRecord(t *testing.T) {
+	storeDir, root := promptsEnv(t)
+	promptsDefaultSession(t, root, promptsSessionA)
+	terms := promptsCleanTerms(t)
+	c := newPromptsConsole(t)
+	buf := captureStdout(t)
+	promptsBuilt(t, terms)
+	if err := os.WriteFile(filepath.Join(storeDir, promptsSlug, "published.json"), []byte("{not json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	buf.Reset()
+	if err := ledgerPromptsPublish(promptsPublishArgs()); err != nil {
+		t.Fatalf("a corrupt publish record blocked the publish: %v", err)
+	}
+	if !strings.Contains(buf.String(), "warning:") {
+		t.Fatalf("stdout = %q, want the warning that the record was ignored", buf.String())
+	}
+	if len(c.appended("platform")) != 1 {
+		t.Fatalf("the entry did not land: %d appends", len(c.appended("platform")))
 	}
 }
 

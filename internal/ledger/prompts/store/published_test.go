@@ -59,6 +59,33 @@ func TestPublishedRecordRoundTrips(t *testing.T) {
 	}
 }
 
+// TestRecordPublishReplacesAnUnreadableRecord: the entry being recorded has
+// already landed on a chain with no delete verb, and this file is an
+// optimisation by its own doc. Refusing here would make one corrupt local file
+// a permanent publishing blocker over bytes that are only ever an upload
+// shortcut.
+func TestRecordPublishReplacesAnUnreadableRecord(t *testing.T) {
+	st, _ := openTestStore(t, "contributor")
+	if err := writeFileAtomic(st.publishedPath(), []byte("{not json"), fileMode); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.Published(); err == nil {
+		t.Fatal("the fixture is not actually corrupt")
+	}
+
+	e := PublishedEntry{TS: "2026-08-04T00:00:00Z", Account: "ops", App: "platform", Ledger: "prompts"}
+	if err := st.RecordPublish(e); err != nil {
+		t.Fatalf("RecordPublish over a corrupt record: %v", err)
+	}
+	p, err := st.Published()
+	if err != nil {
+		t.Fatalf("Published after the replacement: %v", err)
+	}
+	if len(p.Entries) != 1 || p.Entries[0].TS != e.TS {
+		t.Fatalf("entries = %+v, want just the one that was recorded", p.Entries)
+	}
+}
+
 // TestPublishedLastForIsScopedToItsTarget: blob storage is per app, so a
 // record from one target must never be read as "already uploaded" for
 // another. The zero value is the answer for an unknown target, and it skips
