@@ -645,6 +645,87 @@ func TestReconcileInertWithoutAppsDomain(t *testing.T) {
 	}
 }
 
+// routesFor returns every route in the registry whose App is app — the shape
+// the trash tests assert on, since "stops serving" means EVERY route, not one
+// named host.
+func routesFor(t *testing.T, reg *registry.Registry, app string) []registry.Route {
+	t.Helper()
+	routes, err := reg.List()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out []registry.Route
+	for _, rt := range routes {
+		if rt.App == app {
+			out = append(out, rt)
+		}
+	}
+	return out
+}
+
+// A trash marker is the owner saying "stop serving this app", so reconcile
+// removes ALL of its routes — the custom domain included, which is the one
+// destructive move inference alone would never be allowed. A custom domain
+// still serving a "deleted" app would be the worse betrayal. And nothing
+// re-mints: no apex, no canary host, on this pass or any later one.
+func TestReconcileTrashedAppDropsAllRoutesAndMintsNothing(t *testing.T) {
+	s, reg := dirStore(t), regWith(t,
+		registry.Route{Host: "derp.custom", Kind: "static", App: "derp",
+			Status: "ready", Channel: "stable", Account: domains.Sqid(793481920157)},
+		registry.Route{Host: "derp." + domains.Sqid(793481920157) + ".oncarlos.test", Kind: "static",
+			App: "derp", Status: "ready", Channel: "stable", Platform: true,
+			Account: domains.Sqid(793481920157)},
+		registry.Route{Host: "keep.custom", Kind: "static", App: "keep",
+			Status: "ready", Channel: "stable", Account: domains.Sqid(793481920157)},
+	)
+	sqid := writeAccountManifest(t, s, 793481920157, "Kass")
+	putKey(t, s, "apps/"+sqid+"/derp/channels/canary/x.json")
+	putKey(t, s, "apps/"+sqid+"/keep/channels/stable.json")
+	if err := release.TrashApp(ctx, s, sqid, "derp", "paul@keymail.dev", time.Unix(1753900000, 0)); err != nil {
+		t.Fatal(err)
+	}
+
+	for pass := 1; pass <= 2; pass++ {
+		if err := domains.Reconcile(ctx, s, reg, cfg(t)); err != nil {
+			t.Fatalf("pass %d: %v", pass, err)
+		}
+		if got := routesFor(t, reg, "derp"); len(got) != 0 {
+			t.Errorf("pass %d: trashed app still routed: %+v", pass, got)
+		}
+		// The neighbour in the same account is untouched by every pass: its
+		// custom route stands and its apex mints as it always would.
+		mustGet(t, reg, "keep.custom")
+		if apex := mustGet(t, reg, "keep."+sqid+".oncarlos.test"); !apex.Platform || apex.Account != sqid {
+			t.Errorf("pass %d: neighbour apex = %+v", pass, apex)
+		}
+	}
+}
+
+// A marker we cannot fully believe must not destroy routes: ReadAppTombstone
+// errors, reconcile logs it and treats the app as live, every pass, until
+// someone fixes or removes the object.
+func TestReconcileMalformedTrashMarkerIsIgnoredLoudly(t *testing.T) {
+	s, reg := dirStore(t), regWith(t,
+		registry.Route{Host: "derp.custom", Kind: "static", App: "derp",
+			Status: "ready", Channel: "stable", Account: domains.Sqid(793481920157)},
+	)
+	sqid := writeAccountManifest(t, s, 793481920157, "Kass")
+	putKey(t, s, "apps/"+sqid+"/derp/channels/stable.json")
+	// The body claims a different app than the path it sits at.
+	if _, err := s.Put(ctx, release.AppTombstoneKey(sqid, "derp"),
+		[]byte(`{"schema":1,"account":"`+sqid+`","app":"elsewhere","deleted_at":"2026-08-04T09:00:00Z"}`), ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := domains.Reconcile(ctx, s, reg, cfg(t)); err != nil {
+		t.Fatal(err)
+	}
+	mustGet(t, reg, "derp.custom") // routes stay
+	// ...and minting proceeds exactly as if no marker existed.
+	if apex := mustGet(t, reg, "derp."+sqid+".oncarlos.test"); !apex.Platform || apex.Account != sqid {
+		t.Errorf("apex = %+v — an unbelievable marker must change nothing", apex)
+	}
+}
+
 // A retired apps/<app>/account.json (the domains spec's linkage manifest,
 // superseded by the key path) is just another object in the bucket now — it
 // must not be read, and above all must not re-home an app.

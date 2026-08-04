@@ -46,9 +46,13 @@ type Config struct {
 // host must never take the pass down; only setup-level failures (listing the
 // bucket or the registry) return an error.
 //
-// The one destructive move — removing a route — happens ONLY for routes with
-// Platform set whose canary channel pointer is gone from the bucket. Custom
-// domains are owner property; reconciliation never touches them.
+// Removing a route happens on exactly two grounds. INFERRED: a route with
+// Platform set whose canary channel pointer is gone from the bucket — and
+// inference stops there, because custom domains are owner property.
+// INSTRUCTED: every route of an app carrying a valid trash marker, custom
+// domains included. The marker is not something this pass inferred; it is the
+// owner saying stop serving this app, and a custom domain still serving a
+// "deleted" app would be the worse betrayal (§1c).
 func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg Config) error {
 	if cfg.AppsDomain == "" {
 		return nil // inert until configured
@@ -125,6 +129,36 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 		known[sqid] = true
 	}
 
+	// --- 1c. trashed apps ----------------------------------------------------
+	// A valid trash marker (apps/<sqid>/<app>/deleted.json) is the owner's
+	// explicit instruction to stop serving the app. This extends the pass's
+	// destructive-move charter deliberately: inference never destroys owner
+	// property, but a marker is not inference — so ALL the app's routes go,
+	// custom domains included. A custom domain that kept serving a "deleted"
+	// app would be the worse betrayal. A marker that fails validation
+	// (ReadAppTombstone) changes nothing: an instruction we cannot fully
+	// believe must not destroy routes, so the app stays live and the log
+	// says why, every pass, until someone fixes or removes the object.
+	//
+	// Read BEFORE the linkage below so a trashed app can be excluded from it:
+	// nothing should be re-homing, minting for, or otherwise reasoning about
+	// an app whose owner has already said stop.
+	trashed := map[appKey]*release.AppTombstone{}
+	for _, key := range keys {
+		acct, app, prefix, ok := appKeyOwner(key, known)
+		if !ok || key != prefix+"deleted.json" {
+			continue
+		}
+		tomb, err := release.ReadAppTombstone(ctx, s, acct, app)
+		if err != nil {
+			log.Printf("domains: ignoring trash marker for %s/%s: %v", acct, app, err)
+			continue
+		}
+		if tomb != nil {
+			trashed[appKey{acct, app}] = tomb
+		}
+	}
+
 	// --- 1b. app→account linkage, from the KEY PATH --------------------------
 	// apps/<sqid>/<app>/… says the app belongs to that account. A legacy
 	// unqualified apps/<app>/… key says nothing at all since the read-fallback
@@ -141,6 +175,9 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 		acct, app, _, ok := appKeyOwner(key, known)
 		if !ok {
 			continue
+		}
+		if trashed[appKey{acct, app}] != nil {
+			continue // a trashed app owns nothing here; its routes are going
 		}
 		if !slices.Contains(owners[app], acct) {
 			owners[app] = append(owners[app], acct)
@@ -159,6 +196,26 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 			continue
 		}
 		routes[i].Account = acct
+	}
+
+	// Trashed apps stop routing NOW: every route of a trashed (account, app)
+	// is removed, and the shrunken slice is what minting sees, so nothing
+	// below re-mints an apex or canary host for an app in the trash.
+	if len(trashed) > 0 {
+		keptLive := routes[:0]
+		for _, rt := range routes {
+			if rt.App != "" && trashed[appKey{release.RouteAccount(rt), rt.App}] != nil {
+				if err := reg.Delete(rt.Host); err != nil {
+					log.Printf("domains: remove route %s of trashed app %s: %v", rt.Host, rt.App, err)
+					keptLive = append(keptLive, rt) // still there; try next pass
+					continue
+				}
+				log.Printf("domains: removed route %s — app %s is in the trash", rt.Host, rt.App)
+				continue
+			}
+			keptLive = append(keptLive, rt)
+		}
+		routes = keptLive
 	}
 
 	// --- 2. platform-domain minting ------------------------------------------
@@ -217,6 +274,9 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 			continue
 		}
 		k := appKey{acctOfKey, app}
+		if trashed[k] != nil {
+			continue // no canary host for an app in the trash
+		}
 		if canaryChannels[k] == nil {
 			canaryChannels[k] = map[string]bool{}
 		}
