@@ -95,9 +95,52 @@ var capacityRank = map[string]int{
 // without this helper.
 func intPtr(v int) *int { return &v }
 
+// SnapshotPeriod is how often every box republishes its own
+// status/boxes/<label>.json (the agent's status loop tick, 5 minutes +
+// jitter). It lives here rather than at each reader because it is the unit
+// BoxStale measures staleness in: the console's private host detail and
+// `carlos status -live` both have to answer "is this box dark?" without an
+// agent's local const to borrow, and a reader that guessed a different period
+// would call a box unreachable at a different moment than the published
+// boxes table does.
+const SnapshotPeriod = 5 * time.Minute
+
+// staleFactor is how many missed snapshot periods make a box stale. Three
+// consecutive misses: past any single hiccup (a slow S3 write, one skipped
+// tick), and the point at which a box has plainly stopped self-reporting.
+// One constant, one rule — BuildFleet's published FleetBox.Stale and every
+// private reader go through BoxStale below, so nothing can drift into calling
+// the same box fresh on one page and dark on another.
+const staleFactor = 3
+
+// BoxStale is the fleet's one staleness rule: a snapshot older than
+// staleFactor×period means the box stopped reporting. Every caller — the
+// public merge, the console's private host table, the CLI — asks this
+// function, never its own subtraction.
+//
+// Callers that render must treat true as "this box's numbers are history":
+// per the design spec an unreachable host shows how long it has been dark and
+// NOTHING else, never its last happy readings.
+func BoxStale(b Box, now time.Time, period time.Duration) bool {
+	return now.Sub(b.GeneratedAt) > staleFactor*period
+}
+
+// LoadBoxes reads every per-box snapshot in the bucket — the same read
+// BuildFleet does, exported for the private readers (the console's operator
+// fleet page, `carlos status -live`) so there is exactly ONE parser of the
+// status/boxes/ shape and one skip-corrupt rule, rather than a second loader
+// that could disagree about which snapshots count.
+//
+// Unlike the merged feed, what comes back here still carries Box.Metrics: raw
+// numbers that must reach a private surface only (bucket credentials or a
+// session-gated operator page), never fleet.json. See the package comment.
+func LoadBoxes(ctx context.Context, s release.Store) ([]Box, error) {
+	return loadBoxes(ctx, s)
+}
+
 // BuildFleet merges every status/boxes/*.json (stale = GeneratedAt older
-// than 3×period), folds the local registry's routes into apps/services,
-// and never invents a number a snapshot didn't carry.
+// than staleFactor×period — see BoxStale), folds the local registry's routes
+// into apps/services, and never invents a number a snapshot didn't carry.
 func BuildFleet(ctx context.Context, s release.Store, routes []registry.Route, now time.Time, period time.Duration) (*Fleet, error) {
 	boxes, err := loadBoxes(ctx, s)
 	if err != nil {
@@ -112,7 +155,7 @@ func BuildFleet(ctx context.Context, s release.Store, routes []registry.Route, n
 	// fresh boxes.
 	stale := make([]bool, len(boxes))
 	for i, b := range boxes {
-		stale[i] = now.Sub(b.GeneratedAt) > 3*period
+		stale[i] = BoxStale(b, now, period)
 		f.Boxes = append(f.Boxes, FleetBox{
 			Label:           b.Label,
 			Region:          b.Region,

@@ -97,6 +97,16 @@ var templates = template.Must(template.New("").Funcs(template.FuncMap{
 			return fmt.Sprintf("%d B", *v)
 		}
 	},
+	// loadOrDash renders a 1-minute load average: an absolute number of
+	// runnable tasks, not a fraction, so pct (which multiplies by 100 and
+	// stamps a %) would be a lie about the same *float64. nil is the same
+	// em-dash every unknown on this console gets.
+	"loadOrDash": func(v *float64) string {
+		if v == nil {
+			return "—"
+		}
+		return fmt.Sprintf("%.2f", *v)
+	},
 	// mapGet reads one named field out of Fleet.Instances — a map so a
 	// template range would iterate it key-sorted, alphabetically, which
 	// scrambles the static/resident/hibernating/awake/asleep order the
@@ -317,6 +327,14 @@ type page struct {
 	PickerAccounts []Account // every account of the viewer's that segment matches
 
 	Fleet *status.Fleet // /fleet: nil means no snapshot published yet
+
+	// /fleet, below the published boxes table: the per-host PRIVATE detail
+	// read straight out of status/boxes/ (HostRows, view.go). Raw numbers
+	// render here and nowhere public — this page is session-gated to
+	// operators, fleet.json is not. Nil renders no section at all: no boxes
+	// yet, no bucket handle, or a boxes read that failed are all "no detail
+	// to show", never a reason to fail the page.
+	Hosts []HostRow
 
 	// /fleet/metrics: the operator dashboard (Task 11), both from LoadMetrics
 	// (metricsview.go) and both nil-safe to render — no boxes and no firing
@@ -1030,7 +1048,16 @@ func (s *Server) handleFleet(w http.ResponseWriter, r *http.Request) {
 		s.renderMessage(w, r, http.StatusInternalServerError, "Error", "Could not read fleet status. Please try again.")
 		return
 	}
-	p := page{Title: "Fleet status", Address: addr, CSRF: raw, Fleet: f}
+	// The private host detail is an EXTRA read on a page that already has its
+	// answer: a bucket that won't list the boxes costs the operator the
+	// per-host block, not the whole fleet page, so this degrades with a log
+	// line rather than turning a readable page into a 500.
+	hosts, err := HostRows(r.Context(), s.cfg.Releases, time.Now())
+	if err != nil {
+		log.Printf("console: fleet hosts: %v", err)
+		hosts = nil
+	}
+	p := page{Title: "Fleet status", Address: addr, CSRF: raw, Fleet: f, Hosts: hosts}
 	s.render(w, http.StatusOK, "fleet", p)
 }
 

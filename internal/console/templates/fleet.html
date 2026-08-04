@@ -91,4 +91,40 @@
 {{else}}
 <p>No snapshots yet — the fleet status writer hasn't published <code>status/fleet.json</code> on this deployment.</p>
 {{end}}
+
+{{if .Hosts}}
+<h2>Hosts</h2>
+<div class="tablewrap">
+<table>
+  <tr>
+    <th>Host</th><th>Region</th><th>Release</th><th>Tunnel</th>
+    <th>Memory free</th><th>Load</th><th>Disk free</th><th>Last report</th>
+  </tr>
+  {{range .Hosts}}
+  <tr>
+    <td>{{.Label}}</td>
+    <td>{{emptyOrDash .Region}}</td>
+    {{if .Metrics}}
+    <td>{{emptyOrDash .Metrics.Release}}</td>
+    <td>{{emptyOrDash .Metrics.Tunnel}}</td>
+    <td>{{bytesOrDash .Metrics.MemAvailBytes}} / {{bytesOrDash .Metrics.MemTotalBytes}}</td>
+    <td>{{loadOrDash .Metrics.Load1}}</td>
+    <td>{{bytesOrDash .Metrics.DiskFreeBytes}}</td>
+    <td>{{fmtTime .LastSeen}}</td>
+    {{else if .Stale}}
+    {{/* An unreachable host says how long it has been dark and nothing else:
+         its last readings are history, and a history rendered in a "now"
+         column is how an outage gets missed. */}}
+    <td colspan="5"><span class="chip chip-down">unreachable</span> last heartbeat {{.Dark}} ago</td>
+    <td>{{fmtTime .LastSeen}}</td>
+    {{else}}
+    <td colspan="5" class="small">no metrics block — this host predates raw metric reporting</td>
+    <td>{{fmtTime .LastSeen}}</td>
+    {{end}}
+  </tr>
+  {{end}}
+</table>
+</div>
+<p class="small">Read from <code>status/boxes/</code> in the deployment bucket, which is not public — these are raw figures, unlike the aggregate feed above, and this page is why they stay behind a session.</p>
+{{end}}
 {{template "bottom" .}}{{end}}

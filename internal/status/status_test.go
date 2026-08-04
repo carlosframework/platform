@@ -820,3 +820,77 @@ func TestFleetBoxCarriesAdoption(t *testing.T) {
 			f.Boxes[0].AdoptionRunning)
 	}
 }
+
+// ---- Task 7: the exported box loader and the one staleness rule -------------
+
+// TestLoadBoxesAndStaleness pins the two things the console's private host
+// detail and `carlos status -live` both read the bucket through: LoadBoxes
+// returns every snapshot WITH its private Metrics block intact (the merged
+// public feed drops it — this loader must not), and BoxStale answers the same
+// "older than 3 periods" question BuildFleet's own boxes table answers, so the
+// two renderings can never disagree about which host is dark.
+func TestLoadBoxesAndStaleness(t *testing.T) {
+	s := teststore(t)
+	ctx := context.Background()
+	now := time.Now()
+	fresh := status.Box{GeneratedAt: now, Label: "ada-stargazing",
+		Metrics: &status.BoxMetrics{Release: "abc1234", Tunnel: "connected"}}
+	dark := status.Box{GeneratedAt: now.Add(-time.Hour), Label: "grace-kayaking"}
+	for _, b := range []status.Box{fresh, dark} {
+		if err := status.WriteBox(ctx, s, b); err != nil {
+			t.Fatal(err)
+		}
+	}
+	boxes, err := status.LoadBoxes(ctx, s)
+	if err != nil || len(boxes) != 2 {
+		t.Fatalf("LoadBoxes: %v, %d boxes", err, len(boxes))
+	}
+	for _, b := range boxes {
+		wantStale := b.Label == "grace-kayaking"
+		if got := status.BoxStale(b, now, 5*time.Minute); got != wantStale {
+			t.Fatalf("%s: stale = %v, want %v", b.Label, got, wantStale)
+		}
+		if b.Label == "ada-stargazing" {
+			if b.Metrics == nil || b.Metrics.Release != "abc1234" || b.Metrics.Tunnel != "connected" {
+				t.Fatalf("LoadBoxes dropped the private metrics block: %+v", b.Metrics)
+			}
+		}
+	}
+}
+
+// TestBoxStaleMatchesFleetBoxStale is the anti-drift assertion: whatever
+// BoxStale says about a box must be exactly what BuildFleet publishes in that
+// box's FleetBox.Stale — one rule, one constant, two renderings.
+func TestBoxStaleMatchesFleetBoxStale(t *testing.T) {
+	s := teststore(t)
+	ctx := context.Background()
+	now := time.Now()
+	const period = 5 * time.Minute
+	for _, b := range []status.Box{
+		boxFixture("just-now", "plenty", now),
+		boxFixture("two-periods", "plenty", now.Add(-2*period)),
+		boxFixture("exactly-three", "plenty", now.Add(-3*period)),
+		boxFixture("long-dark", "plenty", now.Add(-time.Hour)),
+	} {
+		if err := status.WriteBox(ctx, s, b); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f, err := status.BuildFleet(ctx, s, nil, now, period)
+	if err != nil {
+		t.Fatal(err)
+	}
+	boxes, err := status.LoadBoxes(ctx, s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	byLabel := map[string]bool{}
+	for _, fb := range f.Boxes {
+		byLabel[fb.Label] = fb.Stale
+	}
+	for _, b := range boxes {
+		if got, want := status.BoxStale(b, now, period), byLabel[b.Label]; got != want {
+			t.Errorf("%s: BoxStale = %v, FleetBox.Stale = %v — the rule has drifted", b.Label, got, want)
+		}
+	}
+}

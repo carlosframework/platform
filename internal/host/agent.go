@@ -540,6 +540,16 @@ func domainsLoop(reg *registry.Registry, acmeCacheFlag string) {
 // has other env-reading tests; a plain map/func seam avoids that coupling
 // entirely.
 func resolveStatusBucket(getenv func(string) string) string {
+	return ResolveStatusBucket(getenv)
+}
+
+// ResolveStatusBucket is resolveStatusBucket for callers outside this package
+// — `carlos status -live` reads the boxes an agent wrote, and it must land on
+// the SAME bucket the agent's status loop writes to, including the
+// CARLOS_DEPLOYMENT_BUCKET fallback. Exported as a second name over one
+// implementation rather than renamed at every internal call site, so the
+// defaulting rule documented above stays in exactly one function.
+func ResolveStatusBucket(getenv func(string) string) string {
 	if b := getenv("CARLOS_STATUS_BUCKET"); b != "" {
 		return b
 	}
@@ -707,8 +717,10 @@ func statusTick(ctx context.Context, s release.Store, reg *registry.Registry, p 
 		return nil
 	}
 
-	const fleetPeriod = 5 * time.Minute // matches statusLoop's own tick cadence
-	fleet, err := status.BuildFleet(ctx, s, routes, now, fleetPeriod)
+	// status.SnapshotPeriod is this loop's own tick cadence, named once in the
+	// status package so the console's private host table and `carlos status
+	// -live` measure staleness against the same period this publish does.
+	fleet, err := status.BuildFleet(ctx, s, routes, now, status.SnapshotPeriod)
 	if err != nil {
 		return err
 	}
