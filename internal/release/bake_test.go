@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -365,4 +366,104 @@ func TestHoldForEdgeIsZero(t *testing.T) {
 	if d := HoldFor(DefaultHolds, "edge"); d != 0 {
 		t.Fatalf("edge hold = %v, want 0", d)
 	}
+}
+
+// The box-side production memory (2026-08-04 console bake controls spec §4).
+// Scenario table, because the security content IS the state machine: the
+// default is off; on is instant; off ratchets on the box's own clock; a
+// DELETED flag never downgrades a box that saw true; a stale replayed off
+// cannot roll back a newer on.
+func TestProductionMemoryRatchet(t *testing.T) {
+	base := time.Date(2026, 8, 4, 12, 0, 0, 0, time.UTC)
+	flag := func(prod bool, setAt time.Time) *ProductionFlag {
+		return &ProductionFlag{Schema: 1, Account: "bab", App: "kass",
+			Production: prod, SetAt: setAt}
+	}
+	newClock := func() *FirstSeen {
+		st := LoadFirstSeen(filepath.Join(t.TempDir(), "clock.json"))
+		st.Jitter = 0 // determinism: eligibility is exactly firstSeen + hold
+		return st
+	}
+
+	t.Run("default is off", func(t *testing.T) {
+		st := newClock()
+		if st.ProductionBake("bab", "kass", nil, true, DefaultHolds, base) {
+			t.Fatal("an app with no flag ever seen bakes")
+		}
+	})
+
+	t.Run("unverifiable flag fails toward baking", func(t *testing.T) {
+		st := newClock()
+		if !st.ProductionBake("bab", "kass", fmt.Errorf("sig"), true, DefaultHolds, base) {
+			t.Fatal("a corrupt flag read as the default instead of production")
+		}
+	})
+
+	t.Run("on is instant, deletion is not a downgrade", func(t *testing.T) {
+		st := newClock()
+		if !st.ObserveProduction("bab", "kass", flag(true, base), base) {
+			t.Fatal("first observation did not change the clock")
+		}
+		if !st.ProductionBake("bab", "kass", nil, true, DefaultHolds, base) {
+			t.Fatal("production: true did not apply immediately")
+		}
+		// The object vanishes from the bucket (flag == nil every later pass):
+		// the box holds its verdict.
+		st.ObserveProduction("bab", "kass", nil, base.Add(time.Hour))
+		if !st.ProductionBake("bab", "kass", nil, true, DefaultHolds, base.Add(time.Hour)) {
+			t.Fatal("deleting the flag object downgraded a box that saw true")
+		}
+	})
+
+	t.Run("off ratchets for the stable window", func(t *testing.T) {
+		st := newClock()
+		st.ObserveProduction("bab", "kass", flag(true, base), base)
+		off := flag(false, base.Add(time.Hour))
+		st.ObserveProduction("bab", "kass", off, base.Add(2*time.Hour)) // box sees it an hour late
+		hold := HoldFor(DefaultHolds, RungStable)
+		// Still baking just inside the window, measured from the box's OWN
+		// sighting (base+2h), not the flag's set_at (base+1h).
+		if !st.ProductionBake("bab", "kass", nil, true, DefaultHolds, base.Add(2*time.Hour).Add(hold-time.Minute)) {
+			t.Fatal("off was honored before the ratchet elapsed")
+		}
+		if st.ProductionBake("bab", "kass", nil, true, DefaultHolds, base.Add(2*time.Hour).Add(hold+time.Minute)) {
+			t.Fatal("off was not honored after the ratchet elapsed")
+		}
+	})
+
+	t.Run("no bakeable head skips the ratchet", func(t *testing.T) {
+		st := newClock()
+		st.ObserveProduction("bab", "kass", flag(true, base), base)
+		st.ObserveProduction("bab", "kass", flag(false, base.Add(time.Hour)), base.Add(time.Hour))
+		if st.ProductionBake("bab", "kass", nil, false, DefaultHolds, base.Add(time.Hour)) {
+			t.Fatal("carve-out: nothing at a held head, yet off still ratcheted")
+		}
+	})
+
+	t.Run("a stale off cannot be replayed over a newer on", func(t *testing.T) {
+		st := newClock()
+		staleOff := flag(false, base)
+		st.ObserveProduction("bab", "kass", staleOff, base)
+		st.ObserveProduction("bab", "kass", flag(true, base.Add(time.Hour)), base.Add(time.Hour))
+		// Attacker re-writes the old signed off object; the box refuses to
+		// regress below the newest set_at it has honored.
+		if st.ObserveProduction("bab", "kass", staleOff, base.Add(2*time.Hour)) {
+			t.Fatal("a replayed stale flag changed the clock")
+		}
+		if !st.ProductionBake("bab", "kass", nil, true, DefaultHolds, base.Add(100*time.Hour)) {
+			t.Fatal("a replayed stale off eventually turned the bake off")
+		}
+	})
+
+	t.Run("memory survives a save/load round trip", func(t *testing.T) {
+		st := newClock()
+		st.ObserveProduction("bab", "kass", flag(true, base), base)
+		if err := st.Save(); err != nil {
+			t.Fatal(err)
+		}
+		st2 := LoadFirstSeen(st.path)
+		if !st2.ProductionBake("bab", "kass", nil, true, DefaultHolds, base) {
+			t.Fatal("production memory did not survive persistence")
+		}
+	})
 }

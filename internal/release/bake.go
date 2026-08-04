@@ -86,6 +86,12 @@ type FirstSeen struct {
 	// channelClockKey.
 	Channels map[string]map[string]time.Time `json:"channels"`
 
+	// Production is the per-app production-flag memory (2026-08-04 console
+	// bake controls spec §4), keyed "<acct>|<app>" with clockSep — the same
+	// collision argument as channelClockKey. ADDITIVE: old clock files have
+	// no key, old binaries drop this one.
+	Production map[string]*prodMemory `json:"production,omitempty"`
+
 	path string // where Save persists; set by LoadFirstSeen
 
 	// migrated marks a clock LoadFirstSeenMigrating built from its
@@ -138,6 +144,9 @@ func LoadFirstSeen(path string) *FirstSeen {
 	}
 	if st.Channels == nil {
 		st.Channels = map[string]map[string]time.Time{}
+	}
+	if st.Production == nil {
+		st.Production = map[string]*prodMemory{}
 	}
 	if st.Jitter < 0 || st.Jitter >= 0.25 {
 		st.Jitter = 0
@@ -303,4 +312,95 @@ func Hold(st *FirstSeen, acct, app, channel, version string, holds map[string]ti
 		return fmt.Sprintf("in its supply-chain bake window until %s", at.UTC().Format("2006-01-02 15:04 MST"))
 	}
 	return ""
+}
+
+// ---- production memory ------------------------------------------------------
+
+// prodMemory is one app's production-flag memory on this box. It exists to
+// hold two properties no bucket read can: DELETION IS NOT A DOWNGRADE (once
+// a verified production: true is seen, absence never clears it — anyone
+// with bucket write but no key can delete an object), and A STALE FLAG
+// CANNOT BE REPLAYED (an off from a past era, re-written by someone with
+// bucket access alone, must not roll back a newer on).
+type prodMemory struct {
+	// WasProduction latches on the first verified production: true.
+	WasProduction bool `json:"was_production,omitempty"`
+	// NewestSetAt is the replay floor: the newest set_at this box has
+	// honored. Anything at or below it is old news.
+	NewestSetAt time.Time `json:"newest_set_at,omitempty"`
+	// OffSetAt identifies the current off-flag edition; OffFirstSeen is when
+	// THIS BOX first saw it — the ratchet clock, the box's own observation,
+	// never the flag's timestamp (same argument as the bake clock itself).
+	OffSetAt     time.Time `json:"off_set_at,omitempty"`
+	OffFirstSeen time.Time `json:"off_first_seen,omitempty"`
+}
+
+func prodKey(acct, app string) string { return acct + clockSep + app }
+
+// ObserveProduction folds one VERIFIED flag read into this box's memory.
+// nil (no object in the bucket) changes nothing — absence is not evidence.
+// Returns whether anything changed; the caller persists via Save. Never
+// call it with a flag that failed verification: like Observe, the memory
+// only ever ticks for signed documents.
+func (st *FirstSeen) ObserveProduction(acct, app string, flag *ProductionFlag, now time.Time) bool {
+	if flag == nil {
+		return false
+	}
+	key := prodKey(acct, app)
+	mem := st.Production[key]
+	if mem == nil {
+		mem = &prodMemory{}
+	}
+	// The replay floor. Equal set_at is the object already recorded — the
+	// every-pass re-read — so nothing changes; older is a replay and is
+	// ignored outright.
+	if !flag.SetAt.After(mem.NewestSetAt) {
+		return false
+	}
+	mem.NewestSetAt = flag.SetAt
+	if flag.Production {
+		mem.WasProduction = true
+		mem.OffSetAt, mem.OffFirstSeen = time.Time{}, time.Time{}
+	} else {
+		mem.OffSetAt = flag.SetAt
+		mem.OffFirstSeen = now.UTC().Truncate(time.Second)
+	}
+	st.Production[key] = mem
+	return true
+}
+
+// ProductionBake is the adopt pass's one question: does the supply-chain
+// window apply to this app on this box right now? Call ObserveProduction
+// first — this reads memory, plus flagErr, which is non-nil when a flag
+// object EXISTS but would not read or verify: that fails toward baking (an
+// attacker who can corrupt but not sign must not shorten anything).
+// hasBakeableHead is the spec §4 carve-out: with no held channel head
+// resolved this pass, an off-flag needs no ratchet — there is nothing at a
+// baked head to protect.
+func (st *FirstSeen) ProductionBake(acct, app string, flagErr error, hasBakeableHead bool, holds map[string]time.Duration, now time.Time) bool {
+	if flagErr != nil {
+		return true
+	}
+	mem := st.Production[prodKey(acct, app)]
+	if mem == nil {
+		return false // never declared production — the default
+	}
+	if mem.OffSetAt.IsZero() {
+		// The newest verified word is production: true — or the flag has
+		// vanished since, which never downgrades (WasProduction latches).
+		return mem.WasProduction
+	}
+	// The newest verified word is production: false.
+	if !mem.WasProduction {
+		return false // off, and never was on: nothing to ratchet
+	}
+	if !hasBakeableHead {
+		return false // the carve-out
+	}
+	// The ratchet: off is honored only after the stable window has elapsed
+	// on this box's own sighting of the off-flag, jittered like any hold —
+	// the flag defends itself with the mechanism it controls.
+	d := HoldFor(holds, RungStable)
+	eligible := mem.OffFirstSeen.Add(time.Duration(float64(d) * (1 + st.Jitter)))
+	return now.Before(eligible)
 }
