@@ -1,8 +1,10 @@
 package registry
 
 import (
+	"database/sql"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -721,6 +723,107 @@ func TestSetChannelsAndEnvironmentsAllOrNothing(t *testing.T) {
 	}
 	if got.Channel != "canary/x" || got.Environment != "" {
 		t.Fatalf("a.example.com = channel %q environment %q after a failed batch, want both untouched", got.Channel, got.Environment)
+	}
+}
+
+// Provisioned + Seed round-trip through Upsert/Get, and SetSeed is the
+// reconciler's narrow-update door (same contract as SetChannel: errors on an
+// unmatched host so a vanished row is noticed, not silently no-opped).
+func TestProvisionedSeedRoundTrip(t *testing.T) {
+	r := openTestRegistry(t)
+	if err := r.Upsert(Route{Host: "a.go.tito.io", Kind: "instance", Provisioned: true, Seed: `["seed"]`}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := r.Get("a.go.tito.io")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got == nil {
+		t.Fatal("Get returned nil for an upserted route")
+	}
+	if !got.Provisioned || got.Seed != `["seed"]` {
+		t.Fatalf("provisioned/seed did not round-trip: %+v", got)
+	}
+
+	if err := r.SetSeed("a.go.tito.io", `["seed","-v"]`); err != nil {
+		t.Fatal(err)
+	}
+	got, err = r.Get("a.go.tito.io")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Seed != `["seed","-v"]` {
+		t.Fatalf("SetSeed did not update: %+v", got)
+	}
+	if !got.Provisioned {
+		t.Fatalf("SetSeed clobbered an unrelated column: %+v", got)
+	}
+
+	err = r.SetSeed("nope.example.com", `["x"]`)
+	if err == nil {
+		t.Fatal("SetSeed on an unknown host: got nil error, want one naming the host")
+	}
+	if !strings.Contains(err.Error(), "nope.example.com") {
+		t.Fatalf("SetSeed unknown-host error = %q, want it to name the host", err.Error())
+	}
+}
+
+// Opening a DB created before this change (no provisioned/seed columns) must
+// migrate cleanly — the ALTER list is additive, duplicate-column errors are
+// swallowed, and pre-existing rows default provisioned=false seed="" rather
+// than failing to open.
+func TestProvisionedSeedMigratesFromPreChangeDB(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "registry.db")
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`
+CREATE TABLE routes (
+  host         TEXT PRIMARY KEY,
+  kind         TEXT NOT NULL,
+  socket       TEXT NOT NULL DEFAULT '',
+  status       TEXT NOT NULL DEFAULT 'ready',
+  last_error   TEXT NOT NULL DEFAULT '',
+  db_path      TEXT NOT NULL DEFAULT '',
+  version      TEXT NOT NULL DEFAULT '',
+  prev_version TEXT NOT NULL DEFAULT '',
+  created_at   INTEGER NOT NULL
+);`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO routes (host, kind, created_at) VALUES (?, ?, ?)`,
+		"old.example.com", "instance", 1234); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	r, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open over a pre-change DB: %v", err)
+	}
+	defer r.Close()
+	got, err := r.Get("old.example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got == nil {
+		t.Fatal("pre-existing row vanished on migrate")
+	}
+	if got.Provisioned || got.Seed != "" {
+		t.Fatalf("pre-existing row should default provisioned=false seed=\"\": %+v", got)
+	}
+
+	// Reopening again (the ALTER already applied) must stay idempotent.
+	r2, err := Open(path)
+	if err != nil {
+		t.Fatalf("second Open: %v", err)
+	}
+	defer r2.Close()
+	if got2, err := r2.Get("old.example.com"); err != nil || got2 == nil {
+		t.Fatalf("second Open lost the row: %+v, %v", got2, err)
 	}
 }
 
