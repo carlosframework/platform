@@ -50,6 +50,10 @@ capable model — exact values, file paths and interfaces go in the brief.
   "verified" reports in one day.
 - Icons are vendored Lucide (in-code SVG constants, never CDN); emoji is
   content, icons are chrome.
+- **A test that shells out to the carlos binary must set `CARLOS_CREDENTIALS`
+  into its tempdir.** The fallback is the operator's real login; a logged-in
+  laptop running `go test ./...` minted 40+ real accounts on the production
+  console before this was isolated (`carlosTestEnv`).
 
 ## Deploy reality (2026-08-02)
 

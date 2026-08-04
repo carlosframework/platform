@@ -10,6 +10,24 @@ import (
 	"github.com/carlosframework/platform/internal/release"
 )
 
+// carlosTestEnv is os.Environ() with the operator's real login masked:
+// CARLOS_CREDENTIALS points into the test's own tempdir, where no
+// credential exists. Every subprocess that runs the carlos binary MUST
+// build its env through this. A test that inherits the real
+// ~/.carlos/credentials is one `go test ./...` on a logged-in laptop away
+// from writing to a production console — which is exactly how 40+ test
+// accounts got minted on the flagship (2026-08-04).
+//
+// Duplicated from e2e_test.go rather than shared: that file is package
+// main_test (an external test package with no access to this package's
+// unexported symbols), this one is package main, and the two cannot share
+// an unexported helper across the package boundary.
+func carlosTestEnv(t *testing.T, extra ...string) []string {
+	t.Helper()
+	env := append(os.Environ(), "CARLOS_CREDENTIALS="+filepath.Join(t.TempDir(), "credentials"))
+	return append(env, extra...)
+}
+
 // The scoped signing key as an operator meets it: two modes of one verb, and
 // a promote that signs with whatever CARLOS_RELEASE_KEY holds. Driven through
 // the real binary, because the whole feature is about which secret is sitting
@@ -22,11 +40,10 @@ func TestScopedKeysCLI(t *testing.T) {
 	run := func(env []string, args ...string) (string, error) {
 		t.Helper()
 		cmd := exec.Command(bin, args...)
-		cmd.Env = append(os.Environ(),
+		cmd.Env = carlosTestEnv(t,
 			append([]string{
 				"CARLOS_DEPLOYMENT_DIR=" + bucket,
 				"CARLOS_DATA_DIR=" + t.TempDir(),
-				"CARLOS_CREDENTIALS=" + filepath.Join(t.TempDir(), "credentials"),
 			}, env...)...)
 		out, err := cmd.CombinedOutput()
 		return string(out), err
