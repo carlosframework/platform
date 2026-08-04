@@ -391,6 +391,51 @@ func TestReconcileSkipsMalformedRecord(t *testing.T) {
 	}
 }
 
+// The record is the authorization, and this pass builds a socket path and a
+// database path out of it — so the host-shape invariant the console's create
+// door enforces has to hold at THIS door too, not by trusting the other one.
+// A record written straight into the bucket (or by a future/older writer)
+// whose host is not a hostname must not become a route: nothing downstream
+// re-checks it. Skipped loudly, and protected from removal for the same
+// reason a corrupted body is — an unusable record is not a retired one.
+func TestReconcileSkipsRecordWithInvalidHostShape(t *testing.T) {
+	s, sqid := setup(t)
+	const bad = "acme$evil.go.tito.io"
+	body, err := json.Marshal(Record{Schema: 1, Host: bad, Slug: "acme$evil", App: "tito",
+		Account: sqid, Pool: "tito", Region: "ie", Channel: "stable", CreatedAt: time.Now()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Key and body agree — the only thing wrong here is the host itself.
+	if _, err := s.Put(ctx, RecordKey(sqid, "tito", bad), body, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := CreateRecord(ctx, s, acmeRecord(sqid)); err != nil {
+		t.Fatal(err)
+	}
+	reg := regWith(t)
+	cfg := ReconcileConfig{Region: "ie", Pools: []string{"tito"}, DataDir: "/data"}
+	if err := Reconcile(ctx, s, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if rt, err := reg.Get(bad); err != nil || rt != nil {
+		t.Errorf("minted a route from a record whose host is not a hostname: %+v %v", rt, err)
+	}
+	// The good neighbour in the same pass is untouched by the skip.
+	mustGet(t, reg, "acme.go.tito.io")
+
+	// And a route that somehow already carries that host is not treated as
+	// retired: the record is there, it just cannot be used.
+	if err := reg.Upsert(registry.Route{Host: bad, Kind: "instance", App: "tito",
+		Status: "ready", Provisioned: true, Region: "ie", Pool: "tito", Account: sqid}); err != nil {
+		t.Fatal(err)
+	}
+	if err := Reconcile(ctx, s, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+	mustGet(t, reg, bad)
+}
+
 // CRITICAL regression (code review finding): an existing route's record
 // going unparseable — not gone, just unreadable this pass — must never read
 // as "the bucket retired it". Before the fix, json.Unmarshal failure and

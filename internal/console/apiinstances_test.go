@@ -482,6 +482,49 @@ func TestAPIInstanceDelete(t *testing.T) {
 	}
 }
 
+// TestAPIInstanceDeleteAfterDomainChange: the suffix check is CREATE-time
+// policy — "which hosts may this app claim" — and deletion must outlive it.
+// An app that moves domains still has records under the old one, and they
+// are exactly the records that must be deletable: refusing them would strand
+// provisioned routes with nothing left that can retire them. Delete
+// validates SHAPE only, always, which is the whole traversal defence it
+// needs.
+func TestAPIInstanceDeleteAfterDomainChange(t *testing.T) {
+	fx, token := instanceFixture(t, "code-inst-redomain")
+	enableInstances(t, fx, "titogo", titoManifest())
+	u := instancesURL(fx, "bab", "titogo")
+	if status, _, out := rawReq(t, http.MethodPost, u, token,
+		`{"host":"acme.go.tito.io","region":"ie"}`); status != http.StatusCreated {
+		t.Fatalf("create = %d %s", status, out)
+	}
+
+	// The app moves to a new domain: new instances land under it, and the
+	// old host is now a host this manifest would never have allowed.
+	moved := titoManifest()
+	moved.Domain = "go.tito.dev"
+	enableInstances(t, fx, "titogo", moved)
+	if status, _, out := rawReq(t, http.MethodPost, u, token,
+		`{"host":"acme.go.tito.io","region":"ie"}`); status != http.StatusBadRequest {
+		t.Fatalf("create under the OLD domain = %d %s, want 400 — the suffix rule still governs creates", status, out)
+	}
+
+	if status, _, out := rawReq(t, http.MethodDelete, u+"/acme.go.tito.io", token, ""); status != http.StatusOK {
+		t.Fatalf("delete of a record created under the old domain = %d %s, want 200", status, out)
+	}
+	if _, _, err := fx.rel.Get(context.Background(),
+		provision.RecordKey("bab", "titogo", "acme.go.tito.io")); err == nil {
+		t.Fatalf("the record survived its delete")
+	}
+	// Shape is still the door: a traversal host is refused whatever the
+	// manifest says.
+	if status, _, out := rawReq(t, http.MethodDelete, u+"/..%2f..%2finstances.json", token, ""); status != http.StatusBadRequest {
+		t.Fatalf("traversal delete after a domain change = %d %s, want 400", status, out)
+	}
+	if _, _, err := fx.rel.Get(context.Background(), provision.ManifestKey("bab", "titogo")); err != nil {
+		t.Fatalf("the manifest was destroyed by a traversal delete: %v", err)
+	}
+}
+
 // TestAPIInstanceTokenMintEndToEnd is the whole app-token story: a member
 // mints one, the raw token is shown exactly once, and it then provisions on
 // its own — and every mutation left an audit row naming its principal.
@@ -629,6 +672,16 @@ func (u unreadableStore) Get(context.Context, string) ([]byte, string, error) {
 	return nil, "", errors.New(brokenStoreErr)
 }
 
+// undeletableStore is a bucket whose object deletes fail. Delete's own store
+// call is the only one it makes — it reads no manifest (the suffix rule is
+// create-time policy) — so this is what a broken bucket looks like from
+// there.
+type undeletableStore struct{ release.Store }
+
+func (u undeletableStore) Delete(context.Context, string) error {
+	return errors.New(brokenStoreErr)
+}
+
 // TestAPIInstanceStoreFailure: a bucket that cannot be read or written is a
 // 502, and its error text — bucket names, request ids — never reaches the
 // caller. A read failure is NOT reported as "instances are not enabled".
@@ -654,9 +707,10 @@ func TestAPIInstanceStoreFailure(t *testing.T) {
 	if strings.Contains(out, "instances enable") {
 		t.Fatalf("a read failure was reported as the feature being disabled: %s", out)
 	}
+	fx.srv.cfg.Releases = undeletableStore{fx.rel}
 	status, _, out = rawReq(t, http.MethodDelete, u+"/acme.go.tito.io", token, "")
 	if status != http.StatusBadGateway {
-		t.Fatalf("delete against an unreadable bucket = %d %s, want 502", status, out)
+		t.Fatalf("delete against a bucket that cannot delete = %d %s, want 502", status, out)
 	}
 	if strings.Contains(out, "carlos-prod-secret-bucket") {
 		t.Fatalf("delete refusal leaks the store's error text: %s", out)

@@ -326,4 +326,12 @@ func TestDefaults(t *testing.T) {
 	if got := DefaultDBPath("/data", "h"); got != "/data/h.db" {
 		t.Errorf("DefaultDBPath(%q, %q) = %q, want /data/h.db", "/data", "h", got)
 	}
+	// CARLOS_DATA_DIR comes from an env var an operator types; a trailing
+	// slash is the ordinary way to type a directory and must not produce
+	// "/data//h.db" — a second path for the same database, which is how a
+	// route and litestream's box-wide config come to disagree about which
+	// file they are replicating.
+	if got := DefaultDBPath("/data/", "h"); got != "/data/h.db" {
+		t.Errorf("DefaultDBPath(%q, %q) = %q, want /data/h.db", "/data/", "h", got)
+	}
 }

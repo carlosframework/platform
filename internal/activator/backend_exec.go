@@ -177,7 +177,9 @@ var restoreReplica = lease.Restore
 // this was named for.) It runs under the same merged env layers the instance
 // itself gets, so the credentials and config in your env file are there; it
 // does NOT get the purge-channel vars, which describe a serving process's
-// cache and mean nothing to a one-shot init. A non-zero exit fails the wake:
+// cache and mean nothing to a one-shot init — and it does not get them even
+// if your own env file sets them, those two names being the agent's to
+// author. A non-zero exit fails the wake:
 // a half-seeded instance must not serve.
 func (b *ExecBackend) Seed(ctx context.Context, rt registry.Route) error {
 	host := rt.Host
@@ -212,7 +214,14 @@ func (b *ExecBackend) Seed(ctx context.Context, rt registry.Route) error {
 	defer cancel()
 	argv := append(seedArgs, "--db", dbPath)
 	cmd := exec.CommandContext(ctx, b.liveLink(host), argv...)
-	cmd.Env = childEnv(fileEnv)
+	// The purge-channel vars are agent-owned in BOTH directions here too
+	// (Start's discipline, see withoutVars): fileEnv is tenant-supplied, so
+	// without this a tenant's own env file could hand its seed a
+	// CARLOS_CONTROL_SOCKET the agent never opened and a CARLOS_PURGE for a
+	// channel that does not exist — and the seed has no serving cache to
+	// purge in any case. This is what makes the contract above true rather
+	// than merely intended.
+	cmd.Env = childEnv(withoutVars(fileEnv, "CARLOS_CONTROL_SOCKET", "CARLOS_PURGE"))
 	// Like the instance child, the seed logs through the agent's own streams
 	// (journald under systemd) — and its stderr is ALSO teed into a bounded
 	// buffer, because the wake error this returns is the whole diagnosis an

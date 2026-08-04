@@ -2803,7 +2803,12 @@ func TestExecBackendSeedRunsDeclaredArgvWithDBPath(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(b.DataDir, host+".config.env"), []byte(cfgEnv), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	ownEnv := "SHARED=instance\nCARLOS_ADMIN_TOKEN=real\n"
+	// The tenant's own env file claims the purge channel. It is not the
+	// tenant's to claim in either direction — those two names are
+	// agent-owned (see withoutVars), and a seed told a control socket
+	// exists at a path the agent never vouched for is exactly the leak the
+	// spawn path's else-branch closes.
+	ownEnv := "SHARED=instance\nCARLOS_ADMIN_TOKEN=real\nCARLOS_PURGE=header\nCARLOS_CONTROL_SOCKET=/tmp/tenant-chosen.sock\n"
 	if err := os.WriteFile(filepath.Join(b.DataDir, host+".env"), []byte(ownEnv), 0o600); err != nil {
 		t.Fatal(err)
 	}

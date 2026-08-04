@@ -768,6 +768,75 @@ func TestProvisionedSeedRoundTrip(t *testing.T) {
 	}
 }
 
+// Upsert must not let a caller that knows nothing about provisioning revoke
+// the reconcile pass's removal authority. `carlos add` builds a full Route
+// with provisioned=false and seed="" — run against a host an instance
+// record already minted, a plain overwrite would strip the flag the pass
+// removes by (leaving a route no bucket deletion can ever retire) and erase
+// the first-boot argv. The zero value preserves, a real value wins, and
+// clearing keeps exactly one door each: row deletion, and SetSeed.
+func TestUpsertPreservesProvisionedAndSeed(t *testing.T) {
+	r := openTestRegistry(t)
+	const host = "acme.go.tito.io"
+	if err := r.Upsert(Route{Host: host, Kind: "instance", App: "titogo",
+		Provisioned: true, Seed: `["seed"]`}); err != nil {
+		t.Fatal(err)
+	}
+	// The runAdd shape: every column set from flags, nothing about
+	// provisioning in it at all.
+	if err := r.Upsert(Route{Host: host, Kind: "instance", App: "titogo",
+		Socket: "/run/carlos/" + host + ".sock", DBPath: "/data/" + host + ".db"}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := r.Get(host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !got.Provisioned {
+		t.Errorf("a re-add revoked the pass's removal authority: %+v", got)
+	}
+	if got.Seed != `["seed"]` {
+		t.Errorf("a re-add erased the first-boot argv: seed = %q", got.Seed)
+	}
+	if got.Socket != "/run/carlos/"+host+".sock" {
+		t.Errorf("the re-add's own columns did not land: %+v", got)
+	}
+
+	// A non-zero incoming value still wins — this is preservation, not a
+	// column that can never be written.
+	if err := r.Upsert(Route{Host: host, Kind: "instance", App: "titogo",
+		Provisioned: true, Seed: `["seed","-v"]`}); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ = r.Get(host); got.Seed != `["seed","-v"]` {
+		t.Errorf("an explicit seed lost to the existing value: %q", got.Seed)
+	}
+
+	// The narrow door still clears: the reconcile pass converging a
+	// manifest whose seed was removed must be able to empty it.
+	if err := r.SetSeed(host, ""); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ = r.Get(host); got.Seed != "" {
+		t.Errorf("SetSeed(\"\") did not clear the seed: %q", got.Seed)
+	}
+	if !got.Provisioned {
+		t.Errorf("SetSeed touched provisioned: %+v", got)
+	}
+
+	// And provisioned's only clear is the row going away — which is what
+	// the removal phase does.
+	if err := r.Delete(host); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Upsert(Route{Host: host, Kind: "instance", App: "titogo"}); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ = r.Get(host); got.Provisioned {
+		t.Errorf("provisioned survived the row's deletion: %+v", got)
+	}
+}
+
 // Opening a DB created before this change (no provisioned/seed columns) must
 // migrate cleanly — the ALTER list is additive, duplicate-column errors are
 // swallowed, and pre-existing rows default provisioned=false seed="" rather

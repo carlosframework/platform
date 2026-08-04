@@ -107,6 +107,21 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 			protect[host] = true
 			continue
 		}
+		// The record IS the authorization, and this pass turns its host into
+		// a socket path and a database path (DefaultSocket/DefaultDBPath)
+		// and a registry primary key. The console's create door enforces
+		// this same shape — but a door is not a guarantee about what is
+		// already in the bucket: anything with bucket write access, and any
+		// record written by a different (older, or future) writer, arrives
+		// here unexamined. Both doors hold the invariant, neither trusts
+		// the other. Protected like a corrupted body, and for the same
+		// reason: a record that cannot be used is not a record that was
+		// retired.
+		if !ValidHostShape(rec.Host) {
+			log.Printf("provision: skipping record %s: host %q is not a hostname", key, rec.Host)
+			protect[host] = true
+			continue
+		}
 		if rec.Region != cfg.Region || !poolServed(cfg.Pools, rec.Pool) {
 			continue // another agent's jurisdiction, not this pass's business
 		}

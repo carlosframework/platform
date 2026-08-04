@@ -122,23 +122,23 @@ func (s *Server) instanceGate(w http.ResponseWriter, r *http.Request) (string, *
 
 // instanceManifest reads the app's instances manifest and answers the
 // caller itself when it cannot be had. ok=false means a response has
-// already been written; m=nil with ok=true means "no manifest, and the
-// caller has said it can carry on without one" (delete, which must outlive
-// a retired manifest).
+// already been written.
+//
+// CREATE is its only caller, and deliberately so: the manifest is policy
+// about what may be BROUGHT INTO existence (which domain, which pool, which
+// regions, which channel). Reads and deletes are about what already exists,
+// which no version of this manifest can retract.
 //
 // The two failures are kept apart on purpose: ABSENCE is an answer — the
 // feature does not exist for this app — while a read failure is the bucket
 // being unreachable. Reporting a hiccup as "instances are not enabled"
 // would tell an app its feature had been switched off.
-func (s *Server) instanceManifest(ctx context.Context, w http.ResponseWriter, acct *Account, app string, absentOK bool) (*provision.Manifest, bool) {
+func (s *Server) instanceManifest(ctx context.Context, w http.ResponseWriter, acct *Account, app string) (*provision.Manifest, bool) {
 	m, err := provision.GetManifest(ctx, s.cfg.Releases, acct.Sqid, app)
 	switch {
 	case err == nil:
 		return m, true
 	case errors.Is(err, os.ErrNotExist):
-		if absentOK {
-			return nil, true
-		}
 		// Membership (or binding) is already proven, so this may name its
 		// cause and the operator act that fixes it.
 		jsonError(w, http.StatusConflict,
@@ -218,7 +218,7 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), instanceStoreTimeout)
 	defer cancel()
-	m, ok := s.instanceManifest(ctx, w, acct, app, false)
+	m, ok := s.instanceManifest(ctx, w, acct, app)
 	if !ok {
 		return
 	}
@@ -310,21 +310,19 @@ func (s *Server) handleAPIInstanceDelete(w http.ResponseWriter, r *http.Request)
 	host := r.PathValue("host")
 	ctx, cancel := context.WithTimeout(r.Context(), instanceStoreTimeout)
 	defer cancel()
-	// Deletion must outlive a retired manifest: an app that turned
-	// instances off still has records to clean up, and refusing to delete
-	// them would strand routes nothing can retire. So an absent manifest is
-	// tolerated here — but the host is still validated, by SHAPE alone when
-	// there is no domain left to check a suffix against. There is no path
-	// through this handler on which an unvalidated host reaches RecordKey.
-	m, ok := s.instanceManifest(ctx, w, acct, app, true)
-	if !ok {
-		return
-	}
-	valid := provision.ValidHostShape(host)
-	if m != nil {
-		valid = provision.ValidHost(host, m.Domain)
-	}
-	if !valid {
+	// SHAPE ONLY, always — and the manifest is not read here at all. The
+	// domain-suffix rule is CREATE-time policy ("which hosts may this app
+	// claim"), and deletion has to outlive every version of it: a retired
+	// manifest, an app that moved domains, a record written under a domain
+	// the manifest no longer names. Any of those checked against today's
+	// manifest would refuse to delete records that exist, stranding
+	// provisioned routes with nothing left able to retire them. What
+	// deletion actually needs from validation is the traversal defence: a
+	// {host} arrives percent-decoded, so "..%2f..%2finstances.json" reaches
+	// here with separators in it and RecordKey would happily join it.
+	// ValidHostShape is exactly that check, and there is no path through
+	// this handler on which an unvalidated host reaches RecordKey.
+	if !provision.ValidHostShape(host) {
 		jsonError(w, http.StatusBadRequest, "invalid host")
 		return
 	}

@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
@@ -295,5 +296,12 @@ const SocketDir = "/run/carlos"
 // and the reconciler's mint (Task 3) both build on — the "honest shared
 // core" design §9 names, so a hand-added route and a provisioned one land
 // on identical path shapes.
-func DefaultSocket(host string) string          { return SocketDir + "/" + host + ".sock" }
-func DefaultDBPath(dataDir, host string) string { return dataDir + "/" + host + ".db" }
+//
+// filepath.Join, not concatenation: dataDir is CARLOS_DATA_DIR, an operator-
+// typed env var, and "/data/" is an ordinary way to write a directory.
+// Concatenating gave "/data//h.db" — the same file under a second name, and
+// two names for one database is how a route and litestream's box-wide config
+// come to disagree about what they are replicating. (The literals runAdd
+// used before this helper existed were Join'd; this keeps that.)
+func DefaultSocket(host string) string          { return filepath.Join(SocketDir, host+".sock") }
+func DefaultDBPath(dataDir, host string) string { return filepath.Join(dataDir, host+".db") }

@@ -94,11 +94,25 @@ type Route struct {
 	// upstream" to three consumers (config sync, upstream picking, apex
 	// candidacy) and a provisioned instance is the opposite: it owns a
 	// process.
+	//
+	// Because it carries AUTHORITY, false is not a value a full-row Upsert
+	// may impose: `carlos add` on a provisioned host would otherwise revoke
+	// the pass's removal right permanently (the environment precedent, with
+	// worse stakes — see Upsert). Upsert preserves an existing true; the
+	// only clear is the row's own deletion, which is what the removal phase
+	// does anyway.
 	Provisioned bool
 	// Seed is the app's first-boot init argv as a JSON array (e.g.
 	// ["seed"]), materialized from the app's instances.json by the
 	// provision pass; "" = no seed. Run by the activator only on a wake
 	// where restore-on-miss found no replica (backend_exec.go).
+	//
+	// Same preservation rule as Provisioned and for the same reason: a
+	// full-row Upsert from a caller that knows nothing about seeding must
+	// not erase one, so Upsert keeps a non-empty existing value and SetSeed
+	// (the provision pass's narrow converge) is the only door that clears
+	// it — which it must be able to do, for a manifest whose seed was
+	// removed.
 	Seed string
 	// DNSStatus is the last DNS health verdict for this host: "pointing"
 	// (resolves to a deployment edge IP), "elsewhere", or "" — unknown, the
@@ -431,17 +445,27 @@ func (r *Registry) Delete(host string) error {
 	return err
 }
 
-// Upsert inserts or updates a route by host. One column is deliberately not
-// a plain overwrite: `environment` keeps the existing row's value when the
-// incoming Route carries the zero value (2026-08-02 review, IMPORTANT 3).
-// Every full-row Upsert caller — `carlos add` and the domains reconciler's
-// two mint paths — builds its Route without knowing anything about
-// environment bindings, so a plain excluded.environment silently unbound a
-// route on any re-add or re-mint, and the next config sync then rendered the
-// default bundle over that route's env file and restarted its unit. An
-// explicit non-empty value still wins, and clearing goes through
-// SetEnvironment (what `carlos route -environment -` calls), which is the
-// only place a clear is ever intended.
+// Upsert inserts or updates a route by host. Three columns are deliberately
+// not plain overwrites — `environment`, `provisioned` and `seed` all keep
+// the existing row's value when the incoming Route carries the zero one.
+//
+// The reason is the same for all three, and it is structural: a full-row
+// Upsert caller (`carlos add`, the domains reconciler's two mint paths, the
+// provision pass's mint) builds its Route from what IT knows, and none of
+// them knows about the columns another feature owns. `environment` was the
+// first to be caught (2026-08-02 review, IMPORTANT 3): a plain
+// excluded.environment silently unbound a route on any re-add or re-mint,
+// and the next config sync rendered the default bundle over its env file and
+// restarted its unit. `provisioned` and `seed` are the same trap with worse
+// stakes — `carlos add` on a provisioned host would write provisioned=0,
+// and the reconcile pass would then lose removal authority over that route
+// FOREVER: deleting the bucket record could no longer retire it, and only a
+// human noticing would.
+//
+// An explicit non-zero value still wins in every case; clearing keeps
+// exactly one door per column, none of which goes through Upsert:
+// SetEnvironment (`carlos route -environment -`), SetSeed, and for
+// `provisioned` the row's own deletion.
 func (r *Registry) Upsert(t Route) error {
 	if t.CreatedAt == 0 {
 		t.CreatedAt = time.Now().Unix()
@@ -474,7 +498,8 @@ ON CONFLICT(host) DO UPDATE SET
   dns_checked_at=excluded.dns_checked_at,
   cert_expires_at=excluded.cert_expires_at, account=excluded.account,
   environment=CASE WHEN excluded.environment = '' THEN routes.environment ELSE excluded.environment END,
-  provisioned=excluded.provisioned, seed=excluded.seed`,
+  provisioned=CASE WHEN excluded.provisioned = 0 THEN routes.provisioned ELSE excluded.provisioned END,
+  seed=CASE WHEN excluded.seed = '' THEN routes.seed ELSE excluded.seed END`,
 		t.Host, t.Slug, t.Kind, t.Socket, t.Addr, t.Status, t.LastError,
 		t.DBPath, t.Version, t.PrevVersion, t.App, t.Pool, t.Region, t.Channel,
 		b2i(t.Hibernate), b2i(t.Canary), t.Replication, t.NextDue, t.Backing,
