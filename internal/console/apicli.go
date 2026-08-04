@@ -46,6 +46,23 @@ import (
 // settle an ambiguity can never itself be ambiguous. It never widens access
 // — a non-member's probe meets the same 404 either way.
 func (s *Server) apiAccountApp(w http.ResponseWriter, r *http.Request) (string, *Account, string, bool) {
+	return s.apiAccountAppBy(w, r, s.store.HasAppIn)
+}
+
+// apiTrashedApp is apiAccountApp for the ONE door whose subject is an app
+// that is not live: restore. Everything about it — the symmetric resolution,
+// the ambiguity 409's wording, the byte-identical 404 — is apiAccountApp's,
+// by construction rather than by copy, because the moment the two diverge
+// the restore door becomes an oracle: a caller could tell "no such account",
+// "not your account" and "that app is not in the trash" apart by their
+// answers. The ONLY difference is the final lookup.
+func (s *Server) apiTrashedApp(w http.ResponseWriter, r *http.Request) (string, *Account, string, bool) {
+	return s.apiAccountAppBy(w, r, s.store.HasTrashedAppIn)
+}
+
+// apiAccountAppBy is the shared body of the two resolvers above. `has` is
+// the last gate and the only variable: whether THIS door's subject exists.
+func (s *Server) apiAccountAppBy(w http.ResponseWriter, r *http.Request, has func(int64, string) (bool, error)) (string, *Account, string, bool) {
 	addr, ok := s.cliUser(w, r)
 	if !ok {
 		return "", nil, "", false
@@ -90,11 +107,11 @@ func (s *Server) apiAccountApp(w http.ResponseWriter, r *http.Request) (string, 
 		http.NotFound(w, r)
 		return "", nil, "", false
 	}
-	has, err := s.store.HasAppIn(acct.ID, app)
+	found, err := has(acct.ID, app)
 	if err != nil {
 		log.Printf("console: api has-app %s/%s: %v", acct.Sqid, app, err)
 	}
-	if err != nil || !has {
+	if err != nil || !found {
 		http.NotFound(w, r)
 		return "", nil, "", false
 	}
@@ -339,6 +356,174 @@ func (s *Server) handleAPIRollback(w http.ResponseWriter, r *http.Request) {
 	}
 	s.audit(acct, app, addr, "rollback", "rolled back "+channel+" to "+target+" (cli)")
 	writeJSON(w, http.StatusOK, map[string]string{"result": "rolled back"})
+}
+
+// ---- trash and restore ------------------------------------------------------
+
+// handleAPITrashApp answers `carlos apps delete`: it moves an app to the
+// Trash by writing the bucket's trash marker, and marks the console row to
+// match. Nothing is destroyed here — the 30-day cooloff (release.TrashCooloff)
+// is what makes this a cheap, reversible verb any MEMBER may reach for with
+// nothing but a bearer token. The irreversible half (purge) is console-only
+// and ceremonial, and deliberately has no API at all.
+//
+// The doors, in order, and why this order:
+//
+//	token           — cliUser's one 401, before any name is resolved.
+//	account+app 404 — apiAccountApp: an unknown account, someone else's
+//	                  account and an app that isn't there are one answer, so
+//	                  probing this door teaches a stranger nothing.
+//	rate limit      — keyed on the ADDRESS, like handleAPIPromote: a write
+//	                  budget belongs to the person, not the terminal.
+//	Releases nil    — 503. A console with no bucket cannot trash at all: the
+//	                  marker IS the trash state, and a row-only trash would
+//	                  un-hide itself at the next materialize pass (which
+//	                  reconciles rows FROM markers), silently un-deleting the
+//	                  app the caller was told was gone.
+//	production      — ON, or UNREADABLE, refuses (409). Spec §5: the
+//	                  production flag is the deletion protection — no
+//	                  checkbox, no break-glass — and when the bucket cannot
+//	                  say "not production", the platform acts as if it had
+//	                  said "production", the same direction bake.go fails.
+//	TrashApp        — the BUCKET first, then the row. Same order as account
+//	                  deletion (ownership.go) and for the same reason: this
+//	                  console's rows are materialized from the bucket, so a
+//	                  row written first and a marker that never lands is an
+//	                  app that deletes itself from the console and comes back
+//	                  on the next pass. Marker-then-row fails the other way —
+//	                  visibly, recoverably, and self-healing.
+//	TrashAppRow     — the row follows the marker, carrying the MARKER's
+//	                  timestamp, so both halves agree on when the clock
+//	                  started.
+//	audit           — who trashed what, kept past the purge.
+func (s *Server) handleAPITrashApp(w http.ResponseWriter, r *http.Request) {
+	addr, acct, app, ok := s.apiAccountApp(w, r)
+	if !ok {
+		return
+	}
+	if !s.cli.write.allow(addr, time.Now()) {
+		jsonError(w, http.StatusTooManyRequests, "too many requests — wait a minute and try again")
+		return
+	}
+	if s.cfg.Releases == nil {
+		jsonError(w, http.StatusServiceUnavailable,
+			"no deployment bucket on this host — this console cannot delete an app")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+	defer cancel()
+	// (nil, nil) is the flag genuinely ABSENT, which is the default and not
+	// production — most apps never had one. Every other outcome is an error
+	// and refuses.
+	flag, err := release.GetProduction(ctx, s.cfg.Releases, s.cfg.ReleasePub, acct.Sqid, app)
+	appURL := s.cfg.Origin + "/a/" + url.PathEscape(acct.Sqid) + "/apps/" + url.PathEscape(app)
+	if err != nil {
+		// Logged, not returned: a store error carries bucket names, endpoints
+		// and request ids, and this caller gets the same fixed sentence every
+		// other bucket failure in this console gets.
+		log.Printf("console: api trash %s/%s: production flag: %v", acct.Sqid, app, err)
+		writeJSON(w, http.StatusConflict, map[string]string{
+			"error": "could not read the production flag for " + app +
+				" — an unreadable flag is treated as production, so deleting is refused." +
+				" Re-declare it with the production switch on the app page, then try again.",
+			"console_url": appURL,
+		})
+		return
+	}
+	if flag != nil && flag.Production {
+		writeJSON(w, http.StatusConflict, map[string]string{
+			"error": app + " is flagged production, so deleting is refused." +
+				" Turn production off first — the off-switch on the app page (account owner," +
+				" passkey, and a hold on every box) is the only way through — then try again.",
+			"console_url": appURL,
+		})
+		return
+	}
+	now := time.Now()
+	if err := release.TrashApp(ctx, s.cfg.Releases, acct.Sqid, app, addr, now); err != nil {
+		log.Printf("console: api trash %s/%s: %v", acct.Sqid, app, err)
+		jsonError(w, http.StatusBadGateway, "could not write the trash marker — nothing was deleted; try again")
+		return
+	}
+	// Re-read, because TrashApp is create-only: an app already in the trash
+	// keeps its ORIGINAL clock, and the caller must be told the deadline that
+	// actually applies rather than the one this request would have set. A
+	// marker that cannot be re-read is not worth failing over — it is
+	// WRITTEN, the app is trashed — so the answer falls back to this
+	// request's own clock, which is right in every case but the idempotent
+	// re-trash.
+	deletedAt := now
+	tomb, err := release.ReadAppTombstone(ctx, s.cfg.Releases, acct.Sqid, app)
+	if err != nil {
+		log.Printf("console: api trash %s/%s: re-read marker: %v", acct.Sqid, app, err)
+	} else if tomb != nil {
+		deletedAt = tomb.DeletedAt
+	}
+	if err := s.store.TrashAppRow(acct.ID, app, deletedAt); err != nil {
+		log.Printf("console: api trash row %s/%s: %v", acct.Sqid, app, err)
+		jsonError(w, http.StatusInternalServerError,
+			"the trash marker was written, but this console's own record did not update —"+
+				" it will catch up on the next materialize pass")
+		return
+	}
+	s.audit(acct, app, addr, "trash", "moved "+app+" to the trash (cli)")
+	writeJSON(w, http.StatusOK, map[string]any{
+		"result":           "trashed",
+		"restorable_until": deletedAt.Add(release.TrashCooloff).UTC().Format(time.RFC3339),
+	})
+}
+
+// handleAPIRestoreApp answers `carlos apps restore`: the undo button. Same
+// doors and same order as trash, minus the production gate — an app in the
+// trash cannot be flagged production (§3 refuses ship, promote and
+// SetProduction to a trashed app), and refusing to UNDO a deletion is
+// protecting nothing.
+//
+// It resolves through apiTrashedApp, so an app that is not in the trash is
+// the byte-identical 404 an unknown one gets: this door must not become the
+// way to ask whether somebody's app has been deleted.
+//
+// Restoring resurrects NO routes — not the platform apex, not custom domains
+// (spec §3, the anti-ghost rule: reconcile's minting is route-driven, and
+// re-minting from pointers would resurrect every deliberately-retired app
+// forever). The response says so, because nothing else in the terminal will.
+func (s *Server) handleAPIRestoreApp(w http.ResponseWriter, r *http.Request) {
+	addr, acct, app, ok := s.apiTrashedApp(w, r)
+	if !ok {
+		return
+	}
+	if !s.cli.write.allow(addr, time.Now()) {
+		jsonError(w, http.StatusTooManyRequests, "too many requests — wait a minute and try again")
+		return
+	}
+	if s.cfg.Releases == nil {
+		jsonError(w, http.StatusServiceUnavailable,
+			"no deployment bucket on this host — this console cannot restore an app")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+	defer cancel()
+	// The bucket first, for trash's reason mirrored: the row is materialized
+	// from the marker, so a row restored while the marker survives is an app
+	// that comes back and then vanishes again on the next pass.
+	if err := release.RestoreApp(ctx, s.cfg.Releases, acct.Sqid, app); err != nil {
+		log.Printf("console: api restore %s/%s: %v", acct.Sqid, app, err)
+		jsonError(w, http.StatusBadGateway, "could not remove the trash marker — nothing was restored; try again")
+		return
+	}
+	if err := s.store.RestoreAppRow(acct.ID, app); err != nil {
+		log.Printf("console: api restore row %s/%s: %v", acct.Sqid, app, err)
+		jsonError(w, http.StatusInternalServerError,
+			"the trash marker was removed, but this console's own record did not update —"+
+				" it will catch up on the next materialize pass")
+		return
+	}
+	s.audit(acct, app, addr, "restore", "restored "+app+" from the trash (cli)")
+	writeJSON(w, http.StatusOK, map[string]any{
+		"result": "restored",
+		"note": app + " is restored with its releases and channels intact, and with NO routes:" +
+			" run `carlos add <host>` to serve it again.",
+	})
 }
 
 // ---- ship (multipart upload) ------------------------------------------------
