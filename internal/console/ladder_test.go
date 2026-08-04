@@ -536,3 +536,99 @@ func TestLadderPromotesOntoAnExpiredCanary(t *testing.T) {
 		t.Fatalf("expired canary still holds %s — expiry has become a gate", p.Version)
 	}
 }
+
+// The bake status line and its controls (spec §7): off-by-default says so;
+// an owner gets the turn-on/turn-off controls; a held channel row offers
+// the owner fast-track; the stable promote form carries the enable_bake
+// prompt while the flag is off.
+func TestLadderShowsBakeStateAndControls(t *testing.T) {
+	fx := newConsoleFixture(t)
+	shipVersion(t, fx, "kass", "v3")
+	seedChannel(t, fx, "kass", "beta", "v3")
+	c := signInPaul(t, fx)
+
+	_, _, body := get(t, c, fx.u("/apps/kass"))
+	if !strings.Contains(body, "Supply-chain bake") {
+		t.Fatalf("no bake status line:\n%s", body)
+	}
+	if !strings.Contains(body, `action="/a/bab/apps/kass/production"`) {
+		t.Fatal("owner is offered no production toggle")
+	}
+	// Off by default, and the stable promote form asks the question.
+	if !strings.Contains(body, `name="enable_bake"`) {
+		t.Fatal("the stable promote form does not carry the enable_bake prompt")
+	}
+
+	// Flip on; the held beta head now shows its window and the fast-track
+	// control appears on it.
+	if err := release.SetProduction(context.Background(), fx.rel, fx.priv,
+		release.OpsAccount, "kass", true, "test"); err != nil {
+		t.Fatal(err)
+	}
+	_, _, body = get(t, c, fx.u("/apps/kass"))
+	if !strings.Contains(body, `action="/a/bab/apps/kass/fasttrack"`) {
+		t.Fatalf("no fast-track control on a held head:\n%s", rungBlock(t, body, "beta"))
+	}
+	if strings.Contains(body, `name="enable_bake"`) {
+		t.Fatal("the enable_bake prompt survived the flag turning on")
+	}
+
+	// Waive it; the badge is permanent and the control is gone.
+	if _, err := release.FastTrack(context.Background(), fx.rel, fx.priv,
+		release.OpsAccount, "kass", "beta", "test"); err != nil {
+		t.Fatal(err)
+	}
+	_, _, body = get(t, c, fx.u("/apps/kass"))
+	b := rungBlock(t, body, "beta")
+	if !strings.Contains(b, "fast-tracked") {
+		t.Errorf("no permanent fast-tracked badge:\n%s", b)
+	}
+	if strings.Contains(b, `action="/a/bab/apps/kass/fasttrack"`) {
+		t.Error("a waived head still offers the fast-track control")
+	}
+}
+
+// A member sees state, never the owner-only controls (off / fast-track) —
+// but IS offered turn-on, the safe direction.
+func TestLadderBakeControlsMemberView(t *testing.T) {
+	fx := newConsoleFixture(t)
+	if err := fx.st.AddMember(OpsAccountID, "sam@keymail.dev", RoleMember, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	fx.setUser("sam@keymail.dev")
+	c := newBrowser(t)
+	signUp(t, fx, c, "code-sam-baketpl")
+	_, _, body := get(t, c, fx.u("/apps/kass"))
+	if !strings.Contains(body, "Supply-chain bake") {
+		t.Fatal("member sees no bake status")
+	}
+	if !strings.Contains(body, `name="production" value="on"`) {
+		t.Error("member is not offered the turn-on control")
+	}
+	if strings.Contains(body, `name="production" value="off"`) {
+		t.Error("member is offered the owner-only turn-off control")
+	}
+	if strings.Contains(body, `/fasttrack"`) {
+		t.Error("member is offered the owner-only fast-track control")
+	}
+}
+
+// The prod-wiring nudge: a stable route with bake off gets the persistent
+// recommendation line.
+func TestLadderNudgesProdWiredBakeOff(t *testing.T) {
+	fx := newConsoleFixture(t)
+	c := signInPaul(t, fx)
+	// The fixture's kass.carlosapp.dev is on stable and the flag is off (the
+	// default): that IS the nudge condition.
+	_, _, body := get(t, c, fx.u("/apps/kass"))
+	if !strings.Contains(body, "adopts releases immediately") {
+		t.Fatalf("no prod-wiring nudge:\n%s", body)
+	}
+	if err := release.SetProduction(context.Background(), fx.rel, fx.priv,
+		release.OpsAccount, "kass", true, "test"); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, body := get(t, c, fx.u("/apps/kass")); strings.Contains(body, "adopts releases immediately") {
+		t.Fatal("the nudge survived the flag turning on")
+	}
+}
