@@ -68,6 +68,12 @@
   var LEDGER_NAME_RE = /^[a-z0-9][a-z0-9-]{0,63}$/;
   var LEDGER_SEG_RE = /^[A-Za-z0-9][A-Za-z0-9-]{0,63}$/;
 
+  // MAX_JSON_LINES bounds the line-oriented reading below. A prompt corpus's
+  // <session>.jsonl is one published turn per line and it is a tenant's blob,
+  // so how many lines this page will turn into objects is a number it decides
+  // rather than one the object gets to choose.
+  var MAX_JSON_LINES = 2000;
+
   // fetchJSON is the ONE fetch call site on the ledger page (asserted by
   // TestLedgerPageHasExactlyOneFetchCallSite), which is what makes this
   // check unbypassable: a same-origin absolute path under the ledger branch,
@@ -75,6 +81,15 @@
   // no leading "//", which is another host wearing a path's clothes; no
   // relative path, which would resolve against whichever depth the shell
   // happens to be served at; no query, no fragment.
+  //
+  // `lines` asks for the other shape a published object comes in: NDJSON, one
+  // JSON value per line, which is what a prompt corpus's session file is and
+  // what res.json() cannot read. It is read HERE rather than behind a second
+  // network door, because a second door is a second place to keep the path
+  // check above and the second one is always the one that forgets. The
+  // reading is total on purpose: a line that will not parse, and a line past
+  // the cap, is COUNTED and reported by the caller rather than dropped —
+  // silently losing a turn is the one thing a published record must not do.
   //
   // It decides on the NORMALISED path and then fetches that. Checking the
   // raw string would not be enough: the URL parser resolves percent-encoded
@@ -85,7 +100,7 @@
   // checked and what is asked for. A key out of a chain reaches here only
   // after keyOK has pinned it — this door is the second lock, never the
   // first.
-  function fetchJSON(path) {
+  function fetchJSON(path, lines) {
     if (typeof path !== "string" || path.charAt(0) !== "/" || path.charAt(1) === "/") {
       return Promise.reject(new Error("not a same-origin absolute path"));
     }
@@ -105,7 +120,27 @@
       if (!res.ok) {
         throw new Error(u.pathname + ": " + res.status);
       }
-      return res.json();
+      if (lines !== true) {
+        return res.json();
+      }
+      return res.text().then(function (body) {
+        var out = { rows: [], unread: 0 };
+        body.split("\n").forEach(function (line) {
+          if (line === "") {
+            return;
+          }
+          if (out.rows.length >= MAX_JSON_LINES) {
+            out.unread += 1;
+            return;
+          }
+          try {
+            out.rows.push(JSON.parse(line));
+          } catch (e) {
+            out.unread += 1;
+          }
+        });
+        return out;
+      });
     });
   }
 
@@ -798,7 +833,7 @@
   // and hands the chain to renderGeneric on any mismatch. A consumer app that
   // publishes its own differently-shaped "roadmap" gets the generic browser,
   // not this deployment's roadmap page drawn over its data.
-  var RENDERERS = { roadmap: renderRoadmap, milestones: renderMilestones, carbon: renderCarbon, contributors: renderContributors };
+  var RENDERERS = { roadmap: renderRoadmap, milestones: renderMilestones, carbon: renderCarbon, contributors: renderContributors, prompts: renderPrompts };
 
   // rendererFor is the ONE lookup into that table, and it is an own-property
   // lookup: "constructor", "toString" and "valueOf" are all valid ledger
@@ -1448,14 +1483,14 @@
   function renderCarbonTotals(state) {
     var t = state.totals;
     var figs = element("div", "totals-figs", "");
-    figs.appendChild(carbonFigure("periods", t.periods));
-    figs.appendChild(carbonFigure("sessions", t.sessions));
-    figs.appendChild(carbonFigure("output tokens", t.output));
-    figs.appendChild(carbonFigure("fresh input tokens", t.fresh));
-    figs.appendChild(carbonFigure("cache-read tokens", t.cache));
-    figs.appendChild(carbonFigure("kg CO₂e central", roundKg(t.central)));
-    figs.appendChild(carbonFigure("kg low", roundKg(t.low)));
-    figs.appendChild(carbonFigure("kg high", roundKg(t.high)));
+    figs.appendChild(figure("periods", t.periods));
+    figs.appendChild(figure("sessions", t.sessions));
+    figs.appendChild(figure("output tokens", t.output));
+    figs.appendChild(figure("fresh input tokens", t.fresh));
+    figs.appendChild(figure("cache-read tokens", t.cache));
+    figs.appendChild(figure("kg CO₂e central", roundKg(t.central)));
+    figs.appendChild(figure("kg low", roundKg(t.low)));
+    figs.appendChild(figure("kg high", roundKg(t.high)));
     state.strip.replaceChildren(figs, carbonTotalsLabel(state));
   }
 
@@ -1493,13 +1528,15 @@
     return line;
   }
 
-  // carbonFigure: one labelled number. Rendered through asText, so a figure
+  // figure: one labelled number, shared by the carbon strip and rows and by
+  // the prompts redaction strip (which is the same shape — a category and its
+  // count). Rendered through asText, so a figure
   // the page does not have is the em-dash rather than a blank or a "null" —
   // and printed with String(), never toLocaleString(), for the same reason
   // every other number on these pages is: a published figure must read the
   // same to every reader, whatever their browser's locale says a thousands
   // separator is.
-  function carbonFigure(label, value) {
+  function figure(label, value) {
     var wrap = element("span", "fig", "");
     wrap.appendChild(element("span", "fig-label", label));
     var v = element("span", "fig-value", "");
@@ -1529,10 +1566,10 @@
     row.appendChild(element("span", "chip chip-basis chip-basis-" + p.basis, p.basis));
 
     var figs = element("span", "cb-figs", "");
-    figs.appendChild(carbonFigure("sessions", p.sessions));
-    figs.appendChild(carbonFigure("output", p.output_tokens));
-    figs.appendChild(carbonFigure("fresh input", p.fresh_input_tokens));
-    figs.appendChild(carbonFigure("cache read", p.cache_read_tokens));
+    figs.appendChild(figure("sessions", p.sessions));
+    figs.appendChild(figure("output", p.output_tokens));
+    figs.appendChild(figure("fresh input", p.fresh_input_tokens));
+    figs.appendChild(figure("cache read", p.cache_read_tokens));
     row.appendChild(figs);
 
     // The kilograms the ENTRY published, not kilograms this page worked out:
@@ -1786,6 +1823,780 @@
     tr.appendChild(cell("td", p === null ? emDash() : asText(p.updated_at)));
     state.list.appendChild(tr);
     return true;
+  }
+
+  // ---- prompts -----------------------------------------------------------
+  //
+  // The prompt registry is the only ledger whose page CONTENT is a corpus
+  // rather than a payload. The chain entry carries the corpus manifest's hash
+  // and the aggregate counts; everything a reader actually reads is three
+  // fetches deep — the manifest by the entry's hash, the index by the
+  // manifest's, one session's turns by the sha the same map gives for that
+  // session's file. Every one of those keys is built from THIS page's own
+  // sqid/app/ledger plus a sha out of the fetched JSON and pinned by keyOK
+  // before it is a URL (ruling 6: the roadmap's steering rule, one level
+  // deeper), so a corpus can never aim a reader's browser at another object.
+  // A logical file NAME out of the manifest reaches the page as a text node
+  // and nothing else — it is never part of a path.
+  //
+  // What is on this page is a person's own working record, so the two things
+  // it must never do are invent and omit quietly: a reason renders only from
+  // the corpus's own published `why`, and every absence — a withheld session,
+  // an omitted one, a line this page could not read — is named where it
+  // happened.
+
+  // REDACTION_CATEGORIES is the published marker vocabulary
+  // (internal/ledger/prompts/redact's Category, pinned against it by test). A
+  // LIST for the same reason MILESTONE_KINDS and CONTRIBUTOR_KINDS are lists:
+  // an object lookup answers yes for "constructor", "toString" and "valueOf",
+  // and this value reaches a title attribute. A marker naming anything not on
+  // this list is not a marker — it is material wearing a costume — and stays
+  // exactly as the corpus wrote it.
+  var REDACTION_CATEGORIES = [
+    "personal", "claude-local-md", "private-key", "binary-payload", "api-key",
+    "jwt", "url-token", "email", "auth-header", "env-secret", "kv-secret",
+    "high-entropy", "session-withheld", "crown-jewel"
+  ];
+
+  // §6.3's tombstone vocabulary, closed at four words and allowlisted because
+  // the value reaches a CSS class name.
+  var WITHHELD_REASONS = ["personal-safety", "security", "third-party", "beyond-intent"];
+
+  // A turn's role, allowlisted for the same reason.
+  var PROMPT_ROLES = ["user", "assistant"];
+
+  // The redactor's own marker brackets (redact.Mark), pinned by test. They are
+  // mathematical white square brackets precisely because they occur in no
+  // language, shell or key format, so this split can never cut real material.
+  var MARK_OPEN = "⟦redacted: ";
+  var MARK_CLOSE = "⟧";
+
+  // The corpus's logical names. They are used to LOOK UP a sha in the
+  // manifest and are rendered as text; neither ever becomes part of a path.
+  var INDEX_FILE = "index.json";
+  var SESSION_EXT = ".jsonl";
+
+  // MAX_SESSION_ROWS mirrors prompts.MaxSessions — the number index.json
+  // refuses past rather than truncating (ruling 5) — so a list longer than the
+  // generator will ever write is a document this page refuses rather than
+  // draws. The rest are shape caps on the one place a single tenant document
+  // becomes an unbounded number of DOM nodes. MAX_CATEGORY_ROWS bounds BOTH
+  // category-keyed maps — the redaction counts and the published reasons —
+  // because they are keyed by the same fourteen-name vocabulary.
+  var MAX_SESSION_ROWS = 5000;
+  var MAX_CATEGORY_ROWS = 32;
+  var MAX_MODEL_CHIPS = 6;
+  var MAX_TOOL_CHIPS = 12;
+  var MAX_NAMED_FILES = 24;
+
+  function sessionsWord(count) {
+    return count === 1 ? " session" : " sessions";
+  }
+
+  function promptsWord(count) {
+    return count === 1 ? " prompt" : " prompts";
+  }
+
+  function redactionsWord(count) {
+    return count === 1 ? " redaction" : " redactions";
+  }
+
+  // promptsPayload validates the chain ENTRY payload
+  // (internal/ledger/prompts's Payload): every field this view renders,
+  // checked for the type it is rendered as. manifest_sha256 gets SHA256_RE
+  // specifically — it is the one field that becomes part of a URL, and the
+  // whole three-hop read hangs off it.
+  //
+  // The payload's other keys (slug, files, bytes, withheld, omitted,
+  // security_reviewed, generated_at) are deliberately NOT checked here: this
+  // view does not render them, and a validator that refused a payload over a
+  // field nobody would have seen would hand a reader the generic browser for
+  // no visible reason. What the page shows of those numbers, it shows from
+  // index.json, which is the document the session rows come from too.
+  function promptsPayload(payload) {
+    if (!isRecord(payload)) {
+      return null;
+    }
+    if (payload.kind !== "prompts") {
+      return null;
+    }
+    if (typeof payload.manifest_sha256 !== "string" || !SHA256_RE.test(payload.manifest_sha256)) {
+      return null;
+    }
+    if (typeof payload.contributor !== "string" || payload.contributor === "") {
+      return null;
+    }
+    if (typeof payload.source !== "string" || payload.source === "") {
+      return null;
+    }
+    if (!isNumber(payload.sessions) || !isNumber(payload.prompts)) {
+      return null;
+    }
+    if (!isNumber(payload.summarised) || !isNumber(payload.redactions)) {
+      return null;
+    }
+    if (promptsRedacted(payload.redacted) === null) {
+      return null;
+    }
+    return payload;
+  }
+
+  // promptsRedacted checks the per-category block the strip is drawn from: a
+  // RECORD of finite numbers, the same shape check carbon's factors get. An
+  // array of fourteen numbers would index and render just fine while not being
+  // the shape the registry publishes, and a count that arrived as a string
+  // would print whatever the payload wrote in place of a number.
+  function promptsRedacted(redacted) {
+    if (!isRecord(redacted)) {
+      return null;
+    }
+    var names = Object.keys(redacted);
+    if (names.length === 0 || names.length > MAX_CATEGORY_ROWS) {
+      return null;
+    }
+    var i;
+    for (i = 0; i < names.length; i++) {
+      if (!isNumber(redacted[names[i]])) {
+        return null;
+      }
+    }
+    return redacted;
+  }
+
+  // corpusManifest validates the manifest BLOB — the object the chain entry
+  // commits to. Only the envelope is checked here: `files` is a map of names
+  // to shas, and every sha is checked again, one at a time, at the moment it
+  // would become a URL. One odd entry in a tenant's map must cost the reader
+  // that one object, not the page.
+  function corpusManifest(raw) {
+    if (!isRecord(raw) || !isRecord(raw.files)) {
+      return null;
+    }
+    return raw;
+  }
+
+  // promptsIndex validates index.json: the honesty note, the published reason
+  // map, the totals block and the session list. A list longer than the
+  // generator's own refusal cap is refused here too.
+  function promptsIndex(raw) {
+    if (!isRecord(raw)) {
+      return null;
+    }
+    if (typeof raw.note !== "string" || raw.note === "") {
+      return null;
+    }
+    if (!isRecord(raw.why) || !isRecord(raw.totals)) {
+      return null;
+    }
+    if (!Array.isArray(raw.sessions) || raw.sessions.length > MAX_SESSION_ROWS) {
+      return null;
+    }
+    return raw;
+  }
+
+  // promptsSessionRow validates one index row — the three fields EVERY row
+  // carries, published and withheld alike (prompts.SessionRow). The rest are
+  // `omitempty` on the wire, so they are read defensively where they are
+  // drawn: an absent summary, model list or redaction count is not an unknown
+  // one, and nothing is drawn for it.
+  function promptsSessionRow(row) {
+    if (!isRecord(row)) {
+      return null;
+    }
+    if (typeof row.id !== "string" || row.id === "") {
+      return null;
+    }
+    if (typeof row.started_at !== "string" || row.started_at === "") {
+      return null;
+    }
+    if (!isNumber(row.prompts)) {
+      return null;
+    }
+    return row;
+  }
+
+  // promptsTurn validates one line of a session file. Text and gist are read
+  // through markerNodes, which takes a non-string as "nothing", so the shape
+  // check is about what reaches a class name and what is printed as a figure.
+  function promptsTurn(turn) {
+    if (!isRecord(turn)) {
+      return null;
+    }
+    if (!isNumber(turn.n)) {
+      return null;
+    }
+    if (typeof turn.role !== "string" || PROMPT_ROLES.indexOf(turn.role) === -1) {
+      return null;
+    }
+    if (typeof turn.ts !== "string" || turn.ts === "") {
+      return null;
+    }
+    return turn;
+  }
+
+  // corpusFileSHA reads one logical name out of the manifest's files map. The
+  // map is tenant JSON, so this is an OWN-property read: "constructor",
+  // "toString" and "valueOf" are all strings a corpus may use as a file name,
+  // and a bare index would answer every one of them with something off
+  // Object.prototype. The name never leaves this function — what comes back is
+  // a sha, and promptsBlobPath is the only thing that can turn one into a URL.
+  function corpusFileSHA(manifest, name) {
+    if (!Object.prototype.hasOwnProperty.call(manifest.files, name)) {
+      return "";
+    }
+    var sha = manifest.files[name];
+    return typeof sha === "string" ? sha : "";
+  }
+
+  // promptsBlobPath is the ONE way a corpus sha becomes a URL on this page.
+  // The sha is checked against SHA256_RE first — an absolute path, a key
+  // naming another ledger, a "../", an empty string: none of those is a hash,
+  // and none of them produces a fetch — and the key is then assembled from
+  // this page's own route, never from anything the manifest wrote. "" means
+  // refused, and every caller says so where the object's content would be.
+  function promptsBlobPath(ctx, sha) {
+    if (typeof sha !== "string" || !SHA256_RE.test(sha)) {
+      return "";
+    }
+    return pathForKey("ledgers/" + ctx.sqid + "/" + ctx.app + "/" + ctx.ledger + "/blobs/" + sha, ctx);
+  }
+
+  function renderPrompts(ctx, head) {
+    typedHead(ctx, head, promptsPayload, function (payload) {
+      promptsView(ctx, head, payload);
+    });
+  }
+
+  // promptsView: the header and the redaction strip are the ENTRY's own
+  // claims, drawn before anything is fetched; the honesty block and the
+  // session list are the corpus's, and arrive when it does. The two are kept
+  // apart on purpose — a header drawn from the fetched corpus would be the
+  // corpus vouching for itself, and the entry is the part of this page a
+  // reader can verify against the chain.
+  function promptsView(ctx, head, payload) {
+    var meta = element("p", "chain-meta", "");
+    meta.replaceChildren.apply(meta, promptsMetaNodes(ctx, payload));
+
+    var honesty = element("div", "honesty", "");
+    var strip = element("div", "totals", "");
+    strip.replaceChildren.apply(strip, promptsRedactionNodes(payload));
+    var sessions = element("div", "sessions", "");
+    sessions.appendChild(note("Reading the published corpus…"));
+
+    var history = element("h2", "", "Change history");
+    var body = document.createElement("tbody");
+    var parts = chainScaffold(ctx, head, body);
+    var state = chainState(ctx, head, body, parts.more, parts.status, emitPromptsRow);
+    state.totals = { rows: 0, whole: false, covered: 0 };
+    state.coverage = element("p", "totals-label", "");
+    renderPromptsCoverage(state);
+
+    root().replaceChildren(
+      meta, honesty, strip, sessions, history, parts.meta,
+      historyTable(body, ["Appended", "Entry", "Sessions", "Prompts", "Redactions"]),
+      state.coverage, parts.more, parts.status
+    );
+
+    promptsCorpus(ctx, payload, honesty, sessions);
+    walkBatch(state, PAGE_SIZE);
+  }
+
+  // promptsMetaNodes: who published this corpus, from which machine, and the
+  // four counts plus the manifest hash the entry commits to. sha12 of the
+  // manifest is what a reader can check the fetched object against.
+  function promptsMetaNodes(ctx, payload) {
+    return [
+      asText(payload.contributor),
+      document.createTextNode(" · "),
+      element("span", "chip chip-source", payload.source),
+      document.createTextNode(" · "),
+      asText(payload.sessions),
+      document.createTextNode(sessionsWord(payload.sessions) + " · "),
+      asText(payload.prompts),
+      document.createTextNode(promptsWord(payload.prompts) + " · "),
+      asText(payload.summarised),
+      document.createTextNode(" summarised · "),
+      asText(payload.redactions),
+      document.createTextNode(redactionsWord(payload.redactions) + " · manifest sha256 "),
+      asText(sha12(payload.manifest_sha256)),
+      document.createTextNode(" · "),
+      safeHref(ctx.base + "HEAD.json", "HEAD.json")
+    ];
+  }
+
+  // promptsRedactionNodes draws the strip from the entry's OWN per-category
+  // map, every key it holds, in the order it wrote them — this asset carries
+  // no count of its own. Zeros are the point: a category dropped because it
+  // was zero would make a corpus with no personal redactions look like one
+  // that has no personal budget at all, which is exactly the reading §6.3's
+  // counting exists to prevent.
+  function promptsRedactionNodes(payload) {
+    var redacted = promptsRedacted(payload.redacted);
+    if (redacted === null) {
+      return [problem("This entry publishes no per-category redaction counts.")];
+    }
+    var figs = element("div", "totals-figs", "");
+    Object.keys(redacted).forEach(function (name) {
+      figs.appendChild(figure(name, redacted[name]));
+    });
+    var label = element("p", "totals-label", "redactions by category, as this entry counted them — a category with none still says so");
+    return [figs, label];
+  }
+
+  // promptsCorpus is the three-hop read: manifest, index, and then one session
+  // at a time on demand. Each hop's key is built by promptsBlobPath from this
+  // page's own route plus a sha out of the document before it, and each
+  // refusal is loud and terminal for the thing it refused.
+  function promptsCorpus(ctx, payload, honesty, sessions) {
+    var manifestPath = promptsBlobPath(ctx, payload.manifest_sha256);
+    if (manifestPath === "") {
+      sessions.replaceChildren(problem("The corpus manifest this entry commits to is not addressable from this ledger, so nothing was fetched."));
+      return;
+    }
+    fetchJSON(manifestPath).then(function (raw) {
+      var manifest = corpusManifest(raw);
+      if (manifest === null) {
+        sessions.replaceChildren(problem("The published manifest is not a prompt-corpus manifest. The change history below is still the chain's own record."));
+        return;
+      }
+      var indexPath = promptsBlobPath(ctx, corpusFileSHA(manifest, INDEX_FILE));
+      if (indexPath === "") {
+        sessions.replaceChildren(problem("The manifest names no readable " + INDEX_FILE + " for this corpus — its entry is missing, or is not a sha256 — so no session list was fetched."));
+        return;
+      }
+      fetchJSON(indexPath).then(function (rawIndex) {
+        var index = promptsIndex(rawIndex);
+        if (index === null) {
+          sessions.replaceChildren(problem("The published " + INDEX_FILE + " is not a prompt-corpus index. The change history below is still the chain's own record."));
+          return;
+        }
+        honesty.replaceChildren.apply(honesty, promptsHonestyNodes(index));
+        sessions.replaceChildren.apply(sessions, promptsSessionNodes(ctx, manifest, index));
+      }, function () {
+        sessions.replaceChildren(problem("Unable to read the corpus index this manifest names."));
+      });
+    }, function () {
+      sessions.replaceChildren(problem("Unable to read the corpus manifest this entry commits to."));
+    });
+  }
+
+  // promptsHonestyNodes: the note and the reasons, both PUBLISHED DATA
+  // (ruling 13). §6.2 wants a per-category reason published, and a reason that
+  // ships inside a viewer is not published — so not one of these strings is in
+  // this file, and a corpus that publishes none says nothing here rather than
+  // being given words by the page.
+  function promptsHonestyNodes(index) {
+    var standing = element("p", "banner not-counted", "");
+    standing.appendChild(asText(index.note));
+    return [standing, promptsWhyList(index.why)];
+  }
+
+  // promptsWhyList renders the why map as a definition list: the category as
+  // the term, the corpus's own sentence as the definition, both text nodes.
+  function promptsWhyList(why) {
+    var names = Object.keys(why);
+    if (names.length === 0) {
+      return problem("This corpus publishes no per-category reasons, so nothing here says why anything was removed.");
+    }
+    var list = element("dl", "why", "");
+    names.slice(0, MAX_CATEGORY_ROWS).forEach(function (name) {
+      var term = element("dt", "", "");
+      term.appendChild(asText(name));
+      var def = element("dd", "", "");
+      def.appendChild(asText(why[name]));
+      list.appendChild(term);
+      list.appendChild(def);
+    });
+    return list;
+  }
+
+  // promptsSessionNodes: one row per index row, then the two sentences about
+  // what is NOT in that list. Tombstones sit in date order among the ordinary
+  // rows and read differently from them (ruling 14); the standing line goes
+  // below the rows it explains, and only when there is a tombstone to explain.
+  function promptsSessionNodes(ctx, manifest, index) {
+    var list = element("div", "ps-rows", "");
+    var withheld = 0;
+    if (index.sessions.length === 0) {
+      list.appendChild(note("This corpus lists no sessions."));
+    }
+    index.sessions.forEach(function (raw) {
+      var row = promptsSessionRow(raw);
+      if (row === null) {
+        // Reported where its row would be, never skipped: the totals above are
+        // this document's own, so a silent drop would put a visible row count
+        // at odds with a number the reader can read one click away.
+        list.appendChild(problem("This index row is not a session row, so it is inside the totals above but is not shown here."));
+        return;
+      }
+      if (stringOr(row.withheld) !== "") {
+        withheld += 1;
+      }
+      emitSessionRow(ctx, manifest, row, list);
+    });
+    var nodes = [list];
+    if (withheld > 0) {
+      nodes.push(element("p", "banner tombstone-line", "This session is on the record and its content is not published. The reason is the contributor's, from a fixed four-word vocabulary."));
+    }
+    nodes.push(omittedNodes(asObject(index.totals)));
+    nodes.push(corpusFilesLine(manifest));
+    return nodes;
+  }
+
+  // omittedNodes names the one absence that has no row at all. §6.1's rule —
+  // omitted, never zeroed or guessed — carried to the page: the count comes
+  // from the index's own totals, never from the row list, which is precisely
+  // the document an omitted session is absent from.
+  function omittedNodes(totals) {
+    var line = element("p", "small omitted", "");
+    var count = totals.omitted;
+    line.appendChild(asText(count));
+    line.appendChild(document.createTextNode(sessionsWord(count) + " omitted entirely — only this count is published."));
+    return line;
+  }
+
+  // corpusFilesLine is the ONE place a logical name out of the manifest
+  // reaches the page, and it reaches it as a text node: never a path segment,
+  // never a link. The shas those names map to are the only part of a corpus's
+  // address this page will use.
+  function corpusFilesLine(manifest) {
+    var names = Object.keys(manifest.files);
+    var line = element("p", "small corpus-files", "");
+    line.appendChild(asText(names.length));
+    line.appendChild(document.createTextNode(names.length === 1 ? " file in this corpus: " : " files in this corpus: "));
+    names.slice(0, MAX_NAMED_FILES).forEach(function (name, i) {
+      if (i > 0) {
+        line.appendChild(document.createTextNode(" · "));
+      }
+      line.appendChild(document.createTextNode(name));
+    });
+    if (names.length > MAX_NAMED_FILES) {
+      line.appendChild(document.createTextNode(" · … "));
+      line.appendChild(asText(names.length - MAX_NAMED_FILES));
+      line.appendChild(document.createTextNode(" more"));
+    }
+    return line;
+  }
+
+  // emitSessionRow: one published session — when it ran, which models, how
+  // many prompts and redactions, the machine-written summary (or the first
+  // prompt, labelled, when there is none), and a button that fetches its turns
+  // on demand. A withheld session takes the other branch entirely.
+  function emitSessionRow(ctx, manifest, row, list) {
+    if (stringOr(row.withheld) !== "") {
+      list.appendChild(tombstoneRow(row));
+      return;
+    }
+    var el = element("div", "ps-row", "");
+    var date = element("span", "ps-date", "");
+    date.appendChild(asText(row.started_at));
+    el.appendChild(date);
+    promptsModelChips(row).forEach(function (chip) {
+      el.appendChild(chip);
+    });
+    el.appendChild(labelledCount(row.prompts, promptsWord(row.prompts)));
+    // An absent redaction count is not an unknown one — the wire omits it when
+    // it is zero — so nothing is drawn for it, the same way an absent note is
+    // handled on the carbon rows.
+    if (isNumber(row.redactions)) {
+      el.appendChild(labelledCount(row.redactions, redactionsWord(row.redactions)));
+    }
+    el.appendChild(sessionSnippet(row));
+
+    var name = row.id + SESSION_EXT;
+    var sha = corpusFileSHA(manifest, name);
+    var turns = element("div", "ps-turns", "");
+    if (sha === "") {
+      // The corpus publishes no file for a session whose every line the reader
+      // refused, and says so in that row's skip counts. Silence here would
+      // read as a page that failed to load something.
+      el.appendChild(element("p", "ps-none", "No turns are published for this session."));
+    } else if (promptsBlobPath(ctx, sha) === "") {
+      el.appendChild(problem("The manifest's entry for " + name + " is not a sha256, so this session's turns were not fetched."));
+    } else {
+      var open = element("button", "more", "Show turns");
+      open.type = "button";
+      open.addEventListener("click", function () {
+        open.hidden = true;
+        sessionView(ctx, manifest, row, turns);
+      });
+      el.appendChild(open);
+    }
+    el.appendChild(turns);
+    list.appendChild(el);
+  }
+
+  // tombstoneRow is §6.4's principle in a row: a declared absence must not
+  // look like silence, and it must not look like a published session either.
+  // Date, prompt count, a chip and the contributor's reason word — no link, no
+  // snippet, no summary, nothing to open. There is nothing published to show,
+  // and a tombstone that offered a preview would be publishing the thing it
+  // says it withheld.
+  function tombstoneRow(row) {
+    var el = element("div", "ps-row ps-withheld", "");
+    var date = element("span", "ps-date", "");
+    date.appendChild(asText(row.started_at));
+    el.appendChild(date);
+    el.appendChild(element("span", "chip chip-withheld", "withheld"));
+    el.appendChild(withheldReason(row.withheld));
+    el.appendChild(labelledCount(row.prompts, promptsWord(row.prompts)));
+    return el;
+  }
+
+  // withheldReason: the reason reaches a CSS class name, so it is allowlisted
+  // against the four-word vocabulary rather than merely typed. A word outside
+  // it is still SHOWN — the corpus said it and the reader should see it — it
+  // simply gets no class of its own.
+  function withheldReason(word) {
+    var known = WITHHELD_REASONS.indexOf(word) !== -1;
+    var el = element("span", known ? "ps-reason ps-reason-" + word : "ps-reason", "");
+    el.appendChild(asText(word));
+    return el;
+  }
+
+  function labelledCount(value, word) {
+    var el = element("span", "ps-count", "");
+    el.appendChild(asText(value));
+    el.appendChild(document.createTextNode(word));
+    return el;
+  }
+
+  function promptsModelChips(row) {
+    var models = Array.isArray(row.models) ? row.models.slice(0, MAX_MODEL_CHIPS) : [];
+    var chips = [];
+    models.forEach(function (model) {
+      if (typeof model === "string" && model !== "") {
+        chips.push(element("span", "chip chip-model", model));
+      }
+    });
+    return chips;
+  }
+
+  // sessionSnippet: the machine-written line if there is one, the session's
+  // first prompt if there is not — LABELLED either way, because "what a model
+  // said this session was about" and "the first thing the human typed" are
+  // different claims and a reader is owed which one they are reading.
+  function sessionSnippet(row) {
+    var line = element("p", "ps-summary", "");
+    var summary = stringOr(row.summary);
+    var text = summary !== "" ? summary : stringOr(row.first_prompt);
+    if (text === "") {
+      line.appendChild(element("span", "ps-kind", "not summarised"));
+      return line;
+    }
+    line.appendChild(element("span", "ps-kind", summary !== "" ? "summary" : "first prompt"));
+    line.appendChild(document.createTextNode(" "));
+    summaryNodes(text).forEach(function (node) {
+      line.appendChild(node);
+    });
+    return line;
+  }
+
+  // summaryNodes renders one published line of prose: a trailing URL becomes a
+  // link through safeHref and everything before it is walked for redaction
+  // markers. Only a token spelling a scheme of its own is offered to safeHref
+  // — a bare path would otherwise become a link into this deployment, which
+  // the corpus never meant, and safeHref refuses everything else on its own.
+  function summaryNodes(text) {
+    var cut = text.lastIndexOf(" ");
+    var tail = cut < 0 ? text : text.slice(cut + 1);
+    if (tail.indexOf("://") === -1) {
+      return markerNodes(text);
+    }
+    var nodes = cut < 0 ? [] : markerNodes(text.slice(0, cut + 1));
+    nodes.push(safeHref(tail, tail));
+    return nodes;
+  }
+
+  // markerNodes turns one published string into nodes, splitting it at the
+  // redactor's markers by WALKING THE TEXT — indexOf, slice, a text node
+  // either side. Never a string turned into markup: the input is a human's own
+  // prose, and the only thing such a string may ever become on this page is a
+  // text node.
+  //
+  // A marker naming a category the redactor does not publish is NOT treated as
+  // one. It is left exactly as written, because a corpus that contains a
+  // marker-shaped string the redactor never wrote is telling the reader
+  // something, and drawing it as a real redaction would be the page inventing
+  // the one claim it must not.
+  function markerNodes(value) {
+    var text = typeof value === "string" ? value : "";
+    var nodes = [];
+    var start = 0;
+    var at = 0;
+    while (true) {
+      var open = text.indexOf(MARK_OPEN, at);
+      if (open === -1) {
+        break;
+      }
+      var close = text.indexOf(MARK_CLOSE, open + MARK_OPEN.length);
+      if (close === -1) {
+        break;
+      }
+      var name = text.slice(open + MARK_OPEN.length, close);
+      if (REDACTION_CATEGORIES.indexOf(name) === -1) {
+        at = open + MARK_OPEN.length;
+        continue;
+      }
+      if (open > start) {
+        nodes.push(document.createTextNode(text.slice(start, open)));
+      }
+      nodes.push(redactionToken(name, text.slice(open, close + MARK_CLOSE.length)));
+      start = close + MARK_CLOSE.length;
+      at = start;
+    }
+    if (start < text.length) {
+      nodes.push(document.createTextNode(text.slice(start)));
+    }
+    return nodes;
+  }
+
+  // redactionToken shows the marker's own published bytes, styled, with the
+  // category on the title so a reader can see WHAT was removed without the
+  // page inventing an explanation for it. The reason for the category is a
+  // published sentence and lives in the why block above, not here.
+  function redactionToken(name, literal) {
+    var el = element("span", "redaction", literal);
+    el.title = name;
+    return el;
+  }
+
+  // sessionView reads one session's turns: hop three, addressed the same way
+  // as the two before it, and read as NDJSON because that is what the corpus
+  // publishes.
+  function sessionView(ctx, manifest, row, holder) {
+    var name = row.id + SESSION_EXT;
+    var path = promptsBlobPath(ctx, corpusFileSHA(manifest, name));
+    if (path === "") {
+      holder.replaceChildren(problem("This session's file is not addressable from this ledger, so nothing was fetched: " + name));
+      return;
+    }
+    holder.replaceChildren(note("Reading this session…"));
+    fetchJSON(path, true).then(function (doc) {
+      holder.replaceChildren.apply(holder, sessionTurnNodes(doc));
+    }, function () {
+      holder.replaceChildren(problem("Unable to read this session's published turns."));
+    });
+  }
+
+  // sessionTurnNodes: the turns in the order the corpus wrote them, and a
+  // COUNT of every line this page could not read as one. A published record
+  // that quietly showed fewer turns than the file holds would be the same lie
+  // a silently-skipped chain entry would be.
+  function sessionTurnNodes(doc) {
+    var nodes = [];
+    var unread = doc.unread;
+    doc.rows.forEach(function (raw) {
+      var turn = promptsTurn(raw);
+      if (turn === null) {
+        unread += 1;
+        return;
+      }
+      nodes.push(turnNode(turn));
+    });
+    if (nodes.length === 0) {
+      nodes.push(problem("This session's file holds no turn this page could read."));
+    }
+    if (unread > 0) {
+      nodes.push(problem(unread + " line(s) of this session's file are not turns this page can read, so they are not shown."));
+    }
+    return nodes;
+  }
+
+  // turnNode: a user turn is the human's own words, redacted in place; an
+  // assistant turn is a machine-written gist plus the NAMES of the tools it
+  // used (ruling 15). There is no field in the corpus for a reply, which is
+  // why there is none here — the page cannot show what was never published.
+  function turnNode(turn) {
+    var el = element("div", "turn turn-" + turn.role, "");
+    var head = element("p", "turn-head", "");
+    head.appendChild(element("span", "turn-role", turn.role));
+    head.appendChild(document.createTextNode(" · "));
+    head.appendChild(asText(turn.ts));
+    el.appendChild(head);
+
+    var text = element("p", "turn-text", "");
+    var body = turn.role === "user" ? markerNodes(turn.text) : markerNodes(turn.gist);
+    if (body.length === 0) {
+      body = [emDash()];
+    }
+    text.replaceChildren.apply(text, body);
+    el.appendChild(text);
+
+    var tools = promptsToolChips(turn);
+    if (tools.length > 0) {
+      var strip = element("p", "turn-tools", "");
+      tools.forEach(function (chip) {
+        strip.appendChild(chip);
+      });
+      el.appendChild(strip);
+    }
+    return el;
+  }
+
+  function promptsToolChips(turn) {
+    var names = Array.isArray(turn.tools) ? turn.tools.slice(0, MAX_TOOL_CHIPS) : [];
+    var chips = [];
+    names.forEach(function (name) {
+      if (typeof name === "string" && name !== "") {
+        chips.push(element("span", "chip chip-tool", name));
+      }
+    });
+    return chips;
+  }
+
+  // emitPromptsRow: one row per publish — when it was appended, which entry it
+  // is, and the three counts that corpus claimed. A row whose payload isn't a
+  // prompts payload keeps em-dashes rather than vanishing: the entry is in the
+  // chain either way, and the chain is the record.
+  function emitPromptsRow(state, entry, at, path) {
+    // Read BEFORE the shape check, and counting THIS entry: coverage is a fact
+    // about how far the walk got, not about whether every row it passed
+    // validated, and walkBatch increments state.shown only after emit returns.
+    if (stringOr(entry.prev_key) === "") {
+      state.totals.whole = true;
+      state.totals.covered = state.shown + 1;
+    }
+    var p = promptsPayload(entry.payload);
+    var short = sha12(at.sha);
+    var tr = document.createElement("tr");
+    tr.appendChild(cell("td", asText(entry.ts)));
+    tr.appendChild(cell("td", short === null ? emDash() : safeHref(path, short)));
+    tr.appendChild(cell("td", p === null ? emDash() : asText(p.sessions)));
+    tr.appendChild(cell("td", p === null ? emDash() : asText(p.prompts)));
+    tr.appendChild(cell("td", p === null ? emDash() : asText(p.redactions)));
+    state.list.appendChild(tr);
+    state.totals.rows += 1;
+    renderPromptsCoverage(state);
+    return true;
+  }
+
+  function renderPromptsCoverage(state) {
+    state.coverage.replaceChildren.apply(state.coverage, promptsCoverageNodes(state));
+  }
+
+  // promptsCoverageNodes is Plan 3's hardening, carried: "the whole chain"
+  // rests on ONE tenant-written empty prev_key, so a chain damaged into ending
+  // early could otherwise present three publishes as the whole history. When
+  // the walk reached genesis having passed fewer entries than HEAD counts, the
+  // label says both numbers and lets the reader see the gap. Over-counting the
+  // other way — a fresh entry a 60s-cached HEAD hasn't seen — stays silent.
+  function promptsCoverageNodes(state) {
+    var t = state.totals;
+    if (t.whole === true) {
+      var nodes = [document.createTextNode("history over the whole chain (" + t.rows + entriesWord(t.rows) + ")")];
+      if (isNumber(state.head.count) && t.covered < state.head.count) {
+        nodes.push(document.createTextNode(" — HEAD claims "));
+        nodes.push(asText(state.head.count));
+        nodes.push(document.createTextNode(entriesWord(state.head.count)));
+      }
+      return nodes;
+    }
+    return [
+      document.createTextNode("history over the " + t.rows + entriesWord(t.rows) + " loaded so far — the chain holds "),
+      asText(state.head.count),
+      document.createTextNode(entriesWord(state.head.count))
+    ];
   }
 
   // renderVerify prints the exact command for THIS host, built from location
