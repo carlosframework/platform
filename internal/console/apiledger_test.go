@@ -1064,3 +1064,38 @@ func TestAPILedgerEntriesChainIntegrityFailureIs500AndNamesTheProblem(t *testing
 		}
 	}
 }
+
+// TestAPILedgerAppendCorruptHeadIsChainFailureNot500Retry: the WRITE door has
+// the same distinction to make as the read door, and more at stake. A HEAD
+// the store answers with but that does not parse is corruption; answering
+// "could not reach the ledger store" tells a writer to retry, and a retry
+// against an unparseable HEAD retries forever.
+func TestAPILedgerAppendCorruptHeadIsChainFailureNot500Retry(t *testing.T) {
+	fx, token := ledgerFixture(t, "code-ledger-badhead")
+	appendN(t, fx, token, 1)
+	headKey := ledger.HeadKey("bab", "titogo", "carbon")
+	_, etag, err := fx.rel.Get(context.Background(), headKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fx.rel.Put(context.Background(), headKey, []byte("{not a head"), etag); err != nil {
+		t.Fatal(err)
+	}
+
+	status, out := postBody(t, fx.ts.URL+"/api/cli/apps/bab/titogo/ledgers/carbon/append", token,
+		`{"payload":{"n":1}}`)
+	if status != http.StatusInternalServerError {
+		t.Fatalf("append against a corrupt HEAD = %d %s, want 500", status, out)
+	}
+	if !strings.Contains(string(out), "failed verification") {
+		t.Fatalf("body = %s, want the chain-verification answer — a writer told to retry an unparseable HEAD retries forever", out)
+	}
+	if strings.Contains(string(out), "could not reach") || strings.Contains(string(out), "try again") {
+		t.Fatalf("body = %s, want no invitation to retry", out)
+	}
+	for _, leak := range []string{"HEAD.json", "ledgers/bab"} {
+		if strings.Contains(string(out), leak) {
+			t.Fatalf("body = %s, want no store internals (%q leaked)", out, leak)
+		}
+	}
+}

@@ -100,7 +100,7 @@ func Walk(ctx context.Context, get Getter, sqid, app, name string, from Cursor, 
 		}
 		var head Head
 		if err := json.Unmarshal(hb, &head); err != nil {
-			return nil, Cursor{}, fmt.Errorf("ledger: HEAD corrupt: %w: %w", ErrChain, err)
+			return nil, Cursor{}, fmt.Errorf("ledger: HEAD corrupt: %w: %w", err, ErrChain)
 		}
 		cur = Cursor{Key: head.HeadKey, SHA256: head.HeadSHA256}
 	case cur.Key == "" || cur.SHA256 == "":
@@ -126,7 +126,7 @@ func Walk(ctx context.Context, get Getter, sqid, app, name string, from Cursor, 
 		}
 		var e Entry
 		if err := json.Unmarshal(eb, &e); err != nil {
-			return nil, Cursor{}, fmt.Errorf("ledger: %s corrupt: %w: %w", cur.Key, ErrChain, err)
+			return nil, Cursor{}, fmt.Errorf("ledger: %s corrupt: %w: %w", cur.Key, err, ErrChain)
 		}
 		if e.Ledger != name {
 			return nil, Cursor{}, fmt.Errorf("ledger: %s: entry names ledger %q, walking %q: %w", cur.Key, e.Ledger, name, ErrChain)

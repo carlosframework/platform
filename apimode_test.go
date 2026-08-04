@@ -2079,8 +2079,9 @@ func TestLedgerSeenIDsRefusesHeadCountMismatch(t *testing.T) {
 // and reports real entries, but the /entries route (added by Task 1, not
 // yet live in the running process) 404s outright, even on the walk's very
 // first page. The cursor check alone (TestLedgerEntriesFuncMidWalk404IsHardError)
-// cannot catch this — the first page's cursor IS zero. Only the HEAD-count
-// cross-check can, and must.
+// cannot catch this — the walk's first page is the one page whose 404 is
+// tolerated, because at genesis it is the honest answer. Only the HEAD-count
+// cross-check can tell the two apart, and must.
 func TestLedgerSeenIDsRefusesStaleConsoleHeadPresentEntries404(t *testing.T) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/cli/apps/bab/titogo/ledgers/milestones/head", func(w http.ResponseWriter, r *http.Request) {
