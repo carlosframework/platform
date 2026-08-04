@@ -30,6 +30,7 @@ import (
 	"sort"
 	"time"
 
+	"github.com/carlosframework/platform/internal/appconfig"
 	"github.com/carlosframework/platform/internal/ledger"
 )
 
@@ -476,6 +477,164 @@ func (s *apiSession) ledgerBlob(ctx context.Context, account, app, name string, 
 		return "", fmt.Errorf("ledger blob: unreadable response: %w", err)
 	}
 	return out.SHA256, nil
+}
+
+// putJSON runs one JSON PUT and hands back the status and raw body without
+// interpreting a non-200 as an error itself — mirrors postJSON exactly
+// (apimode.go), only the HTTP method differs: the config door's write route
+// is PUT (`PUT /api/cli/apps/{account}/{app}/config`, handleAPIConfigPut) —
+// "here is the state this bundle should carry", not an append.
+func (s *apiSession) putJSON(ctx context.Context, path string, in any) (int, []byte, error) {
+	raw, err := json.Marshal(in)
+	if err != nil {
+		return 0, nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, s.c.base+path, bytes.NewReader(raw))
+	if err != nil {
+		return 0, nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if s.c.token != "" {
+		req.Header.Set("Authorization", "Bearer "+s.c.token)
+	}
+	res, err := s.c.httpc.Do(req)
+	if err != nil {
+		return 0, nil, err
+	}
+	defer res.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(res.Body, 1<<20))
+	if err != nil {
+		return res.StatusCode, nil, err
+	}
+	return res.StatusCode, body, nil
+}
+
+// apiConfigVar is one row of a config bundle read back through the console —
+// GET /api/cli/apps/{account}/{app}/config's "vars" entries. Value is only
+// ever populated for Kind=="env": a secret row's value is structurally
+// absent on the wire (the console couldn't read it if it wanted to), so
+// Value simply decodes to "" for those rows, same as an env var's own empty
+// string would.
+type apiConfigVar struct {
+	Key, Kind, Value string
+}
+
+// apiConfig is one bundle's config read back through the console, mirroring
+// the GET door's response shape exactly. ExecDelivery and SecretsPubkey
+// decode to "" when the wire response omits them — exec_delivery for a
+// named-environment read (app-level only) or an unset default bundle;
+// secrets_pubkey when the console has no CARLOS_SECRETS_PUBKEY of its own
+// (see secretsPubKey's API-mode resolution order in appconfig_cli.go).
+// Environments is always present (possibly empty).
+type apiConfig struct {
+	Bundle        string
+	ExecDelivery  string
+	SecretsPubkey string
+	Environments  []string
+	Vars          []apiConfigVar
+}
+
+// configGet reads one app's config bundle through the console — the default
+// bundle when environment=="", the named environment's own bundle
+// otherwise (matching loadBundle's own environment=="" convention in
+// appconfig_cli.go). The query parameter is sent ONLY when environment is
+// non-empty: the server's own zero value for "no ?environment=" is an
+// absent parameter, not one carrying "".
+func (s *apiSession) configGet(ctx context.Context, account, app, environment string) (apiConfig, error) {
+	path := apiPath(account, app, "/config")
+	if environment != "" {
+		path += "?environment=" + url.QueryEscape(environment)
+	}
+	status, body, err := s.getJSON(ctx, path)
+	if err != nil {
+		return apiConfig{}, err
+	}
+	if status != http.StatusOK {
+		return apiConfig{}, apiErrorFromBody(status, body)
+	}
+	var res struct {
+		Bundle        string   `json:"bundle"`
+		ExecDelivery  string   `json:"exec_delivery"`
+		SecretsPubkey string   `json:"secrets_pubkey"`
+		Environments  []string `json:"environments"`
+		Vars          []struct {
+			Key   string `json:"key"`
+			Kind  string `json:"kind"`
+			Value string `json:"value"`
+		} `json:"vars"`
+	}
+	if err := json.Unmarshal(body, &res); err != nil {
+		return apiConfig{}, fmt.Errorf("config: unreadable response: %w", err)
+	}
+	out := apiConfig{
+		Bundle:        res.Bundle,
+		ExecDelivery:  res.ExecDelivery,
+		SecretsPubkey: res.SecretsPubkey,
+		Environments:  res.Environments,
+		Vars:          make([]apiConfigVar, len(res.Vars)),
+	}
+	for i, v := range res.Vars {
+		out.Vars[i] = apiConfigVar{Key: v.Key, Kind: v.Kind, Value: v.Value}
+	}
+	return out, nil
+}
+
+// apiConfigApply is one config write through the console's config door,
+// mirroring PUT /api/cli/apps/{account}/{app}/config's body exactly. Set's
+// values marshal through appconfig.Var's OWN json tags
+// (`{"kind","value","envelope"}`, value/envelope omitempty) — the wire
+// shape the spec pins for both env and secret vars, so no separate wire
+// struct is needed here. ExecDelivery is a pointer because "absent" (no
+// change requested) and "" are different requests on the wire, but the CLI
+// itself never sends "": SetExecDelivery("off") is always spelled "off",
+// the wire vocabulary handleAPIConfigPut maps onto SetExecDelivery("") —
+// see runEnvExecDelivery.
+type apiConfigApply struct {
+	Environment  string                   `json:"environment"`
+	Set          map[string]appconfig.Var `json:"set,omitempty"`
+	Unset        []string                 `json:"unset,omitempty"`
+	ExecDelivery *string                  `json:"exec_delivery,omitempty"`
+}
+
+// configApply sends one PUT to the console's config door — a set, an unset,
+// and an exec-delivery change all in one CAS write server-side
+// (appconfig.Apply / ApplyEnvironment carry both halves of a mixed
+// set+unset in one call; see internal/appconfig/generation.go). removed is
+// the server's count of unsets ACTUALLY present, never the argument count —
+// the same rule unsetVars already follows for direct mode (a count of
+// arguments reads as success for a typo'd key).
+func (s *apiSession) configApply(ctx context.Context, account, app string, req apiConfigApply) (int, error) {
+	status, body, err := s.putJSON(ctx, apiPath(account, app, "/config"), req)
+	if err != nil {
+		return 0, err
+	}
+	if status != http.StatusOK {
+		return 0, apiErrorFromBody(status, body)
+	}
+	var res struct {
+		Result  string `json:"result"`
+		Removed int    `json:"removed"`
+	}
+	if err := json.Unmarshal(body, &res); err != nil {
+		return 0, fmt.Errorf("config: unreadable response: %w", err)
+	}
+	return res.Removed, nil
+}
+
+// configSync asks the console to touch app's generation object — the remote
+// half of `carlos env sync` (appconfig.TouchGeneration is the direct-mode
+// half; see runEnvSync in appconfig_cli.go). The response carries nothing
+// this client needs beyond success/failure: {"result": "requested"} is the
+// only body handleAPIConfigSync ever sends.
+func (s *apiSession) configSync(ctx context.Context, account, app string) error {
+	status, body, err := s.postJSON(ctx, apiPath(account, app, "/config/sync"), struct{}{})
+	if err != nil {
+		return err
+	}
+	if status != http.StatusOK {
+		return apiErrorFromBody(status, body)
+	}
+	return nil
 }
 
 // shipTimeout bounds ship's own context — generous on purpose. The console
