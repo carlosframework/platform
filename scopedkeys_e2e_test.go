@@ -18,6 +18,7 @@ import (
 func TestScopedKeysCLI(t *testing.T) {
 	bin := buildCarlos(t)
 	bucket := t.TempDir()
+	scratch := t.TempDir()
 
 	run := func(env []string, args ...string) (string, error) {
 		t.Helper()
@@ -27,7 +28,11 @@ func TestScopedKeysCLI(t *testing.T) {
 				"CARLOS_DEPLOYMENT_DIR=" + bucket,
 				"CARLOS_DATA_DIR=" + t.TempDir(),
 				"CARLOS_CREDENTIALS=" + filepath.Join(t.TempDir(), "credentials"),
+				"HOME=" + scratch,
+				"CARLOS_CONSOLE=",
 			}, env...)...)
+		// pick() walks cwd ancestors for .carlos/config, so the subprocess must not run from the real checkout.
+		cmd.Dir = scratch
 		out, err := cmd.CombinedOutput()
 		return string(out), err
 	}

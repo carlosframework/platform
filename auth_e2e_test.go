@@ -48,11 +48,17 @@ func TestAuthCLI(t *testing.T) {
 	fc := newFakeConsole(t)
 	home := t.TempDir()
 	creds := filepath.Join(home, ".carlos", "credentials")
-	env := append(os.Environ(), "CARLOS_CREDENTIALS="+creds)
+	env := append(os.Environ(),
+		"CARLOS_CREDENTIALS="+creds,
+		"HOME="+home,
+		"CARLOS_CONSOLE=",
+	)
 
 	run := func(args ...string) (string, error) {
 		cmd := exec.Command(bin, args...)
 		cmd.Env = env
+		// pick() walks cwd ancestors for .carlos/config, so the subprocess must not run from the real checkout.
+		cmd.Dir = home
 		out, err := cmd.CombinedOutput()
 		return string(out), err
 	}
@@ -116,9 +122,13 @@ func TestAccountsCreateNeedsAnOwner(t *testing.T) {
 		"CARLOS_DEPLOYMENT_DIR="+filepath.Join(tmp, "store"),
 		"CARLOS_CREDENTIALS="+filepath.Join(tmp, "credentials"),
 		"CARLOS_DATA_DIR="+tmp,
+		"HOME="+tmp,
+		"CARLOS_CONSOLE=",
 	)
 	cmd := exec.Command(bin, "accounts", "create", "-name", "Orphan")
 	cmd.Env = env
+	// pick() walks cwd ancestors for .carlos/config, so the subprocess must not run from the real checkout.
+	cmd.Dir = tmp
 	out, err := cmd.CombinedOutput()
 	if err == nil {
 		t.Fatalf("ownerless accounts create exited 0:\n%s", out)
