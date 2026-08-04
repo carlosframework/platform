@@ -8,6 +8,18 @@ import (
 	"testing"
 )
 
+// networkTouchExemptions names the only test function allowed to call
+// NewHaiku(): the one whose whole point IS the no-key contract. It
+// establishes safety by clearing ANTHROPIC_API_KEY via t.Setenv before the
+// call, which the AST check below cannot verify semantically — so the
+// exemption is by name, narrow, and explained here rather than silently
+// widened. Any other NewHaiku() call in a test is exactly the hole this
+// check exists to close: a test that sets a real key and forgets to
+// override Do would wire straight to the real network.
+var networkTouchExemptions = map[string]bool{
+	"TestNoKeyMeansNilSummariser": true,
+}
+
 // TestNoTestTouchesTheNetwork is the package's own fail-closed check: every
 // test in this package must supply Do and never fall through to a real HTTP
 // client. It parses this package's own test sources rather than trusting a
@@ -28,25 +40,57 @@ func TestNoTestTouchesTheNetwork(t *testing.T) {
 		if err != nil {
 			t.Fatalf("parsing %s: %v", f, err)
 		}
-		ast.Inspect(src, func(n ast.Node) bool {
-			switch x := n.(type) {
-			case *ast.CompositeLit:
-				if id, ok := x.Type.(*ast.Ident); ok && id.Name == "Haiku" {
-					if !haikuLiteralHasDo(x) {
-						t.Errorf("%s: a Haiku{} literal with no Do field would fall through to the real network", f)
-					}
-				}
-			case *ast.SelectorExpr:
-				if pkg, ok := x.X.(*ast.Ident); ok && pkg.Name == "http" {
-					switch x.Sel.Name {
-					case "DefaultClient", "Get", "Post", "PostForm", "Head":
-						t.Errorf("%s: references http.%s — every test must supply Do instead of a real client", f, x.Sel.Name)
-					}
+		for _, decl := range src.Decls {
+			fn, ok := decl.(*ast.FuncDecl)
+			if !ok {
+				continue
+			}
+			checkFuncForNetworkTouches(t, f, fn)
+		}
+	}
+}
+
+func checkFuncForNetworkTouches(t *testing.T, file string, fn *ast.FuncDecl) {
+	t.Helper()
+	exempt := networkTouchExemptions[fn.Name.Name]
+
+	ast.Inspect(fn, func(n ast.Node) bool {
+		switch x := n.(type) {
+		case *ast.CompositeLit:
+			if id, ok := x.Type.(*ast.Ident); ok && id.Name == "Haiku" {
+				if !haikuLiteralHasDo(x) {
+					t.Errorf("%s: %s: a Haiku{} literal with no Do field would fall through to the real network", file, fn.Name.Name)
 				}
 			}
-			return true
-		})
-	}
+		case *ast.CallExpr:
+			if id, ok := x.Fun.(*ast.Ident); ok && id.Name == "NewHaiku" && !exempt {
+				t.Errorf("%s: %s: calls NewHaiku(), which wires Do to the real network whenever a key happens to be set — construct a Haiku{Do: ...} literal instead, or add this test to networkTouchExemptions with a reason", file, fn.Name.Name)
+			}
+		case *ast.SelectorExpr:
+			pkg, ok := x.X.(*ast.Ident)
+			if !ok {
+				return true
+			}
+			switch pkg.Name {
+			case "http":
+				switch x.Sel.Name {
+				case "DefaultClient", "DefaultTransport", "Get", "Post", "PostForm", "Head":
+					t.Errorf("%s: %s: references http.%s — every test must supply Do instead of a real client or transport", file, fn.Name.Name, x.Sel.Name)
+				}
+			case "net":
+				switch x.Sel.Name {
+				case "Dial", "DialTimeout":
+					t.Errorf("%s: %s: references net.%s — no test in this package may open a real connection", file, fn.Name.Name, x.Sel.Name)
+				}
+			case "httptest":
+				switch x.Sel.Name {
+				case "NewServer", "NewTLSServer":
+					t.Errorf("%s: %s: references httptest.%s — this package fakes Do directly and should never need a real listener", file, fn.Name.Name, x.Sel.Name)
+				}
+			}
+		}
+		return true
+	})
 }
 
 func haikuLiteralHasDo(x *ast.CompositeLit) bool {
