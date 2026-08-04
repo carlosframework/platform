@@ -63,16 +63,26 @@ func TestAuthCLI(t *testing.T) {
 		return string(out), err
 	}
 
-	// A login with no console at all refuses, and names both ways out.
-	out, err := run("auth", "login")
-	if err == nil {
-		t.Fatalf("carlos auth login with no -console exited 0:\n%s", out)
+	// A login with no console anywhere now lands on the BUILT-IN default —
+	// the production flagship — which this test must never talk to. Prove
+	// the default chain is consulted without crossing the network: a config
+	// default in the scratch home points at the fake console, and login
+	// with no -console follows it.
+	if err := os.MkdirAll(filepath.Join(home, ".carlos"), 0o755); err != nil {
+		t.Fatal(err)
 	}
-	if !strings.Contains(out, "-console") || !strings.Contains(out, "-owner") {
-		t.Fatalf("refusal does not name both options:\n%s", out)
+	if err := os.WriteFile(filepath.Join(home, ".carlos", "config"),
+		[]byte(`{"console": "`+fc.ts.URL+`"}`+"\n"), 0o644); err != nil {
+		t.Fatal(err)
 	}
-
 	fc.approved.Store(true)
+	out, err := run("auth", "login", "-label", "e2e@box")
+	if err != nil {
+		t.Fatalf("carlos auth login via config default: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, fc.ts.URL) {
+		t.Fatalf("login did not follow the config default to the fake console:\n%s", out)
+	}
 	out, err = run("auth", "login", "-console", fc.ts.URL, "-label", "e2e@box")
 	if err != nil {
 		t.Fatalf("carlos auth login: %v\n%s", err, out)
