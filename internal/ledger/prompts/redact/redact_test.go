@@ -1,6 +1,7 @@
 package redact
 
 import (
+	"encoding/json"
 	"reflect"
 	"strings"
 	"testing"
@@ -42,7 +43,7 @@ func TestChainOrderMatchesSpec62(t *testing.T) {
 // it; redacted as `email` it would say the tool found an address, which is a
 // different and less honest claim.
 func TestPersonalRunsBeforeMechanicalRules(t *testing.T) {
-	r := New(PersonalBudget{Entries: []PersonalEntry{{Raw: "fixture.person@example.invalid"}}}, nil)
+	r := mustNew(t, PersonalBudget{Entries: []PersonalEntry{{Raw: "fixture.person@example.invalid"}}}, nil)
 	tally := Tally{}
 	got := r.String("mail fixture.person@example.invalid about it", tally)
 	if want := "mail " + Mark(Personal) + " about it"; got != want {
@@ -73,7 +74,7 @@ func TestPersonalSlashLineMatchesItselfLiterally(t *testing.T) {
 		t.Fatalf("a /re/ line yielded %d rules, want 2 (literal then pattern)", len(rules))
 	}
 
-	r := New(PersonalBudget{Entries: []PersonalEntry{e}}, nil)
+	r := mustNew(t, PersonalBudget{Entries: []PersonalEntry{e}}, nil)
 	// The literal, which the pattern cannot match.
 	tally := Tally{}
 	if got := r.String("see /srv/fixture+data/ for the copy", tally); tally[Personal] != 1 {
@@ -113,7 +114,7 @@ func TestPersonalPatternThatWontCompileDegradesToItsLiteral(t *testing.T) {
 	if len(rules) != 1 {
 		t.Fatalf("got %d rules, want just the literal", len(rules))
 	}
-	r := New(PersonalBudget{Entries: []PersonalEntry{e}}, nil)
+	r := mustNew(t, PersonalBudget{Entries: []PersonalEntry{e}}, nil)
 	tally := Tally{}
 	if got := r.String("wrote /fixture[/ down", tally); tally[Personal] != 1 {
 		t.Errorf("%q (tally %v), want the literal redacted", got, tally)
@@ -126,7 +127,7 @@ func TestPersonalPatternThatWontCompileDegradesToItsLiteral(t *testing.T) {
 func TestPersonalEmptyPatternIsRefused(t *testing.T) {
 	for _, raw := range []string{"//", "/x*/"} {
 		e := ParsePersonalEntry(raw)
-		r := New(PersonalBudget{Entries: []PersonalEntry{e}}, nil)
+		r := mustNew(t, PersonalBudget{Entries: []PersonalEntry{e}}, nil)
 		tally := Tally{}
 		got := r.String("an ordinary sentence", tally)
 		if strings.Contains(got, Mark(Personal)) {
@@ -247,6 +248,148 @@ func TestWalkRedactsObjectKeys(t *testing.T) {
 	}
 }
 
+// TestWalkHandlesTheGoContainersTheCorpusActuallyUses: []string is not a JSON
+// shape but a Go one, and transcript.Turn.Tools is a []string that publishes.
+func TestWalkHandlesTheGoContainersTheCorpusActuallyUses(t *testing.T) {
+	r := testRedactor(t)
+	tally := Tally{}
+
+	tools := r.Walk([]string{"Bash", "mail fixture.person@example.invalid"}, tally).([]string)
+	if tools[0] != "Bash" || !strings.Contains(tools[1], Mark(Email)) {
+		t.Errorf("[]string → %q", tools)
+	}
+	m := r.Walk(map[string]string{"fixture.person@example.invalid": "sk-ant-fixture-AAAA1111"}, tally).(map[string]string)
+	if _, bad := m["fixture.person@example.invalid"]; bad {
+		t.Error("map[string]string key survived")
+	}
+	if got := m[Mark(Email)]; got != Mark(APIKey) {
+		t.Errorf("map[string]string value → %q", got)
+	}
+	if got := r.Walk(json.Number("429"), tally); got != json.Number("429") {
+		t.Errorf("json.Number → %#v", got)
+	}
+	if got := r.Walk(nil, tally); got != nil {
+		t.Errorf("nil → %#v", got)
+	}
+}
+
+// TestWalkRefusesAContainerItCannotRedact is the fail-closed posture applied
+// to the walker itself. Returning an unrecognised container VERBATIM — which
+// is what a bare `default: return v` does — hands the caller its own
+// unredacted value back and lets it publish, with nothing in the build
+// saying so. []byte and a struct are the two shapes most likely to arrive.
+func TestWalkRefusesAContainerItCannotRedact(t *testing.T) {
+	r := testRedactor(t)
+	for _, v := range []any{
+		[]byte("sk-ant-fixture-AAAA1111bbbb2222"),
+		struct{ Text string }{"sk-ant-fixture-AAAA1111bbbb2222"},
+		map[string][]string{"k": {"sk-ant-fixture-AAAA1111bbbb2222"}},
+		[]map[string]any{{"k": "v"}},
+	} {
+		func() {
+			defer func() {
+				got := recover()
+				if got == nil {
+					t.Errorf("Walk(%T) returned instead of refusing", v)
+					return
+				}
+				if msg, ok := got.(string); !ok || !strings.Contains(msg, "cannot redact") {
+					t.Errorf("Walk(%T) panicked with %v, want the UnwalkableMsg text", v, got)
+				}
+			}()
+			r.Walk(v, Tally{})
+		}()
+	}
+}
+
+// TestNewRefusesADangerousSentinel: a sentinel blanks the WHOLE string that
+// contains it. Two shapes turn that from a safety net into a corpus-wide
+// delete, and both are silent at build time — the tool would report a
+// successful build of a corpus that says nothing at all.
+func TestNewRefusesADangerousSentinel(t *testing.T) {
+	for _, tc := range []struct{ name, sentinel, wantSubstr string }{
+		{"too short", "carlos", "minimum is 8"},
+		{"empty", "   ", "minimum is 8"},
+		{"inside a marker", "redacted", "occurs inside the marker"},
+		{"inside a marker, cased", "REDACTED: personal", "occurs inside the marker"},
+		{"a whole marker", Mark(Personal), "occurs inside the marker"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r, err := New(PersonalBudget{}, []string{tc.sentinel})
+			if err == nil {
+				t.Fatalf("New accepted sentinel %q", tc.sentinel)
+			}
+			if r != nil {
+				t.Error("New returned a redactor alongside its error")
+			}
+			if !strings.Contains(err.Error(), tc.wantSubstr) {
+				t.Errorf("error %q does not mention %q", err, tc.wantSubstr)
+			}
+		})
+	}
+
+	// The confirmed catastrophe: without the check, `redacted` blanks every
+	// string the chain has redacted anything in.
+	if _, err := New(PersonalBudget{}, []string{"redacted"}); err == nil {
+		t.Fatal("the sentinel that blanks every marker-bearing string was accepted")
+	}
+
+	// And a real sentinel still works.
+	if _, err := New(PersonalBudget{}, []string{"fixture-sentinel-phrase"}); err != nil {
+		t.Errorf("a legitimate sentinel was refused: %v", err)
+	}
+}
+
+// TestResolveRefusesToDropALabelledSpan pins minor 5. resolve unions
+// overlapping whole-match spans, but silently dropping one of two overlapping
+// LABEL-anchored spans would publish the value the dropped one covered. The
+// label scanners emit strictly ordered disjoint spans, so this is unreachable
+// today — and the panic is what keeps it unreachable.
+func TestResolveRefusesToDropALabelledSpan(t *testing.T) {
+	defer func() {
+		got := recover()
+		if got == nil {
+			t.Fatal("resolve silently dropped an overlapping label-anchored span")
+		}
+		if msg, ok := got.(string); !ok || !strings.Contains(msg, "overlapping label-anchored spans") {
+			t.Fatalf("panicked with %v, want the OverlappingLabelledMsg text", got)
+		}
+	}()
+	resolve([]Span{
+		{Start: 0, End: 10, Keep: `"password":"`, Tail: `"`},
+		{Start: 5, End: 20, Keep: `"token":"`, Tail: `"`},
+	})
+}
+
+// TestEveryLabelScannerEmitsDisjointSpans is the other half of minor 5: the
+// panic above is only safe because the scanners cannot trip it. Malformed
+// structured output is where they would, so that is what this feeds them.
+func TestEveryLabelScannerEmitsDisjointSpans(t *testing.T) {
+	inputs := []string{
+		`{"password":"aaaaaaa,"token":"bbbbbbb","secret":"ccccccc"}`,
+		`{"password":"aaaaaaa","password":"bbbbbbb"}`,
+		`A_TOKEN="aaaaaaaB_SECRET="bbbbbbb"`,
+		`A_TOKEN=aaaaaaa B_SECRET=bbbbbbb`,
+		`Authorization: Bearer aaaaaaa X-Api-Key: bbbbbbb`,
+		`?token=aaaaaaa&secret=bbbbbbb#key=ccccccc`,
+	}
+	for _, d := range []struct {
+		name string
+		det  Detector
+	}{{"kv-secret", kvSecret}, {"env-secret", envSecret}, {"auth-header", authHeader}, {"url-token", urlToken}} {
+		for _, in := range inputs {
+			last := 0
+			for i, sp := range d.det.Find(in) {
+				if sp.Start < last {
+					t.Errorf("%s span %d (%d-%d) overlaps the previous (ends %d) in %q",
+						d.name, i, sp.Start, sp.End, last, in)
+				}
+				last = sp.End
+			}
+		}
+	}
+}
+
 // TestOutputMarkersAreAlwaysWellFormed is the no-split-a-marker invariant,
 // checked over the whole fixture corpus. A severed bracket in published bytes
 // would break every downstream reader — and, worse, would mean a rule had
@@ -257,7 +400,7 @@ func TestOutputMarkersAreAlwaysWellFormed(t *testing.T) {
 		out := r.String(s, Tally{})
 		opens := strings.Count(out, markOpen)
 		closes := strings.Count(out, markClose)
-		marks := len(markerRe.FindAllString(out, -1))
+		marks := len(findMarkers(out))
 		if opens != marks || closes != marks {
 			t.Errorf("corpus[%d]: %d ⟦ and %d ⟧ but only %d well-formed markers:\n%q", i, opens, closes, marks, out)
 		}
@@ -283,15 +426,15 @@ func TestEnvSecretDoesNotRewrapAnExistingMarker(t *testing.T) {
 	}
 }
 
-// TestEnvSecretStopsAtAMarkerRatherThanGivingUp: with the `⟦` exclusion the
-// rule ends its value AT a marker, so material the personal rule did not take
-// is still redacted. Dropping the whole match here — which is what the
-// no-split invariant alone would do — would publish that material.
-func TestEnvSecretStopsAtAMarkerRatherThanGivingUp(t *testing.T) {
-	r := New(PersonalBudget{Entries: []PersonalEntry{{Raw: "fixture-personal-phrase"}}}, nil)
+// TestEnvSecretClaimsAValueThatAlreadyContainsAMarker: the personal budget
+// redacted the tail of this value, so the value now contains a marker.
+// env-secret must still claim the WHOLE value — material and marker — rather
+// than stopping at the `⟦` and publishing `fixturefixture`.
+func TestEnvSecretClaimsAValueThatAlreadyContainsAMarker(t *testing.T) {
+	r := mustNew(t, PersonalBudget{Entries: []PersonalEntry{{Raw: "fixture-personal-phrase"}}}, nil)
 	tally := Tally{}
 	got := r.String("API_TOKEN=fixturefixture-personal-phrase", tally)
-	want := "API_TOKEN=" + Mark(EnvSecret) + Mark(Personal)
+	want := "API_TOKEN=" + Mark(EnvSecret)
 	if got != want {
 		t.Errorf("got  %q\nwant %q", got, want)
 	}
@@ -303,6 +446,62 @@ func TestEnvSecretStopsAtAMarkerRatherThanGivingUp(t *testing.T) {
 	}
 }
 
+// TestASpanThatStraddlesAMarkerIsClippedNotDropped is the second half of the
+// review's Critical. A rule with no label to keep — an api-key, a jwt, an
+// email, a personal PATTERN — can match material that runs right up to a
+// marker an earlier rule wrote. Dropping the whole span (which is what the
+// invariant did before) published every byte it had matched; clipping it to
+// the material either side redacts what the rule found and leaves the marker
+// whole.
+//
+// The fixture: entry 1 redacts `bbbb`, then entry 2's pattern `aaaa.` matches
+// `aaaa` plus the marker's opening bracket.
+func TestASpanThatStraddlesAMarkerIsClippedNotDropped(t *testing.T) {
+	r := mustNew(t, PersonalBudget{Entries: []PersonalEntry{
+		{Raw: "bbbb"},
+		ParsePersonalEntry("/aaaa./"),
+	}}, nil)
+
+	tally := Tally{}
+	got := r.String("aaaabbbbcccc", tally)
+	if strings.Contains(got, "aaaa") {
+		t.Errorf("material matched up to a marker was published: %q", got)
+	}
+	if want := Mark(Personal) + Mark(Personal) + "cccc"; got != want {
+		t.Errorf("got  %q\nwant %q", got, want)
+	}
+	if tally[Personal] != 2 {
+		t.Errorf("tally = %v, want two personal redactions", tally)
+	}
+	if again := r.String(got, Tally{}); again != got {
+		t.Errorf("not a fixed point: %q → %q", got, again)
+	}
+	if n := len(findMarkers(got)); n != 2 {
+		t.Errorf("%d well-formed markers in %q, want 2", n, got)
+	}
+}
+
+// TestASpanThatContainsAMarkerWholeStillSwallowsIt is the branch clipping must
+// NOT take. §6.2 puts the structural rules first so ONE marker replaces a
+// whole runbook; if a personal redaction inside the block caused it to be
+// clipped into pieces, the block would publish as a row of markers and the
+// "one marker per runbook" property would be gone.
+func TestASpanThatContainsAMarkerWholeStillSwallowsIt(t *testing.T) {
+	r := mustNew(t, PersonalBudget{Entries: []PersonalEntry{{Raw: "fixture-personal-phrase"}}}, nil)
+	in := "Contents of /home/fixture/CLAUDE.local.md (local runbook):\n" +
+		"step one mentions fixture-personal-phrase\nstep two\n" +
+		"# userEmail\nkept"
+	tally := Tally{}
+	got := r.String(in, tally)
+	want := Mark(ClaudeLocalMD) + "\n# userEmail\nkept"
+	if got != want {
+		t.Errorf("got  %q\nwant %q", got, want)
+	}
+	if tally[ClaudeLocalMD] != 1 {
+		t.Errorf("tally = %v, want exactly one claude-local-md marker for the whole block", tally)
+	}
+}
+
 // TestAPersonalLiteralInsideAMarkerIsNotRedacted is the second case the
 // invariant exists for, and the one that would have bitten hardest: personal
 // rules are contributor-supplied text, and a budget entry as ordinary as
@@ -310,7 +509,7 @@ func TestEnvSecretStopsAtAMarkerRatherThanGivingUp(t *testing.T) {
 // retained redacted corpus through today's rules on every build, without the
 // invariant a contributor's own budget would slowly digest their own markers.
 func TestAPersonalLiteralInsideAMarkerIsNotRedacted(t *testing.T) {
-	r := New(PersonalBudget{Entries: []PersonalEntry{{Raw: "key"}, {Raw: "redacted"}}}, nil)
+	r := mustNew(t, PersonalBudget{Entries: []PersonalEntry{{Raw: "key"}, {Raw: "redacted"}}}, nil)
 	in := Mark(PrivateKey) + " and " + Mark(APIKey)
 	tally := Tally{}
 	if got := r.String(in, tally); got != in || len(tally) != 0 {
@@ -355,4 +554,15 @@ func chainCategories(rules []Rule) []Category {
 		out[i] = r.Category
 	}
 	return out
+}
+
+// mustNew is New for the tests that build a bespoke redactor. New returns an
+// error now because a bad sentinel is a corpus-wide delete, not a warning.
+func mustNew(t *testing.T, p PersonalBudget, sentinels []string) *Redactor {
+	t.Helper()
+	r, err := New(p, sentinels)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	return r
 }

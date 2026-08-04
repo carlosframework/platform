@@ -1,6 +1,7 @@
 package redact
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 )
@@ -102,6 +103,64 @@ func TestHighEntropyOverRedactsLongCamelCaseIdentifiers(t *testing.T) {
 	// digit — which is most identifiers — survives.
 	if got := r.String("TestHaikuRetriesOnRateLimitHonouringRetryAfter", Tally{}); strings.Contains(got, markOpen) {
 		t.Error("a digit-free identifier was redacted; the class test is what keeps this rule usable")
+	}
+}
+
+// TestBinaryPayloadOverRedactsAPastedGitLog pins the SECOND known cost, and
+// it is the one a contributor will actually hit: `git log --format=%H` pasted
+// into a prompt is nothing but hex and newlines, which is a legal base64 run.
+// Twenty-six commits clear the 1024-byte floor on their own, and because the
+// run does not end until a non-base64 byte appears, the word ABUTTING the
+// last SHA is swallowed with them.
+//
+// Both halves are deliberate. §6.2 puts binary-payload third precisely so one
+// marker replaces a blob instead of the entropy backstop shredding it into a
+// thousand token-shaped pieces, and a pasted log is indistinguishable from a
+// blob by any rule that does not parse git. The commit hashes in the
+// SURROUNDING prose — the ones that make an ops narrative legible — are
+// untouched, because they are separated by spaces and never reach the floor.
+func TestBinaryPayloadOverRedactsAPastedGitLog(t *testing.T) {
+	r := testRedactor(t)
+
+	shas := make([]string, 26)
+	for i := range shas {
+		shas[i] = fmt.Sprintf("%04x", i) + strings.Repeat("abcdef0123456789", 3)[:36]
+	}
+	pasted := strings.Join(shas, "\n")
+	if len(pasted) < 1024 {
+		t.Fatalf("fixture is %d bytes, want at least 1024", len(pasted))
+	}
+
+	in := "here is the log\n" + pasted + "\nsummary follows"
+	tally := Tally{}
+	got := r.String(in, tally)
+
+	if tally[BinaryPayload] != 1 {
+		t.Errorf("tally = %v, want exactly one binary-payload marker for the whole paste", tally)
+	}
+	if strings.Contains(got, shas[0]) || strings.Contains(got, shas[25]) {
+		t.Errorf("a SHA survived the paste: %q", got)
+	}
+	// The abutting words go with it — on BOTH sides. A newline is in the
+	// base64 charset, so the run reaches backwards through `log\n` and
+	// forwards through `\nsummary`, stopping only at the spaces. Measured,
+	// not assumed: this is what a pasted log actually costs.
+	for _, eaten := range []string{"log", "summary"} {
+		if strings.Contains(got, eaten) {
+			t.Errorf("the word abutting the run survived (%q) — the over-redaction this test pins has changed shape: %q", eaten, got)
+		}
+	}
+	if !strings.Contains(got, "here is the ") {
+		t.Errorf("prose a space away from the run was eaten: %q", got)
+	}
+	if !strings.Contains(got, " follows") {
+		t.Errorf("prose a space after the run was eaten: %q", got)
+	}
+
+	// And the case that must NOT be over-redacted: SHAs in ordinary prose.
+	prose := "fixed in " + shas[0] + " then reverted in " + shas[1]
+	if out := r.String(prose, Tally{}); out != prose {
+		t.Errorf("commit hashes in prose were redacted:\n got  %q\n want %q", out, prose)
 	}
 }
 

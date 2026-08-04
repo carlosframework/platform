@@ -58,9 +58,7 @@ func PersonalRules(p PersonalBudget) []Rule {
 		if raw == "" {
 			continue
 		}
-		out = append(out, Rule{Personal, reDetector{{
-			re: regexp.MustCompile(`(?i)` + regexp.QuoteMeta(raw)),
-		}}})
+		out = append(out, Rule{Personal, reDetector{regexp.MustCompile(`(?i)` + regexp.QuoteMeta(raw))}})
 		if !e.IsPattern {
 			continue
 		}
@@ -70,7 +68,7 @@ func PersonalRules(p PersonalBudget) []Rule {
 			// string; that is not a redaction, it is a corrupted corpus.
 			continue
 		}
-		out = append(out, Rule{Personal, reDetector{{re: re}}})
+		out = append(out, Rule{Personal, reDetector{re}})
 	}
 	return out
 }

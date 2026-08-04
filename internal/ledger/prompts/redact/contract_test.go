@@ -97,7 +97,11 @@ const testSentinel = "fixture-sentinel-phrase"
 
 func testRedactor(t *testing.T) *Redactor {
 	t.Helper()
-	return New(testPersonal(t), []string{testSentinel})
+	r, err := New(testPersonal(t), []string{testSentinel})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	return r
 }
 
 // corpus is every string the contract tests run over: each fixture input,
@@ -188,6 +192,170 @@ func TestPlantedSecretsNeverSurvive(t *testing.T) {
 	for _, f := range fx {
 		if strings.Contains(whole, f.Planted) {
 			t.Errorf("secrets.txt:%d (%s): planted secret survived the whole-corpus pass", f.Line, f.Category)
+		}
+	}
+}
+
+// TestReviewerReproductionsOfTheStrandedValueLeak is the review's own five
+// reproductions, kept verbatim as regression tests. Before the label scanners
+// treated markers as value atoms, each line on the right is what this package
+// actually published — 4 to 24 bytes of a credential, below leakscan's floors,
+// and a fixed point, so it would have published forever.
+//
+//	{"password":"Xy7zQq2acmeWw9pLr6t5"}   → {"password":"Xy7zQq2⟦personal⟧Ww9pLr6t5"}
+//	ACME_API_TOKEN="Xy7zQq2Ww9pLr6t5"     → ⟦personal⟧_API_TOKEN="Xy7zQq2Ww9pLr6t5"
+//	{"password":"pfx-sk-ant-…-sfx"}       → {"password":"pfx-⟦api-key⟧"}
+//	Authorization: Bearer pfx-acme-sfx…   → Authorization: Bearer pfx-⟦personal⟧-sfxvalue
+//	…?token=pfx-acme-sfxvalue             → …?token=pfx-⟦personal⟧-sfxvalue
+func TestReviewerReproductionsOfTheStrandedValueLeak(t *testing.T) {
+	r, err := New(PersonalBudget{Entries: []PersonalEntry{{Raw: "acme"}}}, []string{testSentinel})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	for _, tc := range []struct {
+		in       string
+		stranded []string
+	}{
+		{`{"password":"Xy7zQq2acmeWw9pLr6t5"}`, []string{"Xy7zQq2", "Ww9pLr6t5"}},
+		{`ACME_API_TOKEN="Xy7zQq2Ww9pLr6t5"`, []string{"Xy7zQq2Ww9pLr6t5"}},
+		{`{"password":"pfx-sk-ant-fixture-AAAA1111-sfx"}`, []string{"pfx-"}},
+		{`Authorization: Bearer pfx-acme-sfxvalue`, []string{"pfx-", "-sfxvalue"}},
+		{`https://x.invalid/j?token=pfx-acme-sfxvalue`, []string{"pfx-", "-sfxvalue"}},
+	} {
+		got := r.String(tc.in, Tally{})
+		for _, s := range tc.stranded {
+			if strings.Contains(got, s) {
+				t.Errorf("%q\n  stranded %q in %q", tc.in, s, got)
+			}
+		}
+		if again := r.String(got, Tally{}); again != got {
+			t.Errorf("%q: not a fixed point\n once  %q\n twice %q", tc.in, got, again)
+		}
+	}
+}
+
+// container is one label-anchored rule: the text that goes before a value and
+// the text that closes it.
+type container struct {
+	name       Category
+	head, tail string
+	classLegal func(string) bool // may this planted secret live inside the value?
+	whyIllegal string
+}
+
+// containers are the four label-anchored rules plus env-secret's unquoted
+// form. `@` is in neither auth-header's nor url-token's value class, so an
+// email cannot be inside one of those values at all — the scan ends at the
+// `@`, the local part is redacted, and §6.2 deliberately keeps the hostname.
+// That is stated here rather than silently skipped.
+var containers = []container{
+	{name: KVSecret, head: `{"host":"box.example.invalid","password":"`, tail: `"}`, classLegal: func(string) bool { return true }},
+	{name: EnvSecret, head: `CARLOS_API_TOKEN="`, tail: `" in the unit file`, classLegal: noSpaceNoQuote},
+	{name: EnvSecret, head: `DB_PASSWORD=`, tail: ` in the unit file`, classLegal: noSpaceNoQuote},
+	{name: AuthHeader, head: `curl -H "Authorization: Bearer `, tail: `" https://example.invalid`,
+		classLegal: func(s string) bool { return !strings.ContainsAny(s, "@ \"'") }, whyIllegal: "@ is not in auth-header's value class"},
+	{name: URLToken, head: `https://example.invalid/x?token=`, tail: ` before noon`,
+		classLegal: func(s string) bool { return !strings.ContainsAny(s, "@ \"'") }, whyIllegal: "@ is not in url-token's value class"},
+}
+
+func noSpaceNoQuote(s string) bool { return !strings.ContainsAny(s, " \"'") }
+
+// TestAMarkerInsideAValueNeverStrandsMaterial is the contract test for the
+// leak this package's review found: a marker ANYWHERE inside a credential
+// value used to defeat the rule that owned the value, and the material either
+// side published — 10 to 24 bytes, below leakscan's floors, and a fixed point,
+// so it would have published forever.
+//
+// The grid is every planted secret shape that can appear mid-value, at the
+// head, the middle and the tail of every label-anchored container. The
+// assertion is absolute: no byte of the value's material survives, and the
+// result is still a fixed point.
+func TestAMarkerInsideAValueNeverStrandsMaterial(t *testing.T) {
+	r := testRedactor(t)
+	const fillA, fillB = "Aaa1bbb2", "Ccc3ddd4"
+
+	planted := []struct{ name, text string }{
+		{"personal", "fixture-personal-phrase"},
+		{"api-key", "sk-ant-fixture-AAAA1111bbbb2222"},
+		{"jwt", "eyJhbGciOiJub25lIn0.eyJmaXh0dXJlIjp0cnVlfQ.FIXTUREFIXTURE"},
+		{"email", "fixture.person@example.invalid"},
+	}
+	positions := []struct {
+		name  string
+		build func(secret string) string
+	}{
+		{"head", func(s string) string { return s + fillA + fillB }},
+		{"middle", func(s string) string { return fillA + s + fillB }},
+		{"tail", func(s string) string { return fillA + fillB + s }},
+	}
+
+	for _, c := range containers {
+		for _, p := range planted {
+			if !c.classLegal(p.text) {
+				t.Logf("skipping %s in %s: %s", p.name, c.name, c.whyIllegal)
+				continue
+			}
+			for _, pos := range positions {
+				name := string(c.name) + "/" + p.name + "/" + pos.name
+				t.Run(name, func(t *testing.T) {
+					in := c.head + pos.build(p.text) + c.tail
+					tally := Tally{}
+					got := r.String(in, tally)
+
+					if strings.Contains(got, p.text) {
+						t.Errorf("planted %s survived:\n in  %q\n got %q", p.name, in, got)
+					}
+					for _, f := range []string{fillA, fillB} {
+						if strings.Contains(got, f) {
+							t.Errorf("value material %q stranded outside a marker:\n in  %q\n got %q", f, in, got)
+						}
+					}
+					// At the MIDDLE position material is guaranteed on both
+					// sides of the marker, so the container rule itself must
+					// fire — that is the fix under test. At head and tail the
+					// earlier rule's own charset often reaches the end of the
+					// value and takes it whole, leaving the container nothing
+					// to claim; that is a correct outcome and the material
+					// assertions above are what prove it.
+					if pos.name == "middle" && tally[c.name] == 0 {
+						t.Errorf("%s did not claim a value with a marker in the middle of it: %q → %q (tally %v)",
+							c.name, in, got, tally)
+					}
+					if len(tally) == 0 {
+						t.Errorf("nothing at all was redacted: %q → %q", in, got)
+					}
+					if again := r.String(got, Tally{}); again != got {
+						t.Errorf("not a fixed point:\n once  %q\n twice %q", got, again)
+					}
+					if second := (Tally{}); true {
+						r.String(got, second)
+						if len(second) != 0 {
+							t.Errorf("re-redacting counted %v", second)
+						}
+					}
+				})
+			}
+		}
+	}
+}
+
+// TestEmailInsideAnAuthHeaderValueLosesItsLocalPart states the one grid cell
+// the class check skips, rather than leaving it unexamined. `@` ends the
+// value, so the address is not "inside" the value in any sense the rule could
+// act on — but its local part is still redacted, and §6.2 keeps the hostname
+// on purpose.
+func TestEmailInsideAnAuthHeaderValueLosesItsLocalPart(t *testing.T) {
+	r := testRedactor(t)
+	for _, in := range []string{
+		`curl -H "Authorization: Bearer fixture.person@example.invalid"`,
+		`https://example.invalid/x?token=fixture.person@example.invalid`,
+	} {
+		got := r.String(in, Tally{})
+		if strings.Contains(got, "fixture.person") {
+			t.Errorf("the local part survived: %q → %q", in, got)
+		}
+		if strings.Contains(got, "fixture.person@example.invalid") {
+			t.Errorf("the whole address survived: %q → %q", in, got)
 		}
 	}
 }

@@ -9,14 +9,20 @@
 //   - Redaction is a FIXED POINT. A build re-passes the retained redacted
 //     corpus through today's rules on every run (§5.2), so a chain that ate
 //     its own markers would inflate every published count forever.
-//   - No rule may SPLIT a marker. A span is applied only if every marker it
-//     touches lies wholly inside it, so a structural rule can still swallow a
-//     block that already contains markers while a value rule can never
-//     re-wrap half of one. This is what makes idempotency structural rather
-//     than a property each of thirteen regexes has to remember to have.
+//   - No rule may SPLIT a marker. A span that contains a marker whole
+//     swallows it, so a structural rule can still replace a runbook in one
+//     go; a span that straddles one is CLIPPED to the material either side,
+//     so a rule that ran up to a marker still redacts what it matched. A
+//     label-anchored value goes further and treats a whole marker as an
+//     opaque atom, so a marker dropped mid-value by an earlier rule cannot
+//     stop the later one reaching its closing quote. Together these make
+//     idempotency structural rather than a property each of thirteen regexes
+//     has to remember to have.
 package redact
 
 import (
+	"encoding/json"
+	"fmt"
 	"regexp"
 	"sort"
 	"strings"
@@ -111,17 +117,118 @@ const (
 // Mark is the in-place replacement text for a category.
 func Mark(c Category) string { return markOpen + markLabel + string(c) + markClose }
 
-// markerRe matches a marker this package could have written — the bracket
-// shape AND a known category name. A ⟦redacted: sk-ant-…⟧ shape is therefore
-// NOT a marker: it is material wearing a costume, and the chain redacts
-// straight through it.
-var markerRe = func() *regexp.Regexp {
+// markerHead is everything before a marker's category name.
+const markerHead = markOpen + markLabel
+
+// knownCategory is the marker vocabulary as a set. A ⟦redacted: sk-ant-…⟧
+// shape is NOT a marker: it is material wearing a costume, and the chain
+// redacts straight through it.
+var knownCategory = func() map[string]bool {
+	m := make(map[string]bool, len(categories))
+	for _, c := range categories {
+		m[string(c)] = true
+	}
+	return m
+}()
+
+// markerPat is the same vocabulary as a regexp fragment, for the label
+// scanners that have to tolerate a marker INSIDE a variable name. It and
+// knownCategory are generated from the one `categories` slice, so there is
+// exactly one definition of what a marker is.
+var markerPat = func() string {
 	names := make([]string, len(categories))
 	for i, c := range categories {
 		names[i] = regexp.QuoteMeta(string(c))
 	}
-	return regexp.MustCompile(markOpen + markLabel + "(?:" + strings.Join(names, "|") + ")" + markClose)
+	return "(?:" + markOpen + markLabel + "(?:" + strings.Join(names, "|") + ")" + markClose + ")"
 }()
+
+// markerAt returns the byte length of a marker beginning exactly at s[i:], or
+// 0. It is the primitive behind BOTH halves of the marker contract: markers
+// are found with it, and the label-anchored value scanners consume them with
+// it as opaque atoms.
+func markerAt(s string, i int) int {
+	if !strings.HasPrefix(s[i:], markerHead) {
+		return 0
+	}
+	rest := s[i+len(markerHead):]
+	j := strings.Index(rest, markClose)
+	if j < 0 || !knownCategory[rest[:j]] {
+		return 0
+	}
+	return len(markerHead) + j + len(markClose)
+}
+
+// findMarkers returns every marker range in s, ascending and disjoint.
+func findMarkers(s string) [][2]int {
+	var out [][2]int
+	for i := 0; i < len(s); {
+		if n := markerAt(s, i); n > 0 {
+			out = append(out, [2]int{i, i + n})
+			i += n
+			continue
+		}
+		i++
+	}
+	return out
+}
+
+// minValueBytes is how many NON-MARKER bytes a label-anchored value must have
+// before its rule will claim it. It is Eleven's `{6,}` floor, restated in
+// terms of material rather than characters — which is what stops
+// `TOKEN="⟦redacted: env-secret⟧"` from being re-wrapped on the next build
+// while still letting `TOKEN="abcdef⟦redacted: personal⟧"` be claimed whole.
+const minValueBytes = 6
+
+// scanValue advances from i over a label-anchored value, treating a WHOLE
+// marker as one opaque atom and every other in-class byte as material. It
+// returns the end offset and the material — the bytes that actually have to
+// be redacted.
+//
+// This is the fix for the leak that a marker anywhere inside a credential
+// value used to cause. When the value class merely excluded `⟦`, a marker
+// dropped in the middle of a value — by the personal budget, or by an earlier
+// mechanical rule — stopped the scan dead, the rule could never reach its
+// closing quote, and the 10-to-24 residual bytes either side of the marker
+// published. Below leakscan's floors, and a fixed point: forever.
+func scanValue(s string, i int, in func(byte) bool) (end int, material string, markers int) {
+	var b strings.Builder
+	for i < len(s) {
+		if n := markerAt(s, i); n > 0 {
+			i += n
+			markers++
+			continue
+		}
+		if !in(s[i]) {
+			break
+		}
+		b.WriteByte(s[i])
+		i++
+	}
+	return i, b.String(), markers
+}
+
+// valueQualifies is Eleven's `{6,}` floor, restated for a value that may
+// already contain markers.
+//
+// With NO marker present the floor is unchanged: fewer than six bytes is not
+// a credential, and `{"password":"abc"}` publishes as it always did.
+//
+// With a marker present the floor drops to ONE byte of material, because the
+// marker is proof that the value HAD more content — an earlier rule took it —
+// and the residue either side is a fragment of that same credential. Holding
+// the six-byte floor there was the last of the leak: `"password":"pfx-` +
+// marker left `pfx-` in the corpus forever.
+//
+// Zero material still never qualifies, and that is what keeps redaction a
+// fixed point: `TOKEN="⟦redacted: env-secret⟧"` is a value of nothing but
+// marker, so no rule re-wraps it on the next build.
+func valueQualifies(material string, markers int) bool {
+	if markers > 0 {
+		return len(material) > 0
+	}
+	return len(material) >= minValueBytes
+}
 
 // sentinelNote annotates the one redaction that is not in-place: a sentinel
 // hit replaces the WHOLE string, so the marker alone would read as an
@@ -138,12 +245,21 @@ type Span struct {
 }
 
 // Detector finds every span a category claims in s, in order, non-overlapping.
-// It is an INTERFACE, not a *regexp.Regexp, because Go's RE2 has no lookahead
-// and no lazy-with-lookahead, and THREE of Eleven's rules are built from them:
-// both high-entropy rules (three lookaheads each), auth-header (negative
-// lookahead rejecting a bare Bearer/Basic/token), and claude-local-md (lazy
-// body terminated by a lookahead alternation). Those three are hand-written
-// scanners; the rest are regexp adapters.
+// It is an INTERFACE, not a *regexp.Regexp, because five of §6.2's eleven
+// rules cannot be a regexp at all:
+//
+//   - high-entropy — two rules built entirely from three lookaheads each, and
+//     RE2 has no lookahead. A run scan.
+//   - claude-local-md — a lazy body terminated by a lookahead alternation. A
+//     line scan.
+//   - auth-header, env-secret, kv-secret, url-token — LABEL-ANCHORED. Their
+//     values may contain a marker an earlier rule wrote, and a regexp value
+//     class can only include `⟦` (and re-wrap last build's marker forever) or
+//     exclude it (and strand the material either side of it in the corpus
+//     forever). Both fail; see labelled and scanValue for the third option.
+//     env-secret additionally ends in a backreference RE2 cannot write.
+//
+// The rest are regexp adapters.
 type Detector interface{ Find(s string) []Span }
 
 // Rule is one link of the chain.
@@ -169,8 +285,8 @@ func Chain(personal []Rule) []Rule {
 		Rule{JWT, jwt},                     // 5
 		Rule{URLToken, urlToken},           // 6
 		Rule{Email, email},                 // 7
-		Rule{AuthHeader, authHeader{}},     // 8
-		Rule{EnvSecret, envSecret{}},       // 9
+		Rule{AuthHeader, authHeader},       // 8
+		Rule{EnvSecret, envSecret},         // 9
 		Rule{KVSecret, kvSecret},           // 10
 		Rule{HighEntropy, entropy{}},       // 11
 	)
@@ -183,16 +299,35 @@ type Redactor struct {
 	sentinels []string
 }
 
+// MinSentinelLen is the shortest phrase that may be a CLAUDE.local.md
+// sentinel. A sentinel blanks the WHOLE string that contains it, so a short
+// one is not a safety net, it is a corpus-wide delete: "the" would withhold
+// every session on the machine and the tool would report it as a successful
+// build.
+const MinSentinelLen = 8
+
 // New builds a redactor from a contributor's personal budget and their
-// CLAUDE.local.md sentinel phrases.
-func New(personal PersonalBudget, sentinels []string) *Redactor {
+// CLAUDE.local.md sentinel phrases. It ERRORS on a sentinel that is too
+// short, or that occurs inside a redaction marker — `redacted` is the
+// obvious one, and it would blank every string the chain had already
+// redacted anything in, which is most of a corpus. Both are silent
+// catastrophes at build time and loud ones here.
+func New(personal PersonalBudget, sentinels []string) (*Redactor, error) {
 	r := &Redactor{rules: Chain(PersonalRules(personal))}
-	for _, s := range sentinels {
-		if s = strings.TrimSpace(s); s != "" {
-			r.sentinels = append(r.sentinels, strings.ToLower(s))
+	for _, raw := range sentinels {
+		s := strings.TrimSpace(raw)
+		if len(s) < MinSentinelLen {
+			return nil, fmt.Errorf("redact: sentinel %q is %d bytes: a sentinel blanks every string containing it, so the minimum is %d", raw, len(s), MinSentinelLen)
 		}
+		low := strings.ToLower(s)
+		for _, c := range categories {
+			if strings.Contains(strings.ToLower(Mark(c)), low) {
+				return nil, fmt.Errorf("redact: sentinel %q occurs inside the marker %s: it would blank every string this chain has already redacted", raw, Mark(c))
+			}
+		}
+		r.sentinels = append(r.sentinels, low)
 	}
-	return r
+	return r, nil
 }
 
 // Rules exposes the chain for inspection — the order IS the spec, so it is
@@ -249,12 +384,29 @@ func (r *Redactor) String(s string, tally Tally) string {
 	return out
 }
 
+// UnwalkableMsg is the panic Walk raises on a container it does not know how
+// to redact. It is a panic rather than a silent pass-through because the
+// alternative fails OPEN: a caller that hands Walk a []byte, a struct or a
+// map[string][]string would get its own value back unredacted and publish it,
+// and nothing in the build would say so. Over-withholding is recoverable;
+// publication is not (§6).
+const UnwalkableMsg = "redact: Walk cannot redact %T — every published value must pass the chain, " +
+	"so an unrecognised container fails closed rather than publishing unwalked. " +
+	"Add an explicit case here, or convert it to a walkable shape first."
+
 // Walk redacts recursively over decoded JSON, INCLUDING object keys — tool
 // output serialises hostname→stats maps and the like, and a key is content.
+// []string and map[string]string are handled explicitly because they are not
+// JSON shapes but Go ones: transcript.Turn.Tools is a []string, and it is
+// published.
+//
 // Input is never mutated. Two keys that redact to the same marker collapse
-// into one entry: the corpus is a record, not a reconstruction.
+// into one entry: the corpus is a record, not a reconstruction. Anything not
+// listed panics — see UnwalkableMsg.
 func (r *Redactor) Walk(v any, tally Tally) any {
 	switch t := v.(type) {
+	case nil:
+		return nil
 	case string:
 		return r.String(t, tally)
 	case map[string]any:
@@ -269,15 +421,35 @@ func (r *Redactor) Walk(v any, tally Tally) any {
 			out[i] = r.Walk(e, tally)
 		}
 		return out
-	default:
+	case []string:
+		out := make([]string, len(t))
+		for i, e := range t {
+			out[i] = r.String(e, tally)
+		}
+		return out
+	case map[string]string:
+		out := make(map[string]string, len(t))
+		for _, k := range sortedKeys(t) {
+			out[r.String(k, tally)] = r.String(t[k], tally)
+		}
+		return out
+	case bool, float32, float64,
+		int, int8, int16, int32, int64,
+		uint, uint8, uint16, uint32, uint64,
+		json.Number:
+		// Scalars carry no text to redact. json.Number is listed because a
+		// decoder in UseNumber mode produces it for every number, and it is
+		// digits by construction.
 		return v
+	default:
+		panic(fmt.Sprintf(UnwalkableMsg, v))
 	}
 }
 
 // sortedKeys makes key-collision resolution deterministic: with random map
 // order, which of two colliding keys survived would differ run to run, and a
 // corpus that differs run to run cannot be content-addressed.
-func sortedKeys(m map[string]any) []string {
+func sortedKeys[V any](m map[string]V) []string {
 	out := make([]string, 0, len(m))
 	for k := range m {
 		out = append(out, k)
@@ -299,60 +471,109 @@ func (r *Redactor) sentinelHit(s string) bool {
 	return false
 }
 
-// apply runs one rule over s, honouring the no-split-a-marker invariant and
-// counting what it replaced.
+// apply runs one rule over s, honouring the marker invariant and counting
+// what it replaced.
 func apply(s string, rule Rule, tally Tally) string {
 	spans := rule.Detector.Find(s)
 	if len(spans) == 0 {
 		return s
 	}
-	marks := markerRe.FindAllStringIndex(s, -1)
+	marks := findMarkers(s)
 	var b strings.Builder
 	last := 0
+	wrote := false
 	for _, sp := range spans {
 		if sp.Start < last || sp.End > len(s) || sp.Start >= sp.End {
 			continue // a detector that returns overlap or nonsense loses the span
 		}
-		if splitsAMarker(sp, marks) {
-			continue
+		for _, piece := range clipToMarkers(sp, marks) {
+			if piece.Start < last || piece.Start >= piece.End {
+				continue
+			}
+			b.WriteString(s[last:piece.Start])
+			b.WriteString(piece.Keep)
+			b.WriteString(Mark(rule.Category))
+			b.WriteString(piece.Tail)
+			last = piece.End
+			wrote = true
+			tally[rule.Category]++
 		}
-		b.WriteString(s[last:sp.Start])
-		b.WriteString(sp.Keep)
-		b.WriteString(Mark(rule.Category))
-		b.WriteString(sp.Tail)
-		last = sp.End
-		tally[rule.Category]++
 	}
-	if last == 0 {
+	if !wrote {
 		return s
 	}
 	b.WriteString(s[last:])
 	return b.String()
 }
 
-// splitsAMarker reports whether sp would cut a marker in half. A span that
-// CONTAINS a marker whole is fine — that is claude-local-md swallowing a
-// block in which personal already redacted something. A span that overlaps a
-// marker without containing it is not: it would either re-wrap a value that
-// is already a marker (env-secret's value class can reach ⟦redacted:) or leave
-// a severed bracket in published bytes.
-func splitsAMarker(sp Span, marks [][]int) bool {
+// clipToMarkers resolves a span against the markers already in the text. The
+// invariant is that no rule may SPLIT a marker, and there are three ways to
+// honour it:
+//
+//   - A span that touches no marker, or CONTAINS every marker it touches
+//     whole, applies as-is. That is claude-local-md swallowing a runbook in
+//     which the personal budget already redacted something, and it is why one
+//     marker can still replace a whole block.
+//   - A span that STRADDLES a marker and keeps a label cannot be clipped
+//     without stranding the label from its value, so it is dropped. After the
+//     label scanners learned to treat markers as value atoms this is close to
+//     unreachable; it stays as the conservative floor.
+//   - A span that straddles a marker and keeps nothing is CLIPPED into the
+//     pieces either side. Dropping it instead was a fail-open bug: an
+//     api-key, jwt, email or personal-pattern match that ran up to a marker
+//     used to publish every byte it had matched.
+func clipToMarkers(sp Span, marks [][2]int) []Span {
+	var straddling [][2]int
 	for _, m := range marks {
 		if sp.End <= m[0] || sp.Start >= m[1] {
 			continue // disjoint
 		}
 		if sp.Start <= m[0] && m[1] <= sp.End {
-			continue // contained whole
+			continue // contained whole: swallowed with the rest of the span
 		}
-		return true
+		straddling = append(straddling, m)
 	}
-	return false
+	if len(straddling) == 0 {
+		return []Span{sp}
+	}
+	if sp.Keep != "" || sp.Tail != "" {
+		return nil
+	}
+	var out []Span
+	cur := sp.Start
+	for _, m := range straddling { // ascending, from findMarkers
+		if m[0] > cur {
+			end := m[0]
+			if end > sp.End {
+				end = sp.End
+			}
+			out = append(out, Span{Start: cur, End: end})
+		}
+		if m[1] > cur {
+			cur = m[1]
+		}
+	}
+	if cur < sp.End {
+		out = append(out, Span{Start: cur, End: sp.End})
+	}
+	return out
 }
+
+// OverlappingLabelledMsg is the panic resolve raises rather than silently
+// dropping one of two overlapping label-anchored spans. It is unreachable
+// today — every Keep/Tail-bearing detector is a label scanner that emits
+// strictly ordered, disjoint spans by construction — and the panic is what
+// keeps it that way: a discarded label span means the value it covered
+// publishes, which is exactly the class of silent fail-open this package
+// exists to prevent.
+const OverlappingLabelledMsg = "redact: a detector returned overlapping label-anchored spans " +
+	"(%d-%d then %d-%d); dropping one would publish the value it covers. " +
+	"Label scanners must emit strictly ordered, disjoint spans."
 
 // resolve sorts spans into the order Detector promises — ascending, non-
 // overlapping. Overlapping spans that both replace their whole match are
-// UNIONED (redacting more is always the safe direction); where a Keep or Tail
-// is involved the union would strand a label, so the earlier span wins.
+// UNIONED (redacting more is always the safe direction); a Keep or Tail in
+// the overlap is a detector bug and panics.
 func resolve(spans []Span) []Span {
 	if len(spans) < 2 {
 		return spans
@@ -374,7 +595,10 @@ func resolve(spans []Span) []Span {
 			out = append(out, sp)
 			continue
 		}
-		if prev.Keep == "" && prev.Tail == "" && sp.Keep == "" && sp.Tail == "" && sp.End > prev.End {
+		if prev.Keep != "" || prev.Tail != "" || sp.Keep != "" || sp.Tail != "" {
+			panic(fmt.Sprintf(OverlappingLabelledMsg, prev.Start, prev.End, sp.Start, sp.End))
+		}
+		if sp.End > prev.End {
 			prev.End = sp.End
 		}
 	}
