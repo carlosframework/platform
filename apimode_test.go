@@ -1082,7 +1082,7 @@ func TestShipAPIStaticNamesSiteTarGz(t *testing.T) {
 
 	sess := newTestSession(ts.URL)
 	fs, acctRaw, acctIDRaw := newShipFlagSet(t, apiTestAccount, siteDir)
-	if err := runShipAPI(sess, acctRaw, acctIDRaw, fs, "titesite", "abc1234", "static", ""); err != nil {
+	if err := runShipAPI(sess, apiAccount(acctRaw, acctIDRaw), fs, "titesite", "abc1234", "static", ""); err != nil {
 		t.Fatalf("runShipAPI: %v", err)
 	}
 
@@ -1129,7 +1129,7 @@ func TestShipAPIStaticCleansUpTempFileOnServerError(t *testing.T) {
 
 	sess := newTestSession(ts.URL)
 	fs, acctRaw, acctIDRaw := newShipFlagSet(t, apiTestAccount, siteDir)
-	if err := runShipAPI(sess, acctRaw, acctIDRaw, fs, "titesite", "abc1234", "static", ""); err == nil {
+	if err := runShipAPI(sess, apiAccount(acctRaw, acctIDRaw), fs, "titesite", "abc1234", "static", ""); err == nil {
 		t.Fatal("runShipAPI against a failing server must error")
 	}
 
@@ -1195,7 +1195,7 @@ func TestShipAPIMultiFileGoodBasenames(t *testing.T) {
 
 	sess := newTestSession(ts.URL)
 	fs, acctRaw, acctIDRaw := newShipFlagSet(t, apiTestAccount, fileArm, fileAmd)
-	if err := runShipAPI(sess, acctRaw, acctIDRaw, fs, "titogo", "abc1234", "binary", "linux-arm64"); err != nil {
+	if err := runShipAPI(sess, apiAccount(acctRaw, acctIDRaw), fs, "titogo", "abc1234", "binary", "linux-arm64"); err != nil {
 		t.Fatalf("runShipAPI: %v", err)
 	}
 
@@ -1237,7 +1237,7 @@ func TestShipAPIMultiFileBadBasenameRefused(t *testing.T) {
 
 	sess := newTestSession(ts.URL)
 	fs, acctRaw, acctIDRaw := newShipFlagSet(t, apiTestAccount, fileGood, fileBad)
-	err := runShipAPI(sess, acctRaw, acctIDRaw, fs, "titogo", "abc1234", "binary", "linux-arm64")
+	err := runShipAPI(sess, apiAccount(acctRaw, acctIDRaw), fs, "titogo", "abc1234", "binary", "linux-arm64")
 	if err == nil {
 		t.Fatal("runShipAPI with a bad basename must error")
 	}
@@ -1272,7 +1272,7 @@ func TestShipAPIMissingArtifactRefusedBeforeDialing(t *testing.T) {
 
 	sess := newTestSession(ts.URL)
 	fs, acctRaw, acctIDRaw := newShipFlagSet(t, apiTestAccount, missing)
-	err := runShipAPI(sess, acctRaw, acctIDRaw, fs, "titogo", "abc1234", "binary", "linux-arm64")
+	err := runShipAPI(sess, apiAccount(acctRaw, acctIDRaw), fs, "titogo", "abc1234", "binary", "linux-arm64")
 	if err == nil {
 		t.Fatal("runShipAPI with a missing artifact path must error")
 	}

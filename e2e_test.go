@@ -1200,6 +1200,90 @@ func TestAddUnitBackingRequiresDBForHibernate(t *testing.T) {
 	}
 }
 
+// TestAddAccountIDRefusesAName pins the whole -account-id gate end to end,
+// on the verb where getting it wrong is quietest. `carlos add -account-id
+// ops` used to succeed: "ops" passes release.ValidAccount (^[a-z]{3,16}$),
+// so a bare shape check waved it through and stamped Account="ops" onto the
+// registry row — a phantom account (the real ops is Sqid(1) = "bab") that
+// every subsequent adopt and edge lookup would key off and find nothing
+// under. Exit 0, no error, nothing serving. The frozen alphabet has no i, l
+// or o, so domains.ValidSqid can refuse it for free; this test is the proof
+// the CLI actually does.
+//
+// The in-process half of this coverage is TestAccountIDShape
+// (accounts_resolve_test.go); the refusal itself is log.Fatal, so only a
+// real subprocess can observe the exit status and the absent row.
+func TestAddAccountIDRefusesAName(t *testing.T) {
+	goBin, err := exec.LookPath("go")
+	if err != nil {
+		t.Skip("go toolchain not found")
+	}
+	tmp := t.TempDir()
+	carlosBin := filepath.Join(tmp, "carlos")
+	build := exec.Command(goBin, "build", "-o", carlosBin, ".")
+	build.Env = os.Environ()
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("build carlos: %v\n%s", err, out)
+	}
+	regPath := filepath.Join(tmp, "registry.db")
+
+	out, err := exec.Command(carlosBin, "add", "-registry", regPath, "-app", "kass",
+		"-account-id", "ops", "phantom.example.com").CombinedOutput()
+	if err == nil {
+		t.Fatalf("add -account-id ops: want non-zero exit, got 0\n%s", out)
+	}
+	// The message must send them to the right flag AND name the sqid they
+	// actually wanted — "that's not a sqid" alone leaves them guessing.
+	if !strings.Contains(string(out), "-account ops") || !strings.Contains(string(out), "bab") {
+		t.Errorf("refusal = %q, want it to name -account ops and the real sqid bab", out)
+	}
+
+	// A name that is merely sqid-SHAPED is refused the same way when it
+	// carries an i, l or o — the letters no id can ever encode to.
+	out, err = exec.Command(carlosBin, "add", "-registry", regPath, "-app", "kass",
+		"-account-id", "oil", "phantom2.example.com").CombinedOutput()
+	if err == nil {
+		t.Fatalf("add -account-id oil: want non-zero exit, got 0\n%s", out)
+	}
+	if !strings.Contains(string(out), "-account") {
+		t.Errorf("refusal = %q, want it to point at -account", out)
+	}
+
+	// A real sqid is accepted and stamped verbatim — never resolved against
+	// the registry, which is the point of the flag: this one has no accounts
+	// in it at all.
+	out, err = exec.Command(carlosBin, "add", "-registry", regPath, "-app", "kass",
+		"-account-id", "bah", "real.example.com").CombinedOutput()
+	if err != nil {
+		t.Fatalf("add -account-id bah: %v\n%s", err, out)
+	}
+
+	reg, err := registry.Open(regPath)
+	if err != nil {
+		t.Fatalf("open registry: %v", err)
+	}
+	defer reg.Close()
+	routes, err := reg.List()
+	if err != nil {
+		t.Fatalf("list routes: %v", err)
+	}
+	var seen int
+	for _, rt := range routes {
+		switch rt.Host {
+		case "phantom.example.com", "phantom2.example.com":
+			t.Errorf("refused add left a route behind (%s, account %q)", rt.Host, rt.Account)
+		case "real.example.com":
+			seen++
+			if rt.Account != "bah" {
+				t.Errorf("route account = %q, want the -account-id sqid %q", rt.Account, "bah")
+			}
+		}
+	}
+	if seen != 1 {
+		t.Errorf("found %d rows for real.example.com, want 1", seen)
+	}
+}
+
 // An app still on the pre-accounts keys can be moved INTO ops. Until `-from
 // legacy` existed there was no way to say it: a bare move into ops is refused
 // (ops is also the default source, and the verb will not guess a direction),

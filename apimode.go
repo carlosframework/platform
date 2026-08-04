@@ -22,7 +22,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log"
 	"mime/multipart"
 	"net/http"
 	"net/url"
@@ -33,7 +32,6 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/ledger"
-	"github.com/carlosframework/platform/internal/release"
 )
 
 // apiSession is the resolved API mode: which console, as whom. console and
@@ -179,15 +177,16 @@ type apiAcct struct {
 // apiAccount is resolveAccount's API-mode counterpart. Names resolve
 // SERVER-side against the caller's memberships, so -account travels
 // verbatim; -account-id travels as the segment plus exact=sqid, so the
-// console never name-matches it.
+// console never name-matches it. Both flags are trimmed exactly as
+// resolveAccount trims them, so `-account " ops "` means the same thing in
+// either mode, and -account-id passes the same checkAccountID gate — a name
+// there is refused on this side of the wire, not turned into a 404 the
+// console cannot explain.
 func apiAccount(raw, rawID *string) apiAcct {
-	if id := strings.TrimSpace(*rawID); id != "" {
-		if !release.ValidAccount(id) {
-			log.Fatalf("-account-id %q is not a sqid — it is matched exactly, never as a name", id)
-		}
+	if id := checkAccountID(*rawID); id != "" {
 		return apiAcct{Seg: id, Exact: true}
 	}
-	return apiAcct{Seg: *raw}
+	return apiAcct{Seg: strings.TrimSpace(*raw)}
 }
 
 // apiPath builds one /api/cli/apps/{account}/{app}/... path. The segment is

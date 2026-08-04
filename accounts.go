@@ -654,6 +654,35 @@ func pickAccount(accts []registry.Account, want string) (string, error) {
 	}
 }
 
+// checkAccountID is the ONE gate -account-id passes through, shared by
+// resolveAccount (direct-bucket mode) and apiAccount (API mode) so the two
+// modes can never disagree about what a sqid is. It returns the trimmed id,
+// or "" when the flag was not given.
+//
+// The check is domains.ValidSqid, NOT release.ValidAccount. ValidAccount
+// accepts any lowercase word because it gates bucket path segments, and
+// every account NAME is one — so it accepts "ops", which the frozen encoder
+// (no i, l, o) can never emit for any id. Waved through here, `-account-id
+// ops` would have shipped to apps/ops/..., exited 0, and served nothing: the
+// real ops account is "bab". A name in -account-id is a mistake with no
+// honest reading, so it is refused by shape before anything else happens.
+func checkAccountID(wantID string) string {
+	wantID = strings.TrimSpace(wantID)
+	if wantID == "" || domains.ValidSqid(wantID) {
+		return wantID
+	}
+	// "ops" is THE trap: it is the default -account value, the one account
+	// name every operator types, and it is name-shaped in a way that reads
+	// exactly like a short sqid. Name its actual sqid rather than making
+	// someone go look it up.
+	if wantID == "ops" {
+		log.Fatalf(`-account-id takes a sqid; "ops" is a name — use -account ops, or -account-id %s`, release.OpsAccount)
+	}
+	log.Fatalf("-account-id %q is not a sqid (sqids use only the letters %s — no i, l, o) — "+
+		"it looks like a NAME; names go in -account", wantID, domains.SqidAlphabet)
+	return ""
+}
+
 // resolveAccount turns a -account/-account-id pair into an account sqid.
 // -account-id supersedes -account outright: it is a sqid, matched as a sqid
 // only, never consulted against the registry at all — the reference that
@@ -662,10 +691,7 @@ func pickAccount(accts []registry.Account, want string) (string, error) {
 // rather than guessed: picking the wrong account here would ship to the
 // wrong tenant.
 func resolveAccount(regPath, want, wantID string) string {
-	if wantID = strings.TrimSpace(wantID); wantID != "" {
-		if !release.ValidAccount(wantID) {
-			log.Fatalf("-account-id %q is not a sqid — it is matched exactly, never as a name", wantID)
-		}
+	if wantID = checkAccountID(wantID); wantID != "" {
 		return wantID
 	}
 	want = strings.TrimSpace(want)
