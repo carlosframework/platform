@@ -349,12 +349,17 @@ no single reader owns the whole contract:
   does not publish fleet status yet; give it its own `CARLOS_STATUS_BUCKET`
   if it wants the page. `CARLOS_STATUS_PREFIX` does double duty: it
   namespaces the status-lease key, AND (customer-fleets plan, Task 5)
-  rebases every key the tick's store touches — a fleet box set to
-  `CARLOS_STATUS_PREFIX=fleets/<name>/` writes its own snapshot at
-  `fleets/<name>/status/boxes/<label>.json` instead of the shared
-  `status/boxes/` path, so it never collides with (or leaks into) the
-  platform's own `fleet.json`. Empty (every platform box today) is a pure
-  passthrough.
+  rebases every key the status loop's AND the metrics loop's store
+  touches — a fleet box set to `CARLOS_STATUS_PREFIX=fleets/<name>/` writes
+  its own status snapshot at `fleets/<name>/status/boxes/<label>.json` and
+  its raw/rollup metrics and alert state under `fleets/<name>/metrics/boxes/…`
+  and `fleets/<name>/alerts/boxes/…`, instead of the shared paths a platform
+  box uses — so neither leaks into the platform's own `fleet.json`,
+  monitoring page, or alert webhook. Empty (every platform box today) is a
+  pure passthrough. A **publishing** box with a prefix set would relocate
+  `status/fleet.json` itself under that prefix too — moot today, since
+  nothing sets a prefix on a publishing (non-fleet) box, and a fleet box
+  never publishes at all (see `CARLOS_FLEET`, below).
 - `CARLOS_FLEET` — read by `carlos agent`'s status loop (customer-fleets
   plan, Task 5). Set (to the fleet's name) marks this agent as a fleet box:
   it still self-reports its own snapshot every tick, but never contends for

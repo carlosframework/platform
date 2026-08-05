@@ -32,12 +32,19 @@
 //     may be empty (falls back to the AWS default chain). CARLOS_STATUS_PREFIX
 //     does double duty: it namespaces that same lease key (path.Join(prefix,
 //     "status-lease")) AND, since Task 5 of the customer-fleets plan,
-//     rebases every key statusTick's store touches (newPrefixStore) — a
-//     fleet box set to CARLOS_STATUS_PREFIX=fleets/<name>/ writes its own
-//     snapshot at fleets/<name>/status/boxes/<label>.json instead of the
-//     shared status/boxes/ path every platform box also writes, so its
-//     heartbeat never collides with (or leaks into) the platform's own
-//     fleet.json. Empty (every platform box today) is a pure passthrough.
+//     rebases every key statusLoop's AND metricsLoop's store touches
+//     (release.NewPrefixStore) — a fleet box set to
+//     CARLOS_STATUS_PREFIX=fleets/<name>/ writes its own status snapshot at
+//     fleets/<name>/status/boxes/<label>.json and its metrics/alerts under
+//     fleets/<name>/metrics/boxes/... and fleets/<name>/alerts/boxes/...
+//     instead of the shared paths every platform box also writes — so
+//     neither its status heartbeat nor its metrics/alerts ever collide with
+//     (or leak into) the platform's own fleet.json, metrics view, or alert
+//     webhook. Empty (every platform box today) is a pure passthrough. A
+//     PUBLISHING box with a prefix set would relocate status/fleet.json
+//     itself under that prefix too — moot today since nothing sets a prefix
+//     on a publishing (non-fleet) box, and a fleet box never publishes at
+//     all (CARLOS_FLEET's guard, below).
 //   - CARLOS_FLEET — read by statusLoop (Task 5, customer-fleets plan). Set
 //     (to the fleet's name — its value is otherwise unused here) marks this
 //     agent as a fleet box: shouldSkipPublisherElection short-circuits
@@ -973,80 +980,6 @@ func shouldSkipPublisherElection(getenv func(string) string) bool {
 	return getenv("CARLOS_FLEET") != ""
 }
 
-// prefixStore rebases every key a caller works with onto a fixed base
-// (CARLOS_STATUS_PREFIX's actual enforcement point, Task 5 of the
-// customer-fleets plan) before it ever reaches the underlying store. A
-// fleet box's own snapshot is written through one of these with prefix
-// "fleets/<name>/", so status.WriteBox's hardcoded "status/boxes/<label>.json"
-// key lands at "fleets/<name>/status/boxes/<label>.json" — outside the exact
-// "status/boxes/" prefix status.BuildFleet's loadBoxes lists, and so
-// invisible to the platform's own fleet.json by construction (pinned by
-// internal/status's contract test), with no change needed to the status
-// package itself. List/ListDirs strip the base back off their results, so a
-// key List hands back still round-trips through this SAME wrapper's Get/Put
-// without doubling the prefix.
-type prefixStore struct {
-	release.Store
-	base string // always "" or ends in "/"
-}
-
-// newPrefixStore wraps s so every key is rebased under prefix. An empty
-// prefix returns s unchanged — every platform box today leaves
-// CARLOS_STATUS_PREFIX unset, and this must be a pure no-op for them.
-func newPrefixStore(s release.Store, prefix string) release.Store {
-	if prefix == "" {
-		return s
-	}
-	if !strings.HasSuffix(prefix, "/") {
-		prefix += "/"
-	}
-	return prefixStore{Store: s, base: prefix}
-}
-
-func (p prefixStore) full(key string) string { return p.base + key }
-
-func (p prefixStore) Get(ctx context.Context, key string) ([]byte, string, error) {
-	return p.Store.Get(ctx, p.full(key))
-}
-
-func (p prefixStore) Put(ctx context.Context, key string, body []byte, ifMatch string) (string, error) {
-	return p.Store.Put(ctx, p.full(key), body, ifMatch)
-}
-
-func (p prefixStore) Delete(ctx context.Context, key string) error {
-	return p.Store.Delete(ctx, p.full(key))
-}
-
-// List rebases the query prefix the same way Get/Put rebase a key, then
-// strips its own base back off every result — the underlying store's keys
-// always start with p.base (that's what "queried under p.full(prefix)"
-// guarantees), so TrimPrefix here exactly undoes full() above, and the
-// returned keys round-trip through this wrapper's Get unchanged.
-func (p prefixStore) List(ctx context.Context, prefix string) ([]string, error) {
-	keys, err := p.Store.List(ctx, p.full(prefix))
-	if err != nil {
-		return nil, err
-	}
-	out := make([]string, len(keys))
-	for i, k := range keys {
-		out[i] = strings.TrimPrefix(k, p.base)
-	}
-	return out, nil
-}
-
-// ListDirs mirrors List's rebase-then-strip, for the delimiter-aware listing.
-func (p prefixStore) ListDirs(ctx context.Context, prefix string) ([]string, error) {
-	dirs, err := p.Store.ListDirs(ctx, p.full(prefix))
-	if err != nil {
-		return nil, err
-	}
-	out := make([]string, len(dirs))
-	for i, d := range dirs {
-		out[i] = strings.TrimPrefix(d, p.base)
-	}
-	return out, nil
-}
-
 // statusLoop runs the fleet status page's 5-minute tick, forever, once armed
 // — see the package doc comment above for the full env contract. Missing
 // CARLOS_STATUS_BUCKET disables the loop with one log line, the same
@@ -1086,9 +1019,10 @@ func statusLoop(reg *registry.Registry) {
 	}
 	// store is what statusTick actually reads/writes through: identical to s
 	// (a pure passthrough) unless CARLOS_STATUS_PREFIX is set, in which case
-	// every key it touches is rebased under that prefix — see newPrefixStore
-	// and the package doc comment's CARLOS_STATUS_PREFIX entry.
-	store := newPrefixStore(s, prefix)
+	// every key it touches is rebased under that prefix — see
+	// release.NewPrefixStore and the package doc comment's
+	// CARLOS_STATUS_PREFIX entry.
+	store := release.NewPrefixStore(s, prefix)
 	// The effective bucket is worth a log line on its own: it's easy to set
 	// CARLOS_DEPLOYMENT_BUCKET and CARLOS_STATUS_BUCKET to different values
 	// by accident (or on purpose) and end up with the agent writing status

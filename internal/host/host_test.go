@@ -334,52 +334,11 @@ func TestShouldSkipPublisherElection(t *testing.T) {
 	}
 }
 
-// TestPrefixStoreRebasesKeys pins newPrefixStore's own contract in
-// isolation, before the fleet-heartbeat integration test below composes it
-// with statusTick: Put/Get/List/ListDirs all operate in "unprefixed" key
-// space from the caller's side, while the underlying store actually holds
-// everything under the fixed base — and a key List hands back must
-// round-trip through the SAME wrapper's Get without doubling the prefix.
-func TestPrefixStoreRebasesKeys(t *testing.T) {
-	ctx := context.Background()
-	under := release.NewDirStore(t.TempDir())
-	wrapped := newPrefixStore(under, "fleets/pi/")
-
-	if _, err := wrapped.Put(ctx, "status/boxes/pi-box.json", []byte(`{"ok":true}`), ""); err != nil {
-		t.Fatal(err)
-	}
-
-	// The underlying store must hold the REBASED key, not the caller's one.
-	if _, _, err := under.Get(ctx, "fleets/pi/status/boxes/pi-box.json"); err != nil {
-		t.Errorf("underlying store missing rebased key: %v", err)
-	}
-	if _, _, err := under.Get(ctx, "status/boxes/pi-box.json"); err == nil {
-		t.Error("underlying store must not hold the unrebased key")
-	}
-
-	// List, queried in the caller's unprefixed space, must find it and hand
-	// back a key that still round-trips through the SAME wrapper's Get.
-	keys, err := wrapped.List(ctx, "status/boxes/")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(keys) != 1 || keys[0] != "status/boxes/pi-box.json" {
-		t.Fatalf("List = %v, want exactly [status/boxes/pi-box.json]", keys)
-	}
-	if body, _, err := wrapped.Get(ctx, keys[0]); err != nil || string(body) != `{"ok":true}` {
-		t.Errorf("Get(%q) via the wrapper = %q, %v", keys[0], body, err)
-	}
-
-	// An empty prefix must be a pure passthrough: the same store, unwrapped.
-	if s := newPrefixStore(under, ""); s != release.Store(under) {
-		t.Errorf("newPrefixStore with empty prefix = %v, want the underlying store unchanged", s)
-	}
-}
-
 // TestFleetBoxHeartbeatLandsUnderFleetPrefixNeverPublishes is the end-to-end
-// pin for Task 5's whole contract, composing the pieces the two tests above
-// verify in isolation: a fleet box's tick (store wrapped in
-// CARLOS_STATUS_PREFIX="fleets/pi/", publish forced false the way
+// pin for Task 5's whole contract, composing release.NewPrefixStore (whose
+// own contract is pinned in isolation by internal/release's
+// TestNewPrefixStoreRebasesKeys) with statusTick: a fleet box's tick (store
+// wrapped in CARLOS_STATUS_PREFIX="fleets/pi/", publish forced false the way
 // shouldSkipPublisherElection drives statusLoop) writes ITS OWN Box
 // snapshot at "fleets/pi/status/boxes/<label>.json" in the underlying
 // bucket — never at the shared "status/boxes/<label>.json" a platform box
@@ -394,7 +353,7 @@ func TestFleetBoxHeartbeatLandsUnderFleetPrefixNeverPublishes(t *testing.T) {
 	}
 
 	under := release.NewDirStore(t.TempDir())
-	fleetStore := newPrefixStore(under, "fleets/pi/")
+	fleetStore := release.NewPrefixStore(under, "fleets/pi/")
 	ctx := context.Background()
 	probes := status.Probes{MachineID: "pi-box"}
 

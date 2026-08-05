@@ -716,11 +716,22 @@ func metricsLoop() {
 		log.Printf("agent: metrics loop disabled: neither CARLOS_STATUS_BUCKET nor CARLOS_DEPLOYMENT_BUCKET is set")
 		return
 	}
-	s, err := release.NewS3Store(ctx, bucket)
+	raw, err := release.NewS3Store(ctx, bucket)
 	if err != nil {
 		log.Printf("agent: metrics loop disabled: %v", err)
 		return
 	}
+	// s is what metricsFlush/alertTick actually read/write through: the same
+	// CARLOS_STATUS_PREFIX rebase statusLoop applies (release.NewPrefixStore),
+	// so a fleet box's metrics/alerts land under its own fleets/<name>/
+	// namespace instead of the shared metrics/boxes/ + alerts/boxes/ paths a
+	// platform box uses — without this, a customer's raw metrics would
+	// surface on the platform operator's monitoring page (console
+	// metricsview lists metrics/boxes/) and an alert would page the
+	// platform's own webhook for customer hardware. Empty prefix (every
+	// platform box today) is a pure passthrough — see the package doc
+	// comment's CARLOS_STATUS_PREFIX entry.
+	s := release.NewPrefixStore(raw, os.Getenv("CARLOS_STATUS_PREFIX"))
 
 	box := status.Label(readMachineID())
 	statePath := filepath.Join(dataDir(), "monitor", "alerts.json")

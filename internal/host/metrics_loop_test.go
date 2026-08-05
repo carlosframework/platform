@@ -88,6 +88,77 @@ func TestSamplerTickAndFlush(t *testing.T) {
 	}
 }
 
+// ---- Task 5 (customer-fleets plan) fix round: metrics loop honors the fleet prefix ----
+
+// TestMetricsLoopStoreHonorsFleetPrefix pins the review fix: metricsLoop's
+// store must be wrapped in release.NewPrefixStore(CARLOS_STATUS_PREFIX)
+// exactly like statusLoop's, so a fleet box's raw samples, day rollup, and
+// alert state land under its own fleets/<name>/ namespace — not the shared
+// metrics/boxes/ + alerts/boxes/ paths a platform box uses. Without this, a
+// customer's Pi would surface on the platform operator's monitoring page
+// (console metricsview lists metrics/boxes/) and a threshold breach would
+// page the platform's own alert webhook for customer hardware. Exercises
+// metricsFlush and alertTick through a release.NewPrefixStore-wrapped
+// store — the same composition metricsLoop's store-construction line now
+// produces — rather than reimplementing the wrapping.
+func TestMetricsLoopStoreHonorsFleetPrefix(t *testing.T) {
+	ctx := context.Background()
+	under := release.NewDirStore(t.TempDir())
+	s := release.NewPrefixStore(under, "fleets/pi/")
+	box := "pi-box"
+
+	// --- metricsFlush: raw chunk + day rollup land under the prefix -------
+	sm := &sampler{}
+	at := time.Date(2026, 8, 2, 10, 59, 30, 0, time.UTC)
+	mem, disk := 0.5, 0.3
+	probes := func(now time.Time) sampleProbes {
+		return sampleProbes{
+			procStat: func() *metrics.CPUCounters { return nil },
+			loadavg:  func() (*float64, *float64, *float64) { return nil, nil, nil },
+			memFrac:  func() *float64 { return &mem },
+			diskFrac: func() *float64 { return &disk },
+			units:    func() map[string]unitRaw { return nil },
+			now:      func() time.Time { return now },
+		}
+	}
+	sm.tick(probes(at))
+	sm.tick(probes(at.Add(2 * time.Minute))) // crosses the 10 -> 11 hour boundary
+	if err := metricsFlush(ctx, s, box, sm, at.Add(2*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := under.Get(ctx, "fleets/pi/metrics/boxes/pi-box/raw/2026-08-02-10.json"); err != nil {
+		t.Errorf("raw chunk not under the fleet prefix: %v", err)
+	}
+	if _, _, err := under.Get(ctx, "metrics/boxes/pi-box/raw/2026-08-02-10.json"); err == nil {
+		t.Error("raw chunk leaked into the shared (unprefixed) metrics namespace")
+	}
+	if _, _, err := under.Get(ctx, "fleets/pi/metrics/boxes/pi-box/days/2026-08-02.json"); err != nil {
+		t.Errorf("day rollup not under the fleet prefix: %v", err)
+	}
+
+	// --- alertTick: published alert state lands under the prefix too ------
+	rules := metrics.DefaultRules()
+	st := &metrics.AlertState{V: 1, Box: box, Rules: map[string]metrics.RuleState{}}
+	firing := 0.95
+	latest := metrics.Sample{At: at, Host: metrics.HostSample{DiskFrac: &firing}}
+	statePath := filepath.Join(t.TempDir(), "monitor", "alerts.json")
+	noPost := func(string, []byte) error { return nil }
+	if err := alertTick(ctx, s, box, rules, st, latest, statePath, "", noPost); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := under.Get(ctx, "fleets/pi/"+metrics.AlertKey(box)); err != nil {
+		t.Errorf("alert state not under the fleet prefix: %v", err)
+	}
+	if _, _, err := under.Get(ctx, metrics.AlertKey(box)); err == nil {
+		t.Error("alert state leaked into the shared (unprefixed) alerts namespace — would page the platform webhook for customer hardware")
+	}
+
+	// --- empty prefix (every platform box today) is a pure passthrough ----
+	if got := release.NewPrefixStore(under, ""); got != release.Store(under) {
+		t.Errorf("NewPrefixStore with empty prefix = %v, want the underlying store unchanged", got)
+	}
+}
+
 // TestMetricsFlushPrunesOldChunks pins the 48h prune: a raw chunk seeded
 // well past the retention window must be gone after a flush that crosses an
 // hour boundary (the only time pruning runs), while a fresh chunk survives.

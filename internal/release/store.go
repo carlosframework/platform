@@ -51,6 +51,90 @@ type Store interface {
 	Delete(ctx context.Context, key string) error
 }
 
+// ---- prefixStore -------------------------------------------------------------
+
+// prefixStore rebases every key a caller works with onto a fixed base before
+// it ever reaches the underlying store — the actual enforcement point for a
+// namespacing env var like CARLOS_STATUS_PREFIX (customer-fleets plan, Task
+// 5: a fleet box's own heartbeat, written through one of these with base
+// "fleets/<name>/", lands at "fleets/<name>/status/boxes/<label>.json"
+// instead of the shared "status/boxes/<label>.json" every platform box also
+// writes — outside the exact prefix status.BuildFleet's loadBoxes lists, and
+// so invisible to the platform's own fleet.json by construction, with no
+// change needed to the status package itself). List/ListDirs strip the base
+// back off their results, so a key one of these hands back still round-trips
+// through the SAME wrapper's Get/Put without doubling the prefix.
+//
+// Exported from internal/release (rather than living next to its first
+// caller in internal/host) because it is a property of Store itself, not of
+// any one reader/writer of one: the console's fleet page (customer-fleets
+// plan, Task 9) needs to read a fleet box's snapshots through this same
+// rebasing, and a console-side package cannot reach an unexported type in
+// internal/host.
+type prefixStore struct {
+	Store
+	base string // always "" or ends in "/"
+}
+
+// NewPrefixStore wraps s so every key is rebased under prefix. An empty
+// prefix returns s UNCHANGED (not a prefixStore with an empty base) — every
+// deployment that never sets the namespacing env var (every platform box
+// today) must get back the exact same store, a pure no-op, verifiable by
+// interface equality.
+func NewPrefixStore(s Store, prefix string) Store {
+	if prefix == "" {
+		return s
+	}
+	if !strings.HasSuffix(prefix, "/") {
+		prefix += "/"
+	}
+	return prefixStore{Store: s, base: prefix}
+}
+
+func (p prefixStore) full(key string) string { return p.base + key }
+
+func (p prefixStore) Get(ctx context.Context, key string) ([]byte, string, error) {
+	return p.Store.Get(ctx, p.full(key))
+}
+
+func (p prefixStore) Put(ctx context.Context, key string, body []byte, ifMatch string) (string, error) {
+	return p.Store.Put(ctx, p.full(key), body, ifMatch)
+}
+
+func (p prefixStore) Delete(ctx context.Context, key string) error {
+	return p.Store.Delete(ctx, p.full(key))
+}
+
+// List rebases the query prefix the same way Get/Put rebase a key, then
+// strips its own base back off every result — the underlying store's keys
+// always start with p.base (that's what querying under p.full(prefix)
+// guarantees), so TrimPrefix here exactly undoes full() above, and the
+// returned keys round-trip through this wrapper's Get unchanged.
+func (p prefixStore) List(ctx context.Context, prefix string) ([]string, error) {
+	keys, err := p.Store.List(ctx, p.full(prefix))
+	if err != nil {
+		return nil, err
+	}
+	out := make([]string, len(keys))
+	for i, k := range keys {
+		out[i] = strings.TrimPrefix(k, p.base)
+	}
+	return out, nil
+}
+
+// ListDirs mirrors List's rebase-then-strip, for the delimiter-aware listing.
+func (p prefixStore) ListDirs(ctx context.Context, prefix string) ([]string, error) {
+	dirs, err := p.Store.ListDirs(ctx, p.full(prefix))
+	if err != nil {
+		return nil, err
+	}
+	out := make([]string, len(dirs))
+	for i, d := range dirs {
+		out[i] = strings.TrimPrefix(d, p.base)
+	}
+	return out, nil
+}
+
 // ---- DirStore ---------------------------------------------------------------
 
 // DirStore keeps objects as files under a root directory — the test double
