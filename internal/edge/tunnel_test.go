@@ -515,6 +515,86 @@ func TestReloadDetachedFleetBoxClosesLiveChannel(t *testing.T) {
 	}
 }
 
+// TestRotateVsDetachAsymmetry pins the deliberate difference between the two
+// registry-driven revocation paths, through the real Reload wiring:
+//
+//   - Rotate (SetFleetBoxToken, same box still active): a NEW dial with the
+//     OLD token is refused immediately, but an ALREADY-LIVE channel is left
+//     alone — closing it would take the box's connection down for the gap
+//     between the registry write and the box itself learning its new token.
+//   - Detach (SetFleetBoxStatus "detached"): the hard revocation — an
+//     ALREADY-LIVE channel is force-closed on the very next Reload.
+func TestRotateVsDetachAsymmetry(t *testing.T) {
+	reg := openReg(t)
+	if err := reg.UpsertFleet(registry.Fleet{Name: "acme", Account: "amadan", Bucket: "acme-data"}); err != nil {
+		t.Fatal(err)
+	}
+	oldHash := sha256Hex("old-tok")
+	if err := reg.AddFleetBox(registry.FleetBox{Fleet: "acme", Label: "pi-1", TokenHash: oldHash, Status: "active"}); err != nil {
+		t.Fatal(err)
+	}
+	e, err := New(reg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hub := NewTunnelHub("tunnel.test", nil)
+	e.EnableTunnels(hub)
+	if err := e.Reload(); err != nil {
+		t.Fatal(err)
+	}
+
+	// A live channel, as if pi-1 had already dialed in on the old token.
+	c1, c2 := net.Pipe()
+	defer c2.Close()
+	hub.mu.Lock()
+	hub.conns["acme/pi-1"] = &tunnelConn{raw: c1}
+	hub.mu.Unlock()
+
+	// --- Rotate ---
+	newHash := sha256Hex("new-tok")
+	if err := reg.SetFleetBoxToken("acme", "pi-1", newHash); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Reload(); err != nil {
+		t.Fatal(err)
+	}
+
+	// (a) A NEW dial with the OLD token is refused now.
+	rec := httptest.NewRecorder()
+	hub.ServeHTTP(rec, tunnelReq("acme/pi-1", "old-tok"))
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("rotate: new dial with old token: got %d, want 401", rec.Code)
+	}
+	// A NEW dial with the NEW token is accepted.
+	rec2 := httptest.NewRecorder()
+	hub.ServeHTTP(rec2, tunnelReq("acme/pi-1", "new-tok"))
+	if rec2.Code != http.StatusInternalServerError {
+		t.Fatalf("rotate: new dial with new token: got %d, want 500 (past auth)", rec2.Code)
+	}
+	// (b) The EXISTING live channel from before the rotation is untouched —
+	// that's the designed asymmetry, not a bug.
+	hub.mu.Lock()
+	c, stillLive := hub.conns["acme/pi-1"]
+	hub.mu.Unlock()
+	if !stillLive || c.raw != c1 {
+		t.Fatal("rotate: the pre-existing live channel was closed — rotation must not evict an established session")
+	}
+
+	// --- Detach ---
+	if err := reg.SetFleetBoxStatus("acme", "pi-1", "detached"); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Reload(); err != nil {
+		t.Fatal(err)
+	}
+	hub.mu.Lock()
+	_, stillThere := hub.conns["acme/pi-1"]
+	hub.mu.Unlock()
+	if stillThere {
+		t.Fatal("detach: the live channel from before detach was not closed — detach must be a hard revocation")
+	}
+}
+
 // A tunnel-served host is never activator-managed: the process lives on the
 // far side of the channel, so a wake here would start a second, local copy.
 // The retire pass must also drop it, killing the child a repointed route left

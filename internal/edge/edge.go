@@ -852,6 +852,7 @@ func (e *Edge) Watch(stop <-chan struct{}) {
 	// that gap; one redundant reload at startup is the cost of closing it.)
 	var last string
 	errs := 0
+	reloadErrs := 0
 	tick := time.NewTicker(2 * time.Second)
 	defer tick.Stop()
 	for {
@@ -872,11 +873,23 @@ func (e *Edge) Watch(stop <-chan struct{}) {
 		if fp == last {
 			continue
 		}
-		last = fp
+		// last is baselined only on a SUCCESSFUL reload: a fleet detach is a
+		// revocation, and if Reload fails on this tick, the fingerprint it
+		// was meant to apply must not be discarded — baselining it here
+		// (before Reload runs) would make the change invisible to every
+		// later tick until some UNRELATED write moves the fingerprint again,
+		// silently sitting on a revocation that never took effect. Leaving
+		// last unchanged means the very next tick sees the same fp != last
+		// and retries.
 		if err := e.Reload(); err != nil {
-			log.Printf("edge: registry-watch reload failed: %v", err)
+			reloadErrs++
+			if reloadErrs == 1 || reloadErrs%300 == 0 {
+				log.Printf("edge: registry-watch reload failed (#%d): %v", reloadErrs, err)
+			}
 			continue
 		}
+		reloadErrs = 0
+		last = fp
 		log.Printf("edge: registry changed — reloaded (%d route(s))", len(e.current()))
 	}
 }

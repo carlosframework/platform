@@ -222,19 +222,33 @@ func (h *TunnelHub) pingLoop(name string, cc *http2.ClientConn, raw net.Conn) {
 
 // SetDynamicAuth replaces the entire registry-backed credential set —
 // channel "<fleet>/<label>" -> sha256 hex of its bearer token — with auth.
-// The whole-map REPLACE (not an incremental merge) is what makes a rotated
-// or detached box stop authenticating the instant this returns: the next
-// ServeHTTP call for a vanished name simply misses the map. Called by
-// Edge.Reload on every registry poll (edge.go), so this is the whole
-// rotate/detach convergence path — no separate polling of its own.
+// The whole-map REPLACE (not an incremental merge) is what makes a NEW dial
+// with a stale token get refused the instant this returns, for both
+// rotation and detach: the next ServeHTTP call either hashes the presented
+// token against a DIFFERENT stored hash (rotation: the name is still
+// present, just under a new hash) or misses the map entirely (detach: the
+// name is gone). Either way, a new dial with the old token fails now.
 //
-// A name present in the OLD set but missing from auth has just been
-// revoked; any conn already established under its (now-invalid) token must
-// be torn down too, or an already-authenticated h2 session would keep
-// carrying traffic past the revocation until its next failed ping
-// (tunnelPingEvery, up to 15s) instead of closing on this call. CloseChannel
-// is called for each such name AFTER the map swap, so the swap (which
-// blocks any NEW dial with the old token) always lands first.
+// ROTATE and DETACH are deliberately asymmetric on an ALREADY-LIVE session,
+// and that asymmetry is load-bearing, not an oversight:
+//
+//   - Detach: the name vanishes from auth entirely, so it is in the OLD set
+//     but missing from the new one — the loop below calls CloseChannel on
+//     it, force-closing any live conn right now. Detach is the hard
+//     revocation path; a box taken out of the fleet must not keep a
+//     channel open on its old credential for even one more request.
+//   - Rotate: the name STAYS present in auth, just under a new hash — the
+//     loop below sees it as still-authorized (present in both old and new)
+//     and does NOT close it. An already-established h2 session therefore
+//     keeps carrying traffic on its OLD token's connection until the
+//     legitimate box notices (its own ping/reconnect cycle) and re-dials
+//     with the NEW token — not until this call returns. This is
+//     deliberate: closing on every rotation would take the box's channel
+//     down for the gap between the registry write and the box learning its
+//     new token, and rotation (unlike detach) is not "this box must be cut
+//     off now" — it is "this box's credential changed." A caller that wants
+//     rotation to also force an immediate reconnect must close explicitly
+//     (CloseChannel) rather than relying on SetDynamicAuth to do it.
 func (h *TunnelHub) SetDynamicAuth(auth map[string]string) {
 	h.mu.Lock()
 	old := h.dynamicAuth
