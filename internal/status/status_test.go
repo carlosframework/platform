@@ -639,6 +639,59 @@ func TestAdoptionUnknownIsANull(t *testing.T) {
 	}
 }
 
+// TestConfigPathRunningTravelsPerBox pins the issue #44 probe's whole chain:
+// whether this box's config-sync trigger unit (carlos-adopt.path) is ACTIVE
+// travels from Probes onto the box snapshot and through BuildFleet onto the
+// box's public row — the same journey adoption_running makes, and for the
+// same reason. An inactive path unit is a box that silently fell back to the
+// hourly config floor, which is exactly the class of quiet degradation this
+// package exists to make visible. Unknown stays null: an unasked question is
+// not a reassuring answer here either.
+func TestConfigPathRunningTravelsPerBox(t *testing.T) {
+	if b := status.CollectBox(nil, status.Probes{MachineID: "m"}, time.Now()); b.ConfigPathRunning != nil {
+		t.Errorf("config_path_running = %v, want null when the probe never answered", *b.ConfigPathRunning)
+	}
+	for _, want := range []bool{true, false} {
+		got := status.CollectBox(nil, status.Probes{MachineID: "m", ConfigPathRunning: &want}, time.Now()).ConfigPathRunning
+		if got == nil || *got != want {
+			t.Fatalf("ConfigPathRunning=%v: box field = %v, want %v", want, got, want)
+		}
+	}
+
+	s := teststore(t)
+	now := time.Now()
+	no := false
+	b := status.CollectBox(nil, status.Probes{MachineID: "m", ConfigPathRunning: &no}, now)
+	if err := status.WriteBox(context.Background(), s, b); err != nil {
+		t.Fatal(err)
+	}
+	f, err := status.BuildFleet(context.Background(), s, nil, now, 5*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(f.Boxes) != 1 {
+		t.Fatalf("fleet boxes = %d, want 1", len(f.Boxes))
+	}
+	if got := f.Boxes[0].ConfigPathRunning; got == nil || *got {
+		t.Fatalf("fleet box config_path_running = %v, want false — knowing WHICH box lost its trigger is the whole value", got)
+	}
+}
+
+// TestConfigPathRunningIsWireAdditive pins the other half: a snapshot written
+// before this field existed (no "config_path_running" key at all) must still
+// parse, and must read as unknown rather than as a healthy false. Live
+// buckets hold exactly those objects today.
+func TestConfigPathRunningIsWireAdditive(t *testing.T) {
+	var b status.Box
+	old := `{"generated_at":"2026-08-04T00:00:00Z","label":"box-old","routes":{"static":0,"resident":0,"hibernating":0,"awake":null,"asleep":null},"load":null,"capacity":null,"replication":{"healthy":null,"lag_seconds":null},"adoption_running":true,"expired_canaries":null}`
+	if err := json.Unmarshal([]byte(old), &b); err != nil {
+		t.Fatalf("a pre-#44 snapshot must still parse: %v", err)
+	}
+	if b.ConfigPathRunning != nil {
+		t.Fatalf("config_path_running = %v, want null for a snapshot written before the field existed", *b.ConfigPathRunning)
+	}
+}
+
 // TestFleetAdoptionWorstOf covers the aggregate: a box that is KNOWN not to be
 // adopting is a defect the fleet number must never hide, so one false outranks
 // any number of trues; an unknown box can't be summed into a confident true,

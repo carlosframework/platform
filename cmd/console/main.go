@@ -31,7 +31,9 @@
 // https://keymail.dev), CARLOS_REGISTRY (default /data/registry.db),
 // CARLOS_DEPLOYMENT_BUCKET or CARLOS_DEPLOYMENT_DIR, CARLOS_RELEASE_PUBKEY,
 // and optionally CARLOS_RELEASE_KEY (enables promote/rollback from the
-// console; unset = read-only). grant/revoke/owners need only CONSOLE_DB.
+// console; unset = read-only) and CARLOS_SECRETS_PUBKEY (SERVED to CLI
+// clients so `carlos secrets set` can seal with a login alone; never used
+// here). grant/revoke/owners need only CONSOLE_DB.
 package main
 
 import (
@@ -45,6 +47,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/carlosframework/platform/internal/appconfig"
 	"github.com/carlosframework/platform/internal/console"
 	"github.com/carlosframework/platform/internal/release"
 )
@@ -223,6 +226,7 @@ func serve() {
 		ReleasePub: pub,
 		Key:        key,
 		EdgeIPs:    edgeIPs(),
+		SecretsPub: secretsPub(),
 	}, st)
 	if err != nil {
 		log.Fatal(err)
@@ -273,6 +277,29 @@ func openStore() release.Store {
 	}
 	log.Fatal("set CARLOS_DEPLOYMENT_BUCKET (S3) or CARLOS_DEPLOYMENT_DIR (local)")
 	return nil
+}
+
+// secretsPub reads CARLOS_SECRETS_PUBKEY for the console to SERVE to CLI
+// clients (the config door) — never to USE. The console has no business
+// sealing or opening anything: secrets are sealed on the operator's machine
+// and opened on the box that holds CARLOS_SECRETS_KEY, and this half only
+// encrypts, which is why it is safe to hand out at all.
+//
+// Optional, like CARLOS_RELEASE_KEY: unset simply omits the field from the
+// config response and leaves every `carlos secrets set` needing the env var
+// in its own environment. Garbage is refused HERE, at boot, rather than
+// served to every CLI to choke on — a pubkey that doesn't parse would
+// otherwise surface as a seal failure on somebody else's machine, hours
+// later, with nothing pointing back at this variable.
+func secretsPub() string {
+	raw := strings.TrimSpace(os.Getenv("CARLOS_SECRETS_PUBKEY"))
+	if raw == "" {
+		return ""
+	}
+	if _, err := appconfig.ParsePublicKey(raw, "CARLOS_SECRETS_PUBKEY"); err != nil {
+		log.Fatal(err)
+	}
+	return raw
 }
 
 // edgeIPs parses PLATFORM_EDGE_IPS (comma-separated) — the SAME variable the

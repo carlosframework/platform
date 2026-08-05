@@ -26,7 +26,7 @@ import (
 // no separate files to copy. Ported from Eleven's deploy/systemd (renamed,
 // same hardening) and titogo's deploy/systemd (litestream + restore-verify).
 //
-//go:embed units/*.service units/*.timer units/*.socket
+//go:embed units/*.service units/*.timer units/*.socket units/*.path
 var unitsFS embed.FS
 
 // serviceUser is the unprivileged account the edge unit runs as; bootstrap
@@ -42,25 +42,30 @@ const serviceUser = "carlos"
 const tmpfilesConf = "d /run/carlos 0750 " + serviceUser + " " + serviceUser + " -\n" +
 	"d /run/carlos/apps 0750 " + serviceUser + " " + serviceUser + " -\n"
 
-// enabledUnits are what a live bootstrap turns on: the always-on front door
-// and the hourly adoption timer. The litestream + restore-verify units install
+// enabledUnits are what a live bootstrap turns on: the always-on front door,
+// the hourly adoption timer, and the path unit that lets the agent ask for an
+// adoption pass NOW (carlos-adopt.path — the unit-backed half of config fast
+// convergence, issue #44). The litestream + restore-verify units install
 // everywhere but stay inert until an operator stages /data/litestream.env and
 // generates /etc/litestream.yml (`carlos ops litestream`) — a box with no
 // replication bucket is unaffected.
-var enabledUnits = []string{"carlos-edge.service", "carlos-adopt.timer"}
+var enabledUnits = []string{"carlos-edge.service", "carlos-adopt.timer", "carlos-adopt.path"}
 
 // systemctlPlan is the exact systemctl sequence a live bootstrap runs — and
 // the same sequence a staging run (-root <dir>) PRINTS instead of running, so
 // the two can never drift into describing different behaviour.
 //
-// Timers get an explicit `start` after the `enable`, and that line is the
-// point of this function: `systemctl enable` writes a .wants symlink and
-// stops there, which arms the timer at the NEXT boot and not a moment sooner.
-// carlos-adopt.timer sat enabled-but-inactive on the flagship for weeks for
-// exactly this reason — symlink present, nothing rebooted, no release ever
-// adopted itself, every deploy silently needing a hand-run adoption pass. A
-// re-run is harmless: starting an already-running timer is a no-op, which
-// keeps bootstrap idempotent.
+// Timers and path units get an explicit `start` after the `enable`, and that
+// line is the point of this function: `systemctl enable` writes a .wants
+// symlink and stops there, which arms the unit at the NEXT boot and not a
+// moment sooner. carlos-adopt.timer sat enabled-but-inactive on the flagship
+// for weeks for exactly this reason — symlink present, nothing rebooted, no
+// release ever adopted itself, every deploy silently needing a hand-run
+// adoption pass. A path unit fails the same way and just as quietly: an
+// unstarted carlos-adopt.path watches nothing, so the agent's config-sync
+// marker lands in a file no one is reading. A re-run is harmless: starting an
+// already-running timer or path unit is a no-op, which keeps bootstrap
+// idempotent.
 //
 // Services are deliberately NOT started. carlos-edge needs its binary at
 // /opt/carlos/carlos and /etc/carlos/host.env staged first — neither of which
@@ -73,14 +78,14 @@ func systemctlPlan(units []string) [][]string {
 		{"daemon-reload"},
 		append([]string{"enable"}, units...),
 	}
-	var timers []string
+	var armed []string
 	for _, u := range units {
-		if strings.HasSuffix(u, ".timer") {
-			timers = append(timers, u)
+		if strings.HasSuffix(u, ".timer") || strings.HasSuffix(u, ".path") {
+			armed = append(armed, u)
 		}
 	}
-	if len(timers) > 0 {
-		plan = append(plan, append([]string{"start"}, timers...))
+	if len(armed) > 0 {
+		plan = append(plan, append([]string{"start"}, armed...))
 	}
 	return plan
 }
@@ -233,7 +238,7 @@ func bootstrap(root string) error {
 			return err
 		}
 	}
-	fmt.Printf("bootstrap: units installed, %s enabled (timers armed, not just symlinked)\n", strings.Join(enabledUnits, " + "))
+	fmt.Printf("bootstrap: units installed, %s enabled (timers and path units armed, not just symlinked)\n", strings.Join(enabledUnits, " + "))
 	fmt.Println("  next: copy the carlos binary to /opt/carlos/carlos, stage /etc/carlos/host.env, then: systemctl start carlos-edge")
 	return nil
 }

@@ -50,6 +50,15 @@ type Probes struct {
 	// "never asked / couldn't tell", and like every other nil here it must
 	// publish as null: a box that can't answer is not a box that is fine.
 	AdoptRunning *bool
+	// ConfigPathRunning is whether this box's config-sync trigger unit
+	// (carlos-adopt.path) is ACTIVE — the issue #44 sibling of AdoptRunning,
+	// with the identical failure mode behind it: enabled writes a symlink,
+	// only started arms the watch. An unarmed path unit degrades silently
+	// (the agent writes its marker, nothing reads it, unit-backed config
+	// waits out the hourly floor), which is precisely the class of quiet
+	// half-working this field exists to end. nil is "never asked / couldn't
+	// tell" and publishes as null, same as every other probe here.
+	ConfigPathRunning *bool
 	// ExpiredCanaries is how many of this box's own canary/* routes have
 	// passed release.CanaryTTL (pipelines spec §5 "Canaries expire"),
 	// pre-computed by the caller against the release store — CollectBox
@@ -141,6 +150,16 @@ type Box struct {
 	// flagship spent weeks in the false state with no way to see it; this
 	// field is the way to see it.
 	AdoptionRunning *bool `json:"adoption_running"`
+	// ConfigPathRunning is whether config reaches this box's UNIT-BACKED
+	// routes in seconds (carlos-adopt.path armed) or only on the hourly
+	// carlos-adopt.timer floor: true = armed, false = the trigger is
+	// installed but not watching, null = unknown. Published for the same
+	// reason as AdoptionRunning above and with the same content — the
+	// liveness of one of the platform's OWN units on an opaquely-labelled
+	// box, which says nothing about any tenant. Snapshots written before
+	// issue #44 carry no such key at all and decode to null, which is the
+	// honest reading of a box that never reported it.
+	ConfigPathRunning *bool `json:"config_path_running"`
 	// ExpiredCanaries publishes Probes.ExpiredCanaries straight through — a
 	// count, never hostnames (pipelines spec §5): which canary route expired
 	// is exactly the kind of identifying detail this package's whole design
@@ -308,15 +327,16 @@ func CollectBox(routes []registry.Route, p Probes, now time.Time) Box {
 	}
 
 	box := Box{
-		GeneratedAt:     now,
-		Label:           Label(p.MachineID),
-		Region:          p.Region,
-		Routes:          counts,
-		Load:            bandWord(p.MemFrac, loadWords),
-		Capacity:        bandWord(worst, capacityWords),
-		Replication:     Replication{Healthy: healthy, LagSecs: p.LagSecs},
-		AdoptionRunning: p.AdoptRunning,
-		ExpiredCanaries: p.ExpiredCanaries,
+		GeneratedAt:       now,
+		Label:             Label(p.MachineID),
+		Region:            p.Region,
+		Routes:            counts,
+		Load:              bandWord(p.MemFrac, loadWords),
+		Capacity:          bandWord(worst, capacityWords),
+		Replication:       Replication{Healthy: healthy, LagSecs: p.LagSecs},
+		AdoptionRunning:   p.AdoptRunning,
+		ConfigPathRunning: p.ConfigPathRunning,
+		ExpiredCanaries:   p.ExpiredCanaries,
 	}
 
 	// Metrics attaches only when something is known — an all-unknown Probes

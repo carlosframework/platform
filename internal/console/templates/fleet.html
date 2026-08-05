@@ -37,6 +37,7 @@
     <th>Label</th><th>Region</th><th>Load</th>
     <th>Static</th><th>Resident</th><th>Hibernating</th><th>Awake</th><th>Asleep</th>
     <th>Adoption</th>
+    <th>Config sync</th>
     <th></th>
   </tr>
   {{range .Fleet.Boxes}}
@@ -50,6 +51,7 @@
     <td>{{intOrDash .Routes.Awake}}</td>
     <td>{{intOrDash .Routes.Asleep}}</td>
     <td>{{boolWord .AdoptionRunning "running" "not running"}}</td>
+    <td>{{boolWord .ConfigPathRunning "armed" "not armed"}}</td>
     <td>{{if .Stale}}<span class="chip chip-stale">stale</span>{{end}}</td>
   </tr>
   {{end}}

@@ -33,6 +33,12 @@ var allowedBoxKeys = map[string][]string{
 	// expire"): a COUNT of this box's own canary/* routes past their TTL,
 	// never which ones — no hostname, no channel name, no tenant identity.
 	//
+	// "config_path_running" is the issue #44 sibling of adoption_running: it
+	// says whether this box's config-sync trigger unit (carlos-adopt.path) is
+	// armed, i.e. whether config reaches unit-backed routes in seconds or only
+	// on the hourly floor. Same publication argument — a platform-own unit's
+	// liveness on an opaquely-labelled box, no tenant in it anywhere.
+	//
 	// "metrics" is the one key in this allowlist that is EXEMPT from the
 	// band-word-not-a-number rule every other Box field follows (Task 5,
 	// internal/status/snapshot.go's package doc): it carries raw byte
@@ -44,7 +50,7 @@ var allowedBoxKeys = map[string][]string{
 	// allowedFleetKeys below has no "metrics" entry: BuildFleet's explicit
 	// field-by-field copy into FleetBox never names it, so TestFleetSchemaAllowlisted
 	// would fail the moment that ever changed.
-	"":            {"generated_at", "label", "region", "routes", "load", "capacity", "replication", "adoption_running", "expired_canaries", "metrics"},
+	"":            {"generated_at", "label", "region", "routes", "load", "capacity", "replication", "adoption_running", "config_path_running", "expired_canaries", "metrics"},
 	"routes":      {"static", "resident", "hibernating", "awake", "asleep"},
 	"replication": {"healthy", "lag_seconds"},
 	"metrics":     {"mem_total_bytes", "mem_avail_bytes", "load1", "disk_free_bytes", "release", "tunnel"},
@@ -54,7 +60,7 @@ var allowedBoxKeys = map[string][]string{
 // allowedBoxKeys: every new field is a deliberate publication decision.
 var allowedFleetKeys = map[string][]string{
 	"":               {"generated_at", "boxes", "instances", "capacity", "apps", "apps_unlisted", "services", "replication", "adoption_running", "expired_canaries"},
-	"boxes[]":        {"label", "region", "load", "stale", "routes", "adoption_running", "expired_canaries"},
+	"boxes[]":        {"label", "region", "load", "stale", "routes", "adoption_running", "config_path_running", "expired_canaries"},
 	"boxes[].routes": {"static", "resident", "hibernating", "awake", "asleep"},
 	"instances":      {"total", "static", "resident", "hibernating", "awake", "asleep"},
 	"capacity":       {"level"},

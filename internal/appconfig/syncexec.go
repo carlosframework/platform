@@ -35,6 +35,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 
 	"github.com/carlosframework/platform/internal/registry"
@@ -432,6 +433,48 @@ func execSyncable(rt registry.Route) bool {
 // inScope closures, which gate this predicate on that opt-in.
 func execAddrCandidate(rt registry.Route) bool {
 	return execRouteBase(rt) && rt.Socket == "" && rt.Addr != ""
+}
+
+// ExecConfigApps is the distinct (account, app) set the agent's fast
+// generation loop (host package) polls: every app with at least one route
+// SyncExec could deliver config to. Accounts are resolved through
+// release.RouteAccount, the same way every other read of a route's account
+// resolves, so the key the loop watches is the key a write actually touches.
+//
+// The SHAPE half only — the TCP-addr case's opt-in (Manifest.ExecDelivery)
+// is NOT consulted, because consulting it costs a bucket read per app,
+// which is exactly what the fast loop exists to avoid. The cost of that
+// choice is bounded: polling an un-opted app's generation is one wasted
+// small read per tick, and the SyncExec pass a change triggers applies the
+// opt-in properly before writing anything.
+//
+// Exported from THIS file, beside the predicates it composes, so the loop's
+// notion of eligibility can never drift from SyncExec's own — an app the
+// loop watched but SyncExec skipped would burn reads forever, and an app it
+// didn't watch would silently fall back to the hourly pass.
+func ExecConfigApps(routes []registry.Route) [][2]string {
+	seen := map[[2]string]bool{}
+	var out [][2]string
+	for _, rt := range routes {
+		if !execSyncable(rt) && !execAddrCandidate(rt) {
+			continue
+		}
+		k := [2]string{release.RouteAccount(rt), rt.App}
+		if seen[k] {
+			continue
+		}
+		seen[k] = true
+		out = append(out, k)
+	}
+	// Sorted so the loop's per-tick read order — and any log line built
+	// from it — is stable across passes, where registry order is not.
+	sort.Slice(out, func(i, j int) bool {
+		if out[i][0] != out[j][0] {
+			return out[i][0] < out[j][0]
+		}
+		return out[i][1] < out[j][1]
+	})
+	return out
 }
 
 // execAddrConfigHeader is prepended to a TCP-addr (issue #18) route's
