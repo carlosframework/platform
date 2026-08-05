@@ -25,6 +25,7 @@ import (
 	"context"
 	"crypto/subtle"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net"
@@ -189,6 +190,13 @@ func (s *Server) registerCLIRoutes() {
 	s.mux.HandleFunc("GET /api/cli/apps/{account}/{app}/ledgers/{ledger}/head", s.handleAPILedgerHead)
 	s.mux.HandleFunc("POST /api/cli/apps/{account}/{app}/ledgers/{ledger}/append", s.handleAPILedgerAppend)
 	s.mux.HandleFunc("POST /api/cli/apps/{account}/{app}/ledgers/{ledger}/blobs", s.handleAPILedgerBlob)
+	// The config API (apiconfig.go) — `carlos env` and `carlos secrets`
+	// through the same gate as ship/promote, so deploy access no longer
+	// means bucket credentials (issue #43). Secrets arrive already sealed;
+	// the console relays an opaque envelope and holds no key to open it.
+	s.mux.HandleFunc("GET /api/cli/apps/{account}/{app}/config", s.handleAPIConfigGet)
+	s.mux.HandleFunc("PUT /api/cli/apps/{account}/{app}/config", s.handleAPIConfigPut)
+	s.mux.HandleFunc("POST /api/cli/apps/{account}/{app}/config/sync", s.handleAPIConfigSync)
 }
 
 // clientIP is who the rate limiter counts against.
@@ -259,15 +267,31 @@ func jsonError(w http.ResponseWriter, status int, msg string) {
 // visited. Anything that can set application/json cross-origin has to pass a
 // CORS preflight first, and this console answers none.
 func readJSON(w http.ResponseWriter, r *http.Request, out any) bool {
+	// A login request — and every other door but the config PUT — is a
+	// handful of short strings; anything larger is not one of ours.
+	return readJSONLimit(w, r, out, 8<<10)
+}
+
+// readJSONLimit is readJSON with the caller's own byte cap — the seam the
+// config PUT door uses (apiconfig.go), because a request carrying sealed
+// secret envelopes is legitimately larger than "a handful of short strings":
+// an envelope is ~4/3 the size of the plaintext it seals, and one long
+// base64 credential can pass 8KiB on its own. A body over the cap answers
+// its own 413 rather than hiding inside "malformed JSON body" — the caller's
+// fix (split the request, shorten the value) is nothing like a JSON fix.
+func readJSONLimit(w http.ResponseWriter, r *http.Request, out any, limit int64) bool {
 	ct, _, _ := strings.Cut(r.Header.Get("Content-Type"), ";")
 	if strings.TrimSpace(strings.ToLower(ct)) != "application/json" {
 		jsonError(w, http.StatusUnsupportedMediaType, "send a JSON body with Content-Type: application/json")
 		return false
 	}
-	// A login request is a handful of short strings; anything larger is not
-	// one of ours.
-	r.Body = http.MaxBytesReader(w, r.Body, 8<<10)
+	r.Body = http.MaxBytesReader(w, r.Body, limit)
 	if err := json.NewDecoder(r.Body).Decode(out); err != nil {
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			jsonError(w, http.StatusRequestEntityTooLarge, "request body too large")
+			return false
+		}
 		jsonError(w, http.StatusBadRequest, "malformed JSON body")
 		return false
 	}
