@@ -540,6 +540,12 @@ func newWildcardFromEnv(e *Edge, cache autocert.Cache) *wildcardManager {
 // fall-through contract is testable without a TLS listener.
 func wrapGetCertificate(w *wildcardManager, inner func(*tls.ClientHelloInfo) (*tls.Certificate, error)) func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
 	return func(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
+		// A tls-alpn-01 validation handshake must reach autocert's challenge
+		// cert, never the wildcard — the CA is probing the per-host order the
+		// inner path holds.
+		if len(hello.SupportedProtos) == 1 && hello.SupportedProtos[0] == acme.ALPNProto {
+			return inner(hello)
+		}
 		if c := w.certFor(hello.ServerName); c != nil {
 			return c, nil
 		}

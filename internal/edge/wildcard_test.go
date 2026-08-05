@@ -345,6 +345,14 @@ func TestWrappedGetCertificateFallsThrough(t *testing.T) {
 	if _, err := wrapped(&tls.ClientHelloInfo{ServerName: "custom.example.com"}); err == nil || fallbackHit != "custom.example.com" {
 		t.Fatalf("uncovered name must fall through to inner; fallbackHit=%q err=%v", fallbackHit, err)
 	}
+
+	// A tls-alpn-01 validation ClientHello for a COVERED name must still
+	// reach autocert's challenge cert, not the wildcard — otherwise that
+	// validation fails every time.
+	fallbackHit = ""
+	if _, err := wrapped(&tls.ClientHelloInfo{ServerName: "new.abs.oncarlos.com", SupportedProtos: []string{"acme-tls/1"}}); err == nil || fallbackHit != "new.abs.oncarlos.com" {
+		t.Fatalf("tls-alpn-01 hello for covered name must reach inner; fallbackHit=%q err=%v", fallbackHit, err)
+	}
 }
 
 func TestNewWildcardFromEnv(t *testing.T) {
