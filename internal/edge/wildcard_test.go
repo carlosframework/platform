@@ -277,3 +277,41 @@ func TestAccountKeyBackendFaultDoesNotMint(t *testing.T) {
 		t.Fatal("backend fault: want error, got a (freshly minted) key")
 	}
 }
+
+// TestPerParentBackoff exercises the backoff bookkeeping directly (no live
+// ACME, no spinning run()'s loop): a parent whose nextAttempt is in the
+// future is skipped, a past nextAttempt clears the skip, and a success
+// (delete) clears the entry entirely.
+func TestPerParentBackoff(t *testing.T) {
+	w := newWildcardManager(nil, "oncarlos.com", func() []string { return nil },
+		autocert.DirCache(t.TempDir()), &fakeDNS{})
+
+	if w.backingOff("abs.oncarlos.com", time.Now()) {
+		t.Fatal("no nextAttempt recorded yet: backingOff should be false")
+	}
+
+	// Simulate the failure path: run() sets nextAttempt an hour out.
+	w.mu.Lock()
+	w.nextAttempt["abs.oncarlos.com"] = time.Now().Add(time.Hour)
+	w.mu.Unlock()
+	if !w.backingOff("abs.oncarlos.com", time.Now()) {
+		t.Fatal("nextAttempt an hour in the future: backingOff should be true")
+	}
+
+	// Once the window has passed, the same entry no longer backs off.
+	w.mu.Lock()
+	w.nextAttempt["abs.oncarlos.com"] = time.Now().Add(-time.Minute)
+	w.mu.Unlock()
+	if w.backingOff("abs.oncarlos.com", time.Now()) {
+		t.Fatal("nextAttempt in the past: backingOff should be false")
+	}
+
+	// Simulate the success path: run() deletes the entry outright.
+	w.mu.Lock()
+	w.nextAttempt["abs.oncarlos.com"] = time.Now().Add(time.Hour)
+	delete(w.nextAttempt, "abs.oncarlos.com")
+	w.mu.Unlock()
+	if w.backingOff("abs.oncarlos.com", time.Now()) {
+		t.Fatal("nextAttempt deleted on success: backingOff should be false")
+	}
+}
