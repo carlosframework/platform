@@ -8,6 +8,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"errors"
 	"math/big"
 	"reflect"
 	"testing"
@@ -221,5 +222,58 @@ func TestLoadCachedRejectsWrongCoverage(t *testing.T) {
 	w2.mu.Unlock()
 	if stored2 {
 		t.Fatal("loadCached: must not store a cert whose key doesn't match its leaf")
+	}
+}
+
+// fakeDNS records present/cleanup calls — the seam obtain talks through.
+type fakeDNS struct {
+	presented []string // fqdn|value
+	cleaned   []string // fqdn
+	failWith  error
+}
+
+func (f *fakeDNS) present(_ context.Context, fqdn, value string) (func(context.Context) error, error) {
+	if f.failWith != nil {
+		return nil, f.failWith
+	}
+	f.presented = append(f.presented, fqdn+"|"+value)
+	return func(context.Context) error {
+		f.cleaned = append(f.cleaned, fqdn)
+		return nil
+	}, nil
+}
+
+func TestWildcardAccountKeyStableAcrossManagers(t *testing.T) {
+	dir := t.TempDir()
+	cache := autocert.DirCache(dir)
+	w1 := newWildcardManager(nil, "oncarlos.com", func() []string { return nil }, cache, &fakeDNS{})
+	k1, err := w1.accountKey(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	w2 := newWildcardManager(nil, "oncarlos.com", func() []string { return nil }, cache, &fakeDNS{})
+	k2, err := w2.accountKey(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !k1.Equal(k2) {
+		t.Fatal("account key not stable across managers sharing a cache")
+	}
+}
+
+// A cache backend fault must NOT mint a fresh ACME account — only a genuine
+// miss does (a fault treated as a miss would register a new account per
+// hiccup).
+type faultyCache struct{ autocert.Cache }
+
+func (f faultyCache) Get(context.Context, string) ([]byte, error) {
+	return nil, errors.New("backend down")
+}
+
+func TestAccountKeyBackendFaultDoesNotMint(t *testing.T) {
+	w := newWildcardManager(nil, "oncarlos.com", func() []string { return nil },
+		faultyCache{autocert.DirCache(t.TempDir())}, &fakeDNS{})
+	if _, err := w.accountKey(context.Background()); err == nil {
+		t.Fatal("backend fault: want error, got a (freshly minted) key")
 	}
 }
