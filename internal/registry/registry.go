@@ -261,7 +261,10 @@ CREATE TABLE IF NOT EXISTS routes (
 			return err
 		}
 	}
-	return r.migrateAccounts()
+	if err := r.migrateAccounts(); err != nil {
+		return err
+	}
+	return r.migrateFleets()
 }
 
 // migrateAccounts brings the accounts table to its multi-account shape:
@@ -983,10 +986,11 @@ WHERE kind = 'instance' AND next_due > 0 AND next_due <= ? ORDER BY host`, now)
 	return out, rows.Err()
 }
 
-// Fingerprint summarizes the route table over a fresh connection, for the
-// edge's cheap change poll. It must change on any row insert/delete and on
-// the column writes reloads care about; it must see other processes' commits
-// (fresh connection, same WAL-snapshot quirk as List).
+// Fingerprint summarizes the routes, fleets and fleet_boxes tables over a
+// fresh connection, for the edge's cheap change poll. It must change on any
+// row insert/delete and on the column writes reloads care about; it must see
+// other processes' commits (fresh connection, same WAL-snapshot quirk as
+// List).
 //
 // Text columns contribute their LENGTH under a per-column weight, so a rewrite
 // to a DIFFERENT value of the SAME length (channel canary/1 -> canary/2,
@@ -996,6 +1000,14 @@ WHERE kind = 'instance' AND next_due > 0 AND next_due <= ? ORDER BY host`, now)
 // the fleet on the next reload for any other reason. Weights (3,5,7,11,13…)
 // keep DIFFERENT columns from cancelling each other out, which is the failure
 // that would actually hide a change forever.
+//
+// fleets and fleet_boxes each get their own weighted scalar subquery (own
+// weight sets — 19/23/29 and 31/37/41/43/47 — so a routes change and a
+// fleets change can never cancel each other out either), concatenated onto
+// the routes aggregate: still ONE query, so a fleet or fleet_boxes mutation
+// (an account move, a box's status flip, a token rotation) changes the
+// fingerprint exactly like a route write does, which is what lets the edge's
+// Watch poll (edge.go:830) notice a fleet change and reload.
 func (r *Registry) Fingerprint() (string, error) {
 	db, err := sql.Open("sqlite", r.path)
 	if err != nil {
@@ -1007,10 +1019,21 @@ func (r *Registry) Fingerprint() (string, error) {
 	}
 	var fp string
 	err = db.QueryRow(`
-SELECT COUNT(*) || ':' || COALESCE(MAX(rowid),0) || ':' ||
-       COALESCE(SUM(rowid*17 + LENGTH(status)*3 + LENGTH(socket) + LENGTH(addr)
-                 + LENGTH(version)*5 + hibernate*7 + LENGTH(channel)
-                 + LENGTH(backing)*11 + LENGTH(tunnel)*13),0)
-FROM routes`).Scan(&fp)
+SELECT
+  (SELECT COUNT(*) || ':' || COALESCE(MAX(rowid),0) || ':' ||
+          COALESCE(SUM(rowid*17 + LENGTH(status)*3 + LENGTH(socket) + LENGTH(addr)
+                    + LENGTH(version)*5 + hibernate*7 + LENGTH(channel)
+                    + LENGTH(backing)*11 + LENGTH(tunnel)*13),0)
+   FROM routes)
+  || ':' ||
+  (SELECT COUNT(*) || ':' || COALESCE(MAX(rowid),0) || ':' ||
+          COALESCE(SUM(rowid*19 + LENGTH(account)*23 + LENGTH(bucket)*29),0)
+   FROM fleets)
+  || ':' ||
+  (SELECT COUNT(*) || ':' || COALESCE(MAX(rowid),0) || ':' ||
+          COALESCE(SUM(rowid*31 + LENGTH(fleet)*37 + LENGTH(label)*41
+                    + LENGTH(token_hash)*43 + LENGTH(status)*47),0)
+   FROM fleet_boxes)
+`).Scan(&fp)
 	return fp, err
 }
