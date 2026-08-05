@@ -177,6 +177,30 @@ func RunAgent(args []string) {
 		log.Printf("agent: hibernation activator armed (bucket %s, idle %s)", cfg.Bucket, cfg.Idle)
 	}
 
+	// Fleet box binding publish (customer-fleets plan, Task 6): CARLOS_FLEET
+	// set marks this agent as a fleet box (Task 5's marker, reused here — see
+	// this file's package doc comment). Arms two publish paths against the
+	// SAME store handle: the activator's OnWake hook (one publish per
+	// successful wake) and a one-shot startup pass over every route already
+	// resident in this box's local registry (covers an agent restart, and
+	// routes that never go through activator.wake at all). Both write
+	// through fleetbind.go's WriteFleetBinding, an UNPREFIXED store — see its
+	// doc comment for why this deliberately does NOT go through the
+	// CARLOS_STATUS_PREFIX-wrapped store statusLoop/metricsLoop use.
+	if fleet := strings.TrimSpace(os.Getenv("CARLOS_FLEET")); fleet != "" {
+		boxLabel := status.Label(readMachineID())
+		if fleetStore, err := openDeployStore(context.Background()); err != nil {
+			log.Printf("agent: CARLOS_FLEET=%s set but deploy store unavailable: %v — fleet bindings disabled", fleet, err)
+		} else {
+			if svc != nil {
+				svc.OnWake = fleetBindingHook(fleetStore, fleet, boxLabel)
+			} else {
+				log.Printf("agent: CARLOS_FLEET=%s set but the hibernation activator is not armed — wake-time fleet bindings will never publish", fleet)
+			}
+			go publishResidentFleetBindings(fleetStore, fleet, boxLabel, reg)
+		}
+	}
+
 	go adoptLoop(reg)
 	go canaryAdoptLoop(reg)
 	go statusLoop(reg)
@@ -893,12 +917,35 @@ func domainsLoop(reg *registry.Registry, acmeCacheFlag string) {
 	} else if cfg.ReleasePub == nil {
 		log.Printf("agent: domains loop auto-purge disabled: CARLOS_RELEASE_PUBKEY is not set — trashed apps will be hidden but never destroyed")
 	}
+	// Platform-only: a fleet box (CARLOS_FLEET set) never reads other fleets'
+	// bindings — it only ever WRITES its own (fleetbind.go's
+	// fleetBindingHook/publishResidentFleetBindings, wired in RunAgent).
+	// Reusing shouldSkipPublisherElection rather than re-testing the env var
+	// here: both questions are exactly "is this box a fleet box", so one
+	// predicate, already covered by TestShouldSkipPublisherElection, answers
+	// both.
+	isFleetBox := shouldSkipPublisherElection(os.Getenv)
 	delay := time.Minute
 	for {
 		time.Sleep(delay)
 		delay = 5*time.Minute + rand.N(time.Minute)
 		if err := domains.Reconcile(ctx, store, reg, cfg); err != nil {
 			log.Printf("agent: domains pass: %v", err)
+		}
+		// Fleet binding materialization (customer-fleets plan, Task 6): turn
+		// every fleet's published fleets/*/bindings/*.json object into this
+		// platform box's own registry.Route.FleetBox, on the SAME store and
+		// cadence domainsLoop already has open — see ReconcileFleetBindings'
+		// doc comment (fleetbind.go) for the corrupt-object/newest-wins
+		// contract. Riding this loop rather than a new one is a real
+		// coupling: it means fleet-binding reconciliation is inert whenever
+		// PLATFORM_APPS_DOMAIN is unset (this loop's own inert gate, above),
+		// even though bindings have nothing to do with custom domains. Flagged
+		// for review rather than fixed unasked — see this task's report.
+		if !isFleetBox {
+			if err := ReconcileFleetBindings(ctx, store, reg); err != nil {
+				log.Printf("agent: fleet bindings reconcile: %v", err)
+			}
 		}
 	}
 }

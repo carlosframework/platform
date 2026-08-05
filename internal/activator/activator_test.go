@@ -585,6 +585,59 @@ func TestActivatorWakeCoalesces(t *testing.T) {
 	}
 }
 
+// OnWake (customer-fleets plan, Task 6: a fleet box's binding publish) must
+// fire after a successful wake, named with the right host, and — the whole
+// point of running it via `go a.OnWake(host)` rather than calling it inline —
+// must NOT be able to hold the wake open: beginRequest returns and releases
+// long before the hook is allowed to finish.
+func TestActivatorWakeCallsOnWakeHookAsync(t *testing.T) {
+	a, _, _, _ := testActivator(t, time.Minute)
+	block := make(chan struct{})
+	hookHost := make(chan string, 1)
+	a.OnWake = func(host string) {
+		<-block // would hang beginRequest forever if invoked synchronously
+		hookHost <- host
+	}
+
+	done := make(chan struct{})
+	go func() {
+		release, err := a.beginRequest(context.Background(), testRoute("hook.example.com"))
+		if err != nil {
+			t.Errorf("beginRequest: %v", err)
+			return
+		}
+		release()
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("beginRequest never returned — OnWake appears to be blocking the wake path")
+	}
+
+	close(block)
+	select {
+	case host := <-hookHost:
+		if host != "hook.example.com" {
+			t.Fatalf("OnWake called with %q, want hook.example.com", host)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("OnWake was never called after a successful wake")
+	}
+}
+
+// A nil OnWake (every non-fleet deployment, and every test above this one)
+// must be a pure no-op — no crash, wake behaves exactly as before Task 6.
+func TestActivatorNilOnWakeIsNoop(t *testing.T) {
+	a, _, _, _ := testActivator(t, time.Minute)
+	release, err := a.beginRequest(context.Background(), testRoute("nohook.example.com"))
+	if err != nil {
+		t.Fatalf("beginRequest: %v", err)
+	}
+	release()
+}
+
 // The wake threads the route's replication class into Replicate() as the
 // litestream sync interval — the per-plan durability ladder's seam. Unset
 // (every pre-ladder route) must thread 0, i.e. litestream's default: a deploy

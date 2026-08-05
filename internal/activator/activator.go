@@ -375,6 +375,19 @@ type Service struct {
 
 	sweepStop chan struct{}
 	sweepDone chan struct{}
+
+	// OnWake, when set, is called with the host after EVERY successful wake
+	// — fleet boxes use it to publish a binding object to the deployment
+	// bucket (customer-fleets plan, Task 6) naming this box as the current
+	// holder of host's lease; nil (every non-fleet deployment) is a pure
+	// no-op. Deliberately a callback rather than a fleet-aware field on
+	// Config: the activator has no notion of "fleet" anywhere else in this
+	// package, and threading FleetName/BoxLabel through Config would leak a
+	// customer-fleets concept into a package that otherwise only knows
+	// hosts, leases, and processes. wake() invokes it in its own goroutine
+	// (see below) so a slow or failing publish can never delay a request
+	// that's waiting on this same wake.
+	OnWake func(host string)
 }
 
 // New wires the state machine to its side-effect backend and due-time store.
@@ -592,6 +605,15 @@ func (a *Service) wake(e *actEntry) {
 		// cycle. Fresh wake, so it can't be stale yet.
 		e.spawnVersion = w.spawnVersion
 		e.staleSince = time.Time{}
+		if a.OnWake != nil {
+			// Fire-and-forget, off this goroutine: e.host is read once here,
+			// before this goroutine can be reused for anything else — the
+			// hook must never share e.host's own goroutine's fate (a wedged
+			// bucket Put must not hold e.ready closed any longer than the
+			// wake itself already takes).
+			host := e.host
+			go a.OnWake(host)
+		}
 	}
 	a.mu.Unlock()
 	close(e.ready)
