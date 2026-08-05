@@ -31,9 +31,13 @@ Replaces: `carlosframework.com/platform` (marketing page) and
 ## 2. DNS + certs
 
 - carloku.com is already on DNSimple (verified: `dnsimple-edge` nameservers),
-  same provider as carlosframework.com, so the existing DNS-01 cert machinery
-  (token at SSM `/carlos/dnsimple-token`) applies unchanged.
+  same provider as carlosframework.com.
 - Records: `carloku.com` apex + `www` → flagship; `dashboard` → flagship.
+- Certs need no DNSimple involvement: these are single hostnames, and the
+  edge mints per-host Let's Encrypt certs via autocert with the route table
+  as HostPolicy (`internal/edge/edge.go`) — a cert is requested automatically
+  once the DNS record and the route exist. (The DNS-01 wildcard machinery is
+  for `*.<acct>` app domains and is not involved here.)
 - **Open item for the plan:** confirm carloku.com landed in DNSimple account
   74881 (Paul's), not another account.
 
@@ -52,9 +56,11 @@ A blanket 301 on the old hostname would break the CLI: existing
 But `CONSOLE_ORIGIN` only governs *browser auth redirects* — API calls with
 bearer tokens work on any hostname routed to the console. So the cutover is:
 
-1. **Keymail app registration** (keymail.dev, account `bae`): add redirect
-   URIs `https://dashboard.carloku.com/auth/callback` and
-   `https://dashboard.carloku.com/auth/stepup/callback`, keeping the old ones.
+1. **No Keymail registration step exists.** Keymail has no app-registration
+   database: `client_id` **is** the app's origin, and `redirect_uri` must be
+   same-origin with it (keymail `docs/apps.md`). Flipping `CONSOLE_ORIGIN`
+   is self-registering; users may see a fresh consent screen for the new
+   origin on first sign-in, which is expected.
 2. **Cert + route** for `dashboard.carloku.com` → console app on flagship.
 3. **Flip `CONSOLE_ORIGIN=https://dashboard.carloku.com`** and restart the
    console (long-running unit — adopt does not restart it; promote → adopt →
@@ -67,11 +73,18 @@ bearer tokens work on any hostname routed to the console. So the cutover is:
 
 ## 4. Code changes in this repo
 
-Textual only — the new hostname in login help text and docs:
-
-- `auth.go` (doc comment and the "which console?" error), `README.md`
-  login example, and the tests that assert those strings.
-- New docs/examples reference `https://dashboard.carloku.com`.
+- One functional constant: `config.go` `defaultConsole` becomes
+  `https://dashboard.carloku.com` — the built-in fallback for a `carlos auth
+  login` with no config. This must not reach a CLI release before the new
+  hostname serves, so the infra cutover lands first and the code change
+  merges after it is verified.
+- The rest is textual: `auth.go` doc comment and usage text, `README.md`
+  login example, `cmd/console/main.go` comments and the `CONSOLE_ORIGIN`
+  example in its fatal message, `internal/console/store.go` comment, and
+  test fixtures that spell the old origin. The live route host
+  `platform.carlosframework.com` keeps its name where it appears as a route
+  example (`cli.go`) or route fixture (`internal/caps/converge_test.go`) —
+  that route continues to exist.
 
 ## 5. Old marketing URL
 
@@ -87,9 +100,10 @@ Textual only — the new hostname in login help text and docs:
 - Cert issuance failure on any new hostname blocks that hostname's cutover
   step only; nothing in the sequence strands the old hostname, which stays
   fully functional until step 3 and API-functional after it.
-- If the Keymail redirect-URI update is wrong, sign-in on the new hostname
-  fails closed (Keymail refuses the redirect_uri); old-hostname API access is
-  unaffected. Fix registration, retry — no rollback needed.
+- If the origin flip is wrong (typo, wrong scheme), sign-in fails closed —
+  Keymail refuses a `redirect_uri` that isn't same-origin with `client_id`;
+  old-hostname API access is unaffected. Fix the env var, restart — no
+  rollback needed.
 - `CONSOLE_ORIGIN` flip is reversible by setting it back and restarting.
 
 ## Verification
