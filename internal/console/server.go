@@ -1237,15 +1237,20 @@ func (s *Server) handleApp(w http.ResponseWriter, r *http.Request) {
 	// with (the half-migrated state AccountMismatch describes) yields no
 	// metrics rather than someone else's.
 	hosts := make([]string, 0, len(views[0].Routes))
+	hib := make(map[string]bool, len(views[0].Routes))
 	for _, rt := range views[0].Routes {
 		if rt.Account != acct.Sqid {
 			continue
 		}
 		hosts = append(hosts, rt.Host)
+		hib[rt.Host] = rt.Hibernate
 	}
 	if am, err := s.OwnerAppMetrics(r.Context(), hosts); err != nil {
 		log.Printf("console: app metrics %s: %v", app, err)
 	} else {
+		for i := range am {
+			am[i].Hibernate = hib[am[i].Host]
+		}
 		p.AppMetrics = am
 	}
 	if events, err := s.store.Events(acct.ID, app, eventsCap); err != nil {

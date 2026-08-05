@@ -1370,6 +1370,11 @@ func TestAppPageOwnerMetricsBoundary(t *testing.T) {
 		Status: "ready", App: "kass", Backing: registry.BackingUnit})
 	fx.addRoute(t, registry.Route{Host: "asleep.example.com", Kind: "instance",
 		Status: "ready", App: "kass", Backing: registry.BackingUnit, Hibernate: true})
+	// The keymail.dev shape: awake and serving, but from a process no
+	// carlos-app@ cgroup covers (bespoke unit / exec child), so the sweep
+	// has nothing for it. Non-hibernating, so "asleep" would be a lie.
+	fx.addRoute(t, registry.Route{Host: "unmetered.example.com", Kind: "instance",
+		Status: "ready", App: "kass"})
 
 	ctx := context.Background()
 	at := time.Now().UTC().Add(-time.Minute) // inside metricsFreshWindow
@@ -1398,7 +1403,8 @@ func TestAppPageOwnerMetricsBoundary(t *testing.T) {
 	}
 	for _, want := range []string{
 		"Resources", "owned.example.com", "11%", "1.0 KB",
-		"asleep.example.com", "asleep — no recent readings",
+		"asleep.example.com</code> — asleep — no recent readings",
+		"unmetered.example.com</code> — no per-instance readings",
 	} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("app page missing %q in:\n%s", want, body)

@@ -77,7 +77,11 @@
   </div>
 </section>
 {{else}}
+{{if .Hibernate}}
 <p class="small"><code>{{.Host}}</code> — asleep — no recent readings</p>
+{{else}}
+<p class="small"><code>{{.Host}}</code> — no per-instance readings</p>
+{{end}}
 {{end}}
 {{end}}
 {{end}}
