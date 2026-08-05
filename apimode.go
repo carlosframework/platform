@@ -32,6 +32,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/appconfig"
+	"github.com/carlosframework/platform/internal/caps"
 	"github.com/carlosframework/platform/internal/ledger"
 )
 
@@ -686,10 +687,22 @@ func (s *apiSession) configSync(ctx context.Context, a apiAcct, app string) erro
 const shipTimeout = 15 * time.Minute
 
 // ship uploads one release's artifacts as a multipart POST: the meta part
-// ({"version","kind"}) first, then one file part per entry in files (partName
-// -> local path), in map-key-sorted order — sorted so the wire bytes are
-// deterministic, since Go's map iteration order is not.
-func (s *apiSession) ship(ctx context.Context, a apiAcct, app, version, kind string, files map[string]string) (apiShipResult, error) {
+// ({"version","kind"[,"capabilities"]}) first, then one file part per entry
+// in files (partName -> local path), in map-key-sorted order — sorted so the
+// wire bytes are deterministic, since Go's map iteration order is not.
+//
+// capsSet rides in the meta part rather than a part of its own, so the
+// server reads the whole declaration before it reads a single artifact byte
+// and can refuse the upload at its first part. It is the CANONICAL
+// re-marshal of the decoded Set, not the operator's file verbatim: the same
+// bytes that will land in the manifest, bounded (a few hundred) and
+// deterministic, which matters because the server reads meta under an
+// io.LimitReader(first, 8<<10) that a whitespace-heavy file could otherwise
+// blow. Nothing is lost — the fields a re-marshal drops are exactly the
+// unknown-inside-a-known ones the strict decoder already reported and
+// ignored. nil (no -capabilities) omits the key entirely, so the meta part's
+// bytes stay byte-identical to what this verb sent yesterday.
+func (s *apiSession) ship(ctx context.Context, a apiAcct, app, version, kind string, files map[string]string, capsSet *caps.Set) (apiShipResult, error) {
 	ctx, cancel := context.WithTimeout(ctx, shipTimeout)
 	defer cancel()
 
@@ -700,10 +713,19 @@ func (s *apiSession) ship(ctx context.Context, a apiAcct, app, version, kind str
 	sort.Strings(names)
 
 	status, body, err := s.c.doMultipart(ctx, apiPath(a, app, "/releases"), func(mw *multipart.Writer) error {
+		var capsRaw json.RawMessage
+		if capsSet != nil {
+			b, err := json.Marshal(capsSet)
+			if err != nil {
+				return err
+			}
+			capsRaw = b
+		}
 		metaJSON, err := json.Marshal(struct {
-			Version string `json:"version"`
-			Kind    string `json:"kind"`
-		}{version, kind})
+			Version      string          `json:"version"`
+			Kind         string          `json:"kind"`
+			Capabilities json.RawMessage `json:"capabilities,omitempty"`
+		}{version, kind, capsRaw})
 		if err != nil {
 			return err
 		}
@@ -729,13 +751,66 @@ func (s *apiSession) ship(ctx context.Context, a apiAcct, app, version, kind str
 	// for bytes actually written, 200 when the request matched an identical
 	// version already on record and nothing new was stored.
 	switch status {
-	case http.StatusCreated:
-		return apiShipResult{NoOp: false}, nil
-	case http.StatusOK:
-		return apiShipResult{NoOp: true}, nil
+	case http.StatusCreated, http.StatusOK:
+		if err := checkCapabilitiesEcho(capsSet, body); err != nil {
+			return apiShipResult{}, err
+		}
+		return apiShipResult{NoOp: status == http.StatusOK}, nil
 	default:
 		return apiShipResult{}, apiErrorFromBody(status, body)
 	}
+}
+
+// checkCapabilitiesEcho is the client half of the removal signal (2026-08-03
+// review, I3), and it is checked on a SUCCESSFUL response because that is the
+// dangerous case.
+//
+// `capabilities` is an unknown JSON key to any console built before the field
+// existed, and Go's decoder ignores unknown keys — so shipping a
+// capability-bearing release through an un-upgraded console succeeds, stores a
+// manifest that declares NOTHING, and says 201. That manifest is not inert on
+// a box: a manifest that resolves and declares nothing is the REMOVAL
+// instruction, so the next converge pass deletes the drop-ins and the app
+// loses its port or its host role. Deploy order (spec §3b: platform binaries —
+// the CONSOLE binary among them — before capability-bearing releases) is what
+// prevents it; this is what makes breaking that order fail loudly at the
+// terminal, before a promote, instead of quietly on a box an hour later.
+//
+// Only when this client SENT a block. A ship with no -capabilities expects no
+// echo, and demanding one would refuse every ordinary ship against a console
+// that has nothing to echo — the exact opposite of failing in the direction
+// that changes nothing.
+//
+// The comparison is between CANONICAL re-marshals, not raw bytes: what matters
+// is whether the console understood the declaration and stored the same one,
+// not how it spaced its JSON.
+func checkCapabilitiesEcho(sent *caps.Set, body []byte) error {
+	if sent == nil {
+		return nil
+	}
+	const updateFirst = "this console does not understand capability declarations — update the console binary first, or ship without -capabilities"
+	var echo struct {
+		Capabilities json.RawMessage `json:"capabilities"`
+	}
+	if err := json.Unmarshal(body, &echo); err != nil || len(echo.Capabilities) == 0 {
+		// The version is already in the bucket WITHOUT its declaration
+		// (immutable, so a same-version re-ship after the update meets the
+		// 409) — name the whole fix here, not just the console half.
+		return fmt.Errorf("ship: the console accepted this release but its response did not echo the capability block back — "+
+			"the stored manifest carries no capabilities and must not be promoted: %s, then ship again under a new version", updateFirst)
+	}
+	var got *caps.Set
+	if err := json.Unmarshal(echo.Capabilities, &got); err != nil || got == nil {
+		return fmt.Errorf("ship: the console echoed a capability block this binary cannot read (%s): %s", strings.TrimSpace(string(echo.Capabilities)), updateFirst)
+	}
+	want, werr := json.Marshal(sent)
+	have, herr := json.Marshal(got)
+	if werr != nil || herr != nil || !bytes.Equal(want, have) {
+		return fmt.Errorf("ship: the console stored a capability block that differs from the one this command sent — sent %s, stored %s. "+
+			"The stored block is what boxes converge onto, so the release must not be promoted; update the console binary and ship again under a new version",
+			want, have)
+	}
+	return nil
 }
 
 // writeFilePart streams one local file into a multipart part named name, so

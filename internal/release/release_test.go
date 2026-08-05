@@ -11,6 +11,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/carlosframework/platform/internal/caps"
 )
 
 // testKeys mints a signing pair through the exported key helpers, so the
@@ -535,6 +537,100 @@ func TestPointerWrittenBeforeAuditStillParses(t *testing.T) {
 	}
 	if len(sp.Audit) != 1 || sp.Audit[0].From != RungBeta || sp.Audit[0].To != RungStable {
 		t.Fatalf("stable audit = %+v", sp.Audit)
+	}
+}
+
+// TestShipRefusesAnUnknownCapability: validateManifest's capability gate runs
+// at SHIP, where a human is standing at a terminal to read the refusal — not
+// only on the box hours later. The refusal has to name the offending value,
+// because "invalid capabilities" tells an operator nothing about which line
+// of their block to fix.
+func TestShipRefusesAnUnknownCapability(t *testing.T) {
+	s := NewDirStore(t.TempDir())
+	m := Manifest{
+		App:       "myapp",
+		Version:   "v1abc",
+		Kind:      "binary",
+		Artifacts: map[string]Artifact{"linux-arm64": {}},
+		// 8080 is not a capability: only privileged ports are, and a high
+		// port needs no help from the platform.
+		Capabilities: &caps.Set{V: 1, Ports: []caps.Port{{Port: 8080, Name: "http"}}},
+	}
+	err := Ship(context.Background(), s, "bab", m, map[string][]byte{"linux-arm64": []byte("bin")})
+	if err == nil {
+		t.Fatal("Ship accepted a capability block the box would refuse — the ship and adopt gates have diverged")
+	}
+	if !strings.Contains(err.Error(), "8080") {
+		t.Fatalf("refusal %q does not name the offending port", err)
+	}
+	// And nothing was written: the gate runs before a single byte moves.
+	if _, err := GetManifest(context.Background(), s, "bab", "myapp", "v1abc"); err == nil {
+		t.Fatal("a refused ship still wrote a manifest")
+	}
+}
+
+// TestShipRefusesAnUnsupportedCapabilityVersion pins the other half of §3b's
+// fail-closed direction at ship time: a block this binary does not speak is
+// refused with a message naming the fix, rather than shipped for a box to
+// choke on later.
+func TestShipRefusesAnUnsupportedCapabilityVersion(t *testing.T) {
+	s := NewDirStore(t.TempDir())
+	m := Manifest{
+		App:          "myapp",
+		Version:      "v1abc",
+		Kind:         "binary",
+		Artifacts:    map[string]Artifact{"linux-arm64": {}},
+		Capabilities: &caps.Set{V: caps.Version + 1, Daemon: true},
+	}
+	err := Ship(context.Background(), s, "bab", m, map[string][]byte{"linux-arm64": []byte("bin")})
+	if err == nil {
+		t.Fatal("Ship accepted a capability block version this binary does not speak")
+	}
+	if !strings.Contains(err.Error(), "update the platform binary") {
+		t.Fatalf("refusal %q does not name the fix", err)
+	}
+}
+
+// TestShipRoundTripsACapabilityBlock: a valid declaration survives the whole
+// immutable-manifest round trip — marshalled by Ship, re-decoded through
+// caps.Set's strict door by GetManifest — with every field intact. This is
+// the trust chain the design turns on: the declaration rides the same signed
+// pointer -> immutable manifest -> sha256 path as the bytes it describes.
+func TestShipRoundTripsACapabilityBlock(t *testing.T) {
+	s := NewDirStore(t.TempDir())
+	ctx := context.Background()
+	want := &caps.Set{
+		V:          1,
+		Command:    "relay",
+		Daemon:     true,
+		Children:   true,
+		RuntimeDir: "keymail",
+		Ports:      []caps.Port{{Port: 25, Name: "mx"}},
+		Data:       &caps.Data{Replicate: caps.DataReplicateApp},
+		HostRole:   true,
+	}
+	m := Manifest{
+		App: "keymail", Version: "v1abc", Kind: "binary",
+		Artifacts:    map[string]Artifact{"linux-arm64": {}},
+		Capabilities: want,
+	}
+	if err := Ship(ctx, s, "bab", m, map[string][]byte{"linux-arm64": []byte("bin")}); err != nil {
+		t.Fatalf("Ship: %v", err)
+	}
+	got, err := GetManifest(ctx, s, "bab", "keymail", "v1abc")
+	if err != nil {
+		t.Fatalf("GetManifest: %v", err)
+	}
+	if got.Capabilities == nil {
+		t.Fatal("the capability block did not survive the round trip")
+	}
+	// Compared through the canonical JSON encoding, not reflect.DeepEqual:
+	// caps.Set carries an unexported notes slice, so a decoded Set is not
+	// DeepEqual-safe against a literal once those notes are non-empty.
+	a, _ := json.Marshal(want)
+	b, _ := json.Marshal(got.Capabilities)
+	if string(a) != string(b) {
+		t.Fatalf("capabilities round-tripped as %s, want %s", b, a)
 	}
 }
 

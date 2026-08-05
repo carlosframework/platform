@@ -1,12 +1,14 @@
 package release
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"encoding/base64"
 	"encoding/json"
 	"reflect"
 	"sort"
+	"strings"
 	"testing"
 	"time"
 )
@@ -139,5 +141,75 @@ func TestSignatureCoversTheBase64PayloadString(t *testing.T) {
 	}
 	if ed25519.Verify(pub, decoded, sig) {
 		t.Fatal("golden signature covers the DECODED payload — the scheme changed")
+	}
+}
+
+// The manifest shape as it exists in every production bucket TODAY: schema 1,
+// no "capabilities" key, written by binaries that predate the field. It joins
+// the byte-identical guarantees above for the same reason they exist — these
+// objects are immutable at their bucket paths, so they can never be rewritten
+// into a newer shape, and a binary that stopped parsing them would be a fleet
+// that cannot stage a single running version.
+//
+// Mutation-mindedness: make Capabilities a non-pointer, make "v" required at
+// the manifest level, or put DisallowUnknownFields anywhere on the manifest
+// read path, and this test goes red.
+func TestYesterdaysManifestParsesWithNoCapabilities(t *testing.T) {
+	// A var, not a const: strings.Repeat is not a constant expression.
+	yesterday := `{
+  "schema": 1,
+  "app": "kass",
+  "version": "9f3c1ad",
+  "kind": "binary",
+  "artifacts": { "linux-arm64": { "file": "linux-arm64", "sha256": "` + strings.Repeat("ab", 32) + `", "size": 12 } }
+}`
+	var m Manifest
+	if err := json.Unmarshal([]byte(yesterday), &m); err != nil {
+		t.Fatalf("a manifest already in every production bucket stopped parsing: %v", err)
+	}
+	if m.Capabilities != nil {
+		t.Fatalf("Capabilities = %+v, want nil (absent means none)", m.Capabilities)
+	}
+	if err := validateManifest(&m); err != nil {
+		t.Fatalf("validate: %v", err)
+	}
+	// And a capability-free manifest still marshals with NO capabilities key —
+	// which is what keeps Ship's putImmutable idempotent against bytes an
+	// older binary already wrote.
+	raw, err := json.Marshal(&m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(raw, []byte("capabilities")) {
+		t.Fatalf("a capability-free manifest grew a key: %s", raw)
+	}
+}
+
+// The other direction of the same forward-compatibility contract: a manifest
+// carrying keys THIS binary has never heard of at the TOP level still parses,
+// because encoding/json ignores unknown fields and nothing on the manifest
+// read path turns that off. That is what lets an old binary keep running
+// against a bucket a newer one has shipped into, and it is why the pinned
+// deploy order (platform binaries first, capability-bearing releases second)
+// is belt-and-braces rather than load-bearing.
+func TestAManifestWithFutureTopLevelKeysStillParses(t *testing.T) {
+	tomorrow := `{
+  "schema": 1,
+  "app": "kass",
+  "version": "9f3c1ad",
+  "kind": "binary",
+  "artifacts": { "linux-arm64": { "file": "linux-arm64", "sha256": "` + strings.Repeat("ab", 32) + `", "size": 12 } },
+  "capabilities": { "v": 1, "daemon": true },
+  "some_future_key": { "nested": [1, 2, 3] }
+}`
+	var m Manifest
+	if err := json.Unmarshal([]byte(tomorrow), &m); err != nil {
+		t.Fatalf("unknown TOP-LEVEL keys must be ignored, not refused: %v", err)
+	}
+	if err := validateManifest(&m); err != nil {
+		t.Fatalf("validate: %v", err)
+	}
+	if m.Capabilities == nil || !m.Capabilities.Daemon {
+		t.Fatalf("Capabilities = %+v, want the daemon block decoded", m.Capabilities)
 	}
 }

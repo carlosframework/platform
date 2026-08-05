@@ -124,6 +124,29 @@ type RouteView struct {
 	// convention; see internal/appconfig.LoadMerged). Rendered as "default"
 	// rather than left blank, in ladder.html.
 	Environment string
+	// Caps is the operator-granted capability tokens for this route on this
+	// box (registry.Route.Caps: "" = nothing granted), rendered human-legible
+	// ("host-role, port:25" rather than the storage column's "host-role,port:25").
+	// Read-only: grants are written by `carlos route -grant/-revoke` on the
+	// box, never from the console (spec §7 "nothing here touches the
+	// console's gates" — this adds no route, no handler, no write path).
+	//
+	// Blank on any route whose Account is not the account being viewed: see
+	// Assemble's byApp comment. Routes are grouped by app NAME, so this slice
+	// can hold another tenant's rows, and a grant is the one field here that
+	// names privileged ports and box authority.
+	Caps string
+}
+
+// humanizeCaps renders a registry.Route.Caps column for a person: the
+// storage shape is comma-separated with no spaces (caps.Grants.String()'s
+// canonical form, chosen so a re-grant of the same set writes the same
+// bytes); a reader gets "host-role, port:25" instead.
+func humanizeCaps(caps string) string {
+	if caps == "" {
+		return ""
+	}
+	return strings.Join(strings.Split(caps, ","), ", ")
 }
 
 // ChannelView is one row of the channels table.
@@ -230,8 +253,25 @@ func Assemble(regPath string, s release.Store, pub ed25519.PublicKey, acct strin
 	// MINOR 8): the Environment chip now shows one tenant's bundle NAMES to
 	// the other, and prodWiredCanaryHosts' stable-environment set reads
 	// across the same boundary, so one tenant's stable route can make
-	// another's canary badge prod-wired. The fix is at this source — filter
-	// by release.RouteAccount(rt) == acct — not further downstream.
+	// another's canary badge prod-wired. Capabilities joined that list
+	// (2026-08-03 review, I4): Caps is the ladder's "granted: host-role,
+	// port:25" line, which says which privileged ports and which box
+	// authority an operator has handed one tenant's route — the most
+	// sensitive thing this bleed has carried so far. The fix is at this
+	// source — filter by release.RouteAccount(rt) == acct — not further
+	// downstream.
+	//
+	// That whole-view filter stays a separate change, because it also decides
+	// what the half-migrated AccountMismatch banner reads from. Until then,
+	// Caps ALONE is scoped here, at the one place a RouteView is built: a
+	// route belonging to another account arrives with Caps blank, so the
+	// ladder renders no granted line for it (ladder.go copies this field
+	// verbatim, and `{{if .Caps}}` in ladder.html renders nothing for ""),
+	// while every other cross-account field keeps behaving exactly as it did.
+	// Scoping it HERE rather than in handleApp is not a style choice: Ladder
+	// is assembled inside this function, so a post-Assemble blank in the
+	// handler would leave every LadderRoute's copy untouched — which is the
+	// only place Caps renders at all.
 	byApp := map[string][]RouteView{}
 	domainsByApp := map[string][]DomainView{}
 	// What the ROUTES say each app's account is. A disagreement with the
@@ -250,11 +290,21 @@ func Assemble(regPath string, s release.Store, pub ed25519.PublicKey, acct strin
 				routeAccount[rt.App] = a
 			}
 		}
+		rtAcct := release.RouteAccount(rt)
+		// The scoped guard described above: grants render only on rows the
+		// viewing account owns. Fails closed — a route whose stamped account
+		// disagrees with the account being viewed (the half-migrated state)
+		// shows no grants rather than someone else's.
+		capsFor := ""
+		if rtAcct == acct {
+			capsFor = humanizeCaps(rt.Caps)
+		}
 		byApp[rt.App] = append(byApp[rt.App], RouteView{
 			Host: rt.Host, Kind: rt.Kind, Status: rt.Status,
 			Version: rt.Version, Channel: ch, Hibernate: rt.Hibernate,
-			Account:     release.RouteAccount(rt),
+			Account:     rtAcct,
 			Environment: rt.Environment,
+			Caps:        capsFor,
 		})
 		domainsByApp[rt.App] = append(domainsByApp[rt.App], domainView(rt, edgeIPs))
 	}

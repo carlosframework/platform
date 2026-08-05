@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/appconfig"
+	"github.com/carlosframework/platform/internal/caps"
 	"github.com/carlosframework/platform/internal/edge"
 	"github.com/carlosframework/platform/internal/ledger"
 	"github.com/carlosframework/platform/internal/release"
@@ -263,7 +264,7 @@ func TestAPISessionShipMultipart(t *testing.T) {
 	res, err := s.ship(context.Background(), apiAcct{Seg: "acct"}, "app", "1.2.3", "binary", map[string]string{
 		"zeta-amd64":  fileB,
 		"alpha-amd64": fileA,
-	})
+	}, nil)
 	if err != nil {
 		t.Fatalf("ship: %v", err)
 	}
@@ -323,7 +324,7 @@ func TestAPISessionShipNoOp(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := newTestSession(ts.URL)
-	res, err := s.ship(context.Background(), apiAcct{Seg: "acct"}, "app", "1.2.3", "binary", map[string]string{"alpha-amd64": file})
+	res, err := s.ship(context.Background(), apiAcct{Seg: "acct"}, "app", "1.2.3", "binary", map[string]string{"alpha-amd64": file}, nil)
 	if err != nil {
 		t.Fatalf("ship: %v", err)
 	}
@@ -347,7 +348,7 @@ func TestAPISessionShipErrorSurfacesServerMessage(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := newTestSession(ts.URL)
-	_, err := s.ship(context.Background(), apiAcct{Seg: "acct"}, "app", "1.2.3", "binary", map[string]string{"alpha-amd64": file})
+	_, err := s.ship(context.Background(), apiAcct{Seg: "acct"}, "app", "1.2.3", "binary", map[string]string{"alpha-amd64": file}, nil)
 	if err == nil || !strings.Contains(err.Error(), "already shipped with different content") {
 		t.Fatalf("ship error = %v, want the server's conflict message", err)
 	}
@@ -389,7 +390,7 @@ func TestAPISessionShipSurvivesSlowServer(t *testing.T) {
 
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
-		_, err := s.ship(ctx, apiAcct{Seg: "acct"}, "app", "1.2.3", "binary", map[string]string{"alpha-amd64": file})
+		_, err := s.ship(ctx, apiAcct{Seg: "acct"}, "app", "1.2.3", "binary", map[string]string{"alpha-amd64": file}, nil)
 		if err == nil {
 			t.Fatal("ship with a tiny absolute client Timeout against a slow-to-answer server must fail")
 		}
@@ -413,7 +414,7 @@ func TestAPISessionShipSurvivesSlowServer(t *testing.T) {
 		// shipHTTPClientTimeout is back at its zero production default here
 		// (the sibling subtest above restored it) — only the context bounds
 		// this call.
-		res, err := s.ship(context.Background(), apiAcct{Seg: "acct"}, "app", "1.2.3", "binary", map[string]string{"alpha-amd64": file})
+		res, err := s.ship(context.Background(), apiAcct{Seg: "acct"}, "app", "1.2.3", "binary", map[string]string{"alpha-amd64": file}, nil)
 		if err != nil {
 			t.Fatalf("ship against a slow-but-healthy server = %v, want success", err)
 		}
@@ -1083,7 +1084,7 @@ func TestShipAPIStaticNamesSiteTarGz(t *testing.T) {
 
 	sess := newTestSession(ts.URL)
 	fs, acctRaw, acctIDRaw := newShipFlagSet(t, apiTestAccount, siteDir)
-	if err := runShipAPI(sess, apiAccount(acctRaw, acctIDRaw), fs, "titesite", "abc1234", "static", ""); err != nil {
+	if err := runShipAPI(sess, apiAccount(acctRaw, acctIDRaw), fs, "titesite", "abc1234", "static", "", nil); err != nil {
 		t.Fatalf("runShipAPI: %v", err)
 	}
 
@@ -1130,7 +1131,7 @@ func TestShipAPIStaticCleansUpTempFileOnServerError(t *testing.T) {
 
 	sess := newTestSession(ts.URL)
 	fs, acctRaw, acctIDRaw := newShipFlagSet(t, apiTestAccount, siteDir)
-	if err := runShipAPI(sess, apiAccount(acctRaw, acctIDRaw), fs, "titesite", "abc1234", "static", ""); err == nil {
+	if err := runShipAPI(sess, apiAccount(acctRaw, acctIDRaw), fs, "titesite", "abc1234", "static", "", nil); err == nil {
 		t.Fatal("runShipAPI against a failing server must error")
 	}
 
@@ -1196,7 +1197,7 @@ func TestShipAPIMultiFileGoodBasenames(t *testing.T) {
 
 	sess := newTestSession(ts.URL)
 	fs, acctRaw, acctIDRaw := newShipFlagSet(t, apiTestAccount, fileArm, fileAmd)
-	if err := runShipAPI(sess, apiAccount(acctRaw, acctIDRaw), fs, "titogo", "abc1234", "binary", "linux-arm64"); err != nil {
+	if err := runShipAPI(sess, apiAccount(acctRaw, acctIDRaw), fs, "titogo", "abc1234", "binary", "linux-arm64", nil); err != nil {
 		t.Fatalf("runShipAPI: %v", err)
 	}
 
@@ -1238,7 +1239,7 @@ func TestShipAPIMultiFileBadBasenameRefused(t *testing.T) {
 
 	sess := newTestSession(ts.URL)
 	fs, acctRaw, acctIDRaw := newShipFlagSet(t, apiTestAccount, fileGood, fileBad)
-	err := runShipAPI(sess, apiAccount(acctRaw, acctIDRaw), fs, "titogo", "abc1234", "binary", "linux-arm64")
+	err := runShipAPI(sess, apiAccount(acctRaw, acctIDRaw), fs, "titogo", "abc1234", "binary", "linux-arm64", nil)
 	if err == nil {
 		t.Fatal("runShipAPI with a bad basename must error")
 	}
@@ -1273,7 +1274,7 @@ func TestShipAPIMissingArtifactRefusedBeforeDialing(t *testing.T) {
 
 	sess := newTestSession(ts.URL)
 	fs, acctRaw, acctIDRaw := newShipFlagSet(t, apiTestAccount, missing)
-	err := runShipAPI(sess, apiAccount(acctRaw, acctIDRaw), fs, "titogo", "abc1234", "binary", "linux-arm64")
+	err := runShipAPI(sess, apiAccount(acctRaw, acctIDRaw), fs, "titogo", "abc1234", "binary", "linux-arm64", nil)
 	if err == nil {
 		t.Fatal("runShipAPI with a missing artifact path must error")
 	}
@@ -1281,6 +1282,181 @@ func TestShipAPIMissingArtifactRefusedBeforeDialing(t *testing.T) {
 		t.Fatalf("server got %d requests, want 0 — a missing path must be refused before dialing the console", got)
 	}
 	checkNoRegistry()
+}
+
+// TestAPISessionShipCarriesCapabilitiesInMeta pins the API-mode half of the
+// declaration surface: the block rides the EXISTING meta part (so the server
+// has read the whole declaration before it reads an artifact byte and can
+// refuse the upload at its first part), as the CANONICAL re-marshal of the
+// decoded Set rather than the operator's file verbatim — bounded and
+// deterministic, which is what keeps it comfortably inside the 8KiB
+// io.LimitReader handleAPIShip reads meta under.
+//
+// TestAPISessionShipMultipart above pins the other half by omission: with no
+// capabilities the meta part is still exactly {"version":..,"kind":..}, byte
+// for byte what this verb sent before the field existed.
+func TestAPISessionShipCarriesCapabilitiesInMeta(t *testing.T) {
+	var metaBody string
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mr, err := r.MultipartReader()
+		if err != nil {
+			t.Errorf("request was not multipart: %v", err)
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		for {
+			p, err := mr.NextPart()
+			if err != nil {
+				break
+			}
+			b, _ := io.ReadAll(p)
+			if p.FormName() == "meta" {
+				metaBody = string(b)
+			}
+		}
+		w.WriteHeader(http.StatusCreated)
+		// A CURRENT console echoes the stored block back (2026-08-03 review,
+		// I3); this verb refuses a success that does not, so the fake has to
+		// behave like the console it stands in for.
+		w.Write([]byte(`{"result":"shipped","capabilities":{"v":1,"daemon":true,"ports":[{"port":25,"name":"mx"}]}}`))
+	}))
+	defer ts.Close()
+
+	dir := t.TempDir()
+	file := filepath.Join(dir, "a")
+	if err := os.WriteFile(file, []byte("A"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var set *caps.Set
+	if err := json.Unmarshal([]byte(`{"v":1,"daemon":true,"ports":[{"port":25,"name":"mx"}]}`), &set); err != nil {
+		t.Fatal(err)
+	}
+
+	s := newTestSession(ts.URL)
+	if _, err := s.ship(context.Background(), apiAcct{Seg: "acct"}, "app", "1.2.3", "binary",
+		map[string]string{"alpha-amd64": file}, set); err != nil {
+		t.Fatalf("ship: %v", err)
+	}
+	want := `{"version":"1.2.3","kind":"binary","capabilities":{"v":1,"daemon":true,"ports":[{"port":25,"name":"mx"}]}}`
+	if metaBody != want {
+		t.Fatalf("meta part = %q, want %q", metaBody, want)
+	}
+}
+
+// shipEchoServer is a console stand-in for the capability-echo tests: it
+// accepts any multipart ship and answers 201 with the body given.
+func shipEchoServer(t *testing.T, body string) *httptest.Server {
+	t.Helper()
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mr, err := r.MultipartReader()
+		if err != nil {
+			t.Errorf("request was not multipart: %v", err)
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		for {
+			p, err := mr.NextPart()
+			if err != nil {
+				break
+			}
+			io.Copy(io.Discard, p)
+		}
+		w.WriteHeader(http.StatusCreated)
+		w.Write([]byte(body))
+	}))
+}
+
+// shipTestArtifact writes one throwaway artifact file and returns the files
+// map ship takes.
+func shipTestArtifact(t *testing.T) map[string]string {
+	t.Helper()
+	file := filepath.Join(t.TempDir(), "a")
+	if err := os.WriteFile(file, []byte("A"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return map[string]string{"alpha-amd64": file}
+}
+
+// shipTestCaps is the declaration the echo tests send.
+func shipTestCaps(t *testing.T) *caps.Set {
+	t.Helper()
+	var set *caps.Set
+	if err := json.Unmarshal([]byte(`{"v":1,"daemon":true,"ports":[{"port":25,"name":"mx"}]}`), &set); err != nil {
+		t.Fatal(err)
+	}
+	return set
+}
+
+// TestAPISessionShipAcceptsAMatchingCapabilitiesEcho is the ordinary path: a
+// current console stores what was sent and echoes it, so the ship succeeds.
+// The echo check must not turn every capability-bearing ship into a refusal.
+func TestAPISessionShipAcceptsAMatchingCapabilitiesEcho(t *testing.T) {
+	ts := shipEchoServer(t, `{"result":"shipped","version":"1.2.3","capabilities":{"v":1,"daemon":true,"ports":[{"port":25,"name":"mx"}]}}`)
+	defer ts.Close()
+
+	s := newTestSession(ts.URL)
+	res, err := s.ship(context.Background(), apiAcct{Seg: "acct"}, "app", "1.2.3", "binary", shipTestArtifact(t), shipTestCaps(t))
+	if err != nil {
+		t.Fatalf("ship with a matching echo: %v", err)
+	}
+	if res.NoOp {
+		t.Fatal("a 201 ship must not report NoOp")
+	}
+}
+
+// TestAPISessionShipRefusesAConsoleThatDropsCapabilities is the REMOVAL
+// signal, simulated exactly as an un-upgraded console produces it: the server
+// ignores the unknown "capabilities" key (Go's decoder does this by default),
+// stores a manifest declaring nothing, and answers 201 with no echo. That
+// manifest is the instruction to DELETE the drop-ins on every box — so a 201
+// here has to be a hard failure at the terminal, naming the fix, rather than a
+// success the operator then promotes.
+func TestAPISessionShipRefusesAConsoleThatDropsCapabilities(t *testing.T) {
+	ts := shipEchoServer(t, `{"result":"shipped","version":"1.2.3","artifacts":{}}`)
+	defer ts.Close()
+
+	s := newTestSession(ts.URL)
+	_, err := s.ship(context.Background(), apiAcct{Seg: "acct"}, "app", "1.2.3", "binary", shipTestArtifact(t), shipTestCaps(t))
+	if err == nil {
+		t.Fatal("a console that echoed no capability block was accepted — that is an old console silently dropping the declaration")
+	}
+	if !strings.Contains(err.Error(), "update the console binary") {
+		t.Errorf("refusal does not name the fix: %v", err)
+	}
+}
+
+// TestAPISessionShipRefusesADifferentCapabilitiesEcho: a console that
+// understood the key but stored something else. The STORED block is what boxes
+// converge onto, so a mismatch is refused too, and the message shows both —
+// there is no version of this where the CLI's copy is the one that matters.
+func TestAPISessionShipRefusesADifferentCapabilitiesEcho(t *testing.T) {
+	ts := shipEchoServer(t, `{"result":"shipped","version":"1.2.3","capabilities":{"v":1,"daemon":true}}`)
+	defer ts.Close()
+
+	s := newTestSession(ts.URL)
+	_, err := s.ship(context.Background(), apiAcct{Seg: "acct"}, "app", "1.2.3", "binary", shipTestArtifact(t), shipTestCaps(t))
+	if err == nil {
+		t.Fatal("a console that stored a DIFFERENT capability block was accepted")
+	}
+	for _, want := range []string{"differs", "port", "must not be promoted"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("refusal %q does not mention %q", err, want)
+		}
+	}
+}
+
+// TestAPISessionShipWithoutCapabilitiesNeedsNoEcho: the fleet's ordinary ship
+// sends no block and must not start demanding one back. An echo check that
+// forgot to be conditional would refuse every ship the fleet does today.
+func TestAPISessionShipWithoutCapabilitiesNeedsNoEcho(t *testing.T) {
+	ts := shipEchoServer(t, `{"result":"shipped","version":"1.2.3","artifacts":{}}`)
+	defer ts.Close()
+
+	s := newTestSession(ts.URL)
+	if _, err := s.ship(context.Background(), apiAcct{Seg: "acct"}, "app", "1.2.3", "binary", shipTestArtifact(t), nil); err != nil {
+		t.Fatalf("ship without -capabilities must not require an echo: %v", err)
+	}
 }
 
 // ---- Task 6: carlos ledger — apiSession methods and the CLI verbs --------

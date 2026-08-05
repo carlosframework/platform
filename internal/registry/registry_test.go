@@ -1,8 +1,10 @@
 package registry
 
 import (
+	"database/sql"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -52,6 +54,12 @@ func TestListSeesOtherHandlesCommits(t *testing.T) {
 	}
 }
 
+// TestUpsertRoundTripsAllColumns is the column-shift canary: routeCols,
+// scanRoute's destination list, Upsert's placeholder row and Upsert's
+// argument list are four hand-maintained lists that must agree, and a
+// miscount among them is a silent shift (a grant landing in created_at)
+// rather than an error. Every column carries a DISTINCT value here on
+// purpose — two columns sharing a value would let a swap pass.
 func TestUpsertRoundTripsAllColumns(t *testing.T) {
 	reg, err := Open(filepath.Join(t.TempDir(), "registry.db"))
 	if err != nil {
@@ -63,8 +71,8 @@ func TestUpsertRoundTripsAllColumns(t *testing.T) {
 		Status: "ready", LastError: "prior fail",
 		DBPath: "/data/b.db", Version: "abc1234", PrevVersion: "def5678",
 		App: "kass", Pool: "shared", Region: "ie", Channel: "stable",
-		Environment: "demo",
-		Hibernate:   true, Canary: true, Replication: "batched",
+		Environment: "demo", Caps: "host-role,port:25",
+		Hibernate: true, Canary: true, Replication: "batched",
 		NextDue: 4200, Backing: BackingUnit, CreatedAt: 1700000000,
 	}
 	if err := reg.Upsert(want); err != nil {
@@ -789,6 +797,277 @@ func TestUpsertPreservesAnExistingEnvironmentBinding(t *testing.T) {
 	}
 	if got.Environment != "" {
 		t.Fatalf("Environment = %q after an explicit clear, want it cleared", got.Environment)
+	}
+}
+
+// A registry file written BEFORE the caps column existed must still open, and
+// its rows must read as "nothing granted" — the additive-migration contract
+// applied to the column that decides whether a unit gets box authority. The
+// pre-change file is simulated by dropping the column from a fresh registry
+// and writing a row through raw SQL, which is exactly the shape an older
+// binary left behind.
+func TestPreCapsRegistryOpensAndReadsUngranted(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "registry.db")
+	reg, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	old, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := old.Exec(`ALTER TABLE routes DROP COLUMN caps`); err != nil {
+		t.Fatalf("simulate a pre-caps registry: %v", err)
+	}
+	if _, err := old.Exec(`INSERT INTO routes (host, kind, status, created_at)
+VALUES ('legacy.example.com', 'instance', 'ready', 1700000000)`); err != nil {
+		t.Fatal(err)
+	}
+	if err := old.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	reg, err = Open(path)
+	if err != nil {
+		t.Fatalf("a pre-caps registry must still open: %v", err)
+	}
+	got, err := reg.Get("legacy.example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got == nil {
+		t.Fatal("the pre-existing row vanished across the migration")
+	}
+	if got.Caps != "" {
+		t.Fatalf("Caps = %q on a row written before the column existed, want %q — a migrated row must mean 'nothing granted'", got.Caps, "")
+	}
+	if got.Host != "legacy.example.com" || got.Kind != "instance" || got.CreatedAt != 1700000000 {
+		t.Fatalf("the migrated row shifted columns: %+v", *got)
+	}
+	// And the new column is writable on that same row.
+	if err := reg.SetCaps("legacy.example.com", "", "port:25"); err != nil {
+		t.Fatal(err)
+	}
+	got, err = reg.Get("legacy.example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Caps != "port:25" {
+		t.Fatalf("Caps = %q after SetCaps on a migrated row", got.Caps)
+	}
+}
+
+// SetCaps is narrow (it touches no other column) and refuses an unknown host
+// rather than silently doing nothing — `carlos route -grant` is a hostname a
+// human types, and a typo that reports success while granting nothing is the
+// worst possible outcome for this particular column.
+func TestSetCapsIsNarrowAndErrorsOnAnUnknownHost(t *testing.T) {
+	reg, err := Open(filepath.Join(t.TempDir(), "registry.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := Route{
+		Host: "keymail.dev", Kind: "instance", App: "keymail", Backing: BackingUnit,
+		Channel: "canary/keymail", Environment: "prod", Version: "abc1234",
+		Status: "ready", NextDue: 99, DBPath: "/var/lib/carlos-app/keymail.dev/registry.db",
+	}
+	if err := reg.Upsert(base); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.SetCaps("keymail.dev", "", "port:25"); err != nil {
+		t.Fatal(err)
+	}
+	got, err := reg.Get("keymail.dev")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := base
+	want.Caps = "port:25"
+	want.CreatedAt = got.CreatedAt
+	if *got != want {
+		t.Fatalf("SetCaps was not narrow:\n got  %+v\n want %+v", *got, want)
+	}
+	if err := reg.SetCaps("nope.example.com", "", "port:25"); err == nil {
+		t.Fatal("SetCaps on an unknown host must error, not silently write nothing")
+	}
+	// The compare-and-swap: a write built on a stale read refuses, naming the
+	// current value, instead of merging over a concurrent grant/revoke.
+	if err := reg.SetCaps("keymail.dev", "stale-read", "host-role"); err == nil {
+		t.Fatal("SetCaps with a stale prior value must refuse, not overwrite")
+	} else if !strings.Contains(err.Error(), "changed underneath") || !strings.Contains(err.Error(), "port:25") {
+		t.Fatalf("a lost race should name the condition and the current value, got: %v", err)
+	}
+}
+
+// SetDBPath is the converge pass's narrow stamp (it teaches ops.FleetDBs
+// where a platform-replicated app's databases live), with the same
+// unknown-host contract.
+func TestSetDBPathIsNarrowAndErrorsOnAnUnknownHost(t *testing.T) {
+	reg, err := Open(filepath.Join(t.TempDir(), "registry.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := Route{
+		Host: "console.example.com", Kind: "instance", App: "console",
+		Backing: BackingUnit, Channel: "canary/console", Status: "ready",
+	}
+	if err := reg.Upsert(base); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.SetCaps("console.example.com", "", "host-role"); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.SetDBPath("console.example.com", "", "/var/lib/carlos-app/console.example.com/console.db"); err != nil {
+		t.Fatal(err)
+	}
+	got, err := reg.Get("console.example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := base
+	want.Caps = "host-role"
+	want.DBPath = "/var/lib/carlos-app/console.example.com/console.db"
+	want.CreatedAt = got.CreatedAt
+	if *got != want {
+		t.Fatalf("SetDBPath was not narrow:\n got  %+v\n want %+v", *got, want)
+	}
+	if err := reg.SetDBPath("nope.example.com", "", "/x"); err == nil {
+		t.Fatal("SetDBPath on an unknown host must error")
+	}
+	// Compare-and-swap, like SetCaps: the hourly pass decided to write
+	// BECAUSE of the value it read, so a value that moved underneath it is a
+	// refusal naming the current one — never a blind overwrite of a path
+	// somebody else just set, which decides which file gets replicated.
+	if err := reg.SetDBPath("console.example.com", "/data/stale.db", "/var/lib/carlos-app/console.example.com/other.db"); err == nil {
+		t.Fatal("SetDBPath with a stale prior value must refuse, not overwrite")
+	} else if !strings.Contains(err.Error(), "changed underneath") || !strings.Contains(err.Error(), "console.db") {
+		t.Fatalf("a lost race should name the condition and the current value, got: %v", err)
+	}
+}
+
+// SetBacking is the migration door (app-capabilities design §5b/§5c): it
+// moves a route between an exec child of the agent and a carlos-app@<host>
+// unit, in both directions, narrowly — every other column of the row is
+// untouched, so a stamp mid-migration cannot lose a grant or a version.
+func TestSetBackingIsNarrowAndReversible(t *testing.T) {
+	reg, err := Open(filepath.Join(t.TempDir(), "registry.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := Route{Host: "console.example.com", Kind: "instance", App: "console", Channel: "canary/console", Status: "ready", DBPath: "/data/console.db"}
+	if err := reg.Upsert(base); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.SetBacking("console.example.com", BackingUnit); err != nil {
+		t.Fatal(err)
+	}
+	got, err := reg.Get("console.example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := base
+	want.Backing = BackingUnit
+	want.CreatedAt = got.CreatedAt
+	if *got != want {
+		t.Fatalf("SetBacking was not narrow:\n got  %+v\n want %+v", *got, want)
+	}
+	// Reversible: the migration's rollback step is the same verb, back.
+	if err := reg.SetBacking("console.example.com", ""); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := reg.Get("console.example.com"); err != nil {
+		t.Fatal(err)
+	} else if got.Backing != "" {
+		t.Fatalf("backing = %q, want it back to the exec child", got.Backing)
+	}
+	if err := reg.SetBacking("nope.example.com", BackingUnit); err == nil {
+		t.Fatal("SetBacking on an unknown host must error")
+	}
+}
+
+// The named finding, as a test: `carlos add` re-runs and the domains
+// reconciler re-mints, and neither knows anything about grants. A plain
+// excluded.caps would silently REVOKE port:25 on a re-add — a capability
+// disappearing hours later, on the next converge pass, with nothing in the
+// operator's shell history connecting the two.
+func TestUpsertPreservesAnExistingGrant(t *testing.T) {
+	reg, err := Open(filepath.Join(t.TempDir(), "registry.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := Route{Host: "keymail.dev", Kind: "instance", App: "keymail", Backing: BackingUnit, Status: "ready"}
+	if err := reg.Upsert(base); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.SetCaps("keymail.dev", "", "host-role,port:25"); err != nil {
+		t.Fatal(err)
+	}
+	// The re-add / the re-mint: same row, no grants in hand.
+	if err := reg.Upsert(base); err != nil {
+		t.Fatal(err)
+	}
+	got, err := reg.Get("keymail.dev")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Caps != "host-role,port:25" {
+		t.Fatalf("Caps = %q after a re-Upsert, want the grant preserved", got.Caps)
+	}
+	// Preservation is a floor, not a freeze: an explicit non-empty value from
+	// a caller that genuinely knows the grants still wins.
+	base.Caps = "port:25"
+	if err := reg.Upsert(base); err != nil {
+		t.Fatal(err)
+	}
+	got, err = reg.Get("keymail.dev")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Caps != "port:25" {
+		t.Fatalf("Caps = %q, want an explicit Upsert value to win", got.Caps)
+	}
+	// Revoking to nothing has exactly one door, and it is not Upsert.
+	if err := reg.SetCaps("keymail.dev", "port:25", ""); err != nil {
+		t.Fatal(err)
+	}
+	got, err = reg.Get("keymail.dev")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Caps != "" {
+		t.Fatalf("Caps = %q after an explicit revoke-to-empty, want it cleared", got.Caps)
+	}
+}
+
+// A grant changes unit shape, not routing: the edge has no reason to reload
+// for one, so the fingerprint must NOT move when caps does. (The inverse is
+// pinned by TestFingerprintChangesOnWrite for the columns that do matter.)
+func TestFingerprintIgnoresAGrant(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "registry.db")
+	reg, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.Upsert(Route{Host: "keymail.dev", Kind: "instance", App: "keymail", Backing: BackingUnit}); err != nil {
+		t.Fatal(err)
+	}
+	before, err := reg.Fingerprint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.SetCaps("keymail.dev", "", "host-role,port:25"); err != nil {
+		t.Fatal(err)
+	}
+	after, err := reg.Fingerprint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after != before {
+		t.Fatalf("Fingerprint moved on a grant (%s -> %s) — the edge would reload for a change that does not touch routing", before, after)
 	}
 }
 
