@@ -6,6 +6,11 @@
 # the deployment bucket plus ITS OWN region's data bucket and nothing else.
 # A wrong-region host fails loudly at the IAM layer, same property as every
 # cloud host.
+#
+# The data bucket follows the deployment-buckets convention for this class
+# of bucket (infra/modules/README.md, infra/modules/deployment-buckets/
+# main.tf): boxes are disposable, this bucket is not, hence versioning,
+# AES256 SSE, a full public-access block, and prevent_destroy.
 
 terraform {
   required_version = ">= 1.10"
@@ -19,6 +24,12 @@ terraform {
 
 resource "aws_s3_bucket" "data" {
   bucket = var.data_bucket_name
+  lifecycle { prevent_destroy = true }
+}
+
+resource "aws_s3_bucket_versioning" "data" {
+  bucket = aws_s3_bucket.data.id
+  versioning_configuration { status = "Enabled" }
 }
 
 resource "aws_s3_bucket_public_access_block" "data" {
@@ -27,6 +38,13 @@ resource "aws_s3_bucket_public_access_block" "data" {
   block_public_policy     = true
   ignore_public_acls      = true
   restrict_public_buckets = true
+}
+
+resource "aws_s3_bucket_server_side_encryption_configuration" "data" {
+  bucket = aws_s3_bucket.data.id
+  rule {
+    apply_server_side_encryption_by_default { sse_algorithm = "AES256" }
+  }
 }
 
 # The off-cloud host principal. No instance profile exists off EC2; this

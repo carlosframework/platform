@@ -19,3 +19,16 @@ actions (`GetObject`/`PutObject`/`DeleteObject`) scoped to the object ARNs,
 and bucket-level actions (`ListBucket`/`GetBucketLocation`) scoped to the
 bucket ARNs. If region-host's action list changes, this module's should
 change with it.
+
+The data bucket follows the same convention `deployment-buckets` uses for
+this class of bucket (see `infra/modules/README.md`): versioning, AES256
+SSE, a full public-access block, and `prevent_destroy`, hard-coded the same
+way `deployment-buckets` hard-codes it (tofu can't take a variable in a
+`lifecycle` block). Boxes are disposable; this bucket is not — parked
+instance state has no other recovery story. A demo region like `pi` that
+needs to go away entirely is not a `tofu destroy`: empty the bucket first
+(S3 refuses to delete a non-empty bucket regardless of `prevent_destroy`),
+then either comment out the `prevent_destroy` line for that one apply or
+`tofu state rm` the bucket before removing the module instance — the same
+manual override `deployment-buckets` requires, not a mechanism specific to
+this module.
