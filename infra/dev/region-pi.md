@@ -16,7 +16,7 @@ Follow infra/remote-host.md with these dev-platform values:
         source                = "git::https://github.com/carlosframework/platform.git//infra/modules/region-remote-host"
         region_code           = "pi"
         data_bucket_name      = "carlos-dev-pi-640012953448"
-        deployment_bucket_arn = <dev deployment bucket ARN>
+        deployment_bucket_arn = "arn:aws:s3:::carlos-dev-640012953448"
       }
   Apply from the platform-infrastructure checkout (operator step — the
   root module is not in this repo).
@@ -37,7 +37,19 @@ Follow infra/remote-host.md with these dev-platform values:
   shows UNREACHABLE in the fleet view and `carlos status -live`; instances
   resume when it re-dials. This is the approved demo posture.
 
-Seeding: scripts/seed-pi-demo.sh (batches of ≤10/day — console limiter).
+Seeding: scripts/seed-pi-demo.sh (batches of ≤10/day — console limiter;
+re-running an already-seeded batch is safe but not free, since the limiter
+counts attempts, not successes, so only re-run a batch that actually
+failed). Requires:
+
+- `CARLOS_PI_TUNNEL_NAME=pi-box` — the same channel name set as
+  `CARLOS_TUNNEL_NAME` on the Pi and matched in the dev edge's
+  `CARLOS_TUNNEL_CLIENTS=pi-box=<token>` entry above.
+- A carlos CLI build carrying PR #52's `apps create` verb — seeding is
+  blocked until #52 merges and a release ships.
+- App hostnames on dev resolve as `<app>.dev.carlosframework.com` — that's
+  what the script's echoed `<hostname-of-app>` means.
+
 Target: ≥5 resident + ≥50 parked.
 
 ## Demo acceptance (run these, tick them)

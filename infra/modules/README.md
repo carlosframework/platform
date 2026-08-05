@@ -78,6 +78,25 @@ only the fleet, with *no* bucket or parameter grants; statelessness is
 imposed, not promised). Generalise it only when a second deployment
 wants one.
 
+## region-remote-host
+
+What an off-cloud CARLOS host (a Raspberry Pi today, tito's hq box later)
+needs from AWS when there is no EC2 instance profile to lean on: a region
+data bucket plus a scoped IAM user + access key, limited to exactly the
+deployment bucket and this region's data bucket — the same
+wrong-region-fails-at-IAM residency property `region-host` gives cloud
+hosts. Two consumers: the dev Raspberry Pi (`region_code = "pi"`) and
+tito's hq box (`region_code = "hq"`, later); the module is reusable as-is
+for both.
+
+| Variable | Description |
+|---|---|
+| `region_code` | Short region code this host serves (e.g. `pi`, `hq`). |
+| `data_bucket_name` | Name of this region's data bucket (created here). |
+| `deployment_bucket_arn` | ARN of the existing deployment bucket the host reads releases/status from and writes heartbeats to. |
+
+Outputs: `bucket_name`, `access_key_id`, `secret_access_key` (sensitive).
+
 ## Self-hosting from your own repo
 
 A minimal root module — backend + providers + the two module blocks + a
