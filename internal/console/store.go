@@ -1,5 +1,5 @@
 // Package console is the platform console behind
-// https://platform.carlosframework.com: sign up / sign in with Keymail, see
+// https://dashboard.carloku.com: sign up / sign in with Keymail, see
 // your apps and their live platform state. Slice 1 is strictly READ-ONLY
 // against platform state — the console reads the registry and the release
 // bucket, and mutates nothing but its own little SQLite.
