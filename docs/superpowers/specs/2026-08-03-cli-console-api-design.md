@@ -140,9 +140,10 @@ notification this slice.
 
 ## §7 Out of scope (recorded, deliberate)
 
-- Claim/create-app via API — claim-proofing semantics stay in the browser
-  and box-side (migrated names need operator judgment, as tito's titogo
-  just demonstrated).
+- ~~Claim/create-app via API~~ — LIFTED 2026-08-04, see
+  `2026-08-04-cli-app-create-design.md`: the claim-proofing checks moved
+  into one shared method both doors call, and the API door got its own
+  10-per-address-per-day budget.
 - `-hotfix`, `carlos route/add/remove/instances`, env/secrets verbs —
   operator/box territory or future slices (moved in-scope by
   2026-08-04-config-console-api-design.md — issues #43/#44).
