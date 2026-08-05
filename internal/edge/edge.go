@@ -315,6 +315,23 @@ func (e *Edge) Reload() error {
 		}
 		m[t.Host] = upstream{proxy: proxy, route: t, hibernating: hib}
 	}
+	// Fleet channel auth: registry-backed, so this refreshes on the SAME poll
+	// that rebuilds routes — Task 1's Fingerprint moves on every fleet
+	// mutation (including token rotation), and the edge's existing 2s
+	// Watch->Reload loop (below, Watch) is the whole convergence bound for a
+	// rotated or detached box. No hub configured (e.tunnels == nil, the vast
+	// majority of boxes today) means no fleet channels either — same
+	// nil-means-disabled convention as act/cache/staticStore. Errors here
+	// abort the WHOLE reload (routes included), matching e.reg.List() above:
+	// a transient registry read failure must leave both tables exactly as
+	// they were, not blank out fleet auth while routes move on.
+	if e.tunnels != nil {
+		auth, err := e.reg.FleetChannelAuth()
+		if err != nil {
+			return err
+		}
+		e.tunnels.SetDynamicAuth(auth)
+	}
 	e.upstreams.Store(&m)
 	// Reconcile the activator with the new route set: a host un-flagged (or
 	// removed) since the last reload may still have a live child holding its
@@ -1176,19 +1193,29 @@ func enableStaticFromEnv(e *Edge, dataDir string) error {
 }
 
 // enableTunnelsFromEnv arms the reverse-channel hub when the environment
-// names a reserved hostname (CARLOS_TUNNEL_HOST) and its authorized clients
-// (CARLOS_TUNNEL_CLIENTS, "name=token[,name=token]"). No CARLOS_TUNNEL_HOST is
-// not an error: the box simply serves no tunnels, and routes with Tunnel set
-// keep whatever local backend they have (Reload's tunnel case is guarded on
-// the hub). A host WITH no usable clients IS an error — it would open a
-// registration endpoint no one can ever authenticate against, which reads
-// like a working tunnel edge right up until a host tries to dial it.
+// names a reserved hostname (CARLOS_TUNNEL_HOST); CARLOS_TUNNEL_CLIENTS
+// ("name=token[,name=token]") names its STATIC authorized clients, which may
+// legitimately be empty. No CARLOS_TUNNEL_HOST is not an error: the box
+// simply serves no tunnels at all, and routes with Tunnel set keep whatever
+// local backend they have (Reload's tunnel case is guarded on the hub) — no
+// fleet channels either, since those need a hub to land on just as much as a
+// static client does.
 //
-// Channel names are validated here, at the only place a name enters the
+// A host with no static clients configured IS still valid, unlike before
+// fleet channels existed: the hub also serves customer-fleet boxes, whose
+// credentials come from the registry (Reload -> SetDynamicAuth), not this
+// env var — a box that only ever hosts fleet channels legitimately runs with
+// CARLOS_TUNNEL_CLIENTS unset. The registration endpoint this arms is not
+// "no one can ever authenticate against" in that case; it is "no STATIC
+// client can," which the operator chose on purpose.
+//
+// Static channel names are validated here, at the only place one enters the
 // process from config: a name the CLI would refuse (registry.ValidTunnelName,
 // what `carlos route -tunnel` enforces) can never match a route's Tunnel
 // column, so such a client would authenticate, connect, and silently carry no
-// traffic at all. Fail the boot instead, naming the entry.
+// traffic at all. Fail the boot instead, naming the entry. Dynamic (fleet)
+// channel names are validated separately, at the registry writer
+// (AddFleetBox) — they are never parsed from this env var.
 func enableTunnelsFromEnv(e *Edge) error {
 	host := os.Getenv("CARLOS_TUNNEL_HOST")
 	if host == "" {
@@ -1198,9 +1225,6 @@ func enableTunnelsFromEnv(e *Edge) error {
 	if err != nil {
 		return err
 	}
-	if len(clients) == 0 {
-		return fmt.Errorf("CARLOS_TUNNEL_HOST=%s set but CARLOS_TUNNEL_CLIENTS is empty", host)
-	}
 	for _, name := range slices.Sorted(maps.Keys(clients)) {
 		if !registry.ValidTunnelName(name) {
 			return fmt.Errorf("CARLOS_TUNNEL_CLIENTS: %q is not a valid tunnel name — want [a-z0-9-]{1,32}, and it must match a route's -tunnel to carry anything", name)
@@ -1208,11 +1232,12 @@ func enableTunnelsFromEnv(e *Edge) error {
 	}
 	e.EnableTunnels(NewTunnelHub(host, clients))
 	// Rebuild the route table so tunnel-backed routes that were skipped (or
-	// left on their old socket/addr) by the startup reload pick up the hub.
+	// left on their old socket/addr) by the startup reload pick up the hub,
+	// and so fleet channel auth (SetDynamicAuth) gets its first load.
 	if err := e.Reload(); err != nil {
 		return fmt.Errorf("reload after EnableTunnels: %w", err)
 	}
-	log.Printf("edge: tunnel hub armed on %s (%d client(s))", host, len(clients))
+	log.Printf("edge: tunnel hub armed on %s (%d static client(s))", host, len(clients))
 	return nil
 }
 

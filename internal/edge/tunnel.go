@@ -10,7 +10,9 @@ package edge
 
 import (
 	"context"
+	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/hex"
 	"fmt"
 	"log"
 	"net"
@@ -54,9 +56,17 @@ type tunnelConn struct {
 
 type TunnelHub struct {
 	host    string            // reserved hostname this hub answers on
-	clients map[string]string // channel name -> bearer token
+	clients map[string]string // channel name -> bearer token (static env config, plaintext)
 	mu      sync.Mutex
 	conns   map[string]*tunnelConn
+	// dynamicAuth is the second, registry-backed credential source: channel
+	// "<fleet>/<label>" -> sha256 hex of its bearer token. Guarded by mu
+	// alongside conns since SetDynamicAuth's rotation path (below) touches
+	// both. Static clients keep authenticating by plaintext compare,
+	// unchanged; this is consulted only when a name misses h.clients, which
+	// is always true for a dynamic name — ValidTunnelName-checked static
+	// names never contain "/".
+	dynamicAuth map[string]string
 }
 
 func NewTunnelHub(host string, clients map[string]string) *TunnelHub {
@@ -103,7 +113,29 @@ func (h *TunnelHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// An empty configured token never authenticates anything: parseTunnelClients
 	// rejects one, and a hub built some other way must not turn a blank config
 	// value into a channel that answers to "Authorization: Bearer ".
-	if name == "" || !ok || want == "" || !hasBearer || subtle.ConstantTimeCompare([]byte(token), []byte(want)) != 1 {
+	authOK := name != "" && ok && want != "" && hasBearer &&
+		subtle.ConstantTimeCompare([]byte(token), []byte(want)) == 1
+	// Second credential source: a name that misses the static map (every
+	// "<fleet>/<label>" dynamic channel does, since ValidTunnelName-checked
+	// static names never contain "/") falls through to the registry-backed
+	// set SetDynamicAuth maintains. The presented token is never compared in
+	// the clear here — only its sha256 hex is, against the stored hash — so
+	// a leaked auth log or memory dump of this table never yields a usable
+	// bearer token. Folded into the SAME authOK the static path feeds, so
+	// there is exactly one 401 below regardless of which source (or neither)
+	// missed; a caller cannot distinguish "wrong static token" from "unknown
+	// dynamic channel" from "wrong dynamic token" by response shape.
+	if !authOK && name != "" && hasBearer {
+		h.mu.Lock()
+		wantHash, dynOK := h.dynamicAuth[name]
+		h.mu.Unlock()
+		if dynOK && wantHash != "" {
+			sum := sha256.Sum256([]byte(token))
+			gotHash := hex.EncodeToString(sum[:])
+			authOK = subtle.ConstantTimeCompare([]byte(gotHash), []byte(wantHash)) == 1
+		}
+	}
+	if !authOK {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
@@ -186,6 +218,55 @@ func (h *TunnelHub) pingLoop(name string, cc *http2.ClientConn, raw net.Conn) {
 			return
 		}
 	}
+}
+
+// SetDynamicAuth replaces the entire registry-backed credential set —
+// channel "<fleet>/<label>" -> sha256 hex of its bearer token — with auth.
+// The whole-map REPLACE (not an incremental merge) is what makes a rotated
+// or detached box stop authenticating the instant this returns: the next
+// ServeHTTP call for a vanished name simply misses the map. Called by
+// Edge.Reload on every registry poll (edge.go), so this is the whole
+// rotate/detach convergence path — no separate polling of its own.
+//
+// A name present in the OLD set but missing from auth has just been
+// revoked; any conn already established under its (now-invalid) token must
+// be torn down too, or an already-authenticated h2 session would keep
+// carrying traffic past the revocation until its next failed ping
+// (tunnelPingEvery, up to 15s) instead of closing on this call. CloseChannel
+// is called for each such name AFTER the map swap, so the swap (which
+// blocks any NEW dial with the old token) always lands first.
+func (h *TunnelHub) SetDynamicAuth(auth map[string]string) {
+	h.mu.Lock()
+	old := h.dynamicAuth
+	h.dynamicAuth = auth
+	h.mu.Unlock()
+	for name := range old {
+		if _, stillAuthorized := auth[name]; !stillAuthorized {
+			h.CloseChannel(name)
+		}
+	}
+}
+
+// CloseChannel force-closes and unregisters name's live conn, if any — the
+// detach/rotate path (SetDynamicAuth above), also usable directly. Mirrors
+// pingLoop's delete-if-still-live guard: the raw conn is closed OUTSIDE the
+// lock (Close can block briefly on the wire), then a second lock re-checks
+// that this exact conn is STILL the one registered before deleting it — a
+// re-register that has already replaced the entry in between must not have
+// ITS fresh conn deleted out from under it.
+func (h *TunnelHub) CloseChannel(name string) {
+	h.mu.Lock()
+	cur := h.conns[name]
+	h.mu.Unlock()
+	if cur == nil {
+		return
+	}
+	cur.raw.Close()
+	h.mu.Lock()
+	if c := h.conns[name]; c != nil && c.raw == cur.raw {
+		delete(h.conns, name)
+	}
+	h.mu.Unlock()
 }
 
 func (h *TunnelHub) conn(name string) *http2.ClientConn {
