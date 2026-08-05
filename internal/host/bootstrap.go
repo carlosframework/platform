@@ -26,7 +26,7 @@ import (
 // no separate files to copy. Ported from Eleven's deploy/systemd (renamed,
 // same hardening) and titogo's deploy/systemd (litestream + restore-verify).
 //
-//go:embed units/*.service units/*.timer units/*.socket
+//go:embed units/*.service units/*.timer units/*.socket units/*.path
 var unitsFS embed.FS
 
 // serviceUser is the unprivileged account the edge unit runs as; bootstrap
@@ -42,25 +42,30 @@ const serviceUser = "carlos"
 const tmpfilesConf = "d /run/carlos 0750 " + serviceUser + " " + serviceUser + " -\n" +
 	"d /run/carlos/apps 0750 " + serviceUser + " " + serviceUser + " -\n"
 
-// enabledUnits are what a live bootstrap turns on: the always-on front door
-// and the hourly adoption timer. The litestream + restore-verify units install
+// enabledUnits are what a live bootstrap turns on: the always-on front door,
+// the hourly adoption timer, and the path unit that lets the agent ask for an
+// adoption pass NOW (carlos-adopt.path — the unit-backed half of config fast
+// convergence, issue #44). The litestream + restore-verify units install
 // everywhere but stay inert until an operator stages /data/litestream.env and
 // generates /etc/litestream.yml (`carlos ops litestream`) — a box with no
 // replication bucket is unaffected.
-var enabledUnits = []string{"carlos-edge.service", "carlos-adopt.timer"}
+var enabledUnits = []string{"carlos-edge.service", "carlos-adopt.timer", "carlos-adopt.path"}
 
 // systemctlPlan is the exact systemctl sequence a live bootstrap runs — and
 // the same sequence a staging run (-root <dir>) PRINTS instead of running, so
 // the two can never drift into describing different behaviour.
 //
-// Timers get an explicit `start` after the `enable`, and that line is the
-// point of this function: `systemctl enable` writes a .wants symlink and
-// stops there, which arms the timer at the NEXT boot and not a moment sooner.
-// carlos-adopt.timer sat enabled-but-inactive on the flagship for weeks for
-// exactly this reason — symlink present, nothing rebooted, no release ever
-// adopted itself, every deploy silently needing a hand-run adoption pass. A
-// re-run is harmless: starting an already-running timer is a no-op, which
-// keeps bootstrap idempotent.
+// Timers and path units get an explicit `start` after the `enable`, and that
+// line is the point of this function: `systemctl enable` writes a .wants
+// symlink and stops there, which arms the unit at the NEXT boot and not a
+// moment sooner. carlos-adopt.timer sat enabled-but-inactive on the flagship
+// for weeks for exactly this reason — symlink present, nothing rebooted, no
+// release ever adopted itself, every deploy silently needing a hand-run
+// adoption pass. A path unit fails the same way and just as quietly: an
+// unstarted carlos-adopt.path watches nothing, so the agent's config-sync
+// marker lands in a file no one is reading. A re-run is harmless: starting an
+// already-running timer or path unit is a no-op, which keeps bootstrap
+// idempotent.
 //
 // Services are deliberately NOT started. carlos-edge needs its binary at
 // /opt/carlos/carlos and /etc/carlos/host.env staged first — neither of which
@@ -73,14 +78,14 @@ func systemctlPlan(units []string) [][]string {
 		{"daemon-reload"},
 		append([]string{"enable"}, units...),
 	}
-	var timers []string
+	var armed []string
 	for _, u := range units {
-		if strings.HasSuffix(u, ".timer") {
-			timers = append(timers, u)
+		if strings.HasSuffix(u, ".timer") || strings.HasSuffix(u, ".path") {
+			armed = append(armed, u)
 		}
 	}
-	if len(timers) > 0 {
-		plan = append(plan, append([]string{"start"}, timers...))
+	if len(armed) > 0 {
+		plan = append(plan, append([]string{"start"}, armed...))
 	}
 	return plan
 }
@@ -89,10 +94,49 @@ func systemctlPlan(units []string) [][]string {
 func RunBootstrap(args []string) {
 	fs := flag.NewFlagSet("bootstrap", flag.ExitOnError)
 	root := fs.String("root", "/", "install root; a staging dir writes files only (no user creation, no systemctl)")
+	offcloud := fs.Bool("offcloud", false, "off-cloud box: require a staged 0600 credentials file instead of an EC2 instance profile")
 	_ = fs.Parse(args)
+	if *offcloud {
+		if err := bootstrapOffcloud(*root); err != nil {
+			log.Fatalf("bootstrap: %v", err)
+		}
+		return
+	}
 	if err := bootstrap(*root); err != nil {
 		log.Fatalf("bootstrap: %v", err)
 	}
+}
+
+// bootstrapOffcloud is bootstrap for a box with no EC2 instance profile
+// (issue #53 point 4): identical structural work, plus the credential
+// preconditions — a staged 0600 credentials file scoped (at IAM) to the
+// deployment bucket + this host's own region bucket and nothing else, so
+// wrong-region-fails-at-IAM holds off-cloud too. The flag is explicit; no
+// IMDS sniffing (the agent's one IMDS probe is already gated for non-EC2).
+//
+// The credential check runs BEFORE any system mutation: a failed precondition
+// leaves the box untouched, same as a failed bootstrap() would.
+func bootstrapOffcloud(root string) error {
+	cred := filepath.Join(root, "etc", "carlos", "credentials")
+	fi, err := os.Stat(cred)
+	if err != nil {
+		return fmt.Errorf("offcloud: stage the scoped credentials file first: %s (0600, see infra/remote-host.md): %w", cred, err)
+	}
+	if fi.Mode().Perm() != 0o600 {
+		return fmt.Errorf("offcloud: %s must be mode 0600, is %o", cred, fi.Mode().Perm())
+	}
+	if err := bootstrap(root); err != nil {
+		return err
+	}
+	// Ownership is a live-box-only step, same as ensureServiceUser/chownToService
+	// in bootstrap() above — a staging root has no service user to chown to.
+	if filepath.Clean(root) == "/" {
+		if err := chownToService(cred); err != nil { // same helper the data dirs use
+			return err
+		}
+	}
+	fmt.Printf("offcloud bootstrap complete.\n  ensure /etc/carlos/host.env sets:\n    AWS_SHARED_CREDENTIALS_FILE=/etc/carlos/credentials\n  then stage /opt/carlos/carlos and start carlos-edge.service (see infra/remote-host.md)\n")
+	return nil
 }
 
 // bootstrap provisions (or re-converges) a box under root: units into
@@ -194,7 +238,7 @@ func bootstrap(root string) error {
 			return err
 		}
 	}
-	fmt.Printf("bootstrap: units installed, %s enabled (timers armed, not just symlinked)\n", strings.Join(enabledUnits, " + "))
+	fmt.Printf("bootstrap: units installed, %s enabled (timers and path units armed, not just symlinked)\n", strings.Join(enabledUnits, " + "))
 	fmt.Println("  next: copy the carlos binary to /opt/carlos/carlos, stage /etc/carlos/host.env, then: systemctl start carlos-edge")
 	return nil
 }

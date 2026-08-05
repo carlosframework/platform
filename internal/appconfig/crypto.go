@@ -144,6 +144,37 @@ func Open(priv *ecdh.PrivateKey, envelopeB64 string) ([]byte, error) {
 	return plaintext, nil
 }
 
+// CheckEnvelope structurally validates a sealed envelope WITHOUT any key
+// material: it base64 decodes, the ephemeral point parses, and there is room
+// for a nonce and a GCM tag. The console door runs this at SET time for the
+// same reason applyAt runs ValidVarValue then — a garbage envelope accepted
+// now would stall the app's WHOLE config at render time, hours later, on
+// every host, and out of sight of whoever pasted it.
+//
+// It cannot prove decryptability: only the box holding CARLOS_SECRETS_KEY
+// can do that, and by design the console never holds it. What it proves is
+// the shape Open would not reject outright — the cheap half of Open's own
+// preamble, minus the ECDH. Errors name the defect and NEVER echo the
+// envelope: it is someone's ciphertext, and this function's callers put its
+// error text into HTTP responses and logs.
+func CheckEnvelope(envelopeB64 string) error {
+	raw, err := base64.StdEncoding.DecodeString(envelopeB64)
+	if err != nil {
+		return errors.New("envelope is not valid base64")
+	}
+	// 16: the GCM tag, which is present even for empty plaintext — so this
+	// is the length of the shortest envelope Seal can produce, not an
+	// arbitrary floor.
+	const minLen = ephLen + nonceLen + 16
+	if len(raw) < minLen {
+		return fmt.Errorf("envelope too short (%d bytes, want at least %d)", len(raw), minLen)
+	}
+	if _, err := ecdh.P256().NewPublicKey(raw[:ephLen]); err != nil {
+		return errors.New("envelope has no valid ephemeral key")
+	}
+	return nil
+}
+
 // gcmFor derives the AES-256-GCM cipher an ECDH shared secret drives.
 func gcmFor(shared []byte) (cipher.AEAD, error) {
 	r := hkdf.New(sha256.New, shared, nil, []byte(hkdfInfo))

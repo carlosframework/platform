@@ -66,3 +66,13 @@ variable "ami_owner" {
   type        = string
   default     = "136693071363" # Debian
 }
+
+variable "route53_zone_ids" {
+  description = "Hosted-zone IDs the host may write ACME DNS-01 challenge records into (wildcard certs, CARLOS_DNS_PROVIDER=route53). Empty = no Route53 access."
+  type        = list(string)
+  default     = []
+  validation {
+    condition     = alltrue([for z in var.route53_zone_ids : can(regex("^Z[A-Z0-9]+$", z))])
+    error_message = "route53_zone_ids entries must be bare hosted-zone ids (Z...), not /hostedzone/-prefixed paths or wildcards."
+  }
+}

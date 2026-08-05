@@ -31,6 +31,7 @@
 //     recommended but stays the operator's unchecked call, and a route
 //     added without it is silently replicated by nobody. See
 //     ops.FleetDBs's own doc comment for the mechanics.
+//
 //   - There is no lease to trade: the unit exists on exactly one box (its
 //     state dir is that box's disk) and the box replicator never hands
 //     ownership off, so wake/sleep is not a writer handoff. When unit
@@ -108,10 +109,19 @@ func (b *UnitBackend) Acquire(context.Context, registry.Route) (Lease, error) {
 	return unitLease{}, nil
 }
 
-// Restore is a no-op: the tenant's state dir persists on the box, and
-// disaster recovery is a litestream restore run by the operator as root —
-// the agent can't touch a DynamicUser's 0700 state dir either way.
-func (b *UnitBackend) Restore(context.Context, registry.Route) error { return nil }
+// Restore is a no-op, and NEVER fresh: the tenant's state dir persists on the
+// box and the agent can't even read it (a DynamicUser's 0700 dir), so it
+// cannot know whether a database exists in there — and "I can't tell" must
+// read as "not a first boot", because the alternative is running an app's
+// seed over its live data. Disaster recovery here is a litestream restore run
+// by the operator as root. A unit tenant that wants first-boot initialization
+// does it in its own unit (ExecStartPre), where the state dir is readable.
+func (b *UnitBackend) Restore(context.Context, registry.Route) (bool, error) { return false, nil }
+
+// Seed is unreachable for unit tenants (Restore never reports fresh) and is a
+// no-op for the same reason it has to be: the agent can neither read the
+// tenant's state dir nor run a process as its DynamicUser.
+func (b *UnitBackend) Seed(context.Context, registry.Route) error { return nil }
 
 // Start brings the unit up and holds until its upstream answers — the
 // health gate that makes the edge-mediated wake strictly better than bare
@@ -270,8 +280,11 @@ func (b *SplitBackend) pick(rt registry.Route) Backend {
 func (b *SplitBackend) Acquire(ctx context.Context, rt registry.Route) (Lease, error) {
 	return b.pick(rt).Acquire(ctx, rt)
 }
-func (b *SplitBackend) Restore(ctx context.Context, rt registry.Route) error {
+func (b *SplitBackend) Restore(ctx context.Context, rt registry.Route) (bool, error) {
 	return b.pick(rt).Restore(ctx, rt)
+}
+func (b *SplitBackend) Seed(ctx context.Context, rt registry.Route) error {
+	return b.pick(rt).Seed(ctx, rt)
 }
 func (b *SplitBackend) Start(ctx context.Context, rt registry.Route) (Proc, string, error) {
 	return b.pick(rt).Start(ctx, rt)

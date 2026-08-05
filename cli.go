@@ -19,13 +19,17 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 	"text/tabwriter"
 	"time"
 
 	"github.com/carlosframework/platform/internal/appconfig"
+	"github.com/carlosframework/platform/internal/caps"
 	"github.com/carlosframework/platform/internal/edge"
+	"github.com/carlosframework/platform/internal/host"
 	"github.com/carlosframework/platform/internal/ledger"
+	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/status"
@@ -91,10 +95,13 @@ func runAdd(args []string) {
 	if *socket == "" && *addr == "" && *kind == "instance" {
 		if *backing == registry.BackingUnit {
 			// The carlos-app@<host>.socket unit's path — enable that unit
-			// alongside this route (or use -addr for a TCP-only app).
+			// alongside this route (or use -addr for a TCP-only app). Not a
+			// provision.DefaultSocket concern: that helper names the
+			// exec-child convention, and a unit tenant's socket directory is
+			// a different (systemd-owned) tree entirely.
 			*socket = filepath.Join("/run/carlos/apps", host+".sock")
 		} else {
-			*socket = filepath.Join("/run/carlos", host+".sock")
+			*socket = provision.DefaultSocket(host)
 		}
 	}
 	// No DB default for unit tenants: their data lives in the unit's
@@ -106,7 +113,7 @@ func runAdd(args []string) {
 	// database path from this flag; leave it unset and that tenant's data
 	// is replicated by nobody.
 	if *dbPath == "" && *kind == "instance" && *backing != registry.BackingUnit {
-		*dbPath = filepath.Join(dataDir(), host+".db")
+		*dbPath = provision.DefaultDBPath(dataDir(), host)
 	}
 	// A hibernating unit tenant stops and starts with systemd, not the
 	// agent — box-wide litestream (root) is the ONLY thing that can
@@ -119,6 +126,24 @@ func runAdd(args []string) {
 	if *backing == registry.BackingUnit && *hibernate && *dbPath == "" {
 		log.Fatalf("add %s: -backing unit -hibernate requires -db <path> — the box-wide litestream unit can't find a unit tenant's database on its own (see ops.FleetDBs)", host)
 	}
+	account := resolveAccount(*reg, *acct, *acctID)
+	// A `daemon` route may not hibernate: the capability means the platform
+	// owns the process (enable, start, restart-on-adopt), and hibernation is
+	// the activator stopping the very process that declaration exists to keep
+	// up. Refused HERE when the comparison resolves — but, unlike `carlos
+	// route -hibernate`, an UNRESOLVABLE comparison proceeds silently: this
+	// verb runs at provision time on a box with no release pubkey, no
+	// deployment store, and often no release shipped yet, and refusing there
+	// would break provisioning. The authoritative refusal is the converge
+	// pass, which sees the manifest every hour on a box that has one.
+	if *hibernate {
+		store, pub := deploymentReadSeam()
+		daemon, note, proven := routeDaemonCheck(context.Background(), store, pub, account,
+			registry.Route{Host: host, App: *app, Channel: *channel})
+		if proven && daemon {
+			log.Fatalf("add %s: %s (%s)", host, daemonHibernateRefusal, note)
+		}
+	}
 	r, err := registry.Open(*reg)
 	if err != nil {
 		log.Fatal(err)
@@ -128,7 +153,7 @@ func runAdd(args []string) {
 	// unqualified keys, so an unmigrated app added here keeps working.
 	if err := r.Upsert(registry.Route{
 		Host: host, Slug: *slug, Kind: *kind, Socket: *socket, Addr: *addr,
-		App: *app, Account: resolveAccount(*reg, *acct, *acctID),
+		App: *app, Account: account,
 		Channel: *channel, Hibernate: *hibernate, StatusNamed: *statusNamed, Backing: *backing,
 		DBPath: *dbPath, Status: "ready",
 	}); err != nil {
@@ -156,6 +181,14 @@ func runRemove(args []string) {
 }
 
 func runInstances(args []string) {
+	// "enable" is the one subcommand this verb grows (Task 8); every other
+	// invocation is the bare listing form below, unchanged. Checked before
+	// the flagset below is even built, since "enable" is a positional word,
+	// not a flag, and must never reach fs.Parse.
+	if len(args) > 0 && args[0] == "enable" {
+		runInstancesEnable(args[1:])
+		return
+	}
 	fs := flag.NewFlagSet("instances", flag.ExitOnError)
 	reg := fs.String("registry", defaultRegistry(), "registry database")
 	fs.Parse(args)
@@ -217,7 +250,22 @@ func runInstances(args []string) {
 // back to the app's default bundle and needs no bucket check — there is
 // nothing to prove exists.
 //
-// When BOTH flags are given, both rails must resolve cleanly before EITHER
+// A third, independent axis, -tunnel, names the reverse channel a route is
+// bound to at the edge (registry.Route.Tunnel — backing for later work in
+// the remote-host-agent feature, issue #53). It is simpler than -environment
+// in one way and matches it in another: shape is checked the same way
+// (registry.ValidTunnelName, same [a-z0-9-]{1,32} pattern as
+// ValidEnvironmentName), but there is no bucket to check EXISTENCE against
+// (a tunnel only becomes real once a host-agent dials in under that name) —
+// and it is -host only, since there is no bulk sibling to SetTunnel, so -app
+// + -tunnel is refused outright rather than silently doing nothing. Same
+// "-tunnel -" clear sentinel and the same platformCanaryOwnedRow refusal as
+// -channel/-environment, for the same structural reason. It writes through
+// its own SetTunnel call, independent of the -channel/-environment switch
+// below — with only ever one candidate, there is no combined transaction for
+// it to join.
+//
+// When BOTH -channel and -environment are given, both rails must resolve cleanly before EITHER
 // axis writes: a single combined transaction (SetChannelsAndEnvironments)
 // commits both columns for every candidate together, so a combined move can
 // never leave a route repointed on one axis but not the other.
@@ -260,6 +308,23 @@ func runInstances(args []string) {
 // one — though doing so while it happens to sit on a canary/* channel does
 // make that canary's own `followed` check false, which mints a fresh canary
 // host next pass. Additive, not reverted, but worth knowing.)
+//
+// This verb also carries the three SINGLE-ROUTE axes, each of which stands
+// alone and short-circuits everything above (see runRouteGrant and
+// runRouteHibernate):
+//
+//	carlos route -host keymail.dev -grant port:25
+//	carlos route -host platform.carlosframework.com -grant host-role
+//	carlos route -host keymail.dev -revoke port:25
+//	carlos route -host keymail.dev -hibernate=false
+//
+// -grant/-revoke are the operator's door to the two operator-consented
+// capabilities (spec §2 "Grants"): a manifest DECLARES `ports`/`host_role`,
+// and nothing materializes until an operator has granted it on THIS box.
+// They require -host and never accept -app — grants are per route per box by
+// design, and a bulk grant is precisely the operation nobody should be able
+// to type by accident. -hibernate is here because a `daemon` route may not
+// hibernate, and that refusal belongs at the same door as the flag.
 func runRoute(args []string) {
 	fs := flag.NewFlagSet("route", flag.ExitOnError)
 	regPath := fs.String("registry", defaultRegistry(), "registry database")
@@ -270,23 +335,107 @@ func runRoute(args []string) {
 	channel := fs.String("channel", "", "release channel to subscribe the route(s) to")
 	environment := fs.String("environment", "",
 		`named config environment to bind the route(s) to (must already exist in the bucket); "-" clears to default`)
+	grant := fs.String("grant", "", "capability token to grant this route ON THIS BOX: port:<n> (privileged, never 22/80/443) | host-role")
+	revoke := fs.String("revoke", "", "capability token to revoke from this route on this box")
+	hibernate := fs.Bool("hibernate", false, "hibernate this route when idle; -hibernate=false stops it hibernating")
+	backing := fs.String("backing", "", `who owns this route's process: "unit" (a carlos-app@<host> systemd unit) | "" (an exec child of the agent)`)
+	tunnel := fs.String("tunnel", "",
+		`name of the reverse channel backing this route at the edge; "-" clears to a Socket/Addr-routed upstream (host only, no -app)`)
 	allowVersionChange := fs.Bool("allow-version-change", false,
 		"allow repointing to a channel that RESOLVES but holds a different version than the route currently serves "+
 			"(never overrides an unresolvable target, a bad signature, or a missing pubkey)")
 	dryRun := fs.Bool("dry-run", false, "run the full safety-rail check and print the plan, but write nothing")
 	fs.Parse(args)
+	// -hibernate has to be TRI-state: a plain flag.Bool cannot tell "the
+	// operator did not mention hibernation" from "the operator asked for
+	// -hibernate=false", and this verb must never flip a column nobody named.
+	// fs.Visit reports only the flags actually present on the command line,
+	// which keeps the operator's syntax the natural `-hibernate` /
+	// `-hibernate=false` rather than a quoted tri-state string.
+	// -backing is tri-state for the same reason, and more sharply: "" is a
+	// LEGAL VALUE of that column (an exec child), so a flag left unmentioned
+	// and a flag set to "" cannot be told apart by the value alone.
+	hibernateSet, backingSet := false, false
+	fs.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "hibernate":
+			hibernateSet = true
+		case "backing":
+			backingSet = true
+		}
+	})
 
-	const usage = "usage: carlos route -host <host> [-channel <channel>] [-environment <name>] [-registry <db>] [-allow-version-change] [-dry-run]\n" +
+	const usage = "usage: carlos route -host <host> [-channel <channel>] [-environment <name>] [-tunnel <name>] [-registry <db>] [-allow-version-change] [-dry-run]\n" +
 		"   or: carlos route -app <app> [-channel <channel>] [-environment <name>] [-account <sqid|name|all>] [-account-id <sqid>] [-registry <db>] [-allow-version-change] [-dry-run]\n" +
-		"       (-account-id names ONE account by sqid and supersedes -account, \"all\" included)"
+		"       (-account-id names ONE account by sqid and supersedes -account, \"all\" included; -tunnel is -host only)\n" +
+		"   or: carlos route -host <host> (-grant | -revoke) <port:n|host-role> [-registry <db>] [-dry-run]\n" +
+		"   or: carlos route -host <host> -hibernate[=false] [-registry <db>] [-dry-run]\n" +
+		`   or: carlos route -host <host> -backing <unit|""> [-registry <db>] [-dry-run]`
 	if *host == "" && *app == "" {
 		log.Fatal(usage)
 	}
 	if *host != "" && *app != "" {
 		log.Fatal("route: -host and -app are mutually exclusive — name the one route, or the app whose routes to move\n\n" + usage)
 	}
-	if *channel == "" && *environment == "" {
-		log.Fatal(`route: at least one of -channel or -environment is required. "" only means stable-by-default at route CREATION (carlos add) — ` +
+	// The three single-route axes. Each is ITS OWN operation: a grant change
+	// is not a repoint, and combining two would put two unrelated writes
+	// behind two unrelated rails in one command. -channel and -environment
+	// keep their existing combinability (one transaction, both rails resolved
+	// first); everything below stands alone.
+	if *grant != "" && *revoke != "" {
+		log.Fatal("route: -grant and -revoke are mutually exclusive — a grant and a revoke of the same route are two operations, and typing both leaves it ambiguous which one you meant to happen")
+	}
+	grantAxis := *grant != "" || *revoke != ""
+	// -backing is a single-route axis exactly like the other two, and it is
+	// held to the same exclusions (2026-08-03 review, I2). It was not, and
+	// each gap was a SILENT PARTIAL: the switch below runs grantAxis first,
+	// then hibernateSet, then -backing, so `-hibernate=false -backing unit`
+	// wrote the hibernate column and dropped the backing stamp on the floor
+	// without a word, and `-backing unit -channel canary/x` stamped the row
+	// and never repointed it. An operator who typed both wanted both; a
+	// command that does one of them and reports success is worse than one
+	// that refuses.
+	if grantAxis && hibernateSet {
+		log.Fatal("route: -grant/-revoke and -hibernate are mutually exclusive — run them as two commands, so each meets its own rail alone")
+	}
+	if backingSet && (grantAxis || hibernateSet) {
+		log.Fatal("route: -backing is mutually exclusive with -grant/-revoke and -hibernate — run them as two commands, so each meets its own rail alone. " +
+			"The order is not arbitrary either: -backing unit comes FIRST, because a grant onto a route that is not unit-backed is refused (it would materialize nothing)")
+	}
+	if (grantAxis || hibernateSet || backingSet) && (*channel != "" || *environment != "" || *tunnel != "") {
+		log.Fatal("route: -grant/-revoke/-hibernate/-backing cannot be combined with -channel, -environment or -tunnel — a capability grant and a repoint are different operations with different rails, and one command that did both would commit them together")
+	}
+	if (grantAxis || hibernateSet || backingSet) && *host == "" {
+		log.Fatal("route: -grant/-revoke/-hibernate/-backing require -host, never -app: grants and process backing are per route per box by design, and a bulk grant is precisely the operation nobody should be able to type by accident\n\n" + usage)
+	}
+	// The token is checked BEFORE the registry is opened for writing: a typo
+	// should cost nothing and reach nothing.
+	if grantAxis {
+		tok := *grant
+		if tok == "" {
+			tok = *revoke
+		}
+		if err := caps.ValidGrantToken(tok); err != nil {
+			log.Fatalf("route: %v", err)
+		}
+	}
+	// And so is -backing's value, for the same reason and at the same moment
+	// (2026-08-03 review, I1): runRouteBacking's doc comment already claimed
+	// this check ("the value is \"\" or BackingUnit, checked at the flag
+	// before the registry is even opened") while nothing performed it, and
+	// registry.SetBacking writes the column verbatim. `-backing unti` was
+	// therefore accepted, wrote "unti", and left the route neither unit-backed
+	// (release.adoptable compares against BackingUnit exactly) nor visibly
+	// wrong — the migration's one write, silently a no-op. Same wording as
+	// runAdd's check, which is the other door onto this column.
+	if backingSet && *backing != "" && *backing != registry.BackingUnit {
+		log.Fatalf("route: backing %q: want %q (a carlos-app@<host> systemd unit) or \"\" (an exec child of the agent)", *backing, registry.BackingUnit)
+	}
+	if *tunnel != "" && *app != "" {
+		log.Fatal("route: -tunnel is only supported with -host — bulk -app tunnel repointing is not implemented\n\n" + usage)
+	}
+	if *channel == "" && *environment == "" && *tunnel == "" && !grantAxis && !hibernateSet && !backingSet {
+		log.Fatal(`route: at least one of -channel, -environment, -tunnel, -grant, -revoke, -hibernate or -backing is required. "" only means stable-by-default at route CREATION (carlos add) — ` +
 			"this verb sets an explicit binding, and needs an explicit target to set it to.")
 	}
 	if *channel != "" && !release.ValidChannel(*channel) {
@@ -321,12 +470,51 @@ func runRoute(args []string) {
 	if envClear {
 		resolvedEnv = ""
 	}
+	// tunnelClear is the same "-" clear sentinel as -environment's, checked
+	// before ValidTunnelName for the same reason envClear precedes
+	// ValidEnvironmentName above: a bare hyphen fits [a-z0-9-]{1,32} and
+	// would otherwise be treated as a real tunnel name. Unlike -environment
+	// there is no reserved name and no bucket to validate EXISTENCE against
+	// here — a tunnel name only becomes real once the host-agent dials in
+	// under it (later work in this feature) — but the shape itself is
+	// checked, same as -environment's, since this name is later matched
+	// against a dialed-in identity and may build keys.
+	tunnelClear := *tunnel == "-"
+	if *tunnel != "" && !tunnelClear && !registry.ValidTunnelName(*tunnel) {
+		log.Fatalf("route: %q is not a valid tunnel name — want [a-z0-9-]{1,32}", *tunnel)
+	}
+	resolvedTunnel := *tunnel
+	if tunnelClear {
+		resolvedTunnel = ""
+	}
 
 	r, err := registry.Open(*regPath)
 	if err != nil {
 		log.Fatal(err)
 	}
 	defer r.Close()
+
+	// The single-route axes short-circuit here, before the channel/environment
+	// machinery below: they write one column of one row, through one narrow
+	// setter, and share none of that batch's all-or-nothing plumbing.
+	if grantAxis || hibernateSet || backingSet {
+		rt, err := r.Get(*host)
+		if err != nil {
+			log.Fatal(err)
+		}
+		if rt == nil {
+			log.Fatalf("route: no route for host %q", *host)
+		}
+		switch {
+		case grantAxis:
+			runRouteGrant(r, *rt, *grant, *revoke, *dryRun)
+		case hibernateSet:
+			runRouteHibernate(r, *rt, *hibernate, *dryRun)
+		default:
+			runRouteBacking(r, *rt, *backing, *dryRun)
+		}
+		return
+	}
 
 	var candidates []registry.Route
 	if *host != "" {
@@ -594,6 +782,30 @@ func runRoute(args []string) {
 				"%s: %s — no flag overrides a row this verb does not own", v.rt.Host, v.note))
 		}
 	}
+	// The tunnel rail: -host only (the -app refusal above guarantees exactly
+	// one candidate whenever -tunnel is set), and unlike -channel/-environment
+	// there is no existence check — a tunnel only becomes real once the
+	// host-agent dials in under that name, so there is no bucket store to
+	// consult yet. Same Platform+Canary refusal as the other two axes, for
+	// the same structural reason (platformCanaryOwnedRow's doc comment covers
+	// all three columns it guards).
+	var tunnelFrom string
+	tunnelNoop, tunnelWillWrite := false, false
+	if *tunnel != "" {
+		rt := candidates[0]
+		tunnelFrom = rt.Tunnel
+		switch {
+		case tunnelFrom == resolvedTunnel:
+			tunnelNoop = true
+		case platformCanaryOwnedRow(rt):
+			refusals = append(refusals, fmt.Sprintf(
+				"%s: Platform+Canary route — its whole row is rebuilt by the domains reconciler's canary-minting "+
+					"pass (internal/domains/reconcile.go) — this verb does not own this row, no flag overrides that",
+				rt.Host))
+		default:
+			tunnelWillWrite = true
+		}
+	}
 	if len(refusals) > 0 {
 		for _, msg := range refusals {
 			fmt.Fprintln(os.Stderr, msg)
@@ -631,6 +843,15 @@ func runRoute(args []string) {
 			}
 		}
 	}
+	// The tunnel axis writes independently of the channel/environment switch
+	// above — it has no bulk sibling to combine into their transactions (it
+	// is always exactly one candidate; see the -app refusal above), so there
+	// is nothing for it to be atomic WITH.
+	if tunnelWillWrite && !*dryRun {
+		if err := r.SetTunnel(candidates[0].Host, resolvedTunnel); err != nil {
+			log.Fatalf("route: write: %v", err)
+		}
+	}
 
 	prefix := ""
 	if *dryRun {
@@ -641,6 +862,12 @@ func runRoute(args []string) {
 			return "default"
 		}
 		return e
+	}
+	tunnelLabel := func(t string) string {
+		if t == "" {
+			return "none"
+		}
+		return t
 	}
 	for i := range candidates {
 		if chanVerdicts != nil {
@@ -657,6 +884,13 @@ func runRoute(args []string) {
 				fmt.Printf("%s: environment already %s — nothing to do\n", v.rt.Host, envLabel(resolvedEnv))
 			} else {
 				fmt.Printf("%s%s: environment %s -> %s\n", prefix, v.rt.Host, envLabel(v.from), envLabel(resolvedEnv))
+			}
+		}
+		if *tunnel != "" && i == 0 {
+			if tunnelNoop {
+				fmt.Printf("%s: tunnel already %s — nothing to do\n", candidates[0].Host, tunnelLabel(resolvedTunnel))
+			} else {
+				fmt.Printf("%s%s: tunnel %s -> %s\n", prefix, candidates[0].Host, tunnelLabel(tunnelFrom), tunnelLabel(resolvedTunnel))
 			}
 		}
 	}
@@ -676,6 +910,369 @@ func runRoute(args []string) {
 // (2026-08-02 review, IMPORTANT 4).
 func platformCanaryOwnedRow(rt registry.Route) bool {
 	return rt.Platform && rt.Canary
+}
+
+// runRouteGrant is the operator's door to a transfer of box authority: one
+// token, onto or off one route, on this box. Everything it can refuse it
+// refuses before writing, and the write itself is registry.SetCaps — the
+// only writer of that column in the codebase.
+//
+// A revoke is not the mirror image of a grant in one respect: it needs no
+// conflict check, because removing a grant can never collide with anything.
+// Everything else — the row-shape rails, the hand-edited-column refusal — is
+// shared, since a route whose grants this verb refuses to widen is not a
+// route whose grants it should be quietly rewriting either.
+func runRouteGrant(r *registry.Registry, rt registry.Route, grantTok, revokeTok string, dryRun bool) {
+	tok, granting := grantTok, true
+	if grantTok == "" {
+		tok, granting = revokeTok, false
+	}
+	if err := grantRail(rt, tok); err != nil {
+		log.Fatalf("route: %s: %v", rt.Host, err)
+	}
+	cur, err := caps.ParseGrants(rt.Caps)
+	if err != nil {
+		// Refuse rather than repair: this column is written only by SetCaps,
+		// so an unparseable value means a hand edit, and rewriting it here
+		// would silently decide which half of somebody's edit survived.
+		log.Fatalf("route: %s: %v — fix the row with `carlos route -host %s -grant/-revoke` from a known-good state, never by hand",
+			rt.Host, err, rt.Host)
+	}
+
+	prefix := ""
+	if dryRun {
+		prefix = "(dry run) "
+	}
+	var next string
+	if granting {
+		routes, lerr := r.List()
+		if lerr != nil {
+			log.Fatal(lerr)
+		}
+		if cerr := portGrantConflict(routes, rt.Host, tok); cerr != nil {
+			log.Fatalf("route: %s: %v", rt.Host, cerr)
+		}
+		if next, err = caps.Grant(rt.Caps, tok); err != nil {
+			log.Fatalf("route: %s: %v", rt.Host, err)
+		}
+		if cur.Has(tok) {
+			fmt.Printf("%s: %s already granted — nothing to do\n", rt.Host, tok)
+			return
+		}
+	} else {
+		if next, err = caps.Revoke(rt.Caps, tok); err != nil {
+			log.Fatalf("route: %s: %v", rt.Host, err)
+		}
+		if !cur.Has(tok) {
+			// A quiet success: the caller's goal is "not granted", not "I
+			// removed something".
+			fmt.Printf("%s: %s was not granted — nothing to revoke\n", rt.Host, tok)
+			return
+		}
+	}
+	if !dryRun {
+		// Compare-and-swap on the value this command computed `next` FROM:
+		// losing a race against another operator's grant/revoke refuses with
+		// the current value rather than merging a stale read over it.
+		if err := r.SetCaps(rt.Host, rt.Caps, next); err != nil {
+			log.Fatalf("route: write: %v", err)
+		}
+	}
+	verb := "granted"
+	if !granting {
+		verb = "revoked"
+	}
+	fmt.Printf("%s%s: %s %s (caps: %s)\n", prefix, rt.Host, verb, tok, capsLabel(next))
+	// Deliberately no restart, no unit rewrite, and no advisory here: a grant
+	// is a row, and the converge pass is what materializes (or unmakes) the
+	// drop-in on its next run.
+}
+
+// capsLabel renders a caps column for a human — "none" rather than an empty
+// string, so a revoke that emptied the column reads as an answer.
+func capsLabel(col string) string {
+	if col == "" {
+		return "none"
+	}
+	return col
+}
+
+// grantRail is everything a -grant/-revoke can be refused for from the ROW
+// alone: the token's own validity, plus the two structural refusals. Pure, so
+// every refusal is table-testable without a registry.
+//
+// Both refusals apply to a REVOKE as well as a grant, which is deliberate: on
+// a Platform+Canary row the reconciler rebuilds the row this verb would be
+// writing, and on a non-unit route there is nothing the platform would
+// materialize a grant into, so a "revoke" there would be theatre — a column
+// edit that changes nothing while reading like a de-escalation.
+func grantRail(rt registry.Route, tok string) error {
+	if err := caps.ValidGrantToken(tok); err != nil {
+		return err
+	}
+	if platformCanaryOwnedRow(rt) {
+		return fmt.Errorf("Platform+Canary route — the domains reconciler's canary-minting pass rebuilds this whole row " +
+			"(internal/domains/reconcile.go) whenever its `followed` check goes false, so this verb does not own it. " +
+			"registry.Upsert preserves a non-empty caps column, which makes a grant here survivable — but survivable is not owned, " +
+			"and no flag overrides a row this verb does not own")
+	}
+	if rt.Kind != "instance" || rt.Backing != registry.BackingUnit {
+		return fmt.Errorf("capabilities are only honoured for unit-backed instance routes (kind %q, backing %q) — "+
+			"a grant here would materialize nothing; see the backing advisory", rt.Kind, rt.Backing)
+	}
+	return nil
+}
+
+// portGrantConflict refuses a port grant already held by a DIFFERENT route on
+// this box, naming the other host. `:25` can be held by exactly one process on
+// one machine, so two routes granted it is a promise the box cannot keep — and
+// the operator finding out here, at the moment they type it, is the whole
+// point: converge's own CheckClaims runs hourly, long after the typing.
+//
+// host-role is deliberately not conflict-checked: the box's instance role is
+// not consumed by being used, and two apps holding it is two independent
+// operator decisions, not a collision.
+//
+// A row whose caps column does not parse fails the check CLOSED, naming that
+// row: "I could not find out whether this port is already claimed" is never a
+// licence to claim it.
+func portGrantConflict(routes []registry.Route, host, tok string) error {
+	if tok == caps.HostRoleToken {
+		return nil
+	}
+	for _, other := range routes {
+		if other.Host == host || other.Caps == "" {
+			continue
+		}
+		g, err := caps.ParseGrants(other.Caps)
+		if err != nil {
+			return fmt.Errorf("cannot prove %s is unclaimed: route %s has an unreadable caps column (%v)", tok, other.Host, err)
+		}
+		if g.Has(tok) {
+			return fmt.Errorf("%s is already granted to %s on this box — a privileged port can be held by exactly one process on one machine; "+
+				"revoke it there first (`carlos route -host %s -revoke %s`)", tok, other.Host, other.Host, tok)
+		}
+	}
+	return nil
+}
+
+// runRouteHibernate flips the per-route hibernation opt-in — the first CLI
+// caller registry.SetHibernate has ever had — behind the one rail that makes
+// the capability model coherent: a route whose release declares `daemon` may
+// not hibernate.
+//
+// Resolution follows this verb's existing doctrine exactly. A PROVEN daemon
+// refuses; an UNPROVEN comparison (no pubkey, no store, an unresolvable
+// channel, a bad signature, an unreadable manifest) also refuses, because "I
+// could not find out" is never a licence. -hibernate=false needs no proof and
+// always proceeds: stopping a route from hibernating can never contradict a
+// declaration.
+func runRouteHibernate(r *registry.Registry, rt registry.Route, on, dryRun bool) {
+	if platformCanaryOwnedRow(rt) {
+		// mintedRoute (internal/domains/reconcile.go) never sets Hibernate,
+		// and Upsert does not preserve it, so a flip here is reverted to
+		// false by the next re-mint — the same structural refusal the other
+		// axes carry, for the same reason.
+		log.Fatalf("route: %s: Platform+Canary route — the domains reconciler rebuilds this row from values it derives itself, "+
+			"and a hibernation flip here is reverted on the next reconcile pass. This verb does not own this row", rt.Host)
+	}
+	if on {
+		store, pub := deploymentReadSeam()
+		daemon, note, proven := routeDaemonCheck(context.Background(), store, pub, release.RouteAccount(rt), rt)
+		if !proven {
+			log.Fatalf("route: %s: -hibernate refused: %s — refusing regardless: the comparison itself is unproven, and %q is never a licence",
+				rt.Host, note, "I could not find out")
+		}
+		if daemon {
+			log.Fatalf("route: %s: %s (%s)", rt.Host, daemonHibernateRefusal, note)
+		}
+	}
+	prefix := ""
+	if dryRun {
+		prefix = "(dry run) "
+	}
+	if rt.Hibernate == on {
+		fmt.Printf("%s: hibernate already %v — nothing to do\n", rt.Host, on)
+		return
+	}
+	if !dryRun {
+		if err := r.SetHibernate(rt.Host, on); err != nil {
+			log.Fatalf("route: write: %v", err)
+		}
+	}
+	fmt.Printf("%s%s: hibernate %v -> %v\n", prefix, rt.Host, rt.Hibernate, on)
+}
+
+// runRouteBacking stamps who owns a route's process — the door design §5b
+// and §5c reference and the code did not have: backing was choosable at
+// `carlos add` and never afterwards, so the migration's stamp step (stop the
+// hand-provisioned unit, copy the data, stamp the row, let the next adopt
+// pass converge its capabilities) had no command, and neither did the
+// reverse move the migration's reversibility depends on.
+//
+// Three rails, all structural, none overridable:
+//
+//   - a Platform route is refused. A platform ALIAS materializes nothing by
+//     design (a second carlos-app@ unit claiming :25 would break the real
+//     one), and the domains reconciler rebuilds these rows from mintedRoute
+//     — which sets backing from its own derivation, so a stamp here is
+//     reverted on the next pass. Same refusal, same reason, as the other
+//     single-route axes.
+//   - kind != "instance" is refused: only an instance has a process for
+//     anything to back. A service or static route has no ExecStart to move.
+//   - the value is "" or BackingUnit, checked at the flag before the
+//     registry is even opened.
+//
+// It does NOT check whether the data has been copied, or whether a unit
+// exists — it cannot, and pretending to would be worse than not trying. The
+// migration checklist is the operator's; this verb is the one write in it,
+// and it prints what the next adopt pass will do with the new value so the
+// operator can decide whether they are ready for it.
+func runRouteBacking(r *registry.Registry, rt registry.Route, backing string, dryRun bool) {
+	if err := backingRail(rt); err != nil {
+		log.Fatalf("route: %s: %v", rt.Host, err)
+	}
+	prefix := ""
+	if dryRun {
+		prefix = "(dry run) "
+	}
+	if rt.Backing == backing {
+		fmt.Printf("%s: backing already %s — nothing to do\n", rt.Host, backingWord(backing))
+		return
+	}
+	if !dryRun {
+		if err := r.SetBacking(rt.Host, backing); err != nil {
+			log.Fatalf("route: write: %v", err)
+		}
+	}
+	fmt.Printf("%s%s: backing %s -> %s\n", prefix, rt.Host, backingWord(rt.Backing), backingWord(backing))
+	// The consequence, named at the moment of typing rather than discovered
+	// in an hourly log: the two halves of the platform that branch on this
+	// column change sides together.
+	if backing == registry.BackingUnit {
+		fmt.Printf("  the next adopt pass converges this route's capability drop-ins and config sync writes /etc/carlos/apps/%s.env; the agent stops materializing /data/%s.config.env\n", rt.Host, rt.Host)
+		fmt.Printf("  for a daemon route that pass also enables and STARTS carlos-app@%s.service — the adopt timer is hourly, so stamp this only once the data it will serve is in place\n", rt.Host)
+	} else {
+		fmt.Printf("  the next adopt pass stops converging this route's capabilities (any drop-ins already written are left exactly as they are, for an operator to remove) and config delivery returns to the agent's /data/%s.config.env\n", rt.Host)
+	}
+}
+
+// backingRail is the row-shape half of runRouteBacking's refusals, split out
+// as a pure function for the same reason grantRail is: a rail nobody can
+// exercise without running the process is a rail nobody tests.
+//
+// Refusing EVERY Platform row (not only Platform+Canary, as the channel and
+// environment axes do) is deliberate and stricter. Those axes refuse the
+// canary-minted rows because the reconciler re-derives them; this one refuses
+// a plain platform apex too, because backing is not merely rebuilt for those
+// rows — it is meaningless. A platform alias is a second name for one
+// process, and a second carlos-app@ unit under it would claim ports and a
+// state directory the real route already owns.
+func backingRail(rt registry.Route) error {
+	if rt.Platform {
+		return fmt.Errorf("Platform route — a platform alias is a second name for one process, so a unit of its own would " +
+			"claim ports and a state directory the real route already holds; and the domains reconciler rebuilds these rows " +
+			"from values it derives itself. This verb does not own this row")
+	}
+	if rt.Kind != "instance" {
+		return fmt.Errorf("backing is only meaningful for an instance route (kind %q) — a %s route has no process of its own to back", rt.Kind, rt.Kind)
+	}
+	return nil
+}
+
+// backingWord renders a backing column value for an operator — the empty
+// string is a real value of this column, and printing it as "" reads as a
+// bug rather than as an answer.
+func backingWord(backing string) string {
+	if backing == "" {
+		return `"" (exec child of the agent)`
+	}
+	return backing
+}
+
+// daemonHibernateRefusal is the one sentence both doors say — `carlos route
+// -hibernate` and `carlos add -hibernate` — so an operator who meets it at
+// one of them recognises it at the other.
+const daemonHibernateRefusal = "-hibernate is refused for a route whose release declares the `daemon` capability: " +
+	"a daemon is long-running BY DECLARATION — the platform enables it, starts it and restarts it on adopt — " +
+	"and hibernating it would have the activator stop the very process that declaration exists to keep up"
+
+// routeDaemonCheck reports whether the release this route runs declares the
+// `daemon` capability, and whether that answer is PROVEN. The three returns
+// are the same shape routeVersionCheck uses, and for the same reason: the
+// caller must be able to tell "no daemon" from "I could not find out", and
+// treat them differently.
+//
+// It checks BOTH the version the route is currently serving and the version
+// its channel points at, because both are "what this route runs": the first
+// is what is running now, the second is what the next adopt converges onto.
+// Either declaring daemon is a refusal.
+//
+// A route naming no app is proven NOT a daemon rather than unproven — there
+// is no release, so there is nothing that could declare anything, and that is
+// a proof rather than an absence of one.
+func routeDaemonCheck(ctx context.Context, store release.Store, pub ed25519.PublicKey, acct string, rt registry.Route) (daemon bool, note string, proven bool) {
+	if rt.App == "" {
+		return false, "route names no app, so no release can declare a capability for it", true
+	}
+	if pub == nil {
+		return false, "cannot verify what this route's release declares: CARLOS_RELEASE_PUBKEY is not set", false
+	}
+	if store == nil {
+		return false, "cannot verify what this route's release declares: no deployment store is configured " +
+			"(set CARLOS_DEPLOYMENT_BUCKET or CARLOS_DEPLOYMENT_DIR)", false
+	}
+	ch := rt.Channel
+	if ch == "" {
+		ch = "stable"
+	}
+	ptr, err := release.Channel(ctx, store, pub, acct, rt.App, ch)
+	if err != nil {
+		return false, fmt.Sprintf("channel %s (%s) does not resolve: %v", ch, release.ChannelKey(acct, rt.App, ch), err), false
+	}
+	versions := []string{ptr.Version}
+	if rt.Version != "" && rt.Version != ptr.Version {
+		versions = append(versions, rt.Version)
+	}
+	for _, v := range versions {
+		m, merr := release.GetManifest(ctx, store, acct, rt.App, v)
+		if merr != nil {
+			return false, fmt.Sprintf("manifest for %s %s does not read: %v", rt.App, v, merr), false
+		}
+		if m.Capabilities != nil && m.Capabilities.Daemon {
+			return true, fmt.Sprintf("%s %s declares it", rt.App, v), true
+		}
+	}
+	return false, fmt.Sprintf("no daemon capability in %s %s", rt.App, strings.Join(versions, " or ")), true
+}
+
+// deploymentReadSeam resolves the public key and store used for READ-ONLY
+// release checks, returning nils instead of exiting when either is absent.
+// openStore's log.Fatal is right for a verb that cannot do its job without a
+// store; it is wrong here, where "no store configured" is an ANSWER the
+// caller has to weigh — `carlos add` proceeds on it (provision time, no
+// bucket yet), `carlos route -hibernate` refuses on it.
+func deploymentReadSeam() (release.Store, ed25519.PublicKey) {
+	var pub ed25519.PublicKey
+	if b := strings.TrimSpace(os.Getenv("CARLOS_RELEASE_PUBKEY")); b != "" {
+		if p, err := release.ParsePublicKey(b, "CARLOS_RELEASE_PUBKEY"); err == nil {
+			pub = p
+		}
+	}
+	if pub == nil {
+		return nil, nil
+	}
+	if b := os.Getenv("CARLOS_DEPLOYMENT_BUCKET"); b != "" {
+		s, err := release.NewS3Store(context.Background(), b)
+		if err != nil {
+			return nil, pub
+		}
+		return s, pub
+	}
+	if d := os.Getenv("CARLOS_DEPLOYMENT_DIR"); d != "" {
+		return release.NewDirStore(d), pub
+	}
+	return nil, pub
 }
 
 // routeVersionCheck resolves the rail for one route: does moving it from
@@ -832,9 +1429,21 @@ func runShip(args []string) {
 	kind := fs.String("kind", "binary", "binary | static")
 	ver := fs.String("version", "", "version (git short sha)")
 	target := fs.String("target", "linux-arm64", "GOOS-GOARCH the binary was built for (binary kind, single file)")
+	capsFile := fs.String("capabilities", "", "path to a JSON capability block (internal/caps) to embed in the manifest")
 	fs.Parse(args)
 	if *app == "" || *ver == "" || fs.NArg() == 0 {
-		log.Fatal("usage: carlos ship -app <a> -version <sha> [-kind binary|static] [-account <sqid-or-name>] [-account-id <sqid>] [-console <origin>] <files-or-site-dir>")
+		log.Fatal("usage: carlos ship -app <a> -version <sha> [-kind binary|static] [-account <sqid-or-name>] [-account-id <sqid>] [-console <origin>] [-capabilities <file.json>] <files-or-site-dir>")
+	}
+
+	// Read and decode the declaration BEFORE the mode split, so both doors
+	// refuse the same bytes with the same message at the operator's terminal
+	// — the strict decoder for an unknown capability name, ValidCapabilities
+	// for anything semantically wrong. Direct mode would find out again in
+	// release.Ship and API mode again in the console, but neither of those is
+	// where a human is standing.
+	capsSet, err := readCapabilities(*capsFile, *app)
+	if err != nil {
+		log.Fatal(err)
 	}
 
 	sess, err := resolveMode(*consoleFlag)
@@ -848,7 +1457,7 @@ func runShip(args []string) {
 		// branch defers the cleanup of a scratch tarball up to 256MiB).
 		// Evaluated as an argument, the refusal lands before runShipAPI's
 		// body has registered a defer at all.
-		if err := runShipAPI(sess, apiAccount(acctRaw, acctIDRaw), fs, *app, *ver, *kind, *target); err != nil {
+		if err := runShipAPI(sess, apiAccount(acctRaw, acctIDRaw), fs, *app, *ver, *kind, *target, capsSet); err != nil {
 			log.Fatal(err)
 		}
 		return
@@ -895,11 +1504,52 @@ func runShip(args []string) {
 		Schema: 1, App: *app, Version: *ver, Kind: *kind,
 		BuiltBy: "carlos " + version.Build, BuiltAt: time.Now().UTC().Format(time.RFC3339),
 		Artifacts: arts,
+		// nil when -capabilities was not given: omitempty then keeps the
+		// manifest bytes byte-identical to what this verb wrote yesterday.
+		Capabilities: capsSet,
 	}
 	if err := release.Ship(context.Background(), openStore(), acctOf(), m, files); err != nil {
 		log.Fatal(err)
 	}
 	fmt.Fprintf(stdout, "shipped %s %s (%d artifacts)\n", *app, *ver, len(files))
+}
+
+// readCapabilities is the ship-time declaration surface: a file holding
+// EXACTLY the manifest's "capabilities" object (not a whole manifest, not a
+// wrapper), decoded through caps.Set's own strict door and then through the
+// same ValidCapabilities gate the box runs at adopt.
+//
+// The file is the whole surface on purpose. There are no per-capability
+// flags, because a flag per capability is a vocabulary that drifts from the
+// one in internal/caps, and the block belongs with the app's source anyway —
+// it is a property of the build, versioned with it.
+//
+// An empty path means no declaration: nil, and a manifest byte-identical to
+// yesterday's. An explicit `null` in the file is refused rather than folded
+// into nil — a human who passed -capabilities meant to declare something, and
+// silently shipping nothing is the config-that-lies failure mode.
+func readCapabilities(path, app string) (*caps.Set, error) {
+	if path == "" {
+		return nil, nil
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("ship: -capabilities: %w", err)
+	}
+	var set *caps.Set
+	if err := json.Unmarshal(raw, &set); err != nil {
+		return nil, fmt.Errorf("ship: -capabilities %s: %w", path, err)
+	}
+	if set == nil {
+		return nil, fmt.Errorf("ship: -capabilities %s: the file declares null — omit the flag to ship no capabilities", path)
+	}
+	if err := caps.ValidCapabilities(app, set); err != nil {
+		return nil, fmt.Errorf("ship: -capabilities %s: %w", path, err)
+	}
+	for _, n := range set.Notes() {
+		fmt.Fprintf(stdout, "%s\n", n)
+	}
+	return set, nil
 }
 
 // shipTargetRe validates a binary artifact's part name client-side, against
@@ -926,7 +1576,7 @@ var shipTargetRe = regexp.MustCompile(`^[a-z0-9]+-[a-z0-9]+$`)
 // function — including the static kind's scratch temp file cleanup below,
 // up to 256MiB per invocation. Returning lets that defer actually run on
 // every exit path, fatal or not.
-func runShipAPI(sess *apiSession, acct apiAcct, fs *flag.FlagSet, app, ver, kind, target string) error {
+func runShipAPI(sess *apiSession, acct apiAcct, fs *flag.FlagSet, app, ver, kind, target string, capsSet *caps.Set) error {
 	files := map[string]string{}
 	if kind == "static" {
 		if fs.NArg() != 1 {
@@ -982,7 +1632,7 @@ func runShipAPI(sess *apiSession, acct apiAcct, fs *flag.FlagSet, app, ver, kind
 	}
 
 	fmt.Fprintf(stdout, "using %s as %s\n", sess.console, sess.address)
-	res, err := sess.ship(context.Background(), acct, app, ver, kind, files)
+	res, err := sess.ship(context.Background(), acct, app, ver, kind, files, capsSet)
 	if err != nil {
 		return err
 	}
@@ -1560,12 +2210,13 @@ func runKeygen(args []string) {
 }
 
 // statusUsage is shared between "no flag given" and "-h/--help" so an
-// operator gets the same explanation either way: this verb only has a
-// dry-run mode. The fleet status page's LIVE publish loop (CollectBox ->
-// WriteBox on every box, BuildFleet -> PublishFleet on the lease holder)
-// runs inside the box agent's own 5-minute tick, not from a one-shot CLI
-// invocation — there is deliberately no "carlos status publish" here.
+// operator gets the same explanation either way: this verb reads and checks,
+// it never publishes. The fleet status page's PUBLISH loop (CollectBox ->
+// WriteBox on every box, BuildFleet -> PublishFleet on the lease holder) runs
+// inside the box agent's own 5-minute tick — there is deliberately no
+// "carlos status publish" here; -live only reads what those ticks wrote.
 const statusUsage = `usage: carlos status -dry-run <dir>
+       carlos status -live
 
   -dry-run <dir>  build a throwaway fleet stuffed with fixture secrets
                    (hostnames, a machine id, mid-band fractions), run it
@@ -1576,19 +2227,32 @@ const statusUsage = `usage: carlos status -dry-run <dir>
                    scratch directory before ever pointing this binary at a
                    real bucket.
 
-carlos status has no live mode: the fleet status page is published every 5
-minutes by the box agent's own status lease holder (see "carlos agent"),
-never by a one-shot CLI invocation.
+  -live            read status/boxes/*.json out of the status bucket and print
+                   one line per host: release, tunnel state, memory, load and
+                   free disk — raw figures, never published on the public
+                   status page. A host that has stopped reporting prints as
+                   UNREACHABLE with how long it has been dark and none of its
+                   last readings. Needs bucket credentials and
+                   CARLOS_STATUS_BUCKET (or CARLOS_DEPLOYMENT_BUCKET, the same
+                   defaulting the agent's own status loop applies).
 `
 
-// RunStatus is the "carlos status" verb: dry-run only. Modeled on ops.Run's
-// FlagSet shape (main.go's "ops" case), but flatter — status has exactly one
-// mode today, so there is no sub-verb dispatch to build out yet.
+// RunStatus is the "carlos status" verb: a fixture dry-run and a live read of
+// what the fleet's boxes last reported. Modeled on ops.Run's FlagSet shape
+// (main.go's "ops" case), but flatter — two independent modes, no sub-verb
+// dispatch.
 func RunStatus(args []string) {
 	fs := flag.NewFlagSet("status", flag.ExitOnError)
 	dryRunDir := fs.String("dry-run", "", "build a fixture fleet, publish it into this directory, and verify no leaks")
+	liveFlag := fs.Bool("live", false, "read status/boxes/*.json from the status bucket and print per-host metrics")
 	fs.Parse(args)
 
+	if *liveFlag {
+		if err := statusLive(os.Stdout); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
 	if *dryRunDir == "" {
 		fmt.Fprint(os.Stderr, statusUsage)
 		os.Exit(1)
@@ -1596,4 +2260,96 @@ func RunStatus(args []string) {
 	if err := status.DryRun(*dryRunDir, os.Stdout); err != nil {
 		log.Fatal(err)
 	}
+}
+
+// statusLive prints what every box in the fleet last reported about itself,
+// read straight from status/boxes/ — the private snapshots, raw numbers and
+// all, which is why this needs the operator's own bucket credentials and why
+// nothing here is ever served publicly (see internal/status's package
+// comment). Bucket resolution is host.ResolveStatusBucket, the identical
+// CARLOS_STATUS_BUCKET-then-CARLOS_DEPLOYMENT_BUCKET rule the agent's status
+// loop uses, so this reads exactly the bucket the agents write.
+func statusLive(w io.Writer) error {
+	ctx := context.Background()
+	bucket := host.ResolveStatusBucket(os.Getenv)
+	if bucket == "" {
+		return fmt.Errorf("set CARLOS_STATUS_BUCKET or CARLOS_DEPLOYMENT_BUCKET")
+	}
+	s, err := release.NewS3Store(ctx, bucket)
+	if err != nil {
+		return err
+	}
+	boxes, err := status.LoadBoxes(ctx, s)
+	if err != nil {
+		return err
+	}
+	printLiveBoxes(w, boxes, time.Now())
+	return nil
+}
+
+// printLiveBoxes is statusLive's rendering half, split out so it can be
+// asserted on without a bucket. One line per box, label-sorted so two runs
+// diff on the fleet rather than on list order.
+//
+// A stale box (status.BoxStale — the same rule the console and the published
+// boxes table use) prints UNREACHABLE and how long it has been dark, and
+// deliberately NOT its last readings: those numbers described a machine that
+// has since stopped answering, and printing them in the same columns as a
+// live host's is how an outage gets read as fine. A fresh box that carries no
+// metrics block at all is a host running code from before the block existed —
+// which is a fact worth stating, not a row of zeros.
+func printLiveBoxes(w io.Writer, boxes []status.Box, now time.Time) {
+	sorted := append([]status.Box(nil), boxes...)
+	sort.Slice(sorted, func(i, j int) bool { return sorted[i].Label < sorted[j].Label })
+	for _, b := range sorted {
+		if status.BoxStale(b, now, status.SnapshotPeriod) {
+			fmt.Fprintf(w, "%-24s %-12s UNREACHABLE (last heartbeat %s ago)\n",
+				b.Label, orDash(b.Region), now.Sub(b.GeneratedAt).Round(time.Minute))
+			continue
+		}
+		m := b.Metrics
+		if m == nil {
+			fmt.Fprintf(w, "%-24s %-12s ok (no metrics block — pre-upgrade host)\n", b.Label, orDash(b.Region))
+			continue
+		}
+		fmt.Fprintf(w, "%-24s %-12s release=%s tunnel=%s mem=%s/%s load=%s disk-free=%s\n",
+			b.Label, orDash(b.Region), orDash(m.Release), orDash(m.Tunnel),
+			humanBytes(m.MemAvailBytes), humanBytes(m.MemTotalBytes),
+			humanFloat(m.Load1), humanBytes(m.DiskFreeBytes))
+	}
+}
+
+// orDash, humanBytes and humanFloat render one field of a metrics block.
+// Unknown is a dash in all three — never a zero, never a blank column: the
+// status package carries "I couldn't measure this" as a nil pointer all the
+// way to here precisely so the reader can tell it apart from a measured zero.
+func orDash(s string) string {
+	if s == "" {
+		return "-"
+	}
+	return s
+}
+
+func humanBytes(v *int64) string {
+	if v == nil {
+		return "-"
+	}
+	b := float64(*v)
+	switch {
+	case b >= 1<<30:
+		return fmt.Sprintf("%.1fGB", b/(1<<30))
+	case b >= 1<<20:
+		return fmt.Sprintf("%.1fMB", b/(1<<20))
+	case b >= 1<<10:
+		return fmt.Sprintf("%.1fKB", b/(1<<10))
+	default:
+		return fmt.Sprintf("%dB", *v)
+	}
+}
+
+func humanFloat(v *float64) string {
+	if v == nil {
+		return "-"
+	}
+	return fmt.Sprintf("%.2f", *v)
 }

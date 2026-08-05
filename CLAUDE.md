@@ -15,6 +15,12 @@ have Opus review anything that grants authority or touches production paths:
   interfaces, established conventions to follow.
 - **Opus** — design judgment, multi-file integration, anything security- or
   production-touching; and the **reviewer** for work in those areas.
+- **Fable** — where the tier changes the outcome, not the speed (Paul,
+  2026-08-03): implementation whose correctness rests on several interacting
+  invariants at once (converge-grade, root-side, fleet-wide blast radius),
+  whole-branch final reviews, and deep work that wants a fresh
+  full-capability context window. It burns usage budget fastest — never
+  spend it where a precise Sonnet brief or an Opus review already fits.
 
 Always name the model explicitly when dispatching; an omitted model silently
 inherits the session's (usually the most expensive). A precise brief beats a
@@ -23,7 +29,7 @@ capable model — exact values, file paths and interfaces go in the brief.
 ## Build & test
 
 - `go build ./...`, `go vet ./...`, `go test ./... -count=1` — all clean, all
-  14 packages, before any commit lands.
+  18 packages, before any commit lands.
 - `gofmt -l` clean for files you touch (three pre-existing unformatted files
   elsewhere are left alone).
 - Sandbox note: use `GOCACHE=/tmp/claude-1001/gocache GOFLAGS=-mod=mod
@@ -50,10 +56,12 @@ capable model — exact values, file paths and interfaces go in the brief.
   "verified" reports in one day.
 - Icons are vendored Lucide (in-code SVG constants, never CDN); emoji is
   content, icons are chrome.
-- **A test that shells out to the carlos binary must set `CARLOS_CREDENTIALS`
-  into its tempdir.** The fallback is the operator's real login; a logged-in
-  laptop running `go test ./...` minted 40+ real accounts on the production
-  console before this was isolated (`carlosTestEnv`).
+- **A test that shells out to the carlos binary must build its env through
+  `carlosTestEnv`** (masks `CARLOS_CREDENTIALS`, `HOME`, `CARLOS_CONSOLE`)
+  **and set `cmd.Dir` to a scratch dir** — the binary walks cwd ancestors for
+  `.carlos/config`. The fallback is the operator's real login and default
+  console; a logged-in laptop running `go test ./...` minted 40+ real accounts
+  on the production console before this was isolated.
 
 ## Deploy reality (2026-08-02)
 

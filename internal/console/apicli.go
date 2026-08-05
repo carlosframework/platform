@@ -9,6 +9,7 @@
 package console
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -23,6 +24,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/carlosframework/platform/internal/caps"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/version"
 )
@@ -46,23 +48,41 @@ import (
 // settle an ambiguity can never itself be ambiguous. It never widens access
 // — a non-member's probe meets the same 404 either way.
 func (s *Server) apiAccountApp(w http.ResponseWriter, r *http.Request) (string, *Account, string, bool) {
+	return s.apiAccountAppBy(w, r, s.store.HasAppIn)
+}
+
+// apiTrashedApp is apiAccountApp for the ONE door whose subject is an app
+// that is not live: restore. Everything about it — the symmetric resolution,
+// the ambiguity 409's wording, the byte-identical 404 — is apiAccountApp's,
+// by construction rather than by copy, because the moment the two diverge
+// the restore door becomes an oracle: a caller could tell "no such account",
+// "not your account" and "that app is not in the trash" apart by their
+// answers. The ONLY difference is the final lookup.
+func (s *Server) apiTrashedApp(w http.ResponseWriter, r *http.Request) (string, *Account, string, bool) {
+	return s.apiAccountAppBy(w, r, s.store.HasTrashedAppIn)
+}
+
+// apiAccountAppBy is the shared body of the two resolvers above: apiAccount
+// resolves the account half, then `has` — the last gate and the only
+// variable — says whether THIS door's subject exists.
+func (s *Server) apiAccountAppBy(w http.ResponseWriter, r *http.Request, has func(int64, string) (bool, error)) (string, *Account, string, bool) {
 	addr, acct, ok := s.apiAccount(w, r)
 	if !ok {
 		return "", nil, "", false
 	}
 	app := r.PathValue("app")
-	has, err := s.store.HasAppIn(acct.ID, app)
+	found, err := has(acct.ID, app)
 	if err != nil {
 		log.Printf("console: api has-app %s/%s: %v", acct.Sqid, app, err)
 	}
-	if err != nil || !has {
+	if err != nil || !found {
 		http.NotFound(w, r)
 		return "", nil, "", false
 	}
 	return addr, acct, app, true
 }
 
-// apiAccount is the account half of apiAccountApp: bearer → address, then
+// apiAccount is the account half of apiAccountAppBy: bearer → address, then
 // the {account} segment resolved against the caller's OWN memberships.
 // Split out for the one route that has no app to check — create, where the
 // app is what's being made — so its unknown-account and someone-else's-
@@ -407,6 +427,187 @@ func (s *Server) handleAPIRollback(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"result": "rolled back"})
 }
 
+// ---- trash and restore ------------------------------------------------------
+
+// handleAPITrashApp answers `carlos apps delete`: it moves an app to the
+// Trash by writing the bucket's trash marker, and marks the console row to
+// match. Nothing is destroyed here — the 30-day cooloff (release.TrashCooloff)
+// is what makes this a cheap, reversible verb any MEMBER may reach for with
+// nothing but a bearer token. The irreversible half (purge) is console-only
+// and ceremonial, and deliberately has no API at all.
+//
+// The doors, in order, and why this order:
+//
+//	token           — cliUser's one 401, before any name is resolved.
+//	account+app 404 — apiAccountApp: an unknown account, someone else's
+//	                  account and an app that isn't there are one answer, so
+//	                  probing this door teaches a stranger nothing.
+//	rate limit      — keyed on the ADDRESS, like handleAPIPromote: a write
+//	                  budget belongs to the person, not the terminal.
+//	Releases nil    — 503. A console with no bucket cannot trash at all: the
+//	                  marker IS the trash state, and a row-only trash would
+//	                  un-hide itself at the next materialize pass (which
+//	                  reconciles rows FROM markers), silently un-deleting the
+//	                  app the caller was told was gone.
+//	production      — ON, or UNREADABLE, refuses (409). Spec §5: the
+//	                  production flag is the deletion protection — no
+//	                  checkbox, no break-glass — and when the bucket cannot
+//	                  say "not production", the platform acts as if it had
+//	                  said "production", the same direction bake.go fails.
+//	TrashApp        — the BUCKET first, then the row. Same order as account
+//	                  deletion (ownership.go) and for the same reason: this
+//	                  console's rows are materialized from the bucket, so a
+//	                  row written first and a marker that never lands is an
+//	                  app that deletes itself from the console and comes back
+//	                  on the next pass. Marker-then-row fails the other way —
+//	                  visibly, recoverably, and self-healing.
+//	TrashAppRow     — the row follows the marker, carrying the MARKER's
+//	                  timestamp, so both halves agree on when the clock
+//	                  started.
+//	audit           — who trashed what, kept past the purge.
+func (s *Server) handleAPITrashApp(w http.ResponseWriter, r *http.Request) {
+	addr, acct, app, ok := s.apiAccountApp(w, r)
+	if !ok {
+		return
+	}
+	if !s.cli.write.allow(addr, time.Now()) {
+		jsonError(w, http.StatusTooManyRequests, "too many requests — wait a minute and try again")
+		return
+	}
+	if s.cfg.Releases == nil {
+		jsonError(w, http.StatusServiceUnavailable,
+			"no deployment bucket on this host — this console cannot delete an app")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+	defer cancel()
+	// (nil, nil) is the flag genuinely ABSENT, which is the default and not
+	// production — most apps never had one. Every other outcome is an error
+	// and refuses.
+	flag, err := release.GetProduction(ctx, s.cfg.Releases, s.cfg.ReleasePub, acct.Sqid, app)
+	appURL := s.cfg.Origin + "/a/" + url.PathEscape(acct.Sqid) + "/apps/" + url.PathEscape(app)
+	if err != nil {
+		// Logged, not returned: a store error carries bucket names, endpoints
+		// and request ids, and this caller gets the same fixed sentence every
+		// other bucket failure in this console gets.
+		log.Printf("console: api trash %s/%s: production flag: %v", acct.Sqid, app, err)
+		writeJSON(w, http.StatusConflict, map[string]string{
+			"error": "could not read the production flag for " + app +
+				" — an unreadable flag is treated as production, so deleting is refused." +
+				" Re-declare it with the production switch on the app page, then try again.",
+			"console_url": appURL,
+		})
+		return
+	}
+	if flag != nil && flag.Production {
+		writeJSON(w, http.StatusConflict, map[string]string{
+			"error": app + " is flagged production, so deleting is refused." +
+				" Turn production off first — the off-switch on the app page (account owner," +
+				" passkey, and a hold on every box) is the only way through — then try again.",
+			"console_url": appURL,
+		})
+		return
+	}
+	now := time.Now()
+	if err := release.TrashApp(ctx, s.cfg.Releases, acct.Sqid, app, addr, now); err != nil {
+		log.Printf("console: api trash %s/%s: %v", acct.Sqid, app, err)
+		jsonError(w, http.StatusBadGateway, "could not write the trash marker — nothing was deleted; try again")
+		return
+	}
+	// Re-read, because TrashApp is create-only: an app already in the trash —
+	// trashed headless, or by a racing request — keeps its ORIGINAL clock,
+	// and that marker is the ONLY clock in this feature. The auto-purge pass
+	// destroys at the marker's DeletedAt + TrashCooloff, so a window invented
+	// here would over-promise the deadline, and a row stamped with this
+	// request's time would never self-heal: materialize's trash case
+	// short-circuits on an already-trashed row, and TrashAppRow is guarded by
+	// deleted_at = 0.
+	//
+	// So a marker that cannot be re-read is a 502 with NOTHING written to the
+	// row. The marker is on disk either way — the app IS trashed — and the
+	// retry takes the idempotent path and reads the true window out of it.
+	// Answering "trashed, until <a date nobody will honour>" is the one
+	// outcome a deletion feature must not produce.
+	tomb, err := release.ReadAppTombstone(ctx, s.cfg.Releases, acct.Sqid, app)
+	if err != nil || tomb == nil {
+		if err != nil {
+			log.Printf("console: api trash %s/%s: re-read marker: %v", acct.Sqid, app, err)
+		} else {
+			// Written and already gone: a restore raced this trash. Same
+			// answer — this request cannot say what the window is.
+			log.Printf("console: api trash %s/%s: marker vanished between write and read", acct.Sqid, app)
+		}
+		jsonError(w, http.StatusBadGateway, "could not confirm the trash window — try again")
+		return
+	}
+	deletedAt := tomb.DeletedAt
+	if err := s.store.TrashAppRow(acct.ID, app, deletedAt); err != nil {
+		log.Printf("console: api trash row %s/%s: %v", acct.Sqid, app, err)
+		jsonError(w, http.StatusInternalServerError,
+			"the trash marker was written, but this console's own record did not update —"+
+				" it will catch up on the next materialize pass")
+		return
+	}
+	s.audit(acct, app, addr, "trash", "moved "+app+" to the trash (cli)")
+	writeJSON(w, http.StatusOK, map[string]any{
+		"result":           "trashed",
+		"restorable_until": deletedAt.Add(release.TrashCooloff).UTC().Format(time.RFC3339),
+	})
+}
+
+// handleAPIRestoreApp answers `carlos apps restore`: the undo button. Same
+// doors and same order as trash, minus the production gate — an app in the
+// trash cannot be flagged production (§3 refuses ship, promote and
+// SetProduction to a trashed app), and refusing to UNDO a deletion is
+// protecting nothing.
+//
+// It resolves through apiTrashedApp, so an app that is not in the trash is
+// the byte-identical 404 an unknown one gets: this door must not become the
+// way to ask whether somebody's app has been deleted.
+//
+// Restoring resurrects NO routes — not the platform apex, not custom domains
+// (spec §3, the anti-ghost rule: reconcile's minting is route-driven, and
+// re-minting from pointers would resurrect every deliberately-retired app
+// forever). The response says so, because nothing else in the terminal will.
+func (s *Server) handleAPIRestoreApp(w http.ResponseWriter, r *http.Request) {
+	addr, acct, app, ok := s.apiTrashedApp(w, r)
+	if !ok {
+		return
+	}
+	if !s.cli.write.allow(addr, time.Now()) {
+		jsonError(w, http.StatusTooManyRequests, "too many requests — wait a minute and try again")
+		return
+	}
+	if s.cfg.Releases == nil {
+		jsonError(w, http.StatusServiceUnavailable,
+			"no deployment bucket on this host — this console cannot restore an app")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+	defer cancel()
+	// The bucket first, for trash's reason mirrored: the row is materialized
+	// from the marker, so a row restored while the marker survives is an app
+	// that comes back and then vanishes again on the next pass.
+	if err := release.RestoreApp(ctx, s.cfg.Releases, acct.Sqid, app); err != nil {
+		log.Printf("console: api restore %s/%s: %v", acct.Sqid, app, err)
+		jsonError(w, http.StatusBadGateway, "could not remove the trash marker — nothing was restored; try again")
+		return
+	}
+	if err := s.store.RestoreAppRow(acct.ID, app); err != nil {
+		log.Printf("console: api restore row %s/%s: %v", acct.Sqid, app, err)
+		jsonError(w, http.StatusInternalServerError,
+			"the trash marker was removed, but this console's own record did not update —"+
+				" it will catch up on the next materialize pass")
+		return
+	}
+	s.audit(acct, app, addr, "restore", "restored "+app+" from the trash (cli)")
+	writeJSON(w, http.StatusOK, map[string]any{
+		"result": "restored",
+		"note": app + " is restored with its releases and channels intact, and with NO routes:" +
+			" run `carlos add <host>` to serve it again.",
+	})
+}
+
 // ---- ship (multipart upload) ------------------------------------------------
 
 // apiShipMaxBytes bounds one ship request across every part TOGETHER — meta
@@ -499,13 +700,66 @@ func shipArtifactsMatch(a, b map[string]release.Artifact) bool {
 	return true
 }
 
+// capsRefusal turns a caps error into the caller-facing 400 body.
+//
+// caps writes its own refusals for a human, and every one of them opens with
+// "capabilities: " — those pass through verbatim, because naming the offending
+// capability and the fix is the whole point of them. What must NOT pass
+// through is encoding/json's own message for a value that is not even an
+// object ("json: cannot unmarshal number into Go value of type caps.Set"):
+// it leaks an internal type name, carries no prefix, and tells the caller
+// nothing they can act on. Those become one fixed line, in the same register
+// as this handler's other 400s ("malformed meta part").
+func capsRefusal(err error) string {
+	if msg := err.Error(); strings.HasPrefix(msg, "capabilities: ") {
+		return msg
+	}
+	return "malformed capabilities block — want the manifest's capabilities object"
+}
+
+// shipCapabilitiesMatch reports whether two capability blocks are the SAME
+// DECLARATION, comparing their CANONICAL JSON ENCODINGS rather than the
+// structs.
+//
+// Same declaration, not "same meaning": list ORDER is significant, so
+// ports [{25},{587}] and [{587},{25}] do not match and a re-ship between them
+// is a 409. That is deliberate and it is the conservative direction — under
+// immutability the question being asked is "are these the same bytes of
+// declaration", and sorting here would be this function quietly deciding that
+// two manifests an operator can see differ are the same release.
+//
+// Comparing ENCODINGS rather than structs is not a stylistic choice either.
+// caps.Set carries an unexported notes slice (the
+// unknown-field-inside-a-known-capability lines its decoder collected), so a
+// decoded Set is neither ==-comparable nor reflect.DeepEqual-safe against one
+// built any other way once those notes are non-empty — two blocks that reach
+// the manifest as identical bytes would compare unequal because one of them
+// was written with a field this binary ignored. The JSON encoding
+// carries exactly the fields that reach the manifest and nothing else, and
+// Set has no custom marshaller, so the encoding is deterministic (struct
+// field order) and total. A nil block encodes as "null" on both sides, which
+// is why nil == nil falls out with no special case.
+func shipCapabilitiesMatch(a, b *caps.Set) bool {
+	ja, aerr := json.Marshal(a)
+	jb, berr := json.Marshal(b)
+	if aerr != nil || berr != nil {
+		// Unreachable for a Set (no marshaller to fail), and if it ever
+		// happens the honest answer is "these are not known to match" — which
+		// refuses the re-ship rather than waving it through.
+		return false
+	}
+	return bytes.Equal(ja, jb)
+}
+
 // handleAPIShip answers `carlos ship`: a multipart upload of one release's
 // artifacts. Hashes and sizes are computed HERE, from the bytes that
 // actually arrived on the wire, and handed to release.Ship as
 // already-filled Artifact{SHA256,Size} — Ship itself recomputes and
 // cross-checks them (release.go), so there is no way for a caller to lie
 // about either even in principle: the wire shape below has no field to lie
-// in (the meta part carries only version and kind).
+// in (the meta part carries only version, kind, and the app's capability
+// declaration — and that last one is re-validated here against caps's own
+// closed vocabulary before an artifact byte is read).
 //
 // Streamed, never buffered to disk: r.MultipartReader() reads one part at a
 // time. ParseMultipartForm was ruled out on purpose — it spills whatever
@@ -588,7 +842,16 @@ func (s *Server) handleAPIShip(w http.ResponseWriter, r *http.Request) {
 	var meta struct {
 		Version string `json:"version"`
 		Kind    string `json:"kind"`
+		// Capabilities is the app's declaration (internal/caps), ADDITIVE:
+		// absent from every request a CLI shipped before this field existed,
+		// and absent from every request that does not pass -capabilities. It
+		// is held raw so the refusal below carries caps's own message rather
+		// than "malformed meta part" — an unknown capability name is a
+		// specific, actionable thing to be told.
+		Capabilities json.RawMessage `json:"capabilities,omitempty"`
 	}
+	// The 8KiB limit stands unchanged: a capability block is a few hundred
+	// bytes, and the CLI sends the canonical re-marshal, not a file verbatim.
 	if err := json.NewDecoder(io.LimitReader(first, 8<<10)).Decode(&meta); err != nil {
 		jsonError(w, http.StatusBadRequest, "malformed meta part")
 		return
@@ -601,6 +864,26 @@ func (s *Server) handleAPIShip(w http.ResponseWriter, r *http.Request) {
 	if meta.Kind != "binary" && meta.Kind != "static" {
 		jsonError(w, http.StatusBadRequest, `invalid kind (want "binary" or "static")`)
 		return
+	}
+	// Decoded and validated HERE — before a single artifact part is read, let
+	// alone buffered — so a bad declaration costs the caller nothing but the
+	// meta part. release.Ship would reach the same verdict through
+	// validateManifest, but only after every byte had crossed the wire, and
+	// not at all on the already-shipped short-circuit below.
+	var declared *caps.Set
+	if len(meta.Capabilities) > 0 {
+		if err := json.Unmarshal(meta.Capabilities, &declared); err != nil {
+			jsonError(w, http.StatusBadRequest, capsRefusal(err))
+			return
+		}
+		if declared == nil {
+			jsonError(w, http.StatusBadRequest, "capabilities: null — omit the key to ship no capabilities")
+			return
+		}
+		if err := caps.ValidCapabilities(app, declared); err != nil {
+			jsonError(w, http.StatusBadRequest, capsRefusal(err))
+			return
+		}
 	}
 	maxParts := apiShipMaxPartsBinary
 	if meta.Kind == "static" {
@@ -673,13 +956,14 @@ func (s *Server) handleAPIShip(w http.ResponseWriter, r *http.Request) {
 	}
 
 	m := release.Manifest{
-		Schema:    1,
-		App:       app,
-		Version:   ver,
-		Kind:      meta.Kind,
-		BuiltBy:   "console-api " + version.Build,
-		BuiltAt:   time.Now().UTC().Format(time.RFC3339),
-		Artifacts: artifacts,
+		Schema:       1,
+		App:          app,
+		Version:      ver,
+		Kind:         meta.Kind,
+		BuiltBy:      "console-api " + version.Build,
+		BuiltAt:      time.Now().UTC().Format(time.RFC3339),
+		Artifacts:    artifacts,
+		Capabilities: declared, // nil when the meta part carried no key
 	}
 	// Longer than the other CLI doors' 15-20s: this one moves real bytes —
 	// up to apiShipMaxBytes of them — into the bucket, not a handful of
@@ -704,6 +988,19 @@ func (s *Server) handleAPIShip(w http.ResponseWriter, r *http.Request) {
 				"version "+ver+" was already shipped with different content — versions are immutable; ship under a new version")
 			return
 		}
+		// Artifacts alone are not the whole of what a version means any more.
+		// The capability block decides the SHAPE OF THE UNIT the bytes run
+		// in — which user, which privileged ports, which runtime dir — so a
+		// re-ship of the same bytes with a different block is a different
+		// release in every way that matters on a box. Without this check the
+		// short-circuit below would answer 200 and silently keep the FIRST
+		// block, which is the immutability promise broken for exactly the
+		// field that changes the most about how the app runs.
+		if !shipCapabilitiesMatch(existing.Capabilities, declared) {
+			jsonError(w, http.StatusConflict,
+				"version "+ver+" was already shipped with different capabilities — versions are immutable; ship under a new version")
+			return
+		}
 		// Identical content already shipped: answer success without
 		// writing anything — calling release.Ship again would only
 		// rediscover this the slow way, and would in fact trip its OWN
@@ -714,9 +1011,12 @@ func (s *Server) handleAPIShip(w http.ResponseWriter, r *http.Request) {
 		for name, a := range existing.Artifacts {
 			out[name] = map[string]any{"sha256": a.SHA256, "size": a.Size}
 		}
-		writeJSON(w, http.StatusOK, map[string]any{
-			"result": "shipped", "version": ver, "artifacts": out,
-		})
+		body := map[string]any{"result": "shipped", "version": ver, "artifacts": out}
+		// The stored block, not `declared` — they are equal by the check just
+		// above, and echoing what is ON RECORD is the honest answer to "what
+		// did this version end up declaring".
+		addCapabilitiesEcho(body, existing.Capabilities)
+		writeJSON(w, http.StatusOK, body)
 		return
 	}
 
@@ -745,7 +1045,43 @@ func (s *Server) handleAPIShip(w http.ResponseWriter, r *http.Request) {
 	for name, a := range artifacts {
 		out[name] = map[string]any{"sha256": a.SHA256, "size": a.Size}
 	}
-	writeJSON(w, http.StatusCreated, map[string]any{
-		"result": "shipped", "version": ver, "artifacts": out,
-	})
+	body := map[string]any{"result": "shipped", "version": ver, "artifacts": out}
+	addCapabilitiesEcho(body, m.Capabilities)
+	writeJSON(w, http.StatusCreated, body)
+}
+
+// addCapabilitiesEcho adds the "capabilities" key to a ship response: the
+// canonical JSON of the block that was actually STORED, or nothing at all when
+// the version declares none.
+//
+// It exists to close the removal signal (2026-08-03 review, I3). `capabilities`
+// is an unknown JSON key to any console built before it existed, and Go's
+// decoder ignores unknown keys — so an un-upgraded console meeting a `carlos
+// ship -capabilities` request drops the block on the floor, writes a manifest
+// that declares NOTHING, and answers 201. On the box that manifest is not
+// "nothing new"; it is a manifest that resolves and declares no capabilities,
+// which is the REMOVAL instruction — converge deletes the drop-ins, and :25
+// comes off a running mail server because a binary somewhere was old. The
+// deploy order in §3b exists to prevent exactly this, and an echo is what
+// makes violating it loud instead of silent: a client that sent a block and
+// gets no echo back knows it is talking to a console that did not understand
+// it, before the release is ever promoted.
+//
+// Additive in the direction that costs nothing: a client that does not read
+// the field is unaffected, and a version with no capabilities carries no key —
+// so the response bytes for every ship the fleet does today are unchanged.
+func addCapabilitiesEcho(body map[string]any, set *caps.Set) {
+	if set == nil {
+		return
+	}
+	b, err := json.Marshal(set)
+	if err != nil {
+		// Unreachable — caps.Set has no custom marshaller — and omitting the
+		// key is the fail-closed direction: a client that sent capabilities
+		// refuses on a missing echo, which is the same verdict it would reach
+		// if this console were the old one.
+		log.Printf("console: api ship: marshal capabilities echo: %v", err)
+		return
+	}
+	body["capabilities"] = json.RawMessage(b)
 }

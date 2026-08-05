@@ -106,6 +106,12 @@ func getForWriteAt(ctx context.Context, s release.Store, key, app string) (Manif
 // surfaces as release.ErrCASConflict — callers report it and let the operator
 // re-run; there is no automatic retry, matching release.Promote's own
 // behavior.
+//
+// On success it also touches the app's generation object (generation.go), so
+// the change is visible to the agent's fast loop within seconds rather than
+// at the next hourly sweep. Best-effort by construction: the manifest write
+// has already landed by then, so a failed touch is logged, never returned
+// (see touchLogged).
 func apply(ctx context.Context, s release.Store, acct, app, bundle string, sets map[string]Var, unsets []string) (int, error) {
 	if !release.ValidAccount(acct) {
 		return 0, fmt.Errorf("config: invalid account %q", acct)
@@ -113,7 +119,12 @@ func apply(ctx context.Context, s release.Store, acct, app, bundle string, sets 
 	if !release.ValidApp(app) {
 		return 0, fmt.Errorf("config: invalid app %q", app)
 	}
-	return applyAt(ctx, s, Key(acct, app), app, bundle, sets, unsets)
+	removed, err := applyAt(ctx, s, Key(acct, app), app, bundle, sets, unsets)
+	if err != nil {
+		return 0, err
+	}
+	touchLogged(ctx, s, acct, app)
+	return removed, nil
 }
 
 // applyAt is apply generalized to any manifest key — see getIfExistsAt's doc
@@ -260,6 +271,13 @@ func SetExecDelivery(ctx context.Context, s release.Store, acct, app, value stri
 	if err != nil {
 		return err
 	}
-	_, err = s.Put(ctx, key, raw, etag)
-	return err
+	if _, err := s.Put(ctx, key, raw, etag); err != nil {
+		return err
+	}
+	// The opt-in flag changes what SyncExec delivers for this app's routes,
+	// so it is a config change like any other and earns the same fast
+	// convergence — see apply's comment for why the touch cannot fail this
+	// call.
+	touchLogged(ctx, s, acct, app)
+	return nil
 }

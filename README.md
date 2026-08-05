@@ -112,9 +112,9 @@ origin), expires in 90 days, and is listed with a revoke button at
     carlos auth logout                       # revokes the token, then forgets it
 
 **Shipping from a logged-in laptop.** Once you're logged in, `ship`,
-`promote`, `rollback` and `channels` speak through the console instead of the
-bucket directly — no `CARLOS_DEPLOYMENT_BUCKET`/`_DIR` on a developer's
-machine at all:
+`promote`, `rollback`, `channels`, and `env`/`secrets` (issue #43) speak
+through the console instead of the bucket directly — no
+`CARLOS_DEPLOYMENT_BUCKET`/`_DIR` on a developer's machine at all:
 
     carlos ship -app blog -version $(git rev-parse --short HEAD) -target linux-arm64 blog-linux-arm64
     carlos promote -app blog abc1234 canary/my-branch
@@ -193,6 +193,15 @@ sealed client-side via `carlos secrets` — the bucket never sees plaintext.
     carlos secrets set -app keymail SES_SECRET=...   # sealed with CARLOS_SECRETS_PUBKEY before upload
     carlos secrets list -app keymail                 # key names only — a value is never readable again
 
+Like `ship`/`promote` (see "From the CLI" above), `env` and `secrets` work
+through a logged-in console with no `CARLOS_DEPLOYMENT_BUCKET`/`_DIR` on your
+machine at all (issue #43) — `carlos auth login` alone is enough, including
+for `secrets set`: with no `CARLOS_SECRETS_PUBKEY` in your own shell, it
+seals against the console's own served public key instead (set via
+`CARLOS_SECRETS_PUBKEY` in *the console's* environment; the private half
+never leaves the hosts that hold it either way). Direct-bucket mode
+(`CARLOS_DEPLOYMENT_BUCKET`/`_DIR` set) is unchanged.
+
 The keypair is the mirror image of the release signing pair:
 `CARLOS_SECRETS_PUBKEY` only encrypts and can be held widely (CI, laptops
 — write-only credentials); `CARLOS_SECRETS_KEY` decrypts and belongs in
@@ -204,6 +213,9 @@ Hosts converge during the hourly root `carlos adopt` pass: with
 `/etc/carlos/apps/<route.Host>.env` (the file `carlos-app@.service`
 already reads) and restarts routes whose file changed. With it unset,
 config sync is inert — the same convention as every other optional loop.
+A write also reaches exec-backed instances in seconds rather than waiting
+for that hourly pass (issue #44) via the agent's own fast poll loop; run
+`carlos env sync -app <a>` to request convergence on demand.
 
 Operational notes:
 
@@ -419,3 +431,115 @@ for the full design.
 
 The `days/` rollups are written from the first flush onward but nothing
 renders them yet — they are the history a later trend view will read.
+
+## App capabilities
+
+A handful of apps need more from the platform than the `carlos-app@<host>`
+template gives every instance for free — a subcommand other than `serve`, a
+privileged port, the box's cloud instance role. Rather than hand-provision a
+bespoke unit per app, a release **declares** what it needs and the platform
+decides how — and whether — to provide it, from a closed vocabulary of seven
+names. See
+[`docs/superpowers/specs/2026-08-03-app-capabilities-design.md`](docs/superpowers/specs/2026-08-03-app-capabilities-design.md)
+for the full design; this section is the operator-facing summary.
+
+**The manifest shape** — an optional `capabilities` object on the release
+manifest, additive to schema 1 (a manifest with no `capabilities` key parses
+as "none", today's behaviour byte for byte):
+
+    "capabilities": {
+      "v": 1,
+      "command": "relay",
+      "daemon": true,
+      "children": true,
+      "runtime_dir": "keymail",
+      "ports": [ { "port": 25, "name": "mx" } ],
+      "data": { "replicate": "app" },
+      "host_role": true
+    }
+
+`command`, `daemon`, `children`, `runtime_dir` and `data` are self-service —
+they shape only the app's own sandbox and materialize from the manifest
+alone. `ports` and `host_role` are operator-consented: declaring one asks for
+it, but nothing materializes until an operator has granted it **on that
+specific box**, because the resource (a privileged port, the box's IAM role)
+is box-local, not fleet-wide.
+
+**Declaring a capability** rides `carlos ship -capabilities <file.json>`,
+where the file holds exactly the `capabilities` object above (not a whole
+manifest). The same strict decoder and validation gate ship and adopt both
+run: an unknown capability name or field, a bad charset, a reserved
+`runtime_dir`, or an out-of-range/reserved port is refused at the ship
+terminal, where a human is standing to read it — no per-capability flags,
+because a flag vocabulary would drift from `internal/caps`'s own.
+
+**Granting a capability** is `carlos route`, per route, per box:
+
+    carlos route -host keymail.dev -backing unit      # first: grants need it
+    carlos route -host keymail.dev -grant port:25
+    carlos route -host keymail.dev -grant host-role
+    carlos route -host keymail.dev -revoke port:25
+    carlos route -host keymail.dev -hibernate=false
+
+Each of `-backing`, `-grant`/`-revoke` and `-hibernate` is its own operation:
+they require `-host` (never `-app` — a bulk grant is precisely the operation
+nobody should be able to type by accident), and none of them combines with
+another, or with `-channel`/`-environment`, in one invocation.
+
+The order above is not cosmetic. **A grant requires unit backing**: a route
+that is not a `kind=instance`, `backing=unit` row has nothing for a grant to
+materialize into, so `-grant`/`-revoke` are refused there, and grants cannot
+be staged ahead of a migration. `-backing unit` is the switch that moves a
+route from an agent-run exec child onto a `carlos-app@<host>` systemd
+instance; an exec-backed route that declares capabilities materializes
+nothing and is advised once per pass until it is switched over (see the
+design's §5 migration steps). Stamping it arms the **hourly**
+`carlos-adopt.timer`, and `carlos adopt` for a `daemon` route enables and
+STARTS the service — so the data copy comes before the stamp, not after it.
+
+A declared-but-ungranted capability does not fail the app or fail adoption:
+the drop-in simply is not written, and the hourly adopt pass logs one line
+naming the route, the capability, and the exact grant command. The mirror
+line is there too — a token this box has granted that the live release no
+longer declares materializes nothing, and is named with the revoke command
+rather than left sitting in the registry looking like live authority.
+
+**Deploy order is pinned**, same rule and reason as scoped signing keys: the
+platform binaries that understand a capability name have to be on the box
+*before* a release declaring it, never after. An older binary meeting a
+manifest it does not understand refuses the version on that box — not
+staged, not pointed at — rather than materialize a unit missing something
+the app says it needs.
+
+**"Platform binaries" includes the console binary**, and on the flagship that
+is the one that matters: `carlos ship` in API mode posts through the console,
+so the console is what either understands the `capabilities` key or silently
+drops it as an unknown JSON field — storing a manifest that declares nothing,
+which on a box is the instruction to REMOVE the drop-ins. The ship response
+therefore echoes the capability block it stored, and `carlos ship` fails hard
+when it sent a block and gets no echo back ("this console does not understand
+capability declarations — update the console binary first, or ship without
+`-capabilities`"). Update the console before shipping a capability-bearing
+release.
+
+**What refuses vs what leaves alone** — the distinction that matters most:
+
+- An unreadable or unresolved staged manifest **leaves every drop-in exactly
+  as it is** and logs once per pass. A bucket hiccup must never strip `:25`
+  off a running mail server.
+- A manifest that actually resolves and no longer declares a capability (or
+  a grant that gets revoked) **removes** the generated drop-in.
+- A hand-edited drop-in — anything at the generated path without the
+  `# GENERATED by carlos adopt — do not hand-edit` marker on its first
+  line — is never overwritten and never deleted; it is reported and that
+  unit's half is skipped while the other half still converges.
+- An unknown capability name or an unsupported `"v"` refuses the *version on
+  that box*, not the whole fleet — the box keeps serving what it already
+  runs.
+
+Console gets, at most, a read-only line beside each route's other facts —
+"granted: host-role, port:25" for a route with grants, nothing at all
+otherwise, and only on routes belonging to the account whose page it is.
+There is no console UI for granting or revoking; grants stay a `carlos route`
+operation on the box, and nothing about the console's
+sign-in/session/CSRF/owner gates changes.

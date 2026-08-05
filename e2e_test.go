@@ -63,20 +63,29 @@ func e2eGet(t *testing.T, base, host, path string) (int, string) {
 	return resp.StatusCode, string(b)
 }
 
-// carlosTestEnv is os.Environ() with the operator's real login masked:
-// CARLOS_CREDENTIALS points into the test's own tempdir, where no
-// credential exists. Every subprocess that runs the carlos binary MUST
-// build its env through this. A test that inherits the real
-// ~/.carlos/credentials is one `go test ./...` on a logged-in laptop away
-// from writing to a production console — which is exactly how 40+ test
-// accounts got minted on the flagship (2026-08-04).
+// carlosTestEnv is os.Environ() with the operator's real login and console
+// state masked: CARLOS_CREDENTIALS points into the test's own tempdir where
+// no credential exists, HOME is a scratch dir (the binary reads
+// ~/.carlos/config for the default console), and CARLOS_CONSOLE is cleared.
+// Every subprocess that runs the carlos binary MUST build its env through
+// this AND set cmd.Dir to a scratch dir — the binary walks cwd ancestors
+// for .carlos/config, so a subprocess running from the real checkout reads
+// the developer's real config the moment one exists. A test that inherits
+// the real ~/.carlos is one `go test ./...` on a logged-in laptop away from
+// writing to a production console — which is exactly how 40+ test accounts
+// got minted on the flagship (2026-08-04).
 //
 // Duplicated in scopedkeys_e2e_test.go: this file is package main_test (an
 // external test package), that one is package main, and the two cannot
 // share an unexported helper across the package boundary.
 func carlosTestEnv(t *testing.T, extra ...string) []string {
 	t.Helper()
-	env := append(os.Environ(), "CARLOS_CREDENTIALS="+filepath.Join(t.TempDir(), "credentials"))
+	scratch := t.TempDir()
+	env := append(os.Environ(),
+		"CARLOS_CREDENTIALS="+filepath.Join(scratch, "credentials"),
+		"HOME="+scratch,
+		"CARLOS_CONSOLE=",
+	)
 	return append(env, extra...)
 }
 
@@ -497,7 +506,11 @@ func TestStatusCLI(t *testing.T) {
 	if err := os.MkdirAll(dryRunDir, 0o755); err != nil {
 		t.Fatalf("mkdir dry-run dir: %v", err)
 	}
-	out, err := exec.Command(carlosBin, "status", "-dry-run", dryRunDir).CombinedOutput()
+	// pick() walks cwd ancestors for .carlos/config, so the subprocess must not run from the real checkout.
+	cmd := exec.Command(carlosBin, "status", "-dry-run", dryRunDir)
+	cmd.Env = append(os.Environ(), "HOME="+tmp, "CARLOS_CONSOLE=")
+	cmd.Dir = tmp
+	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("carlos status -dry-run %s: %v\n%s", dryRunDir, err, out)
 	}
@@ -505,7 +518,10 @@ func TestStatusCLI(t *testing.T) {
 		t.Errorf("carlos status -dry-run output = %q, want it to contain %q", out, "dry-run: no leaks")
 	}
 
-	if err := exec.Command(carlosBin, "status").Run(); err == nil {
+	cmd = exec.Command(carlosBin, "status")
+	cmd.Env = append(os.Environ(), "HOME="+tmp, "CARLOS_CONSOLE=")
+	cmd.Dir = tmp
+	if err := cmd.Run(); err == nil {
 		t.Error("carlos status with no -dry-run flag: want a non-zero exit, got 0")
 	}
 }
@@ -702,11 +718,18 @@ func TestAccountsCLI(t *testing.T) {
 	}
 	storeDir := filepath.Join(tmp, "store")
 	regPath := filepath.Join(tmp, "registry.db")
+	// The subprocess must never see the operator's real ~/.carlos — a genuine
+	// login on the developer's machine makes ownerless `accounts create`
+	// succeed (the logged-in identity becomes the owner, by design) and
+	// flips this test's answer. carlosTestEnv masks credentials, HOME and
+	// CARLOS_CONSOLE; cmd.Dir below closes the cwd-walk path.
 	env := carlosTestEnv(t, "CARLOS_DEPLOYMENT_DIR="+storeDir)
 	run := func(args ...string) string {
 		t.Helper()
 		cmd := exec.Command(carlosBin, args...)
 		cmd.Env = env
+		// The binary now walks cwd ancestors for .carlos/config, so the subprocess must not run from the real checkout.
+		cmd.Dir = tmp
 		out, err := cmd.CombinedOutput()
 		if err != nil {
 			t.Fatalf("carlos %s: %v\n%s", strings.Join(args, " "), err, out)
@@ -744,6 +767,7 @@ func TestAccountsCLI(t *testing.T) {
 	// rather than print a shrug.
 	failed := exec.Command(carlosBin, "accounts", "create", "-registry", regPath, "-name", "kass")
 	failed.Env = env
+	failed.Dir = tmp
 	refusal, err := failed.CombinedOutput()
 	if err == nil {
 		t.Fatalf("accounts create with no -owner succeeded — that is the ownerless account bug:\n%s", refusal)
@@ -761,6 +785,7 @@ func TestAccountsCLI(t *testing.T) {
 	// open either.
 	failed = exec.Command(carlosBin, "accounts", "create", "-registry", regPath, "-name", "kass", "-owner", "paul")
 	failed.Env = env
+	failed.Dir = tmp
 	if refusal, err := failed.CombinedOutput(); err == nil {
 		t.Errorf("accounts create accepted the non-address owner %q:\n%s", "paul", refusal)
 	}
@@ -911,11 +936,16 @@ func TestAccountsMigrateTakesTheLiveObjects(t *testing.T) {
 	}
 	env := carlosTestEnv(t,
 		"CARLOS_DEPLOYMENT_DIR="+storeDir,
-		"CARLOS_RELEASE_PUBKEY="+pubB64)
+		"CARLOS_RELEASE_PUBKEY="+pubB64,
+		"HOME="+tmp,
+		"CARLOS_CONSOLE=",
+	)
 	run := func(args ...string) (string, error) {
 		t.Helper()
 		cmd := exec.Command(carlosBin, args...)
 		cmd.Env = env
+		// pick() walks cwd ancestors for .carlos/config, so the subprocess must not run from the real checkout.
+		cmd.Dir = tmp
 		out, err := cmd.CombinedOutput()
 		return string(out), err
 	}
@@ -1062,11 +1092,16 @@ func TestAccountsMigrateDoesNotCopyTheProductionFlag(t *testing.T) {
 	}
 	env := append(os.Environ(),
 		"CARLOS_DEPLOYMENT_DIR="+storeDir,
-		"CARLOS_RELEASE_PUBKEY="+pubB64)
+		"CARLOS_RELEASE_PUBKEY="+pubB64,
+		"HOME="+tmp,
+		"CARLOS_CONSOLE=",
+	)
 	run := func(args ...string) (string, error) {
 		t.Helper()
 		cmd := exec.Command(carlosBin, args...)
 		cmd.Env = env
+		// pick() walks cwd ancestors for .carlos/config, so the subprocess must not run from the real checkout.
+		cmd.Dir = tmp
 		out, err := cmd.CombinedOutput()
 		return string(out), err
 	}
@@ -1261,8 +1296,12 @@ func TestAddUnitBackingRequiresDBForHibernate(t *testing.T) {
 	regPath := filepath.Join(tmp, "registry.db")
 
 	// No -db: refused, non-zero exit, no row written.
-	out, err := exec.Command(carlosBin, "add", "-registry", regPath, "-app", "kass",
-		"-backing", "unit", "-hibernate", "no-db.example.com").CombinedOutput()
+	// pick() walks cwd ancestors for .carlos/config, so the subprocess must not run from the real checkout.
+	cmd := exec.Command(carlosBin, "add", "-registry", regPath, "-app", "kass",
+		"-backing", "unit", "-hibernate", "no-db.example.com")
+	cmd.Env = append(os.Environ(), "HOME="+tmp, "CARLOS_CONSOLE=")
+	cmd.Dir = tmp
+	out, err := cmd.CombinedOutput()
 	if err == nil {
 		t.Fatalf("add -backing unit -hibernate with no -db: want non-zero exit, got 0\n%s", out)
 	}
@@ -1273,8 +1312,11 @@ func TestAddUnitBackingRequiresDBForHibernate(t *testing.T) {
 	// With -db: succeeds, and the route's DBPath is exactly what was given
 	// (ops.FleetDBs reads this verbatim — no default synthesized here).
 	dbPath := filepath.Join(tmp, "unit-state", "app.db")
-	out, err = exec.Command(carlosBin, "add", "-registry", regPath, "-app", "kass",
-		"-backing", "unit", "-hibernate", "-db", dbPath, "with-db.example.com").CombinedOutput()
+	cmd = exec.Command(carlosBin, "add", "-registry", regPath, "-app", "kass",
+		"-backing", "unit", "-hibernate", "-db", dbPath, "with-db.example.com")
+	cmd.Env = append(os.Environ(), "HOME="+tmp, "CARLOS_CONSOLE=")
+	cmd.Dir = tmp
+	out, err = cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("add -backing unit -hibernate -db %s: %v\n%s", dbPath, err, out)
 	}
@@ -1432,11 +1474,16 @@ func TestAccountsMigrateLegacyIntoOps(t *testing.T) {
 	}
 	env := carlosTestEnv(t,
 		"CARLOS_DEPLOYMENT_DIR="+storeDir,
-		"CARLOS_RELEASE_PUBKEY="+pubB64)
+		"CARLOS_RELEASE_PUBKEY="+pubB64,
+		"HOME="+tmp,
+		"CARLOS_CONSOLE=",
+	)
 	run := func(args ...string) (string, error) {
 		t.Helper()
 		cmd := exec.Command(carlosBin, args...)
 		cmd.Env = env
+		// pick() walks cwd ancestors for .carlos/config, so the subprocess must not run from the real checkout.
+		cmd.Dir = tmp
 		out, err := cmd.CombinedOutput()
 		return string(out), err
 	}
@@ -1548,6 +1595,8 @@ func TestEnvCLI(t *testing.T) {
 		t.Helper()
 		cmd := exec.Command(carlosBin, args...)
 		cmd.Env = env
+		// pick() walks cwd ancestors for .carlos/config, so the subprocess must not run from the real checkout.
+		cmd.Dir = tmp
 		out, err := cmd.CombinedOutput()
 		if err != nil {
 			t.Fatalf("carlos %s: %v\n%s", strings.Join(args, " "), err, out)
@@ -1599,6 +1648,8 @@ func TestSecretsCLI(t *testing.T) {
 		t.Helper()
 		cmd := exec.Command(carlosBin, args...)
 		cmd.Env = env
+		// pick() walks cwd ancestors for .carlos/config, so the subprocess must not run from the real checkout.
+		cmd.Dir = tmp
 		out, err := cmd.CombinedOutput()
 		if err != nil {
 			t.Fatalf("carlos %s: %v\n%s", strings.Join(args, " "), err, out)
@@ -1677,6 +1728,8 @@ func TestEnvironmentBundlesCLI(t *testing.T) {
 		t.Helper()
 		cmd := exec.Command(carlosBin, args...)
 		cmd.Env = env
+		// pick() walks cwd ancestors for .carlos/config, so the subprocess must not run from the real checkout.
+		cmd.Dir = tmp
 		out, err := cmd.CombinedOutput()
 		if err != nil {
 			t.Fatalf("carlos %s: %v\n%s", strings.Join(args, " "), err, out)
@@ -1687,6 +1740,8 @@ func TestEnvironmentBundlesCLI(t *testing.T) {
 		t.Helper()
 		cmd := exec.Command(carlosBin, args...)
 		cmd.Env = env
+		// pick() walks cwd ancestors for .carlos/config, so the subprocess must not run from the real checkout.
+		cmd.Dir = tmp
 		out, err := cmd.CombinedOutput()
 		if err == nil {
 			t.Fatalf("carlos %s: succeeded, want a refusal\n%s", strings.Join(args, " "), out)
@@ -1824,6 +1879,8 @@ func TestExecDeliveryCLI(t *testing.T) {
 		t.Helper()
 		cmd := exec.Command(carlosBin, args...)
 		cmd.Env = env
+		// pick() walks cwd ancestors for .carlos/config, so the subprocess must not run from the real checkout.
+		cmd.Dir = tmp
 		out, err := cmd.CombinedOutput()
 		if err != nil {
 			t.Fatalf("carlos %s: %v\n%s", strings.Join(args, " "), err, out)
@@ -1834,6 +1891,8 @@ func TestExecDeliveryCLI(t *testing.T) {
 		t.Helper()
 		cmd := exec.Command(carlosBin, args...)
 		cmd.Env = env
+		// pick() walks cwd ancestors for .carlos/config, so the subprocess must not run from the real checkout.
+		cmd.Dir = tmp
 		out, err := cmd.CombinedOutput()
 		if err == nil {
 			t.Fatalf("carlos %s: succeeded, want a refusal\n%s", strings.Join(args, " "), out)
@@ -1930,6 +1989,8 @@ func TestEnvironmentMergeVisibleFromCLI(t *testing.T) {
 		t.Helper()
 		cmd := exec.Command(carlosBin, args...)
 		cmd.Env = env
+		// pick() walks cwd ancestors for .carlos/config, so the subprocess must not run from the real checkout.
+		cmd.Dir = tmp
 		if out, err := cmd.CombinedOutput(); err != nil {
 			t.Fatalf("carlos %s: %v\n%s", strings.Join(args, " "), err, out)
 		}
@@ -2003,11 +2064,16 @@ func TestRouteCLI(t *testing.T) {
 	}
 	env := carlosTestEnv(t,
 		"CARLOS_DEPLOYMENT_DIR="+storeDir,
-		"CARLOS_RELEASE_PUBKEY="+pubB64)
+		"CARLOS_RELEASE_PUBKEY="+pubB64,
+		"HOME="+tmp,
+		"CARLOS_CONSOLE=",
+	)
 	run := func(args ...string) (string, error) {
 		t.Helper()
 		cmd := exec.Command(carlosBin, args...)
 		cmd.Env = env
+		// pick() walks cwd ancestors for .carlos/config, so the subprocess must not run from the real checkout.
+		cmd.Dir = tmp
 		out, err := cmd.CombinedOutput()
 		return string(out), err
 	}
@@ -2274,6 +2340,7 @@ type routeTestFixture struct {
 	bin      string
 	storeDir string
 	regPath  string
+	tmpDir   string
 	store    release.Store
 	priv     ed25519.PrivateKey
 	pubB64   string
@@ -2303,7 +2370,7 @@ func newRouteTestFixture(t *testing.T) *routeTestFixture {
 	}
 	return &routeTestFixture{
 		t: t, bin: bin, storeDir: storeDir, regPath: filepath.Join(tmp, "registry.db"),
-		store: release.NewDirStore(storeDir), priv: priv, pubB64: pubB64,
+		tmpDir: tmp, store: release.NewDirStore(storeDir), priv: priv, pubB64: pubB64,
 	}
 }
 
@@ -2314,6 +2381,8 @@ func (f *routeTestFixture) run(env []string, args ...string) (string, error) {
 	f.t.Helper()
 	cmd := exec.Command(f.bin, args...)
 	cmd.Env = env
+	// pick() walks cwd ancestors for .carlos/config, so the subprocess must not run from the real checkout.
+	cmd.Dir = f.tmpDir
 	out, err := cmd.CombinedOutput()
 	return string(out), err
 }
@@ -2321,7 +2390,10 @@ func (f *routeTestFixture) run(env []string, args ...string) (string, error) {
 func (f *routeTestFixture) fullEnv() []string {
 	return carlosTestEnv(f.t,
 		"CARLOS_DEPLOYMENT_DIR="+f.storeDir,
-		"CARLOS_RELEASE_PUBKEY="+f.pubB64)
+		"CARLOS_RELEASE_PUBKEY="+f.pubB64,
+		"HOME="+f.tmpDir,
+		"CARLOS_CONSOLE=",
+	)
 }
 
 func (f *routeTestFixture) ship(acct, app, version string) {
@@ -3163,11 +3235,16 @@ func TestAccountsMigrateLegacyKeepsNewerQualifiedPointer(t *testing.T) {
 	}
 	env := carlosTestEnv(t,
 		"CARLOS_DEPLOYMENT_DIR="+storeDir,
-		"CARLOS_RELEASE_PUBKEY="+pubB64)
+		"CARLOS_RELEASE_PUBKEY="+pubB64,
+		"HOME="+tmp,
+		"CARLOS_CONSOLE=",
+	)
 	run := func(args ...string) (string, error) {
 		t.Helper()
 		cmd := exec.Command(carlosBin, args...)
 		cmd.Env = env
+		// pick() walks cwd ancestors for .carlos/config, so the subprocess must not run from the real checkout.
+		cmd.Dir = tmp
 		out, err := cmd.CombinedOutput()
 		return string(out), err
 	}
@@ -3227,5 +3304,156 @@ func TestAccountsMigrateLegacyKeepsNewerQualifiedPointer(t *testing.T) {
 	// And v1's artifacts still migrated (rollback targets preserved).
 	if _, _, err := store.Get(ctx, release.AppPrefix(release.OpsAccount, "consoleish")+"releases/v1/manifest.json"); err != nil {
 		t.Errorf("v1's manifest did not migrate: %v", err)
+	}
+}
+
+// routeOf returns a whole registry row, for the assertions that need more
+// than one column of it.
+func (f *routeTestFixture) routeOf(host string) registry.Route {
+	f.t.Helper()
+	reg, err := registry.Open(f.regPath)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	defer reg.Close()
+	rt, err := reg.Get(host)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	if rt == nil {
+		f.t.Fatalf("no route for host %q", host)
+	}
+	return *rt
+}
+
+// TestRouteBackingRefusesAnUnknownValue is the 2026-08-03 review's I1:
+// runRouteBacking's doc comment already claimed the value was checked "at the
+// flag before the registry is even opened", and nothing performed the check.
+// registry.SetBacking writes the column verbatim, and release.adoptable
+// compares against BackingUnit EXACTLY — so `-backing unti` was accepted,
+// stored "unti", and left the route neither unit-backed nor visibly wrong: the
+// migration's one write, silently a no-op that only shows up as an app that
+// never gets its capabilities.
+//
+// The refusal has to NAME both legal values, because the empty one is a real
+// value of this column and an operator cannot guess that from a rejection.
+func TestRouteBackingRefusesAnUnknownValue(t *testing.T) {
+	f := newRouteTestFixture(t)
+	f.addRoute(registry.Route{Host: "keymail.dev", Kind: "instance", App: "keymail",
+		Channel: "stable", Status: "ready"})
+
+	out, err := f.run(f.fullEnv(), "route", "-registry", f.regPath, "-host", "keymail.dev", "-backing", "unti")
+	if err == nil {
+		t.Fatalf("a misspelled -backing value was accepted:\n%s", out)
+	}
+	for _, want := range []string{"unti", "unit", `""`} {
+		if !strings.Contains(out, want) {
+			t.Errorf("refusal does not name %q:\n%s", want, out)
+		}
+	}
+	if got := f.routeOf("keymail.dev").Backing; got != "" {
+		t.Fatalf("backing column = %q after a refusal, want it untouched", got)
+	}
+}
+
+// TestRouteBackingIsExclusiveWithTheOtherAxes is I2: -backing is a
+// single-route axis exactly like -grant/-revoke and -hibernate, and it was not
+// held to their exclusions. Every combination below was a SILENT PARTIAL —
+// runRoute's switch runs grantAxis, then hibernateSet, then -backing, and the
+// channel/environment branch is unreachable once any of them is set — so the
+// command did SOME of what was typed and reported success for all of it. And
+// `-app x -backing unit` fell through to a registry lookup of the empty host,
+// answering `no route for host ""` instead of the require-host message.
+func TestRouteBackingIsExclusiveWithTheOtherAxes(t *testing.T) {
+	f := newRouteTestFixture(t)
+	f.ship(release.OpsAccount, "keymail", "v1")
+	f.promote(release.OpsAccount, "keymail", "stable", "v1")
+	f.promote(release.OpsAccount, "keymail", "canary/x", "v1")
+	f.addRoute(registry.Route{Host: "keymail.dev", Kind: "instance", App: "keymail",
+		Channel: "stable", Version: "v1", Status: "ready"})
+
+	cases := []struct {
+		name string
+		args []string
+		want string
+	}{
+		{
+			// The repoint would never have happened: the axis branch returns
+			// before the channel machinery is reached.
+			name: "-backing with -channel",
+			args: []string{"-host", "keymail.dev", "-backing", "unit", "-channel", "canary/x"},
+			want: "-channel",
+		},
+		{
+			name: "-backing with -environment",
+			args: []string{"-host", "keymail.dev", "-backing", "unit", "-environment", "eu"},
+			want: "-environment",
+		},
+		{
+			// The dangerous ordering: -hibernate is evaluated FIRST, so this
+			// used to write the hibernate column and drop the backing stamp.
+			name: "-hibernate=false with -backing",
+			args: []string{"-host", "keymail.dev", "-hibernate=false", "-backing", "unit"},
+			want: "mutually exclusive",
+		},
+		{
+			name: "-grant with -backing",
+			args: []string{"-host", "keymail.dev", "-grant", "port:25", "-backing", "unit"},
+			want: "mutually exclusive",
+		},
+		{
+			name: "-app with -backing gets the require-host message",
+			args: []string{"-app", "keymail", "-backing", "unit"},
+			want: "require -host",
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			args := append([]string{"route", "-registry", f.regPath}, c.args...)
+			out, err := f.run(f.fullEnv(), args...)
+			if err == nil {
+				t.Fatalf("%s was accepted:\n%s", c.name, out)
+			}
+			if !strings.Contains(out, c.want) {
+				t.Errorf("refusal does not contain %q:\n%s", c.want, out)
+			}
+			if strings.Contains(out, `no route for host ""`) {
+				t.Errorf("refusal is the empty-host lookup, not an axis rail:\n%s", out)
+			}
+			// Nothing written, on any axis, by any of them.
+			rt := f.routeOf("keymail.dev")
+			if rt.Backing != "" || rt.Hibernate || rt.Caps != "" || rt.Channel != "stable" || rt.Environment != "" {
+				t.Fatalf("a refused command still wrote: %+v", rt)
+			}
+		})
+	}
+}
+
+// The other half of the same rail: -backing ALONE, on its own route, still
+// works — and prints what the next adopt pass will do with the new value.
+// Without this the exclusions above could be satisfied by a verb that refuses
+// everything.
+func TestRouteBackingStampsAndSaysWhatHappensNext(t *testing.T) {
+	f := newRouteTestFixture(t)
+	f.addRoute(registry.Route{Host: "keymail.dev", Kind: "instance", App: "keymail",
+		Channel: "stable", Status: "ready"})
+
+	out, err := f.run(f.fullEnv(), "route", "-registry", f.regPath, "-host", "keymail.dev", "-backing", "unit")
+	if err != nil {
+		t.Fatalf("route -backing unit: %v\n%s", err, out)
+	}
+	if got := f.routeOf("keymail.dev").Backing; got != registry.BackingUnit {
+		t.Fatalf("backing column = %q, want %q", got, registry.BackingUnit)
+	}
+	if !strings.Contains(out, "capability drop-ins") {
+		t.Errorf("the stamp does not say what the next adopt pass will do:\n%s", out)
+	}
+	// And back again — the migration's reversibility depends on it.
+	out, err = f.run(f.fullEnv(), "route", "-registry", f.regPath, "-host", "keymail.dev", "-backing", "")
+	if err != nil {
+		t.Fatalf(`route -backing "": %v\n%s`, err, out)
+	}
+	if got := f.routeOf("keymail.dev").Backing; got != "" {
+		t.Fatalf("backing column = %q after clearing, want empty", got)
 	}
 }

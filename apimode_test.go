@@ -19,6 +19,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/carlosframework/platform/internal/appconfig"
+	"github.com/carlosframework/platform/internal/caps"
 	"github.com/carlosframework/platform/internal/edge"
 	"github.com/carlosframework/platform/internal/ledger"
 	"github.com/carlosframework/platform/internal/release"
@@ -262,7 +264,7 @@ func TestAPISessionShipMultipart(t *testing.T) {
 	res, err := s.ship(context.Background(), apiAcct{Seg: "acct"}, "app", "1.2.3", "binary", map[string]string{
 		"zeta-amd64":  fileB,
 		"alpha-amd64": fileA,
-	})
+	}, nil)
 	if err != nil {
 		t.Fatalf("ship: %v", err)
 	}
@@ -322,7 +324,7 @@ func TestAPISessionShipNoOp(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := newTestSession(ts.URL)
-	res, err := s.ship(context.Background(), apiAcct{Seg: "acct"}, "app", "1.2.3", "binary", map[string]string{"alpha-amd64": file})
+	res, err := s.ship(context.Background(), apiAcct{Seg: "acct"}, "app", "1.2.3", "binary", map[string]string{"alpha-amd64": file}, nil)
 	if err != nil {
 		t.Fatalf("ship: %v", err)
 	}
@@ -346,7 +348,7 @@ func TestAPISessionShipErrorSurfacesServerMessage(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := newTestSession(ts.URL)
-	_, err := s.ship(context.Background(), apiAcct{Seg: "acct"}, "app", "1.2.3", "binary", map[string]string{"alpha-amd64": file})
+	_, err := s.ship(context.Background(), apiAcct{Seg: "acct"}, "app", "1.2.3", "binary", map[string]string{"alpha-amd64": file}, nil)
 	if err == nil || !strings.Contains(err.Error(), "already shipped with different content") {
 		t.Fatalf("ship error = %v, want the server's conflict message", err)
 	}
@@ -388,7 +390,7 @@ func TestAPISessionShipSurvivesSlowServer(t *testing.T) {
 
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
-		_, err := s.ship(ctx, apiAcct{Seg: "acct"}, "app", "1.2.3", "binary", map[string]string{"alpha-amd64": file})
+		_, err := s.ship(ctx, apiAcct{Seg: "acct"}, "app", "1.2.3", "binary", map[string]string{"alpha-amd64": file}, nil)
 		if err == nil {
 			t.Fatal("ship with a tiny absolute client Timeout against a slow-to-answer server must fail")
 		}
@@ -412,7 +414,7 @@ func TestAPISessionShipSurvivesSlowServer(t *testing.T) {
 		// shipHTTPClientTimeout is back at its zero production default here
 		// (the sibling subtest above restored it) — only the context bounds
 		// this call.
-		res, err := s.ship(context.Background(), apiAcct{Seg: "acct"}, "app", "1.2.3", "binary", map[string]string{"alpha-amd64": file})
+		res, err := s.ship(context.Background(), apiAcct{Seg: "acct"}, "app", "1.2.3", "binary", map[string]string{"alpha-amd64": file}, nil)
 		if err != nil {
 			t.Fatalf("ship against a slow-but-healthy server = %v, want success", err)
 		}
@@ -1082,7 +1084,7 @@ func TestShipAPIStaticNamesSiteTarGz(t *testing.T) {
 
 	sess := newTestSession(ts.URL)
 	fs, acctRaw, acctIDRaw := newShipFlagSet(t, apiTestAccount, siteDir)
-	if err := runShipAPI(sess, apiAccount(acctRaw, acctIDRaw), fs, "titesite", "abc1234", "static", ""); err != nil {
+	if err := runShipAPI(sess, apiAccount(acctRaw, acctIDRaw), fs, "titesite", "abc1234", "static", "", nil); err != nil {
 		t.Fatalf("runShipAPI: %v", err)
 	}
 
@@ -1129,7 +1131,7 @@ func TestShipAPIStaticCleansUpTempFileOnServerError(t *testing.T) {
 
 	sess := newTestSession(ts.URL)
 	fs, acctRaw, acctIDRaw := newShipFlagSet(t, apiTestAccount, siteDir)
-	if err := runShipAPI(sess, apiAccount(acctRaw, acctIDRaw), fs, "titesite", "abc1234", "static", ""); err == nil {
+	if err := runShipAPI(sess, apiAccount(acctRaw, acctIDRaw), fs, "titesite", "abc1234", "static", "", nil); err == nil {
 		t.Fatal("runShipAPI against a failing server must error")
 	}
 
@@ -1195,7 +1197,7 @@ func TestShipAPIMultiFileGoodBasenames(t *testing.T) {
 
 	sess := newTestSession(ts.URL)
 	fs, acctRaw, acctIDRaw := newShipFlagSet(t, apiTestAccount, fileArm, fileAmd)
-	if err := runShipAPI(sess, apiAccount(acctRaw, acctIDRaw), fs, "titogo", "abc1234", "binary", "linux-arm64"); err != nil {
+	if err := runShipAPI(sess, apiAccount(acctRaw, acctIDRaw), fs, "titogo", "abc1234", "binary", "linux-arm64", nil); err != nil {
 		t.Fatalf("runShipAPI: %v", err)
 	}
 
@@ -1237,7 +1239,7 @@ func TestShipAPIMultiFileBadBasenameRefused(t *testing.T) {
 
 	sess := newTestSession(ts.URL)
 	fs, acctRaw, acctIDRaw := newShipFlagSet(t, apiTestAccount, fileGood, fileBad)
-	err := runShipAPI(sess, apiAccount(acctRaw, acctIDRaw), fs, "titogo", "abc1234", "binary", "linux-arm64")
+	err := runShipAPI(sess, apiAccount(acctRaw, acctIDRaw), fs, "titogo", "abc1234", "binary", "linux-arm64", nil)
 	if err == nil {
 		t.Fatal("runShipAPI with a bad basename must error")
 	}
@@ -1272,7 +1274,7 @@ func TestShipAPIMissingArtifactRefusedBeforeDialing(t *testing.T) {
 
 	sess := newTestSession(ts.URL)
 	fs, acctRaw, acctIDRaw := newShipFlagSet(t, apiTestAccount, missing)
-	err := runShipAPI(sess, apiAccount(acctRaw, acctIDRaw), fs, "titogo", "abc1234", "binary", "linux-arm64")
+	err := runShipAPI(sess, apiAccount(acctRaw, acctIDRaw), fs, "titogo", "abc1234", "binary", "linux-arm64", nil)
 	if err == nil {
 		t.Fatal("runShipAPI with a missing artifact path must error")
 	}
@@ -1280,6 +1282,181 @@ func TestShipAPIMissingArtifactRefusedBeforeDialing(t *testing.T) {
 		t.Fatalf("server got %d requests, want 0 — a missing path must be refused before dialing the console", got)
 	}
 	checkNoRegistry()
+}
+
+// TestAPISessionShipCarriesCapabilitiesInMeta pins the API-mode half of the
+// declaration surface: the block rides the EXISTING meta part (so the server
+// has read the whole declaration before it reads an artifact byte and can
+// refuse the upload at its first part), as the CANONICAL re-marshal of the
+// decoded Set rather than the operator's file verbatim — bounded and
+// deterministic, which is what keeps it comfortably inside the 8KiB
+// io.LimitReader handleAPIShip reads meta under.
+//
+// TestAPISessionShipMultipart above pins the other half by omission: with no
+// capabilities the meta part is still exactly {"version":..,"kind":..}, byte
+// for byte what this verb sent before the field existed.
+func TestAPISessionShipCarriesCapabilitiesInMeta(t *testing.T) {
+	var metaBody string
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mr, err := r.MultipartReader()
+		if err != nil {
+			t.Errorf("request was not multipart: %v", err)
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		for {
+			p, err := mr.NextPart()
+			if err != nil {
+				break
+			}
+			b, _ := io.ReadAll(p)
+			if p.FormName() == "meta" {
+				metaBody = string(b)
+			}
+		}
+		w.WriteHeader(http.StatusCreated)
+		// A CURRENT console echoes the stored block back (2026-08-03 review,
+		// I3); this verb refuses a success that does not, so the fake has to
+		// behave like the console it stands in for.
+		w.Write([]byte(`{"result":"shipped","capabilities":{"v":1,"daemon":true,"ports":[{"port":25,"name":"mx"}]}}`))
+	}))
+	defer ts.Close()
+
+	dir := t.TempDir()
+	file := filepath.Join(dir, "a")
+	if err := os.WriteFile(file, []byte("A"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var set *caps.Set
+	if err := json.Unmarshal([]byte(`{"v":1,"daemon":true,"ports":[{"port":25,"name":"mx"}]}`), &set); err != nil {
+		t.Fatal(err)
+	}
+
+	s := newTestSession(ts.URL)
+	if _, err := s.ship(context.Background(), apiAcct{Seg: "acct"}, "app", "1.2.3", "binary",
+		map[string]string{"alpha-amd64": file}, set); err != nil {
+		t.Fatalf("ship: %v", err)
+	}
+	want := `{"version":"1.2.3","kind":"binary","capabilities":{"v":1,"daemon":true,"ports":[{"port":25,"name":"mx"}]}}`
+	if metaBody != want {
+		t.Fatalf("meta part = %q, want %q", metaBody, want)
+	}
+}
+
+// shipEchoServer is a console stand-in for the capability-echo tests: it
+// accepts any multipart ship and answers 201 with the body given.
+func shipEchoServer(t *testing.T, body string) *httptest.Server {
+	t.Helper()
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mr, err := r.MultipartReader()
+		if err != nil {
+			t.Errorf("request was not multipart: %v", err)
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		for {
+			p, err := mr.NextPart()
+			if err != nil {
+				break
+			}
+			io.Copy(io.Discard, p)
+		}
+		w.WriteHeader(http.StatusCreated)
+		w.Write([]byte(body))
+	}))
+}
+
+// shipTestArtifact writes one throwaway artifact file and returns the files
+// map ship takes.
+func shipTestArtifact(t *testing.T) map[string]string {
+	t.Helper()
+	file := filepath.Join(t.TempDir(), "a")
+	if err := os.WriteFile(file, []byte("A"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return map[string]string{"alpha-amd64": file}
+}
+
+// shipTestCaps is the declaration the echo tests send.
+func shipTestCaps(t *testing.T) *caps.Set {
+	t.Helper()
+	var set *caps.Set
+	if err := json.Unmarshal([]byte(`{"v":1,"daemon":true,"ports":[{"port":25,"name":"mx"}]}`), &set); err != nil {
+		t.Fatal(err)
+	}
+	return set
+}
+
+// TestAPISessionShipAcceptsAMatchingCapabilitiesEcho is the ordinary path: a
+// current console stores what was sent and echoes it, so the ship succeeds.
+// The echo check must not turn every capability-bearing ship into a refusal.
+func TestAPISessionShipAcceptsAMatchingCapabilitiesEcho(t *testing.T) {
+	ts := shipEchoServer(t, `{"result":"shipped","version":"1.2.3","capabilities":{"v":1,"daemon":true,"ports":[{"port":25,"name":"mx"}]}}`)
+	defer ts.Close()
+
+	s := newTestSession(ts.URL)
+	res, err := s.ship(context.Background(), apiAcct{Seg: "acct"}, "app", "1.2.3", "binary", shipTestArtifact(t), shipTestCaps(t))
+	if err != nil {
+		t.Fatalf("ship with a matching echo: %v", err)
+	}
+	if res.NoOp {
+		t.Fatal("a 201 ship must not report NoOp")
+	}
+}
+
+// TestAPISessionShipRefusesAConsoleThatDropsCapabilities is the REMOVAL
+// signal, simulated exactly as an un-upgraded console produces it: the server
+// ignores the unknown "capabilities" key (Go's decoder does this by default),
+// stores a manifest declaring nothing, and answers 201 with no echo. That
+// manifest is the instruction to DELETE the drop-ins on every box — so a 201
+// here has to be a hard failure at the terminal, naming the fix, rather than a
+// success the operator then promotes.
+func TestAPISessionShipRefusesAConsoleThatDropsCapabilities(t *testing.T) {
+	ts := shipEchoServer(t, `{"result":"shipped","version":"1.2.3","artifacts":{}}`)
+	defer ts.Close()
+
+	s := newTestSession(ts.URL)
+	_, err := s.ship(context.Background(), apiAcct{Seg: "acct"}, "app", "1.2.3", "binary", shipTestArtifact(t), shipTestCaps(t))
+	if err == nil {
+		t.Fatal("a console that echoed no capability block was accepted — that is an old console silently dropping the declaration")
+	}
+	if !strings.Contains(err.Error(), "update the console binary") {
+		t.Errorf("refusal does not name the fix: %v", err)
+	}
+}
+
+// TestAPISessionShipRefusesADifferentCapabilitiesEcho: a console that
+// understood the key but stored something else. The STORED block is what boxes
+// converge onto, so a mismatch is refused too, and the message shows both —
+// there is no version of this where the CLI's copy is the one that matters.
+func TestAPISessionShipRefusesADifferentCapabilitiesEcho(t *testing.T) {
+	ts := shipEchoServer(t, `{"result":"shipped","version":"1.2.3","capabilities":{"v":1,"daemon":true}}`)
+	defer ts.Close()
+
+	s := newTestSession(ts.URL)
+	_, err := s.ship(context.Background(), apiAcct{Seg: "acct"}, "app", "1.2.3", "binary", shipTestArtifact(t), shipTestCaps(t))
+	if err == nil {
+		t.Fatal("a console that stored a DIFFERENT capability block was accepted")
+	}
+	for _, want := range []string{"differs", "port", "must not be promoted"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("refusal %q does not mention %q", err, want)
+		}
+	}
+}
+
+// TestAPISessionShipWithoutCapabilitiesNeedsNoEcho: the fleet's ordinary ship
+// sends no block and must not start demanding one back. An echo check that
+// forgot to be conditional would refuse every ship the fleet does today.
+func TestAPISessionShipWithoutCapabilitiesNeedsNoEcho(t *testing.T) {
+	ts := shipEchoServer(t, `{"result":"shipped","version":"1.2.3","artifacts":{}}`)
+	defer ts.Close()
+
+	s := newTestSession(ts.URL)
+	if _, err := s.ship(context.Background(), apiAcct{Seg: "acct"}, "app", "1.2.3", "binary", shipTestArtifact(t), nil); err != nil {
+		t.Fatalf("ship without -capabilities must not require an echo: %v", err)
+	}
 }
 
 // ---- Task 6: carlos ledger — apiSession methods and the CLI verbs --------
@@ -1884,6 +2061,411 @@ func TestLedgerVerifyVerb(t *testing.T) {
 
 	if !strings.Contains(buf.String(), "verified: 2 entries") {
 		t.Fatalf("stdout = %q, want the verified line", buf.String())
+	}
+}
+
+// ---- Task 3: config client methods (configGet/configApply/configSync) ----
+
+// TestAPISessionConfigGetFullShape pins configGet's decode of the full wire
+// shape GET /api/cli/apps/{account}/{app}/config sends (spec §2): bundle,
+// exec_delivery, secrets_pubkey, environments, and vars of both kinds — a
+// secret row carries no value on the wire, and apiConfigVar.Value decodes to
+// "" for it exactly as it would for an env var that happened to be empty.
+func TestAPISessionConfigGetFullShape(t *testing.T) {
+	var gotPath string
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		json.NewEncoder(w).Encode(map[string]any{
+			"bundle":         "default",
+			"exec_delivery":  "file",
+			"secrets_pubkey": "abcdef==",
+			"environments":   []string{"staging"},
+			"vars": []map[string]any{
+				{"key": "PORT", "kind": "env", "value": "8080"},
+				{"key": "BANK_KEY", "kind": "secret"},
+			},
+		})
+	}))
+	defer ts.Close()
+
+	s := newTestSession(ts.URL)
+	cfg, err := s.configGet(context.Background(), apiAcct{Seg: "acct"}, "app", "")
+	if err != nil {
+		t.Fatalf("configGet: %v", err)
+	}
+	if gotPath != "/api/cli/apps/acct/app/config" {
+		t.Fatalf("path = %q", gotPath)
+	}
+	if cfg.Bundle != "default" || cfg.ExecDelivery != "file" || cfg.SecretsPubkey != "abcdef==" {
+		t.Fatalf("config = %+v", cfg)
+	}
+	if len(cfg.Environments) != 1 || cfg.Environments[0] != "staging" {
+		t.Fatalf("environments = %v, want [staging]", cfg.Environments)
+	}
+	if len(cfg.Vars) != 2 {
+		t.Fatalf("vars = %+v, want 2 rows", cfg.Vars)
+	}
+	if cfg.Vars[0] != (apiConfigVar{Key: "PORT", Kind: "env", Value: "8080"}) {
+		t.Fatalf("vars[0] = %+v", cfg.Vars[0])
+	}
+	if cfg.Vars[1] != (apiConfigVar{Key: "BANK_KEY", Kind: "secret", Value: ""}) {
+		t.Fatalf("vars[1] = %+v, want a secret row with no value", cfg.Vars[1])
+	}
+}
+
+// TestAPISessionConfigGetAbsentFieldsDecodeEmpty pins the omitted-field
+// case: an empty app's response (no exec_delivery, no secrets_pubkey, per
+// handleAPIConfigGet's own doc comment) must decode to "" for both, not
+// error and not panic on a missing key.
+func TestAPISessionConfigGetAbsentFieldsDecodeEmpty(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		json.NewEncoder(w).Encode(map[string]any{
+			"bundle":       "default",
+			"environments": []string{},
+			"vars":         []any{},
+		})
+	}))
+	defer ts.Close()
+
+	s := newTestSession(ts.URL)
+	cfg, err := s.configGet(context.Background(), apiAcct{Seg: "acct"}, "app", "")
+	if err != nil {
+		t.Fatalf("configGet: %v", err)
+	}
+	if cfg.ExecDelivery != "" {
+		t.Fatalf("ExecDelivery = %q, want \"\" for an omitted field", cfg.ExecDelivery)
+	}
+	if cfg.SecretsPubkey != "" {
+		t.Fatalf("SecretsPubkey = %q, want \"\" for an omitted field", cfg.SecretsPubkey)
+	}
+	if len(cfg.Vars) != 0 {
+		t.Fatalf("Vars = %+v, want none", cfg.Vars)
+	}
+}
+
+// TestAPISessionConfigGetEnvironmentQueryParam pins the query-param rule:
+// environment=="" sends NO ?environment= at all (the server's own zero
+// value for "default bundle" is an absent parameter, not one carrying ""),
+// while a named environment sends it verbatim.
+func TestAPISessionConfigGetEnvironmentQueryParam(t *testing.T) {
+	var gotRawQuery string
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotRawQuery = r.URL.RawQuery
+		json.NewEncoder(w).Encode(map[string]any{"bundle": "default", "environments": []string{}, "vars": []any{}})
+	}))
+	defer ts.Close()
+
+	s := newTestSession(ts.URL)
+	if _, err := s.configGet(context.Background(), apiAcct{Seg: "acct"}, "app", ""); err != nil {
+		t.Fatalf("configGet: %v", err)
+	}
+	if gotRawQuery != "" {
+		t.Fatalf("query for environment=\"\" = %q, want no query at all", gotRawQuery)
+	}
+
+	if _, err := s.configGet(context.Background(), apiAcct{Seg: "acct"}, "app", "staging"); err != nil {
+		t.Fatalf("configGet: %v", err)
+	}
+	if gotRawQuery != "environment=staging" {
+		t.Fatalf("query for environment=\"staging\" = %q, want environment=staging", gotRawQuery)
+	}
+}
+
+// TestAPISessionConfigGetExactAndEnvironment pins the COMBINATION, which
+// neither single-parameter test covers: apiPath already appended
+// ?exact=sqid for an -account-id call, so configGet's own append has to
+// pick "&" instead of assuming "?" — get that wrong and the environment
+// name is swallowed into the exact value, silently reading the DEFAULT
+// bundle while the console name-matches a segment it was told not to.
+func TestAPISessionConfigGetExactAndEnvironment(t *testing.T) {
+	var gotRawQuery, gotExact, gotEnvironment, gotPath string
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotRawQuery, gotPath = r.URL.RawQuery, r.URL.Path
+		gotExact = r.URL.Query().Get("exact")
+		gotEnvironment = r.URL.Query().Get("environment")
+		json.NewEncoder(w).Encode(map[string]any{"bundle": "staging", "environments": []string{}, "vars": []any{}})
+	}))
+	defer ts.Close()
+
+	s := newTestSession(ts.URL)
+	if _, err := s.configGet(context.Background(), apiAcct{Seg: "bah", Exact: true}, "app", "staging"); err != nil {
+		t.Fatalf("configGet: %v", err)
+	}
+	if want := "exact=sqid&environment=staging"; gotRawQuery != want {
+		t.Fatalf("query = %q, want %q", gotRawQuery, want)
+	}
+	// The server's own view: both parameters parse as their own values,
+	// which is the property the separator choice actually protects.
+	if gotExact != "sqid" || gotEnvironment != "staging" {
+		t.Fatalf("server saw exact=%q environment=%q, want exact=sqid environment=staging", gotExact, gotEnvironment)
+	}
+	if want := "/api/cli/apps/bah/app/config"; gotPath != want {
+		t.Fatalf("path = %q, want %q", gotPath, want)
+	}
+}
+
+// TestEnvListVerbAPIModeAccountIDAndEnvironment is
+// TestPromoteVerbAPIModeAccountID's shape for the config surface: -account-id
+// must reach the wire from an env/secrets verb too — sqid in the segment,
+// ?exact=sqid alongside, and the colliding -account name never sent — with a
+// -environment in play at the same time, which is the config verbs' own
+// wrinkle.
+func TestEnvListVerbAPIModeAccountIDAndEnvironment(t *testing.T) {
+	useTempCredentials(t)
+	clearDeploymentEnv(t)
+	checkNoRegistry := requireNoRegistryTouch(t)
+
+	var reqCount int32
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&reqCount, 1)
+		if want := "/api/cli/apps/bah/titogo/config"; r.URL.Path != want {
+			t.Errorf("path = %s, want %s (the -account-id sqid as the segment)", r.URL.Path, want)
+		}
+		if got := r.URL.Query().Get("exact"); got != "sqid" {
+			t.Errorf("exact = %q, want %q — -account-id must never be name-matched", got, "sqid")
+		}
+		if got := r.URL.Query().Get("environment"); got != "staging" {
+			t.Errorf("environment = %q, want %q", got, "staging")
+		}
+		if strings.Contains(r.URL.String(), apiTestAccount) {
+			t.Errorf("url %s carries the superseded -account name", r.URL.String())
+		}
+		json.NewEncoder(w).Encode(map[string]any{
+			"bundle":       "staging",
+			"environments": []string{"staging"},
+			"vars":         []map[string]string{{"key": "PORT", "kind": "env", "value": "8080"}},
+		})
+	}))
+	defer ts.Close()
+
+	loginTo(t, ts.URL, "vicky@keymail.dev")
+
+	// No captureStdout here: runEnvList's printing goes to os.Stdout
+	// directly (printEnvList's tabwriter), not the swappable stdout var the
+	// promote-family tests capture. The assertions that matter are the wire
+	// ones above, inside the handler.
+	runEnvList([]string{"-app", "titogo", "-environment", "staging", "-account", apiTestAccount, "-account-id", "bah"})
+
+	if got := atomic.LoadInt32(&reqCount); got != 1 {
+		t.Fatalf("server got %d requests, want 1", got)
+	}
+	checkNoRegistry()
+}
+
+// TestAPISessionConfigGetNotFound pins the gate's byte-identical 404 —
+// http.NotFound's text/plain body, no JSON "error" field — reaching the
+// same generic membership message every other client method here falls
+// back to.
+func TestAPISessionConfigGetNotFound(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.NotFound(w, r)
+	}))
+	defer ts.Close()
+
+	s := newTestSession(ts.URL)
+	_, err := s.configGet(context.Background(), apiAcct{Seg: "nope"}, "app", "")
+	if err == nil || !strings.Contains(err.Error(), "not found") || !strings.Contains(err.Error(), "-account") {
+		t.Fatalf("configGet 404 error = %v, want the membership message", err)
+	}
+}
+
+// TestAPISessionConfigApplyEnvVarBody pins the exact wire body configApply
+// sends for a plain env var set — appconfig.Var's OWN json tags produce
+// {"kind":"env","value":"8080"} with no "envelope" key (omitempty), so no
+// separate wire struct is needed in apimode.go.
+func TestAPISessionConfigApplyEnvVarBody(t *testing.T) {
+	var gotMethod, gotPath, gotBody string
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotMethod = r.Method
+		gotPath = r.URL.Path
+		b, _ := io.ReadAll(r.Body)
+		gotBody = string(b)
+		json.NewEncoder(w).Encode(map[string]any{"result": "ok", "removed": 0})
+	}))
+	defer ts.Close()
+
+	s := newTestSession(ts.URL)
+	_, err := s.configApply(context.Background(), apiAcct{Seg: "acct"}, "app", apiConfigApply{
+		Environment: "",
+		Set:         map[string]appconfig.Var{"PORT": {Kind: "env", Value: "8080"}},
+	})
+	if err != nil {
+		t.Fatalf("configApply: %v", err)
+	}
+	if gotMethod != http.MethodPut {
+		t.Fatalf("method = %q, want PUT", gotMethod)
+	}
+	if gotPath != "/api/cli/apps/acct/app/config" {
+		t.Fatalf("path = %q", gotPath)
+	}
+	if want := `{"environment":"","set":{"PORT":{"kind":"env","value":"8080"}}}`; gotBody != want {
+		t.Fatalf("body = %q, want %q", gotBody, want)
+	}
+}
+
+// TestAPISessionConfigApplySecretEnvelopeBody pins the secret-set body: a
+// sealed envelope, no "value" key (appconfig.Var's Value field omitempty).
+func TestAPISessionConfigApplySecretEnvelopeBody(t *testing.T) {
+	var gotBody string
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		gotBody = string(b)
+		json.NewEncoder(w).Encode(map[string]any{"result": "ok", "removed": 0})
+	}))
+	defer ts.Close()
+
+	s := newTestSession(ts.URL)
+	_, err := s.configApply(context.Background(), apiAcct{Seg: "acct"}, "app", apiConfigApply{
+		Environment: "",
+		Set:         map[string]appconfig.Var{"BANK_KEY": {Kind: "secret", Envelope: "sealedbytes=="}},
+	})
+	if err != nil {
+		t.Fatalf("configApply: %v", err)
+	}
+	if want := `{"environment":"","set":{"BANK_KEY":{"kind":"secret","envelope":"sealedbytes=="}}}`; gotBody != want {
+		t.Fatalf("body = %q, want %q", gotBody, want)
+	}
+}
+
+// TestAPISessionConfigApplyUnsetBody pins an unset-only request: no "set"
+// key at all (map omitempty), "unset" carries the keys.
+func TestAPISessionConfigApplyUnsetBody(t *testing.T) {
+	var gotBody string
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		gotBody = string(b)
+		json.NewEncoder(w).Encode(map[string]any{"result": "ok", "removed": 1})
+	}))
+	defer ts.Close()
+
+	s := newTestSession(ts.URL)
+	removed, err := s.configApply(context.Background(), apiAcct{Seg: "acct"}, "app", apiConfigApply{
+		Environment: "",
+		Unset:       []string{"OLD_KEY", "ALSO_MISSING"},
+	})
+	if err != nil {
+		t.Fatalf("configApply: %v", err)
+	}
+	if want := `{"environment":"","unset":["OLD_KEY","ALSO_MISSING"]}`; gotBody != want {
+		t.Fatalf("body = %q, want %q", gotBody, want)
+	}
+	// removed is the server's ACTUAL count, never the argument count — two
+	// keys were asked for, only one was really removed.
+	if removed != 1 {
+		t.Fatalf("removed = %d, want 1 (the server's count, not len(Unset)==2)", removed)
+	}
+}
+
+// TestAPISessionConfigApplyExecDeliveryPresent pins the exec_delivery
+// pointer's PRESENT case: the field appears on the wire with the exact
+// string the pointer carries — "off" here, never "" (see runEnvExecDelivery
+// in appconfig_cli.go — the CLI itself never sends "").
+func TestAPISessionConfigApplyExecDeliveryPresent(t *testing.T) {
+	var gotBody string
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		gotBody = string(b)
+		json.NewEncoder(w).Encode(map[string]any{"result": "ok", "removed": 0})
+	}))
+	defer ts.Close()
+
+	s := newTestSession(ts.URL)
+	off := "off"
+	if _, err := s.configApply(context.Background(), apiAcct{Seg: "acct"}, "app", apiConfigApply{ExecDelivery: &off}); err != nil {
+		t.Fatalf("configApply: %v", err)
+	}
+	if want := `{"environment":"","exec_delivery":"off"}`; gotBody != want {
+		t.Fatalf("body = %q, want %q", gotBody, want)
+	}
+}
+
+// TestAPISessionConfigApplyExecDeliveryAbsent pins the ABSENT case: a nil
+// pointer omits "exec_delivery" from the wire entirely (omitempty on the
+// pointer field) — "no change requested", distinct from an explicit "off".
+func TestAPISessionConfigApplyExecDeliveryAbsent(t *testing.T) {
+	var gotBody string
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		gotBody = string(b)
+		json.NewEncoder(w).Encode(map[string]any{"result": "ok", "removed": 0})
+	}))
+	defer ts.Close()
+
+	s := newTestSession(ts.URL)
+	if _, err := s.configApply(context.Background(), apiAcct{Seg: "acct"}, "app",
+		apiConfigApply{Set: map[string]appconfig.Var{"K": {Kind: "env", Value: "v"}}}); err != nil {
+		t.Fatalf("configApply: %v", err)
+	}
+	if strings.Contains(gotBody, "exec_delivery") {
+		t.Fatalf("body = %q, must not carry exec_delivery when the pointer is nil", gotBody)
+	}
+}
+
+// TestAPISessionConfigApplyNotFound pins the gate's generic 404 message,
+// mirroring every other client method's fallback.
+func TestAPISessionConfigApplyNotFound(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.NotFound(w, r)
+	}))
+	defer ts.Close()
+
+	s := newTestSession(ts.URL)
+	_, err := s.configApply(context.Background(), apiAcct{Seg: "nope"}, "app", apiConfigApply{Unset: []string{"K"}})
+	if err == nil || !strings.Contains(err.Error(), "not found") || !strings.Contains(err.Error(), "-account") {
+		t.Fatalf("configApply 404 error = %v, want the membership message", err)
+	}
+}
+
+// TestAPISessionConfigApplyErrorBody pins a real JSON diagnosis (a CAS
+// conflict, say) surfacing verbatim, not folded into the generic message.
+func TestAPISessionConfigApplyErrorBody(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusConflict)
+		json.NewEncoder(w).Encode(map[string]string{"error": "config changed concurrently — try again"})
+	}))
+	defer ts.Close()
+
+	s := newTestSession(ts.URL)
+	_, err := s.configApply(context.Background(), apiAcct{Seg: "acct"}, "app", apiConfigApply{Unset: []string{"K"}})
+	if err == nil || !strings.Contains(err.Error(), "config changed concurrently") {
+		t.Fatalf("configApply 409 error = %v, want the server's own message", err)
+	}
+}
+
+// TestAPISessionConfigSync pins the sync door's method/path and success.
+func TestAPISessionConfigSync(t *testing.T) {
+	var gotMethod, gotPath string
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotMethod = r.Method
+		gotPath = r.URL.Path
+		json.NewEncoder(w).Encode(map[string]string{"result": "requested"})
+	}))
+	defer ts.Close()
+
+	s := newTestSession(ts.URL)
+	if err := s.configSync(context.Background(), apiAcct{Seg: "acct"}, "app"); err != nil {
+		t.Fatalf("configSync: %v", err)
+	}
+	if gotMethod != http.MethodPost {
+		t.Fatalf("method = %q, want POST", gotMethod)
+	}
+	if gotPath != "/api/cli/apps/acct/app/config/sync" {
+		t.Fatalf("path = %q", gotPath)
+	}
+}
+
+// TestAPISessionConfigSyncError pins error passthrough on the sync door.
+func TestAPISessionConfigSyncError(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+		json.NewEncoder(w).Encode(map[string]string{"error": "could not store the config — try again"})
+	}))
+	defer ts.Close()
+
+	s := newTestSession(ts.URL)
+	err := s.configSync(context.Background(), apiAcct{Seg: "acct"}, "app")
+	if err == nil || !strings.Contains(err.Error(), "could not store the config") {
+		t.Fatalf("configSync error = %v, want the server's message", err)
 	}
 }
 

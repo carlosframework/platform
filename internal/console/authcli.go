@@ -25,6 +25,7 @@ import (
 	"context"
 	"crypto/subtle"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net"
@@ -76,6 +77,17 @@ const (
 	// legitimate use while making a stolen token's usefulness for flooding
 	// storage negligible.
 	cliShipBurst = 10
+
+	// cliInstanceBurst bounds the instance verbs (apiinstances.go) per
+	// TOKEN within the ordinary minute window. Keyed by token hash, not by
+	// address, because the caller here is usually not a person at all: an
+	// app token holds no identity to charge a person's budget against, and
+	// a burst of signups — several instances created in one minute — is the
+	// legitimate workload this API exists for. Sharing the address-keyed
+	// write budget would couple the two in both directions: a stolen user
+	// token's noise would starve the app's own signups, and a busy signup
+	// hour would refuse its minter's promotes.
+	cliInstanceBurst = 60
 
 	// cliCreateWindow is app creation's own budget window — a DAY, the
 	// longest here, because claiming an app name is the rarest deliberate
@@ -158,7 +170,7 @@ func (l *rateLimiter) allow(key string, now time.Time) bool {
 // cliLimits is the set of limiters the CLI endpoints share, hung off the
 // Server so a test gets a fresh set per fixture.
 type cliLimits struct {
-	start, poll, pollIP, guessAddr, guessIP, write, ship, create *rateLimiter
+	start, poll, pollIP, guessAddr, guessIP, write, ship, instances, create *rateLimiter
 }
 
 func newCLILimits() *cliLimits {
@@ -176,6 +188,11 @@ func newCLILimits() *cliLimits {
 		// than address (see handleAPIShip) — an upload is a different shape
 		// of cost (bandwidth, storage) from the JSON mutations write covers.
 		ship: newRateLimiter(cliShipBurst, cliShipWindow),
+		// The instance verbs' own budget, keyed by TOKEN (see
+		// cliInstanceBurst and apiinstances.go): the app token that does
+		// most of this work is not a person, so the address-keyed write
+		// budget is the wrong principal for it in both directions.
+		instances: newRateLimiter(cliInstanceBurst, cliRateWindow),
 		// Create gets its own budget on its own (day-long) window, keyed by
 		// address — the stolen-token ceiling handleAPICreateApp explains.
 		create: newRateLimiter(cliCreateBurst, cliCreateWindow),
@@ -205,6 +222,12 @@ func (s *Server) registerCLIRoutes() {
 	s.mux.HandleFunc("POST /api/cli/apps/{account}/{app}/promote", s.handleAPIPromote)
 	s.mux.HandleFunc("POST /api/cli/apps/{account}/{app}/rollback", s.handleAPIRollback)
 	s.mux.HandleFunc("POST /api/cli/apps/{account}/{app}/releases", s.handleAPIShip)
+	// Trash and restore (apicli.go). Delete resolves through the LIVE-apps
+	// door and restore through the trashed-apps one, so each verb answers
+	// only for an app in the state it can act on — and both give a stranger
+	// the same 404.
+	s.mux.HandleFunc("POST /api/cli/apps/{account}/{app}/delete", s.handleAPITrashApp)
+	s.mux.HandleFunc("POST /api/cli/apps/{account}/{app}/restore", s.handleAPIRestoreApp)
 	// The ledger API (apiledger.go) — the only write path to ledgers/ from
 	// outside a box. The literal `publish` segment is kept adjacent to the
 	// {ledger} wildcards for readability; the mux prefers it regardless of
@@ -214,6 +237,25 @@ func (s *Server) registerCLIRoutes() {
 	s.mux.HandleFunc("GET /api/cli/apps/{account}/{app}/ledgers/{ledger}/head", s.handleAPILedgerHead)
 	s.mux.HandleFunc("POST /api/cli/apps/{account}/{app}/ledgers/{ledger}/append", s.handleAPILedgerAppend)
 	s.mux.HandleFunc("POST /api/cli/apps/{account}/{app}/ledgers/{ledger}/blobs", s.handleAPILedgerBlob)
+	// The instance provisioning API (apiinstances.go) — the only door onto
+	// instances/ from outside a box, and the only one an APP's own token
+	// may speak to. `instance-token` is a literal segment beside the
+	// {host} wildcards; the mux prefers a literal regardless of
+	// registration order, and it deliberately sits under a DIFFERENT
+	// prefix from instances/{host} so a host can never be mistaken for the
+	// mint verb.
+	s.mux.HandleFunc("GET /api/cli/apps/{account}/{app}/instances", s.handleAPIInstanceList)
+	s.mux.HandleFunc("POST /api/cli/apps/{account}/{app}/instances", s.handleAPIInstanceCreate)
+	s.mux.HandleFunc("GET /api/cli/apps/{account}/{app}/instances/{host}", s.handleAPIInstanceGet)
+	s.mux.HandleFunc("DELETE /api/cli/apps/{account}/{app}/instances/{host}", s.handleAPIInstanceDelete)
+	s.mux.HandleFunc("POST /api/cli/apps/{account}/{app}/instance-token", s.handleAPIInstanceToken)
+	// The config API (apiconfig.go) — `carlos env` and `carlos secrets`
+	// through the same gate as ship/promote, so deploy access no longer
+	// means bucket credentials (issue #43). Secrets arrive already sealed;
+	// the console relays an opaque envelope and holds no key to open it.
+	s.mux.HandleFunc("GET /api/cli/apps/{account}/{app}/config", s.handleAPIConfigGet)
+	s.mux.HandleFunc("PUT /api/cli/apps/{account}/{app}/config", s.handleAPIConfigPut)
+	s.mux.HandleFunc("POST /api/cli/apps/{account}/{app}/config/sync", s.handleAPIConfigSync)
 }
 
 // clientIP is who the rate limiter counts against.
@@ -284,15 +326,31 @@ func jsonError(w http.ResponseWriter, status int, msg string) {
 // visited. Anything that can set application/json cross-origin has to pass a
 // CORS preflight first, and this console answers none.
 func readJSON(w http.ResponseWriter, r *http.Request, out any) bool {
+	// A login request — and every other door but the config PUT — is a
+	// handful of short strings; anything larger is not one of ours.
+	return readJSONLimit(w, r, out, 8<<10)
+}
+
+// readJSONLimit is readJSON with the caller's own byte cap — the seam the
+// config PUT door uses (apiconfig.go), because a request carrying sealed
+// secret envelopes is legitimately larger than "a handful of short strings":
+// an envelope is ~4/3 the size of the plaintext it seals, and one long
+// base64 credential can pass 8KiB on its own. A body over the cap answers
+// its own 413 rather than hiding inside "malformed JSON body" — the caller's
+// fix (split the request, shorten the value) is nothing like a JSON fix.
+func readJSONLimit(w http.ResponseWriter, r *http.Request, out any, limit int64) bool {
 	ct, _, _ := strings.Cut(r.Header.Get("Content-Type"), ";")
 	if strings.TrimSpace(strings.ToLower(ct)) != "application/json" {
 		jsonError(w, http.StatusUnsupportedMediaType, "send a JSON body with Content-Type: application/json")
 		return false
 	}
-	// A login request is a handful of short strings; anything larger is not
-	// one of ours.
-	r.Body = http.MaxBytesReader(w, r.Body, 8<<10)
+	r.Body = http.MaxBytesReader(w, r.Body, limit)
 	if err := json.NewDecoder(r.Body).Decode(out); err != nil {
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			jsonError(w, http.StatusRequestEntityTooLarge, "request body too large")
+			return false
+		}
 		jsonError(w, http.StatusBadRequest, "malformed JSON body")
 		return false
 	}

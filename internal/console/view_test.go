@@ -31,7 +31,16 @@ func (d *deletableStore) Delete(_ context.Context, key string) error {
 			return fmt.Errorf("deletablestore: invalid key %q", key)
 		}
 	}
-	return os.Remove(filepath.Join(d.root, filepath.FromSlash(key)))
+	// Idempotent, like every real Store's Delete (release.Store's contract,
+	// store.go: "deleting a missing key is not an error"). A double that is
+	// stricter than the interface it stands in for makes callers look
+	// broken for relying on the contract — the instance delete verb, whose
+	// whole promise is that a second delete still answers 200, found this
+	// the hard way.
+	if err := os.Remove(filepath.Join(d.root, filepath.FromSlash(key))); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	return nil
 }
 
 // buildFixtures makes a little platform: a registry with routes for apps

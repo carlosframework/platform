@@ -128,8 +128,16 @@ type Backend interface {
 	Acquire(ctx context.Context, rt registry.Route) (Lease, error)
 	// Restore materializes the local DB (rt.DBPath; the backend defaults it)
 	// from S3 when it's absent (a no-op when the warm-cache copy is still on
-	// disk).
-	Restore(ctx context.Context, rt registry.Route) error
+	// disk). fresh reports that the local DB was absent AND no replica
+	// existed — a first boot, never a restore. The activator runs the route's
+	// Seed exactly then.
+	Restore(ctx context.Context, rt registry.Route) (fresh bool, err error)
+	// Seed runs the route's declared first-boot initialization (rt.Seed, a
+	// JSON argv array) against the instance's own database, before anything
+	// has spawned. Called by doWake only on a fresh boot with a seed
+	// declared, so it must be safe to assume an empty database — and its
+	// failure fails the wake, because a half-seeded instance must not serve.
+	Seed(ctx context.Context, rt registry.Route) error
 	// Start spawns the instance process and waits until its socket accepts. It
 	// also returns the build it execed (the live/<host> symlink target read at
 	// spawn), so the sweep can later spot a repoint under a still-running child
@@ -623,12 +631,28 @@ func (a *Service) doWake(ctx context.Context, rt registry.Route) (*wokenInstance
 	// S3 state written by the true holder). When it's still on disk it is the
 	// warm cache: on one box, with the lease held, the local copy can only be
 	// what we ourselves checkpointed at the last sleep.
-	if err := a.backend.Restore(ctx, rt); err != nil {
+	fresh, err := a.backend.Restore(ctx, rt)
+	if err != nil {
 		_ = lease.Release(ctx)
 		return nil, fmt.Errorf("restore %s: %w", host, err)
 	}
 
-	// 3. Spawn before replication starts: a fresh instance creates its own DB
+	// 3. First-boot seed, strictly between the restore and the spawn — so it
+	// runs before Start's first health probe, and a brand-new instance is born
+	// seeded rather than briefly serving an empty database. fresh is the
+	// backend's one fact worth keeping: the local DB was absent AND no replica
+	// existed, so a restore can never be mistaken for a first boot and a seed
+	// can never run over recovered data. A seed that fails fails the WHOLE
+	// wake (the Start-failure precedent: release the lease, surface the
+	// error) — a half-seeded instance must not serve.
+	if fresh && rt.Seed != "" {
+		if err := a.backend.Seed(ctx, rt); err != nil {
+			_ = lease.Release(ctx)
+			return nil, fmt.Errorf("seed %s: %w", host, err)
+		}
+	}
+
+	// 4. Spawn before replication starts: a fresh instance creates its own DB
 	// on boot, so waiting for the socket guarantees the file exists for
 	// litestream to open. Writes that land in the gap are picked up by the
 	// replica's first sync.
@@ -638,7 +662,7 @@ func (a *Service) doWake(ctx context.Context, rt registry.Route) (*wokenInstance
 		return nil, fmt.Errorf("start %s: %w", host, err)
 	}
 
-	// 4. Trade the held lease for running replication, at the route's
+	// 5. Trade the held lease for running replication, at the route's
 	// replication-class sync interval (the per-plan durability ladder).
 	// The DB path rides the route; when empty the backend defaults it to
 	// <DataDir>/<host>.db internally (Eleven defaulted here via a package
@@ -652,7 +676,7 @@ func (a *Service) doWake(ctx context.Context, rt registry.Route) (*wokenInstance
 		return nil, fmt.Errorf("replicate %s: %w", host, err)
 	}
 
-	// 5. Co-spawn the sidecar, last — only once the instance is healthy and
+	// 6. Co-spawn the sidecar, last — only once the instance is healthy and
 	// replicating, so the sidecar always boots against a live instance (its
 	// marked requests pass through the edge while we're awake). A spawn
 	// failure is loud but never fails the wake: members come before bots, and

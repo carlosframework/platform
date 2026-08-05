@@ -485,3 +485,41 @@ func cliToken(t *testing.T, fx *consoleFixture, address, oauthCode string) strin
 	}
 	return tok
 }
+
+// TestCLITokensPageRendersAppTokenHonestly: an app token never expires
+// (expires_at 0), and the page must SAY so rather than rendering the Unix
+// epoch — "expired in 1970" is a row a reader dismisses instead of
+// rotating. The row is also labelled with what it is and what it is bound
+// to, because "Revoke" on an unlabelled row is a decision made blind.
+func TestCLITokensPageRendersAppTokenHonestly(t *testing.T) {
+	now := time.Now()
+	p := cliPage{page: page{Title: "Command-line access", Address: "paul@keymail.dev"},
+		Console: "https://console.example", Days: 90,
+		Tokens: []CLIToken{
+			{ID: "aaa", Address: "paul@keymail.dev", Label: "paul@laptop",
+				RemoteAddr: "192.0.2.7", CreatedAt: now, ExpiresAt: now.Add(CLITokenTTL)},
+			{ID: "bbb", Address: "paul@keymail.dev", Label: "tito signup",
+				Kind: cliKindApp, AccountID: 7, App: "tito", CreatedAt: now},
+		}}
+	var buf bytes.Buffer
+	if err := templates.ExecuteTemplate(&buf, "cli_tokens", p); err != nil {
+		t.Fatalf("render cli_tokens: %v", err)
+	}
+	html := buf.String()
+	if strings.Contains(html, "1970") {
+		t.Errorf("the app token's expiry rendered as the Unix epoch:\n%s", html)
+	}
+	if !strings.Contains(html, "Never") {
+		t.Errorf("the app token's expiry does not say Never:\n%s", html)
+	}
+	if !strings.Contains(html, "tito") {
+		t.Errorf("the app token row does not name the app it is bound to:\n%s", html)
+	}
+	if !strings.Contains(strings.ToLower(html), "app token") {
+		t.Errorf("the app token row is not labelled as one:\n%s", html)
+	}
+	// The user token's own expiry is untouched by the branch.
+	if !strings.Contains(html, now.Add(CLITokenTTL).UTC().Format("2006-01-02")) {
+		t.Errorf("the user token's expiry no longer renders:\n%s", html)
+	}
+}

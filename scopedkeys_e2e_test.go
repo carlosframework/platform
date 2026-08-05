@@ -10,13 +10,17 @@ import (
 	"github.com/carlosframework/platform/internal/release"
 )
 
-// carlosTestEnv is os.Environ() with the operator's real login masked:
-// CARLOS_CREDENTIALS points into the test's own tempdir, where no
-// credential exists. Every subprocess that runs the carlos binary MUST
-// build its env through this. A test that inherits the real
-// ~/.carlos/credentials is one `go test ./...` on a logged-in laptop away
-// from writing to a production console — which is exactly how 40+ test
-// accounts got minted on the flagship (2026-08-04).
+// carlosTestEnv is os.Environ() with the operator's real login and console
+// state masked: CARLOS_CREDENTIALS points into the test's own tempdir where
+// no credential exists, HOME is a scratch dir (the binary reads
+// ~/.carlos/config for the default console), and CARLOS_CONSOLE is cleared.
+// Every subprocess that runs the carlos binary MUST build its env through
+// this AND set cmd.Dir to a scratch dir — the binary walks cwd ancestors
+// for .carlos/config, so a subprocess running from the real checkout reads
+// the developer's real config the moment one exists. A test that inherits
+// the real ~/.carlos is one `go test ./...` on a logged-in laptop away from
+// writing to a production console — which is exactly how 40+ test accounts
+// got minted on the flagship (2026-08-04).
 //
 // Duplicated from e2e_test.go rather than shared: that file is package
 // main_test (an external test package with no access to this package's
@@ -24,7 +28,12 @@ import (
 // an unexported helper across the package boundary.
 func carlosTestEnv(t *testing.T, extra ...string) []string {
 	t.Helper()
-	env := append(os.Environ(), "CARLOS_CREDENTIALS="+filepath.Join(t.TempDir(), "credentials"))
+	scratch := t.TempDir()
+	env := append(os.Environ(),
+		"CARLOS_CREDENTIALS="+filepath.Join(scratch, "credentials"),
+		"HOME="+scratch,
+		"CARLOS_CONSOLE=",
+	)
 	return append(env, extra...)
 }
 
@@ -36,6 +45,7 @@ func carlosTestEnv(t *testing.T, extra ...string) []string {
 func TestScopedKeysCLI(t *testing.T) {
 	bin := buildCarlos(t)
 	bucket := t.TempDir()
+	scratch := t.TempDir()
 
 	run := func(env []string, args ...string) (string, error) {
 		t.Helper()
@@ -45,6 +55,8 @@ func TestScopedKeysCLI(t *testing.T) {
 				"CARLOS_DEPLOYMENT_DIR=" + bucket,
 				"CARLOS_DATA_DIR=" + t.TempDir(),
 			}, env...)...)
+		// pick() walks cwd ancestors for .carlos/config, so the subprocess must not run from the real checkout.
+		cmd.Dir = scratch
 		out, err := cmd.CombinedOutput()
 		return string(out), err
 	}

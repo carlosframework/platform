@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"crypto/ecdh"
 	"encoding/base64"
+	"strings"
 	"testing"
 )
 
@@ -110,5 +111,70 @@ func TestOpenRejectsTamperedCiphertext(t *testing.T) {
 	tampered := base64.StdEncoding.EncodeToString(raw)
 	if _, err := Open(privKey, tampered); err == nil {
 		t.Fatal("Open accepted tampered ciphertext, want an error")
+	}
+}
+
+// TestCheckEnvelopeAcceptsSealed pins the property the console door relies
+// on: anything Seal produces passes the structural check, including the
+// shortest legal envelope (empty plaintext, which is still a full GCM tag).
+// If these two ever diverge, the door starts refusing envelopes the box
+// could have opened.
+func TestCheckEnvelopeAcceptsSealed(t *testing.T) {
+	_, pub, err := GenerateKey()
+	if err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+	pubKey, err := ParsePublicKey(pub, "test")
+	if err != nil {
+		t.Fatalf("ParsePublicKey: %v", err)
+	}
+	for _, plaintext := range [][]byte{[]byte("s3kr1t"), {}} {
+		envelope, err := Seal(pubKey, plaintext)
+		if err != nil {
+			t.Fatalf("Seal(%q): %v", plaintext, err)
+		}
+		if err := CheckEnvelope(envelope); err != nil {
+			t.Fatalf("CheckEnvelope rejected a Seal envelope for plaintext %q: %v", plaintext, err)
+		}
+	}
+}
+
+// TestCheckEnvelopeRefusals walks the structural defects the door has to
+// catch at SET time, and asserts on the one thing every refusal must have in
+// common besides being an error: it names the DEFECT and never echoes the
+// envelope. An envelope is ciphertext an operator may have pasted from
+// anywhere; a refusal that quotes it back puts it into console logs, audit
+// rows and HTTP responses for nothing.
+func TestCheckEnvelopeRefusals(t *testing.T) {
+	// 65 bytes that are not a P-256 point (0xAA is not the 0x04
+	// uncompressed-point tag), padded past the minimum length so the length
+	// check cannot be what refuses it.
+	notAPoint := make([]byte, ephLen+nonceLen+16)
+	for i := range notAPoint {
+		notAPoint[i] = 0xAA
+	}
+	cases := []struct {
+		name     string
+		envelope string
+		want     string // substring naming the defect
+	}{
+		{"empty", "", "too short"},
+		{"not base64", "!!!not base64!!!", "base64"},
+		{"too short", base64.StdEncoding.EncodeToString(make([]byte, ephLen+nonceLen+15)), "too short"},
+		{"ephemeral key is not a point", base64.StdEncoding.EncodeToString(notAPoint), "ephemeral key"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := CheckEnvelope(tc.envelope)
+			if err == nil {
+				t.Fatalf("CheckEnvelope accepted %s", tc.name)
+			}
+			if !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("error %q does not name the defect (want it to mention %q)", err, tc.want)
+			}
+			if tc.envelope != "" && strings.Contains(err.Error(), tc.envelope) {
+				t.Fatalf("error echoes the envelope back: %q", err)
+			}
+		})
 	}
 }

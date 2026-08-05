@@ -9,8 +9,10 @@ import (
 	"crypto/ed25519"
 	"encoding/json"
 	"errors"
+	"log"
 	"os"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -123,6 +125,29 @@ type RouteView struct {
 	// convention; see internal/appconfig.LoadMerged). Rendered as "default"
 	// rather than left blank, in ladder.html.
 	Environment string
+	// Caps is the operator-granted capability tokens for this route on this
+	// box (registry.Route.Caps: "" = nothing granted), rendered human-legible
+	// ("host-role, port:25" rather than the storage column's "host-role,port:25").
+	// Read-only: grants are written by `carlos route -grant/-revoke` on the
+	// box, never from the console (spec §7 "nothing here touches the
+	// console's gates" — this adds no route, no handler, no write path).
+	//
+	// Blank on any route whose Account is not the account being viewed: see
+	// Assemble's byApp comment. Routes are grouped by app NAME, so this slice
+	// can hold another tenant's rows, and a grant is the one field here that
+	// names privileged ports and box authority.
+	Caps string
+}
+
+// humanizeCaps renders a registry.Route.Caps column for a person: the
+// storage shape is comma-separated with no spaces (caps.Grants.String()'s
+// canonical form, chosen so a re-grant of the same set writes the same
+// bytes); a reader gets "host-role, port:25" instead.
+func humanizeCaps(caps string) string {
+	if caps == "" {
+		return ""
+	}
+	return strings.Join(strings.Split(caps, ","), ", ")
 }
 
 // ChannelView is one row of the channels table.
@@ -182,6 +207,51 @@ type VersionView struct {
 	Err string
 }
 
+// TrashedAppView is one row of the Trash page: the app, who put it there,
+// when, and the date the platform will destroy it on its own.
+type TrashedAppView struct {
+	App string
+	// Actor is who trashed it, read from the BUCKET marker rather than the
+	// row — the marker is where the deletion was actually recorded, and the
+	// row only knows a timestamp. "" is missing information (an unreadable or
+	// absent marker), rendered as the em-dash convention, never guessed at.
+	Actor     string
+	DeletedAt time.Time
+	PurgesAt  time.Time
+}
+
+// TrashedApps folds an account's trashed rows together with what the bucket
+// says about each one. Best effort by design: a marker that will not read
+// costs this page an actor and nothing else, and the ROW's timestamp stands
+// in for the marker's.
+//
+// The asymmetry with PurgeApp is deliberate. Reading a page is not
+// destroying anything, so it may proceed on partial information; destruction
+// re-reads the marker itself and refuses without one. A Trash page that went
+// blank whenever the bucket hiccuped would hide the restore button at exactly
+// the moment somebody needed it.
+func TrashedApps(ctx context.Context, s release.Store, acct string, rows []TrashedApp) []TrashedAppView {
+	out := make([]TrashedAppView, 0, len(rows))
+	for _, row := range rows {
+		v := TrashedAppView{App: row.App, DeletedAt: row.DeletedAt}
+		if s != nil {
+			switch tomb, err := release.ReadAppTombstone(ctx, s, acct, row.App); {
+			case err != nil:
+				log.Printf("console: trash marker %s/%s: %v", acct, row.App, err)
+			case tomb != nil:
+				// The marker's clock is the ONE clock this feature has: the
+				// auto-purge pass destroys at the marker's DeletedAt +
+				// TrashCooloff, so the date shown here must come from there
+				// too or the page would promise a deadline nobody honours.
+				v.Actor, v.DeletedAt = tomb.Actor, tomb.DeletedAt
+			}
+		}
+		v.PurgesAt = v.DeletedAt.Add(release.TrashCooloff)
+		out = append(out, v)
+	}
+	return out
+}
+
 // registry.Registry has no Close, so opening per page would leak a handle
 // each request; one cached handle per path instead. Freshness is not
 // sacrificed: Registry.List reads over a fresh connection every call.
@@ -229,8 +299,25 @@ func Assemble(regPath string, s release.Store, pub ed25519.PublicKey, acct strin
 	// MINOR 8): the Environment chip now shows one tenant's bundle NAMES to
 	// the other, and prodWiredCanaryHosts' stable-environment set reads
 	// across the same boundary, so one tenant's stable route can make
-	// another's canary badge prod-wired. The fix is at this source — filter
-	// by release.RouteAccount(rt) == acct — not further downstream.
+	// another's canary badge prod-wired. Capabilities joined that list
+	// (2026-08-03 review, I4): Caps is the ladder's "granted: host-role,
+	// port:25" line, which says which privileged ports and which box
+	// authority an operator has handed one tenant's route — the most
+	// sensitive thing this bleed has carried so far. The fix is at this
+	// source — filter by release.RouteAccount(rt) == acct — not further
+	// downstream.
+	//
+	// That whole-view filter stays a separate change, because it also decides
+	// what the half-migrated AccountMismatch banner reads from. Until then,
+	// Caps ALONE is scoped here, at the one place a RouteView is built: a
+	// route belonging to another account arrives with Caps blank, so the
+	// ladder renders no granted line for it (ladder.go copies this field
+	// verbatim, and `{{if .Caps}}` in ladder.html renders nothing for ""),
+	// while every other cross-account field keeps behaving exactly as it did.
+	// Scoping it HERE rather than in handleApp is not a style choice: Ladder
+	// is assembled inside this function, so a post-Assemble blank in the
+	// handler would leave every LadderRoute's copy untouched — which is the
+	// only place Caps renders at all.
 	byApp := map[string][]RouteView{}
 	domainsByApp := map[string][]DomainView{}
 	// What the ROUTES say each app's account is. A disagreement with the
@@ -249,11 +336,21 @@ func Assemble(regPath string, s release.Store, pub ed25519.PublicKey, acct strin
 				routeAccount[rt.App] = a
 			}
 		}
+		rtAcct := release.RouteAccount(rt)
+		// The scoped guard described above: grants render only on rows the
+		// viewing account owns. Fails closed — a route whose stamped account
+		// disagrees with the account being viewed (the half-migrated state)
+		// shows no grants rather than someone else's.
+		capsFor := ""
+		if rtAcct == acct {
+			capsFor = humanizeCaps(rt.Caps)
+		}
 		byApp[rt.App] = append(byApp[rt.App], RouteView{
 			Host: rt.Host, Kind: rt.Kind, Status: rt.Status,
 			Version: rt.Version, Channel: ch, Hibernate: rt.Hibernate,
-			Account:     release.RouteAccount(rt),
+			Account:     rtAcct,
 			Environment: rt.Environment,
+			Caps:        capsFor,
 		})
 		domainsByApp[rt.App] = append(domainsByApp[rt.App], domainView(rt, edgeIPs))
 	}
@@ -445,6 +542,89 @@ func FleetView(ctx context.Context, s release.Store) (*status.Fleet, error) {
 		return nil, err
 	}
 	return &f, nil
+}
+
+// HostRow is one box's PRIVATE detail line on the operator fleet page: the
+// raw block status.Box carries and fleet.json deliberately never publishes
+// (internal/status's package comment), plus whether the box is still
+// reporting at all.
+//
+// Metrics is nil for a box that is STALE as well as for one that never
+// reported any — suppression happens here, in the view model, not in the
+// template. That is the point: an unreachable host's last happy numbers must
+// never reach the page, and the only way to be sure of that is for the page
+// to never be handed them. A template condition would be one careless
+// {{if}}-rearrangement away from printing a dead box's memory as a current
+// figure.
+type HostRow struct {
+	Label  string
+	Region string
+	// Stale is status.BoxStale — the fleet's one staleness rule, measured
+	// against status.SnapshotPeriod, so this table and the published boxes
+	// table above it can never disagree about which host is dark.
+	Stale bool
+	// LastSeen is the snapshot's own GeneratedAt and Dark is how long ago that
+	// was, pre-rendered ("1h2m"). Dark is set only for a stale row: it is the
+	// one thing an unreachable host is allowed to say about itself.
+	LastSeen time.Time
+	Dark     string
+	Metrics  *status.BoxMetrics
+}
+
+// HostRows reads every per-box snapshot (status.LoadBoxes — the same loader
+// and the same skip-corrupt rule the public merge uses) and turns it into the
+// operator page's private host table, sorted by label so the order is stable
+// across refreshes.
+//
+// A nil store is not an error: a deployment configured without a bucket
+// handle simply has no host detail to show, and the fleet page renders
+// without the section rather than failing. Same posture for the caller on a
+// read error — see handleFleet.
+func HostRows(ctx context.Context, s release.Store, now time.Time) ([]HostRow, error) {
+	if s == nil {
+		return nil, nil
+	}
+	boxes, err := status.LoadBoxes(ctx, s)
+	if err != nil {
+		return nil, err
+	}
+	rows := make([]HostRow, 0, len(boxes))
+	for _, b := range boxes {
+		row := HostRow{
+			Label:    b.Label,
+			Region:   b.Region,
+			Stale:    status.BoxStale(b, now, status.SnapshotPeriod),
+			LastSeen: b.GeneratedAt,
+			Metrics:  b.Metrics,
+		}
+		if row.Stale {
+			row.Dark = humanAge(now.Sub(b.GeneratedAt))
+			row.Metrics = nil // an unreachable host shows no numbers at all
+		}
+		rows = append(rows, row)
+	}
+	sort.Slice(rows, func(i, j int) bool { return rows[i].Label < rows[j].Label })
+	return rows, nil
+}
+
+// humanAge renders how long a box has been dark at the resolution an operator
+// actually reads it at: minutes up to an hour, then hours and minutes, then
+// days. Never seconds — a snapshot is only ever called stale after three
+// missed five-minute ticks, so second-level precision would be false detail —
+// and never a negative age: a box whose clock runs ahead of the console's
+// reads as "0m", not as a time traveller.
+func humanAge(d time.Duration) string {
+	if d < 0 {
+		d = 0
+	}
+	switch {
+	case d < time.Hour:
+		return strconv.Itoa(int(d.Minutes())) + "m"
+	case d < 24*time.Hour:
+		return strconv.Itoa(int(d.Hours())) + "h" + strconv.Itoa(int(d.Minutes())%60) + "m"
+	default:
+		return strconv.Itoa(int(d.Hours())/24) + "d" + strconv.Itoa(int(d.Hours())%24) + "h"
+	}
 }
 
 // versionsCap bounds the app page's release list.

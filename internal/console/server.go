@@ -97,6 +97,16 @@ var templates = template.Must(template.New("").Funcs(template.FuncMap{
 			return fmt.Sprintf("%d B", *v)
 		}
 	},
+	// loadOrDash renders a 1-minute load average: an absolute number of
+	// runnable tasks, not a fraction, so pct (which multiplies by 100 and
+	// stamps a %) would be a lie about the same *float64. nil is the same
+	// em-dash every unknown on this console gets.
+	"loadOrDash": func(v *float64) string {
+		if v == nil {
+			return "—"
+		}
+		return fmt.Sprintf("%.2f", *v)
+	},
 	// mapGet reads one named field out of Fleet.Instances — a map so a
 	// template range would iterate it key-sorted, alphabetically, which
 	// scrambles the static/resident/hibernating/awake/asleep order the
@@ -138,6 +148,13 @@ type Config struct {
 	// point-your-DNS-here guidance. nil is legal: guidance then says
 	// "this deployment's edge IP" instead of inventing an address.
 	EdgeIPs []string
+	// SecretsPub is the deployment's CARLOS_SECRETS_PUBKEY, served (never
+	// used) by the CLI config door so `carlos secrets set` can seal
+	// client-side with `carlos auth login` alone. Public material by
+	// design — it only encrypts; the console cannot decrypt anything with
+	// or without it. Optional: "" omits the field from the API response
+	// and the CLI falls back to requiring the env var.
+	SecretsPub string
 }
 
 // Server is the console's http.Handler.
@@ -241,6 +258,9 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	s.mux.HandleFunc("POST /a/{sqid}/members/remove", s.handleRemoveMember)
 	s.mux.HandleFunc("POST /a/{sqid}/members/transfer", s.handleTransferOwnership)
 	s.mux.HandleFunc("POST /a/{sqid}/delete", s.handleDeleteAccount)
+	s.mux.HandleFunc("GET /a/{sqid}/trash", s.handleTrash)
+	s.mux.HandleFunc("POST /a/{sqid}/trash/restore", s.handleRestoreApp)
+	s.mux.HandleFunc("POST /a/{sqid}/trash/delete", s.handlePurgeApp)
 	s.mux.HandleFunc("GET /invite/{token}", s.handleAcceptInvite)
 	s.mux.HandleFunc("GET /accounts/new", s.handleNewAccountForm)
 	s.mux.HandleFunc("POST /accounts/new", s.handleNewAccount)
@@ -311,12 +331,26 @@ type page struct {
 	Members  []Account // account home: memberships (Name carries the address)
 	Invites  []Invite  // account home, owners only: pending invitations
 
+	// The Trash (ownership.go): the account's deleted-but-restorable apps on
+	// /a/{sqid}/trash, and the count the account home links with. Zero hides
+	// the link entirely — an empty trash is not a place worth sending anyone.
+	Trashed []TrashedAppView
+	TrashN  int
+
 	// The picker: /a/{seg}/ where seg matches more than one of the viewer's
 	// accounts, as a name, a sqid, or one of each.
 	PickerSeg      string    // the ambiguous segment the picker is disambiguating
 	PickerAccounts []Account // every account of the viewer's that segment matches
 
 	Fleet *status.Fleet // /fleet: nil means no snapshot published yet
+
+	// /fleet, below the published boxes table: the per-host PRIVATE detail
+	// read straight out of status/boxes/ (HostRows, view.go). Raw numbers
+	// render here and nowhere public — this page is session-gated to
+	// operators, fleet.json is not. Nil renders no section at all: no boxes
+	// yet, no bucket handle, or a boxes read that failed are all "no detail
+	// to show", never a reason to fail the page.
+	Hosts []HostRow
 
 	// /fleet/metrics: the operator dashboard (Task 11), both from LoadMetrics
 	// (metricsview.go) and both nil-safe to render — no boxes and no firing
@@ -1030,7 +1064,16 @@ func (s *Server) handleFleet(w http.ResponseWriter, r *http.Request) {
 		s.renderMessage(w, r, http.StatusInternalServerError, "Error", "Could not read fleet status. Please try again.")
 		return
 	}
-	p := page{Title: "Fleet status", Address: addr, CSRF: raw, Fleet: f}
+	// The private host detail is an EXTRA read on a page that already has its
+	// answer: a bucket that won't list the boxes costs the operator the
+	// per-host block, not the whole fleet page, so this degrades with a log
+	// line rather than turning a readable page into a 500.
+	hosts, err := HostRows(r.Context(), s.cfg.Releases, time.Now())
+	if err != nil {
+		log.Printf("console: fleet hosts: %v", err)
+		hosts = nil
+	}
+	p := page{Title: "Fleet status", Address: addr, CSRF: raw, Fleet: f, Hosts: hosts}
 	s.render(w, http.StatusOK, "fleet", p)
 }
 
@@ -1092,6 +1135,14 @@ func (s *Server) handleAccountHome(w http.ResponseWriter, r *http.Request) {
 		for _, v := range views {
 			p.Apps = append(p.Apps, summarize(v))
 		}
+	}
+	// The Trash link, and only when there is something in it. Best-effort like
+	// the members and invites reads below: a failed count costs a link, never
+	// the page.
+	if trashed, err := s.store.TrashedAppsIn(acct.ID); err != nil {
+		log.Printf("console: trashed apps: %v", err)
+	} else {
+		p.TrashN = len(trashed)
 	}
 	if role == RoleOwner {
 		if invites, err := s.store.PendingInvites(acct.ID); err != nil {
@@ -1203,15 +1254,20 @@ func (s *Server) handleApp(w http.ResponseWriter, r *http.Request) {
 	// with (the half-migrated state AccountMismatch describes) yields no
 	// metrics rather than someone else's.
 	hosts := make([]string, 0, len(views[0].Routes))
+	hib := make(map[string]bool, len(views[0].Routes))
 	for _, rt := range views[0].Routes {
 		if rt.Account != acct.Sqid {
 			continue
 		}
 		hosts = append(hosts, rt.Host)
+		hib[rt.Host] = rt.Hibernate
 	}
 	if am, err := s.OwnerAppMetrics(r.Context(), hosts); err != nil {
 		log.Printf("console: app metrics %s: %v", app, err)
 	} else {
+		for i := range am {
+			am[i].Hibernate = hib[am[i].Host]
+		}
 		p.AppMetrics = am
 	}
 	if events, err := s.store.Events(acct.ID, app, eventsCap); err != nil {

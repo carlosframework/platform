@@ -51,18 +51,20 @@ func MaterializeAccounts(ctx context.Context, s release.Store, st *Store) (int, 
 		if !ok {
 			continue
 		}
-		// Cheap short-circuit, and the reason a steady-state pass does no
-		// writes and no object reads at all: the console usually already knows
-		// every account.
-		//
-		// This is ALSO the security boundary for the owner field, so it must
-		// stay an unconditional "already known, stop here". See materializeOwner
-		// for why an account the console has seen before is never revisited.
-		if a, err := st.AccountBySqid(sqid); err != nil {
+		// The UNFILTERED lookup, deliberately: this pass is the one place in
+		// the console that must tell "never seen" from "seen, and deleted".
+		// Every other door asks AccountBySqid and gets nothing for a marked
+		// row; here, a marked row is the console's MEMORY of a tombstone, and
+		// forgetting it is a takeover (see the switch below).
+		a, deleted, err := st.AccountAnyBySqid(sqid)
+		if err != nil {
 			return n, err
-		} else if a != nil {
-			continue
 		}
+		// Read UNCONDITIONALLY now, including for accounts we already know.
+		// This is the accepted cost of reaping: tombstone state lives in the
+		// manifest BODY, so the old "known, stop here before the GET"
+		// short-circuit would make a deletion performed elsewhere invisible
+		// here forever. One small GET per account, at startup.
 		body, _, err := s.Get(ctx, key)
 		if err != nil {
 			log.Printf("console: skipping %s: read failed: %v", key, err)
@@ -78,14 +80,59 @@ func MaterializeAccounts(ctx context.Context, s release.Store, st *Store) (int, 
 				"not a new account", key, sqid, m.Sqid, m.ID, domains.Sqid(m.ID))
 			continue
 		}
-		// A retired account stays retired. Without this, deletion would be a
-		// lie that lasts until the next console start: this pass would find the
-		// manifest, see no local row, and re-create the account together with
-		// the owner membership the manifest names — which after an ownership
-		// transfer is not even the person who deleted it.
-		if m.Deleted() {
+		// Everything the row and the manifest can say to each other. Only the
+		// last case — never seen here, and live — falls through to birth.
+		switch {
+		case deleted && m.Deleted():
+			continue // both sides agree the account is retired; nothing to do
+
+		case deleted && !m.Deleted():
+			// A marked row is tombstone MEMORY, and memory does not argue with
+			// a rewritten manifest. Re-materializing here — let alone
+			// re-adopting the owner the manifest now names — would hand the
+			// account, its sqid, its platform hostnames and its whole apps
+			// prefix to whoever holds bucket write access, with no signing key
+			// involved. The manifest is not write-once (see materializeOwner),
+			// so "reap, rewrite, re-birth" would be a complete account
+			// takeover available to anyone who can PUT one object.
+			//
+			// An account id is spent once. This is corruption, not an
+			// un-deletion, and it is logged as such.
+			log.Printf("console: manifest %s is live again but the account was deleted here — "+
+				"refusing to resurrect it; an account id is spent once", key)
+			continue
+
+		case a != nil && m.Deleted():
+			// The control plane has ruled; converge on it. This is what makes a
+			// deletion performed anywhere — another box, `carlos accounts
+			// delete`, an operator with only bucket access — become real here
+			// without hand-run SQL (the Kass gap).
+			if err := st.ReapAccount(a.ID, time.Now()); err != nil {
+				log.Printf("console: reap deleted account %s: %v", sqid, err)
+			} else {
+				log.Printf("console: reaped account %s (%s) — its manifest is tombstoned", sqid, a.Name)
+			}
+			continue
+
+		case a != nil:
+			// Known and live: settled. INSERT-only, and — the security
+			// boundary — owner adoption is never revisited for an account the
+			// console has seen before.
+			continue
+
+		case m.Deleted():
+			// Never seen here and already retired: it stays unseen. Without
+			// this, deletion would be a lie that lasts until the next console
+			// start on a fresh box — the manifest would be read, no row found,
+			// and the account re-created together with the owner membership it
+			// names, which after an ownership transfer is not even the person
+			// who deleted it.
 			continue
 		}
+
+		// FIRST-EVER materialization from here down. Nothing above may reach
+		// EnsureAccount or materializeOwner: birth happens once per account id,
+		// for as long as this database lives.
 		created := m.CreatedAt
 		if created.IsZero() {
 			created = time.Now()
@@ -198,6 +245,159 @@ func materializeOwner(st *Store, key string, m accountManifest, created time.Tim
 	}
 }
 
+// MaterializeApps converges the console's app rows onto the bucket, which is
+// the control plane for trash state exactly as it is for account identity.
+//
+// Trash and purge both happen where this console is not: `carlos` running
+// headless on a box, a second console, the auto-purge pass sweeping cooled-off
+// markers. Each writes the bucket; none opens this database. So the console
+// catches up the same way it catches up on accounts — by reading the objects.
+//
+// Four cases, decided per row:
+//
+//	(a) live row + valid marker      → mark it trashed (trashed elsewhere)
+//	(b) marked row + no marker + keys → un-mark it (restored elsewhere)
+//	(c) marked row + no marker + no keys → DELETE the row (purged elsewhere);
+//	    the row IS the name reservation, so this is where the name frees
+//	(d) live row + no marker + no keys → NOTHING.
+//
+// Case (d) is the guard the whole design turns on: an app claimed but never
+// shipped has no objects, which makes it byte-for-byte indistinguishable from
+// a purged one in the bucket. The only thing that tells them apart is the row's
+// own deleted_at — so convergence may only ever destroy a row that was ALREADY
+// trashed here. PurgeAppRow enforces the same rule in SQL.
+//
+// Row-driven, not bucket-driven: a purged app leaves no keys to list, so the
+// listing alone can never raise case (c). Keys under an apps/<sqid>/ prefix
+// whose sqid this console does not know contribute nothing to anything —
+// another deployment's tenants are not this console's business.
+//
+// Case (c) is the only one that reasons from absence, and it is held back
+// entirely when the apps/ listing comes back EMPTY — see the tripwire below,
+// which is what stops a mistyped bucket name from releasing every held name.
+//
+// Best-effort like the rest of this file: a nil store or a failed listing is
+// "nothing to catch up on", never a reason to stop the console.
+func MaterializeApps(ctx context.Context, s release.Store, st *Store) error {
+	if s == nil {
+		return nil
+	}
+	rows, err := st.AppRows()
+	if err != nil {
+		return err
+	}
+	if len(rows) == 0 {
+		return nil
+	}
+	keys, err := s.List(ctx, "apps/")
+	if err != nil {
+		return err
+	}
+	// THE EMPTY-BUCKET TRIPWIRE. Case (c) reasons from ABSENCE, and absence is
+	// exactly what a mistyped CARLOS_DEPLOYMENT_BUCKET produces: a listing that
+	// succeeds and returns nothing. Without this, one wrong environment
+	// variable purges every trashed row on the first pass and frees every held
+	// name — unrecoverably, because this pass is row-driven and a marker with
+	// no row is invisible to it forever.
+	//
+	// So a completely empty apps/ listing is treated as no evidence rather
+	// than as evidence of destruction: cases (a), (b) and (d) act on PRESENCE
+	// and are unaffected, and only the purges are held back.
+	//
+	// The accepted corner: a deployment whose every app really was purged
+	// keeps its trashed names reserved until anything ships again. A
+	// reservation outliving its need is a small annoyance; names released
+	// because the console was pointed at the wrong bucket are gone.
+	purgesHeld := len(keys) == 0
+	if purgesHeld {
+		trashed := 0
+		for _, r := range rows {
+			if r.Deleted {
+				trashed++
+			}
+		}
+		if trashed == 0 {
+			purgesHeld = false // nothing to hold back; stay quiet
+		} else {
+			log.Printf("console: the apps/ listing is empty but %d trashed row(s) exist here — "+
+				"refusing to release their names; is CARLOS_DEPLOYMENT_BUCKET pointing at the right bucket?", trashed)
+		}
+	}
+	// One listing, indexed by app prefix. The prefixes come from the ROWS, so
+	// an unknown account's keys simply never find a home here.
+	type bucketState struct{ anyKeys, marker bool }
+	state := make(map[string]*bucketState, len(rows))
+	for _, r := range rows {
+		state["apps/"+r.Sqid+"/"+r.App+"/"] = &bucketState{}
+	}
+	for _, key := range keys {
+		parts := strings.SplitN(key, "/", 4)
+		if len(parts) < 4 || parts[0] != "apps" {
+			continue // not an app-scoped key: apps/<sqid>/<app>/<something>
+		}
+		bs := state["apps/"+parts[1]+"/"+parts[2]+"/"]
+		if bs == nil {
+			continue
+		}
+		// Any object under the prefix counts, including a bare directory
+		// placeholder: convergence fails toward KEEPING the row.
+		bs.anyKeys = true
+		if key == release.AppTombstoneKey(parts[1], parts[2]) {
+			bs.marker = true
+		}
+	}
+	for _, r := range rows {
+		bs := state["apps/"+r.Sqid+"/"+r.App+"/"]
+		switch {
+		case bs.marker:
+			// Re-read rather than trusting the listing: it is one GET, and a
+			// marker is an instruction to hide an app. ReadAppTombstone
+			// VALIDATES — a body that disagrees with its path, or carries no
+			// timestamp, is not something to act on either way.
+			tomb, err := release.ReadAppTombstone(ctx, s, r.Sqid, r.App)
+			if err != nil {
+				log.Printf("console: leaving %s/%s alone: %v", r.Sqid, r.App, err)
+				continue
+			}
+			if tomb == nil || r.Deleted {
+				continue // restored between the listing and the read, or already agreed
+			}
+			// The clock comes from the MARKER. A console catching up a week
+			// later must not restart the 30-day cooloff.
+			if err := st.TrashAppRow(r.AccountID, r.App, tomb.DeletedAt); err != nil {
+				log.Printf("console: mark %s/%s trashed: %v", r.Sqid, r.App, err)
+				continue
+			}
+			log.Printf("console: %s/%s is in the trash in the bucket — marking it trashed here", r.Sqid, r.App)
+
+		case !r.Deleted:
+			continue // (d), and the ordinary live app: no marker, nothing to do
+
+		case bs.anyKeys:
+			if err := st.RestoreAppRow(r.AccountID, r.App); err != nil {
+				log.Printf("console: restore %s/%s: %v", r.Sqid, r.App, err)
+				continue
+			}
+			log.Printf("console: %s/%s has no trash marker and still has objects — restoring it here", r.Sqid, r.App)
+
+		default:
+			// Purged: marker gone, objects gone, and the row was already
+			// trashed here — so this frees the name rather than destroying
+			// anything. PurgeAppRow is guarded to refuse a live row even if
+			// this reasoning is ever wrong.
+			if purgesHeld {
+				continue // an empty listing is no evidence; see the tripwire above
+			}
+			if err := st.PurgeAppRow(r.AccountID, r.App); err != nil {
+				log.Printf("console: purge %s/%s: %v", r.Sqid, r.App, err)
+				continue
+			}
+			log.Printf("console: %s/%s is gone from the bucket — releasing the name here", r.Sqid, r.App)
+		}
+	}
+	return nil
+}
+
 // materializeQuietly is the call site every entry point actually wants: catch
 // up if we can, log and carry on if we cannot. Separated from
 // MaterializeAccounts so the failure policy lives in ONE place rather than
@@ -205,5 +405,10 @@ func materializeOwner(st *Store, key string, m accountManifest, created time.Tim
 func materializeQuietly(ctx context.Context, s release.Store, st *Store) {
 	if _, err := MaterializeAccounts(ctx, s, st); err != nil {
 		log.Printf("console: could not materialize accounts from the bucket: %v", err)
+	}
+	// After accounts, always: a reaped account's app rows are gone with it, so
+	// this pass then has nothing to say about them.
+	if err := MaterializeApps(ctx, s, st); err != nil {
+		log.Printf("console: could not converge app rows with the bucket: %v", err)
 	}
 }

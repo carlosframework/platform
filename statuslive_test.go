@@ -1,0 +1,127 @@
+package main
+
+import (
+	"bytes"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/carlosframework/platform/internal/status"
+)
+
+func f64(v float64) *float64 { return &v }
+func i64(v int64) *int64     { return &v }
+
+// TestPrintLiveBoxesSuppressesStaleMetrics is the CLI half of the rule the
+// console page enforces: a host that stopped reporting prints as UNREACHABLE
+// with how long it has been dark, and NONE of its last readings. The operator
+// running this has bucket credentials, so the numbers are theirs to see — the
+// point is that a dead box's numbers are not a current answer to anything.
+func TestPrintLiveBoxesSuppressesStaleMetrics(t *testing.T) {
+	now := time.Now()
+	boxes := []status.Box{
+		{
+			GeneratedAt: now, Label: "ada-stargazing", Region: "eu-west-1",
+			Metrics: &status.BoxMetrics{
+				MemTotalBytes: i64(2 << 30), MemAvailBytes: i64(1 << 30),
+				Load1: f64(0.42), DiskFreeBytes: i64(5 << 30),
+				Release: "abc1234", Tunnel: "connected",
+			},
+		},
+		{
+			GeneratedAt: now.Add(-90 * time.Minute), Label: "grace-kayaking", Region: "eu-west-2",
+			Metrics: &status.BoxMetrics{
+				MemTotalBytes: i64(9 << 30), MemAvailBytes: i64(7 << 30),
+				Load1: f64(8.25), DiskFreeBytes: i64(3 << 30),
+				Release: "beefcaf", Tunnel: "connected",
+			},
+		},
+	}
+	var buf bytes.Buffer
+	printLiveBoxes(&buf, boxes, now)
+	out := buf.String()
+
+	for _, want := range []string{
+		"ada-stargazing", "eu-west-1", "release=abc1234", "tunnel=connected",
+		"mem=1.0GB/2.0GB", "load=0.42", "disk-free=5.0GB",
+		"grace-kayaking", "UNREACHABLE", "1h30m0s",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("missing %q in:\n%s", want, out)
+		}
+	}
+	for _, leaked := range []string{"beefcaf", "8.25", "7.0GB", "9.0GB", "3.0GB"} {
+		if strings.Contains(out, leaked) {
+			t.Fatalf("stale host's reading %q printed:\n%s", leaked, out)
+		}
+	}
+}
+
+// TestPrintLiveBoxesPreUpgradeHost: a box running code older than the metrics
+// block is fresh and fine — it says so, in the same columns, rather than
+// printing a row of fabricated zeros or dropping out of the listing.
+func TestPrintLiveBoxesPreUpgradeHost(t *testing.T) {
+	now := time.Now()
+	var buf bytes.Buffer
+	printLiveBoxes(&buf, []status.Box{
+		{GeneratedAt: now, Label: "alan-foraging"}, // no metrics, no region
+		{GeneratedAt: now, Label: "iris-sailing", Metrics: &status.BoxMetrics{Tunnel: "reconnecting"}},
+	}, now)
+	out := buf.String()
+	if !strings.Contains(out, "alan-foraging") || !strings.Contains(out, "no metrics block") {
+		t.Fatalf("pre-upgrade host row wrong:\n%s", out)
+	}
+	// A metrics block with only some fields known dashes the rest — never a
+	// zero, the same "unknown is not a number" rule the status package holds.
+	if !strings.Contains(out, "tunnel=reconnecting") || !strings.Contains(out, "mem=-/-") ||
+		!strings.Contains(out, "load=-") || !strings.Contains(out, "disk-free=-") ||
+		!strings.Contains(out, "release=-") {
+		t.Fatalf("partial metrics row wrong:\n%s", out)
+	}
+	for _, line := range strings.Split(strings.TrimRight(out, "\n"), "\n") {
+		if !strings.HasPrefix(line, "alan-foraging") && !strings.HasPrefix(line, "iris-sailing") {
+			t.Fatalf("row does not start with its label (alignment broken):\n%s", out)
+		}
+	}
+}
+
+// TestPrintLiveBoxesSortsByLabel: the listing is stable across runs, so a
+// diff between two invocations is a change in the fleet, not in list order.
+func TestPrintLiveBoxesSortsByLabel(t *testing.T) {
+	now := time.Now()
+	var buf bytes.Buffer
+	printLiveBoxes(&buf, []status.Box{
+		{GeneratedAt: now, Label: "zoe-welding"},
+		{GeneratedAt: now, Label: "ada-stargazing"},
+	}, now)
+	if a, z := strings.Index(buf.String(), "ada-"), strings.Index(buf.String(), "zoe-"); a > z {
+		t.Fatalf("rows are not label-sorted:\n%s", buf.String())
+	}
+}
+
+func TestHumanBytesAndFloat(t *testing.T) {
+	for _, c := range []struct {
+		in   *int64
+		want string
+	}{
+		{nil, "-"},
+		{i64(0), "0B"},
+		{i64(512), "512B"},
+		{i64(1536), "1.5KB"},
+		{i64(3 << 20), "3.0MB"},
+		{i64(2 << 30), "2.0GB"},
+	} {
+		if got := humanBytes(c.in); got != c.want {
+			t.Errorf("humanBytes(%v) = %q, want %q", c.in, got, c.want)
+		}
+	}
+	if got := humanFloat(nil); got != "-" {
+		t.Errorf("humanFloat(nil) = %q, want -", got)
+	}
+	if got := humanFloat(f64(1.5)); got != "1.50" {
+		t.Errorf("humanFloat(1.5) = %q, want 1.50", got)
+	}
+	if got := orDash(""); got != "-" {
+		t.Errorf("orDash(\"\") = %q, want -", got)
+	}
+}
