@@ -102,9 +102,11 @@ remote boxes (tito hq) — the C6 path is untouched.
 ### Routing to N boxes: the lease stamp
 
 A fleet route does not name a channel statically. The box that holds an
-instance's lease stamps its box label onto the route via the route-update
-path boxes already use; the edge proxies requests for that hostname over
-the stamped box's channel. Failure sequence: box goes dark → heartbeat
+instance's lease publishes a binding for that hostname **as a deployment-
+bucket object** (fleet boxes are outbound-only; they can never write the
+platform box's registry) — the platform box's reconcile loop materializes
+the binding into its local registry, and the edge proxies requests for
+that hostname over the bound box's channel. Failure sequence: box goes dark → heartbeat
 ages, lease expires → next request finds no live channel for the stamp →
 the wake path runs (below) on a surviving box → winner restamps. The
 returning box cannot reclaim — the conditional-write lease race already
@@ -112,13 +114,16 @@ guarantees this (proven by `TestDarkHostCannotReclaimAfterFailover`).
 
 ### Wake selection (multi-box placement)
 
-Every fleet box runs its activator against the fleet bucket. A parked
-instance wakes on whichever box wins the lease race, with a **capacity
-nudge**: a box whose capacity band is in the upper range delays its claim
-by a beat before racing. A comfortable box therefore usually wins, and no
-scheduler, bin-packer, or placement service exists. That is the entirety
-of v1 within-fleet placement; measured behavior on real multi-box fleets
-(Eleven) informs anything smarter.
+Every fleet box runs its activator against the fleet bucket. Wake is
+request-driven: the edge picks a channel (the bound box if connected, else
+a deterministic fallback among the fleet's connected channels) and the
+receiving box's activator wakes the instance locally; the lease race is
+the double-wake backstop, and a box that lost the race answers 503 with
+Retry-After rather than serving. No scheduler, bin-packer, or placement
+service exists. Capacity-informed channel choice (preferring a
+comfortable box's channel using its last heartbeat) is deliberately
+deferred until a real multi-box fleet (Eleven) exists to measure — v1
+ships the deterministic order.
 
 ### Surfaces
 
