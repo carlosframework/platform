@@ -270,7 +270,7 @@ func TestStatusTickWritesBoxAndPublishesOnlyWhenAsked(t *testing.T) {
 	probes := status.Probes{MachineID: "test-machine"}
 	ctx := context.Background()
 
-	if err := statusTick(ctx, store, reg, probes, false); err != nil {
+	if err := statusTick(ctx, store, reg, probes, false, ""); err != nil {
 		t.Fatalf("statusTick (publish=false): %v", err)
 	}
 	boxes, err := store.List(ctx, "status/boxes/")
@@ -284,7 +284,7 @@ func TestStatusTickWritesBoxAndPublishesOnlyWhenAsked(t *testing.T) {
 		t.Error("publish=false must not write status/fleet.json")
 	}
 
-	if err := statusTick(ctx, store, reg, probes, true); err != nil {
+	if err := statusTick(ctx, store, reg, probes, true, ""); err != nil {
 		t.Fatalf("statusTick (publish=true): %v", err)
 	}
 	for _, key := range []string{"status/fleet.json", "status/index.html", "status/status.css"} {
@@ -343,6 +343,16 @@ func TestShouldSkipPublisherElection(t *testing.T) {
 // snapshot at "fleets/pi/status/boxes/<label>.json" in the underlying
 // bucket — never at the shared "status/boxes/<label>.json" a platform box
 // uses, and never status/fleet.json either.
+//
+// Critical 1b (Opus review, fix round, controller ruling): <label> here MUST
+// be the fleet box's operator-chosen fleet_boxes.label — resolveFleetIdentity's
+// result, passed as statusTick's labelOverride — NEVER
+// status.Label(probes.MachineID)'s hashed pseudonym. The public status
+// page's anonymization rationale for that hash doesn't apply to a path
+// (fleets/<fleet>/status/boxes/…) no public page ever reads; using the
+// hashed value here would leave the heartbeat filename unrelated to the
+// name anything else (the edge's tunnel hub, a fleet binding) calls this
+// box by.
 func TestFleetBoxHeartbeatLandsUnderFleetPrefixNeverPublishes(t *testing.T) {
 	reg, err := registry.Open(filepath.Join(t.TempDir(), "registry.db"))
 	if err != nil {
@@ -355,12 +365,20 @@ func TestFleetBoxHeartbeatLandsUnderFleetPrefixNeverPublishes(t *testing.T) {
 	under := release.NewDirStore(t.TempDir())
 	fleetStore := release.NewPrefixStore(under, "fleets/pi/")
 	ctx := context.Background()
-	probes := status.Probes{MachineID: "pi-box"}
+	// MachineID deliberately differs from the fleet-box label passed below —
+	// proving the filename tracks the identity override, not the probe.
+	probes := status.Probes{MachineID: "some-hashed-machine-id"}
 
 	// publish=false is what shouldSkipPublisherElection forces statusLoop
 	// into for a fleet box — lease.Acquire is never even called.
-	if err := statusTick(ctx, fleetStore, reg, probes, false); err != nil {
+	const fleetBoxLabel = "amber-gliding"
+	if err := statusTick(ctx, fleetStore, reg, probes, false, fleetBoxLabel); err != nil {
 		t.Fatalf("statusTick: %v", err)
+	}
+
+	// The filename is pinned to the CHANNEL label, not a hash of MachineID.
+	if _, _, err := under.Get(ctx, "fleets/pi/status/boxes/"+fleetBoxLabel+".json"); err != nil {
+		t.Fatalf("Get fleets/pi/status/boxes/%s.json: %v", fleetBoxLabel, err)
 	}
 
 	boxes, err := under.List(ctx, "fleets/pi/status/boxes/")
@@ -856,7 +874,7 @@ func TestStatusPublishNeverReadsMetricsPrefixes(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := statusTick(ctx, store, reg, status.Probes{MachineID: "m"}, true); err != nil {
+	if err := statusTick(ctx, store, reg, status.Probes{MachineID: "m"}, true, ""); err != nil {
 		t.Fatal(err)
 	}
 	keys, err := store.List(ctx, "status/")

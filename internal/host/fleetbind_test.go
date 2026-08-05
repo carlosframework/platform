@@ -24,14 +24,57 @@ func testRegistry(t *testing.T) *registry.Registry {
 	return reg
 }
 
+// --- Critical 1 (Opus review, fix round): channel-label identity -------------
+
+// TestPublishedBindingBoxMatchesTunnelChannelName is the reviewer-named test:
+// a published binding's Box, joined with its Fleet as "fleet/box", must
+// equal a channel name edge.fleetChannelFor's rule 1 would actually resolve
+// — that function's whole check is
+// `bound := fleet + "/" + boxLabel; hub.State(bound) == "connected"`, and a
+// box only ever shows up connected in the tunnel hub under the exact string
+// its own tunnel client presented as CARLOS_TUNNEL_NAME
+// (internal/host/tunnel_client.go's tunnelLoop dials with that env var
+// verbatim). This exercises the full pipeline this task wires —
+// resolveFleetIdentity -> fleetBindingHook -> WriteFleetBinding — and
+// asserts its published Box is dial-able, not just present.
+func TestPublishedBindingBoxMatchesTunnelChannelName(t *testing.T) {
+	const tunnelName = "pi/amber-gliding" // what this box's own tunnel client presents
+	id, err := resolveFleetIdentity(envFunc(map[string]string{
+		"CARLOS_FLEET":       "pi",
+		"CARLOS_TUNNEL_NAME": tunnelName,
+	}))
+	if err != nil {
+		t.Fatalf("resolveFleetIdentity: %v", err)
+	}
+
+	ctx := context.Background()
+	s := release.NewDirStore(t.TempDir())
+	hook := fleetBindingHook(s, id.Fleet, id.Label)
+	hook("one.example.com")
+
+	body, _, err := s.Get(ctx, fleetBindingKey(id.Fleet, "one.example.com"))
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	var b FleetBinding
+	if err := json.Unmarshal(body, &b); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+
+	channel := b.Fleet + "/" + b.Box
+	if channel != tunnelName {
+		t.Fatalf("published binding's fleet/box = %q, want %q (this box's own CARLOS_TUNNEL_NAME) — a mismatch is a binding the edge could never dial", channel, tunnelName)
+	}
+}
+
 // --- WriteFleetBinding --------------------------------------------------------
 
 func TestWriteFleetBindingRoundTrips(t *testing.T) {
 	ctx := context.Background()
 	s := release.NewDirStore(t.TempDir())
-	b := FleetBinding{Host: "one.example.com", Fleet: "pi", Box: "amber-gliding", BoundAt: 1700000000}
+	b := FleetBinding{Host: "one.example.com", Fleet: "pi", Box: "amber-gliding", BoundAt: 1700000000000}
 
-	if err := WriteFleetBinding(ctx, s, b); err != nil {
+	if err := WriteFleetBinding(ctx, s, b, true); err != nil {
 		t.Fatalf("WriteFleetBinding: %v", err)
 	}
 
@@ -58,10 +101,10 @@ func TestWriteFleetBindingOverwritesExistingKey(t *testing.T) {
 	first := FleetBinding{Host: "one.example.com", Fleet: "pi", Box: "amber-gliding", BoundAt: 100}
 	second := FleetBinding{Host: "one.example.com", Fleet: "pi", Box: "amber-gliding", BoundAt: 200}
 
-	if err := WriteFleetBinding(ctx, s, first); err != nil {
+	if err := WriteFleetBinding(ctx, s, first, true); err != nil {
 		t.Fatalf("first write: %v", err)
 	}
-	if err := WriteFleetBinding(ctx, s, second); err != nil {
+	if err := WriteFleetBinding(ctx, s, second, true); err != nil {
 		t.Fatalf("second write (must replace, not conflict): %v", err)
 	}
 
@@ -78,18 +121,110 @@ func TestWriteFleetBindingOverwritesExistingKey(t *testing.T) {
 	}
 }
 
+// Critical 2 (Opus review, fix round): a non-takeover write (the startup
+// pass's shape) must never steal a binding that already names a DIFFERENT
+// box — only a takeover=true (wake-success) write may do that.
+func TestWriteFleetBindingNonTakeoverNeverStealsAnotherBox(t *testing.T) {
+	ctx := context.Background()
+	s := release.NewDirStore(t.TempDir())
+	held := FleetBinding{Host: "one.example.com", Fleet: "pi", Box: "box-a", BoundAt: 100}
+	if err := WriteFleetBinding(ctx, s, held, true); err != nil {
+		t.Fatalf("seed box-a's binding: %v", err)
+	}
+
+	// box-b observes the SAME host resident locally (e.g. a stale local
+	// route not yet cleaned up) and tries a non-takeover (startup-pass)
+	// write with a LATER BoundAt — later in time must still lose, because
+	// takeover=false is a non-authoritative observation, not a lease.
+	attempt := FleetBinding{Host: "one.example.com", Fleet: "pi", Box: "box-b", BoundAt: 999}
+	if err := WriteFleetBinding(ctx, s, attempt, false); err != nil {
+		t.Fatalf("non-takeover write: %v", err)
+	}
+
+	body, _, err := s.Get(ctx, "fleets/pi/bindings/one.example.com.json")
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	var got FleetBinding
+	if err := json.Unmarshal(body, &got); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if got.Box != "box-a" {
+		t.Fatalf("Box = %q, want box-a (non-takeover write must not steal)", got.Box)
+	}
+}
+
+// A takeover=true write (a real wake success) MAY claim a binding away from
+// a different box — this is the counterpart proving the non-stealing rule
+// above is specific to non-takeover callers, not a blanket "first box wins".
+func TestWriteFleetBindingTakeoverClaimsFromAnotherBox(t *testing.T) {
+	ctx := context.Background()
+	s := release.NewDirStore(t.TempDir())
+	held := FleetBinding{Host: "one.example.com", Fleet: "pi", Box: "box-a", BoundAt: 100}
+	if err := WriteFleetBinding(ctx, s, held, true); err != nil {
+		t.Fatalf("seed box-a's binding: %v", err)
+	}
+
+	claim := FleetBinding{Host: "one.example.com", Fleet: "pi", Box: "box-b", BoundAt: 200}
+	if err := WriteFleetBinding(ctx, s, claim, true); err != nil {
+		t.Fatalf("takeover write: %v", err)
+	}
+
+	body, _, err := s.Get(ctx, "fleets/pi/bindings/one.example.com.json")
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	var got FleetBinding
+	if err := json.Unmarshal(body, &got); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if got.Box != "box-b" {
+		t.Fatalf("Box = %q, want box-b (a wake-success takeover must be able to claim)", got.Box)
+	}
+}
+
+// Important 5 (Opus review, fix round): a stored binding with a strictly
+// greater BoundAt must never be overwritten by an older one, even by the
+// SAME box, and even with takeover=true — a physical write race must not
+// let older information win just because its Put happens to land second.
+func TestWriteFleetBindingSkipsWhenStoredIsLogicallyNewer(t *testing.T) {
+	ctx := context.Background()
+	s := release.NewDirStore(t.TempDir())
+	newer := FleetBinding{Host: "one.example.com", Fleet: "pi", Box: "amber-gliding", BoundAt: 2000}
+	if err := WriteFleetBinding(ctx, s, newer, true); err != nil {
+		t.Fatalf("seed newer binding: %v", err)
+	}
+
+	older := FleetBinding{Host: "one.example.com", Fleet: "pi", Box: "amber-gliding", BoundAt: 1000}
+	if err := WriteFleetBinding(ctx, s, older, true); err != nil {
+		t.Fatalf("write older binding: %v", err)
+	}
+
+	body, _, err := s.Get(ctx, "fleets/pi/bindings/one.example.com.json")
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	var got FleetBinding
+	if err := json.Unmarshal(body, &got); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if got.BoundAt != 2000 {
+		t.Fatalf("BoundAt = %d, want 2000 (the older write must be skipped)", got.BoundAt)
+	}
+}
+
 // --- ReconcileFleetBindings ---------------------------------------------------
 
 func TestReconcileFleetBindingsStampsMatchingRoute(t *testing.T) {
 	ctx := context.Background()
 	s := release.NewDirStore(t.TempDir())
 	reg := testRegistry(t)
-	if err := reg.Upsert(registry.Route{Host: "one.example.com", Kind: "instance"}); err != nil {
+	if err := reg.Upsert(registry.Route{Host: "one.example.com", Kind: "instance", Region: "fleet/pi"}); err != nil {
 		t.Fatalf("upsert: %v", err)
 	}
 	if err := WriteFleetBinding(ctx, s, FleetBinding{
 		Host: "one.example.com", Fleet: "pi", Box: "amber-gliding", BoundAt: 1000,
-	}); err != nil {
+	}, true); err != nil {
 		t.Fatalf("WriteFleetBinding: %v", err)
 	}
 
@@ -109,7 +244,7 @@ func TestReconcileFleetBindingsStampsMatchingRoute(t *testing.T) {
 // A route with no published binding at all — a non-fleet route, or a fleet
 // route this platform box hasn't heard from yet — must be left completely
 // alone: ReconcileFleetBindings only ever calls SetFleetBox for a host it
-// found a binding for.
+// found a MATCHING binding for.
 func TestReconcileFleetBindingsLeavesNonFleetRoutesAlone(t *testing.T) {
 	ctx := context.Background()
 	s := release.NewDirStore(t.TempDir())
@@ -131,27 +266,24 @@ func TestReconcileFleetBindingsLeavesNonFleetRoutesAlone(t *testing.T) {
 	}
 }
 
-// Two different fleets both naming the same host (a bare hostname collision
-// the bucket layer itself never prevents) must resolve to the binding with
-// the greater BoundAt, regardless of listing/iteration order — writing the
-// OLDER one last (over a map, whose iteration order Go deliberately
-// randomizes) is what actually exercises the "compare, don't just take the
-// latest write" logic rather than an accidental last-one-wins.
-func TestReconcileFleetBindingsPrefersNewestBoundAt(t *testing.T) {
+// Important 4 (Opus review, fix round): a binding published under fleet
+// "eleven" must never stamp a route actually PLACED on fleet "pi" — even
+// with a far newer BoundAt than anything "pi" published. This is the v1
+// trust-boundary structural check that replaced an earlier "newest BoundAt
+// wins across fleets" reduction, which this scenario would have wrongly let
+// the mismatched, newer binding win.
+func TestReconcileFleetBindingsRejectsMismatchedFleetPlacement(t *testing.T) {
 	ctx := context.Background()
 	s := release.NewDirStore(t.TempDir())
 	reg := testRegistry(t)
-	if err := reg.Upsert(registry.Route{Host: "shared.example.com", Kind: "instance"}); err != nil {
+	if err := reg.Upsert(registry.Route{Host: "shared.example.com", Kind: "instance", Region: "fleet/pi"}); err != nil {
 		t.Fatalf("upsert: %v", err)
 	}
+	// A binding published under the WRONG fleet, naming the same host, with
+	// a much later BoundAt.
 	if err := WriteFleetBinding(ctx, s, FleetBinding{
-		Host: "shared.example.com", Fleet: "pi", Box: "old-box", BoundAt: 500,
-	}); err != nil {
-		t.Fatalf("write pi binding: %v", err)
-	}
-	if err := WriteFleetBinding(ctx, s, FleetBinding{
-		Host: "shared.example.com", Fleet: "eleven", Box: "new-box", BoundAt: 900,
-	}); err != nil {
+		Host: "shared.example.com", Fleet: "eleven", Box: "eleven-box", BoundAt: 9_000_000_000_000,
+	}, true); err != nil {
 		t.Fatalf("write eleven binding: %v", err)
 	}
 
@@ -163,8 +295,38 @@ func TestReconcileFleetBindingsPrefersNewestBoundAt(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Get: %v", err)
 	}
-	if rt.FleetBox != "new-box" {
-		t.Fatalf("FleetBox = %q, want new-box (BoundAt 900 beats 500)", rt.FleetBox)
+	if rt.FleetBox != "" {
+		t.Fatalf("FleetBox = %q, want empty — a mismatched fleet's binding must never stamp this route", rt.FleetBox)
+	}
+}
+
+// The positive counterpart: a binding published under the route's OWN fleet
+// (Region "fleet/pi") DOES get applied, proving the rejection above is about
+// the mismatch specifically, not FleetPlacement/ReconcileFleetBindings being
+// broadly broken.
+func TestReconcileFleetBindingsAppliesMatchingFleetPlacement(t *testing.T) {
+	ctx := context.Background()
+	s := release.NewDirStore(t.TempDir())
+	reg := testRegistry(t)
+	if err := reg.Upsert(registry.Route{Host: "shared.example.com", Kind: "instance", Region: "fleet/pi"}); err != nil {
+		t.Fatalf("upsert: %v", err)
+	}
+	if err := WriteFleetBinding(ctx, s, FleetBinding{
+		Host: "shared.example.com", Fleet: "pi", Box: "pi-box", BoundAt: 1000,
+	}, true); err != nil {
+		t.Fatalf("write pi binding: %v", err)
+	}
+
+	if err := ReconcileFleetBindings(ctx, s, reg); err != nil {
+		t.Fatalf("ReconcileFleetBindings: %v", err)
+	}
+
+	rt, err := reg.Get("shared.example.com")
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	if rt.FleetBox != "pi-box" {
+		t.Fatalf("FleetBox = %q, want pi-box", rt.FleetBox)
 	}
 }
 
@@ -175,10 +337,10 @@ func TestReconcileFleetBindingsSkipsCorruptJSON(t *testing.T) {
 	ctx := context.Background()
 	s := release.NewDirStore(t.TempDir())
 	reg := testRegistry(t)
-	if err := reg.Upsert(registry.Route{Host: "good.example.com", Kind: "instance"}); err != nil {
+	if err := reg.Upsert(registry.Route{Host: "good.example.com", Kind: "instance", Region: "fleet/pi"}); err != nil {
 		t.Fatalf("upsert good: %v", err)
 	}
-	if err := reg.Upsert(registry.Route{Host: "bad.example.com", Kind: "instance"}); err != nil {
+	if err := reg.Upsert(registry.Route{Host: "bad.example.com", Kind: "instance", Region: "fleet/pi"}); err != nil {
 		t.Fatalf("upsert bad: %v", err)
 	}
 	if _, err := s.Put(ctx, "fleets/pi/bindings/bad.example.com.json", []byte("{ not json"), ""); err != nil {
@@ -186,7 +348,7 @@ func TestReconcileFleetBindingsSkipsCorruptJSON(t *testing.T) {
 	}
 	if err := WriteFleetBinding(ctx, s, FleetBinding{
 		Host: "good.example.com", Fleet: "pi", Box: "amber-gliding", BoundAt: 1000,
-	}); err != nil {
+	}, true); err != nil {
 		t.Fatalf("WriteFleetBinding: %v", err)
 	}
 
@@ -212,20 +374,17 @@ func TestReconcileFleetBindingsSkipsCorruptJSON(t *testing.T) {
 
 // Already-stamped, matching FleetBox must not trigger a needless SetFleetBox
 // call — proven indirectly by asserting the value survives a second
-// reconcile pass unchanged (a broken idempotence bug would show up as a
-// SetFleetBox call against a host with a matching value, which is harmless
-// here but would be loud with a fake registry; this pins the observable
-// behavior instead).
+// reconcile pass unchanged.
 func TestReconcileFleetBindingsIdempotent(t *testing.T) {
 	ctx := context.Background()
 	s := release.NewDirStore(t.TempDir())
 	reg := testRegistry(t)
-	if err := reg.Upsert(registry.Route{Host: "one.example.com", Kind: "instance"}); err != nil {
+	if err := reg.Upsert(registry.Route{Host: "one.example.com", Kind: "instance", Region: "fleet/pi"}); err != nil {
 		t.Fatalf("upsert: %v", err)
 	}
 	if err := WriteFleetBinding(ctx, s, FleetBinding{
 		Host: "one.example.com", Fleet: "pi", Box: "amber-gliding", BoundAt: 1000,
-	}); err != nil {
+	}, true); err != nil {
 		t.Fatalf("WriteFleetBinding: %v", err)
 	}
 	for i := 0; i < 2; i++ {
@@ -287,6 +446,42 @@ func TestPublishResidentFleetBindingsEmptyRegistryIsNoop(t *testing.T) {
 	}
 }
 
+// Critical 2 (Opus review, fix round): the missing test the reviewer named —
+// the startup pass must be non-stealing. A route resident locally on THIS
+// box (box-b) already has a binding published by a DIFFERENT box (box-a);
+// the startup pass must leave it alone rather than overwrite it, since it
+// has no lease behind it, unlike a wake-success write.
+func TestPublishResidentFleetBindingsDoesNotStealAnotherBoxsBinding(t *testing.T) {
+	ctx := context.Background()
+	s := release.NewDirStore(t.TempDir())
+	reg := testRegistry(t)
+	if err := reg.Upsert(registry.Route{Host: "one.example.com", Kind: "instance"}); err != nil {
+		t.Fatalf("upsert: %v", err)
+	}
+	if err := WriteFleetBinding(ctx, s, FleetBinding{
+		Host: "one.example.com", Fleet: "pi", Box: "box-a", BoundAt: 100,
+	}, true); err != nil {
+		t.Fatalf("seed box-a's binding: %v", err)
+	}
+
+	// box-b's startup pass encounters the same host resident in ITS OWN
+	// local registry (e.g. a route not yet cleaned up after a failover) and
+	// must not steal box-a's binding.
+	publishResidentFleetBindings(s, "pi", "box-b", reg)
+
+	body, _, err := s.Get(ctx, fleetBindingKey("pi", "one.example.com"))
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	var got FleetBinding
+	if err := json.Unmarshal(body, &got); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if got.Box != "box-a" {
+		t.Fatalf("Box = %q, want box-a (the startup pass must not steal)", got.Box)
+	}
+}
+
 // --- fleetBindingHook (fire-and-forget wake publish) --------------------------
 
 // errPutStore fails every Put while otherwise behaving like a normal
@@ -331,5 +526,35 @@ func TestFleetBindingHookWritesBinding(t *testing.T) {
 	}
 	if b.Host != "woken.example.com" || b.Fleet != "pi" || b.Box != "amber-gliding" {
 		t.Fatalf("binding = %+v, want host/fleet/box populated from the hook's closure", b)
+	}
+}
+
+// fleetBindingHook must publish with takeover=true — a wake success is
+// lease-backed authority to claim a binding away from a different box.
+// Proven end-to-end here (rather than just trusting the source) since a
+// regression (accidentally passing false) would only show up as a silent
+// no-op against an existing binding, never a compile error.
+func TestFleetBindingHookTakesOverFromAnotherBox(t *testing.T) {
+	ctx := context.Background()
+	s := release.NewDirStore(t.TempDir())
+	if err := WriteFleetBinding(ctx, s, FleetBinding{
+		Host: "one.example.com", Fleet: "pi", Box: "old-box", BoundAt: 100,
+	}, true); err != nil {
+		t.Fatalf("seed old-box's binding: %v", err)
+	}
+
+	hook := fleetBindingHook(s, "pi", "new-box")
+	hook("one.example.com")
+
+	body, _, err := s.Get(ctx, fleetBindingKey("pi", "one.example.com"))
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	var got FleetBinding
+	if err := json.Unmarshal(body, &got); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if got.Box != "new-box" {
+		t.Fatalf("Box = %q, want new-box (OnWake's hook must take over)", got.Box)
 	}
 }

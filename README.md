@@ -366,6 +366,18 @@ no single reader owns the whole contract:
   the cross-box publish lease and never merges/publishes `status/fleet.json`
   — that feed belongs to the platform's own boxes only. Unset (every
   platform box today) is unaffected.
+- `CARLOS_FLEET_BOX` — this box's operator-chosen `fleet_boxes.label`
+  (customer-fleets plan, Task 6 fix round). This — NOT the public status
+  page's hashed machine-id pseudonym — is the box's real identity: the
+  channel name the edge dials is `<fleet>/<label>`, so both the fleet
+  binding a box publishes on wake and its own heartbeat filename
+  (`fleets/<fleet>/status/boxes/<label>.json`) use it. Optional: defaults to
+  `CARLOS_TUNNEL_NAME` with the `<fleet>/` prefix stripped, since a fleet
+  box's tunnel name already has this shape. Both the fleet name and the
+  resolved label are validated with `registry.ValidTunnelName`; a fleet box
+  whose identity fails to resolve refuses (loudly) to arm binding-publish at
+  all, and its heartbeat falls back to the hashed pseudonym instead of going
+  dark.
 - `STATUS_BOX_REGION` — also read by `carlos agent`'s status loop: an
   operator-set, coarse region word (e.g. `"EU · Ireland"`) carried onto
   this box's snapshot verbatim; unset omits the field. Free text the
