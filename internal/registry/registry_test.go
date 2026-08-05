@@ -745,6 +745,176 @@ func TestSetChannelsAndEnvironmentsAllOrNothing(t *testing.T) {
 	}
 }
 
+// Provisioned + Seed round-trip through Upsert/Get, and SetSeed is the
+// reconciler's narrow-update door (same contract as SetChannel: errors on an
+// unmatched host so a vanished row is noticed, not silently no-opped).
+func TestProvisionedSeedRoundTrip(t *testing.T) {
+	r := openTestRegistry(t)
+	if err := r.Upsert(Route{Host: "a.go.tito.io", Kind: "instance", Provisioned: true, Seed: `["seed"]`}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := r.Get("a.go.tito.io")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got == nil {
+		t.Fatal("Get returned nil for an upserted route")
+	}
+	if !got.Provisioned || got.Seed != `["seed"]` {
+		t.Fatalf("provisioned/seed did not round-trip: %+v", got)
+	}
+
+	if err := r.SetSeed("a.go.tito.io", `["seed","-v"]`); err != nil {
+		t.Fatal(err)
+	}
+	got, err = r.Get("a.go.tito.io")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Seed != `["seed","-v"]` {
+		t.Fatalf("SetSeed did not update: %+v", got)
+	}
+	if !got.Provisioned {
+		t.Fatalf("SetSeed clobbered an unrelated column: %+v", got)
+	}
+
+	err = r.SetSeed("nope.example.com", `["x"]`)
+	if err == nil {
+		t.Fatal("SetSeed on an unknown host: got nil error, want one naming the host")
+	}
+	if !strings.Contains(err.Error(), "nope.example.com") {
+		t.Fatalf("SetSeed unknown-host error = %q, want it to name the host", err.Error())
+	}
+}
+
+// Upsert must not let a caller that knows nothing about provisioning revoke
+// the reconcile pass's removal authority. `carlos add` builds a full Route
+// with provisioned=false and seed="" — run against a host an instance
+// record already minted, a plain overwrite would strip the flag the pass
+// removes by (leaving a route no bucket deletion can ever retire) and erase
+// the first-boot argv. The zero value preserves, a real value wins, and
+// clearing keeps exactly one door each: row deletion, and SetSeed.
+func TestUpsertPreservesProvisionedAndSeed(t *testing.T) {
+	r := openTestRegistry(t)
+	const host = "acme.go.tito.io"
+	if err := r.Upsert(Route{Host: host, Kind: "instance", App: "titogo",
+		Provisioned: true, Seed: `["seed"]`}); err != nil {
+		t.Fatal(err)
+	}
+	// The runAdd shape: every column set from flags, nothing about
+	// provisioning in it at all.
+	if err := r.Upsert(Route{Host: host, Kind: "instance", App: "titogo",
+		Socket: "/run/carlos/" + host + ".sock", DBPath: "/data/" + host + ".db"}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := r.Get(host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !got.Provisioned {
+		t.Errorf("a re-add revoked the pass's removal authority: %+v", got)
+	}
+	if got.Seed != `["seed"]` {
+		t.Errorf("a re-add erased the first-boot argv: seed = %q", got.Seed)
+	}
+	if got.Socket != "/run/carlos/"+host+".sock" {
+		t.Errorf("the re-add's own columns did not land: %+v", got)
+	}
+
+	// A non-zero incoming value still wins — this is preservation, not a
+	// column that can never be written.
+	if err := r.Upsert(Route{Host: host, Kind: "instance", App: "titogo",
+		Provisioned: true, Seed: `["seed","-v"]`}); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ = r.Get(host); got.Seed != `["seed","-v"]` {
+		t.Errorf("an explicit seed lost to the existing value: %q", got.Seed)
+	}
+
+	// The narrow door still clears: the reconcile pass converging a
+	// manifest whose seed was removed must be able to empty it.
+	if err := r.SetSeed(host, ""); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ = r.Get(host); got.Seed != "" {
+		t.Errorf("SetSeed(\"\") did not clear the seed: %q", got.Seed)
+	}
+	if !got.Provisioned {
+		t.Errorf("SetSeed touched provisioned: %+v", got)
+	}
+
+	// And provisioned's only clear is the row going away — which is what
+	// the removal phase does.
+	if err := r.Delete(host); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Upsert(Route{Host: host, Kind: "instance", App: "titogo"}); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ = r.Get(host); got.Provisioned {
+		t.Errorf("provisioned survived the row's deletion: %+v", got)
+	}
+}
+
+// Opening a DB created before this change (no provisioned/seed columns) must
+// migrate cleanly — the ALTER list is additive, duplicate-column errors are
+// swallowed, and pre-existing rows default provisioned=false seed="" rather
+// than failing to open.
+func TestProvisionedSeedMigratesFromPreChangeDB(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "registry.db")
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`
+CREATE TABLE routes (
+  host         TEXT PRIMARY KEY,
+  kind         TEXT NOT NULL,
+  socket       TEXT NOT NULL DEFAULT '',
+  status       TEXT NOT NULL DEFAULT 'ready',
+  last_error   TEXT NOT NULL DEFAULT '',
+  db_path      TEXT NOT NULL DEFAULT '',
+  version      TEXT NOT NULL DEFAULT '',
+  prev_version TEXT NOT NULL DEFAULT '',
+  created_at   INTEGER NOT NULL
+);`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO routes (host, kind, created_at) VALUES (?, ?, ?)`,
+		"old.example.com", "instance", 1234); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	r, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open over a pre-change DB: %v", err)
+	}
+	defer r.Close()
+	got, err := r.Get("old.example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got == nil {
+		t.Fatal("pre-existing row vanished on migrate")
+	}
+	if got.Provisioned || got.Seed != "" {
+		t.Fatalf("pre-existing row should default provisioned=false seed=\"\": %+v", got)
+	}
+
+	// Reopening again (the ALTER already applied) must stay idempotent.
+	r2, err := Open(path)
+	if err != nil {
+		t.Fatalf("second Open: %v", err)
+	}
+	defer r2.Close()
+	if got2, err := r2.Get("old.example.com"); err != nil || got2 == nil {
+		t.Fatalf("second Open lost the row: %+v, %v", got2, err)
+	}
+}
+
 // Review IMPORTANT 3: Upsert must not clear an existing row's Environment.
 // `carlos add` (and any other full-row Upsert caller) does not know about
 // environment bindings and passes the zero value, so a re-run on a bound host

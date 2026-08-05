@@ -77,6 +77,17 @@ const (
 	// legitimate use while making a stolen token's usefulness for flooding
 	// storage negligible.
 	cliShipBurst = 10
+
+	// cliInstanceBurst bounds the instance verbs (apiinstances.go) per
+	// TOKEN within the ordinary minute window. Keyed by token hash, not by
+	// address, because the caller here is usually not a person at all: an
+	// app token holds no identity to charge a person's budget against, and
+	// a burst of signups — several instances created in one minute — is the
+	// legitimate workload this API exists for. Sharing the address-keyed
+	// write budget would couple the two in both directions: a stolen user
+	// token's noise would starve the app's own signups, and a busy signup
+	// hour would refuse its minter's promotes.
+	cliInstanceBurst = 60
 )
 
 // rateLimiter is a fixed-window counter, keyed by whatever the caller thinks
@@ -141,7 +152,7 @@ func (l *rateLimiter) allow(key string, now time.Time) bool {
 // cliLimits is the set of limiters the CLI endpoints share, hung off the
 // Server so a test gets a fresh set per fixture.
 type cliLimits struct {
-	start, poll, pollIP, guessAddr, guessIP, write, ship *rateLimiter
+	start, poll, pollIP, guessAddr, guessIP, write, ship, instances *rateLimiter
 }
 
 func newCLILimits() *cliLimits {
@@ -159,6 +170,11 @@ func newCLILimits() *cliLimits {
 		// than address (see handleAPIShip) — an upload is a different shape
 		// of cost (bandwidth, storage) from the JSON mutations write covers.
 		ship: newRateLimiter(cliShipBurst, cliShipWindow),
+		// The instance verbs' own budget, keyed by TOKEN (see
+		// cliInstanceBurst and apiinstances.go): the app token that does
+		// most of this work is not a person, so the address-keyed write
+		// budget is the wrong principal for it in both directions.
+		instances: newRateLimiter(cliInstanceBurst, cliRateWindow),
 	}
 }
 
@@ -190,6 +206,18 @@ func (s *Server) registerCLIRoutes() {
 	s.mux.HandleFunc("GET /api/cli/apps/{account}/{app}/ledgers/{ledger}/head", s.handleAPILedgerHead)
 	s.mux.HandleFunc("POST /api/cli/apps/{account}/{app}/ledgers/{ledger}/append", s.handleAPILedgerAppend)
 	s.mux.HandleFunc("POST /api/cli/apps/{account}/{app}/ledgers/{ledger}/blobs", s.handleAPILedgerBlob)
+	// The instance provisioning API (apiinstances.go) — the only door onto
+	// instances/ from outside a box, and the only one an APP's own token
+	// may speak to. `instance-token` is a literal segment beside the
+	// {host} wildcards; the mux prefers a literal regardless of
+	// registration order, and it deliberately sits under a DIFFERENT
+	// prefix from instances/{host} so a host can never be mistaken for the
+	// mint verb.
+	s.mux.HandleFunc("GET /api/cli/apps/{account}/{app}/instances", s.handleAPIInstanceList)
+	s.mux.HandleFunc("POST /api/cli/apps/{account}/{app}/instances", s.handleAPIInstanceCreate)
+	s.mux.HandleFunc("GET /api/cli/apps/{account}/{app}/instances/{host}", s.handleAPIInstanceGet)
+	s.mux.HandleFunc("DELETE /api/cli/apps/{account}/{app}/instances/{host}", s.handleAPIInstanceDelete)
+	s.mux.HandleFunc("POST /api/cli/apps/{account}/{app}/instance-token", s.handleAPIInstanceToken)
 	// The config API (apiconfig.go) — `carlos env` and `carlos secrets`
 	// through the same gate as ship/promote, so deploy access no longer
 	// means bucket credentials (issue #43). Secrets arrive already sealed;

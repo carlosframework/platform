@@ -405,6 +405,66 @@ func TestDomainsTickConfig(t *testing.T) {
 	}
 }
 
+// ---- instance provisioning: the reconcile loop's pure config builder ------
+
+// TestProvisionTickConfig pins the CARLOS_REGION/CARLOS_POOLS env contract.
+// Unlike domainsTickConfig, there is no inert zero-Config case: an unset
+// region/pools is a legal, still-armed state — see provision.Reconcile's
+// doc comment (a box with no region still serves ""-scoped records) — so
+// DataDir always defaults to /data regardless of whether region/pools are
+// set.
+func TestProvisionTickConfig(t *testing.T) {
+	env := func(m map[string]string) func(string) string {
+		return func(k string) string { return m[k] }
+	}
+
+	got := provisionTickConfig(env(map[string]string{}))
+	if got.Region != "" {
+		t.Errorf("unset CARLOS_REGION: Region = %q, want empty", got.Region)
+	}
+	if got.Pools != nil {
+		t.Errorf("unset CARLOS_POOLS: Pools = %v, want nil", got.Pools)
+	}
+	if got.DataDir != "/data" {
+		t.Errorf("DataDir = %q, want /data default", got.DataDir)
+	}
+	if got.Now == nil {
+		t.Error("Now seam not populated")
+	}
+
+	got = provisionTickConfig(env(map[string]string{
+		"CARLOS_REGION": "ie",
+		"CARLOS_POOLS":  "tito, shared",
+	}))
+	if got.Region != "ie" {
+		t.Errorf("Region = %q, want ie", got.Region)
+	}
+	if !reflect.DeepEqual(got.Pools, []string{"tito", "shared"}) {
+		t.Errorf("Pools = %v, want [tito shared] (whitespace trimmed)", got.Pools)
+	}
+
+	// Whitespace-only and empty entries between commas are dropped, not
+	// preserved as "".
+	got = provisionTickConfig(env(map[string]string{
+		"CARLOS_POOLS": " , tito ,, shared ,",
+	}))
+	if !reflect.DeepEqual(got.Pools, []string{"tito", "shared"}) {
+		t.Errorf("Pools = %v, want empties dropped and whitespace trimmed", got.Pools)
+	}
+
+	got = provisionTickConfig(env(map[string]string{"CARLOS_DATA_DIR": "/custom"}))
+	if got.DataDir != "/custom" {
+		t.Errorf("DataDir = %q, want /custom", got.DataDir)
+	}
+
+	// Region set with no pools: Pools stays nil (the shared "" pool only —
+	// NOT "every pool").
+	got = provisionTickConfig(env(map[string]string{"CARLOS_REGION": "ie"}))
+	if got.Region != "ie" || got.Pools != nil {
+		t.Errorf("Region = %q Pools = %v, want ie / nil", got.Region, got.Pools)
+	}
+}
+
 func TestBootstrapIdempotent(t *testing.T) {
 	root := t.TempDir()
 	if err := bootstrap(root); err != nil {

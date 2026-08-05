@@ -29,6 +29,7 @@ import (
 	"github.com/carlosframework/platform/internal/edge"
 	"github.com/carlosframework/platform/internal/host"
 	"github.com/carlosframework/platform/internal/ledger"
+	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/status"
@@ -94,10 +95,13 @@ func runAdd(args []string) {
 	if *socket == "" && *addr == "" && *kind == "instance" {
 		if *backing == registry.BackingUnit {
 			// The carlos-app@<host>.socket unit's path — enable that unit
-			// alongside this route (or use -addr for a TCP-only app).
+			// alongside this route (or use -addr for a TCP-only app). Not a
+			// provision.DefaultSocket concern: that helper names the
+			// exec-child convention, and a unit tenant's socket directory is
+			// a different (systemd-owned) tree entirely.
 			*socket = filepath.Join("/run/carlos/apps", host+".sock")
 		} else {
-			*socket = filepath.Join("/run/carlos", host+".sock")
+			*socket = provision.DefaultSocket(host)
 		}
 	}
 	// No DB default for unit tenants: their data lives in the unit's
@@ -109,7 +113,7 @@ func runAdd(args []string) {
 	// database path from this flag; leave it unset and that tenant's data
 	// is replicated by nobody.
 	if *dbPath == "" && *kind == "instance" && *backing != registry.BackingUnit {
-		*dbPath = filepath.Join(dataDir(), host+".db")
+		*dbPath = provision.DefaultDBPath(dataDir(), host)
 	}
 	// A hibernating unit tenant stops and starts with systemd, not the
 	// agent — box-wide litestream (root) is the ONLY thing that can
@@ -177,6 +181,14 @@ func runRemove(args []string) {
 }
 
 func runInstances(args []string) {
+	// "enable" is the one subcommand this verb grows (Task 8); every other
+	// invocation is the bare listing form below, unchanged. Checked before
+	// the flagset below is even built, since "enable" is a positional word,
+	// not a flag, and must never reach fs.Parse.
+	if len(args) > 0 && args[0] == "enable" {
+		runInstancesEnable(args[1:])
+		return
+	}
 	fs := flag.NewFlagSet("instances", flag.ExitOnError)
 	reg := fs.String("registry", defaultRegistry(), "registry database")
 	fs.Parse(args)
