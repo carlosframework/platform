@@ -573,19 +573,28 @@ func wildcardParent(host, appsDomain string) string {
 	return ""
 }
 
-// hostCertExpiry resolves host's cert expiry from the acme cache dir: the
-// per-host autocert entry when it exists, else the covering per-account
-// wildcard's PEM (wildcard-<parent>.pem — a wildcard-covered host never gets
-// a per-host entry, and without this fallback status would call it certless
-// forever). 0 = unknown, never a guess.
+// hostCertExpiry resolves host's cert expiry from the acme cache dir as the
+// LATER of the per-host autocert entry and the covering per-account
+// wildcard's PEM (wildcard-<parent>.pem). Two reasons a bare per-host lookup
+// isn't enough: a wildcard-covered host never gets a per-host entry at all
+// (without the wildcard fallback status would call it certless forever), and
+// a host GRANDFATHERED onto a per-host cert from before its wildcard existed
+// keeps that file on disk forever — autocert stops renewing it once the
+// wildcard starts serving the host, so the stale file's expiry would
+// shadow the wildcard's and status would cry "expiring" over a cert the edge
+// no longer serves. The edge always serves whichever cert is actually valid,
+// so the max of the two is the only truthful answer. 0 = unknown, never a
+// guess.
 func hostCertExpiry(acmeDir, host, appsDomain string) int64 {
-	if at := certExpiry(filepath.Join(acmeDir, host)); at != 0 {
-		return at
-	}
+	perHost := certExpiry(filepath.Join(acmeDir, host))
+	wildcard := int64(0)
 	if parent := wildcardParent(host, appsDomain); parent != "" {
-		return certExpiry(filepath.Join(acmeDir, "wildcard-"+parent+".pem"))
+		wildcard = certExpiry(filepath.Join(acmeDir, "wildcard-"+parent+".pem"))
 	}
-	return 0
+	if wildcard > perHost {
+		return wildcard
+	}
+	return perHost
 }
 
 // certExpiry reads the autocert DirCache entry at path (the PEM bundle

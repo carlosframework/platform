@@ -91,7 +91,17 @@ func TestCertExpiryWildcardFallback(t *testing.T) {
 	if got := hostCertExpiry(dir, host, "oncarlos.com"); got != notAfter.Unix() {
 		t.Fatalf("hostCertExpiry = %d, want %d (wildcard fallback)", got, notAfter.Unix())
 	}
-	// A per-host entry, when present, still wins.
+	// A grandfathered per-host file that expires SOONER than the wildcard
+	// (autocert stopped renewing it once the wildcard took over serving the
+	// host): the wildcard's later expiry must win, not the stale file — the
+	// edge serves the wildcard, so status must not shadow that with a cert
+	// nothing serves anymore.
+	stalePerHost := time.Now().Add(20 * 24 * time.Hour).Truncate(time.Second)
+	writeWildcardPEM(t, filepath.Join(dir, host), host, stalePerHost)
+	if got := hostCertExpiry(dir, host, "oncarlos.com"); got != notAfter.Unix() {
+		t.Fatalf("hostCertExpiry with stale per-host file = %d, want %d (wildcard's later expiry wins)", got, notAfter.Unix())
+	}
+	// A per-host entry that is LATER than the wildcard still wins.
 	perHost := time.Now().Add(80 * 24 * time.Hour).Truncate(time.Second)
 	writeWildcardPEM(t, filepath.Join(dir, host), host, perHost)
 	if got := hostCertExpiry(dir, host, "oncarlos.com"); got != perHost.Unix() {
