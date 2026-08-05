@@ -285,6 +285,40 @@ func syncable(rt registry.Route) bool {
 		(rt.Status == "" || rt.Status == "ready")
 }
 
+// UnitConfigApps lists the distinct (account, app) pairs having at least
+// one unit-backed syncable route on this box — the apps whose config the
+// ROOT adopt pass delivers (Sync + try-restart), which the agent itself
+// cannot. The fast loop uses it to decide when to request a root pass
+// (see configGenLoop): same dedupe-and-sort shape as ExecConfigApps, and
+// the two may overlap — an app can have both route shapes at once.
+//
+// Exported from THIS file, beside the predicate Sync itself gates on, for
+// the reason ExecConfigApps gives for living beside its own: an app the
+// loop watched but this file's sweep skipped would burn reads forever, and
+// one it didn't watch would silently fall back to the hourly timer.
+func UnitConfigApps(routes []registry.Route) [][2]string {
+	seen := map[[2]string]bool{}
+	var out [][2]string
+	for _, rt := range routes {
+		if !syncable(rt) || rt.Backing != registry.BackingUnit {
+			continue
+		}
+		k := [2]string{release.RouteAccount(rt), rt.App}
+		if seen[k] {
+			continue
+		}
+		seen[k] = true
+		out = append(out, k)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i][0] != out[j][0] {
+			return out[i][0] < out[j][0]
+		}
+		return out[i][1] < out[j][1]
+	})
+	return out
+}
+
 // syncHost converges one route's env file. It is called only with a manifest
 // that really resolved — the object (default bundle, named environment, or
 // both) exists in the bucket — so an empty manifest here means "every var

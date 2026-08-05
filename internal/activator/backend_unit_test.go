@@ -155,6 +155,38 @@ func TestSplitBackendExecRouteBypassesUnit(t *testing.T) {
 	}
 }
 
+// Restore and Seed dispatch by Backing like every other SplitBackend method —
+// and a unit tenant, whose Restore is never fresh, never reaches a seed even
+// with one declared on its route.
+func TestSplitBackendDispatchesFreshAndSeedByBacking(t *testing.T) {
+	eb := &fakeBackend{restoreFresh: true}
+	ub := &UnitBackend{Systemctl: (&fakeSystemctl{}).run, OptDir: t.TempDir()}
+	sb := &SplitBackend{Exec: eb, Unit: ub}
+	ctx := context.Background()
+
+	if fresh, err := sb.Restore(ctx, testRoute("plain.example.com")); err != nil || !fresh {
+		t.Fatalf("exec route Restore = %v, %v; want true, nil", fresh, err)
+	}
+	unitRoute := testUnitRoute("kass.example.com")
+	unitRoute.Seed = `["seed"]`
+	if fresh, err := sb.Restore(ctx, unitRoute); err != nil || fresh {
+		t.Fatalf("unit route Restore = %v, %v; want false, nil", fresh, err)
+	}
+
+	if err := sb.Seed(ctx, testRoute("plain.example.com")); err != nil {
+		t.Fatalf("exec route Seed: %v", err)
+	}
+	if got := eb.seedCount(); got != 1 {
+		t.Fatalf("exec-side seeds = %d, want 1", got)
+	}
+	if err := sb.Seed(ctx, unitRoute); err != nil {
+		t.Fatalf("unit route Seed: %v", err)
+	}
+	if got := eb.seedCount(); got != 1 {
+		t.Fatalf("a unit tenant's seed leaked into the exec backend (seeds=%d)", got)
+	}
+}
+
 // A unit that starts but never turns healthy fails the wake cleanly: the
 // unit is put back down (no half-up tenant lingering behind a 503) and no
 // entry is left, so the next request retries from scratch.
@@ -252,8 +284,14 @@ func TestUnitBackendInertSeams(t *testing.T) {
 	if err := lease.Release(ctx); err != nil {
 		t.Fatalf("Release: %v", err)
 	}
-	if err := b.Restore(ctx, rt); err != nil {
-		t.Fatalf("Restore: %v", err)
+	// Never fresh: the agent cannot see inside a DynamicUser's state dir, so
+	// it must never claim a unit tenant is on its first boot — that claim is
+	// what would run an app's seed over live data.
+	if fresh, err := b.Restore(ctx, rt); err != nil || fresh {
+		t.Fatalf("Restore = %v, %v; want false, nil", fresh, err)
+	}
+	if err := b.Seed(ctx, rt); err != nil {
+		t.Fatalf("Seed: %v", err)
 	}
 	due, err := b.NextDue(ctx, rt)
 	if err != nil || due != 0 {

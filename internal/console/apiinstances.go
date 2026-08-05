@@ -1,0 +1,394 @@
+// The CLI's instance provisioning API: the verbs that turn "place an
+// instance" into a data write in the deployment bucket, so a signup path
+// holding no AWS credentials and no box access can provision one in
+// seconds. The record it writes is the whole authorization; the agent's
+// reconcile pass (internal/provision) is what turns it into a route, on its
+// own box only.
+//
+// This is the ONE console family a non-human principal may speak to, which
+// is what makes the gate below the security boundary of the feature. Two
+// shapes of bearer reach it: a person's token, resolved through exactly the
+// same membership-proving lookup every other CLI verb uses (apiAccountApp),
+// or an APP token, which is bound to one account and one app at mint time
+// and must match the path it is used on EXACTLY. Every refusal before that
+// proof is the family's byte-identical 404 — an unknown account, someone
+// else's account, an unclaimed app and an app token probing a foreign path
+// are all one answer, so probing teaches nothing.
+//
+// Spec: docs/superpowers/specs/2026-08-04-instance-provisioning-design.md
+// §7 (the verbs), §8 (the credential), §10 (the DNS seam), §11 (security).
+package console
+
+import (
+	"context"
+	"errors"
+	"log"
+	"net/http"
+	"os"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/carlosframework/platform/internal/provision"
+	"github.com/carlosframework/platform/internal/release"
+)
+
+// instanceStoreTimeout bounds every store round trip these handlers make,
+// the same 15s the rest of the CLI API uses: a wedged bucket costs one
+// request 15 seconds, not a console goroutine forever.
+const instanceStoreTimeout = 15 * time.Second
+
+// instanceListMax caps one list answer (spec §7): instance fleets can be
+// large, and a caller that needs more than 500 is not using this door for
+// what it is. The response says so with `truncated` rather than silently
+// serving a prefix.
+const instanceListMax = 500
+
+// apiInstancePrincipal authorizes one instance-verb request and returns the
+// principal to audit it under.
+//
+// The app token is tried FIRST, and deliberately: it is one indexed lookup,
+// a user token comes back !ok from it (CLIAppToken answers only kind='app'),
+// and trying it first means an app token never touches apiAccountApp's
+// membership machinery — which it has no memberships to satisfy anyway.
+//
+// An app token's path check is SQID-ONLY. apiAccountApp resolves the
+// account segment as a sqid or a name against the caller's own memberships;
+// an app token holds no memberships, so there is no set to resolve a name
+// within, and inventing one (resolve globally, then compare) would be a
+// name-collision oracle for a credential that never needed names. The
+// binding is exact or it is a 404.
+//
+// The returned principal is the audit actor: the user's address, or
+// "app:<sqid>/<app>" — deliberately not a bare address, so a row written by
+// an app is never read as a row written by the human who minted its token.
+func (s *Server) apiInstancePrincipal(w http.ResponseWriter, r *http.Request) (string, *Account, string, bool) {
+	if acctID, boundApp, ok := s.store.CLIAppToken(bearer(r), time.Now()); ok {
+		acct, err := s.store.AccountByID(acctID)
+		if err != nil {
+			log.Printf("console: api instances account %d: %v", acctID, err)
+		}
+		// Every one of these is the same 404. A binding whose account has
+		// since been deleted (acct nil), a binding with no app in it, and a
+		// path that simply names something else all refuse identically —
+		// and nothing here treats an absent account id or an empty app as
+		// a wildcard, which is the failure mode a "bound to nothing means
+		// bound to everything" bug would take.
+		if err != nil || acct == nil || boundApp == "" ||
+			r.PathValue("account") != acct.Sqid || r.PathValue("app") != boundApp {
+			http.NotFound(w, r)
+			return "", nil, "", false
+		}
+		return "app:" + acct.Sqid + "/" + boundApp, acct, boundApp, true
+	}
+	// Not an app token: the ordinary CLI gate, which 401s an unknown bearer
+	// and 404s an account or app this identity cannot see — including an
+	// app token presented here, since CLITokenAddress refuses those too.
+	addr, acct, app, ok := s.apiAccountApp(w, r)
+	if !ok {
+		return "", nil, "", false
+	}
+	return addr, acct, app, true
+}
+
+// instanceGate is the preamble every instance verb shares, in the order the
+// family fixed (handleAPIPromote): principal FIRST, budget second, then the
+// deployment's own readiness. The order is load-bearing — a rate limit
+// answered before the principal is proven would be a 429 where a 404
+// belongs, and "this path is rate limited" is itself the answer that an app
+// exists here.
+func (s *Server) instanceGate(w http.ResponseWriter, r *http.Request) (string, *Account, string, bool) {
+	principal, acct, app, ok := s.apiInstancePrincipal(w, r)
+	if !ok {
+		return "", nil, "", false
+	}
+	// Keyed on the TOKEN, not the address (see cliInstanceBurst): the
+	// principal here is frequently an app, which has no address of its own,
+	// and a signup burst is the workload rather than the abuse.
+	if !s.cli.instances.allow(hashToken(bearer(r)), time.Now()) {
+		jsonError(w, http.StatusTooManyRequests, "too many instance requests — wait a minute and try again")
+		return "", nil, "", false
+	}
+	// A console with no deployment bucket configured can answer none of
+	// these. Same shape as promote's signing-key check, and in the same
+	// place: after the gate, before anything reaches for the store.
+	if s.cfg.Releases == nil {
+		jsonError(w, http.StatusServiceUnavailable,
+			"no deployment bucket on this host — the console is running without one")
+		return "", nil, "", false
+	}
+	return principal, acct, app, true
+}
+
+// instanceManifest reads the app's instances manifest and answers the
+// caller itself when it cannot be had. ok=false means a response has
+// already been written.
+//
+// CREATE is its only caller, and deliberately so: the manifest is policy
+// about what may be BROUGHT INTO existence (which domain, which pool, which
+// regions, which channel). Reads and deletes are about what already exists,
+// which no version of this manifest can retract.
+//
+// The two failures are kept apart on purpose: ABSENCE is an answer — the
+// feature does not exist for this app — while a read failure is the bucket
+// being unreachable. Reporting a hiccup as "instances are not enabled"
+// would tell an app its feature had been switched off.
+func (s *Server) instanceManifest(ctx context.Context, w http.ResponseWriter, acct *Account, app string) (*provision.Manifest, bool) {
+	m, err := provision.GetManifest(ctx, s.cfg.Releases, acct.Sqid, app)
+	switch {
+	case err == nil:
+		return m, true
+	case errors.Is(err, os.ErrNotExist):
+		// Membership (or binding) is already proven, so this may name its
+		// cause and the operator act that fixes it.
+		jsonError(w, http.StatusConflict,
+			"instances are not enabled for "+app+" — an operator writes apps/"+
+				acct.Sqid+"/"+app+"/instances.json (carlos instances enable)")
+		return nil, false
+	default:
+		log.Printf("console: api instances manifest %s/%s: %v", acct.Sqid, app, err)
+		jsonError(w, http.StatusBadGateway, "could not read instance settings")
+		return nil, false
+	}
+}
+
+// handleAPIInstanceList answers `carlos instances list`: this app's records,
+// capped and honest about the cap.
+func (s *Server) handleAPIInstanceList(w http.ResponseWriter, r *http.Request) {
+	_, acct, app, ok := s.instanceGate(w, r)
+	if !ok {
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), instanceStoreTimeout)
+	defer cancel()
+	recs, truncated, err := provision.ListRecords(ctx, s.cfg.Releases, acct.Sqid, app, instanceListMax)
+	if err != nil {
+		log.Printf("console: api instances list %s/%s: %v", acct.Sqid, app, err)
+		jsonError(w, http.StatusBadGateway, "could not list instances")
+		return
+	}
+	if recs == nil {
+		recs = []provision.Record{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"instances": recs, "truncated": truncated})
+}
+
+// handleAPIInstanceGet answers one record. A host with no record is the
+// byte-identical 404 — a record's existence is not a thing to probe for
+// either, and this way "no such instance" and "no such app" read alike.
+func (s *Server) handleAPIInstanceGet(w http.ResponseWriter, r *http.Request) {
+	_, acct, app, ok := s.instanceGate(w, r)
+	if !ok {
+		return
+	}
+	host := r.PathValue("host")
+	// Shape-checked before the key builder, not after. A {host} segment
+	// arrives percent-decoded, so "..%2f..%2fchannels" reaches this handler
+	// as a path with separators in it; RecordKey would happily join it. A
+	// host that cannot name a record is simply not found — the same answer
+	// a host that names no record gets.
+	if !provision.ValidHostShape(host) {
+		http.NotFound(w, r)
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), instanceStoreTimeout)
+	defer cancel()
+	rec, err := provision.GetRecord(ctx, s.cfg.Releases, acct.Sqid, app, host)
+	if errors.Is(err, os.ErrNotExist) {
+		http.NotFound(w, r)
+		return
+	}
+	if err != nil {
+		log.Printf("console: api instances get %s/%s/%s: %v", acct.Sqid, app, host, err)
+		jsonError(w, http.StatusBadGateway, "could not read the instance")
+		return
+	}
+	writeJSON(w, http.StatusOK, rec)
+}
+
+// handleAPIInstanceCreate is the point of the feature: one create-only
+// write to the bucket, in spec §7's refusal order — gate, budget, manifest,
+// host, region, channel, write. Every field the record carries that policy
+// governs (pool, and the channel default) is stamped from the MANIFEST, not
+// from the request: the body below has no pool field to lie in at all.
+func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request) {
+	principal, acct, app, ok := s.instanceGate(w, r)
+	if !ok {
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), instanceStoreTimeout)
+	defer cancel()
+	m, ok := s.instanceManifest(ctx, w, acct, app)
+	if !ok {
+		return
+	}
+	var req struct {
+		Host    string `json:"host"`
+		Region  string `json:"region"`
+		Channel string `json:"channel"`
+	}
+	if !readJSON(w, r, &req) {
+		return
+	}
+	host := strings.TrimSpace(req.Host)
+	// Path-traversal defence stated as such (spec §11): this host becomes a
+	// bucket key segment here and, on the box, the <host>.sock and
+	// <host>.db path segments. Nothing below runs until it is one label
+	// plus the app's own domain.
+	if !provision.ValidHost(host, m.Domain) {
+		jsonError(w, http.StatusBadRequest,
+			"invalid host — an instance host is one DNS label followed by ."+m.Domain)
+		return
+	}
+	region := strings.TrimSpace(req.Region)
+	if !provision.ValidRegion(region) || !instanceRegionAllowed(m.Regions, region) {
+		msg := "invalid region"
+		if len(m.Regions) > 0 {
+			msg = "region " + region + " is not one this app runs in — allowed: " + strings.Join(m.Regions, ", ")
+		}
+		jsonError(w, http.StatusBadRequest, msg)
+		return
+	}
+	channel := strings.TrimSpace(req.Channel)
+	if channel == "" {
+		// The manifest's channel, then the documented default (§3.1). An
+		// instance always names a channel: a record with an empty one would
+		// materialize a route pinned to nothing.
+		if channel = m.Channel; channel == "" {
+			channel = "stable"
+		}
+	}
+	if !release.ValidChannel(channel) {
+		jsonError(w, http.StatusBadRequest, "invalid channel name")
+		return
+	}
+	rec := provision.Record{
+		Schema:  1,
+		Host:    host,
+		Slug:    strings.TrimSuffix(host, "."+m.Domain),
+		App:     app,
+		Account: acct.Sqid,
+		Pool:    m.Pool,
+		Region:  region,
+		Channel: channel,
+		// UTC, like every other timestamp written to the bucket: these
+		// records are read on boxes in other regions.
+		CreatedAt: time.Now().UTC(),
+		CreatedBy: principal,
+	}
+	if err := provision.CreateRecord(ctx, s.cfg.Releases, rec); err != nil {
+		if errors.Is(err, release.ErrCASConflict) {
+			// A lost race against a second signup for the same host, or a
+			// plain duplicate. Either way the winner's record stands.
+			jsonError(w, http.StatusConflict, "instance "+host+" already exists")
+			return
+		}
+		log.Printf("console: api instances create %s/%s/%s: %v", acct.Sqid, app, host, err)
+		jsonError(w, http.StatusBadGateway, "could not create the instance — try again")
+		return
+	}
+	// DNS seam (spec §10): on a single-region deployment nothing writes
+	// DNS — the app's wildcard already resolves every instance host to the
+	// edge. Multi-region wants <slug>.<domain> CNAME -> <region>.<domain>
+	// (TTL 60) written HERE, after the record write and before the
+	// response, behind an interface the deployment configures (nil =
+	// wildcard-covered). Recorded, not built.
+	s.audit(acct, app, principal, "instance-create", "created instance "+host+" (cli)")
+	writeJSON(w, http.StatusCreated, rec)
+}
+
+// handleAPIInstanceDelete retires an instance's route authorization. The
+// record is deleted; the parked database and blobs are deliberately
+// untouched (spec §3.2) — retiring a route is not destroying a customer's
+// data. Idempotent: the caller's goal is "not there", and a second delete
+// has reached it.
+func (s *Server) handleAPIInstanceDelete(w http.ResponseWriter, r *http.Request) {
+	principal, acct, app, ok := s.instanceGate(w, r)
+	if !ok {
+		return
+	}
+	host := r.PathValue("host")
+	ctx, cancel := context.WithTimeout(r.Context(), instanceStoreTimeout)
+	defer cancel()
+	// SHAPE ONLY, always — and the manifest is not read here at all. The
+	// domain-suffix rule is CREATE-time policy ("which hosts may this app
+	// claim"), and deletion has to outlive every version of it: a retired
+	// manifest, an app that moved domains, a record written under a domain
+	// the manifest no longer names. Any of those checked against today's
+	// manifest would refuse to delete records that exist, stranding
+	// provisioned routes with nothing left able to retire them. What
+	// deletion actually needs from validation is the traversal defence: a
+	// {host} arrives percent-decoded, so "..%2f..%2finstances.json" reaches
+	// here with separators in it and RecordKey would happily join it.
+	// ValidHostShape is exactly that check, and there is no path through
+	// this handler on which an unvalidated host reaches RecordKey.
+	if !provision.ValidHostShape(host) {
+		jsonError(w, http.StatusBadRequest, "invalid host")
+		return
+	}
+	if err := provision.DeleteRecord(ctx, s.cfg.Releases, acct.Sqid, app, host); err != nil {
+		log.Printf("console: api instances delete %s/%s/%s: %v", acct.Sqid, app, host, err)
+		jsonError(w, http.StatusBadGateway, "could not delete the instance — try again")
+		return
+	}
+	// DNS seam (spec §10): a multi-region deployment retires the instance's
+	// CNAME here, after the record is gone.
+	//
+	// Audited whether or not an object was actually there to remove:
+	// idempotency makes "deleted" and "already gone" indistinguishable from
+	// the store, and the fact worth recording is that this principal asked
+	// for this host to stop existing.
+	s.audit(acct, app, principal, "instance-delete", "deleted instance "+host+" (cli)")
+	writeJSON(w, http.StatusOK, map[string]any{"result": "deleted"})
+}
+
+// handleAPIInstanceToken mints the app-held credential (spec §8). Gated by
+// apiAccountApp DIRECTLY, not by the instance gate: minting is a human act,
+// and an app token cannot mint another — it meets cliUser's 401 here, the
+// same one a fabricated token meets, because CLITokenAddress does not
+// answer for app tokens at all. Budgeted on the address-keyed write
+// limiter for the same reason: the principal a mint belongs to is a person.
+func (s *Server) handleAPIInstanceToken(w http.ResponseWriter, r *http.Request) {
+	addr, acct, app, ok := s.apiAccountApp(w, r)
+	if !ok {
+		return
+	}
+	if !s.cli.write.allow(addr, time.Now()) {
+		jsonError(w, http.StatusTooManyRequests, "too many requests — wait a minute and try again")
+		return
+	}
+	var req struct {
+		Label string `json:"label"`
+	}
+	if !readJSON(w, r, &req) {
+		return
+	}
+	// Same de-fanging every terminal label gets: this string is rendered on
+	// the minter's tokens page, where it is the one field a human reads to
+	// decide whether to revoke.
+	label := cleanLabel(req.Label)
+	if label == "" {
+		label = app + " instance token"
+	}
+	raw, err := s.store.NewAppToken(acct.ID, app, addr, label, time.Now())
+	if err != nil {
+		log.Printf("console: api instance token %s/%s: %v", acct.Sqid, app, err)
+		jsonError(w, http.StatusInternalServerError, "could not mint the token — try again")
+		return
+	}
+	s.audit(acct, app, addr, "instance-token", "minted an instance token for "+app+" (cli)")
+	// Shown exactly once: only the hash is stored, so there is no second
+	// copy to hand out and no way to recover this one. Delivery to the app
+	// is the config-env layer, like any other app secret —
+	// `carlos env set -app <app> -secret CARLOS_INSTANCE_TOKEN=...`.
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"token": raw, "account": acct.Sqid, "app": app,
+	})
+}
+
+// instanceRegionAllowed applies the manifest's region allow-list. An empty
+// list means any shape-valid region (spec §3.1) — including the empty,
+// unconstrained one, which is what a single-region deployment uses.
+func instanceRegionAllowed(allowed []string, region string) bool {
+	return len(allowed) == 0 || slices.Contains(allowed, region)
+}

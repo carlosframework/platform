@@ -1,0 +1,604 @@
+package provision
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"path/filepath"
+	"reflect"
+	"testing"
+	"time"
+
+	"github.com/carlosframework/platform/internal/domains"
+	"github.com/carlosframework/platform/internal/registry"
+	"github.com/carlosframework/platform/internal/release"
+)
+
+var ctx = context.Background()
+
+// acctID is the id behind every test's account manifest. Its sqid is always
+// computed with domains.Sqid, never hardcoded — the same discipline
+// internal/domains/reconcile_test.go follows for the identical reason: a
+// literal sqid string would silently stop agreeing with domains.Sqid the
+// moment the alphabet or offset ever changed.
+const acctID int64 = 2
+
+func dirStore(t *testing.T) *release.DirStore {
+	t.Helper()
+	return release.NewDirStore(t.TempDir())
+}
+
+func regWith(t *testing.T, routes ...registry.Route) *registry.Registry {
+	t.Helper()
+	reg, err := registry.Open(filepath.Join(t.TempDir(), "registry.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, rt := range routes {
+		if err := reg.Upsert(rt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return reg
+}
+
+func mustGet(t *testing.T, reg *registry.Registry, host string) *registry.Route {
+	t.Helper()
+	rt, err := reg.Get(host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rt == nil {
+		t.Fatalf("route %s missing", host)
+	}
+	return rt
+}
+
+func accountManifestBody(id int64, sqid, name string) []byte {
+	return []byte(`{"id":` + fmt.Sprint(id) + `,"sqid":"` + sqid + `","name":"` + name +
+		`","created_at":"2026-08-02T09:00:00Z"}`)
+}
+
+// writeAccountManifest writes a fresh (create-only) account manifest and
+// hands back its sqid — the frozen encoding of id, computed by
+// domains.Sqid, never a literal.
+func writeAccountManifest(t *testing.T, s release.Store, id int64, name string) string {
+	t.Helper()
+	sqid := domains.Sqid(id)
+	if _, err := s.Put(ctx, "accounts/"+sqid+"/account.json", accountManifestBody(id, sqid, name), ""); err != nil {
+		t.Fatal(err)
+	}
+	return sqid
+}
+
+// putReplace overwrites an existing object (read-etag-then-put), for tests
+// that need to corrupt or repair an object already written by
+// writeAccountManifest's create-only Put.
+func putReplace(t *testing.T, s release.Store, key string, body []byte) {
+	t.Helper()
+	_, etag, err := s.Get(ctx, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Put(ctx, key, body, etag); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// setup writes a valid account manifest (id acctID) and that account's
+// "tito" app instances manifest (domain go.tito.io, pool tito, seed
+// ["seed"]) — the fixture every test case below builds records on top of.
+func setup(t *testing.T) (*release.DirStore, string) {
+	t.Helper()
+	s := dirStore(t)
+	sqid := writeAccountManifest(t, s, acctID, "Tito")
+	if err := PutManifest(ctx, s, sqid, "tito", Manifest{
+		Schema: 1, App: "tito", Domain: "go.tito.io", Pool: "tito", Seed: []string{"seed"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return s, sqid
+}
+
+func acmeRecord(sqid string) Record {
+	return Record{Schema: 1, Host: "acme.go.tito.io", Slug: "acme", App: "tito",
+		Account: sqid, Pool: "tito", Region: "ie", Channel: "stable", CreatedAt: time.Now()}
+}
+
+// 1. Mint.
+func TestReconcileMints(t *testing.T) {
+	s, sqid := setup(t)
+	if err := CreateRecord(ctx, s, acmeRecord(sqid)); err != nil {
+		t.Fatal(err)
+	}
+	reg := regWith(t)
+	cfg := ReconcileConfig{Region: "ie", Pools: []string{"tito"}, DataDir: "/data"}
+	if err := Reconcile(ctx, s, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+	got := *mustGet(t, reg, "acme.go.tito.io")
+	got.CreatedAt = 0 // stamped by Upsert; not part of the contract under test
+	want := registry.Route{
+		Host: "acme.go.tito.io", Slug: "acme", Kind: "instance",
+		Socket: "/run/carlos/acme.go.tito.io.sock", DBPath: "/data/acme.go.tito.io.db",
+		App: "tito", Account: sqid, Pool: "tito", Region: "ie", Channel: "stable",
+		Hibernate: true, Provisioned: true, Seed: `["seed"]`, Status: "ready",
+	}
+	if got != want {
+		t.Errorf("minted route = %+v, want %+v", got, want)
+	}
+}
+
+// 2. Scope.
+func TestReconcileScope(t *testing.T) {
+	s, sqid := setup(t)
+	if err := CreateRecord(ctx, s, acmeRecord(sqid)); err != nil {
+		t.Fatal(err)
+	}
+	reg := regWith(t)
+
+	// Wrong region entirely.
+	if err := Reconcile(ctx, s, reg, ReconcileConfig{Region: "us", Pools: []string{"tito"}, DataDir: "/data"}); err != nil {
+		t.Fatal(err)
+	}
+	if rt, err := reg.Get("acme.go.tito.io"); err != nil || rt != nil {
+		t.Errorf("minted for a foreign region: %+v %v", rt, err)
+	}
+
+	// Right region, but this box serves no pools (nil = the shared "" pool
+	// only) — "tito" is not among them.
+	if err := Reconcile(ctx, s, reg, ReconcileConfig{Region: "ie", DataDir: "/data"}); err != nil {
+		t.Fatal(err)
+	}
+	if rt, err := reg.Get("acme.go.tito.io"); err != nil || rt != nil {
+		t.Errorf("minted for an unserved pool: %+v %v", rt, err)
+	}
+
+	// A record with empty pool+region mints under a zero-value cfg (the
+	// unconstrained region, the shared pool).
+	unscoped := Record{Schema: 1, Host: "shared.go.tito.io", Slug: "shared", App: "tito",
+		Account: sqid, Channel: "stable", CreatedAt: time.Now()}
+	if err := CreateRecord(ctx, s, unscoped); err != nil {
+		t.Fatal(err)
+	}
+	if err := Reconcile(ctx, s, reg, ReconcileConfig{}); err != nil {
+		t.Fatal(err)
+	}
+	mustGet(t, reg, "shared.go.tito.io")
+}
+
+// 3. Idempotent.
+func TestReconcileIdempotent(t *testing.T) {
+	s, sqid := setup(t)
+	if err := CreateRecord(ctx, s, acmeRecord(sqid)); err != nil {
+		t.Fatal(err)
+	}
+	reg := regWith(t)
+	cfg := ReconcileConfig{Region: "ie", Pools: []string{"tito"}, DataDir: "/data"}
+	if err := Reconcile(ctx, s, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+	before, err := reg.List()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := Reconcile(ctx, s, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+	after, err := reg.List()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(before, after) {
+		t.Errorf("second pass changed the registry:\nbefore %+v\nafter  %+v", before, after)
+	}
+}
+
+// 4. Converge seed.
+func TestReconcileConvergesSeed(t *testing.T) {
+	s, sqid := setup(t)
+	if err := CreateRecord(ctx, s, acmeRecord(sqid)); err != nil {
+		t.Fatal(err)
+	}
+	reg := regWith(t)
+	cfg := ReconcileConfig{Region: "ie", Pools: []string{"tito"}, DataDir: "/data"}
+	if err := Reconcile(ctx, s, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+	before := *mustGet(t, reg, "acme.go.tito.io")
+
+	if err := PutManifest(ctx, s, sqid, "tito", Manifest{
+		Schema: 1, App: "tito", Domain: "go.tito.io", Pool: "tito", Seed: []string{"seed", "-v"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := Reconcile(ctx, s, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+	after := *mustGet(t, reg, "acme.go.tito.io")
+	if after.Seed != `["seed","-v"]` {
+		t.Errorf("seed = %q, want the converged manifest seed", after.Seed)
+	}
+	after.Seed = before.Seed
+	if after != before {
+		t.Errorf("converge touched more than Seed: before %+v after %+v", before, after)
+	}
+}
+
+// 5. Conflict.
+func TestReconcileLeavesConflictAlone(t *testing.T) {
+	s, sqid := setup(t)
+	if err := CreateRecord(ctx, s, acmeRecord(sqid)); err != nil {
+		t.Fatal(err)
+	}
+	handAdded := registry.Route{Host: "acme.go.tito.io", Kind: "instance", App: "other",
+		Status: "ready", Addr: "127.0.0.1:9000"}
+	reg := regWith(t, handAdded)
+	cfg := ReconcileConfig{Region: "ie", Pools: []string{"tito"}, DataDir: "/data"}
+	before := *mustGet(t, reg, "acme.go.tito.io")
+	if err := Reconcile(ctx, s, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+	after := *mustGet(t, reg, "acme.go.tito.io")
+	if before != after {
+		t.Errorf("conflicting hand-added route changed: before %+v after %+v", before, after)
+	}
+	if n, err := reg.List(); err != nil || len(n) != 1 {
+		t.Errorf("pass minted something alongside the conflict: %+v %v", n, err)
+	}
+}
+
+// 6. Remove.
+func TestReconcileRemoves(t *testing.T) {
+	s, sqid := setup(t)
+	if err := CreateRecord(ctx, s, acmeRecord(sqid)); err != nil {
+		t.Fatal(err)
+	}
+	handAdded := registry.Route{Host: "neighbor.go.tito.io", Kind: "instance", App: "other",
+		Status: "ready", Addr: "127.0.0.1:9001"}
+	foreign := registry.Route{Host: "us.go.tito.io", Kind: "instance", App: "tito",
+		Status: "ready", Provisioned: true, Region: "us", Pool: "tito", Account: sqid}
+	reg := regWith(t, handAdded, foreign)
+	cfg := ReconcileConfig{Region: "ie", Pools: []string{"tito"}, DataDir: "/data"}
+	if err := Reconcile(ctx, s, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+	mustGet(t, reg, "acme.go.tito.io") // minted first
+
+	if err := DeleteRecord(ctx, s, sqid, "tito", "acme.go.tito.io"); err != nil {
+		t.Fatal(err)
+	}
+	if err := Reconcile(ctx, s, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if rt, err := reg.Get("acme.go.tito.io"); err != nil || rt != nil {
+		t.Errorf("retired route survived: %+v %v", rt, err)
+	}
+	mustGet(t, reg, "neighbor.go.tito.io") // hand-added, never provisioned: survives
+	mustGet(t, reg, "us.go.tito.io")       // provisioned but out of this box's region: survives
+}
+
+// 7. Fail-safe.
+func TestReconcileFailSafeOnBrokenAccountManifest(t *testing.T) {
+	s, sqid := setup(t)
+	if err := CreateRecord(ctx, s, acmeRecord(sqid)); err != nil {
+		t.Fatal(err)
+	}
+	reg := regWith(t)
+	cfg := ReconcileConfig{Region: "ie", Pools: []string{"tito"}, DataDir: "/data"}
+	if err := Reconcile(ctx, s, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+	mustGet(t, reg, "acme.go.tito.io") // minted while the manifest was good
+
+	putReplace(t, s, "accounts/"+sqid+"/account.json", []byte("not json"))
+	if err := Reconcile(ctx, s, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+	// Mints nothing new for the now-unreadable account, but the existing
+	// provisioned route must NOT be retired: readFailed disables removal for
+	// the whole pass, even though the record has (from this pass's point of
+	// view, with the account unknown) effectively vanished from the diff set.
+	mustGet(t, reg, "acme.go.tito.io")
+
+	putReplace(t, s, "accounts/"+sqid+"/account.json", accountManifestBody(acctID, sqid, "Tito"))
+	if err := DeleteRecord(ctx, s, sqid, "tito", "acme.go.tito.io"); err != nil {
+		t.Fatal(err)
+	}
+	if err := Reconcile(ctx, s, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if rt, err := reg.Get("acme.go.tito.io"); err != nil || rt != nil {
+		t.Errorf("route survived after the manifest was fixed and the record removed: %+v %v", rt, err)
+	}
+}
+
+// A manifest READ FAILURE (as opposed to "no manifest") must not wipe an
+// already-provisioned route's seed: seedFor's "" fallback is only safe to
+// hand a brand-new mint (nothing existing to protect), never the converge
+// branch. This pins the self-review fix in reconcile.go's seedFor/seedIsKnown
+// split — the first passing implementation called SetSeed(host, "") here,
+// which would erase a working seed on a transient blip.
+//
+// It also confirms readFailed from a manifest read failure disables removal
+// for the WHOLE pass, not only the account-listing step the brief's step 1
+// names explicitly: a second, in-scope provisioned route with no matching
+// record this pass (the removal phase's only candidate) must survive too.
+func TestReconcileWithholdsSeedOnManifestReadFailure(t *testing.T) {
+	s, sqid := setup(t)
+	if err := CreateRecord(ctx, s, acmeRecord(sqid)); err != nil {
+		t.Fatal(err)
+	}
+	reg := regWith(t)
+	cfg := ReconcileConfig{Region: "ie", Pools: []string{"tito"}, DataDir: "/data"}
+	if err := Reconcile(ctx, s, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+	before := *mustGet(t, reg, "acme.go.tito.io")
+	if before.Seed != `["seed"]` {
+		t.Fatalf("fixture's route didn't seed as expected: %+v", before)
+	}
+
+	// A second provisioned, in-scope route with no matching record at all —
+	// the removal phase's only candidate this pass.
+	if err := reg.Upsert(registry.Route{Host: "ghost.go.tito.io", Kind: "instance", App: "tito",
+		Status: "ready", Provisioned: true, Region: "ie", Pool: "tito", Account: sqid}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Break the app's instances.json: GetManifest now fails non-ENOENT.
+	putReplace(t, s, ManifestKey(sqid, "tito"), []byte("not json"))
+
+	if err := Reconcile(ctx, s, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	after := *mustGet(t, reg, "acme.go.tito.io")
+	if after.Seed != before.Seed {
+		t.Errorf("manifest read failure wiped an existing route's seed: before %q after %q", before.Seed, after.Seed)
+	}
+	after.Seed = before.Seed
+	if after != before {
+		t.Errorf("manifest read failure touched more than Seed: before %+v after %+v", before, after)
+	}
+
+	mustGet(t, reg, "ghost.go.tito.io") // removal skipped for the whole pass
+}
+
+// 8. Malformed record.
+func TestReconcileSkipsMalformedRecord(t *testing.T) {
+	s, sqid := setup(t)
+	body, err := json.Marshal(Record{Schema: 1, Host: "wrong-host.go.tito.io", Slug: "wrong",
+		App: "tito", Account: sqid, Pool: "tito", Region: "ie", Channel: "stable", CreatedAt: time.Now()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Written at the key for "acme.go.tito.io" but the body claims a
+	// different host: the record disagrees with its own path.
+	if _, err := s.Put(ctx, RecordKey(sqid, "tito", "acme.go.tito.io"), body, ""); err != nil {
+		t.Fatal(err)
+	}
+	reg := regWith(t)
+	cfg := ReconcileConfig{Region: "ie", Pools: []string{"tito"}, DataDir: "/data"}
+	if err := Reconcile(ctx, s, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if rt, err := reg.Get("acme.go.tito.io"); err != nil || rt != nil {
+		t.Errorf("minted from a malformed record's key host: %+v %v", rt, err)
+	}
+	if rt, err := reg.Get("wrong-host.go.tito.io"); err != nil || rt != nil {
+		t.Errorf("minted from a malformed record's body host: %+v %v", rt, err)
+	}
+}
+
+// The record is the authorization, and this pass builds a socket path and a
+// database path out of it — so the host-shape invariant the console's create
+// door enforces has to hold at THIS door too, not by trusting the other one.
+// A record written straight into the bucket (or by a future/older writer)
+// whose host is not a hostname must not become a route: nothing downstream
+// re-checks it. Skipped loudly, and protected from removal for the same
+// reason a corrupted body is — an unusable record is not a retired one.
+func TestReconcileSkipsRecordWithInvalidHostShape(t *testing.T) {
+	s, sqid := setup(t)
+	const bad = "acme$evil.go.tito.io"
+	body, err := json.Marshal(Record{Schema: 1, Host: bad, Slug: "acme$evil", App: "tito",
+		Account: sqid, Pool: "tito", Region: "ie", Channel: "stable", CreatedAt: time.Now()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Key and body agree — the only thing wrong here is the host itself.
+	if _, err := s.Put(ctx, RecordKey(sqid, "tito", bad), body, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := CreateRecord(ctx, s, acmeRecord(sqid)); err != nil {
+		t.Fatal(err)
+	}
+	reg := regWith(t)
+	cfg := ReconcileConfig{Region: "ie", Pools: []string{"tito"}, DataDir: "/data"}
+	if err := Reconcile(ctx, s, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if rt, err := reg.Get(bad); err != nil || rt != nil {
+		t.Errorf("minted a route from a record whose host is not a hostname: %+v %v", rt, err)
+	}
+	// The good neighbour in the same pass is untouched by the skip.
+	mustGet(t, reg, "acme.go.tito.io")
+
+	// And a route that somehow already carries that host is not treated as
+	// retired: the record is there, it just cannot be used.
+	if err := reg.Upsert(registry.Route{Host: bad, Kind: "instance", App: "tito",
+		Status: "ready", Provisioned: true, Region: "ie", Pool: "tito", Account: sqid}); err != nil {
+		t.Fatal(err)
+	}
+	if err := Reconcile(ctx, s, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+	mustGet(t, reg, bad)
+}
+
+// CRITICAL regression (code review finding): an existing route's record
+// going unparseable — not gone, just unreadable this pass — must never read
+// as "the bucket retired it". Before the fix, json.Unmarshal failure and
+// path-disagreement both log-and-continue without setting readFailed and
+// without the host entering recs, so the removal phase deleted the route.
+// A single non-additive change to Record's wire shape reaching an older
+// binary would make EVERY existing record fail exactly this way, turning
+// one tick into a mass fleet retirement. The fix (protect map, keyed on the
+// record's KEY-derived host) is deliberately narrower than readFailed: it
+// holds back only the specific corrupted host, so a genuinely retired
+// neighbor is still removed in the very same pass — proven below.
+func TestReconcileProtectsRouteWithCorruptedRecordBody(t *testing.T) {
+	s, sqid := setup(t)
+	if err := CreateRecord(ctx, s, acmeRecord(sqid)); err != nil {
+		t.Fatal(err)
+	}
+	reg := regWith(t)
+	cfg := ReconcileConfig{Region: "ie", Pools: []string{"tito"}, DataDir: "/data"}
+	if err := Reconcile(ctx, s, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+	mustGet(t, reg, "acme.go.tito.io") // minted while the record was good
+
+	// Corrupt the record body IN PLACE (a replace, not a delete) — the
+	// shape a non-additive encoding change would produce on an old binary.
+	putReplace(t, s, RecordKey(sqid, "tito", "acme.go.tito.io"), []byte("not json"))
+
+	// A second, genuinely retired route: its record is deleted outright
+	// (not corrupted), so it must still be removed in the SAME pass — this
+	// is what proves protect is narrow, not a readFailed-style pass-wide
+	// veto.
+	ghost := registry.Route{Host: "ghost.go.tito.io", Kind: "instance", App: "tito",
+		Status: "ready", Provisioned: true, Region: "ie", Pool: "tito", Account: sqid}
+	if err := reg.Upsert(ghost); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := Reconcile(ctx, s, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+	mustGet(t, reg, "acme.go.tito.io") // protected: an unparseable record is not "gone"
+	if rt, err := reg.Get("ghost.go.tito.io"); err != nil || rt != nil {
+		t.Errorf("a genuinely record-less route was not removed alongside a protected one: %+v %v", rt, err)
+	}
+}
+
+// IMPORTANT regression (code review finding): two accounts holding a record
+// for the same host must not resolve by silent last-writer-wins map
+// overwrite (the losing tenant's record would vanish from the pass with no
+// diagnostic). First-seen (bucket listing order) wins; the loser is skipped
+// loudly and produces no second route, no crash.
+func TestReconcileDuplicateHostAcrossAccountsFirstSeenWins(t *testing.T) {
+	s := dirStore(t)
+	sqid1 := writeAccountManifest(t, s, 2, "Tito")
+	sqid2 := writeAccountManifest(t, s, 3, "Other")
+	rec1 := Record{Schema: 1, Host: "dup.go.tito.io", Slug: "dup", App: "tito",
+		Account: sqid1, Pool: "tito", Region: "ie", Channel: "stable", CreatedAt: time.Now()}
+	rec2 := Record{Schema: 1, Host: "dup.go.tito.io", Slug: "dup", App: "tito",
+		Account: sqid2, Pool: "tito", Region: "ie", Channel: "stable", CreatedAt: time.Now()}
+	if err := CreateRecord(ctx, s, rec1); err != nil {
+		t.Fatal(err)
+	}
+	if err := CreateRecord(ctx, s, rec2); err != nil {
+		t.Fatal(err)
+	}
+	reg := regWith(t)
+	cfg := ReconcileConfig{Region: "ie", Pools: []string{"tito"}, DataDir: "/data"}
+	if err := Reconcile(ctx, s, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	// The winner is whichever record's KEY sorts first — that is the order
+	// s.List("apps/") actually hands the reconcile loop, so this must be
+	// derived, never assumed.
+	key1, key2 := RecordKey(sqid1, "tito", rec1.Host), RecordKey(sqid2, "tito", rec2.Host)
+	winner := sqid1
+	if key2 < key1 {
+		winner = sqid2
+	}
+	got := mustGet(t, reg, "dup.go.tito.io")
+	if got.Account != winner {
+		t.Errorf("duplicate host resolved to account %q, want first-seen %q", got.Account, winner)
+	}
+	if routes, err := reg.List(); err != nil || len(routes) != 1 {
+		t.Errorf("duplicate host produced %d routes, want exactly 1: %+v %v", len(routes), routes, err)
+	}
+}
+
+// Trash: an app in the trash provisions nothing. Its record may still be in
+// the bucket (purge is what deletes it), but minting a route for it would
+// fight domains.Reconcile's trash pass — which drops a trashed app's routes
+// every tick — forever. Restore lifts the refusal the very next pass.
+func TestReconcileDeclinesTrashedApp(t *testing.T) {
+	s, sqid := setup(t)
+	if err := CreateRecord(ctx, s, acmeRecord(sqid)); err != nil {
+		t.Fatal(err)
+	}
+	if err := release.TrashApp(ctx, s, sqid, "tito", "paul@keymail.dev", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	reg := regWith(t)
+	cfg := ReconcileConfig{Region: "ie", Pools: []string{"tito"}, DataDir: "/data"}
+	if err := Reconcile(ctx, s, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if rt, err := reg.Get("acme.go.tito.io"); err != nil || rt != nil {
+		t.Fatalf("minted a trashed app's instance route: %+v %v", rt, err)
+	}
+
+	if err := release.RestoreApp(ctx, s, sqid, "tito"); err != nil {
+		t.Fatal(err)
+	}
+	if err := Reconcile(ctx, s, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+	mustGet(t, reg, "acme.go.tito.io")
+}
+
+// Trash: declining to MINT is the whole refusal — a route that already
+// exists when the app is trashed is not retired by this pass. Its record is
+// still in the bucket (present in recs), so the removal phase's "record
+// gone" trigger never fires; dropping a trashed app's routes is
+// domains.Reconcile's call alone, behind its production-flag guard.
+func TestReconcileLeavesTrashedAppsExistingRoute(t *testing.T) {
+	s, sqid := setup(t)
+	if err := CreateRecord(ctx, s, acmeRecord(sqid)); err != nil {
+		t.Fatal(err)
+	}
+	reg := regWith(t, registry.Route{
+		Host: "acme.go.tito.io", Slug: "acme", Kind: "instance",
+		Socket: "/run/carlos/acme.go.tito.io.sock", DBPath: "/data/acme.go.tito.io.db",
+		App: "tito", Account: sqid, Pool: "tito", Region: "ie", Channel: "stable",
+		Hibernate: true, Provisioned: true, Seed: `["seed"]`, Status: "ready",
+	})
+	if err := release.TrashApp(ctx, s, sqid, "tito", "paul@keymail.dev", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	cfg := ReconcileConfig{Region: "ie", Pools: []string{"tito"}, DataDir: "/data"}
+	if err := Reconcile(ctx, s, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+	mustGet(t, reg, "acme.go.tito.io")
+}
+
+// Trash: an unreadable or malformed marker also declines minting — not
+// minting is the reversible direction, and a writer who could plant garbage
+// here to stall minting can already retire the instance outright by
+// deleting its record.
+func TestReconcileDeclinesUnreadableTrashMarker(t *testing.T) {
+	s, sqid := setup(t)
+	if err := CreateRecord(ctx, s, acmeRecord(sqid)); err != nil {
+		t.Fatal(err)
+	}
+	if err := release.TrashApp(ctx, s, sqid, "tito", "paul@keymail.dev", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	putReplace(t, s, release.AppTombstoneKey(sqid, "tito"), []byte("{not json"))
+	reg := regWith(t)
+	cfg := ReconcileConfig{Region: "ie", Pools: []string{"tito"}, DataDir: "/data"}
+	if err := Reconcile(ctx, s, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if rt, err := reg.Get("acme.go.tito.io"); err != nil || rt != nil {
+		t.Fatalf("an unreadable trash marker still minted a route: %+v %v", rt, err)
+	}
+}

@@ -46,6 +46,25 @@ var dryRunNeedles = []string{
 	"0.95",                    // fixture DiskFrac, verbatim
 }
 
+// dryRunMetricsNeedles are the distinctive raw values Task 5's BoxMetrics
+// carries — real numbers and strings that Box.Metrics is the ONE deliberate
+// exception privileged to publish (see snapshot.go's package doc), and which
+// therefore MUST appear in the published box object. Unlike dryRunNeedles
+// above (banned everywhere, box object included), these are allowed inside
+// status/boxes/*.json and banned only from everything else DryRun publishes
+// — see the scope split in DryRun's scan loop below. Each value is
+// deliberately distinctive (the repeated 42s, a value with no legitimate
+// reason to appear in a template or a fleet-wide aggregate) so a false
+// negative from an incidental digit collision is effectively impossible.
+var dryRunMetricsNeedles = []string{
+	"4242424242",    // fixture MemTotalBytes, verbatim
+	"4242424241",    // fixture MemAvailBytes, verbatim
+	"4242424240",    // fixture DiskFreeBytes, verbatim
+	"42.42",         // fixture Load1, verbatim
+	"dryrun4242sha", // fixture Release, verbatim
+	"reconnecting",  // fixture Tunnel, verbatim (a real, valid Tunnel value)
+}
+
 // ScanForLeaks reports which of banned's strings appear anywhere in j. It is
 // the single implementation both DryRun's self-check and
 // contract_test.go's scanForLeaks test helper run — the test package can't
@@ -88,18 +107,34 @@ func dryRunFixtures() ([]registry.Route, Probes) {
 	memFrac, diskFrac := 0.73, 0.95
 	lag := int64(120)
 	adopting := true     // a known reading, so adoption_running publishes non-null and gets scanned
+	configPath := true   // ditto for config_path_running (issue #44)
 	expiredCanaries := 2 // ditto for expired_canaries — a known count, not the unexercised nil path
+
+	// Task 5's raw Metrics fixtures: distinctive values (see
+	// dryRunMetricsNeedles) that MUST land in the published box object and
+	// MUST NOT land anywhere else DryRun publishes — the positive half of
+	// proving Box.Metrics's private exception actually stays private.
+	memTotal, memAvail, diskFree := int64(4242424242), int64(4242424241), int64(4242424240)
+	load1 := 42.42
+
 	probes := Probes{
-		MachineID:       "ip-10-0-0-7",
-		Region:          "us-east-1",
-		MemFrac:         &memFrac,
-		DiskFrac:        &diskFrac,
-		LagSecs:         &lag,
-		AdoptRunning:    &adopting,
-		ExpiredCanaries: &expiredCanaries,
+		MachineID:         "ip-10-0-0-7",
+		Region:            "us-east-1",
+		MemFrac:           &memFrac,
+		DiskFrac:          &diskFrac,
+		LagSecs:           &lag,
+		AdoptRunning:      &adopting,
+		ConfigPathRunning: &configPath,
+		ExpiredCanaries:   &expiredCanaries,
 		// Every hibernating route reports "listening" so Awake/Asleep publish
 		// non-null — an unexercised null field is a field DryRun can't scan.
-		Listening: func(string) *bool { v := true; return &v },
+		Listening:     func(string) *bool { v := true; return &v },
+		MemTotalBytes: &memTotal,
+		MemAvailBytes: &memAvail,
+		Load1:         &load1,
+		DiskFreeBytes: &diskFree,
+		Release:       "dryrun4242sha",
+		Tunnel:        "reconnecting",
 	}
 	return routes, probes
 }
@@ -198,6 +233,13 @@ func DryRun(dir string, out io.Writer) error {
 		return fmt.Errorf("dry run: nothing published under status/ — publish path is broken")
 	}
 
+	// boxKeySeen tracks whether the scan actually reached a status/boxes/
+	// object carrying the Metrics fixtures — the positive half of the
+	// Metrics scope check below, the same reason appPublished exists for
+	// the opt-in app: a leak-scan that finds nothing proves nothing about
+	// whether the thing that SHOULD be there actually is.
+	boxKeySeen := false
+
 	for _, key := range keys {
 		body, _, err := s.Get(ctx, key)
 		if err != nil {
@@ -207,6 +249,25 @@ func DryRun(dir string, out io.Writer) error {
 
 		if leaks := ScanForLeaks(body, dryRunNeedles); len(leaks) > 0 {
 			return fmt.Errorf("dry run: %s leaked %v", key, leaks)
+		}
+
+		// dryRunMetricsNeedles are scoped: status/boxes/*.json is Box.Metrics's
+		// one privileged, private home (see snapshot.go's package doc), so
+		// the raw fixture values are EXPECTED there and must NOT be scanned
+		// out — that isn't a leak, it's the field doing its job. Every other
+		// key DryRun publishes (fleet.json, index.html, status.css) is
+		// exactly what BuildFleet/PublishFleet expose beyond the bucket, so
+		// those raw values must never appear there.
+		if strings.HasPrefix(key, "status/boxes/") {
+			if leaks := ScanForLeaks(body, dryRunMetricsNeedles); len(leaks) == 0 {
+				// None of the fixtures made it in at all — Metrics isn't
+				// being attached, which means this check isn't exercising
+				// anything (a false "no leak").
+				return fmt.Errorf("dry run: %s: expected raw Metrics fixtures %v, found none — Box.Metrics not attached?", key, dryRunMetricsNeedles)
+			}
+			boxKeySeen = true
+		} else if leaks := ScanForLeaks(body, dryRunMetricsNeedles); len(leaks) > 0 {
+			return fmt.Errorf("dry run: %s leaked raw Metrics fixture %v — Box.Metrics must never reach the public feed", key, leaks)
 		}
 
 		// Page assets (index.html, status.css) aren't JSON and simply fail
@@ -219,6 +280,10 @@ func DryRun(dir string, out io.Writer) error {
 				return fmt.Errorf("dry run: %s: band field carries a digit: %v", key, bad)
 			}
 		}
+	}
+
+	if !boxKeySeen {
+		return fmt.Errorf("dry run: no status/boxes/*.json object was scanned — Metrics scope check never ran")
 	}
 
 	fmt.Fprintln(out, "dry-run: no leaks")

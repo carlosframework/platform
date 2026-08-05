@@ -1,0 +1,356 @@
+package provision
+
+// Reconcile turns bucket instance records into registry routes, for THIS
+// agent's own region and pool set. Spec:
+// docs/superpowers/specs/2026-08-04-instance-provisioning-design.md §4.
+//
+// DNS seam (spec §10): multi-region deployments write the per-slug CNAME at
+// provision time in the console's create handler, not here — the reconcile
+// pass stays DNS-free so a box never needs Route53 credentials.
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log"
+	"os"
+	"slices"
+	"time"
+
+	"github.com/carlosframework/platform/internal/domains"
+	"github.com/carlosframework/platform/internal/registry"
+	"github.com/carlosframework/platform/internal/release"
+)
+
+// ReconcileConfig is everything one pass reads its world through — the same
+// injection-seam shape domains.Config uses (tests supply fixtures, the host
+// agent supplies production values).
+type ReconcileConfig struct {
+	// Region is this agent's region code. "" is the unconstrained region —
+	// a box that hasn't been told its place serves only region-less
+	// records, never someone else's residency promise.
+	Region string
+	// Pools are the pools this box serves. Empty means the shared "" pool
+	// only — NOT "every pool" (poolServed below).
+	Pools []string
+	// DataDir feeds DefaultDBPath ("/data" in production).
+	DataDir string
+	// Now is the clock seam; nil = time.Now.
+	Now func() time.Time
+}
+
+// acctApp identifies one app within one account — the unit both the record
+// scan and the manifest/seed cache below key on, since app names are unique
+// only within an account, never globally.
+type acctApp struct{ acct, app string }
+
+// Reconcile materializes bucket instance records into registry routes for
+// THIS agent's region and pools: mint on appearance, converge seed, remove
+// on record deletion — removal only for routes this pass (or an earlier one
+// running the same scope) minted, marked by Provisioned, the same authority
+// discipline as domains.Reconcile's canary removal. Per-item failures log
+// and skip; a failed account-manifest or record read additionally disables
+// the removal phase for the whole pass — a transient read failure must
+// never mass-retire a fleet. Minting is additive and always safe, so it
+// proceeds regardless.
+func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg ReconcileConfig) error {
+	if cfg.Now == nil {
+		cfg.Now = time.Now
+	}
+
+	known, readFailed, err := knownAccounts(ctx, s)
+	if err != nil {
+		return err
+	}
+
+	// --- collect in-scope records --------------------------------------------
+	keys, err := s.List(ctx, "apps/")
+	if err != nil {
+		return fmt.Errorf("provision: list apps: %w", err)
+	}
+	recs := map[string]Record{} // host -> record, in-scope only
+	// protect holds hosts whose record KEY parsed (ParseRecordKey succeeded)
+	// but whose body could not be trusted — unparseable JSON, or a body that
+	// disagrees with its own path. Such a host must NEVER be treated as "the
+	// bucket retired it": a non-additive Record encoding change reaching an
+	// older binary would make EVERY existing record fail exactly this way,
+	// and without this guard one tick would delete every provisioned route
+	// in scope. This is narrower than readFailed (which vetoes removal for
+	// the WHOLE pass): only the specific host with the unusable body is held
+	// back — every other record still converges/removes normally the same
+	// pass.
+	protect := map[string]bool{}
+	for _, key := range keys {
+		acct, app, host, ok := ParseRecordKey(key, known)
+		if !ok {
+			continue
+		}
+		raw, _, err := s.Get(ctx, key)
+		if err != nil {
+			log.Printf("provision: skipping record %s: read failed: %v", key, err)
+			// The record's absence from recs below must not read as "the
+			// bucket retired it" — a transient Get failure disables removal
+			// for the whole pass, same as an unreadable account manifest.
+			readFailed = true
+			continue
+		}
+		var rec Record
+		if err := json.Unmarshal(raw, &rec); err != nil {
+			log.Printf("provision: skipping record %s: malformed: %v", key, err)
+			protect[host] = true
+			continue
+		}
+		if rec.Host != host || rec.Account != acct || rec.App != app {
+			log.Printf("provision: skipping record %s: disagrees with its own path (host=%q account=%q app=%q)",
+				key, rec.Host, rec.Account, rec.App)
+			protect[host] = true
+			continue
+		}
+		// The record IS the authorization, and this pass turns its host into
+		// a socket path and a database path (DefaultSocket/DefaultDBPath)
+		// and a registry primary key. The console's create door enforces
+		// this same shape — but a door is not a guarantee about what is
+		// already in the bucket: anything with bucket write access, and any
+		// record written by a different (older, or future) writer, arrives
+		// here unexamined. Both doors hold the invariant, neither trusts
+		// the other. Protected like a corrupted body, and for the same
+		// reason: a record that cannot be used is not a record that was
+		// retired.
+		if !ValidHostShape(rec.Host) {
+			log.Printf("provision: skipping record %s: host %q is not a hostname", key, rec.Host)
+			protect[host] = true
+			continue
+		}
+		if rec.Region != cfg.Region || !poolServed(cfg.Pools, rec.Pool) {
+			continue // another agent's jurisdiction, not this pass's business
+		}
+		// Two accounts writing the same host is a collision this pass
+		// cannot arbitrate silently: whichever record this listing reaches
+		// FIRST wins the host, and the loser is skipped loudly rather than
+		// overwriting the winner in the map with no trace of the conflict.
+		if prev, dup := recs[rec.Host]; dup {
+			log.Printf("provision: duplicate host %s: keeping %s, skipping %s", rec.Host,
+				RecordKey(prev.Account, prev.App, prev.Host), RecordKey(rec.Account, rec.App, rec.Host))
+			continue
+		}
+		recs[rec.Host] = rec
+	}
+
+	// --- manifest seed cache, per (acct, app), lazily -------------------------
+	// known=false (a genuine read failure, not "no manifest") means the seed
+	// value returned is a mint-only fallback: safe to hand a BRAND NEW route
+	// (nothing existing to protect; the next readable pass converges it),
+	// never safe to feed the converge branch below — SetSeed-ing an existing
+	// route to "" on a transient blip would erase a working seed for a
+	// reason that has nothing to do with the manifest actually changing.
+	seedCache := map[acctApp]string{}
+	seedKnown := map[acctApp]bool{}
+	seenManifest := map[acctApp]bool{}
+	seedFor := func(acct, app string) (seed string, known bool) {
+		k := acctApp{acct, app}
+		if seenManifest[k] {
+			return seedCache[k], seedKnown[k]
+		}
+		seenManifest[k] = true
+		m, err := GetManifest(ctx, s, acct, app)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				seedCache[k], seedKnown[k] = "", true // absent manifest: confirmed no seed
+				return seedCache[k], seedKnown[k]
+			}
+			// A record already written is truth regardless — the manifest
+			// only governs the API door — but a genuine read failure must
+			// still hold back removal: this pass cannot tell a disabled
+			// feature from a transient blip, so it treats it as the latter.
+			log.Printf("provision: manifest %s/%s: read failed: %v", acct, app, err)
+			readFailed = true
+			return "", false
+		}
+		seedCache[k], seedKnown[k] = seedJSON(m), true
+		return seedCache[k], seedKnown[k]
+	}
+
+	// --- trash cache, per (acct, app), lazily ---------------------------------
+	// An app in the trash provisions nothing. domains.Reconcile drops a
+	// trashed app's routes every pass, so minting (or seed-converging) here
+	// would re-raise them next tick and the two loops would fight forever.
+	// The record stays in recs, so the removal phase below never retires the
+	// route either — dropping a trashed app's routes is domains.Reconcile's
+	// call alone, with its production-flag guard; this pass only declines to
+	// create. An unreadable or malformed marker declines minting too: not
+	// minting is the reversible direction, and a bucket writer who could
+	// plant a marker to stall minting can already retire the instance
+	// outright by deleting its record.
+	trashCache := map[acctApp]bool{}
+	trashSeen := map[acctApp]bool{}
+	trashedFor := func(acct, app string) bool {
+		k := acctApp{acct, app}
+		if trashSeen[k] {
+			return trashCache[k]
+		}
+		trashSeen[k] = true
+		tomb, err := release.ReadAppTombstone(ctx, s, acct, app)
+		switch {
+		case err != nil:
+			log.Printf("provision: trash marker for %s/%s unreadable: %v — not minting for this app", acct, app, err)
+			trashCache[k] = true
+		case tomb != nil:
+			log.Printf("provision: %s/%s is in the trash — not minting instance routes for it", acct, app)
+			trashCache[k] = true
+		}
+		return trashCache[k]
+	}
+
+	// --- mint / converge / conflict -------------------------------------------
+	routes, err := reg.List()
+	if err != nil {
+		return fmt.Errorf("provision: list routes: %w", err)
+	}
+	byHost := map[string]registry.Route{}
+	for _, rt := range routes {
+		byHost[rt.Host] = rt
+	}
+
+	for _, rec := range recs {
+		if trashedFor(rec.Account, rec.App) {
+			continue
+		}
+		// A mint-only fallback ("", the record-already-written-is-truth
+		// case) is fine here even when the manifest is unreadable this
+		// pass — there is no existing seed value a brand new route could
+		// clobber, and a later pass converges it once the manifest reads.
+		seed, seedIsKnown := seedFor(rec.Account, rec.App)
+		existing, ok := byHost[rec.Host]
+		switch {
+		case !ok:
+			// Hibernate true is the activator model — and what hands the DB
+			// to the lease replicator from birth; DBPath explicit is what
+			// keeps ops.FleetDBs' hibernating-exclusion correct.
+			nr := registry.Route{
+				Host: rec.Host, Slug: rec.Slug, Kind: "instance",
+				Socket: DefaultSocket(rec.Host), DBPath: DefaultDBPath(cfg.DataDir, rec.Host),
+				App: rec.App, Account: rec.Account, Pool: rec.Pool, Region: rec.Region,
+				Channel: rec.Channel, Hibernate: true, Provisioned: true,
+				Seed: seed, Status: "ready",
+			}
+			if err := reg.Upsert(nr); err != nil {
+				log.Printf("provision: mint %s: %v", rec.Host, err)
+				continue
+			}
+			log.Printf("provision: minted instance route %s (app %q acct %q)", rec.Host, rec.App, rec.Account)
+		case existing.Provisioned && existing.App == rec.App && existing.Account == rec.Account:
+			// seedIsKnown guards against stamping a transient manifest-read
+			// failure's "" fallback over a working seed — see seedFor.
+			if seedIsKnown && existing.Seed != seed {
+				if err := reg.SetSeed(rec.Host, seed); err != nil {
+					log.Printf("provision: converge seed on %s: %v", rec.Host, err)
+				}
+			}
+		default:
+			log.Printf("provision: %s exists but was not minted by this pass (app %q acct %q) — leaving it alone",
+				rec.Host, rec.App, rec.Account)
+		}
+	}
+
+	// --- removal, only when nothing failed to read this pass ------------------
+	// Three conditions, each load-bearing: Provisioned (the flag — not the
+	// app, not the channel — grants removal authority; a hand-added route
+	// never has it), scope (this box's own region/pool jurisdiction — a
+	// foreign box's provisioned route is not this pass's business), and
+	// absence from the record set this pass just read (the bucket's own
+	// decision to retire the instance, not a guess this pass made).
+	if !readFailed {
+		for _, rt := range routes {
+			if !rt.Provisioned || rt.Region != cfg.Region || !poolServed(cfg.Pools, rt.Pool) {
+				continue
+			}
+			if _, ok := recs[rt.Host]; ok {
+				continue
+			}
+			if protect[rt.Host] {
+				log.Printf("provision: not removing %s: its record exists but could not be read cleanly this pass", rt.Host)
+				continue
+			}
+			if err := reg.Delete(rt.Host); err != nil {
+				log.Printf("provision: remove retired instance route %s: %v", rt.Host, err)
+				continue
+			}
+			log.Printf("provision: removed retired instance route %s (record gone)", rt.Host)
+		}
+	}
+	return nil
+}
+
+// knownAccounts lists accounts/ and materializes the sqid set this pass
+// trusts for ParseRecordKey's "known account" guard — the same three-way
+// sqid agreement domains.Reconcile enforces (reconcile.go:106): the key
+// path's sqid, the manifest body's own sqid, and the frozen encoding of the
+// body's id must all agree, or the manifest is a lie about identity and is
+// skipped, loudly. A tombstoned manifest (m.Deleted()) is skipped too —
+// retired accounts own no in-scope records.
+//
+// Listing failure returns an error (nothing here can proceed without it); a
+// per-manifest read or parse failure instead sets readFailed and is
+// otherwise skipped — never fatal to the pass, but disabling enough that the
+// removal phase in Reconcile refuses to run on it.
+func knownAccounts(ctx context.Context, s release.Store) (known map[string]bool, readFailed bool, err error) {
+	known = map[string]bool{domains.OpsSqid: true}
+	keys, err := s.List(ctx, "accounts/")
+	if err != nil {
+		return nil, false, fmt.Errorf("provision: list accounts: %w", err)
+	}
+	for _, key := range keys {
+		sqid, ok := domains.AccountManifestSqid(key)
+		if !ok {
+			continue
+		}
+		body, _, err := s.Get(ctx, key)
+		if err != nil {
+			log.Printf("provision: skipping %s: read failed: %v", key, err)
+			readFailed = true
+			continue
+		}
+		var m domains.AccountManifest
+		if err := json.Unmarshal(body, &m); err != nil || m.ID <= 0 || m.Sqid == "" {
+			log.Printf("provision: skipping %s: malformed account manifest: %v", key, err)
+			readFailed = true
+			continue
+		}
+		if m.Sqid != sqid || domains.Sqid(m.ID) != sqid {
+			log.Printf("provision: skipping %s: sqid %q/%q is not Sqid(%d)=%q", key, sqid, m.Sqid, m.ID, domains.Sqid(m.ID))
+			readFailed = true
+			continue
+		}
+		if m.Deleted() {
+			continue
+		}
+		known[sqid] = true
+	}
+	return known, readFailed, nil
+}
+
+// poolServed reports whether pool is one this box serves. An empty
+// cfg.Pools means the shared "" pool ONLY, never "every pool" — the same
+// convention domains.Config's AppsDomain=="" carries: unconfigured means the
+// default, not "all".
+func poolServed(pools []string, pool string) bool {
+	if len(pools) == 0 {
+		return pool == ""
+	}
+	return slices.Contains(pools, pool)
+}
+
+// seedJSON renders a manifest's seed argv as the wire text SetSeed and a
+// minted route's Seed field carry: "" for nil/empty (no seed), else the
+// JSON array of the argv strings.
+func seedJSON(m *Manifest) string {
+	if m == nil || len(m.Seed) == 0 {
+		return ""
+	}
+	b, err := json.Marshal(m.Seed) // []string always marshals; err is unreachable
+	if err != nil {
+		return ""
+	}
+	return string(b)
+}

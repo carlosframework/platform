@@ -403,11 +403,22 @@ type InstanceMetrics struct {
 	MemBytes *int64
 
 	SparkCPU, SparkMem string
+
+	// Hibernate is the route's hibernation setting, copied in by the caller
+	// (handleApp) — the sweep cannot see it. It only matters when Reporting
+	// is false, where it decides what the absence of readings may claim: a
+	// hibernating instance is presumed asleep, anything else is NOT — it may
+	// be serving right now from outside per-instance accounting (a bespoke
+	// unit like keymail-relay.service, or an exec child of the agent), and
+	// the template must not assert a sleep state nobody observed.
+	Hibernate bool
 }
 
 // Reporting is the template's one question: did any box report this
-// instance's unit in the last sweep? False is the hibernating/absent case —
-// rendered as "asleep — no recent readings", never as zeros. (Reporting with
+// instance's unit in the last sweep? False is the no-readings case, whose
+// rendering splits on Hibernate: hibernating instances read "asleep — no
+// recent readings", everything else the state-neutral "no per-instance
+// readings" — never zeros either way. (Reporting with
 // nil readings is a different, honest state: the unit is up but that metric
 // was unreadable, which renders as the usual em-dash.)
 func (m InstanceMetrics) Reporting() bool { return m.Box != "" }

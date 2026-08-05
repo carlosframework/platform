@@ -88,15 +88,37 @@ type CLIAuthRequest struct {
 // CLIToken is one issued credential as its owner sees it on the console. ID
 // is the token's sha256, which is safe to put in a page and in a form: it
 // names the row without being the bearer secret.
+//
+// Kind/AccountID/App carry what an app token IS, because a listing that
+// showed only Label and ExpiresAt would render a never-expiring app token
+// (expires_at 0) as expiring on 1 Jan 1970 — a credential that reads as
+// long dead is one nobody thinks to rotate, and one whose "Revoke" button
+// gets pressed by somebody who thinks it does nothing.
 type CLIToken struct {
 	ID         string
 	Address    string
 	Label      string
 	RemoteAddr string
+	Kind       string // "" = a person's token, "app" = app-held (see NewAppToken)
+	AccountID  int64  // app tokens only: the account it is bound to
+	App        string // app tokens only: the app it is bound to
 	CreatedAt  time.Time
 	ExpiresAt  time.Time
 	LastUsed   time.Time
 }
+
+// NeverExpires reports whether this credential has no expiry — true only
+// for app tokens, whose expires_at is 0 by design (spec §8). The page asks
+// this rather than testing ExpiresAt against the epoch itself, so the "0
+// means never" convention lives in exactly one place.
+func (t CLIToken) NeverExpires() bool {
+	return t.Kind == cliKindApp && (t.ExpiresAt.IsZero() || t.ExpiresAt.Unix() == 0)
+}
+
+// IsApp reports whether this row is an app-held token, for the page's
+// label. A template cannot see cliKindApp, so it asks here instead of
+// comparing against a string literal of its own.
+func (t CLIToken) IsApp() bool { return t.Kind == cliKindApp }
 
 // migrateCLIAuth creates the CLI-identity tables. Additive and idempotent,
 // called from Store.migrate.
@@ -137,8 +159,30 @@ func (s *Store) migrateCLIAuth() error {
 			return err
 		}
 	}
+	// New columns go in this ALTER list — the "duplicate column" error is
+	// swallowed so the list stays idempotent across reopens, the same pattern
+	// the registry migrate uses. Every one defaults to the USER-token value,
+	// so every row written before this change reads back as exactly what it
+	// was: kind '', bound to no account and no app.
+	for _, stmt := range []string{
+		`ALTER TABLE cli_tokens ADD COLUMN kind TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE cli_tokens ADD COLUMN account_id INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE cli_tokens ADD COLUMN app TEXT NOT NULL DEFAULT ''`,
+	} {
+		if _, err := s.db.Exec(stmt); err != nil && !strings.Contains(err.Error(), "duplicate column") {
+			return err
+		}
+	}
 	return nil
 }
+
+// The two token kinds cli_tokens holds. The user kind is the empty string on
+// purpose: it is what every row written before the app kind existed already
+// says, so the default IS the safe answer.
+const (
+	cliKindUser = ""
+	cliKindApp  = "app"
+)
 
 // newUserCode mints the typed code, grouped XXXX-XXXX so it can be read out
 // and typed back without losing your place.
@@ -237,7 +281,11 @@ func (s *Store) PurgeCLIAuth(now time.Time) {
 		return // another request is doing it
 	}
 	s.db.Exec(`DELETE FROM cli_auth_requests WHERE expires_at < ?`, now.Unix())
-	s.db.Exec(`DELETE FROM cli_tokens WHERE expires_at < ?`, now.Unix())
+	// expires_at = 0 means "never" (app tokens, see NewAppToken) and must be
+	// excluded from a sweep that compares against the clock — 0 is less than
+	// every now, so an unguarded sweep would delete exactly the credentials
+	// that are supposed to outlive it.
+	s.db.Exec(`DELETE FROM cli_tokens WHERE expires_at != 0 AND expires_at < ?`, now.Unix())
 }
 
 // CLIAuthByUserCode resolves a typed code to the request it names, for the
@@ -364,6 +412,66 @@ VALUES (?, ?, ?, ?, ?, ?)`,
 	return CLIAuthApproved, raw, address, nil
 }
 
+// NewAppToken mints a credential an APP holds, bound to one account and one
+// app rather than to a person. mintedBy is the member who minted it: it goes
+// in `address`, which is what the audit trail, the owner's tokens listing and
+// revocation all key on — the token speaks for an app, but a human stays
+// answerable for it.
+//
+// The token never expires (`expires_at = 0`), and that is a deliberate trade
+// against the 90-day user-token TTL, recorded in spec §8: a production signup
+// path that silently dies on day 91 is a worse failure than a long-lived
+// credential whose rotation is one `carlos env set` + bounce away. Revocation
+// (the minting member's tokens page, where it lists under their address) is
+// the control.
+func (s *Store) NewAppToken(accountID int64, app, mintedBy, label string, now time.Time) (string, error) {
+	raw, err := randomToken()
+	if err != nil {
+		return "", err
+	}
+	if _, err := s.db.Exec(`INSERT INTO cli_tokens
+(token_hash, address, label, remote_addr, created_at, expires_at, kind, account_id, app)
+VALUES (?, ?, ?, '', ?, 0, ?, ?, ?)`,
+		hashToken(raw), mintedBy, label, now.Unix(), cliKindApp, accountID, app); err != nil {
+		return "", err
+	}
+	return raw, nil
+}
+
+// CLIAppToken resolves a bearer token to the account and app it is bound to;
+// ok is false for unknown, revoked and expired tokens — and for every USER
+// token, which is the containment property read from this side: the app gate
+// must not accept a person's credential just because it is valid.
+func (s *Store) CLIAppToken(rawToken string, now time.Time) (int64, string, bool) {
+	if rawToken == "" {
+		return 0, "", false
+	}
+	hash := hashToken(rawToken)
+	var storedHash, kind, app string
+	var accountID, expires int64
+	err := s.db.QueryRow(`SELECT token_hash, kind, account_id, app, expires_at
+FROM cli_tokens WHERE token_hash = ?`, hash).
+		Scan(&storedHash, &kind, &accountID, &app, &expires)
+	if err != nil {
+		return 0, "", false
+	}
+	if subtle.ConstantTimeCompare([]byte(storedHash), []byte(hash)) != 1 {
+		return 0, "", false
+	}
+	if kind != cliKindApp {
+		return 0, "", false
+	}
+	// 0 is "never" (see NewAppToken); any other value is still honoured, so a
+	// bounded app token remains expressible without a second code path.
+	if !(expires == 0 || now.Unix() <= expires) {
+		return 0, "", false
+	}
+	// Best-effort: "last used" is for the owner's benefit on the tokens page,
+	// and a failed write must not fail the request it is annotating.
+	s.db.Exec(`UPDATE cli_tokens SET last_used = ? WHERE token_hash = ?`, now.Unix(), hash)
+	return accountID, app, true
+}
+
 // CLITokenAddress resolves a bearer token to the address that approved it; ok
 // is false for unknown, revoked and expired tokens. This is the whole
 // authorization decision for every CLI-facing endpoint.
@@ -372,14 +480,19 @@ func (s *Store) CLITokenAddress(rawToken string, now time.Time) (string, bool) {
 		return "", false
 	}
 	hash := hashToken(rawToken)
-	var storedHash, addr string
+	var storedHash, addr, kind string
 	var expires int64
-	err := s.db.QueryRow(`SELECT token_hash, address, expires_at FROM cli_tokens WHERE token_hash = ?`,
-		hash).Scan(&storedHash, &addr, &expires)
+	err := s.db.QueryRow(`SELECT token_hash, address, kind, expires_at FROM cli_tokens WHERE token_hash = ?`,
+		hash).Scan(&storedHash, &addr, &kind, &expires)
 	if err != nil {
 		return "", false
 	}
 	if subtle.ConstantTimeCompare([]byte(storedHash), []byte(hash)) != 1 {
+		return "", false
+	}
+	// An app token presented to a user door must look exactly like a token
+	// that does not exist.
+	if kind != cliKindUser {
 		return "", false
 	}
 	if now.Unix() > expires {
@@ -395,7 +508,8 @@ func (s *Store) CLITokenAddress(rawToken string, now time.Time) (string, bool) {
 // listing the tokens page renders so an owner can see, and kill, every
 // terminal that speaks as them.
 func (s *Store) CLITokens(address string) ([]CLIToken, error) {
-	rows, err := s.db.Query(`SELECT token_hash, address, label, remote_addr, created_at, expires_at, last_used
+	rows, err := s.db.Query(`SELECT token_hash, address, label, remote_addr, kind, account_id, app,
+created_at, expires_at, last_used
 FROM cli_tokens WHERE address = ? ORDER BY created_at DESC, token_hash`, address)
 	if err != nil {
 		return nil, err
@@ -405,7 +519,8 @@ FROM cli_tokens WHERE address = ? ORDER BY created_at DESC, token_hash`, address
 	for rows.Next() {
 		var t CLIToken
 		var created, expires, used int64
-		if err := rows.Scan(&t.ID, &t.Address, &t.Label, &t.RemoteAddr, &created, &expires, &used); err != nil {
+		if err := rows.Scan(&t.ID, &t.Address, &t.Label, &t.RemoteAddr, &t.Kind, &t.AccountID, &t.App,
+			&created, &expires, &used); err != nil {
 			return nil, err
 		}
 		t.CreatedAt = time.Unix(created, 0).UTC()

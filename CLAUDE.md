@@ -15,6 +15,12 @@ have Opus review anything that grants authority or touches production paths:
   interfaces, established conventions to follow.
 - **Opus** — design judgment, multi-file integration, anything security- or
   production-touching; and the **reviewer** for work in those areas.
+- **Fable** — where the tier changes the outcome, not the speed (Paul,
+  2026-08-03): implementation whose correctness rests on several interacting
+  invariants at once (converge-grade, root-side, fleet-wide blast radius),
+  whole-branch final reviews, and deep work that wants a fresh
+  full-capability context window. It burns usage budget fastest — never
+  spend it where a precise Sonnet brief or an Opus review already fits.
 
 Always name the model explicitly when dispatching; an omitted model silently
 inherits the session's (usually the most expensive). A precise brief beats a
@@ -23,7 +29,7 @@ capable model — exact values, file paths and interfaces go in the brief.
 ## Build & test
 
 - `go build ./...`, `go vet ./...`, `go test ./... -count=1` — all clean, all
-  14 packages, before any commit lands.
+  18 packages, before any commit lands.
 - `gofmt -l` clean for files you touch (three pre-existing unformatted files
   elsewhere are left alone).
 - Sandbox note: use `GOCACHE=/tmp/claude-1001/gocache GOFLAGS=-mod=mod

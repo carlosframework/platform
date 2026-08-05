@@ -99,6 +99,12 @@ func UnsetEnvironment(ctx context.Context, s release.Store, acct, app, envName s
 	return applyEnvironment(ctx, s, acct, app, envName, nil, keys)
 }
 
+// applyEnvironment is apply's environment-scoped twin — same validation,
+// same applyAt, and the same post-success generation touch. The generation
+// object is per-APP, not per-bundle (generation.go): SyncExec resolves each
+// route's own (app, environment) pair itself, so one signal per app is
+// enough, and a per-bundle signal would mean the watcher had to enumerate
+// bundles to know what to watch.
 func applyEnvironment(ctx context.Context, s release.Store, acct, app, envName string, sets map[string]Var, unsets []string) (int, error) {
 	if !release.ValidAccount(acct) {
 		return 0, fmt.Errorf("config: invalid account %q", acct)
@@ -109,7 +115,12 @@ func applyEnvironment(ctx context.Context, s release.Store, acct, app, envName s
 	if !ValidEnvironmentName(envName) {
 		return 0, fmt.Errorf("config: invalid environment name %q", envName)
 	}
-	return applyAt(ctx, s, EnvironmentKey(acct, app, envName), app, envName, sets, unsets)
+	removed, err := applyAt(ctx, s, EnvironmentKey(acct, app, envName), app, envName, sets, unsets)
+	if err != nil {
+		return 0, err
+	}
+	touchLogged(ctx, s, acct, app)
+	return removed, nil
 }
 
 // ListEnvironments returns app's named environment bundle names (bare

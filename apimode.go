@@ -31,6 +31,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/carlosframework/platform/internal/appconfig"
+	"github.com/carlosframework/platform/internal/caps"
 	"github.com/carlosframework/platform/internal/ledger"
 )
 
@@ -581,6 +583,173 @@ func (s *apiSession) ledgerBlob(ctx context.Context, a apiAcct, app, name string
 	return out.SHA256, nil
 }
 
+// putJSON runs one JSON PUT and hands back the status and raw body without
+// interpreting a non-200 as an error itself — mirrors postJSON exactly
+// (apimode.go), only the HTTP method differs: the config door's write route
+// is PUT (`PUT /api/cli/apps/{account}/{app}/config`, handleAPIConfigPut) —
+// "here is the state this bundle should carry", not an append.
+func (s *apiSession) putJSON(ctx context.Context, path string, in any) (int, []byte, error) {
+	raw, err := json.Marshal(in)
+	if err != nil {
+		return 0, nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, s.c.base+path, bytes.NewReader(raw))
+	if err != nil {
+		return 0, nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if s.c.token != "" {
+		req.Header.Set("Authorization", "Bearer "+s.c.token)
+	}
+	res, err := s.c.httpc.Do(req)
+	if err != nil {
+		return 0, nil, err
+	}
+	defer res.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(res.Body, 1<<20))
+	if err != nil {
+		return res.StatusCode, nil, err
+	}
+	return res.StatusCode, body, nil
+}
+
+// apiConfigVar is one row of a config bundle read back through the console —
+// GET /api/cli/apps/{account}/{app}/config's "vars" entries. Value is only
+// ever populated for Kind=="env": a secret row's value is structurally
+// absent on the wire (the console couldn't read it if it wanted to), so
+// Value simply decodes to "" for those rows, same as an env var's own empty
+// string would.
+type apiConfigVar struct {
+	Key, Kind, Value string
+}
+
+// apiConfig is one bundle's config read back through the console, mirroring
+// the GET door's response shape exactly. ExecDelivery and SecretsPubkey
+// decode to "" when the wire response omits them — exec_delivery for a
+// named-environment read (app-level only) or an unset default bundle;
+// secrets_pubkey when the console has no CARLOS_SECRETS_PUBKEY of its own
+// (see secretsPubKey's API-mode resolution order in appconfig_cli.go).
+// Environments is always present (possibly empty).
+type apiConfig struct {
+	Bundle        string
+	ExecDelivery  string
+	SecretsPubkey string
+	Environments  []string
+	Vars          []apiConfigVar
+}
+
+// configGet reads one app's config bundle through the console — the default
+// bundle when environment=="", the named environment's own bundle
+// otherwise (matching loadBundle's own environment=="" convention in
+// appconfig_cli.go). The query parameter is sent ONLY when environment is
+// non-empty: the server's own zero value for "no ?environment=" is an
+// absent parameter, not one carrying "".
+func (s *apiSession) configGet(ctx context.Context, a apiAcct, app, environment string) (apiConfig, error) {
+	// The one caller-side query append in this package: apiPath's own
+	// invariant ("no tail carries a query string") still holds — the tail
+	// here is a bare "/config" — but apiPath itself may have added
+	// ?exact=sqid for an -account-id call, so this append has to pick its
+	// separator instead of assuming "?".
+	path := apiPath(a, app, "/config")
+	if environment != "" {
+		sep := "?"
+		if strings.Contains(path, "?") {
+			sep = "&"
+		}
+		path += sep + "environment=" + url.QueryEscape(environment)
+	}
+	status, body, err := s.getJSON(ctx, path)
+	if err != nil {
+		return apiConfig{}, err
+	}
+	if status != http.StatusOK {
+		return apiConfig{}, apiErrorFromBody(status, body)
+	}
+	var res struct {
+		Bundle        string   `json:"bundle"`
+		ExecDelivery  string   `json:"exec_delivery"`
+		SecretsPubkey string   `json:"secrets_pubkey"`
+		Environments  []string `json:"environments"`
+		Vars          []struct {
+			Key   string `json:"key"`
+			Kind  string `json:"kind"`
+			Value string `json:"value"`
+		} `json:"vars"`
+	}
+	if err := json.Unmarshal(body, &res); err != nil {
+		return apiConfig{}, fmt.Errorf("config: unreadable response: %w", err)
+	}
+	out := apiConfig{
+		Bundle:        res.Bundle,
+		ExecDelivery:  res.ExecDelivery,
+		SecretsPubkey: res.SecretsPubkey,
+		Environments:  res.Environments,
+		Vars:          make([]apiConfigVar, len(res.Vars)),
+	}
+	for i, v := range res.Vars {
+		out.Vars[i] = apiConfigVar{Key: v.Key, Kind: v.Kind, Value: v.Value}
+	}
+	return out, nil
+}
+
+// apiConfigApply is one config write through the console's config door,
+// mirroring PUT /api/cli/apps/{account}/{app}/config's body exactly. Set's
+// values marshal through appconfig.Var's OWN json tags
+// (`{"kind","value","envelope"}`, value/envelope omitempty) — the wire
+// shape the spec pins for both env and secret vars, so no separate wire
+// struct is needed here. ExecDelivery is a pointer because "absent" (no
+// change requested) and "" are different requests on the wire, but the CLI
+// itself never sends "": SetExecDelivery("off") is always spelled "off",
+// the wire vocabulary handleAPIConfigPut maps onto SetExecDelivery("") —
+// see runEnvExecDelivery.
+type apiConfigApply struct {
+	Environment  string                   `json:"environment"`
+	Set          map[string]appconfig.Var `json:"set,omitempty"`
+	Unset        []string                 `json:"unset,omitempty"`
+	ExecDelivery *string                  `json:"exec_delivery,omitempty"`
+}
+
+// configApply sends one PUT to the console's config door — a set, an unset,
+// and an exec-delivery change all in one CAS write server-side
+// (appconfig.Apply / ApplyEnvironment carry both halves of a mixed
+// set+unset in one call; see internal/appconfig/generation.go). removed is
+// the server's count of unsets ACTUALLY present, never the argument count —
+// the same rule unsetVars already follows for direct mode (a count of
+// arguments reads as success for a typo'd key).
+func (s *apiSession) configApply(ctx context.Context, a apiAcct, app string, req apiConfigApply) (int, error) {
+	status, body, err := s.putJSON(ctx, apiPath(a, app, "/config"), req)
+	if err != nil {
+		return 0, err
+	}
+	if status != http.StatusOK {
+		return 0, apiErrorFromBody(status, body)
+	}
+	var res struct {
+		Result  string `json:"result"`
+		Removed int    `json:"removed"`
+	}
+	if err := json.Unmarshal(body, &res); err != nil {
+		return 0, fmt.Errorf("config: unreadable response: %w", err)
+	}
+	return res.Removed, nil
+}
+
+// configSync asks the console to touch app's generation object — the remote
+// half of `carlos env sync` (appconfig.TouchGeneration is the direct-mode
+// half; see runEnvSync in appconfig_cli.go). The response carries nothing
+// this client needs beyond success/failure: {"result": "requested"} is the
+// only body handleAPIConfigSync ever sends.
+func (s *apiSession) configSync(ctx context.Context, a apiAcct, app string) error {
+	status, body, err := s.postJSON(ctx, apiPath(a, app, "/config/sync"), struct{}{})
+	if err != nil {
+		return err
+	}
+	if status != http.StatusOK {
+		return apiErrorFromBody(status, body)
+	}
+	return nil
+}
+
 // shipTimeout bounds ship's own context — generous on purpose. The console
 // gives itself up to 10 minutes to read the request body and 2 minutes to
 // store it (internal/console/apicli.go), well past the 30s absolute Timeout
@@ -590,10 +759,22 @@ func (s *apiSession) ledgerBlob(ctx context.Context, a apiAcct, app, name string
 const shipTimeout = 15 * time.Minute
 
 // ship uploads one release's artifacts as a multipart POST: the meta part
-// ({"version","kind"}) first, then one file part per entry in files (partName
-// -> local path), in map-key-sorted order — sorted so the wire bytes are
-// deterministic, since Go's map iteration order is not.
-func (s *apiSession) ship(ctx context.Context, a apiAcct, app, version, kind string, files map[string]string) (apiShipResult, error) {
+// ({"version","kind"[,"capabilities"]}) first, then one file part per entry
+// in files (partName -> local path), in map-key-sorted order — sorted so the
+// wire bytes are deterministic, since Go's map iteration order is not.
+//
+// capsSet rides in the meta part rather than a part of its own, so the
+// server reads the whole declaration before it reads a single artifact byte
+// and can refuse the upload at its first part. It is the CANONICAL
+// re-marshal of the decoded Set, not the operator's file verbatim: the same
+// bytes that will land in the manifest, bounded (a few hundred) and
+// deterministic, which matters because the server reads meta under an
+// io.LimitReader(first, 8<<10) that a whitespace-heavy file could otherwise
+// blow. Nothing is lost — the fields a re-marshal drops are exactly the
+// unknown-inside-a-known ones the strict decoder already reported and
+// ignored. nil (no -capabilities) omits the key entirely, so the meta part's
+// bytes stay byte-identical to what this verb sent yesterday.
+func (s *apiSession) ship(ctx context.Context, a apiAcct, app, version, kind string, files map[string]string, capsSet *caps.Set) (apiShipResult, error) {
 	ctx, cancel := context.WithTimeout(ctx, shipTimeout)
 	defer cancel()
 
@@ -604,10 +785,19 @@ func (s *apiSession) ship(ctx context.Context, a apiAcct, app, version, kind str
 	sort.Strings(names)
 
 	status, body, err := s.c.doMultipart(ctx, apiPath(a, app, "/releases"), func(mw *multipart.Writer) error {
+		var capsRaw json.RawMessage
+		if capsSet != nil {
+			b, err := json.Marshal(capsSet)
+			if err != nil {
+				return err
+			}
+			capsRaw = b
+		}
 		metaJSON, err := json.Marshal(struct {
-			Version string `json:"version"`
-			Kind    string `json:"kind"`
-		}{version, kind})
+			Version      string          `json:"version"`
+			Kind         string          `json:"kind"`
+			Capabilities json.RawMessage `json:"capabilities,omitempty"`
+		}{version, kind, capsRaw})
 		if err != nil {
 			return err
 		}
@@ -633,13 +823,66 @@ func (s *apiSession) ship(ctx context.Context, a apiAcct, app, version, kind str
 	// for bytes actually written, 200 when the request matched an identical
 	// version already on record and nothing new was stored.
 	switch status {
-	case http.StatusCreated:
-		return apiShipResult{NoOp: false}, nil
-	case http.StatusOK:
-		return apiShipResult{NoOp: true}, nil
+	case http.StatusCreated, http.StatusOK:
+		if err := checkCapabilitiesEcho(capsSet, body); err != nil {
+			return apiShipResult{}, err
+		}
+		return apiShipResult{NoOp: status == http.StatusOK}, nil
 	default:
 		return apiShipResult{}, apiErrorFromBody(status, body)
 	}
+}
+
+// checkCapabilitiesEcho is the client half of the removal signal (2026-08-03
+// review, I3), and it is checked on a SUCCESSFUL response because that is the
+// dangerous case.
+//
+// `capabilities` is an unknown JSON key to any console built before the field
+// existed, and Go's decoder ignores unknown keys — so shipping a
+// capability-bearing release through an un-upgraded console succeeds, stores a
+// manifest that declares NOTHING, and says 201. That manifest is not inert on
+// a box: a manifest that resolves and declares nothing is the REMOVAL
+// instruction, so the next converge pass deletes the drop-ins and the app
+// loses its port or its host role. Deploy order (spec §3b: platform binaries —
+// the CONSOLE binary among them — before capability-bearing releases) is what
+// prevents it; this is what makes breaking that order fail loudly at the
+// terminal, before a promote, instead of quietly on a box an hour later.
+//
+// Only when this client SENT a block. A ship with no -capabilities expects no
+// echo, and demanding one would refuse every ordinary ship against a console
+// that has nothing to echo — the exact opposite of failing in the direction
+// that changes nothing.
+//
+// The comparison is between CANONICAL re-marshals, not raw bytes: what matters
+// is whether the console understood the declaration and stored the same one,
+// not how it spaced its JSON.
+func checkCapabilitiesEcho(sent *caps.Set, body []byte) error {
+	if sent == nil {
+		return nil
+	}
+	const updateFirst = "this console does not understand capability declarations — update the console binary first, or ship without -capabilities"
+	var echo struct {
+		Capabilities json.RawMessage `json:"capabilities"`
+	}
+	if err := json.Unmarshal(body, &echo); err != nil || len(echo.Capabilities) == 0 {
+		// The version is already in the bucket WITHOUT its declaration
+		// (immutable, so a same-version re-ship after the update meets the
+		// 409) — name the whole fix here, not just the console half.
+		return fmt.Errorf("ship: the console accepted this release but its response did not echo the capability block back — "+
+			"the stored manifest carries no capabilities and must not be promoted: %s, then ship again under a new version", updateFirst)
+	}
+	var got *caps.Set
+	if err := json.Unmarshal(echo.Capabilities, &got); err != nil || got == nil {
+		return fmt.Errorf("ship: the console echoed a capability block this binary cannot read (%s): %s", strings.TrimSpace(string(echo.Capabilities)), updateFirst)
+	}
+	want, werr := json.Marshal(sent)
+	have, herr := json.Marshal(got)
+	if werr != nil || herr != nil || !bytes.Equal(want, have) {
+		return fmt.Errorf("ship: the console stored a capability block that differs from the one this command sent — sent %s, stored %s. "+
+			"The stored block is what boxes converge onto, so the release must not be promoted; update the console binary and ship again under a new version",
+			want, have)
+	}
+	return nil
 }
 
 // writeFilePart streams one local file into a multipart part named name, so

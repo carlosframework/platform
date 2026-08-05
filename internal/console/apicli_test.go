@@ -20,11 +20,13 @@ import (
 	"io"
 	"mime/multipart"
 	"net/http"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/carlosframework/platform/internal/caps"
 	"github.com/carlosframework/platform/internal/domains"
 	"github.com/carlosframework/platform/internal/release"
 )
@@ -1186,6 +1188,21 @@ func TestAPIShipConcurrencyLimit(t *testing.T) {
 		t.Fatalf("third concurrent ship error = %q, want it to name the concurrency limit", str(t, out, "error"))
 	}
 
+	// Gate ORDER, pinned while the semaphore is still exhausted: a request
+	// whose capability block is garbage must still be refused 429, not 400.
+	// The capability decode was added inside the handler, AFTER the member
+	// gate, the rate limiter and this semaphore — and it has to stay there. A
+	// validation step that ran before them would let an unauthenticated or
+	// over-budget caller learn things about this server's capability
+	// vocabulary by feeding it blocks, and would do the work of decoding
+	// them, which is precisely what the resource gates exist to refuse.
+	status, out = postShip(t, fx.ts.URL+"/api/cli/apps/bab/titogo/releases", token,
+		[]shipPart{metaPartCaps(t, "abc1234", "binary", `{"v":1,"daemon":true,"gpu":true}`),
+			{name: "linux-arm64", body: randomBytes(t, 64)}})
+	if status != http.StatusTooManyRequests {
+		t.Fatalf("bad-capabilities ship under an exhausted semaphore = %d %v, want 429 — the caps decode must sit AFTER the resource gates", status, out)
+	}
+
 	// Unblock the two held-open requests (each now sees an immediately-EOF
 	// body and is refused as an empty upload) so the test doesn't leak
 	// goroutines, and confirm they actually finish.
@@ -1203,6 +1220,355 @@ func TestAPIShipConcurrencyLimit(t *testing.T) {
 		if st != http.StatusBadRequest {
 			t.Fatalf("held-open ship %d finished with status %d, want 400 (empty upload, once unblocked)", i, st)
 		}
+	}
+}
+
+// metaPartCaps is metaPart with an app's capability declaration attached —
+// the shape `carlos ship -capabilities <file>` puts on the wire. capsJSON is
+// spliced in raw so a test can send a block the strict decoder must refuse,
+// which a typed caps.Set could not even express.
+func metaPartCaps(t *testing.T, version, kind, capsJSON string) shipPart {
+	t.Helper()
+	raw, err := json.Marshal(map[string]any{
+		"version": version, "kind": kind, "capabilities": json.RawMessage(capsJSON),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return shipPart{name: "meta", body: raw}
+}
+
+// TestAPIShipCarriesCapabilitiesIntoTheManifest: the declaration rides the
+// meta part and lands in the immutable manifest, decoded through caps's own
+// strict door. This is the console half of the ship-time declaration surface;
+// the direct CLI path's half is readCapabilities (cli.go).
+func TestAPIShipCarriesCapabilitiesIntoTheManifest(t *testing.T) {
+	fx := newConsoleFixture(t)
+	now := time.Now()
+	if _, err := fx.st.CreateAppIn(OpsAccountID, "keymail", "paul@keymail.dev", now); err != nil {
+		t.Fatal(err)
+	}
+	token := cliToken(t, fx, "paul@keymail.dev", "code-ship-caps")
+	payload := randomBytes(t, 128)
+
+	const block = `{"v":1,"command":"relay","daemon":true,"children":true,` +
+		`"runtime_dir":"keymail","ports":[{"port":25,"name":"mx"}],` +
+		`"data":{"replicate":"app"},"host_role":true}`
+	status, out := postShip(t, fx.ts.URL+"/api/cli/apps/bab/keymail/releases", token,
+		[]shipPart{metaPartCaps(t, "cap01234", "binary", block), {name: "linux-arm64", body: payload}})
+	if status != http.StatusCreated {
+		t.Fatalf("ship with capabilities = %d %v", status, out)
+	}
+	m, err := release.GetManifest(context.Background(), fx.rel, release.OpsAccount, "keymail", "cap01234")
+	if err != nil {
+		t.Fatalf("manifest: %v", err)
+	}
+	if m.Capabilities == nil {
+		t.Fatal("the manifest carries no capability block")
+	}
+	c := m.Capabilities
+	if c.V != 1 || c.Command != "relay" || !c.Daemon || !c.Children || c.RuntimeDir != "keymail" || !c.HostRole {
+		t.Fatalf("capabilities = %+v, want the declared block", c)
+	}
+	if len(c.Ports) != 1 || c.Ports[0].Port != 25 || c.Ports[0].Name != "mx" {
+		t.Fatalf("capabilities ports = %+v, want [{25 mx}]", c.Ports)
+	}
+	if c.Data == nil || c.Data.Replicate != caps.DataReplicateApp {
+		t.Fatalf("capabilities data = %+v, want replicate=app", c.Data)
+	}
+}
+
+// TestAPIShipRefusesABadCapabilityBlock: everything ValidCapabilities and the
+// strict decoder refuse is refused HERE, at ship, with the caps message
+// itself — a 400 that names the offending capability, not a generic
+// "malformed meta part". And release.Ship is never reached, so no manifest
+// exists afterwards for the box to trip over.
+func TestAPIShipRefusesABadCapabilityBlock(t *testing.T) {
+	fx := newConsoleFixture(t)
+	now := time.Now()
+	if _, err := fx.st.CreateAppIn(OpsAccountID, "titogo", "paul@keymail.dev", now); err != nil {
+		t.Fatal(err)
+	}
+	payload := randomBytes(t, 128)
+
+	cases := []struct {
+		name    string
+		version string
+		block   string
+		names   string // a substring the refusal must contain
+	}{
+		{"unknown capability name", "cap10001", `{"v":1,"daemon":true,"gpu":true}`, "gpu"},
+		{"unsupported block version", "cap10002", `{"v":2,"daemon":true}`, "update the platform binary"},
+		{"missing v", "cap10003", `{"daemon":true}`, `"v"`},
+		{"non-privileged port", "cap10004", `{"v":1,"ports":[{"port":8080}]}`, "8080"},
+		{"reserved port", "cap10005", `{"v":1,"ports":[{"port":443}]}`, "443"},
+		{"reserved runtime_dir", "cap10006", `{"v":1,"runtime_dir":"carlos"}`, "carlos"},
+		{"runtime_dir traversal", "cap10007", `{"v":1,"runtime_dir":"../etc"}`, "runtime_dir"},
+		{"dbs with replicate app", "cap10008", `{"v":1,"data":{"replicate":"app","dbs":["x.db"]}}`, "dbs"},
+		{"db name with a separator", "cap10009", `{"v":1,"data":{"replicate":"platform","dbs":["a/b.db"]}}`, "a/b.db"},
+		{"explicit null", "cap10010", `null`, "null"},
+	}
+	// One token, and the table is kept at or under cliShipBurst (10 ships per
+	// token per hour) on purpose — an eleventh case would be answered 429 and
+	// would pin nothing. The non-object shapes live in their own test below,
+	// with their own token, for exactly that reason.
+	token := cliToken(t, fx, "paul@keymail.dev", "code-ship-badcaps")
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			status, out := postShip(t, fx.ts.URL+"/api/cli/apps/bab/titogo/releases", token,
+				[]shipPart{metaPartCaps(t, c.version, "binary", c.block), {name: "linux-arm64", body: payload}})
+			if status != http.StatusBadRequest {
+				t.Fatalf("%s = %d %v, want 400", c.name, status, out)
+			}
+			msg := str(t, out, "error")
+			if !strings.Contains(msg, c.names) {
+				t.Fatalf("%s: refusal %q does not contain %q", c.name, msg, c.names)
+			}
+			// No refusal on this path may leak an internal Go type name — a
+			// caller cannot act on one, and it is not this API's vocabulary.
+			if strings.Contains(msg, "caps.Set") || strings.Contains(msg, "json:") {
+				t.Fatalf("%s: refusal %q leaks the Go decoder's own message", c.name, msg)
+			}
+			if _, err := release.GetManifest(context.Background(), fx.rel, release.OpsAccount, "titogo", c.version); err == nil {
+				t.Fatalf("%s: a manifest exists for %s — release.Ship must never have been reached", c.name, c.version)
+			}
+		})
+	}
+}
+
+// TestAPIShipRefusesANonObjectCapabilityBlock: a "capabilities" value that is
+// not an object at all never reaches caps's own vocabulary — encoding/json
+// refuses it first, and ITS message names an internal Go type ("json: cannot
+// unmarshal number into Go value of type caps.Set"), carries no prefix, and
+// tells the caller nothing they can act on. It is replaced with one fixed
+// line in the same register as this handler's other 400s ("malformed meta
+// part"). Pinned so the raw decoder error can never leak back into the API's
+// vocabulary.
+func TestAPIShipRefusesANonObjectCapabilityBlock(t *testing.T) {
+	fx := newConsoleFixture(t)
+	now := time.Now()
+	if _, err := fx.st.CreateAppIn(OpsAccountID, "titogo", "paul@keymail.dev", now); err != nil {
+		t.Fatal(err)
+	}
+	token := cliToken(t, fx, "paul@keymail.dev", "code-ship-nonobject")
+	payload := randomBytes(t, 128)
+
+	for _, c := range []struct{ name, version, block string }{
+		{"a number", "cap20001", `7`},
+		{"a string", "cap20002", `"daemon"`},
+		{"an array", "cap20003", `[{"v":1}]`},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			status, out := postShip(t, fx.ts.URL+"/api/cli/apps/bab/titogo/releases", token,
+				[]shipPart{metaPartCaps(t, c.version, "binary", c.block), {name: "linux-arm64", body: payload}})
+			if status != http.StatusBadRequest {
+				t.Fatalf("%s = %d %v, want 400", c.name, status, out)
+			}
+			msg := str(t, out, "error")
+			if !strings.Contains(msg, "malformed capabilities block") {
+				t.Fatalf("%s: refusal = %q, want the fixed malformed-block line", c.name, msg)
+			}
+			if strings.Contains(msg, "caps.Set") || strings.Contains(msg, "json:") {
+				t.Fatalf("%s: refusal %q leaks the Go decoder's own message", c.name, msg)
+			}
+			if _, err := release.GetManifest(context.Background(), fx.rel, release.OpsAccount, "titogo", c.version); err == nil {
+				t.Fatalf("%s: a manifest exists for %s — release.Ship must never have been reached", c.name, c.version)
+			}
+		})
+	}
+}
+
+// TestAPIShipRefusesARecapabilitiedReship closes the hole the plan named: the
+// "identical content already shipped" short-circuit compares ARTIFACTS, so
+// without a capability comparison a second ship of the same version with a
+// DIFFERENT block would answer 200 and silently keep the FIRST block — the
+// immutability promise broken for exactly the field that decides which user
+// the app runs as and which privileged ports it binds.
+//
+// All four transitions are pinned, because three of them are the ones a
+// mistake actually takes: adding a block, changing one, and removing one.
+// Re-shipping the SAME block stays the idempotent 200 it has to be, or a
+// caller retrying a dropped connection could never land.
+func TestAPIShipRefusesARecapabilitiedReship(t *testing.T) {
+	fx := newConsoleFixture(t)
+	now := time.Now()
+	if _, err := fx.st.CreateAppIn(OpsAccountID, "keymail", "paul@keymail.dev", now); err != nil {
+		t.Fatal(err)
+	}
+	token := cliToken(t, fx, "paul@keymail.dev", "code-ship-recaps")
+	payload := randomBytes(t, 256)
+	u := fx.ts.URL + "/api/cli/apps/bab/keymail/releases"
+
+	const first = `{"v":1,"daemon":true,"ports":[{"port":25,"name":"mx"}]}`
+	status, out := postShip(t, u, token,
+		[]shipPart{metaPartCaps(t, "recap001", "binary", first), {name: "linux-arm64", body: payload}})
+	if status != http.StatusCreated {
+		t.Fatalf("first ship = %d %v", status, out)
+	}
+
+	// Same bytes, same version, a DIFFERENT block: 409, naming capabilities.
+	const changed = `{"v":1,"daemon":true,"ports":[{"port":587,"name":"submission"}]}`
+	status, out = postShip(t, u, token,
+		[]shipPart{metaPartCaps(t, "recap001", "binary", changed), {name: "linux-arm64", body: payload}})
+	if status != http.StatusConflict {
+		t.Fatalf("re-ship with different capabilities = %d %v, want 409", status, out)
+	}
+	if msg := str(t, out, "error"); !strings.Contains(msg, "capabilities") || !strings.Contains(msg, "immutable") {
+		t.Fatalf("conflict error = %q, want it to name capabilities and immutability", msg)
+	}
+
+	// Same bytes, no block at all: also a 409 — dropping a declaration is as
+	// much a change of what the version means as adding one.
+	status, out = postShip(t, u, token,
+		[]shipPart{metaPart(t, "recap001", "binary"), {name: "linux-arm64", body: payload}})
+	if status != http.StatusConflict {
+		t.Fatalf("re-ship with the block removed = %d %v, want 409", status, out)
+	}
+
+	// And the stored block is still the FIRST one: no refused re-ship ever
+	// rewrote it.
+	m, err := release.GetManifest(context.Background(), fx.rel, release.OpsAccount, "keymail", "recap001")
+	if err != nil {
+		t.Fatalf("manifest: %v", err)
+	}
+	if m.Capabilities == nil || len(m.Capabilities.Ports) != 1 || m.Capabilities.Ports[0].Port != 25 {
+		t.Fatalf("stored capabilities = %+v, want the first block (port 25)", m.Capabilities)
+	}
+
+	// The genuinely identical re-ship is still the idempotent 200.
+	status, out = postShip(t, u, token,
+		[]shipPart{metaPartCaps(t, "recap001", "binary", first), {name: "linux-arm64", body: payload}})
+	if status != http.StatusOK {
+		t.Fatalf("identical re-ship = %d %v, want 200", status, out)
+	}
+
+	// The mirror case: a version shipped with NO block cannot grow one.
+	status, out = postShip(t, u, token,
+		[]shipPart{metaPart(t, "recap002", "binary"), {name: "linux-arm64", body: payload}})
+	if status != http.StatusCreated {
+		t.Fatalf("plain ship = %d %v", status, out)
+	}
+	status, out = postShip(t, u, token,
+		[]shipPart{metaPartCaps(t, "recap002", "binary", first), {name: "linux-arm64", body: payload}})
+	if status != http.StatusConflict {
+		t.Fatalf("re-ship that ADDS capabilities = %d %v, want 409", status, out)
+	}
+}
+
+// TestShipCapabilitiesMatchComparesEncodingsNotStructs pins WHY the 409's
+// comparison is done on canonical JSON: caps.Set carries an unexported notes
+// slice, so a Set decoded from a block containing an unknown-but-tolerated
+// field is neither ==-comparable nor reflect.DeepEqual-equal to the same
+// capabilities expressed without it — even though the two mean identically
+// the same thing and marshal to identically the same manifest bytes. A
+// struct comparison here would 409 an honest, idempotent re-ship.
+func TestShipCapabilitiesMatchComparesEncodingsNotStructs(t *testing.T) {
+	decode := func(s string) *caps.Set {
+		t.Helper()
+		var set *caps.Set
+		if err := json.Unmarshal([]byte(s), &set); err != nil {
+			t.Fatalf("decode %s: %v", s, err)
+		}
+		return set
+	}
+	withNote := decode(`{"v":1,"data":{"replicate":"platform","dbs":["console.db"],"future":7}}`)
+	plain := decode(`{"v":1,"data":{"replicate":"platform","dbs":["console.db"]}}`)
+
+	if len(withNote.Notes()) == 0 {
+		t.Fatal("fixture no longer produces a note — this test is not testing what it claims")
+	}
+	if reflect.DeepEqual(withNote, plain) {
+		t.Fatal("the two Sets are DeepEqual — the unexported notes hazard is gone and this test can be simplified")
+	}
+	if !shipCapabilitiesMatch(withNote, plain) {
+		t.Fatal("shipCapabilitiesMatch called two blocks that reach the manifest as identical bytes different — an honest re-ship would 409")
+	}
+	// List ORDER is significant, and that is the documented, deliberate
+	// behaviour: the question under immutability is "is this the same
+	// declaration", and sorting here would let this function decide that two
+	// manifests an operator can see differ are the same release. Pinned so a
+	// future "helpful" sort is a red test rather than a silent loosening.
+	if shipCapabilitiesMatch(
+		decode(`{"v":1,"ports":[{"port":25},{"port":587}]}`),
+		decode(`{"v":1,"ports":[{"port":587},{"port":25}]}`)) {
+		t.Fatal("reordered ports matched — the comparison must stay order-sensitive")
+	}
+	if !shipCapabilitiesMatch(nil, nil) {
+		t.Fatal("two capability-free manifests must match")
+	}
+	if shipCapabilitiesMatch(nil, plain) || shipCapabilitiesMatch(plain, nil) {
+		t.Fatal("nil and a declared block must not match — adding or removing a block changes the version")
+	}
+}
+
+// TestAPIShipEchoesTheStoredCapabilityBlock is the server half of the removal
+// signal (2026-08-03 review, I3). A console built before `capabilities`
+// existed ignores the unknown key — Go's decoder does that by default — stores
+// a manifest that declares NOTHING, and answers 201; on a box, a manifest that
+// resolves and declares nothing is the REMOVAL instruction, so the drop-ins go
+// and :25 comes off a running mail server. The echo is what lets a client tell
+// the two consoles apart before it promotes anything: this console says back
+// what it stored.
+//
+// Both success paths carry it — the 201 that wrote bytes and the 200 that
+// matched an identical version already on record — because a re-ship is
+// exactly as capable of being answered by an old console as a first ship.
+func TestAPIShipEchoesTheStoredCapabilityBlock(t *testing.T) {
+	fx := newConsoleFixture(t)
+	if _, err := fx.st.CreateAppIn(OpsAccountID, "keymail", "paul@keymail.dev", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	token := cliToken(t, fx, "paul@keymail.dev", "code-ship-echo")
+	payload := randomBytes(t, 128)
+	const block = `{"v":1,"daemon":true,"ports":[{"port":25,"name":"mx"}],"host_role":true}`
+
+	parts := func() []shipPart {
+		return []shipPart{metaPartCaps(t, "echo0001", "binary", block), {name: "linux-arm64", body: payload}}
+	}
+	status, out := postShip(t, fx.ts.URL+"/api/cli/apps/bab/keymail/releases", token, parts())
+	if status != http.StatusCreated {
+		t.Fatalf("ship with capabilities = %d %v", status, out)
+	}
+	want := map[string]any{
+		"v": float64(1), "daemon": true, "host_role": true,
+		"ports": []any{map[string]any{"port": float64(25), "name": "mx"}},
+	}
+	got, _ := out["capabilities"].(map[string]any)
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("201 ship echoed capabilities %v, want %v", out["capabilities"], want)
+	}
+
+	// The identical re-ship: 200, nothing written, and the block STILL echoed —
+	// read back from the stored manifest this time.
+	status, out = postShip(t, fx.ts.URL+"/api/cli/apps/bab/keymail/releases", token, parts())
+	if status != http.StatusOK {
+		t.Fatalf("identical re-ship = %d %v, want 200", status, out)
+	}
+	got, _ = out["capabilities"].(map[string]any)
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("200 re-ship echoed capabilities %v, want %v", out["capabilities"], want)
+	}
+}
+
+// TestAPIShipOmitsTheEchoWhenNothingIsDeclared: a version with no capability
+// block carries no "capabilities" key at all, so the response bytes for every
+// ship the fleet does today are byte-for-byte what they were. Absence is also
+// the honest answer — there is no stored block to echo — and it is what the
+// client keys its refusal off, so a key present-but-null here would defeat the
+// whole check.
+func TestAPIShipOmitsTheEchoWhenNothingIsDeclared(t *testing.T) {
+	fx := newConsoleFixture(t)
+	if _, err := fx.st.CreateAppIn(OpsAccountID, "titogo", "paul@keymail.dev", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	token := cliToken(t, fx, "paul@keymail.dev", "code-ship-noecho")
+	status, out := postShip(t, fx.ts.URL+"/api/cli/apps/bab/titogo/releases", token,
+		[]shipPart{metaPart(t, "echo0002", "binary"), {name: "linux-arm64", body: randomBytes(t, 64)}})
+	if status != http.StatusCreated {
+		t.Fatalf("ship = %d %v", status, out)
+	}
+	if _, ok := out["capabilities"]; ok {
+		t.Fatalf("a capability-free ship echoed a capabilities key: %v", out)
 	}
 }
 

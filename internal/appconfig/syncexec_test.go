@@ -1508,3 +1508,123 @@ func TestSyncExecFetchFailureLeavesOtherGroupsConverging(t *testing.T) {
 		t.Fatalf("bounced = %v, want exactly [hostb] — appa's route left untouched, appb's route converged", bounced)
 	}
 }
+
+// TestExecConfigApps pins the set the agent's fast generation loop polls:
+// exactly the apps SyncExec could deliver config to, by route SHAPE — and
+// nothing else. The opt-in half of the TCP-addr case is deliberately NOT
+// consulted here (that would cost a bucket read per app, the very thing the
+// fast loop exists to avoid), so an un-opted addr route is in this list;
+// see ExecConfigApps' doc comment.
+func TestExecConfigApps(t *testing.T) {
+	routes := []registry.Route{
+		// In: the socket-exec shape, unconditionally syncable.
+		{Host: "sock.example.com", Kind: "instance", App: "eleven", Account: "bab",
+			Status: "ready", Socket: "/run/carlos/sock.sock"},
+		// In: the TCP-addr shape (issue #18), opt-in unknown and unread.
+		{Host: "addr.example.com", Kind: "instance", App: "titogo", Account: "zed",
+			Status: "ready", Addr: "127.0.0.1:9000"},
+		// In, and deduped with sock.example.com: one app, two routes, one
+		// generation object between them.
+		{Host: "sock2.example.com", Kind: "instance", App: "eleven", Account: "bab",
+			Status: "", Socket: "/run/carlos/sock2.sock"},
+		// In under release.OpsAccount: a route whose Account is unusable as
+		// a bucket segment reads as the ops account everywhere else, and
+		// must here too or the loop watches a key nothing writes.
+		{Host: "legacy.example.com", Kind: "instance", App: "kass", Account: "",
+			Status: "ready", Socket: "/run/carlos/legacy.sock"},
+		// Out: unit-backed routes belong to the root adopt path.
+		{Host: "unit.example.com", Kind: "instance", App: "unitapp", Account: "bab",
+			Status: "ready", Socket: "/run/carlos/unit.sock", Backing: registry.BackingUnit},
+		// Out: platform routes are not app config.
+		{Host: "plat.example.com", Kind: "instance", App: "platapp", Account: "bab",
+			Status: "ready", Socket: "/run/carlos/plat.sock", Platform: true},
+		// Out: a draining route is on its way out; nothing to converge.
+		{Host: "drain.example.com", Kind: "instance", App: "drainapp", Account: "bab",
+			Status: "draining", Socket: "/run/carlos/drain.sock"},
+		// Out: no app means no config manifest to key on.
+		{Host: "noapp.example.com", Kind: "instance", App: "", Account: "bab",
+			Status: "ready", Socket: "/run/carlos/noapp.sock"},
+		// Out: neither socket nor addr — no upstream either predicate matches.
+		{Host: "bare.example.com", Kind: "instance", App: "bareapp", Account: "bab",
+			Status: "ready"},
+		// Out: not an instance route at all.
+		{Host: "proxy.example.com", Kind: "proxy", App: "proxyapp", Account: "bab",
+			Status: "ready", Socket: "/run/carlos/proxy.sock"},
+	}
+	got := ExecConfigApps(routes)
+	want := [][2]string{
+		{"bab", "eleven"},
+		{"bab", "kass"},
+		{"zed", "titogo"},
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("ExecConfigApps = %v, want %v (distinct, sorted by account then app)", got, want)
+	}
+}
+
+func TestExecConfigAppsNoRoutes(t *testing.T) {
+	if got := ExecConfigApps(nil); len(got) != 0 {
+		t.Fatalf("ExecConfigApps(nil) = %v, want empty", got)
+	}
+}
+
+// TestUnitConfigApps is TestExecConfigApps' mirror for the other half of the
+// fast loop's poll set: the apps whose config only the ROOT adopt pass can
+// deliver. Same fixture shapes, opposite inclusion on Backing — and the
+// both-shapes app below is the case that matters most, because an app can
+// hold a socket-exec route and a unit route at once and must appear in BOTH
+// functions' outputs (the loop then syncs exec in-process AND asks for a
+// root pass off one generation read).
+func TestUnitConfigApps(t *testing.T) {
+	routes := []registry.Route{
+		// In: the carlos-app@ unit shape the root adopt pass renders.
+		{Host: "unit.example.com", Kind: "instance", App: "unitapp", Account: "bab",
+			Status: "ready", Socket: "/run/carlos/unit.sock", Backing: registry.BackingUnit},
+		// In, and deduped: one app, two unit routes, one generation object.
+		{Host: "unit2.example.com", Kind: "instance", App: "unitapp", Account: "bab",
+			Status: "", Socket: "/run/carlos/unit2.sock", Backing: registry.BackingUnit},
+		// In under release.OpsAccount, exactly as ExecConfigApps resolves it.
+		{Host: "legacy.example.com", Kind: "instance", App: "kass", Account: "",
+			Status: "ready", Socket: "/run/carlos/legacy.sock", Backing: registry.BackingUnit},
+		// In BOTH sets: this app's unit route is here, its exec route is in
+		// ExecConfigApps (asserted below).
+		{Host: "mixed-unit.example.com", Kind: "instance", App: "mixed", Account: "zed",
+			Status: "ready", Socket: "/run/carlos/mixed-unit.sock", Backing: registry.BackingUnit},
+		{Host: "mixed-exec.example.com", Kind: "instance", App: "mixed", Account: "zed",
+			Status: "ready", Socket: "/run/carlos/mixed-exec.sock"},
+		// Out: exec-backed only — the agent delivers this one itself.
+		{Host: "sock.example.com", Kind: "instance", App: "eleven", Account: "bab",
+			Status: "ready", Socket: "/run/carlos/sock.sock"},
+		// Out: platform routes are not app config.
+		{Host: "plat.example.com", Kind: "instance", App: "platapp", Account: "bab",
+			Status: "ready", Socket: "/run/carlos/plat.sock", Platform: true,
+			Backing: registry.BackingUnit},
+		// Out: a draining route is on its way out; nothing to converge.
+		{Host: "drain.example.com", Kind: "instance", App: "drainapp", Account: "bab",
+			Status: "draining", Socket: "/run/carlos/drain.sock", Backing: registry.BackingUnit},
+		// Out: no app means no config manifest to key on.
+		{Host: "noapp.example.com", Kind: "instance", App: "", Account: "bab",
+			Status: "ready", Socket: "/run/carlos/noapp.sock", Backing: registry.BackingUnit},
+		// Out: not an instance route at all.
+		{Host: "proxy.example.com", Kind: "proxy", App: "proxyapp", Account: "bab",
+			Status: "ready", Socket: "/run/carlos/proxy.sock", Backing: registry.BackingUnit},
+	}
+	got := UnitConfigApps(routes)
+	want := [][2]string{
+		{"bab", "kass"},
+		{"bab", "unitapp"},
+		{"zed", "mixed"},
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("UnitConfigApps = %v, want %v (distinct, sorted by account then app)", got, want)
+	}
+	if gotExec := ExecConfigApps(routes); !slices.Contains(gotExec, [2]string{"zed", "mixed"}) {
+		t.Fatalf("ExecConfigApps = %v, want it to also hold {zed mixed} — an app with both route shapes is in both sets", gotExec)
+	}
+}
+
+func TestUnitConfigAppsNoRoutes(t *testing.T) {
+	if got := UnitConfigApps(nil); len(got) != 0 {
+		t.Fatalf("UnitConfigApps(nil) = %v, want empty", got)
+	}
+}

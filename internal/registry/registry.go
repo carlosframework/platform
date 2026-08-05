@@ -12,6 +12,7 @@ package registry
 import (
 	"database/sql"
 	"fmt"
+	"regexp"
 	"strings"
 	"time"
 
@@ -68,6 +69,30 @@ type Route struct {
 	// that survivable rather than silent, but a column the reconciler
 	// rebuilds is not one this verb should be handing an operator.
 	Environment string
+	// Tunnel is the name of the reverse channel backing this route at the
+	// edge ("" = not tunnel-backed — routed to a Socket/Addr upstream as
+	// today). Written only by SetTunnel / carlos route -tunnel; Upsert
+	// preserves non-empty values — see Environment's comment for why.
+	Tunnel string
+
+	// Caps is the OPERATOR-granted capability tokens for this route ON THIS
+	// BOX: comma-separated and canonically sorted, so "port:25,host-role"
+	// normalises to "host-role,port:25" (the vocabulary and the formatter are
+	// internal/caps' Grants — this column's only reader and writer). Default
+	// '' = nothing granted = today's behaviour for every row already on every
+	// box.
+	//
+	// Written ONLY by SetCaps, behind `carlos route -grant/-revoke`. A
+	// manifest DECLARES `ports`/`host_role`; nothing materializes until an
+	// operator has granted it here, on this box — which is the whole point of
+	// the column living in the registry, where no tenant can write (see
+	// docs/superpowers/specs/2026-08-03-app-capabilities-design.md §2, §7).
+	// Upsert preserves a non-empty existing value for the same reason it
+	// preserves Environment; see its doc comment.
+	//
+	// Deliberately NOT in Fingerprint(): grants change unit shape, not
+	// routing, and the edge has no reason to reload for one.
+	Caps string
 
 	Hibernate   bool
 	Canary      bool
@@ -86,6 +111,34 @@ type Route struct {
 	// auto-removed by reconciliation; custom domains are operator/owner
 	// property and never touched.
 	Platform bool
+	// Provisioned marks a route the instance-provisioning reconcile pass
+	// (internal/provision) minted from a bucket instance record. Only
+	// provisioned routes are ever auto-removed by that pass — the same
+	// authority rule Platform carries for the domains pass, kept as a
+	// SEPARATE flag because Platform means "alias to another route's
+	// upstream" to three consumers (config sync, upstream picking, apex
+	// candidacy) and a provisioned instance is the opposite: it owns a
+	// process.
+	//
+	// Because it carries AUTHORITY, false is not a value a full-row Upsert
+	// may impose: `carlos add` on a provisioned host would otherwise revoke
+	// the pass's removal right permanently (the environment precedent, with
+	// worse stakes — see Upsert). Upsert preserves an existing true; the
+	// only clear is the row's own deletion, which is what the removal phase
+	// does anyway.
+	Provisioned bool
+	// Seed is the app's first-boot init argv as a JSON array (e.g.
+	// ["seed"]), materialized from the app's instances.json by the
+	// provision pass; "" = no seed. Run by the activator only on a wake
+	// where restore-on-miss found no replica (backend_exec.go).
+	//
+	// Same preservation rule as Provisioned and for the same reason: a
+	// full-row Upsert from a caller that knows nothing about seeding must
+	// not erase one, so Upsert keeps a non-empty existing value and SetSeed
+	// (the provision pass's narrow converge) is the only door that clears
+	// it — which it must be able to do, for a manifest whose seed was
+	// removed.
+	Seed string
 	// DNSStatus is the last DNS health verdict for this host: "pointing"
 	// (resolves to a deployment edge IP), "elsewhere", or "" — unknown, the
 	// honest answer for a resolver failure, never a guess.
@@ -106,6 +159,26 @@ type Route struct {
 // rather than an exec child of the agent. The empty string stays the exec
 // default so pre-existing rows keep today's behavior byte-identical.
 const BackingUnit = "unit"
+
+// tunnelNameRe: lowercase letters, digits and hyphens, 1-32 characters — the
+// same shape as appconfig.ValidEnvironmentName, for the same reason: this
+// name travels through a CLI argument an operator types by hand, and later
+// work in the remote-host-agent feature (issue #53) matches it against a
+// dialed-in tunnel identity and may build keys from it — a permissive shape
+// (path separators, spaces, "..") would let a bad value reach the column
+// verbatim with nothing downstream able to retroactively fix it.
+var tunnelNameRe = regexp.MustCompile(`^[a-z0-9-]{1,32}$`)
+
+// ValidTunnelName reports whether name is usable as a route's Tunnel
+// binding. "" is refused as a NAME here — it is how callers ask for "no
+// tunnel" (Route.Tunnel's zero value), never a tunnel to bind to; the CLI's
+// "-tunnel -" clear sentinel resolves to "" before this is ever called on
+// it, the same way -environment's envClear does for ValidEnvironmentName.
+// Lives here rather than in a CLI or edge package because Tunnel is this
+// package's column — same precedent as BackingUnit above it.
+func ValidTunnelName(name string) bool {
+	return tunnelNameRe.MatchString(name)
+}
 
 func Open(path string) (*Registry, error) {
 	d, err := sql.Open("sqlite", path)
@@ -179,6 +252,10 @@ CREATE TABLE IF NOT EXISTS routes (
 		`ALTER TABLE routes ADD COLUMN cert_expires_at INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE routes ADD COLUMN account TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE routes ADD COLUMN environment TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE routes ADD COLUMN caps TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE routes ADD COLUMN tunnel TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE routes ADD COLUMN provisioned INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE routes ADD COLUMN seed TEXT NOT NULL DEFAULT ''`,
 	} {
 		if _, err := r.sql.Exec(stmt); err != nil && !strings.Contains(err.Error(), "duplicate column") {
 			return err
@@ -341,23 +418,31 @@ func (r *Registry) Accounts() ([]Account, error) {
 	return out, rows.Err()
 }
 
+// routeCols is the column list every route read and the one route write
+// share — 29 names, in this exact order. scanRoute's destinations, Upsert's
+// placeholder row and Upsert's argument list all count from here: adding a
+// column means adding it in FOUR places, and a miscount is a silent column
+// shift rather than an error (TestUpsertRoundTripsAllColumns is what catches
+// one).
 const routeCols = `host, slug, kind, socket, addr, status, last_error, db_path,
 version, prev_version, app, pool, region, channel, hibernate, canary,
 replication, next_due, backing, status_named, platform, dns_status,
-dns_checked_at, cert_expires_at, account, environment, created_at`
+dns_checked_at, cert_expires_at, account, environment, caps, tunnel,
+provisioned, seed, created_at`
 
 func scanRoute(scan func(...any) error) (Route, error) {
 	var t Route
-	var hib, can, sn, plat int
+	var hib, can, sn, plat, prov int
 	err := scan(&t.Host, &t.Slug, &t.Kind, &t.Socket, &t.Addr, &t.Status,
 		&t.LastError, &t.DBPath, &t.Version, &t.PrevVersion, &t.App, &t.Pool,
 		&t.Region, &t.Channel, &hib, &can, &t.Replication, &t.NextDue, &t.Backing,
 		&sn, &plat, &t.DNSStatus, &t.DNSCheckedAt, &t.CertExpiresAt, &t.Account,
-		&t.Environment, &t.CreatedAt)
+		&t.Environment, &t.Caps, &t.Tunnel, &prov, &t.Seed, &t.CreatedAt)
 	t.Hibernate = hib != 0
 	t.Canary = can != 0
 	t.StatusNamed = sn != 0
 	t.Platform = plat != 0
+	t.Provisioned = prov != 0
 	return t, err
 }
 
@@ -413,17 +498,32 @@ func (r *Registry) Delete(host string) error {
 	return err
 }
 
-// Upsert inserts or updates a route by host. One column is deliberately not
-// a plain overwrite: `environment` keeps the existing row's value when the
-// incoming Route carries the zero value (2026-08-02 review, IMPORTANT 3).
-// Every full-row Upsert caller — `carlos add` and the domains reconciler's
-// two mint paths — builds its Route without knowing anything about
-// environment bindings, so a plain excluded.environment silently unbound a
-// route on any re-add or re-mint, and the next config sync then rendered the
-// default bundle over that route's env file and restarted its unit. An
-// explicit non-empty value still wins, and clearing goes through
-// SetEnvironment (what `carlos route -environment -` calls), which is the
-// only place a clear is ever intended.
+// Upsert inserts or updates a route by host. Five columns are deliberately
+// not plain overwrites — `environment`, `caps`, `tunnel`, `provisioned` and
+// `seed` all keep the existing row's value when the incoming Route carries
+// the zero one.
+//
+// The reason is the same for all five, and it is structural: a full-row
+// Upsert caller (`carlos add`, the domains reconciler's two mint paths, the
+// provision pass's mint) builds its Route from what IT knows, and none of
+// them knows about the columns another feature owns. `environment` was the
+// first to be caught (2026-08-02 review, IMPORTANT 3): a plain
+// excluded.environment silently unbound a route on any re-add or re-mint,
+// and the next config sync rendered the default bundle over its env file and
+// restarted its unit. `caps` is the same shape with a worse blast radius —
+// a plain excluded.caps would silently REVOKE an operator's `port:25` the
+// next time `carlos add` re-ran or the reconciler re-minted the row, hours
+// later, when the converge pass next ran. `provisioned` and `seed` raise
+// the stakes again: `carlos add` on a provisioned host would write
+// provisioned=0, and the reconcile pass would then lose removal authority
+// over that route FOREVER — deleting the bucket record could no longer
+// retire it, and only a human noticing would.
+//
+// An explicit non-zero value still wins in every case; clearing keeps
+// exactly one door per column, none of which goes through Upsert:
+// SetEnvironment (`carlos route -environment -`), SetCaps (`carlos route
+// -revoke`), SetTunnel (`carlos route -tunnel -`), SetSeed, and for
+// `provisioned` the row's own deletion.
 func (r *Registry) Upsert(t Route) error {
 	if t.CreatedAt == 0 {
 		t.CreatedAt = time.Now().Unix()
@@ -442,7 +542,7 @@ func (r *Registry) Upsert(t Route) error {
 	}
 	_, err := r.sql.Exec(`
 INSERT INTO routes (`+routeCols+`)
-VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 ON CONFLICT(host) DO UPDATE SET
   slug=excluded.slug, kind=excluded.kind, socket=excluded.socket,
   addr=excluded.addr, status=excluded.status, last_error=excluded.last_error,
@@ -455,12 +555,17 @@ ON CONFLICT(host) DO UPDATE SET
   platform=excluded.platform, dns_status=excluded.dns_status,
   dns_checked_at=excluded.dns_checked_at,
   cert_expires_at=excluded.cert_expires_at, account=excluded.account,
-  environment=CASE WHEN excluded.environment = '' THEN routes.environment ELSE excluded.environment END`,
+  environment=CASE WHEN excluded.environment = '' THEN routes.environment ELSE excluded.environment END,
+  caps=CASE WHEN excluded.caps = '' THEN routes.caps ELSE excluded.caps END,
+  tunnel=CASE WHEN excluded.tunnel = '' THEN routes.tunnel ELSE excluded.tunnel END,
+  provisioned=CASE WHEN excluded.provisioned = 0 THEN routes.provisioned ELSE excluded.provisioned END,
+  seed=CASE WHEN excluded.seed = '' THEN routes.seed ELSE excluded.seed END`,
 		t.Host, t.Slug, t.Kind, t.Socket, t.Addr, t.Status, t.LastError,
 		t.DBPath, t.Version, t.PrevVersion, t.App, t.Pool, t.Region, t.Channel,
 		b2i(t.Hibernate), b2i(t.Canary), t.Replication, t.NextDue, t.Backing,
 		b2i(t.StatusNamed), b2i(t.Platform), t.DNSStatus, t.DNSCheckedAt,
-		t.CertExpiresAt, t.Account, t.Environment, t.CreatedAt)
+		t.CertExpiresAt, t.Account, t.Environment, t.Caps, t.Tunnel,
+		b2i(t.Provisioned), t.Seed, t.CreatedAt)
 	return err
 }
 
@@ -481,6 +586,134 @@ func (r *Registry) SetAccount(host, account string) error {
 // is the one setter a human types a hostname into directly.
 func (r *Registry) SetChannel(host, channel string) error {
 	res, err := r.sql.Exec(`UPDATE routes SET channel = ? WHERE host = ?`, channel, host)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return fmt.Errorf("no route for host %q", host)
+	}
+	return nil
+}
+
+// SetCaps writes a route's operator-granted capability tokens — the ONLY
+// writer of that column, and deliberately the only one: `carlos route
+// -grant/-revoke` is the operator's door to a transfer of box authority, and
+// a second writer (a full-row Upsert, a reconcile pass) would be a way for a
+// grant to appear or disappear without anyone typing it. Callers pass the
+// canonical value caps.Grant/caps.Revoke returned; this setter validates
+// nothing, exactly as SetChannel validates no channel name — the rails live
+// at the door.
+//
+// Same contract and same rationale as SetChannel: a narrow UPDATE (so it
+// cannot clobber a concurrent SetVersions or SetNextDue), and an error when
+// no row matched, because a human types a hostname into this one directly
+// and a silent no-op on a typo would be worse than a refusal.
+//
+// The write is a compare-and-swap on the column's prior value, because the
+// caller computed `to` FROM `from`: two operators racing this door (or one
+// racing a slow shell) would otherwise merge stale reads — B's grant built on
+// a read taken before A's revoke would silently re-assert the very token A
+// just removed, on the column that hands out :25 and the box's IAM role. A
+// lost race is a refusal that names the current value; the operator re-runs
+// against reality.
+func (r *Registry) SetCaps(host, from, to string) error {
+	res, err := r.sql.Exec(`UPDATE routes SET caps = ? WHERE host = ? AND caps = ?`, to, host, from)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		var cur string
+		serr := r.sql.QueryRow(`SELECT caps FROM routes WHERE host = ?`, host).Scan(&cur)
+		if serr == sql.ErrNoRows {
+			return fmt.Errorf("no route for host %q", host)
+		}
+		if serr != nil {
+			return serr
+		}
+		return fmt.Errorf("grants for %q changed underneath this command (now %q) — re-run it", host, capsOrNone(cur))
+	}
+	return nil
+}
+
+// capsOrNone renders a caps column value for an error message — "none"
+// rather than "" so a lost race against a revoke reads as an answer.
+func capsOrNone(caps string) string {
+	if caps == "" {
+		return "none"
+	}
+	return caps
+}
+
+// SetDBPath stamps a route's database path narrowly. The converge pass uses
+// it to teach ops.FleetDBs (the box-wide litestream unit's config generator)
+// where a `data.replicate: platform` app's databases actually live, instead
+// of depending on an operator having remembered `-db` at `carlos add` — the
+// manifest names the database FILES, the platform knows the state directory,
+// and this is where the two meet.
+//
+// Errors on an unmatched host, like SetChannel and SetCaps: the caller is a
+// pass that has just read the row, so "the row is gone" is a race worth
+// reporting rather than swallowing.
+//
+// Compare-and-swap on the column's prior value, the same shape and the same
+// reason as SetCaps: the caller decided to write `to` BECAUSE it read `from`
+// — the whole stamp rule is "only when it differs, and only over a value this
+// pass recognises". An hourly root pass racing an operator's `carlos add -db`
+// (or a second box's pass against a shared registry) would otherwise overwrite
+// a path nobody has looked at, and the column decides which file the box-wide
+// replicator streams. A lost race is a refusal naming the current value, and
+// the next pass re-decides against reality.
+func (r *Registry) SetDBPath(host, from, to string) error {
+	res, err := r.sql.Exec(`UPDATE routes SET db_path = ? WHERE host = ? AND db_path = ?`, to, host, from)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		var cur string
+		serr := r.sql.QueryRow(`SELECT db_path FROM routes WHERE host = ?`, host).Scan(&cur)
+		if serr == sql.ErrNoRows {
+			return fmt.Errorf("no route for host %q", host)
+		}
+		if serr != nil {
+			return serr
+		}
+		return fmt.Errorf("db_path for %q changed underneath this pass (now %q) — leaving it alone; the next pass decides against the new value", host, cur)
+	}
+	return nil
+}
+
+// SetBacking stamps who owns a route's process: "" (an exec child of the
+// agent) or BackingUnit (a carlos-app@<host> systemd unit). It is the door
+// the app-capabilities migration (design §5b, §5c) needs and did not have:
+// backing could be chosen at `carlos add` and never changed afterwards, so
+// the reversible cutover — stop the hand-provisioned unit, copy the data,
+// stamp the row, let the adopt pass converge it — had no way to stamp, and
+// the reverse move no way to undo.
+//
+// Narrow UPDATE with an error on an unmatched host, like SetChannel and
+// SetCaps: a human types the hostname into this one directly, and a silent
+// no-op on a typo would be worse than a refusal. It validates nothing — the
+// value rail and the row-ownership rails live at the door in cli.go, exactly
+// as they do for the caps column.
+//
+// Deliberately NOT a compare-and-swap. Backing is not a set an operator
+// merges into (SetCaps's case) and not a value an hourly pass rewrites
+// (SetDBPath's): it is one operator, at one step of a documented migration,
+// naming the value they want.
+func (r *Registry) SetBacking(host, backing string) error {
+	res, err := r.sql.Exec(`UPDATE routes SET backing = ? WHERE host = ?`, backing, host)
 	if err != nil {
 		return err
 	}
@@ -549,6 +782,28 @@ func (r *Registry) SetChannels(hosts []string, channel string) error {
 // this function itself has no notion of "clear" beyond writing "".
 func (r *Registry) SetEnvironment(host, env string) error {
 	res, err := r.sql.Exec(`UPDATE routes SET environment = ? WHERE host = ?`, env, host)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return fmt.Errorf("no route for host %q", host)
+	}
+	return nil
+}
+
+// SetTunnel repoints a route's reverse-channel binding as a narrow UPDATE —
+// same rationale and same "error on an unmatched host" contract as
+// SetEnvironment (a human types a hostname into `carlos route -tunnel`
+// directly, and a silent no-op on a typo would be worse than a refusal).
+// tunnel == "" clears the binding back to a Socket/Addr-routed upstream; the
+// CLI's "-tunnel -" sentinel resolves to that before calling here, so this
+// function itself has no notion of "clear" beyond writing "".
+func (r *Registry) SetTunnel(host, tunnel string) error {
+	res, err := r.sql.Exec(`UPDATE routes SET tunnel = ? WHERE host = ?`, tunnel, host)
 	if err != nil {
 		return err
 	}
@@ -687,6 +942,27 @@ func (r *Registry) SetNextDue(host string, due int64) error {
 	return err
 }
 
+// SetSeed stamps a route's first-boot init argv as a narrow UPDATE — same
+// rationale as SetAccount (a read-modify-write Upsert racing a deploy's
+// SetVersions or the activator's SetNextDue would clobber it). Unlike
+// SetAccount it errors when no row matched (the SetChannel contract): the
+// instance-provisioning reconcile pass re-stamps this every tick and must
+// notice a row that vanished under it rather than silently doing nothing.
+func (r *Registry) SetSeed(host, seed string) error {
+	res, err := r.sql.Exec(`UPDATE routes SET seed = ? WHERE host = ?`, seed, host)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return fmt.Errorf("no route for host %q", host)
+	}
+	return nil
+}
+
 // DueInstances returns hibernatable instance routes whose next_due has
 // arrived (0 means no schedule and never matches).
 func (r *Registry) DueInstances(now int64) ([]Route, error) {
@@ -711,6 +987,15 @@ WHERE kind = 'instance' AND next_due > 0 AND next_due <= ? ORDER BY host`, now)
 // edge's cheap change poll. It must change on any row insert/delete and on
 // the column writes reloads care about; it must see other processes' commits
 // (fresh connection, same WAL-snapshot quirk as List).
+//
+// Text columns contribute their LENGTH under a per-column weight, so a rewrite
+// to a DIFFERENT value of the SAME length (channel canary/1 -> canary/2,
+// tunnel pi-box -> hq-box) is invisible to this poll. That is a deliberate
+// cost of keeping it a single cheap aggregate: an operator's `carlos route`
+// runs beside an edge they can SIGHUP, and every same-length rewrite reaches
+// the fleet on the next reload for any other reason. Weights (3,5,7,11,13…)
+// keep DIFFERENT columns from cancelling each other out, which is the failure
+// that would actually hide a change forever.
 func (r *Registry) Fingerprint() (string, error) {
 	db, err := sql.Open("sqlite", r.path)
 	if err != nil {
@@ -725,7 +1010,7 @@ func (r *Registry) Fingerprint() (string, error) {
 SELECT COUNT(*) || ':' || COALESCE(MAX(rowid),0) || ':' ||
        COALESCE(SUM(rowid*17 + LENGTH(status)*3 + LENGTH(socket) + LENGTH(addr)
                  + LENGTH(version)*5 + hibernate*7 + LENGTH(channel)
-                 + LENGTH(backing)*11),0)
+                 + LENGTH(backing)*11 + LENGTH(tunnel)*13),0)
 FROM routes`).Scan(&fp)
 	return fp, err
 }

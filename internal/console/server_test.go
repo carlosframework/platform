@@ -1161,6 +1161,133 @@ func TestFleetKeylessReadable(t *testing.T) {
 	}
 }
 
+// seedHostBoxes writes one fresh and one long-dark box snapshot, both
+// carrying a private Metrics block, and publishes the merged feed over them —
+// the exact pair /fleet's Hosts detail has to tell apart.
+func seedHostBoxes(t *testing.T, fx *consoleFixture) {
+	t.Helper()
+	ctx := context.Background()
+	now := time.Now()
+	for _, b := range []status.Box{
+		{
+			GeneratedAt: now, Label: "ada-stargazing", Region: "eu-west-1",
+			Metrics: &status.BoxMetrics{
+				MemTotalBytes: pi64(2 << 30), MemAvailBytes: pi64(1 << 30),
+				Load1: p(0.42), DiskFreeBytes: pi64(5 << 30),
+				Release: "abc1234", Tunnel: "connected",
+			},
+		},
+		{
+			GeneratedAt: now.Add(-time.Hour), Label: "grace-kayaking", Region: "eu-west-2",
+			Metrics: &status.BoxMetrics{
+				MemTotalBytes: pi64(9 << 30), MemAvailBytes: pi64(7 << 30),
+				Load1: p(8.25), DiskFreeBytes: pi64(3 << 30),
+				Release: "beefcaf", Tunnel: "connected",
+			},
+		},
+	} {
+		if err := status.WriteBox(ctx, fx.rel, b); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f, err := status.BuildFleet(ctx, fx.rel, nil, now, status.SnapshotPeriod)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := status.PublishFleet(ctx, fx.rel, f); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestFleetHostsDetailSuppressesStaleMetrics is Task 7's core rule, on the one
+// surface allowed to render raw numbers at all: the operator fleet page shows
+// a live host's release, tunnel state, memory, load and free disk — and shows
+// an unreachable host as unreachable, with how long it has been dark and NOT
+// ONE of its last happy numbers. A dead box's final reading rendered as a
+// current figure is the failure this whole task exists to prevent.
+func TestFleetHostsDetailSuppressesStaleMetrics(t *testing.T) {
+	fx := newConsoleFixture(t)
+	seedHostBoxes(t, fx)
+	c := signInPaul(t, fx)
+	if err := fx.st.SetOperator("paul@keymail.dev", true); err != nil {
+		t.Fatal(err)
+	}
+	code, _, body := get(t, c, fx.ts.URL+"/fleet")
+	if code != 200 {
+		t.Fatalf("/fleet = %d: %s", code, body)
+	}
+	for _, want := range []string{
+		"Hosts", "ada-stargazing", "abc1234", "connected",
+		"1.0 GB", "2.0 GB", "0.42", "5.0 GB", // the fresh box's raw readings
+		"grace-kayaking", "unreachable",
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("/fleet hosts detail missing %q in:\n%s", want, body)
+		}
+	}
+	for _, leaked := range []string{"beefcaf", "8.25", "7.0 GB", "9.0 GB", "3.0 GB"} {
+		if strings.Contains(body, leaked) {
+			t.Fatalf("unreachable host's stale reading %q rendered — a dark box must show no numbers:\n%s", leaked, body)
+		}
+	}
+}
+
+// TestFleetHostsDegradeWhenUnreadable: the Hosts detail is an extra read on a
+// page that already had a job. If the boxes can't be listed, the page still
+// renders the merged feed it could read — metrics are never the reason /fleet
+// 500s.
+func TestFleetHostsDegradeWhenUnreadable(t *testing.T) {
+	fx := newConsoleFixture(t)
+	seedFleetJSON(t, fx)
+	fx.srv.cfg.Releases = listFailStore{fx.rel}
+	c := signInPaul(t, fx)
+	if err := fx.st.SetOperator("paul@keymail.dev", true); err != nil {
+		t.Fatal(err)
+	}
+	code, _, body := get(t, c, fx.ts.URL+"/fleet")
+	if code != 200 || !strings.Contains(body, "Fleet status") || !strings.Contains(body, "ada-stargazing") {
+		t.Fatalf("/fleet with an unlistable bucket = %d, want the fleet feed still rendered:\n%s", code, body)
+	}
+}
+
+// TestFleetHostsEscapesHostSuppliedStrings: Release and Tunnel are strings a
+// BOX writes into its own snapshot — the console reads them, it does not
+// mint them — so a compromised or buggy host must not be able to put markup
+// on an operator's page. html/template escapes them because they are plain
+// strings all the way through (never template.HTML, unlike icons.go's
+// vendored SVG); this test is what keeps that true.
+func TestFleetHostsEscapesHostSuppliedStrings(t *testing.T) {
+	fx := newConsoleFixture(t)
+	if err := status.WriteBox(context.Background(), fx.rel, status.Box{
+		GeneratedAt: time.Now(), Label: "leo-juggling", Region: "eu-west-1",
+		Metrics: &status.BoxMetrics{Release: "<script>alert(1)</script>", Tunnel: "connected"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	c := signInPaul(t, fx)
+	if err := fx.st.SetOperator("paul@keymail.dev", true); err != nil {
+		t.Fatal(err)
+	}
+	code, _, body := get(t, c, fx.ts.URL+"/fleet")
+	if code != 200 {
+		t.Fatalf("/fleet = %d: %s", code, body)
+	}
+	if strings.Contains(body, "<script>alert(1)</script>") {
+		t.Fatalf("a host-supplied release string reached the page unescaped:\n%s", body)
+	}
+	if !strings.Contains(body, "&lt;script&gt;alert(1)&lt;/script&gt;") {
+		t.Fatalf("escaped release string not rendered at all:\n%s", body)
+	}
+}
+
+// listFailStore is a store whose List always fails — everything else passes
+// through, so fleet.json still reads and only the boxes sweep breaks.
+type listFailStore struct{ release.Store }
+
+func (listFailStore) List(ctx context.Context, prefix string) ([]string, error) {
+	return nil, errors.New("bucket list refused")
+}
+
 // TestFleetMetricsOperatorOnly is Task 11's gate, mirroring TestFleetOperatorOnly
 // for /fleet/metrics: signed out and signed in-but-not-operator both get
 // exactly the same 404 an unrouted URL gets; an operator gets 200 with a
@@ -1243,6 +1370,11 @@ func TestAppPageOwnerMetricsBoundary(t *testing.T) {
 		Status: "ready", App: "kass", Backing: registry.BackingUnit})
 	fx.addRoute(t, registry.Route{Host: "asleep.example.com", Kind: "instance",
 		Status: "ready", App: "kass", Backing: registry.BackingUnit, Hibernate: true})
+	// The keymail.dev shape: awake and serving, but from a process no
+	// carlos-app@ cgroup covers (bespoke unit / exec child), so the sweep
+	// has nothing for it. Non-hibernating, so "asleep" would be a lie.
+	fx.addRoute(t, registry.Route{Host: "unmetered.example.com", Kind: "instance",
+		Status: "ready", App: "kass"})
 
 	ctx := context.Background()
 	at := time.Now().UTC().Add(-time.Minute) // inside metricsFreshWindow
@@ -1271,7 +1403,8 @@ func TestAppPageOwnerMetricsBoundary(t *testing.T) {
 	}
 	for _, want := range []string{
 		"Resources", "owned.example.com", "11%", "1.0 KB",
-		"asleep.example.com", "asleep — no recent readings",
+		"asleep.example.com</code> — asleep — no recent readings",
+		"unmetered.example.com</code> — no per-instance readings",
 	} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("app page missing %q in:\n%s", want, body)
