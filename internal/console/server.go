@@ -258,6 +258,9 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	s.mux.HandleFunc("POST /a/{sqid}/members/remove", s.handleRemoveMember)
 	s.mux.HandleFunc("POST /a/{sqid}/members/transfer", s.handleTransferOwnership)
 	s.mux.HandleFunc("POST /a/{sqid}/delete", s.handleDeleteAccount)
+	s.mux.HandleFunc("GET /a/{sqid}/trash", s.handleTrash)
+	s.mux.HandleFunc("POST /a/{sqid}/trash/restore", s.handleRestoreApp)
+	s.mux.HandleFunc("POST /a/{sqid}/trash/delete", s.handlePurgeApp)
 	s.mux.HandleFunc("GET /invite/{token}", s.handleAcceptInvite)
 	s.mux.HandleFunc("GET /accounts/new", s.handleNewAccountForm)
 	s.mux.HandleFunc("POST /accounts/new", s.handleNewAccount)
@@ -327,6 +330,12 @@ type page struct {
 	Accounts []Account // the switcher: every account the viewer belongs to
 	Members  []Account // account home: memberships (Name carries the address)
 	Invites  []Invite  // account home, owners only: pending invitations
+
+	// The Trash (ownership.go): the account's deleted-but-restorable apps on
+	// /a/{sqid}/trash, and the count the account home links with. Zero hides
+	// the link entirely — an empty trash is not a place worth sending anyone.
+	Trashed []TrashedAppView
+	TrashN  int
 
 	// The picker: /a/{seg}/ where seg matches more than one of the viewer's
 	// accounts, as a name, a sqid, or one of each.
@@ -1126,6 +1135,14 @@ func (s *Server) handleAccountHome(w http.ResponseWriter, r *http.Request) {
 		for _, v := range views {
 			p.Apps = append(p.Apps, summarize(v))
 		}
+	}
+	// The Trash link, and only when there is something in it. Best-effort like
+	// the members and invites reads below: a failed count costs a link, never
+	// the page.
+	if trashed, err := s.store.TrashedAppsIn(acct.ID); err != nil {
+		log.Printf("console: trashed apps: %v", err)
+	} else {
+		p.TrashN = len(trashed)
 	}
 	if role == RoleOwner {
 		if invites, err := s.store.PendingInvites(acct.ID); err != nil {

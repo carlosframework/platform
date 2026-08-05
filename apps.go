@@ -1,0 +1,318 @@
+// The `carlos apps` verb: delete (trash) and restore an app from the command
+// line, in the same two modes every other write verb runs in — signed-in
+// through the console API, or headless straight against the deployment
+// bucket. See docs/superpowers/specs/2026-08-04-deletion-policy-design.md.
+//
+// There is deliberately no `create` here: draft PR #52 owns `apps create`.
+// Whichever of the two branches merges second rebases its own case onto this
+// file's shared `case "apps":` dispatch in main.go — see the comment there.
+//
+// Deleting is reversible for 30 days (release.TrashCooloff) and restoring is
+// the undo button — that asymmetry is why this file has two verbs and no
+// third: there is no purge here. "Delete now" is console-only, gated behind
+// a passkey step-up this CLI cannot perform; a headless deployment either
+// waits out the cooloff or an operator deletes bucket keys by hand, which is
+// outside the platform's promises (spec §6).
+package main
+
+import (
+	"context"
+	"crypto/ed25519"
+	"errors"
+	"flag"
+	"fmt"
+	"log"
+	"os"
+	"strings"
+	"time"
+
+	"github.com/carlosframework/platform/internal/release"
+)
+
+const appsUsage = `usage: carlos apps <delete|restore> [flags] <app>
+
+  delete [flags] <app>    move an app to the Trash: every route drops
+                  (custom domains included), its name stays reserved, and it
+                  is restorable for 30 days. Refused while the app is
+                  flagged production — turn production off first, then
+                  delete — or when that flag cannot be read at all: an
+                  unreadable flag is treated as production, same direction
+                  "bake" fails.
+
+  restore [flags] <app>   undo a delete within the 30-day window. Releases,
+                  channels and the production flag are exactly as they were
+                  — but NO routes come back, not even the platform apex:
+                  run "carlos add <host>" afterwards to serve it again.
+
+  -account <sqid|name>  account the app belongs to (default: ops) — resolved
+                        by the console against your own memberships; signed-in
+                        mode only.
+  -account-id <sqid>    account sqid, matched as a sqid ONLY — the only
+                        reference headless mode accepts (a name has no
+                        console here to resolve it against), and supersedes
+                        -account in signed-in mode too.
+  -console <origin>     which logged-in console to use (only needed with
+                        several)
+
+Signed-in (carlos auth login): both verbs go through the console API — any
+member of the account, bearer token alone, POSTing to
+/api/cli/apps/<account>/<app>/delete|restore.
+
+Headless (CARLOS_DEPLOYMENT_BUCKET or CARLOS_DEPLOYMENT_DIR set, no login):
+both verbs write or remove the trash marker bucket-direct. -account-id is
+required — there is no console here to resolve a name against. delete also
+needs CARLOS_RELEASE_PUBKEY, to prove the app is not flagged production.
+
+There is no purge verb here: "Delete now" is console-only, behind its own
+passkey step-up. Headless deployments wait out the 30 days.
+`
+
+// RunApps dispatches the apps sub-verbs: delete and restore ONLY. See this
+// file's header comment for why "create" is not one of them.
+func RunApps(args []string) {
+	if len(args) == 0 {
+		fmt.Fprint(os.Stderr, appsUsage)
+		os.Exit(1)
+	}
+	switch args[0] {
+	case "delete":
+		runAppsDelete(args[1:])
+	case "restore":
+		runAppsRestore(args[1:])
+	default:
+		fmt.Fprint(os.Stderr, appsUsage)
+		os.Exit(1)
+	}
+}
+
+// validAppName is release.ValidApp's CLI-facing gate, checked BEFORE mode
+// selection in both verbs (review finding: the -account-id "ops" phantom
+// trap, one level down). Neither TrashApp nor RestoreApp validates their app
+// argument — they trust the caller — and the signed-in path's 404
+// (apiAccountApp's HasAppIn) only catches a bad name because the CONSOLE
+// happens to keep a row per real app. Headless mode has no such row: nothing
+// stops `carlos apps delete -account-id bab MyApp` from writing
+// apps/bab/MyApp/deleted.json — a path release.ValidApp accepts as a bucket
+// key but that no real app can ever have (Ship/SetProduction both require
+// ValidApp, so a real app's own name always passes) — printing "trashed"
+// while the actual "myapp" keeps serving, untouched, forever. Refusing here,
+// before either mode runs, keeps both paths refusing the same typo instead
+// of only the lucky one.
+func validAppName(app string) error {
+	if release.ValidApp(app) {
+		return nil
+	}
+	return fmt.Errorf("%q is not a usable app name — 1-32 characters, lowercase a-z, 0-9 and hyphen, "+
+		"starting with a letter", app)
+}
+
+// appsMode is the pure decision behind both apps verbs' mode selection,
+// extracted so it can be table-tested without a credentials file or a
+// bucket on disk. loggedIn and bucketConfigured come straight off
+// resolveMode's own result — sess != nil, and sess == nil && err == nil,
+// respectively — which resolveMode's own env check already keeps mutually
+// exclusive whenever it returns no error at all. accountID is the trimmed
+// -account-id value, already shape-checked by checkAccountID (accounts.go),
+// so a malshaped one (a name, or "ops") never reaches here at all.
+//
+//   - signed-in wins outright: it needs no local account-id, since the
+//     console resolves -account (sqid or name) against the caller's own
+//     memberships server-side.
+//   - headless requires an explicit -account-id: a name has no console here
+//     to resolve it against, and the flag that never guesses is the only
+//     safe reference on a box (accounts.go's checkAccountID doc comment).
+//   - neither configured is fatal, with both fixes named — the same
+//     two-way guidance accounts.go:112-118 uses for an ownerless account.
+func appsMode(loggedIn, bucketConfigured bool, accountID string) (mode string, err error) {
+	switch {
+	case loggedIn:
+		return "signed-in", nil
+	case bucketConfigured:
+		if strings.TrimSpace(accountID) == "" {
+			return "", errors.New("headless mode (CARLOS_DEPLOYMENT_BUCKET/CARLOS_DEPLOYMENT_DIR, no login) needs " +
+				"-account-id <sqid> — a name has no console here to resolve it against")
+		}
+		return "headless", nil
+	default:
+		return "", errors.New("neither a console login nor a deployment store is configured:\n\n" +
+			"  carlos auth login -console <url>                            log this terminal in; use the console API\n" +
+			"  CARLOS_DEPLOYMENT_BUCKET=... (or CARLOS_DEPLOYMENT_DIR=...)  work bucket-direct instead\n\n" +
+			"apps delete/restore need one or the other")
+	}
+}
+
+func runAppsDelete(args []string) {
+	fs := flag.NewFlagSet("apps delete", flag.ExitOnError)
+	acctRaw, acctIDRaw, _ := accountFlags(fs)
+	consoleFlag := fs.String("console", "", "console origin to delete through (signed-in mode only; default: the only logged-in one)")
+	fs.Parse(args)
+	if fs.NArg() != 1 {
+		log.Fatal("usage: carlos apps delete [-account <sqid|name>] [-account-id <sqid>] [-console <origin>] <app>")
+	}
+	app := fs.Arg(0)
+	if err := validAppName(app); err != nil {
+		log.Fatalf("apps delete: %v", err)
+	}
+	acctID := checkAccountID(*acctIDRaw)
+
+	sess, err := resolveMode(*consoleFlag)
+	if err != nil {
+		log.Fatal(err)
+	}
+	mode, err := appsMode(sess != nil, sess == nil, acctID)
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	if mode == "signed-in" {
+		acct := apiAccount(acctRaw, acctIDRaw)
+		fmt.Fprintf(stdout, "using %s as %s\n", sess.console, sess.address)
+		res, err := sess.trashApp(context.Background(), acct, app)
+		if err != nil {
+			log.Fatal(err)
+		}
+		printTrashed(app, res.RestorableUntil)
+		return
+	}
+
+	// Headless: this box has no console to enforce the production gate, so
+	// headlessTrash enforces it itself — pulled out into its own function
+	// (review finding: the destructive gate order needs direct test
+	// coverage, not only exercise-through-the-CLI).
+	store := openStore()
+	var pub ed25519.PublicKey
+	if pubRaw := strings.TrimSpace(os.Getenv("CARLOS_RELEASE_PUBKEY")); pubRaw != "" {
+		p, perr := release.ParsePublicKey(pubRaw, "CARLOS_RELEASE_PUBKEY")
+		if perr != nil {
+			log.Fatalf("apps delete: %v", perr)
+		}
+		pub = p
+	}
+	restorableUntil, err := headlessTrash(context.Background(), store, pub, acctID, app, time.Now())
+	if err != nil {
+		log.Fatalf("apps delete: %v", err)
+	}
+	printTrashed(app, restorableUntil.UTC().Format(time.RFC3339))
+}
+
+// headlessTrash is the destructive headless-mode gate: no console in the
+// loop to enforce anything, so this is the whole check, pulled out of
+// runAppsDelete so it can be driven directly against a real store in tests
+// rather than only through the CLI's os.Exit-on-refusal plumbing (review
+// finding — this gate had zero test coverage). Gate order matches
+// handleAPITrashApp's (internal/console/apicli.go) exactly:
+//
+//   - a malshaped app name refuses before anything else (validAppName) —
+//     defense in depth, since runAppsDelete already checks this before mode
+//     selection, but this function must not trust its caller either.
+//   - no usable public key refuses before the store is even asked anything:
+//     with nothing to verify a signature against, an unreadable flag and an
+//     absent one are indistinguishable, so this is the same "unreadable
+//     fails toward refusal" rule one step earlier.
+//   - the production flag ON, or genuinely UNREADABLE, refuses — NOTHING is
+//     written on this path.
+//   - only then TrashApp, followed by the SAME re-read handleAPITrashApp
+//     does: TrashApp is create-only, so an app already in the trash (a
+//     racing headless caller, or a previous run) keeps its ORIGINAL clock,
+//     and printing this call's own `now` would over-promise a deadline
+//     nothing will honour.
+func headlessTrash(ctx context.Context, store release.Store, pub ed25519.PublicKey, acct, app string, now time.Time) (time.Time, error) {
+	if err := validAppName(app); err != nil {
+		return time.Time{}, err
+	}
+	if len(pub) != ed25519.PublicKeySize {
+		return time.Time{}, errors.New("CARLOS_RELEASE_PUBKEY is not set — deleting must be able to prove the app " +
+			"is not flagged production, and a flag that cannot be proven is treated as production and refused")
+	}
+	prod, err := release.GetProduction(ctx, store, pub, acct, app)
+	if err != nil {
+		return time.Time{}, fmt.Errorf("could not read the production flag for %s/%s — an unreadable flag is "+
+			"treated as production, refusing: %w", acct, app, err)
+	}
+	if prod != nil && prod.Production {
+		return time.Time{}, fmt.Errorf("%s/%s is flagged production, so deleting is refused — turn production off "+
+			"first, then try again", acct, app)
+	}
+	if err := release.TrashApp(ctx, store, acct, app, defaultLabel(), now); err != nil {
+		return time.Time{}, err
+	}
+	tomb, err := release.ReadAppTombstone(ctx, store, acct, app)
+	if err != nil {
+		return time.Time{}, fmt.Errorf("%s/%s is trashed, but the restore window could not be confirmed — retry is "+
+			"safe (the marker is create-only): %w", acct, app, err)
+	}
+	if tomb == nil {
+		return time.Time{}, fmt.Errorf("%s/%s is trashed, but its marker vanished before the window could be "+
+			"confirmed (a restore may have raced this) — retry is safe", acct, app)
+	}
+	return tomb.DeletedAt.Add(release.TrashCooloff), nil
+}
+
+// printTrashed is the one shape both delete paths print in, so signed-in and
+// headless never drift apart on wording: the server's confirmed
+// restorable_until (or, headless, this box's own re-read of it), the restore
+// command, and the anti-ghost reminder from spec §3 that restoring brings
+// back releases and channels but no routes — repeated at delete time as well
+// as restore time because nothing else in the terminal will say it twice.
+func printTrashed(app, restorableUntil string) {
+	fmt.Fprintf(stdout, "trashed %s — restorable until %s (carlos apps restore %s)\n", app, restorableUntil, app)
+	fmt.Fprintf(stdout, "restoring brings back its releases and channels, but NO routes — "+
+		"carlos add <host> to serve it again\n")
+}
+
+func runAppsRestore(args []string) {
+	fs := flag.NewFlagSet("apps restore", flag.ExitOnError)
+	acctRaw, acctIDRaw, _ := accountFlags(fs)
+	consoleFlag := fs.String("console", "", "console origin to restore through (signed-in mode only; default: the only logged-in one)")
+	fs.Parse(args)
+	if fs.NArg() != 1 {
+		log.Fatal("usage: carlos apps restore [-account <sqid|name>] [-account-id <sqid>] [-console <origin>] <app>")
+	}
+	app := fs.Arg(0)
+	if err := validAppName(app); err != nil {
+		log.Fatalf("apps restore: %v", err)
+	}
+	acctID := checkAccountID(*acctIDRaw)
+
+	sess, err := resolveMode(*consoleFlag)
+	if err != nil {
+		log.Fatal(err)
+	}
+	mode, err := appsMode(sess != nil, sess == nil, acctID)
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	if mode == "signed-in" {
+		acct := apiAccount(acctRaw, acctIDRaw)
+		fmt.Fprintf(stdout, "using %s as %s\n", sess.console, sess.address)
+		res, err := sess.restoreApp(context.Background(), acct, app)
+		if err != nil {
+			log.Fatal(err)
+		}
+		fmt.Fprintf(stdout, "restored %s\n", app)
+		if res.Note != "" {
+			// The server's own wording (handleAPIRestoreApp) — printed
+			// verbatim rather than reworded here, so the two modes cannot
+			// drift apart on what they tell someone about routing.
+			fmt.Fprintln(stdout, res.Note)
+		} else {
+			fmt.Fprintf(stdout, "%s has NO routes — carlos add <host> to serve it again\n", app)
+		}
+		return
+	}
+
+	// Headless: no production gate to re-check — an app in the trash cannot
+	// be flagged production (ship/promote/SetProduction all refuse a
+	// trashed app), and refusing to undo a deletion protects nothing.
+	// release.RestoreApp is Store.Delete under the hood, which tolerates an
+	// already-gone marker, so restoring an app that was never trashed is a
+	// harmless no-op rather than an error.
+	store := openStore()
+	if err := release.RestoreApp(context.Background(), store, acctID, app); err != nil {
+		log.Fatalf("apps restore: %v", err)
+	}
+	fmt.Fprintf(stdout, "restored %s\n", app)
+	fmt.Fprintf(stdout, "%s is restored with its releases and channels intact, and with NO routes — "+
+		"carlos add <host> to serve it again\n", app)
+}

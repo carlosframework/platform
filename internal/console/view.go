@@ -9,6 +9,7 @@ import (
 	"crypto/ed25519"
 	"encoding/json"
 	"errors"
+	"log"
 	"os"
 	"sort"
 	"strconv"
@@ -204,6 +205,51 @@ type VersionView struct {
 	Version, Kind, BuiltAt string
 	// Err degrades an unreadable manifest to one row's error text.
 	Err string
+}
+
+// TrashedAppView is one row of the Trash page: the app, who put it there,
+// when, and the date the platform will destroy it on its own.
+type TrashedAppView struct {
+	App string
+	// Actor is who trashed it, read from the BUCKET marker rather than the
+	// row — the marker is where the deletion was actually recorded, and the
+	// row only knows a timestamp. "" is missing information (an unreadable or
+	// absent marker), rendered as the em-dash convention, never guessed at.
+	Actor     string
+	DeletedAt time.Time
+	PurgesAt  time.Time
+}
+
+// TrashedApps folds an account's trashed rows together with what the bucket
+// says about each one. Best effort by design: a marker that will not read
+// costs this page an actor and nothing else, and the ROW's timestamp stands
+// in for the marker's.
+//
+// The asymmetry with PurgeApp is deliberate. Reading a page is not
+// destroying anything, so it may proceed on partial information; destruction
+// re-reads the marker itself and refuses without one. A Trash page that went
+// blank whenever the bucket hiccuped would hide the restore button at exactly
+// the moment somebody needed it.
+func TrashedApps(ctx context.Context, s release.Store, acct string, rows []TrashedApp) []TrashedAppView {
+	out := make([]TrashedAppView, 0, len(rows))
+	for _, row := range rows {
+		v := TrashedAppView{App: row.App, DeletedAt: row.DeletedAt}
+		if s != nil {
+			switch tomb, err := release.ReadAppTombstone(ctx, s, acct, row.App); {
+			case err != nil:
+				log.Printf("console: trash marker %s/%s: %v", acct, row.App, err)
+			case tomb != nil:
+				// The marker's clock is the ONE clock this feature has: the
+				// auto-purge pass destroys at the marker's DeletedAt +
+				// TrashCooloff, so the date shown here must come from there
+				// too or the page would promise a deadline nobody honours.
+				v.Actor, v.DeletedAt = tomb.Actor, tomb.DeletedAt
+			}
+		}
+		v.PurgesAt = v.DeletedAt.Add(release.TrashCooloff)
+		out = append(out, v)
+	}
+	return out
 }
 
 // registry.Registry has no Close, so opening per page would leak a handle

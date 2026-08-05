@@ -197,6 +197,12 @@ func (s *Server) registerCLIRoutes() {
 	s.mux.HandleFunc("POST /api/cli/apps/{account}/{app}/promote", s.handleAPIPromote)
 	s.mux.HandleFunc("POST /api/cli/apps/{account}/{app}/rollback", s.handleAPIRollback)
 	s.mux.HandleFunc("POST /api/cli/apps/{account}/{app}/releases", s.handleAPIShip)
+	// Trash and restore (apicli.go). Delete resolves through the LIVE-apps
+	// door and restore through the trashed-apps one, so each verb answers
+	// only for an app in the state it can act on — and both give a stranger
+	// the same 404.
+	s.mux.HandleFunc("POST /api/cli/apps/{account}/{app}/delete", s.handleAPITrashApp)
+	s.mux.HandleFunc("POST /api/cli/apps/{account}/{app}/restore", s.handleAPIRestoreApp)
 	// The ledger API (apiledger.go) — the only write path to ledgers/ from
 	// outside a box. The literal `publish` segment is kept adjacent to the
 	// {ledger} wildcards for readability; the mux prefers it regardless of

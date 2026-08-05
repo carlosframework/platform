@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/ecdsa"
+	"crypto/ed25519"
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/x509"
@@ -11,10 +12,13 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"log"
 	"math/big"
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -645,6 +649,172 @@ func TestReconcileInertWithoutAppsDomain(t *testing.T) {
 	}
 }
 
+// routesFor returns every route in the registry whose App is app — the shape
+// the trash tests assert on, since "stops serving" means EVERY route, not one
+// named host.
+func routesFor(t *testing.T, reg *registry.Registry, app string) []registry.Route {
+	t.Helper()
+	routes, err := reg.List()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out []registry.Route
+	for _, rt := range routes {
+		if rt.App == app {
+			out = append(out, rt)
+		}
+	}
+	return out
+}
+
+// A trash marker is the owner saying "stop serving this app", so reconcile
+// removes ALL of its routes — the custom domain included, which is the one
+// destructive move inference alone would never be allowed. A custom domain
+// still serving a "deleted" app would be the worse betrayal. And nothing
+// re-mints: no apex, no canary host, on this pass or any later one.
+func TestReconcileTrashedAppDropsAllRoutesAndMintsNothing(t *testing.T) {
+	s, reg := dirStore(t), regWith(t,
+		registry.Route{Host: "derp.custom", Kind: "static", App: "derp",
+			Status: "ready", Channel: "stable", Account: domains.Sqid(793481920157)},
+		registry.Route{Host: "derp." + domains.Sqid(793481920157) + ".oncarlos.test", Kind: "static",
+			App: "derp", Status: "ready", Channel: "stable", Platform: true,
+			Account: domains.Sqid(793481920157)},
+		registry.Route{Host: "keep.custom", Kind: "static", App: "keep",
+			Status: "ready", Channel: "stable", Account: domains.Sqid(793481920157)},
+	)
+	sqid := writeAccountManifest(t, s, 793481920157, "Kass")
+	putKey(t, s, "apps/"+sqid+"/derp/channels/canary/x.json")
+	putKey(t, s, "apps/"+sqid+"/keep/channels/stable.json")
+	if err := release.TrashApp(ctx, s, sqid, "derp", "paul@keymail.dev", time.Unix(1753900000, 0)); err != nil {
+		t.Fatal(err)
+	}
+
+	for pass := 1; pass <= 2; pass++ {
+		if err := domains.Reconcile(ctx, s, reg, cfg(t)); err != nil {
+			t.Fatalf("pass %d: %v", pass, err)
+		}
+		if got := routesFor(t, reg, "derp"); len(got) != 0 {
+			t.Errorf("pass %d: trashed app still routed: %+v", pass, got)
+		}
+		// The neighbour in the same account is untouched by every pass: its
+		// custom route stands and its apex mints as it always would.
+		mustGet(t, reg, "keep.custom")
+		if apex := mustGet(t, reg, "keep."+sqid+".oncarlos.test"); !apex.Platform || apex.Account != sqid {
+			t.Errorf("pass %d: neighbour apex = %+v", pass, apex)
+		}
+	}
+}
+
+// "ALL of them" includes a route that never got its account column stamped.
+// Such a row reads as ops until step 1b stamps it, so the removal lookup would
+// miss a marker written under the tenant's account — the app would keep
+// serving from its custom domain forever. The stamp has to land FIRST, from
+// the account the bucket actually asserts, and then the removal matches.
+func TestReconcileTrashedAppWithUnstampedRouteStillDrops(t *testing.T) {
+	s, reg := dirStore(t), regWith(t,
+		registry.Route{Host: "derp.custom", Kind: "static", App: "derp",
+			Status: "ready", Channel: "stable"}, // no Account column at all
+	)
+	sqid := writeAccountManifest(t, s, 793481920157, "Kass")
+	putKey(t, s, "apps/"+sqid+"/derp/channels/stable.json")
+	if err := release.TrashApp(ctx, s, sqid, "derp", "paul@keymail.dev", time.Unix(1753900000, 0)); err != nil {
+		t.Fatal(err)
+	}
+	if err := domains.Reconcile(ctx, s, reg, cfg(t)); err != nil {
+		t.Fatal(err)
+	}
+	if got := routesFor(t, reg, "derp"); len(got) != 0 {
+		t.Errorf("unstamped route of a trashed app survived: %+v", got)
+	}
+}
+
+// THE safety property of the whole trash mechanism: app names are unique
+// within an account and never globally, so two tenants legitimately both run a
+// "derp". The removal key is (account, app) — one `release.RouteAccount(rt)`
+// away from being a name-only match, and that one word is the difference
+// between deleting an app and deleting a stranger's. Account A trashing its
+// derp must leave B's derp exactly as it found it.
+func TestReconcileTrashMarkerNeverCrossesAccounts(t *testing.T) {
+	a, b := domains.Sqid(793481920157), domains.Sqid(555000111222)
+	s, reg := dirStore(t), regWith(t,
+		registry.Route{Host: "derp.a.custom", Kind: "static", App: "derp",
+			Status: "ready", Channel: "stable", Account: a},
+		registry.Route{Host: "derp." + a + ".oncarlos.test", Kind: "static", App: "derp",
+			Status: "ready", Channel: "stable", Platform: true, Account: a},
+		registry.Route{Host: "derp.b.custom", Kind: "static", App: "derp",
+			Status: "ready", Channel: "stable", Account: b},
+		registry.Route{Host: "derp." + b + ".oncarlos.test", Kind: "static", App: "derp",
+			Status: "ready", Channel: "stable", Platform: true, Account: b},
+	)
+	if got := writeAccountManifest(t, s, 793481920157, "Ayy"); got != a {
+		t.Fatalf("account A sqid = %q, want %q", got, a)
+	}
+	if got := writeAccountManifest(t, s, 555000111222, "Bee"); got != b {
+		t.Fatalf("account B sqid = %q, want %q", got, b)
+	}
+	putKey(t, s, "apps/"+a+"/derp/channels/stable.json")
+	putKey(t, s, "apps/"+b+"/derp/channels/stable.json")
+	// Only A trashes its derp.
+	if err := release.TrashApp(ctx, s, a, "derp", "paul@keymail.dev", time.Unix(1753900000, 0)); err != nil {
+		t.Fatal(err)
+	}
+
+	wantHosts := []string{"derp.b.custom", "derp." + b + ".oncarlos.test"}
+	slices.Sort(wantHosts) // reg.List returns hosts in sorted order
+	var first []registry.Route
+	for pass := 1; pass <= 2; pass++ {
+		if err := domains.Reconcile(ctx, s, reg, cfg(t)); err != nil {
+			t.Fatalf("pass %d: %v", pass, err)
+		}
+		got := routesFor(t, reg, "derp")
+		var hosts []string
+		for _, rt := range got {
+			hosts = append(hosts, rt.Host)
+			if rt.Account != b {
+				t.Errorf("pass %d: surviving route %s stamped %q, want B (%s)", pass, rt.Host, rt.Account, b)
+			}
+		}
+		if !reflect.DeepEqual(hosts, wantHosts) {
+			t.Fatalf("pass %d: derp routes = %v, want exactly B's %v — A's marker must not reach B",
+				pass, hosts, wantHosts)
+		}
+		if pass == 1 {
+			first = got
+			continue
+		}
+		// Byte-identical across the second pass too: no re-stamp, no re-mint,
+		// no field quietly rewritten under B.
+		if !reflect.DeepEqual(first, got) {
+			t.Errorf("second pass changed B's routes:\nfirst  %+v\nsecond %+v", first, got)
+		}
+	}
+}
+
+// A marker we cannot fully believe must not destroy routes: ReadAppTombstone
+// errors, reconcile logs it and treats the app as live, every pass, until
+// someone fixes or removes the object.
+func TestReconcileMalformedTrashMarkerIsIgnoredLoudly(t *testing.T) {
+	s, reg := dirStore(t), regWith(t,
+		registry.Route{Host: "derp.custom", Kind: "static", App: "derp",
+			Status: "ready", Channel: "stable", Account: domains.Sqid(793481920157)},
+	)
+	sqid := writeAccountManifest(t, s, 793481920157, "Kass")
+	putKey(t, s, "apps/"+sqid+"/derp/channels/stable.json")
+	// The body claims a different app than the path it sits at.
+	if _, err := s.Put(ctx, release.AppTombstoneKey(sqid, "derp"),
+		[]byte(`{"schema":1,"account":"`+sqid+`","app":"elsewhere","deleted_at":"2026-08-04T09:00:00Z"}`), ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := domains.Reconcile(ctx, s, reg, cfg(t)); err != nil {
+		t.Fatal(err)
+	}
+	mustGet(t, reg, "derp.custom") // routes stay
+	// ...and minting proceeds exactly as if no marker existed.
+	if apex := mustGet(t, reg, "derp."+sqid+".oncarlos.test"); !apex.Platform || apex.Account != sqid {
+		t.Errorf("apex = %+v — an unbelievable marker must change nothing", apex)
+	}
+}
+
 // A retired apps/<app>/account.json (the domains spec's linkage manifest,
 // superseded by the key path) is just another object in the bucket now — it
 // must not be read, and above all must not re-home an app.
@@ -662,4 +832,277 @@ func TestReconcileIgnoresRetiredAppAccountManifests(t *testing.T) {
 		t.Errorf("retired linkage manifest re-homed the app: %+v", src)
 	}
 	mustGet(t, reg, "kass.bab.oncarlos.test")
+}
+
+// releaseKeys mints a root release key pair the way the deployment does, so
+// the purge pass has something real to verify a production flag against.
+func releaseKeys(t *testing.T) (ed25519.PrivateKey, ed25519.PublicKey) {
+	t.Helper()
+	seedB64, pubB64, err := release.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	priv, err := release.ParseSigningKey(seedB64, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub, err := release.ParsePublicKey(pubB64, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return priv, pub
+}
+
+// appKeysLeft is what is still in the bucket under an app — the purge's only
+// observable effect.
+func appKeysLeft(t *testing.T, s release.Store, acct, app string) []string {
+	t.Helper()
+	keys, err := s.List(ctx, "apps/"+acct+"/"+app+"/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	slices.Sort(keys)
+	return keys
+}
+
+// Past the cooloff, the pass DESTROYS: the app's objects and, last, its
+// marker. The neighbour app in the same account is untouched, and the pass
+// converges — a second run over an empty prefix changes nothing and does not
+// error.
+func TestReconcilePurgesAppsPastTheCooloff(t *testing.T) {
+	_, pub := releaseKeys(t)
+	s, reg := dirStore(t), regWith(t,
+		registry.Route{Host: "derp.custom", Kind: "static", App: "derp",
+			Status: "ready", Channel: "stable", Account: domains.Sqid(793481920157)},
+	)
+	sqid := writeAccountManifest(t, s, 793481920157, "Kass")
+	putKey(t, s, "apps/"+sqid+"/derp/channels/stable.json")
+	putKey(t, s, "apps/"+sqid+"/derp/releases/1.0.0/manifest.json")
+	putKey(t, s, "apps/"+sqid+"/keep/channels/stable.json")
+	// Trashed 31 days before the config's clock.
+	deleted := time.Unix(1754000000, 0).Add(-31 * 24 * time.Hour)
+	if err := release.TrashApp(ctx, s, sqid, "derp", "paul@keymail.dev", deleted); err != nil {
+		t.Fatal(err)
+	}
+
+	c := cfg(t)
+	c.ReleasePub = pub
+	for pass := 1; pass <= 2; pass++ {
+		if err := domains.Reconcile(ctx, s, reg, c); err != nil {
+			t.Fatalf("pass %d: %v", pass, err)
+		}
+		if got := appKeysLeft(t, s, sqid, "derp"); len(got) != 0 {
+			t.Fatalf("pass %d: purge left objects behind: %v", pass, got)
+		}
+		if got := routesFor(t, reg, "derp"); len(got) != 0 {
+			t.Errorf("pass %d: purged app still routed: %+v", pass, got)
+		}
+		if got := appKeysLeft(t, s, sqid, "keep"); len(got) != 1 {
+			t.Fatalf("pass %d: the purge reached the neighbour app: %v", pass, got)
+		}
+	}
+}
+
+// Inside the cooloff the app is hidden but INTACT — that window is the whole
+// point of a trash, and restoring it must give the owner their bytes back.
+func TestReconcileDoesNotPurgeInsideTheCooloff(t *testing.T) {
+	_, pub := releaseKeys(t)
+	s, reg := dirStore(t), regWith(t,
+		registry.Route{Host: "derp.custom", Kind: "static", App: "derp",
+			Status: "ready", Channel: "stable", Account: domains.Sqid(793481920157)},
+	)
+	sqid := writeAccountManifest(t, s, 793481920157, "Kass")
+	putKey(t, s, "apps/"+sqid+"/derp/channels/stable.json")
+	deleted := time.Unix(1754000000, 0).Add(-29 * 24 * time.Hour)
+	if err := release.TrashApp(ctx, s, sqid, "derp", "paul@keymail.dev", deleted); err != nil {
+		t.Fatal(err)
+	}
+
+	c := cfg(t)
+	c.ReleasePub = pub
+	if err := domains.Reconcile(ctx, s, reg, c); err != nil {
+		t.Fatal(err)
+	}
+	// Routes gone (the app is hidden), objects and marker still there.
+	if got := routesFor(t, reg, "derp"); len(got) != 0 {
+		t.Errorf("trashed app still routed: %+v", got)
+	}
+	want := []string{
+		"apps/" + sqid + "/derp/channels/stable.json",
+		release.AppTombstoneKey(sqid, "derp"),
+	}
+	slices.Sort(want)
+	if got := appKeysLeft(t, s, sqid, "derp"); !reflect.DeepEqual(got, want) {
+		t.Fatalf("inside the cooloff the bucket = %v, want %v — nothing may be destroyed yet", got, want)
+	}
+	if tomb, err := release.ReadAppTombstone(ctx, s, sqid, "derp"); err != nil || tomb == nil {
+		t.Fatalf("marker gone inside the cooloff: %v, %v", tomb, err)
+	}
+}
+
+// A box with no release public key cannot verify a production flag, so it
+// cannot prove an app is safe to destroy: purging is OFF. Hiding still
+// happens — that is reversible, destruction is not.
+func TestReconcileWithoutAReleaseKeyHidesButNeverDestroys(t *testing.T) {
+	s, reg := dirStore(t), regWith(t,
+		registry.Route{Host: "derp.custom", Kind: "static", App: "derp",
+			Status: "ready", Channel: "stable", Account: domains.Sqid(793481920157)},
+	)
+	sqid := writeAccountManifest(t, s, 793481920157, "Kass")
+	putKey(t, s, "apps/"+sqid+"/derp/channels/stable.json")
+	deleted := time.Unix(1754000000, 0).Add(-31 * 24 * time.Hour)
+	if err := release.TrashApp(ctx, s, sqid, "derp", "paul@keymail.dev", deleted); err != nil {
+		t.Fatal(err)
+	}
+
+	c := cfg(t) // no ReleasePub
+	if err := domains.Reconcile(ctx, s, reg, c); err != nil {
+		t.Fatal(err)
+	}
+	if got := routesFor(t, reg, "derp"); len(got) != 0 {
+		t.Errorf("trashed app still routed: %+v", got)
+	}
+	if got := appKeysLeft(t, s, sqid, "derp"); len(got) != 2 {
+		t.Fatalf("a keyless box destroyed objects: %v", got)
+	}
+}
+
+// A trashed app that is ALSO flagged production is a contradiction the
+// console refuses to create — but if one ever exists in a bucket, the flag
+// wins and the bytes stay. Same for a flag that will not verify.
+func TestReconcileNeverPurgesAProductionFlaggedApp(t *testing.T) {
+	priv, pub := releaseKeys(t)
+	s, reg := dirStore(t), regWith(t,
+		registry.Route{Host: "derp.custom", Kind: "static", App: "derp",
+			Status: "ready", Channel: "stable", Account: domains.Sqid(793481920157)},
+	)
+	sqid := writeAccountManifest(t, s, 793481920157, "Kass")
+	putKey(t, s, "apps/"+sqid+"/derp/channels/stable.json")
+	// The flag goes on FIRST: SetProduction refuses a trashed app.
+	if err := release.SetProduction(ctx, s, priv, sqid, "derp", true, "paul@keymail.dev"); err != nil {
+		t.Fatal(err)
+	}
+	deleted := time.Unix(1754000000, 0).Add(-31 * 24 * time.Hour)
+	if err := release.TrashApp(ctx, s, sqid, "derp", "paul@keymail.dev", deleted); err != nil {
+		t.Fatal(err)
+	}
+
+	c := cfg(t)
+	c.ReleasePub = pub
+	if err := domains.Reconcile(ctx, s, reg, c); err != nil {
+		t.Fatal(err)
+	}
+	if got := appKeysLeft(t, s, sqid, "derp"); len(got) != 3 {
+		t.Fatalf("a production-flagged app was purged: %v", got)
+	}
+	if tomb, err := release.ReadAppTombstone(ctx, s, sqid, "derp"); err != nil || tomb == nil {
+		t.Fatalf("marker gone: %v, %v", tomb, err)
+	}
+}
+
+// The route-drop is as dangerous as the purge, and cheaper to reach: a trash
+// marker is UNSIGNED, so anyone holding PutObject can write one. If a marker
+// alone could take a production app's routes down, a bucket writer with no
+// signing key would have a fleet-wide outage button. So on a box that can
+// verify, the flag outranks the marker: nothing is dropped, nothing is
+// destroyed, and the contradiction is said out loud every pass.
+func TestReconcileNeverDropsRoutesOfAProductionFlaggedApp(t *testing.T) {
+	priv, pub := releaseKeys(t)
+	s, reg := dirStore(t), regWith(t,
+		registry.Route{Host: "derp.custom", Kind: "static", App: "derp",
+			Status: "ready", Channel: "stable", Account: domains.Sqid(793481920157)},
+	)
+	sqid := writeAccountManifest(t, s, 793481920157, "Kass")
+	putKey(t, s, "apps/"+sqid+"/derp/channels/stable.json")
+	// The flag goes on FIRST: SetProduction refuses a trashed app.
+	if err := release.SetProduction(ctx, s, priv, sqid, "derp", true, "paul@keymail.dev"); err != nil {
+		t.Fatal(err)
+	}
+	// Past the cooloff too, so a guard that only covered hiding would show up
+	// here as destroyed bytes.
+	deleted := time.Unix(1754000000, 0).Add(-31 * 24 * time.Hour)
+	if err := release.TrashApp(ctx, s, sqid, "derp", "eve@evil.example", deleted); err != nil {
+		t.Fatal(err)
+	}
+
+	var logged bytes.Buffer
+	log.SetOutput(&logged)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+
+	c := cfg(t)
+	c.ReleasePub = pub
+	apex := "derp." + sqid + ".oncarlos.test"
+	for pass := 1; pass <= 2; pass++ {
+		if err := domains.Reconcile(ctx, s, reg, c); err != nil {
+			t.Fatalf("pass %d: %v", pass, err)
+		}
+		// The custom domain survives, and the app is treated as live in every
+		// other respect — its platform apex mints once and is not re-minted.
+		mustGet(t, reg, "derp.custom")
+		mustGet(t, reg, apex)
+		if got := routesFor(t, reg, "derp"); len(got) != 2 {
+			t.Fatalf("pass %d: routes = %+v, want the custom domain and exactly one apex", pass, got)
+		}
+		if got := appKeysLeft(t, s, sqid, "derp"); len(got) != 3 {
+			t.Fatalf("pass %d: bytes destroyed under a production flag: %v", pass, got)
+		}
+	}
+	// The refusal is the contract, not a side effect of some later check: an
+	// operator who wrote that marker on purpose has to be told why nothing
+	// happened, every pass, or they will assume deletion is broken.
+	if !strings.Contains(logged.String(), "trash marker on production app") {
+		t.Errorf("no refusal logged; log was:\n%s", logged.String())
+	}
+}
+
+// flagUnreadableStore breaks exactly one read — the app's production flag —
+// the way an attacker with delete-but-not-sign, or a half-broken bucket,
+// would. Everything else reads normally, so the marker is perfectly valid
+// and only the flag is in doubt.
+type flagUnreadableStore struct {
+	release.Store
+	key string
+}
+
+func (s flagUnreadableStore) Get(ctx context.Context, key string) ([]byte, string, error) {
+	if key == s.key {
+		return nil, "", errors.New("bucket refused the read")
+	}
+	return s.Store.Get(ctx, key)
+}
+
+// An UNREADABLE flag refuses in the same direction as an ON one. "Cannot
+// prove it is not production" and "is production" get the same answer on
+// every destructive path in this platform, because the state an attacker can
+// manufacture is exactly the unreadable one.
+func TestReconcileDoesNotDropRoutesWhenTheProductionFlagIsUnreadable(t *testing.T) {
+	_, pub := releaseKeys(t)
+	dir, reg := dirStore(t), regWith(t,
+		registry.Route{Host: "derp.custom", Kind: "static", App: "derp",
+			Status: "ready", Channel: "stable", Account: domains.Sqid(793481920157)},
+	)
+	sqid := writeAccountManifest(t, dir, 793481920157, "Kass")
+	putKey(t, dir, "apps/"+sqid+"/derp/channels/stable.json")
+	deleted := time.Unix(1754000000, 0).Add(-31 * 24 * time.Hour)
+	if err := release.TrashApp(ctx, dir, sqid, "derp", "paul@keymail.dev", deleted); err != nil {
+		t.Fatal(err)
+	}
+	s := flagUnreadableStore{Store: dir, key: release.ProductionKey(sqid, "derp")}
+
+	var logged bytes.Buffer
+	log.SetOutput(&logged)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+
+	c := cfg(t)
+	c.ReleasePub = pub
+	if err := domains.Reconcile(ctx, s, reg, c); err != nil {
+		t.Fatal(err)
+	}
+	mustGet(t, reg, "derp.custom")
+	if got := appKeysLeft(t, dir, sqid, "derp"); len(got) != 2 {
+		t.Fatalf("bytes destroyed while the flag was unreadable: %v", got)
+	}
+	if !strings.Contains(logged.String(), "cannot read the production flag") {
+		t.Errorf("no refusal logged; log was:\n%s", logged.String())
+	}
 }

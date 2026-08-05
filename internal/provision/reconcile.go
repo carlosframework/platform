@@ -171,6 +171,37 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 		return seedCache[k], seedKnown[k]
 	}
 
+	// --- trash cache, per (acct, app), lazily ---------------------------------
+	// An app in the trash provisions nothing. domains.Reconcile drops a
+	// trashed app's routes every pass, so minting (or seed-converging) here
+	// would re-raise them next tick and the two loops would fight forever.
+	// The record stays in recs, so the removal phase below never retires the
+	// route either — dropping a trashed app's routes is domains.Reconcile's
+	// call alone, with its production-flag guard; this pass only declines to
+	// create. An unreadable or malformed marker declines minting too: not
+	// minting is the reversible direction, and a bucket writer who could
+	// plant a marker to stall minting can already retire the instance
+	// outright by deleting its record.
+	trashCache := map[acctApp]bool{}
+	trashSeen := map[acctApp]bool{}
+	trashedFor := func(acct, app string) bool {
+		k := acctApp{acct, app}
+		if trashSeen[k] {
+			return trashCache[k]
+		}
+		trashSeen[k] = true
+		tomb, err := release.ReadAppTombstone(ctx, s, acct, app)
+		switch {
+		case err != nil:
+			log.Printf("provision: trash marker for %s/%s unreadable: %v — not minting for this app", acct, app, err)
+			trashCache[k] = true
+		case tomb != nil:
+			log.Printf("provision: %s/%s is in the trash — not minting instance routes for it", acct, app)
+			trashCache[k] = true
+		}
+		return trashCache[k]
+	}
+
 	// --- mint / converge / conflict -------------------------------------------
 	routes, err := reg.List()
 	if err != nil {
@@ -182,6 +213,9 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 	}
 
 	for _, rec := range recs {
+		if trashedFor(rec.Account, rec.App) {
+			continue
+		}
 		// A mint-only fallback ("", the record-already-written-is-truth
 		// case) is fine here even when the manifest is unreadable this
 		// pass — there is no existing seed value a brand new route could

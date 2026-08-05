@@ -363,15 +363,18 @@ func TestDomainsTickConfig(t *testing.T) {
 		return func(k string) string { return m[k] }
 	}
 
-	if got := domainsTickConfig(env(map[string]string{}), "9.9.9.9"); !reflect.DeepEqual(got, domains.Config{}) {
-		t.Errorf("unset PLATFORM_APPS_DOMAIN: config = %+v, want zero", got)
+	if got, err := domainsTickConfig(env(map[string]string{}), "9.9.9.9"); !reflect.DeepEqual(got, domains.Config{}) || err != nil {
+		t.Errorf("unset PLATFORM_APPS_DOMAIN: config = %+v, err = %v, want zero, nil", got, err)
 	}
 
-	got := domainsTickConfig(env(map[string]string{
+	got, err := domainsTickConfig(env(map[string]string{
 		"PLATFORM_APPS_DOMAIN": "oncarlos.test",
 		"PLATFORM_EDGE_IPS":    "203.0.113.7, 198.51.100.9",
 		"CARLOS_DATA_DIR":      "/custom",
 	}), "9.9.9.9")
+	if err != nil {
+		t.Errorf("configured deployment with no release key: err = %v, want nil", err)
+	}
 	if got.AppsDomain != "oncarlos.test" {
 		t.Errorf("AppsDomain = %q", got.AppsDomain)
 	}
@@ -386,7 +389,7 @@ func TestDomainsTickConfig(t *testing.T) {
 	}
 
 	// No explicit edge IPs: the box's own public IP (IMDS) is the default.
-	got = domainsTickConfig(env(map[string]string{"PLATFORM_APPS_DOMAIN": "oncarlos.test"}), "9.9.9.9")
+	got, _ = domainsTickConfig(env(map[string]string{"PLATFORM_APPS_DOMAIN": "oncarlos.test"}), "9.9.9.9")
 	if !reflect.DeepEqual(got.EdgeIPs, []string{"9.9.9.9"}) {
 		t.Errorf("EdgeIPs = %v, want the public-IP fallback", got.EdgeIPs)
 	}
@@ -396,12 +399,76 @@ func TestDomainsTickConfig(t *testing.T) {
 
 	// No edge IPs knowable at all: DNS stamping stands down (Resolve nil),
 	// but minting still runs — the domain still works, only health is unknown.
-	got = domainsTickConfig(env(map[string]string{"PLATFORM_APPS_DOMAIN": "oncarlos.test"}), "")
+	got, _ = domainsTickConfig(env(map[string]string{"PLATFORM_APPS_DOMAIN": "oncarlos.test"}), "")
 	if got.EdgeIPs != nil || got.Resolve != nil {
 		t.Errorf("no known edge IPs: EdgeIPs = %v Resolve nil? %v — stamping must stand down, not guess", got.EdgeIPs, got.Resolve == nil)
 	}
 	if got.AppsDomain != "oncarlos.test" {
 		t.Error("minting must stay configured even without edge IPs")
+	}
+}
+
+// TestDomainsTickConfigReleasePubKey pins the auto-purge's arming condition.
+// The reconcile pass destroys objects only when it can VERIFY an app's
+// production flag, so the key is what switches purging on — and a missing or
+// unparseable one leaves it off rather than failing the loop, because hiding
+// a trashed app (reversible) must keep working on a box that may not destroy
+// anything (irreversible).
+func TestDomainsTickConfigReleasePubKey(t *testing.T) {
+	env := func(m map[string]string) func(string) string {
+		return func(k string) string { return m[k] }
+	}
+	_, pubB64, err := release.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := domainsTickConfig(env(map[string]string{
+		"PLATFORM_APPS_DOMAIN":  "oncarlos.test",
+		"CARLOS_RELEASE_PUBKEY": pubB64,
+	}), "9.9.9.9")
+	if err != nil {
+		t.Fatalf("a good key returned err = %v", err)
+	}
+	want, err := release.ParsePublicKey(pubB64, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !got.ReleasePub.Equal(want) {
+		t.Errorf("ReleasePub = %x, want %x", got.ReleasePub, want)
+	}
+
+	// UNSET and UNPARSEABLE both leave purging off, and the caller must be
+	// able to tell them apart — release.ParsePublicKey says the same sentence
+	// for both, so the distinction lives here: unset is (nil, nil), a typo is
+	// (nil, error). domainsLoop logs the error verbatim, which is the one line
+	// an operator reads when purging silently is not happening.
+	for _, key := range []string{"", "   "} {
+		got, err = domainsTickConfig(env(map[string]string{
+			"PLATFORM_APPS_DOMAIN":  "oncarlos.test",
+			"CARLOS_RELEASE_PUBKEY": key,
+		}), "9.9.9.9")
+		if got.ReleasePub != nil || err != nil {
+			t.Errorf("CARLOS_RELEASE_PUBKEY=%q: ReleasePub = %x, err = %v — unset must be silent, not an error", key, got.ReleasePub, err)
+		}
+	}
+	for _, key := range []string{"not-base64!!", base64.StdEncoding.EncodeToString([]byte("short"))} {
+		got, err = domainsTickConfig(env(map[string]string{
+			"PLATFORM_APPS_DOMAIN":  "oncarlos.test",
+			"CARLOS_RELEASE_PUBKEY": key,
+		}), "9.9.9.9")
+		if got.ReleasePub != nil {
+			t.Errorf("CARLOS_RELEASE_PUBKEY=%q armed purging with %x", key, got.ReleasePub)
+		}
+		if err == nil {
+			t.Errorf("CARLOS_RELEASE_PUBKEY=%q returned no error — a typo would be logged as \"not set\"", key)
+		} else if !strings.Contains(err.Error(), "CARLOS_RELEASE_PUBKEY") {
+			t.Errorf("CARLOS_RELEASE_PUBKEY=%q: err = %v, want it to name the variable", key, err)
+		}
+		// The rest of the pass is unaffected: hiding trashed apps is
+		// reversible and must not stop because a key is mistyped.
+		if got.AppsDomain != "oncarlos.test" || got.Resolve == nil {
+			t.Errorf("CARLOS_RELEASE_PUBKEY=%q disabled the whole pass: %+v", key, got)
+		}
 	}
 }
 

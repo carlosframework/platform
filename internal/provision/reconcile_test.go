@@ -523,3 +523,82 @@ func TestReconcileDuplicateHostAcrossAccountsFirstSeenWins(t *testing.T) {
 		t.Errorf("duplicate host produced %d routes, want exactly 1: %+v %v", len(routes), routes, err)
 	}
 }
+
+// Trash: an app in the trash provisions nothing. Its record may still be in
+// the bucket (purge is what deletes it), but minting a route for it would
+// fight domains.Reconcile's trash pass — which drops a trashed app's routes
+// every tick — forever. Restore lifts the refusal the very next pass.
+func TestReconcileDeclinesTrashedApp(t *testing.T) {
+	s, sqid := setup(t)
+	if err := CreateRecord(ctx, s, acmeRecord(sqid)); err != nil {
+		t.Fatal(err)
+	}
+	if err := release.TrashApp(ctx, s, sqid, "tito", "paul@keymail.dev", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	reg := regWith(t)
+	cfg := ReconcileConfig{Region: "ie", Pools: []string{"tito"}, DataDir: "/data"}
+	if err := Reconcile(ctx, s, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if rt, err := reg.Get("acme.go.tito.io"); err != nil || rt != nil {
+		t.Fatalf("minted a trashed app's instance route: %+v %v", rt, err)
+	}
+
+	if err := release.RestoreApp(ctx, s, sqid, "tito"); err != nil {
+		t.Fatal(err)
+	}
+	if err := Reconcile(ctx, s, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+	mustGet(t, reg, "acme.go.tito.io")
+}
+
+// Trash: declining to MINT is the whole refusal — a route that already
+// exists when the app is trashed is not retired by this pass. Its record is
+// still in the bucket (present in recs), so the removal phase's "record
+// gone" trigger never fires; dropping a trashed app's routes is
+// domains.Reconcile's call alone, behind its production-flag guard.
+func TestReconcileLeavesTrashedAppsExistingRoute(t *testing.T) {
+	s, sqid := setup(t)
+	if err := CreateRecord(ctx, s, acmeRecord(sqid)); err != nil {
+		t.Fatal(err)
+	}
+	reg := regWith(t, registry.Route{
+		Host: "acme.go.tito.io", Slug: "acme", Kind: "instance",
+		Socket: "/run/carlos/acme.go.tito.io.sock", DBPath: "/data/acme.go.tito.io.db",
+		App: "tito", Account: sqid, Pool: "tito", Region: "ie", Channel: "stable",
+		Hibernate: true, Provisioned: true, Seed: `["seed"]`, Status: "ready",
+	})
+	if err := release.TrashApp(ctx, s, sqid, "tito", "paul@keymail.dev", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	cfg := ReconcileConfig{Region: "ie", Pools: []string{"tito"}, DataDir: "/data"}
+	if err := Reconcile(ctx, s, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+	mustGet(t, reg, "acme.go.tito.io")
+}
+
+// Trash: an unreadable or malformed marker also declines minting — not
+// minting is the reversible direction, and a writer who could plant garbage
+// here to stall minting can already retire the instance outright by
+// deleting its record.
+func TestReconcileDeclinesUnreadableTrashMarker(t *testing.T) {
+	s, sqid := setup(t)
+	if err := CreateRecord(ctx, s, acmeRecord(sqid)); err != nil {
+		t.Fatal(err)
+	}
+	if err := release.TrashApp(ctx, s, sqid, "tito", "paul@keymail.dev", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	putReplace(t, s, release.AppTombstoneKey(sqid, "tito"), []byte("{not json"))
+	reg := regWith(t)
+	cfg := ReconcileConfig{Region: "ie", Pools: []string{"tito"}, DataDir: "/data"}
+	if err := Reconcile(ctx, s, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if rt, err := reg.Get("acme.go.tito.io"); err != nil || rt != nil {
+		t.Fatalf("an unreadable trash marker still minted a route: %+v %v", rt, err)
+	}
+}

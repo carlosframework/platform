@@ -2,6 +2,7 @@ package domains
 
 import (
 	"context"
+	"crypto/ed25519"
 	"crypto/x509"
 	"encoding/json"
 	"encoding/pem"
@@ -37,6 +38,12 @@ type Config struct {
 	AcmeDir string
 	// Now is the clock seam; nil = time.Now.
 	Now func() time.Time
+	// ReleasePub verifies the production flag: before a trash marker is
+	// allowed to drop an app's routes (§1c) and again before the auto-purge
+	// pass destroys anything (§1d). nil disables purging entirely — a box
+	// that cannot verify must not destroy — and leaves the route-drop
+	// unguarded, which §1c explains and accepts.
+	ReleasePub ed25519.PublicKey
 }
 
 // Reconcile runs the spec §3 steps in order, idempotently: bucket account
@@ -46,9 +53,14 @@ type Config struct {
 // host must never take the pass down; only setup-level failures (listing the
 // bucket or the registry) return an error.
 //
-// The one destructive move — removing a route — happens ONLY for routes with
-// Platform set whose canary channel pointer is gone from the bucket. Custom
-// domains are owner property; reconciliation never touches them.
+// Removing a route happens on exactly two grounds. INFERRED: a route with
+// Platform set whose canary channel pointer is gone from the bucket — and
+// inference stops there, because custom domains are owner property.
+// INSTRUCTED: every route of an app carrying a valid trash marker, custom
+// domains included. The marker is not something this pass inferred; it is the
+// owner saying stop serving this app, and a custom domain still serving a
+// "deleted" app would be the worse betrayal (§1c) — unless the app is flagged
+// production, which outranks the marker on any box that can verify the flag.
 func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg Config) error {
 	if cfg.AppsDomain == "" {
 		return nil // inert until configured
@@ -125,6 +137,64 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 		known[sqid] = true
 	}
 
+	// --- 1c. trashed apps ----------------------------------------------------
+	// A valid trash marker (apps/<sqid>/<app>/deleted.json) is the owner's
+	// explicit instruction to stop serving the app. This extends the pass's
+	// destructive-move charter deliberately: inference never destroys owner
+	// property, but a marker is not inference — so ALL the app's routes go,
+	// custom domains included. A custom domain that kept serving a "deleted"
+	// app would be the worse betrayal. A marker that fails validation
+	// (ReadAppTombstone) changes nothing: an instruction we cannot fully
+	// believe must not destroy routes, so the app stays live and the log
+	// says why, every pass, until someone fixes or removes the object.
+	//
+	// And a valid marker does NOT outrank the production flag. The marker is
+	// unsigned by design — anything holding PutObject on the bucket can write
+	// one — so without this check a writer with no signing key could park a
+	// marker on a production app and take its routes down fleet-wide, on
+	// every box, at the next tick. Dropping every route of a production app
+	// is an outage, which is precisely what the flag exists to prevent, so
+	// the same contradiction the purge path refuses (§1d) is refused here:
+	// flag ON, or flag UNREADABLE, and the marker is not acted on at all.
+	//
+	// Collected before the linkage below purely so the set is complete when
+	// the removal pass (right after 1b's stamping) reads it. The linkage
+	// itself does NOT skip trashed apps — see the stamping loop for why.
+	trashed := map[appKey]*release.AppTombstone{}
+	for _, key := range keys {
+		acct, app, prefix, ok := appKeyOwner(key, known)
+		if !ok || key != prefix+"deleted.json" {
+			continue
+		}
+		tomb, err := release.ReadAppTombstone(ctx, s, acct, app)
+		if err != nil {
+			log.Printf("domains: ignoring trash marker for %s/%s: %v", acct, app, err)
+			continue
+		}
+		if tomb == nil {
+			continue
+		}
+		// A KEYLESS box acts on the marker, deliberately. It cannot verify a
+		// flag, and the alternative — hold every trash forever wherever there
+		// is no pubkey — would break hiding entirely on legitimately keyless
+		// deployments, whose owners have no way to make the guard pass. The
+		// guard is where it matters: every SERVING box carries the pubkey
+		// already (adoption needs it), so production traffic is covered, and
+		// the destructive half (§1d) refuses outright without a key.
+		if cfg.ReleasePub != nil {
+			flag, err := release.GetProduction(ctx, s, cfg.ReleasePub, acct, app)
+			if err != nil {
+				log.Printf("domains: cannot read the production flag for %s/%s — refusing to act on the trash marker: %v", acct, app, err)
+				continue
+			}
+			if flag != nil && flag.Production {
+				log.Printf("domains: trash marker on production app %s/%s — refusing to act on it; turn production off first", acct, app)
+				continue
+			}
+		}
+		trashed[appKey{acct, app}] = tomb
+	}
+
 	// --- 1b. app→account linkage, from the KEY PATH --------------------------
 	// apps/<sqid>/<app>/… says the app belongs to that account. A legacy
 	// unqualified apps/<app>/… key says nothing at all since the read-fallback
@@ -146,6 +216,13 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 			owners[app] = append(owners[app], acct)
 		}
 	}
+	// Trashed apps are stamped here like any other, deliberately: the stamp is
+	// what makes the removal lookup below match. A route with an empty account
+	// column resolves to ops until 1b writes the account the BUCKET asserts,
+	// so skipping trashed apps here would leave such a row reading "ops" while
+	// its marker sits under the tenant's sqid — and the app would go on
+	// serving from its custom domain forever. Stamping a row that is about to
+	// be deleted costs one write and buys "ALL of them".
 	for i := range routes {
 		if routes[i].App == "" {
 			continue // an app-less route (status page, bare proxy) has no account
@@ -159,6 +236,46 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 			continue
 		}
 		routes[i].Account = acct
+	}
+
+	// Trashed apps stop routing NOW: every route of a trashed (account, app)
+	// is removed, and the shrunken slice is what minting sees, so nothing
+	// below re-mints an apex or canary host for an app in the trash.
+	if len(trashed) > 0 {
+		keptLive := routes[:0]
+		for _, rt := range routes {
+			if rt.App != "" && trashed[appKey{release.RouteAccount(rt), rt.App}] != nil {
+				if err := reg.Delete(rt.Host); err != nil {
+					log.Printf("domains: remove route %s of trashed app %s: %v", rt.Host, rt.App, err)
+					keptLive = append(keptLive, rt) // still there; try next pass
+					continue
+				}
+				log.Printf("domains: removed route %s — app %s is in the trash", rt.Host, rt.App)
+				continue
+			}
+			keptLive = append(keptLive, rt)
+		}
+		routes = keptLive
+	}
+
+	// --- 1d. auto-purge ------------------------------------------------------
+	// Trashed longer than TrashCooloff → destroy. The marker's own deleted_at
+	// is the clock (bucket-side; restore deletes the marker, so there is
+	// nothing to replay). PurgeApp RE-READS the marker immediately before
+	// destroying — this listing is only a hint — and re-checks the production
+	// flag; both guards fail toward keeping data. Idempotent and race-proof:
+	// concurrent boxes converge because every step tolerates already-gone and
+	// the marker goes last.
+	for k, tomb := range trashed {
+		if cfg.Now().Sub(tomb.DeletedAt) < release.TrashCooloff {
+			continue
+		}
+		if err := release.PurgeApp(ctx, s, cfg.ReleasePub, k.acct, k.app, cfg.Now()); err != nil {
+			log.Printf("domains: auto-purge %s/%s: %v", k.acct, k.app, err)
+			continue
+		}
+		log.Printf("domains: purged %s/%s — trashed %s, past the %s cooloff",
+			k.acct, k.app, tomb.DeletedAt.Format(time.RFC3339), release.TrashCooloff)
 	}
 
 	// --- 2. platform-domain minting ------------------------------------------
@@ -217,6 +334,9 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 			continue
 		}
 		k := appKey{acctOfKey, app}
+		if trashed[k] != nil {
+			continue // no canary host for an app in the trash
+		}
 		if canaryChannels[k] == nil {
 			canaryChannels[k] = map[string]bool{}
 		}

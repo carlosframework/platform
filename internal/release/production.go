@@ -68,6 +68,20 @@ func SetProduction(ctx context.Context, s Store, priv ed25519.PrivateKey, acct, 
 	if !ValidApp(app) {
 		return fmt.Errorf("set production: invalid app %q", app)
 	}
+	// A trashed app cannot be declared production, in EITHER direction: §3
+	// already refuses ship/promote to one, and a production flag appearing
+	// on an app in the trash would contradict the flag's own promise
+	// (production = never deletable). There is nothing legitimate to do to
+	// a trashed app's flag; restore first. Unreadable refuses too — the
+	// usual direction: a caller about to declare production must never act
+	// as though a marker it cannot verify simply isn't there.
+	tomb, err := ReadAppTombstone(ctx, s, acct, app)
+	if err != nil {
+		return fmt.Errorf("set production: cannot check the trash marker for %s/%s: %w", acct, app, err)
+	}
+	if tomb != nil {
+		return fmt.Errorf("set production: %s/%s is in the trash — restore it before flagging it production", acct, app)
+	}
 	key := ProductionKey(acct, app)
 	raw, etag, err := s.Get(ctx, key)
 	if errors.Is(err, os.ErrNotExist) {
