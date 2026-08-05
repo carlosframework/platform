@@ -113,6 +113,19 @@ resource "aws_iam_role_policy" "host_route53" {
         Effect   = "Allow"
         Action   = ["route53:ChangeResourceRecordSets"]
         Resource = [for z in var.route53_zone_ids : "arn:aws:route53:::hostedzone/${z}"]
+        # The box may touch ONLY _acme-challenge TXT records, and only via the
+        # two operations the edge issues (UPSERT in present, DELETE in cleanup).
+        # Without these conditions a zone grant is the whole zone — apex, MX,
+        # NS — and this policy is the only bound on the box's DNS authority.
+        Condition = {
+          "ForAllValues:StringEquals" = {
+            "route53:ChangeResourceRecordSetsRecordTypes" = ["TXT"]
+            "route53:ChangeResourceRecordSetsActions"     = ["UPSERT", "DELETE"]
+          }
+          "ForAllValues:StringLike" = {
+            "route53:ChangeResourceRecordSetsNormalizedRecordNames" = ["_acme-challenge.*"]
+          }
+        }
       },
       {
         Effect   = "Allow"
