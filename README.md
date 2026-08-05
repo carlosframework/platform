@@ -110,9 +110,9 @@ origin), expires in 90 days, and is listed with a revoke button at
     carlos auth logout                       # revokes the token, then forgets it
 
 **Shipping from a logged-in laptop.** Once you're logged in, `ship`,
-`promote`, `rollback` and `channels` speak through the console instead of the
-bucket directly — no `CARLOS_DEPLOYMENT_BUCKET`/`_DIR` on a developer's
-machine at all:
+`promote`, `rollback`, `channels`, and `env`/`secrets` (issue #43) speak
+through the console instead of the bucket directly — no
+`CARLOS_DEPLOYMENT_BUCKET`/`_DIR` on a developer's machine at all:
 
     carlos ship -app blog -version $(git rev-parse --short HEAD) -target linux-arm64 blog-linux-arm64
     carlos promote -app blog abc1234 canary/my-branch
@@ -191,6 +191,15 @@ sealed client-side via `carlos secrets` — the bucket never sees plaintext.
     carlos secrets set -app keymail SES_SECRET=...   # sealed with CARLOS_SECRETS_PUBKEY before upload
     carlos secrets list -app keymail                 # key names only — a value is never readable again
 
+Like `ship`/`promote` (see "From the CLI" above), `env` and `secrets` work
+through a logged-in console with no `CARLOS_DEPLOYMENT_BUCKET`/`_DIR` on your
+machine at all (issue #43) — `carlos auth login` alone is enough, including
+for `secrets set`: with no `CARLOS_SECRETS_PUBKEY` in your own shell, it
+seals against the console's own served public key instead (set via
+`CARLOS_SECRETS_PUBKEY` in *the console's* environment; the private half
+never leaves the hosts that hold it either way). Direct-bucket mode
+(`CARLOS_DEPLOYMENT_BUCKET`/`_DIR` set) is unchanged.
+
 The keypair is the mirror image of the release signing pair:
 `CARLOS_SECRETS_PUBKEY` only encrypts and can be held widely (CI, laptops
 — write-only credentials); `CARLOS_SECRETS_KEY` decrypts and belongs in
@@ -202,6 +211,9 @@ Hosts converge during the hourly root `carlos adopt` pass: with
 `/etc/carlos/apps/<route.Host>.env` (the file `carlos-app@.service`
 already reads) and restarts routes whose file changed. With it unset,
 config sync is inert — the same convention as every other optional loop.
+A write also reaches exec-backed instances in seconds rather than waiting
+for that hourly pass (issue #44) via the agent's own fast poll loop; run
+`carlos env sync -app <a>` to request convergence on demand.
 
 Operational notes:
 

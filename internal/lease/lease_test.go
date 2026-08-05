@@ -233,3 +233,98 @@ func TestReplicateWithLease_MutualExclusion(t *testing.T) {
 		t.Fatalf("third close: %v", err)
 	}
 }
+
+// TestDarkHostCannotReclaimAfterFailover proves the dark-then-returns half of
+// failover (issue #53): host A holds the lease and goes DARK — stops renewing
+// but never releases, the kill -9 / power-cut shape. Its lock.json stays in
+// S3 with the expiry already stamped on it, so:
+//
+//  1. while that expiry is still in the future a peer is refused — dark is
+//     not the same as expired, and nobody may jump a live lease;
+//  2. once it lapses, host B claims it — the failover wake;
+//  3. A comes back and tries to pick up where it left off, and MUST lose,
+//     loudly, with a *HeldError. A returning dark host silently reclaiming a
+//     lease that has moved on is the split-brain this lock exists to prevent.
+//
+// The other half of failover — a fallback host's activator waking the
+// instance from the regional bucket — is the existing activator wake path and
+// is covered by the activator's own tests; nothing about it is new here.
+//
+// Runs on a 15s TTL through the acquireTTL seam; at the production LeaseTTL
+// the same sequence would take 15 minutes.
+func TestDarkHostCannotReclaimAfterFailover(t *testing.T) {
+	bucket, prefix, region := liveConfig(t)
+	ctx := context.Background()
+	const shortTTL = 15 * time.Second
+
+	a, err := acquireTTL(ctx, bucket, prefix, region, shortTTL)
+	if err != nil {
+		t.Fatalf("A initial acquire: %v", err)
+	}
+	acquiredAt := time.Now()
+	// A goes dark. rn.stop() cancels the renewal goroutine's context and
+	// waits for it to exit; it makes no S3 call of any kind, so lock.json
+	// survives untouched and simply runs out its stamped TTL. Without this
+	// line A would renew every shortTTL/3 and step 2 below could never
+	// happen — that is what makes the stop load-bearing.
+	a.rn.stop()
+
+	// Dark is not expired: A's lock is still in force, so B must be refused —
+	// and refused BY THE LEASE, not by a throttle, a 5xx or a credential
+	// hiccup, which would let this leg pass while proving nothing. So the
+	// refusal has to be a *HeldError carrying a live expiry, exactly as
+	// TestReplicateWithLease_MutualExclusion demands of its second claimant.
+	// (Both "hosts" run in this one process and therefore share the leaser's
+	// owner string, so the expiry — not the name — is what identifies the
+	// holder here.)
+	peer, err := acquireTTL(ctx, bucket, prefix, region, shortTTL)
+	if err == nil {
+		elapsed := time.Since(acquiredAt)
+		_ = peer.Release(ctx)
+		if elapsed >= shortTTL {
+			t.Fatalf("second acquire only returned %s after A acquired, past the %s TTL: this environment is too slow for the test's timing margins, which is not the same as a mutual-exclusion failure", elapsed, shortTTL)
+		}
+		t.Fatalf("B acquired after %s while A's un-expired %s lease was still held", elapsed, shortTTL)
+	}
+	var stillHeld *HeldError
+	if !errors.As(err, &stillHeld) {
+		t.Fatalf("peer refused while A was dark-but-live, but not with *HeldError: %v — an S3 or credential failure here would make this leg vacuous", err)
+	}
+	if !stillHeld.ExpiresAt.After(time.Now()) {
+		t.Fatalf("peer refused by an ALREADY-EXPIRED lease (expires %s, %s after A acquired); want A's still-live lease", stillHeld.ExpiresAt.Format(time.RFC3339), time.Since(acquiredAt))
+	}
+	t.Logf("dark is not expired: peer refused by A's live lease until %s", stillHeld.ExpiresAt.Format(time.RFC3339))
+
+	time.Sleep(shortTTL + 5*time.Second) // let A's abandoned lease lapse
+
+	b, err := acquireTTL(ctx, bucket, prefix, region, shortTTL)
+	if err != nil {
+		t.Fatalf("B acquire after A's lease expired (the failover wake): %v", err)
+	}
+	bHeldFrom := time.Now()
+	defer b.Release(ctx)
+
+	// A returns from the dead and tries to resume.
+	if revenant, err := acquireTTL(ctx, bucket, prefix, region, shortTTL); err == nil {
+		elapsed := time.Since(bHeldFrom)
+		_ = revenant.Release(ctx)
+		if elapsed >= shortTTL {
+			// B's own lease had lapsed by then (B is not renewed here either),
+			// so A winning proves nothing. Say so rather than cry split brain.
+			t.Fatalf("A's re-acquire only returned %s after B took over, past the %s TTL: this environment is too slow for the test's timing margins", elapsed, shortTTL)
+		}
+		t.Fatal("returning dark host reclaimed the lease B now holds — split brain")
+	} else {
+		var held *HeldError
+		if !errors.As(err, &held) {
+			t.Fatalf("returning dark host got %v, want *HeldError (it must lose the race)", err)
+		}
+		// The refusal has to come from B's LIVE lease. An expiry already in
+		// the past would mean the acquire lost for some other reason and the
+		// test would be proving nothing.
+		if !held.ExpiresAt.After(time.Now()) {
+			t.Fatalf("returning host refused by an already-expired lease (expires %s); want B's live lease", held.ExpiresAt.Format(time.RFC3339))
+		}
+		t.Logf("returning dark host lost the race, as required: %v", err)
+	}
+}

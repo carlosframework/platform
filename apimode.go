@@ -31,7 +31,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/carlosframework/platform/internal/appconfig"
 	"github.com/carlosframework/platform/internal/caps"
+	"github.com/carlosframework/platform/internal/ledger"
 )
 
 // apiSession is the resolved API mode: which console, as whom. console and
@@ -167,12 +169,42 @@ type apiShipResult struct {
 	NoOp bool
 }
 
-// apiPath builds one /api/cli/apps/{account}/{app}/... path. account is
+// apiAcct is one resolved -account/-account-id pair, API-mode: the segment
+// the console will resolve, and whether it must match as a sqid only.
+type apiAcct struct {
+	Seg   string
+	Exact bool
+}
+
+// apiAccount is resolveAccount's API-mode counterpart. Names resolve
+// SERVER-side against the caller's memberships, so -account travels
+// verbatim; -account-id travels as the segment plus exact=sqid, so the
+// console never name-matches it. Both flags are trimmed exactly as
+// resolveAccount trims them, so `-account " ops "` means the same thing in
+// either mode, and -account-id passes the same checkAccountID gate — a name
+// there is refused on this side of the wire, not turned into a 404 the
+// console cannot explain.
+func apiAccount(raw, rawID *string) apiAcct {
+	if id := checkAccountID(*rawID); id != "" {
+		return apiAcct{Seg: id, Exact: true}
+	}
+	return apiAcct{Seg: strings.TrimSpace(*raw)}
+}
+
+// apiPath builds one /api/cli/apps/{account}/{app}/... path. The segment is
 // passed through verbatim (sqid or name, exactly what -account carried,
 // default "ops") — the console resolves it against the caller's own
 // memberships; this client must never resolve it against a local registry.
-func apiPath(account, app, tail string) string {
-	return "/api/cli/apps/" + url.PathEscape(account) + "/" + url.PathEscape(app) + tail
+// -account-id adds ?exact=sqid, the console-side switch that makes the
+// segment match as a sqid ONLY (internal/console/apicli.go). Plain string
+// concatenation is safe here because no tail this package builds carries a
+// query string of its own — every one is a bare path.
+func apiPath(a apiAcct, app, tail string) string {
+	p := "/api/cli/apps/" + url.PathEscape(a.Seg) + "/" + url.PathEscape(app) + tail
+	if a.Exact {
+		p += "?exact=sqid"
+	}
+	return p
 }
 
 // notFoundErr is what every call here returns for a 404 whose body carries
@@ -287,12 +319,12 @@ func stableRefusal(status int, body []byte) (error, bool) {
 // carries (RUNG names in From/To) is not what the caller prints: the CLI
 // already knows the version/channel it asked for and prints those, never
 // res.From/res.To.
-func (s *apiSession) promote(ctx context.Context, account, app, version, channel string) (apiPromoteResult, error) {
+func (s *apiSession) promote(ctx context.Context, a apiAcct, app, version, channel string) (apiPromoteResult, error) {
 	in := struct {
 		Version string `json:"version"`
 		Channel string `json:"channel"`
 	}{version, channel}
-	status, body, err := s.postJSON(ctx, apiPath(account, app, "/promote"), in)
+	status, body, err := s.postJSON(ctx, apiPath(a, app, "/promote"), in)
 	if err != nil {
 		return apiPromoteResult{}, err
 	}
@@ -314,11 +346,11 @@ func (s *apiSession) promote(ctx context.Context, account, app, version, channel
 // rollback asks the console to roll channel back to its previous version.
 // There is no noop case for a rollback — it either has a previous version to
 // land on (409 if not) or it doesn't — so this stays error-only.
-func (s *apiSession) rollback(ctx context.Context, account, app, channel string) error {
+func (s *apiSession) rollback(ctx context.Context, a apiAcct, app, channel string) error {
 	in := struct {
 		Channel string `json:"channel"`
 	}{channel}
-	status, body, err := s.postJSON(ctx, apiPath(account, app, "/rollback"), in)
+	status, body, err := s.postJSON(ctx, apiPath(a, app, "/rollback"), in)
 	if err != nil {
 		return err
 	}
@@ -332,8 +364,8 @@ func (s *apiSession) rollback(ctx context.Context, account, app, channel string)
 }
 
 // channels reads one app's channel ladder through the console.
-func (s *apiSession) channels(ctx context.Context, account, app string) ([]apiChannel, error) {
-	status, body, err := s.getJSON(ctx, apiPath(account, app, "/channels"))
+func (s *apiSession) channels(ctx context.Context, a apiAcct, app string) ([]apiChannel, error) {
+	status, body, err := s.getJSON(ctx, apiPath(a, app, "/channels"))
 	if err != nil {
 		return nil, err
 	}
@@ -362,6 +394,290 @@ func (s *apiSession) channels(ctx context.Context, account, app string) ([]apiCh
 	return out, nil
 }
 
+// ledgerAppend asks the console to CAS-append one entry to name's chain,
+// stamping writer from the caller's own authenticated identity server-side
+// (never client-supplied — apiledger.go). A 503 here is contention (too many
+// writers accruing the same chain at once, ledger.ErrBusy) — retry-worthy,
+// which is exactly what apiErrorFromBody's json-first decode surfaces, since
+// ledgerStoreError answers it with a real "{"error": "..."}" body, not a bare
+// status.
+func (s *apiSession) ledgerAppend(ctx context.Context, a apiAcct, app, name string, payload json.RawMessage) (ledger.Appended, error) {
+	var out ledger.Appended
+	status, body, err := s.postJSON(ctx, apiPath(a, app, "/ledgers/"+url.PathEscape(name)+"/append"),
+		map[string]json.RawMessage{"payload": payload})
+	if err != nil {
+		return out, err
+	}
+	if status != http.StatusOK {
+		return out, apiErrorFromBody(status, body)
+	}
+	return out, json.Unmarshal(body, &out)
+}
+
+// ledgerHead reads name's HEAD.json through the console. Its 404 is answered
+// with a dedicated message rather than apiErrorFromBody's generic membership
+// text: an unknown LEDGER under an app the caller does belong to is a
+// different, much more common case ("nothing appended yet") than "check
+// -account and -app", and deserves to say so.
+func (s *apiSession) ledgerHead(ctx context.Context, a apiAcct, app, name string) (ledger.Head, error) {
+	var out ledger.Head
+	status, body, err := s.getJSON(ctx, apiPath(a, app, "/ledgers/"+url.PathEscape(name)+"/head"))
+	if err != nil {
+		return out, err
+	}
+	if status == http.StatusNotFound {
+		return out, fmt.Errorf("no %q ledger yet for this app", name)
+	}
+	if status != http.StatusOK {
+		return out, apiErrorFromBody(status, body)
+	}
+	return out, json.Unmarshal(body, &out)
+}
+
+// ledgerList reads an app's ledger names and its publish manifest through
+// the console. The raw body is handed back rather than a decoded struct:
+// {"manifest": Manifest|null, "ledgers": [...]} is the caller's shape to
+// interpret (a null manifest means "never published" — a caller-side zero
+// value would erase that distinction), and the CLI print path decodes it
+// itself right where it decides what to show a human.
+func (s *apiSession) ledgerList(ctx context.Context, a apiAcct, app string) ([]byte, error) {
+	status, body, err := s.getJSON(ctx, apiPath(a, app, "/ledgers"))
+	if err != nil {
+		return nil, err
+	}
+	if status != http.StatusOK {
+		return nil, apiErrorFromBody(status, body)
+	}
+	return body, nil
+}
+
+// ledgerPublish adds (or, with public:false, removes) named ledgers from the
+// set an app serves publicly. The console applies it as a read-modify-write
+// on the stored manifest, so the request says what to CHANGE and only the
+// response says what is public NOW — a set that may well name ledgers this
+// call never mentioned. That resulting manifest is the return value: without
+// it the CLI could only echo the caller's own argument back at them, which
+// is exactly how someone comes to believe they unpublished a chain they
+// didn't.
+func (s *apiSession) ledgerPublish(ctx context.Context, a apiAcct, app string, m ledger.Manifest) (ledger.Manifest, error) {
+	status, body, err := s.postJSON(ctx, apiPath(a, app, "/ledgers/publish"), m)
+	if err != nil {
+		return ledger.Manifest{}, err
+	}
+	if status != http.StatusOK {
+		return ledger.Manifest{}, apiErrorFromBody(status, body)
+	}
+	var out ledger.Manifest
+	if err := json.Unmarshal(body, &out); err != nil {
+		return ledger.Manifest{}, fmt.Errorf("ledger publish: unreadable response: %w", err)
+	}
+	return out, nil
+}
+
+// ledgerBlob posts raw bytes (not JSON) to the ledger's blobs door — a
+// content-addressed, create-only upload (ledger.PutBlob; a re-post of the
+// same bytes is a no-op, matching ship's artifact semantics). It follows
+// getJSON's own request plumbing exactly — same base URL field, same bearer
+// header (apimode.go:212-230) — but with http.MethodPost and a
+// bytes.Reader body in place of GET/nil, since the wire body here is the
+// blob's raw bytes, never JSON.
+func (s *apiSession) ledgerBlob(ctx context.Context, a apiAcct, app, name string, body []byte) (string, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost,
+		s.c.base+apiPath(a, app, "/ledgers/"+url.PathEscape(name)+"/blobs"), bytes.NewReader(body))
+	if err != nil {
+		return "", err
+	}
+	if s.c.token != "" {
+		req.Header.Set("Authorization", "Bearer "+s.c.token)
+	}
+	res, err := s.c.httpc.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer res.Body.Close()
+	respBody, err := io.ReadAll(io.LimitReader(res.Body, 1<<20))
+	if err != nil {
+		return "", err
+	}
+	if res.StatusCode != http.StatusOK {
+		return "", apiErrorFromBody(res.StatusCode, respBody)
+	}
+	var out struct {
+		SHA256 string `json:"sha256"`
+	}
+	if err := json.Unmarshal(respBody, &out); err != nil {
+		return "", fmt.Errorf("ledger blob: unreadable response: %w", err)
+	}
+	return out.SHA256, nil
+}
+
+// putJSON runs one JSON PUT and hands back the status and raw body without
+// interpreting a non-200 as an error itself — mirrors postJSON exactly
+// (apimode.go), only the HTTP method differs: the config door's write route
+// is PUT (`PUT /api/cli/apps/{account}/{app}/config`, handleAPIConfigPut) —
+// "here is the state this bundle should carry", not an append.
+func (s *apiSession) putJSON(ctx context.Context, path string, in any) (int, []byte, error) {
+	raw, err := json.Marshal(in)
+	if err != nil {
+		return 0, nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, s.c.base+path, bytes.NewReader(raw))
+	if err != nil {
+		return 0, nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if s.c.token != "" {
+		req.Header.Set("Authorization", "Bearer "+s.c.token)
+	}
+	res, err := s.c.httpc.Do(req)
+	if err != nil {
+		return 0, nil, err
+	}
+	defer res.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(res.Body, 1<<20))
+	if err != nil {
+		return res.StatusCode, nil, err
+	}
+	return res.StatusCode, body, nil
+}
+
+// apiConfigVar is one row of a config bundle read back through the console —
+// GET /api/cli/apps/{account}/{app}/config's "vars" entries. Value is only
+// ever populated for Kind=="env": a secret row's value is structurally
+// absent on the wire (the console couldn't read it if it wanted to), so
+// Value simply decodes to "" for those rows, same as an env var's own empty
+// string would.
+type apiConfigVar struct {
+	Key, Kind, Value string
+}
+
+// apiConfig is one bundle's config read back through the console, mirroring
+// the GET door's response shape exactly. ExecDelivery and SecretsPubkey
+// decode to "" when the wire response omits them — exec_delivery for a
+// named-environment read (app-level only) or an unset default bundle;
+// secrets_pubkey when the console has no CARLOS_SECRETS_PUBKEY of its own
+// (see secretsPubKey's API-mode resolution order in appconfig_cli.go).
+// Environments is always present (possibly empty).
+type apiConfig struct {
+	Bundle        string
+	ExecDelivery  string
+	SecretsPubkey string
+	Environments  []string
+	Vars          []apiConfigVar
+}
+
+// configGet reads one app's config bundle through the console — the default
+// bundle when environment=="", the named environment's own bundle
+// otherwise (matching loadBundle's own environment=="" convention in
+// appconfig_cli.go). The query parameter is sent ONLY when environment is
+// non-empty: the server's own zero value for "no ?environment=" is an
+// absent parameter, not one carrying "".
+func (s *apiSession) configGet(ctx context.Context, a apiAcct, app, environment string) (apiConfig, error) {
+	// The one caller-side query append in this package: apiPath's own
+	// invariant ("no tail carries a query string") still holds — the tail
+	// here is a bare "/config" — but apiPath itself may have added
+	// ?exact=sqid for an -account-id call, so this append has to pick its
+	// separator instead of assuming "?".
+	path := apiPath(a, app, "/config")
+	if environment != "" {
+		sep := "?"
+		if strings.Contains(path, "?") {
+			sep = "&"
+		}
+		path += sep + "environment=" + url.QueryEscape(environment)
+	}
+	status, body, err := s.getJSON(ctx, path)
+	if err != nil {
+		return apiConfig{}, err
+	}
+	if status != http.StatusOK {
+		return apiConfig{}, apiErrorFromBody(status, body)
+	}
+	var res struct {
+		Bundle        string   `json:"bundle"`
+		ExecDelivery  string   `json:"exec_delivery"`
+		SecretsPubkey string   `json:"secrets_pubkey"`
+		Environments  []string `json:"environments"`
+		Vars          []struct {
+			Key   string `json:"key"`
+			Kind  string `json:"kind"`
+			Value string `json:"value"`
+		} `json:"vars"`
+	}
+	if err := json.Unmarshal(body, &res); err != nil {
+		return apiConfig{}, fmt.Errorf("config: unreadable response: %w", err)
+	}
+	out := apiConfig{
+		Bundle:        res.Bundle,
+		ExecDelivery:  res.ExecDelivery,
+		SecretsPubkey: res.SecretsPubkey,
+		Environments:  res.Environments,
+		Vars:          make([]apiConfigVar, len(res.Vars)),
+	}
+	for i, v := range res.Vars {
+		out.Vars[i] = apiConfigVar{Key: v.Key, Kind: v.Kind, Value: v.Value}
+	}
+	return out, nil
+}
+
+// apiConfigApply is one config write through the console's config door,
+// mirroring PUT /api/cli/apps/{account}/{app}/config's body exactly. Set's
+// values marshal through appconfig.Var's OWN json tags
+// (`{"kind","value","envelope"}`, value/envelope omitempty) — the wire
+// shape the spec pins for both env and secret vars, so no separate wire
+// struct is needed here. ExecDelivery is a pointer because "absent" (no
+// change requested) and "" are different requests on the wire, but the CLI
+// itself never sends "": SetExecDelivery("off") is always spelled "off",
+// the wire vocabulary handleAPIConfigPut maps onto SetExecDelivery("") —
+// see runEnvExecDelivery.
+type apiConfigApply struct {
+	Environment  string                   `json:"environment"`
+	Set          map[string]appconfig.Var `json:"set,omitempty"`
+	Unset        []string                 `json:"unset,omitempty"`
+	ExecDelivery *string                  `json:"exec_delivery,omitempty"`
+}
+
+// configApply sends one PUT to the console's config door — a set, an unset,
+// and an exec-delivery change all in one CAS write server-side
+// (appconfig.Apply / ApplyEnvironment carry both halves of a mixed
+// set+unset in one call; see internal/appconfig/generation.go). removed is
+// the server's count of unsets ACTUALLY present, never the argument count —
+// the same rule unsetVars already follows for direct mode (a count of
+// arguments reads as success for a typo'd key).
+func (s *apiSession) configApply(ctx context.Context, a apiAcct, app string, req apiConfigApply) (int, error) {
+	status, body, err := s.putJSON(ctx, apiPath(a, app, "/config"), req)
+	if err != nil {
+		return 0, err
+	}
+	if status != http.StatusOK {
+		return 0, apiErrorFromBody(status, body)
+	}
+	var res struct {
+		Result  string `json:"result"`
+		Removed int    `json:"removed"`
+	}
+	if err := json.Unmarshal(body, &res); err != nil {
+		return 0, fmt.Errorf("config: unreadable response: %w", err)
+	}
+	return res.Removed, nil
+}
+
+// configSync asks the console to touch app's generation object — the remote
+// half of `carlos env sync` (appconfig.TouchGeneration is the direct-mode
+// half; see runEnvSync in appconfig_cli.go). The response carries nothing
+// this client needs beyond success/failure: {"result": "requested"} is the
+// only body handleAPIConfigSync ever sends.
+func (s *apiSession) configSync(ctx context.Context, a apiAcct, app string) error {
+	status, body, err := s.postJSON(ctx, apiPath(a, app, "/config/sync"), struct{}{})
+	if err != nil {
+		return err
+	}
+	if status != http.StatusOK {
+		return apiErrorFromBody(status, body)
+	}
+	return nil
+}
+
 // shipTimeout bounds ship's own context — generous on purpose. The console
 // gives itself up to 10 minutes to read the request body and 2 minutes to
 // store it (internal/console/apicli.go), well past the 30s absolute Timeout
@@ -386,7 +702,7 @@ const shipTimeout = 15 * time.Minute
 // unknown-inside-a-known ones the strict decoder already reported and
 // ignored. nil (no -capabilities) omits the key entirely, so the meta part's
 // bytes stay byte-identical to what this verb sent yesterday.
-func (s *apiSession) ship(ctx context.Context, account, app, version, kind string, files map[string]string, capsSet *caps.Set) (apiShipResult, error) {
+func (s *apiSession) ship(ctx context.Context, a apiAcct, app, version, kind string, files map[string]string, capsSet *caps.Set) (apiShipResult, error) {
 	ctx, cancel := context.WithTimeout(ctx, shipTimeout)
 	defer cancel()
 
@@ -396,7 +712,7 @@ func (s *apiSession) ship(ctx context.Context, account, app, version, kind strin
 	}
 	sort.Strings(names)
 
-	status, body, err := s.c.doMultipart(ctx, apiPath(account, app, "/releases"), func(mw *multipart.Writer) error {
+	status, body, err := s.c.doMultipart(ctx, apiPath(a, app, "/releases"), func(mw *multipart.Writer) error {
 		var capsRaw json.RawMessage
 		if capsSet != nil {
 			b, err := json.Marshal(capsSet)

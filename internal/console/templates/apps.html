@@ -9,7 +9,7 @@
   <tr><th>App</th><th>Hosts</th><th>Instances</th><th>Status</th><th>Stable</th><th>Canary</th></tr>
   {{range .Apps}}
   <tr>
-    <td><a href="{{$.Base}}/apps/{{.App}}">{{.App}}</a></td>
+    <td><a href="{{$.Nav}}/apps/{{.App}}">{{.App}}</a></td>
     <td>{{.Hosts}}</td>
     <td>{{.Instances}}</td>
     <td>{{if .Statuses}}{{.Statuses}}{{else}}—{{end}}</td>

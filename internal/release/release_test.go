@@ -633,3 +633,146 @@ func TestShipRoundTripsACapabilityBlock(t *testing.T) {
 		t.Fatalf("capabilities round-tripped as %s, want %s", b, a)
 	}
 }
+
+// Fast-track (2026-08-04 console bake controls spec §5): re-sign the head
+// with the bake waiver — same version, same history, one new audit entry —
+// and never from a scoped key, at mint or at verification.
+func TestFastTrackWaivesTheHeadInPlace(t *testing.T) {
+	s := NewDirStore(t.TempDir())
+	ctx := context.Background()
+	priv, pub := testKeys(t)
+	shipRelease(t, s, "bab", "kass", "v1", "linux-amd64", []byte("b1"))
+	shipRelease(t, s, "bab", "kass", "v2", "linux-amd64", []byte("b2"))
+	if err := Promote(ctx, s, priv, "bab", "kass", "stable", "v1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := Promote(ctx, s, priv, "bab", "kass", "stable", "v2"); err != nil {
+		t.Fatal(err)
+	}
+
+	ver, err := FastTrack(ctx, s, priv, "bab", "kass", "stable", "paul@keymail.dev")
+	if err != nil {
+		t.Fatalf("FastTrack: %v", err)
+	}
+	if ver != "v2" {
+		t.Fatalf("FastTrack waived %q, want the head v2", ver)
+	}
+	p, err := Channel(ctx, s, pub, "bab", "kass", "stable")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !p.FastTrack || p.Version != "v2" {
+		t.Fatalf("pointer = version %s fast_track %v, want v2 waived", p.Version, p.FastTrack)
+	}
+	// History survives — a fast-tracked head must stay rollbackable.
+	if len(p.History) == 0 || p.History[0] != "v1" {
+		t.Fatalf("history = %v, want v1 preserved", p.History)
+	}
+	// The waiver is recorded on the trail it waives.
+	if len(p.Audit) == 0 || !p.Audit[0].FastTrack || p.Audit[0].Actor != "paul@keymail.dev" {
+		t.Fatalf("audit[0] = %+v, want a fast_track entry naming the actor", p.Audit)
+	}
+	// Idempotent: a second fast-track is a no-op success.
+	if _, err := FastTrack(ctx, s, priv, "bab", "kass", "stable", "paul@keymail.dev"); err != nil {
+		t.Fatalf("repeated FastTrack: %v", err)
+	}
+	// The NEXT promotion starts clean — fast_track is per write, never
+	// inherited (spec §5).
+	shipRelease(t, s, "bab", "kass", "v3", "linux-amd64", []byte("b3"))
+	if err := Promote(ctx, s, priv, "bab", "kass", "stable", "v3"); err != nil {
+		t.Fatal(err)
+	}
+	if p, _ := Channel(ctx, s, pub, "bab", "kass", "stable"); p.FastTrack {
+		t.Fatal("fast_track survived onto the next promotion")
+	}
+}
+
+// Root only, both directions (mint AND verification, like the grant cap):
+// a scoped signer cannot SIGN a fast-tracked pointer, and a hand-built
+// grant-bearing wrapper whose payload carries fast_track does not VERIFY.
+func TestFastTrackIsRootOnly(t *testing.T) {
+	s := NewDirStore(t.TempDir())
+	ctx := context.Background()
+	priv, pub := testKeys(t)
+	shipRelease(t, s, "bab", "kass", "v1", "linux-amd64", []byte("b1"))
+	if err := Promote(ctx, s, priv, "bab", "kass", "edge", "v1"); err != nil {
+		t.Fatal(err)
+	}
+	seed, grantB64, err := MintKeyGrant(priv, "builder", []string{RungEdge}, maxGrantTTL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, err := ParseSigningKey(seed, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	scoped, err := ScopedSigner(key, grantB64, pub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Mint side: the scoped signer refuses the payload.
+	if _, err := signPointer(scoped, &ChannelPointer{
+		App: "kass", Channel: "edge", Version: "v1", FastTrack: true,
+	}); err == nil || !strings.Contains(err.Error(), "root") {
+		t.Fatalf("a scoped signer signed a fast-tracked pointer (err=%v)", err)
+	}
+	// Verify side: build the wrapper by hand, exactly as a patched-out mint
+	// check would, and watch verification refuse it.
+	payload, _ := json.Marshal(ChannelPointer{Schema: 1, App: "kass", Channel: "edge",
+		Version: "v1", FastTrack: true, PromotedAt: timeNowTestHelper()})
+	b64 := base64.StdEncoding.EncodeToString(payload)
+	sg, err := parseGrantBlob(grantB64, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrapper, _ := json.Marshal(signedWrapper{
+		Payload: b64,
+		Sig:     base64.StdEncoding.EncodeToString(ed25519.Sign(key, []byte(b64))),
+		Grant:   sg,
+	})
+	if _, err := verifyPointer(pub, wrapper, "kass", "edge"); err == nil ||
+		!strings.Contains(err.Error(), "root") {
+		t.Fatalf("a scoped-signed fast_track pointer verified (err=%v)", err)
+	}
+}
+
+// The wire change is additive both ways: a pre-change pointer still parses
+// (no fast_track key at all), and a fast-tracked pointer parses in a struct
+// that predates the field — the old binary simply keeps baking.
+func TestFastTrackIsAdditiveOnTheWire(t *testing.T) {
+	s := NewDirStore(t.TempDir())
+	ctx := context.Background()
+	priv, _ := testKeys(t)
+	shipRelease(t, s, "bab", "kass", "v1", "linux-amd64", []byte("b1"))
+	if err := Promote(ctx, s, priv, "bab", "kass", "stable", "v1"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := FastTrack(ctx, s, priv, "bab", "kass", "stable", ""); err != nil {
+		t.Fatal(err)
+	}
+	raw, _, err := GetQualified(ctx, s, ChannelKey("bab", "kass", "stable"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sw signedWrapper
+	if err := json.Unmarshal(raw, &sw); err != nil {
+		t.Fatal(err)
+	}
+	payload, err := base64.StdEncoding.DecodeString(sw.Payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The old binary's shape: every pre-fast_track field, nothing else.
+	var old struct {
+		Schema  int    `json:"schema"`
+		App     string `json:"app"`
+		Channel string `json:"channel"`
+		Version string `json:"version"`
+	}
+	if err := json.Unmarshal(payload, &old); err != nil {
+		t.Fatalf("an old struct shape failed to parse a fast-tracked payload: %v", err)
+	}
+	if old.Version != "v1" {
+		t.Fatalf("old shape read version %q", old.Version)
+	}
+}

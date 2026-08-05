@@ -97,7 +97,7 @@ func openReg(t *testing.T, routes ...registry.Route) *registry.Registry {
 
 // unitRoute is the shape every capability route has: a ready, non-platform,
 // unit-backed instance of a known app.
-func unitRoute(host, app string) registry.Route {
+func capsUnitRoute(host, app string) registry.Route {
 	return registry.Route{Host: host, Kind: "instance", App: app, Backing: registry.BackingUnit, Status: "ready", Socket: "/run/carlos/apps/" + host + ".sock"}
 }
 
@@ -143,7 +143,7 @@ func TestCapabilityPassConvergesFromTheStagedManifestOfTheLiveVersion(t *testing
 	if err := release.PointLive(optDir, "keymail.dev", release.OpsAccount, "aaaaaaa", "keymail"); err != nil {
 		t.Fatal(err)
 	}
-	rt := unitRoute("keymail.dev", "keymail")
+	rt := capsUnitRoute("keymail.dev", "keymail")
 	rt.Caps = "port:25,port:587" // both granted; only the live manifest declares 25
 	reg := openReg(t, rt)
 
@@ -169,7 +169,7 @@ func TestCapabilityPassMaterializesAGrantAddedAfterTheVersionWentLive(t *testing
 	if err := release.PointLive(optDir, "keymail.dev", release.OpsAccount, "aaaaaaa", "keymail"); err != nil {
 		t.Fatal(err)
 	}
-	rt := unitRoute("keymail.dev", "keymail")
+	rt := capsUnitRoute("keymail.dev", "keymail")
 	reg := openReg(t, rt)
 
 	// Ungranted first: nothing binds.
@@ -217,7 +217,7 @@ func TestCapabilityPassIsQuietWhenNothingChanged(t *testing.T) {
 	if err := release.PointLive(optDir, "keymail.dev", release.OpsAccount, "aaaaaaa", "keymail"); err != nil {
 		t.Fatal(err)
 	}
-	rt := unitRoute("keymail.dev", "keymail")
+	rt := capsUnitRoute("keymail.dev", "keymail")
 	rt.Caps = "host-role,port:25"
 	reg := openReg(t, rt)
 
@@ -255,7 +255,7 @@ func TestCapabilityPassLeavesDropInsAloneWhenTheSiblingIsMissing(t *testing.T) {
 	if err := release.PointLive(optDir, "keymail.dev", release.OpsAccount, "aaaaaaa", "keymail"); err != nil {
 		t.Fatal(err)
 	}
-	rt := unitRoute("keymail.dev", "keymail")
+	rt := capsUnitRoute("keymail.dev", "keymail")
 	rt.Caps = "port:25"
 	reg := openReg(t, rt)
 	if err := capabilityPass(reg, optDir, o); err != nil {
@@ -303,7 +303,7 @@ func TestCapabilityPassStampsDBPathFromDataDBs(t *testing.T) {
 	if err := release.PointLive(optDir, "console.example.com", release.OpsAccount, "aaaaaaa", "console"); err != nil {
 		t.Fatal(err)
 	}
-	reg := openReg(t, unitRoute("console.example.com", "console"))
+	reg := openReg(t, capsUnitRoute("console.example.com", "console"))
 	if err := capabilityPass(reg, optDir, o); err != nil {
 		t.Fatal(err)
 	}
@@ -328,7 +328,7 @@ func TestCapabilityPassDoesNotRestampAnUnchangedDBPath(t *testing.T) {
 	if err := release.PointLive(optDir, "console.example.com", release.OpsAccount, "aaaaaaa", "console"); err != nil {
 		t.Fatal(err)
 	}
-	rt := unitRoute("console.example.com", "console")
+	rt := capsUnitRoute("console.example.com", "console")
 	rt.DBPath = filepath.Join(o.StateRoot, "console.example.com", "console.db")
 	reg := openReg(t, rt)
 
@@ -354,7 +354,7 @@ func TestCapabilityPassNeverClearsDBPathForAppReplication(t *testing.T) {
 	if err := release.PointLive(optDir, "keymail.dev", release.OpsAccount, "aaaaaaa", "keymail"); err != nil {
 		t.Fatal(err)
 	}
-	rt := unitRoute("keymail.dev", "keymail")
+	rt := capsUnitRoute("keymail.dev", "keymail")
 	rt.DBPath = "/data/keymail.dev.db"
 	reg := openReg(t, rt)
 
@@ -453,7 +453,7 @@ func TestBuildPlansAdvisesUngrantedDeclaredCapabilities(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			rt := unitRoute("keymail.dev", "keymail")
+			rt := capsUnitRoute("keymail.dev", "keymail")
 			rt.Caps = c.grants
 			_, advice := buildPlans([]registry.Route{rt}, loader(map[string]*release.Manifest{"keymail.dev": manifest("keymail", c.set)}, nil))
 			joined := strings.Join(advice, "\n")
@@ -534,7 +534,7 @@ func TestBuildPlansAdvisesGrantedButUndeclaredCapabilities(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			rt := unitRoute("keymail.dev", "keymail")
+			rt := capsUnitRoute("keymail.dev", "keymail")
 			rt.Caps = c.grants
 			_, advice := buildPlans([]registry.Route{rt}, loader(map[string]*release.Manifest{"keymail.dev": manifest("keymail", c.set)}, nil))
 			joined := strings.Join(advice, "\n")
@@ -561,7 +561,7 @@ func TestBuildPlansAdvisesGrantedButUndeclaredCapabilities(t *testing.T) {
 // an absent manifest would send an operator to revoke a grant the running
 // release is using right now.
 func TestBuildPlansSaysNothingAboutGrantsWithNoManifest(t *testing.T) {
-	rt := unitRoute("keymail.dev", "keymail")
+	rt := capsUnitRoute("keymail.dev", "keymail")
 	rt.Caps = "host-role,port:25"
 	plans, advice := buildPlans([]registry.Route{rt},
 		loader(map[string]*release.Manifest{}, nil)) // (nil, nil): no live version
@@ -608,7 +608,7 @@ func TestBuildPlansAdvisesExecBackedCapabilities(t *testing.T) {
 // says so. Defaulting to "no grants" would be a revoke nobody typed — and a
 // revoke of port:25 drops a mail server's listener.
 func TestBuildPlansRefusesAnUnparseableGrantsColumn(t *testing.T) {
-	rt := unitRoute("keymail.dev", "keymail")
+	rt := capsUnitRoute("keymail.dev", "keymail")
 	rt.Caps = "port:025,host-role" // a hand edit: PortToken never writes "025"
 	plans, advice := buildPlans([]registry.Route{rt},
 		loader(map[string]*release.Manifest{"keymail.dev": manifest("keymail", &caps.Set{V: 1, Ports: []caps.Port{{Port: 25}}})}, nil))
@@ -626,9 +626,9 @@ func TestBuildPlansRefusesAnUnparseableGrantsColumn(t *testing.T) {
 // resolved-but-declaring-nothing -> a NON-NIL empty Set, which is what makes
 // converge REMOVE a drop-in for a capability the app has dropped.
 func TestBuildPlansDistinguishesTheThreeManifestStates(t *testing.T) {
-	unreadable := unitRoute("bad.example.com", "keymail")
-	absent := unitRoute("absent.example.com", "keymail")
-	empty := unitRoute("empty.example.com", "keymail")
+	unreadable := capsUnitRoute("bad.example.com", "keymail")
+	absent := capsUnitRoute("absent.example.com", "keymail")
+	empty := capsUnitRoute("empty.example.com", "keymail")
 	plans, advice := buildPlans(
 		[]registry.Route{unreadable, absent, empty},
 		loader(
@@ -655,7 +655,7 @@ func TestBuildPlansDistinguishesTheThreeManifestStates(t *testing.T) {
 // and nothing here follows up with a caps.Restart — a deferred plan would
 // leave a daemon stopped until the next version change.
 func TestBuildPlansNeverDefersARestart(t *testing.T) {
-	rt := unitRoute("keymail.dev", "keymail")
+	rt := capsUnitRoute("keymail.dev", "keymail")
 	plans, _ := buildPlans([]registry.Route{rt},
 		loader(map[string]*release.Manifest{"keymail.dev": manifest("keymail", &caps.Set{V: 1, Daemon: true})}, nil))
 	if len(plans) != 1 {
@@ -670,7 +670,7 @@ func TestBuildPlansNeverDefersARestart(t *testing.T) {
 // rather than quietly dropped, so nobody believes a database is replicated
 // when it is not.
 func TestBuildPlansAdvisesUnreplicatedExtraDBs(t *testing.T) {
-	rt := unitRoute("console.example.com", "console")
+	rt := capsUnitRoute("console.example.com", "console")
 	_, advice := buildPlans([]registry.Route{rt},
 		loader(map[string]*release.Manifest{"console.example.com": manifest("console", &caps.Set{
 			V: 1, Data: &caps.Data{Replicate: caps.DataReplicatePlatform, DBs: []string{"console.db", "sessions.db", "audit.db"}},
@@ -705,7 +705,7 @@ func TestCapabilityPassAnnouncesARepairOnABytesUnchangedPass(t *testing.T) {
 	if err := release.PointLive(optDir, "keymail.dev", release.OpsAccount, "aaaaaaa", "keymail"); err != nil {
 		t.Fatal(err)
 	}
-	reg := openReg(t, unitRoute("keymail.dev", "keymail"))
+	reg := openReg(t, capsUnitRoute("keymail.dev", "keymail"))
 	if err := capabilityPass(reg, optDir, o); err != nil {
 		t.Fatal(err)
 	}
@@ -742,7 +742,7 @@ func TestCapabilityPassLeavesAnOperatorsDBPathAloneAndSaysWhy(t *testing.T) {
 	if err := release.PointLive(optDir, "console.example.com", release.OpsAccount, "aaaaaaa", "console"); err != nil {
 		t.Fatal(err)
 	}
-	rt := unitRoute("console.example.com", "console")
+	rt := capsUnitRoute("console.example.com", "console")
 	rt.DBPath = "/data/console.example.com.db"
 	reg := openReg(t, rt)
 
@@ -779,7 +779,7 @@ func TestCapabilityPassCorrectsItsOwnStaleDBPathNamingTheOldValue(t *testing.T) 
 		t.Fatal(err)
 	}
 	stale := filepath.Join(o.StateRoot, "console.example.com", "old.db")
-	rt := unitRoute("console.example.com", "console")
+	rt := capsUnitRoute("console.example.com", "console")
 	rt.DBPath = stale
 	reg := openReg(t, rt)
 
@@ -821,7 +821,7 @@ func TestCapabilityPassStampsDBPathEvenWhenConvergeIsRefused(t *testing.T) {
 	}
 	routes := make([]registry.Route, 0, 2)
 	for _, h := range []string{"a.example.com", "b.example.com"} {
-		rt := unitRoute(h, "console")
+		rt := capsUnitRoute(h, "console")
 		rt.Caps = "port:25"
 		routes = append(routes, rt)
 	}

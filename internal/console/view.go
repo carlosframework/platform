@@ -11,6 +11,7 @@ import (
 	"errors"
 	"os"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -31,6 +32,9 @@ type AppView struct {
 	// channels and routes as the fields above, arranged as the pipeline they
 	// actually are rather than as two alphabetical lists.
 	Ladder []LadderRung
+	// Production is the app's production-flag state (release.ProductionFlag)
+	// as the console shows it — see ProductionView.
+	Production ProductionView
 	// RouteAccount is the account the app's ROUTES say it belongs to, when
 	// that disagrees with the account whose page this is; "" when they agree
 	// or there are no routes. It is the half-migrated state — see
@@ -165,8 +169,33 @@ type ChannelView struct {
 	// missing information, not an error, and the page says so.
 	Actor  string
 	Hotfix bool
+	// FastTrack is the pointer's bake waiver (release.ChannelPointer) — the
+	// badge is permanent, like the hotfix badge.
+	FastTrack bool
 	// Err degrades a missing or invalid channel pointer to one row's error
 	// text instead of a failed page.
+	Err string
+}
+
+// ProductionView is the app's production-flag state as the console shows it
+// (2026-08-04 console bake controls spec §7).
+type ProductionView struct {
+	// On is the flag as the bucket has it; the default (no object) is off.
+	On bool
+	// TurningOff marks an off-flag younger than the stable window while the
+	// app still has held channels: hosts may still be ratcheting.
+	// EffectiveAt is the ~estimate shown (set_at + the stable hold at the
+	// MAXIMUM jitter, 1.25x) — each box's own clock and jitter govern,
+	// exactly as BakedUntil is only ever an approximation, and this one errs
+	// late on purpose (see assembleProduction).
+	TurningOff  bool
+	EffectiveAt time.Time
+	SetAt       time.Time
+	// Nudge: the app looks production-wired while bake is off. Detection
+	// recommends; it never flips the flag.
+	Nudge bool
+	// Err is a flag object that exists but will not verify — shown, and
+	// boxes treat it as production (they keep baking).
 	Err string
 }
 
@@ -294,6 +323,19 @@ func Assemble(regPath string, s release.Store, pub ed25519.PublicKey, acct strin
 		if ra := routeAccount[app]; ra != "" && ra != acct {
 			mismatch = ra
 		}
+		pv := assembleProduction(ctx, s, pub, acct, app, channels, byApp[app], now)
+		if pv.Err == "" && !pv.On {
+			// No production flag (or off): nothing bakes, so no estimate. An
+			// Err keeps the estimate — boxes fail toward baking.
+			for i := range channels {
+				channels[i].BakedUntil = time.Time{}
+			}
+		}
+		for i := range channels {
+			if channels[i].FastTrack {
+				channels[i].BakedUntil = time.Time{} // waived — nothing to wait out
+			}
+		}
 		out = append(out, AppView{
 			App:          app,
 			Routes:       byApp[app], // List orders by host already
@@ -301,6 +343,7 @@ func Assemble(regPath string, s release.Store, pub ed25519.PublicKey, acct strin
 			Channels:     channels,
 			Canaries:     assembleCanaries(channels, byApp[app]),
 			Ladder:       assembleLadder(channels, byApp[app], now),
+			Production:   pv,
 			RouteAccount: mismatch,
 		})
 	}
@@ -362,6 +405,7 @@ func assembleChannels(ctx context.Context, s release.Store, pub ed25519.PublicKe
 		cv := ChannelView{
 			Name: name, Version: p.Version, PromotedAt: p.PromotedAt,
 			HasHistory: len(p.History) > 0,
+			FastTrack:  p.FastTrack,
 		}
 		// The trail is newest first, but a rollback carries it forward
 		// without appending: the entry that explains the CURRENT version is
@@ -384,6 +428,54 @@ func assembleChannels(ctx context.Context, s release.Store, pub ed25519.PublicKe
 	return out
 }
 
+// assembleProduction reads the app's flag and derives the console's view of
+// it: on/off, the turning-off ratchet estimate, and the prod-wiring nudge.
+func assembleProduction(ctx context.Context, s release.Store, pub ed25519.PublicKey, acct, app string, channels []ChannelView, routes []RouteView, now time.Time) ProductionView {
+	pv := ProductionView{}
+	flag, err := release.GetProduction(ctx, s, pub, acct, app)
+	switch {
+	case err != nil:
+		pv.Err = err.Error()
+		pv.On = true // what the boxes will do: fail toward baking
+		return pv
+	case flag != nil:
+		pv.On = flag.Production
+		pv.SetAt = flag.SetAt
+	}
+	held := false
+	for _, cv := range channels {
+		if cv.Err == "" && release.HoldFor(release.DefaultHolds, cv.Name) > 0 {
+			held = true
+			break
+		}
+	}
+	if flag != nil && !flag.Production && held {
+		// The estimate errs LATE, deliberately. A box ratchets from its OWN
+		// first sighting of the off-flag, not from set_at, and it waits
+		// hold*(1+jitter) with jitter in [0, 0.25) — so set_at + the bare hold
+		// is the earliest any box could possibly honor it, and the console
+		// would go on to claim "off — hosts adopt immediately" for up to
+		// another 19 hours while the slowest boxes were still baking. Quoting
+		// the maximum (1.25x) means the line is late rather than wrong; each
+		// box's own clock still governs, as the wording says.
+		hold := release.HoldFor(release.DefaultHolds, release.RungStable)
+		if until := flag.SetAt.Add(time.Duration(float64(hold) * 1.25)); now.Before(until) {
+			pv.TurningOff, pv.EffectiveAt = true, until
+		}
+	}
+	if !pv.On {
+		stableRoute := false
+		for _, rt := range routes {
+			if rung, ok := release.Rung(rt.Channel); ok && rung == release.RungStable {
+				stableRoute = true
+				break
+			}
+		}
+		pv.Nudge = stableRoute || len(prodWiredCanaryHosts(routes)) > 0
+	}
+	return pv
+}
+
 // FleetView reads status/fleet.json off the console's release.Store handle
 // and decodes it into status.Fleet — the exact shape internal/status's
 // public page renders, so the operator view and the public page never
@@ -404,6 +496,89 @@ func FleetView(ctx context.Context, s release.Store) (*status.Fleet, error) {
 		return nil, err
 	}
 	return &f, nil
+}
+
+// HostRow is one box's PRIVATE detail line on the operator fleet page: the
+// raw block status.Box carries and fleet.json deliberately never publishes
+// (internal/status's package comment), plus whether the box is still
+// reporting at all.
+//
+// Metrics is nil for a box that is STALE as well as for one that never
+// reported any — suppression happens here, in the view model, not in the
+// template. That is the point: an unreachable host's last happy numbers must
+// never reach the page, and the only way to be sure of that is for the page
+// to never be handed them. A template condition would be one careless
+// {{if}}-rearrangement away from printing a dead box's memory as a current
+// figure.
+type HostRow struct {
+	Label  string
+	Region string
+	// Stale is status.BoxStale — the fleet's one staleness rule, measured
+	// against status.SnapshotPeriod, so this table and the published boxes
+	// table above it can never disagree about which host is dark.
+	Stale bool
+	// LastSeen is the snapshot's own GeneratedAt and Dark is how long ago that
+	// was, pre-rendered ("1h2m"). Dark is set only for a stale row: it is the
+	// one thing an unreachable host is allowed to say about itself.
+	LastSeen time.Time
+	Dark     string
+	Metrics  *status.BoxMetrics
+}
+
+// HostRows reads every per-box snapshot (status.LoadBoxes — the same loader
+// and the same skip-corrupt rule the public merge uses) and turns it into the
+// operator page's private host table, sorted by label so the order is stable
+// across refreshes.
+//
+// A nil store is not an error: a deployment configured without a bucket
+// handle simply has no host detail to show, and the fleet page renders
+// without the section rather than failing. Same posture for the caller on a
+// read error — see handleFleet.
+func HostRows(ctx context.Context, s release.Store, now time.Time) ([]HostRow, error) {
+	if s == nil {
+		return nil, nil
+	}
+	boxes, err := status.LoadBoxes(ctx, s)
+	if err != nil {
+		return nil, err
+	}
+	rows := make([]HostRow, 0, len(boxes))
+	for _, b := range boxes {
+		row := HostRow{
+			Label:    b.Label,
+			Region:   b.Region,
+			Stale:    status.BoxStale(b, now, status.SnapshotPeriod),
+			LastSeen: b.GeneratedAt,
+			Metrics:  b.Metrics,
+		}
+		if row.Stale {
+			row.Dark = humanAge(now.Sub(b.GeneratedAt))
+			row.Metrics = nil // an unreachable host shows no numbers at all
+		}
+		rows = append(rows, row)
+	}
+	sort.Slice(rows, func(i, j int) bool { return rows[i].Label < rows[j].Label })
+	return rows, nil
+}
+
+// humanAge renders how long a box has been dark at the resolution an operator
+// actually reads it at: minutes up to an hour, then hours and minutes, then
+// days. Never seconds — a snapshot is only ever called stale after three
+// missed five-minute ticks, so second-level precision would be false detail —
+// and never a negative age: a box whose clock runs ahead of the console's
+// reads as "0m", not as a time traveller.
+func humanAge(d time.Duration) string {
+	if d < 0 {
+		d = 0
+	}
+	switch {
+	case d < time.Hour:
+		return strconv.Itoa(int(d.Minutes())) + "m"
+	case d < 24*time.Hour:
+		return strconv.Itoa(int(d.Hours())) + "h" + strconv.Itoa(int(d.Minutes())%60) + "m"
+	default:
+		return strconv.Itoa(int(d.Hours())/24) + "d" + strconv.Itoa(int(d.Hours())%24) + "h"
+	}
 }
 
 // versionsCap bounds the app page's release list.

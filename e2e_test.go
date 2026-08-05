@@ -63,6 +63,32 @@ func e2eGet(t *testing.T, base, host, path string) (int, string) {
 	return resp.StatusCode, string(b)
 }
 
+// carlosTestEnv is os.Environ() with the operator's real login and console
+// state masked: CARLOS_CREDENTIALS points into the test's own tempdir where
+// no credential exists, HOME is a scratch dir (the binary reads
+// ~/.carlos/config for the default console), and CARLOS_CONSOLE is cleared.
+// Every subprocess that runs the carlos binary MUST build its env through
+// this AND set cmd.Dir to a scratch dir — the binary walks cwd ancestors
+// for .carlos/config, so a subprocess running from the real checkout reads
+// the developer's real config the moment one exists. A test that inherits
+// the real ~/.carlos is one `go test ./...` on a logged-in laptop away from
+// writing to a production console — which is exactly how 40+ test accounts
+// got minted on the flagship (2026-08-04).
+//
+// Duplicated in scopedkeys_e2e_test.go: this file is package main_test (an
+// external test package), that one is package main, and the two cannot
+// share an unexported helper across the package boundary.
+func carlosTestEnv(t *testing.T, extra ...string) []string {
+	t.Helper()
+	scratch := t.TempDir()
+	env := append(os.Environ(),
+		"CARLOS_CREDENTIALS="+filepath.Join(scratch, "credentials"),
+		"HOME="+scratch,
+		"CARLOS_CONSOLE=",
+	)
+	return append(env, extra...)
+}
+
 func e2eShipSite(t *testing.T, store release.Store, version string, files map[string]string) {
 	t.Helper()
 	dir := t.TempDir()
@@ -480,7 +506,11 @@ func TestStatusCLI(t *testing.T) {
 	if err := os.MkdirAll(dryRunDir, 0o755); err != nil {
 		t.Fatalf("mkdir dry-run dir: %v", err)
 	}
-	out, err := exec.Command(carlosBin, "status", "-dry-run", dryRunDir).CombinedOutput()
+	// pick() walks cwd ancestors for .carlos/config, so the subprocess must not run from the real checkout.
+	cmd := exec.Command(carlosBin, "status", "-dry-run", dryRunDir)
+	cmd.Env = append(os.Environ(), "HOME="+tmp, "CARLOS_CONSOLE=")
+	cmd.Dir = tmp
+	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("carlos status -dry-run %s: %v\n%s", dryRunDir, err, out)
 	}
@@ -488,7 +518,10 @@ func TestStatusCLI(t *testing.T) {
 		t.Errorf("carlos status -dry-run output = %q, want it to contain %q", out, "dry-run: no leaks")
 	}
 
-	if err := exec.Command(carlosBin, "status").Run(); err == nil {
+	cmd = exec.Command(carlosBin, "status")
+	cmd.Env = append(os.Environ(), "HOME="+tmp, "CARLOS_CONSOLE=")
+	cmd.Dir = tmp
+	if err := cmd.Run(); err == nil {
 		t.Error("carlos status with no -dry-run flag: want a non-zero exit, got 0")
 	}
 }
@@ -685,11 +718,18 @@ func TestAccountsCLI(t *testing.T) {
 	}
 	storeDir := filepath.Join(tmp, "store")
 	regPath := filepath.Join(tmp, "registry.db")
-	env := append(os.Environ(), "CARLOS_DEPLOYMENT_DIR="+storeDir)
+	// The subprocess must never see the operator's real ~/.carlos — a genuine
+	// login on the developer's machine makes ownerless `accounts create`
+	// succeed (the logged-in identity becomes the owner, by design) and
+	// flips this test's answer. carlosTestEnv masks credentials, HOME and
+	// CARLOS_CONSOLE; cmd.Dir below closes the cwd-walk path.
+	env := carlosTestEnv(t, "CARLOS_DEPLOYMENT_DIR="+storeDir)
 	run := func(args ...string) string {
 		t.Helper()
 		cmd := exec.Command(carlosBin, args...)
 		cmd.Env = env
+		// The binary now walks cwd ancestors for .carlos/config, so the subprocess must not run from the real checkout.
+		cmd.Dir = tmp
 		out, err := cmd.CombinedOutput()
 		if err != nil {
 			t.Fatalf("carlos %s: %v\n%s", strings.Join(args, " "), err, out)
@@ -725,8 +765,9 @@ func TestAccountsCLI(t *testing.T) {
 	// membership is authorization, so the operator could not open either one in
 	// the console. -owner is required, and its absence has to name the flag
 	// rather than print a shrug.
-	failed := exec.Command(carlosBin, "accounts", "create", "-registry", regPath, "-name", "Kass")
+	failed := exec.Command(carlosBin, "accounts", "create", "-registry", regPath, "-name", "kass")
 	failed.Env = env
+	failed.Dir = tmp
 	refusal, err := failed.CombinedOutput()
 	if err == nil {
 		t.Fatalf("accounts create with no -owner succeeded — that is the ownerless account bug:\n%s", refusal)
@@ -742,14 +783,15 @@ func TestAccountsCLI(t *testing.T) {
 	// A typo'd address is refused with the same rule the console's sign-in form
 	// uses — an owner keymail could never authenticate is a door that does not
 	// open either.
-	failed = exec.Command(carlosBin, "accounts", "create", "-registry", regPath, "-name", "Kass", "-owner", "paul")
+	failed = exec.Command(carlosBin, "accounts", "create", "-registry", regPath, "-name", "kass", "-owner", "paul")
 	failed.Env = env
+	failed.Dir = tmp
 	if refusal, err := failed.CombinedOutput(); err == nil {
 		t.Errorf("accounts create accepted the non-address owner %q:\n%s", "paul", refusal)
 	}
 
 	// create: a minted id, its frozen sqid printed for the operator to use.
-	out := run("accounts", "create", "-registry", regPath, "-name", "Kass", "-owner", "Paul@Keymail.dev")
+	out := run("accounts", "create", "-registry", regPath, "-name", "kass", "-owner", "Paul@Keymail.dev")
 	m := regexp.MustCompile(`(?m)^\s*sqid:\s*(\S+)`).FindStringSubmatch(out)
 	if m == nil {
 		t.Fatalf("accounts create printed no sqid:\n%s", out)
@@ -780,7 +822,7 @@ func TestAccountsCLI(t *testing.T) {
 	}
 
 	if out := run("accounts", "list", "-registry", regPath); !strings.Contains(out, sqid) ||
-		!strings.Contains(out, "Kass") || !strings.Contains(out, "ops") {
+		!strings.Contains(out, "kass") || !strings.Contains(out, "ops") {
 		t.Fatalf("accounts list = %q, want ops and the new account", out)
 	}
 
@@ -892,13 +934,18 @@ func TestAccountsMigrateTakesTheLiveObjects(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	env := append(os.Environ(),
+	env := carlosTestEnv(t,
 		"CARLOS_DEPLOYMENT_DIR="+storeDir,
-		"CARLOS_RELEASE_PUBKEY="+pubB64)
+		"CARLOS_RELEASE_PUBKEY="+pubB64,
+		"HOME="+tmp,
+		"CARLOS_CONSOLE=",
+	)
 	run := func(args ...string) (string, error) {
 		t.Helper()
 		cmd := exec.Command(carlosBin, args...)
 		cmd.Env = env
+		// pick() walks cwd ancestors for .carlos/config, so the subprocess must not run from the real checkout.
+		cmd.Dir = tmp
 		out, err := cmd.CombinedOutput()
 		return string(out), err
 	}
@@ -964,7 +1011,7 @@ func TestAccountsMigrateTakesTheLiveObjects(t *testing.T) {
 	}
 	reg.Close()
 
-	out, err := run("accounts", "create", "-registry", regPath, "-name", "Kass", "-owner", "paul@keymail.dev")
+	out, err := run("accounts", "create", "-registry", regPath, "-name", "kass", "-owner", "paul@keymail.dev")
 	if err != nil {
 		t.Fatalf("accounts create: %v\n%s", err, out)
 	}
@@ -1008,6 +1055,105 @@ func TestAccountsMigrateTakesTheLiveObjects(t *testing.T) {
 	}
 }
 
+// The production flag does NOT travel. Its signed payload names the account,
+// so a byte copy is unverifiable at the destination forever — and an
+// unverifiable flag is exactly what every box reads as "keep baking", so the
+// migrated app's held heads would sit in a window with no expiry, silently
+// (verifyMigratedPointers checks channel pointers, not this). The verb skips
+// it and says so, loudly, because the alternative failure is invisible.
+func TestAccountsMigrateDoesNotCopyTheProductionFlag(t *testing.T) {
+	goBin, err := exec.LookPath("go")
+	if err != nil {
+		t.Skip("go toolchain not found")
+	}
+	tmp := t.TempDir()
+	carlosBin := filepath.Join(tmp, "carlos")
+	build := exec.Command(goBin, "build", "-o", carlosBin, ".")
+	build.Env = os.Environ()
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("build carlos: %v\n%s", err, out)
+	}
+	storeDir := filepath.Join(tmp, "store")
+	regPath := filepath.Join(tmp, "registry.db")
+	store := release.NewDirStore(storeDir)
+	ctx := context.Background()
+
+	seed, pubB64, err := release.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	priv, err := release.ParseSigningKey(seed, "e2e")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub, err := release.ParsePublicKey(pubB64, "e2e")
+	if err != nil {
+		t.Fatal(err)
+	}
+	env := append(os.Environ(),
+		"CARLOS_DEPLOYMENT_DIR="+storeDir,
+		"CARLOS_RELEASE_PUBKEY="+pubB64,
+		"HOME="+tmp,
+		"CARLOS_CONSOLE=",
+	)
+	run := func(args ...string) (string, error) {
+		t.Helper()
+		cmd := exec.Command(carlosBin, args...)
+		cmd.Env = env
+		// pick() walks cwd ancestors for .carlos/config, so the subprocess must not run from the real checkout.
+		cmd.Dir = tmp
+		out, err := cmd.CombinedOutput()
+		return string(out), err
+	}
+
+	m := release.Manifest{Schema: 1, App: "demo", Version: "v1", Kind: "binary",
+		Artifacts: map[string]release.Artifact{"linux-amd64": {File: "demo"}}}
+	if err := release.Ship(ctx, store, release.OpsAccount, m, map[string][]byte{"linux-amd64": []byte("v1 bytes")}); err != nil {
+		t.Fatal(err)
+	}
+	if err := release.Promote(ctx, store, priv, release.OpsAccount, "demo", "stable", "v1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := release.SetProduction(ctx, store, priv, release.OpsAccount, "demo", true, "paul@keymail.dev"); err != nil {
+		t.Fatal(err)
+	}
+
+	out, err := run("accounts", "create", "-registry", regPath, "-name", "kass", "-owner", "paul@keymail.dev")
+	if err != nil {
+		t.Fatalf("accounts create: %v\n%s", err, out)
+	}
+	sqid := regexp.MustCompile(`(?m)^\s*sqid:\s*(\S+)`).FindStringSubmatch(out)[1]
+
+	out, err = run("accounts", "migrate", "-registry", regPath, "-app", "demo", "-to", sqid)
+	if err != nil {
+		t.Fatalf("migrate: %v\n%s", err, out)
+	}
+	// No flag object at the destination at all — a copied one would be worse
+	// than none: none defaults to "not production", a copy bakes forever.
+	if _, _, err := store.Get(ctx, release.ProductionKey(sqid, "demo")); err == nil {
+		t.Fatal("the migration copied production.json — the copy names the source account and can never verify")
+	}
+	if f, err := release.GetProduction(ctx, store, pub, sqid, "demo"); err != nil || f != nil {
+		t.Fatalf("destination flag = %+v, %v — want the clean default (no object, no error)", f, err)
+	}
+	// And the operator is TOLD, because nothing downstream will notice.
+	want := "demo: carried a production declaration — re-declare it at the destination"
+	if !strings.Contains(out, want) {
+		t.Fatalf("migrate output does not name the flag it left behind (%q):\n%s", want, out)
+	}
+	// The source is untouched, as with every other object this verb moves.
+	if f, err := release.GetProduction(ctx, store, pub, release.OpsAccount, "demo"); err != nil || f == nil || !f.Production {
+		t.Fatalf("source flag = %+v, %v after the move, want it untouched and still on", f, err)
+	}
+	// The rest of the app still came across.
+	if _, err := release.GetManifest(ctx, store, sqid, "demo", "v1"); err != nil {
+		t.Errorf("manifest missing after the move: %v", err)
+	}
+	if p, err := release.Channel(ctx, store, pub, sqid, "demo", "stable"); err != nil || p.Version != "v1" {
+		t.Errorf("migrated stable = %+v, %v, want v1", p, err)
+	}
+}
+
 // A destination channel pointer that disagrees with the source must CONVERGE,
 // not strand the operator. Channel pointers are the one mutable thing in the
 // bucket — they move on every promote — so a stale or half-written one at the
@@ -1046,7 +1192,7 @@ func TestAccountsMigrateConvergesADivergedPointer(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	env := append(os.Environ(),
+	env := carlosTestEnv(t,
 		"CARLOS_DEPLOYMENT_DIR="+storeDir,
 		"CARLOS_RELEASE_PUBKEY="+pubB64)
 	run := func(args ...string) (string, error) {
@@ -1073,7 +1219,7 @@ func TestAccountsMigrateConvergesADivergedPointer(t *testing.T) {
 	}
 	reg.Close()
 
-	out, err := run("accounts", "create", "-registry", regPath, "-name", "Kass", "-owner", "paul@keymail.dev")
+	out, err := run("accounts", "create", "-registry", regPath, "-name", "kass", "-owner", "paul@keymail.dev")
 	if err != nil {
 		t.Fatalf("accounts create: %v\n%s", err, out)
 	}
@@ -1150,8 +1296,12 @@ func TestAddUnitBackingRequiresDBForHibernate(t *testing.T) {
 	regPath := filepath.Join(tmp, "registry.db")
 
 	// No -db: refused, non-zero exit, no row written.
-	out, err := exec.Command(carlosBin, "add", "-registry", regPath, "-app", "kass",
-		"-backing", "unit", "-hibernate", "no-db.example.com").CombinedOutput()
+	// pick() walks cwd ancestors for .carlos/config, so the subprocess must not run from the real checkout.
+	cmd := exec.Command(carlosBin, "add", "-registry", regPath, "-app", "kass",
+		"-backing", "unit", "-hibernate", "no-db.example.com")
+	cmd.Env = append(os.Environ(), "HOME="+tmp, "CARLOS_CONSOLE=")
+	cmd.Dir = tmp
+	out, err := cmd.CombinedOutput()
 	if err == nil {
 		t.Fatalf("add -backing unit -hibernate with no -db: want non-zero exit, got 0\n%s", out)
 	}
@@ -1162,8 +1312,11 @@ func TestAddUnitBackingRequiresDBForHibernate(t *testing.T) {
 	// With -db: succeeds, and the route's DBPath is exactly what was given
 	// (ops.FleetDBs reads this verbatim — no default synthesized here).
 	dbPath := filepath.Join(tmp, "unit-state", "app.db")
-	out, err = exec.Command(carlosBin, "add", "-registry", regPath, "-app", "kass",
-		"-backing", "unit", "-hibernate", "-db", dbPath, "with-db.example.com").CombinedOutput()
+	cmd = exec.Command(carlosBin, "add", "-registry", regPath, "-app", "kass",
+		"-backing", "unit", "-hibernate", "-db", dbPath, "with-db.example.com")
+	cmd.Env = append(os.Environ(), "HOME="+tmp, "CARLOS_CONSOLE=")
+	cmd.Dir = tmp
+	out, err = cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("add -backing unit -hibernate -db %s: %v\n%s", dbPath, err, out)
 	}
@@ -1197,6 +1350,90 @@ func TestAddUnitBackingRequiresDBForHibernate(t *testing.T) {
 		if rt.Host == "no-db.example.com" {
 			t.Fatal("refused add left a route behind")
 		}
+	}
+}
+
+// TestAddAccountIDRefusesAName pins the whole -account-id gate end to end,
+// on the verb where getting it wrong is quietest. `carlos add -account-id
+// ops` used to succeed: "ops" passes release.ValidAccount (^[a-z]{3,16}$),
+// so a bare shape check waved it through and stamped Account="ops" onto the
+// registry row — a phantom account (the real ops is Sqid(1) = "bab") that
+// every subsequent adopt and edge lookup would key off and find nothing
+// under. Exit 0, no error, nothing serving. The frozen alphabet has no i, l
+// or o, so domains.ValidSqid can refuse it for free; this test is the proof
+// the CLI actually does.
+//
+// The in-process half of this coverage is TestAccountIDShape
+// (accounts_resolve_test.go); the refusal itself is log.Fatal, so only a
+// real subprocess can observe the exit status and the absent row.
+func TestAddAccountIDRefusesAName(t *testing.T) {
+	goBin, err := exec.LookPath("go")
+	if err != nil {
+		t.Skip("go toolchain not found")
+	}
+	tmp := t.TempDir()
+	carlosBin := filepath.Join(tmp, "carlos")
+	build := exec.Command(goBin, "build", "-o", carlosBin, ".")
+	build.Env = os.Environ()
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("build carlos: %v\n%s", err, out)
+	}
+	regPath := filepath.Join(tmp, "registry.db")
+
+	out, err := exec.Command(carlosBin, "add", "-registry", regPath, "-app", "kass",
+		"-account-id", "ops", "phantom.example.com").CombinedOutput()
+	if err == nil {
+		t.Fatalf("add -account-id ops: want non-zero exit, got 0\n%s", out)
+	}
+	// The message must send them to the right flag AND name the sqid they
+	// actually wanted — "that's not a sqid" alone leaves them guessing.
+	if !strings.Contains(string(out), "-account ops") || !strings.Contains(string(out), "bab") {
+		t.Errorf("refusal = %q, want it to name -account ops and the real sqid bab", out)
+	}
+
+	// A name that is merely sqid-SHAPED is refused the same way when it
+	// carries an i, l or o — the letters no id can ever encode to.
+	out, err = exec.Command(carlosBin, "add", "-registry", regPath, "-app", "kass",
+		"-account-id", "oil", "phantom2.example.com").CombinedOutput()
+	if err == nil {
+		t.Fatalf("add -account-id oil: want non-zero exit, got 0\n%s", out)
+	}
+	if !strings.Contains(string(out), "-account") {
+		t.Errorf("refusal = %q, want it to point at -account", out)
+	}
+
+	// A real sqid is accepted and stamped verbatim — never resolved against
+	// the registry, which is the point of the flag: this one has no accounts
+	// in it at all.
+	out, err = exec.Command(carlosBin, "add", "-registry", regPath, "-app", "kass",
+		"-account-id", "bah", "real.example.com").CombinedOutput()
+	if err != nil {
+		t.Fatalf("add -account-id bah: %v\n%s", err, out)
+	}
+
+	reg, err := registry.Open(regPath)
+	if err != nil {
+		t.Fatalf("open registry: %v", err)
+	}
+	defer reg.Close()
+	routes, err := reg.List()
+	if err != nil {
+		t.Fatalf("list routes: %v", err)
+	}
+	var seen int
+	for _, rt := range routes {
+		switch rt.Host {
+		case "phantom.example.com", "phantom2.example.com":
+			t.Errorf("refused add left a route behind (%s, account %q)", rt.Host, rt.Account)
+		case "real.example.com":
+			seen++
+			if rt.Account != "bah" {
+				t.Errorf("route account = %q, want the -account-id sqid %q", rt.Account, "bah")
+			}
+		}
+	}
+	if seen != 1 {
+		t.Errorf("found %d rows for real.example.com, want 1", seen)
 	}
 }
 
@@ -1235,13 +1472,18 @@ func TestAccountsMigrateLegacyIntoOps(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	env := append(os.Environ(),
+	env := carlosTestEnv(t,
 		"CARLOS_DEPLOYMENT_DIR="+storeDir,
-		"CARLOS_RELEASE_PUBKEY="+pubB64)
+		"CARLOS_RELEASE_PUBKEY="+pubB64,
+		"HOME="+tmp,
+		"CARLOS_CONSOLE=",
+	)
 	run := func(args ...string) (string, error) {
 		t.Helper()
 		cmd := exec.Command(carlosBin, args...)
 		cmd.Env = env
+		// pick() walks cwd ancestors for .carlos/config, so the subprocess must not run from the real checkout.
+		cmd.Dir = tmp
 		out, err := cmd.CombinedOutput()
 		return string(out), err
 	}
@@ -1348,11 +1590,13 @@ func TestEnvCLI(t *testing.T) {
 	}
 	storeDir := filepath.Join(tmp, "store")
 	regPath := filepath.Join(tmp, "registry.db")
-	env := append(os.Environ(), "CARLOS_DEPLOYMENT_DIR="+storeDir)
+	env := carlosTestEnv(t, "CARLOS_DEPLOYMENT_DIR="+storeDir)
 	run := func(args ...string) string {
 		t.Helper()
 		cmd := exec.Command(carlosBin, args...)
 		cmd.Env = env
+		// pick() walks cwd ancestors for .carlos/config, so the subprocess must not run from the real checkout.
+		cmd.Dir = tmp
 		out, err := cmd.CombinedOutput()
 		if err != nil {
 			t.Fatalf("carlos %s: %v\n%s", strings.Join(args, " "), err, out)
@@ -1399,11 +1643,13 @@ func TestSecretsCLI(t *testing.T) {
 	}
 	storeDir := filepath.Join(tmp, "store")
 	regPath := filepath.Join(tmp, "registry.db")
-	baseEnv := os.Environ()
+	baseEnv := carlosTestEnv(t)
 	run := func(env []string, args ...string) string {
 		t.Helper()
 		cmd := exec.Command(carlosBin, args...)
 		cmd.Env = env
+		// pick() walks cwd ancestors for .carlos/config, so the subprocess must not run from the real checkout.
+		cmd.Dir = tmp
 		out, err := cmd.CombinedOutput()
 		if err != nil {
 			t.Fatalf("carlos %s: %v\n%s", strings.Join(args, " "), err, out)
@@ -1477,11 +1723,13 @@ func TestEnvironmentBundlesCLI(t *testing.T) {
 		t.Fatalf("build carlos: %v\n%s", err, out)
 	}
 	storeDir := filepath.Join(tmp, "store")
-	env := append(os.Environ(), "CARLOS_DEPLOYMENT_DIR="+storeDir)
+	env := carlosTestEnv(t, "CARLOS_DEPLOYMENT_DIR="+storeDir)
 	run := func(args ...string) string {
 		t.Helper()
 		cmd := exec.Command(carlosBin, args...)
 		cmd.Env = env
+		// pick() walks cwd ancestors for .carlos/config, so the subprocess must not run from the real checkout.
+		cmd.Dir = tmp
 		out, err := cmd.CombinedOutput()
 		if err != nil {
 			t.Fatalf("carlos %s: %v\n%s", strings.Join(args, " "), err, out)
@@ -1492,6 +1740,8 @@ func TestEnvironmentBundlesCLI(t *testing.T) {
 		t.Helper()
 		cmd := exec.Command(carlosBin, args...)
 		cmd.Env = env
+		// pick() walks cwd ancestors for .carlos/config, so the subprocess must not run from the real checkout.
+		cmd.Dir = tmp
 		out, err := cmd.CombinedOutput()
 		if err == nil {
 			t.Fatalf("carlos %s: succeeded, want a refusal\n%s", strings.Join(args, " "), out)
@@ -1624,11 +1874,13 @@ func TestExecDeliveryCLI(t *testing.T) {
 		t.Fatalf("build carlos: %v\n%s", err, out)
 	}
 	storeDir := filepath.Join(tmp, "store")
-	env := append(os.Environ(), "CARLOS_DEPLOYMENT_DIR="+storeDir)
+	env := carlosTestEnv(t, "CARLOS_DEPLOYMENT_DIR="+storeDir)
 	run := func(args ...string) string {
 		t.Helper()
 		cmd := exec.Command(carlosBin, args...)
 		cmd.Env = env
+		// pick() walks cwd ancestors for .carlos/config, so the subprocess must not run from the real checkout.
+		cmd.Dir = tmp
 		out, err := cmd.CombinedOutput()
 		if err != nil {
 			t.Fatalf("carlos %s: %v\n%s", strings.Join(args, " "), err, out)
@@ -1639,6 +1891,8 @@ func TestExecDeliveryCLI(t *testing.T) {
 		t.Helper()
 		cmd := exec.Command(carlosBin, args...)
 		cmd.Env = env
+		// pick() walks cwd ancestors for .carlos/config, so the subprocess must not run from the real checkout.
+		cmd.Dir = tmp
 		out, err := cmd.CombinedOutput()
 		if err == nil {
 			t.Fatalf("carlos %s: succeeded, want a refusal\n%s", strings.Join(args, " "), out)
@@ -1730,11 +1984,13 @@ func TestEnvironmentMergeVisibleFromCLI(t *testing.T) {
 		t.Fatalf("build carlos: %v\n%s", err, out)
 	}
 	storeDir := filepath.Join(tmp, "store")
-	env := append(os.Environ(), "CARLOS_DEPLOYMENT_DIR="+storeDir)
+	env := carlosTestEnv(t, "CARLOS_DEPLOYMENT_DIR="+storeDir)
 	run := func(args ...string) {
 		t.Helper()
 		cmd := exec.Command(carlosBin, args...)
 		cmd.Env = env
+		// pick() walks cwd ancestors for .carlos/config, so the subprocess must not run from the real checkout.
+		cmd.Dir = tmp
 		if out, err := cmd.CombinedOutput(); err != nil {
 			t.Fatalf("carlos %s: %v\n%s", strings.Join(args, " "), err, out)
 		}
@@ -1806,13 +2062,18 @@ func TestRouteCLI(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	env := append(os.Environ(),
+	env := carlosTestEnv(t,
 		"CARLOS_DEPLOYMENT_DIR="+storeDir,
-		"CARLOS_RELEASE_PUBKEY="+pubB64)
+		"CARLOS_RELEASE_PUBKEY="+pubB64,
+		"HOME="+tmp,
+		"CARLOS_CONSOLE=",
+	)
 	run := func(args ...string) (string, error) {
 		t.Helper()
 		cmd := exec.Command(carlosBin, args...)
 		cmd.Env = env
+		// pick() walks cwd ancestors for .carlos/config, so the subprocess must not run from the real checkout.
+		cmd.Dir = tmp
 		out, err := cmd.CombinedOutput()
 		return string(out), err
 	}
@@ -2014,7 +2275,7 @@ func TestRouteCLI(t *testing.T) {
 	})
 
 	t.Run("-app form optionally filtered by -account", func(t *testing.T) {
-		accOut, err := run("accounts", "create", "-registry", regPath, "-name", "Second", "-owner", "second@keymail.dev")
+		accOut, err := run("accounts", "create", "-registry", regPath, "-name", "second", "-owner", "second@keymail.dev")
 		if err != nil {
 			t.Fatalf("accounts create: %v\n%s", err, accOut)
 		}
@@ -2079,6 +2340,7 @@ type routeTestFixture struct {
 	bin      string
 	storeDir string
 	regPath  string
+	tmpDir   string
 	store    release.Store
 	priv     ed25519.PrivateKey
 	pubB64   string
@@ -2108,7 +2370,7 @@ func newRouteTestFixture(t *testing.T) *routeTestFixture {
 	}
 	return &routeTestFixture{
 		t: t, bin: bin, storeDir: storeDir, regPath: filepath.Join(tmp, "registry.db"),
-		store: release.NewDirStore(storeDir), priv: priv, pubB64: pubB64,
+		tmpDir: tmp, store: release.NewDirStore(storeDir), priv: priv, pubB64: pubB64,
 	}
 }
 
@@ -2119,14 +2381,19 @@ func (f *routeTestFixture) run(env []string, args ...string) (string, error) {
 	f.t.Helper()
 	cmd := exec.Command(f.bin, args...)
 	cmd.Env = env
+	// pick() walks cwd ancestors for .carlos/config, so the subprocess must not run from the real checkout.
+	cmd.Dir = f.tmpDir
 	out, err := cmd.CombinedOutput()
 	return string(out), err
 }
 
 func (f *routeTestFixture) fullEnv() []string {
-	return append(os.Environ(),
+	return carlosTestEnv(f.t,
 		"CARLOS_DEPLOYMENT_DIR="+f.storeDir,
-		"CARLOS_RELEASE_PUBKEY="+f.pubB64)
+		"CARLOS_RELEASE_PUBKEY="+f.pubB64,
+		"HOME="+f.tmpDir,
+		"CARLOS_CONSOLE=",
+	)
 }
 
 func (f *routeTestFixture) ship(acct, app, version string) {
@@ -2218,7 +2485,7 @@ func TestRouteRefusesWithoutPubkey(t *testing.T) {
 	// Mutation-proven gap: flipping the pub==nil branch back to
 	// overridable=true left the whole suite green until this flag was added
 	// here.
-	env := append(os.Environ(), "CARLOS_DEPLOYMENT_DIR="+f.storeDir) // no CARLOS_RELEASE_PUBKEY
+	env := carlosTestEnv(f.t, "CARLOS_DEPLOYMENT_DIR="+f.storeDir) // no CARLOS_RELEASE_PUBKEY
 	out, err := f.run(env, "route", "-registry", f.regPath, "-host", "demo.example.com",
 		"-channel", "stable", "-allow-version-change")
 	if err == nil {
@@ -2243,7 +2510,7 @@ func TestRouteRefusesWithoutStore(t *testing.T) {
 	f.addRoute(registry.Route{Host: "demo.example.com", Kind: "instance",
 		App: "demo", Channel: "canary/x", Version: "v1", Status: "ready"})
 
-	env := append(os.Environ(), "CARLOS_RELEASE_PUBKEY="+f.pubB64) // no store env at all
+	env := carlosTestEnv(f.t, "CARLOS_RELEASE_PUBKEY="+f.pubB64) // no store env at all
 	out, err := f.run(env, "route", "-registry", f.regPath, "-host", "demo.example.com", "-channel", "stable")
 	if err == nil {
 		t.Fatalf("route with no deployment store configured was accepted:\n%s", out)
@@ -2275,7 +2542,7 @@ func TestRouteRefusesOnBadSignature(t *testing.T) {
 	// TestRouteRefusesWithoutPubkey (re-review NEW 2): a bad signature is a
 	// worse state than an unresolvable target (suspect, not merely unknown),
 	// and must refuse even with the override.
-	env := append(os.Environ(), "CARLOS_DEPLOYMENT_DIR="+f.storeDir, "CARLOS_RELEASE_PUBKEY="+otherPub)
+	env := carlosTestEnv(f.t, "CARLOS_DEPLOYMENT_DIR="+f.storeDir, "CARLOS_RELEASE_PUBKEY="+otherPub)
 	out, err := f.run(env, "route", "-registry", f.regPath, "-host", "demo.example.com",
 		"-channel", "stable", "-allow-version-change")
 	if err == nil {
@@ -2453,7 +2720,7 @@ func TestRoutePlatformCanaryRefusesMoveBetweenCanaryChannels(t *testing.T) {
 // all opts into the cross-account sweep Tito's eighteen routes need.
 func TestRouteAccountDefaultsToOpsAndAllOptsIn(t *testing.T) {
 	f := newRouteTestFixture(t)
-	accOut, err := f.run(f.fullEnv(), "accounts", "create", "-registry", f.regPath, "-name", "Second", "-owner", "second@keymail.dev")
+	accOut, err := f.run(f.fullEnv(), "accounts", "create", "-registry", f.regPath, "-name", "second", "-owner", "second@keymail.dev")
 	if err != nil {
 		t.Fatalf("accounts create: %v\n%s", err, accOut)
 	}
@@ -2630,7 +2897,7 @@ func TestRouteEnvironmentInvalidNameRefused(t *testing.T) {
 	f.addRoute(registry.Route{Host: "demo.tito.example.com", Kind: "instance", App: "tito", Status: "ready"})
 
 	for _, bad := range []string{"Has-Upper", "has_underscore", strings.Repeat("a", 33)} {
-		out, err := f.run(os.Environ(), "route", "-registry", f.regPath,
+		out, err := f.run(carlosTestEnv(f.t), "route", "-registry", f.regPath,
 			"-host", "demo.tito.example.com", "-environment", bad)
 		if err == nil {
 			t.Fatalf("invalid environment name %q was accepted:\n%s", bad, out)
@@ -2644,7 +2911,7 @@ func TestRouteEnvironmentInvalidNameRefused(t *testing.T) {
 	// keeps this pinned to the reservation: with the reservation removed, the
 	// existence rail would still refuse "default", for an unrelated reason,
 	// and an assertion on err alone would stay green.
-	out, err := f.run(os.Environ(), "route", "-registry", f.regPath,
+	out, err := f.run(carlosTestEnv(f.t), "route", "-registry", f.regPath,
 		"-host", "demo.tito.example.com", "-environment", "default")
 	if err == nil {
 		t.Fatalf("-environment default was accepted:\n%s", out)
@@ -2662,7 +2929,7 @@ func TestRouteEnvironmentAloneNeedsNoPubkey(t *testing.T) {
 	f.addRoute(registry.Route{Host: "demo.tito.example.com", Kind: "instance", App: "tito", Status: "ready"})
 	f.saveEnvironment(release.OpsAccount, "tito", "demo")
 
-	env := append(os.Environ(), "CARLOS_DEPLOYMENT_DIR="+f.storeDir) // no CARLOS_RELEASE_PUBKEY
+	env := carlosTestEnv(f.t, "CARLOS_DEPLOYMENT_DIR="+f.storeDir) // no CARLOS_RELEASE_PUBKEY
 	out, err := f.run(env, "route", "-registry", f.regPath,
 		"-host", "demo.tito.example.com", "-environment", "demo")
 	if err != nil {
@@ -2704,7 +2971,7 @@ func TestRouteChannelAloneNeverTouchesEnvironment(t *testing.T) {
 // whose bundle genuinely exists.
 func TestRouteEnvironmentAppBulkAllOrNothingAcrossAccounts(t *testing.T) {
 	f := newRouteTestFixture(t)
-	accOut, err := f.run(f.fullEnv(), "accounts", "create", "-registry", f.regPath, "-name", "Second", "-owner", "second@keymail.dev")
+	accOut, err := f.run(f.fullEnv(), "accounts", "create", "-registry", f.regPath, "-name", "second", "-owner", "second@keymail.dev")
 	if err != nil {
 		t.Fatalf("accounts create: %v\n%s", err, accOut)
 	}
@@ -2966,13 +3233,18 @@ func TestAccountsMigrateLegacyKeepsNewerQualifiedPointer(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	env := append(os.Environ(),
+	env := carlosTestEnv(t,
 		"CARLOS_DEPLOYMENT_DIR="+storeDir,
-		"CARLOS_RELEASE_PUBKEY="+pubB64)
+		"CARLOS_RELEASE_PUBKEY="+pubB64,
+		"HOME="+tmp,
+		"CARLOS_CONSOLE=",
+	)
 	run := func(args ...string) (string, error) {
 		t.Helper()
 		cmd := exec.Command(carlosBin, args...)
 		cmd.Env = env
+		// pick() walks cwd ancestors for .carlos/config, so the subprocess must not run from the real checkout.
+		cmd.Dir = tmp
 		out, err := cmd.CombinedOutput()
 		return string(out), err
 	}

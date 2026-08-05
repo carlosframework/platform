@@ -15,9 +15,11 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net/http"
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 	"text/tabwriter"
 	"time"
@@ -25,6 +27,8 @@ import (
 	"github.com/carlosframework/platform/internal/appconfig"
 	"github.com/carlosframework/platform/internal/caps"
 	"github.com/carlosframework/platform/internal/edge"
+	"github.com/carlosframework/platform/internal/host"
+	"github.com/carlosframework/platform/internal/ledger"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/status"
@@ -66,6 +70,7 @@ func runAdd(args []string) {
 	reg := fs.String("registry", defaultRegistry(), "registry database")
 	app := fs.String("app", "", "app whose releases this route runs")
 	acct := fs.String("account", "ops", "account (sqid or name) the app belongs to")
+	acctID := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes -account")
 	slug := fs.String("slug", "", "root-domain short name (optional)")
 	kind := fs.String("kind", "instance", "instance | service | static")
 	socket := fs.String("socket", "", "unix socket upstream")
@@ -117,7 +122,7 @@ func runAdd(args []string) {
 	if *backing == registry.BackingUnit && *hibernate && *dbPath == "" {
 		log.Fatalf("add %s: -backing unit -hibernate requires -db <path> — the box-wide litestream unit can't find a unit tenant's database on its own (see ops.FleetDBs)", host)
 	}
-	account := resolveAccount(*reg, *acct)
+	account := resolveAccount(*reg, *acct, *acctID)
 	// A `daemon` route may not hibernate: the capability means the platform
 	// owns the process (enable, start, restart-on-adopt), and hibernation is
 	// the activator stopping the very process that declaration exists to keep
@@ -233,7 +238,22 @@ func runInstances(args []string) {
 // back to the app's default bundle and needs no bucket check — there is
 // nothing to prove exists.
 //
-// When BOTH flags are given, both rails must resolve cleanly before EITHER
+// A third, independent axis, -tunnel, names the reverse channel a route is
+// bound to at the edge (registry.Route.Tunnel — backing for later work in
+// the remote-host-agent feature, issue #53). It is simpler than -environment
+// in one way and matches it in another: shape is checked the same way
+// (registry.ValidTunnelName, same [a-z0-9-]{1,32} pattern as
+// ValidEnvironmentName), but there is no bucket to check EXISTENCE against
+// (a tunnel only becomes real once a host-agent dials in under that name) —
+// and it is -host only, since there is no bulk sibling to SetTunnel, so -app
+// + -tunnel is refused outright rather than silently doing nothing. Same
+// "-tunnel -" clear sentinel and the same platformCanaryOwnedRow refusal as
+// -channel/-environment, for the same structural reason. It writes through
+// its own SetTunnel call, independent of the -channel/-environment switch
+// below — with only ever one candidate, there is no combined transaction for
+// it to join.
+//
+// When BOTH -channel and -environment are given, both rails must resolve cleanly before EITHER
 // axis writes: a single combined transaction (SetChannelsAndEnvironments)
 // commits both columns for every candidate together, so a combined move can
 // never leave a route repointed on one axis but not the other.
@@ -299,6 +319,7 @@ func runRoute(args []string) {
 	host := fs.String("host", "", "the one route to repoint")
 	app := fs.String("app", "", "repoint every non-platform route of this app")
 	acctFilter := fs.String("account", "ops", `account (sqid or name) to filter -app routes by; "all" for every account`)
+	acctIDFilter := fs.String("account-id", "", "account sqid to filter -app routes by, matched as a sqid ONLY — supersedes -account")
 	channel := fs.String("channel", "", "release channel to subscribe the route(s) to")
 	environment := fs.String("environment", "",
 		`named config environment to bind the route(s) to (must already exist in the bucket); "-" clears to default`)
@@ -306,6 +327,8 @@ func runRoute(args []string) {
 	revoke := fs.String("revoke", "", "capability token to revoke from this route on this box")
 	hibernate := fs.Bool("hibernate", false, "hibernate this route when idle; -hibernate=false stops it hibernating")
 	backing := fs.String("backing", "", `who owns this route's process: "unit" (a carlos-app@<host> systemd unit) | "" (an exec child of the agent)`)
+	tunnel := fs.String("tunnel", "",
+		`name of the reverse channel backing this route at the edge; "-" clears to a Socket/Addr-routed upstream (host only, no -app)`)
 	allowVersionChange := fs.Bool("allow-version-change", false,
 		"allow repointing to a channel that RESOLVES but holds a different version than the route currently serves "+
 			"(never overrides an unresolvable target, a bad signature, or a missing pubkey)")
@@ -330,8 +353,9 @@ func runRoute(args []string) {
 		}
 	})
 
-	const usage = "usage: carlos route -host <host> [-channel <channel>] [-environment <name>] [-registry <db>] [-allow-version-change] [-dry-run]\n" +
-		"   or: carlos route -app <app> [-channel <channel>] [-environment <name>] [-account <sqid|name|all>] [-registry <db>] [-allow-version-change] [-dry-run]\n" +
+	const usage = "usage: carlos route -host <host> [-channel <channel>] [-environment <name>] [-tunnel <name>] [-registry <db>] [-allow-version-change] [-dry-run]\n" +
+		"   or: carlos route -app <app> [-channel <channel>] [-environment <name>] [-account <sqid|name|all>] [-account-id <sqid>] [-registry <db>] [-allow-version-change] [-dry-run]\n" +
+		"       (-account-id names ONE account by sqid and supersedes -account, \"all\" included; -tunnel is -host only)\n" +
 		"   or: carlos route -host <host> (-grant | -revoke) <port:n|host-role> [-registry <db>] [-dry-run]\n" +
 		"   or: carlos route -host <host> -hibernate[=false] [-registry <db>] [-dry-run]\n" +
 		`   or: carlos route -host <host> -backing <unit|""> [-registry <db>] [-dry-run]`
@@ -366,8 +390,8 @@ func runRoute(args []string) {
 		log.Fatal("route: -backing is mutually exclusive with -grant/-revoke and -hibernate — run them as two commands, so each meets its own rail alone. " +
 			"The order is not arbitrary either: -backing unit comes FIRST, because a grant onto a route that is not unit-backed is refused (it would materialize nothing)")
 	}
-	if (grantAxis || hibernateSet || backingSet) && (*channel != "" || *environment != "") {
-		log.Fatal("route: -grant/-revoke/-hibernate/-backing cannot be combined with -channel or -environment — a capability grant and a repoint are different operations with different rails, and one command that did both would commit them together")
+	if (grantAxis || hibernateSet || backingSet) && (*channel != "" || *environment != "" || *tunnel != "") {
+		log.Fatal("route: -grant/-revoke/-hibernate/-backing cannot be combined with -channel, -environment or -tunnel — a capability grant and a repoint are different operations with different rails, and one command that did both would commit them together")
 	}
 	if (grantAxis || hibernateSet || backingSet) && *host == "" {
 		log.Fatal("route: -grant/-revoke/-hibernate/-backing require -host, never -app: grants and process backing are per route per box by design, and a bulk grant is precisely the operation nobody should be able to type by accident\n\n" + usage)
@@ -395,8 +419,11 @@ func runRoute(args []string) {
 	if backingSet && *backing != "" && *backing != registry.BackingUnit {
 		log.Fatalf("route: backing %q: want %q (a carlos-app@<host> systemd unit) or \"\" (an exec child of the agent)", *backing, registry.BackingUnit)
 	}
-	if *channel == "" && *environment == "" && !grantAxis && !hibernateSet && !backingSet {
-		log.Fatal(`route: at least one of -channel, -environment, -grant, -revoke, -hibernate or -backing is required. "" only means stable-by-default at route CREATION (carlos add) — ` +
+	if *tunnel != "" && *app != "" {
+		log.Fatal("route: -tunnel is only supported with -host — bulk -app tunnel repointing is not implemented\n\n" + usage)
+	}
+	if *channel == "" && *environment == "" && *tunnel == "" && !grantAxis && !hibernateSet && !backingSet {
+		log.Fatal(`route: at least one of -channel, -environment, -tunnel, -grant, -revoke, -hibernate or -backing is required. "" only means stable-by-default at route CREATION (carlos add) — ` +
 			"this verb sets an explicit binding, and needs an explicit target to set it to.")
 	}
 	if *channel != "" && !release.ValidChannel(*channel) {
@@ -430,6 +457,23 @@ func runRoute(args []string) {
 	resolvedEnv := *environment
 	if envClear {
 		resolvedEnv = ""
+	}
+	// tunnelClear is the same "-" clear sentinel as -environment's, checked
+	// before ValidTunnelName for the same reason envClear precedes
+	// ValidEnvironmentName above: a bare hyphen fits [a-z0-9-]{1,32} and
+	// would otherwise be treated as a real tunnel name. Unlike -environment
+	// there is no reserved name and no bucket to validate EXISTENCE against
+	// here — a tunnel name only becomes real once the host-agent dials in
+	// under it (later work in this feature) — but the shape itself is
+	// checked, same as -environment's, since this name is later matched
+	// against a dialed-in identity and may build keys.
+	tunnelClear := *tunnel == "-"
+	if *tunnel != "" && !tunnelClear && !registry.ValidTunnelName(*tunnel) {
+		log.Fatalf("route: %q is not a valid tunnel name — want [a-z0-9-]{1,32}", *tunnel)
+	}
+	resolvedTunnel := *tunnel
+	if tunnelClear {
+		resolvedTunnel = ""
 	}
 
 	r, err := registry.Open(*regPath)
@@ -475,9 +519,15 @@ func runRoute(args []string) {
 		if err != nil {
 			log.Fatal(err)
 		}
+		// -account-id supersedes -account here as everywhere, including
+		// over the "all" escape hatch: someone who names one account by
+		// its sqid means that account, not every account, whatever -account
+		// happens to still hold from a script's defaults.
 		var wantAcct string
-		if !strings.EqualFold(*acctFilter, "all") {
-			wantAcct = resolveAccount(*regPath, *acctFilter)
+		if strings.TrimSpace(*acctIDFilter) != "" {
+			wantAcct = resolveAccount(*regPath, "", *acctIDFilter)
+		} else if !strings.EqualFold(*acctFilter, "all") {
+			wantAcct = resolveAccount(*regPath, *acctFilter, "")
 		}
 		for _, rt := range routes {
 			if rt.App != *app {
@@ -720,6 +770,30 @@ func runRoute(args []string) {
 				"%s: %s — no flag overrides a row this verb does not own", v.rt.Host, v.note))
 		}
 	}
+	// The tunnel rail: -host only (the -app refusal above guarantees exactly
+	// one candidate whenever -tunnel is set), and unlike -channel/-environment
+	// there is no existence check — a tunnel only becomes real once the
+	// host-agent dials in under that name, so there is no bucket store to
+	// consult yet. Same Platform+Canary refusal as the other two axes, for
+	// the same structural reason (platformCanaryOwnedRow's doc comment covers
+	// all three columns it guards).
+	var tunnelFrom string
+	tunnelNoop, tunnelWillWrite := false, false
+	if *tunnel != "" {
+		rt := candidates[0]
+		tunnelFrom = rt.Tunnel
+		switch {
+		case tunnelFrom == resolvedTunnel:
+			tunnelNoop = true
+		case platformCanaryOwnedRow(rt):
+			refusals = append(refusals, fmt.Sprintf(
+				"%s: Platform+Canary route — its whole row is rebuilt by the domains reconciler's canary-minting "+
+					"pass (internal/domains/reconcile.go) — this verb does not own this row, no flag overrides that",
+				rt.Host))
+		default:
+			tunnelWillWrite = true
+		}
+	}
 	if len(refusals) > 0 {
 		for _, msg := range refusals {
 			fmt.Fprintln(os.Stderr, msg)
@@ -757,6 +831,15 @@ func runRoute(args []string) {
 			}
 		}
 	}
+	// The tunnel axis writes independently of the channel/environment switch
+	// above — it has no bulk sibling to combine into their transactions (it
+	// is always exactly one candidate; see the -app refusal above), so there
+	// is nothing for it to be atomic WITH.
+	if tunnelWillWrite && !*dryRun {
+		if err := r.SetTunnel(candidates[0].Host, resolvedTunnel); err != nil {
+			log.Fatalf("route: write: %v", err)
+		}
+	}
 
 	prefix := ""
 	if *dryRun {
@@ -767,6 +850,12 @@ func runRoute(args []string) {
 			return "default"
 		}
 		return e
+	}
+	tunnelLabel := func(t string) string {
+		if t == "" {
+			return "none"
+		}
+		return t
 	}
 	for i := range candidates {
 		if chanVerdicts != nil {
@@ -783,6 +872,13 @@ func runRoute(args []string) {
 				fmt.Printf("%s: environment already %s — nothing to do\n", v.rt.Host, envLabel(resolvedEnv))
 			} else {
 				fmt.Printf("%s%s: environment %s -> %s\n", prefix, v.rt.Host, envLabel(v.from), envLabel(resolvedEnv))
+			}
+		}
+		if *tunnel != "" && i == 0 {
+			if tunnelNoop {
+				fmt.Printf("%s: tunnel already %s — nothing to do\n", candidates[0].Host, tunnelLabel(resolvedTunnel))
+			} else {
+				fmt.Printf("%s%s: tunnel %s -> %s\n", prefix, candidates[0].Host, tunnelLabel(tunnelFrom), tunnelLabel(resolvedTunnel))
 			}
 		}
 	}
@@ -1217,13 +1313,17 @@ func routeVersionCheck(ctx context.Context, store release.Store, pub ed25519.Pub
 		current.Version, target.Version, fromChannel, current.Version, toChannel, target.Version), false, true
 }
 
-// accountFlags registers the -account (and its -registry seam) every app verb
-// carries. -account takes a sqid OR a name, resolved against the registry's
-// materialized accounts; it defaults to the built-in ops account, so a
-// single-tenant deployment never types it. Reads fall back to the legacy
-// unqualified keys either way, so an unmigrated app keeps working.
+// accountFlags registers the -account/-account-id pair (and the -registry
+// seam) every app verb carries. -account takes a sqid OR a name, resolved
+// symmetrically against the registry's materialized accounts — neither space
+// wins, so a name that collides with some other account's sqid is refused,
+// not silently redirected. -account-id is the way out of that refusal, and
+// the reference a script should carry: a sqid, matched as a sqid only, never
+// looked up as a name. -account defaults to the built-in ops account, so a
+// single-tenant deployment never types either flag. Reads fall back to the
+// legacy unqualified keys either way, so an unmigrated app keeps working.
 //
-// Returns the raw flag value alongside a resolver thunk, rather than the
+// Returns the raw flag values alongside a resolver thunk, rather than the
 // resolved value alone, because resolution has to happen AFTER fs.Parse —
 // and it opens the registry, which a verb that never uses the account should
 // not pay for. The raw pointer exists for API mode (cli.go's four
@@ -1233,10 +1333,11 @@ func routeVersionCheck(ctx context.Context, store release.Store, pub ed25519.Pub
 // reading it straight off this return value keeps that path from being
 // string-coupled to this function's internal flag name the way
 // fs.Lookup("account") would be.
-func accountFlags(fs *flag.FlagSet) (raw *string, resolve func() string) {
+func accountFlags(fs *flag.FlagSet) (raw, rawID *string, resolve func() string) {
 	acct := fs.String("account", "ops", "account (sqid or name) the app belongs to")
+	acctID := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes -account; this is the flag an ambiguity error tells you to use")
 	regPath := fs.String("registry", defaultRegistry(), "registry database (resolves -account)")
-	return acct, func() string { return resolveAccount(*regPath, *acct) }
+	return acct, acctID, func() string { return resolveAccount(*regPath, *acct, *acctID) }
 }
 
 func openStore() release.Store {
@@ -1311,7 +1412,7 @@ func publicKey() ed25519.PublicKey {
 func runShip(args []string) {
 	fs := flag.NewFlagSet("ship", flag.ExitOnError)
 	app := fs.String("app", "", "app name")
-	acctRaw, acctOf := accountFlags(fs)
+	acctRaw, acctIDRaw, acctOf := accountFlags(fs)
 	consoleFlag := fs.String("console", "", "console origin to ship through (API mode only; default: the only logged-in one)")
 	kind := fs.String("kind", "binary", "binary | static")
 	ver := fs.String("version", "", "version (git short sha)")
@@ -1319,7 +1420,7 @@ func runShip(args []string) {
 	capsFile := fs.String("capabilities", "", "path to a JSON capability block (internal/caps) to embed in the manifest")
 	fs.Parse(args)
 	if *app == "" || *ver == "" || fs.NArg() == 0 {
-		log.Fatal("usage: carlos ship -app <a> -version <sha> [-kind binary|static] [-console <origin>] [-capabilities <file.json>] <files-or-site-dir>")
+		log.Fatal("usage: carlos ship -app <a> -version <sha> [-kind binary|static] [-account <sqid-or-name>] [-account-id <sqid>] [-console <origin>] [-capabilities <file.json>] <files-or-site-dir>")
 	}
 
 	// Read and decode the declaration BEFORE the mode split, so both doors
@@ -1338,7 +1439,13 @@ func runShip(args []string) {
 		log.Fatal(err)
 	}
 	if sess != nil {
-		if err := runShipAPI(sess, acctRaw, fs, *app, *ver, *kind, *target, capsSet); err != nil {
+		// apiAccount is resolved HERE, not inside runShipAPI: it fatals on a
+		// name in -account-id, and log.Fatal skips every deferred function —
+		// which is the one thing runShipAPI exists to avoid (its static
+		// branch defers the cleanup of a scratch tarball up to 256MiB).
+		// Evaluated as an argument, the refusal lands before runShipAPI's
+		// body has registered a defer at all.
+		if err := runShipAPI(sess, apiAccount(acctRaw, acctIDRaw), fs, *app, *ver, *kind, *target, capsSet); err != nil {
 			log.Fatal(err)
 		}
 		return
@@ -1440,9 +1547,12 @@ func readCapabilities(path, app string) (*caps.Set, error) {
 // than after paying for the whole upload and hitting the server's own 400.
 var shipTargetRe = regexp.MustCompile(`^[a-z0-9]+-[a-z0-9]+$`)
 
-// runShipAPI is runShip's API-mode body: the raw -account flag value goes
-// straight to the console (never acctOf/resolveAccount — there is no local
-// registry to resolve against on a developer laptop). Unlike the direct-mode
+// runShipAPI is runShip's API-mode body: acct is the caller's -account /
+// -account-id as apiAccount read them, and goes straight to the console
+// (never acctOf/resolveAccount — there is no local registry to resolve
+// against on a developer laptop). It arrives already resolved because
+// apiAccount can fatal, and nothing that fatals may run inside this
+// function — see the deferred-cleanup note below. Unlike the direct-mode
 // body above, artifacts are streamed from disk by path (apiSession.ship
 // reads them lazily) rather than buffered into memory here first — for a
 // static release, whose bytes only exist in memory (edge.PackDir's tarball),
@@ -1454,8 +1564,7 @@ var shipTargetRe = regexp.MustCompile(`^[a-z0-9]+-[a-z0-9]+$`)
 // function — including the static kind's scratch temp file cleanup below,
 // up to 256MiB per invocation. Returning lets that defer actually run on
 // every exit path, fatal or not.
-func runShipAPI(sess *apiSession, acctRaw *string, fs *flag.FlagSet, app, ver, kind, target string, capsSet *caps.Set) error {
-	acct := *acctRaw
+func runShipAPI(sess *apiSession, acct apiAcct, fs *flag.FlagSet, app, ver, kind, target string, capsSet *caps.Set) error {
 	files := map[string]string{}
 	if kind == "static" {
 		if fs.NArg() != 1 {
@@ -1532,11 +1641,11 @@ func runPromote(args []string) {
 	fs := flag.NewFlagSet("promote", flag.ExitOnError)
 	app := fs.String("app", "", "app name")
 	hotfix := fs.Bool("hotfix", false, "bypass the channel ladder (recorded as a hotfix)")
-	acctRaw, acctOf := accountFlags(fs)
+	acctRaw, acctIDRaw, acctOf := accountFlags(fs)
 	consoleFlag := fs.String("console", "", "console origin to promote through (API mode only; default: the only logged-in one)")
 	fs.Parse(args)
 	if *app == "" || fs.NArg() != 2 {
-		log.Fatal("usage: carlos promote -app <a> [-hotfix] [-console <origin>] <version> <channel>")
+		log.Fatal("usage: carlos promote -app <a> [-hotfix] [-account <sqid-or-name>] [-account-id <sqid>] [-console <origin>] <version> <channel>")
 	}
 	version, channel := fs.Arg(0), fs.Arg(1)
 
@@ -1554,7 +1663,7 @@ func runPromote(args []string) {
 			// flag silently do nothing.
 			log.Fatal("hotfix is an operator act — use the direct path (CARLOS_DEPLOYMENT_BUCKET) or the console")
 		}
-		acct := *acctRaw
+		acct := apiAccount(acctRaw, acctIDRaw)
 		fmt.Fprintf(stdout, "using %s as %s\n", sess.console, sess.address)
 		res, err := sess.promote(context.Background(), acct, *app, version, channel)
 		if err != nil {
@@ -1600,11 +1709,11 @@ func promoteActor() string {
 func runChannels(args []string) {
 	fs := flag.NewFlagSet("channels", flag.ExitOnError)
 	app := fs.String("app", "", "app name")
-	acctRaw, acctOf := accountFlags(fs)
+	acctRaw, acctIDRaw, acctOf := accountFlags(fs)
 	consoleFlag := fs.String("console", "", "console origin to read through (API mode only; default: the only logged-in one)")
 	fs.Parse(args)
 	if *app == "" {
-		log.Fatal("usage: carlos channels -app <a> [-account <sqid-or-name>] [-console <origin>]")
+		log.Fatal("usage: carlos channels -app <a> [-account <sqid-or-name>] [-account-id <sqid>] [-console <origin>]")
 	}
 
 	sess, err := resolveMode(*consoleFlag)
@@ -1612,7 +1721,7 @@ func runChannels(args []string) {
 		log.Fatal(err)
 	}
 	if sess != nil {
-		acct := *acctRaw
+		acct := apiAccount(acctRaw, acctIDRaw)
 		fmt.Fprintf(stdout, "using %s as %s\n", sess.console, sess.address)
 		chans, err := sess.channels(context.Background(), acct, *app)
 		if err != nil {
@@ -1656,11 +1765,11 @@ func runChannels(args []string) {
 func runRollback(args []string) {
 	fs := flag.NewFlagSet("rollback", flag.ExitOnError)
 	app := fs.String("app", "", "app name")
-	acctRaw, acctOf := accountFlags(fs)
+	acctRaw, acctIDRaw, acctOf := accountFlags(fs)
 	consoleFlag := fs.String("console", "", "console origin to roll back through (API mode only; default: the only logged-in one)")
 	fs.Parse(args)
 	if *app == "" || fs.NArg() != 1 {
-		log.Fatal("usage: carlos rollback -app <a> [-console <origin>] <channel>")
+		log.Fatal("usage: carlos rollback -app <a> [-account <sqid-or-name>] [-account-id <sqid>] [-console <origin>] <channel>")
 	}
 
 	sess, err := resolveMode(*consoleFlag)
@@ -1668,7 +1777,7 @@ func runRollback(args []string) {
 		log.Fatal(err)
 	}
 	if sess != nil {
-		acct := *acctRaw
+		acct := apiAccount(acctRaw, acctIDRaw)
 		fmt.Fprintf(stdout, "using %s as %s\n", sess.console, sess.address)
 		if err := sess.rollback(context.Background(), acct, *app, fs.Arg(0)); err != nil {
 			log.Fatal(err)
@@ -1681,6 +1790,339 @@ func runRollback(args []string) {
 		log.Fatal(err)
 	}
 	fmt.Fprintf(stdout, "rolled back %s %s\n", *app, fs.Arg(0))
+}
+
+// ledgerUsage lists every `carlos ledger` sub-verb — printed for a bare
+// `carlos ledger`, an unrecognized sub, and `-h`, matching RunAuth/
+// RunAccounts/RunEnv's own bare/unknown/-h behaviour (auth.go, accounts.go,
+// appconfig_cli.go): "-h" is never special-cased inside a sub's own
+// flag.FlagSet, it just isn't a recognized args[0] here either, so it falls
+// through to this same text.
+const ledgerUsage = `usage: carlos ledger <command>
+
+commands:
+  append  -app <a> [-account <acct>] [-account-id <sqid>] <ledger> <entry.json|->
+                                       append one JSON entry to the chain —
+                                       reads the file, or stdin with "-";
+                                       validated as JSON before it is sent
+  head    -app <a> [-account <acct>] [-account-id <sqid>] <ledger>
+                                       print the chain's HEAD.json verbatim
+  list    -app <a> [-account <acct>] [-account-id <sqid>]
+                                       list this app's ledger names and its
+                                       publish manifest (what's public, if
+                                       anything)
+  publish -app <a> [-account <acct>] [-account-id <sqid>] [-public=true|false] [-title <t>] <ledger>...
+                                       add these ledgers to what this app
+                                       serves publicly (additive: the ones
+                                       already public stay public, and an
+                                       omitted -title keeps the stored one);
+                                       -public=false removes just these,
+                                       taking the app private only when
+                                       nothing is left
+  blob    -app <a> [-account <acct>] [-account-id <sqid>] <ledger> <file>...
+                                       upload one or more content-addressed
+                                       blobs (create-only; re-upload of
+                                       identical bytes is a no-op)
+  verify  -app <a> -account <sqid> -url <https://status-host> <ledger>
+                                       walk a PUBLISHED chain over plain
+                                       HTTPS and re-hash every entry — needs
+                                       NO credentials, so anyone can check a
+                                       published ledger. -account here is the
+                                       account SQID, not a name: the public
+                                       status-host path is keyed by sqid.
+
+Every sub above except "verify -url" goes through the console API — this
+terminal never touches bucket credentials directly (spec §2.3,
+docs/superpowers/specs/2026-08-03-open-ledgers-design.md). [-console
+<origin>] picks which logged-in console when more than one is configured.
+`
+
+// RunLedger dispatches the ledger sub-verbs.
+func RunLedger(args []string) {
+	if len(args) == 0 {
+		fmt.Fprint(os.Stderr, ledgerUsage)
+		os.Exit(1)
+	}
+	switch args[0] {
+	case "append":
+		runLedgerAppend(args[1:])
+	case "head":
+		runLedgerHead(args[1:])
+	case "list":
+		runLedgerList(args[1:])
+	case "publish":
+		runLedgerPublish(args[1:])
+	case "blob":
+		runLedgerBlob(args[1:])
+	case "verify":
+		runLedgerVerify(args[1:])
+	default:
+		fmt.Fprint(os.Stderr, ledgerUsage)
+		os.Exit(1)
+	}
+}
+
+// ledgerAPISession resolves this terminal's console session for a ledger
+// sub-verb that writes or reads through the console (every sub except
+// `verify -url`, which never calls this at all). Unlike promote/channels/
+// rollback/ship, ledgers have no direct-bucket mode to fall back to — spec
+// §2.3 is unconditional: a contributor machine gets no bucket credentials,
+// full stop. resolveMode returning (nil, nil) means CARLOS_DEPLOYMENT_BUCKET
+// or _DIR is set, i.e. direct mode is what this terminal is configured for —
+// which for every OTHER release verb is a valid path to take, but for ledger
+// is refused here rather than silently reinterpreted or left for a caller
+// to nil-dereference.
+func ledgerAPISession(consoleFlag string) *apiSession {
+	sess, err := resolveMode(consoleFlag)
+	if err != nil {
+		log.Fatal(err)
+	}
+	if sess == nil {
+		log.Fatal("carlos ledger always goes through the console API — no bucket credentials in a terminal " +
+			"(spec §2.3); run carlos auth login -console <url>, or unset CARLOS_DEPLOYMENT_BUCKET/CARLOS_DEPLOYMENT_DIR")
+	}
+	return sess
+}
+
+// ledgerAccountFlags registers the account flags a ledger verb has, in
+// place of accountFlags. accountFlags also registers -registry, the local
+// registry database that resolves an account name in DIRECT-bucket mode —
+// and ledgerAPISession refuses direct mode outright (spec §2.3: no bucket
+// credentials in a terminal). A -registry flag on these verbs is therefore
+// dead: nothing here ever opens a registry, and offering the flag advertises
+// a mode that does not exist. The account is resolved server-side, by the
+// console, against the caller's own memberships — which is why -account
+// takes a sqid OR a name here and needs no local database to do it —
+// and why -account-id needs no local database either: it rides the wire as
+// ?exact=sqid, the console-side switch that makes the segment match as a
+// sqid only, so the console's own symmetric resolution can never name-match
+// it.
+func ledgerAccountFlags(fs *flag.FlagSet) (raw, rawID *string) {
+	return fs.String("account", "ops", "account (sqid or name) the app belongs to — resolved by the console"),
+		fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes -account")
+}
+
+func runLedgerAppend(args []string) {
+	fs := flag.NewFlagSet("ledger append", flag.ExitOnError)
+	app := fs.String("app", "", "app name")
+	acctRaw, acctIDRaw := ledgerAccountFlags(fs)
+	consoleFlag := fs.String("console", "", "console origin to append through (default: the only logged-in one)")
+	fs.Parse(args)
+	if *app == "" || fs.NArg() != 2 {
+		log.Fatal("usage: carlos ledger append -app <a> [-account <acct>] [-account-id <sqid>] <ledger> <entry.json|->")
+	}
+	name, src := fs.Arg(0), fs.Arg(1)
+	if !ledger.ValidName(name) {
+		log.Fatalf("ledger append: invalid ledger name %q", name)
+	}
+
+	// Read and validate the payload BEFORE ever dialing the console — a
+	// malformed entry is the caller's mistake to see immediately, not a
+	// round trip and a server-side 400.
+	var raw []byte
+	var err error
+	if src == "-" {
+		raw, err = io.ReadAll(os.Stdin)
+	} else {
+		raw, err = os.ReadFile(src)
+	}
+	if err != nil {
+		log.Fatalf("ledger append: %v", err)
+	}
+	if !json.Valid(raw) {
+		log.Fatalf("ledger append: %s is not valid JSON", src)
+	}
+
+	sess := ledgerAPISession(*consoleFlag)
+	fmt.Fprintf(stdout, "using %s as %s\n", sess.console, sess.address)
+	a, err := sess.ledgerAppend(context.Background(), apiAccount(acctRaw, acctIDRaw), *app, name, json.RawMessage(raw))
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Fprintf(stdout, "appended to %s: entry #%d (sha %s)\n", name, a.Count, a.SHA256[:12])
+}
+
+// runLedgerHead prints HEAD.json verbatim — no "using ... as ..." banner
+// line first, unlike every other sub here, so the output stays valid JSON a
+// script can pipe straight into `jq` rather than a human-readable line plus
+// a JSON blob.
+func runLedgerHead(args []string) {
+	fs := flag.NewFlagSet("ledger head", flag.ExitOnError)
+	app := fs.String("app", "", "app name")
+	acctRaw, acctIDRaw := ledgerAccountFlags(fs)
+	consoleFlag := fs.String("console", "", "console origin to read through (default: the only logged-in one)")
+	fs.Parse(args)
+	if *app == "" || fs.NArg() != 1 {
+		log.Fatal("usage: carlos ledger head -app <a> [-account <acct>] [-account-id <sqid>] <ledger>")
+	}
+	name := fs.Arg(0)
+	if !ledger.ValidName(name) {
+		log.Fatalf("ledger head: invalid ledger name %q", name)
+	}
+
+	sess := ledgerAPISession(*consoleFlag)
+	h, err := sess.ledgerHead(context.Background(), apiAccount(acctRaw, acctIDRaw), *app, name)
+	if err != nil {
+		log.Fatal(err)
+	}
+	b, err := json.MarshalIndent(h, "", "  ")
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Fprintln(stdout, string(b))
+}
+
+func runLedgerList(args []string) {
+	fs := flag.NewFlagSet("ledger list", flag.ExitOnError)
+	app := fs.String("app", "", "app name")
+	acctRaw, acctIDRaw := ledgerAccountFlags(fs)
+	consoleFlag := fs.String("console", "", "console origin to read through (default: the only logged-in one)")
+	fs.Parse(args)
+	if *app == "" {
+		log.Fatal("usage: carlos ledger list -app <a> [-account <acct>] [-account-id <sqid>]")
+	}
+
+	sess := ledgerAPISession(*consoleFlag)
+	fmt.Fprintf(stdout, "using %s as %s\n", sess.console, sess.address)
+	body, err := sess.ledgerList(context.Background(), apiAccount(acctRaw, acctIDRaw), *app)
+	if err != nil {
+		log.Fatal(err)
+	}
+	var res struct {
+		Manifest *ledger.Manifest `json:"manifest"`
+		Ledgers  []string         `json:"ledgers"`
+	}
+	if err := json.Unmarshal(body, &res); err != nil {
+		log.Fatalf("ledger list: unreadable response: %v", err)
+	}
+
+	switch {
+	case res.Manifest == nil:
+		fmt.Fprintln(stdout, "not published — nothing is public for this app yet")
+	case res.Manifest.Public:
+		title := res.Manifest.Title
+		if title == "" {
+			title = *app
+		}
+		fmt.Fprintf(stdout, "published %q: %s\n", title, strings.Join(res.Manifest.Ledgers, ", "))
+	default:
+		fmt.Fprintln(stdout, "unpublished (public=false)")
+	}
+	if len(res.Ledgers) == 0 {
+		fmt.Fprintln(stdout, "no ledgers yet")
+		return
+	}
+	w := tabwriter.NewWriter(stdout, 0, 4, 2, ' ', 0)
+	fmt.Fprintln(w, "LEDGER")
+	for _, n := range res.Ledgers {
+		fmt.Fprintln(w, n)
+	}
+	w.Flush()
+}
+
+func runLedgerPublish(args []string) {
+	fs := flag.NewFlagSet("ledger publish", flag.ExitOnError)
+	app := fs.String("app", "", "app name")
+	acctRaw, acctIDRaw := ledgerAccountFlags(fs)
+	public := fs.Bool("public", true, "serve these ledgers publicly (-public=false unpublishes)")
+	title := fs.String("title", "", "display title for the published set")
+	consoleFlag := fs.String("console", "", "console origin to publish through (default: the only logged-in one)")
+	fs.Parse(args)
+	if *app == "" || fs.NArg() == 0 {
+		log.Fatal("usage: carlos ledger publish -app <a> [-account <acct>] [-account-id <sqid>] [-public=true|false] [-title <t>] <ledger>...")
+	}
+	names := fs.Args()
+	for _, n := range names {
+		if !ledger.ValidName(n) {
+			log.Fatalf("ledger publish: invalid ledger name %q", n)
+		}
+	}
+
+	sess := ledgerAPISession(*consoleFlag)
+	fmt.Fprintf(stdout, "using %s as %s\n", sess.console, sess.address)
+	m := ledger.Manifest{Public: *public, Ledgers: names, Title: *title}
+	got, err := sess.ledgerPublish(context.Background(), apiAccount(acctRaw, acctIDRaw), *app, m)
+	if err != nil {
+		log.Fatal(err)
+	}
+	// Report the RESULTING public set, never the argument: publish is
+	// additive and unpublish removes by name, so the app's public set after
+	// this call is something only the server can say. Echoing `names` here
+	// would tell a caller who published `prompts` that prompts is what is
+	// public — when carbon is public too, or, on an unpublish, when carbon is
+	// what is left.
+	verb := "published"
+	if !*public {
+		verb = "unpublished"
+	}
+	if len(got.Ledgers) == 0 {
+		fmt.Fprintf(stdout, "%s %s: no public ledgers\n", verb, *app)
+		return
+	}
+	fmt.Fprintf(stdout, "%s %s: public ledgers now [%s]\n", verb, *app, strings.Join(got.Ledgers, " "))
+}
+
+func runLedgerBlob(args []string) {
+	fs := flag.NewFlagSet("ledger blob", flag.ExitOnError)
+	app := fs.String("app", "", "app name")
+	acctRaw, acctIDRaw := ledgerAccountFlags(fs)
+	consoleFlag := fs.String("console", "", "console origin to upload through (default: the only logged-in one)")
+	fs.Parse(args)
+	if *app == "" || fs.NArg() < 2 {
+		log.Fatal("usage: carlos ledger blob -app <a> [-account <acct>] [-account-id <sqid>] <ledger> <file>...")
+	}
+	name := fs.Arg(0)
+	if !ledger.ValidName(name) {
+		log.Fatalf("ledger blob: invalid ledger name %q", name)
+	}
+	files := fs.Args()[1:]
+
+	sess := ledgerAPISession(*consoleFlag)
+	fmt.Fprintf(stdout, "using %s as %s\n", sess.console, sess.address)
+	for _, path := range files {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			log.Fatalf("ledger blob: %v", err)
+		}
+		if len(data) > ledger.MaxBlob {
+			log.Fatalf("ledger blob: %s is %d bytes, exceeds the %d byte cap", path, len(data), ledger.MaxBlob)
+		}
+		sha, err := sess.ledgerBlob(context.Background(), apiAccount(acctRaw, acctIDRaw), *app, name, data)
+		if err != nil {
+			log.Fatal(err)
+		}
+		fmt.Fprintf(stdout, "%s: %s\n", path, sha)
+	}
+}
+
+// runLedgerVerify never calls resolveMode/ledgerAPISession — verifying a
+// published chain needs no console session and no credential at all (spec
+// §2.5): it is a plain HTTPS walk against the public status-host, which is
+// the entire point of publishing one. -account here is the account SQID,
+// not a name — the public path is keyed by sqid (apimode.go's apiPath, by
+// contrast, accepts either, because the console resolves a name against the
+// caller's own memberships; there is no caller and no membership check
+// here).
+func runLedgerVerify(args []string) {
+	fs := flag.NewFlagSet("ledger verify", flag.ExitOnError)
+	app := fs.String("app", "", "app name")
+	account := fs.String("account", "", "account SQID (not name) — the public status-host path is keyed by sqid")
+	urlBase := fs.String("url", "", "public status-host base URL, e.g. https://status.example.com — no credentials needed")
+	fs.Parse(args)
+	if *app == "" || *account == "" || *urlBase == "" || fs.NArg() != 1 {
+		log.Fatal("usage: carlos ledger verify -app <a> -account <sqid> -url <https://status-host> <ledger>")
+	}
+	name := fs.Arg(0)
+	if !ledger.ValidName(name) {
+		log.Fatalf("ledger verify: invalid ledger name %q", name)
+	}
+
+	g := ledger.HTTPGetter(http.DefaultClient, strings.TrimRight(*urlBase, "/"))
+	res, err := ledger.Verify(context.Background(), g, *account, *app, name)
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Fprintf(stdout, "verified: %d entries, head %s\n", res.Count, res.HeadSHA256[:12])
 }
 
 // defaultGrantTTL is how long a scoped key lives when the operator does not
@@ -1756,12 +2198,13 @@ func runKeygen(args []string) {
 }
 
 // statusUsage is shared between "no flag given" and "-h/--help" so an
-// operator gets the same explanation either way: this verb only has a
-// dry-run mode. The fleet status page's LIVE publish loop (CollectBox ->
-// WriteBox on every box, BuildFleet -> PublishFleet on the lease holder)
-// runs inside the box agent's own 5-minute tick, not from a one-shot CLI
-// invocation — there is deliberately no "carlos status publish" here.
+// operator gets the same explanation either way: this verb reads and checks,
+// it never publishes. The fleet status page's PUBLISH loop (CollectBox ->
+// WriteBox on every box, BuildFleet -> PublishFleet on the lease holder) runs
+// inside the box agent's own 5-minute tick — there is deliberately no
+// "carlos status publish" here; -live only reads what those ticks wrote.
 const statusUsage = `usage: carlos status -dry-run <dir>
+       carlos status -live
 
   -dry-run <dir>  build a throwaway fleet stuffed with fixture secrets
                    (hostnames, a machine id, mid-band fractions), run it
@@ -1772,19 +2215,32 @@ const statusUsage = `usage: carlos status -dry-run <dir>
                    scratch directory before ever pointing this binary at a
                    real bucket.
 
-carlos status has no live mode: the fleet status page is published every 5
-minutes by the box agent's own status lease holder (see "carlos agent"),
-never by a one-shot CLI invocation.
+  -live            read status/boxes/*.json out of the status bucket and print
+                   one line per host: release, tunnel state, memory, load and
+                   free disk — raw figures, never published on the public
+                   status page. A host that has stopped reporting prints as
+                   UNREACHABLE with how long it has been dark and none of its
+                   last readings. Needs bucket credentials and
+                   CARLOS_STATUS_BUCKET (or CARLOS_DEPLOYMENT_BUCKET, the same
+                   defaulting the agent's own status loop applies).
 `
 
-// RunStatus is the "carlos status" verb: dry-run only. Modeled on ops.Run's
-// FlagSet shape (main.go's "ops" case), but flatter — status has exactly one
-// mode today, so there is no sub-verb dispatch to build out yet.
+// RunStatus is the "carlos status" verb: a fixture dry-run and a live read of
+// what the fleet's boxes last reported. Modeled on ops.Run's FlagSet shape
+// (main.go's "ops" case), but flatter — two independent modes, no sub-verb
+// dispatch.
 func RunStatus(args []string) {
 	fs := flag.NewFlagSet("status", flag.ExitOnError)
 	dryRunDir := fs.String("dry-run", "", "build a fixture fleet, publish it into this directory, and verify no leaks")
+	liveFlag := fs.Bool("live", false, "read status/boxes/*.json from the status bucket and print per-host metrics")
 	fs.Parse(args)
 
+	if *liveFlag {
+		if err := statusLive(os.Stdout); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
 	if *dryRunDir == "" {
 		fmt.Fprint(os.Stderr, statusUsage)
 		os.Exit(1)
@@ -1792,4 +2248,96 @@ func RunStatus(args []string) {
 	if err := status.DryRun(*dryRunDir, os.Stdout); err != nil {
 		log.Fatal(err)
 	}
+}
+
+// statusLive prints what every box in the fleet last reported about itself,
+// read straight from status/boxes/ — the private snapshots, raw numbers and
+// all, which is why this needs the operator's own bucket credentials and why
+// nothing here is ever served publicly (see internal/status's package
+// comment). Bucket resolution is host.ResolveStatusBucket, the identical
+// CARLOS_STATUS_BUCKET-then-CARLOS_DEPLOYMENT_BUCKET rule the agent's status
+// loop uses, so this reads exactly the bucket the agents write.
+func statusLive(w io.Writer) error {
+	ctx := context.Background()
+	bucket := host.ResolveStatusBucket(os.Getenv)
+	if bucket == "" {
+		return fmt.Errorf("set CARLOS_STATUS_BUCKET or CARLOS_DEPLOYMENT_BUCKET")
+	}
+	s, err := release.NewS3Store(ctx, bucket)
+	if err != nil {
+		return err
+	}
+	boxes, err := status.LoadBoxes(ctx, s)
+	if err != nil {
+		return err
+	}
+	printLiveBoxes(w, boxes, time.Now())
+	return nil
+}
+
+// printLiveBoxes is statusLive's rendering half, split out so it can be
+// asserted on without a bucket. One line per box, label-sorted so two runs
+// diff on the fleet rather than on list order.
+//
+// A stale box (status.BoxStale — the same rule the console and the published
+// boxes table use) prints UNREACHABLE and how long it has been dark, and
+// deliberately NOT its last readings: those numbers described a machine that
+// has since stopped answering, and printing them in the same columns as a
+// live host's is how an outage gets read as fine. A fresh box that carries no
+// metrics block at all is a host running code from before the block existed —
+// which is a fact worth stating, not a row of zeros.
+func printLiveBoxes(w io.Writer, boxes []status.Box, now time.Time) {
+	sorted := append([]status.Box(nil), boxes...)
+	sort.Slice(sorted, func(i, j int) bool { return sorted[i].Label < sorted[j].Label })
+	for _, b := range sorted {
+		if status.BoxStale(b, now, status.SnapshotPeriod) {
+			fmt.Fprintf(w, "%-24s %-12s UNREACHABLE (last heartbeat %s ago)\n",
+				b.Label, orDash(b.Region), now.Sub(b.GeneratedAt).Round(time.Minute))
+			continue
+		}
+		m := b.Metrics
+		if m == nil {
+			fmt.Fprintf(w, "%-24s %-12s ok (no metrics block — pre-upgrade host)\n", b.Label, orDash(b.Region))
+			continue
+		}
+		fmt.Fprintf(w, "%-24s %-12s release=%s tunnel=%s mem=%s/%s load=%s disk-free=%s\n",
+			b.Label, orDash(b.Region), orDash(m.Release), orDash(m.Tunnel),
+			humanBytes(m.MemAvailBytes), humanBytes(m.MemTotalBytes),
+			humanFloat(m.Load1), humanBytes(m.DiskFreeBytes))
+	}
+}
+
+// orDash, humanBytes and humanFloat render one field of a metrics block.
+// Unknown is a dash in all three — never a zero, never a blank column: the
+// status package carries "I couldn't measure this" as a nil pointer all the
+// way to here precisely so the reader can tell it apart from a measured zero.
+func orDash(s string) string {
+	if s == "" {
+		return "-"
+	}
+	return s
+}
+
+func humanBytes(v *int64) string {
+	if v == nil {
+		return "-"
+	}
+	b := float64(*v)
+	switch {
+	case b >= 1<<30:
+		return fmt.Sprintf("%.1fGB", b/(1<<30))
+	case b >= 1<<20:
+		return fmt.Sprintf("%.1fMB", b/(1<<20))
+	case b >= 1<<10:
+		return fmt.Sprintf("%.1fKB", b/(1<<10))
+	default:
+		return fmt.Sprintf("%dB", *v)
+	}
+}
+
+func humanFloat(v *float64) string {
+	if v == nil {
+		return "-"
+	}
+	return fmt.Sprintf("%.2f", *v)
 }

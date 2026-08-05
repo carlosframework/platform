@@ -122,6 +122,15 @@ resource "aws_instance" "host" {
     encrypted   = true
   }
   tags = { Name = var.name }
+  # The AMI data source floats (most_recent): without this, a newer
+  # Debian image silently turns any consumer's `tofu apply` into
+  # "replace the region host" — seen live 2026-08-03, when a routine
+  # plan in tito's deployment wanted to destroy the production box.
+  # AMI updates are explicit-replace territory:
+  # `tofu apply -replace=module.<host>.aws_instance.host` when intended.
+  lifecycle {
+    ignore_changes = [ami]
+  }
 }
 
 resource "aws_eip" "host" {

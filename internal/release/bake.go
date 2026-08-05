@@ -13,7 +13,8 @@
 // promote`). beta's 24h absorbs the caught-within-a-day mass of real
 // supply-chain incidents; stable's 72h additionally spans a weekend, so a
 // Friday-night malicious publish is seen by a human on Monday with margin to
-// pull it back.
+// pull it back. edge has no window either — merged to main is picked up as it
+// lands (pipelines spec §3).
 //
 // There is deliberately NO publisher-side bypass ("critical fix, skip the
 // hold") — that flag is the first thing an attacker sets. The bypass is
@@ -23,6 +24,7 @@ package release
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math/rand"
 	"os"
@@ -35,6 +37,7 @@ import (
 // overrides come from host config as a replacement map passed by the caller.
 var DefaultHolds = map[string]time.Duration{
 	"canary/*": 0,
+	"edge":     0,
 	"beta":     24 * time.Hour,
 	"stable":   72 * time.Hour,
 }
@@ -55,7 +58,14 @@ func HoldFor(holds map[string]time.Duration, channel string) time.Duration {
 	return 72 * time.Hour
 }
 
-// FirstSeenPath is where a box persists its bake clock, under its opt dir.
+// FirstSeenPath is the LEGACY bake clock location, under the box's opt dir.
+// It is read-only for every production caller now: BakeDir moved the
+// writable clock to the data dir (issue #13 — the sandboxed edge unit
+// cannot write under optDir, and must not be able to), and
+// LoadFirstSeenMigrating reaches back to this path only to carry an
+// existing box's observations across that move. Nothing in production
+// writes here anymore; a box still on the legacy path only reads it once,
+// on the pass that migrates it.
 func FirstSeenPath(optDir string) string {
 	return filepath.Join(optDir, "channel-first-seen.json")
 }
@@ -77,7 +87,41 @@ type FirstSeen struct {
 	// channelClockKey.
 	Channels map[string]map[string]time.Time `json:"channels"`
 
+	// Production is the per-app production-flag memory (2026-08-04 console
+	// bake controls spec §4), keyed with clockSep — the same SEPARATOR
+	// argument as channelClockKey (a channel segment may contain "/"; an
+	// account or app name never contains clockSep). prodKey folds "" and
+	// OpsAccount to the same key — there is no legacy bare shape to
+	// preserve here, this memory is new, so callers can pass whatever
+	// RouteAccount(rt) (adopt.go) returns and land on the right memory
+	// either way.
+	//
+	// ADDITIVE, but only one pass deep: an OLD binary that Saves this file
+	// re-marshals the struct IT knows about, which has no Production field —
+	// its write DELETES every app's production memory from the shared file.
+	// That is not silently unsafe: the latch re-latches from the bucket flag
+	// the very next pass a new binary reads it (true stays true), and a lost
+	// ratchet clock simply restarts from that pass's sighting (an
+	// in-progress off-ratchet gets pushed out, never skipped) — both are the
+	// closed direction on their own. A mixed-version rollout only ever costs
+	// up to one pass of this memory; it never lets an off-flag through
+	// early, and never lets a deleted true downgrade anything either.
+	Production map[string]*prodMemory `json:"production,omitempty"`
+
 	path string // where Save persists; set by LoadFirstSeen
+
+	// migrated marks a clock LoadFirstSeenMigrating built from its
+	// legacy-fallback branch (the new path didn't exist yet). PassFilter
+	// checks this to force an immediate Save even when Observe reports no
+	// change this pass — see LoadFirstSeenMigrating's doc comment for why
+	// a changed-gated Save alone isn't enough to make the migration durable.
+	migrated bool
+
+	// tainted marks a clock whose file read succeeded but did NOT parse as
+	// JSON — distinct from a missing file, which is just a fresh, empty
+	// clock. Never serialized (unexported); see LoadFirstSeen and
+	// ProductionBake for why the two failure modes must be told apart.
+	tainted bool
 }
 
 // channelClockKey identifies one channel head's clock. The ACCOUNT is part of
@@ -112,21 +156,77 @@ func channelClockKey(acct, app, channel string) string {
 // name (appRe) or a channel segment (channelSegRe).
 const clockSep = "|"
 
-// LoadFirstSeen reads the bake clock from path. A missing or corrupt file is
-// an empty clock — every head then bakes from "now", which fails closed (a
-// wiped clock delays updates; it never lets one through early).
+// LoadFirstSeen reads the bake clock from path. For the CHANNEL clock, a
+// missing OR corrupt file is simply an empty clock — every head then bakes
+// from "now", which fails closed (a wiped clock delays updates; it never
+// lets one through early either way).
+//
+// For the PRODUCTION memory (§4), those two failure modes must be told
+// apart. A file that reads but does not PARSE marks the clock tainted, and
+// ProductionBake fails toward baking for every held head on a tainted
+// clock — the same closed direction, reached differently, because an
+// unmarshal error can leave Production nil or half-written rather than
+// usably empty. A file that is simply ABSENT, though, is indistinguishable
+// from a fresh box: the same read that lets the channel clock safely
+// restart "from now" also silently loses the production latch and the
+// off-ratchet's replay floor, because there is nothing on disk to say a
+// latch ever existed. That gap is accepted: the latch defends against
+// BUCKET-side tampering (someone with bucket write but no key deleting the
+// flag object) — a box's own /data is a different trust boundary. Whatever
+// already has write access there already holds adopt authority, i.e.
+// already controls what this box installs; deleting its bake-clock file
+// buys it nothing a corrupt bucket object would.
 func LoadFirstSeen(path string) *FirstSeen {
 	st := &FirstSeen{path: path}
 	if raw, err := os.ReadFile(path); err == nil {
-		_ = json.Unmarshal(raw, st)
+		if err := json.Unmarshal(raw, st); err != nil {
+			st.tainted = true
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		// The file EXISTS but this process could not read it (EACCES,
+		// EISDIR, an I/O error) — a different failure than "no file", and
+		// one this box cannot tell apart from a bucket object it can't
+		// trust either. Same taint, same fail-toward-baking direction.
+		st.tainted = true
 	}
 	if st.Channels == nil {
 		st.Channels = map[string]map[string]time.Time{}
+	}
+	if st.Production == nil {
+		st.Production = map[string]*prodMemory{}
 	}
 	if st.Jitter < 0 || st.Jitter >= 0.25 {
 		st.Jitter = 0
 	}
 	return st
+}
+
+// LoadFirstSeenMigrating reads the bake clock from path, reaching back to
+// legacyPath for its CONTENT when path does not exist yet — the one-time
+// migration off /opt/carlos (issue #13: the sandboxed edge cannot write the
+// version store, and must not be able to; the clock belongs in the data
+// dir). Save always writes path. The legacy file is never written or
+// deleted: an older binary still running against it keeps a working clock,
+// and this binary simply stops advancing it.
+//
+// The returned clock is marked migrated, which its caller (PassFilter) uses
+// to force that first Save even when nothing new was observed this pass —
+// Save is otherwise changed-gated (bake.go/adopt.go), and a box whose fleet
+// happens to see no new channel head could otherwise run for days with path
+// still absent, still re-reading legacyPath every pass. That window matters
+// because it invites deleting the legacy file as soon as this binary ships,
+// which — before the migrated Save lands — would silently wipe every stable
+// channel's observations and freeze the fleet on a fresh 72h window. Forcing
+// the first Save makes migration complete (path fully populated,
+// legacyPath now provably disposable) after exactly one pass.
+func LoadFirstSeenMigrating(path, legacyPath string) *FirstSeen {
+	if _, err := os.Stat(path); os.IsNotExist(err) {
+		st := LoadFirstSeen(legacyPath)
+		st.path = path
+		st.migrated = true
+		return st
+	}
+	return LoadFirstSeen(path)
 }
 
 // Observe records a channel head this box hasn't seen at that head before.
@@ -166,13 +266,64 @@ func (st *FirstSeen) Observe(acct, app, channel, version string, now time.Time) 
 	return changed
 }
 
-// Save persists the clock back to the path it was loaded from.
+// Save persists the clock back to the path it was loaded from, via a
+// temp-file-in-the-same-dir + rename — the same co-written-file pattern
+// internal/appconfig/sync.go and syncexec.go already use for /data files
+// more than one uid writes (2026-08-03 review, issue #13): carlos-edge.service
+// runs as `carlos`, the root adopt one-shot runs as root, and BakeDir makes
+// both write this same path. An in-place O_TRUNC write needs write
+// permission on the EXISTING file, so whichever uid creates it first (0644,
+// owned by that uid) locks the other one out — EACCES with nothing to
+// repair the ownership (bootstrap only chowns /data once, at bootstrap).
+// rename(2), by contrast, only requires write permission on the containing
+// directory, which both uids have on /data, so either side can always
+// replace the file — and a crash mid-write leaves the old content intact
+// rather than a torn, half-written file.
+//
+// The temp name is minted fresh per attempt (os.CreateTemp's "channel-
+// first-seen-*.json"), never a fixed "<path>.tmp": two uids can each crash
+// between write and rename, and a fixed name would leave cross-uid residue —
+// a root-owned 0644 leftover that the carlos-uid loop then fails to
+// O_TRUNC-rewrite forever (EACCES, no repair path short of root's next
+// pass), aborting its whole Pass every tick until then. A unique name per
+// attempt means a crash never leaves a temp file another uid's next Save
+// must contend with. CreateTemp also mints its file 0600, which this
+// explicitly widens to 0644 with Chmod BEFORE the rename: a 0600 root:root
+// clock is unreadable by the carlos-uid loop, and LoadFirstSeen turns that
+// read failure into a silently EMPTY clock — not an error, just every
+// channel head baking from "now" again, freezing stable adoption for a
+// fresh 72h. Any failure path removes the temp file rather than leaving it
+// behind for the next Save to trip over.
 func (st *FirstSeen) Save() error {
 	raw, err := json.MarshalIndent(st, "", "  ")
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(st.path, append(raw, '\n'), 0o644)
+	raw = append(raw, '\n')
+	f, err := os.CreateTemp(filepath.Dir(st.path), "channel-first-seen-*.json")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	_, writeErr := f.Write(raw)
+	closeErr := f.Close()
+	if writeErr != nil {
+		os.Remove(tmp)
+		return writeErr
+	}
+	if closeErr != nil {
+		os.Remove(tmp)
+		return closeErr
+	}
+	if err := os.Chmod(tmp, 0o644); err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, st.path); err != nil {
+		os.Remove(tmp) // don't leave a stray temp file behind
+		return err
+	}
+	return nil
 }
 
 // EligibleAt is the moment a version first seen at a channel head may be
@@ -208,4 +359,119 @@ func Hold(st *FirstSeen, acct, app, channel, version string, holds map[string]ti
 		return fmt.Sprintf("in its supply-chain bake window until %s", at.UTC().Format("2006-01-02 15:04 MST"))
 	}
 	return ""
+}
+
+// ---- production memory ------------------------------------------------------
+
+// prodMemory is one app's production-flag memory on this box. It exists to
+// hold two properties no bucket read can: DELETION IS NOT A DOWNGRADE (once
+// a verified production: true is seen, absence never clears it — anyone
+// with bucket write but no key can delete an object), and A STALE FLAG
+// CANNOT BE REPLAYED (an off from a past era, re-written by someone with
+// bucket access alone, must not roll back a newer on).
+type prodMemory struct {
+	// WasProduction latches on the first verified production: true.
+	WasProduction bool `json:"was_production,omitempty"`
+	// NewestSetAt is the replay floor: the newest set_at this box has
+	// honored. Anything at or below it is old news.
+	NewestSetAt time.Time `json:"newest_set_at,omitzero"`
+	// OffSetAt is the discriminator: non-zero means the newest verified word
+	// for this app is off (only ever read via IsZero — its VALUE isn't
+	// otherwise consulted; NewestSetAt already carries the replay floor).
+	// OffFirstSeen is when THIS BOX first saw that off-flag edition — the
+	// ratchet clock, the box's own observation, never the flag's own
+	// timestamp (same argument as the bake clock itself).
+	OffSetAt     time.Time `json:"off_set_at,omitzero"`
+	OffFirstSeen time.Time `json:"off_first_seen,omitzero"`
+}
+
+// prodKey identifies one app's production memory. Joined with clockSep for
+// the same reason channelClockKey is (an app or account name can never
+// contain it, unlike a channel segment), and it folds "" and OpsAccount to
+// the same key — unlike channelClockKey there's no legacy bare shape to
+// keep separate, this memory is new, so RouteAccount(rt)'s either form
+// always resolves to the one record.
+func prodKey(acct, app string) string {
+	if acct == "" || acct == OpsAccount {
+		acct = OpsAccount
+	}
+	return acct + clockSep + app
+}
+
+// ObserveProduction folds one VERIFIED flag read into this box's memory.
+// nil (no object in the bucket) changes nothing — absence is not evidence.
+// Returns whether anything changed; the caller persists via Save. Never
+// call it with a flag that failed verification: like Observe, the memory
+// only ever ticks for signed documents.
+func (st *FirstSeen) ObserveProduction(acct, app string, flag *ProductionFlag, now time.Time) bool {
+	if flag == nil {
+		return false
+	}
+	key := prodKey(acct, app)
+	mem := st.Production[key]
+	if mem == nil {
+		mem = &prodMemory{}
+	}
+	// The replay floor. Equal set_at is the object already recorded — the
+	// every-pass re-read — so nothing changes; older is a replay and is
+	// ignored outright.
+	if !flag.SetAt.After(mem.NewestSetAt) {
+		return false
+	}
+	mem.NewestSetAt = flag.SetAt
+	if flag.Production {
+		mem.WasProduction = true
+		mem.OffSetAt, mem.OffFirstSeen = time.Time{}, time.Time{}
+	} else {
+		mem.OffSetAt = flag.SetAt
+		mem.OffFirstSeen = now.UTC().Truncate(time.Second)
+	}
+	st.Production[key] = mem
+	return true
+}
+
+// ProductionBake is the adopt pass's one question: does the supply-chain
+// window apply to this app on this box right now? Call ObserveProduction
+// first — this reads memory, plus flagErr, which is non-nil when a flag
+// object EXISTS but would not read or verify: that fails toward baking (an
+// attacker who can corrupt but not sign must not shorten anything).
+// hasBakeableHead is the spec §4 carve-out: with no held channel head
+// resolved this pass, an off-flag needs no ratchet — there is nothing at a
+// baked head to protect.
+func (st *FirstSeen) ProductionBake(acct, app string, flagErr error, hasBakeableHead bool, holds map[string]time.Duration, now time.Time) bool {
+	if st.tainted {
+		// This box's own clock file existed but couldn't be read or didn't
+		// parse — untrustworthy in a way absence never is. Fail toward
+		// baking for every held head, same direction as flagErr, for the
+		// lifetime of THIS load: tainted is set once, in LoadFirstSeen, and
+		// nothing clears it in memory afterward. Save rewrites the file
+		// from this struct's current (now-valid, in-memory) content, so the
+		// NEXT LoadFirstSeen of that path starts clean.
+		return true
+	}
+	if flagErr != nil {
+		return true
+	}
+	mem := st.Production[prodKey(acct, app)]
+	if mem == nil {
+		return false // never declared production — the default
+	}
+	if mem.OffSetAt.IsZero() {
+		// The newest verified word is production: true — or the flag has
+		// vanished since, which never downgrades (WasProduction latches).
+		return mem.WasProduction
+	}
+	// The newest verified word is production: false.
+	if !mem.WasProduction {
+		return false // off, and never was on: nothing to ratchet
+	}
+	if !hasBakeableHead {
+		return false // the carve-out
+	}
+	// The ratchet: off is honored only after the stable window has elapsed
+	// on this box's own sighting of the off-flag, jittered like any hold —
+	// the flag defends itself with the mechanism it controls.
+	d := HoldFor(holds, RungStable)
+	eligible := mem.OffFirstSeen.Add(time.Duration(float64(d) * (1 + st.Jitter)))
+	return now.Before(eligible)
 }

@@ -107,6 +107,13 @@ type ChannelPointer struct {
 	// pointer written before the trail existed has no "audit" key, parses
 	// with none, and is not an error; that is most of the live fleet.
 	Audit []Promotion `json:"audit,omitempty"`
+	// FastTrack waives the supply-chain bake window for THIS version on THIS
+	// channel (2026-08-04 console bake controls spec §5). Root-key-only at
+	// mint AND at verification — a scoped key must never skip the window it
+	// bakes under. Set per write and never inherited: the next promotion
+	// starts clean. ADDITIVE: old pointers have no key; old binaries drop the
+	// field and keep baking, the safe direction.
+	FastTrack bool `json:"fast_track,omitempty"`
 }
 
 // Promotion is one entry in a channel pointer's audit trail. It rides inside
@@ -125,8 +132,11 @@ type Promotion struct {
 	Actor string `json:"actor,omitempty"`
 	// Hotfix records that the ladder was bypassed. This is the whole reason
 	// the field exists: a bypass nobody can see is a broken gate.
-	Hotfix bool      `json:"hotfix,omitempty"`
-	At     time.Time `json:"at"`
+	Hotfix bool `json:"hotfix,omitempty"`
+	// FastTrack records that this write waived the bake window — same
+	// reasoning as Hotfix: a bypass nobody can see is a broken gate.
+	FastTrack bool      `json:"fast_track,omitempty"`
+	At        time.Time `json:"at"`
 }
 
 // historyMax bounds a pointer's rollback history; auditMax bounds its
@@ -314,6 +324,9 @@ func signPointer(sg Signer, p *ChannelPointer) ([]byte, error) {
 	if err := sg.allows(p.Channel, p.PromotedAt); err != nil {
 		return nil, err
 	}
+	if p.FastTrack && sg.scope != nil {
+		return nil, fmt.Errorf("fast-track is root-key-only — key grant %q cannot waive the bake window", sg.scope.Name)
+	}
 	payload, err := json.MarshalIndent(p, "", "  ")
 	if err != nil {
 		return nil, err
@@ -385,6 +398,9 @@ func verifyPointer(pub ed25519.PublicKey, wrapper []byte, wantApp, wantChannel s
 	}
 	if err := validatePointer(&p, wantApp, wantChannel); err != nil {
 		return nil, err
+	}
+	if p.FastTrack && sw.Grant != nil {
+		return nil, fmt.Errorf("channel pointer %s/%s: fast_track is root-key-only — a scoped key cannot waive the bake window", p.App, p.Channel)
 	}
 	if scope != nil {
 		// promoted_at, not the wall clock: adoption re-verifies every pass, so
@@ -894,6 +910,57 @@ func (sg Signer) Rollback(ctx context.Context, s Store, acct, app, channel strin
 	}
 	_, err = s.Put(ctx, key, wrapper, etag)
 	return err
+}
+
+// FastTrack re-signs a channel's current pointer with the bake-window
+// waiver set — same version, same history, one new audit entry (the
+// Rollback precedent: a write that is not a promotion stays out of the
+// ladder). Root key only: the window defends subscribers against exactly
+// the keys that are not the root, so this takes priv directly and never a
+// Signer. A head already waived is a no-op success. Returns the version
+// waived either way.
+//
+// signPointer re-stamps PromotedAt, which is correct here: the bake clock
+// keys on the box's own first sighting of the VERSION (bake.go), which this
+// write does not change, and the console suppresses its bakes-until
+// estimate for a waived head.
+func FastTrack(ctx context.Context, s Store, priv ed25519.PrivateKey, acct, app, channel, actor string) (string, error) {
+	sg := RootSigner(priv)
+	if !ValidAccount(acct) {
+		return "", fmt.Errorf("fast-track: invalid account %q", acct)
+	}
+	if !ValidApp(app) || !ValidChannel(channel) {
+		return "", fmt.Errorf("fast-track: invalid app/channel %s/%s", app, channel)
+	}
+	key := ChannelKey(acct, app, channel)
+	cur, etag, err := GetQualified(ctx, s, key)
+	if err != nil {
+		return "", fmt.Errorf("fast-track: %w", err)
+	}
+	old, err := verifyPointer(sg.verifyPub(), cur, app, channel)
+	if err != nil {
+		return "", fmt.Errorf("fast-track: existing pointer at %s: %w", key, err)
+	}
+	if old.FastTrack {
+		return old.Version, nil
+	}
+	rung, _ := Rung(channel)
+	next := &ChannelPointer{
+		App: app, Channel: channel, Version: old.Version,
+		History: old.History, FastTrack: true,
+		Audit: prependCapped(Promotion{
+			Version: old.Version, From: rung, To: rung, Actor: actor,
+			FastTrack: true, At: time.Now().UTC().Truncate(time.Second),
+		}, old.Audit, auditMax),
+	}
+	wrapper, err := signPointer(sg, next)
+	if err != nil {
+		return "", err
+	}
+	if _, err := s.Put(ctx, key, wrapper, etag); err != nil {
+		return "", err
+	}
+	return old.Version, nil
 }
 
 // prependCapped puts v at the head of list, dropping the tail beyond max —

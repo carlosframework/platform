@@ -468,6 +468,35 @@ func TestCachePurgeHostRemovesEveryEntryForThatHost(t *testing.T) {
 	}
 }
 
+// PurgeHost must ride a per-host index rather than scan every entry: a
+// capped Carlos-Purge header degrades to PurgeHost on the request path (see
+// purge_header.go), so a whole-cache scan there is request-reachable, not
+// just a once-per-deploy cost.
+func TestPurgeHostUsesPerHostIndex(t *testing.T) {
+	c := NewCache(100, 1<<20)
+	put := func(host, path, q string) {
+		c.Put(CacheKey{Host: host, Method: "GET", Path: path, RawQuery: q}, "",
+			&CachedResponse{StatusCode: 200, Header: http.Header{}, Body: []byte("x"), StoredAt: time.Now(), TTL: time.Minute})
+	}
+	put("a.example", "/1", "")
+	put("a.example", "/1", "v=2")
+	put("a.example", "/2", "")
+	put("b.example", "/1", "")
+	if n := c.PurgeHost("a.example"); n != 3 {
+		t.Fatalf("purged %d, want 3", n)
+	}
+	if _, ok := c.get(CacheKey{Host: "b.example", Method: "GET", Path: "/1"}); !ok {
+		t.Fatal("b.example must survive a.example's purge")
+	}
+	if len(c.byHost) != 1 {
+		t.Fatalf("byHost holds %d hosts after purge, want 1 (empty groups must be deleted)", len(c.byHost))
+	}
+	c.PurgeHost("b.example")
+	if len(c.byHost) != 0 || len(c.entries) != 0 {
+		t.Fatal("indexes must be empty after purging everything")
+	}
+}
+
 // An attacker pumping distinct query strings at one path must not be able to
 // evict the rest of the fleet's cache: the per-path cap bounds how many
 // entries a single path can occupy, independent of the global LRU.

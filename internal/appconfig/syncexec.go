@@ -35,6 +35,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 
 	"github.com/carlosframework/platform/internal/registry"
@@ -434,6 +435,48 @@ func execAddrCandidate(rt registry.Route) bool {
 	return execRouteBase(rt) && rt.Socket == "" && rt.Addr != ""
 }
 
+// ExecConfigApps is the distinct (account, app) set the agent's fast
+// generation loop (host package) polls: every app with at least one route
+// SyncExec could deliver config to. Accounts are resolved through
+// release.RouteAccount, the same way every other read of a route's account
+// resolves, so the key the loop watches is the key a write actually touches.
+//
+// The SHAPE half only — the TCP-addr case's opt-in (Manifest.ExecDelivery)
+// is NOT consulted, because consulting it costs a bucket read per app,
+// which is exactly what the fast loop exists to avoid. The cost of that
+// choice is bounded: polling an un-opted app's generation is one wasted
+// small read per tick, and the SyncExec pass a change triggers applies the
+// opt-in properly before writing anything.
+//
+// Exported from THIS file, beside the predicates it composes, so the loop's
+// notion of eligibility can never drift from SyncExec's own — an app the
+// loop watched but SyncExec skipped would burn reads forever, and an app it
+// didn't watch would silently fall back to the hourly pass.
+func ExecConfigApps(routes []registry.Route) [][2]string {
+	seen := map[[2]string]bool{}
+	var out [][2]string
+	for _, rt := range routes {
+		if !execSyncable(rt) && !execAddrCandidate(rt) {
+			continue
+		}
+		k := [2]string{release.RouteAccount(rt), rt.App}
+		if seen[k] {
+			continue
+		}
+		seen[k] = true
+		out = append(out, k)
+	}
+	// Sorted so the loop's per-tick read order — and any log line built
+	// from it — is stable across passes, where registry order is not.
+	sort.Slice(out, func(i, j int) bool {
+		if out[i][0] != out[j][0] {
+			return out[i][0] < out[j][0]
+		}
+		return out[i][1] < out[j][1]
+	})
+	return out
+}
+
 // execAddrConfigHeader is prepended to a TCP-addr (issue #18) route's
 // <host>.config.env — and ONLY that shape. RenderEnv itself stays
 // header-free, deliberately: it is shared by sync.go's unit path AND this
@@ -522,6 +565,16 @@ func syncExecHost(rt registry.Route, m *Manifest, key string, priv *ecdh.Private
 	// the instance's own <host>.env, the one file here that IS
 	// hand-staged, is a separate file layered on top at spawn and never
 	// read or written by this sweep.
+	// Deliberately NOT run through applyAgentVars (sync.go, spec §7.3):
+	// this is <host>.config.env, one layer under the socket-exec
+	// instance's own <host>.env, and the activator applies withVar/
+	// withoutVars to CARLOS_PURGE at spawn time (backend_exec.go's
+	// Start) — cache-CONDITIONAL, set only when b.Cache != nil. Baking
+	// CARLOS_PURGE=header into this file unconditionally would make the
+	// var dishonest on disk on a cacheless box, the exact failure mode
+	// agent-ownership exists to prevent. The asymmetry with sync.go's
+	// unit path (which does apply it, unconditionally, because cache
+	// construction is unconditional there) is correct; do not "fix" it.
 	rendered, err := RenderEnv(m, priv)
 	if err != nil {
 		fmt.Printf("  %s: render config: %v\n", rt.Host, err)

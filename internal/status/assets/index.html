@@ -45,6 +45,7 @@
             <th>Label</th><th>Region</th><th>Load</th>
             <th>Static</th><th>Resident</th><th>Hibernating</th><th>Awake</th><th>Asleep</th>
             <th>Adoption</th>
+            <th>Config sync</th>
             <th></th>
           </tr>
         </thead>
@@ -177,6 +178,11 @@
         tr.appendChild(td(asText(routes[k])));
       });
       tr.appendChild(td(asBool(b.adoption_running, "running", "not running")));
+      // Config sync is a SEPARATE unit from adoption (carlos-adopt.path vs
+      // carlos-adopt.timer) and fails separately: a box can adopt releases
+      // fine while its unit-backed config quietly waits out the hour. Its
+      // own column, never folded into Adoption's word.
+      tr.appendChild(td(asBool(b.config_path_running, "armed", "not armed")));
       var staleTd = document.createElement("td");
       if (b.stale) {
         // Bordered, not filled — a "trust this less" flag, not an outage

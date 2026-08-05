@@ -40,6 +40,10 @@ type passConfig struct {
 	// every existing test) means converge never runs and this package's
 	// behaviour is byte-identical to before the capability design landed.
 	capsOps *caps.Ops
+
+	// bakeDir, when non-empty, is the directory holding the bake clock
+	// (BakeDir option); empty keeps the legacy /opt-dir location.
+	bakeDir string
 }
 
 // NagExpiredCanaries opts a Pass/PassFilter call into spec §5's nag: one
@@ -96,6 +100,23 @@ func NagExpiredCanaries(w io.Writer) PassOption {
 // see the capsOps == nil branch there.
 func WithCapabilities(o caps.Ops) PassOption {
 	return func(c *passConfig) { c.capsOps = &o }
+}
+
+// BakeDir moves this pass's bake clock into dir — in production the data
+// dir (CARLOS_DATA_DIR, default /data), the one place both the sandboxed
+// edge unit (ReadWritePaths=/data) and the root adopt one-shot can write.
+// Reads migrate: a box whose clock still lives at the legacy
+// /opt/carlos/channel-first-seen.json keeps every observation (issue #13).
+// Unset, the clock stays at its legacy path — existing tests and callers
+// are unaffected.
+//
+// The migration is durable after the FIRST pass this option is set on a box
+// still on the legacy path: PassFilter forces a Save even when no new
+// channel head was observed, so the new path is fully populated (and the
+// legacy file provably safe to delete) one pass later, not whenever the
+// fleet next happens to see a new head.
+func BakeDir(dir string) PassOption {
+	return func(c *passConfig) { c.bakeDir = dir }
 }
 
 // Pass is one full adoption sweep: group instance routes by (App, Channel),
@@ -219,19 +240,110 @@ func PassFilter(ctx context.Context, reg *registry.Registry, s Store, pub ed2551
 		pointers[k] = ptr
 	}
 
+	// Resolve each app's production flag once per pass — but ONLY for apps
+	// with a HELD head resolved this pass (spec §6). That filter is a cost
+	// property, not a nicety: the canary fast loop (PassFilter with a
+	// canary/*-only extra, every 2-3 SECONDS) resolves nothing but channels
+	// whose HoldFor is 0, so it never pays a production-flag bucket read at
+	// all; the hourly pass pays exactly one read per (account, app) with a
+	// held head, not one per channel and not one per route.
+	type prodState struct {
+		flag *ProductionFlag
+		err  error // non-nil: the object exists but would not read or verify
+	}
+	bakeable := map[acctApp]bool{}
+	for k, ptr := range pointers {
+		if ptr != nil && HoldFor(DefaultHolds, k.channel) > 0 {
+			bakeable[acctApp{k.acct, k.app}] = true
+		}
+	}
+	prod := map[acctApp]prodState{}
+	for ak := range bakeable {
+		// A missing flag is (nil, nil) — the default, not production. Any
+		// OTHER failure is kept as an error and fails toward baking in
+		// ProductionBake: an attacker who can corrupt but not sign must not
+		// be able to shorten a window by breaking the object.
+		f, err := GetProduction(ctx, s, pub, ak.acct, ak.app)
+		prod[ak] = prodState{flag: f, err: err}
+		if err != nil {
+			// SAY SO. This failure re-imposes the full window on every held
+			// head of the app, and the most likely cause is not tampering at
+			// all: on a GetObject-without-ListBucket fleet (the same IAM shape
+			// the missing-pointer branch above already handles) a GET of an
+			// ABSENT key answers 403, not 404 — so the spec's default-OFF
+			// silently inverts to production for every app with no flag. A
+			// 72h hold nobody can see the reason for is the worst version of
+			// this feature; log it like every other per-app problem here and
+			// carry on.
+			fmt.Printf("  %s/%s: production flag unreadable (%v) — treating as production, holds apply\n", ak.acct, ak.app, err)
+		}
+	}
+
 	// Tick the bake clock: record every channel head this box hasn't seen at
 	// that head before, so the supply-chain window is measured from the box's
 	// own first sighting, never a feed timestamp (bake.go). The clock only
 	// ever ticks for pointers that verified above.
 	now := time.Now()
 	bake := LoadFirstSeen(FirstSeenPath(optDir))
-	changed := false
+	if cfg.bakeDir != "" {
+		bake = LoadFirstSeenMigrating(FirstSeenPath(cfg.bakeDir), FirstSeenPath(optDir))
+	}
+	// bake.migrated forces this pass's Save even if nothing new is observed
+	// below: otherwise a changed-gated Save could leave the new path absent
+	// for days on a fleet that happens to see no new channel head, and the
+	// legacy file would look safe to delete long before it actually is (see
+	// LoadFirstSeenMigrating and BakeDir's doc comments, 2026-08-03 review).
+	changed := bake.migrated
 	for k, ptr := range pointers {
 		if ptr != nil && bake.Observe(k.acct, k.app, k.channel, ptr.Version, now) {
 			changed = true
 		}
 	}
-	if changed {
+	// ORDER IS LOAD-BEARING: fold this pass's verified flag reads into the
+	// box's production memory HERE, before any bake verdict below is taken.
+	// That is what makes prodMemory's "a mixed-version rollout costs at most
+	// one pass of this memory" true — a binary that wiped the latch re-latches
+	// it from the bucket and honors it in the SAME pass, never a pass later.
+	//
+	// The err == nil guard is the second lock on a door ObserveProduction's
+	// own nil-check already holds (GetProduction returns a nil flag on every
+	// error path, and a nil flag is a no-op there). It stays because the rule
+	// it states — the memory only ever ticks for VERIFIED documents — is
+	// worth being true at the call site too, not only at the callee.
+	for ak, ps := range prod {
+		if ps.err == nil && bake.ObserveProduction(ak.acct, ak.app, ps.flag, now) {
+			changed = true
+		}
+	}
+	// bake.tainted forces a Save for a different reason than migrated: the
+	// clock file existed but did not read or parse, so every held head on
+	// this box is failing toward baking until that file is replaced
+	// (ProductionBake). Left alone, the corrupt file would survive every
+	// changed-gated pass and the box would bake forever.
+	//
+	// But ONLY a full pass may perform that repair. A NARROWED pass
+	// (extra != nil — the canary fast loop, every 2-3 seconds) resolves only
+	// channels with no hold, so it fetched no production flags at all: its
+	// in-memory Production map is EMPTY, not repaired. Letting it write would
+	// overwrite the corrupt file with that emptiness AND clear the taint that
+	// is currently failing closed, all before anything re-observed the flags
+	// — and if the bucket flag had also been deleted, the latch would be gone
+	// for good. So a tainted clock on a narrowed pass skips the Save entirely,
+	// forced or ordinary: a pass that fetched no flags cannot repair what it
+	// would overwrite. Nothing is lost — the canary observations it would
+	// have recorded re-occur within seconds, and the hourly pass does the
+	// repair with the flags actually in hand.
+	//
+	// Residual, accepted: even the full pass only re-observes flags for apps
+	// with a currently-resolved HELD head, so an app whose channel pointer is
+	// simultaneously unreadable keeps its latch out of the repaired file
+	// until that pointer heals. That is triple-tamper territory (corrupt
+	// clock file AND unreadable pointer AND deleted flag) and sits inside the
+	// box-file trust boundary LoadFirstSeen already documents as accepted.
+	switch {
+	case bake.tainted && extra != nil:
+		// skip: see above.
+	case changed || bake.tainted:
 		if err := bake.Save(); err != nil {
 			return fmt.Errorf("record bake clock: %v", err)
 		}
@@ -240,6 +352,18 @@ func PassFilter(ctx context.Context, reg *registry.Registry, s Store, pub ed2551
 	// A version that failed its restart on one host isn't tried on the next
 	// this pass — one bad build shouldn't bounce every host in turn.
 	poisoned := map[string]bool{}
+
+	// One definition of "does the window apply here", shared by the awake and
+	// hibernating loops below — the same question must not be able to be
+	// answered two ways for the same app depending on whether it sleeps.
+	//
+	// RouteAccount(rt), never the raw rt.Account column: the group and
+	// bakeable keys were built from RouteAccount output, and an unmigrated
+	// row can still carry an account NAME there, which resolves to ops.
+	bakeIgnore := func(rt registry.Route) bool {
+		ak := acctApp{RouteAccount(rt), rt.App}
+		return !bake.ProductionBake(ak.acct, ak.app, prod[ak].err, bakeable[ak], DefaultHolds, now)
+	}
 
 	// Awake hosts first, hibernating second: repoints have no health gate, so
 	// let an awake host discover (and poison) a broken build before any
@@ -254,14 +378,14 @@ func PassFilter(ctx context.Context, reg *registry.Registry, s Store, pub ed2551
 			continue
 		}
 		ptr := pointers[groupKey{RouteAccount(rt), rt.App, routeChannel(rt)}]
-		adoptHost(ctx, reg, s, optDir, bake, poisoned, rt, ptr, restart, now, cfg)
+		adoptHost(ctx, reg, s, optDir, bake, poisoned, rt, ptr, restart, now, cfg, bakeIgnore(rt))
 	}
 	for _, rt := range hibernating {
 		ptr := pointers[groupKey{RouteAccount(rt), rt.App, routeChannel(rt)}]
 		// restart=nil: hibernating hosts get the pure repoint — never woken.
 		// The capability converge still runs for them (a drop-in is unit
 		// text, not a wake); see adoptHost.
-		adoptHost(ctx, reg, s, optDir, bake, poisoned, rt, ptr, nil, now, cfg)
+		adoptHost(ctx, reg, s, optDir, bake, poisoned, rt, ptr, nil, now, cfg, bakeIgnore(rt))
 	}
 	return nil
 }
@@ -339,7 +463,13 @@ func RouteAccount(rt registry.Route) string {
 // case) means the canary-TTL nag below never fires, never even builds its
 // string, and cfg.capsOps nil means the capability converge never runs at
 // all. See NagExpiredCanaries and WithCapabilities for who sets each and why.
-func adoptHost(ctx context.Context, reg *registry.Registry, s Store, optDir string, bake *FirstSeen, poisoned map[string]bool, rt registry.Route, ptr *ChannelPointer, restart func(host string) error, now time.Time, cfg passConfig) {
+//
+// ignore is the app-level bake verdict from ProductionBake — the production
+// flag's doing, never a publisher field. True means the supply-chain window
+// does not CURRENTLY apply to this app on this box (not declared production,
+// or declared off and past the ratchet); the caller computes it once per
+// route from the flag it read this pass.
+func adoptHost(ctx context.Context, reg *registry.Registry, s Store, optDir string, bake *FirstSeen, poisoned map[string]bool, rt registry.Route, ptr *ChannelPointer, restart func(host string) error, now time.Time, cfg passConfig, ignore bool) {
 	if ptr == nil {
 		return
 	}
@@ -388,7 +518,10 @@ func adoptHost(ctx context.Context, reg *registry.Registry, s Store, optDir stri
 	if cur == ver {
 		return // up to date — stay quiet on the periodic tick
 	}
-	if hold := Hold(bake, RouteAccount(rt), rt.App, channel, ver, DefaultHolds, false, now); hold != "" {
+	// Two independent waivers, both root-signed in origin: ignore is the
+	// app's production verdict (§2/§4), ptr.FastTrack is this ONE pointer's
+	// per-promotion waiver (§5). Either one alone releases the head.
+	if hold := Hold(bake, RouteAccount(rt), rt.App, channel, ver, DefaultHolds, ignore || ptr.FastTrack, now); hold != "" {
 		fmt.Printf("  %s: %s (%s) is %s\n", rt.Host, ver, channel, hold)
 		return
 	}

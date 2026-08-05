@@ -176,6 +176,19 @@ func TestFingerprintChangesOnWrite(t *testing.T) {
 	if withBacking == final {
 		t.Fatal("fingerprint blind to a backing flip")
 	}
+	// Tunnel bindings must reload the edge too: this poll is the ONLY thing
+	// that notices a `carlos route -tunnel` written by another process, and a
+	// route the edge never reloads stays pointed at its old backend.
+	if err := reg.SetTunnel("c.example.com", "pi-box"); err != nil {
+		t.Fatal(err)
+	}
+	withTunnel, err := reg.Fingerprint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if withTunnel == withBacking {
+		t.Fatal("fingerprint blind to a tunnel binding")
+	}
 }
 
 func TestSetVersionsAndHibernateAreNarrow(t *testing.T) {
@@ -1055,5 +1068,112 @@ func TestFingerprintIgnoresAGrant(t *testing.T) {
 	}
 	if after != before {
 		t.Fatalf("Fingerprint moved on a grant (%s -> %s) — the edge would reload for a change that does not touch routing", before, after)
+	}
+}
+
+func TestTunnelColumnRoundTrips(t *testing.T) {
+	reg := openTestRegistry(t)
+	if err := reg.Upsert(Route{Host: "demo.example", Kind: "instance", Status: "ready"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.SetTunnel("demo.example", "pi-box"); err != nil {
+		t.Fatal(err)
+	}
+	got, err := reg.Get("demo.example")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Tunnel != "pi-box" {
+		t.Fatalf("Tunnel = %q, want pi-box", got.Tunnel)
+	}
+}
+
+// Same rationale as TestUpsertPreservesAnExistingEnvironmentBinding: a
+// full-row Upsert caller that does not know about tunnel bindings must not
+// silently unbind one by re-writing the zero value.
+func TestUpsertPreservesTunnel(t *testing.T) {
+	reg := openTestRegistry(t)
+	base := Route{Host: "demo.example", Kind: "instance", Status: "ready"}
+	if err := reg.Upsert(base); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.SetTunnel("demo.example", "pi-box"); err != nil {
+		t.Fatal(err)
+	}
+	// A full-row re-Upsert with zero-value Tunnel must not unbind.
+	if err := reg.Upsert(base); err != nil {
+		t.Fatal(err)
+	}
+	got, err := reg.Get("demo.example")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Tunnel != "pi-box" {
+		t.Fatalf("Upsert clobbered Tunnel: %q", got.Tunnel)
+	}
+	// Clearing has exactly one door: SetTunnel(host, "").
+	if err := reg.SetTunnel("demo.example", ""); err != nil {
+		t.Fatal(err)
+	}
+	got, err = reg.Get("demo.example")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Tunnel != "" {
+		t.Fatalf("SetTunnel clear failed: %q", got.Tunnel)
+	}
+}
+
+// Same contract as TestSetEnvironmentUnknownHostErrors: a human types a
+// hostname into `carlos route -tunnel` directly, and a silent no-op on a
+// typo would be worse than a refusal.
+func TestSetTunnelUnknownHostErrors(t *testing.T) {
+	reg := openTestRegistry(t)
+	if err := reg.SetTunnel("nope.example.com", "pi-box"); err == nil {
+		t.Fatal("SetTunnel on an unknown host: got nil error, want one")
+	}
+}
+
+// Mirrors appconfig.TestValidEnvironmentName: ValidTunnelName gates what
+// reaches the `tunnel` column before it does — a name later matched against
+// a dialed-in tunnel identity and used to build keys (remote-host-agent
+// feature, issue #53), so path separators, spaces, and "" must never reach
+// SetTunnel/Upsert unvalidated. Unlike ValidEnvironmentName there is no
+// reserved name (no "default" tunnel), so "" is invalid only because it
+// fails the character class, not a separate reservation.
+func TestValidTunnelName(t *testing.T) {
+	valid := []string{"demo", "a", "pi-box", "connect-timeslots", "0-9"}
+	invalid := []string{
+		"",          // empty
+		"Demo",      // uppercase
+		"has space", // space
+		"has_us",    // underscore not allowed
+		"../../x",   // path traversal
+		"UP",
+		string(make([]byte, 33)), // too long (33 NUL bytes, also fails the char class)
+	}
+	for _, n := range valid {
+		if !ValidTunnelName(n) {
+			t.Errorf("ValidTunnelName(%q) = false, want true", n)
+		}
+	}
+	for _, n := range invalid {
+		if ValidTunnelName(n) {
+			t.Errorf("ValidTunnelName(%q) = true, want false", n)
+		}
+	}
+}
+
+func TestValidTunnelNameLengthBoundary(t *testing.T) {
+	ok32 := "01234567890123456789012345678901" // 32 chars
+	if len(ok32) != 32 {
+		t.Fatalf("test fixture is %d chars, want 32", len(ok32))
+	}
+	if !ValidTunnelName(ok32) {
+		t.Errorf("ValidTunnelName(32 chars) = false, want true")
+	}
+	tooLong := ok32 + "x"
+	if ValidTunnelName(tooLong) {
+		t.Errorf("ValidTunnelName(33 chars) = true, want false")
 	}
 }

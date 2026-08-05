@@ -234,6 +234,14 @@ func TestConsoleE2E(t *testing.T) {
 		t.Fatal("welcome flash survived a second page view")
 	}
 
+	// Bake estimates only render for an app the production flag marks on
+	// (2026-08-04 console bake controls spec §7) — seed it so the "bakes
+	// until ~" assertion below still exercises the baking path rather than
+	// the new "nothing bakes without the flag" zeroing.
+	if err := release.SetProduction(context.Background(), fx.rel, fx.priv, release.OpsAccount, "kass", true, "test"); err != nil {
+		t.Fatal(err)
+	}
+
 	// Detail page: routes and channels, with the bake approximation labeled.
 	status, _, body := get(t, c, fx.u("/apps/kass"))
 	if status != 200 {
@@ -298,9 +306,11 @@ func TestReturningSignInViaConfirmationLink(t *testing.T) {
 		t.Fatalf("no confirmation link in sealed body: %q", sent.Body)
 	}
 
-	// The link mints a session — once.
-	if status, loc, _ := get(t, c, link); status != http.StatusSeeOther || loc != fx.path("/") {
-		t.Fatalf("confirm = %d -> %q, want 303 -> /apps", status, loc)
+	// The link mints a session — once. Landing prefers the readable segment:
+	// the fixture's only account for paul is named "ops", slug-shaped and
+	// unique for him, so preferredSeg picks the name over fx.sqid ("bab").
+	if status, loc, _ := get(t, c, link); status != http.StatusSeeOther || loc != "/a/ops/" {
+		t.Fatalf("confirm = %d -> %q, want 303 -> /a/ops/", status, loc)
 	}
 	_, _, body = get(t, c, fx.u("/"))
 	if !strings.Contains(body, "kass") {
@@ -487,9 +497,11 @@ func TestPromoteFlow(t *testing.T) {
 		t.Fatalf("edge pointer = %+v, want v3", p)
 	}
 	_, _, body = get(t, c, fx.u("/apps/kass"))
-	if !strings.Contains(body, "Promoted v3 to edge.") ||
-		!strings.Contains(body, "bake window") || !strings.Contains(body, "rollback never bakes") {
-		t.Fatalf("promote flash missing bake note:\n%s", body)
+	// edge holds zero — pipelines spec: merged to main is picked up as it lands.
+	// The flash for an edge promotion contains only "Promoted v3 to edge." without
+	// the "bake window" text that a held channel gets on a PRODUCTION app.
+	if !strings.Contains(body, `<p class="banner">Promoted v3 to edge.</p>`) {
+		t.Fatalf("edge promotion flash incorrect:\n%s", body)
 	}
 
 	// One rung at a time, up to stable — which is the rung that asks for a
@@ -499,8 +511,12 @@ func TestPromoteFlow(t *testing.T) {
 	if p := fx.channelVersion(t, "kass", "beta"); p.Version != "v3" {
 		t.Fatalf("beta pointer = %+v, want v3", p)
 	}
-	if _, _, body := get(t, c, fx.u("/apps/kass")); !strings.Contains(body, "Promoted v3 to beta.") {
-		t.Fatal("no beta promote flash")
+	// beta HOLDS, but this app has no production flag — the default is not
+	// production (bake controls spec §2), so its boxes adopt beta immediately
+	// and the flash must not promise a window. The exact banner is asserted,
+	// not a substring: "no bake note here" is the property under test.
+	if _, _, body := get(t, c, fx.u("/apps/kass")); !strings.Contains(body, `<p class="banner">Promoted v3 to beta.</p>`) {
+		t.Fatalf("beta promotion flash incorrect (a flagless app must not be promised a bake window):\n%s", body)
 	}
 	postGated(t, fx, c, fx.u("/apps/kass/promote"),
 		url.Values{"csrf": {csrf}, "version": {"v3"}, "channel": {"stable"}})
@@ -866,6 +882,20 @@ func TestPromotionsDisabledWithoutKey(t *testing.T) {
 		url.Values{"csrf": {csrf}, "name": {"x"}}); status != http.StatusServiceUnavailable {
 		t.Fatalf("keyless canary retire = %d, want 503", status)
 	}
+	// The bake controls sign too — the flag is a root-signed object and
+	// fast-track re-signs a pointer, so both are mutations a keyless console
+	// must refuse rather than fail halfway through.
+	if status, _, _ := postForm(t, c, fx.u("/apps/kass/production"),
+		url.Values{"csrf": {csrf}, "production": {"on"}}); status != http.StatusServiceUnavailable {
+		t.Fatalf("keyless production flag = %d, want 503", status)
+	}
+	if status, _, _ := postForm(t, c, fx.u("/apps/kass/fasttrack"),
+		url.Values{"csrf": {csrf}, "channel": {"stable"}}); status != http.StatusServiceUnavailable {
+		t.Fatalf("keyless fast-track = %d, want 503", status)
+	}
+	if f, err := release.GetProduction(context.Background(), fx.rel, fx.pub, release.OpsAccount, "kass"); err != nil || f != nil {
+		t.Fatalf("keyless console wrote a production flag: %+v (%v)", f, err)
+	}
 	if p := fx.channelVersion(t, "kass", "stable"); p.Version != "v1" {
 		t.Fatalf("keyless console moved a pointer to %s", p.Version)
 	}
@@ -1131,6 +1161,133 @@ func TestFleetKeylessReadable(t *testing.T) {
 	}
 }
 
+// seedHostBoxes writes one fresh and one long-dark box snapshot, both
+// carrying a private Metrics block, and publishes the merged feed over them —
+// the exact pair /fleet's Hosts detail has to tell apart.
+func seedHostBoxes(t *testing.T, fx *consoleFixture) {
+	t.Helper()
+	ctx := context.Background()
+	now := time.Now()
+	for _, b := range []status.Box{
+		{
+			GeneratedAt: now, Label: "ada-stargazing", Region: "eu-west-1",
+			Metrics: &status.BoxMetrics{
+				MemTotalBytes: pi64(2 << 30), MemAvailBytes: pi64(1 << 30),
+				Load1: p(0.42), DiskFreeBytes: pi64(5 << 30),
+				Release: "abc1234", Tunnel: "connected",
+			},
+		},
+		{
+			GeneratedAt: now.Add(-time.Hour), Label: "grace-kayaking", Region: "eu-west-2",
+			Metrics: &status.BoxMetrics{
+				MemTotalBytes: pi64(9 << 30), MemAvailBytes: pi64(7 << 30),
+				Load1: p(8.25), DiskFreeBytes: pi64(3 << 30),
+				Release: "beefcaf", Tunnel: "connected",
+			},
+		},
+	} {
+		if err := status.WriteBox(ctx, fx.rel, b); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f, err := status.BuildFleet(ctx, fx.rel, nil, now, status.SnapshotPeriod)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := status.PublishFleet(ctx, fx.rel, f); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestFleetHostsDetailSuppressesStaleMetrics is Task 7's core rule, on the one
+// surface allowed to render raw numbers at all: the operator fleet page shows
+// a live host's release, tunnel state, memory, load and free disk — and shows
+// an unreachable host as unreachable, with how long it has been dark and NOT
+// ONE of its last happy numbers. A dead box's final reading rendered as a
+// current figure is the failure this whole task exists to prevent.
+func TestFleetHostsDetailSuppressesStaleMetrics(t *testing.T) {
+	fx := newConsoleFixture(t)
+	seedHostBoxes(t, fx)
+	c := signInPaul(t, fx)
+	if err := fx.st.SetOperator("paul@keymail.dev", true); err != nil {
+		t.Fatal(err)
+	}
+	code, _, body := get(t, c, fx.ts.URL+"/fleet")
+	if code != 200 {
+		t.Fatalf("/fleet = %d: %s", code, body)
+	}
+	for _, want := range []string{
+		"Hosts", "ada-stargazing", "abc1234", "connected",
+		"1.0 GB", "2.0 GB", "0.42", "5.0 GB", // the fresh box's raw readings
+		"grace-kayaking", "unreachable",
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("/fleet hosts detail missing %q in:\n%s", want, body)
+		}
+	}
+	for _, leaked := range []string{"beefcaf", "8.25", "7.0 GB", "9.0 GB", "3.0 GB"} {
+		if strings.Contains(body, leaked) {
+			t.Fatalf("unreachable host's stale reading %q rendered — a dark box must show no numbers:\n%s", leaked, body)
+		}
+	}
+}
+
+// TestFleetHostsDegradeWhenUnreadable: the Hosts detail is an extra read on a
+// page that already had a job. If the boxes can't be listed, the page still
+// renders the merged feed it could read — metrics are never the reason /fleet
+// 500s.
+func TestFleetHostsDegradeWhenUnreadable(t *testing.T) {
+	fx := newConsoleFixture(t)
+	seedFleetJSON(t, fx)
+	fx.srv.cfg.Releases = listFailStore{fx.rel}
+	c := signInPaul(t, fx)
+	if err := fx.st.SetOperator("paul@keymail.dev", true); err != nil {
+		t.Fatal(err)
+	}
+	code, _, body := get(t, c, fx.ts.URL+"/fleet")
+	if code != 200 || !strings.Contains(body, "Fleet status") || !strings.Contains(body, "ada-stargazing") {
+		t.Fatalf("/fleet with an unlistable bucket = %d, want the fleet feed still rendered:\n%s", code, body)
+	}
+}
+
+// TestFleetHostsEscapesHostSuppliedStrings: Release and Tunnel are strings a
+// BOX writes into its own snapshot — the console reads them, it does not
+// mint them — so a compromised or buggy host must not be able to put markup
+// on an operator's page. html/template escapes them because they are plain
+// strings all the way through (never template.HTML, unlike icons.go's
+// vendored SVG); this test is what keeps that true.
+func TestFleetHostsEscapesHostSuppliedStrings(t *testing.T) {
+	fx := newConsoleFixture(t)
+	if err := status.WriteBox(context.Background(), fx.rel, status.Box{
+		GeneratedAt: time.Now(), Label: "leo-juggling", Region: "eu-west-1",
+		Metrics: &status.BoxMetrics{Release: "<script>alert(1)</script>", Tunnel: "connected"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	c := signInPaul(t, fx)
+	if err := fx.st.SetOperator("paul@keymail.dev", true); err != nil {
+		t.Fatal(err)
+	}
+	code, _, body := get(t, c, fx.ts.URL+"/fleet")
+	if code != 200 {
+		t.Fatalf("/fleet = %d: %s", code, body)
+	}
+	if strings.Contains(body, "<script>alert(1)</script>") {
+		t.Fatalf("a host-supplied release string reached the page unescaped:\n%s", body)
+	}
+	if !strings.Contains(body, "&lt;script&gt;alert(1)&lt;/script&gt;") {
+		t.Fatalf("escaped release string not rendered at all:\n%s", body)
+	}
+}
+
+// listFailStore is a store whose List always fails — everything else passes
+// through, so fleet.json still reads and only the boxes sweep breaks.
+type listFailStore struct{ release.Store }
+
+func (listFailStore) List(ctx context.Context, prefix string) ([]string, error) {
+	return nil, errors.New("bucket list refused")
+}
+
 // TestFleetMetricsOperatorOnly is Task 11's gate, mirroring TestFleetOperatorOnly
 // for /fleet/metrics: signed out and signed in-but-not-operator both get
 // exactly the same 404 an unrouted URL gets; an operator gets 200 with a
@@ -1213,6 +1370,11 @@ func TestAppPageOwnerMetricsBoundary(t *testing.T) {
 		Status: "ready", App: "kass", Backing: registry.BackingUnit})
 	fx.addRoute(t, registry.Route{Host: "asleep.example.com", Kind: "instance",
 		Status: "ready", App: "kass", Backing: registry.BackingUnit, Hibernate: true})
+	// The keymail.dev shape: awake and serving, but from a process no
+	// carlos-app@ cgroup covers (bespoke unit / exec child), so the sweep
+	// has nothing for it. Non-hibernating, so "asleep" would be a lie.
+	fx.addRoute(t, registry.Route{Host: "unmetered.example.com", Kind: "instance",
+		Status: "ready", App: "kass"})
 
 	ctx := context.Background()
 	at := time.Now().UTC().Add(-time.Minute) // inside metricsFreshWindow
@@ -1241,7 +1403,8 @@ func TestAppPageOwnerMetricsBoundary(t *testing.T) {
 	}
 	for _, want := range []string{
 		"Resources", "owned.example.com", "11%", "1.0 KB",
-		"asleep.example.com", "asleep — no recent readings",
+		"asleep.example.com</code> — asleep — no recent readings",
+		"unmetered.example.com</code> — no per-instance readings",
 	} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("app page missing %q in:\n%s", want, body)

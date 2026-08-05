@@ -226,7 +226,7 @@
         {{range .Accounts}}<li>{{if eq .Sqid $.Account.Sqid}}
           <span class="current" aria-current="true"><span class="mark">{{icon "check"}}</span>{{.Name}}</span>
         {{else}}
-          <a href="/a/{{.Sqid}}/"><span class="mark">{{icon "check"}}</span>{{.Name}}</a>
+          <a href="/a/{{.Seg}}/"><span class="mark">{{icon "check"}}</span>{{.Name}}</a>
         {{end}}</li>
         {{end}}
       </ul>
@@ -238,7 +238,7 @@
   <div class="brand"><a href="/">CARLOS console</a></div>
   {{end}}
   {{if .Address}}<nav>
-    {{if .Account}}<a href="{{.Base}}/">Apps</a>{{end}}
+    {{if .Account}}<a href="{{.Nav}}/">Apps</a>{{end}}
     <span class="addr">{{.Address}}</span>
     <form method="post" action="/auth/signout">
       <input type="hidden" name="csrf" value="{{.CSRF}}">

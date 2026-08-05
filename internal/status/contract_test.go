@@ -32,16 +32,35 @@ var allowedBoxKeys = map[string][]string{
 	// "expired_canaries" is likewise deliberate (pipelines spec §5 "Canaries
 	// expire"): a COUNT of this box's own canary/* routes past their TTL,
 	// never which ones — no hostname, no channel name, no tenant identity.
-	"":            {"generated_at", "label", "region", "routes", "load", "capacity", "replication", "adoption_running", "expired_canaries"},
+	//
+	// "config_path_running" is the issue #44 sibling of adoption_running: it
+	// says whether this box's config-sync trigger unit (carlos-adopt.path) is
+	// armed, i.e. whether config reaches unit-backed routes in seconds or only
+	// on the hourly floor. Same publication argument — a platform-own unit's
+	// liveness on an opaquely-labelled box, no tenant in it anywhere.
+	//
+	// "metrics" is the one key in this allowlist that is EXEMPT from the
+	// band-word-not-a-number rule every other Box field follows (Task 5,
+	// internal/status/snapshot.go's package doc): it carries raw byte
+	// counts, a load average, a release sha, and tunnel state, unbanded.
+	// That's safe only because Box (and this "metrics" key with it) never
+	// leaves the bucket — status/boxes/<label>.json is read by fleet-status
+	// machinery and operators, never served publicly (internal/edge/status.go's
+	// fixed three-object menu doesn't include it) — and because
+	// allowedFleetKeys below has no "metrics" entry: BuildFleet's explicit
+	// field-by-field copy into FleetBox never names it, so TestFleetSchemaAllowlisted
+	// would fail the moment that ever changed.
+	"":            {"generated_at", "label", "region", "routes", "load", "capacity", "replication", "adoption_running", "config_path_running", "expired_canaries", "metrics"},
 	"routes":      {"static", "resident", "hibernating", "awake", "asleep"},
 	"replication": {"healthy", "lag_seconds"},
+	"metrics":     {"mem_total_bytes", "mem_avail_bytes", "load1", "disk_free_bytes", "release", "tunnel"},
 }
 
 // allowedFleetKeys are THE schema for Fleet's JSON output. Same friction as
 // allowedBoxKeys: every new field is a deliberate publication decision.
 var allowedFleetKeys = map[string][]string{
 	"":               {"generated_at", "boxes", "instances", "capacity", "apps", "apps_unlisted", "services", "replication", "adoption_running", "expired_canaries"},
-	"boxes[]":        {"label", "region", "load", "stale", "routes", "adoption_running", "expired_canaries"},
+	"boxes[]":        {"label", "region", "load", "stale", "routes", "adoption_running", "config_path_running", "expired_canaries"},
 	"boxes[].routes": {"static", "resident", "hibernating", "awake", "asleep"},
 	"instances":      {"total", "static", "resident", "hibernating", "awake", "asleep"},
 	"capacity":       {"level"},
@@ -180,11 +199,24 @@ func fixtureRoutes() []registry.Route {
 // fixtureProbes creates test probes with known fractions so that banding
 // produces non-nil results. It uses values in the middle bands so that
 // load and capacity both resolve to band words (not nil).
+//
+// The six Metrics fields (memTotal/memAvail/load1/diskFree/release/tunnel)
+// are populated here too, with values DISTINCT from dryrun.go's own
+// dryRunMetricsNeedles fixtures — the two harnesses check different things
+// (this file's allowlist tests guard Box/Fleet's declared JSON schema;
+// dryrun.go's leak scan guards the real publish pipeline end to end) and
+// must never share fixture values, or a bug that only one harness would
+// catch could hide behind the other's coincidentally-matching needle.
 func fixtureProbes() status.Probes {
 	memFrac := 0.75       // Between 0.70 and 0.90 -> "busy"
 	diskFrac := 0.80      // Between 0.70 and 0.90 -> "getting-full"
 	lagSecs := int64(300) // 5 minutes, healthy (< 15 min)
 	adopting := true      // a real reading, so the field is scanned with a value in it
+
+	memTotal := int64(8123456789) // distinct from dryrun.go's 4242424242
+	memAvail := int64(3123456789) // distinct from dryrun.go's 4242424241
+	diskFree := int64(1123456789) // distinct from dryrun.go's 4242424240
+	load1 := 1.23                 // distinct from dryrun.go's 42.42
 
 	// Listening function returns true for hibernating routes, false otherwise.
 	listening := func(sock string) *bool {
@@ -197,13 +229,19 @@ func fixtureProbes() status.Probes {
 	}
 
 	return status.Probes{
-		MachineID:    "test-machine-id",
-		Region:       "us-west-1",
-		MemFrac:      &memFrac,
-		DiskFrac:     &diskFrac,
-		Listening:    listening,
-		LagSecs:      &lagSecs,
-		AdoptRunning: &adopting,
+		MachineID:     "test-machine-id",
+		Region:        "us-west-1",
+		MemFrac:       &memFrac,
+		DiskFrac:      &diskFrac,
+		Listening:     listening,
+		LagSecs:       &lagSecs,
+		AdoptRunning:  &adopting,
+		MemTotalBytes: &memTotal,
+		MemAvailBytes: &memAvail,
+		Load1:         &load1,
+		DiskFreeBytes: &diskFree,
+		Release:       "contract-fixture-sha", // distinct from dryrun.go's "dryrun4242sha"
+		Tunnel:        "connected",            // distinct from dryrun.go's "reconnecting"
 	}
 }
 

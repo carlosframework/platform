@@ -111,9 +111,20 @@ type renewer struct {
 func startRenewer(leaser *lss3.Leaser, lease *litestream.Lease) *renewer {
 	ctx, cancel := context.WithCancel(context.Background())
 	rn := &renewer{leaser: leaser, lease: lease, cancel: cancel, done: make(chan struct{})}
+	// Renew at a third of the lease's OWN TTL, not the package constant: the
+	// leaser is the one that stamps expiry (leaser.TTL), so reading the
+	// interval off it keeps renewal and expiry in step for any TTL. In
+	// production leaser.TTL is always LeaseTTL, so this is LeaseTTL/3 as
+	// before; under a test's short TTL it is what makes "stopped renewing"
+	// distinguishable from "never renewed at all". The fallback only guards
+	// NewTicker's panic on a non-positive duration.
+	renewEvery := leaser.TTL / 3
+	if renewEvery <= 0 {
+		renewEvery = LeaseTTL / 3
+	}
 	go func() {
 		defer close(rn.done)
-		t := time.NewTicker(LeaseTTL / 3)
+		t := time.NewTicker(renewEvery)
 		defer t.Stop()
 		for {
 			select {
@@ -175,6 +186,16 @@ type Held struct {
 // signal the activator reacts to. Region may be empty; the AWS default chain
 // (env/profile) resolves it.
 func Acquire(ctx context.Context, bucket, prefix, region string) (*Held, error) {
+	return acquireTTL(ctx, bucket, prefix, region, LeaseTTL)
+}
+
+// acquireTTL is Acquire with the lease TTL as a seam. Production always
+// passes LeaseTTL; tests pass a short TTL so an expiry-and-takeover sequence
+// (the failover race) fits inside a test run instead of 15 minutes. The TTL
+// governs renewal spacing too — startRenewer ticks at leaser.TTL/3 — so a
+// short-TTL lease is renewed proportionally often and lapses proportionally
+// fast, which is what makes "the holder went dark" observable.
+func acquireTTL(ctx context.Context, bucket, prefix, region string, ttl time.Duration) (*Held, error) {
 	// The leaser wants a ready-made S3 client (unlike the replica client,
 	// which builds its own). Default AWS credential chain.
 	var opts []func(*awsconfig.LoadOptions) error
@@ -190,7 +211,7 @@ func Acquire(ctx context.Context, bucket, prefix, region string) (*Held, error) 
 	leaser.SetClient(awss3.NewFromConfig(cfg))
 	leaser.Bucket = bucket
 	leaser.Path = prefix // lock lives at <prefix>/lock.json, colocated with the replica
-	leaser.TTL = LeaseTTL
+	leaser.TTL = ttl
 
 	lease, err := leaser.AcquireLease(ctx)
 	if err != nil {

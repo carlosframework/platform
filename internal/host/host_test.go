@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -24,10 +25,12 @@ import (
 // must be added here (and a removed one taken out) or TestUnitsEmbedComplete
 // fails, so the embed directive and the fleet's unit set can't drift apart.
 var expectedUnits = []string{
+	"carlos-adopt.path",
 	"carlos-adopt.service",
 	"carlos-adopt.timer",
 	"carlos-app@.service",
 	"carlos-app@.socket",
+	"carlos-config-sync.service",
 	"carlos-edge.service",
 	"carlos-litestream.service",
 	"carlos-restore-verify.service",
@@ -129,6 +132,54 @@ func TestBootstrapWritesUnitsToStagingDir(t *testing.T) {
 	} {
 		if !strings.Contains(string(sockUnit), want) {
 			t.Errorf("carlos-app@.socket: missing %q", want)
+		}
+	}
+
+	// The config fast-convergence relay (issue #44). The invariant worth a
+	// test is WHICH unit the path starts: carlos-adopt.service also runs
+	// release.Pass and the canary-TTL nag, so aiming a per-config-write
+	// trigger at it would let one app's `carlos env set` cut over another
+	// app's pending release seconds later and nag on every write instead of
+	// hourly. The relay must reach the config half alone.
+	pathUnit, err := os.ReadFile(filepath.Join(unitDir, "carlos-adopt.path"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"PathChanged=/data/config-sync-requested",
+		"Unit=carlos-config-sync.service",
+		"WantedBy=multi-user.target",
+	} {
+		if !strings.Contains(string(pathUnit), want) {
+			t.Errorf("carlos-adopt.path: missing %q", want)
+		}
+	}
+	if strings.Contains(string(pathUnit), "Unit=carlos-adopt.service") {
+		t.Error("carlos-adopt.path must not start carlos-adopt.service — that unit adopts releases and nags on expired canaries")
+	}
+
+	syncUnit, err := os.ReadFile(filepath.Join(unitDir, "carlos-config-sync.service"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"ExecStart=/opt/carlos/carlos adopt -config-only",
+		"Type=oneshot",
+		"EnvironmentFile=-/etc/carlos/host.env",
+		// A path-triggered unit must never latch into start-limit-hit after a
+		// burst of config writes and then ignore every later trigger.
+		"StartLimitIntervalSec=0",
+	} {
+		if !strings.Contains(string(syncUnit), want) {
+			t.Errorf("carlos-config-sync.service: missing %q", want)
+		}
+	}
+	// Started only by the path unit: an [Install] section would invite an
+	// operator to enable a oneshot that has nothing to do at boot. Matched
+	// as a whole line, since the unit's own comment names the section.
+	for _, line := range strings.Split(string(syncUnit), "\n") {
+		if strings.TrimSpace(line) == "[Install]" {
+			t.Error("carlos-config-sync.service must have no [Install] section — carlos-adopt.path is its only starter")
 		}
 	}
 
@@ -401,6 +452,11 @@ func TestIsCanaryRoute(t *testing.T) {
 // Every timer bootstrap enables must therefore also be started, and no
 // SERVICE may be (carlos-edge needs its binary and host.env staged first —
 // bootstrap's own closing line tells the operator to start it).
+//
+// PATH units are the same trap with the same fix: an enabled-but-unstarted
+// carlos-adopt.path watches nothing until the next reboot, so the agent's
+// config-sync marker would be written to a file no one reads and unit-backed
+// apps would silently keep only the hourly floor.
 func TestSystemctlPlanArmsTimers(t *testing.T) {
 	plan := systemctlPlan(enabledUnits)
 	if len(plan) == 0 || plan[0][0] != "daemon-reload" {
@@ -423,8 +479,8 @@ func TestSystemctlPlanArmsTimers(t *testing.T) {
 		if !enabled[u] {
 			t.Errorf("%s: enabled by the plan? no — bootstrap must still enable everything it did before", u)
 		}
-		if strings.HasSuffix(u, ".timer") && !started[u] {
-			t.Errorf("%s: enabled but never started — that is exactly the bug (enable only symlinks; the timer arms at the next boot)", u)
+		if (strings.HasSuffix(u, ".timer") || strings.HasSuffix(u, ".path")) && !started[u] {
+			t.Errorf("%s: enabled but never started — that is exactly the bug (enable only symlinks; the unit arms at the next boot)", u)
 		}
 		if strings.HasSuffix(u, ".service") && started[u] {
 			t.Errorf("%s: bootstrap must not start a service — the binary and /etc/carlos/host.env may not be staged yet", u)
@@ -454,6 +510,33 @@ func TestBootstrapStagingRunsNoSystemctl(t *testing.T) {
 	}
 	if b, err := os.ReadFile(log); err == nil {
 		t.Errorf("staging bootstrap ran systemctl: %s", b)
+	}
+}
+
+// TestBootstrapOffcloudRequiresCredentialsFile pins the off-cloud precondition
+// (issue #53 point 4): a box with no EC2 instance profile must have its scoped
+// credentials staged — and staged at 0600 — before bootstrap proceeds. This is
+// the staging-root path (no root privileges available in tests), so the
+// service-user chown below never runs; that only happens on a live root.
+func TestBootstrapOffcloudRequiresCredentialsFile(t *testing.T) {
+	root := t.TempDir()
+	if err := bootstrapOffcloud(root); err == nil {
+		t.Fatal("want error when <root>/etc/carlos/credentials is absent")
+	}
+	credDir := filepath.Join(root, "etc", "carlos")
+	os.MkdirAll(credDir, 0o755)
+	credFile := filepath.Join(credDir, "credentials")
+	os.WriteFile(credFile, []byte("[default]\naws_access_key_id=X\naws_secret_access_key=Y\n"), 0o644)
+	if err := bootstrapOffcloud(root); err == nil {
+		t.Fatal("want error on 0644 credentials (must be 0600)")
+	}
+	os.Chmod(credFile, 0o600)
+	if err := bootstrapOffcloud(root); err != nil {
+		t.Fatalf("offcloud bootstrap with staged 0600 credentials: %v", err)
+	}
+	// The normal bootstrap artifacts must exist too — offcloud is a superset.
+	if _, err := os.Stat(filepath.Join(root, "etc", "systemd", "system", "carlos-edge.service")); err != nil {
+		t.Fatalf("units not installed: %v", err)
 	}
 }
 
@@ -489,6 +572,43 @@ func TestAdoptTimerStateReading(t *testing.T) {
 }
 
 func boolPtr(v bool) *bool { return &v }
+
+func TestParseMeminfoBytes(t *testing.T) {
+	total, avail := parseMeminfoBytes(strings.NewReader(
+		"MemTotal:       3961472 kB\nMemFree:  100 kB\nMemAvailable:   1980736 kB\n"))
+	if total == nil || *total != 3961472*1024 || avail == nil || *avail != 1980736*1024 {
+		t.Fatalf("got %v %v", total, avail)
+	}
+	if tt, aa := parseMeminfoBytes(strings.NewReader("garbage")); tt != nil || aa != nil {
+		t.Fatal("unparseable meminfo must yield nil, not zero")
+	}
+}
+
+func TestParseLoad1(t *testing.T) {
+	if l := parseLoad1("0.42 0.36 0.30 1/234 5678\n"); l == nil || *l != 0.42 {
+		t.Fatalf("got %v", l)
+	}
+	if l := parseLoad1(""); l != nil {
+		t.Fatal("empty loadavg must yield nil")
+	}
+}
+
+// TestProbedUnitsAreTheOnesBootstrapArms pins the pairing that makes both
+// systemd probes meaningful: each one must name a unit bootstrap actually
+// installs AND arms. A probe pointed at a unit no box has answers "unknown"
+// (systemd's own word for "no such unit"), which this package maps to a
+// confident false — so a typo here would report every box in the fleet as
+// broken, and a renamed unit would report a live box as dead.
+func TestProbedUnitsAreTheOnesBootstrapArms(t *testing.T) {
+	for _, unit := range []string{adoptTimerUnit, configPathUnit} {
+		if !slices.Contains(enabledUnits, unit) {
+			t.Errorf("%s: probed but not in enabledUnits — bootstrap never arms it", unit)
+		}
+		if !slices.Contains(expectedUnits, unit) {
+			t.Errorf("%s: probed but not an installed unit", unit)
+		}
+	}
+}
 
 // TestStatusPublishNeverReadsMetricsPrefixes is the privacy tripwire the
 // monitoring spec commits to: operator-grade needles live under metrics/ and

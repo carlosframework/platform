@@ -240,7 +240,9 @@ func reap(routes []registry.Route, envDir string) {
 // render is what the caller is deciding whether to WRITE, and this decision
 // has to be made before rendering (a refused route must never reach the
 // render-diff-write-restart path at all). RenderEnv emits exactly one
-// KEY=value line per var, so the two key sets are the same by construction.
+// KEY=value line per var, so the two key sets are the same by construction —
+// except for the agent-owned names applyAgentVars adds to and removes from
+// the rendered file afterward, which is why they are skipped below.
 //
 // Blank lines and #-comments are ignored, matching how systemd's
 // EnvironmentFile reads these files: they carry no configuration, so their
@@ -259,6 +261,12 @@ func lostKeys(cur []byte, m *Manifest) (lost []string, parsed bool) {
 		if !ok || name == "" {
 			return nil, false
 		}
+		if agentOwned(name) {
+			// The render is post-processed by applyAgentVars, which appends
+			// CARLOS_PURGE=header to every file this sync writes: counting
+			// it as lost would refuse every previously-converged route.
+			continue
+		}
 		if _, kept := m.Vars[name]; !kept {
 			lost = append(lost, name)
 		}
@@ -275,6 +283,40 @@ func lostKeys(cur []byte, m *Manifest) (lost []string, parsed bool) {
 func syncable(rt registry.Route) bool {
 	return rt.Kind == "instance" && rt.App != "" && !rt.Platform &&
 		(rt.Status == "" || rt.Status == "ready")
+}
+
+// UnitConfigApps lists the distinct (account, app) pairs having at least
+// one unit-backed syncable route on this box — the apps whose config the
+// ROOT adopt pass delivers (Sync + try-restart), which the agent itself
+// cannot. The fast loop uses it to decide when to request a root pass
+// (see configGenLoop): same dedupe-and-sort shape as ExecConfigApps, and
+// the two may overlap — an app can have both route shapes at once.
+//
+// Exported from THIS file, beside the predicate Sync itself gates on, for
+// the reason ExecConfigApps gives for living beside its own: an app the
+// loop watched but this file's sweep skipped would burn reads forever, and
+// one it didn't watch would silently fall back to the hourly timer.
+func UnitConfigApps(routes []registry.Route) [][2]string {
+	seen := map[[2]string]bool{}
+	var out [][2]string
+	for _, rt := range routes {
+		if !syncable(rt) || rt.Backing != registry.BackingUnit {
+			continue
+		}
+		k := [2]string{release.RouteAccount(rt), rt.App}
+		if seen[k] {
+			continue
+		}
+		seen[k] = true
+		out = append(out, k)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i][0] != out[j][0] {
+			return out[i][0] < out[j][0]
+		}
+		return out[i][1] < out[j][1]
+	})
+	return out
 }
 
 // syncHost converges one route's env file. It is called only with a manifest
@@ -356,6 +398,26 @@ func syncHost(rt registry.Route, m *Manifest, defaultMissing bool, priv *ecdh.Pr
 		fmt.Printf("  %s: render config: %v\n", rt.Host, err)
 		return
 	}
+	// Spec §7.3: deliver CARLOS_PURGE=header to unit tenants the same way
+	// the exec backend already does for exec-backed ones (withoutVars /
+	// CARLOS_PURGE in internal/activator/backend_exec.go's Start) — strip
+	// any tenant-supplied agent-owned vars and append the agent's own.
+	// Deterministic and idempotent (agentvars.go), so the bytes.Equal
+	// check below still short-circuits the steady state ON EVERY PASS
+	// AFTER THE FIRST.
+	//
+	// The first pass after this ships is NOT a no-op, though: every
+	// existing <host>.env on the fleet gains this line, so bytes.Equal
+	// fails for every active unit tenant and this pass's restart(rt.Host)
+	// fires for each of them once — hibernated routes are unaffected
+	// (try-restart is a no-op on an inactive unit). That was weighed and
+	// accepted, not overlooked: the var can't take effect without a
+	// restart, unlike syncexec.go's execAddrConfigHeader, which declined
+	// exactly this trade for the socket-exec shape (a comment header
+	// alone isn't worth bouncing every instance on the fleet). Here the
+	// var itself is the payload, so the one-time fleet-wide restart is the
+	// feature landing, not a side effect of it.
+	rendered = applyAgentVars(rendered)
 	if existed && bytes.Equal(cur, rendered) {
 		return // up to date — stay quiet on the periodic tick
 	}

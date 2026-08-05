@@ -19,8 +19,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/carlosframework/platform/internal/appconfig"
 	"github.com/carlosframework/platform/internal/caps"
 	"github.com/carlosframework/platform/internal/edge"
+	"github.com/carlosframework/platform/internal/ledger"
 	"github.com/carlosframework/platform/internal/release"
 )
 
@@ -259,7 +261,7 @@ func TestAPISessionShipMultipart(t *testing.T) {
 	}
 
 	s := newTestSession(ts.URL)
-	res, err := s.ship(context.Background(), "acct", "app", "1.2.3", "binary", map[string]string{
+	res, err := s.ship(context.Background(), apiAcct{Seg: "acct"}, "app", "1.2.3", "binary", map[string]string{
 		"zeta-amd64":  fileB,
 		"alpha-amd64": fileA,
 	}, nil)
@@ -322,7 +324,7 @@ func TestAPISessionShipNoOp(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := newTestSession(ts.URL)
-	res, err := s.ship(context.Background(), "acct", "app", "1.2.3", "binary", map[string]string{"alpha-amd64": file}, nil)
+	res, err := s.ship(context.Background(), apiAcct{Seg: "acct"}, "app", "1.2.3", "binary", map[string]string{"alpha-amd64": file}, nil)
 	if err != nil {
 		t.Fatalf("ship: %v", err)
 	}
@@ -346,7 +348,7 @@ func TestAPISessionShipErrorSurfacesServerMessage(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := newTestSession(ts.URL)
-	_, err := s.ship(context.Background(), "acct", "app", "1.2.3", "binary", map[string]string{"alpha-amd64": file}, nil)
+	_, err := s.ship(context.Background(), apiAcct{Seg: "acct"}, "app", "1.2.3", "binary", map[string]string{"alpha-amd64": file}, nil)
 	if err == nil || !strings.Contains(err.Error(), "already shipped with different content") {
 		t.Fatalf("ship error = %v, want the server's conflict message", err)
 	}
@@ -388,7 +390,7 @@ func TestAPISessionShipSurvivesSlowServer(t *testing.T) {
 
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
-		_, err := s.ship(ctx, "acct", "app", "1.2.3", "binary", map[string]string{"alpha-amd64": file}, nil)
+		_, err := s.ship(ctx, apiAcct{Seg: "acct"}, "app", "1.2.3", "binary", map[string]string{"alpha-amd64": file}, nil)
 		if err == nil {
 			t.Fatal("ship with a tiny absolute client Timeout against a slow-to-answer server must fail")
 		}
@@ -412,7 +414,7 @@ func TestAPISessionShipSurvivesSlowServer(t *testing.T) {
 		// shipHTTPClientTimeout is back at its zero production default here
 		// (the sibling subtest above restored it) — only the context bounds
 		// this call.
-		res, err := s.ship(context.Background(), "acct", "app", "1.2.3", "binary", map[string]string{"alpha-amd64": file}, nil)
+		res, err := s.ship(context.Background(), apiAcct{Seg: "acct"}, "app", "1.2.3", "binary", map[string]string{"alpha-amd64": file}, nil)
 		if err != nil {
 			t.Fatalf("ship against a slow-but-healthy server = %v, want success", err)
 		}
@@ -437,7 +439,7 @@ func TestAPISessionStableRefusal(t *testing.T) {
 	defer ts.Close()
 
 	s := newTestSession(ts.URL)
-	_, err := s.promote(context.Background(), "acct", "app", "1.2.3", "canary")
+	_, err := s.promote(context.Background(), apiAcct{Seg: "acct"}, "app", "1.2.3", "canary")
 	if err == nil {
 		t.Fatal("promote against a stable refusal must error")
 	}
@@ -460,7 +462,7 @@ func TestAPISessionRollbackStableRefusal(t *testing.T) {
 	defer ts.Close()
 
 	s := newTestSession(ts.URL)
-	err := s.rollback(context.Background(), "acct", "app", "stable")
+	err := s.rollback(context.Background(), apiAcct{Seg: "acct"}, "app", "stable")
 	if err == nil || !strings.Contains(err.Error(), "http://x/a/b") {
 		t.Fatalf("rollback error = %v, want it to contain the console_url", err)
 	}
@@ -484,7 +486,7 @@ func TestAPISessionPromoteSuccess(t *testing.T) {
 	defer ts.Close()
 
 	s := newTestSession(ts.URL)
-	res, err := s.promote(context.Background(), "acct", "app", "1.2.3", "canary/a")
+	res, err := s.promote(context.Background(), apiAcct{Seg: "acct"}, "app", "1.2.3", "canary/a")
 	if err != nil {
 		t.Fatalf("promote: %v", err)
 	}
@@ -505,7 +507,7 @@ func TestAPISessionPromoteNoOp(t *testing.T) {
 	defer ts.Close()
 
 	s := newTestSession(ts.URL)
-	res, err := s.promote(context.Background(), "acct", "app", "1.2.3", "canary/a")
+	res, err := s.promote(context.Background(), apiAcct{Seg: "acct"}, "app", "1.2.3", "canary/a")
 	if err != nil {
 		t.Fatalf("promote: %v", err)
 	}
@@ -529,7 +531,7 @@ func TestAPISessionPromoteUnshippedVersionSurfacesServerText(t *testing.T) {
 	defer ts.Close()
 
 	s := newTestSession(ts.URL)
-	_, err := s.promote(context.Background(), "acct", "app", "9.9.9", "canary/a")
+	_, err := s.promote(context.Background(), apiAcct{Seg: "acct"}, "app", "9.9.9", "canary/a")
 	if err == nil || !strings.Contains(err.Error(), "not a shipped release") {
 		t.Fatalf("promote 404 with a JSON diagnosis = %v, want the server's own text", err)
 	}
@@ -549,7 +551,7 @@ func TestAPISessionPromoteAccountGateNotFound(t *testing.T) {
 	defer ts.Close()
 
 	s := newTestSession(ts.URL)
-	_, err := s.promote(context.Background(), "nope", "app", "1.2.3", "canary/a")
+	_, err := s.promote(context.Background(), apiAcct{Seg: "nope"}, "app", "1.2.3", "canary/a")
 	if err == nil || !strings.Contains(err.Error(), "not found") || !strings.Contains(err.Error(), "-account") {
 		t.Fatalf("promote against the account/app gate 404 = %v, want the membership message", err)
 	}
@@ -567,7 +569,7 @@ func TestAPISessionChannelsNotFound(t *testing.T) {
 	defer ts.Close()
 
 	s := newTestSession(ts.URL)
-	_, err := s.channels(context.Background(), "nope", "app")
+	_, err := s.channels(context.Background(), apiAcct{Seg: "nope"}, "app")
 	if err == nil {
 		t.Fatal("channels against a 404 must error")
 	}
@@ -588,7 +590,7 @@ func TestAPISessionChannels(t *testing.T) {
 	defer ts.Close()
 
 	s := newTestSession(ts.URL)
-	chans, err := s.channels(context.Background(), "acct", "app")
+	chans, err := s.channels(context.Background(), apiAcct{Seg: "acct"}, "app")
 	if err != nil {
 		t.Fatalf("channels: %v", err)
 	}
@@ -654,22 +656,22 @@ func requireNoRegistryTouch(t *testing.T) func() {
 	}
 }
 
-// newShipFlagSet builds the -account/-registry flags runShipAPI's callers
-// register in production (accountFlags), parses account plus the given
-// positional file/dir args exactly as fs.Parse(os.Args) would, and returns
-// the FlagSet and the raw -account pointer runShipAPI expects — letting a
-// test drive runShipAPI directly (bypassing runShip's own flag set and,
-// crucially, its log.Fatal on error) so a refusal can be asserted as a
-// returned error instead of a process exit.
-func newShipFlagSet(t *testing.T, account string, args ...string) (*flag.FlagSet, *string) {
+// newShipFlagSet builds the -account/-account-id/-registry flags
+// runShipAPI's callers register in production (accountFlags), parses account
+// plus the given positional file/dir args exactly as fs.Parse(os.Args)
+// would, and returns the FlagSet and the two raw account pointers runShipAPI
+// expects — letting a test drive runShipAPI directly (bypassing runShip's
+// own flag set and, crucially, its log.Fatal on error) so a refusal can be
+// asserted as a returned error instead of a process exit.
+func newShipFlagSet(t *testing.T, account string, args ...string) (*flag.FlagSet, *string, *string) {
 	t.Helper()
 	fs := flag.NewFlagSet("ship", flag.ContinueOnError)
-	acctRaw, _ := accountFlags(fs)
+	acctRaw, acctIDRaw, _ := accountFlags(fs)
 	full := append([]string{"-account", account}, args...)
 	if err := fs.Parse(full); err != nil {
 		t.Fatalf("parse: %v", err)
 	}
-	return fs, acctRaw
+	return fs, acctRaw, acctIDRaw
 }
 
 // TestShipVerbAPIMode pins runShip's API-mode wiring end to end: with a live
@@ -820,6 +822,45 @@ func TestPromoteVerbAPIMode(t *testing.T) {
 	}
 	if want := "promoted titogo abc1234 -> canary/x"; !strings.Contains(out, want) {
 		t.Fatalf("stdout = %q, want %q", out, want)
+	}
+	if got := atomic.LoadInt32(&reqCount); got != 1 {
+		t.Fatalf("server got %d requests, want 1", got)
+	}
+	checkNoRegistry()
+}
+
+// TestPromoteVerbAPIModeAccountID pins -account-id's transport on a POST
+// route end to end (the GET side is covered server-side by apicli_test.go,
+// which drives only GETs): the sqid must land in the path segment AND the
+// request must carry ?exact=sqid, the console-side switch that stops the
+// segment from ever being name-matched. -account is set to a colliding
+// value at the same time to pin the supersede rule — the sqid wins, and the
+// name never reaches the wire.
+func TestPromoteVerbAPIModeAccountID(t *testing.T) {
+	useTempCredentials(t)
+	clearDeploymentEnv(t)
+	checkNoRegistry := requireNoRegistryTouch(t)
+
+	var reqCount int32
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&reqCount, 1)
+		if r.URL.Path != "/api/cli/apps/bah/titogo/promote" {
+			t.Errorf("path = %s, want the -account-id sqid as the segment", r.URL.Path)
+		}
+		if got := r.URL.Query().Get("exact"); got != "sqid" {
+			t.Errorf("exact = %q, want %q — -account-id must never be name-matched", got, "sqid")
+		}
+		json.NewEncoder(w).Encode(map[string]any{"result": "promoted"})
+	}))
+	defer ts.Close()
+
+	loginTo(t, ts.URL, "vicky@keymail.dev")
+
+	buf := captureStdout(t)
+	runPromote([]string{"-app", "titogo", "-account", apiTestAccount, "-account-id", "bah", "abc1234", "canary/x"})
+
+	if want := "promoted titogo abc1234 -> canary/x"; !strings.Contains(buf.String(), want) {
+		t.Fatalf("stdout = %q, want %q", buf.String(), want)
 	}
 	if got := atomic.LoadInt32(&reqCount); got != 1 {
 		t.Fatalf("server got %d requests, want 1", got)
@@ -1042,8 +1083,8 @@ func TestShipAPIStaticNamesSiteTarGz(t *testing.T) {
 	defer ts.Close()
 
 	sess := newTestSession(ts.URL)
-	fs, acctRaw := newShipFlagSet(t, apiTestAccount, siteDir)
-	if err := runShipAPI(sess, acctRaw, fs, "titesite", "abc1234", "static", "", nil); err != nil {
+	fs, acctRaw, acctIDRaw := newShipFlagSet(t, apiTestAccount, siteDir)
+	if err := runShipAPI(sess, apiAccount(acctRaw, acctIDRaw), fs, "titesite", "abc1234", "static", "", nil); err != nil {
 		t.Fatalf("runShipAPI: %v", err)
 	}
 
@@ -1089,8 +1130,8 @@ func TestShipAPIStaticCleansUpTempFileOnServerError(t *testing.T) {
 	}
 
 	sess := newTestSession(ts.URL)
-	fs, acctRaw := newShipFlagSet(t, apiTestAccount, siteDir)
-	if err := runShipAPI(sess, acctRaw, fs, "titesite", "abc1234", "static", "", nil); err == nil {
+	fs, acctRaw, acctIDRaw := newShipFlagSet(t, apiTestAccount, siteDir)
+	if err := runShipAPI(sess, apiAccount(acctRaw, acctIDRaw), fs, "titesite", "abc1234", "static", "", nil); err == nil {
 		t.Fatal("runShipAPI against a failing server must error")
 	}
 
@@ -1155,8 +1196,8 @@ func TestShipAPIMultiFileGoodBasenames(t *testing.T) {
 	defer ts.Close()
 
 	sess := newTestSession(ts.URL)
-	fs, acctRaw := newShipFlagSet(t, apiTestAccount, fileArm, fileAmd)
-	if err := runShipAPI(sess, acctRaw, fs, "titogo", "abc1234", "binary", "linux-arm64", nil); err != nil {
+	fs, acctRaw, acctIDRaw := newShipFlagSet(t, apiTestAccount, fileArm, fileAmd)
+	if err := runShipAPI(sess, apiAccount(acctRaw, acctIDRaw), fs, "titogo", "abc1234", "binary", "linux-arm64", nil); err != nil {
 		t.Fatalf("runShipAPI: %v", err)
 	}
 
@@ -1197,8 +1238,8 @@ func TestShipAPIMultiFileBadBasenameRefused(t *testing.T) {
 	defer ts.Close()
 
 	sess := newTestSession(ts.URL)
-	fs, acctRaw := newShipFlagSet(t, apiTestAccount, fileGood, fileBad)
-	err := runShipAPI(sess, acctRaw, fs, "titogo", "abc1234", "binary", "linux-arm64", nil)
+	fs, acctRaw, acctIDRaw := newShipFlagSet(t, apiTestAccount, fileGood, fileBad)
+	err := runShipAPI(sess, apiAccount(acctRaw, acctIDRaw), fs, "titogo", "abc1234", "binary", "linux-arm64", nil)
 	if err == nil {
 		t.Fatal("runShipAPI with a bad basename must error")
 	}
@@ -1232,8 +1273,8 @@ func TestShipAPIMissingArtifactRefusedBeforeDialing(t *testing.T) {
 	defer ts.Close()
 
 	sess := newTestSession(ts.URL)
-	fs, acctRaw := newShipFlagSet(t, apiTestAccount, missing)
-	err := runShipAPI(sess, acctRaw, fs, "titogo", "abc1234", "binary", "linux-arm64", nil)
+	fs, acctRaw, acctIDRaw := newShipFlagSet(t, apiTestAccount, missing)
+	err := runShipAPI(sess, apiAccount(acctRaw, acctIDRaw), fs, "titogo", "abc1234", "binary", "linux-arm64", nil)
 	if err == nil {
 		t.Fatal("runShipAPI with a missing artifact path must error")
 	}
@@ -1293,7 +1334,7 @@ func TestAPISessionShipCarriesCapabilitiesInMeta(t *testing.T) {
 	}
 
 	s := newTestSession(ts.URL)
-	if _, err := s.ship(context.Background(), "acct", "app", "1.2.3", "binary",
+	if _, err := s.ship(context.Background(), apiAcct{Seg: "acct"}, "app", "1.2.3", "binary",
 		map[string]string{"alpha-amd64": file}, set); err != nil {
 		t.Fatalf("ship: %v", err)
 	}
@@ -1355,7 +1396,7 @@ func TestAPISessionShipAcceptsAMatchingCapabilitiesEcho(t *testing.T) {
 	defer ts.Close()
 
 	s := newTestSession(ts.URL)
-	res, err := s.ship(context.Background(), "acct", "app", "1.2.3", "binary", shipTestArtifact(t), shipTestCaps(t))
+	res, err := s.ship(context.Background(), apiAcct{Seg: "acct"}, "app", "1.2.3", "binary", shipTestArtifact(t), shipTestCaps(t))
 	if err != nil {
 		t.Fatalf("ship with a matching echo: %v", err)
 	}
@@ -1376,7 +1417,7 @@ func TestAPISessionShipRefusesAConsoleThatDropsCapabilities(t *testing.T) {
 	defer ts.Close()
 
 	s := newTestSession(ts.URL)
-	_, err := s.ship(context.Background(), "acct", "app", "1.2.3", "binary", shipTestArtifact(t), shipTestCaps(t))
+	_, err := s.ship(context.Background(), apiAcct{Seg: "acct"}, "app", "1.2.3", "binary", shipTestArtifact(t), shipTestCaps(t))
 	if err == nil {
 		t.Fatal("a console that echoed no capability block was accepted — that is an old console silently dropping the declaration")
 	}
@@ -1394,7 +1435,7 @@ func TestAPISessionShipRefusesADifferentCapabilitiesEcho(t *testing.T) {
 	defer ts.Close()
 
 	s := newTestSession(ts.URL)
-	_, err := s.ship(context.Background(), "acct", "app", "1.2.3", "binary", shipTestArtifact(t), shipTestCaps(t))
+	_, err := s.ship(context.Background(), apiAcct{Seg: "acct"}, "app", "1.2.3", "binary", shipTestArtifact(t), shipTestCaps(t))
 	if err == nil {
 		t.Fatal("a console that stored a DIFFERENT capability block was accepted")
 	}
@@ -1413,7 +1454,1017 @@ func TestAPISessionShipWithoutCapabilitiesNeedsNoEcho(t *testing.T) {
 	defer ts.Close()
 
 	s := newTestSession(ts.URL)
-	if _, err := s.ship(context.Background(), "acct", "app", "1.2.3", "binary", shipTestArtifact(t), nil); err != nil {
+	if _, err := s.ship(context.Background(), apiAcct{Seg: "acct"}, "app", "1.2.3", "binary", shipTestArtifact(t), nil); err != nil {
 		t.Fatalf("ship without -capabilities must not require an echo: %v", err)
+	}
+}
+
+// ---- Task 6: carlos ledger — apiSession methods and the CLI verbs --------
+
+// TestAPISessionLedgerAppend pins the wire shape handleAPILedgerAppend
+// (internal/console/apiledger.go) requires: bearer auth, POST to
+// .../ledgers/<name>/append, body {"payload": <verbatim>}.
+func TestAPISessionLedgerAppend(t *testing.T) {
+	var gotAuth, gotPath, gotBody string
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth = r.Header.Get("Authorization")
+		gotPath = r.URL.Path
+		b, _ := io.ReadAll(r.Body)
+		gotBody = string(b)
+		json.NewEncoder(w).Encode(ledger.Appended{Key: "ledgers/acct/app/carbon/entries/x.json", SHA256: strings.Repeat("a", 64), Count: 3})
+	}))
+	defer ts.Close()
+
+	s := newTestSession(ts.URL)
+	a, err := s.ledgerAppend(context.Background(), apiAcct{Seg: "acct"}, "app", "carbon", json.RawMessage(`{"n":1}`))
+	if err != nil {
+		t.Fatalf("ledgerAppend: %v", err)
+	}
+	if gotAuth != "Bearer cli-token" {
+		t.Fatalf("Authorization = %q, want Bearer cli-token", gotAuth)
+	}
+	if gotPath != "/api/cli/apps/acct/app/ledgers/carbon/append" {
+		t.Fatalf("path = %q", gotPath)
+	}
+	if !strings.Contains(gotBody, `"payload":{"n":1}`) {
+		t.Fatalf("request body = %q, want the payload carried verbatim", gotBody)
+	}
+	if a.Count != 3 {
+		t.Fatalf("Count = %d, want 3", a.Count)
+	}
+}
+
+// TestAPISessionLedgerAppendBusy pins ledgerStoreError's contention status:
+// a 503 with a JSON "error" body must surface that text, not a generic
+// status-only message — it is what tells a caller "retry", not "stop".
+func TestAPISessionLedgerAppendBusy(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		json.NewEncoder(w).Encode(map[string]string{"error": "the ledger is busy right now — try again in a moment"})
+	}))
+	defer ts.Close()
+
+	s := newTestSession(ts.URL)
+	_, err := s.ledgerAppend(context.Background(), apiAcct{Seg: "acct"}, "app", "carbon", json.RawMessage(`{"n":1}`))
+	if err == nil || !strings.Contains(err.Error(), "busy") {
+		t.Fatalf("ledgerAppend 503 error = %v, want it to surface the busy message", err)
+	}
+}
+
+// TestAPISessionLedgerHeadNotFound pins ledgerHead's DEDICATED 404 message —
+// deliberately not apiErrorFromBody's generic "-account/-app" text, since an
+// unknown LEDGER under an app the caller does belong to is a different, far
+// more common case ("nothing appended yet").
+func TestAPISessionLedgerHeadNotFound(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.NotFound(w, r)
+	}))
+	defer ts.Close()
+
+	s := newTestSession(ts.URL)
+	_, err := s.ledgerHead(context.Background(), apiAcct{Seg: "acct"}, "app", "carbon")
+	if err == nil {
+		t.Fatal("ledgerHead against a 404 must error")
+	}
+	if !strings.Contains(err.Error(), `"carbon"`) {
+		t.Fatalf("error = %q, want it to name the ledger", err)
+	}
+	if strings.Contains(err.Error(), "-account") {
+		t.Fatalf("error = %q, must NOT fall back to the generic membership message", err)
+	}
+}
+
+func TestAPISessionLedgerHead(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		json.NewEncoder(w).Encode(ledger.Head{Schema: 1, UpdatedAt: "2026-08-03T00:00:00Z", HeadKey: "k", HeadSHA256: strings.Repeat("b", 64), Count: 5})
+	}))
+	defer ts.Close()
+
+	s := newTestSession(ts.URL)
+	h, err := s.ledgerHead(context.Background(), apiAcct{Seg: "acct"}, "app", "carbon")
+	if err != nil {
+		t.Fatalf("ledgerHead: %v", err)
+	}
+	if h.Count != 5 || h.HeadKey != "k" {
+		t.Fatalf("head = %+v", h)
+	}
+}
+
+// TestAPISessionLedgerList pins ledgerList's raw-body contract: the caller
+// (runLedgerList) decodes {"manifest","ledgers"} itself, so a null manifest
+// survives round-trip as nil rather than a caller-side zero value that would
+// erase the "never published" distinction.
+func TestAPISessionLedgerList(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		json.NewEncoder(w).Encode(map[string]any{"manifest": nil, "ledgers": []string{"carbon"}})
+	}))
+	defer ts.Close()
+
+	s := newTestSession(ts.URL)
+	body, err := s.ledgerList(context.Background(), apiAcct{Seg: "acct"}, "app")
+	if err != nil {
+		t.Fatalf("ledgerList: %v", err)
+	}
+	var res struct {
+		Manifest *ledger.Manifest `json:"manifest"`
+		Ledgers  []string         `json:"ledgers"`
+	}
+	if err := json.Unmarshal(body, &res); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if res.Manifest != nil {
+		t.Fatalf("manifest = %+v, want nil", res.Manifest)
+	}
+	if len(res.Ledgers) != 1 || res.Ledgers[0] != "carbon" {
+		t.Fatalf("ledgers = %v, want [carbon]", res.Ledgers)
+	}
+}
+
+// TestAPISessionLedgerPublish: publish is read-modify-write server-side, so
+// the answer is the RESULTING manifest — the set that is public now, which
+// may name ledgers this request never mentioned. A method that discarded the
+// body would leave the CLI with nothing honest to print.
+func TestAPISessionLedgerPublish(t *testing.T) {
+	var gotPath, gotBody string
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		b, _ := io.ReadAll(r.Body)
+		gotBody = string(b)
+		json.NewEncoder(w).Encode(ledger.Manifest{
+			Schema: 1, Public: true, Ledgers: []string{"prompts", "carbon"}, Title: "T"})
+	}))
+	defer ts.Close()
+
+	s := newTestSession(ts.URL)
+	m, err := s.ledgerPublish(context.Background(), apiAcct{Seg: "acct"}, "app",
+		ledger.Manifest{Public: true, Ledgers: []string{"carbon"}, Title: "T"})
+	if err != nil {
+		t.Fatalf("ledgerPublish: %v", err)
+	}
+	if !m.Public || len(m.Ledgers) != 2 || m.Ledgers[1] != "carbon" {
+		t.Fatalf("ledgerPublish = %+v, want the server's RESULTING manifest, not the request", m)
+	}
+	if gotPath != "/api/cli/apps/acct/app/ledgers/publish" {
+		t.Fatalf("path = %q", gotPath)
+	}
+	if !strings.Contains(gotBody, `"public":true`) || !strings.Contains(gotBody, `"carbon"`) {
+		t.Fatalf("body = %q", gotBody)
+	}
+}
+
+// TestAPISessionLedgerBlob pins ledgerBlob's request plumbing — the one
+// method that hand-builds its request rather than going through
+// getJSON/postJSON, because the wire body is raw bytes, not JSON. Same base
+// URL and bearer header as getJSON, POST instead of GET, a bytes.Reader body
+// instead of nil.
+func TestAPISessionLedgerBlob(t *testing.T) {
+	var gotAuth, gotPath string
+	var gotBody []byte
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth = r.Header.Get("Authorization")
+		gotPath = r.URL.Path
+		gotBody, _ = io.ReadAll(r.Body)
+		json.NewEncoder(w).Encode(map[string]string{"sha256": ledger.SHA256Hex(gotBody)})
+	}))
+	defer ts.Close()
+
+	s := newTestSession(ts.URL)
+	sha, err := s.ledgerBlob(context.Background(), apiAcct{Seg: "acct"}, "app", "carbon", []byte("corpus"))
+	if err != nil {
+		t.Fatalf("ledgerBlob: %v", err)
+	}
+	if gotAuth != "Bearer cli-token" {
+		t.Fatalf("Authorization = %q, want Bearer cli-token", gotAuth)
+	}
+	if gotPath != "/api/cli/apps/acct/app/ledgers/carbon/blobs" {
+		t.Fatalf("path = %q", gotPath)
+	}
+	if string(gotBody) != "corpus" {
+		t.Fatalf("request body = %q, want the raw bytes verbatim", gotBody)
+	}
+	if want := ledger.SHA256Hex([]byte("corpus")); sha != want {
+		t.Fatalf("sha256 = %q, want %q", sha, want)
+	}
+}
+
+// TestAPISessionLedgerBlobError pins ledgerBlob's error path — a non-200
+// status decodes through apiErrorFromBody exactly like every other method
+// here, even though the request itself was raw bytes, not JSON.
+func TestAPISessionLedgerBlobError(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusRequestEntityTooLarge)
+		json.NewEncoder(w).Encode(map[string]string{"error": "blob exceeds the 4 MiB cap"})
+	}))
+	defer ts.Close()
+
+	s := newTestSession(ts.URL)
+	_, err := s.ledgerBlob(context.Background(), apiAcct{Seg: "acct"}, "app", "carbon", []byte("x"))
+	if err == nil || !strings.Contains(err.Error(), "4 MiB cap") {
+		t.Fatalf("ledgerBlob error = %v, want the server's 413 message surfaced", err)
+	}
+}
+
+// TestLedgerVerbsOfferNoRegistryFlag: -registry names the local database
+// that resolves an account in DIRECT-bucket mode, and ledgerAPISession
+// refuses direct mode outright (spec §2.3). A ledger verb that advertised
+// -registry would be offering a mode it will then refuse — and the flag
+// would be dead besides, since nothing on this path opens a registry (the
+// requireNoRegistryTouch assertions elsewhere in this file are the other
+// half of that proof).
+func TestLedgerVerbsOfferNoRegistryFlag(t *testing.T) {
+	fs := flag.NewFlagSet("ledger", flag.ContinueOnError)
+	ledgerAccountFlags(fs)
+	if fs.Lookup("account") == nil {
+		t.Fatal("ledger verbs must still take -account")
+	}
+	// -account-id is the way out of an ambiguity the console reports (409),
+	// so a ledger verb that offered -account without it would name a fix-up
+	// flag its own caller cannot type.
+	if fs.Lookup("account-id") == nil {
+		t.Fatal("ledger verbs must take -account-id — it is what the console's ambiguity 409 tells the caller to use")
+	}
+	if f := fs.Lookup("registry"); f != nil {
+		t.Fatalf("ledger verbs register -registry (%q) — direct-bucket mode is refused, not configured", f.Usage)
+	}
+}
+
+// ---- Task 6: the ledger verbs wired to resolveMode / public HTTPS --------
+
+// TestLedgerAppendVerbAPIMode pins runLedgerAppend's console wiring: it
+// reads the entry from a file argument, validates it client-side (already
+// smoke-tested via `go run . ledger append` — invalid JSON never reaches
+// this server, see the task report), and posts through the console.
+func TestLedgerAppendVerbAPIMode(t *testing.T) {
+	useTempCredentials(t)
+	clearDeploymentEnv(t)
+	checkNoRegistry := requireNoRegistryTouch(t)
+
+	var reqCount int32
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&reqCount, 1)
+		if r.URL.Path != "/api/cli/apps/"+apiTestAccount+"/titogo/ledgers/carbon/append" {
+			t.Errorf("path = %s", r.URL.Path)
+		}
+		var in struct {
+			Payload json.RawMessage `json:"payload"`
+		}
+		json.NewDecoder(r.Body).Decode(&in)
+		if string(in.Payload) != `{"n":1}` {
+			t.Errorf("payload = %s, want {\"n\":1}", in.Payload)
+		}
+		json.NewEncoder(w).Encode(ledger.Appended{Key: "k", SHA256: strings.Repeat("c", 64), Count: 7})
+	}))
+	defer ts.Close()
+
+	loginTo(t, ts.URL, "vicky@keymail.dev")
+
+	dir := t.TempDir()
+	entryPath := filepath.Join(dir, "entry.json")
+	if err := os.WriteFile(entryPath, []byte(`{"n":1}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	buf := captureStdout(t)
+	runLedgerAppend([]string{"-app", "titogo", "-account", apiTestAccount, "carbon", entryPath})
+
+	out := buf.String()
+	if want := "using " + ts.URL + " as vicky@keymail.dev"; !strings.Contains(out, want) {
+		t.Fatalf("stdout = %q, want it to contain %q", out, want)
+	}
+	if !strings.Contains(out, "appended to carbon") || !strings.Contains(out, "#7") {
+		t.Fatalf("stdout = %q, want the appended line naming the ledger and count 7", out)
+	}
+	if !strings.Contains(out, strings.Repeat("c", 12)) {
+		t.Fatalf("stdout = %q, want the sha's first 12 hex chars", out)
+	}
+	if got := atomic.LoadInt32(&reqCount); got != 1 {
+		t.Fatalf("server got %d requests, want 1", got)
+	}
+	checkNoRegistry()
+}
+
+// TestLedgerAppendVerbReadsStdin pins the "-" convention: the entry argument
+// "-" reads the payload from stdin rather than treating "-" as a filename.
+func TestLedgerAppendVerbReadsStdin(t *testing.T) {
+	useTempCredentials(t)
+	clearDeploymentEnv(t)
+
+	var gotPayload string
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var in struct {
+			Payload json.RawMessage `json:"payload"`
+		}
+		json.NewDecoder(r.Body).Decode(&in)
+		gotPayload = string(in.Payload)
+		json.NewEncoder(w).Encode(ledger.Appended{Key: "k", SHA256: strings.Repeat("d", 64), Count: 1})
+	}))
+	defer ts.Close()
+	loginTo(t, ts.URL, "vicky@keymail.dev")
+
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.WriteString(`{"n":2}`); err != nil {
+		t.Fatal(err)
+	}
+	w.Close()
+	origStdin := os.Stdin
+	os.Stdin = r
+	t.Cleanup(func() { os.Stdin = origStdin })
+
+	buf := captureStdout(t)
+	runLedgerAppend([]string{"-app", "titogo", "-account", apiTestAccount, "carbon", "-"})
+
+	if gotPayload != `{"n":2}` {
+		t.Fatalf("payload the server received = %q, want the stdin content", gotPayload)
+	}
+	if !strings.Contains(buf.String(), "appended to carbon") {
+		t.Fatalf("stdout = %q", buf.String())
+	}
+}
+
+// TestLedgerHeadVerbAPIMode pins the one deliberately-different output shape
+// in this file: head prints ONLY the HEAD JSON (no "using ... as ..."
+// banner line) so a script can pipe it straight into `jq`.
+func TestLedgerHeadVerbAPIMode(t *testing.T) {
+	useTempCredentials(t)
+	clearDeploymentEnv(t)
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/cli/apps/"+apiTestAccount+"/titogo/ledgers/carbon/head" {
+			t.Errorf("path = %s", r.URL.Path)
+		}
+		json.NewEncoder(w).Encode(ledger.Head{
+			Schema: 1, UpdatedAt: "2026-08-03T00:00:00Z",
+			HeadKey: "ledgers/x/HEAD.json", HeadSHA256: strings.Repeat("e", 64), Count: 9,
+		})
+	}))
+	defer ts.Close()
+	loginTo(t, ts.URL, "vicky@keymail.dev")
+
+	buf := captureStdout(t)
+	runLedgerHead([]string{"-app", "titogo", "-account", apiTestAccount, "carbon"})
+
+	out := buf.String()
+	if strings.Contains(out, "using ") {
+		t.Fatalf("stdout = %q, head must print ONLY the HEAD JSON, no banner line", out)
+	}
+	var h ledger.Head
+	if err := json.Unmarshal([]byte(out), &h); err != nil {
+		t.Fatalf("head output is not valid JSON: %v (%q)", err, out)
+	}
+	if h.Count != 9 {
+		t.Fatalf("head.Count = %d, want 9", h.Count)
+	}
+}
+
+// Note: runLedgerHead's 404 path ends in log.Fatal(err), which exits the
+// process — untestable in-process, matching this file's existing convention
+// (captureStdout's own doc comment above: "log.Fatal paths are untouched by
+// this seam on purpose"). The error text itself, which is what a human
+// actually reads, is pinned at the apiSession layer instead, by
+// TestAPISessionLedgerHeadNotFound above.
+
+func TestLedgerListVerbAPIMode(t *testing.T) {
+	useTempCredentials(t)
+	clearDeploymentEnv(t)
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/cli/apps/"+apiTestAccount+"/titogo/ledgers" {
+			t.Errorf("path = %s", r.URL.Path)
+		}
+		json.NewEncoder(w).Encode(map[string]any{
+			"manifest": map[string]any{"schema": 1, "public": true, "ledgers": []string{"carbon"}, "title": "Titogo"},
+			"ledgers":  []string{"carbon", "prompts"},
+		})
+	}))
+	defer ts.Close()
+	loginTo(t, ts.URL, "vicky@keymail.dev")
+
+	buf := captureStdout(t)
+	runLedgerList([]string{"-app", "titogo", "-account", apiTestAccount})
+
+	out := buf.String()
+	if !strings.Contains(out, `published "Titogo"`) || !strings.Contains(out, "carbon") {
+		t.Fatalf("stdout = %q, want the published-manifest line naming the title and ledgers", out)
+	}
+	if !strings.Contains(out, "prompts") {
+		t.Fatalf("stdout = %q, want the prompts ledger listed even though it isn't in the manifest", out)
+	}
+}
+
+// TestLedgerListVerbUnpublished pins the null-manifest case: "never
+// published" must read as its own message, not an empty/zero-value table.
+func TestLedgerListVerbUnpublished(t *testing.T) {
+	useTempCredentials(t)
+	clearDeploymentEnv(t)
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		json.NewEncoder(w).Encode(map[string]any{"manifest": nil, "ledgers": []string{"carbon"}})
+	}))
+	defer ts.Close()
+	loginTo(t, ts.URL, "vicky@keymail.dev")
+
+	buf := captureStdout(t)
+	runLedgerList([]string{"-app", "titogo", "-account", apiTestAccount})
+
+	out := buf.String()
+	if !strings.Contains(out, "not published") {
+		t.Fatalf("stdout = %q, want a not-published message for a null manifest", out)
+	}
+	if !strings.Contains(out, "carbon") {
+		t.Fatalf("stdout = %q, want the carbon ledger still listed", out)
+	}
+}
+
+func TestLedgerPublishVerbAPIMode(t *testing.T) {
+	useTempCredentials(t)
+	clearDeploymentEnv(t)
+
+	var gotPath, gotBody string
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		b, _ := io.ReadAll(r.Body)
+		gotBody = string(b)
+		// The server's answer names a ledger this call never mentioned:
+		// publish is additive, so the resulting set is bigger than the ask.
+		json.NewEncoder(w).Encode(ledger.Manifest{
+			Schema: 1, Public: true, Ledgers: []string{"prompts", "carbon"}, Title: "Titogo"})
+	}))
+	defer ts.Close()
+	loginTo(t, ts.URL, "vicky@keymail.dev")
+
+	buf := captureStdout(t)
+	runLedgerPublish([]string{"-app", "titogo", "-account", apiTestAccount, "-title", "Titogo", "carbon"})
+
+	if gotPath != "/api/cli/apps/"+apiTestAccount+"/titogo/ledgers/publish" {
+		t.Fatalf("path = %q", gotPath)
+	}
+	if !strings.Contains(gotBody, `"public":true`) || !strings.Contains(gotBody, `"carbon"`) || !strings.Contains(gotBody, `"Titogo"`) {
+		t.Fatalf("publish body = %q", gotBody)
+	}
+	// The line reports the RESULTING public set, not the request's argument
+	// — printing "carbon now public" while prompts is also public is how a
+	// caller ends up believing they unpublished something they didn't.
+	if !strings.Contains(buf.String(), "published titogo: public ledgers now [prompts carbon]") {
+		t.Fatalf("stdout = %q, want the resulting public set", buf.String())
+	}
+}
+
+// TestLedgerPublishVerbUnpublish pins -public=false's own message (an
+// unpublish is not the same act as a publish, and must not read like one),
+// and that it too reports what is left public rather than what was removed.
+func TestLedgerPublishVerbUnpublish(t *testing.T) {
+	useTempCredentials(t)
+	clearDeploymentEnv(t)
+
+	var gotBody string
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		gotBody = string(b)
+		json.NewEncoder(w).Encode(ledger.Manifest{
+			Schema: 1, Public: true, Ledgers: []string{"prompts"}, Title: "Titogo"})
+	}))
+	defer ts.Close()
+	loginTo(t, ts.URL, "vicky@keymail.dev")
+
+	buf := captureStdout(t)
+	runLedgerPublish([]string{"-app", "titogo", "-account", apiTestAccount, "-public=false", "carbon"})
+
+	if !strings.Contains(gotBody, `"public":false`) {
+		t.Fatalf("publish body = %q, want public:false", gotBody)
+	}
+	if !strings.Contains(buf.String(), "unpublished titogo: public ledgers now [prompts]") {
+		t.Fatalf("stdout = %q, want what is still public", buf.String())
+	}
+}
+
+// TestLedgerPublishVerbUnpublishLast: when the last ledger goes, the line
+// says so plainly rather than printing an empty bracket.
+func TestLedgerPublishVerbUnpublishLast(t *testing.T) {
+	useTempCredentials(t)
+	clearDeploymentEnv(t)
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		json.NewEncoder(w).Encode(ledger.Manifest{Schema: 1, Public: false, Title: "Titogo"})
+	}))
+	defer ts.Close()
+	loginTo(t, ts.URL, "vicky@keymail.dev")
+
+	buf := captureStdout(t)
+	runLedgerPublish([]string{"-app", "titogo", "-account", apiTestAccount, "-public=false", "carbon"})
+
+	if !strings.Contains(buf.String(), "unpublished titogo: no public ledgers") {
+		t.Fatalf("stdout = %q, want the emptied-set message", buf.String())
+	}
+}
+
+func TestLedgerBlobVerbAPIMode(t *testing.T) {
+	useTempCredentials(t)
+	clearDeploymentEnv(t)
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/cli/apps/"+apiTestAccount+"/titogo/ledgers/prompts/blobs" {
+			t.Errorf("path = %s", r.URL.Path)
+		}
+		b, _ := io.ReadAll(r.Body)
+		json.NewEncoder(w).Encode(map[string]string{"sha256": ledger.SHA256Hex(b)})
+	}))
+	defer ts.Close()
+	loginTo(t, ts.URL, "vicky@keymail.dev")
+
+	dir := t.TempDir()
+	path := filepath.Join(dir, "transcript.txt")
+	if err := os.WriteFile(path, []byte("corpus bytes"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	buf := captureStdout(t)
+	runLedgerBlob([]string{"-app", "titogo", "-account", apiTestAccount, "prompts", path})
+
+	want := ledger.SHA256Hex([]byte("corpus bytes"))
+	if !strings.Contains(buf.String(), want) {
+		t.Fatalf("stdout = %q, want it to contain the uploaded blob's sha256 %q", buf.String(), want)
+	}
+}
+
+// TestLedgerBlobVerbMultipleFiles pins that "blob <ledger> <file>..." takes
+// every trailing file argument, one upload per file.
+func TestLedgerBlobVerbMultipleFiles(t *testing.T) {
+	useTempCredentials(t)
+	clearDeploymentEnv(t)
+
+	var reqCount int32
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&reqCount, 1)
+		b, _ := io.ReadAll(r.Body)
+		json.NewEncoder(w).Encode(map[string]string{"sha256": ledger.SHA256Hex(b)})
+	}))
+	defer ts.Close()
+	loginTo(t, ts.URL, "vicky@keymail.dev")
+
+	dir := t.TempDir()
+	pathA := filepath.Join(dir, "a.txt")
+	pathB := filepath.Join(dir, "b.txt")
+	if err := os.WriteFile(pathA, []byte("aaa"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(pathB, []byte("bbb"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	buf := captureStdout(t)
+	runLedgerBlob([]string{"-app", "titogo", "-account", apiTestAccount, "prompts", pathA, pathB})
+
+	out := buf.String()
+	if !strings.Contains(out, ledger.SHA256Hex([]byte("aaa"))) || !strings.Contains(out, ledger.SHA256Hex([]byte("bbb"))) {
+		t.Fatalf("stdout = %q, want both files' sha256", out)
+	}
+	if got := atomic.LoadInt32(&reqCount); got != 2 {
+		t.Fatalf("server got %d requests, want 2 (one per file)", got)
+	}
+}
+
+// TestLedgerVerifyVerb pins runLedgerVerify's own wiring: -url trimmed and
+// handed to ledger.HTTPGetter, -account treated as a bare sqid (never
+// resolved), and the printed message. Deliberately does NOT call
+// useTempCredentials/clearDeploymentEnv/loginTo — the whole point of
+// "verify -url" is that it needs no credential and no console session at
+// all, and this test proves it by never configuring either.
+func TestLedgerVerifyVerb(t *testing.T) {
+	dir := t.TempDir()
+	st := release.NewDirStore(dir)
+	fixedNow := func(i int) func() time.Time {
+		return func() time.Time { return time.Date(2026, 8, 3, 0, i, 0, 0, time.UTC) }
+	}
+	for i := range 2 {
+		if _, err := ledger.Append(context.Background(), st, "bab", "platform", "carbon", "w",
+			json.RawMessage(`{"i":1}`), fixedNow(i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _, err := st.Get(r.Context(), strings.TrimPrefix(r.URL.Path, "/"))
+		if err != nil {
+			http.NotFound(w, r)
+			return
+		}
+		w.Write(b)
+	}))
+	defer ts.Close()
+
+	buf := captureStdout(t)
+	// Trailing slash on -url, deliberately, to pin strings.TrimRight.
+	runLedgerVerify([]string{"-app", "platform", "-account", "bab", "-url", ts.URL + "/", "carbon"})
+
+	if !strings.Contains(buf.String(), "verified: 2 entries") {
+		t.Fatalf("stdout = %q, want the verified line", buf.String())
+	}
+}
+
+// ---- Task 3: config client methods (configGet/configApply/configSync) ----
+
+// TestAPISessionConfigGetFullShape pins configGet's decode of the full wire
+// shape GET /api/cli/apps/{account}/{app}/config sends (spec §2): bundle,
+// exec_delivery, secrets_pubkey, environments, and vars of both kinds — a
+// secret row carries no value on the wire, and apiConfigVar.Value decodes to
+// "" for it exactly as it would for an env var that happened to be empty.
+func TestAPISessionConfigGetFullShape(t *testing.T) {
+	var gotPath string
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		json.NewEncoder(w).Encode(map[string]any{
+			"bundle":         "default",
+			"exec_delivery":  "file",
+			"secrets_pubkey": "abcdef==",
+			"environments":   []string{"staging"},
+			"vars": []map[string]any{
+				{"key": "PORT", "kind": "env", "value": "8080"},
+				{"key": "BANK_KEY", "kind": "secret"},
+			},
+		})
+	}))
+	defer ts.Close()
+
+	s := newTestSession(ts.URL)
+	cfg, err := s.configGet(context.Background(), apiAcct{Seg: "acct"}, "app", "")
+	if err != nil {
+		t.Fatalf("configGet: %v", err)
+	}
+	if gotPath != "/api/cli/apps/acct/app/config" {
+		t.Fatalf("path = %q", gotPath)
+	}
+	if cfg.Bundle != "default" || cfg.ExecDelivery != "file" || cfg.SecretsPubkey != "abcdef==" {
+		t.Fatalf("config = %+v", cfg)
+	}
+	if len(cfg.Environments) != 1 || cfg.Environments[0] != "staging" {
+		t.Fatalf("environments = %v, want [staging]", cfg.Environments)
+	}
+	if len(cfg.Vars) != 2 {
+		t.Fatalf("vars = %+v, want 2 rows", cfg.Vars)
+	}
+	if cfg.Vars[0] != (apiConfigVar{Key: "PORT", Kind: "env", Value: "8080"}) {
+		t.Fatalf("vars[0] = %+v", cfg.Vars[0])
+	}
+	if cfg.Vars[1] != (apiConfigVar{Key: "BANK_KEY", Kind: "secret", Value: ""}) {
+		t.Fatalf("vars[1] = %+v, want a secret row with no value", cfg.Vars[1])
+	}
+}
+
+// TestAPISessionConfigGetAbsentFieldsDecodeEmpty pins the omitted-field
+// case: an empty app's response (no exec_delivery, no secrets_pubkey, per
+// handleAPIConfigGet's own doc comment) must decode to "" for both, not
+// error and not panic on a missing key.
+func TestAPISessionConfigGetAbsentFieldsDecodeEmpty(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		json.NewEncoder(w).Encode(map[string]any{
+			"bundle":       "default",
+			"environments": []string{},
+			"vars":         []any{},
+		})
+	}))
+	defer ts.Close()
+
+	s := newTestSession(ts.URL)
+	cfg, err := s.configGet(context.Background(), apiAcct{Seg: "acct"}, "app", "")
+	if err != nil {
+		t.Fatalf("configGet: %v", err)
+	}
+	if cfg.ExecDelivery != "" {
+		t.Fatalf("ExecDelivery = %q, want \"\" for an omitted field", cfg.ExecDelivery)
+	}
+	if cfg.SecretsPubkey != "" {
+		t.Fatalf("SecretsPubkey = %q, want \"\" for an omitted field", cfg.SecretsPubkey)
+	}
+	if len(cfg.Vars) != 0 {
+		t.Fatalf("Vars = %+v, want none", cfg.Vars)
+	}
+}
+
+// TestAPISessionConfigGetEnvironmentQueryParam pins the query-param rule:
+// environment=="" sends NO ?environment= at all (the server's own zero
+// value for "default bundle" is an absent parameter, not one carrying ""),
+// while a named environment sends it verbatim.
+func TestAPISessionConfigGetEnvironmentQueryParam(t *testing.T) {
+	var gotRawQuery string
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotRawQuery = r.URL.RawQuery
+		json.NewEncoder(w).Encode(map[string]any{"bundle": "default", "environments": []string{}, "vars": []any{}})
+	}))
+	defer ts.Close()
+
+	s := newTestSession(ts.URL)
+	if _, err := s.configGet(context.Background(), apiAcct{Seg: "acct"}, "app", ""); err != nil {
+		t.Fatalf("configGet: %v", err)
+	}
+	if gotRawQuery != "" {
+		t.Fatalf("query for environment=\"\" = %q, want no query at all", gotRawQuery)
+	}
+
+	if _, err := s.configGet(context.Background(), apiAcct{Seg: "acct"}, "app", "staging"); err != nil {
+		t.Fatalf("configGet: %v", err)
+	}
+	if gotRawQuery != "environment=staging" {
+		t.Fatalf("query for environment=\"staging\" = %q, want environment=staging", gotRawQuery)
+	}
+}
+
+// TestAPISessionConfigGetExactAndEnvironment pins the COMBINATION, which
+// neither single-parameter test covers: apiPath already appended
+// ?exact=sqid for an -account-id call, so configGet's own append has to
+// pick "&" instead of assuming "?" — get that wrong and the environment
+// name is swallowed into the exact value, silently reading the DEFAULT
+// bundle while the console name-matches a segment it was told not to.
+func TestAPISessionConfigGetExactAndEnvironment(t *testing.T) {
+	var gotRawQuery, gotExact, gotEnvironment, gotPath string
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotRawQuery, gotPath = r.URL.RawQuery, r.URL.Path
+		gotExact = r.URL.Query().Get("exact")
+		gotEnvironment = r.URL.Query().Get("environment")
+		json.NewEncoder(w).Encode(map[string]any{"bundle": "staging", "environments": []string{}, "vars": []any{}})
+	}))
+	defer ts.Close()
+
+	s := newTestSession(ts.URL)
+	if _, err := s.configGet(context.Background(), apiAcct{Seg: "bah", Exact: true}, "app", "staging"); err != nil {
+		t.Fatalf("configGet: %v", err)
+	}
+	if want := "exact=sqid&environment=staging"; gotRawQuery != want {
+		t.Fatalf("query = %q, want %q", gotRawQuery, want)
+	}
+	// The server's own view: both parameters parse as their own values,
+	// which is the property the separator choice actually protects.
+	if gotExact != "sqid" || gotEnvironment != "staging" {
+		t.Fatalf("server saw exact=%q environment=%q, want exact=sqid environment=staging", gotExact, gotEnvironment)
+	}
+	if want := "/api/cli/apps/bah/app/config"; gotPath != want {
+		t.Fatalf("path = %q, want %q", gotPath, want)
+	}
+}
+
+// TestEnvListVerbAPIModeAccountIDAndEnvironment is
+// TestPromoteVerbAPIModeAccountID's shape for the config surface: -account-id
+// must reach the wire from an env/secrets verb too — sqid in the segment,
+// ?exact=sqid alongside, and the colliding -account name never sent — with a
+// -environment in play at the same time, which is the config verbs' own
+// wrinkle.
+func TestEnvListVerbAPIModeAccountIDAndEnvironment(t *testing.T) {
+	useTempCredentials(t)
+	clearDeploymentEnv(t)
+	checkNoRegistry := requireNoRegistryTouch(t)
+
+	var reqCount int32
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&reqCount, 1)
+		if want := "/api/cli/apps/bah/titogo/config"; r.URL.Path != want {
+			t.Errorf("path = %s, want %s (the -account-id sqid as the segment)", r.URL.Path, want)
+		}
+		if got := r.URL.Query().Get("exact"); got != "sqid" {
+			t.Errorf("exact = %q, want %q — -account-id must never be name-matched", got, "sqid")
+		}
+		if got := r.URL.Query().Get("environment"); got != "staging" {
+			t.Errorf("environment = %q, want %q", got, "staging")
+		}
+		if strings.Contains(r.URL.String(), apiTestAccount) {
+			t.Errorf("url %s carries the superseded -account name", r.URL.String())
+		}
+		json.NewEncoder(w).Encode(map[string]any{
+			"bundle":       "staging",
+			"environments": []string{"staging"},
+			"vars":         []map[string]string{{"key": "PORT", "kind": "env", "value": "8080"}},
+		})
+	}))
+	defer ts.Close()
+
+	loginTo(t, ts.URL, "vicky@keymail.dev")
+
+	// No captureStdout here: runEnvList's printing goes to os.Stdout
+	// directly (printEnvList's tabwriter), not the swappable stdout var the
+	// promote-family tests capture. The assertions that matter are the wire
+	// ones above, inside the handler.
+	runEnvList([]string{"-app", "titogo", "-environment", "staging", "-account", apiTestAccount, "-account-id", "bah"})
+
+	if got := atomic.LoadInt32(&reqCount); got != 1 {
+		t.Fatalf("server got %d requests, want 1", got)
+	}
+	checkNoRegistry()
+}
+
+// TestAPISessionConfigGetNotFound pins the gate's byte-identical 404 —
+// http.NotFound's text/plain body, no JSON "error" field — reaching the
+// same generic membership message every other client method here falls
+// back to.
+func TestAPISessionConfigGetNotFound(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.NotFound(w, r)
+	}))
+	defer ts.Close()
+
+	s := newTestSession(ts.URL)
+	_, err := s.configGet(context.Background(), apiAcct{Seg: "nope"}, "app", "")
+	if err == nil || !strings.Contains(err.Error(), "not found") || !strings.Contains(err.Error(), "-account") {
+		t.Fatalf("configGet 404 error = %v, want the membership message", err)
+	}
+}
+
+// TestAPISessionConfigApplyEnvVarBody pins the exact wire body configApply
+// sends for a plain env var set — appconfig.Var's OWN json tags produce
+// {"kind":"env","value":"8080"} with no "envelope" key (omitempty), so no
+// separate wire struct is needed in apimode.go.
+func TestAPISessionConfigApplyEnvVarBody(t *testing.T) {
+	var gotMethod, gotPath, gotBody string
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotMethod = r.Method
+		gotPath = r.URL.Path
+		b, _ := io.ReadAll(r.Body)
+		gotBody = string(b)
+		json.NewEncoder(w).Encode(map[string]any{"result": "ok", "removed": 0})
+	}))
+	defer ts.Close()
+
+	s := newTestSession(ts.URL)
+	_, err := s.configApply(context.Background(), apiAcct{Seg: "acct"}, "app", apiConfigApply{
+		Environment: "",
+		Set:         map[string]appconfig.Var{"PORT": {Kind: "env", Value: "8080"}},
+	})
+	if err != nil {
+		t.Fatalf("configApply: %v", err)
+	}
+	if gotMethod != http.MethodPut {
+		t.Fatalf("method = %q, want PUT", gotMethod)
+	}
+	if gotPath != "/api/cli/apps/acct/app/config" {
+		t.Fatalf("path = %q", gotPath)
+	}
+	if want := `{"environment":"","set":{"PORT":{"kind":"env","value":"8080"}}}`; gotBody != want {
+		t.Fatalf("body = %q, want %q", gotBody, want)
+	}
+}
+
+// TestAPISessionConfigApplySecretEnvelopeBody pins the secret-set body: a
+// sealed envelope, no "value" key (appconfig.Var's Value field omitempty).
+func TestAPISessionConfigApplySecretEnvelopeBody(t *testing.T) {
+	var gotBody string
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		gotBody = string(b)
+		json.NewEncoder(w).Encode(map[string]any{"result": "ok", "removed": 0})
+	}))
+	defer ts.Close()
+
+	s := newTestSession(ts.URL)
+	_, err := s.configApply(context.Background(), apiAcct{Seg: "acct"}, "app", apiConfigApply{
+		Environment: "",
+		Set:         map[string]appconfig.Var{"BANK_KEY": {Kind: "secret", Envelope: "sealedbytes=="}},
+	})
+	if err != nil {
+		t.Fatalf("configApply: %v", err)
+	}
+	if want := `{"environment":"","set":{"BANK_KEY":{"kind":"secret","envelope":"sealedbytes=="}}}`; gotBody != want {
+		t.Fatalf("body = %q, want %q", gotBody, want)
+	}
+}
+
+// TestAPISessionConfigApplyUnsetBody pins an unset-only request: no "set"
+// key at all (map omitempty), "unset" carries the keys.
+func TestAPISessionConfigApplyUnsetBody(t *testing.T) {
+	var gotBody string
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		gotBody = string(b)
+		json.NewEncoder(w).Encode(map[string]any{"result": "ok", "removed": 1})
+	}))
+	defer ts.Close()
+
+	s := newTestSession(ts.URL)
+	removed, err := s.configApply(context.Background(), apiAcct{Seg: "acct"}, "app", apiConfigApply{
+		Environment: "",
+		Unset:       []string{"OLD_KEY", "ALSO_MISSING"},
+	})
+	if err != nil {
+		t.Fatalf("configApply: %v", err)
+	}
+	if want := `{"environment":"","unset":["OLD_KEY","ALSO_MISSING"]}`; gotBody != want {
+		t.Fatalf("body = %q, want %q", gotBody, want)
+	}
+	// removed is the server's ACTUAL count, never the argument count — two
+	// keys were asked for, only one was really removed.
+	if removed != 1 {
+		t.Fatalf("removed = %d, want 1 (the server's count, not len(Unset)==2)", removed)
+	}
+}
+
+// TestAPISessionConfigApplyExecDeliveryPresent pins the exec_delivery
+// pointer's PRESENT case: the field appears on the wire with the exact
+// string the pointer carries — "off" here, never "" (see runEnvExecDelivery
+// in appconfig_cli.go — the CLI itself never sends "").
+func TestAPISessionConfigApplyExecDeliveryPresent(t *testing.T) {
+	var gotBody string
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		gotBody = string(b)
+		json.NewEncoder(w).Encode(map[string]any{"result": "ok", "removed": 0})
+	}))
+	defer ts.Close()
+
+	s := newTestSession(ts.URL)
+	off := "off"
+	if _, err := s.configApply(context.Background(), apiAcct{Seg: "acct"}, "app", apiConfigApply{ExecDelivery: &off}); err != nil {
+		t.Fatalf("configApply: %v", err)
+	}
+	if want := `{"environment":"","exec_delivery":"off"}`; gotBody != want {
+		t.Fatalf("body = %q, want %q", gotBody, want)
+	}
+}
+
+// TestAPISessionConfigApplyExecDeliveryAbsent pins the ABSENT case: a nil
+// pointer omits "exec_delivery" from the wire entirely (omitempty on the
+// pointer field) — "no change requested", distinct from an explicit "off".
+func TestAPISessionConfigApplyExecDeliveryAbsent(t *testing.T) {
+	var gotBody string
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		gotBody = string(b)
+		json.NewEncoder(w).Encode(map[string]any{"result": "ok", "removed": 0})
+	}))
+	defer ts.Close()
+
+	s := newTestSession(ts.URL)
+	if _, err := s.configApply(context.Background(), apiAcct{Seg: "acct"}, "app",
+		apiConfigApply{Set: map[string]appconfig.Var{"K": {Kind: "env", Value: "v"}}}); err != nil {
+		t.Fatalf("configApply: %v", err)
+	}
+	if strings.Contains(gotBody, "exec_delivery") {
+		t.Fatalf("body = %q, must not carry exec_delivery when the pointer is nil", gotBody)
+	}
+}
+
+// TestAPISessionConfigApplyNotFound pins the gate's generic 404 message,
+// mirroring every other client method's fallback.
+func TestAPISessionConfigApplyNotFound(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.NotFound(w, r)
+	}))
+	defer ts.Close()
+
+	s := newTestSession(ts.URL)
+	_, err := s.configApply(context.Background(), apiAcct{Seg: "nope"}, "app", apiConfigApply{Unset: []string{"K"}})
+	if err == nil || !strings.Contains(err.Error(), "not found") || !strings.Contains(err.Error(), "-account") {
+		t.Fatalf("configApply 404 error = %v, want the membership message", err)
+	}
+}
+
+// TestAPISessionConfigApplyErrorBody pins a real JSON diagnosis (a CAS
+// conflict, say) surfacing verbatim, not folded into the generic message.
+func TestAPISessionConfigApplyErrorBody(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusConflict)
+		json.NewEncoder(w).Encode(map[string]string{"error": "config changed concurrently — try again"})
+	}))
+	defer ts.Close()
+
+	s := newTestSession(ts.URL)
+	_, err := s.configApply(context.Background(), apiAcct{Seg: "acct"}, "app", apiConfigApply{Unset: []string{"K"}})
+	if err == nil || !strings.Contains(err.Error(), "config changed concurrently") {
+		t.Fatalf("configApply 409 error = %v, want the server's own message", err)
+	}
+}
+
+// TestAPISessionConfigSync pins the sync door's method/path and success.
+func TestAPISessionConfigSync(t *testing.T) {
+	var gotMethod, gotPath string
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotMethod = r.Method
+		gotPath = r.URL.Path
+		json.NewEncoder(w).Encode(map[string]string{"result": "requested"})
+	}))
+	defer ts.Close()
+
+	s := newTestSession(ts.URL)
+	if err := s.configSync(context.Background(), apiAcct{Seg: "acct"}, "app"); err != nil {
+		t.Fatalf("configSync: %v", err)
+	}
+	if gotMethod != http.MethodPost {
+		t.Fatalf("method = %q, want POST", gotMethod)
+	}
+	if gotPath != "/api/cli/apps/acct/app/config/sync" {
+		t.Fatalf("path = %q", gotPath)
+	}
+}
+
+// TestAPISessionConfigSyncError pins error passthrough on the sync door.
+func TestAPISessionConfigSyncError(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+		json.NewEncoder(w).Encode(map[string]string{"error": "could not store the config — try again"})
+	}))
+	defer ts.Close()
+
+	s := newTestSession(ts.URL)
+	err := s.configSync(context.Background(), apiAcct{Seg: "acct"}, "app")
+	if err == nil || !strings.Contains(err.Error(), "could not store the config") {
+		t.Fatalf("configSync error = %v, want the server's message", err)
 	}
 }
