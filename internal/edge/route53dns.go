@@ -8,9 +8,10 @@ package edge
 //
 // Same seam as DNSimple (dnsProvider): UPSERT the challenge TXT, wait for
 // the change to go INSYNC, and hand back a closure that removes it. The
-// zone owning the record fqdn is discovered via ListHostedZonesByName's
-// suffix match, so per-account parents (which have no zone of their own)
-// resolve to the registered domain's zone.
+// zone owning the record fqdn is discovered by walking fqdn's parent
+// suffixes and probing ListHostedZonesByName per candidate (see
+// hostedZoneID for why), so per-account parents (which have no zone of
+// their own) resolve to the registered domain's zone.
 
 import (
 	"context"
@@ -105,8 +106,26 @@ func (r *route53DNS) present(ctx context.Context, fqdn, value string) (func(cont
 }
 
 // hostedZoneID resolves the hosted zone authoritative for fqdn, caching the
-// lookup: the most specific returned zone whose name equals fqdn or is a
-// parent suffix of it. Ids come back as "/hostedzone/Z123"; we store the
+// lookup.
+//
+// ListHostedZonesByName's DNSName is NOT a filter — it is the start point of
+// a listing sorted by zone name with labels reversed (so "com.example" sorts
+// near other ".example.com" zones). A parent zone of fqdn, being shorter,
+// sorts BEFORE fqdn's own reversed key and would therefore be entirely
+// absent from a listing started at fqdn — silently, since the call still
+// succeeds with zero relevant results. Suffix-matching over that listing (as
+// an earlier version of this function did) never sees the parent and always
+// reports "no hosted zone".
+//
+// So instead we walk fqdn's parent suffixes longest-first (most specific
+// first) and issue one ListHostedZonesByName probe per candidate, using the
+// candidate itself as DNSName. A zone equal to the candidate has a reversed
+// key identical to the start point, so it sorts at the head of that
+// specific listing — meaning pagination is not load-bearing here, we only
+// ever need to look at the zones present in the first page. We accept only
+// a returned zone whose Name is an EXACT match for the candidate; the first
+// hit wins, which is automatically the most specific zone since candidates
+// are tried longest-first. Ids come back as "/hostedzone/Z123"; we store the
 // bare id.
 func (r *route53DNS) hostedZoneID(ctx context.Context, fqdn string) (string, error) {
 	r.mu.Lock()
@@ -116,27 +135,24 @@ func (r *route53DNS) hostedZoneID(ctx context.Context, fqdn string) (string, err
 	}
 	r.mu.Unlock()
 
-	want := dnsFQDN(fqdn)
-	out, err := r.client.ListHostedZonesByName(ctx, &route53.ListHostedZonesByNameInput{DNSName: aws.String(want)})
-	if err != nil {
-		return "", fmt.Errorf("route53: list hosted zones: %w", err)
-	}
-	var bestName, bestID string
-	for _, hz := range out.HostedZones {
-		zn := strings.ToLower(aws.ToString(hz.Name))
-		if zn == want || strings.HasSuffix(want, "."+zn) {
-			if len(zn) > len(bestName) {
-				bestName, bestID = zn, strings.TrimPrefix(aws.ToString(hz.Id), "/hostedzone/")
+	labels := strings.Split(strings.ToLower(strings.TrimSuffix(fqdn, ".")), ".")
+	for i := 1; i <= len(labels)-2; i++ { // a zone has at least two labels
+		cand := dnsFQDN(strings.Join(labels[i:], "."))
+		out, err := r.client.ListHostedZonesByName(ctx, &route53.ListHostedZonesByNameInput{DNSName: aws.String(cand)})
+		if err != nil {
+			return "", fmt.Errorf("route53: list hosted zones: %w", err)
+		}
+		for _, hz := range out.HostedZones {
+			if strings.ToLower(aws.ToString(hz.Name)) == cand {
+				id := strings.TrimPrefix(aws.ToString(hz.Id), "/hostedzone/")
+				r.mu.Lock()
+				r.zoneIDs[fqdn] = id
+				r.mu.Unlock()
+				return id, nil
 			}
 		}
 	}
-	if bestID == "" {
-		return "", fmt.Errorf("route53: no hosted zone for %s", fqdn)
-	}
-	r.mu.Lock()
-	r.zoneIDs[fqdn] = bestID
-	r.mu.Unlock()
-	return bestID, nil
+	return "", fmt.Errorf("route53: no hosted zone for %s", fqdn)
 }
 
 // waitInSync polls GetChange until the change is INSYNC or the timeout
