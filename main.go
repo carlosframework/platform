@@ -47,9 +47,6 @@ func main() {
 		RunAuth(args)
 	case "accounts":
 		RunAccounts(args)
-	// "apps" is shared: this branch adds delete/restore (apps.go); draft PR
-	// #52 adds create. Whichever of the two merges second rebases its own
-	// case onto this one rather than adding a second "case \"apps\":".
 	case "apps":
 		RunApps(args)
 	case "env":
@@ -112,13 +109,17 @@ commands:
   auth                       login | whoami | logout — who this terminal is
                               (headless? don't log in: pass -owner instead)
   accounts                   create | list | migrate — the tenancy primitive
-  apps                       delete | restore — trash an app for 30 days
-                              (routes drop everywhere; refused while flagged
-                              production) or undo that within the window
-                              (no routes come back; carlos add <host> after);
-                              signed-in via the console or headless against
-                              the bucket (-account-id required headless); no
-                              purge here — "Delete now" is console-only
+  apps                       create | delete | restore — claim a new app
+                              name (console API only, rate limited per
+                              address per day; the console form is not),
+                              trash an app for 30 days (routes drop
+                              everywhere; refused while flagged production),
+                              or undo that within the window (no routes come
+                              back; carlos add <host> after); delete/restore
+                              run signed-in via the console or headless
+                              against the bucket (-account-id required
+                              headless); no purge here — "Delete now" is
+                              console-only
   env                        set | unset | list — plain per-app config vars
   secrets                    set | unset | list | genkey — sealed per-app secrets
   ship | promote | channels  publish and promote releases (-account <sqid|name>)

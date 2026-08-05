@@ -343,6 +343,42 @@ func (s *apiSession) promote(ctx context.Context, a apiAcct, app, version, chann
 	return apiPromoteResult{}, apiErrorFromBody(status, body)
 }
 
+// apiCreateAppResult carries what `carlos apps create` prints: the console's
+// canonical account sqid (the segment the caller typed may have been a
+// name), the normalized app name, and the app's console page.
+type apiCreateAppResult struct {
+	Account string `json:"account"`
+	App     string `json:"app"`
+	URL     string `json:"url"`
+}
+
+// createApp claims one app name through the console — the API door onto the
+// same claim the browser's New app form makes. The path is the literal
+// `new` segment (mirroring /a/{sqid}/apps/new), which apiPath builds when
+// handed "new" as the app.
+func (s *apiSession) createApp(ctx context.Context, a apiAcct, app string) (apiCreateAppResult, error) {
+	in := struct {
+		Name string `json:"name"`
+	}{app}
+	status, body, err := s.postJSON(ctx, apiPath(a, "new", ""), in)
+	if err != nil {
+		return apiCreateAppResult{}, err
+	}
+	if status == http.StatusNotFound {
+		// Unlike every other verb's 404 there is no -app to second-guess:
+		// the create door only 404s on the account.
+		return apiCreateAppResult{}, errors.New("not found: check -account, and that your token's address is a member")
+	}
+	if status != http.StatusOK {
+		return apiCreateAppResult{}, apiErrorFromBody(status, body)
+	}
+	var res apiCreateAppResult
+	if err := json.Unmarshal(body, &res); err != nil {
+		return apiCreateAppResult{}, fmt.Errorf("apps create: unreadable response: %w", err)
+	}
+	return res, nil
+}
+
 // rollback asks the console to roll channel back to its previous version.
 // There is no noop case for a rollback — it either has a previous version to
 // land on (409 if not) or it doesn't — so this stays error-only.

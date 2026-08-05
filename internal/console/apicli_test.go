@@ -20,6 +20,7 @@ import (
 	"io"
 	"mime/multipart"
 	"net/http"
+	"net/url"
 	"reflect"
 	"strings"
 	"sync"
@@ -1969,5 +1970,160 @@ func TestAPITrashNoToken(t *testing.T) {
 	}
 	if tomb := tombstone(t, fx, "titogo"); tomb != nil {
 		t.Fatalf("an anonymous delete wrote a marker: %+v", tomb)
+	}
+}
+
+// TestAPICreateAppHappy: `carlos apps create` claims a name through the same
+// claimApp the browser form uses — the row exists afterwards (so every other
+// API route's HasAppIn gate opens), the audit row carries the parent spec's
+// "(cli)" suffix, and the name is normalized exactly as the browser door
+// normalizes it.
+func TestAPICreateAppHappy(t *testing.T) {
+	fx := newConsoleFixture(t)
+	if err := fx.st.AddMember(OpsAccountID, "alice@keymail.dev", RoleMember, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	token := cliToken(t, fx, "alice@keymail.dev", "code-create-alice")
+
+	status, out := postJSON(t, fx.ts.URL+"/api/cli/apps/bab/new", map[string]string{"name": "  Paul "}, token)
+	if status != http.StatusOK {
+		t.Fatalf("create = %d %v", status, out)
+	}
+	if str(t, out, "account") != "bab" || str(t, out, "app") != "paul" {
+		t.Fatalf("create body = %v", out)
+	}
+	if got, want := str(t, out, "url"), fx.ts.URL+"/a/bab/apps/paul"; got != want {
+		t.Fatalf("url = %q, want %q", got, want)
+	}
+	if has, err := fx.st.HasAppIn(OpsAccountID, "paul"); err != nil || !has {
+		t.Fatalf("HasAppIn(paul) = %v %v, want true", has, err)
+	}
+	events, err := fx.st.Events(OpsAccountID, "paul", 10)
+	if err != nil || len(events) != 1 {
+		t.Fatalf("events = %v %v, want exactly one", events, err)
+	}
+	if e := events[0]; e.Action != "create" || e.Address != "alice@keymail.dev" ||
+		e.Detail != "created app paul (cli)" {
+		t.Fatalf("audit row = %+v", e)
+	}
+	// A second claim of the same name is the ordinary duplicate refusal.
+	status, out = postJSON(t, fx.ts.URL+"/api/cli/apps/bab/new", map[string]string{"name": "paul"}, token)
+	if status != http.StatusConflict {
+		t.Fatalf("duplicate create = %d %v, want 409", status, out)
+	}
+}
+
+// TestAPICreateAppRefusalMatrix: the doors that must NOT open, and the shapes
+// of their refusals. The one that matters most is byte-identical 404s — an
+// account that doesn't exist and an account the token's holder doesn't belong
+// to must be indistinguishable, exactly as they are on every other API route.
+func TestAPICreateAppRefusalMatrix(t *testing.T) {
+	fx := newConsoleFixture(t)
+	now := time.Now()
+	// bac: somebody else's account.
+	if err := fx.st.CreateAccount(2, "bac", "widgets", "bob@keymail.dev", now); err != nil {
+		t.Fatal(err)
+	}
+	if err := fx.st.AddMember(OpsAccountID, "alice@keymail.dev", RoleMember, now); err != nil {
+		t.Fatal(err)
+	}
+	token := cliToken(t, fx, "alice@keymail.dev", "code-create-refusals")
+
+	if status, out := postJSON(t, fx.ts.URL+"/api/cli/apps/bab/new", map[string]string{"name": "x"}, ""); status != http.StatusUnauthorized {
+		t.Fatalf("no token = %d %v, want 401", status, out)
+	}
+	stTheirs, bodyTheirs := postRaw(t, fx.ts.URL+"/api/cli/apps/bac/new", map[string]string{"name": "fresh"}, token)
+	stUnknown, bodyUnknown := postRaw(t, fx.ts.URL+"/api/cli/apps/zzz/new", map[string]string{"name": "fresh"}, token)
+	if stTheirs != http.StatusNotFound || stUnknown != http.StatusNotFound {
+		t.Fatalf("someone-else's = %d, unknown = %d, want 404 and 404", stTheirs, stUnknown)
+	}
+	if bodyTheirs != bodyUnknown {
+		t.Fatalf("404 bodies differ:\n%q\n%q", bodyTheirs, bodyUnknown)
+	}
+	if status, out := postJSON(t, fx.ts.URL+"/api/cli/apps/bab/new", map[string]string{"name": "9lives"}, token); status != http.StatusBadRequest {
+		t.Fatalf("invalid name = %d %v, want 400", status, out)
+	}
+	// kass is the fixture's already-claimed app.
+	if status, out := postJSON(t, fx.ts.URL+"/api/cli/apps/bab/new", map[string]string{"name": "kass"}, token); status != http.StatusConflict {
+		t.Fatalf("claimed name = %d %v, want 409", status, out)
+	}
+	// A CLI-granted app stays claim-proof in the ops account.
+	if err := fx.st.Grant("bob@keymail.dev", "granted"); err != nil {
+		t.Fatal(err)
+	}
+	if status, out := postJSON(t, fx.ts.URL+"/api/cli/apps/bab/new", map[string]string{"name": "granted"}, token); status != http.StatusConflict {
+		t.Fatalf("granted name = %d %v, want 409", status, out)
+	}
+	// So does a name whose objects already sit in the release store.
+	if _, err := fx.rel.Put(context.Background(),
+		release.AppPrefix("bab", "shipped")+"releases/0.0.1/manifest.json", []byte("{}"), ""); err != nil {
+		t.Fatal(err)
+	}
+	if status, out := postJSON(t, fx.ts.URL+"/api/cli/apps/bab/new", map[string]string{"name": "shipped"}, token); status != http.StatusConflict {
+		t.Fatalf("bucket-held name = %d %v, want 409", status, out)
+	}
+	// An ambiguous account NAME is refused, not guessed at — the same 409
+	// every other route gives, via the shared apiAccount.
+	if err := fx.st.CreateAccount(3, "bad", "ops", "alice@keymail.dev", now); err != nil {
+		t.Fatal(err)
+	}
+	status, out := postJSON(t, fx.ts.URL+"/api/cli/apps/ops/new", map[string]string{"name": "fresh"}, token)
+	if status != http.StatusConflict || !strings.Contains(str(t, out, "error"), "ambiguous") {
+		t.Fatalf("ambiguous account = %d %v, want 409 naming the ambiguity", status, out)
+	}
+}
+
+// TestAPICreateAppRateLimit: the create budget is its own (not `write`'s),
+// keyed by address, and spent per ATTEMPT — refused probes count, or the
+// limiter would bound nothing an attacker cares about.
+func TestAPICreateAppRateLimit(t *testing.T) {
+	fx := newConsoleFixture(t)
+	if err := fx.st.AddMember(OpsAccountID, "alice@keymail.dev", RoleMember, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	token := cliToken(t, fx, "alice@keymail.dev", "code-create-limit")
+
+	for i := 0; i < 3; i++ { // refused probes spend budget too
+		if status, out := postJSON(t, fx.ts.URL+"/api/cli/apps/bab/new", map[string]string{"name": "9bad"}, token); status != http.StatusBadRequest {
+			t.Fatalf("probe %d = %d %v, want 400", i, status, out)
+		}
+	}
+	for i := 0; i < cliCreateBurst-3; i++ {
+		name := fmt.Sprintf("app-%d", i)
+		if status, out := postJSON(t, fx.ts.URL+"/api/cli/apps/bab/new", map[string]string{"name": name}, token); status != http.StatusOK {
+			t.Fatalf("create %s = %d %v", name, status, out)
+		}
+	}
+	status, out := postJSON(t, fx.ts.URL+"/api/cli/apps/bab/new", map[string]string{"name": "one-too-many"}, token)
+	if status != http.StatusTooManyRequests {
+		t.Fatalf("over budget = %d %v, want 429", status, out)
+	}
+	if has, err := fx.st.HasAppIn(OpsAccountID, "one-too-many"); err != nil || has {
+		t.Fatalf("over-budget name claimed anyway: %v %v", has, err)
+	}
+	// The budget belongs to the ADDRESS, not the token: a second token for
+	// the same address inherits the spent budget — re-minting tokens must
+	// not be a reset button.
+	token2 := cliToken(t, fx, "alice@keymail.dev", "code-create-limit-2")
+	if status, out := postJSON(t, fx.ts.URL+"/api/cli/apps/bab/new", map[string]string{"name": "second-token"}, token2); status != http.StatusTooManyRequests {
+		t.Fatalf("second token, same address = %d %v, want 429", status, out)
+	}
+	// ...while a different address's budget is its own.
+	if err := fx.st.AddMember(OpsAccountID, "bob@keymail.dev", RoleMember, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	bobToken := cliToken(t, fx, "bob@keymail.dev", "code-create-limit-bob")
+	if status, out := postJSON(t, fx.ts.URL+"/api/cli/apps/bab/new", map[string]string{"name": "bob-fresh"}, bobToken); status != http.StatusOK {
+		t.Fatalf("fresh address = %d %v, want 200", status, out)
+	}
+	// The browser door is NOT behind this budget: the same address, its
+	// budget spent, still claims through the console form.
+	browser := newBrowser(t)
+	fx.setUser("alice@keymail.dev")
+	signUp(t, fx, browser, "code-create-limit-browser")
+	postForm(t, browser, fx.u("/apps/new"),
+		url.Values{"name": {"via-browser"}, "csrf": {sessionToken(t, fx, browser)}})
+	if has, err := fx.st.HasAppIn(OpsAccountID, "via-browser"); err != nil || !has {
+		t.Fatalf("browser claim after CLI budget spent = %v %v, want true", has, err)
 	}
 }

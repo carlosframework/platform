@@ -1313,10 +1313,102 @@ func (s *Server) ensureAccountManifest(ctx context.Context, acct *Account) {
 	log.Printf("console: backfilled account manifest for %s (%s)", acct.Sqid, acct.Name)
 }
 
-// handleNewApp claims an app name — once, ever. A name is refused when the
-// apps table has it, when ANY owner exists for it (CLI-granted apps stay
+// claimOutcome is how one claim attempt ended: the shared vocabulary of the
+// two claim doors (the browser form's handleNewApp, the CLI API's
+// handleAPICreateApp), each of which maps every outcome onto its own wire
+// shape. The distinct failure outcomes exist because the browser door has
+// always named which step failed ("that name" / "the release store" / "the
+// app") and collapsing them here would change its copy.
+type claimOutcome int
+
+const (
+	claimOK           claimOutcome = iota
+	claimInvalid                   // not a ValidApp name
+	claimTaken                     // any flavour of "not free" — table row, grant, bucket objects, lost race
+	claimCheckFailed               // a database lookup failed
+	claimStoreFailed               // the release-store listing failed
+	claimCreateFailed              // the insert itself failed
+)
+
+// normalizeAppName is the one normalization both claim doors apply before
+// claimApp sees the name.
+func normalizeAppName(name string) string {
+	return strings.ToLower(strings.TrimSpace(name))
+}
+
+// claimApp claims an app name for acct — once, ever. A name is refused when
+// the apps table has it, when ANY owner exists for it (CLI-granted apps stay
 // claim-proof), or when the release store already holds anything under
-// apps/<name>/.
+// apps/<name>/. This is the ONLY place the claim checks live: both doors
+// call it, so they cannot drift apart. Authentication, rate limits, the
+// audit row and the response are the callers' business.
+func (s *Server) claimApp(ctx context.Context, acct *Account, name, addr string) claimOutcome {
+	if !release.ValidApp(name) {
+		return claimInvalid
+	}
+	// Taken means taken IN THIS ACCOUNT — app names are unique per account,
+	// never globally, so another account's "blog" is not a conflict.
+	if has, err := s.store.HasAppIn(acct.ID, name); err != nil {
+		return claimCheckFailed
+	} else if has {
+		return claimTaken
+	}
+	// The pre-accounts checks still apply to the OPS account, where every
+	// CLI-granted and pre-accounts app lives: a name with grants or bucket
+	// objects there stays claim-proof.
+	if acct.ID == OpsAccountID {
+		if has, err := s.store.HasOwners(name); err != nil {
+			return claimCheckFailed
+		} else if has {
+			return claimTaken
+		}
+	}
+	// The account's own prefix, plus — for ops only — the legacy unqualified
+	// one an unmigrated app's objects are still at. This one legacy read
+	// OUTLIVES the retired read-fallback, and deliberately: it is explicit
+	// rather than a resolution path, and a name whose legacy objects still
+	// exist is not free. Handing it out would put a stranger's app in the way
+	// of the `accounts migrate -from legacy` that is still owed to those
+	// objects. For a non-ops account the legacy prefix belongs to somebody
+	// else's app and must NOT block the name.
+	prefixes := []string{release.AppPrefix(acct.Sqid, name)}
+	if acct.ID == OpsAccountID {
+		prefixes = append(prefixes, release.LegacyAppPrefix(name))
+	}
+	// The release-store deadline lives HERE, not in the doors, so both doors
+	// give the bucket the same ten seconds the browser form always has —
+	// and the database checks above stay outside it, as they always were.
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	for _, prefix := range prefixes {
+		keys, err := s.cfg.Releases.List(ctx, prefix)
+		if err != nil {
+			return claimStoreFailed
+		}
+		if len(keys) > 0 {
+			return claimTaken
+		}
+	}
+	created, err := s.store.CreateAppIn(acct.ID, name, addr, time.Now())
+	if err != nil {
+		return claimCreateFailed
+	}
+	if !created { // lost a claim race after the checks
+		return claimTaken
+	}
+	// The app→account linkage needs no manifest of its own any more: it IS the
+	// bucket key path (apps/<sqid>/<app>/…), written by the first ship. The
+	// account's own manifest is what the agent materializes, and minting
+	// already wrote it.
+	s.ensureAccountManifest(ctx, acct)
+	return claimOK
+}
+
+// handleNewApp is the browser door onto claimApp: the account page's New app
+// form. Any member may claim — creation grants nothing promotion doesn't
+// already gate — and unlike the CLI door it carries no rate limit: a session
+// behind CSRF is not the stolen-credential shape the API budget exists for,
+// and this form is the escape hatch when that budget is honestly spent.
 func (s *Server) handleNewApp(w http.ResponseWriter, r *http.Request) {
 	addr, raw, acct, _, ok := s.account(w, r)
 	if !ok {
@@ -1331,74 +1423,23 @@ func (s *Server) handleNewApp(w http.ResponseWriter, r *http.Request) {
 		s.setFlash(w, "err", msg)
 		http.Redirect(w, r, home, http.StatusSeeOther)
 	}
-	name := strings.ToLower(strings.TrimSpace(r.FormValue("name")))
-	if !release.ValidApp(name) {
+	name := normalizeAppName(r.FormValue("name"))
+	switch s.claimApp(r.Context(), acct, name, addr) {
+	case claimInvalid:
 		fail("Invalid app name — lowercase letters, digits, and dashes, starting with a letter.")
-		return
-	}
-	// Taken means taken IN THIS ACCOUNT — app names are unique per account,
-	// never globally, so another account's "blog" is not a conflict.
-	if has, err := s.store.HasAppIn(acct.ID, name); err != nil {
+	case claimTaken:
+		fail("That name is taken.")
+	case claimCheckFailed:
 		fail("Could not check that name. Please try again.")
-		return
-	} else if has {
-		fail("That name is taken.")
-		return
-	}
-	// The pre-accounts checks still apply to the OPS account, where every
-	// CLI-granted and pre-accounts app lives: a name with grants or bucket
-	// objects there stays claim-proof.
-	if acct.ID == OpsAccountID {
-		if has, err := s.store.HasOwners(name); err != nil {
-			fail("Could not check that name. Please try again.")
-			return
-		} else if has {
-			fail("That name is taken.")
-			return
-		}
-	}
-	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
-	defer cancel()
-	// The account's own prefix, plus — for ops only — the legacy unqualified
-	// one an unmigrated app's objects are still at. This one legacy read
-	// OUTLIVES the retired read-fallback, and deliberately: it is explicit
-	// rather than a resolution path, and a name whose legacy objects still
-	// exist is not free. Handing it out would put a stranger's app in the way
-	// of the `accounts migrate -from legacy` that is still owed to those
-	// objects. For a non-ops account the legacy prefix belongs to somebody
-	// else's app and must NOT block the name.
-	prefixes := []string{release.AppPrefix(acct.Sqid, name)}
-	if acct.ID == OpsAccountID {
-		prefixes = append(prefixes, release.LegacyAppPrefix(name))
-	}
-	for _, prefix := range prefixes {
-		keys, err := s.cfg.Releases.List(ctx, prefix)
-		if err != nil {
-			fail("Could not check the release store. Please try again.")
-			return
-		}
-		if len(keys) > 0 {
-			fail("That name is taken.")
-			return
-		}
-	}
-	created, err := s.store.CreateAppIn(acct.ID, name, addr, time.Now())
-	if err != nil {
+	case claimStoreFailed:
+		fail("Could not check the release store. Please try again.")
+	case claimCreateFailed:
 		fail("Could not create the app. Please try again.")
-		return
+	case claimOK:
+		s.audit(acct, name, addr, "create", "created app "+name)
+		s.setFlash(w, "ok", "Created app "+name+" — it's yours.")
+		http.Redirect(w, r, home+"apps/"+url.PathEscape(name), http.StatusSeeOther)
 	}
-	if !created { // lost a claim race after the checks
-		fail("That name is taken.")
-		return
-	}
-	// The app→account linkage needs no manifest of its own any more: it IS the
-	// bucket key path (apps/<sqid>/<app>/…), written by the first ship. The
-	// account's own manifest is what the agent materializes, and minting
-	// already wrote it.
-	s.ensureAccountManifest(ctx, acct)
-	s.audit(acct, name, addr, "create", "created app "+name)
-	s.setFlash(w, "ok", "Created app "+name+" — it's yours.")
-	http.Redirect(w, r, home+"apps/"+url.PathEscape(name), http.StatusSeeOther)
 }
 
 // handlePromote points a channel at a shipped version. It is the app's ONE

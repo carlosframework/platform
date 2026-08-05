@@ -88,6 +88,24 @@ const (
 	// token's noise would starve the app's own signups, and a busy signup
 	// hour would refuse its minter's promotes.
 	cliInstanceBurst = 60
+
+	// cliCreateWindow is app creation's own budget window — a DAY, the
+	// longest here, because claiming an app name is the rarest deliberate
+	// act on this surface and the one whose spam is permanent: a claimed
+	// name is a row an operator has to clean up, not a pointer the next
+	// promote overwrites. The number is a ceiling on a stolen token (ten
+	// inert names a day, per address), not a policing of humans — the
+	// browser's New app form has no limit and is the escape hatch
+	// (2026-08-04-cli-app-create-design.md §3).
+	cliCreateWindow = 24 * time.Hour
+	// cliCreateBurst bounds app-claim ATTEMPTS per address within that day
+	// — attempts, not successes, or refused probes would be free. One caveat
+	// the limiter's maxRateKeys note doesn't cover: create's keys are real
+	// member addresses accumulating for a whole day, not attacker-minted
+	// strings, so a deployment with >8192 members claiming apps in one day
+	// would trip the wholesale map drop and reset every budget. Orders of
+	// magnitude beyond this fleet; recorded, not defended.
+	cliCreateBurst = 10
 )
 
 // rateLimiter is a fixed-window counter, keyed by whatever the caller thinks
@@ -152,7 +170,7 @@ func (l *rateLimiter) allow(key string, now time.Time) bool {
 // cliLimits is the set of limiters the CLI endpoints share, hung off the
 // Server so a test gets a fresh set per fixture.
 type cliLimits struct {
-	start, poll, pollIP, guessAddr, guessIP, write, ship, instances *rateLimiter
+	start, poll, pollIP, guessAddr, guessIP, write, ship, instances, create *rateLimiter
 }
 
 func newCLILimits() *cliLimits {
@@ -175,6 +193,9 @@ func newCLILimits() *cliLimits {
 		// most of this work is not a person, so the address-keyed write
 		// budget is the wrong principal for it in both directions.
 		instances: newRateLimiter(cliInstanceBurst, cliRateWindow),
+		// Create gets its own budget on its own (day-long) window, keyed by
+		// address — the stolen-token ceiling handleAPICreateApp explains.
+		create: newRateLimiter(cliCreateBurst, cliCreateWindow),
 	}
 }
 
@@ -193,6 +214,10 @@ func (s *Server) registerCLIRoutes() {
 	// (/api/cli/) from the identity routes above (/auth/cli/), which must not
 	// move now that CLIs depend on them.
 	s.mux.HandleFunc("GET /api/cli/apps", s.handleAPIApps)
+	// The literal `new` mirrors the browser door (/a/{sqid}/apps/new); no
+	// bare POST .../{app} route exists to collide with, and the mux prefers
+	// the literal if one ever does.
+	s.mux.HandleFunc("POST /api/cli/apps/{account}/new", s.handleAPICreateApp)
 	s.mux.HandleFunc("GET /api/cli/apps/{account}/{app}/channels", s.handleAPIChannels)
 	s.mux.HandleFunc("POST /api/cli/apps/{account}/{app}/promote", s.handleAPIPromote)
 	s.mux.HandleFunc("POST /api/cli/apps/{account}/{app}/rollback", s.handleAPIRollback)
