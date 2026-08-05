@@ -1,0 +1,420 @@
+package edge
+
+import (
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"errors"
+	"math/big"
+	"reflect"
+	"testing"
+	"time"
+
+	"golang.org/x/crypto/acme/autocert"
+
+	"github.com/carlosframework/platform/internal/registry"
+)
+
+// selfSignedWildcard mints a throwaway *.parent cert valid for the given
+// window — enough for matching/renewal/PEM tests, no ACME involved.
+func selfSignedWildcard(t *testing.T, parent string, notAfter time.Time) (*tls.Certificate, *ecdsa.PrivateKey) {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: "*." + parent},
+		DNSNames:     []string{"*." + parent},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     notAfter,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leaf, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key, Leaf: leaf}, key
+}
+
+func TestParentsFor(t *testing.T) {
+	hosts := []string{
+		"kass.abs.oncarlos.com",        // app host → parent abs.oncarlos.com
+		"blog.abs.oncarlos.com",        // same parent, deduped
+		"echo.bab.oncarlos.com",        // second account
+		"canary.kass.abs.oncarlos.com", // canary depth → no wildcard parent
+		"oncarlos.com",                 // apex → skipped
+		"console.example.com",          // foreign domain → skipped
+		"UPPER.CASE.ONCARLOS.COM",      // case-normalized → case.oncarlos.com
+	}
+	got := parentsFor([]string{"go.tito.io"}, "oncarlos.com", hosts)
+	want := []string{"abs.oncarlos.com", "bab.oncarlos.com", "case.oncarlos.com", "go.tito.io"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("parentsFor = %v, want %v", got, want)
+	}
+	// No apps domain → static only.
+	if got := parentsFor([]string{"go.tito.io"}, "", hosts); !reflect.DeepEqual(got, []string{"go.tito.io"}) {
+		t.Fatalf("static only = %v", got)
+	}
+	// Nothing at all.
+	if got := parentsFor(nil, "", nil); got != nil {
+		t.Fatalf("empty = %v, want nil", got)
+	}
+}
+
+func TestCertForMatchesExactlyOneLabel(t *testing.T) {
+	w := newWildcardManager([]string{"go.tito.io"}, "oncarlos.com",
+		func() []string { return []string{"kass.abs.oncarlos.com"} },
+		autocert.DirCache(t.TempDir()), nil)
+	w.refresh()
+	cert, _ := selfSignedWildcard(t, "abs.oncarlos.com", time.Now().Add(60*24*time.Hour))
+	w.mu.Lock()
+	w.certs["abs.oncarlos.com"] = cert
+	w.mu.Unlock()
+
+	cases := []struct {
+		sni  string
+		want bool
+	}{
+		{"kass.abs.oncarlos.com", true},  // exactly one label under parent
+		{"NEW.abs.oncarlos.com.", true},  // never-deployed name, case+dot normalized: instant
+		{"abs.oncarlos.com", false},      // the parent itself (wildcard doesn't cover apex)
+		{"x.y.abs.oncarlos.com", false},  // two labels deep
+		{"kass.bab.oncarlos.com", false}, // parent without a loaded cert (bab not in parents)
+		{"slug.go.tito.io", false},       // static parent present but no cert loaded yet
+	}
+	for _, c := range cases {
+		if got := w.certFor(c.sni) != nil; got != c.want {
+			t.Errorf("certFor(%q) served=%v, want %v", c.sni, got, c.want)
+		}
+	}
+
+	// An expired wildcard is never served — fall back to per-host issuance.
+	expired, _ := selfSignedWildcard(t, "abs.oncarlos.com", time.Now().Add(-time.Hour))
+	w.mu.Lock()
+	w.certs["abs.oncarlos.com"] = expired
+	w.mu.Unlock()
+	if w.certFor("kass.abs.oncarlos.com") != nil {
+		t.Fatal("expired wildcard was served")
+	}
+}
+
+func TestWildcardPEMRoundTripAndRenewDecision(t *testing.T) {
+	cert, key := selfSignedWildcard(t, "abs.oncarlos.com", time.Now().Add(60*24*time.Hour))
+	raw, err := encodeWildcardPEM(cert, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	back, err := parseWildcardPEM(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !back.Leaf.NotAfter.Equal(cert.Leaf.NotAfter) {
+		t.Fatalf("roundtrip NotAfter = %v, want %v", back.Leaf.NotAfter, cert.Leaf.NotAfter)
+	}
+	if _, err := parseWildcardPEM([]byte("junk")); err == nil {
+		t.Fatal("parseWildcardPEM(junk): want error")
+	}
+
+	w := newWildcardManager(nil, "oncarlos.com", func() []string { return nil }, autocert.DirCache(t.TempDir()), nil)
+	if !w.needsObtain("abs.oncarlos.com", time.Now()) {
+		t.Fatal("no cert loaded: needsObtain should be true")
+	}
+	w.mu.Lock()
+	w.certs["abs.oncarlos.com"] = cert
+	w.mu.Unlock()
+	if w.needsObtain("abs.oncarlos.com", time.Now()) {
+		t.Fatal("60 days left: needsObtain should be false")
+	}
+	if !w.needsObtain("abs.oncarlos.com", cert.Leaf.NotAfter.Add(-15*24*time.Hour)) {
+		t.Fatal("15 days left (<30): needsObtain should be true")
+	}
+}
+
+func TestLoadCachedAndRefreshWake(t *testing.T) {
+	dir := t.TempDir()
+	cache := autocert.DirCache(dir)
+	cert, key := selfSignedWildcard(t, "abs.oncarlos.com", time.Now().Add(60*24*time.Hour))
+	raw, err := encodeWildcardPEM(cert, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cache.Put(context.Background(), wildcardPEMKey("abs.oncarlos.com"), raw); err != nil {
+		t.Fatal(err)
+	}
+
+	w := newWildcardManager(nil, "oncarlos.com",
+		func() []string { return []string{"kass.abs.oncarlos.com"} }, cache, nil)
+	if !w.loadCached(context.Background(), "abs.oncarlos.com") {
+		t.Fatal("loadCached: want true for cached parent")
+	}
+	if w.loadCached(context.Background(), "bab.oncarlos.com") {
+		t.Fatal("loadCached: want false for uncached parent")
+	}
+
+	// refresh derives the parent and, since its cert is already loaded and
+	// fresh, does NOT wake the run loop; a parent with no cert does.
+	w.refresh()
+	select {
+	case <-w.wake:
+		t.Fatal("refresh with fresh cert should not wake")
+	default:
+	}
+	w2 := newWildcardManager(nil, "oncarlos.com",
+		func() []string { return []string{"kass.abs.oncarlos.com"} }, autocert.DirCache(t.TempDir()), nil)
+	w2.refresh()
+	select {
+	case <-w2.wake:
+	default:
+		t.Fatal("refresh with missing cert should wake the run loop")
+	}
+}
+
+func TestLoadCachedRejectsWrongCoverage(t *testing.T) {
+	// (a) a cert valid for the WRONG parent, stashed under abs.oncarlos.com's
+	// key — loadCached must refuse it and store nothing.
+	wrongParent, wrongParentKey := selfSignedWildcard(t, "bab.oncarlos.com", time.Now().Add(60*24*time.Hour))
+	rawWrongParent, err := encodeWildcardPEM(wrongParent, wrongParentKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cache := autocert.DirCache(t.TempDir())
+	if err := cache.Put(context.Background(), wildcardPEMKey("abs.oncarlos.com"), rawWrongParent); err != nil {
+		t.Fatal(err)
+	}
+	w := newWildcardManager(nil, "oncarlos.com", func() []string { return nil }, cache, nil)
+	if w.loadCached(context.Background(), "abs.oncarlos.com") {
+		t.Fatal("loadCached: want false for cert covering the wrong parent")
+	}
+	w.mu.Lock()
+	_, stored := w.certs["abs.oncarlos.com"]
+	w.mu.Unlock()
+	if stored {
+		t.Fatal("loadCached: must not store a cert that doesn't cover the parent")
+	}
+
+	// (b) a cert whose stored key does NOT match the leaf's public key.
+	cert, _ := selfSignedWildcard(t, "abs.oncarlos.com", time.Now().Add(60*24*time.Hour))
+	otherKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawMismatch, err := encodeWildcardPEM(cert, otherKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cache2 := autocert.DirCache(t.TempDir())
+	if err := cache2.Put(context.Background(), wildcardPEMKey("abs.oncarlos.com"), rawMismatch); err != nil {
+		t.Fatal(err)
+	}
+	w2 := newWildcardManager(nil, "oncarlos.com", func() []string { return nil }, cache2, nil)
+	if w2.loadCached(context.Background(), "abs.oncarlos.com") {
+		t.Fatal("loadCached: want false for key/leaf mismatch")
+	}
+	w2.mu.Lock()
+	_, stored2 := w2.certs["abs.oncarlos.com"]
+	w2.mu.Unlock()
+	if stored2 {
+		t.Fatal("loadCached: must not store a cert whose key doesn't match its leaf")
+	}
+}
+
+// fakeDNS records present/cleanup calls — the seam obtain talks through.
+type fakeDNS struct {
+	presented []string // fqdn|value
+	cleaned   []string // fqdn
+	failWith  error
+}
+
+func (f *fakeDNS) present(_ context.Context, fqdn, value string) (func(context.Context) error, error) {
+	if f.failWith != nil {
+		return nil, f.failWith
+	}
+	f.presented = append(f.presented, fqdn+"|"+value)
+	return func(context.Context) error {
+		f.cleaned = append(f.cleaned, fqdn)
+		return nil
+	}, nil
+}
+
+func TestWildcardAccountKeyStableAcrossManagers(t *testing.T) {
+	dir := t.TempDir()
+	cache := autocert.DirCache(dir)
+	w1 := newWildcardManager(nil, "oncarlos.com", func() []string { return nil }, cache, &fakeDNS{})
+	k1, err := w1.accountKey(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	w2 := newWildcardManager(nil, "oncarlos.com", func() []string { return nil }, cache, &fakeDNS{})
+	k2, err := w2.accountKey(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !k1.Equal(k2) {
+		t.Fatal("account key not stable across managers sharing a cache")
+	}
+}
+
+// A cache backend fault must NOT mint a fresh ACME account — only a genuine
+// miss does (a fault treated as a miss would register a new account per
+// hiccup).
+type faultyCache struct{ autocert.Cache }
+
+func (f faultyCache) Get(context.Context, string) ([]byte, error) {
+	return nil, errors.New("backend down")
+}
+
+func TestAccountKeyBackendFaultDoesNotMint(t *testing.T) {
+	w := newWildcardManager(nil, "oncarlos.com", func() []string { return nil },
+		faultyCache{autocert.DirCache(t.TempDir())}, &fakeDNS{})
+	if _, err := w.accountKey(context.Background()); err == nil {
+		t.Fatal("backend fault: want error, got a (freshly minted) key")
+	}
+}
+
+// TestPerParentBackoff exercises the backoff bookkeeping directly (no live
+// ACME, no spinning run()'s loop): a parent whose nextAttempt is in the
+// future is skipped, a past nextAttempt clears the skip, and a success
+// (delete) clears the entry entirely.
+func TestPerParentBackoff(t *testing.T) {
+	w := newWildcardManager(nil, "oncarlos.com", func() []string { return nil },
+		autocert.DirCache(t.TempDir()), &fakeDNS{})
+
+	if w.backingOff("abs.oncarlos.com", time.Now()) {
+		t.Fatal("no nextAttempt recorded yet: backingOff should be false")
+	}
+
+	// Simulate the failure path: run() sets nextAttempt an hour out.
+	w.mu.Lock()
+	w.nextAttempt["abs.oncarlos.com"] = time.Now().Add(time.Hour)
+	w.mu.Unlock()
+	if !w.backingOff("abs.oncarlos.com", time.Now()) {
+		t.Fatal("nextAttempt an hour in the future: backingOff should be true")
+	}
+
+	// Once the window has passed, the same entry no longer backs off.
+	w.mu.Lock()
+	w.nextAttempt["abs.oncarlos.com"] = time.Now().Add(-time.Minute)
+	w.mu.Unlock()
+	if w.backingOff("abs.oncarlos.com", time.Now()) {
+		t.Fatal("nextAttempt in the past: backingOff should be false")
+	}
+
+	// Simulate the success path: run() deletes the entry outright.
+	w.mu.Lock()
+	w.nextAttempt["abs.oncarlos.com"] = time.Now().Add(time.Hour)
+	delete(w.nextAttempt, "abs.oncarlos.com")
+	w.mu.Unlock()
+	if w.backingOff("abs.oncarlos.com", time.Now()) {
+		t.Fatal("nextAttempt deleted on success: backingOff should be false")
+	}
+}
+
+func TestWrappedGetCertificateFallsThrough(t *testing.T) {
+	w := newWildcardManager(nil, "oncarlos.com",
+		func() []string { return []string{"kass.abs.oncarlos.com"} },
+		autocert.DirCache(t.TempDir()), &fakeDNS{})
+	w.refresh()
+	cert, _ := selfSignedWildcard(t, "abs.oncarlos.com", time.Now().Add(60*24*time.Hour))
+	w.mu.Lock()
+	w.certs["abs.oncarlos.com"] = cert
+	w.mu.Unlock()
+
+	fallbackHit := ""
+	inner := func(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
+		fallbackHit = hello.ServerName
+		return nil, errors.New("inner path")
+	}
+	wrapped := wrapGetCertificate(w, inner)
+
+	got, err := wrapped(&tls.ClientHelloInfo{ServerName: "new.abs.oncarlos.com"})
+	if err != nil || got != cert {
+		t.Fatalf("covered name: got (%v, %v), want the wildcard", got, err)
+	}
+	if fallbackHit != "" {
+		t.Fatalf("covered name reached the inner path (%q)", fallbackHit)
+	}
+	if _, err := wrapped(&tls.ClientHelloInfo{ServerName: "custom.example.com"}); err == nil || fallbackHit != "custom.example.com" {
+		t.Fatalf("uncovered name must fall through to inner; fallbackHit=%q err=%v", fallbackHit, err)
+	}
+
+	// A tls-alpn-01 validation ClientHello for a COVERED name must still
+	// reach autocert's challenge cert, not the wildcard — otherwise that
+	// validation fails every time.
+	fallbackHit = ""
+	if _, err := wrapped(&tls.ClientHelloInfo{ServerName: "new.abs.oncarlos.com", SupportedProtos: []string{"acme-tls/1"}}); err == nil || fallbackHit != "new.abs.oncarlos.com" {
+		t.Fatalf("tls-alpn-01 hello for covered name must reach inner; fallbackHit=%q err=%v", fallbackHit, err)
+	}
+}
+
+func TestNewWildcardFromEnv(t *testing.T) {
+	e := &Edge{}
+	e.upstreams.Store(&map[string]upstream{})
+	cache := autocert.DirCache(t.TempDir())
+
+	t.Setenv("CARLOS_WILDCARD_DOMAINS", "")
+	t.Setenv("PLATFORM_APPS_DOMAIN", "")
+	t.Setenv("CARLOS_DNS_PROVIDER", "")
+	t.Setenv("CARLOS_DNSIMPLE_TOKEN", "")
+	if w := newWildcardFromEnv(e, cache); w != nil {
+		t.Fatal("nothing configured: want nil (per-host only, the historical default)")
+	}
+	// Domains but no provider → off (logged), never a broken half-config.
+	t.Setenv("CARLOS_WILDCARD_DOMAINS", "go.tito.io")
+	if w := newWildcardFromEnv(e, cache); w != nil {
+		t.Fatal("domains without provider: want nil")
+	}
+	t.Setenv("CARLOS_DNSIMPLE_TOKEN", "tok")
+	w := newWildcardFromEnv(e, cache)
+	if w == nil {
+		t.Fatal("configured: want a manager")
+	}
+	if !reflect.DeepEqual(w.staticDomains, []string{"go.tito.io"}) {
+		t.Fatalf("staticDomains = %v", w.staticDomains)
+	}
+}
+
+func TestOnReloadHookFires(t *testing.T) {
+	reg := openReg(t) // edge_test.go's existing registry fixture
+	e, err := New(reg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fired := 0
+	e.OnReload(func() { fired++ })
+	if err := e.Reload(); err != nil {
+		t.Fatal(err)
+	}
+	if fired != 1 {
+		t.Fatalf("hook fired %d times, want 1", fired)
+	}
+}
+
+// TestCurrentHostsPlatformOnly guards the wildcard-safety filter: only
+// PLATFORM-minted routes (Platform==true) contribute to currentHosts, since
+// parentsFor derives wildcard parents from that list. A custom domain
+// shaped like <x>.<y>.<apps-domain> that somehow landed in the route table
+// (Platform==false) must never mint a wildcard parent and burn an ACME
+// issuance for it — only the routes the domains-reconcile pass itself
+// minted are trusted for that.
+func TestCurrentHostsPlatformOnly(t *testing.T) {
+	e := &Edge{}
+	e.upstreams.Store(&map[string]upstream{
+		"app.acct.oncarlos.com":   {route: registry.Route{Host: "app.acct.oncarlos.com", Platform: true}},
+		"custom.example.com":      {route: registry.Route{Host: "custom.example.com", Platform: false}},
+		"evil.acct2.oncarlos.com": {route: registry.Route{Host: "evil.acct2.oncarlos.com", Platform: false}},
+	})
+	got := e.currentHosts()
+	want := []string{"app.acct.oncarlos.com"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("currentHosts = %v, want %v", got, want)
+	}
+}

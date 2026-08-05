@@ -433,7 +433,7 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 	// --- 5. TLS health --------------------------------------------------------
 	if cfg.AcmeDir != "" {
 		for _, rt := range routes {
-			at := certExpiry(filepath.Join(cfg.AcmeDir, rt.Host))
+			at := hostCertExpiry(cfg.AcmeDir, rt.Host, cfg.AppsDomain)
 			if err := reg.SetCertExpiresAt(rt.Host, at); err != nil {
 				log.Printf("domains: stamp cert expiry on %s: %v", rt.Host, err)
 			}
@@ -671,6 +671,50 @@ func mintedRoute(host, app, account string, src registry.Route) registry.Route {
 		rt.Channel = src.Channel
 	}
 	return rt
+}
+
+// wildcardParent returns the parent domain whose per-account wildcard cert
+// would cover host — host exactly two labels under appsDomain
+// (<app>.<acct>.<appsDomain>) → <acct>.<appsDomain> — or "" when no wildcard
+// could cover it (canary depth, a parent apex, a foreign domain, no apps
+// domain configured).
+func wildcardParent(host, appsDomain string) string {
+	if appsDomain == "" {
+		return ""
+	}
+	suffix := "." + strings.ToLower(appsDomain)
+	rest, ok := strings.CutSuffix(strings.ToLower(host), suffix)
+	if !ok {
+		return ""
+	}
+	if labels := strings.Split(rest, "."); len(labels) == 2 {
+		return labels[1] + suffix
+	}
+	return ""
+}
+
+// hostCertExpiry resolves host's cert expiry from the acme cache dir as the
+// LATER of the per-host autocert entry and the covering per-account
+// wildcard's PEM (wildcard-<parent>.pem). Two reasons a bare per-host lookup
+// isn't enough: a wildcard-covered host never gets a per-host entry at all
+// (without the wildcard fallback status would call it certless forever), and
+// a host GRANDFATHERED onto a per-host cert from before its wildcard existed
+// keeps that file on disk forever — autocert stops renewing it once the
+// wildcard starts serving the host, so the stale file's expiry would
+// shadow the wildcard's and status would cry "expiring" over a cert the edge
+// no longer serves. The edge always serves whichever cert is actually valid,
+// so the max of the two is the only truthful answer. 0 = unknown, never a
+// guess.
+func hostCertExpiry(acmeDir, host, appsDomain string) int64 {
+	perHost := certExpiry(filepath.Join(acmeDir, host))
+	wildcard := int64(0)
+	if parent := wildcardParent(host, appsDomain); parent != "" {
+		wildcard = certExpiry(filepath.Join(acmeDir, "wildcard-"+parent+".pem"))
+	}
+	if wildcard > perHost {
+		return wildcard
+	}
+	return perHost
 }
 
 // certExpiry reads the autocert DirCache entry at path (the PEM bundle

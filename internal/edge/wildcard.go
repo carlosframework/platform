@@ -1,0 +1,570 @@
+package edge
+
+// Wildcard TLS (ACME DNS-01) for instant app hostnames — the port of
+// Eleven's wildcard.go this file's TLS wiring always reserved space for
+// (spec: docs/superpowers/specs/2026-08-05-wildcard-certs-design.md).
+//
+// A TLS wildcard matches exactly one label, and app hosts are two labels
+// under the apps domain (<app>.<acct>.<apps-domain>), so there is no single
+// *.<apps-domain> cert. Instead one wildcard per PARENT:
+//
+//   - dynamic parents <acct>.<apps-domain>, derived from the live route
+//     table under PLATFORM_APPS_DOMAIN — a new account's first route starts
+//     issuance immediately, so every later app under it has working TLS the
+//     moment its route exists (and CT logs see the account, not app names);
+//   - static parents from CARLOS_WILDCARD_DOMAINS (tito: go.tito.io, whose
+//     instance hosts are one label deep).
+//
+// Canary hosts (<name>.<app>.<acct>.…, one label too deep) and custom
+// domains stay per-host HTTP-01. The wildcard only changes how a handshake
+// GETS a certificate: routing, HostPolicy and the :80 handler are
+// untouched, and every failure (DNS provider outage, ACME outage,
+// unreadable cache) degrades to exactly the per-host behaviour — never a
+// dead edge.
+
+import (
+	"bytes"
+	"context"
+	"crypto"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
+	"errors"
+	"fmt"
+	"log"
+	"net"
+	"os"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"golang.org/x/crypto/acme"
+	"golang.org/x/crypto/acme/autocert"
+)
+
+const letsEncryptDirectory = "https://acme-v02.api.letsencrypt.org/directory"
+
+// wildcardRenewBefore is how close to expiry we re-issue. LE certs live 90
+// days; renewing with 30 left tolerates a month of provider outage.
+const wildcardRenewBefore = 30 * 24 * time.Hour
+
+type wildcardManager struct {
+	// cache is the shared cert cache (certcache.go) — the same backend
+	// autocert uses for per-host certs, so a future pooled-edge S3 backend
+	// shares wildcards too. Keys: wildcardPEMKey / wildcardAccountKeyName.
+	cache     autocert.Cache
+	dns       dnsProvider
+	directory string
+
+	staticDomains []string
+	appsDomain    string
+	hosts         func() []string // live route hosts (Edge.currentHosts)
+
+	mu      sync.Mutex
+	parents []string // last computed parent set (sorted)
+	certs   map[string]*tls.Certificate
+
+	// nextAttempt holds a per-parent backoff floor: run() skips a parent
+	// until this time has passed. Set on obtain failure, cleared on success —
+	// keeps a wake (which fires on ANY parent lacking a usable cert) from
+	// retrying a persistently failing parent more than hourly (see run()).
+	nextAttempt map[string]time.Time
+
+	// wake nudges run() out of its 12h sleep when refresh() finds a parent
+	// with no usable cert (a new account's first route). Capacity 1: a wake
+	// is a level, not a count.
+	wake chan struct{}
+}
+
+func newWildcardManager(staticDomains []string, appsDomain string, hosts func() []string, cache autocert.Cache, dns dnsProvider) *wildcardManager {
+	return &wildcardManager{
+		cache:         cache,
+		dns:           dns,
+		directory:     envOr("CARLOS_ACME_DIRECTORY", letsEncryptDirectory),
+		staticDomains: staticDomains,
+		appsDomain:    strings.ToLower(strings.TrimSpace(appsDomain)),
+		hosts:         hosts,
+		certs:         map[string]*tls.Certificate{},
+		nextAttempt:   map[string]time.Time{},
+		wake:          make(chan struct{}, 1),
+	}
+}
+
+// parentsFor computes the wildcard parent set: the static domains plus
+// <acct>.<appsDomain> for every route host exactly two labels under
+// appsDomain (<app>.<acct>.<appsDomain>). Canary hosts (three labels), the
+// apex, and foreign domains contribute nothing. Sorted and deduped so the
+// set is deterministic for logs and tests.
+func parentsFor(static []string, appsDomain string, hosts []string) []string {
+	seen := map[string]bool{}
+	var out []string
+	add := func(p string) {
+		if !seen[p] {
+			seen[p] = true
+			out = append(out, p)
+		}
+	}
+	for _, d := range static {
+		add(strings.ToLower(d))
+	}
+	if appsDomain != "" {
+		suffix := "." + strings.ToLower(appsDomain)
+		for _, h := range hosts {
+			rest, ok := strings.CutSuffix(strings.ToLower(h), suffix)
+			if !ok {
+				continue
+			}
+			if labels := strings.Split(rest, "."); len(labels) == 2 {
+				add(labels[1] + suffix)
+			}
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// refresh recomputes the parent set from the live route table (called from
+// the reload hook on every route swap, and once at startup). If any parent
+// lacks a usable cert it wakes run() — that is what makes a NEW account's
+// wildcard start issuing the moment its first route lands, instead of on
+// the next 12h tick. A wake cannot bypass a failing parent's backoff: run()
+// still skips any parent whose nextAttempt hasn't passed, so a wake only
+// advances parents that aren't already backing off.
+func (w *wildcardManager) refresh() {
+	parents := parentsFor(w.staticDomains, w.appsDomain, w.hosts())
+	now := time.Now()
+	w.mu.Lock()
+	w.parents = parents
+	need := false
+	for _, p := range parents {
+		c := w.certs[p]
+		if c == nil || now.Add(wildcardRenewBefore).After(c.Leaf.NotAfter) {
+			need = true
+			break
+		}
+	}
+	w.mu.Unlock()
+	if need {
+		select {
+		case w.wake <- struct{}{}:
+		default:
+		}
+	}
+}
+
+// certFor returns the wildcard cert for serverName, or nil when the name
+// isn't exactly one label under a current parent (a wildcard doesn't cover
+// the apex or deeper levels) or no usable cert is loaded — nil sends the
+// handshake to the per-host autocert path.
+func (w *wildcardManager) certFor(serverName string) *tls.Certificate {
+	sn := strings.ToLower(strings.TrimSuffix(serverName, "."))
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	for _, p := range w.parents {
+		sub, ok := strings.CutSuffix(sn, "."+p)
+		if !ok || sub == "" || strings.Contains(sub, ".") {
+			continue
+		}
+		cert := w.certs[p]
+		if cert == nil || time.Now().After(cert.Leaf.NotAfter) {
+			// Never serve a dead cert: a wildcard whose renewal has been
+			// broken past its actual expiry falls back to per-host issuance
+			// (the pre-wildcard behaviour) instead of hard-failing every
+			// handshake under the parent.
+			return nil
+		}
+		return cert
+	}
+	return nil
+}
+
+func (w *wildcardManager) needsObtain(parent string, now time.Time) bool {
+	w.mu.Lock()
+	cert := w.certs[parent]
+	w.mu.Unlock()
+	return cert == nil || now.Add(wildcardRenewBefore).After(cert.Leaf.NotAfter)
+}
+
+// backingOff reports whether parent is still inside its post-failure backoff
+// window — run() skips it until nextAttempt passes, so a wake (which fires
+// on ANY parent lacking a usable cert) can't retry a persistently failing
+// parent more than hourly.
+func (w *wildcardManager) backingOff(parent string, now time.Time) bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	next, ok := w.nextAttempt[parent]
+	return ok && now.Before(next)
+}
+
+// loadCached pulls parent's wildcard from the cert cache into memory,
+// reporting whether a parseable cert was loaded. Called by run() before any
+// obtain attempt, which covers both startup (certs an earlier process
+// obtained) and a pooled-edge future (certs a sibling box obtained).
+func (w *wildcardManager) loadCached(ctx context.Context, parent string) bool {
+	raw, err := w.cache.Get(ctx, wildcardPEMKey(parent))
+	if errors.Is(err, autocert.ErrCacheMiss) {
+		return false
+	}
+	if err == nil {
+		var cert *tls.Certificate
+		if cert, err = parseWildcardPEM(raw); err == nil {
+			if !coversParent(cert, parent) {
+				err = errors.New("cached cert does not cover parent or key mismatch")
+			} else {
+				w.mu.Lock()
+				w.certs[parent] = cert
+				w.mu.Unlock()
+				log.Printf("edge: wildcard *.%s loaded from cache (valid until %s)", parent, cert.Leaf.NotAfter.Format(time.RFC3339))
+				return true
+			}
+		}
+	}
+	log.Printf("edge: wildcard *.%s: cached cert unreadable (%v) — will re-obtain", parent, err)
+	return false
+}
+
+// coversParent reports whether cert is usable as *.<parent>: the leaf must
+// name a one-label host under parent and the private key must match the
+// leaf. A cached entry failing this is treated as unreadable — served
+// certs must never be worse than no cert (per-host issuance covers).
+func coversParent(cert *tls.Certificate, parent string) bool {
+	if cert.Leaf == nil || cert.Leaf.VerifyHostname("acme-probe."+parent) != nil {
+		return false
+	}
+	priv, ok := cert.PrivateKey.(interface{ Public() crypto.PublicKey })
+	if !ok {
+		return false
+	}
+	pub, ok := priv.Public().(interface{ Equal(crypto.PublicKey) bool })
+	return ok && pub.Equal(cert.Leaf.PublicKey)
+}
+
+// wildcardPEMKey is the cache key for a parent's wildcard cert+key PEM —
+// Eleven's file name, so a dir cache written by that lineage reads with no
+// migration, and the keys sit additively beside autocert's per-host entries.
+func wildcardPEMKey(domain string) string {
+	return "wildcard-" + domain + ".pem"
+}
+
+// ---- PEM encode/parse (key + chain in one blob; the cert cache owns
+// placement, permissions, and write atomicity) -------------------------------
+
+func encodeWildcardPEM(cert *tls.Certificate, key *ecdsa.PrivateKey) ([]byte, error) {
+	var buf bytes.Buffer
+	der, err := x509.MarshalECPrivateKey(key)
+	if err != nil {
+		return nil, err
+	}
+	if err := pem.Encode(&buf, &pem.Block{Type: "EC PRIVATE KEY", Bytes: der}); err != nil {
+		return nil, err
+	}
+	for _, c := range cert.Certificate {
+		if err := pem.Encode(&buf, &pem.Block{Type: "CERTIFICATE", Bytes: c}); err != nil {
+			return nil, err
+		}
+	}
+	return buf.Bytes(), nil
+}
+
+func parseWildcardPEM(raw []byte) (*tls.Certificate, error) {
+	cert := &tls.Certificate{}
+	for {
+		var block *pem.Block
+		block, raw = pem.Decode(raw)
+		if block == nil {
+			break
+		}
+		switch block.Type {
+		case "EC PRIVATE KEY":
+			key, err := x509.ParseECPrivateKey(block.Bytes)
+			if err != nil {
+				return nil, err
+			}
+			cert.PrivateKey = key
+		case "CERTIFICATE":
+			cert.Certificate = append(cert.Certificate, block.Bytes)
+		}
+	}
+	if cert.PrivateKey == nil || len(cert.Certificate) == 0 {
+		return nil, errors.New("missing key or certificate in PEM")
+	}
+	leaf, err := x509.ParseCertificate(cert.Certificate[0])
+	if err != nil {
+		return nil, err
+	}
+	cert.Leaf = leaf
+	return cert, nil
+}
+
+// run keeps the wildcard certs current: an immediate pass at startup (first
+// issuance / cache load), then every 12h, dropping to hourly retries after a
+// failure — and refresh() wakes it early when a route swap surfaces a parent
+// with no usable cert (a new account).
+func (w *wildcardManager) run() {
+	for {
+		delay := 12 * time.Hour
+		w.mu.Lock()
+		parents := append([]string(nil), w.parents...)
+		w.mu.Unlock()
+		for _, p := range parents {
+			if !w.needsObtain(p, time.Now()) {
+				continue
+			}
+			if w.backingOff(p, time.Now()) {
+				// A wake (fired because some OTHER parent needs a cert) does
+				// not shorten this parent's own hourly retry.
+				continue
+			}
+			// Another process (or pool sibling) may have obtained it already.
+			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+			w.loadCached(ctx, p)
+			cancel()
+			if !w.needsObtain(p, time.Now()) {
+				continue
+			}
+			ctx, cancel = context.WithTimeout(context.Background(), 10*time.Minute)
+			err := w.obtain(ctx, p)
+			cancel()
+			if err != nil {
+				log.Printf("edge: wildcard *.%s: %v — per-host issuance keeps covering; retrying in 1h", p, err)
+				delay = time.Hour
+				w.mu.Lock()
+				w.nextAttempt[p] = time.Now().Add(time.Hour)
+				w.mu.Unlock()
+				continue
+			}
+			w.mu.Lock()
+			delete(w.nextAttempt, p)
+			cert := w.certs[p]
+			w.mu.Unlock()
+			log.Printf("edge: wildcard *.%s obtained (valid until %s)", p, cert.Leaf.NotAfter.Format(time.RFC3339))
+		}
+		select {
+		case <-time.After(delay):
+		case <-w.wake:
+		}
+	}
+}
+
+// obtain runs one full ACME DNS-01 issuance for *.parent and swaps the
+// result in.
+func (w *wildcardManager) obtain(ctx context.Context, parent string) error {
+	acctKey, err := w.accountKey(ctx)
+	if err != nil {
+		return fmt.Errorf("account key: %v", err)
+	}
+	client := &acme.Client{Key: acctKey, DirectoryURL: w.directory}
+	if _, err := client.Register(ctx, &acme.Account{}, acme.AcceptTOS); err != nil && err != acme.ErrAccountAlreadyExists {
+		return fmt.Errorf("acme register: %v", err)
+	}
+
+	order, err := client.AuthorizeOrder(ctx, []acme.AuthzID{{Type: "dns", Value: "*." + parent}})
+	if err != nil {
+		return fmt.Errorf("authorize order: %v", err)
+	}
+	for _, zurl := range order.AuthzURLs {
+		if err := w.solveDNS01(ctx, client, parent, zurl); err != nil {
+			return err
+		}
+	}
+
+	certKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return err
+	}
+	csr, err := x509.CreateCertificateRequest(rand.Reader, &x509.CertificateRequest{
+		Subject:  pkix.Name{CommonName: "*." + parent},
+		DNSNames: []string{"*." + parent},
+	}, certKey)
+	if err != nil {
+		return fmt.Errorf("csr: %v", err)
+	}
+	ders, _, err := client.CreateOrderCert(ctx, order.FinalizeURL, csr, true)
+	if err != nil {
+		return fmt.Errorf("finalize: %v", err)
+	}
+	leaf, err := x509.ParseCertificate(ders[0])
+	if err != nil {
+		return fmt.Errorf("parse issued cert: %v", err)
+	}
+	cert := &tls.Certificate{Certificate: ders, PrivateKey: certKey, Leaf: leaf}
+	// Paranoia: never store what certFor would refuse to serve.
+	if !coversParent(cert, parent) {
+		return fmt.Errorf("issued cert does not cover *.%s", parent)
+	}
+	raw, err := encodeWildcardPEM(cert, certKey)
+	if err != nil {
+		return fmt.Errorf("encode: %v", err)
+	}
+	if err := w.cache.Put(ctx, wildcardPEMKey(parent), raw); err != nil {
+		return fmt.Errorf("persist: %v", err)
+	}
+	w.mu.Lock()
+	w.certs[parent] = cert
+	w.mu.Unlock()
+	return nil
+}
+
+// solveDNS01 answers one authorization: publish the challenge TXT record,
+// wait for the CA to see it, and always clean the record up afterwards.
+func (w *wildcardManager) solveDNS01(ctx context.Context, client *acme.Client, parent, authzURL string) (retErr error) {
+	authz, err := client.GetAuthorization(ctx, authzURL)
+	if err != nil {
+		return fmt.Errorf("get authorization: %v", err)
+	}
+	if authz.Status == acme.StatusValid {
+		return nil // a recent order already proved this name
+	}
+	// On failure, deactivate the pending authorization rather than abandoning
+	// it — pending authzs count against LE's per-account cap (autocert does
+	// the same "to reduce rate limit quotas"). Best-effort on a fresh context.
+	defer func() {
+		if retErr == nil || authz.Status != acme.StatusPending {
+			return
+		}
+		dctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		if err := client.RevokeAuthorization(dctx, authz.URI); err != nil {
+			log.Printf("edge: wildcard *.%s: deactivate abandoned authorization: %v", parent, err)
+		}
+	}()
+	var chal *acme.Challenge
+	for _, c := range authz.Challenges {
+		if c.Type == "dns-01" {
+			chal = c
+			break
+		}
+	}
+	if chal == nil {
+		return errors.New("CA offered no dns-01 challenge")
+	}
+	txt, err := client.DNS01ChallengeRecord(chal.Token)
+	if err != nil {
+		return err
+	}
+
+	challengeFQDN := "_acme-challenge." + parent
+	cleanup, err := w.dns.present(ctx, challengeFQDN, txt)
+	if err != nil {
+		return fmt.Errorf("publish challenge TXT: %v", err)
+	}
+	// Clean up with a fresh context: the record must not outlive the attempt
+	// even when ctx is already dead (stale challenge TXTs break the NEXT run).
+	defer func() {
+		cctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		if err := cleanup(cctx); err != nil {
+			log.Printf("edge: wildcard *.%s: cleanup of challenge TXT failed: %v", parent, err)
+		}
+	}()
+
+	// Best-effort: give the record a moment to reach the authoritative NS
+	// before telling the CA to look. Proceed on timeout — the CA does its own
+	// retries, and a hard failure just comes back through the retry loop.
+	waitForTXT(ctx, challengeFQDN, txt, time.Minute)
+
+	if _, err := client.Accept(ctx, chal); err != nil {
+		return fmt.Errorf("accept challenge: %v", err)
+	}
+	if _, err := client.WaitAuthorization(ctx, authz.URI); err != nil {
+		return fmt.Errorf("authorization: %v", err)
+	}
+	return nil
+}
+
+// wildcardAccountKeyName is the ACME account key's cache key — Eleven's file
+// name, for the same no-migration reason as wildcardPEMKey.
+const wildcardAccountKeyName = "wildcard-account.key"
+
+// accountKey loads (or mints) the ACME account key. Separate from autocert's
+// account on purpose: this flow manages its own registration lifecycle.
+func (w *wildcardManager) accountKey(ctx context.Context) (*ecdsa.PrivateKey, error) {
+	raw, err := w.cache.Get(ctx, wildcardAccountKeyName)
+	if err == nil {
+		block, _ := pem.Decode(raw)
+		if block == nil {
+			return nil, fmt.Errorf("%s: not PEM", wildcardAccountKeyName)
+		}
+		return x509.ParseECPrivateKey(block.Bytes)
+	}
+	if !errors.Is(err, autocert.ErrCacheMiss) {
+		// Only a genuine miss mints a key: treating a backend fault as "no
+		// key yet" would register a fresh ACME account on every hiccup. Fail
+		// and let obtain()'s hourly retry come back around.
+		return nil, err
+	}
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return nil, err
+	}
+	der, err := x509.MarshalECPrivateKey(key)
+	if err != nil {
+		return nil, err
+	}
+	// Crash-safety (temp + rename, 0600) is the cache backend's contract —
+	// the dir backend inherits it from autocert.DirCache.
+	raw = pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: der})
+	if err := w.cache.Put(ctx, wildcardAccountKeyName, raw); err != nil {
+		return nil, err
+	}
+	return key, nil
+}
+
+// newWildcardFromEnv builds the manager from the environment, or returns nil
+// when wildcards are off: no CARLOS_WILDCARD_DOMAINS and no
+// PLATFORM_APPS_DOMAIN (nothing to cover — silent, the historical default),
+// or no DNS provider configured (logged: half a config deserves a reason in
+// the journal). nil means RunWithActivator wires nothing and the edge
+// behaves exactly as before this feature existed.
+func newWildcardFromEnv(e *Edge, cache autocert.Cache) *wildcardManager {
+	static := splitDomains(os.Getenv("CARLOS_WILDCARD_DOMAINS"))
+	appsDomain := strings.ToLower(strings.TrimSpace(os.Getenv("PLATFORM_APPS_DOMAIN")))
+	if len(static) == 0 && appsDomain == "" {
+		return nil
+	}
+	dns, reason := dnsProviderFromEnv()
+	if dns == nil {
+		log.Printf("edge: wildcard certs off (%s) — per-host issuance continues", reason)
+		return nil
+	}
+	return newWildcardManager(static, appsDomain, e.currentHosts, cache, dns)
+}
+
+// wrapGetCertificate serves the wildcard for covered names and hands
+// everything else to inner (autocert's per-host path) — split out so the
+// fall-through contract is testable without a TLS listener.
+func wrapGetCertificate(w *wildcardManager, inner func(*tls.ClientHelloInfo) (*tls.Certificate, error)) func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
+	return func(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
+		// A tls-alpn-01 validation handshake must reach autocert's challenge
+		// cert, never the wildcard — the CA is probing the per-host order the
+		// inner path holds.
+		if len(hello.SupportedProtos) == 1 && hello.SupportedProtos[0] == acme.ALPNProto {
+			return inner(hello)
+		}
+		if c := w.certFor(hello.ServerName); c != nil {
+			return c, nil
+		}
+		return inner(hello)
+	}
+}
+
+// waitForTXT polls DNS until name resolves to a TXT containing value, or the
+// deadline passes (best-effort — see caller).
+func waitForTXT(ctx context.Context, name, value string, timeout time.Duration) {
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) && ctx.Err() == nil {
+		if txts, err := net.DefaultResolver.LookupTXT(ctx, name); err == nil {
+			for _, t := range txts {
+				if t == value {
+					return
+				}
+			}
+		}
+		time.Sleep(3 * time.Second)
+	}
+}

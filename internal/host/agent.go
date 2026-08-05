@@ -56,6 +56,13 @@
 //     platform domains minted, no bucket manifests read, no health stamps —
 //     zero behavior change, same litestream-convention gate as the loops
 //     above.
+//   - CARLOS_WILDCARD_DOMAINS — comma list of static wildcard-cert parent
+//     domains for the edge (tito: go.tito.io); per-account parents under
+//     PLATFORM_APPS_DOMAIN are derived automatically (edge wildcard.go)
+//   - CARLOS_DNS_PROVIDER / CARLOS_DNSIMPLE_TOKEN — DNS-01 backend for
+//     wildcard certs: unset/dnsimple needs the token (SSM → unit env),
+//     route53 rides the box IAM role; nothing set = wildcards off,
+//     per-host HTTP-01 only
 //   - PLATFORM_EDGE_IPS — comma-separated edge IPs custom-domain DNS checks
 //     compare against. Default: this box's public IPv4 from IMDS
 //     (best-effort; if neither is knowable, DNS stamping stands down
