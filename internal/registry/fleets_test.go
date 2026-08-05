@@ -1,6 +1,17 @@
 package registry
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
+
+// Distinct, realistic-shape (64 lowercase hex) token hashes for tests —
+// AddFleetBox/SetFleetBoxToken now reject anything else.
+var (
+	tokenHashA = strings.Repeat("a", 64)
+	tokenHashB = strings.Repeat("b", 64)
+	tokenHashC = strings.Repeat("c", 64)
+)
 
 // TestFleetRoundTrips pins UpsertFleet/GetFleet/ListFleets against the exact
 // shape later tasks depend on (task-1-brief.md's Fleet struct).
@@ -44,7 +55,7 @@ func TestFleetBoxRoundTrips(t *testing.T) {
 	if err := reg.UpsertFleet(Fleet{Name: "acme", Account: "amadan", Bucket: "acme-data"}); err != nil {
 		t.Fatal(err)
 	}
-	want := FleetBox{Fleet: "acme", Label: "pi-1", TokenHash: "deadbeef", Status: "active", AddedAt: 1700000001}
+	want := FleetBox{Fleet: "acme", Label: "pi-1", TokenHash: tokenHashA, Status: "active", AddedAt: 1700000001}
 	if err := reg.AddFleetBox(want); err != nil {
 		t.Fatal(err)
 	}
@@ -57,12 +68,25 @@ func TestFleetBoxRoundTrips(t *testing.T) {
 	}
 }
 
+// TestAddFleetBoxRejectsUnknownFleet: no FK, so this is the only rail
+// against an orphan box — one authenticating a channel for a fleet with no
+// account/bucket record at all.
+func TestAddFleetBoxRejectsUnknownFleet(t *testing.T) {
+	reg := openTestRegistry(t)
+	if err := reg.AddFleetBox(FleetBox{Fleet: "ghost", Label: "pi-1", TokenHash: tokenHashA, Status: "active"}); err == nil {
+		t.Fatal("AddFleetBox against a never-upserted fleet: got nil error, want one")
+	}
+}
+
 // TestAddFleetBoxRejectsDuplicateActive is the brief's core invariant: two
 // boxes cannot hold the same (fleet, label) channel identity while both are
 // active.
 func TestAddFleetBoxRejectsDuplicateActive(t *testing.T) {
 	reg := openTestRegistry(t)
-	box := FleetBox{Fleet: "acme", Label: "pi-1", TokenHash: "hash1", Status: "active"}
+	if err := reg.UpsertFleet(Fleet{Name: "acme", Account: "amadan", Bucket: "acme-data"}); err != nil {
+		t.Fatal(err)
+	}
+	box := FleetBox{Fleet: "acme", Label: "pi-1", TokenHash: tokenHashA, Status: "active"}
 	if err := reg.AddFleetBox(box); err != nil {
 		t.Fatal(err)
 	}
@@ -76,14 +100,17 @@ func TestAddFleetBoxRejectsDuplicateActive(t *testing.T) {
 // a re-provisioned box takes.
 func TestAddFleetBoxReactivatesADetachedLabel(t *testing.T) {
 	reg := openTestRegistry(t)
-	box := FleetBox{Fleet: "acme", Label: "pi-1", TokenHash: "hash1", Status: "active"}
+	if err := reg.UpsertFleet(Fleet{Name: "acme", Account: "amadan", Bucket: "acme-data"}); err != nil {
+		t.Fatal(err)
+	}
+	box := FleetBox{Fleet: "acme", Label: "pi-1", TokenHash: tokenHashA, Status: "active"}
 	if err := reg.AddFleetBox(box); err != nil {
 		t.Fatal(err)
 	}
 	if err := reg.SetFleetBoxStatus("acme", "pi-1", "detached"); err != nil {
 		t.Fatal(err)
 	}
-	reAdd := FleetBox{Fleet: "acme", Label: "pi-1", TokenHash: "hash2", Status: "active"}
+	reAdd := FleetBox{Fleet: "acme", Label: "pi-1", TokenHash: tokenHashB, Status: "active"}
 	if err := reg.AddFleetBox(reAdd); err != nil {
 		t.Fatalf("AddFleetBox over a detached label: %v", err)
 	}
@@ -91,7 +118,7 @@ func TestAddFleetBoxReactivatesADetachedLabel(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(boxes) != 1 || boxes[0].TokenHash != "hash2" || boxes[0].Status != "active" {
+	if len(boxes) != 1 || boxes[0].TokenHash != tokenHashB || boxes[0].Status != "active" {
 		t.Fatalf("re-add over a detached label = %+v, want reactivated with the new token", boxes)
 	}
 }
@@ -100,10 +127,13 @@ func TestAddFleetBoxReactivatesADetachedLabel(t *testing.T) {
 // rely on: channel name "<fleet>/<label>" -> TokenHash, ACTIVE boxes only.
 func TestFleetChannelAuthOmitsDetachedBoxes(t *testing.T) {
 	reg := openTestRegistry(t)
-	if err := reg.AddFleetBox(FleetBox{Fleet: "acme", Label: "pi-1", TokenHash: "hash1", Status: "active"}); err != nil {
+	if err := reg.UpsertFleet(Fleet{Name: "acme", Account: "amadan", Bucket: "acme-data"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := reg.AddFleetBox(FleetBox{Fleet: "acme", Label: "pi-2", TokenHash: "hash2", Status: "active"}); err != nil {
+	if err := reg.AddFleetBox(FleetBox{Fleet: "acme", Label: "pi-1", TokenHash: tokenHashA, Status: "active"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.AddFleetBox(FleetBox{Fleet: "acme", Label: "pi-2", TokenHash: tokenHashB, Status: "active"}); err != nil {
 		t.Fatal(err)
 	}
 	if err := reg.SetFleetBoxStatus("acme", "pi-2", "detached"); err != nil {
@@ -116,14 +146,14 @@ func TestFleetChannelAuthOmitsDetachedBoxes(t *testing.T) {
 	if _, ok := auth["acme/pi-2"]; ok {
 		t.Fatalf("FleetChannelAuth included a detached box: %+v", auth)
 	}
-	if got, ok := auth["acme/pi-1"]; !ok || got != "hash1" {
+	if got, ok := auth["acme/pi-1"]; !ok || got != tokenHashA {
 		t.Fatalf("FleetChannelAuth missing/wrong entry for the active box: %+v", auth)
 	}
 }
 
 func TestSetFleetBoxTokenMissingRowErrors(t *testing.T) {
 	reg := openTestRegistry(t)
-	if err := reg.SetFleetBoxToken("acme", "nope", "hash"); err == nil {
+	if err := reg.SetFleetBoxToken("acme", "nope", tokenHashA); err == nil {
 		t.Fatal("SetFleetBoxToken on a missing row: got nil error, want one")
 	}
 }
@@ -142,17 +172,58 @@ func TestFleetWritersRejectInvalidNames(t *testing.T) {
 	if err := reg.UpsertFleet(Fleet{Name: "UPPER"}); err == nil {
 		t.Fatal("UpsertFleet({Name:UPPER}): got nil error, want one")
 	}
-	if err := reg.AddFleetBox(FleetBox{Fleet: "UPPER", Label: "pi-1"}); err == nil {
+	if err := reg.AddFleetBox(FleetBox{Fleet: "UPPER", Label: "pi-1", TokenHash: tokenHashA}); err == nil {
 		t.Fatal("AddFleetBox with an invalid fleet name: got nil error, want one")
 	}
-	if err := reg.AddFleetBox(FleetBox{Fleet: "acme", Label: "UPPER"}); err == nil {
+	if err := reg.AddFleetBox(FleetBox{Fleet: "acme", Label: "UPPER", TokenHash: tokenHashA}); err == nil {
 		t.Fatal("AddFleetBox with an invalid label: got nil error, want one")
 	}
-	if err := reg.SetFleetBoxToken("UPPER", "pi-1", "hash"); err == nil {
+	if err := reg.SetFleetBoxToken("UPPER", "pi-1", tokenHashA); err == nil {
 		t.Fatal("SetFleetBoxToken with an invalid fleet name: got nil error, want one")
 	}
 	if err := reg.SetFleetBoxStatus("acme", "UPPER", "detached"); err == nil {
 		t.Fatal("SetFleetBoxStatus with an invalid label: got nil error, want one")
+	}
+}
+
+// TestFleetBoxWritersRejectInvalidStatus: AddFleetBox and SetFleetBoxStatus
+// both reject a status outside {"active","detached"} — a typo'd status
+// would otherwise make a live box invisible to AddFleetBox's uniqueness
+// guard, which keys off status = 'active'.
+func TestFleetBoxWritersRejectInvalidStatus(t *testing.T) {
+	reg := openTestRegistry(t)
+	if err := reg.UpsertFleet(Fleet{Name: "acme", Account: "amadan", Bucket: "acme-data"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.AddFleetBox(FleetBox{Fleet: "acme", Label: "pi-1", TokenHash: tokenHashA, Status: "enabled"}); err == nil {
+		t.Fatal("AddFleetBox with status \"enabled\": got nil error, want one")
+	}
+	if err := reg.AddFleetBox(FleetBox{Fleet: "acme", Label: "pi-1", TokenHash: tokenHashA, Status: "active"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.SetFleetBoxStatus("acme", "pi-1", "enabled"); err == nil {
+		t.Fatal("SetFleetBoxStatus(\"enabled\"): got nil error, want one")
+	}
+}
+
+// TestFleetBoxWritersRejectInvalidTokenHash: AddFleetBox and
+// SetFleetBoxToken both require exactly 64 lowercase hex characters —
+// structurally enforcing "hashes only, never plaintext".
+func TestFleetBoxWritersRejectInvalidTokenHash(t *testing.T) {
+	reg := openTestRegistry(t)
+	if err := reg.UpsertFleet(Fleet{Name: "acme", Account: "amadan", Bucket: "acme-data"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range []string{"", "not-a-hash", strings.Repeat("a", 63), strings.Repeat("A", 64)} {
+		if err := reg.AddFleetBox(FleetBox{Fleet: "acme", Label: "pi-1", TokenHash: bad, Status: "active"}); err == nil {
+			t.Fatalf("AddFleetBox with token hash %q: got nil error, want one", bad)
+		}
+	}
+	if err := reg.AddFleetBox(FleetBox{Fleet: "acme", Label: "pi-1", TokenHash: tokenHashA, Status: "active"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.SetFleetBoxToken("acme", "pi-1", "plaintext-token"); err == nil {
+		t.Fatal("SetFleetBoxToken with a plaintext-shaped value: got nil error, want one")
 	}
 }
 
@@ -185,7 +256,10 @@ func TestFingerprintChangesOnFleetMutation(t *testing.T) {
 // exactly how a detach reaches the edge in later tasks).
 func TestFingerprintChangesOnFleetBoxMutation(t *testing.T) {
 	reg := openTestRegistry(t)
-	if err := reg.AddFleetBox(FleetBox{Fleet: "acme", Label: "pi-1", TokenHash: "hash1", Status: "active"}); err != nil {
+	if err := reg.UpsertFleet(Fleet{Name: "acme", Account: "amadan", Bucket: "acme-data"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.AddFleetBox(FleetBox{Fleet: "acme", Label: "pi-1", TokenHash: tokenHashA, Status: "active"}); err != nil {
 		t.Fatal(err)
 	}
 	before, err := reg.Fingerprint()
@@ -201,5 +275,38 @@ func TestFingerprintChangesOnFleetBoxMutation(t *testing.T) {
 	}
 	if before == after {
 		t.Fatalf("fingerprint unchanged across a fleet_boxes status flip: %q", after)
+	}
+}
+
+// TestFingerprintChangesOnTokenRotation is the Critical-1 regression pin: a
+// sha256 hex token_hash is ALWAYS 64 characters, so a rotation between two
+// same-length, different-content hashes changes no LENGTH, no COUNT, no
+// MAX(rowid) — only the rev column moves. Without rev folded into
+// Fingerprint, this rotation would be invisible to the edge's poll and a
+// revoked token would keep authenticating.
+func TestFingerprintChangesOnTokenRotation(t *testing.T) {
+	reg := openTestRegistry(t)
+	if err := reg.UpsertFleet(Fleet{Name: "acme", Account: "amadan", Bucket: "acme-data"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.AddFleetBox(FleetBox{Fleet: "acme", Label: "pi-1", TokenHash: tokenHashA, Status: "active"}); err != nil {
+		t.Fatal(err)
+	}
+	if len(tokenHashA) != len(tokenHashC) {
+		t.Fatalf("test fixture bug: rotation hashes must be equal length, got %d and %d", len(tokenHashA), len(tokenHashC))
+	}
+	before, err := reg.Fingerprint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.SetFleetBoxToken("acme", "pi-1", tokenHashC); err != nil {
+		t.Fatal(err)
+	}
+	after, err := reg.Fingerprint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if before == after {
+		t.Fatalf("fingerprint unchanged across a same-length token rotation: %q", after)
 	}
 }

@@ -10,6 +10,7 @@ package registry
 import (
 	"database/sql"
 	"fmt"
+	"regexp"
 	"time"
 )
 
@@ -33,16 +34,40 @@ type FleetBox struct {
 	AddedAt   int64
 }
 
+// tokenHashRe: exactly 64 lowercase hex characters — a sha256 digest,
+// structurally enforcing the "token hashes only, never plaintext" rule at
+// every writer that accepts one (AddFleetBox, SetFleetBoxToken). A bearer
+// token or an empty string both fail this shape.
+var tokenHashRe = regexp.MustCompile(`^[0-9a-f]{64}$`)
+
+func validTokenHash(hash string) bool {
+	return tokenHashRe.MatchString(hash)
+}
+
+// validFleetBoxStatus reports whether status is one of the two values the
+// FleetBox.Status doc comment promises. Rejecting anything else at the
+// writer matters because AddFleetBox's uniqueness guard keys off status =
+// 'active': a typo'd status would make a live box invisible to it.
+func validFleetBoxStatus(status string) bool {
+	return status == "active" || status == "detached"
+}
+
 // migrateFleets creates the fleets and fleet_boxes tables — additive
 // (CREATE TABLE IF NOT EXISTS), called from migrate() beside the routes DDL,
 // so deploying this code over an existing registry is always safe.
+//
+// Both tables carry `rev`, bumped by every writer — see Fingerprint's doc
+// comment (registry.go) for why a plain length/count/rowid aggregate is
+// blind to a fixed-length rewrite (a sha256 token_hash never changes
+// length) and rev is what fixes that.
 func (r *Registry) migrateFleets() error {
 	if _, err := r.sql.Exec(`
 CREATE TABLE IF NOT EXISTS fleets (
   name       TEXT PRIMARY KEY,
   account    TEXT NOT NULL,
   bucket     TEXT NOT NULL,
-  created_at INTEGER NOT NULL
+  created_at INTEGER NOT NULL,
+  rev        INTEGER NOT NULL DEFAULT 0
 );`); err != nil {
 		return err
 	}
@@ -53,6 +78,7 @@ CREATE TABLE IF NOT EXISTS fleet_boxes (
   token_hash TEXT NOT NULL,
   status     TEXT NOT NULL,
   added_at   INTEGER NOT NULL,
+  rev        INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (fleet, label)
 );`)
 	return err
@@ -86,10 +112,10 @@ func (r *Registry) UpsertFleet(f Fleet) error {
 		f.CreatedAt = time.Now().Unix()
 	}
 	_, err := r.sql.Exec(`
-INSERT INTO fleets (name, account, bucket, created_at)
-VALUES (?, ?, ?, ?)
+INSERT INTO fleets (name, account, bucket, created_at, rev)
+VALUES (?, ?, ?, ?, 1)
 ON CONFLICT(name) DO UPDATE SET
-  account = excluded.account, bucket = excluded.bucket`,
+  account = excluded.account, bucket = excluded.bucket, rev = fleets.rev + 1`,
 		f.Name, f.Account, f.Bucket, f.CreatedAt)
 	return err
 }
@@ -131,11 +157,29 @@ func (r *Registry) ListFleets() ([]Fleet, error) {
 	return out, rows.Err()
 }
 
-// AddFleetBox registers a box to a fleet. It errors if (fleet, label)
-// already names an ACTIVE box — the channel identity must stay unique while
-// live. A label that exists but is DETACHED is reactivated in place with the
-// incoming token/status/added_at, which is the path a re-provisioned box
-// takes back onto its old name.
+// AddFleetBox registers a box to a fleet. It errors if the fleet does not
+// exist, if TokenHash or Status fail their shape checks, and if
+// (fleet, label) already names an ACTIVE box.
+//
+// The fleet-existence check is a plain SELECT rather than a SQLite FOREIGN
+// KEY, because FK enforcement is a per-connection PRAGMA
+// (`foreign_keys=ON`) that Open() never sets and that a fresh short-lived
+// connection (freshFleetsConn, another process entirely) could disagree
+// with — an FK that only some connections enforce is worse than none, since
+// it would look enforced in tests that happen to run through the same
+// handle. Both statements run inside one transaction so the check and the
+// insert see the same snapshot.
+//
+// The active-box check is NOT a read-then-write in Go: it is the INSERT's
+// own ON CONFLICT ... WHERE clause, so a second process racing this call on
+// the same (fleet, label) can never observe a stale "not active yet" read
+// and steal a live channel's token out from under it — SQLite evaluates the
+// WHERE clause and applies (or skips) the DO UPDATE atomically. A label that
+// exists but is DETACHED clears the WHERE guard and is reactivated in place
+// with the incoming token/status/added_at (rev bumped) — the path a
+// re-provisioned box takes back onto its old name. RowsAffected()==0 means
+// the guard fired (an active row was left untouched), which is the signal
+// this returns as the duplicate-active error.
 func (r *Registry) AddFleetBox(b FleetBox) error {
 	if !ValidTunnelName(b.Fleet) {
 		return fmt.Errorf("invalid fleet name %q", b.Fleet)
@@ -146,6 +190,12 @@ func (r *Registry) AddFleetBox(b FleetBox) error {
 	if b.Status == "" {
 		b.Status = "active"
 	}
+	if !validFleetBoxStatus(b.Status) {
+		return fmt.Errorf("invalid box status %q", b.Status)
+	}
+	if !validTokenHash(b.TokenHash) {
+		return fmt.Errorf("invalid token hash %q (want 64 lowercase hex characters)", b.TokenHash)
+	}
 	if b.AddedAt == 0 {
 		b.AddedAt = time.Now().Unix()
 	}
@@ -153,31 +203,45 @@ func (r *Registry) AddFleetBox(b FleetBox) error {
 	if err != nil {
 		return err
 	}
-	var status string
-	err = tx.QueryRow(`SELECT status FROM fleet_boxes WHERE fleet = ? AND label = ?`, b.Fleet, b.Label).Scan(&status)
-	if err != nil && err != sql.ErrNoRows {
+	var exists int
+	err = tx.QueryRow(`SELECT 1 FROM fleets WHERE name = ?`, b.Fleet).Scan(&exists)
+	if err == sql.ErrNoRows {
+		tx.Rollback()
+		return fmt.Errorf("no fleet %q", b.Fleet)
+	}
+	if err != nil {
 		tx.Rollback()
 		return err
 	}
-	if err == nil && status == "active" {
+	res, err := tx.Exec(`
+INSERT INTO fleet_boxes (fleet, label, token_hash, status, added_at, rev)
+VALUES (?, ?, ?, ?, ?, 1)
+ON CONFLICT(fleet, label) DO UPDATE SET
+  token_hash = excluded.token_hash, status = excluded.status, added_at = excluded.added_at,
+  rev = fleet_boxes.rev + 1
+WHERE fleet_boxes.status <> 'active'`,
+		b.Fleet, b.Label, b.TokenHash, b.Status, b.AddedAt)
+	if err != nil {
+		tx.Rollback()
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		tx.Rollback()
+		return err
+	}
+	if n == 0 {
 		tx.Rollback()
 		return fmt.Errorf("fleet %q already has an active box %q", b.Fleet, b.Label)
-	}
-	if _, err := tx.Exec(`
-INSERT INTO fleet_boxes (fleet, label, token_hash, status, added_at)
-VALUES (?, ?, ?, ?, ?)
-ON CONFLICT(fleet, label) DO UPDATE SET
-  token_hash = excluded.token_hash, status = excluded.status, added_at = excluded.added_at`,
-		b.Fleet, b.Label, b.TokenHash, b.Status, b.AddedAt); err != nil {
-		tx.Rollback()
-		return err
 	}
 	return tx.Commit()
 }
 
 // SetFleetBoxToken rotates a box's stored token hash. Errors when no
 // (fleet, label) row exists — a caller minting a fresh token against a box
-// that no longer exists is a race worth reporting, not swallowing.
+// that no longer exists is a race worth reporting, not swallowing. Bumps
+// rev: a sha256 token_hash is always 64 characters, so the rotation alone
+// changes no length Fingerprint could otherwise key off.
 func (r *Registry) SetFleetBoxToken(fleet, label, tokenHash string) error {
 	if !ValidTunnelName(fleet) {
 		return fmt.Errorf("invalid fleet name %q", fleet)
@@ -185,7 +249,10 @@ func (r *Registry) SetFleetBoxToken(fleet, label, tokenHash string) error {
 	if !ValidTunnelName(label) {
 		return fmt.Errorf("invalid box label %q", label)
 	}
-	res, err := r.sql.Exec(`UPDATE fleet_boxes SET token_hash = ? WHERE fleet = ? AND label = ?`, tokenHash, fleet, label)
+	if !validTokenHash(tokenHash) {
+		return fmt.Errorf("invalid token hash %q (want 64 lowercase hex characters)", tokenHash)
+	}
+	res, err := r.sql.Exec(`UPDATE fleet_boxes SET token_hash = ?, rev = rev + 1 WHERE fleet = ? AND label = ?`, tokenHash, fleet, label)
 	if err != nil {
 		return err
 	}
@@ -200,7 +267,10 @@ func (r *Registry) SetFleetBoxToken(fleet, label, tokenHash string) error {
 }
 
 // SetFleetBoxStatus flips a box between "active" and "detached". Errors when
-// no (fleet, label) row exists, same contract as SetFleetBoxToken.
+// no (fleet, label) row exists, same contract as SetFleetBoxToken. Rejects
+// any status outside those two values — AddFleetBox's uniqueness guard keys
+// off status = 'active', so a typo'd status here would make a live box
+// invisible to it.
 func (r *Registry) SetFleetBoxStatus(fleet, label, status string) error {
 	if !ValidTunnelName(fleet) {
 		return fmt.Errorf("invalid fleet name %q", fleet)
@@ -208,7 +278,10 @@ func (r *Registry) SetFleetBoxStatus(fleet, label, status string) error {
 	if !ValidTunnelName(label) {
 		return fmt.Errorf("invalid box label %q", label)
 	}
-	res, err := r.sql.Exec(`UPDATE fleet_boxes SET status = ? WHERE fleet = ? AND label = ?`, status, fleet, label)
+	if !validFleetBoxStatus(status) {
+		return fmt.Errorf("invalid box status %q", status)
+	}
+	res, err := r.sql.Exec(`UPDATE fleet_boxes SET status = ?, rev = rev + 1 WHERE fleet = ? AND label = ?`, status, fleet, label)
 	if err != nil {
 		return err
 	}

@@ -1002,12 +1002,23 @@ WHERE kind = 'instance' AND next_due > 0 AND next_due <= ? ORDER BY host`, now)
 // that would actually hide a change forever.
 //
 // fleets and fleet_boxes each get their own weighted scalar subquery (own
-// weight sets — 19/23/29 and 31/37/41/43/47 — so a routes change and a
+// weight sets — 19/23/29/53 and 31/37/41/43/47/59 — so a routes change and a
 // fleets change can never cancel each other out either), concatenated onto
 // the routes aggregate: still ONE query, so a fleet or fleet_boxes mutation
-// (an account move, a box's status flip, a token rotation) changes the
-// fingerprint exactly like a route write does, which is what lets the edge's
-// Watch poll (edge.go:830) notice a fleet change and reload.
+// changes the fingerprint exactly like a route write does, which is what
+// lets the edge's Watch poll (edge.go:830) notice a fleet change and reload.
+//
+// Both new tables carry a `rev` column, bumped by every writer
+// (UpsertFleet, AddFleetBox, SetFleetBoxToken, SetFleetBoxStatus), folded in
+// here as SUM(rev*53)/SUM(rev*59). This is NOT the same length-based trick
+// the routes aggregate uses above — a sha256 hex token_hash is ALWAYS 64
+// characters, so SetFleetBoxToken's rotation changes no length, no COUNT,
+// no MAX(rowid): without rev the aggregate would be byte-identical across a
+// token rotation, the edge's poll would never fire, and a revoked token
+// would keep authenticating until an unrelated mutation happened to land.
+// rev is what makes a fixed-length-value rewrite visible, the same job
+// COUNT/MAX(rowid) do for inserts/deletes and LENGTH does for
+// variable-length rewrites.
 func (r *Registry) Fingerprint() (string, error) {
 	db, err := sql.Open("sqlite", r.path)
 	if err != nil {
@@ -1027,12 +1038,12 @@ SELECT
    FROM routes)
   || ':' ||
   (SELECT COUNT(*) || ':' || COALESCE(MAX(rowid),0) || ':' ||
-          COALESCE(SUM(rowid*19 + LENGTH(account)*23 + LENGTH(bucket)*29),0)
+          COALESCE(SUM(rowid*19 + LENGTH(account)*23 + LENGTH(bucket)*29 + rev*53),0)
    FROM fleets)
   || ':' ||
   (SELECT COUNT(*) || ':' || COALESCE(MAX(rowid),0) || ':' ||
           COALESCE(SUM(rowid*31 + LENGTH(fleet)*37 + LENGTH(label)*41
-                    + LENGTH(token_hash)*43 + LENGTH(status)*47),0)
+                    + LENGTH(token_hash)*43 + LENGTH(status)*47 + rev*59),0)
    FROM fleet_boxes)
 `).Scan(&fp)
 	return fp, err
