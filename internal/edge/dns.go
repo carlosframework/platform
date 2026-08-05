@@ -144,7 +144,13 @@ func (d *dnsimpleDNS) zoneExists(ctx context.Context, zone string) (bool, error)
 	}
 	err = d.do(ctx, "GET", "/v2/"+acct+"/zones/"+zone, nil, nil)
 	if err != nil {
-		if errors.Is(err, errDNSimpleNotFound) {
+		// 404 (zone genuinely absent) and 403 (token's account doesn't own
+		// this candidate zone — DNSimple returns Forbidden, not NotFound, for
+		// zones outside the authenticated account) both mean "not this zone,
+		// keep walking". A 401 (bad token) is neither and falls through to
+		// the generic error below, so it aborts loudly instead of reading as
+		// "no zone found".
+		if errors.Is(err, errDNSimpleNotFound) || errors.Is(err, errDNSimpleForbidden) {
 			return false, nil
 		}
 		return false, err
@@ -158,6 +164,14 @@ func (d *dnsimpleDNS) zoneExists(ctx context.Context, zone string) (bool, error)
 // errDNSimpleNotFound distinguishes a 404 (zone genuinely absent — keep
 // walking suffixes) from transport or auth failures (stop and report).
 var errDNSimpleNotFound = errors.New("dnsimple: not found")
+
+// errDNSimpleForbidden distinguishes a 403 (zone exists but isn't owned by
+// this account's token — DNSimple's zones API answers Forbidden rather than
+// NotFound for zones outside the account) from other failures. At the
+// zoneExists call site it is treated the same as errDNSimpleNotFound: keep
+// walking suffixes. A 401 (bad token) is deliberately NOT folded into this —
+// it must abort the walk with a clear diagnostic.
+var errDNSimpleForbidden = errors.New("dnsimple: forbidden")
 
 func (d *dnsimpleDNS) do(ctx context.Context, method, path string, body, out any) error {
 	var rdr io.Reader
@@ -185,6 +199,9 @@ func (d *dnsimpleDNS) do(ctx context.Context, method, path string, body, out any
 	defer resp.Body.Close()
 	if resp.StatusCode == http.StatusNotFound {
 		return fmt.Errorf("%s %s: %w", method, path, errDNSimpleNotFound)
+	}
+	if resp.StatusCode == http.StatusForbidden {
+		return fmt.Errorf("%s %s: %w", method, path, errDNSimpleForbidden)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
