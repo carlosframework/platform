@@ -179,7 +179,7 @@ CARLOS_FLEET=<name>                 # NEW: marks this agent as a fleet box
 type FleetBinding struct {
     Host      string `json:"host"`
     Fleet     string `json:"fleet"`
-    Box       string `json:"box"`        // status.Label of the holding box
+    Box       string `json:"box"`        // the holding box's fleet_boxes.label (channel identity — NEVER status.Label, which the edge cannot dial; controller ruling 2026-08-06)
     BoundAt   int64  `json:"bound_at"`
 }
 func WriteFleetBinding(ctx context.Context, s release.Store, b FleetBinding) error
