@@ -215,6 +215,64 @@ func TestWriteBoxRetriesOnceOnCASConflict(t *testing.T) {
 	}
 }
 
+// ---- Task 5: raw Metrics block (private to the bucket) --------------------
+
+// TestCollectBoxCarriesRawMetrics proves CollectBox attaches an unbanded
+// Metrics block straight through from Probes when the six fields are known —
+// the one deliberate exception to this package's band-everything rule (see
+// snapshot.go's package doc).
+func TestCollectBoxCarriesRawMetrics(t *testing.T) {
+	mt, ma, df := int64(4056547328), int64(2028273664), int64(9999999)
+	l1 := 0.42
+	b := status.CollectBox(nil, status.Probes{
+		MachineID: "m", MemTotalBytes: &mt, MemAvailBytes: &ma, Load1: &l1, DiskFreeBytes: &df,
+		Release: "abc1234", Tunnel: "connected",
+	}, time.Now())
+	m := b.Metrics
+	if m == nil || *m.MemTotalBytes != mt || *m.Load1 != l1 || m.Release != "abc1234" || m.Tunnel != "connected" {
+		t.Fatalf("metrics block wrong: %+v", m)
+	}
+}
+
+// TestCollectBoxOmitsMetricsWhenAllUnknown proves the all-unknown case
+// really omits the block rather than attaching an empty-but-present
+// BoxMetrics{} — the same "unknown stays absent" rule every other Box field
+// follows, and what makes an old parser's absent-key shape and a
+// can't-answer box's shape identical on the wire.
+func TestCollectBoxOmitsMetricsWhenAllUnknown(t *testing.T) {
+	b := status.CollectBox(nil, status.Probes{MachineID: "m"}, time.Now())
+	if b.Metrics != nil {
+		t.Fatalf("metrics block should be nil when nothing is known, got %+v", b.Metrics)
+	}
+}
+
+// TestBoxBackCompatParse: yesterday's Box shape (no metrics key) must parse
+// today, and a FUTURE box's unknown keys (inside or alongside metrics) must
+// not break today's parse either — additive wire shape, per CLAUDE.md's
+// "consumer = everything that PARSES the shape" rule.
+func TestBoxBackCompatParse(t *testing.T) {
+	yesterday := []byte(`{"generated_at":"2026-08-03T10:00:00Z","label":"ada-stargazing",
+		"routes":{"static":1,"resident":2,"hibernating":3,"awake":null,"asleep":null},
+		"load":"comfortable","capacity":"plenty",
+		"replication":{"healthy":true,"lag_seconds":5},
+		"adoption_running":true,"expired_canaries":0}`)
+	var b status.Box
+	if err := json.Unmarshal(yesterday, &b); err != nil {
+		t.Fatalf("yesterday's shape failed to parse: %v", err)
+	}
+	if b.Metrics != nil {
+		t.Fatal("absent metrics must decode as nil, not zero-value")
+	}
+	tomorrow := []byte(`{"generated_at":"2026-08-05T10:00:00Z","label":"ada-stargazing",
+		"routes":{"static":0,"resident":0,"hibernating":0,"awake":null,"asleep":null},
+		"load":null,"capacity":null,"replication":{"healthy":null,"lag_seconds":null},
+		"adoption_running":null,"expired_canaries":null,
+		"metrics":{"mem_total_bytes":1,"some_future_field":true}}`)
+	if err := json.Unmarshal(tomorrow, &b); err != nil {
+		t.Fatalf("tomorrow's shape failed to parse: %v", err)
+	}
+}
+
 // ---- Task 3: fleet merge + publisher --------------------------------------
 
 // teststore is a fresh DirStore over a scratch directory — every fleet test
@@ -581,6 +639,59 @@ func TestAdoptionUnknownIsANull(t *testing.T) {
 	}
 }
 
+// TestConfigPathRunningTravelsPerBox pins the issue #44 probe's whole chain:
+// whether this box's config-sync trigger unit (carlos-adopt.path) is ACTIVE
+// travels from Probes onto the box snapshot and through BuildFleet onto the
+// box's public row — the same journey adoption_running makes, and for the
+// same reason. An inactive path unit is a box that silently fell back to the
+// hourly config floor, which is exactly the class of quiet degradation this
+// package exists to make visible. Unknown stays null: an unasked question is
+// not a reassuring answer here either.
+func TestConfigPathRunningTravelsPerBox(t *testing.T) {
+	if b := status.CollectBox(nil, status.Probes{MachineID: "m"}, time.Now()); b.ConfigPathRunning != nil {
+		t.Errorf("config_path_running = %v, want null when the probe never answered", *b.ConfigPathRunning)
+	}
+	for _, want := range []bool{true, false} {
+		got := status.CollectBox(nil, status.Probes{MachineID: "m", ConfigPathRunning: &want}, time.Now()).ConfigPathRunning
+		if got == nil || *got != want {
+			t.Fatalf("ConfigPathRunning=%v: box field = %v, want %v", want, got, want)
+		}
+	}
+
+	s := teststore(t)
+	now := time.Now()
+	no := false
+	b := status.CollectBox(nil, status.Probes{MachineID: "m", ConfigPathRunning: &no}, now)
+	if err := status.WriteBox(context.Background(), s, b); err != nil {
+		t.Fatal(err)
+	}
+	f, err := status.BuildFleet(context.Background(), s, nil, now, 5*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(f.Boxes) != 1 {
+		t.Fatalf("fleet boxes = %d, want 1", len(f.Boxes))
+	}
+	if got := f.Boxes[0].ConfigPathRunning; got == nil || *got {
+		t.Fatalf("fleet box config_path_running = %v, want false — knowing WHICH box lost its trigger is the whole value", got)
+	}
+}
+
+// TestConfigPathRunningIsWireAdditive pins the other half: a snapshot written
+// before this field existed (no "config_path_running" key at all) must still
+// parse, and must read as unknown rather than as a healthy false. Live
+// buckets hold exactly those objects today.
+func TestConfigPathRunningIsWireAdditive(t *testing.T) {
+	var b status.Box
+	old := `{"generated_at":"2026-08-04T00:00:00Z","label":"box-old","routes":{"static":0,"resident":0,"hibernating":0,"awake":null,"asleep":null},"load":null,"capacity":null,"replication":{"healthy":null,"lag_seconds":null},"adoption_running":true,"expired_canaries":null}`
+	if err := json.Unmarshal([]byte(old), &b); err != nil {
+		t.Fatalf("a pre-#44 snapshot must still parse: %v", err)
+	}
+	if b.ConfigPathRunning != nil {
+		t.Fatalf("config_path_running = %v, want null for a snapshot written before the field existed", *b.ConfigPathRunning)
+	}
+}
+
 // TestFleetAdoptionWorstOf covers the aggregate: a box that is KNOWN not to be
 // adopting is a defect the fleet number must never hide, so one false outranks
 // any number of trues; an unknown box can't be summed into a confident true,
@@ -760,5 +871,79 @@ func TestFleetBoxCarriesAdoption(t *testing.T) {
 	if f.Boxes[0].AdoptionRunning == nil || *f.Boxes[0].AdoptionRunning {
 		t.Errorf("boxes[0].adoption_running = %v, want false — the row must name the box with the dead timer",
 			f.Boxes[0].AdoptionRunning)
+	}
+}
+
+// ---- Task 7: the exported box loader and the one staleness rule -------------
+
+// TestLoadBoxesAndStaleness pins the two things the console's private host
+// detail and `carlos status -live` both read the bucket through: LoadBoxes
+// returns every snapshot WITH its private Metrics block intact (the merged
+// public feed drops it — this loader must not), and BoxStale answers the same
+// "older than 3 periods" question BuildFleet's own boxes table answers, so the
+// two renderings can never disagree about which host is dark.
+func TestLoadBoxesAndStaleness(t *testing.T) {
+	s := teststore(t)
+	ctx := context.Background()
+	now := time.Now()
+	fresh := status.Box{GeneratedAt: now, Label: "ada-stargazing",
+		Metrics: &status.BoxMetrics{Release: "abc1234", Tunnel: "connected"}}
+	dark := status.Box{GeneratedAt: now.Add(-time.Hour), Label: "grace-kayaking"}
+	for _, b := range []status.Box{fresh, dark} {
+		if err := status.WriteBox(ctx, s, b); err != nil {
+			t.Fatal(err)
+		}
+	}
+	boxes, err := status.LoadBoxes(ctx, s)
+	if err != nil || len(boxes) != 2 {
+		t.Fatalf("LoadBoxes: %v, %d boxes", err, len(boxes))
+	}
+	for _, b := range boxes {
+		wantStale := b.Label == "grace-kayaking"
+		if got := status.BoxStale(b, now, 5*time.Minute); got != wantStale {
+			t.Fatalf("%s: stale = %v, want %v", b.Label, got, wantStale)
+		}
+		if b.Label == "ada-stargazing" {
+			if b.Metrics == nil || b.Metrics.Release != "abc1234" || b.Metrics.Tunnel != "connected" {
+				t.Fatalf("LoadBoxes dropped the private metrics block: %+v", b.Metrics)
+			}
+		}
+	}
+}
+
+// TestBoxStaleMatchesFleetBoxStale is the anti-drift assertion: whatever
+// BoxStale says about a box must be exactly what BuildFleet publishes in that
+// box's FleetBox.Stale — one rule, one constant, two renderings.
+func TestBoxStaleMatchesFleetBoxStale(t *testing.T) {
+	s := teststore(t)
+	ctx := context.Background()
+	now := time.Now()
+	const period = 5 * time.Minute
+	for _, b := range []status.Box{
+		boxFixture("just-now", "plenty", now),
+		boxFixture("two-periods", "plenty", now.Add(-2*period)),
+		boxFixture("exactly-three", "plenty", now.Add(-3*period)),
+		boxFixture("long-dark", "plenty", now.Add(-time.Hour)),
+	} {
+		if err := status.WriteBox(ctx, s, b); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f, err := status.BuildFleet(ctx, s, nil, now, period)
+	if err != nil {
+		t.Fatal(err)
+	}
+	boxes, err := status.LoadBoxes(ctx, s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	byLabel := map[string]bool{}
+	for _, fb := range f.Boxes {
+		byLabel[fb.Label] = fb.Stale
+	}
+	for _, b := range boxes {
+		if got, want := status.BoxStale(b, now, period), byLabel[b.Label]; got != want {
+			t.Errorf("%s: BoxStale = %v, FleetBox.Stale = %v — the rule has drifted", b.Label, got, want)
+		}
 	}
 }

@@ -144,7 +144,8 @@ notification this slice.
   and box-side (migrated names need operator judgment, as tito's titogo
   just demonstrated).
 - `-hotfix`, `carlos route/add/remove/instances`, env/secrets verbs —
-  operator/box territory or future slices.
+  operator/box territory or future slices (moved in-scope by
+  2026-08-04-config-console-api-design.md — issues #43/#44).
 - Stable via pending-action handoff.
 - `carlos canary` — uses ship+promote internals; follows automatically if
   those go through the client seam, but is not a named requirement and is

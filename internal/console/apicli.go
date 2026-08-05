@@ -9,6 +9,7 @@
 package console
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -23,6 +24,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/carlosframework/platform/internal/caps"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/version"
 )
@@ -433,13 +435,66 @@ func shipArtifactsMatch(a, b map[string]release.Artifact) bool {
 	return true
 }
 
+// capsRefusal turns a caps error into the caller-facing 400 body.
+//
+// caps writes its own refusals for a human, and every one of them opens with
+// "capabilities: " — those pass through verbatim, because naming the offending
+// capability and the fix is the whole point of them. What must NOT pass
+// through is encoding/json's own message for a value that is not even an
+// object ("json: cannot unmarshal number into Go value of type caps.Set"):
+// it leaks an internal type name, carries no prefix, and tells the caller
+// nothing they can act on. Those become one fixed line, in the same register
+// as this handler's other 400s ("malformed meta part").
+func capsRefusal(err error) string {
+	if msg := err.Error(); strings.HasPrefix(msg, "capabilities: ") {
+		return msg
+	}
+	return "malformed capabilities block — want the manifest's capabilities object"
+}
+
+// shipCapabilitiesMatch reports whether two capability blocks are the SAME
+// DECLARATION, comparing their CANONICAL JSON ENCODINGS rather than the
+// structs.
+//
+// Same declaration, not "same meaning": list ORDER is significant, so
+// ports [{25},{587}] and [{587},{25}] do not match and a re-ship between them
+// is a 409. That is deliberate and it is the conservative direction — under
+// immutability the question being asked is "are these the same bytes of
+// declaration", and sorting here would be this function quietly deciding that
+// two manifests an operator can see differ are the same release.
+//
+// Comparing ENCODINGS rather than structs is not a stylistic choice either.
+// caps.Set carries an unexported notes slice (the
+// unknown-field-inside-a-known-capability lines its decoder collected), so a
+// decoded Set is neither ==-comparable nor reflect.DeepEqual-safe against one
+// built any other way once those notes are non-empty — two blocks that reach
+// the manifest as identical bytes would compare unequal because one of them
+// was written with a field this binary ignored. The JSON encoding
+// carries exactly the fields that reach the manifest and nothing else, and
+// Set has no custom marshaller, so the encoding is deterministic (struct
+// field order) and total. A nil block encodes as "null" on both sides, which
+// is why nil == nil falls out with no special case.
+func shipCapabilitiesMatch(a, b *caps.Set) bool {
+	ja, aerr := json.Marshal(a)
+	jb, berr := json.Marshal(b)
+	if aerr != nil || berr != nil {
+		// Unreachable for a Set (no marshaller to fail), and if it ever
+		// happens the honest answer is "these are not known to match" — which
+		// refuses the re-ship rather than waving it through.
+		return false
+	}
+	return bytes.Equal(ja, jb)
+}
+
 // handleAPIShip answers `carlos ship`: a multipart upload of one release's
 // artifacts. Hashes and sizes are computed HERE, from the bytes that
 // actually arrived on the wire, and handed to release.Ship as
 // already-filled Artifact{SHA256,Size} — Ship itself recomputes and
 // cross-checks them (release.go), so there is no way for a caller to lie
 // about either even in principle: the wire shape below has no field to lie
-// in (the meta part carries only version and kind).
+// in (the meta part carries only version, kind, and the app's capability
+// declaration — and that last one is re-validated here against caps's own
+// closed vocabulary before an artifact byte is read).
 //
 // Streamed, never buffered to disk: r.MultipartReader() reads one part at a
 // time. ParseMultipartForm was ruled out on purpose — it spills whatever
@@ -522,7 +577,16 @@ func (s *Server) handleAPIShip(w http.ResponseWriter, r *http.Request) {
 	var meta struct {
 		Version string `json:"version"`
 		Kind    string `json:"kind"`
+		// Capabilities is the app's declaration (internal/caps), ADDITIVE:
+		// absent from every request a CLI shipped before this field existed,
+		// and absent from every request that does not pass -capabilities. It
+		// is held raw so the refusal below carries caps's own message rather
+		// than "malformed meta part" — an unknown capability name is a
+		// specific, actionable thing to be told.
+		Capabilities json.RawMessage `json:"capabilities,omitempty"`
 	}
+	// The 8KiB limit stands unchanged: a capability block is a few hundred
+	// bytes, and the CLI sends the canonical re-marshal, not a file verbatim.
 	if err := json.NewDecoder(io.LimitReader(first, 8<<10)).Decode(&meta); err != nil {
 		jsonError(w, http.StatusBadRequest, "malformed meta part")
 		return
@@ -535,6 +599,26 @@ func (s *Server) handleAPIShip(w http.ResponseWriter, r *http.Request) {
 	if meta.Kind != "binary" && meta.Kind != "static" {
 		jsonError(w, http.StatusBadRequest, `invalid kind (want "binary" or "static")`)
 		return
+	}
+	// Decoded and validated HERE — before a single artifact part is read, let
+	// alone buffered — so a bad declaration costs the caller nothing but the
+	// meta part. release.Ship would reach the same verdict through
+	// validateManifest, but only after every byte had crossed the wire, and
+	// not at all on the already-shipped short-circuit below.
+	var declared *caps.Set
+	if len(meta.Capabilities) > 0 {
+		if err := json.Unmarshal(meta.Capabilities, &declared); err != nil {
+			jsonError(w, http.StatusBadRequest, capsRefusal(err))
+			return
+		}
+		if declared == nil {
+			jsonError(w, http.StatusBadRequest, "capabilities: null — omit the key to ship no capabilities")
+			return
+		}
+		if err := caps.ValidCapabilities(app, declared); err != nil {
+			jsonError(w, http.StatusBadRequest, capsRefusal(err))
+			return
+		}
 	}
 	maxParts := apiShipMaxPartsBinary
 	if meta.Kind == "static" {
@@ -607,13 +691,14 @@ func (s *Server) handleAPIShip(w http.ResponseWriter, r *http.Request) {
 	}
 
 	m := release.Manifest{
-		Schema:    1,
-		App:       app,
-		Version:   ver,
-		Kind:      meta.Kind,
-		BuiltBy:   "console-api " + version.Build,
-		BuiltAt:   time.Now().UTC().Format(time.RFC3339),
-		Artifacts: artifacts,
+		Schema:       1,
+		App:          app,
+		Version:      ver,
+		Kind:         meta.Kind,
+		BuiltBy:      "console-api " + version.Build,
+		BuiltAt:      time.Now().UTC().Format(time.RFC3339),
+		Artifacts:    artifacts,
+		Capabilities: declared, // nil when the meta part carried no key
 	}
 	// Longer than the other CLI doors' 15-20s: this one moves real bytes —
 	// up to apiShipMaxBytes of them — into the bucket, not a handful of
@@ -638,6 +723,19 @@ func (s *Server) handleAPIShip(w http.ResponseWriter, r *http.Request) {
 				"version "+ver+" was already shipped with different content — versions are immutable; ship under a new version")
 			return
 		}
+		// Artifacts alone are not the whole of what a version means any more.
+		// The capability block decides the SHAPE OF THE UNIT the bytes run
+		// in — which user, which privileged ports, which runtime dir — so a
+		// re-ship of the same bytes with a different block is a different
+		// release in every way that matters on a box. Without this check the
+		// short-circuit below would answer 200 and silently keep the FIRST
+		// block, which is the immutability promise broken for exactly the
+		// field that changes the most about how the app runs.
+		if !shipCapabilitiesMatch(existing.Capabilities, declared) {
+			jsonError(w, http.StatusConflict,
+				"version "+ver+" was already shipped with different capabilities — versions are immutable; ship under a new version")
+			return
+		}
 		// Identical content already shipped: answer success without
 		// writing anything — calling release.Ship again would only
 		// rediscover this the slow way, and would in fact trip its OWN
@@ -648,9 +746,12 @@ func (s *Server) handleAPIShip(w http.ResponseWriter, r *http.Request) {
 		for name, a := range existing.Artifacts {
 			out[name] = map[string]any{"sha256": a.SHA256, "size": a.Size}
 		}
-		writeJSON(w, http.StatusOK, map[string]any{
-			"result": "shipped", "version": ver, "artifacts": out,
-		})
+		body := map[string]any{"result": "shipped", "version": ver, "artifacts": out}
+		// The stored block, not `declared` — they are equal by the check just
+		// above, and echoing what is ON RECORD is the honest answer to "what
+		// did this version end up declaring".
+		addCapabilitiesEcho(body, existing.Capabilities)
+		writeJSON(w, http.StatusOK, body)
 		return
 	}
 
@@ -679,7 +780,43 @@ func (s *Server) handleAPIShip(w http.ResponseWriter, r *http.Request) {
 	for name, a := range artifacts {
 		out[name] = map[string]any{"sha256": a.SHA256, "size": a.Size}
 	}
-	writeJSON(w, http.StatusCreated, map[string]any{
-		"result": "shipped", "version": ver, "artifacts": out,
-	})
+	body := map[string]any{"result": "shipped", "version": ver, "artifacts": out}
+	addCapabilitiesEcho(body, m.Capabilities)
+	writeJSON(w, http.StatusCreated, body)
+}
+
+// addCapabilitiesEcho adds the "capabilities" key to a ship response: the
+// canonical JSON of the block that was actually STORED, or nothing at all when
+// the version declares none.
+//
+// It exists to close the removal signal (2026-08-03 review, I3). `capabilities`
+// is an unknown JSON key to any console built before it existed, and Go's
+// decoder ignores unknown keys — so an un-upgraded console meeting a `carlos
+// ship -capabilities` request drops the block on the floor, writes a manifest
+// that declares NOTHING, and answers 201. On the box that manifest is not
+// "nothing new"; it is a manifest that resolves and declares no capabilities,
+// which is the REMOVAL instruction — converge deletes the drop-ins, and :25
+// comes off a running mail server because a binary somewhere was old. The
+// deploy order in §3b exists to prevent exactly this, and an echo is what
+// makes violating it loud instead of silent: a client that sent a block and
+// gets no echo back knows it is talking to a console that did not understand
+// it, before the release is ever promoted.
+//
+// Additive in the direction that costs nothing: a client that does not read
+// the field is unaffected, and a version with no capabilities carries no key —
+// so the response bytes for every ship the fleet does today are unchanged.
+func addCapabilitiesEcho(body map[string]any, set *caps.Set) {
+	if set == nil {
+		return
+	}
+	b, err := json.Marshal(set)
+	if err != nil {
+		// Unreachable — caps.Set has no custom marshaller — and omitting the
+		// key is the fail-closed direction: a client that sent capabilities
+		// refuses on a missing echo, which is the same verdict it would reach
+		// if this console were the old one.
+		log.Printf("console: api ship: marshal capabilities echo: %v", err)
+		return
+	}
+	body["capabilities"] = json.RawMessage(b)
 }

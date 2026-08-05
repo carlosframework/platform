@@ -92,6 +92,18 @@ commands:
                               version change unless -allow-version-change is
                               passed; -environment refuses a bundle that
                               does not exist yet, and "-" clears to default)
+                             -host <h> (-grant | -revoke) <port:n|host-role>:
+                              grant or revoke an operator-consented capability
+                              for ONE route on THIS box (never -app, never
+                              combined with a repoint; 22/80/443 are reserved
+                              and ungrantable)
+                             -host <h> -hibernate[=false]: hibernate when idle
+                              (refused for a route whose release declares the
+                              daemon capability)
+                             -host <h> -backing <unit|"">: who owns this
+                              route's process — a carlos-app@<host> systemd
+                              unit, or an exec child of the agent (the
+                              migration's one write; grants need unit backing)
   auth                       login | whoami | logout — who this terminal is
                               (headless? don't log in: pass -owner instead)
   accounts                   create | list | migrate — the tenancy primitive

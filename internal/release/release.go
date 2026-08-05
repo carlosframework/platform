@@ -35,6 +35,8 @@ import (
 	"regexp"
 	"strings"
 	"time"
+
+	"github.com/carlosframework/platform/internal/caps"
 )
 
 // Manifest describes one shipped release of one app. It is content-addressed
@@ -52,6 +54,30 @@ type Manifest struct {
 	// Artifacts is keyed "linux-arm64" etc for binaries, or "site" for a
 	// static tree tar.
 	Artifacts map[string]Artifact `json:"artifacts"`
+
+	// Capabilities is what this BUILD needs from the platform
+	// (internal/caps). ADDITIVE to schema 1, exactly as
+	// appconfig.Manifest.ExecDelivery was: a manifest written before this
+	// field existed has no "capabilities" key, parses with a nil pointer, and
+	// means no capabilities — which is today's behaviour byte for byte, and
+	// is most of every production bucket. A POINTER with omitempty, so a
+	// capability-free manifest also MARSHALS byte-identically to before (no
+	// "capabilities": {} appears), which is what keeps Ship's idempotent
+	// re-ship of an old release working.
+	//
+	// The reverse direction holds too: an OLD binary — one with no caps
+	// package at all — still parses a NEW manifest, because encoding/json
+	// ignores unknown top-level keys and nothing on the manifest read path
+	// uses DisallowUnknownFields. That is what makes the pinned deploy order
+	// (platform binaries first, capability-bearing releases second) a
+	// belt-and-braces rule rather than a load-bearing one.
+	//
+	// It lives in the release manifest and not the config manifest because it
+	// describes the unit the platform OWNS and it changes with the code: a
+	// rollback rolls the unit shape back with the binary, and the declaration
+	// rides the same trust chain as the bytes (signed pointer -> immutable
+	// manifest -> sha256). Spec §3a.
+	Capabilities *caps.Set `json:"capabilities,omitempty"`
 }
 
 // Artifact is one file of a release: its bucket file name and the sha256
@@ -238,6 +264,22 @@ func validateManifest(m *Manifest) error {
 		if a.Size < 0 {
 			return fmt.Errorf("artifact %s: negative size", k)
 		}
+	}
+	// LAST, and deliberately the same call on both sides of the trust chain:
+	// Ship runs validateManifest before writing a byte (a human is present to
+	// read the refusal), and GetManifest runs it on every read (so a box
+	// meeting a capability it does not understand fails ensureStaged and
+	// prints one line per pass without staging or pointing). One gate, shared
+	// by ship and adopt, exactly as appconfig.ValidExecDelivery is shared by
+	// set-time and sync-time. A nil Capabilities is valid and means none.
+	//
+	// Returned unwrapped on purpose: every caps refusal already opens with
+	// "capabilities: " (that prefix is pinned in Task 1's refusal table), and
+	// the plan's `fmt.Errorf("capabilities: %w", err)` would render it twice
+	// inside GetManifest's own "manifest %s/%s: %w" wrap. The operator-facing
+	// string is the point of these messages, so the prefix is stated once.
+	if err := caps.ValidCapabilities(m.App, m.Capabilities); err != nil {
+		return err
 	}
 	return nil
 }

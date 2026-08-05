@@ -86,6 +86,7 @@ touching what any host is wired to.</p>
             {{if .ProdWired}}<span class="chip chip-prod">{{icon "triangle-alert"}} canary in front of everybody</span>
             {{else if .Canary}}<span class="chip chip-canary">{{icon "flask-conical"}} canary</span>{{end}}
             {{if .Expired}}<span class="chip chip-expired">{{icon "hourglass"}} expired {{.ExpiredFor}}</span>{{end}}
+            {{if .Caps}}<span class="small">granted: {{.Caps}}</span>{{end}}
           </li>
           {{end}}
         </ul>
