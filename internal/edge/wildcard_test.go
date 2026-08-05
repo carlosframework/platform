@@ -1,0 +1,176 @@
+package edge
+
+import (
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"math/big"
+	"reflect"
+	"testing"
+	"time"
+
+	"golang.org/x/crypto/acme/autocert"
+)
+
+// selfSignedWildcard mints a throwaway *.parent cert valid for the given
+// window — enough for matching/renewal/PEM tests, no ACME involved.
+func selfSignedWildcard(t *testing.T, parent string, notAfter time.Time) (*tls.Certificate, *ecdsa.PrivateKey) {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: "*." + parent},
+		DNSNames:     []string{"*." + parent},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     notAfter,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leaf, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key, Leaf: leaf}, key
+}
+
+func TestParentsFor(t *testing.T) {
+	hosts := []string{
+		"kass.abs.oncarlos.com",        // app host → parent abs.oncarlos.com
+		"blog.abs.oncarlos.com",        // same parent, deduped
+		"echo.bab.oncarlos.com",        // second account
+		"canary.kass.abs.oncarlos.com", // canary depth → no wildcard parent
+		"oncarlos.com",                 // apex → skipped
+		"console.example.com",          // foreign domain → skipped
+		"UPPER.CASE.ONCARLOS.COM",      // case-normalized → case.oncarlos.com
+	}
+	got := parentsFor([]string{"go.tito.io"}, "oncarlos.com", hosts)
+	want := []string{"abs.oncarlos.com", "bab.oncarlos.com", "case.oncarlos.com", "go.tito.io"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("parentsFor = %v, want %v", got, want)
+	}
+	// No apps domain → static only.
+	if got := parentsFor([]string{"go.tito.io"}, "", hosts); !reflect.DeepEqual(got, []string{"go.tito.io"}) {
+		t.Fatalf("static only = %v", got)
+	}
+	// Nothing at all.
+	if got := parentsFor(nil, "", nil); got != nil {
+		t.Fatalf("empty = %v, want nil", got)
+	}
+}
+
+func TestCertForMatchesExactlyOneLabel(t *testing.T) {
+	w := newWildcardManager([]string{"go.tito.io"}, "oncarlos.com",
+		func() []string { return []string{"kass.abs.oncarlos.com"} },
+		autocert.DirCache(t.TempDir()), nil)
+	w.refresh()
+	cert, _ := selfSignedWildcard(t, "abs.oncarlos.com", time.Now().Add(60*24*time.Hour))
+	w.mu.Lock()
+	w.certs["abs.oncarlos.com"] = cert
+	w.mu.Unlock()
+
+	cases := []struct {
+		sni  string
+		want bool
+	}{
+		{"kass.abs.oncarlos.com", true},  // exactly one label under parent
+		{"NEW.abs.oncarlos.com.", true},  // never-deployed name, case+dot normalized: instant
+		{"abs.oncarlos.com", false},      // the parent itself (wildcard doesn't cover apex)
+		{"x.y.abs.oncarlos.com", false},  // two labels deep
+		{"kass.bab.oncarlos.com", false}, // parent without a loaded cert (bab not in parents)
+		{"slug.go.tito.io", false},       // static parent present but no cert loaded yet
+	}
+	for _, c := range cases {
+		if got := w.certFor(c.sni) != nil; got != c.want {
+			t.Errorf("certFor(%q) served=%v, want %v", c.sni, got, c.want)
+		}
+	}
+
+	// An expired wildcard is never served — fall back to per-host issuance.
+	expired, _ := selfSignedWildcard(t, "abs.oncarlos.com", time.Now().Add(-time.Hour))
+	w.mu.Lock()
+	w.certs["abs.oncarlos.com"] = expired
+	w.mu.Unlock()
+	if w.certFor("kass.abs.oncarlos.com") != nil {
+		t.Fatal("expired wildcard was served")
+	}
+}
+
+func TestWildcardPEMRoundTripAndRenewDecision(t *testing.T) {
+	cert, key := selfSignedWildcard(t, "abs.oncarlos.com", time.Now().Add(60*24*time.Hour))
+	raw, err := encodeWildcardPEM(cert, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	back, err := parseWildcardPEM(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !back.Leaf.NotAfter.Equal(cert.Leaf.NotAfter) {
+		t.Fatalf("roundtrip NotAfter = %v, want %v", back.Leaf.NotAfter, cert.Leaf.NotAfter)
+	}
+	if _, err := parseWildcardPEM([]byte("junk")); err == nil {
+		t.Fatal("parseWildcardPEM(junk): want error")
+	}
+
+	w := newWildcardManager(nil, "oncarlos.com", func() []string { return nil }, autocert.DirCache(t.TempDir()), nil)
+	if !w.needsObtain("abs.oncarlos.com", time.Now()) {
+		t.Fatal("no cert loaded: needsObtain should be true")
+	}
+	w.mu.Lock()
+	w.certs["abs.oncarlos.com"] = cert
+	w.mu.Unlock()
+	if w.needsObtain("abs.oncarlos.com", time.Now()) {
+		t.Fatal("60 days left: needsObtain should be false")
+	}
+	if !w.needsObtain("abs.oncarlos.com", cert.Leaf.NotAfter.Add(-15*24*time.Hour)) {
+		t.Fatal("15 days left (<30): needsObtain should be true")
+	}
+}
+
+func TestLoadCachedAndRefreshWake(t *testing.T) {
+	dir := t.TempDir()
+	cache := autocert.DirCache(dir)
+	cert, key := selfSignedWildcard(t, "abs.oncarlos.com", time.Now().Add(60*24*time.Hour))
+	raw, err := encodeWildcardPEM(cert, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cache.Put(context.Background(), wildcardPEMKey("abs.oncarlos.com"), raw); err != nil {
+		t.Fatal(err)
+	}
+
+	w := newWildcardManager(nil, "oncarlos.com",
+		func() []string { return []string{"kass.abs.oncarlos.com"} }, cache, nil)
+	if !w.loadCached(context.Background(), "abs.oncarlos.com") {
+		t.Fatal("loadCached: want true for cached parent")
+	}
+	if w.loadCached(context.Background(), "bab.oncarlos.com") {
+		t.Fatal("loadCached: want false for uncached parent")
+	}
+
+	// refresh derives the parent and, since its cert is already loaded and
+	// fresh, does NOT wake the run loop; a parent with no cert does.
+	w.refresh()
+	select {
+	case <-w.wake:
+		t.Fatal("refresh with fresh cert should not wake")
+	default:
+	}
+	w2 := newWildcardManager(nil, "oncarlos.com",
+		func() []string { return []string{"kass.abs.oncarlos.com"} }, autocert.DirCache(t.TempDir()), nil)
+	w2.refresh()
+	select {
+	case <-w2.wake:
+	default:
+		t.Fatal("refresh with missing cert should wake the run loop")
+	}
+}
