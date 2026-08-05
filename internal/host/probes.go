@@ -12,6 +12,7 @@ package host
 
 import (
 	"bufio"
+	"io"
 	"os"
 	"os/exec"
 	"strconv"
@@ -235,4 +236,87 @@ func wrapListeningProbe(unitBacked map[string]bool, probe func(string) *bool) fu
 		}
 		return probe(sock)
 	}
+}
+
+// parseMeminfoBytes reads /proc/meminfo's MemTotal and MemAvailable (both in
+// kB) and returns them converted to bytes. Either field missing or
+// unparsable -> nil for both.
+func parseMeminfoBytes(r io.Reader) (*int64, *int64) {
+	var totalKB, availKB int64
+	haveTotal, haveAvail := false, false
+	scanner := bufio.NewScanner(r)
+	for scanner.Scan() {
+		fields := strings.Fields(scanner.Text())
+		if len(fields) < 2 {
+			continue
+		}
+		v, err := strconv.ParseInt(fields[1], 10, 64)
+		if err != nil {
+			continue
+		}
+		switch fields[0] {
+		case "MemTotal:":
+			totalKB, haveTotal = v, true
+		case "MemAvailable:":
+			availKB, haveAvail = v, true
+		}
+	}
+	if err := scanner.Err(); err != nil || !haveTotal || !haveAvail || totalKB <= 0 {
+		return nil, nil
+	}
+	totalBytes := totalKB * 1024
+	availBytes := availKB * 1024
+	return &totalBytes, &availBytes
+}
+
+// readMemBytes reads /proc/meminfo and returns MemTotal and MemAvailable as
+// bytes. Unreadable or unparseable -> nil, nil.
+func readMemBytes() (*int64, *int64) {
+	f, err := os.Open("/proc/meminfo")
+	if err != nil {
+		return nil, nil
+	}
+	defer f.Close()
+	return parseMeminfoBytes(f)
+}
+
+// parseLoad1 parses /proc/loadavg's first field (1-minute load average) from
+// a string. The file format is: "load1 load5 load15 running/total lastpid".
+// Empty or unparseable -> nil.
+func parseLoad1(s string) *float64 {
+	fields := strings.Fields(s)
+	if len(fields) == 0 {
+		return nil
+	}
+	l, err := strconv.ParseFloat(fields[0], 64)
+	if err != nil {
+		return nil
+	}
+	return &l
+}
+
+// readLoad1 reads /proc/loadavg and returns the 1-minute load average.
+// Unreadable or unparseable -> nil.
+func readLoad1() *float64 {
+	b, err := os.ReadFile("/proc/loadavg")
+	if err != nil {
+		return nil
+	}
+	return parseLoad1(string(b))
+}
+
+// readDiskFreeBytes reports how much free space is available on the data
+// volume, via syscall.Statfs on dataDir() — /data by default, CARLOS_DATA_DIR
+// when set. Statfs failure or a zero-block filesystem -> nil rather than a
+// crash.
+func readDiskFreeBytes() *int64 {
+	var st syscall.Statfs_t
+	if err := syscall.Statfs(dataDir(), &st); err != nil {
+		return nil
+	}
+	if st.Blocks == 0 {
+		return nil
+	}
+	freeBytes := int64(st.Bavail) * st.Bsize
+	return &freeBytes
 }

@@ -4,6 +4,23 @@
 // HERE, in the process that does the counting and banding, not downstream —
 // a merge step or a page template can only leak what this package already
 // let through.
+//
+// Box.Metrics is the one deliberate exception to that rule, not a hole in
+// it: a raw, unbanded block (real byte counts, a load average, the running
+// build, tunnel state) that CollectBox attaches to the Box it returns, which
+// WriteBox lands in status/boxes/<label>.json alongside everything else this
+// package computes. That file is bucket-private — the deployment bucket
+// blocks all public access (infra/modules/deployment-buckets), and the edge
+// process's fixed three-object menu (internal/edge/status.go) only ever
+// serves "/", "/fleet.json", and "/status.css"; a request for
+// status/boxes/<label>.json 404s the same as any other unlisted path. Only
+// fleet-status machinery (loadBoxes in fleet.go) and operators with bucket
+// credentials ever read it. The public merge step, fleet.go's BuildFleet,
+// copies Box's fields into FleetBox one at a time by field name and simply
+// never names Metrics — so the banded-words-only commitment on fleet.json
+// holds by construction, not by a filter that could be forgotten. See
+// dryrun.go's leak fixtures, which assert a raw metric value survives into
+// the box object but never into fleet.json or index.html.
 package status
 
 import (
@@ -52,6 +69,37 @@ type Probes struct {
 	// zero; 0 is itself a real, confident answer when every canary route on
 	// the box is fresh, or there are none at all.
 	ExpiredCanaries *int
+
+	// MemTotalBytes, MemAvailBytes, Load1, and DiskFreeBytes are the raw
+	// numbers MemFrac/DiskFrac above are already computed FROM — CollectBox
+	// still bands MemFrac/DiskFrac into Load/Capacity as always, but also
+	// carries these through unbanded into Box.Metrics, the package's one
+	// documented private exception (see the package doc comment). nil means
+	// unknown, same as every other pointer field here.
+	MemTotalBytes *int64
+	MemAvailBytes *int64
+	Load1         *float64
+	DiskFreeBytes *int64
+	// Release is the running binary's version.Build (a short sha or similar),
+	// and Tunnel is one of ""|"connected"|"reconnecting" — both land in
+	// Box.Metrics unbanded, like the four numeric fields above. "" means
+	// unknown/not-applicable for both, never a guess.
+	Release string
+	Tunnel  string
+}
+
+// BoxMetrics is the raw, PRIVATE block: real numbers, never banded. It lives
+// in status/boxes/<label>.json — which only fleet-status machinery and
+// operators read — and is deliberately NOT copied into FleetBox, so the
+// publicly served fleet.json keeps the banded-words-only commitment. See the
+// package doc comment for why this block is safe to exist at all.
+type BoxMetrics struct {
+	MemTotalBytes *int64   `json:"mem_total_bytes,omitempty"`
+	MemAvailBytes *int64   `json:"mem_avail_bytes,omitempty"`
+	Load1         *float64 `json:"load1,omitempty"`
+	DiskFreeBytes *int64   `json:"disk_free_bytes,omitempty"`
+	Release       string   `json:"release,omitempty"` // running binary's version.Build
+	Tunnel        string   `json:"tunnel,omitempty"`  // ""|"connected"|"reconnecting"
 }
 
 // RouteCounts is aggregate-only: no host, no socket path, just how many.
@@ -77,7 +125,14 @@ type Replication struct {
 
 // Box is one box's self-report: what CollectBox produces and WriteBox
 // serializes. Every field here has already had its needles pulled — there is
-// no hostname, machine id, or raw ratio anywhere in this type.
+// no hostname, machine id, or raw ratio anywhere in this type — with exactly
+// one deliberate exception: Metrics, the raw/private block documented on the
+// package comment and on BoxMetrics itself. Every OTHER field on Box is
+// still bound by the no-raw-numbers rule; Metrics is not "one more field",
+// it's the one place that rule is intentionally suspended, gated by staying
+// bucket-private (see the package doc) and excluded from FleetBox by
+// construction (fleet.go's BuildFleet copies fields one at a time and never
+// names Metrics).
 type Box struct {
 	GeneratedAt time.Time   `json:"generated_at"`
 	Label       string      `json:"label"`
@@ -110,6 +165,12 @@ type Box struct {
 	// is exactly the kind of identifying detail this package's whole design
 	// refuses to carry, but how many is aggregate and safe.
 	ExpiredCanaries *int `json:"expired_canaries"`
+	// Metrics is the raw/private exception documented above and on
+	// BoxMetrics — omitted entirely (not a present-but-empty object) when
+	// CollectBox has nothing to report, so an old parser reading a box this
+	// package wrote before Metrics existed, and a box that genuinely can't
+	// answer any of the six fields, produce the identical absent-key shape.
+	Metrics *BoxMetrics `json:"metrics,omitempty"`
 }
 
 // replHealthyWithin is the lag under which replication counts as healthy.
@@ -265,7 +326,7 @@ func CollectBox(routes []registry.Route, p Probes, now time.Time) Box {
 		healthy = &h
 	}
 
-	return Box{
+	box := Box{
 		GeneratedAt:       now,
 		Label:             Label(p.MachineID),
 		Region:            p.Region,
@@ -277,6 +338,22 @@ func CollectBox(routes []registry.Route, p Probes, now time.Time) Box {
 		ConfigPathRunning: p.ConfigPathRunning,
 		ExpiredCanaries:   p.ExpiredCanaries,
 	}
+
+	// Metrics attaches only when something is known — an all-unknown Probes
+	// publishes no block at all, the same "unknown stays absent, never a
+	// guess" rule every other field on Box follows, and it keeps a box that
+	// can't answer any of the six fields indistinguishable on the wire from
+	// a box running code that predates Metrics entirely.
+	if p.MemTotalBytes != nil || p.MemAvailBytes != nil || p.Load1 != nil ||
+		p.DiskFreeBytes != nil || p.Release != "" || p.Tunnel != "" {
+		box.Metrics = &BoxMetrics{
+			MemTotalBytes: p.MemTotalBytes, MemAvailBytes: p.MemAvailBytes,
+			Load1: p.Load1, DiskFreeBytes: p.DiskFreeBytes,
+			Release: p.Release, Tunnel: p.Tunnel,
+		}
+	}
+
+	return box
 }
 
 // WriteBox marshals a Box indented (human-diffable in the bucket) and writes

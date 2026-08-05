@@ -11,6 +11,7 @@ import (
 	"errors"
 	"os"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -445,6 +446,89 @@ func FleetView(ctx context.Context, s release.Store) (*status.Fleet, error) {
 		return nil, err
 	}
 	return &f, nil
+}
+
+// HostRow is one box's PRIVATE detail line on the operator fleet page: the
+// raw block status.Box carries and fleet.json deliberately never publishes
+// (internal/status's package comment), plus whether the box is still
+// reporting at all.
+//
+// Metrics is nil for a box that is STALE as well as for one that never
+// reported any — suppression happens here, in the view model, not in the
+// template. That is the point: an unreachable host's last happy numbers must
+// never reach the page, and the only way to be sure of that is for the page
+// to never be handed them. A template condition would be one careless
+// {{if}}-rearrangement away from printing a dead box's memory as a current
+// figure.
+type HostRow struct {
+	Label  string
+	Region string
+	// Stale is status.BoxStale — the fleet's one staleness rule, measured
+	// against status.SnapshotPeriod, so this table and the published boxes
+	// table above it can never disagree about which host is dark.
+	Stale bool
+	// LastSeen is the snapshot's own GeneratedAt and Dark is how long ago that
+	// was, pre-rendered ("1h2m"). Dark is set only for a stale row: it is the
+	// one thing an unreachable host is allowed to say about itself.
+	LastSeen time.Time
+	Dark     string
+	Metrics  *status.BoxMetrics
+}
+
+// HostRows reads every per-box snapshot (status.LoadBoxes — the same loader
+// and the same skip-corrupt rule the public merge uses) and turns it into the
+// operator page's private host table, sorted by label so the order is stable
+// across refreshes.
+//
+// A nil store is not an error: a deployment configured without a bucket
+// handle simply has no host detail to show, and the fleet page renders
+// without the section rather than failing. Same posture for the caller on a
+// read error — see handleFleet.
+func HostRows(ctx context.Context, s release.Store, now time.Time) ([]HostRow, error) {
+	if s == nil {
+		return nil, nil
+	}
+	boxes, err := status.LoadBoxes(ctx, s)
+	if err != nil {
+		return nil, err
+	}
+	rows := make([]HostRow, 0, len(boxes))
+	for _, b := range boxes {
+		row := HostRow{
+			Label:    b.Label,
+			Region:   b.Region,
+			Stale:    status.BoxStale(b, now, status.SnapshotPeriod),
+			LastSeen: b.GeneratedAt,
+			Metrics:  b.Metrics,
+		}
+		if row.Stale {
+			row.Dark = humanAge(now.Sub(b.GeneratedAt))
+			row.Metrics = nil // an unreachable host shows no numbers at all
+		}
+		rows = append(rows, row)
+	}
+	sort.Slice(rows, func(i, j int) bool { return rows[i].Label < rows[j].Label })
+	return rows, nil
+}
+
+// humanAge renders how long a box has been dark at the resolution an operator
+// actually reads it at: minutes up to an hour, then hours and minutes, then
+// days. Never seconds — a snapshot is only ever called stale after three
+// missed five-minute ticks, so second-level precision would be false detail —
+// and never a negative age: a box whose clock runs ahead of the console's
+// reads as "0m", not as a time traveller.
+func humanAge(d time.Duration) string {
+	if d < 0 {
+		d = 0
+	}
+	switch {
+	case d < time.Hour:
+		return strconv.Itoa(int(d.Minutes())) + "m"
+	case d < 24*time.Hour:
+		return strconv.Itoa(int(d.Hours())) + "h" + strconv.Itoa(int(d.Minutes())%60) + "m"
+	default:
+		return strconv.Itoa(int(d.Hours())/24) + "d" + strconv.Itoa(int(d.Hours())%24) + "h"
+	}
 }
 
 // versionsCap bounds the app page's release list.

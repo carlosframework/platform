@@ -19,12 +19,14 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 	"text/tabwriter"
 	"time"
 
 	"github.com/carlosframework/platform/internal/appconfig"
 	"github.com/carlosframework/platform/internal/edge"
+	"github.com/carlosframework/platform/internal/host"
 	"github.com/carlosframework/platform/internal/ledger"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
@@ -217,7 +219,22 @@ func runInstances(args []string) {
 // back to the app's default bundle and needs no bucket check — there is
 // nothing to prove exists.
 //
-// When BOTH flags are given, both rails must resolve cleanly before EITHER
+// A third, independent axis, -tunnel, names the reverse channel a route is
+// bound to at the edge (registry.Route.Tunnel — backing for later work in
+// the remote-host-agent feature, issue #53). It is simpler than -environment
+// in one way and matches it in another: shape is checked the same way
+// (registry.ValidTunnelName, same [a-z0-9-]{1,32} pattern as
+// ValidEnvironmentName), but there is no bucket to check EXISTENCE against
+// (a tunnel only becomes real once a host-agent dials in under that name) —
+// and it is -host only, since there is no bulk sibling to SetTunnel, so -app
+// + -tunnel is refused outright rather than silently doing nothing. Same
+// "-tunnel -" clear sentinel and the same platformCanaryOwnedRow refusal as
+// -channel/-environment, for the same structural reason. It writes through
+// its own SetTunnel call, independent of the -channel/-environment switch
+// below — with only ever one candidate, there is no combined transaction for
+// it to join.
+//
+// When BOTH -channel and -environment are given, both rails must resolve cleanly before EITHER
 // axis writes: a single combined transaction (SetChannelsAndEnvironments)
 // commits both columns for every candidate together, so a combined move can
 // never leave a route repointed on one axis but not the other.
@@ -270,23 +287,28 @@ func runRoute(args []string) {
 	channel := fs.String("channel", "", "release channel to subscribe the route(s) to")
 	environment := fs.String("environment", "",
 		`named config environment to bind the route(s) to (must already exist in the bucket); "-" clears to default`)
+	tunnel := fs.String("tunnel", "",
+		`name of the reverse channel backing this route at the edge; "-" clears to a Socket/Addr-routed upstream (host only, no -app)`)
 	allowVersionChange := fs.Bool("allow-version-change", false,
 		"allow repointing to a channel that RESOLVES but holds a different version than the route currently serves "+
 			"(never overrides an unresolvable target, a bad signature, or a missing pubkey)")
 	dryRun := fs.Bool("dry-run", false, "run the full safety-rail check and print the plan, but write nothing")
 	fs.Parse(args)
 
-	const usage = "usage: carlos route -host <host> [-channel <channel>] [-environment <name>] [-registry <db>] [-allow-version-change] [-dry-run]\n" +
+	const usage = "usage: carlos route -host <host> [-channel <channel>] [-environment <name>] [-tunnel <name>] [-registry <db>] [-allow-version-change] [-dry-run]\n" +
 		"   or: carlos route -app <app> [-channel <channel>] [-environment <name>] [-account <sqid|name|all>] [-account-id <sqid>] [-registry <db>] [-allow-version-change] [-dry-run]\n" +
-		"       (-account-id names ONE account by sqid and supersedes -account, \"all\" included)"
+		"       (-account-id names ONE account by sqid and supersedes -account, \"all\" included; -tunnel is -host only)"
 	if *host == "" && *app == "" {
 		log.Fatal(usage)
 	}
 	if *host != "" && *app != "" {
 		log.Fatal("route: -host and -app are mutually exclusive — name the one route, or the app whose routes to move\n\n" + usage)
 	}
-	if *channel == "" && *environment == "" {
-		log.Fatal(`route: at least one of -channel or -environment is required. "" only means stable-by-default at route CREATION (carlos add) — ` +
+	if *tunnel != "" && *app != "" {
+		log.Fatal("route: -tunnel is only supported with -host — bulk -app tunnel repointing is not implemented\n\n" + usage)
+	}
+	if *channel == "" && *environment == "" && *tunnel == "" {
+		log.Fatal(`route: at least one of -channel, -environment, or -tunnel is required. "" only means stable-by-default at route CREATION (carlos add) — ` +
 			"this verb sets an explicit binding, and needs an explicit target to set it to.")
 	}
 	if *channel != "" && !release.ValidChannel(*channel) {
@@ -320,6 +342,23 @@ func runRoute(args []string) {
 	resolvedEnv := *environment
 	if envClear {
 		resolvedEnv = ""
+	}
+	// tunnelClear is the same "-" clear sentinel as -environment's, checked
+	// before ValidTunnelName for the same reason envClear precedes
+	// ValidEnvironmentName above: a bare hyphen fits [a-z0-9-]{1,32} and
+	// would otherwise be treated as a real tunnel name. Unlike -environment
+	// there is no reserved name and no bucket to validate EXISTENCE against
+	// here — a tunnel name only becomes real once the host-agent dials in
+	// under it (later work in this feature) — but the shape itself is
+	// checked, same as -environment's, since this name is later matched
+	// against a dialed-in identity and may build keys.
+	tunnelClear := *tunnel == "-"
+	if *tunnel != "" && !tunnelClear && !registry.ValidTunnelName(*tunnel) {
+		log.Fatalf("route: %q is not a valid tunnel name — want [a-z0-9-]{1,32}", *tunnel)
+	}
+	resolvedTunnel := *tunnel
+	if tunnelClear {
+		resolvedTunnel = ""
 	}
 
 	r, err := registry.Open(*regPath)
@@ -594,6 +633,30 @@ func runRoute(args []string) {
 				"%s: %s — no flag overrides a row this verb does not own", v.rt.Host, v.note))
 		}
 	}
+	// The tunnel rail: -host only (the -app refusal above guarantees exactly
+	// one candidate whenever -tunnel is set), and unlike -channel/-environment
+	// there is no existence check — a tunnel only becomes real once the
+	// host-agent dials in under that name, so there is no bucket store to
+	// consult yet. Same Platform+Canary refusal as the other two axes, for
+	// the same structural reason (platformCanaryOwnedRow's doc comment covers
+	// all three columns it guards).
+	var tunnelFrom string
+	tunnelNoop, tunnelWillWrite := false, false
+	if *tunnel != "" {
+		rt := candidates[0]
+		tunnelFrom = rt.Tunnel
+		switch {
+		case tunnelFrom == resolvedTunnel:
+			tunnelNoop = true
+		case platformCanaryOwnedRow(rt):
+			refusals = append(refusals, fmt.Sprintf(
+				"%s: Platform+Canary route — its whole row is rebuilt by the domains reconciler's canary-minting "+
+					"pass (internal/domains/reconcile.go) — this verb does not own this row, no flag overrides that",
+				rt.Host))
+		default:
+			tunnelWillWrite = true
+		}
+	}
 	if len(refusals) > 0 {
 		for _, msg := range refusals {
 			fmt.Fprintln(os.Stderr, msg)
@@ -631,6 +694,15 @@ func runRoute(args []string) {
 			}
 		}
 	}
+	// The tunnel axis writes independently of the channel/environment switch
+	// above — it has no bulk sibling to combine into their transactions (it
+	// is always exactly one candidate; see the -app refusal above), so there
+	// is nothing for it to be atomic WITH.
+	if tunnelWillWrite && !*dryRun {
+		if err := r.SetTunnel(candidates[0].Host, resolvedTunnel); err != nil {
+			log.Fatalf("route: write: %v", err)
+		}
+	}
 
 	prefix := ""
 	if *dryRun {
@@ -641,6 +713,12 @@ func runRoute(args []string) {
 			return "default"
 		}
 		return e
+	}
+	tunnelLabel := func(t string) string {
+		if t == "" {
+			return "none"
+		}
+		return t
 	}
 	for i := range candidates {
 		if chanVerdicts != nil {
@@ -657,6 +735,13 @@ func runRoute(args []string) {
 				fmt.Printf("%s: environment already %s — nothing to do\n", v.rt.Host, envLabel(resolvedEnv))
 			} else {
 				fmt.Printf("%s%s: environment %s -> %s\n", prefix, v.rt.Host, envLabel(v.from), envLabel(resolvedEnv))
+			}
+		}
+		if *tunnel != "" && i == 0 {
+			if tunnelNoop {
+				fmt.Printf("%s: tunnel already %s — nothing to do\n", candidates[0].Host, tunnelLabel(resolvedTunnel))
+			} else {
+				fmt.Printf("%s%s: tunnel %s -> %s\n", prefix, candidates[0].Host, tunnelLabel(tunnelFrom), tunnelLabel(resolvedTunnel))
 			}
 		}
 	}
@@ -1560,12 +1645,13 @@ func runKeygen(args []string) {
 }
 
 // statusUsage is shared between "no flag given" and "-h/--help" so an
-// operator gets the same explanation either way: this verb only has a
-// dry-run mode. The fleet status page's LIVE publish loop (CollectBox ->
-// WriteBox on every box, BuildFleet -> PublishFleet on the lease holder)
-// runs inside the box agent's own 5-minute tick, not from a one-shot CLI
-// invocation — there is deliberately no "carlos status publish" here.
+// operator gets the same explanation either way: this verb reads and checks,
+// it never publishes. The fleet status page's PUBLISH loop (CollectBox ->
+// WriteBox on every box, BuildFleet -> PublishFleet on the lease holder) runs
+// inside the box agent's own 5-minute tick — there is deliberately no
+// "carlos status publish" here; -live only reads what those ticks wrote.
 const statusUsage = `usage: carlos status -dry-run <dir>
+       carlos status -live
 
   -dry-run <dir>  build a throwaway fleet stuffed with fixture secrets
                    (hostnames, a machine id, mid-band fractions), run it
@@ -1576,19 +1662,32 @@ const statusUsage = `usage: carlos status -dry-run <dir>
                    scratch directory before ever pointing this binary at a
                    real bucket.
 
-carlos status has no live mode: the fleet status page is published every 5
-minutes by the box agent's own status lease holder (see "carlos agent"),
-never by a one-shot CLI invocation.
+  -live            read status/boxes/*.json out of the status bucket and print
+                   one line per host: release, tunnel state, memory, load and
+                   free disk — raw figures, never published on the public
+                   status page. A host that has stopped reporting prints as
+                   UNREACHABLE with how long it has been dark and none of its
+                   last readings. Needs bucket credentials and
+                   CARLOS_STATUS_BUCKET (or CARLOS_DEPLOYMENT_BUCKET, the same
+                   defaulting the agent's own status loop applies).
 `
 
-// RunStatus is the "carlos status" verb: dry-run only. Modeled on ops.Run's
-// FlagSet shape (main.go's "ops" case), but flatter — status has exactly one
-// mode today, so there is no sub-verb dispatch to build out yet.
+// RunStatus is the "carlos status" verb: a fixture dry-run and a live read of
+// what the fleet's boxes last reported. Modeled on ops.Run's FlagSet shape
+// (main.go's "ops" case), but flatter — two independent modes, no sub-verb
+// dispatch.
 func RunStatus(args []string) {
 	fs := flag.NewFlagSet("status", flag.ExitOnError)
 	dryRunDir := fs.String("dry-run", "", "build a fixture fleet, publish it into this directory, and verify no leaks")
+	liveFlag := fs.Bool("live", false, "read status/boxes/*.json from the status bucket and print per-host metrics")
 	fs.Parse(args)
 
+	if *liveFlag {
+		if err := statusLive(os.Stdout); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
 	if *dryRunDir == "" {
 		fmt.Fprint(os.Stderr, statusUsage)
 		os.Exit(1)
@@ -1596,4 +1695,96 @@ func RunStatus(args []string) {
 	if err := status.DryRun(*dryRunDir, os.Stdout); err != nil {
 		log.Fatal(err)
 	}
+}
+
+// statusLive prints what every box in the fleet last reported about itself,
+// read straight from status/boxes/ — the private snapshots, raw numbers and
+// all, which is why this needs the operator's own bucket credentials and why
+// nothing here is ever served publicly (see internal/status's package
+// comment). Bucket resolution is host.ResolveStatusBucket, the identical
+// CARLOS_STATUS_BUCKET-then-CARLOS_DEPLOYMENT_BUCKET rule the agent's status
+// loop uses, so this reads exactly the bucket the agents write.
+func statusLive(w io.Writer) error {
+	ctx := context.Background()
+	bucket := host.ResolveStatusBucket(os.Getenv)
+	if bucket == "" {
+		return fmt.Errorf("set CARLOS_STATUS_BUCKET or CARLOS_DEPLOYMENT_BUCKET")
+	}
+	s, err := release.NewS3Store(ctx, bucket)
+	if err != nil {
+		return err
+	}
+	boxes, err := status.LoadBoxes(ctx, s)
+	if err != nil {
+		return err
+	}
+	printLiveBoxes(w, boxes, time.Now())
+	return nil
+}
+
+// printLiveBoxes is statusLive's rendering half, split out so it can be
+// asserted on without a bucket. One line per box, label-sorted so two runs
+// diff on the fleet rather than on list order.
+//
+// A stale box (status.BoxStale — the same rule the console and the published
+// boxes table use) prints UNREACHABLE and how long it has been dark, and
+// deliberately NOT its last readings: those numbers described a machine that
+// has since stopped answering, and printing them in the same columns as a
+// live host's is how an outage gets read as fine. A fresh box that carries no
+// metrics block at all is a host running code from before the block existed —
+// which is a fact worth stating, not a row of zeros.
+func printLiveBoxes(w io.Writer, boxes []status.Box, now time.Time) {
+	sorted := append([]status.Box(nil), boxes...)
+	sort.Slice(sorted, func(i, j int) bool { return sorted[i].Label < sorted[j].Label })
+	for _, b := range sorted {
+		if status.BoxStale(b, now, status.SnapshotPeriod) {
+			fmt.Fprintf(w, "%-24s %-12s UNREACHABLE (last heartbeat %s ago)\n",
+				b.Label, orDash(b.Region), now.Sub(b.GeneratedAt).Round(time.Minute))
+			continue
+		}
+		m := b.Metrics
+		if m == nil {
+			fmt.Fprintf(w, "%-24s %-12s ok (no metrics block — pre-upgrade host)\n", b.Label, orDash(b.Region))
+			continue
+		}
+		fmt.Fprintf(w, "%-24s %-12s release=%s tunnel=%s mem=%s/%s load=%s disk-free=%s\n",
+			b.Label, orDash(b.Region), orDash(m.Release), orDash(m.Tunnel),
+			humanBytes(m.MemAvailBytes), humanBytes(m.MemTotalBytes),
+			humanFloat(m.Load1), humanBytes(m.DiskFreeBytes))
+	}
+}
+
+// orDash, humanBytes and humanFloat render one field of a metrics block.
+// Unknown is a dash in all three — never a zero, never a blank column: the
+// status package carries "I couldn't measure this" as a nil pointer all the
+// way to here precisely so the reader can tell it apart from a measured zero.
+func orDash(s string) string {
+	if s == "" {
+		return "-"
+	}
+	return s
+}
+
+func humanBytes(v *int64) string {
+	if v == nil {
+		return "-"
+	}
+	b := float64(*v)
+	switch {
+	case b >= 1<<30:
+		return fmt.Sprintf("%.1fGB", b/(1<<30))
+	case b >= 1<<20:
+		return fmt.Sprintf("%.1fMB", b/(1<<20))
+	case b >= 1<<10:
+		return fmt.Sprintf("%.1fKB", b/(1<<10))
+	default:
+		return fmt.Sprintf("%dB", *v)
+	}
+}
+
+func humanFloat(v *float64) string {
+	if v == nil {
+		return "-"
+	}
+	return fmt.Sprintf("%.2f", *v)
 }

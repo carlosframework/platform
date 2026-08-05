@@ -23,7 +23,7 @@ capable model — exact values, file paths and interfaces go in the brief.
 ## Build & test
 
 - `go build ./...`, `go vet ./...`, `go test ./... -count=1` — all clean, all
-  14 packages, before any commit lands.
+  18 packages, before any commit lands.
 - `gofmt -l` clean for files you touch (three pre-existing unformatted files
   elsewhere are left alone).
 - Sandbox note: use `GOCACHE=/tmp/claude-1001/gocache GOFLAGS=-mod=mod

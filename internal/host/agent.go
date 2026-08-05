@@ -90,6 +90,7 @@ import (
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/status"
+	"github.com/carlosframework/platform/internal/version"
 )
 
 // dataDir resolves the fleet data directory (CARLOS_DATA_DIR, default /data).
@@ -158,7 +159,12 @@ func RunAgent(args []string) {
 	// The same serving loop as `carlos edge`, with the activator injected.
 	// Caching applies here too: cached hits still avoid the activator, which
 	// is the entire point of checking the cache before the hibernation branch.
-	edge.RunWithActivator(args, act, cache)
+	// The ready hook fires synchronously, just before the blocking serve, so
+	// tunnelLoop is handed off to its own goroutine rather than called here —
+	// calling it directly would block the front door forever.
+	edge.RunWithActivatorReady(args, act, cache, func(e *edge.Edge) {
+		go tunnelLoop(e)
+	})
 
 	// The edge has drained; take the children down too (they're this process's
 	// children — orphaning them would strand their leases until TTL expiry).
@@ -805,6 +811,16 @@ func domainsLoop(reg *registry.Registry, acmeCacheFlag string) {
 // has other env-reading tests; a plain map/func seam avoids that coupling
 // entirely.
 func resolveStatusBucket(getenv func(string) string) string {
+	return ResolveStatusBucket(getenv)
+}
+
+// ResolveStatusBucket is resolveStatusBucket for callers outside this package
+// — `carlos status -live` reads the boxes an agent wrote, and it must land on
+// the SAME bucket the agent's status loop writes to, including the
+// CARLOS_DEPLOYMENT_BUCKET fallback. Exported as a second name over one
+// implementation rather than renamed at every internal call site, so the
+// defaulting rule documented above stays in exactly one function.
+func ResolveStatusBucket(getenv func(string) string) string {
 	if b := getenv("CARLOS_STATUS_BUCKET"); b != "" {
 		return b
 	}
@@ -852,7 +868,7 @@ func statusLoop(reg *registry.Registry) {
 	// by accident (or on purpose) and end up with the agent writing status
 	// to a bucket the edge/console never look at — this line is the one
 	// place an operator can confirm which bucket actually won.
-	log.Printf("agent: status loop armed (5min + jitter), publishing to bucket %s", bucket)
+	log.Printf("agent: status loop armed (%s + jitter), publishing to bucket %s", status.SnapshotPeriod, bucket)
 
 	// canaryStore/canaryPub resolve the release deployment config
 	// countExpiredCanaries needs to answer §5's "how many canaries on this
@@ -869,13 +885,18 @@ func statusLoop(reg *registry.Registry) {
 	canaryStore, _ := openDeployStore(ctx)
 	canaryPub, _ := release.ParsePublicKey(os.Getenv("CARLOS_RELEASE_PUBKEY"), "CARLOS_RELEASE_PUBKEY")
 
+	// status.SnapshotPeriod IS this cadence — the const is named for the tick
+	// below, and every reader that judges a box stale (the published boxes
+	// table, the console's private host detail, `carlos status -live`) measures
+	// against it, so changing it here must move them together rather than
+	// leaving them judging a heartbeat that arrives on a different beat.
 	// Jittered on the same shape as adoptLoop's delay: every box on the same
-	// 5-minute cadence would all hit the lease and the bucket in the same
-	// second otherwise.
+	// cadence would all hit the lease and the bucket in the same second
+	// otherwise.
 	delay := time.Minute
 	for {
 		time.Sleep(delay)
-		delay = 5*time.Minute + rand.N(time.Minute)
+		delay = status.SnapshotPeriod + rand.N(time.Minute)
 
 		// Routes are listed here (not left to statusTick's own reg.List())
 		// because the Listening probe needs to know which sockets are
@@ -890,6 +911,7 @@ func statusLoop(reg *registry.Registry) {
 			continue
 		}
 
+		memTotal, memAvail := readMemBytes()
 		p := status.Probes{
 			MachineID: readMachineID(),
 			Region:    boxRegion,
@@ -918,6 +940,12 @@ func statusLoop(reg *registry.Registry) {
 			// skew?) would be worse than the honest null CollectBox already
 			// knows how to carry — wiring this up is a seam for later, not
 			// a gap to paper over now.
+			MemTotalBytes: memTotal,
+			MemAvailBytes: memAvail,
+			Load1:         readLoad1(),
+			DiskFreeBytes: readDiskFreeBytes(),
+			Release:       version.Build,
+			Tunnel:        tunnelState(),
 		}
 
 		// path.Join (an S3 key, not a filesystem path — matches
@@ -970,8 +998,10 @@ func statusTick(ctx context.Context, s release.Store, reg *registry.Registry, p 
 		return nil
 	}
 
-	const fleetPeriod = 5 * time.Minute // matches statusLoop's own tick cadence
-	fleet, err := status.BuildFleet(ctx, s, routes, now, fleetPeriod)
+	// status.SnapshotPeriod is this loop's own tick cadence, named once in the
+	// status package so the console's private host table and `carlos status
+	// -live` measure staleness against the same period this publish does.
+	fleet, err := status.BuildFleet(ctx, s, routes, now, status.SnapshotPeriod)
 	if err != nil {
 		return err
 	}
