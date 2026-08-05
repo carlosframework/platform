@@ -17,6 +17,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -300,6 +301,26 @@ func (h *TunnelHub) State(name string) string {
 		return "connected"
 	}
 	return ""
+}
+
+// ConnectedOfFleet returns every currently-connected channel name belonging
+// to fleet — the "<fleet>/<label>" names whose prefix matches — sorted. This
+// is what makes the edge's fleet-route fallback (edge.go's fleetProxy)
+// deterministic: "any connected box of this fleet" always picks the same one
+// for a given live set, first entry, rather than whatever order Go's map
+// iteration happens to produce.
+func (h *TunnelHub) ConnectedOfFleet(fleet string) []string {
+	prefix := fleet + "/"
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	var out []string
+	for name := range h.conns {
+		if strings.HasPrefix(name, prefix) {
+			out = append(out, name)
+		}
+	}
+	slices.Sort(out)
+	return out
 }
 
 type roundTripperFunc func(*http.Request) (*http.Response, error)

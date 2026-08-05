@@ -237,6 +237,7 @@ func (e *Edge) Reload() error {
 		// viaTunnel: this host's bytes leave the box over a reverse channel,
 		// which is what disqualifies it from hibernation below.
 		viaTunnel := false
+		fleet, isFleetPlaced := registry.FleetPlacement(t.Region)
 		switch {
 		// Both reverse proxies get the Carlos-Purge response hook
 		// (purge_header.go): the app declares its own cache invalidations on
@@ -280,6 +281,21 @@ func (e *Edge) Reload() error {
 			p.ModifyResponse = e.purgeModifier(t)
 			proxy = p
 			viaTunnel = true
+		// Fleet placement (Region == "fleet/<name>", registry.FleetPlacement) is
+		// a customer-fleet route: its bytes leave the box over the SAME reverse
+		// channel a `-tunnel` binding uses, just resolved dynamically per
+		// request rather than to one fixed name — see fleetProxy. Guarded on
+		// e.tunnels for the identical reason the Tunnel case above is: a
+		// fleet-placed route on a hub-less edge degrades to its old Socket/Addr
+		// (or goes unserved) rather than the box silently going dark for a
+		// config gap that isn't its fault. viaTunnel is shared with the Tunnel
+		// case on purpose — a fleet-served instance is exactly as un-wakeable
+		// locally as a `-tunnel`-bound one; see the hibernation comment below.
+		case isFleetPlaced && e.tunnels != nil:
+			p := fleetProxy(fleet, t.FleetBox, e.tunnels)
+			p.ModifyResponse = e.purgeModifier(t)
+			proxy = p
+			viaTunnel = true
 		case t.Socket != "":
 			p := unixProxy(t.Socket)
 			p.ModifyResponse = e.purgeModifier(t)
@@ -308,7 +324,13 @@ func (e *Edge) Reload() error {
 		// local copy of the app beside the remote one. Leaving such a host out
 		// of `managed` is also what retires the local child a repointed route
 		// left running (RetireExcept, below) — the app moved to the remote
-		// host, so the process it left behind here should go.
+		// host, so the process it left behind here should go. A fleet-placed
+		// route is the identical case (viaTunnel is set for both): whichever
+		// fleet box ends up serving it wakes its OWN local instance — that
+		// box's own activator, a separate process on a separate machine — so
+		// this platform edge must never manage it either. The lease race is
+		// the backstop if the fallback rule (fleetProxy) ever routes two
+		// requests to two different boxes for the same route in a gap.
 		hib := e.act != nil && t.Kind == "instance" && t.Hibernate && !viaTunnel
 		if hib {
 			managed[t.Host] = true
@@ -957,6 +979,78 @@ func tunnelProxy(name string, hub *TunnelHub) *httputil.ReverseProxy {
 			scrubInboundPurgeHeader(pr)
 		},
 		Transport: hub.transportFor(name),
+	}
+}
+
+// errFleetDark is the sentinel fleetProxy's Transport returns when fleet has
+// no connected channel at all — neither the route's bound box nor any
+// fallback. fleetProxy's ErrorHandler recognizes it and answers a clean 503
+// with Retry-After: 2 instead of the ReverseProxy default (a 502 with a
+// "context deadline exceeded"-flavored body that reads like a broken backend
+// rather than "no box is home right now, try again shortly").
+var errFleetDark = errors.New("edge: fleet has no connected channel")
+
+// fleetChannelFor picks which channel name to dial for one request against a
+// fleet-placed route, per the brief's binding/fallback rule:
+//
+//  1. boxLabel (the route's bound box, Route.FleetBox) if its channel
+//     "<fleet>/<boxLabel>" is connected.
+//  2. else the first name in ConnectedOfFleet(fleet)'s sorted order — ANY
+//     connected box of the fleet. That box's own activator wakes its
+//     instance locally; a bound-but-different box racing it awake is the
+//     lease's job to arbitrate, not this edge's.
+//  3. else "" — the fleet is dark.
+//
+// boxLabel may be "" (a route that wants a fleet but has no box assigned
+// yet), which just skips straight to the fallback step.
+func fleetChannelFor(fleet, boxLabel string, hub *TunnelHub) string {
+	if boxLabel != "" {
+		if bound := fleet + "/" + boxLabel; hub.State(bound) == "connected" {
+			return bound
+		}
+	}
+	if names := hub.ConnectedOfFleet(fleet); len(names) > 0 {
+		return names[0]
+	}
+	return ""
+}
+
+// fleetProxy reverse-proxies a fleet-placed route (Region == "fleet/<fleet>",
+// registry.FleetPlacement) over whichever channel fleetChannelFor picks —
+// resolved PER REQUEST, mirroring tunnelProxy/transportFor above, so a bound
+// box reconnecting (or a fallback box's channel dropping mid-outage) between
+// two requests is picked up with no Reload needed. Same Host preservation
+// and purge-header discipline as tunnelProxy; the only difference is the
+// no-channel-at-all case, which answers 503 + Retry-After via ErrorHandler
+// instead of falling into ReverseProxy's default 502 (see errFleetDark).
+func fleetProxy(fleet, boxLabel string, hub *TunnelHub) *httputil.ReverseProxy {
+	return &httputil.ReverseProxy{
+		Rewrite: func(pr *httputil.ProxyRequest) {
+			pr.SetXForwarded()
+			pr.Out.URL.Scheme = "https"
+			pr.Out.URL.Host = pr.In.Host // h2 :authority = the real hostname
+			pr.Out.Host = pr.In.Host
+			scrubInboundPurgeHeader(pr)
+		},
+		Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+			name := fleetChannelFor(fleet, boxLabel, hub)
+			if name == "" {
+				return nil, errFleetDark
+			}
+			return hub.transportFor(name).RoundTrip(req)
+		}),
+		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
+			if errors.Is(err, errFleetDark) {
+				w.Header().Set("Retry-After", "2")
+				http.Error(w, "fleet unreachable: no connected box", http.StatusServiceUnavailable)
+				return
+			}
+			// Any other transport failure (e.g. the picked channel died between
+			// fleetChannelFor's check and the RoundTrip call) — same shape as
+			// httputil.ReverseProxy's own default handler: log and 502.
+			log.Printf("edge: fleet %s proxy error: %v", fleet, err)
+			w.WriteHeader(http.StatusBadGateway)
+		},
 	}
 }
 
