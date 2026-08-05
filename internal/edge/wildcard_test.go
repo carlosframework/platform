@@ -174,3 +174,52 @@ func TestLoadCachedAndRefreshWake(t *testing.T) {
 		t.Fatal("refresh with missing cert should wake the run loop")
 	}
 }
+
+func TestLoadCachedRejectsWrongCoverage(t *testing.T) {
+	// (a) a cert valid for the WRONG parent, stashed under abs.oncarlos.com's
+	// key — loadCached must refuse it and store nothing.
+	wrongParent, wrongParentKey := selfSignedWildcard(t, "bab.oncarlos.com", time.Now().Add(60*24*time.Hour))
+	rawWrongParent, err := encodeWildcardPEM(wrongParent, wrongParentKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cache := autocert.DirCache(t.TempDir())
+	if err := cache.Put(context.Background(), wildcardPEMKey("abs.oncarlos.com"), rawWrongParent); err != nil {
+		t.Fatal(err)
+	}
+	w := newWildcardManager(nil, "oncarlos.com", func() []string { return nil }, cache, nil)
+	if w.loadCached(context.Background(), "abs.oncarlos.com") {
+		t.Fatal("loadCached: want false for cert covering the wrong parent")
+	}
+	w.mu.Lock()
+	_, stored := w.certs["abs.oncarlos.com"]
+	w.mu.Unlock()
+	if stored {
+		t.Fatal("loadCached: must not store a cert that doesn't cover the parent")
+	}
+
+	// (b) a cert whose stored key does NOT match the leaf's public key.
+	cert, _ := selfSignedWildcard(t, "abs.oncarlos.com", time.Now().Add(60*24*time.Hour))
+	otherKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawMismatch, err := encodeWildcardPEM(cert, otherKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cache2 := autocert.DirCache(t.TempDir())
+	if err := cache2.Put(context.Background(), wildcardPEMKey("abs.oncarlos.com"), rawMismatch); err != nil {
+		t.Fatal(err)
+	}
+	w2 := newWildcardManager(nil, "oncarlos.com", func() []string { return nil }, cache2, nil)
+	if w2.loadCached(context.Background(), "abs.oncarlos.com") {
+		t.Fatal("loadCached: want false for key/leaf mismatch")
+	}
+	w2.mu.Lock()
+	_, stored2 := w2.certs["abs.oncarlos.com"]
+	w2.mu.Unlock()
+	if stored2 {
+		t.Fatal("loadCached: must not store a cert whose key doesn't match its leaf")
+	}
+}

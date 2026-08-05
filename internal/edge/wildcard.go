@@ -25,6 +25,7 @@ package edge
 import (
 	"bytes"
 	"context"
+	"crypto"
 	"crypto/ecdsa"
 	"crypto/tls"
 	"crypto/x509"
@@ -185,15 +186,35 @@ func (w *wildcardManager) loadCached(ctx context.Context, parent string) bool {
 	if err == nil {
 		var cert *tls.Certificate
 		if cert, err = parseWildcardPEM(raw); err == nil {
-			w.mu.Lock()
-			w.certs[parent] = cert
-			w.mu.Unlock()
-			log.Printf("edge: wildcard *.%s loaded from cache (valid until %s)", parent, cert.Leaf.NotAfter.Format(time.RFC3339))
-			return true
+			if !coversParent(cert, parent) {
+				err = errors.New("cached cert does not cover parent or key mismatch")
+			} else {
+				w.mu.Lock()
+				w.certs[parent] = cert
+				w.mu.Unlock()
+				log.Printf("edge: wildcard *.%s loaded from cache (valid until %s)", parent, cert.Leaf.NotAfter.Format(time.RFC3339))
+				return true
+			}
 		}
 	}
 	log.Printf("edge: wildcard *.%s: cached cert unreadable (%v) — will re-obtain", parent, err)
 	return false
+}
+
+// coversParent reports whether cert is usable as *.<parent>: the leaf must
+// name a one-label host under parent and the private key must match the
+// leaf. A cached entry failing this is treated as unreadable — served
+// certs must never be worse than no cert (per-host issuance covers).
+func coversParent(cert *tls.Certificate, parent string) bool {
+	if cert.Leaf == nil || cert.Leaf.VerifyHostname("acme-probe."+parent) != nil {
+		return false
+	}
+	priv, ok := cert.PrivateKey.(interface{ Public() crypto.PublicKey })
+	if !ok {
+		return false
+	}
+	pub, ok := priv.Public().(interface{ Equal(crypto.PublicKey) bool })
+	return ok && pub.Equal(cert.Leaf.PublicKey)
 }
 
 // wildcardPEMKey is the cache key for a parent's wildcard cert+key PEM —
