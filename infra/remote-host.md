@@ -63,8 +63,10 @@ Set in the edge box's `host.env`:
 name in `CARLOS_TUNNEL_CLIENTS` must match `^[a-z0-9-]{1,32}$` or the edge
 refuses to boot.
 
-Back routes to a tunneled host with:
+`carlos route` repoints an EXISTING route — it does not create one. Add the
+route first, then back it with the tunnel channel:
 
+    carlos add <h>
     carlos route -host <h> -tunnel <name>
 
 ## Security note
@@ -92,4 +94,6 @@ never point `CARLOS_TUNNEL_URL` at an HTTP edge outside a dev sandbox.
 ## Related
 
 The hq PHYSICAL half (racking, power, network uplink for a region-hq box)
-lands separately in `infra/tito/region-hq.md`.
+lands separately in `infra/tito/region-hq.md`. For the dev-platform Pi
+instantiation of this runbook (concrete values, seeding), see
+`infra/dev/region-pi.md`.
