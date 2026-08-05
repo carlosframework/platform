@@ -1,6 +1,6 @@
 // Command console is the CARLOS platform console — the app behind
-// https://dashboard.carloku.com. Sign up / sign in with Keymail, see
-// your apps and their live platform state; with a signing key configured,
+// https://dashboard.carloku.com. Sign up / sign in with Keymail, see your
+// apps and their live platform state; with a signing key configured,
 // promote, roll back, and run canaries from the browser. Registry access
 // stays read-only; the only platform state the console writes is signed
 // channel pointers in the deployment bucket.

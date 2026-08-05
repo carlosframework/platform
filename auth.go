@@ -52,8 +52,8 @@ const authUsage = `usage: carlos auth <login|whoami|logout|default>
 
   login  [-console <url>]  log this terminal in to a deployment's console
                            (default: the configured default console, else
-                           https://dashboard.carloku.com). Prints a
-                           code; you approve it in a browser that is already
+                           https://dashboard.carloku.com). Prints a code;
+                           you approve it in a browser that is already
                            signed in to that console. No browser on this
                            machine is needed — the code travels.
          [-label <name>]   what to call this terminal on the console's
