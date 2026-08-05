@@ -13,8 +13,11 @@ CARLOS stays the name of the technology.** The framework, the `carlos` CLI,
 and the console UI keep their names. The only in-product changes are URL
 references. Nothing else is renamed.
 
-Replaces: `carlosframework.com/platform` (marketing page) and
-`platform.carlosframework.com` (console hostname).
+Replaces: `platform.carlosframework.com` (console hostname).
+`carlosframework.com/platform` is NOT replaced (revised 2026-08-05, Paul):
+it stays as the open-source platform's page — the platform Tito self-hosts —
+while carloku.com is the flagship *hosted* deployment's site. Billing on
+Carloku comes later (out of scope).
 
 ## 1. Marketing site — carloku.com
 
@@ -86,14 +89,21 @@ bearer tokens work on any hostname routed to the console. So the cutover is:
   example (`cli.go`) or route fixture (`internal/caps/converge_test.go`) —
   that route continues to exist.
 
-## 5. Old marketing URL
+## 5. carlosframework.com/platform (REVISED 2026-08-05, mid-execution)
 
-- `carlosframework.com/platform` → permanent redirect to `carloku.com`.
-  The website is a static bucket-mode app, so the plan verifies whether
-  CARLOS routes can serve a 301; fallback is meta-refresh + `rel=canonical`
-  on that page.
-- The framework site keeps a one-line "Hosted platform → carloku.com" link
-  (nav/footer) — this satisfies the website-sync rule in the same batch.
+Original decision (301 to carloku.com) reversed by Paul: the page STAYS.
+
+- `carlosframework.com/platform` remains the **open-source platform
+  project's** page — the platform that carloku.com itself runs, and that
+  adopters like Tito self-host. No redirect.
+- The page gains a short "hosted at Carloku" pointer: carloku.com is the
+  commercial cloud offering of this open-source platform.
+- The framework site homepage keeps the one-line hosted-platform footer
+  link — this satisfies the website-sync rule in the same batch.
+- (For the record, from the abandoned redirect investigation: CARLOS routes
+  cannot serve a path-level 301 — routes are host-level, kinds
+  instance/static only, and no serving code emits StatusMovedPermanently.
+  If a redirect is ever wanted, it's meta-refresh or new edge capability.)
 
 ## Error handling
 
@@ -115,12 +125,14 @@ bearer tokens work on any hostname routed to the console. So the cutover is:
     `dashboard.carloku.com`.
   - Browser login on `dashboard.carloku.com` including one step-up action.
   - `carlos` CLI round-trip against **both** console hostnames.
-  - `curl -I https://carlosframework.com/platform` shows the redirect (or
-    fallback meta-refresh page).
+  - `https://carlosframework.com/platform` still serves the open-source
+    platform page (200) and contains the carloku.com hosted pointer.
 
 ## Out of scope
 
 - Renaming anything CARLOS-branded (CLI, console UI, framework site).
-- Pricing/docs pages on carloku.com.
+- Pricing/docs pages on carloku.com. Billing is planned for the Carloku
+  cloud offering but is a later project; until it exists the site says
+  nothing about pricing.
 - Retiring `platform.carlosframework.com` (someday-task, tracked at cutover).
 - Tito / customer fleets — flagship only.

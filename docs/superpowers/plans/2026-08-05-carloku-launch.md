@@ -10,6 +10,14 @@
 
 **Spec:** `docs/superpowers/specs/2026-08-05-carloku-launch-design.md`
 
+> **REVISION (2026-08-05, mid-execution — Paul):** carloku.com is the
+> *commercial cloud offering*; `carlosframework.com/platform` STAYS as the
+> open-source platform project's page (no redirect). Task 7 as executed was
+> reworked: `platform/index.html` is restored to its open-source content
+> plus a short "hosted at Carloku" pointer; the homepage footer link stands.
+> Task 8 Step 3's redirect grep is replaced by: platform page serves 200 and
+> contains the carloku.com pointer. Spec §5 carries the full revision.
+
 ## Global Constraints
 
 - **Brand boundary:** Carloku = hosted platform brand only. CARLOS stays the name of the framework, CLI, and console UI. No renames beyond URLs.
