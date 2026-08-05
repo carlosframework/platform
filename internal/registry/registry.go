@@ -42,9 +42,12 @@ type Route struct {
 	Version     string
 	PrevVersion string
 
-	App     string // which app's releases this route runs
-	Pool    string // placement pool ("" = shared)
-	Region  string // residency region code ("" = unconstrained)
+	App    string // which app's releases this route runs
+	Pool   string // placement pool ("" = shared)
+	Region string // residency region code ("" = unconstrained); ALSO doubles
+	// as a route's fleet placement target ("fleet/<name>" — see
+	// FleetPlacement/PlacementTarget, fleets.go) written by SetPlacement, not
+	// this comment's original meaning alone.
 	Channel string // release channel this route follows ("" = stable)
 	// Environment is the named config bundle this route is wired to ("" =
 	// the app's default bundle, config.json, alone — see
@@ -74,6 +77,13 @@ type Route struct {
 	// today). Written only by SetTunnel / carlos route -tunnel; Upsert
 	// preserves non-empty values — see Environment's comment for why.
 	Tunnel string
+	// FleetBox is the label of the fleet box CURRENTLY bound to serve this
+	// route ("" = no binding) — distinct from Region, which carries the
+	// placement TARGET (see FleetPlacement/PlacementTarget, fleets.go); a
+	// route can want "fleet/pi" and not yet have a box assigned. Written only
+	// by SetFleetBox; Upsert preserves non-empty values — see Environment's
+	// comment for why.
+	FleetBox string
 
 	// Caps is the OPERATOR-granted capability tokens for this route ON THIS
 	// BOX: comma-separated and canonically sorted, so "port:25,host-role"
@@ -256,6 +266,7 @@ CREATE TABLE IF NOT EXISTS routes (
 		`ALTER TABLE routes ADD COLUMN tunnel TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE routes ADD COLUMN provisioned INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE routes ADD COLUMN seed TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE routes ADD COLUMN fleet_box TEXT NOT NULL DEFAULT ''`,
 	} {
 		if _, err := r.sql.Exec(stmt); err != nil && !strings.Contains(err.Error(), "duplicate column") {
 			return err
@@ -422,7 +433,7 @@ func (r *Registry) Accounts() ([]Account, error) {
 }
 
 // routeCols is the column list every route read and the one route write
-// share — 29 names, in this exact order. scanRoute's destinations, Upsert's
+// share — 30 names, in this exact order. scanRoute's destinations, Upsert's
 // placeholder row and Upsert's argument list all count from here: adding a
 // column means adding it in FOUR places, and a miscount is a silent column
 // shift rather than an error (TestUpsertRoundTripsAllColumns is what catches
@@ -431,7 +442,7 @@ const routeCols = `host, slug, kind, socket, addr, status, last_error, db_path,
 version, prev_version, app, pool, region, channel, hibernate, canary,
 replication, next_due, backing, status_named, platform, dns_status,
 dns_checked_at, cert_expires_at, account, environment, caps, tunnel,
-provisioned, seed, created_at`
+provisioned, seed, fleet_box, created_at`
 
 func scanRoute(scan func(...any) error) (Route, error) {
 	var t Route
@@ -440,7 +451,7 @@ func scanRoute(scan func(...any) error) (Route, error) {
 		&t.LastError, &t.DBPath, &t.Version, &t.PrevVersion, &t.App, &t.Pool,
 		&t.Region, &t.Channel, &hib, &can, &t.Replication, &t.NextDue, &t.Backing,
 		&sn, &plat, &t.DNSStatus, &t.DNSCheckedAt, &t.CertExpiresAt, &t.Account,
-		&t.Environment, &t.Caps, &t.Tunnel, &prov, &t.Seed, &t.CreatedAt)
+		&t.Environment, &t.Caps, &t.Tunnel, &prov, &t.Seed, &t.FleetBox, &t.CreatedAt)
 	t.Hibernate = hib != 0
 	t.Canary = can != 0
 	t.StatusNamed = sn != 0
@@ -501,12 +512,12 @@ func (r *Registry) Delete(host string) error {
 	return err
 }
 
-// Upsert inserts or updates a route by host. Five columns are deliberately
-// not plain overwrites — `environment`, `caps`, `tunnel`, `provisioned` and
-// `seed` all keep the existing row's value when the incoming Route carries
-// the zero one.
+// Upsert inserts or updates a route by host. Six columns are deliberately
+// not plain overwrites — `environment`, `caps`, `tunnel`, `provisioned`,
+// `seed` and `fleet_box` all keep the existing row's value when the incoming
+// Route carries the zero one.
 //
-// The reason is the same for all five, and it is structural: a full-row
+// The reason is the same for all six, and it is structural: a full-row
 // Upsert caller (`carlos add`, the domains reconciler's two mint paths, the
 // provision pass's mint) builds its Route from what IT knows, and none of
 // them knows about the columns another feature owns. `environment` was the
@@ -520,13 +531,16 @@ func (r *Registry) Delete(host string) error {
 // the stakes again: `carlos add` on a provisioned host would write
 // provisioned=0, and the reconcile pass would then lose removal authority
 // over that route FOREVER — deleting the bucket record could no longer
-// retire it, and only a human noticing would.
+// retire it, and only a human noticing would. `fleet_box` is the same shape
+// as `tunnel`: a placement pass stamps which box is CURRENTLY serving a
+// route, and a full-row Upsert from provisioning (which does not know about
+// fleet placement at all) must not un-stamp it mid-lifecycle.
 //
 // An explicit non-zero value still wins in every case; clearing keeps
 // exactly one door per column, none of which goes through Upsert:
 // SetEnvironment (`carlos route -environment -`), SetCaps (`carlos route
-// -revoke`), SetTunnel (`carlos route -tunnel -`), SetSeed, and for
-// `provisioned` the row's own deletion.
+// -revoke`), SetTunnel (`carlos route -tunnel -`), SetSeed, SetFleetBox, and
+// for `provisioned` the row's own deletion.
 func (r *Registry) Upsert(t Route) error {
 	if t.CreatedAt == 0 {
 		t.CreatedAt = time.Now().Unix()
@@ -545,7 +559,7 @@ func (r *Registry) Upsert(t Route) error {
 	}
 	_, err := r.sql.Exec(`
 INSERT INTO routes (`+routeCols+`)
-VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 ON CONFLICT(host) DO UPDATE SET
   slug=excluded.slug, kind=excluded.kind, socket=excluded.socket,
   addr=excluded.addr, status=excluded.status, last_error=excluded.last_error,
@@ -562,13 +576,14 @@ ON CONFLICT(host) DO UPDATE SET
   caps=CASE WHEN excluded.caps = '' THEN routes.caps ELSE excluded.caps END,
   tunnel=CASE WHEN excluded.tunnel = '' THEN routes.tunnel ELSE excluded.tunnel END,
   provisioned=CASE WHEN excluded.provisioned = 0 THEN routes.provisioned ELSE excluded.provisioned END,
-  seed=CASE WHEN excluded.seed = '' THEN routes.seed ELSE excluded.seed END`,
+  seed=CASE WHEN excluded.seed = '' THEN routes.seed ELSE excluded.seed END,
+  fleet_box=CASE WHEN excluded.fleet_box = '' THEN routes.fleet_box ELSE excluded.fleet_box END`,
 		t.Host, t.Slug, t.Kind, t.Socket, t.Addr, t.Status, t.LastError,
 		t.DBPath, t.Version, t.PrevVersion, t.App, t.Pool, t.Region, t.Channel,
 		b2i(t.Hibernate), b2i(t.Canary), t.Replication, t.NextDue, t.Backing,
 		b2i(t.StatusNamed), b2i(t.Platform), t.DNSStatus, t.DNSCheckedAt,
 		t.CertExpiresAt, t.Account, t.Environment, t.Caps, t.Tunnel,
-		b2i(t.Provisioned), t.Seed, t.CreatedAt)
+		b2i(t.Provisioned), t.Seed, t.FleetBox, t.CreatedAt)
 	return err
 }
 
@@ -807,6 +822,59 @@ func (r *Registry) SetEnvironment(host, env string) error {
 // function itself has no notion of "clear" beyond writing "".
 func (r *Registry) SetTunnel(host, tunnel string) error {
 	res, err := r.sql.Exec(`UPDATE routes SET tunnel = ? WHERE host = ?`, tunnel, host)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return fmt.Errorf("no route for host %q", host)
+	}
+	return nil
+}
+
+// SetFleetBox stamps the label of the fleet box CURRENTLY serving this
+// route as a narrow UPDATE — same rationale and same "error on an unmatched
+// host" contract as SetTunnel. label == "" clears the binding; this is a
+// placement pass's door, distinct from SetPlacement (which writes the
+// placement TARGET, not the box currently fulfilling it).
+func (r *Registry) SetFleetBox(host, label string) error {
+	res, err := r.sql.Exec(`UPDATE routes SET fleet_box = ? WHERE host = ?`, label, host)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return fmt.Errorf("no route for host %q", host)
+	}
+	return nil
+}
+
+// SetPlacement repoints a route's placement TARGET — stored in the Region
+// column, which already carries a route's residency constraint and, as of
+// this task, doubles as where a fleet-bound route wants to run (see
+// FleetPlacement/PlacementTarget, fleets.go, for the grammar that
+// distinguishes the two). target == "" clears the binding. Any other value
+// must parse as "fleet/<name>" via FleetPlacement — a bare region code like
+// "eu" is a FUTURE placement form this v1 does not accept here (readers use
+// FleetPlacement to tell the two apart; it simply answers ("", false) for a
+// bare code, same as for anything else this setter refuses).
+//
+// Same "error on an unmatched host" contract as SetTunnel/SetFleetBox: a
+// human or a placement pass typing a hostname here should get a refusal on a
+// typo, not a silent no-op.
+func (r *Registry) SetPlacement(host, target string) error {
+	if target != "" {
+		if _, ok := FleetPlacement(target); !ok {
+			return fmt.Errorf("invalid placement target %q (want \"\" or \"fleet/<name>\")", target)
+		}
+	}
+	res, err := r.sql.Exec(`UPDATE routes SET region = ? WHERE host = ?`, target, host)
 	if err != nil {
 		return err
 	}

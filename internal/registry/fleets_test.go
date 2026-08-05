@@ -310,3 +310,40 @@ func TestFingerprintChangesOnTokenRotation(t *testing.T) {
 		t.Fatalf("fingerprint unchanged across a same-length token rotation: %q", after)
 	}
 }
+
+// TestFleetPlacement pins the "fleet/<name>" grammar Route.Region carries
+// when a route is bound to a customer fleet: the prefix alone is not enough,
+// the name half must also pass ValidTunnelName, and a bare region code (a
+// FUTURE placement form this v1 does not parse) must answer false rather
+// than partially matching.
+func TestFleetPlacement(t *testing.T) {
+	cases := []struct {
+		region    string
+		wantFleet string
+		wantOK    bool
+	}{
+		{"fleet/pi", "pi", true},
+		{"", "", false},
+		{"eu", "", false},
+		{"fleet/UPPER", "", false},
+		{"fleet/", "", false},
+		{"fleet", "", false},
+	}
+	for _, c := range cases {
+		fleet, ok := FleetPlacement(c.region)
+		if fleet != c.wantFleet || ok != c.wantOK {
+			t.Errorf("FleetPlacement(%q) = (%q, %v), want (%q, %v)", c.region, fleet, ok, c.wantFleet, c.wantOK)
+		}
+	}
+}
+
+// TestPlacementTarget pins the inverse rendering FleetPlacement parses back.
+func TestPlacementTarget(t *testing.T) {
+	if got := PlacementTarget("pi"); got != "fleet/pi" {
+		t.Errorf("PlacementTarget(%q) = %q, want %q", "pi", got, "fleet/pi")
+	}
+	fleet, ok := FleetPlacement(PlacementTarget("pi-box"))
+	if !ok || fleet != "pi-box" {
+		t.Fatalf("FleetPlacement(PlacementTarget(%q)) = (%q, %v), want (%q, true)", "pi-box", fleet, ok, "pi-box")
+	}
+}

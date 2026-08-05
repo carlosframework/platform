@@ -11,6 +11,7 @@ import (
 	"database/sql"
 	"fmt"
 	"regexp"
+	"strings"
 	"time"
 )
 
@@ -317,6 +318,33 @@ func (r *Registry) ListFleetBoxes(fleet string) ([]FleetBox, error) {
 		out = append(out, b)
 	}
 	return out, rows.Err()
+}
+
+// fleetPlacementPrefix is the Region-column prefix that marks a route as
+// bound to a customer fleet rather than a residency code — see
+// FleetPlacement/PlacementTarget below.
+const fleetPlacementPrefix = "fleet/"
+
+// FleetPlacement parses a Route.Region value as a fleet placement target:
+// "fleet/pi" -> ("pi", true). Anything else answers ("", false) — "" (no
+// placement), a bare region code like "eu" (a FUTURE placement form this v1
+// does not parse — SetPlacement refuses it too), and "fleet/<name>" where
+// name fails ValidTunnelName (a syntactically-right prefix is not enough;
+// the name half must be one Registry would itself accept as a fleet name).
+func FleetPlacement(region string) (fleet string, ok bool) {
+	name, hasPrefix := strings.CutPrefix(region, fleetPlacementPrefix)
+	if !hasPrefix || !ValidTunnelName(name) {
+		return "", false
+	}
+	return name, true
+}
+
+// PlacementTarget renders a fleet name as the Region-column value that binds
+// a route to it — the inverse of FleetPlacement. It does not validate name;
+// callers that need "is this fleet name legal" should ask ValidTunnelName
+// (or round-trip through FleetPlacement) themselves.
+func PlacementTarget(fleet string) string {
+	return fleetPlacementPrefix + fleet
 }
 
 // FleetChannelAuth returns every ACTIVE box's token hash, keyed by its
