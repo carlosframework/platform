@@ -27,10 +27,24 @@
 //     the loop never starts, logging one line and returning — the same
 //     "inert until configured" convention adoptLoop uses for
 //     CARLOS_DEPLOYMENT_BUCKET/_DIR, and litestream's own env-gated
-//     replication before that. CARLOS_STATUS_PREFIX and CARLOS_STATUS_REGION
-//     feed lease.Acquire (the single-writer election for the publish half
-//     of each tick); both may be empty (region falls back to the AWS
-//     default chain).
+//     replication before that. CARLOS_STATUS_REGION feeds lease.Acquire
+//     (the single-writer election for the publish half of each tick); it
+//     may be empty (falls back to the AWS default chain). CARLOS_STATUS_PREFIX
+//     does double duty: it namespaces that same lease key (path.Join(prefix,
+//     "status-lease")) AND, since Task 5 of the customer-fleets plan,
+//     rebases every key statusTick's store touches (newPrefixStore) — a
+//     fleet box set to CARLOS_STATUS_PREFIX=fleets/<name>/ writes its own
+//     snapshot at fleets/<name>/status/boxes/<label>.json instead of the
+//     shared status/boxes/ path every platform box also writes, so its
+//     heartbeat never collides with (or leaks into) the platform's own
+//     fleet.json. Empty (every platform box today) is a pure passthrough.
+//   - CARLOS_FLEET — read by statusLoop (Task 5, customer-fleets plan). Set
+//     (to the fleet's name — its value is otherwise unused here) marks this
+//     agent as a fleet box: shouldSkipPublisherElection short-circuits
+//     publish to false BEFORE lease.Acquire is ever called, so a fleet box
+//     never contends for the cross-box publish lease and never runs
+//     BuildFleet/PublishFleet — it still self-reports via statusTick's
+//     unconditional WriteBox, just under its own CARLOS_STATUS_PREFIX.
 //     HONEST LIMIT: the CARLOS_DEPLOYMENT_BUCKET fallback only ever
 //     resolves to an S3 bucket. A deployment adopting from
 //     CARLOS_DEPLOYMENT_DIR (a plain directory — tests, or a single-box
@@ -947,6 +961,92 @@ func ResolveStatusBucket(getenv func(string) string) string {
 	return getenv("CARLOS_DEPLOYMENT_BUCKET")
 }
 
+// shouldSkipPublisherElection reports whether this tick must never contend
+// for the cross-box publish lease at all — true exactly when CARLOS_FLEET is
+// set (Task 5, customer-fleets plan): a fleet box self-reports its own Box
+// snapshot every tick (statusTick's WriteBox call is unconditional) but must
+// never win — or even attempt — the election that would have it merge and
+// publish status/fleet.json, which is the platform's own boxes' shared feed.
+// Checked BEFORE lease.Acquire is ever called, not after: a fleet box never
+// makes the network call, not merely one that's discarded on return.
+func shouldSkipPublisherElection(getenv func(string) string) bool {
+	return getenv("CARLOS_FLEET") != ""
+}
+
+// prefixStore rebases every key a caller works with onto a fixed base
+// (CARLOS_STATUS_PREFIX's actual enforcement point, Task 5 of the
+// customer-fleets plan) before it ever reaches the underlying store. A
+// fleet box's own snapshot is written through one of these with prefix
+// "fleets/<name>/", so status.WriteBox's hardcoded "status/boxes/<label>.json"
+// key lands at "fleets/<name>/status/boxes/<label>.json" — outside the exact
+// "status/boxes/" prefix status.BuildFleet's loadBoxes lists, and so
+// invisible to the platform's own fleet.json by construction (pinned by
+// internal/status's contract test), with no change needed to the status
+// package itself. List/ListDirs strip the base back off their results, so a
+// key List hands back still round-trips through this SAME wrapper's Get/Put
+// without doubling the prefix.
+type prefixStore struct {
+	release.Store
+	base string // always "" or ends in "/"
+}
+
+// newPrefixStore wraps s so every key is rebased under prefix. An empty
+// prefix returns s unchanged — every platform box today leaves
+// CARLOS_STATUS_PREFIX unset, and this must be a pure no-op for them.
+func newPrefixStore(s release.Store, prefix string) release.Store {
+	if prefix == "" {
+		return s
+	}
+	if !strings.HasSuffix(prefix, "/") {
+		prefix += "/"
+	}
+	return prefixStore{Store: s, base: prefix}
+}
+
+func (p prefixStore) full(key string) string { return p.base + key }
+
+func (p prefixStore) Get(ctx context.Context, key string) ([]byte, string, error) {
+	return p.Store.Get(ctx, p.full(key))
+}
+
+func (p prefixStore) Put(ctx context.Context, key string, body []byte, ifMatch string) (string, error) {
+	return p.Store.Put(ctx, p.full(key), body, ifMatch)
+}
+
+func (p prefixStore) Delete(ctx context.Context, key string) error {
+	return p.Store.Delete(ctx, p.full(key))
+}
+
+// List rebases the query prefix the same way Get/Put rebase a key, then
+// strips its own base back off every result — the underlying store's keys
+// always start with p.base (that's what "queried under p.full(prefix)"
+// guarantees), so TrimPrefix here exactly undoes full() above, and the
+// returned keys round-trip through this wrapper's Get unchanged.
+func (p prefixStore) List(ctx context.Context, prefix string) ([]string, error) {
+	keys, err := p.Store.List(ctx, p.full(prefix))
+	if err != nil {
+		return nil, err
+	}
+	out := make([]string, len(keys))
+	for i, k := range keys {
+		out[i] = strings.TrimPrefix(k, p.base)
+	}
+	return out, nil
+}
+
+// ListDirs mirrors List's rebase-then-strip, for the delimiter-aware listing.
+func (p prefixStore) ListDirs(ctx context.Context, prefix string) ([]string, error) {
+	dirs, err := p.Store.ListDirs(ctx, p.full(prefix))
+	if err != nil {
+		return nil, err
+	}
+	out := make([]string, len(dirs))
+	for i, d := range dirs {
+		out[i] = strings.TrimPrefix(d, p.base)
+	}
+	return out, nil
+}
+
 // statusLoop runs the fleet status page's 5-minute tick, forever, once armed
 // — see the package doc comment above for the full env contract. Missing
 // CARLOS_STATUS_BUCKET disables the loop with one log line, the same
@@ -977,12 +1077,18 @@ func statusLoop(reg *registry.Registry) {
 	prefix := os.Getenv("CARLOS_STATUS_PREFIX")
 	region := os.Getenv("CARLOS_STATUS_REGION")
 	boxRegion := os.Getenv("STATUS_BOX_REGION")
+	skipElection := shouldSkipPublisherElection(os.Getenv)
 
 	s, err := release.NewS3Store(ctx, bucket)
 	if err != nil {
 		log.Printf("agent: status loop disabled: %v", err)
 		return
 	}
+	// store is what statusTick actually reads/writes through: identical to s
+	// (a pure passthrough) unless CARLOS_STATUS_PREFIX is set, in which case
+	// every key it touches is rebased under that prefix — see newPrefixStore
+	// and the package doc comment's CARLOS_STATUS_PREFIX entry.
+	store := newPrefixStore(s, prefix)
 	// The effective bucket is worth a log line on its own: it's easy to set
 	// CARLOS_DEPLOYMENT_BUCKET and CARLOS_STATUS_BUCKET to different values
 	// by accident (or on purpose) and end up with the agent writing status
@@ -1068,20 +1174,30 @@ func statusLoop(reg *registry.Registry) {
 			Tunnel:        tunnelState(),
 		}
 
-		// path.Join (an S3 key, not a filesystem path — matches
-		// activator.go's Config.hibernatePrefix convention) rather than a
-		// bare "+" concat: guards against a trailing-slash
-		// CARLOS_STATUS_PREFIX producing a doubled "//status-lease" key.
-		held, acqErr := lease.Acquire(ctx, bucket, path.Join(prefix, "status-lease"), region)
-		publish := acqErr == nil
-		if acqErr != nil {
-			var heldErr *lease.HeldError
-			if !errors.As(acqErr, &heldErr) {
-				log.Printf("agent: status tick: lease acquire: %v", acqErr)
+		// A fleet box (CARLOS_FLEET set) never gets here as a contender: it
+		// self-reports only, never attempting the election at all — no
+		// lease.Acquire call, no BuildFleet, no PublishFleet. See
+		// shouldSkipPublisherElection and the package doc comment's
+		// CARLOS_FLEET entry.
+		var held *lease.Held
+		publish := false
+		if !skipElection {
+			// path.Join (an S3 key, not a filesystem path — matches
+			// activator.go's Config.hibernatePrefix convention) rather than a
+			// bare "+" concat: guards against a trailing-slash
+			// CARLOS_STATUS_PREFIX producing a doubled "//status-lease" key.
+			var acqErr error
+			held, acqErr = lease.Acquire(ctx, bucket, path.Join(prefix, "status-lease"), region)
+			publish = acqErr == nil
+			if acqErr != nil {
+				var heldErr *lease.HeldError
+				if !errors.As(acqErr, &heldErr) {
+					log.Printf("agent: status tick: lease acquire: %v", acqErr)
+				}
 			}
 		}
 
-		if err := statusTick(ctx, s, reg, p, publish); err != nil {
+		if err := statusTick(ctx, store, reg, p, publish); err != nil {
 			log.Printf("agent: status tick: %v", err)
 		}
 

@@ -304,6 +304,129 @@ func TestStatusTickWritesBoxAndPublishesOnlyWhenAsked(t *testing.T) {
 	}
 }
 
+// ---- Task 5 (customer-fleets plan): publisher guard + fleet-prefixed store -
+
+// TestShouldSkipPublisherElection pins the CARLOS_FLEET contract: a fleet
+// box (CARLOS_FLEET set to anything non-empty) must skip the publisher
+// election, and a platform box (unset, the every-deployment-today case)
+// must not. statusLoop checks this BEFORE calling lease.Acquire — see the
+// call site — so this also documents that the decision needs no lease, no
+// bucket, no network at all: it's a pure function of one env var.
+func TestShouldSkipPublisherElection(t *testing.T) {
+	env := func(m map[string]string) func(string) string {
+		return func(k string) string { return m[k] }
+	}
+	cases := []struct {
+		name string
+		env  map[string]string
+		want bool
+	}{
+		{"fleet box skips the election", map[string]string{"CARLOS_FLEET": "pi"}, true},
+		{"platform box still elects", map[string]string{}, false},
+		{"empty CARLOS_FLEET is not set", map[string]string{"CARLOS_FLEET": ""}, false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := shouldSkipPublisherElection(env(c.env)); got != c.want {
+				t.Errorf("shouldSkipPublisherElection(%v) = %v, want %v", c.env, got, c.want)
+			}
+		})
+	}
+}
+
+// TestPrefixStoreRebasesKeys pins newPrefixStore's own contract in
+// isolation, before the fleet-heartbeat integration test below composes it
+// with statusTick: Put/Get/List/ListDirs all operate in "unprefixed" key
+// space from the caller's side, while the underlying store actually holds
+// everything under the fixed base — and a key List hands back must
+// round-trip through the SAME wrapper's Get without doubling the prefix.
+func TestPrefixStoreRebasesKeys(t *testing.T) {
+	ctx := context.Background()
+	under := release.NewDirStore(t.TempDir())
+	wrapped := newPrefixStore(under, "fleets/pi/")
+
+	if _, err := wrapped.Put(ctx, "status/boxes/pi-box.json", []byte(`{"ok":true}`), ""); err != nil {
+		t.Fatal(err)
+	}
+
+	// The underlying store must hold the REBASED key, not the caller's one.
+	if _, _, err := under.Get(ctx, "fleets/pi/status/boxes/pi-box.json"); err != nil {
+		t.Errorf("underlying store missing rebased key: %v", err)
+	}
+	if _, _, err := under.Get(ctx, "status/boxes/pi-box.json"); err == nil {
+		t.Error("underlying store must not hold the unrebased key")
+	}
+
+	// List, queried in the caller's unprefixed space, must find it and hand
+	// back a key that still round-trips through the SAME wrapper's Get.
+	keys, err := wrapped.List(ctx, "status/boxes/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(keys) != 1 || keys[0] != "status/boxes/pi-box.json" {
+		t.Fatalf("List = %v, want exactly [status/boxes/pi-box.json]", keys)
+	}
+	if body, _, err := wrapped.Get(ctx, keys[0]); err != nil || string(body) != `{"ok":true}` {
+		t.Errorf("Get(%q) via the wrapper = %q, %v", keys[0], body, err)
+	}
+
+	// An empty prefix must be a pure passthrough: the same store, unwrapped.
+	if s := newPrefixStore(under, ""); s != release.Store(under) {
+		t.Errorf("newPrefixStore with empty prefix = %v, want the underlying store unchanged", s)
+	}
+}
+
+// TestFleetBoxHeartbeatLandsUnderFleetPrefixNeverPublishes is the end-to-end
+// pin for Task 5's whole contract, composing the pieces the two tests above
+// verify in isolation: a fleet box's tick (store wrapped in
+// CARLOS_STATUS_PREFIX="fleets/pi/", publish forced false the way
+// shouldSkipPublisherElection drives statusLoop) writes ITS OWN Box
+// snapshot at "fleets/pi/status/boxes/<label>.json" in the underlying
+// bucket — never at the shared "status/boxes/<label>.json" a platform box
+// uses, and never status/fleet.json either.
+func TestFleetBoxHeartbeatLandsUnderFleetPrefixNeverPublishes(t *testing.T) {
+	reg, err := registry.Open(filepath.Join(t.TempDir(), "registry.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.Upsert(registry.Route{Host: "a.example.com", Kind: "static"}); err != nil {
+		t.Fatal(err)
+	}
+
+	under := release.NewDirStore(t.TempDir())
+	fleetStore := newPrefixStore(under, "fleets/pi/")
+	ctx := context.Background()
+	probes := status.Probes{MachineID: "pi-box"}
+
+	// publish=false is what shouldSkipPublisherElection forces statusLoop
+	// into for a fleet box — lease.Acquire is never even called.
+	if err := statusTick(ctx, fleetStore, reg, probes, false); err != nil {
+		t.Fatalf("statusTick: %v", err)
+	}
+
+	boxes, err := under.List(ctx, "fleets/pi/status/boxes/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(boxes) != 1 {
+		t.Fatalf("fleets/pi/status/boxes/ = %v, want exactly one snapshot", boxes)
+	}
+
+	// The shared platform namespace must stay untouched: no box snapshot,
+	// and definitely no fleet.json (which would only ever appear had
+	// publish been true).
+	sharedBoxes, err := under.List(ctx, "status/boxes/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(sharedBoxes) != 0 {
+		t.Errorf("status/boxes/ = %v, want none — a fleet box must never write the shared namespace", sharedBoxes)
+	}
+	if _, _, err := under.Get(ctx, "status/fleet.json"); err == nil {
+		t.Error("a fleet box must never publish status/fleet.json")
+	}
+}
+
 // TestWrapListeningProbeNullsUnitBackedSockets is fix round 1's regression
 // test: listeningProbe's raw /proc/net/unix read is confidently WRONG for
 // systemd-socket-activated (registry.BackingUnit) routes, since the

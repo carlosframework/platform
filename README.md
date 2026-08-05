@@ -335,19 +335,32 @@ no single reader owns the whole contract:
 - `CARLOS_STATUS_BUCKET` / `CARLOS_STATUS_PREFIX` / `CARLOS_STATUS_REGION`
   — read by `carlos agent`'s status loop: the bucket each box writes its
   snapshot to and, when it wins the lease, publishes the merged feed to;
-  prefix and region also feed the cross-box status-lease election. **The
-  serving side (the edge's `kind=status` route and the console's operator
-  view) must be pointed at this same bucket** — nothing enforces that
-  agreement automatically, publishing and serving are separately
-  configured. To make the common case foolproof, an unset
-  `CARLOS_STATUS_BUCKET` defaults to `CARLOS_DEPLOYMENT_BUCKET` (an
-  explicit `CARLOS_STATUS_BUCKET` still always wins), so a single-bucket
-  deployment needs only one env var for both release adoption and status.
-  Both unset disables the whole loop — inert until configured, the same
-  convention litestream replication uses. **Honest limitation**: that
-  default only ever resolves to an S3 bucket — a deployment adopting from
-  `CARLOS_DEPLOYMENT_DIR` (no bucket at all) does not publish fleet status
-  yet; give it its own `CARLOS_STATUS_BUCKET` if it wants the page.
+  region also feeds the cross-box status-lease election. **The serving side
+  (the edge's `kind=status` route and the console's operator view) must be
+  pointed at this same bucket** — nothing enforces that agreement
+  automatically, publishing and serving are separately configured. To make
+  the common case foolproof, an unset `CARLOS_STATUS_BUCKET` defaults to
+  `CARLOS_DEPLOYMENT_BUCKET` (an explicit `CARLOS_STATUS_BUCKET` still
+  always wins), so a single-bucket deployment needs only one env var for
+  both release adoption and status. Both unset disables the whole loop —
+  inert until configured, the same convention litestream replication uses.
+  **Honest limitation**: that default only ever resolves to an S3 bucket —
+  a deployment adopting from `CARLOS_DEPLOYMENT_DIR` (no bucket at all)
+  does not publish fleet status yet; give it its own `CARLOS_STATUS_BUCKET`
+  if it wants the page. `CARLOS_STATUS_PREFIX` does double duty: it
+  namespaces the status-lease key, AND (customer-fleets plan, Task 5)
+  rebases every key the tick's store touches — a fleet box set to
+  `CARLOS_STATUS_PREFIX=fleets/<name>/` writes its own snapshot at
+  `fleets/<name>/status/boxes/<label>.json` instead of the shared
+  `status/boxes/` path, so it never collides with (or leaks into) the
+  platform's own `fleet.json`. Empty (every platform box today) is a pure
+  passthrough.
+- `CARLOS_FLEET` — read by `carlos agent`'s status loop (customer-fleets
+  plan, Task 5). Set (to the fleet's name) marks this agent as a fleet box:
+  it still self-reports its own snapshot every tick, but never contends for
+  the cross-box publish lease and never merges/publishes `status/fleet.json`
+  — that feed belongs to the platform's own boxes only. Unset (every
+  platform box today) is unaffected.
 - `STATUS_BOX_REGION` — also read by `carlos agent`'s status loop: an
   operator-set, coarse region word (e.g. `"EU · Ireland"`) carried onto
   this box's snapshot verbatim; unset omits the field. Free text the
