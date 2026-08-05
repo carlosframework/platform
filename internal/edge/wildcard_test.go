@@ -15,6 +15,8 @@ import (
 	"time"
 
 	"golang.org/x/crypto/acme/autocert"
+
+	"github.com/carlosframework/platform/internal/registry"
 )
 
 // selfSignedWildcard mints a throwaway *.parent cert valid for the given
@@ -313,5 +315,98 @@ func TestPerParentBackoff(t *testing.T) {
 	w.mu.Unlock()
 	if w.backingOff("abs.oncarlos.com", time.Now()) {
 		t.Fatal("nextAttempt deleted on success: backingOff should be false")
+	}
+}
+
+func TestWrappedGetCertificateFallsThrough(t *testing.T) {
+	w := newWildcardManager(nil, "oncarlos.com",
+		func() []string { return []string{"kass.abs.oncarlos.com"} },
+		autocert.DirCache(t.TempDir()), &fakeDNS{})
+	w.refresh()
+	cert, _ := selfSignedWildcard(t, "abs.oncarlos.com", time.Now().Add(60*24*time.Hour))
+	w.mu.Lock()
+	w.certs["abs.oncarlos.com"] = cert
+	w.mu.Unlock()
+
+	fallbackHit := ""
+	inner := func(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
+		fallbackHit = hello.ServerName
+		return nil, errors.New("inner path")
+	}
+	wrapped := wrapGetCertificate(w, inner)
+
+	got, err := wrapped(&tls.ClientHelloInfo{ServerName: "new.abs.oncarlos.com"})
+	if err != nil || got != cert {
+		t.Fatalf("covered name: got (%v, %v), want the wildcard", got, err)
+	}
+	if fallbackHit != "" {
+		t.Fatalf("covered name reached the inner path (%q)", fallbackHit)
+	}
+	if _, err := wrapped(&tls.ClientHelloInfo{ServerName: "custom.example.com"}); err == nil || fallbackHit != "custom.example.com" {
+		t.Fatalf("uncovered name must fall through to inner; fallbackHit=%q err=%v", fallbackHit, err)
+	}
+}
+
+func TestNewWildcardFromEnv(t *testing.T) {
+	e := &Edge{}
+	e.upstreams.Store(&map[string]upstream{})
+	cache := autocert.DirCache(t.TempDir())
+
+	t.Setenv("CARLOS_WILDCARD_DOMAINS", "")
+	t.Setenv("PLATFORM_APPS_DOMAIN", "")
+	t.Setenv("CARLOS_DNS_PROVIDER", "")
+	t.Setenv("CARLOS_DNSIMPLE_TOKEN", "")
+	if w := newWildcardFromEnv(e, cache); w != nil {
+		t.Fatal("nothing configured: want nil (per-host only, the historical default)")
+	}
+	// Domains but no provider → off (logged), never a broken half-config.
+	t.Setenv("CARLOS_WILDCARD_DOMAINS", "go.tito.io")
+	if w := newWildcardFromEnv(e, cache); w != nil {
+		t.Fatal("domains without provider: want nil")
+	}
+	t.Setenv("CARLOS_DNSIMPLE_TOKEN", "tok")
+	w := newWildcardFromEnv(e, cache)
+	if w == nil {
+		t.Fatal("configured: want a manager")
+	}
+	if !reflect.DeepEqual(w.staticDomains, []string{"go.tito.io"}) {
+		t.Fatalf("staticDomains = %v", w.staticDomains)
+	}
+}
+
+func TestOnReloadHookFires(t *testing.T) {
+	reg := openReg(t) // edge_test.go's existing registry fixture
+	e, err := New(reg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fired := 0
+	e.OnReload(func() { fired++ })
+	if err := e.Reload(); err != nil {
+		t.Fatal(err)
+	}
+	if fired != 1 {
+		t.Fatalf("hook fired %d times, want 1", fired)
+	}
+}
+
+// TestCurrentHostsPlatformOnly guards the wildcard-safety filter: only
+// PLATFORM-minted routes (Platform==true) contribute to currentHosts, since
+// parentsFor derives wildcard parents from that list. A custom domain
+// shaped like <x>.<y>.<apps-domain> that somehow landed in the route table
+// (Platform==false) must never mint a wildcard parent and burn an ACME
+// issuance for it — only the routes the domains-reconcile pass itself
+// minted are trusted for that.
+func TestCurrentHostsPlatformOnly(t *testing.T) {
+	e := &Edge{}
+	e.upstreams.Store(&map[string]upstream{
+		"app.acct.oncarlos.com":   {route: registry.Route{Host: "app.acct.oncarlos.com", Platform: true}},
+		"custom.example.com":      {route: registry.Route{Host: "custom.example.com", Platform: false}},
+		"evil.acct2.oncarlos.com": {route: registry.Route{Host: "evil.acct2.oncarlos.com", Platform: false}},
+	})
+	got := e.currentHosts()
+	want := []string{"app.acct.oncarlos.com"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("currentHosts = %v, want %v", got, want)
 	}
 }

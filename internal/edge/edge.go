@@ -10,9 +10,10 @@
 // additions carried in: -dev (plain-HTTP mode, so multi-instance routing runs
 // locally with no DNS/TLS) and the first-observed-fingerprint reload. Dropped
 // on port: titogo's Stripe relay, auth/identity, root-domain platformIndex;
-// Eleven's mesh and wildcard DNS-01 certs. New here: TCP upstreams (Route.Addr)
-// so whole-app tenants sit behind the edge without unix-socket support, and
-// the static serving class stub (static.go).
+// Eleven's mesh (its wildcard DNS-01 certs were later ported back —
+// wildcard.go). New here: TCP upstreams (Route.Addr) so whole-app tenants sit
+// behind the edge without unix-socket support, and the static serving class
+// stub (static.go).
 package edge
 
 import (
@@ -117,6 +118,11 @@ type Edge struct {
 	// line per request. Lazily created under purgeLogMu.
 	purgeLogMu sync.Mutex
 	purgeLogN  map[string]int
+	// reloadHook, when set (OnReload), runs after every successful route
+	// swap — the wildcard manager recomputes its parent set from it. Atomic
+	// because registration happens in RunWithActivator after Watch may
+	// already be reloading.
+	reloadHook atomic.Pointer[func()]
 }
 
 // upstream is one served host: the handler for its backend, plus — when the
@@ -318,7 +324,16 @@ func (e *Edge) Reload() error {
 	if e.act != nil {
 		e.act.RetireExcept(managed)
 	}
+	if fn := e.reloadHook.Load(); fn != nil {
+		(*fn)()
+	}
 	return nil
+}
+
+// OnReload registers fn to run after every successful Reload — after the new
+// route set is swapped in, so fn sees the post-reload table via current().
+func (e *Edge) OnReload(fn func()) {
+	e.reloadHook.Store(&fn)
 }
 
 func (e *Edge) current() map[string]upstream {
@@ -326,6 +341,26 @@ func (e *Edge) current() map[string]upstream {
 		return *p
 	}
 	return nil
+}
+
+// currentHosts lists the hosts of PLATFORM-minted routes only
+// (upstream.route.Platform == true) — the wildcard manager's view of the
+// route table for parent derivation. Not every served host: parents are
+// derived from these hosts, and if a custom domain shaped like
+// x.y.<apps-domain> ever entered the route table, it would mint a wildcard
+// parent and burn a Let's Encrypt issuance on something the wildcard was
+// never meant to cover. Platform-minted app routes set Platform:true; static
+// parents (e.g. tito's go.tito.io) come from CARLOS_WILDCARD_DOMAINS via env,
+// so they are unaffected by this filter.
+func (e *Edge) currentHosts() []string {
+	m := e.current()
+	out := make([]string, 0, len(m))
+	for h, up := range m {
+		if up.route.Platform {
+			out = append(out, h)
+		}
+	}
+	return out
 }
 
 // Allowed reports whether host is configured — used as the autocert
@@ -1042,10 +1077,20 @@ func RunWithActivatorReady(args []string, act Activator, cache *Cache, ready fun
 			return fmt.Errorf("acme: host %q not in registry", host)
 		},
 	}
-	// Per-host HTTP-01 only for now. When per-tenant subdomains outgrow the
-	// Let's Encrypt per-domain rate limit (~50 new certs/week), Eleven's
-	// wildcard.go (ACME DNS-01) drops in here, wrapping tlsCfg.GetCertificate.
 	tlsCfg := m.TLSConfig()
+	// Wildcard certs (wildcard.go, ACME DNS-01): covered names — one label
+	// under a per-account or configured parent — are served the wildcard;
+	// everything else (custom domains, canary hosts, parents not yet
+	// obtained) stays on autocert's per-host HTTP-01 above. nil = not
+	// configured = exactly the pre-wildcard edge.
+	if w := newWildcardFromEnv(e, certCache); w != nil {
+		tlsCfg.GetCertificate = wrapGetCertificate(w, tlsCfg.GetCertificate)
+		e.OnReload(w.refresh)
+		w.refresh()
+		go w.run()
+		log.Printf("edge: wildcard certs on (static %v, apps domain %q)",
+			splitDomains(os.Getenv("CARLOS_WILDCARD_DOMAINS")), os.Getenv("PLATFORM_APPS_DOMAIN"))
+	}
 
 	// The non-ACME :80 handler. Known hosts get the classic redirect to https
 	// (GET/HEAD only, 302); unknown hosts go to the fallback URL instead of a

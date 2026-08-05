@@ -37,6 +37,7 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"os"
 	"sort"
 	"strings"
 	"sync"
@@ -512,6 +513,38 @@ func (w *wildcardManager) accountKey(ctx context.Context) (*ecdsa.PrivateKey, er
 		return nil, err
 	}
 	return key, nil
+}
+
+// newWildcardFromEnv builds the manager from the environment, or returns nil
+// when wildcards are off: no CARLOS_WILDCARD_DOMAINS and no
+// PLATFORM_APPS_DOMAIN (nothing to cover — silent, the historical default),
+// or no DNS provider configured (logged: half a config deserves a reason in
+// the journal). nil means RunWithActivator wires nothing and the edge
+// behaves exactly as before this feature existed.
+func newWildcardFromEnv(e *Edge, cache autocert.Cache) *wildcardManager {
+	static := splitDomains(os.Getenv("CARLOS_WILDCARD_DOMAINS"))
+	appsDomain := strings.ToLower(strings.TrimSpace(os.Getenv("PLATFORM_APPS_DOMAIN")))
+	if len(static) == 0 && appsDomain == "" {
+		return nil
+	}
+	dns, reason := dnsProviderFromEnv()
+	if dns == nil {
+		log.Printf("edge: wildcard certs off (%s) — per-host issuance continues", reason)
+		return nil
+	}
+	return newWildcardManager(static, appsDomain, e.currentHosts, cache, dns)
+}
+
+// wrapGetCertificate serves the wildcard for covered names and hands
+// everything else to inner (autocert's per-host path) — split out so the
+// fall-through contract is testable without a TLS listener.
+func wrapGetCertificate(w *wildcardManager, inner func(*tls.ClientHelloInfo) (*tls.Certificate, error)) func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
+	return func(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
+		if c := w.certFor(hello.ServerName); c != nil {
+			return c, nil
+		}
+		return inner(hello)
+	}
 }
 
 // waitForTXT polls DNS until name resolves to a TXT containing value, or the
