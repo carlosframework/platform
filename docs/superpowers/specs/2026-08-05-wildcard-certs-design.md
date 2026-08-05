@@ -1,7 +1,7 @@
 # Wildcard certs for instant app hostnames
 
 **Date:** 2026-08-05
-**Status:** Approved
+**Status:** Implemented (this branch)
 
 ## Problem
 
