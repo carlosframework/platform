@@ -313,7 +313,7 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 	// --- 5. TLS health --------------------------------------------------------
 	if cfg.AcmeDir != "" {
 		for _, rt := range routes {
-			at := certExpiry(filepath.Join(cfg.AcmeDir, rt.Host))
+			at := hostCertExpiry(cfg.AcmeDir, rt.Host, cfg.AppsDomain)
 			if err := reg.SetCertExpiresAt(rt.Host, at); err != nil {
 				log.Printf("domains: stamp cert expiry on %s: %v", rt.Host, err)
 			}
@@ -551,6 +551,41 @@ func mintedRoute(host, app, account string, src registry.Route) registry.Route {
 		rt.Channel = src.Channel
 	}
 	return rt
+}
+
+// wildcardParent returns the parent domain whose per-account wildcard cert
+// would cover host — host exactly two labels under appsDomain
+// (<app>.<acct>.<appsDomain>) → <acct>.<appsDomain> — or "" when no wildcard
+// could cover it (canary depth, a parent apex, a foreign domain, no apps
+// domain configured).
+func wildcardParent(host, appsDomain string) string {
+	if appsDomain == "" {
+		return ""
+	}
+	suffix := "." + strings.ToLower(appsDomain)
+	rest, ok := strings.CutSuffix(strings.ToLower(host), suffix)
+	if !ok {
+		return ""
+	}
+	if labels := strings.Split(rest, "."); len(labels) == 2 {
+		return labels[1] + suffix
+	}
+	return ""
+}
+
+// hostCertExpiry resolves host's cert expiry from the acme cache dir: the
+// per-host autocert entry when it exists, else the covering per-account
+// wildcard's PEM (wildcard-<parent>.pem — a wildcard-covered host never gets
+// a per-host entry, and without this fallback status would call it certless
+// forever). 0 = unknown, never a guess.
+func hostCertExpiry(acmeDir, host, appsDomain string) int64 {
+	if at := certExpiry(filepath.Join(acmeDir, host)); at != 0 {
+		return at
+	}
+	if parent := wildcardParent(host, appsDomain); parent != "" {
+		return certExpiry(filepath.Join(acmeDir, "wildcard-"+parent+".pem"))
+	}
+	return 0
 }
 
 // certExpiry reads the autocert DirCache entry at path (the PEM bundle
