@@ -266,9 +266,3 @@ func (d *dnsimpleDNS) deleteRecord(ctx context.Context, zone string, id int64) e
 	}
 	return d.do(ctx, "DELETE", fmt.Sprintf("/v2/%s/zones/%s/records/%d", acct, zone, id), nil, nil)
 }
-
-// newRoute53DNS is implemented in route53dns.go (Task 2). Stub so the
-// dnsimple-first commit compiles; selection tests skip route53 construction.
-func newRoute53DNS(ctx context.Context) (dnsProvider, error) {
-	return nil, errors.New("route53 backend not built yet")
-}
