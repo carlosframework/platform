@@ -262,6 +262,7 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	s.mux.HandleFunc("GET /a/{sqid}/apps/{app}", s.handleApp)
 	s.mux.HandleFunc("GET /a/{sqid}/apps/{app}/releases", s.handleAppReleases)
 	s.mux.HandleFunc("GET /a/{sqid}/apps/{app}/instances", s.handleAppInstances)
+	s.mux.HandleFunc("GET /a/{sqid}/apps/{app}/activity", s.handleAppActivity)
 	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/promote", s.handlePromote)
 	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/rollback", s.handleRollback)
 	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/production", s.handleProduction)
@@ -1380,8 +1381,25 @@ func (s *Server) handleAppInstances(w http.ResponseWriter, r *http.Request) {
 	s.render(w, http.StatusOK, "app_instances", p)
 }
 
+// handleAppActivity is the console's own audit trail for this app.
+func (s *Server) handleAppActivity(w http.ResponseWriter, r *http.Request) {
+	p, acct, ok := s.appPage(w, r, "activity")
+	if !ok {
+		return
+	}
+	if events, err := s.store.Events(acct.ID, p.AppName, activityCap); err != nil {
+		log.Printf("console: events %s: %v", p.AppName, err)
+	} else {
+		p.Events = events
+	}
+	s.render(w, http.StatusOK, "app_activity", p)
+}
+
 // eventsCap bounds the app page's recent-activity list.
 const eventsCap = 10
+
+// activityCap bounds the activity tab's own listing.
+const activityCap = 50 // the activity tab has the room the overview strip never did
 
 // audit best-effort-records an owner action: a failed audit line is logged,
 // never surfaced, and never fails the action it records.

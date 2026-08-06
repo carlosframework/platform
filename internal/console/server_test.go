@@ -1063,6 +1063,21 @@ func TestRecentActivity(t *testing.T) {
 	}
 }
 
+func TestActivityTab(t *testing.T) {
+	fx := newConsoleFixture(t)
+	c := signInPaul(t, fx)
+	status, _, body := get(t, c, fx.u("/apps/kass/activity"))
+	if status != 200 {
+		t.Fatalf("GET activity tab = %d", status)
+	}
+	for _, want := range []string{`aria-current="page">Activity</a>`, "CLI promotions don"} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("activity tab missing %q", want)
+		}
+	}
+	assertNonMember404(t, fx, "/apps/kass/activity")
+}
+
 func TestPromotionsDisabledWithoutKey(t *testing.T) {
 	fx := newConsoleFixtureKeyed(t, false)
 	c := signInPaul(t, fx)
