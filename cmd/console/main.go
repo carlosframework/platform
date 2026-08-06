@@ -31,9 +31,12 @@
 // https://keymail.dev), CARLOS_REGISTRY (default /data/registry.db),
 // CARLOS_DEPLOYMENT_BUCKET or CARLOS_DEPLOYMENT_DIR, CARLOS_RELEASE_PUBKEY,
 // and optionally CARLOS_RELEASE_KEY (enables promote/rollback from the
-// console; unset = read-only) and CARLOS_SECRETS_PUBKEY (SERVED to CLI
+// console; unset = read-only), CARLOS_SECRETS_PUBKEY (SERVED to CLI
 // clients so `carlos secrets set` can seal with a login alone; never used
-// here). grant/revoke/owners need only CONSOLE_DB.
+// here) and PLATFORM_APPS_DOMAIN (the same variable the edge and agent
+// read; enables the CLI's member-facing `carlos instances enable`, whose
+// manifest domain is pinned to <sqid>.<this domain>). grant/revoke/owners
+// need only CONSOLE_DB.
 package main
 
 import (
@@ -49,6 +52,7 @@ import (
 
 	"github.com/carlosframework/platform/internal/appconfig"
 	"github.com/carlosframework/platform/internal/console"
+	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/release"
 )
 
@@ -227,6 +231,7 @@ func serve() {
 		Key:        key,
 		EdgeIPs:    edgeIPs(),
 		SecretsPub: secretsPub(),
+		AppsDomain: appsDomain(),
 	}, st)
 	if err != nil {
 		log.Fatal(err)
@@ -300,6 +305,26 @@ func secretsPub() string {
 		log.Fatal(err)
 	}
 	return raw
+}
+
+// appsDomain reads PLATFORM_APPS_DOMAIN — the same variable the edge and
+// the host agent read — for the CLI's member-facing `carlos instances
+// enable` door, which pins manifests to <sqid>.<this domain>. Garbage is
+// refused HERE, at boot, rather than stamped into a manifest every future
+// instance host gets validated against (the secretsPub precedent): the
+// suffix rides into bucket keys verbatim, so "*.oncarlos.com" copied off a
+// DNS record would produce records the reconcile pass skips — and protects
+// — forever. Unset is a legal deployment: the door answers 503 naming the
+// store-mode operator act.
+func appsDomain() string {
+	d := strings.ToLower(strings.TrimSpace(os.Getenv("PLATFORM_APPS_DOMAIN")))
+	if d == "" {
+		return ""
+	}
+	if !provision.ValidHostShape(d) {
+		log.Fatalf("console: PLATFORM_APPS_DOMAIN %q is not a valid domain (dot-joined DNS labels, no wildcard, no leading dot)", d)
+	}
+	return d
 }
 
 // edgeIPs parses PLATFORM_EDGE_IPS (comma-separated) — the SAME variable the

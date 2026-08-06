@@ -240,6 +240,32 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 			"invalid host — an instance host is one DNS label followed by ."+m.Domain)
 		return
 	}
+	// The account's platform subdomain is a SHARED namespace: every app's
+	// apex lives at <app>.<sqid>.<AppsDomain>, and a manifest pinned there
+	// (the member-facing enable door) makes every sibling's apex a valid
+	// host shape for THIS app. A record at a sibling's apex would mint a
+	// real route there first, and the domains pass would then skip the
+	// sibling's own apex mint forever (byHost) — one app quietly serving
+	// another's public URL (review 2026-08-06 #1). Within-account only, but
+	// reachable by an app token, so it is refused rather than trusted to
+	// membership: a label naming another claimed app in the account belongs
+	// to that app. Custom-domain manifests never enter apex space (ValidHost
+	// pinned the suffix above), so this check cannot touch them.
+	if s.cfg.AppsDomain != "" && m.Domain == acct.Sqid+"."+s.cfg.AppsDomain {
+		if label := strings.TrimSuffix(host, "."+m.Domain); label != app {
+			claimed, err := s.store.HasAppIn(acct.ID, label)
+			if err != nil {
+				log.Printf("console: api instances create sibling check %s/%s: %v", acct.Sqid, label, err)
+				jsonError(w, http.StatusInternalServerError, "could not check the host — try again")
+				return
+			}
+			if claimed {
+				jsonError(w, http.StatusConflict,
+					host+" is app "+label+"'s platform apex — create it as an instance of "+label+" instead")
+				return
+			}
+		}
+	}
 	region := strings.TrimSpace(req.Region)
 	if !provision.ValidRegion(region) || !instanceRegionAllowed(m.Regions, region) {
 		msg := "invalid region"
@@ -383,6 +409,149 @@ func (s *Server) handleAPIInstanceToken(w http.ResponseWriter, r *http.Request) 
 	// `carlos env set -app <app> -secret CARLOS_INSTANCE_TOKEN=...`.
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"token": raw, "account": acct.Sqid, "app": app,
+	})
+}
+
+// instanceSeed bounds (issue #66). Seed becomes the argv the activator execs
+// the app's OWN binary with on first wake — the caller already controls that
+// binary via ship, so the bound here is manifest hygiene, not privilege: a
+// manifest is read forever, and an unbounded argv written once would be
+// permanent.
+const (
+	instanceSeedMaxArgs   = 16
+	instanceSeedMaxArgLen = 256
+)
+
+// handleAPIInstanceEnable is the member-facing half of `carlos instances
+// enable` (issue #66): the one bucket-only prerequisite that kept the
+// otherwise-API path from "promoted" to "reachable" needing a box shell.
+//
+// The security line it holds: the manifest's DOMAIN is pinned server-side to
+// <account-sqid>.<AppsDomain> — the account's own platform subdomain — and
+// nothing the request carries can name another. Custom domains (tito's
+// go.tito.io) stay an operator act in store mode, and an existing manifest
+// under any other domain is refused with a 409, never overwritten: this door
+// can hand an account keys only to hostnames that were already hers.
+//
+// Gated by apiAccountApp DIRECTLY, not the instance gate: enabling is
+// policy, a human act — an app token meets cliUser's 401 here, exactly as it
+// does at the token mint. Budgeted on the address-keyed write limiter for
+// the same reason.
+func (s *Server) handleAPIInstanceEnable(w http.ResponseWriter, r *http.Request) {
+	addr, acct, app, ok := s.apiAccountApp(w, r)
+	if !ok {
+		return
+	}
+	if !s.cli.write.allow(addr, time.Now()) {
+		jsonError(w, http.StatusTooManyRequests, "too many requests — wait a minute and try again")
+		return
+	}
+	if s.cfg.Releases == nil {
+		jsonError(w, http.StatusServiceUnavailable,
+			"no deployment bucket on this host — the console is running without one")
+		return
+	}
+	if s.cfg.AppsDomain == "" {
+		// Membership is proven, so this may name the operator act that fixes
+		// it. 503, not 409: the missing piece is deployment configuration
+		// (PLATFORM_APPS_DOMAIN on the console), not anything about this app.
+		jsonError(w, http.StatusServiceUnavailable,
+			"this console has no platform apps domain configured — an operator enables instances in store mode (carlos instances enable) or sets PLATFORM_APPS_DOMAIN on the console")
+		return
+	}
+	// Channel and Seed are pointers because "absent" and "empty" are
+	// different requests on the wire (the apiConfigApply precedent): an
+	// omitted field preserves what the manifest already carries, an explicit
+	// value replaces it — including seed's explicit [] meaning "clear".
+	var req struct {
+		Channel *string   `json:"channel"`
+		Seed    *[]string `json:"seed"`
+	}
+	if !readJSON(w, r, &req) {
+		return
+	}
+	if req.Channel != nil && !release.ValidChannel(*req.Channel) {
+		jsonError(w, http.StatusBadRequest, "invalid channel name")
+		return
+	}
+	if req.Seed != nil {
+		if len(*req.Seed) > instanceSeedMaxArgs {
+			jsonError(w, http.StatusBadRequest, "seed takes at most 16 arguments")
+			return
+		}
+		for _, arg := range *req.Seed {
+			if arg == "" || len(arg) > instanceSeedMaxArgLen {
+				jsonError(w, http.StatusBadRequest, "each seed argument must be 1-256 bytes")
+				return
+			}
+		}
+	}
+	domain := acct.Sqid + "." + s.cfg.AppsDomain
+	// The domain is about to be stamped into a manifest every future host
+	// gets checked against, and ValidHost only regex-checks the leading
+	// label — the suffix rides into bucket keys verbatim. Store mode
+	// validates its -domain for exactly this reason (instances_cli.go); a
+	// misconfigured PLATFORM_APPS_DOMAIN ("*.oncarlos.com" copied off a DNS
+	// record) must refuse here, not surface as records reconcile skips
+	// forever. The console also refuses garbage at boot (cmd/console); this
+	// guard covers embedders that build Config directly.
+	if !provision.ValidHostShape(domain) {
+		jsonError(w, http.StatusServiceUnavailable,
+			"this console's PLATFORM_APPS_DOMAIN is not a valid domain — fix the console configuration")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), instanceStoreTimeout)
+	defer cancel()
+	// Read WITH the etag and write guarded by it below: the domain-conflict
+	// refusal is only honest if nothing can land between this read and the
+	// write. PutManifest's upsert re-reads inside, so an operator's
+	// store-mode manifest written into that window would be silently
+	// re-homed — the exact overwrite the 409 exists to prevent.
+	m, etag, err := provision.GetManifestETag(ctx, s.cfg.Releases, acct.Sqid, app)
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		m, etag = &provision.Manifest{Schema: 1, App: app, Domain: domain}, ""
+	case err != nil:
+		log.Printf("console: api instances enable read %s/%s: %v", acct.Sqid, app, err)
+		jsonError(w, http.StatusBadGateway, "could not read instance settings")
+		return
+	case m.Domain != domain:
+		// Never overwritten from here: a manifest naming any other domain
+		// was written by an operator in store mode, and re-homing every
+		// FUTURE host check under the platform domain would be this door
+		// rewriting operator policy. Membership is proven, so naming the
+		// standing domain leaks nothing the caller cannot already read.
+		jsonError(w, http.StatusConflict,
+			"instances for "+app+" are managed under "+m.Domain+
+				" — changing an app's instance domain is an operator act (carlos instances enable, store mode)")
+		return
+	}
+	// Pool and Regions survive untouched on an update: they are operator
+	// policy this door never speaks for, in either direction. (Recorded
+	// debt: fields ADDED to schema 1 after this binary would be dropped by
+	// this read-modify-write, the same property the store-mode upsert has —
+	// an additive manifest field needs the console upgraded before members
+	// enable through it.)
+	if req.Channel != nil {
+		m.Channel = *req.Channel
+	}
+	if req.Seed != nil {
+		m.Seed = *req.Seed
+	}
+	if err := provision.PutManifestIfMatch(ctx, s.cfg.Releases, acct.Sqid, app, *m, etag); err != nil {
+		if errors.Is(err, release.ErrCASConflict) {
+			jsonError(w, http.StatusConflict,
+				"instance settings changed while this request was in flight — try again")
+			return
+		}
+		log.Printf("console: api instances enable %s/%s: %v", acct.Sqid, app, err)
+		jsonError(w, http.StatusBadGateway, "could not enable instances — try again")
+		return
+	}
+	s.audit(acct, app, addr, "instance-enable", "enabled instances under "+domain+" (cli)")
+	writeJSON(w, http.StatusOK, map[string]any{
+		"app": app, "domain": m.Domain, "pool": m.Pool, "channel": m.Channel,
+		"regions": m.Regions, "seed": m.Seed,
 	})
 }
 

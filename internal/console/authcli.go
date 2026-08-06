@@ -244,6 +244,10 @@ func (s *Server) registerCLIRoutes() {
 	// registration order, and it deliberately sits under a DIFFERENT
 	// prefix from instances/{host} so a host can never be mistaken for the
 	// mint verb.
+	// `instances-manifest` is the member-facing half of `carlos instances
+	// enable` (issue #66): a literal sibling of instances/, never under it,
+	// so a host named "instances-manifest" could still never reach it.
+	s.mux.HandleFunc("PUT /api/cli/apps/{account}/{app}/instances-manifest", s.handleAPIInstanceEnable)
 	s.mux.HandleFunc("GET /api/cli/apps/{account}/{app}/instances", s.handleAPIInstanceList)
 	s.mux.HandleFunc("POST /api/cli/apps/{account}/{app}/instances", s.handleAPIInstanceCreate)
 	s.mux.HandleFunc("GET /api/cli/apps/{account}/{app}/instances/{host}", s.handleAPIInstanceGet)

@@ -155,6 +155,15 @@ type Config struct {
 	// or without it. Optional: "" omits the field from the API response
 	// and the CLI falls back to requiring the env var.
 	SecretsPub string
+	// AppsDomain is the deployment's platform apps domain
+	// (PLATFORM_APPS_DOMAIN, the same variable the edge and the host
+	// agent read; flagship: "oncarlos.com"). The CLI's instances-manifest
+	// door pins a member-written manifest's domain to
+	// <account-sqid>.<AppsDomain> — never a domain the request names. ""
+	// follows the litestream convention: the member-facing enable door
+	// does not exist, and the handler refuses with a pointer at the
+	// operator's store-mode `carlos instances enable`.
+	AppsDomain string
 }
 
 // Server is the console's http.Handler.

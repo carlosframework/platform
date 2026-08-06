@@ -181,13 +181,26 @@ func runRemove(args []string) {
 }
 
 func runInstances(args []string) {
-	// "enable" is the one subcommand this verb grows (Task 8); every other
-	// invocation is the bare listing form below, unchanged. Checked before
-	// the flagset below is even built, since "enable" is a positional word,
-	// not a flag, and must never reach fs.Parse.
-	if len(args) > 0 && args[0] == "enable" {
-		runInstancesEnable(args[1:])
-		return
+	// The subcommands are positional words, not flags, and must never reach
+	// fs.Parse: enable is the app's provisioning opt-in (instances_cli.go),
+	// create/list/delete are the console-API record fronts (issue #66).
+	// Every other invocation is the bare listing form below — THIS box's
+	// registry routes, operator-side — unchanged.
+	if len(args) > 0 {
+		switch args[0] {
+		case "enable":
+			runInstancesEnable(args[1:])
+			return
+		case "create":
+			runInstancesCreate(args[1:])
+			return
+		case "list":
+			runInstancesList(args[1:])
+			return
+		case "delete":
+			runInstancesDelete(args[1:])
+			return
+		}
 	}
 	fs := flag.NewFlagSet("instances", flag.ExitOnError)
 	reg := fs.String("registry", defaultRegistry(), "registry database")
