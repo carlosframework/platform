@@ -252,6 +252,10 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	// Account-scoped and explicit: /a/<sqid>/apps/<app> rather than
 	// account-by-session, so a link a teammate opens lands where you meant.
 	s.mux.HandleFunc("GET /a/{sqid}/{$}", s.handleAccountHome)
+	// Go 1.22's mux prefers this literal over apps/{app} below — exactly why
+	// "new" must be a reserved app name (claimApp): an app so named could
+	// never be viewed.
+	s.mux.HandleFunc("GET /a/{sqid}/apps/new", s.handleNewAppForm)
 	s.mux.HandleFunc("POST /a/{sqid}/apps/new", s.handleNewApp)
 	s.mux.HandleFunc("GET /a/{sqid}/apps/{app}", s.handleApp)
 	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/promote", s.handlePromote)
@@ -315,6 +319,8 @@ type page struct {
 	CSRF    string // the session token, double-submitted on the signout POST
 	Error   string
 	Welcome bool // one-shot "account created" banner
+
+	ActiveNav string // account nav section this page sits in: "apps" | "team" | "settings"
 
 	SubmittedAddr string // interstitial: the address the user typed
 	KeymailURL    string // interstitial: link to that address's keymail host
@@ -1333,6 +1339,7 @@ type claimOutcome int
 const (
 	claimOK           claimOutcome = iota
 	claimInvalid                   // not a ValidApp name
+	claimReserved                  // the literal name the console's own routes shadow (e.g. "new")
 	claimTaken                     // any flavour of "not free" — table row, grant, bucket objects, lost race
 	claimCheckFailed               // a database lookup failed
 	claimStoreFailed               // the release-store listing failed
@@ -1354,6 +1361,12 @@ func normalizeAppName(name string) string {
 func (s *Server) claimApp(ctx context.Context, acct *Account, name, addr string) claimOutcome {
 	if !release.ValidApp(name) {
 		return claimInvalid
+	}
+	// "new" is the literal path segment GET /a/{sqid}/apps/new resolves to —
+	// Go 1.22's mux prefers it over apps/{app}, so an app named "new" could
+	// never be viewed. Reserved before any store write, same as an invalid name.
+	if name == "new" {
+		return claimReserved
 	}
 	// Taken means taken IN THIS ACCOUNT — app names are unique per account,
 	// never globally, so another account's "blog" is not a conflict.
@@ -1413,6 +1426,19 @@ func (s *Server) claimApp(ctx context.Context, acct *Account, name, addr string)
 	return claimOK
 }
 
+// handleNewAppForm is the create-app page; the claim itself stays on
+// POST /a/{sqid}/apps/new (handleNewApp).
+func (s *Server) handleNewAppForm(w http.ResponseWriter, r *http.Request) {
+	addr, raw, acct, role, ok := s.account(w, r)
+	if !ok {
+		return
+	}
+	p := s.accountPage(w, r, addr, raw, acct, role)
+	p.Title = "Create an app"
+	p.ActiveNav = "apps"
+	s.render(w, http.StatusOK, "app_new", p)
+}
+
 // handleNewApp is the browser door onto claimApp: the account page's New app
 // form. Any member may claim — creation grants nothing promotion doesn't
 // already gate — and unlike the CLI door it carries no rate limit: a session
@@ -1428,14 +1454,17 @@ func (s *Server) handleNewApp(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	home := "/a/" + url.PathEscape(acct.Sqid) + "/"
+	formPage := home + "apps/new"
 	fail := func(msg string) {
 		s.setFlash(w, "err", msg)
-		http.Redirect(w, r, home, http.StatusSeeOther)
+		http.Redirect(w, r, formPage, http.StatusSeeOther)
 	}
 	name := normalizeAppName(r.FormValue("name"))
 	switch s.claimApp(r.Context(), acct, name, addr) {
 	case claimInvalid:
 		fail("Invalid app name — lowercase letters, digits, and dashes, starting with a letter.")
+	case claimReserved:
+		fail("That name is reserved.")
 	case claimTaken:
 		fail("That name is taken.")
 	case claimCheckFailed:

@@ -387,7 +387,7 @@ func TestEmptyStateWelcomesNewUser(t *testing.T) {
 	}
 	for _, want := range []string{
 		"Account created", "Welcome to the CARLOS platform",
-		"bob@keymail.dev", "Create app", `action="` + strings.TrimSuffix(home, "/") + `/apps/new"`,
+		"bob@keymail.dev", "Create app", `href="` + strings.TrimSuffix(home, "/") + `/apps/new"`,
 	} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("empty state missing %q in:\n%s", want, body)
@@ -449,10 +449,10 @@ func TestCreateApp(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, name := range []string{"zephyr", "kass", "orphan", "cligranted"} {
-		if status, loc, _ := postForm(t, c, fx.u("/apps/new"), url.Values{"csrf": {csrf}, "name": {name}}); status != http.StatusSeeOther || loc != fx.path("/") {
-			t.Fatalf("claim %s = %d -> %q, want 303 -> the account home", name, status, loc)
+		if status, loc, _ := postForm(t, c, fx.u("/apps/new"), url.Values{"csrf": {csrf}, "name": {name}}); status != http.StatusSeeOther || loc != fx.path("/apps/new") {
+			t.Fatalf("claim %s = %d -> %q, want 303 -> the create form", name, status, loc)
 		}
-		if _, _, body := get(t, c, fx.u("/")); !strings.Contains(body, "That name is taken.") {
+		if _, _, body := get(t, c, fx.u("/apps/new")); !strings.Contains(body, "That name is taken.") {
 			t.Fatalf("claim %s: no taken flash", name)
 		}
 	}
@@ -461,11 +461,65 @@ func TestCreateApp(t *testing.T) {
 	if status, _, _ := postForm(t, c, fx.u("/apps/new"), url.Values{"csrf": {csrf}, "name": {"Bad Name!"}}); status != http.StatusSeeOther {
 		t.Fatalf("invalid name = %d, want redirect with flash", status)
 	}
-	if _, _, body := get(t, c, fx.u("/")); !strings.Contains(body, "Invalid app name") {
+	if _, _, body := get(t, c, fx.u("/apps/new")); !strings.Contains(body, "Invalid app name") {
 		t.Fatal("no invalid-name flash")
 	}
 	if status, _, _ := postForm(t, c, fx.u("/apps/new"), url.Values{"csrf": {"wrong"}, "name": {"fine-name"}}); status != http.StatusForbidden {
 		t.Fatalf("bad csrf claim = %d, want 403", status)
+	}
+}
+
+// assertNonMember404 signs bob (no membership in the fixture account) in and
+// asserts the account-scoped path answers him byte-identically to an account
+// that does not exist at all.
+func assertNonMember404(t *testing.T, fx *consoleFixture, sub string) {
+	t.Helper()
+	fx.setUser("bob@keymail.dev")
+	c := newBrowser(t)
+	signUp(t, fx, c, "code-nm-"+t.Name())
+	s1, _, b1 := get(t, c, fx.u(sub))
+	s2, _, b2 := get(t, c, fx.ts.URL+"/a/zzzzzzzz"+sub)
+	if s1 != http.StatusNotFound || s2 != http.StatusNotFound || b1 != b2 {
+		t.Fatalf("non-member leak on %s: member-URL=%d unknown-URL=%d identical=%v", sub, s1, s2, b1 == b2)
+	}
+}
+
+func TestCreateAppPage(t *testing.T) {
+	fx := newConsoleFixture(t)
+	c := signInPaul(t, fx)
+	status, _, body := get(t, c, fx.u("/apps/new"))
+	if status != 200 {
+		t.Fatalf("GET /apps/new = %d", status)
+	}
+	for _, want := range []string{
+		"Create an app", `action="` + fx.path("/apps/new") + `"`,
+		"lowercase letters, digits, and dashes",
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("create-app page missing %q", want)
+		}
+	}
+	// The account home now links here instead of embedding the form.
+	_, _, home := get(t, c, fx.u("/"))
+	if !strings.Contains(home, `/apps/new"`) {
+		t.Fatal("account home does not link to /apps/new")
+	}
+	if strings.Contains(home, `action="`+fx.path("/apps/new")+`"`) {
+		t.Fatal("account home still embeds the create form")
+	}
+	assertNonMember404(t, fx, "/apps/new")
+}
+
+func TestAppNamedNewIsRefused(t *testing.T) {
+	fx := newConsoleFixture(t)
+	c := signInPaul(t, fx)
+	csrf := sessionToken(t, fx, c)
+	status, loc, _ := postForm(t, c, fx.u("/apps/new"), url.Values{"csrf": {csrf}, "name": {"new"}})
+	if status != http.StatusSeeOther || loc != fx.path("/apps/new") {
+		t.Fatalf("claiming 'new' = %d -> %q, want 303 back to the form", status, loc)
+	}
+	if apps, _ := fx.st.AppsIn(OpsAccountID); strings.Contains(strings.Join(apps, " "), "new") {
+		t.Fatal("reserved name 'new' was claimed")
 	}
 }
 

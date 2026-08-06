@@ -25,13 +25,7 @@
 {{end}}
 {{if .TrashN}}<p class="small"><a href="{{.Nav}}/trash">Trash ({{.TrashN}})</a> — deleted apps,
   restorable until the platform destroys them.</p>{{end}}
-<h2>Create an app</h2>
-<form class="signin" method="post" action="{{.Base}}/apps/new">
-  <input type="hidden" name="csrf" value="{{.CSRF}}">
-  <input type="text" name="name" placeholder="my-app">
-  <button type="submit">Create app</button>
-</form>
-<p class="small">Names are lowercase letters, digits, and dashes, starting with a letter — unique within this account, not across the platform.</p>
+<p><a class="btn" href="{{.Nav}}/apps/new">Create app</a></p>
 
 <h2>Members</h2>
 <div class="tablewrap">
