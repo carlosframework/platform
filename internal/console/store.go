@@ -14,6 +14,7 @@ import (
 	"database/sql"
 	"encoding/base64"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -206,6 +207,16 @@ func (s *Store) migrate() error {
 		// deleted account — see MaterializeAccounts.
 		`ALTER TABLE apps ADD COLUMN deleted_at INTEGER NOT NULL DEFAULT 0;`,
 		`ALTER TABLE accounts ADD COLUMN deleted_at INTEGER NOT NULL DEFAULT 0;`,
+		// Placement (customer-fleets, 2026-08-06 ruling): the STORE OF RECORD
+		// for which fleet (if any) an app's routes/instances should run on —
+		// "" = unplaced. Route-derivation (fleets.go's appPlacement) used to
+		// be the only source, which left a freshly-created app with zero
+		// routes unable to carry a placement at all (`carlos apps create
+		// -place` would be a silent no-op). This column is what `carlos apps
+		// place` and apps-create's optional place field both write; every
+		// existing row defaults to "", identical to "never placed" under the
+		// old route-only reading.
+		`ALTER TABLE apps ADD COLUMN placement TEXT NOT NULL DEFAULT '';`,
 	} {
 		if _, err := s.db.Exec(stmt); err != nil && !strings.Contains(err.Error(), "duplicate column") {
 			return err
@@ -257,14 +268,16 @@ func (s *Store) migrateAppsKey() error {
   created_by TEXT NOT NULL,
   created_at INTEGER NOT NULL,
   deleted_at INTEGER NOT NULL DEFAULT 0,
+  placement  TEXT NOT NULL DEFAULT '',
   PRIMARY KEY (account_id, app)
 );`,
 		// The ALTERs above run before migrateAppsKey in migrate(), so
-		// deleted_at already exists on the old table by the time this rebuild
-		// copies it — a row already trashed when the rebuild runs must not
-		// have its trash state silently dropped.
-		`INSERT INTO apps_new (app, account_id, created_by, created_at, deleted_at)
-   SELECT app, account_id, created_by, created_at, deleted_at FROM apps;`,
+		// deleted_at and placement already exist on the old table by the time
+		// this rebuild copies them — a row already trashed, or already
+		// placed, when the rebuild runs must not have that state silently
+		// dropped.
+		`INSERT INTO apps_new (app, account_id, created_by, created_at, deleted_at, placement)
+   SELECT app, account_id, created_by, created_at, deleted_at, placement FROM apps;`,
 		`DROP TABLE apps;`,
 		`ALTER TABLE apps_new RENAME TO apps;`,
 	} {
@@ -1066,6 +1079,36 @@ func (s *Store) HasAppIn(accountID int64, app string) (bool, error) {
 	err := s.db.QueryRow(`SELECT COUNT(*) FROM apps WHERE account_id = ? AND app = ? AND deleted_at = 0`,
 		accountID, app).Scan(&n)
 	return n > 0, err
+}
+
+// SetAppPlacement stamps an app's placement fact — the store-of-record
+// fleets.go's appPlacement consults FIRST, ahead of the older route-derived
+// fallback (2026-08-06 ruling). target "" clears it back to unplaced. The
+// row is guaranteed to exist here: every caller reaches this only after
+// apiAccountApp's HasAppIn gate (place) or a just-succeeded CreateAppIn
+// (create-with-place), so this is a plain UPDATE, never an upsert.
+func (s *Store) SetAppPlacement(accountID int64, app, target string) error {
+	_, err := s.db.Exec(`UPDATE apps SET placement = ? WHERE account_id = ? AND app = ?`,
+		target, accountID, app)
+	return err
+}
+
+// AppPlacement reads an app's stored placement fact: "" for unplaced (or a
+// row this column predates — the ALTER above defaults every existing row to
+// "", indistinguishable from "never placed", which is exactly right: the
+// caller's route-derived fallback is what recovers a real historical
+// placement for those rows). A missing row (an app appPlacement is asked
+// about that this store has no claim for at all) also reads as "", not an
+// error — the same "absence is un-placed" answer, for a caller that has
+// already proven the row exists as much as one that hasn't.
+func (s *Store) AppPlacement(accountID int64, app string) (string, error) {
+	var placement string
+	err := s.db.QueryRow(`SELECT placement FROM apps WHERE account_id = ? AND app = ?`, accountID, app).
+		Scan(&placement)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	return placement, err
 }
 
 // TrashAppRow marks an app trashed. Trashing twice keeps the FIRST timestamp

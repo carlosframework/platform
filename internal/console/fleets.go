@@ -380,13 +380,21 @@ func (s *Server) handleAPIFleetDetachBox(w http.ResponseWriter, r *http.Request)
 	writeJSON(w, http.StatusOK, map[string]any{})
 }
 
-// appPlacement reports the fleet placement target already stamped on an
-// app's routes ("fleet/<name>"), or "" for no placement. handleAPIPlace
-// stamps every one of an app's routes with the SAME target in one call, so
-// by construction they are uniform once placed; the first fleet-shaped
-// Region found among the app's routes is authoritative and this does not
-// (and need not) reconcile a route set that predates that invariant — no
-// such state is reachable through this API.
+// appPlacement reports an app's fleet placement target ("fleet/<name>"), or
+// "" for none.
+//
+// 2026-08-06 ruling: the STORE's placement column (Store.AppPlacement) is
+// consulted FIRST — the fact `carlos apps place` and `carlos apps create
+// -place` both write (handleAPIPlace, handleAPICreateApp) — because it is
+// the only source that exists the instant an app is placed with zero
+// routes yet, which a route-derived reading structurally cannot answer (see
+// the KNOWN LIMITATION this comment used to carry, below). Only when the
+// store has never recorded a placement for this app (an app placed by an
+// OLDER build, before this column existed, still carries its placement
+// only in its routes) does this fall back to the original route-derived
+// reading: handleAPIPlace stamps every one of an app's routes with the SAME
+// target in one call, so by construction they are uniform once placed, and
+// the first fleet-shaped Region found among them is authoritative.
 //
 // The one caller outside this file is handleAPIInstanceCreate
 // (apiinstances.go): a fleet-placed app's NEW instances must inherit its
@@ -395,26 +403,22 @@ func (s *Server) handleAPIFleetDetachBox(w http.ResponseWriter, r *http.Request)
 // happens to send — see handleAPIPlace's doc comment for why that
 // inheritance has to be a separate mechanism from the route/record stamping
 // below, not the same one.
-//
-// KNOWN LIMITATION: an app placed before it has EVER had a route (never
-// `carlos add`-ed, never had an instance provisioned and reconciled onto a
-// box) has nothing here to derive from — handleAPIPlace's own route walk is
-// a no-op when the app owns no routes yet, so this returns "" and that
-// app's very first instance would NOT inherit the placement, even though
-// `carlos apps place` was just told it succeeded. Reachable in particular
-// for `carlos apps create -place fleet/<name>` (spec's CLI surface, a later
-// task): the app has zero routes at the instant of placement by
-// construction. Not fixed here — doing so needs a placement fact that
-// outlives having no routes at all (an app-level record, not a
-// derived-from-routes one), which is a bigger change than this task's
-// scope; flagged for whichever task wires up `-place`.
-func appPlacement(reg *registry.Registry, acctSqid, app string) (string, error) {
+func (s *Server) appPlacement(reg *registry.Registry, acct *Account, app string) (string, error) {
+	stored, err := s.store.AppPlacement(acct.ID, app)
+	if err != nil {
+		return "", err
+	}
+	if stored != "" {
+		return stored, nil
+	}
+	// Fallback: route-derived placement, for an app placed before the store
+	// column existed (see the doc comment above).
 	routes, err := reg.List()
 	if err != nil {
 		return "", err
 	}
 	for _, rt := range routes {
-		if rt.Account != acctSqid || rt.App != app {
+		if rt.Account != acct.Sqid || rt.App != app {
 			continue
 		}
 		if _, ok := registry.FleetPlacement(rt.Region); ok {
@@ -515,6 +519,19 @@ func (s *Server) handleAPIPlace(w http.ResponseWriter, r *http.Request) {
 			http.NotFound(w, r)
 			return
 		}
+	}
+
+	// The store-of-record write (2026-08-06 ruling): appPlacement consults
+	// THIS before it ever walks a route. It has to land before routes/records
+	// are stamped below, not after — the same "never observe an app in a
+	// getting-placed state that some OTHER path already trusts" reasoning
+	// the ORDER MATTERS paragraph below applies to routes-before-records, one
+	// step earlier: a concurrent instance-create must never inherit a target
+	// this request has not actually committed to.
+	if err := s.store.SetAppPlacement(acct.ID, app, target); err != nil {
+		log.Printf("console: place %s/%s: set placement: %v", acct.Sqid, app, err)
+		jsonError(w, http.StatusInternalServerError, "could not record placement — try again")
+		return
 	}
 
 	routes, err := reg.List()

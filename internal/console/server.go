@@ -1346,7 +1346,22 @@ func normalizeAppName(name string) string {
 // apps/<name>/. This is the ONLY place the claim checks live: both doors
 // call it, so they cannot drift apart. Authentication, rate limits, the
 // audit row and the response are the callers' business.
-func (s *Server) claimApp(ctx context.Context, acct *Account, name, addr string) claimOutcome {
+//
+// placement is an ALREADY-VALIDATED "" or "fleet/<name>" string — the
+// caller (handleAPICreateApp) checks grammar and fleet ownership itself,
+// the same inline checks handleAPIPlace's target uses, BEFORE calling this,
+// so an invalid or foreign placement never reaches here at all and never
+// costs a claim attempt. handleNewApp (the browser door) has no placement
+// concept and always passes "". On a successful claim the placement is
+// stamped as a SEPARATE store write, after CreateAppIn — not threaded into
+// that INSERT — because CreateAppIn has many other, unrelated callers; a
+// failure of this second write is logged and does not undo the claim (the
+// same best-effort shape ensureAccountManifest below already uses): an app
+// that exists but isn't placed is recoverable with `carlos apps place`,
+// while failing the whole request after the row is already committed would
+// leave the caller unable to tell whether retrying `apps create` means
+// "taken" or "try again".
+func (s *Server) claimApp(ctx context.Context, acct *Account, name, addr, placement string) claimOutcome {
 	if !release.ValidApp(name) {
 		return claimInvalid
 	}
@@ -1400,6 +1415,14 @@ func (s *Server) claimApp(ctx context.Context, acct *Account, name, addr string)
 	if !created { // lost a claim race after the checks
 		return claimTaken
 	}
+	if placement != "" {
+		if err := s.store.SetAppPlacement(acct.ID, name, placement); err != nil {
+			// Best-effort, like ensureAccountManifest below: the claim itself
+			// already succeeded and must not be undone by this — see this
+			// function's doc comment for why.
+			log.Printf("console: claim %s/%s: set placement %s: %v", acct.Sqid, name, placement, err)
+		}
+	}
 	// The app→account linkage needs no manifest of its own any more: it IS the
 	// bucket key path (apps/<sqid>/<app>/…), written by the first ship. The
 	// account's own manifest is what the agent materializes, and minting
@@ -1428,7 +1451,7 @@ func (s *Server) handleNewApp(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, home, http.StatusSeeOther)
 	}
 	name := normalizeAppName(r.FormValue("name"))
-	switch s.claimApp(r.Context(), acct, name, addr) {
+	switch s.claimApp(r.Context(), acct, name, addr, "") {
 	case claimInvalid:
 		fail("Invalid app name — lowercase letters, digits, and dashes, starting with a letter.")
 	case claimTaken:

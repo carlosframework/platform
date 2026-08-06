@@ -280,6 +280,40 @@ func placeURL(fx *consoleFixture, app string) string {
 	return fx.ts.URL + "/api/cli/apps/" + fx.sqid + "/" + app + "/place"
 }
 
+// TestAppPlacementFallsBackToRouteWhenStoreEmpty: an app placed by an OLDER
+// build — before the store's placement column existed (2026-08-06 ruling) —
+// has its placement fact only in its routes, stamped directly rather than
+// through handleAPIPlace (which now also writes the store). appPlacement
+// must still find it: Store.AppPlacement answers "" for this app, so the
+// derivation falls back to walking routes, exactly as it always did before
+// the store became the primary source.
+func TestAppPlacementFallsBackToRouteWhenStoreEmpty(t *testing.T) {
+	fx := newConsoleFixture(t)
+	now := time.Now()
+	if _, err := fx.st.CreateAppIn(OpsAccountID, "titogo", "paul@keymail.dev", now); err != nil {
+		t.Fatal(err)
+	}
+	reg := openTestReg(t, fx)
+	if err := reg.Upsert(registry.Route{
+		Host: "acme.go.tito.io", Kind: "instance", App: "titogo", Account: fx.sqid, Region: "fleet/pi",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Sanity: the store genuinely has nothing recorded for this app.
+	if p, err := fx.st.AppPlacement(OpsAccountID, "titogo"); err != nil || p != "" {
+		t.Fatalf("store placement before appPlacement runs = %q %v, want \"\" (unset)", p, err)
+	}
+
+	acct := &Account{ID: OpsAccountID, Sqid: fx.sqid}
+	got, err := fx.srv.appPlacement(reg, acct, "titogo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != "fleet/pi" {
+		t.Fatalf("appPlacement = %q, want the route-derived fleet/pi", got)
+	}
+}
+
 // TestPlaceStampsRoutesAndInstances is the tripwire test the brief calls out
 // by name: placing an app stamps BOTH its routes' Region (walked from the
 // registry, SetPlacement per host) AND its already-provisioned instance

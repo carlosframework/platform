@@ -254,7 +254,7 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 		jsonError(w, http.StatusBadGateway, "could not check this app's placement")
 		return
 	}
-	placed, err := appPlacement(reg, acct.Sqid, app)
+	placed, err := s.appPlacement(reg, acct, app)
 	if err != nil {
 		log.Printf("console: api instances create %s/%s: check placement: %v", acct.Sqid, app, err)
 		jsonError(w, http.StatusBadGateway, "could not check this app's placement")
