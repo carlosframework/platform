@@ -8,7 +8,9 @@
 </div>
 <form class="signin" method="post" action="{{.Base}}/apps/new">
   <input type="hidden" name="csrf" value="{{.CSRF}}">
-  <input type="text" name="name" placeholder="my-app" autofocus>
+  <label class="visually-hidden" for="app-name">App name</label>
+  <input id="app-name" type="text" name="name" placeholder="my-app" autofocus
+    required pattern="[a-z][a-z0-9-]{0,31}" maxlength="32">
   <button type="submit">Create app</button>
 </form>
 <p class="small">Names are lowercase letters, digits, and dashes, starting with a letter — unique within this account, not across the platform.</p>

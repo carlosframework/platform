@@ -101,7 +101,7 @@ LAST).
 | `/a/{sqid}/apps/{app}/activity` | App · Activity | audit table, cap 10 → 50 |
 | `/a/{sqid}/apps/{app}/settings` | App · Settings | app identity + **Domains & TLS** (Heroku precedent; the tab has real content today) |
 | `/settings` | Your settings | command-line access (cli_tokens content moves here) |
-| `/auth/cli/tokens` | 302 → `/settings` | Keymail notification bodies and cli_approve links keep working |
+| `/auth/cli/tokens` | 303 → `/settings` | Keymail notification bodies and cli_approve links keep working |
 
 Existing legacy redirects (`/apps`, `/apps/{app}`) stay. No new legacy
 redirects needed — the old GET URLs (`/a/{sqid}/`, `/a/{sqid}/apps/{app}`)

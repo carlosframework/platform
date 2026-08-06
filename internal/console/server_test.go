@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -530,6 +531,7 @@ func TestOverviewIsALadderNotAnEverythingPage(t *testing.T) {
 			t.Fatalf("overview missing %q", want)
 		}
 	}
+	assertNonMember404(t, fx, "/apps/kass")
 }
 
 func TestReleasesTab(t *testing.T) {
@@ -547,9 +549,11 @@ func TestReleasesTab(t *testing.T) {
 			t.Fatalf("releases tab missing %q", want)
 		}
 	}
-	// Every mutation form on the tab (promote, rollback, new canary, retire
-	// canary) carries a back=releases hidden field, so its redirect returns
-	// here rather than to the overview — exactly 4, one per form.
+	// Every mutation form on the tab carries a back=releases hidden field, so
+	// its redirect returns here rather than to the overview. The fixture's
+	// count of 4 is 2 promote forms (one per version, v1 and v2) + 1 create-
+	// canary form + 1 retire-canary form (canary/x) — the rollback form
+	// contributes 0 because fixture stable is v1 with no history yet.
 	if n := strings.Count(body, `name="back" value="releases"`); n != 4 {
 		t.Fatalf(`releases tab has %d back=releases fields, want exactly 4`, n)
 	}
@@ -718,7 +722,7 @@ func TestAppNamedNewIsRefused(t *testing.T) {
 	if status != http.StatusSeeOther || loc != fx.path("/apps/new") {
 		t.Fatalf("claiming 'new' = %d -> %q, want 303 back to the form", status, loc)
 	}
-	if apps, _ := fx.st.AppsIn(OpsAccountID); strings.Contains(strings.Join(apps, " "), "new") {
+	if apps, _ := fx.st.AppsIn(OpsAccountID); slices.Contains(apps, "new") {
 		t.Fatal("reserved name 'new' was claimed")
 	}
 }
@@ -1152,6 +1156,14 @@ func TestActivityTab(t *testing.T) {
 	assertNonMember404(t, fx, "/apps/kass/activity")
 }
 
+// NOTE: Assemble groups routes by app NAME with no account filter (view.go),
+// so two accounts that happen to own an app of the same name share routes
+// here — rival-account hosts render in this tab's Domains table, and the
+// same leak reaches the overview tab's ladder. PRE-EXISTING, gated (the app
+// page's session → membership → HasAppIn 404 runs before Assemble, so this
+// is not a non-member leak), and neither introduced nor fixed by this task —
+// fixing it there would also decide what the half-migrated AccountMismatch
+// banner shows, a separate call. Source fix: view.go:294-308.
 func TestAppSettingsTab(t *testing.T) {
 	fx := newConsoleFixture(t)
 	c := signInPaul(t, fx)
@@ -1759,6 +1771,13 @@ func TestAppPageSurvivesMetricsFailure(t *testing.T) {
 	if !strings.Contains(body, `aria-current="page">Instances</a>`) {
 		t.Fatalf("instances tab did not render its normal chrome: %s", body)
 	}
+	// Content, not just chrome: with the metrics read failing closed
+	// (appResourceMetrics returns nil) and the fixture route unreachable
+	// (Instances.Reporting false), the tab's real nil-metrics empty state
+	// is what a reader sees — not a partially-rendered page.
+	if !strings.Contains(body, "Nothing to show yet") {
+		t.Fatalf("instances tab did not render its nil-metrics empty state: %s", body)
+	}
 }
 
 // failingListStore fails exactly the List the metrics sweep starts with,
@@ -1823,12 +1842,10 @@ func TestAppPageOwnerMetricsCrossAccountAppName(t *testing.T) {
 	}
 	// And the other account's host is not in the Resources section at all.
 	//
-	// NOTE: the assertion is scoped to Resources on purpose. Assemble groups
-	// routes by app NAME with no account filter (view.go), so rival's host
-	// already renders in this page's Domains/ladder tables — a PRE-EXISTING
-	// cross-account leak this task neither introduces nor fixes (fixing it
-	// there would also decide what the half-migrated AccountMismatch banner
-	// shows, which is a separate call). See the task report.
+	// NOTE: the assertion is scoped to Resources on purpose — this is the
+	// /instances tab, which renders neither Domains nor the ladder, so
+	// rival's host has nowhere else on THIS page to leak. It still leaks
+	// on the settings and overview tabs; see the NOTE above TestAppSettingsTab.
 	if res := resourcesSection(t, body); strings.Contains(res, "rival.example.com") {
 		t.Fatalf("Resources section leaked another account's host:\n%s", res)
 	}

@@ -699,7 +699,7 @@ func (s *Server) handleCLITokens(w http.ResponseWriter, r *http.Request) {
 		s.renderMessage(w, r, http.StatusInternalServerError, "Error", "Could not read your terminals. Please try again.")
 		return
 	}
-	p := cliPage{page: page{Title: "Command-line access", Address: addr, CSRF: raw},
+	p := cliPage{page: page{Title: "Your settings", Address: addr, CSRF: raw},
 		Tokens: toks, Console: s.cfg.Origin, Days: int(CLITokenTTL / (24 * time.Hour))}
 	p.Flash, p.FlashErr = s.takeFlash(w, r)
 	s.renderCLI(w, http.StatusOK, "settings", p)
