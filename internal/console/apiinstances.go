@@ -386,6 +386,122 @@ func (s *Server) handleAPIInstanceToken(w http.ResponseWriter, r *http.Request) 
 	})
 }
 
+// instanceSeed bounds (issue #66). Seed becomes the argv the activator execs
+// the app's OWN binary with on first wake — the caller already controls that
+// binary via ship, so the bound here is manifest hygiene, not privilege: a
+// manifest is read forever, and an unbounded argv written once would be
+// permanent.
+const (
+	instanceSeedMaxArgs   = 16
+	instanceSeedMaxArgLen = 256
+)
+
+// handleAPIInstanceEnable is the member-facing half of `carlos instances
+// enable` (issue #66): the one bucket-only prerequisite that kept the
+// otherwise-API path from "promoted" to "reachable" needing a box shell.
+//
+// The security line it holds: the manifest's DOMAIN is pinned server-side to
+// <account-sqid>.<AppsDomain> — the account's own platform subdomain — and
+// nothing the request carries can name another. Custom domains (tito's
+// go.tito.io) stay an operator act in store mode, and an existing manifest
+// under any other domain is refused with a 409, never overwritten: this door
+// can hand an account keys only to hostnames that were already hers.
+//
+// Gated by apiAccountApp DIRECTLY, not the instance gate: enabling is
+// policy, a human act — an app token meets cliUser's 401 here, exactly as it
+// does at the token mint. Budgeted on the address-keyed write limiter for
+// the same reason.
+func (s *Server) handleAPIInstanceEnable(w http.ResponseWriter, r *http.Request) {
+	addr, acct, app, ok := s.apiAccountApp(w, r)
+	if !ok {
+		return
+	}
+	if !s.cli.write.allow(addr, time.Now()) {
+		jsonError(w, http.StatusTooManyRequests, "too many requests — wait a minute and try again")
+		return
+	}
+	if s.cfg.Releases == nil {
+		jsonError(w, http.StatusServiceUnavailable,
+			"no deployment bucket on this host — the console is running without one")
+		return
+	}
+	if s.cfg.AppsDomain == "" {
+		// Membership is proven, so this may name the operator act that fixes
+		// it. 503, not 409: the missing piece is deployment configuration
+		// (PLATFORM_APPS_DOMAIN on the console), not anything about this app.
+		jsonError(w, http.StatusServiceUnavailable,
+			"this console has no platform apps domain configured — an operator enables instances in store mode (carlos instances enable) or sets PLATFORM_APPS_DOMAIN on the console")
+		return
+	}
+	// Channel and Seed are pointers because "absent" and "empty" are
+	// different requests on the wire (the apiConfigApply precedent): an
+	// omitted field preserves what the manifest already carries, an explicit
+	// value replaces it — including seed's explicit [] meaning "clear".
+	var req struct {
+		Channel *string   `json:"channel"`
+		Seed    *[]string `json:"seed"`
+	}
+	if !readJSON(w, r, &req) {
+		return
+	}
+	if req.Channel != nil && !release.ValidChannel(*req.Channel) {
+		jsonError(w, http.StatusBadRequest, "invalid channel name")
+		return
+	}
+	if req.Seed != nil {
+		if len(*req.Seed) > instanceSeedMaxArgs {
+			jsonError(w, http.StatusBadRequest, "seed takes at most 16 arguments")
+			return
+		}
+		for _, arg := range *req.Seed {
+			if arg == "" || len(arg) > instanceSeedMaxArgLen {
+				jsonError(w, http.StatusBadRequest, "each seed argument must be 1-256 bytes")
+				return
+			}
+		}
+	}
+	domain := acct.Sqid + "." + s.cfg.AppsDomain
+	ctx, cancel := context.WithTimeout(r.Context(), instanceStoreTimeout)
+	defer cancel()
+	m, err := provision.GetManifest(ctx, s.cfg.Releases, acct.Sqid, app)
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		m = &provision.Manifest{Schema: 1, App: app, Domain: domain}
+	case err != nil:
+		log.Printf("console: api instances enable read %s/%s: %v", acct.Sqid, app, err)
+		jsonError(w, http.StatusBadGateway, "could not read instance settings")
+		return
+	case m.Domain != domain:
+		// Never overwritten from here: a manifest naming any other domain
+		// was written by an operator in store mode, and re-homing every
+		// FUTURE host check under the platform domain would be this door
+		// rewriting operator policy. Membership is proven, so naming the
+		// standing domain leaks nothing the caller cannot already read.
+		jsonError(w, http.StatusConflict,
+			"instances for "+app+" are managed under "+m.Domain+
+				" — changing an app's instance domain is an operator act (carlos instances enable, store mode)")
+		return
+	}
+	// Pool and Regions survive untouched on an update: they are operator
+	// policy this door never speaks for, in either direction.
+	if req.Channel != nil {
+		m.Channel = *req.Channel
+	}
+	if req.Seed != nil {
+		m.Seed = *req.Seed
+	}
+	if err := provision.PutManifest(ctx, s.cfg.Releases, acct.Sqid, app, *m); err != nil {
+		log.Printf("console: api instances enable %s/%s: %v", acct.Sqid, app, err)
+		jsonError(w, http.StatusBadGateway, "could not enable instances — try again")
+		return
+	}
+	s.audit(acct, app, addr, "instance-enable", "enabled instances under "+domain+" (cli)")
+	writeJSON(w, http.StatusOK, map[string]any{
+		"app": app, "domain": m.Domain, "pool": m.Pool, "channel": m.Channel,
+		"regions": m.Regions, "seed": m.Seed,
+	})
+}
+
 // instanceRegionAllowed applies the manifest's region allow-list. An empty
 // list means any shape-valid region (spec §3.1) — including the empty,
 // unconstrained one, which is what a single-region deployment uses.

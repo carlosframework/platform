@@ -82,7 +82,13 @@ commands:
   version                    print the build id
   edge                       run the mesh front door (router)
   agent                      run edge + activator + release adoption on this host
-  add | remove | instances   manage routes
+  add | remove | instances   manage routes (bare "instances" lists THIS
+                              box's registry routes; "instances enable"
+                              opts an app into instance provisioning —
+                              signed-in mode pins it to the account's
+                              platform subdomain; "instances
+                              create|list|delete" manage instance records
+                              through the console API, signed-in only)
   route                      -host <h> | -app <a> [-account <sqid|name|all>]
                               [-channel <c>] [-environment <name>] [-dry-run]:
                               change which release channel and/or named

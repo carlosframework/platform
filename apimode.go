@@ -786,6 +786,139 @@ func (s *apiSession) configSync(ctx context.Context, a apiAcct, app string) erro
 	return nil
 }
 
+// deleteJSON runs one DELETE and hands back the status and raw body without
+// interpreting a non-200 as an error itself — getJSON's plumbing with the
+// method swapped, for the instance-record retire door (issue #66), the one
+// DELETE this client speaks.
+func (s *apiSession) deleteJSON(ctx context.Context, path string) (int, []byte, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, s.c.base+path, nil)
+	if err != nil {
+		return 0, nil, err
+	}
+	if s.c.token != "" {
+		req.Header.Set("Authorization", "Bearer "+s.c.token)
+	}
+	res, err := s.c.httpc.Do(req)
+	if err != nil {
+		return 0, nil, err
+	}
+	defer res.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(res.Body, 1<<20))
+	if err != nil {
+		return res.StatusCode, nil, err
+	}
+	return res.StatusCode, body, nil
+}
+
+// apiInstanceManifest is the instances-manifest door's response — the
+// manifest as the console now holds it, echoed so the CLI prints the domain
+// the SERVER pinned (the account's platform subdomain), never one this side
+// guessed.
+type apiInstanceManifest struct {
+	App     string   `json:"app"`
+	Domain  string   `json:"domain"`
+	Pool    string   `json:"pool"`
+	Channel string   `json:"channel"`
+	Regions []string `json:"regions"`
+	Seed    []string `json:"seed"`
+}
+
+// instancesEnable asks the console to write (or update) the app's instances
+// manifest under the account's own platform subdomain — the member-facing
+// half of `carlos instances enable` (issue #66). channel and seed are
+// pointers for the same reason apiConfigApply's ExecDelivery is: absent
+// means "preserve what the manifest carries", and seed's explicit empty
+// slice means "clear" — three requests the wire must keep apart.
+func (s *apiSession) instancesEnable(ctx context.Context, a apiAcct, app string, channel *string, seed *[]string) (apiInstanceManifest, error) {
+	in := struct {
+		Channel *string   `json:"channel,omitempty"`
+		Seed    *[]string `json:"seed,omitempty"`
+	}{channel, seed}
+	status, body, err := s.putJSON(ctx, apiPath(a, app, "/instances-manifest"), in)
+	if err != nil {
+		return apiInstanceManifest{}, err
+	}
+	if status != http.StatusOK {
+		return apiInstanceManifest{}, apiErrorFromBody(status, body)
+	}
+	var out apiInstanceManifest
+	if err := json.Unmarshal(body, &out); err != nil {
+		return apiInstanceManifest{}, fmt.Errorf("instances enable: unreadable response: %w", err)
+	}
+	return out, nil
+}
+
+// apiInstanceRecord mirrors provision.Record's wire shape — redeclared here
+// rather than imported because this client renders records, never writes
+// them, and the fields it renders are the contract worth pinning.
+type apiInstanceRecord struct {
+	Host      string `json:"host"`
+	Slug      string `json:"slug"`
+	Pool      string `json:"pool"`
+	Region    string `json:"region"`
+	Channel   string `json:"channel"`
+	CreatedAt string `json:"created_at"`
+	CreatedBy string `json:"created_by"`
+}
+
+// instanceCreate asks the console to create one instance record — the
+// create-only write whose materialization (provision.Reconcile, on the box)
+// is what brings the host live. The console stamps pool from the manifest
+// and validates host against the manifest's domain; this side sends only
+// what a caller may choose.
+func (s *apiSession) instanceCreate(ctx context.Context, a apiAcct, app, host, region, channel string) (apiInstanceRecord, error) {
+	in := struct {
+		Host    string `json:"host"`
+		Region  string `json:"region,omitempty"`
+		Channel string `json:"channel,omitempty"`
+	}{host, region, channel}
+	status, body, err := s.postJSON(ctx, apiPath(a, app, "/instances"), in)
+	if err != nil {
+		return apiInstanceRecord{}, err
+	}
+	if status != http.StatusCreated {
+		return apiInstanceRecord{}, apiErrorFromBody(status, body)
+	}
+	var out apiInstanceRecord
+	if err := json.Unmarshal(body, &out); err != nil {
+		return apiInstanceRecord{}, fmt.Errorf("instances create: unreadable response: %w", err)
+	}
+	return out, nil
+}
+
+// instanceList reads the app's instance records through the console,
+// honest about the server's 500-record cap.
+func (s *apiSession) instanceList(ctx context.Context, a apiAcct, app string) ([]apiInstanceRecord, bool, error) {
+	status, body, err := s.getJSON(ctx, apiPath(a, app, "/instances"))
+	if err != nil {
+		return nil, false, err
+	}
+	if status != http.StatusOK {
+		return nil, false, apiErrorFromBody(status, body)
+	}
+	var res struct {
+		Instances []apiInstanceRecord `json:"instances"`
+		Truncated bool                `json:"truncated"`
+	}
+	if err := json.Unmarshal(body, &res); err != nil {
+		return nil, false, fmt.Errorf("instances list: unreadable response: %w", err)
+	}
+	return res.Instances, res.Truncated, nil
+}
+
+// instanceDelete retires one instance record. Idempotent server-side (the
+// caller's goal is "not there"), so a 200 is the only success shape.
+func (s *apiSession) instanceDelete(ctx context.Context, a apiAcct, app, host string) error {
+	status, body, err := s.deleteJSON(ctx, apiPath(a, app, "/instances/"+url.PathEscape(host)))
+	if err != nil {
+		return err
+	}
+	if status != http.StatusOK {
+		return apiErrorFromBody(status, body)
+	}
+	return nil
+}
+
 // shipTimeout bounds ship's own context — generous on purpose. The console
 // gives itself up to 10 minutes to read the request body and 2 minutes to
 // store it (internal/console/apicli.go), well past the 30s absolute Timeout
