@@ -109,7 +109,10 @@ func TestLandingPrefersNameSegment(t *testing.T) {
 	if !strings.Contains(body, `href="/a/amadan/"`) {
 		t.Errorf("nav links should use the name segment")
 	}
-	if !strings.Contains(body, `action="/a/`+sqid+`/`) {
+	// The account is empty, so its delete form (the only sqid-posting form
+	// left, now that settings owns it) lives on /settings, not the home page.
+	_, _, settings := get(t, c, fx.ts.URL+"/a/amadan/settings")
+	if !strings.Contains(settings, `action="/a/`+sqid+`/`) {
 		t.Errorf("form actions must stay on the sqid path")
 	}
 }

@@ -564,6 +564,29 @@ func TestTeamPage(t *testing.T) {
 	}
 }
 
+func TestAccountSettingsPage(t *testing.T) {
+	fx := newConsoleFixture(t)
+	c := signInPaul(t, fx)
+	status, _, body := get(t, c, fx.u("/settings"))
+	if status != 200 {
+		t.Fatalf("GET /settings = %d", status)
+	}
+	for _, want := range []string{"Account settings", "<h2>Identity</h2>", "Your role"} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("settings page missing %q", want)
+		}
+	}
+	// The fixture account has apps (kass), so no delete form may render —
+	// but the section explains itself instead of vanishing silently.
+	if strings.Contains(body, `action="`+fx.path("/delete")+`"`) {
+		t.Fatal("delete form rendered for an account with apps")
+	}
+	if !strings.Contains(body, "can't be deleted") {
+		t.Fatal("missing the why-not-deletable explanation")
+	}
+	assertNonMember404(t, fx, "/settings")
+}
+
 func TestAppNamedNewIsRefused(t *testing.T) {
 	fx := newConsoleFixture(t)
 	c := signInPaul(t, fx)

@@ -253,6 +253,7 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	// account-by-session, so a link a teammate opens lands where you meant.
 	s.mux.HandleFunc("GET /a/{sqid}/{$}", s.handleAccountHome)
 	s.mux.HandleFunc("GET /a/{sqid}/team", s.handleTeam)
+	s.mux.HandleFunc("GET /a/{sqid}/settings", s.handleAccountSettings)
 	// Go 1.22's mux prefers this literal over apps/{app} below — exactly why
 	// "new" must be a reserved app name (claimApp): an app so named could
 	// never be viewed.
@@ -346,6 +347,7 @@ type page struct {
 	Accounts []Account // the switcher: every account the viewer belongs to
 	Members  []Account // team page: memberships (Name carries the address)
 	Invites  []Invite  // team page, owners only: pending invitations
+	HasApps  bool      // account settings: an account with apps cannot be deleted
 
 	// The Trash (ownership.go): the account's deleted-but-restorable apps on
 	// /a/{sqid}/trash, and the count the account home links with. Zero hides
@@ -1185,6 +1187,25 @@ func (s *Server) handleTeam(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	s.render(w, http.StatusOK, "team", p)
+}
+
+// handleAccountSettings is the account itself — identity, and its end.
+// Deletion stays owner-only and zero-apps-only; the POST is unchanged.
+func (s *Server) handleAccountSettings(w http.ResponseWriter, r *http.Request) {
+	addr, raw, acct, role, ok := s.account(w, r)
+	if !ok {
+		return
+	}
+	p := s.accountPage(w, r, addr, raw, acct, role)
+	p.Title = "Account settings"
+	p.ActiveNav = "settings"
+	apps, err := s.store.AppsIn(acct.ID)
+	if err != nil {
+		s.renderMessage(w, r, http.StatusInternalServerError, "Error", "Could not read your apps. Please try again.")
+		return
+	}
+	p.HasApps = len(apps) > 0
+	s.render(w, http.StatusOK, "account_settings", p)
 }
 
 // accountPage fills the chrome every account-scoped page shares — the

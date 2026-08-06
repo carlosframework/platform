@@ -27,17 +27,4 @@
   restorable until the platform destroys them.</p>{{end}}
 <p><a class="btn" href="{{.Nav}}/apps/new">Create app</a></p>
 
-{{if .IsOwner}}
-{{if not .Apps}}
-<h2>Delete this account</h2>
-<p class="small">An account with no apps can be retired. Type <strong>{{.Account.Name}}</strong> to
-  confirm, then confirm with your passkey. Members and pending invitations go with it; nothing
-  outside this account is touched.</p>
-<form class="signin" method="post" action="{{.Base}}/delete">
-  <input type="hidden" name="csrf" value="{{.CSRF}}">
-  <input type="text" name="confirm" placeholder="{{.Account.Name}}">
-  <button type="submit">Delete account</button>
-</form>
-{{end}}
-{{end}}
 {{template "bottom" .}}{{end}}
