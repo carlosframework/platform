@@ -510,6 +510,34 @@ func TestCreateAppPage(t *testing.T) {
 	assertNonMember404(t, fx, "/apps/new")
 }
 
+func TestTeamPage(t *testing.T) {
+	fx := newConsoleFixture(t)
+	if err := fx.st.AddMember(OpsAccountID, "kim@keymail.dev", RoleMember, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	c := signInPaul(t, fx)
+	status, _, body := get(t, c, fx.u("/team"))
+	if status != 200 {
+		t.Fatalf("GET /team = %d", status)
+	}
+	for _, want := range []string{
+		"Team", "people who can see and ship",
+		`action="` + fx.path("/invite") + `"`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("team page missing %q", want)
+		}
+	}
+	// The account home no longer carries the member machinery.
+	_, _, home := get(t, c, fx.u("/"))
+	for _, gone := range []string{"Invite a teammate", "Hand over ownership"} {
+		if strings.Contains(home, gone) {
+			t.Fatalf("account home still shows %q", gone)
+		}
+	}
+	assertNonMember404(t, fx, "/team")
+}
+
 func TestAppNamedNewIsRefused(t *testing.T) {
 	fx := newConsoleFixture(t)
 	c := signInPaul(t, fx)

@@ -255,6 +255,7 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	// Go 1.22's mux prefers this literal over apps/{app} below — exactly why
 	// "new" must be a reserved app name (claimApp): an app so named could
 	// never be viewed.
+	s.mux.HandleFunc("GET /a/{sqid}/team", s.handleTeam)
 	s.mux.HandleFunc("GET /a/{sqid}/apps/new", s.handleNewAppForm)
 	s.mux.HandleFunc("POST /a/{sqid}/apps/new", s.handleNewApp)
 	s.mux.HandleFunc("GET /a/{sqid}/apps/{app}", s.handleApp)
@@ -765,7 +766,7 @@ func (s *Server) handleInvite(w http.ResponseWriter, r *http.Request) {
 	}
 	back := func(kind, msg string) {
 		s.setFlash(w, kind, msg)
-		http.Redirect(w, r, "/a/"+url.PathEscape(acct.Sqid)+"/", http.StatusSeeOther)
+		http.Redirect(w, r, "/a/"+url.PathEscape(acct.Sqid)+"/team", http.StatusSeeOther)
 	}
 	to := strings.ToLower(strings.TrimSpace(r.FormValue("address")))
 	if !ValidAddress(to) {
@@ -834,7 +835,7 @@ func (s *Server) handleRevokeInvite(w http.ResponseWriter, r *http.Request) {
 			break
 		}
 	}
-	http.Redirect(w, r, "/a/"+url.PathEscape(acct.Sqid)+"/", http.StatusSeeOther)
+	http.Redirect(w, r, "/a/"+url.PathEscape(acct.Sqid)+"/team", http.StatusSeeOther)
 }
 
 // handleAcceptInvite consumes an invite link. It requires a session as the
@@ -1159,6 +1160,24 @@ func (s *Server) handleAccountHome(w http.ResponseWriter, r *http.Request) {
 	} else {
 		p.TrashN = len(trashed)
 	}
+	s.render(w, http.StatusOK, "apps", p)
+}
+
+// handleTeam lists the account's members and, for owners, the invite
+// machinery. The mutations it hosts all POST to their existing paths.
+func (s *Server) handleTeam(w http.ResponseWriter, r *http.Request) {
+	addr, raw, acct, role, ok := s.account(w, r)
+	if !ok {
+		return
+	}
+	p := s.accountPage(w, r, addr, raw, acct, role)
+	p.Title = "Team"
+	p.ActiveNav = "team"
+	if members, err := s.store.Members(acct.ID); err != nil {
+		log.Printf("console: members: %v", err)
+	} else {
+		p.Members = members
+	}
 	if role == RoleOwner {
 		if invites, err := s.store.PendingInvites(acct.ID); err != nil {
 			log.Printf("console: pending invites: %v", err)
@@ -1166,12 +1185,7 @@ func (s *Server) handleAccountHome(w http.ResponseWriter, r *http.Request) {
 			p.Invites = invites
 		}
 	}
-	if members, err := s.store.Members(acct.ID); err != nil {
-		log.Printf("console: members: %v", err)
-	} else {
-		p.Members = members
-	}
-	s.render(w, http.StatusOK, "apps", p)
+	s.render(w, http.StatusOK, "team", p)
 }
 
 // accountPage fills the chrome every account-scoped page shares — the

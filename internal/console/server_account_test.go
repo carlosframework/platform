@@ -311,7 +311,7 @@ func TestInviteAcceptCreatesMembership(t *testing.T) {
 
 	st, loc, _ := postForm(t, owner, fx.u("/invite"),
 		url.Values{"csrf": {csrf}, "address": {"sam@keymail.dev"}})
-	if st != http.StatusSeeOther || loc != fx.path("/") {
+	if st != http.StatusSeeOther || loc != fx.path("/team") {
 		t.Fatalf("invite = %d -> %q", st, loc)
 	}
 	pending, _ := fx.st.PendingInvites(OpsAccountID)

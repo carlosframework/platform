@@ -27,61 +27,7 @@
   restorable until the platform destroys them.</p>{{end}}
 <p><a class="btn" href="{{.Nav}}/apps/new">Create app</a></p>
 
-<h2>Members</h2>
-<div class="tablewrap">
-<table>
-  <tr><th>Address</th><th>Role</th>{{if .IsOwner}}<th></th>{{end}}</tr>
-  {{range .Members}}<tr>
-    <td>{{.Name}}</td>
-    <td>{{.Role}}</td>
-    {{if $.IsOwner}}<td>
-      {{if ne .Name $.Address}}
-      <form method="post" action="{{$.Base}}/members/transfer">
-        <input type="hidden" name="csrf" value="{{$.CSRF}}">
-        <input type="hidden" name="address" value="{{.Name}}">
-        <button class="linkish" type="submit">Hand over ownership</button>
-      </form>
-      <form method="post" action="{{$.Base}}/members/remove">
-        <input type="hidden" name="csrf" value="{{$.CSRF}}">
-        <input type="hidden" name="address" value="{{.Name}}">
-        <button class="linkish" type="submit">Remove</button>
-      </form>
-      {{end}}
-    </td>{{end}}
-  </tr>{{end}}
-</table>
-</div>
 {{if .IsOwner}}
-<p class="small">Removing a member, handing over ownership and deleting the account each ask
-  you to confirm with your passkey — a signed-in browser on its own isn't enough.</p>
-<h2>Invite a teammate</h2>
-<form class="signin" method="post" action="{{.Base}}/invite">
-  <input type="hidden" name="csrf" value="{{.CSRF}}">
-  <input type="text" name="address" placeholder="them@keymail.dev">
-  <button type="submit">Send invitation</button>
-</form>
-<p class="small">The invitation arrives in their Keymail Apps inbox — the platform never emails anyone. It works once and expires in 7 days.</p>
-{{if .Invites}}
-<div class="tablewrap">
-<table>
-  <tr><th>Invited</th><th>By</th><th>Expires</th><th></th></tr>
-  {{range .Invites}}
-  <tr>
-    <td>{{.Address}}</td>
-    <td>{{.InvitedBy}}</td>
-    <td>{{fmtTime .ExpiresAt}}</td>
-    <td>
-      <form method="post" action="{{$.Base}}/invite/revoke">
-        <input type="hidden" name="csrf" value="{{$.CSRF}}">
-        <input type="hidden" name="token" value="{{.Token}}">
-        <button class="linkish" type="submit">Revoke</button>
-      </form>
-    </td>
-  </tr>
-  {{end}}
-</table>
-</div>
-{{end}}
 {{if not .Apps}}
 <h2>Delete this account</h2>
 <p class="small">An account with no apps can be retired. Type <strong>{{.Account.Name}}</strong> to

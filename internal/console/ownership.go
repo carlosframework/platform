@@ -49,7 +49,7 @@ func (s *Server) handleRemoveMember(w http.ResponseWriter, r *http.Request) {
 	} else {
 		s.setFlash(w, "ok", target+" is no longer a member of this account.")
 	}
-	http.Redirect(w, r, "/a/"+acct.Sqid+"/", http.StatusSeeOther)
+	http.Redirect(w, r, "/a/"+acct.Sqid+"/team", http.StatusSeeOther)
 }
 
 // handleTransferOwnership hands the account to another member and steps the
@@ -74,7 +74,7 @@ func (s *Server) handleTransferOwnership(w http.ResponseWriter, r *http.Request)
 	} else {
 		s.setFlash(w, "ok", target+" now owns this account. You are a member of it.")
 	}
-	http.Redirect(w, r, "/a/"+acct.Sqid+"/", http.StatusSeeOther)
+	http.Redirect(w, r, "/a/"+acct.Sqid+"/team", http.StatusSeeOther)
 }
 
 // handleDeleteAccount retires an EMPTY account. Deliberately narrow: an account
