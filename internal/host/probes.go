@@ -317,6 +317,10 @@ func readDiskFreeBytes() *int64 {
 	if st.Blocks == 0 {
 		return nil
 	}
-	freeBytes := int64(st.Bavail) * st.Bsize
+	// Convert BOTH operands: Statfs_t.Bsize is int64 on Linux but uint32 on
+	// darwin, so the shorter `int64(st.Bavail) * st.Bsize` is a compile error
+	// off Linux — and this package is linked into the carlos CLI, which is a
+	// laptop tool. A block size fits int64 on every platform.
+	freeBytes := int64(st.Bavail) * int64(st.Bsize)
 	return &freeBytes
 }
