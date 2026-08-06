@@ -164,6 +164,29 @@ type Config struct {
 	// does not exist, and the handler refuses with a pointer at the
 	// operator's store-mode `carlos instances enable`.
 	AppsDomain string
+	// SiteName is this deployment's presented name (CONSOLE_SITE_NAME;
+	// "Carloku", "Tito platform"). "" means the stock "CARLOS console"
+	// wordmark — and only renamed deployments carry the powered-by-CARLOS
+	// footer credit.
+	SiteName string
+}
+
+// defaultSiteName is the wordmark deployments present when
+// CONSOLE_SITE_NAME is unset.
+const defaultSiteName = "CARLOS console"
+
+// siteName is the deployment's presented name.
+func (c Config) siteName() string {
+	if c.SiteName == "" {
+		return defaultSiteName
+	}
+	return c.SiteName
+}
+
+// customName reports whether this deployment presents its own name —
+// renamed consoles credit CARLOS in the footer, the stock one doesn't.
+func (c Config) customName() bool {
+	return c.SiteName != "" && c.SiteName != defaultSiteName
 }
 
 // Server is the console's http.Handler.
@@ -326,6 +349,9 @@ type page struct {
 	Error   string
 	Welcome bool // one-shot "account created" banner
 
+	SiteName   string // the deployment's presented name (Config.siteName)
+	CustomName bool   // renamed deployment: the footer credits CARLOS
+
 	ActiveNav string // account nav section this page sits in: "apps" | "team" | "settings"
 
 	ActiveTab string // app pages: "overview" | "releases" | "instances" | "activity" | "settings"
@@ -403,6 +429,7 @@ type appRow struct {
 }
 
 func (s *Server) render(w http.ResponseWriter, status int, name string, p page) {
+	p.SiteName, p.CustomName = s.cfg.siteName(), s.cfg.customName()
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.WriteHeader(status)
 	if err := templates.ExecuteTemplate(w, name, p); err != nil {

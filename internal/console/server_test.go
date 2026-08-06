@@ -406,7 +406,7 @@ func TestEmptyStateWelcomesNewUser(t *testing.T) {
 		t.Fatalf("account home = %d", status)
 	}
 	for _, want := range []string{
-		"Account created", "Welcome to the CARLOS platform",
+		"Account created", "Welcome to CARLOS console",
 		"bob@keymail.dev", "Create app", `href="` + strings.TrimSuffix(home, "/") + `/apps/new"`,
 	} {
 		if !strings.Contains(body, want) {

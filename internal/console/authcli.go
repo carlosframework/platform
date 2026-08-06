@@ -552,6 +552,7 @@ type cliPage struct {
 }
 
 func (s *Server) renderCLI(w http.ResponseWriter, status int, name string, p cliPage) {
+	p.page.SiteName, p.page.CustomName = s.cfg.siteName(), s.cfg.customName()
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.WriteHeader(status)
 	if err := templates.ExecuteTemplate(w, name, p); err != nil {
