@@ -2,6 +2,19 @@
 {{if .Flash}}<p class="banner">{{.Flash}}</p>{{end}}
 {{if .FlashErr}}<p class="banner error">{{.FlashErr}}</p>{{end}}
 {{template "appnav" .}}
+{{if .Detail.AccountMismatch}}
+<p class="banner error">
+  <strong>This app is not deploying.</strong> Its hosts read releases from
+  account <code>{{.Detail.RouteAccount}}</code>, but this page writes them to
+  <code>{{.Account.Sqid}}</code> — so a promote here succeeds and reaches
+  nothing. Its bucket objects were moved without the console's own record
+  following. On the console's box, run:
+  <br><code>console migrate-app -app {{.Detail.App}} -to {{.Detail.RouteAccount}}</code>
+  <br><span class="small">If it is the routes that are in the wrong account,
+  move those back instead — whichever of the two is right, they have to
+  agree.</span>
+</p>
+{{end}}
 
 <h2>Channels</h2>
 {{if .Detail.Channels}}

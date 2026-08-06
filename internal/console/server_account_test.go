@@ -695,6 +695,17 @@ func TestAppPageWarnsWhenAccountsDisagree(t *testing.T) {
 	if !strings.Contains(body, "console migrate-app -app kass -to "+sqid) {
 		t.Errorf("the warning does not name the command that fixes it:\n%s", body)
 	}
+
+	// The promote/rollback/canary forms live on the releases tab, not the
+	// overview — a deep link there must not promote blind. Same warning,
+	// same fix, on the page that actually hosts the mutations.
+	_, _, body = get(t, c, fx.u("/apps/kass/releases"))
+	if !strings.Contains(body, "not deploying") {
+		t.Errorf("no warning on the releases tab of a half-migrated app:\n%s", body)
+	}
+	if !strings.Contains(body, "console migrate-app -app kass -to "+sqid) {
+		t.Errorf("the releases tab warning does not name the command that fixes it:\n%s", body)
+	}
 }
 
 // Creating an account from the console: minted id, bucket manifest, owner
