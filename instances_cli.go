@@ -129,11 +129,15 @@ func runInstancesEnable(args []string) {
 		return
 	}
 
-	// Store mode — the operator path, unchanged.
+	// Store mode — the operator path, unchanged: an ABSENT -channel takes
+	// the documented "stable" default, while an explicitly empty one stays
+	// the "not a valid channel" refusal it has always been (the flag's
+	// default moved from "stable" to "" for the signed-in mode's
+	// preserve-vs-replace split; set[] is what keeps the two cases apart).
 	if *domain == "" {
 		log.Fatal(instancesEnableUsage)
 	}
-	if *channel == "" {
+	if *channel == "" && !set["channel"] {
 		*channel = "stable"
 	}
 	// A domain is dot-joined labels with no suffix of its own to check

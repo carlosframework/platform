@@ -52,6 +52,7 @@ import (
 
 	"github.com/carlosframework/platform/internal/appconfig"
 	"github.com/carlosframework/platform/internal/console"
+	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/release"
 )
 
@@ -230,7 +231,7 @@ func serve() {
 		Key:        key,
 		EdgeIPs:    edgeIPs(),
 		SecretsPub: secretsPub(),
-		AppsDomain: strings.ToLower(strings.TrimSpace(os.Getenv("PLATFORM_APPS_DOMAIN"))),
+		AppsDomain: appsDomain(),
 	}, st)
 	if err != nil {
 		log.Fatal(err)
@@ -304,6 +305,26 @@ func secretsPub() string {
 		log.Fatal(err)
 	}
 	return raw
+}
+
+// appsDomain reads PLATFORM_APPS_DOMAIN — the same variable the edge and
+// the host agent read — for the CLI's member-facing `carlos instances
+// enable` door, which pins manifests to <sqid>.<this domain>. Garbage is
+// refused HERE, at boot, rather than stamped into a manifest every future
+// instance host gets validated against (the secretsPub precedent): the
+// suffix rides into bucket keys verbatim, so "*.oncarlos.com" copied off a
+// DNS record would produce records the reconcile pass skips — and protects
+// — forever. Unset is a legal deployment: the door answers 503 naming the
+// store-mode operator act.
+func appsDomain() string {
+	d := strings.ToLower(strings.TrimSpace(os.Getenv("PLATFORM_APPS_DOMAIN")))
+	if d == "" {
+		return ""
+	}
+	if !provision.ValidHostShape(d) {
+		log.Fatalf("console: PLATFORM_APPS_DOMAIN %q is not a valid domain (dot-joined DNS labels, no wildcard, no leading dot)", d)
+	}
+	return d
 }
 
 // edgeIPs parses PLATFORM_EDGE_IPS (comma-separated) — the SAME variable the

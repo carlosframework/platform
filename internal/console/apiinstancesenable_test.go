@@ -167,6 +167,58 @@ func TestAPIInstanceEnableUpdatePreserves(t *testing.T) {
 	}
 }
 
+// TestAPIInstanceCreateSiblingApexRefused: the account's platform subdomain
+// is a namespace every app's apex shares, so a manifest pinned there
+// (exactly what the enable door writes) makes sibling apexes valid host
+// SHAPES for the wrong app. A record at a sibling's apex would mint a real
+// route the domains pass then defers to forever — one app serving another's
+// public URL — so the create door refuses a label that names another
+// claimed app in the account, for user and app tokens both. Unclaimed
+// labels and the app's own apex stay open.
+func TestAPIInstanceCreateSiblingApexRefused(t *testing.T) {
+	fx, member := instanceFixture(t, "code-inst-sibling")
+	fx.srv.cfg.AppsDomain = "oncarlos.test"
+	now := time.Now()
+	if _, err := fx.st.CreateAppIn(OpsAccountID, "marketing", "paul@keymail.dev", now); err != nil {
+		t.Fatal(err)
+	}
+	if status, _, out := rawReq(t, http.MethodPut, enableURL(fx, "bab", "titogo"), member, `{}`); status != http.StatusOK {
+		t.Fatalf("enable = %d %s", status, out)
+	}
+	domain := fx.sqid + ".oncarlos.test"
+
+	status, _, out := rawReq(t, http.MethodPost, instancesURL(fx, "bab", "titogo"), member,
+		`{"host":"marketing.`+domain+`"}`)
+	if status != http.StatusConflict {
+		t.Fatalf("sibling apex create = %d %s, want 409", status, out)
+	}
+	if !strings.Contains(out, "marketing") || !strings.Contains(out, "platform apex") {
+		t.Fatalf("sibling refusal body = %s, want it to name the app and the apex", out)
+	}
+
+	// The app token meets the same wall: it authorizes titogo's records,
+	// and a sibling's apex is not one of them.
+	appTok, err := fx.st.NewAppToken(OpsAccountID, "titogo", "alice@keymail.dev", "signup", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if status, _, out := rawReq(t, http.MethodPost, instancesURL(fx, "bab", "titogo"), appTok,
+		`{"host":"marketing.`+domain+`"}`); status != http.StatusConflict {
+		t.Fatalf("app-token sibling apex create = %d %s, want 409", status, out)
+	}
+
+	// The app's own apex and an unclaimed label are exactly what the door
+	// is for.
+	if status, _, out := rawReq(t, http.MethodPost, instancesURL(fx, "bab", "titogo"), member,
+		`{"host":"titogo.`+domain+`"}`); status != http.StatusCreated {
+		t.Fatalf("own apex create = %d %s, want 201", status, out)
+	}
+	if status, _, out := rawReq(t, http.MethodPost, instancesURL(fx, "bab", "titogo"), member,
+		`{"host":"acme.`+domain+`"}`); status != http.StatusCreated {
+		t.Fatalf("unclaimed label create = %d %s, want 201", status, out)
+	}
+}
+
 // TestAPIInstanceEnableRefusals: every way of not being allowed to enable,
 // and the order the answers keep secrets in. Before membership is proven the
 // answer is the family's byte-identical 404; an app token meets cliUser's

@@ -292,9 +292,12 @@ publish an inflated instance count.
 **Config surface:**
 
 - `PLATFORM_APPS_DOMAIN` — the deployment's apps domain (flagship:
-  `oncarlos.com`), read by `carlos agent`. **Unset = the whole feature is
-  inert**: no minting, no manifests read, zero behavior change — the same
-  litestream convention as everything else here.
+  `oncarlos.com`), read by `carlos agent`, the edge, and the console (the
+  member-facing `carlos instances enable` pins manifests to
+  `<sqid>.<this domain>`; the console refuses a malformed value at boot).
+  **Unset = the whole feature is inert**: no minting, no manifests read,
+  the enable door answers 503 — the same litestream convention as
+  everything else here.
 - `PLATFORM_EDGE_IPS` — comma-separated edge IPs the DNS health checks
   compare against, read by both the agent (checks) and the console
   (guidance text), so the two can never name different addresses. Default:

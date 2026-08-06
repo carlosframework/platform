@@ -155,18 +155,26 @@ func ValidPool(pool string) bool     { return regionPoolRe.MatchString(pool) }
 // truncated by json.Unmarshal (appconfig/store.go's precedent) — acting on
 // a newer manifest would silently discard whatever the unknown fields meant.
 func GetManifest(ctx context.Context, s release.Store, acct, app string) (*Manifest, error) {
-	raw, _, err := s.Get(ctx, ManifestKey(acct, app))
+	m, _, err := GetManifestETag(ctx, s, acct, app)
+	return m, err
+}
+
+// GetManifestETag is GetManifest carrying the etag its bytes were read
+// under — for a caller that must write back GUARDED against what it read
+// (PutManifestIfMatch), not against whatever is there at write time.
+func GetManifestETag(ctx context.Context, s release.Store, acct, app string) (*Manifest, string, error) {
+	raw, etag, err := s.Get(ctx, ManifestKey(acct, app))
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	var m Manifest
 	if err := json.Unmarshal(raw, &m); err != nil {
-		return nil, fmt.Errorf("provision: manifest %s/%s: %w", acct, app, err)
+		return nil, "", fmt.Errorf("provision: manifest %s/%s: %w", acct, app, err)
 	}
 	if m.Schema > 1 {
-		return nil, fmt.Errorf("provision: manifest %s/%s: schema %d is newer than this binary understands — upgrade carlos", acct, app, m.Schema)
+		return nil, "", fmt.Errorf("provision: manifest %s/%s: schema %d is newer than this binary understands — upgrade carlos", acct, app, m.Schema)
 	}
-	return &m, nil
+	return &m, etag, nil
 }
 
 // PutManifest publishes app's instances manifest — a CAS upsert (read
@@ -195,6 +203,24 @@ func PutManifest(ctx context.Context, s release.Store, acct, app string, m Manif
 		return err
 	}
 	return nil
+}
+
+// PutManifestIfMatch writes app's instances manifest guarded by the etag
+// the caller READ it under — "" meaning it read nothing, which makes the
+// write create-only. Unlike PutManifest's upsert (which re-reads inside and
+// retries, so the last writer always wins) a lost race here surfaces as
+// release.ErrCASConflict for the caller to answer: the console's
+// member-facing enable door uses this because its domain-conflict check is
+// only honest if nothing can slip in between the check and the write
+// (review 2026-08-06 — an operator's store-mode manifest landing in that
+// window must never be silently re-homed).
+func PutManifestIfMatch(ctx context.Context, s release.Store, acct, app string, m Manifest, etag string) error {
+	body, err := json.Marshal(m)
+	if err != nil {
+		return err
+	}
+	_, err = s.Put(ctx, ManifestKey(acct, app), body, etag)
+	return err
 }
 
 // CreateRecord writes a new instance record, create-only: a lost race

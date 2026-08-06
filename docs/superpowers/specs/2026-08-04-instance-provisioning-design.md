@@ -394,6 +394,34 @@ minting idempotently, and `wildcardParent` covers the host at exactly the
 per-account wildcard depth. No console route write anywhere: §11's "the
 agent's reconcile pass is the only route writer" stands untouched.
 
+Review outcomes (Opus, 2026-08-06), built:
+
+- **Sibling-apex refusal.** The platform subdomain is a namespace every
+  app's apex shares, so a platform-pinned manifest makes sibling apexes
+  valid host shapes for the wrong app — and a record there would mint a
+  real route the domains pass defers to forever. The create door refuses a
+  label naming another claimed app in the account (user and app tokens
+  both); custom-domain manifests never enter apex space and are untouched.
+- **Guarded manifest write.** The enable door writes with
+  `PutManifestIfMatch` against the etag it READ ("" = create-only), so an
+  operator's store-mode manifest landing between check and write surfaces
+  as a 409, never a silent re-home. `PutManifest`'s upsert stays the
+  store-mode (operator-authority) semantics.
+- **Domain validated at both ends.** The console refuses a malformed
+  `PLATFORM_APPS_DOMAIN` at boot (the secretsPub precedent) and the door
+  re-checks the composed `<sqid>.<domain>` shape before stamping it.
+
+Recorded, not built: no per-app/per-account cap on records beyond the rate
+limiter (the operator opt-in used to be the admission control — a ceiling
+wants its own ruling); the enable door's read-modify-write would drop
+schema-1 fields added by a NEWER binary (upgrade the console before
+shipping such a field — same property the store-mode upsert has); a
+non-apex instance (e.g. `alice.<app>.<sqid>.<domain>`-style multi-tenant
+use under the account pin) still causes candidateApps/firstReadyUpstream to
+mint the app's apex onto that one customer's socket — pre-existing
+behaviour, now reachable by members, worth its own slice if platform-pinned
+multi-tenant apps become a real shape.
+
 ## 13. Testing
 
 - `internal/provision`: record/manifest validation matrices, key parsing
