@@ -193,7 +193,7 @@ func (s *Server) alertRule(ctx context.Context, run *alertRun, box, rule string,
 		return
 	}
 	run.noteMissing()
-	subject, body := alertMessage(box, rule, rs, updated)
+	subject, body := alertMessage(box, rule, rs, updated, s.cfg.siteName())
 	for _, op := range due {
 		if _, err := s.sendApp(ctx, op.token, op.address, subject, body); err != nil {
 			// The address is safe to log; the token never is. Leaving this
@@ -269,7 +269,7 @@ func alertValueText(rule string, value float64) string {
 // alertMessage is the operator-facing copy. Plain sentences, and no needle
 // beyond the value that triggered the transition — this mail lands in an
 // inbox, not on the operator dashboard.
-func alertMessage(box, rule string, rs metrics.RuleState, updated time.Time) (subject, body string) {
+func alertMessage(box, rule string, rs metrics.RuleState, updated time.Time, site string) (subject, body string) {
 	at := updated
 	if rs.Firing && !rs.FiredAt.IsZero() {
 		at = rs.FiredAt
@@ -278,11 +278,11 @@ func alertMessage(box, rule string, rs metrics.RuleState, updated time.Time) (su
 	if rs.Firing {
 		subject = fmt.Sprintf("[carlos] %s: %s alert", box, rule)
 		body = fmt.Sprintf("The %s alert is firing on %s.\n\nValue at the transition: %s\nTime (UTC): %s\n\n"+
-			"You are getting this because you hold the CARLOS fleet-operator role.\n", rule, box, alertValueText(rule, rs.Value), stamp)
+			"You are getting this because you hold the %s fleet-operator role.\n", rule, box, alertValueText(rule, rs.Value), stamp, site)
 		return subject, body
 	}
 	subject = fmt.Sprintf("[carlos] %s: %s cleared", box, rule)
 	body = fmt.Sprintf("The %s alert has cleared on %s.\n\nValue at the transition: %s\nTime (UTC): %s\n\n"+
-		"You are getting this because you hold the CARLOS fleet-operator role.\n", rule, box, alertValueText(rule, rs.Value), stamp)
+		"You are getting this because you hold the %s fleet-operator role.\n", rule, box, alertValueText(rule, rs.Value), stamp, site)
 	return subject, body
 }

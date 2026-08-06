@@ -831,9 +831,10 @@ func (s *Server) handleInvite(w http.ResponseWriter, r *http.Request) {
 	if gt, _ := s.store.GrantToken(addr); gt != "" {
 		ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 		defer cancel()
+		site := s.cfg.siteName()
 		if _, err := s.km.SendApp(ctx, gt, to,
-			"You've been invited to an account on the CARLOS platform",
-			addr+" invited you to the account \""+acct.Name+"\" on the CARLOS platform.\n\n"+
+			"You've been invited to an account on "+site,
+			addr+" invited you to the account \""+acct.Name+"\" on "+site+".\n\n"+
 				"Open this link while signed in as "+to+" to accept. It works once and expires in 7 days:\n\n"+
 				link+"\n\nIf you weren't expecting this, ignore it — nothing happens without the link."); err != nil {
 			log.Printf("console: invite send to %s: %v", to, err)
@@ -926,9 +927,10 @@ func (s *Server) handleContinue(w http.ResponseWriter, r *http.Request) {
 			link := s.cfg.Origin + "/auth/confirm?token=" + url.QueryEscape(raw)
 			ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 			defer cancel()
+			site := s.cfg.siteName()
 			_, err := s.km.SendApp(ctx, tok, addr,
-				"Sign in to the CARLOS platform console",
-				"Someone (hopefully you) asked to sign in to the CARLOS platform console as "+addr+".\n\n"+
+				"Sign in to "+site,
+				"Someone (hopefully you) asked to sign in to "+site+" as "+addr+".\n\n"+
 					"This link works once and expires in 15 minutes:\n\n"+link+"\n\n"+
 					"If this wasn't you, ignore this message — nothing happens without the link.")
 			if err != nil {

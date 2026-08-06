@@ -521,9 +521,10 @@ func (s *Server) notifyCLIIssued(address, rawToken string) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
+	site := s.cfg.siteName()
 	if _, err := s.km.SendApp(ctx, grant, address,
-		"A command line signed in as you on the CARLOS platform",
-		"A terminal was just approved to act as "+address+" on the CARLOS platform.\n\n"+
+		"A command line signed in as you on "+site,
+		"A terminal was just approved to act as "+address+" on "+site+".\n\n"+
 			"  terminal: "+label+"\n"+
 			"  from:     "+from+"\n"+
 			"  when:     "+time.Now().UTC().Format("2006-01-02 15:04 UTC")+"\n\n"+
