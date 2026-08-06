@@ -566,6 +566,9 @@ func TestTeamPage(t *testing.T) {
 
 func TestAccountSettingsPage(t *testing.T) {
 	fx := newConsoleFixture(t)
+	if err := fx.st.AddMember(OpsAccountID, "kim@keymail.dev", RoleMember, time.Now()); err != nil {
+		t.Fatal(err)
+	}
 	c := signInPaul(t, fx)
 	status, _, body := get(t, c, fx.u("/settings"))
 	if status != 200 {
@@ -585,6 +588,26 @@ func TestAccountSettingsPage(t *testing.T) {
 		t.Fatal("missing the why-not-deletable explanation")
 	}
 	assertNonMember404(t, fx, "/settings")
+
+	// A non-owner member sees the Identity section and nothing of the danger
+	// zone at all — not the heading, not the form, not the explanation. The
+	// section is owner-only display, same as Team's member-administration
+	// forms; the account having apps here is incidental, not the reason.
+	fx.setUser("kim@keymail.dev")
+	member := newBrowser(t)
+	signUp(t, fx, member, "code-kim-settings")
+	mStatus, _, mBody := get(t, member, fx.u("/settings"))
+	if mStatus != 200 {
+		t.Fatalf("member GET /settings = %d", mStatus)
+	}
+	if !strings.Contains(mBody, "<h2>Identity</h2>") {
+		t.Fatal("member view missing the Identity section")
+	}
+	for _, gone := range []string{"Delete this account", `action="` + fx.path("/delete") + `"`} {
+		if strings.Contains(mBody, gone) {
+			t.Fatalf("member view of /settings still shows %q", gone)
+		}
+	}
 }
 
 func TestAppNamedNewIsRefused(t *testing.T) {

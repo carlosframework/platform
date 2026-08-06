@@ -97,7 +97,7 @@ func (s *Server) handleDeleteAccount(w http.ResponseWriter, r *http.Request) {
 	// cost a passkey touch.
 	if strings.TrimSpace(r.FormValue("confirm")) != acct.Name {
 		s.setFlash(w, "err", "Type the account's name exactly to delete it.")
-		http.Redirect(w, r, "/a/"+acct.Sqid+"/", http.StatusSeeOther)
+		http.Redirect(w, r, "/a/"+acct.Sqid+"/settings", http.StatusSeeOther)
 		return
 	}
 	if !s.requireFreshAuth(w, r, addr, raw) {
@@ -110,7 +110,7 @@ func (s *Server) handleDeleteAccount(w http.ResponseWriter, r *http.Request) {
 	// act on by dropping its registry row.
 	if acct.ID == OpsAccountID {
 		s.setFlash(w, "err", deletionAdvice(fmt.Errorf("console: ops")))
-		http.Redirect(w, r, "/a/"+acct.Sqid+"/", http.StatusSeeOther)
+		http.Redirect(w, r, "/a/"+acct.Sqid+"/settings", http.StatusSeeOther)
 		return
 	}
 	if n, err := s.store.AppCount(acct.ID); err != nil || n > 0 {
@@ -120,7 +120,7 @@ func (s *Server) handleDeleteAccount(w http.ResponseWriter, r *http.Request) {
 		} else {
 			s.setFlash(w, "err", deletionAdvice(fmt.Errorf("console: still holds %d app(s)", n)))
 		}
-		http.Redirect(w, r, "/a/"+acct.Sqid+"/", http.StatusSeeOther)
+		http.Redirect(w, r, "/a/"+acct.Sqid+"/settings", http.StatusSeeOther)
 		return
 	}
 	// The bucket first, and the deletion is abandoned if it will not take.
@@ -143,13 +143,13 @@ func (s *Server) handleDeleteAccount(w http.ResponseWriter, r *http.Request) {
 		s.setFlash(w, "err", "Could not retire this account in the deployment bucket, so nothing "+
 			"was deleted — an account deleted only here would come back on the next restart. "+
 			"Try again once the bucket is reachable.")
-		http.Redirect(w, r, "/a/"+acct.Sqid+"/", http.StatusSeeOther)
+		http.Redirect(w, r, "/a/"+acct.Sqid+"/settings", http.StatusSeeOther)
 		return
 	}
 	if err := s.store.DeleteAccount(acct.ID, time.Now()); err != nil {
 		log.Printf("console: delete account: %v", err)
 		s.setFlash(w, "err", deletionAdvice(err))
-		http.Redirect(w, r, "/a/"+acct.Sqid+"/", http.StatusSeeOther)
+		http.Redirect(w, r, "/a/"+acct.Sqid+"/settings", http.StatusSeeOther)
 		return
 	}
 	s.setFlash(w, "ok", "Deleted “"+acct.Name+"”.")

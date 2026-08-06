@@ -1199,12 +1199,12 @@ func (s *Server) handleAccountSettings(w http.ResponseWriter, r *http.Request) {
 	p := s.accountPage(w, r, addr, raw, acct, role)
 	p.Title = "Account settings"
 	p.ActiveNav = "settings"
-	apps, err := s.store.AppsIn(acct.ID)
+	n, err := s.store.AppCount(acct.ID)
 	if err != nil {
 		s.renderMessage(w, r, http.StatusInternalServerError, "Error", "Could not read your apps. Please try again.")
 		return
 	}
-	p.HasApps = len(apps) > 0
+	p.HasApps = n > 0
 	s.render(w, http.StatusOK, "account_settings", p)
 }
 
