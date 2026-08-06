@@ -742,7 +742,7 @@ func (s *Server) handleCLIWhoami(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	out := map[string]any{"address": addr, "console": s.cfg.Origin}
+	out := map[string]any{"address": addr, "console": s.cfg.Origin, "site_name": s.cfg.siteName()}
 	if toks, err := s.store.CLITokens(addr); err == nil {
 		hash := hashToken(bearer(r))
 		for _, t := range toks {

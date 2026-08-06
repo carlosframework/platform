@@ -234,6 +234,7 @@ func newFakeConsole(t *testing.T) *fakeConsole {
 		}
 		json.NewEncoder(w).Encode(map[string]any{
 			"address": "paul@keymail.dev", "console": fc.ts.URL, "label": "paul@laptop",
+			"site_name":  "Carloku",
 			"expires_at": time.Now().Add(90 * 24 * time.Hour).UTC().Format(time.RFC3339),
 		})
 	})
@@ -304,7 +305,8 @@ func TestAuthLoginStoresACredential(t *testing.T) {
 	if err := authWhoami(&out, []string{"-console", fc.ts.URL}); err != nil {
 		t.Fatalf("authWhoami: %v", err)
 	}
-	if !strings.Contains(out.String(), "paul@keymail.dev") || !strings.Contains(out.String(), fc.ts.URL) {
+	if !strings.Contains(out.String(), "paul@keymail.dev") || !strings.Contains(out.String(), fc.ts.URL) ||
+		!strings.Contains(out.String(), "on Carloku") {
 		t.Fatalf("whoami output:\n%s", out.String())
 	}
 
