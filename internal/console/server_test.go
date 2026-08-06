@@ -507,6 +507,19 @@ func TestReleasesTab(t *testing.T) {
 	assertNonMember404(t, fx, "/apps/kass/releases")
 }
 
+func TestInstancesTab(t *testing.T) {
+	fx := newConsoleFixture(t)
+	c := signInPaul(t, fx)
+	status, _, body := get(t, c, fx.u("/apps/kass/instances"))
+	if status != 200 {
+		t.Fatalf("GET instances tab = %d", status)
+	}
+	if !strings.Contains(body, `aria-current="page">Instances</a>`) {
+		t.Fatal("tab not active")
+	}
+	assertNonMember404(t, fx, "/apps/kass/instances")
+}
+
 // assertNonMember404 signs bob (no membership in the fixture account) in and
 // asserts the account-scoped path answers him byte-identically to an account
 // that does not exist at all.
