@@ -263,6 +263,7 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	s.mux.HandleFunc("GET /a/{sqid}/apps/{app}/releases", s.handleAppReleases)
 	s.mux.HandleFunc("GET /a/{sqid}/apps/{app}/instances", s.handleAppInstances)
 	s.mux.HandleFunc("GET /a/{sqid}/apps/{app}/activity", s.handleAppActivity)
+	s.mux.HandleFunc("GET /a/{sqid}/apps/{app}/settings", s.handleAppSettings)
 	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/promote", s.handlePromote)
 	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/rollback", s.handleRollback)
 	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/production", s.handleProduction)
@@ -1393,6 +1394,16 @@ func (s *Server) handleAppActivity(w http.ResponseWriter, r *http.Request) {
 		p.Events = events
 	}
 	s.render(w, http.StatusOK, "app_activity", p)
+}
+
+// handleAppSettings is the app's own record: identity, and its domains —
+// the two things about an app that aren't a deploy.
+func (s *Server) handleAppSettings(w http.ResponseWriter, r *http.Request) {
+	p, _, ok := s.appPage(w, r, "settings")
+	if !ok {
+		return
+	}
+	s.render(w, http.StatusOK, "app_settings", p)
 }
 
 // eventsCap bounds the app page's recent-activity list.

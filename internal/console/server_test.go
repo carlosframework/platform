@@ -1078,6 +1078,23 @@ func TestActivityTab(t *testing.T) {
 	assertNonMember404(t, fx, "/apps/kass/activity")
 }
 
+func TestAppSettingsTab(t *testing.T) {
+	fx := newConsoleFixture(t)
+	c := signInPaul(t, fx)
+	status, _, body := get(t, c, fx.u("/apps/kass/settings"))
+	if status != 200 {
+		t.Fatalf("GET app settings = %d", status)
+	}
+	for _, want := range []string{
+		`aria-current="page">Settings</a>`, "<h2>Identity</h2>", "Domains &amp; TLS",
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("app settings missing %q", want)
+		}
+	}
+	assertNonMember404(t, fx, "/apps/kass/settings")
+}
+
 func TestPromotionsDisabledWithoutKey(t *testing.T) {
 	fx := newConsoleFixtureKeyed(t, false)
 	c := signInPaul(t, fx)
