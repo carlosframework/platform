@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>{{.Title}} · CARLOS console</title>
+<title>{{.Title}} · {{.SiteName}}</title>
 <style>
   :root {
     --bg: #ffffff; --ink: #201d29; --muted: #6f6480;
@@ -263,7 +263,7 @@
     </div>
   </details>
   {{else}}
-  <div class="brand"><a href="/">CARLOS console</a></div>
+  <div class="brand"><a href="/">{{.SiteName}}</a></div>
   {{end}}
   {{if .Address}}<nav>
     {{if .Account}}
@@ -283,7 +283,7 @@
 
 {{define "bottom"}}
 </main>
-<footer>🤖 Console text written by an LLM, per <a href="https://11factor.org/#x">factor X</a>.</footer>
+<footer>🤖 Console text written by an LLM, per <a href="https://11factor.org/#x">factor X</a>.{{if .CustomName}} · powered by <a href="https://carlosframework.com">CARLOS</a>{{end}}</footer>
 <script>
 // Enhancement only: <details> already opens, closes and focuses on its own.
 // This adds the two behaviours a menu is expected to have and the element

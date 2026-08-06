@@ -317,3 +317,17 @@ func TestNewServerDefaultsSendApp(t *testing.T) {
 	}
 	var _ release.Store = fx.rel
 }
+
+// Alert mail names the deployment, not a hardcoded wordmark.
+func TestAlertMessageSiteName(t *testing.T) {
+	rs := metrics.RuleState{Firing: true, Value: 0.95}
+	_, body := alertMessage("box1", "disk", rs, time.Now(), "Tito platform")
+	if !strings.Contains(body, "the Tito platform fleet-operator role") {
+		t.Errorf("firing body does not name the deployment:\n%s", body)
+	}
+	rs.Firing = false
+	_, body = alertMessage("box1", "disk", rs, time.Now(), "Tito platform")
+	if !strings.Contains(body, "the Tito platform fleet-operator role") {
+		t.Errorf("cleared body does not name the deployment:\n%s", body)
+	}
+}

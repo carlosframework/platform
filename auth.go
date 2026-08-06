@@ -516,6 +516,7 @@ type pollResponse struct {
 type whoamiResponse struct {
 	Address   string `json:"address"`
 	Console   string `json:"console"`
+	SiteName  string `json:"site_name"`
 	Label     string `json:"label"`
 	ExpiresAt string `json:"expires_at"`
 }
@@ -722,7 +723,11 @@ func authWhoami(out io.Writer, args []string) error {
 		// a person debugging one needs to know which they have.
 		return fmt.Errorf("%s says: %v (this machine holds a credential for %s)", c.Console, err, c.Address)
 	}
-	fmt.Fprintf(out, "%s at %s\n", who.Address, c.Console)
+	if who.SiteName != "" {
+		fmt.Fprintf(out, "%s on %s (%s)\n", who.Address, who.SiteName, c.Console)
+	} else {
+		fmt.Fprintf(out, "%s at %s\n", who.Address, c.Console)
+	}
 	if who.Label != "" {
 		fmt.Fprintf(out, "  terminal: %s\n", who.Label)
 	}

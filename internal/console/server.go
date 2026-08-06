@@ -164,6 +164,29 @@ type Config struct {
 	// does not exist, and the handler refuses with a pointer at the
 	// operator's store-mode `carlos instances enable`.
 	AppsDomain string
+	// SiteName is this deployment's presented name (CONSOLE_SITE_NAME;
+	// "Carloku", "Tito platform"). "" means the stock "CARLOS console"
+	// wordmark — and only renamed deployments carry the powered-by-CARLOS
+	// footer credit.
+	SiteName string
+}
+
+// defaultSiteName is the wordmark deployments present when
+// CONSOLE_SITE_NAME is unset.
+const defaultSiteName = "CARLOS console"
+
+// siteName is the deployment's presented name.
+func (c Config) siteName() string {
+	if c.SiteName == "" {
+		return defaultSiteName
+	}
+	return c.SiteName
+}
+
+// customName reports whether this deployment presents its own name —
+// renamed consoles credit CARLOS in the footer, the stock one doesn't.
+func (c Config) customName() bool {
+	return c.SiteName != "" && c.SiteName != defaultSiteName
 }
 
 // Server is the console's http.Handler.
@@ -326,6 +349,9 @@ type page struct {
 	Error   string
 	Welcome bool // one-shot "account created" banner
 
+	SiteName   string // the deployment's presented name (Config.siteName)
+	CustomName bool   // renamed deployment: the footer credits CARLOS
+
 	ActiveNav string // account nav section this page sits in: "apps" | "team" | "settings"
 
 	ActiveTab string // app pages: "overview" | "releases" | "instances" | "activity" | "settings"
@@ -403,6 +429,7 @@ type appRow struct {
 }
 
 func (s *Server) render(w http.ResponseWriter, status int, name string, p page) {
+	p.SiteName, p.CustomName = s.cfg.siteName(), s.cfg.customName()
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.WriteHeader(status)
 	if err := templates.ExecuteTemplate(w, name, p); err != nil {
@@ -804,9 +831,10 @@ func (s *Server) handleInvite(w http.ResponseWriter, r *http.Request) {
 	if gt, _ := s.store.GrantToken(addr); gt != "" {
 		ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 		defer cancel()
+		site := s.cfg.siteName()
 		if _, err := s.km.SendApp(ctx, gt, to,
-			"You've been invited to an account on the CARLOS platform",
-			addr+" invited you to the account \""+acct.Name+"\" on the CARLOS platform.\n\n"+
+			"You've been invited to an account on "+site,
+			addr+" invited you to the account \""+acct.Name+"\" on "+site+".\n\n"+
 				"Open this link while signed in as "+to+" to accept. It works once and expires in 7 days:\n\n"+
 				link+"\n\nIf you weren't expecting this, ignore it — nothing happens without the link."); err != nil {
 			log.Printf("console: invite send to %s: %v", to, err)
@@ -899,9 +927,10 @@ func (s *Server) handleContinue(w http.ResponseWriter, r *http.Request) {
 			link := s.cfg.Origin + "/auth/confirm?token=" + url.QueryEscape(raw)
 			ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 			defer cancel()
+			site := s.cfg.siteName()
 			_, err := s.km.SendApp(ctx, tok, addr,
-				"Sign in to the CARLOS platform console",
-				"Someone (hopefully you) asked to sign in to the CARLOS platform console as "+addr+".\n\n"+
+				"Sign in to "+site,
+				"Someone (hopefully you) asked to sign in to "+site+" as "+addr+".\n\n"+
 					"This link works once and expires in 15 minutes:\n\n"+link+"\n\n"+
 					"If this wasn't you, ignore this message — nothing happens without the link.")
 			if err != nil {

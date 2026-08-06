@@ -521,9 +521,10 @@ func (s *Server) notifyCLIIssued(address, rawToken string) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
+	site := s.cfg.siteName()
 	if _, err := s.km.SendApp(ctx, grant, address,
-		"A command line signed in as you on the CARLOS platform",
-		"A terminal was just approved to act as "+address+" on the CARLOS platform.\n\n"+
+		"A command line signed in as you on "+site,
+		"A terminal was just approved to act as "+address+" on "+site+".\n\n"+
 			"  terminal: "+label+"\n"+
 			"  from:     "+from+"\n"+
 			"  when:     "+time.Now().UTC().Format("2006-01-02 15:04 UTC")+"\n\n"+
@@ -552,6 +553,7 @@ type cliPage struct {
 }
 
 func (s *Server) renderCLI(w http.ResponseWriter, status int, name string, p cliPage) {
+	p.page.SiteName, p.page.CustomName = s.cfg.siteName(), s.cfg.customName()
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.WriteHeader(status)
 	if err := templates.ExecuteTemplate(w, name, p); err != nil {
@@ -740,7 +742,7 @@ func (s *Server) handleCLIWhoami(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	out := map[string]any{"address": addr, "console": s.cfg.Origin}
+	out := map[string]any{"address": addr, "console": s.cfg.Origin, "site_name": s.cfg.siteName()}
 	if toks, err := s.store.CLITokens(addr); err == nil {
 		hash := hashToken(bearer(r))
 		for _, t := range toks {

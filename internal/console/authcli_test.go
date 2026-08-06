@@ -153,6 +153,9 @@ func TestCLILoginEndToEnd(t *testing.T) {
 	if status != http.StatusOK || str(t, who, "address") != "paul@keymail.dev" {
 		t.Fatalf("whoami = %d %v", status, who)
 	}
+	if str(t, who, "site_name") != "CARLOS console" {
+		t.Fatalf("whoami site_name = %v, want the deployment's presented name", who)
+	}
 	if status, _ := getJSON(t, fx.ts.URL+"/auth/cli/whoami", token+"x"); status != http.StatusUnauthorized {
 		t.Fatalf("whoami with a wrong token = %d, want 401", status)
 	}
@@ -160,10 +163,16 @@ func TestCLILoginEndToEnd(t *testing.T) {
 		t.Fatalf("whoami with no token = %d, want 401", status)
 	}
 
-	// The owner can see it, and kill it, from the console.
+	// The owner can see it, and kill it, from the console — and the tokens
+	// page, like every CLI-rendered page, carries the deployment's name into
+	// its title.
+	fx.srv.cfg.SiteName = "Carloku"
 	code, _, body = get(t, browser, fx.ts.URL+"/settings")
 	if code != http.StatusOK || !strings.Contains(body, "paul@laptop") {
 		t.Fatalf("tokens page = %d, body:\n%s", code, body)
+	}
+	if !strings.Contains(body, "· Carloku</title>") {
+		t.Fatalf("tokens page title missing the custom site name in:\n%s", body)
 	}
 	if strings.Contains(body, token) {
 		t.Fatal("the tokens page prints the bearer token itself")
