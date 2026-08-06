@@ -256,6 +256,19 @@ func (s *Server) registerCLIRoutes() {
 	s.mux.HandleFunc("GET /api/cli/apps/{account}/{app}/config", s.handleAPIConfigGet)
 	s.mux.HandleFunc("PUT /api/cli/apps/{account}/{app}/config", s.handleAPIConfigPut)
 	s.mux.HandleFunc("POST /api/cli/apps/{account}/{app}/config/sync", s.handleAPIConfigSync)
+	// The customer fleets API (fleets.go) — account-owned remote-box groups
+	// and where an app's routes/instances place onto them. `new` is a
+	// literal beside the {fleet} wildcard for the same reason apps/new is:
+	// the mux prefers a literal regardless of registration order, so there
+	// is no ambiguity with a fleet that happened to be named "new".
+	s.mux.HandleFunc("POST /api/cli/fleets/{account}/new", s.handleAPIFleetNew)
+	s.mux.HandleFunc("GET /api/cli/fleets/{account}", s.handleAPIFleetList)
+	s.mux.HandleFunc("POST /api/cli/fleets/{account}/{fleet}/boxes", s.handleAPIFleetAddBox)
+	s.mux.HandleFunc("POST /api/cli/fleets/{account}/{fleet}/boxes/{label}/rotate", s.handleAPIFleetRotateBox)
+	s.mux.HandleFunc("POST /api/cli/fleets/{account}/{fleet}/boxes/{label}/detach", s.handleAPIFleetDetachBox)
+	// Placement lives under the apps family, not fleets: its subject is an
+	// APP, and a target fleet name is only ever the request body's data.
+	s.mux.HandleFunc("POST /api/cli/apps/{account}/{app}/place", s.handleAPIPlace)
 }
 
 // clientIP is who the rate limiter counts against.

@@ -128,9 +128,13 @@ const (
 
 // Config is everything the server reads its world through.
 type Config struct {
-	Origin     string            // the console's public origin — the OAuth client_id
-	Keymail    string            // keymail base URL
-	Registry   string            // path to the platform registry DB (read-only here)
+	Origin  string // the console's public origin — the OAuth client_id
+	Keymail string // keymail base URL
+	// Registry is the path to the platform registry DB. Read-mostly (routes,
+	// domains, alerts), but fleets.go's fleet/box/placement doors (customer
+	// fleets plan, Task 7) genuinely write through it via openRegistry
+	// (view.go) — the same cached handle every reader here already uses.
+	Registry   string
 	Releases   release.Store     // the deployment bucket
 	ReleasePub ed25519.PublicKey // pinned channel-pointer verification key
 	// Key signs channel pointers for promote/rollback (CARLOS_RELEASE_KEY).
