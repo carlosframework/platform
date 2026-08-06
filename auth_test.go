@@ -182,13 +182,14 @@ func TestPollBoundsAreEnforced(t *testing.T) {
 // fakeConsole answers the CLI endpoints the way the real console does, so the
 // login loop can be driven end to end without a browser.
 type fakeConsole struct {
-	ts       *httptest.Server
-	polls    atomic.Int32
-	approved atomic.Bool
-	denied   atomic.Bool
-	revoked  atomic.Bool
-	lastAuth atomic.Value // string: the bearer the last request carried
-	label    atomic.Value // string
+	ts           *httptest.Server
+	polls        atomic.Int32
+	approved     atomic.Bool
+	denied       atomic.Bool
+	revoked      atomic.Bool
+	omitSiteName atomic.Bool  // stand in for an older console: whoami omits site_name
+	lastAuth     atomic.Value // string: the bearer the last request carried
+	label        atomic.Value // string
 }
 
 func newFakeConsole(t *testing.T) *fakeConsole {
@@ -232,11 +233,14 @@ func newFakeConsole(t *testing.T) *fakeConsole {
 			json.NewEncoder(w).Encode(map[string]string{"error": "not signed in"})
 			return
 		}
-		json.NewEncoder(w).Encode(map[string]any{
+		resp := map[string]any{
 			"address": "paul@keymail.dev", "console": fc.ts.URL, "label": "paul@laptop",
-			"site_name":  "Carloku",
 			"expires_at": time.Now().Add(90 * 24 * time.Hour).UTC().Format(time.RFC3339),
-		})
+		}
+		if !fc.omitSiteName.Load() {
+			resp["site_name"] = "Carloku"
+		}
+		json.NewEncoder(w).Encode(resp)
 	})
 	mux.HandleFunc("POST /auth/cli/revoke", func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "Bearer cli-token" {
@@ -309,6 +313,18 @@ func TestAuthLoginStoresACredential(t *testing.T) {
 		!strings.Contains(out.String(), "on Carloku") {
 		t.Fatalf("whoami output:\n%s", out.String())
 	}
+
+	// An older console that has never heard of site_name gets today's plain
+	// output, not a blank name.
+	fc.omitSiteName.Store(true)
+	out.Reset()
+	if err := authWhoami(&out, []string{"-console", fc.ts.URL}); err != nil {
+		t.Fatalf("authWhoami: %v", err)
+	}
+	if !strings.Contains(out.String(), "paul@keymail.dev at "+fc.ts.URL) || strings.Contains(out.String(), "on Carloku") {
+		t.Fatalf("whoami output with no site_name:\n%s", out.String())
+	}
+	fc.omitSiteName.Store(false)
 
 	// logout revokes console-side and forgets locally.
 	out.Reset()
