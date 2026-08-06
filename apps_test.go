@@ -241,6 +241,33 @@ func TestValidAppNameRejectsWhatReleaseWouldAccidentallyMint(t *testing.T) {
 	}
 }
 
+// TestPlacementMismatchErr pins the pure comparison runAppsCreate exits on
+// (2026-08-06 review: the create path was printing a guarantee it never
+// verified). requested==echoed is the only nil case — everything else,
+// including echoed=="" (both the "store write silently failed" case AND an
+// OLDER console that never echoes "placement" at all, which unmarshals to
+// the same "" zero value a Go json.Decoder gives an absent field), must
+// error and the error must name the exact remedy command.
+func TestPlacementMismatchErr(t *testing.T) {
+	if err := placementMismatchErr("titogo", "fleet/pi", "fleet/pi"); err != nil {
+		t.Fatalf("matching echo = %v, want nil", err)
+	}
+	if err := placementMismatchErr("titogo", "fleet/pi", ""); err == nil {
+		t.Fatal("empty echo against a real request = nil, want an error (swallowed write / old console)")
+	} else if !strings.Contains(err.Error(), "carlos apps place -app titogo -target fleet/pi") {
+		t.Fatalf("error %q does not name the exact remedy command", err)
+	}
+	if err := placementMismatchErr("titogo", "fleet/pi", "fleet/other"); err == nil {
+		t.Fatal("disagreeing echo = nil, want an error")
+	}
+	// requested=="" is never called this way by runAppsCreate (guarded by
+	// `if place2 == "" { return }` before this is ever reached), but the
+	// function itself is still symmetric: "" == "" is fine.
+	if err := placementMismatchErr("titogo", "", ""); err != nil {
+		t.Fatalf("both empty = %v, want nil", err)
+	}
+}
+
 // newHeadlessTestStore returns a fresh DirStore plus a parsed keypair
 // (release.GenerateKey base64-encoded, parsed the same way the CLI parses
 // CARLOS_RELEASE_PUBKEY/CARLOS_RELEASE_KEY) for headlessTrash's direct tests.

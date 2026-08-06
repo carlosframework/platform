@@ -205,7 +205,8 @@ func (s *Server) handleAPICreateApp(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	switch s.claimApp(r.Context(), acct, name, addr, place) {
+	outcome, placed := s.claimApp(r.Context(), acct, name, addr, place)
+	switch outcome {
 	case claimInvalid:
 		jsonError(w, http.StatusBadRequest,
 			"invalid app name — lowercase letters, digits, and dashes, starting with a letter")
@@ -219,9 +220,16 @@ func (s *Server) handleAPICreateApp(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, http.StatusBadGateway, "could not check the release store — try again")
 	case claimOK:
 		s.audit(acct, name, addr, "create", "created app "+name+" (cli)")
+		// "placement" echoes what actually stuck (claimApp's second
+		// return) — NOT the request's own place value — so a caller (CLI's
+		// runAppsCreate, apps.go) can tell "placed" apart from "claim
+		// succeeded, placement silently didn't" (a swallowed store-write
+		// error) by comparing this field to what it asked for, rather than
+		// trusting a 200 to mean everything it asked for happened.
 		writeJSON(w, http.StatusOK, map[string]any{
 			"account": acct.Sqid, "app": name,
-			"url": s.cfg.Origin + "/a/" + url.PathEscape(acct.Sqid) + "/apps/" + url.PathEscape(name),
+			"url":       s.cfg.Origin + "/a/" + url.PathEscape(acct.Sqid) + "/apps/" + url.PathEscape(name),
+			"placement": placed,
 		})
 	}
 }

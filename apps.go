@@ -57,7 +57,10 @@ const appsUsage = `usage: carlos apps <create|place|delete|restore> [flags] <app
                   or "" to clear back to platform-served. Every NEW instance
                   created afterwards inherits this target automatically;
                   every instance that already exists is repointed by this
-                  call itself.
+                  call itself. -target is MANDATORY, not optional despite the
+                  "" spelling — leaving it off is a usage error, never a
+                  silent clear (a fleet box retires an app's routes on its
+                  next reconcile the moment placement reads empty).
 
   delete [flags] <app>    move an app to the Trash: every route drops
                   (custom domains included), its name stays reserved, and it
@@ -420,9 +423,42 @@ func runAppsCreate(args []string) {
 	fmt.Fprintf(stdout, "created app %s in account %s — it's yours\n", res.App, res.Account)
 	fmt.Fprintf(stdout, "  open: %s\n", res.URL)
 	fmt.Fprintf(stdout, "  ship: carlos ship -account %s -app %s ...\n", res.Account, res.App)
-	if place2 != "" {
-		fmt.Fprintf(stdout, "  placed on %s\n", place2)
+	if place2 == "" {
+		return
 	}
+	// The app WAS created (everything above already printed and is true) —
+	// what's still unverified is whether -place actually stuck. The server
+	// echoes back what it really stored (handleAPICreateApp's "placement"
+	// field), and this is the one place that gets checked: silently
+	// trusting the request would let a stolen best-effort store write
+	// (claimApp's, internal/console/server.go) OR an older console version
+	// (whose readJSON ignores an unknown "place" key and returns 200 with
+	// no such field at all — which unmarshals to the same "" zero value)
+	// report success for an app that is NOT actually placed.
+	if err := placementMismatchErr(res.App, place2, res.Placement); err != nil {
+		log.Fatalf("apps create: %v", err)
+	}
+	fmt.Fprintf(stdout, "  placed on %s\n", place2)
+}
+
+// placementMismatchErr compares what -place asked for (requested) against
+// what the console's create response actually echoed back (echoed), and
+// builds the loud, remedy-naming error runAppsCreate exits on when they
+// disagree. Pulled out as its own pure function — no log.Fatal, no I/O — so
+// both the ordinary "the write silently failed" case and the "an OLDER
+// console never echoes placement at all" case (readJSON there ignores the
+// unknown request field and its response JSON simply has no "placement"
+// key, which encoding/json leaves at the same "" zero value an explicit
+// empty echo would) are covered by ONE string comparison and are directly
+// testable without a subprocess.
+func placementMismatchErr(app, requested, echoed string) error {
+	if requested == echoed {
+		return nil
+	}
+	return fmt.Errorf("the app was created, but its placement did NOT stick (the console echoed placement=%q, "+
+		"want %q — either the store write silently failed, or this console version is too old to echo "+
+		"placement at all). Run this to place it now:\n\n    carlos apps place -app %s -target %s\n",
+		echoed, requested, app, requested)
 }
 
 // runAppsPlace repoints where app's routes and already-provisioned
@@ -441,9 +477,28 @@ func runAppsPlace(args []string) {
 	acctIDRaw := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes -account; this is the flag an ambiguity error tells you to use")
 	consoleFlag := fs.String("console", "", "console to place through (default: the only logged-in one)")
 	fs.Parse(args)
+	const placeUsage = `usage: carlos apps place -app <name> -target fleet/<f>|"" [-account <sqid|name>] ` +
+		"[-account-id <sqid>] [-console <origin>]"
 	if strings.TrimSpace(*app) == "" {
-		log.Fatal(`usage: carlos apps place -app <name> -target fleet/<f>|"" [-account <sqid|name>] ` +
-			"[-account-id <sqid>] [-console <origin>]")
+		log.Fatal(placeUsage)
+	}
+	// -target is TRI-state, the same reason route's -backing is (cli.go's
+	// -hibernate/-backing precedent, ~line 355): "" is a LEGAL value here —
+	// it CLEARS placement — so a flag left unmentioned and a flag explicitly
+	// set to "" cannot be told apart by the value alone. They must not be
+	// treated the same: an omitted -target silently reading as "clear" would
+	// retire every route of a fleet-placed app on that fleet box's very next
+	// reconcile pass. fs.Visit reports only flags actually present on the
+	// command line, so this is the one reliable way to tell "not named" from
+	// "named, empty".
+	targetSet := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "target" {
+			targetSet = true
+		}
+	})
+	if !targetSet {
+		log.Fatal(placeUsage)
 	}
 	if err := validAppName(strings.TrimSpace(*app)); err != nil {
 		log.Fatalf("apps place: %v", err)

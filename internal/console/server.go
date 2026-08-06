@@ -1352,34 +1352,42 @@ func normalizeAppName(name string) string {
 // the same inline checks handleAPIPlace's target uses, BEFORE calling this,
 // so an invalid or foreign placement never reaches here at all and never
 // costs a claim attempt. handleNewApp (the browser door) has no placement
-// concept and always passes "". On a successful claim the placement is
-// stamped as a SEPARATE store write, after CreateAppIn — not threaded into
-// that INSERT — because CreateAppIn has many other, unrelated callers; a
-// failure of this second write is logged and does not undo the claim (the
-// same best-effort shape ensureAccountManifest below already uses): an app
-// that exists but isn't placed is recoverable with `carlos apps place`,
-// while failing the whole request after the row is already committed would
-// leave the caller unable to tell whether retrying `apps create` means
-// "taken" or "try again".
-func (s *Server) claimApp(ctx context.Context, acct *Account, name, addr, placement string) claimOutcome {
+// concept and always passes "".
+//
+// placed, the second return, is what actually ended up stored: placement
+// itself on a successful write, "" on a failed one (or when placement was
+// "" to begin with — nothing was ever asked for). On a successful claim the
+// placement is stamped as a SEPARATE store write, after CreateAppIn — not
+// threaded into that INSERT — because CreateAppIn has many other, unrelated
+// callers; a failure of this second write is logged and does NOT undo the
+// claim (the same best-effort shape ensureAccountManifest below already
+// uses): an app that exists but isn't placed is recoverable with `carlos
+// apps place`, while failing the whole request after the row is already
+// committed would leave the caller unable to tell whether retrying `apps
+// create` means "taken" or "try again". `placed` is what lets the CALLER
+// (handleAPICreateApp, echoed to the wire as "placement") make that failure
+// OBSERVABLE instead of silently trusting the request — a caller that never
+// checks the echo cannot tell "placed" from "claim succeeded, placement
+// silently didn't".
+func (s *Server) claimApp(ctx context.Context, acct *Account, name, addr, placement string) (outcome claimOutcome, placed string) {
 	if !release.ValidApp(name) {
-		return claimInvalid
+		return claimInvalid, ""
 	}
 	// Taken means taken IN THIS ACCOUNT — app names are unique per account,
 	// never globally, so another account's "blog" is not a conflict.
 	if has, err := s.store.HasAppIn(acct.ID, name); err != nil {
-		return claimCheckFailed
+		return claimCheckFailed, ""
 	} else if has {
-		return claimTaken
+		return claimTaken, ""
 	}
 	// The pre-accounts checks still apply to the OPS account, where every
 	// CLI-granted and pre-accounts app lives: a name with grants or bucket
 	// objects there stays claim-proof.
 	if acct.ID == OpsAccountID {
 		if has, err := s.store.HasOwners(name); err != nil {
-			return claimCheckFailed
+			return claimCheckFailed, ""
 		} else if has {
-			return claimTaken
+			return claimTaken, ""
 		}
 	}
 	// The account's own prefix, plus — for ops only — the legacy unqualified
@@ -1402,25 +1410,28 @@ func (s *Server) claimApp(ctx context.Context, acct *Account, name, addr, placem
 	for _, prefix := range prefixes {
 		keys, err := s.cfg.Releases.List(ctx, prefix)
 		if err != nil {
-			return claimStoreFailed
+			return claimStoreFailed, ""
 		}
 		if len(keys) > 0 {
-			return claimTaken
+			return claimTaken, ""
 		}
 	}
 	created, err := s.store.CreateAppIn(acct.ID, name, addr, time.Now())
 	if err != nil {
-		return claimCreateFailed
+		return claimCreateFailed, ""
 	}
 	if !created { // lost a claim race after the checks
-		return claimTaken
+		return claimTaken, ""
 	}
 	if placement != "" {
 		if err := s.store.SetAppPlacement(acct.ID, name, placement); err != nil {
 			// Best-effort, like ensureAccountManifest below: the claim itself
 			// already succeeded and must not be undone by this — see this
-			// function's doc comment for why.
+			// function's doc comment for why. `placed` stays "" so the
+			// caller's echo tells the truth about it.
 			log.Printf("console: claim %s/%s: set placement %s: %v", acct.Sqid, name, placement, err)
+		} else {
+			placed = placement
 		}
 	}
 	// The app→account linkage needs no manifest of its own any more: it IS the
@@ -1428,7 +1439,7 @@ func (s *Server) claimApp(ctx context.Context, acct *Account, name, addr, placem
 	// account's own manifest is what the agent materializes, and minting
 	// already wrote it.
 	s.ensureAccountManifest(ctx, acct)
-	return claimOK
+	return claimOK, placed
 }
 
 // handleNewApp is the browser door onto claimApp: the account page's New app
@@ -1451,7 +1462,11 @@ func (s *Server) handleNewApp(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, home, http.StatusSeeOther)
 	}
 	name := normalizeAppName(r.FormValue("name"))
-	switch s.claimApp(r.Context(), acct, name, addr, "") {
+	// The browser door never places at create time, so the second return
+	// (what actually stuck) is always "" here and there is nothing to echo
+	// it to — this form has no placement concept at all.
+	outcome, _ := s.claimApp(r.Context(), acct, name, addr, "")
+	switch outcome {
 	case claimInvalid:
 		fail("Invalid app name — lowercase letters, digits, and dashes, starting with a letter.")
 	case claimTaken:

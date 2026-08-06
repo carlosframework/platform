@@ -346,10 +346,18 @@ func (s *apiSession) promote(ctx context.Context, a apiAcct, app, version, chann
 // apiCreateAppResult carries what `carlos apps create` prints: the console's
 // canonical account sqid (the segment the caller typed may have been a
 // name), the normalized app name, and the app's console page.
+// Placement is what the console actually stored for the "place" field this
+// call's request carried — "" for both "no place was requested" and "a
+// place WAS requested but did not stick" (an older console that never
+// echoes the field at all leaves this at the same "" zero value
+// encoding/json gives an explicit empty string, which is exactly what makes
+// it usable as the one signal runAppsCreate needs — see
+// placementMismatchErr, apps.go).
 type apiCreateAppResult struct {
-	Account string `json:"account"`
-	App     string `json:"app"`
-	URL     string `json:"url"`
+	Account   string `json:"account"`
+	App       string `json:"app"`
+	URL       string `json:"url"`
+	Placement string `json:"placement"`
 }
 
 // createApp claims one app name through the console — the API door onto the

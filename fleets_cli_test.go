@@ -348,8 +348,14 @@ func newFakeFleetsConsole(t *testing.T) *fakeFleetsConsole {
 		var req struct{ Name, Place string }
 		json.NewDecoder(r.Body).Decode(&req)
 		fc.lastCreatePlace.Store(req.Place)
+		// Echoes place back as "placement" — this fake stands in for a
+		// CURRENT console, which always echoes what it actually stored
+		// (handleAPICreateApp, internal/console/apicli.go); the mismatch/
+		// absent-field cases that echo is FOR are exercised separately by
+		// TestRunAppsCreatePlacementVerification's own canned-response fakes.
 		json.NewEncoder(w).Encode(map[string]any{
 			"account": "bab", "app": req.Name, "url": fc.ts.URL + "/a/bab/apps/" + req.Name,
+			"placement": req.Place,
 		})
 	})
 	mux.HandleFunc("POST /api/cli/apps/{account}/{app}/place", func(w http.ResponseWriter, r *http.Request) {
@@ -592,6 +598,12 @@ func TestFleetsAndPlaceCLIUsageErrors(t *testing.T) {
 		{"apps place missing app", []string{"apps", "place", "-target", "fleet/pi"}, "usage: carlos apps place"},
 		{"apps place bad target shape", []string{"apps", "place", "-app", "titogo", "-target", "eu"}, "not a usable placement target"},
 		{"apps create bad place shape", []string{"apps", "create", "-app", "titogo", "-place", "eu"}, "not a usable placement target"},
+		// I2 (2026-08-06 review): -target is tri-state — omitting it must
+		// NEVER be read as "clear placement" (that would retire a fleet-
+		// placed app's routes on the fleet box's next reconcile), so an
+		// invocation with -app but no -target at all is a usage error, the
+		// same as omitting -app.
+		{"apps place omitted target", []string{"apps", "place", "-app", "titogo"}, "usage: carlos apps place"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			out, err := run(tc.args...)
@@ -603,4 +615,82 @@ func TestFleetsAndPlaceCLIUsageErrors(t *testing.T) {
 			}
 		})
 	}
+}
+
+// ---- I1: placement is verified, not just requested (2026-08-06 review) ---
+
+// fakeCreateEcho spins a minimal httptest console that answers ONLY POST
+// /api/cli/apps/{account}/new, with a fixed canned body — enough to drive
+// runAppsCreate's create-with-place path without any of the real claim
+// machinery, since these tests are entirely about what the CLI does with
+// three different possible echoes.
+func fakeCreateEcho(t *testing.T, body string) *httptest.Server {
+	t.Helper()
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte(body))
+	}))
+	t.Cleanup(ts.Close)
+	return ts
+}
+
+// TestRunAppsCreatePlacementVerification drives `carlos apps create -place
+// fleet/pi` as a subprocess against three canned console responses — the
+// three cases I1's review comment named by name. Subprocess because the
+// mismatch path calls log.Fatal (nonzero exit is the very thing under
+// test), which would kill an in-process test binary outright.
+func TestRunAppsCreatePlacementVerification(t *testing.T) {
+	bin := buildCarlos(t)
+
+	run := func(t *testing.T, consoleURL string) (string, error) {
+		t.Helper()
+		home := t.TempDir()
+		creds := filepath.Join(home, "credentials")
+		writeTestCredential(t, creds, consoleURL)
+		cmd := exec.Command(bin, "apps", "create", "-app", "titogo", "-place", "fleet/pi", "-account", "bab")
+		cmd.Env = append(os.Environ(),
+			"CARLOS_CREDENTIALS="+creds,
+			"HOME="+home,
+			"CARLOS_CONSOLE=",
+		)
+		cmd.Dir = home
+		out, err := cmd.CombinedOutput()
+		return string(out), err
+	}
+
+	t.Run("swallowed write: placement echoed empty", func(t *testing.T) {
+		ts := fakeCreateEcho(t, `{"account":"bab","app":"titogo","url":"http://x/a/bab/apps/titogo","placement":""}`)
+		out, err := run(t, ts.URL)
+		if err == nil {
+			t.Fatalf("exited 0, want nonzero (placement did not stick):\n%s", out)
+		}
+		if !strings.Contains(out, "did NOT stick") {
+			t.Fatalf("output missing the did-NOT-stick warning:\n%s", out)
+		}
+		if !strings.Contains(out, "carlos apps place -app titogo -target fleet/pi") {
+			t.Fatalf("output missing the exact remedy command:\n%s", out)
+		}
+	})
+
+	t.Run("old console: placement key absent entirely", func(t *testing.T) {
+		ts := fakeCreateEcho(t, `{"account":"bab","app":"titogo","url":"http://x/a/bab/apps/titogo"}`)
+		out, err := run(t, ts.URL)
+		if err == nil {
+			t.Fatalf("exited 0, want nonzero (no placement key at all — an old console's response shape):\n%s", out)
+		}
+		if !strings.Contains(out, "did NOT stick") || !strings.Contains(out, "carlos apps place -app titogo -target fleet/pi") {
+			t.Fatalf("output missing the warning/remedy:\n%s", out)
+		}
+	})
+
+	t.Run("happy path: echo matches", func(t *testing.T) {
+		ts := fakeCreateEcho(t, `{"account":"bab","app":"titogo","url":"http://x/a/bab/apps/titogo","placement":"fleet/pi"}`)
+		out, err := run(t, ts.URL)
+		if err != nil {
+			t.Fatalf("exited nonzero, want 0:\n%s", out)
+		}
+		if !strings.Contains(out, "placed on fleet/pi") {
+			t.Fatalf("output missing the placed confirmation:\n%s", out)
+		}
+	})
 }

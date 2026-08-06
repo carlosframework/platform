@@ -2031,19 +2031,59 @@ func TestAPICreateAppWithPlace(t *testing.T) {
 	if status != http.StatusOK {
 		t.Fatalf("create with place = %d %v, want 200", status, out)
 	}
+	// The response ECHOES what actually stuck (the 2026-08-06 review's
+	// observability fix) — the CLI (runAppsCreate) compares this field
+	// against what it asked for, so it must carry the real value, not just
+	// a boolean.
+	if got := str(t, out, "placement"); got != "fleet/pi" {
+		t.Fatalf("response placement = %q, want the echoed fleet/pi", got)
+	}
 	p, err := fx.st.AppPlacement(OpsAccountID, "titogo")
 	if err != nil || p != "fleet/pi" {
 		t.Fatalf("AppPlacement after create-with-place = %q %v, want fleet/pi", p, err)
 	}
 
 	// Clearing side: a create with NO place at all still leaves the app
-	// unplaced, exactly as before this field existed.
+	// unplaced, exactly as before this field existed — and the echo agrees.
 	status, out = postJSON(t, fx.ts.URL+"/api/cli/apps/bab/new", map[string]string{"name": "unplaced"}, token)
 	if status != http.StatusOK {
 		t.Fatalf("plain create = %d %v, want 200", status, out)
 	}
+	if got := str(t, out, "placement"); got != "" {
+		t.Fatalf("response placement = %q, want \"\" for a plain create", got)
+	}
 	if p, err := fx.st.AppPlacement(OpsAccountID, "unplaced"); err != nil || p != "" {
 		t.Fatalf("AppPlacement of a plain create = %q %v, want \"\"", p, err)
+	}
+}
+
+// TestClaimAppPlacementWriteFailureDoesNotUndoClaim exercises claimApp's
+// "the claim succeeded but the placement write did not" branch directly —
+// the observability fix a 2026-08-06 review required after finding the
+// create path printed a guarantee ("placed on fleet/pi") it never verified.
+// Server.store is a concrete *Store (no interface seam to swap in a
+// failing double), so the placement column itself is dropped after the
+// fixture's normal migration has already created it — CreateAppIn (which
+// never touches that column) keeps working, and SetAppPlacement now fails
+// on every call, which is exactly the scenario claimApp's `placed` return
+// (and handleAPICreateApp's echo, tested at the HTTP layer above) exist to
+// make observable instead of silently trusted.
+func TestClaimAppPlacementWriteFailureDoesNotUndoClaim(t *testing.T) {
+	fx := newConsoleFixture(t)
+	if _, err := fx.st.db.Exec(`ALTER TABLE apps DROP COLUMN placement`); err != nil {
+		t.Fatalf("drop placement column (test setup): %v", err)
+	}
+
+	acct := &Account{ID: OpsAccountID, Sqid: fx.sqid}
+	outcome, placed := fx.srv.claimApp(context.Background(), acct, "titogo", "paul@keymail.dev", "fleet/pi")
+	if outcome != claimOK {
+		t.Fatalf("claimApp outcome = %v, want claimOK — the claim itself must still succeed", outcome)
+	}
+	if placed != "" {
+		t.Fatalf("claimApp placed = %q, want \"\" — the placement write failed and must not be reported as having stuck", placed)
+	}
+	if has, err := fx.st.HasAppIn(OpsAccountID, "titogo"); err != nil || !has {
+		t.Fatalf("HasAppIn after a failed placement write = %v %v, want true — the claim must not be undone", has, err)
 	}
 }
 
