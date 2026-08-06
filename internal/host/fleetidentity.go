@@ -64,16 +64,27 @@ func resolveFleetIdentity(getenv func(string) string) (FleetIdentity, error) {
 		// A fleet box's CARLOS_TUNNEL_NAME is minted as "<fleet>/<label>"
 		// (plan doc: "FleetChannelAuth: channel name '<fleet>/<label>'"), so
 		// stripping this fleet's own prefix recovers the label without a
-		// second env var in the common case. TrimPrefix no-ops when
-		// CARLOS_TUNNEL_NAME is unset (label stays "" — caught below) or
-		// doesn't carry this exact prefix; ValidTunnelName below is the
-		// backstop, but note it cannot detect every malformed input this way
-		// (a CARLOS_TUNNEL_NAME from a WRONG fleet, or one with no "/" at
-		// all, can still leave behind a string that happens to validate) —
-		// CARLOS_FLEET_BOX is the reliable path for anything but the
-		// standard provisioning shape.
+		// second env var in the common case. CutPrefix — not TrimPrefix — is
+		// load-bearing here (fix round 2, Opus re-review): TrimPrefix
+		// no-ops when CARLOS_TUNNEL_NAME doesn't actually carry this exact
+		// prefix, silently leaving the WHOLE tunnel name behind as the
+		// "label" — and a bare legacy tunnel name (CARLOS_TUNNEL_NAME=
+		// "pi-box", no "/" at all — the live shape in today's runbook)
+		// still passes ValidTunnelName, so that silent fallback would have
+		// published a Box the edge could never dial: fleetChannelFor's rule
+		// 1 checks hub.State(fleet+"/"+boxLabel), but the hub only ever
+		// knows this box's channel by its RAW CARLOS_TUNNEL_NAME — "pi-box",
+		// not "pi/pi-box". A fleet box's channel MUST be "<fleet>/<label>"
+		// for FleetChannelAuth to key it at all, so a tunnel name missing
+		// that exact prefix is refused here rather than silently accepted.
 		tunnelName := strings.TrimSpace(getenv("CARLOS_TUNNEL_NAME"))
-		label = strings.TrimPrefix(tunnelName, fleet+"/")
+		derived, ok := strings.CutPrefix(tunnelName, fleet+"/")
+		if !ok {
+			return FleetIdentity{}, fmt.Errorf(
+				"fleet box label could not be derived from CARLOS_TUNNEL_NAME=%q (want the %q prefix) — set CARLOS_FLEET_BOX explicitly",
+				tunnelName, fleet+"/")
+		}
+		label = derived
 	}
 	if label == "" || !registry.ValidTunnelName(label) {
 		return FleetIdentity{}, fmt.Errorf(

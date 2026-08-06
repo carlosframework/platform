@@ -70,12 +70,25 @@ func fleetBindingKey(fleet, host string) string {
 //     (takeover=true) may take over — it is backed by having just won the
 //     per-host S3 lease, which is the actual arbiter of who may serve a
 //     host, so it is allowed to restamp regardless of who was there before.
-//   - Logical clock: a binding with a strictly greater BoundAt already
-//     stored must never be overwritten by an older one — this holds
-//     regardless of takeover, and fixes a physical-write-race hazard: two
-//     concurrent Puts to the same key (a retried wake publish racing its own
+//   - Logical clock, SAME BOX ONLY: a binding already stored FROM THE SAME
+//     BOX with a strictly greater BoundAt must never be overwritten by an
+//     older write from that same box — this holds regardless of takeover,
+//     and fixes a physical-write-race hazard: two concurrent Puts to the
+//     same key from one box (a retried wake publish racing its own
 //     predecessor, or any other overlap) must not let whichever one's HTTP
 //     round-trip happens to land second win just because it arrived later.
+//     Scoped to existing.Box == b.Box deliberately (fix round 2, Opus
+//     review): BoundAt is each BOX's OWN wall clock, never a shared one —
+//     comparing it across two DIFFERENT boxes compares clock skew, not
+//     recency. Before this scoping, a dead box A's stale binding stamped
+//     with a clock running ahead of surviving box B's would silently and
+//     PERMANENTLY block B's lease-backed takeover write (the startup pass
+//     can't help either — it's non-stealing by the guard above), stranding
+//     the edge on its sorted-fallback channel instead of the real lease
+//     holder for as long as the skew persists. A cross-box binding is
+//     already fully governed by the non-stealing guard above (blocked
+//     unless takeover=true); the clock only ever needs to arbitrate a BOX
+//     against its own past self.
 func bindingBlocked(existing *FleetBinding, b FleetBinding, takeover bool) bool {
 	if existing == nil {
 		return false
@@ -83,7 +96,7 @@ func bindingBlocked(existing *FleetBinding, b FleetBinding, takeover bool) bool 
 	if !takeover && existing.Box != b.Box {
 		return true
 	}
-	return existing.BoundAt > b.BoundAt
+	return existing.Box == b.Box && existing.BoundAt > b.BoundAt
 }
 
 // getExistingBinding reads key's current binding + etag for a replace-only

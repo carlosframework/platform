@@ -183,6 +183,39 @@ func TestWriteFleetBindingTakeoverClaimsFromAnotherBox(t *testing.T) {
 	}
 }
 
+// Fix round 2 (Opus re-review): the logical-clock guard must be scoped to
+// the SAME box only — BoundAt is each box's own wall clock, never a shared
+// one. A dead box A's binding stamped with a clock running ahead of
+// surviving box B's must not permanently block B's lease-backed takeover
+// write: box-a's stale binding here carries a BoundAt in the FUTURE
+// relative to box-b's claim, and the takeover must still go through,
+// because a cross-box BoundAt comparison is comparing skew, not recency.
+func TestWriteFleetBindingTakeoverIgnoresOtherBoxsFutureBoundAt(t *testing.T) {
+	ctx := context.Background()
+	s := release.NewDirStore(t.TempDir())
+	stale := FleetBinding{Host: "one.example.com", Fleet: "pi", Box: "box-a", BoundAt: 9_000_000_000_000}
+	if err := WriteFleetBinding(ctx, s, stale, true); err != nil {
+		t.Fatalf("seed box-a's (clock-ahead) binding: %v", err)
+	}
+
+	claim := FleetBinding{Host: "one.example.com", Fleet: "pi", Box: "box-b", BoundAt: 1_000_000_000_000}
+	if err := WriteFleetBinding(ctx, s, claim, true); err != nil {
+		t.Fatalf("takeover write: %v", err)
+	}
+
+	body, _, err := s.Get(ctx, "fleets/pi/bindings/one.example.com.json")
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	var got FleetBinding
+	if err := json.Unmarshal(body, &got); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if got.Box != "box-b" {
+		t.Fatalf("Box = %q, want box-b — a lease-backed takeover must not be blocked by a DIFFERENT box's clock running ahead", got.Box)
+	}
+}
+
 // Important 5 (Opus review, fix round): a stored binding with a strictly
 // greater BoundAt must never be overwritten by an older one, even by the
 // SAME box, and even with takeover=true — a physical write race must not
