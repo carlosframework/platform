@@ -28,7 +28,9 @@
 // serve reads: CONSOLE_ADDR (default 127.0.0.1:8090), CONSOLE_DB (default
 // /data/console/console.db), CONSOLE_ORIGIN (required, e.g.
 // https://platform.carlosframework.com), CONSOLE_KEYMAIL (default
-// https://keymail.dev), CARLOS_REGISTRY (default /data/registry.db),
+// https://keymail.dev), CONSOLE_SITE_NAME (optional; the deployment's
+// presented name, e.g. "Carloku" — unset means the stock "CARLOS console"
+// wordmark), CARLOS_REGISTRY (default /data/registry.db),
 // CARLOS_DEPLOYMENT_BUCKET or CARLOS_DEPLOYMENT_DIR, CARLOS_RELEASE_PUBKEY,
 // and optionally CARLOS_RELEASE_KEY (enables promote/rollback from the
 // console; unset = read-only), CARLOS_SECRETS_PUBKEY (SERVED to CLI
@@ -224,6 +226,7 @@ func serve() {
 	st := openConsoleDB()
 	srv, err := console.NewServer(console.Config{
 		Origin:     origin,
+		SiteName:   strings.TrimSpace(os.Getenv("CONSOLE_SITE_NAME")),
 		Keymail:    envOr("CONSOLE_KEYMAIL", "https://keymail.dev"),
 		Registry:   envOr("CARLOS_REGISTRY", "/data/registry.db"),
 		Releases:   openStore(),
