@@ -1,7 +1,7 @@
 {{define "app"}}{{template "top" .}}
-<h1>{{.Detail.App}}</h1>
 {{if .Flash}}<p class="banner">{{.Flash}}</p>{{end}}
 {{if .FlashErr}}<p class="banner error">{{.FlashErr}}</p>{{end}}
+{{template "appnav" .}}
 {{if .Detail.AccountMismatch}}
 <p class="banner error">
   <strong>This app is not deploying.</strong> Its hosts read releases from

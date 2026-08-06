@@ -469,6 +469,25 @@ func TestCreateApp(t *testing.T) {
 	}
 }
 
+func TestAppTabBar(t *testing.T) {
+	fx := newConsoleFixture(t)
+	c := signInPaul(t, fx)
+	_, home, _ := get(t, c, fx.ts.URL+"/")
+	base := strings.TrimSuffix(home, "/") + "/apps/kass"
+	_, _, body := get(t, c, fx.ts.URL+base)
+	for _, want := range []string{
+		`class="tabs"`,
+		`href="` + base + `"`, `href="` + base + `/releases"`,
+		`href="` + base + `/instances"`, `href="` + base + `/activity"`,
+		`href="` + base + `/settings"`,
+		`aria-current="page">Overview</a>`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("app page missing %q", want)
+		}
+	}
+}
+
 // assertNonMember404 signs bob (no membership in the fixture account) in and
 // asserts the account-scoped path answers him byte-identically to an account
 // that does not exist at all.

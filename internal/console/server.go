@@ -324,6 +324,9 @@ type page struct {
 
 	ActiveNav string // account nav section this page sits in: "apps" | "team" | "settings"
 
+	ActiveTab string // app pages: "overview" | "releases" | "instances" | "activity" | "settings"
+	AppName   string // app pages: the {app} segment, for the tab bar and eyebrow
+
 	SubmittedAddr string // interstitial: the address the user typed
 	KeymailURL    string // interstitial: link to that address's keymail host
 
@@ -1263,10 +1266,12 @@ func (s *Server) accountApp(w http.ResponseWriter, r *http.Request) (addr, raw s
 	return addr, raw, acct, role, app, true
 }
 
-func (s *Server) handleApp(w http.ResponseWriter, r *http.Request) {
+// appPage gates an app page, assembles its platform view, and fills the
+// chrome every app tab shares. Callers add their own tab's data on top.
+func (s *Server) appPage(w http.ResponseWriter, r *http.Request, tab string) (page, *Account, bool) {
 	addr, raw, acct, role, app, ok := s.accountApp(w, r)
 	if !ok {
-		return
+		return page{}, nil, false
 	}
 	// The account manifest is re-attempted on view: minting writes it, but a
 	// bucket hiccup there is deliberately non-fatal, and this is where it gets
@@ -1276,19 +1281,30 @@ func (s *Server) handleApp(w http.ResponseWriter, r *http.Request) {
 	if err != nil || len(views) != 1 {
 		log.Printf("console: assemble %s: %v", app, err)
 		s.renderMessage(w, r, http.StatusInternalServerError, "Error", "Could not read platform state. Please try again.")
-		return
+		return page{}, nil, false
 	}
 	p := s.accountPage(w, r, addr, raw, acct, role)
 	p.Title = app
+	p.AppName = app
+	p.ActiveTab = tab
 	p.ActiveNav = "apps"
 	p.Detail = &views[0]
+	return p, acct, true
+}
+
+func (s *Server) handleApp(w http.ResponseWriter, r *http.Request) {
+	p, acct, ok := s.appPage(w, r, "overview")
+	if !ok {
+		return
+	}
+	app := p.Detail.App
 	versions, err := Versions(s.cfg.Releases, acct.Sqid, app)
 	if err != nil {
 		log.Printf("console: versions %s: %v", app, err)
 		p.FlashErr = "Could not list this app's releases."
 	}
 	p.Versions = versions
-	p.Instances = s.instances.Report(r.Context(), views[0].Routes)
+	p.Instances = s.instances.Report(r.Context(), p.Detail.Routes)
 	// Resources: the app's own instances only. The allowlist is built HERE,
 	// from the routes this account's app owns and nothing else — that slice
 	// is the entire tenant boundary on the metrics read, so it must never be
@@ -1304,9 +1320,9 @@ func (s *Server) handleApp(w http.ResponseWriter, r *http.Request) {
 	// closed: a route stamped with an account the console record disagrees
 	// with (the half-migrated state AccountMismatch describes) yields no
 	// metrics rather than someone else's.
-	hosts := make([]string, 0, len(views[0].Routes))
-	hib := make(map[string]bool, len(views[0].Routes))
-	for _, rt := range views[0].Routes {
+	hosts := make([]string, 0, len(p.Detail.Routes))
+	hib := make(map[string]bool, len(p.Detail.Routes))
+	for _, rt := range p.Detail.Routes {
 		if rt.Account != acct.Sqid {
 			continue
 		}
