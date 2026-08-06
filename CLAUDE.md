@@ -36,8 +36,10 @@ below the API surface.
 
 If a day-to-day task has no API/CLI command, that is a product gap, not a
 license to drop to AWS: plan and build the command (or file the gap) instead
-of working around it. (2026-08-06: an agent couldn't list routes via the CLI
-and went to Systems Manager — the missing command was the bug.)
+of working around it. Box-local-only counts as a gap too. (2026-08-06:
+`carlos instances` lists routes but only by opening the registry DB on local
+disk, so an agent went to Systems Manager to run it — the missing API-backed
+remote form was the bug.)
 
 ## Build & test
 
