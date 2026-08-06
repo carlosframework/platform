@@ -5,6 +5,7 @@ import (
 	"crypto/ed25519"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/cookiejar"
@@ -13,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -242,18 +244,36 @@ func TestConsoleE2E(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Detail page: routes and channels, with the bake approximation labeled.
+	// Overview: the ladder, with channel names and versions on it.
 	status, _, body := get(t, c, fx.u("/apps/kass"))
 	if status != 200 {
 		t.Fatalf("/apps/kass = %d", status)
 	}
-	for _, want := range []string{
-		"Domains", "kass.carlosapp.dev", "docs.kass.carlosapp.dev", "custom",
-		"ready", "v1", "stable", "canary/x", "v2",
-		"bakes until ~", "<td>live</td>", "approximation",
-	} {
+	for _, want := range []string{"v1", "stable", "canary/x", "v2"} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("/apps/kass missing %q in:\n%s", want, body)
+		}
+	}
+
+	// Releases tab: the Channels table, with the bake approximation labeled.
+	status, _, rbody := get(t, c, fx.u("/apps/kass/releases"))
+	if status != 200 {
+		t.Fatalf("/apps/kass/releases = %d", status)
+	}
+	for _, want := range []string{"canary/x", "v2", "bakes until ~", "<td>live</td>", "approximation"} {
+		if !strings.Contains(rbody, want) {
+			t.Fatalf("/apps/kass/releases missing %q in:\n%s", want, rbody)
+		}
+	}
+
+	// Settings tab: the app's domains.
+	status, _, sbody := get(t, c, fx.u("/apps/kass/settings"))
+	if status != 200 {
+		t.Fatalf("/apps/kass/settings = %d", status)
+	}
+	for _, want := range []string{"Domains", "kass.carlosapp.dev", "docs.kass.carlosapp.dev", "custom", "ready"} {
+		if !strings.Contains(sbody, want) {
+			t.Fatalf("/apps/kass/settings missing %q in:\n%s", want, sbody)
 		}
 	}
 
@@ -387,7 +407,7 @@ func TestEmptyStateWelcomesNewUser(t *testing.T) {
 	}
 	for _, want := range []string{
 		"Account created", "Welcome to the CARLOS platform",
-		"bob@keymail.dev", "Create app", `action="` + strings.TrimSuffix(home, "/") + `/apps/new"`,
+		"bob@keymail.dev", "Create app", `href="` + strings.TrimSuffix(home, "/") + `/apps/new"`,
 	} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("empty state missing %q in:\n%s", want, body)
@@ -420,14 +440,23 @@ func TestCreateApp(t *testing.T) {
 	if status != 200 {
 		t.Fatalf("/apps/zephyr = %d", status)
 	}
+	for _, want := range []string{"Created app zephyr", "0 releases"} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("/apps/zephyr missing %q in:\n%s", want, body)
+		}
+	}
+	status, _, rbody := get(t, c, fx.u("/apps/zephyr/releases"))
+	if status != 200 {
+		t.Fatalf("/apps/zephyr/releases = %d", status)
+	}
 	for _, want := range []string{
-		"Created app zephyr", "Nothing shipped yet",
+		"Nothing shipped yet",
 		"carlos ship -app zephyr -version $(git rev-parse --short HEAD) -target linux-arm64",
 		"carlos ship -app zephyr -kind static -version v1",
 		"promoted to channels from this page",
 	} {
-		if !strings.Contains(body, want) {
-			t.Fatalf("/apps/zephyr missing %q in:\n%s", want, body)
+		if !strings.Contains(rbody, want) {
+			t.Fatalf("/apps/zephyr/releases missing %q in:\n%s", want, rbody)
 		}
 	}
 	apps, err := fx.st.AppsIn(OpsAccountID)
@@ -449,10 +478,10 @@ func TestCreateApp(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, name := range []string{"zephyr", "kass", "orphan", "cligranted"} {
-		if status, loc, _ := postForm(t, c, fx.u("/apps/new"), url.Values{"csrf": {csrf}, "name": {name}}); status != http.StatusSeeOther || loc != fx.path("/") {
-			t.Fatalf("claim %s = %d -> %q, want 303 -> the account home", name, status, loc)
+		if status, loc, _ := postForm(t, c, fx.u("/apps/new"), url.Values{"csrf": {csrf}, "name": {name}}); status != http.StatusSeeOther || loc != fx.path("/apps/new") {
+			t.Fatalf("claim %s = %d -> %q, want 303 -> the create form", name, status, loc)
 		}
-		if _, _, body := get(t, c, fx.u("/")); !strings.Contains(body, "That name is taken.") {
+		if _, _, body := get(t, c, fx.u("/apps/new")); !strings.Contains(body, "That name is taken.") {
 			t.Fatalf("claim %s: no taken flash", name)
 		}
 	}
@@ -461,11 +490,240 @@ func TestCreateApp(t *testing.T) {
 	if status, _, _ := postForm(t, c, fx.u("/apps/new"), url.Values{"csrf": {csrf}, "name": {"Bad Name!"}}); status != http.StatusSeeOther {
 		t.Fatalf("invalid name = %d, want redirect with flash", status)
 	}
-	if _, _, body := get(t, c, fx.u("/")); !strings.Contains(body, "Invalid app name") {
+	if _, _, body := get(t, c, fx.u("/apps/new")); !strings.Contains(body, "Invalid app name") {
 		t.Fatal("no invalid-name flash")
 	}
 	if status, _, _ := postForm(t, c, fx.u("/apps/new"), url.Values{"csrf": {"wrong"}, "name": {"fine-name"}}); status != http.StatusForbidden {
 		t.Fatalf("bad csrf claim = %d, want 403", status)
+	}
+}
+
+func TestAppTabBar(t *testing.T) {
+	fx := newConsoleFixture(t)
+	c := signInPaul(t, fx)
+	_, home, _ := get(t, c, fx.ts.URL+"/")
+	base := strings.TrimSuffix(home, "/") + "/apps/kass"
+	_, _, body := get(t, c, fx.ts.URL+base)
+	for _, want := range []string{
+		`class="tabs"`,
+		`href="` + base + `"`, `href="` + base + `/releases"`,
+		`href="` + base + `/instances"`, `href="` + base + `/activity"`,
+		`href="` + base + `/settings"`,
+		`aria-current="page">Overview</a>`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("app page missing %q", want)
+		}
+	}
+}
+
+func TestOverviewIsALadderNotAnEverythingPage(t *testing.T) {
+	fx := newConsoleFixture(t)
+	c := signInPaul(t, fx)
+	_, _, body := get(t, c, fx.u("/apps/kass"))
+	for _, gone := range []string{"<h2>Channels</h2>", "<h2>Releases</h2>", "<h2>Recent activity</h2>", "<h2>Domains</h2>", "<h2>Resources</h2>"} {
+		if strings.Contains(body, gone) {
+			t.Fatalf("overview still renders %q", gone)
+		}
+	}
+	for _, want := range []string{`class="ladder"`, "domain", "release"} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("overview missing %q", want)
+		}
+	}
+	assertNonMember404(t, fx, "/apps/kass")
+}
+
+func TestReleasesTab(t *testing.T) {
+	fx := newConsoleFixture(t)
+	c := signInPaul(t, fx)
+	status, _, body := get(t, c, fx.u("/apps/kass/releases"))
+	if status != 200 {
+		t.Fatalf("GET releases tab = %d", status)
+	}
+	for _, want := range []string{
+		`aria-current="page">Releases</a>`,
+		"<h2>Channels</h2>", "<h2>Canaries</h2>", "<h2>Releases</h2>",
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("releases tab missing %q", want)
+		}
+	}
+	// Every mutation form on the tab carries a back=releases hidden field, so
+	// its redirect returns here rather than to the overview. The fixture's
+	// count of 4 is 2 promote forms (one per version, v1 and v2) + 1 create-
+	// canary form + 1 retire-canary form (canary/x) — the rollback form
+	// contributes 0 because fixture stable is v1 with no history yet.
+	if n := strings.Count(body, `name="back" value="releases"`); n != 4 {
+		t.Fatalf(`releases tab has %d back=releases fields, want exactly 4`, n)
+	}
+	assertNonMember404(t, fx, "/apps/kass/releases")
+}
+
+func TestInstancesTab(t *testing.T) {
+	fx := newConsoleFixture(t)
+	c := signInPaul(t, fx)
+	status, _, body := get(t, c, fx.u("/apps/kass/instances"))
+	if status != 200 {
+		t.Fatalf("GET instances tab = %d", status)
+	}
+	if !strings.Contains(body, `aria-current="page">Instances</a>`) {
+		t.Fatal("tab not active")
+	}
+	assertNonMember404(t, fx, "/apps/kass/instances")
+}
+
+// assertNonMember404 signs bob (no membership in the fixture account) in and
+// asserts the account-scoped path answers him byte-identically to an account
+// that does not exist at all.
+func assertNonMember404(t *testing.T, fx *consoleFixture, sub string) {
+	t.Helper()
+	fx.setUser("bob@keymail.dev")
+	c := newBrowser(t)
+	signUp(t, fx, c, "code-nm-"+t.Name())
+	s1, _, b1 := get(t, c, fx.u(sub))
+	s2, _, b2 := get(t, c, fx.ts.URL+"/a/zzzzzzzz"+sub)
+	if s1 != http.StatusNotFound || s2 != http.StatusNotFound || b1 != b2 {
+		t.Fatalf("non-member leak on %s: member-URL=%d unknown-URL=%d identical=%v", sub, s1, s2, b1 == b2)
+	}
+}
+
+func TestCreateAppPage(t *testing.T) {
+	fx := newConsoleFixture(t)
+	c := signInPaul(t, fx)
+	status, _, body := get(t, c, fx.u("/apps/new"))
+	if status != 200 {
+		t.Fatalf("GET /apps/new = %d", status)
+	}
+	for _, want := range []string{
+		"Create an app", `action="` + fx.path("/apps/new") + `"`,
+		"lowercase letters, digits, and dashes",
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("create-app page missing %q", want)
+		}
+	}
+	// The account home now links here instead of embedding the form.
+	_, _, home := get(t, c, fx.u("/"))
+	if !strings.Contains(home, `/apps/new"`) {
+		t.Fatal("account home does not link to /apps/new")
+	}
+	if strings.Contains(home, `action="`+fx.path("/apps/new")+`"`) {
+		t.Fatal("account home still embeds the create form")
+	}
+	assertNonMember404(t, fx, "/apps/new")
+}
+
+func TestTeamPage(t *testing.T) {
+	fx := newConsoleFixture(t)
+	if err := fx.st.AddMember(OpsAccountID, "kim@keymail.dev", RoleMember, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	tok, err := fx.st.CreateInvite(OpsAccountID, "sam@keymail.dev", "paul@keymail.dev", time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := signInPaul(t, fx)
+	status, _, body := get(t, c, fx.u("/team"))
+	if status != 200 {
+		t.Fatalf("GET /team = %d", status)
+	}
+	for _, want := range []string{
+		"Team", "people who can see and ship",
+		`action="` + fx.path("/invite") + `"`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("team page missing %q", want)
+		}
+	}
+	// The account home no longer carries the member machinery.
+	_, _, home := get(t, c, fx.u("/"))
+	for _, gone := range []string{"Invite a teammate", "Hand over ownership"} {
+		if strings.Contains(home, gone) {
+			t.Fatalf("account home still shows %q", gone)
+		}
+	}
+	assertNonMember404(t, fx, "/team")
+
+	// A non-owner member sees the roster and nothing an owner alone should
+	// hold: no invite form, no member-administration forms, and — the one
+	// that matters — not the pending invite's TOKEN. That token is a bearer
+	// capability (whoever holds it can accept the invite as its addressee),
+	// so PendingInvites must stay behind the role==RoleOwner branch, not just
+	// behind membership.
+	fx.setUser("kim@keymail.dev")
+	member := newBrowser(t)
+	signUp(t, fx, member, "code-kim-team")
+	mStatus, _, mBody := get(t, member, fx.u("/team"))
+	if mStatus != 200 {
+		t.Fatalf("member GET /team = %d", mStatus)
+	}
+	if strings.Contains(mBody, tok) {
+		t.Fatal("member view leaked a pending invite's token")
+	}
+	for _, gone := range []string{"Invite a teammate", "members/remove", "members/transfer"} {
+		if strings.Contains(mBody, gone) {
+			t.Fatalf("member view of /team still shows %q", gone)
+		}
+	}
+}
+
+func TestAccountSettingsPage(t *testing.T) {
+	fx := newConsoleFixture(t)
+	if err := fx.st.AddMember(OpsAccountID, "kim@keymail.dev", RoleMember, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	c := signInPaul(t, fx)
+	status, _, body := get(t, c, fx.u("/settings"))
+	if status != 200 {
+		t.Fatalf("GET /settings = %d", status)
+	}
+	for _, want := range []string{"Account settings", "<h2>Identity</h2>", "Your role"} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("settings page missing %q", want)
+		}
+	}
+	// The fixture account has apps (kass), so no delete form may render —
+	// but the section explains itself instead of vanishing silently.
+	if strings.Contains(body, `action="`+fx.path("/delete")+`"`) {
+		t.Fatal("delete form rendered for an account with apps")
+	}
+	if !strings.Contains(body, "can't be deleted") {
+		t.Fatal("missing the why-not-deletable explanation")
+	}
+	assertNonMember404(t, fx, "/settings")
+
+	// A non-owner member sees the Identity section and nothing of the danger
+	// zone at all — not the heading, not the form, not the explanation. The
+	// section is owner-only display, same as Team's member-administration
+	// forms; the account having apps here is incidental, not the reason.
+	fx.setUser("kim@keymail.dev")
+	member := newBrowser(t)
+	signUp(t, fx, member, "code-kim-settings")
+	mStatus, _, mBody := get(t, member, fx.u("/settings"))
+	if mStatus != 200 {
+		t.Fatalf("member GET /settings = %d", mStatus)
+	}
+	if !strings.Contains(mBody, "<h2>Identity</h2>") {
+		t.Fatal("member view missing the Identity section")
+	}
+	for _, gone := range []string{"Delete this account", `action="` + fx.path("/delete") + `"`} {
+		if strings.Contains(mBody, gone) {
+			t.Fatalf("member view of /settings still shows %q", gone)
+		}
+	}
+}
+
+func TestAppNamedNewIsRefused(t *testing.T) {
+	fx := newConsoleFixture(t)
+	c := signInPaul(t, fx)
+	csrf := sessionToken(t, fx, c)
+	status, loc, _ := postForm(t, c, fx.u("/apps/new"), url.Values{"csrf": {csrf}, "name": {"new"}})
+	if status != http.StatusSeeOther || loc != fx.path("/apps/new") {
+		t.Fatalf("claiming 'new' = %d -> %q, want 303 back to the form", status, loc)
+	}
+	if apps, _ := fx.st.AppsIn(OpsAccountID); slices.Contains(apps, "new") {
+		t.Fatal("reserved name 'new' was claimed")
 	}
 }
 
@@ -474,10 +732,10 @@ func TestPromoteFlow(t *testing.T) {
 	c := signInPaul(t, fx)
 	csrf := sessionToken(t, fx, c)
 
-	// The app page offers promote forms per shipped version.
-	_, _, body := get(t, c, fx.u("/apps/kass"))
+	// The releases tab offers promote forms per shipped version.
+	_, _, body := get(t, c, fx.u("/apps/kass/releases"))
 	if !strings.Contains(body, `action="/a/bab/apps/kass/promote"`) {
-		t.Fatal("no promote form on the app page")
+		t.Fatal("no promote form on the releases tab")
 	}
 	if strings.Contains(body, "Promotions disabled") {
 		t.Fatal("keyed fixture rendered the disabled note")
@@ -569,7 +827,7 @@ func TestRollbackFlow(t *testing.T) {
 
 	// Fixture stable is v1 with no history: no rollback button for it (nor
 	// for the single-promote canary), and a forced POST politely refuses.
-	_, _, body := get(t, c, fx.u("/apps/kass"))
+	_, _, body := get(t, c, fx.u("/apps/kass/releases"))
 	if strings.Contains(body, `name="channel" value="stable"`) || strings.Contains(body, `name="channel" value="canary/x"`) {
 		t.Fatal("rollback button rendered for a channel with no history")
 	}
@@ -583,7 +841,7 @@ func TestRollbackFlow(t *testing.T) {
 	// primitive rather than promoted through the console, because this test is
 	// about rollback and the ladder has its own (TestLadderRefusesASkip).
 	seedChannel(t, fx, "kass", "stable", "v2")
-	if _, _, body := get(t, c, fx.u("/apps/kass")); !strings.Contains(body, `name="channel" value="stable"`) {
+	if _, _, body := get(t, c, fx.u("/apps/kass/releases")); !strings.Contains(body, `name="channel" value="stable"`) {
 		t.Fatal("no rollback button after stable gained history")
 	}
 	status, loc, _ := postForm(t, c, fx.u("/apps/kass/rollback"),
@@ -597,6 +855,15 @@ func TestRollbackFlow(t *testing.T) {
 	}
 	if _, _, body := get(t, c, fx.u("/apps/kass")); !strings.Contains(body, "Rolled back stable to v1.") {
 		t.Fatal("no rollback flash")
+	}
+
+	// Same happy path, but posted from the releases tab (back=releases): the
+	// redirect must land back on the tab, not the app page. stable is v1 with
+	// v2 in history after the rollback above, so a second rollback is valid.
+	status, loc, _ = postForm(t, c, fx.u("/apps/kass/rollback"),
+		url.Values{"csrf": {csrf}, "channel": {"stable"}, "back": {"releases"}})
+	if status != http.StatusSeeOther || loc != fx.path("/apps/kass/releases") {
+		t.Fatalf("rollback with back=releases = %d -> %q, want %q", status, loc, fx.path("/apps/kass/releases"))
 	}
 }
 
@@ -617,14 +884,14 @@ func TestCanaryFlow(t *testing.T) {
 	c := signInPaul(t, fx)
 	csrf := sessionToken(t, fx, c)
 
-	// The app page: create form, and the fixture canary listed hostless.
-	_, _, body := get(t, c, fx.u("/apps/kass"))
+	// The releases tab: create form, and the fixture canary listed hostless.
+	_, _, body := get(t, c, fx.u("/apps/kass/releases"))
 	for _, want := range []string{
 		`action="/a/bab/apps/kass/canary"`, `action="/a/bab/apps/kass/canary/retire"`,
 		"canary/x", "no host yet", "Create canary",
 	} {
 		if !strings.Contains(body, want) {
-			t.Fatalf("/apps/kass missing %q in:\n%s", want, body)
+			t.Fatalf("/apps/kass/releases missing %q in:\n%s", want, body)
 		}
 	}
 
@@ -787,9 +1054,9 @@ func TestAppPageInstances(t *testing.T) {
 	fx := newConsoleFixture(t)
 	c := signInPaul(t, fx)
 
-	// Before any reporting route exists: no Instances section — the page is
+	// Before any reporting route exists: no Instances section — the tab is
 	// exactly the route-level view.
-	if _, _, body := get(t, c, fx.u("/apps/kass")); strings.Contains(body, "<h2>Instances</h2>") {
+	if _, _, body := get(t, c, fx.u("/apps/kass/instances")); strings.Contains(body, "<h2>Instances</h2>") {
 		t.Fatal("Instances section rendered with nothing reporting")
 	}
 
@@ -797,26 +1064,31 @@ func TestAppPageInstances(t *testing.T) {
 	app := newInstanceApp(t, kassReport)
 	fx.addRoute(t, registry.Route{Host: app.host(t), Kind: "instance",
 		Status: "ready", App: "kass"})
-	_, _, body := get(t, c, fx.u("/apps/kass"))
+	_, _, body := get(t, c, fx.u("/apps/kass/instances"))
 	for _, want := range []string{
 		"<h2>Instances</h2>", "reports 3 internal instances",
 		"riders-2026", "spring-camp", "trial-run",
 		"eu-west-1", "archived", "read-only since June",
 	} {
 		if !strings.Contains(body, want) {
-			t.Fatalf("/apps/kass missing %q in:\n%s", want, body)
+			t.Fatalf("/apps/kass/instances missing %q in:\n%s", want, body)
 		}
 	}
 }
 
+// TestRecentActivity pins the activity tab against real, console-driven
+// events (not synthetic RecordEvent calls) — TestActivityTab only checks the
+// tab's chrome, so this is where seeded rows actually render. It also pins
+// activityCap=50: past the cap, the oldest rows fall off and the newest 50
+// (and no more) are what's on the page.
 func TestRecentActivity(t *testing.T) {
 	fx := newConsoleFixture(t)
 	c := signInPaul(t, fx)
 	csrf := sessionToken(t, fx, c)
 
-	// Fresh app page: no activity yet.
-	if _, _, body := get(t, c, fx.u("/apps/kass")); strings.Contains(body, "Recent activity") {
-		t.Fatal("activity section rendered before any action")
+	// Fresh activity tab: no activity yet.
+	if _, _, body := get(t, c, fx.u("/apps/kass/activity")); !strings.Contains(body, "Nothing yet") {
+		t.Fatal("activity tab did not show its empty state before any action")
 	}
 
 	// A promotion the ladder allows (a fresh build entering at edge), and a
@@ -832,9 +1104,9 @@ func TestRecentActivity(t *testing.T) {
 	postForm(t, c, fx.u("/apps/kass/canary/retire"),
 		url.Values{"csrf": {csrf}, "name": {"rc"}})
 
-	_, _, body := get(t, c, fx.u("/apps/kass"))
+	_, _, body := get(t, c, fx.u("/apps/kass/activity"))
 	for _, want := range []string{
-		"Recent activity", "paul@keymail.dev",
+		"paul@keymail.dev",
 		"promoted v3 to edge", "rolled back stable to v1",
 		"created canary rc at v1", "retired canary rc",
 		"CLI promotions don",
@@ -847,6 +1119,66 @@ func TestRecentActivity(t *testing.T) {
 	if strings.Index(body, "retired canary rc") > strings.Index(body, "promoted v3 to edge") {
 		t.Fatal("activity is not newest-first")
 	}
+
+	// Push the account's own event count well past the cap. The 4 real
+	// actions above are now the oldest rows in the account, so this also
+	// exercises them falling off — not just synthetic filler.
+	for i := 0; i < 60; i++ {
+		if err := fx.st.RecordEvent(OpsAccountID, "kass", "paul@keymail.dev",
+			"marker", fmt.Sprintf("cap-marker-%03d", i), time.Now()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_, _, capped := get(t, c, fx.u("/apps/kass/activity"))
+	if n := strings.Count(capped, "cap-marker-"); n != 50 {
+		t.Fatalf("activity tab rendered %d rows past the cap, want exactly 50 (activityCap)", n)
+	}
+	if !strings.Contains(capped, "cap-marker-059") {
+		t.Fatal("newest event fell off the capped activity tab")
+	}
+	if strings.Contains(capped, "cap-marker-000") || strings.Contains(capped, "promoted v3 to edge") {
+		t.Fatal("activity tab kept rows older than its 50-row cap should allow")
+	}
+}
+
+func TestActivityTab(t *testing.T) {
+	fx := newConsoleFixture(t)
+	c := signInPaul(t, fx)
+	status, _, body := get(t, c, fx.u("/apps/kass/activity"))
+	if status != 200 {
+		t.Fatalf("GET activity tab = %d", status)
+	}
+	for _, want := range []string{`aria-current="page">Activity</a>`, "CLI promotions don"} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("activity tab missing %q", want)
+		}
+	}
+	assertNonMember404(t, fx, "/apps/kass/activity")
+}
+
+// NOTE: Assemble groups routes by app NAME with no account filter (view.go),
+// so two accounts that happen to own an app of the same name share routes
+// here — rival-account hosts render in this tab's Domains table, and the
+// same leak reaches the overview tab's ladder. PRE-EXISTING, gated (the app
+// page's session → membership → HasAppIn 404 runs before Assemble, so this
+// is not a non-member leak), and neither introduced nor fixed by this task —
+// fixing it there would also decide what the half-migrated AccountMismatch
+// banner shows, a separate call. Source fix: view.go:294-308.
+func TestAppSettingsTab(t *testing.T) {
+	fx := newConsoleFixture(t)
+	c := signInPaul(t, fx)
+	status, _, body := get(t, c, fx.u("/apps/kass/settings"))
+	if status != 200 {
+		t.Fatalf("GET app settings = %d", status)
+	}
+	for _, want := range []string{
+		`aria-current="page">Settings</a>`, "<h2>Identity</h2>", "Domains &amp; TLS",
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("app settings missing %q", want)
+		}
+	}
+	assertNonMember404(t, fx, "/apps/kass/settings")
 }
 
 func TestPromotionsDisabledWithoutKey(t *testing.T) {
@@ -859,11 +1191,12 @@ func TestPromotionsDisabledWithoutKey(t *testing.T) {
 		t.Fatal("keyless console is missing the disabled note")
 	}
 	// The Domains section is a read — keyless (read-only) mode still renders it.
-	if !strings.Contains(body, "Domains") || !strings.Contains(body, "kass.carlosapp.dev") {
+	if _, _, sbody := get(t, c, fx.u("/apps/kass/settings")); !strings.Contains(sbody, "Domains") || !strings.Contains(sbody, "kass.carlosapp.dev") {
 		t.Fatal("keyless console is missing the Domains section")
 	}
-	if strings.Contains(body, `action="/a/bab/apps/kass/promote"`) || strings.Contains(body, `action="/a/bab/apps/kass/rollback"`) ||
-		strings.Contains(body, `action="/a/bab/apps/kass/canary"`) || strings.Contains(body, `action="/a/bab/apps/kass/canary/retire"`) {
+	_, _, rbody := get(t, c, fx.u("/apps/kass/releases"))
+	if strings.Contains(rbody, `action="/a/bab/apps/kass/promote"`) || strings.Contains(rbody, `action="/a/bab/apps/kass/rollback"`) ||
+		strings.Contains(rbody, `action="/a/bab/apps/kass/canary"`) || strings.Contains(rbody, `action="/a/bab/apps/kass/canary/retire"`) {
 		t.Fatal("keyless console rendered mutation forms")
 	}
 	if status, _, _ := postForm(t, c, fx.u("/apps/kass/promote"),
@@ -1039,7 +1372,7 @@ func TestAppPageRendersDomains(t *testing.T) {
 	fx.addRoute(t, registry.Route{Host: "kass.bab.carlosapp.dev", Kind: "instance",
 		Status: "ready", App: "kass", Platform: true, DNSStatus: "pointing", Account: "paul@keymail.dev"})
 	c := signInPaul(t, fx)
-	_, _, body := get(t, c, fx.u("/apps/kass"))
+	_, _, body := get(t, c, fx.u("/apps/kass/settings"))
 	for _, want := range []string{
 		"Domains", "kass.bab.carlosapp.dev", "platform", "pointing",
 		"kass.carlosapp.dev", "custom", "—",
@@ -1047,7 +1380,7 @@ func TestAppPageRendersDomains(t *testing.T) {
 		"Checks run every few minutes.",
 	} {
 		if !strings.Contains(body, want) {
-			t.Fatalf("/apps/kass missing %q in:\n%s", want, body)
+			t.Fatalf("/apps/kass/settings missing %q in:\n%s", want, body)
 		}
 	}
 }
@@ -1397,9 +1730,9 @@ func TestAppPageOwnerMetricsBoundary(t *testing.T) {
 	}
 
 	c := signInPaul(t, fx)
-	status, _, body := get(t, c, fx.u("/apps/kass"))
+	status, _, body := get(t, c, fx.u("/apps/kass/instances"))
 	if status != http.StatusOK {
-		t.Fatalf("/apps/kass = %d, want 200: %s", status, body)
+		t.Fatalf("/apps/kass/instances = %d, want 200: %s", status, body)
 	}
 	for _, want := range []string{
 		"Resources", "owned.example.com", "11%", "1.0 KB",
@@ -1423,19 +1756,27 @@ func TestAppPageOwnerMetricsBoundary(t *testing.T) {
 }
 
 // TestAppPageSurvivesMetricsFailure: metrics are decoration. A bucket that
-// fails every read must still leave the owner a fully rendered app page.
+// fails every read must still leave the owner a fully rendered instances tab
+// — the only tab that reads metrics now that the overview doesn't.
 func TestAppPageSurvivesMetricsFailure(t *testing.T) {
 	fx := newConsoleFixture(t)
 	fx.addRoute(t, registry.Route{Host: "owned.example.com", Kind: "instance",
 		Status: "ready", App: "kass", Backing: registry.BackingUnit})
 	fx.srv.cfg.Releases = failingListStore{fx.rel}
 	c := signInPaul(t, fx)
-	status, _, body := get(t, c, fx.u("/apps/kass"))
+	status, _, body := get(t, c, fx.u("/apps/kass/instances"))
 	if status != http.StatusOK {
-		t.Fatalf("/apps/kass with a broken metrics read = %d, want 200: %s", status, body)
+		t.Fatalf("/apps/kass/instances with a broken metrics read = %d, want 200: %s", status, body)
 	}
-	if !strings.Contains(body, "Domains") {
-		t.Fatalf("app page did not render its normal sections: %s", body)
+	if !strings.Contains(body, `aria-current="page">Instances</a>`) {
+		t.Fatalf("instances tab did not render its normal chrome: %s", body)
+	}
+	// Content, not just chrome: with the metrics read failing closed
+	// (appResourceMetrics returns nil) and the fixture route unreachable
+	// (Instances.Reporting false), the tab's real nil-metrics empty state
+	// is what a reader sees — not a partially-rendered page.
+	if !strings.Contains(body, "Nothing to show yet") {
+		t.Fatalf("instances tab did not render its nil-metrics empty state: %s", body)
 	}
 }
 
@@ -1486,9 +1827,9 @@ func TestAppPageOwnerMetricsCrossAccountAppName(t *testing.T) {
 	}
 
 	c := signInPaul(t, fx)
-	status, _, body := get(t, c, fx.u("/apps/kass"))
+	status, _, body := get(t, c, fx.u("/apps/kass/instances"))
 	if status != http.StatusOK {
-		t.Fatalf("/apps/kass = %d, want 200", status)
+		t.Fatalf("/apps/kass/instances = %d, want 200", status)
 	}
 	if !strings.Contains(body, "11%") {
 		t.Fatalf("own instance's metrics missing in:\n%s", body)
@@ -1501,12 +1842,10 @@ func TestAppPageOwnerMetricsCrossAccountAppName(t *testing.T) {
 	}
 	// And the other account's host is not in the Resources section at all.
 	//
-	// NOTE: the assertion is scoped to Resources on purpose. Assemble groups
-	// routes by app NAME with no account filter (view.go), so rival's host
-	// already renders in this page's Domains/ladder tables — a PRE-EXISTING
-	// cross-account leak this task neither introduces nor fixes (fixing it
-	// there would also decide what the half-migrated AccountMismatch banner
-	// shows, which is a separate call). See the task report.
+	// NOTE: the assertion is scoped to Resources on purpose — this is the
+	// /instances tab, which renders neither Domains nor the ladder, so
+	// rival's host has nowhere else on THIS page to leak. It still leaks
+	// on the settings and overview tabs; see the NOTE above TestAppSettingsTab.
 	if res := resourcesSection(t, body); strings.Contains(res, "rival.example.com") {
 		t.Fatalf("Resources section leaked another account's host:\n%s", res)
 	}
@@ -1519,7 +1858,7 @@ func resourcesSection(t *testing.T, body string) string {
 	if i < 0 {
 		t.Fatalf("no Resources section in:\n%s", body)
 	}
-	j := strings.Index(body[i:], "<h2>Channels</h2>")
+	j := strings.Index(body[i:], "</main>")
 	if j < 0 {
 		t.Fatalf("Resources section never ended:\n%s", body[i:])
 	}
@@ -1550,9 +1889,9 @@ func TestAppPageOwnerMetricsStaleBoxIsNotCurrent(t *testing.T) {
 	}
 
 	c := signInPaul(t, fx)
-	status, _, body := get(t, c, fx.u("/apps/kass"))
+	status, _, body := get(t, c, fx.u("/apps/kass/instances"))
 	if status != http.StatusOK {
-		t.Fatalf("/apps/kass = %d, want 200", status)
+		t.Fatalf("/apps/kass/instances = %d, want 200", status)
 	}
 	if !strings.Contains(body, "asleep — no recent readings") {
 		t.Fatalf("stale box did not render as no-recent-readings:\n%s", resourcesSection(t, body))

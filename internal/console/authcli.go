@@ -205,7 +205,10 @@ func (s *Server) registerCLIRoutes() {
 	s.mux.HandleFunc("POST /auth/cli/poll", s.handleCLIPoll)
 	s.mux.HandleFunc("GET /auth/cli", s.handleCLIApprovePage)
 	s.mux.HandleFunc("POST /auth/cli/approve", s.handleCLIApprove)
-	s.mux.HandleFunc("GET /auth/cli/tokens", s.handleCLITokens)
+	s.mux.HandleFunc("GET /settings", s.handleCLITokens)
+	s.mux.HandleFunc("GET /auth/cli/tokens", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "/settings", http.StatusSeeOther)
+	})
 	s.mux.HandleFunc("POST /auth/cli/tokens/revoke", s.handleCLITokenRevoke)
 	s.mux.HandleFunc("GET /auth/cli/whoami", s.handleCLIWhoami)
 	s.mux.HandleFunc("POST /auth/cli/revoke", s.handleCLIRevoke)
@@ -528,7 +531,7 @@ func (s *Server) notifyCLIIssued(address, rawToken string) {
 			fmt.Sprint(int(CLITokenTTL/(24*time.Hour)))+" days.\n\n"+
 			"If that was you running `carlos auth login`, nothing to do.\n\n"+
 			"If it was NOT you — if you clicked a link somebody sent you — revoke it now:\n\n"+
-			s.cfg.Origin+"/auth/cli/tokens\n"); err != nil {
+			s.cfg.Origin+"/settings\n"); err != nil {
 		log.Printf("console: could not notify %s of a CLI token issue: %v", address, err)
 	}
 }
@@ -696,10 +699,10 @@ func (s *Server) handleCLITokens(w http.ResponseWriter, r *http.Request) {
 		s.renderMessage(w, r, http.StatusInternalServerError, "Error", "Could not read your terminals. Please try again.")
 		return
 	}
-	p := cliPage{page: page{Title: "Command-line access", Address: addr, CSRF: raw},
+	p := cliPage{page: page{Title: "Your settings", Address: addr, CSRF: raw},
 		Tokens: toks, Console: s.cfg.Origin, Days: int(CLITokenTTL / (24 * time.Hour))}
 	p.Flash, p.FlashErr = s.takeFlash(w, r)
-	s.renderCLI(w, http.StatusOK, "cli_tokens", p)
+	s.renderCLI(w, http.StatusOK, "settings", p)
 }
 
 func (s *Server) handleCLITokenRevoke(w http.ResponseWriter, r *http.Request) {
@@ -726,7 +729,7 @@ func (s *Server) handleCLITokenRevoke(w http.ResponseWriter, r *http.Request) {
 	} else {
 		s.setFlash(w, "ok", "Revoked — that terminal can no longer act as you.")
 	}
-	http.Redirect(w, r, "/auth/cli/tokens", http.StatusSeeOther)
+	http.Redirect(w, r, "/settings", http.StatusSeeOther)
 }
 
 // handleCLIWhoami answers `carlos auth whoami`: who this token speaks as, and

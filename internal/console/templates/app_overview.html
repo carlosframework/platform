@@ -1,0 +1,25 @@
+{{define "app_overview"}}{{template "top" .}}
+{{if .Flash}}<p class="banner">{{.Flash}}</p>{{end}}
+{{if .FlashErr}}<p class="banner error">{{.FlashErr}}</p>{{end}}
+{{template "appnav" .}}
+{{if .Detail.AccountMismatch}}
+<p class="banner error">
+  <strong>This app is not deploying.</strong> Its hosts read releases from
+  account <code>{{.Detail.RouteAccount}}</code>, but this page writes them to
+  <code>{{.Account.Sqid}}</code> — so a promote here succeeds and reaches
+  nothing. Its bucket objects were moved without the console's own record
+  following. On the console's box, run:
+  <br><code>console migrate-app -app {{.Detail.App}} -to {{.Detail.RouteAccount}}</code>
+  <br><span class="small">If it is the routes that are in the wrong account,
+  move those back instead — whichever of the two is right, they have to
+  agree.</span>
+</p>
+{{end}}
+{{template "ladder" .}}
+<p class="small">
+  <a href="{{.Nav}}/apps/{{.AppName}}/settings">{{len .Detail.Domains}} domain{{if ne (len .Detail.Domains) 1}}s{{end}}</a>
+  {{if and .Instances .Instances.Reporting}} · <a href="{{.Nav}}/apps/{{.AppName}}/instances">{{len .Instances.Instances}} instance{{if ne (len .Instances.Instances) 1}}s{{end}} reporting</a>{{end}}
+  · <a href="{{.Nav}}/apps/{{.AppName}}/releases">{{len .Versions}} release{{if ne (len .Versions) 1}}s{{end}}</a>
+</p>
+{{if not .CanPromote}}<p class="small">Promotions disabled: no signing key on this host.</p>{{end}}
+{{template "bottom" .}}{{end}}

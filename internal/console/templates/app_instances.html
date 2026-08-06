@@ -1,0 +1,59 @@
+{{define "app_instances"}}{{template "top" .}}
+{{if .Flash}}<p class="banner">{{.Flash}}</p>{{end}}
+{{if .FlashErr}}<p class="banner error">{{.FlashErr}}</p>{{end}}
+{{template "appnav" .}}
+
+{{if and .Instances .Instances.Reporting}}
+<h2>Instances</h2>
+<p class="small">This app reports {{len .Instances.Instances}} internal instance{{if ne (len .Instances.Instances) 1}}s{{end}} (via <code>/.carlos/instances</code> on <code>{{.Instances.Host}}</code>).</p>
+{{if .Instances.Instances}}
+<div class="tablewrap">
+<table>
+  <tr><th>Slug</th><th>Status</th><th>Region</th><th>Detail</th></tr>
+  {{range .Instances.Instances}}
+  <tr>
+    <td><code>{{.Slug}}</code></td>
+    <td>{{if .Status}}{{.Status}}{{else}}—{{end}}</td>
+    <td>{{if .Region}}{{.Region}}{{else}}—{{end}}</td>
+    <td>{{if .Detail}}{{.Detail}}{{else}}—{{end}}</td>
+  </tr>
+  {{end}}
+</table>
+</div>
+{{end}}
+{{end}}
+
+{{if .AppMetrics}}
+<h2>Resources</h2>
+<p class="small">CPU and memory for each of this app&#39;s instances, measured on the box it runs on. Sparklines cover the last 48 hours; the memory line is drawn against that instance&#39;s own peak, and the number beside it is the current figure.</p>
+{{range .AppMetrics}}
+{{if .Reporting}}
+<p class="small"><code>{{.Host}}</code></p>
+<section class="tiles" aria-label="{{.Host}} resources">
+  <div class="tile">
+    <h2>CPU</h2>
+    <p class="tile-value">{{pct .CPUFrac}}</p>
+    <svg viewBox="0 0 240 40"><polyline fill="none" stroke="currentColor" points="{{.SparkCPU}}"/></svg>
+  </div>
+  <div class="tile">
+    <h2>Memory</h2>
+    <p class="tile-value">{{bytesOrDash .MemBytes}}</p>
+    <svg viewBox="0 0 240 40"><polyline fill="none" stroke="currentColor" points="{{.SparkMem}}"/></svg>
+  </div>
+</section>
+{{else}}
+{{if .Hibernate}}
+<p class="small"><code>{{.Host}}</code> — asleep — no recent readings</p>
+{{else}}
+<p class="small"><code>{{.Host}}</code> — no per-instance readings</p>
+{{end}}
+{{end}}
+{{end}}
+{{end}}
+
+{{if and (or (not .Instances) (not .Instances.Reporting)) (not .AppMetrics)}}
+<p class="small">Nothing to show yet — instances appear when the app serves
+<code>/.carlos/instances</code>, and resource readings when it runs on a
+reporting box.</p>
+{{end}}
+{{template "bottom" .}}{{end}}

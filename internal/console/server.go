@@ -252,8 +252,18 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	// Account-scoped and explicit: /a/<sqid>/apps/<app> rather than
 	// account-by-session, so a link a teammate opens lands where you meant.
 	s.mux.HandleFunc("GET /a/{sqid}/{$}", s.handleAccountHome)
+	s.mux.HandleFunc("GET /a/{sqid}/team", s.handleTeam)
+	s.mux.HandleFunc("GET /a/{sqid}/settings", s.handleAccountSettings)
+	// Go 1.22's mux prefers this literal over apps/{app} below — exactly why
+	// "new" must be a reserved app name (claimApp): an app so named could
+	// never be viewed.
+	s.mux.HandleFunc("GET /a/{sqid}/apps/new", s.handleNewAppForm)
 	s.mux.HandleFunc("POST /a/{sqid}/apps/new", s.handleNewApp)
 	s.mux.HandleFunc("GET /a/{sqid}/apps/{app}", s.handleApp)
+	s.mux.HandleFunc("GET /a/{sqid}/apps/{app}/releases", s.handleAppReleases)
+	s.mux.HandleFunc("GET /a/{sqid}/apps/{app}/instances", s.handleAppInstances)
+	s.mux.HandleFunc("GET /a/{sqid}/apps/{app}/activity", s.handleAppActivity)
+	s.mux.HandleFunc("GET /a/{sqid}/apps/{app}/settings", s.handleAppSettings)
 	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/promote", s.handlePromote)
 	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/rollback", s.handleRollback)
 	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/production", s.handleProduction)
@@ -316,6 +326,11 @@ type page struct {
 	Error   string
 	Welcome bool // one-shot "account created" banner
 
+	ActiveNav string // account nav section this page sits in: "apps" | "team" | "settings"
+
+	ActiveTab string // app pages: "overview" | "releases" | "instances" | "activity" | "settings"
+	AppName   string // app pages: the {app} segment, for the tab bar and eyebrow
+
 	SubmittedAddr string // interstitial: the address the user typed
 	KeymailURL    string // interstitial: link to that address's keymail host
 
@@ -337,8 +352,9 @@ type page struct {
 	Base     string    // "/a/<sqid>" — what every form on the page posts under
 	Nav      string    // "/a/<name-or-sqid>" — what LINKS use; forms keep posting to Base
 	Accounts []Account // the switcher: every account the viewer belongs to
-	Members  []Account // account home: memberships (Name carries the address)
-	Invites  []Invite  // account home, owners only: pending invitations
+	Members  []Account // team page: memberships (Name carries the address)
+	Invites  []Invite  // team page, owners only: pending invitations
+	HasApps  bool      // account settings: an account with apps cannot be deleted
 
 	// The Trash (ownership.go): the account's deleted-but-restorable apps on
 	// /a/{sqid}/trash, and the count the account home links with. Zero hides
@@ -759,7 +775,7 @@ func (s *Server) handleInvite(w http.ResponseWriter, r *http.Request) {
 	}
 	back := func(kind, msg string) {
 		s.setFlash(w, kind, msg)
-		http.Redirect(w, r, "/a/"+url.PathEscape(acct.Sqid)+"/", http.StatusSeeOther)
+		http.Redirect(w, r, "/a/"+url.PathEscape(acct.Sqid)+"/team", http.StatusSeeOther)
 	}
 	to := strings.ToLower(strings.TrimSpace(r.FormValue("address")))
 	if !ValidAddress(to) {
@@ -828,7 +844,7 @@ func (s *Server) handleRevokeInvite(w http.ResponseWriter, r *http.Request) {
 			break
 		}
 	}
-	http.Redirect(w, r, "/a/"+url.PathEscape(acct.Sqid)+"/", http.StatusSeeOther)
+	http.Redirect(w, r, "/a/"+url.PathEscape(acct.Sqid)+"/team", http.StatusSeeOther)
 }
 
 // handleAcceptInvite consumes an invite link. It requires a session as the
@@ -1116,8 +1132,8 @@ func (s *Server) handleFleetMetrics(w http.ResponseWriter, r *http.Request) {
 
 // ---- app pages --------------------------------------------------------------
 
-// handleAccountHome is the account's app list, its switcher, its members and
-// its pending invitations — the page /​ lands you on.
+// handleAccountHome is the account's app list and switcher — the page /
+// lands you on. Members and pending invitations live on /team (handleTeam).
 func (s *Server) handleAccountHome(w http.ResponseWriter, r *http.Request) {
 	addr, raw, acct, role, ok := s.account(w, r)
 	if !ok {
@@ -1125,6 +1141,7 @@ func (s *Server) handleAccountHome(w http.ResponseWriter, r *http.Request) {
 	}
 	p := s.accountPage(w, r, addr, raw, acct, role)
 	p.Title = acct.Name
+	p.ActiveNav = "apps"
 	if c, err := r.Cookie(welcomeCookie); err == nil && c.Value == "1" {
 		p.Welcome = true
 		s.clearCookie(w, welcomeCookie)
@@ -1145,13 +1162,30 @@ func (s *Server) handleAccountHome(w http.ResponseWriter, r *http.Request) {
 			p.Apps = append(p.Apps, summarize(v))
 		}
 	}
-	// The Trash link, and only when there is something in it. Best-effort like
-	// the members and invites reads below: a failed count costs a link, never
-	// the page.
+	// The Trash link, and only when there is something in it. Best-effort: a
+	// failed count costs a link, never the page.
 	if trashed, err := s.store.TrashedAppsIn(acct.ID); err != nil {
 		log.Printf("console: trashed apps: %v", err)
 	} else {
 		p.TrashN = len(trashed)
+	}
+	s.render(w, http.StatusOK, "apps", p)
+}
+
+// handleTeam lists the account's members and, for owners, the invite
+// machinery. The mutations it hosts all POST to their existing paths.
+func (s *Server) handleTeam(w http.ResponseWriter, r *http.Request) {
+	addr, raw, acct, role, ok := s.account(w, r)
+	if !ok {
+		return
+	}
+	p := s.accountPage(w, r, addr, raw, acct, role)
+	p.Title = "Team"
+	p.ActiveNav = "team"
+	if members, err := s.store.Members(acct.ID); err != nil {
+		log.Printf("console: members: %v", err)
+	} else {
+		p.Members = members
 	}
 	if role == RoleOwner {
 		if invites, err := s.store.PendingInvites(acct.ID); err != nil {
@@ -1160,12 +1194,26 @@ func (s *Server) handleAccountHome(w http.ResponseWriter, r *http.Request) {
 			p.Invites = invites
 		}
 	}
-	if members, err := s.store.Members(acct.ID); err != nil {
-		log.Printf("console: members: %v", err)
-	} else {
-		p.Members = members
+	s.render(w, http.StatusOK, "team", p)
+}
+
+// handleAccountSettings is the account itself — identity, and its end.
+// Deletion stays owner-only and zero-apps-only; the POST is unchanged.
+func (s *Server) handleAccountSettings(w http.ResponseWriter, r *http.Request) {
+	addr, raw, acct, role, ok := s.account(w, r)
+	if !ok {
+		return
 	}
-	s.render(w, http.StatusOK, "apps", p)
+	p := s.accountPage(w, r, addr, raw, acct, role)
+	p.Title = "Account settings"
+	p.ActiveNav = "settings"
+	n, err := s.store.AppCount(acct.ID)
+	if err != nil {
+		s.renderMessage(w, r, http.StatusInternalServerError, "Error", "Could not read your apps. Please try again.")
+		return
+	}
+	p.HasApps = n > 0
+	s.render(w, http.StatusOK, "account_settings", p)
 }
 
 // accountPage fills the chrome every account-scoped page shares — the
@@ -1222,10 +1270,12 @@ func (s *Server) accountApp(w http.ResponseWriter, r *http.Request) (addr, raw s
 	return addr, raw, acct, role, app, true
 }
 
-func (s *Server) handleApp(w http.ResponseWriter, r *http.Request) {
+// appPage gates an app page, assembles its platform view, and fills the
+// chrome every app tab shares. Callers add their own tab's data on top.
+func (s *Server) appPage(w http.ResponseWriter, r *http.Request, tab string) (page, *Account, bool) {
 	addr, raw, acct, role, app, ok := s.accountApp(w, r)
 	if !ok {
-		return
+		return page{}, nil, false
 	}
 	// The account manifest is re-attempted on view: minting writes it, but a
 	// bucket hiccup there is deliberately non-fatal, and this is where it gets
@@ -1235,60 +1285,123 @@ func (s *Server) handleApp(w http.ResponseWriter, r *http.Request) {
 	if err != nil || len(views) != 1 {
 		log.Printf("console: assemble %s: %v", app, err)
 		s.renderMessage(w, r, http.StatusInternalServerError, "Error", "Could not read platform state. Please try again.")
-		return
+		return page{}, nil, false
 	}
 	p := s.accountPage(w, r, addr, raw, acct, role)
 	p.Title = app
+	p.AppName = app
+	p.ActiveTab = tab
+	p.ActiveNav = "apps"
 	p.Detail = &views[0]
-	versions, err := Versions(s.cfg.Releases, acct.Sqid, app)
-	if err != nil {
-		log.Printf("console: versions %s: %v", app, err)
-		p.FlashErr = "Could not list this app's releases."
-	}
-	p.Versions = versions
-	p.Instances = s.instances.Report(r.Context(), views[0].Routes)
-	// Resources: the app's own instances only. The allowlist is built HERE,
-	// from the routes this account's app owns and nothing else — that slice
-	// is the entire tenant boundary on the metrics read, so it must never be
-	// widened to "all routes" or taken from the request. A failed sweep
-	// costs the section, never the page.
-	//
-	// The account comparison is load-bearing and not redundant with the
-	// accountApp gate above: Assemble groups routes by app NAME, and app
-	// names are unique per ACCOUNT, not globally (Store.AppAccounts) — two
-	// accounts may each own an app called "api", and both accounts' routes
-	// arrive in this one AppView. Comparing each route's own account is what
-	// keeps one tenant's cgroup readings off the other's page. It fails
-	// closed: a route stamped with an account the console record disagrees
-	// with (the half-migrated state AccountMismatch describes) yields no
-	// metrics rather than someone else's.
-	hosts := make([]string, 0, len(views[0].Routes))
-	hib := make(map[string]bool, len(views[0].Routes))
-	for _, rt := range views[0].Routes {
+	return p, acct, true
+}
+
+// appResourceMetrics sweeps the app's own instances only. The allowlist is
+// built HERE, from the routes this account's app owns and nothing else —
+// that slice is the entire tenant boundary on the metrics read, so it must
+// never be widened to "all routes" or taken from the request. A failed
+// sweep costs the section, never the page.
+//
+// The account comparison is load-bearing and not redundant with the
+// accountApp gate above: Assemble groups routes by app NAME, and app
+// names are unique per ACCOUNT, not globally (Store.AppAccounts) — two
+// accounts may each own an app called "api", and both accounts' routes
+// arrive in this one AppView. Comparing each route's own account is what
+// keeps one tenant's cgroup readings off the other's page. It fails
+// closed: a route stamped with an account the console record disagrees
+// with (the half-migrated state AccountMismatch describes) yields no
+// metrics rather than someone else's.
+func (s *Server) appResourceMetrics(ctx context.Context, view *AppView, acct *Account) []InstanceMetrics {
+	hosts := make([]string, 0, len(view.Routes))
+	hib := make(map[string]bool, len(view.Routes))
+	for _, rt := range view.Routes {
 		if rt.Account != acct.Sqid {
 			continue
 		}
 		hosts = append(hosts, rt.Host)
 		hib[rt.Host] = rt.Hibernate
 	}
-	if am, err := s.OwnerAppMetrics(r.Context(), hosts); err != nil {
-		log.Printf("console: app metrics %s: %v", app, err)
-	} else {
-		for i := range am {
-			am[i].Hibernate = hib[am[i].Host]
-		}
-		p.AppMetrics = am
+	am, err := s.OwnerAppMetrics(ctx, hosts)
+	if err != nil {
+		log.Printf("console: app metrics %s: %v", view.App, err)
+		return nil
 	}
-	if events, err := s.store.Events(acct.ID, app, eventsCap); err != nil {
-		log.Printf("console: events %s: %v", app, err)
+	for i := range am {
+		am[i].Hibernate = hib[am[i].Host]
+	}
+	return am
+}
+
+func (s *Server) handleApp(w http.ResponseWriter, r *http.Request) {
+	p, acct, ok := s.appPage(w, r, "overview")
+	if !ok {
+		return
+	}
+	app := p.Detail.App
+	versions, err := Versions(s.cfg.Releases, acct.Sqid, app)
+	if err != nil {
+		log.Printf("console: versions %s: %v", app, err)
+		p.FlashErr = "Could not list this app's releases."
+	}
+	p.Versions = versions
+	p.Instances = s.instances.Report(r.Context(), p.Detail.Routes)
+	s.render(w, http.StatusOK, "app_overview", p)
+}
+
+// handleAppReleases is the deploy surface: every shipped release, the
+// channels they promote onto, and the canaries riding ahead.
+func (s *Server) handleAppReleases(w http.ResponseWriter, r *http.Request) {
+	p, acct, ok := s.appPage(w, r, "releases")
+	if !ok {
+		return
+	}
+	versions, err := Versions(s.cfg.Releases, acct.Sqid, p.AppName)
+	if err != nil {
+		log.Printf("console: versions %s: %v", p.AppName, err)
+		p.FlashErr = "Could not list this app's releases."
+	}
+	p.Versions = versions
+	s.render(w, http.StatusOK, "app_releases", p)
+}
+
+// handleAppInstances is what the app is actually running: its self-reported
+// instances, and each one's CPU/memory on the box it runs on.
+func (s *Server) handleAppInstances(w http.ResponseWriter, r *http.Request) {
+	p, acct, ok := s.appPage(w, r, "instances")
+	if !ok {
+		return
+	}
+	p.Instances = s.instances.Report(r.Context(), p.Detail.Routes)
+	p.AppMetrics = s.appResourceMetrics(r.Context(), p.Detail, acct)
+	s.render(w, http.StatusOK, "app_instances", p)
+}
+
+// handleAppActivity is the console's own audit trail for this app.
+func (s *Server) handleAppActivity(w http.ResponseWriter, r *http.Request) {
+	p, acct, ok := s.appPage(w, r, "activity")
+	if !ok {
+		return
+	}
+	if events, err := s.store.Events(acct.ID, p.AppName, activityCap); err != nil {
+		log.Printf("console: events %s: %v", p.AppName, err)
 	} else {
 		p.Events = events
 	}
-	s.render(w, http.StatusOK, "app", p)
+	s.render(w, http.StatusOK, "app_activity", p)
 }
 
-// eventsCap bounds the app page's recent-activity list.
-const eventsCap = 10
+// handleAppSettings is the app's own record: identity, and its domains —
+// the two things about an app that aren't a deploy.
+func (s *Server) handleAppSettings(w http.ResponseWriter, r *http.Request) {
+	p, _, ok := s.appPage(w, r, "settings")
+	if !ok {
+		return
+	}
+	s.render(w, http.StatusOK, "app_settings", p)
+}
+
+// activityCap bounds the activity tab's own listing.
+const activityCap = 50 // the activity tab has the room the overview strip never did
 
 // audit best-effort-records an owner action: a failed audit line is logged,
 // never surfaced, and never fails the action it records.
@@ -1333,6 +1446,7 @@ type claimOutcome int
 const (
 	claimOK           claimOutcome = iota
 	claimInvalid                   // not a ValidApp name
+	claimReserved                  // the literal name the console's own routes shadow (e.g. "new")
 	claimTaken                     // any flavour of "not free" — table row, grant, bucket objects, lost race
 	claimCheckFailed               // a database lookup failed
 	claimStoreFailed               // the release-store listing failed
@@ -1354,6 +1468,12 @@ func normalizeAppName(name string) string {
 func (s *Server) claimApp(ctx context.Context, acct *Account, name, addr string) claimOutcome {
 	if !release.ValidApp(name) {
 		return claimInvalid
+	}
+	// "new" is the literal path segment GET /a/{sqid}/apps/new resolves to —
+	// Go 1.22's mux prefers it over apps/{app}, so an app named "new" could
+	// never be viewed. Reserved before any store write, same as an invalid name.
+	if name == "new" {
+		return claimReserved
 	}
 	// Taken means taken IN THIS ACCOUNT — app names are unique per account,
 	// never globally, so another account's "blog" is not a conflict.
@@ -1413,6 +1533,19 @@ func (s *Server) claimApp(ctx context.Context, acct *Account, name, addr string)
 	return claimOK
 }
 
+// handleNewAppForm is the create-app page; the claim itself stays on
+// POST /a/{sqid}/apps/new (handleNewApp).
+func (s *Server) handleNewAppForm(w http.ResponseWriter, r *http.Request) {
+	addr, raw, acct, role, ok := s.account(w, r)
+	if !ok {
+		return
+	}
+	p := s.accountPage(w, r, addr, raw, acct, role)
+	p.Title = "Create an app"
+	p.ActiveNav = "apps"
+	s.render(w, http.StatusOK, "app_new", p)
+}
+
 // handleNewApp is the browser door onto claimApp: the account page's New app
 // form. Any member may claim — creation grants nothing promotion doesn't
 // already gate — and unlike the CLI door it carries no rate limit: a session
@@ -1428,14 +1561,17 @@ func (s *Server) handleNewApp(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	home := "/a/" + url.PathEscape(acct.Sqid) + "/"
+	formPage := home + "apps/new"
 	fail := func(msg string) {
 		s.setFlash(w, "err", msg)
-		http.Redirect(w, r, home, http.StatusSeeOther)
+		http.Redirect(w, r, formPage, http.StatusSeeOther)
 	}
 	name := normalizeAppName(r.FormValue("name"))
 	switch s.claimApp(r.Context(), acct, name, addr) {
 	case claimInvalid:
 		fail("Invalid app name — lowercase letters, digits, and dashes, starting with a letter.")
+	case claimReserved:
+		fail("That name is reserved.")
 	case claimTaken:
 		fail("That name is taken.")
 	case claimCheckFailed:
@@ -1471,7 +1607,11 @@ func (s *Server) handlePromote(w http.ResponseWriter, r *http.Request) {
 	}
 	back := func(kind, msg string) {
 		s.setFlash(w, kind, msg)
-		http.Redirect(w, r, "/a/"+url.PathEscape(acct.Sqid)+"/apps/"+url.PathEscape(app), http.StatusSeeOther)
+		dest := "/a/" + url.PathEscape(acct.Sqid) + "/apps/" + url.PathEscape(app)
+		if r.FormValue("back") == "releases" {
+			dest += "/releases"
+		}
+		http.Redirect(w, r, dest, http.StatusSeeOther)
 	}
 	channel := strings.TrimSpace(r.FormValue("new_channel"))
 	if channel == "" {
@@ -1604,7 +1744,11 @@ func (s *Server) handleRollback(w http.ResponseWriter, r *http.Request) {
 	}
 	back := func(kind, msg string) {
 		s.setFlash(w, kind, msg)
-		http.Redirect(w, r, "/a/"+url.PathEscape(acct.Sqid)+"/apps/"+url.PathEscape(app), http.StatusSeeOther)
+		dest := "/a/" + url.PathEscape(acct.Sqid) + "/apps/" + url.PathEscape(app)
+		if r.FormValue("back") == "releases" {
+			dest += "/releases"
+		}
+		http.Redirect(w, r, dest, http.StatusSeeOther)
 	}
 	channel := strings.TrimSpace(r.FormValue("channel"))
 	if !release.ValidChannel(channel) {
@@ -1809,7 +1953,11 @@ func (s *Server) handleNewCanary(w http.ResponseWriter, r *http.Request) {
 	}
 	back := func(kind, msg string) {
 		s.setFlash(w, kind, msg)
-		http.Redirect(w, r, "/a/"+url.PathEscape(acct.Sqid)+"/apps/"+url.PathEscape(app), http.StatusSeeOther)
+		dest := "/a/" + url.PathEscape(acct.Sqid) + "/apps/" + url.PathEscape(app)
+		if r.FormValue("back") == "releases" {
+			dest += "/releases"
+		}
+		http.Redirect(w, r, dest, http.StatusSeeOther)
 	}
 	name := strings.ToLower(strings.TrimSpace(r.FormValue("name")))
 	if !canaryNameRe.MatchString(name) {
@@ -1881,7 +2029,11 @@ func (s *Server) handleRetireCanary(w http.ResponseWriter, r *http.Request) {
 	}
 	back := func(kind, msg string) {
 		s.setFlash(w, kind, msg)
-		http.Redirect(w, r, "/a/"+url.PathEscape(acct.Sqid)+"/apps/"+url.PathEscape(app), http.StatusSeeOther)
+		dest := "/a/" + url.PathEscape(acct.Sqid) + "/apps/" + url.PathEscape(app)
+		if r.FormValue("back") == "releases" {
+			dest += "/releases"
+		}
+		http.Redirect(w, r, dest, http.StatusSeeOther)
 	}
 	name := strings.ToLower(strings.TrimSpace(r.FormValue("name")))
 	if !canaryNameRe.MatchString(name) {

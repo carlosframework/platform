@@ -1,7 +1,7 @@
-{{define "app"}}{{template "top" .}}
-<h1>{{.Detail.App}}</h1>
+{{define "app_releases"}}{{template "top" .}}
 {{if .Flash}}<p class="banner">{{.Flash}}</p>{{end}}
 {{if .FlashErr}}<p class="banner error">{{.FlashErr}}</p>{{end}}
+{{template "appnav" .}}
 {{if .Detail.AccountMismatch}}
 <p class="banner error">
   <strong>This app is not deploying.</strong> Its hosts read releases from
@@ -14,76 +14,6 @@
   move those back instead — whichever of the two is right, they have to
   agree.</span>
 </p>
-{{end}}
-
-{{template "ladder" .}}
-
-<h2>Domains</h2>
-{{if .Detail.Domains}}
-<div class="tablewrap">
-<table>
-  <tr><th>Domain</th><th>Type</th><th>DNS</th><th>TLS</th></tr>
-  {{range .Detail.Domains}}
-  <tr>
-    <td><code>{{.Domain}}</code></td>
-    <td>{{.Type}}</td>
-    <td>{{if .DNS}}{{.DNS}}{{else}}<span title="unknown — not checked yet">—</span>{{end}}</td>
-    <td>{{if .TLS}}{{.TLS}}{{else}}<span title="unknown">—</span>{{end}}</td>
-  </tr>
-  {{if .Guidance}}
-  <tr><td colspan="4" class="small">{{.Guidance}}</td></tr>
-  {{end}}
-  {{end}}
-</table>
-</div>
-{{else}}<p class="small">No domains yet — the first shipped route brings one.</p>{{end}}
-
-{{if and .Instances .Instances.Reporting}}
-<h2>Instances</h2>
-<p class="small">This app reports {{len .Instances.Instances}} internal instance{{if ne (len .Instances.Instances) 1}}s{{end}} (via <code>/.carlos/instances</code> on <code>{{.Instances.Host}}</code>).</p>
-{{if .Instances.Instances}}
-<div class="tablewrap">
-<table>
-  <tr><th>Slug</th><th>Status</th><th>Region</th><th>Detail</th></tr>
-  {{range .Instances.Instances}}
-  <tr>
-    <td><code>{{.Slug}}</code></td>
-    <td>{{if .Status}}{{.Status}}{{else}}—{{end}}</td>
-    <td>{{if .Region}}{{.Region}}{{else}}—{{end}}</td>
-    <td>{{if .Detail}}{{.Detail}}{{else}}—{{end}}</td>
-  </tr>
-  {{end}}
-</table>
-</div>
-{{end}}
-{{end}}
-
-{{if .AppMetrics}}
-<h2>Resources</h2>
-<p class="small">CPU and memory for each of this app&#39;s instances, measured on the box it runs on. Sparklines cover the last 48 hours; the memory line is drawn against that instance&#39;s own peak, and the number beside it is the current figure.</p>
-{{range .AppMetrics}}
-{{if .Reporting}}
-<p class="small"><code>{{.Host}}</code></p>
-<section class="tiles" aria-label="{{.Host}} resources">
-  <div class="tile">
-    <h2>CPU</h2>
-    <p class="tile-value">{{pct .CPUFrac}}</p>
-    <svg viewBox="0 0 240 40"><polyline fill="none" stroke="currentColor" points="{{.SparkCPU}}"/></svg>
-  </div>
-  <div class="tile">
-    <h2>Memory</h2>
-    <p class="tile-value">{{bytesOrDash .MemBytes}}</p>
-    <svg viewBox="0 0 240 40"><polyline fill="none" stroke="currentColor" points="{{.SparkMem}}"/></svg>
-  </div>
-</section>
-{{else}}
-{{if .Hibernate}}
-<p class="small"><code>{{.Host}}</code> — asleep — no recent readings</p>
-{{else}}
-<p class="small"><code>{{.Host}}</code> — no per-instance readings</p>
-{{end}}
-{{end}}
-{{end}}
 {{end}}
 
 <h2>Channels</h2>
@@ -105,7 +35,8 @@
       <form method="post" action="{{$.Base}}/apps/{{$.Detail.App}}/rollback">
         <input type="hidden" name="csrf" value="{{$.CSRF}}">
         <input type="hidden" name="channel" value="{{.Name}}">
-        <button type="submit" class="linkish">Roll back</button>
+        <input type="hidden" name="back" value="releases">
+        <button type="submit" class="linkish danger">Roll back</button>
       </form>
     {{end}}</td>
   </tr>
@@ -113,7 +44,7 @@
 </table>
 </div>
 <p class="small">Bake times are an approximation from each channel's default hold and the promotion time; the authoritative clock is each box's own first-seen record. Rollback never bakes.</p>
-{{else}}<p class="small">No channels yet.</p>{{end}}
+{{else}}<p class="small">No channels yet — ship a release, then promote it below to create the first one.</p>{{end}}
 
 <h2>Canaries</h2>
 {{if .Detail.Canaries}}
@@ -135,7 +66,8 @@
       <form method="post" action="{{$.Base}}/apps/{{$.Detail.App}}/canary/retire">
         <input type="hidden" name="csrf" value="{{$.CSRF}}">
         <input type="hidden" name="name" value="{{.Name}}">
-        <button type="submit" class="linkish">Retire</button>
+        <input type="hidden" name="back" value="releases">
+        <button type="submit" class="linkish danger">Retire</button>
       </form>
     {{end}}</td>
   </tr>
@@ -146,6 +78,7 @@
 {{if and .CanPromote .Versions}}
 <form class="signin" method="post" action="{{.Base}}/apps/{{.Detail.App}}/canary">
   <input type="hidden" name="csrf" value="{{.CSRF}}">
+  <input type="hidden" name="back" value="releases">
   <input type="text" name="name" placeholder="rc-2">
   <select name="version">
     {{range .Versions}}{{if not .Err}}<option value="{{.Version}}">{{.Version}}</option>{{end}}{{end}}
@@ -173,6 +106,7 @@
       <form method="post" action="{{$.Base}}/apps/{{$.Detail.App}}/promote">
         <input type="hidden" name="csrf" value="{{$.CSRF}}">
         <input type="hidden" name="version" value="{{.Version}}">
+        <input type="hidden" name="back" value="releases">
         <select name="channel">
           {{range $.Detail.Channels}}<option value="{{.Name}}">{{.Name}}</option>{{end}}
         </select>
@@ -191,17 +125,4 @@ carlos ship -app {{.Detail.App}} -kind static -version v1 &lt;site-dir&gt;</code
 <p class="small">Releases appear here once shipped, and get promoted to channels from this page.</p>
 {{end}}
 {{if not .CanPromote}}<p class="small">Promotions disabled: no signing key on this host.</p>{{end}}
-
-{{if .Events}}
-<h2>Recent activity</h2>
-<div class="tablewrap">
-<table>
-  <tr><th>When</th><th>Who</th><th>What</th></tr>
-  {{range .Events}}
-  <tr><td>{{fmtTime .CreatedAt}}</td><td>{{.Address}}</td><td>{{.Detail}}</td></tr>
-  {{end}}
-</table>
-</div>
-<p class="small">Actions taken through this console only — CLI promotions don't appear here.</p>
-{{end}}
 {{template "bottom" .}}{{end}}
