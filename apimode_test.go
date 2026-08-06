@@ -2498,7 +2498,7 @@ func TestAPISessionCreateApp(t *testing.T) {
 	defer ts.Close()
 	s := newTestSession(ts.URL)
 
-	res, err := s.createApp(context.Background(), apiAcct{Seg: "keymail"}, "paul")
+	res, err := s.createApp(context.Background(), apiAcct{Seg: "keymail"}, "paul", "")
 	if err != nil {
 		t.Fatalf("createApp: %v", err)
 	}
@@ -2509,7 +2509,7 @@ func TestAPISessionCreateApp(t *testing.T) {
 		t.Fatalf("result = %+v", res)
 	}
 
-	if _, err := s.createApp(context.Background(), apiAcct{Seg: "bae", Exact: true}, "paul"); err != nil {
+	if _, err := s.createApp(context.Background(), apiAcct{Seg: "bae", Exact: true}, "paul", ""); err != nil {
 		t.Fatalf("createApp exact: %v", err)
 	}
 	if gotQuery != "exact=sqid" {
@@ -2517,14 +2517,56 @@ func TestAPISessionCreateApp(t *testing.T) {
 	}
 
 	status = http.StatusConflict
-	if _, err := s.createApp(context.Background(), apiAcct{Seg: "bae"}, "paul"); err == nil ||
+	if _, err := s.createApp(context.Background(), apiAcct{Seg: "bae"}, "paul", ""); err == nil ||
 		err.Error() != "that name is taken" {
 		t.Fatalf("409 err = %v, want the server's sentence", err)
 	}
 
 	status = http.StatusNotFound
-	if _, err := s.createApp(context.Background(), apiAcct{Seg: "nope"}, "paul"); err == nil ||
+	if _, err := s.createApp(context.Background(), apiAcct{Seg: "nope"}, "paul", ""); err == nil ||
 		!strings.Contains(err.Error(), "check -account,") {
 		t.Fatalf("404 err = %v, want create's account-only wording", err)
+	}
+}
+
+// TestAPISessionCreateAppSendsPlace: the optional place argument (`carlos
+// apps create -place fleet/<f>`, 2026-08-06 ruling) travels in the create
+// body's "place" field, and an empty place is simply absent from the
+// request semantics the server reads as "no place given" either way — this
+// pins that the WIRE VALUE sent is exactly what was passed, not silently
+// dropped or renamed.
+func TestAPISessionCreateAppSendsPlace(t *testing.T) {
+	var gotPlace string
+	var sawPlaceKey bool
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var raw map[string]any
+		body, _ := io.ReadAll(r.Body)
+		json.Unmarshal(body, &raw)
+		_, sawPlaceKey = raw["place"]
+		var req struct {
+			Name  string `json:"name"`
+			Place string `json:"place"`
+		}
+		json.Unmarshal(body, &req)
+		gotPlace = req.Place
+		json.NewEncoder(w).Encode(map[string]any{
+			"account": "bae", "app": req.Name, "url": "https://console.example/a/bae/apps/" + req.Name,
+		})
+	}))
+	defer ts.Close()
+	s := newTestSession(ts.URL)
+
+	if _, err := s.createApp(context.Background(), apiAcct{Seg: "bae"}, "titogo", "fleet/pi"); err != nil {
+		t.Fatalf("createApp with place: %v", err)
+	}
+	if gotPlace != "fleet/pi" {
+		t.Fatalf("wire place = %q, want fleet/pi", gotPlace)
+	}
+
+	if _, err := s.createApp(context.Background(), apiAcct{Seg: "bae"}, "unplaced", ""); err != nil {
+		t.Fatalf("createApp with no place: %v", err)
+	}
+	if sawPlaceKey && gotPlace != "" {
+		t.Fatalf("empty place must not travel as a non-empty value; got %q", gotPlace)
 	}
 }

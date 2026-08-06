@@ -49,6 +49,8 @@ func main() {
 		RunAccounts(args)
 	case "apps":
 		RunApps(args)
+	case "fleets":
+		RunFleets(args)
 	case "env":
 		RunEnv(args)
 	case "secrets":
@@ -109,17 +111,26 @@ commands:
   auth                       login | whoami | logout — who this terminal is
                               (headless? don't log in: pass -owner instead)
   accounts                   create | list | migrate — the tenancy primitive
-  apps                       create | delete | restore — claim a new app
-                              name (console API only, rate limited per
-                              address per day; the console form is not),
-                              trash an app for 30 days (routes drop
-                              everywhere; refused while flagged production),
-                              or undo that within the window (no routes come
-                              back; carlos add <host> after); delete/restore
-                              run signed-in via the console or headless
-                              against the bucket (-account-id required
-                              headless); no purge here — "Delete now" is
-                              console-only
+  apps                       create | place | delete | restore — claim a new
+                              app name (console API only, rate limited per
+                              address per day; the console form is not,
+                              -place fleet/<f> places it the same instant),
+                              repoint an app's routes/instances onto a
+                              customer fleet or back to "", trash an app for
+                              30 days (routes drop everywhere; refused while
+                              flagged production), or undo that within the
+                              window (no routes come back; carlos add <host>
+                              after); delete/restore run signed-in via the
+                              console or headless against the bucket
+                              (-account-id required headless); no purge here
+                              — "Delete now" is console-only
+  fleets                     create | add-box | rotate-token | detach-box |
+                              ls — account-owned groups of remote boxes that
+                              dial this console (customer fleets); console
+                              API only, no bucket-direct fallback. Box
+                              tokens print exactly once, at mint/rotate;
+                              rotate-token does NOT evict a live channel — a
+                              compromised box needs detach-box
   env                        set | unset | list — plain per-app config vars
   secrets                    set | unset | list | genkey — sealed per-app secrets
   ship | promote | channels  publish and promote releases (-account <sqid|name>)
