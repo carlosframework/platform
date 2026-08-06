@@ -1,6 +1,10 @@
 {{define "home"}}{{template "top" .}}
-<h1>The CARLOS platform console</h1>
-<p class="lede">Your apps, their live routes, and their release channels.</p>
+<div class="pagehead">
+  <p class="eyebrow">🤖 CARLOS console</p>
+  <h1>Ship it. Promote it. Sleep<span style="color: var(--accent)">.</span></h1>
+  <p class="lede">Your apps, their live routes, and their release channels —
+  signed releases in, immutable bytes out.</p>
+</div>
 {{if .Error}}<p class="error">{{.Error}}</p>{{end}}
 <form class="signin" method="get" action="/auth/signin">
   <button type="submit">Sign in with Keymail</button>
