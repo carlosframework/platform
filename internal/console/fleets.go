@@ -721,6 +721,16 @@ func (s *Server) loadFleetPage(ctx context.Context, reg *registry.Registry, acct
 		hbs, err := status.LoadBoxes(ctx, release.NewPrefixStore(s.cfg.Releases, "fleets/"+fleet.Name+"/"))
 		if err != nil {
 			log.Printf("console: fleet page %s/%s: load heartbeats: %v", acct.Sqid, fleet.Name, err)
+			// A heartbeat read that failed is NOT the same as "no box has
+			// ever heartbeated" — the former is "unknown, could not check",
+			// the latter is a positive claim this page has no business
+			// making when the truth is "S3 is having a moment". Every box
+			// below still renders (degrading softly, per this function's
+			// doc comment), but the flash makes the distinction honest
+			// rather than silently collapsing it into "no heartbeat yet".
+			if warn == "" {
+				warn = "Could not read this fleet's heartbeats."
+			}
 		} else {
 			for _, b := range hbs {
 				heartbeats[b.Label] = b
@@ -859,6 +869,13 @@ func (s *Server) handleFleetRotateBoxPage(w http.ResponseWriter, r *http.Request
 	p.FlashErr = warn
 	p.RotatedLabel = label
 	p.RotatedToken = plaintext
+	// This response carries a bearer credential in its body — the same
+	// reason writeJSON (authcli.go) sets this on every JSON response,
+	// including the rotate/add-box token bodies. A cached or
+	// bfcache/session-restored copy of an HTML page is exactly the kind of
+	// second life a JSON response never gets, which makes the header more
+	// load-bearing here, not less.
+	w.Header().Set("Cache-Control", "no-store")
 	s.render(w, http.StatusOK, "fleetdetail", p)
 }
 
