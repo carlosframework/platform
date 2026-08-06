@@ -180,6 +180,7 @@ func (s *Server) handleTrash(w http.ResponseWriter, r *http.Request) {
 	}
 	p := s.accountPage(w, r, addr, raw, acct, role)
 	p.Title = "Trash"
+	p.ActiveNav = "apps"
 	p.Trashed = TrashedApps(r.Context(), s.cfg.Releases, acct.Sqid, rows)
 	s.render(w, http.StatusOK, "trash", p)
 }

@@ -764,3 +764,30 @@ func TestSameAppNameInTwoAccounts(t *testing.T) {
 		}
 	}
 }
+
+// The account nav grows Apps · Team · Settings, account-scoped and marking
+// whichever section the page sits in, and the signed-in address becomes the
+// door to personal settings (registered later this branch).
+func TestAccountNavHasSections(t *testing.T) {
+	fx := newConsoleFixture(t)
+	c := signInPaul(t, fx)
+	_, home, _ := get(t, c, fx.ts.URL+"/")
+	nav := strings.TrimSuffix(home, "/")
+	_, _, body := get(t, c, fx.ts.URL+home)
+	h := header(t, body)
+	for _, want := range []string{
+		`href="` + nav + `/"`, `href="` + nav + `/team"`, `href="` + nav + `/settings"`,
+		`href="/settings"`, // the address is the door to personal settings
+	} {
+		if !strings.Contains(h, want) {
+			t.Fatalf("header missing %q in:\n%s", want, h)
+		}
+	}
+	if strings.Count(h, `aria-current="page"`) != 1 {
+		t.Fatalf("want exactly one active nav section on the apps page, got:\n%s", h)
+	}
+	_, _, team := get(t, c, fx.ts.URL+nav+"/team")
+	if !strings.Contains(header(t, team), `/team" aria-current="page"`) {
+		t.Fatal("team page does not mark Team active")
+	}
+}

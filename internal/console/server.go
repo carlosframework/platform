@@ -1134,6 +1134,7 @@ func (s *Server) handleAccountHome(w http.ResponseWriter, r *http.Request) {
 	}
 	p := s.accountPage(w, r, addr, raw, acct, role)
 	p.Title = acct.Name
+	p.ActiveNav = "apps"
 	if c, err := r.Cookie(welcomeCookie); err == nil && c.Value == "1" {
 		p.Welcome = true
 		s.clearCookie(w, welcomeCookie)
@@ -1279,6 +1280,7 @@ func (s *Server) handleApp(w http.ResponseWriter, r *http.Request) {
 	}
 	p := s.accountPage(w, r, addr, raw, acct, role)
 	p.Title = app
+	p.ActiveNav = "apps"
 	p.Detail = &views[0]
 	versions, err := Versions(s.cfg.Releases, acct.Sqid, app)
 	if err != nil {
