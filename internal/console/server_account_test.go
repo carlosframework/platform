@@ -644,12 +644,12 @@ func TestAuditIsScopedToTheAccount(t *testing.T) {
 
 	// And through the page, which is where the leak would actually be seen.
 	c := signInPaul(t, fx)
-	_, _, body := get(t, c, fx.u("/apps/kass"))
+	_, _, body := get(t, c, fx.u("/apps/kass/activity"))
 	if !strings.Contains(body, "promoted v1 to stable") {
-		t.Error("the account's own activity is missing from its app page")
+		t.Error("the account's own activity is missing from its activity tab")
 	}
 	if strings.Contains(body, "sam@keymail.dev") || strings.Contains(body, "promoted v9 to stable") {
-		t.Errorf("another account's activity leaked onto this app page:\n%s", body)
+		t.Errorf("another account's activity leaked onto its activity tab:\n%s", body)
 	}
 }
 

@@ -1345,13 +1345,7 @@ func (s *Server) handleApp(w http.ResponseWriter, r *http.Request) {
 	}
 	p.Versions = versions
 	p.Instances = s.instances.Report(r.Context(), p.Detail.Routes)
-	p.AppMetrics = s.appResourceMetrics(r.Context(), p.Detail, acct)
-	if events, err := s.store.Events(acct.ID, app, eventsCap); err != nil {
-		log.Printf("console: events %s: %v", app, err)
-	} else {
-		p.Events = events
-	}
-	s.render(w, http.StatusOK, "app", p)
+	s.render(w, http.StatusOK, "app_overview", p)
 }
 
 // handleAppReleases is the deploy surface: every shipped release, the
@@ -1405,9 +1399,6 @@ func (s *Server) handleAppSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	s.render(w, http.StatusOK, "app_settings", p)
 }
-
-// eventsCap bounds the app page's recent-activity list.
-const eventsCap = 10
 
 // activityCap bounds the activity tab's own listing.
 const activityCap = 50 // the activity tab has the room the overview strip never did
