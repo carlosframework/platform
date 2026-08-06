@@ -16,11 +16,15 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"net/http"
+	"net/url"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
+	"github.com/carlosframework/platform/internal/release"
+	"github.com/carlosframework/platform/internal/status"
 )
 
 // fleetFixture is a console with paul (the fixture's default ops-account
@@ -460,5 +464,271 @@ func TestPlaceInvalidTargetIs400(t *testing.T) {
 	status, body := postJSON(t, placeURL(fx, "titogo"), map[string]string{"target": "eu"}, token)
 	if status != http.StatusBadRequest {
 		t.Fatalf("place with a bare region code = %d %v, want 400", status, body)
+	}
+}
+
+// ---- Task 9: the console fleet page (owner view) -------------------------
+//
+// The properties that matter here, same ordering rule as the API section
+// above: a non-member gets the byte-identical 404 an unrouted URL gets, a
+// member who isn't the owner sees the same data with no mutation forms, a
+// stale heartbeat renders "unreachable" and never its last happy numbers,
+// an unjoined registry row (Task 6's KNOWN DEGRADATION carry) renders safely
+// rather than crashing or borrowing another row's numbers, and a rotated
+// token appears in the response body exactly once, beside the
+// detach-not-rotate warning.
+
+// writeFleetHeartbeat lands one box snapshot at
+// fleets/<fleet>/status/boxes/<label>.json — the exact path a real fleet
+// box's agent writes to (release.NewPrefixStore, host/agent.go) — so the
+// page's loader (fleets.go, via status.LoadBoxes over the same prefix
+// store) reads it the same way it would in production.
+func writeFleetHeartbeat(t *testing.T, fx *consoleFixture, fleet string, b status.Box) {
+	t.Helper()
+	prefixed := release.NewPrefixStore(fx.rel, "fleets/"+fleet+"/")
+	if err := status.WriteBox(context.Background(), prefixed, b); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestFleetPageOwnerControlsMemberReadOnly: both a member and the owner see
+// the fleet's boxes — including a fresh box's raw metrics, which this page
+// (unlike the public fleet status page) is allowed to show — but only the
+// owner's page carries the rotate/detach forms. A member's page must not
+// even offer them.
+func TestFleetPageOwnerControlsMemberReadOnly(t *testing.T) {
+	fx, token := fleetFixture(t, "code-fleetpage-owner")
+	if st, body := postJSON(t, fleetsURL(fx, fx.sqid)+"/new",
+		map[string]string{"name": "acme", "bucket": "acme-data"}, token); st != http.StatusOK {
+		t.Fatalf("create fleet = %d %v", st, body)
+	}
+	if st, body := postJSON(t, fleetsURL(fx, fx.sqid)+"/acme/boxes",
+		map[string]string{"label": "pi-1"}, token); st != http.StatusOK {
+		t.Fatalf("add-box = %d %v", st, body)
+	}
+	writeFleetHeartbeat(t, fx, "acme", status.Box{
+		GeneratedAt: time.Now(), Label: "pi-1",
+		Metrics: &status.BoxMetrics{
+			MemTotalBytes: pi64(2 << 30), MemAvailBytes: pi64(1 << 30),
+			Load1: p(0.42), DiskFreeBytes: pi64(5 << 30),
+			Release: "abc1234", Tunnel: "connected",
+		},
+	})
+	if err := fx.st.AddMember(OpsAccountID, "sam@keymail.dev", RoleMember, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+
+	// The owner's view: metrics, and both mutation forms.
+	owner := newBrowser(t)
+	signUp(t, fx, owner, "code-fleetpage-owner-browser")
+	ownerStatus, _, ownerBody := get(t, owner, fx.u("/fleets/acme"))
+	if ownerStatus != http.StatusOK {
+		t.Fatalf("owner GET /fleets/acme = %d, want 200:\n%s", ownerStatus, ownerBody)
+	}
+	for _, want := range []string{"pi-1", "connected", "abc1234", "1.0 GB", "2.0 GB", "0.42", "5.0 GB", "Rotate token</button>", "Detach</button>"} {
+		if !strings.Contains(ownerBody, want) {
+			t.Fatalf("owner fleet page missing %q in:\n%s", want, ownerBody)
+		}
+	}
+
+	// The member's view: same data, no forms.
+	fx.setUser("sam@keymail.dev")
+	member := newBrowser(t)
+	signUp(t, fx, member, "code-fleetpage-member-browser")
+	memberStatus, _, memberBody := get(t, member, fx.u("/fleets/acme"))
+	if memberStatus != http.StatusOK {
+		t.Fatalf("member GET /fleets/acme = %d, want 200:\n%s", memberStatus, memberBody)
+	}
+	for _, want := range []string{"pi-1", "connected", "abc1234", "1.0 GB", "2.0 GB", "0.42", "5.0 GB"} {
+		if !strings.Contains(memberBody, want) {
+			t.Fatalf("member fleet page missing %q in:\n%s", want, memberBody)
+		}
+	}
+	for _, forbidden := range []string{"/fleets/acme/rotate", "/fleets/acme/detach", "Rotate token</button>", "Detach</button>"} {
+		if strings.Contains(memberBody, forbidden) {
+			t.Fatalf("member fleet page renders a mutation form (%q) it must not have:\n%s", forbidden, memberBody)
+		}
+	}
+}
+
+// TestFleetPageNonMemberGetsIdenticalNotFound: the browser-side twin of
+// TestFleetCrossAccountAccess404 — a signed-in caller with no membership in
+// the account gets the byte-identical 404 a genuinely unrouted path gets,
+// same assertion shape as TestNonMemberGetsIdenticalNotFound.
+func TestFleetPageNonMemberGetsIdenticalNotFound(t *testing.T) {
+	fx, token := fleetFixture(t, "code-fleetpage-nonmember")
+	if st, body := postJSON(t, fleetsURL(fx, fx.sqid)+"/new",
+		map[string]string{"name": "acme", "bucket": "acme-data"}, token); st != http.StatusOK {
+		t.Fatalf("create fleet = %d %v", st, body)
+	}
+	fx.setUser("bob@keymail.dev")
+	c := newBrowser(t)
+	signUp(t, fx, c, "code-fleetpage-bob")
+
+	nonMemberStatus, _, nonMemberBody := get(t, c, fx.u("/fleets/acme"))
+	ghostStatus, _, ghostBody := get(t, c, fx.ts.URL+"/definitely-not-a-page")
+	if nonMemberStatus != http.StatusNotFound || nonMemberStatus != ghostStatus {
+		t.Fatalf("non-member fleet page = %d, unrouted page = %d; want both 404", nonMemberStatus, ghostStatus)
+	}
+	if nonMemberBody != ghostBody {
+		t.Fatalf("non-member fleet page body differs from an unrouted page's:\n%q\n%q", nonMemberBody, ghostBody)
+	}
+}
+
+// TestFleetPageStaleHeartbeatRendersUnreachable: a heartbeat older than
+// 3×status.SnapshotPeriod must never show its last happy numbers — only
+// that the box is unreachable and how long it's been dark. Same rule
+// TestFleetHostsDetailSuppressesStaleMetrics enforces on the operator page,
+// applied here to the customer's own.
+func TestFleetPageStaleHeartbeatRendersUnreachable(t *testing.T) {
+	fx, token := fleetFixture(t, "code-fleetpage-stale")
+	if st, body := postJSON(t, fleetsURL(fx, fx.sqid)+"/new",
+		map[string]string{"name": "acme", "bucket": "acme-data"}, token); st != http.StatusOK {
+		t.Fatalf("create fleet = %d %v", st, body)
+	}
+	if st, body := postJSON(t, fleetsURL(fx, fx.sqid)+"/acme/boxes",
+		map[string]string{"label": "pi-1"}, token); st != http.StatusOK {
+		t.Fatalf("add-box = %d %v", st, body)
+	}
+	writeFleetHeartbeat(t, fx, "acme", status.Box{
+		GeneratedAt: time.Now().Add(-time.Hour), Label: "pi-1",
+		Metrics: &status.BoxMetrics{
+			MemTotalBytes: pi64(9 << 30), MemAvailBytes: pi64(7 << 30),
+			Load1: p(8.25), DiskFreeBytes: pi64(3 << 30),
+			Release: "beefcaf", Tunnel: "connected",
+		},
+	})
+
+	c := newBrowser(t)
+	signUp(t, fx, c, "code-fleetpage-stale-browser")
+	st, _, body := get(t, c, fx.u("/fleets/acme"))
+	if st != http.StatusOK {
+		t.Fatalf("GET /fleets/acme = %d, want 200:\n%s", st, body)
+	}
+	if !strings.Contains(body, "unreachable") {
+		t.Fatalf("stale box did not render as unreachable:\n%s", body)
+	}
+	for _, leaked := range []string{"beefcaf", "8.25", "7.0 GB", "9.0 GB", "3.0 GB"} {
+		if strings.Contains(body, leaked) {
+			t.Fatalf("stale box's last reading %q leaked into the page:\n%s", leaked, body)
+		}
+	}
+}
+
+// TestFleetPageUnjoinedRegistryRowRendersSafely is the Task 6 KNOWN
+// DEGRADATION carry: a registry box row with no heartbeat that ever joined
+// it (pi-2 here — never written at all, standing in for a box heartbeating
+// under a hashed pseudonym per the identity ruling) must render as "no
+// heartbeat yet", never crash, and never show pi-1's numbers under pi-2's
+// label.
+func TestFleetPageUnjoinedRegistryRowRendersSafely(t *testing.T) {
+	fx, token := fleetFixture(t, "code-fleetpage-unjoined")
+	if st, body := postJSON(t, fleetsURL(fx, fx.sqid)+"/new",
+		map[string]string{"name": "acme", "bucket": "acme-data"}, token); st != http.StatusOK {
+		t.Fatalf("create fleet = %d %v", st, body)
+	}
+	for _, label := range []string{"pi-1", "pi-2"} {
+		if st, body := postJSON(t, fleetsURL(fx, fx.sqid)+"/acme/boxes",
+			map[string]string{"label": label}, token); st != http.StatusOK {
+			t.Fatalf("add-box %s = %d %v", label, st, body)
+		}
+	}
+	// Only pi-1 ever heartbeats.
+	writeFleetHeartbeat(t, fx, "acme", status.Box{
+		GeneratedAt: time.Now(), Label: "pi-1",
+		Metrics: &status.BoxMetrics{Load1: p(1.11), Tunnel: "connected"},
+	})
+
+	c := newBrowser(t)
+	signUp(t, fx, c, "code-fleetpage-unjoined-browser")
+	st, _, body := get(t, c, fx.u("/fleets/acme"))
+	if st != http.StatusOK {
+		t.Fatalf("GET /fleets/acme = %d, want 200:\n%s", st, body)
+	}
+	if !strings.Contains(body, "pi-1") || !strings.Contains(body, "1.11") {
+		t.Fatalf("joined box pi-1's own reading missing:\n%s", body)
+	}
+	if !strings.Contains(body, "pi-2") {
+		t.Fatalf("unjoined box pi-2 missing from the page entirely:\n%s", body)
+	}
+	if !strings.Contains(body, "no heartbeat") {
+		t.Fatalf("unjoined box pi-2 did not render as no-heartbeat-yet:\n%s", body)
+	}
+}
+
+// TestFleetPageRotateWithoutCSRFForbidden: the rotate form is CSRF-gated
+// like every other mutation on this console.
+func TestFleetPageRotateWithoutCSRFForbidden(t *testing.T) {
+	fx, token := fleetFixture(t, "code-fleetpage-csrf")
+	if st, body := postJSON(t, fleetsURL(fx, fx.sqid)+"/new",
+		map[string]string{"name": "acme", "bucket": "acme-data"}, token); st != http.StatusOK {
+		t.Fatalf("create fleet = %d %v", st, body)
+	}
+	if st, body := postJSON(t, fleetsURL(fx, fx.sqid)+"/acme/boxes",
+		map[string]string{"label": "pi-1"}, token); st != http.StatusOK {
+		t.Fatalf("add-box = %d %v", st, body)
+	}
+	c := newBrowser(t)
+	signUp(t, fx, c, "code-fleetpage-csrf-browser")
+	st, _, _ := postForm(t, c, fx.u("/fleets/acme/rotate"), url.Values{"csrf": {"wrong"}, "label": {"pi-1"}})
+	if st != http.StatusForbidden {
+		t.Fatalf("rotate with a bad csrf = %d, want 403", st)
+	}
+}
+
+// TestFleetPageRotateShowsTokenOnceWithWarning: the rotate form's response
+// carries the fresh plaintext exactly once, alongside the same
+// detach-not-rotate warning printFleetToken (fleets.go, the CLI) gives — and
+// the registry's stored hash actually moves to match it, the same tripwire
+// TestFleetRotateBoxChangesHash checks at the API layer.
+func TestFleetPageRotateShowsTokenOnceWithWarning(t *testing.T) {
+	fx, token := fleetFixture(t, "code-fleetpage-rotate")
+	if st, body := postJSON(t, fleetsURL(fx, fx.sqid)+"/new",
+		map[string]string{"name": "acme", "bucket": "acme-data"}, token); st != http.StatusOK {
+		t.Fatalf("create fleet = %d %v", st, body)
+	}
+	if st, body := postJSON(t, fleetsURL(fx, fx.sqid)+"/acme/boxes",
+		map[string]string{"label": "pi-1"}, token); st != http.StatusOK {
+		t.Fatalf("add-box = %d %v", st, body)
+	}
+	c := newBrowser(t)
+	signUp(t, fx, c, "code-fleetpage-rotate-browser")
+	csrf := sessionToken(t, fx, c)
+
+	st, _, body := postForm(t, c, fx.u("/fleets/acme/rotate"), url.Values{"csrf": {csrf}, "label": {"pi-1"}})
+	if st != http.StatusOK {
+		t.Fatalf("rotate = %d, want 200 (rendered directly):\n%s", st, body)
+	}
+	if !strings.Contains(body, "shown once") {
+		t.Fatalf("rotate response missing the shown-once notice:\n%s", body)
+	}
+	if !strings.Contains(strings.ToUpper(body), "NOT REVOCATION") {
+		t.Fatalf("rotate response missing the detach-not-rotate warning:\n%s", body)
+	}
+
+	reg := openTestReg(t, fx)
+	boxes, err := reg.ListFleetBoxes("acme")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(boxes) != 1 {
+		t.Fatalf("boxes = %+v, want exactly pi-1", boxes)
+	}
+	// The rendered token, extracted crudely (it's inside a <code> tag), must
+	// hash to what's actually stored — proving the page shows the SAME token
+	// it wrote, not a decoy.
+	found := false
+	for _, hexTok := range strings.Fields(strings.ReplaceAll(strings.ReplaceAll(body, "<code>", " "), "</code>", " ")) {
+		if len(hexTok) != 64 {
+			continue
+		}
+		sum := sha256.Sum256([]byte(hexTok))
+		if hex.EncodeToString(sum[:]) == boxes[0].TokenHash {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("no 64-hex token in the rotate response hashes to the stored TokenHash %s:\n%s", boxes[0].TokenHash, body)
 	}
 }

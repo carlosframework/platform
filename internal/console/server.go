@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/domains"
+	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/status"
 )
@@ -255,6 +256,12 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/fasttrack", s.handleFastTrack)
 	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/canary", s.handleNewCanary)
 	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/canary/retire", s.handleRetireCanary)
+	// Customer fleets (Task 9): the owner's own remote boxes and what's
+	// placed on them — member-readable, owner-gated for rotate/detach
+	// (fleets.go).
+	s.mux.HandleFunc("GET /a/{sqid}/fleets/{fleet}", s.handleFleetPage)
+	s.mux.HandleFunc("POST /a/{sqid}/fleets/{fleet}/rotate", s.handleFleetRotateBoxPage)
+	s.mux.HandleFunc("POST /a/{sqid}/fleets/{fleet}/detach", s.handleFleetDetachBoxPage)
 	s.mux.HandleFunc("POST /a/{sqid}/invite", s.handleInvite)
 	s.mux.HandleFunc("POST /a/{sqid}/invite/revoke", s.handleRevokeInvite)
 	// Owner-only account administration, every one of them behind passkey
@@ -366,6 +373,21 @@ type page struct {
 	// 12), one row per route host. Nil renders no section at all — metrics
 	// are decoration on this page and must never be the reason it fails.
 	AppMetrics []InstanceMetrics
+
+	// /a/{sqid}/fleets/{fleet} (Task 9): the owner's own remote boxes,
+	// joined to their heartbeats, and the account's apps placed on this
+	// fleet. FleetDetail carries only Name/Account/Bucket — registry.Fleet
+	// has no TokenHash on it at all (that lives on FleetBox, never echoed
+	// here — see fleets.go's package doc comment), so putting it straight
+	// on the page is safe.
+	FleetDetail *registry.Fleet
+	FleetBoxes  []fleetPageBox
+	FleetApps   []fleetPagePlacedApp
+	// RotatedLabel/RotatedToken are set only on the response to a rotate
+	// POST, to show the fresh bearer token exactly once — never stored,
+	// never re-derivable from a later view of this same page.
+	RotatedLabel string
+	RotatedToken string
 }
 
 // IsOwner is the template's one permission question.

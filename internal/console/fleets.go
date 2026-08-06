@@ -24,16 +24,21 @@ package console
 import (
 	"context"
 	"crypto/rand"
+	"crypto/subtle"
 	"encoding/hex"
 	"errors"
 	"log"
 	"net/http"
+	"net/url"
 	"regexp"
+	"sort"
 	"strings"
 	"time"
 
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
+	"github.com/carlosframework/platform/internal/release"
+	"github.com/carlosframework/platform/internal/status"
 )
 
 // fleetBoxView and fleetView are the wire shapes for GET .../fleets and the
@@ -582,4 +587,313 @@ func (s *Server) handleAPIPlace(w http.ResponseWriter, r *http.Request) {
 	}
 	s.audit(acct, app, addr, "place", detail)
 	writeJSON(w, http.StatusOK, map[string]any{})
+}
+
+// ---- the console fleet page (Task 9) --------------------------------------
+//
+// GET /a/{sqid}/fleets/{fleet} is member-readable (any role sees the boxes
+// and placed apps), and its two mutation forms — rotate, detach — are
+// owner-gated, CSRF-checked POSTs onto the same registry writes the CLI API
+// doors above already make (SetFleetBoxToken, SetFleetBoxStatus). Nothing
+// here is a new capability; it is the same fleet, the same rows, on a
+// session instead of a bearer token.
+
+// fleetPageBox is one box's row on the owner's fleet page: the registry's
+// own record (Label, Status) joined to its heartbeat BY LABEL — the
+// "Box.Label equals fleet_boxes.label" identity ruling from Task 6, because
+// the channel label IS the identity, not a machine pseudonym.
+//
+// Reachable covers both halves of "this box has nothing current to show":
+// no heartbeat has ever joined this row at all (Task 6's KNOWN
+// DEGRADATION — a box with invalid fleet identity config heartbeats under a
+// hashed pseudonym label instead, which never joins here), and a heartbeat
+// joined once but has since gone stale (status.BoxStale against
+// status.SnapshotPeriod, the same threshold HostRows/view.go uses for the
+// platform's own operator page). Both cases render as "no numbers", never a
+// guess — Age distinguishes them for display (see the doc comment on it)
+// but neither ever carries Metrics.
+type fleetPageBox struct {
+	Label  string
+	Status string // "active" | "detached" — registry.FleetBox.Status, never TokenHash
+	// Reachable is true only for a heartbeat that both joined and is fresh.
+	Reachable bool
+	// Age is how long ago the last heartbeat was seen, pre-rendered
+	// ("1h2m") by humanAge (view.go) — set only when a heartbeat joined but
+	// has gone stale. Empty AND Reachable false together mean no heartbeat
+	// has ever joined this row: "no heartbeat yet", not "0m ago".
+	Age string
+	// Tunnel and Metrics are set only when Reachable — an unreachable or
+	// never-joined box shows no numbers at all, ever (mirrors HostRows).
+	Tunnel  string
+	Metrics *status.BoxMetrics
+}
+
+// fleetPagePlacedApp is one app placed on this fleet: its name and the
+// routes (by host) that carry the placement — registry.Route rows whose
+// Region is registry.PlacementTarget(fleet), grouped by App.
+type fleetPagePlacedApp struct {
+	App   string
+	Hosts []string
+}
+
+// resolveOwnedFleet is the browser routes' fleet-ownership check — the
+// page-side twin of apiFleet above, and for the identical reason: fleet
+// names are one flat, cross-account namespace (this file's package doc
+// comment), so an unknown fleet and one owned by a DIFFERENT account must
+// answer with the exact same http.NotFound an unrouted URL gets, never a
+// distinguishable "no such fleet" message that would turn this into a
+// cross-account oracle. Every browser door onto a {sqid}/{fleet} URL calls
+// this AFTER its own membership gate (account or owner), never before.
+func (s *Server) resolveOwnedFleet(w http.ResponseWriter, r *http.Request, acct *Account) (*registry.Fleet, *registry.Registry, bool) {
+	reg, err := openRegistry(s.cfg.Registry)
+	if err != nil {
+		log.Printf("console: fleet page: open registry: %v", err)
+		s.renderMessage(w, r, http.StatusInternalServerError, "Error", "Could not reach the fleet registry.")
+		return nil, nil, false
+	}
+	name := r.PathValue("fleet")
+	f, err := reg.GetFleet(name)
+	if err != nil {
+		log.Printf("console: fleet page %s/%s: %v", acct.Sqid, name, err)
+		s.renderMessage(w, r, http.StatusInternalServerError, "Error", "Could not read the fleet.")
+		return nil, nil, false
+	}
+	if f == nil || f.Account != acct.Sqid {
+		http.NotFound(w, r)
+		return nil, nil, false
+	}
+	return f, reg, true
+}
+
+// accountFleet gates GET .../fleets/{fleet}: session membership, any role —
+// a member reads the same page an owner does, just without its forms (the
+// template's own {{if .IsOwner}} checks, not a second gate here).
+func (s *Server) accountFleet(w http.ResponseWriter, r *http.Request) (addr, raw string, acct *Account, role string, fleet *registry.Fleet, reg *registry.Registry, ok bool) {
+	addr, raw, acct, role, ok = s.account(w, r)
+	if !ok {
+		return "", "", nil, "", nil, nil, false
+	}
+	fleet, reg, ok = s.resolveOwnedFleet(w, r, acct)
+	if !ok {
+		return "", "", nil, "", nil, nil, false
+	}
+	return addr, raw, acct, role, fleet, reg, true
+}
+
+// ownerFleet gates the two mutation doors (rotate, detach): owner only,
+// same byte-identical-404 fleet resolution accountFleet uses.
+func (s *Server) ownerFleet(w http.ResponseWriter, r *http.Request) (addr, raw string, acct *Account, fleet *registry.Fleet, reg *registry.Registry, ok bool) {
+	addr, raw, acct, ok = s.owner(w, r)
+	if !ok {
+		return "", "", nil, nil, nil, false
+	}
+	fleet, reg, ok = s.resolveOwnedFleet(w, r, acct)
+	if !ok {
+		return "", "", nil, nil, nil, false
+	}
+	return addr, raw, acct, fleet, reg, true
+}
+
+// loadFleetPage reads everything the fleet page's body needs beyond the
+// fleet record itself: every registered box, each joined to its own
+// heartbeat (read through release.NewPrefixStore(s.cfg.Releases,
+// "fleets/<fleet>/"), the same rebasing a real fleet box's agent writes
+// through — release/store.go's doc comment on prefixStore names this page
+// as its second caller), and every route this account owns whose Region
+// places it on this fleet, grouped by app.
+//
+// Every failure here is soft: a box list, heartbeat read, or route list
+// that errors is logged and degrades to "nothing to show" for that section
+// (warn carries the first one, for a flash banner) — this page must never
+// 500 because one of three independent reads had a bad moment, the same
+// posture HostRows (view.go) and handleFleet already take.
+func (s *Server) loadFleetPage(ctx context.Context, reg *registry.Registry, acct *Account, fleet *registry.Fleet) (boxes []fleetPageBox, apps []fleetPagePlacedApp, warn string) {
+	regBoxes, err := reg.ListFleetBoxes(fleet.Name)
+	if err != nil {
+		log.Printf("console: fleet page %s/%s: list boxes: %v", acct.Sqid, fleet.Name, err)
+		warn = "Could not list this fleet's boxes."
+	}
+
+	// A console with no deployment bucket configured has no heartbeats to
+	// read at all — every box renders as "no heartbeat yet", not an error.
+	heartbeats := map[string]status.Box{}
+	if s.cfg.Releases != nil {
+		hbs, err := status.LoadBoxes(ctx, release.NewPrefixStore(s.cfg.Releases, "fleets/"+fleet.Name+"/"))
+		if err != nil {
+			log.Printf("console: fleet page %s/%s: load heartbeats: %v", acct.Sqid, fleet.Name, err)
+		} else {
+			for _, b := range hbs {
+				heartbeats[b.Label] = b
+			}
+		}
+	}
+
+	now := time.Now()
+	boxes = make([]fleetPageBox, 0, len(regBoxes))
+	for _, b := range regBoxes {
+		row := fleetPageBox{Label: b.Label, Status: b.Status}
+		// Join key is the label, per the Task 6 identity ruling in this
+		// function's doc comment — an orphan heartbeat under some OTHER
+		// label (a box heartbeating under a hashed pseudonym) simply never
+		// matches here, which is exactly the degrade-safely behaviour this
+		// row is built to have: it falls through to the zero-value
+		// Reachable=false, Age="" case below, "no heartbeat yet".
+		if hb, joined := heartbeats[b.Label]; joined {
+			if status.BoxStale(hb, now, status.SnapshotPeriod) {
+				row.Age = humanAge(now.Sub(hb.GeneratedAt))
+			} else {
+				row.Reachable = true
+				if hb.Metrics != nil {
+					row.Tunnel = hb.Metrics.Tunnel
+					row.Metrics = hb.Metrics
+				}
+			}
+		}
+		boxes = append(boxes, row)
+	}
+
+	routes, err := reg.List()
+	if err != nil {
+		log.Printf("console: fleet page %s/%s: list routes: %v", acct.Sqid, fleet.Name, err)
+		if warn == "" {
+			warn = "Could not list this fleet's placed apps."
+		}
+		return boxes, nil, warn
+	}
+	target := registry.PlacementTarget(fleet.Name)
+	byApp := map[string][]string{}
+	for _, rt := range routes {
+		if rt.Account != acct.Sqid || rt.Region != target {
+			continue
+		}
+		byApp[rt.App] = append(byApp[rt.App], rt.Host)
+	}
+	names := make([]string, 0, len(byApp))
+	for app := range byApp {
+		names = append(names, app)
+	}
+	sort.Strings(names)
+	apps = make([]fleetPagePlacedApp, 0, len(names))
+	for _, app := range names {
+		hosts := byApp[app]
+		sort.Strings(hosts)
+		apps = append(apps, fleetPagePlacedApp{App: app, Hosts: hosts})
+	}
+	return boxes, apps, warn
+}
+
+// handleFleetPage serves GET /a/{sqid}/fleets/{fleet}.
+func (s *Server) handleFleetPage(w http.ResponseWriter, r *http.Request) {
+	addr, raw, acct, role, fleet, reg, ok := s.accountFleet(w, r)
+	if !ok {
+		return
+	}
+	p := s.accountPage(w, r, addr, raw, acct, role)
+	p.Title = fleet.Name
+	p.FleetDetail = fleet
+	boxes, apps, warn := s.loadFleetPage(r.Context(), reg, acct, fleet)
+	p.FleetBoxes = boxes
+	p.FleetApps = apps
+	if warn != "" && p.FlashErr == "" {
+		p.FlashErr = warn
+	}
+	s.render(w, http.StatusOK, "fleetdetail", p)
+}
+
+// fleetPageURL is where the two mutation POSTs below redirect back to on an
+// ordinary (non-token) outcome.
+func fleetPageURL(sqid, fleet string) string {
+	return "/a/" + url.PathEscape(sqid) + "/fleets/" + url.PathEscape(fleet)
+}
+
+// handleFleetRotateBoxPage answers the owner's "Rotate token" form: the
+// same SetFleetBoxToken write handleAPIFleetRotateBox makes, with the fresh
+// plaintext shown directly in this response — never redirected, never put
+// in a flash cookie — so it is on the page exactly once, the way
+// printFleetToken (fleets.go, the CLI) prints it exactly once to stdout.
+// ROTATION IS NOT REVOCATION, same warning, same reasoning: see
+// handleAPIFleetRotateBox's doc comment.
+func (s *Server) handleFleetRotateBoxPage(w http.ResponseWriter, r *http.Request) {
+	addr, raw, acct, fleet, reg, ok := s.ownerFleet(w, r)
+	if !ok {
+		return
+	}
+	if subtle.ConstantTimeCompare([]byte(r.FormValue("csrf")), []byte(raw)) != 1 {
+		s.renderMessage(w, r, http.StatusForbidden, "Refused", "Cross-site request blocked.")
+		return
+	}
+	back := func(kind, msg string) {
+		s.setFlash(w, kind, msg)
+		http.Redirect(w, r, fleetPageURL(acct.Sqid, fleet.Name), http.StatusSeeOther)
+	}
+	label := strings.TrimSpace(r.FormValue("label"))
+	box, err := findFleetBox(reg, fleet.Name, label)
+	if err != nil {
+		log.Printf("console: fleet rotate %s/%s/%s: %v", acct.Sqid, fleet.Name, label, err)
+		back("err", "Could not read the box.")
+		return
+	}
+	if box == nil {
+		back("err", "No such box.")
+		return
+	}
+	plaintext, hash, err := mintFleetToken()
+	if err != nil {
+		log.Printf("console: fleet rotate %s/%s/%s: mint token: %v", acct.Sqid, fleet.Name, label, err)
+		back("err", "Could not mint a token — try again.")
+		return
+	}
+	if err := reg.SetFleetBoxToken(fleet.Name, label, hash); err != nil {
+		log.Printf("console: fleet rotate %s/%s/%s: %v", acct.Sqid, fleet.Name, label, err)
+		back("err", "Could not rotate the token — try again.")
+		return
+	}
+	s.audit(acct, fleet.Name, addr, "fleet-rotate-box", "rotated the token for "+fleet.Name+"/"+label+" (console)")
+
+	p := s.accountPage(w, r, addr, raw, acct, RoleOwner)
+	p.Title = fleet.Name
+	p.FleetDetail = fleet
+	boxes, apps, warn := s.loadFleetPage(r.Context(), reg, acct, fleet)
+	p.FleetBoxes = boxes
+	p.FleetApps = apps
+	p.FlashErr = warn
+	p.RotatedLabel = label
+	p.RotatedToken = plaintext
+	s.render(w, http.StatusOK, "fleetdetail", p)
+}
+
+// handleFleetDetachBoxPage answers the owner's "Detach" form: the same
+// SetFleetBoxStatus write handleAPIFleetDetachBox makes. No secret to show,
+// so this redirects back to the fleet page with an ordinary flash notice.
+func (s *Server) handleFleetDetachBoxPage(w http.ResponseWriter, r *http.Request) {
+	addr, raw, acct, fleet, reg, ok := s.ownerFleet(w, r)
+	if !ok {
+		return
+	}
+	if subtle.ConstantTimeCompare([]byte(r.FormValue("csrf")), []byte(raw)) != 1 {
+		s.renderMessage(w, r, http.StatusForbidden, "Refused", "Cross-site request blocked.")
+		return
+	}
+	back := func(kind, msg string) {
+		s.setFlash(w, kind, msg)
+		http.Redirect(w, r, fleetPageURL(acct.Sqid, fleet.Name), http.StatusSeeOther)
+	}
+	label := strings.TrimSpace(r.FormValue("label"))
+	box, err := findFleetBox(reg, fleet.Name, label)
+	if err != nil {
+		log.Printf("console: fleet detach %s/%s/%s: %v", acct.Sqid, fleet.Name, label, err)
+		back("err", "Could not read the box.")
+		return
+	}
+	if box == nil {
+		back("err", "No such box.")
+		return
+	}
+	if err := reg.SetFleetBoxStatus(fleet.Name, label, "detached"); err != nil {
+		log.Printf("console: fleet detach %s/%s/%s: %v", acct.Sqid, fleet.Name, label, err)
+		back("err", "Could not detach the box — try again.")
+		return
+	}
+	s.audit(acct, fleet.Name, addr, "fleet-detach-box", "detached "+fleet.Name+"/"+label+" (console)")
+	back("ok", "Detached "+fleet.Name+"/"+label+".")
 }
