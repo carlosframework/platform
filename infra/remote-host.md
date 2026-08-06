@@ -69,6 +69,15 @@ route first, then back it with the tunnel channel:
     carlos add <h>
     carlos route -host <h> -tunnel <name>
 
+## Fleet boxes (customer fleets)
+
+Fleet boxes use the same agent with the fleet env contract documented in
+`infra/dev/region-pi.md` (the worked example) and specified in
+`docs/superpowers/specs/2026-08-05-customer-fleets-design.md`. The `carlos add`
+and `carlos route -tunnel` ceremony documented above applies only to platform
+remote boxes (tito hq), NOT fleet boxes — fleet instances are placed at app
+create time and boxes auto-join fleet registries.
+
 ## Security note
 
 In `-dev` (HTTP) edge mode the registration bearer token travels in clear
