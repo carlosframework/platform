@@ -382,6 +382,101 @@ func TestFingerprintChangesOnTokenRotation(t *testing.T) {
 	}
 }
 
+// TestFingerprintChangesOnFleetBoxRestamp is the Task 10 regression pin —
+// the defect the two-box e2e (internal/edge/fleet_e2e_test.go) surfaced. A
+// failover restamps routes.fleet_box (ReconcileFleetBindings -> SetFleetBox)
+// between two labels of the SAME length, which is the common case for fleet
+// box labels ("box-a"/"box-b", "pi-1"/"pi-2"). Before the fleet-placement
+// projection was added to Fingerprint, that write changed nothing the
+// aggregate looked at — fleet_box is not in the routes weighted sum at all —
+// so the edge never reloaded, kept the dead box's label captured in its
+// fleet proxy, and dispatched straight back to it the moment it re-dialed.
+// Unlike an operator's route edit, a restamp is unattended: there is nobody
+// there to SIGHUP.
+func TestFingerprintChangesOnFleetBoxRestamp(t *testing.T) {
+	reg := openTestRegistry(t)
+	if err := reg.Upsert(Route{Host: "app.example", Kind: "instance", Region: PlacementTarget("pi"), FleetBox: "box-a"}); err != nil {
+		t.Fatal(err)
+	}
+	before, err := reg.Fingerprint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.SetFleetBox("app.example", "box-b"); err != nil {
+		t.Fatal(err)
+	}
+	after, err := reg.Fingerprint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if before == after {
+		t.Fatalf("fingerprint unchanged across a same-length fleet_box restamp: %q — the edge would keep routing to the box that died", after)
+	}
+}
+
+// TestFingerprintChangesOnPlacement: the same projection covers the OTHER
+// column fleet dispatch reads — Region. Placing an existing route on a fleet
+// (`carlos apps -place`, a different PROCESS from the edge, so the
+// fingerprint poll is the only path in) must be visible too.
+func TestFingerprintChangesOnPlacement(t *testing.T) {
+	reg := openTestRegistry(t)
+	if err := reg.Upsert(Route{Host: "app.example", Kind: "instance"}); err != nil {
+		t.Fatal(err)
+	}
+	before, err := reg.Fingerprint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.SetPlacement("app.example", PlacementTarget("pi")); err != nil {
+		t.Fatal(err)
+	}
+	mid, err := reg.Fingerprint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if before == mid {
+		t.Fatalf("fingerprint unchanged when a route was placed on a fleet: %q", mid)
+	}
+	// ...and clearing it again is equally visible (the row drops out of the
+	// projection rather than lingering as a stale entry).
+	if err := reg.SetPlacement("app.example", ""); err != nil {
+		t.Fatal(err)
+	}
+	after, err := reg.Fingerprint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after == mid {
+		t.Fatalf("fingerprint unchanged when a route left fleet placement: %q", after)
+	}
+}
+
+// A registry with no fleet-placed routes at all — every deployment in the
+// fleet today — must produce a STABLE fingerprint across repeated polls: the
+// projection is a GROUP_CONCAT, and one that flapped (or that grew with
+// unrelated routes) would make the edge reload every 2s forever.
+func TestFingerprintStableWithoutFleetRoutes(t *testing.T) {
+	reg := openTestRegistry(t)
+	for _, h := range []string{"one.example", "two.example", "three.example"} {
+		if err := reg.Upsert(Route{Host: h, Kind: "service", Addr: "127.0.0.1:1", Region: "eu"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	first, err := reg.Fingerprint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 5; i++ {
+		again, err := reg.Fingerprint()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if again != first {
+			t.Fatalf("fingerprint flapped with no writes at all: %q then %q", first, again)
+		}
+	}
+}
+
 // TestFleetPlacement pins the "fleet/<name>" grammar Route.Region carries
 // when a route is bound to a customer fleet: the prefix alone is not enough,
 // the name half must also pass ValidTunnelName, and a bare region code (a

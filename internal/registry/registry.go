@@ -1087,6 +1087,30 @@ WHERE kind = 'instance' AND next_due > 0 AND next_due <= ? ORDER BY host`, now)
 // rev is what makes a fixed-length-value rewrite visible, the same job
 // COUNT/MAX(rowid) do for inserts/deletes and LENGTH does for
 // variable-length rewrites.
+//
+// The FOURTH component is the fleet-placement projection, and it is a
+// verbatim value list rather than a weighted length sum for a reason the
+// two-box e2e (internal/edge/fleet_e2e_test.go) found the hard way: the
+// routes aggregate above covers neither `region` nor `fleet_box`, so a
+// failover restamp (ReconcileFleetBindings -> SetFleetBox, box-a -> box-b)
+// left the fingerprint byte-identical and the edge kept dispatching to the
+// box that had died — rule 1 pointing at a corpse the moment it re-dialed,
+// with no operator around to SIGHUP, because a restamp is UNATTENDED where
+// an operator's `carlos route` edit is not. Adding LENGTH(fleet_box) would
+// not have fixed it either: fleet box labels are overwhelmingly the same
+// length as each other ("pi-1"/"pi-2", "box-a"/"box-b"), which is exactly
+// the blind spot the paragraph above documents. So this component carries
+// the VALUES — rowid=region>fleet_box per row — and is restricted to
+// fleet-relevant rows (a fleet placement target, or a stamped box), which
+// keeps it empty on every non-fleet deployment and bounded by the fleet's
+// own route count on the rest. Every transition is visible: a route
+// entering fleet placement appears, one leaving drops out, a restamp
+// changes its entry.
+//
+// The ORDER BY rowid in the subquery is what makes GROUP_CONCAT's result
+// deterministic across polls; a hypothetical reordering would only cost a
+// redundant reload (idempotent), never a missed change — the failure mode
+// worth engineering against is the false NEGATIVE.
 func (r *Registry) Fingerprint() (string, error) {
 	db, err := sql.Open("sqlite", r.path)
 	if err != nil {
@@ -1113,6 +1137,12 @@ SELECT
           COALESCE(SUM(rowid*31 + LENGTH(fleet)*37 + LENGTH(label)*41
                     + LENGTH(token_hash)*43 + LENGTH(status)*47 + rev*59),0)
    FROM fleet_boxes)
+  || ':' ||
+  (SELECT COALESCE(GROUP_CONCAT(v, ','), '')
+     FROM (SELECT rowid || '=' || region || '>' || fleet_box AS v
+             FROM routes
+            WHERE fleet_box <> '' OR region LIKE 'fleet/%'
+            ORDER BY rowid))
 `).Scan(&fp)
 	return fp, err
 }
