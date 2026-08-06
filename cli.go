@@ -170,6 +170,15 @@ func runAdd(args []string) {
 	// The account is stamped on the row: it is what adopt and the edge build
 	// this app's bucket keys from. Reads still fall back to the legacy
 	// unqualified keys, so an unmigrated app added here keeps working.
+	//
+	// An upsert over an existing host is a rewrite, not a creation, and the
+	// verb the operator reads back must say which one happened (issue #69):
+	// "added" printed over a rewrite is how vitogo's operator was left
+	// believing a fresh row existed while a running edge kept the old one.
+	existing, err := r.Get(host)
+	if err != nil {
+		log.Fatal(err)
+	}
 	if err := r.Upsert(registry.Route{
 		Host: host, Slug: *slug, Kind: *kind, Socket: *socket, Addr: *addr,
 		App: *app, Account: account,
@@ -178,7 +187,11 @@ func runAdd(args []string) {
 	}); err != nil {
 		log.Fatal(err)
 	}
-	fmt.Printf("%s %s\n", colorFor(os.Stdout).ok("added"), host)
+	if existing != nil {
+		fmt.Printf("%s %s (existing route)\n", colorFor(os.Stdout).ok("updated"), host)
+	} else {
+		fmt.Printf("%s %s\n", colorFor(os.Stdout).ok("added"), host)
+	}
 }
 
 func runRemove(args []string) {
