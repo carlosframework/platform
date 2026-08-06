@@ -170,6 +170,8 @@ func (s *Server) handleAPICreateApp(w http.ResponseWriter, r *http.Request) {
 	case claimInvalid:
 		jsonError(w, http.StatusBadRequest,
 			"invalid app name — lowercase letters, digits, and dashes, starting with a letter")
+	case claimReserved:
+		jsonError(w, http.StatusConflict, "that name is reserved")
 	case claimTaken:
 		jsonError(w, http.StatusConflict, "that name is taken")
 	case claimCheckFailed, claimCreateFailed:
@@ -184,6 +186,10 @@ func (s *Server) handleAPICreateApp(w http.ResponseWriter, r *http.Request) {
 			"account": acct.Sqid, "app": name,
 			"url": s.cfg.Origin + "/a/" + url.PathEscape(acct.Sqid) + "/apps/" + url.PathEscape(name),
 		})
+	default:
+		// Any future claimOutcome lands here rather than silently 200ing
+		// with an empty body — see the reserved-name finding this guards.
+		jsonError(w, http.StatusInternalServerError, "could not create the app — try again")
 	}
 }
 

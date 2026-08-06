@@ -2043,6 +2043,13 @@ func TestAPICreateAppRefusalMatrix(t *testing.T) {
 	if status, out := postJSON(t, fx.ts.URL+"/api/cli/apps/bab/new", map[string]string{"name": "9lives"}, token); status != http.StatusBadRequest {
 		t.Fatalf("invalid name = %d %v, want 400", status, out)
 	}
+	// "new" is the literal name the console's own routes shadow — claimApp's
+	// claimReserved leg, refused before any store read/write.
+	if status, out := postJSON(t, fx.ts.URL+"/api/cli/apps/bab/new", map[string]string{"name": "new"}, token); status != http.StatusConflict {
+		t.Fatalf("reserved name = %d %v, want 409", status, out)
+	} else if !strings.Contains(str(t, out, "error"), "reserved") {
+		t.Fatalf("reserved name error = %v, want it to say reserved", out)
+	}
 	// kass is the fixture's already-claimed app.
 	if status, out := postJSON(t, fx.ts.URL+"/api/cli/apps/bab/new", map[string]string{"name": "kass"}, token); status != http.StatusConflict {
 		t.Fatalf("claimed name = %d %v, want 409", status, out)
