@@ -260,6 +260,7 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	s.mux.HandleFunc("GET /a/{sqid}/apps/new", s.handleNewAppForm)
 	s.mux.HandleFunc("POST /a/{sqid}/apps/new", s.handleNewApp)
 	s.mux.HandleFunc("GET /a/{sqid}/apps/{app}", s.handleApp)
+	s.mux.HandleFunc("GET /a/{sqid}/apps/{app}/releases", s.handleAppReleases)
 	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/promote", s.handlePromote)
 	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/rollback", s.handleRollback)
 	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/production", s.handleProduction)
@@ -1345,6 +1346,22 @@ func (s *Server) handleApp(w http.ResponseWriter, r *http.Request) {
 	s.render(w, http.StatusOK, "app", p)
 }
 
+// handleAppReleases is the deploy surface: every shipped release, the
+// channels they promote onto, and the canaries riding ahead.
+func (s *Server) handleAppReleases(w http.ResponseWriter, r *http.Request) {
+	p, acct, ok := s.appPage(w, r, "releases")
+	if !ok {
+		return
+	}
+	versions, err := Versions(s.cfg.Releases, acct.Sqid, p.AppName)
+	if err != nil {
+		log.Printf("console: versions %s: %v", p.AppName, err)
+		p.FlashErr = "Could not list this app's releases."
+	}
+	p.Versions = versions
+	s.render(w, http.StatusOK, "app_releases", p)
+}
+
 // eventsCap bounds the app page's recent-activity list.
 const eventsCap = 10
 
@@ -1552,7 +1569,11 @@ func (s *Server) handlePromote(w http.ResponseWriter, r *http.Request) {
 	}
 	back := func(kind, msg string) {
 		s.setFlash(w, kind, msg)
-		http.Redirect(w, r, "/a/"+url.PathEscape(acct.Sqid)+"/apps/"+url.PathEscape(app), http.StatusSeeOther)
+		dest := "/a/" + url.PathEscape(acct.Sqid) + "/apps/" + url.PathEscape(app)
+		if r.FormValue("back") == "releases" {
+			dest += "/releases"
+		}
+		http.Redirect(w, r, dest, http.StatusSeeOther)
 	}
 	channel := strings.TrimSpace(r.FormValue("new_channel"))
 	if channel == "" {
@@ -1685,7 +1706,11 @@ func (s *Server) handleRollback(w http.ResponseWriter, r *http.Request) {
 	}
 	back := func(kind, msg string) {
 		s.setFlash(w, kind, msg)
-		http.Redirect(w, r, "/a/"+url.PathEscape(acct.Sqid)+"/apps/"+url.PathEscape(app), http.StatusSeeOther)
+		dest := "/a/" + url.PathEscape(acct.Sqid) + "/apps/" + url.PathEscape(app)
+		if r.FormValue("back") == "releases" {
+			dest += "/releases"
+		}
+		http.Redirect(w, r, dest, http.StatusSeeOther)
 	}
 	channel := strings.TrimSpace(r.FormValue("channel"))
 	if !release.ValidChannel(channel) {
@@ -1890,7 +1915,11 @@ func (s *Server) handleNewCanary(w http.ResponseWriter, r *http.Request) {
 	}
 	back := func(kind, msg string) {
 		s.setFlash(w, kind, msg)
-		http.Redirect(w, r, "/a/"+url.PathEscape(acct.Sqid)+"/apps/"+url.PathEscape(app), http.StatusSeeOther)
+		dest := "/a/" + url.PathEscape(acct.Sqid) + "/apps/" + url.PathEscape(app)
+		if r.FormValue("back") == "releases" {
+			dest += "/releases"
+		}
+		http.Redirect(w, r, dest, http.StatusSeeOther)
 	}
 	name := strings.ToLower(strings.TrimSpace(r.FormValue("name")))
 	if !canaryNameRe.MatchString(name) {
@@ -1962,7 +1991,11 @@ func (s *Server) handleRetireCanary(w http.ResponseWriter, r *http.Request) {
 	}
 	back := func(kind, msg string) {
 		s.setFlash(w, kind, msg)
-		http.Redirect(w, r, "/a/"+url.PathEscape(acct.Sqid)+"/apps/"+url.PathEscape(app), http.StatusSeeOther)
+		dest := "/a/" + url.PathEscape(acct.Sqid) + "/apps/" + url.PathEscape(app)
+		if r.FormValue("back") == "releases" {
+			dest += "/releases"
+		}
+		http.Redirect(w, r, dest, http.StatusSeeOther)
 	}
 	name := strings.ToLower(strings.TrimSpace(r.FormValue("name")))
 	if !canaryNameRe.MatchString(name) {

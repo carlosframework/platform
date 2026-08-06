@@ -1,0 +1,115 @@
+{{define "app_releases"}}{{template "top" .}}
+{{if .Flash}}<p class="banner">{{.Flash}}</p>{{end}}
+{{if .FlashErr}}<p class="banner error">{{.FlashErr}}</p>{{end}}
+{{template "appnav" .}}
+
+<h2>Channels</h2>
+{{if .Detail.Channels}}
+<div class="tablewrap">
+<table>
+  <tr><th>Channel</th><th>Version</th><th>Promoted</th><th>Bake</th><th></th></tr>
+  {{range .Detail.Channels}}
+  <tr>
+    <td>{{.Name}}</td>
+    {{if .Err}}
+    <td colspan="3" class="error">{{.Err}}</td>
+    {{else}}
+    <td><code>{{.Version}}</code></td>
+    <td>{{fmtTime .PromotedAt}}</td>
+    <td>{{if .BakedUntil.IsZero}}live{{else}}bakes until ~{{fmtTime .BakedUntil}}{{end}}{{if .FastTrack}} · fast-tracked{{end}}</td>
+    {{end}}
+    <td>{{if and $.CanPromote .HasHistory (not .Err)}}
+      <form method="post" action="{{$.Base}}/apps/{{$.Detail.App}}/rollback">
+        <input type="hidden" name="csrf" value="{{$.CSRF}}">
+        <input type="hidden" name="channel" value="{{.Name}}">
+        <input type="hidden" name="back" value="releases">
+        <button type="submit" class="linkish danger">Roll back</button>
+      </form>
+    {{end}}</td>
+  </tr>
+  {{end}}
+</table>
+</div>
+<p class="small">Bake times are an approximation from each channel's default hold and the promotion time; the authoritative clock is each box's own first-seen record. Rollback never bakes.</p>
+{{else}}<p class="small">No channels yet.</p>{{end}}
+
+<h2>Canaries</h2>
+{{if .Detail.Canaries}}
+<div class="tablewrap">
+<table>
+  <tr><th>Name</th><th>Channel</th><th>Version</th><th>Created</th><th>URL</th><th></th></tr>
+  {{range .Detail.Canaries}}
+  <tr>
+    <td>{{.Name}}</td>
+    <td><code>{{.Channel}}</code></td>
+    {{if .Err}}
+    <td colspan="3" class="error">{{.Err}}</td>
+    {{else}}
+    <td><code>{{.Version}}</code></td>
+    <td>{{fmtTime .PromotedAt}}</td>
+    <td>{{if .Hosts}}{{range .Hosts}}<a href="https://{{.}}">{{.}}</a> {{end}}{{else}}no host yet{{end}}</td>
+    {{end}}
+    <td>{{if $.CanPromote}}
+      <form method="post" action="{{$.Base}}/apps/{{$.Detail.App}}/canary/retire">
+        <input type="hidden" name="csrf" value="{{$.CSRF}}">
+        <input type="hidden" name="name" value="{{.Name}}">
+        <input type="hidden" name="back" value="releases">
+        <button type="submit" class="linkish danger">Retire</button>
+      </form>
+    {{end}}</td>
+  </tr>
+  {{end}}
+</table>
+</div>
+{{else}}<p class="small">No canaries — a canary is a fresh channel serving one chosen release immediately, with no bake window.</p>{{end}}
+{{if and .CanPromote .Versions}}
+<form class="signin" method="post" action="{{.Base}}/apps/{{.Detail.App}}/canary">
+  <input type="hidden" name="csrf" value="{{.CSRF}}">
+  <input type="hidden" name="back" value="releases">
+  <input type="text" name="name" placeholder="rc-2">
+  <select name="version">
+    {{range .Versions}}{{if not .Err}}<option value="{{.Version}}">{{.Version}}</option>{{end}}{{end}}
+  </select>
+  <button type="submit">Create canary</button>
+</form>
+<p class="small">Creates channel <code>canary/&lt;name&gt;</code> pointing at the chosen release — serving immediately, no bake. It gets its URL from a host that follows the channel: <code>carlos add -app {{.Detail.App}} -channel canary/&lt;name&gt; &lt;host&gt;</code>.</p>
+{{end}}
+
+<h2>Releases</h2>
+{{if .Versions}}
+<div class="tablewrap">
+<table>
+  <tr><th>Version</th><th>Kind</th><th>Built</th>{{if .CanPromote}}<th>Promote</th>{{end}}</tr>
+  {{range .Versions}}
+  <tr>
+    <td><code>{{.Version}}</code></td>
+    {{if .Err}}
+    <td colspan="2" class="error">{{.Err}}</td>
+    {{else}}
+    <td>{{.Kind}}</td>
+    <td>{{if .BuiltAt}}{{.BuiltAt}}{{else}}—{{end}}</td>
+    {{end}}
+    {{if $.CanPromote}}<td>
+      <form method="post" action="{{$.Base}}/apps/{{$.Detail.App}}/promote">
+        <input type="hidden" name="csrf" value="{{$.CSRF}}">
+        <input type="hidden" name="version" value="{{.Version}}">
+        <input type="hidden" name="back" value="releases">
+        <select name="channel">
+          {{range $.Detail.Channels}}<option value="{{.Name}}">{{.Name}}</option>{{end}}
+        </select>
+        <input type="text" name="new_channel" placeholder="or a new channel" size="14">
+        <button type="submit" class="linkish">Promote</button>
+      </form>
+    </td>{{end}}
+  </tr>
+  {{end}}
+</table>
+</div>
+{{else}}
+<p>Nothing shipped yet. Ship your first release from your repo:</p>
+<pre><code>carlos ship -app {{.Detail.App}} -version $(git rev-parse --short HEAD) -target linux-arm64 &lt;binary&gt;
+carlos ship -app {{.Detail.App}} -kind static -version v1 &lt;site-dir&gt;</code></pre>
+<p class="small">Releases appear here once shipped, and get promoted to channels from this page.</p>
+{{end}}
+{{if not .CanPromote}}<p class="small">Promotions disabled: no signing key on this host.</p>{{end}}
+{{template "bottom" .}}{{end}}

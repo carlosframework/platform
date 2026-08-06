@@ -488,6 +488,25 @@ func TestAppTabBar(t *testing.T) {
 	}
 }
 
+func TestReleasesTab(t *testing.T) {
+	fx := newConsoleFixture(t)
+	c := signInPaul(t, fx)
+	status, _, body := get(t, c, fx.u("/apps/kass/releases"))
+	if status != 200 {
+		t.Fatalf("GET releases tab = %d", status)
+	}
+	for _, want := range []string{
+		`aria-current="page">Releases</a>`,
+		"<h2>Channels</h2>", "<h2>Canaries</h2>", "<h2>Releases</h2>",
+		`name="back" value="releases"`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("releases tab missing %q", want)
+		}
+	}
+	assertNonMember404(t, fx, "/apps/kass/releases")
+}
+
 // assertNonMember404 signs bob (no membership in the fixture account) in and
 // asserts the account-scoped path answers him byte-identically to an account
 // that does not exist at all.
@@ -770,6 +789,15 @@ func TestRollbackFlow(t *testing.T) {
 	}
 	if _, _, body := get(t, c, fx.u("/apps/kass")); !strings.Contains(body, "Rolled back stable to v1.") {
 		t.Fatal("no rollback flash")
+	}
+
+	// Same happy path, but posted from the releases tab (back=releases): the
+	// redirect must land back on the tab, not the app page. stable is v1 with
+	// v2 in history after the rollback above, so a second rollback is valid.
+	status, loc, _ = postForm(t, c, fx.u("/apps/kass/rollback"),
+		url.Values{"csrf": {csrf}, "channel": {"stable"}, "back": {"releases"}})
+	if status != http.StatusSeeOther || loc != fx.path("/apps/kass/releases") {
+		t.Fatalf("rollback with back=releases = %d -> %q, want %q", status, loc, fx.path("/apps/kass/releases"))
 	}
 }
 
