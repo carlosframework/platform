@@ -15,9 +15,11 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -405,6 +407,85 @@ func TestPlaceStampsRoutesAndInstances(t *testing.T) {
 	got, err = provision.GetRecord(ctx, fx.rel, fx.sqid, "titogo", "acme.go.tito.io")
 	if err != nil || got.Region != "" {
 		t.Fatalf("instance record after clearing: %+v, %v, want Region \"\"", got, err)
+	}
+}
+
+// vanishOnGetStore wraps a release.Store and deletes ONE key out from under
+// itself the first time that key is Get — a stand-in for I4's race: an
+// instance record retired (DeleteRecord) in the gap between handleAPIPlace's
+// List of a prefix and its per-key SetRecordRegion write reaching that same
+// key. Every other key, and every other method, is the embedded Store's real
+// behavior untouched.
+type vanishOnGetStore struct {
+	release.Store
+	vanish  string
+	deleted bool
+}
+
+func (v *vanishOnGetStore) Get(ctx context.Context, key string) ([]byte, string, error) {
+	if key == v.vanish && !v.deleted {
+		v.deleted = true
+		if err := v.Store.Delete(ctx, key); err != nil {
+			return nil, "", err
+		}
+	}
+	return v.Store.Get(ctx, key)
+}
+
+// TestPlaceSkipsVanishedRecordMidWalk is I4 (final customer-fleets review):
+// handleAPIPlace's instance-record walk lists a prefix, then writes each key
+// it found. If one of those records is deleted in the gap between the list
+// and its own write — SetRecordRegion returns an os.ErrNotExist-wrapped
+// error — that must be a logged skip, not a 502 that fails the whole
+// placement (and not silently swallowing some OTHER error, which still must
+// fail the call). The surviving record must still get stamped.
+func TestPlaceSkipsVanishedRecordMidWalk(t *testing.T) {
+	fx, token := fleetFixture(t, "code-place-vanish")
+	now := time.Now()
+	if _, err := fx.st.CreateAppIn(OpsAccountID, "titogo", "paul@keymail.dev", now); err != nil {
+		t.Fatal(err)
+	}
+	reg := openTestReg(t, fx)
+	for _, host := range []string{"acme.go.tito.io", "ghost.go.tito.io"} {
+		if err := reg.Upsert(registry.Route{Host: host, Kind: "instance", App: "titogo", Account: fx.sqid}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if status, body := postJSON(t, fleetsURL(fx, fx.sqid)+"/new",
+		map[string]string{"name": "pi", "bucket": "pi-fleet-data"}, token); status != http.StatusOK {
+		t.Fatalf("create fleet = %d %v", status, body)
+	}
+
+	ctx := context.Background()
+	for _, host := range []string{"acme.go.tito.io", "ghost.go.tito.io"} {
+		rec := provision.Record{Schema: 1, Host: host, Slug: strings.SplitN(host, ".", 2)[0], App: "titogo",
+			Account: fx.sqid, Channel: "stable", CreatedAt: now.UTC()}
+		if err := provision.CreateRecord(ctx, fx.rel, rec); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Swap the server's store for one that deletes ghost's record the
+	// instant handleAPIPlace's walk tries to read it — after the List that
+	// found it, exactly the race SetRecordRegion's os.ErrNotExist-wrapped
+	// return exists to name.
+	ghostKey := provision.RecordKey(fx.sqid, "titogo", "ghost.go.tito.io")
+	fx.srv.cfg.Releases = &vanishOnGetStore{Store: fx.rel, vanish: ghostKey}
+
+	status, body := postJSON(t, placeURL(fx, "titogo"), map[string]string{"target": "fleet/pi"}, token)
+	if status != http.StatusOK {
+		t.Fatalf("place = %d %v, want 200 (a vanished record mid-walk must not 502 the call)", status, body)
+	}
+
+	got, err := provision.GetRecord(ctx, fx.rel, fx.sqid, "titogo", "acme.go.tito.io")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Region != "fleet/pi" {
+		t.Fatalf("surviving record Region = %q, want fleet/pi — a vanished sibling must not stop the rest of the walk", got.Region)
+	}
+	if _, err := provision.GetRecord(ctx, fx.rel, fx.sqid, "titogo", "ghost.go.tito.io"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("ghost record: %v, want it to stay gone", err)
 	}
 }
 

@@ -1345,6 +1345,15 @@ func enableTunnelsFromEnv(e *Edge) error {
 		return fmt.Errorf("reload after EnableTunnels: %w", err)
 	}
 	log.Printf("edge: tunnel hub armed on %s (%d static client(s))", host, len(clients))
+	if len(clients) == 0 {
+		// Zero static clients is legitimate (doc comment above), but it is
+		// ALSO exactly what a typo'd CARLOS_TUNNEL_CLIENTS var name produces
+		// (the env var silently reads empty rather than failing to parse) —
+		// an operator staring at logs needs this distinguishable from "I
+		// meant to run fleet-channels-only," not inferred from a client
+		// count buried in the line above.
+		log.Printf("edge: WARNING: no static tunnel clients configured — fleet channels only")
+	}
 	return nil
 }
 

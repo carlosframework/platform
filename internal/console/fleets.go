@@ -30,6 +30,7 @@ import (
 	"log"
 	"net/http"
 	"net/url"
+	"os"
 	"regexp"
 	"sort"
 	"strings"
@@ -575,6 +576,16 @@ func (s *Server) handleAPIPlace(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		if err := provision.SetRecordRegion(ctx, s.cfg.Releases, acct.Sqid, app, host, target); err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				// The record was retired (DeleteRecord) between the List
+				// above and this write reaching it — not a failure of this
+				// call, just a target that's gone. Every OTHER error still
+				// fails the whole place: this is the one case where "the
+				// thing we were about to touch already doesn't exist" is
+				// indistinguishable from success.
+				log.Printf("console: place %s/%s: instance %s vanished mid-walk, skipping", acct.Sqid, app, host)
+				continue
+			}
 			log.Printf("console: place %s/%s: stamp instance %s: %v", acct.Sqid, app, host, err)
 			jsonError(w, http.StatusBadGateway, "could not update every instance — try again")
 			return

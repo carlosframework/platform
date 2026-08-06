@@ -573,8 +573,11 @@ func TestTwoBoxFleetEndToEnd(t *testing.T) {
 	// And it STAYS down: its agent re-dials every few hundred ms and is
 	// refused every time, because a detached box is gone from the auth table
 	// entirely. A one-shot close that let the box straight back in would pass
-	// the line above and fail here.
-	for i := 0; i < 10; i++ {
+	// the line above and fail here. 20x100ms (2s, M2 final-review widening
+	// from 10x100ms/1s) gives a slow CI runner's re-dial loop more than one
+	// chance to prove it stays refused, not just that it hasn't reconnected
+	// yet.
+	for i := 0; i < 20; i++ {
 		if got := hub.State(e2eFleet + "/box-b"); got != "" {
 			t.Fatalf("(d) detached box reconnected (state %q) — detach must revoke the credential, not just close the socket", got)
 		}

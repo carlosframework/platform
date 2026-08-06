@@ -15,6 +15,7 @@ import (
 
 	"github.com/carlosframework/platform/internal/metrics"
 	"github.com/carlosframework/platform/internal/release"
+	"github.com/carlosframework/platform/internal/status"
 )
 
 // TestSamplerTickAndFlush is the brief's Step-1 test, verbatim: two ticks
@@ -868,4 +869,52 @@ func TestLogRejectedAlertOverrides(t *testing.T) {
 	if strings.Contains(out, "CARLOS_ALERT_MEM_PCT") || strings.Contains(out, "CARLOS_ALERT_CPU_PCT") {
 		t.Errorf("an accepted or unset override was logged: %q", out)
 	}
+}
+
+// TestMetricsBoxLabelUsesFleetIdentity is I5 (final customer-fleets
+// review): metricsLoop's published label must be the SAME resolved
+// fleet-box identity statusLoop uses (fleetidentity.go's
+// FleetIdentity.Label), never status.Label(machineID)'s hashed pseudonym,
+// whenever CARLOS_FLEET is set — otherwise a fleet box's metrics/alerts
+// would land under a different key than its own heartbeat.
+func TestMetricsBoxLabelUsesFleetIdentity(t *testing.T) {
+	const machineID = "test-machine-id"
+
+	t.Run("no fleet env falls back to the hashed pseudonym", func(t *testing.T) {
+		got := metricsBoxLabel(envFunc(map[string]string{}), machineID)
+		if want := status.Label(machineID); got != want {
+			t.Fatalf("box label = %q, want the hashed pseudonym %q", got, want)
+		}
+	})
+
+	t.Run("fleet env resolves to the fleet-box label", func(t *testing.T) {
+		got := metricsBoxLabel(envFunc(map[string]string{
+			"CARLOS_FLEET":     "pi",
+			"CARLOS_FLEET_BOX": "pi-box",
+		}), machineID)
+		if got != "pi-box" {
+			t.Fatalf("box label = %q, want %q (the fleet-box label, not a hash of %q)", got, "pi-box", machineID)
+		}
+		if got == status.Label(machineID) {
+			t.Fatalf("box label collided with the hashed pseudonym — fleet identity was not used")
+		}
+	})
+
+	t.Run("invalid fleet identity degrades to the hashed pseudonym and warns", func(t *testing.T) {
+		var buf bytes.Buffer
+		prev := log.Writer()
+		log.SetOutput(&buf)
+		defer log.SetOutput(prev)
+
+		got := metricsBoxLabel(envFunc(map[string]string{
+			"CARLOS_FLEET": "pi",
+			// no CARLOS_FLEET_BOX, no CARLOS_TUNNEL_NAME to derive one from.
+		}), machineID)
+		if want := status.Label(machineID); got != want {
+			t.Fatalf("box label = %q, want the hashed pseudonym %q on invalid identity", got, want)
+		}
+		if !strings.Contains(buf.String(), "hashed pseudonym") {
+			t.Errorf("invalid fleet identity logged nothing: %q", buf.String())
+		}
+	})
 }

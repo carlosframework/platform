@@ -690,15 +690,41 @@ func loadAlertState(path, box string) metrics.AlertState {
 	return st
 }
 
+// metricsBoxLabel resolves the label metrics/alerts publish under — pulled
+// out of metricsLoop as its own pure seam (I5, final customer-fleets review)
+// so it is testable without a bucket, mirroring how statusTick takes an
+// explicit labelOverride rather than re-deriving it inline.
+//
+// It must be the SAME resolved identity statusLoop uses
+// (fleetidentity.go's FleetIdentity.Label, the operator-chosen
+// fleet_boxes.label the edge actually dials), NEVER status.Label(machineID)'s
+// hashed pseudonym, when this is a fleet box. Diverging from statusLoop here
+// would put this box's heartbeat under one label
+// (fleets/<fleet>/status/boxes/<label>.json) and its metrics under a
+// DIFFERENT one (status.Label's hash), which breaks the fleet-channel
+// identity a customer's monitoring page keys everything by — see
+// fleetidentity.go's doc comment for why the hashed pseudonym is wrong here
+// at all. An invalid (not merely absent) identity degrades to the hashed
+// label rather than disabling metrics outright, mirroring statusLoop's own
+// degrade-don't-disable choice.
+func metricsBoxLabel(getenv func(string) string, machineID string) string {
+	if identity, err := resolveFleetIdentity(getenv); err == nil {
+		return identity.Label
+	} else if !errors.Is(err, errNotFleetBox) {
+		log.Printf("agent: %v — metrics will publish under the hashed pseudonym instead", err)
+	}
+	return status.Label(machineID)
+}
+
 // metricsLoop runs the metrics sampler's 60s tick forever, once armed — thin
 // and untested by the same convention as statusLoop/adoptLoop: everything
-// with behavior lives in sampler.tick, metricsFlush, and alertTick, all
-// exercised above with fixtures. Missing status/deployment bucket config
-// disables the loop with one log line, the same "a box with no store is
-// still a valid deployment" shape every other optional loop in this package
-// uses. Flush runs every 5th tick (5 minutes at the 60s tick cadence);
-// alertTick runs every tick, since a threshold breach deserves faster
-// detection than a metrics flush does.
+// with behavior lives in sampler.tick, metricsFlush, alertTick, and
+// metricsBoxLabel, all exercised above with fixtures. Missing
+// status/deployment bucket config disables the loop with one log line, the
+// same "a box with no store is still a valid deployment" shape every other
+// optional loop in this package uses. Flush runs every 5th tick (5 minutes
+// at the 60s tick cadence); alertTick runs every tick, since a threshold
+// breach deserves faster detection than a metrics flush does.
 func metricsLoop() {
 	// This loop is always on and shares a process with the agent that serves
 	// this box's traffic, so a panic in it — an unreadable cgroup shape, a
@@ -733,7 +759,7 @@ func metricsLoop() {
 	// comment's CARLOS_STATUS_PREFIX entry.
 	s := release.NewPrefixStore(raw, os.Getenv("CARLOS_STATUS_PREFIX"))
 
-	box := status.Label(readMachineID())
+	box := metricsBoxLabel(os.Getenv, readMachineID())
 	statePath := filepath.Join(dataDir(), "monitor", "alerts.json")
 	st := loadAlertState(statePath, box)
 	rules := metrics.RulesFromEnv(os.Getenv)

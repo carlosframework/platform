@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -501,6 +502,57 @@ func TestFleetSkipsCorruptSnapshot(t *testing.T) {
 	}
 	if len(f.Boxes) != 1 || f.Boxes[0].Label != "good" {
 		t.Errorf("boxes = %+v, want only the good one (corrupt skipped)", f.Boxes)
+	}
+}
+
+// TestFleetLoadBoxesCapsKeyCount is I3 (final customer-fleets review):
+// status/boxes/ is customer-writable in the fleet case (via
+// CARLOS_STATUS_PREFIX), so loadBoxes must bound how many keys it will ever
+// process from one listing rather than trusting an untrusted prefix's size.
+// Seed one more box than the cap and confirm only the cap's worth land in
+// the merged Fleet.
+func TestFleetLoadBoxesCapsKeyCount(t *testing.T) {
+	s := teststore(t)
+	now := time.Now()
+	const keyCap = 200
+	for i := 0; i < keyCap+1; i++ {
+		label := fmt.Sprintf("box-%04d", i)
+		if err := status.WriteBox(context.Background(), s, boxFixture(label, "plenty", now)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f, err := status.BuildFleet(context.Background(), s, nil, now, 5*time.Minute)
+	if err != nil {
+		t.Fatalf("BuildFleet must not fail on an oversized key listing: %v", err)
+	}
+	if len(f.Boxes) != keyCap {
+		t.Fatalf("boxes = %d, want exactly the %d-key cap (seeded %d)", len(f.Boxes), keyCap, keyCap+1)
+	}
+}
+
+// TestFleetLoadBoxesSkipsOversizedBody is I3's other half: a single huge
+// object under status/boxes/ (a hostile or misbehaving box parking a large
+// body on its own customer-writable prefix) must be skipped, logged, and
+// must not prevent a sibling box's snapshot from loading.
+func TestFleetLoadBoxesSkipsOversizedBody(t *testing.T) {
+	s := teststore(t)
+	now := time.Now()
+	if err := status.WriteBox(context.Background(), s, boxFixture("good", "plenty", now)); err != nil {
+		t.Fatal(err)
+	}
+	huge := make([]byte, (1<<20)+1) // one byte over the 1MB cap
+	for i := range huge {
+		huge[i] = ' '
+	}
+	if _, err := s.Put(context.Background(), "status/boxes/huge.json", huge, ""); err != nil {
+		t.Fatal(err)
+	}
+	f, err := status.BuildFleet(context.Background(), s, nil, now, 5*time.Minute)
+	if err != nil {
+		t.Fatalf("BuildFleet must not fail on an oversized body: %v", err)
+	}
+	if len(f.Boxes) != 1 || f.Boxes[0].Label != "good" {
+		t.Errorf("boxes = %+v, want only the good one (oversized body skipped)", f.Boxes)
 	}
 }
 

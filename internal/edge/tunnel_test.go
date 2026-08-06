@@ -1,11 +1,14 @@
 package edge
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
+	"log"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 
@@ -399,15 +402,26 @@ func TestEnableTunnelsFromEnv(t *testing.T) {
 	// A host with no STATIC clients is valid: fleet channels (SetDynamicAuth,
 	// wired by Reload from the registry) can populate the hub with no static
 	// env config at all — the hub still has to exist for those to land on.
-	t.Run("host with no static clients is valid", func(t *testing.T) {
+	// I2 (final customer-fleets review): zero static clients is legitimate
+	// (fleet-channels-only), but it's also exactly what a typo'd
+	// CARLOS_TUNNEL_CLIENTS var name silently produces — an explicit warning
+	// must land in the log so the two are distinguishable there, not just
+	// inferable from a client count.
+	t.Run("host with no static clients is valid but warns", func(t *testing.T) {
 		t.Setenv("CARLOS_TUNNEL_HOST", "tunnel.test")
 		t.Setenv("CARLOS_TUNNEL_CLIENTS", "")
 		e := newEdge()
+		var buf bytes.Buffer
+		log.SetOutput(&buf)
+		t.Cleanup(func() { log.SetOutput(os.Stderr) })
 		if err := enableTunnelsFromEnv(e); err != nil {
 			t.Fatalf("CARLOS_TUNNEL_HOST with no static clients: %v", err)
 		}
 		if e.tunnels == nil {
 			t.Fatal("hub not armed with no static clients configured")
+		}
+		if !strings.Contains(buf.String(), "WARNING: no static tunnel clients configured") {
+			t.Fatalf("log = %q, want a WARNING about no static tunnel clients", buf.String())
 		}
 	})
 	t.Run("invalid channel name", func(t *testing.T) {

@@ -43,5 +43,11 @@ for i in $(seq "$START" $((START + COUNT - 1))); do
 done
 
 echo
-echo "Apps are fleet-placed at create. Instances land on the fleet's boxes"
+echo "Apps are fleet-placed at create. Records provision on the fleet's boxes"
 echo "automatically once the Pi is joined (runbook: infra/dev/region-pi.md)."
+echo
+echo "Placement does not yet mint a platform-edge route: on the dev edge box,"
+echo "for each app above, run 'carlos add <hostname-of-app>' (NO -tunnel flag"
+echo "— placement already supplies the channel once the route row exists and"
+echo "this script's -place stamped Region) until fleet-route materialization"
+echo "lands (runbook: infra/dev/region-pi.md)."

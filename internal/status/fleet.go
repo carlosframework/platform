@@ -194,16 +194,40 @@ func BuildFleet(ctx context.Context, s release.Store, routes []registry.Route, n
 // that fails to Get or fails to unmarshal is logged and skipped — one box's
 // bad write must never take the whole fleet page down, per the plan's
 // "corrupt snapshot = logged skip, never fatal" rule.
+// maxFleetBoxKeys bounds how many objects loadBoxes will ever process from
+// one prefix listing, and maxFleetBoxBodyBytes bounds how large any single
+// one of those objects may be before its body is read. Both exist for the
+// SAME reason: the prefix loadBoxes reads (status/boxes/, and — via
+// release.NewPrefixStore — a customer fleet's own fleets/<name>/status/boxes/)
+// is written to by boxes this operator does not control in the fleet case.
+// A hostile or badly-misbehaving box could park tens of thousands of keys,
+// or one huge body, under its own prefix; without a cap this function would
+// list/fetch/unmarshal all of it on every call, feeding both the operator
+// page (platform prefix) and every fleet's own page (customer prefix) —
+// unbounded memory from data this process does not trust.
+const (
+	maxFleetBoxKeys      = 200
+	maxFleetBoxBodyBytes = 1 << 20 // 1MB
+)
+
 func loadBoxes(ctx context.Context, s release.Store) ([]Box, error) {
 	keys, err := s.List(ctx, "status/boxes/")
 	if err != nil {
 		return nil, err
+	}
+	if len(keys) > maxFleetBoxKeys {
+		log.Printf("status: fleet: %d keys under status/boxes/, capping at %d", len(keys), maxFleetBoxKeys)
+		keys = keys[:maxFleetBoxKeys]
 	}
 	var boxes []Box
 	for _, key := range keys {
 		body, _, err := s.Get(ctx, key)
 		if err != nil {
 			log.Printf("status: fleet: skipping %s: read failed: %v", key, err)
+			continue
+		}
+		if len(body) > maxFleetBoxBodyBytes {
+			log.Printf("status: fleet: skipping %s: body %d bytes exceeds %d byte cap", key, len(body), maxFleetBoxBodyBytes)
 			continue
 		}
 		var b Box
