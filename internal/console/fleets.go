@@ -9,14 +9,26 @@
 // (fleets.name is the registry's primary key, not scoped per account), so a
 // caller's own valid {account} segment could otherwise be used to probe
 // which fleet names exist elsewhere.
+//
+// ONE HONEST EXCEPTION to that closed-probing posture: POST .../new's 409
+// ("that name is taken") is unavoidably a cross-account existence oracle.
+// Fleet names are that same flat, global namespace, and CreateFleet's
+// insert-only uniqueness check (registry/fleets.go) has to answer "already
+// exists" the same way whether the existing owner is you or a stranger —
+// there is no way to make "is this name free" account-scoped when the
+// thing being asked about is a single shared channel-identity namespace. No
+// other door in this file leaks anything through it: the 409 says a name is
+// taken, never by whom.
 package console
 
 import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"log"
 	"net/http"
+	"regexp"
 	"strings"
 	"time"
 
@@ -108,25 +120,42 @@ func mintFleetToken() (plaintext, hash string, err error) {
 	return plaintext, hashToken(plaintext), nil
 }
 
-// handleFleetNew answers `carlos fleets create`: mints the account-owned
-// fleet record. The data bucket is taken on trust — it must already exist
-// (customer tofu, spec §"Surfaces") — this door only records its name.
+// bucketNameRe is the S3 bucket-name shape: 3-63 characters, lowercase
+// letters/digits/dot/hyphen, starting and ending with a letter or digit.
+// (The real S3 rules also forbid a few extra things — adjacent dots,
+// IP-address-shaped names — that this simplified check does not chase;
+// those still fail cleanly when the customer's tofu tries to use the
+// bucket, which is a world away from THIS value's actual exposure: it ends
+// up verbatim in a fleet box's env file, on hardware this console does not
+// control, so a value that is not even bucket-name-shaped must never reach
+// that far only to fail somewhere with no error message at all.)
+var bucketNameRe = regexp.MustCompile(`^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$`)
+
+// handleAPIFleetNew answers `carlos fleets create`: mints the account-owned
+// fleet record. The data bucket is taken on trust that it already exists
+// (customer tofu, spec §"Surfaces") — this door only checks its NAME is
+// bucket-shaped and records it.
 //
-// The existence check and the write below are two calls, not one atomic
-// insert: UpsertFleet (Task 1) is a plain upsert keyed on name, with no
-// insert-only mode to lose a race against — so two concurrent creates of the
-// same brand-new name from two different accounts could, in the narrow
-// window between them, have the second one silently take over the first's
-// row. Accepted for v1 under the same operator-trust posture the whole
-// feature ships under (design doc, "Trust boundaries"): fleet creation is a
-// deliberate, rare, human-typed act, not a surface under adversarial load.
+// CreateFleet (registry/fleets.go) is insert-only — ON CONFLICT DO NOTHING,
+// RowsAffected is the atomic "did I win" answer — so there is no
+// read-then-write window here for a second account to silently take over a
+// name a first caller just created (an earlier revision of this handler did
+// a GetFleet pre-check before UpsertFleet, which had exactly that race;
+// CreateFleet replaces both calls with the one atomic one).
 func (s *Server) handleAPIFleetNew(w http.ResponseWriter, r *http.Request) {
 	addr, acct, ok := s.apiAccount(w, r)
 	if !ok {
 		return
 	}
-	if !s.cli.write.allow(addr, time.Now()) {
-		jsonError(w, http.StatusTooManyRequests, "too many requests — wait a minute and try again")
+	// The fleets namespace is flat and global with no delete door (see this
+	// file's package doc comment) — the same "a claimed name is a permanent
+	// row, not a pointer the next call overwrites" shape apps' create budget
+	// exists for, so this spends the SAME scarce per-day budget
+	// (handleAPICreateApp), not the ordinary per-minute write budget every
+	// other fleet door here uses.
+	if !s.cli.create.allow(addr, time.Now()) {
+		jsonError(w, http.StatusTooManyRequests,
+			"fleet creation limit reached for today — try again tomorrow")
 		return
 	}
 	var req struct {
@@ -143,8 +172,10 @@ func (s *Server) handleAPIFleetNew(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	bucket := strings.TrimSpace(req.Bucket)
-	if bucket == "" {
-		jsonError(w, http.StatusBadRequest, "bucket is required — the data bucket must already exist")
+	if !bucketNameRe.MatchString(bucket) {
+		jsonError(w, http.StatusBadRequest,
+			"invalid bucket name — 3-63 characters of lowercase letters, digits, dot and hyphen, "+
+				"starting and ending with a letter or digit (S3 bucket-name shape)")
 		return
 	}
 	reg, err := openRegistry(s.cfg.Registry)
@@ -153,27 +184,23 @@ func (s *Server) handleAPIFleetNew(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, http.StatusInternalServerError, "could not reach the fleet registry")
 		return
 	}
-	if existing, err := reg.GetFleet(name); err != nil {
-		log.Printf("console: fleet new %s/%s: %v", acct.Sqid, name, err)
-		jsonError(w, http.StatusInternalServerError, "could not check the fleet name")
-		return
-	} else if existing != nil {
-		jsonError(w, http.StatusConflict, "that name is taken")
-		return
-	}
-	f := registry.Fleet{Name: name, Account: acct.Sqid, Bucket: bucket, CreatedAt: time.Now().Unix()}
-	if err := reg.UpsertFleet(f); err != nil {
+	created, err := reg.CreateFleet(registry.Fleet{Name: name, Account: acct.Sqid, Bucket: bucket})
+	if err != nil {
 		log.Printf("console: fleet new %s/%s: %v", acct.Sqid, name, err)
 		jsonError(w, http.StatusInternalServerError, "could not create the fleet — try again")
 		return
 	}
+	if !created {
+		jsonError(w, http.StatusConflict, "that name is taken")
+		return
+	}
 	s.audit(acct, name, addr, "fleet-create", "created fleet "+name+" (cli)")
 	writeJSON(w, http.StatusOK, map[string]any{
-		"fleet": fleetView{Name: f.Name, Bucket: f.Bucket, Boxes: []fleetBoxView{}},
+		"fleet": fleetView{Name: name, Bucket: bucket, Boxes: []fleetBoxView{}},
 	})
 }
 
-// handleFleetList answers `carlos fleets ls`: every fleet the caller's
+// handleAPIFleetList answers `carlos fleets ls`: every fleet the caller's
 // account owns, each with its boxes' label and status — never a token hash.
 func (s *Server) handleAPIFleetList(w http.ResponseWriter, r *http.Request) {
 	_, acct, ok := s.apiAccount(w, r)
@@ -212,7 +239,7 @@ func (s *Server) handleAPIFleetList(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"fleets": out})
 }
 
-// handleFleetAddBox answers `carlos fleets add-box`: mints a box row and its
+// handleAPIFleetAddBox answers `carlos fleets add-box`: mints a box row and its
 // bearer token. The plaintext appears exactly once, in this response body —
 // only its sha256 hex reaches the registry (AddFleetBox), and it is never
 // logged.
@@ -243,18 +270,25 @@ func (s *Server) handleAPIFleetAddBox(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, http.StatusInternalServerError, "could not mint a token — try again")
 		return
 	}
-	// The fleet is already proven to exist (apiFleet), so the only reachable
-	// failure from here is AddFleetBox's own uniqueness guard: an ACTIVE box
-	// already registered under this label.
+	// The fleet is already proven to exist (apiFleet), so AddFleetBox's own
+	// "no fleet" case is unreachable here — but a tx/busy/disk failure is
+	// not, and must not be rendered as the ordinary duplicate-box 409:
+	// errors.Is against the sentinel is what tells the two apart, rather
+	// than assuming every failure here is the uniqueness guard.
 	if err := reg.AddFleetBox(registry.FleetBox{Fleet: fleet.Name, Label: label, TokenHash: hash, Status: "active"}); err != nil {
-		jsonError(w, http.StatusConflict, "fleet "+fleet.Name+" already has an active box "+label)
+		if errors.Is(err, registry.ErrFleetBoxActive) {
+			jsonError(w, http.StatusConflict, "fleet "+fleet.Name+" already has an active box "+label)
+			return
+		}
+		log.Printf("console: fleet add-box %s/%s/%s: %v", acct.Sqid, fleet.Name, label, err)
+		jsonError(w, http.StatusInternalServerError, "could not add the box — try again")
 		return
 	}
 	s.audit(acct, fleet.Name, addr, "fleet-add-box", "added box "+label+" to fleet "+fleet.Name+" (cli)")
 	writeJSON(w, http.StatusOK, map[string]any{"label": label, "token": plaintext})
 }
 
-// handleFleetRotateBox answers `carlos fleets rotate-token`: a fresh token
+// handleAPIFleetRotateBox answers `carlos fleets rotate-token`: a fresh token
 // for a box that already exists, its hash replacing the stored one.
 //
 // ROTATION IS NOT REVOCATION. It refuses the box's NEXT dial-in attempt with
@@ -309,7 +343,7 @@ func (s *Server) handleAPIFleetRotateBox(w http.ResponseWriter, r *http.Request)
 	writeJSON(w, http.StatusOK, map[string]any{"token": plaintext})
 }
 
-// handleFleetDetachBox answers `carlos fleets detach-box`: flips a box to
+// handleAPIFleetDetachBox answers `carlos fleets detach-box`: flips a box to
 // "detached", which the edge treats as an outright refusal (a dial-in is
 // refused, and — unlike rotation — an already-connected channel is closed).
 // This is the hard revocation rotation is not.
@@ -346,6 +380,50 @@ func (s *Server) handleAPIFleetDetachBox(w http.ResponseWriter, r *http.Request)
 	writeJSON(w, http.StatusOK, map[string]any{})
 }
 
+// appPlacement reports the fleet placement target already stamped on an
+// app's routes ("fleet/<name>"), or "" for no placement. handleAPIPlace
+// stamps every one of an app's routes with the SAME target in one call, so
+// by construction they are uniform once placed; the first fleet-shaped
+// Region found among the app's routes is authoritative and this does not
+// (and need not) reconcile a route set that predates that invariant — no
+// such state is reachable through this API.
+//
+// The one caller outside this file is handleAPIInstanceCreate
+// (apiinstances.go): a fleet-placed app's NEW instances must inherit its
+// placement uniformly (spec's "one flag on the app, all its instances
+// follow") rather than trusting whatever region a create request's body
+// happens to send — see handleAPIPlace's doc comment for why that
+// inheritance has to be a separate mechanism from the route/record stamping
+// below, not the same one.
+//
+// KNOWN LIMITATION: an app placed before it has EVER had a route (never
+// `carlos add`-ed, never had an instance provisioned and reconciled onto a
+// box) has nothing here to derive from — handleAPIPlace's own route walk is
+// a no-op when the app owns no routes yet, so this returns "" and that
+// app's very first instance would NOT inherit the placement, even though
+// `carlos apps place` was just told it succeeded. Reachable in particular
+// for `carlos apps create -place fleet/<name>` (spec's CLI surface, a later
+// task): the app has zero routes at the instant of placement by
+// construction. Not fixed here — doing so needs a placement fact that
+// outlives having no routes at all (an app-level record, not a
+// derived-from-routes one), which is a bigger change than this task's
+// scope; flagged for whichever task wires up `-place`.
+func appPlacement(reg *registry.Registry, acctSqid, app string) (string, error) {
+	routes, err := reg.List()
+	if err != nil {
+		return "", err
+	}
+	for _, rt := range routes {
+		if rt.Account != acctSqid || rt.App != app {
+			continue
+		}
+		if _, ok := registry.FleetPlacement(rt.Region); ok {
+			return rt.Region, nil
+		}
+	}
+	return "", nil
+}
+
 // handleAPIPlace answers `carlos apps place`: repoints where an app's routes
 // (and its already-provisioned instances) should run. target "" clears
 // placement back to platform-served/unconstrained; any other value must
@@ -360,13 +438,34 @@ func (s *Server) handleAPIFleetDetachBox(w http.ResponseWriter, r *http.Request)
 // already-provisioned instance records' Region field
 // (provision.SetRecordRegion) — both are read by provision.Reconcile's
 // filter (rec.Region != cfg.Region) on a fleet box running
-// CARLOS_REGION=fleet/<name>. Stamping routes alone would repoint where a
-// BRAND NEW instance provisions but leave every instance that already
-// exists filed under its old region forever — silently exempt from a
-// placement change the caller was just told succeeded. Both writes happen
-// here, in this order (routes, then records); a console with no deployment
-// bucket configured (cfg.Releases == nil) refuses the whole request rather
-// than silently doing the routes-only half.
+// CARLOS_REGION=fleet/<name>. Stamping routes here does NOT, by itself,
+// repoint where a NEW instance provisions — instance-create validates its
+// Region from the REQUEST BODY (handleAPIInstanceCreate, apiinstances.go),
+// and provision.ValidRegion's shape (no "/") would refuse a "fleet/<name>"
+// value outright if it somehow arrived that way. A new instance inheriting
+// placement is a SEPARATE mechanism (appPlacement, below, consulted by
+// handleAPIInstanceCreate directly) — spec's "one flag on the app, all its
+// instances follow". What THIS handler's record write closes is the gap
+// that inheritance cannot: every instance that ALREADY EXISTS at the moment
+// placement changes. Inheritance only ever applies going forward, at
+// create time, so without the write below an already-provisioned record
+// would stay filed under its old region forever — silently exempt from a
+// placement change the caller was just told succeeded.
+//
+// ORDER MATTERS: routes are stamped BEFORE records, never the reverse.
+// provision.Reconcile's adoption pass (reconcile.go:265) retires a route
+// whose Region no longer matches what it minted the route from; a
+// records-first ordering would open a window in which a reconcile pass —
+// running concurrently, on either the OLD or the NEW fleet's box — could
+// see a record already repointed to the new target while the route still
+// names the old one, and read that route as no longer wanted, deleting a
+// route that is still live. Stamping routes first means the route is
+// always ahead of (or equal to) any record a concurrent reconcile pass
+// would compare it against, never behind.
+//
+// A console with no deployment bucket configured (cfg.Releases == nil)
+// refuses the whole request rather than silently doing the routes-only
+// half.
 func (s *Server) handleAPIPlace(w http.ResponseWriter, r *http.Request) {
 	addr, acct, app, ok := s.apiAccountApp(w, r)
 	if !ok {

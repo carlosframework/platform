@@ -240,8 +240,30 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 			"invalid host — an instance host is one DNS label followed by ."+m.Domain)
 		return
 	}
+	// A fleet-placed app (customer-fleets plan, `carlos apps place`) governs
+	// every one of its instances' Region uniformly — spec's "one flag on the
+	// app, all its instances follow" (appPlacement, fleets.go) — so when a
+	// placement exists it OVERRIDES whatever the request body sent, and the
+	// ordinary region/allow-list validation below never runs at all: a
+	// "fleet/<name>" value would fail provision.ValidRegion's shape anyway
+	// (no "/"), which is exactly why this has to be a check made BEFORE
+	// that validation, not alongside it.
+	reg, err := openRegistry(s.cfg.Registry)
+	if err != nil {
+		log.Printf("console: api instances create %s/%s: open registry: %v", acct.Sqid, app, err)
+		jsonError(w, http.StatusBadGateway, "could not check this app's placement")
+		return
+	}
+	placed, err := appPlacement(reg, acct.Sqid, app)
+	if err != nil {
+		log.Printf("console: api instances create %s/%s: check placement: %v", acct.Sqid, app, err)
+		jsonError(w, http.StatusBadGateway, "could not check this app's placement")
+		return
+	}
 	region := strings.TrimSpace(req.Region)
-	if !provision.ValidRegion(region) || !instanceRegionAllowed(m.Regions, region) {
+	if placed != "" {
+		region = placed
+	} else if !provision.ValidRegion(region) || !instanceRegionAllowed(m.Regions, region) {
 		msg := "invalid region"
 		if len(m.Regions) > 0 {
 			msg = "region " + region + " is not one this app runs in — allowed: " + strings.Join(m.Regions, ", ")

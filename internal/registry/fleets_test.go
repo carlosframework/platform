@@ -1,7 +1,9 @@
 package registry
 
 import (
+	"errors"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -48,6 +50,68 @@ func TestGetFleetMissingIsNilNil(t *testing.T) {
 	}
 }
 
+// TestCreateFleetInsertOnly: the ordinary sequential case — first create
+// wins, a second with the same name is refused without touching the
+// existing row.
+func TestCreateFleetInsertOnly(t *testing.T) {
+	reg := openTestRegistry(t)
+	created, err := reg.CreateFleet(Fleet{Name: "acme", Account: "amadan", Bucket: "acme-data"})
+	if err != nil || !created {
+		t.Fatalf("first CreateFleet: created=%v err=%v, want true, nil", created, err)
+	}
+	created, err = reg.CreateFleet(Fleet{Name: "acme", Account: "intruder", Bucket: "stolen"})
+	if err != nil || created {
+		t.Fatalf("second CreateFleet (same name): created=%v err=%v, want false, nil", created, err)
+	}
+	got, err := reg.GetFleet("acme")
+	if err != nil || got == nil || got.Account != "amadan" || got.Bucket != "acme-data" {
+		t.Fatalf("GetFleet after a refused create = %+v, %v, want the FIRST caller's row untouched", got, err)
+	}
+}
+
+// TestCreateFleetRaceInsertOnly is the property the console's
+// handleAPIFleetNew now depends on entirely (no more read-then-write): two
+// callers racing the SAME never-before-seen name — from two DIFFERENT
+// accounts — must never both win, and the row that survives must belong to
+// whichever one did. This is what makes UpsertFleet's ON CONFLICT DO UPDATE
+// (which CreateFleet deliberately does not use) unreachable from a genuine
+// race here.
+func TestCreateFleetRaceInsertOnly(t *testing.T) {
+	reg := openTestRegistry(t)
+	var wg sync.WaitGroup
+	created := make([]bool, 2)
+	errs := make([]error, 2)
+	accounts := []string{"aaaa", "bbbb"}
+	wg.Add(2)
+	for i := 0; i < 2; i++ {
+		go func(i int) {
+			defer wg.Done()
+			created[i], errs[i] = reg.CreateFleet(Fleet{Name: "acme", Account: accounts[i], Bucket: accounts[i] + "-data"})
+		}(i)
+	}
+	wg.Wait()
+
+	for i, err := range errs {
+		if err != nil {
+			t.Fatalf("CreateFleet[%d]: %v", i, err)
+		}
+	}
+	if created[0] == created[1] {
+		t.Fatalf("created = %v, %v — want exactly one true", created[0], created[1])
+	}
+	winner := accounts[0]
+	if created[1] {
+		winner = accounts[1]
+	}
+	got, err := reg.GetFleet("acme")
+	if err != nil || got == nil {
+		t.Fatalf("GetFleet after the race: %+v, %v", got, err)
+	}
+	if got.Account != winner {
+		t.Fatalf("surviving row account = %q, want the winner's %q", got.Account, winner)
+	}
+}
+
 // TestFleetBoxRoundTrips pins AddFleetBox/ListFleetBoxes against the exact
 // FleetBox shape later tasks depend on.
 func TestFleetBoxRoundTrips(t *testing.T) {
@@ -90,8 +154,15 @@ func TestAddFleetBoxRejectsDuplicateActive(t *testing.T) {
 	if err := reg.AddFleetBox(box); err != nil {
 		t.Fatal(err)
 	}
-	if err := reg.AddFleetBox(box); err == nil {
+	err := reg.AddFleetBox(box)
+	if err == nil {
 		t.Fatal("AddFleetBox on a duplicate active (fleet,label): got nil error, want one")
+	}
+	// Distinguishable from any other failure via errors.Is, not string
+	// matching — the property console/fleets.go's handler now relies on to
+	// tell an ordinary conflict apart from a genuine infrastructure error.
+	if !errors.Is(err, ErrFleetBoxActive) {
+		t.Fatalf("AddFleetBox on a duplicate active: err = %v, want it to wrap ErrFleetBoxActive", err)
 	}
 }
 

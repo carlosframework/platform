@@ -92,10 +92,10 @@ func TestFleetCreateListRoundTrip(t *testing.T) {
 func TestFleetCreateDuplicateName409(t *testing.T) {
 	fx, token := fleetFixture(t, "code-fleet-dup")
 	u := fleetsURL(fx, fx.sqid) + "/new"
-	if status, body := postJSON(t, u, map[string]string{"name": "acme", "bucket": "b1"}, token); status != http.StatusOK {
+	if status, body := postJSON(t, u, map[string]string{"name": "acme", "bucket": "bkt-1"}, token); status != http.StatusOK {
 		t.Fatalf("first create = %d %v, want 200", status, body)
 	}
-	status, body := postJSON(t, u, map[string]string{"name": "acme", "bucket": "b2"}, token)
+	status, body := postJSON(t, u, map[string]string{"name": "acme", "bucket": "bkt-2"}, token)
 	if status != http.StatusConflict {
 		t.Fatalf("duplicate create = %d %v, want 409", status, body)
 	}
@@ -258,11 +258,11 @@ func TestFleetCrossAccountAccess404(t *testing.T) {
 // 401 with no credential at all.
 func TestFleetMissingBearerIs401(t *testing.T) {
 	fx, token := fleetFixture(t, "code-fleet-401")
-	postJSON(t, fleetsURL(fx, fx.sqid)+"/new", map[string]string{"name": "acme", "bucket": "b"}, token)
+	postJSON(t, fleetsURL(fx, fx.sqid)+"/new", map[string]string{"name": "acme", "bucket": "acme-data"}, token)
 	postJSON(t, fleetsURL(fx, fx.sqid)+"/acme/boxes", map[string]string{"label": "pi-1"}, token)
 
 	for _, c := range []struct{ method, url, body string }{
-		{http.MethodPost, fleetsURL(fx, fx.sqid) + "/new", `{"name":"x","bucket":"b"}`},
+		{http.MethodPost, fleetsURL(fx, fx.sqid) + "/new", `{"name":"x","bucket":"x-data"}`},
 		{http.MethodGet, fleetsURL(fx, fx.sqid), ""},
 		{http.MethodPost, fleetsURL(fx, fx.sqid) + "/acme/boxes", `{"label":"x"}`},
 		{http.MethodPost, fleetsURL(fx, fx.sqid) + "/acme/boxes/pi-1/rotate", `{}`},

@@ -9,11 +9,21 @@ package registry
 
 import (
 	"database/sql"
+	"errors"
 	"fmt"
 	"regexp"
 	"strings"
 	"time"
 )
+
+// ErrFleetBoxActive is AddFleetBox's signal that the RowsAffected guard
+// fired — the (fleet, label) pair already names an ACTIVE box — as opposed
+// to any other failure (a bad shape, a missing fleet, a tx/busy/disk error)
+// that reaches AddFleetBox's caller. errors.Is against this is how a caller
+// tells "this is the ordinary duplicate-box conflict" apart from
+// "something is actually broken", which the plain fmt.Errorf this used to
+// return could not do without brittle string matching.
+var ErrFleetBoxActive = errors.New("registry: fleet already has an active box under that label")
 
 // Fleet is one account-owned collection of remote boxes.
 type Fleet struct {
@@ -121,6 +131,37 @@ ON CONFLICT(name) DO UPDATE SET
 	return err
 }
 
+// CreateFleet inserts a brand-new fleet, INSERT-owning the "does this name
+// already exist" decision the same way AddFleetBox's uniqueness guard owns
+// box uniqueness (below): the INSERT's own `ON CONFLICT(name) DO NOTHING`
+// and RowsAffected are the atomic check, not a caller's read-then-write —
+// so two callers racing the SAME never-before-seen name can never both
+// believe they created it, and the loser can never silently steal
+// ownership of the winner's row the way a call through UpsertFleet's
+// ON CONFLICT DO UPDATE would. created reports which caller won; a losing
+// call makes no change to the existing row at all — not even a rev bump.
+func (r *Registry) CreateFleet(f Fleet) (created bool, err error) {
+	if !ValidTunnelName(f.Name) {
+		return false, fmt.Errorf("invalid fleet name %q", f.Name)
+	}
+	if f.CreatedAt == 0 {
+		f.CreatedAt = time.Now().Unix()
+	}
+	res, err := r.sql.Exec(`
+INSERT INTO fleets (name, account, bucket, created_at, rev)
+VALUES (?, ?, ?, ?, 1)
+ON CONFLICT(name) DO NOTHING`,
+		f.Name, f.Account, f.Bucket, f.CreatedAt)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	return n == 1, nil
+}
+
 // GetFleet returns the fleet named name, or (nil, nil) if there is none.
 func (r *Registry) GetFleet(name string) (*Fleet, error) {
 	row := r.sql.QueryRow(`SELECT name, account, bucket, created_at FROM fleets WHERE name = ?`, name)
@@ -180,7 +221,9 @@ func (r *Registry) ListFleets() ([]Fleet, error) {
 // with the incoming token/status/added_at (rev bumped) — the path a
 // re-provisioned box takes back onto its old name. RowsAffected()==0 means
 // the guard fired (an active row was left untouched), which is the signal
-// this returns as the duplicate-active error.
+// this returns wrapping ErrFleetBoxActive — errors.Is against it, not
+// string matching, is how a caller tells this ordinary conflict apart from
+// an actual failure below.
 func (r *Registry) AddFleetBox(b FleetBox) error {
 	if !ValidTunnelName(b.Fleet) {
 		return fmt.Errorf("invalid fleet name %q", b.Fleet)
@@ -233,7 +276,7 @@ WHERE fleet_boxes.status <> 'active'`,
 	}
 	if n == 0 {
 		tx.Rollback()
-		return fmt.Errorf("fleet %q already has an active box %q", b.Fleet, b.Label)
+		return fmt.Errorf("fleet %q already has an active box %q: %w", b.Fleet, b.Label, ErrFleetBoxActive)
 	}
 	return tx.Commit()
 }
