@@ -252,10 +252,10 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	// Account-scoped and explicit: /a/<sqid>/apps/<app> rather than
 	// account-by-session, so a link a teammate opens lands where you meant.
 	s.mux.HandleFunc("GET /a/{sqid}/{$}", s.handleAccountHome)
+	s.mux.HandleFunc("GET /a/{sqid}/team", s.handleTeam)
 	// Go 1.22's mux prefers this literal over apps/{app} below — exactly why
 	// "new" must be a reserved app name (claimApp): an app so named could
 	// never be viewed.
-	s.mux.HandleFunc("GET /a/{sqid}/team", s.handleTeam)
 	s.mux.HandleFunc("GET /a/{sqid}/apps/new", s.handleNewAppForm)
 	s.mux.HandleFunc("POST /a/{sqid}/apps/new", s.handleNewApp)
 	s.mux.HandleFunc("GET /a/{sqid}/apps/{app}", s.handleApp)
@@ -344,8 +344,8 @@ type page struct {
 	Base     string    // "/a/<sqid>" — what every form on the page posts under
 	Nav      string    // "/a/<name-or-sqid>" — what LINKS use; forms keep posting to Base
 	Accounts []Account // the switcher: every account the viewer belongs to
-	Members  []Account // account home: memberships (Name carries the address)
-	Invites  []Invite  // account home, owners only: pending invitations
+	Members  []Account // team page: memberships (Name carries the address)
+	Invites  []Invite  // team page, owners only: pending invitations
 
 	// The Trash (ownership.go): the account's deleted-but-restorable apps on
 	// /a/{sqid}/trash, and the count the account home links with. Zero hides
@@ -1123,8 +1123,8 @@ func (s *Server) handleFleetMetrics(w http.ResponseWriter, r *http.Request) {
 
 // ---- app pages --------------------------------------------------------------
 
-// handleAccountHome is the account's app list, its switcher, its members and
-// its pending invitations — the page /​ lands you on.
+// handleAccountHome is the account's app list and switcher — the page /
+// lands you on. Members and pending invitations live on /team (handleTeam).
 func (s *Server) handleAccountHome(w http.ResponseWriter, r *http.Request) {
 	addr, raw, acct, role, ok := s.account(w, r)
 	if !ok {
@@ -1152,9 +1152,8 @@ func (s *Server) handleAccountHome(w http.ResponseWriter, r *http.Request) {
 			p.Apps = append(p.Apps, summarize(v))
 		}
 	}
-	// The Trash link, and only when there is something in it. Best-effort like
-	// the members and invites reads below: a failed count costs a link, never
-	// the page.
+	// The Trash link, and only when there is something in it. Best-effort: a
+	// failed count costs a link, never the page.
 	if trashed, err := s.store.TrashedAppsIn(acct.ID); err != nil {
 		log.Printf("console: trashed apps: %v", err)
 	} else {

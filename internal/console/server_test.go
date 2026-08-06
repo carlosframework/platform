@@ -515,6 +515,10 @@ func TestTeamPage(t *testing.T) {
 	if err := fx.st.AddMember(OpsAccountID, "kim@keymail.dev", RoleMember, time.Now()); err != nil {
 		t.Fatal(err)
 	}
+	tok, err := fx.st.CreateInvite(OpsAccountID, "sam@keymail.dev", "paul@keymail.dev", time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
 	c := signInPaul(t, fx)
 	status, _, body := get(t, c, fx.u("/team"))
 	if status != 200 {
@@ -536,6 +540,28 @@ func TestTeamPage(t *testing.T) {
 		}
 	}
 	assertNonMember404(t, fx, "/team")
+
+	// A non-owner member sees the roster and nothing an owner alone should
+	// hold: no invite form, no member-administration forms, and — the one
+	// that matters — not the pending invite's TOKEN. That token is a bearer
+	// capability (whoever holds it can accept the invite as its addressee),
+	// so PendingInvites must stay behind the role==RoleOwner branch, not just
+	// behind membership.
+	fx.setUser("kim@keymail.dev")
+	member := newBrowser(t)
+	signUp(t, fx, member, "code-kim-team")
+	mStatus, _, mBody := get(t, member, fx.u("/team"))
+	if mStatus != 200 {
+		t.Fatalf("member GET /team = %d", mStatus)
+	}
+	if strings.Contains(mBody, tok) {
+		t.Fatal("member view leaked a pending invite's token")
+	}
+	for _, gone := range []string{"Invite a teammate", "members/remove", "members/transfer"} {
+		if strings.Contains(mBody, gone) {
+			t.Fatalf("member view of /team still shows %q", gone)
+		}
+	}
 }
 
 func TestAppNamedNewIsRefused(t *testing.T) {
