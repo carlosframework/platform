@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
 # Seed the Pi demo fleet on the dev platform: N resident + M parked demo
-# instances, all resident in region "pi" (the Pi's own data bucket — no
-# placement machinery, residency IS placement), edge routes backed by the
-# Pi's reverse channel.
+# instances, all fleet-placed at create (-place fleet/pi). The fleet's boxes
+# are the only activators on its bucket, so placement IS residency, per-fleet.
 #
 # The console API's app-create limiter is 10/address/day, so run this in
 # daily batches: seed-pi-demo.sh <start-index> <count>. State is the dev
