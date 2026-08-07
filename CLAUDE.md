@@ -47,6 +47,11 @@ remote form was the bug.)
   18 packages, before any commit lands.
 - `gofmt -l` clean for files you touch (three pre-existing unformatted files
   elsewhere are left alone).
+- `.github/workflows/ci.yml` runs that same gate on every PR, plus a
+  `GOOS=darwin` compile. **The gate is not Linux-only**: `internal/host` is
+  linked into the CLI, which people run on Macs, so a Linux-only type
+  assumption breaks `go build .` for them. Cross-compiling is enough to catch
+  it — no Mac required.
 - Sandbox note: use `GOCACHE=/tmp/claude-1001/gocache GOFLAGS=-mod=mod
   GOPROXY=off`; go commands may need the sandbox disabled ("read-only file
   system" from the toolchain is the tell).
