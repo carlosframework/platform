@@ -168,7 +168,7 @@ func TestFastTrackIsOwnerPasskeyGatedAndLands(t *testing.T) {
 	// The fixture's stable already points at v1. Without the passkey the
 	// waiver does not happen.
 	status, loc, _ := postForm(t, c, fx.u("/apps/kass/fasttrack"),
-		url.Values{"csrf": {csrf}, "channel": {"stable"}})
+		url.Values{"csrf": {csrf}, "channel": {"stable"}, "confirmed": {"1"}})
 	if status != http.StatusSeeOther || !strings.HasPrefix(loc, fx.fk.srv.URL) {
 		t.Fatalf("un-stepped-up fast-track = %d -> %q, want a redirect into Keymail", status, loc)
 	}
@@ -204,7 +204,7 @@ func TestFastTrackRefusesAChannelWithNoBakeWindow(t *testing.T) {
 	csrf := sessionToken(t, fx, c)
 
 	status, _, _ := postGated(t, fx, c, fx.u("/apps/kass/fasttrack"),
-		url.Values{"csrf": {csrf}, "channel": {"canary/x"}})
+		url.Values{"csrf": {csrf}, "channel": {"canary/x"}, "confirmed": {"1"}})
 	if status != http.StatusSeeOther {
 		t.Fatalf("fast-track of a bake-free channel = %d, want the flash redirect", status)
 	}
@@ -268,7 +268,7 @@ func TestPromoteEnableBakeFlipsTheFlag(t *testing.T) {
 	csrf := sessionToken(t, fx, c)
 
 	postGated(t, fx, c, fx.u("/apps/kass/promote"),
-		url.Values{"csrf": {csrf}, "channel": {"stable"}, "version": {"v3"}, "enable_bake": {"1"}})
+		url.Values{"csrf": {csrf}, "channel": {"stable"}, "version": {"v3"}, "enable_bake": {"1"}, "confirmed": {"1"}})
 	if p := fx.channelVersion(t, "kass", "stable"); p.Version != "v3" {
 		t.Fatalf("stable = %s, want v3", p.Version)
 	}
@@ -298,7 +298,7 @@ func TestPromoteEnableBakeSaysWhenItCouldNotRead(t *testing.T) {
 	}
 
 	postGated(t, fx, c, fx.u("/apps/kass/promote"),
-		url.Values{"csrf": {csrf}, "channel": {"stable"}, "version": {"v3"}, "enable_bake": {"1"}})
+		url.Values{"csrf": {csrf}, "channel": {"stable"}, "version": {"v3"}, "enable_bake": {"1"}, "confirmed": {"1"}})
 	if p := fx.channelVersion(t, "kass", "stable"); p.Version != "v3" {
 		t.Fatalf("stable = %s, want v3 — the promote itself must not depend on the flag", p.Version)
 	}
@@ -326,7 +326,7 @@ func TestPromoteBakeNoteFollowsTheFlag(t *testing.T) {
 	// Checked, not fired and forgotten: a refused promote would make the
 	// absence assertion below true for the wrong reason.
 	if status, loc, body := postForm(t, c, fx.u("/apps/kass/promote"),
-		url.Values{"csrf": {csrf}, "version": {"v3"}, "channel": {"beta"}}); status != http.StatusSeeOther ||
+		url.Values{"csrf": {csrf}, "version": {"v3"}, "channel": {"beta"}, "confirmed": {"1"}}); status != http.StatusSeeOther ||
 		loc != fx.path("/apps/kass") {
 		t.Fatalf("beta promote = %d -> %q:\n%s", status, loc, body)
 	}
@@ -345,7 +345,7 @@ func TestPromoteBakeNoteFollowsTheFlag(t *testing.T) {
 	shipVersion(t, fx, "kass", "v4")
 	seedChannel(t, fx, "kass", "edge", "v4")
 	if status, _, body := postForm(t, c, fx.u("/apps/kass/promote"),
-		url.Values{"csrf": {csrf}, "version": {"v4"}, "channel": {"beta"}}); status != http.StatusSeeOther {
+		url.Values{"csrf": {csrf}, "version": {"v4"}, "channel": {"beta"}, "confirmed": {"1"}}); status != http.StatusSeeOther {
 		t.Fatalf("beta promote of v4 = %d:\n%s", status, body)
 	}
 	if _, _, body := get(t, c, fx.u("/apps/kass")); !strings.Contains(body, "Adopts after the bake window") {

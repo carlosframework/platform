@@ -244,14 +244,15 @@ func TestConsoleE2E(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Overview: the ladder, with channel names and versions on it.
-	status, _, body := get(t, c, fx.u("/apps/kass"))
+	// The ladder, with channel names and versions on it, now lives on the
+	// Releases tab rather than the Overview page.
+	status, _, body := get(t, c, fx.u("/apps/kass/releases"))
 	if status != 200 {
-		t.Fatalf("/apps/kass = %d", status)
+		t.Fatalf("/apps/kass/releases = %d", status)
 	}
 	for _, want := range []string{"v1", "stable", "canary/x", "v2"} {
 		if !strings.Contains(body, want) {
-			t.Fatalf("/apps/kass missing %q in:\n%s", want, body)
+			t.Fatalf("/apps/kass/releases missing %q in:\n%s", want, body)
 		}
 	}
 
@@ -440,7 +441,7 @@ func TestCreateApp(t *testing.T) {
 	if status != 200 {
 		t.Fatalf("/apps/zephyr = %d", status)
 	}
-	for _, want := range []string{"Created app zephyr", "0 releases"} {
+	for _, want := range []string{"Created app zephyr", "nothing shipped yet"} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("/apps/zephyr missing %q in:\n%s", want, body)
 		}
@@ -521,12 +522,16 @@ func TestOverviewIsALadderNotAnEverythingPage(t *testing.T) {
 	fx := newConsoleFixture(t)
 	c := signInPaul(t, fx)
 	_, _, body := get(t, c, fx.u("/apps/kass"))
-	for _, gone := range []string{"<h2>Channels</h2>", "<h2>Releases</h2>", "<h2>Recent activity</h2>", "<h2>Domains</h2>", "<h2>Resources</h2>"} {
+	// The redesign moved the ladder itself, and the full listing sections it
+	// used to sit beside (Channels, Canaries, the Releases table), off
+	// Overview entirely — it is now a stats dashboard of tiles, not a second
+	// copy of the Releases tab.
+	for _, gone := range []string{`class="ladder"`, "<table", "<h2>Channels</h2>", "<h2>Canaries</h2>"} {
 		if strings.Contains(body, gone) {
 			t.Fatalf("overview still renders %q", gone)
 		}
 	}
-	for _, want := range []string{`class="ladder"`, "domain", "release"} {
+	for _, want := range []string{`class="tiles stat-tiles"`, "Releases", "Domains", "Instances"} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("overview missing %q", want)
 		}
@@ -747,7 +752,7 @@ func TestPromoteFlow(t *testing.T) {
 	// ladder promotes neither — see TestLadderRefusesASkip.)
 	shipVersion(t, fx, "kass", "v3")
 	status, loc, _ := postForm(t, c, fx.u("/apps/kass/promote"),
-		url.Values{"csrf": {csrf}, "version": {"v3"}, "channel": {"stable"}, "new_channel": {"edge"}})
+		url.Values{"csrf": {csrf}, "version": {"v3"}, "channel": {"stable"}, "new_channel": {"edge"}, "confirmed": {"1"}})
 	if status != http.StatusSeeOther || loc != fx.path("/apps/kass") {
 		t.Fatalf("promote = %d -> %q", status, loc)
 	}
@@ -765,7 +770,7 @@ func TestPromoteFlow(t *testing.T) {
 	// One rung at a time, up to stable — which is the rung that asks for a
 	// passkey, so postGated walks the confirmation the console demands.
 	postForm(t, c, fx.u("/apps/kass/promote"),
-		url.Values{"csrf": {csrf}, "version": {"v3"}, "new_channel": {"beta"}})
+		url.Values{"csrf": {csrf}, "version": {"v3"}, "new_channel": {"beta"}, "confirmed": {"1"}})
 	if p := fx.channelVersion(t, "kass", "beta"); p.Version != "v3" {
 		t.Fatalf("beta pointer = %+v, want v3", p)
 	}
@@ -777,14 +782,14 @@ func TestPromoteFlow(t *testing.T) {
 		t.Fatalf("beta promotion flash incorrect (a flagless app must not be promised a bake window):\n%s", body)
 	}
 	postGated(t, fx, c, fx.u("/apps/kass/promote"),
-		url.Values{"csrf": {csrf}, "version": {"v3"}, "channel": {"stable"}})
+		url.Values{"csrf": {csrf}, "version": {"v3"}, "channel": {"stable"}, "confirmed": {"1"}})
 	if p := fx.channelVersion(t, "kass", "stable"); p.Version != "v3" || len(p.History) == 0 || p.History[0] != "v1" {
 		t.Fatalf("stable pointer = %+v, want v3 with v1 in history", p)
 	}
 
 	// Running the same promotion again is a no-op success, not a failure.
 	postGated(t, fx, c, fx.u("/apps/kass/promote"),
-		url.Values{"csrf": {csrf}, "version": {"v3"}, "channel": {"stable"}})
+		url.Values{"csrf": {csrf}, "version": {"v3"}, "channel": {"stable"}, "confirmed": {"1"}})
 	if _, _, body := get(t, c, fx.u("/apps/kass")); !strings.Contains(body, "already serves v3") {
 		t.Fatalf("a repeated promotion was not a no-op:\n%s", body)
 	}
@@ -845,7 +850,7 @@ func TestRollbackFlow(t *testing.T) {
 		t.Fatal("no rollback button after stable gained history")
 	}
 	status, loc, _ := postForm(t, c, fx.u("/apps/kass/rollback"),
-		url.Values{"csrf": {csrf}, "channel": {"stable"}})
+		url.Values{"csrf": {csrf}, "channel": {"stable"}, "confirmed": {"1"}})
 	if status != http.StatusSeeOther || loc != fx.path("/apps/kass") {
 		t.Fatalf("rollback = %d -> %q", status, loc)
 	}
@@ -861,7 +866,7 @@ func TestRollbackFlow(t *testing.T) {
 	// redirect must land back on the tab, not the app page. stable is v1 with
 	// v2 in history after the rollback above, so a second rollback is valid.
 	status, loc, _ = postForm(t, c, fx.u("/apps/kass/rollback"),
-		url.Values{"csrf": {csrf}, "channel": {"stable"}, "back": {"releases"}})
+		url.Values{"csrf": {csrf}, "channel": {"stable"}, "back": {"releases"}, "confirmed": {"1"}})
 	if status != http.StatusSeeOther || loc != fx.path("/apps/kass/releases") {
 		t.Fatalf("rollback with back=releases = %d -> %q, want %q", status, loc, fx.path("/apps/kass/releases"))
 	}
@@ -971,8 +976,10 @@ func TestCanaryURLFromRoute(t *testing.T) {
 	if !strings.Contains(body, "live at https://rc.kass.carlosapp.dev") {
 		t.Fatalf("create flash has no canary URL:\n%s", body)
 	}
-	if !strings.Contains(body, `<a href="https://rc.kass.carlosapp.dev">rc.kass.carlosapp.dev</a>`) {
-		t.Fatalf("canary table has no host link:\n%s", body)
+	// The Canaries table itself is on the Releases tab now.
+	_, _, rbody := get(t, c, fx.u("/apps/kass/releases"))
+	if !strings.Contains(rbody, `<a href="https://rc.kass.carlosapp.dev">rc.kass.carlosapp.dev</a>`) {
+		t.Fatalf("canary table has no host link:\n%s", rbody)
 	}
 }
 
@@ -1001,7 +1008,7 @@ func TestRetireCanary(t *testing.T) {
 	if err := reg.Delete("x.kass.carlosapp.dev"); err != nil {
 		t.Fatal(err)
 	}
-	status, loc, _ := postForm(t, c, fx.u("/apps/kass/canary/retire"), url.Values{"csrf": {csrf}, "name": {"x"}})
+	status, loc, _ := postForm(t, c, fx.u("/apps/kass/canary/retire"), url.Values{"csrf": {csrf}, "name": {"x"}, "confirmed": {"1"}})
 	if status != http.StatusSeeOther || loc != fx.path("/apps/kass") {
 		t.Fatalf("retire = %d -> %q", status, loc)
 	}
@@ -1063,10 +1070,11 @@ func TestAppPageInstances(t *testing.T) {
 	fx := newConsoleFixture(t)
 	c := signInPaul(t, fx)
 
-	// Before any reporting route exists: no Instances section — the tab is
-	// exactly the route-level view.
-	if _, _, body := get(t, c, fx.u("/apps/kass/instances")); strings.Contains(body, "<h2>Instances</h2>") {
-		t.Fatal("Instances section rendered with nothing reporting")
+	// Before the app reports its own internal instances: no "Inside the app"
+	// section — the tab is exactly the route-level view (which always
+	// renders its own "Instances" header, fixture routes and all).
+	if _, _, body := get(t, c, fx.u("/apps/kass/instances")); strings.Contains(body, "<h2>Inside the app</h2>") {
+		t.Fatal("\"Inside the app\" section rendered with nothing reporting")
 	}
 
 	// Kass starts reporting its three training instances.
@@ -1075,7 +1083,7 @@ func TestAppPageInstances(t *testing.T) {
 		Status: "ready", App: "kass"})
 	_, _, body := get(t, c, fx.u("/apps/kass/instances"))
 	for _, want := range []string{
-		"<h2>Instances</h2>", "reports 3 internal instances",
+		"<h2>Instances</h2>", "<h2>Inside the app</h2>", "manages its own internal instances",
 		"riders-2026", "spring-camp", "trial-run",
 		"eu-west-1", "archived", "read-only since June",
 	} {
@@ -1105,13 +1113,13 @@ func TestRecentActivity(t *testing.T) {
 	shipVersion(t, fx, "kass", "v3")
 	seedChannel(t, fx, "kass", "stable", "v2")
 	postForm(t, c, fx.u("/apps/kass/promote"),
-		url.Values{"csrf": {csrf}, "version": {"v3"}, "new_channel": {"edge"}})
+		url.Values{"csrf": {csrf}, "version": {"v3"}, "new_channel": {"edge"}, "confirmed": {"1"}})
 	postForm(t, c, fx.u("/apps/kass/rollback"),
-		url.Values{"csrf": {csrf}, "channel": {"stable"}})
+		url.Values{"csrf": {csrf}, "channel": {"stable"}, "confirmed": {"1"}})
 	postForm(t, c, fx.u("/apps/kass/canary"),
 		url.Values{"csrf": {csrf}, "name": {"rc"}, "version": {"v1"}})
 	postForm(t, c, fx.u("/apps/kass/canary/retire"),
-		url.Values{"csrf": {csrf}, "name": {"rc"}})
+		url.Values{"csrf": {csrf}, "name": {"rc"}, "confirmed": {"1"}})
 
 	_, _, body := get(t, c, fx.u("/apps/kass/activity"))
 	for _, want := range []string{
@@ -1743,10 +1751,14 @@ func TestAppPageOwnerMetricsBoundary(t *testing.T) {
 	if status != http.StatusOK {
 		t.Fatalf("/apps/kass/instances = %d, want 200: %s", status, body)
 	}
+	// The per-host CPU/Mem readings now live as columns on the Instances
+	// table itself (no separate Resources section) — each phrase below is
+	// unique to the one fixture route it describes, so checking presence
+	// page-wide still pins it to that route.
 	for _, want := range []string{
-		"Resources", "owned.example.com", "11%", "1.0 KB",
-		"asleep.example.com</code> — asleep — no recent readings",
-		"unmetered.example.com</code> — no per-instance readings",
+		"owned.example.com", "11%", "1.0 KB",
+		"asleep.example.com", "asleep — no recent readings",
+		"unmetered.example.com", "no per-instance readings",
 	} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("app page missing %q in:\n%s", want, body)
@@ -1780,12 +1792,12 @@ func TestAppPageSurvivesMetricsFailure(t *testing.T) {
 	if !strings.Contains(body, `aria-current="page">Instances</a>`) {
 		t.Fatalf("instances tab did not render its normal chrome: %s", body)
 	}
-	// Content, not just chrome: with the metrics read failing closed
-	// (appResourceMetrics returns nil) and the fixture route unreachable
-	// (Instances.Reporting false), the tab's real nil-metrics empty state
-	// is what a reader sees — not a partially-rendered page.
-	if !strings.Contains(body, "Nothing to show yet") {
-		t.Fatalf("instances tab did not render its nil-metrics empty state: %s", body)
+	// Content, not just chrome: CPU/Mem readings now live as columns on the
+	// route's own row, so a failed metrics read fails closed there — the
+	// owned route still renders, with "no per-instance readings" in place
+	// of numbers, not a partially-rendered page.
+	if !strings.Contains(body, "owned.example.com") || !strings.Contains(body, "no per-instance readings") {
+		t.Fatalf("instances tab did not render its route row with the metrics-failed state: %s", body)
 	}
 }
 
@@ -1861,15 +1873,19 @@ func TestAppPageOwnerMetricsCrossAccountAppName(t *testing.T) {
 }
 
 // resourcesSection returns just the app page's Resources block.
+// resourcesSection used to cut out a dedicated "Resources" section; CPU/Mem
+// readings now live as columns on the Instances table itself, so this cuts
+// from that table's header to the end of the page's main content instead —
+// the same "just the per-route metrics chrome" scope, at its new address.
 func resourcesSection(t *testing.T, body string) string {
 	t.Helper()
-	i := strings.Index(body, "<h2>Resources</h2>")
+	i := strings.Index(body, "<h2>Instances</h2>")
 	if i < 0 {
-		t.Fatalf("no Resources section in:\n%s", body)
+		t.Fatalf("no Instances section in:\n%s", body)
 	}
 	j := strings.Index(body[i:], "</main>")
 	if j < 0 {
-		t.Fatalf("Resources section never ended:\n%s", body[i:])
+		t.Fatalf("Instances section never ended:\n%s", body[i:])
 	}
 	return body[i : i+j]
 }

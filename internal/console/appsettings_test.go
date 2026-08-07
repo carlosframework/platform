@@ -1,0 +1,657 @@
+package console
+
+// The app Settings tab's write half (appsettings.go): rename, delete, and the
+// account-move repair, plus the store verb rename is built on.
+//
+// The theme running through all of it is that this console may only change its
+// OWN record. Every test here therefore checks two things about a refusal: that
+// the person is told, and that nothing outside this database moved — because
+// the whole reason renaming is refused after a ship, and deletion is refused on
+// a production app, is that the other stores would not follow.
+
+import (
+	"context"
+	"net/http"
+	"net/url"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/carlosframework/platform/internal/registry"
+	"github.com/carlosframework/platform/internal/release"
+)
+
+// ---- Store.RenameAppIn ------------------------------------------------------
+
+// renameStore is an account with one app in it — the smallest world a rename
+// means anything in.
+func renameStore(t *testing.T, app string) (*Store, int64) {
+	t.Helper()
+	s := openTestStore(t)
+	id := testAccountID()
+	if err := s.CreateAccount(id, "rn"+app, "Renameco", "paul@keymail.dev", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if created, err := s.CreateAppIn(id, app, "paul@keymail.dev", time.Now()); err != nil || !created {
+		t.Fatalf("CreateAppIn = %v %v", created, err)
+	}
+	return s, id
+}
+
+// The happy path, and the half that is easy to forget: the app's audit history
+// follows it. Its story belongs to the app, not to a name that no longer
+// resolves — a rename that stranded the trail would leave the Activity tab of
+// the renamed app blank and the events unreachable under any name.
+//
+// RED as written (2026-08-07): RenameAppIn's UPDATE is guarded by
+// `deleted_at IS NULL`, and apps.deleted_at is `INTEGER NOT NULL DEFAULT 0` —
+// so the guard matches no row, ever, and every rename returns "this account
+// does not claim %q". The guard the rest of the file uses for "live" is
+// `deleted_at = 0`.
+func TestRenameAppInStoreRenamesRowAndAudit(t *testing.T) {
+	s, id := renameStore(t, "alpha")
+	if err := s.RecordEvent(id, "alpha", "paul@keymail.dev", "create", "created app alpha", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := s.RenameAppIn(id, "alpha", "beta"); err != nil {
+		t.Fatalf("RenameAppIn(alpha -> beta) = %v, want the rename to land", err)
+	}
+	if has, err := s.HasAppIn(id, "beta"); err != nil || !has {
+		t.Fatalf("HasAppIn(beta) = %v %v, want the row under its new name", has, err)
+	}
+	if has, err := s.HasAppIn(id, "alpha"); err != nil || has {
+		t.Fatalf("HasAppIn(alpha) = %v %v, want the old name gone", has, err)
+	}
+	moved, err := s.Events(id, "beta", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(moved) != 1 || moved[0].Detail != "created app alpha" {
+		t.Fatalf("Events(beta) = %+v, want the app's history to have followed it", moved)
+	}
+	left, err := s.Events(id, "alpha", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(left) != 0 {
+		t.Fatalf("Events(alpha) = %+v, want nothing left under the old name", left)
+	}
+}
+
+// The name must be free in this account — and a TRASHED row still owns its
+// name until it is purged, exactly as CreateAppIn treats it. Renaming onto one
+// would resurrect a collision the moment the trashed app was restored.
+func TestRenameAppInRefusesTakenNames(t *testing.T) {
+	s, id := renameStore(t, "alpha")
+	if _, err := s.CreateAppIn(id, "live", "paul@keymail.dev", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.CreateAppIn(id, "binned", "paul@keymail.dev", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.TrashAppRow(id, "binned", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	for _, to := range []string{"live", "binned"} {
+		err := s.RenameAppIn(id, "alpha", to)
+		if err == nil {
+			t.Fatalf("RenameAppIn(alpha -> %s) succeeded onto a claimed name", to)
+		}
+		if !strings.Contains(err.Error(), "already has an app") {
+			t.Fatalf("RenameAppIn(alpha -> %s) = %v, want the taken-name refusal", to, err)
+		}
+		// And the refusal is total: nothing moved.
+		if has, err := s.HasAppIn(id, "alpha"); err != nil || !has {
+			t.Fatalf("HasAppIn(alpha) = %v %v after a refused rename, want it untouched", has, err)
+		}
+	}
+}
+
+// Legacy owners-table grants are keyed by BARE app name across all accounts, so
+// rewriting one could hand an account's grant to another, and renaming ONTO one
+// would let the new name inherit a grant nobody issued it. Both directions are
+// refused.
+func TestRenameAppInRefusesLegacyGrants(t *testing.T) {
+	s, id := renameStore(t, "alpha")
+	if err := s.Grant("paul@keymail.dev", "alpha"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RenameAppIn(id, "alpha", "gamma"); err == nil ||
+		!strings.Contains(err.Error(), "legacy owner grant") {
+		t.Fatalf("renaming FROM a granted name = %v, want the legacy-grant refusal", err)
+	}
+	if err := s.Revoke("paul@keymail.dev", "alpha"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Grant("paul@keymail.dev", "gamma"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RenameAppIn(id, "alpha", "gamma"); err == nil ||
+		!strings.Contains(err.Error(), "legacy owner grant") {
+		t.Fatalf("renaming ONTO a granted name = %v, want the legacy-grant refusal", err)
+	}
+	if has, err := s.HasAppIn(id, "alpha"); err != nil || !has {
+		t.Fatalf("HasAppIn(alpha) = %v %v after the refusals, want it untouched", has, err)
+	}
+}
+
+// Renaming something this account does not claim is an error, not a silent
+// no-op — the handler turns it into "could not rename", and a quiet success
+// would tell the owner an app moved when nothing did.
+func TestRenameAppInRefusesMissingSource(t *testing.T) {
+	s, id := renameStore(t, "alpha")
+	err := s.RenameAppIn(id, "ghost", "gamma")
+	if err == nil {
+		t.Fatal("renaming an app this account does not claim reported success")
+	}
+	if !strings.Contains(err.Error(), "does not claim") {
+		t.Fatalf("RenameAppIn(ghost -> gamma) = %v, want the unclaimed-source refusal", err)
+	}
+	if has, err := s.HasAppIn(id, "gamma"); err != nil || has {
+		t.Fatalf("HasAppIn(gamma) = %v %v, want no row conjured by the failed rename", has, err)
+	}
+}
+
+// ---- handleAppRename --------------------------------------------------------
+
+// freshApp claims an app name in the fixture account with nothing behind it:
+// no bucket keys, no routes. That is the ONLY state a rename is offered in, so
+// it is the state most of these tests start from.
+func freshApp(t *testing.T, fx *consoleFixture, app string) {
+	t.Helper()
+	if created, err := fx.st.CreateAppIn(OpsAccountID, app, "paul@keymail.dev", time.Now()); err != nil || !created {
+		t.Fatalf("CreateAppIn(%s) = %v %v", app, created, err)
+	}
+}
+
+// shipSomething puts one object under the app's bucket prefix. Which object is
+// beside the point: appDeployEmpty refuses on ANY key, because one key is
+// enough to prove the name is baked into a storage layer this handler cannot
+// rewrite.
+func shipSomething(t *testing.T, fx *consoleFixture, app string) {
+	t.Helper()
+	key := release.AppPrefix(fx.sqid, app) + "releases/v1/manifest.json"
+	if _, err := fx.rel.Put(context.Background(), key, []byte(`{"schema":1}`), ""); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// The card, then the rename: a fresh app's name is still only a record here,
+// so the whole ceremony is confirm-and-go, with no passkey.
+//
+// RED as written (2026-08-07) for the same reason as
+// TestRenameAppInStoreRenamesRowAndAudit: the store verb underneath cannot
+// match a live row, so the confirmed POST flashes "Could not rename" and
+// lands back on the OLD settings URL. The card half of this test is green.
+func TestRenameHandlerConfirmsThenRenames(t *testing.T) {
+	fx := newConsoleFixture(t)
+	freshApp(t, fx, "sprout")
+	c := signInPaul(t, fx)
+	csrf := sessionToken(t, fx, c)
+	form := url.Values{"csrf": {csrf}, "to": {"sapling"}}
+
+	status, loc, body := postForm(t, c, fx.u("/apps/sprout/rename"), form)
+	if strings.HasPrefix(loc, fx.fk.srv.URL) {
+		t.Fatalf("renaming a never-shipped app demanded a passkey (-> %q)", loc)
+	}
+	card := confirmCard(t, status, body, "Rename sprout to sapling?", csrf)
+	if !strings.Contains(card, `<input type="hidden" name="to" value="sapling">`) {
+		t.Fatalf("the card does not carry the new name:\n%s", card)
+	}
+	if has, err := fx.st.HasAppIn(OpsAccountID, "sprout"); err != nil || !has {
+		t.Fatalf("HasAppIn(sprout) = %v %v after the card, want it unrenamed", has, err)
+	}
+
+	form.Set("confirmed", "1")
+	status, loc, body = postForm(t, c, fx.u("/apps/sprout/rename"), form)
+	if status != http.StatusSeeOther || loc != fx.path("/apps/sapling/settings") {
+		t.Fatalf("confirmed rename = %d -> %q, want 303 to the NEW settings URL:\n%s", status, loc, body)
+	}
+	if has, err := fx.st.HasAppIn(OpsAccountID, "sapling"); err != nil || !has {
+		t.Fatalf("HasAppIn(sapling) = %v %v, want the app under its new name", has, err)
+	}
+	if has, err := fx.st.HasAppIn(OpsAccountID, "sprout"); err != nil || has {
+		t.Fatalf("HasAppIn(sprout) = %v %v, want the old name gone", has, err)
+	}
+	if _, _, page := get(t, c, fx.ts.URL+loc); !strings.Contains(page, "Renamed sprout to sapling.") {
+		t.Fatalf("no rename flash:\n%s", page)
+	}
+	auditedBy(t, fx, "sapling", "rename", "paul@keymail.dev", "renamed sprout to sapling")
+}
+
+// One key under the app's prefix is enough. The refusal is a flash, not a card:
+// the handler decided before asking, so there is nothing to confirm.
+func TestRenameHandlerRefusesShippedApp(t *testing.T) {
+	fx := newConsoleFixture(t)
+	freshApp(t, fx, "shipped")
+	shipSomething(t, fx, "shipped")
+	c := signInPaul(t, fx)
+	csrf := sessionToken(t, fx, c)
+
+	status, loc, body := postForm(t, c, fx.u("/apps/shipped/rename"),
+		url.Values{"csrf": {csrf}, "to": {"renamed"}, "confirmed": {"1"}})
+	if status != http.StatusSeeOther || loc != fx.path("/apps/shipped/settings") {
+		t.Fatalf("rename of a shipped app = %d -> %q, want the flash redirect:\n%s", status, loc, body)
+	}
+	notACard(t, body)
+	if _, _, page := get(t, c, fx.ts.URL+loc); !strings.Contains(page, "This app has shipped") {
+		t.Fatalf("no shipped refusal flash:\n%s", page)
+	}
+	if has, err := fx.st.HasAppIn(OpsAccountID, "shipped"); err != nil || !has {
+		t.Fatalf("HasAppIn(shipped) = %v %v, want the app untouched", has, err)
+	}
+	if has, err := fx.st.HasAppIn(OpsAccountID, "renamed"); err != nil || has {
+		t.Fatalf("HasAppIn(renamed) = %v %v, want no new row", has, err)
+	}
+}
+
+// A route wearing the name is the other wider store: the name is the address.
+// Checked at ACTION time, not from the page's advice — a route added since the
+// page rendered must still stop the rename.
+func TestRenameHandlerRefusesRoutedApp(t *testing.T) {
+	fx := newConsoleFixture(t)
+	freshApp(t, fx, "wired")
+	c := signInPaul(t, fx)
+	csrf := sessionToken(t, fx, c)
+	// Added AFTER the app was claimed and with nothing in the bucket, so the
+	// deploy-empty check passes and the ROUTE check is what refuses.
+	fx.addRoute(t, registry.Route{Host: "wired.carlosapp.dev", Kind: "instance", Status: "ready",
+		App: "wired", Channel: "stable", Addr: "127.0.0.1:9031"})
+
+	status, loc, body := postForm(t, c, fx.u("/apps/wired/rename"),
+		url.Values{"csrf": {csrf}, "to": {"unwired"}, "confirmed": {"1"}})
+	if status != http.StatusSeeOther || loc != fx.path("/apps/wired/settings") {
+		t.Fatalf("rename of a routed app = %d -> %q:\n%s", status, loc, body)
+	}
+	notACard(t, body)
+	if _, _, page := get(t, c, fx.ts.URL+loc); !strings.Contains(page, "A host still routes this name") {
+		t.Fatalf("no routed refusal flash:\n%s", page)
+	}
+	if has, err := fx.st.HasAppIn(OpsAccountID, "unwired"); err != nil || has {
+		t.Fatalf("HasAppIn(unwired) = %v %v, want no rename", has, err)
+	}
+}
+
+// Renaming is the owner's. A member meets the byte-identical 404 — before any
+// card could concede the action exists.
+func TestRenameHandlerIsOwnerOnly(t *testing.T) {
+	fx := newConsoleFixture(t)
+	freshApp(t, fx, "sprout")
+	if err := fx.st.AddMember(OpsAccountID, "sam@keymail.dev", RoleMember, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	fx.setUser("sam@keymail.dev")
+	c := newBrowser(t)
+	signUp(t, fx, c, "code-sam-rename")
+	csrf := sessionToken(t, fx, c)
+
+	status, _, memberBody := postForm(t, c, fx.u("/apps/sprout/rename"),
+		url.Values{"csrf": {csrf}, "to": {"sapling"}})
+	if status != http.StatusNotFound {
+		t.Fatalf("member renaming = %d, want 404", status)
+	}
+	notACard(t, memberBody)
+	strangerBody := strangerRefusal(t, fx, "code-zoe-rename", fx.u("/apps/sprout/rename"),
+		url.Values{"to": {"sapling"}})
+	if memberBody != strangerBody {
+		t.Fatalf("the two refusals are not byte-identical:\n(member) %q\n(stranger) %q", memberBody, strangerBody)
+	}
+	if has, err := fx.st.HasAppIn(OpsAccountID, "sapling"); err != nil || has {
+		t.Fatalf("HasAppIn(sapling) = %v %v, want no rename", has, err)
+	}
+}
+
+// CSRF is checked before ownership and before anything is read — a cross-site
+// POST is refused with 403 and never reaches the store.
+func TestRenameHandlerNeedsCSRF(t *testing.T) {
+	fx := newConsoleFixture(t)
+	freshApp(t, fx, "sprout")
+	c := signInPaul(t, fx)
+
+	status, _, body := postForm(t, c, fx.u("/apps/sprout/rename"),
+		url.Values{"csrf": {"not-the-token"}, "to": {"sapling"}, "confirmed": {"1"}})
+	if status != http.StatusForbidden {
+		t.Fatalf("rename with a bad csrf = %d, want 403:\n%s", status, body)
+	}
+	if !strings.Contains(body, "Cross-site request blocked.") {
+		t.Fatalf("403 body does not name the reason:\n%s", body)
+	}
+	if has, err := fx.st.HasAppIn(OpsAccountID, "sapling"); err != nil || has {
+		t.Fatalf("HasAppIn(sapling) = %v %v, want no rename", has, err)
+	}
+}
+
+// ---- handleAppDelete --------------------------------------------------------
+
+// appTombstone reads the bucket's deletion marker — the thing that actually
+// makes a host stop serving. The console row alone is not a deletion.
+func appTombstone(t *testing.T, fx *consoleFixture, app string) *release.AppTombstone {
+	t.Helper()
+	tomb, err := release.ReadAppTombstone(context.Background(), fx.rel, fx.sqid, app)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return tomb
+}
+
+// Typing the name is a "did you mean this app?" control, checked BEFORE the
+// passkey so a slip does not cost a passkey touch — and, more to the point,
+// does not delete anything.
+func TestAppDeleteRequiresTheExactName(t *testing.T) {
+	fx := newConsoleFixture(t)
+	c := signInPaul(t, fx)
+	csrf := sessionToken(t, fx, c)
+
+	status, loc, body := postForm(t, c, fx.u("/apps/kass/delete"),
+		url.Values{"csrf": {csrf}, "confirm": {"kas"}})
+	if status != http.StatusSeeOther || strings.HasPrefix(loc, fx.fk.srv.URL) {
+		t.Fatalf("mistyped delete = %d -> %q, want a flash and no passkey demand:\n%s", status, loc, body)
+	}
+	if loc != fx.path("/apps/kass/settings") {
+		t.Fatalf("mistyped delete redirected to %q, want the Settings tab", loc)
+	}
+	// The apostrophe in "app's" is HTML-escaped on the way out, so the
+	// assertion takes the unambiguous tail of the sentence.
+	if _, _, page := get(t, c, fx.ts.URL+loc); !strings.Contains(page, "name exactly to delete it.") {
+		t.Fatalf("no mistyped-name flash:\n%s", page)
+	}
+	if tomb := appTombstone(t, fx, "kass"); tomb != nil {
+		t.Fatalf("a mistyped delete wrote a trash marker: %+v", tomb)
+	}
+	if has, err := fx.st.HasAppIn(OpsAccountID, "kass"); err != nil || !has {
+		t.Fatalf("HasAppIn = %v %v, want the row live", has, err)
+	}
+	var stashed int
+	fx.st.db.QueryRow(`SELECT COUNT(*) FROM pending_actions`).Scan(&stashed)
+	if stashed != 0 {
+		t.Fatal("a mistyped delete parked a pending action — the passkey was asked for anyway")
+	}
+}
+
+// The whole ceremony: the name, then the passkey, then the marker and the row,
+// in that order, landing on the account home.
+func TestAppDeleteTrashesBehindThePasskey(t *testing.T) {
+	fx := newConsoleFixture(t)
+	c := signInPaul(t, fx)
+	csrf := sessionToken(t, fx, c)
+	form := url.Values{"csrf": {csrf}, "confirm": {"kass"}}
+
+	// Without the passkey, nothing moves. (postForm, not postGated: the
+	// un-stepped-up post is what proves the gate is there at all.)
+	status, loc, _ := postForm(t, c, fx.u("/apps/kass/delete"), form)
+	if status != http.StatusSeeOther || !strings.HasPrefix(loc, fx.fk.srv.URL) {
+		t.Fatalf("un-stepped-up delete = %d -> %q, want a redirect into Keymail", status, loc)
+	}
+	if tomb := appTombstone(t, fx, "kass"); tomb != nil {
+		t.Fatalf("a trash marker was written before the passkey confirmation: %+v", tomb)
+	}
+
+	status, loc, body := completeStepUp(t, fx, c, loc)
+	if status != http.StatusSeeOther || loc != fx.path("/") {
+		t.Fatalf("resumed delete = %d -> %q, want 303 to the account home:\n%s", status, loc, body)
+	}
+	tomb := appTombstone(t, fx, "kass")
+	if tomb == nil {
+		t.Fatal("no trash marker in the bucket — hosts would go on serving the app")
+	}
+	if tomb.Actor != "paul@keymail.dev" {
+		t.Fatalf("marker actor = %q, want the owner who deleted it", tomb.Actor)
+	}
+	if has, err := fx.st.HasAppIn(OpsAccountID, "kass"); err != nil || has {
+		t.Fatalf("HasAppIn = %v %v, want the live row gone", has, err)
+	}
+	if has, err := fx.st.HasTrashedAppIn(OpsAccountID, "kass"); err != nil || !has {
+		t.Fatalf("HasTrashedAppIn = %v %v, want the row in the trash", has, err)
+	}
+	auditedBy(t, fx, "kass", "trash", "paul@keymail.dev", "moved kass to the trash")
+}
+
+// Production outranks deletion, all the way through the ceremony: the flag is
+// read after the passkey, and refuses even a fully confirmed owner.
+func TestAppDeleteRefusesAProductionApp(t *testing.T) {
+	fx := newConsoleFixture(t)
+	if err := release.SetProduction(context.Background(), fx.rel, fx.priv,
+		release.OpsAccount, "kass", true, "test"); err != nil {
+		t.Fatal(err)
+	}
+	c := signInPaul(t, fx)
+	csrf := sessionToken(t, fx, c)
+
+	status, loc, body := postGated(t, fx, c, fx.u("/apps/kass/delete"),
+		url.Values{"csrf": {csrf}, "confirm": {"kass"}})
+	if status != http.StatusSeeOther || loc != fx.path("/apps/kass/settings") {
+		t.Fatalf("delete of a production app = %d -> %q:\n%s", status, loc, body)
+	}
+	if _, _, page := get(t, c, fx.ts.URL+loc); !strings.Contains(page, "is flagged production, so deleting is refused") {
+		t.Fatalf("no production refusal flash:\n%s", page)
+	}
+	if tomb := appTombstone(t, fx, "kass"); tomb != nil {
+		t.Fatalf("a production app got a trash marker anyway: %+v", tomb)
+	}
+	if has, err := fx.st.HasAppIn(OpsAccountID, "kass"); err != nil || !has {
+		t.Fatalf("HasAppIn = %v %v, want the row live", has, err)
+	}
+}
+
+// Deleting is the owner's, and the refusal is the byte-identical 404 — a
+// member must not learn that the door exists.
+func TestAppDeleteIsOwnerOnly(t *testing.T) {
+	fx := newConsoleFixture(t)
+	if err := fx.st.AddMember(OpsAccountID, "sam@keymail.dev", RoleMember, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	fx.setUser("sam@keymail.dev")
+	c := newBrowser(t)
+	signUp(t, fx, c, "code-sam-appdelete")
+	csrf := sessionToken(t, fx, c)
+
+	status, _, memberBody := postForm(t, c, fx.u("/apps/kass/delete"),
+		url.Values{"csrf": {csrf}, "confirm": {"kass"}})
+	if status != http.StatusNotFound {
+		t.Fatalf("member deleting an app = %d, want 404", status)
+	}
+	strangerBody := strangerRefusal(t, fx, "code-zoe-appdelete", fx.u("/apps/kass/delete"),
+		url.Values{"confirm": {"kass"}})
+	if memberBody != strangerBody {
+		t.Fatalf("the two refusals are not byte-identical:\n(member) %q\n(stranger) %q", memberBody, strangerBody)
+	}
+	if tomb := appTombstone(t, fx, "kass"); tomb != nil {
+		t.Fatalf("a member's refused delete wrote a marker: %+v", tomb)
+	}
+	if has, err := fx.st.HasAppIn(OpsAccountID, "kass"); err != nil || !has {
+		t.Fatalf("HasAppIn = %v %v, want the row live", has, err)
+	}
+}
+
+// ---- handleAppMoveAccount ---------------------------------------------------
+
+// stampKassRoutes re-writes the fixture's kass routes with a stamped account,
+// which is what `carlos accounts migrate` leaves behind: the routes name the
+// new account, the console record still names the old one. That disagreement
+// IS the state this handler repairs — and the target comes from the routes,
+// never the form.
+func stampKassRoutes(t *testing.T, fx *consoleFixture, acct string) {
+	t.Helper()
+	fx.addRoute(t, registry.Route{Host: "kass.carlosapp.dev", Kind: "instance", Status: "ready",
+		Version: "v1", App: "kass", Channel: "stable", Account: acct, Addr: "127.0.0.1:9001"})
+	fx.addRoute(t, registry.Route{Host: "docs.kass.carlosapp.dev", Kind: "static", Status: "ready",
+		Version: "v1", App: "kass", Account: acct, Hibernate: true})
+}
+
+// The repair: card, passkey, and the record lands in the account the routes
+// already deploy from — with the arrival recorded on BOTH accounts, since
+// neither activity trail alone tells the whole story afterwards.
+func TestAppMoveConfirmsThenMovesTheRecord(t *testing.T) {
+	fx := newConsoleFixture(t)
+	const destID = 4242
+	if err := fx.st.CreateAccount(destID, "cdef", "Second", "paul@keymail.dev", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	stampKassRoutes(t, fx, "cdef")
+	c := signInPaul(t, fx)
+	csrf := sessionToken(t, fx, c)
+	form := url.Values{"csrf": {csrf}}
+
+	status, loc, body := postForm(t, c, fx.u("/apps/kass/move"), form)
+	if strings.HasPrefix(loc, fx.fk.srv.URL) {
+		t.Fatalf("the owner met the passkey before the card (-> %q)", loc)
+	}
+	card := confirmCard(t, status, body, "Move kass to Second?", csrf)
+	if !strings.Contains(card, "Move to Second") {
+		t.Fatalf("the card's button does not name the destination:\n%s", card)
+	}
+	if has, err := fx.st.HasAppIn(OpsAccountID, "kass"); err != nil || !has {
+		t.Fatalf("HasAppIn(ops) = %v %v after the card, want the record unmoved", has, err)
+	}
+
+	form.Set("confirmed", "1")
+	status, loc, _ = postForm(t, c, fx.u("/apps/kass/move"), form)
+	if status != http.StatusSeeOther || !strings.HasPrefix(loc, fx.fk.srv.URL) {
+		t.Fatalf("confirmed move = %d -> %q, want a redirect into Keymail", status, loc)
+	}
+	if has, err := fx.st.HasAppIn(destID, "kass"); err != nil || has {
+		t.Fatalf("HasAppIn(dest) = %v %v before the passkey, want nothing moved", has, err)
+	}
+
+	status, loc, body = completeStepUp(t, fx, c, loc)
+	if status != http.StatusSeeOther || loc != "/a/cdef/apps/kass" {
+		t.Fatalf("resumed move = %d -> %q, want 303 to the app under its new account:\n%s", status, loc, body)
+	}
+	if has, err := fx.st.HasAppIn(destID, "kass"); err != nil || !has {
+		t.Fatalf("HasAppIn(dest) = %v %v, want the record in the destination account", has, err)
+	}
+	if has, err := fx.st.HasAppIn(OpsAccountID, "kass"); err != nil || has {
+		t.Fatalf("HasAppIn(ops) = %v %v, want the record gone from the source", has, err)
+	}
+	// Both trails: the source records the departure, the destination the arrival.
+	auditedBy(t, fx, "kass", "move", "paul@keymail.dev", "moved kass to account Second (cdef)")
+	arrived, err := fx.st.Events(destID, "kass", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var found bool
+	for _, e := range arrived {
+		if e.Action == "move" && strings.Contains(e.Detail, "arrived from account") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("destination events = %+v, want the arrival recorded there too", arrived)
+	}
+}
+
+// Moving the record into an account the viewer does not belong to would strand
+// the app for them — refused, with the operator path named instead.
+func TestAppMoveRefusesANonMemberOfTheTarget(t *testing.T) {
+	fx := newConsoleFixture(t)
+	const destID = 4343
+	if err := fx.st.CreateAccount(destID, "cghi", "Third", "kim@keymail.dev", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	stampKassRoutes(t, fx, "cghi")
+	c := signInPaul(t, fx)
+	csrf := sessionToken(t, fx, c)
+
+	status, loc, body := postGated(t, fx, c, fx.u("/apps/kass/move"),
+		url.Values{"csrf": {csrf}, "confirmed": {"1"}})
+	if status != http.StatusSeeOther || loc != fx.path("/apps/kass/settings") {
+		t.Fatalf("move into a stranger account = %d -> %q:\n%s", status, loc, body)
+	}
+	notACard(t, body)
+	if _, _, page := get(t, c, fx.ts.URL+loc); !strings.Contains(page,
+		"You are not a member of Third (cghi)") {
+		t.Fatalf("no non-membership refusal flash:\n%s", page)
+	}
+	if has, err := fx.st.HasAppIn(OpsAccountID, "kass"); err != nil || !has {
+		t.Fatalf("HasAppIn(ops) = %v %v, want the record where it was", has, err)
+	}
+	if has, err := fx.st.HasAppIn(destID, "kass"); err != nil || has {
+		t.Fatalf("HasAppIn(dest) = %v %v, want nothing moved", has, err)
+	}
+}
+
+// With no disagreement there is nothing to repair — and no card, because the
+// handler has already decided.
+func TestAppMoveRefusesWhenRoutesAgree(t *testing.T) {
+	fx := newConsoleFixture(t)
+	// The fixture's routes carry no stamped account, which reads as the ops
+	// account — the very account this page belongs to.
+	c := signInPaul(t, fx)
+	csrf := sessionToken(t, fx, c)
+
+	status, loc, body := postForm(t, c, fx.u("/apps/kass/move"), url.Values{"csrf": {csrf}})
+	if status != http.StatusSeeOther || loc != fx.path("/apps/kass/settings") {
+		t.Fatalf("move with agreeing routes = %d -> %q:\n%s", status, loc, body)
+	}
+	notACard(t, body)
+	if _, _, page := get(t, c, fx.ts.URL+loc); !strings.Contains(page,
+		"there is nothing to move") {
+		t.Fatalf("no nothing-to-move flash:\n%s", page)
+	}
+	if has, err := fx.st.HasAppIn(OpsAccountID, "kass"); err != nil || !has {
+		t.Fatalf("HasAppIn = %v %v, want the record untouched", has, err)
+	}
+}
+
+// ---- the Settings page ------------------------------------------------------
+
+// The rename form is offered while the name is still only a record here, and
+// replaced by the reason the moment the bucket knows it.
+func TestSettingsPageRenameFormFollowsTheBucket(t *testing.T) {
+	fx := newConsoleFixture(t)
+	freshApp(t, fx, "sprout")
+	c := signInPaul(t, fx)
+
+	status, _, body := get(t, c, fx.u("/apps/sprout/settings"))
+	if status != http.StatusOK {
+		t.Fatalf("settings page = %d:\n%s", status, body)
+	}
+	if !strings.Contains(body, `id="rename-to"`) ||
+		!strings.Contains(body, `action="/a/bab/apps/sprout/rename"`) {
+		t.Fatalf("a never-shipped app is offered no rename form:\n%s", body)
+	}
+
+	shipSomething(t, fx, "sprout")
+	_, _, body = get(t, c, fx.u("/apps/sprout/settings"))
+	if strings.Contains(body, `id="rename-to"`) {
+		t.Fatalf("the rename form survived the app's first ship:\n%s", body)
+	}
+	if !strings.Contains(body, "Renaming: This app has shipped") {
+		t.Fatalf("the page does not say why renaming is off:\n%s", body)
+	}
+}
+
+// Everything on this page that changes the app's identity is the owner's. A
+// member sees the identity and the domains, and neither form.
+func TestSettingsPageHidesOwnerFormsFromMembers(t *testing.T) {
+	fx := newConsoleFixture(t)
+	freshApp(t, fx, "sprout")
+	// The owner's own view first, so the member-side absences below cannot
+	// pass vacuously: both forms ARE eligible to render in this exact state.
+	owner := signInPaul(t, fx)
+	_, _, obody := get(t, owner, fx.u("/apps/sprout/settings"))
+	if !strings.Contains(obody, `id="rename-to"`) || !strings.Contains(obody, `id="delete-confirm"`) {
+		t.Fatalf("the owner is not offered both forms — the member checks below would be vacuous:\n%s", obody)
+	}
+
+	if err := fx.st.AddMember(OpsAccountID, "sam@keymail.dev", RoleMember, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	fx.setUser("sam@keymail.dev")
+	cm := newBrowser(t)
+	signUp(t, fx, cm, "code-sam-settings")
+	status, _, body := get(t, cm, fx.u("/apps/sprout/settings"))
+	if status != http.StatusOK {
+		t.Fatalf("member settings page = %d, want 200:\n%s", status, body)
+	}
+	if !strings.Contains(body, "Domains") {
+		t.Fatalf("a member cannot see the page at all:\n%s", body)
+	}
+	if strings.Contains(body, `id="rename-to"`) || strings.Contains(body, "/rename\"") {
+		t.Errorf("a member is offered the rename form:\n%s", body)
+	}
+	if strings.Contains(body, `id="delete-confirm"`) || strings.Contains(body, "/delete\"") {
+		t.Errorf("a member is offered the delete form:\n%s", body)
+	}
+}

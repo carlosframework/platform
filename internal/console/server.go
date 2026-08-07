@@ -33,6 +33,19 @@ var tmplFS embed.FS
 
 var templates = template.Must(template.New("").Funcs(template.FuncMap{
 	"fmtTime": func(t time.Time) string { return t.UTC().Format("2006-01-02 15:04 UTC") },
+	// ago renders a past instant the way a person scanning a dashboard reads
+	// one — "2h4m ago" — at humanAge's deliberately coarse resolution. The
+	// absolute stamp stays available where precision matters (title attrs,
+	// the Activity tab); a zero time is unknown, so it dashes out.
+	"ago": func(t time.Time) string {
+		if t.IsZero() {
+			return "—"
+		}
+		return humanAge(time.Since(t)) + " ago"
+	},
+	// trashCooloffDays is the deletion policy's restore window, in the unit
+	// the Settings page speaks. One source: release.TrashCooloff.
+	"trashCooloffDays": func() int { return int(release.TrashCooloff.Hours() / 24) },
 	// The fleet template's em-dash helpers: fleet.json's null-propagation
 	// rule (internal/status/fleet.go) means these *string/*int/*bool fields
 	// are unknown, not zero, and unknown must render as a titled em-dash —
@@ -271,6 +284,11 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/fasttrack", s.handleFastTrack)
 	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/canary", s.handleNewCanary)
 	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/canary/retire", s.handleRetireCanary)
+	// The app Settings writes (appsettings.go): owner-only, and delete/move
+	// behind passkey step-up besides.
+	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/rename", s.handleAppRename)
+	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/delete", s.handleAppDelete)
+	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/move", s.handleAppMoveAccount)
 	s.mux.HandleFunc("POST /a/{sqid}/invite", s.handleInvite)
 	s.mux.HandleFunc("POST /a/{sqid}/invite/revoke", s.handleRevokeInvite)
 	// Owner-only account administration, every one of them behind passkey
@@ -396,6 +414,20 @@ type page struct {
 	// 12), one row per route host. Nil renders no section at all — metrics
 	// are decoration on this page and must never be the reason it fails.
 	AppMetrics []InstanceMetrics
+
+	// App Overview: the dashboard's vital statistics (overview.go), derived
+	// from reads the page does anyway.
+	Overview OverviewStats
+
+	// App Instances: the one table — routes joined with their readings.
+	InstanceRows []InstanceRow
+
+	// Action confirm interstitial (confirm.go): what is about to happen,
+	// carried fields and all. Nil everywhere except the confirm page.
+	Confirm *ConfirmView
+
+	// App Settings (appsettings.go): what the tab knows beyond the AppView.
+	Settings *SettingsView
 }
 
 // IsOwner is the template's one permission question.
@@ -1341,6 +1373,9 @@ func (s *Server) appResourceMetrics(ctx context.Context, view *AppView, acct *Ac
 	return am
 }
 
+// handleApp is the Overview dashboard: the vital statistics, from reads the
+// app pages already do — no self-report poll here, so the landing tab never
+// waits on a tenant's own HTTP endpoint.
 func (s *Server) handleApp(w http.ResponseWriter, r *http.Request) {
 	p, acct, ok := s.appPage(w, r, "overview")
 	if !ok {
@@ -1353,9 +1388,19 @@ func (s *Server) handleApp(w http.ResponseWriter, r *http.Request) {
 		p.FlashErr = "Could not list this app's releases."
 	}
 	p.Versions = versions
-	p.Instances = s.instances.Report(r.Context(), p.Detail.Routes)
+	metrics := s.appResourceMetrics(r.Context(), p.Detail, acct)
+	p.Overview = assembleOverview(p.Detail, acct.Sqid, metrics, versions)
+	if events, err := s.store.Events(acct.ID, app, overviewActivityCap); err != nil {
+		log.Printf("console: events %s: %v", app, err)
+	} else {
+		p.Events = events
+	}
 	s.render(w, http.StatusOK, "app_overview", p)
 }
+
+// overviewActivityCap bounds the Overview's recent-activity strip; the
+// Activity tab has the room this strip never will.
+const overviewActivityCap = 5
 
 // handleAppReleases is the deploy surface: every shipped release, the
 // channels they promote onto, and the canaries riding ahead.
@@ -1381,8 +1426,10 @@ func (s *Server) handleAppReleases(w http.ResponseWriter, r *http.Request) {
 	s.render(w, http.StatusOK, "app_releases", p)
 }
 
-// handleAppInstances is what the app is actually running: its self-reported
-// instances, and each one's CPU/memory on the box it runs on.
+// handleAppInstances is what the app is actually running: one row per
+// instance — host, the channel it follows, what it is running right now, and
+// its readings — plus the app's own self-report below, for apps that manage
+// internal instances of their own.
 func (s *Server) handleAppInstances(w http.ResponseWriter, r *http.Request) {
 	p, acct, ok := s.appPage(w, r, "instances")
 	if !ok {
@@ -1390,6 +1437,7 @@ func (s *Server) handleAppInstances(w http.ResponseWriter, r *http.Request) {
 	}
 	p.Instances = s.instances.Report(r.Context(), p.Detail.Routes)
 	p.AppMetrics = s.appResourceMetrics(r.Context(), p.Detail, acct)
+	p.InstanceRows = assembleInstanceRows(p.Detail, acct, p.AppMetrics)
 	s.render(w, http.StatusOK, "app_instances", p)
 }
 
@@ -1407,13 +1455,15 @@ func (s *Server) handleAppActivity(w http.ResponseWriter, r *http.Request) {
 	s.render(w, http.StatusOK, "app_activity", p)
 }
 
-// handleAppSettings is the app's own record: identity, and its domains —
-// the two things about an app that aren't a deploy.
+// handleAppSettings is the app's own record and the controls over it:
+// identity (and renaming it, while that is still only a record), domains,
+// the account-move repair, and deletion.
 func (s *Server) handleAppSettings(w http.ResponseWriter, r *http.Request) {
-	p, _, ok := s.appPage(w, r, "settings")
+	p, acct, ok := s.appPage(w, r, "settings")
 	if !ok {
 		return
 	}
+	p.Settings = s.assembleSettings(r.Context(), &p, acct)
 	s.render(w, http.StatusOK, "app_settings", p)
 }
 
@@ -1649,6 +1699,20 @@ func (s *Server) handlePromote(w http.ResponseWriter, r *http.Request) {
 		back("err", "Version "+version+" is not a shipped release of "+app+".")
 		return
 	}
+	// The stable rung's owner gate fires BEFORE the confirm card: a member
+	// probing an owner-only promote must meet the byte-identical 404, never a
+	// card that concedes the action would otherwise proceed. promoteGate
+	// re-checks this for owners on the confirmed POST; the duplication is the
+	// point — the confirm step must sit strictly between owner 404 and
+	// requireFreshAuth without weakening either.
+	if rung, _ := release.Rung(channel); rung == release.RungStable && role != RoleOwner {
+		http.NotFound(w, r)
+		return
+	}
+	if !confirmed(r) {
+		s.confirmPromote(w, r, addr, raw, acct, role, app, channel, version)
+		return
+	}
 	// The rung's own gate, LAST — after membership, after the app check, after
 	// CSRF, and after every refusal that costs nothing. Order is load-bearing:
 	// a non-member must meet the byte-identical 404 before step-up is ever
@@ -1746,7 +1810,7 @@ func (s *Server) promoteGate(w http.ResponseWriter, r *http.Request, addr, raw, 
 
 // handleRollback swaps a channel back to its previous version.
 func (s *Server) handleRollback(w http.ResponseWriter, r *http.Request) {
-	addr, raw, acct, _, app, ok := s.accountApp(w, r)
+	addr, raw, acct, role, app, ok := s.accountApp(w, r)
 	if !ok {
 		return
 	}
@@ -1784,6 +1848,18 @@ func (s *Server) handleRollback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	target := cur.History[0]
+	if !confirmed(r) {
+		s.confirmRollback(w, r, addr, raw, acct, role, app, channel, cur.Version, target)
+		return
+	}
+	// The card pinned where it promised to go; a channel whose history moved
+	// since then must be looked at again, not rolled to wherever it points
+	// now. Checked only when the pin is present: a pinless POST (the CLI
+	// shape) rolls back the current head exactly as it always has.
+	if pinned := strings.TrimSpace(r.FormValue("target")); pinned != "" && pinned != target {
+		back("err", "Channel "+channel+" changed while you were confirming — review the rollback again.")
+		return
+	}
 	if err := release.Rollback(ctx, s.cfg.Releases, s.cfg.Key, acct.Sqid, app, channel); err != nil {
 		log.Printf("console: rollback %s %s: %v", app, channel, err)
 		back("err", "Rollback failed: "+err.Error())
@@ -1888,6 +1964,13 @@ func (s *Server) handleFastTrack(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
+	// The confirm card sits strictly between the owner 404 and the passkey:
+	// only owners ever see it, and the confirmed replay still meets
+	// requireFreshAuth below.
+	if !confirmed(r) {
+		s.confirmFastTrack(w, r, addr, raw, acct, role, app, channel)
+		return
+	}
 	if !s.requireFreshAuth(w, r, addr, raw) {
 		return
 	}
@@ -1910,6 +1993,21 @@ func (s *Server) handleFastTrack(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
+	// The card pinned the version whose window it offered to waive; if the
+	// channel has moved since, the waiver must not land on the newcomer.
+	// Pin-present-only, like the rollback pin: a pinless POST waives the
+	// current head, which is FastTrack's own contract.
+	if pinned := strings.TrimSpace(r.FormValue("version")); pinned != "" {
+		cur, err := release.Channel(ctx, s.cfg.Releases, s.cfg.ReleasePub, acct.Sqid, app, channel)
+		if err != nil {
+			back("err", "Could not read channel "+channel+".")
+			return
+		}
+		if cur.Version != pinned {
+			back("err", "Channel "+channel+" changed while you were confirming — review the fast-track again.")
+			return
+		}
+	}
 	ver, err := release.FastTrack(ctx, s.cfg.Releases, s.cfg.Key, acct.Sqid, app, channel, addr)
 	if err != nil {
 		log.Printf("console: fast-track %s %s: %v", app, channel, err)
@@ -2092,7 +2190,7 @@ func attachCommands(app, channel, domain, appsDomain, sqid string, absent bool) 
 // handleRetireCanary removes a canary's channel pointer. Shipped releases
 // are untouched — retirement un-points, it never deletes bits.
 func (s *Server) handleRetireCanary(w http.ResponseWriter, r *http.Request) {
-	addr, raw, acct, _, app, ok := s.accountApp(w, r)
+	addr, raw, acct, role, app, ok := s.accountApp(w, r)
 	if !ok {
 		return
 	}
@@ -2141,6 +2239,10 @@ func (s *Server) handleRetireCanary(w http.ResponseWriter, r *http.Request) {
 		return
 	} else if err != nil {
 		back("err", "Could not read the release store. Please try again.")
+		return
+	}
+	if !confirmed(r) {
+		s.confirmRetireCanary(w, r, addr, raw, acct, role, app, name)
 		return
 	}
 	if err := s.cfg.Releases.Delete(ctx, key); err != nil {

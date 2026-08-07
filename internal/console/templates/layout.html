@@ -44,6 +44,10 @@
     border: 1px solid var(--rule); border-radius: 0.4rem; padding: 0.3rem 0.5rem;
   }
   td form { display: flex; gap: 0.4rem; align-items: center; flex-wrap: wrap; margin: 0; }
+  /* A form living inside a sentence (the bake toggle, a rung's fast-track):
+     it must not break the line it is part of. */
+  form.inline { display: inline; margin: 0; }
+  form.inline button { vertical-align: baseline; }
   /* Interface icons: inline SVG from internal/console/icons.go — Lucide,
      vendored, because this page fetches nothing from anywhere. They carry no
      width/height of their own, so they size to the text beside them and
@@ -113,6 +117,11 @@
   main { max-width: 64rem; margin: 0 auto; padding: 2.5rem 0 3rem; min-height: 55vh; }
   h1 { font-size: 1.9rem; line-height: 1.15; margin: 0 0 1rem; }
   h2 { font-size: 1.25rem; margin: 2rem 0 0.75rem; }
+  h3 { font-size: 1rem; margin: 1.5rem 0 0.5rem; }
+  /* Settings: an input-and-button row, and the deletion section's heading
+     in the ink that says be careful. */
+  .settings-row { display: flex; gap: 0.6rem; flex-wrap: wrap; align-items: center; margin: 0 0 0.75rem; }
+  .danger-head { color: var(--bad); }
   p { max-width: 40rem; margin: 0 0 1rem; }
   .lede { font-size: 1.15rem; color: var(--muted); }
   .small { font-size: 0.9rem; color: var(--muted); }
@@ -131,6 +140,13 @@
   table { border-collapse: collapse; width: 100%; margin: 0 0 1rem; font-size: 0.95rem; }
   .tiles { display: flex; flex-wrap: wrap; gap: 1rem; margin: 0 0 1.5rem; }
   .tile { flex: 1 1 10rem; background: var(--accent-soft); border-radius: 0.6rem; padding: 1rem 1.1rem; }
+  /* A tile that is also a link (the Overview dashboard): the tile itself is
+     the affordance, so no underline and no accent ink — hover carries it. */
+  a.tile { color: var(--ink); text-decoration: none; }
+  a.tile:hover { outline: 1px solid var(--accent); }
+  /* The dashboard's six statistics as an even grid — flex would let the
+     last row's stragglers stretch full-width. */
+  .stat-tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(17rem, 1fr)); }
   .tile h2 {
     margin: 0 0 0.35rem; font-family: var(--mono); font-size: 0.78rem; text-transform: uppercase;
     letter-spacing: 0.05em; color: var(--muted); font-weight: 600;
@@ -208,6 +224,32 @@
   }
   button:not(.linkish):hover, .btn:hover { background: var(--accent-strong); }
   button.linkish.danger { color: var(--bad); }
+  /* Actions that change what serves are BUTTONS, not links — small enough to
+     sit inside a table row or a ladder rung, unmistakably a button all the
+     same. Danger is filled red: rollbacks and retirements should not dress
+     like promotions. */
+  .btn-sm, button.btn-sm {
+    font-size: 0.85rem; padding: 0.35rem 0.8rem; border-radius: 0.4rem;
+  }
+  button.btn-danger, .btn-danger { background: var(--bad); color: var(--bg); }
+  button.btn-danger:hover, .btn-danger:hover { background: var(--bad); filter: brightness(0.9); }
+  /* The Instances table's in-cell readings: number first, then the 48h
+     shape beside it, low-contrast so the number stays the headline. */
+  td .cell-value { display: inline-block; min-width: 3.5rem; font-weight: 600; }
+  .cellspark { width: 6rem; height: 1.1rem; vertical-align: -0.2rem; color: var(--muted); }
+  .cellspark polyline { stroke-width: 2.5; }
+  /* The Overview's recent-activity strip. */
+  .feed { list-style: none; margin: 0 0 0.5rem; padding: 0; max-width: 40rem; }
+  .feed li { padding: 0.25rem 0; border-bottom: 1px solid var(--rule); }
+  .feed li:last-child { border-bottom: 0; }
+  /* The confirm interstitial: one card saying exactly what is about to
+     happen, one button that does it, one link that does not. */
+  .confirm-card {
+    border: 1px solid var(--rule); border-radius: 0.6rem;
+    padding: 1.25rem 1.4rem; max-width: 40rem; margin: 0 0 1rem;
+  }
+  .confirm-card .actions { display: flex; gap: 0.9rem; align-items: center; margin-top: 1rem; }
+  .confirm-card .confirm-note { margin: 0.8rem 0 0; }
   footer {
     max-width: 64rem; margin: 0 auto; padding: 1.25rem 0 2rem;
     border-top: 1px solid var(--rule);
