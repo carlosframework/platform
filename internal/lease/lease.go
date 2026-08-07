@@ -201,8 +201,7 @@ func acquireTTL(ctx context.Context, bucket, prefix, region string, ttl time.Dur
 	// and the data it guards must resolve to the same store. The region is
 	// resolved ONCE, here, and carried on the Held: Replicate's replica client
 	// has to sign for whatever this client signed for.
-	region = effectiveRegion(region)
-	client, err := newLeaserClient(ctx, region)
+	client, region, err := newLeaserClient(ctx, region)
 	if err != nil {
 		return nil, err
 	}
@@ -377,6 +376,13 @@ func (r *Replicator) Close(ctx context.Context) error {
 // it could resurrect a stale copy that later shadows the true holder's newer
 // state.
 func Restore(ctx context.Context, dbPath, bucket, prefix, region string) (bool, error) {
+	// Resolved the same way the leaser's client resolves it — a restore that
+	// signed for a different region than the lease guarding it would be a
+	// silent split against a store that checks.
+	region, err := resolveRegion(ctx, region)
+	if err != nil {
+		return false, err
+	}
 	client := newReplicaClient(bucket, prefix, region)
 
 	// A nil *DB is litestream's own pattern for URL restores (the CLI does the

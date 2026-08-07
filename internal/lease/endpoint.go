@@ -33,21 +33,53 @@ func s3Endpoint() string {
 	return strings.TrimSpace(os.Getenv("CARLOS_S3_ENDPOINT"))
 }
 
-// effectiveRegion resolves the region every client in this package signs for.
-// With no override it stays exactly what the caller passed — empty means "let
-// the AWS default chain decide", the flagship's behaviour, untouched. Under an
-// override an empty region has no chain to fall back to for the leaser (its
-// client is handed over ready-made, so nothing downstream can fill it in
-// later), and an unsigned-for-any-region client fails every request. Falling
-// back to the same constant litestream's replica client picks for non-AWS
-// stores keeps the two halves of one lease — lock.json and the LTX files it
-// guards, beside it under the same prefix — signing identically by
-// construction.
-func effectiveRegion(region string) string {
-	if region == "" && s3Endpoint() != "" {
+// resolveRegion decides the region every client in this package signs for, in
+// strict order of authority:
+//
+//  1. the caller's explicit region (CARLOS_HIBERNATE_REGION), if any;
+//  2. whatever the AWS default chain yields — AWS_REGION, or a profile. This
+//     step is why the resolution cannot be a pure function of the argument: a
+//     compatible-store deployment sets AWS_REGION to its own location (the
+//     private CARLOS uses nbg1), and that is the region release.NewS3Store
+//     already signs for against the same bucket. Substituting a constant here
+//     would make the lease sign differently from every other S3 client in the
+//     process, against a store that may well check;
+//  3. only if BOTH are empty and an endpoint override is in play, litestream's
+//     non-AWS default — better a working guess than a client signing for no
+//     region at all.
+//
+// Step 3 is the one an override adds. Without it the AWS chain is authoritative
+// and an empty result is fine: stock AWS resolves the region per-request from
+// the bucket's own endpoint, which a compatible store cannot do.
+//
+// The resolved value is returned, not just applied, because it has to travel:
+// litestream's replica client does its OWN region defaulting (Init substitutes
+// the same non-AWS constant for an empty Region), so handing it the resolved
+// region is what stops the two halves of one lease — lock.json and the LTX
+// files beside it under the same prefix — from signing differently.
+func resolveRegion(ctx context.Context, region string) (string, error) {
+	if region != "" {
+		return region, nil // no config load needed: step 1 already decided
+	}
+	cfg, err := awsconfig.LoadDefaultConfig(ctx)
+	if err != nil {
+		return "", fmt.Errorf("load aws config: %w", err)
+	}
+	return regionFor(region, cfg.Region), nil
+}
+
+// regionFor is resolveRegion's decision with the chain lookup already done —
+// the shared rule, so the leaser's path (which loads a config anyway, and must
+// not load a second one just to re-ask the same question) and Restore's cannot
+// drift apart.
+func regionFor(explicit, chainResolved string) string {
+	if explicit != "" {
+		return explicit
+	}
+	if chainResolved == "" && s3Endpoint() != "" {
 		return lss3.DefaultRegion
 	}
-	return region
+	return chainResolved
 }
 
 // newLeaserClient builds the S3 client the litestream leaser writes lock.json
@@ -62,15 +94,19 @@ func effectiveRegion(region string) string {
 // ONLY under an override, matching what litestream's own replica client does
 // (replica_client.go Init: the checksum knobs are gated on Endpoint != ""), so
 // the pure-AWS path stays byte-identical to before this file existed.
-func newLeaserClient(ctx context.Context, region string) (*awss3.Client, error) {
+// It returns the region it resolved alongside the client, so acquireTTL can
+// carry that exact value onto the Held for Replicate's replica client rather
+// than letting litestream substitute a different default of its own.
+func newLeaserClient(ctx context.Context, region string) (*awss3.Client, string, error) {
 	var opts []func(*awsconfig.LoadOptions) error
 	if region != "" {
 		opts = append(opts, awsconfig.WithRegion(region))
 	}
 	cfg, err := awsconfig.LoadDefaultConfig(ctx, opts...)
 	if err != nil {
-		return nil, fmt.Errorf("load aws config: %w", err)
+		return nil, "", fmt.Errorf("load aws config: %w", err)
 	}
+	cfg.Region = regionFor(region, cfg.Region)
 	return awss3.NewFromConfig(cfg, func(o *awss3.Options) {
 		if ep := s3Endpoint(); ep != "" {
 			o.BaseEndpoint = &ep
@@ -78,7 +114,7 @@ func newLeaserClient(ctx context.Context, region string) (*awss3.Client, error) 
 			o.RequestChecksumCalculation = aws.RequestChecksumCalculationWhenRequired
 			o.ResponseChecksumValidation = aws.ResponseChecksumValidationWhenRequired
 		}
-	}), nil
+	}), cfg.Region, nil
 }
 
 // newReplicaClient builds litestream's replica client for the LTX files at

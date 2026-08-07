@@ -86,6 +86,11 @@ func fakeCreds(t *testing.T) {
 	t.Setenv("AWS_ACCESS_KEY_ID", "test-key")
 	t.Setenv("AWS_SECRET_ACCESS_KEY", "test-secret")
 	t.Setenv("AWS_SESSION_TOKEN", "")
+	// Cleared, not left ambient: region resolution is under test, so a region
+	// inherited from whatever machine runs the suite would make these results
+	// depend on the box. Tests that care set it back explicitly.
+	t.Setenv("AWS_REGION", "")
+	t.Setenv("AWS_DEFAULT_REGION", "")
 	t.Setenv("AWS_EC2_METADATA_DISABLED", "true")
 }
 
@@ -99,8 +104,9 @@ func TestAcquire_ReachesEndpointOverride(t *testing.T) {
 	fakeCreds(t)
 	t.Setenv("CARLOS_S3_ENDPOINT", url)
 
-	// Region deliberately empty: on a compatible store there is no AWS region
-	// to inherit, and an unsigned-for-any-region client fails every request.
+	// Region deliberately empty, and fakeCreds leaves the chain empty too, so
+	// this also exercises the last resort: a client signing for no region at
+	// all would fail every request against the fake.
 	held, err := Acquire(context.Background(), "test-bucket", "inst/example.com", "")
 	if err != nil {
 		t.Fatalf("Acquire against %s: %v", url, err)
@@ -155,7 +161,7 @@ func TestNewLeaserClient_EndpointConfig(t *testing.T) {
 
 	t.Run("override sets a path-style base endpoint", func(t *testing.T) {
 		t.Setenv("CARLOS_S3_ENDPOINT", "https://fsn1.your-objectstorage.com")
-		c, err := newLeaserClient(context.Background(), "eu-central-1")
+		c, _, err := newLeaserClient(context.Background(), "eu-central-1")
 		if err != nil {
 			t.Fatalf("newLeaserClient: %v", err)
 		}
@@ -170,7 +176,7 @@ func TestNewLeaserClient_EndpointConfig(t *testing.T) {
 
 	t.Run("no override leaves stock AWS addressing", func(t *testing.T) {
 		t.Setenv("CARLOS_S3_ENDPOINT", "")
-		c, err := newLeaserClient(context.Background(), "eu-west-1")
+		c, _, err := newLeaserClient(context.Background(), "eu-west-1")
 		if err != nil {
 			t.Fatalf("newLeaserClient: %v", err)
 		}
@@ -211,24 +217,47 @@ func TestNewReplicaClient_EndpointConfig(t *testing.T) {
 	})
 }
 
-// TestEffectiveRegion guards the asymmetry that would otherwise appear under
-// an override: litestream's replica client defaults its own region for a
-// non-AWS store, the leaser's ready-made client cannot.
-func TestEffectiveRegion(t *testing.T) {
+// TestRegionFor pins the order of authority. The case that matters most is
+// "chain wins over the non-AWS default": a compatible-store deployment sets
+// AWS_REGION to its own location (carlos.exciting.io uses nbg1) and that is
+// what release.NewS3Store already signs for against the same bucket —
+// substituting a constant would make the lease sign differently from every
+// other S3 client in the process.
+func TestRegionFor(t *testing.T) {
 	tests := []struct {
-		name, endpoint, region, want string
+		name, endpoint, explicit, chain, want string
 	}{
-		{"no override keeps the AWS default chain", "", "", ""},
-		{"no override keeps an explicit region", "", "eu-west-1", "eu-west-1"},
-		{"override keeps an explicit region", "https://s3.example.com", "fsn1", "fsn1"},
-		{"override fills an empty region", "https://s3.example.com", "", lss3.DefaultRegion},
+		{"explicit wins over everything", "https://s3.example.com", "fsn1", "nbg1", "fsn1"},
+		{"chain wins over the non-AWS default", "https://s3.example.com", "", "nbg1", "nbg1"},
+		{"non-AWS default only fills a total blank", "https://s3.example.com", "", "", lss3.DefaultRegion},
+		{"no override leaves a blank blank", "", "", "", ""},
+		{"no override keeps the chain", "", "", "eu-west-1", "eu-west-1"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Setenv("CARLOS_S3_ENDPOINT", tt.endpoint)
-			if got := effectiveRegion(tt.region); got != tt.want {
-				t.Errorf("effectiveRegion(%q) with endpoint %q = %q, want %q", tt.region, tt.endpoint, got, tt.want)
+			if got := regionFor(tt.explicit, tt.chain); got != tt.want {
+				t.Errorf("regionFor(%q, %q) with endpoint %q = %q, want %q",
+					tt.explicit, tt.chain, tt.endpoint, got, tt.want)
 			}
 		})
+	}
+}
+
+// TestResolveRegion_PrefersAWSRegionEnv is the end-to-end version of the case
+// above, through the real AWS chain: with AWS_REGION set and no explicit
+// region, the lease must sign for AWS_REGION — not for litestream's non-AWS
+// constant. This is the exact shape of the private CARLOS box's host.env.
+func TestResolveRegion_PrefersAWSRegionEnv(t *testing.T) {
+	fakeCreds(t)
+	t.Setenv("CARLOS_S3_ENDPOINT", "https://nbg1.your-objectstorage.com")
+	t.Setenv("AWS_REGION", "nbg1")
+
+	got, err := resolveRegion(context.Background(), "")
+	if err != nil {
+		t.Fatalf("resolveRegion: %v", err)
+	}
+	if got != "nbg1" {
+		t.Errorf("resolveRegion = %q, want %q (AWS_REGION must outrank the non-AWS default)", got, "nbg1")
 	}
 }

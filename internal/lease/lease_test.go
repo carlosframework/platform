@@ -71,7 +71,7 @@ func seedDB(t *testing.T, path string) {
 // store and strand the objects it was meant to delete.
 func s3Client(t *testing.T, region string) *awss3.Client {
 	t.Helper()
-	client, err := newLeaserClient(context.Background(), effectiveRegion(region))
+	client, _, err := newLeaserClient(context.Background(), region)
 	if err != nil {
 		t.Fatalf("aws config: %v", err)
 	}
