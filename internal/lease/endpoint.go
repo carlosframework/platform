@@ -17,20 +17,18 @@ package lease
 import (
 	"context"
 	"fmt"
-	"os"
-	"strings"
 
-	"github.com/aws/aws-sdk-go-v2/aws"
 	awsconfig "github.com/aws/aws-sdk-go-v2/config"
 	awss3 "github.com/aws/aws-sdk-go-v2/service/s3"
 	lss3 "github.com/benbjohnson/litestream/s3"
+
+	"github.com/carlosframework/platform/internal/s3compat"
 )
 
 // s3Endpoint reports the CARLOS_S3_ENDPOINT override, or "" for stock AWS.
-// Read per call rather than cached at init so a test (and a process that
-// re-execs its config) sees the value it just set.
+// Delegated to s3compat so there is exactly one reader of that variable.
 func s3Endpoint() string {
-	return strings.TrimSpace(os.Getenv("CARLOS_S3_ENDPOINT"))
+	return s3compat.Endpoint()
 }
 
 // resolveRegion decides the region every client in this package signs for, in
@@ -88,12 +86,13 @@ func regionFor(explicit, chainResolved string) string {
 // override has to be applied right here or the lock lands on AWS while the
 // data it guards lands on the compatible store.
 //
-// An endpoint implies path-style addressing and when-required checksums, for
-// the reason release.NewS3Store gives: default-on flexible checksums wrap
-// bodies in aws-chunked framing that some compatibles reject. Both are applied
-// ONLY under an override, matching what litestream's own replica client does
-// (replica_client.go Init: the checksum knobs are gated on Endpoint != ""), so
-// the pure-AWS path stays byte-identical to before this file existed.
+// The override, path-style addressing, when-required checksums and every
+// per-provider quirk come from internal/s3compat, which is a no-op on stock
+// AWS — so the flagship's path stays byte-identical while this client picks up
+// the unquoted-If-Match fix that litestream's leaser needs to renew a lease on
+// Ceph RGW. Passing that client to lss3.Leaser.SetClient is the ONLY way the
+// fix reaches litestream, which has no provider handling in its leaser at all.
+//
 // It returns the region it resolved alongside the client, so acquireTTL can
 // carry that exact value onto the Held for Replicate's replica client rather
 // than letting litestream substitute a different default of its own.
@@ -107,14 +106,7 @@ func newLeaserClient(ctx context.Context, region string) (*awss3.Client, string,
 		return nil, "", fmt.Errorf("load aws config: %w", err)
 	}
 	cfg.Region = regionFor(region, cfg.Region)
-	return awss3.NewFromConfig(cfg, func(o *awss3.Options) {
-		if ep := s3Endpoint(); ep != "" {
-			o.BaseEndpoint = &ep
-			o.UsePathStyle = true
-			o.RequestChecksumCalculation = aws.RequestChecksumCalculationWhenRequired
-			o.ResponseChecksumValidation = aws.ResponseChecksumValidationWhenRequired
-		}
-	}), cfg.Region, nil
+	return awss3.NewFromConfig(cfg, s3compat.Options()), cfg.Region, nil
 }
 
 // newReplicaClient builds litestream's replica client for the LTX files at
