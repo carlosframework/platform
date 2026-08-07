@@ -422,6 +422,39 @@ mint the app's apex onto that one customer's socket — pre-existing
 behaviour, now reachable by members, worth its own slice if platform-pinned
 multi-tenant apps become a real shape.
 
+## 12b. Addendum (2026-08-07): the console must advertise the API-backed verb
+
+§9's "`runAdd` stays a box-side, registry-direct verb" is a statement about
+where that verb *lives*, not about what the **console** should tell a reader
+to run. The console had been doing both: the canary form on the app's releases
+tab and the post-create flash each printed `carlos add -app <a> -channel canary/<n>
+<host>` into a browser. That command opens the box's registry on local disk
+(`cli.go`'s `defaultRegistry`), so it cannot work from wherever a dashboard is
+being read — the same box-local-only gap CLAUDE.md names for `carlos
+instances`. An operator followed it from a laptop and hit the flag validation
+instead of a route.
+
+Nothing new was needed underneath: `POST .../instances` already takes an
+explicit `channel` (§7), and `provision.Reconcile`'s mint already carries
+`rec.Channel` onto the route, so a canary host has been a supported
+API-backed create since §12a. Both doors now render `carlos instances create
+-app <a> -host <name>.<domain> -channel canary/<n>`, computed from the app's
+own manifest, and lead with `carlos instances enable` when the manifest is
+**proven** absent, computed in the releases tab handler rather than the shared
+app chrome — the canary form lives on that tab and nowhere else. Proven is
+load-bearing: the enable door writes guarded and
+409s over a standing manifest, so an unreadable bucket renders the neutral
+form rather than sending someone at a refusal.
+
+`carlos add` remains correct and documented for an operator on the box — it
+provisions shapes records do not model (§9). It is simply not what a console
+page should hand to its reader.
+
+Recorded, not built: the minted route shape is fixed (`Hibernate: true`, exec
+backing, `DefaultSocket`) — an instance record cannot ask for `-backing unit`,
+so a deployment that needs unit tenants still reaches for `carlos add` on the
+box. Worth its own slice if unit-backed instances become a real shape.
+
 ## 13. Testing
 
 - `internal/provision`: record/manifest validation matrices, key parsing
