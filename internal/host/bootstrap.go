@@ -43,13 +43,14 @@ const tmpfilesConf = "d /run/carlos 0750 " + serviceUser + " " + serviceUser + "
 	"d /run/carlos/apps 0750 " + serviceUser + " " + serviceUser + " -\n"
 
 // enabledUnits are what a live bootstrap turns on: the always-on front door,
-// the hourly adoption timer, and the path unit that lets the agent ask for an
-// adoption pass NOW (carlos-adopt.path — the unit-backed half of config fast
-// convergence, issue #44). The litestream + restore-verify units install
+// the hourly adoption timer, and the two path units that let the sandboxed
+// agent ask a root pass for the halves it cannot do itself: carlos-adopt.path
+// (config fast convergence, issue #44) and carlos-stage.path (release staging
+// — the agent sees a promotion in seconds but cannot write /opt). The litestream + restore-verify units install
 // everywhere but stay inert until an operator stages /data/litestream.env and
 // generates /etc/litestream.yml (`carlos ops litestream`) — a box with no
 // replication bucket is unaffected.
-var enabledUnits = []string{"carlos-edge.service", "carlos-adopt.timer", "carlos-adopt.path"}
+var enabledUnits = []string{"carlos-edge.service", "carlos-adopt.timer", "carlos-adopt.path", "carlos-stage.path"}
 
 // systemctlPlan is the exact systemctl sequence a live bootstrap runs — and
 // the same sequence a staging run (-root <dir>) PRINTS instead of running, so
