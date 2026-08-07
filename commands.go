@@ -56,6 +56,11 @@ type command struct {
 	group   group
 	summary []string
 	run     func(args []string)
+	// subs are the verb's own sub-verbs, for completion. They are checked
+	// against what the run func actually dispatches by
+	// TestDeclaredSubVerbsMatchDispatch, so this list cannot quietly rot the
+	// way a hand-written one would.
+	subs []string
 	// hidden keeps a verb dispatchable but unlisted: help's own aliases, and
 	// canary, which is still a stub and should not be advertised as if it
 	// were not.
@@ -66,9 +71,11 @@ type command struct {
 var commands = []command{
 	// Your apps.
 	{name: "auth", group: groupApps, run: RunAuth,
-		summary: []string{"log in, see who this terminal is, log out"}},
+		summary: []string{"log in, see who this terminal is, log out"},
+		subs:    []string{"login", "whoami", "logout", "default"}},
 	{name: "apps", group: groupApps, run: RunApps,
-		summary: []string{"create | delete | restore an app name"}},
+		summary: []string{"create | delete | restore an app name"},
+		subs:    []string{"create", "delete", "restore"}},
 	{name: "ship", group: groupApps, run: runShip,
 		summary: []string{"publish a release of an app"}},
 	{name: "promote", group: groupApps, run: runPromote,
@@ -78,21 +85,29 @@ var commands = []command{
 	{name: "channels", group: groupApps, run: runChannels,
 		summary: []string{"show what each of an app's channels is serving"}},
 	{name: "env", group: groupApps, run: RunEnv,
-		summary: []string{"plain per-app config vars: set | unset | list"}},
+		summary: []string{"plain per-app config vars: set | unset | list"},
+		subs:    []string{"set", "unset", "list", "environments", "exec-delivery", "sync"}},
 	{name: "secrets", group: groupApps, run: RunSecrets,
-		summary: []string{"sealed per-app secrets: set | unset | list | genkey"}},
+		summary: []string{"sealed per-app secrets: set | unset | list | genkey"},
+		subs:    []string{"set", "unset", "list", "genkey"}},
 	{name: "instances", group: groupApps, run: runInstances,
-		summary: []string{"an app's instances: enable | create | list | delete"}},
+		summary: []string{"an app's instances: enable | create | list | delete"},
+		subs:    []string{"enable", "create", "list", "delete"}},
 	{name: "ledger", group: groupApps, run: RunLedger,
-		summary: []string{"open ledgers: append | head | list | publish | blob | verify"}},
+		summary: []string{"open ledgers: append | head | list | publish | blob | verify"},
+		subs:    []string{"append", "head", "list", "publish", "blob", "verify"}},
 	{name: "vet", group: groupApps, run: vet.Run,
 		summary: []string{"check a release against the platform contract"}},
+	{name: "completion", group: groupApps, run: runCompletion,
+		summary: []string{"print this shell's completion script: bash | zsh | fish"},
+		subs:    []string{"bash", "zsh", "fish"}},
 
 	// Your deployment.
 	{name: "bootstrap", group: groupDeployment, run: host.RunBootstrap,
 		summary: []string{"prepare a host: units, dirs, user"}},
 	{name: "accounts", group: groupDeployment, run: RunAccounts,
-		summary: []string{"the tenancy primitive: create | list | migrate"}},
+		summary: []string{"the tenancy primitive: create | list | migrate"},
+		subs:    []string{"create", "list", "migrate"}},
 	{name: "add", group: groupDeployment, run: runAdd,
 		summary: []string{"route a hostname on this box to an app"}},
 	{name: "remove", group: groupDeployment, run: runRemove,
@@ -121,7 +136,8 @@ var commands = []command{
 	{name: "adopt", group: groupHost, run: host.RunAdopt,
 		summary: []string{"one release-adoption pass (the hourly timer's verb)"}},
 	{name: "ops", group: groupHost, run: ops.Run,
-		summary: []string{"box operations: litestream | restore-verify"}},
+		summary: []string{"box operations: litestream | restore-verify"},
+		subs:    []string{"litestream", "restore-verify"}},
 	{name: "version", group: groupHost, run: runVersion,
 		summary: []string{"print the build id"}},
 }
@@ -135,6 +151,9 @@ func init() {
 		command{name: "help", hidden: true, run: runHelp},
 		command{name: "-h", hidden: true, run: runHelp},
 		command{name: "--help", hidden: true, run: runHelp},
+		// The machine interface the completion scripts call. Hidden because
+		// it answers shells, not people.
+		command{name: "__complete", hidden: true, run: runComplete},
 		command{name: "canary", hidden: true, run: func([]string) {
 			log.Fatal("not implemented: canary")
 		}},
