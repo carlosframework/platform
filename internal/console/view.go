@@ -345,6 +345,11 @@ func Assemble(regPath string, s release.Store, pub ed25519.PublicKey, acct strin
 		if rtAcct == acct {
 			capsFor = humanizeCaps(rt.Caps)
 		}
+		// One RouteView and one DomainView per route, appended together:
+		// AppView.Routes and AppView.Domains are PARALLEL slices, and
+		// assembleOverview leans on that to account-filter domain rows
+		// (DomainView carries no account of its own). Splitting these
+		// appends apart breaks that join silently.
 		byApp[rt.App] = append(byApp[rt.App], RouteView{
 			Host: rt.Host, Kind: rt.Kind, Status: rt.Status,
 			Version: rt.Version, Channel: ch, Hibernate: rt.Hibernate,

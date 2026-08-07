@@ -1380,7 +1380,7 @@ func (s *Server) handleApp(w http.ResponseWriter, r *http.Request) {
 	}
 	p.Versions = versions
 	metrics := s.appResourceMetrics(r.Context(), p.Detail, acct)
-	p.Overview = assembleOverview(p.Detail, metrics, versions)
+	p.Overview = assembleOverview(p.Detail, acct.Sqid, metrics, versions)
 	if events, err := s.store.Events(acct.ID, app, overviewActivityCap); err != nil {
 		log.Printf("console: events %s: %v", app, err)
 	} else {
@@ -1835,6 +1835,14 @@ func (s *Server) handleRollback(w http.ResponseWriter, r *http.Request) {
 		s.confirmRollback(w, r, addr, raw, acct, role, app, channel, cur.Version, target)
 		return
 	}
+	// The card pinned where it promised to go; a channel whose history moved
+	// since then must be looked at again, not rolled to wherever it points
+	// now. Checked only when the pin is present: a pinless POST (the CLI
+	// shape) rolls back the current head exactly as it always has.
+	if pinned := strings.TrimSpace(r.FormValue("target")); pinned != "" && pinned != target {
+		back("err", "Channel "+channel+" changed while you were confirming — review the rollback again.")
+		return
+	}
 	if err := release.Rollback(ctx, s.cfg.Releases, s.cfg.Key, acct.Sqid, app, channel); err != nil {
 		log.Printf("console: rollback %s %s: %v", app, channel, err)
 		back("err", "Rollback failed: "+err.Error())
@@ -1968,6 +1976,21 @@ func (s *Server) handleFastTrack(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
+	// The card pinned the version whose window it offered to waive; if the
+	// channel has moved since, the waiver must not land on the newcomer.
+	// Pin-present-only, like the rollback pin: a pinless POST waives the
+	// current head, which is FastTrack's own contract.
+	if pinned := strings.TrimSpace(r.FormValue("version")); pinned != "" {
+		cur, err := release.Channel(ctx, s.cfg.Releases, s.cfg.ReleasePub, acct.Sqid, app, channel)
+		if err != nil {
+			back("err", "Could not read channel "+channel+".")
+			return
+		}
+		if cur.Version != pinned {
+			back("err", "Channel "+channel+" changed while you were confirming — review the fast-track again.")
+			return
+		}
+	}
 	ver, err := release.FastTrack(ctx, s.cfg.Releases, s.cfg.Key, acct.Sqid, app, channel, addr)
 	if err != nil {
 		log.Printf("console: fast-track %s %s: %v", app, channel, err)

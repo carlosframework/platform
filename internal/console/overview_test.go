@@ -29,7 +29,7 @@ func TestOverviewLiveVersionFromStable(t *testing.T) {
 		{Name: "beta", Version: "v9"},
 		{Name: "stable", Version: "v7", PromotedAt: promoted, Actor: "kim@keymail.dev"},
 	}}
-	st := assembleOverview(view, nil, nil)
+	st := assembleOverview(view, "bab", nil, nil)
 	if !st.HasStable {
 		t.Fatal("an app with a stable pointer is not reported live")
 	}
@@ -44,7 +44,7 @@ func TestOverviewLiveVersionFromStable(t *testing.T) {
 	}
 
 	// No stable at all: the honest "not live yet" state, and NOT an error.
-	st = assembleOverview(&AppView{App: "kass", Channels: []ChannelView{{Name: "edge", Version: "v9"}}}, nil, nil)
+	st = assembleOverview(&AppView{App: "kass", Channels: []ChannelView{{Name: "edge", Version: "v9"}}}, "bab", nil, nil)
 	if st.HasStable || st.LiveVersion != "" {
 		t.Fatalf("a never-promoted app reads as live: %+v", st)
 	}
@@ -60,7 +60,7 @@ func TestOverviewUnreadableStableIsUnknownNotOffline(t *testing.T) {
 	view := &AppView{App: "kass", Channels: []ChannelView{
 		{Name: "stable", Err: "signature does not verify"},
 	}}
-	st := assembleOverview(view, nil, nil)
+	st := assembleOverview(view, "bab", nil, nil)
 	if st.HasStable {
 		t.Fatal("an unreadable pointer was reported as a known live version")
 	}
@@ -74,8 +74,19 @@ func TestOverviewUnreadableStableIsUnknownNotOffline(t *testing.T) {
 
 // The tiles render an em-dash for "no readings", never zeros — so the sums
 // have to stay nil when nothing reported, and must cover only the instances
-// that actually did.
+// that actually did. The instance COUNT comes from the routes, so a failed
+// sweep (nil metrics) reads as readings-unavailable, never as a hostless app,
+// and another account's same-named routes count for nothing at all.
 func TestOverviewSumsOnlyReportingInstances(t *testing.T) {
+	view := &AppView{App: "kass", Routes: []RouteView{
+		{Host: "a", Account: "bab"},
+		{Host: "b", Account: "bab"},
+		{Host: "c", Account: "bab"},
+		{Host: "d", Account: "bab", Hibernate: true},
+		{Host: "e", Account: "bab"},
+		// Another account's same-named app: not this dashboard's instance.
+		{Host: "theirs", Account: "cdef"},
+	}}
 	metrics := []InstanceMetrics{
 		{Host: "a", Box: "box-1", CPUFrac: f64(0.25), MemBytes: i64(100)},
 		{Host: "b", Box: "box-1", CPUFrac: f64(0.5), MemBytes: i64(200)},
@@ -85,9 +96,9 @@ func TestOverviewSumsOnlyReportingInstances(t *testing.T) {
 		{Host: "d", CPUFrac: f64(99), MemBytes: i64(99), Hibernate: true},
 		{Host: "e"},
 	}
-	st := assembleOverview(&AppView{App: "kass"}, metrics, nil)
+	st := assembleOverview(view, "bab", metrics, nil)
 	if st.InstanceTotal != 5 {
-		t.Fatalf("InstanceTotal = %d, want 5", st.InstanceTotal)
+		t.Fatalf("InstanceTotal = %d, want 5 (the routes, not the sweep, and never another account's)", st.InstanceTotal)
 	}
 	if st.InstanceReporting != 3 {
 		t.Fatalf("InstanceReporting = %d, want 3", st.InstanceReporting)
@@ -101,10 +112,14 @@ func TestOverviewSumsOnlyReportingInstances(t *testing.T) {
 	if st.MemSum == nil || *st.MemSum != 300 {
 		t.Fatalf("MemSum = %v, want 300", st.MemSum)
 	}
+	if st.MetricsUnavailable {
+		t.Fatal("a sweep that ran reads as unavailable")
+	}
 
 	// Nobody reported: nil, not zero. A zero here would render as "0%" and
 	// claim an idle app where there is simply no reading.
-	quiet := assembleOverview(&AppView{App: "kass"}, []InstanceMetrics{{Host: "a"}, {Host: "b"}}, nil)
+	quietView := &AppView{App: "kass", Routes: []RouteView{{Host: "a", Account: "bab"}, {Host: "b", Account: "bab"}}}
+	quiet := assembleOverview(quietView, "bab", []InstanceMetrics{{Host: "a"}, {Host: "b"}}, nil)
 	if quiet.CPUSum != nil || quiet.MemSum != nil {
 		t.Fatalf("sums = %v %v with nothing reporting, want nil so the tiles show the em-dash",
 			quiet.CPUSum, quiet.MemSum)
@@ -112,25 +127,48 @@ func TestOverviewSumsOnlyReportingInstances(t *testing.T) {
 	if quiet.InstanceReporting != 0 || quiet.InstanceTotal != 2 {
 		t.Fatalf("quiet counts = %d/%d, want 0/2", quiet.InstanceReporting, quiet.InstanceTotal)
 	}
+
+	// The sweep FAILED (nil metrics): the count must survive — "readings
+	// unavailable" is not "no hosts yet".
+	failed := assembleOverview(quietView, "bab", nil, nil)
+	if failed.InstanceTotal != 2 {
+		t.Fatalf("InstanceTotal = %d after a failed sweep, want the routes' 2", failed.InstanceTotal)
+	}
+	if !failed.MetricsUnavailable {
+		t.Fatal("a failed sweep does not read as unavailable")
+	}
 }
 
 // Attention means someone has to do something: DNS that is not pointing here,
 // or issuance that failed. A cert mid-issuance is patience, not attention —
 // badging it would make every new domain look broken for its first minute.
 func TestOverviewDomainAttentionCountsGuidanceAndFailedTLS(t *testing.T) {
-	view := &AppView{App: "kass", Domains: []DomainView{
-		{Domain: "a.example.com", TLS: "ready · renews 2027-01-01"},
-		{Domain: "b.example.com", TLS: "issuing"},
-		{Domain: "c.example.com", TLS: ""},
-		{Domain: "d.example.com", TLS: "failed: dns-01 timeout"},
-		{Domain: "e.example.com", TLS: "ready", Guidance: "Point an A record for e.example.com at ..."},
-	}}
-	st := assembleOverview(view, nil, nil)
+	// Domains are counted through their PARALLEL routes (that is where the
+	// account lives), so the view carries both — including another tenant's
+	// same-named row, whose failed cert must not wave on this dashboard.
+	view := &AppView{App: "kass",
+		Routes: []RouteView{
+			{Host: "a.example.com", Account: "bab"},
+			{Host: "b.example.com", Account: "bab"},
+			{Host: "c.example.com", Account: "bab"},
+			{Host: "d.example.com", Account: "bab"},
+			{Host: "e.example.com", Account: "bab"},
+			{Host: "f.example.com", Account: "cdef"},
+		},
+		Domains: []DomainView{
+			{Domain: "a.example.com", TLS: "ready · renews 2027-01-01"},
+			{Domain: "b.example.com", TLS: "issuing"},
+			{Domain: "c.example.com", TLS: ""},
+			{Domain: "d.example.com", TLS: "failed: dns-01 timeout"},
+			{Domain: "e.example.com", TLS: "ready", Guidance: "Point an A record for e.example.com at ..."},
+			{Domain: "f.example.com", TLS: "failed: dns-01 timeout"},
+		}}
+	st := assembleOverview(view, "bab", nil, nil)
 	if st.DomainTotal != 5 {
-		t.Fatalf("DomainTotal = %d, want 5", st.DomainTotal)
+		t.Fatalf("DomainTotal = %d, want 5 — the other account's domain is not this tenant's", st.DomainTotal)
 	}
 	if st.DomainAttention != 2 {
-		t.Fatalf("DomainAttention = %d, want 2 (the failed cert and the unpointed domain)", st.DomainAttention)
+		t.Fatalf("DomainAttention = %d, want 2 (the failed cert and the unpointed domain, never the other tenant's)", st.DomainAttention)
 	}
 	// The one-bit read on its own, so a miscount above is attributable.
 	for _, tc := range []struct {
@@ -157,7 +195,7 @@ func TestOverviewReleasesCapped(t *testing.T) {
 	for i := range full {
 		full[i] = VersionView{Version: "v" + string(rune('a'+i))}
 	}
-	st := assembleOverview(&AppView{App: "kass"}, nil, full)
+	st := assembleOverview(&AppView{App: "kass"}, "bab", nil, full)
 	if st.ReleaseCount != versionsCap || !st.ReleasesCapped {
 		t.Fatalf("count/capped = %d/%v, want %d/true", st.ReleaseCount, st.ReleasesCapped, versionsCap)
 	}
@@ -165,11 +203,11 @@ func TestOverviewReleasesCapped(t *testing.T) {
 		t.Fatalf("LatestVersion = %q, want the head of the newest-first list (%q)", st.LatestVersion, full[0].Version)
 	}
 
-	short := assembleOverview(&AppView{App: "kass"}, nil, full[:versionsCap-1])
+	short := assembleOverview(&AppView{App: "kass"}, "bab", nil, full[:versionsCap-1])
 	if short.ReleasesCapped {
 		t.Fatalf("a list one short of the cap was reported capped (%d)", short.ReleaseCount)
 	}
-	none := assembleOverview(&AppView{App: "kass"}, nil, nil)
+	none := assembleOverview(&AppView{App: "kass"}, "bab", nil, nil)
 	if none.ReleaseCount != 0 || none.ReleasesCapped || none.LatestVersion != "" {
 		t.Fatalf("empty release list = %+v, want zeros and no version", none)
 	}

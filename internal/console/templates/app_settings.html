@@ -56,32 +56,32 @@ the certificate is minted on the first request and renews on its own.
 Attaching a domain from this page, without the box, is on the platform's
 roadmap.</p>
 
-{{if .IsOwner}}
 {{if and .Settings .Settings.MismatchTarget}}
 <h2>Account</h2>
-{{if and .Settings.TargetKnown .Settings.ViewerInTarget}}
 <p>This app's hosts read releases from account
 <code>{{.Settings.MismatchTarget}}</code>, but the console's record says
-{{.Account.Name}} — so promotes from here reach nothing. Move the record to
-where the platform already deploys from:</p>
+{{.Account.Name}} — so promotes from here reach nothing.</p>
+{{if and .IsOwner .Settings.TargetKnown .Settings.ViewerInTarget}}
+<p>Move the record to where the platform already deploys from:</p>
 <form method="post" action="{{.Base}}/apps/{{.Detail.App}}/move">
   <input type="hidden" name="csrf" value="{{.CSRF}}">
   <button type="submit" class="btn-sm">Move to {{.Settings.MismatchTarget}}</button>
 </form>
 {{else}}
-<p class="small">This app's hosts read releases from account
-<code>{{.Settings.MismatchTarget}}</code>{{if not .Settings.TargetKnown}},
-which this console does not know{{else}}, which you are not a member of{{end}}
-— finishing the move is an operator act: <code>console migrate-app -app
-{{.Detail.App}} -to {{.Settings.MismatchTarget}}</code> on the console's box.</p>
+<p class="small">{{if not .IsOwner}}Moving the record is the account owner's
+to do{{else if not .Settings.TargetKnown}}The routes name an account this
+console does not know{{else}}You are not a member of that account{{end}} —
+the operator path is <code>console migrate-app -app {{.Detail.App}} -to
+{{.Settings.MismatchTarget}}</code> on the console's box.</p>
 {{end}}
-{{else}}
+{{else}}{{if .IsOwner}}
 <h2>Account</h2>
 <p class="small">This app deploys from {{.Account.Name}}. Moving an app to a
 different account moves its bucket objects and re-stamps its routes —
 <code>carlos accounts migrate</code>, an operator act; once run, this page
 offers the final console-record step.</p>
-{{end}}
+{{end}}{{end}}
+{{if .IsOwner}}
 
 <h2 class="danger-head">Delete this app</h2>
 <p class="small">Deleting puts {{.Detail.App}} in the account's

@@ -31,17 +31,17 @@
   <a class="tile" href="{{$.Nav}}/apps/{{$.AppName}}/instances">
     <h2>Instances</h2>
     <p class="tile-value">{{.InstanceTotal}}</p>
-    <p class="tile-detail">{{if eq .InstanceTotal 0}}no hosts yet{{else}}{{.InstanceReporting}} reporting{{if .InstanceAsleep}} · {{.InstanceAsleep}} asleep{{end}}{{end}}</p>
+    <p class="tile-detail">{{if eq .InstanceTotal 0}}no hosts yet{{else if .MetricsUnavailable}}readings unavailable{{else}}{{.InstanceReporting}} reporting{{if .InstanceAsleep}} · {{.InstanceAsleep}} asleep{{end}}{{end}}</p>
   </a>
   <a class="tile" href="{{$.Nav}}/apps/{{$.AppName}}/instances">
     <h2>CPU</h2>
     <p class="tile-value">{{pct .CPUSum}}</p>
-    <p class="tile-detail">{{if .CPUSum}}across {{.InstanceReporting}} reporting{{else}}no recent readings{{end}}</p>
+    <p class="tile-detail">{{if .CPUSum}}across {{.InstanceReporting}} reporting{{else if .MetricsUnavailable}}readings unavailable{{else}}no recent readings{{end}}</p>
   </a>
   <a class="tile" href="{{$.Nav}}/apps/{{$.AppName}}/instances">
     <h2>Memory</h2>
     <p class="tile-value">{{bytesOrDash .MemSum}}</p>
-    <p class="tile-detail">{{if .MemSum}}across {{.InstanceReporting}} reporting{{else}}no recent readings{{end}}</p>
+    <p class="tile-detail">{{if .MemSum}}across {{.InstanceReporting}} reporting{{else if .MetricsUnavailable}}readings unavailable{{else}}no recent readings{{end}}</p>
   </a>
   <a class="tile" href="{{$.Nav}}/apps/{{$.AppName}}/settings">
     <h2>Domains</h2>
@@ -57,7 +57,7 @@
 {{end}}
 {{with .Detail.Production}}
 {{if .Err}}
-<p class="small error">Supply-chain bake: flag unreadable — hosts keep baking. Repair it on the <a href="{{$.Nav}}/apps/{{$.AppName}}/releases">Releases</a> page.</p>
+<p class="small error">Supply-chain bake: flag unreadable ({{.Err}}) — hosts keep baking. Repair it on the <a href="{{$.Nav}}/apps/{{$.AppName}}/releases">Releases</a> page.</p>
 {{else if .On}}
 <p class="small">Supply-chain bake: <strong>on</strong> — releases hold on beta and stable before hosts adopt. Managed on <a href="{{$.Nav}}/apps/{{$.AppName}}/releases">Releases</a>.</p>
 {{else if .TurningOff}}

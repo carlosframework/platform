@@ -5,7 +5,7 @@ promotion moves a signed pointer, and hosts follow their channel.</p>
 {{with .Detail.Production}}
 <div class="bake">
   {{if .Err}}
-  <p class="small error">Supply-chain bake: flag unreadable — hosts keep baking.
+  <p class="small error">Supply-chain bake: flag unreadable: {{.Err}} — hosts keep baking.
     {{if $.CanPromote}}
     <form method="post" action="{{$.Base}}/apps/{{$.Detail.App}}/production" class="inline">
       <input type="hidden" name="csrf" value="{{$.CSRF}}">

@@ -139,11 +139,17 @@ func (s *Server) handleAppRename(w http.ResponseWriter, r *http.Request) {
 		s.setFlash(w, kind, msg)
 		http.Redirect(w, r, "/a/"+url.PathEscape(acct.Sqid)+"/apps/"+url.PathEscape(app)+"/settings", http.StatusSeeOther)
 	}
-	// Lowercased before validation, matching the create form: the input
-	// accepts what the server accepts, and the server speaks lowercase.
-	to := strings.ToLower(strings.TrimSpace(r.FormValue("to")))
+	// Normalized exactly as the create doors normalize (normalizeAppName),
+	// and refused exactly where claimApp refuses: "new" is the create form's
+	// own literal route, and an app renamed onto it would be unreachable —
+	// the mux prefers the literal, so no console page could ever show it.
+	to := normalizeAppName(r.FormValue("to"))
 	if !release.ValidApp(to) {
 		back("err", "App names are lowercase letters, digits and dashes.")
+		return
+	}
+	if to == "new" {
+		back("err", "That name is reserved.")
 		return
 	}
 	if to == app {
@@ -197,6 +203,29 @@ func (s *Server) handleAppRename(w http.ResponseWriter, r *http.Request) {
 		back("err", renameAdvice(err, to))
 		return
 	}
+	// The emptiness checks above cannot join the database transaction — the
+	// bucket and the registry are other stores — so a `carlos ship` or
+	// `carlos add` racing this request can land under the old name between
+	// check and commit. Re-checking AFTER the commit closes most of that
+	// window: on detection the rename is undone and the human told, which
+	// converges toward the safe state (the console record naming what the
+	// bucket and routes name) instead of silently splitting the identity.
+	stale := false
+	if empty, err := s.appDeployEmpty(ctx, acct.Sqid, app); err == nil && !empty {
+		stale = true
+	}
+	if wired, err := s.appHasRoutes(app); err == nil && wired {
+		stale = true
+	}
+	if stale {
+		if err := s.store.RenameAppIn(acct.ID, to, app); err != nil {
+			log.Printf("console: rename %s/%s -> %s: mid-rename ship detected and UNDO FAILED: %v — console record and platform state now disagree", acct.Sqid, app, to, err)
+			back("err", "A ship or route landed under "+app+" while renaming, and undoing hit an error — the record may disagree with the platform. Re-check this page.")
+			return
+		}
+		back("err", "A ship or route landed under "+app+" while renaming — the rename was undone; the name stays.")
+		return
+	}
 	s.audit(acct, to, addr, "rename", "renamed "+app+" to "+to)
 	s.setFlash(w, "ok", "Renamed "+app+" to "+to+".")
 	http.Redirect(w, r, "/a/"+url.PathEscape(acct.Sqid)+"/apps/"+url.PathEscape(to)+"/settings", http.StatusSeeOther)
@@ -211,6 +240,8 @@ func renameAdvice(err error, to string) string {
 		return "This account already has an app (or a trashed app) named " + to + "."
 	case strings.Contains(msg, "legacy owner grant"):
 		return "One of these names carries a legacy grant — renaming across it is an operator act."
+	case strings.Contains(msg, "app credentials"):
+		return to + " still has app credentials from a previous app of that name — revoke them on the tokens page first."
 	default:
 		return "Could not rename — nothing changed. Try again."
 	}
@@ -274,11 +305,19 @@ func (s *Server) handleAppDelete(w http.ResponseWriter, r *http.Request) {
 	}
 	// The marker's clock is the feature's one clock: TrashApp is create-only,
 	// so a racing or repeated delete keeps the ORIGINAL DeletedAt, and the
-	// row must carry that, not this request's time.
-	deletedAt := now
-	if tomb, err := release.ReadAppTombstone(ctx, s.cfg.Releases, acct.Sqid, app); err == nil && tomb != nil {
-		deletedAt = tomb.DeletedAt
+	// row must carry that, not this request's time. A re-read that fails
+	// therefore HARD-FAILS with nothing written to the row — the same rule as
+	// the API door: a row stamped with this request's clock would promise a
+	// restore deadline the purge pass does not honor, and it never self-heals
+	// (materialize short-circuits on a trashed row). The marker is already
+	// written, so a retry simply finishes the job.
+	tomb, err := release.ReadAppTombstone(ctx, s.cfg.Releases, acct.Sqid, app)
+	if err != nil || tomb == nil {
+		log.Printf("console: trash %s/%s: re-read marker: %v", acct.Sqid, app, err)
+		back("err", "The trash marker was written but could not be read back, so this console's record was left alone — delete again to finish.")
+		return
 	}
+	deletedAt := tomb.DeletedAt
 	if err := s.store.TrashAppRow(acct.ID, app, deletedAt); err != nil {
 		log.Printf("console: trash row %s/%s: %v", acct.Sqid, app, err)
 		back("err", "The trash marker was written, but this console's record did not update — reload; if the app still shows, try deleting again.")
@@ -331,6 +370,12 @@ func (s *Server) handleAppMoveAccount(w http.ResponseWriter, r *http.Request) {
 		back("err", "You are not a member of "+dest.Name+" ("+target+"), so moving the record there would strand the app for you. Ask an owner of that account, or an operator, to finish the move.")
 		return
 	}
+	// The card PINS its target: the confirmed POST carries the sqid the card
+	// named, and a mismatch with the freshly re-derived target refuses. The
+	// window between card and confirmed POST includes a passkey round trip —
+	// long enough for an operator to re-stamp the routes to some OTHER
+	// account the viewer also belongs to, and the record must never move to
+	// an account nobody saw on a card.
 	if !confirmed(r) {
 		cv := &ConfirmView{
 			Title: "Move " + app + " to " + dest.Name + "?",
@@ -341,12 +386,16 @@ func (s *Server) handleAppMoveAccount(w http.ResponseWriter, r *http.Request) {
 			Note:   "You'll confirm it's really you with your passkey.",
 			Action: "/a/" + url.PathEscape(acct.Sqid) + "/apps/" + url.PathEscape(app) + "/move",
 			Fields: [][2]string{
-				{"csrf", raw},
+				{"csrf", raw}, {"to", dest.Sqid},
 			},
 			Button:    "Move to " + dest.Name,
 			CancelTab: "settings",
 		}
 		s.renderConfirm(w, r, addr, raw, acct, role, app, cv)
+		return
+	}
+	if pinned := strings.TrimSpace(r.FormValue("to")); pinned != "" && pinned != dest.Sqid {
+		back("err", "This app's routes changed while you were confirming — review the move again.")
 		return
 	}
 	if !s.requireFreshAuth(w, r, addr, raw) {

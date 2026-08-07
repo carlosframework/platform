@@ -159,8 +159,10 @@ func (s *Server) confirmRollback(w http.ResponseWriter, r *http.Request, addr, r
 		},
 		Note:   "Rollback never bakes — hosts adopt on their next pass.",
 		Action: "/a/" + url.PathEscape(acct.Sqid) + "/apps/" + url.PathEscape(app) + "/rollback",
+		// target pins what the card promised: the confirmed POST refuses if
+		// the channel's history has moved on since this was rendered.
 		Fields: [][2]string{
-			{"csrf", raw}, {"channel", channel}, {"back", r.FormValue("back")},
+			{"csrf", raw}, {"channel", channel}, {"target", target}, {"back", r.FormValue("back")},
 		},
 		Button:    "Roll back to " + target,
 		Danger:    true,
@@ -192,6 +194,9 @@ func (s *Server) confirmFastTrack(w http.ResponseWriter, r *http.Request, addr, 
 			channel+" holds "+cur.Version+", promoted "+ago(cur.PromotedAt)+", still in its bake window.",
 			"Fast-tracking waives the rest of the window: hosts adopt "+cur.Version+" on their next pass.")
 		cv.Button = "Fast-track " + cur.Version
+		// Pin the version the card names — the waiver must not land on a
+		// build promoted after this was rendered.
+		cv.Fields = append(cv.Fields, [2]string{"version", cur.Version})
 	} else {
 		cv.Lines = append(cv.Lines, "Waives the rest of "+channel+"'s bake window: hosts adopt its current version on their next pass.")
 	}
