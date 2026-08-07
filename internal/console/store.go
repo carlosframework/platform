@@ -1273,7 +1273,7 @@ func (s *Store) RenameAppIn(accountID int64, from, to string) error {
 	if taken > 0 {
 		return fmt.Errorf("console: this account already has an app (or a trashed app) named %q", to)
 	}
-	res, err := tx.Exec(`UPDATE apps SET app = ? WHERE account_id = ? AND app = ? AND deleted_at IS NULL`,
+	res, err := tx.Exec(`UPDATE apps SET app = ? WHERE account_id = ? AND app = ? AND deleted_at = 0`,
 		to, accountID, from)
 	if err != nil {
 		return err

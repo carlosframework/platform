@@ -3,6 +3,7 @@ package console
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -299,6 +300,167 @@ func TestLoadMetricsConcurrentColdCallers(t *testing.T) {
 		if len(r.boxes) != 1 || r.boxes[0].Box != "box-a" || r.boxes[0].CPU == nil || *r.boxes[0].CPU != 0.5 {
 			t.Fatalf("caller %d got %+v, want box-a at 0.5", i, r.boxes)
 		}
+	}
+}
+
+// errOnKeyStore fails one specific Get with a non-NotExist error and passes
+// everything else through — the "bucket is answering, but this object will
+// not read" case, which must fail the whole sweep rather than being skipped
+// like a missing hour.
+type errOnKeyStore struct {
+	release.Store
+	key string
+	err error
+}
+
+func (e errOnKeyStore) Get(ctx context.Context, key string) ([]byte, string, error) {
+	if key == e.key {
+		return nil, "", e.err
+	}
+	return e.Store.Get(ctx, key)
+}
+
+// newMetricsFixtureStore is newMetricsFixture with the server reading through
+// a wrapped store. The returned release.Store is the raw one, for seeding.
+func newMetricsFixtureStore(t *testing.T, wrap func(release.Store) release.Store) (*Server, release.Store) {
+	t.Helper()
+	st, err := Open(filepath.Join(t.TempDir(), "console.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	rel := release.NewDirStore(filepath.Join(t.TempDir(), "bucket"))
+	srv, err := NewServer(Config{Releases: wrap(rel)}, st)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return srv, rel
+}
+
+// writeChunk publishes one hour's raw chunk for box, the way the box agent
+// would.
+func writeChunk(t *testing.T, rel release.Store, box, hour string, samples []metrics.Sample) {
+	t.Helper()
+	if err := metrics.WriteRaw(context.Background(), rel, metrics.RawChunk{
+		V: 1, Box: box, Hour: hour, Samples: samples,
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// seedTiedHours writes three hours for box-a whose samples deliberately SHARE
+// a timestamp across different hours, plus a second box. Ties are the whole
+// point: sort.Slice is not stable, so which tied sample ends up last — and so
+// which reading the box's row prints as current — is decided by the order the
+// hours were concatenated in, not by the sort. Returns the shared timestamp.
+func seedTiedHours(t *testing.T, rel release.Store) time.Time {
+	t.Helper()
+	now := time.Now().UTC()
+	tie := now.Truncate(time.Second)
+	unit := func(cpu float64, mem int64) map[string]metrics.UnitSample {
+		return map[string]metrics.UnitSample{"carlos-app@a.service": {CPUFrac: p(cpu), MemBytes: pi64(mem)}}
+	}
+	writeChunk(t, rel, "box-a", metrics.HourOf(now.Add(-2*time.Hour)), []metrics.Sample{
+		{At: tie.Add(-2 * time.Hour), Host: metrics.HostSample{CPUFrac: p(0.10)}, Units: unit(0.11, 110)},
+		{At: tie, Host: metrics.HostSample{CPUFrac: p(0.20)}, Units: unit(0.22, 220)},
+	})
+	writeChunk(t, rel, "box-a", metrics.HourOf(now.Add(-time.Hour)), []metrics.Sample{
+		{At: tie.Add(-time.Hour), Host: metrics.HostSample{CPUFrac: p(0.30)}, Units: unit(0.33, 330)},
+		{At: tie, Host: metrics.HostSample{CPUFrac: p(0.40)}, Units: unit(0.44, 440)},
+	})
+	writeChunk(t, rel, "box-a", metrics.HourOf(now), []metrics.Sample{
+		{At: tie, Host: metrics.HostSample{CPUFrac: p(0.50)}, Units: unit(0.55, 550)},
+	})
+	writeChunk(t, rel, "box-b", metrics.HourOf(now), []metrics.Sample{
+		{At: tie, Host: metrics.HostSample{CPUFrac: p(0.60)}},
+	})
+	return tie
+}
+
+// TestSweepAllDeterministicOrder pins the sweep's output shape against the
+// timing of whatever reads it in: boxes come back in sorted name order, and a
+// box's samples in hour order (newest hour first, as the loop counts back),
+// so tied timestamps resolve the same way on every render. The pinned values
+// are the serial sweep's own answers — a sweep that assembled hours or boxes
+// in completion order would land on a different reading and the row would
+// flap between page loads.
+func TestSweepAllDeterministicOrder(t *testing.T) {
+	srv, rel := newMetricsFixture(t)
+	tie := seedTiedHours(t, rel)
+
+	views, _, err := srv.sweepAll(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(views) != 2 || views[0].Box != "box-a" || views[1].Box != "box-b" {
+		t.Fatalf("boxes = %+v, want box-a then box-b (sorted)", views)
+	}
+	a := views[0]
+	if !a.At.Equal(tie) {
+		t.Fatalf("At = %v, want the tied timestamp %v", a.At, tie)
+	}
+	// Hour order decides the tie: the LAST tied sample appended is the oldest
+	// hour's (0.20), not the current hour's (0.50).
+	if a.CPU == nil || *a.CPU != 0.20 {
+		t.Fatalf("CPU = %v, want 0.20 (the tie broken in hour order)", a.CPU)
+	}
+	if len(a.Units) != 1 || a.Units[0].CPUFrac == nil || *a.Units[0].CPUFrac != 0.22 {
+		t.Fatalf("units = %+v, want the same sample's unit reading 0.22", a.Units)
+	}
+	// The sparkline coordinate string encodes the whole ordered series, so it
+	// is the sharpest oracle for "the samples arrived in the same order".
+	const wantSpark = "0.00,36.00 60.00,28.00 120.00,20.00 180.00,24.00 240.00,32.00"
+	if a.SparkCPU != wantSpark {
+		t.Fatalf("SparkCPU = %q, want %q (samples in hour order)", a.SparkCPU, wantSpark)
+	}
+
+	// Same seed, repeated sweeps: identical every time, not merely plausible
+	// once.
+	for i := 0; i < 20; i++ {
+		got, _, err := srv.sweepAll(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(got) != 2 || got[0].Box != "box-a" || got[1].Box != "box-b" {
+			t.Fatalf("sweep %d box order = %+v", i, got)
+		}
+		if got[0].CPU == nil || *got[0].CPU != *a.CPU || got[0].SparkCPU != a.SparkCPU {
+			t.Fatalf("sweep %d differs: CPU=%v spark=%q, want %v / %q", i, got[0].CPU, got[0].SparkCPU, *a.CPU, a.SparkCPU)
+		}
+		if got[0].Units[0].SparkCPU != a.Units[0].SparkCPU || got[0].Units[0].SparkMem != a.Units[0].SparkMem {
+			t.Fatalf("sweep %d unit sparklines differ: %+v", i, got[0].Units[0])
+		}
+	}
+}
+
+// TestSweepAllFailsOnUnreadableChunk: one hour of one box answering with
+// something other than os.ErrNotExist fails the WHOLE sweep — no partial view
+// is returned and nothing is cached, so the next caller retries rather than
+// inheriting a box's truncated history as fact.
+func TestSweepAllFailsOnUnreadableChunk(t *testing.T) {
+	boom := errors.New("bucket said no")
+	badKey := metrics.RawKey("box-a", metrics.HourOf(time.Now().UTC().Add(-time.Hour)))
+	srv, rel := newMetricsFixtureStore(t, func(s release.Store) release.Store {
+		return errOnKeyStore{Store: s, key: badKey, err: boom}
+	})
+	seedTiedHours(t, rel)
+
+	if _, _, err := srv.LoadMetrics(context.Background()); err == nil {
+		t.Fatal("LoadMetrics succeeded despite an unreadable chunk")
+	} else {
+		if !errors.Is(err, boom) {
+			t.Fatalf("error = %v, want it to wrap the store's error", err)
+		}
+		if !strings.Contains(err.Error(), "read "+badKey) {
+			t.Fatalf("error = %v, want it to name the key it failed to read", err)
+		}
+	}
+	// A failed sweep is never cached.
+	srv.metricsCache.mu.Lock()
+	cachedAt := srv.metricsCache.at
+	srv.metricsCache.mu.Unlock()
+	if !cachedAt.IsZero() {
+		t.Fatalf("a failed sweep was cached (at = %v)", cachedAt)
 	}
 }
 

@@ -1,0 +1,279 @@
+package console
+
+// The Overview dashboard's numbers and the Instances tab's one table
+// (overview.go). Both assemblers are pure joins over what the app pages
+// already read, so they are exercised directly here — the page tests below
+// then prove the numbers actually reach a rendered page.
+//
+// The properties worth pinning are the ones where a plausible-looking number
+// would be a lie: an unreadable stable pointer is UNKNOWN and not "not live",
+// a sum over instances that reported nothing is nil and not zero, a domain
+// mid-issuance needs patience and not attention, and a capped release list
+// says so.
+
+import (
+	"net/http"
+	"strings"
+	"testing"
+	"time"
+)
+
+// f64 and i64 are the pointer literals InstanceMetrics carries — nil is a
+// meaningful value there (unreadable), so the tests need both.
+func f64(v float64) *float64 { return &v }
+func i64(v int64) *int64     { return &v }
+
+func TestOverviewLiveVersionFromStable(t *testing.T) {
+	promoted := time.Now().Add(-3 * time.Hour)
+	view := &AppView{App: "kass", Channels: []ChannelView{
+		{Name: "beta", Version: "v9"},
+		{Name: "stable", Version: "v7", PromotedAt: promoted, Actor: "kim@keymail.dev"},
+	}}
+	st := assembleOverview(view, nil, nil)
+	if !st.HasStable {
+		t.Fatal("an app with a stable pointer is not reported live")
+	}
+	if st.LiveVersion != "v7" {
+		t.Fatalf("LiveVersion = %q, want v7 (beta's v9 is not what users get)", st.LiveVersion)
+	}
+	if !st.LivePromotedAt.Equal(promoted) || st.LiveActor != "kim@keymail.dev" {
+		t.Fatalf("promoted %v by %q, want %v by kim@keymail.dev", st.LivePromotedAt, st.LiveActor, promoted)
+	}
+	if st.LiveErr != "" {
+		t.Fatalf("LiveErr = %q on a readable pointer", st.LiveErr)
+	}
+
+	// No stable at all: the honest "not live yet" state, and NOT an error.
+	st = assembleOverview(&AppView{App: "kass", Channels: []ChannelView{{Name: "edge", Version: "v9"}}}, nil, nil)
+	if st.HasStable || st.LiveVersion != "" {
+		t.Fatalf("a never-promoted app reads as live: %+v", st)
+	}
+	if st.LiveErr != "" {
+		t.Fatalf("LiveErr = %q, want no error for an app that simply has no stable", st.LiveErr)
+	}
+}
+
+// Unknown is not the same as not live. A stable pointer that will not verify
+// says so — claiming "not live" would tell an owner their app is down when the
+// only thing broken is this console's read of it.
+func TestOverviewUnreadableStableIsUnknownNotOffline(t *testing.T) {
+	view := &AppView{App: "kass", Channels: []ChannelView{
+		{Name: "stable", Err: "signature does not verify"},
+	}}
+	st := assembleOverview(view, nil, nil)
+	if st.HasStable {
+		t.Fatal("an unreadable pointer was reported as a known live version")
+	}
+	if st.LiveErr != "signature does not verify" {
+		t.Fatalf("LiveErr = %q, want the pointer's own error text", st.LiveErr)
+	}
+	if st.LiveVersion != "" {
+		t.Fatalf("LiveVersion = %q, want nothing claimed from an unreadable pointer", st.LiveVersion)
+	}
+}
+
+// The tiles render an em-dash for "no readings", never zeros — so the sums
+// have to stay nil when nothing reported, and must cover only the instances
+// that actually did.
+func TestOverviewSumsOnlyReportingInstances(t *testing.T) {
+	metrics := []InstanceMetrics{
+		{Host: "a", Box: "box-1", CPUFrac: f64(0.25), MemBytes: i64(100)},
+		{Host: "b", Box: "box-1", CPUFrac: f64(0.5), MemBytes: i64(200)},
+		// Reporting, but this metric was unreadable: contributes nothing.
+		{Host: "c", Box: "box-2"},
+		// Not reporting at all, with numbers that must NOT be counted.
+		{Host: "d", CPUFrac: f64(99), MemBytes: i64(99), Hibernate: true},
+		{Host: "e"},
+	}
+	st := assembleOverview(&AppView{App: "kass"}, metrics, nil)
+	if st.InstanceTotal != 5 {
+		t.Fatalf("InstanceTotal = %d, want 5", st.InstanceTotal)
+	}
+	if st.InstanceReporting != 3 {
+		t.Fatalf("InstanceReporting = %d, want 3", st.InstanceReporting)
+	}
+	if st.InstanceAsleep != 1 {
+		t.Fatalf("InstanceAsleep = %d, want only the hibernating non-reporter", st.InstanceAsleep)
+	}
+	if st.CPUSum == nil || *st.CPUSum != 0.75 {
+		t.Fatalf("CPUSum = %v, want 0.75 — the non-reporters must not be summed", st.CPUSum)
+	}
+	if st.MemSum == nil || *st.MemSum != 300 {
+		t.Fatalf("MemSum = %v, want 300", st.MemSum)
+	}
+
+	// Nobody reported: nil, not zero. A zero here would render as "0%" and
+	// claim an idle app where there is simply no reading.
+	quiet := assembleOverview(&AppView{App: "kass"}, []InstanceMetrics{{Host: "a"}, {Host: "b"}}, nil)
+	if quiet.CPUSum != nil || quiet.MemSum != nil {
+		t.Fatalf("sums = %v %v with nothing reporting, want nil so the tiles show the em-dash",
+			quiet.CPUSum, quiet.MemSum)
+	}
+	if quiet.InstanceReporting != 0 || quiet.InstanceTotal != 2 {
+		t.Fatalf("quiet counts = %d/%d, want 0/2", quiet.InstanceReporting, quiet.InstanceTotal)
+	}
+}
+
+// Attention means someone has to do something: DNS that is not pointing here,
+// or issuance that failed. A cert mid-issuance is patience, not attention —
+// badging it would make every new domain look broken for its first minute.
+func TestOverviewDomainAttentionCountsGuidanceAndFailedTLS(t *testing.T) {
+	view := &AppView{App: "kass", Domains: []DomainView{
+		{Domain: "a.example.com", TLS: "ready · renews 2027-01-01"},
+		{Domain: "b.example.com", TLS: "issuing"},
+		{Domain: "c.example.com", TLS: ""},
+		{Domain: "d.example.com", TLS: "failed: dns-01 timeout"},
+		{Domain: "e.example.com", TLS: "ready", Guidance: "Point an A record for e.example.com at ..."},
+	}}
+	st := assembleOverview(view, nil, nil)
+	if st.DomainTotal != 5 {
+		t.Fatalf("DomainTotal = %d, want 5", st.DomainTotal)
+	}
+	if st.DomainAttention != 2 {
+		t.Fatalf("DomainAttention = %d, want 2 (the failed cert and the unpointed domain)", st.DomainAttention)
+	}
+	// The one-bit read on its own, so a miscount above is attributable.
+	for _, tc := range []struct {
+		name string
+		d    DomainView
+		want bool
+	}{
+		{"ready", DomainView{TLS: "ready · renews 2027-01-01"}, false},
+		{"issuing", DomainView{TLS: "issuing"}, false},
+		{"unknown", DomainView{TLS: ""}, false},
+		{"failed", DomainView{TLS: "failed: dns-01 timeout"}, true},
+		{"guidance", DomainView{TLS: "ready", Guidance: "point an A record"}, true},
+	} {
+		if got := domainNeedsAttention(tc.d); got != tc.want {
+			t.Errorf("domainNeedsAttention(%s) = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+// The versions list is capped, so the tile says "20+" rather than lying with
+// a flat 20 — and the latest version is the newest, which is the list's head.
+func TestOverviewReleasesCapped(t *testing.T) {
+	full := make([]VersionView, versionsCap)
+	for i := range full {
+		full[i] = VersionView{Version: "v" + string(rune('a'+i))}
+	}
+	st := assembleOverview(&AppView{App: "kass"}, nil, full)
+	if st.ReleaseCount != versionsCap || !st.ReleasesCapped {
+		t.Fatalf("count/capped = %d/%v, want %d/true", st.ReleaseCount, st.ReleasesCapped, versionsCap)
+	}
+	if st.LatestVersion != full[0].Version {
+		t.Fatalf("LatestVersion = %q, want the head of the newest-first list (%q)", st.LatestVersion, full[0].Version)
+	}
+
+	short := assembleOverview(&AppView{App: "kass"}, nil, full[:versionsCap-1])
+	if short.ReleasesCapped {
+		t.Fatalf("a list one short of the cap was reported capped (%d)", short.ReleaseCount)
+	}
+	none := assembleOverview(&AppView{App: "kass"}, nil, nil)
+	if none.ReleaseCount != 0 || none.ReleasesCapped || none.LatestVersion != "" {
+		t.Fatalf("empty release list = %+v, want zeros and no version", none)
+	}
+}
+
+// The join key is the host — the one name owners have for an instance — and
+// an unswept route still gets its row, with Reporting false rather than zeros.
+func TestInstanceRowsJoinMetricsByHost(t *testing.T) {
+	acct := &Account{ID: 1, Sqid: "bab"}
+	view := &AppView{App: "kass", Routes: []RouteView{
+		{Host: "a.example.com", Account: "bab", Channel: "stable", Version: "v1", Kind: "instance", Status: "ready"},
+		{Host: "b.example.com", Account: "bab", Channel: "canary/x", Kind: "instance", Status: "", Hibernate: true},
+	}}
+	metrics := []InstanceMetrics{
+		{Host: "b.example.com", Box: "box-1", CPUFrac: f64(0.1)},
+		{Host: "ghost.example.com", Box: "box-1", CPUFrac: f64(9)},
+	}
+	rows := assembleInstanceRows(view, acct, metrics)
+	if len(rows) != 2 {
+		t.Fatalf("rows = %+v, want one per route (a metrics row for an unrouted host adds nothing)", rows)
+	}
+	if rows[0].Host != "a.example.com" || rows[0].Metrics.Reporting() {
+		t.Fatalf("row[0] = %+v, want the unswept route present and not reporting", rows[0])
+	}
+	// The registry contract: an empty status means ready, and the table must
+	// not print a blank cell for the commonest state there is.
+	if rows[1].Status != "ready" {
+		t.Fatalf("row[1].Status = %q, want the empty registry status rendered as \"ready\"", rows[1].Status)
+	}
+	if rows[0].Status != "ready" {
+		t.Fatalf("row[0].Status = %q, want its own explicit status kept", rows[0].Status)
+	}
+	if !rows[1].Hibernate {
+		t.Fatal("the route's hibernation setting did not reach its row")
+	}
+	if !rows[1].Metrics.Reporting() || rows[1].Metrics.CPUFrac == nil || *rows[1].Metrics.CPUFrac != 0.1 {
+		t.Fatalf("row[1].Metrics = %+v, want the sweep's reading joined by host", rows[1].Metrics)
+	}
+	if rows[0].Channel != "stable" || rows[1].Channel != "canary/x" || rows[0].Version != "v1" {
+		t.Fatalf("rows lost their route facts: %+v", rows)
+	}
+}
+
+// The tenant boundary, kept byte-for-byte with appResourceMetrics': routes are
+// grouped by app NAME and app names are unique per ACCOUNT, so another
+// account's route can legitimately arrive in this view — and must not become a
+// row on this page.
+func TestInstanceRowsSkipOtherAccountsRoutes(t *testing.T) {
+	acct := &Account{ID: 1, Sqid: "bab"}
+	view := &AppView{App: "kass", Routes: []RouteView{
+		{Host: "mine.example.com", Account: "bab", Channel: "stable"},
+		{Host: "theirs.example.com", Account: "cdef", Channel: "stable"},
+	}}
+	metrics := []InstanceMetrics{{Host: "theirs.example.com", Box: "box-9", CPUFrac: f64(0.9)}}
+	rows := assembleInstanceRows(view, acct, metrics)
+	if len(rows) != 1 || rows[0].Host != "mine.example.com" {
+		t.Fatalf("rows = %+v, want only the viewing account's own route", rows)
+	}
+}
+
+// The Overview page is the tiles, and only the tiles: the ladder moved to the
+// Releases tab, and a copy left behind here would be two places to read the
+// same state from.
+func TestOverviewPageRendersTiles(t *testing.T) {
+	fx := newConsoleFixture(t)
+	c := signInPaul(t, fx)
+
+	status, _, body := get(t, c, fx.u("/apps/kass"))
+	if status != http.StatusOK {
+		t.Fatalf("overview page = %d:\n%s", status, body)
+	}
+	if !strings.Contains(body, `class="tile"`) {
+		t.Fatalf("no tiles on the Overview:\n%s", body)
+	}
+	// The fixture's stable holds v1 — the number the "Live now" tile exists
+	// to show.
+	if !strings.Contains(body, "Live now") || !strings.Contains(body, "<code>v1</code>") {
+		t.Fatalf("the Live now tile does not show what stable serves:\n%s", body)
+	}
+	if !strings.Contains(body, "on stable · promoted") {
+		t.Fatalf("the Live now tile does not say when it was promoted:\n%s", body)
+	}
+	if strings.Contains(body, `id="rung-`) {
+		t.Fatalf("the ladder is still rendered on the Overview:\n%s", body)
+	}
+}
+
+// The Instances tab's one table, with the columns an owner reads across.
+func TestOverviewInstancesPageRendersTable(t *testing.T) {
+	fx := newConsoleFixture(t)
+	c := signInPaul(t, fx)
+
+	status, _, body := get(t, c, fx.u("/apps/kass/instances"))
+	if status != http.StatusOK {
+		t.Fatalf("instances page = %d:\n%s", status, body)
+	}
+	for _, th := range []string{"Instance", "Channel", "Running", "Status", "CPU", "Memory"} {
+		if !strings.Contains(body, "<th>"+th+"</th>") {
+			t.Fatalf("the instances table has no %s column:\n%s", th, body)
+		}
+	}
+	// And the fixture's own routes are the rows — a header-only table would
+	// pass every assertion above.
+	if !strings.Contains(body, "kass.carlosapp.dev") || !strings.Contains(body, "<code>stable</code>") {
+		t.Fatalf("the app's routes are not listed in the table:\n%s", body)
+	}
+}

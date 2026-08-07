@@ -44,6 +44,10 @@
     border: 1px solid var(--rule); border-radius: 0.4rem; padding: 0.3rem 0.5rem;
   }
   td form { display: flex; gap: 0.4rem; align-items: center; flex-wrap: wrap; margin: 0; }
+  /* A form living inside a sentence (the bake toggle, a rung's fast-track):
+     it must not break the line it is part of. */
+  form.inline { display: inline; margin: 0; }
+  form.inline button { vertical-align: baseline; }
   /* Interface icons: inline SVG from internal/console/icons.go — Lucide,
      vendored, because this page fetches nothing from anywhere. They carry no
      width/height of their own, so they size to the text beside them and
@@ -140,6 +144,9 @@
      the affordance, so no underline and no accent ink — hover carries it. */
   a.tile { color: var(--ink); text-decoration: none; }
   a.tile:hover { outline: 1px solid var(--accent); }
+  /* The dashboard's six statistics as an even grid — flex would let the
+     last row's stragglers stretch full-width. */
+  .stat-tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(17rem, 1fr)); }
   .tile h2 {
     margin: 0 0 0.35rem; font-family: var(--mono); font-size: 0.78rem; text-transform: uppercase;
     letter-spacing: 0.05em; color: var(--muted); font-weight: 600;

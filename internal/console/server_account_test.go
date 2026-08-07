@@ -658,7 +658,10 @@ func TestAuditIsScopedToTheAccount(t *testing.T) {
 // account's keys while every host reads another's. "Promoted v2 to stable"
 // flashes green and nothing deploys, forever, with no error anywhere.
 //
-// So the app page says so, and names the command that fixes it.
+// So the app page says so, and points at the fix: the overview and releases
+// tabs both link to Settings, which is where the repair itself now lives
+// (appsettings.go) — a button when the signed-in owner can reach the target
+// account, the operator command as a fallback when they cannot.
 func TestAppPageWarnsWhenAccountsDisagree(t *testing.T) {
 	fx := newConsoleFixture(t)
 	c := signInPaul(t, fx)
@@ -692,8 +695,8 @@ func TestAppPageWarnsWhenAccountsDisagree(t *testing.T) {
 	if !strings.Contains(body, "not deploying") {
 		t.Errorf("no warning on a half-migrated app:\n%s", body)
 	}
-	if !strings.Contains(body, "console migrate-app -app kass -to "+sqid) {
-		t.Errorf("the warning does not name the command that fixes it:\n%s", body)
+	if !strings.Contains(body, `/apps/kass/settings"`) {
+		t.Errorf("the warning does not link to the Settings tab, where the fix now lives:\n%s", body)
 	}
 
 	// The promote/rollback/canary forms live on the releases tab, not the
@@ -703,8 +706,19 @@ func TestAppPageWarnsWhenAccountsDisagree(t *testing.T) {
 	if !strings.Contains(body, "not deploying") {
 		t.Errorf("no warning on the releases tab of a half-migrated app:\n%s", body)
 	}
-	if !strings.Contains(body, "console migrate-app -app kass -to "+sqid) {
-		t.Errorf("the releases tab warning does not name the command that fixes it:\n%s", body)
+	if !strings.Contains(body, `/apps/kass/settings"`) {
+		t.Errorf("the releases tab warning does not link to the Settings tab, where the fix now lives:\n%s", body)
+	}
+
+	// Settings itself holds the actual repair. paul owns the target account
+	// here (CreateAccount above makes its creator the owner), so he can reach
+	// it — the button, not the operator-command fallback, is what he's owed.
+	_, _, body = get(t, c, fx.u("/apps/kass/settings"))
+	if !strings.Contains(body, "Move to "+sqid) {
+		t.Errorf("Settings does not offer the move-to-target button for an owner who can reach it:\n%s", body)
+	}
+	if !strings.Contains(body, `action="`+fx.path("/apps/kass/move")+`"`) {
+		t.Errorf("Settings' move button does not post to the move endpoint:\n%s", body)
 	}
 }
 
