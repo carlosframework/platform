@@ -243,7 +243,12 @@ func adoptLoop(reg *registry.Registry) {
 		// It could not converge a drop-in if it tried; all it would produce is
 		// a permission-denied line every hour. The capability converge belongs
 		// to RunAdopt (carlos-adopt.service, root) alone — see below.
-		if err := release.Pass(ctx, reg, store, pub, optDir, restartRoute, release.BakeDir(dataDir())); err != nil {
+		//
+		// OnStageBlocked, by contrast, is exactly right here: it fires only
+		// when this sandboxed process cannot write the version store, and all
+		// it does is ask the root pass to do the part this one cannot.
+		if err := release.Pass(ctx, reg, store, pub, optDir, restartRoute,
+			release.BakeDir(dataDir()), release.OnStageBlocked(stageRequester(dataDir()))); err != nil {
 			log.Printf("agent: adopt pass: %v", err)
 		}
 	}
@@ -449,6 +454,53 @@ func requestRootSync(dd string) error {
 		[]byte(time.Now().UTC().Format(time.RFC3339)+"\n"), 0o644)
 }
 
+// stageRequestMarker is the release half of configSyncMarker. The agent's
+// adopt loops run inside carlos-edge.service (ProtectSystem=strict, no /opt
+// write), so they can SEE a promotion within seconds and stage nothing; the
+// only process that can write the version store is the root pass on
+// carlos-adopt.timer, an hour away. Touching this file relays "there is a
+// version here I cannot stage" to carlos-stage.path, exactly as the config
+// half relays to carlos-adopt.path. Lives in the data dir beside its config
+// twin, outside the *.config.env namespace reapConfigEnv sweeps.
+const stageRequestMarker = "stage-requested"
+
+// stageRequestEvery throttles those requests. Unlike the config marker —
+// touched only when a generation etag MOVES, which is naturally rare — a
+// blocked stage repeats on every tick of a loop that runs every 2-3 seconds,
+// so an untouched throttle would ask systemd to start a root pass ~30 times a
+// minute and each pass would re-block behind the one before it. One request a
+// minute is far below the hourly floor it improves on and far above the rate a
+// pass takes to finish.
+const stageRequestEvery = time.Minute
+
+// stageRequester returns a release.OnStageBlocked callback that touches the
+// marker at most once per stageRequestEvery. The closure holds the clock, so
+// each loop gets its own budget: the canary loop asking does not silence the
+// hourly one, and neither can starve the other.
+//
+// Failures are logged and swallowed, like requestRootSync's: a request that
+// cannot be written costs latency, never correctness, because
+// carlos-adopt.timer remains the floor underneath it.
+func stageRequester(dd string) func(host, ver string, err error) {
+	var mu sync.Mutex
+	var last time.Time
+	return func(host, ver string, _ error) {
+		mu.Lock()
+		if !last.IsZero() && time.Since(last) < stageRequestEvery {
+			mu.Unlock()
+			return
+		}
+		last = time.Now()
+		mu.Unlock()
+		if err := os.WriteFile(filepath.Join(dd, stageRequestMarker),
+			[]byte(time.Now().UTC().Format(time.RFC3339)+"\n"), 0o644); err != nil {
+			log.Printf("agent: cannot request root stage for %s %s: %v", host, ver, err)
+			return
+		}
+		log.Printf("agent: %s needs %s staged and this process cannot write the version store — asked for a root pass", host, ver)
+	}
+}
+
 // configGenLoop is canaryAdoptLoop's shape applied to issue #44: a config
 // set should converge like a canary adopts — seconds, not the next hour.
 // Every ~3s it reads one small object per config-carrying app (the
@@ -605,7 +657,14 @@ func canaryAdoptLoop(reg *registry.Registry) {
 		// version left until the hourly root pass converges it — up to an
 		// hour. release.adoptHost prints one line per such repoint so the
 		// window is visible in the journal rather than silent.
-		if err := release.PassFilter(ctx, reg, store, pub, optDir, restartRoute, isCanaryRoute, release.BakeDir(dataDir())); err != nil {
+		//
+		// OnStageBlocked IS wired here, and this is the loop it matters most
+		// for: a canary is promoted to be picked up in seconds, and staging is
+		// the one step of that pickup this process cannot perform. Throttled
+		// inside stageRequester — this tick is 2-3 seconds, the request is at
+		// most one a minute.
+		if err := release.PassFilter(ctx, reg, store, pub, optDir, restartRoute, isCanaryRoute,
+			release.BakeDir(dataDir()), release.OnStageBlocked(stageRequester(dataDir()))); err != nil {
 			log.Printf("agent: canary adopt pass: %v", err)
 		}
 	}
@@ -1182,6 +1241,7 @@ func RunAdopt(args []string) {
 	fs := flag.NewFlagSet("adopt", flag.ExitOnError)
 	regPath := fs.String("registry", filepath.Join(dataDir(), "registry.db"), "registry database")
 	configOnly := fs.Bool("config-only", false, "sync unit-backed config and restart changed routes only: no release adoption, no canary nag")
+	stageOnly := fs.Bool("stage-only", false, "adopt releases without the canary nag: the agent-requested pass (carlos-stage.service)")
 	_ = fs.Parse(args)
 	reg, err := registry.Open(*regPath)
 	if err != nil {
@@ -1259,7 +1319,21 @@ func RunAdopt(args []string) {
 	// ProtectSystem=strict sandbox and cannot write unit configuration at all,
 	// which is why they call Pass/PassFilter with BakeDir only and why both
 	// carry a comment saying never to add this one.
-	if err := release.Pass(ctx, reg, store, pub, release.OptDir(), restartRoute, release.NagExpiredCanaries(os.Stdout), release.WithCapabilities(caps.Ops{}), release.BakeDir(dataDir())); err != nil {
+	//
+	// -stage-only drops the nag and keeps everything else. It is what
+	// carlos-stage.service runs when the agent relays a version it could not
+	// stage: that request arrives at most once a minute per loop, and the nag
+	// is an HOURLY visibility feature — firing it per request would flood the
+	// journal with the same expired-canary lines, which is precisely what the
+	// option's own doc comment says never to do. The capability converge and
+	// config sync stay: both are jobs only this root pass can do, and a
+	// newly staged version wants its unit shape and env file converged with
+	// it, not an hour later.
+	passOpts := []release.PassOption{release.WithCapabilities(caps.Ops{}), release.BakeDir(dataDir())}
+	if !*stageOnly {
+		passOpts = append(passOpts, release.NagExpiredCanaries(os.Stdout))
+	}
+	if err := release.Pass(ctx, reg, store, pub, release.OptDir(), restartRoute, passOpts...); err != nil {
 		log.Fatalf("adopt: %v", err)
 	}
 

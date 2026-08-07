@@ -13,6 +13,7 @@ import (
 	"io"
 	"os"
 	"runtime"
+	"syscall"
 	"time"
 
 	"github.com/carlosframework/platform/internal/caps"
@@ -44,6 +45,12 @@ type passConfig struct {
 	// bakeDir, when non-empty, is the directory holding the bake clock
 	// (BakeDir option); empty keeps the legacy /opt-dir location.
 	bakeDir string
+
+	// stageBlocked is called when staging fails because this process cannot
+	// write the version store (OnStageBlocked). nil — every existing caller
+	// and every existing test — means the pass reports such a failure exactly
+	// as it always has and nothing else happens.
+	stageBlocked func(host, ver string, err error)
 }
 
 // NagExpiredCanaries opts a Pass/PassFilter call into spec §5's nag: one
@@ -117,6 +124,37 @@ func WithCapabilities(o caps.Ops) PassOption {
 // fleet next happens to see a new head.
 func BakeDir(dir string) PassOption {
 	return func(c *passConfig) { c.bakeDir = dir }
+}
+
+// OnStageBlocked reports a version this pass could not stage because the
+// process cannot WRITE the version store — never because the bucket, the
+// signature or the manifest was bad. It is the release half of the relay
+// carlos-adopt.path already runs for config: the agent's in-process loops are
+// sandboxed (carlos-edge.service sets ProtectSystem=strict with no /opt write),
+// so they can see a promotion within seconds and stage nothing, while the only
+// process that CAN stage runs hourly off carlos-adopt.timer. Without a relay a
+// promote is invisible for up to an hour on a box that noticed it immediately.
+//
+// Deliberately narrow. A read failure, a bad signature or a poisoned version
+// must NOT fire this: none of them is fixed by re-running as root, and a
+// callback that fired on any staging error would relay a bucket outage into a
+// root pass every tick. Only EROFS/EPERM/EACCES — "this uid cannot write
+// there" — describe a job a privileged pass would actually finish.
+//
+// Never fatal, and never a substitute for the timer: the hourly pass remains
+// the floor, exactly as it is for config. A dropped or throttled request costs
+// latency, not correctness.
+func OnStageBlocked(fn func(host, ver string, err error)) PassOption {
+	return func(c *passConfig) { c.stageBlocked = fn }
+}
+
+// stageBlocked reports whether err is the version store refusing a write to
+// THIS uid, rather than any of the many other ways staging fails. errors.Is
+// unwraps the *os.PathError that mkdir/openat return.
+func stageBlocked(err error) bool {
+	return errors.Is(err, syscall.EROFS) ||
+		errors.Is(err, syscall.EPERM) ||
+		errors.Is(err, syscall.EACCES)
 }
 
 // Pass is one full adoption sweep: group instance routes by (App, Channel),
@@ -532,6 +570,12 @@ func adoptHost(ctx context.Context, reg *registry.Registry, s Store, optDir stri
 	m, err := ensureStaged(ctx, s, optDir, RouteAccount(rt), rt.App, ver, rt.Host)
 	if err != nil {
 		fmt.Printf("  %s: %v\n", rt.Host, err)
+		// A version this uid cannot write is the one staging failure a
+		// privileged pass would finish; everything else (bucket, signature,
+		// manifest) fails the same way as root. See OnStageBlocked.
+		if cfg.stageBlocked != nil && stageBlocked(err) {
+			cfg.stageBlocked(rt.Host, ver, err)
+		}
 		return
 	}
 
