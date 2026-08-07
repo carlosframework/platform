@@ -16,6 +16,11 @@ import (
 )
 
 func main() {
+	// Failure is reported through log.Fatal everywhere in this binary, so
+	// the logger is where the "this went wrong" colour goes — once, rather
+	// than at a few hundred call sites. Off unless stderr is a terminal, so
+	// journald and CI logs see exactly what they saw before.
+	log.SetOutput(newErrorWriter(os.Stderr))
 	if len(os.Args) < 2 {
 		usage(os.Stderr)
 		os.Exit(2)

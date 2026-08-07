@@ -179,7 +179,7 @@ func runAppsDelete(args []string) {
 
 	if mode == "signed-in" {
 		acct := apiAccount(acctRaw, acctIDRaw)
-		fmt.Fprintf(stdout, "using %s as %s\n", sess.console, sess.address)
+		printUsing(stdout, sess)
 		res, err := sess.trashApp(context.Background(), acct, app)
 		if err != nil {
 			log.Fatal(err)
@@ -268,9 +268,10 @@ func headlessTrash(ctx context.Context, store release.Store, pub ed25519.PublicK
 // back releases and channels but no routes — repeated at delete time as well
 // as restore time because nothing else in the terminal will say it twice.
 func printTrashed(app, restorableUntil string) {
-	fmt.Fprintf(stdout, "trashed %s — restorable until %s (carlos apps restore %s)\n", app, restorableUntil, app)
-	fmt.Fprintf(stdout, "restoring brings back its releases and channels, but NO routes — "+
-		"carlos add <host> to serve it again\n")
+	fmt.Fprintf(stdout, "%s %s — restorable until %s (carlos apps restore %s)\n",
+		colorFor(stdout).ok("trashed"), app, restorableUntil, app)
+	mutedf(stdout, "restoring brings back its releases and channels, but NO routes — "+
+		"carlos add <host> to serve it again")
 }
 
 func runAppsRestore(args []string) {
@@ -298,19 +299,19 @@ func runAppsRestore(args []string) {
 
 	if mode == "signed-in" {
 		acct := apiAccount(acctRaw, acctIDRaw)
-		fmt.Fprintf(stdout, "using %s as %s\n", sess.console, sess.address)
+		printUsing(stdout, sess)
 		res, err := sess.restoreApp(context.Background(), acct, app)
 		if err != nil {
 			log.Fatal(err)
 		}
-		fmt.Fprintf(stdout, "restored %s\n", app)
+		fmt.Fprintf(stdout, "%s %s\n", colorFor(stdout).ok("restored"), app)
 		if res.Note != "" {
 			// The server's own wording (handleAPIRestoreApp) — printed
 			// verbatim rather than reworded here, so the two modes cannot
 			// drift apart on what they tell someone about routing.
 			fmt.Fprintln(stdout, res.Note)
 		} else {
-			fmt.Fprintf(stdout, "%s has NO routes — carlos add <host> to serve it again\n", app)
+			mutedf(stdout, "%s has NO routes — carlos add <host> to serve it again\n", app)
 		}
 		return
 	}
@@ -325,9 +326,9 @@ func runAppsRestore(args []string) {
 	if err := release.RestoreApp(context.Background(), store, acctID, app); err != nil {
 		log.Fatalf("apps restore: %v", err)
 	}
-	fmt.Fprintf(stdout, "restored %s\n", app)
-	fmt.Fprintf(stdout, "%s is restored with its releases and channels intact, and with NO routes — "+
-		"carlos add <host> to serve it again\n", app)
+	fmt.Fprintf(stdout, "%s %s\n", colorFor(stdout).ok("restored"), app)
+	mutedf(stdout, "%s is restored with its releases and channels intact, and with NO routes — "+
+		"carlos add <host> to serve it again", app)
 }
 
 func runAppsCreate(args []string) {
@@ -365,12 +366,13 @@ func runAppsCreate(args []string) {
 			"unset the store env and run: carlos auth login -console <url>")
 	}
 	acct := apiAccount(acctRaw, acctIDRaw)
-	fmt.Fprintf(stdout, "using %s as %s\n", sess.console, sess.address)
+	printUsing(stdout, sess)
 	res, err := sess.createApp(context.Background(), acct, strings.TrimSpace(*app))
 	if err != nil {
 		log.Fatalf("apps create: %v", err)
 	}
-	fmt.Fprintf(stdout, "created app %s in account %s — it's yours\n", res.App, res.Account)
-	fmt.Fprintf(stdout, "  open: %s\n", res.URL)
+	c := colorFor(stdout)
+	fmt.Fprintf(stdout, "%s %s in account %s — it's yours\n", c.ok("created app"), res.App, res.Account)
+	fmt.Fprintf(stdout, "  open: %s\n", c.link(res.URL))
 	fmt.Fprintf(stdout, "  ship: carlos ship -account %s -app %s ...\n", res.Account, res.App)
 }
