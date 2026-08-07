@@ -1,18 +1,10 @@
 // carlos is the CARLOS platform binary: edge, host agent, and operator CLI
-// in one artifact, selected by subcommand.
+// in one artifact, selected by subcommand. The subcommands themselves live
+// in commands.go, which is both the dispatch table and the help text.
 package main
 
 import (
-	"fmt"
-	"io"
-	"log"
 	"os"
-
-	"github.com/carlosframework/platform/internal/edge"
-	"github.com/carlosframework/platform/internal/host"
-	"github.com/carlosframework/platform/internal/ops"
-	"github.com/carlosframework/platform/internal/version"
-	"github.com/carlosframework/platform/internal/vet"
 )
 
 func main() {
@@ -21,105 +13,10 @@ func main() {
 		os.Exit(2)
 	}
 	cmd, args := os.Args[1], os.Args[2:]
-	switch cmd {
-	// Asking for help is not an error: it prints on stdout and exits 0, so
-	// `carlos help | less` works. A bare `carlos` still fails (stderr, 2).
-	case "help", "-h", "--help":
-		usage(os.Stdout)
-	case "version":
-		fmt.Printf("carlos %s\n", version.Build)
-	case "edge":
-		edge.Run(args)
-	case "add":
-		runAdd(args)
-	case "remove":
-		runRemove(args)
-	case "route":
-		runRoute(args)
-	case "instances":
-		runInstances(args)
-	case "ship":
-		runShip(args)
-	case "promote":
-		runPromote(args)
-	case "channels":
-		runChannels(args)
-	case "rollback":
-		runRollback(args)
-	case "ledger":
-		RunLedger(args)
-	case "auth":
-		RunAuth(args)
-	case "accounts":
-		RunAccounts(args)
-	case "apps":
-		RunApps(args)
-	case "env":
-		RunEnv(args)
-	case "secrets":
-		RunSecrets(args)
-	case "release-keygen":
-		runKeygen(args)
-	case "ops":
-		ops.Run(args)
-	case "status":
-		RunStatus(args)
-	case "agent":
-		host.RunAgent(args)
-	case "bootstrap":
-		host.RunBootstrap(args)
-	case "adopt":
-		host.RunAdopt(args)
-	case "vet":
-		vet.Run(args)
-	case "canary":
-		log.Fatalf("not implemented: %s", cmd)
-	default:
+	c := lookup(cmd)
+	if c == nil {
 		usage(os.Stderr)
 		os.Exit(2)
 	}
-}
-
-// usage prints the top-level command list, grouped by the role you are in
-// when you type the command: shipping your own app, standing up and
-// administering a deployment, or the verbs a host runs on itself. The
-// one-liners here are deliberately thin — every command prints its own full
-// usage (bare, or with -h), and that is where the detail belongs. A flat
-// alphabetical list of every verb with every caveat inline was the previous
-// shape, and it read as a wall rather than as an offer of what to do next.
-func usage(w io.Writer) {
-	fmt.Fprintln(w, `usage: carlos <command> [flags]
-
-One binary, three roles. "carlos <command> -h" prints a command's own flags.
-
-Your apps — ship and run software on a CARLOS deployment
-  auth            log in, see who this terminal is, log out
-  apps            create | delete | restore an app name
-  ship            publish a release of an app
-  promote         move a version up the ladder: canary → edge → beta → stable
-  rollback        point a channel back at an earlier version
-  channels        show what each of an app's channels is serving
-  env             plain per-app config vars: set | unset | list
-  secrets         sealed per-app secrets: set | unset | list | genkey
-  instances       an app's instances: enable | create | list | delete
-  ledger          open ledgers: append | head | list | publish | blob | verify
-  vet             check a release against the platform contract
-
-Your deployment — stand up and administer boxes, routes and accounts
-  bootstrap       prepare a host: units, dirs, user
-  accounts        the tenancy primitive: create | list | migrate
-  add             route a hostname on this box to an app
-  remove          drop one of this box's routes
-  route           repoint a route's channel or config environment, grant or
-                   revoke a capability, hibernate it, change its backing
-  instances       with no sub-verb: list THIS box's registry routes
-  release-keygen  mint the root signing key, or a scoped signing key
-  status          -live: what every box last reported; -dry-run: leak check
-
-On the host — what systemd runs; rarely typed by hand
-  edge            the mesh front door (router)
-  agent           edge + activator + release adoption for this host
-  adopt           one release-adoption pass (the hourly timer's verb)
-  ops             box operations: litestream | restore-verify
-  version         print the build id`)
+	c.run(args)
 }
