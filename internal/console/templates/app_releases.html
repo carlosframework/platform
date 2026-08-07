@@ -85,7 +85,13 @@ never bakes.</p>
   </select>
   <button type="submit" class="btn-sm">Create canary</button>
 </form>
-<p class="small">Creates channel <code>canary/&lt;name&gt;</code> pointing at the chosen release — serving immediately, no bake. It gets its URL from a host that follows the channel: <code>carlos add -app {{.Detail.App}} -channel canary/&lt;name&gt; &lt;host&gt;</code>.</p>
+<p class="small">Creates channel <code>canary/&lt;name&gt;</code> pointing at the chosen release — serving immediately, no bake. It gets its URL from a host that follows the channel:</p>
+{{if .AttachEnable}}<pre><code>{{.AttachEnable}}
+{{.AttachCmd}}</code></pre>
+<p class="small">This app has no instances manifest yet, so the first line enables one under this account&#39;s platform subdomain. The host comes live on its box&#39;s next provision pass.</p>
+{{else}}<pre><code>{{.AttachCmd}}</code></pre>
+<p class="small">The host comes live on its box&#39;s next provision pass.</p>
+{{end}}
 {{end}}
 
 <h2>Releases</h2>

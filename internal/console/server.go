@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/domains"
+	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/status"
 )
@@ -363,6 +364,14 @@ type page struct {
 	Instances  *InstanceReport // app page: the app's self-report, nil when unpolled
 	Events     []Event         // app page: recent console actions, newest first
 	CanPromote bool            // a signing key is configured on this host
+
+	// App page: how a canary channel gets a URL, rendered as commands the
+	// reader can actually run from where they are reading. Computed
+	// server-side (attachCommands) because the host shape comes from the
+	// app's instances manifest. AttachEnable is non-empty only when
+	// instances are PROVEN off, so the copy leads with the enable step.
+	AttachCmd    string
+	AttachEnable string
 
 	// The account chrome every /a/{sqid}/… page carries.
 	Account  *Account  // the account being viewed
@@ -1406,6 +1415,14 @@ func (s *Server) handleAppReleases(w http.ResponseWriter, r *http.Request) {
 		p.FlashErr = "Could not list this app's releases."
 	}
 	p.Versions = versions
+	// The canary form's "how do I give this a URL" copy — this tab's data, not
+	// shared chrome: the canary form lives here and nowhere else. Bounded and
+	// best-effort like every other store read behind an app page: an unreadable
+	// manifest costs the concrete host shape, never the page.
+	mctx, mcancel := context.WithTimeout(r.Context(), instanceStoreTimeout)
+	domain, absent := s.instanceDomainFor(mctx, acct.Sqid, p.AppName)
+	mcancel()
+	p.AttachCmd, p.AttachEnable = attachCommands(p.AppName, "canary/<name>", domain, s.cfg.AppsDomain, acct.Sqid, absent)
 	s.render(w, http.StatusOK, "app_releases", p)
 }
 
@@ -2106,7 +2123,68 @@ func (s *Server) handleNewCanary(w http.ResponseWriter, r *http.Request) {
 		back("ok", "Created canary "+name+" — live at https://"+hosts[0]+" serving "+version+" (canaries never bake).")
 		return
 	}
-	back("ok", "Created canary "+name+" — "+channel+" serves "+version+" the moment a host follows it, no bake. Attach one: carlos add -app "+app+" -channel "+channel+" <host>.")
+	domain, absent := s.instanceDomainFor(ctx, acct.Sqid, app)
+	create, enable := attachCommands(app, channel, domain, s.cfg.AppsDomain, acct.Sqid, absent)
+	if enable != "" {
+		create = enable + " && " + create
+	}
+	back("ok", "Created canary "+name+" — "+channel+" serves "+version+" the moment a host follows it, no bake. Attach one: "+create)
+}
+
+// instanceDomainFor answers "where do this app's instance hosts live?" — the
+// app's instances-manifest domain when one exists, and whether its absence is
+// PROVEN. Both doors that tell a reader how to give a channel a URL ask this,
+// so both name the same command.
+//
+// The three-way answer is load-bearing: a manifest that merely could not be
+// READ is not "instances are off". The enable door writes guarded
+// (PutManifestIfMatch) and answers 409 over a standing manifest under another
+// domain, so telling someone to run `carlos instances enable` on the strength
+// of a transient bucket error sends them at a door that will refuse them.
+// Unreadable therefore renders the neutral form, never the enable step.
+func (s *Server) instanceDomainFor(ctx context.Context, sqid, app string) (domain string, absent bool) {
+	m, err := provision.GetManifest(ctx, s.cfg.Releases, sqid, app)
+	switch {
+	case err == nil:
+		return m.Domain, false
+	case errors.Is(err, os.ErrNotExist):
+		return "", true
+	default:
+		log.Printf("console: instances manifest %s/%s: %v", sqid, app, err)
+		return "", false
+	}
+}
+
+// attachCommands renders the "give this channel a URL" advice for one app:
+// the create command, plus the enable command that has to precede it when
+// instances are proven off ("" otherwise).
+//
+// It names `carlos instances create`, deliberately NOT `carlos add`. Both
+// place a route, but `carlos add` opens THIS box's registry on local disk
+// (cli.go's defaultRegistry) — it cannot be run from wherever a dashboard is
+// being read, and an operator who followed that hint from a browser landed on
+// a box-local verb that could not work for them (2026-08-07). The API-backed
+// path is the one a login credential can drive: spec §12a, and the record it
+// writes materializes as a route on the box's next provision pass, carrying
+// this channel through (provision.Reconcile's mint).
+func attachCommands(app, channel, domain, appsDomain, sqid string, absent bool) (create, enable string) {
+	// An instance host is exactly one label under the manifest's domain
+	// (provision.ValidHost), so the placeholder stands in for the label only.
+	host := "<host>"
+	switch {
+	case domain != "":
+		host = "<name>." + domain
+	case absent && appsDomain != "":
+		// Not enabled yet: the member-facing enable door pins the manifest to
+		// the account's own platform subdomain (§12a), so that is where the
+		// host will have to live once they run it.
+		host = "<name>." + sqid + "." + appsDomain
+	}
+	create = "carlos instances create -app " + app + " -host " + host + " -channel " + channel
+	if absent {
+		enable = "carlos instances enable -app " + app
+	}
+	return create, enable
 }
 
 // handleRetireCanary removes a canary's channel pointer. Shipped releases

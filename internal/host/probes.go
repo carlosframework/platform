@@ -317,6 +317,6 @@ func readDiskFreeBytes() *int64 {
 	if st.Blocks == 0 {
 		return nil
 	}
-	freeBytes := int64(st.Bavail) * st.Bsize
+	freeBytes := int64(st.Bavail) * int64(st.Bsize)
 	return &freeBytes
 }

@@ -2,6 +2,23 @@
 // contract — it accepts -socket (unix) or -addr (TCP), or inherits a
 // systemd-activated listener (LISTEN_FDS, the carlos-app@.socket contract),
 // answers GET /healthz with "ok", and echoes its BUILD env everywhere else.
+//
+// It also accepts -db and ignores it. The two backends spawn a tenant
+// DIFFERENTLY: carlos-app@.service runs `live/<host> serve` with no flags
+// (the listener arrives as LISTEN_FDS), while the activator's ExecBackend
+// runs `live/<host> --socket <s> --db <path>` (backend_exec.go). An app that
+// declares only -socket/-addr therefore works unit-backed and dies instantly
+// exec-backed — Go's flag package rejects the unknown --db, prints usage and
+// exits before binding anything, so the activator waits out its 30s health
+// timeout on a socket that will never appear and the edge serves "instance
+// is waking; retry shortly" forever.
+//
+// That is exactly what happened on a live deployment: an instance
+// provisioned through `carlos instances create` could not boot, because this
+// tenant — the one the e2e suite treats as the reference app — only ever met
+// the unit-backed half of the contract it claims to honour. echoapp keeps no
+// state, so the flag is accepted and discarded; the point is to be spawnable
+// by BOTH backends.
 package main
 
 import (
@@ -16,6 +33,10 @@ import (
 func main() {
 	socket := flag.String("socket", "", "unix socket to listen on")
 	addr := flag.String("addr", "", "TCP host:port to listen on")
+	// Accepted and ignored: the activator always passes it (every route the
+	// provisioning pass mints carries a DBPath), and a tenant that cannot
+	// PARSE it never reaches its listener. echoapp keeps no state.
+	_ = flag.String("db", "", "instance database path (accepted, unused: echoapp is stateless)")
 	flag.Parse()
 
 	mux := http.NewServeMux()
