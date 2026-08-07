@@ -1238,6 +1238,58 @@ func (s *Store) MoveApp(app string, from, to int64) error {
 	return tx.Commit()
 }
 
+// RenameAppIn renames an app that has never deployed. The CALLER holds the
+// wider refusals — nothing under the app's bucket prefix, no registry route
+// wearing the name — because an app name is a literal key segment in both,
+// and this database is the only store a rename may touch. Here the refusals
+// are this database's own:
+//
+//   - The new name must be free in this account, live or trashed — a trashed
+//     row still owns its name until purged, exactly as CreateAppIn treats it.
+//   - Neither name may appear in the legacy owners table. Those grants are
+//     keyed by bare name across ALL accounts, so rewriting them could hand
+//     one account's grant to another, and renaming ONTO one would let the new
+//     name inherit a grant nobody issued it. Claim-proof stays claim-proof.
+//
+// Audit history follows the app: its story belongs to the app, not to a name
+// that no longer resolves. The rename itself is the caller's audit line.
+func (s *Store) RenameAppIn(accountID int64, from, to string) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var legacy int
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM owners WHERE app IN (?, ?)`, from, to).Scan(&legacy); err != nil {
+		return err
+	}
+	if legacy > 0 {
+		return fmt.Errorf("console: %q or %q carries a legacy owner grant — renaming across it is an operator act", from, to)
+	}
+	var taken int
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM apps WHERE account_id = ? AND app = ?`, accountID, to).Scan(&taken); err != nil {
+		return err
+	}
+	if taken > 0 {
+		return fmt.Errorf("console: this account already has an app (or a trashed app) named %q", to)
+	}
+	res, err := tx.Exec(`UPDATE apps SET app = ? WHERE account_id = ? AND app = ? AND deleted_at IS NULL`,
+		to, accountID, from)
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err != nil {
+		return err
+	} else if n == 0 {
+		return fmt.Errorf("console: this account does not claim %q", from)
+	}
+	if _, err := tx.Exec(`UPDATE audit SET app = ? WHERE account_id = ? AND app = ?`,
+		to, accountID, from); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 // HasApp reports whether an app name is claimed in the apps table.
 func (s *Store) HasApp(app string) (bool, error) {
 	var n int

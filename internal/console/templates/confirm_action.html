@@ -1,0 +1,23 @@
+{{define "confirm_action"}}{{template "top" .}}
+<div class="pagehead">
+  <p class="eyebrow">Confirm · {{.AppName}}</p>
+  <h1>{{.Confirm.Title}}</h1>
+</div>
+<div class="confirm-card">
+  {{range .Confirm.Lines}}<p>{{.}}</p>{{end}}
+  {{if .Confirm.Warn}}<p class="error">{{.Confirm.Warn}}</p>{{end}}
+  <form method="post" action="{{.Confirm.Action}}">
+    {{range .Confirm.Fields}}<input type="hidden" name="{{index . 0}}" value="{{index . 1}}">{{end}}
+    <input type="hidden" name="confirmed" value="1">
+    {{if .Confirm.CheckboxName}}
+    <p><label class="small"><input type="checkbox" name="{{.Confirm.CheckboxName}}" value="1"{{if .Confirm.CheckboxChecked}} checked{{end}}>
+      {{.Confirm.CheckboxLabel}}</label></p>
+    {{end}}
+    <div class="actions">
+      <button type="submit"{{if .Confirm.Danger}} class="btn-danger"{{end}}>{{.Confirm.Button}}</button>
+      <a href="{{.Confirm.CancelURL}}">Cancel</a>
+    </div>
+  </form>
+  {{if .Confirm.Note}}<p class="small confirm-note">{{.Confirm.Note}}</p>{{end}}
+</div>
+{{template "bottom" .}}{{end}}

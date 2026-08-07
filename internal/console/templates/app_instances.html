@@ -3,10 +3,39 @@
 {{if .FlashErr}}<p class="banner error">{{.FlashErr}}</p>{{end}}
 {{template "appnav" .}}
 
-{{if and .Instances .Instances.Reporting}}
 <h2>Instances</h2>
-<p class="small">This app reports {{len .Instances.Instances}} internal instance{{if ne (len .Instances.Instances) 1}}s{{end}} (via <code>/.carlos/instances</code> on <code>{{.Instances.Host}}</code>).</p>
-{{if .Instances.Instances}}
+{{if .InstanceRows}}
+<div class="tablewrap">
+<table class="instances">
+  <tr><th>Instance</th><th>Channel</th><th>Running</th><th>Status</th><th>CPU</th><th>Memory</th></tr>
+  {{range .InstanceRows}}
+  <tr>
+    <td><a href="https://{{.Host}}">{{.Host}}</a><span class="small"> · {{.Kind}}</span></td>
+    <td><code>{{.Channel}}</code></td>
+    <td>{{if .Version}}<code>{{.Version}}</code>{{else}}<span title="the host has not reported an adopted release yet">—</span>{{end}}</td>
+    <td>{{if and .Hibernate (not .Metrics.Reporting)}}asleep{{else}}{{.Status}}{{end}}</td>
+    {{if .Metrics.Reporting}}
+    <td><span class="cell-value">{{pct .Metrics.CPUFrac}}</span>{{if .Metrics.SparkCPU}}<svg class="cellspark" viewBox="0 0 240 40" preserveAspectRatio="none"><polyline fill="none" stroke="currentColor" points="{{.Metrics.SparkCPU}}"/></svg>{{end}}</td>
+    <td><span class="cell-value">{{bytesOrDash .Metrics.MemBytes}}</span>{{if .Metrics.SparkMem}}<svg class="cellspark" viewBox="0 0 240 40" preserveAspectRatio="none"><polyline fill="none" stroke="currentColor" points="{{.Metrics.SparkMem}}"/></svg>{{end}}</td>
+    {{else}}
+    <td colspan="2"><span class="small">{{if .Hibernate}}asleep — no recent readings{{else}}no per-instance readings{{end}}</span></td>
+    {{end}}
+  </tr>
+  {{end}}
+</table>
+</div>
+<p class="small">Running is the release each host reports it has adopted;
+sparklines cover the last 48 hours. The memory line is drawn against that
+instance's own peak.</p>
+{{else}}
+<p class="small">No instances yet — a host appears here when a route wires it
+to this app: <code>carlos add -app {{.Detail.App}} &lt;host&gt;</code>.</p>
+{{end}}
+
+{{if and .Instances .Instances.Reporting .Instances.Instances}}
+<h2>Inside the app</h2>
+<p class="small">This app manages its own internal instances, and reports
+{{len .Instances.Instances}} (via <code>/.carlos/instances</code> on <code>{{.Instances.Host}}</code>).</p>
 <div class="tablewrap">
 <table>
   <tr><th>Slug</th><th>Status</th><th>Region</th><th>Detail</th></tr>
@@ -20,40 +49,5 @@
   {{end}}
 </table>
 </div>
-{{end}}
-{{end}}
-
-{{if .AppMetrics}}
-<h2>Resources</h2>
-<p class="small">CPU and memory for each of this app&#39;s instances, measured on the box it runs on. Sparklines cover the last 48 hours; the memory line is drawn against that instance&#39;s own peak, and the number beside it is the current figure.</p>
-{{range .AppMetrics}}
-{{if .Reporting}}
-<p class="small"><code>{{.Host}}</code></p>
-<section class="tiles" aria-label="{{.Host}} resources">
-  <div class="tile">
-    <h2>CPU</h2>
-    <p class="tile-value">{{pct .CPUFrac}}</p>
-    <svg viewBox="0 0 240 40"><polyline fill="none" stroke="currentColor" points="{{.SparkCPU}}"/></svg>
-  </div>
-  <div class="tile">
-    <h2>Memory</h2>
-    <p class="tile-value">{{bytesOrDash .MemBytes}}</p>
-    <svg viewBox="0 0 240 40"><polyline fill="none" stroke="currentColor" points="{{.SparkMem}}"/></svg>
-  </div>
-</section>
-{{else}}
-{{if .Hibernate}}
-<p class="small"><code>{{.Host}}</code> — asleep — no recent readings</p>
-{{else}}
-<p class="small"><code>{{.Host}}</code> — no per-instance readings</p>
-{{end}}
-{{end}}
-{{end}}
-{{end}}
-
-{{if and (or (not .Instances) (not .Instances.Reporting)) (not .AppMetrics)}}
-<p class="small">Nothing to show yet — instances appear when the app serves
-<code>/.carlos/instances</code>, and resource readings when it runs on a
-reporting box.</p>
 {{end}}
 {{template "bottom" .}}{{end}}

@@ -96,6 +96,17 @@ const (
 		`<path d="M5 22h14"/><path d="M5 2h14"/>` +
 		`<path d="M17 22v-4.172a2 2 0 0 0-.586-1.414L12 12l-4.414 4.414A2 2 0 0 0 7 17.828V22"/>` +
 		`<path d="M7 2v4.172a2 2 0 0 0 .586 1.414L12 12l4.414-4.414A2 2 0 0 0 17 6.172V2"/></svg>`
+
+	// A pointer that arrived by hotfix — the ladder was bypassed, and the
+	// badge is permanent (Lucide: zap).
+	iconZap template.HTML = iconOpen +
+		`<path d="M4 14a1 1 0 0 1-.78-1.63l9.9-10.2a.5.5 0 0 1 .86.46l-1.92 6.02A1 1 0 0 0 13 10h7a1 1 0 0 1 .78 1.63l-9.9 10.2a.5.5 0 0 1-.86-.46l1.92-6.02A1 1 0 0 0 11 14z"/></svg>`
+
+	// A pointer whose bake window was waived — fast-tracked, badge equally
+	// permanent (Lucide: fast-forward).
+	iconFastForward template.HTML = iconOpen +
+		`<polygon points="13 19 22 12 13 5 13 19"/>` +
+		`<polygon points="2 19 11 12 2 5 2 19"/></svg>`
 )
 
 // icons maps each Lucide slug to its vendored markup. Slugs are the Lucide
@@ -107,6 +118,8 @@ var icons = map[string]template.HTML{
 	"arrow-down":     iconArrowDown,
 	"flask-conical":  iconFlask,
 	"triangle-alert": iconTriangleAlert,
+	"zap":            iconZap,
+	"fast-forward":   iconFastForward,
 	"layers":         iconLayers,
 	"hourglass":      iconHourglass,
 }
