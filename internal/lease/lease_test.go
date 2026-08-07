@@ -19,7 +19,6 @@ import (
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
-	awsconfig "github.com/aws/aws-sdk-go-v2/config"
 	awss3 "github.com/aws/aws-sdk-go-v2/service/s3"
 	s3types "github.com/aws/aws-sdk-go-v2/service/s3/types"
 
@@ -65,13 +64,18 @@ func seedDB(t *testing.T, path string) {
 	}
 }
 
+// s3Client is the verification client the live tests list and clean up with.
+// It deliberately goes through the package's OWN constructor rather than
+// building its own: a helper that dialled stock AWS while the code under test
+// honoured CARLOS_S3_ENDPOINT would fail every assertion against a compatible
+// store and strand the objects it was meant to delete.
 func s3Client(t *testing.T, region string) *awss3.Client {
 	t.Helper()
-	cfg, err := awsconfig.LoadDefaultConfig(context.Background(), awsconfig.WithRegion(region))
+	client, _, err := newLeaserClient(context.Background(), region)
 	if err != nil {
 		t.Fatalf("aws config: %v", err)
 	}
-	return awss3.NewFromConfig(cfg)
+	return client
 }
 
 func listKeys(t *testing.T, bucket, prefix, region string) []string {
