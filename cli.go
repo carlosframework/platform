@@ -21,7 +21,6 @@ import (
 	"regexp"
 	"sort"
 	"strings"
-	"text/tabwriter"
 	"time"
 
 	"github.com/carlosframework/platform/internal/appconfig"
@@ -159,7 +158,7 @@ func runAdd(args []string) {
 	}); err != nil {
 		log.Fatal(err)
 	}
-	fmt.Printf("added %s\n", host)
+	fmt.Printf("%s %s\n", colorFor(os.Stdout).ok("added"), host)
 }
 
 func runRemove(args []string) {
@@ -177,7 +176,7 @@ func runRemove(args []string) {
 	if err := r.Delete(fs.Arg(0)); err != nil {
 		log.Fatal(err)
 	}
-	fmt.Printf("removed %s\n", fs.Arg(0))
+	fmt.Printf("%s %s\n", colorFor(os.Stdout).ok("removed"), fs.Arg(0))
 }
 
 func runInstances(args []string) {
@@ -213,7 +212,7 @@ func runInstances(args []string) {
 	if err != nil {
 		log.Fatal(err)
 	}
-	w := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
+	w := newTable(os.Stdout)
 	fmt.Fprintln(w, "HOST\tAPP\tKIND\tCHANNEL\tSTATUS\tVERSION\tHIB\tBACKING")
 	for _, t := range routes {
 		hib := ""
@@ -570,7 +569,7 @@ func runRoute(args []string) {
 				// applied structurally below for every candidate, not just
 				// here — so this exclusion is belt-and-braces for those, but
 				// load-bearing for a plain Platform apex.)
-				fmt.Printf("%s: skipped — platform-minted route; use -host %s to change it explicitly\n", rt.Host, rt.Host)
+				warnf(os.Stdout, "%s: skipped — platform-minted route; use -host %s to change it explicitly\n", rt.Host, rt.Host)
 				continue
 			}
 			candidates = append(candidates, rt)
@@ -823,7 +822,8 @@ func runRoute(args []string) {
 		for _, msg := range refusals {
 			fmt.Fprintln(os.Stderr, msg)
 		}
-		fmt.Fprintf(os.Stderr, "route: %d of %d route(s) refused — nothing written\n", len(refusals), len(candidates))
+		fmt.Fprintf(os.Stderr, "%s %d of %d route(s) refused — nothing written\n",
+			colorFor(os.Stderr).bad("route:"), len(refusals), len(candidates))
 		os.Exit(1)
 	}
 
@@ -868,7 +868,7 @@ func runRoute(args []string) {
 
 	prefix := ""
 	if *dryRun {
-		prefix = "(dry run) "
+		prefix = colorFor(os.Stdout).warn("(dry run)") + " "
 	}
 	envLabel := func(e string) string {
 		if e == "" {
@@ -886,7 +886,7 @@ func runRoute(args []string) {
 		if chanVerdicts != nil {
 			v := chanVerdicts[i]
 			if v.kind == vNoop {
-				fmt.Printf("%s: already following %s — nothing to do\n", v.rt.Host, *channel)
+				mutedf(os.Stdout, "%s: already following %s — nothing to do\n", v.rt.Host, *channel)
 			} else {
 				fmt.Printf("%s%s: %s -> %s (%s)\n", prefix, v.rt.Host, v.from, *channel, v.note)
 			}
@@ -894,14 +894,14 @@ func runRoute(args []string) {
 		if envVerdicts != nil {
 			v := envVerdicts[i]
 			if v.kind == eNoop {
-				fmt.Printf("%s: environment already %s — nothing to do\n", v.rt.Host, envLabel(resolvedEnv))
+				mutedf(os.Stdout, "%s: environment already %s — nothing to do\n", v.rt.Host, envLabel(resolvedEnv))
 			} else {
 				fmt.Printf("%s%s: environment %s -> %s\n", prefix, v.rt.Host, envLabel(v.from), envLabel(resolvedEnv))
 			}
 		}
 		if *tunnel != "" && i == 0 {
 			if tunnelNoop {
-				fmt.Printf("%s: tunnel already %s — nothing to do\n", candidates[0].Host, tunnelLabel(resolvedTunnel))
+				mutedf(os.Stdout, "%s: tunnel already %s — nothing to do\n", candidates[0].Host, tunnelLabel(resolvedTunnel))
 			} else {
 				fmt.Printf("%s%s: tunnel %s -> %s\n", prefix, candidates[0].Host, tunnelLabel(tunnelFrom), tunnelLabel(resolvedTunnel))
 			}
@@ -954,7 +954,7 @@ func runRouteGrant(r *registry.Registry, rt registry.Route, grantTok, revokeTok 
 
 	prefix := ""
 	if dryRun {
-		prefix = "(dry run) "
+		prefix = colorFor(os.Stdout).warn("(dry run)") + " "
 	}
 	var next string
 	if granting {
@@ -969,7 +969,7 @@ func runRouteGrant(r *registry.Registry, rt registry.Route, grantTok, revokeTok 
 			log.Fatalf("route: %s: %v", rt.Host, err)
 		}
 		if cur.Has(tok) {
-			fmt.Printf("%s: %s already granted — nothing to do\n", rt.Host, tok)
+			mutedf(os.Stdout, "%s: %s already granted — nothing to do\n", rt.Host, tok)
 			return
 		}
 	} else {
@@ -979,7 +979,7 @@ func runRouteGrant(r *registry.Registry, rt registry.Route, grantTok, revokeTok 
 		if !cur.Has(tok) {
 			// A quiet success: the caller's goal is "not granted", not "I
 			// removed something".
-			fmt.Printf("%s: %s was not granted — nothing to revoke\n", rt.Host, tok)
+			mutedf(os.Stdout, "%s: %s was not granted — nothing to revoke\n", rt.Host, tok)
 			return
 		}
 	}
@@ -1102,10 +1102,10 @@ func runRouteHibernate(r *registry.Registry, rt registry.Route, on, dryRun bool)
 	}
 	prefix := ""
 	if dryRun {
-		prefix = "(dry run) "
+		prefix = colorFor(os.Stdout).warn("(dry run)") + " "
 	}
 	if rt.Hibernate == on {
-		fmt.Printf("%s: hibernate already %v — nothing to do\n", rt.Host, on)
+		mutedf(os.Stdout, "%s: hibernate already %v — nothing to do\n", rt.Host, on)
 		return
 	}
 	if !dryRun {
@@ -1147,10 +1147,10 @@ func runRouteBacking(r *registry.Registry, rt registry.Route, backing string, dr
 	}
 	prefix := ""
 	if dryRun {
-		prefix = "(dry run) "
+		prefix = colorFor(os.Stdout).warn("(dry run)") + " "
 	}
 	if rt.Backing == backing {
-		fmt.Printf("%s: backing already %s — nothing to do\n", rt.Host, backingWord(backing))
+		mutedf(os.Stdout, "%s: backing already %s — nothing to do\n", rt.Host, backingWord(backing))
 		return
 	}
 	if !dryRun {
@@ -1524,7 +1524,7 @@ func runShip(args []string) {
 	if err := release.Ship(context.Background(), openStore(), acctOf(), m, files); err != nil {
 		log.Fatal(err)
 	}
-	fmt.Fprintf(stdout, "shipped %s %s (%d artifacts)\n", *app, *ver, len(files))
+	fmt.Fprintf(stdout, "%s %s %s (%d artifacts)\n", colorFor(stdout).ok("shipped"), *app, *ver, len(files))
 }
 
 // readCapabilities is the ship-time declaration surface: a file holding
@@ -1644,15 +1644,15 @@ func runShipAPI(sess *apiSession, acct apiAcct, fs *flag.FlagSet, app, ver, kind
 		}
 	}
 
-	fmt.Fprintf(stdout, "using %s as %s\n", sess.console, sess.address)
+	printUsing(stdout, sess)
 	res, err := sess.ship(context.Background(), acct, app, ver, kind, files, capsSet)
 	if err != nil {
 		return err
 	}
 	if res.NoOp {
-		fmt.Fprintf(stdout, "already shipped %s %s — identical content, nothing to do\n", app, ver)
+		mutedf(stdout, "already shipped %s %s — identical content, nothing to do\n", app, ver)
 	} else {
-		fmt.Fprintf(stdout, "shipped %s %s\n", app, ver)
+		fmt.Fprintf(stdout, "%s %s %s\n", colorFor(stdout).ok("shipped"), app, ver)
 	}
 	return nil
 }
@@ -1689,15 +1689,15 @@ func runPromote(args []string) {
 			log.Fatal("hotfix is an operator act — use the direct path (CARLOS_DEPLOYMENT_BUCKET) or the console")
 		}
 		acct := apiAccount(acctRaw, acctIDRaw)
-		fmt.Fprintf(stdout, "using %s as %s\n", sess.console, sess.address)
+		printUsing(stdout, sess)
 		res, err := sess.promote(context.Background(), acct, *app, version, channel)
 		if err != nil {
 			log.Fatal(err)
 		}
 		if res.NoOp {
-			fmt.Fprintf(stdout, "%s %s is already on %s — nothing to do\n", *app, version, channel)
+			mutedf(stdout, "%s %s is already on %s — nothing to do\n", *app, version, channel)
 		} else {
-			fmt.Fprintf(stdout, "promoted %s %s -> %s\n", *app, version, channel)
+			fmt.Fprintf(stdout, "%s %s %s -> %s\n", colorFor(stdout).ok("promoted"), *app, version, channel)
 		}
 		return
 	}
@@ -1710,11 +1710,13 @@ func runPromote(args []string) {
 	}
 	switch {
 	case res.NoOp:
-		fmt.Fprintf(stdout, "%s %s is already on %s — nothing to do\n", *app, version, channel)
+		mutedf(stdout, "%s %s is already on %s — nothing to do\n", *app, version, channel)
 	case res.Hotfix:
-		fmt.Fprintf(stdout, "promoted %s %s -> %s (HOTFIX: ladder bypassed, recorded)\n", *app, version, channel)
+		c := colorFor(stdout)
+		fmt.Fprintf(stdout, "%s %s %s -> %s %s\n", c.ok("promoted"), *app, version, channel,
+			c.warn("(HOTFIX: ladder bypassed, recorded)"))
 	default:
-		fmt.Fprintf(stdout, "promoted %s %s -> %s\n", *app, version, channel)
+		fmt.Fprintf(stdout, "%s %s %s -> %s\n", colorFor(stdout).ok("promoted"), *app, version, channel)
 	}
 }
 
@@ -1747,12 +1749,12 @@ func runChannels(args []string) {
 	}
 	if sess != nil {
 		acct := apiAccount(acctRaw, acctIDRaw)
-		fmt.Fprintf(stdout, "using %s as %s\n", sess.console, sess.address)
+		printUsing(stdout, sess)
 		chans, err := sess.channels(context.Background(), acct, *app)
 		if err != nil {
 			log.Fatal(err)
 		}
-		w := tabwriter.NewWriter(stdout, 0, 4, 2, ' ', 0)
+		w := newTable(stdout)
 		fmt.Fprintln(w, "CHANNEL\tVERSION\tPROMOTED")
 		for _, ch := range chans {
 			if ch.Err != "" {
@@ -1773,7 +1775,7 @@ func runChannels(args []string) {
 		log.Fatal(err)
 	}
 	pub := publicKey()
-	w := tabwriter.NewWriter(stdout, 0, 4, 2, ' ', 0)
+	w := newTable(stdout)
 	fmt.Fprintln(w, "CHANNEL\tVERSION\tPROMOTED")
 	for _, k := range keys {
 		name := strings.TrimSuffix(strings.TrimPrefix(k, prefix), ".json")
@@ -1803,18 +1805,18 @@ func runRollback(args []string) {
 	}
 	if sess != nil {
 		acct := apiAccount(acctRaw, acctIDRaw)
-		fmt.Fprintf(stdout, "using %s as %s\n", sess.console, sess.address)
+		printUsing(stdout, sess)
 		if err := sess.rollback(context.Background(), acct, *app, fs.Arg(0)); err != nil {
 			log.Fatal(err)
 		}
-		fmt.Fprintf(stdout, "rolled back %s %s\n", *app, fs.Arg(0))
+		fmt.Fprintf(stdout, "%s %s %s\n", colorFor(stdout).ok("rolled back"), *app, fs.Arg(0))
 		return
 	}
 
 	if err := releaseSigner().Rollback(context.Background(), openStore(), acctOf(), *app, fs.Arg(0)); err != nil {
 		log.Fatal(err)
 	}
-	fmt.Fprintf(stdout, "rolled back %s %s\n", *app, fs.Arg(0))
+	fmt.Fprintf(stdout, "%s %s %s\n", colorFor(stdout).ok("rolled back"), *app, fs.Arg(0))
 }
 
 // ledgerUsage lists every `carlos ledger` sub-verb — printed for a bare
@@ -1959,12 +1961,12 @@ func runLedgerAppend(args []string) {
 	}
 
 	sess := ledgerAPISession(*consoleFlag)
-	fmt.Fprintf(stdout, "using %s as %s\n", sess.console, sess.address)
+	printUsing(stdout, sess)
 	a, err := sess.ledgerAppend(context.Background(), apiAccount(acctRaw, acctIDRaw), *app, name, json.RawMessage(raw))
 	if err != nil {
 		log.Fatal(err)
 	}
-	fmt.Fprintf(stdout, "appended to %s: entry #%d (sha %s)\n", name, a.Count, a.SHA256[:12])
+	fmt.Fprintf(stdout, "%s %s: entry #%d (sha %s)\n", colorFor(stdout).ok("appended to"), name, a.Count, a.SHA256[:12])
 }
 
 // runLedgerHead prints HEAD.json verbatim — no "using ... as ..." banner
@@ -2008,7 +2010,7 @@ func runLedgerList(args []string) {
 	}
 
 	sess := ledgerAPISession(*consoleFlag)
-	fmt.Fprintf(stdout, "using %s as %s\n", sess.console, sess.address)
+	printUsing(stdout, sess)
 	body, err := sess.ledgerList(context.Background(), apiAccount(acctRaw, acctIDRaw), *app)
 	if err != nil {
 		log.Fatal(err)
@@ -2023,7 +2025,7 @@ func runLedgerList(args []string) {
 
 	switch {
 	case res.Manifest == nil:
-		fmt.Fprintln(stdout, "not published — nothing is public for this app yet")
+		mutedf(stdout, "not published — nothing is public for this app yet")
 	case res.Manifest.Public:
 		title := res.Manifest.Title
 		if title == "" {
@@ -2031,13 +2033,13 @@ func runLedgerList(args []string) {
 		}
 		fmt.Fprintf(stdout, "published %q: %s\n", title, strings.Join(res.Manifest.Ledgers, ", "))
 	default:
-		fmt.Fprintln(stdout, "unpublished (public=false)")
+		mutedf(stdout, "unpublished (public=false)")
 	}
 	if len(res.Ledgers) == 0 {
-		fmt.Fprintln(stdout, "no ledgers yet")
+		mutedf(stdout, "no ledgers yet")
 		return
 	}
-	w := tabwriter.NewWriter(stdout, 0, 4, 2, ' ', 0)
+	w := newTable(stdout)
 	fmt.Fprintln(w, "LEDGER")
 	for _, n := range res.Ledgers {
 		fmt.Fprintln(w, n)
@@ -2064,7 +2066,7 @@ func runLedgerPublish(args []string) {
 	}
 
 	sess := ledgerAPISession(*consoleFlag)
-	fmt.Fprintf(stdout, "using %s as %s\n", sess.console, sess.address)
+	printUsing(stdout, sess)
 	m := ledger.Manifest{Public: *public, Ledgers: names, Title: *title}
 	got, err := sess.ledgerPublish(context.Background(), apiAccount(acctRaw, acctIDRaw), *app, m)
 	if err != nil {
@@ -2103,7 +2105,7 @@ func runLedgerBlob(args []string) {
 	files := fs.Args()[1:]
 
 	sess := ledgerAPISession(*consoleFlag)
-	fmt.Fprintf(stdout, "using %s as %s\n", sess.console, sess.address)
+	printUsing(stdout, sess)
 	for _, path := range files {
 		data, err := os.ReadFile(path)
 		if err != nil {
@@ -2147,7 +2149,7 @@ func runLedgerVerify(args []string) {
 	if err != nil {
 		log.Fatal(err)
 	}
-	fmt.Fprintf(stdout, "verified: %d entries, head %s\n", res.Count, res.HeadSHA256[:12])
+	fmt.Fprintf(stdout, "%s %d entries, head %s\n", colorFor(stdout).ok("verified:"), res.Count, res.HeadSHA256[:12])
 }
 
 // defaultGrantTTL is how long a scoped key lives when the operator does not

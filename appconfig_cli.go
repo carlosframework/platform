@@ -12,7 +12,6 @@ import (
 	"os"
 	"sort"
 	"strings"
-	"text/tabwriter"
 
 	"github.com/carlosframework/platform/internal/appconfig"
 	"github.com/carlosframework/platform/internal/release"
@@ -211,7 +210,7 @@ func runEnvSet(args []string) {
 		log.Fatal(err)
 	}
 	if sess != nil {
-		fmt.Fprintf(os.Stdout, "using %s as %s\n", sess.console, sess.address)
+		printUsing(os.Stdout, sess)
 		set := make(map[string]appconfig.Var, len(kv))
 		for k, v := range kv {
 			set[k] = appconfig.Var{Kind: "env", Value: v}
@@ -220,14 +219,14 @@ func runEnvSet(args []string) {
 			apiConfigApply{Environment: *environment, Set: set}); err != nil {
 			log.Fatal(err)
 		}
-		fmt.Printf("set %d env var(s) for %s (%s)\n", len(kv), *app, bundleLabel(*environment))
+		fmt.Printf("%s %d env var(s) for %s (%s)\n", colorFor(os.Stdout).ok("set"), len(kv), *app, bundleLabel(*environment))
 		return
 	}
 
 	if err := saveEnvVars(context.Background(), openStore(), acctOf(), *app, *environment, kv); err != nil {
 		log.Fatal(err)
 	}
-	fmt.Printf("set %d env var(s) for %s (%s)\n", len(kv), *app, bundleLabel(*environment))
+	fmt.Printf("%s %d env var(s) for %s (%s)\n", colorFor(os.Stdout).ok("set"), len(kv), *app, bundleLabel(*environment))
 }
 
 func runEnvUnset(args []string) {
@@ -247,13 +246,13 @@ func runEnvUnset(args []string) {
 		log.Fatal(err)
 	}
 	if sess != nil {
-		fmt.Fprintf(os.Stdout, "using %s as %s\n", sess.console, sess.address)
+		printUsing(os.Stdout, sess)
 		removed, err := sess.configApply(context.Background(), apiAccount(acctRaw, acctIDRaw), *app,
 			apiConfigApply{Environment: *environment, Unset: fs.Args()})
 		if err != nil {
 			log.Fatal(err)
 		}
-		fmt.Printf("unset %d of %d var(s) for %s (%s)\n", removed, fs.NArg(), *app, bundleLabel(*environment))
+		fmt.Printf("%s %d of %d var(s) for %s (%s)\n", colorFor(os.Stdout).ok("unset"), removed, fs.NArg(), *app, bundleLabel(*environment))
 		return
 	}
 
@@ -261,7 +260,7 @@ func runEnvUnset(args []string) {
 	if err != nil {
 		log.Fatal(err)
 	}
-	fmt.Printf("unset %d of %d var(s) for %s (%s)\n", removed, fs.NArg(), *app, bundleLabel(*environment))
+	fmt.Printf("%s %d of %d var(s) for %s (%s)\n", colorFor(os.Stdout).ok("unset"), removed, fs.NArg(), *app, bundleLabel(*environment))
 }
 
 func runEnvList(args []string) {
@@ -281,7 +280,7 @@ func runEnvList(args []string) {
 		log.Fatal(err)
 	}
 	if sess != nil {
-		fmt.Fprintf(os.Stdout, "using %s as %s\n", sess.console, sess.address)
+		printUsing(os.Stdout, sess)
 		cfg, err := sess.configGet(context.Background(), apiAccount(acctRaw, acctIDRaw), *app, *environment)
 		if err != nil {
 			log.Fatal(err)
@@ -323,7 +322,7 @@ func envVarsFromAPI(vars []apiConfigVar) map[string]string {
 // byte-identical between the direct and API branches of runEnvList, which
 // differ only in HOW they fetch execDelivery/vars.
 func printEnvList(app, environment, execDelivery string, vars map[string]string) {
-	fmt.Printf("%s (%s):\n", app, bundleLabel(environment))
+	fmt.Printf("%s\n", colorFor(os.Stdout).head(fmt.Sprintf("%s (%s):", app, bundleLabel(environment))))
 	// exec_delivery is app-level only and never printed for a named
 	// environment's listing, matching where it can ever actually be SET
 	// (runEnvExecDelivery refuses -environment before it reaches appconfig
@@ -336,7 +335,7 @@ func printEnvList(app, environment, execDelivery string, vars map[string]string)
 		keys = append(keys, k)
 	}
 	sort.Strings(keys)
-	w := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
+	w := newTable(os.Stdout)
 	fmt.Fprintln(w, "KEY\tVALUE")
 	for _, k := range keys {
 		fmt.Fprintf(w, "%s\t%s\n", k, vars[k])
@@ -389,7 +388,7 @@ func runEnvExecDelivery(args []string) {
 		log.Fatal(err)
 	}
 	if sess != nil {
-		fmt.Fprintf(os.Stdout, "using %s as %s\n", sess.console, sess.address)
+		printUsing(os.Stdout, sess)
 		// The wire vocabulary is "file"/"off", never "" — value is "" for
 		// the local SetExecDelivery convention (clearing the field), but
 		// the console's PUT decodes ExecDelivery as a pointer where nil
@@ -406,9 +405,9 @@ func runEnvExecDelivery(args []string) {
 		log.Fatal(err)
 	}
 	if value == "" {
-		fmt.Printf("exec-delivery off for %s\n", *app)
+		fmt.Printf("%s off for %s\n", colorFor(os.Stdout).ok("exec-delivery"), *app)
 	} else {
-		fmt.Printf("exec-delivery %s for %s\n", value, *app)
+		fmt.Printf("%s %s for %s\n", colorFor(os.Stdout).ok("exec-delivery"), value, *app)
 	}
 }
 
@@ -427,7 +426,7 @@ func runEnvEnvironments(args []string) {
 		log.Fatal(err)
 	}
 	if sess != nil {
-		fmt.Fprintf(os.Stdout, "using %s as %s\n", sess.console, sess.address)
+		printUsing(os.Stdout, sess)
 		cfg, err := sess.configGet(context.Background(), apiAccount(acctRaw, acctIDRaw), *app, "")
 		if err != nil {
 			log.Fatal(err)
@@ -477,16 +476,16 @@ func runEnvSync(args []string) {
 		log.Fatal(err)
 	}
 	if sess != nil {
-		fmt.Fprintf(os.Stdout, "using %s as %s\n", sess.console, sess.address)
+		printUsing(os.Stdout, sess)
 		if err := sess.configSync(context.Background(), apiAccount(acctRaw, acctIDRaw), *app); err != nil {
 			log.Fatal(err)
 		}
 	} else if err := appconfig.TouchGeneration(context.Background(), openStore(), acctOf(), *app); err != nil {
 		log.Fatal(err)
 	}
-	fmt.Printf("config sync requested for %s — exec-backed instances converge within seconds; "+
+	fmt.Printf("%s for %s — exec-backed instances converge within seconds; "+
 		"unit-backed routes within seconds where the box's carlos-adopt.path trigger is armed, "+
-		"else on the next hourly root pass\n", *app)
+		"else on the next hourly root pass\n", colorFor(os.Stdout).ok("config sync requested"), *app)
 }
 
 const secretsUsage = `usage: carlos secrets <command>
@@ -608,7 +607,7 @@ func runSecretsSet(args []string) {
 		log.Fatal(err)
 	}
 	if sess != nil {
-		fmt.Fprintf(os.Stdout, "using %s as %s\n", sess.console, sess.address)
+		printUsing(os.Stdout, sess)
 		pub := secretsPubKeyAPI(sess, apiAccount(acctRaw, acctIDRaw), *app)
 		set := make(map[string]appconfig.Var, len(kv))
 		for k, v := range kv {
@@ -622,7 +621,7 @@ func runSecretsSet(args []string) {
 			apiConfigApply{Environment: *environment, Set: set}); err != nil {
 			log.Fatal(err)
 		}
-		fmt.Printf("set %d secret(s) for %s (%s)\n", len(kv), *app, bundleLabel(*environment))
+		fmt.Printf("%s %d secret(s) for %s (%s)\n", colorFor(os.Stdout).ok("set"), len(kv), *app, bundleLabel(*environment))
 		return
 	}
 
@@ -638,7 +637,7 @@ func runSecretsSet(args []string) {
 	if err := saveSecrets(context.Background(), openStore(), acctOf(), *app, *environment, sealed); err != nil {
 		log.Fatal(err)
 	}
-	fmt.Printf("set %d secret(s) for %s (%s)\n", len(kv), *app, bundleLabel(*environment))
+	fmt.Printf("%s %d secret(s) for %s (%s)\n", colorFor(os.Stdout).ok("set"), len(kv), *app, bundleLabel(*environment))
 }
 
 func runSecretsUnset(args []string) {
@@ -658,13 +657,13 @@ func runSecretsUnset(args []string) {
 		log.Fatal(err)
 	}
 	if sess != nil {
-		fmt.Fprintf(os.Stdout, "using %s as %s\n", sess.console, sess.address)
+		printUsing(os.Stdout, sess)
 		removed, err := sess.configApply(context.Background(), apiAccount(acctRaw, acctIDRaw), *app,
 			apiConfigApply{Environment: *environment, Unset: fs.Args()})
 		if err != nil {
 			log.Fatal(err)
 		}
-		fmt.Printf("unset %d of %d secret(s) for %s (%s)\n", removed, fs.NArg(), *app, bundleLabel(*environment))
+		fmt.Printf("%s %d of %d secret(s) for %s (%s)\n", colorFor(os.Stdout).ok("unset"), removed, fs.NArg(), *app, bundleLabel(*environment))
 		return
 	}
 
@@ -672,7 +671,7 @@ func runSecretsUnset(args []string) {
 	if err != nil {
 		log.Fatal(err)
 	}
-	fmt.Printf("unset %d of %d secret(s) for %s (%s)\n", removed, fs.NArg(), *app, bundleLabel(*environment))
+	fmt.Printf("%s %d of %d secret(s) for %s (%s)\n", colorFor(os.Stdout).ok("unset"), removed, fs.NArg(), *app, bundleLabel(*environment))
 }
 
 // printSecretsList renders `secrets list`'s output — header line, then
@@ -680,7 +679,7 @@ func runSecretsUnset(args []string) {
 // and API branches of runSecretsList, which differ only in HOW they fetch
 // the key set.
 func printSecretsList(app, environment string, keys []string) {
-	fmt.Printf("%s (%s):\n", app, bundleLabel(environment))
+	fmt.Printf("%s\n", colorFor(os.Stdout).head(fmt.Sprintf("%s (%s):", app, bundleLabel(environment))))
 	sort.Strings(keys)
 	for _, k := range keys {
 		fmt.Println(k)
@@ -704,7 +703,7 @@ func runSecretsList(args []string) {
 		log.Fatal(err)
 	}
 	if sess != nil {
-		fmt.Fprintf(os.Stdout, "using %s as %s\n", sess.console, sess.address)
+		printUsing(os.Stdout, sess)
 		cfg, err := sess.configGet(context.Background(), apiAccount(acctRaw, acctIDRaw), *app, *environment)
 		if err != nil {
 			log.Fatal(err)
