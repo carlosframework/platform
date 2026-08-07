@@ -179,10 +179,13 @@ before deriving each instance's `carlos-app@<host>.service` unit name — a
 route stamped for a different account is invisible here even if the app
 name matches.
 
-Implementation note: a box whose newest sample is older than 5 minutes
-(`metricsFreshWindow`) is treated as not-reporting in this view — its
+Implementation note: a box whose newest sample is older than
+`metricsFreshWindow` is treated as not-reporting in this view — its
 instances render "asleep — no recent readings" rather than presenting
-stale numbers as current. The operator dashboard, by contrast, shows the
+stale numbers as current. (Originally 5 minutes; re-derived 2026-08-07 as
+8 minutes — flush-cadence floor + the stale-while-revalidate serve
+ceiling + slack; the constant's doc comment in
+`internal/console/metricsview.go` carries the full derivation.) The operator dashboard, by contrast, shows the
 sample's own timestamp and applies no such cutoff.
 
 House rendering rules for both views: vendored assets only (Lucide-style
