@@ -905,10 +905,19 @@ func TestCanaryFlow(t *testing.T) {
 		t.Fatalf("canary/rc pointer = %+v, want v1", p)
 	}
 	_, _, body = get(t, c, fx.u("/apps/kass"))
-	for _, want := range []string{"Created canary rc", "no bake", "carlos add -app kass -channel canary/rc", "canary/rc"} {
+	// The flash names the API-backed verb. `carlos add` is box-local (it opens
+	// the box's registry on local disk), so a dashboard must never send its
+	// reader there — the whole point of the instances API path.
+	for _, want := range []string{
+		"Created canary rc", "no bake", "canary/rc",
+		"carlos instances enable -app kass", "carlos instances create -app kass", "-channel canary/rc",
+	} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("post-create page missing %q in:\n%s", want, body)
 		}
+	}
+	if strings.Contains(body, "carlos add ") {
+		t.Errorf("post-create page still sends the reader at box-local `carlos add`:\n%s", body)
 	}
 
 	// New means new: the existing canary refuses re-creation.
