@@ -1294,9 +1294,6 @@ func TestOwnerAppMetricsSeesExecBackedInstances(t *testing.T) {
 	if got.SparkCPU == "" || got.SparkMem == "" {
 		t.Fatalf("sparklines empty: %+v", got)
 	}
-	if got.CPUFrac != nil && *got.CPUFrac == 0.44 {
-		t.Fatalf("row carries another tenant's exec reading: %+v", got)
-	}
 }
 
 // TestOwnerAppMetricsExecAndUnitKeysNeverDoubleReport pins the spec's

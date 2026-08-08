@@ -3,11 +3,12 @@
 // a guessed zero. This file is thin OS glue — os.ReadFile and os.ReadDir
 // wrapping the pure parsers in internal/metrics — and the readers are
 // deliberately untested by the same convention as probes.go readers;
-// internal/metrics tests exercise the parsers with fixtures instead. The one
-// exception is listCarlosUnits: it is a directory WALK, not a single read, and
-// which directories it walks is a decision that has already been wrong once
-// (see its doc comment), so it takes its root as an argument and is pinned by
-// metrics_probes_test.go against a temp-dir fixture.
+// internal/metrics tests exercise the parsers with fixtures instead. The
+// exceptions are listCarlosUnits and listExecCgroups: they are directory
+// WALKs, not single reads, and which directories they walk is a decision that
+// has already been wrong once (see listCarlosUnits' doc comment), so they take
+// their roots as arguments and are pinned by metrics_probes_test.go against
+// temp-dir fixtures.
 package host
 
 import (

@@ -255,7 +255,7 @@ func (b *ExecBackend) Seed(ctx context.Context, rt registry.Route) error {
 	if err != nil {
 		// WaitDelay reports on the SUCCESS path too: a seed that exits 0 after
 		// backgrounding something (a helper, a stray `&`) leaves the inherited
-		// stderr pipe open, and Run then returns ErrWaitDelay INSTEAD of nil
+		// stderr pipe open, and Wait then returns ErrWaitDelay INSTEAD of nil
 		// even though the process exited 0. Treating that as a failure would
 		// fail the wake AND delete the database the seed had just correctly
 		// built — leaving the host fresh again next wake, i.e. permanently
@@ -301,7 +301,7 @@ func seedCreatedTheDB(statErr error) bool { return os.IsNotExist(statErr) }
 
 // seedTimeout bounds a first-boot seed run — a wedged seed must fail the wake
 // (which releases the lease) rather than sit on it. seedDrainGrace is how long
-// Run then waits for the killed seed's output pipes to close before giving up
+// Wait then waits for the killed seed's output pipes to close before giving up
 // on them (cmd.WaitDelay). Both vars so tests can shrink them.
 var (
 	seedTimeout    = 2 * time.Minute
@@ -311,9 +311,9 @@ var (
 // capBuffer keeps at most capBufferMax bytes of what's written to it and
 // discards the rest, so quoting a child's stderr in an error can never turn a
 // chatty seed into an unbounded string. Locked because it is read after
-// cmd.Run returns while os/exec's own copy goroutine may still be writing: on
-// a WaitDelay expiry (the wedged-seed path) Run returns without waiting for
-// that copy to finish.
+// the seed's Wait returns while os/exec's own copy goroutine may still be
+// writing: on a WaitDelay expiry (the wedged-seed path) Wait returns without
+// waiting for that copy to finish.
 type capBuffer struct {
 	mu sync.Mutex
 	b  []byte

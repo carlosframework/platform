@@ -656,7 +656,7 @@ func (m InstanceMetrics) Reporting() bool { return m.Box != "" }
 // readings, Reporting false), never zeros and never silently dropped — an
 // owner whose instance is asleep must still see it listed.
 func (s *Server) OwnerAppMetrics(ctx context.Context, hosts []string) ([]InstanceMetrics, error) {
-	// The allowlist, keyed by the one unit name each host can legally match.
+	// The allowlist, keyed by the unit names each host can legally match.
 	// Matching is exact-string on this map: a unit the caller did not ask
 	// for cannot be reached by any path below.
 	want := make(map[string]string, 2*len(hosts))

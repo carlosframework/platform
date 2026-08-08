@@ -108,10 +108,9 @@ func Setup(logf func(string, ...any)) *Manager {
 }
 
 // SetupAt is the delegation dance against an explicit subtree root — the
-// testable core Setup wraps, and the constructor activator tests use over a
-// temp-dir fixture. Order matters: probe, move self to a leaf, THEN enable
-// controllers — cgroup v2 refuses subtree_control writes while the cgroup
-// itself still has member processes ("no internal processes").
+// testable core Setup wraps. Order matters: probe, move self to a leaf, THEN
+// enable controllers — cgroup v2 refuses subtree_control writes while the
+// cgroup itself still has member processes ("no internal processes").
 func SetupAt(root string, logf func(string, ...any)) (*Manager, error) {
 	// 1. Probe live delegation: both control files must be writable by us.
 	// systemd chowns exactly these to User= when Delegate= is set; without
