@@ -2,6 +2,7 @@ package release
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"strings"
@@ -79,5 +80,75 @@ func TestTagListErrors(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "0.7.0") {
 		t.Fatalf("error does not name the key: %v", err)
+	}
+}
+
+func shipIteration(t *testing.T, s Store, ver, label, notes string) {
+	t.Helper()
+	m := Manifest{Schema: 1, App: "km", Version: ver, Kind: "binary",
+		Commit: "c-" + ver, Label: label, Notes: notes,
+		Artifacts: map[string]Artifact{"linux-arm64": {File: "linux-arm64", SHA256: "0000000000000000000000000000000000000000000000000000000000000000", Size: 1}}}
+	raw, err := json.Marshal(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := putImmutable(context.Background(), s, ManifestKey("acct1", "km", ver), raw); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestEnsureTagCompilesChangelog(t *testing.T) {
+	s := NewDirStore(t.TempDir())
+	ctx := context.Background()
+	now := time.Unix(2000, 0).UTC()
+	shipIteration(t, s, "0.5.0-1", "fixing modals", "- focus trap fixed")
+	shipIteration(t, s, "0.5.0-2", "", "")
+	shipIteration(t, s, "0.5.0-3", "polish", "- rounded corners")
+	tag, created, err := EnsureTag(ctx, s, "acct1", "km", "0.5.0-3", "paul@example.com", now)
+	if err != nil || !created || tag == nil {
+		t.Fatalf("EnsureTag: %+v, %v, %v", tag, created, err)
+	}
+	if tag.Version != "0.5.0" || tag.Release != "0.5.0-3" || tag.Commit != "c-0.5.0-3" || tag.Actor != "paul@example.com" {
+		t.Fatalf("tag fields: %+v", tag)
+	}
+	want := "## 0.5.0-1 — fixing modals\n\n- focus trap fixed\n\n## 0.5.0-2\n\n## 0.5.0-3 — polish\n\n- rounded corners\n"
+	if tag.Changelog != want {
+		t.Fatalf("changelog:\n%q\nwant:\n%q", tag.Changelog, want)
+	}
+	// Auto-advance: the target moved to the next patch.
+	vt, _, err := GetTarget(ctx, s, "acct1", "km")
+	if err != nil || vt == nil || vt.Target != "0.5.1" {
+		t.Fatalf("target after cut: %+v, %v; want 0.5.1", vt, err)
+	}
+	// Idempotent: a second call finds the tag, creates nothing.
+	tag2, created2, err := EnsureTag(ctx, s, "acct1", "km", "0.5.0-3", "someone@else.com", now.Add(time.Hour))
+	if err != nil || created2 || tag2.Actor != "paul@example.com" {
+		t.Fatalf("repeat: %+v, %v, %v", tag2, created2, err)
+	}
+}
+
+func TestEnsureTagSkipsNonIterations(t *testing.T) {
+	s := NewDirStore(t.TempDir())
+	tag, created, err := EnsureTag(context.Background(), s, "acct1", "km", "de2766f8", "x", time.Unix(0, 0).UTC())
+	if tag != nil || created || err != nil {
+		t.Fatalf("sha version: %+v, %v, %v; want nil, false, nil", tag, created, err)
+	}
+}
+
+func TestEnsureTagDoesNotLowerRaisedTarget(t *testing.T) {
+	s := NewDirStore(t.TempDir())
+	ctx := context.Background()
+	now := time.Unix(2000, 0).UTC()
+	shipIteration(t, s, "0.5.0-1", "", "")
+	// Operator already aimed at 0.6.0; cutting 0.5.0 must not drag it back.
+	if err := SetTarget(ctx, s, "acct1", "km", "0.6.0", "paul@example.com", now); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := EnsureTag(ctx, s, "acct1", "km", "0.5.0-1", "x", now); err != nil {
+		t.Fatal(err)
+	}
+	vt, _, _ := GetTarget(ctx, s, "acct1", "km")
+	if vt == nil || vt.Target != "0.6.0" {
+		t.Fatalf("target was moved: %+v; want 0.6.0 kept", vt)
 	}
 }

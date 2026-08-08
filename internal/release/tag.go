@@ -96,3 +96,77 @@ func writeTag(ctx context.Context, s Store, acct, app string, t *Tag) error {
 	}
 	return putImmutable(ctx, s, TagKey(acct, app, t.Version), raw)
 }
+
+// EnsureTag is the promote-to-stable hook: given the release version that
+// just landed on stable, make sure its tag exists. Three outcomes, none of
+// which may fail a promotion that already happened:
+//
+//	not an iteration  -> (nil, false, nil): sha builds and explicit
+//	                     -version ships never grow invented history.
+//	tag exists        -> (tag, false, nil): promote is re-runnable, so
+//	                     this must be too.
+//	tag cut           -> (tag, true, nil), changelog compiled from every
+//	                     iteration of the target, oldest first; then the
+//	                     target auto-advances to the next patch —
+//	                     best-effort, and never past a target the
+//	                     operator already raised.
+func EnsureTag(ctx context.Context, s Store, acct, app, releaseVersion, actor string, now time.Time) (*Tag, bool, error) {
+	target, n, ok := SplitIteration(releaseVersion)
+	if !ok {
+		return nil, false, nil
+	}
+	if existing, err := GetTag(ctx, s, acct, app, target.String()); err == nil {
+		return existing, false, nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, false, err
+	}
+
+	tag := &Tag{Schema: 1, Version: target.String(), Release: releaseVersion, TaggedAt: now, Actor: actor}
+	var b strings.Builder
+	for i := 1; i <= n; i++ {
+		ver := IterationVersion(target, i)
+		m, err := GetManifest(ctx, s, acct, app, ver)
+		if err != nil {
+			continue // an unshipped or unreadable iteration is a gap, not a failure
+		}
+		if ver == releaseVersion {
+			tag.Commit = m.Commit
+		}
+		if b.Len() > 0 {
+			b.WriteString("\n")
+		}
+		b.WriteString("## " + ver)
+		if m.Label != "" {
+			b.WriteString(" — " + m.Label)
+		}
+		b.WriteString("\n")
+		if m.Notes != "" {
+			b.WriteString("\n" + strings.TrimRight(m.Notes, "\n") + "\n")
+		}
+	}
+	tag.Changelog = b.String()
+	if err := writeTag(ctx, s, acct, app, tag); err != nil {
+		return nil, false, err
+	}
+
+	// Advance the target — best-effort, and only forward: an unset target
+	// stays unset only if the next patch would collide with a HIGHER
+	// existing tag (a hotfix line under a fleet already past it).
+	next := target.NextPatch()
+	cur, _, err := GetTarget(ctx, s, acct, app)
+	if err == nil && (cur == nil || func() bool { c, ok := ParseSemVer(cur.Target); return ok && c.Compare(target) <= 0 }()) {
+		if higher, lerr := ListTags(ctx, s, acct, app); lerr == nil {
+			blocked := false
+			for _, ht := range higher {
+				if hv, ok := ParseSemVer(ht.Version); ok && next.Compare(hv) <= 0 {
+					blocked = true
+					break
+				}
+			}
+			if !blocked {
+				_ = setTargetUnchecked(ctx, s, acct, app, next, actor, now) // advisory; the tag is already cut
+			}
+		}
+	}
+	return tag, true, nil
+}
