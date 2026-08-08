@@ -59,6 +59,13 @@ type Probes struct {
 	// half-working this field exists to end. nil is "never asked / couldn't
 	// tell" and publishes as null, same as every other probe here.
 	ConfigPathRunning *bool
+	// RestartPathRunning is whether this box's restart trigger unit
+	// (carlos-restart.path) is ACTIVE — ConfigPathRunning's issue #113 sibling,
+	// same failure mode, sharper consequence: with it unarmed, a member who
+	// runs `carlos restart` against a wedged instance is told "requested" and
+	// waits out the hourly pass for a cycle they were led to expect in
+	// seconds. nil is "never asked / couldn't tell" and publishes as null.
+	RestartPathRunning *bool
 	// ExpiredCanaries is how many of this box's own canary/* routes have
 	// passed release.CanaryTTL (pipelines spec §5 "Canaries expire"),
 	// pre-computed by the caller against the release store — CollectBox
@@ -171,6 +178,14 @@ type Box struct {
 	// issue #44 carry no such key at all and decode to null, which is the
 	// honest reading of a box that never reported it.
 	ConfigPathRunning *bool `json:"config_path_running"`
+	// RestartPathRunning is whether a member's `carlos restart` reaches this
+	// box's units in seconds (carlos-restart.path armed) or only on the hourly
+	// floor: true = armed, false = installed but not watching, null = unknown.
+	// Same content and same privacy argument as ConfigPathRunning above — the
+	// liveness of one of the platform's own units on an opaquely-labelled box.
+	// Snapshots written before issue #113 carry no such key and decode to null,
+	// which is the honest reading of a box that never reported it.
+	RestartPathRunning *bool `json:"restart_path_running"`
 	// ExpiredCanaries publishes Probes.ExpiredCanaries straight through — a
 	// count, never hostnames (pipelines spec §5): which canary route expired
 	// is exactly the kind of identifying detail this package's whole design
@@ -353,16 +368,17 @@ func CollectBox(routes []registry.Route, p Probes, now time.Time) Box {
 	}
 
 	box := Box{
-		GeneratedAt:       now,
-		Label:             Label(p.MachineID),
-		Region:            p.Region,
-		Routes:            counts,
-		Load:              bandWord(p.MemFrac, loadWords),
-		Capacity:          bandWord(worst, capacityWords),
-		Replication:       Replication{Healthy: healthy, LagSecs: p.LagSecs},
-		AdoptionRunning:   p.AdoptRunning,
-		ConfigPathRunning: p.ConfigPathRunning,
-		ExpiredCanaries:   p.ExpiredCanaries,
+		GeneratedAt:        now,
+		Label:              Label(p.MachineID),
+		Region:             p.Region,
+		Routes:             counts,
+		Load:               bandWord(p.MemFrac, loadWords),
+		Capacity:           bandWord(worst, capacityWords),
+		Replication:        Replication{Healthy: healthy, LagSecs: p.LagSecs},
+		AdoptionRunning:    p.AdoptRunning,
+		ConfigPathRunning:  p.ConfigPathRunning,
+		RestartPathRunning: p.RestartPathRunning,
+		ExpiredCanaries:    p.ExpiredCanaries,
 	}
 
 	// Metrics attaches only when something is known — an all-unknown Probes

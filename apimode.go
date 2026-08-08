@@ -414,6 +414,45 @@ func (s *apiSession) rollback(ctx context.Context, a apiAcct, app, channel strin
 	return apiErrorFromBody(status, body)
 }
 
+// apiRestartResult is what `carlos restart` prints: the console's CANONICAL
+// account sqid and app name, since the segment the caller typed may have been
+// a name resolved server-side.
+type apiRestartResult struct {
+	Account string `json:"account"`
+	App     string `json:"app"`
+}
+
+// restart asks the console to request a process cycle for app on every box
+// that serves it (issue #113). Mirrors trashApp's shape — postJSON, a 200
+// decodes, anything else is apiErrorFromBody's job — with ONE addition, the
+// 404.
+//
+// A 404 here is genuinely ambiguous, and pretending otherwise would be a lie
+// in one direction or the other. An old console has no /restart route at all,
+// so net/http's mux answers exactly the same byte-identical "404 page not
+// found" apiAccountApp gives an unknown account, someone else's account, or an
+// app that isn't there — there is nothing in the response to tell them apart.
+// So the message names BOTH, shortest fix first, the same way restoreApp
+// widens its own 404 rather than inventing certainty it doesn't have.
+func (s *apiSession) restart(ctx context.Context, a apiAcct, app string) (apiRestartResult, error) {
+	status, body, err := s.postJSON(ctx, apiPath(a, app, "/restart"), struct{}{})
+	if err != nil {
+		return apiRestartResult{}, err
+	}
+	if status != http.StatusOK {
+		if status == http.StatusNotFound {
+			return apiRestartResult{}, fmt.Errorf("%w — or this console predates `carlos restart` "+
+				"(no restart door on it at all), in which case redeploy the console first", notFoundErr())
+		}
+		return apiRestartResult{}, apiErrorFromBody(status, body)
+	}
+	var res apiRestartResult
+	if err := json.Unmarshal(body, &res); err != nil {
+		return apiRestartResult{}, fmt.Errorf("restart: unreadable response: %w", err)
+	}
+	return res, nil
+}
+
 // channels reads one app's channel ladder through the console.
 func (s *apiSession) channels(ctx context.Context, a apiAcct, app string) ([]apiChannel, error) {
 	status, body, err := s.getJSON(ctx, apiPath(a, app, "/channels"))

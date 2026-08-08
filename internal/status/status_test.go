@@ -758,6 +758,53 @@ func TestConfigPathRunningIsWireAdditive(t *testing.T) {
 	}
 }
 
+// TestRestartPathRunningTravelsPerBox is TestConfigPathRunningTravelsPerBox's
+// issue #113 twin, and it exists for a sharper reason than symmetry: with
+// carlos-restart.path unarmed, a member runs `carlos restart` at a wedged
+// instance, is told "requested", and waits for a cycle that will not come until
+// the hourly pass. Nothing inside the agent can see that — it writes its marker
+// either way — so this reading is the only thing that can. Unknown stays null.
+func TestRestartPathRunningTravelsPerBox(t *testing.T) {
+	if b := status.CollectBox(nil, status.Probes{MachineID: "m"}, time.Now()); b.RestartPathRunning != nil {
+		t.Errorf("restart_path_running = %v, want null when the probe never answered", *b.RestartPathRunning)
+	}
+	for _, want := range []bool{true, false} {
+		got := status.CollectBox(nil, status.Probes{MachineID: "m", RestartPathRunning: &want}, time.Now()).RestartPathRunning
+		if got == nil || *got != want {
+			t.Fatalf("RestartPathRunning=%v: box field = %v, want %v", want, got, want)
+		}
+	}
+
+	s := teststore(t)
+	now := time.Now()
+	no := false
+	b := status.CollectBox(nil, status.Probes{MachineID: "m", RestartPathRunning: &no}, now)
+	if err := status.WriteBox(context.Background(), s, b); err != nil {
+		t.Fatal(err)
+	}
+	f, err := status.BuildFleet(context.Background(), s, nil, now, 5*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(f.Boxes) != 1 {
+		t.Fatalf("fleet boxes = %d, want 1", len(f.Boxes))
+	}
+	if got := f.Boxes[0].RestartPathRunning; got == nil || *got {
+		t.Fatalf("fleet box restart_path_running = %v, want false — knowing WHICH box cannot cycle a wedged instance is the whole value", got)
+	}
+
+	// Wire-additive, like every field before it: a snapshot written before
+	// issue #113 has no such key and must read as unknown, not a healthy false.
+	var old status.Box
+	raw := `{"generated_at":"2026-08-04T00:00:00Z","label":"box-old","routes":{"static":0,"resident":0,"hibernating":0,"awake":null,"asleep":null},"load":null,"capacity":null,"replication":{"healthy":null,"lag_seconds":null},"adoption_running":true,"config_path_running":true,"expired_canaries":null}`
+	if err := json.Unmarshal([]byte(raw), &old); err != nil {
+		t.Fatalf("a pre-#113 snapshot must still parse: %v", err)
+	}
+	if old.RestartPathRunning != nil {
+		t.Fatalf("restart_path_running = %v, want null for a snapshot written before the field existed", *old.RestartPathRunning)
+	}
+}
+
 // TestFleetAdoptionWorstOf covers the aggregate: a box that is KNOWN not to be
 // adopting is a defect the fleet number must never hide, so one false outranks
 // any number of trues; an unknown box can't be summed into a confident true,

@@ -225,6 +225,11 @@ func (s *Server) registerCLIRoutes() {
 	s.mux.HandleFunc("POST /api/cli/apps/{account}/{app}/promote", s.handleAPIPromote)
 	s.mux.HandleFunc("POST /api/cli/apps/{account}/{app}/rollback", s.handleAPIRollback)
 	s.mux.HandleFunc("POST /api/cli/apps/{account}/{app}/releases", s.handleAPIShip)
+	// `carlos restart` (issue #113): a member's "cycle this app's processes"
+	// with no version and no config to push — the same write-door class as
+	// promote and rollback, and the only one whose subject is a running
+	// process rather than a pointer.
+	s.mux.HandleFunc("POST /api/cli/apps/{account}/{app}/restart", s.handleAPIRestart)
 	// The version-target, tags and releases-list API (apiversion.go,
 	// release versioning spec 2026-08-08). GET .../releases coexists with
 	// the POST above on the SAME path — a distinct method route, not a

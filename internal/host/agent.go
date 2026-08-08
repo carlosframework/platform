@@ -719,6 +719,7 @@ type fastDeps struct {
 	restart      func(string) error
 	passOpts     []release.PassOption      // fastPassOpts — every sweep pass carries all of them
 	fullPass     func(ctx context.Context) // reconcile → adopt → config sync, or a test hook
+	restartLeg   func(ctx context.Context) // the `carlos restart` check (issue #113), or a test hook
 	lastSerial   int64
 	seeded       bool
 	lastFull     time.Time
@@ -855,6 +856,13 @@ func (d *fastDeps) backoffFor(host string) time.Duration { return d.step[host] }
 //     is deferred by NOT recording the acted serial, so the next tick past
 //     the window re-fires. Read errors are tolerated silently (one log
 //     line per state change, never per tick).
+//     The restart leg (issue #113) rides that same move, AFTER the pass set:
+//     a bump can carry a promote and a restart request at once, and cycling
+//     processes before their new version and config land would cycle them onto
+//     the old ones. It is a separate call rather than a fourth leg inside
+//     fullPass because it is not release convergence — it restarts what is
+//     already correct — and because it must still run on a box with no
+//     CARLOS_SECRETS_KEY, which fullPass's config leg silently skips.
 //  2. Fast sweep: fastMembers, and only when non-empty one PassFilter over
 //     exactly those hosts — an empty sweep costs zero store reads. After
 //     the sweep, members still unstaged back off; staged members clear
@@ -882,6 +890,9 @@ func fastTick(ctx context.Context, d *fastDeps, now time.Time) {
 		d.serialBroken = false
 		if doc.Serial != d.lastSerial && now.Sub(d.lastFull) >= fastFullClamp {
 			d.fullPass(ctx)
+			if d.restartLeg != nil {
+				d.restartLeg(ctx)
+			}
 			d.lastSerial = doc.Serial
 			d.lastFull = now
 		}
@@ -950,6 +961,13 @@ func fastConvergeLoop(reg *registry.Registry, svc *activator.Service) {
 	// Built once, used by both pass shapes below — see fastPassOpts for the
 	// DO-NOT list and why the stage requester is per-loop, not per-tick.
 	opts := fastPassOpts(dd, stageRequester(dd), restart)
+	// The restart check's memory (issue #113), seeded ONCE here — one read per
+	// app at arming and never again except on a serial move, which is what
+	// keeps an idle box at exactly one serial GET per tick. See restartSeed for
+	// why the baseline cannot wait for the first request to establish itself.
+	restartCache := map[[2]string]string{}
+	restartSeed(ctx, reg, store, dd, restartCache)
+	restartBounce := bounceFn(svc)
 	d := &fastDeps{
 		reg: reg, store: store, pub: pub, optDir: optDir,
 		restart: restart, passOpts: opts,
@@ -969,6 +987,17 @@ func fastConvergeLoop(reg *registry.Registry, svc *activator.Service) {
 					log.Printf("agent: fast converge config sync: %v", err)
 				}
 			}
+		},
+		// The restart leg: this process's own children bounced here, everything
+		// unit-shaped relayed to a root pass. Deliberately NOT inside fullPass
+		// above — see fastTick's comment for both reasons.
+		restartLeg: func(ctx context.Context) {
+			routes, err := reg.List()
+			if err != nil {
+				log.Printf("agent: restart check: list routes: %v", err)
+				return
+			}
+			restartRequestLeg(ctx, routes, store, dd, restartBounce, restartCache)
 		},
 	}
 	log.Printf("agent: fast converge loop armed (2s + jitter: serial poll + canary/* + unstaged routes)")
@@ -1415,6 +1444,10 @@ func statusLoop(reg *registry.Registry) {
 			// carlos-adopt.path is a box whose unit-backed config silently
 			// waits for the hourly timer (issue #44).
 			ConfigPathRunning: configPathActive(),
+			// A third, for the restart trigger: an enabled-but-unstarted
+			// carlos-restart.path is a box where `carlos restart` answers
+			// "requested" and nothing cycles until the hourly pass (issue #113).
+			RestartPathRunning: restartPathActive(),
 			// ExpiredCanaries answers spec §5 for this box's own routes; see
 			// countExpiredCanaries and the canaryStore/canaryPub comment above.
 			ExpiredCanaries: countExpiredCanaries(ctx, routes, canaryStore, canaryPub, time.Now()),
@@ -1689,11 +1722,22 @@ func openDeployStore(ctx context.Context) (release.Store, error) {
 // seconds of an unrelated write, and would fire the canary-TTL nag per
 // config write instead of hourly — the "hourly root pass alone" split
 // release/adopt.go and the nag comment below both depend on.
+//
+// -restart-only runs the RESTART-REQUEST half alone (issue #113): compare each
+// app's restart generation against this box's marks and cycle the ones that
+// moved, nothing else. That is what carlos-restart.service execs, and it is
+// separated from -config-only for the same reason -config-only is separated
+// from the full pass: the trigger behind it is a per-request path unit, and a
+// request to cycle one app's processes must not stage a release, run the
+// capability converge, or nag about canaries. It deliberately needs NO release
+// key and NO secrets key — restarting verifies no signature and renders no
+// config — so a box missing either still honours it.
 func RunAdopt(args []string) {
 	fs := flag.NewFlagSet("adopt", flag.ExitOnError)
 	regPath := fs.String("registry", filepath.Join(dataDir(), "registry.db"), "registry database")
 	configOnly := fs.Bool("config-only", false, "sync unit-backed config and restart changed routes only: no release adoption, no canary nag")
 	stageOnly := fs.Bool("stage-only", false, "adopt releases without the canary nag: the agent-requested pass (carlos-stage.service)")
+	restartOnly := fs.Bool("restart-only", false, "cycle the routes of apps whose restart generation moved, and nothing else: the agent-requested pass (carlos-restart.service)")
 	_ = fs.Parse(args)
 	reg, err := registry.Open(*regPath)
 	if err != nil {
@@ -1717,6 +1761,24 @@ func RunAdopt(args []string) {
 	// construction. It is handed the same callback anyway because there should
 	// be ONE restart dispatch on this pass, not two that could drift.
 	restart := rootRestartRoute(reg)
+	// The restart-request half, and the ONE place it dispatches from —
+	// including for exec-backed routes, whose children belong to the agent:
+	// rootRestartRoute's try-restart arm reaches a carlos-app@ unit, and an
+	// exec child that this pass cannot cycle is cycled by nothing else, which
+	// is a real limit of the -restart-only path recorded in restartPass.
+	//
+	// -restart-only returns here: no config sync, no capability converge, no
+	// release.Pass, no nag, and — above all — no release public key, which is
+	// parsed below and is fatal when unusable. A restart request must not fail
+	// on a key it never needs.
+	if *restartOnly {
+		routes, err := reg.List()
+		if err != nil {
+			log.Fatalf("adopt: list routes: %v", err)
+		}
+		restartPass(ctx, routes, store, restartMarksPath(dataDir()), restart)
+		return
+	}
 	// Parsed here, before config sync, exactly as the full pass always has
 	// (a box with an unusable release key must die before it converges
 	// anything), but SKIPPED entirely for -config-only: that mode never
@@ -1745,8 +1807,26 @@ func RunAdopt(args []string) {
 	if *configOnly {
 		// Everything below is release adoption and its reporting — the half
 		// carlos-config-sync.service must never reach, however often a
-		// config write triggers it.
+		// config write triggers it. The restart half is below for the same
+		// reason: a config write is not a restart request, and running the
+		// comparison here would only move it earlier by minutes at the cost of
+		// firing on a trigger that has nothing to do with it.
 		return
+	}
+
+	// The restart-request half again (issue #113), here as the FLOOR under
+	// carlos-restart.path: that relay can drop an event that lands while the
+	// service is mid-run, exactly as the config one can, and a dropped restart
+	// with no floor would be a request that never happens at all.
+	//
+	// BEFORE release.Pass deliberately. That call is fatal on error, so a box
+	// with an unstageable release would otherwise never reach this line — and
+	// a wedged instance is most worth cycling precisely on a box where
+	// something else is already wrong.
+	if routes, err := reg.List(); err != nil {
+		log.Printf("adopt: list routes for the restart pass: %v", err)
+	} else {
+		restartPass(ctx, routes, store, restartMarksPath(dataDir()), restart)
 	}
 
 	// Step 2 (spec §4d): the grant-drift capability converge, BETWEEN config

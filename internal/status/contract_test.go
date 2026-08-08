@@ -39,6 +39,13 @@ var allowedBoxKeys = map[string][]string{
 	// on the hourly floor. Same publication argument — a platform-own unit's
 	// liveness on an opaquely-labelled box, no tenant in it anywhere.
 	//
+	// "restart_path_running" is the issue #113 sibling of both: whether this
+	// box's restart trigger unit (carlos-restart.path) is armed, i.e. whether a
+	// member's `carlos restart` reaches its units in seconds or waits out the
+	// hourly floor. Identical publication argument — one platform-own unit's
+	// liveness on an opaquely-labelled box, and no tenant anywhere in it (it
+	// says nothing about WHICH app was restarted, or that any was).
+	//
 	// "metrics" is the one key in this allowlist that is EXEMPT from the
 	// band-word-not-a-number rule every other Box field follows (Task 5,
 	// internal/status/snapshot.go's package doc): it carries raw byte
@@ -56,7 +63,7 @@ var allowedBoxKeys = map[string][]string{
 	// safe for exactly the same bucket-private reason: BuildFleet's
 	// field-by-field copy never names "metrics" at all, so no hostname here
 	// can reach FleetBox or fleet.json regardless of what this map holds.
-	"":                       {"generated_at", "label", "region", "routes", "load", "capacity", "replication", "adoption_running", "config_path_running", "expired_canaries", "metrics"},
+	"":                       {"generated_at", "label", "region", "routes", "load", "capacity", "replication", "adoption_running", "config_path_running", "restart_path_running", "expired_canaries", "metrics"},
 	"routes":                 {"static", "resident", "hibernating", "awake", "asleep"},
 	"replication":            {"healthy", "lag_seconds"},
 	"metrics":                {"mem_total_bytes", "mem_avail_bytes", "load1", "disk_free_bytes", "release", "tunnel", "route_versions"},
@@ -67,7 +74,7 @@ var allowedBoxKeys = map[string][]string{
 // allowedBoxKeys: every new field is a deliberate publication decision.
 var allowedFleetKeys = map[string][]string{
 	"":               {"generated_at", "boxes", "instances", "capacity", "apps", "apps_unlisted", "services", "replication", "adoption_running", "expired_canaries"},
-	"boxes[]":        {"label", "region", "load", "stale", "routes", "adoption_running", "config_path_running", "expired_canaries"},
+	"boxes[]":        {"label", "region", "load", "stale", "routes", "adoption_running", "config_path_running", "restart_path_running", "expired_canaries"},
 	"boxes[].routes": {"static", "resident", "hibernating", "awake", "asleep"},
 	"instances":      {"total", "static", "resident", "hibernating", "awake", "asleep"},
 	"capacity":       {"level"},

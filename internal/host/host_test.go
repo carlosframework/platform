@@ -33,6 +33,8 @@ var expectedUnits = []string{
 	"carlos-config-sync.service",
 	"carlos-edge.service",
 	"carlos-litestream.service",
+	"carlos-restart.path",
+	"carlos-restart.service",
 	"carlos-restore-verify.service",
 	"carlos-restore-verify.timer",
 	"carlos-stage.path",
