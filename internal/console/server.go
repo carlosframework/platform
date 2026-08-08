@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"html/template"
 	"log"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -178,6 +179,13 @@ type Config struct {
 	// does not exist, and the handler refuses with a pointer at the
 	// operator's store-mode `carlos instances enable`.
 	AppsDomain string
+	// RedirectHosts are request hosts this console answers with a permanent
+	// redirect to Origin (CONSOLE_REDIRECT_HOSTS, comma-separated) — retired
+	// hostnames after a canonical-origin move. Opt-in per host: hostnames
+	// that must keep serving the API in place (CLI bearer tokens are
+	// host-agnostic, and POSTs through an unexpected redirect are how
+	// clients break) simply aren't listed.
+	RedirectHosts []string
 }
 
 // Server is the console's http.Handler.
@@ -189,6 +197,9 @@ type Server struct {
 	instances *instanceFetcher
 	secure    bool       // Secure cookies iff the origin is https
 	cli       *cliLimits // rate limits on the CLI-identity endpoints (authcli.go)
+	// redirects is cfg.RedirectHosts, normalized (lowercase, no port) into a
+	// lookup set — ServeHTTP checks it before the mux sees the request.
+	redirects map[string]bool
 	// cliNotified, when non-nil, is signalled after each CLI-token issuance
 	// notification attempt. Tests only — the send is off the request
 	// goroutine, and a test that asserted on it without this would be racing.
@@ -224,6 +235,33 @@ type Server struct {
 // console's Keymail signing key.
 func NewServer(cfg Config, st *Store) (*Server, error) {
 	cfg.Origin = strings.TrimSuffix(cfg.Origin, "/")
+	// originHost is what a RedirectHosts entry must never equal: redirecting
+	// the console's own origin to itself is a loop, not a retirement.
+	originHost := ""
+	if u, err := url.Parse(cfg.Origin); err == nil {
+		originHost = normalizeHost(u.Host)
+	}
+	// An origin with no host in it is fatal ONCE there are hosts to retire,
+	// never before: it is both the loop guard's only reference — an origin
+	// that parsed to nothing silently permits the very entry the guard exists
+	// to refuse — and the prefix every Location is built on, where "" would
+	// hand back the request's own path (a redirect to the retired host) or a
+	// scheme-relative "//host/…" whose destination the request chooses.
+	// Deployments with nothing to retire keep whatever origin they had.
+	if len(cfg.RedirectHosts) > 0 && originHost == "" {
+		return nil, fmt.Errorf("console: CONSOLE_REDIRECT_HOSTS is set, but CONSOLE_ORIGIN %q has no host to redirect to — it needs a scheme, e.g. https://console.example.com", cfg.Origin)
+	}
+	redirects := make(map[string]bool, len(cfg.RedirectHosts))
+	for _, h := range cfg.RedirectHosts {
+		h = normalizeHost(h)
+		if h == "" {
+			continue
+		}
+		if h == originHost {
+			return nil, fmt.Errorf("console: CONSOLE_REDIRECT_HOSTS lists %q, which is this console's own origin host — that config would redirect-loop", h)
+		}
+		redirects[h] = true
+	}
 	km := NewKeymail(cfg.Keymail, cfg.Origin)
 	key, err := st.SigningKey()
 	if err != nil {
@@ -238,6 +276,7 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 		instances: newInstanceFetcher(cfg.AppClient, cfg.AppScheme),
 		secure:    strings.HasPrefix(cfg.Origin, "https://"),
 		cli:       newCLILimits(),
+		redirects: redirects,
 		// Two concurrent ships at a time: roomy for one operator's CI plus a
 		// human running `carlos ship` by hand, tight enough that a fleet of
 		// slow-loris uploads against a stolen or shared token can't pile up
@@ -333,7 +372,51 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	return s, nil
 }
 
-func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) { s.mux.ServeHTTP(w, r) }
+// ServeHTTP checks the host-based redirect BEFORE the mux on purpose: it's
+// purely host-based, touches no session/account state, so it sits in front
+// of the console's security gates without weakening them (the gates
+// ordering rule concerns account-existence leaks; a host-level redirect
+// reveals nothing).
+func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if s.redirects[normalizeHost(r.Host)] {
+		code := http.StatusMovedPermanently
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			code = http.StatusPermanentRedirect // 308 keeps the method
+		}
+		http.Redirect(w, r, s.cfg.Origin+redirectTarget(r.URL), code)
+		return
+	}
+	s.mux.ServeHTTP(w, r)
+}
+
+// redirectTarget is the path and query to hang off Origin: the request's own
+// RequestURI, but only where that is the rooted path a browser sends. A
+// request target may legally be rootless — `GET mailto:x@evil.com HTTP/1.1`
+// parses to an opaque URL whose RequestURI is "x@evil.com" — and pasting that
+// onto the origin spells https://console.example.com@evil.com, an open
+// redirect wearing the console's own hostname in the userinfo. The console
+// serves nothing at a rootless URL, so anything unrooted goes to the front
+// door instead.
+func redirectTarget(u *url.URL) string {
+	if uri := u.RequestURI(); strings.HasPrefix(uri, "/") {
+		return uri
+	}
+	return "/"
+}
+
+// normalizeHost reduces a request Host header (or a configured origin/
+// redirect host) to the bare, lowercase hostname the RedirectHosts
+// comparison keys on. net.SplitHostPort errors when there's no port to
+// strip — a bare hostname, or an unbracketed IPv6 literal — and then the
+// only thing left to remove is the brackets it would have taken off with the
+// port, so that "[::1]" and "[::1]:8080" key the same.
+func normalizeHost(host string) string {
+	host = strings.ToLower(strings.TrimSpace(host))
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		return h
+	}
+	return strings.TrimSuffix(strings.TrimPrefix(host, "["), "]")
+}
 
 // ---- pages ------------------------------------------------------------------
 
