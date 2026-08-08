@@ -75,7 +75,7 @@ Clicking it while signed in as that address creates the membership.
 **From the CLI.** Every app verb takes `-account`, a sqid or a name,
 defaulting to `ops`:
 
-    carlos auth login -console https://platform.carlosframework.com
+    carlos auth login -console https://console.carloku.com
     carlos accounts create -name kass        # you own it
     carlos accounts create -name kass -owner paul@keymail.dev   # headless
     carlos accounts list                     # sqid, name, app count
