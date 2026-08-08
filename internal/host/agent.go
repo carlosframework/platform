@@ -92,6 +92,7 @@ import (
 	"github.com/carlosframework/platform/internal/activator"
 	"github.com/carlosframework/platform/internal/appconfig"
 	"github.com/carlosframework/platform/internal/caps"
+	"github.com/carlosframework/platform/internal/cgroup"
 	"github.com/carlosframework/platform/internal/domains"
 	"github.com/carlosframework/platform/internal/edge"
 	"github.com/carlosframework/platform/internal/lease"
@@ -131,6 +132,13 @@ func RunAgent(args []string) {
 	// hibernation branch.
 	cache := edge.NewCache(edge.DefaultCacheMaxEntries, edge.DefaultCacheMaxBodyBytes)
 
+	// Exec-child accounting: claim the cgroup subtree the unit file
+	// delegates to us (Delegate= in carlos-edge.service). Nil when there is
+	// no delegation — an old unit file, a dev run outside systemd, darwin —
+	// in which case children spawn exactly as before and simply have no
+	// per-instance readings.
+	cgm := cgroup.Setup(log.Printf)
+
 	cfg, err := activator.ConfigFromEnv()
 	if err != nil {
 		log.Fatalf("agent: %v", err)
@@ -148,6 +156,7 @@ func RunAgent(args []string) {
 				OptDir:  release.OptDir(),
 				DataDir: dd,
 				Cache:   cache,
+				Cgroups: cgm,
 			},
 			Unit: &activator.UnitBackend{OptDir: release.OptDir()},
 		}, reg) // the registry satisfies activator.DueStore directly
@@ -161,7 +170,7 @@ func RunAgent(args []string) {
 	go statusLoop(reg)
 	go domainsLoop(reg, peekAcmeCache(args))
 	go instancesLoop(reg)
-	go metricsLoop("")
+	go metricsLoop(cgm.Root())
 	go configSyncLoop(reg, svc, dd)
 	go configGenLoop(reg, svc, dd)
 	go socketAdvisoryLoop(reg, svc)
