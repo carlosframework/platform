@@ -26,9 +26,13 @@ type VersionTarget struct {
 func TargetKey(acct, app string) string { return appPrefix(acct, app) + "version-target.json" }
 
 // GetTarget reads the target; (nil, "", nil) when none is set — unset is a
-// state, not an error. The etag is returned for CAS on update.
+// state, not an error. The etag is returned for CAS on update. Like
+// validateProductionFlag and GetTag, a hit is validated before it is
+// trusted: an unsupported schema or a target that no longer parses as a
+// bare semver is refused rather than handed to a caller that assumes both.
 func GetTarget(ctx context.Context, s Store, acct, app string) (*VersionTarget, string, error) {
-	raw, etag, err := s.Get(ctx, TargetKey(acct, app))
+	key := TargetKey(acct, app)
+	raw, etag, err := s.Get(ctx, key)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, "", nil
 	}
@@ -37,7 +41,13 @@ func GetTarget(ctx context.Context, s Store, acct, app string) (*VersionTarget, 
 	}
 	var vt VersionTarget
 	if err := json.Unmarshal(raw, &vt); err != nil {
-		return nil, "", fmt.Errorf("version target at %s: %w", TargetKey(acct, app), err)
+		return nil, "", fmt.Errorf("version target at %s: %w", key, err)
+	}
+	if vt.Schema != 1 {
+		return nil, "", fmt.Errorf("version target at %s: unsupported schema %d", key, vt.Schema)
+	}
+	if _, ok := ParseSemVer(vt.Target); !ok {
+		return nil, "", fmt.Errorf("version target at %s: target %q is not a bare semver", key, vt.Target)
 	}
 	return &vt, etag, nil
 }
@@ -64,8 +74,13 @@ func SetTarget(ctx context.Context, s Store, acct, app, target, actor string, no
 
 // setTargetUnchecked writes the target with no tag comparison — the
 // auto-advance after a tag cut has already proved its ordering, and
-// re-checking would race the tag it just wrote. Last write wins: the
-// target is an intention, not a ledger.
+// re-checking would race the tag it just wrote. The write is still a real
+// CAS: a lost race returns ErrCASConflict like any other Put here, it does
+// not silently overwrite. The auto-advance caller treats that conflict as
+// ADVISORY and does not retry — whoever won the race was either an operator
+// raising the target (which must not be clobbered by a stale advance) or
+// another advance landing the same value, and both outcomes are fine to
+// leave as they are.
 //
 // Put mechanism: this codebase's Store.Put treats ifMatch "" as create-only
 // (If-None-Match: *) and non-empty ifMatch as replace-only against that
