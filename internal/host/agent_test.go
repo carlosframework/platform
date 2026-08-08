@@ -2,10 +2,18 @@ package host
 
 import (
 	"context"
+	"crypto/ed25519"
+	"encoding/base64"
 	"errors"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"sort"
 	"testing"
+	"time"
 
 	"github.com/carlosframework/platform/internal/appconfig"
+	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 )
@@ -384,5 +392,565 @@ func TestGenPollPassPrunesUnitAppsToo(t *testing.T) {
 	}
 	if len(errs) != 0 {
 		t.Fatalf("unexpected read errors: %v", errs)
+	}
+}
+
+// ---- cold-wake materialize hook (carlos-deploy spec §5) ---------------------
+
+// TestMaterializeHookDegradesToNil pins the safe degrade: a box with no
+// release store, or no (or a broken) release pubkey, gets a NIL hook — which
+// is today's behavior exactly, the ExecBackend's "no live binary" wake
+// failure. A non-nil hook built from a half-configured box would turn every
+// cold wake into a staging error that names the wrong problem.
+func TestMaterializeHookDegradesToNil(t *testing.T) {
+	reg, err := registry.Open(filepath.Join(t.TempDir(), "registry.db"))
+	if err != nil {
+		t.Fatalf("open registry: %v", err)
+	}
+	pub, _, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatalf("generate key: %v", err)
+	}
+	pubB64 := base64.StdEncoding.EncodeToString(pub)
+
+	for _, c := range []struct{ name, dir, pub string }{
+		{"no store, no key", "", ""},
+		{"store but no key", t.TempDir(), ""},
+		{"store but unparseable key", t.TempDir(), "not-base64!!"},
+		{"key but no store", "", pubB64},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			t.Setenv("CARLOS_DEPLOYMENT_BUCKET", "")
+			t.Setenv("CARLOS_DEPLOYMENT_DIR", c.dir)
+			t.Setenv("CARLOS_RELEASE_PUBKEY", c.pub)
+			if hook := materializeHook(reg, t.TempDir()); hook != nil {
+				t.Fatal("hook must be nil on a box that cannot adopt — nil is today's behavior")
+			}
+		})
+	}
+}
+
+// TestMaterializeHookStagesAColdRoute exercises the wired path end to end
+// through the very function the ExecBackend calls: a fully configured box, a
+// route with nothing staged, and after one hook call the live symlink exists
+// and names the channel head. This is what retires "no live binary" as a
+// wake-failure class (issue #77).
+func TestMaterializeHookStagesAColdRoute(t *testing.T) {
+	dir := t.TempDir()
+	optDir := t.TempDir()
+	s := release.NewDirStore(dir)
+	ctx := context.Background()
+	plat := runtime.GOOS + "-" + runtime.GOARCH
+
+	pub, priv, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatalf("generate key: %v", err)
+	}
+	reg, err := registry.Open(filepath.Join(t.TempDir(), "registry.db"))
+	if err != nil {
+		t.Fatalf("open registry: %v", err)
+	}
+	if err := reg.Upsert(registry.Route{
+		Host: "cold.example.com", Kind: "instance", App: "coldapp",
+		Channel: "canary/dev", Status: "ready",
+	}); err != nil {
+		t.Fatalf("upsert: %v", err)
+	}
+	m := release.Manifest{
+		App: "coldapp", Version: "abc1234", Kind: "binary",
+		Artifacts: map[string]release.Artifact{plat: {}},
+	}
+	if err := release.Ship(ctx, s, "bab", m, map[string][]byte{plat: []byte("cold build")}); err != nil {
+		t.Fatalf("Ship: %v", err)
+	}
+	if err := release.Promote(ctx, s, priv, "bab", "coldapp", "canary/dev", "abc1234"); err != nil {
+		t.Fatalf("Promote: %v", err)
+	}
+
+	t.Setenv("CARLOS_DEPLOYMENT_BUCKET", "")
+	t.Setenv("CARLOS_DEPLOYMENT_DIR", dir)
+	t.Setenv("CARLOS_RELEASE_PUBKEY", base64.StdEncoding.EncodeToString(pub))
+	t.Setenv("CARLOS_OPT_DIR", optDir)
+
+	hook := materializeHook(reg, t.TempDir())
+	if hook == nil {
+		t.Fatal("a fully configured box must get a hook")
+	}
+	if err := hook(ctx, "cold.example.com"); err != nil {
+		t.Fatalf("hook: %v", err)
+	}
+	if v, err := release.LiveVersion(optDir, "cold.example.com"); err != nil || v != "abc1234" {
+		t.Fatalf("live = %q, %v; want abc1234", v, err)
+	}
+}
+
+// restartTestRegistry is the bolt-backed registry the restart-dispatch tests
+// reason over — makeRestartRoute's whole job is to ask the registry what
+// backs a host, so a real registry (not a fake) is what the test needs.
+func restartTestRegistry(t *testing.T) *registry.Registry {
+	t.Helper()
+	reg, err := registry.Open(filepath.Join(t.TempDir(), "registry.db"))
+	if err != nil {
+		t.Fatalf("open registry: %v", err)
+	}
+	return reg
+}
+
+// TestMakeRestartRouteDispatchesOnBacking pins the correction this split
+// exists for: a unit tenant is try-restarted, an exec-backed instance is
+// Bounced. Before the split both took the systemctl path — and systemctl
+// cannot reach a child of the agent process, so a warm exec instance kept
+// serving its old binary until it happened to hibernate.
+func TestMakeRestartRouteDispatchesOnBacking(t *testing.T) {
+	reg := restartTestRegistry(t)
+	if err := reg.Upsert(registry.Route{
+		Host: "unit.test", Kind: "instance", App: "a", Status: "ready",
+		Backing: registry.BackingUnit,
+	}); err != nil {
+		t.Fatalf("upsert unit route: %v", err)
+	}
+	if err := reg.Upsert(registry.Route{
+		Host: "exec.test", Kind: "instance", App: "a", Status: "ready",
+	}); err != nil {
+		t.Fatalf("upsert exec route: %v", err)
+	}
+	var restarted, bounced []string
+	restart := makeRestartRoute(reg,
+		func(h string) { restarted = append(restarted, h) },
+		func(h string) bool { bounced = append(bounced, h); return true })
+	if err := restart("unit.test"); err != nil {
+		t.Fatalf("restart unit.test: %v", err)
+	}
+	if err := restart("exec.test"); err != nil {
+		t.Fatalf("restart exec.test: %v", err)
+	}
+	if len(restarted) != 1 || restarted[0] != "unit.test" {
+		t.Fatalf("unit path: %v", restarted)
+	}
+	if len(bounced) != 1 || bounced[0] != "exec.test" {
+		t.Fatalf("exec path: %v", bounced)
+	}
+}
+
+// TestMakeRestartRouteUnknownHostFallsBackToUnit: a host the registry cannot
+// answer for gets the OLD behavior (try-restart, a safe no-op for a
+// nonexistent unit) — never a bounce of a process we might not own.
+func TestMakeRestartRouteUnknownHostFallsBackToUnit(t *testing.T) {
+	reg := restartTestRegistry(t)
+	var restarted []string
+	restart := makeRestartRoute(reg, func(h string) { restarted = append(restarted, h) }, nil)
+	if err := restart("ghost.test"); err != nil {
+		t.Fatalf("restart ghost.test: %v", err)
+	}
+	if len(restarted) != 1 || restarted[0] != "ghost.test" {
+		t.Fatalf("fallback: %v", restarted)
+	}
+}
+
+// TestMakeRestartRouteExecFallsThroughWhenNothingBounced covers the state
+// issue #14 is about (adopt_advice.go's warning): a route claims exec backing
+// but a carlos-app@<host> unit is ACTIVE — an unstamped unit tenant. The
+// bounce finds nothing of its own to cycle and returns false, and try-restart
+// must still run, exactly as it did before the dispatch split. Same for a box
+// with no activator at all (nil bounce), which must not panic either.
+//
+// The cost when the route really is a sleeping exec child is one try-restart
+// of a stopped or absent unit — a no-op, at most one log line per version
+// change per host, since the callback only fires when the version moves.
+func TestMakeRestartRouteExecFallsThroughWhenNothingBounced(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		bounce func(string) bool
+	}{
+		{"no activator armed", nil},
+		{"activator armed but nothing awake", func(string) bool { return false }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reg := restartTestRegistry(t)
+			if err := reg.Upsert(registry.Route{
+				Host: "exec.test", Kind: "instance", App: "a", Status: "ready",
+			}); err != nil {
+				t.Fatalf("upsert exec route: %v", err)
+			}
+			var restarted []string
+			restart := makeRestartRoute(reg, func(h string) { restarted = append(restarted, h) }, tc.bounce)
+			if err := restart("exec.test"); err != nil {
+				t.Fatalf("restart exec.test: %v", err)
+			}
+			if len(restarted) != 1 || restarted[0] != "exec.test" {
+				t.Fatalf("a bounce that cycled nothing must fall through to try-restart: %v", restarted)
+			}
+		})
+	}
+}
+
+// TestAdoptPassBouncesAWarmHibernatingInstance is the end-to-end this task
+// exists for, through the real release.Pass with the real closure: an exec
+// instance minted the way provision does it (Hibernate: true, Backing "") is
+// warm when a new version lands, and it BOUNCES onto that version instead of
+// serving the old binary until it happens to hibernate.
+//
+// Before the RestartHibernating option this was dead code in production:
+// release.Pass split on the Hibernate FLAG and handed every flagged route
+// restart=nil, so the dispatch never ran for the routes it was written for.
+func TestAdoptPassBouncesAWarmHibernatingInstance(t *testing.T) {
+	dir := t.TempDir()
+	optDir := t.TempDir()
+	s := release.NewDirStore(dir)
+	ctx := context.Background()
+	plat := runtime.GOOS + "-" + runtime.GOARCH
+
+	pub, priv, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatalf("generate key: %v", err)
+	}
+	reg := restartTestRegistry(t)
+	// warm.test is awake; sleepy.test is not. Both are exec-backed hibernators
+	// — the shape provision/reconcile.go mints.
+	for _, h := range []string{"warm.test", "sleepy.test"} {
+		if err := reg.Upsert(registry.Route{
+			Host: h, Kind: "instance", App: "warmapp", Channel: "canary/dev",
+			Status: "ready", Hibernate: true,
+		}); err != nil {
+			t.Fatalf("upsert %s: %v", h, err)
+		}
+	}
+	m := release.Manifest{
+		App: "warmapp", Version: "v1", Kind: "binary",
+		Artifacts: map[string]release.Artifact{plat: {}},
+	}
+	if err := release.Ship(ctx, s, "bab", m, map[string][]byte{plat: []byte("build one")}); err != nil {
+		t.Fatalf("Ship: %v", err)
+	}
+	if err := release.Promote(ctx, s, priv, "bab", "warmapp", "canary/dev", "v1"); err != nil {
+		t.Fatalf("Promote: %v", err)
+	}
+
+	var tried, bounced []string
+	// The activator's answer: only warm.test has a running child. This is
+	// exactly Service.Bounce's contract — false when the host is not awake, and
+	// it never starts anything.
+	restart := makeRestartRoute(reg,
+		func(h string) { tried = append(tried, h) },
+		func(h string) bool {
+			bounced = append(bounced, h)
+			return h == "warm.test"
+		})
+
+	if err := release.Pass(ctx, reg, s, pub, optDir, restart, release.RestartHibernating(restart)); err != nil {
+		t.Fatalf("Pass: %v", err)
+	}
+
+	// The warm instance was cycled onto the new binary.
+	if len(bounced) != 2 {
+		t.Fatalf("both hibernators must be offered to the callback, got %v", bounced)
+	}
+	if len(tried) != 1 || tried[0] != "sleepy.test" {
+		t.Fatalf("only the host with nothing awake falls through to try-restart: %v", tried)
+	}
+	// And both adopted: the sleeper gets the repoint and execs the new binary
+	// at its natural next wake — it is never started by the pass.
+	for _, h := range []string{"warm.test", "sleepy.test"} {
+		if v, err := release.LiveVersion(optDir, h); err != nil || v != "v1" {
+			t.Fatalf("%s live = %q, %v; want v1", h, v, err)
+		}
+	}
+}
+
+// ---- fastConvergeLoop: serial poll + fast set (carlos-deploy spec §3-§4) ----
+
+// fastFixture is the shared shape of the fast-converge tick tests: a dir
+// store standing in for the deployment bucket, a bolt registry, a keypair,
+// and fresh opt/data dirs — internal/release's matFixture adapted to this
+// package's conventions (restartTestRegistry, real release helpers).
+type fastFixture struct {
+	store   release.Store
+	pub     ed25519.PublicKey
+	priv    ed25519.PrivateKey
+	reg     *registry.Registry
+	optDir  string
+	dataDir string
+}
+
+func newFastFixture(t *testing.T) *fastFixture {
+	t.Helper()
+	pub, priv, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatalf("generate key: %v", err)
+	}
+	return &fastFixture{
+		store:   release.NewDirStore(t.TempDir()),
+		pub:     pub,
+		priv:    priv,
+		reg:     restartTestRegistry(t),
+		optDir:  t.TempDir(),
+		dataDir: t.TempDir(),
+	}
+}
+
+// deps builds one tick's fastDeps with every seam pointed at the fixture.
+// fullPass, when non-nil, replaces the production reconcile→adopt→config-sync
+// set with a counter hook — the serial tests pin WHEN the set runs, not what
+// it does. The pass options come from fastPassOpts, the same builder
+// production uses, so a test exercising the sweep exercises the real option
+// set.
+func (f *fastFixture) deps(fullPass func()) *fastDeps {
+	restart := func(string) error { return nil }
+	d := &fastDeps{
+		reg:      f.reg,
+		store:    f.store,
+		pub:      f.pub,
+		optDir:   f.optDir,
+		restart:  restart,
+		passOpts: fastPassOpts(f.dataDir, func(host, ver string, err error) {}, restart),
+		fullPass: func(context.Context) {},
+	}
+	if fullPass != nil {
+		d.fullPass = func(context.Context) { fullPass() }
+	}
+	return d
+}
+
+// addRoute mints an adoptable instance route on the given channel — the
+// shape release.Pass sweeps (kind instance, ready, non-platform).
+func (f *fastFixture) addRoute(t *testing.T, host, channel string) {
+	t.Helper()
+	if err := f.reg.Upsert(registry.Route{
+		Host: host, Kind: "instance", App: "fastapp", Channel: channel,
+		Status: "ready",
+	}); err != nil {
+		t.Fatalf("upsert %s: %v", host, err)
+	}
+}
+
+// stageLive stages ver and points host's live symlink at it, so
+// release.LiveVersion answers ver — "this host has nothing outstanding".
+func (f *fastFixture) stageLive(t *testing.T, host, ver string) {
+	t.Helper()
+	if err := release.StageArtifact(f.optDir, "bab", ver, "fastapp", []byte("staged build")); err != nil {
+		t.Fatalf("StageArtifact: %v", err)
+	}
+	if err := release.PointLive(f.optDir, host, "bab", ver, "fastapp"); err != nil {
+		t.Fatalf("PointLive: %v", err)
+	}
+}
+
+// mutexProbeStore fails the test if any store call arrives while
+// reconcileMu is NOT held — the deterministic pin that reconcileSerialized
+// really runs provision.Reconcile under the package mutex (TryLock succeeds
+// only when nobody holds it). No goroutines, no sleeps: holding the mutex
+// for the duration of the store work IS the serialization property.
+type mutexProbeStore struct {
+	release.Store
+	t    *testing.T
+	hits *int
+}
+
+func (s *mutexProbeStore) probe() {
+	*s.hits++
+	if reconcileMu.TryLock() {
+		reconcileMu.Unlock()
+		s.t.Error("store consulted without reconcileMu held — a concurrent Reconcile pass could interleave and mass-retire fresh routes")
+	}
+}
+
+func (s *mutexProbeStore) Get(ctx context.Context, key string) ([]byte, string, error) {
+	s.probe()
+	return s.Store.Get(ctx, key)
+}
+
+func (s *mutexProbeStore) List(ctx context.Context, prefix string) ([]string, error) {
+	s.probe()
+	return s.Store.List(ctx, prefix)
+}
+
+// TestReconcileSerializedHoldsTheMutex pins finding-1's fix: Reconcile's
+// removal phase deletes any Provisioned in-scope route absent from its own
+// top-of-pass record snapshot, so two overlapping passes (instancesLoop's
+// 5-minute tick vs fastConvergeLoop's serial-triggered full set) could
+// delete a route the other pass had just minted — and the re-mint comes
+// back with capability grants revoked. Both loops therefore run Reconcile
+// only through reconcileSerialized, which must hold reconcileMu across the
+// whole pass.
+func TestReconcileSerializedHoldsTheMutex(t *testing.T) {
+	var hits int
+	s := &mutexProbeStore{Store: release.NewDirStore(t.TempDir()), t: t, hits: &hits}
+	reg := restartTestRegistry(t)
+	cfg := provision.ReconcileConfig{DataDir: t.TempDir()}
+	if err := reconcileSerialized(context.Background(), s, reg, cfg); err != nil {
+		t.Fatalf("reconcileSerialized: %v", err)
+	}
+	if hits == 0 {
+		t.Fatal("the probe store was never consulted — this test pinned nothing")
+	}
+}
+
+// TestFastTickActsOnSerialChangeNotBoot pins seed-don't-replay, in both of
+// its halves. An ABSENT serial object seeds at zero — absence is not
+// history, there is nothing to replay, and every production bucket starts
+// without the object, so a deployment's FIRST-EVER bump (0 → 1) must fire
+// rather than being swallowed as boot noise. A PRESENT object seeds at its
+// current value without replaying it (boot must not replay history —
+// adoptLoop's 1-minute first pass covers boot). After either seed, a CHANGE
+// runs the full pass set exactly once and an unchanged serial runs nothing.
+func TestFastTickActsOnSerialChangeNotBoot(t *testing.T) {
+	env := newFastFixture(t)
+	var passes int
+	d := env.deps(func() { passes++ })
+	now := time.Unix(1754640000, 0)
+	fastTick(context.Background(), d, now) // no serial object at all: seeds at zero, runs nothing
+	if passes != 0 {
+		t.Fatalf("an absent serial object must not run a pass, got %d", passes)
+	}
+	if err := release.BumpSerial(context.Background(), env.store, now); err != nil {
+		t.Fatalf("BumpSerial: %v", err)
+	}
+	fastTick(context.Background(), d, now.Add(2*time.Second)) // the deployment's first-ever bump
+	if passes != 1 {
+		t.Fatalf("the first-ever bump must fire (absence seeds at zero), got %d", passes)
+	}
+	fastTick(context.Background(), d, now.Add(10*time.Second)) // past clamp, unchanged serial
+	if passes != 1 {
+		t.Fatalf("unchanged serial must not re-run, got %d", passes)
+	}
+
+	// The boot rule for a PRESENT object: a restarted box (fresh state)
+	// seeds at the current value and must not replay it as a change.
+	var reboots int
+	d2 := env.deps(func() { reboots++ })
+	fastTick(context.Background(), d2, now.Add(12*time.Second)) // first sight of serial=1: SEED only
+	if reboots != 0 {
+		t.Fatalf("boot seed of a present object must not run a pass, got %d", reboots)
+	}
+	if err := release.BumpSerial(context.Background(), env.store, now); err != nil {
+		t.Fatalf("BumpSerial: %v", err)
+	}
+	fastTick(context.Background(), d2, now.Add(14*time.Second))
+	if reboots != 1 {
+		t.Fatalf("post-boot serial change must run the pass set once, got %d", reboots)
+	}
+}
+
+// TestFastTickClampsFullPasses pins the 5s clamp: a bump landing inside the
+// window is DEFERRED (the acted serial is not recorded), and the next tick
+// past the window fires it — a burst of console writes costs one pass set
+// per 5s, never one per write, and the last write is never lost.
+func TestFastTickClampsFullPasses(t *testing.T) {
+	env := newFastFixture(t)
+	var passes int
+	d := env.deps(func() { passes++ })
+	now := time.Unix(1754640000, 0)
+	if err := release.BumpSerial(context.Background(), env.store, now); err != nil {
+		t.Fatalf("BumpSerial: %v", err)
+	}
+	fastTick(context.Background(), d, now) // seed
+	if err := release.BumpSerial(context.Background(), env.store, now); err != nil {
+		t.Fatalf("BumpSerial: %v", err)
+	}
+	fastTick(context.Background(), d, now.Add(2*time.Second)) // pass 1
+	if err := release.BumpSerial(context.Background(), env.store, now); err != nil {
+		t.Fatalf("BumpSerial: %v", err)
+	}
+	fastTick(context.Background(), d, now.Add(4*time.Second)) // inside 5s clamp: deferred
+	if passes != 1 {
+		t.Fatalf("clamp: got %d passes", passes)
+	}
+	fastTick(context.Background(), d, now.Add(8*time.Second)) // clamp expired: fires
+	if passes != 2 {
+		t.Fatalf("deferred bump must fire after clamp, got %d", passes)
+	}
+}
+
+// TestFastSweepMembership pins who the fast sweep is FOR: canary/* routes
+// always (a direct-bucket operator promote never bumps the serial), unstaged
+// routes until they stage, staged non-canary routes never.
+func TestFastSweepMembership(t *testing.T) {
+	env := newFastFixture(t)
+	// three routes: a canary (always member), a staged edge route (not a
+	// member), an unstaged edge route (member until staged, then drops out).
+	env.addRoute(t, "canary.test", "canary/x")
+	env.addRoute(t, "staged.test", "edge")
+	env.stageLive(t, "staged.test", "abc1234") // mint its live symlink
+	env.addRoute(t, "cold.test", "edge")
+	members := env.deps(nil).fastMembers(time.Unix(1754640000, 0))
+	sort.Strings(members)
+	if want := []string{"canary.test", "cold.test"}; !slices.Equal(members, want) {
+		t.Fatalf("members = %v, want %v", members, want)
+	}
+}
+
+// TestFastSweepBackoffDoubles pins the per-host backoff that keeps a
+// permanently-unstageable route (nothing promoted, or a held head) from
+// costing store reads every 2s forever: 2s doubling to a 5-minute cap.
+func TestFastSweepBackoffDoubles(t *testing.T) {
+	env := newFastFixture(t)
+	env.addRoute(t, "broken.test", "edge") // nothing promoted: staging can never succeed
+	d := env.deps(nil)
+	now := time.Unix(1754640000, 0)
+	d.noteUnstaged("broken.test", now)
+	if m := d.fastMembers(now.Add(1 * time.Second)); len(m) != 0 {
+		t.Fatalf("inside backoff window, want no members, got %v", m)
+	}
+	if m := d.fastMembers(now.Add(3 * time.Second)); len(m) != 1 {
+		t.Fatalf("past first backoff, want member, got %v", m)
+	}
+	for i := 0; i < 20; i++ { // drive to the cap
+		d.noteUnstaged("broken.test", now)
+	}
+	if d.backoffFor("broken.test") != 5*time.Minute {
+		t.Fatalf("backoff cap = %v, want 5m", d.backoffFor("broken.test"))
+	}
+}
+
+// TestFastSweepBouncesAWarmHibernatingCanary pins, through the real option
+// builder (fastPassOpts) and the real closure (makeRestartRoute), that the
+// fast sweep's pass carries BOTH the positional restart and
+// release.RestartHibernating — dropping the option would silently restore
+// the dead-branch bug the option exists for (a warm exec hibernator keeps
+// serving its old binary until it happens to sleep) and no other test would
+// fail. warm.test (Hibernate: true) is only reachable via the option;
+// plain.test (Hibernate: false) is only reachable via the positional
+// restart; both must bounce.
+func TestFastSweepBouncesAWarmHibernatingCanary(t *testing.T) {
+	env := newFastFixture(t)
+	ctx := context.Background()
+	plat := runtime.GOOS + "-" + runtime.GOARCH
+
+	m := release.Manifest{
+		App: "fastapp", Version: "v1", Kind: "binary",
+		Artifacts: map[string]release.Artifact{plat: {}},
+	}
+	if err := release.Ship(ctx, env.store, "bab", m, map[string][]byte{plat: []byte("fast build")}); err != nil {
+		t.Fatalf("Ship: %v", err)
+	}
+	if err := release.Promote(ctx, env.store, env.priv, "bab", "fastapp", "canary/dev", "v1"); err != nil {
+		t.Fatalf("Promote: %v", err)
+	}
+	if err := env.reg.Upsert(registry.Route{
+		Host: "warm.test", Kind: "instance", App: "fastapp", Channel: "canary/dev",
+		Status: "ready", Hibernate: true,
+	}); err != nil {
+		t.Fatalf("upsert warm.test: %v", err)
+	}
+	env.addRoute(t, "plain.test", "canary/dev")
+
+	var bounced []string
+	restart := makeRestartRoute(env.reg,
+		func(string) {},
+		func(h string) bool { bounced = append(bounced, h); return true })
+	d := env.deps(nil)
+	d.restart = restart
+	d.passOpts = fastPassOpts(env.dataDir, func(host, ver string, err error) {}, restart)
+
+	fastTick(ctx, d, time.Unix(1754640000, 0))
+
+	sort.Strings(bounced)
+	if want := []string{"plain.test", "warm.test"}; !slices.Equal(bounced, want) {
+		t.Fatalf("bounced = %v, want %v (warm.test missing = RestartHibernating dropped; plain.test missing = positional restart dropped)", bounced, want)
+	}
+	for _, h := range []string{"warm.test", "plain.test"} {
+		if v, err := release.LiveVersion(env.optDir, h); err != nil || v != "v1" {
+			t.Fatalf("%s live = %q, %v; want v1", h, v, err)
+		}
 	}
 }

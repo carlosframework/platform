@@ -168,6 +168,14 @@ type apiChannel struct {
 // server's answer is the only place it exists.
 type apiPromoteResult struct {
 	NoOp bool
+	// Held mirrors the console's additive "held" field (Task 6, spec §6.6):
+	// true when this is a production app promoting into a rung that bakes.
+	// Present on BOTH the promoted and the no-op response — a repeated
+	// `carlos deploy` against an unheld app must still watch (the channel
+	// already points at the version, but an instance may not have converged
+	// yet), so deploy needs this fact on the no-op path too, not only on a
+	// fresh promotion.
+	Held bool `json:"held"`
 }
 
 type apiShipResult struct {
@@ -337,11 +345,12 @@ func (s *apiSession) promote(ctx context.Context, a apiAcct, app, version, chann
 	if status == http.StatusOK {
 		var res struct {
 			Result string `json:"result"`
+			Held   bool   `json:"held"`
 		}
 		if err := json.Unmarshal(body, &res); err != nil {
 			return apiPromoteResult{}, fmt.Errorf("promote: unreadable response: %w", err)
 		}
-		return apiPromoteResult{NoOp: res.Result == "noop"}, nil
+		return apiPromoteResult{NoOp: res.Result == "noop", Held: res.Held}, nil
 	}
 	if refErr, ok := stableRefusal(status, body); ok {
 		return apiPromoteResult{}, refErr
@@ -976,6 +985,17 @@ type apiInstanceRecord struct {
 	Channel   string `json:"channel"`
 	CreatedAt string `json:"created_at"`
 	CreatedBy string `json:"created_by"`
+	// StagedVersion is the console's additive staged_version join (Task 8,
+	// issue #78): whichever version a box's adopt pass last reported for
+	// this host, via status/boxes/<label>.json. Fresh-ish for as long as
+	// some box keeps reporting the host, but the console drops it from the
+	// join the moment that box goes stale (status.BoxStale) rather than
+	// going on serving a dark box's last-known version as if it were
+	// current — so empty here means EITHER no box has ever reported this
+	// host, or the one that did has gone silent. Always empty on a create
+	// response, since no box has adopted the record before this call
+	// returns it.
+	StagedVersion string `json:"staged_version"`
 }
 
 // instanceCreate asks the console to create one instance record — the

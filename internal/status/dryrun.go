@@ -65,6 +65,30 @@ var dryRunMetricsNeedles = []string{
 	"reconnecting",  // fixture Tunnel, verbatim (a real, valid Tunnel value)
 }
 
+// dryRunRouteVersionHost and dryRunRouteVersionVersion are Task 8's own
+// needle pair (#78): a THIRD un-opted route, distinct from leakyapp and
+// svc/internal above, whose only purpose is carrying a Version — the one
+// thing that makes CollectBox populate Box.Metrics.RouteVersions, this
+// package's one hostname-keyed field. Neither string reuses any existing
+// needle (not dryRunNeedles, not dryRunMetricsNeedles, not demoapp's own
+// "abc1234"): route_versions gets its own dedicated positive/negative check,
+// scope-split exactly like dryRunMetricsNeedles below, rather than riding
+// along on an assertion built for something else.
+const (
+	dryRunRouteVersionHost    = "staged-secret.internal"
+	dryRunRouteVersionVersion = "stagedver9012"
+)
+
+// dryRunRouteVersionNeedles is the scope-split pair for the fixture above:
+// REQUIRED inside status/boxes/*.json (proof that RouteVersions actually
+// attached — an unexercised field is a field this self-check can't vouch
+// for) and BANNED everywhere else DryRun publishes (proof that a
+// route_versions hostname, unlike a band word or an aggregate, never
+// reaches fleet.json or the rendered page). Same reasoning and the same
+// scan-loop shape as dryRunMetricsNeedles, because RouteVersions lives in
+// the identical private home: Box.Metrics.
+var dryRunRouteVersionNeedles = []string{dryRunRouteVersionHost, dryRunRouteVersionVersion}
+
 // ScanForLeaks reports which of banned's strings appear anywhere in j. It is
 // the single implementation both DryRun's self-check and
 // contract_test.go's scanForLeaks test helper run — the test package can't
@@ -82,12 +106,13 @@ func ScanForLeaks(j []byte, banned []string) []string {
 	return found
 }
 
-// dryRunFixtures builds a registry and probe set stuffed with needles: two
-// un-opted hosts (one instance, one service) that must vanish entirely, one
-// opted-in app that must survive by name, and mid-band fractions — 0.73 and
-// 0.95 sit inside the "busy"/"at-capacity" bands per snapshot.go's
-// 0.70/0.90 cuts, so banding actually gets exercised rather than trivially
-// cleared at an edge.
+// dryRunFixtures builds a registry and probe set stuffed with needles: three
+// un-opted hosts (one instance, one service, and one instance whose only job
+// is carrying a Version — see dryRunRouteVersionNeedles) that must vanish
+// from every public surface, one opted-in app that must survive by name, and
+// mid-band fractions — 0.73 and 0.95 sit inside the "busy"/"at-capacity"
+// bands per snapshot.go's 0.70/0.90 cuts, so banding actually gets exercised
+// rather than trivially cleared at an edge.
 func dryRunFixtures() ([]registry.Route, Probes) {
 	routes := []registry.Route{
 		{
@@ -101,6 +126,14 @@ func dryRunFixtures() ([]registry.Route, Probes) {
 		{
 			Host: "svc-secret.example.com", Kind: "service", App: "svc/internal",
 			Status: "ready",
+		},
+		{
+			// Un-opted, so its host must not surface via the apps feed either
+			// — the ONLY reason this route exists is to give CollectBox a
+			// Version to fold into Box.Metrics.RouteVersions (see the needle
+			// pair's own doc comment above).
+			Host: dryRunRouteVersionHost, Kind: "instance", App: "stagedapp",
+			Status: "ready", Version: dryRunRouteVersionVersion,
 		},
 	}
 
@@ -239,6 +272,11 @@ func DryRun(dir string, out io.Writer) error {
 	// the opt-in app: a leak-scan that finds nothing proves nothing about
 	// whether the thing that SHOULD be there actually is.
 	boxKeySeen := false
+	// routeVersionKeySeen is boxKeySeen's sibling for Task 8's own scoped
+	// pair (dryRunRouteVersionNeedles): whether the scan actually reached a
+	// status/boxes/ object carrying the route_versions fixture, so this
+	// self-check can't pass by simply never exercising RouteVersions.
+	routeVersionKeySeen := false
 
 	for _, key := range keys {
 		body, _, err := s.Get(ctx, key)
@@ -270,6 +308,20 @@ func DryRun(dir string, out io.Writer) error {
 			return fmt.Errorf("dry run: %s leaked raw Metrics fixture %v — Box.Metrics must never reach the public feed", key, leaks)
 		}
 
+		// dryRunRouteVersionNeedles gets the identical scope split as
+		// dryRunMetricsNeedles just above, for the identical reason:
+		// RouteVersions lives in Box.Metrics too, so status/boxes/*.json is
+		// its one privileged home and every other published key must never
+		// carry it.
+		if strings.HasPrefix(key, "status/boxes/") {
+			if leaks := ScanForLeaks(body, dryRunRouteVersionNeedles); len(leaks) == 0 {
+				return fmt.Errorf("dry run: %s: expected route_versions fixtures %v, found none — RouteVersions not attached?", key, dryRunRouteVersionNeedles)
+			}
+			routeVersionKeySeen = true
+		} else if leaks := ScanForLeaks(body, dryRunRouteVersionNeedles); len(leaks) > 0 {
+			return fmt.Errorf("dry run: %s leaked a route_versions fixture %v — RouteVersions must never reach the public feed", key, leaks)
+		}
+
 		// Page assets (index.html, status.css) aren't JSON and simply fail
 		// to decode here — silently skipped, since the band-digit check
 		// only means anything for objects that actually carry Load/Capacity
@@ -284,6 +336,9 @@ func DryRun(dir string, out io.Writer) error {
 
 	if !boxKeySeen {
 		return fmt.Errorf("dry run: no status/boxes/*.json object was scanned — Metrics scope check never ran")
+	}
+	if !routeVersionKeySeen {
+		return fmt.Errorf("dry run: no status/boxes/*.json object was scanned — route_versions scope check never ran")
 	}
 
 	fmt.Fprintln(out, "dry-run: no leaks")

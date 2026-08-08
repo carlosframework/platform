@@ -35,6 +35,8 @@ var expectedUnits = []string{
 	"carlos-litestream.service",
 	"carlos-restore-verify.service",
 	"carlos-restore-verify.timer",
+	"carlos-stage.path",
+	"carlos-stage.service",
 }
 
 // requireUnixSockets skips a test when the sandbox forbids unix-socket
@@ -156,6 +158,47 @@ func TestBootstrapWritesUnitsToStagingDir(t *testing.T) {
 	}
 	if strings.Contains(string(pathUnit), "Unit=carlos-adopt.service") {
 		t.Error("carlos-adopt.path must not start carlos-adopt.service — that unit adopts releases and nags on expired canaries")
+	}
+
+	// The release fast-convergence relay, and the same invariant: which unit
+	// the path starts. carlos-adopt.service prints the canary-TTL nag, an
+	// HOURLY visibility feature; this trigger fires on agent request, so
+	// aiming it there would repeat the same expired-canary lines every time a
+	// promotion could not be staged.
+	stagePath, err := os.ReadFile(filepath.Join(unitDir, "carlos-stage.path"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"PathChanged=/data/stage-requested",
+		"Unit=carlos-stage.service",
+		"WantedBy=multi-user.target",
+	} {
+		if !strings.Contains(string(stagePath), want) {
+			t.Errorf("carlos-stage.path: missing %q", want)
+		}
+	}
+	if strings.Contains(string(stagePath), "Unit=carlos-adopt.service") {
+		t.Error("carlos-stage.path must not start carlos-adopt.service — that unit nags on expired canaries, and this trigger is per-request")
+	}
+
+	// The staging pass must run -stage-only, and must NOT be startable by
+	// anything but its path unit.
+	stageSvc, err := os.ReadFile(filepath.Join(unitDir, "carlos-stage.service"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(stageSvc), "carlos adopt -stage-only") {
+		t.Error("carlos-stage.service must run `carlos adopt -stage-only` — the full pass would nag per request")
+	}
+	// A SECTION header, not any mention: the unit's own comment explains why
+	// it has no [Install], and a substring match would fail on the
+	// explanation. Same shape as carlos-config-sync.service, which documents
+	// the same choice the same way.
+	for _, line := range strings.Split(string(stageSvc), "\n") {
+		if strings.TrimSpace(line) == "[Install]" {
+			t.Error("carlos-stage.service must have no [Install] section: only carlos-stage.path should ever start it")
+		}
 	}
 
 	syncUnit, err := os.ReadFile(filepath.Join(unitDir, "carlos-config-sync.service"))

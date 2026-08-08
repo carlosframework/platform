@@ -275,10 +275,10 @@ func lostKeys(cur []byte, m *Manifest) (lost []string, parsed bool) {
 	return lost, true
 }
 
-// syncable mirrors release.adoptable: lifecycle-managed instances of a
+// syncable mirrors release.Adoptable: lifecycle-managed instances of a
 // known app, excluding platform-minted alias routes (an alias shares its
 // canonical route's process and therefore its canonical route's config —
-// see release.adoptable's own doc comment for why aliases are excluded
+// see release.Adoptable's own doc comment for why aliases are excluded
 // from adoption the same way).
 func syncable(rt registry.Route) bool {
 	return rt.Kind == "instance" && rt.App != "" && !rt.Platform &&

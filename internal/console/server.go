@@ -1911,6 +1911,11 @@ func (s *Server) handlePromote(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	// One announcement (carlos-deploy §3), placed after the optional flag flip
+	// rather than beside the promote's own audit row above, so it covers BOTH
+	// of this handler's box-consumed writes — the pointer and, when the
+	// checkbox was ticked, the production flag — in a single bump.
+	s.bumpSerial(ctx)
 	if baking && release.HoldFor(release.DefaultHolds, channel) > 0 {
 		msg += " Adopts after the bake window on each host — rollback never bakes."
 	}
@@ -1997,6 +2002,7 @@ func (s *Server) handleRollback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.audit(acct, app, addr, "rollback", "rolled back "+channel+" to "+target)
+	s.bumpSerial(ctx)
 	back("ok", "Rolled back "+channel+" to "+target+".")
 }
 
@@ -2056,6 +2062,10 @@ func (s *Server) handleProduction(w http.ResponseWriter, r *http.Request) {
 		back("err", "Could not update the production flag: "+err.Error())
 		return
 	}
+	// The flag is read on every box's adopt path (it decides whether a channel
+	// bakes at all), so both directions are box-consumed. OFF especially: it
+	// releases held versions, and that is the direction people wait on.
+	s.bumpSerial(ctx)
 	if on {
 		s.audit(acct, app, addr, "production", "enabled the supply-chain bake (production: on)")
 		back("ok", "Supply-chain bake enabled — beta and stable now hold before hosts adopt.")
@@ -2146,6 +2156,9 @@ func (s *Server) handleFastTrack(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.audit(acct, app, addr, "fast-track", "waived the bake window for "+ver+" on "+channel)
+	// A waiver re-signs the pointer to say "adopt this now" — the one write
+	// whose entire point is that boxes act on it immediately.
+	s.bumpSerial(ctx)
 	back("ok", "Fast-tracked "+ver+" on "+channel+" — hosts adopt on their next pass.")
 }
 
@@ -2247,6 +2260,9 @@ func (s *Server) handleNewCanary(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.audit(acct, app, addr, "canary-create", "created canary "+name+" at "+version)
+	// A channel pointer like any other: a route already following canary/<name>
+	// (attach-then-create is a real order) adopts it on the announced pass.
+	s.bumpSerial(ctx)
 	// Best-effort here: which URL to show in the success flash is cosmetic,
 	// so a registry hiccup just falls back to the generic "attach one" copy
 	// rather than failing the create that already succeeded.

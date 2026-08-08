@@ -1,0 +1,26 @@
+# Fast release convergence — carlos-adopt.path's twin for the OTHER half the
+# sandboxed agent cannot do itself. The agent's adoptLoop/fastConvergeLoop see a
+# promotion within seconds but run inside carlos-edge.service
+# (ProtectSystem=strict, no /opt write), so they can resolve the new pointer
+# and stage nothing; release.OnStageBlocked touches this file when that
+# happens. Without it a promote is invisible for up to an hour on a box that
+# noticed it immediately — the canary loop's 2-second cadence buys nothing,
+# because the step it is racing to perform is the one it is forbidden.
+#
+# It starts carlos-stage.service — `carlos adopt -stage-only` — deliberately
+# NOT carlos-adopt.service: that unit also prints the canary-TTL nag, an
+# HOURLY visibility feature, and this trigger fires per agent request. Same
+# split, and the same reason, as carlos-adopt.path pointing at
+# carlos-config-sync.service rather than the full pass.
+#
+# /data is hardcoded like every path in these unit files — a box with a
+# nonstandard data dir simply never fast-triggers and keeps the hourly floor.
+[Unit]
+Description=CARLOS release staging on agent request (fast release convergence)
+
+[Path]
+PathChanged=/data/stage-requested
+Unit=carlos-stage.service
+
+[Install]
+WantedBy=multi-user.target

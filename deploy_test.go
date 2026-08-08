@@ -1,0 +1,207 @@
+package main
+
+import (
+	"bytes"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+func TestResolveDeployChannel(t *testing.T) {
+	recs := []apiInstanceRecord{
+		{Host: "a.test", Channel: "canary/dev"},
+		{Host: "b.test", Channel: "canary/dev"},
+	}
+	ch, hosts, err := resolveDeployChannel(recs, "")
+	if err != nil || ch != "canary/dev" || len(hosts) != 2 {
+		t.Fatalf("%q %v %v", ch, hosts, err)
+	}
+	recs[1].Channel = "edge"
+	if _, _, err := resolveDeployChannel(recs, ""); err == nil {
+		t.Fatal("two channels with no -channel/-host must error")
+	}
+	ch, hosts, err = resolveDeployChannel(recs, "b.test")
+	if err != nil || ch != "edge" || len(hosts) != 1 || hosts[0] != "b.test" {
+		t.Fatalf("host-scoped: %q %v %v", ch, hosts, err)
+	}
+	if _, _, err := resolveDeployChannel(nil, ""); err == nil {
+		t.Fatal("no instances must error (hint: carlos instances create)")
+	}
+}
+
+// TestFilterChannelHosts pins the -channel+-host validation fix (task-9
+// review, finding 3): a -host that names no instance at all must error —
+// not silently produce zero hosts, which would let deploy ship and promote
+// against a typo'd host and only then shrug "no instance follows <channel>",
+// blaming the channel and never naming the host. A host that DOES exist but
+// simply isn't on the requested channel is not an error (the caller may be
+// pointing a channel at a host for the first time).
+func TestFilterChannelHosts(t *testing.T) {
+	recs := []apiInstanceRecord{
+		{Host: "a.test", Channel: "edge"},
+		{Host: "b.test", Channel: "beta"},
+	}
+	hosts, err := filterChannelHosts(recs, "edge", "")
+	if err != nil || len(hosts) != 1 || hosts[0] != "a.test" {
+		t.Fatalf("unscoped: %v %v", hosts, err)
+	}
+	hosts, err = filterChannelHosts(recs, "edge", "a.test")
+	if err != nil || len(hosts) != 1 || hosts[0] != "a.test" {
+		t.Fatalf("host-scoped, matching channel: %v %v", hosts, err)
+	}
+	hosts, err = filterChannelHosts(recs, "edge", "b.test")
+	if err != nil {
+		t.Fatalf("an existing host on a different channel must not error: %v", err)
+	}
+	if len(hosts) != 0 {
+		t.Fatalf("b.test follows beta, not edge — must not appear: %v", hosts)
+	}
+	if _, err := filterChannelHosts(recs, "edge", "typo.test"); err == nil {
+		t.Fatal("a -host naming no instance at all must error")
+	} else if !strings.Contains(err.Error(), "typo.test") {
+		t.Fatalf("error must name the offending host: %v", err)
+	}
+}
+
+func TestWatchVersionSucceedsWhenHeaderMatches(t *testing.T) {
+	var mu sync.Mutex
+	ver := "old1234"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		w.Header().Set("X-Carlos-Version", ver)
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK) // the 200 path this test pins stays unchanged
+	}))
+	defer srv.Close()
+	go func() { time.Sleep(30 * time.Millisecond); mu.Lock(); ver = "new5678"; mu.Unlock() }()
+	var out bytes.Buffer
+	err := watchVersion(&out, []watchTarget{{Host: "x.test", Origin: srv.URL}}, "new5678",
+		2*time.Second, 10*time.Millisecond)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), "x.test") {
+		t.Fatalf("live line missing: %q", out.String())
+	}
+}
+
+func TestWatchVersionTimeoutDiagnostics(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Carlos-Version", "old1234")
+	}))
+	defer srv.Close()
+	var out bytes.Buffer
+	err := watchVersion(&out, []watchTarget{{Host: "x.test", Origin: srv.URL}}, "new5678",
+		50*time.Millisecond, 10*time.Millisecond)
+	if err == nil {
+		t.Fatal("must time out")
+	}
+	if !strings.Contains(err.Error(), "old1234") {
+		t.Fatalf("diagnostic must name the version still serving: %v", err)
+	}
+}
+
+// TestWatchVersionMatchingHeaderNon2xxNotLive pins the fix: the edge stamps
+// X-Carlos-Version before proxying, so a tenant that dies on boot can answer
+// with the new version header attached to a 502. Matching the header alone
+// used to report that as "live" and exit 0 on a crash-looping deploy — the
+// success arm must gate on status too.
+func TestWatchVersionMatchingHeaderNon2xxNotLive(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Carlos-Version", "new5678")
+		w.WriteHeader(http.StatusBadGateway)
+	}))
+	defer srv.Close()
+	var out bytes.Buffer
+	err := watchVersion(&out, []watchTarget{{Host: "x.test", Origin: srv.URL}}, "new5678",
+		50*time.Millisecond, 10*time.Millisecond)
+	if err == nil {
+		t.Fatal("a 502 carrying the new version header must NOT be reported live")
+	}
+	if strings.Contains(out.String(), "live") {
+		t.Fatalf("must not print live: %q", out.String())
+	}
+	if !strings.Contains(err.Error(), "serving new5678 but HTTP 502") {
+		t.Fatalf("diagnostic must name the version and the failing status: %v", err)
+	}
+}
+
+// TestWatchVersionNoHeaderDiagnostic: 2xx with no header is the ONE shape
+// that really means "this edge predates X-Carlos-Version" — something is
+// being served here, it just isn't stamped.
+func TestWatchVersionNoHeaderDiagnostic(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	defer srv.Close()
+	var out bytes.Buffer
+	err := watchVersion(&out, []watchTarget{{Host: "x.test", Origin: srv.URL}}, "new5678",
+		50*time.Millisecond, 10*time.Millisecond)
+	if err == nil || !strings.Contains(err.Error(), "no X-Carlos-Version") {
+		t.Fatalf("old-edge diagnostic: %v", err)
+	}
+}
+
+// TestWatchVersionNonOKNoHeaderDiagnostic pins the split (review finding 2):
+// an activator 503 (wake failed) and a 404 (route not minted yet) also arrive
+// with no X-Carlos-Version, and calling those "the edge predates this
+// feature — the hourly pass will adopt it" sends the operator off to wait an
+// hour for a pass that cannot help. A non-2xx must name its status code and
+// the two things that actually produce it.
+func TestWatchVersionNonOKNoHeaderDiagnostic(t *testing.T) {
+	for _, code := range []int{http.StatusServiceUnavailable, http.StatusNotFound} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(code)
+		}))
+		var out bytes.Buffer
+		err := watchVersion(&out, []watchTarget{{Host: "x.test", Origin: srv.URL}}, "new5678",
+			50*time.Millisecond, 10*time.Millisecond)
+		srv.Close()
+		if err == nil {
+			t.Fatalf("HTTP %d: must time out", code)
+		}
+		if !strings.Contains(err.Error(), fmt.Sprintf("not serving (HTTP %d)", code)) {
+			t.Fatalf("HTTP %d diagnostic must name the status: %v", code, err)
+		}
+		if strings.Contains(err.Error(), "predates this feature") {
+			t.Fatalf("HTTP %d must not be reported as an old edge: %v", code, err)
+		}
+	}
+}
+
+// TestWatchVersionCacheBustsEveryPoll pins the fix for the edge's up-to-5min
+// cache TTL on X-Carlos-Version (internal/edge/edge.go, versionHeader): a
+// watch with no cache-bust could poll the same cached response for the whole
+// default 120s timeout and false-FAIL a deploy that already converged. Every
+// poll must carry a query parameter that differs from the previous one, so
+// the edge cache never serves a stale hit back to the watch.
+func TestWatchVersionCacheBustsEveryPoll(t *testing.T) {
+	var mu sync.Mutex
+	var queries []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		queries = append(queries, r.URL.RawQuery)
+		mu.Unlock()
+		w.Header().Set("X-Carlos-Version", "old1234")
+	}))
+	defer srv.Close()
+	var out bytes.Buffer
+	_ = watchVersion(&out, []watchTarget{{Host: "x.test", Origin: srv.URL}}, "new5678",
+		35*time.Millisecond, 10*time.Millisecond)
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(queries) < 2 {
+		t.Fatalf("expected multiple polls against a version that never matches, got %d: %v", len(queries), queries)
+	}
+	for _, q := range queries {
+		if q == "" {
+			t.Fatalf("poll missing cache-bust query param: %v", queries)
+		}
+	}
+	if queries[0] == queries[1] {
+		t.Fatalf("cache-bust param did not vary between polls: %v", queries)
+	}
+}

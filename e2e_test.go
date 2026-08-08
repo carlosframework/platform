@@ -3329,7 +3329,7 @@ func (f *routeTestFixture) routeOf(host string) registry.Route {
 // TestRouteBackingRefusesAnUnknownValue is the 2026-08-03 review's I1:
 // runRouteBacking's doc comment already claimed the value was checked "at the
 // flag before the registry is even opened", and nothing performed the check.
-// registry.SetBacking writes the column verbatim, and release.adoptable
+// registry.SetBacking writes the column verbatim, and release.Adoptable
 // compares against BackingUnit EXACTLY — so `-backing unti` was accepted,
 // stored "unti", and left the route neither unit-backed nor visibly wrong: the
 // migration's one write, silently a no-op that only shows up as an app that

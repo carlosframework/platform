@@ -470,6 +470,12 @@ func TestAPIPromoteHappy(t *testing.T) {
 	if v, present := out["noop"]; !present || v != false {
 		t.Fatalf("promote noop = %v (present=%v), want false", v, present)
 	}
+	// Additive (carlos-deploy §3): the CLI learns from this same answer
+	// whether what it just moved is waiting out a bake window. A canary never
+	// bakes, so this one is not held.
+	if v, present := out["held"]; !present || v != false {
+		t.Fatalf("promote held = %v (present=%v), want false", v, present)
+	}
 	cp := fx.channelVersion(t, "titogo", "canary/x")
 	if cp.Version != "abc1234" {
 		t.Fatalf("channel after promote = %q, want abc1234", cp.Version)

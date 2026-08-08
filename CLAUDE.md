@@ -41,6 +41,12 @@ of working around it. Box-local-only counts as a gap too. (2026-08-06:
 disk, so an agent went to Systems Manager to run it — the missing API-backed
 remote form was the bug.)
 
+The design-side corollary (Paul, 2026-08-08): **every `carlos` command is
+designed for a user with no access to the underlying infra and no box
+commands.** The command alone must complete the job — no follow-up SSM
+session, AWS console visit, or on-box verb may be required for it to
+deliver or verify its result.
+
 ## Build & test
 
 - `go build ./...`, `go vet ./...`, `go test ./... -count=1` — all clean, all
