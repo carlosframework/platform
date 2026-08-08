@@ -51,6 +51,12 @@ type passConfig struct {
 	// and every existing test — means the pass reports such a failure exactly
 	// as it always has and nothing else happens.
 	stageBlocked func(host, ver string, err error)
+
+	// restartHibernating is the callback hibernate-flagged routes get
+	// (RestartHibernating). nil — the default, and RunAdopt — keeps the
+	// original split: sleepers are repointed with restart=nil and no callback
+	// is consulted for them at all.
+	restartHibernating func(host string) error
 }
 
 // NagExpiredCanaries opts a Pass/PassFilter call into spec §5's nag: one
@@ -148,6 +154,42 @@ func OnStageBlocked(fn func(host, ver string, err error)) PassOption {
 	return func(c *passConfig) { c.stageBlocked = fn }
 }
 
+// RestartHibernating extends restart to hibernate-flagged routes, which
+// otherwise get the pure repoint (restart=nil) and are never offered to the
+// callback at all.
+//
+// It exists because the flag is not the question the restart decision
+// actually wants answered. Hibernate=true means "this route MAY sleep", not
+// "it is asleep right now" — an exec instance is minted hibernating
+// (provision/reconcile.go) and then spends every serving minute awake. With
+// the flag alone deciding, a busy exec child kept serving the binary its
+// live symlink no longer names until it happened to go idle. Handing the
+// callback the sleepers lets it answer the real question at the moment it
+// matters.
+//
+// This does NOT weaken "an adopt pass never wakes a sleeping host" — it moves
+// the guarantee from withholding the callback to the callback's own
+// semantics, and only a callback with those semantics may be passed here.
+// The agent's makeRestartRoute qualifies on both halves: activator Bounce
+// returns false without starting anything when the host is not awake, and
+// `systemctl try-restart` is defined as a no-op on a unit that is not
+// running. Nothing on either path can start a process. A callback that could
+// start one belongs on the awake loop only.
+//
+// DO NOT pass this from RunAdopt (carlos-adopt.service). That process is not
+// the activator's parent: the exec children belong to the agent, so its only
+// available restart is systemctl, which cannot reach them — offering it
+// sleepers would buy nothing and cost a try-restart per sleeping host per
+// version change. Set by the agent's in-process adoptLoop/canaryAdoptLoop
+// alone, the two loops that run inside the process owning the children.
+//
+// Sleepers are still adopted AFTER every awake host and still poison a bad
+// build the same way, both unchanged: the option decides who the callback
+// sees, never the order or the health gate.
+func RestartHibernating(restart func(host string) error) PassOption {
+	return func(c *passConfig) { c.restartHibernating = restart }
+}
+
 // stageBlocked reports whether err is the version store refusing a write to
 // THIS uid, rather than any of the many other ways staging fails. errors.Is
 // unwraps the *os.PathError that mkdir/openat return.
@@ -166,15 +208,23 @@ func stageBlocked(err error) bool {
 // fleet unchecked. Only foundation failures (registry unreadable, bake clock
 // unwritable) fail the pass.
 //
-// restart cycles an awake host's process onto the new symlink target (the
+// restart cycles a host's process onto the new symlink target (the
 // activator's proc converge); nil means symlink-only for every host. Hosts
-// whose route has Hibernate=true always get symlink-only and are NEVER
+// whose route has Hibernate=true get symlink-only by default and are NEVER
 // woken: an hourly wake would defeat hibernation, and the next wake execs
 // the new binary anyway since the spawn resolves live/<host> at exec time.
 // The trade (from Eleven): no health check for a sleeper — a bad build
 // surfaces at wake, recovered by Rollback, which repoints back. Hibernating
 // hosts are processed AFTER every awake host, so an awake host discovers a
 // boot-broken build (and poisons it) before any sleeper is moved onto it.
+//
+// RestartHibernating overrides only the FIRST half of that: it gives
+// hibernate-flagged hosts a restart callback too, because the flag means "may
+// sleep", not "is asleep" — a warm exec child must not go on serving a binary
+// its live symlink no longer names. It never makes the pass wake anything;
+// the option only accepts a callback that cannot start a process. See its doc
+// comment. Everything else above holds unchanged: sleepers still go last,
+// still poison a bad build, still have no health gate of their own.
 func Pass(ctx context.Context, reg *registry.Registry, s Store, pub ed25519.PublicKey, optDir string, restart func(host string) error, opts ...PassOption) error {
 	return PassFilter(ctx, reg, s, pub, optDir, restart, nil, opts...)
 }
@@ -420,10 +470,18 @@ func PassFilter(ctx context.Context, reg *registry.Registry, s Store, pub ed2551
 	}
 	for _, rt := range hibernating {
 		ptr := pointers[groupKey{RouteAccount(rt), rt.App, routeChannel(rt)}]
-		// restart=nil: hibernating hosts get the pure repoint — never woken.
-		// The capability converge still runs for them (a drop-in is unit
-		// text, not a wake); see adoptHost.
-		adoptHost(ctx, reg, s, optDir, bake, poisoned, rt, ptr, nil, now, cfg, bakeIgnore(rt))
+		// cfg.restartHibernating is nil by default (and for RunAdopt): the
+		// pure repoint, never woken. The capability converge still runs for
+		// them (a drop-in is unit text, not a wake); see adoptHost.
+		//
+		// When it IS set — the agent's in-process loops — the callback is
+		// consulted for sleepers too, and the "never woken" guarantee moves
+		// into the callback: RestartHibernating only accepts one that cannot
+		// start a process (Bounce is false-when-not-awake, try-restart is a
+		// no-op on a stopped unit). The flag says a route MAY sleep, not that
+		// it is asleep now, and a warm exec child must not keep serving a
+		// binary its symlink no longer names.
+		adoptHost(ctx, reg, s, optDir, bake, poisoned, rt, ptr, cfg.restartHibernating, now, cfg, bakeIgnore(rt))
 	}
 	return nil
 }
@@ -495,8 +553,12 @@ func RouteAccount(rt registry.Route) string {
 
 // adoptHost converges one host onto its channel head ptr (nil = the group's
 // pointer didn't resolve; skip quietly, the group phase already logged).
-// restart==nil is the symlink-only path (hibernating hosts, or a caller with
-// no proc manager): repoint and record, never wake, never health-gate.
+// restart==nil is the symlink-only path (a caller with no proc manager, or a
+// hibernating host on a pass that did not set RestartHibernating): repoint
+// and record, never wake, never health-gate. A hibernating host WITH that
+// option set arrives here with a non-nil callback and takes the ordinary
+// path — safe because the option only accepts a callback that cannot start a
+// process, so "never woken" survives the callback being consulted.
 // cfg is the call's PassOptions, already applied: cfg.nag nil (the ordinary
 // case) means the canary-TTL nag below never fires, never even builds its
 // string, and cfg.capsOps nil means the capability converge never runs at
@@ -587,9 +649,12 @@ func adoptHost(ctx context.Context, reg *registry.Registry, s Store, optDir stri
 	// the previous version's unit shape silently. Here a manifest this pass
 	// could not obtain REFUSES the version instead (capabilityPlan).
 	//
-	// A hibernating route reaches this with restart == nil and still
-	// converges: a drop-in is unit text, not a wake, and nothing below
-	// starts it.
+	// A hibernating route converges here too: a drop-in is unit text, not a
+	// wake, and nothing below starts it. (It reaches this with restart == nil
+	// on an ordinary pass, or with the RestartHibernating callback on the
+	// agent's loops — which cannot start anything either. In practice this
+	// branch is root-only regardless: cfg.capsOps is set by RunAdopt alone,
+	// and RunAdopt does not set RestartHibernating.)
 	var (
 		prev      caps.Snapshot
 		plan      caps.Plan

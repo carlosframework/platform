@@ -283,8 +283,18 @@ func adoptLoop(reg *registry.Registry, svc *activator.Service) {
 		// OnStageBlocked, by contrast, is exactly right here: it fires only
 		// when this sandboxed process cannot write the version store, and all
 		// it does is ask the root pass to do the part this one cannot.
+		//
+		// RestartHibernating, by contrast again, belongs HERE and not in
+		// RunAdopt: this process owns the exec children, so it is the only one
+		// whose restart callback can reach a warm hibernator at all. Without
+		// it the pass would split on the Hibernate FLAG and hand every exec
+		// instance the pure repoint — the flag says "may sleep", and a busy
+		// instance would go on serving the binary its symlink no longer names
+		// until it happened to go idle. Safe because makeRestartRoute cannot
+		// start a process on either of its paths; see release.RestartHibernating.
 		if err := release.Pass(ctx, reg, store, pub, optDir, restart,
-			release.BakeDir(dataDir()), release.OnStageBlocked(stageRequester(dataDir()))); err != nil {
+			release.BakeDir(dataDir()), release.OnStageBlocked(stageRequester(dataDir())),
+			release.RestartHibernating(restart)); err != nil {
 			log.Printf("agent: adopt pass: %v", err)
 		}
 	}
@@ -703,8 +713,15 @@ func canaryAdoptLoop(reg *registry.Registry, svc *activator.Service) {
 		// the one step of that pickup this process cannot perform. Throttled
 		// inside stageRequester — this tick is 2-3 seconds, the request is at
 		// most one a minute.
+		//
+		// RestartHibernating IS wired here too, and for the same reason as on
+		// adoptLoop: this process owns the exec children. It matters more on
+		// this loop than on any other — a canary is promoted precisely to be
+		// picked up in seconds, and the routes following canary/* are the warm
+		// ones somebody is watching.
 		if err := release.PassFilter(ctx, reg, store, pub, optDir, restart, isCanaryRoute,
-			release.BakeDir(dataDir()), release.OnStageBlocked(stageRequester(dataDir()))); err != nil {
+			release.BakeDir(dataDir()), release.OnStageBlocked(stageRequester(dataDir())),
+			release.RestartHibernating(restart)); err != nil {
 			log.Printf("agent: canary adopt pass: %v", err)
 		}
 	}
@@ -1237,10 +1254,23 @@ func statusTick(ctx context.Context, s release.Store, reg *registry.Registry, p 
 // cycled the process.
 //
 // Hosts the registry cannot answer for take the unit path: try-restart of a
-// nonexistent unit is a logged no-op, whereas a bounce of a process we might
-// not own is not. A nil bounce (no activator armed on this box) makes the
-// exec path a no-op rather than a fallthrough to systemctl — there is no
-// carlos-app@ unit behind an exec route to try-restart.
+// nonexistent unit is a no-op, whereas a bounce of a process we might not own
+// is not.
+//
+// A bounce that cycled NOTHING falls through to try-restart rather than
+// returning: an exec-backed route with an ACTIVE carlos-app@<host> unit is a
+// real state — an unstamped unit tenant, the one adopt_advice.go warns about
+// (issue #14) — and try-restart is what has always cycled it. The same
+// fallthrough covers a box with no activator armed at all. When the route
+// really is a sleeping exec child the cost is one try-restart of a stopped or
+// absent unit, which starts nothing and at worst logs once: this callback
+// only fires when the version actually moves (adoptHost early-returns on
+// cur == ver), so it is one line per version change per host, never per tick.
+//
+// Neither path can WAKE anything, which is what lets release.Pass hand this
+// callback hibernating routes (RestartHibernating): Bounce returns false
+// without starting anything when the host is not awake, and try-restart is
+// defined as a no-op on a unit that is not running.
 //
 // Errors are logged, never returned: a failed restart must not poison the
 // adopted version for the other hosts in the pass (release/adopt.go's rule).
@@ -1253,8 +1283,8 @@ func makeRestartRoute(reg *registry.Registry, tryRestart func(host string), boun
 		if err == nil && rt != nil && rt.Backing != registry.BackingUnit {
 			if bounce != nil && bounce(host) {
 				log.Printf("adopt: bounced exec instance %s onto its new version", host)
+				return nil
 			}
-			return nil
 		}
 		tryRestart(host)
 		return nil

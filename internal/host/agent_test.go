@@ -543,24 +543,112 @@ func TestMakeRestartRouteUnknownHostFallsBackToUnit(t *testing.T) {
 	}
 }
 
-// TestMakeRestartRouteExecWithNoActivatorIsANoOp: an exec-backed route on a
-// box with no activator armed must NOT fall through to systemctl — there is
-// no carlos-app@ unit behind an exec route, so try-restart would only log a
-// failure every pass. Nothing running, nothing to restart; and a nil bounce
-// must not panic.
-func TestMakeRestartRouteExecWithNoActivatorIsANoOp(t *testing.T) {
+// TestMakeRestartRouteExecFallsThroughWhenNothingBounced covers the state
+// issue #14 is about (adopt_advice.go's warning): a route claims exec backing
+// but a carlos-app@<host> unit is ACTIVE — an unstamped unit tenant. The
+// bounce finds nothing of its own to cycle and returns false, and try-restart
+// must still run, exactly as it did before the dispatch split. Same for a box
+// with no activator at all (nil bounce), which must not panic either.
+//
+// The cost when the route really is a sleeping exec child is one try-restart
+// of a stopped or absent unit — a no-op, at most one log line per version
+// change per host, since the callback only fires when the version moves.
+func TestMakeRestartRouteExecFallsThroughWhenNothingBounced(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		bounce func(string) bool
+	}{
+		{"no activator armed", nil},
+		{"activator armed but nothing awake", func(string) bool { return false }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reg := restartTestRegistry(t)
+			if err := reg.Upsert(registry.Route{
+				Host: "exec.test", Kind: "instance", App: "a", Status: "ready",
+			}); err != nil {
+				t.Fatalf("upsert exec route: %v", err)
+			}
+			var restarted []string
+			restart := makeRestartRoute(reg, func(h string) { restarted = append(restarted, h) }, tc.bounce)
+			if err := restart("exec.test"); err != nil {
+				t.Fatalf("restart exec.test: %v", err)
+			}
+			if len(restarted) != 1 || restarted[0] != "exec.test" {
+				t.Fatalf("a bounce that cycled nothing must fall through to try-restart: %v", restarted)
+			}
+		})
+	}
+}
+
+// TestAdoptPassBouncesAWarmHibernatingInstance is the end-to-end this task
+// exists for, through the real release.Pass with the real closure: an exec
+// instance minted the way provision does it (Hibernate: true, Backing "") is
+// warm when a new version lands, and it BOUNCES onto that version instead of
+// serving the old binary until it happens to hibernate.
+//
+// Before the RestartHibernating option this was dead code in production:
+// release.Pass split on the Hibernate FLAG and handed every flagged route
+// restart=nil, so the dispatch never ran for the routes it was written for.
+func TestAdoptPassBouncesAWarmHibernatingInstance(t *testing.T) {
+	dir := t.TempDir()
+	optDir := t.TempDir()
+	s := release.NewDirStore(dir)
+	ctx := context.Background()
+	plat := runtime.GOOS + "-" + runtime.GOARCH
+
+	pub, priv, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatalf("generate key: %v", err)
+	}
 	reg := restartTestRegistry(t)
-	if err := reg.Upsert(registry.Route{
-		Host: "exec.test", Kind: "instance", App: "a", Status: "ready",
-	}); err != nil {
-		t.Fatalf("upsert exec route: %v", err)
+	// warm.test is awake; sleepy.test is not. Both are exec-backed hibernators
+	// — the shape provision/reconcile.go mints.
+	for _, h := range []string{"warm.test", "sleepy.test"} {
+		if err := reg.Upsert(registry.Route{
+			Host: h, Kind: "instance", App: "warmapp", Channel: "canary/dev",
+			Status: "ready", Hibernate: true,
+		}); err != nil {
+			t.Fatalf("upsert %s: %v", h, err)
+		}
 	}
-	var restarted []string
-	restart := makeRestartRoute(reg, func(h string) { restarted = append(restarted, h) }, nil)
-	if err := restart("exec.test"); err != nil {
-		t.Fatalf("restart exec.test: %v", err)
+	m := release.Manifest{
+		App: "warmapp", Version: "v1", Kind: "binary",
+		Artifacts: map[string]release.Artifact{plat: {}},
 	}
-	if len(restarted) != 0 {
-		t.Fatalf("exec route must not take the systemctl path: %v", restarted)
+	if err := release.Ship(ctx, s, "bab", m, map[string][]byte{plat: []byte("build one")}); err != nil {
+		t.Fatalf("Ship: %v", err)
+	}
+	if err := release.Promote(ctx, s, priv, "bab", "warmapp", "canary/dev", "v1"); err != nil {
+		t.Fatalf("Promote: %v", err)
+	}
+
+	var tried, bounced []string
+	// The activator's answer: only warm.test has a running child. This is
+	// exactly Service.Bounce's contract — false when the host is not awake, and
+	// it never starts anything.
+	restart := makeRestartRoute(reg,
+		func(h string) { tried = append(tried, h) },
+		func(h string) bool {
+			bounced = append(bounced, h)
+			return h == "warm.test"
+		})
+
+	if err := release.Pass(ctx, reg, s, pub, optDir, restart, release.RestartHibernating(restart)); err != nil {
+		t.Fatalf("Pass: %v", err)
+	}
+
+	// The warm instance was cycled onto the new binary.
+	if len(bounced) != 2 {
+		t.Fatalf("both hibernators must be offered to the callback, got %v", bounced)
+	}
+	if len(tried) != 1 || tried[0] != "sleepy.test" {
+		t.Fatalf("only the host with nothing awake falls through to try-restart: %v", tried)
+	}
+	// And both adopted: the sleeper gets the repoint and execs the new binary
+	// at its natural next wake — it is never started by the pass.
+	for _, h := range []string{"warm.test", "sleepy.test"} {
+		if v, err := release.LiveVersion(optDir, h); err != nil || v != "v1" {
+			t.Fatalf("%s live = %q, %v; want v1", h, v, err)
+		}
 	}
 }
