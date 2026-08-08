@@ -258,9 +258,19 @@ func watchVersion(w io.Writer, targets []watchTarget, ver string, timeout, inter
 	// pending is a slice, not a map, so target order stays stable across
 	// sweeps — the goroutines below write into an indexed result slice keyed
 	// off this same order, and the "live" lines print in that order once the
-	// whole sweep has finished, never interleaved mid-flight.
-	pending := make([]watchTarget, len(targets))
-	copy(pending, targets)
+	// whole sweep has finished, never interleaved mid-flight. A map would
+	// have de-duped repeated hosts for free, so do that explicitly here,
+	// keeping each host's first occurrence — otherwise a duplicate host gets
+	// polled (and printed "live") twice per sweep.
+	seen := make(map[string]bool, len(targets))
+	pending := make([]watchTarget, 0, len(targets))
+	for _, t := range targets {
+		if seen[t.Host] {
+			continue
+		}
+		seen[t.Host] = true
+		pending = append(pending, t)
+	}
 	last := make(map[string]string, len(targets))
 	client := &http.Client{Timeout: 10 * time.Second}
 	deadline := time.Now().Add(timeout)

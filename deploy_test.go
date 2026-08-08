@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -173,15 +174,28 @@ func TestWatchVersionNonOKNoHeaderDiagnostic(t *testing.T) {
 
 // TestWatchVersionSweepsTargetsConcurrently pins the concurrency fix: with N
 // targets, a single tick must probe them all in parallel, not one after
-// another. Three origins each sleep 500ms before answering (already live, so
-// one sweep is enough) — sequential probing would take >=1.5s for the sweep
-// alone, parallel finishes in ~500ms. The 1.2s budget leaves generous margin
-// for CI noise while still failing hard on a regression to sequential polling.
+// another. Each origin bumps a counter shared across all three servers on
+// entry and drops it on exit, tracking the high-water mark: sequential
+// probing can never push that mark above 1, while true concurrency pushes it
+// to len(targets). Asserting on the high-water mark rather than a wall-clock
+// budget means CI scheduler noise can slow the run down without flaking the
+// test — only true sequential probing can fail it. The 100ms sleep just
+// needs to be long enough that three goroutines' Gets overlap inside it.
 func TestWatchVersionSweepsTargetsConcurrently(t *testing.T) {
-	const delay = 500 * time.Millisecond
+	const delay = 100 * time.Millisecond
+	var inFlight atomic.Int64
+	var maxInFlight atomic.Int64
 	newSrv := func() *httptest.Server {
 		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			n := inFlight.Add(1)
+			for {
+				cur := maxInFlight.Load()
+				if n <= cur || maxInFlight.CompareAndSwap(cur, n) {
+					break
+				}
+			}
 			time.Sleep(delay)
+			inFlight.Add(-1)
 			w.Header().Set("X-Carlos-Version", "new5678")
 		}))
 	}
@@ -196,14 +210,12 @@ func TestWatchVersionSweepsTargetsConcurrently(t *testing.T) {
 		targets[i] = watchTarget{Host: fmt.Sprintf("h%d.test", i), Origin: s.URL}
 	}
 	var out bytes.Buffer
-	start := time.Now()
 	err := watchVersion(&out, targets, "new5678", 5*time.Second, 10*time.Millisecond)
-	elapsed := time.Since(start)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if elapsed >= 1200*time.Millisecond {
-		t.Fatalf("sweep took %v — targets were probed sequentially, not concurrently", elapsed)
+	if got := maxInFlight.Load(); got != int64(len(targets)) {
+		t.Fatalf("max in-flight = %d, want %d — targets were probed sequentially, not concurrently", got, len(targets))
 	}
 	for _, target := range targets {
 		if !strings.Contains(out.String(), target.Host) {

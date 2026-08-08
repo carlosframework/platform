@@ -317,13 +317,13 @@ func (s *Server) handlePurgeApp(w http.ResponseWriter, r *http.Request) {
 		fail(purgeAdvice(err, app))
 		return
 	}
-	// No bumpSerial here, deliberately: PurgeApp only deletes objects under
-	// apps/<sqid>/<app>/ (releases, channels, tags, the production flag, the
-	// trash marker itself) for an app whose routes were already torn down and
-	// whose minting was already stopped at TRASH time (domains/reconcile.go
-	// leg 1c, provision/reconcile.go's trashedFor). There is nothing left
-	// here that a box's fast pass converges on — purge is bucket-and-name
-	// cleanup, invisible to the fleet either way.
+	// No bumpSerial here, deliberately: PurgeApp does delete box-parsed
+	// shapes (instance records, config objects) under apps/<sqid>/<app>/,
+	// but the fleet-visible teardown already happened, and was already
+	// announced, at TRASH time (domains/reconcile.go leg 1c,
+	// provision/reconcile.go's trashedFor bumped then). Once the trash
+	// marker itself is gone, a bump here buys nothing — reconcile's
+	// trashed-set no longer contains this app to converge on either way.
 	// The row LAST, mirroring the bucket-first rule the rest of this feature
 	// keeps: the row is the name reservation, and freeing a name while objects
 	// survived would let the next claim ship into another app's prefix.

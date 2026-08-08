@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -213,6 +214,12 @@ func TestStageManifestRoundTripsCapabilities(t *testing.T) {
 // binary, or the write fails ENOENT on every affected box, forever (seen
 // live, hourly, on both production boxes).
 func TestStageManifestCreatesTheAccountDir(t *testing.T) {
+	// Tighten the umask so the account dir StageManifest creates would come
+	// out non-traversable (0700) if the Chmod fix didn't run — otherwise the
+	// perm assertion below would pass even with the umask-masking bug back.
+	old := syscall.Umask(0o077)
+	defer syscall.Umask(old)
+
 	opt := t.TempDir()
 	// Pre-capability layout: versions/<ver>/<app>, no account level at all.
 	if err := StageArtifact(opt, "", "v1abc", "myapp", []byte("binary")); err != nil {
@@ -228,6 +235,13 @@ func TestStageManifestCreatesTheAccountDir(t *testing.T) {
 	}
 	if st.Mode().Perm() != 0o644 {
 		t.Fatalf("staged manifest mode = %v, want 0644", st.Mode().Perm())
+	}
+	dirSt, err := os.Stat(filepath.Dir(p))
+	if err != nil {
+		t.Fatalf("staged account dir: %v", err)
+	}
+	if dirSt.Mode().Perm() != 0o755 {
+		t.Fatalf("staged account dir mode = %v, want 0755", dirSt.Mode().Perm())
 	}
 }
 
