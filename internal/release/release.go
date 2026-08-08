@@ -766,6 +766,12 @@ func stableTag(ctx context.Context, s Store, acct, app, version, actor string, r
 		res.TagWarning = "promoted, but cutting the tag failed: " + err.Error()
 	case tag == nil:
 		res.TagWarning = "no tag cut: " + version + " is not a <target>-<n> iteration"
+	case tag.Release != version:
+		// EnsureTag found an existing tag, but it names a DIFFERENT iteration
+		// than the one just promoted (tag 0.5.0 -> 0.5.0-1, stable now serves
+		// 0.5.0-2): the tag does not describe this promotion, so it is not
+		// this promotion's tag.
+		res.TagWarning = fmt.Sprintf("%s is already tagged at %s — this promotion carries no tag", tag.Version, tag.Release)
 	default:
 		res.Tag = tag.Version
 	}

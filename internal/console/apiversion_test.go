@@ -145,6 +145,37 @@ func TestAPIVersionTargetSetStoreFailure(t *testing.T) {
 	}
 }
 
+// TestAPIVersionTargetSetNonMemberByteIdentical404: the PUT door is the one
+// handler in this file with a second gate after apiAccountApp — the write
+// budget (handleAPIVersionTargetSet's s.cli.write.allow) — and that gate must
+// never run, let alone answer, before membership is settled: a non-member's
+// PUT has to meet the exact byte-identical 404 an unknown app's PUT gets,
+// the same property TestAPIVersionTargetGetSet already pins for the GET door.
+//
+// Mutation-mindedness: move the write-budget check ahead of apiAccountApp (or
+// give it its own error body) and this is the test that notices — a
+// non-member would get a 429 or a differently-worded 404 instead of the
+// account-existence-blind refusal every other apicli.go door gives.
+func TestAPIVersionTargetSetNonMemberByteIdentical404(t *testing.T) {
+	fx := newConsoleFixture(t)
+	now := time.Now()
+	if _, err := fx.st.CreateAppIn(OpsAccountID, "km", "paul@keymail.dev", now); err != nil {
+		t.Fatal(err)
+	}
+	eve := cliToken(t, fx, "eve@keymail.dev", "code-version-target-put-eve")
+	token := cliToken(t, fx, "paul@keymail.dev", "code-version-target-put-member")
+
+	body := map[string]string{"target": "0.5.0"}
+	statusMember, bodyMember := putRaw(t, fx.ts.URL+"/api/cli/apps/bab/km/version-target", body, eve)
+	statusUnknown, bodyUnknown := putRaw(t, fx.ts.URL+"/api/cli/apps/bab/no-such-app/version-target", body, token)
+	if statusMember != http.StatusNotFound || statusUnknown != http.StatusNotFound {
+		t.Fatalf("non-member/unknown status = %d/%d, want both 404", statusMember, statusUnknown)
+	}
+	if bodyMember != bodyUnknown {
+		t.Fatalf("non-member body %q != unknown-app body %q — the 404 is not byte-identical", bodyMember, bodyUnknown)
+	}
+}
+
 // TestAPITagsListAndGet: the tags list omits the changelog, semver-descending
 // (0.10.0 above 0.6.0, which string order gets wrong); the single-tag door
 // carries the full changelog; a version never tagged is a 404.

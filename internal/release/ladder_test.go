@@ -314,3 +314,71 @@ func TestStablePromoteTagFailureIsAWarningNotAnError(t *testing.T) {
 		t.Fatalf("stable pointer = %+v, %v", p, err)
 	}
 }
+
+// A second iteration under a target already tagged by an earlier one must not
+// claim the earlier tag as its own. 0.5.0 got tagged at 0.5.0-1; when 0.5.0-2
+// later reaches stable, EnsureTag finds that existing tag (it names the same
+// target) and hands it back unchanged — the promotion is real, but it did not
+// cut or move the tag, so res.Tag must stay empty and the operator must be
+// told which iteration the tag actually names.
+//
+// Mutation-mindedness: report res.Tag = tag.Version regardless of tag.Release
+// and this is the test that catches it — a false "tagged 0.5.0" for a
+// promotion the tag does not describe.
+func TestStablePromoteAfterEarlierTagWarnsInsteadOfClaimingIt(t *testing.T) {
+	s := NewDirStore(t.TempDir())
+	ctx := context.Background()
+	priv, pub := testKeys(t)
+
+	shipLabelledIteration(t, s, "bab", "km", "0.5.0-1", "first", "- one")
+	climbToBeta(t, ctx, s, priv, "bab", "km", "0.5.0-1")
+	if _, err := PromoteOnLadder(ctx, s, priv, "bab", "km", "stable", "0.5.0-1", PromoteOptions{}); err != nil {
+		t.Fatal(err)
+	}
+
+	shipLabelledIteration(t, s, "bab", "km", "0.5.0-2", "second", "- two")
+	climbToBeta(t, ctx, s, priv, "bab", "km", "0.5.0-2")
+
+	res, err := PromoteOnLadder(ctx, s, priv, "bab", "km", "stable", "0.5.0-2", PromoteOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Tag != "" {
+		t.Fatalf("res.Tag = %q; a tag belonging to a different iteration must not be claimed", res.Tag)
+	}
+	if !strings.Contains(res.TagWarning, "already tagged at 0.5.0-1") {
+		t.Fatalf("TagWarning = %q; want it to name the iteration the tag actually carries", res.TagWarning)
+	}
+	// The promotion itself is real regardless of the tag warning.
+	p, err := Channel(ctx, s, pub, "bab", "km", "stable")
+	if err != nil || p.Version != "0.5.0-2" {
+		t.Fatalf("stable pointer = %+v, %v", p, err)
+	}
+}
+
+// A hotfix straight to stable — no rungs climbed — still cuts the version's
+// tag: the ladder gate is bypassed, but stable promotion's tag-cutting is not
+// gated on how the version got there.
+func TestHotfixToStableCutsTag(t *testing.T) {
+	s := NewDirStore(t.TempDir())
+	ctx := context.Background()
+	priv, _ := testKeys(t)
+
+	shipLabelledIteration(t, s, "bab", "km", "0.7.0-1", "urgent fix", "- patched the leak")
+
+	res, err := PromoteOnLadder(ctx, s, priv, "bab", "km", "stable", "0.7.0-1",
+		PromoteOptions{Hotfix: true, Actor: "paul@example.com"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res.Hotfix {
+		t.Fatalf("res.Hotfix = false for a hotfix promotion")
+	}
+	if res.Tag != "0.7.0" {
+		t.Fatalf("res.Tag = %q, TagWarning = %q; want 0.7.0 cut even via hotfix", res.Tag, res.TagWarning)
+	}
+	tag, err := GetTag(ctx, s, "bab", "km", "0.7.0")
+	if err != nil || tag.Release != "0.7.0-1" {
+		t.Fatalf("tag after hotfix promote: %+v, %v", tag, err)
+	}
+}

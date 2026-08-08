@@ -1,9 +1,11 @@
 // The CLI's version-target, tags and releases API (release versioning spec,
-// 2026-08-08): `carlos version target`, `carlos tags`, and the releases list
-// behind `carlos releases`. Every handler opens with s.apiAccountApp — the
-// SAME account/app 404 apicli.go's other doors give, so a non-member cannot
-// tell an app they don't belong to apart from one that does not exist by
-// probing any of these five routes either.
+// 2026-08-08): `carlos version target` and the releases list behind `carlos
+// releases`. The tags routes have no CLI verb of their own yet — their rows
+// feed `carlos channels`' tag annotations and the console's releases page,
+// and a future `carlos tags` verb may read them directly. Every handler
+// opens with s.apiAccountApp — the SAME account/app 404 apicli.go's other
+// doors give, so a non-member cannot tell an app they don't belong to apart
+// from one that does not exist by probing any of these five routes either.
 package console
 
 import (
@@ -103,7 +105,7 @@ func (s *Server) handleAPIVersionTargetSet(w http.ResponseWriter, r *http.Reques
 	writeJSON(w, http.StatusOK, map[string]string{"target": target})
 }
 
-// tagListRow is one row of `carlos tags` — deliberately WITHOUT Changelog,
+// tagListRow is one row of the tags list — deliberately WITHOUT Changelog,
 // which can run to several KB per tag and is not what a list view needs;
 // GetTag (below) is the door onto a single tag's full changelog.
 type tagListRow struct {
@@ -113,8 +115,10 @@ type tagListRow struct {
 	Actor    string    `json:"actor,omitempty"`
 }
 
-// handleAPITagsList answers `carlos tags`: every tag this app has cut,
-// semver-descending — release.ListTags' own order.
+// handleAPITagsList answers the tags list: every tag this app has cut,
+// semver-descending — release.ListTags' own order. `carlos channels` reads
+// this to annotate its TAG column and the console's releases page reads it
+// for the same join; there is no standalone `carlos tags` verb yet.
 func (s *Server) handleAPITagsList(w http.ResponseWriter, r *http.Request) {
 	_, acct, app, ok := s.apiAccountApp(w, r)
 	if !ok {
@@ -141,9 +145,9 @@ func (s *Server) handleAPITagsList(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"tags": out})
 }
 
-// handleAPITagGet answers `carlos tags <version>`: one tag, in full —
-// including the changelog the list route deliberately omits. A version this
-// app never tagged is a 404 naming the version, distinct from
+// handleAPITagGet answers a single tag, in full — including the changelog
+// the list route deliberately omits; the console's releases page renders it.
+// A version this app never tagged is a 404 naming the version, distinct from
 // apiAccountApp's byte-identical membership 404 above it: a member is told
 // exactly what is missing, because by the time this line runs membership is
 // already proved and there is nothing left to protect by staying vague.
