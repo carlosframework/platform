@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"fmt"
+	"os"
 
 	"github.com/carlosframework/platform/internal/registry"
 )
@@ -22,6 +23,17 @@ import (
 // host" all correctly leave the link absent. A caller about to exec the
 // binary needs the link, so an absent link is this function's error.
 //
+// And judged by a link that RESOLVES, not merely one that exists. The caller
+// is ExecBackend.ensureLiveLink, which reaches this hook whenever os.Stat of
+// the link fails — and os.Stat FOLLOWS symlinks, so "link present, staged
+// version gone" (an operator's /opt cleanup, a partially restored volume)
+// arrives here exactly like "link absent". The pass cannot repair that state
+// on its own: with the channel head unchanged, adoptHost's cur == ver
+// short-circuit sees the dangling link's version via os.Readlink and returns
+// having staged nothing. So a dangling link is reported as the error it is,
+// naming the missing target — never as success the caller would answer by
+// exec'ing a path that does not resolve.
+//
 // dataDir is where the bake clock lives (BakeDir; /data in production), so
 // the window a cold wake observes is the same one the hourly root pass
 // measures — a cold wake must never become a bake bypass by keeping its own
@@ -31,12 +43,18 @@ func MaterializeHost(ctx context.Context, reg *registry.Registry, s Store, pub e
 	if err := PassFilter(ctx, reg, s, pub, optDir, nil, only, BakeDir(dataDir)); err != nil {
 		return fmt.Errorf("materialize %s: %w", host, err)
 	}
-	v, err := LiveVersion(optDir, host)
-	if err != nil {
-		return fmt.Errorf("materialize %s: %w", host, err)
-	}
-	if v == "" {
+	link := LiveLink(optDir, host)
+	target, err := os.Readlink(link)
+	switch {
+	case err != nil && os.IsNotExist(err):
 		return fmt.Errorf("materialize %s: no adoptable head (nothing promoted for its channel, or the head is bake-held)", host)
+	case err != nil:
+		return fmt.Errorf("materialize %s: read live link %s: %w", host, link, err)
+	}
+	// The link is there; stat FOLLOWS it, so this is the question the caller
+	// actually has — is there a binary at the end of it?
+	if _, err := os.Stat(link); err != nil {
+		return fmt.Errorf("materialize %s: live link %s points at %s, which does not resolve (%v) — the staged version was removed; re-promote the channel or run `carlos adopt` on the box", host, link, target, err)
 	}
 	return nil
 }

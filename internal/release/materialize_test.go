@@ -3,6 +3,7 @@ package release
 import (
 	"context"
 	"crypto/ed25519"
+	"os"
 	"strings"
 	"testing"
 
@@ -106,6 +107,58 @@ func TestMaterializeHostUnknownHost(t *testing.T) {
 	env := newMatFixture(t)
 	if err := MaterializeHost(context.Background(), env.reg, env.store, env.pub, env.optDir, env.dataDir, "nope.test"); err == nil {
 		t.Fatal("unknown host must error")
+	}
+}
+
+// TestMaterializeHostDanglingLiveLink is the state this hook is ACTUALLY
+// called in as often as "no link at all": ExecBackend.ensureLiveLink invokes
+// Materialize when os.Stat of the link fails, and os.Stat FOLLOWS symlinks —
+// so "link present, staged version deleted" (an operator's /opt cleanup, a
+// partially restored volume) arrives here indistinguishably from "link
+// absent".
+//
+// The pass cannot repair it while the channel head is unchanged: adoptHost
+// reads the version off the dangling link with os.Readlink, sees cur == ver,
+// and returns having staged nothing. So the only honest answer is an error
+// naming the target — a nil here would be answered by the activator exec'ing
+// a path that does not resolve, which is the confusing failure this whole
+// function exists to remove.
+func TestMaterializeHostDanglingLiveLink(t *testing.T) {
+	env := newMatFixture(t)
+	ctx := context.Background()
+
+	shipRelease(t, env.store, "bab", "matapp", "abc1234", adoptPlatform, []byte("cold wake build"))
+	if err := Promote(ctx, env.store, env.priv, "bab", "matapp", "canary/dev", "abc1234"); err != nil {
+		t.Fatalf("Promote: %v", err)
+	}
+	addRoute(t, env.reg, "mat.test", "matapp", "canary/dev", false)
+
+	// The box staged and pointed the head, then lost the version store under
+	// it — the link survives and still reads "abc1234".
+	if err := StageArtifact(env.optDir, "bab", "abc1234", "matapp", []byte("cold wake build")); err != nil {
+		t.Fatalf("StageArtifact: %v", err)
+	}
+	if err := PointLive(env.optDir, "mat.test", "bab", "abc1234", "matapp"); err != nil {
+		t.Fatalf("PointLive: %v", err)
+	}
+	if err := os.RemoveAll(VersionPath(env.optDir, "bab", "abc1234", "matapp")); err != nil {
+		t.Fatalf("remove staged version: %v", err)
+	}
+	if v, _ := LiveVersion(env.optDir, "mat.test"); v != "abc1234" {
+		t.Fatalf("fixture is wrong: LiveVersion = %q, want the dangling link to still read abc1234", v)
+	}
+
+	err := MaterializeHost(ctx, env.reg, env.store, env.pub, env.optDir, env.dataDir, "mat.test")
+	if err == nil {
+		// If a future change makes the pass restage here, that is also a
+		// correct outcome — but only if the binary is genuinely back.
+		if _, statErr := os.Stat(LiveLink(env.optDir, "mat.test")); statErr != nil {
+			t.Fatalf("materialize reported success with a dangling live link (%v) — the activator would exec a path that does not resolve", statErr)
+		}
+		return
+	}
+	if !strings.Contains(err.Error(), "abc1234") {
+		t.Errorf("error %q does not name the missing target", err)
 	}
 }
 
