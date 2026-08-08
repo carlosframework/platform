@@ -160,6 +160,11 @@ type fakeBackend struct {
 	// target).
 	execVerFn func() string
 
+	// pidByHost, when a host is present, makes Start() return a pid-BEARING
+	// proc (pidProc) for it — modeling ExecBackend's childProc. Hosts absent
+	// from the map get the plain pid-less fakeProc, modeling unitProc.
+	pidByHost map[string]int
+
 	// Sidecar co-spawn. sidecarStaged is HasSidecar's answer (false by
 	// default, so every pre-co-spawn test doubles as the "host without a
 	// sidecar spawns none" case); sidecarErr injects spawn failures.
@@ -215,7 +220,7 @@ func (b *fakeBackend) Seed(_ context.Context, rt registry.Route) error {
 	return b.seedErr
 }
 
-func (b *fakeBackend) Start(context.Context, registry.Route) (Proc, string, error) {
+func (b *fakeBackend) Start(_ context.Context, rt registry.Route) (Proc, string, error) {
 	b.mu.Lock()
 	b.starts++
 	b.order = append(b.order, "start:instance")
@@ -224,6 +229,7 @@ func (b *fakeBackend) Start(context.Context, registry.Route) (Proc, string, erro
 	startErr := b.startErr
 	proc := &fakeProc{label: "instance", rec: b}
 	b.procs = append(b.procs, proc)
+	pid, hasPid := b.pidByHost[rt.Host]
 	b.mu.Unlock()
 	if startErr != nil {
 		return nil, "", startErr
@@ -235,8 +241,21 @@ func (b *fakeBackend) Start(context.Context, registry.Route) (Proc, string, erro
 	if fn != nil {
 		ver = fn()
 	}
+	if hasPid {
+		return &pidProc{fakeProc: proc, pid: pid}, ver, nil
+	}
 	return proc, ver, nil
 }
+
+// pidProc is fakeProc plus a pid — the shape ExecBackend's childProc has,
+// versus unitProc's pid-less one. AwakeExecPids distinguishes the two by
+// the optional Pid() interface, so the fakes must too.
+type pidProc struct {
+	*fakeProc
+	pid int
+}
+
+func (p *pidProc) Pid() int { return p.pid }
 
 func (b *fakeBackend) NextDue(context.Context, registry.Route) (int64, error) {
 	b.mu.Lock()
@@ -3246,5 +3265,59 @@ func TestExecBackendDoesNotNormalizeSquatterSocket(t *testing.T) {
 	}
 	if fi.Mode().Perm() != 0o600 {
 		t.Fatalf("squatter socket mode after Start = %o, want its own 600 — a socket our child did not bind is never ours to widen", fi.Mode().Perm())
+	}
+}
+
+// AwakeExecPids is the metrics sampler's seam (issue #118): the host→pid map
+// of awake exec children. Pid-less procs (unit-backed tenants — they report
+// via their own unit cgroup), dead children, and stopping entries must all
+// be excluded — a pid the sampler reads must belong to a process the
+// activator still vouches for.
+func TestAwakeExecPids(t *testing.T) {
+	a, b, _, _ := testActivator(t, time.Hour)
+	b.pidByHost = map[string]int{
+		"one.example.com":   4242,
+		"three.example.com": 4343,
+	}
+
+	if got := a.AwakeExecPids(); got != nil {
+		t.Fatalf("nothing awake: got %v, want nil", got)
+	}
+
+	for _, host := range []string{"one.example.com", "two.example.com", "three.example.com"} {
+		release, err := a.beginRequest(context.Background(), testRoute(host))
+		if err != nil {
+			t.Fatalf("beginRequest %s: %v", host, err)
+		}
+		release()
+	}
+
+	// two (pid-less, modeling a unit tenant) is excluded; one and three report.
+	got := a.AwakeExecPids()
+	if len(got) != 2 || got["one.example.com"] != 4242 || got["three.example.com"] != 4343 {
+		t.Fatalf("got %v, want one=4242 three=4343 only", got)
+	}
+
+	// A stopping entry is excluded the moment it flips, not once the stop
+	// finishes: hold three's stop open on its gate and look while it drains.
+	pThree := b.procs[2]
+	pThree.mu.Lock()
+	pThree.stopGate = make(chan struct{})
+	pThree.mu.Unlock()
+	if !a.Bounce("three.example.com") {
+		t.Fatal("Bounce three: not awake?")
+	}
+	if got := a.AwakeExecPids(); len(got) != 1 || got["one.example.com"] != 4242 {
+		t.Fatalf("with three stopping: got %v, want one=4242 only", got)
+	}
+	close(pThree.stopGate)
+
+	// A dead-but-unreaped child is excluded even before a sweep notices it.
+	pOne := b.procs[0]
+	pOne.mu.Lock()
+	pOne.dead = true
+	pOne.mu.Unlock()
+	if got := a.AwakeExecPids(); got != nil {
+		t.Fatalf("with one dead: got %v, want nil", got)
 	}
 }

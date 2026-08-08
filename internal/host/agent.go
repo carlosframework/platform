@@ -162,7 +162,7 @@ func RunAgent(args []string) {
 	go statusLoop(reg)
 	go domainsLoop(reg, peekAcmeCache(args))
 	go instancesLoop(reg)
-	go metricsLoop()
+	go metricsLoop(svc)
 	go configSyncLoop(reg, svc, dd)
 	go configGenLoop(reg, svc, dd)
 	go socketAdvisoryLoop(reg, svc)

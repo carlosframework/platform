@@ -88,3 +88,61 @@ func TestReadUnitRawReadsFromUnitDir(t *testing.T) {
 		t.Errorf("absent files must stay nil, got peak=%v r=%v w=%v", raw.memPeakBytes, raw.readBytes, raw.writeBytes)
 	}
 }
+
+// Exec children publish under the SAME carlos-app@<host>.service key the
+// console's owner allowlist matches (activator.UnitName) — that keying is
+// the whole fix for issue #118, so it's pinned here: get it wrong and the
+// readings publish fine but match nothing, silently reopening the gap.
+func TestExecInstanceReadingsKeysByUnitName(t *testing.T) {
+	cpu := int64(5_000_000)
+	got := execInstanceReadings(map[string]int{"lpay.bde.oncarlos.com": 4242}, func(pid int) unitRaw {
+		if pid != 4242 {
+			t.Fatalf("read called with pid %d, want 4242", pid)
+		}
+		return unitRaw{cpuUsec: &cpu}
+	})
+	raw, ok := got["carlos-app@lpay.bde.oncarlos.com.service"]
+	if !ok || len(got) != 1 {
+		t.Fatalf("got keys %v, want exactly carlos-app@lpay.bde.oncarlos.com.service", got)
+	}
+	if raw.cpuUsec == nil || *raw.cpuUsec != cpu {
+		t.Fatalf("reading not carried through: %v", raw.cpuUsec)
+	}
+
+	if execInstanceReadings(nil, nil) != nil {
+		t.Fatal("no pids must be nil, not an empty map")
+	}
+}
+
+func TestMergeUnitReadings(t *testing.T) {
+	v := func(n int64) unitRaw { return unitRaw{cpuUsec: &n} }
+	deref := func(u unitRaw) int64 { return *u.cpuUsec }
+
+	// Both sources present: union, cgroup wins the collision (it accounts a
+	// whole subtree; the pid reading is one process).
+	got := mergeUnitReadings(
+		map[string]unitRaw{"carlos-edge.service": v(1), "carlos-app@both.example.com.service": v(2)},
+		map[string]unitRaw{"carlos-app@x.example.com.service": v(3), "carlos-app@both.example.com.service": v(4)},
+	)
+	if len(got) != 3 {
+		t.Fatalf("got %d keys, want 3", len(got))
+	}
+	if deref(got["carlos-app@both.example.com.service"]) != 2 {
+		t.Fatal("collision must keep the cgroup reading")
+	}
+	if deref(got["carlos-edge.service"]) != 1 || deref(got["carlos-app@x.example.com.service"]) != 3 {
+		t.Fatal("non-colliding readings must survive from both sides")
+	}
+
+	// A failed cgroup walk (nil) with live exec children still reports them.
+	got = mergeUnitReadings(nil, map[string]unitRaw{"carlos-app@x.example.com.service": v(3)})
+	if len(got) != 1 {
+		t.Fatalf("nil cgroup side: got %v, want the exec reading alone", got)
+	}
+
+	// No exec children: the cgroup map passes through untouched — including
+	// nil staying nil ("no readings", not an empty set of them).
+	if mergeUnitReadings(nil, nil) != nil {
+		t.Fatal("both-nil must stay nil")
+	}
+}
