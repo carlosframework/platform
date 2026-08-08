@@ -195,17 +195,26 @@ func (s *Server) handleAPIReleasesList(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	// Neither Versions nor tagByRelease takes a context (both read via
-	// context.Background() internally, view.go's existing convention for
-	// this kind of best-effort page-render read) — so, unlike this file's
-	// other handlers, there is no request-scoped deadline to wire through.
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
 	versions, err := Versions(s.cfg.Releases, acct.Sqid, app)
 	if err != nil {
 		log.Printf("console: api releases list %s/%s: %v", acct.Sqid, app, err)
 		jsonError(w, http.StatusBadGateway, "could not read the releases")
 		return
 	}
-	byRelease := tagByRelease(s.cfg.Releases, acct.Sqid, app)
+	// Unlike the console's own releases page (handleAppReleases, server.go),
+	// which degrades a broken tags read to a tag-less page, an API caller
+	// that asked for tags and got a wrong 200 back with every tag silently
+	// missing would have no way to tell "no tags exist" from "the read
+	// failed" — so this propagates the error to the same 502 every other
+	// store failure in this file gets.
+	byRelease, err := tagByRelease(ctx, s.cfg.Releases, acct.Sqid, app)
+	if err != nil {
+		log.Printf("console: api releases list %s/%s: tags: %v", acct.Sqid, app, err)
+		jsonError(w, http.StatusBadGateway, "could not read the tags")
+		return
+	}
 	out := make([]map[string]any, 0, len(versions))
 	for _, v := range versions {
 		out = append(out, map[string]any{

@@ -174,9 +174,14 @@ type ChannelView struct {
 	// badge is permanent, like the hotfix badge.
 	FastTrack bool
 	// Tag is the semver tag pointing at this channel's current release, if
-	// any (release versioning spec, 2026-08-08) — set by joining against
-	// release.ListTags via tagByRelease. "" for a release nobody tagged, and
-	// for every channel below stable, which no tag ever names.
+	// any (release versioning spec, 2026-08-08). assembleChannels — the one
+	// builder every app-page tab AND the account home page's app list share
+	// — deliberately leaves this "": a full ListTags sweep is one List plus
+	// one GetTag per tag, and every render except the releases tab throws
+	// that read away unread. handleAppReleases fills it in, per row, after
+	// Assemble returns, from the one tag read that render already needs for
+	// its own Tags section. "" for a release nobody tagged, for every
+	// channel below stable (no tag ever names one), and on every OTHER tab.
 	Tag string
 	// Err degrades a missing or invalid channel pointer to one row's error
 	// text instead of a failed page.
@@ -445,24 +450,40 @@ func assembleCanaries(channels []ChannelView, routes []RouteView) []CanaryView {
 	return out
 }
 
-// tagByRelease maps release version -> tag version, one bucket list
-// (release versioning spec, 2026-08-08). This is the ONE place the join
-// between a shipped release and the tag that names it lives — every caller
-// that wants to know "does this release carry a tag" (assembleChannels
-// below, and apiversion.go's handleAPIReleasesList) reads this map rather
-// than building its own from release.ListTags. A listing failure degrades
-// to a nil map (every lookup then reports "no tag"), matching the rest of
-// this file's read-degrades-gracefully posture for a page render.
-func tagByRelease(s release.Store, acct, app string) map[string]string {
-	tags, err := release.ListTags(context.Background(), s, acct, app)
-	if err != nil {
-		return nil
-	}
+// tagIndex folds an already-read tag list into a release version -> tag
+// version map (release versioning spec, 2026-08-08) — the pure join, with
+// no store read of its own. This is the ONE place the fold lives: a caller
+// that already has a []release.Tag in hand (handleAppReleases, which reads
+// tags once for both its Tags section and this map) calls this directly
+// rather than re-listing just to build the same map tagByRelease below
+// would.
+func tagIndex(tags []release.Tag) map[string]string {
 	m := make(map[string]string, len(tags))
 	for _, t := range tags {
 		m[t.Release] = t.Version
 	}
 	return m
+}
+
+// tagByRelease is tagIndex plus the read, for a caller with no tag slice of
+// its own yet (apiversion.go's handleAPIReleasesList). Unlike a page
+// render's usual degrade-and-continue posture, a listing failure here is
+// RETURNED rather than swallowed into an empty map: an API caller that
+// asked for tags and silently got none back would see a wrong 200 instead
+// of the 502 a broken store deserves.
+//
+// Deliberately NOT called from assembleChannels: that builder is shared by
+// every app-page tab and the account home page's whole app list, and a full
+// ListTags sweep (one List, one GetTag per tag) thrown away by every
+// caller except the releases tab would be a full tag-history read on every
+// page view. handleAppReleases fills ChannelView.Tag itself, after Assemble
+// returns, from the one read that render already needs.
+func tagByRelease(ctx context.Context, s release.Store, acct, app string) (map[string]string, error) {
+	tags, err := release.ListTags(ctx, s, acct, app)
+	if err != nil {
+		return nil, err
+	}
+	return tagIndex(tags), nil
 }
 
 // assembleChannels lists the app's account-qualified channel pointers and
@@ -476,7 +497,6 @@ func assembleChannels(ctx context.Context, s release.Store, pub ed25519.PublicKe
 	if err != nil {
 		return []ChannelView{{Name: "(all)", Err: "listing channels: " + err.Error()}}
 	}
-	tags := tagByRelease(s, acct, app)
 	var names []string
 	for _, k := range keys {
 		name := strings.TrimPrefix(k, prefix)
@@ -497,7 +517,6 @@ func assembleChannels(ctx context.Context, s release.Store, pub ed25519.PublicKe
 			Name: name, Version: p.Version, PromotedAt: p.PromotedAt,
 			HasHistory: len(p.History) > 0,
 			FastTrack:  p.FastTrack,
-			Tag:        tags[p.Version],
 		}
 		// The trail is newest first, but a rollback carries it forward
 		// without appending: the entry that explains the CURRENT version is
@@ -675,6 +694,12 @@ func humanAge(d time.Duration) string {
 
 // versionsCap bounds the app page's release list.
 const versionsCap = 20
+
+// tagsCap bounds the releases tab's Tags section the same way versionsCap
+// bounds the table above it. release.ListTags is already semver-descending,
+// so this is a plain slice truncate — the newest tagsCap tags, not an
+// arbitrary subset.
+const tagsCap = 20
 
 // Versions lists an app's shipped releases — the distinct version dirs under
 // apps/<app>/releases/ with each manifest's kind and build stamp — newest

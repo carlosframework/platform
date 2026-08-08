@@ -1415,21 +1415,33 @@ func (s *Server) handleAppReleases(w http.ResponseWriter, r *http.Request) {
 		log.Printf("console: versions %s: %v", p.AppName, err)
 		p.FlashErr = "Could not list this app's releases."
 	}
-	// Versions itself never reads ListTags (view.go), so this tab does the
-	// join its own template needs: the tag pill on the Releases table, and
-	// the Tags section's changelogs below it (release versioning spec,
-	// 2026-08-08). tagByRelease is the one place the release->tag map gets
-	// built; the raw tag list for the changelog section is a second read of
-	// the same tags/ prefix, since a pill needs only the name but the Tags
-	// section needs the whole record.
+	// Versions itself never reads ListTags (view.go), and neither does
+	// assembleChannels any more — a full tag sweep thrown away by every
+	// OTHER app-page tab and the account home page's whole app list would
+	// be a needless read on every one of those renders (release versioning
+	// spec, 2026-08-08; view.go's tagByRelease doc comment has the full
+	// story). This tab is the one place that sweep pays for itself: ONE
+	// ListTags read serves the Tags section below (raw records, changelog
+	// and all, capped at tagsCap — ListTags' own semver-descending order),
+	// the Releases table's pill (view.go's tagIndex, the pure fold with no
+	// read of its own), and the Channels table's pill, backfilled onto
+	// Assemble's already-built ChannelView rows since assembleChannels
+	// itself leaves Tag "". A failed read degrades this tab's tag
+	// decoration only; the page still renders.
 	if tags, terr := release.ListTags(context.Background(), s.cfg.Releases, acct.Sqid, p.AppName); terr != nil {
 		log.Printf("console: tags %s: %v", p.AppName, terr)
 	} else {
-		p.Tags = tags
-		byRelease := tagByRelease(s.cfg.Releases, acct.Sqid, p.AppName)
+		byRelease := tagIndex(tags)
 		for i := range versions {
 			versions[i].Tag = byRelease[versions[i].Version]
 		}
+		for i := range p.Detail.Channels {
+			p.Detail.Channels[i].Tag = byRelease[p.Detail.Channels[i].Version]
+		}
+		if len(tags) > tagsCap {
+			tags = tags[:tagsCap]
+		}
+		p.Tags = tags
 	}
 	p.Versions = versions
 	// The canary form's "how do I give this a URL" copy — this tab's data, not

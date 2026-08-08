@@ -262,3 +262,47 @@ func TestAPIReleasesList(t *testing.T) {
 		t.Fatalf("row tag = %v, want 0.5.0", row["tag"])
 	}
 }
+
+// brokenTagsListStore fails every List against a tags/ prefix — a bucket
+// outage on the tag read specifically, not on the releases read ListTags's
+// caller already succeeded at.
+type brokenTagsListStore struct{ release.Store }
+
+const brokenTagsListStoreErr = "AccessDenied: s3://carlos-prod-secret-bucket/tags request id DEF456"
+
+func (b brokenTagsListStore) List(ctx context.Context, prefix string) ([]string, error) {
+	if strings.HasSuffix(prefix, "/tags/") {
+		return nil, errors.New(brokenTagsListStoreErr)
+	}
+	return b.Store.List(ctx, prefix)
+}
+
+// TestAPIReleasesListTagsStoreFailure: view.go's tagByRelease (the fetch
+// form, used here rather than the pure tagIndex fold since this handler has
+// no tag slice of its own) propagates a ListTags failure as an error rather
+// than an empty map — this pins that handleAPIReleasesList turns that error
+// into the same 502 every other broken-store read in this file gets,
+// rather than a 200 whose every row silently claims no tag exists.
+func TestAPIReleasesListTagsStoreFailure(t *testing.T) {
+	fx := newConsoleFixture(t)
+	now := time.Now()
+	if _, err := fx.st.CreateAppIn(OpsAccountID, "km", "paul@keymail.dev", now); err != nil {
+		t.Fatal(err)
+	}
+	token := cliToken(t, fx, "paul@keymail.dev", "code-releases-list-tagsfail")
+	if err := release.Ship(context.Background(), fx.rel, release.OpsAccount, release.Manifest{
+		Schema: 1, App: "km", Version: "0.5.0-1", Kind: "binary", BuiltAt: "2026-08-08T10:00:00Z",
+		Artifacts: map[string]release.Artifact{"linux-amd64": {File: "km"}},
+	}, map[string][]byte{"linux-amd64": []byte("bin")}); err != nil {
+		t.Fatal(err)
+	}
+	fx.srv.cfg.Releases = brokenTagsListStore{fx.rel}
+
+	status, out := getJSON(t, fx.ts.URL+"/api/cli/apps/bab/km/releases", token)
+	if status != http.StatusBadGateway {
+		t.Fatalf("releases list with a broken tags read = %d %v, want 502", status, out)
+	}
+	if msg := str(t, out, "error"); strings.Contains(msg, "AccessDenied") || strings.Contains(msg, "carlos-prod-secret-bucket") {
+		t.Fatalf("502 body leaks the store's own error text: %q", msg)
+	}
+}

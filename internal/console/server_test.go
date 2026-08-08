@@ -2083,3 +2083,49 @@ func TestPromoteFlashNamesTag(t *testing.T) {
 		t.Fatalf("no-op stable promote flash missing tag name:\n%s", body)
 	}
 }
+
+// TestPromoteFlashNamesTagWarning is the other half of the binding
+// constraint: a version that reaches stable but is NOT a "<target>-<n>"
+// iteration (a sha build, an explicit -version ship) carries no tag —
+// stableTag sets res.TagWarning instead of res.Tag (internal/release's
+// release.go), and the flash must say why, in parentheses, exactly as
+// tagSuffix builds it, not go silent about it.
+func TestPromoteFlashNamesTagWarning(t *testing.T) {
+	fx := newConsoleFixture(t)
+	c := signInPaul(t, fx)
+	csrf := sessionToken(t, fx, c)
+
+	shipVersion(t, fx, "kass", "v9")
+	postForm(t, c, fx.u("/apps/kass/promote"),
+		url.Values{"csrf": {csrf}, "version": {"v9"}, "new_channel": {"edge"}, "confirmed": {"1"}})
+	postForm(t, c, fx.u("/apps/kass/promote"),
+		url.Values{"csrf": {csrf}, "version": {"v9"}, "new_channel": {"beta"}, "confirmed": {"1"}})
+	postGated(t, fx, c, fx.u("/apps/kass/promote"),
+		url.Values{"csrf": {csrf}, "version": {"v9"}, "channel": {"stable"}, "confirmed": {"1"}})
+
+	_, _, body := get(t, c, fx.u("/apps/kass"))
+	// html/template escapes the flash text, so the literal angle brackets in
+	// TagWarning's "<target>-<n>" arrive as entities.
+	if !strings.Contains(body, "(no tag cut: v9 is not a &lt;target&gt;-&lt;n&gt; iteration)") {
+		t.Fatalf("promote-to-stable flash missing tag warning:\n%s", body)
+	}
+	if strings.Contains(body, " — tagged ") {
+		t.Fatalf("flash claims a tag was cut for a non-iteration version:\n%s", body)
+	}
+}
+
+// TestReleasesPageNoTagsSection: an app with no tags cut renders 200 and
+// omits the Tags section entirely — {{if .Tags}} must not print an empty
+// heading, and a nil/empty p.Tags must not be confused with a read failure.
+func TestReleasesPageNoTagsSection(t *testing.T) {
+	fx := newConsoleFixture(t)
+	c := signInPaul(t, fx)
+
+	status, _, body := get(t, c, fx.u("/apps/kass/releases"))
+	if status != http.StatusOK {
+		t.Fatalf("/apps/kass/releases = %d, want 200", status)
+	}
+	if strings.Contains(body, "<h2>Tags</h2>") {
+		t.Fatalf("Tags section rendered with no tags ever cut:\n%s", body)
+	}
+}
