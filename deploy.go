@@ -105,7 +105,7 @@ func runDeploy(args []string) {
 	}
 	targets := make([]watchTarget, 0, len(hosts))
 	for _, h := range hosts {
-		targets = append(targets, watchTarget{Host: h, Origin: "https://" + h})
+		targets = append(targets, watchTarget{Host: h, Origin: watchOrigin(h)})
 	}
 	if err := watchVersion(stdout, targets, *ver, *timeout, 2*time.Second); err != nil {
 		log.Fatalf("deploy: %v", err)
@@ -228,6 +228,20 @@ func filterChannelHosts(recs []apiInstanceRecord, channel, hostFlag string) ([]s
 // unit tests, which is never the same string as Host).
 type watchTarget struct{ Host, Origin string }
 
+// watchOrigin maps an instance host to the origin the watch dials. In
+// production this is always https://<host> — the public URL the operator
+// will visit, with no scheme or port to configure, because that is the only
+// thing an instance record's host ever means.
+//
+// It is a var solely so the deploy e2e (deploy_e2e_test.go) can point the
+// watch leg at a loopback httptest stand-in for the edge: a test server
+// lives at 127.0.0.1:<port>, which is never a routable instance hostname,
+// so without this seam the composed verb could only be tested up to the
+// promote. Nothing in the binary reassigns it, and nothing should: an
+// operator-configurable scheme here would be a way to deploy while watching
+// something other than the URL people actually visit.
+var watchOrigin = func(host string) string { return "https://" + host }
+
 // watchVersion polls each target's origin until it serves ver on
 // X-Carlos-Version — the deploy verb's exit criterion (spec §6 step 5, §7).
 // Every poll appends a query parameter that changes from the previous poll
@@ -263,7 +277,20 @@ func watchVersion(w io.Writer, targets []watchTarget, ver string, timeout, inter
 			case got == ver:
 				fmt.Fprintf(w, "%s https://%s\n", colorFor(w).ok("live"), host)
 				delete(pending, host)
+			case got == "" && resp.StatusCode/100 != 2:
+				// A non-2xx with no header is not an old edge — it is an edge
+				// that answered and had nothing good to serve: an activator
+				// 503 because the wake failed or timed out, a 404 because the
+				// route has not been minted yet, a 502 from a tenant that
+				// died on boot. Reporting those as "edge predates this
+				// feature — the hourly pass will adopt it" sends the operator
+				// off to wait for a pass that will not help (review finding
+				// 2): the status code is the diagnostic, so print it.
+				last[host] = fmt.Sprintf("not serving (HTTP %d) — instance failing to wake, or route not live yet", resp.StatusCode)
 			case got == "":
+				// 2xx and no header: something IS being served here, it just
+				// isn't stamped — the only shape that really is an edge from
+				// before X-Carlos-Version existed.
 				last[host] = "no X-Carlos-Version header (edge predates this feature — the hourly pass will adopt it)"
 			default:
 				last[host] = "still serving " + got

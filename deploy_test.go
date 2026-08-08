@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -103,6 +104,9 @@ func TestWatchVersionTimeoutDiagnostics(t *testing.T) {
 	}
 }
 
+// TestWatchVersionNoHeaderDiagnostic: 2xx with no header is the ONE shape
+// that really means "this edge predates X-Carlos-Version" — something is
+// being served here, it just isn't stamped.
 func TestWatchVersionNoHeaderDiagnostic(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
 	defer srv.Close()
@@ -111,6 +115,33 @@ func TestWatchVersionNoHeaderDiagnostic(t *testing.T) {
 		50*time.Millisecond, 10*time.Millisecond)
 	if err == nil || !strings.Contains(err.Error(), "no X-Carlos-Version") {
 		t.Fatalf("old-edge diagnostic: %v", err)
+	}
+}
+
+// TestWatchVersionNonOKNoHeaderDiagnostic pins the split (review finding 2):
+// an activator 503 (wake failed) and a 404 (route not minted yet) also arrive
+// with no X-Carlos-Version, and calling those "the edge predates this
+// feature — the hourly pass will adopt it" sends the operator off to wait an
+// hour for a pass that cannot help. A non-2xx must name its status code and
+// the two things that actually produce it.
+func TestWatchVersionNonOKNoHeaderDiagnostic(t *testing.T) {
+	for _, code := range []int{http.StatusServiceUnavailable, http.StatusNotFound} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(code)
+		}))
+		var out bytes.Buffer
+		err := watchVersion(&out, []watchTarget{{Host: "x.test", Origin: srv.URL}}, "new5678",
+			50*time.Millisecond, 10*time.Millisecond)
+		srv.Close()
+		if err == nil {
+			t.Fatalf("HTTP %d: must time out", code)
+		}
+		if !strings.Contains(err.Error(), fmt.Sprintf("not serving (HTTP %d)", code)) {
+			t.Fatalf("HTTP %d diagnostic must name the status: %v", code, err)
+		}
+		if strings.Contains(err.Error(), "predates this feature") {
+			t.Fatalf("HTTP %d must not be reported as an old edge: %v", code, err)
+		}
 	}
 }
 
