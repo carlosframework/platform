@@ -171,6 +171,47 @@ func TestWatchVersionNonOKNoHeaderDiagnostic(t *testing.T) {
 	}
 }
 
+// TestWatchVersionSweepsTargetsConcurrently pins the concurrency fix: with N
+// targets, a single tick must probe them all in parallel, not one after
+// another. Three origins each sleep 500ms before answering (already live, so
+// one sweep is enough) — sequential probing would take >=1.5s for the sweep
+// alone, parallel finishes in ~500ms. The 1.2s budget leaves generous margin
+// for CI noise while still failing hard on a regression to sequential polling.
+func TestWatchVersionSweepsTargetsConcurrently(t *testing.T) {
+	const delay = 500 * time.Millisecond
+	newSrv := func() *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			time.Sleep(delay)
+			w.Header().Set("X-Carlos-Version", "new5678")
+		}))
+	}
+	srvs := []*httptest.Server{newSrv(), newSrv(), newSrv()}
+	defer func() {
+		for _, s := range srvs {
+			s.Close()
+		}
+	}()
+	targets := make([]watchTarget, len(srvs))
+	for i, s := range srvs {
+		targets[i] = watchTarget{Host: fmt.Sprintf("h%d.test", i), Origin: s.URL}
+	}
+	var out bytes.Buffer
+	start := time.Now()
+	err := watchVersion(&out, targets, "new5678", 5*time.Second, 10*time.Millisecond)
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if elapsed >= 1200*time.Millisecond {
+		t.Fatalf("sweep took %v — targets were probed sequentially, not concurrently", elapsed)
+	}
+	for _, target := range targets {
+		if !strings.Contains(out.String(), target.Host) {
+			t.Fatalf("live line missing for %s: %q", target.Host, out.String())
+		}
+	}
+}
+
 // TestWatchVersionCacheBustsEveryPoll pins the fix for the edge's up-to-5min
 // cache TTL on X-Carlos-Version (internal/edge/edge.go, versionHeader): a
 // watch with no cache-bust could poll the same cached response for the whole
