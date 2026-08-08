@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/appconfig"
+	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 )
@@ -734,33 +735,99 @@ func (f *fastFixture) stageLive(t *testing.T, host, ver string) {
 	}
 }
 
-// TestFastTickActsOnSerialChangeNotBoot pins seed-don't-replay: the first
-// sight of the serial object only records it (boot must not replay history —
-// adoptLoop's 1-minute first pass covers boot), a subsequent CHANGE runs the
-// full pass set exactly once, and an unchanged serial runs nothing.
+// mutexProbeStore fails the test if any store call arrives while
+// reconcileMu is NOT held — the deterministic pin that reconcileSerialized
+// really runs provision.Reconcile under the package mutex (TryLock succeeds
+// only when nobody holds it). No goroutines, no sleeps: holding the mutex
+// for the duration of the store work IS the serialization property.
+type mutexProbeStore struct {
+	release.Store
+	t    *testing.T
+	hits *int
+}
+
+func (s *mutexProbeStore) probe() {
+	*s.hits++
+	if reconcileMu.TryLock() {
+		reconcileMu.Unlock()
+		s.t.Error("store consulted without reconcileMu held — a concurrent Reconcile pass could interleave and mass-retire fresh routes")
+	}
+}
+
+func (s *mutexProbeStore) Get(ctx context.Context, key string) ([]byte, string, error) {
+	s.probe()
+	return s.Store.Get(ctx, key)
+}
+
+func (s *mutexProbeStore) List(ctx context.Context, prefix string) ([]string, error) {
+	s.probe()
+	return s.Store.List(ctx, prefix)
+}
+
+// TestReconcileSerializedHoldsTheMutex pins finding-1's fix: Reconcile's
+// removal phase deletes any Provisioned in-scope route absent from its own
+// top-of-pass record snapshot, so two overlapping passes (instancesLoop's
+// 5-minute tick vs fastConvergeLoop's serial-triggered full set) could
+// delete a route the other pass had just minted — and the re-mint comes
+// back with capability grants revoked. Both loops therefore run Reconcile
+// only through reconcileSerialized, which must hold reconcileMu across the
+// whole pass.
+func TestReconcileSerializedHoldsTheMutex(t *testing.T) {
+	var hits int
+	s := &mutexProbeStore{Store: release.NewDirStore(t.TempDir()), t: t, hits: &hits}
+	reg := restartTestRegistry(t)
+	cfg := provision.ReconcileConfig{DataDir: t.TempDir()}
+	if err := reconcileSerialized(context.Background(), s, reg, cfg); err != nil {
+		t.Fatalf("reconcileSerialized: %v", err)
+	}
+	if hits == 0 {
+		t.Fatal("the probe store was never consulted — this test pinned nothing")
+	}
+}
+
+// TestFastTickActsOnSerialChangeNotBoot pins seed-don't-replay, in both of
+// its halves. An ABSENT serial object seeds at zero — absence is not
+// history, there is nothing to replay, and every production bucket starts
+// without the object, so a deployment's FIRST-EVER bump (0 → 1) must fire
+// rather than being swallowed as boot noise. A PRESENT object seeds at its
+// current value without replaying it (boot must not replay history —
+// adoptLoop's 1-minute first pass covers boot). After either seed, a CHANGE
+// runs the full pass set exactly once and an unchanged serial runs nothing.
 func TestFastTickActsOnSerialChangeNotBoot(t *testing.T) {
 	env := newFastFixture(t)
 	var passes int
 	d := env.deps(func() { passes++ })
 	now := time.Unix(1754640000, 0)
-	fastTick(context.Background(), d, now) // no serial object at all: seeds nothing, runs nothing
-	if err := release.BumpSerial(context.Background(), env.store, now); err != nil {
-		t.Fatalf("BumpSerial: %v", err)
-	}
-	fastTick(context.Background(), d, now.Add(2*time.Second)) // first sight: SEED only
+	fastTick(context.Background(), d, now) // no serial object at all: seeds at zero, runs nothing
 	if passes != 0 {
-		t.Fatalf("boot seed must not run a pass, got %d", passes)
+		t.Fatalf("an absent serial object must not run a pass, got %d", passes)
 	}
 	if err := release.BumpSerial(context.Background(), env.store, now); err != nil {
 		t.Fatalf("BumpSerial: %v", err)
 	}
-	fastTick(context.Background(), d, now.Add(4*time.Second))
+	fastTick(context.Background(), d, now.Add(2*time.Second)) // the deployment's first-ever bump
 	if passes != 1 {
-		t.Fatalf("serial change must run the pass set once, got %d", passes)
+		t.Fatalf("the first-ever bump must fire (absence seeds at zero), got %d", passes)
 	}
-	fastTick(context.Background(), d, now.Add(6*time.Second))
+	fastTick(context.Background(), d, now.Add(10*time.Second)) // past clamp, unchanged serial
 	if passes != 1 {
 		t.Fatalf("unchanged serial must not re-run, got %d", passes)
+	}
+
+	// The boot rule for a PRESENT object: a restarted box (fresh state)
+	// seeds at the current value and must not replay it as a change.
+	var reboots int
+	d2 := env.deps(func() { reboots++ })
+	fastTick(context.Background(), d2, now.Add(12*time.Second)) // first sight of serial=1: SEED only
+	if reboots != 0 {
+		t.Fatalf("boot seed of a present object must not run a pass, got %d", reboots)
+	}
+	if err := release.BumpSerial(context.Background(), env.store, now); err != nil {
+		t.Fatalf("BumpSerial: %v", err)
+	}
+	fastTick(context.Background(), d2, now.Add(14*time.Second))
+	if reboots != 1 {
+		t.Fatalf("post-boot serial change must run the pass set once, got %d", reboots)
 	}
 }
 

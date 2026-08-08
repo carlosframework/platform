@@ -368,6 +368,31 @@ func syncExecSerialized(ctx context.Context, reg *registry.Registry, store relea
 	return appconfig.SyncExec(ctx, reg, store, priv, dd, bounce(svc))
 }
 
+// reconcileMu serializes the two provisioning loops' Reconcile passes
+// against each other, the same shape as configSyncMu above. They can
+// genuinely overlap — instancesLoop's 5-minute pass mid-flight when a
+// serial bump fires fastConvergeLoop's full pass set — and Reconcile's
+// removal phase deletes any Provisioned, in-scope route that is absent from
+// ITS OWN record snapshot, which it lists at the top of the pass
+// (provision/reconcile.go): a route the newer pass minted between the older
+// pass's apps/ listing and its registry listing looks exactly like a
+// retired record to the older pass, which would delete it. The re-mint
+// minutes later comes back with its capability grants revoked
+// (registry.Delete purges grants — that is Delete's contract, not a bug).
+// Serializing in-process closes the race outright; the root adopt path runs
+// no Reconcile and is not this mutex's problem.
+var reconcileMu sync.Mutex
+
+// reconcileSerialized is the one way any agent loop runs provision.Reconcile
+// — the mutex lives in a shared wrapper, not at the call sites, so a future
+// third caller cannot forget it. Pinned by
+// TestReconcileSerializedHoldsTheMutex.
+func reconcileSerialized(ctx context.Context, s release.Store, reg *registry.Registry, cfg provision.ReconcileConfig) error {
+	reconcileMu.Lock()
+	defer reconcileMu.Unlock()
+	return provision.Reconcile(ctx, s, reg, cfg)
+}
+
 // bounce builds the restart callback SyncExec calls for a route whose
 // rendered config actually changed. Shared by BOTH config loops (hourly
 // configSyncLoop and the fast configGenLoop) rather than duplicated per
@@ -746,15 +771,6 @@ func fastPassOpts(dd string, stageReq func(host, ver string, err error), restart
 	}
 }
 
-// fastSweepable mirrors release's adoptable predicate (adopt.go): the routes
-// a pass would consider at all. Anything else — platform aliases, non-ready
-// routes, routes with no app — must not count as outstanding work, or a
-// route the pass refuses on shape would make every tick sweep forever.
-func fastSweepable(rt registry.Route) bool {
-	return rt.Kind == "instance" && rt.App != "" && !rt.Platform &&
-		(rt.Status == "" || rt.Status == "ready")
-}
-
 // fastMembers computes the fast set for one tick — the routes with a reason
 // to be looked at FASTER than the hourly floor:
 //
@@ -778,7 +794,11 @@ func (d *fastDeps) fastMembers(now time.Time) []string {
 	var members []string
 	seen := map[string]bool{}
 	for _, rt := range routes {
-		if !fastSweepable(rt) || seen[rt.Host] {
+		// release.Adoptable, not a local copy: the sweep must count as
+		// outstanding work exactly the routes a pass would consider —
+		// anything else (platform aliases, non-ready routes, routes with no
+		// app) would be swept forever, since the pass refuses it on shape.
+		if !release.Adoptable(rt) || seen[rt.Host] {
 			continue
 		}
 		if isCanaryRoute(rt) {
@@ -825,9 +845,11 @@ func (d *fastDeps) backoffFor(host string) time.Duration { return d.step[host] }
 
 // fastTick is one fast-converge tick — two independent jobs (spec §3-§4):
 //
-//  1. Serial check: one ReadSerial. The FIRST successful sight of the
-//     object only seeds lastSerial — boot must not replay history
-//     (adoptLoop's 1-minute first pass covers boot). Afterward any CHANGE
+//  1. Serial check: one ReadSerial. The FIRST successful read only seeds
+//     lastSerial — a present object at its value (boot must not replay
+//     history; adoptLoop's 1-minute first pass covers boot), an absent one
+//     at zero (absence is not history, and the first-ever bump on a fresh
+//     bucket must fire, not read as replay). Afterward any CHANGE
 //     (not just increments — a reset must not wedge the box) runs the full
 //     pass set, clamped to one per fastFullClamp: a bump inside the window
 //     is deferred by NOT recording the acted serial, so the next tick past
@@ -838,19 +860,22 @@ func (d *fastDeps) backoffFor(host string) time.Duration { return d.step[host] }
 //     the sweep, members still unstaged back off; staged members clear
 //     their backoff state.
 func fastTick(ctx context.Context, d *fastDeps, now time.Time) {
-	doc, etag, err := release.ReadSerial(ctx, d.store)
+	doc, _, err := release.ReadSerial(ctx, d.store)
 	switch {
 	case err != nil:
 		if !d.serialBroken {
 			log.Printf("agent: fast converge serial read: %v", err)
 			d.serialBroken = true
 		}
-	case etag == "":
-		// No serial object yet (pre-first-bump): nothing to seed — seeding
-		// the zero doc here would make the first real bump replay as a
-		// "change" that predates this box's interest.
-		d.serialBroken = false
 	case !d.seeded:
+		// The first successful read seeds — the ABSENT object included,
+		// which ReadSerial reports as the zero doc. Absence is not history:
+		// there is nothing to replay, and every deployment's bucket starts
+		// without the object, so seeding zero is what lets the first-ever
+		// console bump (0 → 1) fire instead of being swallowed as boot
+		// noise. A PRESENT object seeds at its current value, and THAT is
+		// the no-replay rule: the bumps behind it are history a booting box
+		// must not act on (adoptLoop's 1-minute first pass covers boot).
 		d.lastSerial, d.seeded = doc.Serial, true
 		d.serialBroken = false
 	default:
@@ -933,7 +958,7 @@ func fastConvergeLoop(reg *registry.Registry, svc *activator.Service) {
 		// Each error is one log line, never fatal — the hourly floors stand
 		// underneath every leg.
 		fullPass: func(ctx context.Context) {
-			if err := provision.Reconcile(ctx, store, reg, provisionTickConfig(os.Getenv)); err != nil {
+			if err := reconcileSerialized(ctx, store, reg, provisionTickConfig(os.Getenv)); err != nil {
 				log.Printf("agent: fast converge reconcile: %v", err)
 			}
 			if err := release.Pass(ctx, reg, store, pub, optDir, restart, opts...); err != nil {
@@ -1249,7 +1274,7 @@ func instancesLoop(reg *registry.Registry) {
 	for {
 		time.Sleep(delay)
 		delay = 5*time.Minute + rand.N(time.Minute)
-		if err := provision.Reconcile(ctx, store, reg, cfg); err != nil {
+		if err := reconcileSerialized(ctx, store, reg, cfg); err != nil {
 			log.Printf("agent: instances pass: %v", err)
 		}
 	}

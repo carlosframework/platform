@@ -1589,7 +1589,7 @@ func TestExecBackedRouteWithCapabilitiesMaterializesNothing(t *testing.T) {
 // TestPlatformAliasRouteMaterializesNothing: a platform alias is a second
 // name for one process. A second carlos-app@ unit claiming :25 would break
 // the real one, so an alias materializes nothing — and, being outside
-// adoptable(), is not adopted at all.
+// Adoptable(), is not adopted at all.
 func TestPlatformAliasRouteMaterializesNothing(t *testing.T) {
 	s := NewDirStore(t.TempDir())
 	ctx := context.Background()

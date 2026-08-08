@@ -250,7 +250,7 @@ func PassFilter(ctx context.Context, reg *registry.Registry, s Store, pub ed2551
 		return err
 	}
 	adopts := func(rt registry.Route) bool {
-		return adoptable(rt) && (extra == nil || extra(rt))
+		return Adoptable(rt) && (extra == nil || extra(rt))
 	}
 
 	// Resolve every distinct (Account, App, Channel) once. Verification
@@ -331,11 +331,16 @@ func PassFilter(ctx context.Context, reg *registry.Registry, s Store, pub ed2551
 
 	// Resolve each app's production flag once per pass — but ONLY for apps
 	// with a HELD head resolved this pass (spec §6). That filter is a cost
-	// property, not a nicety: the canary fast loop (PassFilter with a
-	// canary/*-only extra, every 2-3 SECONDS) resolves nothing but channels
-	// whose HoldFor is 0, so it never pays a production-flag bucket read at
-	// all; the hourly pass pays exactly one read per (account, app) with a
-	// held head, not one per channel and not one per route.
+	// property, not a nicety: any pass pays at most one read per (account,
+	// app) with a held head, never one per channel or per route. For the
+	// fast-converge sweep (PassFilter every 2-3 SECONDS) that usually means
+	// zero flag reads — canary/* has HoldFor 0, and a fully-staged box's
+	// sweep carries nothing else — but an UNSTAGED stable/beta route in the
+	// sweep's set does resolve its held channel and pays this read too.
+	// What keeps that bounded is the sweep's own membership, not this
+	// filter: an unstaged host backs off 2s→5min (internal/host's
+	// fastMembers), so a held, never-staging route costs one flag read per
+	// backoff window at worst, not one per tick.
 	type prodState struct {
 		flag *ProductionFlag
 		err  error // non-nil: the object exists but would not read or verify
@@ -411,17 +416,21 @@ func PassFilter(ctx context.Context, reg *registry.Registry, s Store, pub ed2551
 	// changed-gated pass and the box would bake forever.
 	//
 	// But ONLY a full pass may perform that repair. A NARROWED pass
-	// (extra != nil — the canary fast loop, every 2-3 seconds) resolves only
-	// channels with no hold, so it fetched no production flags at all: its
-	// in-memory Production map is EMPTY, not repaired. Letting it write would
-	// overwrite the corrupt file with that emptiness AND clear the taint that
-	// is currently failing closed, all before anything re-observed the flags
-	// — and if the bucket flag had also been deleted, the latch would be gone
-	// for good. So a tainted clock on a narrowed pass skips the Save entirely,
-	// forced or ordinary: a pass that fetched no flags cannot repair what it
-	// would overwrite. Nothing is lost — the canary observations it would
-	// have recorded re-occur within seconds, and the hourly pass does the
-	// repair with the flags actually in hand.
+	// (extra != nil — the fast-converge sweep, every 2-3 seconds) fetches
+	// production flags only for the held heads inside its narrowed set —
+	// often none (canary/* has no hold), sometimes a few (an unstaged
+	// stable/beta member), never reliably ALL of the apps whose latches the
+	// clock file carries: its in-memory Production map is PARTIAL, not
+	// repaired. Letting it write would overwrite the corrupt file with that
+	// partial view AND clear the taint that is currently failing closed,
+	// dropping the latch of every app outside its set before anything
+	// re-observed those flags — and if a bucket flag had also been deleted,
+	// that latch would be gone for good. So a tainted clock on a narrowed
+	// pass skips the Save entirely, forced or ordinary: a pass that observed
+	// only a slice of the flags cannot repair a file that carries them all.
+	// Nothing is lost — the observations it would have recorded re-occur
+	// within seconds, and the hourly pass does the repair with the full flag
+	// set actually in hand.
 	//
 	// Residual, accepted: even the full pass only re-observes flags for apps
 	// with a currently-resolved HELD head, so an app whose channel pointer is
@@ -487,7 +496,7 @@ func PassFilter(ctx context.Context, reg *registry.Registry, s Store, pub ed2551
 	return nil
 }
 
-// adoptable filters the routes a Pass moves: lifecycle-managed instances of
+// Adoptable filters the routes a Pass moves: lifecycle-managed instances of
 // a known app that are ready (an app-less or mid-provision route has nothing
 // to adopt or must not be disturbed), excluding platform-minted routes.
 //
@@ -499,20 +508,27 @@ func PassFilter(ctx context.Context, reg *registry.Registry, s Store, pub ed2551
 // the console then renders as though it were a real instance. The canonical
 // route it aliases is adopted normally — that IS the deploy, and the alias
 // serves the new version the moment it lands.
-func adoptable(rt registry.Route) bool {
+//
+// Exported for host.fastMembers (the fast-converge sweep's membership scan),
+// the same reason CapabilityRoute below is: the sweep must count as
+// "outstanding work" exactly the routes a pass would consider, or a route
+// the pass refuses on shape would be swept forever. A second copy of this
+// predicate in another package is exactly the drift that would let the two
+// disagree.
+func Adoptable(rt registry.Route) bool {
 	return rt.Kind == "instance" && rt.App != "" && !rt.Platform &&
 		(rt.Status == "" || rt.Status == "ready")
 }
 
 // CapabilityRoute reports whether this route may materialize capabilities:
 // a lifecycle-managed instance of a known app, unit-backed, non-platform,
-// ready (spec §4e). It is adoptable() plus the unit backing, deliberately —
+// ready (spec §4e). It is Adoptable() plus the unit backing, deliberately —
 // a route this pass would not adopt is not one whose unit shape this pass
 // has any business rewriting.
 //
 // A platform ALIAS never materialises anything: an alias is a second name
 // for one process, and a second carlos-app@ unit claiming :25 would break
-// the real one. adoptable() already excludes them and this depends on that.
+// the real one. Adoptable() already excludes them and this depends on that.
 //
 // An EXEC-backed route (Backing == "") whose release declares capabilities
 // materialises nothing here and is told so once per pass by RunAdopt's
@@ -525,7 +541,7 @@ func adoptable(rt registry.Route) bool {
 // predicate in another package is exactly the drift that would let one pass
 // materialize a shape the other refuses.
 func CapabilityRoute(rt registry.Route) bool {
-	return adoptable(rt) && rt.Backing == registry.BackingUnit
+	return Adoptable(rt) && rt.Backing == registry.BackingUnit
 }
 
 // routeChannel is the channel a route follows; "" means stable.
