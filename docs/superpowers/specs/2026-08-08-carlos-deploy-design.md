@@ -154,7 +154,9 @@ fix, and the instance-provisioning design's own recorded preference).
 ## 6. The verb: `carlos deploy`
 
 Member CLI, console-API surface — no AWS access, per the operate-via-API
-rule. One command:
+rule and its design corollary (Paul, 2026-08-08): every `carlos` command
+assumes a user with no access to the underlying infra and no box commands;
+the command alone must complete and verify the job. One command:
 
 ```
 carlos deploy [-target linux-arm64] [-channel <ch>] [-host <host>] [-timeout 120s]
