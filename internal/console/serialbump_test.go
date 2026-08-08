@@ -179,6 +179,51 @@ func TestAPIPromoteNotHeldOffProduction(t *testing.T) {
 	}
 }
 
+// TestAPIPromoteNoOpReportsHeld: the re-run case. `carlos deploy` twice with
+// the same version — a CI retry, a repeated command — is a NO-OP, and on a
+// production app whose beta head is mid-bake it is a no-op that is STILL HELD.
+// A no-op answer without the field decodes as held:false and sends the client
+// off to watch for an adopt a day away, which is the exact false failure the
+// field exists to prevent.
+func TestAPIPromoteNoOpReportsHeld(t *testing.T) {
+	fx := newConsoleFixture(t)
+	if _, err := fx.st.CreateAppIn(OpsAccountID, "titogo", "paul@keymail.dev", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	shipVersion(t, fx, "titogo", "abc1234")
+	seedChannel(t, fx, "titogo", "beta", "abc1234")
+	seedChannel(t, fx, "titogo", "canary/x", "abc1234")
+	if err := release.SetProduction(context.Background(), fx.rel, fx.priv,
+		release.OpsAccount, "titogo", true, "test"); err != nil {
+		t.Fatal(err)
+	}
+	token := cliToken(t, fx, "paul@keymail.dev", "code-serial-noopheld")
+
+	// beta already carries this version: a no-op, and held.
+	status, body := postRaw(t, fx.ts.URL+"/api/cli/apps/bab/titogo/promote",
+		map[string]string{"version": "abc1234", "channel": "beta"}, token)
+	if status != http.StatusOK || !strings.Contains(body, `"result":"noop"`) {
+		t.Fatalf("repeat beta promote = %d %s, want 200 noop", status, body)
+	}
+	if !held(t, body) {
+		t.Fatalf("no-op beta promote on a production app = %s, want held true", body)
+	}
+	// The same re-run on a rung with no window is a no-op that is NOT held —
+	// so the field tracks the bake, not merely the no-op.
+	status, body = postRaw(t, fx.ts.URL+"/api/cli/apps/bab/titogo/promote",
+		map[string]string{"version": "abc1234", "channel": "canary/x"}, token)
+	if status != http.StatusOK || !strings.Contains(body, `"result":"noop"`) {
+		t.Fatalf("repeat canary promote = %d %s, want 200 noop", status, body)
+	}
+	if held(t, body) {
+		t.Fatalf("no-op canary promote = %s, want held false — canaries never bake", body)
+	}
+	// Still no announcement: neither call moved a pointer.
+	if got := serial(t, fx); got != 0 {
+		t.Fatalf("serial after two no-op promotes = %d, want 0", got)
+	}
+}
+
 // TestAPIRollbackBumpsSerial: a rollback moves the same pointer a promote
 // does, and is the one people are in the biggest hurry about.
 func TestAPIRollbackBumpsSerial(t *testing.T) {
