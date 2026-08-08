@@ -145,6 +145,18 @@ func runAdd(args []string) {
 	if *backing == registry.BackingUnit && *hibernate && *dbPath == "" {
 		log.Fatalf("add %s: -backing unit -hibernate requires -db <path> — the box-wide litestream unit can't find a unit tenant's database on its own (see ops.FleetDBs)", host)
 	}
+	// An agent-exec child gets no STATE_DIRECTORY — the activation
+	// contract's "relative -db resolves inside $STATE_DIRECTORY" convention
+	// is systemd's half, real only under -backing unit. On the exec path the
+	// activator consumes the stored path verbatim (Restore, Seed, Start's
+	// --db flag, the replicator), so a relative path resolves against a cwd
+	// nobody chose and every wake dies as an edge 503 discoverable only in
+	// the journal (issue #70). Refuse it here, at the only door that can
+	// introduce one — every other mint path builds absolute paths.
+	if *backing != registry.BackingUnit && *dbPath != "" && !filepath.IsAbs(*dbPath) {
+		log.Fatalf("add %s: -db %q is relative, and agent-exec children get no STATE_DIRECTORY to resolve it in — pass an absolute path (the default here is %s), or use -backing unit, whose StateDirectory= makes relative paths real",
+			host, *dbPath, provision.DefaultDBPath(dataDir(), host))
+	}
 	account := resolveAccount(*reg, *acct, *acctID)
 	// A `daemon` route may not hibernate: the capability means the platform
 	// owns the process (enable, start, restart-on-adopt), and hibernation is
@@ -170,6 +182,15 @@ func runAdd(args []string) {
 	// The account is stamped on the row: it is what adopt and the edge build
 	// this app's bucket keys from. Reads still fall back to the legacy
 	// unqualified keys, so an unmigrated app added here keeps working.
+	//
+	// An upsert over an existing host is a rewrite, not a creation, and the
+	// verb the operator reads back must say which one happened (issue #69):
+	// "added" printed over a rewrite is how vitogo's operator was left
+	// believing a fresh row existed while a running edge kept the old one.
+	existing, err := r.Get(host)
+	if err != nil {
+		log.Fatal(err)
+	}
 	if err := r.Upsert(registry.Route{
 		Host: host, Slug: *slug, Kind: *kind, Socket: *socket, Addr: *addr,
 		App: *app, Account: account,
@@ -178,7 +199,11 @@ func runAdd(args []string) {
 	}); err != nil {
 		log.Fatal(err)
 	}
-	fmt.Printf("%s %s\n", colorFor(os.Stdout).ok("added"), host)
+	if existing != nil {
+		fmt.Printf("%s %s (existing route)\n", colorFor(os.Stdout).ok("updated"), host)
+	} else {
+		fmt.Printf("%s %s\n", colorFor(os.Stdout).ok("added"), host)
+	}
 }
 
 func runRemove(args []string) {

@@ -190,6 +190,26 @@ func TestFingerprintChangesOnWrite(t *testing.T) {
 	if withTunnel == withBacking {
 		t.Fatal("fingerprint blind to a tunnel binding")
 	}
+	// db_path rewrites must reload the edge too: a re-`carlos add` that only
+	// fixes -db otherwise leaves the running activator waking the host with
+	// the stale cached path forever — the exact vitogo incident (issue #69):
+	// `add` reported success, the row was updated, and wakes still died on
+	// the old path minutes later because this poll never moved.
+	rt, err = reg.Get("c.example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt.DBPath = "/data/somewhere-else.db"
+	if err := reg.Upsert(*rt); err != nil {
+		t.Fatal(err)
+	}
+	withDBPath, err := reg.Fingerprint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if withDBPath == withTunnel {
+		t.Fatal("fingerprint blind to a db_path rewrite")
+	}
 }
 
 func TestSetVersionsAndHibernateAreNarrow(t *testing.T) {
