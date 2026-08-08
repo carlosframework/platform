@@ -433,9 +433,12 @@ func TestAPIInstanceListAndGet(t *testing.T) {
 }
 
 // TestAPIInstanceListStagedVersion (issue #78): the list join. A record
-// whose host was named in a box's private status/boxes/<label>.json
+// whose host was named in a FRESH box's private status/boxes/<label>.json
 // RouteVersions carries that box's reported version as staged_version; a
-// record no box has reported yet gets the empty string; and neither a
+// record no box has ever reported gets the empty string; a record whose
+// only reporting box has gone STALE (status.BoxStale — the same rule the
+// operator fleet page's HostRows votes with) is EXCLUDED from the join, not
+// served that box's last-known reading as if it were current; and neither a
 // garbage object under status/boxes/ nor an entirely absent one turns the
 // list into a 500 — the join is best-effort observability layered onto the
 // record at read time, never load-bearing for the list itself.
@@ -443,7 +446,7 @@ func TestAPIInstanceListStagedVersion(t *testing.T) {
 	fx, token := instanceFixture(t, "code-inst-staged")
 	enableInstances(t, fx, "titogo", titoManifest())
 	u := instancesURL(fx, "bab", "titogo")
-	for _, h := range []string{"acme.go.tito.io", "beta.go.tito.io"} {
+	for _, h := range []string{"acme.go.tito.io", "beta.go.tito.io", "gamma.go.tito.io"} {
 		if code, _, out := rawReq(t, http.MethodPost, u, token,
 			fmt.Sprintf(`{"host":%q,"region":"ie"}`, h)); code != http.StatusCreated {
 			t.Fatalf("create %s = %d %s", h, code, out)
@@ -471,11 +474,18 @@ func TestAPIInstanceListStagedVersion(t *testing.T) {
 		}
 	}
 
-	// Seed a box snapshot naming acme's staged version — beta gets none —
-	// and a garbage object alongside it that must be skipped, not fatal.
-	box := status.CollectBox(nil, status.Probes{MachineID: "box1"}, time.Now())
-	box.Metrics = &status.BoxMetrics{RouteVersions: map[string]string{"acme.go.tito.io": "abc1234"}}
-	if err := status.WriteBox(context.Background(), fx.rel, box); err != nil {
+	// Seed a FRESH box snapshot naming acme's staged version, a STALE one
+	// (older than status.SnapshotPeriod x 3 — see status.BoxStale) naming
+	// gamma's, and a garbage object alongside them that must be skipped, not
+	// fatal. beta gets no box at all.
+	fresh := status.CollectBox(nil, status.Probes{MachineID: "box1"}, time.Now())
+	fresh.Metrics = &status.BoxMetrics{RouteVersions: map[string]string{"acme.go.tito.io": "abc1234"}}
+	if err := status.WriteBox(context.Background(), fx.rel, fresh); err != nil {
+		t.Fatal(err)
+	}
+	stale := status.CollectBox(nil, status.Probes{MachineID: "box2"}, time.Now().Add(-time.Hour))
+	stale.Metrics = &status.BoxMetrics{RouteVersions: map[string]string{"gamma.go.tito.io": "deadbeef"}}
+	if err := status.WriteBox(context.Background(), fx.rel, stale); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := fx.rel.Put(context.Background(), "status/boxes/broken.json", []byte("{not json"), ""); err != nil {
@@ -484,7 +494,7 @@ func TestAPIInstanceListStagedVersion(t *testing.T) {
 
 	code, _, out = rawReq(t, http.MethodGet, u, token, "")
 	if code != http.StatusOK {
-		t.Fatalf("list with a seeded box and a garbage object = %d %s, want 200", code, out)
+		t.Fatalf("list with seeded boxes and a garbage object = %d %s, want 200", code, out)
 	}
 	if err := json.Unmarshal([]byte(out), &list); err != nil {
 		t.Fatalf("list body %s: %v", out, err)
@@ -494,10 +504,13 @@ func TestAPIInstanceListStagedVersion(t *testing.T) {
 		got[r.Host] = r.StagedVersion
 	}
 	if got["acme.go.tito.io"] != "abc1234" {
-		t.Errorf("acme staged_version = %q, want abc1234", got["acme.go.tito.io"])
+		t.Errorf("acme staged_version = %q, want abc1234 (its box is fresh)", got["acme.go.tito.io"])
 	}
 	if got["beta.go.tito.io"] != "" {
 		t.Errorf("beta staged_version = %q, want empty (no box has reported it)", got["beta.go.tito.io"])
+	}
+	if got["gamma.go.tito.io"] != "" {
+		t.Errorf("gamma staged_version = %q, want empty — its only reporting box is stale and must not be joined", got["gamma.go.tito.io"])
 	}
 }
 

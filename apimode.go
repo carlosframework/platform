@@ -861,10 +861,14 @@ type apiInstanceRecord struct {
 	CreatedBy string `json:"created_by"`
 	// StagedVersion is the console's additive staged_version join (Task 8,
 	// issue #78): whichever version a box's adopt pass last reported for
-	// this host, via status/boxes/<label>.json — empty when no box has
-	// reported it yet. Best-effort, bound by the ~5-minute status flush
-	// cadence; empty on a create response, since no box has adopted the
-	// record before this call returns it.
+	// this host, via status/boxes/<label>.json. Fresh-ish for as long as
+	// some box keeps reporting the host, but the console drops it from the
+	// join the moment that box goes stale (status.BoxStale) rather than
+	// going on serving a dark box's last-known version as if it were
+	// current — so empty here means EITHER no box has ever reported this
+	// host, or the one that did has gone silent. Always empty on a create
+	// response, since no box has adopted the record before this call
+	// returns it.
 	StagedVersion string `json:"staged_version"`
 }
 

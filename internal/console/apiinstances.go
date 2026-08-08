@@ -165,18 +165,31 @@ type instanceListRecord struct {
 	// StagedVersion is registry.Route.Version as last reported by whichever
 	// box's adopt pass claimed this host, read from that box's own
 	// status/boxes/<label>.json (internal/status's bucket-private Metrics
-	// block — see its package doc). Empty when no box has reported this
-	// host yet: a brand new record, or one whose box hasn't ticked its next
-	// ~5-minute status flush since create. Best-effort and freshness-bound
-	// by that flush cadence — the deploy watch does NOT read this field.
+	// block — see its package doc). Empty both for a host no box has ever
+	// reported AND for one whose last-reporting box has gone stale (see
+	// stagedVersions below, which asks status.BoxStale the same question
+	// the operator fleet page does): fresh-ish for as long as some box keeps
+	// reporting it, but a box that has gone silent drops OUT of the join
+	// rather than going on serving that box's last-known version as if it
+	// were current. The deploy watch does NOT read this field.
 	StagedVersion string `json:"staged_version"`
 }
 
-// stagedVersions builds a host -> version map from every box's own private
-// RouteVersions (status/boxes/*.json), through status.LoadBoxes — the same
-// loader and the same skip-corrupt-object rule the operator fleet page's
-// HostRows reads through (internal/console/view.go), so this join and that
-// page can never disagree about what a box last reported.
+// stagedVersions builds a host -> version map from every NON-STALE box's own
+// private RouteVersions (status/boxes/*.json), through status.LoadBoxes —
+// the same loader the operator fleet page's HostRows reads through
+// (internal/console/view.go) — and status.BoxStale, the fleet's one
+// staleness rule (internal/status/fleet.go: "Every caller ... asks this
+// function, never its own subtraction"). A box that stopped reporting is
+// EXCLUDED from the join entirely rather than contributing its last-known
+// reading: the alternative would let a route adopted a week ago on a now-
+// dark box keep answering staged_version queries as if it were as current
+// as a box that reported thirty seconds ago, which is exactly the kind of
+// reassuring-but-wrong answer internal/status's whole design refuses to
+// give (see BoxStale's own doc). now is passed in, not read internally, so
+// this and BuildFleet/HostRows always vote on staleness using the request's
+// own clock rather than three independent time.Now() calls that could
+// disagree at a period boundary.
 //
 // A store that cannot be listed at all — not one corrupt object, the whole
 // read failing — degrades to "no staged versions known" rather than
@@ -186,7 +199,7 @@ type instanceListRecord struct {
 // today — instanceGate already refuses those with a 503 before this ever
 // runs — but the nil check is kept here too so this helper degrades safely
 // for any future caller that reaches it before that gate.
-func stagedVersions(ctx context.Context, s release.Store) map[string]string {
+func stagedVersions(ctx context.Context, s release.Store, now time.Time) map[string]string {
 	if s == nil {
 		return nil
 	}
@@ -197,7 +210,7 @@ func stagedVersions(ctx context.Context, s release.Store) map[string]string {
 	}
 	versions := map[string]string{}
 	for _, b := range boxes {
-		if b.Metrics == nil {
+		if b.Metrics == nil || status.BoxStale(b, now, status.SnapshotPeriod) {
 			continue
 		}
 		for host, v := range b.Metrics.RouteVersions {
@@ -209,7 +222,8 @@ func stagedVersions(ctx context.Context, s release.Store) map[string]string {
 
 // handleAPIInstanceList answers `carlos instances list`: this app's records,
 // capped and honest about the cap, each carrying its best-effort
-// staged_version (Task 8, issue #78).
+// staged_version (Task 8, issue #78) — fresh-ish while some box keeps
+// reporting the host, dropped rather than stale once none does.
 func (s *Server) handleAPIInstanceList(w http.ResponseWriter, r *http.Request) {
 	_, acct, app, ok := s.instanceGate(w, r)
 	if !ok {
@@ -223,7 +237,7 @@ func (s *Server) handleAPIInstanceList(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, http.StatusBadGateway, "could not list instances")
 		return
 	}
-	versions := stagedVersions(ctx, s.cfg.Releases)
+	versions := stagedVersions(ctx, s.cfg.Releases, time.Now())
 	out := make([]instanceListRecord, len(recs))
 	for i, rec := range recs {
 		out[i] = instanceListRecord{Record: rec, StagedVersion: versions[rec.Host]}
