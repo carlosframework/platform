@@ -115,12 +115,14 @@ bump triggers. `bumped_at` uses the console clock and is informational.
   outstanding work — it is *held*, drops out of the fast set, and re-enters
   when the window expires (the hourly pass or a serial bump re-notices it).
   Fast convergence never polls a held route at 2 s for 72 h.
-- `canary/*` routes lose their special case: a canary promote bumps the
-  serial like any other, the pass notices the unstaged head, the route joins
-  the fast set, converges, drains. Behavior is equal or better; the
-  channel-name check (`isCanaryRoute`) is deleted. Production channel names
-  pinned in `internal/release/laddercheck_test.go` are untouched — this
-  changes when pointers are *polled*, never which channels are *legal*.
+- `canary/*` routes KEEP their name-based fast membership, unioned with the
+  outstanding-work set (planning correction, 2026-08-08): operator promotes
+  that write pointers directly to the bucket (pinfra `ship-app.sh` /
+  `promote-app.sh`) never bump the serial, and dropping the name scope would
+  regress exactly those flows from 2 s to hourly. `isCanaryRoute` stays.
+  Production channel names pinned in `internal/release/laddercheck_test.go`
+  are untouched — this changes when pointers are *polled*, never which
+  channels are *legal*.
 - The sandbox rules move with the code: the fast loop stays inside
   `carlos-edge.service` (ProtectSystem=strict), so the standing DO-NOTs on
   `canaryAdoptLoop` — no `NagExpiredCanaries`, no `WithCapabilities` —
@@ -128,10 +130,17 @@ bump triggers. `bumped_at` uses the console clock and is informational.
   The capability-converge consequence recorded there (new binary runs
   against the previous unit shape until the hourly root pass) is unchanged.
 
-Restart semantics are already correct and untouched: the adopt pass
-try-restarts awake units onto the new symlink; hibernating instances get the
-pure repoint and pick the new binary up on wake. Once adoption is fast,
-"new version on next refresh" follows for both warm and cold instances.
+Restart semantics need one correction (found in planning, 2026-08-08):
+today's restart callback shells `systemctl try-restart carlos-app@<host>`,
+which reaches only unit-backed tenants — a warm **exec-backed** child keeps
+serving the old binary until it happens to hibernate. The in-process
+adopt/fast passes gain a backing-dispatched restart: unit-backed →
+`try-restart` as today; exec-backed → the activator's `Bounce` (the same
+graceful cycle config sync already uses on config change). The root
+`RunAdopt` pass keeps units-only — another process's children are not its
+to bounce. Hibernating instances still get the pure repoint and pick the
+new binary up on wake. With that, "new version on next refresh" holds for
+warm and cold instances alike.
 
 ## 5. Materialize: cold wake stages on demand
 
@@ -159,8 +168,14 @@ assumes a user with no access to the underlying infra and no box commands;
 the command alone must complete and verify the job. One command:
 
 ```
-carlos deploy [-target linux-arm64] [-channel <ch>] [-host <host>] [-timeout 120s]
+carlos deploy [-app <a>] [-version <sha>] [-target linux-arm64] [-kind binary|static]
+              [-channel <ch>] [-host <host>] [-timeout 120s] <files-or-site-dir>
 ```
+
+Deploy is **API-mode only** — it is a member verb; direct-bucket operators
+keep `ship` + `promote`. `-version` defaults to `git rev-parse --short HEAD`
+of the working directory (ship's own required flag, defaulted where the
+fast path lives).
 
 1. **Resolve** app from `.carlos/config` / `-app` like every other verb.
 2. **Resolve channel**: the channel the app's instances follow (instances
@@ -176,11 +191,14 @@ carlos deploy [-target linux-arm64] [-channel <ch>] [-host <host>] [-timeout 120
    reports, or "no header" (edge predates this feature → say so and suggest
    the hourly window), or connection state (route not minted yet / wake
    failing).
-6. **Bake-held channel** (production app promoting to beta/stable inside a
-   window): ship and promote complete, then deploy prints the hold ("held
-   until ~T, use the console fast-track if this is an emergency") and exits
-   0 **without watching** — the requested writes succeeded and the hold is
-   policy, not failure. Deploy never bypasses or waives bake; fast-track
+6. **Bake-held channel** (production app promoting to beta/stable): ship
+   and promote complete, then deploy prints the hold ("bake window applies;
+   use the console fast-track if this is an emergency") and exits 0
+   **without watching** — the requested writes succeeded and the hold is
+   policy, not failure. The console's promote API response gains an
+   additive `held: true` field (production flag on AND the target rung
+   bakes) so deploy knows without a second call; exact expiry is box-local
+   first-seen truth the console deliberately does not fake. Deploy never bypasses or waives bake; fast-track
    stays a console/passkey action (bake-controls spec §5).
 
 Step-by-step verbs remain first-class; deploy is composition, not
@@ -189,9 +207,15 @@ replacement.
 ## 7. The version tell: `X-Carlos-Version`
 
 The edge sets `X-Carlos-Version: <version>` on every proxied response for
-versioned routes, read from the route's live symlink target — the edge
-already knows it; this is a `Server:`-header-grade disclosure, approved as
-public. It is the deploy watch's proof and doubles as the human
+versioned routes, read from the route table's `Version` column — stamped by
+the adopt pass after the restart, so the header reports the version actually
+serving, not merely staged. This is a `Server:`-header-grade disclosure,
+approved as public. Prerequisite (planning finding, 2026-08-08): the edge's
+registry-reload fingerprint is length-weighted (issue #15), and git-short-sha
+version swaps are same-length — invisible, which would leave the header and
+the deploy watch permanently stale. The fingerprint becomes content-accurate
+(the reload-relevant columns hashed in Go over the same fresh-connection
+poll), closing #15. It is the deploy watch's proof and doubles as the human
 "verify with the binary you built" tell (`curl -sI | grep -i carlos`).
 
 Consumer list for the header (everything that PARSES it): the deploy watch,
@@ -250,6 +274,7 @@ itself from the edge (`--resolve` rule), not a cached DNS answer.
 
 - #101 — implements its two suggested shapes plus the serial signal for the
   notice-a-promote gap; comment left linking this spec.
+- #15 — closed by §7's content-accurate registry fingerprint.
 - #77 — closed by §5 (Materialize, its preferred fix).
 - #78 — advanced by §7's `staged_version` field (not fully closed).
 - #95 — env-set first-sighting absorption: the serial bump on config writes
