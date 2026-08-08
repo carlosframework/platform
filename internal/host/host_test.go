@@ -74,7 +74,7 @@ func TestUnitsEmbedComplete(t *testing.T) {
 
 func TestBootstrapWritesUnitsToStagingDir(t *testing.T) {
 	root := t.TempDir()
-	if err := bootstrap(root); err != nil {
+	if err := bootstrap(root, nil); err != nil {
 		t.Fatalf("bootstrap: %v", err)
 	}
 
@@ -534,10 +534,10 @@ func TestProvisionTickConfig(t *testing.T) {
 
 func TestBootstrapIdempotent(t *testing.T) {
 	root := t.TempDir()
-	if err := bootstrap(root); err != nil {
+	if err := bootstrap(root, nil); err != nil {
 		t.Fatalf("first bootstrap: %v", err)
 	}
-	if err := bootstrap(root); err != nil {
+	if err := bootstrap(root, nil); err != nil {
 		t.Fatalf("second bootstrap: %v", err)
 	}
 	// Still all present after the re-run.
@@ -632,11 +632,84 @@ func TestBootstrapStagingRunsNoSystemctl(t *testing.T) {
 	}
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 
-	if err := bootstrap(t.TempDir()); err != nil {
+	if err := bootstrap(t.TempDir(), nil); err != nil {
 		t.Fatalf("bootstrap: %v", err)
 	}
 	if b, err := os.ReadFile(log); err == nil {
 		t.Errorf("staging bootstrap ran systemctl: %s", b)
+	}
+}
+
+// TestBootstrapTmpfilesBlessesConsumersGroup pins the instance-socket
+// consumers contract (issue #103): /run/carlos carries the dedicated
+// carlos-sockets group with the setgid bit — so every socket an exec child
+// binds inside inherits the consumers group — while /run/carlos/apps stays
+// carlos:carlos (unit tenants get their fd passed; enrollment deliberately
+// does not reach them). The group is dedicated, never `carlos`: membership
+// in `carlos` also grants group-read of /data, i.e. every instance's DB and
+// CARLOS_ADMIN_TOKEN.
+func TestBootstrapTmpfilesBlessesConsumersGroup(t *testing.T) {
+	root := t.TempDir()
+	if err := bootstrap(root, nil); err != nil {
+		t.Fatalf("bootstrap: %v", err)
+	}
+	tf, err := os.ReadFile(filepath.Join(root, "etc", "tmpfiles.d", "carlos.conf"))
+	if err != nil {
+		t.Fatalf("tmpfiles conf: %v", err)
+	}
+	if want := "d /run/carlos 2750 carlos carlos-sockets -"; !strings.Contains(string(tf), want) {
+		t.Errorf("tmpfiles conf %q missing %q", tf, want)
+	}
+	if want := "d /run/carlos/apps 0750 carlos carlos -"; !strings.Contains(string(tf), want) {
+		t.Errorf("tmpfiles conf %q missing %q — the tenant socket dir must stay out of the consumers group", tf, want)
+	}
+
+	// Bootstrap's own dir handling must agree with the tmpfiles line: setgid
+	// on /run/carlos (mode is what makes group inheritance real between
+	// boots), and NOT on apps/.
+	fi, err := os.Stat(filepath.Join(root, "run", "carlos"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi.Mode()&os.ModeSetgid == 0 {
+		t.Errorf("/run/carlos mode %v: missing setgid — bound sockets would not inherit the consumers group", fi.Mode())
+	}
+	if fi.Mode().Perm() != 0o750 {
+		t.Errorf("/run/carlos perm %o, want 750", fi.Mode().Perm())
+	}
+	afi, err := os.Stat(filepath.Join(root, "run", "carlos", "apps"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if afi.Mode()&os.ModeSetgid != 0 {
+		t.Errorf("/run/carlos/apps mode %v: setgid must not leak onto the tenant socket dir", afi.Mode())
+	}
+}
+
+// TestBootstrapPrivilegedPlanEnrollsConsumers pins the printed-equals-run
+// contract for the group half, the same discipline systemctlPlan established:
+// a staging run prints exactly the commands a live run executes, so the two
+// can never drift. -socket-consumer users each get a usermod enrollment into
+// the dedicated group; no consumers means no usermod lines but the group and
+// dir convergence always run.
+func TestBootstrapPrivilegedPlanEnrollsConsumers(t *testing.T) {
+	got := privilegedPlan([]string{"titogo", "titogo-relay"})
+	want := [][]string{
+		{"useradd", "--system", "--user-group", "--no-create-home", "--shell", "/usr/sbin/nologin", "carlos"},
+		{"groupadd", "--system", "carlos-sockets"},
+		{"chown", "-R", "carlos:carlos", "/data"},
+		{"chown", "-R", "carlos:carlos", "/run/carlos"},
+		{"chown", "carlos:carlos-sockets", "/run/carlos"},
+		{"chmod", "2750", "/run/carlos"},
+		{"usermod", "-aG", "carlos-sockets", "titogo"},
+		{"usermod", "-aG", "carlos-sockets", "titogo-relay"},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("privilegedPlan = %v, want %v", got, want)
+	}
+	// No consumers: same plan minus the usermod tail.
+	if got := privilegedPlan(nil); !reflect.DeepEqual(got, want[:6]) {
+		t.Errorf("privilegedPlan(nil) = %v, want %v", got, want[:6])
 	}
 }
 
@@ -647,18 +720,18 @@ func TestBootstrapStagingRunsNoSystemctl(t *testing.T) {
 // service-user chown below never runs; that only happens on a live root.
 func TestBootstrapOffcloudRequiresCredentialsFile(t *testing.T) {
 	root := t.TempDir()
-	if err := bootstrapOffcloud(root); err == nil {
+	if err := bootstrapOffcloud(root, nil); err == nil {
 		t.Fatal("want error when <root>/etc/carlos/credentials is absent")
 	}
 	credDir := filepath.Join(root, "etc", "carlos")
 	os.MkdirAll(credDir, 0o755)
 	credFile := filepath.Join(credDir, "credentials")
 	os.WriteFile(credFile, []byte("[default]\naws_access_key_id=X\naws_secret_access_key=Y\n"), 0o644)
-	if err := bootstrapOffcloud(root); err == nil {
+	if err := bootstrapOffcloud(root, nil); err == nil {
 		t.Fatal("want error on 0644 credentials (must be 0600)")
 	}
 	os.Chmod(credFile, 0o600)
-	if err := bootstrapOffcloud(root); err != nil {
+	if err := bootstrapOffcloud(root, nil); err != nil {
 		t.Fatalf("offcloud bootstrap with staged 0600 credentials: %v", err)
 	}
 	// The normal bootstrap artifacts must exist too — offcloud is a superset.
