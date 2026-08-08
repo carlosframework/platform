@@ -69,18 +69,26 @@ func SetTarget(ctx context.Context, s Store, acct, app, target, actor string, no
 			return fmt.Errorf("version target %s: already released as tag %s — the target must be greater", target, tag.Version)
 		}
 	}
-	return setTargetUnchecked(ctx, s, acct, app, t, actor, now)
+	cur, etag, err := GetTarget(ctx, s, acct, app)
+	if err != nil {
+		return err
+	}
+	if cur == nil {
+		etag = "" // first write: create-only
+	}
+	return setTargetUnchecked(ctx, s, acct, app, t, actor, now, etag)
 }
 
 // setTargetUnchecked writes the target with no tag comparison — the
 // auto-advance after a tag cut has already proved its ordering, and
-// re-checking would race the tag it just wrote. The write is still a real
-// CAS: a lost race returns ErrCASConflict like any other Put here, it does
-// not silently overwrite. The auto-advance caller treats that conflict as
-// ADVISORY and does not retry — whoever won the race was either an operator
-// raising the target (which must not be clobbered by a stale advance) or
-// another advance landing the same value, and both outcomes are fine to
-// leave as they are.
+// re-checking would race the tag it just wrote. The caller provides the
+// ifMatch etag from their own GetTarget read, so the CAS window spans
+// the entire check-then-write: a lost race returns ErrCASConflict and the
+// auto-advance caller treats that conflict as ADVISORY and does not retry.
+// Both outcomes are correct: an operator's raise between the caller's check
+// and this write wins (operator's ordering was higher), and a concurrent
+// advance landing the same value is idempotent. Neither should be
+// retried by a stale check.
 //
 // Put mechanism: this codebase's Store.Put treats ifMatch "" as create-only
 // (If-None-Match: *) and non-empty ifMatch as replace-only against that
@@ -91,21 +99,14 @@ func SetTarget(ctx context.Context, s Store, acct, app, target, actor string, no
 // Get the key first, treat os.ErrNotExist as "" (first write, create-only),
 // otherwise use the etag just read, then Put once with that ifMatch and let
 // a lost race surface as ErrCASConflict to the caller — re-read and retry,
-// never overwrite blind. The target follows that same convention rather
-// than the brief's literal "*", which store.go does not special-case.
-func setTargetUnchecked(ctx context.Context, s Store, acct, app string, t SemVer, actor string, now time.Time) error {
+// never overwrite blind. The target follows that same convention.
+func setTargetUnchecked(ctx context.Context, s Store, acct, app string, t SemVer, actor string, now time.Time, ifMatch string) error {
 	raw, err := json.Marshal(VersionTarget{Schema: 1, Target: t.String(), SetBy: actor, SetAt: now})
 	if err != nil {
 		return err
 	}
 	key := TargetKey(acct, app)
-	_, etag, err := s.Get(ctx, key)
-	if errors.Is(err, os.ErrNotExist) {
-		etag = "" // first write: create-only
-	} else if err != nil {
-		return fmt.Errorf("version target: read %s: %w", key, err)
-	}
-	if _, err := s.Put(ctx, key, raw, etag); err != nil {
+	if _, err := s.Put(ctx, key, raw, ifMatch); err != nil {
 		return fmt.Errorf("version target: write: %w", err)
 	}
 	return nil

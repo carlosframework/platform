@@ -152,3 +152,51 @@ func TestEnsureTagDoesNotLowerRaisedTarget(t *testing.T) {
 		t.Fatalf("target was moved: %+v; want 0.6.0 kept", vt)
 	}
 }
+
+func TestEnsureTagBlockedByHigherTag(t *testing.T) {
+	s := NewDirStore(t.TempDir())
+	ctx := context.Background()
+	now := time.Unix(2000, 0).UTC()
+	shipIteration(t, s, "0.5.0-1", "first", "- first iteration")
+	// Operator or a fleet already past has a 0.6.0 tag; next patch would collide.
+	higherTag := &Tag{Schema: 1, Version: "0.6.0", Release: "0.6.0-1", TaggedAt: now, Actor: "admin"}
+	if err := writeTag(ctx, s, "acct1", "km", higherTag); err != nil {
+		t.Fatal(err)
+	}
+	// Cutting 0.5.0 from -1 must succeed, but advance is blocked by the collision.
+	tag, created, err := EnsureTag(ctx, s, "acct1", "km", "0.5.0-1", "paul@example.com", now)
+	if err != nil || !created || tag == nil {
+		t.Fatalf("EnsureTag should succeed: %+v, %v, %v", tag, created, err)
+	}
+	if tag.Version != "0.5.0" {
+		t.Fatalf("tag version: %s; want 0.5.0", tag.Version)
+	}
+	// Target must not have been set (advance blocked by 0.6.0).
+	vt, _, _ := GetTarget(ctx, s, "acct1", "km")
+	if vt != nil {
+		t.Fatalf("target was set: %+v; want nil (blocked by higher tag 0.6.0)", vt)
+	}
+}
+
+func TestEnsureTagMidRangeGap(t *testing.T) {
+	s := NewDirStore(t.TempDir())
+	ctx := context.Background()
+	now := time.Unix(2000, 0).UTC()
+	shipIteration(t, s, "0.5.0-1", "first", "- first")
+	// Skip 0.5.0-2 intentionally.
+	shipIteration(t, s, "0.5.0-3", "third", "- third")
+	tag, created, err := EnsureTag(ctx, s, "acct1", "km", "0.5.0-3", "paul@example.com", now)
+	if err != nil || !created || tag == nil {
+		t.Fatalf("EnsureTag: %+v, %v, %v", tag, created, err)
+	}
+	// Changelog should have sections for -1 and -3 only (gap at -2 skipped).
+	want := "## 0.5.0-1 — first\n\n- first\n\n## 0.5.0-3 — third\n\n- third\n"
+	if tag.Changelog != want {
+		t.Fatalf("changelog with gap:\n%q\nwant:\n%q", tag.Changelog, want)
+	}
+	// Target should auto-advance to 0.5.1 (no collision).
+	vt, _, _ := GetTarget(ctx, s, "acct1", "km")
+	if vt == nil || vt.Target != "0.5.1" {
+		t.Fatalf("target: %+v; want 0.5.1", vt)
+	}
+}

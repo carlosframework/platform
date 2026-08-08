@@ -127,7 +127,16 @@ func EnsureTag(ctx context.Context, s Store, acct, app, releaseVersion, actor st
 		ver := IterationVersion(target, i)
 		m, err := GetManifest(ctx, s, acct, app, ver)
 		if err != nil {
-			continue // an unshipped or unreadable iteration is a gap, not a failure
+			// Only skip genuine gaps (not-found); propagate other errors.
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			// For the promoted release itself, any error prevents tag creation.
+			if ver == releaseVersion {
+				return nil, false, err
+			}
+			// For other iterations, a transient error also aborts.
+			return nil, false, err
 		}
 		if ver == releaseVersion {
 			tag.Commit = m.Commit
@@ -153,7 +162,7 @@ func EnsureTag(ctx context.Context, s Store, acct, app, releaseVersion, actor st
 	// stays unset only if the next patch would collide with a HIGHER
 	// existing tag (a hotfix line under a fleet already past it).
 	next := target.NextPatch()
-	cur, _, err := GetTarget(ctx, s, acct, app)
+	cur, etag, err := GetTarget(ctx, s, acct, app)
 	if err == nil && (cur == nil || func() bool { c, ok := ParseSemVer(cur.Target); return ok && c.Compare(target) <= 0 }()) {
 		if higher, lerr := ListTags(ctx, s, acct, app); lerr == nil {
 			blocked := false
@@ -164,7 +173,13 @@ func EnsureTag(ctx context.Context, s Store, acct, app, releaseVersion, actor st
 				}
 			}
 			if !blocked {
-				_ = setTargetUnchecked(ctx, s, acct, app, next, actor, now) // advisory; the tag is already cut
+				// Advance with the etag from our check. The CAS window now spans
+				// the full check-then-write, so a lost race is truly advisory
+				// (operator's raise wins, concurrent advance is idempotent).
+				if cur == nil {
+					etag = "" // first write: create-only
+				}
+				_ = setTargetUnchecked(ctx, s, acct, app, next, actor, now, etag)
 			}
 		}
 	}
