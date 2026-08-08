@@ -261,7 +261,7 @@ func TestAPISessionShipMultipart(t *testing.T) {
 	}
 
 	s := newTestSession(ts.URL)
-	res, err := s.ship(context.Background(), apiAcct{Seg: "acct"}, "app", "1.2.3", "binary", map[string]string{
+	res, err := s.ship(context.Background(), apiAcct{Seg: "acct"}, "app", "1.2.3", "binary", "", "", map[string]string{
 		"zeta-amd64":  fileB,
 		"alpha-amd64": fileA,
 	}, nil)
@@ -324,7 +324,7 @@ func TestAPISessionShipNoOp(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := newTestSession(ts.URL)
-	res, err := s.ship(context.Background(), apiAcct{Seg: "acct"}, "app", "1.2.3", "binary", map[string]string{"alpha-amd64": file}, nil)
+	res, err := s.ship(context.Background(), apiAcct{Seg: "acct"}, "app", "1.2.3", "binary", "", "", map[string]string{"alpha-amd64": file}, nil)
 	if err != nil {
 		t.Fatalf("ship: %v", err)
 	}
@@ -348,7 +348,7 @@ func TestAPISessionShipErrorSurfacesServerMessage(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := newTestSession(ts.URL)
-	_, err := s.ship(context.Background(), apiAcct{Seg: "acct"}, "app", "1.2.3", "binary", map[string]string{"alpha-amd64": file}, nil)
+	_, err := s.ship(context.Background(), apiAcct{Seg: "acct"}, "app", "1.2.3", "binary", "", "", map[string]string{"alpha-amd64": file}, nil)
 	if err == nil || !strings.Contains(err.Error(), "already shipped with different content") {
 		t.Fatalf("ship error = %v, want the server's conflict message", err)
 	}
@@ -390,7 +390,7 @@ func TestAPISessionShipSurvivesSlowServer(t *testing.T) {
 
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
-		_, err := s.ship(ctx, apiAcct{Seg: "acct"}, "app", "1.2.3", "binary", map[string]string{"alpha-amd64": file}, nil)
+		_, err := s.ship(ctx, apiAcct{Seg: "acct"}, "app", "1.2.3", "binary", "", "", map[string]string{"alpha-amd64": file}, nil)
 		if err == nil {
 			t.Fatal("ship with a tiny absolute client Timeout against a slow-to-answer server must fail")
 		}
@@ -414,7 +414,7 @@ func TestAPISessionShipSurvivesSlowServer(t *testing.T) {
 		// shipHTTPClientTimeout is back at its zero production default here
 		// (the sibling subtest above restored it) — only the context bounds
 		// this call.
-		res, err := s.ship(context.Background(), apiAcct{Seg: "acct"}, "app", "1.2.3", "binary", map[string]string{"alpha-amd64": file}, nil)
+		res, err := s.ship(context.Background(), apiAcct{Seg: "acct"}, "app", "1.2.3", "binary", "", "", map[string]string{"alpha-amd64": file}, nil)
 		if err != nil {
 			t.Fatalf("ship against a slow-but-healthy server = %v, want success", err)
 		}
@@ -1334,7 +1334,7 @@ func TestAPISessionShipCarriesCapabilitiesInMeta(t *testing.T) {
 	}
 
 	s := newTestSession(ts.URL)
-	if _, err := s.ship(context.Background(), apiAcct{Seg: "acct"}, "app", "1.2.3", "binary",
+	if _, err := s.ship(context.Background(), apiAcct{Seg: "acct"}, "app", "1.2.3", "binary", "", "",
 		map[string]string{"alpha-amd64": file}, set); err != nil {
 		t.Fatalf("ship: %v", err)
 	}
@@ -1396,7 +1396,7 @@ func TestAPISessionShipAcceptsAMatchingCapabilitiesEcho(t *testing.T) {
 	defer ts.Close()
 
 	s := newTestSession(ts.URL)
-	res, err := s.ship(context.Background(), apiAcct{Seg: "acct"}, "app", "1.2.3", "binary", shipTestArtifact(t), shipTestCaps(t))
+	res, err := s.ship(context.Background(), apiAcct{Seg: "acct"}, "app", "1.2.3", "binary", "", "", shipTestArtifact(t), shipTestCaps(t))
 	if err != nil {
 		t.Fatalf("ship with a matching echo: %v", err)
 	}
@@ -1417,7 +1417,7 @@ func TestAPISessionShipRefusesAConsoleThatDropsCapabilities(t *testing.T) {
 	defer ts.Close()
 
 	s := newTestSession(ts.URL)
-	_, err := s.ship(context.Background(), apiAcct{Seg: "acct"}, "app", "1.2.3", "binary", shipTestArtifact(t), shipTestCaps(t))
+	_, err := s.ship(context.Background(), apiAcct{Seg: "acct"}, "app", "1.2.3", "binary", "", "", shipTestArtifact(t), shipTestCaps(t))
 	if err == nil {
 		t.Fatal("a console that echoed no capability block was accepted — that is an old console silently dropping the declaration")
 	}
@@ -1435,7 +1435,7 @@ func TestAPISessionShipRefusesADifferentCapabilitiesEcho(t *testing.T) {
 	defer ts.Close()
 
 	s := newTestSession(ts.URL)
-	_, err := s.ship(context.Background(), apiAcct{Seg: "acct"}, "app", "1.2.3", "binary", shipTestArtifact(t), shipTestCaps(t))
+	_, err := s.ship(context.Background(), apiAcct{Seg: "acct"}, "app", "1.2.3", "binary", "", "", shipTestArtifact(t), shipTestCaps(t))
 	if err == nil {
 		t.Fatal("a console that stored a DIFFERENT capability block was accepted")
 	}
@@ -1454,7 +1454,7 @@ func TestAPISessionShipWithoutCapabilitiesNeedsNoEcho(t *testing.T) {
 	defer ts.Close()
 
 	s := newTestSession(ts.URL)
-	if _, err := s.ship(context.Background(), apiAcct{Seg: "acct"}, "app", "1.2.3", "binary", shipTestArtifact(t), nil); err != nil {
+	if _, err := s.ship(context.Background(), apiAcct{Seg: "acct"}, "app", "1.2.3", "binary", "", "", shipTestArtifact(t), nil); err != nil {
 		t.Fatalf("ship without -capabilities must not require an echo: %v", err)
 	}
 }

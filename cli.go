@@ -1645,7 +1645,7 @@ func runShipAPI(sess *apiSession, acct apiAcct, fs *flag.FlagSet, app, ver, kind
 	}
 
 	printUsing(stdout, sess)
-	res, err := sess.ship(context.Background(), acct, app, ver, kind, files, capsSet)
+	res, err := sess.ship(context.Background(), acct, app, ver, kind, "", "", files, capsSet)
 	if err != nil {
 		return err
 	}

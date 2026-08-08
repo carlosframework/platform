@@ -848,6 +848,13 @@ func (s *Server) handleAPIShip(w http.ResponseWriter, r *http.Request) {
 	var meta struct {
 		Version string `json:"version"`
 		Kind    string `json:"kind"`
+		// Label and Notes are the human half of a manifest (release
+		// versioning spec): a table-cell summary and a changelog fragment,
+		// both optional and both metadata rather than content — a re-ship of
+		// the same bytes tolerates a different value for either, the same
+		// way it already tolerates a different BuiltAt.
+		Label string `json:"label,omitempty"`
+		Notes string `json:"notes,omitempty"`
 		// Capabilities is the app's declaration (internal/caps), ADDITIVE:
 		// absent from every request a CLI shipped before this field existed,
 		// and absent from every request that does not pass -capabilities. It
@@ -863,12 +870,45 @@ func (s *Server) handleAPIShip(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ver := strings.TrimSpace(meta.Version)
-	if !release.ValidVersion(ver) || ver == "dev" {
+	if ver == "" {
+		// Mint from the app's version target (release versioning spec): no
+		// target, no mint — and the refusal names the fix. This runs inside
+		// the ship semaphore acquired above, which is what makes allocation
+		// race-free on one console.
+		vt, _, err := release.GetTarget(r.Context(), s.cfg.Releases, acct.Sqid, app)
+		if err != nil {
+			jsonError(w, http.StatusBadGateway, "could not read the version target")
+			return
+		}
+		if vt == nil {
+			jsonError(w, http.StatusBadRequest,
+				"no version given and no version target set — pass -version, or set a target with `carlos version target`")
+			return
+		}
+		t, ok := release.ParseSemVer(vt.Target)
+		if !ok {
+			jsonError(w, http.StatusConflict, "the stored version target "+vt.Target+" is not a semver — set it again")
+			return
+		}
+		ver, err = release.NextIteration(r.Context(), s.cfg.Releases, acct.Sqid, app, t)
+		if err != nil {
+			jsonError(w, http.StatusBadGateway, "could not allocate the next iteration")
+			return
+		}
+	} else if !release.ValidVersion(ver) || ver == "dev" {
 		jsonError(w, http.StatusBadRequest, "invalid version")
 		return
 	}
 	if meta.Kind != "binary" && meta.Kind != "static" {
 		jsonError(w, http.StatusBadRequest, `invalid kind (want "binary" or "static")`)
+		return
+	}
+	if len(meta.Label) > release.MaxLabelLen || strings.ContainsAny(meta.Label, "\r\n") {
+		jsonError(w, http.StatusBadRequest, fmt.Sprintf("label: one line, at most %d characters", release.MaxLabelLen))
+		return
+	}
+	if len(meta.Notes) > release.MaxNotesLen {
+		jsonError(w, http.StatusBadRequest, fmt.Sprintf("notes: at most %d bytes", release.MaxNotesLen))
 		return
 	}
 	// Decoded and validated HERE — before a single artifact part is read, let
@@ -970,6 +1010,8 @@ func (s *Server) handleAPIShip(w http.ResponseWriter, r *http.Request) {
 		BuiltAt:      time.Now().UTC().Format(time.RFC3339),
 		Artifacts:    artifacts,
 		Capabilities: declared, // nil when the meta part carried no key
+		Label:        meta.Label,
+		Notes:        meta.Notes,
 	}
 	// Longer than the other CLI doors' 15-20s: this one moves real bytes —
 	// up to apiShipMaxBytes of them — into the bucket, not a handful of
@@ -988,6 +1030,12 @@ func (s *Server) handleAPIShip(w http.ResponseWriter, r *http.Request) {
 	// ARTIFACTS here first — content, not metadata — is what makes
 	// re-shipping the exact same bytes twice actually succeed instead of
 	// permanently wedging on its own BuiltAt.
+	// Label and Notes are checked NOWHERE below this point — deliberately.
+	// They are metadata about a version, not content, the same tolerance
+	// BuiltAt already gets: a re-ship of an existing version with a
+	// DIFFERENT label or notes still succeeds through the short-circuit
+	// below. The STORED manifest keeps its ORIGINAL label/notes — nothing
+	// is written on this path, so a later ship can never rewrite them.
 	if existing, gerr := release.GetManifest(ctx, s.cfg.Releases, acct.Sqid, app, ver); gerr == nil {
 		if !shipArtifactsMatch(existing.Artifacts, artifacts) {
 			jsonError(w, http.StatusConflict,

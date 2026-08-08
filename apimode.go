@@ -161,12 +161,18 @@ type apiChannel struct {
 // hashes) is deliberately not modelled here — the CLI already knows the
 // version/channel it asked for and prints those, never the server's echo of
 // them.
+//
+// apiShipResult is the one exception: Version (release versioning spec).
+// When a ship's meta part carries no version, the CONSOLE mints one from the
+// app's target — the caller sent no version to already know, so the
+// server's answer is the only place it exists.
 type apiPromoteResult struct {
 	NoOp bool
 }
 
 type apiShipResult struct {
-	NoOp bool
+	NoOp    bool
+	Version string
 }
 
 // apiAcct is one resolved -account/-account-id pair, API-mode: the segment
@@ -943,7 +949,7 @@ const shipTimeout = 15 * time.Minute
 // unknown-inside-a-known ones the strict decoder already reported and
 // ignored. nil (no -capabilities) omits the key entirely, so the meta part's
 // bytes stay byte-identical to what this verb sent yesterday.
-func (s *apiSession) ship(ctx context.Context, a apiAcct, app, version, kind string, files map[string]string, capsSet *caps.Set) (apiShipResult, error) {
+func (s *apiSession) ship(ctx context.Context, a apiAcct, app, version, kind, label, notes string, files map[string]string, capsSet *caps.Set) (apiShipResult, error) {
 	ctx, cancel := context.WithTimeout(ctx, shipTimeout)
 	defer cancel()
 
@@ -965,8 +971,10 @@ func (s *apiSession) ship(ctx context.Context, a apiAcct, app, version, kind str
 		metaJSON, err := json.Marshal(struct {
 			Version      string          `json:"version"`
 			Kind         string          `json:"kind"`
+			Label        string          `json:"label,omitempty"`
+			Notes        string          `json:"notes,omitempty"`
 			Capabilities json.RawMessage `json:"capabilities,omitempty"`
-		}{version, kind, capsRaw})
+		}{version, kind, label, notes, capsRaw})
 		if err != nil {
 			return err
 		}
@@ -996,7 +1004,16 @@ func (s *apiSession) ship(ctx context.Context, a apiAcct, app, version, kind str
 		if err := checkCapabilitiesEcho(capsSet, body); err != nil {
 			return apiShipResult{}, err
 		}
-		return apiShipResult{NoOp: status == http.StatusOK}, nil
+		// Decoded from the response, not echoed back from the version this
+		// call sent: a minted ship (empty version in) has no other way to
+		// learn what the console actually shipped it as.
+		var out struct {
+			Version string `json:"version"`
+		}
+		if err := json.Unmarshal(body, &out); err != nil {
+			return apiShipResult{}, fmt.Errorf("ship: malformed response: %w", err)
+		}
+		return apiShipResult{NoOp: status == http.StatusOK, Version: out.Version}, nil
 	default:
 		return apiShipResult{}, apiErrorFromBody(status, body)
 	}
