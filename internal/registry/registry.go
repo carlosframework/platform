@@ -120,9 +120,13 @@ type Route struct {
 	// X-Carlos-Version header — and cycled nothing, so the old process went
 	// on serving a build the header already claimed was live (issue #110).
 	//
-	// Written only by SetUnit / `carlos add -unit` / `carlos route -unit`,
-	// each of which validates the name (ValidUnitName); Upsert preserves a
-	// non-empty existing value — see Environment's comment for why.
+	// Written by SetUnit, which validates the name, and by Upsert, which does
+	// not — Upsert validates no column at all (SetCaps's rule: the rails live
+	// at the door), so the convention is that a full-row caller has already
+	// run ValidUnitName. `carlos add -unit` is the only such caller today and
+	// does exactly that, at the flag, before the registry is opened. Upsert
+	// preserves a non-empty existing value — see Environment's comment for
+	// why.
 	//
 	// Deliberately NOT in Fingerprint(): unit changes who restarts the
 	// process, not what the edge serves.
@@ -208,10 +212,18 @@ func ValidTunnelName(name string) bool {
 // the '@' of a template instance, so `console.service` and
 // `titogo-canary@demo.service` both pass and a typo does not.
 //
+// The FIRST character is narrower than the rest, and bounded like
+// ValidTunnelName's 32 (64 here, because unit names legitimately carry a
+// prefix and an instance): a leading '-' is how a name gets mistaken for a
+// flag by anything that ever builds an argv from this column, and a leading
+// '.' admits `..service`, `..`-shaped names and other things that read as
+// paths rather than units. Neither is a name anybody means to type, and both
+// are cheaper to refuse than to reason about later.
+//
 // Lives here rather than in the CLI for the same reason ValidTunnelName does:
 // `unit` is this package's column, and this is the shape SetUnit enforces on
 // every write, not merely the shape one door happens to check.
-var unitNameRe = regexp.MustCompile(`^[A-Za-z0-9@_.\-]+\.service$`)
+var unitNameRe = regexp.MustCompile(`^[A-Za-z0-9@_][A-Za-z0-9@_.\-]{0,63}\.service$`)
 
 // ValidUnitName reports whether name is usable as a route's Unit binding.
 // Unlike ValidTunnelName, "" is VALID here: it is the column's default and

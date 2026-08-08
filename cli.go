@@ -99,6 +99,18 @@ func runAdd(args []string) {
 	if !registry.ValidUnitName(*unit) {
 		log.Fatalf("add %s: unit %q: want a systemd service unit name (e.g. console.service)", host, *unit)
 	}
+	// The same combination `carlos route -unit` refuses (unitRail), refused at
+	// the OTHER door onto these two columns — and this is the door that could
+	// mint the row from nothing. A route that is both unit-backed and
+	// unit-named is two answers to one question, and the dispatch resolves it
+	// by honouring the name: the carlos-app@<host> unit would then never be
+	// cycled by adoption again, which is issue #110 recreated for an ordinary
+	// tenant. Same wording as unitRail's, so an operator who meets it at one
+	// door recognises it at the other.
+	if *unit != "" && *backing == registry.BackingUnit {
+		log.Fatalf("add %s: -backing unit with -unit %s: a unit-backed route's process is the carlos-app@%s unit the platform derives and already restarts, "+
+			"so a second unit name here would be two answers to one question — drop one of the two flags", host, *unit, host)
+	}
 	if *socket == "" && *addr == "" && *kind == "instance" {
 		if *backing == registry.BackingUnit {
 			// The carlos-app@<host>.socket unit's path — enable that unit
@@ -1190,6 +1202,10 @@ func runRouteHibernate(r *registry.Registry, rt registry.Route, on, dryRun bool)
 //     single-route axes.
 //   - kind != "instance" is refused: only an instance has a process for
 //     anything to back. A service or static route has no ExecStart to move.
+//   - a UNIT-STAMPED row may not be moved TO unit backing. That is the same
+//     forbidden state unitRail guards from the other side, reached in the
+//     other order (`-unit X` first, `-backing unit` second), and it has to be
+//     refused at both ends or the pair is only half-guarded.
 //   - the value is "" or BackingUnit, checked at the flag before the
 //     registry is even opened.
 //
@@ -1199,7 +1215,7 @@ func runRouteHibernate(r *registry.Registry, rt registry.Route, on, dryRun bool)
 // and it prints what the next adopt pass will do with the new value so the
 // operator can decide whether they are ready for it.
 func runRouteBacking(r *registry.Registry, rt registry.Route, backing string, dryRun bool) {
-	if err := backingRail(rt); err != nil {
+	if err := backingRail(rt, backing); err != nil {
 		log.Fatalf("route: %s: %v", rt.Host, err)
 	}
 	prefix := ""
@@ -1238,7 +1254,18 @@ func runRouteBacking(r *registry.Registry, rt registry.Route, backing string, dr
 // rows — it is meaningless. A platform alias is a second name for one
 // process, and a second carlos-app@ unit under it would claim ports and a
 // state directory the real route already owns.
-func backingRail(rt registry.Route) error {
+//
+// It takes the TARGET value as well as the row because one of its refusals
+// is directional: moving a unit-stamped row TO unit backing creates the state
+// unitRail forbids from the other side, while moving one AWAY from unit
+// backing is always fine (it can only reduce the number of things claiming to
+// own the process). Refusing both directions would strand any row that
+// somehow reached the forbidden state with no way back out.
+func backingRail(rt registry.Route, backing string) error {
+	if backing == registry.BackingUnit && rt.Unit != "" {
+		return fmt.Errorf("route names the unit %s — a unit-backed route's process is the carlos-app@%s unit the platform derives and already restarts, "+
+			"so a second unit name would be two answers to one question. Clear the stamp first: `carlos route -host %s -unit -`", rt.Unit, rt.Host, rt.Host)
+	}
 	if rt.Platform {
 		return fmt.Errorf("Platform route — a platform alias is a second name for one process, so a unit of its own would " +
 			"claim ports and a state directory the real route already holds; and the domains reconciler rebuilds these rows " +

@@ -1505,22 +1505,29 @@ func TestSetUnitRefusesAMalformedName(t *testing.T) {
 
 func TestValidUnitName(t *testing.T) {
 	valid := []string{
-		"",                           // the column's default: no unit
-		"console.service",            //
-		"keymail-relay.service",      // hyphens
-		"titogo-canary@demo.service", // template instance
-		"carlos_app.service",         // underscore
-		"a.b.c.service",              // dots
+		"",                                   // the column's default: no unit
+		"console.service",                    //
+		"keymail-relay.service",              // hyphens, just not leading
+		"titogo-canary@demo.service",         // template instance
+		"carlos_app.service",                 // underscore
+		"a.b.c.service",                      // dots, just not leading
+		"a.service",                          // one-character stem
+		strings.Repeat("a", 64) + ".service", // the length bound itself
 	}
 	invalid := []string{
-		"console",                 // no suffix
-		"console.servcie",         // the typo this rail is for
-		"carlos-adopt.timer",      // a unit, but not one that owns a process
-		"console.socket",          //
-		"has space.service",       // space
-		"../../etc/x.service",     // path traversal
-		"console.service; reboot", // shell-shaped, and refused as a shape
-		".service",                // suffix alone
+		"console",                            // no suffix
+		"console.servcie",                    // the typo this rail is for
+		"carlos-adopt.timer",                 // a unit, but not one that owns a process
+		"console.socket",                     //
+		"has space.service",                  // space
+		"../../etc/x.service",                // path traversal
+		"console.service; reboot",            // shell-shaped, and refused as a shape
+		".service",                           // suffix alone
+		"-x.service",                         // leading dash: reads as a flag in any argv built from this column
+		"..service",                          // dot-only stem
+		"...service",                         //
+		".x.service",                         // leading dot
+		strings.Repeat("a", 65) + ".service", // one over the bound
 	}
 	for _, n := range valid {
 		if !ValidUnitName(n) {

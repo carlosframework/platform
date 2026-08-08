@@ -413,24 +413,53 @@ func TestBackingRailRefusals(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			err := backingRail(c.rt)
-			if err == nil {
-				t.Fatalf("backingRail(%+v) accepted; want a refusal", c.rt)
-			}
-			if !strings.Contains(err.Error(), c.says) {
-				t.Fatalf("refusal %q does not say %q", err, c.says)
+			// Row-shape refusals hold whichever value is being written, so
+			// both targets are exercised.
+			for _, target := range []string{registry.BackingUnit, ""} {
+				err := backingRail(c.rt, target)
+				if err == nil {
+					t.Fatalf("backingRail(%+v, %q) accepted; want a refusal", c.rt, target)
+				}
+				if !strings.Contains(err.Error(), c.says) {
+					t.Fatalf("refusal %q does not say %q", err, c.says)
+				}
 			}
 		})
 	}
 	// Both directions of the migration are the same verb on the same row, so
 	// both must clear the rail from either starting value.
-	if err := backingRail(instance); err != nil {
+	if err := backingRail(instance, registry.BackingUnit); err != nil {
 		t.Fatalf("backingRail(exec-backed instance) = %v, want accepted", err)
 	}
 	unit := instance
 	unit.Backing = registry.BackingUnit
-	if err := backingRail(unit); err != nil {
+	if err := backingRail(unit, ""); err != nil {
 		t.Fatalf("backingRail(unit-backed instance) = %v, want accepted", err)
+	}
+}
+
+// The pair rail, from backingRail's side: `carlos route -unit X` followed by
+// `carlos route -backing unit` reaches exactly the state unitRail forbids in
+// the other order, and a rail guarded at one end only is not guarded. The
+// refusal is DIRECTIONAL — moving a stamped row AWAY from unit backing stays
+// legal, or a row that somehow reached the forbidden state would have no way
+// back out.
+func TestBackingRailRefusesUnitBackingOnAStampedRow(t *testing.T) {
+	stamped := registry.Route{
+		Host: "console.carloku.com", Kind: "instance", App: "console",
+		Addr: "127.0.0.1:8090", Unit: "console.service",
+	}
+	err := backingRail(stamped, registry.BackingUnit)
+	if err == nil {
+		t.Fatal("backingRail(unit-stamped row, backing=unit) accepted; want a refusal")
+	}
+	// The operator has to be told which flag to undo, or the refusal is a
+	// dead end.
+	if !strings.Contains(err.Error(), "-unit -") {
+		t.Errorf("refusal %q does not name the clear command", err)
+	}
+	if err := backingRail(stamped, ""); err != nil {
+		t.Fatalf("backingRail(unit-stamped row, backing=\"\") = %v, want accepted — the way out must stay open", err)
 	}
 }
 
@@ -583,6 +612,41 @@ func TestRouteUnitStampsAnExistingRoute(t *testing.T) {
 	}
 	if got := unitOf("console.carloku.com"); got != "" {
 		t.Fatalf("Unit = %q after -unit -, want it cleared", got)
+	}
+
+	// The pair rail through the real binary, in both orders. Neither door may
+	// mint a row that is unit-BACKED and unit-NAMED at once: the dispatch
+	// honours the name, so the carlos-app@<host> unit would never be cycled
+	// by adoption again — issue #110 recreated for an ordinary tenant.
+	out, err = run("add", "-registry", regPath, "-app", "kass", "-backing", "unit",
+		"-unit", "bespoke.service", "-db", filepath.Join(tmp, "t.db"), "pair.example.com")
+	if err == nil {
+		t.Fatalf("add -backing unit -unit bespoke.service: want non-zero exit, got 0\n%s", out)
+	}
+	if !strings.Contains(out, "carlos-app@") {
+		t.Errorf("add refusal = %q, want it to name the unit that already owns the process", out)
+	}
+	if out, err := run("add", "-registry", regPath, "-app", "kass", "-backing", "unit",
+		"-db", filepath.Join(tmp, "t.db"), "tenant.example.com"); err != nil {
+		t.Fatalf("add unit tenant: %v\n%s", err, out)
+	}
+	out, err = run("route", "-registry", regPath, "-host", "tenant.example.com", "-unit", "bespoke.service")
+	if err == nil {
+		t.Fatalf("route -unit on a unit-backed route: want non-zero exit, got 0\n%s", out)
+	}
+	if out, err := run("route", "-registry", regPath, "-host", "console.carloku.com",
+		"-unit", "console.service"); err != nil {
+		t.Fatalf("re-stamp console: %v\n%s", err, out)
+	}
+	out, err = run("route", "-registry", regPath, "-host", "console.carloku.com", "-backing", "unit")
+	if err == nil {
+		t.Fatalf("route -backing unit on a unit-stamped route: want non-zero exit, got 0\n%s", out)
+	}
+	if !strings.Contains(out, "-unit -") {
+		t.Errorf("backing refusal = %q, want it to name the clear command", out)
+	}
+	if out, err := run("route", "-registry", regPath, "-host", "console.carloku.com", "-unit", "-"); err != nil {
+		t.Fatalf("clear the stamp again: %v\n%s", err, out)
 	}
 
 	// The exclusions: each of these is a command that would otherwise do part
