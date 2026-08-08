@@ -13,6 +13,7 @@
 package cgroup
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -183,10 +184,15 @@ func (m *Manager) hostDir(host string) string { return filepath.Join(m.root, Exe
 // — the child never spends a cycle in the wrong cgroup. If that start
 // fails, the cgroup fd may or may not be why (a seccomp filter older than
 // clone3 answers EPERM; so does a missing binary): retry WITHOUT the fd,
-// and only if the retry succeeds — proving the cgroup was the problem —
-// latch the fallback and move the child by PID. The window between start
-// and move charges the child's first moments to the agent: mis-accounting
-// in the safe direction.
+// and only if the retry succeeds — proving the cgroup was the problem — and
+// only if the failure actually means the mechanism is gone (shouldLatch),
+// latch the fallback and move the child by PID. A transient, spawn-specific
+// error (e.g. the cgroup dir vanishing between os.Open and start) falls
+// back for this spawn only; the next Start still tries clone3. The window
+// between start and move charges the child's first moments to the agent:
+// mis-accounting in the safe direction. Note the PID write migrates only
+// the child process itself — any grandchildren it has already forked by
+// then stay charged to the agent's cgroup, not the child's.
 func (m *Manager) Start(host string, build func() *exec.Cmd) (*exec.Cmd, error) {
 	if m == nil {
 		cmd := build()
@@ -205,7 +211,7 @@ func (m *Manager) Start(host string, build func() *exec.Cmd) (*exec.Cmd, error) 
 			return m.startAndMove(host, build)
 		}
 		cmd := build()
-		cmd.SysProcAttr = sysProcAttrInto(int(f.Fd()))
+		setInto(cmd, int(f.Fd()))
 		err = startCmd(cmd)
 		f.Close()
 		if err == nil {
@@ -214,10 +220,17 @@ func (m *Manager) Start(host string, build func() *exec.Cmd) (*exec.Cmd, error) 
 		firstErr := err
 		retried, retryErr := m.startAndMove(host, build)
 		if retryErr != nil {
-			return nil, retryErr // failed both ways: not the cgroup's fault
+			// startAndMove already dropped the ghost host dir on its own
+			// failure; join both errors so the operator can see a clone3
+			// attempt happened at all, not just that the retry failed.
+			return nil, errors.Join(firstErr, retryErr)
 		}
-		m.fallback.Store(true)
-		m.logf("cgroup: clone3-into-cgroup refused (%v) — latching PID-move fallback for the life of this process", firstErr)
+		if shouldLatch(firstErr) {
+			m.fallback.Store(true)
+			m.logf("cgroup: clone3-into-cgroup refused (%v) — latching PID-move fallback for the life of this process", firstErr)
+		} else {
+			m.logf("cgroup: clone3-into-cgroup failed for this spawn (%v) — not latching", firstErr)
+		}
 		return retried, nil
 	}
 	return m.startAndMove(host, build)
@@ -229,7 +242,19 @@ func (m *Manager) Start(host string, build func() *exec.Cmd) (*exec.Cmd, error) 
 func (m *Manager) startAndMove(host string, build func() *exec.Cmd) (*exec.Cmd, error) {
 	cmd := build()
 	if err := startCmd(cmd); err != nil {
+		// The spawn never happened: drop the now-ownerless host dir so a
+		// failed wake doesn't leave the sampler reporting permanent zeros
+		// for a host with nothing running. rmdir-safe — os.Remove refuses a
+		// non-empty dir, so this can never take a live sibling's dir.
+		_ = os.Remove(m.hostDir(host))
 		return nil, err
+	}
+	if cmd.Process == nil {
+		// A broken startCmd seam reporting success with no process: this
+		// package must never panic the agent over it. Log and skip the
+		// move — the child, if any, simply stays unaccounted.
+		m.logf("cgroup: %s: start reported success with no process — skipping pid move", host)
+		return cmd, nil
 	}
 	procs := filepath.Join(m.hostDir(host), "cgroup.procs")
 	if err := os.WriteFile(procs, []byte(strconv.Itoa(cmd.Process.Pid)), 0o644); err != nil {

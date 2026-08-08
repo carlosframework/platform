@@ -224,3 +224,46 @@ func TestCleanupHost(t *testing.T) {
 	var nilM *Manager
 	nilM.CleanupHost("h.example.com") // must not panic
 }
+
+// TestStartAndMoveRemovesGhostDirOnSpawnFailure: when the spawn itself
+// never happens, the host cgroup dir must not survive it — a ghost dir
+// would make the sampler report permanent zeros for a host with nothing
+// running.
+func TestStartAndMoveRemovesGhostDirOnSpawnFailure(t *testing.T) {
+	root := newDelegatedRoot(t)
+	m, err := SetupAt(root, t.Logf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := m.hostDir("h.example.com")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	fakeStart(t, func(*exec.Cmd) error { return errors.New("no such binary") })
+	if _, err := m.startAndMove("h.example.com", buildTrue); err == nil {
+		t.Fatal("startAndMove with a failing spawn succeeded, want error")
+	}
+	if _, err := os.Stat(dir); !os.IsNotExist(err) {
+		t.Errorf("ghost host dir survived a failed spawn: %v", err)
+	}
+}
+
+// TestStartAndMoveToleratesBrokenSeam: a startCmd seam that reports success
+// without ever setting cmd.Process must not panic while writing the PID —
+// this package must never panic the agent over a broken seam.
+func TestStartAndMoveToleratesBrokenSeam(t *testing.T) {
+	root := newDelegatedRoot(t)
+	m, err := SetupAt(root, t.Logf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(m.hostDir("h.example.com"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	orig := startCmd
+	startCmd = func(cmd *exec.Cmd) error { return nil } // never sets cmd.Process
+	t.Cleanup(func() { startCmd = orig })
+	if _, err := m.startAndMove("h.example.com", buildTrue); err != nil {
+		t.Fatal(err)
+	}
+}
