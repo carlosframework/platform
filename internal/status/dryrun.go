@@ -141,6 +141,7 @@ func dryRunFixtures() ([]registry.Route, Probes) {
 	lag := int64(120)
 	adopting := true     // a known reading, so adoption_running publishes non-null and gets scanned
 	configPath := true   // ditto for config_path_running (issue #44)
+	restartPath := true  // ditto for restart_path_running (issue #113)
 	expiredCanaries := 2 // ditto for expired_canaries — a known count, not the unexercised nil path
 
 	// Task 5's raw Metrics fixtures: distinctive values (see
@@ -151,14 +152,15 @@ func dryRunFixtures() ([]registry.Route, Probes) {
 	load1 := 42.42
 
 	probes := Probes{
-		MachineID:         "ip-10-0-0-7",
-		Region:            "us-east-1",
-		MemFrac:           &memFrac,
-		DiskFrac:          &diskFrac,
-		LagSecs:           &lag,
-		AdoptRunning:      &adopting,
-		ConfigPathRunning: &configPath,
-		ExpiredCanaries:   &expiredCanaries,
+		MachineID:          "ip-10-0-0-7",
+		Region:             "us-east-1",
+		MemFrac:            &memFrac,
+		DiskFrac:           &diskFrac,
+		LagSecs:            &lag,
+		AdoptRunning:       &adopting,
+		ConfigPathRunning:  &configPath,
+		RestartPathRunning: &restartPath,
+		ExpiredCanaries:    &expiredCanaries,
 		// Every hibernating route reports "listening" so Awake/Asleep publish
 		// non-null — an unexercised null field is a field DryRun can't scan.
 		Listening:     func(string) *bool { v := true; return &v },
