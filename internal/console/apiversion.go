@@ -9,6 +9,7 @@ package console
 import (
 	"context"
 	"errors"
+	"log"
 	"net/http"
 	"os"
 	"strings"
@@ -29,6 +30,7 @@ func (s *Server) handleAPIVersionTargetGet(w http.ResponseWriter, r *http.Reques
 	defer cancel()
 	vt, _, err := release.GetTarget(ctx, s.cfg.Releases, acct.Sqid, app)
 	if err != nil {
+		log.Printf("console: api version-target get %s/%s: %v", acct.Sqid, app, err)
 		jsonError(w, http.StatusBadGateway, "could not read the version target")
 		return
 	}
@@ -47,8 +49,16 @@ func (s *Server) handleAPIVersionTargetGet(w http.ResponseWriter, r *http.Reques
 // release.SetTarget carries its own two refusals — not a bare semver, and
 // not above every existing tag — and this handler surfaces both rather than
 // re-deriving them: a 400 for the shape (this caller's mistake, fixable by
-// retyping) and a 409 for the ordering (a fact about the app's history that
-// SetTarget's own message names).
+// retyping, checked here before SetTarget is even called) and a 409 for the
+// ordering (a fact about the app's history that SetTarget's own message
+// names, recognised below via errors.Is(release.ErrTargetNotAboveTags)
+// rather than a string match). Anything else SetTarget can return — a
+// store outage, a lost CAS race against a concurrent writer — is the
+// STORE's fault, not the caller's: surfacing it as a 409 with the raw
+// error text would tell a caller retrying a good request that their INPUT
+// was the problem, and would put storage-layer wording (key names, request
+// ids) in front of a terminal. Those get logged and answered with the same
+// fixed 502 every other bucket failure in this file gets.
 func (s *Server) handleAPIVersionTargetSet(w http.ResponseWriter, r *http.Request) {
 	addr, acct, app, ok := s.apiAccountApp(w, r)
 	if !ok {
@@ -75,10 +85,18 @@ func (s *Server) handleAPIVersionTargetSet(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	if err := release.SetTarget(ctx, s.cfg.Releases, acct.Sqid, app, target, addr, time.Now().UTC()); err != nil {
-		// SetTarget's own message names the offending tag when the target is
-		// not above every release already cut — as useful over the API as it
-		// is on the command line, so it passes through verbatim.
-		jsonError(w, http.StatusConflict, err.Error())
+		if errors.Is(err, release.ErrTargetNotAboveTags) || errors.Is(err, release.ErrCASConflict) {
+			// SetTarget's own message names the offending tag when the
+			// target is not above every release already cut — as useful
+			// over the API as it is on the command line, so it passes
+			// through verbatim. A lost CAS race gets the same status: a
+			// concurrent write beat this one, which is the caller's cue to
+			// re-read and retry, exactly like the 409 above.
+			jsonError(w, http.StatusConflict, err.Error())
+			return
+		}
+		log.Printf("console: api version-target set %s/%s: %v", acct.Sqid, app, err)
+		jsonError(w, http.StatusBadGateway, "could not write the version target")
 		return
 	}
 	s.audit(acct, app, addr, "version-target", "version target set to "+target+" (cli)")
@@ -112,6 +130,7 @@ func (s *Server) handleAPITagsList(w http.ResponseWriter, r *http.Request) {
 		// refusing over, not hiding" call handleAPIChannels' per-row error
 		// makes differently, because there a partial answer is still useful
 		// and here list order already depends on parsing every row.
+		log.Printf("console: api tags list %s/%s: %v", acct.Sqid, app, err)
 		jsonError(w, http.StatusBadGateway, "could not read the tags")
 		return
 	}
@@ -134,6 +153,19 @@ func (s *Server) handleAPITagGet(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	version := r.PathValue("version")
+	// Shape-checked before the key builder, not after — the same discipline
+	// apiinstances.go's handleAPIInstanceGet applies to a {host} segment.
+	// A {version} segment arrives percent-decoded, so "..%2Fversion-target"
+	// reaches this handler as a path with a separator in it, and TagKey
+	// would happily join it into a key naming a DIFFERENT object under this
+	// app's prefix. ListTags already only ever produces semver-parsable tag
+	// names (tag.go), so a version that fails ParseSemVer can never name a
+	// real tag regardless of what the store holds — this 404 is correct on
+	// every backend, not just the ones where the traversal itself would fail.
+	if _, ok := release.ParseSemVer(version); !ok {
+		jsonError(w, http.StatusNotFound, "no such tag "+version)
+		return
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
 	tag, err := release.GetTag(ctx, s.cfg.Releases, acct.Sqid, app, version)
@@ -142,6 +174,7 @@ func (s *Server) handleAPITagGet(w http.ResponseWriter, r *http.Request) {
 			jsonError(w, http.StatusNotFound, "no such tag "+version)
 			return
 		}
+		log.Printf("console: api tag get %s/%s %s: %v", acct.Sqid, app, version, err)
 		jsonError(w, http.StatusBadGateway, "could not read tag "+version)
 		return
 	}
@@ -166,11 +199,13 @@ func (s *Server) handleAPIReleasesList(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	versions, err := Versions(s.cfg.Releases, acct.Sqid, app)
 	if err != nil {
+		log.Printf("console: api releases list %s/%s: %v", acct.Sqid, app, err)
 		jsonError(w, http.StatusBadGateway, "could not read the releases")
 		return
 	}
 	tags, err := release.ListTags(ctx, s.cfg.Releases, acct.Sqid, app)
 	if err != nil {
+		log.Printf("console: api releases list %s/%s: tags: %v", acct.Sqid, app, err)
 		jsonError(w, http.StatusBadGateway, "could not read the tags")
 		return
 	}

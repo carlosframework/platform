@@ -8,7 +8,9 @@ package console
 
 import (
 	"context"
+	"errors"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 
@@ -89,8 +91,8 @@ func TestAPIVersionTargetGetSet(t *testing.T) {
 	if status != http.StatusConflict {
 		t.Fatalf("put not-above-tags = %d %v, want 409", status, out)
 	}
-	if msg := str(t, out, "error"); msg == "" {
-		t.Fatal("409 body carries no error message")
+	if msg := str(t, out, "error"); !strings.Contains(msg, "already released as tag") {
+		t.Fatalf("409 body = %q, want it to contain %q", msg, "already released as tag")
 	}
 
 	// Non-member: byte-identical 404 to an unknown app.
@@ -102,6 +104,44 @@ func TestAPIVersionTargetGetSet(t *testing.T) {
 	}
 	if bodyMember != bodyUnknown {
 		t.Fatalf("non-member body %q != unknown-app body %q — the 404 is not byte-identical", bodyMember, bodyUnknown)
+	}
+}
+
+// brokenTargetStore fails every write to the version-target object — a
+// bucket outage, not a bad request. Everything else passes through
+// unchanged, so a GET (which reads a different key) is unaffected.
+type brokenTargetStore struct{ release.Store }
+
+const brokenTargetStoreErr = "AccessDenied: s3://carlos-prod-secret-bucket/version-target request id ABC123"
+
+func (b brokenTargetStore) Put(ctx context.Context, key string, body []byte, ifMatch string) (string, error) {
+	if strings.HasSuffix(key, "version-target.json") {
+		return "", errors.New(brokenTargetStoreErr)
+	}
+	return b.Store.Put(ctx, key, body, ifMatch)
+}
+
+// TestAPIVersionTargetSetStoreFailure: a write that fails because the STORE
+// is broken — not because the caller sent anything wrong — must not be
+// reported as a 409 (that status says "your input conflicts with reality",
+// which is false here), and must not echo the store's own error text (bucket
+// names, request ids) to the caller.
+func TestAPIVersionTargetSetStoreFailure(t *testing.T) {
+	fx := newConsoleFixture(t)
+	now := time.Now()
+	if _, err := fx.st.CreateAppIn(OpsAccountID, "km", "paul@keymail.dev", now); err != nil {
+		t.Fatal(err)
+	}
+	token := cliToken(t, fx, "paul@keymail.dev", "code-version-target-storefail")
+	fx.srv.cfg.Releases = brokenTargetStore{fx.rel}
+
+	status, out := putJSON(t, fx.ts.URL+"/api/cli/apps/bab/km/version-target",
+		map[string]string{"target": "0.5.0"}, token)
+	if status != http.StatusBadGateway {
+		t.Fatalf("put on a broken store = %d %v, want 502", status, out)
+	}
+	if msg := str(t, out, "error"); strings.Contains(msg, "AccessDenied") || strings.Contains(msg, "carlos-prod-secret-bucket") {
+		t.Fatalf("502 body leaks the store's own error text: %q", msg)
 	}
 }
 
@@ -164,6 +204,19 @@ func TestAPITagsListAndGet(t *testing.T) {
 	status, missOut := getJSON(t, fx.ts.URL+"/api/cli/apps/bab/km/tags/9.9.9", token)
 	if status != http.StatusNotFound {
 		t.Fatalf("get missing tag = %d %v, want 404", status, missOut)
+	}
+
+	// A version that isn't a bare semver at all — including a path-traversal
+	// attempt — is refused before the key builder ever runs: ListTags only
+	// ever produces semver-parsable names, so neither string could ever name
+	// a real tag, on any backend.
+	status, traversalOut := getRaw(t, fx.ts.URL+"/api/cli/apps/bab/km/tags/..%2Fversion-target", token)
+	if status != http.StatusNotFound {
+		t.Fatalf("get tags/..%%2Fversion-target = %d %v, want 404", status, traversalOut)
+	}
+	status, nonSemverOut := getJSON(t, fx.ts.URL+"/api/cli/apps/bab/km/tags/not-semver", token)
+	if status != http.StatusNotFound {
+		t.Fatalf("get tags/not-semver = %d %v, want 404", status, nonSemverOut)
 	}
 }
 

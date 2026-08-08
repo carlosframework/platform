@@ -15,6 +15,17 @@ import (
 	"time"
 )
 
+// ErrTargetNotAboveTags is SetTarget's ordering refusal, wrapped (not
+// returned bare) so a caller can tell it apart from every other way
+// SetTarget can fail — a store outage, say — with errors.Is, while the
+// human-facing message (which names the colliding tag) still comes through
+// on Error(). The console API is exactly that caller: SetTarget's shape
+// refusal (400, the caller mistyped) and this ordering refusal (409, a fact
+// about the app's own history) are a caller's fault either way, but
+// anything else SetTarget can return is the STORE's fault and must not
+// share a status code with either.
+var ErrTargetNotAboveTags = errors.New("target must be greater than every existing tag")
+
 // VersionTarget is the bucket object at TargetKey.
 type VersionTarget struct {
 	Schema int       `json:"schema"` // 1
@@ -66,7 +77,7 @@ func SetTarget(ctx context.Context, s Store, acct, app, target, actor string, no
 	}
 	for _, tag := range tags {
 		if tv, ok := ParseSemVer(tag.Version); ok && t.Compare(tv) <= 0 {
-			return fmt.Errorf("version target %s: already released as tag %s — the target must be greater", target, tag.Version)
+			return fmt.Errorf("version target %s: already released as tag %s — %w", target, tag.Version, ErrTargetNotAboveTags)
 		}
 	}
 	cur, etag, err := GetTarget(ctx, s, acct, app)
