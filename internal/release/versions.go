@@ -184,6 +184,18 @@ func StageManifest(optDir, acct, ver, app string, raw []byte) error {
 	if acct != "" && !ValidAccount(acct) {
 		return fmt.Errorf("invalid account %q", acct)
 	}
+	// A version staged by a pre-capability binary has no <acct>/ subdirectory
+	// at all (issue #58): WriteFileAtomic's tmp-file create fails ENOENT the
+	// first time a sibling is back-filled for it under a real account. Create
+	// (and Chmod — umask masking, see StageArtifact's comment above) the
+	// parent dir first, exactly as StageArtifact does for the binary.
+	dir := filepath.Dir(StagedManifestPath(optDir, acct, ver, app))
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	if err := os.Chmod(dir, 0o755); err != nil {
+		return err
+	}
 	return WriteFileAtomic(StagedManifestPath(optDir, acct, ver, app), raw, 0o644)
 }
 
