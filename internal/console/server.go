@@ -444,6 +444,7 @@ type page struct {
 	Apps       []appRow        // account home
 	Detail     *AppView        // /a/{sqid}/apps/{app}
 	Versions   []VersionView   // app page: shipped releases, newest first
+	Tags       []release.Tag   // releases tab: every tag this app has cut, changelog and all
 	Instances  *InstanceReport // app page: the app's self-report, nil when unpolled
 	Events     []Event         // app page: recent console actions, newest first
 	CanPromote bool            // a signing key is configured on this host
@@ -1497,6 +1498,34 @@ func (s *Server) handleAppReleases(w http.ResponseWriter, r *http.Request) {
 		log.Printf("console: versions %s: %v", p.AppName, err)
 		p.FlashErr = "Could not list this app's releases."
 	}
+	// Versions itself never reads ListTags (view.go), and neither does
+	// assembleChannels any more — a full tag sweep thrown away by every
+	// OTHER app-page tab and the account home page's whole app list would
+	// be a needless read on every one of those renders (release versioning
+	// spec, 2026-08-08; view.go's tagByRelease doc comment has the full
+	// story). This tab is the one place that sweep pays for itself: ONE
+	// ListTags read serves the Tags section below (raw records, changelog
+	// and all, capped at tagsCap — ListTags' own semver-descending order),
+	// the Releases table's pill (view.go's tagIndex, the pure fold with no
+	// read of its own), and the Channels table's pill, backfilled onto
+	// Assemble's already-built ChannelView rows since assembleChannels
+	// itself leaves Tag "". A failed read degrades this tab's tag
+	// decoration only; the page still renders.
+	if tags, terr := release.ListTags(context.Background(), s.cfg.Releases, acct.Sqid, p.AppName); terr != nil {
+		log.Printf("console: tags %s: %v", p.AppName, terr)
+	} else {
+		byRelease := tagIndex(tags)
+		for i := range versions {
+			versions[i].Tag = byRelease[versions[i].Version]
+		}
+		for i := range p.Detail.Channels {
+			p.Detail.Channels[i].Tag = byRelease[p.Detail.Channels[i].Version]
+		}
+		if len(tags) > tagsCap {
+			tags = tags[:tagsCap]
+		}
+		p.Tags = tags
+	}
 	p.Versions = versions
 	// The canary form's "how do I give this a URL" copy — this tab's data, not
 	// shared chrome: the canary form lives here and nowhere else. Bounded and
@@ -1737,6 +1766,25 @@ func (s *Server) handleNewApp(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// tagSuffix names what a stable promotion's tag ended up as, or why it
+// carries none (release versioning spec, 2026-08-08) — shared between the
+// fresh-promote and no-op flashes in handlePromote below it, because
+// PromoteOnLadder's stableTag runs on EVERY landing on stable, no-op
+// included: a repeat promotion can heal a release that ended up nameless
+// from a previous attempt's failed write, and the flash must say so exactly
+// as loudly as the promotion that cut the tag the first time would have.
+// "" off stable and for a version that carries no tag either way.
+func tagSuffix(res release.PromoteResult) string {
+	suffix := ""
+	if res.Tag != "" {
+		suffix += " — tagged " + res.Tag
+	}
+	if res.TagWarning != "" {
+		suffix += " (" + res.TagWarning + ")"
+	}
+	return suffix
+}
+
 // handlePromote points a channel at a shipped version. It is the app's ONE
 // promote door — the releases table posts to it, and so does every step of the
 // ladder section — which is what makes the ladder and the passkey gate below
@@ -1817,11 +1865,11 @@ func (s *Server) handlePromote(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if res.NoOp {
-		back("ok", channel+" already serves "+version+" — nothing to do.")
+		back("ok", channel+" already serves "+version+tagSuffix(res)+" — nothing to do.")
 		return
 	}
 	s.audit(acct, app, addr, "promote", "promoted "+version+" to "+channel)
-	msg := "Promoted " + version + " to " + channel + "."
+	msg := "Promoted " + version + " to " + channel + tagSuffix(res) + "."
 	// Whether this app bakes at all is the production flag's business (bake
 	// controls spec §2): a non-production app's boxes adopt a held channel
 	// immediately, so the window note below would be a lie for them. Read the

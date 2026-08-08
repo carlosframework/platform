@@ -1993,6 +1993,143 @@ func TestFleetMetricsRendersFiringAlertsWithUnits(t *testing.T) {
 	}
 }
 
+// TestReleasesPageShowsLabelsAndTags: the Releases tab's own read joins
+// Versions against ListTags (view.go's tagByRelease, release versioning
+// spec 2026-08-08) — a shipped iteration's label and notes are visible, and
+// once a tag has been cut for it, the tag pill and its changelog show too.
+func TestReleasesPageShowsLabelsAndTags(t *testing.T) {
+	fx := newConsoleFixture(t)
+	c := signInPaul(t, fx)
+	ctx := context.Background()
+
+	if err := release.Ship(ctx, fx.rel, release.OpsAccount, release.Manifest{
+		Schema: 1, App: "kass", Version: "0.5.0-1", Kind: "binary", BuiltAt: "2026-08-08T10:00:00Z",
+		Label: "fixing modals", Notes: "- x",
+		Artifacts: map[string]release.Artifact{"linux-amd64": {File: "kass"}},
+	}, map[string][]byte{"linux-amd64": []byte("bin")}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := release.EnsureTag(ctx, fx.rel, release.OpsAccount, "kass", "0.5.0-1", "paul@keymail.dev", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+
+	status, _, body := get(t, c, fx.u("/apps/kass/releases"))
+	if status != http.StatusOK {
+		t.Fatalf("/apps/kass/releases = %d", status)
+	}
+	for _, want := range []string{"fixing modals", "0.5.0-1", "- x"} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("releases page missing %q in:\n%s", want, body)
+		}
+	}
+	// The tag pill sits on the Releases table's Version cell as a chip, not
+	// merely somewhere on the page.
+	if !strings.Contains(body, `<span class="chip chip-env">0.5.0</span>`) {
+		t.Fatalf("no tag pill for 0.5.0 in:\n%s", body)
+	}
+	// The Tags section below the Releases table carries the compiled
+	// changelog — the same notes text, reached a different way.
+	if !strings.Contains(body, "<h2>Tags</h2>") {
+		t.Fatalf("no Tags section in:\n%s", body)
+	}
+}
+
+// TestChannelRowShowsStableTag: a channel whose current version carries a
+// tag shows it next to the version in the Channels table.
+func TestChannelRowShowsStableTag(t *testing.T) {
+	fx := newConsoleFixture(t)
+	c := signInPaul(t, fx)
+
+	shipVersion(t, fx, "kass", "0.6.0-1")
+	seedChannel(t, fx, "kass", "stable", "0.6.0-1")
+	if _, _, err := release.EnsureTag(context.Background(), fx.rel, release.OpsAccount, "kass", "0.6.0-1", "paul@keymail.dev", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+
+	_, _, body := get(t, c, fx.u("/apps/kass/releases"))
+	if !strings.Contains(body, `<td><code>0.6.0-1</code> <span class="chip chip-env">0.6.0</span></td>`) {
+		t.Fatalf("stable channel row missing tag pill for 0.6.0:\n%s", body)
+	}
+}
+
+// TestPromoteFlashNamesTag drives the browser promote-to-stable path (the
+// same ladder walk TestPromoteFlow uses) with an iteration-shaped version,
+// and checks the flash names the tag PromoteOnLadder cut. The repeat
+// promotion is the CARRY-FORWARD binding from the task-10 brief: a no-op
+// still names the tag, because PromoteOnLadder's stableTag re-cuts (or
+// heals) it on every stable landing, no-op included, and a flash that went
+// quiet on a repeat would hide a healed tag from the operator who just
+// asked for one.
+func TestPromoteFlashNamesTag(t *testing.T) {
+	fx := newConsoleFixture(t)
+	c := signInPaul(t, fx)
+	csrf := sessionToken(t, fx, c)
+
+	shipVersion(t, fx, "kass", "0.7.0-1")
+	postForm(t, c, fx.u("/apps/kass/promote"),
+		url.Values{"csrf": {csrf}, "version": {"0.7.0-1"}, "new_channel": {"edge"}, "confirmed": {"1"}})
+	postForm(t, c, fx.u("/apps/kass/promote"),
+		url.Values{"csrf": {csrf}, "version": {"0.7.0-1"}, "new_channel": {"beta"}, "confirmed": {"1"}})
+	postGated(t, fx, c, fx.u("/apps/kass/promote"),
+		url.Values{"csrf": {csrf}, "version": {"0.7.0-1"}, "channel": {"stable"}, "confirmed": {"1"}})
+
+	if _, _, body := get(t, c, fx.u("/apps/kass")); !strings.Contains(body, "tagged 0.7.0") {
+		t.Fatalf("promote-to-stable flash missing tag name:\n%s", body)
+	}
+
+	postGated(t, fx, c, fx.u("/apps/kass/promote"),
+		url.Values{"csrf": {csrf}, "version": {"0.7.0-1"}, "channel": {"stable"}, "confirmed": {"1"}})
+	if _, _, body := get(t, c, fx.u("/apps/kass")); !strings.Contains(body, "already serves 0.7.0-1") || !strings.Contains(body, "tagged 0.7.0") {
+		t.Fatalf("no-op stable promote flash missing tag name:\n%s", body)
+	}
+}
+
+// TestPromoteFlashNamesTagWarning is the other half of the binding
+// constraint: a version that reaches stable but is NOT a "<target>-<n>"
+// iteration (a sha build, an explicit -version ship) carries no tag —
+// stableTag sets res.TagWarning instead of res.Tag (internal/release's
+// release.go), and the flash must say why, in parentheses, exactly as
+// tagSuffix builds it, not go silent about it.
+func TestPromoteFlashNamesTagWarning(t *testing.T) {
+	fx := newConsoleFixture(t)
+	c := signInPaul(t, fx)
+	csrf := sessionToken(t, fx, c)
+
+	shipVersion(t, fx, "kass", "v9")
+	postForm(t, c, fx.u("/apps/kass/promote"),
+		url.Values{"csrf": {csrf}, "version": {"v9"}, "new_channel": {"edge"}, "confirmed": {"1"}})
+	postForm(t, c, fx.u("/apps/kass/promote"),
+		url.Values{"csrf": {csrf}, "version": {"v9"}, "new_channel": {"beta"}, "confirmed": {"1"}})
+	postGated(t, fx, c, fx.u("/apps/kass/promote"),
+		url.Values{"csrf": {csrf}, "version": {"v9"}, "channel": {"stable"}, "confirmed": {"1"}})
+
+	_, _, body := get(t, c, fx.u("/apps/kass"))
+	// html/template escapes the flash text, so the literal angle brackets in
+	// TagWarning's "<target>-<n>" arrive as entities.
+	if !strings.Contains(body, "(no tag cut: v9 is not a &lt;target&gt;-&lt;n&gt; iteration)") {
+		t.Fatalf("promote-to-stable flash missing tag warning:\n%s", body)
+	}
+	if strings.Contains(body, " — tagged ") {
+		t.Fatalf("flash claims a tag was cut for a non-iteration version:\n%s", body)
+	}
+}
+
+// TestReleasesPageNoTagsSection: an app with no tags cut renders 200 and
+// omits the Tags section entirely — {{if .Tags}} must not print an empty
+// heading, and a nil/empty p.Tags must not be confused with a read failure.
+func TestReleasesPageNoTagsSection(t *testing.T) {
+	fx := newConsoleFixture(t)
+	c := signInPaul(t, fx)
+
+	status, _, body := get(t, c, fx.u("/apps/kass/releases"))
+	if status != http.StatusOK {
+		t.Fatalf("/apps/kass/releases = %d, want 200", status)
+	}
+	if strings.Contains(body, "<h2>Tags</h2>") {
+		t.Fatalf("Tags section rendered with no tags ever cut:\n%s", body)
+	}
+}
+
 // newRedirectFixture builds the minimal Server the CONSOLE_REDIRECT_HOSTS
 // tests need — same trimmed shape as newMetricsFixture (metricsview_test.go),
 // with none of consoleFixture's registry/keymail/HTTP-listener scaffolding,

@@ -225,6 +225,15 @@ func (s *Server) registerCLIRoutes() {
 	s.mux.HandleFunc("POST /api/cli/apps/{account}/{app}/promote", s.handleAPIPromote)
 	s.mux.HandleFunc("POST /api/cli/apps/{account}/{app}/rollback", s.handleAPIRollback)
 	s.mux.HandleFunc("POST /api/cli/apps/{account}/{app}/releases", s.handleAPIShip)
+	// The version-target, tags and releases-list API (apiversion.go,
+	// release versioning spec 2026-08-08). GET .../releases coexists with
+	// the POST above on the SAME path — a distinct method route, not a
+	// collision — for `carlos releases` to read what `carlos ship` writes.
+	s.mux.HandleFunc("GET /api/cli/apps/{account}/{app}/version-target", s.handleAPIVersionTargetGet)
+	s.mux.HandleFunc("PUT /api/cli/apps/{account}/{app}/version-target", s.handleAPIVersionTargetSet)
+	s.mux.HandleFunc("GET /api/cli/apps/{account}/{app}/tags", s.handleAPITagsList)
+	s.mux.HandleFunc("GET /api/cli/apps/{account}/{app}/tags/{version}", s.handleAPITagGet)
+	s.mux.HandleFunc("GET /api/cli/apps/{account}/{app}/releases", s.handleAPIReleasesList)
 	// Trash and restore (apicli.go). Delete resolves through the LIVE-apps
 	// door and restore through the trashed-apps one, so each verb answers
 	// only for an app in the state it can act on — and both give a stranger

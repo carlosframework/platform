@@ -640,6 +640,15 @@ const (
 	apiShipMaxPartsBinary = 8
 )
 
+// apiShipMetaMaxBytes bounds the "meta" part's own JSON — separately from
+// apiShipMaxBytes, which bounds the whole request (meta plus every
+// artifact). release.MaxNotesLen is the biggest single field meta carries;
+// the extra 8KiB is headroom for everything else in the same object
+// (version, kind, label, and a capability block). Still tiny next to
+// apiShipMaxBytes, and still read inside the same semaphore-bounded
+// handler, so this is a decode-shape bound, not a new resource exposure.
+const apiShipMetaMaxBytes = release.MaxNotesLen + 8<<10
+
 // targetRe validates a binary artifact's part NAME before it is used to
 // build a bucket key: release.ArtifactKey joins it straight into the object
 // path, so this check is path-traversal defense, not tidiness — a part
@@ -848,6 +857,13 @@ func (s *Server) handleAPIShip(w http.ResponseWriter, r *http.Request) {
 	var meta struct {
 		Version string `json:"version"`
 		Kind    string `json:"kind"`
+		// Label and Notes are the human half of a manifest (release
+		// versioning spec): a table-cell summary and a changelog fragment,
+		// both optional and both metadata rather than content — a re-ship of
+		// the same bytes tolerates a different value for either, the same
+		// way it already tolerates a different BuiltAt.
+		Label string `json:"label,omitempty"`
+		Notes string `json:"notes,omitempty"`
 		// Capabilities is the app's declaration (internal/caps), ADDITIVE:
 		// absent from every request a CLI shipped before this field existed,
 		// and absent from every request that does not pass -capabilities. It
@@ -856,19 +872,57 @@ func (s *Server) handleAPIShip(w http.ResponseWriter, r *http.Request) {
 		// specific, actionable thing to be told.
 		Capabilities json.RawMessage `json:"capabilities,omitempty"`
 	}
-	// The 8KiB limit stands unchanged: a capability block is a few hundred
-	// bytes, and the CLI sends the canonical re-marshal, not a file verbatim.
-	if err := json.NewDecoder(io.LimitReader(first, 8<<10)).Decode(&meta); err != nil {
+	// The budget is release.MaxNotesLen — the biggest single field the meta
+	// part now carries — plus 8KiB of headroom for everything else in it:
+	// version, kind, label, and a capability block (a few hundred bytes, the
+	// CLI's canonical re-marshal rather than a file verbatim). Before Notes
+	// existed this reader was a flat 8KiB; capping it at that today would
+	// truncate notes anywhere above ~8KiB mid-JSON, so a caller within
+	// release.MaxNotesLen would meet "malformed meta part" instead of the
+	// notes-specific refusal below.
+	if err := json.NewDecoder(io.LimitReader(first, apiShipMetaMaxBytes)).Decode(&meta); err != nil {
 		jsonError(w, http.StatusBadRequest, "malformed meta part")
-		return
-	}
-	ver := strings.TrimSpace(meta.Version)
-	if !release.ValidVersion(ver) || ver == "dev" {
-		jsonError(w, http.StatusBadRequest, "invalid version")
 		return
 	}
 	if meta.Kind != "binary" && meta.Kind != "static" {
 		jsonError(w, http.StatusBadRequest, `invalid kind (want "binary" or "static")`)
+		return
+	}
+	// Checked before the version is minted or validated: NextIteration below
+	// lists the app's whole releases prefix, and a label/notes refusal should
+	// not pay for that bucket round trip first.
+	if err := release.ValidateLabelNotes(meta.Label, meta.Notes); err != nil {
+		jsonError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	ver := strings.TrimSpace(meta.Version)
+	if ver == "" {
+		// Mint from the app's version target (release versioning spec): no
+		// target, no mint — and the refusal names the fix. This runs inside
+		// the ship semaphore acquired above, which is what makes allocation
+		// race-free on one console.
+		vt, _, err := release.GetTarget(r.Context(), s.cfg.Releases, acct.Sqid, app)
+		if err != nil {
+			jsonError(w, http.StatusBadGateway, "could not read the version target")
+			return
+		}
+		if vt == nil {
+			jsonError(w, http.StatusBadRequest,
+				"no version given and no version target set — pass -version, or set a target with `carlos version target`")
+			return
+		}
+		t, ok := release.ParseSemVer(vt.Target)
+		if !ok {
+			jsonError(w, http.StatusConflict, "the stored version target "+vt.Target+" is not a semver — set it again")
+			return
+		}
+		ver, err = release.NextIteration(r.Context(), s.cfg.Releases, acct.Sqid, app, t)
+		if err != nil {
+			jsonError(w, http.StatusBadGateway, "could not allocate the next iteration")
+			return
+		}
+	} else if !release.ValidVersion(ver) || ver == "dev" {
+		jsonError(w, http.StatusBadRequest, "invalid version")
 		return
 	}
 	// Decoded and validated HERE — before a single artifact part is read, let
@@ -970,6 +1024,8 @@ func (s *Server) handleAPIShip(w http.ResponseWriter, r *http.Request) {
 		BuiltAt:      time.Now().UTC().Format(time.RFC3339),
 		Artifacts:    artifacts,
 		Capabilities: declared, // nil when the meta part carried no key
+		Label:        meta.Label,
+		Notes:        meta.Notes,
 	}
 	// Longer than the other CLI doors' 15-20s: this one moves real bytes —
 	// up to apiShipMaxBytes of them — into the bucket, not a handful of
@@ -988,6 +1044,12 @@ func (s *Server) handleAPIShip(w http.ResponseWriter, r *http.Request) {
 	// ARTIFACTS here first — content, not metadata — is what makes
 	// re-shipping the exact same bytes twice actually succeed instead of
 	// permanently wedging on its own BuiltAt.
+	// Label and Notes are checked NOWHERE below this point — deliberately.
+	// They are metadata about a version, not content, the same tolerance
+	// BuiltAt already gets: a re-ship of an existing version with a
+	// DIFFERENT label or notes still succeeds through the short-circuit
+	// below. The STORED manifest keeps its ORIGINAL label/notes — nothing
+	// is written on this path, so a later ship can never rewrite them.
 	if existing, gerr := release.GetManifest(ctx, s.cfg.Releases, acct.Sqid, app, ver); gerr == nil {
 		if !shipArtifactsMatch(existing.Artifacts, artifacts) {
 			jsonError(w, http.StatusConflict,
