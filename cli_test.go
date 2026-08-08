@@ -434,6 +434,182 @@ func TestBackingRailRefusals(t *testing.T) {
 	}
 }
 
+// TestUnitRailRefusals: `carlos route -unit` is the stamp issue #110 needed,
+// and its one structural refusal is a unit-backed route — that route's
+// process is the carlos-app@<host> unit the platform derives and already
+// restarts, so a second unit name on the row is two answers to one question.
+//
+// Everything else clears the rail on purpose, and the omissions are the
+// interesting half: unlike backingRail this one does NOT refuse Platform rows
+// (the domains reconciler never derives this column and Upsert preserves it,
+// so a stamp survives a re-mint) and does NOT refuse non-instance kinds (a
+// `service` route is exactly a sibling process the platform only proxies, and
+// naming the unit that owns it is a true statement).
+func TestUnitRailRefusals(t *testing.T) {
+	console := registry.Route{
+		Host: "console.carloku.com", Kind: "instance", App: "console",
+		Addr: "127.0.0.1:8090",
+	}
+	unitBacked := console
+	unitBacked.Backing = registry.BackingUnit
+	err := unitRail(unitBacked)
+	if err == nil {
+		t.Fatal("unitRail(unit-backed route) accepted; want a refusal")
+	}
+	if !strings.Contains(err.Error(), "carlos-app@") {
+		t.Fatalf("refusal %q does not name the unit that already owns the process", err)
+	}
+
+	for _, c := range []struct {
+		name string
+		rt   registry.Route
+	}{
+		{"addr-backed console", console},
+		{"platform apex", func() registry.Route { rt := console; rt.Platform = true; return rt }()},
+		{"platform+canary row", func() registry.Route {
+			rt := console
+			rt.Platform, rt.Canary = true, true
+			return rt
+		}()},
+		{"service route", func() registry.Route { rt := console; rt.Kind = "service"; return rt }()},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			if err := unitRail(c.rt); err != nil {
+				t.Fatalf("unitRail(%+v) = %v, want accepted", c.rt, err)
+			}
+		})
+	}
+}
+
+// TestRouteUnitStampsAnExistingRoute drives the whole door as a subprocess,
+// because that is the shape the fix ships in: the production consoles already
+// exist, and `carlos route -unit console.service` has to stamp a LIVE
+// registry row rather than need the route recreated. It also pins the
+// refusals an operator can actually type — a typo'd unit name above all,
+// since a bad name is invisible afterwards (a restart that reaches nothing
+// looks exactly like one that worked).
+func TestRouteUnitStampsAnExistingRoute(t *testing.T) {
+	bin := buildCarlos(t)
+	tmp := t.TempDir()
+	scratch := t.TempDir()
+	regPath := filepath.Join(tmp, "registry.db")
+
+	run := func(args ...string) (string, error) {
+		t.Helper()
+		cmd := exec.Command(bin, args...)
+		cmd.Env = carlosTestEnv(t)
+		// pick() walks cwd ancestors for .carlos/config, so the subprocess must not run from the real checkout.
+		cmd.Dir = scratch
+		out, err := cmd.CombinedOutput()
+		return string(out), err
+	}
+
+	// The console as it exists on a box today: addr-backed, no unit.
+	if out, err := run("add", "-registry", regPath, "-app", "console",
+		"-addr", "127.0.0.1:8090", "console.carloku.com"); err != nil {
+		t.Fatalf("add console route: %v\n%s", err, out)
+	}
+	unitOf := func(host string) string {
+		t.Helper()
+		reg, err := registry.Open(regPath)
+		if err != nil {
+			t.Fatalf("open registry: %v", err)
+		}
+		defer reg.Close()
+		rt, err := reg.Get(host)
+		if err != nil || rt == nil {
+			t.Fatalf("get %s: %+v, %v", host, rt, err)
+		}
+		return rt.Unit
+	}
+	if got := unitOf("console.carloku.com"); got != "" {
+		t.Fatalf("a fresh route already names a unit: %q", got)
+	}
+
+	// A typo must cost nothing and reach nothing.
+	out, err := run("route", "-registry", regPath, "-host", "console.carloku.com", "-unit", "console.servcie")
+	if err == nil {
+		t.Fatalf("route -unit console.servcie: want non-zero exit, got 0\n%s", out)
+	}
+	if got := unitOf("console.carloku.com"); got != "" {
+		t.Fatalf("a refused -unit still wrote %q", got)
+	}
+
+	// -dry-run runs the rail and prints the plan, writing nothing.
+	out, err = run("route", "-registry", regPath, "-host", "console.carloku.com",
+		"-unit", "console.service", "-dry-run")
+	if err != nil {
+		t.Fatalf("route -unit -dry-run: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "console.service") {
+		t.Errorf("dry run output = %q, want it to name the unit", out)
+	}
+	if got := unitOf("console.carloku.com"); got != "" {
+		t.Fatalf("-dry-run wrote %q", got)
+	}
+
+	// The real stamp — the command the deploy runs on each box.
+	if out, err := run("route", "-registry", regPath, "-host", "console.carloku.com",
+		"-unit", "console.service"); err != nil {
+		t.Fatalf("route -unit console.service: %v\n%s", err, out)
+	}
+	if got := unitOf("console.carloku.com"); got != "console.service" {
+		t.Fatalf("Unit = %q after the stamp, want console.service", got)
+	}
+
+	// It survives a re-`carlos add` of the same row (registry.Upsert's
+	// preservation): dropping it would silently restore issue #110.
+	if out, err := run("add", "-registry", regPath, "-app", "console",
+		"-addr", "127.0.0.1:8090", "console.carloku.com"); err != nil {
+		t.Fatalf("re-add console route: %v\n%s", err, out)
+	}
+	if got := unitOf("console.carloku.com"); got != "console.service" {
+		t.Fatalf("Unit = %q after a re-add, want the stamp preserved", got)
+	}
+
+	// The listing shows it, so an operator can see which routes adoption can
+	// cycle without opening the DB.
+	out, err = run("instances", "-registry", regPath)
+	if err != nil {
+		t.Fatalf("instances: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "UNIT") || !strings.Contains(out, "console.service") {
+		t.Errorf("instances output = %q, want a UNIT column carrying console.service", out)
+	}
+
+	// And the clear door, so a mis-stamp is reversible.
+	if out, err := run("route", "-registry", regPath, "-host", "console.carloku.com", "-unit", "-"); err != nil {
+		t.Fatalf("route -unit -: %v\n%s", err, out)
+	}
+	if got := unitOf("console.carloku.com"); got != "" {
+		t.Fatalf("Unit = %q after -unit -, want it cleared", got)
+	}
+
+	// The exclusions: each of these is a command that would otherwise do part
+	// of what was typed and report success.
+	for _, c := range []struct {
+		name string
+		args []string
+	}{
+		{"with -channel", []string{"-host", "console.carloku.com", "-unit", "console.service", "-channel", "stable"}},
+		{"with -backing", []string{"-host", "console.carloku.com", "-unit", "console.service", "-backing", "unit"}},
+		{"with -hibernate", []string{"-host", "console.carloku.com", "-unit", "console.service", "-hibernate"}},
+		{"bulk -app", []string{"-app", "console", "-unit", "console.service"}},
+		{"empty value", []string{"-host", "console.carloku.com", "-unit", ""}},
+		{"unknown host", []string{"-host", "nosuch.example.com", "-unit", "console.service"}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			out, err := run(append([]string{"route", "-registry", regPath}, c.args...)...)
+			if err == nil {
+				t.Fatalf("route %v: want non-zero exit, got 0\n%s", c.args, out)
+			}
+		})
+	}
+	if got := unitOf("console.carloku.com"); got != "" {
+		t.Fatalf("a refused command wrote %q", got)
+	}
+}
+
 // --- release versioning: the CLI surface -------------------------------
 //
 // (release versioning spec, 2026-08-08.) Driven through the real binary in
