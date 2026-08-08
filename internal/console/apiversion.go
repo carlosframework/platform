@@ -195,24 +195,17 @@ func (s *Server) handleAPIReleasesList(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
-	defer cancel()
+	// Neither Versions nor tagByRelease takes a context (both read via
+	// context.Background() internally, view.go's existing convention for
+	// this kind of best-effort page-render read) — so, unlike this file's
+	// other handlers, there is no request-scoped deadline to wire through.
 	versions, err := Versions(s.cfg.Releases, acct.Sqid, app)
 	if err != nil {
 		log.Printf("console: api releases list %s/%s: %v", acct.Sqid, app, err)
 		jsonError(w, http.StatusBadGateway, "could not read the releases")
 		return
 	}
-	tags, err := release.ListTags(ctx, s.cfg.Releases, acct.Sqid, app)
-	if err != nil {
-		log.Printf("console: api releases list %s/%s: tags: %v", acct.Sqid, app, err)
-		jsonError(w, http.StatusBadGateway, "could not read the tags")
-		return
-	}
-	byRelease := make(map[string]string, len(tags))
-	for _, t := range tags {
-		byRelease[t.Release] = t.Version
-	}
+	byRelease := tagByRelease(s.cfg.Releases, acct.Sqid, app)
 	out := make([]map[string]any, 0, len(versions))
 	for _, v := range versions {
 		out = append(out, map[string]any{

@@ -173,6 +173,11 @@ type ChannelView struct {
 	// FastTrack is the pointer's bake waiver (release.ChannelPointer) — the
 	// badge is permanent, like the hotfix badge.
 	FastTrack bool
+	// Tag is the semver tag pointing at this channel's current release, if
+	// any (release versioning spec, 2026-08-08) — set by joining against
+	// release.ListTags via tagByRelease. "" for a release nobody tagged, and
+	// for every channel below stable, which no tag ever names.
+	Tag string
 	// Err degrades a missing or invalid channel pointer to one row's error
 	// text instead of a failed page.
 	Err string
@@ -210,10 +215,14 @@ type VersionView struct {
 	// existed, and for one whose manifest failed to read (Err is set
 	// instead).
 	Label string
-	// Tag is the tag name pointing at this release, if any — populated by
-	// the CLI API's releases handler (apiversion.go), not here: computing
-	// it needs ListTags, which Versions has no reason to read for the app
-	// page's own callers.
+	// Notes is the manifest's longer freeform changelog entry, alongside
+	// Label — shown on the releases page inside a <details> so the table
+	// stays scannable. Same "" rules as Label.
+	Notes string
+	// Tag is the tag name pointing at this release, if any. Versions itself
+	// never reads ListTags — every caller that wants Tag populated joins
+	// against tagByRelease's map itself (the CLI API's releases handler in
+	// apiversion.go, and the console releases page in handleAppReleases).
 	Tag string
 }
 
@@ -436,6 +445,26 @@ func assembleCanaries(channels []ChannelView, routes []RouteView) []CanaryView {
 	return out
 }
 
+// tagByRelease maps release version -> tag version, one bucket list
+// (release versioning spec, 2026-08-08). This is the ONE place the join
+// between a shipped release and the tag that names it lives — every caller
+// that wants to know "does this release carry a tag" (assembleChannels
+// below, and apiversion.go's handleAPIReleasesList) reads this map rather
+// than building its own from release.ListTags. A listing failure degrades
+// to a nil map (every lookup then reports "no tag"), matching the rest of
+// this file's read-degrades-gracefully posture for a page render.
+func tagByRelease(s release.Store, acct, app string) map[string]string {
+	tags, err := release.ListTags(context.Background(), s, acct, app)
+	if err != nil {
+		return nil
+	}
+	m := make(map[string]string, len(tags))
+	for _, t := range tags {
+		m[t.Release] = t.Version
+	}
+	return m
+}
+
 // assembleChannels lists the app's account-qualified channel pointers and
 // resolves each one. An app whose objects are still at the legacy unqualified
 // keys lists as empty here, exactly as the fleet sees it — the console showing
@@ -447,6 +476,7 @@ func assembleChannels(ctx context.Context, s release.Store, pub ed25519.PublicKe
 	if err != nil {
 		return []ChannelView{{Name: "(all)", Err: "listing channels: " + err.Error()}}
 	}
+	tags := tagByRelease(s, acct, app)
 	var names []string
 	for _, k := range keys {
 		name := strings.TrimPrefix(k, prefix)
@@ -467,6 +497,7 @@ func assembleChannels(ctx context.Context, s release.Store, pub ed25519.PublicKe
 			Name: name, Version: p.Version, PromotedAt: p.PromotedAt,
 			HasHistory: len(p.History) > 0,
 			FastTrack:  p.FastTrack,
+			Tag:        tags[p.Version],
 		}
 		// The trail is newest first, but a rollback carries it forward
 		// without appending: the entry that explains the CURRENT version is
@@ -669,7 +700,7 @@ func Versions(s release.Store, acct, app string) ([]VersionView, error) {
 			out = append(out, VersionView{Version: v, Err: err.Error()})
 			continue
 		}
-		out = append(out, VersionView{Version: v, Kind: m.Kind, BuiltAt: m.BuiltAt, Label: m.Label})
+		out = append(out, VersionView{Version: v, Kind: m.Kind, BuiltAt: m.BuiltAt, Label: m.Label, Notes: m.Notes})
 	}
 	parse := func(s string) time.Time {
 		t, _ := time.Parse(time.RFC3339, s)

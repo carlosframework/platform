@@ -361,6 +361,7 @@ type page struct {
 	Apps       []appRow        // account home
 	Detail     *AppView        // /a/{sqid}/apps/{app}
 	Versions   []VersionView   // app page: shipped releases, newest first
+	Tags       []release.Tag   // releases tab: every tag this app has cut, changelog and all
 	Instances  *InstanceReport // app page: the app's self-report, nil when unpolled
 	Events     []Event         // app page: recent console actions, newest first
 	CanPromote bool            // a signing key is configured on this host
@@ -1414,6 +1415,22 @@ func (s *Server) handleAppReleases(w http.ResponseWriter, r *http.Request) {
 		log.Printf("console: versions %s: %v", p.AppName, err)
 		p.FlashErr = "Could not list this app's releases."
 	}
+	// Versions itself never reads ListTags (view.go), so this tab does the
+	// join its own template needs: the tag pill on the Releases table, and
+	// the Tags section's changelogs below it (release versioning spec,
+	// 2026-08-08). tagByRelease is the one place the release->tag map gets
+	// built; the raw tag list for the changelog section is a second read of
+	// the same tags/ prefix, since a pill needs only the name but the Tags
+	// section needs the whole record.
+	if tags, terr := release.ListTags(context.Background(), s.cfg.Releases, acct.Sqid, p.AppName); terr != nil {
+		log.Printf("console: tags %s: %v", p.AppName, terr)
+	} else {
+		p.Tags = tags
+		byRelease := tagByRelease(s.cfg.Releases, acct.Sqid, p.AppName)
+		for i := range versions {
+			versions[i].Tag = byRelease[versions[i].Version]
+		}
+	}
 	p.Versions = versions
 	// The canary form's "how do I give this a URL" copy — this tab's data, not
 	// shared chrome: the canary form lives here and nowhere else. Bounded and
@@ -1654,6 +1671,25 @@ func (s *Server) handleNewApp(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// tagSuffix names what a stable promotion's tag ended up as, or why it
+// carries none (release versioning spec, 2026-08-08) — shared between the
+// fresh-promote and no-op flashes in handlePromote below it, because
+// PromoteOnLadder's stableTag runs on EVERY landing on stable, no-op
+// included: a repeat promotion can heal a release that ended up nameless
+// from a previous attempt's failed write, and the flash must say so exactly
+// as loudly as the promotion that cut the tag the first time would have.
+// "" off stable and for a version that carries no tag either way.
+func tagSuffix(res release.PromoteResult) string {
+	suffix := ""
+	if res.Tag != "" {
+		suffix += " — tagged " + res.Tag
+	}
+	if res.TagWarning != "" {
+		suffix += " (" + res.TagWarning + ")"
+	}
+	return suffix
+}
+
 // handlePromote points a channel at a shipped version. It is the app's ONE
 // promote door — the releases table posts to it, and so does every step of the
 // ladder section — which is what makes the ladder and the passkey gate below
@@ -1734,11 +1770,11 @@ func (s *Server) handlePromote(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if res.NoOp {
-		back("ok", channel+" already serves "+version+" — nothing to do.")
+		back("ok", channel+" already serves "+version+tagSuffix(res)+" — nothing to do.")
 		return
 	}
 	s.audit(acct, app, addr, "promote", "promoted "+version+" to "+channel)
-	msg := "Promoted " + version + " to " + channel + "."
+	msg := "Promoted " + version + " to " + channel + tagSuffix(res) + "."
 	// Whether this app bakes at all is the production flag's business (bake
 	// controls spec §2): a non-production app's boxes adopt a held channel
 	// immediately, so the window note below would be a lie for them. Read the

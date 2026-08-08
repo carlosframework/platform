@@ -39,6 +39,10 @@
     overflow-x: auto; font-family: var(--mono); font-size: 0.85rem; line-height: 1.6;
   }
   pre code { background: none; padding: 0; }
+  /* A tag's changelog and a release's notes are prose, not code — long lines
+     should wrap inside the box rather than force the horizontal scrollbar
+     every other <pre> on this page gets for a shell command. */
+  .changelog { white-space: pre-wrap; }
   select, input[type=text] {
     font: inherit; font-family: var(--sans); font-size: 0.9rem; color: var(--ink); background: var(--bg);
     border: 1px solid var(--rule); border-radius: 0.4rem; padding: 0.3rem 0.5rem;
