@@ -1,0 +1,116 @@
+package main
+
+import (
+	"bytes"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+func TestResolveDeployChannel(t *testing.T) {
+	recs := []apiInstanceRecord{
+		{Host: "a.test", Channel: "canary/dev"},
+		{Host: "b.test", Channel: "canary/dev"},
+	}
+	ch, hosts, err := resolveDeployChannel(recs, "")
+	if err != nil || ch != "canary/dev" || len(hosts) != 2 {
+		t.Fatalf("%q %v %v", ch, hosts, err)
+	}
+	recs[1].Channel = "edge"
+	if _, _, err := resolveDeployChannel(recs, ""); err == nil {
+		t.Fatal("two channels with no -channel/-host must error")
+	}
+	ch, hosts, err = resolveDeployChannel(recs, "b.test")
+	if err != nil || ch != "edge" || len(hosts) != 1 || hosts[0] != "b.test" {
+		t.Fatalf("host-scoped: %q %v %v", ch, hosts, err)
+	}
+	if _, _, err := resolveDeployChannel(nil, ""); err == nil {
+		t.Fatal("no instances must error (hint: carlos instances create)")
+	}
+}
+
+func TestWatchVersionSucceedsWhenHeaderMatches(t *testing.T) {
+	var mu sync.Mutex
+	ver := "old1234"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		w.Header().Set("X-Carlos-Version", ver)
+		mu.Unlock()
+	}))
+	defer srv.Close()
+	go func() { time.Sleep(30 * time.Millisecond); mu.Lock(); ver = "new5678"; mu.Unlock() }()
+	var out bytes.Buffer
+	err := watchVersion(&out, []watchTarget{{Host: "x.test", Origin: srv.URL}}, "new5678",
+		2*time.Second, 10*time.Millisecond)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), "x.test") {
+		t.Fatalf("live line missing: %q", out.String())
+	}
+}
+
+func TestWatchVersionTimeoutDiagnostics(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Carlos-Version", "old1234")
+	}))
+	defer srv.Close()
+	var out bytes.Buffer
+	err := watchVersion(&out, []watchTarget{{Host: "x.test", Origin: srv.URL}}, "new5678",
+		50*time.Millisecond, 10*time.Millisecond)
+	if err == nil {
+		t.Fatal("must time out")
+	}
+	if !strings.Contains(err.Error(), "old1234") {
+		t.Fatalf("diagnostic must name the version still serving: %v", err)
+	}
+}
+
+func TestWatchVersionNoHeaderDiagnostic(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	defer srv.Close()
+	var out bytes.Buffer
+	err := watchVersion(&out, []watchTarget{{Host: "x.test", Origin: srv.URL}}, "new5678",
+		50*time.Millisecond, 10*time.Millisecond)
+	if err == nil || !strings.Contains(err.Error(), "no X-Carlos-Version") {
+		t.Fatalf("old-edge diagnostic: %v", err)
+	}
+}
+
+// TestWatchVersionCacheBustsEveryPoll pins the fix for the edge's up-to-5min
+// cache TTL on X-Carlos-Version (internal/edge/edge.go, versionHeader): a
+// watch with no cache-bust could poll the same cached response for the whole
+// default 120s timeout and false-FAIL a deploy that already converged. Every
+// poll must carry a query parameter that differs from the previous one, so
+// the edge cache never serves a stale hit back to the watch.
+func TestWatchVersionCacheBustsEveryPoll(t *testing.T) {
+	var mu sync.Mutex
+	var queries []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		queries = append(queries, r.URL.RawQuery)
+		mu.Unlock()
+		w.Header().Set("X-Carlos-Version", "old1234")
+	}))
+	defer srv.Close()
+	var out bytes.Buffer
+	_ = watchVersion(&out, []watchTarget{{Host: "x.test", Origin: srv.URL}}, "new5678",
+		35*time.Millisecond, 10*time.Millisecond)
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(queries) < 2 {
+		t.Fatalf("expected multiple polls against a version that never matches, got %d: %v", len(queries), queries)
+	}
+	for _, q := range queries {
+		if q == "" {
+			t.Fatalf("poll missing cache-bust query param: %v", queries)
+		}
+	}
+	if queries[0] == queries[1] {
+		t.Fatalf("cache-bust param did not vary between polls: %v", queries)
+	}
+}

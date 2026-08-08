@@ -47,6 +47,8 @@ func main() {
 		runShip(args)
 	case "promote":
 		runPromote(args)
+	case "deploy":
+		runDeploy(args)
 	case "channels":
 		runChannels(args)
 	case "rollback":
@@ -102,6 +104,7 @@ Your apps — ship and run software on a CARLOS deployment
   apps            create | delete | restore an app name
   ship            publish a release of an app
   promote         move a version up the ladder: canary → edge → beta → stable
+  deploy          ship + promote + wait until the URL serves the new version
   rollback        point a channel back at an earlier version
   channels        show what each of an app's channels is serving
   env             plain per-app config vars: set | unset | list

@@ -163,6 +163,14 @@ type apiChannel struct {
 // them.
 type apiPromoteResult struct {
 	NoOp bool
+	// Held mirrors the console's additive "held" field (Task 6, spec §6.6):
+	// true when this is a production app promoting into a rung that bakes.
+	// Present on BOTH the promoted and the no-op response — a repeated
+	// `carlos deploy` against an unheld app must still watch (the channel
+	// already points at the version, but an instance may not have converged
+	// yet), so deploy needs this fact on the no-op path too, not only on a
+	// fresh promotion.
+	Held bool `json:"held"`
 }
 
 type apiShipResult struct {
@@ -331,11 +339,12 @@ func (s *apiSession) promote(ctx context.Context, a apiAcct, app, version, chann
 	if status == http.StatusOK {
 		var res struct {
 			Result string `json:"result"`
+			Held   bool   `json:"held"`
 		}
 		if err := json.Unmarshal(body, &res); err != nil {
 			return apiPromoteResult{}, fmt.Errorf("promote: unreadable response: %w", err)
 		}
-		return apiPromoteResult{NoOp: res.Result == "noop"}, nil
+		return apiPromoteResult{NoOp: res.Result == "noop", Held: res.Held}, nil
 	}
 	if refErr, ok := stableRefusal(status, body); ok {
 		return apiPromoteResult{}, refErr
