@@ -38,9 +38,15 @@ import (
 // the window a cold wake observes is the same one the hourly root pass
 // measures — a cold wake must never become a bake bypass by keeping its own
 // clock.
-func MaterializeHost(ctx context.Context, reg *registry.Registry, s Store, pub ed25519.PublicKey, optDir, dataDir, host string) error {
+//
+// opts are appended to the internal pass's options — the caller's chance to
+// carry OnStageBlocked, so a cold wake on a hardened box relays its blocked
+// stage to the root pass instead of just erroring (the agent's
+// materializeHook does exactly this). BakeDir is always set first and is not
+// the caller's to override.
+func MaterializeHost(ctx context.Context, reg *registry.Registry, s Store, pub ed25519.PublicKey, optDir, dataDir, host string, opts ...PassOption) error {
 	only := func(rt registry.Route) bool { return rt.Host == host }
-	if err := PassFilter(ctx, reg, s, pub, optDir, nil, only, BakeDir(dataDir)); err != nil {
+	if err := PassFilter(ctx, reg, s, pub, optDir, nil, only, append([]PassOption{BakeDir(dataDir)}, opts...)...); err != nil {
 		return fmt.Errorf("materialize %s: %w", host, err)
 	}
 	link := LiveLink(optDir, host)

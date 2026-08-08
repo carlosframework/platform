@@ -68,14 +68,14 @@ type passConfig struct {
 // review), and every future caller must keep it that way. The same split
 // PR #9's config sync uses, for the same reason: the in-process adoptLoop
 // (hourly + jitter, inside the sandboxed carlos-edge.service) and
-// canaryAdoptLoop (every 2-3 SECONDS, canary/* routes only — the whole
-// point of which is fast pickup of a freshly-promoted canary) must NEVER
+// fastConvergeLoop (every 2-3 SECONDS — the whole point of which is fast
+// pickup of a freshly-promoted canary or a serial bump) must NEVER
 // set this. An expired canary sitting still on that fast loop would
 // otherwise nag every 2-3 seconds forever, turning a visibility feature
 // into a journal-flooding one; gating it to the hourly root pass keeps the
 // nag journal-friendly — once an hour, not a poll-storm of log lines. This
 // is enforced by convention (which call sites pass the option), not by the
-// type system — see agent.go's adoptLoop/canaryAdoptLoop for the loud
+// type system — see agent.go's adoptLoop/fastPassOpts for the loud
 // "never add this" comments at the two places it would be easiest to add
 // by accident.
 func NagExpiredCanaries(w io.Writer) PassOption {
@@ -99,10 +99,10 @@ func NagExpiredCanaries(w io.Writer) PassOption {
 // the only caller that sets it — for a harder reason than the nag's: this
 // option WRITES /etc/systemd/system, and carlos-edge.service is
 // ProtectSystem=strict with ReadWritePaths=/data /run/carlos, so the
-// in-process adoptLoop and canaryAdoptLoop physically cannot. Arming it
+// in-process adoptLoop and fastConvergeLoop physically cannot. Arming it
 // there would not converge anything; it would log a permission denial every
 // 2-3 seconds forever. Enforced by convention (which call sites pass the
-// option), not by the type system — see agent.go's adoptLoop/canaryAdoptLoop
+// option), not by the type system — see agent.go's adoptLoop/fastPassOpts
 // for the loud "never add this" comments at the two places it would be
 // easiest to add by accident.
 //
@@ -180,7 +180,7 @@ func OnStageBlocked(fn func(host, ver string, err error)) PassOption {
 // the activator's parent: the exec children belong to the agent, so its only
 // available restart is systemctl, which cannot reach them — offering it
 // sleepers would buy nothing and cost a try-restart per sleeping host per
-// version change. Set by the agent's in-process adoptLoop/canaryAdoptLoop
+// version change. Set by the agent's in-process adoptLoop/fastConvergeLoop
 // alone, the two loops that run inside the process owning the children.
 //
 // Sleepers are still adopted AFTER every awake host and still poison a bad
@@ -233,12 +233,13 @@ func Pass(ctx context.Context, reg *registry.Registry, s Store, pub ed25519.Publ
 // (nil extra makes it identical to Pass) — the seam a faster, narrower
 // sweep composes on top of the full one without duplicating the group
 // resolution, bake-clock, staging, or restart logic. Built for the
-// canary-only fast-adopt loop (internal/host/agent.go): canary channels
-// are individually created and inherently low-cardinality (one deliberate
-// rollout at a time, never the whole fleet — see bake.go's "canary/* has
-// no window"), so sweeping just them every few seconds instead of hourly
-// can't turn into a fleet-wide poll storm the way sweeping every route
-// that fast would.
+// fast-converge sweep (internal/host/agent.go's fastConvergeLoop): canary
+// channels are individually created and inherently low-cardinality (one
+// deliberate rollout at a time, never the whole fleet — see bake.go's
+// "canary/* has no window"), and unstaged routes drain out of the set as
+// they stage (with per-host backoff while they can't), so sweeping just
+// those every few seconds instead of hourly can't turn into a fleet-wide
+// poll storm the way sweeping every route that fast would.
 func PassFilter(ctx context.Context, reg *registry.Registry, s Store, pub ed25519.PublicKey, optDir string, restart func(host string) error, extra func(registry.Route) bool, opts ...PassOption) error {
 	var cfg passConfig
 	for _, opt := range opts {
@@ -731,7 +732,7 @@ func adoptHost(ctx context.Context, reg *registry.Registry, s Store, optDir stri
 
 	// The accepted window, made visible (2026-08-03 ruling). A pass with no
 	// WithCapabilities — the in-process adoptLoop, and above all the 2-3
-	// second canaryAdoptLoop, neither of which can write /etc from inside
+	// second fastConvergeLoop, neither of which can write /etc from inside
 	// carlos-edge.service — has just moved a unit-backed route onto a version
 	// that declares capabilities, without converging its unit shape.
 	//

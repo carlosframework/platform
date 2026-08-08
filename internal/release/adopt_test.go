@@ -664,12 +664,12 @@ func TestPassAdoptsAnExpiredCanary(t *testing.T) {
 }
 
 // TestPassFilterDoesNotNagWithoutTheOption pins the fast-loop half of the
-// nag's scoping (2026-08-03 review): internal/host/agent.go's canaryAdoptLoop
-// calls PassFilter every 2-3 seconds for canary/* routes only, and NEVER
+// nag's scoping (2026-08-03 review): internal/host/agent.go's fastConvergeLoop
+// calls PassFilter every 2-3 seconds for its fast set, and NEVER
 // passes NagExpiredCanaries — so an expired canary that is sitting still
 // must produce ZERO nag lines from that path, not one every few seconds.
-// This is PassFilter called exactly the way canaryAdoptLoop calls it (no
-// options) against the same expired fixture TestPassAdoptsAnExpiredCanary
+// This is PassFilter called the way that loop calls it (without the nag
+// option) against the same expired fixture TestPassAdoptsAnExpiredCanary
 // uses.
 func TestPassFilterDoesNotNagWithoutTheOption(t *testing.T) {
 	s := NewDirStore(t.TempDir())

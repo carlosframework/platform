@@ -7,7 +7,10 @@ import (
 	"errors"
 	"path/filepath"
 	"runtime"
+	"slices"
+	"sort"
 	"testing"
+	"time"
 
 	"github.com/carlosframework/platform/internal/appconfig"
 	"github.com/carlosframework/platform/internal/registry"
@@ -648,6 +651,238 @@ func TestAdoptPassBouncesAWarmHibernatingInstance(t *testing.T) {
 	// at its natural next wake — it is never started by the pass.
 	for _, h := range []string{"warm.test", "sleepy.test"} {
 		if v, err := release.LiveVersion(optDir, h); err != nil || v != "v1" {
+			t.Fatalf("%s live = %q, %v; want v1", h, v, err)
+		}
+	}
+}
+
+// ---- fastConvergeLoop: serial poll + fast set (carlos-deploy spec §3-§4) ----
+
+// fastFixture is the shared shape of the fast-converge tick tests: a dir
+// store standing in for the deployment bucket, a bolt registry, a keypair,
+// and fresh opt/data dirs — internal/release's matFixture adapted to this
+// package's conventions (restartTestRegistry, real release helpers).
+type fastFixture struct {
+	store   release.Store
+	pub     ed25519.PublicKey
+	priv    ed25519.PrivateKey
+	reg     *registry.Registry
+	optDir  string
+	dataDir string
+}
+
+func newFastFixture(t *testing.T) *fastFixture {
+	t.Helper()
+	pub, priv, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatalf("generate key: %v", err)
+	}
+	return &fastFixture{
+		store:   release.NewDirStore(t.TempDir()),
+		pub:     pub,
+		priv:    priv,
+		reg:     restartTestRegistry(t),
+		optDir:  t.TempDir(),
+		dataDir: t.TempDir(),
+	}
+}
+
+// deps builds one tick's fastDeps with every seam pointed at the fixture.
+// fullPass, when non-nil, replaces the production reconcile→adopt→config-sync
+// set with a counter hook — the serial tests pin WHEN the set runs, not what
+// it does. The pass options come from fastPassOpts, the same builder
+// production uses, so a test exercising the sweep exercises the real option
+// set.
+func (f *fastFixture) deps(fullPass func()) *fastDeps {
+	restart := func(string) error { return nil }
+	d := &fastDeps{
+		reg:      f.reg,
+		store:    f.store,
+		pub:      f.pub,
+		optDir:   f.optDir,
+		restart:  restart,
+		passOpts: fastPassOpts(f.dataDir, func(host, ver string, err error) {}, restart),
+		fullPass: func(context.Context) {},
+	}
+	if fullPass != nil {
+		d.fullPass = func(context.Context) { fullPass() }
+	}
+	return d
+}
+
+// addRoute mints an adoptable instance route on the given channel — the
+// shape release.Pass sweeps (kind instance, ready, non-platform).
+func (f *fastFixture) addRoute(t *testing.T, host, channel string) {
+	t.Helper()
+	if err := f.reg.Upsert(registry.Route{
+		Host: host, Kind: "instance", App: "fastapp", Channel: channel,
+		Status: "ready",
+	}); err != nil {
+		t.Fatalf("upsert %s: %v", host, err)
+	}
+}
+
+// stageLive stages ver and points host's live symlink at it, so
+// release.LiveVersion answers ver — "this host has nothing outstanding".
+func (f *fastFixture) stageLive(t *testing.T, host, ver string) {
+	t.Helper()
+	if err := release.StageArtifact(f.optDir, "bab", ver, "fastapp", []byte("staged build")); err != nil {
+		t.Fatalf("StageArtifact: %v", err)
+	}
+	if err := release.PointLive(f.optDir, host, "bab", ver, "fastapp"); err != nil {
+		t.Fatalf("PointLive: %v", err)
+	}
+}
+
+// TestFastTickActsOnSerialChangeNotBoot pins seed-don't-replay: the first
+// sight of the serial object only records it (boot must not replay history —
+// adoptLoop's 1-minute first pass covers boot), a subsequent CHANGE runs the
+// full pass set exactly once, and an unchanged serial runs nothing.
+func TestFastTickActsOnSerialChangeNotBoot(t *testing.T) {
+	env := newFastFixture(t)
+	var passes int
+	d := env.deps(func() { passes++ })
+	now := time.Unix(1754640000, 0)
+	fastTick(context.Background(), d, now) // no serial object at all: seeds nothing, runs nothing
+	if err := release.BumpSerial(context.Background(), env.store, now); err != nil {
+		t.Fatalf("BumpSerial: %v", err)
+	}
+	fastTick(context.Background(), d, now.Add(2*time.Second)) // first sight: SEED only
+	if passes != 0 {
+		t.Fatalf("boot seed must not run a pass, got %d", passes)
+	}
+	if err := release.BumpSerial(context.Background(), env.store, now); err != nil {
+		t.Fatalf("BumpSerial: %v", err)
+	}
+	fastTick(context.Background(), d, now.Add(4*time.Second))
+	if passes != 1 {
+		t.Fatalf("serial change must run the pass set once, got %d", passes)
+	}
+	fastTick(context.Background(), d, now.Add(6*time.Second))
+	if passes != 1 {
+		t.Fatalf("unchanged serial must not re-run, got %d", passes)
+	}
+}
+
+// TestFastTickClampsFullPasses pins the 5s clamp: a bump landing inside the
+// window is DEFERRED (the acted serial is not recorded), and the next tick
+// past the window fires it — a burst of console writes costs one pass set
+// per 5s, never one per write, and the last write is never lost.
+func TestFastTickClampsFullPasses(t *testing.T) {
+	env := newFastFixture(t)
+	var passes int
+	d := env.deps(func() { passes++ })
+	now := time.Unix(1754640000, 0)
+	if err := release.BumpSerial(context.Background(), env.store, now); err != nil {
+		t.Fatalf("BumpSerial: %v", err)
+	}
+	fastTick(context.Background(), d, now) // seed
+	if err := release.BumpSerial(context.Background(), env.store, now); err != nil {
+		t.Fatalf("BumpSerial: %v", err)
+	}
+	fastTick(context.Background(), d, now.Add(2*time.Second)) // pass 1
+	if err := release.BumpSerial(context.Background(), env.store, now); err != nil {
+		t.Fatalf("BumpSerial: %v", err)
+	}
+	fastTick(context.Background(), d, now.Add(4*time.Second)) // inside 5s clamp: deferred
+	if passes != 1 {
+		t.Fatalf("clamp: got %d passes", passes)
+	}
+	fastTick(context.Background(), d, now.Add(8*time.Second)) // clamp expired: fires
+	if passes != 2 {
+		t.Fatalf("deferred bump must fire after clamp, got %d", passes)
+	}
+}
+
+// TestFastSweepMembership pins who the fast sweep is FOR: canary/* routes
+// always (a direct-bucket operator promote never bumps the serial), unstaged
+// routes until they stage, staged non-canary routes never.
+func TestFastSweepMembership(t *testing.T) {
+	env := newFastFixture(t)
+	// three routes: a canary (always member), a staged edge route (not a
+	// member), an unstaged edge route (member until staged, then drops out).
+	env.addRoute(t, "canary.test", "canary/x")
+	env.addRoute(t, "staged.test", "edge")
+	env.stageLive(t, "staged.test", "abc1234") // mint its live symlink
+	env.addRoute(t, "cold.test", "edge")
+	members := env.deps(nil).fastMembers(time.Unix(1754640000, 0))
+	sort.Strings(members)
+	if want := []string{"canary.test", "cold.test"}; !slices.Equal(members, want) {
+		t.Fatalf("members = %v, want %v", members, want)
+	}
+}
+
+// TestFastSweepBackoffDoubles pins the per-host backoff that keeps a
+// permanently-unstageable route (nothing promoted, or a held head) from
+// costing store reads every 2s forever: 2s doubling to a 5-minute cap.
+func TestFastSweepBackoffDoubles(t *testing.T) {
+	env := newFastFixture(t)
+	env.addRoute(t, "broken.test", "edge") // nothing promoted: staging can never succeed
+	d := env.deps(nil)
+	now := time.Unix(1754640000, 0)
+	d.noteUnstaged("broken.test", now)
+	if m := d.fastMembers(now.Add(1 * time.Second)); len(m) != 0 {
+		t.Fatalf("inside backoff window, want no members, got %v", m)
+	}
+	if m := d.fastMembers(now.Add(3 * time.Second)); len(m) != 1 {
+		t.Fatalf("past first backoff, want member, got %v", m)
+	}
+	for i := 0; i < 20; i++ { // drive to the cap
+		d.noteUnstaged("broken.test", now)
+	}
+	if d.backoffFor("broken.test") != 5*time.Minute {
+		t.Fatalf("backoff cap = %v, want 5m", d.backoffFor("broken.test"))
+	}
+}
+
+// TestFastSweepBouncesAWarmHibernatingCanary pins, through the real option
+// builder (fastPassOpts) and the real closure (makeRestartRoute), that the
+// fast sweep's pass carries BOTH the positional restart and
+// release.RestartHibernating — dropping the option would silently restore
+// the dead-branch bug the option exists for (a warm exec hibernator keeps
+// serving its old binary until it happens to sleep) and no other test would
+// fail. warm.test (Hibernate: true) is only reachable via the option;
+// plain.test (Hibernate: false) is only reachable via the positional
+// restart; both must bounce.
+func TestFastSweepBouncesAWarmHibernatingCanary(t *testing.T) {
+	env := newFastFixture(t)
+	ctx := context.Background()
+	plat := runtime.GOOS + "-" + runtime.GOARCH
+
+	m := release.Manifest{
+		App: "fastapp", Version: "v1", Kind: "binary",
+		Artifacts: map[string]release.Artifact{plat: {}},
+	}
+	if err := release.Ship(ctx, env.store, "bab", m, map[string][]byte{plat: []byte("fast build")}); err != nil {
+		t.Fatalf("Ship: %v", err)
+	}
+	if err := release.Promote(ctx, env.store, env.priv, "bab", "fastapp", "canary/dev", "v1"); err != nil {
+		t.Fatalf("Promote: %v", err)
+	}
+	if err := env.reg.Upsert(registry.Route{
+		Host: "warm.test", Kind: "instance", App: "fastapp", Channel: "canary/dev",
+		Status: "ready", Hibernate: true,
+	}); err != nil {
+		t.Fatalf("upsert warm.test: %v", err)
+	}
+	env.addRoute(t, "plain.test", "canary/dev")
+
+	var bounced []string
+	restart := makeRestartRoute(env.reg,
+		func(string) {},
+		func(h string) bool { bounced = append(bounced, h); return true })
+	d := env.deps(nil)
+	d.restart = restart
+	d.passOpts = fastPassOpts(env.dataDir, func(host, ver string, err error) {}, restart)
+
+	fastTick(ctx, d, time.Unix(1754640000, 0))
+
+	sort.Strings(bounced)
+	if want := []string{"plain.test", "warm.test"}; !slices.Equal(bounced, want) {
+		t.Fatalf("bounced = %v, want %v (warm.test missing = RestartHibernating dropped; plain.test missing = positional restart dropped)", bounced, want)
+	}
+	for _, h := range []string{"warm.test", "plain.test"} {
+		if v, err := release.LiveVersion(env.optDir, h); err != nil || v != "v1" {
 			t.Fatalf("%s live = %q, %v; want v1", h, v, err)
 		}
 	}

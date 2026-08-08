@@ -1,5 +1,5 @@
 # Fast release convergence — carlos-adopt.path's twin for the OTHER half the
-# sandboxed agent cannot do itself. The agent's adoptLoop/canaryAdoptLoop see a
+# sandboxed agent cannot do itself. The agent's adoptLoop/fastConvergeLoop see a
 # promotion within seconds but run inside carlos-edge.service
 # (ProtectSystem=strict, no /opt write), so they can resolve the new pointer
 # and stage nothing; release.OnStageBlocked touches this file when that
