@@ -591,6 +591,12 @@ func (s *Server) handleAPITrashApp(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.audit(acct, app, addr, "trash", "moved "+app+" to the trash (cli)")
+	// Box-consumed (carlos-deploy §3), symmetric with the restore door below:
+	// the trash marker is what stops instance minting and drops the app's
+	// routes (provision/reconcile.go, domains/reconcile.go). Without the bump
+	// a trash through this door sits invisible to the fleet until the hourly
+	// floor comes round, while restore already announces in seconds.
+	s.bumpSerial(ctx)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"result":           "trashed",
 		"restorable_until": deletedAt.Add(release.TrashCooloff).UTC().Format(time.RFC3339),

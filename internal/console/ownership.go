@@ -246,9 +246,10 @@ func (s *Server) handleRestoreApp(w http.ResponseWriter, r *http.Request) {
 	// Box-consumed (carlos-deploy §3): removing the trash marker re-enables
 	// instance minting for this app, and minting from records is leg 1 of the
 	// fast pass's reconcile. Without the bump a restore is invisible to the
-	// fleet until the hourly floor comes round. Restore is the first door on
-	// this page to announce its way out of that wait — the trash (purge) side
-	// still relies on the next hourly pass; it does not bump.
+	// fleet until the hourly floor comes round. Trash (handleAppDelete) bumps
+	// the same way now — symmetric in and out; purge (handlePurgeApp, below)
+	// still does not, because by then the fleet has nothing left to converge
+	// on.
 	s.bumpSerial(r.Context())
 	// The anti-ghost rule, said where the person can read it: restoring brings
 	// back releases and channels and no routes at all (spec §3), so an app
@@ -316,6 +317,13 @@ func (s *Server) handlePurgeApp(w http.ResponseWriter, r *http.Request) {
 		fail(purgeAdvice(err, app))
 		return
 	}
+	// No bumpSerial here, deliberately: PurgeApp does delete box-parsed
+	// shapes (instance records, config objects) under apps/<sqid>/<app>/,
+	// but the fleet-visible teardown already happened, and was already
+	// announced, at TRASH time (domains/reconcile.go leg 1c,
+	// provision/reconcile.go's trashedFor bumped then). Once the trash
+	// marker itself is gone, a bump here buys nothing — reconcile's
+	// trashed-set no longer contains this app to converge on either way.
 	// The row LAST, mirroring the bucket-first rule the rest of this feature
 	// keeps: the row is the name reservation, and freeing a name while objects
 	// survived would let the next claim ship into another app's prefix.

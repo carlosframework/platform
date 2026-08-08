@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -167,6 +168,58 @@ func TestWatchVersionNonOKNoHeaderDiagnostic(t *testing.T) {
 		}
 		if strings.Contains(err.Error(), "predates this feature") {
 			t.Fatalf("HTTP %d must not be reported as an old edge: %v", code, err)
+		}
+	}
+}
+
+// TestWatchVersionSweepsTargetsConcurrently pins the concurrency fix: with N
+// targets, a single tick must probe them all in parallel, not one after
+// another. Each origin bumps a counter shared across all three servers on
+// entry and drops it on exit, tracking the high-water mark: sequential
+// probing can never push that mark above 1, while true concurrency pushes it
+// to len(targets). Asserting on the high-water mark rather than a wall-clock
+// budget means CI scheduler noise can slow the run down without flaking the
+// test — only true sequential probing can fail it. The 100ms sleep just
+// needs to be long enough that three goroutines' Gets overlap inside it.
+func TestWatchVersionSweepsTargetsConcurrently(t *testing.T) {
+	const delay = 100 * time.Millisecond
+	var inFlight atomic.Int64
+	var maxInFlight atomic.Int64
+	newSrv := func() *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			n := inFlight.Add(1)
+			for {
+				cur := maxInFlight.Load()
+				if n <= cur || maxInFlight.CompareAndSwap(cur, n) {
+					break
+				}
+			}
+			time.Sleep(delay)
+			inFlight.Add(-1)
+			w.Header().Set("X-Carlos-Version", "new5678")
+		}))
+	}
+	srvs := []*httptest.Server{newSrv(), newSrv(), newSrv()}
+	defer func() {
+		for _, s := range srvs {
+			s.Close()
+		}
+	}()
+	targets := make([]watchTarget, len(srvs))
+	for i, s := range srvs {
+		targets[i] = watchTarget{Host: fmt.Sprintf("h%d.test", i), Origin: s.URL}
+	}
+	var out bytes.Buffer
+	err := watchVersion(&out, targets, "new5678", 5*time.Second, 10*time.Millisecond)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := maxInFlight.Load(); got != int64(len(targets)) {
+		t.Fatalf("max in-flight = %d, want %d — targets were probed sequentially, not concurrently", got, len(targets))
+	}
+	for _, target := range targets {
+		if !strings.Contains(out.String(), target.Host) {
+			t.Fatalf("live line missing for %s: %q", target.Host, out.String())
 		}
 	}
 }

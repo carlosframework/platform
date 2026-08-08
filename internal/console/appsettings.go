@@ -324,6 +324,13 @@ func (s *Server) handleAppDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.audit(acct, app, addr, "trash", "moved "+app+" to the trash")
+	// Box-consumed (carlos-deploy §3), symmetric with the web restore door
+	// (ownership.go, handleRestoreApp): the trash marker is what stops
+	// instance minting and drops the app's routes (provision/reconcile.go,
+	// domains/reconcile.go). Without the bump a trash through this door sits
+	// invisible to the fleet until the hourly floor comes round, while
+	// restore already announces in seconds.
+	s.bumpSerial(ctx)
 	s.setFlash(w, "ok", "Moved "+app+" to the trash — restorable there until "+
 		deletedAt.Add(release.TrashCooloff).UTC().Format("2006-01-02")+"; hosts stop serving it on their next pass.")
 	http.Redirect(w, r, "/a/"+url.PathEscape(acct.Sqid)+"/", http.StatusSeeOther)

@@ -248,6 +248,22 @@ func TestAPIRollbackBumpsSerial(t *testing.T) {
 	}
 }
 
+// TestAPITrashBumpsSerial: trash through the CLI/API door writes the marker
+// that stops instance minting and drops the app's routes (leg 1 of the fast
+// pass's reconcile) — the same reason restore bumps, mirrored on the way in.
+func TestAPITrashBumpsSerial(t *testing.T) {
+	fx, token := trashFixture(t, "code-serial-trash")
+
+	before := serial(t, fx)
+	status, out := postBody(t, fx.ts.URL+"/api/cli/apps/bab/titogo/delete", token, "")
+	if status != http.StatusOK {
+		t.Fatalf("trash = %d %s", status, out)
+	}
+	if got := serial(t, fx); got != before+1 {
+		t.Fatalf("serial after an API trash = %d, want %d", got, before+1)
+	}
+}
+
 // TestAPIRestoreBumpsSerial: restore through the CLI/API door re-enables
 // instance minting for the app (removing the trash marker), which is leg 1 of
 // the fast pass's reconcile — the same reason the web door (TestWebRestoreBumpsSerial)
@@ -402,6 +418,32 @@ func TestWebRestoreBumpsSerial(t *testing.T) {
 	}
 	if got := serial(t, fx); got != before+1 {
 		t.Fatalf("serial after a restore = %d, want %d", got, before+1)
+	}
+}
+
+// TestWebTrashBumpsSerial: the web delete door writes the same trash marker
+// the API door does, behind its own passkey ceremony — the announcement must
+// survive the step-up round trip, not just the plain-write path.
+func TestWebTrashBumpsSerial(t *testing.T) {
+	fx := newConsoleFixture(t)
+	c := signInPaul(t, fx)
+	csrf := sessionToken(t, fx, c)
+
+	before := serial(t, fx)
+	status, loc, _ := postForm(t, c, fx.u("/apps/kass/delete"), url.Values{"csrf": {csrf}, "confirm": {"kass"}})
+	if status != http.StatusSeeOther || !strings.HasPrefix(loc, fx.fk.srv.URL) {
+		t.Fatalf("un-stepped-up delete = %d -> %q, want a redirect into Keymail", status, loc)
+	}
+	if got := serial(t, fx); got != before {
+		t.Fatalf("serial before the passkey confirmation = %d, want unchanged (%d)", got, before)
+	}
+
+	status, loc, body := completeStepUp(t, fx, c, loc)
+	if status != http.StatusSeeOther || loc != fx.path("/") {
+		t.Fatalf("resumed delete = %d -> %q, want 303 to the account home:\n%s", status, loc, body)
+	}
+	if got := serial(t, fx); got != before+1 {
+		t.Fatalf("serial after a web trash = %d, want %d", got, before+1)
 	}
 }
 
