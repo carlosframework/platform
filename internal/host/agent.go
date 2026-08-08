@@ -266,7 +266,7 @@ func adoptLoop(reg *registry.Registry, svc *activator.Service) {
 		return
 	}
 	optDir := release.OptDir()
-	restart := makeRestartRoute(reg, systemctlTryRestart, bounceFn(svc))
+	restart := makeRestartRoute(reg, systemctlTryRestart, systemctlTryRestartUnit, bounceFn(svc))
 	log.Printf("agent: adopt loop armed (hourly + jitter)")
 	// First pass shortly after boot (Eleven's OnBootSec=5min, compressed —
 	// the edge is already up by the time this fires), then hourly + jitter.
@@ -946,7 +946,7 @@ func fastConvergeLoop(reg *registry.Registry, svc *activator.Service) {
 	}
 	dd := dataDir()
 	optDir := release.OptDir()
-	restart := makeRestartRoute(reg, systemctlTryRestart, bounceFn(svc))
+	restart := makeRestartRoute(reg, systemctlTryRestart, systemctlTryRestartUnit, bounceFn(svc))
 	// Built once, used by both pass shapes below — see fastPassOpts for the
 	// DO-NOT list and why the stage requester is per-loop, not per-tick.
 	opts := fastPassOpts(dd, stageRequester(dd), restart)
@@ -1496,15 +1496,25 @@ func statusTick(ctx context.Context, s release.Store, reg *registry.Registry, p 
 }
 
 // makeRestartRoute builds the adopt pass's restart callback, dispatched on
-// the route's backing: a unit tenant is try-restarted (a no-op when the unit
-// isn't running — hibernators are never woken by this), while an exec child
-// is Bounced through the activator, the same graceful cycle config sync
-// uses. systemctl cannot reach a child of THIS process, which is why
-// exec-backed warm instances used to keep serving the old binary until they
-// happened to hibernate: the symlink was repointed under them and nothing
-// cycled the process.
+// what owns the route's process. THREE arms, in this order:
 //
-// Hosts the registry cannot answer for take the unit path: try-restart of a
+//  1. a route that NAMES its own unit (registry.Route.Unit — an operator-run
+//     bespoke service, console.service) is try-restarted by that name, and
+//     returns. This arm comes first because it is the only one that can be
+//     right when it applies: such a route is addr-backed, so the activator
+//     owns no child to Bounce and there is no carlos-app@<host> unit to
+//     try-restart — both of the arms below would run and cycle nothing,
+//     which is issue #110 (adoption stamped Version, and therefore
+//     X-Carlos-Version, behind a console still serving the old build).
+//  2. a carlos-app@<host> unit tenant is try-restarted by host (a no-op when
+//     the unit isn't running — hibernators are never woken by this).
+//  3. an exec child is Bounced through the activator, the same graceful
+//     cycle config sync uses. systemctl cannot reach a child of THIS
+//     process, which is why exec-backed warm instances used to keep serving
+//     the old binary until they happened to hibernate: the symlink was
+//     repointed under them and nothing cycled the process.
+//
+// Hosts the registry cannot answer for take arm 2: try-restart of a
 // nonexistent unit is a no-op, whereas a bounce of a process we might not own
 // is not.
 //
@@ -1518,18 +1528,47 @@ func statusTick(ctx context.Context, s release.Store, reg *registry.Registry, p 
 // only fires when the version actually moves (adoptHost early-returns on
 // cur == ver), so it is one line per version change per host, never per tick.
 //
-// Neither path can WAKE anything, which is what lets release.Pass hand this
+// The named-unit arm takes NO part in that fallthrough, in either direction.
+// It does not fall through (a route that names its unit has said where its
+// process is; trying the other two afterwards could only cycle something
+// else), and nothing falls through INTO it (the other arms are reached only
+// when Unit is empty, i.e. when there is no name to try).
+//
+// No path can WAKE anything, which is what lets release.Pass hand this
 // callback hibernating routes (RestartHibernating): Bounce returns false
 // without starting anything when the host is not awake, and try-restart is
-// defined as a no-op on a unit that is not running.
+// defined as a no-op on a unit that is not running — including the named one,
+// which is why it is try-restart and not restart (a console an operator has
+// deliberately stopped stays stopped).
 //
-// Errors are logged, never returned: a failed restart must not poison the
-// adopted version for the other hosts in the pass (release/adopt.go's rule).
-func makeRestartRoute(reg *registry.Registry, tryRestart func(host string), bounce func(host string) bool) func(host string) error {
+// ERRORS split by arm, and the split is the point:
+//
+// Arms 2 and 3 log and return nil, unchanged: a failed try-restart of a
+// carlos-app@<host> unit must not poison the adopted version for the other
+// hosts in the pass (release/adopt.go's rule), and it cannot be told apart
+// from the ordinary case anyway — a sleeping exec child reaches arm 2 under
+// RestartHibernating precisely because there is nothing there to cycle.
+// Fire-and-forget is what makes that safe.
+//
+// Arm 1 RETURNS the failure, because for a named unit the ordinary case is
+// not indistinguishable: try-restart of a unit that is loaded and stopped
+// exits 0, so a non-zero exit means the name is wrong (exit 5, "not loaded")
+// or the service would not come back. Both are "the new build is NOT
+// running", and swallowing them would hand adoptHost a success it did not
+// have: it would stamp Version, the edge would serve the new
+// X-Carlos-Version, and `carlos deploy` would report live over the old
+// process — issue #110 again, now with the stamp actively lying rather than
+// merely unattended. Returned, adoptHost rolls the symlink back to the
+// version that IS running, skips SetVersions, prints the failure, and the
+// next pass retries; the header stays honest on the old version throughout.
+func makeRestartRoute(reg *registry.Registry, tryRestart func(host string), tryRestartUnit func(unit string) error, bounce func(host string) bool) func(host string) error {
 	return func(host string) error {
 		rt, err := reg.Get(host)
 		if err != nil {
 			log.Printf("adopt: registry lookup %s: %v (restarting as a unit)", host, err)
+		}
+		if err == nil && rt != nil && rt.Unit != "" {
+			return tryRestartUnit(rt.Unit)
 		}
 		if err == nil && rt != nil && rt.Backing != registry.BackingUnit {
 			if bounce != nil && bounce(host) {
@@ -1558,13 +1597,50 @@ func systemctlTryRestart(host string) {
 	}
 }
 
-// restartRoute is the root adopt pass's restart callback (RunAdopt, out of
-// carlos-adopt.service): pure systemctl, no bounce. That process has no
-// activator and no children of its own — the exec instances belong to the
-// agent, and another process's children are not its to stop.
-func restartRoute(host string) error {
-	systemctlTryRestart(host)
+// systemctlTryRestartUnit is makeRestartRoute's NAMED-unit path: cycle the
+// unit the route itself names, iff it's running. Same try-restart-not-restart
+// reasoning as systemctlTryRestart above — a service an operator has stopped
+// stays stopped, and try-restart on a loaded-but-stopped unit exits 0.
+//
+// It LOGS AND RETURNS, where its carlos-app@ sibling only logs, and the
+// asymmetry is deliberate: this name came from an operator rather than from
+// activator.UnitName, so a non-zero exit here means the stamp is wrong or the
+// service will not come back — never the routine "nothing was running"
+// systemctlTryRestart has to tolerate. The journal line is kept as well as
+// the error because the error's own destination is a pass that prints one
+// summary line per host; the exit status and systemctl's own words belong in
+// the journal where an operator greps for the unit name.
+//
+// The unit reaches exec.Command as ONE argv element, so there is no shell for
+// a name to escape into; the shape rail lives at the write (registry's
+// ValidUnitName), where a typo can still be reported to the person who typed
+// it.
+func systemctlTryRestartUnit(unit string) error {
+	out, err := exec.Command("systemctl", "try-restart", unit).CombinedOutput()
+	if err != nil {
+		log.Printf("adopt: try-restart %s: %v: %s", unit, err, strings.TrimSpace(string(out)))
+		return fmt.Errorf("try-restart %s: %w: %s", unit, err, strings.TrimSpace(string(out)))
+	}
 	return nil
+}
+
+// rootRestartRoute is the root adopt pass's restart callback (RunAdopt, out of
+// carlos-adopt.service): no bounce. That process has no activator and no
+// children of its own — the exec instances belong to the agent, and another
+// process's children are not its to stop. With bounce nil the dispatch's arm
+// 3 is unreachable and every route it used to try-restart by host still is,
+// byte-identically; what it gains is arm 1.
+//
+// Arm 1 has to be HERE, not only on the agent's in-process loops, and the
+// reason is the sandbox. carlos-edge.service runs as User=carlos with
+// ProtectSystem=strict and ReadWritePaths=/data /run/carlos, so the agent
+// cannot write /opt/carlos: on a real box its pass reports the stage as
+// blocked and relays to this verb (carlos-stage.path), which does the
+// staging, the repoint, the restart and the version stamp. A restart arm
+// wired only into the agent would therefore be a restart arm the consoles
+// never reach.
+func rootRestartRoute(reg *registry.Registry) func(host string) error {
+	return makeRestartRoute(reg, systemctlTryRestart, systemctlTryRestartUnit, nil)
 }
 
 // bounceFn adapts an activator to makeRestartRoute's bounce parameter,
@@ -1628,6 +1704,19 @@ func RunAdopt(args []string) {
 	if err != nil {
 		log.Fatalf("adopt: %v", err)
 	}
+	// One callback for both halves below, built once here now that it needs
+	// the registry — it reads each route's `unit` column to decide what to
+	// cycle. See rootRestartRoute for why the named-unit arm has to exist on
+	// THIS pass.
+	//
+	// Only the RELEASE pass can actually reach that arm. appconfig.Sync skips
+	// every route whose Backing is not BackingUnit before it restarts anything
+	// (an exec-backed route's config is delivered by the agent's in-process
+	// loop instead), and a unit-backed route is exactly what `carlos route
+	// -unit` refuses to stamp — so config sync sees no unit-named route by
+	// construction. It is handed the same callback anyway because there should
+	// be ONE restart dispatch on this pass, not two that could drift.
+	restart := rootRestartRoute(reg)
 	// Parsed here, before config sync, exactly as the full pass always has
 	// (a box with an unusable release key must die before it converges
 	// anything), but SKIPPED entirely for -config-only: that mode never
@@ -1649,7 +1738,7 @@ func RunAdopt(args []string) {
 		secretsPriv, err := appconfig.ParsePrivateKey(raw, "CARLOS_SECRETS_KEY")
 		if err != nil {
 			log.Printf("adopt: config sync disabled: %v", err)
-		} else if err := appconfig.Sync(ctx, reg, store, secretsPriv, appconfig.DefaultEnvDir, restartRoute); err != nil {
+		} else if err := appconfig.Sync(ctx, reg, store, secretsPriv, appconfig.DefaultEnvDir, restart); err != nil {
 			log.Printf("adopt: config sync: %v", err)
 		}
 	}
@@ -1709,7 +1798,7 @@ func RunAdopt(args []string) {
 	if !*stageOnly {
 		passOpts = append(passOpts, release.NagExpiredCanaries(os.Stdout))
 	}
-	if err := release.Pass(ctx, reg, store, pub, release.OptDir(), restartRoute, passOpts...); err != nil {
+	if err := release.Pass(ctx, reg, store, pub, release.OptDir(), restart, passOpts...); err != nil {
 		log.Fatalf("adopt: %v", err)
 	}
 

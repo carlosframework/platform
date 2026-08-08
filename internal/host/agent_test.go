@@ -1,14 +1,18 @@
 package host
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"encoding/base64"
 	"errors"
+	"log"
+	"os"
 	"path/filepath"
 	"runtime"
 	"slices"
 	"sort"
+	"strings"
 	"testing"
 	"time"
 
@@ -517,6 +521,10 @@ func TestMakeRestartRouteDispatchesOnBacking(t *testing.T) {
 	var restarted, bounced []string
 	restart := makeRestartRoute(reg,
 		func(h string) { restarted = append(restarted, h) },
+		func(u string) error {
+			t.Fatalf("named-unit arm fired for %q on a route that names no unit", u)
+			return nil
+		},
 		func(h string) bool { bounced = append(bounced, h); return true })
 	if err := restart("unit.test"); err != nil {
 		t.Fatalf("restart unit.test: %v", err)
@@ -538,7 +546,11 @@ func TestMakeRestartRouteDispatchesOnBacking(t *testing.T) {
 func TestMakeRestartRouteUnknownHostFallsBackToUnit(t *testing.T) {
 	reg := restartTestRegistry(t)
 	var restarted []string
-	restart := makeRestartRoute(reg, func(h string) { restarted = append(restarted, h) }, nil)
+	restart := makeRestartRoute(reg, func(h string) { restarted = append(restarted, h) },
+		func(u string) error {
+			t.Fatalf("named-unit arm fired for %q on a host the registry cannot answer for", u)
+			return nil
+		}, nil)
 	if err := restart("ghost.test"); err != nil {
 		t.Fatalf("restart ghost.test: %v", err)
 	}
@@ -573,7 +585,11 @@ func TestMakeRestartRouteExecFallsThroughWhenNothingBounced(t *testing.T) {
 				t.Fatalf("upsert exec route: %v", err)
 			}
 			var restarted []string
-			restart := makeRestartRoute(reg, func(h string) { restarted = append(restarted, h) }, tc.bounce)
+			restart := makeRestartRoute(reg, func(h string) { restarted = append(restarted, h) },
+				func(u string) error {
+					t.Fatalf("named-unit arm fired for %q on a route that names no unit", u)
+					return nil
+				}, tc.bounce)
 			if err := restart("exec.test"); err != nil {
 				t.Fatalf("restart exec.test: %v", err)
 			}
@@ -581,6 +597,226 @@ func TestMakeRestartRouteExecFallsThroughWhenNothingBounced(t *testing.T) {
 				t.Fatalf("a bounce that cycled nothing must fall through to try-restart: %v", restarted)
 			}
 		})
+	}
+}
+
+// TestMakeRestartRouteRestartsTheUnitARouteNames pins issue #110's fix: an
+// addr-backed route that names its own unit (the consoles, `-addr
+// 127.0.0.1:8090` under a bespoke console.service) is cycled BY THAT NAME,
+// and neither of the other two arms runs — both would cycle nothing here,
+// which is exactly how adoption came to stamp a Version the running process
+// did not have.
+func TestMakeRestartRouteRestartsTheUnitARouteNames(t *testing.T) {
+	reg := restartTestRegistry(t)
+	if err := reg.Upsert(registry.Route{
+		Host: "console.carloku.com", Kind: "instance", App: "console",
+		Addr: "127.0.0.1:8090", Status: "ready", Unit: "console.service",
+	}); err != nil {
+		t.Fatalf("upsert console route: %v", err)
+	}
+	var units, restarted, bounced []string
+	restart := makeRestartRoute(reg,
+		func(h string) { restarted = append(restarted, h) },
+		func(u string) error { units = append(units, u); return nil },
+		func(h string) bool { bounced = append(bounced, h); return true })
+	if err := restart("console.carloku.com"); err != nil {
+		t.Fatalf("restart console.carloku.com: %v", err)
+	}
+	if len(units) != 1 || units[0] != "console.service" {
+		t.Fatalf("named-unit arm: %v, want [console.service]", units)
+	}
+	if len(restarted) != 0 {
+		t.Fatalf("a route that names its unit must not also be try-restarted as carlos-app@<host>: %v", restarted)
+	}
+	if len(bounced) != 0 {
+		t.Fatalf("a route that names its unit must not be offered to the activator: %v", bounced)
+	}
+}
+
+// The named-unit arm wins over BACKING, not merely over its absence: a route
+// carrying both a unit name and unit backing names where its process is, and
+// the name is the more specific answer. Pinned so a later reordering of the
+// dispatch has to argue with a test rather than silently cycle
+// carlos-app@<host> for a route whose process is somewhere else.
+func TestMakeRestartRouteUnitNameBeatsBacking(t *testing.T) {
+	reg := restartTestRegistry(t)
+	if err := reg.Upsert(registry.Route{
+		Host: "odd.test", Kind: "instance", App: "a", Status: "ready",
+		Backing: registry.BackingUnit, Unit: "bespoke.service",
+	}); err != nil {
+		t.Fatalf("upsert: %v", err)
+	}
+	var units, restarted []string
+	restart := makeRestartRoute(reg,
+		func(h string) { restarted = append(restarted, h) },
+		func(u string) error { units = append(units, u); return nil },
+		nil)
+	if err := restart("odd.test"); err != nil {
+		t.Fatalf("restart odd.test: %v", err)
+	}
+	if len(units) != 1 || units[0] != "bespoke.service" || len(restarted) != 0 {
+		t.Fatalf("units = %v, host try-restarts = %v; want the named unit alone", units, restarted)
+	}
+}
+
+// The root pass (RunAdopt, carlos-adopt.service) must carry the named-unit
+// arm, because on a real box it is the pass that actually adopts a console:
+// the agent runs inside carlos-edge.service's ProtectSystem=strict sandbox
+// and cannot write /opt/carlos, so its stage is blocked and relayed here.
+// Everything else about it is unchanged — no activator, so every route it
+// used to try-restart by host still is.
+func TestRootRestartRouteCarriesTheNamedUnitArm(t *testing.T) {
+	reg := restartTestRegistry(t)
+	if err := reg.Upsert(registry.Route{
+		Host: "console.carloku.com", Kind: "instance", App: "console",
+		Addr: "127.0.0.1:8090", Status: "ready", Unit: "console.service",
+	}); err != nil {
+		t.Fatalf("upsert: %v", err)
+	}
+	// A fake systemctl on PATH records the real argv this callback builds —
+	// the same recording trick TestBootstrapStagingRunsNoSystemctl uses — so
+	// this covers the production path (systemctlTryRestartUnit's exec.Command)
+	// and not just the constructor.
+	bin := t.TempDir()
+	callLog := filepath.Join(t.TempDir(), "systemctl-calls")
+	if err := os.WriteFile(filepath.Join(bin, "systemctl"),
+		[]byte("#!/bin/sh\necho \"$@\" >> "+callLog+"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	if err := rootRestartRoute(reg)("console.carloku.com"); err != nil {
+		t.Fatalf("root restart: %v", err)
+	}
+	got, err := os.ReadFile(callLog)
+	if err != nil {
+		t.Fatalf("the root pass ran no systemctl at all: %v", err)
+	}
+	if want := "try-restart console.service\n"; string(got) != want {
+		t.Fatalf("systemctl calls = %q, want %q", got, want)
+	}
+}
+
+// TestAdoptPassRestartsANamedUnitOnAdoption is the end-to-end: a promote the
+// pass adopts must reach the route's own unit, not just repoint a symlink and
+// stamp a version. This is the shape of the deploy that produced issue #110.
+func TestAdoptPassRestartsANamedUnitOnAdoption(t *testing.T) {
+	dir := t.TempDir()
+	optDir := t.TempDir()
+	s := release.NewDirStore(dir)
+	ctx := context.Background()
+	plat := runtime.GOOS + "-" + runtime.GOARCH
+
+	pub, priv, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatalf("generate key: %v", err)
+	}
+	reg := restartTestRegistry(t)
+	if err := reg.Upsert(registry.Route{
+		Host: "console.test", Kind: "instance", App: "console", Channel: "canary/console",
+		Addr: "127.0.0.1:8090", Status: "ready", Unit: "console.service",
+	}); err != nil {
+		t.Fatalf("upsert console.test: %v", err)
+	}
+	m := release.Manifest{
+		App: "console", Version: "v1", Kind: "binary",
+		Artifacts: map[string]release.Artifact{plat: {}},
+	}
+	if err := release.Ship(ctx, s, "bab", m, map[string][]byte{plat: []byte("build one")}); err != nil {
+		t.Fatalf("Ship: %v", err)
+	}
+	if err := release.Promote(ctx, s, priv, "bab", "console", "canary/console", "v1"); err != nil {
+		t.Fatalf("Promote: %v", err)
+	}
+
+	var units []string
+	restart := makeRestartRoute(reg,
+		func(h string) { t.Fatalf("carlos-app@ arm fired for %q — the console has no such unit", h) },
+		func(u string) error { units = append(units, u); return nil },
+		func(h string) bool {
+			t.Fatalf("bounce arm fired for %q — the activator owns no console child", h)
+			return false
+		})
+
+	if err := release.Pass(ctx, reg, s, pub, optDir, restart, release.RestartHibernating(restart)); err != nil {
+		t.Fatalf("Pass: %v", err)
+	}
+	if len(units) != 1 || units[0] != "console.service" {
+		t.Fatalf("adoption cycled %v, want [console.service] — the header would claim v1 over the old process", units)
+	}
+	if v, err := release.LiveVersion(optDir, "console.test"); err != nil || v != "v1" {
+		t.Fatalf("console.test live = %q, %v; want v1", v, err)
+	}
+}
+
+// TestAdoptPassRefusesToStampAVersionAWrongUnitDidNotStart is the honesty
+// half of issue #110, and the reason the named-unit arm returns its error
+// where the other two swallow theirs. A well-formed but WRONG unit name
+// (`systemctl try-restart` exits 5, "not loaded") restarted nothing — exactly
+// the state the column exists to end — and if that were swallowed adoption
+// would stamp Version, the edge would serve the new X-Carlos-Version, and
+// `carlos deploy` would report live over the old process.
+//
+// So: no Version stamp, and the failure is in the journal under the unit name
+// an operator would grep for. The next pass retries.
+func TestAdoptPassRefusesToStampAVersionAWrongUnitDidNotStart(t *testing.T) {
+	dir := t.TempDir()
+	optDir := t.TempDir()
+	s := release.NewDirStore(dir)
+	ctx := context.Background()
+	plat := runtime.GOOS + "-" + runtime.GOARCH
+
+	pub, priv, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatalf("generate key: %v", err)
+	}
+	reg := restartTestRegistry(t)
+	// The stamp is well-formed — ValidUnitName cannot tell a real unit from an
+	// absent one — but no such unit is loaded on the box.
+	if err := reg.Upsert(registry.Route{
+		Host: "console.test", Kind: "instance", App: "console", Channel: "canary/console",
+		Addr: "127.0.0.1:8090", Status: "ready", Unit: "consoel.service",
+	}); err != nil {
+		t.Fatalf("upsert console.test: %v", err)
+	}
+	m := release.Manifest{
+		App: "console", Version: "v1", Kind: "binary",
+		Artifacts: map[string]release.Artifact{plat: {}},
+	}
+	if err := release.Ship(ctx, s, "bab", m, map[string][]byte{plat: []byte("build one")}); err != nil {
+		t.Fatalf("Ship: %v", err)
+	}
+	if err := release.Promote(ctx, s, priv, "bab", "console", "canary/console", "v1"); err != nil {
+		t.Fatalf("Promote: %v", err)
+	}
+
+	// A fake systemctl that answers the way the real one does for a unit that
+	// is not loaded: exit 5, with systemd's own words on stdout.
+	bin := t.TempDir()
+	if err := os.WriteFile(filepath.Join(bin, "systemctl"),
+		[]byte("#!/bin/sh\necho \"Failed to try-restart $2: Unit $2 not found.\"\nexit 5\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	var journal bytes.Buffer
+	log.SetOutput(&journal)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+
+	restart := rootRestartRoute(reg)
+	if err := release.Pass(ctx, reg, s, pub, optDir, restart); err != nil {
+		t.Fatalf("Pass: %v", err)
+	}
+
+	rt, err := reg.Get("console.test")
+	if err != nil || rt == nil {
+		t.Fatalf("get console.test: %+v, %v", rt, err)
+	}
+	if rt.Version != "" {
+		t.Fatalf("Version = %q after a restart that started nothing — the header would claim a build the console is not running", rt.Version)
+	}
+	if !strings.Contains(journal.String(), "consoel.service") {
+		t.Fatalf("journal = %q, want the failed try-restart logged under the unit name", journal.String())
 	}
 }
 
@@ -632,6 +868,10 @@ func TestAdoptPassBouncesAWarmHibernatingInstance(t *testing.T) {
 	// it never starts anything.
 	restart := makeRestartRoute(reg,
 		func(h string) { tried = append(tried, h) },
+		func(u string) error {
+			t.Fatalf("named-unit arm fired for %q on a route that names no unit", u)
+			return nil
+		},
 		func(h string) bool {
 			bounced = append(bounced, h)
 			return h == "warm.test"
@@ -937,6 +1177,10 @@ func TestFastSweepBouncesAWarmHibernatingCanary(t *testing.T) {
 	var bounced []string
 	restart := makeRestartRoute(env.reg,
 		func(string) {},
+		func(u string) error {
+			t.Fatalf("named-unit arm fired for %q on a route that names no unit", u)
+			return nil
+		},
 		func(h string) bool { bounced = append(bounced, h); return true })
 	d := env.deps(nil)
 	d.restart = restart

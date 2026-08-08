@@ -73,7 +73,8 @@ func TestUpsertRoundTripsAllColumns(t *testing.T) {
 		App: "kass", Pool: "shared", Region: "ie", Channel: "stable",
 		Environment: "demo", Caps: "host-role,port:25",
 		Hibernate: true, Canary: true, Replication: "batched",
-		NextDue: 4200, Backing: BackingUnit, CreatedAt: 1700000000,
+		NextDue: 4200, Backing: BackingUnit, Unit: "console.service",
+		CreatedAt: 1700000000,
 	}
 	if err := reg.Upsert(want); err != nil {
 		t.Fatal(err)
@@ -1373,6 +1374,235 @@ func TestValidTunnelName(t *testing.T) {
 		if ValidTunnelName(n) {
 			t.Errorf("ValidTunnelName(%q) = true, want false", n)
 		}
+	}
+}
+
+// A registry file written BEFORE the unit column existed must still open, its
+// rows must read as "no unit" (which is what every route on every box is
+// today), and the new column must be writable on that same migrated row. The
+// pre-change file is simulated the way TestPreCapsRegistryOpensAndReadsUngranted
+// simulates its own: drop the column from a fresh registry and write a row
+// through raw SQL, which is the shape an older binary left behind.
+func TestPreUnitRegistryOpensAndReadsNoUnit(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "registry.db")
+	reg, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	old, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := old.Exec(`ALTER TABLE routes DROP COLUMN unit`); err != nil {
+		t.Fatalf("simulate a pre-unit registry: %v", err)
+	}
+	if _, err := old.Exec(`INSERT INTO routes (host, kind, addr, status, created_at)
+VALUES ('console.carloku.com', 'instance', '127.0.0.1:8090', 'ready', 1700000000)`); err != nil {
+		t.Fatal(err)
+	}
+	if err := old.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	reg, err = Open(path)
+	if err != nil {
+		t.Fatalf("a pre-unit registry must still open: %v", err)
+	}
+	defer reg.Close()
+	got, err := reg.Get("console.carloku.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got == nil {
+		t.Fatal("the pre-existing row vanished across the migration")
+	}
+	if got.Unit != "" {
+		t.Fatalf("Unit = %q on a row written before the column existed, want %q", got.Unit, "")
+	}
+	if got.Host != "console.carloku.com" || got.Kind != "instance" ||
+		got.Addr != "127.0.0.1:8090" || got.CreatedAt != 1700000000 {
+		t.Fatalf("the migrated row shifted columns: %+v", *got)
+	}
+	// The stamp the live consoles need, on exactly that migrated row.
+	if err := reg.SetUnit("console.carloku.com", "console.service"); err != nil {
+		t.Fatal(err)
+	}
+	got, err = reg.Get("console.carloku.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Unit != "console.service" {
+		t.Fatalf("Unit = %q after SetUnit on a migrated row", got.Unit)
+	}
+	// And clearing it again has a door, so a mis-stamp is reversible.
+	if err := reg.SetUnit("console.carloku.com", ""); err != nil {
+		t.Fatal(err)
+	}
+	got, err = reg.Get("console.carloku.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Unit != "" {
+		t.Fatalf("SetUnit clear failed: %q", got.Unit)
+	}
+}
+
+// SetUnit is narrow (it touches no other column) and refuses an unknown host
+// — the SetBacking contract, for the same reason: a human types the hostname
+// in directly.
+func TestSetUnitIsNarrowAndErrorsOnAnUnknownHost(t *testing.T) {
+	reg := openTestRegistry(t)
+	base := Route{
+		Host: "console.example.com", Kind: "instance", App: "console",
+		Addr: "127.0.0.1:8090", Status: "ready", Version: "abc1234", Channel: "canary/console",
+	}
+	if err := reg.Upsert(base); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.SetUnit("console.example.com", "console.service"); err != nil {
+		t.Fatal(err)
+	}
+	got, err := reg.Get("console.example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Unit != "console.service" {
+		t.Fatalf("Unit = %q, want console.service", got.Unit)
+	}
+	if got.Version != "abc1234" || got.Channel != "canary/console" || got.Addr != "127.0.0.1:8090" {
+		t.Fatalf("SetUnit touched another column: %+v", *got)
+	}
+	if err := reg.SetUnit("nope.example.com", "console.service"); err == nil {
+		t.Fatal("SetUnit on an unknown host: got nil error, want one")
+	}
+}
+
+// A typo'd unit must fail at WRITE time, loudly, rather than at restart time
+// silently — the whole reason the column exists is that a restart which
+// reaches nothing looks exactly like a restart that worked.
+func TestSetUnitRefusesAMalformedName(t *testing.T) {
+	reg := openTestRegistry(t)
+	if err := reg.Upsert(Route{Host: "console.example.com", Kind: "instance", Status: "ready"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range []string{"console.servcie", "console", "console.timer", "console service", "console.service extra"} {
+		if err := reg.SetUnit("console.example.com", bad); err == nil {
+			t.Fatalf("SetUnit(%q) accepted; want a refusal", bad)
+		}
+	}
+	got, err := reg.Get("console.example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Unit != "" {
+		t.Fatalf("a refused SetUnit still wrote %q", got.Unit)
+	}
+}
+
+func TestValidUnitName(t *testing.T) {
+	valid := []string{
+		"",                                   // the column's default: no unit
+		"console.service",                    //
+		"keymail-relay.service",              // hyphens, just not leading
+		"titogo-canary@demo.service",         // template instance
+		"carlos_app.service",                 // underscore
+		"a.b.c.service",                      // dots, just not leading
+		"a.service",                          // one-character stem
+		strings.Repeat("a", 64) + ".service", // the length bound itself
+	}
+	invalid := []string{
+		"console",                            // no suffix
+		"console.servcie",                    // the typo this rail is for
+		"carlos-adopt.timer",                 // a unit, but not one that owns a process
+		"console.socket",                     //
+		"has space.service",                  // space
+		"../../etc/x.service",                // path traversal
+		"console.service; reboot",            // shell-shaped, and refused as a shape
+		".service",                           // suffix alone
+		"-x.service",                         // leading dash: reads as a flag in any argv built from this column
+		"..service",                          // dot-only stem
+		"...service",                         //
+		".x.service",                         // leading dot
+		strings.Repeat("a", 65) + ".service", // one over the bound
+	}
+	for _, n := range valid {
+		if !ValidUnitName(n) {
+			t.Errorf("ValidUnitName(%q) = false, want true", n)
+		}
+	}
+	for _, n := range invalid {
+		if ValidUnitName(n) {
+			t.Errorf("ValidUnitName(%q) = true, want false", n)
+		}
+	}
+}
+
+// Same rationale as TestUpsertPreservesTunnel, with the stakes of the caps
+// column: a full-row Upsert caller (`carlos add`, a reconciler's mint) knows
+// nothing about which unit owns a route's process, and dropping the stamp
+// would silently restore issue #110 on the one row it matters for.
+func TestUpsertPreservesUnit(t *testing.T) {
+	reg := openTestRegistry(t)
+	base := Route{Host: "console.example.com", Kind: "instance", App: "console", Status: "ready"}
+	if err := reg.Upsert(base); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.SetUnit("console.example.com", "console.service"); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.Upsert(base); err != nil {
+		t.Fatal(err)
+	}
+	got, err := reg.Get("console.example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Unit != "console.service" {
+		t.Fatalf("Upsert clobbered Unit: %q", got.Unit)
+	}
+	// Preservation is a floor, not a freeze: an explicit value still wins.
+	base.Unit = "console-next.service"
+	if err := reg.Upsert(base); err != nil {
+		t.Fatal(err)
+	}
+	got, err = reg.Get("console.example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Unit != "console-next.service" {
+		t.Fatalf("Unit = %q, want an explicit Upsert value to win", got.Unit)
+	}
+}
+
+// unit changes who RESTARTS the process, not what the edge serves — so the
+// edge must not reload for one. Same rule and same test shape as
+// TestFingerprintIgnoresAGrant, and this pins the exclusion so a later
+// "hash every column" tidy-up has to argue with a test.
+func TestFingerprintIgnoresAUnitStamp(t *testing.T) {
+	reg := openTestRegistry(t)
+	if err := reg.Upsert(Route{
+		Host: "console.example.com", Kind: "instance", App: "console",
+		Addr: "127.0.0.1:8090", Status: "ready",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	before, err := reg.Fingerprint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.SetUnit("console.example.com", "console.service"); err != nil {
+		t.Fatal(err)
+	}
+	after, err := reg.Fingerprint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after != before {
+		t.Fatalf("Fingerprint moved on a unit stamp (%s -> %s) — the edge would reload for a change that does not touch routing", before, after)
 	}
 }
 

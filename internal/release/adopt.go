@@ -765,7 +765,7 @@ func adoptHost(ctx context.Context, reg *registry.Registry, s Store, optDir stri
 	if restart != nil {
 		// A converged DAEMON's restart is caps.Restart, not the caller's
 		// callback: this is the only call site that knows the plan, and it is
-		// the only restart whose error must be real. restartRoute's
+		// the only restart whose error must be real. rootRestartRoute's
 		// try-restart (and its swallow-and-continue) keeps owning every other
 		// route, byte-identically to before.
 		//
