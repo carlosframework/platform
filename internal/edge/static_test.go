@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
@@ -370,6 +371,65 @@ func TestStaticDegradedStampsTheCachedVersion(t *testing.T) {
 	}
 	if got := getPathResp(t, srv.URL, "site.example.com", "/").Header.Get("X-Carlos-Version"); got != "v1" {
 		t.Fatalf("degraded X-Carlos-Version = %q, want %q (the CACHED version, not the unreachable head)", got, "v1")
+	}
+}
+
+// TestStaticCacheWindowStampsTheCachedVersion: inside the trust window the
+// handler answers from the version it last resolved WITHOUT re-reading the
+// pointer, and the stamp has to name that version rather than the head the
+// pointer has since advanced to. This is the window the deploy watch waits
+// out, and the reason it can only converge once the recheck lapses.
+func TestStaticCacheWindowStampsTheCachedVersion(t *testing.T) {
+	ctx := context.Background()
+	dir := release.NewDirStore(filepath.Join(t.TempDir(), "store"))
+	priv, pub := testKeys(t)
+	shipSite(t, dir, "site", "v1", map[string]string{"index.html": "home v1"})
+	if err := release.Promote(ctx, dir, priv, release.OpsAccount, "site", "canary/x", "v1"); err != nil {
+		t.Fatalf("Promote v1: %v", err)
+	}
+
+	rt := registry.Route{Host: "site.example.com", Kind: "static", App: "site", Channel: "canary/x", Status: "ready"}
+	h := newStaticHandler(rt, dir, pub, filepath.Join(t.TempDir(), "cache"))
+	h.(*staticSite).recheck = time.Hour // a window no test run can outlive
+	srv := httptest.NewServer(h)
+	defer srv.Close()
+
+	if got := getPathResp(t, srv.URL, "site.example.com", "/").Header.Get("X-Carlos-Version"); got != "v1" {
+		t.Fatalf("first request X-Carlos-Version = %q, want %q", got, "v1")
+	}
+
+	shipSite(t, dir, "site", "v2", map[string]string{"index.html": "home v2"})
+	if err := release.Promote(ctx, dir, priv, release.OpsAccount, "site", "canary/x", "v2"); err != nil {
+		t.Fatalf("Promote v2: %v", err)
+	}
+
+	code, body := getPath(t, srv.URL, "site.example.com", "/")
+	if code != http.StatusOK || body != "home v1" {
+		t.Fatalf("in-window GET / = %d %q, want 200 %q (the window has not lapsed)", code, body, "home v1")
+	}
+	if got := getPathResp(t, srv.URL, "site.example.com", "/").Header.Get("X-Carlos-Version"); got != "v1" {
+		t.Fatalf("in-window X-Carlos-Version = %q, want %q — the header must name the bytes, not the pointer", got, "v1")
+	}
+}
+
+// TestStaticNeverResolvedHasNoVersionHeader: a handler that has never
+// resolved anything answers 502, and there is no version to name — stamping
+// one would be inventing a build out of an empty bucket.
+func TestStaticNeverResolvedHasNoVersionHeader(t *testing.T) {
+	_, pub := testKeys(t)
+	empty := release.NewDirStore(filepath.Join(t.TempDir(), "store")) // no pointer, no release
+	rt := registry.Route{Host: "site.example.com", Kind: "static", App: "site", Channel: "canary/x", Status: "ready"}
+	h := newStaticHandler(rt, empty, pub, filepath.Join(t.TempDir(), "cache"))
+	h.(*staticSite).recheck = 0
+	srv := httptest.NewServer(h)
+	defer srv.Close()
+
+	resp := getPathResp(t, srv.URL, "site.example.com", "/")
+	if resp.StatusCode != http.StatusBadGateway {
+		t.Fatalf("never-resolved GET / = %d, want 502", resp.StatusCode)
+	}
+	if got, ok := resp.Header["X-Carlos-Version"]; ok {
+		t.Fatalf("X-Carlos-Version present (%v) on a handler that has never served a version", got)
 	}
 }
 

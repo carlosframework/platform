@@ -84,7 +84,6 @@ func TestStaticDeployHosts(t *testing.T) {
 	for _, want := range []string{
 		"no instance records",
 		"-host carlosframework.com",
-		"carlos instances create",
 	} {
 		if !strings.Contains(err.Error(), want) {
 			t.Fatalf("refusal must mention %q:\n%s", want, err)
@@ -103,6 +102,18 @@ func TestStaticDeployChannel(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "-channel") {
 		t.Fatalf("no channels must be refused, asking for -channel: %v", err)
 	}
+	// A single channel the console could not verify is NOT a resolution: the
+	// channels endpoint reports it as a row with an error, and promoting onto
+	// it would be this verb writing over a pointer nobody can read.
+	_, err = staticDeployChannel([]apiChannel{{Channel: "canary/site", Err: "bad signature"}})
+	if err == nil {
+		t.Fatal("a single UNREADABLE channel must not resolve")
+	}
+	for _, want := range []string{"canary/site", "bad signature", "-channel"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("broken-channel refusal must mention %q:\n%s", want, err)
+		}
+	}
 	_, err = staticDeployChannel([]apiChannel{{Channel: "stable"}, {Channel: "canary/site"}})
 	if err == nil {
 		t.Fatal("several channels with no instances must be refused")
@@ -114,18 +125,86 @@ func TestStaticDeployChannel(t *testing.T) {
 	}
 }
 
-// TestStaticWatchFloorOutlastsOneRecheck: the watch's floor for a static
-// deploy must exceed one whole edge recheck window, or a deploy that was
-// always going to land times out "honestly" while the edge is still trusting
-// its cached pointer. The probe's cache-bust does not help here — it defeats
-// the edge's HTTP response cache, not the static handler's trust window.
-func TestStaticWatchFloorOutlastsOneRecheck(t *testing.T) {
-	if staticWatchFloor <= staticRecheckWindow {
-		t.Fatalf("staticWatchFloor %s must exceed the recheck window %s", staticWatchFloor, staticRecheckWindow)
+// TestDefaultDeployTimeoutOutlastsAStaticRecheck pins the one thing that
+// keeps a static deploy from failing on the clock rather than on the facts: a
+// static route trusts its resolved channel pointer for a whole recheck window
+// (internal/edge/static.go), and the deploy probe's cache-bust does not
+// shorten that — it defeats the edge's HTTP response cache, not the handler's
+// trust window. So the DEFAULT watch has to outlast one window with room for
+// the pointer read, the extract and a poll interval. Lower the default below
+// that and this test says so, instead of production saying "timed out" about a
+// deploy that had already landed.
+func TestDefaultDeployTimeoutOutlastsAStaticRecheck(t *testing.T) {
+	if min := staticRecheckWindow + 30*time.Second; defaultDeployTimeout < min {
+		t.Fatalf("defaultDeployTimeout %s must be at least %s (one %s recheck window plus slack)",
+			defaultDeployTimeout, min, staticRecheckWindow)
 	}
-	if defaultDeployTimeout < staticWatchFloor {
-		t.Logf("default timeout %s is below the static floor %s — the floor is what a static deploy gets",
-			defaultDeployTimeout, staticWatchFloor)
+}
+
+// TestDeployTargetsStaticVsBinary pins the kind gate. Zero instance records
+// mean two different things, and only ONE of them is the static shape:
+//
+//   - static: no records by design — -host is required, and the channel comes
+//     from -channel or the app's single channel.
+//   - binary: records just haven't been created yet — the pre-existing
+//     "promoted, nothing to watch" path, which must not grow a -host demand
+//     or a static-flavoured watch line.
+func TestDeployTargetsStaticVsBinary(t *testing.T) {
+	noChannels := func() ([]apiChannel, error) {
+		t.Helper()
+		t.Error("the channels API was consulted on a path that must not need it")
+		return nil, nil
+	}
+	oneChannel := func() ([]apiChannel, error) {
+		return []apiChannel{{Channel: "canary/site"}}, nil
+	}
+
+	// Static, no instances: channel resolved from the app's one channel.
+	ch, hosts, static, err := deployTargets(nil, "static", "", "site.test", oneChannel)
+	if err != nil || ch != "canary/site" || len(hosts) != 1 || hosts[0] != "site.test" || !static {
+		t.Fatalf("static/no-instances: %q %v %v %v", ch, hosts, static, err)
+	}
+	// Static, no instances, explicit -channel: the channels API is not needed.
+	ch, _, static, err = deployTargets(nil, "static", "canary/other", "site.test", noChannels)
+	if err != nil || ch != "canary/other" || !static {
+		t.Fatalf("static/-channel: %q %v %v", ch, static, err)
+	}
+	// Static, no instances, no -host: refused.
+	if _, _, _, err = deployTargets(nil, "static", "canary/site", "", noChannels); err == nil {
+		t.Fatal("static with no instances and no -host must be refused")
+	}
+
+	// BINARY, no instances, explicit -channel: unchanged from before #112 —
+	// no -host demanded, no channels lookup, no static treatment, and zero
+	// hosts so runDeploy prints "promoted, nothing to watch" and exits 0.
+	ch, hosts, static, err = deployTargets(nil, "binary", "canary/dev", "", noChannels)
+	if err != nil {
+		t.Fatalf("binary/no-instances/-channel must not error: %v", err)
+	}
+	if ch != "canary/dev" || len(hosts) != 0 || static {
+		t.Fatalf("binary/no-instances/-channel: %q %v static=%v", ch, hosts, static)
+	}
+	// BINARY, no instances, no -channel: still the old "create one" refusal,
+	// never the static one.
+	_, _, static, err = deployTargets(nil, "binary", "", "", noChannels)
+	if err == nil || !strings.Contains(err.Error(), "carlos instances create") {
+		t.Fatalf("binary/no-instances must keep its own refusal: %v", err)
+	}
+	if strings.Contains(err.Error(), "static site") {
+		t.Fatalf("a binary app must never be told about static sites: %v", err)
+	}
+	if static {
+		t.Fatal("binary must never take the static path")
+	}
+
+	// With records, kind is irrelevant: the instance path is byte-identical
+	// for both kinds.
+	recs := []apiInstanceRecord{{Host: "a.test", Channel: "canary/dev"}}
+	for _, kind := range []string{"binary", "static"} {
+		ch, hosts, static, err = deployTargets(recs, kind, "", "", noChannels)
+		if err != nil || ch != "canary/dev" || len(hosts) != 1 || hosts[0] != "a.test" || static {
+			t.Fatalf("%s with records: %q %v %v %v", kind, ch, hosts, static, err)
+		}
 	}
 }
 

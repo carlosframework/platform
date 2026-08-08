@@ -28,6 +28,7 @@ package main
 
 import (
 	"context"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -38,9 +39,34 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/console"
+	"github.com/carlosframework/platform/internal/edge"
 	"github.com/carlosframework/platform/internal/provision"
+	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 )
+
+// assertServes checks that the edge under test answers "/" with the expected
+// site content AND stamps the expected version — the pair is the point: a
+// header that agreed with nothing on disk would be the false "verified" the
+// whole feature exists to prevent.
+func assertServes(t *testing.T, origin, wantBody, wantVersion string) {
+	t.Helper()
+	resp, err := http.Get(origin + "/")
+	if err != nil {
+		t.Fatalf("GET %s/: %v", origin, err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read body: %v", err)
+	}
+	if resp.StatusCode != http.StatusOK || string(body) != wantBody {
+		t.Fatalf("GET %s/ = %d %q, want 200 %q", origin, resp.StatusCode, body, wantBody)
+	}
+	if got := resp.Header.Get("X-Carlos-Version"); got != wantVersion {
+		t.Fatalf("X-Carlos-Version = %q, want %q (the header must name the bytes it served)", got, wantVersion)
+	}
+}
 
 // TestE2EStaticDeployThroughConsole is the same verb for the class that has
 // no instance records at all (issue #112): a static site, served by the edge
@@ -115,23 +141,41 @@ func TestE2EStaticDeployThroughConsole(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// The site's edge, on loopback: it answers the first poll of each run
-	// with the previous version — the recheck window the muted line warns
-	// about — and the shipped one after that.
-	var mu sync.Mutex
-	polls := 0
-	want := ""
-	edgeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		mu.Lock()
-		polls++
-		served := "old0000"
-		if polls > 1 {
-			served = want
-		}
-		mu.Unlock()
-		w.Header().Set("X-Carlos-Version", served)
-	}))
+	// The site's edge is the REAL one: an edge.Edge with static serving
+	// enabled over the same store and pubkey the console writes through, and
+	// its static route pointed at the same channel. So the header the watch
+	// judges is the one internal/edge/static.go actually stamps — the two
+	// halves of #112 meeting, rather than each being tested against a mock of
+	// the other. The registry here is the EDGE's own, in the test's temp dir;
+	// checkNoRegistry still guards the one the CLI must never open.
+	//
+	// SetStaticRecheck(0) collapses the recheck window: the window is real in
+	// production (and is what the muted watch line is about) but waiting one
+	// out here would buy nothing but a minute per run.
+	edgeReg, err := registry.Open(filepath.Join(tmp, "edge-registry.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { edgeReg.Close() })
+	ed, err := edge.New(edgeReg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ed.EnableStatic(relStore, pub, filepath.Join(tmp, "edge-cache"))
+	ed.SetStaticRecheck(0)
+	edgeSrv := httptest.NewServer(ed)
 	t.Cleanup(edgeSrv.Close)
+	// The edge matches on the request's Host with the port stripped, and the
+	// watch dials this loopback server, so the route's host is 127.0.0.1 —
+	// the public name lives in -host, which is what gets printed.
+	if err := edgeReg.Upsert(registry.Route{
+		Host: "127.0.0.1", Kind: "static", App: app, Channel: channel, Status: "ready",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := ed.Reload(); err != nil {
+		t.Fatal(err)
+	}
 	origOrigin := watchOrigin
 	watchOrigin = func(h string) string {
 		if h != host {
@@ -151,9 +195,6 @@ func TestE2EStaticDeployThroughConsole(t *testing.T) {
 
 	// --- run 1: the app has no channels yet, so -channel names one --------
 	buf := captureStdout(t)
-	mu.Lock()
-	polls, want = 0, "sha0001"
-	mu.Unlock()
 	runDeploy([]string{"-app", app, "-account", "ops", "-kind", "static", "-version", "sha0001",
 		"-channel", channel, "-host", host, "-timeout", "30s", siteDir})
 	out := buf.String()
@@ -181,12 +222,9 @@ func TestE2EStaticDeployThroughConsole(t *testing.T) {
 	if m.Kind != "static" {
 		t.Fatalf("manifest kind = %q, want static", m.Kind)
 	}
-	mu.Lock()
-	gotPolls := polls
-	mu.Unlock()
-	if gotPolls < 2 {
-		t.Fatalf("edge polled %d times — the watch passed on a stale answer", gotPolls)
-	}
+	// The bytes and the stamp agree, straight off the real handler: "live"
+	// meant the site tree, not a header floating free of any content.
+	assertServes(t, edgeSrv.URL, "v1", "sha0001")
 
 	// --- run 2: no -channel at all. The app now has exactly one channel, so
 	// deploy resolves it from the channels API — the instance-less
@@ -195,9 +233,6 @@ func TestE2EStaticDeployThroughConsole(t *testing.T) {
 		t.Fatal(err)
 	}
 	buf.Reset()
-	mu.Lock()
-	polls, want = 0, "sha0002"
-	mu.Unlock()
 	runDeploy([]string{"-app", app, "-account", "ops", "-kind", "static", "-version", "sha0002",
 		"-host", host, "-timeout", "30s", siteDir})
 	out = buf.String()
@@ -210,6 +245,7 @@ func TestE2EStaticDeployThroughConsole(t *testing.T) {
 	if strings.Contains(out, edgeSrv.URL) {
 		t.Fatalf("deploy printed the test's loopback origin instead of the public URL:\n%s", out)
 	}
+	assertServes(t, edgeSrv.URL, "v2", "sha0002")
 
 	checkNoRegistry()
 }

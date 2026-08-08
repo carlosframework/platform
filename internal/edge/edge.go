@@ -314,7 +314,16 @@ func (e *Edge) Reload() error {
 		// as the new one. A watcher that needs the fresh answer within the
 		// TTL window must bust the cache (e.g. a unique query string).
 
-		if t.Version != "" {
+		// Static and status routes are excluded structurally, not because a
+		// Version is expected on them today (nothing adopts either, so the
+		// column is empty): the static handler stamps its OWN per-request
+		// version and must be the only voice on that header, and both classes
+		// have exits that are deliberately unstamped — static's "never
+		// resolved" 502 and its pre-EnableStatic 404. A stale row Version
+		// wrapping those would put a version on a response that is serving
+		// none, which is exactly the false "verified" the header exists to
+		// prevent.
+		if t.Version != "" && t.Kind != "static" && t.Kind != "status" {
 			proxy = versionHeader(t.Version, proxy)
 		}
 		// Hibernation is per-host: only an instance whose route carries the
