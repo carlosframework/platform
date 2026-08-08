@@ -859,6 +859,13 @@ type apiInstanceRecord struct {
 	Channel   string `json:"channel"`
 	CreatedAt string `json:"created_at"`
 	CreatedBy string `json:"created_by"`
+	// StagedVersion is the console's additive staged_version join (Task 8,
+	// issue #78): whichever version a box's adopt pass last reported for
+	// this host, via status/boxes/<label>.json — empty when no box has
+	// reported it yet. Best-effort, bound by the ~5-minute status flush
+	// cadence; empty on a create response, since no box has adopted the
+	// record before this call returns it.
+	StagedVersion string `json:"staged_version"`
 }
 
 // instanceCreate asks the console to create one instance record — the

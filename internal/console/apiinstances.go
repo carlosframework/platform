@@ -31,6 +31,7 @@ import (
 
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/release"
+	"github.com/carlosframework/platform/internal/status"
 )
 
 // instanceStoreTimeout bounds every store round trip these handlers make,
@@ -152,8 +153,63 @@ func (s *Server) instanceManifest(ctx context.Context, w http.ResponseWriter, ac
 	}
 }
 
+// instanceListRecord wraps provision.Record with the console's own
+// staged_version join (Task 8, issue #78) rather than adding the field to
+// Record itself: Record is the wire shape CreateRecord persists to the
+// bucket, and staged_version is never written there — it is computed fresh
+// at every list call from status/boxes/*.json, so giving Record the field
+// would risk a future write path serializing a stale or zero value into a
+// stored record that this join was never meant to touch.
+type instanceListRecord struct {
+	provision.Record
+	// StagedVersion is registry.Route.Version as last reported by whichever
+	// box's adopt pass claimed this host, read from that box's own
+	// status/boxes/<label>.json (internal/status's bucket-private Metrics
+	// block — see its package doc). Empty when no box has reported this
+	// host yet: a brand new record, or one whose box hasn't ticked its next
+	// ~5-minute status flush since create. Best-effort and freshness-bound
+	// by that flush cadence — the deploy watch does NOT read this field.
+	StagedVersion string `json:"staged_version"`
+}
+
+// stagedVersions builds a host -> version map from every box's own private
+// RouteVersions (status/boxes/*.json), through status.LoadBoxes — the same
+// loader and the same skip-corrupt-object rule the operator fleet page's
+// HostRows reads through (internal/console/view.go), so this join and that
+// page can never disagree about what a box last reported.
+//
+// A store that cannot be listed at all — not one corrupt object, the whole
+// read failing — degrades to "no staged versions known" rather than
+// answering a 500: this join is best-effort observability on top of the
+// list, never load-bearing for it. A nil store (a console with no
+// deployment bucket configured) is not reachable via handleAPIInstanceList
+// today — instanceGate already refuses those with a 503 before this ever
+// runs — but the nil check is kept here too so this helper degrades safely
+// for any future caller that reaches it before that gate.
+func stagedVersions(ctx context.Context, s release.Store) map[string]string {
+	if s == nil {
+		return nil
+	}
+	boxes, err := status.LoadBoxes(ctx, s)
+	if err != nil {
+		log.Printf("console: api instances: could not load status boxes for staged_version: %v", err)
+		return nil
+	}
+	versions := map[string]string{}
+	for _, b := range boxes {
+		if b.Metrics == nil {
+			continue
+		}
+		for host, v := range b.Metrics.RouteVersions {
+			versions[host] = v
+		}
+	}
+	return versions
+}
+
 // handleAPIInstanceList answers `carlos instances list`: this app's records,
-// capped and honest about the cap.
+// capped and honest about the cap, each carrying its best-effort
+// staged_version (Task 8, issue #78).
 func (s *Server) handleAPIInstanceList(w http.ResponseWriter, r *http.Request) {
 	_, acct, app, ok := s.instanceGate(w, r)
 	if !ok {
@@ -167,10 +223,12 @@ func (s *Server) handleAPIInstanceList(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, http.StatusBadGateway, "could not list instances")
 		return
 	}
-	if recs == nil {
-		recs = []provision.Record{}
+	versions := stagedVersions(ctx, s.cfg.Releases)
+	out := make([]instanceListRecord, len(recs))
+	for i, rec := range recs {
+		out[i] = instanceListRecord{Record: rec, StagedVersion: versions[rec.Host]}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"instances": recs, "truncated": truncated})
+	writeJSON(w, http.StatusOK, map[string]any{"instances": out, "truncated": truncated})
 }
 
 // handleAPIInstanceGet answers one record. A host with no record is the

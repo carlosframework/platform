@@ -273,6 +273,72 @@ func TestBoxBackCompatParse(t *testing.T) {
 	}
 }
 
+// ---- Task 8: staged_version (route versions, private) ----------------------
+
+// TestCollectBoxCarriesRouteVersions proves CollectBox attaches a host ->
+// Version map onto the raw Metrics block for every non-platform route that
+// carries a Version (registry.Route.Version, stamped by the adopt pass), and
+// that WriteBox lands it in status/boxes/<label>.json — while BuildFleet's
+// public fleet.json, which never copies Metrics by construction (see
+// snapshot.go's package doc), carries no trace of the hostname. A platform-
+// minted alias route and a route with no Version yet must not appear in the
+// map at all.
+func TestCollectBoxCarriesRouteVersions(t *testing.T) {
+	routes := []registry.Route{
+		{Host: "h.test", Kind: "instance", Status: "ready", Version: "abc1234"},
+		{Host: "unversioned.test", Kind: "instance", Status: "ready"},
+		{Host: "platform.test", Kind: "instance", Status: "ready", Version: "zzz9999", Platform: true},
+	}
+	b := status.CollectBox(routes, status.Probes{MachineID: "m"}, time.Now())
+	if b.Metrics == nil {
+		t.Fatal("metrics block missing — RouteVersions should have attached it")
+	}
+	if len(b.Metrics.RouteVersions) != 1 || b.Metrics.RouteVersions["h.test"] != "abc1234" {
+		t.Fatalf("route_versions = %+v, want exactly {h.test: abc1234}", b.Metrics.RouteVersions)
+	}
+
+	s := teststore(t)
+	ctx := context.Background()
+	if err := status.WriteBox(ctx, s, b); err != nil {
+		t.Fatal(err)
+	}
+	raw, _, err := s.Get(ctx, "status/boxes/"+b.Label+".json")
+	if err != nil {
+		t.Fatalf("Get written box: %v", err)
+	}
+	var round status.Box
+	if err := json.Unmarshal(raw, &round); err != nil {
+		t.Fatalf("unmarshal written box: %v", err)
+	}
+	if round.Metrics == nil || round.Metrics.RouteVersions["h.test"] != "abc1234" {
+		t.Errorf("written box route_versions = %+v, want {h.test: abc1234}: %s", round.Metrics, raw)
+	}
+
+	f, err := status.BuildFleet(ctx, s, routes, time.Now(), 5*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fj, err := json.Marshal(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(fj), "h.test") {
+		t.Errorf("fleet.json leaked a route_versions hostname: %s", fj)
+	}
+}
+
+// TestCollectBoxRouteVersionsEmptyOmitsField proves a box with no versioned
+// route contributes no route_versions key at all — omitted, not an empty
+// object — matching the same "unknown/absent stays absent" convention every
+// other Metrics field follows.
+func TestCollectBoxRouteVersionsEmptyOmitsField(t *testing.T) {
+	routes := []registry.Route{{Host: "h.test", Kind: "instance", Status: "ready"}}
+	b := status.CollectBox(routes, status.Probes{MachineID: "m"}, time.Now())
+	if b.Metrics != nil {
+		t.Fatalf("metrics block should stay nil with nothing else known, got %+v", b.Metrics)
+	}
+}
+
 // ---- Task 3: fleet merge + publisher --------------------------------------
 
 // teststore is a fresh DirStore over a scratch directory — every fleet test

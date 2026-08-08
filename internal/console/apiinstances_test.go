@@ -24,6 +24,7 @@ import (
 
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/release"
+	"github.com/carlosframework/platform/internal/status"
 )
 
 // rawReq is the tests' one-shot request: any method, an optional bearer and
@@ -429,6 +430,75 @@ func TestAPIInstanceListAndGet(t *testing.T) {
 	// A hostile host never reaches the key builder: same 404, nothing read.
 	status, h, out = rawReq(t, http.MethodGet, u+"/..%2f..%2fchannels", token, "")
 	assertNotFound(t, "get of a traversal host", want, status, h, out)
+}
+
+// TestAPIInstanceListStagedVersion (issue #78): the list join. A record
+// whose host was named in a box's private status/boxes/<label>.json
+// RouteVersions carries that box's reported version as staged_version; a
+// record no box has reported yet gets the empty string; and neither a
+// garbage object under status/boxes/ nor an entirely absent one turns the
+// list into a 500 — the join is best-effort observability layered onto the
+// record at read time, never load-bearing for the list itself.
+func TestAPIInstanceListStagedVersion(t *testing.T) {
+	fx, token := instanceFixture(t, "code-inst-staged")
+	enableInstances(t, fx, "titogo", titoManifest())
+	u := instancesURL(fx, "bab", "titogo")
+	for _, h := range []string{"acme.go.tito.io", "beta.go.tito.io"} {
+		if code, _, out := rawReq(t, http.MethodPost, u, token,
+			fmt.Sprintf(`{"host":%q,"region":"ie"}`, h)); code != http.StatusCreated {
+			t.Fatalf("create %s = %d %s", h, code, out)
+		}
+	}
+
+	// No box has reported at all yet: the list must still serve, every
+	// record's staged_version empty.
+	code, _, out := rawReq(t, http.MethodGet, u, token, "")
+	if code != http.StatusOK {
+		t.Fatalf("list with no status objects = %d %s, want 200", code, out)
+	}
+	var list struct {
+		Instances []struct {
+			Host          string `json:"host"`
+			StagedVersion string `json:"staged_version"`
+		} `json:"instances"`
+	}
+	if err := json.Unmarshal([]byte(out), &list); err != nil {
+		t.Fatalf("list body %s: %v", out, err)
+	}
+	for _, r := range list.Instances {
+		if r.StagedVersion != "" {
+			t.Errorf("%s staged_version = %q before any box reported, want empty", r.Host, r.StagedVersion)
+		}
+	}
+
+	// Seed a box snapshot naming acme's staged version — beta gets none —
+	// and a garbage object alongside it that must be skipped, not fatal.
+	box := status.CollectBox(nil, status.Probes{MachineID: "box1"}, time.Now())
+	box.Metrics = &status.BoxMetrics{RouteVersions: map[string]string{"acme.go.tito.io": "abc1234"}}
+	if err := status.WriteBox(context.Background(), fx.rel, box); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fx.rel.Put(context.Background(), "status/boxes/broken.json", []byte("{not json"), ""); err != nil {
+		t.Fatal(err)
+	}
+
+	code, _, out = rawReq(t, http.MethodGet, u, token, "")
+	if code != http.StatusOK {
+		t.Fatalf("list with a seeded box and a garbage object = %d %s, want 200", code, out)
+	}
+	if err := json.Unmarshal([]byte(out), &list); err != nil {
+		t.Fatalf("list body %s: %v", out, err)
+	}
+	got := map[string]string{}
+	for _, r := range list.Instances {
+		got[r.Host] = r.StagedVersion
+	}
+	if got["acme.go.tito.io"] != "abc1234" {
+		t.Errorf("acme staged_version = %q, want abc1234", got["acme.go.tito.io"])
+	}
+	if got["beta.go.tito.io"] != "" {
+		t.Errorf("beta staged_version = %q, want empty (no box has reported it)", got["beta.go.tito.io"])
+	}
 }
 
 // TestAPIInstanceDelete: deletion is idempotent (the caller's goal is "not
