@@ -436,6 +436,117 @@ func (s *apiSession) channels(ctx context.Context, a apiAcct, app string) ([]api
 	return out, nil
 }
 
+// --- version target, tags, releases (release versioning spec, 2026-08-08)
+//
+// The four read/write doors internal/console/apiversion.go opens, in the
+// same shape as channels/promote above: decode only the fields the CLI
+// prints, and let apiErrorFromBody speak for every non-2xx — the console's
+// own refusals ("already released as tag 0.5.0", "want MAJOR.MINOR.PATCH")
+// are better sentences than anything this side could re-derive.
+
+// apiVersionTarget is GET .../version-target's shape. An UNSET target is
+// Target == "" and a 200, not a 404: unset is a state, exactly as
+// release.GetTarget's own contract has it, and this client keeps that shape
+// rather than inventing a sentinel error for it.
+type apiVersionTarget struct {
+	Target string `json:"target"`
+	SetBy  string `json:"set_by"`
+	SetAt  string `json:"set_at"`
+}
+
+func (s *apiSession) versionTarget(ctx context.Context, a apiAcct, app string) (apiVersionTarget, error) {
+	status, body, err := s.getJSON(ctx, apiPath(a, app, "/version-target"))
+	if err != nil {
+		return apiVersionTarget{}, err
+	}
+	if status != http.StatusOK {
+		return apiVersionTarget{}, apiErrorFromBody(status, body)
+	}
+	var out apiVersionTarget
+	if err := json.Unmarshal(body, &out); err != nil {
+		return apiVersionTarget{}, fmt.Errorf("version target: unreadable response: %w", err)
+	}
+	return out, nil
+}
+
+// setVersionTarget writes the target and returns what the console stored —
+// its echo, not the argument sent, so a server that normalised the string is
+// the one the operator is shown.
+func (s *apiSession) setVersionTarget(ctx context.Context, a apiAcct, app, target string) (string, error) {
+	in := struct {
+		Target string `json:"target"`
+	}{target}
+	status, body, err := s.putJSON(ctx, apiPath(a, app, "/version-target"), in)
+	if err != nil {
+		return "", err
+	}
+	if status != http.StatusOK {
+		return "", apiErrorFromBody(status, body)
+	}
+	var out struct {
+		Target string `json:"target"`
+	}
+	if err := json.Unmarshal(body, &out); err != nil {
+		return "", fmt.Errorf("version target: unreadable response: %w", err)
+	}
+	return out.Target, nil
+}
+
+// apiTag is one row of GET .../tags. Release is the ITERATION the tag was cut
+// from ("0.5.0-3"), Version the name it earned ("0.5.0") — the direction
+// matters, because every join in this file goes release -> tag.
+type apiTag struct {
+	Version  string `json:"version"`
+	Release  string `json:"release"`
+	TaggedAt string `json:"tagged_at"`
+	Actor    string `json:"actor"`
+}
+
+func (s *apiSession) tags(ctx context.Context, a apiAcct, app string) ([]apiTag, error) {
+	status, body, err := s.getJSON(ctx, apiPath(a, app, "/tags"))
+	if err != nil {
+		return nil, err
+	}
+	if status != http.StatusOK {
+		return nil, apiErrorFromBody(status, body)
+	}
+	var res struct {
+		Tags []apiTag `json:"tags"`
+	}
+	if err := json.Unmarshal(body, &res); err != nil {
+		return nil, fmt.Errorf("tags: unreadable response: %w", err)
+	}
+	return res.Tags, nil
+}
+
+// apiRelease is one row of GET .../releases: what `carlos releases` prints,
+// already joined against the tags server-side (handleAPIReleasesList), so
+// this client never issues a second call to fill the TAG column.
+type apiRelease struct {
+	Version string `json:"version"`
+	Kind    string `json:"kind"`
+	BuiltAt string `json:"built_at"`
+	Label   string `json:"label"`
+	Tag     string `json:"tag"`
+}
+
+func (s *apiSession) releases(ctx context.Context, a apiAcct, app string) ([]apiRelease, error) {
+	status, body, err := s.getJSON(ctx, apiPath(a, app, "/releases"))
+	if err != nil {
+		return nil, err
+	}
+	if status != http.StatusOK {
+		return nil, apiErrorFromBody(status, body)
+	}
+	var res struct {
+		Releases []apiRelease `json:"releases"`
+	}
+	if err := json.Unmarshal(body, &res); err != nil {
+		return nil, fmt.Errorf("releases: unreadable response: %w", err)
+	}
+	return res.Releases, nil
+}
+
 // apiTrashResult is handleAPITrashApp's success shape: the confirmed cooloff
 // deadline. The SERVER computes it (it re-reads the marker's own DeletedAt
 // after writing — TrashApp is create-only, so an app already in the trash

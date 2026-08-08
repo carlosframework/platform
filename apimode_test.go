@@ -897,22 +897,35 @@ func TestPromoteVerbAPIModeNoOp(t *testing.T) {
 // TestChannelsVerbAPIMode pins runChannels' API-mode wiring: it must read the
 // ladder through the console and print the same tabwriter table direct mode
 // prints, ERROR rows included (apiChannel.Err mirrors runChannels' per-row
-// ERROR behaviour, per apimode.go's doc comment).
+// ERROR behaviour, per apimode.go's doc comment) — plus the TAG column, which
+// comes from a SECOND read (GET .../tags) joined client-side, so the channels
+// endpoint's own wire shape stays untouched (release versioning spec,
+// 2026-08-08).
 func TestChannelsVerbAPIMode(t *testing.T) {
 	useTempCredentials(t)
 	clearDeploymentEnv(t)
 	checkNoRegistry := requireNoRegistryTouch(t)
 
+	base := "/api/cli/apps/" + apiTestAccount + "/titogo"
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/api/cli/apps/"+apiTestAccount+"/titogo/channels" {
+		switch r.URL.Path {
+		case base + "/channels":
+			json.NewEncoder(w).Encode(map[string]any{
+				"channels": []map[string]any{
+					{"channel": "canary/a", "version": "1.2.3", "promoted_at": "2026-08-03T00:00:00Z", "rung": "canary"},
+					{"channel": "stable", "version": "0.5.0-3", "promoted_at": "2026-08-04T00:00:00Z", "rung": "stable"},
+					{"channel": "broken", "error": "signature mismatch"},
+				},
+			})
+		case base + "/tags":
+			json.NewEncoder(w).Encode(map[string]any{
+				"tags": []map[string]any{
+					{"version": "0.5.0", "release": "0.5.0-3", "tagged_at": "2026-08-04T00:00:00Z", "actor": "vicky@keymail.dev"},
+				},
+			})
+		default:
 			t.Errorf("path = %s", r.URL.Path)
 		}
-		json.NewEncoder(w).Encode(map[string]any{
-			"channels": []map[string]any{
-				{"channel": "canary/a", "version": "1.2.3", "promoted_at": "2026-08-03T00:00:00Z", "rung": "canary"},
-				{"channel": "broken", "error": "signature mismatch"},
-			},
-		})
 	}))
 	defer ts.Close()
 
@@ -925,7 +938,7 @@ func TestChannelsVerbAPIMode(t *testing.T) {
 	if want := "using " + ts.URL + " as vicky@keymail.dev"; !strings.Contains(out, want) {
 		t.Fatalf("stdout = %q, want it to contain %q", out, want)
 	}
-	if !strings.Contains(out, "CHANNEL") || !strings.Contains(out, "VERSION") || !strings.Contains(out, "PROMOTED") {
+	if !strings.Contains(out, "CHANNEL") || !strings.Contains(out, "VERSION") || !strings.Contains(out, "PROMOTED") || !strings.Contains(out, "TAG") {
 		t.Fatalf("stdout = %q, want the tabwriter header", out)
 	}
 	if !strings.Contains(out, "canary/a") || !strings.Contains(out, "1.2.3") {
@@ -933,6 +946,160 @@ func TestChannelsVerbAPIMode(t *testing.T) {
 	}
 	if !strings.Contains(out, "broken") || !strings.Contains(out, "ERROR: signature mismatch") {
 		t.Fatalf("stdout = %q, want the broken row's ERROR text", out)
+	}
+	// The tag lands on the row serving the release it was cut from, and on no
+	// other row: the join is release -> tag, not "the newest tag wins".
+	var stableRow, canaryRow string
+	for _, line := range strings.Split(out, "\n") {
+		switch {
+		case strings.HasPrefix(line, "stable"):
+			stableRow = strings.TrimRight(line, " ")
+		case strings.HasPrefix(line, "canary/a"):
+			canaryRow = strings.TrimRight(line, " ")
+		}
+	}
+	if !strings.HasSuffix(stableRow, "0.5.0") {
+		t.Fatalf("stable row = %q, want it to end in the tag 0.5.0", stableRow)
+	}
+	if strings.Contains(canaryRow, "0.5.0") {
+		t.Fatalf("canary row = %q, want no tag on an untagged version", canaryRow)
+	}
+	checkNoRegistry()
+}
+
+// TestVersionTargetVerbAPIMode pins runVersionTarget's API-mode wiring in all
+// three states it has: unset (a 200 with an empty target, NOT a 404), set,
+// and the write — which must be a PUT carrying {"target"}, the shape
+// handleAPIVersionTargetSet (internal/console/apiversion.go) reads.
+func TestVersionTargetVerbAPIMode(t *testing.T) {
+	useTempCredentials(t)
+	clearDeploymentEnv(t)
+	checkNoRegistry := requireNoRegistryTouch(t)
+
+	path := "/api/cli/apps/" + apiTestAccount + "/titogo/version-target"
+	var stored string
+	var gotPutBody string
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != path {
+			t.Errorf("path = %s", r.URL.Path)
+			return
+		}
+		switch r.Method {
+		case http.MethodGet:
+			if stored == "" {
+				json.NewEncoder(w).Encode(map[string]string{"target": ""})
+				return
+			}
+			json.NewEncoder(w).Encode(map[string]any{
+				"target": stored, "set_by": "vicky@keymail.dev", "set_at": "2026-08-08T00:00:00Z",
+			})
+		case http.MethodPut:
+			b, _ := io.ReadAll(r.Body)
+			gotPutBody = strings.TrimSpace(string(b))
+			var req struct {
+				Target string `json:"target"`
+			}
+			json.Unmarshal(b, &req)
+			stored = req.Target
+			json.NewEncoder(w).Encode(map[string]string{"target": stored})
+		default:
+			t.Errorf("method = %s", r.Method)
+		}
+	}))
+	defer ts.Close()
+
+	loginTo(t, ts.URL, "vicky@keymail.dev")
+
+	buf := captureStdout(t)
+	runVersionTarget([]string{"-app", "titogo", "-account", apiTestAccount})
+	if out := buf.String(); !strings.Contains(out, "no version target set") {
+		t.Fatalf("unset target stdout = %q", out)
+	}
+
+	buf = captureStdout(t)
+	runVersionTarget([]string{"-app", "titogo", "-account", apiTestAccount, "0.5.0"})
+	if out := buf.String(); !strings.Contains(out, "version target 0.5.0") {
+		t.Fatalf("set stdout = %q", out)
+	}
+	if want := `{"target":"0.5.0"}`; gotPutBody != want {
+		t.Fatalf("PUT body = %q, want %q", gotPutBody, want)
+	}
+
+	buf = captureStdout(t)
+	runVersionTarget([]string{"-app", "titogo", "-account", apiTestAccount})
+	out := buf.String()
+	if !strings.Contains(out, "version target 0.5.0") {
+		t.Fatalf("get-after-set stdout = %q", out)
+	}
+	if !strings.Contains(out, "set by vicky@keymail.dev") {
+		t.Fatalf("get-after-set stdout = %q, want the provenance line", out)
+	}
+	checkNoRegistry()
+}
+
+// TestReleasesVerbAPIMode pins runReleases' API-mode wiring: one GET, the
+// server's row ORDER preserved verbatim (the console already sorts newest
+// first — re-sorting client-side would be a second opinion nobody asked
+// for), and every column rendered.
+func TestReleasesVerbAPIMode(t *testing.T) {
+	useTempCredentials(t)
+	clearDeploymentEnv(t)
+	checkNoRegistry := requireNoRegistryTouch(t)
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/cli/apps/"+apiTestAccount+"/titogo/releases" {
+			t.Errorf("path = %s", r.URL.Path)
+			return
+		}
+		json.NewEncoder(w).Encode(map[string]any{
+			"releases": []map[string]any{
+				{"version": "0.5.0-4", "kind": "binary", "built_at": "2026-08-08T10:00:00Z", "label": "and the sidebar", "tag": ""},
+				{"version": "0.5.0-3", "kind": "binary", "built_at": "2026-08-07T10:00:00Z", "label": "fixing modals", "tag": "0.5.0"},
+			},
+		})
+	}))
+	defer ts.Close()
+
+	loginTo(t, ts.URL, "vicky@keymail.dev")
+
+	buf := captureStdout(t)
+	runReleases([]string{"-app", "titogo", "-account", apiTestAccount})
+
+	out := buf.String()
+	lines := strings.Split(strings.TrimRight(out, "\n"), "\n")
+	if len(lines) < 4 {
+		t.Fatalf("stdout = %q, want a using line, a header and two rows", out)
+	}
+	if !strings.Contains(lines[1], "VERSION") || !strings.Contains(lines[1], "LABEL") || !strings.Contains(lines[1], "TAG") {
+		t.Fatalf("header = %q", lines[1])
+	}
+	if !strings.Contains(lines[2], "0.5.0-4") || !strings.Contains(lines[2], "and the sidebar") {
+		t.Fatalf("first row = %q, want the server's first row", lines[2])
+	}
+	if !strings.Contains(lines[3], "0.5.0-3") || !strings.HasSuffix(strings.TrimRight(lines[3], " "), "0.5.0") {
+		t.Fatalf("second row = %q, want the tagged row carrying its tag", lines[3])
+	}
+	checkNoRegistry()
+}
+
+// TestReleasesVerbAPIModeEmpty: an app with nothing shipped gets a sentence,
+// not a bare header — the empty table would otherwise read as a failure.
+func TestReleasesVerbAPIModeEmpty(t *testing.T) {
+	useTempCredentials(t)
+	clearDeploymentEnv(t)
+	checkNoRegistry := requireNoRegistryTouch(t)
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		json.NewEncoder(w).Encode(map[string]any{"releases": []map[string]any{}})
+	}))
+	defer ts.Close()
+
+	loginTo(t, ts.URL, "vicky@keymail.dev")
+
+	buf := captureStdout(t)
+	runReleases([]string{"-app", "titogo", "-account", apiTestAccount})
+	if out := buf.String(); !strings.Contains(out, "no releases yet") {
+		t.Fatalf("stdout = %q, want the empty-state line", out)
 	}
 	checkNoRegistry()
 }
@@ -1084,7 +1251,7 @@ func TestShipAPIStaticNamesSiteTarGz(t *testing.T) {
 
 	sess := newTestSession(ts.URL)
 	fs, acctRaw, acctIDRaw := newShipFlagSet(t, apiTestAccount, siteDir)
-	if err := runShipAPI(sess, apiAccount(acctRaw, acctIDRaw), fs, "titesite", "abc1234", "static", "", nil); err != nil {
+	if err := runShipAPI(sess, apiAccount(acctRaw, acctIDRaw), fs, "titesite", "abc1234", "static", "", "", "", nil); err != nil {
 		t.Fatalf("runShipAPI: %v", err)
 	}
 
@@ -1131,7 +1298,7 @@ func TestShipAPIStaticCleansUpTempFileOnServerError(t *testing.T) {
 
 	sess := newTestSession(ts.URL)
 	fs, acctRaw, acctIDRaw := newShipFlagSet(t, apiTestAccount, siteDir)
-	if err := runShipAPI(sess, apiAccount(acctRaw, acctIDRaw), fs, "titesite", "abc1234", "static", "", nil); err == nil {
+	if err := runShipAPI(sess, apiAccount(acctRaw, acctIDRaw), fs, "titesite", "abc1234", "static", "", "", "", nil); err == nil {
 		t.Fatal("runShipAPI against a failing server must error")
 	}
 
@@ -1197,7 +1364,7 @@ func TestShipAPIMultiFileGoodBasenames(t *testing.T) {
 
 	sess := newTestSession(ts.URL)
 	fs, acctRaw, acctIDRaw := newShipFlagSet(t, apiTestAccount, fileArm, fileAmd)
-	if err := runShipAPI(sess, apiAccount(acctRaw, acctIDRaw), fs, "titogo", "abc1234", "binary", "linux-arm64", nil); err != nil {
+	if err := runShipAPI(sess, apiAccount(acctRaw, acctIDRaw), fs, "titogo", "abc1234", "binary", "linux-arm64", "", "", nil); err != nil {
 		t.Fatalf("runShipAPI: %v", err)
 	}
 
@@ -1239,7 +1406,7 @@ func TestShipAPIMultiFileBadBasenameRefused(t *testing.T) {
 
 	sess := newTestSession(ts.URL)
 	fs, acctRaw, acctIDRaw := newShipFlagSet(t, apiTestAccount, fileGood, fileBad)
-	err := runShipAPI(sess, apiAccount(acctRaw, acctIDRaw), fs, "titogo", "abc1234", "binary", "linux-arm64", nil)
+	err := runShipAPI(sess, apiAccount(acctRaw, acctIDRaw), fs, "titogo", "abc1234", "binary", "linux-arm64", "", "", nil)
 	if err == nil {
 		t.Fatal("runShipAPI with a bad basename must error")
 	}
@@ -1274,7 +1441,7 @@ func TestShipAPIMissingArtifactRefusedBeforeDialing(t *testing.T) {
 
 	sess := newTestSession(ts.URL)
 	fs, acctRaw, acctIDRaw := newShipFlagSet(t, apiTestAccount, missing)
-	err := runShipAPI(sess, apiAccount(acctRaw, acctIDRaw), fs, "titogo", "abc1234", "binary", "linux-arm64", nil)
+	err := runShipAPI(sess, apiAccount(acctRaw, acctIDRaw), fs, "titogo", "abc1234", "binary", "linux-arm64", "", "", nil)
 	if err == nil {
 		t.Fatal("runShipAPI with a missing artifact path must error")
 	}

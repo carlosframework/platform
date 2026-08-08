@@ -32,7 +32,17 @@ func main() {
 	case "help", "-h", "--help":
 		usage(os.Stdout)
 	case "version":
-		fmt.Printf("carlos %s\n", version.Build)
+		// `carlos version` on its own is the build id and nothing else —
+		// unchanged, because every install script and support request in
+		// existence types it. `carlos version target ...` is the only string
+		// that dispatches anywhere new (release versioning spec, 2026-08-08):
+		// a sub-verb rather than a top-level `carlos target`, because what it
+		// sets IS the app's version, and it reads that way at the terminal.
+		if len(args) > 0 && args[0] == "target" {
+			runVersionTarget(args[1:])
+		} else {
+			fmt.Printf("carlos %s\n", version.Build)
+		}
 	case "edge":
 		edge.Run(args)
 	case "add":
@@ -49,6 +59,8 @@ func main() {
 		runPromote(args)
 	case "channels":
 		runChannels(args)
+	case "releases":
+		runReleases(args)
 	case "rollback":
 		runRollback(args)
 	case "ledger":
@@ -100,10 +112,15 @@ One binary, three roles. "carlos <command> -h" prints a command's own flags.
 Your apps — ship and run software on a CARLOS deployment
   auth            log in, see who this terminal is, log out
   apps            create | delete | restore an app name
-  ship            publish a release of an app
+  ship            publish a release of an app — -label and -notes name it,
+                   and -version is optional once a version target is set
   promote         move a version up the ladder: canary → edge → beta → stable
+                   (reaching stable cuts the release's semver tag)
   rollback        point a channel back at an earlier version
   channels        show what each of an app's channels is serving
+  releases        every version shipped, newest first, with labels and tags
+  version target  the semver ship counts iterations under: print it, or set
+                   it — "carlos version target -app <a> 0.5.0"
   env             plain per-app config vars: set | unset | list
   secrets         sealed per-app secrets: set | unset | list | genkey
   instances       an app's instances: enable | create | list | delete
