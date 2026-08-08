@@ -165,7 +165,6 @@ func RunAgent(args []string) {
 	go metricsLoop()
 	go configSyncLoop(reg, svc, dd)
 	go configGenLoop(reg, svc, dd)
-	go restartGenLoop(reg, svc, dd)
 	go socketAdvisoryLoop(reg, svc)
 
 	// The same serving loop as `carlos edge`, with the activator injected.
@@ -720,6 +719,7 @@ type fastDeps struct {
 	restart      func(string) error
 	passOpts     []release.PassOption      // fastPassOpts — every sweep pass carries all of them
 	fullPass     func(ctx context.Context) // reconcile → adopt → config sync, or a test hook
+	restartLeg   func(ctx context.Context) // the `carlos restart` check (issue #113), or a test hook
 	lastSerial   int64
 	seeded       bool
 	lastFull     time.Time
@@ -856,6 +856,13 @@ func (d *fastDeps) backoffFor(host string) time.Duration { return d.step[host] }
 //     is deferred by NOT recording the acted serial, so the next tick past
 //     the window re-fires. Read errors are tolerated silently (one log
 //     line per state change, never per tick).
+//     The restart leg (issue #113) rides that same move, AFTER the pass set:
+//     a bump can carry a promote and a restart request at once, and cycling
+//     processes before their new version and config land would cycle them onto
+//     the old ones. It is a separate call rather than a fourth leg inside
+//     fullPass because it is not release convergence — it restarts what is
+//     already correct — and because it must still run on a box with no
+//     CARLOS_SECRETS_KEY, which fullPass's config leg silently skips.
 //  2. Fast sweep: fastMembers, and only when non-empty one PassFilter over
 //     exactly those hosts — an empty sweep costs zero store reads. After
 //     the sweep, members still unstaged back off; staged members clear
@@ -883,6 +890,9 @@ func fastTick(ctx context.Context, d *fastDeps, now time.Time) {
 		d.serialBroken = false
 		if doc.Serial != d.lastSerial && now.Sub(d.lastFull) >= fastFullClamp {
 			d.fullPass(ctx)
+			if d.restartLeg != nil {
+				d.restartLeg(ctx)
+			}
 			d.lastSerial = doc.Serial
 			d.lastFull = now
 		}
@@ -951,6 +961,13 @@ func fastConvergeLoop(reg *registry.Registry, svc *activator.Service) {
 	// Built once, used by both pass shapes below — see fastPassOpts for the
 	// DO-NOT list and why the stage requester is per-loop, not per-tick.
 	opts := fastPassOpts(dd, stageRequester(dd), restart)
+	// The restart check's memory (issue #113), seeded ONCE here — one read per
+	// app at arming and never again except on a serial move, which is what
+	// keeps an idle box at exactly one serial GET per tick. See restartSeed for
+	// why the baseline cannot wait for the first request to establish itself.
+	restartCache := map[[2]string]string{}
+	restartSeed(ctx, reg, store, dd, restartCache)
+	restartBounce := bounceFn(svc)
 	d := &fastDeps{
 		reg: reg, store: store, pub: pub, optDir: optDir,
 		restart: restart, passOpts: opts,
@@ -970,6 +987,17 @@ func fastConvergeLoop(reg *registry.Registry, svc *activator.Service) {
 					log.Printf("agent: fast converge config sync: %v", err)
 				}
 			}
+		},
+		// The restart leg: this process's own children bounced here, everything
+		// unit-shaped relayed to a root pass. Deliberately NOT inside fullPass
+		// above — see fastTick's comment for both reasons.
+		restartLeg: func(ctx context.Context) {
+			routes, err := reg.List()
+			if err != nil {
+				log.Printf("agent: restart check: list routes: %v", err)
+				return
+			}
+			restartRequestLeg(ctx, routes, store, dd, restartBounce, restartCache)
 		},
 	}
 	log.Printf("agent: fast converge loop armed (2s + jitter: serial poll + canary/* + unstaged routes)")
@@ -1416,6 +1444,10 @@ func statusLoop(reg *registry.Registry) {
 			// carlos-adopt.path is a box whose unit-backed config silently
 			// waits for the hourly timer (issue #44).
 			ConfigPathRunning: configPathActive(),
+			// A third, for the restart trigger: an enabled-but-unstarted
+			// carlos-restart.path is a box where `carlos restart` answers
+			// "requested" and nothing cycles until the hourly pass (issue #113).
+			RestartPathRunning: restartPathActive(),
 			// ExpiredCanaries answers spec §5 for this box's own routes; see
 			// countExpiredCanaries and the canaryStore/canaryPub comment above.
 			ExpiredCanaries: countExpiredCanaries(ctx, routes, canaryStore, canaryPub, time.Now()),

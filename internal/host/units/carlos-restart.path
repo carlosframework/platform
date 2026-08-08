@@ -1,10 +1,10 @@
 # Member-requested process restarts (issue #113) — carlos-adopt.path's twin
 # for the third half the sandboxed agent cannot do itself. The agent's
-# restartGenLoop sees an app's restart generation move within seconds and
-# bounces its OWN exec children immediately, but it cannot restart a systemd
-# unit: not a carlos-app@ tenant, and not the bespoke unit an addr-backed route
-# names (issue #110's consoles). Touching /data/restart-requested relays that
-# to a root pass.
+# serial poll sees the console's bump within ~2s, compares the app's restart
+# generation, and bounces its OWN exec children immediately — but it cannot
+# restart a systemd unit: not a carlos-app@ tenant, and not the bespoke unit an
+# addr-backed route names (issue #110's consoles). Touching
+# /data/restart-requested relays that to a root pass.
 #
 # It starts carlos-restart.service — `carlos adopt -restart-only` —
 # deliberately NOT carlos-adopt.service or carlos-config-sync.service. A

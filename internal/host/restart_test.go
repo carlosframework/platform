@@ -7,7 +7,9 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
@@ -243,6 +245,91 @@ func TestBounceExecRoutesWithoutAnActivator(t *testing.T) {
 	}
 }
 
+// ---- the agent's leg, and what makes it run ----------------------------------
+
+// TestRestartRequestLegBouncesAndRelays: one serial move's worth of work — the
+// agent's own children cycled in-process, and one marker touched for the units
+// only root can reach.
+func TestRestartRequestLegBouncesAndRelays(t *testing.T) {
+	ctx, s := genKit(t)
+	dd := t.TempDir()
+	marker := filepath.Join(dd, restartRequestMarker)
+	routes := []registry.Route{
+		execRoute("exec.example.com", "bab", "eleven"),
+		unitRoute("unit.example.com", "bab", "eleven"),
+	}
+	var bounced []string
+	bounce := func(h string) bool { bounced = append(bounced, h); return true }
+	cache := map[[2]string]string{}
+
+	// Baseline (what restartSeed does at arming): silent, no marker.
+	askRestart(t, ctx, s, "bab", "eleven")
+	if asked := restartRequestLeg(ctx, routes, s, dd, bounce, cache); asked {
+		t.Fatal("the baselining leg asked for a root pass — first sight must be silent")
+	}
+	if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("marker written on a first sight (err %v)", err)
+	}
+
+	askRestart(t, ctx, s, "bab", "eleven")
+	if asked := restartRequestLeg(ctx, routes, s, dd, bounce, cache); !asked {
+		t.Fatal("a moved restart generation must ask for a root pass")
+	}
+	if !slices.Equal(bounced, []string{"exec.example.com"}) {
+		t.Fatalf("bounced %v, want the exec child only (the unit route is root's)", bounced)
+	}
+	if _, err := os.Stat(marker); err != nil {
+		t.Fatalf("no marker after a request: %v", err)
+	}
+
+	// And a leg with nothing moved neither bounces nor re-asks.
+	bounced = nil
+	if asked := restartRequestLeg(ctx, routes, s, dd, bounce, cache); asked {
+		t.Fatal("an unmoved generation asked for a root pass")
+	}
+	if len(bounced) != 0 {
+		t.Fatalf("bounced %v with nothing moved", bounced)
+	}
+}
+
+// TestFastTickRunsTheRestartLegOnASerialMove pins the wiring the redesign rests
+// on: the restart check rides the SERIAL, which is what keeps an idle box at
+// one GET per tick. A boot seed must not run it (that would cycle processes for
+// bumps that happened while the box was down), an unchanged serial must not run
+// it, and a real move must — once, after the pass set.
+func TestFastTickRunsTheRestartLegOnASerialMove(t *testing.T) {
+	env := newFastFixture(t)
+	var passes, legs int
+	d := env.deps(func() { passes++ })
+	d.restartLeg = func(context.Context) {
+		legs++
+		if legs > passes {
+			t.Errorf("the restart leg ran before/without the pass set (legs=%d passes=%d)", legs, passes)
+		}
+	}
+	now := time.Unix(1754640000, 0)
+	ctx := context.Background()
+
+	if err := release.BumpSerial(ctx, env.store, now); err != nil {
+		t.Fatalf("BumpSerial: %v", err)
+	}
+	fastTick(ctx, d, now) // first sight of a present serial: seed only
+	if legs != 0 {
+		t.Fatalf("boot seed ran the restart leg %d times, want 0", legs)
+	}
+	fastTick(ctx, d, now.Add(10*time.Second)) // unchanged
+	if legs != 0 {
+		t.Fatalf("unchanged serial ran the restart leg %d times, want 0", legs)
+	}
+	if err := release.BumpSerial(ctx, env.store, now); err != nil {
+		t.Fatalf("BumpSerial: %v", err)
+	}
+	fastTick(ctx, d, now.Add(20*time.Second))
+	if legs != 1 {
+		t.Fatalf("a serial move ran the restart leg %d times, want 1", legs)
+	}
+}
+
 // ---- the root pass -----------------------------------------------------------
 
 func marksOf(t *testing.T, path string) *restartMarks {
@@ -327,11 +414,12 @@ func TestRestartPassCyclesOnMovement(t *testing.T) {
 	}
 }
 
-// TestRestartPassActsOnAnAppsFirstEverRequest: under a KNOWN baseline, an app
-// with no mark at all is movement, not a first sight. It has to be: the object
-// only comes into existence when somebody asks, so treating "no mark yet" as
-// something to seed would drop the first `carlos restart` for every app,
-// forever.
+// TestRestartPassActsOnAnAppsFirstEverRequest: an app with no object yet is
+// recorded as ABSENT, and the object's later appearance is movement away from
+// that recorded value. Both halves matter — without the recorded absence, the
+// first `carlos restart` for every app is either dropped (if "no mark" seeds)
+// or joined by a spurious cycle of every other app in the same state (if "no
+// mark" dispatches).
 func TestRestartPassActsOnAnAppsFirstEverRequest(t *testing.T) {
 	ctx, s := genKit(t)
 	routes := []registry.Route{unitRoute("a.example.com", "bab", "eleven")}
@@ -339,14 +427,160 @@ func TestRestartPassActsOnAnAppsFirstEverRequest(t *testing.T) {
 	rec := &recordingRestart{}
 
 	restartPass(ctx, routes, s, path, rec.fn) // baseline: the app has no object at all
-	if m := marksOf(t, path); len(m.Apps) != 0 {
-		t.Fatalf("marks = %v, want no entry for an app with no restart generation", m.Apps)
+	if got := marksOf(t, path).Apps[restartMarkKey("bab", "eleven")]; got != restartAbsent {
+		t.Fatalf("mark = %q, want the recorded absent sentinel", got)
 	}
 
 	askRestart(t, ctx, s, "bab", "eleven")
 	restartPass(ctx, routes, s, path, rec.fn)
 	if !slices.Equal(rec.hosts, []string{"a.example.com"}) {
 		t.Fatalf("cycled %v, want the app's route on its first ever request", rec.hosts)
+	}
+}
+
+// TestRestartPassSeedsAnAppItHasNeverSeen is the storm fix (review, Critical).
+// A route added to this box for an app that was restarted somewhere else weeks
+// ago must be RECORDED, not cycled: this box owes nothing to a request it never
+// saw, and reading "no mark" as movement is what turned a registry that landed
+// after the marks file into a box that try-restarted its entire route table in
+// one pass.
+func TestRestartPassSeedsAnAppItHasNeverSeen(t *testing.T) {
+	ctx, s := genKit(t)
+	askRestart(t, ctx, s, "bab", "eleven")
+	askRestart(t, ctx, s, "bab", "titogo") // both restarted long ago, elsewhere
+	first := []registry.Route{unitRoute("a.example.com", "bab", "eleven")}
+	path := filepath.Join(t.TempDir(), "restart-marks.json")
+	rec := &recordingRestart{}
+	restartPass(ctx, first, s, path, rec.fn) // this box knows about eleven only
+
+	// titogo's route arrives now — a fresh instance, mid-provision until this
+	// moment. Its app's object has existed for weeks.
+	both := append(first, unitRoute("b.example.com", "bab", "titogo"))
+	restartPass(ctx, both, s, path, rec.fn)
+	if len(rec.hosts) != 0 {
+		t.Fatalf("a newly-seen app cycled %v, want nothing — this box never saw that request", rec.hosts)
+	}
+	if got, want := marksOf(t, path).Apps[restartMarkKey("bab", "titogo")], restartEtag(t, ctx, s, "bab", "titogo"); got != want {
+		t.Fatalf("mark = %q, want the seeded etag %q", got, want)
+	}
+	// And it is live from here: the NEXT request cycles it.
+	askRestart(t, ctx, s, "bab", "titogo")
+	restartPass(ctx, both, s, path, rec.fn)
+	if !slices.Equal(rec.hosts, []string{"b.example.com"}) {
+		t.Fatalf("cycled %v, want the newly-seeded app's route on the next real request", rec.hosts)
+	}
+}
+
+// TestRestartPassWithNoRoutesWritesNothing: a box whose registry has not landed
+// yet (fresh machine, /data restoring from litestream) must not be able to
+// record "I know about no apps" — that file is what makes every route it later
+// gains look like movement.
+func TestRestartPassWithNoRoutesWritesNothing(t *testing.T) {
+	ctx, s := genKit(t)
+	askRestart(t, ctx, s, "bab", "eleven")
+	path := filepath.Join(t.TempDir(), "restart-marks.json")
+	rec := &recordingRestart{}
+
+	restartPass(ctx, nil, s, path, rec.fn)
+	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("a pass with zero adoptable routes wrote %s (err %v) — it knows nothing and may claim nothing", path, err)
+	}
+	// The registry lands; the app is seeded, not cycled.
+	routes := []registry.Route{unitRoute("a.example.com", "bab", "eleven")}
+	restartPass(ctx, routes, s, path, rec.fn)
+	if len(rec.hosts) != 0 {
+		t.Fatalf("cycled %v after the registry landed, want a silent baseline", rec.hosts)
+	}
+}
+
+// TestRestartPassDefersABaselineWithReadErrors: a baseline that omits the apps
+// a transient 503 hid is a baseline that turns those apps into movement on the
+// next pass. Nothing is written until a pass can read every app.
+func TestRestartPassDefersABaselineWithReadErrors(t *testing.T) {
+	ctx, s := genKit(t)
+	askRestart(t, ctx, s, "bab", "eleven")
+	askRestart(t, ctx, s, "bab", "titogo")
+	routes := []registry.Route{
+		unitRoute("a.example.com", "bab", "eleven"),
+		unitRoute("b.example.com", "bab", "titogo"),
+	}
+	path := filepath.Join(t.TempDir(), "restart-marks.json")
+	rec := &recordingRestart{}
+
+	blip := &failingKeyStore{Store: s, failKey: release.RestartGenKey("bab", "eleven"), err: errors.New("503 slow down")}
+	restartPass(ctx, routes, blip, path, rec.fn)
+	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("a baselining pass with a read error wrote %s (err %v)", path, err)
+	}
+
+	// A clean pass baselines both, and cycles neither.
+	restartPass(ctx, routes, s, path, rec.fn)
+	if len(rec.hosts) != 0 {
+		t.Fatalf("the clean baselining pass cycled %v, want nothing", rec.hosts)
+	}
+	if m := marksOf(t, path); len(m.Apps) != 2 {
+		t.Fatalf("marks = %v, want both apps", m.Apps)
+	}
+}
+
+// TestRestartPassRefusesWithoutALock: no lock means either a concurrent root
+// pass or a /data this pass cannot write. Dispatching under the first
+// double-restarts one request; under the second it restarts hourly forever,
+// since the mark can never advance. Neither is allowed to happen.
+func TestRestartPassRefusesWithoutALock(t *testing.T) {
+	ctx, s := genKit(t)
+	askRestart(t, ctx, s, "bab", "eleven")
+	dir := t.TempDir()
+	path := filepath.Join(dir, "restart-marks.json")
+	routes := []registry.Route{unitRoute("a.example.com", "bab", "eleven")}
+	rec := &recordingRestart{}
+	restartPass(ctx, routes, s, path, rec.fn) // baseline, with a working lock
+
+	// A directory where the lock file needs to be: opening it fails (EISDIR),
+	// exactly as opening it would fail on a read-only or full /data.
+	if err := os.Remove(path + ".lock"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(path+".lock", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	askRestart(t, ctx, s, "bab", "eleven")
+	restartPass(ctx, routes, s, path, rec.fn)
+	if len(rec.hosts) != 0 {
+		t.Fatalf("cycled %v with no lock — an unrecordable restart repeats forever", rec.hosts)
+	}
+}
+
+// TestRestartPassSerializesConcurrentPasses: three root units can run this at
+// once (carlos-restart, carlos-stage, carlos-adopt). Under the lock, one
+// request produces ONE dispatch however many passes race for it.
+func TestRestartPassSerializesConcurrentPasses(t *testing.T) {
+	ctx, s := genKit(t)
+	askRestart(t, ctx, s, "bab", "eleven")
+	path := filepath.Join(t.TempDir(), "restart-marks.json")
+	routes := []registry.Route{unitRoute("a.example.com", "bab", "eleven")}
+	var mu sync.Mutex
+	var hosts []string
+	dispatch := func(h string) error {
+		mu.Lock()
+		defer mu.Unlock()
+		hosts = append(hosts, h)
+		return nil
+	}
+	restartPass(ctx, routes, s, path, dispatch) // baseline
+
+	askRestart(t, ctx, s, "bab", "eleven")
+	var wg sync.WaitGroup
+	for range 3 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			restartPass(ctx, routes, s, path, dispatch)
+		}()
+	}
+	wg.Wait()
+	if len(hosts) != 1 {
+		t.Fatalf("three concurrent passes dispatched %v, want exactly one — the flock is what makes a request singular", hosts)
 	}
 }
 
@@ -398,22 +632,24 @@ func TestRestartPassUnreadableMarksReBaseline(t *testing.T) {
 
 // ---- the handover between the two halves -------------------------------------
 
-// TestSeedRestartMarksIsCreateOnly: the agent writes the baseline within
-// seconds of starting so a request made before the root pass has ever run is
-// not silently dropped — but it must never overwrite a mark the root pass has
-// already advanced, or a served request would be served again.
+// TestSeedRestartMarksIsCreateOnly: the agent writes the baseline as it arms,
+// so a request made before the root pass has ever run is not silently dropped
+// — but it must never overwrite a mark the root pass has already advanced, or
+// a served request would be served again. Absent sightings ARE recorded: that
+// sentinel is what makes an app's first ever request movement.
 func TestSeedRestartMarksIsCreateOnly(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "restart-marks.json")
 	cache := map[[2]string]string{
 		{"bab", "eleven"}: "etag-1",
-		{"bab", "titogo"}: genAbsent, // never asked for: nothing to baseline
+		{"bab", "titogo"}: genAbsent, // seen, and it has no object
 	}
 	if err := seedRestartMarks(path, cache); err != nil {
 		t.Fatalf("seed: %v", err)
 	}
 	m := marksOf(t, path)
-	if len(m.Apps) != 1 || m.Apps[restartMarkKey("bab", "eleven")] != "etag-1" {
-		t.Fatalf("seeded marks = %v, want only the app that has an object", m.Apps)
+	if m.Apps[restartMarkKey("bab", "eleven")] != "etag-1" ||
+		m.Apps[restartMarkKey("bab", "titogo")] != restartAbsent {
+		t.Fatalf("seeded marks = %v, want the etag and the recorded absence", m.Apps)
 	}
 
 	cache[[2]string{"bab", "eleven"}] = "etag-2"
@@ -422,6 +658,20 @@ func TestSeedRestartMarksIsCreateOnly(t *testing.T) {
 	}
 	if got := marksOf(t, path).Apps[restartMarkKey("bab", "eleven")]; got != "etag-1" {
 		t.Fatalf("mark = %q after a second seed, want the original %q — seeding must never overwrite", got, "etag-1")
+	}
+}
+
+// TestSeedRestartMarksRefusesAnEmptyBaseline: a sweep that saw nothing is most
+// often a box whose registry has not landed yet. A file claiming "this box
+// knows about no apps" is exactly what makes the root pass treat every route
+// the box later gains as movement.
+func TestSeedRestartMarksRefusesAnEmptyBaseline(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "restart-marks.json")
+	if err := seedRestartMarks(path, map[[2]string]string{}); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("an empty sweep wrote %s (err %v), want no file at all", path, err)
 	}
 }
 
