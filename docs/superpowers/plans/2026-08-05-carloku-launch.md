@@ -2,7 +2,7 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** carloku.com serves the Carloku (hosted platform) landing page, dashboard.carloku.com serves the console, the old URLs point forward, and nothing a CLI user has today breaks.
+**Goal:** carloku.com serves the Carloku (hosted platform) landing page, console.carloku.com serves the console, the old URLs point forward, and nothing a CLI user has today breaks.
 
 **Architecture:** New static-site repo (`carlosframework/carloku`) shipped bucket-mode as a CARLOS app on flagship; console gains a second hostname via a mirrored route and a `CONSOLE_ORIGIN` flip (Keymail is registration-free — client_id *is* the origin); platform-repo change is one constant + text. Infra cuts over **before** the code change merges, because `defaultConsole` must never reach a CLI release ahead of the hostname serving.
 
@@ -38,7 +38,7 @@
 - Copy: `LICENSE` from `~/github.com/carlosframework/website/LICENSE`
 
 **Interfaces:**
-- Produces: a repo whose `git archive` export is the app content Task 3 ships as app **`carloku`**. Links out to `https://dashboard.carloku.com` and `https://carlosframework.com` only.
+- Produces: a repo whose `git archive` export is the app content Task 3 ships as app **`carloku`**. Links out to `https://console.carloku.com` and `https://carlosframework.com` only.
 
 - [ ] **Step 1: Create the repo locally**
 
@@ -131,7 +131,7 @@ cp ~/github.com/carlosframework/website/LICENSE .
   your app into an immutable release with an instant canary URL; one more promotes the
   same bytes to production. Idle apps hibernate and wake on the next request.</p>
   <div class="cta">
-    <a class="primary" href="https://dashboard.carloku.com">Open the dashboard</a>
+    <a class="primary" href="https://console.carloku.com">Open the dashboard</a>
     <a class="secondary" href="https://carlosframework.com">About CARLOS →</a>
   </div>
 </header>
@@ -183,7 +183,7 @@ cp ~/github.com/carlosframework/website/LICENSE .
 # 🤖 CLAUDE.md
 
 The marketing site for **Carloku** — the hosted CARLOS platform
-(dashboard.carloku.com). Brand boundary: Carloku is the *hosted platform*
+(console.carloku.com). Brand boundary: Carloku is the *hosted platform*
 brand; CARLOS is the framework/CLI/console name. Never rename CARLOS things
 to Carloku here.
 
@@ -230,7 +230,7 @@ gh repo create carlosframework/carloku --public --source . --push
 ### Task 2: DNS records **[operator]**
 
 **Interfaces:**
-- Consumes: nothing. Produces: `carloku.com`, `www.carloku.com`, `dashboard.carloku.com` A records → flagship, prerequisite for Tasks 3–5 (autocert can't mint until DNS resolves to the box).
+- Consumes: nothing. Produces: `carloku.com`, `www.carloku.com`, `console.carloku.com` A records → flagship, prerequisite for Tasks 3–5 (autocert can't mint until DNS resolves to the box).
 
 - [ ] **Step 1: Confirm the flagship IP and the DNSimple account**
 
@@ -243,11 +243,11 @@ In DNSimple, confirm carloku.com is in account **74881** (Paul's — same as onc
 |---|---|---|---|
 | (apex) | A | 99.81.104.219 | default |
 | www | A | 99.81.104.219 | default |
-| dashboard | A | 99.81.104.219 | default |
+| console | A | 99.81.104.219 | default |
 
 - [ ] **Step 3: Verify against the authoritative server, not the local cache**
 
-Run: `for h in carloku.com www.carloku.com dashboard.carloku.com; do dig @ns1.dnsimple-edge.com +short A $h; done`
+Run: `for h in carloku.com www.carloku.com console.carloku.com; do dig @ns1.dnsimple-edge.com +short A $h; done`
 Expected: three lines of `99.81.104.219`. (Local-resolver staleness burned the www.carlosframework.com flip — always verify authoritatively.)
 
 ### Task 3: Ship + promote the `carloku` app **[operator]**
@@ -308,26 +308,26 @@ If `carlos route` doesn't print a route's full flags, fall back to the registry 
 ```
 (Every flag value comes from the `carlosframework.com` route read in Step 2 — only host and app name differ.)
 
-- [ ] **Step 4: Add the dashboard route the way www was added for the apex**
+- [ ] **Step 4: Add the console route the way www was added for the apex**
 
-Mirror the console's route (`platform.carlosframework.com`) with only the host changed, pointing at the SAME upstream socket/addr — do NOT let a unit-backed default spawn a second console unit (`carlos-app@dashboard.carloku.com`). If the console route is unit-backed, pass its existing socket explicitly:
+Mirror the console's route (`platform.carlosframework.com`) with only the host changed, pointing at the SAME upstream socket/addr — do NOT let a unit-backed default spawn a second console unit (`carlos-app@console.carloku.com`). If the console route is unit-backed, pass its existing socket explicitly:
 ```bash
-/opt/carlos/carlos add dashboard.carloku.com -app console -account <acct> -kind <kind> -channel <channel> -socket <exact-socket-from-console-route>
+/opt/carlos/carlos add console.carloku.com -app console -account <acct> -kind <kind> -channel <channel> -socket <exact-socket-from-console-route>
 ```
-Sanity: `systemctl list-units 'carlos-app@*'` afterwards must NOT show a new `carlos-app@dashboard.carloku.com` unit.
+Sanity: `systemctl list-units 'carlos-app@*'` afterwards must NOT show a new `carlos-app@console.carloku.com` unit.
 
 - [ ] **Step 5: Trigger cert mints and verify serving (from your machine, not the box)**
 
 ```bash
 for h in carloku.com www.carloku.com; do curl -sSI "https://$h/" | head -3; done
-curl -sSI https://dashboard.carloku.com/ | head -3
+curl -sSI https://console.carloku.com/ | head -3
 ```
-Expected: `HTTP/2 200` (or the console's normal landing response for dashboard) with valid LE certs. First request may take a few seconds while autocert mints.
+Expected: `HTTP/2 200` (or the console's normal landing response for console.carloku.com) with valid LE certs. First request may take a few seconds while autocert mints.
 
 ### Task 5: Console origin cutover **[operator]**
 
 **Interfaces:**
-- Consumes: Task 4 (dashboard route serving). Produces: console whose OAuth client_id/redirect URIs are `https://dashboard.carloku.com`. No Keymail-side step exists — client_id IS the origin (keymail docs/apps.md); expect a fresh consent screen per user on first sign-in at the new origin.
+- Consumes: Task 4 (console route serving). Produces: console whose OAuth client_id/redirect URIs are `https://console.carloku.com`. No Keymail-side step exists — client_id IS the origin (keymail docs/apps.md); expect a fresh consent screen per user on first sign-in at the new origin.
 
 - [ ] **Step 1: Find where CONSOLE_ORIGIN is set today**
 
@@ -336,12 +336,12 @@ Prefer the appconfig path (fast convergence, ~2s): `carlos env list -app console
 - [ ] **Step 2a: Flip via appconfig**
 
 ```bash
-carlos env set -app console CONSOLE_ORIGIN=https://dashboard.carloku.com
+carlos env set -app console CONSOLE_ORIGIN=https://console.carloku.com
 ```
 
 - [ ] **Step 2b: (only if not appconfig-managed) Edit the unit env file on the box**
 
-Edit the environment file found in Step 1, replacing the CONSOLE_ORIGIN value with `https://dashboard.carloku.com`.
+Edit the environment file found in Step 1, replacing the CONSOLE_ORIGIN value with `https://console.carloku.com`.
 
 - [ ] **Step 3: Restart the console (env is read at process start; adopt never restarts)**
 
@@ -352,9 +352,9 @@ sudo systemctl restart 'carlos-app@platform.carlosframework.com'
 - [ ] **Step 4: Verify the flip took, on the process that's actually running**
 
 ```bash
-curl -sSI https://dashboard.carloku.com/ | head -3          # console responds on new host
+curl -sSI https://console.carloku.com/ | head -3          # console responds on new host
 # Start a sign-in from the new host; the Keymail authorize URL must carry:
-#   client_id=https%3A%2F%2Fdashboard.carloku.com
+#   client_id=https%3A%2F%2Fconsole.carloku.com
 # and redirect_uri on the same origin. Then confirm the OLD host still
 # answers API traffic (Task 8 does the full CLI round-trip).
 ```
@@ -367,12 +367,12 @@ Rollback if wrong: set the old value back, restart — old-hostname API access w
 - Leave alone: `internal/caps/converge_test.go:1243` and `cli.go:317` — those spell the *route host*, which continues to exist in production; and everything under `docs/superpowers/` (history).
 
 **Interfaces:**
-- Produces: `defaultConsole = "https://dashboard.carloku.com"` (config.go) — the built-in `carlos auth login` fallback. **Merge only after Task 5 is verified**; the next CLI release (brew tap) inherits this default.
+- Produces: `defaultConsole = "https://console.carloku.com"` (config.go) — the built-in `carlos auth login` fallback. **Merge only after Task 5 is verified**; the next CLI release (brew tap) inherits this default.
 
 - [ ] **Step 1: Replace the hostname in exactly the files above**
 
 ```bash
-sed -i 's|platform\.carlosframework\.com|dashboard.carloku.com|g' \
+sed -i 's|platform\.carlosframework\.com|console.carloku.com|g' \
   config.go auth.go auth_test.go README.md cmd/console/main.go \
   internal/console/store.go internal/console/keymail_test.go
 ```
@@ -389,7 +389,7 @@ Run: `GOCACHE=/tmp/claude-1001/gocache GOFLAGS=-mod=mod GOPROXY=off go build ./.
 - [ ] **Step 4: Commit**
 
 ```bash
-git add -A && git commit -m "console hostname: dashboard.carloku.com is the default and documented origin
+git add -A && git commit -m "console hostname: console.carloku.com is the default and documented origin
 
 The route platform.carlosframework.com stays live for existing CLI configs;
 route-host examples and fixtures that name it are deliberately unchanged."
@@ -476,14 +476,14 @@ Merge the Task 7 PR, then re-run the website's own bucket-mode ship/promote reci
 ```bash
 # TLS + serving, bypassing local DNS cache:
 IP=99.81.104.219
-for h in carloku.com www.carloku.com dashboard.carloku.com; do
+for h in carloku.com www.carloku.com console.carloku.com; do
   curl -sSI --resolve "$h:443:$IP" "https://$h/" | head -2
 done
 # Old marketing URL forwards:
 curl -s https://carlosframework.com/platform/ | grep -c "carloku.com"   # expect >= 2
 ```
-- Browser: sign in at https://dashboard.carloku.com (expect ONE fresh Keymail consent for the new origin), then perform one step-up-gated action (e.g. view/approve a device grant) to prove `/auth/stepup/callback` works on the new origin.
-- CLI, new origin: `carlos auth login -console https://dashboard.carloku.com` then `carlos apps list`.
+- Browser: sign in at https://console.carloku.com (expect ONE fresh Keymail consent for the new origin), then perform one step-up-gated action (e.g. view/approve a device grant) to prove `/auth/stepup/callback` works on the new origin.
+- CLI, new origin: `carlos auth login -console https://console.carloku.com` then `carlos apps list`.
 - CLI, old origin (must still work — this is the whole point of keeping the route): a pre-existing login against `https://platform.carlosframework.com` runs `carlos apps list` successfully.
 
 - [ ] **Step 4: Batch bookkeeping (standing rules)**

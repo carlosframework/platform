@@ -303,7 +303,7 @@ func testSigningKey(t *testing.T) *ecdsa.PrivateKey {
 // ---- tests ------------------------------------------------------------------
 
 func TestAuthorizeURL(t *testing.T) {
-	km := NewKeymail("https://keymail.dev/", "https://dashboard.carloku.com")
+	km := NewKeymail("https://keymail.dev/", "https://console.carloku.com")
 	km.SetSigningKey(testSigningKey(t))
 	u, err := url.Parse(km.AuthorizeURL("state123", "chal456"))
 	if err != nil {
@@ -314,8 +314,8 @@ func TestAuthorizeURL(t *testing.T) {
 	}
 	q := u.Query()
 	for k, want := range map[string]string{
-		"client_id":             "https://dashboard.carloku.com",
-		"redirect_uri":          "https://dashboard.carloku.com/auth/callback",
+		"client_id":             "https://console.carloku.com",
+		"redirect_uri":          "https://console.carloku.com/auth/callback",
 		"scope":                 "identify send",
 		"state":                 "state123",
 		"code_challenge":        "chal456",
@@ -328,7 +328,7 @@ func TestAuthorizeURL(t *testing.T) {
 }
 
 func TestAuthorizeURLScopeWithoutKey(t *testing.T) {
-	km := NewKeymail("https://keymail.dev", "https://dashboard.carloku.com")
+	km := NewKeymail("https://keymail.dev", "https://console.carloku.com")
 	u, _ := url.Parse(km.AuthorizeURL("s", "c"))
 	if got := u.Query().Get("scope"); got != "identify" {
 		t.Fatalf("scope without signing key = %q, want identify", got)
@@ -337,7 +337,7 @@ func TestAuthorizeURLScopeWithoutKey(t *testing.T) {
 
 func TestExchangeRoundTrip(t *testing.T) {
 	fk := newFakeKeymail(t, "paul@keymail.dev")
-	km := NewKeymail(fk.srv.URL, "https://dashboard.carloku.com")
+	km := NewKeymail(fk.srv.URL, "https://console.carloku.com")
 	km.SetSigningKey(testSigningKey(t))
 
 	verifier, err := NewVerifier()
@@ -366,7 +366,7 @@ func TestExchangeRoundTrip(t *testing.T) {
 
 func TestExchangePKCEMismatch(t *testing.T) {
 	fk := newFakeKeymail(t, "paul@keymail.dev")
-	km := NewKeymail(fk.srv.URL, "https://dashboard.carloku.com")
+	km := NewKeymail(fk.srv.URL, "https://console.carloku.com")
 	km.SetSigningKey(testSigningKey(t))
 	fk.challenge = ChallengeS256("the-real-verifier")
 	fk.expectCode = "code-1"
@@ -378,7 +378,7 @@ func TestExchangePKCEMismatch(t *testing.T) {
 
 func TestExchangeBadCode(t *testing.T) {
 	fk := newFakeKeymail(t, "paul@keymail.dev")
-	km := NewKeymail(fk.srv.URL, "https://dashboard.carloku.com")
+	km := NewKeymail(fk.srv.URL, "https://console.carloku.com")
 	km.SetSigningKey(testSigningKey(t))
 	fk.expectCode = "code-1"
 	_, _, err := km.Exchange(context.Background(), "guessed", "v")
@@ -389,7 +389,7 @@ func TestExchangeBadCode(t *testing.T) {
 
 func TestRevoke(t *testing.T) {
 	fk := newFakeKeymail(t, "paul@keymail.dev")
-	km := NewKeymail(fk.srv.URL, "https://dashboard.carloku.com")
+	km := NewKeymail(fk.srv.URL, "https://console.carloku.com")
 	if err := km.Revoke(context.Background(), "user.tok"); err != nil {
 		t.Fatal(err)
 	}
@@ -450,7 +450,7 @@ func TestSendAppRevokedGrant(t *testing.T) {
 }
 
 func TestSendAppWithoutKey(t *testing.T) {
-	km := NewKeymail("https://keymail.dev", "https://dashboard.carloku.com")
+	km := NewKeymail("https://keymail.dev", "https://console.carloku.com")
 	if _, err := km.SendApp(context.Background(), "tok", "paul@keymail.dev", "s", "b"); err == nil {
 		t.Fatal("SendApp without a signing key should refuse")
 	}

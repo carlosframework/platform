@@ -6,7 +6,7 @@
 ## What and why
 
 Paul registered **carloku.com**. It becomes the brand and home of the *hosted
-platform*: marketing at `carloku.com`, console at `dashboard.carloku.com`.
+platform*: marketing at `carloku.com`, console at `console.carloku.com`.
 
 The brand boundary is Heroku-shaped: **Carloku is the hosted platform brand;
 CARLOS stays the name of the technology.** The framework, the `carlos` CLI,
@@ -26,7 +26,7 @@ Carloku comes later (out of scope).
   `carloku.com` and `www.carloku.com` as custom domains. The site selling the
   platform runs on the platform.
 - **v1 is a single landing page**: what Carloku is, the ship→promote flow,
-  CTA to `dashboard.carloku.com` and to the CARLOS framework docs at
+  CTA to `console.carloku.com` and to the CARLOS framework docs at
   carlosframework.com. No pricing page, no docs stub.
 - Page design happens at implementation time (frontend design pass), not in
   this spec.
@@ -35,7 +35,10 @@ Carloku comes later (out of scope).
 
 - carloku.com is already on DNSimple (verified: `dnsimple-edge` nameservers),
   same provider as carlosframework.com.
-- Records: `carloku.com` apex + `www` → flagship; `dashboard` → flagship.
+- Records: `carloku.com` apex + `www` → flagship; `console` → flagship.
+  `dashboard` also → flagship (2026-08-08: kept resolvable so the console
+  can serve it a permanent redirect — see §3 — not as a second serving
+  hostname).
 - Certs need no DNSimple involvement: these are single hostnames, and the
   edge mints per-host Let's Encrypt certs via autocert with the route table
   as HostPolicy (`internal/edge/edge.go`) — a cert is requested automatically
@@ -44,7 +47,12 @@ Carloku comes later (out of scope).
 - **Open item for the plan:** confirm carloku.com landed in DNSimple account
   74881 (Paul's), not another account.
 
-## 3. Console cutover — dashboard.carloku.com
+## 3. Console cutover — console.carloku.com
+
+2026-08-08: canonical host is console.carloku.com — matches the product's
+own "console" vocabulary (CARLOS_CONSOLE, the console binary, the docs);
+dashboard.carloku.com becomes a permanent redirect served by the console
+itself (CONSOLE_REDIRECT_HOSTS).
 
 The console has **no native WebAuthn** — sign-in and step-up are both fresh
 Keymail authentications (`internal/console/stepup.go`), so passkeys are bound
@@ -64,8 +72,8 @@ bearer tokens work on any hostname routed to the console. So the cutover is:
    same-origin with it (keymail `docs/apps.md`). Flipping `CONSOLE_ORIGIN`
    is self-registering; users may see a fresh consent screen for the new
    origin on first sign-in, which is expected.
-2. **Cert + route** for `dashboard.carloku.com` → console app on flagship.
-3. **Flip `CONSOLE_ORIGIN=https://dashboard.carloku.com`** and restart the
+2. **Cert + route** for `console.carloku.com` → console app on flagship.
+3. **Flip `CONSOLE_ORIGIN=https://console.carloku.com`** and restart the
    console (long-running unit — adopt does not restart it; promote → adopt →
    restart order applies).
 4. **Keep `platform.carlosframework.com` routed to the same console.** CLI
@@ -77,7 +85,7 @@ bearer tokens work on any hostname routed to the console. So the cutover is:
 ## 4. Code changes in this repo
 
 - One functional constant: `config.go` `defaultConsole` becomes
-  `https://dashboard.carloku.com` — the built-in fallback for a `carlos auth
+  `https://console.carloku.com` — the built-in fallback for a `carlos auth
   login` with no config. This must not reach a CLI release before the new
   hostname serves, so the infra cutover lands first and the code change
   merges after it is verified.
@@ -122,8 +130,8 @@ Original decision (301 to carloku.com) reversed by Paul: the page STAYS.
   textual changes (all 14 packages).
 - Live, with the binary actually deployed (not a stale one):
   - TLS handshake on `carloku.com`, `www.carloku.com`,
-    `dashboard.carloku.com`.
-  - Browser login on `dashboard.carloku.com` including one step-up action.
+    `console.carloku.com`.
+  - Browser login on `console.carloku.com` including one step-up action.
   - `carlos` CLI round-trip against **both** console hostnames.
   - `https://carlosframework.com/platform` still serves the open-source
     platform page (200) and contains the carloku.com hosted pointer.

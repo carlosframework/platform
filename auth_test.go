@@ -41,7 +41,7 @@ func TestCredentialsRoundTripAndPermissions(t *testing.T) {
 	}
 
 	now := time.Now().UTC().Truncate(time.Second)
-	f.put(credential{Console: "https://dashboard.carloku.com", Address: "paul@keymail.dev",
+	f.put(credential{Console: "https://console.carloku.com", Address: "paul@keymail.dev",
 		Token: "tok-flagship", CreatedAt: now, ExpiresAt: now.Add(time.Hour)})
 	f.put(credential{Console: "https://console.example.org", Address: "paul@self.host",
 		Token: "tok-self", CreatedAt: now, ExpiresAt: now.Add(time.Hour)})
@@ -75,12 +75,12 @@ func TestCredentialsRoundTripAndPermissions(t *testing.T) {
 	}
 	// One entry per console origin: a laptop talks to the flagship AND a
 	// self-hosted deployment, and re-logging in replaces only the one.
-	back.put(credential{Console: "https://dashboard.carloku.com/", Address: "paul@keymail.dev",
+	back.put(credential{Console: "https://console.carloku.com/", Address: "paul@keymail.dev",
 		Token: "tok-flagship-2", CreatedAt: now, ExpiresAt: now.Add(time.Hour)})
 	if len(back.Credentials) != 2 {
 		t.Fatalf("re-login added an entry: %d, want 2", len(back.Credentials))
 	}
-	if c := back.find("https://dashboard.carloku.com"); c == nil || c.Token != "tok-flagship-2" {
+	if c := back.find("https://console.carloku.com"); c == nil || c.Token != "tok-flagship-2" {
 		t.Fatalf("find after re-login = %+v, want the new token", c)
 	}
 	if c := back.find("https://console.example.org"); c == nil || c.Token != "tok-self" {
@@ -129,24 +129,24 @@ func TestCredentialSelection(t *testing.T) {
 
 func TestNormalizeConsole(t *testing.T) {
 	for in, want := range map[string]string{
-		"https://dashboard.carloku.com/":  "https://dashboard.carloku.com",
-		"https://dashboard.carloku.com":   "https://dashboard.carloku.com",
-		"http://127.0.0.1:8090/":          "http://127.0.0.1:8090",
-		" https://dashboard.carloku.com ": "https://dashboard.carloku.com",
+		"https://console.carloku.com/":  "https://console.carloku.com",
+		"https://console.carloku.com":   "https://console.carloku.com",
+		"http://127.0.0.1:8090/":        "http://127.0.0.1:8090",
+		" https://console.carloku.com ": "https://console.carloku.com",
 	} {
 		got, err := normalizeConsole(in)
 		if err != nil || got != want {
 			t.Errorf("normalizeConsole(%q) = %q %v, want %q", in, got, err, want)
 		}
 	}
-	for _, bad := range []string{"", "dashboard.carloku.com", "ftp://x", "https://"} {
+	for _, bad := range []string{"", "console.carloku.com", "ftp://x", "https://"} {
 		if got, err := normalizeConsole(bad); err == nil {
 			t.Errorf("normalizeConsole(%q) = %q, want an error", bad, got)
 		}
 	}
 	// http is for a console on this machine and nowhere else: over the network
 	// it posts a 90-day bearer token in clear text.
-	for _, bad := range []string{"http://dashboard.carloku.com", "http://192.168.1.4:8090"} {
+	for _, bad := range []string{"http://console.carloku.com", "http://192.168.1.4:8090"} {
 		if got, err := normalizeConsole(bad); err == nil {
 			t.Errorf("normalizeConsole(%q) = %q, want a refusal — http off-box", bad, got)
 		}

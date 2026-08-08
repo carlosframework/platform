@@ -1,5 +1,5 @@
 // Command console is the CARLOS platform console — the app behind
-// https://dashboard.carloku.com. Sign up / sign in with Keymail, see your
+// https://console.carloku.com. Sign up / sign in with Keymail, see your
 // apps and their live platform state; with a signing key configured,
 // promote, roll back, and run canaries from the browser. Registry access
 // stays read-only; the only platform state the console writes is signed
@@ -27,7 +27,7 @@
 //
 // serve reads: CONSOLE_ADDR (default 127.0.0.1:8090), CONSOLE_DB (default
 // /data/console/console.db), CONSOLE_ORIGIN (required, e.g.
-// https://dashboard.carloku.com), CONSOLE_KEYMAIL (default
+// https://console.carloku.com), CONSOLE_KEYMAIL (default
 // https://keymail.dev), CARLOS_REGISTRY (default /data/registry.db),
 // CARLOS_DEPLOYMENT_BUCKET or CARLOS_DEPLOYMENT_DIR, CARLOS_RELEASE_PUBKEY,
 // and optionally CARLOS_RELEASE_KEY (enables promote/rollback from the
@@ -191,7 +191,7 @@ func migrateApp(args []string) {
 func serve() {
 	origin := strings.TrimSuffix(os.Getenv("CONSOLE_ORIGIN"), "/")
 	if origin == "" {
-		log.Fatal("set CONSOLE_ORIGIN (e.g. https://dashboard.carloku.com)")
+		log.Fatal("set CONSOLE_ORIGIN (e.g. https://console.carloku.com)")
 	}
 	pub, err := release.ParsePublicKey(os.Getenv("CARLOS_RELEASE_PUBKEY"), "CARLOS_RELEASE_PUBKEY")
 	if err != nil {
