@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/carlosframework/platform/internal/cgroup"
 	"github.com/carlosframework/platform/internal/metrics"
 )
 
@@ -163,4 +164,38 @@ func readUnitRaw(unitPath string) unitRaw {
 	}
 
 	return raw
+}
+
+// listExecCgroups lists the per-host exec-child cgroups under the agent's
+// delegated subtree — the third scan root, alongside listCarlosUnits' two
+// levels. An empty root (no delegation armed) or a read failure -> nil. The
+// agent's own supervise leaf fails IsExecName and is skipped: that process
+// is already reported as carlos-edge.service. A dir whose cgroup.procs is
+// empty or unreadable is skipped too: a failed seed or an aborted wake
+// leaves the dir behind (until a later exit's rmdir or the next agent
+// start's sweep), and reporting it would render a host whose wake FAILED
+// as a live instance at zero — absence is the data, never a guessed zero.
+// readUnitRaw reads the included dirs unchanged — same cgroup v2 files,
+// same fail-toward-nil fields.
+func listExecCgroups(root string) []unitCgroup {
+	if root == "" {
+		return nil
+	}
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		return nil
+	}
+	var units []unitCgroup
+	for _, entry := range entries {
+		if !entry.IsDir() || !cgroup.IsExecName(entry.Name()) {
+			continue
+		}
+		dir := filepath.Join(root, entry.Name())
+		procs, err := os.ReadFile(filepath.Join(dir, "cgroup.procs"))
+		if err != nil || len(strings.TrimSpace(string(procs))) == 0 {
+			continue
+		}
+		units = append(units, unitCgroup{name: entry.Name(), dir: dir})
+	}
+	return units
 }

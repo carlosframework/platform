@@ -618,13 +618,13 @@ func httpPostWebhook(url string, body []byte) error {
 // metrics_probes.go and probes.go — the production seam metricsLoop uses,
 // never called from a test (host_test.go's convention: tests inject
 // fixtures, never touch /proc or a syscall).
-func realSampleProbes() sampleProbes {
+func realSampleProbes(execRoot string) sampleProbes {
 	return sampleProbes{
 		procStat: readProcStat,
 		loadavg:  readLoadAvg,
 		memFrac:  readMemFrac,
 		diskFrac: readDiskFrac,
-		units:    realUnitReadings,
+		units:    func() map[string]unitRaw { return realUnitReadings(execRoot) },
 		now:      time.Now,
 	}
 }
@@ -633,10 +633,13 @@ func realSampleProbes() sampleProbes {
 // each one's cgroup usage — the production units func sampleProbes.units
 // wraps. Keyed by UNIT NAME (what the console matches against), read from the
 // unit's own cgroup DIRECTORY (which for a tenant instance is a level down;
-// see listCarlosUnits).
-func realUnitReadings() map[string]unitRaw {
+// see listCarlosUnits) — plus, when delegation is armed, the per-host
+// exec-child cgroups under execRoot (keyed carlos-exec@<host>; see
+// listExecCgroups).
+func realUnitReadings(execRoot string) map[string]unitRaw {
 	units := listCarlosUnits(cgroupSliceDir)
-	if units == nil {
+	units = append(units, listExecCgroups(execRoot)...)
+	if len(units) == 0 {
 		return nil
 	}
 	out := make(map[string]unitRaw, len(units))
@@ -699,7 +702,7 @@ func loadAlertState(path, box string) metrics.AlertState {
 // uses. Flush runs every 5th tick (5 minutes at the 60s tick cadence);
 // alertTick runs every tick, since a threshold breach deserves faster
 // detection than a metrics flush does.
-func metricsLoop() {
+func metricsLoop(execRoot string) {
 	// This loop is always on and shares a process with the agent that serves
 	// this box's traffic, so a panic in it — an unreadable cgroup shape, a
 	// nil no one expected — must not take the box down with it. Monitoring
@@ -732,7 +735,7 @@ func metricsLoop() {
 	log.Printf("agent: metrics loop armed (60s ticks, 5min flush), publishing to bucket %s", bucket)
 
 	sm := &sampler{}
-	probes := realSampleProbes()
+	probes := realSampleProbes(execRoot)
 	tick := 0
 	for {
 		time.Sleep(60 * time.Second)
