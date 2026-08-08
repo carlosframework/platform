@@ -68,6 +68,67 @@ func TestFilterChannelHosts(t *testing.T) {
 	}
 }
 
+// TestStaticDeployHosts pins the no-instance refusal (issue #112): a static
+// site has no instance records to resolve a host from, so -host is required —
+// and required BEFORE ship and promote run, since afterwards the only honest
+// report left is "promoted, nothing to watch".
+func TestStaticDeployHosts(t *testing.T) {
+	hosts, err := staticDeployHosts("carlosframework.com")
+	if err != nil || len(hosts) != 1 || hosts[0] != "carlosframework.com" {
+		t.Fatalf("with -host: %v %v", hosts, err)
+	}
+	_, err = staticDeployHosts("")
+	if err == nil {
+		t.Fatal("an app with no instances and no -host must be refused")
+	}
+	for _, want := range []string{
+		"no instance records",
+		"-host carlosframework.com",
+		"carlos instances create",
+	} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("refusal must mention %q:\n%s", want, err)
+		}
+	}
+}
+
+// TestStaticDeployChannel: one channel resolves silently; zero and several
+// are both refused, naming what was found and the flag that settles it.
+func TestStaticDeployChannel(t *testing.T) {
+	ch, err := staticDeployChannel([]apiChannel{{Channel: "canary/site"}})
+	if err != nil || ch != "canary/site" {
+		t.Fatalf("single channel: %q %v", ch, err)
+	}
+	_, err = staticDeployChannel(nil)
+	if err == nil || !strings.Contains(err.Error(), "-channel") {
+		t.Fatalf("no channels must be refused, asking for -channel: %v", err)
+	}
+	_, err = staticDeployChannel([]apiChannel{{Channel: "stable"}, {Channel: "canary/site"}})
+	if err == nil {
+		t.Fatal("several channels with no instances must be refused")
+	}
+	for _, want := range []string{"-channel", "canary/site, stable"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("refusal must mention %q (sorted, both listed):\n%s", want, err)
+		}
+	}
+}
+
+// TestStaticWatchFloorOutlastsOneRecheck: the watch's floor for a static
+// deploy must exceed one whole edge recheck window, or a deploy that was
+// always going to land times out "honestly" while the edge is still trusting
+// its cached pointer. The probe's cache-bust does not help here — it defeats
+// the edge's HTTP response cache, not the static handler's trust window.
+func TestStaticWatchFloorOutlastsOneRecheck(t *testing.T) {
+	if staticWatchFloor <= staticRecheckWindow {
+		t.Fatalf("staticWatchFloor %s must exceed the recheck window %s", staticWatchFloor, staticRecheckWindow)
+	}
+	if defaultDeployTimeout < staticWatchFloor {
+		t.Logf("default timeout %s is below the static floor %s — the floor is what a static deploy gets",
+			defaultDeployTimeout, staticWatchFloor)
+	}
+}
+
 func TestWatchVersionSucceedsWhenHeaderMatches(t *testing.T) {
 	var mu sync.Mutex
 	ver := "old1234"
