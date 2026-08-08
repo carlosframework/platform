@@ -144,10 +144,11 @@ func RunAgent(args []string) {
 		// never touch the bucket — one opt-in switch for the whole activator.
 		svc = activator.New(*cfg, &activator.SplitBackend{
 			Exec: &activator.ExecBackend{
-				Cfg:     *cfg,
-				OptDir:  release.OptDir(),
-				DataDir: dd,
-				Cache:   cache,
+				Cfg:         *cfg,
+				OptDir:      release.OptDir(),
+				DataDir:     dd,
+				Cache:       cache,
+				Materialize: materializeHook(reg, dd),
 			},
 			Unit: &activator.UnitBackend{OptDir: release.OptDir()},
 		}, reg) // the registry satisfies activator.DueStore directly
@@ -201,6 +202,37 @@ func peekRegistryPath(args []string, dd string) string {
 	fs.Bool("dev", false, "")
 	_ = fs.Parse(args)
 	return *regPath
+}
+
+// materializeHook builds the ExecBackend's cold-wake staging hook, or nil
+// when this box has no release store/pubkey — nil keeps today's behavior
+// ("no live binary for <host>" wake failure), the safe degrade for a box
+// whose routes are versioned by hand or not at all.
+//
+// The hook is the adopt pass scoped to one host (release.MaterializeHost),
+// so a cold wake with nothing staged pays one slow request instead of 503ing
+// until the hourly pass comes round (issue #77). Everything the pass refuses
+// it still refuses here: a bake-held head is NOT materialized, and the wake
+// fails with that reason rather than the head being installed early.
+//
+// Store and key are resolved ONCE, at agent start, exactly like adoptLoop's:
+// a wake is on a request's critical path, and re-reading env plus re-opening
+// an S3 client per cold wake would put that work there for nothing.
+func materializeHook(reg *registry.Registry, dd string) func(context.Context, string) error {
+	store, err := openDeployStore(context.Background())
+	if err != nil {
+		log.Printf("agent: cold-wake materialize disabled: %v", err)
+		return nil
+	}
+	pub, err := release.ParsePublicKey(os.Getenv("CARLOS_RELEASE_PUBKEY"), "CARLOS_RELEASE_PUBKEY")
+	if err != nil {
+		log.Printf("agent: cold-wake materialize disabled: %v", err)
+		return nil
+	}
+	optDir := release.OptDir()
+	return func(ctx context.Context, host string) error {
+		return release.MaterializeHost(ctx, reg, store, pub, optDir, dd, host)
+	}
 }
 
 // adoptLoop runs a release-adoption pass roughly hourly (plus jitter, so a

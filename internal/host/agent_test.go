@@ -2,7 +2,11 @@ package host
 
 import (
 	"context"
+	"crypto/ed25519"
+	"encoding/base64"
 	"errors"
+	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/carlosframework/platform/internal/appconfig"
@@ -384,5 +388,94 @@ func TestGenPollPassPrunesUnitAppsToo(t *testing.T) {
 	}
 	if len(errs) != 0 {
 		t.Fatalf("unexpected read errors: %v", errs)
+	}
+}
+
+// ---- cold-wake materialize hook (carlos-deploy spec §5) ---------------------
+
+// TestMaterializeHookDegradesToNil pins the safe degrade: a box with no
+// release store, or no (or a broken) release pubkey, gets a NIL hook — which
+// is today's behavior exactly, the ExecBackend's "no live binary" wake
+// failure. A non-nil hook built from a half-configured box would turn every
+// cold wake into a staging error that names the wrong problem.
+func TestMaterializeHookDegradesToNil(t *testing.T) {
+	reg, err := registry.Open(filepath.Join(t.TempDir(), "registry.db"))
+	if err != nil {
+		t.Fatalf("open registry: %v", err)
+	}
+	pub, _, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatalf("generate key: %v", err)
+	}
+	pubB64 := base64.StdEncoding.EncodeToString(pub)
+
+	for _, c := range []struct{ name, dir, pub string }{
+		{"no store, no key", "", ""},
+		{"store but no key", t.TempDir(), ""},
+		{"store but unparseable key", t.TempDir(), "not-base64!!"},
+		{"key but no store", "", pubB64},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			t.Setenv("CARLOS_DEPLOYMENT_BUCKET", "")
+			t.Setenv("CARLOS_DEPLOYMENT_DIR", c.dir)
+			t.Setenv("CARLOS_RELEASE_PUBKEY", c.pub)
+			if hook := materializeHook(reg, t.TempDir()); hook != nil {
+				t.Fatal("hook must be nil on a box that cannot adopt — nil is today's behavior")
+			}
+		})
+	}
+}
+
+// TestMaterializeHookStagesAColdRoute exercises the wired path end to end
+// through the very function the ExecBackend calls: a fully configured box, a
+// route with nothing staged, and after one hook call the live symlink exists
+// and names the channel head. This is what retires "no live binary" as a
+// wake-failure class (issue #77).
+func TestMaterializeHookStagesAColdRoute(t *testing.T) {
+	dir := t.TempDir()
+	optDir := t.TempDir()
+	s := release.NewDirStore(dir)
+	ctx := context.Background()
+	plat := runtime.GOOS + "-" + runtime.GOARCH
+
+	pub, priv, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatalf("generate key: %v", err)
+	}
+	reg, err := registry.Open(filepath.Join(t.TempDir(), "registry.db"))
+	if err != nil {
+		t.Fatalf("open registry: %v", err)
+	}
+	if err := reg.Upsert(registry.Route{
+		Host: "cold.example.com", Kind: "instance", App: "coldapp",
+		Channel: "canary/dev", Status: "ready",
+	}); err != nil {
+		t.Fatalf("upsert: %v", err)
+	}
+	m := release.Manifest{
+		App: "coldapp", Version: "abc1234", Kind: "binary",
+		Artifacts: map[string]release.Artifact{plat: {}},
+	}
+	if err := release.Ship(ctx, s, "bab", m, map[string][]byte{plat: []byte("cold build")}); err != nil {
+		t.Fatalf("Ship: %v", err)
+	}
+	if err := release.Promote(ctx, s, priv, "bab", "coldapp", "canary/dev", "abc1234"); err != nil {
+		t.Fatalf("Promote: %v", err)
+	}
+
+	t.Setenv("CARLOS_DEPLOYMENT_BUCKET", "")
+	t.Setenv("CARLOS_DEPLOYMENT_DIR", dir)
+	t.Setenv("CARLOS_RELEASE_PUBKEY", base64.StdEncoding.EncodeToString(pub))
+	t.Setenv("CARLOS_OPT_DIR", optDir)
+
+	hook := materializeHook(reg, t.TempDir())
+	if hook == nil {
+		t.Fatal("a fully configured box must get a hook")
+	}
+	if err := hook(ctx, "cold.example.com"); err != nil {
+		t.Fatalf("hook: %v", err)
+	}
+	if v, err := release.LiveVersion(optDir, "cold.example.com"); err != nil || v != "abc1234" {
+		t.Fatalf("live = %q, %v; want abc1234", v, err)
 	}
 }
