@@ -33,10 +33,13 @@
 // and optionally CARLOS_RELEASE_KEY (enables promote/rollback from the
 // console; unset = read-only), CARLOS_SECRETS_PUBKEY (SERVED to CLI
 // clients so `carlos secrets set` can seal with a login alone; never used
-// here) and PLATFORM_APPS_DOMAIN (the same variable the edge and agent
-// read; enables the CLI's member-facing `carlos instances enable`, whose
-// manifest domain is pinned to <sqid>.<this domain>). grant/revoke/owners
-// need only CONSOLE_DB.
+// here), PLATFORM_APPS_DOMAIN (the same variable the edge and agent read;
+// enables the CLI's member-facing `carlos instances enable`, whose manifest
+// domain is pinned to <sqid>.<this domain>), and CONSOLE_REDIRECT_HOSTS
+// (comma-separated retired hostnames this console 301/308s to CONSOLE_ORIGIN
+// — opt-in per host, so a host the API must keep answering on, like
+// platform.carlosframework.com for CLI tokens, is simply left off).
+// grant/revoke/owners need only CONSOLE_DB.
 package main
 
 import (
@@ -223,15 +226,16 @@ func serve() {
 	}
 	st := openConsoleDB()
 	srv, err := console.NewServer(console.Config{
-		Origin:     origin,
-		Keymail:    envOr("CONSOLE_KEYMAIL", "https://keymail.dev"),
-		Registry:   envOr("CARLOS_REGISTRY", "/data/registry.db"),
-		Releases:   openStore(),
-		ReleasePub: pub,
-		Key:        key,
-		EdgeIPs:    edgeIPs(),
-		SecretsPub: secretsPub(),
-		AppsDomain: appsDomain(),
+		Origin:        origin,
+		Keymail:       envOr("CONSOLE_KEYMAIL", "https://keymail.dev"),
+		Registry:      envOr("CARLOS_REGISTRY", "/data/registry.db"),
+		Releases:      openStore(),
+		ReleasePub:    pub,
+		Key:           key,
+		EdgeIPs:       edgeIPs(),
+		SecretsPub:    secretsPub(),
+		AppsDomain:    appsDomain(),
+		RedirectHosts: redirectHosts(),
 	}, st)
 	if err != nil {
 		log.Fatal(err)
@@ -337,6 +341,23 @@ func edgeIPs() []string {
 	for _, ip := range strings.Split(os.Getenv("PLATFORM_EDGE_IPS"), ",") {
 		if ip = strings.TrimSpace(ip); ip != "" {
 			out = append(out, ip)
+		}
+	}
+	return out
+}
+
+// redirectHosts parses CONSOLE_REDIRECT_HOSTS (comma-separated) — retired
+// hostnames this console answers with a permanent redirect to CONSOLE_ORIGIN
+// (server.go's ServeHTTP), rather than serving the app in place. Opt-in per
+// host on purpose: a host that must keep serving the API — CLI bearer
+// tokens are host-agnostic, and a POST redirected through an unexpected hop
+// is how clients break — is simply left off this list, unlike EdgeIPs above
+// there's no single deployment-wide default to fall back to.
+func redirectHosts() []string {
+	var out []string
+	for _, h := range strings.Split(os.Getenv("CONSOLE_REDIRECT_HOSTS"), ",") {
+		if h = strings.TrimSpace(h); h != "" {
+			out = append(out, h)
 		}
 	}
 	return out

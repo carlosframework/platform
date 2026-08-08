@@ -1992,3 +1992,168 @@ func TestFleetMetricsRendersFiringAlertsWithUnits(t *testing.T) {
 		t.Errorf("lag alert value rendered as a percentage — lag is seconds:\n%s", page)
 	}
 }
+
+// newRedirectFixture builds the minimal Server the CONSOLE_REDIRECT_HOSTS
+// tests need — same trimmed shape as newMetricsFixture (metricsview_test.go),
+// with none of consoleFixture's registry/keymail/HTTP-listener scaffolding,
+// but a caller-chosen Origin and RedirectHosts since that's what's under
+// test here.
+func newRedirectFixture(t *testing.T, origin string, redirectHosts []string) *Server {
+	t.Helper()
+	st, err := Open(filepath.Join(t.TempDir(), "console.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	rel := release.NewDirStore(filepath.Join(t.TempDir(), "bucket"))
+	srv, err := NewServer(Config{Releases: rel, Origin: origin, RedirectHosts: redirectHosts}, st)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return srv
+}
+
+// serveRedirect drives srv.ServeHTTP directly with a chosen Host header — no
+// httptest.Server/listener needed, since the redirect check reads r.Host
+// before the mux (or anything network-shaped) is involved.
+func serveRedirect(t *testing.T, srv *Server, method, host, target string) *httptest.ResponseRecorder {
+	t.Helper()
+	req := httptest.NewRequest(method, target, nil)
+	req.Host = host
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	return rec
+}
+
+func TestRedirectHostsPermanentRedirect(t *testing.T) {
+	srv := newRedirectFixture(t, "https://console.example.test", []string{"dashboard.example.test"})
+
+	rec := serveRedirect(t, srv, http.MethodGet, "dashboard.example.test", "/a/foo?x=1")
+	if rec.Code != http.StatusMovedPermanently {
+		t.Fatalf("GET on a redirect host = %d, want 301", rec.Code)
+	}
+	if loc := rec.Header().Get("Location"); loc != "https://console.example.test/a/foo?x=1" {
+		t.Fatalf("Location = %q, want the canonical origin with the request untouched", loc)
+	}
+}
+
+// TestRedirectHostsPreservesMethodWith308 pins the 308 choice for anything
+// other than GET/HEAD: a 301/302 lets browsers replay a POST as a GET and
+// drop its body, which is exactly the client breakage RedirectHosts must not
+// cause on a host still fielding real requests.
+func TestRedirectHostsPreservesMethodWith308(t *testing.T) {
+	srv := newRedirectFixture(t, "https://console.example.test", []string{"dashboard.example.test"})
+
+	rec := serveRedirect(t, srv, http.MethodPost, "dashboard.example.test", "/a/foo?x=1")
+	if rec.Code != http.StatusPermanentRedirect {
+		t.Fatalf("POST on a redirect host = %d, want 308 (keeps the method and body on replay)", rec.Code)
+	}
+	if loc := rec.Header().Get("Location"); loc != "https://console.example.test/a/foo?x=1" {
+		t.Fatalf("Location = %q, want the canonical origin", loc)
+	}
+}
+
+func TestRedirectHostsMatchesHostWithPort(t *testing.T) {
+	srv := newRedirectFixture(t, "https://console.example.test", []string{"dashboard.example.test"})
+
+	rec := serveRedirect(t, srv, http.MethodGet, "dashboard.example.test:443", "/a/foo?x=1")
+	if rec.Code != http.StatusMovedPermanently {
+		t.Fatalf("Host header carrying a port = %d, want 301 — the port must not defeat the match", rec.Code)
+	}
+	if loc := rec.Header().Get("Location"); loc != "https://console.example.test/a/foo?x=1" {
+		t.Fatalf("Location = %q, want the canonical origin", loc)
+	}
+}
+
+// TestRedirectHostsLeavesOtherHostsAlone pins the opt-in contract: a host
+// that was never listed (here, the console's own origin host) gets the
+// route it would always get, not a redirect — this is what keeps
+// platform.carlosframework.com serving CLI bearer tokens untouched.
+func TestRedirectHostsLeavesOtherHostsAlone(t *testing.T) {
+	srv := newRedirectFixture(t, "https://console.example.test", []string{"dashboard.example.test"})
+
+	rec := serveRedirect(t, srv, http.MethodGet, "console.example.test", "/healthz")
+	if rec.Code == http.StatusMovedPermanently || rec.Code == http.StatusPermanentRedirect {
+		t.Fatalf("an unlisted host was redirected: %d -> %q", rec.Code, rec.Header().Get("Location"))
+	}
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "ok") {
+		t.Fatalf("unlisted host = %d %q, want /healthz served normally", rec.Code, rec.Body.String())
+	}
+}
+
+// TestNewServerRefusesRedirectingItsOwnOrigin pins the loop guard: a
+// RedirectHosts entry equal to Origin's own host would 301/308 a request
+// straight back to the host that just answered it.
+func TestNewServerRefusesRedirectingItsOwnOrigin(t *testing.T) {
+	st, err := Open(filepath.Join(t.TempDir(), "console.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	rel := release.NewDirStore(filepath.Join(t.TempDir(), "bucket"))
+	_, err = NewServer(Config{
+		Releases:      rel,
+		Origin:        "https://console.example.test",
+		RedirectHosts: []string{"console.example.test"},
+	}, st)
+	if err == nil {
+		t.Fatal("NewServer accepted a RedirectHosts entry equal to its own origin host — that config would redirect-loop")
+	}
+}
+
+// TestNewServerRefusesRedirectHostsWithoutAnOriginHost pins the other half of
+// the loop guard: an origin it cannot read a host out of (here the classic
+// operator slip, a CONSOLE_ORIGIN with no scheme) leaves the guard with
+// nothing to compare against AND leaves every Location without a host of its
+// own. Refuse at start rather than serve half a redirect.
+func TestNewServerRefusesRedirectHostsWithoutAnOriginHost(t *testing.T) {
+	for _, origin := range []string{"", "console.example.test"} {
+		st, err := Open(filepath.Join(t.TempDir(), "console.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { st.Close() })
+		rel := release.NewDirStore(filepath.Join(t.TempDir(), "bucket"))
+		if _, err := NewServer(Config{
+			Releases:      rel,
+			Origin:        origin,
+			RedirectHosts: []string{"dashboard.example.test"},
+		}, st); err == nil {
+			t.Errorf("NewServer accepted RedirectHosts with Origin %q — there is no host to redirect to", origin)
+		}
+	}
+}
+
+// TestRedirectHostsRootlessTargetStaysOnTheOrigin pins the Location against a
+// request target that isn't a path. Go parses `GET mailto:x@evil.com` into an
+// opaque URL, and origin+RequestURI would then read
+// https://console.example.test@evil.com — userinfo, not host — handing an
+// outsider a redirect off the deployment with the console's name on the
+// front of it.
+func TestRedirectHostsRootlessTargetStaysOnTheOrigin(t *testing.T) {
+	srv := newRedirectFixture(t, "https://console.example.test", []string{"dashboard.example.test"})
+
+	for _, target := range []string{"mailto:x@evil.com", "https:evil.com"} {
+		rec := serveRedirect(t, srv, http.MethodGet, "dashboard.example.test", target)
+		loc := rec.Header().Get("Location")
+		if loc != "https://console.example.test/" {
+			t.Errorf("target %q redirected to %q, want the origin's front door", target, loc)
+		}
+	}
+}
+
+func TestNormalizeHost(t *testing.T) {
+	for _, tc := range []struct{ in, want string }{
+		{"dashboard.example.test", "dashboard.example.test"},
+		{"DASHBOARD.Example.Test:443", "dashboard.example.test"},
+		{" dashboard.example.test ", "dashboard.example.test"},
+		// An IPv6 literal keys the same with or without its port, which is
+		// only true if the portless form loses its brackets too.
+		{"[::1]", "::1"},
+		{"[::1]:8080", "::1"},
+	} {
+		if got := normalizeHost(tc.in); got != tc.want {
+			t.Errorf("normalizeHost(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
