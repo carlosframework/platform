@@ -205,6 +205,16 @@ type VersionView struct {
 	Version, Kind, BuiltAt string
 	// Err degrades an unreadable manifest to one row's error text.
 	Err string
+	// Label is the manifest's own one-line summary (release versioning
+	// spec, 2026-08-08) — "" for every release shipped before the field
+	// existed, and for one whose manifest failed to read (Err is set
+	// instead).
+	Label string
+	// Tag is the tag name pointing at this release, if any — populated by
+	// the CLI API's releases handler (apiversion.go), not here: computing
+	// it needs ListTags, which Versions has no reason to read for the app
+	// page's own callers.
+	Tag string
 }
 
 // TrashedAppView is one row of the Trash page: the app, who put it there,
@@ -659,7 +669,7 @@ func Versions(s release.Store, acct, app string) ([]VersionView, error) {
 			out = append(out, VersionView{Version: v, Err: err.Error()})
 			continue
 		}
-		out = append(out, VersionView{Version: v, Kind: m.Kind, BuiltAt: m.BuiltAt})
+		out = append(out, VersionView{Version: v, Kind: m.Kind, BuiltAt: m.BuiltAt, Label: m.Label})
 	}
 	parse := func(s string) time.Time {
 		t, _ := time.Parse(time.RFC3339, s)
