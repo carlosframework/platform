@@ -469,6 +469,83 @@ func (s *Server) handleAPIRollback(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"result": "rolled back"})
 }
 
+// handleAPIRestart answers `carlos restart`: touch the app's restart
+// generation so every box serving it cycles that app's processes within
+// seconds (issue #113). No version moves, no config is written, no bake window
+// applies — this is the member-facing way to cycle a wedged instance, which
+// until now meant a box login the platform's own design rule forbids ("every
+// carlos command works for a user with zero infra access").
+//
+// The doors, in order, and why this order — handleAPITrashApp's exactly:
+//
+//	token           — cliUser's one 401, before any name is resolved.
+//	account+app 404 — apiAccountApp: an unknown account, someone else's
+//	                  account and an app that isn't there are one answer, so
+//	                  probing this door teaches a stranger nothing. It also
+//	                  means a TRASHED app cannot be restarted: the live-apps
+//	                  lookup simply doesn't answer for it.
+//	rate limit      — the shared `write` budget, keyed on the ADDRESS like
+//	                  promote's: a budget belongs to the person, not the
+//	                  terminal. This door needs it more than most — its whole
+//	                  effect is to make processes stop and start, so an
+//	                  unbudgeted one would be a restart loop anyone with a
+//	                  token could aim at their own app.
+//	Releases nil    — 503. The request IS a bucket object; a console with no
+//	                  bucket has nowhere to put it and must not answer
+//	                  "requested".
+//	touch + bump    — the object, then the announcement, in that order (a bump
+//	                  for a request that failed to land would wake the fleet
+//	                  for nothing).
+//
+// Audited, unlike a read: this stops and starts customer processes, which
+// anyone reading audit rows must be able to see.
+//
+// No body is read. There is nothing to say beyond the app already named in the
+// path — there is no restart "options" — and a bearer request carries no
+// cookie for a cross-site form to forge.
+//
+// No per-host scoping. The generation is per APP, so every box serving it
+// cycles its own routes for that app; a -host flag would need a per-host
+// object and a way to say what happens to the hosts it doesn't name, and
+// "restart my app" is the request people actually have. Boxes skip their
+// hibernating routes on their own (internal/host/restart.go) — nothing here
+// wakes anything.
+func (s *Server) handleAPIRestart(w http.ResponseWriter, r *http.Request) {
+	addr, acct, app, ok := s.apiAccountApp(w, r)
+	if !ok {
+		return
+	}
+	if !s.cli.write.allow(addr, time.Now()) {
+		jsonError(w, http.StatusTooManyRequests, "too many requests — wait a minute and try again")
+		return
+	}
+	if s.cfg.Releases == nil {
+		jsonError(w, http.StatusServiceUnavailable,
+			"no deployment bucket on this host — this console cannot request a restart")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+	if err := release.TouchRestartGen(ctx, s.cfg.Releases, acct.Sqid, app); err != nil {
+		// Logged, not returned: a store error carries bucket names, endpoints
+		// and request ids. The caller gets the fixed sentence every other
+		// bucket failure here gets, and a retry is safe — the touch is
+		// idempotent in the only sense that matters (one more request, one
+		// more cycle).
+		log.Printf("console: api restart %s/%s: %v", acct.Sqid, app, err)
+		jsonError(w, http.StatusBadGateway, "could not request the restart — nothing was cycled; try again")
+		return
+	}
+	s.audit(acct, app, addr, "restart", "requested a restart (cli)")
+	// The request is in the bucket; this is what makes boxes look NOW rather
+	// than on the hourly floor — the difference between "seconds" and "up to
+	// an hour" for the one verb people type when something is stuck.
+	s.bumpSerial(ctx)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"requested": true, "account": acct.Sqid, "app": app,
+	})
+}
+
 // ---- trash and restore ------------------------------------------------------
 
 // handleAPITrashApp answers `carlos apps delete`: it moves an app to the
