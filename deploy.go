@@ -274,18 +274,28 @@ func watchVersion(w io.Writer, targets []watchTarget, ver string, timeout, inter
 			resp.Body.Close()
 			got := resp.Header.Get("X-Carlos-Version")
 			switch {
-			case got == ver:
+			case got == ver && resp.StatusCode/100 == 2:
 				fmt.Fprintf(w, "%s https://%s\n", colorFor(w).ok("live"), host)
 				delete(pending, host)
+			case got == ver:
+				// The edge stamps X-Carlos-Version before proxying to the
+				// origin, so a tenant that dies on boot can still answer
+				// with the new version header attached to a non-2xx (a 502,
+				// most commonly). That is the new build in a crash loop, not
+				// a live deploy, so the success arm has to gate on status
+				// too — matching the header alone let a dead tenant exit 0.
+				last[host] = fmt.Sprintf("serving %s but HTTP %d — the app is failing", ver, resp.StatusCode)
 			case got == "" && resp.StatusCode/100 != 2:
 				// A non-2xx with no header is not an old edge — it is an edge
 				// that answered and had nothing good to serve: an activator
-				// 503 because the wake failed or timed out, a 404 because the
-				// route has not been minted yet, a 502 from a tenant that
-				// died on boot. Reporting those as "edge predates this
-				// feature — the hourly pass will adopt it" sends the operator
-				// off to wait for a pass that will not help (review finding
-				// 2): the status code is the diagnostic, so print it.
+				// 503 because the wake failed or timed out, or a 404 because
+				// the route has not been minted yet. (A 502 from a tenant
+				// that died on boot carries the version header — the edge
+				// stamps it before proxying — so that shape lands in the
+				// case above, not here.) Reporting those as "edge predates
+				// this feature — the hourly pass will adopt it" sends the
+				// operator off to wait for a pass that will not help (review
+				// finding 2): the status code is the diagnostic, so print it.
 				last[host] = fmt.Sprintf("not serving (HTTP %d) — instance failing to wake, or route not live yet", resp.StatusCode)
 			case got == "":
 				// 2xx and no header: something IS being served here, it just

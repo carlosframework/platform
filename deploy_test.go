@@ -74,6 +74,7 @@ func TestWatchVersionSucceedsWhenHeaderMatches(t *testing.T) {
 		mu.Lock()
 		w.Header().Set("X-Carlos-Version", ver)
 		mu.Unlock()
+		w.WriteHeader(http.StatusOK) // the 200 path this test pins stays unchanged
 	}))
 	defer srv.Close()
 	go func() { time.Sleep(30 * time.Millisecond); mu.Lock(); ver = "new5678"; mu.Unlock() }()
@@ -101,6 +102,31 @@ func TestWatchVersionTimeoutDiagnostics(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "old1234") {
 		t.Fatalf("diagnostic must name the version still serving: %v", err)
+	}
+}
+
+// TestWatchVersionMatchingHeaderNon2xxNotLive pins the fix: the edge stamps
+// X-Carlos-Version before proxying, so a tenant that dies on boot can answer
+// with the new version header attached to a 502. Matching the header alone
+// used to report that as "live" and exit 0 on a crash-looping deploy — the
+// success arm must gate on status too.
+func TestWatchVersionMatchingHeaderNon2xxNotLive(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Carlos-Version", "new5678")
+		w.WriteHeader(http.StatusBadGateway)
+	}))
+	defer srv.Close()
+	var out bytes.Buffer
+	err := watchVersion(&out, []watchTarget{{Host: "x.test", Origin: srv.URL}}, "new5678",
+		50*time.Millisecond, 10*time.Millisecond)
+	if err == nil {
+		t.Fatal("a 502 carrying the new version header must NOT be reported live")
+	}
+	if strings.Contains(out.String(), "live") {
+		t.Fatalf("must not print live: %q", out.String())
+	}
+	if !strings.Contains(err.Error(), "serving new5678 but HTTP 502") {
+		t.Fatalf("diagnostic must name the version and the failing status: %v", err)
 	}
 }
 

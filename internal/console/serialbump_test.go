@@ -248,6 +248,27 @@ func TestAPIRollbackBumpsSerial(t *testing.T) {
 	}
 }
 
+// TestAPIRestoreBumpsSerial: restore through the CLI/API door re-enables
+// instance minting for the app (removing the trash marker), which is leg 1 of
+// the fast pass's reconcile — the same reason the web door (TestWebRestoreBumpsSerial)
+// bumps. Without it, an app restored over the API stays invisible to the
+// fleet until the hourly floor comes round.
+func TestAPIRestoreBumpsSerial(t *testing.T) {
+	fx, token := trashFixture(t, "code-serial-restore")
+	if status, out := postBody(t, fx.ts.URL+"/api/cli/apps/bab/titogo/delete", token, ""); status != http.StatusOK {
+		t.Fatalf("trash = %d %s", status, out)
+	}
+
+	before := serial(t, fx)
+	status, out := postBody(t, fx.ts.URL+"/api/cli/apps/bab/titogo/restore", token, "")
+	if status != http.StatusOK {
+		t.Fatalf("restore = %d %s", status, out)
+	}
+	if got := serial(t, fx); got != before+1 {
+		t.Fatalf("serial after an API restore = %d, want %d", got, before+1)
+	}
+}
+
 // TestAPIConfigPutBumpsSerial: the config write the box's exec config-sync
 // leg consumes — the difference between an env var arriving in seconds and
 // arriving on the hour.

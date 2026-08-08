@@ -643,6 +643,12 @@ func (s *Server) handleAPIRestoreApp(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.audit(acct, app, addr, "restore", "restored "+app+" from the trash (cli)")
+	// Box-consumed (carlos-deploy §3), same as the web door (handleRestoreApp,
+	// ownership.go): removing the trash marker re-enables instance minting for
+	// this app, and minting from records is leg 1 of the fast pass's reconcile.
+	// Without the bump a restore through this door is invisible to the fleet
+	// until the hourly floor comes round.
+	s.bumpSerial(ctx)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"result": "restored",
 		"note": app + " is restored with its releases and channels intact, and with NO routes:" +
