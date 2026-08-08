@@ -59,6 +59,8 @@ func main() {
 		runPromote(args)
 	case "deploy":
 		runDeploy(args)
+	case "restart":
+		runRestart(args)
 	case "channels":
 		runChannels(args)
 	case "releases":
@@ -119,6 +121,7 @@ Your apps — ship and run software on a CARLOS deployment
   promote         move a version up the ladder: canary → edge → beta → stable
                    (reaching stable cuts the release's semver tag)
   deploy          ship + promote + wait until the URL serves the new version
+  restart         cycle an app's instances — no new version, no config change
   rollback        point a channel back at an earlier version
   channels        show what each of an app's channels is serving
   releases        every version shipped, newest first, with labels and tags
