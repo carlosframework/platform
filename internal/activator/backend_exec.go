@@ -488,6 +488,22 @@ func (b *ExecBackend) Start(ctx context.Context, rt registry.Route) (Proc, strin
 		_ = p.Stop(stopCtx)
 		return nil, "", err
 	}
+	// The instance-socket mode is the PLATFORM's, not the app's (issue #103):
+	// normalize to 0660 so a deployment's enrolled cross-user consumers (the
+	// carlos-sockets group — group-inherited from the setgid /run/carlos,
+	// see host.tmpfilesConf) can dial, no matter what the child's umask or
+	// its own post-bind chmod produced — titogo tightened its socket to 0600
+	// and stranded the sibling router that proxies to it. After the health
+	// wait, so the app's own bind/chmod has already happened and this wins;
+	// and only here, on a child THIS backend spawned — an externally-served
+	// socket (the #17 advisory's territory) is never touched. On a box with
+	// no consumers group the socket's group is just `carlos`, so the wider
+	// mode grants nobody anything. Logged, never fatal: a box with no
+	// consumers must not lose a healthy wake to a normalization it doesn't
+	// need.
+	if err := os.Chmod(rt.Socket, 0o660); err != nil {
+		log.Printf("activator: normalize socket mode for %s: %v (enrolled consumers would get permission denied)", host, err)
+	}
 	return p, spawnVer, nil
 }
 
