@@ -479,3 +479,88 @@ func TestMaterializeHookStagesAColdRoute(t *testing.T) {
 		t.Fatalf("live = %q, %v; want abc1234", v, err)
 	}
 }
+
+// restartTestRegistry is the bolt-backed registry the restart-dispatch tests
+// reason over — makeRestartRoute's whole job is to ask the registry what
+// backs a host, so a real registry (not a fake) is what the test needs.
+func restartTestRegistry(t *testing.T) *registry.Registry {
+	t.Helper()
+	reg, err := registry.Open(filepath.Join(t.TempDir(), "registry.db"))
+	if err != nil {
+		t.Fatalf("open registry: %v", err)
+	}
+	return reg
+}
+
+// TestMakeRestartRouteDispatchesOnBacking pins the correction this split
+// exists for: a unit tenant is try-restarted, an exec-backed instance is
+// Bounced. Before the split both took the systemctl path — and systemctl
+// cannot reach a child of the agent process, so a warm exec instance kept
+// serving its old binary until it happened to hibernate.
+func TestMakeRestartRouteDispatchesOnBacking(t *testing.T) {
+	reg := restartTestRegistry(t)
+	if err := reg.Upsert(registry.Route{
+		Host: "unit.test", Kind: "instance", App: "a", Status: "ready",
+		Backing: registry.BackingUnit,
+	}); err != nil {
+		t.Fatalf("upsert unit route: %v", err)
+	}
+	if err := reg.Upsert(registry.Route{
+		Host: "exec.test", Kind: "instance", App: "a", Status: "ready",
+	}); err != nil {
+		t.Fatalf("upsert exec route: %v", err)
+	}
+	var restarted, bounced []string
+	restart := makeRestartRoute(reg,
+		func(h string) { restarted = append(restarted, h) },
+		func(h string) bool { bounced = append(bounced, h); return true })
+	if err := restart("unit.test"); err != nil {
+		t.Fatalf("restart unit.test: %v", err)
+	}
+	if err := restart("exec.test"); err != nil {
+		t.Fatalf("restart exec.test: %v", err)
+	}
+	if len(restarted) != 1 || restarted[0] != "unit.test" {
+		t.Fatalf("unit path: %v", restarted)
+	}
+	if len(bounced) != 1 || bounced[0] != "exec.test" {
+		t.Fatalf("exec path: %v", bounced)
+	}
+}
+
+// TestMakeRestartRouteUnknownHostFallsBackToUnit: a host the registry cannot
+// answer for gets the OLD behavior (try-restart, a safe no-op for a
+// nonexistent unit) — never a bounce of a process we might not own.
+func TestMakeRestartRouteUnknownHostFallsBackToUnit(t *testing.T) {
+	reg := restartTestRegistry(t)
+	var restarted []string
+	restart := makeRestartRoute(reg, func(h string) { restarted = append(restarted, h) }, nil)
+	if err := restart("ghost.test"); err != nil {
+		t.Fatalf("restart ghost.test: %v", err)
+	}
+	if len(restarted) != 1 || restarted[0] != "ghost.test" {
+		t.Fatalf("fallback: %v", restarted)
+	}
+}
+
+// TestMakeRestartRouteExecWithNoActivatorIsANoOp: an exec-backed route on a
+// box with no activator armed must NOT fall through to systemctl — there is
+// no carlos-app@ unit behind an exec route, so try-restart would only log a
+// failure every pass. Nothing running, nothing to restart; and a nil bounce
+// must not panic.
+func TestMakeRestartRouteExecWithNoActivatorIsANoOp(t *testing.T) {
+	reg := restartTestRegistry(t)
+	if err := reg.Upsert(registry.Route{
+		Host: "exec.test", Kind: "instance", App: "a", Status: "ready",
+	}); err != nil {
+		t.Fatalf("upsert exec route: %v", err)
+	}
+	var restarted []string
+	restart := makeRestartRoute(reg, func(h string) { restarted = append(restarted, h) }, nil)
+	if err := restart("exec.test"); err != nil {
+		t.Fatalf("restart exec.test: %v", err)
+	}
+	if len(restarted) != 0 {
+		t.Fatalf("exec route must not take the systemctl path: %v", restarted)
+	}
+}
