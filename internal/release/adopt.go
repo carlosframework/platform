@@ -820,7 +820,19 @@ func adoptHost(ctx context.Context, reg *registry.Registry, s Store, optDir stri
 		return
 	}
 	if rt.Hibernate {
-		fmt.Printf("  %s: repointed %s -> %s (%s; hibernating — runs it on next wake)\n", rt.Host, cur, ver, channel)
+		// Two different facts, one grep. With no restart callback this pass
+		// genuinely only moved a symlink, and the next wake is when the new
+		// version runs. With one (RestartHibernating, the agent's loops) the
+		// callback has ALREADY been consulted above: a warm exec child was
+		// bounced onto ver a few lines ago, and a sleeping one was a no-op.
+		// Which of the two happened is makeRestartRoute's to log — it prints
+		// the bounce — so this line stops claiming the sleeping case for
+		// both, rather than growing a third state to track.
+		if restart != nil {
+			fmt.Printf("  %s: repointed %s -> %s (%s; hibernating — bounced if awake, else runs it on next wake)\n", rt.Host, cur, ver, channel)
+		} else {
+			fmt.Printf("  %s: repointed %s -> %s (%s; hibernating — runs it on next wake)\n", rt.Host, cur, ver, channel)
+		}
 	} else {
 		fmt.Printf("  %s: updated %s -> %s (%s)\n", rt.Host, cur, ver, channel)
 	}

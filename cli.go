@@ -437,7 +437,7 @@ func runRoute(args []string) {
 	// before the registry is even opened") while nothing performed it, and
 	// registry.SetBacking writes the column verbatim. `-backing unti` was
 	// therefore accepted, wrote "unti", and left the route neither unit-backed
-	// (release.adoptable compares against BackingUnit exactly) nor visibly
+	// (release.Adoptable compares against BackingUnit exactly) nor visibly
 	// wrong — the migration's one write, silently a no-op. Same wording as
 	// runAdd's check, which is the other door onto this column.
 	if backingSet && *backing != "" && *backing != registry.BackingUnit {

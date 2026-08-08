@@ -61,8 +61,8 @@ func TestStageRequesterThrottles(t *testing.T) {
 	_ = first
 }
 
-// Each loop gets its own budget: the canary loop asking must not silence the
-// hourly one. stageRequester returns a fresh closure per call, so this is a
+// Each loop gets its own budget: the fast converge loop asking must not
+// silence the hourly one. stageRequester returns a fresh closure per call, so this is a
 // property of the API shape rather than of the clock.
 func TestStageRequesterBudgetIsPerRequester(t *testing.T) {
 	dd := t.TempDir()

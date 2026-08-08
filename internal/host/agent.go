@@ -1544,8 +1544,13 @@ func makeRestartRoute(reg *registry.Registry, tryRestart func(host string), boun
 
 // systemctlTryRestart is makeRestartRoute's production unit path: cycle the
 // route's carlos-app@ unit iff it's running, best-effort. A missing or
-// stopped unit is not this pass's problem — hibernating hosts never reach
-// here at all (release.Pass gives them the symlink-only path).
+// stopped unit is not this pass's problem — try-restart is by definition a
+// no-op on one, which is what makes makeRestartRoute's fallthrough safe:
+// an exec route whose child is asleep returns false from bounce (nothing to
+// cycle) and lands here under RestartHibernating, where try-restart finds no
+// carlos-app@ unit for it and does nothing. Sleeping hosts DO reach this
+// line; they simply have nothing here to restart, and pick the new version
+// up on their next wake.
 func systemctlTryRestart(host string) {
 	out, err := exec.Command("systemctl", "try-restart", activator.UnitName(host)).CombinedOutput()
 	if err != nil {

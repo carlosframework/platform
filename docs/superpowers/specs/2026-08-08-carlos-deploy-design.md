@@ -142,6 +142,32 @@ to bounce. Hibernating instances still get the pure repoint and pick the
 new binary up on wake. With that, "new version on next refresh" holds for
 warm and cold instances alike.
 
+**Held routes stay in the set and are refused by the pass** (implementation
+delta, 2026-08-08). The bake bullet above says a held route "drops out of the
+fast set"; `fastMembers` does not special-case bake at all. A held route has
+no live symlink, so it reads as outstanding work, gets swept, and the pass's
+own hold logic refuses to stage it — after which `noteUnstaged` doubles that
+host's backoff (2 s → 5 min cap) and it is re-checked on that schedule until
+the window expires. Same outcome as the spec promises (no 2 s polling for
+72 h) with one fewer place for bake policy to live: the pass is already the
+single authority on what is holdable, and a second copy of that judgment in
+the sweep's membership test could disagree with it. Cost is bounded by the
+backoff: a held route settles at one look per 5 minutes, which the hourly
+floor was going to do anyway.
+
+**The unminted-record case is served by the full pass, not by the sweep**
+(implementation delta, 2026-08-08). The membership bullet "its instance record
+exists but the route is not yet minted" is not something `fastMembers` can
+see: it computes from the REGISTRY, and an unminted record has no route to
+list. It is covered instead by the serial leg — a console instance-create
+bumps `control/serial`, and the bump runs the full pass set, whose leg 1 is
+`provision.Reconcile`, which mints the route; the route is then ordinary fast-
+set membership from the next tick. The gap this leaves is the direct-bucket
+path: a record written straight into the bucket without a console bump (an
+operator, a script) waits for `instancesLoop`'s own 5-minute floor rather than
+2 s. Accepted — console-created instances are the fast path this feature is
+for, and 5 minutes is already the minting cadence that path had before it.
+
 ## 5. Materialize: cold wake stages on demand
 
 `ExecBackend.Materialize` (`internal/activator/backend_exec.go`, nil in
