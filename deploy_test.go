@@ -68,6 +68,146 @@ func TestFilterChannelHosts(t *testing.T) {
 	}
 }
 
+// TestStaticDeployHosts pins the no-instance refusal (issue #112): a static
+// site has no instance records to resolve a host from, so -host is required —
+// and required BEFORE ship and promote run, since afterwards the only honest
+// report left is "promoted, nothing to watch".
+func TestStaticDeployHosts(t *testing.T) {
+	hosts, err := staticDeployHosts("carlosframework.com")
+	if err != nil || len(hosts) != 1 || hosts[0] != "carlosframework.com" {
+		t.Fatalf("with -host: %v %v", hosts, err)
+	}
+	_, err = staticDeployHosts("")
+	if err == nil {
+		t.Fatal("an app with no instances and no -host must be refused")
+	}
+	for _, want := range []string{
+		"no instance records",
+		"-host carlosframework.com",
+	} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("refusal must mention %q:\n%s", want, err)
+		}
+	}
+}
+
+// TestStaticDeployChannel: one channel resolves silently; zero and several
+// are both refused, naming what was found and the flag that settles it.
+func TestStaticDeployChannel(t *testing.T) {
+	ch, err := staticDeployChannel([]apiChannel{{Channel: "canary/site"}})
+	if err != nil || ch != "canary/site" {
+		t.Fatalf("single channel: %q %v", ch, err)
+	}
+	_, err = staticDeployChannel(nil)
+	if err == nil || !strings.Contains(err.Error(), "-channel") {
+		t.Fatalf("no channels must be refused, asking for -channel: %v", err)
+	}
+	// A single channel the console could not verify is NOT a resolution: the
+	// channels endpoint reports it as a row with an error, and promoting onto
+	// it would be this verb writing over a pointer nobody can read.
+	_, err = staticDeployChannel([]apiChannel{{Channel: "canary/site", Err: "bad signature"}})
+	if err == nil {
+		t.Fatal("a single UNREADABLE channel must not resolve")
+	}
+	for _, want := range []string{"canary/site", "bad signature", "-channel"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("broken-channel refusal must mention %q:\n%s", want, err)
+		}
+	}
+	_, err = staticDeployChannel([]apiChannel{{Channel: "stable"}, {Channel: "canary/site"}})
+	if err == nil {
+		t.Fatal("several channels with no instances must be refused")
+	}
+	for _, want := range []string{"-channel", "canary/site, stable"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("refusal must mention %q (sorted, both listed):\n%s", want, err)
+		}
+	}
+}
+
+// TestDefaultDeployTimeoutOutlastsAStaticRecheck pins the one thing that
+// keeps a static deploy from failing on the clock rather than on the facts: a
+// static route trusts its resolved channel pointer for a whole recheck window
+// (internal/edge/static.go), and the deploy probe's cache-bust does not
+// shorten that — it defeats the edge's HTTP response cache, not the handler's
+// trust window. So the DEFAULT watch has to outlast one window with room for
+// the pointer read, the extract and a poll interval. Lower the default below
+// that and this test says so, instead of production saying "timed out" about a
+// deploy that had already landed.
+func TestDefaultDeployTimeoutOutlastsAStaticRecheck(t *testing.T) {
+	if min := staticRecheckWindow + 30*time.Second; defaultDeployTimeout < min {
+		t.Fatalf("defaultDeployTimeout %s must be at least %s (one %s recheck window plus slack)",
+			defaultDeployTimeout, min, staticRecheckWindow)
+	}
+}
+
+// TestDeployTargetsStaticVsBinary pins the kind gate. Zero instance records
+// mean two different things, and only ONE of them is the static shape:
+//
+//   - static: no records by design — -host is required, and the channel comes
+//     from -channel or the app's single channel.
+//   - binary: records just haven't been created yet — the pre-existing
+//     "promoted, nothing to watch" path, which must not grow a -host demand
+//     or a static-flavoured watch line.
+func TestDeployTargetsStaticVsBinary(t *testing.T) {
+	noChannels := func() ([]apiChannel, error) {
+		t.Helper()
+		t.Error("the channels API was consulted on a path that must not need it")
+		return nil, nil
+	}
+	oneChannel := func() ([]apiChannel, error) {
+		return []apiChannel{{Channel: "canary/site"}}, nil
+	}
+
+	// Static, no instances: channel resolved from the app's one channel.
+	ch, hosts, static, err := deployTargets(nil, "static", "", "site.test", oneChannel)
+	if err != nil || ch != "canary/site" || len(hosts) != 1 || hosts[0] != "site.test" || !static {
+		t.Fatalf("static/no-instances: %q %v %v %v", ch, hosts, static, err)
+	}
+	// Static, no instances, explicit -channel: the channels API is not needed.
+	ch, _, static, err = deployTargets(nil, "static", "canary/other", "site.test", noChannels)
+	if err != nil || ch != "canary/other" || !static {
+		t.Fatalf("static/-channel: %q %v %v", ch, static, err)
+	}
+	// Static, no instances, no -host: refused.
+	if _, _, _, err = deployTargets(nil, "static", "canary/site", "", noChannels); err == nil {
+		t.Fatal("static with no instances and no -host must be refused")
+	}
+
+	// BINARY, no instances, explicit -channel: unchanged from before #112 —
+	// no -host demanded, no channels lookup, no static treatment, and zero
+	// hosts so runDeploy prints "promoted, nothing to watch" and exits 0.
+	ch, hosts, static, err = deployTargets(nil, "binary", "canary/dev", "", noChannels)
+	if err != nil {
+		t.Fatalf("binary/no-instances/-channel must not error: %v", err)
+	}
+	if ch != "canary/dev" || len(hosts) != 0 || static {
+		t.Fatalf("binary/no-instances/-channel: %q %v static=%v", ch, hosts, static)
+	}
+	// BINARY, no instances, no -channel: still the old "create one" refusal,
+	// never the static one.
+	_, _, static, err = deployTargets(nil, "binary", "", "", noChannels)
+	if err == nil || !strings.Contains(err.Error(), "carlos instances create") {
+		t.Fatalf("binary/no-instances must keep its own refusal: %v", err)
+	}
+	if strings.Contains(err.Error(), "static site") {
+		t.Fatalf("a binary app must never be told about static sites: %v", err)
+	}
+	if static {
+		t.Fatal("binary must never take the static path")
+	}
+
+	// With records, kind is irrelevant: the instance path is byte-identical
+	// for both kinds.
+	recs := []apiInstanceRecord{{Host: "a.test", Channel: "canary/dev"}}
+	for _, kind := range []string{"binary", "static"} {
+		ch, hosts, static, err = deployTargets(recs, kind, "", "", noChannels)
+		if err != nil || ch != "canary/dev" || len(hosts) != 1 || hosts[0] != "a.test" || static {
+			t.Fatalf("%s with records: %q %v %v %v", kind, ch, hosts, static, err)
+		}
+	}
+}
+
 func TestWatchVersionSucceedsWhenHeaderMatches(t *testing.T) {
 	var mu sync.Mutex
 	ver := "old1234"

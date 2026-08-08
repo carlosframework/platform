@@ -28,6 +28,7 @@ package main
 
 import (
 	"context"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -38,9 +39,216 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/console"
+	"github.com/carlosframework/platform/internal/edge"
 	"github.com/carlosframework/platform/internal/provision"
+	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 )
+
+// assertServes checks that the edge under test answers "/" with the expected
+// site content AND stamps the expected version — the pair is the point: a
+// header that agreed with nothing on disk would be the false "verified" the
+// whole feature exists to prevent.
+func assertServes(t *testing.T, origin, wantBody, wantVersion string) {
+	t.Helper()
+	resp, err := http.Get(origin + "/")
+	if err != nil {
+		t.Fatalf("GET %s/: %v", origin, err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read body: %v", err)
+	}
+	if resp.StatusCode != http.StatusOK || string(body) != wantBody {
+		t.Fatalf("GET %s/ = %d %q, want 200 %q", origin, resp.StatusCode, body, wantBody)
+	}
+	if got := resp.Header.Get("X-Carlos-Version"); got != wantVersion {
+		t.Fatalf("X-Carlos-Version = %q, want %q (the header must name the bytes it served)", got, wantVersion)
+	}
+}
+
+// TestE2EStaticDeployThroughConsole is the same verb for the class that has
+// no instance records at all (issue #112): a static site, served by the edge
+// off the channel pointer, never adopted. Nothing can be resolved from
+// instances here, so the deploy takes its host from -host and its channel
+// from the app's own channels — and the watch works at all only because the
+// static handler now stamps X-Carlos-Version (internal/edge/static.go).
+func TestE2EStaticDeployThroughConsole(t *testing.T) {
+	useTempCredentials(t)
+	clearDeploymentEnv(t)
+	checkNoRegistry := requireNoRegistryTouch(t)
+
+	const (
+		addr    = "paul@keymail.dev"
+		app     = "sitely"
+		channel = "canary/site"
+		host    = "sitely.example.test"
+	)
+
+	tmp := t.TempDir()
+	relStore := release.NewDirStore(filepath.Join(tmp, "store"))
+	seed, pubB64, err := release.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	priv, err := release.ParseSigningKey(seed, "e2e")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub, err := release.ParsePublicKey(pubB64, "e2e")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cst, err := console.Open(filepath.Join(tmp, "console.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { cst.Close() })
+
+	var srv *console.Server
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		srv.ServeHTTP(w, r)
+	}))
+	t.Cleanup(ts.Close)
+	srv, err = console.NewServer(console.Config{
+		Origin:     ts.URL,
+		Keymail:    "http://keymail.invalid",
+		Registry:   filepath.Join(tmp, "registry.db"),
+		Releases:   relStore,
+		ReleasePub: pub,
+		Key:        priv,
+		AppScheme:  "http",
+		AppsDomain: "oncarlos.test",
+	}, cst)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := cst.AddMember(console.OpsAccountID, addr, console.RoleOwner, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cst.CreateAppIn(console.OpsAccountID, app, addr, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	token, expiresAt := e2eDeviceLogin(t, ts.URL, cst, addr, "e2e@laptop")
+	credFile, err := loadCredentials()
+	if err != nil {
+		t.Fatal(err)
+	}
+	credFile.put(credential{Console: ts.URL, Address: addr, Token: token, ExpiresAt: expiresAt})
+	if err := credFile.save(); err != nil {
+		t.Fatal(err)
+	}
+
+	// The site's edge is the REAL one: an edge.Edge with static serving
+	// enabled over the same store and pubkey the console writes through, and
+	// its static route pointed at the same channel. So the header the watch
+	// judges is the one internal/edge/static.go actually stamps — the two
+	// halves of #112 meeting, rather than each being tested against a mock of
+	// the other. The registry here is the EDGE's own, in the test's temp dir;
+	// checkNoRegistry still guards the one the CLI must never open.
+	//
+	// SetStaticRecheck(0) collapses the recheck window: the window is real in
+	// production (and is what the muted watch line is about) but waiting one
+	// out here would buy nothing but a minute per run.
+	edgeReg, err := registry.Open(filepath.Join(tmp, "edge-registry.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { edgeReg.Close() })
+	ed, err := edge.New(edgeReg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ed.EnableStatic(relStore, pub, filepath.Join(tmp, "edge-cache"))
+	ed.SetStaticRecheck(0)
+	edgeSrv := httptest.NewServer(ed)
+	t.Cleanup(edgeSrv.Close)
+	// The edge matches on the request's Host with the port stripped, and the
+	// watch dials this loopback server, so the route's host is 127.0.0.1 —
+	// the public name lives in -host, which is what gets printed.
+	if err := edgeReg.Upsert(registry.Route{
+		Host: "127.0.0.1", Kind: "static", App: app, Channel: channel, Status: "ready",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := ed.Reload(); err != nil {
+		t.Fatal(err)
+	}
+	origOrigin := watchOrigin
+	watchOrigin = func(h string) string {
+		if h != host {
+			t.Errorf("watch dialled an unexpected host %q, want %q", h, host)
+		}
+		return edgeSrv.URL
+	}
+	t.Cleanup(func() { watchOrigin = origOrigin })
+
+	siteDir := filepath.Join(tmp, "site")
+	if err := os.MkdirAll(siteDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(siteDir, "index.html"), []byte("v1"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// --- run 1: the app has no channels yet, so -channel names one --------
+	buf := captureStdout(t)
+	runDeploy([]string{"-app", app, "-account", "ops", "-kind", "static", "-version", "sha0001",
+		"-channel", channel, "-host", host, "-timeout", "30s", siteDir})
+	out := buf.String()
+	for _, wantLine := range []string{
+		"shipped " + app + " sha0001",
+		"promoted " + app + " sha0001 -> " + channel,
+		"re-checks its channel",
+		"live https://" + host,
+	} {
+		if !strings.Contains(out, wantLine) {
+			t.Fatalf("static deploy stdout missing %q:\n%s", wantLine, out)
+		}
+	}
+	ptr, err := release.Channel(context.Background(), relStore, pub, release.OpsAccount, app, channel)
+	if err != nil {
+		t.Fatalf("channel after deploy: %v", err)
+	}
+	if ptr.Version != "sha0001" {
+		t.Fatalf("%s points at %q, want sha0001", channel, ptr.Version)
+	}
+	m, err := release.GetManifest(context.Background(), relStore, release.OpsAccount, app, "sha0001")
+	if err != nil {
+		t.Fatalf("manifest after deploy: %v", err)
+	}
+	if m.Kind != "static" {
+		t.Fatalf("manifest kind = %q, want static", m.Kind)
+	}
+	// The bytes and the stamp agree, straight off the real handler: "live"
+	// meant the site tree, not a header floating free of any content.
+	assertServes(t, edgeSrv.URL, "v1", "sha0001")
+
+	// --- run 2: no -channel at all. The app now has exactly one channel, so
+	// deploy resolves it from the channels API — the instance-less
+	// equivalent of resolving from an instance record.
+	if err := os.WriteFile(filepath.Join(siteDir, "index.html"), []byte("v2"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	buf.Reset()
+	runDeploy([]string{"-app", app, "-account", "ops", "-kind", "static", "-version", "sha0002",
+		"-host", host, "-timeout", "30s", siteDir})
+	out = buf.String()
+	if !strings.Contains(out, "promoted "+app+" sha0002 -> "+channel) {
+		t.Fatalf("channel was not resolved from the app's one channel:\n%s", out)
+	}
+	if !strings.Contains(out, "live https://"+host) {
+		t.Fatalf("static deploy did not confirm the URL:\n%s", out)
+	}
+	if strings.Contains(out, edgeSrv.URL) {
+		t.Fatalf("deploy printed the test's loopback origin instead of the public URL:\n%s", out)
+	}
+	assertServes(t, edgeSrv.URL, "v2", "sha0002")
+
+	checkNoRegistry()
+}
 
 // TestE2EDeployThroughConsole is the full verb: one command takes an
 // unshipped binary to a URL that serves it.

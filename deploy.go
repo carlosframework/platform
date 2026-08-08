@@ -36,9 +36,9 @@ func runDeploy(args []string) {
 	ver := fs.String("version", "", "version (default: git rev-parse --short HEAD)")
 	target := fs.String("target", "linux-arm64", "GOOS-GOARCH the binary was built for (binary kind, single file)")
 	capsFile := fs.String("capabilities", "", "path to a JSON capability block (internal/caps) to embed in the manifest")
-	channelFlag := fs.String("channel", "", "channel to promote to (default: resolved from the app's instances; error if they disagree)")
-	hostFlag := fs.String("host", "", "scope channel resolution and the watch to one instance host")
-	timeout := fs.Duration("timeout", 120*time.Second, "how long to watch the URL before failing")
+	channelFlag := fs.String("channel", "", "channel to promote to (default: resolved from the app's instances, or its one channel if it has no instances; error if ambiguous)")
+	hostFlag := fs.String("host", "", "scope channel resolution and the watch to one instance host (required for an app with no instances, e.g. a static site)")
+	timeout := fs.Duration("timeout", defaultDeployTimeout, "how long to watch the URL before failing")
 	fs.Parse(args)
 	if *app == "" || fs.NArg() == 0 {
 		log.Fatal("usage: carlos deploy -app <a> [-version <sha>] [-kind binary|static] [-target linux-arm64] " +
@@ -65,26 +65,10 @@ func runDeploy(args []string) {
 	if err != nil {
 		log.Fatalf("deploy: list instances: %v", err)
 	}
-	var channel string
-	var hosts []string
-	if *channelFlag != "" {
-		// Explicit channel: no ambiguity to resolve. Watch the instances that
-		// follow it (none is fine — promote still lands; the watch is skipped
-		// with a note, since there is nothing that will serve this channel).
-		// -host is still validated against the instance list even here: a
-		// typo'd host must be its own error, not silently absorbed into "no
-		// instance follows this channel" once ship and promote have already
-		// run (finding 3, task-9 review).
-		channel = *channelFlag
-		hosts, err = filterChannelHosts(recs, channel, *hostFlag)
-		if err != nil {
-			log.Fatalf("deploy: %v", err)
-		}
-	} else {
-		channel, hosts, err = resolveDeployChannel(recs, *hostFlag)
-		if err != nil {
-			log.Fatalf("deploy: %v", err)
-		}
+	channel, hosts, staticDeploy, err := deployTargets(recs, *kind, *channelFlag, *hostFlag,
+		func() ([]apiChannel, error) { return sess.channels(ctx, acct, *app) })
+	if err != nil {
+		log.Fatalf("deploy: %v", err)
 	}
 	// printBanner=false: the "using ..." line already printed above, before
 	// the instance list — so a listing failure still names the console —
@@ -105,6 +89,18 @@ func runDeploy(args []string) {
 		mutedf(stdout, "no instance follows %s — promoted, nothing to watch (carlos instances create to add one)\n", channel)
 		return
 	}
+	if staticDeploy {
+		// The watch rule is unchanged — version match AND 2xx — but the wait
+		// needs explaining: a static route trusts a resolved channel pointer
+		// for a whole recheck window, and the probe's cache-bust does NOT
+		// shorten that (it defeats the edge's HTTP response cache, not the
+		// handler's own trust window). The default timeout already outlasts
+		// one window (defaultDeployTimeout, pinned by test), so nothing here
+		// adjusts the clock — the operator just gets told why "promoted" can
+		// sit in front of the old page for a minute.
+		mutedf(stdout, "watching %s — a static route re-checks its channel about every %ds, so the URL can take that long to flip\n",
+			strings.Join(hosts, ", "), int(staticRecheckWindow.Seconds()))
+	}
 	targets := make([]watchTarget, 0, len(hosts))
 	for _, h := range hosts {
 		targets = append(targets, watchTarget{Host: h, Origin: watchOrigin(h)})
@@ -112,6 +108,120 @@ func runDeploy(args []string) {
 	if err := watchVersion(stdout, targets, *ver, *timeout, 2*time.Second); err != nil {
 		log.Fatalf("deploy: %v", err)
 	}
+}
+
+// defaultDeployTimeout is how long -timeout watches a URL before failing,
+// unless the operator says otherwise. It has to outlast one static recheck
+// window with room to spare, or a static deploy that was always going to land
+// times out first — TestDefaultDeployTimeoutOutlastsAStaticRecheck pins that,
+// so lowering this without raising the watch is a test failure, not a
+// mysterious timeout in production.
+const defaultDeployTimeout = 120 * time.Second
+
+// staticRecheckWindow mirrors internal/edge/static.go's staticRecheck: how
+// long a static route trusts a resolved channel pointer before re-reading it.
+// It is stated here rather than imported because it is a property of the EDGE
+// being watched — possibly an older build than this CLI — so sharing the
+// constant would promise a match this process cannot know it has.
+const staticRecheckWindow = 60 * time.Second
+
+// deployTargets decides what this deploy promotes to and what it then watches,
+// and reports whether it took the static path. It is a function, not a stretch
+// of runDeploy, so the decision can be tested without a console: `channels` is
+// called only where the static path actually needs it (a lazy closure over
+// apiSession.channels in the verb; a stub in tests).
+//
+// Zero instance records mean different things per kind, and the split matters:
+//   - static: there are no records BY DESIGN — the edge serves the route off
+//     the channel pointer and nothing is ever adopted — so host and channel
+//     have to come from -host and -channel/the app's channels (issue #112).
+//   - binary: the records simply aren't there yet, which is the pre-existing
+//     "no instance follows this channel — promoted, nothing to watch" shape.
+//     It keeps its old behaviour verbatim: this branch must not demand -host
+//     from a binary app, nor tell it about static recheck windows.
+func deployTargets(recs []apiInstanceRecord, kind, channelFlag, hostFlag string,
+	channels func() ([]apiChannel, error)) (channel string, hosts []string, static bool, err error) {
+	if len(recs) == 0 && kind == "static" {
+		hosts, err := staticDeployHosts(hostFlag)
+		if err != nil {
+			return "", nil, true, err
+		}
+		if channelFlag != "" {
+			return channelFlag, hosts, true, nil
+		}
+		chans, err := channels()
+		if err != nil {
+			return "", nil, true, fmt.Errorf("list channels: %w", err)
+		}
+		channel, err := staticDeployChannel(chans)
+		if err != nil {
+			return "", nil, true, err
+		}
+		return channel, hosts, true, nil
+	}
+	if channelFlag != "" {
+		// Explicit channel: no ambiguity to resolve. Watch the instances that
+		// follow it (none is fine — promote still lands; the watch is skipped
+		// with a note, since there is nothing that will serve this channel).
+		// -host is still validated against the instance list even here: a
+		// typo'd host must be its own error, not silently absorbed into "no
+		// instance follows this channel" once ship and promote have already
+		// run (finding 3, task-9 review).
+		hosts, err := filterChannelHosts(recs, channelFlag, hostFlag)
+		if err != nil {
+			return "", nil, false, err
+		}
+		return channelFlag, hosts, false, nil
+	}
+	channel, hosts, err = resolveDeployChannel(recs, hostFlag)
+	return channel, hosts, false, err
+}
+
+// staticDeployHosts resolves the hosts a NO-INSTANCE deploy watches. There is
+// nothing to resolve them FROM — that is the whole point — so the flag is
+// required, and its absence is refused before ship and promote run rather
+// than after, when the only remaining honest report would be "promoted,
+// nothing to watch".
+func staticDeployHosts(hostFlag string) ([]string, error) {
+	if hostFlag == "" {
+		return nil, errors.New("this app has no instance records — a static site is served by the edge straight from its\n" +
+			"channel pointer, so nothing is ever adopted and no instance exists to resolve a host from.\n" +
+			"Name the hostname the site answers on, so the deploy can watch it:\n" +
+			"  carlos deploy -app <a> -kind static -host carlosframework.com <site-dir>")
+	}
+	return []string{hostFlag}, nil
+}
+
+// staticDeployChannel picks the channel a NO-INSTANCE deploy promotes to,
+// from the app's own channels — the only record of what this app releases
+// onto once instance records are off the table. One channel is unambiguous;
+// zero and several are both for a human to settle with -channel, in
+// resolveDeployChannel's style: name what was found, name the flag that
+// breaks the tie, guess at nothing.
+//
+// A channel row can also carry an Err: the console's channels endpoint emits
+// {"channel": name, "error": ...} for a pointer it could not verify. Reading
+// only the name would resolve to — and then promote onto — a channel whose
+// pointer is unreadable or unsigned, so the one-channel case refuses on it.
+func staticDeployChannel(chans []apiChannel) (string, error) {
+	names := make([]string, 0, len(chans))
+	for _, ch := range chans {
+		names = append(names, ch.Channel)
+	}
+	if len(names) == 1 {
+		if chans[0].Err != "" {
+			return "", fmt.Errorf("this app's only channel %s is unreadable (%s) — resolving to it would promote onto "+
+				"a pointer the console cannot verify; fix it, or name a channel with -channel", chans[0].Channel, chans[0].Err)
+		}
+		return names[0], nil
+	}
+	if len(names) == 0 {
+		return "", errors.New("this app has no channels yet, and no instances to resolve one from — " +
+			"pass -channel to name the channel to promote onto")
+	}
+	sort.Strings(names)
+	return "", fmt.Errorf("this app has several channels and no instances to resolve one from — "+
+		"pass -channel to pick one: %s", strings.Join(names, ", "))
 }
 
 // requireDeployAPISession resolves signed-in mode for deploy, refusing
@@ -155,6 +265,8 @@ func gitShortHead() string {
 // left to resolve. With no host, every instance must already agree on one
 // channel — several distinct channels is treated as ambiguity for a human to
 // break with -channel or -host, not something this verb should guess at.
+// runDeploy no longer reaches this with zero records (that is the
+// no-instance/static path above), but the check stays as its own guard.
 func resolveDeployChannel(recs []apiInstanceRecord, hostFlag string) (channel string, hosts []string, err error) {
 	if len(recs) == 0 {
 		return "", nil, errors.New("no instances — create one: carlos instances create -app <a> -host <h> -channel <ch>")
