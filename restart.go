@@ -49,8 +49,16 @@ func runRestart(args []string) {
 	// and this terminal is not watching them do it. Claiming a restart here
 	// would be the same lie issue #110 was made of, told by the CLI instead of
 	// a header.
-	fmt.Fprintf(stdout, "%s for %s/%s — instances cycle within seconds "+
-		"(hibernating instances stay asleep and pick it up on wake)\n",
+	//
+	// It also does not promise that everything is back up in seconds, because
+	// that is not how the box behaves: long-running tenants are restarted
+	// within seconds, while exec-backed instances are STOPPED within seconds
+	// and respawn on their next request or scheduled run — which for an idle
+	// app may be a while, and is the correct behaviour, not a delay to
+	// apologise for.
+	fmt.Fprintf(stdout, "%s for %s/%s — running instances stop within seconds; "+
+		"long-running ones restart, on-demand ones respawn on their next request "+
+		"(sleeping instances stay asleep and start fresh when next woken)\n",
 		colorFor(stdout).ok("restart requested"), res.Account, res.App)
 }
 
