@@ -730,6 +730,14 @@ type childProc struct {
 	purge *edge.PurgeListener // nil if b.Cache was nil or ListenPurge failed
 }
 
+// Pid reports the spawned child's OS pid — the seam AwakeExecPids reads so
+// the metrics sampler can find this child under /proc (issue #118: an exec
+// child lives in the agent's own cgroup, so per-pid reads are its only
+// per-instance attribution). cmd.Process is set once Start succeeded, which
+// is the only way a childProc is ever constructed, and stays valid for the
+// struct's life.
+func (p *childProc) Pid() int { return p.cmd.Process.Pid }
+
 func (p *childProc) Exited() bool {
 	select {
 	case <-p.done:

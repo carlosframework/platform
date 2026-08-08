@@ -121,9 +121,12 @@ zeros.
 - `internal/activator`: `AwakeExecPids` over the fake-backend state
   machine — awake pid-bearing procs listed; waking/stopping/exited/
   pid-less excluded.
-- `internal/host`: merge-function test (cgroup+exec compose, collision
-  precedence, both-empty → nil); loop-level test that a sample tick
-  carries exec readings through to `Sample.Units`.
+- `internal/host`: keying test (exec readings publish under
+  `carlos-app@<host>.service` — get this wrong and readings match
+  nothing) and merge test (cgroup+exec compose, collision precedence,
+  both-empty → nil). The tick→`Sample.Units` flow is already pinned by
+  the existing fixture tick tests; the composed production probe itself
+  follows the package's untested-seam convention.
 
 ## Deploy
 

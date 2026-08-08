@@ -162,7 +162,14 @@ func RunAgent(args []string) {
 	go statusLoop(reg)
 	go domainsLoop(reg, peekAcmeCache(args))
 	go instancesLoop(reg)
-	go metricsLoop()
+	// The metrics loop reads awake exec children from the activator (issue
+	// #118: they live in the agent's own cgroup, invisible to the unit walk);
+	// with no activator armed there are no exec children to read.
+	var execPids func() map[string]int
+	if svc != nil {
+		execPids = svc.AwakeExecPids
+	}
+	go metricsLoop(execPids)
 	go configSyncLoop(reg, svc, dd)
 	go configGenLoop(reg, svc, dd)
 	go socketAdvisoryLoop(reg, svc)
