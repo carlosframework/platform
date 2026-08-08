@@ -629,8 +629,9 @@ type InstanceMetrics struct {
 	// is false, where it decides what the absence of readings may claim: a
 	// hibernating instance is presumed asleep, anything else is NOT — it may
 	// be serving right now from outside per-instance accounting (a bespoke
-	// unit like keymail-relay.service, or an exec child of the agent), and
-	// the template must not assert a sleep state nobody observed.
+	// unit like keymail-relay.service, or an exec child on a box whose agent
+	// has no delegated subtree yet), and the template must not assert a
+	// sleep state nobody observed.
 	Hibernate bool
 }
 
@@ -643,11 +644,12 @@ type InstanceMetrics struct {
 // was unreadable, which renders as the usual em-dash.)
 func (m InstanceMetrics) Reporting() bool { return m.Box != "" }
 
-// OwnerAppMetrics filters the cached 48h sweep down to EXACTLY the units
-// carlos-app@<host>.service for the given hosts. It returns unit-level rows
-// only — no host totals, no other units, no alert data. The allowlist is the
-// hosts slice the caller derived from the app's OWN routes; nothing else can
-// enter the view.
+// OwnerAppMetrics filters the cached 48h sweep down to EXACTLY the given
+// hosts' own per-instance readings — carlos-app@<host>.service for a
+// unit-backed tenant, carlos-exec@<host> for an exec-backed one. It returns
+// unit-level rows only — no host totals, no other units, no alert data. The
+// allowlist is the hosts slice the caller derived from the app's OWN routes;
+// nothing else can enter the view.
 //
 // Every allowlisted host gets exactly one row, in host order, whether or not
 // the sweep saw it: a host with no unit data is an UNKNOWN row (nil
@@ -657,12 +659,18 @@ func (s *Server) OwnerAppMetrics(ctx context.Context, hosts []string) ([]Instanc
 	// The allowlist, keyed by the one unit name each host can legally match.
 	// Matching is exact-string on this map: a unit the caller did not ask
 	// for cannot be reached by any path below.
-	want := make(map[string]string, len(hosts))
+	want := make(map[string]string, 2*len(hosts))
 	for _, h := range hosts {
 		if h == "" {
 			continue
 		}
+		// Two legal keys per host: the systemd unit a unit-backed tenant
+		// reports under, and the delegated exec cgroup an exec-backed one
+		// does. One route, one backing — a host can't legally report under
+		// both at once; if both ever appear in a sweep, the freshest-box
+		// rule below picks deterministically, no special case.
 		want[activator.UnitName(h)] = h
+		want[activator.ExecName(h)] = h
 	}
 	if len(want) == 0 {
 		return nil, nil
@@ -706,12 +714,21 @@ func (s *Server) OwnerAppMetrics(ctx context.Context, hosts []string) ([]Instanc
 		}
 	}
 
-	rows := make([]InstanceMetrics, 0, len(want))
-	for _, host := range want {
-		if row, ok := found[host]; ok {
+	// Iterate the callers' hosts, not want's values: want now carries TWO
+	// keys per host, and "every allowlisted host gets exactly one row" is a
+	// promise about hosts, not keys. seen collapses duplicate input hosts,
+	// which the old unique-keyed map did implicitly.
+	rows := make([]InstanceMetrics, 0, len(hosts))
+	seen := make(map[string]bool, len(hosts))
+	for _, h := range hosts {
+		if h == "" || seen[h] {
+			continue
+		}
+		seen[h] = true
+		if row, ok := found[h]; ok {
 			rows = append(rows, row)
 		} else {
-			rows = append(rows, InstanceMetrics{Host: host})
+			rows = append(rows, InstanceMetrics{Host: h})
 		}
 	}
 	sort.Slice(rows, func(i, j int) bool { return rows[i].Host < rows[j].Host })

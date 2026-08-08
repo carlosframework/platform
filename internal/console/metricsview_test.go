@@ -1251,3 +1251,101 @@ func TestSparkPointsDownsampleKeepsNilUnknown(t *testing.T) {
 		}
 	}
 }
+
+// TestOwnerAppMetricsSeesExecBackedInstances pins the second allowlist key:
+// an exec-backed host reports under carlos-exec@<host> (the delegated
+// cgroup's verbatim name, no .service), and its readings reach the owner
+// row exactly like a unit-backed tenant's. Another tenant's exec cgroup
+// stays invisible — the allowlist boundary holds for the new key form too.
+func TestOwnerAppMetricsSeesExecBackedInstances(t *testing.T) {
+	srv, rel := newMetricsFixture(t)
+	ctx := context.Background()
+	at := time.Now().UTC().Add(-time.Minute)
+	if err := metrics.WriteRaw(ctx, rel, metrics.RawChunk{
+		V: 1, Box: "box-a", Hour: metrics.HourOf(at),
+		Samples: []metrics.Sample{{
+			At: at,
+			Units: map[string]metrics.UnitSample{
+				"carlos-exec@keymail.example.com": {CPUFrac: p(0.22), MemBytes: pi64(2048)},
+				"carlos-exec@other.example.com":   {CPUFrac: p(0.44), MemBytes: pi64(4096)},
+			},
+		}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	rows, err := srv.OwnerAppMetrics(ctx, []string{"keymail.example.com"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 1 {
+		t.Fatalf("rows = %+v, want exactly the one allowlisted host", rows)
+	}
+	got := rows[0]
+	if got.Host != "keymail.example.com" || !got.Reporting() {
+		t.Fatalf("exec-backed host not reporting: %+v", got)
+	}
+	if got.CPUFrac == nil || *got.CPUFrac != 0.22 {
+		t.Fatalf("CPU = %v, want 0.22", got.CPUFrac)
+	}
+	if got.MemBytes == nil || *got.MemBytes != 2048 {
+		t.Fatalf("mem = %v, want 2048", got.MemBytes)
+	}
+	if got.SparkCPU == "" || got.SparkMem == "" {
+		t.Fatalf("sparklines empty: %+v", got)
+	}
+	if got.CPUFrac != nil && *got.CPUFrac == 0.44 {
+		t.Fatalf("row carries another tenant's exec reading: %+v", got)
+	}
+}
+
+// TestOwnerAppMetricsExecAndUnitKeysNeverDoubleReport pins the spec's
+// no-double-report property: a host can't legally report under both key
+// forms at once (one route, one backing), but if a sweep ever carries both
+// — a backing flip mid-window, two boxes — the existing freshest-box rule
+// picks ONE deterministically. No special case, still exactly one row.
+func TestOwnerAppMetricsExecAndUnitKeysNeverDoubleReport(t *testing.T) {
+	srv, rel := newMetricsFixture(t)
+	ctx := context.Background()
+	fresher := time.Now().UTC().Add(-time.Minute)
+	older := fresher.Add(-2 * time.Minute)
+	// The older box reports the host as a systemd unit, the fresher box as
+	// an exec cgroup — the flip-mid-window shape.
+	if err := metrics.WriteRaw(ctx, rel, metrics.RawChunk{
+		V: 1, Box: "box-old", Hour: metrics.HourOf(older),
+		Samples: []metrics.Sample{{
+			At: older,
+			Units: map[string]metrics.UnitSample{
+				"carlos-app@flip.example.com.service": {CPUFrac: p(0.99), MemBytes: pi64(9999)},
+			},
+		}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := metrics.WriteRaw(ctx, rel, metrics.RawChunk{
+		V: 1, Box: "box-new", Hour: metrics.HourOf(fresher),
+		Samples: []metrics.Sample{{
+			At: fresher,
+			Units: map[string]metrics.UnitSample{
+				"carlos-exec@flip.example.com": {CPUFrac: p(0.11), MemBytes: pi64(1111)},
+			},
+		}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	rows, err := srv.OwnerAppMetrics(ctx, []string{"flip.example.com"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 1 {
+		t.Fatalf("rows = %+v, want exactly one row for the host, never two", rows)
+	}
+	got := rows[0]
+	if got.Box != "box-new" {
+		t.Fatalf("Box = %q, want the freshest box-new: %+v", got.Box, got)
+	}
+	if got.CPUFrac == nil || *got.CPUFrac != 0.11 {
+		t.Fatalf("CPU = %v, want the freshest box's 0.11", got.CPUFrac)
+	}
+}
