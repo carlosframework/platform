@@ -51,6 +51,14 @@ type Manifest struct {
 	Commit  string `json:"commit,omitempty"`
 	BuiltBy string `json:"built_by,omitempty"`
 	BuiltAt string `json:"built_at,omitempty"`
+	// Label and Notes are the human half of a release (release versioning
+	// spec, 2026-08-08): a short one-line intent ("fixing modals") and a
+	// changelog fragment, both written at ship time. ADDITIVE to schema 1
+	// exactly as Capabilities was — absent from every manifest written
+	// before the fields existed, omitted from marshal when empty, ignored
+	// by old binaries. Nothing on the adopt path reads either.
+	Label string `json:"label,omitempty"`
+	Notes string `json:"notes,omitempty"`
 	// Artifacts is keyed "linux-arm64" etc for binaries, or "site" for a
 	// static tree tar.
 	Artifacts map[string]Artifact `json:"artifacts"`
@@ -147,6 +155,13 @@ type Promotion struct {
 const (
 	historyMax = 10
 	auditMax   = 20
+)
+
+// MaxLabelLen / MaxNotesLen bound the human half of a manifest. The label
+// is a table cell; the notes are a changelog fragment, not a novel.
+const (
+	MaxLabelLen = 120
+	MaxNotesLen = 16 << 10
 )
 
 // Bucket keys, account-scoped: app names are unique WITHIN an account, so the
@@ -264,6 +279,12 @@ func validateManifest(m *Manifest) error {
 		if a.Size < 0 {
 			return fmt.Errorf("artifact %s: negative size", k)
 		}
+	}
+	if len(m.Label) > MaxLabelLen || strings.ContainsAny(m.Label, "\r\n") {
+		return fmt.Errorf("label: one line, at most %d characters", MaxLabelLen)
+	}
+	if len(m.Notes) > MaxNotesLen {
+		return fmt.Errorf("notes: at most %d bytes", MaxNotesLen)
 	}
 	// LAST, and deliberately the same call on both sides of the trust chain:
 	// Ship runs validateManifest before writing a byte (a human is present to

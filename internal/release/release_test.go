@@ -1,6 +1,7 @@
 package release
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"encoding/base64"
@@ -774,5 +775,55 @@ func TestFastTrackIsAdditiveOnTheWire(t *testing.T) {
 	}
 	if old.Version != "v1" {
 		t.Fatalf("old shape read version %q", old.Version)
+	}
+}
+
+func TestManifestLabelNotesAdditive(t *testing.T) {
+	// A manifest written before label/notes existed must still parse (the
+	// production buckets are full of them) …
+	old := []byte(`{"schema":1,"app":"km","version":"de2766f8","kind":"binary","artifacts":{"linux-arm64":{"file":"linux-arm64","sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","size":1}}}`)
+	var m Manifest
+	if err := json.Unmarshal(old, &m); err != nil {
+		t.Fatalf("old manifest no longer parses: %v", err)
+	}
+	if m.Label != "" || m.Notes != "" {
+		t.Fatalf("absent fields decoded non-empty: %q %q", m.Label, m.Notes)
+	}
+	// … and a label-free manifest must MARSHAL byte-identically to before,
+	// or idempotent re-ship of an old release breaks on its own metadata.
+	out, err := json.Marshal(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(out, []byte("label")) || bytes.Contains(out, []byte("notes")) {
+		t.Fatalf("empty label/notes leaked into marshal: %s", out)
+	}
+}
+
+func TestValidateManifestLabelNotesLimits(t *testing.T) {
+	base := func() *Manifest {
+		return &Manifest{Schema: 1, App: "km", Version: "0.5.0-1", Kind: "binary",
+			Artifacts: map[string]Artifact{"linux-arm64": {File: "linux-arm64", SHA256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", Size: 1}}}
+	}
+	m := base()
+	m.Label = "fixing modals"
+	m.Notes = "- rounded the corners\n- fixed the focus trap"
+	if err := validateManifest(m); err != nil {
+		t.Fatalf("valid label/notes refused: %v", err)
+	}
+	m = base()
+	m.Label = strings.Repeat("x", MaxLabelLen+1)
+	if err := validateManifest(m); err == nil {
+		t.Fatal("overlong label accepted")
+	}
+	m = base()
+	m.Label = "two\nlines"
+	if err := validateManifest(m); err == nil {
+		t.Fatal("multi-line label accepted")
+	}
+	m = base()
+	m.Notes = strings.Repeat("x", MaxNotesLen+1)
+	if err := validateManifest(m); err == nil {
+		t.Fatal("overlong notes accepted")
 	}
 }
