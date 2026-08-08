@@ -1662,10 +1662,16 @@ func TestAPIShipLabelLimits(t *testing.T) {
 		version string
 		label   string
 		notes   string
+		wantErr string // substring the refusal must contain
 	}{
-		{"label too long", "lbl0001", strings.Repeat("x", release.MaxLabelLen+1), ""},
-		{"label multi-line", "lbl0002", "line one\nline two", ""},
-		{"notes too big", "lbl0003", "", strings.Repeat("x", release.MaxNotesLen+1)},
+		{"label too long", "lbl0001", strings.Repeat("x", release.MaxLabelLen+1), "", "label: one line"},
+		{"label multi-line", "lbl0002", "line one\nline two", "", "label: one line"},
+		// One byte over MaxNotesLen — well inside apiShipMetaMaxBytes, so this
+		// must reach release.ValidateLabelNotes's own refusal rather than
+		// tripping the meta part's outer size limit first (the bug the
+		// apiShipMetaMaxBytes budget exists to avoid: a truncated-JSON
+		// "malformed meta part" instead of the notes-specific message).
+		{"notes too big", "lbl0003", "", strings.Repeat("x", release.MaxNotesLen+1), "notes: at most"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -1674,10 +1680,44 @@ func TestAPIShipLabelLimits(t *testing.T) {
 			if status != http.StatusBadRequest {
 				t.Fatalf("%s = %d %v, want 400", c.name, status, out)
 			}
+			if !strings.Contains(str(t, out, "error"), c.wantErr) {
+				t.Fatalf("%s: error = %q, want it to contain %q (proves the real check was reached, not a truncated meta part)",
+					c.name, str(t, out, "error"), c.wantErr)
+			}
 			if _, err := release.GetManifest(context.Background(), fx.rel, release.OpsAccount, "titogo", c.version); err == nil {
 				t.Fatalf("%s: a manifest was stored despite the refusal", c.name)
 			}
 		})
+	}
+}
+
+// TestAPIShipLargeNotesSucceed: notes comfortably within release.MaxNotesLen
+// but well past the meta part's OLD flat 8KiB reader limit must still ship —
+// apiShipMetaMaxBytes exists precisely so a caller inside the documented
+// ceiling never meets "malformed meta part" for a value the spec calls
+// valid.
+func TestAPIShipLargeNotesSucceed(t *testing.T) {
+	fx := newConsoleFixture(t)
+	if _, err := fx.st.CreateAppIn(OpsAccountID, "titogo", "paul@keymail.dev", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	token := cliToken(t, fx, "paul@keymail.dev", "code-ship-bignotes")
+
+	notes := strings.Repeat("- fixed a thing\n", 640) // ~10KiB, well past the old 8KiB cap
+	if len(notes) <= 8<<10 || len(notes) > release.MaxNotesLen {
+		t.Fatalf("test fixture notes = %d bytes, want >8KiB and <= MaxNotesLen(%d)", len(notes), release.MaxNotesLen)
+	}
+	status, out := postShip(t, fx.ts.URL+"/api/cli/apps/bab/titogo/releases", token,
+		[]shipPart{metaPartFull(t, "big0001", "binary", "", notes), {name: "linux-arm64", body: randomBytes(t, 64)}})
+	if status != http.StatusCreated {
+		t.Fatalf("~10KiB notes ship = %d %v, want 201", status, out)
+	}
+	m, err := release.GetManifest(context.Background(), fx.rel, release.OpsAccount, "titogo", "big0001")
+	if err != nil {
+		t.Fatalf("manifest: %v", err)
+	}
+	if m.Notes != notes {
+		t.Fatalf("stored notes length = %d, want %d (bytes must survive intact)", len(m.Notes), len(notes))
 	}
 }
 

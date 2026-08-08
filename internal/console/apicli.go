@@ -640,6 +640,15 @@ const (
 	apiShipMaxPartsBinary = 8
 )
 
+// apiShipMetaMaxBytes bounds the "meta" part's own JSON — separately from
+// apiShipMaxBytes, which bounds the whole request (meta plus every
+// artifact). release.MaxNotesLen is the biggest single field meta carries;
+// the extra 8KiB is headroom for everything else in the same object
+// (version, kind, label, and a capability block). Still tiny next to
+// apiShipMaxBytes, and still read inside the same semaphore-bounded
+// handler, so this is a decode-shape bound, not a new resource exposure.
+const apiShipMetaMaxBytes = release.MaxNotesLen + 8<<10
+
 // targetRe validates a binary artifact's part NAME before it is used to
 // build a bucket key: release.ArtifactKey joins it straight into the object
 // path, so this check is path-traversal defense, not tidiness — a part
@@ -863,10 +872,27 @@ func (s *Server) handleAPIShip(w http.ResponseWriter, r *http.Request) {
 		// specific, actionable thing to be told.
 		Capabilities json.RawMessage `json:"capabilities,omitempty"`
 	}
-	// The 8KiB limit stands unchanged: a capability block is a few hundred
-	// bytes, and the CLI sends the canonical re-marshal, not a file verbatim.
-	if err := json.NewDecoder(io.LimitReader(first, 8<<10)).Decode(&meta); err != nil {
+	// The budget is release.MaxNotesLen — the biggest single field the meta
+	// part now carries — plus 8KiB of headroom for everything else in it:
+	// version, kind, label, and a capability block (a few hundred bytes, the
+	// CLI's canonical re-marshal rather than a file verbatim). Before Notes
+	// existed this reader was a flat 8KiB; capping it at that today would
+	// truncate notes anywhere above ~8KiB mid-JSON, so a caller within
+	// release.MaxNotesLen would meet "malformed meta part" instead of the
+	// notes-specific refusal below.
+	if err := json.NewDecoder(io.LimitReader(first, apiShipMetaMaxBytes)).Decode(&meta); err != nil {
 		jsonError(w, http.StatusBadRequest, "malformed meta part")
+		return
+	}
+	if meta.Kind != "binary" && meta.Kind != "static" {
+		jsonError(w, http.StatusBadRequest, `invalid kind (want "binary" or "static")`)
+		return
+	}
+	// Checked before the version is minted or validated: NextIteration below
+	// lists the app's whole releases prefix, and a label/notes refusal should
+	// not pay for that bucket round trip first.
+	if err := release.ValidateLabelNotes(meta.Label, meta.Notes); err != nil {
+		jsonError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	ver := strings.TrimSpace(meta.Version)
@@ -897,18 +923,6 @@ func (s *Server) handleAPIShip(w http.ResponseWriter, r *http.Request) {
 		}
 	} else if !release.ValidVersion(ver) || ver == "dev" {
 		jsonError(w, http.StatusBadRequest, "invalid version")
-		return
-	}
-	if meta.Kind != "binary" && meta.Kind != "static" {
-		jsonError(w, http.StatusBadRequest, `invalid kind (want "binary" or "static")`)
-		return
-	}
-	if len(meta.Label) > release.MaxLabelLen || strings.ContainsAny(meta.Label, "\r\n") {
-		jsonError(w, http.StatusBadRequest, fmt.Sprintf("label: one line, at most %d characters", release.MaxLabelLen))
-		return
-	}
-	if len(meta.Notes) > release.MaxNotesLen {
-		jsonError(w, http.StatusBadRequest, fmt.Sprintf("notes: at most %d bytes", release.MaxNotesLen))
 		return
 	}
 	// Decoded and validated HERE — before a single artifact part is read, let

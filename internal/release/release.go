@@ -164,6 +164,23 @@ const (
 	MaxNotesLen = 16 << 10
 )
 
+// ValidateLabelNotes is the one home for the label/notes bounds and their
+// refusal text — called from validateManifest (Ship and every GetManifest
+// read) AND from the console API's handleAPIShip, which must reach the same
+// verdict before a single artifact byte crosses the wire rather than only
+// after release.Ship re-derives it. Keeping the messages here means a future
+// change to either limit, or its wording, has one call site to edit rather
+// than two copies that can drift.
+func ValidateLabelNotes(label, notes string) error {
+	if len(label) > MaxLabelLen || strings.ContainsAny(label, "\r\n") {
+		return fmt.Errorf("label: one line, at most %d characters", MaxLabelLen)
+	}
+	if len(notes) > MaxNotesLen {
+		return fmt.Errorf("notes: at most %d bytes", MaxNotesLen)
+	}
+	return nil
+}
+
 // Bucket keys, account-scoped: app names are unique WITHIN an account, so the
 // account sqid is part of every key and the key path itself carries the
 // app→account linkage (there is no separate linkage manifest). Channel names
@@ -280,11 +297,8 @@ func validateManifest(m *Manifest) error {
 			return fmt.Errorf("artifact %s: negative size", k)
 		}
 	}
-	if len(m.Label) > MaxLabelLen || strings.ContainsAny(m.Label, "\r\n") {
-		return fmt.Errorf("label: one line, at most %d characters", MaxLabelLen)
-	}
-	if len(m.Notes) > MaxNotesLen {
-		return fmt.Errorf("notes: at most %d bytes", MaxNotesLen)
+	if err := ValidateLabelNotes(m.Label, m.Notes); err != nil {
+		return err
 	}
 	// LAST, and deliberately the same call on both sides of the trust chain:
 	// Ship runs validateManifest before writing a byte (a human is present to
