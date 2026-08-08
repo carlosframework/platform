@@ -298,9 +298,22 @@ func (e *Edge) Reload() error {
 		// The deploy watch's proof and the human "verify with the binary you
 		// built" tell (carlos-deploy spec §7): the version this route is
 		// serving, from the row the adopt pass stamps AFTER the restart.
-		// Server:-header-grade disclosure, ruled public 2026-08-08. Reload
-		// rebuilds these handlers on every registry change — Fingerprint is
-		// content-accurate since #15 closed, so the header can't go stale.
+		// Server:-header-grade disclosure, ruled public 2026-08-08.
+		//
+		// Freshness contract: on every UNCACHED response, this is live —
+		// Reload rebuilds these handlers on every registry change, and
+		// Fingerprint is content-accurate since #15 closed, so an uncached
+		// header can't go stale. A CACHE HIT bypasses this handler entirely
+		// (ServeHTTP's GetFor/writeCached path, ahead of the wrapped proxy)
+		// and replays whatever header maybeStore froze at store time, so it
+		// can lag a promote by up to the cache's TTL (clamped to
+		// DefaultCacheMaxTTL, 5 minutes) or until a Carlos-Purge evicts the
+		// entry — Reload never purges e.cache. That lag is one-directional
+		// and fails safe for the watch: a stale entry only ever carries the
+		// OLD version, so it can read as "not yet" but never false-positive
+		// as the new one. A watcher that needs the fresh answer within the
+		// TTL window must bust the cache (e.g. a unique query string).
+
 		if t.Version != "" {
 			proxy = versionHeader(t.Version, proxy)
 		}
