@@ -356,8 +356,29 @@ func (s *Server) handleAPIPromote(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.audit(acct, app, addr, "promote", "promoted "+version+" to "+channel+" (cli)")
+	s.bumpSerial(ctx)
+	// held answers the CLI's next question without a second round trip: is the
+	// thing I just promoted actually going to be adopted, or is it waiting out
+	// a bake window? Two conditions, exactly as the browser door's flash
+	// computes them (handlePromote, server.go): the CHANNEL has a window at
+	// all, and the APP has declared production — a non-production app's boxes
+	// adopt a held channel immediately, so a hold claim would be a lie.
+	//
+	// Only beta can be both here: canary/* and edge have zero-length windows,
+	// and stable never reaches this line (the rung gate 403s it above). An
+	// UNREADABLE flag reports held, matching what the boxes will actually do —
+	// the adopt path fails TOWARD baking (spec §4), so reporting "not held"
+	// there would be the one wrong answer.
+	held := false
+	if release.HoldFor(release.DefaultHolds, channel) > 0 {
+		flag, ferr := release.GetProduction(ctx, s.cfg.Releases, s.cfg.ReleasePub, acct.Sqid, app)
+		if ferr != nil {
+			log.Printf("console: api promote production flag %s: %v", app, ferr)
+		}
+		held = ferr != nil || (flag != nil && flag.Production)
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"result": "promoted", "from": res.From, "to": res.To, "noop": false,
+		"result": "promoted", "from": res.From, "to": res.To, "noop": false, "held": held,
 	})
 }
 
@@ -430,6 +451,7 @@ func (s *Server) handleAPIRollback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.audit(acct, app, addr, "rollback", "rolled back "+channel+" to "+target+" (cli)")
+	s.bumpSerial(ctx)
 	writeJSON(w, http.StatusOK, map[string]string{"result": "rolled back"})
 }
 

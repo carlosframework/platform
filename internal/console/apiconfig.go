@@ -416,6 +416,13 @@ func (s *Server) handleAPIConfigPut(w http.ResponseWriter, r *http.Request) {
 		// what happened.
 		s.audit(acct, app, addr, "config",
 			fmt.Sprintf("config: %d set, %d unset (%s) (cli)", len(sets), removed, bundle))
+		// Box-consumed (carlos-deploy §3): the fast loop's config-sync leg
+		// renders this bundle onto every route that references it. Announced
+		// per successful write rather than once at the end, for the same
+		// reason the audit row is: the two writes below are separate CAS
+		// operations, and if the second fails the first has still landed and
+		// must still reach the boxes.
+		s.bumpSerial(ctx)
 	}
 	if req.ExecDelivery != nil {
 		// A SECOND CAS write, and deliberately not folded into the one above:
@@ -432,6 +439,7 @@ func (s *Server) handleAPIConfigPut(w http.ResponseWriter, r *http.Request) {
 			label = execDelivery
 		}
 		s.audit(acct, app, addr, "exec-delivery", "exec-delivery "+label+" (cli)")
+		s.bumpSerial(ctx)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"result": "ok", "removed": removed})
 }
@@ -468,5 +476,9 @@ func (s *Server) handleAPIConfigSync(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.audit(acct, app, addr, "config-sync", "requested config sync (cli)")
+	// This door exists to make the fleet converge NOW; the generation touch
+	// without the announcement would leave it waiting on the hourly loop it
+	// was written to skip.
+	s.bumpSerial(ctx)
 	writeJSON(w, http.StatusOK, map[string]any{"result": "requested"})
 }

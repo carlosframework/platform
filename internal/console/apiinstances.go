@@ -320,6 +320,10 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 	// response, behind an interface the deployment configures (nil =
 	// wildcard-covered). Recorded, not built.
 	s.audit(acct, app, principal, "instance-create", "created instance "+host+" (cli)")
+	// The record is what a box's reconcile leg mints a route from, so this is
+	// a box-consumed write (carlos-deploy §3): announce it, and the instance
+	// is serving seconds after signup instead of on the hour.
+	s.bumpSerial(ctx)
 	writeJSON(w, http.StatusCreated, rec)
 }
 
@@ -365,6 +369,9 @@ func (s *Server) handleAPIInstanceDelete(w http.ResponseWriter, r *http.Request)
 	// the store, and the fact worth recording is that this principal asked
 	// for this host to stop existing.
 	s.audit(acct, app, principal, "instance-delete", "deleted instance "+host+" (cli)")
+	// Retiring a route is reconcile's work too, and the direction people want
+	// FAST: the announcement is what takes the route down in seconds.
+	s.bumpSerial(ctx)
 	writeJSON(w, http.StatusOK, map[string]any{"result": "deleted"})
 }
 
@@ -549,6 +556,9 @@ func (s *Server) handleAPIInstanceEnable(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	s.audit(acct, app, addr, "instance-enable", "enabled instances under "+domain+" (cli)")
+	// The manifest names the channel every minted route follows, so a change
+	// here changes what boxes converge onto — reconcile reads it each pass.
+	s.bumpSerial(ctx)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"app": app, "domain": m.Domain, "pool": m.Pool, "channel": m.Channel,
 		"regions": m.Regions, "seed": m.Seed,
