@@ -15,6 +15,7 @@ package cgroup
 import (
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -161,4 +162,89 @@ func (m *Manager) sweepStale() {
 			m.logf("cgroup: stale %s not removed: %v", e.Name(), err)
 		}
 	}
+}
+
+// startCmd is Start's spawn seam — a package var so the clone3 refusal
+// path is testable without a seccomp filter in the loop.
+var startCmd = func(cmd *exec.Cmd) error { return cmd.Start() }
+
+// hostDir is the per-host cgroup: instance, sidecar and seed all share it —
+// a seed's first-boot cost and a sidecar's load ARE that instance's work.
+func (m *Manager) hostDir(host string) string { return filepath.Join(m.root, ExecName(host)) }
+
+// Start runs build() and starts the result inside host's cgroup. Nil-safe:
+// with no manager (or any accounting failure) the child starts exactly as
+// today — a spawn must never fail because accounting failed. build must
+// return a fully configured, unstarted Cmd; it may be called twice, because
+// a Cmd cannot be reused after a failed Start. On a non-nil error the
+// returned Cmd may be nil.
+//
+// Primary mechanism: clone3 with CLONE_INTO_CGROUP (SysProcAttr.UseCgroupFD)
+// — the child never spends a cycle in the wrong cgroup. If that start
+// fails, the cgroup fd may or may not be why (a seccomp filter older than
+// clone3 answers EPERM; so does a missing binary): retry WITHOUT the fd,
+// and only if the retry succeeds — proving the cgroup was the problem —
+// latch the fallback and move the child by PID. The window between start
+// and move charges the child's first moments to the agent: mis-accounting
+// in the safe direction.
+func (m *Manager) Start(host string, build func() *exec.Cmd) (*exec.Cmd, error) {
+	if m == nil {
+		cmd := build()
+		return cmd, startCmd(cmd)
+	}
+	dir := m.hostDir(host)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		m.logf("cgroup: %s: create cgroup: %v — spawning unaccounted", host, err)
+		cmd := build()
+		return cmd, startCmd(cmd)
+	}
+	if intoCgroupSupported && !m.fallback.Load() {
+		f, err := os.Open(dir)
+		if err != nil {
+			m.logf("cgroup: %s: open cgroup dir: %v — using PID-move fallback for this spawn", host, err)
+			return m.startAndMove(host, build)
+		}
+		cmd := build()
+		cmd.SysProcAttr = sysProcAttrInto(int(f.Fd()))
+		err = startCmd(cmd)
+		f.Close()
+		if err == nil {
+			return cmd, nil
+		}
+		firstErr := err
+		retried, retryErr := m.startAndMove(host, build)
+		if retryErr != nil {
+			return nil, retryErr // failed both ways: not the cgroup's fault
+		}
+		m.fallback.Store(true)
+		m.logf("cgroup: clone3-into-cgroup refused (%v) — latching PID-move fallback for the life of this process", firstErr)
+		return retried, nil
+	}
+	return m.startAndMove(host, build)
+}
+
+// startAndMove is the fallback spawn: plain start, then write the child's
+// PID into the host cgroup. A failed move is logged and tolerated — the
+// child runs (unaccounted), which beats not running.
+func (m *Manager) startAndMove(host string, build func() *exec.Cmd) (*exec.Cmd, error) {
+	cmd := build()
+	if err := startCmd(cmd); err != nil {
+		return nil, err
+	}
+	procs := filepath.Join(m.hostDir(host), "cgroup.procs")
+	if err := os.WriteFile(procs, []byte(strconv.Itoa(cmd.Process.Pid)), 0o644); err != nil {
+		m.logf("cgroup: %s: move pid %d: %v — child stays unaccounted", host, cmd.Process.Pid, err)
+	}
+	return cmd, nil
+}
+
+// CleanupHost removes host's per-host cgroup dir after its children exit.
+// Nil-safe and rmdir-tolerant: while a sibling (instance vs sidecar) is
+// still alive the dir is non-empty and the remove fails — the LAST exiter's
+// call succeeds, and the next agent start's sweep catches anything missed.
+func (m *Manager) CleanupHost(host string) {
+	if m == nil {
+		return
+	}
+	_ = os.Remove(m.hostDir(host))
 }

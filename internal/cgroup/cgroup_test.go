@@ -1,7 +1,9 @@
 package cgroup
 
 import (
+	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"testing"
@@ -138,4 +140,87 @@ func TestNilManagerRoot(t *testing.T) {
 	if got := m.Root(); got != "" {
 		t.Fatalf("nil Root = %q, want \"\"", got)
 	}
+}
+
+// fakeStart swaps the package's spawn seam for a recorder, restoring it on
+// cleanup. The fake never spawns anything: "success" fabricates cmd.Process
+// from our own PID so the PID-move path has a real number to write.
+func fakeStart(t *testing.T, fail func(cmd *exec.Cmd) error) *[]*exec.Cmd {
+	t.Helper()
+	var calls []*exec.Cmd
+	orig := startCmd
+	startCmd = func(cmd *exec.Cmd) error {
+		calls = append(calls, cmd)
+		if err := fail(cmd); err != nil {
+			return err
+		}
+		cmd.Process, _ = os.FindProcess(os.Getpid())
+		return nil
+	}
+	t.Cleanup(func() { startCmd = orig })
+	return &calls
+}
+
+func buildTrue() *exec.Cmd { return exec.Command("/bin/true") }
+
+// TestStartNilManagerSpawnsPlainly: the nil manager is the no-delegation
+// state — one plain start, no SysProcAttr, no filesystem writes.
+func TestStartNilManagerSpawnsPlainly(t *testing.T) {
+	calls := fakeStart(t, func(*exec.Cmd) error { return nil })
+	var m *Manager
+	cmd, err := m.Start("h.example.com", buildTrue)
+	if err != nil || cmd == nil {
+		t.Fatalf("Start = (%v, %v), want started cmd", cmd, err)
+	}
+	if len(*calls) != 1 || (*calls)[0].SysProcAttr != nil {
+		t.Fatalf("nil manager must start exactly once with no SysProcAttr: %d calls", len(*calls))
+	}
+}
+
+// TestStartGenuineSpawnFailureDoesNotLatch: when the retry-without-cgroup
+// ALSO fails, the cgroup was not the problem — the error propagates and the
+// fallback must not latch (the next spawn should still try clone3).
+func TestStartGenuineSpawnFailureDoesNotLatch(t *testing.T) {
+	root := newDelegatedRoot(t)
+	m, err := SetupAt(root, t.Logf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fakeStart(t, func(*exec.Cmd) error { return errors.New("no such binary") })
+	if _, err := m.Start("h.example.com", buildTrue); err == nil {
+		t.Fatal("Start with a failing spawn succeeded, want error")
+	}
+	if m.fallback.Load() {
+		t.Fatal("a genuine spawn failure latched the clone3 fallback")
+	}
+}
+
+// TestCleanupHost: removes an empty per-host dir, tolerates a non-empty
+// one, and is nil-safe.
+func TestCleanupHost(t *testing.T) {
+	root := newDelegatedRoot(t)
+	m, err := SetupAt(root, t.Logf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	empty := filepath.Join(root, ExecName("gone.example.com"))
+	if err := os.Mkdir(empty, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	m.CleanupHost("gone.example.com")
+	if _, err := os.Stat(empty); !os.IsNotExist(err) {
+		t.Errorf("empty host dir not removed: %v", err)
+	}
+
+	busy := filepath.Join(root, ExecName("busy.example.com"))
+	if err := os.MkdirAll(filepath.Join(busy, "child"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	m.CleanupHost("busy.example.com") // must not panic or force-remove
+	if _, err := os.Stat(busy); err != nil {
+		t.Errorf("non-empty host dir must survive: %v", err)
+	}
+
+	var nilM *Manager
+	nilM.CleanupHost("h.example.com") // must not panic
 }
