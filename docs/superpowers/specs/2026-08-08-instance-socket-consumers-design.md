@@ -43,7 +43,27 @@ So the blessed consumers group is a dedicated system group,
 `-socket-consumer <user>` flag runs `usermod -aG carlos-sockets <user>` on a
 live root (printed under a staging root). Idempotent — `usermod -aG` on an
 existing member is a no-op, so re-running bootstrap with the same flags
-converges. A missing user fails loudly via usermod's own error.
+converges. Consumer users are validated (`user.Lookup`) before any mutation:
+a typo leaves the box untouched rather than aborting bootstrap halfway.
+
+**Boot-ordering safety** (review finding, empirically verified):
+systemd-tmpfiles *drops* a line whose group doesn't resolve, and
+`carlos-edge.service` has `ReadWritePaths=/run/carlos` with no `-` prefix —
+so a tmpfiles line naming a group that doesn't exist yet turns the next
+reboot into a permanent edge-start failure. Two mechanisms close this:
+on a live root the privileged plan (including `groupadd`) runs *before* the
+tmpfiles conf is written, and bootstrap also ships
+`/etc/sysusers.d/carlos.conf` (`g carlos-sockets -`) —
+`systemd-sysusers.service` is ordered `Before=systemd-tmpfiles-setup.service`,
+so the group exists at boot even when the conf arrived via a staged-tree
+unit refresh that never ran a live bootstrap.
+
+**Re-run convergence** (review finding): every chown in the privileged plan
+converges *toward* the target state — `/run/carlos` is recursively
+`carlos:carlos-sockets` (so a re-run, the documented enrollment path, also
+converges live instance sockets' group instead of resetting it and
+stranding already-enrolled consumers), with `apps/` put back to
+`carlos:carlos` right after.
 
 **Scope of the grant, stated plainly:** membership in `carlos-sockets` is
 box-wide — a member may dial *every* exec-backed instance socket on the box.
@@ -65,9 +85,12 @@ state #103 asks us out of.
 So: **`ExecBackend.Start` chmods the instance socket to `0660` immediately
 after the health wait succeeds.** Properties that make this the right spot:
 
-- It runs only for children the activator itself spawned — it can never
-  touch a socket an external process is serving (the #17 external-socket
-  advisory's territory).
+- It runs only on a socket the activator's own child bound — enforced, not
+  assumed: the health wait tolerates a squatter (it only dials), so `Start`
+  skips normalization when the child has already exited (the lost-bind-race
+  shape — that socket is the #17 external-socket advisory's territory), and
+  an `Lstat` confirms the path is a socket before the chmod, so a planted
+  symlink can never redirect the mode change elsewhere.
 - The agent and the child run as the same user, so the chmod is on a socket
   we own; failure is essentially impossible, and is logged loudly rather
   than failing the wake (a box with no consumers must not lose a healthy
@@ -111,20 +134,27 @@ No registry, wire, or storage shape changes. No console surface.
 
 ## Deployment notes
 
-Per box, after adopting a binary with this change:
+Per box, after adopting a binary with this change. **Step 1 starts a
+consumer outage window** on a box using the interim grant: the moment
+`/run/carlos`'s group flips to `carlos-sockets`, a running consumer whose
+access came from group `carlos` (supplementary groups are fixed at process
+start) loses traversal — so run steps 1–3 as one uninterrupted sequence and
+the window is seconds.
 
 1. Re-run `carlos bootstrap -socket-consumer <user> ...` (live root). On
    **tito**: enroll the titogo router/relay users (the ones titogo#535 put
-   in group `carlos`); afterwards remove them from group `carlos`
-   (`gpasswd -d <user> carlos`) — the interim grant carries /data read and
-   the new group replaces it. On **flagship**: no consumers today; plain
-   re-run just converges the dir.
-2. `systemctl restart` the consumer processes (group membership is read at
-   process start).
-3. Already-live instance sockets keep their old group/mode until their next
-   wake; converge immediately with one `chgrp carlos-sockets /run/carlos/*.sock
-   && chmod 0660 /run/carlos/*.sock`, or just let the next hibernate/wake
-   cycle do it.
+   in group `carlos`). On **flagship**: no consumers today; a plain re-run
+   just converges the dir. Bootstrap's recursive chown also converges the
+   group on every live instance socket.
+2. Converge live sockets' *mode* (group is already done):
+   `chmod g+rw /run/carlos/*.sock` — or skip and let each instance's next
+   wake normalize it.
+3. `systemctl restart` the consumer processes (picks up the new group
+   membership; ends the outage window).
+4. Only then revoke the interim grant: `gpasswd -d <user> carlos` per
+   enrolled user, plus a restart of each — the group-`carlos` membership
+   carries /data group-read (every instance DB and admin token) and the new
+   group replaces it.
 
 Follow-ups owed elsewhere: website docs batch (standing rule) — the
 app-author contract line belongs on the public app-contract page when that

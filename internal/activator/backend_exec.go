@@ -494,14 +494,26 @@ func (b *ExecBackend) Start(ctx context.Context, rt registry.Route) (Proc, strin
 	// see host.tmpfilesConf) can dial, no matter what the child's umask or
 	// its own post-bind chmod produced — titogo tightened its socket to 0600
 	// and stranded the sibling router that proxies to it. After the health
-	// wait, so the app's own bind/chmod has already happened and this wins;
-	// and only here, on a child THIS backend spawned — an externally-served
-	// socket (the #17 advisory's territory) is never touched. On a box with
-	// no consumers group the socket's group is just `carlos`, so the wider
-	// mode grants nobody anything. Logged, never fatal: a box with no
-	// consumers must not lose a healthy wake to a normalization it doesn't
-	// need.
-	if err := os.Chmod(rt.Socket, 0o660); err != nil {
+	// wait, so the app's own bind/chmod has already happened and this wins.
+	//
+	// The two guards make "only a socket THIS backend's child bound" true
+	// rather than merely intended. waitHealthy tolerates a squatter (its own
+	// contract — it only dials), so a child that lost the bind race with a
+	// stray supervisor (EADDRINUSE, exits) can still see the health wait
+	// succeed off the SQUATTER's answers; a dead child means the socket is
+	// not ours to widen (that route is the #17 external-socket advisory's
+	// territory). The Lstat keeps the chmod from ever following a
+	// non-socket — a symlink planted at the route's path must not become a
+	// mode change somewhere else. On a box with no consumers group the
+	// socket's group is just `carlos`, so the wider mode grants nobody
+	// anything. All three branches log and never fail the wake: a box with
+	// no consumers must not lose a healthy wake to a normalization it
+	// doesn't need.
+	if p.Exited() {
+		log.Printf("activator: %s: child exited during the health wait (external process serving its socket?) — not normalizing the socket mode", host)
+	} else if fi, statErr := os.Lstat(rt.Socket); statErr != nil || fi.Mode()&os.ModeSocket == 0 {
+		log.Printf("activator: %s: %s is not a socket we can normalize (stat: %v)", host, rt.Socket, statErr)
+	} else if err := os.Chmod(rt.Socket, 0o660); err != nil {
 		log.Printf("activator: normalize socket mode for %s: %v (enrolled consumers would get permission denied)", host, err)
 	}
 	return p, spawnVer, nil

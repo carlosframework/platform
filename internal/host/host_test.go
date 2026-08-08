@@ -684,6 +684,19 @@ func TestBootstrapTmpfilesBlessesConsumersGroup(t *testing.T) {
 	if afi.Mode()&os.ModeSetgid != 0 {
 		t.Errorf("/run/carlos/apps mode %v: setgid must not leak onto the tenant socket dir", afi.Mode())
 	}
+
+	// The sysusers.d snippet is what makes the tmpfiles line safe at boot on
+	// a box whose conf arrived via a staged-tree refresh (never a live
+	// groupadd): systemd-sysusers runs Before=systemd-tmpfiles-setup, and a
+	// tmpfiles line whose group doesn't resolve is DROPPED — /run/carlos then
+	// isn't created and carlos-edge (ReadWritePaths, no "-") can't start.
+	su, err := os.ReadFile(filepath.Join(root, "etc", "sysusers.d", "carlos.conf"))
+	if err != nil {
+		t.Fatalf("sysusers conf: %v", err)
+	}
+	if want := "g carlos-sockets -"; !strings.Contains(string(su), want) {
+		t.Errorf("sysusers conf %q missing %q", su, want)
+	}
 }
 
 // TestBootstrapPrivilegedPlanEnrollsConsumers pins the printed-equals-run
@@ -694,12 +707,18 @@ func TestBootstrapTmpfilesBlessesConsumersGroup(t *testing.T) {
 // dir convergence always run.
 func TestBootstrapPrivilegedPlanEnrollsConsumers(t *testing.T) {
 	got := privilegedPlan([]string{"titogo", "titogo-relay"})
+	// The /run/carlos chown is recursive AND targets the consumers group: a
+	// re-run is the documented enrollment path, and a recursive chown back
+	// to carlos:carlos would reset every live instance socket's group,
+	// stranding already-enrolled consumers until each instance rebinds.
+	// apps/ is put back to carlos:carlos right after (unit tenants stay out
+	// of consumer reach).
 	want := [][]string{
 		{"useradd", "--system", "--user-group", "--no-create-home", "--shell", "/usr/sbin/nologin", "carlos"},
 		{"groupadd", "--system", "carlos-sockets"},
 		{"chown", "-R", "carlos:carlos", "/data"},
-		{"chown", "-R", "carlos:carlos", "/run/carlos"},
-		{"chown", "carlos:carlos-sockets", "/run/carlos"},
+		{"chown", "-R", "carlos:carlos-sockets", "/run/carlos"},
+		{"chown", "-R", "carlos:carlos", "/run/carlos/apps"},
 		{"chmod", "2750", "/run/carlos"},
 		{"usermod", "-aG", "carlos-sockets", "titogo"},
 		{"usermod", "-aG", "carlos-sockets", "titogo-relay"},

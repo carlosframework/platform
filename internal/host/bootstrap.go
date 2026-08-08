@@ -174,6 +174,17 @@ func bootstrapOffcloud(root string, consumers []string) error {
 // steps printed instead of run.
 func bootstrap(root string, consumers []string) error {
 	live := filepath.Clean(root) == "/"
+	if live {
+		// Validate consumer users BEFORE any mutation (the offcloud
+		// precondition's discipline): a typo in -socket-consumer must leave
+		// the box untouched, not abort bootstrap halfway with units written
+		// but timers never armed.
+		for _, u := range consumers {
+			if _, err := user.Lookup(u); err != nil {
+				return fmt.Errorf("-socket-consumer %s: no such user (create the host app's user first): %w", u, err)
+			}
+		}
+	}
 	unitDir := filepath.Join(root, "etc", "systemd", "system")
 	dataDir := filepath.Join(root, "data")
 	runDir := filepath.Join(root, "run", "carlos")
@@ -204,6 +215,7 @@ func bootstrap(root string, consumers []string) error {
 		{filepath.Join(root, "etc", "carlos", "apps"), 0o755},
 		{unitDir, 0o755},
 		{filepath.Join(root, "etc", "tmpfiles.d"), 0o755},
+		{filepath.Join(root, "etc", "sysusers.d"), 0o755},
 	}
 	for _, d := range dirs {
 		if err := os.MkdirAll(d.path, d.mode); err != nil {
@@ -232,6 +244,35 @@ func bootstrap(root string, consumers []string) error {
 		fmt.Printf("  wrote %s\n", path)
 	}
 
+	// On a live root the privileged plan runs BEFORE the tmpfiles conf is
+	// written: the conf's /run/carlos line names socketsGroup, and
+	// systemd-tmpfiles DROPS a line whose group doesn't resolve — so a
+	// bootstrap interrupted between "conf written" and "groupadd ran" would
+	// leave a box that looks healthy until its next reboot, when /run/carlos
+	// simply isn't created and carlos-edge (ReadWritePaths=/run/carlos, no
+	// "-" prefix) fails its namespace setup forever. Group first, then the
+	// conf that names it.
+	if live {
+		for _, args := range privilegedPlan(consumers) {
+			if err := runPrivileged(args); err != nil {
+				return err
+			}
+		}
+	}
+
+	// The sysusers.d snippet closes the same hole for confs that arrive
+	// WITHOUT a live bootstrap run: a staging root is how a live box
+	// refreshes its unit files (pinfra's update-platform-binary.sh), and a
+	// refresh that installs the staged etc/ tree ships the tmpfiles line to
+	// a box that never ran groupadd. systemd-sysusers.service is ordered
+	// Before=systemd-tmpfiles-setup.service, so the group exists by the time
+	// the tmpfiles line is parsed, however the conf got there.
+	sysusersPath := filepath.Join(root, "etc", "sysusers.d", "carlos.conf")
+	if err := os.WriteFile(sysusersPath, []byte("g "+socketsGroup+" -\n"), 0o644); err != nil {
+		return fmt.Errorf("write %s: %v", sysusersPath, err)
+	}
+	fmt.Printf("  wrote %s\n", sysusersPath)
+
 	tmpfilesPath := filepath.Join(root, "etc", "tmpfiles.d", "carlos.conf")
 	if err := os.WriteFile(tmpfilesPath, []byte(tmpfilesConf), 0o644); err != nil {
 		return fmt.Errorf("write %s: %v", tmpfilesPath, err)
@@ -254,11 +295,6 @@ func bootstrap(root string, consumers []string) error {
 		return nil
 	}
 
-	for _, args := range privilegedPlan(consumers) {
-		if err := runPrivileged(args); err != nil {
-			return err
-		}
-	}
 	for _, args := range systemctlPlan(enabledUnits) {
 		if err := systemctl(args...); err != nil {
 			return err
@@ -288,22 +324,27 @@ func unitNames() ([]string, error) {
 // issue #103 added the consumers group): the two can never drift into
 // describing different behaviour.
 //
-// The sequence: service user, consumers group, ownership (the recursive
-// chown gives serviceUser everything it reads/writes — and resets
-// /run/carlos's group in passing, which is why the dir-only chown to the
-// consumers group comes AFTER it, never before). The chmod re-asserts the
-// setgid bit the tmpfiles line promises; consumers enroll last, one usermod
-// each (`-aG` is append — an existing member is a no-op, so re-runs
-// converge). It deliberately does NOT touch group `carlos` memberships: an
-// interim grant made there (the tito workaround this replaces) is the
-// operator's to revoke, per the deployment notes in the #103 spec.
+// The sequence: service user, consumers group, ownership. Every chown
+// converges TOWARD the target state, never through an intermediate that
+// undoes a previous run's work: /run/carlos is recursively
+// serviceUser:socketsGroup — recursive on purpose, so a re-run (the
+// documented way to enroll another consumer) also converges the group on
+// every LIVE instance socket instead of resetting it to serviceUser's group
+// and stranding the already-enrolled consumers until each instance rebinds —
+// and apps/ (unit-tenant sockets, systemd-bound, no path consumers) is then
+// put back to serviceUser:serviceUser. The chmod re-asserts the setgid bit
+// the tmpfiles line promises; consumers enroll last, one usermod each
+// (`-aG` is append — an existing member is a no-op, so re-runs converge).
+// It deliberately does NOT touch group `carlos` memberships: an interim
+// grant made there (the tito workaround this replaces) is the operator's to
+// revoke, per the deployment notes in the #103 spec.
 func privilegedPlan(consumers []string) [][]string {
 	plan := [][]string{
 		{"useradd", "--system", "--user-group", "--no-create-home", "--shell", "/usr/sbin/nologin", serviceUser},
 		{"groupadd", "--system", socketsGroup},
 		{"chown", "-R", serviceUser + ":" + serviceUser, "/data"},
-		{"chown", "-R", serviceUser + ":" + serviceUser, "/run/carlos"},
-		{"chown", serviceUser + ":" + socketsGroup, "/run/carlos"},
+		{"chown", "-R", serviceUser + ":" + socketsGroup, "/run/carlos"},
+		{"chown", "-R", serviceUser + ":" + serviceUser, "/run/carlos/apps"},
 		{"chmod", "2750", "/run/carlos"},
 	}
 	for _, u := range consumers {
@@ -318,13 +359,17 @@ func privilegedPlan(consumers []string) [][]string {
 // bootstrap's normal re-run state, not an error. Everything else in the plan
 // is idempotent as-is.
 func runPrivileged(args []string) error {
-	switch args[0] {
+	// The subject is derived from the command line itself (both commands
+	// take it as their final argument), never from a package constant — a
+	// guard keyed to a constant would silently skip any SECOND useradd or
+	// groupadd a later plan revision adds.
+	switch subject := args[len(args)-1]; args[0] {
 	case "useradd":
-		if _, err := user.Lookup(serviceUser); err == nil {
+		if _, err := user.Lookup(subject); err == nil {
 			return nil
 		}
 	case "groupadd":
-		if _, err := user.LookupGroup(socketsGroup); err == nil {
+		if _, err := user.LookupGroup(subject); err == nil {
 			return nil
 		}
 	}

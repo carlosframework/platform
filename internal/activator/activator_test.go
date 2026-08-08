@@ -3071,7 +3071,8 @@ func TestMain(m *testing.M) {
 
 // fakeAppMain is the app half: bind the --socket, tighten it to 0600 — the
 // exact titogo habit that stranded the sibling router in issue #103 — and
-// serve 200s until killed.
+// serve 200s until killed (500s under ACTIVATOR_FAKE_APP_UNHEALTHY, the
+// never-becomes-healthy app).
 func fakeAppMain() {
 	var socket string
 	for i, a := range os.Args {
@@ -3089,8 +3090,12 @@ func fakeAppMain() {
 	if err := os.Chmod(socket, 0o600); err != nil {
 		os.Exit(1)
 	}
+	status := http.StatusOK
+	if os.Getenv("ACTIVATOR_FAKE_APP_UNHEALTHY") == "1" {
+		status = http.StatusInternalServerError
+	}
 	_ = http.Serve(ln, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusOK)
+		w.WriteHeader(status)
 	}))
 }
 
@@ -3138,5 +3143,108 @@ func TestExecBackendStartNormalizesSocketMode(t *testing.T) {
 	}
 	if fi.Mode().Perm() != 0o660 {
 		t.Fatalf("socket mode after healthy Start = %o, want 660 — an app's own chmod must not strand a sibling consumer", fi.Mode().Perm())
+	}
+}
+
+// TestExecBackendFailedWakeDoesNotNormalizeSocketMode pins the other half of
+// the contract: normalization happens only AFTER a successful health wait —
+// a wake that fails must leave the socket exactly as the app left it. The
+// fake app binds and tightens to 0600 but never answers healthily.
+func TestExecBackendFailedWakeDoesNotNormalizeSocketMode(t *testing.T) {
+	requireUnixSockets(t)
+	b := testExecBackend(t)
+	host := "unhealthy.example.com"
+	stageServingLive(t, b, host)
+	t.Setenv("ACTIVATOR_FAKE_APP_UNHEALTHY", "1")
+
+	old := spawnHealthTimeout
+	spawnHealthTimeout = 500 * time.Millisecond
+	defer func() { spawnHealthTimeout = old }()
+
+	rt := registry.Route{Host: host, Kind: "instance", Socket: tmpSock(t)}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if proc, _, err := b.Start(ctx, rt); err == nil {
+		defer proc.Stop(context.Background())
+		t.Fatal("Start succeeded for a never-healthy app")
+	}
+	fi, err := os.Stat(rt.Socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi.Mode().Perm() != 0o600 {
+		t.Fatalf("socket mode after failed wake = %o, want the app's own 600 — a failed wake must not widen anything", fi.Mode().Perm())
+	}
+}
+
+// TestExecBackendDoesNotNormalizeSquatterSocket pins the only-our-child
+// guard: a stray supervisor squatting the route's socket (the #17 advisory's
+// subject) can answer the health probe while the spawned child — which lost
+// the bind race and exited — cannot. Start must not widen the squatter's
+// socket. The squatter here holds its 200 until the child has verifiably
+// exited, making the race the guard closes deterministic.
+func TestExecBackendDoesNotNormalizeSquatterSocket(t *testing.T) {
+	requireUnixSockets(t)
+	b := testExecBackend(t)
+	host := "squatted.example.com"
+	marker := filepath.Join(t.TempDir(), "child-ran")
+	// The child: proof-of-life marker, then immediate exit — the shape of a
+	// child that could not bind.
+	script := "#!/bin/sh\ntouch '" + marker + "'\nexit 0\n"
+	vdir := filepath.Join(b.OptDir, "versions", "v1")
+	if err := os.MkdirAll(vdir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	bin := filepath.Join(vdir, "app")
+	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(b.OptDir, "live"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(bin, b.liveLink(host)); err != nil {
+		t.Fatal(err)
+	}
+
+	sock := tmpSock(t)
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	if err := os.Chmod(sock, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		// Answer only once the child is provably dead: marker written, plus
+		// a grace for the exit itself to be reaped.
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			if _, err := os.Stat(marker); err == nil {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		time.Sleep(300 * time.Millisecond)
+		w.WriteHeader(http.StatusOK)
+	})}
+	go srv.Serve(ln)
+	defer srv.Close()
+
+	rt := registry.Route{Host: host, Kind: "instance", Socket: sock}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	proc, _, err := b.Start(ctx, rt)
+	if err != nil {
+		t.Fatalf("Start: %v (the squatter answers healthily; the wake itself succeeds)", err)
+	}
+	defer proc.Stop(context.Background())
+
+	fi, err := os.Stat(rt.Socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi.Mode().Perm() != 0o600 {
+		t.Fatalf("squatter socket mode after Start = %o, want its own 600 — a socket our child did not bind is never ours to widen", fi.Mode().Perm())
 	}
 }
