@@ -311,6 +311,37 @@ func (e *Edge) Reload() error {
 		default:
 			continue // no backend to reach
 		}
+		// The deploy watch's proof and the human "verify with the binary you
+		// built" tell (carlos-deploy spec §7): the version this route is
+		// serving, from the row the adopt pass stamps AFTER the restart.
+		// Server:-header-grade disclosure, ruled public 2026-08-08.
+		//
+		// Freshness contract: on every UNCACHED response, this is live —
+		// Reload rebuilds these handlers on every registry change, and
+		// Fingerprint is content-accurate since #15 closed, so an uncached
+		// header can't go stale. A CACHE HIT bypasses this handler entirely
+		// (ServeHTTP's GetFor/writeCached path, ahead of the wrapped proxy)
+		// and replays whatever header maybeStore froze at store time, so it
+		// can lag a promote by up to the cache's TTL (clamped to
+		// DefaultCacheMaxTTL, 5 minutes) or until a Carlos-Purge evicts the
+		// entry — Reload never purges e.cache. That lag is one-directional
+		// and fails safe for the watch: a stale entry only ever carries the
+		// OLD version, so it can read as "not yet" but never false-positive
+		// as the new one. A watcher that needs the fresh answer within the
+		// TTL window must bust the cache (e.g. a unique query string).
+
+		// Static and status routes are excluded structurally, not because a
+		// Version is expected on them today (nothing adopts either, so the
+		// column is empty): the static handler stamps its OWN per-request
+		// version and must be the only voice on that header, and both classes
+		// have exits that are deliberately unstamped — static's "never
+		// resolved" 502 and its pre-EnableStatic 404. A stale row Version
+		// wrapping those would put a version on a response that is serving
+		// none, which is exactly the false "verified" the header exists to
+		// prevent.
+		if t.Version != "" && t.Kind != "static" && t.Kind != "status" {
+			proxy = versionHeader(t.Version, proxy)
+		}
 		// Hibernation is per-host: only an instance whose route carries the
 		// hibernate flag is activator-managed; unflagged instances and sibling
 		// services are proxied straight. With an activator wired but no route
@@ -914,6 +945,20 @@ func (e *Edge) Watch(stop <-chan struct{}) {
 		last = fp
 		log.Printf("edge: registry changed — reloaded (%d route(s))", len(e.current()))
 	}
+}
+
+// versionHeader wraps next so every response also carries
+// X-Carlos-Version: ver — the deploy watch's proof (carlos-deploy spec §7)
+// that this route is serving the version it was told to. It wraps the
+// finished handler rather than reaching inside it, so it never interferes
+// with a ReverseProxy's ModifyResponse purge-header hook or the activator's
+// dispatch — both already ran (or will run inside next) by the time this
+// sets the header.
+func versionHeader(ver string, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Carlos-Version", ver)
+		next.ServeHTTP(w, r)
+	})
 }
 
 // unixProxy reverse-proxies to a backend listening on a unix socket,

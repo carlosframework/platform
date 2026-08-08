@@ -84,6 +84,14 @@ defaulting to `ops`:
     carlos ship -account kass -app blog ...
     carlos add -account kass -app blog blog.example.com
 
+**Colour.** The CLI colours its output when — and only when — it is writing
+to a terminal: a write that happened reads green, a dry run or a bypassed
+rail yellow, a refusal red, and context you did not ask for (the `using
+<console> as <you>` banner, "nothing to do" verdicts, follow-up hints) is
+dimmed. Redirect it, pipe it, or run it in CI and every byte is what it
+always was, so parsing scripts and test assertions are unaffected. Override
+with `CARLOS_COLOR=always|never`; `NO_COLOR=1` and `TERM=dumb` are honoured.
+
 **Who the CLI is.** `carlos auth login` gives the command line an identity,
 and that identity owns the accounts it creates. It authenticates against the
 **deployment's own console** — already a registered Keymail OAuth client and
@@ -292,9 +300,12 @@ publish an inflated instance count.
 **Config surface:**
 
 - `PLATFORM_APPS_DOMAIN` — the deployment's apps domain (flagship:
-  `oncarlos.com`), read by `carlos agent`. **Unset = the whole feature is
-  inert**: no minting, no manifests read, zero behavior change — the same
-  litestream convention as everything else here.
+  `oncarlos.com`), read by `carlos agent`, the edge, and the console (the
+  member-facing `carlos instances enable` pins manifests to
+  `<sqid>.<this domain>`; the console refuses a malformed value at boot).
+  **Unset = the whole feature is inert**: no minting, no manifests read,
+  the enable door answers 503 — the same litestream convention as
+  everything else here.
 - `PLATFORM_EDGE_IPS` — comma-separated edge IPs the DNS health checks
   compare against, read by both the agent (checks) and the console
   (guidance text), so the two can never name different addresses. Default:

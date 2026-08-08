@@ -1,0 +1,475 @@
+// deploy.go composes ship + promote + watch into one member-facing verb:
+// "make this app's URL serve this version" (spec §6). It is deliberately
+// thin — every piece it calls (runShipAPI, apiSession.promote,
+// apiSession.instanceList, the X-Carlos-Version header) already exists for
+// the step-by-step verbs; this file only sequences them and watches for the
+// one fact that proves the job is actually done.
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"log"
+	"net/http"
+	"os/exec"
+	"sort"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+// runDeploy is `carlos deploy`. API-mode only (spec §6): direct-bucket
+// operators keep ship + promote as separate acts; deploy is the member path
+// that ships, promotes to the channel the app's instances already follow,
+// and then proves it by watching the edge's version header — never AWS,
+// never a box command, per the operate-via-API rule.
+func runDeploy(args []string) {
+	fs := flag.NewFlagSet("deploy", flag.ExitOnError)
+	app := fs.String("app", "", "app name")
+	acctRaw, acctIDRaw, _ := accountFlags(fs)
+	consoleFlag := fs.String("console", "", "console origin to deploy through (API mode only; default: the only logged-in one)")
+	kind := fs.String("kind", "binary", "binary | static")
+	ver := fs.String("version", "", "version (default: git rev-parse --short HEAD)")
+	target := fs.String("target", "linux-arm64", "GOOS-GOARCH the binary was built for (binary kind, single file)")
+	capsFile := fs.String("capabilities", "", "path to a JSON capability block (internal/caps) to embed in the manifest")
+	channelFlag := fs.String("channel", "", "channel to promote to (default: resolved from the app's instances, or its one channel if it has no instances; error if ambiguous)")
+	hostFlag := fs.String("host", "", "scope channel resolution and the watch to one instance host (required for an app with no instances, e.g. a static site)")
+	timeout := fs.Duration("timeout", defaultDeployTimeout, "how long to watch the URL before failing")
+	fs.Parse(args)
+	if *app == "" || fs.NArg() == 0 {
+		log.Fatal("usage: carlos deploy -app <a> [-version <sha>] [-kind binary|static] [-target linux-arm64] " +
+			"[-account <sqid-or-name>] [-account-id <sqid>] [-console <origin>] [-capabilities <file.json>] " +
+			"[-channel <ch>] [-host <host>] [-timeout 120s] <files-or-site-dir>")
+	}
+	if *ver == "" {
+		*ver = gitShortHead()
+	}
+
+	// Read and decode the capability declaration before ever dialing the
+	// console, exactly like runShip does — a bad file is refused at the
+	// operator's terminal, not after the ship half of this verb already ran.
+	capsSet, err := readCapabilities(*capsFile, *app)
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	sess := requireDeployAPISession(*consoleFlag) // API-mode only: member verb
+	acct := apiAccount(acctRaw, acctIDRaw)
+	printUsing(stdout, sess) // printed HERE, once: runShipAPI's own banner is suppressed below
+	ctx := context.Background()
+	recs, _, err := sess.instanceList(ctx, acct, *app)
+	if err != nil {
+		log.Fatalf("deploy: list instances: %v", err)
+	}
+	channel, hosts, staticDeploy, err := deployTargets(recs, *kind, *channelFlag, *hostFlag,
+		func() ([]apiChannel, error) { return sess.channels(ctx, acct, *app) })
+	if err != nil {
+		log.Fatalf("deploy: %v", err)
+	}
+	// printBanner=false: the "using ..." line already printed above, before
+	// the instance list — so a listing failure still names the console —
+	// and runShipAPI would otherwise print it a second time.
+	if err := runShipAPI(sess, acct, fs, *app, *ver, *kind, *target, "", "", capsSet, false); err != nil {
+		log.Fatalf("deploy: ship: %v", err)
+	}
+	res, err := sess.promote(ctx, acct, *app, *ver, channel)
+	if err != nil {
+		log.Fatalf("deploy: promote: %v", err) // a stable 403's console_url surfaces in err
+	}
+	fmt.Fprintf(stdout, "%s %s %s -> %s\n", colorFor(stdout).ok("promoted"), *app, *ver, channel)
+	if res.Held {
+		mutedf(stdout, "%s is a production app: the %s bake window applies — the fleet adopts when it expires; console fast-track if this is an emergency\n", *app, channel)
+		return // exit 0: the writes succeeded, the hold is policy (spec §6.6)
+	}
+	if len(hosts) == 0 {
+		mutedf(stdout, "no instance follows %s — promoted, nothing to watch (carlos instances create to add one)\n", channel)
+		return
+	}
+	if staticDeploy {
+		// The watch rule is unchanged — version match AND 2xx — but the wait
+		// needs explaining: a static route trusts a resolved channel pointer
+		// for a whole recheck window, and the probe's cache-bust does NOT
+		// shorten that (it defeats the edge's HTTP response cache, not the
+		// handler's own trust window). The default timeout already outlasts
+		// one window (defaultDeployTimeout, pinned by test), so nothing here
+		// adjusts the clock — the operator just gets told why "promoted" can
+		// sit in front of the old page for a minute.
+		mutedf(stdout, "watching %s — a static route re-checks its channel about every %ds, so the URL can take that long to flip\n",
+			strings.Join(hosts, ", "), int(staticRecheckWindow.Seconds()))
+	}
+	targets := make([]watchTarget, 0, len(hosts))
+	for _, h := range hosts {
+		targets = append(targets, watchTarget{Host: h, Origin: watchOrigin(h)})
+	}
+	if err := watchVersion(stdout, targets, *ver, *timeout, 2*time.Second); err != nil {
+		log.Fatalf("deploy: %v", err)
+	}
+}
+
+// defaultDeployTimeout is how long -timeout watches a URL before failing,
+// unless the operator says otherwise. It has to outlast one static recheck
+// window with room to spare, or a static deploy that was always going to land
+// times out first — TestDefaultDeployTimeoutOutlastsAStaticRecheck pins that,
+// so lowering this without raising the watch is a test failure, not a
+// mysterious timeout in production.
+const defaultDeployTimeout = 120 * time.Second
+
+// staticRecheckWindow mirrors internal/edge/static.go's staticRecheck: how
+// long a static route trusts a resolved channel pointer before re-reading it.
+// It is stated here rather than imported because it is a property of the EDGE
+// being watched — possibly an older build than this CLI — so sharing the
+// constant would promise a match this process cannot know it has.
+const staticRecheckWindow = 60 * time.Second
+
+// deployTargets decides what this deploy promotes to and what it then watches,
+// and reports whether it took the static path. It is a function, not a stretch
+// of runDeploy, so the decision can be tested without a console: `channels` is
+// called only where the static path actually needs it (a lazy closure over
+// apiSession.channels in the verb; a stub in tests).
+//
+// Zero instance records mean different things per kind, and the split matters:
+//   - static: there are no records BY DESIGN — the edge serves the route off
+//     the channel pointer and nothing is ever adopted — so host and channel
+//     have to come from -host and -channel/the app's channels (issue #112).
+//   - binary: the records simply aren't there yet, which is the pre-existing
+//     "no instance follows this channel — promoted, nothing to watch" shape.
+//     It keeps its old behaviour verbatim: this branch must not demand -host
+//     from a binary app, nor tell it about static recheck windows.
+func deployTargets(recs []apiInstanceRecord, kind, channelFlag, hostFlag string,
+	channels func() ([]apiChannel, error)) (channel string, hosts []string, static bool, err error) {
+	if len(recs) == 0 && kind == "static" {
+		hosts, err := staticDeployHosts(hostFlag)
+		if err != nil {
+			return "", nil, true, err
+		}
+		if channelFlag != "" {
+			return channelFlag, hosts, true, nil
+		}
+		chans, err := channels()
+		if err != nil {
+			return "", nil, true, fmt.Errorf("list channels: %w", err)
+		}
+		channel, err := staticDeployChannel(chans)
+		if err != nil {
+			return "", nil, true, err
+		}
+		return channel, hosts, true, nil
+	}
+	if channelFlag != "" {
+		// Explicit channel: no ambiguity to resolve. Watch the instances that
+		// follow it (none is fine — promote still lands; the watch is skipped
+		// with a note, since there is nothing that will serve this channel).
+		// -host is still validated against the instance list even here: a
+		// typo'd host must be its own error, not silently absorbed into "no
+		// instance follows this channel" once ship and promote have already
+		// run (finding 3, task-9 review).
+		hosts, err := filterChannelHosts(recs, channelFlag, hostFlag)
+		if err != nil {
+			return "", nil, false, err
+		}
+		return channelFlag, hosts, false, nil
+	}
+	channel, hosts, err = resolveDeployChannel(recs, hostFlag)
+	return channel, hosts, false, err
+}
+
+// staticDeployHosts resolves the hosts a NO-INSTANCE deploy watches. There is
+// nothing to resolve them FROM — that is the whole point — so the flag is
+// required, and its absence is refused before ship and promote run rather
+// than after, when the only remaining honest report would be "promoted,
+// nothing to watch".
+func staticDeployHosts(hostFlag string) ([]string, error) {
+	if hostFlag == "" {
+		return nil, errors.New("this app has no instance records — a static site is served by the edge straight from its\n" +
+			"channel pointer, so nothing is ever adopted and no instance exists to resolve a host from.\n" +
+			"Name the hostname the site answers on, so the deploy can watch it:\n" +
+			"  carlos deploy -app <a> -kind static -host carlosframework.com <site-dir>")
+	}
+	return []string{hostFlag}, nil
+}
+
+// staticDeployChannel picks the channel a NO-INSTANCE deploy promotes to,
+// from the app's own channels — the only record of what this app releases
+// onto once instance records are off the table. One channel is unambiguous;
+// zero and several are both for a human to settle with -channel, in
+// resolveDeployChannel's style: name what was found, name the flag that
+// breaks the tie, guess at nothing.
+//
+// A channel row can also carry an Err: the console's channels endpoint emits
+// {"channel": name, "error": ...} for a pointer it could not verify. Reading
+// only the name would resolve to — and then promote onto — a channel whose
+// pointer is unreadable or unsigned, so the one-channel case refuses on it.
+func staticDeployChannel(chans []apiChannel) (string, error) {
+	names := make([]string, 0, len(chans))
+	for _, ch := range chans {
+		names = append(names, ch.Channel)
+	}
+	if len(names) == 1 {
+		if chans[0].Err != "" {
+			return "", fmt.Errorf("this app's only channel %s is unreadable (%s) — resolving to it would promote onto "+
+				"a pointer the console cannot verify; fix it, or name a channel with -channel", chans[0].Channel, chans[0].Err)
+		}
+		return names[0], nil
+	}
+	if len(names) == 0 {
+		return "", errors.New("this app has no channels yet, and no instances to resolve one from — " +
+			"pass -channel to name the channel to promote onto")
+	}
+	sort.Strings(names)
+	return "", fmt.Errorf("this app has several channels and no instances to resolve one from — "+
+		"pass -channel to pick one: %s", strings.Join(names, ", "))
+}
+
+// requireDeployAPISession resolves signed-in mode for deploy, refusing
+// direct-bucket mode with deploy's OWN message — not instances_cli.go's
+// requireAPISession, whose hardcoded text ("carlos instances %s works
+// through a console... use carlos add instead") names a sub-verb of a
+// different command and advice about routes, neither of which applies to
+// deploy (task-9 review, finding 2). Unlike ship/promote, deploy has no
+// direct-bucket body at all — it is pure console composition — so the
+// refusal also has nowhere to fall back to but naming the two verbs that DO
+// still work in that mode.
+func requireDeployAPISession(consoleFlag string) *apiSession {
+	sess, err := resolveMode(consoleFlag)
+	if err != nil {
+		log.Fatal(err)
+	}
+	if sess == nil {
+		log.Fatal("carlos deploy works through a console, and this shell is in direct bucket mode\n" +
+			"(CARLOS_DEPLOYMENT_BUCKET/CARLOS_DEPLOYMENT_DIR is set). deploy is a member verb with no\n" +
+			"direct-bucket equivalent; unset the store env and run: carlos auth login -console <url>,\n" +
+			"or use carlos ship + carlos promote, which both still work in this mode.")
+	}
+	return sess
+}
+
+// gitShortHead resolves -version's default: the working directory's short
+// git SHA. Fatal here (rather than a returned error) matches every other
+// "this environment is wrong" refusal in this binary — there is no sane
+// fallback value, only the operator's own -version.
+func gitShortHead() string {
+	out, err := exec.Command("git", "rev-parse", "--short", "HEAD").Output()
+	if err != nil {
+		log.Fatal("not in a git repository — pass -version")
+	}
+	return strings.TrimSpace(string(out))
+}
+
+// resolveDeployChannel picks the channel `carlos deploy` promotes to, and the
+// hosts it then watches, from the app's own instance records (spec §6 step
+// 2). -host (hostFlag) narrows to one instance's own channel with nothing
+// left to resolve. With no host, every instance must already agree on one
+// channel — several distinct channels is treated as ambiguity for a human to
+// break with -channel or -host, not something this verb should guess at.
+// runDeploy no longer reaches this with zero records (that is the
+// no-instance/static path above), but the check stays as its own guard.
+func resolveDeployChannel(recs []apiInstanceRecord, hostFlag string) (channel string, hosts []string, err error) {
+	if len(recs) == 0 {
+		return "", nil, errors.New("no instances — create one: carlos instances create -app <a> -host <h> -channel <ch>")
+	}
+	if hostFlag != "" {
+		for _, r := range recs {
+			if r.Host == hostFlag {
+				return r.Channel, []string{r.Host}, nil
+			}
+		}
+		return "", nil, fmt.Errorf("no instance with host %q", hostFlag)
+	}
+	byChannel := map[string][]string{}
+	var order []string
+	for _, r := range recs {
+		if _, ok := byChannel[r.Channel]; !ok {
+			order = append(order, r.Channel)
+		}
+		byChannel[r.Channel] = append(byChannel[r.Channel], r.Host)
+		hosts = append(hosts, r.Host)
+	}
+	if len(byChannel) == 1 {
+		return order[0], hosts, nil
+	}
+	sort.Strings(order)
+	var b strings.Builder
+	b.WriteString("instances follow different channels — pass -channel or -host to pick one: ")
+	for i, ch := range order {
+		if i > 0 {
+			b.WriteString("; ")
+		}
+		fmt.Fprintf(&b, "%s: %s", ch, strings.Join(byChannel[ch], ", "))
+	}
+	return "", nil, errors.New(b.String())
+}
+
+// filterChannelHosts computes the hosts an EXPLICIT -channel deploy should
+// watch: instance records whose Channel matches, further scoped to hostFlag
+// if given. hostFlag is validated against the instance list up front —
+// independent of channel — so a typo'd -host is its own error before ship
+// and promote ever run, rather than silently producing zero hosts and
+// surfacing as "no instance follows <channel>" once the writes have already
+// landed (task-9 review, finding 3). This mirrors resolveDeployChannel's own
+// host-existence check on the non-explicit-channel branch: an existing host
+// that simply doesn't follow the requested channel is not an error here
+// (the caller may be deploying a channel that host has never served before)
+// — only a host absent from the instance list entirely is.
+func filterChannelHosts(recs []apiInstanceRecord, channel, hostFlag string) ([]string, error) {
+	if hostFlag != "" {
+		found := false
+		for _, r := range recs {
+			if r.Host == hostFlag {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return nil, fmt.Errorf("no instance with host %q", hostFlag)
+		}
+	}
+	var hosts []string
+	for _, r := range recs {
+		if r.Channel == channel && (hostFlag == "" || r.Host == hostFlag) {
+			hosts = append(hosts, r.Host)
+		}
+	}
+	return hosts, nil
+}
+
+// watchTarget is one instance to watch: Host is what gets printed (the
+// public hostname the operator will actually visit) and Origin is what gets
+// dialed (https://<host> in production; a test's httptest.Server URL in
+// unit tests, which is never the same string as Host).
+type watchTarget struct{ Host, Origin string }
+
+// watchOrigin maps an instance host to the origin the watch dials. In
+// production this is always https://<host> — the public URL the operator
+// will visit, with no scheme or port to configure, because that is the only
+// thing an instance record's host ever means.
+//
+// It is a var solely so the deploy e2e (deploy_e2e_test.go) can point the
+// watch leg at a loopback httptest stand-in for the edge: a test server
+// lives at 127.0.0.1:<port>, which is never a routable instance hostname,
+// so without this seam the composed verb could only be tested up to the
+// promote. Nothing in the binary reassigns it, and nothing should: an
+// operator-configurable scheme here would be a way to deploy while watching
+// something other than the URL people actually visit.
+var watchOrigin = func(host string) string { return "https://" + host }
+
+// watchVersion polls each target's origin until it serves ver on
+// X-Carlos-Version — the deploy verb's exit criterion (spec §6 step 5, §7).
+// Every poll appends a query parameter that changes from the previous poll
+// (?carlos-deploy-probe=<attempt>) to the URL it dials. This is not
+// decoration: the edge caches a proxied response, header included, for up to
+// 5 minutes (internal/edge/edge.go, versionHeader) — longer than this
+// function's own 120s default timeout — so an un-cache-busted watch could
+// poll one stale cached hit for the whole timeout and report a healthy
+// deploy as failed. The attempt counter is sufficient (no randomness
+// needed): each request just needs to differ from the ones before it.
+func watchVersion(w io.Writer, targets []watchTarget, ver string, timeout, interval time.Duration) error {
+	// pending is a slice, not a map, so target order stays stable across
+	// sweeps — the goroutines below write into an indexed result slice keyed
+	// off this same order, and the "live" lines print in that order once the
+	// whole sweep has finished, never interleaved mid-flight. A map would
+	// have de-duped repeated hosts for free, so do that explicitly here,
+	// keeping each host's first occurrence — otherwise a duplicate host gets
+	// polled (and printed "live") twice per sweep.
+	seen := make(map[string]bool, len(targets))
+	pending := make([]watchTarget, 0, len(targets))
+	for _, t := range targets {
+		if seen[t.Host] {
+			continue
+		}
+		seen[t.Host] = true
+		pending = append(pending, t)
+	}
+	last := make(map[string]string, len(targets))
+	client := &http.Client{Timeout: 10 * time.Second}
+	deadline := time.Now().Add(timeout)
+	var attempt atomic.Int64 // per-sweep-and-target: every goroutine gets a distinct probe value
+	for {
+		type result struct {
+			live bool
+			diag string
+		}
+		results := make([]result, len(pending))
+		var wg sync.WaitGroup
+		for i, t := range pending {
+			wg.Add(1)
+			go func(i int, t watchTarget) {
+				defer wg.Done()
+				n := attempt.Add(1)
+				url := fmt.Sprintf("%s/?carlos-deploy-probe=%d", t.Origin, n)
+				resp, err := client.Get(url)
+				if err != nil {
+					results[i] = result{diag: "unreachable: " + err.Error()}
+					return
+				}
+				io.CopyN(io.Discard, resp.Body, 4096)
+				resp.Body.Close()
+				got := resp.Header.Get("X-Carlos-Version")
+				switch {
+				case got == ver && resp.StatusCode/100 == 2:
+					results[i] = result{live: true}
+				case got == ver:
+					// The edge stamps X-Carlos-Version before proxying to the
+					// origin, so a tenant that dies on boot can still answer
+					// with the new version header attached to a non-2xx (a 502,
+					// most commonly). That is the new build in a crash loop, not
+					// a live deploy, so the success arm has to gate on status
+					// too — matching the header alone let a dead tenant exit 0.
+					results[i] = result{diag: fmt.Sprintf("serving %s but HTTP %d — the app is failing", ver, resp.StatusCode)}
+				case got == "" && resp.StatusCode/100 != 2:
+					// A non-2xx with no header is not an old edge — it is an edge
+					// that answered and had nothing good to serve: an activator
+					// 503 because the wake failed or timed out, or a 404 because
+					// the route has not been minted yet. (A 502 from a tenant
+					// that died on boot carries the version header — the edge
+					// stamps it before proxying — so that shape lands in the
+					// case above, not here.) Reporting those as "edge predates
+					// this feature — the hourly pass will adopt it" sends the
+					// operator off to wait for a pass that will not help (review
+					// finding 2): the status code is the diagnostic, so print it.
+					results[i] = result{diag: fmt.Sprintf("not serving (HTTP %d) — instance failing to wake, or route not live yet", resp.StatusCode)}
+				case got == "":
+					// 2xx and no header: something IS being served here, it just
+					// isn't stamped — the only shape that really is an edge from
+					// before X-Carlos-Version existed.
+					results[i] = result{diag: "no X-Carlos-Version header (edge predates this feature — the hourly pass will adopt it)"}
+				default:
+					results[i] = result{diag: "still serving " + got}
+				}
+			}(i, t)
+		}
+		wg.Wait()
+
+		var stillPending []watchTarget
+		for i, r := range results {
+			host := pending[i].Host
+			if r.live {
+				fmt.Fprintf(w, "%s https://%s\n", colorFor(w).ok("live"), host)
+				continue
+			}
+			last[host] = r.diag
+			stillPending = append(stillPending, pending[i])
+		}
+		pending = stillPending
+		if len(pending) == 0 {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			hosts := make([]string, 0, len(pending))
+			for _, t := range pending {
+				hosts = append(hosts, t.Host)
+			}
+			sort.Strings(hosts)
+			var b strings.Builder
+			fmt.Fprintf(&b, "timed out waiting for %s to serve %s (route not minted yet or a wake failing? try `carlos instances -app <a>`):", strings.Join(hosts, ", "), ver)
+			for _, h := range hosts {
+				fmt.Fprintf(&b, "\n  %s: %s", h, last[h])
+			}
+			return errors.New(b.String())
+		}
+		time.Sleep(interval)
+	}
+}

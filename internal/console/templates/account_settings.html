@@ -1,0 +1,32 @@
+{{define "account_settings"}}{{template "top" .}}
+{{if .Flash}}<p class="banner">{{.Flash}}</p>{{end}}
+{{if .FlashErr}}<p class="banner error">{{.FlashErr}}</p>{{end}}
+<div class="pagehead">
+  <p class="eyebrow">Account · {{.Account.Name}}</p>
+  <h1>Account settings</h1>
+  <p class="lede">The account itself — what it's called, and how it ends.</p>
+</div>
+<h2>Identity</h2>
+<div class="tablewrap">
+<table>
+  <tr><th>Name</th><th>ID</th><th>Your role</th></tr>
+  <tr><td>{{.Account.Name}}</td><td><code>{{.Account.Sqid}}</code></td><td>{{.Role}}</td></tr>
+</table>
+</div>
+{{if .IsOwner}}
+<h2>Delete this account</h2>
+{{if .HasApps}}
+<p class="small">This account has apps, so it can't be deleted. Delete or move the apps first;
+  an account with nothing in it can be retired from this page.</p>
+{{else}}
+<p class="small">An account with no apps can be retired. Type <strong>{{.Account.Name}}</strong> to
+  confirm, then confirm with your passkey. Members and pending invitations go with it; nothing
+  outside this account is touched.</p>
+<form class="signin" method="post" action="{{.Base}}/delete">
+  <input type="hidden" name="csrf" value="{{.CSRF}}">
+  <input type="text" name="confirm" placeholder="{{.Account.Name}}">
+  <button type="submit">Delete account</button>
+</form>
+{{end}}
+{{end}}
+{{template "bottom" .}}{{end}}

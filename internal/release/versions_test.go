@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -201,6 +202,46 @@ func TestStageManifestRoundTripsCapabilities(t *testing.T) {
 	}
 	if got2.Capabilities.Command != "" || !got2.Capabilities.Daemon {
 		t.Fatalf("re-stage did not overwrite: %+v", got2.Capabilities)
+	}
+}
+
+// TestStageManifestCreatesTheAccountDir pins issue #58: a version staged by
+// a pre-capability binary has NO <acct>/ subdirectory at all (the bare
+// no-account layout StageArtifact(optDir, "", ...) produces — exactly what
+// the old binary wrote). Back-filling a sibling for that version under a
+// real account must not assume the directory already exists; StageManifest
+// has to create it itself, the way StageArtifact already does for the
+// binary, or the write fails ENOENT on every affected box, forever (seen
+// live, hourly, on both production boxes).
+func TestStageManifestCreatesTheAccountDir(t *testing.T) {
+	// Tighten the umask so the account dir StageManifest creates would come
+	// out non-traversable (0700) if the Chmod fix didn't run — otherwise the
+	// perm assertion below would pass even with the umask-masking bug back.
+	old := syscall.Umask(0o077)
+	defer syscall.Umask(old)
+
+	opt := t.TempDir()
+	// Pre-capability layout: versions/<ver>/<app>, no account level at all.
+	if err := StageArtifact(opt, "", "v1abc", "myapp", []byte("binary")); err != nil {
+		t.Fatalf("StageArtifact: %v", err)
+	}
+	if err := StageManifest(opt, "bad", "v1abc", "myapp", []byte("{}")); err != nil {
+		t.Fatalf("StageManifest: %v", err)
+	}
+	p := StagedManifestPath(opt, "bad", "v1abc", "myapp")
+	st, err := os.Stat(p)
+	if err != nil {
+		t.Fatalf("staged manifest: %v", err)
+	}
+	if st.Mode().Perm() != 0o644 {
+		t.Fatalf("staged manifest mode = %v, want 0644", st.Mode().Perm())
+	}
+	dirSt, err := os.Stat(filepath.Dir(p))
+	if err != nil {
+		t.Fatalf("staged account dir: %v", err)
+	}
+	if dirSt.Mode().Perm() != 0o755 {
+		t.Fatalf("staged account dir mode = %v, want 0755", dirSt.Mode().Perm())
 	}
 }
 

@@ -99,7 +99,7 @@ func RunAuth(args []string) {
 		os.Exit(1)
 	}
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "carlos auth %s: %v\n", args[0], err)
+		fmt.Fprintf(os.Stderr, "%s %v\n", colorFor(os.Stderr).bad("carlos auth "+args[0]+":"), err)
 		os.Exit(1)
 	}
 }
@@ -631,9 +631,12 @@ func authLogin(out io.Writer, args []string) error {
 	}
 	// Printed, never opened: this frequently runs over SSH, where opening a
 	// browser would open it on the wrong machine.
-	fmt.Fprintf(out, "\nOpen this in a browser signed in to %s:\n\n    %s\n\n", base, link)
-	fmt.Fprintf(out, "and type this code:\n\n    %s\n\n", start.UserCode)
-	fmt.Fprintf(out, "Waiting for approval (this code expires in %d minutes)…\n", start.ExpiresIn/60)
+	pal := colorFor(out)
+	fmt.Fprintf(out, "\nOpen this in a browser signed in to %s:\n\n    %s\n\n", base, pal.link(link))
+	// The code is the one thing here a person has to read off the screen and
+	// type somewhere else, so it is the one thing given weight.
+	fmt.Fprintf(out, "and type this code:\n\n    %s\n\n", pal.head(start.UserCode))
+	mutedf(out, "Waiting for approval (this code expires in %d minutes)…", start.ExpiresIn/60)
 
 	deadline := loginDeadline(time.Now(), start.ExpiresIn)
 	wait := pollWait(start.Interval)
@@ -682,12 +685,12 @@ func authLogin(out io.Writer, args []string) error {
 			// token first exists on this machine, and a pre-existing file with
 			// loose permissions is exactly when to say so.
 			if warn := credentialPermWarning(); warn != "" {
-				fmt.Fprintln(out, warn)
+				warnf(out, "%s", warn)
 			}
-			fmt.Fprintf(out, "\nLogged in to %s as %s.\n", base, poll.Address)
-			fmt.Fprintf(out, "Token stored in %s (mode 0600); it expires %s.\n",
+			fmt.Fprintf(out, "\n%s to %s as %s.\n", pal.ok("Logged in"), base, poll.Address)
+			mutedf(out, "Token stored in %s (mode 0600); it expires %s.",
 				credentialsPath(), expires.Format("2006-01-02"))
-			fmt.Fprintf(out, "Revoke it any time at %s/auth/cli/tokens\n", base)
+			mutedf(out, "Revoke it any time at %s/auth/cli/tokens", base)
 			return nil
 		default:
 			return fmt.Errorf("the console answered with an unknown status %q", poll.Status)
@@ -712,7 +715,7 @@ func authWhoami(out io.Writer, args []string) error {
 		return err
 	}
 	if warn := credentialPermWarning(); warn != "" {
-		fmt.Fprintln(out, warn)
+		warnf(out, "%s", warn)
 	}
 	var who whoamiResponse
 	if _, err := newConsoleClient(c.Console, c.Token).
@@ -724,10 +727,10 @@ func authWhoami(out io.Writer, args []string) error {
 	}
 	fmt.Fprintf(out, "%s at %s\n", who.Address, c.Console)
 	if who.Label != "" {
-		fmt.Fprintf(out, "  terminal: %s\n", who.Label)
+		mutedf(out, "  terminal: %s", who.Label)
 	}
 	if who.ExpiresAt != "" {
-		fmt.Fprintf(out, "  expires:  %s\n", who.ExpiresAt)
+		mutedf(out, "  expires:  %s", who.ExpiresAt)
 	}
 	return nil
 }
@@ -762,11 +765,11 @@ func authLogout(out io.Writer, args []string) error {
 		return err
 	}
 	if revokeErr != nil {
-		fmt.Fprintf(out, "Forgot the credential for %s locally, but could not revoke it there: %v\n", origin, revokeErr)
-		fmt.Fprintf(out, "It stays live until it expires — revoke it at %s/auth/cli/tokens\n", origin)
+		warnf(out, "Forgot the credential for %s locally, but could not revoke it there: %v", origin, revokeErr)
+		warnf(out, "It stays live until it expires — revoke it at %s/auth/cli/tokens", origin)
 		return nil
 	}
-	fmt.Fprintf(out, "Logged out of %s — the token is revoked.\n", origin)
+	fmt.Fprintf(out, "%s of %s — the token is revoked.\n", colorFor(out).ok("Logged out"), origin)
 	return nil
 }
 

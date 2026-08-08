@@ -90,7 +90,7 @@ func TestLadderRendersFourRungs(t *testing.T) {
 		release.Promotion{Version: "v4", From: "edge", To: "beta", Actor: "kim@keymail.dev"})
 
 	c := signInPaul(t, fx)
-	status, _, body := get(t, c, fx.u("/apps/kass"))
+	status, _, body := get(t, c, fx.u("/apps/kass/releases"))
 	if status != http.StatusOK {
 		t.Fatalf("app page = %d", status)
 	}
@@ -110,9 +110,12 @@ func TestLadderRendersFourRungs(t *testing.T) {
 	if b := rungBlock(t, body, "edge"); !strings.Contains(b, "ci@keymail.dev") {
 		t.Errorf("the edge rung does not say who promoted it:\n%s", b)
 	}
-	// The pre-audit pointer: rendered, and honest about what it cannot say.
-	if b := rungBlock(t, body, "stable"); !strings.Contains(b, "not recorded") {
-		t.Errorf("a pointer with no audit trail did not say so:\n%s", b)
+	// The pre-audit pointer: rendered, and honest about what it cannot say —
+	// the template now omits the "by ..." clause entirely rather than
+	// attributing the promotion to anybody, so the dishonest alternative
+	// (inventing an actor) is what must not appear.
+	if b := rungBlock(t, body, "stable"); strings.Contains(b, "ago by") {
+		t.Errorf("a pointer with no audit trail invented an actor:\n%s", b)
 	}
 	// Routes sit under the rung they subscribe to.
 	if b := rungBlock(t, body, "stable"); !strings.Contains(b, "kass.carlosapp.dev") {
@@ -128,7 +131,7 @@ func TestLadderPromoteControlIsOwnerOnly(t *testing.T) {
 	seedChannel(t, fx, "kass", "edge", "v3")
 
 	c := signInPaul(t, fx)
-	_, _, body := get(t, c, fx.u("/apps/kass"))
+	_, _, body := get(t, c, fx.u("/apps/kass/releases"))
 	if !strings.Contains(body, "Promote v3 to beta") {
 		t.Fatalf("owner is offered no edge -> beta control:\n%s", body)
 	}
@@ -144,7 +147,7 @@ func TestLadderPromoteControlIsOwnerOnly(t *testing.T) {
 	fx.setUser("sam@keymail.dev")
 	cm := newBrowser(t)
 	signUp(t, fx, cm, "code-sam-ladder")
-	status, _, mbody := get(t, cm, fx.u("/apps/kass"))
+	status, _, mbody := get(t, cm, fx.u("/apps/kass/releases"))
 	if status != http.StatusOK {
 		t.Fatalf("member app page = %d, want 200", status)
 	}
@@ -167,7 +170,7 @@ func TestLadderPromoteToStableNeedsStepUp(t *testing.T) {
 	csrf := sessionToken(t, fx, c)
 
 	status, loc, _ := postForm(t, c, fx.u("/apps/kass/promote"),
-		url.Values{"csrf": {csrf}, "channel": {"stable"}, "version": {"v3"}})
+		url.Values{"csrf": {csrf}, "channel": {"stable"}, "version": {"v3"}, "confirmed": {"1"}})
 	if status != http.StatusSeeOther || !strings.HasPrefix(loc, fx.fk.srv.URL) {
 		t.Fatalf("un-stepped-up stable promotion = %d -> %q, want a redirect into Keymail", status, loc)
 	}
@@ -204,7 +207,7 @@ func TestLadderRefusesASkip(t *testing.T) {
 	// postGated walks the passkey round trip, so this is the refusal of a
 	// FULLY confirmed owner — the ladder, not the gate, is what stops it.
 	postGated(t, fx, c, fx.u("/apps/kass/promote"),
-		url.Values{"csrf": {csrf}, "channel": {"stable"}, "version": {"v3"}})
+		url.Values{"csrf": {csrf}, "channel": {"stable"}, "version": {"v3"}, "confirmed": {"1"}})
 	if p := fx.channelVersion(t, "kass", "stable"); p.Version != "v1" {
 		t.Fatalf("a skip from edge moved stable to %s", p.Version)
 	}
@@ -230,7 +233,7 @@ func TestProdWiredCanaryIsBadgedDistinctly(t *testing.T) {
 	fx.addRoute(t, registry.Route{Host: "side.kass.carlosapp.dev", Kind: "instance", Status: "ready",
 		Version: "v2", App: "kass", Channel: "canary/x", Environment: "sandbox", Addr: "127.0.0.1:9003"})
 	c := signInPaul(t, fx)
-	_, _, body := get(t, c, fx.u("/apps/kass"))
+	_, _, body := get(t, c, fx.u("/apps/kass/releases"))
 	block := rungBlock(t, body, "canary")
 
 	sameEnv := routeLine(t, block, "rc.kass.carlosapp.dev")
@@ -270,7 +273,7 @@ func TestProdWiredCanaryOnTheApexHostIsFlaggedWhateverItBinds(t *testing.T) {
 		Version: "v2", App: "kass", Channel: "canary/x", Environment: "sandbox", Addr: "127.0.0.1:9007"})
 
 	c := signInPaul(t, fx)
-	_, _, body := get(t, c, fx.u("/apps/kass"))
+	_, _, body := get(t, c, fx.u("/apps/kass/releases"))
 	block := rungBlock(t, body, "canary")
 	line := routeLine(t, block, "kass.carlosapp.dev")
 	if !strings.Contains(line, "chip-prod") {
@@ -304,7 +307,7 @@ func TestProdWiredCanaryNeedsAStableRouteToCompareAgainst(t *testing.T) {
 		Version: "v2", App: "kass", Channel: "canary/x", Addr: "127.0.0.1:9004"})
 
 	c := signInPaul(t, fx)
-	_, _, body := get(t, c, fx.u("/apps/kass"))
+	_, _, body := get(t, c, fx.u("/apps/kass/releases"))
 	block := rungBlock(t, body, "canary")
 	line := routeLine(t, block, "rc.kass.carlosapp.dev")
 	if strings.Contains(line, "chip-prod") {
@@ -321,7 +324,7 @@ func TestLadderShowsEachRoutesEnvironment(t *testing.T) {
 		Version: "v1", App: "kass", Channel: "stable", Environment: "eu-prod", Addr: "127.0.0.1:9011"})
 
 	c := signInPaul(t, fx)
-	_, _, body := get(t, c, fx.u("/apps/kass"))
+	_, _, body := get(t, c, fx.u("/apps/kass/releases"))
 	block := rungBlock(t, body, "stable")
 
 	unbound := routeLine(t, block, "kass.carlosapp.dev")
@@ -347,7 +350,7 @@ func TestLadderShowsGrantedCapabilities(t *testing.T) {
 		Version: "v1", App: "kass", Channel: "stable", Caps: "host-role,port:25", Addr: "127.0.0.1:9013"})
 
 	c := signInPaul(t, fx)
-	_, _, body := get(t, c, fx.u("/apps/kass"))
+	_, _, body := get(t, c, fx.u("/apps/kass/releases"))
 	block := rungBlock(t, body, "stable")
 
 	granted := routeLine(t, block, "mx.kass.carlosapp.dev")
@@ -392,7 +395,7 @@ func TestLadderGrantedCapabilitiesNeverCrossAccounts(t *testing.T) {
 		Caps: "host-role,port:587", Addr: "127.0.0.1:9015"})
 
 	c := signInPaul(t, fx)
-	_, _, body := get(t, c, fx.u("/apps/kass"))
+	_, _, body := get(t, c, fx.u("/apps/kass/releases"))
 
 	block := rungBlock(t, body, "stable")
 	own := routeLine(t, block, "mx.kass.carlosapp.dev")
@@ -430,7 +433,7 @@ func TestLadderEnvironmentAndProdWiredVisibleToNonOwner(t *testing.T) {
 	fx.setUser("sam@keymail.dev")
 	cm := newBrowser(t)
 	signUp(t, fx, cm, "code-sam-envs")
-	status, _, body := get(t, cm, fx.u("/apps/kass"))
+	status, _, body := get(t, cm, fx.u("/apps/kass/releases"))
 	if status != http.StatusOK {
 		t.Fatalf("member app page = %d, want 200", status)
 	}
@@ -459,7 +462,7 @@ func TestLadderFreshCanaryCarriesNoExpiredBadge(t *testing.T) {
 	seedChannel(t, fx, "kass", "canary/x", "v2") // stamps PromotedAt = now
 
 	c := signInPaul(t, fx)
-	_, _, body := get(t, c, fx.u("/apps/kass"))
+	_, _, body := get(t, c, fx.u("/apps/kass/releases"))
 	block := rungBlock(t, body, "canary")
 	line := routeLine(t, block, "rc.kass.carlosapp.dev")
 
@@ -611,7 +614,7 @@ func TestLadderPromotesOntoAnExpiredCanary(t *testing.T) {
 	csrf := sessionToken(t, fx, c)
 
 	status, _, body := postForm(t, c, fx.u("/apps/kass/promote"),
-		url.Values{"csrf": {csrf}, "channel": {"canary/old-branch"}, "version": {"v8"}})
+		url.Values{"csrf": {csrf}, "channel": {"canary/old-branch"}, "version": {"v8"}, "confirmed": {"1"}})
 	if status != http.StatusSeeOther {
 		t.Fatalf("promotion onto an expired canary = %d, want 303:\n%s", status, body)
 	}
@@ -630,16 +633,21 @@ func TestLadderShowsBakeStateAndControls(t *testing.T) {
 	seedChannel(t, fx, "kass", "beta", "v3")
 	c := signInPaul(t, fx)
 
-	_, _, body := get(t, c, fx.u("/apps/kass"))
+	csrf := sessionToken(t, fx, c)
+	_, _, body := get(t, c, fx.u("/apps/kass/releases"))
 	if !strings.Contains(body, "Supply-chain bake") {
 		t.Fatalf("no bake status line:\n%s", body)
 	}
 	if !strings.Contains(body, `action="/a/bab/apps/kass/production"`) {
 		t.Fatal("owner is offered no production toggle")
 	}
-	// Off by default, and the stable promote form asks the question.
-	if !strings.Contains(body, `name="enable_bake"`) {
-		t.Fatal("the stable promote form does not carry the enable_bake prompt")
+	// Off by default, and the stable promote form asks the question — now on
+	// the confirm card the un-confirmed promote returns, not the ladder
+	// itself (the checkbox moved there; see confirm.go's confirmPromote).
+	_, _, confirmBody := postForm(t, c, fx.u("/apps/kass/promote"),
+		url.Values{"csrf": {csrf}, "channel": {"stable"}, "version": {"v3"}})
+	if !strings.Contains(confirmBody, `name="enable_bake"`) {
+		t.Fatal("the stable promote confirm card does not carry the enable_bake prompt")
 	}
 
 	// Flip on; the held beta head now shows its window and the fast-track
@@ -648,14 +656,18 @@ func TestLadderShowsBakeStateAndControls(t *testing.T) {
 		release.OpsAccount, "kass", true, "test"); err != nil {
 		t.Fatal(err)
 	}
-	_, _, body = get(t, c, fx.u("/apps/kass"))
+	_, _, body = get(t, c, fx.u("/apps/kass/releases"))
 	if !strings.Contains(body, `action="/a/bab/apps/kass/fasttrack"`) {
 		t.Fatalf("no fast-track control on a held head:\n%s", rungBlock(t, body, "beta"))
 	}
 	if !strings.Contains(body, `name="production" value="off"`) {
 		t.Fatal("owner is offered no turn-off control once bake is on")
 	}
-	if strings.Contains(body, `name="enable_bake"`) {
+	// The confirm card's checkbox no longer offers to enable the bake once
+	// it's already on.
+	_, _, confirmBody = postForm(t, c, fx.u("/apps/kass/promote"),
+		url.Values{"csrf": {csrf}, "channel": {"stable"}, "version": {"v3"}})
+	if strings.Contains(confirmBody, `name="enable_bake"`) {
 		t.Fatal("the enable_bake prompt survived the flag turning on")
 	}
 
@@ -664,7 +676,7 @@ func TestLadderShowsBakeStateAndControls(t *testing.T) {
 		release.OpsAccount, "kass", "beta", "test"); err != nil {
 		t.Fatal(err)
 	}
-	_, _, body = get(t, c, fx.u("/apps/kass"))
+	_, _, body = get(t, c, fx.u("/apps/kass/releases"))
 	b := rungBlock(t, body, "beta")
 	if !strings.Contains(b, "fast-tracked") {
 		t.Errorf("no permanent fast-tracked badge:\n%s", b)
@@ -696,7 +708,7 @@ func TestLadderBakeControlsMemberView(t *testing.T) {
 	cm := newBrowser(t)
 	signUp(t, fx, cm, "code-sam-baketpl")
 
-	_, _, mbody := get(t, cm, fx.u("/apps/kass"))
+	_, _, mbody := get(t, cm, fx.u("/apps/kass/releases"))
 	if !strings.Contains(mbody, "Supply-chain bake") {
 		t.Fatal("member sees no bake status")
 	}
@@ -717,7 +729,7 @@ func TestLadderBakeControlsMemberView(t *testing.T) {
 		release.OpsAccount, "kass", true, "test"); err != nil {
 		t.Fatal(err)
 	}
-	_, _, obody := get(t, c, fx.u("/apps/kass"))
+	_, _, obody := get(t, c, fx.u("/apps/kass/releases"))
 	if !strings.Contains(obody, `name="production" value="off"`) {
 		t.Fatal("owner is not offered the turn-off control once bake is eligible — the member-only checks below would be vacuous")
 	}
@@ -726,7 +738,7 @@ func TestLadderBakeControlsMemberView(t *testing.T) {
 	}
 
 	// ...then confirm the member does NOT, in that same eligible state.
-	_, _, mbody = get(t, cm, fx.u("/apps/kass"))
+	_, _, mbody = get(t, cm, fx.u("/apps/kass/releases"))
 	if strings.Contains(mbody, `name="production" value="off"`) {
 		t.Error("member is offered the owner-only turn-off control once bake is on")
 	}
@@ -747,8 +759,8 @@ func TestLadderUnreadableFlagOffersRepair(t *testing.T) {
 		release.ProductionKey(release.OpsAccount, "kass"), []byte("{not a wrapper"), ""); err != nil {
 		t.Fatal(err)
 	}
-	_, _, body := get(t, c, fx.u("/apps/kass"))
-	if !strings.Contains(body, "Production flag unreadable") {
+	_, _, body := get(t, c, fx.u("/apps/kass/releases"))
+	if !strings.Contains(body, "Supply-chain bake: flag unreadable") {
 		t.Fatalf("no error line for an unverifiable flag:\n%s", body)
 	}
 	if !strings.Contains(body, `action="/a/bab/apps/kass/production"`) ||
@@ -791,7 +803,7 @@ func TestLadderTurningOffOffersTurnBackOn(t *testing.T) {
 	if err := release.SetProduction(ctx, fx.rel, fx.priv, release.OpsAccount, "kass", false, "test"); err != nil {
 		t.Fatal(err)
 	}
-	_, _, body := get(t, c, fx.u("/apps/kass"))
+	_, _, body := get(t, c, fx.u("/apps/kass/releases"))
 	if !strings.Contains(body, "turning off") {
 		t.Fatalf("a fresh off-flag on a held app does not say hosts are still ratcheting:\n%s", body)
 	}
@@ -813,7 +825,7 @@ func TestLadderNudgesProdWiredBakeOff(t *testing.T) {
 	c := signInPaul(t, fx)
 	// The fixture's kass.carlosapp.dev is on stable and the flag is off (the
 	// default): that IS the nudge condition.
-	_, _, body := get(t, c, fx.u("/apps/kass"))
+	_, _, body := get(t, c, fx.u("/apps/kass/releases"))
 	if !strings.Contains(body, "adopts releases immediately") {
 		t.Fatalf("no prod-wiring nudge:\n%s", body)
 	}
@@ -821,7 +833,7 @@ func TestLadderNudgesProdWiredBakeOff(t *testing.T) {
 		release.OpsAccount, "kass", true, "test"); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, body := get(t, c, fx.u("/apps/kass")); strings.Contains(body, "adopts releases immediately") {
+	if _, _, body := get(t, c, fx.u("/apps/kass/releases")); strings.Contains(body, "adopts releases immediately") {
 		t.Fatal("the nudge survived the flag turning on")
 	}
 }

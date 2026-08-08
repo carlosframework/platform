@@ -31,6 +31,7 @@ import (
 
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/release"
+	"github.com/carlosframework/platform/internal/status"
 )
 
 // instanceStoreTimeout bounds every store round trip these handlers make,
@@ -152,8 +153,77 @@ func (s *Server) instanceManifest(ctx context.Context, w http.ResponseWriter, ac
 	}
 }
 
+// instanceListRecord wraps provision.Record with the console's own
+// staged_version join (Task 8, issue #78) rather than adding the field to
+// Record itself: Record is the wire shape CreateRecord persists to the
+// bucket, and staged_version is never written there — it is computed fresh
+// at every list call from status/boxes/*.json, so giving Record the field
+// would risk a future write path serializing a stale or zero value into a
+// stored record that this join was never meant to touch.
+type instanceListRecord struct {
+	provision.Record
+	// StagedVersion is registry.Route.Version as last reported by whichever
+	// box's adopt pass claimed this host, read from that box's own
+	// status/boxes/<label>.json (internal/status's bucket-private Metrics
+	// block — see its package doc). Empty both for a host no box has ever
+	// reported AND for one whose last-reporting box has gone stale (see
+	// stagedVersions below, which asks status.BoxStale the same question
+	// the operator fleet page does): fresh-ish for as long as some box keeps
+	// reporting it, but a box that has gone silent drops OUT of the join
+	// rather than going on serving that box's last-known version as if it
+	// were current. The deploy watch does NOT read this field.
+	StagedVersion string `json:"staged_version"`
+}
+
+// stagedVersions builds a host -> version map from every NON-STALE box's own
+// private RouteVersions (status/boxes/*.json), through status.LoadBoxes —
+// the same loader the operator fleet page's HostRows reads through
+// (internal/console/view.go) — and status.BoxStale, the fleet's one
+// staleness rule (internal/status/fleet.go: "Every caller ... asks this
+// function, never its own subtraction"). A box that stopped reporting is
+// EXCLUDED from the join entirely rather than contributing its last-known
+// reading: the alternative would let a route adopted a week ago on a now-
+// dark box keep answering staged_version queries as if it were as current
+// as a box that reported thirty seconds ago, which is exactly the kind of
+// reassuring-but-wrong answer internal/status's whole design refuses to
+// give (see BoxStale's own doc). now is passed in, not read internally, so
+// this and BuildFleet/HostRows always vote on staleness using the request's
+// own clock rather than three independent time.Now() calls that could
+// disagree at a period boundary.
+//
+// A store that cannot be listed at all — not one corrupt object, the whole
+// read failing — degrades to "no staged versions known" rather than
+// answering a 500: this join is best-effort observability on top of the
+// list, never load-bearing for it. A nil store (a console with no
+// deployment bucket configured) is not reachable via handleAPIInstanceList
+// today — instanceGate already refuses those with a 503 before this ever
+// runs — but the nil check is kept here too so this helper degrades safely
+// for any future caller that reaches it before that gate.
+func stagedVersions(ctx context.Context, s release.Store, now time.Time) map[string]string {
+	if s == nil {
+		return nil
+	}
+	boxes, err := status.LoadBoxes(ctx, s)
+	if err != nil {
+		log.Printf("console: api instances: could not load status boxes for staged_version: %v", err)
+		return nil
+	}
+	versions := map[string]string{}
+	for _, b := range boxes {
+		if b.Metrics == nil || status.BoxStale(b, now, status.SnapshotPeriod) {
+			continue
+		}
+		for host, v := range b.Metrics.RouteVersions {
+			versions[host] = v
+		}
+	}
+	return versions
+}
+
 // handleAPIInstanceList answers `carlos instances list`: this app's records,
-// capped and honest about the cap.
+// capped and honest about the cap, each carrying its best-effort
+// staged_version (Task 8, issue #78) — fresh-ish while some box keeps
+// reporting the host, dropped rather than stale once none does.
 func (s *Server) handleAPIInstanceList(w http.ResponseWriter, r *http.Request) {
 	_, acct, app, ok := s.instanceGate(w, r)
 	if !ok {
@@ -167,10 +237,12 @@ func (s *Server) handleAPIInstanceList(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, http.StatusBadGateway, "could not list instances")
 		return
 	}
-	if recs == nil {
-		recs = []provision.Record{}
+	versions := stagedVersions(ctx, s.cfg.Releases, time.Now())
+	out := make([]instanceListRecord, len(recs))
+	for i, rec := range recs {
+		out[i] = instanceListRecord{Record: rec, StagedVersion: versions[rec.Host]}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"instances": recs, "truncated": truncated})
+	writeJSON(w, http.StatusOK, map[string]any{"instances": out, "truncated": truncated})
 }
 
 // handleAPIInstanceGet answers one record. A host with no record is the
@@ -239,6 +311,32 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 		jsonError(w, http.StatusBadRequest,
 			"invalid host — an instance host is one DNS label followed by ."+m.Domain)
 		return
+	}
+	// The account's platform subdomain is a SHARED namespace: every app's
+	// apex lives at <app>.<sqid>.<AppsDomain>, and a manifest pinned there
+	// (the member-facing enable door) makes every sibling's apex a valid
+	// host shape for THIS app. A record at a sibling's apex would mint a
+	// real route there first, and the domains pass would then skip the
+	// sibling's own apex mint forever (byHost) — one app quietly serving
+	// another's public URL (review 2026-08-06 #1). Within-account only, but
+	// reachable by an app token, so it is refused rather than trusted to
+	// membership: a label naming another claimed app in the account belongs
+	// to that app. Custom-domain manifests never enter apex space (ValidHost
+	// pinned the suffix above), so this check cannot touch them.
+	if s.cfg.AppsDomain != "" && m.Domain == acct.Sqid+"."+s.cfg.AppsDomain {
+		if label := strings.TrimSuffix(host, "."+m.Domain); label != app {
+			claimed, err := s.store.HasAppIn(acct.ID, label)
+			if err != nil {
+				log.Printf("console: api instances create sibling check %s/%s: %v", acct.Sqid, label, err)
+				jsonError(w, http.StatusInternalServerError, "could not check the host — try again")
+				return
+			}
+			if claimed {
+				jsonError(w, http.StatusConflict,
+					host+" is app "+label+"'s platform apex — create it as an instance of "+label+" instead")
+				return
+			}
+		}
 	}
 	// A fleet-placed app (customer-fleets plan, `carlos apps place`) governs
 	// every one of its instances' Region uniformly — spec's "one flag on the
@@ -316,6 +414,10 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 	// response, behind an interface the deployment configures (nil =
 	// wildcard-covered). Recorded, not built.
 	s.audit(acct, app, principal, "instance-create", "created instance "+host+" (cli)")
+	// The record is what a box's reconcile leg mints a route from, so this is
+	// a box-consumed write (carlos-deploy §3): announce it, and the instance
+	// is serving seconds after signup instead of on the hour.
+	s.bumpSerial(ctx)
 	writeJSON(w, http.StatusCreated, rec)
 }
 
@@ -361,6 +463,9 @@ func (s *Server) handleAPIInstanceDelete(w http.ResponseWriter, r *http.Request)
 	// the store, and the fact worth recording is that this principal asked
 	// for this host to stop existing.
 	s.audit(acct, app, principal, "instance-delete", "deleted instance "+host+" (cli)")
+	// Retiring a route is reconcile's work too, and the direction people want
+	// FAST: the announcement is what takes the route down in seconds.
+	s.bumpSerial(ctx)
 	writeJSON(w, http.StatusOK, map[string]any{"result": "deleted"})
 }
 
@@ -405,6 +510,152 @@ func (s *Server) handleAPIInstanceToken(w http.ResponseWriter, r *http.Request) 
 	// `carlos env set -app <app> -secret CARLOS_INSTANCE_TOKEN=...`.
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"token": raw, "account": acct.Sqid, "app": app,
+	})
+}
+
+// instanceSeed bounds (issue #66). Seed becomes the argv the activator execs
+// the app's OWN binary with on first wake — the caller already controls that
+// binary via ship, so the bound here is manifest hygiene, not privilege: a
+// manifest is read forever, and an unbounded argv written once would be
+// permanent.
+const (
+	instanceSeedMaxArgs   = 16
+	instanceSeedMaxArgLen = 256
+)
+
+// handleAPIInstanceEnable is the member-facing half of `carlos instances
+// enable` (issue #66): the one bucket-only prerequisite that kept the
+// otherwise-API path from "promoted" to "reachable" needing a box shell.
+//
+// The security line it holds: the manifest's DOMAIN is pinned server-side to
+// <account-sqid>.<AppsDomain> — the account's own platform subdomain — and
+// nothing the request carries can name another. Custom domains (tito's
+// go.tito.io) stay an operator act in store mode, and an existing manifest
+// under any other domain is refused with a 409, never overwritten: this door
+// can hand an account keys only to hostnames that were already hers.
+//
+// Gated by apiAccountApp DIRECTLY, not the instance gate: enabling is
+// policy, a human act — an app token meets cliUser's 401 here, exactly as it
+// does at the token mint. Budgeted on the address-keyed write limiter for
+// the same reason.
+func (s *Server) handleAPIInstanceEnable(w http.ResponseWriter, r *http.Request) {
+	addr, acct, app, ok := s.apiAccountApp(w, r)
+	if !ok {
+		return
+	}
+	if !s.cli.write.allow(addr, time.Now()) {
+		jsonError(w, http.StatusTooManyRequests, "too many requests — wait a minute and try again")
+		return
+	}
+	if s.cfg.Releases == nil {
+		jsonError(w, http.StatusServiceUnavailable,
+			"no deployment bucket on this host — the console is running without one")
+		return
+	}
+	if s.cfg.AppsDomain == "" {
+		// Membership is proven, so this may name the operator act that fixes
+		// it. 503, not 409: the missing piece is deployment configuration
+		// (PLATFORM_APPS_DOMAIN on the console), not anything about this app.
+		jsonError(w, http.StatusServiceUnavailable,
+			"this console has no platform apps domain configured — an operator enables instances in store mode (carlos instances enable) or sets PLATFORM_APPS_DOMAIN on the console")
+		return
+	}
+	// Channel and Seed are pointers because "absent" and "empty" are
+	// different requests on the wire (the apiConfigApply precedent): an
+	// omitted field preserves what the manifest already carries, an explicit
+	// value replaces it — including seed's explicit [] meaning "clear".
+	var req struct {
+		Channel *string   `json:"channel"`
+		Seed    *[]string `json:"seed"`
+	}
+	if !readJSON(w, r, &req) {
+		return
+	}
+	if req.Channel != nil && !release.ValidChannel(*req.Channel) {
+		jsonError(w, http.StatusBadRequest, "invalid channel name")
+		return
+	}
+	if req.Seed != nil {
+		if len(*req.Seed) > instanceSeedMaxArgs {
+			jsonError(w, http.StatusBadRequest, "seed takes at most 16 arguments")
+			return
+		}
+		for _, arg := range *req.Seed {
+			if arg == "" || len(arg) > instanceSeedMaxArgLen {
+				jsonError(w, http.StatusBadRequest, "each seed argument must be 1-256 bytes")
+				return
+			}
+		}
+	}
+	domain := acct.Sqid + "." + s.cfg.AppsDomain
+	// The domain is about to be stamped into a manifest every future host
+	// gets checked against, and ValidHost only regex-checks the leading
+	// label — the suffix rides into bucket keys verbatim. Store mode
+	// validates its -domain for exactly this reason (instances_cli.go); a
+	// misconfigured PLATFORM_APPS_DOMAIN ("*.oncarlos.com" copied off a DNS
+	// record) must refuse here, not surface as records reconcile skips
+	// forever. The console also refuses garbage at boot (cmd/console); this
+	// guard covers embedders that build Config directly.
+	if !provision.ValidHostShape(domain) {
+		jsonError(w, http.StatusServiceUnavailable,
+			"this console's PLATFORM_APPS_DOMAIN is not a valid domain — fix the console configuration")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), instanceStoreTimeout)
+	defer cancel()
+	// Read WITH the etag and write guarded by it below: the domain-conflict
+	// refusal is only honest if nothing can land between this read and the
+	// write. PutManifest's upsert re-reads inside, so an operator's
+	// store-mode manifest written into that window would be silently
+	// re-homed — the exact overwrite the 409 exists to prevent.
+	m, etag, err := provision.GetManifestETag(ctx, s.cfg.Releases, acct.Sqid, app)
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		m, etag = &provision.Manifest{Schema: 1, App: app, Domain: domain}, ""
+	case err != nil:
+		log.Printf("console: api instances enable read %s/%s: %v", acct.Sqid, app, err)
+		jsonError(w, http.StatusBadGateway, "could not read instance settings")
+		return
+	case m.Domain != domain:
+		// Never overwritten from here: a manifest naming any other domain
+		// was written by an operator in store mode, and re-homing every
+		// FUTURE host check under the platform domain would be this door
+		// rewriting operator policy. Membership is proven, so naming the
+		// standing domain leaks nothing the caller cannot already read.
+		jsonError(w, http.StatusConflict,
+			"instances for "+app+" are managed under "+m.Domain+
+				" — changing an app's instance domain is an operator act (carlos instances enable, store mode)")
+		return
+	}
+	// Pool and Regions survive untouched on an update: they are operator
+	// policy this door never speaks for, in either direction. (Recorded
+	// debt: fields ADDED to schema 1 after this binary would be dropped by
+	// this read-modify-write, the same property the store-mode upsert has —
+	// an additive manifest field needs the console upgraded before members
+	// enable through it.)
+	if req.Channel != nil {
+		m.Channel = *req.Channel
+	}
+	if req.Seed != nil {
+		m.Seed = *req.Seed
+	}
+	if err := provision.PutManifestIfMatch(ctx, s.cfg.Releases, acct.Sqid, app, *m, etag); err != nil {
+		if errors.Is(err, release.ErrCASConflict) {
+			jsonError(w, http.StatusConflict,
+				"instance settings changed while this request was in flight — try again")
+			return
+		}
+		log.Printf("console: api instances enable %s/%s: %v", acct.Sqid, app, err)
+		jsonError(w, http.StatusBadGateway, "could not enable instances — try again")
+		return
+	}
+	s.audit(acct, app, addr, "instance-enable", "enabled instances under "+domain+" (cli)")
+	// The manifest names the channel every minted route follows, so a change
+	// here changes what boxes converge onto — reconcile reads it each pass.
+	s.bumpSerial(ctx)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"app": app, "domain": m.Domain, "pool": m.Pool, "channel": m.Channel,
+		"regions": m.Regions, "seed": m.Seed,
 	})
 }
 

@@ -1464,3 +1464,66 @@ func TestRecordingWriterIgnoresInformational(t *testing.T) {
 		t.Fatal("response written after a 103 was not cached")
 	}
 }
+
+// getHostHeader is getHost's sibling for tests that need to inspect a
+// response header rather than the body — the deploy watch's proof
+// (X-Carlos-Version) lives there, not in the body.
+func getHostHeader(t *testing.T, edgeURL, host string) *http.Response {
+	t.Helper()
+	req, err := http.NewRequest("GET", edgeURL+"/", nil)
+	if err != nil {
+		t.Fatalf("new request: %v", err)
+	}
+	req.Host = host
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("GET %s (host %s): %v", edgeURL, host, err)
+	}
+	defer resp.Body.Close()
+	io.Copy(io.Discard, resp.Body)
+	return resp
+}
+
+func TestVersionHeaderOnVersionedRoute(t *testing.T) {
+	backend, _ := hostEchoBackend(t, "hello from backend")
+	addr := backend.Listener.Addr().String()
+
+	reg := openReg(t)
+	if err := reg.Upsert(registry.Route{Host: "app.example.com", Kind: "service", Addr: addr, Status: "ready", Version: "abc1234"}); err != nil {
+		t.Fatalf("upsert: %v", err)
+	}
+
+	e, err := New(reg, nil)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	srv := httptest.NewServer(e)
+	defer srv.Close()
+
+	resp := getHostHeader(t, srv.URL, "app.example.com")
+	if got := resp.Header.Get("X-Carlos-Version"); got != "abc1234" {
+		t.Fatalf("X-Carlos-Version = %q, want %q", got, "abc1234")
+	}
+}
+
+func TestNoVersionHeaderOnUnversionedRoute(t *testing.T) {
+	backend, _ := hostEchoBackend(t, "hello from backend")
+	addr := backend.Listener.Addr().String()
+
+	reg := openReg(t)
+	if err := reg.Upsert(registry.Route{Host: "app.example.com", Kind: "service", Addr: addr, Status: "ready"}); err != nil {
+		t.Fatalf("upsert: %v", err)
+	}
+
+	e, err := New(reg, nil)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	srv := httptest.NewServer(e)
+	defer srv.Close()
+
+	resp := getHostHeader(t, srv.URL, "app.example.com")
+	if got, ok := resp.Header["X-Carlos-Version"]; ok {
+		t.Fatalf("X-Carlos-Version present (%v), want absent for an unversioned route", got)
+	}
+}

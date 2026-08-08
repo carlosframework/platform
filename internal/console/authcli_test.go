@@ -161,7 +161,7 @@ func TestCLILoginEndToEnd(t *testing.T) {
 	}
 
 	// The owner can see it, and kill it, from the console.
-	code, _, body = get(t, browser, fx.ts.URL+"/auth/cli/tokens")
+	code, _, body = get(t, browser, fx.ts.URL+"/settings")
 	if code != http.StatusOK || !strings.Contains(body, "paul@laptop") {
 		t.Fatalf("tokens page = %d, body:\n%s", code, body)
 	}
@@ -266,7 +266,7 @@ func TestCLIIssuanceNotifiesTheUser(t *testing.T) {
 	if found == "" {
 		t.Fatalf("no issuance notice in the sealed sends: %v", fx.fk.sentBodies())
 	}
-	for _, want := range []string{"paul@laptop", "/auth/cli/tokens", "revoke"} {
+	for _, want := range []string{"paul@laptop", "/settings", "revoke"} {
 		if !strings.Contains(found, want) {
 			t.Fatalf("issuance notice missing %q:\n%s", want, found)
 		}
@@ -486,6 +486,35 @@ func cliToken(t *testing.T, fx *consoleFixture, address, oauthCode string) strin
 	return tok
 }
 
+// TestPersonalSettingsPage: the CLI-tokens page becomes the personal settings
+// page at /settings. The old URL keeps working as a redirect — Keymail
+// notification bodies already mailed link to it — and a signed-out visitor
+// gets exactly the protection handleCLITokens has always given this page.
+func TestPersonalSettingsPage(t *testing.T) {
+	fx := newConsoleFixture(t)
+	c := signInPaul(t, fx)
+	status, _, body := get(t, c, fx.ts.URL+"/settings")
+	if status != 200 {
+		t.Fatalf("GET /settings = %d", status)
+	}
+	for _, want := range []string{"Your settings", "Command-line access"} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("/settings missing %q", want)
+		}
+	}
+	// The old URL keeps working — Keymail notification bodies link to it.
+	status, loc, _ := get(t, c, fx.ts.URL+"/auth/cli/tokens")
+	if status != http.StatusSeeOther || loc != "/settings" {
+		t.Fatalf("/auth/cli/tokens = %d -> %q, want 303 -> /settings", status, loc)
+	}
+	// Signed out, the personal page must not render.
+	a := newBrowser(t)
+	status, loc, _ = get(t, a, fx.ts.URL+"/settings")
+	if status != http.StatusFound || loc != "/" {
+		t.Fatalf("signed-out /settings = %d -> %q, want 302 -> /", status, loc)
+	}
+}
+
 // TestCLITokensPageRendersAppTokenHonestly: an app token never expires
 // (expires_at 0), and the page must SAY so rather than rendering the Unix
 // epoch — "expired in 1970" is a row a reader dismisses instead of
@@ -502,8 +531,8 @@ func TestCLITokensPageRendersAppTokenHonestly(t *testing.T) {
 				Kind: cliKindApp, AccountID: 7, App: "tito", CreatedAt: now},
 		}}
 	var buf bytes.Buffer
-	if err := templates.ExecuteTemplate(&buf, "cli_tokens", p); err != nil {
-		t.Fatalf("render cli_tokens: %v", err)
+	if err := templates.ExecuteTemplate(&buf, "settings", p); err != nil {
+		t.Fatalf("render settings: %v", err)
 	}
 	html := buf.String()
 	if strings.Contains(html, "1970") {

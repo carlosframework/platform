@@ -274,6 +274,72 @@ func TestBoxBackCompatParse(t *testing.T) {
 	}
 }
 
+// ---- Task 8: staged_version (route versions, private) ----------------------
+
+// TestCollectBoxCarriesRouteVersions proves CollectBox attaches a host ->
+// Version map onto the raw Metrics block for every non-platform route that
+// carries a Version (registry.Route.Version, stamped by the adopt pass), and
+// that WriteBox lands it in status/boxes/<label>.json — while BuildFleet's
+// public fleet.json, which never copies Metrics by construction (see
+// snapshot.go's package doc), carries no trace of the hostname. A platform-
+// minted alias route and a route with no Version yet must not appear in the
+// map at all.
+func TestCollectBoxCarriesRouteVersions(t *testing.T) {
+	routes := []registry.Route{
+		{Host: "h.test", Kind: "instance", Status: "ready", Version: "abc1234"},
+		{Host: "unversioned.test", Kind: "instance", Status: "ready"},
+		{Host: "platform.test", Kind: "instance", Status: "ready", Version: "zzz9999", Platform: true},
+	}
+	b := status.CollectBox(routes, status.Probes{MachineID: "m"}, time.Now())
+	if b.Metrics == nil {
+		t.Fatal("metrics block missing — RouteVersions should have attached it")
+	}
+	if len(b.Metrics.RouteVersions) != 1 || b.Metrics.RouteVersions["h.test"] != "abc1234" {
+		t.Fatalf("route_versions = %+v, want exactly {h.test: abc1234}", b.Metrics.RouteVersions)
+	}
+
+	s := teststore(t)
+	ctx := context.Background()
+	if err := status.WriteBox(ctx, s, b); err != nil {
+		t.Fatal(err)
+	}
+	raw, _, err := s.Get(ctx, "status/boxes/"+b.Label+".json")
+	if err != nil {
+		t.Fatalf("Get written box: %v", err)
+	}
+	var round status.Box
+	if err := json.Unmarshal(raw, &round); err != nil {
+		t.Fatalf("unmarshal written box: %v", err)
+	}
+	if round.Metrics == nil || round.Metrics.RouteVersions["h.test"] != "abc1234" {
+		t.Errorf("written box route_versions = %+v, want {h.test: abc1234}: %s", round.Metrics, raw)
+	}
+
+	f, err := status.BuildFleet(ctx, s, routes, time.Now(), 5*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fj, err := json.Marshal(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(fj), "h.test") {
+		t.Errorf("fleet.json leaked a route_versions hostname: %s", fj)
+	}
+}
+
+// TestCollectBoxRouteVersionsEmptyOmitsField proves a box with no versioned
+// route contributes no route_versions key at all — omitted, not an empty
+// object — matching the same "unknown/absent stays absent" convention every
+// other Metrics field follows.
+func TestCollectBoxRouteVersionsEmptyOmitsField(t *testing.T) {
+	routes := []registry.Route{{Host: "h.test", Kind: "instance", Status: "ready"}}
+	b := status.CollectBox(routes, status.Probes{MachineID: "m"}, time.Now())
+	if b.Metrics != nil {
+		t.Fatalf("metrics block should stay nil with nothing else known, got %+v", b.Metrics)
+	}
+}
+
 // ---- Task 3: fleet merge + publisher --------------------------------------
 
 // teststore is a fresh DirStore over a scratch directory — every fleet test
@@ -741,6 +807,53 @@ func TestConfigPathRunningIsWireAdditive(t *testing.T) {
 	}
 	if b.ConfigPathRunning != nil {
 		t.Fatalf("config_path_running = %v, want null for a snapshot written before the field existed", *b.ConfigPathRunning)
+	}
+}
+
+// TestRestartPathRunningTravelsPerBox is TestConfigPathRunningTravelsPerBox's
+// issue #113 twin, and it exists for a sharper reason than symmetry: with
+// carlos-restart.path unarmed, a member runs `carlos restart` at a wedged
+// instance, is told "requested", and waits for a cycle that will not come until
+// the hourly pass. Nothing inside the agent can see that — it writes its marker
+// either way — so this reading is the only thing that can. Unknown stays null.
+func TestRestartPathRunningTravelsPerBox(t *testing.T) {
+	if b := status.CollectBox(nil, status.Probes{MachineID: "m"}, time.Now()); b.RestartPathRunning != nil {
+		t.Errorf("restart_path_running = %v, want null when the probe never answered", *b.RestartPathRunning)
+	}
+	for _, want := range []bool{true, false} {
+		got := status.CollectBox(nil, status.Probes{MachineID: "m", RestartPathRunning: &want}, time.Now()).RestartPathRunning
+		if got == nil || *got != want {
+			t.Fatalf("RestartPathRunning=%v: box field = %v, want %v", want, got, want)
+		}
+	}
+
+	s := teststore(t)
+	now := time.Now()
+	no := false
+	b := status.CollectBox(nil, status.Probes{MachineID: "m", RestartPathRunning: &no}, now)
+	if err := status.WriteBox(context.Background(), s, b); err != nil {
+		t.Fatal(err)
+	}
+	f, err := status.BuildFleet(context.Background(), s, nil, now, 5*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(f.Boxes) != 1 {
+		t.Fatalf("fleet boxes = %d, want 1", len(f.Boxes))
+	}
+	if got := f.Boxes[0].RestartPathRunning; got == nil || *got {
+		t.Fatalf("fleet box restart_path_running = %v, want false — knowing WHICH box cannot cycle a wedged instance is the whole value", got)
+	}
+
+	// Wire-additive, like every field before it: a snapshot written before
+	// issue #113 has no such key and must read as unknown, not a healthy false.
+	var old status.Box
+	raw := `{"generated_at":"2026-08-04T00:00:00Z","label":"box-old","routes":{"static":0,"resident":0,"hibernating":0,"awake":null,"asleep":null},"load":null,"capacity":null,"replication":{"healthy":null,"lag_seconds":null},"adoption_running":true,"config_path_running":true,"expired_canaries":null}`
+	if err := json.Unmarshal([]byte(raw), &old); err != nil {
+		t.Fatalf("a pre-#113 snapshot must still parse: %v", err)
+	}
+	if old.RestartPathRunning != nil {
+		t.Fatalf("restart_path_running = %v, want null for a snapshot written before the field existed", *old.RestartPathRunning)
 	}
 }
 

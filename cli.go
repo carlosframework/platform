@@ -21,7 +21,6 @@ import (
 	"regexp"
 	"sort"
 	"strings"
-	"text/tabwriter"
 	"time"
 
 	"github.com/carlosframework/platform/internal/appconfig"
@@ -80,6 +79,7 @@ func runAdd(args []string) {
 	hibernate := fs.Bool("hibernate", false, "hibernate when idle")
 	statusNamed := fs.Bool("status-named", false, "opt this app into being named on the public status page")
 	backing := fs.String("backing", "", `process backing: "" (agent exec child) | "unit" (carlos-app@<host> systemd unit)`)
+	unit := fs.String("unit", "", "systemd unit that owns this route's process when it is neither an exec child nor a carlos-app@ tenant (e.g. console.service)")
 	dbPath := fs.String("db", "", "instance database path")
 	fs.Parse(args)
 	if fs.NArg() != 1 {
@@ -91,6 +91,25 @@ func runAdd(args []string) {
 	}
 	if *backing != "" && *backing != registry.BackingUnit {
 		log.Fatalf("backing %q: want \"\" or %q", *backing, registry.BackingUnit)
+	}
+	// Checked here, before anything is opened or written, for the same reason
+	// -backing is: registry.SetUnit would refuse it too, but a route created
+	// with a typo'd unit is a route whose adoption silently restarts nothing
+	// — the failure this column exists to end.
+	if !registry.ValidUnitName(*unit) {
+		log.Fatalf("add %s: unit %q: want a systemd service unit name (e.g. console.service)", host, *unit)
+	}
+	// The same combination `carlos route -unit` refuses (unitRail), refused at
+	// the OTHER door onto these two columns — and this is the door that could
+	// mint the row from nothing. A route that is both unit-backed and
+	// unit-named is two answers to one question, and the dispatch resolves it
+	// by honouring the name: the carlos-app@<host> unit would then never be
+	// cycled by adoption again, which is issue #110 recreated for an ordinary
+	// tenant. Same wording as unitRail's, so an operator who meets it at one
+	// door recognises it at the other.
+	if *unit != "" && *backing == registry.BackingUnit {
+		log.Fatalf("add %s: -backing unit with -unit %s: a unit-backed route's process is the carlos-app@%s unit the platform derives and already restarts, "+
+			"so a second unit name here would be two answers to one question — drop one of the two flags", host, *unit, host)
 	}
 	if *socket == "" && *addr == "" && *kind == "instance" {
 		if *backing == registry.BackingUnit {
@@ -126,6 +145,18 @@ func runAdd(args []string) {
 	if *backing == registry.BackingUnit && *hibernate && *dbPath == "" {
 		log.Fatalf("add %s: -backing unit -hibernate requires -db <path> — the box-wide litestream unit can't find a unit tenant's database on its own (see ops.FleetDBs)", host)
 	}
+	// An agent-exec child gets no STATE_DIRECTORY — the activation
+	// contract's "relative -db resolves inside $STATE_DIRECTORY" convention
+	// is systemd's half, real only under -backing unit. On the exec path the
+	// activator consumes the stored path verbatim (Restore, Seed, Start's
+	// --db flag, the replicator), so a relative path resolves against a cwd
+	// nobody chose and every wake dies as an edge 503 discoverable only in
+	// the journal (issue #70). Refuse it here, at the only door that can
+	// introduce one — every other mint path builds absolute paths.
+	if *backing != registry.BackingUnit && *dbPath != "" && !filepath.IsAbs(*dbPath) {
+		log.Fatalf("add %s: -db %q is relative, and agent-exec children get no STATE_DIRECTORY to resolve it in — pass an absolute path (the default here is %s), or use -backing unit, whose StateDirectory= makes relative paths real",
+			host, *dbPath, provision.DefaultDBPath(dataDir(), host))
+	}
 	account := resolveAccount(*reg, *acct, *acctID)
 	// A `daemon` route may not hibernate: the capability means the platform
 	// owns the process (enable, start, restart-on-adopt), and hibernation is
@@ -151,15 +182,28 @@ func runAdd(args []string) {
 	// The account is stamped on the row: it is what adopt and the edge build
 	// this app's bucket keys from. Reads still fall back to the legacy
 	// unqualified keys, so an unmigrated app added here keeps working.
+	//
+	// An upsert over an existing host is a rewrite, not a creation, and the
+	// verb the operator reads back must say which one happened (issue #69):
+	// "added" printed over a rewrite is how vitogo's operator was left
+	// believing a fresh row existed while a running edge kept the old one.
+	existing, err := r.Get(host)
+	if err != nil {
+		log.Fatal(err)
+	}
 	if err := r.Upsert(registry.Route{
 		Host: host, Slug: *slug, Kind: *kind, Socket: *socket, Addr: *addr,
 		App: *app, Account: account,
 		Channel: *channel, Hibernate: *hibernate, StatusNamed: *statusNamed, Backing: *backing,
-		DBPath: *dbPath, Status: "ready",
+		Unit: *unit, DBPath: *dbPath, Status: "ready",
 	}); err != nil {
 		log.Fatal(err)
 	}
-	fmt.Printf("added %s\n", host)
+	if existing != nil {
+		fmt.Printf("%s %s (existing route)\n", colorFor(os.Stdout).ok("updated"), host)
+	} else {
+		fmt.Printf("%s %s\n", colorFor(os.Stdout).ok("added"), host)
+	}
 }
 
 func runRemove(args []string) {
@@ -177,17 +221,30 @@ func runRemove(args []string) {
 	if err := r.Delete(fs.Arg(0)); err != nil {
 		log.Fatal(err)
 	}
-	fmt.Printf("removed %s\n", fs.Arg(0))
+	fmt.Printf("%s %s\n", colorFor(os.Stdout).ok("removed"), fs.Arg(0))
 }
 
 func runInstances(args []string) {
-	// "enable" is the one subcommand this verb grows (Task 8); every other
-	// invocation is the bare listing form below, unchanged. Checked before
-	// the flagset below is even built, since "enable" is a positional word,
-	// not a flag, and must never reach fs.Parse.
-	if len(args) > 0 && args[0] == "enable" {
-		runInstancesEnable(args[1:])
-		return
+	// The subcommands are positional words, not flags, and must never reach
+	// fs.Parse: enable is the app's provisioning opt-in (instances_cli.go),
+	// create/list/delete are the console-API record fronts (issue #66).
+	// Every other invocation is the bare listing form below — THIS box's
+	// registry routes, operator-side — unchanged.
+	if len(args) > 0 {
+		switch args[0] {
+		case "enable":
+			runInstancesEnable(args[1:])
+			return
+		case "create":
+			runInstancesCreate(args[1:])
+			return
+		case "list":
+			runInstancesList(args[1:])
+			return
+		case "delete":
+			runInstancesDelete(args[1:])
+			return
+		}
 	}
 	fs := flag.NewFlagSet("instances", flag.ExitOnError)
 	reg := fs.String("registry", defaultRegistry(), "registry database")
@@ -200,15 +257,20 @@ func runInstances(args []string) {
 	if err != nil {
 		log.Fatal(err)
 	}
-	w := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
-	fmt.Fprintln(w, "HOST\tAPP\tKIND\tCHANNEL\tSTATUS\tVERSION\tHIB\tBACKING")
+	w := newTable(os.Stdout)
+	// BACKING and UNIT are the two halves of one answer — who owns this
+	// route's process — so they print side by side: a route with a UNIT is
+	// cycled by that unit on adoption, whatever BACKING says (and BACKING is
+	// empty for every such route, which is the shape that made issue #110
+	// invisible from this listing).
+	fmt.Fprintln(w, "HOST\tAPP\tKIND\tCHANNEL\tSTATUS\tVERSION\tHIB\tBACKING\tUNIT")
 	for _, t := range routes {
 		hib := ""
 		if t.Hibernate {
 			hib = "yes"
 		}
-		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
-			t.Host, t.App, t.Kind, t.Channel, t.Status, t.Version, hib, t.Backing)
+		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
+			t.Host, t.App, t.Kind, t.Channel, t.Status, t.Version, hib, t.Backing, t.Unit)
 	}
 	w.Flush()
 }
@@ -309,14 +371,22 @@ func runInstances(args []string) {
 // make that canary's own `followed` check false, which mints a fresh canary
 // host next pass. Additive, not reverted, but worth knowing.)
 //
-// This verb also carries the three SINGLE-ROUTE axes, each of which stands
-// alone and short-circuits everything above (see runRouteGrant and
-// runRouteHibernate):
+// This verb also carries the four SINGLE-ROUTE axes, each of which stands
+// alone and short-circuits everything above (see runRouteGrant,
+// runRouteHibernate, runRouteBacking and runRouteUnit):
 //
 //	carlos route -host keymail.dev -grant port:25
 //	carlos route -host platform.carlosframework.com -grant host-role
 //	carlos route -host keymail.dev -revoke port:25
 //	carlos route -host keymail.dev -hibernate=false
+//	carlos route -host console.carloku.com -unit console.service
+//
+// -unit is how an EXISTING route — the production consoles, addr-backed under
+// a bespoke console.service — tells the adopt pass which unit to cycle when
+// its version moves. Without it adoption stamped Version (and therefore the
+// edge's X-Carlos-Version header) over a process nothing had restarted, and
+// the deploy needed a hand-run `systemctl restart console.service` to become
+// true (issue #110). Like the other three it is -host only.
 //
 // -grant/-revoke are the operator's door to the two operator-consented
 // capabilities (spec §2 "Grants"): a manifest DECLARES `ports`/`host_role`,
@@ -339,6 +409,8 @@ func runRoute(args []string) {
 	revoke := fs.String("revoke", "", "capability token to revoke from this route on this box")
 	hibernate := fs.Bool("hibernate", false, "hibernate this route when idle; -hibernate=false stops it hibernating")
 	backing := fs.String("backing", "", `who owns this route's process: "unit" (a carlos-app@<host> systemd unit) | "" (an exec child of the agent)`)
+	unit := fs.String("unit", "",
+		`systemd unit that owns this route's process (e.g. console.service), so adoption can cycle it; "-" clears the stamp (host only, no -app)`)
 	tunnel := fs.String("tunnel", "",
 		`name of the reverse channel backing this route at the edge; "-" clears to a Socket/Addr-routed upstream (host only, no -app)`)
 	allowVersionChange := fs.Bool("allow-version-change", false,
@@ -354,14 +426,21 @@ func runRoute(args []string) {
 	// `-hibernate=false` rather than a quoted tri-state string.
 	// -backing is tri-state for the same reason, and more sharply: "" is a
 	// LEGAL VALUE of that column (an exec child), so a flag left unmentioned
-	// and a flag set to "" cannot be told apart by the value alone.
-	hibernateSet, backingSet := false, false
+	// and a flag set to "" cannot be told apart by the value alone. -unit is
+	// tri-state on the same grounds — "" is that column's default, meaning
+	// "no unit owns this route's process" — though its CLEAR spelling is
+	// "-unit -", the sentinel -environment and -tunnel already use, so that a
+	// bare `-unit ""` reads as the mistake it almost certainly is rather than
+	// as a silent unstamp.
+	hibernateSet, backingSet, unitSet := false, false, false
 	fs.Visit(func(f *flag.Flag) {
 		switch f.Name {
 		case "hibernate":
 			hibernateSet = true
 		case "backing":
 			backingSet = true
+		case "unit":
+			unitSet = true
 		}
 	})
 
@@ -370,7 +449,8 @@ func runRoute(args []string) {
 		"       (-account-id names ONE account by sqid and supersedes -account, \"all\" included; -tunnel is -host only)\n" +
 		"   or: carlos route -host <host> (-grant | -revoke) <port:n|host-role> [-registry <db>] [-dry-run]\n" +
 		"   or: carlos route -host <host> -hibernate[=false] [-registry <db>] [-dry-run]\n" +
-		`   or: carlos route -host <host> -backing <unit|""> [-registry <db>] [-dry-run]`
+		"   or: carlos route -host <host> -backing <unit|\"\"> [-registry <db>] [-dry-run]\n" +
+		`   or: carlos route -host <host> -unit <name.service|-> [-registry <db>] [-dry-run]`
 	if *host == "" && *app == "" {
 		log.Fatal(usage)
 	}
@@ -402,11 +482,15 @@ func runRoute(args []string) {
 		log.Fatal("route: -backing is mutually exclusive with -grant/-revoke and -hibernate — run them as two commands, so each meets its own rail alone. " +
 			"The order is not arbitrary either: -backing unit comes FIRST, because a grant onto a route that is not unit-backed is refused (it would materialize nothing)")
 	}
-	if (grantAxis || hibernateSet || backingSet) && (*channel != "" || *environment != "" || *tunnel != "") {
-		log.Fatal("route: -grant/-revoke/-hibernate/-backing cannot be combined with -channel, -environment or -tunnel — a capability grant and a repoint are different operations with different rails, and one command that did both would commit them together")
+	if unitSet && (grantAxis || hibernateSet || backingSet) {
+		log.Fatal("route: -unit is mutually exclusive with -grant/-revoke, -hibernate and -backing — run them as two commands, so each meets its own rail alone. " +
+			"-unit and -backing in particular are two different answers to the same question (who owns this route's process), and a command that wrote both would leave the row saying both")
 	}
-	if (grantAxis || hibernateSet || backingSet) && *host == "" {
-		log.Fatal("route: -grant/-revoke/-hibernate/-backing require -host, never -app: grants and process backing are per route per box by design, and a bulk grant is precisely the operation nobody should be able to type by accident\n\n" + usage)
+	if (grantAxis || hibernateSet || backingSet || unitSet) && (*channel != "" || *environment != "" || *tunnel != "") {
+		log.Fatal("route: -grant/-revoke/-hibernate/-backing/-unit cannot be combined with -channel, -environment or -tunnel — a capability grant and a repoint are different operations with different rails, and one command that did both would commit them together")
+	}
+	if (grantAxis || hibernateSet || backingSet || unitSet) && *host == "" {
+		log.Fatal("route: -grant/-revoke/-hibernate/-backing/-unit require -host, never -app: grants, process backing and the owning unit are per route per box by design, and a bulk grant is precisely the operation nobody should be able to type by accident\n\n" + usage)
 	}
 	// The token is checked BEFORE the registry is opened for writing: a typo
 	// should cost nothing and reach nothing.
@@ -425,17 +509,37 @@ func runRoute(args []string) {
 	// before the registry is even opened") while nothing performed it, and
 	// registry.SetBacking writes the column verbatim. `-backing unti` was
 	// therefore accepted, wrote "unti", and left the route neither unit-backed
-	// (release.adoptable compares against BackingUnit exactly) nor visibly
+	// (release.Adoptable compares against BackingUnit exactly) nor visibly
 	// wrong — the migration's one write, silently a no-op. Same wording as
 	// runAdd's check, which is the other door onto this column.
 	if backingSet && *backing != "" && *backing != registry.BackingUnit {
 		log.Fatalf("route: backing %q: want %q (a carlos-app@<host> systemd unit) or \"\" (an exec child of the agent)", *backing, registry.BackingUnit)
 	}
+	// -unit's value gets the same treatment at the same moment, and for the
+	// reason the column exists: an unvalidated name reaches the row verbatim
+	// and is discovered months later as an adopt pass that restarted nothing.
+	// "-" is the clear sentinel (checked first, exactly as envClear precedes
+	// ValidEnvironmentName), and it resolves to "" — the column's own default,
+	// which ValidUnitName accepts. A bare `-unit ""` is refused rather than
+	// treated as a clear: the doors that CLEAR say so out loud.
+	unitClear := *unit == "-"
+	resolvedUnit := *unit
+	if unitClear {
+		resolvedUnit = ""
+	}
+	if unitSet && !unitClear {
+		if *unit == "" {
+			log.Fatal(`route: -unit "" is refused — use "-unit -" to clear the stamp, or name the unit that owns this route's process (e.g. -unit console.service)`)
+		}
+		if !registry.ValidUnitName(*unit) {
+			log.Fatalf("route: unit %q: want a systemd service unit name (e.g. console.service), or \"-\" to clear the stamp", *unit)
+		}
+	}
 	if *tunnel != "" && *app != "" {
 		log.Fatal("route: -tunnel is only supported with -host — bulk -app tunnel repointing is not implemented\n\n" + usage)
 	}
-	if *channel == "" && *environment == "" && *tunnel == "" && !grantAxis && !hibernateSet && !backingSet {
-		log.Fatal(`route: at least one of -channel, -environment, -tunnel, -grant, -revoke, -hibernate or -backing is required. "" only means stable-by-default at route CREATION (carlos add) — ` +
+	if *channel == "" && *environment == "" && *tunnel == "" && !grantAxis && !hibernateSet && !backingSet && !unitSet {
+		log.Fatal(`route: at least one of -channel, -environment, -tunnel, -grant, -revoke, -hibernate, -backing or -unit is required. "" only means stable-by-default at route CREATION (carlos add) — ` +
 			"this verb sets an explicit binding, and needs an explicit target to set it to.")
 	}
 	if *channel != "" && !release.ValidChannel(*channel) {
@@ -497,7 +601,7 @@ func runRoute(args []string) {
 	// The single-route axes short-circuit here, before the channel/environment
 	// machinery below: they write one column of one row, through one narrow
 	// setter, and share none of that batch's all-or-nothing plumbing.
-	if grantAxis || hibernateSet || backingSet {
+	if grantAxis || hibernateSet || backingSet || unitSet {
 		rt, err := r.Get(*host)
 		if err != nil {
 			log.Fatal(err)
@@ -510,8 +614,10 @@ func runRoute(args []string) {
 			runRouteGrant(r, *rt, *grant, *revoke, *dryRun)
 		case hibernateSet:
 			runRouteHibernate(r, *rt, *hibernate, *dryRun)
-		default:
+		case backingSet:
 			runRouteBacking(r, *rt, *backing, *dryRun)
+		default:
+			runRouteUnit(r, *rt, resolvedUnit, *dryRun)
 		}
 		return
 	}
@@ -557,7 +663,7 @@ func runRoute(args []string) {
 				// applied structurally below for every candidate, not just
 				// here — so this exclusion is belt-and-braces for those, but
 				// load-bearing for a plain Platform apex.)
-				fmt.Printf("%s: skipped — platform-minted route; use -host %s to change it explicitly\n", rt.Host, rt.Host)
+				warnf(os.Stdout, "%s: skipped — platform-minted route; use -host %s to change it explicitly\n", rt.Host, rt.Host)
 				continue
 			}
 			candidates = append(candidates, rt)
@@ -810,7 +916,8 @@ func runRoute(args []string) {
 		for _, msg := range refusals {
 			fmt.Fprintln(os.Stderr, msg)
 		}
-		fmt.Fprintf(os.Stderr, "route: %d of %d route(s) refused — nothing written\n", len(refusals), len(candidates))
+		fmt.Fprintf(os.Stderr, "%s %d of %d route(s) refused — nothing written\n",
+			colorFor(os.Stderr).bad("route:"), len(refusals), len(candidates))
 		os.Exit(1)
 	}
 
@@ -855,7 +962,7 @@ func runRoute(args []string) {
 
 	prefix := ""
 	if *dryRun {
-		prefix = "(dry run) "
+		prefix = colorFor(os.Stdout).warn("(dry run)") + " "
 	}
 	envLabel := func(e string) string {
 		if e == "" {
@@ -873,7 +980,7 @@ func runRoute(args []string) {
 		if chanVerdicts != nil {
 			v := chanVerdicts[i]
 			if v.kind == vNoop {
-				fmt.Printf("%s: already following %s — nothing to do\n", v.rt.Host, *channel)
+				mutedf(os.Stdout, "%s: already following %s — nothing to do\n", v.rt.Host, *channel)
 			} else {
 				fmt.Printf("%s%s: %s -> %s (%s)\n", prefix, v.rt.Host, v.from, *channel, v.note)
 			}
@@ -881,14 +988,14 @@ func runRoute(args []string) {
 		if envVerdicts != nil {
 			v := envVerdicts[i]
 			if v.kind == eNoop {
-				fmt.Printf("%s: environment already %s — nothing to do\n", v.rt.Host, envLabel(resolvedEnv))
+				mutedf(os.Stdout, "%s: environment already %s — nothing to do\n", v.rt.Host, envLabel(resolvedEnv))
 			} else {
 				fmt.Printf("%s%s: environment %s -> %s\n", prefix, v.rt.Host, envLabel(v.from), envLabel(resolvedEnv))
 			}
 		}
 		if *tunnel != "" && i == 0 {
 			if tunnelNoop {
-				fmt.Printf("%s: tunnel already %s — nothing to do\n", candidates[0].Host, tunnelLabel(resolvedTunnel))
+				mutedf(os.Stdout, "%s: tunnel already %s — nothing to do\n", candidates[0].Host, tunnelLabel(resolvedTunnel))
 			} else {
 				fmt.Printf("%s%s: tunnel %s -> %s\n", prefix, candidates[0].Host, tunnelLabel(tunnelFrom), tunnelLabel(resolvedTunnel))
 			}
@@ -941,7 +1048,7 @@ func runRouteGrant(r *registry.Registry, rt registry.Route, grantTok, revokeTok 
 
 	prefix := ""
 	if dryRun {
-		prefix = "(dry run) "
+		prefix = colorFor(os.Stdout).warn("(dry run)") + " "
 	}
 	var next string
 	if granting {
@@ -956,7 +1063,7 @@ func runRouteGrant(r *registry.Registry, rt registry.Route, grantTok, revokeTok 
 			log.Fatalf("route: %s: %v", rt.Host, err)
 		}
 		if cur.Has(tok) {
-			fmt.Printf("%s: %s already granted — nothing to do\n", rt.Host, tok)
+			mutedf(os.Stdout, "%s: %s already granted — nothing to do\n", rt.Host, tok)
 			return
 		}
 	} else {
@@ -966,7 +1073,7 @@ func runRouteGrant(r *registry.Registry, rt registry.Route, grantTok, revokeTok 
 		if !cur.Has(tok) {
 			// A quiet success: the caller's goal is "not granted", not "I
 			// removed something".
-			fmt.Printf("%s: %s was not granted — nothing to revoke\n", rt.Host, tok)
+			mutedf(os.Stdout, "%s: %s was not granted — nothing to revoke\n", rt.Host, tok)
 			return
 		}
 	}
@@ -1089,10 +1196,10 @@ func runRouteHibernate(r *registry.Registry, rt registry.Route, on, dryRun bool)
 	}
 	prefix := ""
 	if dryRun {
-		prefix = "(dry run) "
+		prefix = colorFor(os.Stdout).warn("(dry run)") + " "
 	}
 	if rt.Hibernate == on {
-		fmt.Printf("%s: hibernate already %v — nothing to do\n", rt.Host, on)
+		mutedf(os.Stdout, "%s: hibernate already %v — nothing to do\n", rt.Host, on)
 		return
 	}
 	if !dryRun {
@@ -1120,6 +1227,10 @@ func runRouteHibernate(r *registry.Registry, rt registry.Route, on, dryRun bool)
 //     single-route axes.
 //   - kind != "instance" is refused: only an instance has a process for
 //     anything to back. A service or static route has no ExecStart to move.
+//   - a UNIT-STAMPED row may not be moved TO unit backing. That is the same
+//     forbidden state unitRail guards from the other side, reached in the
+//     other order (`-unit X` first, `-backing unit` second), and it has to be
+//     refused at both ends or the pair is only half-guarded.
 //   - the value is "" or BackingUnit, checked at the flag before the
 //     registry is even opened.
 //
@@ -1129,15 +1240,15 @@ func runRouteHibernate(r *registry.Registry, rt registry.Route, on, dryRun bool)
 // and it prints what the next adopt pass will do with the new value so the
 // operator can decide whether they are ready for it.
 func runRouteBacking(r *registry.Registry, rt registry.Route, backing string, dryRun bool) {
-	if err := backingRail(rt); err != nil {
+	if err := backingRail(rt, backing); err != nil {
 		log.Fatalf("route: %s: %v", rt.Host, err)
 	}
 	prefix := ""
 	if dryRun {
-		prefix = "(dry run) "
+		prefix = colorFor(os.Stdout).warn("(dry run)") + " "
 	}
 	if rt.Backing == backing {
-		fmt.Printf("%s: backing already %s — nothing to do\n", rt.Host, backingWord(backing))
+		mutedf(os.Stdout, "%s: backing already %s — nothing to do\n", rt.Host, backingWord(backing))
 		return
 	}
 	if !dryRun {
@@ -1168,7 +1279,18 @@ func runRouteBacking(r *registry.Registry, rt registry.Route, backing string, dr
 // rows — it is meaningless. A platform alias is a second name for one
 // process, and a second carlos-app@ unit under it would claim ports and a
 // state directory the real route already owns.
-func backingRail(rt registry.Route) error {
+//
+// It takes the TARGET value as well as the row because one of its refusals
+// is directional: moving a unit-stamped row TO unit backing creates the state
+// unitRail forbids from the other side, while moving one AWAY from unit
+// backing is always fine (it can only reduce the number of things claiming to
+// own the process). Refusing both directions would strand any row that
+// somehow reached the forbidden state with no way back out.
+func backingRail(rt registry.Route, backing string) error {
+	if backing == registry.BackingUnit && rt.Unit != "" {
+		return fmt.Errorf("route names the unit %s — a unit-backed route's process is the carlos-app@%s unit the platform derives and already restarts, "+
+			"so a second unit name would be two answers to one question. Clear the stamp first: `carlos route -host %s -unit -`", rt.Unit, rt.Host, rt.Host)
+	}
 	if rt.Platform {
 		return fmt.Errorf("Platform route — a platform alias is a second name for one process, so a unit of its own would " +
 			"claim ports and a state directory the real route already holds; and the domains reconciler rebuilds these rows " +
@@ -1178,6 +1300,90 @@ func backingRail(rt registry.Route) error {
 		return fmt.Errorf("backing is only meaningful for an instance route (kind %q) — a %s route has no process of its own to back", rt.Kind, rt.Kind)
 	}
 	return nil
+}
+
+// runRouteUnit stamps the systemd unit that owns a route's process — the door
+// issue #110 needed. A console is an addr-backed route (`-addr
+// 127.0.0.1:8090`) under an operator-run console.service: the adopt pass's
+// restart dispatch could reach it by neither of its arms, so promote → adopt
+// stamped a new Version, and with it the edge's X-Carlos-Version header,
+// behind a process still running the old build. The rule was "promote →
+// adopt → ssh in and systemctl restart console.service", which is exactly the
+// kind of follow-up step a `carlos` command is not allowed to require.
+//
+// This is a stamp on an EXISTING row on a live box, deliberately: the
+// production consoles already exist, and the fix must not need them recreated.
+//
+// Two rails, both structural, neither overridable:
+//
+//   - a unit-backed route is refused. Its process is a carlos-app@<host>
+//     unit the platform derives and already restarts; a second unit name on
+//     the same row is two answers to one question, and the dispatch would
+//     honour this one and stop cycling the tenant.
+//   - the name's shape is checked at the flag, before the registry is even
+//     opened (registry.ValidUnitName), because a typo here is invisible
+//     afterwards — a restart that reaches nothing looks exactly like a
+//     restart that worked.
+//
+// It does NOT check that the unit exists. It cannot: on the box where it
+// matters the command may well run before the unit is installed, and a probe
+// that has to succeed would make the stamp unavailable exactly when it is
+// most needed. What it does instead is print what the next adopt pass will do
+// with the value, at the moment of typing.
+func runRouteUnit(r *registry.Registry, rt registry.Route, unit string, dryRun bool) {
+	if err := unitRail(rt); err != nil {
+		log.Fatalf("route: %s: %v", rt.Host, err)
+	}
+	prefix := ""
+	if dryRun {
+		prefix = colorFor(os.Stdout).warn("(dry run)") + " "
+	}
+	if rt.Unit == unit {
+		mutedf(os.Stdout, "%s: unit already %s — nothing to do\n", rt.Host, unitWord(unit))
+		return
+	}
+	if !dryRun {
+		if err := r.SetUnit(rt.Host, unit); err != nil {
+			log.Fatalf("route: write: %v", err)
+		}
+	}
+	fmt.Printf("%s%s: unit %s -> %s\n", prefix, rt.Host, unitWord(rt.Unit), unitWord(unit))
+	if unit != "" {
+		fmt.Printf("  every adopt pass that moves this route's version now runs `systemctl try-restart %s` instead of cycling nothing — try-restart, so a unit you have stopped stays stopped\n", unit)
+	} else {
+		fmt.Printf("  adoption goes back to the backing dispatch for this route: a carlos-app@%s unit if it is unit-backed, the activator's own child otherwise — and neither exists for an addr-backed route, which is what leaves its process running the old build\n", rt.Host)
+	}
+}
+
+// unitRail is the row-shape half of runRouteUnit's refusals, split out as a
+// pure function for the same reason backingRail is: a rail nobody can
+// exercise without running the process is a rail nobody tests.
+//
+// Deliberately NARROWER than backingRail. It does not refuse Platform rows:
+// this column is not derived by the domains reconciler (mintedRoute never
+// sets it) and registry.Upsert preserves a non-empty value, so a stamp there
+// survives a re-mint rather than being silently reverted — and the
+// deployment's own console can legitimately be a platform-minted row. It does
+// not refuse non-instance kinds either: a `service` route is precisely a
+// sibling process the platform only proxies, and naming the unit that owns it
+// is a true statement, even though adoption has no version to move for one
+// today.
+func unitRail(rt registry.Route) error {
+	if rt.Backing == registry.BackingUnit {
+		return fmt.Errorf("unit-backed route — its process is the carlos-app@%s unit the platform derives and already restarts, "+
+			"so a second unit name here would be two answers to one question (drop the backing first with `carlos route -backing \"\"` if this route really is owned by a bespoke service)", rt.Host)
+	}
+	return nil
+}
+
+// unitWord renders a unit column value for an operator — the empty string is
+// this column's default and a real answer ("nothing named"), and printing it
+// as "" reads as a bug.
+func unitWord(unit string) string {
+	if unit == "" {
+		return `"" (no unit named — adoption dispatches on backing)`
+	}
+	return unit
 }
 
 // backingWord renders a backing column value for an operator — the empty
@@ -1427,12 +1633,43 @@ func runShip(args []string) {
 	acctRaw, acctIDRaw, acctOf := accountFlags(fs)
 	consoleFlag := fs.String("console", "", "console origin to ship through (API mode only; default: the only logged-in one)")
 	kind := fs.String("kind", "binary", "binary | static")
-	ver := fs.String("version", "", "version (git short sha)")
+	ver := fs.String("version", "", "version (git short sha); omit to mint the next iteration under the app's version target")
 	target := fs.String("target", "linux-arm64", "GOOS-GOARCH the binary was built for (binary kind, single file)")
 	capsFile := fs.String("capabilities", "", "path to a JSON capability block (internal/caps) to embed in the manifest")
+	label := fs.String("label", "", "one-line human label for this release (\"fixing modals\")")
+	notes := fs.String("notes", "", "changelog fragment for this release")
+	notesFile := fs.String("notes-file", "", "file holding the changelog fragment (mutually exclusive with -notes)")
 	fs.Parse(args)
-	if *app == "" || *ver == "" || fs.NArg() == 0 {
-		log.Fatal("usage: carlos ship -app <a> -version <sha> [-kind binary|static] [-account <sqid-or-name>] [-account-id <sqid>] [-console <origin>] [-capabilities <file.json>] <files-or-site-dir>")
+	// -version is no longer required: with a version target set, the next
+	// iteration under it is inferable, and inferring it is the whole point of
+	// the target (release versioning spec, 2026-08-08). Everything else about
+	// this check is unchanged — an app and at least one file are still the
+	// minimum a ship can mean.
+	if *app == "" || fs.NArg() == 0 {
+		log.Fatal("usage: carlos ship -app <a> [-version <sha>] [-label <one line>] [-notes <text> | -notes-file <file>] [-kind binary|static] [-account <sqid-or-name>] [-account-id <sqid>] [-console <origin>] [-capabilities <file.json>] <files-or-site-dir>")
+	}
+
+	// -notes and -notes-file are two spellings of ONE manifest field, so both
+	// together is a refusal rather than a precedence rule nobody remembers.
+	if *notes != "" && *notesFile != "" {
+		log.Fatal("pass -notes or -notes-file, not both")
+	}
+	noteText := *notes
+	if *notesFile != "" {
+		b, err := os.ReadFile(*notesFile)
+		if err != nil {
+			log.Fatal(err)
+		}
+		noteText = string(b)
+	}
+	// Bounded HERE, before the mode split, for the same reason the capability
+	// block is: both doors must refuse the same bytes with the same message
+	// at the operator's terminal. release.ValidateLabelNotes is the one home
+	// for the limits and their wording — direct mode would reach it again
+	// inside release.Ship, API mode again in the console, but neither of
+	// those is where a human is standing.
+	if err := release.ValidateLabelNotes(*label, noteText); err != nil {
+		log.Fatal(err)
 	}
 
 	// Read and decode the declaration BEFORE the mode split, so both doors
@@ -1457,7 +1694,7 @@ func runShip(args []string) {
 		// branch defers the cleanup of a scratch tarball up to 256MiB).
 		// Evaluated as an argument, the refusal lands before runShipAPI's
 		// body has registered a defer at all.
-		if err := runShipAPI(sess, apiAccount(acctRaw, acctIDRaw), fs, *app, *ver, *kind, *target, capsSet); err != nil {
+		if err := runShipAPI(sess, apiAccount(acctRaw, acctIDRaw), fs, *app, *ver, *kind, *target, *label, noteText, capsSet, true); err != nil {
 			log.Fatal(err)
 		}
 		return
@@ -1500,18 +1737,50 @@ func runShip(args []string) {
 			addFile(filepath.Base(path), data)
 		}
 	}
+	// Direct mode opens the store ONCE, here: the mint below reads it (the
+	// release dirs are the iteration counter — there is no side counter to
+	// drift from them), and release.Ship writes through the same handle.
+	st := openStore()
+	acct := acctOf()
+	shipVersion := *ver
+	if shipVersion == "" {
+		vt, _, err := release.GetTarget(context.Background(), st, acct, *app)
+		if err != nil {
+			log.Fatal(err)
+		}
+		if vt == nil {
+			log.Fatal("no -version and no version target set — set one with `carlos version target -app " + *app + " <semver>`, or pass -version")
+		}
+		t, ok := release.ParseSemVer(vt.Target)
+		if !ok {
+			// GetTarget already refuses a stored target that isn't a bare
+			// semver, so this is unreachable through that door — kept because
+			// the alternative to a named refusal here is a silent zero SemVer
+			// minting "0.0.0-1" against an app nobody meant to touch.
+			log.Fatalf("stored version target %q is not a semver — set it again", vt.Target)
+		}
+		shipVersion, err = release.NextIteration(context.Background(), st, acct, *app, t)
+		if err != nil {
+			log.Fatal(err)
+		}
+	}
 	m := release.Manifest{
-		Schema: 1, App: *app, Version: *ver, Kind: *kind,
+		Schema: 1, App: *app, Version: shipVersion, Kind: *kind,
 		BuiltBy: "carlos " + version.Build, BuiltAt: time.Now().UTC().Format(time.RFC3339),
 		Artifacts: arts,
+		// Empty when the flags were not given: both are omitempty, so the
+		// manifest bytes stay byte-identical to what this verb wrote before
+		// labels and notes existed.
+		Label: *label,
+		Notes: noteText,
 		// nil when -capabilities was not given: omitempty then keeps the
 		// manifest bytes byte-identical to what this verb wrote yesterday.
 		Capabilities: capsSet,
 	}
-	if err := release.Ship(context.Background(), openStore(), acctOf(), m, files); err != nil {
+	if err := release.Ship(context.Background(), st, acct, m, files); err != nil {
 		log.Fatal(err)
 	}
-	fmt.Fprintf(stdout, "shipped %s %s (%d artifacts)\n", *app, *ver, len(files))
+	fmt.Fprintf(stdout, "%s %s %s (%d artifacts)\n", colorFor(stdout).ok("shipped"), *app, shipVersion, len(files))
 }
 
 // readCapabilities is the ship-time declaration surface: a file holding
@@ -1576,7 +1845,15 @@ var shipTargetRe = regexp.MustCompile(`^[a-z0-9]+-[a-z0-9]+$`)
 // function — including the static kind's scratch temp file cleanup below,
 // up to 256MiB per invocation. Returning lets that defer actually run on
 // every exit path, fatal or not.
-func runShipAPI(sess *apiSession, acct apiAcct, fs *flag.FlagSet, app, ver, kind, target string, capsSet *caps.Set) error {
+//
+// printBanner controls only the "using <console> as <you>" line: true for
+// runShip's own call (unchanged), false for a caller — `carlos deploy` —
+// that already printed its own banner earlier in the same run (before its
+// instance-list call, so a listing failure still names the console) and
+// would otherwise print it twice. The "shipped"/"already shipped" line
+// below is never suppressed; it is the one true account of what ship did,
+// and deploy relies on that rather than printing its own.
+func runShipAPI(sess *apiSession, acct apiAcct, fs *flag.FlagSet, app, ver, kind, target, label, notes string, capsSet *caps.Set, printBanner bool) error {
 	files := map[string]string{}
 	if kind == "static" {
 		if fs.NArg() != 1 {
@@ -1631,15 +1908,21 @@ func runShipAPI(sess *apiSession, acct apiAcct, fs *flag.FlagSet, app, ver, kind
 		}
 	}
 
-	fmt.Fprintf(stdout, "using %s as %s\n", sess.console, sess.address)
-	res, err := sess.ship(context.Background(), acct, app, ver, kind, files, capsSet)
+	if printBanner {
+		printUsing(stdout, sess)
+	}
+	res, err := sess.ship(context.Background(), acct, app, ver, kind, label, notes, files, capsSet)
 	if err != nil {
 		return err
 	}
+	// res.Version, never ver: when the caller passed no -version the CONSOLE
+	// minted one from the app's target, and the response is the only place
+	// that name exists. It echoes the sent version verbatim otherwise, so
+	// this is the right thing to print on both paths rather than two.
 	if res.NoOp {
-		fmt.Fprintf(stdout, "already shipped %s %s — identical content, nothing to do\n", app, ver)
+		mutedf(stdout, "already shipped %s %s — identical content, nothing to do\n", app, res.Version)
 	} else {
-		fmt.Fprintf(stdout, "shipped %s %s\n", app, ver)
+		fmt.Fprintf(stdout, "%s %s %s\n", colorFor(stdout).ok("shipped"), app, res.Version)
 	}
 	return nil
 }
@@ -1676,15 +1959,15 @@ func runPromote(args []string) {
 			log.Fatal("hotfix is an operator act — use the direct path (CARLOS_DEPLOYMENT_BUCKET) or the console")
 		}
 		acct := apiAccount(acctRaw, acctIDRaw)
-		fmt.Fprintf(stdout, "using %s as %s\n", sess.console, sess.address)
+		printUsing(stdout, sess)
 		res, err := sess.promote(context.Background(), acct, *app, version, channel)
 		if err != nil {
 			log.Fatal(err)
 		}
 		if res.NoOp {
-			fmt.Fprintf(stdout, "%s %s is already on %s — nothing to do\n", *app, version, channel)
+			mutedf(stdout, "%s %s is already on %s — nothing to do\n", *app, version, channel)
 		} else {
-			fmt.Fprintf(stdout, "promoted %s %s -> %s\n", *app, version, channel)
+			fmt.Fprintf(stdout, "%s %s %s -> %s\n", colorFor(stdout).ok("promoted"), *app, version, channel)
 		}
 		return
 	}
@@ -1697,11 +1980,29 @@ func runPromote(args []string) {
 	}
 	switch {
 	case res.NoOp:
-		fmt.Fprintf(stdout, "%s %s is already on %s — nothing to do\n", *app, version, channel)
+		mutedf(stdout, "%s %s is already on %s — nothing to do\n", *app, version, channel)
 	case res.Hotfix:
-		fmt.Fprintf(stdout, "promoted %s %s -> %s (HOTFIX: ladder bypassed, recorded)\n", *app, version, channel)
+		c := colorFor(stdout)
+		fmt.Fprintf(stdout, "%s %s %s -> %s %s\n", c.ok("promoted"), *app, version, channel,
+			c.warn("(HOTFIX: ladder bypassed, recorded)"))
 	default:
-		fmt.Fprintf(stdout, "promoted %s %s -> %s\n", *app, version, channel)
+		fmt.Fprintf(stdout, "%s %s %s -> %s\n", colorFor(stdout).ok("promoted"), *app, version, channel)
+	}
+	// The tag a stable promotion cut, printed after EVERY branch above rather
+	// than only the fresh ones: PromoteOnLadder cuts the tag on the no-op
+	// path too (a repeat promote heals a version that reached stable before
+	// tags existed, or whose tag write failed the first time), and a name
+	// that was just minted with nothing said about it is a name the operator
+	// never learns. Empty off stable, so nothing new prints anywhere else.
+	//
+	// TagWarning is a warning, not an error, for the reason release.stableTag
+	// gives: the pointer has already moved, so a promotion that happened must
+	// report success. It is printed verbatim.
+	if res.Tag != "" {
+		fmt.Fprintf(stdout, "%s %s\n", colorFor(stdout).ok("tagged"), res.Tag)
+	}
+	if res.TagWarning != "" {
+		fmt.Fprintf(stdout, "%s\n", colorFor(stdout).warn(res.TagWarning))
 	}
 }
 
@@ -1734,19 +2035,33 @@ func runChannels(args []string) {
 	}
 	if sess != nil {
 		acct := apiAccount(acctRaw, acctIDRaw)
-		fmt.Fprintf(stdout, "using %s as %s\n", sess.console, sess.address)
+		printUsing(stdout, sess)
 		chans, err := sess.channels(context.Background(), acct, *app)
 		if err != nil {
 			log.Fatal(err)
 		}
-		w := tabwriter.NewWriter(stdout, 0, 4, 2, ' ', 0)
-		fmt.Fprintln(w, "CHANNEL\tVERSION\tPROMOTED")
+		// A separate read rather than a new field on the channels response:
+		// the channels endpoint is what the box-facing world already parses,
+		// and a display join belongs on the display side. A tag read that
+		// fails degrades to a tag-less table — the question this verb answers
+		// is "what is each channel serving", and no tag has ever been part of
+		// that answer.
+		tags, err := sess.tags(context.Background(), acct, *app)
+		if err != nil {
+			mutedf(stdout, "(tags unreadable: %v)\n", err)
+		}
+		byRelease := make(map[string]string, len(tags))
+		for _, t := range tags {
+			byRelease[t.Release] = t.Version
+		}
+		w := newTable(stdout)
+		fmt.Fprintln(w, "CHANNEL\tVERSION\tPROMOTED\tTAG")
 		for _, ch := range chans {
 			if ch.Err != "" {
-				fmt.Fprintf(w, "%s\tERROR: %s\t\n", ch.Channel, ch.Err)
+				fmt.Fprintf(w, "%s\tERROR: %s\t\t\n", ch.Channel, ch.Err)
 				continue
 			}
-			fmt.Fprintf(w, "%s\t%s\t%s\n", ch.Channel, ch.Version, ch.PromotedAt)
+			fmt.Fprintf(w, "%s\t%s\t%s\t%s\n", ch.Channel, ch.Version, ch.PromotedAt, byRelease[ch.Version])
 		}
 		w.Flush()
 		return
@@ -1759,17 +2074,242 @@ func runChannels(args []string) {
 	if err != nil {
 		log.Fatal(err)
 	}
+	// Same join as API mode above, from the store rather than the console,
+	// and degrading the same way.
+	tags, err := release.ListTags(context.Background(), s, acct, *app)
+	if err != nil {
+		mutedf(stdout, "(tags unreadable: %v)\n", err)
+	}
+	byRelease := make(map[string]string, len(tags))
+	for _, t := range tags {
+		byRelease[t.Release] = t.Version
+	}
 	pub := publicKey()
-	w := tabwriter.NewWriter(stdout, 0, 4, 2, ' ', 0)
-	fmt.Fprintln(w, "CHANNEL\tVERSION\tPROMOTED")
+	w := newTable(stdout)
+	fmt.Fprintln(w, "CHANNEL\tVERSION\tPROMOTED\tTAG")
 	for _, k := range keys {
 		name := strings.TrimSuffix(strings.TrimPrefix(k, prefix), ".json")
 		cp, err := release.Channel(context.Background(), s, pub, acct, *app, name)
 		if err != nil {
-			fmt.Fprintf(w, "%s\tERROR: %v\t\n", name, err)
+			fmt.Fprintf(w, "%s\tERROR: %v\t\t\n", name, err)
 			continue
 		}
-		fmt.Fprintf(w, "%s\t%s\t%s\n", name, cp.Version, cp.PromotedAt.Format(time.RFC3339))
+		fmt.Fprintf(w, "%s\t%s\t%s\t%s\n", name, cp.Version, cp.PromotedAt.Format(time.RFC3339), byRelease[cp.Version])
+	}
+	w.Flush()
+}
+
+// runVersionTarget is `carlos version target`: the per-app semver that
+// `carlos ship` counts iterations under (release versioning spec,
+// 2026-08-08). No positional argument reads it, one sets it — rather than a
+// -set flag, which would make a mistyped read (a stray value, a shell glob)
+// into a write of the one number every future version of this app hangs off.
+//
+// This is a SUB-verb of `carlos version` (main.go), which on its own still
+// prints the binary's build id and nothing else: the oldest output in this
+// program, typed by every install script there is.
+func runVersionTarget(args []string) {
+	fs := flag.NewFlagSet("version target", flag.ExitOnError)
+	app := fs.String("app", "", "app name")
+	acctRaw, acctIDRaw, acctOf := accountFlags(fs)
+	consoleFlag := fs.String("console", "", "console origin to read or set through (API mode only; default: the only logged-in one)")
+	fs.Parse(args)
+	if *app == "" || fs.NArg() > 1 {
+		log.Fatal("usage: carlos version target -app <a> [-account <sqid-or-name>] [-account-id <sqid>] [-console <origin>] [<semver>]")
+	}
+
+	// unset is what both modes print when no target has ever been set, and it
+	// names the way to set one: an operator meeting this line is one command
+	// away from the feature, and the command is not guessable from "none".
+	unset := func() {
+		mutedf(stdout, "no version target set\n")
+		mutedf(stdout, "  set one with: carlos version target -app %s 0.1.0\n", *app)
+	}
+
+	sess, err := resolveMode(*consoleFlag)
+	if err != nil {
+		log.Fatal(err)
+	}
+	if sess != nil {
+		acct := apiAccount(acctRaw, acctIDRaw)
+		printUsing(stdout, sess)
+		if fs.NArg() == 0 {
+			vt, err := sess.versionTarget(context.Background(), acct, *app)
+			if err != nil {
+				log.Fatal(err)
+			}
+			if vt.Target == "" {
+				unset()
+				return
+			}
+			fmt.Fprintf(stdout, "%s %s\n", colorFor(stdout).ok("version target"), vt.Target)
+			if vt.SetBy != "" {
+				mutedf(stdout, "  set by %s at %s\n", vt.SetBy, vt.SetAt)
+			}
+			return
+		}
+		stored, err := sess.setVersionTarget(context.Background(), acct, *app, fs.Arg(0))
+		if err != nil {
+			log.Fatal(err)
+		}
+		fmt.Fprintf(stdout, "%s %s\n", colorFor(stdout).ok("version target"), stored)
+		return
+	}
+
+	acct := acctOf()
+	s := openStore()
+	if fs.NArg() == 0 {
+		vt, _, err := release.GetTarget(context.Background(), s, acct, *app)
+		if err != nil {
+			log.Fatal(err)
+		}
+		if vt == nil {
+			unset()
+			return
+		}
+		fmt.Fprintf(stdout, "%s %s\n", colorFor(stdout).ok("version target"), vt.Target)
+		if vt.SetBy != "" {
+			mutedf(stdout, "  set by %s at %s\n", vt.SetBy, vt.SetAt.Format(time.RFC3339))
+		}
+		return
+	}
+	// SetTarget carries both refusals — a target that isn't a bare semver,
+	// and one that is not above every tag already cut — and its messages name
+	// the offending value, so they pass through untouched.
+	target := fs.Arg(0)
+	if err := release.SetTarget(context.Background(), s, acct, *app, target, promoteActor(), time.Now().UTC()); err != nil {
+		log.Fatal(err)
+	}
+	fmt.Fprintf(stdout, "%s %s\n", colorFor(stdout).ok("version target"), target)
+}
+
+// releaseRow is one row of `carlos releases`, in either mode: the console
+// joins the tags server-side (handleAPIReleasesList) and direct mode joins
+// them here, but both arrive at the same five columns so the table renders
+// once below. Err is not a column — it is the direct-mode "this manifest
+// would not read" row, printed in the LABEL cell the way runChannels prints
+// an unverifiable pointer.
+type releaseRow struct {
+	Version, Label, Kind, BuiltAt, Tag, Err string
+}
+
+// releasesCap bounds the list, matching the console's own versionsCap: a
+// long-lived app has thousands of releases and nobody reads past the first
+// screen of them.
+const releasesCap = 20
+
+// localReleases is the direct-mode half of `carlos releases`: List the
+// release dirs, read each manifest, join the tags, newest first.
+//
+// It is a local reimplementation of console.Versions rather than a call to
+// it, deliberately: the CLI does not import internal/console today — that
+// package carries templates, sessions, a registry and a whole HTTP server —
+// and twenty lines of List + GetManifest is a far smaller thing to own than
+// that dependency. A manifest that will not read is a row with Err set,
+// exactly as it is on the console's app page and in runChannels above, not a
+// failure of the whole listing.
+func localReleases(ctx context.Context, s release.Store, acct, app string) ([]releaseRow, error) {
+	prefix := release.ReleasesPrefix(acct, app)
+	keys, err := s.List(ctx, prefix)
+	if err != nil {
+		return nil, err
+	}
+	tags, err := release.ListTags(ctx, s, acct, app)
+	if err != nil {
+		return nil, err
+	}
+	byRelease := make(map[string]string, len(tags))
+	for _, t := range tags {
+		byRelease[t.Release] = t.Version
+	}
+	seen := map[string]bool{}
+	var out []releaseRow
+	for _, k := range keys {
+		// Every artifact of a release shares its dir, so the version is the
+		// first segment after the prefix and each one is taken once.
+		v, _, ok := strings.Cut(strings.TrimPrefix(k, prefix), "/")
+		if !ok || v == "" || seen[v] {
+			continue
+		}
+		seen[v] = true
+		m, err := release.GetManifest(ctx, s, acct, app, v)
+		if err != nil {
+			out = append(out, releaseRow{Version: v, Tag: byRelease[v], Err: err.Error()})
+			continue
+		}
+		out = append(out, releaseRow{
+			Version: v, Label: m.Label, Kind: m.Kind, BuiltAt: m.BuiltAt, Tag: byRelease[v],
+		})
+	}
+	// Newest first by build time, version-descending within a tie — the same
+	// order console.Versions sorts by, so the two surfaces agree about what
+	// "the latest release" is. An unparseable BuiltAt sorts as the zero time
+	// (last), which is where a manifest that could not be read belongs.
+	parse := func(s string) time.Time {
+		t, _ := time.Parse(time.RFC3339, s)
+		return t
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		ti, tj := parse(out[i].BuiltAt), parse(out[j].BuiltAt)
+		if !ti.Equal(tj) {
+			return ti.After(tj)
+		}
+		return out[i].Version > out[j].Version
+	})
+	if len(out) > releasesCap {
+		out = out[:releasesCap]
+	}
+	return out, nil
+}
+
+// runReleases is `carlos releases`: what has been shipped, newest first,
+// with the label its author typed and the tag it earned if it reached
+// stable. `carlos channels` answers "what is running"; this answers "what is
+// there to run".
+func runReleases(args []string) {
+	fs := flag.NewFlagSet("releases", flag.ExitOnError)
+	app := fs.String("app", "", "app name")
+	acctRaw, acctIDRaw, acctOf := accountFlags(fs)
+	consoleFlag := fs.String("console", "", "console origin to read through (API mode only; default: the only logged-in one)")
+	fs.Parse(args)
+	if *app == "" {
+		log.Fatal("usage: carlos releases -app <a> [-account <sqid-or-name>] [-account-id <sqid>] [-console <origin>]")
+	}
+
+	sess, err := resolveMode(*consoleFlag)
+	if err != nil {
+		log.Fatal(err)
+	}
+	var rows []releaseRow
+	if sess != nil {
+		acct := apiAccount(acctRaw, acctIDRaw)
+		printUsing(stdout, sess)
+		rels, err := sess.releases(context.Background(), acct, *app)
+		if err != nil {
+			log.Fatal(err)
+		}
+		for _, r := range rels {
+			rows = append(rows, releaseRow{Version: r.Version, Label: r.Label, Kind: r.Kind, BuiltAt: r.BuiltAt, Tag: r.Tag})
+		}
+	} else {
+		rows, err = localReleases(context.Background(), openStore(), acctOf(), *app)
+		if err != nil {
+			log.Fatal(err)
+		}
+	}
+
+	if len(rows) == 0 {
+		mutedf(stdout, "no releases yet — carlos ship -app %s <files>\n", *app)
+		return
+	}
+	w := newTable(stdout)
+	fmt.Fprintln(w, "VERSION\tLABEL\tKIND\tBUILT\tTAG")
+	for _, r := range rows {
+		if r.Err != "" {
+			fmt.Fprintf(w, "%s\tERROR: %s\t\t\t%s\n", r.Version, r.Err, r.Tag)
+			continue
+		}
+		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\n", r.Version, r.Label, r.Kind, r.BuiltAt, r.Tag)
 	}
 	w.Flush()
 }
@@ -1790,18 +2330,18 @@ func runRollback(args []string) {
 	}
 	if sess != nil {
 		acct := apiAccount(acctRaw, acctIDRaw)
-		fmt.Fprintf(stdout, "using %s as %s\n", sess.console, sess.address)
+		printUsing(stdout, sess)
 		if err := sess.rollback(context.Background(), acct, *app, fs.Arg(0)); err != nil {
 			log.Fatal(err)
 		}
-		fmt.Fprintf(stdout, "rolled back %s %s\n", *app, fs.Arg(0))
+		fmt.Fprintf(stdout, "%s %s %s\n", colorFor(stdout).ok("rolled back"), *app, fs.Arg(0))
 		return
 	}
 
 	if err := releaseSigner().Rollback(context.Background(), openStore(), acctOf(), *app, fs.Arg(0)); err != nil {
 		log.Fatal(err)
 	}
-	fmt.Fprintf(stdout, "rolled back %s %s\n", *app, fs.Arg(0))
+	fmt.Fprintf(stdout, "%s %s %s\n", colorFor(stdout).ok("rolled back"), *app, fs.Arg(0))
 }
 
 // ledgerUsage lists every `carlos ledger` sub-verb — printed for a bare
@@ -1946,12 +2486,12 @@ func runLedgerAppend(args []string) {
 	}
 
 	sess := ledgerAPISession(*consoleFlag)
-	fmt.Fprintf(stdout, "using %s as %s\n", sess.console, sess.address)
+	printUsing(stdout, sess)
 	a, err := sess.ledgerAppend(context.Background(), apiAccount(acctRaw, acctIDRaw), *app, name, json.RawMessage(raw))
 	if err != nil {
 		log.Fatal(err)
 	}
-	fmt.Fprintf(stdout, "appended to %s: entry #%d (sha %s)\n", name, a.Count, a.SHA256[:12])
+	fmt.Fprintf(stdout, "%s %s: entry #%d (sha %s)\n", colorFor(stdout).ok("appended to"), name, a.Count, a.SHA256[:12])
 }
 
 // runLedgerHead prints HEAD.json verbatim — no "using ... as ..." banner
@@ -1995,7 +2535,7 @@ func runLedgerList(args []string) {
 	}
 
 	sess := ledgerAPISession(*consoleFlag)
-	fmt.Fprintf(stdout, "using %s as %s\n", sess.console, sess.address)
+	printUsing(stdout, sess)
 	body, err := sess.ledgerList(context.Background(), apiAccount(acctRaw, acctIDRaw), *app)
 	if err != nil {
 		log.Fatal(err)
@@ -2010,7 +2550,7 @@ func runLedgerList(args []string) {
 
 	switch {
 	case res.Manifest == nil:
-		fmt.Fprintln(stdout, "not published — nothing is public for this app yet")
+		mutedf(stdout, "not published — nothing is public for this app yet")
 	case res.Manifest.Public:
 		title := res.Manifest.Title
 		if title == "" {
@@ -2018,13 +2558,13 @@ func runLedgerList(args []string) {
 		}
 		fmt.Fprintf(stdout, "published %q: %s\n", title, strings.Join(res.Manifest.Ledgers, ", "))
 	default:
-		fmt.Fprintln(stdout, "unpublished (public=false)")
+		mutedf(stdout, "unpublished (public=false)")
 	}
 	if len(res.Ledgers) == 0 {
-		fmt.Fprintln(stdout, "no ledgers yet")
+		mutedf(stdout, "no ledgers yet")
 		return
 	}
-	w := tabwriter.NewWriter(stdout, 0, 4, 2, ' ', 0)
+	w := newTable(stdout)
 	fmt.Fprintln(w, "LEDGER")
 	for _, n := range res.Ledgers {
 		fmt.Fprintln(w, n)
@@ -2051,7 +2591,7 @@ func runLedgerPublish(args []string) {
 	}
 
 	sess := ledgerAPISession(*consoleFlag)
-	fmt.Fprintf(stdout, "using %s as %s\n", sess.console, sess.address)
+	printUsing(stdout, sess)
 	m := ledger.Manifest{Public: *public, Ledgers: names, Title: *title}
 	got, err := sess.ledgerPublish(context.Background(), apiAccount(acctRaw, acctIDRaw), *app, m)
 	if err != nil {
@@ -2090,7 +2630,7 @@ func runLedgerBlob(args []string) {
 	files := fs.Args()[1:]
 
 	sess := ledgerAPISession(*consoleFlag)
-	fmt.Fprintf(stdout, "using %s as %s\n", sess.console, sess.address)
+	printUsing(stdout, sess)
 	for _, path := range files {
 		data, err := os.ReadFile(path)
 		if err != nil {
@@ -2134,7 +2674,7 @@ func runLedgerVerify(args []string) {
 	if err != nil {
 		log.Fatal(err)
 	}
-	fmt.Fprintf(stdout, "verified: %d entries, head %s\n", res.Count, res.HeadSHA256[:12])
+	fmt.Fprintf(stdout, "%s %d entries, head %s\n", colorFor(stdout).ok("verified:"), res.Count, res.HeadSHA256[:12])
 }
 
 // defaultGrantTTL is how long a scoped key lives when the operator does not

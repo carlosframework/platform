@@ -357,6 +357,104 @@ an account-scoped token listing (so a remaining member can enumerate and
 revoke), or a gate-time membership re-check for the minter on every use
 (which trades a cheap gate for a lookup per call). Not built here.
 
+## 12a. Addendum (2026-08-06, issue #66): the member-facing enable door
+
+§3.1's "written by the operator, direct/store mode" left one bucket-only
+prerequisite between "shipped, promoted, claimed, configured over the
+console API" and "reachable": nothing a login credential holds could create
+an app's first route. Built to close that:
+
+- **`PUT /api/cli/apps/{account}/{app}/instances-manifest`** — the
+  member-facing half of `carlos instances enable`. Gated by `apiAccountApp`
+  directly (user tokens only — enabling is policy, a human act; an app
+  token meets cliUser's 401, as at the token mint), budgeted on the
+  address-keyed write limiter. The manifest's **domain is pinned
+  server-side to `<sqid>.<PLATFORM_APPS_DOMAIN>`** — the account's own
+  platform subdomain; nothing the request carries can name another. Custom
+  domains stay operator/store-mode, and a standing manifest under any other
+  domain is a 409, never an overwrite. Channel and seed follow the
+  absent-vs-explicit split (absent preserves, explicit replaces, seed `[]`
+  clears); pool and regions are operator policy the door never writes.
+  The console learns the apps domain from `PLATFORM_APPS_DOMAIN` — the
+  same variable the edge and agent read; unset = the door refuses (503)
+  naming the store-mode operator act.
+- **`carlos instances enable` API mode** — credential-first resolution
+  (the §1 pattern from 2026-08-03-cli-console-api-design.md);
+  `-domain`/`-pool`/`-regions` are refused in signed-in mode rather than
+  ignored.
+- **`carlos instances create / list / delete`** — the §9 follow-up slice,
+  built: thin CLI fronts over the §7 record verbs, signed-in only
+  (operators placing routes by hand keep `carlos add`).
+
+The go-live path this completes, for a platform-domain app: enable (manifest
+under `<sqid>.<domain>`) → create the record for `<app>.<sqid>.<domain>`
+(one label under the pin) → provision.Reconcile mints the real route at the
+apex host itself — domains.Reconcile's `byHost` guard then skips apex
+minting idempotently, and `wildcardParent` covers the host at exactly the
+per-account wildcard depth. No console route write anywhere: §11's "the
+agent's reconcile pass is the only route writer" stands untouched.
+
+Review outcomes (Opus, 2026-08-06), built:
+
+- **Sibling-apex refusal.** The platform subdomain is a namespace every
+  app's apex shares, so a platform-pinned manifest makes sibling apexes
+  valid host shapes for the wrong app — and a record there would mint a
+  real route the domains pass defers to forever. The create door refuses a
+  label naming another claimed app in the account (user and app tokens
+  both); custom-domain manifests never enter apex space and are untouched.
+- **Guarded manifest write.** The enable door writes with
+  `PutManifestIfMatch` against the etag it READ ("" = create-only), so an
+  operator's store-mode manifest landing between check and write surfaces
+  as a 409, never a silent re-home. `PutManifest`'s upsert stays the
+  store-mode (operator-authority) semantics.
+- **Domain validated at both ends.** The console refuses a malformed
+  `PLATFORM_APPS_DOMAIN` at boot (the secretsPub precedent) and the door
+  re-checks the composed `<sqid>.<domain>` shape before stamping it.
+
+Recorded, not built: no per-app/per-account cap on records beyond the rate
+limiter (the operator opt-in used to be the admission control — a ceiling
+wants its own ruling); the enable door's read-modify-write would drop
+schema-1 fields added by a NEWER binary (upgrade the console before
+shipping such a field — same property the store-mode upsert has); a
+non-apex instance (e.g. `alice.<app>.<sqid>.<domain>`-style multi-tenant
+use under the account pin) still causes candidateApps/firstReadyUpstream to
+mint the app's apex onto that one customer's socket — pre-existing
+behaviour, now reachable by members, worth its own slice if platform-pinned
+multi-tenant apps become a real shape.
+
+## 12b. Addendum (2026-08-07): the console must advertise the API-backed verb
+
+§9's "`runAdd` stays a box-side, registry-direct verb" is a statement about
+where that verb *lives*, not about what the **console** should tell a reader
+to run. The console had been doing both: the canary form on the app's releases
+tab and the post-create flash each printed `carlos add -app <a> -channel canary/<n>
+<host>` into a browser. That command opens the box's registry on local disk
+(`cli.go`'s `defaultRegistry`), so it cannot work from wherever a dashboard is
+being read — the same box-local-only gap CLAUDE.md names for `carlos
+instances`. An operator followed it from a laptop and hit the flag validation
+instead of a route.
+
+Nothing new was needed underneath: `POST .../instances` already takes an
+explicit `channel` (§7), and `provision.Reconcile`'s mint already carries
+`rec.Channel` onto the route, so a canary host has been a supported
+API-backed create since §12a. Both doors now render `carlos instances create
+-app <a> -host <name>.<domain> -channel canary/<n>`, computed from the app's
+own manifest, and lead with `carlos instances enable` when the manifest is
+**proven** absent, computed in the releases tab handler rather than the shared
+app chrome — the canary form lives on that tab and nowhere else. Proven is
+load-bearing: the enable door writes guarded and
+409s over a standing manifest, so an unreadable bucket renders the neutral
+form rather than sending someone at a refusal.
+
+`carlos add` remains correct and documented for an operator on the box — it
+provisions shapes records do not model (§9). It is simply not what a console
+page should hand to its reader.
+
+Recorded, not built: the minted route shape is fixed (`Hibernate: true`, exec
+backing, `DefaultSocket`) — an instance record cannot ask for `-backing unit`,
+so a deployment that needs unit tenants still reaches for `carlos add` on the
+box. Worth its own slice if unit-backed instances become a real shape.
+
 ## 13. Testing
 
 - `internal/provision`: record/manifest validation matrices, key parsing

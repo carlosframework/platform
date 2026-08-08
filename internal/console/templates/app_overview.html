@@ -1,0 +1,79 @@
+{{define "app_overview"}}{{template "top" .}}
+{{if .Flash}}<p class="banner">{{.Flash}}</p>{{end}}
+{{if .FlashErr}}<p class="banner error">{{.FlashErr}}</p>{{end}}
+{{template "appnav" .}}
+{{if .Detail.AccountMismatch}}
+<p class="banner error">
+  <strong>This app is not deploying.</strong> Its hosts read releases from
+  account <code>{{.Detail.RouteAccount}}</code>, but this page writes them to
+  <code>{{.Account.Sqid}}</code> — so a promote here succeeds and reaches
+  nothing. Finish the move on this app's
+  <a href="{{.Nav}}/apps/{{.AppName}}/settings">Settings</a> page.
+  <span class="small">If it is the routes that are in the wrong account, move
+  those back instead — whichever of the two is right, they have to agree.</span>
+</p>
+{{end}}
+{{with .Overview}}
+<section class="tiles stat-tiles" aria-label="Vital statistics">
+  <a class="tile" href="{{$.Nav}}/apps/{{$.AppName}}/releases">
+    <h2>Live now</h2>
+    {{if .HasStable}}
+    <p class="tile-value"><code>{{.LiveVersion}}</code></p>
+    <p class="tile-detail">on stable · promoted {{ago .LivePromotedAt}}{{if .LiveActor}} by {{.LiveActor}}{{end}}</p>
+    {{else if .LiveErr}}
+    <p class="tile-value">—</p>
+    <p class="tile-detail error">stable pointer unreadable</p>
+    {{else}}
+    <p class="tile-value">not live</p>
+    <p class="tile-detail">nothing on stable yet</p>
+    {{end}}
+  </a>
+  <a class="tile" href="{{$.Nav}}/apps/{{$.AppName}}/instances">
+    <h2>Instances</h2>
+    <p class="tile-value">{{.InstanceTotal}}</p>
+    <p class="tile-detail">{{if eq .InstanceTotal 0}}no hosts yet{{else if .MetricsUnavailable}}readings unavailable{{else}}{{.InstanceReporting}} reporting{{if .InstanceAsleep}} · {{.InstanceAsleep}} asleep{{end}}{{end}}</p>
+  </a>
+  <a class="tile" href="{{$.Nav}}/apps/{{$.AppName}}/instances">
+    <h2>CPU</h2>
+    <p class="tile-value">{{pct .CPUSum}}</p>
+    <p class="tile-detail">{{if .CPUSum}}across {{.InstanceReporting}} reporting{{else if .MetricsUnavailable}}readings unavailable{{else}}no recent readings{{end}}</p>
+  </a>
+  <a class="tile" href="{{$.Nav}}/apps/{{$.AppName}}/instances">
+    <h2>Memory</h2>
+    <p class="tile-value">{{bytesOrDash .MemSum}}</p>
+    <p class="tile-detail">{{if .MemSum}}across {{.InstanceReporting}} reporting{{else if .MetricsUnavailable}}readings unavailable{{else}}no recent readings{{end}}</p>
+  </a>
+  <a class="tile" href="{{$.Nav}}/apps/{{$.AppName}}/settings">
+    <h2>Domains</h2>
+    <p class="tile-value">{{.DomainTotal}}</p>
+    <p class="tile-detail">{{if eq .DomainTotal 0}}the first route brings one{{else if .DomainAttention}}<span class="error">{{.DomainAttention}} need attention</span>{{else}}all pointing, TLS ready{{end}}</p>
+  </a>
+  <a class="tile" href="{{$.Nav}}/apps/{{$.AppName}}/releases">
+    <h2>Releases</h2>
+    <p class="tile-value">{{.ReleaseCount}}{{if .ReleasesCapped}}+{{end}}</p>
+    <p class="tile-detail">{{if .LatestVersion}}latest <code>{{.LatestVersion}}</code>{{else}}nothing shipped yet{{end}}</p>
+  </a>
+</section>
+{{end}}
+{{with .Detail.Production}}
+{{if .Err}}
+<p class="small error">Supply-chain bake: flag unreadable ({{.Err}}) — hosts keep baking. Repair it on the <a href="{{$.Nav}}/apps/{{$.AppName}}/releases">Releases</a> page.</p>
+{{else if .On}}
+<p class="small">Supply-chain bake: <strong>on</strong> — releases hold on beta and stable before hosts adopt. Managed on <a href="{{$.Nav}}/apps/{{$.AppName}}/releases">Releases</a>.</p>
+{{else if .TurningOff}}
+<p class="small">Supply-chain bake: <strong>turning off</strong> — hosts honor it from ~{{fmtTime .EffectiveAt}}, each on its own clock.</p>
+{{else}}
+<p class="small">Supply-chain bake: off — hosts adopt promoted releases immediately.{{if .Nudge}} {{icon "triangle-alert"}} This app looks production-wired — consider turning it on, on <a href="{{$.Nav}}/apps/{{$.AppName}}/releases">Releases</a>.{{end}}</p>
+{{end}}
+{{end}}
+{{if .Events}}
+<h2>Recent activity</h2>
+<ul class="feed">
+  {{range .Events}}
+  <li><span class="small" title="{{fmtTime .CreatedAt}}">{{ago .CreatedAt}}</span> {{.Address}} — {{.Detail}}</li>
+  {{end}}
+</ul>
+<p class="small"><a href="{{.Nav}}/apps/{{.AppName}}/activity">All activity</a></p>
+{{end}}
+{{if not .CanPromote}}<p class="small">Promotions disabled: no signing key on this host.</p>{{end}}
+{{template "bottom" .}}{{end}}

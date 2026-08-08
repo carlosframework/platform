@@ -1,0 +1,53 @@
+{{define "app_instances"}}{{template "top" .}}
+{{if .Flash}}<p class="banner">{{.Flash}}</p>{{end}}
+{{if .FlashErr}}<p class="banner error">{{.FlashErr}}</p>{{end}}
+{{template "appnav" .}}
+
+<h2>Instances</h2>
+{{if .InstanceRows}}
+<div class="tablewrap">
+<table class="instances">
+  <tr><th>Instance</th><th>Channel</th><th>Running</th><th>Status</th><th>CPU</th><th>Memory</th></tr>
+  {{range .InstanceRows}}
+  <tr>
+    <td><a href="https://{{.Host}}">{{.Host}}</a><span class="small"> · {{.Kind}}</span></td>
+    <td><code>{{.Channel}}</code></td>
+    <td>{{if .Version}}<code>{{.Version}}</code>{{else}}<span title="the host has not reported an adopted release yet">—</span>{{end}}</td>
+    <td>{{if and .Hibernate (not .Metrics.Reporting)}}asleep{{else}}{{.Status}}{{end}}</td>
+    {{if .Metrics.Reporting}}
+    <td><span class="cell-value">{{pct .Metrics.CPUFrac}}</span>{{if .Metrics.SparkCPU}}<svg class="cellspark" viewBox="0 0 240 40" preserveAspectRatio="none"><polyline fill="none" stroke="currentColor" points="{{.Metrics.SparkCPU}}"/></svg>{{end}}</td>
+    <td><span class="cell-value">{{bytesOrDash .Metrics.MemBytes}}</span>{{if .Metrics.SparkMem}}<svg class="cellspark" viewBox="0 0 240 40" preserveAspectRatio="none"><polyline fill="none" stroke="currentColor" points="{{.Metrics.SparkMem}}"/></svg>{{end}}</td>
+    {{else}}
+    <td colspan="2"><span class="small">{{if .Hibernate}}asleep — no recent readings{{else}}no per-instance readings{{end}}</span></td>
+    {{end}}
+  </tr>
+  {{end}}
+</table>
+</div>
+<p class="small">Running is the release each host reports it has adopted;
+sparklines cover the last 48 hours. The memory line is drawn against that
+instance's own peak.</p>
+{{else}}
+<p class="small">No instances yet — a host appears here when a route wires it
+to this app: <code>carlos add -app {{.Detail.App}} &lt;host&gt;</code>.</p>
+{{end}}
+
+{{if and .Instances .Instances.Reporting .Instances.Instances}}
+<h2>Inside the app</h2>
+<p class="small">This app manages its own internal instances, and reports
+{{len .Instances.Instances}} (via <code>/.carlos/instances</code> on <code>{{.Instances.Host}}</code>).</p>
+<div class="tablewrap">
+<table>
+  <tr><th>Slug</th><th>Status</th><th>Region</th><th>Detail</th></tr>
+  {{range .Instances.Instances}}
+  <tr>
+    <td><code>{{.Slug}}</code></td>
+    <td>{{if .Status}}{{.Status}}{{else}}—{{end}}</td>
+    <td>{{if .Region}}{{.Region}}{{else}}—{{end}}</td>
+    <td>{{if .Detail}}{{.Detail}}{{else}}—{{end}}</td>
+  </tr>
+  {{end}}
+</table>
+</div>
+{{end}}
+{{template "bottom" .}}{{end}}

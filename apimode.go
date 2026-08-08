@@ -161,12 +161,26 @@ type apiChannel struct {
 // hashes) is deliberately not modelled here — the CLI already knows the
 // version/channel it asked for and prints those, never the server's echo of
 // them.
+//
+// apiShipResult is the one exception: Version (release versioning spec).
+// When a ship's meta part carries no version, the CONSOLE mints one from the
+// app's target — the caller sent no version to already know, so the
+// server's answer is the only place it exists.
 type apiPromoteResult struct {
 	NoOp bool
+	// Held mirrors the console's additive "held" field (Task 6, spec §6.6):
+	// true when this is a production app promoting into a rung that bakes.
+	// Present on BOTH the promoted and the no-op response — a repeated
+	// `carlos deploy` against an unheld app must still watch (the channel
+	// already points at the version, but an instance may not have converged
+	// yet), so deploy needs this fact on the no-op path too, not only on a
+	// fresh promotion.
+	Held bool `json:"held"`
 }
 
 type apiShipResult struct {
-	NoOp bool
+	NoOp    bool
+	Version string
 }
 
 // apiAcct is one resolved -account/-account-id pair, API-mode: the segment
@@ -331,11 +345,12 @@ func (s *apiSession) promote(ctx context.Context, a apiAcct, app, version, chann
 	if status == http.StatusOK {
 		var res struct {
 			Result string `json:"result"`
+			Held   bool   `json:"held"`
 		}
 		if err := json.Unmarshal(body, &res); err != nil {
 			return apiPromoteResult{}, fmt.Errorf("promote: unreadable response: %w", err)
 		}
-		return apiPromoteResult{NoOp: res.Result == "noop"}, nil
+		return apiPromoteResult{NoOp: res.Result == "noop", Held: res.Held}, nil
 	}
 	if refErr, ok := stableRefusal(status, body); ok {
 		return apiPromoteResult{}, refErr
@@ -416,6 +431,45 @@ func (s *apiSession) rollback(ctx context.Context, a apiAcct, app, channel strin
 	return apiErrorFromBody(status, body)
 }
 
+// apiRestartResult is what `carlos restart` prints: the console's CANONICAL
+// account sqid and app name, since the segment the caller typed may have been
+// a name resolved server-side.
+type apiRestartResult struct {
+	Account string `json:"account"`
+	App     string `json:"app"`
+}
+
+// restart asks the console to request a process cycle for app on every box
+// that serves it (issue #113). Mirrors trashApp's shape — postJSON, a 200
+// decodes, anything else is apiErrorFromBody's job — with ONE addition, the
+// 404.
+//
+// A 404 here is genuinely ambiguous, and pretending otherwise would be a lie
+// in one direction or the other. An old console has no /restart route at all,
+// so net/http's mux answers exactly the same byte-identical "404 page not
+// found" apiAccountApp gives an unknown account, someone else's account, or an
+// app that isn't there — there is nothing in the response to tell them apart.
+// So the message names BOTH, shortest fix first, the same way restoreApp
+// widens its own 404 rather than inventing certainty it doesn't have.
+func (s *apiSession) restart(ctx context.Context, a apiAcct, app string) (apiRestartResult, error) {
+	status, body, err := s.postJSON(ctx, apiPath(a, app, "/restart"), struct{}{})
+	if err != nil {
+		return apiRestartResult{}, err
+	}
+	if status != http.StatusOK {
+		if status == http.StatusNotFound {
+			return apiRestartResult{}, fmt.Errorf("%w — or this console predates `carlos restart` "+
+				"(no restart door on it at all), in which case redeploy the console first", notFoundErr())
+		}
+		return apiRestartResult{}, apiErrorFromBody(status, body)
+	}
+	var res apiRestartResult
+	if err := json.Unmarshal(body, &res); err != nil {
+		return apiRestartResult{}, fmt.Errorf("restart: unreadable response: %w", err)
+	}
+	return res, nil
+}
+
 // channels reads one app's channel ladder through the console.
 func (s *apiSession) channels(ctx context.Context, a apiAcct, app string) ([]apiChannel, error) {
 	status, body, err := s.getJSON(ctx, apiPath(a, app, "/channels"))
@@ -445,6 +499,117 @@ func (s *apiSession) channels(ctx context.Context, a apiAcct, app string) ([]api
 		}
 	}
 	return out, nil
+}
+
+// --- version target, tags, releases (release versioning spec, 2026-08-08)
+//
+// The four read/write doors internal/console/apiversion.go opens, in the
+// same shape as channels/promote above: decode only the fields the CLI
+// prints, and let apiErrorFromBody speak for every non-2xx — the console's
+// own refusals ("already released as tag 0.5.0", "want MAJOR.MINOR.PATCH")
+// are better sentences than anything this side could re-derive.
+
+// apiVersionTarget is GET .../version-target's shape. An UNSET target is
+// Target == "" and a 200, not a 404: unset is a state, exactly as
+// release.GetTarget's own contract has it, and this client keeps that shape
+// rather than inventing a sentinel error for it.
+type apiVersionTarget struct {
+	Target string `json:"target"`
+	SetBy  string `json:"set_by"`
+	SetAt  string `json:"set_at"`
+}
+
+func (s *apiSession) versionTarget(ctx context.Context, a apiAcct, app string) (apiVersionTarget, error) {
+	status, body, err := s.getJSON(ctx, apiPath(a, app, "/version-target"))
+	if err != nil {
+		return apiVersionTarget{}, err
+	}
+	if status != http.StatusOK {
+		return apiVersionTarget{}, apiErrorFromBody(status, body)
+	}
+	var out apiVersionTarget
+	if err := json.Unmarshal(body, &out); err != nil {
+		return apiVersionTarget{}, fmt.Errorf("version target: unreadable response: %w", err)
+	}
+	return out, nil
+}
+
+// setVersionTarget writes the target and returns what the console stored —
+// its echo, not the argument sent, so a server that normalised the string is
+// the one the operator is shown.
+func (s *apiSession) setVersionTarget(ctx context.Context, a apiAcct, app, target string) (string, error) {
+	in := struct {
+		Target string `json:"target"`
+	}{target}
+	status, body, err := s.putJSON(ctx, apiPath(a, app, "/version-target"), in)
+	if err != nil {
+		return "", err
+	}
+	if status != http.StatusOK {
+		return "", apiErrorFromBody(status, body)
+	}
+	var out struct {
+		Target string `json:"target"`
+	}
+	if err := json.Unmarshal(body, &out); err != nil {
+		return "", fmt.Errorf("version target: unreadable response: %w", err)
+	}
+	return out.Target, nil
+}
+
+// apiTag is one row of GET .../tags. Release is the ITERATION the tag was cut
+// from ("0.5.0-3"), Version the name it earned ("0.5.0") — the direction
+// matters, because every join in this file goes release -> tag.
+type apiTag struct {
+	Version  string `json:"version"`
+	Release  string `json:"release"`
+	TaggedAt string `json:"tagged_at"`
+	Actor    string `json:"actor"`
+}
+
+func (s *apiSession) tags(ctx context.Context, a apiAcct, app string) ([]apiTag, error) {
+	status, body, err := s.getJSON(ctx, apiPath(a, app, "/tags"))
+	if err != nil {
+		return nil, err
+	}
+	if status != http.StatusOK {
+		return nil, apiErrorFromBody(status, body)
+	}
+	var res struct {
+		Tags []apiTag `json:"tags"`
+	}
+	if err := json.Unmarshal(body, &res); err != nil {
+		return nil, fmt.Errorf("tags: unreadable response: %w", err)
+	}
+	return res.Tags, nil
+}
+
+// apiRelease is one row of GET .../releases: what `carlos releases` prints,
+// already joined against the tags server-side (handleAPIReleasesList), so
+// this client never issues a second call to fill the TAG column.
+type apiRelease struct {
+	Version string `json:"version"`
+	Kind    string `json:"kind"`
+	BuiltAt string `json:"built_at"`
+	Label   string `json:"label"`
+	Tag     string `json:"tag"`
+}
+
+func (s *apiSession) releases(ctx context.Context, a apiAcct, app string) ([]apiRelease, error) {
+	status, body, err := s.getJSON(ctx, apiPath(a, app, "/releases"))
+	if err != nil {
+		return nil, err
+	}
+	if status != http.StatusOK {
+		return nil, apiErrorFromBody(status, body)
+	}
+	var res struct {
+		Releases []apiRelease `json:"releases"`
+	}
+	if err := json.Unmarshal(body, &res); err != nil {
+		return nil, fmt.Errorf("releases: unreadable response: %w", err)
+	}
+	return res.Releases, nil
 }
 
 // apiTrashResult is handleAPITrashApp's success shape: the confirmed cooloff
@@ -803,6 +968,150 @@ func (s *apiSession) configSync(ctx context.Context, a apiAcct, app string) erro
 	return nil
 }
 
+// deleteJSON runs one DELETE and hands back the status and raw body without
+// interpreting a non-200 as an error itself — getJSON's plumbing with the
+// method swapped, for the instance-record retire door (issue #66), the one
+// DELETE this client speaks.
+func (s *apiSession) deleteJSON(ctx context.Context, path string) (int, []byte, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, s.c.base+path, nil)
+	if err != nil {
+		return 0, nil, err
+	}
+	if s.c.token != "" {
+		req.Header.Set("Authorization", "Bearer "+s.c.token)
+	}
+	res, err := s.c.httpc.Do(req)
+	if err != nil {
+		return 0, nil, err
+	}
+	defer res.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(res.Body, 1<<20))
+	if err != nil {
+		return res.StatusCode, nil, err
+	}
+	return res.StatusCode, body, nil
+}
+
+// apiInstanceManifest is the instances-manifest door's response — the
+// manifest as the console now holds it, echoed so the CLI prints the domain
+// the SERVER pinned (the account's platform subdomain), never one this side
+// guessed.
+type apiInstanceManifest struct {
+	App     string   `json:"app"`
+	Domain  string   `json:"domain"`
+	Pool    string   `json:"pool"`
+	Channel string   `json:"channel"`
+	Regions []string `json:"regions"`
+	Seed    []string `json:"seed"`
+}
+
+// instancesEnable asks the console to write (or update) the app's instances
+// manifest under the account's own platform subdomain — the member-facing
+// half of `carlos instances enable` (issue #66). channel and seed are
+// pointers for the same reason apiConfigApply's ExecDelivery is: absent
+// means "preserve what the manifest carries", and seed's explicit empty
+// slice means "clear" — three requests the wire must keep apart.
+func (s *apiSession) instancesEnable(ctx context.Context, a apiAcct, app string, channel *string, seed *[]string) (apiInstanceManifest, error) {
+	in := struct {
+		Channel *string   `json:"channel,omitempty"`
+		Seed    *[]string `json:"seed,omitempty"`
+	}{channel, seed}
+	status, body, err := s.putJSON(ctx, apiPath(a, app, "/instances-manifest"), in)
+	if err != nil {
+		return apiInstanceManifest{}, err
+	}
+	if status != http.StatusOK {
+		return apiInstanceManifest{}, apiErrorFromBody(status, body)
+	}
+	var out apiInstanceManifest
+	if err := json.Unmarshal(body, &out); err != nil {
+		return apiInstanceManifest{}, fmt.Errorf("instances enable: unreadable response: %w", err)
+	}
+	return out, nil
+}
+
+// apiInstanceRecord mirrors provision.Record's wire shape — redeclared here
+// rather than imported because this client renders records, never writes
+// them, and the fields it renders are the contract worth pinning.
+type apiInstanceRecord struct {
+	Host      string `json:"host"`
+	Slug      string `json:"slug"`
+	Pool      string `json:"pool"`
+	Region    string `json:"region"`
+	Channel   string `json:"channel"`
+	CreatedAt string `json:"created_at"`
+	CreatedBy string `json:"created_by"`
+	// StagedVersion is the console's additive staged_version join (Task 8,
+	// issue #78): whichever version a box's adopt pass last reported for
+	// this host, via status/boxes/<label>.json. Fresh-ish for as long as
+	// some box keeps reporting the host, but the console drops it from the
+	// join the moment that box goes stale (status.BoxStale) rather than
+	// going on serving a dark box's last-known version as if it were
+	// current — so empty here means EITHER no box has ever reported this
+	// host, or the one that did has gone silent. Always empty on a create
+	// response, since no box has adopted the record before this call
+	// returns it.
+	StagedVersion string `json:"staged_version"`
+}
+
+// instanceCreate asks the console to create one instance record — the
+// create-only write whose materialization (provision.Reconcile, on the box)
+// is what brings the host live. The console stamps pool from the manifest
+// and validates host against the manifest's domain; this side sends only
+// what a caller may choose.
+func (s *apiSession) instanceCreate(ctx context.Context, a apiAcct, app, host, region, channel string) (apiInstanceRecord, error) {
+	in := struct {
+		Host    string `json:"host"`
+		Region  string `json:"region,omitempty"`
+		Channel string `json:"channel,omitempty"`
+	}{host, region, channel}
+	status, body, err := s.postJSON(ctx, apiPath(a, app, "/instances"), in)
+	if err != nil {
+		return apiInstanceRecord{}, err
+	}
+	if status != http.StatusCreated {
+		return apiInstanceRecord{}, apiErrorFromBody(status, body)
+	}
+	var out apiInstanceRecord
+	if err := json.Unmarshal(body, &out); err != nil {
+		return apiInstanceRecord{}, fmt.Errorf("instances create: unreadable response: %w", err)
+	}
+	return out, nil
+}
+
+// instanceList reads the app's instance records through the console,
+// honest about the server's 500-record cap.
+func (s *apiSession) instanceList(ctx context.Context, a apiAcct, app string) ([]apiInstanceRecord, bool, error) {
+	status, body, err := s.getJSON(ctx, apiPath(a, app, "/instances"))
+	if err != nil {
+		return nil, false, err
+	}
+	if status != http.StatusOK {
+		return nil, false, apiErrorFromBody(status, body)
+	}
+	var res struct {
+		Instances []apiInstanceRecord `json:"instances"`
+		Truncated bool                `json:"truncated"`
+	}
+	if err := json.Unmarshal(body, &res); err != nil {
+		return nil, false, fmt.Errorf("instances list: unreadable response: %w", err)
+	}
+	return res.Instances, res.Truncated, nil
+}
+
+// instanceDelete retires one instance record. Idempotent server-side (the
+// caller's goal is "not there"), so a 200 is the only success shape.
+func (s *apiSession) instanceDelete(ctx context.Context, a apiAcct, app, host string) error {
+	status, body, err := s.deleteJSON(ctx, apiPath(a, app, "/instances/"+url.PathEscape(host)))
+	if err != nil {
+		return err
+	}
+	if status != http.StatusOK {
+		return apiErrorFromBody(status, body)
+	}
+	return nil
+}
+
 // shipTimeout bounds ship's own context — generous on purpose. The console
 // gives itself up to 10 minutes to read the request body and 2 minutes to
 // store it (internal/console/apicli.go), well past the 30s absolute Timeout
@@ -827,7 +1136,7 @@ const shipTimeout = 15 * time.Minute
 // unknown-inside-a-known ones the strict decoder already reported and
 // ignored. nil (no -capabilities) omits the key entirely, so the meta part's
 // bytes stay byte-identical to what this verb sent yesterday.
-func (s *apiSession) ship(ctx context.Context, a apiAcct, app, version, kind string, files map[string]string, capsSet *caps.Set) (apiShipResult, error) {
+func (s *apiSession) ship(ctx context.Context, a apiAcct, app, version, kind, label, notes string, files map[string]string, capsSet *caps.Set) (apiShipResult, error) {
 	ctx, cancel := context.WithTimeout(ctx, shipTimeout)
 	defer cancel()
 
@@ -849,8 +1158,10 @@ func (s *apiSession) ship(ctx context.Context, a apiAcct, app, version, kind str
 		metaJSON, err := json.Marshal(struct {
 			Version      string          `json:"version"`
 			Kind         string          `json:"kind"`
+			Label        string          `json:"label,omitempty"`
+			Notes        string          `json:"notes,omitempty"`
 			Capabilities json.RawMessage `json:"capabilities,omitempty"`
-		}{version, kind, capsRaw})
+		}{version, kind, label, notes, capsRaw})
 		if err != nil {
 			return err
 		}
@@ -880,7 +1191,16 @@ func (s *apiSession) ship(ctx context.Context, a apiAcct, app, version, kind str
 		if err := checkCapabilitiesEcho(capsSet, body); err != nil {
 			return apiShipResult{}, err
 		}
-		return apiShipResult{NoOp: status == http.StatusOK}, nil
+		// Decoded from the response, not echoed back from the version this
+		// call sent: a minted ship (empty version in) has no other way to
+		// learn what the console actually shipped it as.
+		var out struct {
+			Version string `json:"version"`
+		}
+		if err := json.Unmarshal(body, &out); err != nil {
+			return apiShipResult{}, fmt.Errorf("ship: malformed response: %w", err)
+		}
+		return apiShipResult{NoOp: status == http.StatusOK, Version: out.Version}, nil
 	default:
 		return apiShipResult{}, apiErrorFromBody(status, body)
 	}

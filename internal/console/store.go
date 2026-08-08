@@ -1274,8 +1274,99 @@ func (s *Store) MoveApp(app string, from, to int64) error {
 	if atSrc == 0 {
 		return fmt.Errorf("console: account %d does not claim %q", from, app)
 	}
+	// App-kind CLI tokens are bound (account, name), so they must follow the
+	// app or the running deployment's credential 404s while retaining
+	// authority over the name in the SOURCE account. Tokens already at the
+	// destination under this name are a purged predecessor's leftovers —
+	// re-homing onto them would hand this app a credential nobody minted for
+	// it, so that refuses, exactly as RenameAppIn refuses.
+	var staleTokens int
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM cli_tokens WHERE kind = ? AND account_id = ? AND app = ?`,
+		cliKindApp, to, app).Scan(&staleTokens); err != nil {
+		return err
+	}
+	if staleTokens > 0 {
+		return fmt.Errorf("console: the destination account still has app credentials for %q from a previous app — revoke them first", app)
+	}
 	if _, err := tx.Exec(`UPDATE apps SET account_id = ? WHERE app = ? AND account_id = ?`,
 		to, app, from); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`UPDATE cli_tokens SET account_id = ? WHERE kind = ? AND account_id = ? AND app = ?`,
+		to, cliKindApp, from, app); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// RenameAppIn renames an app that has never deployed. The CALLER holds the
+// wider refusals — nothing under the app's bucket prefix, no registry route
+// wearing the name — because an app name is a literal key segment in both,
+// and this database is the only store a rename may touch. Here the refusals
+// are this database's own:
+//
+//   - The new name must be free in this account, live or trashed — a trashed
+//     row still owns its name until purged, exactly as CreateAppIn treats it.
+//   - Neither name may appear in the legacy owners table. Those grants are
+//     keyed by bare name across ALL accounts, so rewriting them could hand
+//     one account's grant to another, and renaming ONTO one would let the new
+//     name inherit a grant nobody issued it. Claim-proof stays claim-proof.
+//   - The new name must carry no app-kind CLI tokens. A purged app's tokens
+//     outlive its row, and a credential that suddenly binds to a NEW app is
+//     authority nobody minted.
+//
+// What follows the app: its audit rows — but only those written since THIS
+// app's row was created, because a purged predecessor of the same name left
+// its rows behind and its history is not this app's; and its app-kind CLI
+// tokens, which are bound (account, name) and would otherwise 404 the
+// running app while retaining authority over the freed name. The rename
+// itself is the caller's audit line.
+func (s *Store) RenameAppIn(accountID int64, from, to string) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var createdAt int64
+	err = tx.QueryRow(`SELECT created_at FROM apps WHERE account_id = ? AND app = ? AND deleted_at = 0`,
+		accountID, from).Scan(&createdAt)
+	if err == sql.ErrNoRows {
+		return fmt.Errorf("console: this account does not claim %q", from)
+	} else if err != nil {
+		return err
+	}
+	var legacy int
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM owners WHERE app IN (?, ?)`, from, to).Scan(&legacy); err != nil {
+		return err
+	}
+	if legacy > 0 {
+		return fmt.Errorf("console: %q or %q carries a legacy owner grant — renaming across it is an operator act", from, to)
+	}
+	var taken int
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM apps WHERE account_id = ? AND app = ?`, accountID, to).Scan(&taken); err != nil {
+		return err
+	}
+	if taken > 0 {
+		return fmt.Errorf("console: this account already has an app (or a trashed app) named %q", to)
+	}
+	var staleTokens int
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM cli_tokens WHERE kind = ? AND account_id = ? AND app = ?`,
+		cliKindApp, accountID, to).Scan(&staleTokens); err != nil {
+		return err
+	}
+	if staleTokens > 0 {
+		return fmt.Errorf("console: %q still has app credentials from a previous app of that name — revoke them first", to)
+	}
+	if _, err := tx.Exec(`UPDATE apps SET app = ? WHERE account_id = ? AND app = ? AND deleted_at = 0`,
+		to, accountID, from); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`UPDATE audit SET app = ? WHERE account_id = ? AND app = ? AND created_at >= ?`,
+		to, accountID, from, createdAt); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`UPDATE cli_tokens SET app = ? WHERE kind = ? AND account_id = ? AND app = ?`,
+		to, cliKindApp, accountID, from); err != nil {
 		return err
 	}
 	return tx.Commit()

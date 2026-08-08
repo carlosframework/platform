@@ -732,6 +732,35 @@ func (a *Service) beginStopLocked(e *actEntry) {
 	go a.stop(e)
 }
 
+// AwakeExecPids reports the pid of every awake exec-backed child, keyed by
+// route host — the metrics sampler's seam (issue #118): an exec child runs
+// inside the agent's own cgroup, invisible to the per-unit cgroup walk, so
+// its per-instance attribution has to read /proc/<pid> instead, and only
+// the activator knows which pids those are. Included entries are awake,
+// not yet exited, and expose a pid: waking has no stable process yet,
+// stopping is on its way out, and a unit-backed tenant's proc (systemd-
+// driven, no Pid method) already reports through its own unit cgroup. Nil
+// when nothing qualifies — no readings, not an empty set of them.
+func (a *Service) AwakeExecPids() map[string]int {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	var out map[string]int
+	for _, e := range a.entries {
+		if e.state != actAwake || e.proc.Exited() {
+			continue
+		}
+		p, ok := e.proc.(interface{ Pid() int })
+		if !ok {
+			continue
+		}
+		if out == nil {
+			out = make(map[string]int)
+		}
+		out[e.host] = p.Pid()
+	}
+	return out
+}
+
 // Owns reports whether host has a live entry in ANY state — waking,
 // awake, or stopping. This is the external-socket advisory's predicate
 // (issue #17): while an entry exists, whatever is serving the host's

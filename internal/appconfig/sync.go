@@ -275,14 +275,14 @@ func lostKeys(cur []byte, m *Manifest) (lost []string, parsed bool) {
 	return lost, true
 }
 
-// syncable mirrors release.adoptable: lifecycle-managed instances of a
-// known app, excluding platform-minted alias routes (an alias shares its
-// canonical route's process and therefore its canonical route's config —
-// see release.adoptable's own doc comment for why aliases are excluded
-// from adoption the same way).
+// syncable delegates to release.Adoptable, deliberately: config sync and
+// adopt must agree, to the character, on which routes are lifecycle-managed
+// (a known app, excluding platform-minted alias routes — see
+// release.Adoptable's own doc comment for why aliases are excluded), and a
+// second hand-copied predicate here is exactly the drift that would let the
+// two disagree.
 func syncable(rt registry.Route) bool {
-	return rt.Kind == "instance" && rt.App != "" && !rt.Platform &&
-		(rt.Status == "" || rt.Status == "ready")
+	return release.Adoptable(rt)
 }
 
 // UnitConfigApps lists the distinct (account, app) pairs having at least

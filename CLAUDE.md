@@ -26,12 +26,39 @@ Always name the model explicitly when dispatching; an omitted model silently
 inherits the session's (usually the most expensive). A precise brief beats a
 capable model — exact values, file paths and interfaces go in the brief.
 
+## Operate via API and CLI (Paul's rule, 2026-08-06)
+
+Day-to-day CARLOS administration goes through the console API and the
+`carlos` CLI — listing routes, inspecting apps, checking channels, all of it.
+Direct AWS access (SSM sessions, S3 console, aws CLI) is reserved for work on
+the platform itself: building CARLOS internals, provisioning infra, debugging
+below the API surface.
+
+If a day-to-day task has no API/CLI command, that is a product gap, not a
+license to drop to AWS: plan and build the command (or file the gap) instead
+of working around it. Box-local-only counts as a gap too. (2026-08-06:
+`carlos instances` lists routes but only by opening the registry DB on local
+disk, so an agent went to Systems Manager to run it — the missing API-backed
+remote form was the bug.)
+
+The design-side corollary (Paul, 2026-08-08): **every `carlos` command is
+designed for a user with no access to the underlying infra and no box
+commands.** The command alone must complete the job — no follow-up SSM
+session, AWS console visit, or on-box verb may be required for it to
+deliver or verify its result.
+
 ## Build & test
 
-- `go build ./...`, `go vet ./...`, `go test ./... -count=1` — all clean, all
-  18 packages, before any commit lands.
+- `go build ./...`, `go vet ./...`, `go test ./... -count=1` — all clean,
+  every package (21 as of 2026-08-08; the count grows), before any commit
+  lands.
 - `gofmt -l` clean for files you touch (three pre-existing unformatted files
   elsewhere are left alone).
+- `.github/workflows/ci.yml` runs that same gate on every PR, plus a
+  `GOOS=darwin` compile. **The gate is not Linux-only**: `internal/host` is
+  linked into the CLI, which people run on Macs, so a Linux-only type
+  assumption breaks `go build .` for them. Cross-compiling is enough to catch
+  it — no Mac required.
 - Sandbox note: use `GOCACHE=/tmp/claude-1001/gocache GOFLAGS=-mod=mod
   GOPROXY=off`; go commands may need the sandbox disabled ("read-only file
   system" from the toolchain is the tell).
@@ -63,7 +90,7 @@ capable model — exact values, file paths and interfaces go in the brief.
   console; a logged-in laptop running `go test ./...` minted 40+ real accounts
   on the production console before this was isolated.
 
-## Deploy reality (2026-08-02)
+## Deploy reality (2026-08-02; convergence rewritten 2026-08-08)
 
 - Flagship (keymail AWS acct): console, kass, keymail, platform-site. Ship via
   `scripts/ship-app.sh` / `promote-app.sh` in the pinfra checkout — the signing
@@ -71,3 +98,30 @@ capable model — exact values, file paths and interfaces go in the brief.
 - Tito production is self-hosted CARLOS on `carlos-tito-ie` (titogo AWS acct).
 - keymail.dev deploys via `carlos ship`/`promote` (account `bae`), NOT via its
   repo's legacy `deploy/deploy.sh` — see that repo's CLAUDE.md.
+- **Since main 1fba18f (PR #108, live both boxes 2026-08-08): convergence is
+  seconds, not ticks.** Console-mediated writes bump `control/serial`; boxes
+  poll it at 2s and run the full pass set. Direct-bucket promotes (pinfra
+  scripts) don't bump but canary/* channels are name-scoped fast anyway.
+  Blocked stages relay to a root pass (`carlos-stage.path` — must be armed;
+  update-platform-binary.sh does it). `carlos deploy` is the member one-command
+  form: ship → promote → wait until `X-Carlos-Version` on the URL reports the
+  shipped build over 2xx. Verify deploys with that header (`curl -sI
+  --resolve`), never a cached answer.
+- **Console restarts: manual until the route is unit-stamped** (#110, fixed
+  in main 916cd6b, not yet rolled). Routes can now name the systemd unit that
+  owns their process (`carlos route -registry /data/registry.db -host
+  <console-host> -unit console.service`, run as carlos, not root); a stamped
+  route is cycled by adoption itself, and a failed named-unit restart rolls
+  the adoption back instead of stamping a lying header. Until a box runs
+  916cd6b+ AND its console row is stamped, the old rule stands: promote →
+  adopt → `systemctl restart console.service`, and the header overclaims
+  until the restart. Ordinary unit/exec tenants restart themselves either way.
+- **`carlos restart -app X`** (#113, merged 916cd6b, live after the same
+  roll): member-facing process cycle with no version or config change —
+  console door touches `apps/<acct>/<app>/restart-gen.json` + bumps the
+  serial; boxes act on the serial move (exec children bounced in-process,
+  unit-shaped routes via root `carlos adopt -restart-only` through
+  `carlos-restart.path`, which update-platform-binary.sh arms since pinfra
+  PR #10). Hibernating instances are never woken. Static routes carry
+  `X-Carlos-Version` from the same roll (#112), so `carlos deploy -kind
+  static -host <site>` verifies static sites too.

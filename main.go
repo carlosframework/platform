@@ -4,6 +4,7 @@ package main
 
 import (
 	"fmt"
+	"io"
 	"log"
 	"os"
 
@@ -15,14 +16,33 @@ import (
 )
 
 func main() {
+	// Failure is reported through log.Fatal everywhere in this binary, so
+	// the logger is where the "this went wrong" colour goes — once, rather
+	// than at a few hundred call sites. Off unless stderr is a terminal, so
+	// journald and CI logs see exactly what they saw before.
+	log.SetOutput(newErrorWriter(os.Stderr))
 	if len(os.Args) < 2 {
-		usage()
+		usage(os.Stderr)
 		os.Exit(2)
 	}
 	cmd, args := os.Args[1], os.Args[2:]
 	switch cmd {
+	// Asking for help is not an error: it prints on stdout and exits 0, so
+	// `carlos help | less` works. A bare `carlos` still fails (stderr, 2).
+	case "help", "-h", "--help":
+		usage(os.Stdout)
 	case "version":
-		fmt.Printf("carlos %s\n", version.Build)
+		// `carlos version` on its own is the build id and nothing else —
+		// unchanged, because every install script and support request in
+		// existence types it. `carlos version target ...` is the only string
+		// that dispatches anywhere new (release versioning spec, 2026-08-08):
+		// a sub-verb rather than a top-level `carlos target`, because what it
+		// sets IS the app's version, and it reads that way at the terminal.
+		if len(args) > 0 && args[0] == "target" {
+			runVersionTarget(args[1:])
+		} else {
+			fmt.Printf("carlos %s\n", version.Build)
+		}
 	case "edge":
 		edge.Run(args)
 	case "add":
@@ -37,8 +57,14 @@ func main() {
 		runShip(args)
 	case "promote":
 		runPromote(args)
+	case "deploy":
+		runDeploy(args)
+	case "restart":
+		runRestart(args)
 	case "channels":
 		runChannels(args)
+	case "releases":
+		runReleases(args)
 	case "rollback":
 		runRollback(args)
 	case "ledger":
@@ -72,86 +98,65 @@ func main() {
 	case "canary":
 		log.Fatalf("not implemented: %s", cmd)
 	default:
-		usage()
+		usage(os.Stderr)
 		os.Exit(2)
 	}
 }
 
-func usage() {
-	fmt.Fprintln(os.Stderr, `usage: carlos <command>
+// usage prints the top-level command list, grouped by the role you are in
+// when you type the command: shipping your own app, standing up and
+// administering a deployment, or the verbs a host runs on itself. The
+// one-liners here are deliberately thin — every command prints its own full
+// usage (bare, or with -h), and that is where the detail belongs. A flat
+// alphabetical list of every verb with every caveat inline was the previous
+// shape, and it read as a wall rather than as an offer of what to do next.
+func usage(w io.Writer) {
+	fmt.Fprintln(w, `usage: carlos <command> [flags]
 
-commands:
-  version                    print the build id
-  edge                       run the mesh front door (router)
-  agent                      run edge + activator + release adoption on this host
-  add | remove | instances   manage routes
-  route                      -host <h> | -app <a> [-account <sqid|name|all>]
-                              [-channel <c>] [-environment <name>] [-dry-run]:
-                              change which release channel and/or named
-                              config environment a route follows — at least
-                              one of -channel/-environment is required, both
-                              may be combined (-account defaults to ops;
-                              -app is all-or-nothing and skips
-                              platform-minted routes; -channel refuses a
-                              version change unless -allow-version-change is
-                              passed; -environment refuses a bundle that
-                              does not exist yet, and "-" clears to default)
-                             -host <h> (-grant | -revoke) <port:n|host-role>:
-                              grant or revoke an operator-consented capability
-                              for ONE route on THIS box (never -app, never
-                              combined with a repoint; 22/80/443 are reserved
-                              and ungrantable)
-                             -host <h> -hibernate[=false]: hibernate when idle
-                              (refused for a route whose release declares the
-                              daemon capability)
-                             -host <h> -backing <unit|"">: who owns this
-                              route's process — a carlos-app@<host> systemd
-                              unit, or an exec child of the agent (the
-                              migration's one write; grants need unit backing)
-  auth                       login | whoami | logout — who this terminal is
-                              (headless? don't log in: pass -owner instead)
-  accounts                   create | list | migrate — the tenancy primitive
-  apps                       create | place | delete | restore — claim a new
-                              app name (console API only, rate limited per
-                              address per day; the console form is not,
-                              -place fleet/<f> places it the same instant),
-                              repoint an app's routes/instances onto a
-                              customer fleet or back to "", trash an app for
-                              30 days (routes drop everywhere; refused while
-                              flagged production), or undo that within the
-                              window (no routes come back; carlos add <host>
-                              after); delete/restore run signed-in via the
-                              console or headless against the bucket
-                              (-account-id required headless); no purge here
-                              — "Delete now" is console-only
-  fleets                     create | add-box | rotate-token | detach-box |
-                              ls — account-owned groups of remote boxes that
-                              dial this console (customer fleets); console
-                              API only, no bucket-direct fallback. Box
-                              tokens print exactly once, at mint/rotate;
-                              rotate-token does NOT evict a live channel — a
-                              compromised box needs detach-box
-  env                        set | unset | list — plain per-app config vars
-  secrets                    set | unset | list | genkey — sealed per-app secrets
-  ship | promote | channels  publish and promote releases (-account <sqid|name>)
-                              promote climbs the ladder canary -> edge -> beta
-                              -> stable; -hotfix is the recorded bypass
-  ledger                     append | head | list | publish | blob | verify —
-                              the open-ledger primitive (carlos ledger -h for
-                              the full usage); every sub but "verify -url"
-                              goes through the console API, never bucket
-                              credentials — verify -url needs no credentials
-                              at all
-  release-keygen             mint the deployment's root signing key, or with
-                              -scope <rungs> -name <label> [-expires <dur>] a
-                              SCOPED key that can only sign those rungs
-                              (stable is never delegable; needs the root key
-                              in CARLOS_RELEASE_KEY to sign the grant)
-  adopt                      run one release-adoption pass (the hourly timer's verb)
-  canary                     ship this worktree to an ephemeral canary channel
-  bootstrap                  prepare a host (units, dirs, user)
-  ops                        litestream | restore-verify
-  status                     -dry-run <dir>: fleet status page leak self-check
-                              (live publish has no CLI mode; the agent owns it)
-  vet                        check an app release against the platform contract`)
+One binary, three roles. "carlos <command> -h" prints a command's own flags.
+
+Your apps — ship and run software on a CARLOS deployment
+  auth            log in, see who this terminal is, log out
+  apps            create | place | delete | restore an app name — -place
+                   fleet/<f> claims and places in one step, and "apps place"
+                   repoints an app's routes and instances onto a customer
+                   fleet or back to ""
+  ship            publish a release of an app — -label and -notes name it,
+                   and -version is optional once a version target is set
+  promote         move a version up the ladder: canary → edge → beta → stable
+                   (reaching stable cuts the release's semver tag)
+  deploy          ship + promote + wait until the URL serves the new version
+  restart         cycle an app's instances — no new version, no config change
+  rollback        point a channel back at an earlier version
+  channels        show what each of an app's channels is serving
+  releases        every version shipped, newest first, with labels and tags
+  version target  the semver ship counts iterations under: print it, or set
+                   it — "carlos version target -app <a> 0.5.0"
+  env             plain per-app config vars: set | unset | list
+  secrets         sealed per-app secrets: set | unset | list | genkey
+  instances       an app's instances: enable | create | list | delete
+  ledger          open ledgers: append | head | list | publish | blob | verify
+  vet             check a release against the platform contract
+
+Your deployment — stand up and administer boxes, routes and accounts
+  bootstrap       prepare a host: units, dirs, user
+  accounts        the tenancy primitive: create | list | migrate
+  fleets          account-owned groups of remote boxes that dial this
+                   console: create | add-box | rotate-token | detach-box |
+                   ls — box tokens print exactly once, at mint or rotate,
+                   and a compromised box needs detach-box, not rotate-token
+  add             route a hostname on this box to an app
+  remove          drop one of this box's routes
+  route           repoint a route's channel or config environment, grant or
+                   revoke a capability, hibernate it, change its backing
+  instances       with no sub-verb: list THIS box's registry routes
+  release-keygen  mint the root signing key, or a scoped signing key
+  status          -live: what every box last reported; -dry-run: leak check
+
+On the host — what systemd runs; rarely typed by hand
+  edge            the mesh front door (router)
+  agent           edge + activator + release adoption for this host
+  adopt           one release-adoption pass (the hourly timer's verb)
+  ops             box operations: litestream | restore-verify
+  version         print the build id`)
 }

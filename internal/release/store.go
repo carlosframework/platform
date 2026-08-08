@@ -24,6 +24,8 @@ import (
 	awsconfig "github.com/aws/aws-sdk-go-v2/config"
 	awss3 "github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/smithy-go"
+
+	"github.com/carlosframework/platform/internal/s3compat"
 )
 
 // ErrCASConflict is a conditional Put that lost: the object already existed
@@ -313,20 +315,21 @@ type S3Store struct {
 }
 
 // NewS3Store builds a store on the standard AWS credential/region chain.
-// CARLOS_S3_ENDPOINT (optional) points at an S3-compatible (R2, MinIO) and
-// implies path-style addressing; checksums go when-required because
-// default-on flexible checksums wrap bodies in aws-chunked framing some
-// compatibles reject (Eleven s3blobstore.go's R2 lesson).
+// Everything that makes a non-AWS store work — CARLOS_S3_ENDPOINT, path-style
+// addressing, when-required checksums, and any per-provider quirk — now lives
+// in internal/s3compat, so this store and the hibernation lease cannot drift
+// apart against the same bucket. See that package for the quirk table.
 func NewS3Store(ctx context.Context, bucket string) (*S3Store, error) {
 	cfg, err := awsconfig.LoadDefaultConfig(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("s3store: load aws config: %w", err)
 	}
-	client := awss3.NewFromConfig(cfg, func(o *awss3.Options) {
-		if ep := strings.TrimSpace(os.Getenv("CARLOS_S3_ENDPOINT")); ep != "" {
-			o.BaseEndpoint = &ep
-			o.UsePathStyle = true
-		}
+	client := awss3.NewFromConfig(cfg, s3compat.Options(), func(o *awss3.Options) {
+		// s3compat sets these too, but only under a custom endpoint. This
+		// store has always set them on EVERY client including stock AWS, and
+		// the flagship runs on stock AWS — so the unconditional form stays
+		// here rather than becoming a silent behaviour change on the one
+		// deployment that cannot be tested from a compatible store.
 		o.RequestChecksumCalculation = aws.RequestChecksumCalculationWhenRequired
 		o.ResponseChecksumValidation = aws.ResponseChecksumValidationWhenRequired
 	})

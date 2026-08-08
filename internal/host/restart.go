@@ -1,0 +1,650 @@
+// The box half of `carlos restart` (issue #113): when an app's
+// restart-generation object (release.RestartGenKey) MOVES, cycle that app's
+// live processes on this box. Pull-based like everything else here — no push
+// channel, no box access, no version or config change involved.
+//
+// IT RIDES THE SERIAL, and that is the load-bearing design decision. The
+// console door bumps control/serial after touching the object, exactly as
+// every other console write does, and the agent's existing 2s serial poll
+// (fastTick) already turns a bump into the full convergence pass set. The
+// restart check is one more leg of THAT — so a box with nothing happening
+// pays its one serial GET per tick and NOT ONE READ MORE. An earlier revision
+// polled every app's restart generation on its own 3s timer; measured, that
+// was ~575k needless GETs per box per day to notice an event that arrives a
+// handful of times a month. A verb that costs the fleet a permanent poll storm
+// to exist is not a verb worth having.
+//
+// Direct-bucket touches that never bump the serial (a script writing the
+// object straight into the bucket) converge on the hourly root pass instead —
+// the same floor every other direct-bucket write already relies on.
+//
+// The work is split across two processes, for the reason config fast
+// convergence is split the same way:
+//
+//   - the AGENT (carlos-edge.service, User=carlos, ProtectSystem=strict) owns
+//     the EXEC-backed instances outright, so its half is the etag comparison,
+//     a bounce of its own children, and one marker file for the rest.
+//     systemctl cannot reach a child of another process, so a root-only
+//     dispatch would leave every warm exec instance — the commonest shape on
+//     the box, and the one a wedged instance usually is — serving on,
+//     unrestarted.
+//   - the ROOT pass (carlos adopt, out of carlos-restart.service via
+//     carlos-restart.path, or the hourly timer) is the only one that can
+//     restart a systemd unit — the carlos-app@ tenants and the bespoke units
+//     addr-backed routes name (issue #110's consoles). Its half is the
+//     comparison against a persisted, per-app high-water mark and the
+//     dispatch.
+//
+// SEED-DON'T-REPLAY governs both halves, PER APP. An app this box has not
+// recorded yet is recorded and NOT restarted, whether its object exists or
+// not; only movement away from a value this box has already written counts.
+// The absent case gets its own recorded sentinel precisely so that an app's
+// first ever request (absent -> present) is still movement rather than a first
+// sight — that distinction is the difference between the verb working and the
+// verb cycling a box's whole route table the day a marks file goes missing.
+package host
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log"
+	"os"
+	"path/filepath"
+	"syscall"
+	"time"
+
+	"github.com/carlosframework/platform/internal/registry"
+	"github.com/carlosframework/platform/internal/release"
+)
+
+// restartApps lists the distinct (account, app) pairs with at least one
+// restartable route on this box — the apps whose restart generation this box
+// reads when a serial bump (or an hourly pass) gives it a reason to.
+//
+// The membership predicate is release.Adoptable, deliberately the SAME one the
+// adopt pass moves and the fast sweep counts: a route a pass would not adopt
+// is not one whose process this feature has any business cycling, and a second
+// copy of that judgement here is exactly the drift that would let the two
+// disagree. It admits addr-backed routes that name their own unit (issue
+// #110's consoles) — which is half of why #113 exists — because Adoptable
+// filters on lifecycle and app, never on backing.
+func restartApps(routes []registry.Route) [][2]string {
+	seen := map[[2]string]bool{}
+	var out [][2]string
+	for _, rt := range routes {
+		if !release.Adoptable(rt) {
+			continue
+		}
+		k := [2]string{release.RouteAccount(rt), rt.App}
+		if seen[k] {
+			continue
+		}
+		seen[k] = true
+		out = append(out, k)
+	}
+	return out
+}
+
+// restartGenPass is the agent's comparison, split out for tests: read the
+// restart-generation etag of every app this box serves and report WHICH of
+// them moved. Same semantics — and the same reasons — as genPollPass:
+//
+//   - First sight of an app records silently and asks for nothing. A box
+//     coming up must not restart everything it serves because it has never
+//     seen these etags before; that is the seed-don't-replay rule, and it is
+//     the whole safety property of this feature. restartSeed runs one such
+//     silent pass at arming, so the FIRST request after a boot is acted on
+//     rather than swallowed as the baseline.
+//   - An unchanged etag does nothing.
+//   - Absent that stays absent does nothing, FOREVER: an app nobody has ever
+//     restarted this way has no object and never will until someone asks.
+//     That is the ordinary state of almost every app, not a fault.
+//   - Any movement asks: the etag changed, or absent -> present (an app's
+//     first ever restart request). present -> absent should not happen
+//     (restart generations are only created and overwritten, never deleted),
+//     but it counts as movement too — one extra root pass is cheap, and
+//     pretending we did not see it would be a lie about the only thing this
+//     function reports.
+//   - The moved apps come back as a LIST, but the root request is one marker
+//     touch however long that list is: the root pass re-reads every app's etag
+//     itself and dispatches per app, so asking once per moved app would only
+//     ask the same pass to run several times. The list is for the caller's own
+//     half — which of ITS exec children to bounce.
+//   - A read error that is not "not found" leaves that app's cache entry
+//     exactly as it was and keeps evaluating the rest — the errors come back
+//     for the caller to aggregate into ONE log line per pass. Clearing the
+//     entry would turn a recovered blip into a bogus first sight or a bogus
+//     restart.
+//   - Apps that vanish from the route set lose their cache entries: a re-added
+//     app is a first sight again, which is right, because a route that has
+//     just been (re-)minted is starting its process fresh anyway.
+//
+// The cache is mutated in place and lives for the life of the agent process
+// (fastConvergeLoop owns it, restartSeed fills it), which is the whole point:
+// there is nowhere else to remember what "changed" means between two serial
+// moves that may be days apart.
+func restartGenPass(ctx context.Context, routes []registry.Route, store release.Store, cache map[[2]string]string) (moved [][2]string, readErrs []error) {
+	apps := restartApps(routes)
+	live := make(map[[2]string]bool, len(apps))
+	for _, k := range apps {
+		live[k] = true
+		_, etag, err := store.Get(ctx, release.RestartGenKey(k[0], k[1]))
+		switch {
+		case errors.Is(err, os.ErrNotExist):
+			etag = genAbsent
+		case err != nil:
+			readErrs = append(readErrs, fmt.Errorf("%s/%s: %w", k[0], k[1], err))
+			continue // cache entry untouched: this app is unknown this tick, not changed
+		}
+		prev, seen := cache[k]
+		cache[k] = etag
+		if seen && prev != etag {
+			moved = append(moved, k)
+		}
+	}
+	for k := range cache {
+		if !live[k] {
+			delete(cache, k)
+		}
+	}
+	return moved, readErrs
+}
+
+// bounceExecRoutes cycles the agent's OWN children for the apps whose restart
+// generation just moved, and returns how many it actually stopped. This is the
+// half no root pass can perform: an exec instance is a child of THIS process,
+// and systemctl has no name for it.
+//
+// The route filter is the complement of what rootRestartRoute's systemctl arms
+// can reach — no named unit, no unit backing — so the two halves never cycle
+// the same process twice.
+//
+// Coverage is NOT total, and the gap is worth naming: a route that is
+// activator-backed (Backing "", an exec child) but ALSO carries a Unit stamp
+// is skipped here (it names a unit) while the root half try-restarts that
+// named unit, which is not the process the activator is running. Such a route
+// is a misconfiguration — `carlos route -unit` is for addr-backed tenants
+// whose process an operator owns — but nothing in this file repairs it, and
+// its exec child is cycled by NEITHER half until somebody clears the stamp.
+//
+// HIBERNATE-flagged routes are included, and that is not a contradiction of
+// "never wake a sleeper": Bounce provably cannot start anything (it is a no-op
+// unless the instance is AWAKE), so a sleeping instance is untouched and picks
+// its next start up naturally, while a WARM hibernator — which is what a
+// wedged instance usually is — gets exactly the cycle that was asked for. This
+// is release.RestartHibernating's argument, in the one process that can act on
+// it.
+//
+// A nil bounce (no activator armed on this box) is a working no-op: there are
+// no children to cycle, and the unit half still runs.
+func bounceExecRoutes(routes []registry.Route, moved [][2]string, bounce func(host string) bool) int {
+	if bounce == nil || len(moved) == 0 {
+		return 0
+	}
+	want := make(map[[2]string]bool, len(moved))
+	for _, k := range moved {
+		want[k] = true
+	}
+	n := 0
+	for _, rt := range routes {
+		if !release.Adoptable(rt) || rt.Unit != "" || rt.Backing == registry.BackingUnit {
+			continue
+		}
+		if !want[[2]string{release.RouteAccount(rt), rt.App}] {
+			continue
+		}
+		if bounce(rt.Host) {
+			n++
+			log.Printf("agent: restart requested: bounced exec instance %s", rt.Host)
+		}
+	}
+	return n
+}
+
+// restartRequestMarker is the file the agent's restart leg touches to ask a
+// root pass to run now: carlos-restart.path watches it (PathChanged) and starts
+// carlos-restart.service (`carlos adopt -restart-only`), which owns the half
+// this unprivileged process cannot do — restarting units — and only that half.
+//
+// A sibling of configSyncMarker rather than a reuse of it, because the two
+// relays land on different services: config's target is `carlos adopt
+// -config-only`, which renders /etc/carlos/apps and restarts only the routes
+// whose env file actually changed. A restart request changes no file, so that
+// pass would find nothing to do and cycle nothing at all.
+//
+// It lives in the data dir, deliberately outside the *.config.env namespace
+// reapConfigEnv sweeps — the reaper matches that suffix alone and must go on
+// ignoring this.
+const restartRequestMarker = "restart-requested"
+
+// requestRootRestart touches the marker. The content is a timestamp only so an
+// operator reading /data can see when the last request went out; systemd
+// watches the path, not the bytes. Errors are the caller's to log and swallow:
+// a request that cannot be written costs latency, not correctness, because
+// carlos-adopt.timer's hourly pass runs the same comparison underneath it.
+func requestRootRestart(dd string) error {
+	return os.WriteFile(filepath.Join(dd, restartRequestMarker),
+		[]byte(time.Now().UTC().Format(time.RFC3339)+"\n"), 0o644)
+}
+
+// restartMarksFile is the ROOT pass's memory: the last restart generation it
+// has already acted on, per app. It lives in the data dir beside the bake
+// clock, in the same JSON + temp-file-rename shape and for the same
+// cross-uid reason (see restartMarks.save).
+const restartMarksFile = "restart-marks.json"
+
+func restartMarksPath(dd string) string { return filepath.Join(dd, restartMarksFile) }
+
+// restartMarks is that memory. Apps is keyed "<account>|<app>" — "|" is
+// outside every character class a sqid or an app name allows, the same
+// separator argument internal/release's bake clock makes for its own keys.
+//
+// A value is either the etag this box last acted on OR restartAbsent, the
+// recorded "this app has no restart generation and I have looked". On disk:
+//
+//	{
+//	  "schema": 1,
+//	  "apps": {
+//	    "bab|keymail": "\"9f86d0…\"",
+//	    "bab|titogo":  "\u0000absent"
+//	  }
+//	}
+//
+// The absent sentinel is what makes per-app seed-don't-replay possible. Without
+// it "no entry" has to mean both "never looked" and "looked, nothing there",
+// and one of those two has to be wrong: read as movement, a box gaining a new
+// route for a previously-restarted app cycles it for a request served weeks
+// ago (and a box whose registry lands after its marks file cycles EVERY route
+// at once); read as a first sight, an app's first ever request is silently
+// dropped. Recording the absence tells them apart — a later object sighting is
+// movement from a value this box wrote, which is exactly what it is.
+//
+// Entries are never pruned when a route leaves the box. A vanished app's mark
+// costs one map entry; DROPPING it would make the app's return look like a
+// brand-new object and cycle it once for a request that was already served.
+type restartMarks struct {
+	Schema int               `json:"schema"` // 1
+	Apps   map[string]string `json:"apps"`
+}
+
+// restartAbsent is the marks value for an app this box has SEEN and found to
+// have no restart-generation object at all. It is deliberately the SAME value
+// the in-memory sweep uses (genAbsent), so the agent's memory and the root
+// pass's memory cannot drift apart on what "absent" is, and it is safe for the
+// same reason: no store produces an etag containing a NUL byte (S3's are
+// hex/quoted, DirStore's is hex). JSON renders it "\u0000absent".
+const restartAbsent = genAbsent
+
+func restartMarkKey(acct, app string) string { return acct + "|" + app }
+
+// lockRestartMarks takes an exclusive flock for the whole of one restartPass.
+// Three root passes can run this — carlos-restart.service (the relay),
+// carlos-stage.service and carlos-adopt.service — and systemd will happily
+// start them at the same second. Unserialized, two passes read the same marks,
+// both dispatch (one request, two try-restarts, on a verb whose entire job is
+// stopping processes) and then both write, so whichever finishes last silently
+// reverts the other's advance and the NEXT pass restarts everything a third
+// time.
+//
+// The lock lives in a sibling <marks>.lock rather than on the marks file
+// itself, because the marks file is replaced by rename: a flock is held on an
+// inode, and the winner's rename would leave the loser holding a lock on a file
+// that is no longer the marks file.
+//
+// Opening it is ALSO the writability test the dispatch is gated on (see
+// restartPass): it is created in the same directory, with the same permissions
+// the marks save needs, so a full or read-only /data fails here — before
+// anything is cycled — instead of after, which is the difference between one
+// logged refusal and an hourly restart of every app on the box forever.
+//
+// syscall.Flock is available on both linux and darwin, which is the whole
+// build matrix (CI cross-compiles darwin because the CLI runs on Macs).
+func lockRestartMarks(path string) (unlock func(), err error) {
+	f, err := os.OpenFile(path+".lock", os.O_CREATE|os.O_RDWR, 0o644)
+	if err != nil {
+		return nil, err
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
+		f.Close()
+		return nil, err
+	}
+	return func() {
+		syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+		f.Close()
+	}, nil
+}
+
+// loadRestartMarks reads the marks file. `known` is the seed-don't-replay
+// switch and the only subtle thing here: it is FALSE when the file is missing,
+// unreadable, or does not parse — three different accidents with one correct
+// response, which is to record what the bucket currently says and restart
+// NOTHING this pass.
+//
+// That direction is the opposite of the bake clock's ("an unreadable clock
+// fails toward baking"), and deliberately so: baking is the cautious act there,
+// while restarting is the DISRUPTIVE act here. The cost of failing this way is
+// that a box whose marks file was just wiped can drop ONE restart request —
+// logged, and re-runnable by the person who typed it. The cost of failing the
+// other way is a box that cycles every app it serves the moment its state file
+// goes missing.
+func loadRestartMarks(path string) (marks *restartMarks, known bool) {
+	m := &restartMarks{Schema: 1, Apps: map[string]string{}}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			log.Printf("adopt: restart marks %s unreadable (%v) — re-baselining, no restarts this pass", path, err)
+		}
+		return m, false
+	}
+	if err := json.Unmarshal(raw, m); err != nil {
+		log.Printf("adopt: restart marks %s do not parse (%v) — re-baselining, no restarts this pass", path, err)
+		return &restartMarks{Schema: 1, Apps: map[string]string{}}, false
+	}
+	if m.Apps == nil {
+		m.Apps = map[string]string{}
+	}
+	m.Schema = 1
+	return m, true
+}
+
+// save persists the marks via temp-file-in-the-same-dir + rename, the
+// co-written-file pattern release.FirstSeen.Save documents at length: /data is
+// written by BOTH uids on this box (carlos for the agent's seed below, root
+// for this pass), and an in-place O_TRUNC write needs write permission on the
+// existing file, so whichever uid created it would lock the other out forever.
+// rename(2) only needs write permission on the directory, which both have. The
+// temp name is minted fresh per attempt so a crash between write and rename
+// can never leave cross-uid residue for the next save to trip over, and the
+// 0600 CreateTemp mints is widened to 0644 BEFORE the rename so the other uid
+// can still read it.
+func (m *restartMarks) save(path string) error {
+	raw, err := json.MarshalIndent(m, "", "  ")
+	if err != nil {
+		return err
+	}
+	raw = append(raw, '\n')
+	f, err := os.CreateTemp(filepath.Dir(path), "restart-marks-*.json")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	_, writeErr := f.Write(raw)
+	closeErr := f.Close()
+	if writeErr != nil {
+		os.Remove(tmp)
+		return writeErr
+	}
+	if closeErr != nil {
+		os.Remove(tmp)
+		return closeErr
+	}
+	if err := os.Chmod(tmp, 0o644); err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		os.Remove(tmp) // don't leave a stray temp file behind
+		return err
+	}
+	return nil
+}
+
+// seedRestartMarks writes the baseline the ROOT pass compares against, ONCE,
+// from the agent's arming sweep — create-only (O_EXCL), so it can never
+// overwrite a mark the root pass has already advanced.
+//
+// It exists to close a real hole in the handover between the two halves. The
+// agent seeds its own baseline as it arms; the root pass would otherwise not
+// seed until it next ran, and a restart requested inside that window would
+// arrive at a pass with no baseline — which, by the rule above, records and
+// restarts nothing. The request would be silently dropped, having told its
+// caller "requested". Creating the file here shrinks that window to the moment
+// the agent starts, where the box has just restarted everything anyway.
+//
+// An EMPTY cache writes nothing at all. A sweep that saw no adoptable routes
+// is not a baseline — most often it is a box whose registry has not landed yet
+// (a fresh machine, or one restoring /data from litestream) — and a file
+// claiming "this box knows about no apps" is precisely the file that makes the
+// root pass treat every route it later gains as movement, and cycle the lot in
+// one pass.
+//
+// Absent objects ARE recorded, with restartAbsent: "looked, nothing there" is
+// the fact that makes an app's first ever request movement rather than a first
+// sight.
+func seedRestartMarks(path string, cache map[[2]string]string) error {
+	if len(cache) == 0 {
+		return nil // nothing was seen; nothing may be claimed
+	}
+	if _, err := os.Stat(path); err == nil {
+		return nil // the root pass (or an earlier agent) already has a baseline
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	m := &restartMarks{Schema: 1, Apps: map[string]string{}}
+	for k, etag := range cache {
+		m.Apps[restartMarkKey(k[0], k[1])] = etag
+	}
+	raw, err := json.MarshalIndent(m, "", "  ")
+	if err != nil {
+		return err
+	}
+	raw = append(raw, '\n')
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+	if err != nil {
+		if errors.Is(err, os.ErrExist) {
+			return nil // lost the race to the root pass; its mark is the better one
+		}
+		return err
+	}
+	_, writeErr := f.Write(raw)
+	if err := f.Close(); err != nil && writeErr == nil {
+		writeErr = err
+	}
+	return writeErr
+}
+
+// restartPass is the ROOT half: for every app on this box whose restart
+// generation has moved since the mark this box recorded, cycle that app's
+// routes. Called from RunAdopt — on the marker-triggered `-restart-only` run
+// (seconds after the request) and on the ordinary pass (the hourly floor
+// underneath the relay, which can drop an event that lands while the service
+// is mid-run).
+//
+// The rules, each a deliberate choice:
+//
+//   - ZERO adoptable routes ends the pass before anything is read or written.
+//     A box whose registry has not landed yet (fresh, or restoring /data) must
+//     not be able to record "I know about no apps" — that file is what turns
+//     every route the box later gains into movement, and cycles the whole
+//     table in one pass.
+//   - An app this box has NOT recorded yet is recorded and NOT cycled,
+//     whether its object exists or not. Per-app seed-don't-replay: the marks
+//     file is this box's memory of what it has acted on, and a request it
+//     never saw is not one it owes anybody.
+//   - An app with NO restart generation records restartAbsent — the sentinel
+//     that makes its FIRST ever request (absent -> present) movement rather
+//     than another first sight. Absent is legal forever; unrecorded absence is
+//     what was not.
+//   - An unknown baseline (see loadRestartMarks) records every app and
+//     dispatches nothing — and if any app could not be READ, records nothing
+//     at all: a baseline missing the apps a transient 503 hid is a baseline
+//     that turns those apps into movement on the next pass. A dropped request
+//     is recoverable (run the verb again); a restart nobody asked for is not.
+//   - HIBERNATING routes are skipped outright and not marked as a failure.
+//     Restarting a process that is not running is meaningless, waking it to
+//     restart it is worse (it would defeat hibernation for no gain), and it
+//     will exec fresh on its next wake regardless — which is the restart. A
+//     WARM hibernating exec instance is not left serving, though: the agent's
+//     own bounce (bounceExecRoutes) reaches it, in the one process that can.
+//   - A dispatch FAILURE still advances the mark, and logs. A restart request
+//     is a point-in-time event, not a desired state: a named unit that exits
+//     non-zero (a wrong unit name, a service that will not come back) would
+//     otherwise be retried on every pass, forever, for a request somebody made
+//     once. The journal line is the report; `carlos restart` again is the
+//     retry.
+//   - The mark is written only AFTER the dispatch, so a pass that dies
+//     mid-cycle retries rather than swallowing the request.
+//   - The whole pass holds an exclusive lock (lockRestartMarks), because three
+//     root units can run it at once; failing to TAKE that lock dispatches
+//     nothing, since the lock file's creation is also the proof that the marks
+//     can be saved afterwards. A pass that cycles processes and then cannot
+//     record what it did would cycle them again every hour, forever.
+//
+// Holds, bake windows and the release ladder take no part in any of this:
+// nothing about which version runs changes here, so there is nothing for them
+// to gate.
+func restartPass(ctx context.Context, routes []registry.Route, store release.Store, marksPath string, restart func(host string) error) {
+	apps := restartApps(routes)
+	if len(apps) == 0 {
+		return // nothing to converge, and nothing this box may claim to know
+	}
+	unlock, err := lockRestartMarks(marksPath)
+	if err != nil {
+		// No lock means either a concurrent pass we cannot serialize against or
+		// a /data we cannot write. Both make dispatching the wrong move: the
+		// first double-restarts, the second restarts hourly and forever because
+		// the mark can never advance.
+		log.Printf("adopt: restart pass: cannot lock %s.lock (%v) — nothing cycled this pass", marksPath, err)
+		return
+	}
+	defer unlock()
+
+	marks, known := loadRestartMarks(marksPath)
+	changed := false
+	readFailed := false
+	for _, k := range apps {
+		_, etag, err := store.Get(ctx, release.RestartGenKey(k[0], k[1]))
+		switch {
+		case errors.Is(err, os.ErrNotExist):
+			etag = restartAbsent
+		case err != nil:
+			log.Printf("adopt: restart generation %s/%s: %v (skipped this pass)", k[0], k[1], err)
+			readFailed = true
+			continue
+		}
+		key := restartMarkKey(k[0], k[1])
+		prev, seen := marks.Apps[key]
+		if !known || !seen {
+			// SEED. Either this box's whole memory is untrustworthy, or this is
+			// the first time it has looked at this app — a route it has just
+			// gained, whose process is starting fresh anyway. Record, cycle
+			// nothing.
+			if !seen || prev != etag {
+				marks.Apps[key] = etag
+				changed = true
+			}
+			continue
+		}
+		if prev == etag {
+			continue
+		}
+		dispatched := 0
+		for _, rt := range routes {
+			if !release.Adoptable(rt) || rt.App != k[1] || release.RouteAccount(rt) != k[0] {
+				continue
+			}
+			if rt.Hibernate {
+				log.Printf("adopt: restart requested for %s/%s: %s is hibernating — left asleep (it execs fresh on its next wake)",
+					k[0], k[1], rt.Host)
+				continue
+			}
+			if err := restart(rt.Host); err != nil {
+				log.Printf("adopt: restart requested for %s/%s: %s did not cycle: %v", k[0], k[1], rt.Host, err)
+				continue
+			}
+			dispatched++
+		}
+		// One line per APP, not per route, and it says DISPATCHED rather than
+		// cycled: an exec-backed route reaching rootRestartRoute lands on a
+		// try-restart of a carlos-app@ unit that does not exist — a deliberate
+		// no-op (the agent bounced that child itself) which this pass cannot
+		// tell apart from a real one. Claiming "cycled" for it would be the
+		// kind of lie issue #110 was made of.
+		log.Printf("adopt: restart requested for %s/%s: dispatched to %d route(s)", k[0], k[1], dispatched)
+		marks.Apps[key] = etag
+		changed = true
+	}
+	if !known && readFailed {
+		// A baseline that omits the apps a blip hid is worse than no baseline:
+		// this pass would write "known", and the next one would read those
+		// missing apps as movement and cycle them. Leave the file as it is and
+		// re-baseline on a pass that can read everything.
+		log.Printf("adopt: restart pass: baselining deferred — some apps could not be read this pass")
+		return
+	}
+	// A first, unknown baseline is written even when nothing changed: that
+	// write is what makes the NEXT pass a known one, and until it lands every
+	// pass would re-baseline and drop whatever it was asked to do.
+	if changed || !known {
+		if err := marks.save(marksPath); err != nil {
+			log.Printf("adopt: save restart marks %s: %v (the next pass may repeat a restart)", marksPath, err)
+		}
+	}
+}
+
+// restartRequestLeg is the agent's half of one serial move: compare each app's
+// restart generation against the in-memory cache, bounce this process's own
+// exec children for the apps that moved, and touch the marker that asks a root
+// pass to cycle everything unit-shaped. Reports whether it asked.
+//
+// It runs ONLY when the serial moved (fastTick), which is what makes the
+// feature free at rest: the console bumps the serial after touching the
+// object, so every request is announced, and an idle box reads no restart
+// generation at all. There is no loop of its own and there must not be one —
+// see this file's package comment for what the 3s version of this cost.
+//
+// The bounce goes first, and not only for tidiness: it is in-process and
+// instant, while the marker write can block on a busy /data, and the children
+// bounced here are the ones cycled here or nowhere.
+func restartRequestLeg(ctx context.Context, routes []registry.Route, store release.Store, dd string,
+	bounce func(host string) bool, cache map[[2]string]string) bool {
+	moved, readErrs := restartGenPass(ctx, routes, store, cache)
+	if len(readErrs) > 0 {
+		// ONE line per pass, never one per app: the count carries the scale,
+		// the first error the cause — they are the same cause in practice.
+		log.Printf("agent: restart check: %d apps unreadable: %v", len(readErrs), readErrs[0])
+	}
+	if len(moved) == 0 {
+		return false
+	}
+	bounceExecRoutes(routes, moved, bounce)
+	if err := requestRootRestart(dd); err != nil {
+		log.Printf("agent: request root restart pass: %v", err)
+		return false
+	}
+	log.Printf("agent: restart requested for %d app(s) on this box, asked for a root restart pass", len(moved))
+	return true
+}
+
+// restartSeed is the ONE sweep this agent makes on its own initiative: at
+// arming, read each app's restart generation once, silently, so the cache the
+// leg compares against exists before the first serial move — and hand the same
+// sightings to seedRestartMarks so the root pass has a baseline too.
+//
+// Without it the first request after a boot is the sweep that establishes the
+// baseline, and is therefore the one request that does nothing: the person who
+// typed `carlos restart` would have to type it twice, having been told
+// "requested" the first time. One read per app per agent start is the whole
+// cost, and it is paid where a box has just restarted everything anyway.
+//
+// A read error leaves that app out of the cache (its next sighting is a first
+// sight — safe) and blocks the marks seed entirely, for the reason
+// seedRestartMarks and restartPass both give: a baseline with holes in it is
+// the thing that manufactures restarts.
+func restartSeed(ctx context.Context, reg *registry.Registry, store release.Store, dd string, cache map[[2]string]string) {
+	routes, err := reg.List()
+	if err != nil {
+		log.Printf("agent: restart baseline: list routes: %v (the first request may need a second try)", err)
+		return
+	}
+	_, readErrs := restartGenPass(ctx, routes, store, cache)
+	if len(readErrs) > 0 {
+		log.Printf("agent: restart baseline: %d apps unreadable: %v", len(readErrs), readErrs[0])
+		return
+	}
+	if err := seedRestartMarks(restartMarksPath(dd), cache); err != nil {
+		log.Printf("agent: seed restart marks: %v", err)
+	}
+}

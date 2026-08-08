@@ -160,6 +160,11 @@ type fakeBackend struct {
 	// target).
 	execVerFn func() string
 
+	// pidByHost, when a host is present, makes Start() return a pid-BEARING
+	// proc (pidProc) for it — modeling ExecBackend's childProc. Hosts absent
+	// from the map get the plain pid-less fakeProc, modeling unitProc.
+	pidByHost map[string]int
+
 	// Sidecar co-spawn. sidecarStaged is HasSidecar's answer (false by
 	// default, so every pre-co-spawn test doubles as the "host without a
 	// sidecar spawns none" case); sidecarErr injects spawn failures.
@@ -215,7 +220,7 @@ func (b *fakeBackend) Seed(_ context.Context, rt registry.Route) error {
 	return b.seedErr
 }
 
-func (b *fakeBackend) Start(context.Context, registry.Route) (Proc, string, error) {
+func (b *fakeBackend) Start(_ context.Context, rt registry.Route) (Proc, string, error) {
 	b.mu.Lock()
 	b.starts++
 	b.order = append(b.order, "start:instance")
@@ -224,6 +229,7 @@ func (b *fakeBackend) Start(context.Context, registry.Route) (Proc, string, erro
 	startErr := b.startErr
 	proc := &fakeProc{label: "instance", rec: b}
 	b.procs = append(b.procs, proc)
+	pid, hasPid := b.pidByHost[rt.Host]
 	b.mu.Unlock()
 	if startErr != nil {
 		return nil, "", startErr
@@ -235,8 +241,21 @@ func (b *fakeBackend) Start(context.Context, registry.Route) (Proc, string, erro
 	if fn != nil {
 		ver = fn()
 	}
+	if hasPid {
+		return &pidProc{fakeProc: proc, pid: pid}, ver, nil
+	}
 	return proc, ver, nil
 }
+
+// pidProc is fakeProc plus a pid — the shape ExecBackend's childProc has,
+// versus unitProc's pid-less one. AwakeExecPids distinguishes the two by
+// the optional Pid() interface, so the fakes must too.
+type pidProc struct {
+	*fakeProc
+	pid int
+}
+
+func (p *pidProc) Pid() int { return p.pid }
 
 func (b *fakeBackend) NextDue(context.Context, registry.Route) (int64, error) {
 	b.mu.Lock()
@@ -3102,5 +3121,256 @@ func TestSeedCreatedTheDB(t *testing.T) {
 				t.Fatalf("seedCreatedTheDB(%v) = %v, want %v — an inconclusive stat must never arm the removal of a database", tc.statErr, got, tc.want)
 			}
 		})
+	}
+}
+
+// --- Instance-socket mode normalization (issue #103) -------------------------
+
+// TestMain lets this test binary double as a fake instance app: Start execs
+// the live/<host> symlink, and stageServingLive points that symlink at the
+// test binary itself with ACTIVATOR_FAKE_APP=1 in the inherited environment
+// (childEnv strips only CARLOS_* vars, so it flows through to the child).
+// The shell-script recorders elsewhere in this file can't answer the health
+// probe — serving HTTP on a unix socket needs a real program, and the test
+// binary is the one program every `go test` run is guaranteed to have.
+func TestMain(m *testing.M) {
+	if os.Getenv("ACTIVATOR_FAKE_APP") == "1" {
+		fakeAppMain()
+		return
+	}
+	os.Exit(m.Run())
+}
+
+// fakeAppMain is the app half: bind the --socket, tighten it to 0600 — the
+// exact titogo habit that stranded the sibling router in issue #103 — and
+// serve 200s until killed (500s under ACTIVATOR_FAKE_APP_UNHEALTHY, the
+// never-becomes-healthy app).
+func fakeAppMain() {
+	var socket string
+	for i, a := range os.Args {
+		if a == "--socket" && i+1 < len(os.Args) {
+			socket = os.Args[i+1]
+		}
+	}
+	if socket == "" {
+		os.Exit(2)
+	}
+	ln, err := net.Listen("unix", socket)
+	if err != nil {
+		os.Exit(1)
+	}
+	if err := os.Chmod(socket, 0o600); err != nil {
+		os.Exit(1)
+	}
+	status := http.StatusOK
+	if os.Getenv("ACTIVATOR_FAKE_APP_UNHEALTHY") == "1" {
+		status = http.StatusInternalServerError
+	}
+	_ = http.Serve(ln, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(status)
+	}))
+}
+
+// stageServingLive points live/<host> at the test binary itself (see
+// TestMain) so Start spawns a child that actually binds and serves.
+func stageServingLive(t *testing.T, b *ExecBackend, host string) {
+	t.Helper()
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("ACTIVATOR_FAKE_APP", "1")
+	if err := os.MkdirAll(filepath.Join(b.OptDir, "live"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	os.Remove(b.liveLink(host))
+	if err := os.Symlink(self, b.liveLink(host)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestExecBackendStartNormalizesSocketMode pins the issue #103 contract: the
+// mode an instance socket carries after a successful wake is the PLATFORM's
+// (0660 — group members, i.e. enrolled carlos-sockets consumers, may dial),
+// never the app's own umask or chmod habit. The fake app deliberately
+// tightens its socket to 0600 after binding; Start must win.
+func TestExecBackendStartNormalizesSocketMode(t *testing.T) {
+	requireUnixSockets(t)
+	b := testExecBackend(t)
+	host := "mode.example.com"
+	stageServingLive(t, b, host)
+
+	rt := registry.Route{Host: host, Kind: "instance", Socket: tmpSock(t)}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	proc, _, err := b.Start(ctx, rt)
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer proc.Stop(context.Background())
+
+	fi, err := os.Stat(rt.Socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi.Mode().Perm() != 0o660 {
+		t.Fatalf("socket mode after healthy Start = %o, want 660 — an app's own chmod must not strand a sibling consumer", fi.Mode().Perm())
+	}
+}
+
+// TestExecBackendFailedWakeDoesNotNormalizeSocketMode pins the other half of
+// the contract: normalization happens only AFTER a successful health wait —
+// a wake that fails must leave the socket exactly as the app left it. The
+// fake app binds and tightens to 0600 but never answers healthily.
+func TestExecBackendFailedWakeDoesNotNormalizeSocketMode(t *testing.T) {
+	requireUnixSockets(t)
+	b := testExecBackend(t)
+	host := "unhealthy.example.com"
+	stageServingLive(t, b, host)
+	t.Setenv("ACTIVATOR_FAKE_APP_UNHEALTHY", "1")
+
+	old := spawnHealthTimeout
+	spawnHealthTimeout = 500 * time.Millisecond
+	defer func() { spawnHealthTimeout = old }()
+
+	rt := registry.Route{Host: host, Kind: "instance", Socket: tmpSock(t)}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if proc, _, err := b.Start(ctx, rt); err == nil {
+		defer proc.Stop(context.Background())
+		t.Fatal("Start succeeded for a never-healthy app")
+	}
+	fi, err := os.Stat(rt.Socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi.Mode().Perm() != 0o600 {
+		t.Fatalf("socket mode after failed wake = %o, want the app's own 600 — a failed wake must not widen anything", fi.Mode().Perm())
+	}
+}
+
+// TestExecBackendDoesNotNormalizeSquatterSocket pins the only-our-child
+// guard: a stray supervisor squatting the route's socket (the #17 advisory's
+// subject) can answer the health probe while the spawned child — which lost
+// the bind race and exited — cannot. Start must not widen the squatter's
+// socket. The squatter here holds its 200 until the child has verifiably
+// exited, making the race the guard closes deterministic.
+func TestExecBackendDoesNotNormalizeSquatterSocket(t *testing.T) {
+	requireUnixSockets(t)
+	b := testExecBackend(t)
+	host := "squatted.example.com"
+	marker := filepath.Join(t.TempDir(), "child-ran")
+	// The child: proof-of-life marker, then immediate exit — the shape of a
+	// child that could not bind.
+	script := "#!/bin/sh\ntouch '" + marker + "'\nexit 0\n"
+	vdir := filepath.Join(b.OptDir, "versions", "v1")
+	if err := os.MkdirAll(vdir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	bin := filepath.Join(vdir, "app")
+	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(b.OptDir, "live"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(bin, b.liveLink(host)); err != nil {
+		t.Fatal(err)
+	}
+
+	sock := tmpSock(t)
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	if err := os.Chmod(sock, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		// Answer only once the child is provably dead: marker written, plus
+		// a grace for the exit itself to be reaped.
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			if _, err := os.Stat(marker); err == nil {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		time.Sleep(300 * time.Millisecond)
+		w.WriteHeader(http.StatusOK)
+	})}
+	go srv.Serve(ln)
+	defer srv.Close()
+
+	rt := registry.Route{Host: host, Kind: "instance", Socket: sock}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	proc, _, err := b.Start(ctx, rt)
+	if err != nil {
+		t.Fatalf("Start: %v (the squatter answers healthily; the wake itself succeeds)", err)
+	}
+	defer proc.Stop(context.Background())
+
+	fi, err := os.Stat(rt.Socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi.Mode().Perm() != 0o600 {
+		t.Fatalf("squatter socket mode after Start = %o, want its own 600 — a socket our child did not bind is never ours to widen", fi.Mode().Perm())
+	}
+}
+
+// AwakeExecPids is the metrics sampler's seam (issue #118): the host→pid map
+// of awake exec children. Pid-less procs (unit-backed tenants — they report
+// via their own unit cgroup), dead children, and stopping entries must all
+// be excluded — a pid the sampler reads must belong to a process the
+// activator still vouches for.
+func TestAwakeExecPids(t *testing.T) {
+	a, b, _, _ := testActivator(t, time.Hour)
+	b.pidByHost = map[string]int{
+		"one.example.com":   4242,
+		"three.example.com": 4343,
+	}
+
+	if got := a.AwakeExecPids(); got != nil {
+		t.Fatalf("nothing awake: got %v, want nil", got)
+	}
+
+	for _, host := range []string{"one.example.com", "two.example.com", "three.example.com"} {
+		release, err := a.beginRequest(context.Background(), testRoute(host))
+		if err != nil {
+			t.Fatalf("beginRequest %s: %v", host, err)
+		}
+		release()
+	}
+
+	// two (pid-less, modeling a unit tenant) is excluded; one and three report.
+	got := a.AwakeExecPids()
+	if len(got) != 2 || got["one.example.com"] != 4242 || got["three.example.com"] != 4343 {
+		t.Fatalf("got %v, want one=4242 three=4343 only", got)
+	}
+
+	// A stopping entry is excluded the moment it flips, not once the stop
+	// finishes: hold three's stop open on its gate and look while it drains.
+	pThree := b.procs[2]
+	pThree.mu.Lock()
+	pThree.stopGate = make(chan struct{})
+	pThree.mu.Unlock()
+	if !a.Bounce("three.example.com") {
+		t.Fatal("Bounce three: not awake?")
+	}
+	if got := a.AwakeExecPids(); len(got) != 1 || got["one.example.com"] != 4242 {
+		t.Fatalf("with three stopping: got %v, want one=4242 only", got)
+	}
+	close(pThree.stopGate)
+
+	// A dead-but-unreaped child is excluded even before a sweep notices it.
+	pOne := b.procs[0]
+	pOne.mu.Lock()
+	pOne.dead = true
+	pOne.mu.Unlock()
+	if got := a.AwakeExecPids(); got != nil {
+		t.Fatalf("with one dead: got %v, want nil", got)
 	}
 }

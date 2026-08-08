@@ -2,6 +2,7 @@ package registry
 
 import (
 	"errors"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
@@ -475,18 +476,26 @@ func TestFingerprintStableWithoutFleetRoutes(t *testing.T) {
 			t.Fatalf("fingerprint flapped with no writes at all: %q then %q", first, again)
 		}
 	}
-	// The scoping claim itself, pinned: with no fleet-placed route in the
-	// table the projection must be the EMPTY string — the fingerprint's last
-	// component, hence a trailing ':'. Nothing else notices if that WHERE
-	// clause ever widens (dropping the filter, or matching a bare region code
-	// like the "eu" rows above), and a widened projection would put every
-	// ordinary route write into a values list — turning any route edit on a
-	// non-fleet box into a fingerprint change it does not need, and putting
-	// hostnames' worth of text through a 2s poll for nothing.
-	if !strings.HasSuffix(first, ":") {
-		t.Fatalf("fingerprint = %q, want an empty final component (trailing ':') when no route is fleet-placed — the projection's WHERE has widened beyond fleet rows", first)
+	// The boundedness claim itself, pinned. This assertion used to read
+	// "the placement projection is empty, hence a trailing ':'", because the
+	// fingerprint was a concatenation whose last component was a
+	// GROUP_CONCAT of fleet-placed rows — a WHERE clause that ever widened
+	// would have put hostnames' worth of text through a 2s poll. The merge
+	// with main replaced that concatenation with a sha256 over every
+	// reload-relevant column (registry.go's Fingerprint), which closes the
+	// same hole structurally rather than by scoping: the result is
+	// "<route count>:<64 hex>" no matter how many routes are fleet-placed,
+	// so no projection can grow and the poll's payload is fixed-size
+	// forever. That is what is pinned here now.
+	if !fingerprintShape.MatchString(first) {
+		t.Fatalf("fingerprint = %q, want the fixed-size %q shape — a poll payload that grows with the route table is the thing this test exists to catch", first, fingerprintShape)
 	}
 }
+
+// fingerprintShape is Fingerprint's whole contract as a string: a route
+// count, a colon, and a sha256 in hex. Nothing about it varies with how many
+// routes, fleets or fleet boxes the registry holds.
+var fingerprintShape = regexp.MustCompile(`^[0-9]+:[0-9a-f]{64}$`)
 
 // The other half of the stability question, and the one that actually
 // exercises the concat: with fleet-placed routes present the projection is

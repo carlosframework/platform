@@ -109,7 +109,10 @@ func TestLandingPrefersNameSegment(t *testing.T) {
 	if !strings.Contains(body, `href="/a/amadan/"`) {
 		t.Errorf("nav links should use the name segment")
 	}
-	if !strings.Contains(body, `action="/a/`+sqid+`/`) {
+	// The account is empty, so its delete form (the only sqid-posting form
+	// left, now that settings owns it) lives on /settings, not the home page.
+	_, _, settings := get(t, c, fx.ts.URL+"/a/amadan/settings")
+	if !strings.Contains(settings, `action="/a/`+sqid+`/`) {
 		t.Errorf("form actions must stay on the sqid path")
 	}
 }
@@ -311,7 +314,7 @@ func TestInviteAcceptCreatesMembership(t *testing.T) {
 
 	st, loc, _ := postForm(t, owner, fx.u("/invite"),
 		url.Values{"csrf": {csrf}, "address": {"sam@keymail.dev"}})
-	if st != http.StatusSeeOther || loc != fx.path("/") {
+	if st != http.StatusSeeOther || loc != fx.path("/team") {
 		t.Fatalf("invite = %d -> %q", st, loc)
 	}
 	pending, _ := fx.st.PendingInvites(OpsAccountID)
@@ -641,12 +644,12 @@ func TestAuditIsScopedToTheAccount(t *testing.T) {
 
 	// And through the page, which is where the leak would actually be seen.
 	c := signInPaul(t, fx)
-	_, _, body := get(t, c, fx.u("/apps/kass"))
+	_, _, body := get(t, c, fx.u("/apps/kass/activity"))
 	if !strings.Contains(body, "promoted v1 to stable") {
-		t.Error("the account's own activity is missing from its app page")
+		t.Error("the account's own activity is missing from its activity tab")
 	}
 	if strings.Contains(body, "sam@keymail.dev") || strings.Contains(body, "promoted v9 to stable") {
-		t.Errorf("another account's activity leaked onto this app page:\n%s", body)
+		t.Errorf("another account's activity leaked onto its activity tab:\n%s", body)
 	}
 }
 
@@ -655,7 +658,10 @@ func TestAuditIsScopedToTheAccount(t *testing.T) {
 // account's keys while every host reads another's. "Promoted v2 to stable"
 // flashes green and nothing deploys, forever, with no error anywhere.
 //
-// So the app page says so, and names the command that fixes it.
+// So the app page says so, and points at the fix: the overview and releases
+// tabs both link to Settings, which is where the repair itself now lives
+// (appsettings.go) — a button when the signed-in owner can reach the target
+// account, the operator command as a fallback when they cannot.
 func TestAppPageWarnsWhenAccountsDisagree(t *testing.T) {
 	fx := newConsoleFixture(t)
 	c := signInPaul(t, fx)
@@ -689,8 +695,30 @@ func TestAppPageWarnsWhenAccountsDisagree(t *testing.T) {
 	if !strings.Contains(body, "not deploying") {
 		t.Errorf("no warning on a half-migrated app:\n%s", body)
 	}
-	if !strings.Contains(body, "console migrate-app -app kass -to "+sqid) {
-		t.Errorf("the warning does not name the command that fixes it:\n%s", body)
+	if !strings.Contains(body, `/apps/kass/settings"`) {
+		t.Errorf("the warning does not link to the Settings tab, where the fix now lives:\n%s", body)
+	}
+
+	// The promote/rollback/canary forms live on the releases tab, not the
+	// overview — a deep link there must not promote blind. Same warning,
+	// same fix, on the page that actually hosts the mutations.
+	_, _, body = get(t, c, fx.u("/apps/kass/releases"))
+	if !strings.Contains(body, "not deploying") {
+		t.Errorf("no warning on the releases tab of a half-migrated app:\n%s", body)
+	}
+	if !strings.Contains(body, `/apps/kass/settings"`) {
+		t.Errorf("the releases tab warning does not link to the Settings tab, where the fix now lives:\n%s", body)
+	}
+
+	// Settings itself holds the actual repair. paul owns the target account
+	// here (CreateAccount above makes its creator the owner), so he can reach
+	// it — the button, not the operator-command fallback, is what he's owed.
+	_, _, body = get(t, c, fx.u("/apps/kass/settings"))
+	if !strings.Contains(body, "Move to "+sqid) {
+		t.Errorf("Settings does not offer the move-to-target button for an owner who can reach it:\n%s", body)
+	}
+	if !strings.Contains(body, `action="`+fx.path("/apps/kass/move")+`"`) {
+		t.Errorf("Settings' move button does not post to the move endpoint:\n%s", body)
 	}
 }
 
@@ -759,5 +787,32 @@ func TestSameAppNameInTwoAccounts(t *testing.T) {
 		if !found {
 			t.Errorf("account %d has no blog: %v", acct, apps)
 		}
+	}
+}
+
+// The account nav grows Apps · Team · Settings, account-scoped and marking
+// whichever section the page sits in, and the signed-in address becomes the
+// door to personal settings (registered later this branch).
+func TestAccountNavHasSections(t *testing.T) {
+	fx := newConsoleFixture(t)
+	c := signInPaul(t, fx)
+	_, home, _ := get(t, c, fx.ts.URL+"/")
+	nav := strings.TrimSuffix(home, "/")
+	_, _, body := get(t, c, fx.ts.URL+home)
+	h := header(t, body)
+	for _, want := range []string{
+		`href="` + nav + `/"`, `href="` + nav + `/team"`, `href="` + nav + `/settings"`,
+		`href="/settings"`, // the address is the door to personal settings
+	} {
+		if !strings.Contains(h, want) {
+			t.Fatalf("header missing %q in:\n%s", want, h)
+		}
+	}
+	if strings.Count(h, `aria-current="page"`) != 1 {
+		t.Fatalf("want exactly one active nav section on the apps page, got:\n%s", h)
+	}
+	_, _, team := get(t, c, fx.ts.URL+nav+"/team")
+	if !strings.Contains(header(t, team), `/team" aria-current="page"`) {
+		t.Fatal("team page does not mark Team active")
 	}
 }

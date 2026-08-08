@@ -210,6 +210,8 @@ func (s *Server) handleAPICreateApp(w http.ResponseWriter, r *http.Request) {
 	case claimInvalid:
 		jsonError(w, http.StatusBadRequest,
 			"invalid app name — lowercase letters, digits, and dashes, starting with a letter")
+	case claimReserved:
+		jsonError(w, http.StatusConflict, "that name is reserved")
 	case claimTaken:
 		jsonError(w, http.StatusConflict, "that name is taken")
 	case claimCheckFailed, claimCreateFailed:
@@ -231,6 +233,10 @@ func (s *Server) handleAPICreateApp(w http.ResponseWriter, r *http.Request) {
 			"url":       s.cfg.Origin + "/a/" + url.PathEscape(acct.Sqid) + "/apps/" + url.PathEscape(name),
 			"placement": placed,
 		})
+	default:
+		// Any future claimOutcome lands here rather than silently 200ing
+		// with an empty body — see the reserved-name finding this guards.
+		jsonError(w, http.StatusInternalServerError, "could not create the app — try again")
 	}
 }
 
@@ -393,13 +399,48 @@ func (s *Server) handleAPIPromote(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if res.NoOp {
-		writeJSON(w, http.StatusOK, map[string]any{"result": "noop"})
+		// held on the no-op too, and this is not decoration: re-running the
+		// same deploy (a CI retry, a repeated `carlos deploy`) against a
+		// production app whose beta head is mid-bake is a NO-OP THAT IS STILL
+		// HELD. A no-op answer without the field decodes as held:false and
+		// sends the client off to watch for an adopt that is a day away —
+		// exactly the false failure this field exists to prevent. Nothing is
+		// announced here (no bump): the pointer did not move.
+		writeJSON(w, http.StatusOK, map[string]any{
+			"result": "noop", "held": s.channelHeld(ctx, acct.Sqid, app, channel),
+		})
 		return
 	}
 	s.audit(acct, app, addr, "promote", "promoted "+version+" to "+channel+" (cli)")
+	s.bumpSerial(ctx)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"result": "promoted", "from": res.From, "to": res.To, "noop": false,
+		"held": s.channelHeld(ctx, acct.Sqid, app, channel),
 	})
+}
+
+// channelHeld answers the CLI's next question without a second round trip: is
+// what this channel now carries actually going to be adopted, or is it waiting
+// out a bake window? Two conditions, exactly as the browser door's flash
+// computes them (handlePromote, server.go): the CHANNEL has a window at all,
+// and the APP has declared production — a non-production app's boxes adopt a
+// held channel immediately, so a hold claim would be a lie.
+//
+// Only beta can be both on the promote door: canary/* and edge have
+// zero-length windows, and stable never reaches it (the rung gate 403s it).
+// An UNREADABLE flag reports held, matching what the boxes will actually do —
+// the adopt path fails TOWARD baking (spec §4), so reporting "not held" there
+// would be the one wrong answer.
+func (s *Server) channelHeld(ctx context.Context, acct, app, channel string) bool {
+	if release.HoldFor(release.DefaultHolds, channel) == 0 {
+		return false
+	}
+	flag, err := release.GetProduction(ctx, s.cfg.Releases, s.cfg.ReleasePub, acct, app)
+	if err != nil {
+		log.Printf("console: api promote production flag %s: %v", app, err)
+		return true
+	}
+	return flag != nil && flag.Production
 }
 
 // handleAPIRollback answers `carlos rollback`: the CLI's write door onto the
@@ -471,7 +512,94 @@ func (s *Server) handleAPIRollback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.audit(acct, app, addr, "rollback", "rolled back "+channel+" to "+target+" (cli)")
+	s.bumpSerial(ctx)
 	writeJSON(w, http.StatusOK, map[string]string{"result": "rolled back"})
+}
+
+// handleAPIRestart answers `carlos restart`: touch the app's restart
+// generation, then bump the serial so every box serving it cycles that app's
+// processes within seconds (issue #113). No version moves, no config is
+// written, no bake window applies — this is the member-facing way to cycle a
+// wedged instance, which until now meant a box login the platform's own design
+// rule forbids ("every carlos command works for a user with zero infra
+// access").
+//
+// The BUMP is the delivery mechanism, not decoration. Boxes do not poll
+// restart generations: the agent's existing 2s serial poll is what makes it
+// look, exactly as with a promote or a config write (internal/host/restart.go).
+// A touch that landed without a bump would still converge — on the hourly root
+// pass, up to an hour later — which is the floor, not the promise this door
+// makes.
+//
+// The doors, in order, and why this order — handleAPITrashApp's exactly:
+//
+//	token           — cliUser's one 401, before any name is resolved.
+//	account+app 404 — apiAccountApp: an unknown account, someone else's
+//	                  account and an app that isn't there are one answer, so
+//	                  probing this door teaches a stranger nothing. It also
+//	                  means a TRASHED app cannot be restarted: the live-apps
+//	                  lookup simply doesn't answer for it.
+//	rate limit      — the shared `write` budget, keyed on the ADDRESS like
+//	                  promote's: a budget belongs to the person, not the
+//	                  terminal. This door needs it more than most — its whole
+//	                  effect is to make processes stop and start, so an
+//	                  unbudgeted one would be a restart loop anyone with a
+//	                  token could aim at their own app.
+//	Releases nil    — 503. The request IS a bucket object; a console with no
+//	                  bucket has nowhere to put it and must not answer
+//	                  "requested".
+//	touch + bump    — the object, then the announcement, in that order (a bump
+//	                  for a request that failed to land would wake the fleet
+//	                  for nothing).
+//
+// Audited, unlike a read: this stops and starts customer processes, which
+// anyone reading audit rows must be able to see.
+//
+// No body is read. There is nothing to say beyond the app already named in the
+// path — there is no restart "options" — and a bearer request carries no
+// cookie for a cross-site form to forge.
+//
+// No per-host scoping. The generation is per APP, so every box serving it
+// cycles its own routes for that app; a -host flag would need a per-host
+// object and a way to say what happens to the hosts it doesn't name, and
+// "restart my app" is the request people actually have. Boxes skip their
+// hibernating routes on their own (internal/host/restart.go) — nothing here
+// wakes anything.
+func (s *Server) handleAPIRestart(w http.ResponseWriter, r *http.Request) {
+	addr, acct, app, ok := s.apiAccountApp(w, r)
+	if !ok {
+		return
+	}
+	if !s.cli.write.allow(addr, time.Now()) {
+		jsonError(w, http.StatusTooManyRequests, "too many requests — wait a minute and try again")
+		return
+	}
+	if s.cfg.Releases == nil {
+		jsonError(w, http.StatusServiceUnavailable,
+			"no deployment bucket on this host — this console cannot request a restart")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+	if err := release.TouchRestartGen(ctx, s.cfg.Releases, acct.Sqid, app); err != nil {
+		// Logged, not returned: a store error carries bucket names, endpoints
+		// and request ids. The caller gets the fixed sentence every other
+		// bucket failure here gets, and a retry is safe — the touch is
+		// idempotent in the only sense that matters (one more request, one
+		// more cycle).
+		log.Printf("console: api restart %s/%s: %v", acct.Sqid, app, err)
+		jsonError(w, http.StatusBadGateway, "could not request the restart — nothing was cycled; try again")
+		return
+	}
+	s.audit(acct, app, addr, "restart", "requested a restart (cli)")
+	// The request is in the bucket; this is what makes boxes LOOK at it — they
+	// read restart generations only when the serial moves. The difference
+	// between "seconds" and "up to an hour" for the one verb people type when
+	// something is stuck.
+	s.bumpSerial(ctx)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"requested": true, "account": acct.Sqid, "app": app,
+	})
 }
 
 // ---- trash and restore ------------------------------------------------------
@@ -596,6 +724,12 @@ func (s *Server) handleAPITrashApp(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.audit(acct, app, addr, "trash", "moved "+app+" to the trash (cli)")
+	// Box-consumed (carlos-deploy §3), symmetric with the restore door below:
+	// the trash marker is what stops instance minting and drops the app's
+	// routes (provision/reconcile.go, domains/reconcile.go). Without the bump
+	// a trash through this door sits invisible to the fleet until the hourly
+	// floor comes round, while restore already announces in seconds.
+	s.bumpSerial(ctx)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"result":           "trashed",
 		"restorable_until": deletedAt.Add(release.TrashCooloff).UTC().Format(time.RFC3339),
@@ -648,6 +782,12 @@ func (s *Server) handleAPIRestoreApp(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.audit(acct, app, addr, "restore", "restored "+app+" from the trash (cli)")
+	// Box-consumed (carlos-deploy §3), same as the web door (handleRestoreApp,
+	// ownership.go): removing the trash marker re-enables instance minting for
+	// this app, and minting from records is leg 1 of the fast pass's reconcile.
+	// Without the bump a restore through this door is invisible to the fleet
+	// until the hourly floor comes round.
+	s.bumpSerial(ctx)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"result": "restored",
 		"note": app + " is restored with its releases and channels intact, and with NO routes:" +
@@ -680,6 +820,15 @@ const (
 	apiShipMaxPartsStatic = 1
 	apiShipMaxPartsBinary = 8
 )
+
+// apiShipMetaMaxBytes bounds the "meta" part's own JSON — separately from
+// apiShipMaxBytes, which bounds the whole request (meta plus every
+// artifact). release.MaxNotesLen is the biggest single field meta carries;
+// the extra 8KiB is headroom for everything else in the same object
+// (version, kind, label, and a capability block). Still tiny next to
+// apiShipMaxBytes, and still read inside the same semaphore-bounded
+// handler, so this is a decode-shape bound, not a new resource exposure.
+const apiShipMetaMaxBytes = release.MaxNotesLen + 8<<10
 
 // targetRe validates a binary artifact's part NAME before it is used to
 // build a bucket key: release.ArtifactKey joins it straight into the object
@@ -889,6 +1038,13 @@ func (s *Server) handleAPIShip(w http.ResponseWriter, r *http.Request) {
 	var meta struct {
 		Version string `json:"version"`
 		Kind    string `json:"kind"`
+		// Label and Notes are the human half of a manifest (release
+		// versioning spec): a table-cell summary and a changelog fragment,
+		// both optional and both metadata rather than content — a re-ship of
+		// the same bytes tolerates a different value for either, the same
+		// way it already tolerates a different BuiltAt.
+		Label string `json:"label,omitempty"`
+		Notes string `json:"notes,omitempty"`
 		// Capabilities is the app's declaration (internal/caps), ADDITIVE:
 		// absent from every request a CLI shipped before this field existed,
 		// and absent from every request that does not pass -capabilities. It
@@ -897,19 +1053,57 @@ func (s *Server) handleAPIShip(w http.ResponseWriter, r *http.Request) {
 		// specific, actionable thing to be told.
 		Capabilities json.RawMessage `json:"capabilities,omitempty"`
 	}
-	// The 8KiB limit stands unchanged: a capability block is a few hundred
-	// bytes, and the CLI sends the canonical re-marshal, not a file verbatim.
-	if err := json.NewDecoder(io.LimitReader(first, 8<<10)).Decode(&meta); err != nil {
+	// The budget is release.MaxNotesLen — the biggest single field the meta
+	// part now carries — plus 8KiB of headroom for everything else in it:
+	// version, kind, label, and a capability block (a few hundred bytes, the
+	// CLI's canonical re-marshal rather than a file verbatim). Before Notes
+	// existed this reader was a flat 8KiB; capping it at that today would
+	// truncate notes anywhere above ~8KiB mid-JSON, so a caller within
+	// release.MaxNotesLen would meet "malformed meta part" instead of the
+	// notes-specific refusal below.
+	if err := json.NewDecoder(io.LimitReader(first, apiShipMetaMaxBytes)).Decode(&meta); err != nil {
 		jsonError(w, http.StatusBadRequest, "malformed meta part")
-		return
-	}
-	ver := strings.TrimSpace(meta.Version)
-	if !release.ValidVersion(ver) || ver == "dev" {
-		jsonError(w, http.StatusBadRequest, "invalid version")
 		return
 	}
 	if meta.Kind != "binary" && meta.Kind != "static" {
 		jsonError(w, http.StatusBadRequest, `invalid kind (want "binary" or "static")`)
+		return
+	}
+	// Checked before the version is minted or validated: NextIteration below
+	// lists the app's whole releases prefix, and a label/notes refusal should
+	// not pay for that bucket round trip first.
+	if err := release.ValidateLabelNotes(meta.Label, meta.Notes); err != nil {
+		jsonError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	ver := strings.TrimSpace(meta.Version)
+	if ver == "" {
+		// Mint from the app's version target (release versioning spec): no
+		// target, no mint — and the refusal names the fix. This runs inside
+		// the ship semaphore acquired above, which is what makes allocation
+		// race-free on one console.
+		vt, _, err := release.GetTarget(r.Context(), s.cfg.Releases, acct.Sqid, app)
+		if err != nil {
+			jsonError(w, http.StatusBadGateway, "could not read the version target")
+			return
+		}
+		if vt == nil {
+			jsonError(w, http.StatusBadRequest,
+				"no version given and no version target set — pass -version, or set a target with `carlos version target`")
+			return
+		}
+		t, ok := release.ParseSemVer(vt.Target)
+		if !ok {
+			jsonError(w, http.StatusConflict, "the stored version target "+vt.Target+" is not a semver — set it again")
+			return
+		}
+		ver, err = release.NextIteration(r.Context(), s.cfg.Releases, acct.Sqid, app, t)
+		if err != nil {
+			jsonError(w, http.StatusBadGateway, "could not allocate the next iteration")
+			return
+		}
+	} else if !release.ValidVersion(ver) || ver == "dev" {
+		jsonError(w, http.StatusBadRequest, "invalid version")
 		return
 	}
 	// Decoded and validated HERE — before a single artifact part is read, let
@@ -1011,6 +1205,8 @@ func (s *Server) handleAPIShip(w http.ResponseWriter, r *http.Request) {
 		BuiltAt:      time.Now().UTC().Format(time.RFC3339),
 		Artifacts:    artifacts,
 		Capabilities: declared, // nil when the meta part carried no key
+		Label:        meta.Label,
+		Notes:        meta.Notes,
 	}
 	// Longer than the other CLI doors' 15-20s: this one moves real bytes —
 	// up to apiShipMaxBytes of them — into the bucket, not a handful of
@@ -1029,6 +1225,12 @@ func (s *Server) handleAPIShip(w http.ResponseWriter, r *http.Request) {
 	// ARTIFACTS here first — content, not metadata — is what makes
 	// re-shipping the exact same bytes twice actually succeed instead of
 	// permanently wedging on its own BuiltAt.
+	// Label and Notes are checked NOWHERE below this point — deliberately.
+	// They are metadata about a version, not content, the same tolerance
+	// BuiltAt already gets: a re-ship of an existing version with a
+	// DIFFERENT label or notes still succeeds through the short-circuit
+	// below. The STORED manifest keeps its ORIGINAL label/notes — nothing
+	// is written on this path, so a later ship can never rewrite them.
 	if existing, gerr := release.GetManifest(ctx, s.cfg.Releases, acct.Sqid, app, ver); gerr == nil {
 		if !shipArtifactsMatch(existing.Artifacts, artifacts) {
 			jsonError(w, http.StatusConflict,

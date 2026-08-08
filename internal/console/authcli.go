@@ -205,7 +205,10 @@ func (s *Server) registerCLIRoutes() {
 	s.mux.HandleFunc("POST /auth/cli/poll", s.handleCLIPoll)
 	s.mux.HandleFunc("GET /auth/cli", s.handleCLIApprovePage)
 	s.mux.HandleFunc("POST /auth/cli/approve", s.handleCLIApprove)
-	s.mux.HandleFunc("GET /auth/cli/tokens", s.handleCLITokens)
+	s.mux.HandleFunc("GET /settings", s.handleCLITokens)
+	s.mux.HandleFunc("GET /auth/cli/tokens", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "/settings", http.StatusSeeOther)
+	})
 	s.mux.HandleFunc("POST /auth/cli/tokens/revoke", s.handleCLITokenRevoke)
 	s.mux.HandleFunc("GET /auth/cli/whoami", s.handleCLIWhoami)
 	s.mux.HandleFunc("POST /auth/cli/revoke", s.handleCLIRevoke)
@@ -222,6 +225,20 @@ func (s *Server) registerCLIRoutes() {
 	s.mux.HandleFunc("POST /api/cli/apps/{account}/{app}/promote", s.handleAPIPromote)
 	s.mux.HandleFunc("POST /api/cli/apps/{account}/{app}/rollback", s.handleAPIRollback)
 	s.mux.HandleFunc("POST /api/cli/apps/{account}/{app}/releases", s.handleAPIShip)
+	// `carlos restart` (issue #113): a member's "cycle this app's processes"
+	// with no version and no config to push — the same write-door class as
+	// promote and rollback, and the only one whose subject is a running
+	// process rather than a pointer.
+	s.mux.HandleFunc("POST /api/cli/apps/{account}/{app}/restart", s.handleAPIRestart)
+	// The version-target, tags and releases-list API (apiversion.go,
+	// release versioning spec 2026-08-08). GET .../releases coexists with
+	// the POST above on the SAME path — a distinct method route, not a
+	// collision — for `carlos releases` to read what `carlos ship` writes.
+	s.mux.HandleFunc("GET /api/cli/apps/{account}/{app}/version-target", s.handleAPIVersionTargetGet)
+	s.mux.HandleFunc("PUT /api/cli/apps/{account}/{app}/version-target", s.handleAPIVersionTargetSet)
+	s.mux.HandleFunc("GET /api/cli/apps/{account}/{app}/tags", s.handleAPITagsList)
+	s.mux.HandleFunc("GET /api/cli/apps/{account}/{app}/tags/{version}", s.handleAPITagGet)
+	s.mux.HandleFunc("GET /api/cli/apps/{account}/{app}/releases", s.handleAPIReleasesList)
 	// Trash and restore (apicli.go). Delete resolves through the LIVE-apps
 	// door and restore through the trashed-apps one, so each verb answers
 	// only for an app in the state it can act on — and both give a stranger
@@ -244,6 +261,10 @@ func (s *Server) registerCLIRoutes() {
 	// registration order, and it deliberately sits under a DIFFERENT
 	// prefix from instances/{host} so a host can never be mistaken for the
 	// mint verb.
+	// `instances-manifest` is the member-facing half of `carlos instances
+	// enable` (issue #66): a literal sibling of instances/, never under it,
+	// so a host named "instances-manifest" could still never reach it.
+	s.mux.HandleFunc("PUT /api/cli/apps/{account}/{app}/instances-manifest", s.handleAPIInstanceEnable)
 	s.mux.HandleFunc("GET /api/cli/apps/{account}/{app}/instances", s.handleAPIInstanceList)
 	s.mux.HandleFunc("POST /api/cli/apps/{account}/{app}/instances", s.handleAPIInstanceCreate)
 	s.mux.HandleFunc("GET /api/cli/apps/{account}/{app}/instances/{host}", s.handleAPIInstanceGet)
@@ -537,7 +558,7 @@ func (s *Server) notifyCLIIssued(address, rawToken string) {
 			fmt.Sprint(int(CLITokenTTL/(24*time.Hour)))+" days.\n\n"+
 			"If that was you running `carlos auth login`, nothing to do.\n\n"+
 			"If it was NOT you — if you clicked a link somebody sent you — revoke it now:\n\n"+
-			s.cfg.Origin+"/auth/cli/tokens\n"); err != nil {
+			s.cfg.Origin+"/settings\n"); err != nil {
 		log.Printf("console: could not notify %s of a CLI token issue: %v", address, err)
 	}
 }
@@ -705,10 +726,10 @@ func (s *Server) handleCLITokens(w http.ResponseWriter, r *http.Request) {
 		s.renderMessage(w, r, http.StatusInternalServerError, "Error", "Could not read your terminals. Please try again.")
 		return
 	}
-	p := cliPage{page: page{Title: "Command-line access", Address: addr, CSRF: raw},
+	p := cliPage{page: page{Title: "Your settings", Address: addr, CSRF: raw},
 		Tokens: toks, Console: s.cfg.Origin, Days: int(CLITokenTTL / (24 * time.Hour))}
 	p.Flash, p.FlashErr = s.takeFlash(w, r)
-	s.renderCLI(w, http.StatusOK, "cli_tokens", p)
+	s.renderCLI(w, http.StatusOK, "settings", p)
 }
 
 func (s *Server) handleCLITokenRevoke(w http.ResponseWriter, r *http.Request) {
@@ -735,7 +756,7 @@ func (s *Server) handleCLITokenRevoke(w http.ResponseWriter, r *http.Request) {
 	} else {
 		s.setFlash(w, "ok", "Revoked — that terminal can no longer act as you.")
 	}
-	http.Redirect(w, r, "/auth/cli/tokens", http.StatusSeeOther)
+	http.Redirect(w, r, "/settings", http.StatusSeeOther)
 }
 
 // handleCLIWhoami answers `carlos auth whoami`: who this token speaks as, and

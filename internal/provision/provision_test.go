@@ -383,3 +383,43 @@ func TestDefaults(t *testing.T) {
 		t.Errorf("DefaultDBPath(%q, %q) = %q, want /data/h.db", "/data/", "h", got)
 	}
 }
+
+// TestPutManifestIfMatch pins the guarded write's two properties: etag ""
+// is CREATE-ONLY (a manifest landing between a caller's read-nothing and
+// its write surfaces as the conflict it is, never an overwrite), and a
+// stale etag — the caller's read racing somebody else's update — is refused
+// the same way. This is what makes the console enable door's domain check
+// honest: PutManifest's upsert re-reads inside and the last writer wins,
+// which is exactly the wrong property when the write was authorized by
+// what the FIRST read said.
+func TestPutManifestIfMatch(t *testing.T) {
+	ctx := context.Background()
+	s := release.NewDirStore(t.TempDir())
+	m := Manifest{Schema: 1, App: "tito", Domain: "go.tito.io"}
+
+	if err := PutManifestIfMatch(ctx, s, "bad", "tito", m, ""); err != nil {
+		t.Fatalf("create-only put: %v", err)
+	}
+	if err := PutManifestIfMatch(ctx, s, "bad", "tito", m, ""); !errors.Is(err, release.ErrCASConflict) {
+		t.Fatalf("second create-only put: err = %v, want ErrCASConflict", err)
+	}
+
+	got, etag, err := GetManifestETag(ctx, s, "bad", "tito")
+	if err != nil || etag == "" {
+		t.Fatalf("GetManifestETag: %+v %q %v, want a manifest with an etag", got, etag, err)
+	}
+	got.Channel = "beta"
+	if err := PutManifestIfMatch(ctx, s, "bad", "tito", *got, etag); err != nil {
+		t.Fatalf("guarded update: %v", err)
+	}
+	// The first read's etag is now stale; a write still guarded by it must
+	// lose, not overwrite the update that beat it.
+	got.Channel = "edge"
+	if err := PutManifestIfMatch(ctx, s, "bad", "tito", *got, etag); !errors.Is(err, release.ErrCASConflict) {
+		t.Fatalf("stale-etag put: err = %v, want ErrCASConflict", err)
+	}
+	final, err := GetManifest(ctx, s, "bad", "tito")
+	if err != nil || final.Channel != "beta" {
+		t.Fatalf("manifest after stale write = %+v %v, want the guarded update's beta", final, err)
+	}
+}

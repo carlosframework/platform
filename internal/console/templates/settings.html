@@ -1,8 +1,13 @@
-{{define "cli_tokens"}}{{template "top" .}}
-<h1>Command-line access</h1>
+{{define "settings"}}{{template "top" .}}
 {{if .Flash}}<p class="banner">{{.Flash}}</p>{{end}}
-{{if .FlashErr}}<p class="error">{{.FlashErr}}</p>{{end}}
-<p class="lede">Every terminal that can act as {{.Address}}.</p>
+{{if .FlashErr}}<p class="banner error">{{.FlashErr}}</p>{{end}}
+<div class="pagehead">
+  <p class="eyebrow">{{.Address}}</p>
+  <h1>Your settings</h1>
+  <p class="lede">Yours across every account — not any one account's.</p>
+</div>
+<h2>Command-line access</h2>
+<p class="small">Every terminal that can act as {{.Address}}.</p>
 {{if .Tokens}}
 <div class="tablewrap">
 <table>
@@ -18,7 +23,7 @@
       <form method="post" action="/auth/cli/tokens/revoke">
         <input type="hidden" name="csrf" value="{{$.CSRF}}">
         <input type="hidden" name="id" value="{{.ID}}">
-        <button class="linkish" type="submit">Revoke</button>
+        <button class="linkish danger" type="submit">Revoke</button>
       </form>
     </td>
   </tr>

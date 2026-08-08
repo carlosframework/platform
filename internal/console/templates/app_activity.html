@@ -1,0 +1,18 @@
+{{define "app_activity"}}{{template "top" .}}
+{{if .Flash}}<p class="banner">{{.Flash}}</p>{{end}}
+{{if .FlashErr}}<p class="banner error">{{.FlashErr}}</p>{{end}}
+{{template "appnav" .}}
+
+<h2>Activity</h2>
+{{if .Events}}
+<div class="tablewrap">
+<table>
+  <tr><th>When</th><th>Who</th><th>What</th></tr>
+  {{range .Events}}
+  <tr><td>{{fmtTime .CreatedAt}}</td><td>{{.Address}}</td><td>{{.Detail}}</td></tr>
+  {{end}}
+</table>
+</div>
+{{else}}<p class="small">Nothing yet — promotes, rollbacks and canaries made in this console will show here.</p>{{end}}
+<p class="small">Actions taken through this console only — CLI promotions don't appear here.</p>
+{{template "bottom" .}}{{end}}

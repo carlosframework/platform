@@ -1,8 +1,12 @@
 {{define "fleetdetail"}}{{template "top" .}}
-<h1>{{.FleetDetail.Name}}</h1>
-<p class="small">Data bucket <code>{{.FleetDetail.Bucket}}</code></p>
 {{if .Flash}}<p class="banner">{{.Flash}}</p>{{end}}
 {{if .FlashErr}}<p class="banner error">{{.FlashErr}}</p>{{end}}
+<div class="pagehead">
+  <p class="eyebrow">Fleet · {{.Account.Name}}</p>
+  <h1>{{.FleetDetail.Name}}</h1>
+  <p class="lede">Your own boxes, dialling this console — and the apps placed on them.</p>
+</div>
+<p class="small">Data bucket <code>{{.FleetDetail.Bucket}}</code></p>
 
 {{if .RotatedToken}}
 <div class="banner">
@@ -48,7 +52,7 @@
       <form method="post" action="{{$.Base}}/fleets/{{$.FleetDetail.Name}}/detach">
         <input type="hidden" name="csrf" value="{{$.CSRF}}">
         <input type="hidden" name="label" value="{{.Label}}">
-        <button type="submit" class="linkish">Detach</button>
+        <button type="submit" class="linkish danger">Detach</button>
       </form>
     </td>
     {{end}}
@@ -67,7 +71,7 @@ not evict a channel it already holds; a compromised box needs Detach instead.</p
   <tr><th>App</th><th>Hosts</th></tr>
   {{range .FleetApps}}
   <tr>
-    <td><a href="{{$.Base}}/apps/{{.App}}">{{.App}}</a></td>
+    <td><a href="{{$.Nav}}/apps/{{.App}}">{{.App}}</a></td>
     <td>{{range .Hosts}}<code>{{.}}</code> {{end}}</td>
   </tr>
   {{end}}

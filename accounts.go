@@ -21,7 +21,6 @@ import (
 	"os"
 	"slices"
 	"strings"
-	"text/tabwriter"
 	"time"
 
 	"github.com/carlosframework/platform/internal/domains"
@@ -149,8 +148,9 @@ func createAccountInBucket(regPath, name, owner string) {
 	if err := r.PutAccount(id, sqid, name); err != nil {
 		log.Fatalf("accounts create: materialize: %v", err)
 	}
-	fmt.Printf("created account %q\n  id:    %d\n  sqid:  %s\n  owner: %s\n", name, id, sqid, owner)
-	fmt.Printf("use it with: carlos ship -account %s -app <app> ...\n", sqid)
+	fmt.Printf("%s %q\n  id:    %d\n  sqid:  %s\n  owner: %s\n",
+		colorFor(os.Stdout).ok("created account"), name, id, sqid, owner)
+	mutedf(os.Stdout, "use it with: carlos ship -account %s -app <app> ...\n", sqid)
 	fmt.Printf("%s becomes its owner in the console the next time the console materializes\n"+
 		"accounts from the bucket (on start, or on any `console member` command).\n", owner)
 }
@@ -165,7 +165,7 @@ func createAccountInBucket(regPath, name, owner string) {
 // gap that produced accounts nobody could reach.
 func createAccountViaConsole(cred *credential, regPath, name string) {
 	if warn := credentialPermWarning(); warn != "" {
-		fmt.Fprintln(os.Stderr, warn)
+		warnf(os.Stderr, "%s", warn)
 	}
 	c := newConsoleClient(cred.Console, cred.Token)
 	var out struct {
@@ -179,23 +179,25 @@ func createAccountViaConsole(cred *credential, regPath, name string) {
 		map[string]string{"name": name}, &out); err != nil {
 		log.Fatalf("accounts create: %s: %v", cred.Console, err)
 	}
-	fmt.Printf("created account %q\n  id:    %d\n  sqid:  %s\n  owner: %s (you)\n", out.Name, out.ID, out.Sqid, out.Owner)
-	fmt.Printf("  open:  %s\n", out.URL)
-	fmt.Printf("use it with: carlos ship -account %s -app <app> ...\n", out.Sqid)
+	pal := colorFor(os.Stdout)
+	fmt.Printf("%s %q\n  id:    %d\n  sqid:  %s\n  owner: %s (you)\n",
+		pal.ok("created account"), out.Name, out.ID, out.Sqid, out.Owner)
+	fmt.Printf("  open:  %s\n", pal.link(out.URL))
+	mutedf(os.Stdout, "use it with: carlos ship -account %s -app <app> ...\n", out.Sqid)
 	// The registry row is this box's local materialization of what the bucket
 	// already says. Best-effort, unlike the bucket-mint path: the account
 	// exists and is owned no matter what happens here, and a build machine
 	// with no registry at all is a perfectly normal place to run this.
 	r, err := registry.Open(regPath)
 	if err != nil {
-		fmt.Printf("\n(no registry at %s, so nothing was materialized locally: %v —\n"+
-			"harmless: the bucket is the control plane and every box reconciles from it.)\n", regPath, err)
+		mutedf(os.Stdout, "\n(no registry at %s, so nothing was materialized locally: %v —\n"+
+			"harmless: the bucket is the control plane and every box reconciles from it.)", regPath, err)
 		return
 	}
 	defer r.Close()
 	if err := r.PutAccount(out.ID, out.Sqid, out.Name); err != nil {
-		fmt.Printf("\n(could not materialize the registry row here: %v — harmless: the account\n"+
-			"exists in the bucket and every box reconciles from it.)\n", err)
+		mutedf(os.Stdout, "\n(could not materialize the registry row here: %v — harmless: the account\n"+
+			"exists in the bucket and every box reconciles from it.)", err)
 	}
 }
 
@@ -229,7 +231,7 @@ func runAccountsList(args []string) {
 		}
 		apps[acct][rt.App] = true
 	}
-	w := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
+	w := newTable(os.Stdout)
 	fmt.Fprintln(w, "SQID\tNAME\tAPPS\tID")
 	for _, a := range accts {
 		fmt.Fprintf(w, "%s\t%s\t%d\t%d\n", a.Sqid, a.Name, len(apps[a.Sqid]), a.ID)
@@ -277,7 +279,7 @@ func runAccountsMigrate(args []string) {
 	// assuming a prefix.
 	plan, srcAcct, hadProduction := migrationPlan(ctx, store, *app, *from, *to, dst)
 	if len(plan) == 0 {
-		fmt.Printf("nothing under %s — nothing to copy\n", release.AppPrefix(srcAcct, *app))
+		mutedf(os.Stdout, "nothing under %s — nothing to copy\n", release.AppPrefix(srcAcct, *app))
 	}
 	// Pointers the legacy-source path refused to overwrite because a newer
 	// qualified pointer already exists; verification must not compare these
@@ -285,7 +287,7 @@ func runAccountsMigrate(args []string) {
 	var keptPointers []string
 	for _, c := range plan {
 		if *dryRun {
-			fmt.Printf("would copy %s -> %s\n", c.from, c.to)
+			warnf(os.Stdout, "would copy %s -> %s\n", c.from, c.to)
 			continue
 		}
 		body, _, err := store.Get(ctx, c.from)
@@ -318,8 +320,9 @@ func runAccountsMigrate(args []string) {
 			// pointer was NOT taken rather than left to find out from adopt.
 			if srcAcct == release.LegacySource {
 				if cur, _, err := store.Get(ctx, c.to); err == nil && string(cur) != string(body) {
-					fmt.Printf("KEPT %s — a qualified pointer already exists and differs from the legacy\n"+
-						"copy; the qualified one is live state and wins. The legacy pointer was not taken.\n", c.to)
+					fmt.Printf("%s %s — a qualified pointer already exists and differs from the legacy\n"+
+						"copy; the qualified one is live state and wins. The legacy pointer was not taken.\n",
+						colorFor(os.Stdout).warn("KEPT"), c.to)
 					keptPointers = append(keptPointers, c.to)
 					continue
 				}
@@ -328,9 +331,10 @@ func runAccountsMigrate(args []string) {
 			case err != nil:
 				log.Fatalf("accounts migrate: write %s: %v", c.to, err)
 			case changed:
-				fmt.Printf("converged %s -> %s (the destination pointer disagreed)\n", c.from, c.to)
+				fmt.Printf("%s %s -> %s (the destination pointer disagreed)\n",
+					colorFor(os.Stdout).ok("converged"), c.from, c.to)
 			default:
-				fmt.Printf("already copied %s -> %s\n", c.from, c.to)
+				mutedf(os.Stdout, "already copied %s -> %s\n", c.from, c.to)
 			}
 			continue
 		}
@@ -344,16 +348,16 @@ func runAccountsMigrate(args []string) {
 					"overwrite an immutable release object. Nothing has been deleted; work out which\n"+
 					"of the two is the real %s before going further.", c.to, *app)
 			}
-			fmt.Printf("already copied %s -> %s\n", c.from, c.to)
+			mutedf(os.Stdout, "already copied %s -> %s\n", c.from, c.to)
 			continue
 		}
-		fmt.Printf("copied %s -> %s\n", c.from, c.to)
+		fmt.Printf("%s %s -> %s\n", colorFor(os.Stdout).ok("copied"), c.from, c.to)
 	}
 	// The one object that does not travel. Loud, because nothing downstream
 	// will notice: a destination with no flag simply defaults to "not
 	// production", so the app stops baking silently rather than failing.
 	if hadProduction {
-		fmt.Println("\nNOT COPIED:")
+		fmt.Printf("\n%s\n", colorFor(os.Stdout).warn("NOT COPIED:"))
 		fmt.Printf("  %s: carried a production declaration — re-declare it at the destination "+
 			"(the flag is signed per-account and cannot be copied)\n", *app)
 	}
@@ -371,13 +375,13 @@ func runAccountsMigrate(args []string) {
 			continue
 		}
 		if *dryRun {
-			fmt.Printf("would stamp account %s on route %s (was %q)\n", *to, rt.Host, rt.Account)
+			warnf(os.Stdout, "would stamp account %s on route %s (was %q)\n", *to, rt.Host, rt.Account)
 			continue
 		}
 		if err := r.SetAccount(rt.Host, *to); err != nil {
 			log.Fatalf("accounts migrate: stamp %s: %v", rt.Host, err)
 		}
-		fmt.Printf("stamped account %s on route %s\n", *to, rt.Host)
+		fmt.Printf("%s account %s on route %s\n", colorFor(os.Stdout).ok("stamped"), *to, rt.Host)
 	}
 
 	// The console keeps its OWN app→account row, and this binary deliberately
@@ -387,7 +391,7 @@ func runAccountsMigrate(args []string) {
 	// output rather than in a runbook somebody has to find.
 	followUp := fmt.Sprintf("console migrate-app -app %s -to %s", *app, *to)
 	if *dryRun {
-		fmt.Println("dry run: nothing was written")
+		warnf(os.Stdout, "dry run: nothing was written")
 		fmt.Printf("\nafterwards, on the console's box: %s\n", followUp)
 		return
 	}
@@ -496,7 +500,7 @@ func migrationPlan(ctx context.Context, store release.Store, app, from, to, dst 
 		if len(keys) == 0 {
 			log.Fatalf("accounts migrate: nothing under %s — %s has no legacy objects to move", src, app)
 		}
-		fmt.Printf("source: %s (the legacy, account-less keys)\n", src)
+		mutedf(os.Stdout, "source: %s (the legacy, account-less keys)\n", src)
 		var out []copyOp
 		hadProduction := false
 		for _, k := range keys {
@@ -548,9 +552,9 @@ func migrationPlan(ctx context.Context, store release.Store, app, from, to, dst 
 		fmt.Printf("exists in both (that is what the runtime reads), and the legacy copy of the\n")
 		fmt.Printf("rest, so no rollback target is lost.\n")
 	} else if len(opsKeys) > 0 {
-		fmt.Printf("source: %s\n", opsPrefix)
+		mutedf(os.Stdout, "source: %s\n", opsPrefix)
 	} else if len(legacyKeys) > 0 {
-		fmt.Printf("source: %s\n", legacyPrefix)
+		mutedf(os.Stdout, "source: %s\n", legacyPrefix)
 	}
 
 	// Qualified first, then legacy for anything it did not cover — the
@@ -601,7 +605,8 @@ func verifyMigratedPointers(ctx context.Context, store release.Store, app, srcAc
 		// construction, and the exemption was already printed.
 		if slices.Contains(kept, key) {
 			channel := strings.TrimSuffix(strings.TrimPrefix(key, prefix), ".json")
-			fmt.Printf("verified %s: kept the existing qualified pointer (legacy copy was stale)\n", channel)
+			fmt.Printf("%s %s: kept the existing qualified pointer (legacy copy was stale)\n",
+				colorFor(os.Stdout).ok("verified"), channel)
 			continue
 		}
 		channel := strings.TrimSuffix(strings.TrimPrefix(key, prefix), ".json")
@@ -653,10 +658,12 @@ func verifyMigratedPointers(ctx context.Context, store release.Store, app, srcAc
 			if err != nil {
 				log.Fatalf("accounts migrate: verify: %s/%s does not resolve under %s: %v", app, channel, dstAcct, err)
 			}
-			fmt.Printf("verified %s: %s serves %s under %s\n", channel, app, p.Version, dstAcct)
+			fmt.Printf("%s %s: %s serves %s under %s\n",
+				colorFor(os.Stdout).ok("verified"), channel, app, p.Version, dstAcct)
 			continue
 		}
-		fmt.Printf("verified %s: byte-identical to what %s serves (set CARLOS_RELEASE_PUBKEY to see versions)\n", channel, srcAcct)
+		fmt.Printf("%s %s: byte-identical to what %s serves (set CARLOS_RELEASE_PUBKEY to see versions)\n",
+			colorFor(os.Stdout).ok("verified"), channel, srcAcct)
 	}
 }
 

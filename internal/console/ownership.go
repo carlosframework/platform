@@ -49,7 +49,7 @@ func (s *Server) handleRemoveMember(w http.ResponseWriter, r *http.Request) {
 	} else {
 		s.setFlash(w, "ok", target+" is no longer a member of this account.")
 	}
-	http.Redirect(w, r, "/a/"+acct.Sqid+"/", http.StatusSeeOther)
+	http.Redirect(w, r, "/a/"+acct.Sqid+"/team", http.StatusSeeOther)
 }
 
 // handleTransferOwnership hands the account to another member and steps the
@@ -74,7 +74,7 @@ func (s *Server) handleTransferOwnership(w http.ResponseWriter, r *http.Request)
 	} else {
 		s.setFlash(w, "ok", target+" now owns this account. You are a member of it.")
 	}
-	http.Redirect(w, r, "/a/"+acct.Sqid+"/", http.StatusSeeOther)
+	http.Redirect(w, r, "/a/"+acct.Sqid+"/team", http.StatusSeeOther)
 }
 
 // handleDeleteAccount retires an EMPTY account. Deliberately narrow: an account
@@ -97,7 +97,7 @@ func (s *Server) handleDeleteAccount(w http.ResponseWriter, r *http.Request) {
 	// cost a passkey touch.
 	if strings.TrimSpace(r.FormValue("confirm")) != acct.Name {
 		s.setFlash(w, "err", "Type the account's name exactly to delete it.")
-		http.Redirect(w, r, "/a/"+acct.Sqid+"/", http.StatusSeeOther)
+		http.Redirect(w, r, "/a/"+acct.Sqid+"/settings", http.StatusSeeOther)
 		return
 	}
 	if !s.requireFreshAuth(w, r, addr, raw) {
@@ -110,7 +110,7 @@ func (s *Server) handleDeleteAccount(w http.ResponseWriter, r *http.Request) {
 	// act on by dropping its registry row.
 	if acct.ID == OpsAccountID {
 		s.setFlash(w, "err", deletionAdvice(fmt.Errorf("console: ops")))
-		http.Redirect(w, r, "/a/"+acct.Sqid+"/", http.StatusSeeOther)
+		http.Redirect(w, r, "/a/"+acct.Sqid+"/settings", http.StatusSeeOther)
 		return
 	}
 	if n, err := s.store.AppCount(acct.ID); err != nil || n > 0 {
@@ -120,7 +120,7 @@ func (s *Server) handleDeleteAccount(w http.ResponseWriter, r *http.Request) {
 		} else {
 			s.setFlash(w, "err", deletionAdvice(fmt.Errorf("console: still holds %d app(s)", n)))
 		}
-		http.Redirect(w, r, "/a/"+acct.Sqid+"/", http.StatusSeeOther)
+		http.Redirect(w, r, "/a/"+acct.Sqid+"/settings", http.StatusSeeOther)
 		return
 	}
 	// The bucket first, and the deletion is abandoned if it will not take.
@@ -143,13 +143,13 @@ func (s *Server) handleDeleteAccount(w http.ResponseWriter, r *http.Request) {
 		s.setFlash(w, "err", "Could not retire this account in the deployment bucket, so nothing "+
 			"was deleted — an account deleted only here would come back on the next restart. "+
 			"Try again once the bucket is reachable.")
-		http.Redirect(w, r, "/a/"+acct.Sqid+"/", http.StatusSeeOther)
+		http.Redirect(w, r, "/a/"+acct.Sqid+"/settings", http.StatusSeeOther)
 		return
 	}
 	if err := s.store.DeleteAccount(acct.ID, time.Now()); err != nil {
 		log.Printf("console: delete account: %v", err)
 		s.setFlash(w, "err", deletionAdvice(err))
-		http.Redirect(w, r, "/a/"+acct.Sqid+"/", http.StatusSeeOther)
+		http.Redirect(w, r, "/a/"+acct.Sqid+"/settings", http.StatusSeeOther)
 		return
 	}
 	s.setFlash(w, "ok", "Deleted “"+acct.Name+"”.")
@@ -180,6 +180,7 @@ func (s *Server) handleTrash(w http.ResponseWriter, r *http.Request) {
 	}
 	p := s.accountPage(w, r, addr, raw, acct, role)
 	p.Title = "Trash"
+	p.ActiveNav = "apps"
 	p.Trashed = TrashedApps(r.Context(), s.cfg.Releases, acct.Sqid, rows)
 	s.render(w, http.StatusOK, "trash", p)
 }
@@ -242,6 +243,14 @@ func (s *Server) handleRestoreApp(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.audit(acct, app, addr, "restore", "restored "+app+" from the trash")
+	// Box-consumed (carlos-deploy §3): removing the trash marker re-enables
+	// instance minting for this app, and minting from records is leg 1 of the
+	// fast pass's reconcile. Without the bump a restore is invisible to the
+	// fleet until the hourly floor comes round. Trash (handleAppDelete) bumps
+	// the same way now — symmetric in and out; purge (handlePurgeApp, below)
+	// still does not, because by then the fleet has nothing left to converge
+	// on.
+	s.bumpSerial(r.Context())
 	// The anti-ghost rule, said where the person can read it: restoring brings
 	// back releases and channels and no routes at all (spec §3), so an app
 	// restored and left alone serves nothing and nobody can tell why.
@@ -308,6 +317,13 @@ func (s *Server) handlePurgeApp(w http.ResponseWriter, r *http.Request) {
 		fail(purgeAdvice(err, app))
 		return
 	}
+	// No bumpSerial here, deliberately: PurgeApp does delete box-parsed
+	// shapes (instance records, config objects) under apps/<sqid>/<app>/,
+	// but the fleet-visible teardown already happened, and was already
+	// announced, at TRASH time (domains/reconcile.go leg 1c,
+	// provision/reconcile.go's trashedFor bumped then). Once the trash
+	// marker itself is gone, a bump here buys nothing — reconcile's
+	// trashed-set no longer contains this app to converge on either way.
 	// The row LAST, mirroring the bucket-first rule the rest of this feature
 	// keeps: the row is the name reservation, and freeing a name while objects
 	// survived would let the next claim ship into another app's prefix.
