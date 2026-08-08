@@ -24,9 +24,15 @@ import (
 	"github.com/carlosframework/platform/internal/metrics"
 )
 
-// UnitRow is one systemd unit's latest reading, ready to render, plus its
-// own 48h sparklines (the owner app-metrics view renders a unit on its own,
-// with no host row to borrow a shape from).
+// UnitRow is one per-instance reading, ready to render, plus its own 48h
+// sparklines (the owner app-metrics view renders a unit on its own, with no
+// host row to borrow a shape from). Keyed by unit name, but the name is the
+// reading's IDENTITY, not a promise that systemd knows it: an exec-backed
+// instance has no unit at all — it is a child of `carlos agent`, sampled by
+// pid — and publishes under the carlos-app@<host>.service name it WOULD
+// have (issue #118), so `systemctl status` on a box can come up empty for a
+// row that is live here. The route host inside the name is still the thing
+// to grep the agent's journal for.
 type UnitRow struct {
 	Unit                  string // full unit name
 	CPUFrac               *float64

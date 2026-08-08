@@ -78,8 +78,15 @@ the same convention as the other readers):
   the /proc tick unit at 100 on every architecture CARLOS runs on,
   independent of CONFIG_HZ. Parsed after the last `)` (comm may contain
   spaces and parens). Feeds the existing `UnitCPUFrac` delta machinery
-  unchanged; a respawned child's counter reset yields a nil fraction
-  for that tick (`curUsec < prevUsec` guard, already present).
+  unchanged; a respawned child's counter reset normally yields a nil
+  fraction for that tick (`curUsec < prevUsec` guard, already present).
+  The guard is not absolute: a same-window respawn whose new process
+  has already accumulated more CPU than the dead one's last reading
+  slips past it and blends one tick's fraction across the two
+  processes — the identical, self-correcting edge the cgroup path has
+  when a unit restart recreates its cgroup (prev-tick state is keyed
+  by unit name, not by pid or cgroup inode, on both paths). One
+  transient tick in a 60s-sampled view; accepted.
 - `/proc/<pid>/status` → `VmRSS` (memory), `VmHWM` (peak), kB → bytes.
   RSS, not `memory.current`: no page-cache attribution, which for "what
   your app uses" is the more honest number a single-process reading can
@@ -113,6 +120,15 @@ zeros.
   sub-millisecond within a 60s tick, the activator excludes
   already-exited procs, and the failure mode is one sample's nils or
   one stray reading — accepted.
+- **The operator dashboard shows the unit-name key for a unit systemd
+  does not know.** An exec-backed instance's row reads
+  `carlos-app@<host>.service` — its identity, and what the console
+  matches — but `systemctl status` with that name on the box comes up
+  empty (the process is a `carlos agent` child; its logs are in the
+  agent's own journal). Accepted as the cost of the additive keying;
+  `UnitRow`'s doc comment says so, and if it bites in practice the
+  upgrade is an additive per-unit source marker in `UnitSample`, not a
+  key change.
 
 ## Testing
 

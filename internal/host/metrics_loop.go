@@ -20,6 +20,7 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/carlosframework/platform/internal/activator"
 	"github.com/carlosframework/platform/internal/metrics"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/status"
@@ -617,15 +618,16 @@ func httpPostWebhook(url string, body []byte) error {
 // realSampleProbes wires sampleProbes to the actual OS/cgroup readers in
 // metrics_probes.go and probes.go — the production seam metricsLoop uses,
 // never called from a test (host_test.go's convention: tests inject
-// fixtures, never touch /proc or a syscall). execPids is the activator's
-// awake exec-children source (Service.AwakeExecPids); nil — no activator
+// fixtures, never touch /proc or a syscall). svc feeds the units probe the
+// activator's awake exec children (AwakeExecPids); nil — no activator
 // armed, e.g. plain `carlos edge` — keeps the units probe cgroup-only,
-// exactly the pre-#118 behavior.
-func realSampleProbes(execPids func() map[string]int) sampleProbes {
+// exactly the pre-#118 behavior, the same nilable-svc convention every
+// other activator-fed loop in this package uses.
+func realSampleProbes(svc *activator.Service) sampleProbes {
 	units := realUnitReadings
-	if execPids != nil {
+	if svc != nil {
 		units = func() map[string]unitRaw {
-			return mergeUnitReadings(realUnitReadings(), execInstanceReadings(execPids(), readExecInstanceRaw))
+			return mergeUnitReadings(realUnitReadings(), execInstanceReadings(svc.AwakeExecPids(), readExecInstanceRaw))
 		}
 	}
 	return sampleProbes{
@@ -707,10 +709,10 @@ func loadAlertState(path, box string) metrics.AlertState {
 // still a valid deployment" shape every other optional loop in this package
 // uses. Flush runs every 5th tick (5 minutes at the 60s tick cadence);
 // alertTick runs every tick, since a threshold breach deserves faster
-// detection than a metrics flush does. execPids feeds the units probe the
+// detection than a metrics flush does. svc feeds the units probe the
 // activator's awake exec children (nil when no activator is armed) — see
 // realSampleProbes.
-func metricsLoop(execPids func() map[string]int) {
+func metricsLoop(svc *activator.Service) {
 	// This loop is always on and shares a process with the agent that serves
 	// this box's traffic, so a panic in it — an unreadable cgroup shape, a
 	// nil no one expected — must not take the box down with it. Monitoring
@@ -743,7 +745,7 @@ func metricsLoop(execPids func() map[string]int) {
 	log.Printf("agent: metrics loop armed (60s ticks, 5min flush), publishing to bucket %s", bucket)
 
 	sm := &sampler{}
-	probes := realSampleProbes(execPids)
+	probes := realSampleProbes(svc)
 	tick := 0
 	for {
 		time.Sleep(60 * time.Second)
