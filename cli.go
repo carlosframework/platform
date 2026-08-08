@@ -1440,12 +1440,43 @@ func runShip(args []string) {
 	acctRaw, acctIDRaw, acctOf := accountFlags(fs)
 	consoleFlag := fs.String("console", "", "console origin to ship through (API mode only; default: the only logged-in one)")
 	kind := fs.String("kind", "binary", "binary | static")
-	ver := fs.String("version", "", "version (git short sha)")
+	ver := fs.String("version", "", "version (git short sha); omit to mint the next iteration under the app's version target")
 	target := fs.String("target", "linux-arm64", "GOOS-GOARCH the binary was built for (binary kind, single file)")
 	capsFile := fs.String("capabilities", "", "path to a JSON capability block (internal/caps) to embed in the manifest")
+	label := fs.String("label", "", "one-line human label for this release (\"fixing modals\")")
+	notes := fs.String("notes", "", "changelog fragment for this release")
+	notesFile := fs.String("notes-file", "", "file holding the changelog fragment (mutually exclusive with -notes)")
 	fs.Parse(args)
-	if *app == "" || *ver == "" || fs.NArg() == 0 {
-		log.Fatal("usage: carlos ship -app <a> -version <sha> [-kind binary|static] [-account <sqid-or-name>] [-account-id <sqid>] [-console <origin>] [-capabilities <file.json>] <files-or-site-dir>")
+	// -version is no longer required: with a version target set, the next
+	// iteration under it is inferable, and inferring it is the whole point of
+	// the target (release versioning spec, 2026-08-08). Everything else about
+	// this check is unchanged — an app and at least one file are still the
+	// minimum a ship can mean.
+	if *app == "" || fs.NArg() == 0 {
+		log.Fatal("usage: carlos ship -app <a> [-version <sha>] [-label <one line>] [-notes <text> | -notes-file <file>] [-kind binary|static] [-account <sqid-or-name>] [-account-id <sqid>] [-console <origin>] [-capabilities <file.json>] <files-or-site-dir>")
+	}
+
+	// -notes and -notes-file are two spellings of ONE manifest field, so both
+	// together is a refusal rather than a precedence rule nobody remembers.
+	if *notes != "" && *notesFile != "" {
+		log.Fatal("pass -notes or -notes-file, not both")
+	}
+	noteText := *notes
+	if *notesFile != "" {
+		b, err := os.ReadFile(*notesFile)
+		if err != nil {
+			log.Fatal(err)
+		}
+		noteText = string(b)
+	}
+	// Bounded HERE, before the mode split, for the same reason the capability
+	// block is: both doors must refuse the same bytes with the same message
+	// at the operator's terminal. release.ValidateLabelNotes is the one home
+	// for the limits and their wording — direct mode would reach it again
+	// inside release.Ship, API mode again in the console, but neither of
+	// those is where a human is standing.
+	if err := release.ValidateLabelNotes(*label, noteText); err != nil {
+		log.Fatal(err)
 	}
 
 	// Read and decode the declaration BEFORE the mode split, so both doors
@@ -1470,7 +1501,7 @@ func runShip(args []string) {
 		// branch defers the cleanup of a scratch tarball up to 256MiB).
 		// Evaluated as an argument, the refusal lands before runShipAPI's
 		// body has registered a defer at all.
-		if err := runShipAPI(sess, apiAccount(acctRaw, acctIDRaw), fs, *app, *ver, *kind, *target, capsSet, true); err != nil {
+		if err := runShipAPI(sess, apiAccount(acctRaw, acctIDRaw), fs, *app, *ver, *kind, *target, *label, noteText, capsSet, true); err != nil {
 			log.Fatal(err)
 		}
 		return
@@ -1513,18 +1544,50 @@ func runShip(args []string) {
 			addFile(filepath.Base(path), data)
 		}
 	}
+	// Direct mode opens the store ONCE, here: the mint below reads it (the
+	// release dirs are the iteration counter — there is no side counter to
+	// drift from them), and release.Ship writes through the same handle.
+	st := openStore()
+	acct := acctOf()
+	shipVersion := *ver
+	if shipVersion == "" {
+		vt, _, err := release.GetTarget(context.Background(), st, acct, *app)
+		if err != nil {
+			log.Fatal(err)
+		}
+		if vt == nil {
+			log.Fatal("no -version and no version target set — set one with `carlos version target -app " + *app + " <semver>`, or pass -version")
+		}
+		t, ok := release.ParseSemVer(vt.Target)
+		if !ok {
+			// GetTarget already refuses a stored target that isn't a bare
+			// semver, so this is unreachable through that door — kept because
+			// the alternative to a named refusal here is a silent zero SemVer
+			// minting "0.0.0-1" against an app nobody meant to touch.
+			log.Fatalf("stored version target %q is not a semver — set it again", vt.Target)
+		}
+		shipVersion, err = release.NextIteration(context.Background(), st, acct, *app, t)
+		if err != nil {
+			log.Fatal(err)
+		}
+	}
 	m := release.Manifest{
-		Schema: 1, App: *app, Version: *ver, Kind: *kind,
+		Schema: 1, App: *app, Version: shipVersion, Kind: *kind,
 		BuiltBy: "carlos " + version.Build, BuiltAt: time.Now().UTC().Format(time.RFC3339),
 		Artifacts: arts,
+		// Empty when the flags were not given: both are omitempty, so the
+		// manifest bytes stay byte-identical to what this verb wrote before
+		// labels and notes existed.
+		Label: *label,
+		Notes: noteText,
 		// nil when -capabilities was not given: omitempty then keeps the
 		// manifest bytes byte-identical to what this verb wrote yesterday.
 		Capabilities: capsSet,
 	}
-	if err := release.Ship(context.Background(), openStore(), acctOf(), m, files); err != nil {
+	if err := release.Ship(context.Background(), st, acct, m, files); err != nil {
 		log.Fatal(err)
 	}
-	fmt.Fprintf(stdout, "%s %s %s (%d artifacts)\n", colorFor(stdout).ok("shipped"), *app, *ver, len(files))
+	fmt.Fprintf(stdout, "%s %s %s (%d artifacts)\n", colorFor(stdout).ok("shipped"), *app, shipVersion, len(files))
 }
 
 // readCapabilities is the ship-time declaration surface: a file holding
@@ -1597,7 +1660,7 @@ var shipTargetRe = regexp.MustCompile(`^[a-z0-9]+-[a-z0-9]+$`)
 // would otherwise print it twice. The "shipped"/"already shipped" line
 // below is never suppressed; it is the one true account of what ship did,
 // and deploy relies on that rather than printing its own.
-func runShipAPI(sess *apiSession, acct apiAcct, fs *flag.FlagSet, app, ver, kind, target string, capsSet *caps.Set, printBanner bool) error {
+func runShipAPI(sess *apiSession, acct apiAcct, fs *flag.FlagSet, app, ver, kind, target, label, notes string, capsSet *caps.Set, printBanner bool) error {
 	files := map[string]string{}
 	if kind == "static" {
 		if fs.NArg() != 1 {
@@ -1655,14 +1718,18 @@ func runShipAPI(sess *apiSession, acct apiAcct, fs *flag.FlagSet, app, ver, kind
 	if printBanner {
 		printUsing(stdout, sess)
 	}
-	res, err := sess.ship(context.Background(), acct, app, ver, kind, files, capsSet)
+	res, err := sess.ship(context.Background(), acct, app, ver, kind, label, notes, files, capsSet)
 	if err != nil {
 		return err
 	}
+	// res.Version, never ver: when the caller passed no -version the CONSOLE
+	// minted one from the app's target, and the response is the only place
+	// that name exists. It echoes the sent version verbatim otherwise, so
+	// this is the right thing to print on both paths rather than two.
 	if res.NoOp {
-		mutedf(stdout, "already shipped %s %s — identical content, nothing to do\n", app, ver)
+		mutedf(stdout, "already shipped %s %s — identical content, nothing to do\n", app, res.Version)
 	} else {
-		fmt.Fprintf(stdout, "%s %s %s\n", colorFor(stdout).ok("shipped"), app, ver)
+		fmt.Fprintf(stdout, "%s %s %s\n", colorFor(stdout).ok("shipped"), app, res.Version)
 	}
 	return nil
 }
@@ -1728,6 +1795,22 @@ func runPromote(args []string) {
 	default:
 		fmt.Fprintf(stdout, "%s %s %s -> %s\n", colorFor(stdout).ok("promoted"), *app, version, channel)
 	}
+	// The tag a stable promotion cut, printed after EVERY branch above rather
+	// than only the fresh ones: PromoteOnLadder cuts the tag on the no-op
+	// path too (a repeat promote heals a version that reached stable before
+	// tags existed, or whose tag write failed the first time), and a name
+	// that was just minted with nothing said about it is a name the operator
+	// never learns. Empty off stable, so nothing new prints anywhere else.
+	//
+	// TagWarning is a warning, not an error, for the reason release.stableTag
+	// gives: the pointer has already moved, so a promotion that happened must
+	// report success. It is printed verbatim.
+	if res.Tag != "" {
+		fmt.Fprintf(stdout, "%s %s\n", colorFor(stdout).ok("tagged"), res.Tag)
+	}
+	if res.TagWarning != "" {
+		fmt.Fprintf(stdout, "%s\n", colorFor(stdout).warn(res.TagWarning))
+	}
 }
 
 // promoteActor names who is promoting, for the pointer's audit trail: the
@@ -1764,14 +1847,28 @@ func runChannels(args []string) {
 		if err != nil {
 			log.Fatal(err)
 		}
+		// A separate read rather than a new field on the channels response:
+		// the channels endpoint is what the box-facing world already parses,
+		// and a display join belongs on the display side. A tag read that
+		// fails degrades to a tag-less table — the question this verb answers
+		// is "what is each channel serving", and no tag has ever been part of
+		// that answer.
+		tags, err := sess.tags(context.Background(), acct, *app)
+		if err != nil {
+			mutedf(stdout, "(tags unreadable: %v)\n", err)
+		}
+		byRelease := make(map[string]string, len(tags))
+		for _, t := range tags {
+			byRelease[t.Release] = t.Version
+		}
 		w := newTable(stdout)
-		fmt.Fprintln(w, "CHANNEL\tVERSION\tPROMOTED")
+		fmt.Fprintln(w, "CHANNEL\tVERSION\tPROMOTED\tTAG")
 		for _, ch := range chans {
 			if ch.Err != "" {
-				fmt.Fprintf(w, "%s\tERROR: %s\t\n", ch.Channel, ch.Err)
+				fmt.Fprintf(w, "%s\tERROR: %s\t\t\n", ch.Channel, ch.Err)
 				continue
 			}
-			fmt.Fprintf(w, "%s\t%s\t%s\n", ch.Channel, ch.Version, ch.PromotedAt)
+			fmt.Fprintf(w, "%s\t%s\t%s\t%s\n", ch.Channel, ch.Version, ch.PromotedAt, byRelease[ch.Version])
 		}
 		w.Flush()
 		return
@@ -1784,17 +1881,242 @@ func runChannels(args []string) {
 	if err != nil {
 		log.Fatal(err)
 	}
+	// Same join as API mode above, from the store rather than the console,
+	// and degrading the same way.
+	tags, err := release.ListTags(context.Background(), s, acct, *app)
+	if err != nil {
+		mutedf(stdout, "(tags unreadable: %v)\n", err)
+	}
+	byRelease := make(map[string]string, len(tags))
+	for _, t := range tags {
+		byRelease[t.Release] = t.Version
+	}
 	pub := publicKey()
 	w := newTable(stdout)
-	fmt.Fprintln(w, "CHANNEL\tVERSION\tPROMOTED")
+	fmt.Fprintln(w, "CHANNEL\tVERSION\tPROMOTED\tTAG")
 	for _, k := range keys {
 		name := strings.TrimSuffix(strings.TrimPrefix(k, prefix), ".json")
 		cp, err := release.Channel(context.Background(), s, pub, acct, *app, name)
 		if err != nil {
-			fmt.Fprintf(w, "%s\tERROR: %v\t\n", name, err)
+			fmt.Fprintf(w, "%s\tERROR: %v\t\t\n", name, err)
 			continue
 		}
-		fmt.Fprintf(w, "%s\t%s\t%s\n", name, cp.Version, cp.PromotedAt.Format(time.RFC3339))
+		fmt.Fprintf(w, "%s\t%s\t%s\t%s\n", name, cp.Version, cp.PromotedAt.Format(time.RFC3339), byRelease[cp.Version])
+	}
+	w.Flush()
+}
+
+// runVersionTarget is `carlos version target`: the per-app semver that
+// `carlos ship` counts iterations under (release versioning spec,
+// 2026-08-08). No positional argument reads it, one sets it — rather than a
+// -set flag, which would make a mistyped read (a stray value, a shell glob)
+// into a write of the one number every future version of this app hangs off.
+//
+// This is a SUB-verb of `carlos version` (main.go), which on its own still
+// prints the binary's build id and nothing else: the oldest output in this
+// program, typed by every install script there is.
+func runVersionTarget(args []string) {
+	fs := flag.NewFlagSet("version target", flag.ExitOnError)
+	app := fs.String("app", "", "app name")
+	acctRaw, acctIDRaw, acctOf := accountFlags(fs)
+	consoleFlag := fs.String("console", "", "console origin to read or set through (API mode only; default: the only logged-in one)")
+	fs.Parse(args)
+	if *app == "" || fs.NArg() > 1 {
+		log.Fatal("usage: carlos version target -app <a> [-account <sqid-or-name>] [-account-id <sqid>] [-console <origin>] [<semver>]")
+	}
+
+	// unset is what both modes print when no target has ever been set, and it
+	// names the way to set one: an operator meeting this line is one command
+	// away from the feature, and the command is not guessable from "none".
+	unset := func() {
+		mutedf(stdout, "no version target set\n")
+		mutedf(stdout, "  set one with: carlos version target -app %s 0.1.0\n", *app)
+	}
+
+	sess, err := resolveMode(*consoleFlag)
+	if err != nil {
+		log.Fatal(err)
+	}
+	if sess != nil {
+		acct := apiAccount(acctRaw, acctIDRaw)
+		printUsing(stdout, sess)
+		if fs.NArg() == 0 {
+			vt, err := sess.versionTarget(context.Background(), acct, *app)
+			if err != nil {
+				log.Fatal(err)
+			}
+			if vt.Target == "" {
+				unset()
+				return
+			}
+			fmt.Fprintf(stdout, "%s %s\n", colorFor(stdout).ok("version target"), vt.Target)
+			if vt.SetBy != "" {
+				mutedf(stdout, "  set by %s at %s\n", vt.SetBy, vt.SetAt)
+			}
+			return
+		}
+		stored, err := sess.setVersionTarget(context.Background(), acct, *app, fs.Arg(0))
+		if err != nil {
+			log.Fatal(err)
+		}
+		fmt.Fprintf(stdout, "%s %s\n", colorFor(stdout).ok("version target"), stored)
+		return
+	}
+
+	acct := acctOf()
+	s := openStore()
+	if fs.NArg() == 0 {
+		vt, _, err := release.GetTarget(context.Background(), s, acct, *app)
+		if err != nil {
+			log.Fatal(err)
+		}
+		if vt == nil {
+			unset()
+			return
+		}
+		fmt.Fprintf(stdout, "%s %s\n", colorFor(stdout).ok("version target"), vt.Target)
+		if vt.SetBy != "" {
+			mutedf(stdout, "  set by %s at %s\n", vt.SetBy, vt.SetAt.Format(time.RFC3339))
+		}
+		return
+	}
+	// SetTarget carries both refusals — a target that isn't a bare semver,
+	// and one that is not above every tag already cut — and its messages name
+	// the offending value, so they pass through untouched.
+	target := fs.Arg(0)
+	if err := release.SetTarget(context.Background(), s, acct, *app, target, promoteActor(), time.Now().UTC()); err != nil {
+		log.Fatal(err)
+	}
+	fmt.Fprintf(stdout, "%s %s\n", colorFor(stdout).ok("version target"), target)
+}
+
+// releaseRow is one row of `carlos releases`, in either mode: the console
+// joins the tags server-side (handleAPIReleasesList) and direct mode joins
+// them here, but both arrive at the same five columns so the table renders
+// once below. Err is not a column — it is the direct-mode "this manifest
+// would not read" row, printed in the LABEL cell the way runChannels prints
+// an unverifiable pointer.
+type releaseRow struct {
+	Version, Label, Kind, BuiltAt, Tag, Err string
+}
+
+// releasesCap bounds the list, matching the console's own versionsCap: a
+// long-lived app has thousands of releases and nobody reads past the first
+// screen of them.
+const releasesCap = 20
+
+// localReleases is the direct-mode half of `carlos releases`: List the
+// release dirs, read each manifest, join the tags, newest first.
+//
+// It is a local reimplementation of console.Versions rather than a call to
+// it, deliberately: the CLI does not import internal/console today — that
+// package carries templates, sessions, a registry and a whole HTTP server —
+// and twenty lines of List + GetManifest is a far smaller thing to own than
+// that dependency. A manifest that will not read is a row with Err set,
+// exactly as it is on the console's app page and in runChannels above, not a
+// failure of the whole listing.
+func localReleases(ctx context.Context, s release.Store, acct, app string) ([]releaseRow, error) {
+	prefix := release.ReleasesPrefix(acct, app)
+	keys, err := s.List(ctx, prefix)
+	if err != nil {
+		return nil, err
+	}
+	tags, err := release.ListTags(ctx, s, acct, app)
+	if err != nil {
+		return nil, err
+	}
+	byRelease := make(map[string]string, len(tags))
+	for _, t := range tags {
+		byRelease[t.Release] = t.Version
+	}
+	seen := map[string]bool{}
+	var out []releaseRow
+	for _, k := range keys {
+		// Every artifact of a release shares its dir, so the version is the
+		// first segment after the prefix and each one is taken once.
+		v, _, ok := strings.Cut(strings.TrimPrefix(k, prefix), "/")
+		if !ok || v == "" || seen[v] {
+			continue
+		}
+		seen[v] = true
+		m, err := release.GetManifest(ctx, s, acct, app, v)
+		if err != nil {
+			out = append(out, releaseRow{Version: v, Tag: byRelease[v], Err: err.Error()})
+			continue
+		}
+		out = append(out, releaseRow{
+			Version: v, Label: m.Label, Kind: m.Kind, BuiltAt: m.BuiltAt, Tag: byRelease[v],
+		})
+	}
+	// Newest first by build time, version-descending within a tie — the same
+	// order console.Versions sorts by, so the two surfaces agree about what
+	// "the latest release" is. An unparseable BuiltAt sorts as the zero time
+	// (last), which is where a manifest that could not be read belongs.
+	parse := func(s string) time.Time {
+		t, _ := time.Parse(time.RFC3339, s)
+		return t
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		ti, tj := parse(out[i].BuiltAt), parse(out[j].BuiltAt)
+		if !ti.Equal(tj) {
+			return ti.After(tj)
+		}
+		return out[i].Version > out[j].Version
+	})
+	if len(out) > releasesCap {
+		out = out[:releasesCap]
+	}
+	return out, nil
+}
+
+// runReleases is `carlos releases`: what has been shipped, newest first,
+// with the label its author typed and the tag it earned if it reached
+// stable. `carlos channels` answers "what is running"; this answers "what is
+// there to run".
+func runReleases(args []string) {
+	fs := flag.NewFlagSet("releases", flag.ExitOnError)
+	app := fs.String("app", "", "app name")
+	acctRaw, acctIDRaw, acctOf := accountFlags(fs)
+	consoleFlag := fs.String("console", "", "console origin to read through (API mode only; default: the only logged-in one)")
+	fs.Parse(args)
+	if *app == "" {
+		log.Fatal("usage: carlos releases -app <a> [-account <sqid-or-name>] [-account-id <sqid>] [-console <origin>]")
+	}
+
+	sess, err := resolveMode(*consoleFlag)
+	if err != nil {
+		log.Fatal(err)
+	}
+	var rows []releaseRow
+	if sess != nil {
+		acct := apiAccount(acctRaw, acctIDRaw)
+		printUsing(stdout, sess)
+		rels, err := sess.releases(context.Background(), acct, *app)
+		if err != nil {
+			log.Fatal(err)
+		}
+		for _, r := range rels {
+			rows = append(rows, releaseRow{Version: r.Version, Label: r.Label, Kind: r.Kind, BuiltAt: r.BuiltAt, Tag: r.Tag})
+		}
+	} else {
+		rows, err = localReleases(context.Background(), openStore(), acctOf(), *app)
+		if err != nil {
+			log.Fatal(err)
+		}
+	}
+
+	if len(rows) == 0 {
+		mutedf(stdout, "no releases yet — carlos ship -app %s <files>\n", *app)
+		return
+	}
+	w := newTable(stdout)
+	fmt.Fprintln(w, "VERSION\tLABEL\tKIND\tBUILT\tTAG")
+	for _, r := range rows {
+		if r.Err != "" {
+			fmt.Fprintf(w, "%s\tERROR: %s\t\t\t%s\n", r.Version, r.Err, r.Tag)
+			continue
+		}
+		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\n", r.Version, r.Label, r.Kind, r.BuiltAt, r.Tag)
 	}
 	w.Flush()
 }

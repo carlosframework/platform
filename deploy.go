@@ -87,7 +87,7 @@ func runDeploy(args []string) {
 	// printBanner=false: the "using ..." line already printed above, before
 	// the instance list — so a listing failure still names the console —
 	// and runShipAPI would otherwise print it a second time.
-	if err := runShipAPI(sess, acct, fs, *app, *ver, *kind, *target, capsSet, false); err != nil {
+	if err := runShipAPI(sess, acct, fs, *app, *ver, *kind, *target, "", "", capsSet, false); err != nil {
 		log.Fatalf("deploy: ship: %v", err)
 	}
 	res, err := sess.promote(ctx, acct, *app, *ver, channel)

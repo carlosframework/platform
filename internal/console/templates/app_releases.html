@@ -25,7 +25,7 @@
     {{if .Err}}
     <td colspan="3" class="error">{{.Err}}</td>
     {{else}}
-    <td><code>{{.Version}}</code></td>
+    <td><code>{{.Version}}</code>{{if .Tag}} <span class="chip chip-env">{{.Tag}}</span>{{end}}</td>
     <td><span title="{{fmtTime .PromotedAt}}">{{ago .PromotedAt}}</span></td>
     <td>{{if .BakedUntil.IsZero}}live{{else}}bakes until ~{{fmtTime .BakedUntil}}{{end}}{{if .FastTrack}} · fast-tracked{{end}}</td>
     {{end}}
@@ -98,13 +98,16 @@ never bakes.</p>
 {{if .Versions}}
 <div class="tablewrap">
 <table>
-  <tr><th>Version</th><th>Kind</th><th>Built</th>{{if .CanPromote}}<th>Promote</th>{{end}}</tr>
+  <tr><th>Version</th><th>Label</th><th>Kind</th><th>Built</th>{{if .CanPromote}}<th>Promote</th>{{end}}</tr>
   {{range .Versions}}
   <tr>
-    <td><code>{{.Version}}</code></td>
+    <td><code>{{.Version}}</code>{{if .Tag}} <span class="chip chip-env">{{.Tag}}</span>{{end}}</td>
     {{if .Err}}
-    <td colspan="2" class="error">{{.Err}}</td>
+    <td colspan="3" class="error">{{.Err}}</td>
     {{else}}
+    <td>{{if .Label}}{{.Label}}{{end}}{{if .Notes}}
+      <details><summary>notes</summary><pre class="changelog">{{.Notes}}</pre></details>
+    {{end}}{{if and (not .Label) (not .Notes)}}—{{end}}</td>
     <td>{{.Kind}}</td>
     <td>{{if .BuiltAt}}{{.BuiltAt}}{{else}}—{{end}}</td>
     {{end}}
@@ -129,6 +132,16 @@ never bakes.</p>
 <pre><code>carlos ship -app {{.Detail.App}} -version $(git rev-parse --short HEAD) -target linux-arm64 &lt;binary&gt;
 carlos ship -app {{.Detail.App}} -kind static -version v1 &lt;site-dir&gt;</code></pre>
 <p class="small">Releases appear here once shipped, and get promoted to channels from this page.</p>
+{{end}}
+
+{{if .Tags}}
+<h2>Tags</h2>
+{{range .Tags}}
+<details>
+  <summary><code>{{.Version}}</code> — <code>{{.Release}}</code>{{if .Actor}} · {{.Actor}}{{end}}</summary>
+  <pre class="changelog">{{.Changelog}}</pre>
+</details>
+{{end}}
 {{end}}
 {{if not .CanPromote}}<p class="small">Promotions disabled: no signing key on this host.</p>{{end}}
 {{template "bottom" .}}{{end}}
