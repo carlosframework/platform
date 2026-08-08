@@ -32,6 +32,40 @@ func TestResolveDeployChannel(t *testing.T) {
 	}
 }
 
+// TestFilterChannelHosts pins the -channel+-host validation fix (task-9
+// review, finding 3): a -host that names no instance at all must error —
+// not silently produce zero hosts, which would let deploy ship and promote
+// against a typo'd host and only then shrug "no instance follows <channel>",
+// blaming the channel and never naming the host. A host that DOES exist but
+// simply isn't on the requested channel is not an error (the caller may be
+// pointing a channel at a host for the first time).
+func TestFilterChannelHosts(t *testing.T) {
+	recs := []apiInstanceRecord{
+		{Host: "a.test", Channel: "edge"},
+		{Host: "b.test", Channel: "beta"},
+	}
+	hosts, err := filterChannelHosts(recs, "edge", "")
+	if err != nil || len(hosts) != 1 || hosts[0] != "a.test" {
+		t.Fatalf("unscoped: %v %v", hosts, err)
+	}
+	hosts, err = filterChannelHosts(recs, "edge", "a.test")
+	if err != nil || len(hosts) != 1 || hosts[0] != "a.test" {
+		t.Fatalf("host-scoped, matching channel: %v %v", hosts, err)
+	}
+	hosts, err = filterChannelHosts(recs, "edge", "b.test")
+	if err != nil {
+		t.Fatalf("an existing host on a different channel must not error: %v", err)
+	}
+	if len(hosts) != 0 {
+		t.Fatalf("b.test follows beta, not edge — must not appear: %v", hosts)
+	}
+	if _, err := filterChannelHosts(recs, "edge", "typo.test"); err == nil {
+		t.Fatal("a -host naming no instance at all must error")
+	} else if !strings.Contains(err.Error(), "typo.test") {
+		t.Fatalf("error must name the offending host: %v", err)
+	}
+}
+
 func TestWatchVersionSucceedsWhenHeaderMatches(t *testing.T) {
 	var mu sync.Mutex
 	ver := "old1234"

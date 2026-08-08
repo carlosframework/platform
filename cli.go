@@ -1470,7 +1470,7 @@ func runShip(args []string) {
 		// branch defers the cleanup of a scratch tarball up to 256MiB).
 		// Evaluated as an argument, the refusal lands before runShipAPI's
 		// body has registered a defer at all.
-		if err := runShipAPI(sess, apiAccount(acctRaw, acctIDRaw), fs, *app, *ver, *kind, *target, capsSet); err != nil {
+		if err := runShipAPI(sess, apiAccount(acctRaw, acctIDRaw), fs, *app, *ver, *kind, *target, capsSet, true); err != nil {
 			log.Fatal(err)
 		}
 		return
@@ -1589,7 +1589,15 @@ var shipTargetRe = regexp.MustCompile(`^[a-z0-9]+-[a-z0-9]+$`)
 // function — including the static kind's scratch temp file cleanup below,
 // up to 256MiB per invocation. Returning lets that defer actually run on
 // every exit path, fatal or not.
-func runShipAPI(sess *apiSession, acct apiAcct, fs *flag.FlagSet, app, ver, kind, target string, capsSet *caps.Set) error {
+//
+// printBanner controls only the "using <console> as <you>" line: true for
+// runShip's own call (unchanged), false for a caller — `carlos deploy` —
+// that already printed its own banner earlier in the same run (before its
+// instance-list call, so a listing failure still names the console) and
+// would otherwise print it twice. The "shipped"/"already shipped" line
+// below is never suppressed; it is the one true account of what ship did,
+// and deploy relies on that rather than printing its own.
+func runShipAPI(sess *apiSession, acct apiAcct, fs *flag.FlagSet, app, ver, kind, target string, capsSet *caps.Set, printBanner bool) error {
 	files := map[string]string{}
 	if kind == "static" {
 		if fs.NArg() != 1 {
@@ -1644,7 +1652,9 @@ func runShipAPI(sess *apiSession, acct apiAcct, fs *flag.FlagSet, app, ver, kind
 		}
 	}
 
-	printUsing(stdout, sess)
+	if printBanner {
+		printUsing(stdout, sess)
+	}
 	res, err := sess.ship(context.Background(), acct, app, ver, kind, files, capsSet)
 	if err != nil {
 		return err

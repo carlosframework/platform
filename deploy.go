@@ -55,9 +55,9 @@ func runDeploy(args []string) {
 		log.Fatal(err)
 	}
 
-	sess := requireAPISession("deploy", *consoleFlag) // API-mode only: member verb
+	sess := requireDeployAPISession(*consoleFlag) // API-mode only: member verb
 	acct := apiAccount(acctRaw, acctIDRaw)
-	printUsing(stdout, sess)
+	printUsing(stdout, sess) // printed HERE, once: runShipAPI's own banner is suppressed below
 	ctx := context.Background()
 	recs, _, err := sess.instanceList(ctx, acct, *app)
 	if err != nil {
@@ -69,11 +69,14 @@ func runDeploy(args []string) {
 		// Explicit channel: no ambiguity to resolve. Watch the instances that
 		// follow it (none is fine — promote still lands; the watch is skipped
 		// with a note, since there is nothing that will serve this channel).
+		// -host is still validated against the instance list even here: a
+		// typo'd host must be its own error, not silently absorbed into "no
+		// instance follows this channel" once ship and promote have already
+		// run (finding 3, task-9 review).
 		channel = *channelFlag
-		for _, r := range recs {
-			if r.Channel == channel && (*hostFlag == "" || r.Host == *hostFlag) {
-				hosts = append(hosts, r.Host)
-			}
+		hosts, err = filterChannelHosts(recs, channel, *hostFlag)
+		if err != nil {
+			log.Fatalf("deploy: %v", err)
 		}
 	} else {
 		channel, hosts, err = resolveDeployChannel(recs, *hostFlag)
@@ -81,10 +84,12 @@ func runDeploy(args []string) {
 			log.Fatalf("deploy: %v", err)
 		}
 	}
-	if err := runShipAPI(sess, acct, fs, *app, *ver, *kind, *target, capsSet); err != nil {
+	// printBanner=false: the "using ..." line already printed above, before
+	// the instance list — so a listing failure still names the console —
+	// and runShipAPI would otherwise print it a second time.
+	if err := runShipAPI(sess, acct, fs, *app, *ver, *kind, *target, capsSet, false); err != nil {
 		log.Fatalf("deploy: ship: %v", err)
 	}
-	fmt.Fprintf(stdout, "%s %s %s\n", colorFor(stdout).ok("shipped"), *app, *ver)
 	res, err := sess.promote(ctx, acct, *app, *ver, channel)
 	if err != nil {
 		log.Fatalf("deploy: promote: %v", err) // a stable 403's console_url surfaces in err
@@ -105,6 +110,29 @@ func runDeploy(args []string) {
 	if err := watchVersion(stdout, targets, *ver, *timeout, 2*time.Second); err != nil {
 		log.Fatalf("deploy: %v", err)
 	}
+}
+
+// requireDeployAPISession resolves signed-in mode for deploy, refusing
+// direct-bucket mode with deploy's OWN message — not instances_cli.go's
+// requireAPISession, whose hardcoded text ("carlos instances %s works
+// through a console... use carlos add instead") names a sub-verb of a
+// different command and advice about routes, neither of which applies to
+// deploy (task-9 review, finding 2). Unlike ship/promote, deploy has no
+// direct-bucket body at all — it is pure console composition — so the
+// refusal also has nowhere to fall back to but naming the two verbs that DO
+// still work in that mode.
+func requireDeployAPISession(consoleFlag string) *apiSession {
+	sess, err := resolveMode(consoleFlag)
+	if err != nil {
+		log.Fatal(err)
+	}
+	if sess == nil {
+		log.Fatal("carlos deploy works through a console, and this shell is in direct bucket mode\n" +
+			"(CARLOS_DEPLOYMENT_BUCKET/CARLOS_DEPLOYMENT_DIR is set). deploy is a member verb with no\n" +
+			"direct-bucket equivalent; unset the store env and run: carlos auth login -console <url>,\n" +
+			"or use carlos ship + carlos promote, which both still work in this mode.")
+	}
+	return sess
 }
 
 // gitShortHead resolves -version's default: the working directory's short
@@ -159,6 +187,39 @@ func resolveDeployChannel(recs []apiInstanceRecord, hostFlag string) (channel st
 		fmt.Fprintf(&b, "%s: %s", ch, strings.Join(byChannel[ch], ", "))
 	}
 	return "", nil, errors.New(b.String())
+}
+
+// filterChannelHosts computes the hosts an EXPLICIT -channel deploy should
+// watch: instance records whose Channel matches, further scoped to hostFlag
+// if given. hostFlag is validated against the instance list up front —
+// independent of channel — so a typo'd -host is its own error before ship
+// and promote ever run, rather than silently producing zero hosts and
+// surfacing as "no instance follows <channel>" once the writes have already
+// landed (task-9 review, finding 3). This mirrors resolveDeployChannel's own
+// host-existence check on the non-explicit-channel branch: an existing host
+// that simply doesn't follow the requested channel is not an error here
+// (the caller may be deploying a channel that host has never served before)
+// — only a host absent from the instance list entirely is.
+func filterChannelHosts(recs []apiInstanceRecord, channel, hostFlag string) ([]string, error) {
+	if hostFlag != "" {
+		found := false
+		for _, r := range recs {
+			if r.Host == hostFlag {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return nil, fmt.Errorf("no instance with host %q", hostFlag)
+		}
+	}
+	var hosts []string
+	for _, r := range recs {
+		if r.Channel == channel && (hostFlag == "" || r.Host == hostFlag) {
+			hosts = append(hosts, r.Host)
+		}
+	}
+	return hosts, nil
 }
 
 // watchTarget is one instance to watch: Host is what gets printed (the
