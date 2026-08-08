@@ -243,6 +243,12 @@ func (s *Server) handleRestoreApp(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.audit(acct, app, addr, "restore", "restored "+app+" from the trash")
+	// Box-consumed (carlos-deploy §3): removing the trash marker re-enables
+	// instance minting for this app, and minting from records is leg 1 of the
+	// fast pass's reconcile. Without the bump a restore is invisible to the
+	// fleet until the hourly floor comes round — the same wait the delete side
+	// already announces its way out of.
+	s.bumpSerial(r.Context())
 	// The anti-ghost rule, said where the person can read it: restoring brings
 	// back releases and channels and no routes at all (spec §3), so an app
 	// restored and left alone serves nothing and nobody can tell why.

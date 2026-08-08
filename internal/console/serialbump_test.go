@@ -365,6 +365,64 @@ func TestWebProductionBumpsSerial(t *testing.T) {
 	}
 }
 
+// TestWebRestoreBumpsSerial: restore is a box-consumed write like every other
+// door here — pulling the trash marker re-enables instance minting for the
+// app, and minting from records is leg 1 of the fast pass's reconcile. An
+// un-announced restore leaves the app un-mintable until the hourly floor,
+// which is exactly the wait the delete side already announces its way out of.
+func TestWebRestoreBumpsSerial(t *testing.T) {
+	fx, c, csrf := trashPageFixture(t)
+
+	before := serial(t, fx)
+	status, _, body := postForm(t, c, fx.u("/trash/restore"),
+		url.Values{"csrf": {csrf}, "app": {"kass"}})
+	if status != http.StatusSeeOther {
+		t.Fatalf("restore = %d, want 303:\n%s", status, body)
+	}
+	if got := serial(t, fx); got != before+1 {
+		t.Fatalf("serial after a restore = %d, want %d", got, before+1)
+	}
+}
+
+// cancelAwareStore is a bucket that honours context cancellation, the way the
+// AWS SDK does and the DirStore (local disk, no ctx checks at all) does not —
+// without it, a canceled-context test here would pass for the wrong reason.
+type cancelAwareStore struct{ release.Store }
+
+func (c cancelAwareStore) Get(ctx context.Context, key string) ([]byte, string, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, "", err
+	}
+	return c.Store.Get(ctx, key)
+}
+
+func (c cancelAwareStore) Put(ctx context.Context, key string, body []byte, ifMatch string) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	return c.Store.Put(ctx, key, body, ifMatch)
+}
+
+// TestBumpSerialOutlivesTheRequest: the announcement is detached from the
+// request context (context.WithoutCancel). By the time a bump runs, the write
+// it announces has already landed and cannot be taken back — so a client that
+// hangs up in that window (a killed CI runner, a closed laptop, a proxy
+// timeout) must not cancel the announcement for a change that is permanently
+// in the bucket. Inheriting the cancellation loses it silently: the fleet
+// waits out the hourly floor for a deploy that already happened.
+func TestBumpSerialOutlivesTheRequest(t *testing.T) {
+	fx := newConsoleFixture(t)
+	fx.srv.cfg.Releases = cancelAwareStore{fx.rel}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel() // the client is already gone
+	fx.srv.bumpSerial(ctx)
+
+	if got := serial(t, fx); got != 1 {
+		t.Fatalf("serial after a bump on a canceled request context = %d, want 1", got)
+	}
+}
+
 // TestBumpSerialSurvivesABrokenStore: the whole contract in one test — a bump
 // against a store that cannot be written returns normally and logs. Every call
 // site depends on this: a user-facing write must never fail, or stall, because
