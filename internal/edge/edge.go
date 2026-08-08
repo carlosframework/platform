@@ -295,6 +295,15 @@ func (e *Edge) Reload() error {
 		default:
 			continue // no backend to reach
 		}
+		// The deploy watch's proof and the human "verify with the binary you
+		// built" tell (carlos-deploy spec §7): the version this route is
+		// serving, from the row the adopt pass stamps AFTER the restart.
+		// Server:-header-grade disclosure, ruled public 2026-08-08. Reload
+		// rebuilds these handlers on every registry change — Fingerprint is
+		// content-accurate since #15 closed, so the header can't go stale.
+		if t.Version != "" {
+			proxy = versionHeader(t.Version, proxy)
+		}
 		// Hibernation is per-host: only an instance whose route carries the
 		// hibernate flag is activator-managed; unflagged instances and sibling
 		// services are proxied straight. With an activator wired but no route
@@ -862,6 +871,20 @@ func (e *Edge) Watch(stop <-chan struct{}) {
 		}
 		log.Printf("edge: registry changed — reloaded (%d route(s))", len(e.current()))
 	}
+}
+
+// versionHeader wraps next so every response also carries
+// X-Carlos-Version: ver — the deploy watch's proof (carlos-deploy spec §7)
+// that this route is serving the version it was told to. It wraps the
+// finished handler rather than reaching inside it, so it never interferes
+// with a ReverseProxy's ModifyResponse purge-header hook or the activator's
+// dispatch — both already ran (or will run inside next) by the time this
+// sets the header.
+func versionHeader(ver string, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Carlos-Version", ver)
+		next.ServeHTTP(w, r)
+	})
 }
 
 // unixProxy reverse-proxies to a backend listening on a unix socket,
