@@ -1241,6 +1241,48 @@ func TestFingerprintIgnoresAGrant(t *testing.T) {
 	}
 }
 
+// TestFingerprintSeesSameLengthVersionSwap pins issue #15: a same-length
+// version rewrite (git short shas are always the same length) must change
+// the fingerprint, or the edge's X-Carlos-Version header goes stale.
+func TestFingerprintSeesSameLengthVersionSwap(t *testing.T) {
+	reg := openTestRegistry(t)
+	rt := Route{Host: "fp.example.test", Kind: "instance", App: "echo", Status: "ready", Version: "abc1234"}
+	if err := reg.Upsert(rt); err != nil {
+		t.Fatal(err)
+	}
+	before, err := reg.Fingerprint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.SetVersions("fp.example.test", "def5678", "abc1234"); err != nil {
+		t.Fatal(err)
+	}
+	after, err := reg.Fingerprint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if before == after {
+		t.Fatal("same-length version swap invisible to Fingerprint (issue #15)")
+	}
+}
+
+func TestFingerprintSeesSameLengthChannelSwap(t *testing.T) {
+	reg := openTestRegistry(t)
+	rt := Route{Host: "fp2.example.test", Kind: "instance", App: "echo", Status: "ready", Channel: "canary/1"}
+	if err := reg.Upsert(rt); err != nil {
+		t.Fatal(err)
+	}
+	before, _ := reg.Fingerprint()
+	rt.Channel = "canary/2"
+	if err := reg.Upsert(rt); err != nil {
+		t.Fatal(err)
+	}
+	after, _ := reg.Fingerprint()
+	if before == after {
+		t.Fatal("same-length channel swap invisible to Fingerprint (issue #15)")
+	}
+}
+
 func TestTunnelColumnRoundTrips(t *testing.T) {
 	reg := openTestRegistry(t)
 	if err := reg.Upsert(Route{Host: "demo.example", Kind: "instance", Status: "ready"}); err != nil {
