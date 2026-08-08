@@ -12,7 +12,14 @@
 // a broken spawn path.
 package cgroup
 
-import "strings"
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync/atomic"
+)
 
 // execPrefix is the ONE definition of the per-host exec cgroup naming —
 // activator.ExecName and the sampler's directory match both come through
@@ -49,4 +56,109 @@ func ParseSelfCgroup(data string) (string, bool) {
 		return p, true
 	}
 	return "", false
+}
+
+// Manager owns the delegated subtree. A nil *Manager is the documented
+// "no delegation" state: every method is nil-safe and degrades to today's
+// behavior.
+type Manager struct {
+	root string
+	logf func(string, ...any)
+	// fallback, once latched, means clone3-into-cgroup is refused here (a
+	// seccomp filter older than the syscall, an old kernel) and children are
+	// started normally then moved by PID. A filter is static for the life of
+	// the process, so retrying the syscall on every spawn buys nothing.
+	fallback atomic.Bool
+}
+
+// Root is the delegated subtree's path — the sampler's third scan root.
+// "" for a nil manager (no delegation): the sampler skips an empty root.
+func (m *Manager) Root() string {
+	if m == nil {
+		return ""
+	}
+	return m.root
+}
+
+// Setup arms exec-child accounting for the running agent: resolve our own
+// cgroup from /proc/self/cgroup and run the delegation dance there. Any
+// failure — v1-only box, old unit file without Delegate=, a test, darwin —
+// returns nil with one logged line, and every spawn behaves exactly as
+// today. Fail toward absent readings, never toward a broken spawn path.
+func Setup(logf func(string, ...any)) *Manager {
+	b, err := os.ReadFile("/proc/self/cgroup")
+	if err != nil {
+		logf("agent: exec-child accounting disabled: %v", err)
+		return nil
+	}
+	rel, ok := ParseSelfCgroup(string(b))
+	if !ok {
+		logf("agent: exec-child accounting disabled: no cgroup v2 path in /proc/self/cgroup")
+		return nil
+	}
+	m, err := SetupAt(filepath.Join("/sys/fs/cgroup", rel), logf)
+	if err != nil {
+		logf("agent: exec-child accounting disabled (no delegated subtree — unit file without Delegate=?): %v", err)
+		return nil
+	}
+	logf("agent: exec-child accounting armed (delegated subtree %s)", m.Root())
+	return m
+}
+
+// SetupAt is the delegation dance against an explicit subtree root — the
+// testable core Setup wraps, and the constructor activator tests use over a
+// temp-dir fixture. Order matters: probe, move self to a leaf, THEN enable
+// controllers — cgroup v2 refuses subtree_control writes while the cgroup
+// itself still has member processes ("no internal processes").
+func SetupAt(root string, logf func(string, ...any)) (*Manager, error) {
+	// 1. Probe live delegation: both control files must be writable by us.
+	// systemd chowns exactly these to User= when Delegate= is set; without
+	// it this open is the cheap, side-effect-free "no" that keeps an
+	// undelegated box on today's path.
+	for _, name := range []string{"cgroup.procs", "cgroup.subtree_control"} {
+		f, err := os.OpenFile(filepath.Join(root, name), os.O_WRONLY, 0)
+		if err != nil {
+			return nil, fmt.Errorf("probe delegation: %w", err)
+		}
+		f.Close()
+	}
+	// 2. Move ourselves into a supervise/ leaf, making step 3 legal.
+	sup := filepath.Join(root, "supervise")
+	if err := os.MkdirAll(sup, 0o755); err != nil {
+		return nil, fmt.Errorf("create supervise leaf: %w", err)
+	}
+	if err := os.WriteFile(filepath.Join(sup, "cgroup.procs"), []byte(strconv.Itoa(os.Getpid())), 0o644); err != nil {
+		return nil, fmt.Errorf("move self into supervise leaf: %w", err)
+	}
+	// 3. Enable the controllers per-child cgroups need for memory.current,
+	// io.stat and pids accounting (cpu.stat exists regardless, but +cpu
+	// keeps utilization attributable). One write, all four: the kernel
+	// applies subtree_control writes atomically.
+	if err := os.WriteFile(filepath.Join(root, "cgroup.subtree_control"), []byte("+cpu +memory +io +pids"), 0o644); err != nil {
+		return nil, fmt.Errorf("enable controllers: %w", err)
+	}
+	m := &Manager{root: root, logf: logf}
+	// 4. Sweep per-host dirs a previous agent left behind — empty after a
+	// restart killed their members. rmdir refuses a non-empty dir, which is
+	// exactly the tolerance we want.
+	m.sweepStale()
+	return m, nil
+}
+
+// sweepStale removes leftover carlos-exec@* dirs under the root. Failures
+// are logged and tolerated: a dir that won't rmdir has something alive in
+// it, and killing is the service manager's job, not ours.
+func (m *Manager) sweepStale() {
+	entries, err := os.ReadDir(m.root)
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		if !e.IsDir() || !IsExecName(e.Name()) {
+			continue
+		}
+		if err := os.Remove(filepath.Join(m.root, e.Name())); err != nil {
+			m.logf("cgroup: stale %s not removed: %v", e.Name(), err)
+		}
+	}
 }
