@@ -11,7 +11,9 @@ package release
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"os"
 	"sort"
 	"strings"
 	"time"
@@ -53,8 +55,9 @@ func GetTag(ctx context.Context, s Store, acct, app, version string) (*Tag, erro
 }
 
 // ListTags lists an app's tags, semver-descending — newest line first,
-// which string order gets wrong the day 0.10.0 exists. A key that does not
-// parse as a semver tag is skipped, not fatal.
+// which string order gets wrong the day 0.10.0 exists. Skips key names
+// that don't parse as semver and os.ErrNotExist misses (list/delete race).
+// Returns other GetTag errors wrapped with the key.
 func ListTags(ctx context.Context, s Store, acct, app string) ([]Tag, error) {
 	prefix := TagsPrefix(acct, app)
 	keys, err := s.List(ctx, prefix)
@@ -69,7 +72,10 @@ func ListTags(ctx context.Context, s Store, acct, app string) ([]Tag, error) {
 		}
 		t, err := GetTag(ctx, s, acct, app, name)
 		if err != nil {
-			continue
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			return nil, fmt.Errorf("tag at %s: %w", k, err)
 		}
 		out = append(out, *t)
 	}

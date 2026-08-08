@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"strings"
 	"testing"
 	"time"
 )
@@ -56,5 +57,27 @@ func TestTagImmutable(t *testing.T) {
 	b.Release = "0.5.0-4"
 	if err := writeTag(ctx, s, "acct1", "km", &b); err == nil {
 		t.Fatal("conflicting rewrite accepted")
+	}
+}
+
+func TestTagListErrors(t *testing.T) {
+	s := NewDirStore(t.TempDir())
+	ctx := context.Background()
+	// Write a valid tag and a garbage tag (malformed JSON).
+	good := Tag{Schema: 1, Version: "0.5.0", Release: "0.5.0-1", TaggedAt: time.Now().UTC()}
+	if err := writeTag(ctx, s, "acct1", "km", &good); err != nil {
+		t.Fatal(err)
+	}
+	// Write garbage bytes directly to a valid tag key.
+	if _, err := s.Put(ctx, TagKey("acct1", "km", "0.7.0"), []byte("not json"), ""); err != nil {
+		t.Fatal(err)
+	}
+	// ListTags should return an error naming the key, not silently skip it.
+	_, err := ListTags(ctx, s, "acct1", "km")
+	if err == nil {
+		t.Fatal("ListTags accepted malformed JSON")
+	}
+	if !strings.Contains(err.Error(), "0.7.0") {
+		t.Fatalf("error does not name the key: %v", err)
 	}
 }
