@@ -12,6 +12,75 @@
 </p>
 {{end}}
 
+{{with .ReleaseSummary}}
+<section class="pagehead" aria-label="Release status">
+  {{if .HasLive}}
+  <p>Live: <code>{{.LiveVersion}}</code> <span class="small">— promoted {{ago .LivePromotedAt}}{{if .LiveActor}} by {{.LiveActor}}{{end}}</span></p>
+  {{else if .LiveErr}}
+  <p>We can't tell what's live right now — it usually recovers on its own; check again shortly.</p>
+  {{else}}
+  <p>Nothing is live yet.</p>
+  {{end}}
+  {{if .NextVersion}}
+  <p>Next up: <code>{{.NextVersion}}</code> on beta — {{if .NextBakedUntil.IsZero}}ready to go live now{{else}}goes live {{until .NextBakedUntil}}{{end}}.</p>
+  {{if and $.CanPromote $.IsOwner}}
+  <form method="post" action="{{$.Base}}/apps/{{$.Detail.App}}/promote">
+    <input type="hidden" name="csrf" value="{{$.CSRF}}">
+    <input type="hidden" name="channel" value="stable">
+    <input type="hidden" name="version" value="{{.NextVersion}}">
+    <input type="hidden" name="back" value="releases">
+    <button type="submit" class="btn">Make {{.NextVersion}} live</button>
+  </form>
+  {{else}}
+  <p class="small">Only an account owner can make it live.</p>
+  {{end}}
+  {{end}}
+</section>
+{{end}}
+
+{{if .Versions}}
+<details class="reveal" open>
+<summary>All versions ({{len .Versions}})</summary>
+<div class="tablewrap">
+<table>
+  <tr><th>Version</th><th>Label</th><th>Kind</th><th>Built</th>{{if .CanPromote}}<th>Promote</th>{{end}}</tr>
+  {{range .Versions}}
+  <tr>
+    <td><code>{{.Version}}</code>{{if .Tag}} <span class="chip chip-env">{{.Tag}}</span>{{end}}</td>
+    {{if .Err}}
+    <td colspan="3" class="error">{{.Err}}</td>
+    {{else}}
+    <td>{{if .Label}}{{.Label}}{{end}}{{if .Notes}}
+      <details><summary>notes</summary><pre class="changelog">{{.Notes}}</pre></details>
+    {{end}}{{if and (not .Label) (not .Notes)}}—{{end}}</td>
+    <td>{{.Kind}}</td>
+    <td>{{if .BuiltAt}}{{.BuiltAt}}{{else}}—{{end}}</td>
+    {{end}}
+    {{if $.CanPromote}}<td>
+      <form method="post" action="{{$.Base}}/apps/{{$.Detail.App}}/promote">
+        <input type="hidden" name="csrf" value="{{$.CSRF}}">
+        <input type="hidden" name="version" value="{{.Version}}">
+        <input type="hidden" name="back" value="releases">
+        <select name="channel" aria-label="Channel to promote {{.Version}} to">
+          {{range $.Detail.Channels}}<option value="{{.Name}}">{{.Name}}</option>{{end}}
+        </select>
+        <button type="submit" class="btn-sm">Promote</button>
+      </form>
+    </td>{{end}}
+  </tr>
+  {{end}}
+</table>
+</div>
+</details>
+{{else}}
+<p>Nothing shipped yet. Ship your first release from your repo:</p>
+<pre><code>carlos ship -app {{.Detail.App}} -version $(git rev-parse --short HEAD) -target linux-arm64 &lt;binary&gt;
+carlos ship -app {{.Detail.App}} -kind static -version v1 &lt;site-dir&gt;</code></pre>
+<p class="small">Releases appear here once shipped, and get promoted to channels from this page.</p>
+{{end}}
+
+<details class="reveal">
+<summary>Release pipeline — channels, test versions, and the promotion ladder</summary>
 {{template "ladder" .}}
 
 <h2>Channels</h2>
@@ -92,46 +161,6 @@
 {{end}}
 {{end}}
 
-<h2>Releases</h2>
-{{if .Versions}}
-<div class="tablewrap">
-<table>
-  <tr><th>Version</th><th>Label</th><th>Kind</th><th>Built</th>{{if .CanPromote}}<th>Promote</th>{{end}}</tr>
-  {{range .Versions}}
-  <tr>
-    <td><code>{{.Version}}</code>{{if .Tag}} <span class="chip chip-env">{{.Tag}}</span>{{end}}</td>
-    {{if .Err}}
-    <td colspan="3" class="error">{{.Err}}</td>
-    {{else}}
-    <td>{{if .Label}}{{.Label}}{{end}}{{if .Notes}}
-      <details><summary>notes</summary><pre class="changelog">{{.Notes}}</pre></details>
-    {{end}}{{if and (not .Label) (not .Notes)}}—{{end}}</td>
-    <td>{{.Kind}}</td>
-    <td>{{if .BuiltAt}}{{.BuiltAt}}{{else}}—{{end}}</td>
-    {{end}}
-    {{if $.CanPromote}}<td>
-      <form method="post" action="{{$.Base}}/apps/{{$.Detail.App}}/promote">
-        <input type="hidden" name="csrf" value="{{$.CSRF}}">
-        <input type="hidden" name="version" value="{{.Version}}">
-        <input type="hidden" name="back" value="releases">
-        <select name="channel">
-          {{range $.Detail.Channels}}<option value="{{.Name}}">{{.Name}}</option>{{end}}
-        </select>
-        <input type="text" name="new_channel" placeholder="or a new channel" size="14">
-        <button type="submit" class="btn-sm">Promote</button>
-      </form>
-    </td>{{end}}
-  </tr>
-  {{end}}
-</table>
-</div>
-{{else}}
-<p>Nothing shipped yet. Ship your first release from your repo:</p>
-<pre><code>carlos ship -app {{.Detail.App}} -version $(git rev-parse --short HEAD) -target linux-arm64 &lt;binary&gt;
-carlos ship -app {{.Detail.App}} -kind static -version v1 &lt;site-dir&gt;</code></pre>
-<p class="small">Releases appear here once shipped, and get promoted to channels from this page.</p>
-{{end}}
-
 {{if .Tags}}
 <h2>Tags</h2>
 {{range .Tags}}
@@ -141,5 +170,6 @@ carlos ship -app {{.Detail.App}} -kind static -version v1 &lt;site-dir&gt;</code
 </details>
 {{end}}
 {{end}}
+</details>
 {{if not .CanPromote}}<p class="small">Promotions disabled: no signing key on this host.</p>{{end}}
 {{template "bottom" .}}{{end}}

@@ -551,7 +551,7 @@ func TestReleasesTab(t *testing.T) {
 	}
 	for _, want := range []string{
 		`aria-current="page">Releases</a>`,
-		"<h2>Channels</h2>", "<h2>Canaries</h2>", "<h2>Releases</h2>",
+		"<h2>Channels</h2>", "<h2>Canaries</h2>", "All versions (",
 	} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("releases tab missing %q", want)

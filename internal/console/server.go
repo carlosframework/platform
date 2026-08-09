@@ -446,13 +446,16 @@ type page struct {
 	Flash    string // one-shot success notice (cookie-carried across a redirect)
 	FlashErr string // one-shot error notice
 
-	Apps       []appRow        // account home
-	Detail     *AppView        // /a/{sqid}/apps/{app}
-	Versions   []VersionView   // app page: shipped releases, newest first
-	Tags       []release.Tag   // releases tab: every tag this app has cut, changelog and all
-	Instances  *InstanceReport // app page: the app's self-report, nil when unpolled
-	Events     []Event         // app page: recent console actions, newest first
-	CanPromote bool            // a signing key is configured on this host
+	Apps     []appRow      // account home
+	Detail   *AppView      // /a/{sqid}/apps/{app}
+	Versions []VersionView // app page: shipped releases, newest first
+	Tags     []release.Tag // releases tab: every tag this app has cut, changelog and all
+	// ReleaseSummary is the Releases tab's lede strip: what is live and
+	// what is next, folded from Detail.Channels once the tab has them.
+	ReleaseSummary ReleaseSummary
+	Instances      *InstanceReport // app page: the app's self-report, nil when unpolled
+	Events         []Event         // app page: recent console actions, newest first
+	CanPromote     bool            // a signing key is configured on this host
 
 	// App page: how a canary channel gets a URL, rendered as commands the
 	// reader can actually run from where they are reading. Computed
@@ -1506,6 +1509,7 @@ func (s *Server) handleAppReleases(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	p.ReleaseSummary = assembleReleaseSummary(p.Detail.Channels)
 	versions, err := Versions(s.cfg.Releases, acct.Sqid, p.AppName)
 	if err != nil {
 		log.Printf("console: versions %s: %v", p.AppName, err)

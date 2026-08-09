@@ -1,7 +1,7 @@
 {{define "ladder"}}
-<h2>Ladder</h2>
-<p class="small">The same build climbs canary → edge → beta → stable; a
-promotion moves a signed pointer, and hosts follow their channel.</p>
+<h2>The ladder</h2>
+<p class="small">Every version climbs the same steps — canary (test) → edge → beta → stable (live).
+Promoting moves it one step up; the machines following that step pick it up.</p>
 {{with .Detail.Production}}
 <div class="bake">
   {{if .Err}}
@@ -88,7 +88,7 @@ promotion moves a signed pointer, and hosts follow their channel.</p>
           {{end}}
         </ul>
         {{else}}
-        <p class="small">No host follows this channel.</p>
+        <p class="small">No machine follows this channel.</p>
         {{end}}
       </div>
       {{end}}
@@ -109,7 +109,7 @@ promotion moves a signed pointer, and hosts follow their channel.</p>
       {{else if .Up.Note}}
       <span class="small">{{.Up.Note}}</span>
       {{else}}
-      <span class="small">Promoting to {{.Up.To}} is the account owner's to do.</span>
+      <span class="small">Only an account owner can promote to {{.Up.To}}.</span>
       {{end}}
     </div>
     {{end}}
