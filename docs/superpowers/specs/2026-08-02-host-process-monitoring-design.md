@@ -46,6 +46,14 @@ cgroup v2 files, never `ps` scraping:
   Discovery therefore scans the top level of `system.slice` **and** one
   level down inside each `system-*.slice` child; a top-level-only scan
   finds every platform unit and no tenant at all.
+  **Amended 2026-08-08 (exec-child accounting,
+  `2026-08-07-exec-child-accounting-design.md`):** a third scan root was
+  added — the subtree systemd delegates to `carlos-edge.service`, where
+  exec-backed instances (children of the agent, no unit of their own) are
+  accounted in per-host `carlos-exec@<host>` cgroups. Those keys are
+  deliberately not `.service` names: no such units exist. Member-less
+  dirs are skipped (absence is the data), and a box without delegation
+  simply has no third root.
 - Per unit: CPU fraction (`cpu.stat` usage_usec delta over wall clock),
   `memory.current`, `memory.peak`, and cumulative read/write bytes from
   `io.stat`.

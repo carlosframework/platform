@@ -116,10 +116,23 @@ func TestBootstrapWritesUnitsToStagingDir(t *testing.T) {
 		"SystemCallFilter=@system-service",
 		"User=carlos",
 		"Restart=always",
+		// Delegation is the SOLE mechanism behind exec-instance readings
+		// fleet-wide (exec-child accounting spec): without it the agent's
+		// cgroup manager degrades to nil and every exec-backed tenant goes
+		// blind on the Instances page.
+		"Delegate=cpu memory io pids",
 	} {
 		if !strings.Contains(string(edge), want) {
 			t.Errorf("carlos-edge.service: missing %q", want)
 		}
+	}
+	// The counterpart of Delegate=: ProtectControlGroups would mount the
+	// cgroup tree read-only and silently un-arm delegation. Its hardening is
+	// retained by ownership (DAC) instead — see the unit file's comment. A
+	// future "hardening cleanup" that re-adds it must fail here, not on the
+	// fleet.
+	if strings.Contains(string(edge), "ProtectControlGroups=") {
+		t.Error("carlos-edge.service: the ProtectControlGroups= directive is deliberately absent (Delegate= needs the subtree writable); do not re-add it")
 	}
 
 	// The tenant socket unit: systemd owns the listener as carlos so the
