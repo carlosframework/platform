@@ -139,6 +139,28 @@ func TestOverviewSumsOnlyReportingInstances(t *testing.T) {
 	}
 }
 
+// PrimaryHost is the apex of this account's OWN routes — Task 2's apexHost
+// reused here, so the headline's "live at" link names the same host
+// summarize's account table does (same fixture shape as
+// TestSummarizeVerdictAndURL in server_test.go).
+func TestOverviewPrimaryHost(t *testing.T) {
+	view := &AppView{App: "kass", Routes: []RouteView{
+		{Host: "kass.bab.oncarlos.com", Account: "bab", Kind: "instance"},
+		{Host: "kass.example.com", Account: "bab", Kind: "instance"},
+		// Another account's same-named app: not this dashboard's host.
+		{Host: "kass.theirs.oncarlos.com", Account: "cdef", Kind: "instance"},
+	}}
+	st := assembleOverview(view, "bab", nil, nil)
+	if st.PrimaryHost != "kass.example.com" {
+		t.Fatalf("PrimaryHost = %q, want the apex host kass.example.com", st.PrimaryHost)
+	}
+
+	empty := assembleOverview(&AppView{App: "kass"}, "bab", nil, nil)
+	if empty.PrimaryHost != "" {
+		t.Fatalf("PrimaryHost = %q, want empty with no routes", empty.PrimaryHost)
+	}
+}
+
 // Attention means someone has to do something: DNS that is not pointing here,
 // or issuance that failed. A cert mid-issuance is patience, not attention —
 // badging it would make every new domain look broken for its first minute.
@@ -282,13 +304,23 @@ func TestOverviewPageRendersTiles(t *testing.T) {
 	if !strings.Contains(body, `class="tile"`) {
 		t.Fatalf("no tiles on the Overview:\n%s", body)
 	}
-	// The fixture's stable holds v1 — the number the "Live now" tile exists
-	// to show.
-	if !strings.Contains(body, "Live now") || !strings.Contains(body, "<code>v1</code>") {
-		t.Fatalf("the Live now tile does not show what stable serves:\n%s", body)
+	// The fixture's stable holds v1 — the number the headline exists to show.
+	if !strings.Contains(body, "<code>v1</code>") {
+		t.Fatalf("the headline does not show what stable serves:\n%s", body)
 	}
-	if !strings.Contains(body, "on stable · promoted") {
-		t.Fatalf("the Live now tile does not say when it was promoted:\n%s", body)
+	// The fixture's two domains need attention, which outranks everything
+	// else in healthVerdict — the headline verdict this page exists to show.
+	if !strings.Contains(body, "Needs attention") {
+		t.Fatalf("the headline verdict is missing:\n%s", body)
+	}
+	if !strings.Contains(body, "Machines") {
+		t.Fatalf("no Machines tile on the Overview:\n%s", body)
+	}
+	if strings.Contains(body, "stable pointer unreadable") {
+		t.Fatalf("stale tile copy still rendered:\n%s", body)
+	}
+	if strings.Contains(body, "Supply-chain bake") {
+		t.Fatalf("the Overview still says Supply-chain bake:\n%s", body)
 	}
 	if strings.Contains(body, `id="rung-`) {
 		t.Fatalf("the ladder is still rendered on the Overview:\n%s", body)

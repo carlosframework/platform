@@ -51,6 +51,10 @@ type OverviewStats struct {
 	Verdict      string
 	VerdictLabel string
 
+	// PrimaryHost is the apex host, for the headline's "live at" link; empty
+	// when no routes.
+	PrimaryHost string
+
 	// Current resource use summed across every reporting instance. Nil when
 	// nothing reports — the tiles render the em-dash, never zeros.
 	CPUSum *float64
@@ -149,6 +153,13 @@ func assembleOverview(view *AppView, acct string, metrics []InstanceMetrics, ver
 		st.LatestVersion = versions[0].Version
 	}
 	st.Verdict, st.VerdictLabel = healthVerdict(st)
+	var mine []RouteView
+	for _, rt := range view.Routes {
+		if rt.Account == acct {
+			mine = append(mine, rt)
+		}
+	}
+	st.PrimaryHost = apexHost(mine)
 	return st
 }
 

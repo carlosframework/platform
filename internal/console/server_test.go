@@ -534,7 +534,7 @@ func TestOverviewIsALadderNotAnEverythingPage(t *testing.T) {
 			t.Fatalf("overview still renders %q", gone)
 		}
 	}
-	for _, want := range []string{`class="tiles stat-tiles"`, "Releases", "Domains", "Instances"} {
+	for _, want := range []string{`class="tiles stat-tiles"`, "Machines", "Web addresses", "Versions"} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("overview missing %q", want)
 		}
@@ -1207,7 +1207,7 @@ func TestPromotionsDisabledWithoutKey(t *testing.T) {
 	csrf := sessionToken(t, fx, c)
 
 	_, _, body := get(t, c, fx.u("/apps/kass"))
-	if !strings.Contains(body, "Promotions disabled: no signing key on this host.") {
+	if !strings.Contains(body, "Deploys are temporarily unavailable on this console.") {
 		t.Fatal("keyless console is missing the disabled note")
 	}
 	// The Domains section is a read — keyless (read-only) mode still renders it.
