@@ -31,6 +31,7 @@ import (
 
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/release"
+	"github.com/carlosframework/platform/internal/status"
 )
 
 // instanceStoreTimeout bounds every store round trip these handlers make,
@@ -152,8 +153,77 @@ func (s *Server) instanceManifest(ctx context.Context, w http.ResponseWriter, ac
 	}
 }
 
+// instanceListRecord wraps provision.Record with the console's own
+// staged_version join (Task 8, issue #78) rather than adding the field to
+// Record itself: Record is the wire shape CreateRecord persists to the
+// bucket, and staged_version is never written there — it is computed fresh
+// at every list call from status/boxes/*.json, so giving Record the field
+// would risk a future write path serializing a stale or zero value into a
+// stored record that this join was never meant to touch.
+type instanceListRecord struct {
+	provision.Record
+	// StagedVersion is registry.Route.Version as last reported by whichever
+	// box's adopt pass claimed this host, read from that box's own
+	// status/boxes/<label>.json (internal/status's bucket-private Metrics
+	// block — see its package doc). Empty both for a host no box has ever
+	// reported AND for one whose last-reporting box has gone stale (see
+	// stagedVersions below, which asks status.BoxStale the same question
+	// the operator fleet page does): fresh-ish for as long as some box keeps
+	// reporting it, but a box that has gone silent drops OUT of the join
+	// rather than going on serving that box's last-known version as if it
+	// were current. The deploy watch does NOT read this field.
+	StagedVersion string `json:"staged_version"`
+}
+
+// stagedVersions builds a host -> version map from every NON-STALE box's own
+// private RouteVersions (status/boxes/*.json), through status.LoadBoxes —
+// the same loader the operator fleet page's HostRows reads through
+// (internal/console/view.go) — and status.BoxStale, the fleet's one
+// staleness rule (internal/status/fleet.go: "Every caller ... asks this
+// function, never its own subtraction"). A box that stopped reporting is
+// EXCLUDED from the join entirely rather than contributing its last-known
+// reading: the alternative would let a route adopted a week ago on a now-
+// dark box keep answering staged_version queries as if it were as current
+// as a box that reported thirty seconds ago, which is exactly the kind of
+// reassuring-but-wrong answer internal/status's whole design refuses to
+// give (see BoxStale's own doc). now is passed in, not read internally, so
+// this and BuildFleet/HostRows always vote on staleness using the request's
+// own clock rather than three independent time.Now() calls that could
+// disagree at a period boundary.
+//
+// A store that cannot be listed at all — not one corrupt object, the whole
+// read failing — degrades to "no staged versions known" rather than
+// answering a 500: this join is best-effort observability on top of the
+// list, never load-bearing for it. A nil store (a console with no
+// deployment bucket configured) is not reachable via handleAPIInstanceList
+// today — instanceGate already refuses those with a 503 before this ever
+// runs — but the nil check is kept here too so this helper degrades safely
+// for any future caller that reaches it before that gate.
+func stagedVersions(ctx context.Context, s release.Store, now time.Time) map[string]string {
+	if s == nil {
+		return nil
+	}
+	boxes, err := status.LoadBoxes(ctx, s)
+	if err != nil {
+		log.Printf("console: api instances: could not load status boxes for staged_version: %v", err)
+		return nil
+	}
+	versions := map[string]string{}
+	for _, b := range boxes {
+		if b.Metrics == nil || status.BoxStale(b, now, status.SnapshotPeriod) {
+			continue
+		}
+		for host, v := range b.Metrics.RouteVersions {
+			versions[host] = v
+		}
+	}
+	return versions
+}
+
 // handleAPIInstanceList answers `carlos instances list`: this app's records,
-// capped and honest about the cap.
+// capped and honest about the cap, each carrying its best-effort
+// staged_version (Task 8, issue #78) — fresh-ish while some box keeps
+// reporting the host, dropped rather than stale once none does.
 func (s *Server) handleAPIInstanceList(w http.ResponseWriter, r *http.Request) {
 	_, acct, app, ok := s.instanceGate(w, r)
 	if !ok {
@@ -167,10 +237,12 @@ func (s *Server) handleAPIInstanceList(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, http.StatusBadGateway, "could not list instances")
 		return
 	}
-	if recs == nil {
-		recs = []provision.Record{}
+	versions := stagedVersions(ctx, s.cfg.Releases, time.Now())
+	out := make([]instanceListRecord, len(recs))
+	for i, rec := range recs {
+		out[i] = instanceListRecord{Record: rec, StagedVersion: versions[rec.Host]}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"instances": recs, "truncated": truncated})
+	writeJSON(w, http.StatusOK, map[string]any{"instances": out, "truncated": truncated})
 }
 
 // handleAPIInstanceGet answers one record. A host with no record is the
@@ -320,6 +392,10 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 	// response, behind an interface the deployment configures (nil =
 	// wildcard-covered). Recorded, not built.
 	s.audit(acct, app, principal, "instance-create", "created instance "+host+" (cli)")
+	// The record is what a box's reconcile leg mints a route from, so this is
+	// a box-consumed write (carlos-deploy §3): announce it, and the instance
+	// is serving seconds after signup instead of on the hour.
+	s.bumpSerial(ctx)
 	writeJSON(w, http.StatusCreated, rec)
 }
 
@@ -365,6 +441,9 @@ func (s *Server) handleAPIInstanceDelete(w http.ResponseWriter, r *http.Request)
 	// the store, and the fact worth recording is that this principal asked
 	// for this host to stop existing.
 	s.audit(acct, app, principal, "instance-delete", "deleted instance "+host+" (cli)")
+	// Retiring a route is reconcile's work too, and the direction people want
+	// FAST: the announcement is what takes the route down in seconds.
+	s.bumpSerial(ctx)
 	writeJSON(w, http.StatusOK, map[string]any{"result": "deleted"})
 }
 
@@ -549,6 +628,9 @@ func (s *Server) handleAPIInstanceEnable(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	s.audit(acct, app, addr, "instance-enable", "enabled instances under "+domain+" (cli)")
+	// The manifest names the channel every minted route follows, so a change
+	// here changes what boxes converge onto — reconcile reads it each pass.
+	s.bumpSerial(ctx)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"app": app, "domain": m.Domain, "pool": m.Pool, "channel": m.Channel,
 		"regions": m.Regions, "seed": m.Seed,

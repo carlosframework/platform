@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"html/template"
 	"log"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -23,6 +24,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/domains"
+	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/status"
 )
@@ -32,6 +34,19 @@ var tmplFS embed.FS
 
 var templates = template.Must(template.New("").Funcs(template.FuncMap{
 	"fmtTime": func(t time.Time) string { return t.UTC().Format("2006-01-02 15:04 UTC") },
+	// ago renders a past instant the way a person scanning a dashboard reads
+	// one — "2h4m ago" — at humanAge's deliberately coarse resolution. The
+	// absolute stamp stays available where precision matters (title attrs,
+	// the Activity tab); a zero time is unknown, so it dashes out.
+	"ago": func(t time.Time) string {
+		if t.IsZero() {
+			return "—"
+		}
+		return humanAge(time.Since(t)) + " ago"
+	},
+	// trashCooloffDays is the deletion policy's restore window, in the unit
+	// the Settings page speaks. One source: release.TrashCooloff.
+	"trashCooloffDays": func() int { return int(release.TrashCooloff.Hours() / 24) },
 	// The fleet template's em-dash helpers: fleet.json's null-propagation
 	// rule (internal/status/fleet.go) means these *string/*int/*bool fields
 	// are unknown, not zero, and unknown must render as a titled em-dash —
@@ -164,6 +179,13 @@ type Config struct {
 	// does not exist, and the handler refuses with a pointer at the
 	// operator's store-mode `carlos instances enable`.
 	AppsDomain string
+	// RedirectHosts are request hosts this console answers with a permanent
+	// redirect to Origin (CONSOLE_REDIRECT_HOSTS, comma-separated) — retired
+	// hostnames after a canonical-origin move. Opt-in per host: hostnames
+	// that must keep serving the API in place (CLI bearer tokens are
+	// host-agnostic, and POSTs through an unexpected redirect are how
+	// clients break) simply aren't listed.
+	RedirectHosts []string
 }
 
 // Server is the console's http.Handler.
@@ -175,6 +197,9 @@ type Server struct {
 	instances *instanceFetcher
 	secure    bool       // Secure cookies iff the origin is https
 	cli       *cliLimits // rate limits on the CLI-identity endpoints (authcli.go)
+	// redirects is cfg.RedirectHosts, normalized (lowercase, no port) into a
+	// lookup set — ServeHTTP checks it before the mux sees the request.
+	redirects map[string]bool
 	// cliNotified, when non-nil, is signalled after each CLI-token issuance
 	// notification attempt. Tests only — the send is off the request
 	// goroutine, and a test that asserted on it without this would be racing.
@@ -212,6 +237,33 @@ type Server struct {
 // console's Keymail signing key.
 func NewServer(cfg Config, st *Store) (*Server, error) {
 	cfg.Origin = strings.TrimSuffix(cfg.Origin, "/")
+	// originHost is what a RedirectHosts entry must never equal: redirecting
+	// the console's own origin to itself is a loop, not a retirement.
+	originHost := ""
+	if u, err := url.Parse(cfg.Origin); err == nil {
+		originHost = normalizeHost(u.Host)
+	}
+	// An origin with no host in it is fatal ONCE there are hosts to retire,
+	// never before: it is both the loop guard's only reference — an origin
+	// that parsed to nothing silently permits the very entry the guard exists
+	// to refuse — and the prefix every Location is built on, where "" would
+	// hand back the request's own path (a redirect to the retired host) or a
+	// scheme-relative "//host/…" whose destination the request chooses.
+	// Deployments with nothing to retire keep whatever origin they had.
+	if len(cfg.RedirectHosts) > 0 && originHost == "" {
+		return nil, fmt.Errorf("console: CONSOLE_REDIRECT_HOSTS is set, but CONSOLE_ORIGIN %q has no host to redirect to — it needs a scheme, e.g. https://console.example.com", cfg.Origin)
+	}
+	redirects := make(map[string]bool, len(cfg.RedirectHosts))
+	for _, h := range cfg.RedirectHosts {
+		h = normalizeHost(h)
+		if h == "" {
+			continue
+		}
+		if h == originHost {
+			return nil, fmt.Errorf("console: CONSOLE_REDIRECT_HOSTS lists %q, which is this console's own origin host — that config would redirect-loop", h)
+		}
+		redirects[h] = true
+	}
 	km := NewKeymail(cfg.Keymail, cfg.Origin)
 	key, err := st.SigningKey()
 	if err != nil {
@@ -226,6 +278,7 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 		instances: newInstanceFetcher(cfg.AppClient, cfg.AppScheme),
 		secure:    strings.HasPrefix(cfg.Origin, "https://"),
 		cli:       newCLILimits(),
+		redirects: redirects,
 		// Two concurrent ships at a time: roomy for one operator's CI plus a
 		// human running `carlos ship` by hand, tight enough that a fleet of
 		// slow-loris uploads against a stolen or shared token can't pile up
@@ -272,6 +325,11 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/fasttrack", s.handleFastTrack)
 	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/canary", s.handleNewCanary)
 	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/canary/retire", s.handleRetireCanary)
+	// The app Settings writes (appsettings.go): owner-only, and delete/move
+	// behind passkey step-up besides.
+	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/rename", s.handleAppRename)
+	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/delete", s.handleAppDelete)
+	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/move", s.handleAppMoveAccount)
 	s.mux.HandleFunc("POST /a/{sqid}/invite", s.handleInvite)
 	s.mux.HandleFunc("POST /a/{sqid}/invite/revoke", s.handleRevokeInvite)
 	// Owner-only account administration, every one of them behind passkey
@@ -316,7 +374,51 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	return s, nil
 }
 
-func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) { s.mux.ServeHTTP(w, r) }
+// ServeHTTP checks the host-based redirect BEFORE the mux on purpose: it's
+// purely host-based, touches no session/account state, so it sits in front
+// of the console's security gates without weakening them (the gates
+// ordering rule concerns account-existence leaks; a host-level redirect
+// reveals nothing).
+func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if s.redirects[normalizeHost(r.Host)] {
+		code := http.StatusMovedPermanently
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			code = http.StatusPermanentRedirect // 308 keeps the method
+		}
+		http.Redirect(w, r, s.cfg.Origin+redirectTarget(r.URL), code)
+		return
+	}
+	s.mux.ServeHTTP(w, r)
+}
+
+// redirectTarget is the path and query to hang off Origin: the request's own
+// RequestURI, but only where that is the rooted path a browser sends. A
+// request target may legally be rootless — `GET mailto:x@evil.com HTTP/1.1`
+// parses to an opaque URL whose RequestURI is "x@evil.com" — and pasting that
+// onto the origin spells https://console.example.com@evil.com, an open
+// redirect wearing the console's own hostname in the userinfo. The console
+// serves nothing at a rootless URL, so anything unrooted goes to the front
+// door instead.
+func redirectTarget(u *url.URL) string {
+	if uri := u.RequestURI(); strings.HasPrefix(uri, "/") {
+		return uri
+	}
+	return "/"
+}
+
+// normalizeHost reduces a request Host header (or a configured origin/
+// redirect host) to the bare, lowercase hostname the RedirectHosts
+// comparison keys on. net.SplitHostPort errors when there's no port to
+// strip — a bare hostname, or an unbracketed IPv6 literal — and then the
+// only thing left to remove is the brackets it would have taken off with the
+// port, so that "[::1]" and "[::1]:8080" key the same.
+func normalizeHost(host string) string {
+	host = strings.ToLower(strings.TrimSpace(host))
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		return h
+	}
+	return strings.TrimSuffix(strings.TrimPrefix(host, "["), "]")
+}
 
 // ---- pages ------------------------------------------------------------------
 
@@ -344,9 +446,18 @@ type page struct {
 	Apps       []appRow        // account home
 	Detail     *AppView        // /a/{sqid}/apps/{app}
 	Versions   []VersionView   // app page: shipped releases, newest first
+	Tags       []release.Tag   // releases tab: every tag this app has cut, changelog and all
 	Instances  *InstanceReport // app page: the app's self-report, nil when unpolled
 	Events     []Event         // app page: recent console actions, newest first
 	CanPromote bool            // a signing key is configured on this host
+
+	// App page: how a canary channel gets a URL, rendered as commands the
+	// reader can actually run from where they are reading. Computed
+	// server-side (attachCommands) because the host shape comes from the
+	// app's instances manifest. AttachEnable is non-empty only when
+	// instances are PROVEN off, so the copy leads with the enable step.
+	AttachCmd    string
+	AttachEnable string
 
 	// The account chrome every /a/{sqid}/… page carries.
 	Account  *Account  // the account being viewed
@@ -389,6 +500,20 @@ type page struct {
 	// 12), one row per route host. Nil renders no section at all — metrics
 	// are decoration on this page and must never be the reason it fails.
 	AppMetrics []InstanceMetrics
+
+	// App Overview: the dashboard's vital statistics (overview.go), derived
+	// from reads the page does anyway.
+	Overview OverviewStats
+
+	// App Instances: the one table — routes joined with their readings.
+	InstanceRows []InstanceRow
+
+	// Action confirm interstitial (confirm.go): what is about to happen,
+	// carried fields and all. Nil everywhere except the confirm page.
+	Confirm *ConfirmView
+
+	// App Settings (appsettings.go): what the tab knows beyond the AppView.
+	Settings *SettingsView
 }
 
 // IsOwner is the template's one permission question.
@@ -1334,6 +1459,9 @@ func (s *Server) appResourceMetrics(ctx context.Context, view *AppView, acct *Ac
 	return am
 }
 
+// handleApp is the Overview dashboard: the vital statistics, from reads the
+// app pages already do — no self-report poll here, so the landing tab never
+// waits on a tenant's own HTTP endpoint.
 func (s *Server) handleApp(w http.ResponseWriter, r *http.Request) {
 	p, acct, ok := s.appPage(w, r, "overview")
 	if !ok {
@@ -1346,9 +1474,19 @@ func (s *Server) handleApp(w http.ResponseWriter, r *http.Request) {
 		p.FlashErr = "Could not list this app's releases."
 	}
 	p.Versions = versions
-	p.Instances = s.instances.Report(r.Context(), p.Detail.Routes)
+	metrics := s.appResourceMetrics(r.Context(), p.Detail, acct)
+	p.Overview = assembleOverview(p.Detail, acct.Sqid, metrics, versions)
+	if events, err := s.store.Events(acct.ID, app, overviewActivityCap); err != nil {
+		log.Printf("console: events %s: %v", app, err)
+	} else {
+		p.Events = events
+	}
 	s.render(w, http.StatusOK, "app_overview", p)
 }
+
+// overviewActivityCap bounds the Overview's recent-activity strip; the
+// Activity tab has the room this strip never will.
+const overviewActivityCap = 5
 
 // handleAppReleases is the deploy surface: every shipped release, the
 // channels they promote onto, and the canaries riding ahead.
@@ -1362,12 +1500,50 @@ func (s *Server) handleAppReleases(w http.ResponseWriter, r *http.Request) {
 		log.Printf("console: versions %s: %v", p.AppName, err)
 		p.FlashErr = "Could not list this app's releases."
 	}
+	// Versions itself never reads ListTags (view.go), and neither does
+	// assembleChannels any more — a full tag sweep thrown away by every
+	// OTHER app-page tab and the account home page's whole app list would
+	// be a needless read on every one of those renders (release versioning
+	// spec, 2026-08-08; view.go's tagByRelease doc comment has the full
+	// story). This tab is the one place that sweep pays for itself: ONE
+	// ListTags read serves the Tags section below (raw records, changelog
+	// and all, capped at tagsCap — ListTags' own semver-descending order),
+	// the Releases table's pill (view.go's tagIndex, the pure fold with no
+	// read of its own), and the Channels table's pill, backfilled onto
+	// Assemble's already-built ChannelView rows since assembleChannels
+	// itself leaves Tag "". A failed read degrades this tab's tag
+	// decoration only; the page still renders.
+	if tags, terr := release.ListTags(context.Background(), s.cfg.Releases, acct.Sqid, p.AppName); terr != nil {
+		log.Printf("console: tags %s: %v", p.AppName, terr)
+	} else {
+		byRelease := tagIndex(tags)
+		for i := range versions {
+			versions[i].Tag = byRelease[versions[i].Version]
+		}
+		for i := range p.Detail.Channels {
+			p.Detail.Channels[i].Tag = byRelease[p.Detail.Channels[i].Version]
+		}
+		if len(tags) > tagsCap {
+			tags = tags[:tagsCap]
+		}
+		p.Tags = tags
+	}
 	p.Versions = versions
+	// The canary form's "how do I give this a URL" copy — this tab's data, not
+	// shared chrome: the canary form lives here and nowhere else. Bounded and
+	// best-effort like every other store read behind an app page: an unreadable
+	// manifest costs the concrete host shape, never the page.
+	mctx, mcancel := context.WithTimeout(r.Context(), instanceStoreTimeout)
+	domain, absent := s.instanceDomainFor(mctx, acct.Sqid, p.AppName)
+	mcancel()
+	p.AttachCmd, p.AttachEnable = attachCommands(p.AppName, "canary/<name>", domain, s.cfg.AppsDomain, acct.Sqid, absent)
 	s.render(w, http.StatusOK, "app_releases", p)
 }
 
-// handleAppInstances is what the app is actually running: its self-reported
-// instances, and each one's CPU/memory on the box it runs on.
+// handleAppInstances is what the app is actually running: one row per
+// instance — host, the channel it follows, what it is running right now, and
+// its readings — plus the app's own self-report below, for apps that manage
+// internal instances of their own.
 func (s *Server) handleAppInstances(w http.ResponseWriter, r *http.Request) {
 	p, acct, ok := s.appPage(w, r, "instances")
 	if !ok {
@@ -1375,6 +1551,7 @@ func (s *Server) handleAppInstances(w http.ResponseWriter, r *http.Request) {
 	}
 	p.Instances = s.instances.Report(r.Context(), p.Detail.Routes)
 	p.AppMetrics = s.appResourceMetrics(r.Context(), p.Detail, acct)
+	p.InstanceRows = assembleInstanceRows(p.Detail, acct, p.AppMetrics)
 	s.render(w, http.StatusOK, "app_instances", p)
 }
 
@@ -1392,13 +1569,15 @@ func (s *Server) handleAppActivity(w http.ResponseWriter, r *http.Request) {
 	s.render(w, http.StatusOK, "app_activity", p)
 }
 
-// handleAppSettings is the app's own record: identity, and its domains —
-// the two things about an app that aren't a deploy.
+// handleAppSettings is the app's own record and the controls over it:
+// identity (and renaming it, while that is still only a record), domains,
+// the account-move repair, and deletion.
 func (s *Server) handleAppSettings(w http.ResponseWriter, r *http.Request) {
-	p, _, ok := s.appPage(w, r, "settings")
+	p, acct, ok := s.appPage(w, r, "settings")
 	if !ok {
 		return
 	}
+	p.Settings = s.assembleSettings(r.Context(), &p, acct)
 	s.render(w, http.StatusOK, "app_settings", p)
 }
 
@@ -1589,6 +1768,25 @@ func (s *Server) handleNewApp(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// tagSuffix names what a stable promotion's tag ended up as, or why it
+// carries none (release versioning spec, 2026-08-08) — shared between the
+// fresh-promote and no-op flashes in handlePromote below it, because
+// PromoteOnLadder's stableTag runs on EVERY landing on stable, no-op
+// included: a repeat promotion can heal a release that ended up nameless
+// from a previous attempt's failed write, and the flash must say so exactly
+// as loudly as the promotion that cut the tag the first time would have.
+// "" off stable and for a version that carries no tag either way.
+func tagSuffix(res release.PromoteResult) string {
+	suffix := ""
+	if res.Tag != "" {
+		suffix += " — tagged " + res.Tag
+	}
+	if res.TagWarning != "" {
+		suffix += " (" + res.TagWarning + ")"
+	}
+	return suffix
+}
+
 // handlePromote points a channel at a shipped version. It is the app's ONE
 // promote door — the releases table posts to it, and so does every step of the
 // ladder section — which is what makes the ladder and the passkey gate below
@@ -1634,6 +1832,20 @@ func (s *Server) handlePromote(w http.ResponseWriter, r *http.Request) {
 		back("err", "Version "+version+" is not a shipped release of "+app+".")
 		return
 	}
+	// The stable rung's owner gate fires BEFORE the confirm card: a member
+	// probing an owner-only promote must meet the byte-identical 404, never a
+	// card that concedes the action would otherwise proceed. promoteGate
+	// re-checks this for owners on the confirmed POST; the duplication is the
+	// point — the confirm step must sit strictly between owner 404 and
+	// requireFreshAuth without weakening either.
+	if rung, _ := release.Rung(channel); rung == release.RungStable && role != RoleOwner {
+		http.NotFound(w, r)
+		return
+	}
+	if !confirmed(r) {
+		s.confirmPromote(w, r, addr, raw, acct, role, app, channel, version)
+		return
+	}
 	// The rung's own gate, LAST — after membership, after the app check, after
 	// CSRF, and after every refusal that costs nothing. Order is load-bearing:
 	// a non-member must meet the byte-identical 404 before step-up is ever
@@ -1655,11 +1867,11 @@ func (s *Server) handlePromote(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if res.NoOp {
-		back("ok", channel+" already serves "+version+" — nothing to do.")
+		back("ok", channel+" already serves "+version+tagSuffix(res)+" — nothing to do.")
 		return
 	}
 	s.audit(acct, app, addr, "promote", "promoted "+version+" to "+channel)
-	msg := "Promoted " + version + " to " + channel + "."
+	msg := "Promoted " + version + " to " + channel + tagSuffix(res) + "."
 	// Whether this app bakes at all is the production flag's business (bake
 	// controls spec §2): a non-production app's boxes adopt a held channel
 	// immediately, so the window note below would be a lie for them. Read the
@@ -1701,6 +1913,11 @@ func (s *Server) handlePromote(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	// One announcement (carlos-deploy §3), placed after the optional flag flip
+	// rather than beside the promote's own audit row above, so it covers BOTH
+	// of this handler's box-consumed writes — the pointer and, when the
+	// checkbox was ticked, the production flag — in a single bump.
+	s.bumpSerial(ctx)
 	if baking && release.HoldFor(release.DefaultHolds, channel) > 0 {
 		msg += " Adopts after the bake window on each host — rollback never bakes."
 	}
@@ -1731,7 +1948,7 @@ func (s *Server) promoteGate(w http.ResponseWriter, r *http.Request, addr, raw, 
 
 // handleRollback swaps a channel back to its previous version.
 func (s *Server) handleRollback(w http.ResponseWriter, r *http.Request) {
-	addr, raw, acct, _, app, ok := s.accountApp(w, r)
+	addr, raw, acct, role, app, ok := s.accountApp(w, r)
 	if !ok {
 		return
 	}
@@ -1769,12 +1986,25 @@ func (s *Server) handleRollback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	target := cur.History[0]
+	if !confirmed(r) {
+		s.confirmRollback(w, r, addr, raw, acct, role, app, channel, cur.Version, target)
+		return
+	}
+	// The card pinned where it promised to go; a channel whose history moved
+	// since then must be looked at again, not rolled to wherever it points
+	// now. Checked only when the pin is present: a pinless POST (the CLI
+	// shape) rolls back the current head exactly as it always has.
+	if pinned := strings.TrimSpace(r.FormValue("target")); pinned != "" && pinned != target {
+		back("err", "Channel "+channel+" changed while you were confirming — review the rollback again.")
+		return
+	}
 	if err := release.Rollback(ctx, s.cfg.Releases, s.cfg.Key, acct.Sqid, app, channel); err != nil {
 		log.Printf("console: rollback %s %s: %v", app, channel, err)
 		back("err", "Rollback failed: "+err.Error())
 		return
 	}
 	s.audit(acct, app, addr, "rollback", "rolled back "+channel+" to "+target)
+	s.bumpSerial(ctx)
 	back("ok", "Rolled back "+channel+" to "+target+".")
 }
 
@@ -1834,6 +2064,10 @@ func (s *Server) handleProduction(w http.ResponseWriter, r *http.Request) {
 		back("err", "Could not update the production flag: "+err.Error())
 		return
 	}
+	// The flag is read on every box's adopt path (it decides whether a channel
+	// bakes at all), so both directions are box-consumed. OFF especially: it
+	// releases held versions, and that is the direction people wait on.
+	s.bumpSerial(ctx)
 	if on {
 		s.audit(acct, app, addr, "production", "enabled the supply-chain bake (production: on)")
 		back("ok", "Supply-chain bake enabled — beta and stable now hold before hosts adopt.")
@@ -1873,6 +2107,13 @@ func (s *Server) handleFastTrack(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
+	// The confirm card sits strictly between the owner 404 and the passkey:
+	// only owners ever see it, and the confirmed replay still meets
+	// requireFreshAuth below.
+	if !confirmed(r) {
+		s.confirmFastTrack(w, r, addr, raw, acct, role, app, channel)
+		return
+	}
 	if !s.requireFreshAuth(w, r, addr, raw) {
 		return
 	}
@@ -1895,6 +2136,21 @@ func (s *Server) handleFastTrack(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
+	// The card pinned the version whose window it offered to waive; if the
+	// channel has moved since, the waiver must not land on the newcomer.
+	// Pin-present-only, like the rollback pin: a pinless POST waives the
+	// current head, which is FastTrack's own contract.
+	if pinned := strings.TrimSpace(r.FormValue("version")); pinned != "" {
+		cur, err := release.Channel(ctx, s.cfg.Releases, s.cfg.ReleasePub, acct.Sqid, app, channel)
+		if err != nil {
+			back("err", "Could not read channel "+channel+".")
+			return
+		}
+		if cur.Version != pinned {
+			back("err", "Channel "+channel+" changed while you were confirming — review the fast-track again.")
+			return
+		}
+	}
 	ver, err := release.FastTrack(ctx, s.cfg.Releases, s.cfg.Key, acct.Sqid, app, channel, addr)
 	if err != nil {
 		log.Printf("console: fast-track %s %s: %v", app, channel, err)
@@ -1902,6 +2158,9 @@ func (s *Server) handleFastTrack(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.audit(acct, app, addr, "fast-track", "waived the bake window for "+ver+" on "+channel)
+	// A waiver re-signs the pointer to say "adopt this now" — the one write
+	// whose entire point is that boxes act on it immediately.
+	s.bumpSerial(ctx)
 	back("ok", "Fast-tracked "+ver+" on "+channel+" — hosts adopt on their next pass.")
 }
 
@@ -2003,6 +2262,9 @@ func (s *Server) handleNewCanary(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.audit(acct, app, addr, "canary-create", "created canary "+name+" at "+version)
+	// A channel pointer like any other: a route already following canary/<name>
+	// (attach-then-create is a real order) adopts it on the announced pass.
+	s.bumpSerial(ctx)
 	// Best-effort here: which URL to show in the success flash is cosmetic,
 	// so a registry hiccup just falls back to the generic "attach one" copy
 	// rather than failing the create that already succeeded.
@@ -2010,13 +2272,74 @@ func (s *Server) handleNewCanary(w http.ResponseWriter, r *http.Request) {
 		back("ok", "Created canary "+name+" — live at https://"+hosts[0]+" serving "+version+" (canaries never bake).")
 		return
 	}
-	back("ok", "Created canary "+name+" — "+channel+" serves "+version+" the moment a host follows it, no bake. Attach one: carlos add -app "+app+" -channel "+channel+" <host>.")
+	domain, absent := s.instanceDomainFor(ctx, acct.Sqid, app)
+	create, enable := attachCommands(app, channel, domain, s.cfg.AppsDomain, acct.Sqid, absent)
+	if enable != "" {
+		create = enable + " && " + create
+	}
+	back("ok", "Created canary "+name+" — "+channel+" serves "+version+" the moment a host follows it, no bake. Attach one: "+create)
+}
+
+// instanceDomainFor answers "where do this app's instance hosts live?" — the
+// app's instances-manifest domain when one exists, and whether its absence is
+// PROVEN. Both doors that tell a reader how to give a channel a URL ask this,
+// so both name the same command.
+//
+// The three-way answer is load-bearing: a manifest that merely could not be
+// READ is not "instances are off". The enable door writes guarded
+// (PutManifestIfMatch) and answers 409 over a standing manifest under another
+// domain, so telling someone to run `carlos instances enable` on the strength
+// of a transient bucket error sends them at a door that will refuse them.
+// Unreadable therefore renders the neutral form, never the enable step.
+func (s *Server) instanceDomainFor(ctx context.Context, sqid, app string) (domain string, absent bool) {
+	m, err := provision.GetManifest(ctx, s.cfg.Releases, sqid, app)
+	switch {
+	case err == nil:
+		return m.Domain, false
+	case errors.Is(err, os.ErrNotExist):
+		return "", true
+	default:
+		log.Printf("console: instances manifest %s/%s: %v", sqid, app, err)
+		return "", false
+	}
+}
+
+// attachCommands renders the "give this channel a URL" advice for one app:
+// the create command, plus the enable command that has to precede it when
+// instances are proven off ("" otherwise).
+//
+// It names `carlos instances create`, deliberately NOT `carlos add`. Both
+// place a route, but `carlos add` opens THIS box's registry on local disk
+// (cli.go's defaultRegistry) — it cannot be run from wherever a dashboard is
+// being read, and an operator who followed that hint from a browser landed on
+// a box-local verb that could not work for them (2026-08-07). The API-backed
+// path is the one a login credential can drive: spec §12a, and the record it
+// writes materializes as a route on the box's next provision pass, carrying
+// this channel through (provision.Reconcile's mint).
+func attachCommands(app, channel, domain, appsDomain, sqid string, absent bool) (create, enable string) {
+	// An instance host is exactly one label under the manifest's domain
+	// (provision.ValidHost), so the placeholder stands in for the label only.
+	host := "<host>"
+	switch {
+	case domain != "":
+		host = "<name>." + domain
+	case absent && appsDomain != "":
+		// Not enabled yet: the member-facing enable door pins the manifest to
+		// the account's own platform subdomain (§12a), so that is where the
+		// host will have to live once they run it.
+		host = "<name>." + sqid + "." + appsDomain
+	}
+	create = "carlos instances create -app " + app + " -host " + host + " -channel " + channel
+	if absent {
+		enable = "carlos instances enable -app " + app
+	}
+	return create, enable
 }
 
 // handleRetireCanary removes a canary's channel pointer. Shipped releases
 // are untouched — retirement un-points, it never deletes bits.
 func (s *Server) handleRetireCanary(w http.ResponseWriter, r *http.Request) {
-	addr, raw, acct, _, app, ok := s.accountApp(w, r)
+	addr, raw, acct, role, app, ok := s.accountApp(w, r)
 	if !ok {
 		return
 	}
@@ -2065,6 +2388,10 @@ func (s *Server) handleRetireCanary(w http.ResponseWriter, r *http.Request) {
 		return
 	} else if err != nil {
 		back("err", "Could not read the release store. Please try again.")
+		return
+	}
+	if !confirmed(r) {
+		s.confirmRetireCanary(w, r, addr, raw, acct, role, app, name)
 		return
 	}
 	if err := s.cfg.Releases.Delete(ctx, key); err != nil {

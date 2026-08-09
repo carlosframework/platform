@@ -1,0 +1,52 @@
+# One release-adoption pass WITHOUT the canary-TTL nag — the privileged half
+# of fast release convergence. Started only by carlos-stage.path, which fires
+# when the agent touches /data/stage-requested; it has no [Install] section
+# because nothing else should ever want it. Same root + hardening shape as
+# carlos-adopt.service, which is what writing /opt/carlos/versions, moving
+# live/<host> and restarting units requires.
+#
+# Deliberately NOT carlos-adopt.service, and the reason is the nag alone: that
+# unit prints one line per expired canary/* route, an HOURLY visibility
+# feature, and this trigger fires on agent request (throttled to one a minute
+# per loop, not once an hour). Pointing the relay at the full pass would flood
+# the journal with the same expired-canary lines — exactly what
+# NagExpiredCanaries' own doc comment says never to do. Everything else the
+# hourly pass does is KEPT: config sync and the capability converge are both
+# jobs only a root pass can perform, and a version staged now wants its unit
+# shape and env file converged with it rather than an hour later.
+[Unit]
+Description=carlos release staging (on agent request, no canary nag)
+After=network-online.target
+Wants=network-online.target
+# A path unit re-triggers as often as the agent asks; the default start rate
+# limit would latch this unit into start-limit-hit after a burst and then
+# ignore every later trigger until an operator reset it. ([Unit], not
+# [Service] — systemd moved these two keys in v230.)
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+# CARLOS_DEPLOYMENT_BUCKET/_DIR + CARLOS_RELEASE_PUBKEY live here.
+EnvironmentFile=-/etc/carlos/host.env
+ExecStart=/opt/carlos/carlos adopt -stage-only
+
+# --- hardening ---
+# Runs as ROOT deliberately, exactly like carlos-adopt.service: a pass writes
+# the version store (/opt/carlos) and restarts instance units via systemctl.
+# NoNewPrivileges and the syscall filter are omitted for the systemctl child;
+# the rest applies.
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+MemoryMax=256M
+TasksMax=64

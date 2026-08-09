@@ -141,12 +141,26 @@ func newStaticHandler(rt registry.Route, store release.Store, pub ed25519.Public
 }
 
 func (s *staticSite) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	dir, err := s.currentDir(r.Context())
+	dir, version, err := s.currentDir(r.Context())
 	if err != nil {
+		// Nothing has ever resolved here, so there is no version to name:
+		// this 502 stays unstamped rather than claiming a build it isn't
+		// serving.
 		log.Printf("edge: static %s/%s: %v", s.app, s.channel, err)
 		http.Error(w, "static site unavailable", http.StatusBadGateway)
 		return
 	}
+	// X-Carlos-Version for the static class (issue #112). Binary routes get
+	// this from the route table (edge.go, versionHeader), which the adopt
+	// pass stamps; a static route is never adopted, so the truth lives here
+	// instead — and it is PER-REQUEST truth, the version whose tree answers
+	// THIS request, which is strictly better than a table stamp that can lag
+	// the process it describes. That includes the degraded path: currentDir
+	// returns the CACHED version when the pointer is unreadable, and this
+	// stamps what is actually served, never the pointer's unreachable head.
+	// Set before any body is written, so it lands on the tree's own 404s too
+	// (the handler serving that tree IS a version).
+	w.Header().Set("X-Carlos-Version", version)
 	s.serveTree(dir, w, r)
 }
 
@@ -161,16 +175,26 @@ func (s *staticSite) appDir() string {
 	return filepath.Join(s.cacheDir, s.acct, s.app)
 }
 
-// currentDir returns the directory to serve this request from, re-resolving
-// the channel pointer when the cache window has lapsed. A resolution or
-// staging failure NEVER takes down a site that was already serving: the
-// cached version keeps answering and the pointer is retried next window.
-// Only a handler that has never resolved (nothing safe to serve) errors out.
-func (s *staticSite) currentDir(ctx context.Context) (string, error) {
+// currentDir returns the directory to serve this request from AND the version
+// that directory holds, re-resolving the channel pointer when the cache window
+// has lapsed. A resolution or staging failure NEVER takes down a site that was
+// already serving: the cached version keeps answering and the pointer is
+// retried next window. Only a handler that has never resolved (nothing safe to
+// serve) errors out.
+//
+// The version comes back with the dir rather than being read off s.version
+// afterwards so ServeHTTP can stamp X-Carlos-Version without re-taking mu (and
+// without the window in between, where a concurrent resolve could swap
+// s.version and make the header describe a different tree than the one served).
+func (s *staticSite) currentDir(ctx context.Context) (dir, version string, err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.version != "" && s.recheck > 0 && time.Since(s.checkedAt) < s.recheck {
-		return s.dir(s.version), nil
+		// Inside the trust window: this request is answered from the cached
+		// version, and stamping that version is honest by construction — the
+		// header names what the bytes are, not what the pointer may have
+		// advanced to since the last check.
+		return s.dir(s.version), s.version, nil
 	}
 	cp, err := release.Channel(ctx, s.store, s.pub, s.acct, s.app, s.channel)
 	if err != nil {
@@ -186,18 +210,20 @@ func (s *staticSite) currentDir(ctx context.Context) (string, error) {
 		s.version = cp.Version
 	}
 	s.checkedAt = time.Now()
-	return s.dir(s.version), nil
+	return s.dir(s.version), s.version, nil
 }
 
 // stale is the degraded path: keep serving the version we already verified
-// and extracted, or fail if there has never been one.
-func (s *staticSite) stale(err error) (string, error) {
+// and extracted — and name it, so the response header describes the CACHED
+// tree rather than the head this handler could not reach — or fail if there
+// has never been one.
+func (s *staticSite) stale(err error) (string, string, error) {
 	if s.version == "" {
-		return "", err
+		return "", "", err
 	}
 	log.Printf("edge: static %s/%s: %v — still serving cached %s", s.app, s.channel, err, s.version)
 	s.checkedAt = time.Now() // back off: retry next recheck window, not next request
-	return s.dir(s.version), nil
+	return s.dir(s.version), s.version, nil
 }
 
 // ensureExtracted makes <cacheDir>/<app>/<version>/ exist and hold the

@@ -470,6 +470,12 @@ func TestAPIPromoteHappy(t *testing.T) {
 	if v, present := out["noop"]; !present || v != false {
 		t.Fatalf("promote noop = %v (present=%v), want false", v, present)
 	}
+	// Additive (carlos-deploy §3): the CLI learns from this same answer
+	// whether what it just moved is waiting out a bake window. A canary never
+	// bakes, so this one is not held.
+	if v, present := out["held"]; !present || v != false {
+		t.Fatalf("promote held = %v (present=%v), want false", v, present)
+	}
 	cp := fx.channelVersion(t, "titogo", "canary/x")
 	if cp.Version != "abc1234" {
 		t.Fatalf("channel after promote = %q, want abc1234", cp.Version)
@@ -755,6 +761,20 @@ type shipPart struct {
 func metaPart(t *testing.T, version, kind string) shipPart {
 	t.Helper()
 	raw, err := json.Marshal(map[string]string{"version": version, "kind": kind})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return shipPart{name: "meta", body: raw}
+}
+
+// metaPartFull is metaPart with label and notes attached, and a version that
+// may be empty — the shape a target-minting ship (release versioning spec)
+// puts on the wire, alongside the label a human types at ship time.
+func metaPartFull(t *testing.T, version, kind, label, notes string) shipPart {
+	t.Helper()
+	raw, err := json.Marshal(map[string]string{
+		"version": version, "kind": kind, "label": label, "notes": notes,
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1570,6 +1590,204 @@ func TestAPIShipOmitsTheEchoWhenNothingIsDeclared(t *testing.T) {
 	}
 	if _, ok := out["capabilities"]; ok {
 		t.Fatalf("a capability-free ship echoed a capabilities key: %v", out)
+	}
+}
+
+// TestAPIShipMintsFromTarget: an empty "version" in the meta part is a
+// refusal naming `carlos version target` when no target is set, and mints
+// successive iteration versions off the target once one is (release
+// versioning spec, task 4/1's GetTarget/NextIteration). The label and notes
+// sent alongside a minted ship land in the stored manifest.
+func TestAPIShipMintsFromTarget(t *testing.T) {
+	fx := newConsoleFixture(t)
+	now := time.Now()
+	if _, err := fx.st.CreateAppIn(OpsAccountID, "km", "paul@keymail.dev", now); err != nil {
+		t.Fatal(err)
+	}
+	token := cliToken(t, fx, "paul@keymail.dev", "code-ship-mint")
+
+	// 1. No target set: an empty version is refused, naming the fix.
+	status, out := postShip(t, fx.ts.URL+"/api/cli/apps/bab/km/releases", token,
+		[]shipPart{metaPart(t, "", "binary"), {name: "linux-arm64", body: randomBytes(t, 64)}})
+	if status != http.StatusBadRequest {
+		t.Fatalf("empty version, no target = %d %v, want 400", status, out)
+	}
+	if !strings.Contains(str(t, out, "error"), "carlos version target") {
+		t.Fatalf("refusal = %q, want it to name `carlos version target`", str(t, out, "error"))
+	}
+
+	// 2. Set a target.
+	ctx := context.Background()
+	if err := release.SetTarget(ctx, fx.rel, release.OpsAccount, "km", "0.5.0", "t", time.Now().UTC()); err != nil {
+		t.Fatalf("set target: %v", err)
+	}
+
+	// 3. Ship with an empty version, a label and notes: mints 0.5.0-1.
+	status, out = postShip(t, fx.ts.URL+"/api/cli/apps/bab/km/releases", token,
+		[]shipPart{metaPartFull(t, "", "binary", "fixing modals", "- x"), {name: "linux-arm64", body: randomBytes(t, 64)}})
+	if status != http.StatusCreated {
+		t.Fatalf("minted ship = %d %v, want 201", status, out)
+	}
+	if v := str(t, out, "version"); v != "0.5.0-1" {
+		t.Fatalf("minted version = %q, want 0.5.0-1", v)
+	}
+
+	// 4. The stored manifest carries the label and notes.
+	m, err := release.GetManifest(ctx, fx.rel, release.OpsAccount, "km", "0.5.0-1")
+	if err != nil {
+		t.Fatalf("manifest: %v", err)
+	}
+	if m.Label != "fixing modals" || m.Notes != "- x" {
+		t.Fatalf("manifest label/notes = %q/%q, want %q/%q", m.Label, m.Notes, "fixing modals", "- x")
+	}
+
+	// 5. A second minted ship advances the iteration.
+	status, out = postShip(t, fx.ts.URL+"/api/cli/apps/bab/km/releases", token,
+		[]shipPart{metaPart(t, "", "binary"), {name: "linux-arm64", body: randomBytes(t, 64)}})
+	if status != http.StatusCreated {
+		t.Fatalf("second minted ship = %d %v, want 201", status, out)
+	}
+	if v := str(t, out, "version"); v != "0.5.0-2" {
+		t.Fatalf("second minted version = %q, want 0.5.0-2", v)
+	}
+}
+
+// TestAPIShipLabelLimits: a label or notes outside release.MaxLabelLen /
+// MaxNotesLen, or a label spanning more than one line, is refused 400 before
+// any artifact bytes are stored — the same "refused before the wire cost"
+// property the capability block already has.
+func TestAPIShipLabelLimits(t *testing.T) {
+	fx := newConsoleFixture(t)
+	if _, err := fx.st.CreateAppIn(OpsAccountID, "titogo", "paul@keymail.dev", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	token := cliToken(t, fx, "paul@keymail.dev", "code-ship-labellimits")
+
+	cases := []struct {
+		name    string
+		version string
+		label   string
+		notes   string
+		wantErr string // substring the refusal must contain
+	}{
+		{"label too long", "lbl0001", strings.Repeat("x", release.MaxLabelLen+1), "", "label: one line"},
+		{"label multi-line", "lbl0002", "line one\nline two", "", "label: one line"},
+		// One byte over MaxNotesLen — well inside apiShipMetaMaxBytes, so this
+		// must reach release.ValidateLabelNotes's own refusal rather than
+		// tripping the meta part's outer size limit first (the bug the
+		// apiShipMetaMaxBytes budget exists to avoid: a truncated-JSON
+		// "malformed meta part" instead of the notes-specific message).
+		{"notes too big", "lbl0003", "", strings.Repeat("x", release.MaxNotesLen+1), "notes: at most"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			status, out := postShip(t, fx.ts.URL+"/api/cli/apps/bab/titogo/releases", token,
+				[]shipPart{metaPartFull(t, c.version, "binary", c.label, c.notes), {name: "linux-arm64", body: randomBytes(t, 64)}})
+			if status != http.StatusBadRequest {
+				t.Fatalf("%s = %d %v, want 400", c.name, status, out)
+			}
+			if !strings.Contains(str(t, out, "error"), c.wantErr) {
+				t.Fatalf("%s: error = %q, want it to contain %q (proves the real check was reached, not a truncated meta part)",
+					c.name, str(t, out, "error"), c.wantErr)
+			}
+			if _, err := release.GetManifest(context.Background(), fx.rel, release.OpsAccount, "titogo", c.version); err == nil {
+				t.Fatalf("%s: a manifest was stored despite the refusal", c.name)
+			}
+		})
+	}
+}
+
+// TestAPIShipLargeNotesSucceed: notes comfortably within release.MaxNotesLen
+// but well past the meta part's OLD flat 8KiB reader limit must still ship —
+// apiShipMetaMaxBytes exists precisely so a caller inside the documented
+// ceiling never meets "malformed meta part" for a value the spec calls
+// valid.
+func TestAPIShipLargeNotesSucceed(t *testing.T) {
+	fx := newConsoleFixture(t)
+	if _, err := fx.st.CreateAppIn(OpsAccountID, "titogo", "paul@keymail.dev", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	token := cliToken(t, fx, "paul@keymail.dev", "code-ship-bignotes")
+
+	notes := strings.Repeat("- fixed a thing\n", 640) // ~10KiB, well past the old 8KiB cap
+	if len(notes) <= 8<<10 || len(notes) > release.MaxNotesLen {
+		t.Fatalf("test fixture notes = %d bytes, want >8KiB and <= MaxNotesLen(%d)", len(notes), release.MaxNotesLen)
+	}
+	status, out := postShip(t, fx.ts.URL+"/api/cli/apps/bab/titogo/releases", token,
+		[]shipPart{metaPartFull(t, "big0001", "binary", "", notes), {name: "linux-arm64", body: randomBytes(t, 64)}})
+	if status != http.StatusCreated {
+		t.Fatalf("~10KiB notes ship = %d %v, want 201", status, out)
+	}
+	m, err := release.GetManifest(context.Background(), fx.rel, release.OpsAccount, "titogo", "big0001")
+	if err != nil {
+		t.Fatalf("manifest: %v", err)
+	}
+	if m.Notes != notes {
+		t.Fatalf("stored notes length = %d, want %d (bytes must survive intact)", len(m.Notes), len(notes))
+	}
+}
+
+// TestAPIShipExplicitVersionStillWorks: a meta part naming an explicit
+// version and no label/notes ships exactly as it did before this change —
+// the mint-or-validate branch must not disturb the existing explicit-version
+// path.
+func TestAPIShipExplicitVersionStillWorks(t *testing.T) {
+	fx := newConsoleFixture(t)
+	if _, err := fx.st.CreateAppIn(OpsAccountID, "titogo", "paul@keymail.dev", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	token := cliToken(t, fx, "paul@keymail.dev", "code-ship-explicit")
+
+	status, out := postShip(t, fx.ts.URL+"/api/cli/apps/bab/titogo/releases", token,
+		[]shipPart{metaPart(t, "de2766f8", "binary"), {name: "linux-arm64", body: randomBytes(t, 64)}})
+	if status != http.StatusCreated {
+		t.Fatalf("explicit-version ship = %d %v, want 201", status, out)
+	}
+	if v := str(t, out, "version"); v != "de2766f8" {
+		t.Fatalf("version = %q, want de2766f8", v)
+	}
+	m, err := release.GetManifest(context.Background(), fx.rel, release.OpsAccount, "titogo", "de2766f8")
+	if err != nil {
+		t.Fatalf("manifest: %v", err)
+	}
+	if m.Label != "" || m.Notes != "" {
+		t.Fatalf("manifest label/notes = %q/%q, want both empty", m.Label, m.Notes)
+	}
+}
+
+// TestAPIShipReshipToleratesADifferentLabel: labels and notes are metadata,
+// not content — a re-ship of an already-shipped version's exact bytes still
+// succeeds when the label differs, the same tolerance BuiltAt already gets.
+// The STORED manifest keeps its ORIGINAL label: the short-circuit answers
+// success without writing anything (see the comment above
+// shipArtifactsMatch/shipCapabilitiesMatch in handleAPIShip), so a second
+// ship can never rewrite a version's label after the fact.
+func TestAPIShipReshipToleratesADifferentLabel(t *testing.T) {
+	fx := newConsoleFixture(t)
+	if _, err := fx.st.CreateAppIn(OpsAccountID, "titogo", "paul@keymail.dev", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	token := cliToken(t, fx, "paul@keymail.dev", "code-ship-reshiplabel")
+	payload := randomBytes(t, 128)
+
+	status, out := postShip(t, fx.ts.URL+"/api/cli/apps/bab/titogo/releases", token,
+		[]shipPart{metaPartFull(t, "abc9999", "binary", "label A", ""), {name: "linux-arm64", body: payload}})
+	if status != http.StatusCreated {
+		t.Fatalf("first ship = %d %v, want 201", status, out)
+	}
+
+	status, out = postShip(t, fx.ts.URL+"/api/cli/apps/bab/titogo/releases", token,
+		[]shipPart{metaPartFull(t, "abc9999", "binary", "label B", ""), {name: "linux-arm64", body: payload}})
+	if status != http.StatusOK {
+		t.Fatalf("re-ship with a different label = %d %v, want 200 (metadata, not content)", status, out)
+	}
+
+	m, err := release.GetManifest(context.Background(), fx.rel, release.OpsAccount, "titogo", "abc9999")
+	if err != nil {
+		t.Fatalf("manifest: %v", err)
+	}
+	if m.Label != "label A" {
+		t.Fatalf("stored label = %q, want the ORIGINAL %q (immutable — a re-ship never rewrites it)", m.Label, "label A")
 	}
 }
 

@@ -7,14 +7,12 @@
   <strong>This app is not deploying.</strong> Its hosts read releases from
   account <code>{{.Detail.RouteAccount}}</code>, but this page writes them to
   <code>{{.Account.Sqid}}</code> — so a promote here succeeds and reaches
-  nothing. Its bucket objects were moved without the console's own record
-  following. On the console's box, run:
-  <br><code>console migrate-app -app {{.Detail.App}} -to {{.Detail.RouteAccount}}</code>
-  <br><span class="small">If it is the routes that are in the wrong account,
-  move those back instead — whichever of the two is right, they have to
-  agree.</span>
+  nothing. Finish the move on this app's
+  <a href="{{.Nav}}/apps/{{.AppName}}/settings">Settings</a> page.
 </p>
 {{end}}
+
+{{template "ladder" .}}
 
 <h2>Channels</h2>
 {{if .Detail.Channels}}
@@ -27,8 +25,8 @@
     {{if .Err}}
     <td colspan="3" class="error">{{.Err}}</td>
     {{else}}
-    <td><code>{{.Version}}</code></td>
-    <td>{{fmtTime .PromotedAt}}</td>
+    <td><code>{{.Version}}</code>{{if .Tag}} <span class="chip chip-env">{{.Tag}}</span>{{end}}</td>
+    <td><span title="{{fmtTime .PromotedAt}}">{{ago .PromotedAt}}</span></td>
     <td>{{if .BakedUntil.IsZero}}live{{else}}bakes until ~{{fmtTime .BakedUntil}}{{end}}{{if .FastTrack}} · fast-tracked{{end}}</td>
     {{end}}
     <td>{{if and $.CanPromote .HasHistory (not .Err)}}
@@ -36,14 +34,16 @@
         <input type="hidden" name="csrf" value="{{$.CSRF}}">
         <input type="hidden" name="channel" value="{{.Name}}">
         <input type="hidden" name="back" value="releases">
-        <button type="submit" class="linkish danger">Roll back</button>
+        <button type="submit" class="btn-sm btn-danger">Roll back</button>
       </form>
     {{end}}</td>
   </tr>
   {{end}}
 </table>
 </div>
-<p class="small">Bake times are an approximation from each channel's default hold and the promotion time; the authoritative clock is each box's own first-seen record. Rollback never bakes.</p>
+<p class="small">Bake times are an approximation from each channel's default
+hold; the authoritative clock is each box's own first-seen record. Rollback
+never bakes.</p>
 {{else}}<p class="small">No channels yet — ship a release, then promote it below to create the first one.</p>{{end}}
 
 <h2>Canaries</h2>
@@ -59,7 +59,7 @@
     <td colspan="3" class="error">{{.Err}}</td>
     {{else}}
     <td><code>{{.Version}}</code></td>
-    <td>{{fmtTime .PromotedAt}}</td>
+    <td><span title="{{fmtTime .PromotedAt}}">{{ago .PromotedAt}}</span></td>
     <td>{{if .Hosts}}{{range .Hosts}}<a href="https://{{.}}">{{.}}</a> {{end}}{{else}}no host yet{{end}}</td>
     {{end}}
     <td>{{if $.CanPromote}}
@@ -67,7 +67,7 @@
         <input type="hidden" name="csrf" value="{{$.CSRF}}">
         <input type="hidden" name="name" value="{{.Name}}">
         <input type="hidden" name="back" value="releases">
-        <button type="submit" class="linkish danger">Retire</button>
+        <button type="submit" class="btn-sm btn-danger">Retire</button>
       </form>
     {{end}}</td>
   </tr>
@@ -83,22 +83,31 @@
   <select name="version">
     {{range .Versions}}{{if not .Err}}<option value="{{.Version}}">{{.Version}}</option>{{end}}{{end}}
   </select>
-  <button type="submit">Create canary</button>
+  <button type="submit" class="btn-sm">Create canary</button>
 </form>
-<p class="small">Creates channel <code>canary/&lt;name&gt;</code> pointing at the chosen release — serving immediately, no bake. It gets its URL from a host that follows the channel: <code>carlos add -app {{.Detail.App}} -channel canary/&lt;name&gt; &lt;host&gt;</code>.</p>
+<p class="small">Creates channel <code>canary/&lt;name&gt;</code> pointing at the chosen release — serving immediately, no bake. It gets its URL from a host that follows the channel:</p>
+{{if .AttachEnable}}<pre><code>{{.AttachEnable}}
+{{.AttachCmd}}</code></pre>
+<p class="small">This app has no instances manifest yet, so the first line enables one under this account&#39;s platform subdomain. The host comes live on its box&#39;s next provision pass.</p>
+{{else}}<pre><code>{{.AttachCmd}}</code></pre>
+<p class="small">The host comes live on its box&#39;s next provision pass.</p>
+{{end}}
 {{end}}
 
 <h2>Releases</h2>
 {{if .Versions}}
 <div class="tablewrap">
 <table>
-  <tr><th>Version</th><th>Kind</th><th>Built</th>{{if .CanPromote}}<th>Promote</th>{{end}}</tr>
+  <tr><th>Version</th><th>Label</th><th>Kind</th><th>Built</th>{{if .CanPromote}}<th>Promote</th>{{end}}</tr>
   {{range .Versions}}
   <tr>
-    <td><code>{{.Version}}</code></td>
+    <td><code>{{.Version}}</code>{{if .Tag}} <span class="chip chip-env">{{.Tag}}</span>{{end}}</td>
     {{if .Err}}
-    <td colspan="2" class="error">{{.Err}}</td>
+    <td colspan="3" class="error">{{.Err}}</td>
     {{else}}
+    <td>{{if .Label}}{{.Label}}{{end}}{{if .Notes}}
+      <details><summary>notes</summary><pre class="changelog">{{.Notes}}</pre></details>
+    {{end}}{{if and (not .Label) (not .Notes)}}—{{end}}</td>
     <td>{{.Kind}}</td>
     <td>{{if .BuiltAt}}{{.BuiltAt}}{{else}}—{{end}}</td>
     {{end}}
@@ -111,7 +120,7 @@
           {{range $.Detail.Channels}}<option value="{{.Name}}">{{.Name}}</option>{{end}}
         </select>
         <input type="text" name="new_channel" placeholder="or a new channel" size="14">
-        <button type="submit" class="linkish">Promote</button>
+        <button type="submit" class="btn-sm">Promote</button>
       </form>
     </td>{{end}}
   </tr>
@@ -123,6 +132,16 @@
 <pre><code>carlos ship -app {{.Detail.App}} -version $(git rev-parse --short HEAD) -target linux-arm64 &lt;binary&gt;
 carlos ship -app {{.Detail.App}} -kind static -version v1 &lt;site-dir&gt;</code></pre>
 <p class="small">Releases appear here once shipped, and get promoted to channels from this page.</p>
+{{end}}
+
+{{if .Tags}}
+<h2>Tags</h2>
+{{range .Tags}}
+<details>
+  <summary><code>{{.Version}}</code> — <code>{{.Release}}</code>{{if .Actor}} · {{.Actor}}{{end}}</summary>
+  <pre class="changelog">{{.Changelog}}</pre>
+</details>
+{{end}}
 {{end}}
 {{if not .CanPromote}}<p class="small">Promotions disabled: no signing key on this host.</p>{{end}}
 {{template "bottom" .}}{{end}}

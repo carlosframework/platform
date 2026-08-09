@@ -244,14 +244,15 @@ func TestConsoleE2E(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Overview: the ladder, with channel names and versions on it.
-	status, _, body := get(t, c, fx.u("/apps/kass"))
+	// The ladder, with channel names and versions on it, now lives on the
+	// Releases tab rather than the Overview page.
+	status, _, body := get(t, c, fx.u("/apps/kass/releases"))
 	if status != 200 {
-		t.Fatalf("/apps/kass = %d", status)
+		t.Fatalf("/apps/kass/releases = %d", status)
 	}
 	for _, want := range []string{"v1", "stable", "canary/x", "v2"} {
 		if !strings.Contains(body, want) {
-			t.Fatalf("/apps/kass missing %q in:\n%s", want, body)
+			t.Fatalf("/apps/kass/releases missing %q in:\n%s", want, body)
 		}
 	}
 
@@ -440,7 +441,7 @@ func TestCreateApp(t *testing.T) {
 	if status != 200 {
 		t.Fatalf("/apps/zephyr = %d", status)
 	}
-	for _, want := range []string{"Created app zephyr", "0 releases"} {
+	for _, want := range []string{"Created app zephyr", "nothing shipped yet"} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("/apps/zephyr missing %q in:\n%s", want, body)
 		}
@@ -521,12 +522,16 @@ func TestOverviewIsALadderNotAnEverythingPage(t *testing.T) {
 	fx := newConsoleFixture(t)
 	c := signInPaul(t, fx)
 	_, _, body := get(t, c, fx.u("/apps/kass"))
-	for _, gone := range []string{"<h2>Channels</h2>", "<h2>Releases</h2>", "<h2>Recent activity</h2>", "<h2>Domains</h2>", "<h2>Resources</h2>"} {
+	// The redesign moved the ladder itself, and the full listing sections it
+	// used to sit beside (Channels, Canaries, the Releases table), off
+	// Overview entirely — it is now a stats dashboard of tiles, not a second
+	// copy of the Releases tab.
+	for _, gone := range []string{`class="ladder"`, "<table", "<h2>Channels</h2>", "<h2>Canaries</h2>"} {
 		if strings.Contains(body, gone) {
 			t.Fatalf("overview still renders %q", gone)
 		}
 	}
-	for _, want := range []string{`class="ladder"`, "domain", "release"} {
+	for _, want := range []string{`class="tiles stat-tiles"`, "Releases", "Domains", "Instances"} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("overview missing %q", want)
 		}
@@ -747,7 +752,7 @@ func TestPromoteFlow(t *testing.T) {
 	// ladder promotes neither — see TestLadderRefusesASkip.)
 	shipVersion(t, fx, "kass", "v3")
 	status, loc, _ := postForm(t, c, fx.u("/apps/kass/promote"),
-		url.Values{"csrf": {csrf}, "version": {"v3"}, "channel": {"stable"}, "new_channel": {"edge"}})
+		url.Values{"csrf": {csrf}, "version": {"v3"}, "channel": {"stable"}, "new_channel": {"edge"}, "confirmed": {"1"}})
 	if status != http.StatusSeeOther || loc != fx.path("/apps/kass") {
 		t.Fatalf("promote = %d -> %q", status, loc)
 	}
@@ -765,7 +770,7 @@ func TestPromoteFlow(t *testing.T) {
 	// One rung at a time, up to stable — which is the rung that asks for a
 	// passkey, so postGated walks the confirmation the console demands.
 	postForm(t, c, fx.u("/apps/kass/promote"),
-		url.Values{"csrf": {csrf}, "version": {"v3"}, "new_channel": {"beta"}})
+		url.Values{"csrf": {csrf}, "version": {"v3"}, "new_channel": {"beta"}, "confirmed": {"1"}})
 	if p := fx.channelVersion(t, "kass", "beta"); p.Version != "v3" {
 		t.Fatalf("beta pointer = %+v, want v3", p)
 	}
@@ -777,14 +782,14 @@ func TestPromoteFlow(t *testing.T) {
 		t.Fatalf("beta promotion flash incorrect (a flagless app must not be promised a bake window):\n%s", body)
 	}
 	postGated(t, fx, c, fx.u("/apps/kass/promote"),
-		url.Values{"csrf": {csrf}, "version": {"v3"}, "channel": {"stable"}})
+		url.Values{"csrf": {csrf}, "version": {"v3"}, "channel": {"stable"}, "confirmed": {"1"}})
 	if p := fx.channelVersion(t, "kass", "stable"); p.Version != "v3" || len(p.History) == 0 || p.History[0] != "v1" {
 		t.Fatalf("stable pointer = %+v, want v3 with v1 in history", p)
 	}
 
 	// Running the same promotion again is a no-op success, not a failure.
 	postGated(t, fx, c, fx.u("/apps/kass/promote"),
-		url.Values{"csrf": {csrf}, "version": {"v3"}, "channel": {"stable"}})
+		url.Values{"csrf": {csrf}, "version": {"v3"}, "channel": {"stable"}, "confirmed": {"1"}})
 	if _, _, body := get(t, c, fx.u("/apps/kass")); !strings.Contains(body, "already serves v3") {
 		t.Fatalf("a repeated promotion was not a no-op:\n%s", body)
 	}
@@ -845,7 +850,7 @@ func TestRollbackFlow(t *testing.T) {
 		t.Fatal("no rollback button after stable gained history")
 	}
 	status, loc, _ := postForm(t, c, fx.u("/apps/kass/rollback"),
-		url.Values{"csrf": {csrf}, "channel": {"stable"}})
+		url.Values{"csrf": {csrf}, "channel": {"stable"}, "confirmed": {"1"}})
 	if status != http.StatusSeeOther || loc != fx.path("/apps/kass") {
 		t.Fatalf("rollback = %d -> %q", status, loc)
 	}
@@ -861,7 +866,7 @@ func TestRollbackFlow(t *testing.T) {
 	// redirect must land back on the tab, not the app page. stable is v1 with
 	// v2 in history after the rollback above, so a second rollback is valid.
 	status, loc, _ = postForm(t, c, fx.u("/apps/kass/rollback"),
-		url.Values{"csrf": {csrf}, "channel": {"stable"}, "back": {"releases"}})
+		url.Values{"csrf": {csrf}, "channel": {"stable"}, "back": {"releases"}, "confirmed": {"1"}})
 	if status != http.StatusSeeOther || loc != fx.path("/apps/kass/releases") {
 		t.Fatalf("rollback with back=releases = %d -> %q, want %q", status, loc, fx.path("/apps/kass/releases"))
 	}
@@ -905,10 +910,19 @@ func TestCanaryFlow(t *testing.T) {
 		t.Fatalf("canary/rc pointer = %+v, want v1", p)
 	}
 	_, _, body = get(t, c, fx.u("/apps/kass"))
-	for _, want := range []string{"Created canary rc", "no bake", "carlos add -app kass -channel canary/rc", "canary/rc"} {
+	// The flash names the API-backed verb. `carlos add` is box-local (it opens
+	// the box's registry on local disk), so a dashboard must never send its
+	// reader there — the whole point of the instances API path.
+	for _, want := range []string{
+		"Created canary rc", "no bake", "canary/rc",
+		"carlos instances enable -app kass", "carlos instances create -app kass", "-channel canary/rc",
+	} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("post-create page missing %q in:\n%s", want, body)
 		}
+	}
+	if strings.Contains(body, "carlos add ") {
+		t.Errorf("post-create page still sends the reader at box-local `carlos add`:\n%s", body)
 	}
 
 	// New means new: the existing canary refuses re-creation.
@@ -962,8 +976,10 @@ func TestCanaryURLFromRoute(t *testing.T) {
 	if !strings.Contains(body, "live at https://rc.kass.carlosapp.dev") {
 		t.Fatalf("create flash has no canary URL:\n%s", body)
 	}
-	if !strings.Contains(body, `<a href="https://rc.kass.carlosapp.dev">rc.kass.carlosapp.dev</a>`) {
-		t.Fatalf("canary table has no host link:\n%s", body)
+	// The Canaries table itself is on the Releases tab now.
+	_, _, rbody := get(t, c, fx.u("/apps/kass/releases"))
+	if !strings.Contains(rbody, `<a href="https://rc.kass.carlosapp.dev">rc.kass.carlosapp.dev</a>`) {
+		t.Fatalf("canary table has no host link:\n%s", rbody)
 	}
 }
 
@@ -992,7 +1008,7 @@ func TestRetireCanary(t *testing.T) {
 	if err := reg.Delete("x.kass.carlosapp.dev"); err != nil {
 		t.Fatal(err)
 	}
-	status, loc, _ := postForm(t, c, fx.u("/apps/kass/canary/retire"), url.Values{"csrf": {csrf}, "name": {"x"}})
+	status, loc, _ := postForm(t, c, fx.u("/apps/kass/canary/retire"), url.Values{"csrf": {csrf}, "name": {"x"}, "confirmed": {"1"}})
 	if status != http.StatusSeeOther || loc != fx.path("/apps/kass") {
 		t.Fatalf("retire = %d -> %q", status, loc)
 	}
@@ -1054,10 +1070,11 @@ func TestAppPageInstances(t *testing.T) {
 	fx := newConsoleFixture(t)
 	c := signInPaul(t, fx)
 
-	// Before any reporting route exists: no Instances section — the tab is
-	// exactly the route-level view.
-	if _, _, body := get(t, c, fx.u("/apps/kass/instances")); strings.Contains(body, "<h2>Instances</h2>") {
-		t.Fatal("Instances section rendered with nothing reporting")
+	// Before the app reports its own internal instances: no "Inside the app"
+	// section — the tab is exactly the route-level view (which always
+	// renders its own "Instances" header, fixture routes and all).
+	if _, _, body := get(t, c, fx.u("/apps/kass/instances")); strings.Contains(body, "<h2>Inside the app</h2>") {
+		t.Fatal("\"Inside the app\" section rendered with nothing reporting")
 	}
 
 	// Kass starts reporting its three training instances.
@@ -1066,7 +1083,7 @@ func TestAppPageInstances(t *testing.T) {
 		Status: "ready", App: "kass"})
 	_, _, body := get(t, c, fx.u("/apps/kass/instances"))
 	for _, want := range []string{
-		"<h2>Instances</h2>", "reports 3 internal instances",
+		"<h2>Instances</h2>", "<h2>Inside the app</h2>", "manages its own internal instances",
 		"riders-2026", "spring-camp", "trial-run",
 		"eu-west-1", "archived", "read-only since June",
 	} {
@@ -1096,13 +1113,13 @@ func TestRecentActivity(t *testing.T) {
 	shipVersion(t, fx, "kass", "v3")
 	seedChannel(t, fx, "kass", "stable", "v2")
 	postForm(t, c, fx.u("/apps/kass/promote"),
-		url.Values{"csrf": {csrf}, "version": {"v3"}, "new_channel": {"edge"}})
+		url.Values{"csrf": {csrf}, "version": {"v3"}, "new_channel": {"edge"}, "confirmed": {"1"}})
 	postForm(t, c, fx.u("/apps/kass/rollback"),
-		url.Values{"csrf": {csrf}, "channel": {"stable"}})
+		url.Values{"csrf": {csrf}, "channel": {"stable"}, "confirmed": {"1"}})
 	postForm(t, c, fx.u("/apps/kass/canary"),
 		url.Values{"csrf": {csrf}, "name": {"rc"}, "version": {"v1"}})
 	postForm(t, c, fx.u("/apps/kass/canary/retire"),
-		url.Values{"csrf": {csrf}, "name": {"rc"}})
+		url.Values{"csrf": {csrf}, "name": {"rc"}, "confirmed": {"1"}})
 
 	_, _, body := get(t, c, fx.u("/apps/kass/activity"))
 	for _, want := range []string{
@@ -1734,10 +1751,14 @@ func TestAppPageOwnerMetricsBoundary(t *testing.T) {
 	if status != http.StatusOK {
 		t.Fatalf("/apps/kass/instances = %d, want 200: %s", status, body)
 	}
+	// The per-host CPU/Mem readings now live as columns on the Instances
+	// table itself (no separate Resources section) — each phrase below is
+	// unique to the one fixture route it describes, so checking presence
+	// page-wide still pins it to that route.
 	for _, want := range []string{
-		"Resources", "owned.example.com", "11%", "1.0 KB",
-		"asleep.example.com</code> — asleep — no recent readings",
-		"unmetered.example.com</code> — no per-instance readings",
+		"owned.example.com", "11%", "1.0 KB",
+		"asleep.example.com", "asleep — no recent readings",
+		"unmetered.example.com", "no per-instance readings",
 	} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("app page missing %q in:\n%s", want, body)
@@ -1771,12 +1792,12 @@ func TestAppPageSurvivesMetricsFailure(t *testing.T) {
 	if !strings.Contains(body, `aria-current="page">Instances</a>`) {
 		t.Fatalf("instances tab did not render its normal chrome: %s", body)
 	}
-	// Content, not just chrome: with the metrics read failing closed
-	// (appResourceMetrics returns nil) and the fixture route unreachable
-	// (Instances.Reporting false), the tab's real nil-metrics empty state
-	// is what a reader sees — not a partially-rendered page.
-	if !strings.Contains(body, "Nothing to show yet") {
-		t.Fatalf("instances tab did not render its nil-metrics empty state: %s", body)
+	// Content, not just chrome: CPU/Mem readings now live as columns on the
+	// route's own row, so a failed metrics read fails closed there — the
+	// owned route still renders, with "no per-instance readings" in place
+	// of numbers, not a partially-rendered page.
+	if !strings.Contains(body, "owned.example.com") || !strings.Contains(body, "no per-instance readings") {
+		t.Fatalf("instances tab did not render its route row with the metrics-failed state: %s", body)
 	}
 }
 
@@ -1852,15 +1873,19 @@ func TestAppPageOwnerMetricsCrossAccountAppName(t *testing.T) {
 }
 
 // resourcesSection returns just the app page's Resources block.
+// resourcesSection used to cut out a dedicated "Resources" section; CPU/Mem
+// readings now live as columns on the Instances table itself, so this cuts
+// from that table's header to the end of the page's main content instead —
+// the same "just the per-route metrics chrome" scope, at its new address.
 func resourcesSection(t *testing.T, body string) string {
 	t.Helper()
-	i := strings.Index(body, "<h2>Resources</h2>")
+	i := strings.Index(body, "<h2>Instances</h2>")
 	if i < 0 {
-		t.Fatalf("no Resources section in:\n%s", body)
+		t.Fatalf("no Instances section in:\n%s", body)
 	}
 	j := strings.Index(body[i:], "</main>")
 	if j < 0 {
-		t.Fatalf("Resources section never ended:\n%s", body[i:])
+		t.Fatalf("Instances section never ended:\n%s", body[i:])
 	}
 	return body[i : i+j]
 }
@@ -1965,5 +1990,307 @@ func TestFleetMetricsRendersFiringAlertsWithUnits(t *testing.T) {
 	}
 	if strings.Contains(page, "92000%") {
 		t.Errorf("lag alert value rendered as a percentage — lag is seconds:\n%s", page)
+	}
+}
+
+// TestReleasesPageShowsLabelsAndTags: the Releases tab's own read joins
+// Versions against ListTags (view.go's tagByRelease, release versioning
+// spec 2026-08-08) — a shipped iteration's label and notes are visible, and
+// once a tag has been cut for it, the tag pill and its changelog show too.
+func TestReleasesPageShowsLabelsAndTags(t *testing.T) {
+	fx := newConsoleFixture(t)
+	c := signInPaul(t, fx)
+	ctx := context.Background()
+
+	if err := release.Ship(ctx, fx.rel, release.OpsAccount, release.Manifest{
+		Schema: 1, App: "kass", Version: "0.5.0-1", Kind: "binary", BuiltAt: "2026-08-08T10:00:00Z",
+		Label: "fixing modals", Notes: "- x",
+		Artifacts: map[string]release.Artifact{"linux-amd64": {File: "kass"}},
+	}, map[string][]byte{"linux-amd64": []byte("bin")}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := release.EnsureTag(ctx, fx.rel, release.OpsAccount, "kass", "0.5.0-1", "paul@keymail.dev", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+
+	status, _, body := get(t, c, fx.u("/apps/kass/releases"))
+	if status != http.StatusOK {
+		t.Fatalf("/apps/kass/releases = %d", status)
+	}
+	for _, want := range []string{"fixing modals", "0.5.0-1", "- x"} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("releases page missing %q in:\n%s", want, body)
+		}
+	}
+	// The tag pill sits on the Releases table's Version cell as a chip, not
+	// merely somewhere on the page.
+	if !strings.Contains(body, `<span class="chip chip-env">0.5.0</span>`) {
+		t.Fatalf("no tag pill for 0.5.0 in:\n%s", body)
+	}
+	// The Tags section below the Releases table carries the compiled
+	// changelog — the same notes text, reached a different way.
+	if !strings.Contains(body, "<h2>Tags</h2>") {
+		t.Fatalf("no Tags section in:\n%s", body)
+	}
+}
+
+// TestChannelRowShowsStableTag: a channel whose current version carries a
+// tag shows it next to the version in the Channels table.
+func TestChannelRowShowsStableTag(t *testing.T) {
+	fx := newConsoleFixture(t)
+	c := signInPaul(t, fx)
+
+	shipVersion(t, fx, "kass", "0.6.0-1")
+	seedChannel(t, fx, "kass", "stable", "0.6.0-1")
+	if _, _, err := release.EnsureTag(context.Background(), fx.rel, release.OpsAccount, "kass", "0.6.0-1", "paul@keymail.dev", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+
+	_, _, body := get(t, c, fx.u("/apps/kass/releases"))
+	if !strings.Contains(body, `<td><code>0.6.0-1</code> <span class="chip chip-env">0.6.0</span></td>`) {
+		t.Fatalf("stable channel row missing tag pill for 0.6.0:\n%s", body)
+	}
+}
+
+// TestPromoteFlashNamesTag drives the browser promote-to-stable path (the
+// same ladder walk TestPromoteFlow uses) with an iteration-shaped version,
+// and checks the flash names the tag PromoteOnLadder cut. The repeat
+// promotion is the CARRY-FORWARD binding from the task-10 brief: a no-op
+// still names the tag, because PromoteOnLadder's stableTag re-cuts (or
+// heals) it on every stable landing, no-op included, and a flash that went
+// quiet on a repeat would hide a healed tag from the operator who just
+// asked for one.
+func TestPromoteFlashNamesTag(t *testing.T) {
+	fx := newConsoleFixture(t)
+	c := signInPaul(t, fx)
+	csrf := sessionToken(t, fx, c)
+
+	shipVersion(t, fx, "kass", "0.7.0-1")
+	postForm(t, c, fx.u("/apps/kass/promote"),
+		url.Values{"csrf": {csrf}, "version": {"0.7.0-1"}, "new_channel": {"edge"}, "confirmed": {"1"}})
+	postForm(t, c, fx.u("/apps/kass/promote"),
+		url.Values{"csrf": {csrf}, "version": {"0.7.0-1"}, "new_channel": {"beta"}, "confirmed": {"1"}})
+	postGated(t, fx, c, fx.u("/apps/kass/promote"),
+		url.Values{"csrf": {csrf}, "version": {"0.7.0-1"}, "channel": {"stable"}, "confirmed": {"1"}})
+
+	if _, _, body := get(t, c, fx.u("/apps/kass")); !strings.Contains(body, "tagged 0.7.0") {
+		t.Fatalf("promote-to-stable flash missing tag name:\n%s", body)
+	}
+
+	postGated(t, fx, c, fx.u("/apps/kass/promote"),
+		url.Values{"csrf": {csrf}, "version": {"0.7.0-1"}, "channel": {"stable"}, "confirmed": {"1"}})
+	if _, _, body := get(t, c, fx.u("/apps/kass")); !strings.Contains(body, "already serves 0.7.0-1") || !strings.Contains(body, "tagged 0.7.0") {
+		t.Fatalf("no-op stable promote flash missing tag name:\n%s", body)
+	}
+}
+
+// TestPromoteFlashNamesTagWarning is the other half of the binding
+// constraint: a version that reaches stable but is NOT a "<target>-<n>"
+// iteration (a sha build, an explicit -version ship) carries no tag —
+// stableTag sets res.TagWarning instead of res.Tag (internal/release's
+// release.go), and the flash must say why, in parentheses, exactly as
+// tagSuffix builds it, not go silent about it.
+func TestPromoteFlashNamesTagWarning(t *testing.T) {
+	fx := newConsoleFixture(t)
+	c := signInPaul(t, fx)
+	csrf := sessionToken(t, fx, c)
+
+	shipVersion(t, fx, "kass", "v9")
+	postForm(t, c, fx.u("/apps/kass/promote"),
+		url.Values{"csrf": {csrf}, "version": {"v9"}, "new_channel": {"edge"}, "confirmed": {"1"}})
+	postForm(t, c, fx.u("/apps/kass/promote"),
+		url.Values{"csrf": {csrf}, "version": {"v9"}, "new_channel": {"beta"}, "confirmed": {"1"}})
+	postGated(t, fx, c, fx.u("/apps/kass/promote"),
+		url.Values{"csrf": {csrf}, "version": {"v9"}, "channel": {"stable"}, "confirmed": {"1"}})
+
+	_, _, body := get(t, c, fx.u("/apps/kass"))
+	// html/template escapes the flash text, so the literal angle brackets in
+	// TagWarning's "<target>-<n>" arrive as entities.
+	if !strings.Contains(body, "(no tag cut: v9 is not a &lt;target&gt;-&lt;n&gt; iteration)") {
+		t.Fatalf("promote-to-stable flash missing tag warning:\n%s", body)
+	}
+	if strings.Contains(body, " — tagged ") {
+		t.Fatalf("flash claims a tag was cut for a non-iteration version:\n%s", body)
+	}
+}
+
+// TestReleasesPageNoTagsSection: an app with no tags cut renders 200 and
+// omits the Tags section entirely — {{if .Tags}} must not print an empty
+// heading, and a nil/empty p.Tags must not be confused with a read failure.
+func TestReleasesPageNoTagsSection(t *testing.T) {
+	fx := newConsoleFixture(t)
+	c := signInPaul(t, fx)
+
+	status, _, body := get(t, c, fx.u("/apps/kass/releases"))
+	if status != http.StatusOK {
+		t.Fatalf("/apps/kass/releases = %d, want 200", status)
+	}
+	if strings.Contains(body, "<h2>Tags</h2>") {
+		t.Fatalf("Tags section rendered with no tags ever cut:\n%s", body)
+	}
+}
+
+// newRedirectFixture builds the minimal Server the CONSOLE_REDIRECT_HOSTS
+// tests need — same trimmed shape as newMetricsFixture (metricsview_test.go),
+// with none of consoleFixture's registry/keymail/HTTP-listener scaffolding,
+// but a caller-chosen Origin and RedirectHosts since that's what's under
+// test here.
+func newRedirectFixture(t *testing.T, origin string, redirectHosts []string) *Server {
+	t.Helper()
+	st, err := Open(filepath.Join(t.TempDir(), "console.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	rel := release.NewDirStore(filepath.Join(t.TempDir(), "bucket"))
+	srv, err := NewServer(Config{Releases: rel, Origin: origin, RedirectHosts: redirectHosts}, st)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return srv
+}
+
+// serveRedirect drives srv.ServeHTTP directly with a chosen Host header — no
+// httptest.Server/listener needed, since the redirect check reads r.Host
+// before the mux (or anything network-shaped) is involved.
+func serveRedirect(t *testing.T, srv *Server, method, host, target string) *httptest.ResponseRecorder {
+	t.Helper()
+	req := httptest.NewRequest(method, target, nil)
+	req.Host = host
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	return rec
+}
+
+func TestRedirectHostsPermanentRedirect(t *testing.T) {
+	srv := newRedirectFixture(t, "https://console.example.test", []string{"dashboard.example.test"})
+
+	rec := serveRedirect(t, srv, http.MethodGet, "dashboard.example.test", "/a/foo?x=1")
+	if rec.Code != http.StatusMovedPermanently {
+		t.Fatalf("GET on a redirect host = %d, want 301", rec.Code)
+	}
+	if loc := rec.Header().Get("Location"); loc != "https://console.example.test/a/foo?x=1" {
+		t.Fatalf("Location = %q, want the canonical origin with the request untouched", loc)
+	}
+}
+
+// TestRedirectHostsPreservesMethodWith308 pins the 308 choice for anything
+// other than GET/HEAD: a 301/302 lets browsers replay a POST as a GET and
+// drop its body, which is exactly the client breakage RedirectHosts must not
+// cause on a host still fielding real requests.
+func TestRedirectHostsPreservesMethodWith308(t *testing.T) {
+	srv := newRedirectFixture(t, "https://console.example.test", []string{"dashboard.example.test"})
+
+	rec := serveRedirect(t, srv, http.MethodPost, "dashboard.example.test", "/a/foo?x=1")
+	if rec.Code != http.StatusPermanentRedirect {
+		t.Fatalf("POST on a redirect host = %d, want 308 (keeps the method and body on replay)", rec.Code)
+	}
+	if loc := rec.Header().Get("Location"); loc != "https://console.example.test/a/foo?x=1" {
+		t.Fatalf("Location = %q, want the canonical origin", loc)
+	}
+}
+
+func TestRedirectHostsMatchesHostWithPort(t *testing.T) {
+	srv := newRedirectFixture(t, "https://console.example.test", []string{"dashboard.example.test"})
+
+	rec := serveRedirect(t, srv, http.MethodGet, "dashboard.example.test:443", "/a/foo?x=1")
+	if rec.Code != http.StatusMovedPermanently {
+		t.Fatalf("Host header carrying a port = %d, want 301 — the port must not defeat the match", rec.Code)
+	}
+	if loc := rec.Header().Get("Location"); loc != "https://console.example.test/a/foo?x=1" {
+		t.Fatalf("Location = %q, want the canonical origin", loc)
+	}
+}
+
+// TestRedirectHostsLeavesOtherHostsAlone pins the opt-in contract: a host
+// that was never listed (here, the console's own origin host) gets the
+// route it would always get, not a redirect — this is what keeps
+// platform.carlosframework.com serving CLI bearer tokens untouched.
+func TestRedirectHostsLeavesOtherHostsAlone(t *testing.T) {
+	srv := newRedirectFixture(t, "https://console.example.test", []string{"dashboard.example.test"})
+
+	rec := serveRedirect(t, srv, http.MethodGet, "console.example.test", "/healthz")
+	if rec.Code == http.StatusMovedPermanently || rec.Code == http.StatusPermanentRedirect {
+		t.Fatalf("an unlisted host was redirected: %d -> %q", rec.Code, rec.Header().Get("Location"))
+	}
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "ok") {
+		t.Fatalf("unlisted host = %d %q, want /healthz served normally", rec.Code, rec.Body.String())
+	}
+}
+
+// TestNewServerRefusesRedirectingItsOwnOrigin pins the loop guard: a
+// RedirectHosts entry equal to Origin's own host would 301/308 a request
+// straight back to the host that just answered it.
+func TestNewServerRefusesRedirectingItsOwnOrigin(t *testing.T) {
+	st, err := Open(filepath.Join(t.TempDir(), "console.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	rel := release.NewDirStore(filepath.Join(t.TempDir(), "bucket"))
+	_, err = NewServer(Config{
+		Releases:      rel,
+		Origin:        "https://console.example.test",
+		RedirectHosts: []string{"console.example.test"},
+	}, st)
+	if err == nil {
+		t.Fatal("NewServer accepted a RedirectHosts entry equal to its own origin host — that config would redirect-loop")
+	}
+}
+
+// TestNewServerRefusesRedirectHostsWithoutAnOriginHost pins the other half of
+// the loop guard: an origin it cannot read a host out of (here the classic
+// operator slip, a CONSOLE_ORIGIN with no scheme) leaves the guard with
+// nothing to compare against AND leaves every Location without a host of its
+// own. Refuse at start rather than serve half a redirect.
+func TestNewServerRefusesRedirectHostsWithoutAnOriginHost(t *testing.T) {
+	for _, origin := range []string{"", "console.example.test"} {
+		st, err := Open(filepath.Join(t.TempDir(), "console.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { st.Close() })
+		rel := release.NewDirStore(filepath.Join(t.TempDir(), "bucket"))
+		if _, err := NewServer(Config{
+			Releases:      rel,
+			Origin:        origin,
+			RedirectHosts: []string{"dashboard.example.test"},
+		}, st); err == nil {
+			t.Errorf("NewServer accepted RedirectHosts with Origin %q — there is no host to redirect to", origin)
+		}
+	}
+}
+
+// TestRedirectHostsRootlessTargetStaysOnTheOrigin pins the Location against a
+// request target that isn't a path. Go parses `GET mailto:x@evil.com` into an
+// opaque URL, and origin+RequestURI would then read
+// https://console.example.test@evil.com — userinfo, not host — handing an
+// outsider a redirect off the deployment with the console's name on the
+// front of it.
+func TestRedirectHostsRootlessTargetStaysOnTheOrigin(t *testing.T) {
+	srv := newRedirectFixture(t, "https://console.example.test", []string{"dashboard.example.test"})
+
+	for _, target := range []string{"mailto:x@evil.com", "https:evil.com"} {
+		rec := serveRedirect(t, srv, http.MethodGet, "dashboard.example.test", target)
+		loc := rec.Header().Get("Location")
+		if loc != "https://console.example.test/" {
+			t.Errorf("target %q redirected to %q, want the origin's front door", target, loc)
+		}
+	}
+}
+
+func TestNormalizeHost(t *testing.T) {
+	for _, tc := range []struct{ in, want string }{
+		{"dashboard.example.test", "dashboard.example.test"},
+		{"DASHBOARD.Example.Test:443", "dashboard.example.test"},
+		{" dashboard.example.test ", "dashboard.example.test"},
+		// An IPv6 literal keys the same with or without its port, which is
+		// only true if the portless form loses its brackets too.
+		{"[::1]", "::1"},
+		{"[::1]:8080", "::1"},
+	} {
+		if got := normalizeHost(tc.in); got != tc.want {
+			t.Errorf("normalizeHost(%q) = %q, want %q", tc.in, got, tc.want)
+		}
 	}
 }

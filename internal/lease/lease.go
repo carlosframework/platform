@@ -19,8 +19,6 @@ import (
 	"sync"
 	"time"
 
-	awsconfig "github.com/aws/aws-sdk-go-v2/config"
-	awss3 "github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/benbjohnson/litestream"
 	lss3 "github.com/benbjohnson/litestream/s3"
 )
@@ -184,7 +182,8 @@ type Held struct {
 // and starts renewing it. If another process holds the lease it fails LOUDLY
 // with a *HeldError (check with errors.As) — this is the
 // signal the activator reacts to. Region may be empty; the AWS default chain
-// (env/profile) resolves it.
+// (env/profile) resolves it, or — under a CARLOS_S3_ENDPOINT override, where
+// there is no chain to resolve from — endpoint.go's non-AWS default.
 func Acquire(ctx context.Context, bucket, prefix, region string) (*Held, error) {
 	return acquireTTL(ctx, bucket, prefix, region, LeaseTTL)
 }
@@ -197,18 +196,18 @@ func Acquire(ctx context.Context, bucket, prefix, region string) (*Held, error) 
 // fast, which is what makes "the holder went dark" observable.
 func acquireTTL(ctx context.Context, bucket, prefix, region string, ttl time.Duration) (*Held, error) {
 	// The leaser wants a ready-made S3 client (unlike the replica client,
-	// which builds its own). Default AWS credential chain.
-	var opts []func(*awsconfig.LoadOptions) error
-	if region != "" {
-		opts = append(opts, awsconfig.WithRegion(region))
-	}
-	cfg, err := awsconfig.LoadDefaultConfig(ctx, opts...)
+	// which builds its own). Default AWS credential chain, and the
+	// CARLOS_S3_ENDPOINT override applied — see endpoint.go for why the lock
+	// and the data it guards must resolve to the same store. The region is
+	// resolved ONCE, here, and carried on the Held: Replicate's replica client
+	// has to sign for whatever this client signed for.
+	client, region, err := newLeaserClient(ctx, region)
 	if err != nil {
-		return nil, fmt.Errorf("load aws config: %w", err)
+		return nil, err
 	}
 
 	leaser := lss3.NewLeaser()
-	leaser.SetClient(awss3.NewFromConfig(cfg))
+	leaser.SetClient(client)
 	leaser.Bucket = bucket
 	leaser.Path = prefix // lock lives at <prefix>/lock.json, colocated with the replica
 	leaser.TTL = ttl
@@ -267,10 +266,7 @@ func (h *Held) Replicate(ctx context.Context, dbPath string, syncInterval time.D
 	// namespace ends the class.
 	db.SetMetaPath(filepath.Join(filepath.Dir(dbPath), ".activator-"+filepath.Base(dbPath)+"-litestream"))
 	db.MonitorInterval = dbMonitorInterval
-	client := lss3.NewReplicaClient()
-	client.Bucket = h.leaser.Bucket
-	client.Path = h.leaser.Path
-	client.Region = h.region
+	client := newReplicaClient(h.leaser.Bucket, h.leaser.Path, h.region)
 	db.Replica = litestream.NewReplicaWithClient(db, client)
 	if syncInterval > 0 {
 		db.Replica.SyncInterval = syncInterval
@@ -380,10 +376,14 @@ func (r *Replicator) Close(ctx context.Context) error {
 // it could resurrect a stale copy that later shadows the true holder's newer
 // state.
 func Restore(ctx context.Context, dbPath, bucket, prefix, region string) (bool, error) {
-	client := lss3.NewReplicaClient()
-	client.Bucket = bucket
-	client.Path = prefix
-	client.Region = region
+	// Resolved the same way the leaser's client resolves it — a restore that
+	// signed for a different region than the lease guarding it would be a
+	// silent split against a store that checks.
+	region, err := resolveRegion(ctx, region)
+	if err != nil {
+		return false, err
+	}
+	client := newReplicaClient(bucket, prefix, region)
 
 	// A nil *DB is litestream's own pattern for URL restores (the CLI does the
 	// same): Restore only needs the replica client and the output path.

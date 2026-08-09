@@ -9,6 +9,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -412,23 +413,507 @@ func TestBackingRailRefusals(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			err := backingRail(c.rt)
-			if err == nil {
-				t.Fatalf("backingRail(%+v) accepted; want a refusal", c.rt)
-			}
-			if !strings.Contains(err.Error(), c.says) {
-				t.Fatalf("refusal %q does not say %q", err, c.says)
+			// Row-shape refusals hold whichever value is being written, so
+			// both targets are exercised.
+			for _, target := range []string{registry.BackingUnit, ""} {
+				err := backingRail(c.rt, target)
+				if err == nil {
+					t.Fatalf("backingRail(%+v, %q) accepted; want a refusal", c.rt, target)
+				}
+				if !strings.Contains(err.Error(), c.says) {
+					t.Fatalf("refusal %q does not say %q", err, c.says)
+				}
 			}
 		})
 	}
 	// Both directions of the migration are the same verb on the same row, so
 	// both must clear the rail from either starting value.
-	if err := backingRail(instance); err != nil {
+	if err := backingRail(instance, registry.BackingUnit); err != nil {
 		t.Fatalf("backingRail(exec-backed instance) = %v, want accepted", err)
 	}
 	unit := instance
 	unit.Backing = registry.BackingUnit
-	if err := backingRail(unit); err != nil {
+	if err := backingRail(unit, ""); err != nil {
 		t.Fatalf("backingRail(unit-backed instance) = %v, want accepted", err)
+	}
+}
+
+// The pair rail, from backingRail's side: `carlos route -unit X` followed by
+// `carlos route -backing unit` reaches exactly the state unitRail forbids in
+// the other order, and a rail guarded at one end only is not guarded. The
+// refusal is DIRECTIONAL — moving a stamped row AWAY from unit backing stays
+// legal, or a row that somehow reached the forbidden state would have no way
+// back out.
+func TestBackingRailRefusesUnitBackingOnAStampedRow(t *testing.T) {
+	stamped := registry.Route{
+		Host: "console.carloku.com", Kind: "instance", App: "console",
+		Addr: "127.0.0.1:8090", Unit: "console.service",
+	}
+	err := backingRail(stamped, registry.BackingUnit)
+	if err == nil {
+		t.Fatal("backingRail(unit-stamped row, backing=unit) accepted; want a refusal")
+	}
+	// The operator has to be told which flag to undo, or the refusal is a
+	// dead end.
+	if !strings.Contains(err.Error(), "-unit -") {
+		t.Errorf("refusal %q does not name the clear command", err)
+	}
+	if err := backingRail(stamped, ""); err != nil {
+		t.Fatalf("backingRail(unit-stamped row, backing=\"\") = %v, want accepted — the way out must stay open", err)
+	}
+}
+
+// TestUnitRailRefusals: `carlos route -unit` is the stamp issue #110 needed,
+// and its one structural refusal is a unit-backed route — that route's
+// process is the carlos-app@<host> unit the platform derives and already
+// restarts, so a second unit name on the row is two answers to one question.
+//
+// Everything else clears the rail on purpose, and the omissions are the
+// interesting half: unlike backingRail this one does NOT refuse Platform rows
+// (the domains reconciler never derives this column and Upsert preserves it,
+// so a stamp survives a re-mint) and does NOT refuse non-instance kinds (a
+// `service` route is exactly a sibling process the platform only proxies, and
+// naming the unit that owns it is a true statement).
+func TestUnitRailRefusals(t *testing.T) {
+	console := registry.Route{
+		Host: "console.carloku.com", Kind: "instance", App: "console",
+		Addr: "127.0.0.1:8090",
+	}
+	unitBacked := console
+	unitBacked.Backing = registry.BackingUnit
+	err := unitRail(unitBacked)
+	if err == nil {
+		t.Fatal("unitRail(unit-backed route) accepted; want a refusal")
+	}
+	if !strings.Contains(err.Error(), "carlos-app@") {
+		t.Fatalf("refusal %q does not name the unit that already owns the process", err)
+	}
+
+	for _, c := range []struct {
+		name string
+		rt   registry.Route
+	}{
+		{"addr-backed console", console},
+		{"platform apex", func() registry.Route { rt := console; rt.Platform = true; return rt }()},
+		{"platform+canary row", func() registry.Route {
+			rt := console
+			rt.Platform, rt.Canary = true, true
+			return rt
+		}()},
+		{"service route", func() registry.Route { rt := console; rt.Kind = "service"; return rt }()},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			if err := unitRail(c.rt); err != nil {
+				t.Fatalf("unitRail(%+v) = %v, want accepted", c.rt, err)
+			}
+		})
+	}
+}
+
+// TestRouteUnitStampsAnExistingRoute drives the whole door as a subprocess,
+// because that is the shape the fix ships in: the production consoles already
+// exist, and `carlos route -unit console.service` has to stamp a LIVE
+// registry row rather than need the route recreated. It also pins the
+// refusals an operator can actually type — a typo'd unit name above all,
+// since a bad name is invisible afterwards (a restart that reaches nothing
+// looks exactly like one that worked).
+func TestRouteUnitStampsAnExistingRoute(t *testing.T) {
+	bin := buildCarlos(t)
+	tmp := t.TempDir()
+	scratch := t.TempDir()
+	regPath := filepath.Join(tmp, "registry.db")
+
+	run := func(args ...string) (string, error) {
+		t.Helper()
+		cmd := exec.Command(bin, args...)
+		cmd.Env = carlosTestEnv(t)
+		// pick() walks cwd ancestors for .carlos/config, so the subprocess must not run from the real checkout.
+		cmd.Dir = scratch
+		out, err := cmd.CombinedOutput()
+		return string(out), err
+	}
+
+	// The console as it exists on a box today: addr-backed, no unit.
+	if out, err := run("add", "-registry", regPath, "-app", "console",
+		"-addr", "127.0.0.1:8090", "console.carloku.com"); err != nil {
+		t.Fatalf("add console route: %v\n%s", err, out)
+	}
+	unitOf := func(host string) string {
+		t.Helper()
+		reg, err := registry.Open(regPath)
+		if err != nil {
+			t.Fatalf("open registry: %v", err)
+		}
+		defer reg.Close()
+		rt, err := reg.Get(host)
+		if err != nil || rt == nil {
+			t.Fatalf("get %s: %+v, %v", host, rt, err)
+		}
+		return rt.Unit
+	}
+	if got := unitOf("console.carloku.com"); got != "" {
+		t.Fatalf("a fresh route already names a unit: %q", got)
+	}
+
+	// A typo must cost nothing and reach nothing.
+	out, err := run("route", "-registry", regPath, "-host", "console.carloku.com", "-unit", "console.servcie")
+	if err == nil {
+		t.Fatalf("route -unit console.servcie: want non-zero exit, got 0\n%s", out)
+	}
+	if got := unitOf("console.carloku.com"); got != "" {
+		t.Fatalf("a refused -unit still wrote %q", got)
+	}
+
+	// -dry-run runs the rail and prints the plan, writing nothing.
+	out, err = run("route", "-registry", regPath, "-host", "console.carloku.com",
+		"-unit", "console.service", "-dry-run")
+	if err != nil {
+		t.Fatalf("route -unit -dry-run: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "console.service") {
+		t.Errorf("dry run output = %q, want it to name the unit", out)
+	}
+	if got := unitOf("console.carloku.com"); got != "" {
+		t.Fatalf("-dry-run wrote %q", got)
+	}
+
+	// The real stamp — the command the deploy runs on each box.
+	if out, err := run("route", "-registry", regPath, "-host", "console.carloku.com",
+		"-unit", "console.service"); err != nil {
+		t.Fatalf("route -unit console.service: %v\n%s", err, out)
+	}
+	if got := unitOf("console.carloku.com"); got != "console.service" {
+		t.Fatalf("Unit = %q after the stamp, want console.service", got)
+	}
+
+	// It survives a re-`carlos add` of the same row (registry.Upsert's
+	// preservation): dropping it would silently restore issue #110.
+	if out, err := run("add", "-registry", regPath, "-app", "console",
+		"-addr", "127.0.0.1:8090", "console.carloku.com"); err != nil {
+		t.Fatalf("re-add console route: %v\n%s", err, out)
+	}
+	if got := unitOf("console.carloku.com"); got != "console.service" {
+		t.Fatalf("Unit = %q after a re-add, want the stamp preserved", got)
+	}
+
+	// The listing shows it, so an operator can see which routes adoption can
+	// cycle without opening the DB.
+	out, err = run("instances", "-registry", regPath)
+	if err != nil {
+		t.Fatalf("instances: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "UNIT") || !strings.Contains(out, "console.service") {
+		t.Errorf("instances output = %q, want a UNIT column carrying console.service", out)
+	}
+
+	// And the clear door, so a mis-stamp is reversible.
+	if out, err := run("route", "-registry", regPath, "-host", "console.carloku.com", "-unit", "-"); err != nil {
+		t.Fatalf("route -unit -: %v\n%s", err, out)
+	}
+	if got := unitOf("console.carloku.com"); got != "" {
+		t.Fatalf("Unit = %q after -unit -, want it cleared", got)
+	}
+
+	// The pair rail through the real binary, in both orders. Neither door may
+	// mint a row that is unit-BACKED and unit-NAMED at once: the dispatch
+	// honours the name, so the carlos-app@<host> unit would never be cycled
+	// by adoption again — issue #110 recreated for an ordinary tenant.
+	out, err = run("add", "-registry", regPath, "-app", "kass", "-backing", "unit",
+		"-unit", "bespoke.service", "-db", filepath.Join(tmp, "t.db"), "pair.example.com")
+	if err == nil {
+		t.Fatalf("add -backing unit -unit bespoke.service: want non-zero exit, got 0\n%s", out)
+	}
+	if !strings.Contains(out, "carlos-app@") {
+		t.Errorf("add refusal = %q, want it to name the unit that already owns the process", out)
+	}
+	if out, err := run("add", "-registry", regPath, "-app", "kass", "-backing", "unit",
+		"-db", filepath.Join(tmp, "t.db"), "tenant.example.com"); err != nil {
+		t.Fatalf("add unit tenant: %v\n%s", err, out)
+	}
+	out, err = run("route", "-registry", regPath, "-host", "tenant.example.com", "-unit", "bespoke.service")
+	if err == nil {
+		t.Fatalf("route -unit on a unit-backed route: want non-zero exit, got 0\n%s", out)
+	}
+	if out, err := run("route", "-registry", regPath, "-host", "console.carloku.com",
+		"-unit", "console.service"); err != nil {
+		t.Fatalf("re-stamp console: %v\n%s", err, out)
+	}
+	out, err = run("route", "-registry", regPath, "-host", "console.carloku.com", "-backing", "unit")
+	if err == nil {
+		t.Fatalf("route -backing unit on a unit-stamped route: want non-zero exit, got 0\n%s", out)
+	}
+	if !strings.Contains(out, "-unit -") {
+		t.Errorf("backing refusal = %q, want it to name the clear command", out)
+	}
+	if out, err := run("route", "-registry", regPath, "-host", "console.carloku.com", "-unit", "-"); err != nil {
+		t.Fatalf("clear the stamp again: %v\n%s", err, out)
+	}
+
+	// The exclusions: each of these is a command that would otherwise do part
+	// of what was typed and report success.
+	for _, c := range []struct {
+		name string
+		args []string
+	}{
+		{"with -channel", []string{"-host", "console.carloku.com", "-unit", "console.service", "-channel", "stable"}},
+		{"with -backing", []string{"-host", "console.carloku.com", "-unit", "console.service", "-backing", "unit"}},
+		{"with -hibernate", []string{"-host", "console.carloku.com", "-unit", "console.service", "-hibernate"}},
+		{"bulk -app", []string{"-app", "console", "-unit", "console.service"}},
+		{"empty value", []string{"-host", "console.carloku.com", "-unit", ""}},
+		{"unknown host", []string{"-host", "nosuch.example.com", "-unit", "console.service"}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			out, err := run(append([]string{"route", "-registry", regPath}, c.args...)...)
+			if err == nil {
+				t.Fatalf("route %v: want non-zero exit, got 0\n%s", c.args, out)
+			}
+		})
+	}
+	if got := unitOf("console.carloku.com"); got != "" {
+		t.Fatalf("a refused command wrote %q", got)
+	}
+}
+
+// --- release versioning: the CLI surface -------------------------------
+//
+// (release versioning spec, 2026-08-08.) Driven through the real binary in
+// DIRECT mode, following scopedkeys_e2e_test.go exactly: a DirStore
+// deployment dir under t.TempDir(), a root signing key the binary mints for
+// itself, carlosTestEnv to mask the operator's real login and console, and
+// cmd.Dir at a scratch dir because the binary walks cwd ancestors for
+// .carlos/config.
+
+// versioningCLI builds carlos, mints a root key with it, and returns a
+// runner bound to a fresh deployment dir — returned alongside the runner so
+// a test can assert on what actually landed in the store, not only on what
+// stdout claimed.
+func versioningCLI(t *testing.T) (run func(args ...string) (string, error), bucket string) {
+	t.Helper()
+	bin := buildCarlos(t)
+	bucket = t.TempDir()
+	scratch := t.TempDir()
+	store := []string{"CARLOS_DEPLOYMENT_DIR=" + bucket, "CARLOS_DATA_DIR=" + t.TempDir()}
+	runWith := func(env []string, args ...string) (string, error) {
+		t.Helper()
+		cmd := exec.Command(bin, args...)
+		cmd.Env = carlosTestEnv(t, append(append([]string{}, store...), env...)...)
+		// pick() walks cwd ancestors for .carlos/config, so the subprocess must not run from the real checkout.
+		cmd.Dir = scratch
+		out, err := cmd.CombinedOutput()
+		return string(out), err
+	}
+	out, err := runWith(nil, "release-keygen")
+	if err != nil {
+		t.Fatalf("release-keygen: %v\n%s", err, out)
+	}
+	keys := []string{
+		"CARLOS_RELEASE_KEY=" + envValue(t, out, "CARLOS_RELEASE_KEY"),
+		"CARLOS_RELEASE_PUBKEY=" + envValue(t, out, "CARLOS_RELEASE_PUBKEY"),
+	}
+	return func(args ...string) (string, error) { return runWith(keys, args...) }, bucket
+}
+
+// versioningArtifact drops one throwaway binary artifact and returns its path.
+func versioningArtifact(t *testing.T, body string) string {
+	t.Helper()
+	p := filepath.Join(t.TempDir(), "kass")
+	if err := os.WriteFile(p, []byte(body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+// TestShipMintsFromTargetDirect: with a target set, a -version-less ship
+// mints the next iteration under it, and the label/notes the operator typed
+// reach the manifest — the two halves of the feature an operator sees at
+// their own terminal.
+func TestShipMintsFromTargetDirect(t *testing.T) {
+	run, bucket := versioningCLI(t)
+
+	if out, err := run("version", "target", "-app", "kass", "0.5.0"); err != nil {
+		t.Fatalf("version target 0.5.0: %v\n%s", err, out)
+	}
+	out, err := run("ship", "-app", "kass",
+		"-label", "fixing modals",
+		"-notes", "modals close on escape now",
+		versioningArtifact(t, "build one"))
+	if err != nil {
+		t.Fatalf("minted ship: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "0.5.0-1") {
+		t.Fatalf("the first minted ship does not name 0.5.0-1:\n%s", out)
+	}
+
+	st := release.NewDirStore(bucket)
+	m, err := release.GetManifest(context.Background(), st, release.OpsAccount, "kass", "0.5.0-1")
+	if err != nil {
+		t.Fatalf("manifest 0.5.0-1: %v", err)
+	}
+	if m.Label != "fixing modals" {
+		t.Fatalf("manifest label = %q, want %q", m.Label, "fixing modals")
+	}
+	if m.Notes != "modals close on escape now" {
+		t.Fatalf("manifest notes = %q, want the -notes text", m.Notes)
+	}
+
+	// The counter comes off what has been SHIPPED, so a second ship under the
+	// same target is -2 with no state anywhere but the release dirs.
+	out, err = run("ship", "-app", "kass", "-label", "and the sidebar", versioningArtifact(t, "build two"))
+	if err != nil {
+		t.Fatalf("second minted ship: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "0.5.0-2") {
+		t.Fatalf("the second minted ship does not name 0.5.0-2:\n%s", out)
+	}
+}
+
+// TestShipNoTargetNoVersionFatal: -version is optional only where a target
+// makes it inferable. With neither, the refusal has to name the verb that
+// fixes it — an operator who just learned -version is optional must not be
+// left guessing what the alternative was.
+func TestShipNoTargetNoVersionFatal(t *testing.T) {
+	run, _ := versioningCLI(t)
+	out, err := run("ship", "-app", "kass", versioningArtifact(t, "build one"))
+	if err == nil {
+		t.Fatalf("ship with no -version and no target succeeded:\n%s", out)
+	}
+	if !strings.Contains(out, "carlos version target") {
+		t.Fatalf("refusal does not name `carlos version target`:\n%s", out)
+	}
+}
+
+// TestVersionTargetGetSetDirect: get before set, set, get after — and a
+// garbage target refused rather than stored.
+func TestVersionTargetGetSetDirect(t *testing.T) {
+	run, _ := versioningCLI(t)
+
+	out, err := run("version", "target", "-app", "kass")
+	if err != nil {
+		t.Fatalf("version target (unset): %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "no version target set") {
+		t.Fatalf("an unset target does not say so:\n%s", out)
+	}
+
+	if out, err := run("version", "target", "-app", "kass", "0.5.0"); err != nil {
+		t.Fatalf("version target 0.5.0: %v\n%s", err, out)
+	}
+	out, err = run("version", "target", "-app", "kass")
+	if err != nil {
+		t.Fatalf("version target (set): %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "0.5.0") {
+		t.Fatalf("version target does not print the stored target:\n%s", out)
+	}
+
+	if out, err := run("version", "target", "-app", "kass", "banana"); err == nil {
+		t.Fatalf("version target accepted a non-semver:\n%s", out)
+	}
+
+	// `carlos version` on its own is still the build id, not a target: the
+	// new sub-verb must not have moved the oldest output in the binary.
+	out, err = run("version")
+	if err != nil {
+		t.Fatalf("version: %v\n%s", err, out)
+	}
+	if !strings.HasPrefix(out, "carlos ") || strings.Contains(out, "version target") {
+		t.Fatalf("`carlos version` is no longer the build id:\n%s", out)
+	}
+}
+
+// TestReleasesTableDirect: the shipped list, newest first, carrying the
+// labels that were typed at ship time.
+func TestReleasesTableDirect(t *testing.T) {
+	run, _ := versioningCLI(t)
+	if out, err := run("version", "target", "-app", "kass", "0.5.0"); err != nil {
+		t.Fatalf("version target: %v\n%s", err, out)
+	}
+	if out, err := run("ship", "-app", "kass", "-label", "fixing modals", versioningArtifact(t, "build one")); err != nil {
+		t.Fatalf("ship one: %v\n%s", err, out)
+	}
+	if out, err := run("ship", "-app", "kass", "-label", "and the sidebar", versioningArtifact(t, "build two")); err != nil {
+		t.Fatalf("ship two: %v\n%s", err, out)
+	}
+
+	out, err := run("releases", "-app", "kass")
+	if err != nil {
+		t.Fatalf("releases: %v\n%s", err, out)
+	}
+	lines := strings.Split(strings.TrimRight(out, "\n"), "\n")
+	if len(lines) < 3 {
+		t.Fatalf("releases printed %d lines, want a header and two rows:\n%s", len(lines), out)
+	}
+	if !strings.Contains(lines[0], "VERSION") || !strings.Contains(lines[0], "LABEL") || !strings.Contains(lines[0], "TAG") {
+		t.Fatalf("releases header = %q, want VERSION/LABEL/.../TAG", lines[0])
+	}
+	if !strings.Contains(lines[1], "0.5.0-2") || !strings.Contains(lines[1], "and the sidebar") {
+		t.Fatalf("the newest release is not the first row:\n%s", out)
+	}
+	if !strings.Contains(out, "fixing modals") {
+		t.Fatalf("releases does not carry the older label:\n%s", out)
+	}
+}
+
+// TestPromoteStableTagOutputDirect: the tag a stable promotion cuts is
+// PRINTED — the operator who typed the promote is the one who needs to know
+// what the release is now called. `carlos channels` carries it too, so the
+// name survives past the one line that announced it.
+func TestPromoteStableTagOutputDirect(t *testing.T) {
+	run, _ := versioningCLI(t)
+	if out, err := run("version", "target", "-app", "kass", "0.5.0"); err != nil {
+		t.Fatalf("version target: %v\n%s", err, out)
+	}
+	if out, err := run("ship", "-app", "kass", "-label", "fixing modals", versioningArtifact(t, "build one")); err != nil {
+		t.Fatalf("ship: %v\n%s", err, out)
+	}
+	for _, ch := range []string{"edge", "beta"} {
+		if out, err := run("promote", "-app", "kass", "0.5.0-1", ch); err != nil {
+			t.Fatalf("promote to %s: %v\n%s", ch, err, out)
+		}
+	}
+	out, err := run("promote", "-app", "kass", "0.5.0-1", "stable")
+	if err != nil {
+		t.Fatalf("promote to stable: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "tagged 0.5.0") {
+		t.Fatalf("a stable promotion does not print the tag it cut:\n%s", out)
+	}
+
+	chans, err := run("channels", "-app", "kass")
+	if err != nil {
+		t.Fatalf("channels: %v\n%s", err, chans)
+	}
+	if !strings.Contains(chans, "TAG") {
+		t.Fatalf("channels has no TAG column:\n%s", chans)
+	}
+	var stableRow string
+	for _, line := range strings.Split(chans, "\n") {
+		if strings.HasPrefix(line, "stable") {
+			stableRow = strings.TrimRight(line, " ")
+		}
+	}
+	if stableRow == "" {
+		t.Fatalf("channels has no stable row:\n%s", chans)
+	}
+	if !strings.Contains(stableRow, "0.5.0-1") || !strings.HasSuffix(stableRow, "0.5.0") {
+		t.Fatalf("the stable row does not carry the tag of the version it serves: %q\n%s", stableRow, chans)
+	}
+}
+
+// TestNotesFileAndNotesConflict: two spellings of one field, so passing both
+// is a refusal rather than a silent precedence rule nobody can remember.
+func TestNotesFileAndNotesConflict(t *testing.T) {
+	run, _ := versioningCLI(t)
+	notes := filepath.Join(t.TempDir(), "NOTES.md")
+	if err := os.WriteFile(notes, []byte("from a file"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out, err := run("ship", "-app", "kass", "-version", "9f3c1ad",
+		"-notes", "inline", "-notes-file", notes, versioningArtifact(t, "build one"))
+	if err == nil {
+		t.Fatalf("ship accepted both -notes and -notes-file:\n%s", out)
+	}
+	if !strings.Contains(out, "-notes-file") {
+		t.Fatalf("refusal does not name -notes-file:\n%s", out)
 	}
 }

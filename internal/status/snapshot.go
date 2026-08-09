@@ -59,6 +59,13 @@ type Probes struct {
 	// half-working this field exists to end. nil is "never asked / couldn't
 	// tell" and publishes as null, same as every other probe here.
 	ConfigPathRunning *bool
+	// RestartPathRunning is whether this box's restart trigger unit
+	// (carlos-restart.path) is ACTIVE — ConfigPathRunning's issue #113 sibling,
+	// same failure mode, sharper consequence: with it unarmed, a member who
+	// runs `carlos restart` against a wedged instance is told "requested" and
+	// waits out the hourly pass for a cycle they were led to expect in
+	// seconds. nil is "never asked / couldn't tell" and publishes as null.
+	RestartPathRunning *bool
 	// ExpiredCanaries is how many of this box's own canary/* routes have
 	// passed release.CanaryTTL (pipelines spec §5 "Canaries expire"),
 	// pre-computed by the caller against the release store — CollectBox
@@ -100,6 +107,17 @@ type BoxMetrics struct {
 	DiskFreeBytes *int64   `json:"disk_free_bytes,omitempty"`
 	Release       string   `json:"release,omitempty"` // running binary's version.Build
 	Tunnel        string   `json:"tunnel,omitempty"`  // ""|"connected"|"reconnecting"
+	// RouteVersions is host -> registry.Route.Version for every non-platform
+	// route this box carries with a Version the adopt pass has stamped
+	// (issue #78's staged_version chip) — a hostname-keyed map, which is
+	// exactly why it lives here and nowhere else: BuildFleet copies Box's
+	// fields into FleetBox one at a time by name and never names Metrics, so
+	// this map can carry real hostnames without the public fleet.json ever
+	// seeing one. It is the box's OWN routes only (CollectBox is called
+	// per-box), never a fleet-wide join. Omitted entirely when this box has
+	// no versioned route, same "absent, not empty" rule as the rest of this
+	// block.
+	RouteVersions map[string]string `json:"route_versions,omitempty"`
 }
 
 // RouteCounts is aggregate-only: no host, no socket path, just how many.
@@ -160,6 +178,14 @@ type Box struct {
 	// issue #44 carry no such key at all and decode to null, which is the
 	// honest reading of a box that never reported it.
 	ConfigPathRunning *bool `json:"config_path_running"`
+	// RestartPathRunning is whether a member's `carlos restart` reaches this
+	// box's units in seconds (carlos-restart.path armed) or only on the hourly
+	// floor: true = armed, false = installed but not watching, null = unknown.
+	// Same content and same privacy argument as ConfigPathRunning above — the
+	// liveness of one of the platform's own units on an opaquely-labelled box.
+	// Snapshots written before issue #113 carry no such key and decode to null,
+	// which is the honest reading of a box that never reported it.
+	RestartPathRunning *bool `json:"restart_path_running"`
 	// ExpiredCanaries publishes Probes.ExpiredCanaries straight through — a
 	// count, never hostnames (pipelines spec §5): which canary route expired
 	// is exactly the kind of identifying detail this package's whole design
@@ -265,6 +291,13 @@ func CollectBox(routes []registry.Route, p Probes, now time.Time) Box {
 	var counts RouteCounts
 	var awakeKnown = true
 	awake, asleep := 0, 0
+	// routeVersions is issue #78's staged_version chip: host -> Version for
+	// this box's own non-platform routes that have one stamped. Built
+	// alongside the counts above rather than in a second pass over routes,
+	// and nil (not an empty map) until the first entry, so an all-unversioned
+	// box's Metrics attachment check below sees exactly "nothing to report"
+	// rather than a present-but-empty map.
+	var routeVersions map[string]string
 
 	for _, r := range routes {
 		// Platform-minted routes (internal/domains) are additional NAMES for
@@ -272,9 +305,17 @@ func CollectBox(routes []registry.Route, p Probes, now time.Time) Box {
 		// both would roughly double every fleet-wide number the moment a
 		// deployment sets PLATFORM_APPS_DOMAIN, publishing a fleet larger
 		// than the one that exists. Same reasoning as the opt-in and
-		// null-propagation rules: the aggregate never overstates.
+		// null-propagation rules: the aggregate never overstates. It is also
+		// why routeVersions skips them here: a platform alias's Version is
+		// the same route's, under a second name, not a second instance's.
 		if r.Platform {
 			continue
+		}
+		if r.Version != "" {
+			if routeVersions == nil {
+				routeVersions = map[string]string{}
+			}
+			routeVersions[r.Host] = r.Version
 		}
 		switch {
 		case r.Kind == "static":
@@ -327,29 +368,32 @@ func CollectBox(routes []registry.Route, p Probes, now time.Time) Box {
 	}
 
 	box := Box{
-		GeneratedAt:       now,
-		Label:             Label(p.MachineID),
-		Region:            p.Region,
-		Routes:            counts,
-		Load:              bandWord(p.MemFrac, loadWords),
-		Capacity:          bandWord(worst, capacityWords),
-		Replication:       Replication{Healthy: healthy, LagSecs: p.LagSecs},
-		AdoptionRunning:   p.AdoptRunning,
-		ConfigPathRunning: p.ConfigPathRunning,
-		ExpiredCanaries:   p.ExpiredCanaries,
+		GeneratedAt:        now,
+		Label:              Label(p.MachineID),
+		Region:             p.Region,
+		Routes:             counts,
+		Load:               bandWord(p.MemFrac, loadWords),
+		Capacity:           bandWord(worst, capacityWords),
+		Replication:        Replication{Healthy: healthy, LagSecs: p.LagSecs},
+		AdoptionRunning:    p.AdoptRunning,
+		ConfigPathRunning:  p.ConfigPathRunning,
+		RestartPathRunning: p.RestartPathRunning,
+		ExpiredCanaries:    p.ExpiredCanaries,
 	}
 
 	// Metrics attaches only when something is known — an all-unknown Probes
-	// publishes no block at all, the same "unknown stays absent, never a
-	// guess" rule every other field on Box follows, and it keeps a box that
-	// can't answer any of the six fields indistinguishable on the wire from
-	// a box running code that predates Metrics entirely.
+	// AND no versioned route publishes no block at all, the same "unknown
+	// stays absent, never a guess" rule every other field on Box follows,
+	// and it keeps a box that can't answer any of the seven fields
+	// indistinguishable on the wire from a box running code that predates
+	// Metrics entirely.
 	if p.MemTotalBytes != nil || p.MemAvailBytes != nil || p.Load1 != nil ||
-		p.DiskFreeBytes != nil || p.Release != "" || p.Tunnel != "" {
+		p.DiskFreeBytes != nil || p.Release != "" || p.Tunnel != "" || len(routeVersions) > 0 {
 		box.Metrics = &BoxMetrics{
 			MemTotalBytes: p.MemTotalBytes, MemAvailBytes: p.MemAvailBytes,
 			Load1: p.Load1, DiskFreeBytes: p.DiskFreeBytes,
 			Release: p.Release, Tunnel: p.Tunnel,
+			RouteVersions: routeVersions,
 		}
 	}
 

@@ -10,6 +10,23 @@
   <tr><td><code>{{.Detail.App}}</code></td><td>{{.Account.Name}} <code>{{.Account.Sqid}}</code></td></tr>
 </table>
 </div>
+{{if .IsOwner}}
+{{if .Settings.CanRename}}
+<form method="post" action="{{.Base}}/apps/{{.Detail.App}}/rename" class="settings-row">
+  <input type="hidden" name="csrf" value="{{.CSRF}}">
+  <label class="visually-hidden" for="rename-to">New name</label>
+  <input type="text" id="rename-to" name="to" placeholder="new-name"
+    required pattern="[A-Za-z][A-Za-z0-9-]{0,31}" maxlength="32">
+  <button type="submit" class="btn-sm">Rename</button>
+</form>
+<p class="small">This app has never shipped, so its name is still only a
+record here — after the first ship, the name is wired into addresses and
+bucket keys and stays.</p>
+{{else}}
+<p class="small">Renaming: {{.Settings.RenameBlocked}}</p>
+{{end}}
+{{end}}
+
 <h2>Domains &amp; TLS</h2>
 {{if .Detail.Domains}}
 <div class="tablewrap">
@@ -29,4 +46,56 @@
 </table>
 </div>
 {{else}}<p class="small">No domains yet — the first shipped route brings one.</p>{{end}}
+<h3>Add a custom domain</h3>
+<p class="small">A custom domain is attached where the app runs — on its box,
+by an operator:</p>
+<pre><code>carlos add -host www.example.com -app {{.Detail.App}} -account {{.Account.Sqid}} \
+  -channel stable ...</code></pre>
+<p class="small">Then point the domain's A record at this deployment's edge;
+the certificate is minted on the first request and renews on its own.
+Attaching a domain from this page, without the box, is on the platform's
+roadmap.</p>
+
+{{if and .Settings .Settings.MismatchTarget}}
+<h2>Account</h2>
+<p>This app's hosts read releases from account
+<code>{{.Settings.MismatchTarget}}</code>, but the console's record says
+{{.Account.Name}} — so promotes from here reach nothing.</p>
+{{if and .IsOwner .Settings.TargetKnown .Settings.ViewerInTarget}}
+<p>Move the record to where the platform already deploys from:</p>
+<form method="post" action="{{.Base}}/apps/{{.Detail.App}}/move">
+  <input type="hidden" name="csrf" value="{{.CSRF}}">
+  <button type="submit" class="btn-sm">Move to {{.Settings.MismatchTarget}}</button>
+</form>
+{{else}}
+<p class="small">{{if not .IsOwner}}Moving the record is the account owner's
+to do{{else if not .Settings.TargetKnown}}The routes name an account this
+console does not know{{else}}You are not a member of that account{{end}} —
+the operator path is <code>console migrate-app -app {{.Detail.App}} -to
+{{.Settings.MismatchTarget}}</code> on the console's box.</p>
+{{end}}
+{{else}}{{if .IsOwner}}
+<h2>Account</h2>
+<p class="small">This app deploys from {{.Account.Name}}. Moving an app to a
+different account moves its bucket objects and re-stamps its routes —
+<code>carlos accounts migrate</code>, an operator act; once run, this page
+offers the final console-record step.</p>
+{{end}}{{end}}
+{{if .IsOwner}}
+
+<h2 class="danger-head">Delete this app</h2>
+<p class="small">Deleting puts {{.Detail.App}} in the account's
+<a href="{{.Nav}}/trash">trash</a>: hosts stop serving it on their next pass
+(custom domains included), and it is restorable for
+{{trashCooloffDays}} days before the platform destroys its releases for
+good.{{if .Detail.Production.On}} It is flagged production right now, which
+refuses deletion — turn the supply-chain bake off first.{{end}}</p>
+<form method="post" action="{{.Base}}/apps/{{.Detail.App}}/delete" class="settings-row">
+  <input type="hidden" name="csrf" value="{{.CSRF}}">
+  <label class="visually-hidden" for="delete-confirm">Type the app's name to confirm</label>
+  <input type="text" id="delete-confirm" name="confirm" placeholder="type {{.Detail.App}} to confirm" autocomplete="off" required>
+  <button type="submit" class="btn-sm btn-danger">Delete {{.Detail.App}}</button>
+</form>
+<p class="small">Confirms with your passkey.</p>
+{{end}}
 {{template "bottom" .}}{{end}}

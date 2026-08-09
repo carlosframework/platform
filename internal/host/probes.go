@@ -62,6 +62,25 @@ func configPathActive() *bool {
 	return parseIsActive(string(out))
 }
 
+// restartPathUnit is the unit whose liveness IS "a member's `carlos restart`
+// reaches this box's units in seconds" (issue #113): the path unit watching
+// /data/restart-requested, which the agent touches and which starts
+// carlos-restart.service. Installed and armed by bootstrap alongside the other
+// two (see enabledUnits).
+const restartPathUnit = "carlos-restart.path"
+
+// restartPathActive asks the same question configPathActive asks, about a unit
+// with the same silent failure mode — and one worse consequence. An unarmed
+// config trigger costs an env var an hour; an unarmed restart trigger means
+// someone typed `carlos restart` at a wedged instance, was told "requested",
+// and will stand there watching a process that will not cycle until the hourly
+// pass comes round. Nothing inside the agent can see the difference: it writes
+// its marker either way.
+func restartPathActive() *bool {
+	out, _ := exec.Command("systemctl", "is-active", restartPathUnit).Output()
+	return parseIsActive(string(out))
+}
+
 // parseIsActive maps systemd's is-active vocabulary onto the tri-state the
 // status page publishes. "unknown" — systemd's answer when it has no such unit
 // loaded — is a genuine false: a box with no adoption timer adopts nothing.
@@ -317,6 +336,6 @@ func readDiskFreeBytes() *int64 {
 	if st.Blocks == 0 {
 		return nil
 	}
-	freeBytes := int64(st.Bavail) * st.Bsize
+	freeBytes := int64(st.Bavail) * int64(st.Bsize)
 	return &freeBytes
 }

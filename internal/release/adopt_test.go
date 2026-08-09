@@ -78,6 +78,136 @@ func TestPassRepointsAwakeAndHibernating(t *testing.T) {
 	}
 }
 
+// TestPassRestartHibernatingOptIn pins both sides of the RestartHibernating
+// door. Default (RunAdopt's shape, no option): hibernate-flagged routes get
+// the pure repoint and the callback never sees them — byte-identical to the
+// behavior TestPassRepointsAwakeAndHibernating above pins. Opted in (the
+// agent's in-process loops): the callback is consulted for sleepers too, so a
+// WARM exec child — minted Hibernate:true, but running right now — can be
+// cycled onto the binary this pass just pointed it at.
+//
+// The pass itself still starts nothing either way: all the option changes is
+// whether the callback is asked. Not waking a sleeper is the CALLBACK's
+// promise (Bounce returns false when nothing is awake; try-restart is a no-op
+// on a stopped unit), which is why handing it a sleeping host is safe.
+func TestPassRestartHibernatingOptIn(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		optIn  bool
+		want   []string
+		reason string
+	}{
+		{"default: sleepers are not offered to the callback", false,
+			[]string{"awake.example.com"},
+			"the root adopt pass has no children of its own to cycle"},
+		{"opted in: sleepers are offered too", true,
+			[]string{"awake.example.com", "sleepy.example.com"},
+			"a warm exec child must bounce onto its new binary"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := NewDirStore(t.TempDir())
+			ctx := context.Background()
+			priv, pub := testKeys(t)
+			opt := t.TempDir()
+			reg := testRegistry(t)
+
+			shipRelease(t, s, "bab", "myapp", "v1", adoptPlatform, []byte("build one"))
+			if err := Promote(ctx, s, priv, "bab", "myapp", "canary/x", "v1"); err != nil {
+				t.Fatalf("Promote: %v", err)
+			}
+			addRoute(t, reg, "awake.example.com", "myapp", "canary/x", false)
+			addRoute(t, reg, "sleepy.example.com", "myapp", "canary/x", true)
+
+			var restarted []string
+			restart := func(host string) error { restarted = append(restarted, host); return nil }
+			var opts []PassOption
+			if tc.optIn {
+				opts = append(opts, RestartHibernating(restart))
+			}
+			if err := Pass(ctx, reg, s, pub, opt, restart, opts...); err != nil {
+				t.Fatalf("Pass: %v", err)
+			}
+			if strings.Join(restarted, ",") != strings.Join(tc.want, ",") {
+				t.Fatalf("restarted = %v, want %v (%s)", restarted, tc.want, tc.reason)
+			}
+			// Either way the repoint happened for both — the option changes who
+			// is offered to the callback, never which hosts adopt.
+			for _, host := range []string{"awake.example.com", "sleepy.example.com"} {
+				if v, _ := LiveVersion(opt, host); v != "v1" {
+					t.Fatalf("%s live = %q, want v1", host, v)
+				}
+			}
+		})
+	}
+}
+
+// TestPassRestartHibernatingKeepsSleepersLast pins the ordering the option
+// must not disturb: awake hosts are still adopted BEFORE any sleeper, so an
+// awake host can discover a boot-broken build and poison it before a
+// hibernating host is moved onto it. Handing sleepers a callback must not
+// promote them into the first loop.
+func TestPassRestartHibernatingKeepsSleepersLast(t *testing.T) {
+	s := NewDirStore(t.TempDir())
+	ctx := context.Background()
+	priv, pub := testKeys(t)
+	opt := t.TempDir()
+	reg := testRegistry(t)
+
+	shipRelease(t, s, "bab", "myapp", "v1", adoptPlatform, []byte("build one"))
+	if err := Promote(ctx, s, priv, "bab", "myapp", "canary/x", "v1"); err != nil {
+		t.Fatalf("Promote: %v", err)
+	}
+	// Named so a plain registry ordering (alphabetical by host) would put the
+	// sleeper first — only the awake/hibernating split can produce the order
+	// this test wants.
+	addRoute(t, reg, "aaa-sleepy.example.com", "myapp", "canary/x", true)
+	addRoute(t, reg, "zzz-awake.example.com", "myapp", "canary/x", false)
+
+	var order []string
+	restart := func(host string) error { order = append(order, host); return nil }
+	if err := Pass(ctx, reg, s, pub, opt, restart, RestartHibernating(restart)); err != nil {
+		t.Fatalf("Pass: %v", err)
+	}
+	want := []string{"zzz-awake.example.com", "aaa-sleepy.example.com"}
+	if strings.Join(order, ",") != strings.Join(want, ",") {
+		t.Fatalf("restart order = %v, want %v (awake hosts must still go first)", order, want)
+	}
+}
+
+// TestPassRestartHibernatingPoisonsLikeAnyOtherHost: a sleeper's failed
+// restart takes the same rollback the awake path takes — the symlink goes
+// back and the version is poisoned for the rest of the pass. Nothing about
+// hibernation makes a broken build safe to leave pointed at.
+func TestPassRestartHibernatingPoisonsLikeAnyOtherHost(t *testing.T) {
+	s := NewDirStore(t.TempDir())
+	ctx := context.Background()
+	priv, pub := testKeys(t)
+	opt := t.TempDir()
+	reg := testRegistry(t)
+
+	shipRelease(t, s, "bab", "myapp", "v1", adoptPlatform, []byte("build one"))
+	shipRelease(t, s, "bab", "myapp", "v2", adoptPlatform, []byte("build two"))
+	if err := Promote(ctx, s, priv, "bab", "myapp", "canary/x", "v1"); err != nil {
+		t.Fatalf("Promote v1: %v", err)
+	}
+	addRoute(t, reg, "sleepy.example.com", "myapp", "canary/x", true)
+	ok := func(string) error { return nil }
+	if err := Pass(ctx, reg, s, pub, opt, ok, RestartHibernating(ok)); err != nil {
+		t.Fatalf("Pass v1: %v", err)
+	}
+
+	if err := Promote(ctx, s, priv, "bab", "myapp", "canary/x", "v2"); err != nil {
+		t.Fatalf("Promote v2: %v", err)
+	}
+	boom := func(string) error { return errors.New("bounce failed") }
+	if err := Pass(ctx, reg, s, pub, opt, boom, RestartHibernating(boom)); err != nil {
+		t.Fatalf("Pass v2: %v", err)
+	}
+	if v, _ := LiveVersion(opt, "sleepy.example.com"); v != "v1" {
+		t.Fatalf("live = %q, want the symlink rolled back to v1", v)
+	}
+}
+
 // TestPassBakeDirMovesTheClock proves the BakeDir option's whole point
 // (issue #13): the bake clock lands under the given dir, not optDir's
 // legacy /opt-dir location.
@@ -534,12 +664,12 @@ func TestPassAdoptsAnExpiredCanary(t *testing.T) {
 }
 
 // TestPassFilterDoesNotNagWithoutTheOption pins the fast-loop half of the
-// nag's scoping (2026-08-03 review): internal/host/agent.go's canaryAdoptLoop
-// calls PassFilter every 2-3 seconds for canary/* routes only, and NEVER
+// nag's scoping (2026-08-03 review): internal/host/agent.go's fastConvergeLoop
+// calls PassFilter every 2-3 seconds for its fast set, and NEVER
 // passes NagExpiredCanaries — so an expired canary that is sitting still
 // must produce ZERO nag lines from that path, not one every few seconds.
-// This is PassFilter called exactly the way canaryAdoptLoop calls it (no
-// options) against the same expired fixture TestPassAdoptsAnExpiredCanary
+// This is PassFilter called the way that loop calls it (without the nag
+// option) against the same expired fixture TestPassAdoptsAnExpiredCanary
 // uses.
 func TestPassFilterDoesNotNagWithoutTheOption(t *testing.T) {
 	s := NewDirStore(t.TempDir())
@@ -1459,7 +1589,7 @@ func TestExecBackedRouteWithCapabilitiesMaterializesNothing(t *testing.T) {
 // TestPlatformAliasRouteMaterializesNothing: a platform alias is a second
 // name for one process. A second carlos-app@ unit claiming :25 would break
 // the real one, so an alias materializes nothing — and, being outside
-// adoptable(), is not adopted at all.
+// Adoptable(), is not adopted at all.
 func TestPlatformAliasRouteMaterializesNothing(t *testing.T) {
 	s := NewDirStore(t.TempDir())
 	ctx := context.Background()

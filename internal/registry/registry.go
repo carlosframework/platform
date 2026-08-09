@@ -10,6 +10,7 @@
 package registry
 
 import (
+	"crypto/sha256"
 	"database/sql"
 	"fmt"
 	"regexp"
@@ -106,6 +107,31 @@ type Route struct {
 	// DynamicUser, StateDirectory) that the activator drives via systemctl.
 	Backing string
 
+	// Unit is the systemd unit that owns this route's process when it is
+	// neither an exec child nor a carlos-app@ tenant — an operator-run
+	// bespoke service (console.service is the case that forced the column:
+	// an addr-backed route, `-addr 127.0.0.1:8090`, whose process no
+	// backing-dispatched restart could reach). Empty for everything else,
+	// which is every route on every box today.
+	//
+	// The adopt pass's restart dispatch tries this unit FIRST when it is set
+	// (internal/host's makeRestartRoute): before the change, adoption
+	// repointed the symlink, stamped Version — and therefore the edge's
+	// X-Carlos-Version header — and cycled nothing, so the old process went
+	// on serving a build the header already claimed was live (issue #110).
+	//
+	// Written by SetUnit, which validates the name, and by Upsert, which does
+	// not — Upsert validates no column at all (SetCaps's rule: the rails live
+	// at the door), so the convention is that a full-row caller has already
+	// run ValidUnitName. `carlos add -unit` is the only such caller today and
+	// does exactly that, at the flag, before the registry is opened. Upsert
+	// preserves a non-empty existing value — see Environment's comment for
+	// why.
+	//
+	// Deliberately NOT in Fingerprint(): unit changes who restarts the
+	// process, not what the edge serves.
+	Unit string
+
 	// Platform marks a route the domains reconcile pass minted
 	// (<app>.<sqid>.<apps-domain>). Only platform routes are ever
 	// auto-removed by reconciliation; custom domains are operator/owner
@@ -178,6 +204,40 @@ var tunnelNameRe = regexp.MustCompile(`^[a-z0-9-]{1,32}$`)
 // package's column — same precedent as BackingUnit above it.
 func ValidTunnelName(name string) bool {
 	return tunnelNameRe.MatchString(name)
+}
+
+// unitNameRe: a systemd unit name that must END in .service — the only unit
+// type this column means anything for (a route's process). The character
+// class is systemd's own alphabet for the part before the suffix, including
+// the '@' of a template instance, so `console.service` and
+// `titogo-canary@demo.service` both pass and a typo does not.
+//
+// The FIRST character is narrower than the rest, and bounded like
+// ValidTunnelName's 32 (64 here, because unit names legitimately carry a
+// prefix and an instance): a leading '-' is how a name gets mistaken for a
+// flag by anything that ever builds an argv from this column, and a leading
+// '.' admits `..service`, `..`-shaped names and other things that read as
+// paths rather than units. Neither is a name anybody means to type, and both
+// are cheaper to refuse than to reason about later.
+//
+// Lives here rather than in the CLI for the same reason ValidTunnelName does:
+// `unit` is this package's column, and this is the shape SetUnit enforces on
+// every write, not merely the shape one door happens to check.
+var unitNameRe = regexp.MustCompile(`^[A-Za-z0-9@_][A-Za-z0-9@_.\-]{0,63}\.service$`)
+
+// ValidUnitName reports whether name is usable as a route's Unit binding.
+// Unlike ValidTunnelName, "" is VALID here: it is the column's default and
+// its only "no unit" value, so every caller that can clear a binding
+// (`carlos route -unit -`, SetUnit(host, "")) passes it through this same
+// gate rather than around it.
+//
+// The rail is about a typo, not an injection: these strings reach systemctl
+// as one argv element of an exec.Command, so there is no shell to escape.
+// What there IS, without the rail, is `console.servcie` written silently to
+// the column and discovered only as a restart that quietly did nothing —
+// exactly the failure the column exists to end.
+func ValidUnitName(name string) bool {
+	return name == "" || unitNameRe.MatchString(name)
 }
 
 func Open(path string) (*Registry, error) {
@@ -256,6 +316,7 @@ CREATE TABLE IF NOT EXISTS routes (
 		`ALTER TABLE routes ADD COLUMN tunnel TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE routes ADD COLUMN provisioned INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE routes ADD COLUMN seed TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE routes ADD COLUMN unit TEXT NOT NULL DEFAULT ''`,
 	} {
 		if _, err := r.sql.Exec(stmt); err != nil && !strings.Contains(err.Error(), "duplicate column") {
 			return err
@@ -419,7 +480,7 @@ func (r *Registry) Accounts() ([]Account, error) {
 }
 
 // routeCols is the column list every route read and the one route write
-// share — 29 names, in this exact order. scanRoute's destinations, Upsert's
+// share — 32 names, in this exact order. scanRoute's destinations, Upsert's
 // placeholder row and Upsert's argument list all count from here: adding a
 // column means adding it in FOUR places, and a miscount is a silent column
 // shift rather than an error (TestUpsertRoundTripsAllColumns is what catches
@@ -428,7 +489,7 @@ const routeCols = `host, slug, kind, socket, addr, status, last_error, db_path,
 version, prev_version, app, pool, region, channel, hibernate, canary,
 replication, next_due, backing, status_named, platform, dns_status,
 dns_checked_at, cert_expires_at, account, environment, caps, tunnel,
-provisioned, seed, created_at`
+provisioned, seed, unit, created_at`
 
 func scanRoute(scan func(...any) error) (Route, error) {
 	var t Route
@@ -437,7 +498,7 @@ func scanRoute(scan func(...any) error) (Route, error) {
 		&t.LastError, &t.DBPath, &t.Version, &t.PrevVersion, &t.App, &t.Pool,
 		&t.Region, &t.Channel, &hib, &can, &t.Replication, &t.NextDue, &t.Backing,
 		&sn, &plat, &t.DNSStatus, &t.DNSCheckedAt, &t.CertExpiresAt, &t.Account,
-		&t.Environment, &t.Caps, &t.Tunnel, &prov, &t.Seed, &t.CreatedAt)
+		&t.Environment, &t.Caps, &t.Tunnel, &prov, &t.Seed, &t.Unit, &t.CreatedAt)
 	t.Hibernate = hib != 0
 	t.Canary = can != 0
 	t.StatusNamed = sn != 0
@@ -498,10 +559,10 @@ func (r *Registry) Delete(host string) error {
 	return err
 }
 
-// Upsert inserts or updates a route by host. Five columns are deliberately
-// not plain overwrites — `environment`, `caps`, `tunnel`, `provisioned` and
-// `seed` all keep the existing row's value when the incoming Route carries
-// the zero one.
+// Upsert inserts or updates a route by host. Six columns are deliberately
+// not plain overwrites — `environment`, `caps`, `tunnel`, `provisioned`,
+// `seed` and `unit` all keep the existing row's value when the incoming
+// Route carries the zero one.
 //
 // The reason is the same for all five, and it is structural: a full-row
 // Upsert caller (`carlos add`, the domains reconciler's two mint paths, the
@@ -519,11 +580,17 @@ func (r *Registry) Delete(host string) error {
 // over that route FOREVER — deleting the bucket record could no longer
 // retire it, and only a human noticing would.
 //
+// `unit` is the same shape as `tunnel` with the blast radius of `caps`: a
+// re-`carlos add` on the console's row would drop the stamp that is the only
+// thing making adoption cycle that process, and nothing would report it —
+// the next promote would stamp X-Carlos-Version onto a console still serving
+// the old build, which is issue #110 returning silently.
+//
 // An explicit non-zero value still wins in every case; clearing keeps
 // exactly one door per column, none of which goes through Upsert:
 // SetEnvironment (`carlos route -environment -`), SetCaps (`carlos route
-// -revoke`), SetTunnel (`carlos route -tunnel -`), SetSeed, and for
-// `provisioned` the row's own deletion.
+// -revoke`), SetTunnel (`carlos route -tunnel -`), SetUnit (`carlos route
+// -unit -`), SetSeed, and for `provisioned` the row's own deletion.
 func (r *Registry) Upsert(t Route) error {
 	if t.CreatedAt == 0 {
 		t.CreatedAt = time.Now().Unix()
@@ -542,7 +609,7 @@ func (r *Registry) Upsert(t Route) error {
 	}
 	_, err := r.sql.Exec(`
 INSERT INTO routes (`+routeCols+`)
-VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 ON CONFLICT(host) DO UPDATE SET
   slug=excluded.slug, kind=excluded.kind, socket=excluded.socket,
   addr=excluded.addr, status=excluded.status, last_error=excluded.last_error,
@@ -559,13 +626,14 @@ ON CONFLICT(host) DO UPDATE SET
   caps=CASE WHEN excluded.caps = '' THEN routes.caps ELSE excluded.caps END,
   tunnel=CASE WHEN excluded.tunnel = '' THEN routes.tunnel ELSE excluded.tunnel END,
   provisioned=CASE WHEN excluded.provisioned = 0 THEN routes.provisioned ELSE excluded.provisioned END,
-  seed=CASE WHEN excluded.seed = '' THEN routes.seed ELSE excluded.seed END`,
+  seed=CASE WHEN excluded.seed = '' THEN routes.seed ELSE excluded.seed END,
+  unit=CASE WHEN excluded.unit = '' THEN routes.unit ELSE excluded.unit END`,
 		t.Host, t.Slug, t.Kind, t.Socket, t.Addr, t.Status, t.LastError,
 		t.DBPath, t.Version, t.PrevVersion, t.App, t.Pool, t.Region, t.Channel,
 		b2i(t.Hibernate), b2i(t.Canary), t.Replication, t.NextDue, t.Backing,
 		b2i(t.StatusNamed), b2i(t.Platform), t.DNSStatus, t.DNSCheckedAt,
 		t.CertExpiresAt, t.Account, t.Environment, t.Caps, t.Tunnel,
-		b2i(t.Provisioned), t.Seed, t.CreatedAt)
+		b2i(t.Provisioned), t.Seed, t.Unit, t.CreatedAt)
 	return err
 }
 
@@ -714,6 +782,49 @@ func (r *Registry) SetDBPath(host, from, to string) error {
 // naming the value they want.
 func (r *Registry) SetBacking(host, backing string) error {
 	res, err := r.sql.Exec(`UPDATE routes SET backing = ? WHERE host = ?`, backing, host)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return fmt.Errorf("no route for host %q", host)
+	}
+	return nil
+}
+
+// SetUnit stamps the systemd unit that owns a route's process — the door
+// issue #110 needed and did not have: a console is an addr-backed route under
+// an operator-run `console.service`, which the adopt pass's restart dispatch
+// could reach by neither of its two arms (Bounce owns no such process, and
+// there is no carlos-app@<host> unit to try-restart), so promote → adopt
+// stamped a new Version behind a process still running the old build.
+//
+// Narrow UPDATE with an error on an unmatched host, the SetBacking contract
+// and for the same reason: a human types the hostname into this one directly
+// (`carlos route -unit console.service` against a live registry is how the
+// production consoles get theirs), and a silent no-op on a typo would be
+// worse than a refusal.
+//
+// Deliberately NOT a compare-and-swap, again following SetBacking: unit is
+// not a set an operator merges into (SetCaps's case) and not a value a pass
+// rewrites hourly (SetDBPath's) — it is one operator naming the unit that
+// owns one process.
+//
+// It DOES validate, which SetBacking does not, and the difference is the
+// point: backing has two legal values and the doors compare against both, so
+// a bad value cannot survive the flag. A unit name is free text an operator
+// types once, on the row whose whole purpose is to be handed to systemctl
+// months later — a typo would be discovered as a restart that silently did
+// nothing, i.e. as the very bug this column closes. "" is accepted, because
+// clearing the binding is a legitimate write (see ValidUnitName).
+func (r *Registry) SetUnit(host, unit string) error {
+	if !ValidUnitName(unit) {
+		return fmt.Errorf("unit %q: want a systemd service unit name (e.g. console.service) or \"\" to clear", unit)
+	}
+	res, err := r.sql.Exec(`UPDATE routes SET unit = ? WHERE host = ?`, unit, host)
 	if err != nil {
 		return err
 	}
@@ -984,18 +1095,28 @@ WHERE kind = 'instance' AND next_due > 0 AND next_due <= ? ORDER BY host`, now)
 }
 
 // Fingerprint summarizes the route table over a fresh connection, for the
-// edge's cheap change poll. It must change on any row insert/delete and on
-// the column writes reloads care about; it must see other processes' commits
-// (fresh connection, same WAL-snapshot quirk as List).
+// edge's cheap change poll. It is content-accurate over the reload-relevant
+// columns (status, socket, addr, version, hibernate, channel, backing,
+// tunnel, db_path): it hashes the actual values, not a length-weighted aggregate, so
+// two DIFFERENT values of the SAME length (channel canary/1 -> canary/2, a
+// git short-sha version bump) change the string exactly like any other
+// write. `grants` stays deliberately excluded (registry.go:93's rule: grants
+// change unit shape, not routing), and so does `unit` (it changes who
+// restarts the process, not what the edge serves). Row count is folded into
+// the result so an empty table and a never-opened one still differ from a
+// populated one.
+// Still a fresh connection per poll — it must see other processes' commits
+// (same WAL-snapshot quirk as List).
 //
-// Text columns contribute their LENGTH under a per-column weight, so a rewrite
-// to a DIFFERENT value of the SAME length (channel canary/1 -> canary/2,
-// tunnel pi-box -> hq-box) is invisible to this poll. That is a deliberate
-// cost of keeping it a single cheap aggregate: an operator's `carlos route`
-// runs beside an edge they can SIGHUP, and every same-length rewrite reaches
-// the fleet on the next reload for any other reason. Weights (3,5,7,11,13…)
-// keep DIFFERENT columns from cancelling each other out, which is the failure
-// that would actually hide a change forever.
+// Closes #15: the edge's X-Carlos-Version response header reads Version off
+// the route the fingerprint gated in, and git short shas are same-length by
+// construction — the old length-weighted aggregate could not see a version
+// bump land, so the header would serve stale until an unrelated column
+// happened to change too.
+//
+// db_path is hashed too (issue #69): a re-add that only re-points a route's
+// database must reach a running edge, or the activator keeps waking the host
+// on the stale cached path.
 func (r *Registry) Fingerprint() (string, error) {
 	db, err := sql.Open("sqlite", r.path)
 	if err != nil {
@@ -1005,12 +1126,27 @@ func (r *Registry) Fingerprint() (string, error) {
 	if _, err := db.Exec("PRAGMA busy_timeout=5000"); err != nil {
 		return "", err
 	}
-	var fp string
-	err = db.QueryRow(`
-SELECT COUNT(*) || ':' || COALESCE(MAX(rowid),0) || ':' ||
-       COALESCE(SUM(rowid*17 + LENGTH(status)*3 + LENGTH(socket) + LENGTH(addr)
-                 + LENGTH(version)*5 + hibernate*7 + LENGTH(channel)
-                 + LENGTH(backing)*11 + LENGTH(tunnel)*13),0)
-FROM routes`).Scan(&fp)
-	return fp, err
+	rows, err := db.Query(`
+SELECT rowid, status, socket, addr, version, hibernate, channel, backing, tunnel, db_path
+FROM routes ORDER BY rowid`)
+	if err != nil {
+		return "", err
+	}
+	defer rows.Close()
+	h := sha256.New()
+	n := 0
+	for rows.Next() {
+		var rowid, hibernate int64
+		var status, socket, addr, version, channel, backing, tunnel, dbPath string
+		if err := rows.Scan(&rowid, &status, &socket, &addr, &version, &hibernate, &channel, &backing, &tunnel, &dbPath); err != nil {
+			return "", err
+		}
+		fmt.Fprintf(h, "%d\x1f%s\x1f%s\x1f%s\x1f%s\x1f%d\x1f%s\x1f%s\x1f%s\x1f%s\x1e",
+			rowid, status, socket, addr, version, hibernate, channel, backing, tunnel, dbPath)
+		n++
+	}
+	if err := rows.Err(); err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("%d:%x", n, h.Sum(nil)), nil
 }

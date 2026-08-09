@@ -39,6 +39,13 @@ var allowedBoxKeys = map[string][]string{
 	// on the hourly floor. Same publication argument — a platform-own unit's
 	// liveness on an opaquely-labelled box, no tenant in it anywhere.
 	//
+	// "restart_path_running" is the issue #113 sibling of both: whether this
+	// box's restart trigger unit (carlos-restart.path) is armed, i.e. whether a
+	// member's `carlos restart` reaches its units in seconds or waits out the
+	// hourly floor. Identical publication argument — one platform-own unit's
+	// liveness on an opaquely-labelled box, and no tenant anywhere in it (it
+	// says nothing about WHICH app was restarted, or that any was).
+	//
 	// "metrics" is the one key in this allowlist that is EXEMPT from the
 	// band-word-not-a-number rule every other Box field follows (Task 5,
 	// internal/status/snapshot.go's package doc): it carries raw byte
@@ -50,17 +57,24 @@ var allowedBoxKeys = map[string][]string{
 	// allowedFleetKeys below has no "metrics" entry: BuildFleet's explicit
 	// field-by-field copy into FleetBox never names it, so TestFleetSchemaAllowlisted
 	// would fail the moment that ever changed.
-	"":            {"generated_at", "label", "region", "routes", "load", "capacity", "replication", "adoption_running", "config_path_running", "expired_canaries", "metrics"},
-	"routes":      {"static", "resident", "hibernating", "awake", "asleep"},
-	"replication": {"healthy", "lag_seconds"},
-	"metrics":     {"mem_total_bytes", "mem_avail_bytes", "load1", "disk_free_bytes", "release", "tunnel"},
+	//
+	// "metrics.route_versions" (Task 8, issue #78) carries real hostnames —
+	// the one field under "metrics" that isn't just an unbanded number —
+	// safe for exactly the same bucket-private reason: BuildFleet's
+	// field-by-field copy never names "metrics" at all, so no hostname here
+	// can reach FleetBox or fleet.json regardless of what this map holds.
+	"":                       {"generated_at", "label", "region", "routes", "load", "capacity", "replication", "adoption_running", "config_path_running", "restart_path_running", "expired_canaries", "metrics"},
+	"routes":                 {"static", "resident", "hibernating", "awake", "asleep"},
+	"replication":            {"healthy", "lag_seconds"},
+	"metrics":                {"mem_total_bytes", "mem_avail_bytes", "load1", "disk_free_bytes", "release", "tunnel", "route_versions"},
+	"metrics.route_versions": {wildcardAnyKey},
 }
 
 // allowedFleetKeys are THE schema for Fleet's JSON output. Same friction as
 // allowedBoxKeys: every new field is a deliberate publication decision.
 var allowedFleetKeys = map[string][]string{
 	"":               {"generated_at", "boxes", "instances", "capacity", "apps", "apps_unlisted", "services", "replication", "adoption_running", "expired_canaries"},
-	"boxes[]":        {"label", "region", "load", "stale", "routes", "adoption_running", "config_path_running", "expired_canaries"},
+	"boxes[]":        {"label", "region", "load", "stale", "routes", "adoption_running", "config_path_running", "restart_path_running", "expired_canaries"},
 	"boxes[].routes": {"static", "resident", "hibernating", "awake", "asleep"},
 	"instances":      {"total", "static", "resident", "hibernating", "awake", "asleep"},
 	"capacity":       {"level"},
@@ -83,6 +97,16 @@ func assertOnlyKeys(t *testing.T, j []byte, allowedKeys map[string][]string) {
 	walkKeys(t, decoded, "", allowedKeys)
 }
 
+// wildcardAnyKey marks a path (in an allowedKeys map) whose object keys are
+// DATA, not a fixed field-name schema — metrics.route_versions (Task 8,
+// issue #78) is host -> Version, so its keys are hostnames chosen at
+// runtime, which no fixed allowlist could name in advance. Values still
+// recurse normally (a route_versions entry that ever held a nested object
+// instead of a plain string would still trip the "unexpected key" check one
+// level down), so this only relaxes the KEY-NAME check, never the shape
+// check.
+const wildcardAnyKey = "*"
+
 // walkKeys recursively traverses the decoded JSON structure, checking that
 // every key at every path is in the allowlist. It handles maps and arrays
 // appropriately, using "" for root, "fieldname" for nested maps, and
@@ -91,19 +115,23 @@ func walkKeys(t *testing.T, obj interface{}, path string, allowedKeys map[string
 	switch v := obj.(type) {
 	case map[string]interface{}:
 		// This is a map (object). Check that every key is in the allowlist
-		// for this path.
+		// for this path — unless the path is wildcarded (see wildcardAnyKey),
+		// in which case the keys themselves are data.
 		allowed := allowedKeys[path]
+		wildcard := len(allowed) == 1 && allowed[0] == wildcardAnyKey
 		for key := range v {
-			found := false
-			for _, a := range allowed {
-				if a == key {
-					found = true
-					break
+			if !wildcard {
+				found := false
+				for _, a := range allowed {
+					if a == key {
+						found = true
+						break
+					}
 				}
-			}
-			if !found {
-				t.Errorf("unexpected key %q at path %q", key, path)
-				continue
+				if !found {
+					t.Errorf("unexpected key %q at path %q", key, path)
+					continue
+				}
 			}
 			// Recurse into this key's value, building the child path.
 			var childPath string

@@ -51,6 +51,14 @@ type Manifest struct {
 	Commit  string `json:"commit,omitempty"`
 	BuiltBy string `json:"built_by,omitempty"`
 	BuiltAt string `json:"built_at,omitempty"`
+	// Label and Notes are the human half of a release (release versioning
+	// spec, 2026-08-08): a short one-line intent ("fixing modals") and a
+	// changelog fragment, both written at ship time. ADDITIVE to schema 1
+	// exactly as Capabilities was — absent from every manifest written
+	// before the fields existed, omitted from marshal when empty, ignored
+	// by old binaries. Nothing on the adopt path reads either.
+	Label string `json:"label,omitempty"`
+	Notes string `json:"notes,omitempty"`
 	// Artifacts is keyed "linux-arm64" etc for binaries, or "site" for a
 	// static tree tar.
 	Artifacts map[string]Artifact `json:"artifacts"`
@@ -148,6 +156,30 @@ const (
 	historyMax = 10
 	auditMax   = 20
 )
+
+// MaxLabelLen / MaxNotesLen bound the human half of a manifest. The label
+// is a table cell; the notes are a changelog fragment, not a novel.
+const (
+	MaxLabelLen = 120
+	MaxNotesLen = 16 << 10
+)
+
+// ValidateLabelNotes is the one home for the label/notes bounds and their
+// refusal text — called from validateManifest (Ship and every GetManifest
+// read) AND from the console API's handleAPIShip, which must reach the same
+// verdict before a single artifact byte crosses the wire rather than only
+// after release.Ship re-derives it. Keeping the messages here means a future
+// change to either limit, or its wording, has one call site to edit rather
+// than two copies that can drift.
+func ValidateLabelNotes(label, notes string) error {
+	if len(label) > MaxLabelLen || strings.ContainsAny(label, "\r\n") {
+		return fmt.Errorf("label: one line, at most %d characters", MaxLabelLen)
+	}
+	if len(notes) > MaxNotesLen {
+		return fmt.Errorf("notes: at most %d bytes", MaxNotesLen)
+	}
+	return nil
+}
 
 // Bucket keys, account-scoped: app names are unique WITHIN an account, so the
 // account sqid is part of every key and the key path itself carries the
@@ -264,6 +296,9 @@ func validateManifest(m *Manifest) error {
 		if a.Size < 0 {
 			return fmt.Errorf("artifact %s: negative size", k)
 		}
+	}
+	if err := ValidateLabelNotes(m.Label, m.Notes); err != nil {
+		return err
 	}
 	// LAST, and deliberately the same call on both sides of the trust chain:
 	// Ship runs validateManifest before writing a byte (a human is present to
@@ -708,6 +743,38 @@ type PromoteResult struct {
 	NoOp bool
 	// Hotfix is whether the ordering check was bypassed.
 	Hotfix bool
+	// Tag is the semver tag stable promotion cut (or found already cut) for
+	// this version — "" off stable, and "" for versions that are not
+	// iterations. TagWarning says why a stable promotion carries no tag, or
+	// that cutting one failed; it is never an error, because the pointer
+	// has already moved and a promotion that happened must report success.
+	Tag        string
+	TagWarning string
+}
+
+// stableTag fills res.Tag/TagWarning after version landed on (or was already
+// on) stable. Failures degrade to the warning: the promotion is real whether
+// or not its name-cutting worked, and a caller that turned this into an error
+// would tell the operator a deploy failed while the fleet moved to the build.
+func stableTag(ctx context.Context, s Store, acct, app, version, actor string, res *PromoteResult) {
+	if res.To != RungStable {
+		return
+	}
+	tag, _, err := EnsureTag(ctx, s, acct, app, version, actor, time.Now().UTC())
+	switch {
+	case err != nil:
+		res.TagWarning = "promoted, but cutting the tag failed: " + err.Error()
+	case tag == nil:
+		res.TagWarning = "no tag cut: " + version + " is not a <target>-<n> iteration"
+	case tag.Release != version:
+		// EnsureTag found an existing tag, but it names a DIFFERENT iteration
+		// than the one just promoted (tag 0.5.0 -> 0.5.0-1, stable now serves
+		// 0.5.0-2): the tag does not describe this promotion, so it is not
+		// this promotion's tag.
+		res.TagWarning = fmt.Sprintf("%s is already tagged at %s — this promotion carries no tag", tag.Version, tag.Release)
+	default:
+		res.Tag = tag.Version
+	}
 }
 
 // PromoteOnLadder is Promote with the channel ladder enforced: it works out
@@ -761,6 +828,10 @@ func (sg Signer) PromoteOnLadder(ctx context.Context, s Store, acct, app, channe
 		if p, verr := verifyPointer(pub, cur, app, channel); verr == nil && p.Version == version {
 			res.NoOp = true
 			res.From, _ = Rung(channel)
+			// A repeat still reports the tag — and cuts it if a previous
+			// attempt's write failed, so re-running the same command heals a
+			// stable release that ended up nameless.
+			stableTag(ctx, s, acct, app, version, opt.Actor, &res)
 			return res, nil
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
@@ -805,6 +876,7 @@ func (sg Signer) PromoteOnLadder(ctx context.Context, s Store, acct, app, channe
 	if err := sg.Promote(ctx, s, acct, app, channel, version, rec); err != nil {
 		return res, err
 	}
+	stableTag(ctx, s, acct, app, version, opt.Actor, &res)
 	return res, nil
 }
 

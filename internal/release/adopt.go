@@ -13,6 +13,7 @@ import (
 	"io"
 	"os"
 	"runtime"
+	"syscall"
 	"time"
 
 	"github.com/carlosframework/platform/internal/caps"
@@ -44,6 +45,18 @@ type passConfig struct {
 	// bakeDir, when non-empty, is the directory holding the bake clock
 	// (BakeDir option); empty keeps the legacy /opt-dir location.
 	bakeDir string
+
+	// stageBlocked is called when staging fails because this process cannot
+	// write the version store (OnStageBlocked). nil — every existing caller
+	// and every existing test — means the pass reports such a failure exactly
+	// as it always has and nothing else happens.
+	stageBlocked func(host, ver string, err error)
+
+	// restartHibernating is the callback hibernate-flagged routes get
+	// (RestartHibernating). nil — the default, and RunAdopt — keeps the
+	// original split: sleepers are repointed with restart=nil and no callback
+	// is consulted for them at all.
+	restartHibernating func(host string) error
 }
 
 // NagExpiredCanaries opts a Pass/PassFilter call into spec §5's nag: one
@@ -55,14 +68,14 @@ type passConfig struct {
 // review), and every future caller must keep it that way. The same split
 // PR #9's config sync uses, for the same reason: the in-process adoptLoop
 // (hourly + jitter, inside the sandboxed carlos-edge.service) and
-// canaryAdoptLoop (every 2-3 SECONDS, canary/* routes only — the whole
-// point of which is fast pickup of a freshly-promoted canary) must NEVER
+// fastConvergeLoop (every 2-3 SECONDS — the whole point of which is fast
+// pickup of a freshly-promoted canary or a serial bump) must NEVER
 // set this. An expired canary sitting still on that fast loop would
 // otherwise nag every 2-3 seconds forever, turning a visibility feature
 // into a journal-flooding one; gating it to the hourly root pass keeps the
 // nag journal-friendly — once an hour, not a poll-storm of log lines. This
 // is enforced by convention (which call sites pass the option), not by the
-// type system — see agent.go's adoptLoop/canaryAdoptLoop for the loud
+// type system — see agent.go's adoptLoop/fastPassOpts for the loud
 // "never add this" comments at the two places it would be easiest to add
 // by accident.
 func NagExpiredCanaries(w io.Writer) PassOption {
@@ -86,10 +99,10 @@ func NagExpiredCanaries(w io.Writer) PassOption {
 // the only caller that sets it — for a harder reason than the nag's: this
 // option WRITES /etc/systemd/system, and carlos-edge.service is
 // ProtectSystem=strict with ReadWritePaths=/data /run/carlos, so the
-// in-process adoptLoop and canaryAdoptLoop physically cannot. Arming it
+// in-process adoptLoop and fastConvergeLoop physically cannot. Arming it
 // there would not converge anything; it would log a permission denial every
 // 2-3 seconds forever. Enforced by convention (which call sites pass the
-// option), not by the type system — see agent.go's adoptLoop/canaryAdoptLoop
+// option), not by the type system — see agent.go's adoptLoop/fastPassOpts
 // for the loud "never add this" comments at the two places it would be
 // easiest to add by accident.
 //
@@ -119,6 +132,73 @@ func BakeDir(dir string) PassOption {
 	return func(c *passConfig) { c.bakeDir = dir }
 }
 
+// OnStageBlocked reports a version this pass could not stage because the
+// process cannot WRITE the version store — never because the bucket, the
+// signature or the manifest was bad. It is the release half of the relay
+// carlos-adopt.path already runs for config: the agent's in-process loops are
+// sandboxed (carlos-edge.service sets ProtectSystem=strict with no /opt write),
+// so they can see a promotion within seconds and stage nothing, while the only
+// process that CAN stage runs hourly off carlos-adopt.timer. Without a relay a
+// promote is invisible for up to an hour on a box that noticed it immediately.
+//
+// Deliberately narrow. A read failure, a bad signature or a poisoned version
+// must NOT fire this: none of them is fixed by re-running as root, and a
+// callback that fired on any staging error would relay a bucket outage into a
+// root pass every tick. Only EROFS/EPERM/EACCES — "this uid cannot write
+// there" — describe a job a privileged pass would actually finish.
+//
+// Never fatal, and never a substitute for the timer: the hourly pass remains
+// the floor, exactly as it is for config. A dropped or throttled request costs
+// latency, not correctness.
+func OnStageBlocked(fn func(host, ver string, err error)) PassOption {
+	return func(c *passConfig) { c.stageBlocked = fn }
+}
+
+// RestartHibernating extends restart to hibernate-flagged routes, which
+// otherwise get the pure repoint (restart=nil) and are never offered to the
+// callback at all.
+//
+// It exists because the flag is not the question the restart decision
+// actually wants answered. Hibernate=true means "this route MAY sleep", not
+// "it is asleep right now" — an exec instance is minted hibernating
+// (provision/reconcile.go) and then spends every serving minute awake. With
+// the flag alone deciding, a busy exec child kept serving the binary its
+// live symlink no longer names until it happened to go idle. Handing the
+// callback the sleepers lets it answer the real question at the moment it
+// matters.
+//
+// This does NOT weaken "an adopt pass never wakes a sleeping host" — it moves
+// the guarantee from withholding the callback to the callback's own
+// semantics, and only a callback with those semantics may be passed here.
+// The agent's makeRestartRoute qualifies on both halves: activator Bounce
+// returns false without starting anything when the host is not awake, and
+// `systemctl try-restart` is defined as a no-op on a unit that is not
+// running. Nothing on either path can start a process. A callback that could
+// start one belongs on the awake loop only.
+//
+// DO NOT pass this from RunAdopt (carlos-adopt.service). That process is not
+// the activator's parent: the exec children belong to the agent, so its only
+// available restart is systemctl, which cannot reach them — offering it
+// sleepers would buy nothing and cost a try-restart per sleeping host per
+// version change. Set by the agent's in-process adoptLoop/fastConvergeLoop
+// alone, the two loops that run inside the process owning the children.
+//
+// Sleepers are still adopted AFTER every awake host and still poison a bad
+// build the same way, both unchanged: the option decides who the callback
+// sees, never the order or the health gate.
+func RestartHibernating(restart func(host string) error) PassOption {
+	return func(c *passConfig) { c.restartHibernating = restart }
+}
+
+// stageBlocked reports whether err is the version store refusing a write to
+// THIS uid, rather than any of the many other ways staging fails. errors.Is
+// unwraps the *os.PathError that mkdir/openat return.
+func stageBlocked(err error) bool {
+	return errors.Is(err, syscall.EROFS) ||
+		errors.Is(err, syscall.EPERM) ||
+		errors.Is(err, syscall.EACCES)
+}
+
 // Pass is one full adoption sweep: group instance routes by (App, Channel),
 // resolve each channel pointer once, verify signatures and artifact sha256s,
 // download/stage missing versions, and repoint live/<host> symlinks.
@@ -128,15 +208,23 @@ func BakeDir(dir string) PassOption {
 // fleet unchecked. Only foundation failures (registry unreadable, bake clock
 // unwritable) fail the pass.
 //
-// restart cycles an awake host's process onto the new symlink target (the
+// restart cycles a host's process onto the new symlink target (the
 // activator's proc converge); nil means symlink-only for every host. Hosts
-// whose route has Hibernate=true always get symlink-only and are NEVER
+// whose route has Hibernate=true get symlink-only by default and are NEVER
 // woken: an hourly wake would defeat hibernation, and the next wake execs
 // the new binary anyway since the spawn resolves live/<host> at exec time.
 // The trade (from Eleven): no health check for a sleeper — a bad build
 // surfaces at wake, recovered by Rollback, which repoints back. Hibernating
 // hosts are processed AFTER every awake host, so an awake host discovers a
 // boot-broken build (and poisons it) before any sleeper is moved onto it.
+//
+// RestartHibernating overrides only the FIRST half of that: it gives
+// hibernate-flagged hosts a restart callback too, because the flag means "may
+// sleep", not "is asleep" — a warm exec child must not go on serving a binary
+// its live symlink no longer names. It never makes the pass wake anything;
+// the option only accepts a callback that cannot start a process. See its doc
+// comment. Everything else above holds unchanged: sleepers still go last,
+// still poison a bad build, still have no health gate of their own.
 func Pass(ctx context.Context, reg *registry.Registry, s Store, pub ed25519.PublicKey, optDir string, restart func(host string) error, opts ...PassOption) error {
 	return PassFilter(ctx, reg, s, pub, optDir, restart, nil, opts...)
 }
@@ -145,12 +233,13 @@ func Pass(ctx context.Context, reg *registry.Registry, s Store, pub ed25519.Publ
 // (nil extra makes it identical to Pass) — the seam a faster, narrower
 // sweep composes on top of the full one without duplicating the group
 // resolution, bake-clock, staging, or restart logic. Built for the
-// canary-only fast-adopt loop (internal/host/agent.go): canary channels
-// are individually created and inherently low-cardinality (one deliberate
-// rollout at a time, never the whole fleet — see bake.go's "canary/* has
-// no window"), so sweeping just them every few seconds instead of hourly
-// can't turn into a fleet-wide poll storm the way sweeping every route
-// that fast would.
+// fast-converge sweep (internal/host/agent.go's fastConvergeLoop): canary
+// channels are individually created and inherently low-cardinality (one
+// deliberate rollout at a time, never the whole fleet — see bake.go's
+// "canary/* has no window"), and unstaged routes drain out of the set as
+// they stage (with per-host backoff while they can't), so sweeping just
+// those every few seconds instead of hourly can't turn into a fleet-wide
+// poll storm the way sweeping every route that fast would.
 func PassFilter(ctx context.Context, reg *registry.Registry, s Store, pub ed25519.PublicKey, optDir string, restart func(host string) error, extra func(registry.Route) bool, opts ...PassOption) error {
 	var cfg passConfig
 	for _, opt := range opts {
@@ -161,7 +250,7 @@ func PassFilter(ctx context.Context, reg *registry.Registry, s Store, pub ed2551
 		return err
 	}
 	adopts := func(rt registry.Route) bool {
-		return adoptable(rt) && (extra == nil || extra(rt))
+		return Adoptable(rt) && (extra == nil || extra(rt))
 	}
 
 	// Resolve every distinct (Account, App, Channel) once. Verification
@@ -242,11 +331,16 @@ func PassFilter(ctx context.Context, reg *registry.Registry, s Store, pub ed2551
 
 	// Resolve each app's production flag once per pass — but ONLY for apps
 	// with a HELD head resolved this pass (spec §6). That filter is a cost
-	// property, not a nicety: the canary fast loop (PassFilter with a
-	// canary/*-only extra, every 2-3 SECONDS) resolves nothing but channels
-	// whose HoldFor is 0, so it never pays a production-flag bucket read at
-	// all; the hourly pass pays exactly one read per (account, app) with a
-	// held head, not one per channel and not one per route.
+	// property, not a nicety: any pass pays at most one read per (account,
+	// app) with a held head, never one per channel or per route. For the
+	// fast-converge sweep (PassFilter every 2-3 SECONDS) that usually means
+	// zero flag reads — canary/* has HoldFor 0, and a fully-staged box's
+	// sweep carries nothing else — but an UNSTAGED stable/beta route in the
+	// sweep's set does resolve its held channel and pays this read too.
+	// What keeps that bounded is the sweep's own membership, not this
+	// filter: an unstaged host backs off 2s→5min (internal/host's
+	// fastMembers), so a held, never-staging route costs one flag read per
+	// backoff window at worst, not one per tick.
 	type prodState struct {
 		flag *ProductionFlag
 		err  error // non-nil: the object exists but would not read or verify
@@ -322,17 +416,21 @@ func PassFilter(ctx context.Context, reg *registry.Registry, s Store, pub ed2551
 	// changed-gated pass and the box would bake forever.
 	//
 	// But ONLY a full pass may perform that repair. A NARROWED pass
-	// (extra != nil — the canary fast loop, every 2-3 seconds) resolves only
-	// channels with no hold, so it fetched no production flags at all: its
-	// in-memory Production map is EMPTY, not repaired. Letting it write would
-	// overwrite the corrupt file with that emptiness AND clear the taint that
-	// is currently failing closed, all before anything re-observed the flags
-	// — and if the bucket flag had also been deleted, the latch would be gone
-	// for good. So a tainted clock on a narrowed pass skips the Save entirely,
-	// forced or ordinary: a pass that fetched no flags cannot repair what it
-	// would overwrite. Nothing is lost — the canary observations it would
-	// have recorded re-occur within seconds, and the hourly pass does the
-	// repair with the flags actually in hand.
+	// (extra != nil — the fast-converge sweep, every 2-3 seconds) fetches
+	// production flags only for the held heads inside its narrowed set —
+	// often none (canary/* has no hold), sometimes a few (an unstaged
+	// stable/beta member), never reliably ALL of the apps whose latches the
+	// clock file carries: its in-memory Production map is PARTIAL, not
+	// repaired. Letting it write would overwrite the corrupt file with that
+	// partial view AND clear the taint that is currently failing closed,
+	// dropping the latch of every app outside its set before anything
+	// re-observed those flags — and if a bucket flag had also been deleted,
+	// that latch would be gone for good. So a tainted clock on a narrowed
+	// pass skips the Save entirely, forced or ordinary: a pass that observed
+	// only a slice of the flags cannot repair a file that carries them all.
+	// Nothing is lost — the observations it would have recorded re-occur
+	// within seconds, and the hourly pass does the repair with the full flag
+	// set actually in hand.
 	//
 	// Residual, accepted: even the full pass only re-observes flags for apps
 	// with a currently-resolved HELD head, so an app whose channel pointer is
@@ -382,15 +480,23 @@ func PassFilter(ctx context.Context, reg *registry.Registry, s Store, pub ed2551
 	}
 	for _, rt := range hibernating {
 		ptr := pointers[groupKey{RouteAccount(rt), rt.App, routeChannel(rt)}]
-		// restart=nil: hibernating hosts get the pure repoint — never woken.
-		// The capability converge still runs for them (a drop-in is unit
-		// text, not a wake); see adoptHost.
-		adoptHost(ctx, reg, s, optDir, bake, poisoned, rt, ptr, nil, now, cfg, bakeIgnore(rt))
+		// cfg.restartHibernating is nil by default (and for RunAdopt): the
+		// pure repoint, never woken. The capability converge still runs for
+		// them (a drop-in is unit text, not a wake); see adoptHost.
+		//
+		// When it IS set — the agent's in-process loops — the callback is
+		// consulted for sleepers too, and the "never woken" guarantee moves
+		// into the callback: RestartHibernating only accepts one that cannot
+		// start a process (Bounce is false-when-not-awake, try-restart is a
+		// no-op on a stopped unit). The flag says a route MAY sleep, not that
+		// it is asleep now, and a warm exec child must not keep serving a
+		// binary its symlink no longer names.
+		adoptHost(ctx, reg, s, optDir, bake, poisoned, rt, ptr, cfg.restartHibernating, now, cfg, bakeIgnore(rt))
 	}
 	return nil
 }
 
-// adoptable filters the routes a Pass moves: lifecycle-managed instances of
+// Adoptable filters the routes a Pass moves: lifecycle-managed instances of
 // a known app that are ready (an app-less or mid-provision route has nothing
 // to adopt or must not be disturbed), excluding platform-minted routes.
 //
@@ -402,20 +508,27 @@ func PassFilter(ctx context.Context, reg *registry.Registry, s Store, pub ed2551
 // the console then renders as though it were a real instance. The canonical
 // route it aliases is adopted normally — that IS the deploy, and the alias
 // serves the new version the moment it lands.
-func adoptable(rt registry.Route) bool {
+//
+// Exported for host.fastMembers (the fast-converge sweep's membership scan),
+// the same reason CapabilityRoute below is: the sweep must count as
+// "outstanding work" exactly the routes a pass would consider, or a route
+// the pass refuses on shape would be swept forever. A second copy of this
+// predicate in another package is exactly the drift that would let the two
+// disagree.
+func Adoptable(rt registry.Route) bool {
 	return rt.Kind == "instance" && rt.App != "" && !rt.Platform &&
 		(rt.Status == "" || rt.Status == "ready")
 }
 
 // CapabilityRoute reports whether this route may materialize capabilities:
 // a lifecycle-managed instance of a known app, unit-backed, non-platform,
-// ready (spec §4e). It is adoptable() plus the unit backing, deliberately —
+// ready (spec §4e). It is Adoptable() plus the unit backing, deliberately —
 // a route this pass would not adopt is not one whose unit shape this pass
 // has any business rewriting.
 //
 // A platform ALIAS never materialises anything: an alias is a second name
 // for one process, and a second carlos-app@ unit claiming :25 would break
-// the real one. adoptable() already excludes them and this depends on that.
+// the real one. Adoptable() already excludes them and this depends on that.
 //
 // An EXEC-backed route (Backing == "") whose release declares capabilities
 // materialises nothing here and is told so once per pass by RunAdopt's
@@ -428,7 +541,7 @@ func adoptable(rt registry.Route) bool {
 // predicate in another package is exactly the drift that would let one pass
 // materialize a shape the other refuses.
 func CapabilityRoute(rt registry.Route) bool {
-	return adoptable(rt) && rt.Backing == registry.BackingUnit
+	return Adoptable(rt) && rt.Backing == registry.BackingUnit
 }
 
 // routeChannel is the channel a route follows; "" means stable.
@@ -457,8 +570,12 @@ func RouteAccount(rt registry.Route) string {
 
 // adoptHost converges one host onto its channel head ptr (nil = the group's
 // pointer didn't resolve; skip quietly, the group phase already logged).
-// restart==nil is the symlink-only path (hibernating hosts, or a caller with
-// no proc manager): repoint and record, never wake, never health-gate.
+// restart==nil is the symlink-only path (a caller with no proc manager, or a
+// hibernating host on a pass that did not set RestartHibernating): repoint
+// and record, never wake, never health-gate. A hibernating host WITH that
+// option set arrives here with a non-nil callback and takes the ordinary
+// path — safe because the option only accepts a callback that cannot start a
+// process, so "never woken" survives the callback being consulted.
 // cfg is the call's PassOptions, already applied: cfg.nag nil (the ordinary
 // case) means the canary-TTL nag below never fires, never even builds its
 // string, and cfg.capsOps nil means the capability converge never runs at
@@ -532,6 +649,12 @@ func adoptHost(ctx context.Context, reg *registry.Registry, s Store, optDir stri
 	m, err := ensureStaged(ctx, s, optDir, RouteAccount(rt), rt.App, ver, rt.Host)
 	if err != nil {
 		fmt.Printf("  %s: %v\n", rt.Host, err)
+		// A version this uid cannot write is the one staging failure a
+		// privileged pass would finish; everything else (bucket, signature,
+		// manifest) fails the same way as root. See OnStageBlocked.
+		if cfg.stageBlocked != nil && stageBlocked(err) {
+			cfg.stageBlocked(rt.Host, ver, err)
+		}
 		return
 	}
 
@@ -543,9 +666,12 @@ func adoptHost(ctx context.Context, reg *registry.Registry, s Store, optDir stri
 	// the previous version's unit shape silently. Here a manifest this pass
 	// could not obtain REFUSES the version instead (capabilityPlan).
 	//
-	// A hibernating route reaches this with restart == nil and still
-	// converges: a drop-in is unit text, not a wake, and nothing below
-	// starts it.
+	// A hibernating route converges here too: a drop-in is unit text, not a
+	// wake, and nothing below starts it. (It reaches this with restart == nil
+	// on an ordinary pass, or with the RestartHibernating callback on the
+	// agent's loops — which cannot start anything either. In practice this
+	// branch is root-only regardless: cfg.capsOps is set by RunAdopt alone,
+	// and RunAdopt does not set RestartHibernating.)
 	var (
 		prev      caps.Snapshot
 		plan      caps.Plan
@@ -622,7 +748,7 @@ func adoptHost(ctx context.Context, reg *registry.Registry, s Store, optDir stri
 
 	// The accepted window, made visible (2026-08-03 ruling). A pass with no
 	// WithCapabilities — the in-process adoptLoop, and above all the 2-3
-	// second canaryAdoptLoop, neither of which can write /etc from inside
+	// second fastConvergeLoop, neither of which can write /etc from inside
 	// carlos-edge.service — has just moved a unit-backed route onto a version
 	// that declares capabilities, without converging its unit shape.
 	//
@@ -639,7 +765,7 @@ func adoptHost(ctx context.Context, reg *registry.Registry, s Store, optDir stri
 	if restart != nil {
 		// A converged DAEMON's restart is caps.Restart, not the caller's
 		// callback: this is the only call site that knows the plan, and it is
-		// the only restart whose error must be real. restartRoute's
+		// the only restart whose error must be real. rootRestartRoute's
 		// try-restart (and its swallow-and-continue) keeps owning every other
 		// route, byte-identically to before.
 		//
@@ -694,7 +820,19 @@ func adoptHost(ctx context.Context, reg *registry.Registry, s Store, optDir stri
 		return
 	}
 	if rt.Hibernate {
-		fmt.Printf("  %s: repointed %s -> %s (%s; hibernating — runs it on next wake)\n", rt.Host, cur, ver, channel)
+		// Two different facts, one grep. With no restart callback this pass
+		// genuinely only moved a symlink, and the next wake is when the new
+		// version runs. With one (RestartHibernating, the agent's loops) the
+		// callback has ALREADY been consulted above: a warm exec child was
+		// bounced onto ver a few lines ago, and a sleeping one was a no-op.
+		// Which of the two happened is makeRestartRoute's to log — it prints
+		// the bounce — so this line stops claiming the sleeping case for
+		// both, rather than growing a third state to track.
+		if restart != nil {
+			fmt.Printf("  %s: repointed %s -> %s (%s; hibernating — bounced if awake, else runs it on next wake)\n", rt.Host, cur, ver, channel)
+		} else {
+			fmt.Printf("  %s: repointed %s -> %s (%s; hibernating — runs it on next wake)\n", rt.Host, cur, ver, channel)
+		}
 	} else {
 		fmt.Printf("  %s: updated %s -> %s (%s)\n", rt.Host, cur, ver, channel)
 	}

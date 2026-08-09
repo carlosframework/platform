@@ -21,15 +21,21 @@ import (
 	"sync"
 	"time"
 
-	"golang.org/x/sync/errgroup"
-
 	"github.com/carlosframework/platform/internal/activator"
 	"github.com/carlosframework/platform/internal/metrics"
 )
 
-// UnitRow is one systemd unit's latest reading, ready to render, plus its
-// own 48h sparklines (the owner app-metrics view renders a unit on its own,
-// with no host row to borrow a shape from).
+// UnitRow is one per-instance reading, ready to render, plus its own 48h
+// sparklines (the owner app-metrics view renders a unit on its own, with no
+// host row to borrow a shape from). Keyed by sample name, which is the
+// reading's IDENTITY, not always a systemd unit: an exec-backed instance has
+// no unit at all — it is a child of `carlos agent`, accounted in a delegated
+// cgroup — and reports under carlos-exec@<host> (no .service; exec-child
+// accounting spec). Boxes running the superseded pid sampler (issue #118,
+// retired by that spec) published exec children under the
+// carlos-app@<host>.service name they WOULD have had, and those keys survive
+// in raw chunks for the 48h retention window. Either way the route host
+// inside the name is the thing to grep the agent's journal for.
 type UnitRow struct {
 	Unit                  string // full unit name
 	CPUFrac               *float64
@@ -91,17 +97,6 @@ const metricsStaleServeCeiling = 2 * time.Minute
 // 48 UTC hours, days/ rollups untouched (a later task's job).
 const metricsSweepHours = 48
 
-// metricsSweepBoxConcurrency bounds how many of sweepBox's 48 hourly GETs run
-// at once (errgroup.SetLimit). A fully sequential sweep of one box was
-// measured at ~2.5s — 48 round trips to the bucket paid one after another —
-// and that cost used to land inline on whichever request's bad luck it was
-// to arrive right after a cache expiry. 8 is deliberately not tuned to any
-// measured ceiling: comfortably below any per-host connection limit worth
-// worrying about for a fleet this size, comfortably above "might as well be
-// sequential." Collection order doesn't matter — see sweepBox's own comment
-// — so bounding rather than fully parallelising costs nothing in practice.
-const metricsSweepBoxConcurrency = 8
-
 // metricsFreshWindow is how old a box's newest sample may be before its
 // readings stop being anyone's CURRENT figure. The value is derived, not
 // chosen freehand, from three terms:
@@ -143,6 +138,18 @@ const metricsFreshWindow = 8 * time.Minute
 // rollups (internal/metrics.RawKey / DayKey); box discovery lists this
 // prefix and reads the path segment right after "boxes/".
 const metricsBoxesPrefix = "metrics/boxes/"
+
+// metricsSweepBoxes and metricsSweepReads bound how much of a sweep is in
+// flight at once: boxes swept in parallel, and hourly chunks read in parallel
+// within a box. A cold sweep is boxes x 48 round trips to the bucket and is
+// latency-bound, not CPU-bound — serially that is the whole "Instances page
+// is slow" complaint — but it is still someone else's rate limit at the far
+// end, so the fan-out is bounded rather than "one goroutine per key". The
+// worst case is metricsSweepBoxes x metricsSweepReads requests outstanding.
+const (
+	metricsSweepBoxes = 4
+	metricsSweepReads = 12
+)
 
 // metricsSweepTimeout bounds one whole bucket sweep: a List plus 48 Gets per
 // box plus the alerts pass. It exists because the sweep no longer runs on the
@@ -384,9 +391,16 @@ func (s *Server) startBackgroundSweep(c *metricsCache) {
 }
 
 // sweepAll is the bucket half of LoadMetrics: discovery, every box's 48h raw
-// sweep, then the alerts pass, on a context detached from the caller's
-// (WithoutCancel) and bounded by metricsSweepTimeout. It holds no lock — see
-// LoadMetrics's doc comment for why that is the point.
+// sweep (metricsSweepBoxes of them at a time), then the alerts pass, on a
+// context detached from the caller's (WithoutCancel) and bounded by
+// metricsSweepTimeout. It holds no lock — see LoadMetrics's doc comment for
+// why that is the point.
+//
+// Boxes are swept concurrently but land in boxNames order, never completion
+// order: the dashboard's row order must not depend on which box's bucket
+// answered first. Any box failing fails the whole sweep, with the
+// lowest-ordered box's error — the same error the serial sweep returned, so a
+// flaky box reads the same in the logs however the reads interleaved.
 func (s *Server) sweepAll(ctx context.Context) ([]BoxMetricsView, []AlertRow, error) {
 	sweepCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), metricsSweepTimeout)
 	defer cancel()
@@ -396,13 +410,43 @@ func (s *Server) sweepAll(ctx context.Context) ([]BoxMetricsView, []AlertRow, er
 		return nil, nil, err
 	}
 
-	views := make([]BoxMetricsView, 0, len(boxNames))
-	for _, box := range boxNames {
-		view, err := s.sweepBox(sweepCtx, box)
+	views := make([]BoxMetricsView, len(boxNames))
+	errs := make([]error, len(boxNames))
+	var (
+		wg     sync.WaitGroup
+		sem    = make(chan struct{}, metricsSweepBoxes)
+		once   sync.Once
+		failed = make(chan struct{})
+	)
+	for i, box := range boxNames {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+			case <-failed:
+				// Another box has already failed the sweep; nothing this one
+				// could read would be returned. Boxes already at the bucket
+				// still finish — they run on sweepCtx, so the error a failed
+				// sweep reports is always a box's own, never one this
+				// function inflicted.
+				return
+			}
+			defer func() { <-sem }()
+			view, err := s.sweepBox(sweepCtx, box)
+			if err != nil {
+				errs[i] = err
+				once.Do(func() { close(failed) })
+				return
+			}
+			views[i] = view
+		}()
+	}
+	wg.Wait()
+	for _, err := range errs {
 		if err != nil {
 			return nil, nil, err
 		}
-		views = append(views, view)
 	}
 
 	alerts, err := s.sweepAlerts(sweepCtx)
@@ -438,59 +482,66 @@ func (s *Server) discoverBoxes(ctx context.Context) ([]string, error) {
 	return boxes, nil
 }
 
-// sweepBox reads box's raw chunks for the last 48 UTC hours and assembles
-// its BoxMetricsView. A missing hour (os.ErrNotExist) or an unparsable chunk
-// is skipped silently — a box that has been up for under 48h, or whose
-// agent hiccuped on one hour, still renders on what it does have. Any other
-// read error fails the whole sweep (and so is never cached).
+// sweepBox reads box's raw chunks for the last 48 UTC hours, metricsSweepReads
+// at a time, and assembles its BoxMetricsView. A missing hour (os.ErrNotExist)
+// or an unparsable chunk is skipped silently — a box that has been up for
+// under 48h, or whose agent hiccuped on one hour, still renders on what it
+// does have. Any other read error fails the whole sweep (and so is never
+// cached), reporting the newest failing hour's error as the serial read did.
 //
-// The 48 GETs run with up to metricsSweepBoxConcurrency in flight
-// (errgroup.WithContext + SetLimit) instead of one after another — see
-// metricsSweepBoxConcurrency's own comment for the sequential cost this
-// replaces. Each hour's samples land in their own slot of a slice indexed by
-// that hour's position (perHour), never appended to a shared slice, so the
-// collection itself needs no mutex; which GET happens to finish first
-// doesn't matter because the flattened result is sorted by sample time right
-// after, exactly as it was before parallelising. errgroup surfaces the
-// FIRST hard error and cancels the rest via its derived context — an
-// os.ErrNotExist or an unparsable chunk is swallowed inside the goroutine
-// (returned as nil, same "skip silently" contract as before) and never
-// reaches that path.
+// Each hour lands in its own slot and the slots are concatenated in hour
+// order before sorting, because the sort below is NOT stable: samples sharing
+// a timestamp keep whatever relative order they were appended in, so appending
+// as the reads complete would let a box's current reading flap between
+// renders.
 func (s *Server) sweepBox(ctx context.Context, box string) (BoxMetricsView, error) {
 	now := time.Now().UTC()
-	hours := make([]string, metricsSweepHours)
-	for i := range hours {
-		hours[i] = metrics.HourOf(now.Add(-time.Duration(i) * time.Hour))
-	}
-
-	perHour := make([][]metrics.Sample, metricsSweepHours)
-	g, gctx := errgroup.WithContext(ctx)
-	g.SetLimit(metricsSweepBoxConcurrency)
-	for i, hour := range hours {
-		g.Go(func() error {
+	hourly := make([][]metrics.Sample, metricsSweepHours)
+	errs := make([]error, metricsSweepHours)
+	var (
+		wg     sync.WaitGroup
+		sem    = make(chan struct{}, metricsSweepReads)
+		once   sync.Once
+		failed = make(chan struct{})
+	)
+	for i := range metricsSweepHours {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+			case <-failed:
+				return // an earlier hour already failed the sweep
+			}
+			defer func() { <-sem }()
+			hour := metrics.HourOf(now.Add(-time.Duration(i) * time.Hour))
 			key := metrics.RawKey(box, hour)
-			body, _, err := s.cfg.Releases.Get(gctx, key)
+			body, _, err := s.cfg.Releases.Get(ctx, key)
 			if err != nil {
 				if errors.Is(err, os.ErrNotExist) {
-					return nil
+					return
 				}
-				return fmt.Errorf("read %s: %w", key, err)
+				errs[i] = fmt.Errorf("read %s: %w", key, err)
+				once.Do(func() { close(failed) })
+				return
 			}
 			var chunk metrics.RawChunk
 			if err := json.Unmarshal(body, &chunk); err != nil {
-				return nil // unparsable chunk: skip, don't fail the sweep
+				return // unparsable chunk: skip, don't fail the sweep
 			}
-			perHour[i] = chunk.Samples
-			return nil
-		})
+			hourly[i] = chunk.Samples
+		}()
 	}
-	if err := g.Wait(); err != nil {
-		return BoxMetricsView{}, err
+	wg.Wait()
+	for _, err := range errs {
+		if err != nil {
+			return BoxMetricsView{}, err
+		}
 	}
 
 	var samples []metrics.Sample
-	for _, hourSamples := range perHour {
-		samples = append(samples, hourSamples...)
+	for _, h := range hourly {
+		samples = append(samples, h...)
 	}
 	sort.Slice(samples, func(i, j int) bool { return samples[i].At.Before(samples[j].At) })
 	return buildBoxView(box, samples), nil

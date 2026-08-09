@@ -379,6 +379,11 @@ func TestDeleteNowDestroysEverythingAndFreesTheName(t *testing.T) {
 		t.Fatal("objects were destroyed before the passkey confirmation")
 	}
 
+	// Purge does not announce: by the time it runs, kass's routes and minting
+	// were already stopped at trash time — there is nothing left a box's fast
+	// pass converges on (see handlePurgeApp, ownership.go).
+	before := serial(t, fx)
+
 	// With it, the held action resumes and lands.
 	status, loc, body := completeStepUp(t, fx, c, loc)
 	if status != http.StatusSeeOther {
@@ -386,6 +391,9 @@ func TestDeleteNowDestroysEverythingAndFreesTheName(t *testing.T) {
 	}
 	if keys := appKeys(t, fx, "kass"); len(keys) != 0 {
 		t.Fatalf("the bucket still holds %v", keys)
+	}
+	if got := serial(t, fx); got != before {
+		t.Fatalf("serial after a purge = %d, want unchanged (%d) — purge announces nothing", got, before)
 	}
 	if has, err := fx.st.HasTrashedAppIn(OpsAccountID, "kass"); err != nil || has {
 		t.Fatalf("HasTrashedAppIn after purge = %v %v, want the row gone", has, err)

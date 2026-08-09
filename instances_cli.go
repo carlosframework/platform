@@ -21,8 +21,8 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"os"
 	"strings"
-	"text/tabwriter"
 
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/release"
@@ -119,13 +119,13 @@ func runInstancesEnable(args []string) {
 			seedReq = &argv
 		}
 		acct := apiAccount(acctRaw, acctIDRaw)
-		fmt.Fprintf(stdout, "using %s as %s\n", sess.console, sess.address)
+		printUsing(stdout, sess)
 		m, err := sess.instancesEnable(context.Background(), acct, *app, channelReq, seedReq)
 		if err != nil {
 			log.Fatalf("instances enable: %v", err)
 		}
-		fmt.Fprintf(stdout, "enabled instances for %s under %s\n", m.App, m.Domain)
-		fmt.Fprintf(stdout, "  first instance: carlos instances create -app %s -host <label>.%s\n", m.App, m.Domain)
+		fmt.Fprintf(stdout, "%s for %s under %s\n", colorFor(stdout).ok("enabled instances"), m.App, m.Domain)
+		mutedf(stdout, "  first instance: carlos instances create -app %s -host <label>.%s\n", m.App, m.Domain)
 		return
 	}
 
@@ -176,7 +176,7 @@ func runInstancesEnable(args []string) {
 	if err := instancesEnable(context.Background(), openStore(), acctOf(), *app, m); err != nil {
 		log.Fatal(err)
 	}
-	fmt.Printf("enabled instances for %s under %s\n", *app, *domain)
+	fmt.Printf("%s for %s under %s\n", colorFor(os.Stdout).ok("enabled instances"), *app, *domain)
 }
 
 // parseSeed splits -seed's raw value on whitespace (strings.Fields) into the
@@ -242,14 +242,14 @@ func runInstancesCreate(args []string) {
 		log.Fatal(instancesRecordsUsage)
 	}
 	sess := requireAPISession("create", *consoleFlag)
-	fmt.Fprintf(stdout, "using %s as %s\n", sess.console, sess.address)
+	printUsing(stdout, sess)
 	rec, err := sess.instanceCreate(context.Background(), apiAccount(acctRaw, acctIDRaw), *app,
 		strings.TrimSpace(*host), strings.TrimSpace(*region), strings.TrimSpace(*channel))
 	if err != nil {
 		log.Fatalf("instances create: %v", err)
 	}
-	fmt.Fprintf(stdout, "created instance %s (channel %s)\n", rec.Host, rec.Channel)
-	fmt.Fprintf(stdout, "  the host comes live on the next reconcile pass on its box\n")
+	fmt.Fprintf(stdout, "%s %s (channel %s)\n", colorFor(stdout).ok("created instance"), rec.Host, rec.Channel)
+	mutedf(stdout, "  the host comes live on the next reconcile pass on its box")
 }
 
 func runInstancesList(args []string) {
@@ -267,14 +267,14 @@ func runInstancesList(args []string) {
 	if err != nil {
 		log.Fatalf("instances list: %v", err)
 	}
-	w := tabwriter.NewWriter(stdout, 0, 4, 2, ' ', 0)
-	fmt.Fprintln(w, "HOST\tREGION\tCHANNEL\tPOOL\tCREATED\tBY")
+	w := newTable(stdout)
+	fmt.Fprintln(w, "HOST\tREGION\tCHANNEL\tPOOL\tVERSION\tCREATED\tBY")
 	for _, r := range recs {
-		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\n", r.Host, r.Region, r.Channel, r.Pool, r.CreatedAt, r.CreatedBy)
+		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n", r.Host, r.Region, r.Channel, r.Pool, r.StagedVersion, r.CreatedAt, r.CreatedBy)
 	}
 	w.Flush()
 	if truncated {
-		fmt.Fprintln(stdout, "(truncated at 500 records)")
+		mutedf(stdout, "(truncated at 500 records)")
 	}
 }
 
@@ -290,9 +290,10 @@ func runInstancesDelete(args []string) {
 		log.Fatal(instancesRecordsUsage)
 	}
 	sess := requireAPISession("delete", *consoleFlag)
-	fmt.Fprintf(stdout, "using %s as %s\n", sess.console, sess.address)
+	printUsing(stdout, sess)
 	if err := sess.instanceDelete(context.Background(), apiAccount(acctRaw, acctIDRaw), *app, strings.TrimSpace(*host)); err != nil {
 		log.Fatalf("instances delete: %v", err)
 	}
-	fmt.Fprintf(stdout, "deleted instance %s — its route retires on the next reconcile pass; parked data stays\n", *host)
+	fmt.Fprintf(stdout, "%s %s — its route retires on the next reconcile pass; parked data stays\n",
+		colorFor(stdout).ok("deleted instance"), *host)
 }

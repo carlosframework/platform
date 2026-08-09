@@ -948,7 +948,7 @@ func Restore(o Ops, prev Snapshot) error {
 
 // Restart is the daemon route's restart: `systemctl restart`, and its error
 // is REAL — it is what makes adoptHost's rollback fire. Non-daemon routes are
-// not this function's business: restartRoute's try-restart keeps owning them,
+// not this function's business: rootRestartRoute's try-restart keeps owning them,
 // byte-identically.
 func Restart(o Ops, p Plan) error {
 	if err := validHost(p.Host); err != nil {
