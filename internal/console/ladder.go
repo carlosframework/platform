@@ -120,7 +120,7 @@ var gates = map[string]string{
 	release.RungCanary: "No gate — a canary is proven before it is a candidate, and may be wired to anything, including production.",
 	release.RungEdge:   "Merged to main. Nothing is promoted onto edge.",
 	release.RungBeta:   "Sign-off by an account member, recorded.",
-	release.RungStable: "Sign-off by an account owner with a passkey, recorded, after the bake window.",
+	release.RungStable: "Sign-off by an account owner with a passkey, recorded, after the safety delay.",
 }
 
 // assembleLadder folds an app's channels and routes into the four rungs.
