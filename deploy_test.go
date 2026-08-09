@@ -413,6 +413,7 @@ func TestDeployingLine(t *testing.T) {
 		{"no hosts", nil, "stable", ""},
 		{"one host", []string{"hello.baf.oncarlos.com"}, "stable",
 			"deploying https://hello.baf.oncarlos.com"},
+		{"pair", []string{"a.example.com", "b.example.com"}, "stable", "deploying 2 instances on stable"},
 		{"fleet", []string{"a.example.com", "b.example.com", "c.example.com"}, "stable",
 			"deploying 3 instances on stable"},
 	}
