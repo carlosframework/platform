@@ -209,9 +209,11 @@ type Server struct {
 	// direct call so an alertPass assertion needs no keymail server.
 	sendApp func(ctx context.Context, token, to, subject, body string) (string, error)
 	// metricsCache holds the result of LoadMetrics's last successful bucket
-	// sweep (metricsview.go), shared across callers for metricsCacheTTL so
-	// the operator dashboard and every owner's app-metrics page don't each
-	// re-sweep 48h of chunks per request.
+	// sweep (metricsview.go). Concurrent callers within metricsCacheTTL share
+	// it outright; callers arriving later still get it immediately (stale-
+	// while-revalidate, up to metricsStaleServeCeiling) so the operator
+	// dashboard and every owner's app-metrics page don't each re-sweep 48h of
+	// chunks per request.
 	metricsCache metricsCache
 	// shipSem bounds how many `carlos ship` uploads (apicli.go,
 	// handleAPIShip) may run AT ONCE, as opposed to s.cli.ship, which

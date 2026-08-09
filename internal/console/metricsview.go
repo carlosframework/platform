@@ -13,6 +13,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"sort"
 	"strconv"
@@ -26,13 +27,15 @@ import (
 
 // UnitRow is one per-instance reading, ready to render, plus its own 48h
 // sparklines (the owner app-metrics view renders a unit on its own, with no
-// host row to borrow a shape from). Keyed by unit name, but the name is the
-// reading's IDENTITY, not a promise that systemd knows it: an exec-backed
-// instance has no unit at all — it is a child of `carlos agent`, sampled by
-// pid — and publishes under the carlos-app@<host>.service name it WOULD
-// have (issue #118), so `systemctl status` on a box can come up empty for a
-// row that is live here. The route host inside the name is still the thing
-// to grep the agent's journal for.
+// host row to borrow a shape from). Keyed by sample name, which is the
+// reading's IDENTITY, not always a systemd unit: an exec-backed instance has
+// no unit at all — it is a child of `carlos agent`, accounted in a delegated
+// cgroup — and reports under carlos-exec@<host> (no .service; exec-child
+// accounting spec). Boxes running the superseded pid sampler (issue #118,
+// retired by that spec) published exec children under the
+// carlos-app@<host>.service name they WOULD have had, and those keys survive
+// in raw chunks for the 48h retention window. Either way the route host
+// inside the name is the thing to grep the agent's journal for.
 type UnitRow struct {
 	Unit                  string // full unit name
 	CPUFrac               *float64
@@ -59,27 +62,77 @@ type AlertRow struct {
 	FiredAt   time.Time
 }
 
-// metricsCacheTTL bounds how long LoadMetrics reuses its last successful
-// sweep before touching the bucket again. All callers within the window
-// share the one sweep — the operator dashboard and every owner's app-metrics
-// page render off the same read.
+// metricsCacheTTL is how soon after a successful sweep LoadMetrics considers
+// the cache FRESH and skips even trying to refresh it. It does NOT bound how
+// long a result may be served overall — see metricsStaleServeCeiling for
+// that outer bound. Past metricsCacheTTL the cache becomes STALE (still
+// served immediately, but a background refresh is triggered) rather than
+// unusable. All callers within the FRESH window share the one sweep — the
+// operator dashboard and every owner's app-metrics page render off the same
+// read.
 const metricsCacheTTL = 60 * time.Second
+
+// metricsStaleServeCeiling bounds how old the cache may be and still be
+// handed out immediately while a background refresh runs (LoadMetrics's
+// STALE-WITHIN-CEILING state). It exists because nothing keeps the cache
+// warm between requests — its age tracks the gap since the last REQUEST,
+// not a timer — so without a ceiling, the first request after a quiet
+// stretch would serve data that is arbitrarily old (a healthy box's actual
+// reporting gap, PLUS however long nobody happened to ask), and a
+// persistent bucket outage would let LoadMetrics return stale data with a
+// nil error forever, since a background sweep's failure is only logged (see
+// startBackgroundSweep) and nothing else ever revisits it. Past this
+// ceiling, LoadMetrics falls through to the same blocking single-flight
+// path the COLD case uses — costing on the order of a second now that
+// sweepBox parallelises its GETs, rather than the several seconds a
+// sequential sweep used to cost — in exchange for two things a stale answer
+// can't give: data no older than one fresh sweep, and a sweep error
+// actually reaching a caller instead of vanishing into a log line. No
+// separate failure backoff is needed on top of this: a sweep that keeps
+// failing never advances c.at, so the cache's age crosses the ceiling on its
+// own within a couple of minutes regardless of how long the outage lasts.
+const metricsStaleServeCeiling = 2 * time.Minute
 
 // metricsSweepHours is how far back LoadMetrics reads raw chunks: the last
 // 48 UTC hours, days/ rollups untouched (a later task's job).
 const metricsSweepHours = 48
 
 // metricsFreshWindow is how old a box's newest sample may be before its
-// readings stop being anyone's CURRENT figure. The agent samples once a
-// minute, so five minutes is five consecutively missed samples — past any
-// normal hiccup, and the point at which a box has plainly stopped
-// publishing. It matters because the 48h sweep keeps serving a dead box's
-// final sample for two days: without this bound an instance that vanished
-// on Monday still reads "11% / 1.0 KB, current" on Wednesday. Owners get the
-// no-recent-readings state instead (they have no timestamp on the page to
-// judge staleness for themselves; the operator dashboard prints "Latest
-// <time>" and so is deliberately left unbounded).
-const metricsFreshWindow = 5 * time.Minute
+// readings stop being anyone's CURRENT figure. The value is derived, not
+// chosen freehand, from three terms:
+//
+//   - Flush cadence, 5 minutes — a FLOOR, not an exact figure: metricsLoop
+//     sleeps 60s per tick and does per-tick work on top of that (alertTick
+//     every tick, metricsFlush's own bucket writes every 5th), so the actual
+//     gap between flushes only ever drifts upward from 5:00, never down.
+//   - metricsStaleServeCeiling, 2 minutes — the oldest a cache
+//     LoadMetrics hands back under stale-while-revalidate may be, i.e. how
+//     far behind the true "latest flush" a box.At a caller sees can sit even
+//     with a store that is never slow.
+//   - One more minute of slack, covering both the flush-cadence drift above
+//     and the ≤metricsSweepTimeout (15s) a background refresh can still be
+//     mid-flight for when its result gets read.
+//
+// 5 + 2 + 1 = 8 minutes. This window must exceed that sum or a perfectly
+// healthy, perfectly reachable box flaps between reporting and
+// no-recent-readings for the tail of every cycle.
+//
+// It still has to do the job it always did on top of that: the 48h sweep
+// keeps serving a dead box's final sample for two days, so without SOME
+// bound an instance that vanished on Monday still reads "11% / 1.0 KB,
+// current" on Wednesday. Owners get the no-recent-readings state instead
+// (they have no timestamp on the page to judge staleness for themselves; the
+// operator dashboard prints "Latest <time>" and so is deliberately left
+// unbounded).
+//
+// What this window does NOT promise: it does not survive even ONE missed
+// flush — miss a single 5-minute flush and the gap to the NEXT successful
+// one is already ~10 minutes, past this window, and the box drops out
+// exactly as it would have before this fix. That was true of the old 5-minute window too; widening
+// far enough to also cover a missed flush would mean a truly dead box's
+// stale reading survives even longer before it stops being anyone's
+// "current" figure — not a trade worth making for one skipped beat.
+const metricsFreshWindow = 8 * time.Minute
 
 // metricsBoxesPrefix is where a box publishes its raw chunks and day
 // rollups (internal/metrics.RawKey / DayKey); box discovery lists this
@@ -108,15 +161,29 @@ const (
 const metricsSweepTimeout = 15 * time.Second
 
 // metricsCache holds the result of the last successful bucket sweep. A
-// failed sweep never reaches here — LoadMetrics returns the error to its
-// caller and leaves the previous (possibly stale-but-valid, possibly zero)
-// cache exactly as it was.
+// failed sweep never reaches here — a failed BLOCKING sweep (c.at still
+// zero, OR the cache is stale past metricsStaleServeCeiling) returns the
+// error to its caller and leaves the cache exactly as it was; a failed
+// BACKGROUND sweep (c.at set and still within the ceiling) is only logged,
+// since nobody is waiting on it and the stale cache it leaves behind is
+// still valid data, just not fresher.
+//
+// No separate failure backoff sits on top of the ceiling: a sweep that keeps
+// failing never advances c.at, so the cache's age crosses
+// metricsStaleServeCeiling on its own within a couple of minutes regardless
+// of how long an outage lasts, and every caller after that lands back on the
+// blocking path where the failure is visible again — see
+// metricsStaleServeCeiling's own comment.
 //
 // mu guards the fields and is deliberately NOT held across the sweep's bucket
 // IO; sweeping/done are what serialise the IO instead, so that a cold sweep
 // delays only the callers that actually need its result rather than every
-// caller that touches the cache. sweeping is true while one goroutine is out
-// at the bucket, and done is the channel it closes when it comes back.
+// caller that touches the cache. sweeping is true while one goroutine (either
+// a blocking caller's own, or the detached refresh goroutine LoadMetrics
+// launches for stale-while-revalidate) is out at the bucket, and done is the
+// channel it closes when it comes back — the SAME channel and flag serve
+// both shapes of sweep, so a caller arriving mid-refresh, whichever kind
+// started it, coalesces onto it rather than starting a second one.
 type metricsCache struct {
 	mu       sync.Mutex
 	at       time.Time
@@ -128,36 +195,95 @@ type metricsCache struct {
 
 // LoadMetrics reads every box under metrics/boxes/, the raw chunks of the
 // last 48 hours (missing hours skipped silently), and alerts/boxes/*.json,
-// caching the result in-process for 60s so concurrent callers — the
-// dashboard page and every owner's app-metrics page — share one sweep.
+// caching the result in-process so concurrent callers — the dashboard page
+// and every owner's app-metrics page — usually share one sweep.
 //
-// Two properties matter beyond the cache itself, both learned from the shape
-// this replaced (mutex held across the whole sweep, on the request's own
-// context):
+// Three cache states:
+//
+//   - FRESH (c.at within metricsCacheTTL): the cached answer, immediately,
+//     no bucket touched at all.
+//   - STALE-WITHIN-CEILING (c.at is set, older than metricsCacheTTL, but no
+//     older than metricsStaleServeCeiling): the cached answer is STILL
+//     returned immediately — stale-while-revalidate — and, if no sweep is
+//     already in flight, a fresh one is kicked off on a detached goroutine
+//     (startBackgroundSweep) for the NEXT caller to benefit from. This is
+//     the fix for the sweep's own cost: sweepBox's 48 hourly GETs for a
+//     single box were measured at ~2.5s run sequentially, and that cost
+//     used to land inline on whichever request's bad luck it was to arrive
+//     right after a cache expiry — the dashboard page and every tenant's
+//     app page alike.
+//   - COLD (c.at is zero — nothing has ever swept successfully) or STALE
+//     PAST THE CEILING (c.at is set but older than
+//     metricsStaleServeCeiling — nothing has kept the cache warm for a
+//     while, e.g. a quiet console between requests, or every sweep since
+//     has been failing): the ORIGINAL blocking behaviour. There is either no
+//     servable stale answer (COLD) or the one that exists is too old to
+//     hand out one more time (STALE-PAST-CEILING) — either way this caller
+//     (or whichever caller's sweep is already in flight) waits for a real
+//     sweep and gets ITS error if the sweep fails. The ceiling is what keeps
+//     a persistent bucket outage visible: without it, stale-while-revalidate
+//     alone would let LoadMetrics return stale data with a nil error
+//     forever regardless of how long the store stays down, because a
+//     background sweep's failure is only logged (see startBackgroundSweep)
+//     — crossing the ceiling forces the next caller back onto the path that
+//     actually surfaces the error. Blocking here now costs on the order of
+//     a second for a fleet this size rather than the several seconds it
+//     cost before sweepBox parallelised its GETs, which is what makes
+//     paying that cost here — instead of serving indefinitely-stale data —
+//     an acceptable trade.
+//
+// Two properties matter beyond the cache states themselves, both learned
+// from the shape this replaced (mutex held across the whole sweep, on the
+// request's own context):
 //
 //   - The cache mutex is never held across bucket IO. Only the goroutine that
 //     actually sweeps is slow; everyone else either takes the cached answer
-//     immediately or waits on the in-flight sweep's channel, and neither
-//     blocks a caller whose cache is fresh. handleApp calls this on every
-//     tenant's app page, so a cold sweep must not become a queue every page
-//     on the console stands in.
-//   - The sweep runs on its own context — context.WithoutCancel of the
-//     caller's, plus metricsSweepTimeout — never the request's. A request
-//     cancelled mid-sweep (a reload, a navigate-away) would otherwise abort
-//     the shared sweep AND, since a failed sweep is never cached, leave the
-//     next request to start from scratch: reload impatiently enough and the
-//     cache never populates at all. The caller's own context still governs
-//     WAITING (a cancelled waiter gives up rather than hanging), it just no
-//     longer governs the sweep.
+//     immediately or waits on the in-flight sweep's channel (only the
+//     blocking case waits at all), and neither blocks a caller whose cache
+//     is fresh or stale-but-servable. handleApp calls this on every tenant's
+//     app page, so a cold sweep must not become a queue every page on the
+//     console stands in.
+//   - Every sweep — blocking or background — runs on a context detached from
+//     any particular caller's: context.WithoutCancel of whatever was handed
+//     in (context.Background() for the background case, since there is no
+//     caller to derive from), plus metricsSweepTimeout. A request cancelled
+//     mid-sweep (a reload, a navigate-away) would otherwise abort a sweep
+//     other callers are waiting on AND, since a failed blocking sweep is
+//     never cached, leave the next request to start from scratch: reload
+//     impatiently enough and the cache never populates at all. The caller's
+//     own context still governs WAITING in the blocking case (a cancelled
+//     waiter gives up rather than hanging), it just never governs the sweep
+//     itself.
 func (s *Server) LoadMetrics(ctx context.Context) ([]BoxMetricsView, []AlertRow, error) {
 	c := &s.metricsCache
 	for {
 		c.mu.Lock()
 		if !c.at.IsZero() && time.Since(c.at) < metricsCacheTTL {
+			// FRESH.
 			boxes, alerts := c.boxes, c.alerts
 			c.mu.Unlock()
 			return boxes, alerts, nil
 		}
+		if !c.at.IsZero() && time.Since(c.at) <= metricsStaleServeCeiling {
+			// STALE-WITHIN-CEILING: hand back what we have right now — it
+			// is still a real sweep's result, just older than
+			// metricsCacheTTL — and let a refresh happen off to the side
+			// rather than making this caller pay for it. If one is already
+			// running (background OR, in principle, another blocking
+			// caller's), don't start a second; this caller just doesn't
+			// wait for it either way.
+			boxes, alerts := c.boxes, c.alerts
+			if !c.sweeping {
+				s.startBackgroundSweep(c)
+			}
+			c.mu.Unlock()
+			return boxes, alerts, nil
+		}
+		// COLD, or STALE-PAST-THE-CEILING: no servable stale answer exists
+		// (COLD) or the one that does is too old to hand out again
+		// (past metricsStaleServeCeiling) — this caller must wait for real
+		// data and see its error if the sweep fails, exactly as the
+		// original blocking behaviour did.
 		if c.sweeping {
 			// Someone is already at the bucket: wait for their result
 			// rather than duplicating the sweep, then re-check (their
@@ -209,6 +335,59 @@ func (s *Server) LoadMetrics(ctx context.Context) ([]BoxMetricsView, []AlertRow,
 		}
 		return boxes, alerts, nil
 	}
+}
+
+// startBackgroundSweep launches sweepAll on its own goroutine to refresh a
+// cache that has swept successfully at least once and is still within
+// metricsStaleServeCeiling, without making any caller wait on it — see
+// LoadMetrics's STALE-WITHIN-CEILING case. "Swept successfully at least
+// once" is exactly c.at being set: an empty-bucket console (c.at set,
+// c.boxes nil) takes this path just like a populated one, since nil boxes
+// is itself a complete, valid swept result, not an absent one. Must be
+// called with c.mu held: it sets c.sweeping and installs c.done itself, the
+// very same fields the blocking path uses, so a caller arriving while this
+// is in flight (whether via the STALE-WITHIN-CEILING branch or the blocking
+// one) coalesces onto it instead of starting a second sweep. sweepAll is
+// handed context.Background() rather than any request's
+// context because there IS no request behind this goroutine — it already
+// detaches internally via context.WithoutCancel and bounds itself with
+// metricsSweepTimeout, so Background() costs nothing extra.
+//
+// Unlike the blocking path, this goroutine has no net/http per-connection
+// recover sitting above it — an unrecovered panic here would take the whole
+// process down, not just one request — so it recovers explicitly. A failed
+// or panicked background sweep is only logged: no caller is waiting on its
+// error, and the stale cache it leaves untouched is still valid data.
+func (s *Server) startBackgroundSweep(c *metricsCache) {
+	c.sweeping = true
+	c.done = make(chan struct{})
+	done := c.done
+	go func() {
+		var (
+			boxes  []BoxMetricsView
+			alerts []AlertRow
+			err    = errors.New("console: background metrics sweep did not complete")
+		)
+		defer func() {
+			rec := recover()
+			c.mu.Lock()
+			if err == nil {
+				c.at = time.Now()
+				c.boxes = boxes
+				c.alerts = alerts
+			}
+			c.sweeping = false
+			close(done)
+			c.mu.Unlock()
+			switch {
+			case rec != nil:
+				log.Printf("console: background metrics sweep panic, cache left at its last good sweep: %v", rec)
+			case err != nil:
+				log.Printf("console: background metrics sweep: %v", err)
+			}
+		}()
+		boxes, alerts, err = s.sweepAll(context.Background())
+	}()
 }
 
 // sweepAll is the bucket half of LoadMetrics: discovery, every box's 48h raw
@@ -501,8 +680,9 @@ type InstanceMetrics struct {
 	// is false, where it decides what the absence of readings may claim: a
 	// hibernating instance is presumed asleep, anything else is NOT — it may
 	// be serving right now from outside per-instance accounting (a bespoke
-	// unit like keymail-relay.service, or an exec child of the agent), and
-	// the template must not assert a sleep state nobody observed.
+	// unit like keymail-relay.service, or an exec child on a box whose agent
+	// has no delegated subtree yet), and the template must not assert a
+	// sleep state nobody observed.
 	Hibernate bool
 }
 
@@ -515,26 +695,33 @@ type InstanceMetrics struct {
 // was unreadable, which renders as the usual em-dash.)
 func (m InstanceMetrics) Reporting() bool { return m.Box != "" }
 
-// OwnerAppMetrics filters the cached 48h sweep down to EXACTLY the units
-// carlos-app@<host>.service for the given hosts. It returns unit-level rows
-// only — no host totals, no other units, no alert data. The allowlist is the
-// hosts slice the caller derived from the app's OWN routes; nothing else can
-// enter the view.
+// OwnerAppMetrics filters the cached 48h sweep down to EXACTLY the given
+// hosts' own per-instance readings — carlos-app@<host>.service for a
+// unit-backed tenant, carlos-exec@<host> for an exec-backed one. It returns
+// unit-level rows only — no host totals, no other units, no alert data. The
+// allowlist is the hosts slice the caller derived from the app's OWN routes;
+// nothing else can enter the view.
 //
 // Every allowlisted host gets exactly one row, in host order, whether or not
 // the sweep saw it: a host with no unit data is an UNKNOWN row (nil
 // readings, Reporting false), never zeros and never silently dropped — an
 // owner whose instance is asleep must still see it listed.
 func (s *Server) OwnerAppMetrics(ctx context.Context, hosts []string) ([]InstanceMetrics, error) {
-	// The allowlist, keyed by the one unit name each host can legally match.
+	// The allowlist, keyed by the unit names each host can legally match.
 	// Matching is exact-string on this map: a unit the caller did not ask
 	// for cannot be reached by any path below.
-	want := make(map[string]string, len(hosts))
+	want := make(map[string]string, 2*len(hosts))
 	for _, h := range hosts {
 		if h == "" {
 			continue
 		}
+		// Two legal keys per host: the systemd unit a unit-backed tenant
+		// reports under, and the delegated exec cgroup an exec-backed one
+		// does. One route, one backing — a host can't legally report under
+		// both at once; if both ever appear in a sweep, the freshest-box
+		// rule below picks deterministically, no special case.
 		want[activator.UnitName(h)] = h
+		want[activator.ExecName(h)] = h
 	}
 	if len(want) == 0 {
 		return nil, nil
@@ -578,12 +765,21 @@ func (s *Server) OwnerAppMetrics(ctx context.Context, hosts []string) ([]Instanc
 		}
 	}
 
-	rows := make([]InstanceMetrics, 0, len(want))
-	for _, host := range want {
-		if row, ok := found[host]; ok {
+	// Iterate the callers' hosts, not want's values: want now carries TWO
+	// keys per host, and "every allowlisted host gets exactly one row" is a
+	// promise about hosts, not keys. seen collapses duplicate input hosts,
+	// which the old unique-keyed map did implicitly.
+	rows := make([]InstanceMetrics, 0, len(hosts))
+	seen := make(map[string]bool, len(hosts))
+	for _, h := range hosts {
+		if h == "" || seen[h] {
+			continue
+		}
+		seen[h] = true
+		if row, ok := found[h]; ok {
 			rows = append(rows, row)
 		} else {
-			rows = append(rows, InstanceMetrics{Host: host})
+			rows = append(rows, InstanceMetrics{Host: h})
 		}
 	}
 	sort.Slice(rows, func(i, j int) bool { return rows[i].Host < rows[j].Host })

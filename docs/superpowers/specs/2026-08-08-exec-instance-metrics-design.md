@@ -1,5 +1,16 @@
 # Exec-backed instance metrics (issue #118)
 
+> **SUPERSEDED (2026-08-08, same day):** the pid-sampling this spec chose
+> shipped in PR #121 and ran live briefly, then was retired by the
+> delegated-cgroup design in
+> `2026-08-07-exec-child-accounting-design.md` (PR #91), which restores
+> this document's own option 2 — per-child cgroups — once `Delegate=`
+> landed on carlos-edge.service and made it cheap. Exec children now
+> report under honest `carlos-exec@<host>` keys with hierarchical cgroup
+> numbers; the `carlos-app@<host>.service` keys this design published
+> survive only in raw chunks for their 48h retention. Kept for the
+> problem statement and the options analysis.
+
 **Date:** 2026-08-08
 **Issue:** carlosframework/platform#118 — exec-backed instances report no
 CPU/memory: metrics sample unit cgroups only.

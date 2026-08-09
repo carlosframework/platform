@@ -89,60 +89,46 @@ func TestReadUnitRawReadsFromUnitDir(t *testing.T) {
 	}
 }
 
-// Exec children publish under the SAME carlos-app@<host>.service key the
-// console's owner allowlist matches (activator.UnitName) — that keying is
-// the whole fix for issue #118, so it's pinned here: get it wrong and the
-// readings publish fine but match nothing, silently reopening the gap.
-func TestExecInstanceReadingsKeysByUnitName(t *testing.T) {
-	cpu := int64(5_000_000)
-	got := execInstanceReadings(map[string]int{"lpay.bde.oncarlos.com": 4242}, func(pid int) unitRaw {
-		if pid != 4242 {
-			t.Fatalf("read called with pid %d, want 4242", pid)
+// TestListExecCgroupsFindsPerHostDirs pins the delegated subtree's scan:
+// carlos-exec@<host> dirs with live members come out with their names
+// VERBATIM as sample keys (deliberately not dressed up as .service units —
+// an operator who takes a dashboard row to systemctl must not be told a
+// unit exists that doesn't). The agent's own supervise leaf and foreign
+// names are invisible; so is a MEMBER-LESS dir (empty or missing
+// cgroup.procs) — a failed seed's leftover must read as absent, never as a
+// live instance at zero. An empty root — the no-delegation state — scans
+// nothing.
+func TestListExecCgroupsFindsPerHostDirs(t *testing.T) {
+	root := t.TempDir()
+	mk := func(name, procs string) string {
+		t.Helper()
+		dir := filepath.Join(root, name)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
 		}
-		return unitRaw{cpuUsec: &cpu}
-	})
-	raw, ok := got["carlos-app@lpay.bde.oncarlos.com.service"]
-	if !ok || len(got) != 1 {
-		t.Fatalf("got keys %v, want exactly carlos-app@lpay.bde.oncarlos.com.service", got)
+		if procs != "" {
+			if err := os.WriteFile(filepath.Join(dir, "cgroup.procs"), []byte(procs), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return dir
 	}
-	if raw.cpuUsec == nil || *raw.cpuUsec != cpu {
-		t.Fatalf("reading not carried through: %v", raw.cpuUsec)
-	}
+	execDir := mk("carlos-exec@keymail.dev", "1234\n")
+	mk("supervise", "1\n")
+	mk("carlos-exec@", "99\n")                 // no host — not one of ours
+	mk("random-dir", "77\n")                   // foreign name
+	mk("carlos-exec@failed.example.com", "\n") // member-less: whitespace-only procs
+	mk("carlos-exec@aborted.example.com", "")  // member-less: no procs file at all
 
-	if execInstanceReadings(nil, nil) != nil {
-		t.Fatal("no pids must be nil, not an empty map")
-	}
-}
-
-func TestMergeUnitReadings(t *testing.T) {
-	v := func(n int64) unitRaw { return unitRaw{cpuUsec: &n} }
-	deref := func(u unitRaw) int64 { return *u.cpuUsec }
-
-	// Both sources present: union, cgroup wins the collision (it accounts a
-	// whole subtree; the pid reading is one process).
-	got := mergeUnitReadings(
-		map[string]unitRaw{"carlos-edge.service": v(1), "carlos-app@both.example.com.service": v(2)},
-		map[string]unitRaw{"carlos-app@x.example.com.service": v(3), "carlos-app@both.example.com.service": v(4)},
-	)
-	if len(got) != 3 {
-		t.Fatalf("got %d keys, want 3", len(got))
-	}
-	if deref(got["carlos-app@both.example.com.service"]) != 2 {
-		t.Fatal("collision must keep the cgroup reading")
-	}
-	if deref(got["carlos-edge.service"]) != 1 || deref(got["carlos-app@x.example.com.service"]) != 3 {
-		t.Fatal("non-colliding readings must survive from both sides")
-	}
-
-	// A failed cgroup walk (nil) with live exec children still reports them.
-	got = mergeUnitReadings(nil, map[string]unitRaw{"carlos-app@x.example.com.service": v(3)})
+	got := listExecCgroups(root)
 	if len(got) != 1 {
-		t.Fatalf("nil cgroup side: got %v, want the exec reading alone", got)
+		t.Fatalf("discovered %d cgroups, want 1: %+v", len(got), got)
+	}
+	if got[0].name != "carlos-exec@keymail.dev" || got[0].dir != execDir {
+		t.Fatalf("got %+v, want name carlos-exec@keymail.dev dir %s", got[0], execDir)
 	}
 
-	// No exec children: the cgroup map passes through untouched — including
-	// nil staying nil ("no readings", not an empty set of them).
-	if mergeUnitReadings(nil, nil) != nil {
-		t.Fatal("both-nil must stay nil")
+	if out := listExecCgroups(""); out != nil {
+		t.Fatalf("empty root must scan nothing, got %+v", out)
 	}
 }

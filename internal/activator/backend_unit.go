@@ -56,6 +56,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/carlosframework/platform/internal/cgroup"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 )
@@ -64,6 +65,13 @@ import (
 // carlos-app@<host>.service, the same instance name the adopt pass
 // try-restarts for non-hibernating tenants.
 func UnitName(host string) string { return "carlos-app@" + host + ".service" }
+
+// ExecName is the metrics sample key for an exec-backed tenant's children —
+// the delegated cgroup directory the activator spawns them into. Defined by
+// internal/cgroup (which creates the directories); surfaced here next to
+// UnitName so the console learns both of a host's legal metric keys from
+// the same place.
+func ExecName(host string) string { return cgroup.ExecName(host) }
 
 // UnitBackend is the Backend for routes with Backing == registry.BackingUnit.
 type UnitBackend struct {
