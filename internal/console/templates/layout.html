@@ -9,7 +9,7 @@
     --bg: #ffffff; --ink: #201d29; --muted: #6f6480;
     --accent: #5b3e96; --accent-strong: #4c3380;
     --accent-soft: rgba(91, 62, 150, 0.09);
-    --rule: #eae7f0; --bad: #b3403a; --warn: #a6790f;
+    --rule: #eae7f0; --bad: #b3403a; --warn: #a6790f; --good: #2f7a4f;
     --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
     --sans: ui-sans-serif, system-ui, -apple-system, sans-serif;
   }
@@ -18,7 +18,7 @@
       --bg: #16141c; --ink: #f0eef6; --muted: #a99ebd;
       --accent: #b394f2; --accent-strong: #c9b2f7;
       --accent-soft: rgba(179, 148, 242, 0.12);
-      --rule: #2c2836; --bad: #e07b76; --warn: #d9a94a;
+      --rule: #2c2836; --bad: #e07b76; --warn: #d9a94a; --good: #5fae7f;
     }
   }
   * { margin: 0; padding: 0; box-sizing: border-box; }
@@ -177,6 +177,14 @@
      like .chip-canary but in a neutral tone: it sits on every route, not
      just the ones worth a second look. */
   .chip-env { border: 1px solid var(--rule); color: var(--muted); }
+  /* Health verdict chips. "attention" is the one filled variant here — the
+     row a reader must not skim past — in the warn tone, not .chip-prod's
+     red: a silent instance is a problem, not the unreviewed-build outage.
+     ok/notdeployed/unknown are bordered facts. */
+  .chip-health-ok { border: 1px solid var(--good); color: var(--good); }
+  .chip-health-attention { background: var(--warn, #a6790f); color: var(--bg); }
+  .chip-health-notdeployed { border: 1px solid var(--rule); color: var(--muted); }
+  .chip-health-unknown { border: 1px solid var(--warn, #a6790f); color: var(--warn, #a6790f); }
   .chip .icon { vertical-align: -0.1em; margin-right: 0.2em; }
   .chip-up { background: var(--accent-soft); color: #2f7a4f; }
   .chip-down { background: var(--accent-soft); color: var(--bad); }
@@ -268,6 +276,9 @@
   }
   .pagehead h1 { margin: 0 0 0.35rem; }
   .pagehead .lede { margin: 0; font-size: 1.05rem; }
+  /* Progressive-reveal sections: a page leads with the summary strip, and
+     the deeper tables/ladder sit behind an opt-in disclosure. */
+  .reveal > summary { font-size: 1.1rem; font-weight: 600; cursor: pointer; }
   /* App tab bar (Heroku-style), and the account nav's active marker.
      aria-current carries the state; the accent underline draws it. */
   .tabs {

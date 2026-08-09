@@ -88,8 +88,8 @@ offers the final console-record step.</p>
 <a href="{{.Nav}}/trash">trash</a>: hosts stop serving it on their next pass
 (custom domains included), and it is restorable for
 {{trashCooloffDays}} days before the platform destroys its releases for
-good.{{if .Detail.Production.On}} It is flagged production right now, which
-refuses deletion — turn the supply-chain bake off first.{{end}}</p>
+good.{{if .Detail.Production.On}} It is marked as production right now, which
+blocks deletion — turn the safety delay off on the Versions tab first.{{end}}</p>
 <form method="post" action="{{.Base}}/apps/{{.Detail.App}}/delete" class="settings-row">
   <input type="hidden" name="csrf" value="{{.CSRF}}">
   <label class="visually-hidden" for="delete-confirm">Type the app's name to confirm</label>

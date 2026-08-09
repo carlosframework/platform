@@ -117,10 +117,10 @@ type LadderStep struct {
 // gates are spec §3's gate table, in the words a person reading the page
 // needs rather than the words the table uses.
 var gates = map[string]string{
-	release.RungCanary: "No gate — a canary is proven before it is a candidate, and may be wired to anything, including production.",
-	release.RungEdge:   "Merged to main. Nothing is promoted onto edge.",
-	release.RungBeta:   "Sign-off by an account member, recorded.",
-	release.RungStable: "Sign-off by an account owner with a passkey, recorded, after the bake window.",
+	release.RungCanary: "No sign-off needed — a test version can be pointed at anything you choose, including production.",
+	release.RungEdge:   "Builds land here when they merge to main — nothing is promoted onto edge.",
+	release.RungBeta:   "Any account member can promote here; it's recorded.",
+	release.RungStable: "An account owner promotes here with their passkey, after the safety delay.",
 }
 
 // assembleLadder folds an app's channels and routes into the four rungs.
@@ -170,7 +170,7 @@ func assembleLadder(channels []ChannelView, routes []RouteView, now time.Time) [
 		}
 		entries[rung] = append(entries[rung], LadderChannel{
 			Channel: ch, Routes: rts,
-			Err: "nothing is published on this channel — these hosts are following a pointer that does not exist",
+			Err: "nothing has been published here yet — these machines are waiting for a version",
 		})
 	}
 	out := make([]LadderRung, 0, 4)
@@ -213,6 +213,32 @@ func stepUp(from, to string, chans []LadderChannel) *LadderStep {
 	return s
 }
 
+// apexHost picks the app's primary host — fewest labels, then shortest,
+// then alphabetical — the same "which host is the apex" answer
+// prodWiredCanaryHosts uses. "" when there are no named routes.
+func apexHost(routes []RouteView) string {
+	apex := ""
+	better := func(a, b string) bool {
+		la, lb := strings.Count(a, "."), strings.Count(b, ".")
+		if la != lb {
+			return la < lb
+		}
+		if len(a) != len(b) {
+			return len(a) < len(b)
+		}
+		return a < b
+	}
+	for _, rt := range routes {
+		if rt.Host == "" {
+			continue
+		}
+		if apex == "" || better(rt.Host, apex) {
+			apex = rt.Host
+		}
+	}
+	return apex
+}
+
 // prodWiredCanaryHosts is spec §4a's honest definition of "prod-wired",
 // replacing the apex-host guess this function used before named
 // environments existed (2026-08-02-pipelines-design.md §4a, last
@@ -248,25 +274,7 @@ func prodWiredCanaryHosts(routes []RouteView) map[string]bool {
 			stableEnvs[rt.Environment] = true
 		}
 	}
-	apex := ""
-	better := func(a, b string) bool {
-		la, lb := strings.Count(a, "."), strings.Count(b, ".")
-		if la != lb {
-			return la < lb
-		}
-		if len(a) != len(b) {
-			return len(a) < len(b)
-		}
-		return a < b
-	}
-	for _, rt := range routes {
-		if rt.Host == "" {
-			continue
-		}
-		if apex == "" || better(rt.Host, apex) {
-			apex = rt.Host
-		}
-	}
+	apex := apexHost(routes)
 	out := map[string]bool{}
 	for _, rt := range routes {
 		rung, ok := release.Rung(rt.Channel)

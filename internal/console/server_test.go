@@ -223,7 +223,10 @@ func TestConsoleE2E(t *testing.T) {
 
 	// First view: kass listed (and only kass), with the account-created flash.
 	_, _, body := get(t, c, fx.u("/"))
-	for _, want := range []string{"Account created", "paul@keymail.dev", "kass", "v1", "canary/x v2"} {
+	// The account home list shows the app, its apex host, a health verdict
+	// and the live version — not per-channel names/versions (that detail
+	// moved to the app's own Releases tab, asserted below).
+	for _, want := range []string{"Account created", "paul@keymail.dev", "kass", "v1", "Deployed", "1 test version"} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("/apps missing %q in:\n%s", want, body)
 		}
@@ -256,12 +259,12 @@ func TestConsoleE2E(t *testing.T) {
 		}
 	}
 
-	// Releases tab: the Channels table, with the bake approximation labeled.
+	// Releases tab: the Channels table, with the go-live estimate labeled.
 	status, _, rbody := get(t, c, fx.u("/apps/kass/releases"))
 	if status != 200 {
 		t.Fatalf("/apps/kass/releases = %d", status)
 	}
-	for _, want := range []string{"canary/x", "v2", "bakes until ~", "<td>live</td>", "approximation"} {
+	for _, want := range []string{"canary/x", "v2", "in ~", "<td>live now</td>", "estimates"} {
 		if !strings.Contains(rbody, want) {
 			t.Fatalf("/apps/kass/releases missing %q in:\n%s", want, rbody)
 		}
@@ -531,7 +534,7 @@ func TestOverviewIsALadderNotAnEverythingPage(t *testing.T) {
 			t.Fatalf("overview still renders %q", gone)
 		}
 	}
-	for _, want := range []string{`class="tiles stat-tiles"`, "Releases", "Domains", "Instances"} {
+	for _, want := range []string{`class="tiles stat-tiles"`, "Machines", "Web addresses", "Versions"} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("overview missing %q", want)
 		}
@@ -547,8 +550,8 @@ func TestReleasesTab(t *testing.T) {
 		t.Fatalf("GET releases tab = %d", status)
 	}
 	for _, want := range []string{
-		`aria-current="page">Releases</a>`,
-		"<h2>Channels</h2>", "<h2>Canaries</h2>", "<h2>Releases</h2>",
+		`aria-current="page">Versions</a>`,
+		"<h2>Channels</h2>", "<h2>Canaries</h2>", "All versions (",
 	} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("releases tab missing %q", want)
@@ -565,6 +568,92 @@ func TestReleasesTab(t *testing.T) {
 	assertNonMember404(t, fx, "/apps/kass/releases")
 }
 
+// TestReleaseSummaryStripRenders pins the Make-live strip's form (M6, final
+// review): an owner with beta ahead of stable gets a real promote form
+// (channel=stable, version=beta's), a non-owner member sees no form at all —
+// just the "Only an account owner can make it live." note, since the fixture
+// is keyed and CanPromote is true either way.
+func TestReleaseSummaryStripRenders(t *testing.T) {
+	fx := newConsoleFixture(t)
+	shipVersion(t, fx, "kass", "v3")
+	seedChannel(t, fx, "kass", "beta", "v3")
+
+	c := signInPaul(t, fx)
+	_, _, body := get(t, c, fx.u("/apps/kass/releases"))
+	// The hidden channel=stable input is unique to the make-live strip's form
+	// (the per-row promote forms elsewhere on this tab use a <select>, not a
+	// hidden "stable" input), so its presence pins that specific form.
+	if !strings.Contains(body, `<input type="hidden" name="channel" value="stable">`) {
+		t.Fatal("owner view missing the make-live promote form's channel=stable input")
+	}
+	if !strings.Contains(body, `<input type="hidden" name="version" value="v3">`) {
+		t.Fatalf("make-live form missing its version=v3 hidden input:\n%s", body)
+	}
+	if !strings.Contains(body, `<input type="hidden" name="csrf" value="`) {
+		t.Fatal("make-live form missing its csrf input")
+	}
+	if strings.Contains(body, "Only an account owner can make it live.") {
+		t.Fatal("owner view should not show the owner-only note")
+	}
+
+	if err := fx.st.AddMember(OpsAccountID, "kim@keymail.dev", RoleMember, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	fx.setUser("kim@keymail.dev")
+	member := newBrowser(t)
+	signUp(t, fx, member, "code-kim-release-strip")
+	_, _, mBody := get(t, member, fx.u("/apps/kass/releases"))
+	if strings.Contains(mBody, `<input type="hidden" name="channel" value="stable">`) {
+		t.Fatal("member view rendered the owner-only make-live form")
+	}
+	if !strings.Contains(mBody, "Only an account owner can make it live.") {
+		t.Fatal("member view missing the owner-only note")
+	}
+}
+
+// TestFirstPromoteChannelOptions (I4, final review): a fresh app has shipped
+// a release but has zero channels yet — the per-row promote select must
+// still offer the ladder rungs, so the first promotion has somewhere to go.
+func TestFirstPromoteChannelOptions(t *testing.T) {
+	fx := newConsoleFixture(t)
+	if _, err := fx.st.CreateAppIn(OpsAccountID, "freshapp", "paul@keymail.dev", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	shipVersion(t, fx, "freshapp", "v1")
+
+	c := signInPaul(t, fx)
+	_, _, body := get(t, c, fx.u("/apps/freshapp/releases"))
+	want := `<option value="edge">edge</option><option value="beta">beta</option><option value="stable">stable</option>`
+	if !strings.Contains(body, want) {
+		t.Fatalf("promote select missing the ladder-rung options in order:\n%s", body)
+	}
+	// The now-true copy this union restores: still says "ship a release, then
+	// promote it below" even though there IS a release, because the promote
+	// control the reader needs is right there in the versions table.
+	if !strings.Contains(body, "No channels yet") {
+		t.Fatal("zero-channel app missing the empty Channels-table copy")
+	}
+}
+
+// TestInstancesEmptyStateHintsStable (I2, final review): the Running tab's
+// empty state must steer a member at "give this a URL" onto stable, not
+// canary/<name> — a canary is a private test version, the wrong first door
+// for "how do I run this at all".
+func TestInstancesEmptyStateHintsStable(t *testing.T) {
+	fx := newConsoleFixture(t)
+	if _, err := fx.st.CreateAppIn(OpsAccountID, "routeless", "paul@keymail.dev", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	c := signInPaul(t, fx)
+	_, _, body := get(t, c, fx.u("/apps/routeless/instances"))
+	if !strings.Contains(body, "-channel stable") {
+		t.Fatalf("routeless app's Running empty state missing -channel stable:\n%s", body)
+	}
+	if strings.Contains(body, "canary/") {
+		t.Fatalf("routeless app's Running empty state still points at a canary channel:\n%s", body)
+	}
+}
+
 func TestInstancesTab(t *testing.T) {
 	fx := newConsoleFixture(t)
 	c := signInPaul(t, fx)
@@ -572,7 +661,7 @@ func TestInstancesTab(t *testing.T) {
 	if status != 200 {
 		t.Fatalf("GET instances tab = %d", status)
 	}
-	if !strings.Contains(body, `aria-current="page">Instances</a>`) {
+	if !strings.Contains(body, `aria-current="page">Running</a>`) {
 		t.Fatal("tab not active")
 	}
 	assertNonMember404(t, fx, "/apps/kass/instances")
@@ -914,7 +1003,7 @@ func TestCanaryFlow(t *testing.T) {
 	// the box's registry on local disk), so a dashboard must never send its
 	// reader there — the whole point of the instances API path.
 	for _, want := range []string{
-		"Created canary rc", "no bake", "canary/rc",
+		"Created canary rc", "no safety delay", "canary/rc",
 		"carlos instances enable -app kass", "carlos instances create -app kass", "-channel canary/rc",
 	} {
 		if !strings.Contains(body, want) {
@@ -1070,11 +1159,11 @@ func TestAppPageInstances(t *testing.T) {
 	fx := newConsoleFixture(t)
 	c := signInPaul(t, fx)
 
-	// Before the app reports its own internal instances: no "Inside the app"
-	// section — the tab is exactly the route-level view (which always
-	// renders its own "Instances" header, fixture routes and all).
-	if _, _, body := get(t, c, fx.u("/apps/kass/instances")); strings.Contains(body, "<h2>Inside the app</h2>") {
-		t.Fatal("\"Inside the app\" section rendered with nothing reporting")
+	// Before the app reports its own internal instances: no "Reported by the
+	// app itself" disclosure — the tab is exactly the route-level view (which
+	// always renders its own "Running" header, fixture routes and all).
+	if _, _, body := get(t, c, fx.u("/apps/kass/instances")); strings.Contains(body, "Reported by the app itself") {
+		t.Fatal("\"Reported by the app itself\" section rendered with nothing reporting")
 	}
 
 	// Kass starts reporting its three training instances.
@@ -1083,7 +1172,7 @@ func TestAppPageInstances(t *testing.T) {
 		Status: "ready", App: "kass"})
 	_, _, body := get(t, c, fx.u("/apps/kass/instances"))
 	for _, want := range []string{
-		"<h2>Instances</h2>", "<h2>Inside the app</h2>", "manages its own internal instances",
+		"<h2>Running</h2>", "Reported by the app itself", "tracks its own internal workers",
 		"riders-2026", "spring-camp", "trial-run",
 		"eu-west-1", "archived", "read-only since June",
 	} {
@@ -1204,7 +1293,7 @@ func TestPromotionsDisabledWithoutKey(t *testing.T) {
 	csrf := sessionToken(t, fx, c)
 
 	_, _, body := get(t, c, fx.u("/apps/kass"))
-	if !strings.Contains(body, "Promotions disabled: no signing key on this host.") {
+	if !strings.Contains(body, "Deploys are unavailable on this console — it has no signing key.") {
 		t.Fatal("keyless console is missing the disabled note")
 	}
 	// The Domains section is a read — keyless (read-only) mode still renders it.
@@ -1752,17 +1841,26 @@ func TestAppPageOwnerMetricsBoundary(t *testing.T) {
 		t.Fatalf("/apps/kass/instances = %d, want 200: %s", status, body)
 	}
 	// The per-host CPU/Mem readings now live as columns on the Instances
-	// table itself (no separate Resources section) — each phrase below is
-	// unique to the one fixture route it describes, so checking presence
-	// page-wide still pins it to that route.
+	// table itself (no separate Resources section) — "11%"/"1.0 KB" are
+	// unique to owned.example.com's own row, so checking presence page-wide
+	// still pins them to that route. Asleep vs Not responding is the Health
+	// column's job, not the metrics cell's, and the fixture always carries
+	// other instance-kind rows (its own bystanders), so those two words are
+	// scoped to their own row below rather than checked page-wide — a
+	// page-wide Contains would pass even if the wrong row said it.
 	for _, want := range []string{
 		"owned.example.com", "11%", "1.0 KB",
-		"asleep.example.com", "asleep — no recent readings",
-		"unmetered.example.com", "no per-instance readings",
+		"asleep.example.com", "unmetered.example.com",
 	} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("app page missing %q in:\n%s", want, body)
 		}
+	}
+	if row := instanceRow(t, body, "asleep.example.com"); !strings.Contains(row, "Asleep") {
+		t.Fatalf("asleep.example.com's own row did not read Asleep:\n%s", row)
+	}
+	if row := instanceRow(t, body, "unmetered.example.com"); !strings.Contains(row, "Not responding") || !strings.Contains(row, "no data") {
+		t.Fatalf("unmetered.example.com's own row did not read Not responding / no data:\n%s", row)
 	}
 	// The boundary: nothing about the other tenant, the host, or the box.
 	for _, forbidden := range []string{
@@ -1789,14 +1887,14 @@ func TestAppPageSurvivesMetricsFailure(t *testing.T) {
 	if status != http.StatusOK {
 		t.Fatalf("/apps/kass/instances with a broken metrics read = %d, want 200: %s", status, body)
 	}
-	if !strings.Contains(body, `aria-current="page">Instances</a>`) {
+	if !strings.Contains(body, `aria-current="page">Running</a>`) {
 		t.Fatalf("instances tab did not render its normal chrome: %s", body)
 	}
 	// Content, not just chrome: CPU/Mem readings now live as columns on the
 	// route's own row, so a failed metrics read fails closed there — the
-	// owned route still renders, with "no per-instance readings" in place
-	// of numbers, not a partially-rendered page.
-	if !strings.Contains(body, "owned.example.com") || !strings.Contains(body, "no per-instance readings") {
+	// owned route still renders, with "no data" in place of numbers, not a
+	// partially-rendered page.
+	if !strings.Contains(body, "owned.example.com") || !strings.Contains(body, "no data") {
 		t.Fatalf("instances tab did not render its route row with the metrics-failed state: %s", body)
 	}
 }
@@ -1879,15 +1977,36 @@ func TestAppPageOwnerMetricsCrossAccountAppName(t *testing.T) {
 // the same "just the per-route metrics chrome" scope, at its new address.
 func resourcesSection(t *testing.T, body string) string {
 	t.Helper()
-	i := strings.Index(body, "<h2>Instances</h2>")
+	i := strings.Index(body, "<h2>Running</h2>")
 	if i < 0 {
-		t.Fatalf("no Instances section in:\n%s", body)
+		t.Fatalf("no Running section in:\n%s", body)
 	}
 	j := strings.Index(body[i:], "</main>")
 	if j < 0 {
-		t.Fatalf("Instances section never ended:\n%s", body[i:])
+		t.Fatalf("Running section never ended:\n%s", body[i:])
 	}
 	return body[i : i+j]
+}
+
+// instanceRow returns the Running table's one <tr> naming the given host —
+// sliced from the host's own anchor through the row's closing tag. The
+// fixture always carries more than one route (its own bystanders plus
+// whatever a test adds), so a page-wide strings.Contains on a Health word
+// like "Not responding" or "Asleep" can be satisfied by SOME row without
+// pinning it to the row under test; scoping to the row is what actually
+// proves it.
+func instanceRow(t *testing.T, body, host string) string {
+	t.Helper()
+	i := strings.Index(body, host)
+	if i < 0 {
+		t.Fatalf("no row for host %q in:\n%s", host, body)
+	}
+	row := body[i:]
+	j := strings.Index(row, "</tr>")
+	if j < 0 {
+		t.Fatalf("row for host %q never closed in:\n%s", host, row)
+	}
+	return row[:j]
 }
 
 // TestAppPageOwnerMetricsStaleBoxIsNotCurrent: a box that stopped publishing
@@ -1918,8 +2037,18 @@ func TestAppPageOwnerMetricsStaleBoxIsNotCurrent(t *testing.T) {
 	if status != http.StatusOK {
 		t.Fatalf("/apps/kass/instances = %d, want 200", status)
 	}
-	if !strings.Contains(body, "asleep — no recent readings") {
-		t.Fatalf("stale box did not render as no-recent-readings:\n%s", resourcesSection(t, body))
+	// The CPU/Mem cell reads the same "no data" a hibernating instance gets
+	// (staleness is not distinguishable from any other non-reporting cause at
+	// that cell); the route isn't hibernating, so the Health column must say
+	// so plainly rather than claim Asleep. Scoped to owned.example.com's own
+	// row: the fixture also carries kass.carlosapp.dev, an instance-kind
+	// route that is never metered and never hibernating, which renders "Not
+	// responding" on every run of this page regardless of what this test
+	// does — a page-wide Contains would pass even with the wrong route
+	// hibernating.
+	row := instanceRow(t, body, "owned.example.com")
+	if !strings.Contains(row, "Not responding") || !strings.Contains(row, "no data") {
+		t.Fatalf("stale box did not render as not responding with no data:\n%s", row)
 	}
 	for _, forbidden := range []string{"23%", "2.0 KB"} {
 		if strings.Contains(body, forbidden) {
@@ -2276,6 +2405,63 @@ func TestRedirectHostsRootlessTargetStaysOnTheOrigin(t *testing.T) {
 		if loc != "https://console.example.test/" {
 			t.Errorf("target %q redirected to %q, want the origin's front door", target, loc)
 		}
+	}
+}
+
+func TestSummarizeVerdictAndURL(t *testing.T) {
+	now := time.Now()
+	v := AppView{App: "kass",
+		Routes: []RouteView{
+			{Host: "kass.bab.oncarlos.com", Account: "bab", Kind: "instance", Status: "ready"},
+			{Host: "kass.example.com", Account: "bab", Kind: "instance", Status: "ready"},
+		},
+		Channels: []ChannelView{
+			{Name: "stable", Version: "d388035", PromotedAt: now.Add(-2 * time.Hour)},
+			{Name: "canary/rc-1", Version: "aaa1111"},
+		}}
+	row := summarize(v, "bab")
+	if row.URL != "kass.example.com" {
+		t.Errorf("URL = %q, want the apex host kass.example.com", row.URL)
+	}
+	if row.Verdict != "ok" || row.VerdictLabel != "Deployed" {
+		t.Errorf("verdict = %q/%q, want ok/Deployed", row.Verdict, row.VerdictLabel)
+	}
+	if row.CanaryN != 1 {
+		t.Errorf("CanaryN = %d, want 1", row.CanaryN)
+	}
+
+	v.Routes[0].Status = "failed"
+	row = summarize(v, "bab")
+	if row.Verdict != "attention" || row.VerdictLabel != "Needs attention" {
+		t.Errorf("failed route: verdict = %q/%q, want attention/Needs attention", row.Verdict, row.VerdictLabel)
+	}
+
+	empty := summarize(AppView{App: "new"}, "bab")
+	if empty.Verdict != "notdeployed" || empty.VerdictLabel != "Not deployed yet" {
+		t.Errorf("no stable: verdict = %q/%q, want notdeployed/Not deployed yet", empty.Verdict, empty.VerdictLabel)
+	}
+
+	bad := summarize(AppView{App: "kass", Channels: []ChannelView{{Name: "stable", Err: "unreadable"}}}, "bab")
+	if bad.Verdict != "unknown" || bad.VerdictLabel != "Can't tell right now" {
+		t.Errorf("stable err: verdict = %q/%q, want unknown/Can't tell right now", bad.Verdict, bad.VerdictLabel)
+	}
+
+	// A foreign account's route must not draw this row's URL or trip its
+	// verdict — draws the tenant boundary summarize is supposed to enforce.
+	foreign := AppView{App: "kass",
+		Routes: []RouteView{
+			{Host: "kass.bab.oncarlos.com", Account: "bab", Kind: "instance", Status: "ready"},
+			{Host: "a.a", Account: "other", Kind: "instance", Status: "failed"},
+		},
+		Channels: []ChannelView{
+			{Name: "stable", Version: "d388035", PromotedAt: now.Add(-2 * time.Hour)},
+		}}
+	row = summarize(foreign, "bab")
+	if row.Verdict != "ok" || row.VerdictLabel != "Deployed" {
+		t.Errorf("foreign failed route leaked into verdict: %q/%q, want ok/Deployed", row.Verdict, row.VerdictLabel)
+	}
+	if row.URL != "kass.bab.oncarlos.com" {
+		t.Errorf("URL = %q, want the own-account host kass.bab.oncarlos.com, not the foreign apex-ier a.a", row.URL)
 	}
 }
 

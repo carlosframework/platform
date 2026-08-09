@@ -359,11 +359,11 @@ func purgeAdvice(err error, app string) string {
 		return "“" + app + "” is not in the trash, so nothing was deleted. It may have been " +
 			"restored, or already deleted, since this page was loaded."
 	case strings.Contains(err.Error(), "cannot read the production flag"):
-		return "Could not read the production flag for “" + app + "” — an unreadable flag is treated " +
-			"as production, so deleting is refused. Re-declare it with the production switch on the " +
+		return "Could not read the production setting for “" + app + "” — an unreadable flag is treated " +
+			"as production, so deleting is refused. Set it again with the production switch on the " +
 			"app page, then try again."
 	case strings.Contains(err.Error(), "flagged production"):
-		return "“" + app + "” is flagged production, so deleting is refused. Turn production off " +
+		return "“" + app + "” is marked as production, so deleting is refused. Turn production off " +
 			"first — the off-switch on the app page (account owner, passkey, and a hold on every box) " +
 			"is the only way through — then try again."
 	case strings.Contains(err.Error(), "no release public key"):

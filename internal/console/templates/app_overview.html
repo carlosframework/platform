@@ -14,42 +14,36 @@
 </p>
 {{end}}
 {{with .Overview}}
+<section class="pagehead" aria-label="App status">
+  <p><span class="chip chip-health-{{.Verdict}}">{{.VerdictLabel}}</span></p>
+  {{if .HasStable}}
+  <p>{{$.AppName}} is live{{if .PrimaryHost}} at <a href="https://{{.PrimaryHost}}">{{.PrimaryHost}}</a>{{end}} —
+     running <code>{{.LiveVersion}}</code>, published {{ago .LivePromotedAt}}{{if .LiveActor}} by {{.LiveActor}}{{end}}.</p>
+  {{else if .LiveErr}}
+  <p>We can't tell what's live right now — the record of what's live didn't read. It usually recovers on its own; check again shortly.</p>
+  {{else}}
+  <p>Nothing is live yet. Publish a first version from your terminal — the command is on the
+     <a href="{{$.Nav}}/apps/{{$.AppName}}/releases">Versions</a> tab.</p>
+  {{end}}
+</section>
 <section class="tiles stat-tiles" aria-label="Vital statistics">
-  <a class="tile" href="{{$.Nav}}/apps/{{$.AppName}}/releases">
-    <h2>Live now</h2>
-    {{if .HasStable}}
-    <p class="tile-value"><code>{{.LiveVersion}}</code></p>
-    <p class="tile-detail">on stable · promoted {{ago .LivePromotedAt}}{{if .LiveActor}} by {{.LiveActor}}{{end}}</p>
-    {{else if .LiveErr}}
-    <p class="tile-value">—</p>
-    <p class="tile-detail error">stable pointer unreadable</p>
-    {{else}}
-    <p class="tile-value">not live</p>
-    <p class="tile-detail">nothing on stable yet</p>
-    {{end}}
-  </a>
   <a class="tile" href="{{$.Nav}}/apps/{{$.AppName}}/instances">
-    <h2>Instances</h2>
+    <h2>Machines</h2>
     <p class="tile-value">{{.InstanceTotal}}</p>
-    <p class="tile-detail">{{if eq .InstanceTotal 0}}no hosts yet{{else if .MetricsUnavailable}}readings unavailable{{else}}{{.InstanceReporting}} reporting{{if .InstanceAsleep}} · {{.InstanceAsleep}} asleep{{end}}{{end}}</p>
+    <p class="tile-detail">{{if eq .InstanceTotal 0}}none yet{{else if .MetricsUnavailable}}no data right now{{else if eq .InstanceExpected 0}}served by the platform{{else}}{{.InstanceReporting}} of {{.InstanceExpected}} processes responding{{if .InstanceAsleep}} · {{.InstanceAsleep}} asleep{{end}}{{end}}</p>
   </a>
   <a class="tile" href="{{$.Nav}}/apps/{{$.AppName}}/instances">
-    <h2>CPU</h2>
-    <p class="tile-value">{{pct .CPUSum}}</p>
-    <p class="tile-detail">{{if .CPUSum}}across {{.InstanceReporting}} reporting{{else if .MetricsUnavailable}}readings unavailable{{else}}no recent readings{{end}}</p>
-  </a>
-  <a class="tile" href="{{$.Nav}}/apps/{{$.AppName}}/instances">
-    <h2>Memory</h2>
-    <p class="tile-value">{{bytesOrDash .MemSum}}</p>
-    <p class="tile-detail">{{if .MemSum}}across {{.InstanceReporting}} reporting{{else if .MetricsUnavailable}}readings unavailable{{else}}no recent readings{{end}}</p>
+    <h2>Resources</h2>
+    <p class="tile-value">{{pct .CPUSum}} · {{bytesOrDash .MemSum}}</p>
+    <p class="tile-detail">{{if .CPUSum}}CPU · memory, from the machines responding{{else if .MetricsUnavailable}}no data right now{{else}}no recent data{{end}}</p>
   </a>
   <a class="tile" href="{{$.Nav}}/apps/{{$.AppName}}/settings">
-    <h2>Domains</h2>
+    <h2>Web addresses</h2>
     <p class="tile-value">{{.DomainTotal}}</p>
-    <p class="tile-detail">{{if eq .DomainTotal 0}}the first route brings one{{else if .DomainAttention}}<span class="error">{{.DomainAttention}} need attention</span>{{else}}all pointing, TLS ready{{end}}</p>
+    <p class="tile-detail">{{if eq .DomainTotal 0}}one appears after your first deploy{{else if .DomainAttention}}<span class="error">{{.DomainAttention}} need{{if eq .DomainAttention 1}}s{{end}} attention</span>{{else}}all working{{end}}</p>
   </a>
   <a class="tile" href="{{$.Nav}}/apps/{{$.AppName}}/releases">
-    <h2>Releases</h2>
+    <h2>Versions</h2>
     <p class="tile-value">{{.ReleaseCount}}{{if .ReleasesCapped}}+{{end}}</p>
     <p class="tile-detail">{{if .LatestVersion}}latest <code>{{.LatestVersion}}</code>{{else}}nothing shipped yet{{end}}</p>
   </a>
@@ -57,13 +51,13 @@
 {{end}}
 {{with .Detail.Production}}
 {{if .Err}}
-<p class="small error">Supply-chain bake: flag unreadable ({{.Err}}) — hosts keep baking. Repair it on the <a href="{{$.Nav}}/apps/{{$.AppName}}/releases">Releases</a> page.</p>
+<p class="small error">Safety delay: this app's setting can't be read right now, so the delay stays on. Repair it on the <a href="{{$.Nav}}/apps/{{$.AppName}}/releases">Versions</a> tab.</p>
 {{else if .On}}
-<p class="small">Supply-chain bake: <strong>on</strong> — releases hold on beta and stable before hosts adopt. Managed on <a href="{{$.Nav}}/apps/{{$.AppName}}/releases">Releases</a>.</p>
+<p class="small">Safety delay: <strong>on</strong> — new versions wait before going live. Managed on <a href="{{$.Nav}}/apps/{{$.AppName}}/releases">Versions</a>.</p>
 {{else if .TurningOff}}
-<p class="small">Supply-chain bake: <strong>turning off</strong> — hosts honor it from ~{{fmtTime .EffectiveAt}}, each on its own clock.</p>
+<p class="small">Safety delay: <strong>turning off</strong> — in effect until ~{{fmtTime .EffectiveAt}}.</p>
 {{else}}
-<p class="small">Supply-chain bake: off — hosts adopt promoted releases immediately.{{if .Nudge}} {{icon "triangle-alert"}} This app looks production-wired — consider turning it on, on <a href="{{$.Nav}}/apps/{{$.AppName}}/releases">Releases</a>.{{end}}</p>
+<p class="small">Safety delay: off — new versions go live as soon as they're promoted.{{if .Nudge}} {{icon "triangle-alert"}} This app looks like it's serving real users — consider turning it on, on <a href="{{$.Nav}}/apps/{{$.AppName}}/releases">Versions</a>.{{end}}</p>
 {{end}}
 {{end}}
 {{if .Events}}
@@ -75,5 +69,5 @@
 </ul>
 <p class="small"><a href="{{.Nav}}/apps/{{.AppName}}/activity">All activity</a></p>
 {{end}}
-{{if not .CanPromote}}<p class="small">Promotions disabled: no signing key on this host.</p>{{end}}
+{{if not .CanPromote}}<p class="small">Deploys are unavailable on this console — it has no signing key.</p>{{end}}
 {{template "bottom" .}}{{end}}

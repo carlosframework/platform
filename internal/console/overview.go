@@ -36,6 +36,25 @@ type OverviewStats struct {
 	// "readings unavailable", not "zero instances reporting".
 	MetricsUnavailable bool
 
+	// InstanceExpected is how many of this account's routes are lifecycle-
+	// managed processes (kind "instance") — the only kind the metrics sweep
+	// can ever hear from. Static and service routes are served without a
+	// tenant process, so they are never "silent": expecting a reading from
+	// them would flag every static site as unhealthy forever.
+	InstanceExpected int
+
+	// Verdict is the dashboard's one-word answer to "is this app healthy",
+	// computed here so templates render it as a fact. Verdict is the CSS
+	// suffix ("ok", "attention", "notdeployed", "unknown"); VerdictLabel the
+	// words. The rule errs toward "can't tell" over a guessed "all good" —
+	// same honesty contract as the em-dash.
+	Verdict      string
+	VerdictLabel string
+
+	// PrimaryHost is the apex host, for the headline's "live at" link; empty
+	// when no routes.
+	PrimaryHost string
+
 	// Current resource use summed across every reporting instance. Nil when
 	// nothing reports — the tiles render the em-dash, never zeros.
 	CPUSum *float64
@@ -102,10 +121,13 @@ func assembleOverview(view *AppView, acct string, metrics []InstanceMetrics, ver
 			continue
 		}
 		st.InstanceTotal++
-		if reporting[rt.Host] {
-			st.InstanceReporting++
-		} else if rt.Hibernate {
-			st.InstanceAsleep++
+		if rt.Kind == "instance" {
+			st.InstanceExpected++
+			if reporting[rt.Host] {
+				st.InstanceReporting++
+			} else if rt.Hibernate {
+				st.InstanceAsleep++
+			}
 		}
 	}
 	// Routes and Domains are parallel slices — Assemble appends one of each
@@ -130,7 +152,38 @@ func assembleOverview(view *AppView, acct string, metrics []InstanceMetrics, ver
 	if len(versions) > 0 {
 		st.LatestVersion = versions[0].Version
 	}
+	st.Verdict, st.VerdictLabel = healthVerdict(st)
+	var mine []RouteView
+	for _, rt := range view.Routes {
+		if rt.Account == acct {
+			mine = append(mine, rt)
+		}
+	}
+	st.PrimaryHost = apexHost(mine)
 	return st
+}
+
+// healthVerdict folds the dashboard's numbers into one word. Order matters:
+// an unreadable stable pointer means we don't know what's live, which
+// outranks everything; an app never promoted isn't unhealthy, it's not
+// deployed; and a failed sweep with real instances is "can't tell", never
+// "all good" — a verdict this page can't back is the lie the old Status
+// column told.
+func healthVerdict(st OverviewStats) (string, string) {
+	switch {
+	case st.LiveErr != "":
+		return "unknown", "Can't tell right now"
+	case !st.HasStable:
+		return "notdeployed", "Not deployed yet"
+	case st.DomainAttention > 0:
+		return "attention", "Needs attention"
+	case st.MetricsUnavailable && st.InstanceExpected > 0:
+		return "unknown", "Can't tell right now"
+	case st.InstanceReporting+st.InstanceAsleep < st.InstanceExpected:
+		return "attention", "Needs attention"
+	default:
+		return "ok", "All good"
+	}
 }
 
 // domainNeedsAttention is the dashboard's one-bit read of a Domains row:
@@ -158,6 +211,10 @@ type InstanceRow struct {
 	Status    string // registry status; "" means ready
 	Hibernate bool
 	Metrics   InstanceMetrics // zero-valued (Reporting false) when unswept
+
+	// HealthWord is the Status enum + hibernate + reporting folded into one
+	// plain word — the column's whole job.
+	HealthWord string
 }
 
 // assembleInstanceRows joins the app's routes with the sweep's readings, in
@@ -179,14 +236,41 @@ func assembleInstanceRows(view *AppView, acct *Account, metrics []InstanceMetric
 			status = "ready" // registry contract: empty status means ready
 		}
 		rows = append(rows, InstanceRow{
-			Host:      rt.Host,
-			Channel:   rt.Channel,
-			Version:   rt.Version,
-			Kind:      rt.Kind,
-			Status:    status,
-			Hibernate: rt.Hibernate,
-			Metrics:   byHost[rt.Host],
+			Host:       rt.Host,
+			Channel:    rt.Channel,
+			Version:    rt.Version,
+			Kind:       rt.Kind,
+			Status:     status,
+			Hibernate:  rt.Hibernate,
+			Metrics:    byHost[rt.Host],
+			HealthWord: healthWord(rt.Kind, status, rt.Hibernate, byHost[rt.Host].Reporting()),
 		})
 	}
 	return rows
+}
+
+// healthWord folds provisioning state, hibernation and liveness into the one
+// word the table shows. Provisioning words win while provisioning is real
+// (a cert mid-issue IS the situation); once the platform says ready, the
+// question becomes "is the process alive", which only instance-kind routes
+// can answer — static and service routes are served without a tenant
+// process, so ready means Serving, full stop.
+func healthWord(kind, status string, hibernate, reporting bool) string {
+	switch status {
+	case "pending", "creating", "starting", "issuing":
+		return "Setting up"
+	case "failed":
+		return "Failed"
+	}
+	if kind != "instance" {
+		return "Serving"
+	}
+	switch {
+	case reporting:
+		return "Running"
+	case hibernate:
+		return "Asleep"
+	default:
+		return "Not responding"
+	}
 }

@@ -423,7 +423,7 @@ func TestAppDeleteRefusesAProductionApp(t *testing.T) {
 	if status != http.StatusSeeOther || loc != fx.path("/apps/kass/settings") {
 		t.Fatalf("delete of a production app = %d -> %q:\n%s", status, loc, body)
 	}
-	if _, _, page := get(t, c, fx.ts.URL+loc); !strings.Contains(page, "is flagged production, so deleting is refused") {
+	if _, _, page := get(t, c, fx.ts.URL+loc); !strings.Contains(page, "is marked as production, so deleting is refused") {
 		t.Fatalf("no production refusal flash:\n%s", page)
 	}
 	if tomb := appTombstone(t, fx, "kass"); tomb != nil {

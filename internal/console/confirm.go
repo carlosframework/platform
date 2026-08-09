@@ -134,12 +134,12 @@ func (s *Server) confirmPromote(w http.ResponseWriter, r *http.Request, addr, ra
 	flag, ferr := release.GetProduction(ctx, s.cfg.Releases, s.cfg.ReleasePub, acct.Sqid, app)
 	baking := ferr != nil || (flag != nil && flag.Production)
 	if hold := release.HoldFor(release.DefaultHolds, channel); hold > 0 && baking {
-		cv.Lines = append(cv.Lines, "This app bakes: each host holds "+version+" for "+holdText(hold)+" on "+channel+" before adopting it.")
+		cv.Lines = append(cv.Lines, "This app has the safety delay on: each machine waits "+holdText(hold)+" on "+channel+" before running "+version+".")
 	}
 	if stable && ferr == nil && !baking {
 		cv.CheckboxName = "enable_bake"
 		cv.CheckboxChecked = true
-		cv.CheckboxLabel = "This app is in production — enable the supply-chain bake (recommended)"
+		cv.CheckboxLabel = "This app is live for real users — keep new versions on the safety delay (recommended)"
 	}
 	if stable {
 		cv.Note = "You'll confirm it's really you with your passkey."
@@ -157,7 +157,7 @@ func (s *Server) confirmRollback(w http.ResponseWriter, r *http.Request, addr, r
 			channel + " serves " + cur + " now.",
 			"Rolling back re-points it to " + target + ", the version before this one.",
 		},
-		Note:   "Rollback never bakes — hosts adopt on their next pass.",
+		Note:   "Rollbacks skip the safety delay — machines pick it up within a couple of minutes.",
 		Action: "/a/" + url.PathEscape(acct.Sqid) + "/apps/" + url.PathEscape(app) + "/rollback",
 		// target pins what the card promised: the confirmed POST refuses if
 		// the channel's history has moved on since this was rendered.
@@ -178,27 +178,27 @@ func (s *Server) confirmFastTrack(w http.ResponseWriter, r *http.Request, addr, 
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
 	cv := &ConfirmView{
-		Title:  "Fast-track " + channel + "?",
-		Warn:   "The bake window is the supply-chain guard — waiving it ships a build that hasn't finished proving itself.",
-		Note:   "You'll confirm it's really you with your passkey. The pointer wears the fast-track badge permanently.",
+		Title:  "Skip the safety delay on " + channel + "?",
+		Warn:   "The safety delay is the window where a new build proves itself — skipping it puts an unproven build in front of users.",
+		Note:   "You'll confirm it's really you with your passkey. The version keeps a permanent 'delay skipped' badge.",
 		Action: "/a/" + url.PathEscape(acct.Sqid) + "/apps/" + url.PathEscape(app) + "/fasttrack",
 		Fields: [][2]string{
 			{"csrf", raw}, {"channel", channel},
 		},
-		Button: "Fast-track",
+		Button: "Skip the delay",
 		Danger: true,
 	}
 	if cur, err := release.Channel(ctx, s.cfg.Releases, s.cfg.ReleasePub, acct.Sqid, app, channel); err == nil {
-		cv.Title = "Fast-track " + cur.Version + " on " + channel + "?"
+		cv.Title = "Skip the safety delay for " + cur.Version + " on " + channel + "?"
 		cv.Lines = append(cv.Lines,
-			channel+" holds "+cur.Version+", promoted "+ago(cur.PromotedAt)+", still in its bake window.",
-			"Fast-tracking waives the rest of the window: hosts adopt "+cur.Version+" on their next pass.")
-		cv.Button = "Fast-track " + cur.Version
+			channel+" holds "+cur.Version+", promoted "+ago(cur.PromotedAt)+", still in its safety delay.",
+			"Skipping waives the rest of it: machines run "+cur.Version+" within a couple of minutes.")
+		cv.Button = "Skip the delay for " + cur.Version
 		// Pin the version the card names — the waiver must not land on a
 		// build promoted after this was rendered.
 		cv.Fields = append(cv.Fields, [2]string{"version", cur.Version})
 	} else {
-		cv.Lines = append(cv.Lines, "Waives the rest of "+channel+"'s bake window: hosts adopt its current version on their next pass.")
+		cv.Lines = append(cv.Lines, "Waives the rest of "+channel+"'s safety delay: machines run its current version within a couple of minutes.")
 	}
 	s.renderConfirm(w, r, addr, raw, acct, role, app, cv)
 }

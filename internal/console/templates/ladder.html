@@ -1,33 +1,33 @@
 {{define "ladder"}}
-<h2>Ladder</h2>
-<p class="small">The same build climbs canary → edge → beta → stable; a
-promotion moves a signed pointer, and hosts follow their channel.</p>
+<h2>The ladder</h2>
+<p class="small">Every version climbs the same steps — canary (test) → edge → beta → stable (live).
+Promoting moves it one step up; the machines following that step pick it up.</p>
 {{with .Detail.Production}}
 <div class="bake">
   {{if .Err}}
-  <p class="small error">Supply-chain bake: flag unreadable: {{.Err}} — hosts keep baking.
+  <p class="small error">Safety delay: this app's setting can't be read right now, so the delay stays on.
     {{if $.CanPromote}}
     <form method="post" action="{{$.Base}}/apps/{{$.Detail.App}}/production" class="inline">
       <input type="hidden" name="csrf" value="{{$.CSRF}}">
       <input type="hidden" name="production" value="on">
-      <button type="submit" class="linkish">Re-declare production</button>
+      <button type="submit" class="linkish">Set it again</button>
     </form>
     — writes a fresh signed flag over the unreadable one.
     {{end}}
   </p>
   {{else if .On}}
-  <p class="small">Supply-chain bake: <strong>on</strong> — beta holds 24h, stable 72h, on each host's own clock.
+  <p class="small">Safety delay: <strong>on</strong> — new versions wait ~24h on beta and ~72h on live before machines pick them up.
     {{if and $.CanPromote $.IsOwner}}
     <form method="post" action="{{$.Base}}/apps/{{$.Detail.App}}/production" class="inline">
       <input type="hidden" name="csrf" value="{{$.CSRF}}">
       <input type="hidden" name="production" value="off">
       <button type="submit" class="linkish">Turn off</button>
     </form>
-    <span title="Turning off confirms with your passkey; each host honors it after the stable window (~72h) on its own clock.">— passkey; honored after ~72h</span>
+    <span class="small">Turning it off asks for your passkey and takes effect after ~72h.</span>
     {{end}}
   </p>
   {{else if .TurningOff}}
-  <p class="small">Supply-chain bake: <strong>turning off</strong> — hosts honor it from ~{{fmtTime .EffectiveAt}}.
+  <p class="small">Safety delay: <strong>turning off</strong> — in effect until ~{{fmtTime .EffectiveAt}}.
     {{if $.CanPromote}}
     <form method="post" action="{{$.Base}}/apps/{{$.Detail.App}}/production" class="inline">
       <input type="hidden" name="csrf" value="{{$.CSRF}}">
@@ -37,7 +37,7 @@ promotion moves a signed pointer, and hosts follow their channel.</p>
     {{end}}
   </p>
   {{else}}
-  <p class="small">Supply-chain bake: off — hosts adopt promoted releases immediately.
+  <p class="small">Safety delay: off — new versions go live as soon as they're promoted.
     {{if $.CanPromote}}
     <form method="post" action="{{$.Base}}/apps/{{$.Detail.App}}/production" class="inline">
       <input type="hidden" name="csrf" value="{{$.CSRF}}">
@@ -48,7 +48,7 @@ promotion moves a signed pointer, and hosts follow their channel.</p>
   </p>
   {{end}}
   {{if .Nudge}}
-  <p class="small nudge">{{icon "triangle-alert"}} This app looks production-wired but adopts releases immediately — consider enabling the supply-chain bake.</p>
+  <p class="small nudge">{{icon "triangle-alert"}} This app looks like it's serving real users but new versions go live immediately — consider turning the safety delay on.</p>
   {{end}}
 </div>
 {{end}}
@@ -64,15 +64,15 @@ promotion moves a signed pointer, and hosts follow their channel.</p>
         {{else}}
         <p><code>{{.Channel}}</code> holds <code>{{.Version}}</code>
           <span class="small" title="{{fmtTime .PromotedAt}}">promoted {{ago .PromotedAt}}{{if .Actor}} by {{.Actor}}{{end}}</span>
-          {{if .Hotfix}}<span class="chip chip-stale">{{icon "zap"}} hotfix — ladder bypassed</span>{{end}}
-          {{if .FastTrack}}<span class="chip chip-stale">{{icon "fast-forward"}} fast-tracked</span>{{end}}</p>
+          {{if .Hotfix}}<span class="chip chip-stale">{{icon "zap"}} published directly — skipped the pipeline</span>{{end}}
+          {{if .FastTrack}}<span class="chip chip-stale">{{icon "fast-forward"}} delay skipped</span>{{end}}</p>
         {{if and (not .BakedUntil.IsZero) $.CanPromote $.IsOwner}}
         <form method="post" action="{{$.Base}}/apps/{{$.Detail.App}}/fasttrack" class="inline">
           <input type="hidden" name="csrf" value="{{$.CSRF}}">
           <input type="hidden" name="channel" value="{{.Channel}}">
-          <button type="submit" class="btn-sm">Fast-track {{.Version}}</button>
+          <button type="submit" class="btn-sm btn-danger">Skip the delay for {{.Version}}</button>
         </form>
-        <span class="small">baking until ~{{fmtTime .BakedUntil}}</span>
+        <span class="small">goes live {{until .BakedUntil}}</span>
         {{end}}
         {{end}}
         {{if .Routes}}
@@ -88,7 +88,7 @@ promotion moves a signed pointer, and hosts follow their channel.</p>
           {{end}}
         </ul>
         {{else}}
-        <p class="small">No host follows this channel.</p>
+        <p class="small">No machine follows this channel.</p>
         {{end}}
       </div>
       {{end}}
@@ -109,7 +109,7 @@ promotion moves a signed pointer, and hosts follow their channel.</p>
       {{else if .Up.Note}}
       <span class="small">{{.Up.Note}}</span>
       {{else}}
-      <span class="small">Promoting to {{.Up.To}} is the account owner's to do.</span>
+      <span class="small">Only an account owner can promote to {{.Up.To}}.</span>
       {{end}}
     </div>
     {{end}}
