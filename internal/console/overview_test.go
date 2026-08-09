@@ -315,3 +315,42 @@ func TestOverviewInstancesPageRendersTable(t *testing.T) {
 		t.Fatalf("the app's routes are not listed in the table:\n%s", body)
 	}
 }
+
+func TestOverviewVerdict(t *testing.T) {
+	cases := []struct {
+		name    string
+		st      OverviewStats
+		verdict string
+		label   string
+	}{
+		{"all good", OverviewStats{HasStable: true, InstanceExpected: 2, InstanceReporting: 2}, "ok", "All good"},
+		{"asleep counts as accounted for", OverviewStats{HasStable: true, InstanceExpected: 2, InstanceReporting: 1, InstanceAsleep: 1}, "ok", "All good"},
+		{"silent instance", OverviewStats{HasStable: true, InstanceExpected: 2, InstanceReporting: 1}, "attention", "Needs attention"},
+		{"domain attention", OverviewStats{HasStable: true, InstanceExpected: 1, InstanceReporting: 1, DomainAttention: 1}, "attention", "Needs attention"},
+		{"not deployed", OverviewStats{}, "notdeployed", "Not deployed yet"},
+		{"unreadable stable pointer", OverviewStats{LiveErr: "boom"}, "unknown", "Can't tell right now"},
+		{"sweep failed with instances expected", OverviewStats{HasStable: true, InstanceExpected: 1, MetricsUnavailable: true}, "unknown", "Can't tell right now"},
+		{"static-only app has nothing expected", OverviewStats{HasStable: true, InstanceExpected: 0, MetricsUnavailable: true}, "ok", "All good"},
+	}
+	for _, c := range cases {
+		v, l := healthVerdict(c.st)
+		if v != c.verdict || l != c.label {
+			t.Errorf("%s: got %q/%q, want %q/%q", c.name, v, l, c.verdict, c.label)
+		}
+	}
+}
+
+func TestOverviewExpectedCountsInstanceKindOnly(t *testing.T) {
+	view := &AppView{App: "kass", Routes: []RouteView{
+		{Host: "a", Account: "bab", Kind: "instance"},
+		{Host: "b", Account: "bab", Kind: "static"},
+		{Host: "c", Account: "other", Kind: "instance"},
+	}}
+	st := assembleOverview(view, "bab", []InstanceMetrics{}, nil)
+	if st.InstanceExpected != 1 {
+		t.Errorf("InstanceExpected = %d, want 1 (instance-kind, this account only)", st.InstanceExpected)
+	}
+	if st.Verdict == "" || st.VerdictLabel == "" {
+		t.Error("assembleOverview must fill Verdict and VerdictLabel")
+	}
+}

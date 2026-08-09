@@ -36,6 +36,21 @@ type OverviewStats struct {
 	// "readings unavailable", not "zero instances reporting".
 	MetricsUnavailable bool
 
+	// InstanceExpected is how many of this account's routes are lifecycle-
+	// managed processes (kind "instance") — the only kind the metrics sweep
+	// can ever hear from. Static and service routes are served without a
+	// tenant process, so they are never "silent": expecting a reading from
+	// them would flag every static site as unhealthy forever.
+	InstanceExpected int
+
+	// Verdict is the dashboard's one-word answer to "is this app healthy",
+	// computed here so templates render it as a fact. Verdict is the CSS
+	// suffix ("ok", "attention", "notdeployed", "unknown"); VerdictLabel the
+	// words. The rule errs toward "can't tell" over a guessed "all good" —
+	// same honesty contract as the em-dash.
+	Verdict      string
+	VerdictLabel string
+
 	// Current resource use summed across every reporting instance. Nil when
 	// nothing reports — the tiles render the em-dash, never zeros.
 	CPUSum *float64
@@ -102,6 +117,9 @@ func assembleOverview(view *AppView, acct string, metrics []InstanceMetrics, ver
 			continue
 		}
 		st.InstanceTotal++
+		if rt.Kind == "instance" {
+			st.InstanceExpected++
+		}
 		if reporting[rt.Host] {
 			st.InstanceReporting++
 		} else if rt.Hibernate {
@@ -130,7 +148,31 @@ func assembleOverview(view *AppView, acct string, metrics []InstanceMetrics, ver
 	if len(versions) > 0 {
 		st.LatestVersion = versions[0].Version
 	}
+	st.Verdict, st.VerdictLabel = healthVerdict(st)
 	return st
+}
+
+// healthVerdict folds the dashboard's numbers into one word. Order matters:
+// an unreadable stable pointer means we don't know what's live, which
+// outranks everything; an app never promoted isn't unhealthy, it's not
+// deployed; and a failed sweep with real instances is "can't tell", never
+// "all good" — a verdict this page can't back is the lie the old Status
+// column told.
+func healthVerdict(st OverviewStats) (string, string) {
+	switch {
+	case st.LiveErr != "":
+		return "unknown", "Can't tell right now"
+	case !st.HasStable:
+		return "notdeployed", "Not deployed yet"
+	case st.DomainAttention > 0:
+		return "attention", "Needs attention"
+	case st.MetricsUnavailable && st.InstanceExpected > 0:
+		return "unknown", "Can't tell right now"
+	case st.InstanceReporting+st.InstanceAsleep < st.InstanceExpected:
+		return "attention", "Needs attention"
+	default:
+		return "ok", "All good"
+	}
 }
 
 // domainNeedsAttention is the dashboard's one-bit read of a Domains row:
