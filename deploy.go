@@ -70,6 +70,9 @@ func runDeploy(args []string) {
 	if err != nil {
 		log.Fatalf("deploy: %v", err)
 	}
+	if line := deployingLine(hosts, channel); line != "" {
+		fmt.Fprintln(stdout, line)
+	}
 	// printBanner=false: the "using ..." line already printed above, before
 	// the instance list — so a listing failure still names the console —
 	// and runShipAPI would otherwise print it a second time.
@@ -98,8 +101,8 @@ func runDeploy(args []string) {
 		// one window (defaultDeployTimeout, pinned by test), so nothing here
 		// adjusts the clock — the operator just gets told why "promoted" can
 		// sit in front of the old page for a minute.
-		mutedf(stdout, "watching %s — a static route re-checks its channel about every %ds, so the URL can take that long to flip\n",
-			strings.Join(hosts, ", "), int(staticRecheckWindow.Seconds()))
+		mutedf(stdout, "a static route re-checks its channel about every %ds, so the URL can take that long to flip\n",
+			int(staticRecheckWindow.Seconds()))
 	}
 	targets := make([]watchTarget, 0, len(hosts))
 	for _, h := range hosts {
@@ -124,6 +127,24 @@ const defaultDeployTimeout = 120 * time.Second
 // being watched — possibly an older build than this CLI — so sharing the
 // constant would promise a match this process cannot know it has.
 const staticRecheckWindow = 60 * time.Second
+
+// deployingLine names the destination a deploy is about to write to,
+// printed BEFORE ship so every later path — the bake hold, the watch,
+// even a ship failure — has already said where this deploy was going.
+// One instance gets its URL; a fleet-sized channel gets a count (the
+// per-host "live" lines and timeout diagnostics name hosts as they
+// resolve), and the no-instance path gets nothing: there is no URL to
+// name, and its own "promoted, nothing to watch" message stays the
+// honest report.
+func deployingLine(hosts []string, channel string) string {
+	switch len(hosts) {
+	case 0:
+		return ""
+	case 1:
+		return "deploying https://" + hosts[0]
+	}
+	return fmt.Sprintf("deploying %d instances on %s", len(hosts), channel)
+}
 
 // deployTargets decides what this deploy promotes to and what it then watches,
 // and reports whether it took the static path. It is a function, not a stretch

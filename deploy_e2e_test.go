@@ -199,6 +199,7 @@ func TestE2EStaticDeployThroughConsole(t *testing.T) {
 		"-channel", channel, "-host", host, "-timeout", "30s", siteDir})
 	out := buf.String()
 	for _, wantLine := range []string{
+		"deploying https://" + host,
 		"shipped " + app + " sha0001",
 		"promoted " + app + " sha0001 -> " + channel,
 		"re-checks its channel",
@@ -207,6 +208,9 @@ func TestE2EStaticDeployThroughConsole(t *testing.T) {
 		if !strings.Contains(out, wantLine) {
 			t.Fatalf("static deploy stdout missing %q:\n%s", wantLine, out)
 		}
+	}
+	if strings.Contains(out, "watching "+host) {
+		t.Fatalf("static note still repeats the host the deploying line just printed:\n%s", out)
 	}
 	ptr, err := release.Channel(context.Background(), relStore, pub, release.OpsAccount, app, channel)
 	if err != nil {
@@ -409,6 +413,7 @@ func TestE2EDeployThroughConsole(t *testing.T) {
 	// The three lines an operator reads, in order, and the "live" line names
 	// the PUBLIC url — not the loopback origin the watch happened to dial.
 	for _, want := range []string{
+		"deploying https://" + host,
 		"shipped " + app + " " + version,
 		"promoted " + app + " " + version + " -> " + channel,
 		"live https://" + host,
@@ -419,6 +424,9 @@ func TestE2EDeployThroughConsole(t *testing.T) {
 	}
 	if i, j := strings.Index(out, "shipped"), strings.Index(out, "promoted"); i > j {
 		t.Fatalf("promoted printed before shipped:\n%s", out)
+	}
+	if i, j := strings.Index(out, "deploying https://"), strings.Index(out, "shipped"); i < 0 || i > j {
+		t.Fatalf("deploying line missing or printed after shipped:\n%s", out)
 	}
 	if strings.Contains(out, edgeSrv.URL) {
 		t.Fatalf("deploy printed the test's loopback origin instead of the public URL:\n%s", out)
