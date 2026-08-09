@@ -1,3 +1,5 @@
 carlos
+platform
 *.tfstate*
 .terraform/
+.claude/worktrees/
