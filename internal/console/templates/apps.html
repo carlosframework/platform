@@ -6,15 +6,13 @@
 <h1>{{.Account.Name}}</h1>
 <div class="tablewrap">
 <table>
-  <tr><th>App</th><th>Hosts</th><th>Instances</th><th>Status</th><th>Stable</th><th>Canary</th></tr>
+  <tr><th scope="col">App</th><th scope="col">Running at</th><th scope="col">Health</th><th scope="col">Live version</th></tr>
   {{range .Apps}}
   <tr>
     <td><a href="{{$.Nav}}/apps/{{.App}}">{{.App}}</a></td>
-    <td>{{.Hosts}}</td>
-    <td>{{.Instances}}</td>
-    <td>{{if .Statuses}}{{.Statuses}}{{else}}—{{end}}</td>
-    <td>{{if .Stable}}<code>{{.Stable}}</code>{{else}}—{{end}}</td>
-    <td>{{if .Canaries}}{{.Canaries}}{{else}}—{{end}}</td>
+    <td>{{if .URL}}<a href="https://{{.URL}}">{{.URL}}</a>{{else}}—{{end}}</td>
+    <td><span class="chip chip-health-{{.Verdict}}">{{.VerdictLabel}}</span></td>
+    <td>{{if .Stable}}<code>{{.Stable}}</code>{{if .StableAge}} <span class="small">· {{.StableAge}}</span>{{end}}{{else}}—{{end}}{{if .CanaryN}} <span class="chip chip-canary">{{.CanaryN}} test version{{if ne .CanaryN 1}}s{{end}}</span>{{end}}</td>
   </tr>
   {{end}}
 </table>
@@ -24,7 +22,7 @@
 <p>The account <strong>{{.Account.Name}}</strong> is ready. No apps live here yet — claim a name below and it's yours.</p>
 {{end}}
 {{if .TrashN}}<p class="small"><a href="{{.Nav}}/trash">Trash ({{.TrashN}})</a> — deleted apps,
-  restorable until the platform destroys them.</p>{{end}}
+  restorable for 30 days.</p>{{end}}
 <p><a class="btn" href="{{.Nav}}/apps/new">Create app</a></p>
 
 {{template "bottom" .}}{{end}}

@@ -223,7 +223,10 @@ func TestConsoleE2E(t *testing.T) {
 
 	// First view: kass listed (and only kass), with the account-created flash.
 	_, _, body := get(t, c, fx.u("/"))
-	for _, want := range []string{"Account created", "paul@keymail.dev", "kass", "v1", "canary/x v2"} {
+	// The account home list shows the app, its apex host, a health verdict
+	// and the live version — not per-channel names/versions (that detail
+	// moved to the app's own Releases tab, asserted below).
+	for _, want := range []string{"Account created", "paul@keymail.dev", "kass", "v1", "Deployed", "1 test version"} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("/apps missing %q in:\n%s", want, body)
 		}
@@ -2276,6 +2279,45 @@ func TestRedirectHostsRootlessTargetStaysOnTheOrigin(t *testing.T) {
 		if loc != "https://console.example.test/" {
 			t.Errorf("target %q redirected to %q, want the origin's front door", target, loc)
 		}
+	}
+}
+
+func TestSummarizeVerdictAndURL(t *testing.T) {
+	now := time.Now()
+	v := AppView{App: "kass",
+		Routes: []RouteView{
+			{Host: "kass.bab.oncarlos.com", Account: "bab", Kind: "instance", Status: "ready"},
+			{Host: "kass.example.com", Account: "bab", Kind: "instance", Status: "ready"},
+		},
+		Channels: []ChannelView{
+			{Name: "stable", Version: "d388035", PromotedAt: now.Add(-2 * time.Hour)},
+			{Name: "canary/rc-1", Version: "aaa1111"},
+		}}
+	row := summarize(v)
+	if row.URL != "kass.example.com" {
+		t.Errorf("URL = %q, want the apex host kass.example.com", row.URL)
+	}
+	if row.Verdict != "ok" || row.VerdictLabel != "Deployed" {
+		t.Errorf("verdict = %q/%q, want ok/Deployed", row.Verdict, row.VerdictLabel)
+	}
+	if row.CanaryN != 1 {
+		t.Errorf("CanaryN = %d, want 1", row.CanaryN)
+	}
+
+	v.Routes[0].Status = "failed"
+	row = summarize(v)
+	if row.Verdict != "attention" || row.VerdictLabel != "Needs attention" {
+		t.Errorf("failed route: verdict = %q/%q, want attention/Needs attention", row.Verdict, row.VerdictLabel)
+	}
+
+	empty := summarize(AppView{App: "new"})
+	if empty.Verdict != "notdeployed" || empty.VerdictLabel != "Not deployed yet" {
+		t.Errorf("no stable: verdict = %q/%q, want notdeployed/Not deployed yet", empty.Verdict, empty.VerdictLabel)
+	}
+
+	bad := summarize(AppView{App: "kass", Channels: []ChannelView{{Name: "stable", Err: "unreadable"}}})
+	if bad.Verdict != "unknown" || bad.VerdictLabel != "Can't tell right now" {
+		t.Errorf("stable err: verdict = %q/%q, want unknown/Can't tell right now", bad.Verdict, bad.VerdictLabel)
 	}
 }
 

@@ -177,6 +177,14 @@
      like .chip-canary but in a neutral tone: it sits on every route, not
      just the ones worth a second look. */
   .chip-env { border: 1px solid var(--rule); color: var(--muted); }
+  /* Health verdict chips. "attention" is the one filled variant here — the
+     row a reader must not skim past — in the warn tone, not .chip-prod's
+     red: a silent instance is a problem, not the unreviewed-build outage.
+     ok/notdeployed/unknown are bordered facts. */
+  .chip-health-ok { border: 1px solid #2f7a4f; color: #2f7a4f; }
+  .chip-health-attention { background: var(--warn, #a6790f); color: var(--bg); }
+  .chip-health-notdeployed { border: 1px solid var(--rule); color: var(--muted); }
+  .chip-health-unknown { border: 1px solid var(--warn, #a6790f); color: var(--warn, #a6790f); }
   .chip .icon { vertical-align: -0.1em; margin-right: 0.2em; }
   .chip-up { background: var(--accent-soft); color: #2f7a4f; }
   .chip-down { background: var(--accent-soft); color: var(--bad); }

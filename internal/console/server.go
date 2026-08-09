@@ -19,7 +19,6 @@ import (
 	"net/url"
 	"os"
 	"regexp"
-	"sort"
 	"strings"
 	"time"
 
@@ -519,14 +518,22 @@ type page struct {
 // IsOwner is the template's one permission question.
 func (p page) IsOwner() bool { return p.Role == RoleOwner }
 
-// appRow is one line of the "your apps" table.
+// appRow is one line of the "your apps" table: the app, where it's running,
+// whether anything the REGISTRY tracks needs attention, and what's live.
+// The verdict here is registry-scope by design — process liveness only
+// exists in the per-app metrics sweep, which is too heavy to run across a
+// whole account's list. So the healthy word is "Deployed", never "All
+// good": the list claims exactly what it knows, and the app's Overview
+// (which has the sweep) gives the full verdict. Publishing per-app liveness
+// into the aggregate feed so this list can say more is a filed follow-up.
 type appRow struct {
-	App       string
-	Hosts     int
-	Instances int
-	Statuses  string
-	Stable    string
-	Canaries  string
+	App          string
+	URL          string // apex host, "" when no routes
+	Verdict      string // ok | attention | notdeployed | unknown
+	VerdictLabel string // Deployed | Needs attention | Not deployed yet | Can't tell right now
+	Stable       string // live version, "" when none
+	StableAge    string // humanAge of its promotion, "" when unknown
+	CanaryN      int    // count of canary/* channels
 }
 
 func (s *Server) render(w http.ResponseWriter, status int, name string, p page) {
@@ -2405,36 +2412,38 @@ func (s *Server) handleRetireCanary(w http.ResponseWriter, r *http.Request) {
 
 // summarize folds one AppView into its "your apps" table row.
 func summarize(v AppView) appRow {
-	row := appRow{App: v.App, Hosts: len(v.Routes)}
-	counts := map[string]int{}
+	row := appRow{App: v.App, URL: apexHost(v.Routes)}
+	attention := false
 	for _, rt := range v.Routes {
-		if rt.Kind == "instance" {
-			row.Instances++
+		if rt.Status == "failed" {
+			attention = true
 		}
-		counts[rt.Status]++
 	}
-	statuses := make([]string, 0, len(counts))
-	for st := range counts {
-		statuses = append(statuses, st)
-	}
-	sort.Strings(statuses)
-	parts := make([]string, 0, len(statuses))
-	for _, st := range statuses {
-		parts = append(parts, fmt.Sprintf("%d %s", counts[st], st))
-	}
-	row.Statuses = strings.Join(parts, ", ")
-	var canaries []string
+	stableErr := false
 	for _, ch := range v.Channels {
-		if ch.Err != "" {
-			continue
-		}
 		if ch.Name == "stable" {
+			if ch.Err != "" {
+				stableErr = true
+				continue
+			}
 			row.Stable = ch.Version
+			if !ch.PromotedAt.IsZero() {
+				row.StableAge = humanAge(time.Since(ch.PromotedAt))
+			}
 		}
-		if strings.HasPrefix(ch.Name, "canary/") {
-			canaries = append(canaries, ch.Name+" "+ch.Version)
+		if ch.Err == "" && strings.HasPrefix(ch.Name, "canary/") {
+			row.CanaryN++
 		}
 	}
-	row.Canaries = strings.Join(canaries, ", ")
+	switch {
+	case stableErr:
+		row.Verdict, row.VerdictLabel = "unknown", "Can't tell right now"
+	case attention:
+		row.Verdict, row.VerdictLabel = "attention", "Needs attention"
+	case row.Stable == "":
+		row.Verdict, row.VerdictLabel = "notdeployed", "Not deployed yet"
+	default:
+		row.Verdict, row.VerdictLabel = "ok", "Deployed"
+	}
 	return row
 }
