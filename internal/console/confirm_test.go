@@ -223,8 +223,8 @@ func TestConfirmFastTrackCardComesBeforeStepUp(t *testing.T) {
 	if strings.HasPrefix(loc, fx.fk.srv.URL) {
 		t.Fatalf("the owner met the passkey before the card (-> %q) — confirm asks \"do you mean it?\" first", loc)
 	}
-	card := confirmCard(t, status, body, "Fast-track v1 on stable?", csrf)
-	if !strings.Contains(card, "The bake window is the supply-chain guard") {
+	card := confirmCard(t, status, body, "Skip the safety delay for v1 on stable?", csrf)
+	if !strings.Contains(card, "The safety delay is the window where a new build proves itself") {
 		t.Fatalf("the fast-track card carries no warning:\n%s", card)
 	}
 	if p := fx.channelVersion(t, "kass", "stable"); p.FastTrack {

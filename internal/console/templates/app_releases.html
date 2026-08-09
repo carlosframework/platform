@@ -18,7 +18,7 @@
 {{if .Detail.Channels}}
 <div class="tablewrap">
 <table>
-  <tr><th>Channel</th><th>Version</th><th>Promoted</th><th>Bake</th><th></th></tr>
+  <tr><th>Channel</th><th>Version</th><th>Promoted</th><th>Goes live</th><th></th></tr>
   {{range .Detail.Channels}}
   <tr>
     <td>{{.Name}}</td>
@@ -27,7 +27,7 @@
     {{else}}
     <td><code>{{.Version}}</code>{{if .Tag}} <span class="chip chip-env">{{.Tag}}</span>{{end}}</td>
     <td><span title="{{fmtTime .PromotedAt}}">{{ago .PromotedAt}}</span></td>
-    <td>{{if .BakedUntil.IsZero}}live{{else}}bakes until ~{{fmtTime .BakedUntil}}{{end}}{{if .FastTrack}} · fast-tracked{{end}}</td>
+    <td>{{if .BakedUntil.IsZero}}live now{{else}}in {{until .BakedUntil}}{{end}}{{if .FastTrack}} · delay skipped{{end}}</td>
     {{end}}
     <td>{{if and $.CanPromote .HasHistory (not .Err)}}
       <form method="post" action="{{$.Base}}/apps/{{$.Detail.App}}/rollback">
@@ -41,9 +41,7 @@
   {{end}}
 </table>
 </div>
-<p class="small">Bake times are an approximation from each channel's default
-hold; the authoritative clock is each box's own first-seen record. Rollback
-never bakes.</p>
+<p class="small">Go-live times are estimates — each machine keeps its own clock. Rollbacks skip the delay.</p>
 {{else}}<p class="small">No channels yet — ship a release, then promote it below to create the first one.</p>{{end}}
 
 <h2>Canaries</h2>
@@ -74,7 +72,7 @@ never bakes.</p>
   {{end}}
 </table>
 </div>
-{{else}}<p class="small">No canaries — a canary is a fresh channel serving one chosen release immediately, with no bake window.</p>{{end}}
+{{else}}<p class="small">No test versions — a test version is a private copy serving one chosen build immediately, with no safety delay.</p>{{end}}
 {{if and .CanPromote .Versions}}
 <form class="signin" method="post" action="{{.Base}}/apps/{{.Detail.App}}/canary">
   <input type="hidden" name="csrf" value="{{.CSRF}}">
@@ -85,12 +83,12 @@ never bakes.</p>
   </select>
   <button type="submit" class="btn-sm">Create canary</button>
 </form>
-<p class="small">Creates channel <code>canary/&lt;name&gt;</code> pointing at the chosen release — serving immediately, no bake. It gets its URL from a host that follows the channel:</p>
+<p class="small">Creates <code>canary/&lt;name&gt;</code> — a test version serving the chosen build immediately, no delay. It gets its own URL from a machine that follows it:</p>
 {{if .AttachEnable}}<pre><code>{{.AttachEnable}}
 {{.AttachCmd}}</code></pre>
-<p class="small">This app has no instances manifest yet, so the first line enables one under this account&#39;s platform subdomain. The host comes live on its box&#39;s next provision pass.</p>
+<p class="small">This app has no machines yet, so the first line sets one up under this account's platform subdomain. It comes live within a couple of minutes.</p>
 {{else}}<pre><code>{{.AttachCmd}}</code></pre>
-<p class="small">The host comes live on its box&#39;s next provision pass.</p>
+<p class="small">The address comes live within a couple of minutes.</p>
 {{end}}
 {{end}}
 

@@ -35,8 +35,8 @@
 <p class="small">Deleting now does what the 30-day wait would eventually do, immediately and
   permanently: every object the app owns is destroyed and its name is freed. There is no undo
   and no copy anywhere. Type the app's name to confirm, then confirm with your passkey — a
-  signed-in browser on its own isn't enough. An app that is still flagged production is
-  refused whatever you type.</p>
+  signed-in browser on its own isn't enough. An app still marked as production can't be
+  permanently deleted, whatever you type — turn its safety delay off first.</p>
 {{range .Trashed}}
 <form class="signin" method="post" action="{{$.Base}}/trash/delete">
   <input type="hidden" name="csrf" value="{{$.CSRF}}">

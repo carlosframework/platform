@@ -259,12 +259,12 @@ func TestConsoleE2E(t *testing.T) {
 		}
 	}
 
-	// Releases tab: the Channels table, with the bake approximation labeled.
+	// Releases tab: the Channels table, with the go-live estimate labeled.
 	status, _, rbody := get(t, c, fx.u("/apps/kass/releases"))
 	if status != 200 {
 		t.Fatalf("/apps/kass/releases = %d", status)
 	}
-	for _, want := range []string{"canary/x", "v2", "bakes until ~", "<td>live</td>", "approximation"} {
+	for _, want := range []string{"canary/x", "v2", "in ~", "<td>live now</td>", "estimates"} {
 		if !strings.Contains(rbody, want) {
 			t.Fatalf("/apps/kass/releases missing %q in:\n%s", want, rbody)
 		}

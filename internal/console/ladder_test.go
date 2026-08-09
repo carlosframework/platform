@@ -635,8 +635,8 @@ func TestLadderShowsBakeStateAndControls(t *testing.T) {
 
 	csrf := sessionToken(t, fx, c)
 	_, _, body := get(t, c, fx.u("/apps/kass/releases"))
-	if !strings.Contains(body, "Supply-chain bake") {
-		t.Fatalf("no bake status line:\n%s", body)
+	if !strings.Contains(body, "Safety delay") {
+		t.Fatalf("no safety-delay status line:\n%s", body)
 	}
 	if !strings.Contains(body, `action="/a/bab/apps/kass/production"`) {
 		t.Fatal("owner is offered no production toggle")
@@ -678,8 +678,8 @@ func TestLadderShowsBakeStateAndControls(t *testing.T) {
 	}
 	_, _, body = get(t, c, fx.u("/apps/kass/releases"))
 	b := rungBlock(t, body, "beta")
-	if !strings.Contains(b, "fast-tracked") {
-		t.Errorf("no permanent fast-tracked badge:\n%s", b)
+	if !strings.Contains(b, "delay skipped") {
+		t.Errorf("no permanent delay-skipped badge:\n%s", b)
 	}
 	if strings.Contains(b, `action="/a/bab/apps/kass/fasttrack"`) {
 		t.Error("a waived head still offers the fast-track control")
@@ -709,8 +709,8 @@ func TestLadderBakeControlsMemberView(t *testing.T) {
 	signUp(t, fx, cm, "code-sam-baketpl")
 
 	_, _, mbody := get(t, cm, fx.u("/apps/kass/releases"))
-	if !strings.Contains(mbody, "Supply-chain bake") {
-		t.Fatal("member sees no bake status")
+	if !strings.Contains(mbody, "Safety delay") {
+		t.Fatal("member sees no safety-delay status")
 	}
 	if !strings.Contains(mbody, `name="production" value="on"`) {
 		t.Error("member is not offered the turn-on control")
@@ -760,14 +760,14 @@ func TestLadderUnreadableFlagOffersRepair(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, _, body := get(t, c, fx.u("/apps/kass/releases"))
-	if !strings.Contains(body, "Supply-chain bake: flag unreadable") {
+	if !strings.Contains(body, "Safety delay: this app's setting can't be read right now, so the delay stays on.") {
 		t.Fatalf("no error line for an unverifiable flag:\n%s", body)
 	}
 	if !strings.Contains(body, `action="/a/bab/apps/kass/production"`) ||
 		!strings.Contains(body, `name="production" value="on"`) {
 		t.Fatalf("an unreadable flag offers no repair form — the app bakes forever:\n%s", body)
 	}
-	if !strings.Contains(body, "Re-declare production") {
+	if !strings.Contains(body, "Set it again") {
 		t.Fatalf("the repair control is not named as a re-declaration:\n%s", body)
 	}
 	// The safe direction only: turning OFF over an unverifiable flag is still
@@ -812,9 +812,10 @@ func TestLadderTurningOffOffersTurnBackOn(t *testing.T) {
 		t.Fatalf("the turning-off state offers no way back on:\n%s", body)
 	}
 	// Not the default-off line: this app has an off-flag mid-ratchet, and
-	// telling the operator hosts adopt immediately would be false for ~72h.
-	if strings.Contains(body, "hosts adopt releases immediately") {
-		t.Error("mid-ratchet, the page claims hosts already adopt immediately")
+	// telling the operator new versions go live immediately would be false
+	// for ~72h.
+	if strings.Contains(body, "new versions go live as soon as they're promoted") {
+		t.Error("mid-ratchet, the page claims new versions already go live immediately")
 	}
 }
 
@@ -826,14 +827,14 @@ func TestLadderNudgesProdWiredBakeOff(t *testing.T) {
 	// The fixture's kass.carlosapp.dev is on stable and the flag is off (the
 	// default): that IS the nudge condition.
 	_, _, body := get(t, c, fx.u("/apps/kass/releases"))
-	if !strings.Contains(body, "adopts releases immediately") {
+	if !strings.Contains(body, "new versions go live immediately") {
 		t.Fatalf("no prod-wiring nudge:\n%s", body)
 	}
 	if err := release.SetProduction(context.Background(), fx.rel, fx.priv,
 		release.OpsAccount, "kass", true, "test"); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, body := get(t, c, fx.u("/apps/kass/releases")); strings.Contains(body, "adopts releases immediately") {
+	if _, _, body := get(t, c, fx.u("/apps/kass/releases")); strings.Contains(body, "new versions go live immediately") {
 		t.Fatal("the nudge survived the flag turning on")
 	}
 }

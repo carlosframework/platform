@@ -33,6 +33,10 @@ var tmplFS embed.FS
 
 var templates = template.Must(template.New("").Funcs(template.FuncMap{
 	"fmtTime": func(t time.Time) string { return t.UTC().Format("2006-01-02 15:04 UTC") },
+	// until renders a future horizon the way the cards speak: "~4h", never a
+	// timestamp — the safety-delay strip's "goes live ~4h" and Task 6's
+	// summary strip both read it this way.
+	"until": untilText,
 	// ago renders a past instant the way a person scanning a dashboard reads
 	// one — "2h4m ago" — at humanAge's deliberately coarse resolution. The
 	// absolute stamp stays available where precision matters (title attrs,
@@ -1906,16 +1910,16 @@ func (s *Server) handlePromote(w http.ResponseWriter, r *http.Request) {
 			// re-declare control), not a promote's side effect. baking is true
 			// here only because an unreadable flag fails TOWARD baking — which
 			// settles nothing about what this app has declared.
-			msg += " The production flag could not be read, so the bake was not enabled — use the toggle on the app page."
+			msg += " The production flag could not be read, so the safety delay was not enabled — use the toggle on the app's Versions tab."
 		case baking:
 			// Already on: a stray checkbox on a repeat is a no-op, as before.
 		default:
 			if err := release.SetProduction(ctx, s.cfg.Releases, s.cfg.Key, acct.Sqid, app, true, addr); err != nil {
 				log.Printf("console: enable_bake %s: %v", app, err)
-				msg += " Enabling the supply-chain bake failed — use the toggle on the app page."
+				msg += " Turning the safety delay on failed — use the toggle on the app's Versions tab."
 			} else {
-				s.audit(acct, app, addr, "production", "enabled the supply-chain bake (production: on, at stable promote)")
-				msg += " Supply-chain bake enabled."
+				s.audit(acct, app, addr, "production", "enabled the safety delay (production: on, at stable promote)")
+				msg += " Safety delay enabled."
 				baking = true
 			}
 		}
@@ -1926,7 +1930,7 @@ func (s *Server) handlePromote(w http.ResponseWriter, r *http.Request) {
 	// checkbox was ticked, the production flag — in a single bump.
 	s.bumpSerial(ctx)
 	if baking && release.HoldFor(release.DefaultHolds, channel) > 0 {
-		msg += " Adopts after the bake window on each host — rollback never bakes."
+		msg += " It goes live on each machine after the safety delay — rollbacks skip it."
 	}
 	back("ok", msg)
 }
@@ -2068,7 +2072,7 @@ func (s *Server) handleProduction(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	if err := release.SetProduction(ctx, s.cfg.Releases, s.cfg.Key, acct.Sqid, app, on, addr); err != nil {
 		log.Printf("console: production %s -> %v: %v", app, on, err)
-		back("err", "Could not update the production flag: "+err.Error())
+		back("err", "Could not change the safety delay: "+err.Error())
 		return
 	}
 	// The flag is read on every box's adopt path (it decides whether a channel
@@ -2076,11 +2080,11 @@ func (s *Server) handleProduction(w http.ResponseWriter, r *http.Request) {
 	// releases held versions, and that is the direction people wait on.
 	s.bumpSerial(ctx)
 	if on {
-		s.audit(acct, app, addr, "production", "enabled the supply-chain bake (production: on)")
-		back("ok", "Supply-chain bake enabled — beta and stable now hold before hosts adopt.")
+		s.audit(acct, app, addr, "production", "enabled the safety delay (production: on)")
+		back("ok", "Safety delay enabled — new versions now wait on beta and stable before going live.")
 	} else {
-		s.audit(acct, app, addr, "production", "disabled the supply-chain bake (production: off)")
-		back("ok", "Supply-chain bake turning off — each host honors it after the stable window (~72h) on its own clock.")
+		s.audit(acct, app, addr, "production", "disabled the safety delay (production: off)")
+		back("ok", "Safety delay turning off — takes effect on each machine after ~72h.")
 	}
 }
 
@@ -2138,7 +2142,7 @@ func (s *Server) handleFastTrack(w http.ResponseWriter, r *http.Request) {
 	// → owner 404 → requireFreshAuth LAST) then leaves only this spot. The
 	// cost is a passkey tap spent on a refusal; the alternative is an oracle.
 	if release.HoldFor(release.DefaultHolds, channel) == 0 {
-		back("err", "Channel "+channel+" has no bake window — there is nothing to fast-track.")
+		back("err", "Channel "+channel+" has no safety delay running — there is nothing to skip.")
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
@@ -2164,11 +2168,11 @@ func (s *Server) handleFastTrack(w http.ResponseWriter, r *http.Request) {
 		back("err", "Fast-track failed: "+err.Error())
 		return
 	}
-	s.audit(acct, app, addr, "fast-track", "waived the bake window for "+ver+" on "+channel)
+	s.audit(acct, app, addr, "fast-track", "skipped the safety delay for "+ver+" on "+channel)
 	// A waiver re-signs the pointer to say "adopt this now" — the one write
 	// whose entire point is that boxes act on it immediately.
 	s.bumpSerial(ctx)
-	back("ok", "Fast-tracked "+ver+" on "+channel+" — hosts adopt on their next pass.")
+	back("ok", "Skipped the delay for "+ver+" on "+channel+" — machines pick it up within a couple of minutes.")
 }
 
 // ---- canaries ---------------------------------------------------------------

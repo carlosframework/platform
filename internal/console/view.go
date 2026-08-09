@@ -692,6 +692,15 @@ func humanAge(d time.Duration) string {
 	}
 }
 
+// untilText renders a future horizon the way the cards speak: "~4h", never
+// a timestamp. Past or zero is "now" — the wait is over, not unknown.
+func untilText(t time.Time) string {
+	if t.IsZero() || !t.After(time.Now()) {
+		return "now"
+	}
+	return "~" + humanAge(time.Until(t))
+}
+
 // versionsCap bounds the app page's release list.
 const versionsCap = 20
 
