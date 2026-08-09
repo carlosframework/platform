@@ -211,6 +211,10 @@ type InstanceRow struct {
 	Status    string // registry status; "" means ready
 	Hibernate bool
 	Metrics   InstanceMetrics // zero-valued (Reporting false) when unswept
+
+	// HealthWord is the Status enum + hibernate + reporting folded into one
+	// plain word — the column's whole job.
+	HealthWord string
 }
 
 // assembleInstanceRows joins the app's routes with the sweep's readings, in
@@ -232,14 +236,41 @@ func assembleInstanceRows(view *AppView, acct *Account, metrics []InstanceMetric
 			status = "ready" // registry contract: empty status means ready
 		}
 		rows = append(rows, InstanceRow{
-			Host:      rt.Host,
-			Channel:   rt.Channel,
-			Version:   rt.Version,
-			Kind:      rt.Kind,
-			Status:    status,
-			Hibernate: rt.Hibernate,
-			Metrics:   byHost[rt.Host],
+			Host:       rt.Host,
+			Channel:    rt.Channel,
+			Version:    rt.Version,
+			Kind:       rt.Kind,
+			Status:     status,
+			Hibernate:  rt.Hibernate,
+			Metrics:    byHost[rt.Host],
+			HealthWord: healthWord(rt.Kind, status, rt.Hibernate, byHost[rt.Host].Reporting()),
 		})
 	}
 	return rows
+}
+
+// healthWord folds provisioning state, hibernation and liveness into the one
+// word the table shows. Provisioning words win while provisioning is real
+// (a cert mid-issue IS the situation); once the platform says ready, the
+// question becomes "is the process alive", which only instance-kind routes
+// can answer — static and service routes are served without a tenant
+// process, so ready means Serving, full stop.
+func healthWord(kind, status string, hibernate, reporting bool) string {
+	switch status {
+	case "pending", "creating", "starting", "issuing":
+		return "Setting up"
+	case "failed":
+		return "Failed"
+	}
+	if kind != "instance" {
+		return "Serving"
+	}
+	switch {
+	case reporting:
+		return "Running"
+	case hibernate:
+		return "Asleep"
+	default:
+		return "Not responding"
+	}
 }

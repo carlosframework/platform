@@ -290,6 +290,35 @@ func TestInstanceRowsSkipOtherAccountsRoutes(t *testing.T) {
 	}
 }
 
+// healthWord is the Instances table's whole Health column: provisioning
+// state and hibernation and liveness folded into the one word an owner
+// reads across the table.
+func TestInstanceRowHealthWord(t *testing.T) {
+	cases := []struct {
+		kind, status string
+		hibernate    bool
+		reporting    bool
+		want         string
+	}{
+		{"instance", "ready", false, true, "Running"},
+		{"instance", "ready", true, false, "Asleep"},
+		{"instance", "ready", false, false, "Not responding"},
+		{"instance", "starting", false, false, "Setting up"},
+		{"instance", "pending", false, false, "Setting up"},
+		{"instance", "creating", false, false, "Setting up"},
+		{"instance", "issuing", false, false, "Setting up"},
+		{"instance", "failed", false, false, "Failed"},
+		{"static", "ready", false, false, "Serving"},
+		{"service", "ready", false, false, "Serving"},
+	}
+	for _, c := range cases {
+		got := healthWord(c.kind, c.status, c.hibernate, c.reporting)
+		if got != c.want {
+			t.Errorf("healthWord(%q,%q,hib=%v,rep=%v) = %q, want %q", c.kind, c.status, c.hibernate, c.reporting, got, c.want)
+		}
+	}
+}
+
 // The Overview page is the tiles, and only the tiles: the ladder moved to the
 // Releases tab, and a copy left behind here would be two places to read the
 // same state from.
@@ -336,8 +365,8 @@ func TestOverviewInstancesPageRendersTable(t *testing.T) {
 	if status != http.StatusOK {
 		t.Fatalf("instances page = %d:\n%s", status, body)
 	}
-	for _, th := range []string{"Instance", "Channel", "Running", "Status", "CPU", "Memory"} {
-		if !strings.Contains(body, "<th>"+th+"</th>") {
+	for _, th := range []string{"Address", "Health", "Version", "Channel", "CPU", "Memory"} {
+		if !strings.Contains(body, `<th scope="col">`+th+"</th>") {
 			t.Fatalf("the instances table has no %s column:\n%s", th, body)
 		}
 	}

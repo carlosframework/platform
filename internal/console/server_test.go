@@ -575,7 +575,7 @@ func TestInstancesTab(t *testing.T) {
 	if status != 200 {
 		t.Fatalf("GET instances tab = %d", status)
 	}
-	if !strings.Contains(body, `aria-current="page">Instances</a>`) {
+	if !strings.Contains(body, `aria-current="page">Running</a>`) {
 		t.Fatal("tab not active")
 	}
 	assertNonMember404(t, fx, "/apps/kass/instances")
@@ -1073,11 +1073,11 @@ func TestAppPageInstances(t *testing.T) {
 	fx := newConsoleFixture(t)
 	c := signInPaul(t, fx)
 
-	// Before the app reports its own internal instances: no "Inside the app"
-	// section — the tab is exactly the route-level view (which always
-	// renders its own "Instances" header, fixture routes and all).
-	if _, _, body := get(t, c, fx.u("/apps/kass/instances")); strings.Contains(body, "<h2>Inside the app</h2>") {
-		t.Fatal("\"Inside the app\" section rendered with nothing reporting")
+	// Before the app reports its own internal instances: no "Reported by the
+	// app itself" disclosure — the tab is exactly the route-level view (which
+	// always renders its own "Running" header, fixture routes and all).
+	if _, _, body := get(t, c, fx.u("/apps/kass/instances")); strings.Contains(body, "Reported by the app itself") {
+		t.Fatal("\"Reported by the app itself\" section rendered with nothing reporting")
 	}
 
 	// Kass starts reporting its three training instances.
@@ -1086,7 +1086,7 @@ func TestAppPageInstances(t *testing.T) {
 		Status: "ready", App: "kass"})
 	_, _, body := get(t, c, fx.u("/apps/kass/instances"))
 	for _, want := range []string{
-		"<h2>Instances</h2>", "<h2>Inside the app</h2>", "manages its own internal instances",
+		"<h2>Running</h2>", "Reported by the app itself", "tracks its own internal workers",
 		"riders-2026", "spring-camp", "trial-run",
 		"eu-west-1", "archived", "read-only since June",
 	} {
@@ -1757,11 +1757,13 @@ func TestAppPageOwnerMetricsBoundary(t *testing.T) {
 	// The per-host CPU/Mem readings now live as columns on the Instances
 	// table itself (no separate Resources section) — each phrase below is
 	// unique to the one fixture route it describes, so checking presence
-	// page-wide still pins it to that route.
+	// page-wide still pins it to that route. Not-reporting rows all show
+	// "no data" in the CPU/Mem cell; Asleep vs Not responding is the Health
+	// column's job, not the metrics cell's.
 	for _, want := range []string{
 		"owned.example.com", "11%", "1.0 KB",
-		"asleep.example.com", "asleep — no recent readings",
-		"unmetered.example.com", "no per-instance readings",
+		"asleep.example.com", "Asleep",
+		"unmetered.example.com", "Not responding", "no data",
 	} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("app page missing %q in:\n%s", want, body)
@@ -1792,14 +1794,14 @@ func TestAppPageSurvivesMetricsFailure(t *testing.T) {
 	if status != http.StatusOK {
 		t.Fatalf("/apps/kass/instances with a broken metrics read = %d, want 200: %s", status, body)
 	}
-	if !strings.Contains(body, `aria-current="page">Instances</a>`) {
+	if !strings.Contains(body, `aria-current="page">Running</a>`) {
 		t.Fatalf("instances tab did not render its normal chrome: %s", body)
 	}
 	// Content, not just chrome: CPU/Mem readings now live as columns on the
 	// route's own row, so a failed metrics read fails closed there — the
-	// owned route still renders, with "no per-instance readings" in place
-	// of numbers, not a partially-rendered page.
-	if !strings.Contains(body, "owned.example.com") || !strings.Contains(body, "no per-instance readings") {
+	// owned route still renders, with "no data" in place of numbers, not a
+	// partially-rendered page.
+	if !strings.Contains(body, "owned.example.com") || !strings.Contains(body, "no data") {
 		t.Fatalf("instances tab did not render its route row with the metrics-failed state: %s", body)
 	}
 }
@@ -1882,13 +1884,13 @@ func TestAppPageOwnerMetricsCrossAccountAppName(t *testing.T) {
 // the same "just the per-route metrics chrome" scope, at its new address.
 func resourcesSection(t *testing.T, body string) string {
 	t.Helper()
-	i := strings.Index(body, "<h2>Instances</h2>")
+	i := strings.Index(body, "<h2>Running</h2>")
 	if i < 0 {
-		t.Fatalf("no Instances section in:\n%s", body)
+		t.Fatalf("no Running section in:\n%s", body)
 	}
 	j := strings.Index(body[i:], "</main>")
 	if j < 0 {
-		t.Fatalf("Instances section never ended:\n%s", body[i:])
+		t.Fatalf("Running section never ended:\n%s", body[i:])
 	}
 	return body[i : i+j]
 }
@@ -1921,8 +1923,12 @@ func TestAppPageOwnerMetricsStaleBoxIsNotCurrent(t *testing.T) {
 	if status != http.StatusOK {
 		t.Fatalf("/apps/kass/instances = %d, want 200", status)
 	}
-	if !strings.Contains(body, "asleep — no recent readings") {
-		t.Fatalf("stale box did not render as no-recent-readings:\n%s", resourcesSection(t, body))
+	// The CPU/Mem cell reads the same "no data" a hibernating instance gets
+	// (staleness is not distinguishable from any other non-reporting cause at
+	// that cell); the route isn't hibernating, so the Health column must say
+	// so plainly rather than claim Asleep.
+	if !strings.Contains(body, "Not responding") || !strings.Contains(body, "no data") {
+		t.Fatalf("stale box did not render as not responding with no data:\n%s", resourcesSection(t, body))
 	}
 	for _, forbidden := range []string{"23%", "2.0 KB"} {
 		if strings.Contains(body, forbidden) {

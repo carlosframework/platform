@@ -1540,15 +1540,25 @@ func (s *Server) handleAppReleases(w http.ResponseWriter, r *http.Request) {
 		p.Tags = tags
 	}
 	p.Versions = versions
-	// The canary form's "how do I give this a URL" copy — this tab's data, not
-	// shared chrome: the canary form lives here and nowhere else. Bounded and
-	// best-effort like every other store read behind an app page: an unreadable
-	// manifest costs the concrete host shape, never the page.
-	mctx, mcancel := context.WithTimeout(r.Context(), instanceStoreTimeout)
-	domain, absent := s.instanceDomainFor(mctx, acct.Sqid, p.AppName)
-	mcancel()
-	p.AttachCmd, p.AttachEnable = attachCommands(p.AppName, "canary/<name>", domain, s.cfg.AppsDomain, acct.Sqid, absent)
+	// The "how do I give this a URL" copy — not shared chrome (it's computed
+	// per app page, not carried by appPage), but the same fill the Instances
+	// tab's empty state shows: attachHint below.
+	p.AttachCmd, p.AttachEnable = s.attachHint(r.Context(), acct.Sqid, p.AppName)
 	s.render(w, http.StatusOK, "app_releases", p)
+}
+
+// attachHint is the "give this channel a URL" advice shown on both the
+// Releases tab (the canary form's copy) and the Instances tab (the empty
+// state, before anything is attached) — one bucket read and one command
+// shape, so a reader who bounces between tabs sees the same door named both
+// times. Bounded and best-effort like every other store read behind an app
+// page: an unreadable instances manifest costs the concrete host shape,
+// never the page.
+func (s *Server) attachHint(ctx context.Context, sqid, app string) (cmd, enable string) {
+	mctx, mcancel := context.WithTimeout(ctx, instanceStoreTimeout)
+	defer mcancel()
+	domain, absent := s.instanceDomainFor(mctx, sqid, app)
+	return attachCommands(app, "canary/<name>", domain, s.cfg.AppsDomain, sqid, absent)
 }
 
 // handleAppInstances is what the app is actually running: one row per
@@ -1563,6 +1573,7 @@ func (s *Server) handleAppInstances(w http.ResponseWriter, r *http.Request) {
 	p.Instances = s.instances.Report(r.Context(), p.Detail.Routes)
 	p.AppMetrics = s.appResourceMetrics(r.Context(), p.Detail, acct)
 	p.InstanceRows = assembleInstanceRows(p.Detail, acct, p.AppMetrics)
+	p.AttachCmd, p.AttachEnable = s.attachHint(r.Context(), acct.Sqid, p.AppName)
 	s.render(w, http.StatusOK, "app_instances", p)
 }
 
