@@ -31,7 +31,7 @@
     <input type="hidden" name="back" value="releases">
     <button type="submit" class="btn">Make {{.NextVersion}} live</button>
   </form>
-  {{else}}
+  {{else if $.CanPromote}}
   <p class="small">Only an account owner can make it live.</p>
   {{end}}
   {{end}}
@@ -62,7 +62,7 @@
         <input type="hidden" name="version" value="{{.Version}}">
         <input type="hidden" name="back" value="releases">
         <select name="channel" aria-label="Channel to promote {{.Version}} to">
-          {{range $.Detail.Channels}}<option value="{{.Name}}">{{.Name}}</option>{{end}}
+          {{range $.PromoteChannels}}<option value="{{.}}">{{.}}</option>{{end}}
         </select>
         <button type="submit" class="btn-sm">Promote</button>
       </form>
@@ -171,5 +171,5 @@ carlos ship -app {{.Detail.App}} -kind static -version v1 &lt;site-dir&gt;</code
 {{end}}
 {{end}}
 </details>
-{{if not .CanPromote}}<p class="small">Promotions disabled: no signing key on this host.</p>{{end}}
+{{if not .CanPromote}}<p class="small">Deploys are unavailable on this console — it has no signing key.</p>{{end}}
 {{template "bottom" .}}{{end}}

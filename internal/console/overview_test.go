@@ -79,13 +79,13 @@ func TestOverviewUnreadableStableIsUnknownNotOffline(t *testing.T) {
 // and another account's same-named routes count for nothing at all.
 func TestOverviewSumsOnlyReportingInstances(t *testing.T) {
 	view := &AppView{App: "kass", Routes: []RouteView{
-		{Host: "a", Account: "bab"},
-		{Host: "b", Account: "bab"},
-		{Host: "c", Account: "bab"},
-		{Host: "d", Account: "bab", Hibernate: true},
-		{Host: "e", Account: "bab"},
+		{Host: "a", Account: "bab", Kind: "instance"},
+		{Host: "b", Account: "bab", Kind: "instance"},
+		{Host: "c", Account: "bab", Kind: "instance"},
+		{Host: "d", Account: "bab", Kind: "instance", Hibernate: true},
+		{Host: "e", Account: "bab", Kind: "instance"},
 		// Another account's same-named app: not this dashboard's instance.
-		{Host: "theirs", Account: "cdef"},
+		{Host: "theirs", Account: "cdef", Kind: "instance"},
 	}}
 	metrics := []InstanceMetrics{
 		{Host: "a", Box: "box-1", CPUFrac: f64(0.25), MemBytes: i64(100)},
@@ -118,7 +118,7 @@ func TestOverviewSumsOnlyReportingInstances(t *testing.T) {
 
 	// Nobody reported: nil, not zero. A zero here would render as "0%" and
 	// claim an idle app where there is simply no reading.
-	quietView := &AppView{App: "kass", Routes: []RouteView{{Host: "a", Account: "bab"}, {Host: "b", Account: "bab"}}}
+	quietView := &AppView{App: "kass", Routes: []RouteView{{Host: "a", Account: "bab", Kind: "instance"}, {Host: "b", Account: "bab", Kind: "instance"}}}
 	quiet := assembleOverview(quietView, "bab", []InstanceMetrics{{Host: "a"}, {Host: "b"}}, nil)
 	if quiet.CPUSum != nil || quiet.MemSum != nil {
 		t.Fatalf("sums = %v %v with nothing reporting, want nil so the tiles show the em-dash",
@@ -336,6 +336,11 @@ func TestOverviewPageRendersTiles(t *testing.T) {
 	// The fixture's stable holds v1 — the number the headline exists to show.
 	if !strings.Contains(body, "<code>v1</code>") {
 		t.Fatalf("the headline does not show what stable serves:\n%s", body)
+	}
+	// The headline also carries provenance — when it went live, restored here
+	// after Task 3's rewrite dropped the assertion.
+	if !strings.Contains(body, "published") {
+		t.Fatalf("the headline is missing its provenance (published ...):\n%s", body)
 	}
 	// The fixture's two domains need attention, which outranks everything
 	// else in healthVerdict — the headline verdict this page exists to show.

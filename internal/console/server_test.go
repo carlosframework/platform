@@ -550,7 +550,7 @@ func TestReleasesTab(t *testing.T) {
 		t.Fatalf("GET releases tab = %d", status)
 	}
 	for _, want := range []string{
-		`aria-current="page">Releases</a>`,
+		`aria-current="page">Versions</a>`,
 		"<h2>Channels</h2>", "<h2>Canaries</h2>", "All versions (",
 	} {
 		if !strings.Contains(body, want) {
@@ -566,6 +566,92 @@ func TestReleasesTab(t *testing.T) {
 		t.Fatalf(`releases tab has %d back=releases fields, want exactly 4`, n)
 	}
 	assertNonMember404(t, fx, "/apps/kass/releases")
+}
+
+// TestReleaseSummaryStripRenders pins the Make-live strip's form (M6, final
+// review): an owner with beta ahead of stable gets a real promote form
+// (channel=stable, version=beta's), a non-owner member sees no form at all —
+// just the "Only an account owner can make it live." note, since the fixture
+// is keyed and CanPromote is true either way.
+func TestReleaseSummaryStripRenders(t *testing.T) {
+	fx := newConsoleFixture(t)
+	shipVersion(t, fx, "kass", "v3")
+	seedChannel(t, fx, "kass", "beta", "v3")
+
+	c := signInPaul(t, fx)
+	_, _, body := get(t, c, fx.u("/apps/kass/releases"))
+	// The hidden channel=stable input is unique to the make-live strip's form
+	// (the per-row promote forms elsewhere on this tab use a <select>, not a
+	// hidden "stable" input), so its presence pins that specific form.
+	if !strings.Contains(body, `<input type="hidden" name="channel" value="stable">`) {
+		t.Fatal("owner view missing the make-live promote form's channel=stable input")
+	}
+	if !strings.Contains(body, `<input type="hidden" name="version" value="v3">`) {
+		t.Fatalf("make-live form missing its version=v3 hidden input:\n%s", body)
+	}
+	if !strings.Contains(body, `<input type="hidden" name="csrf" value="`) {
+		t.Fatal("make-live form missing its csrf input")
+	}
+	if strings.Contains(body, "Only an account owner can make it live.") {
+		t.Fatal("owner view should not show the owner-only note")
+	}
+
+	if err := fx.st.AddMember(OpsAccountID, "kim@keymail.dev", RoleMember, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	fx.setUser("kim@keymail.dev")
+	member := newBrowser(t)
+	signUp(t, fx, member, "code-kim-release-strip")
+	_, _, mBody := get(t, member, fx.u("/apps/kass/releases"))
+	if strings.Contains(mBody, `<input type="hidden" name="channel" value="stable">`) {
+		t.Fatal("member view rendered the owner-only make-live form")
+	}
+	if !strings.Contains(mBody, "Only an account owner can make it live.") {
+		t.Fatal("member view missing the owner-only note")
+	}
+}
+
+// TestFirstPromoteChannelOptions (I4, final review): a fresh app has shipped
+// a release but has zero channels yet — the per-row promote select must
+// still offer the ladder rungs, so the first promotion has somewhere to go.
+func TestFirstPromoteChannelOptions(t *testing.T) {
+	fx := newConsoleFixture(t)
+	if _, err := fx.st.CreateAppIn(OpsAccountID, "freshapp", "paul@keymail.dev", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	shipVersion(t, fx, "freshapp", "v1")
+
+	c := signInPaul(t, fx)
+	_, _, body := get(t, c, fx.u("/apps/freshapp/releases"))
+	want := `<option value="edge">edge</option><option value="beta">beta</option><option value="stable">stable</option>`
+	if !strings.Contains(body, want) {
+		t.Fatalf("promote select missing the ladder-rung options in order:\n%s", body)
+	}
+	// The now-true copy this union restores: still says "ship a release, then
+	// promote it below" even though there IS a release, because the promote
+	// control the reader needs is right there in the versions table.
+	if !strings.Contains(body, "No channels yet") {
+		t.Fatal("zero-channel app missing the empty Channels-table copy")
+	}
+}
+
+// TestInstancesEmptyStateHintsStable (I2, final review): the Running tab's
+// empty state must steer a member at "give this a URL" onto stable, not
+// canary/<name> — a canary is a private test version, the wrong first door
+// for "how do I run this at all".
+func TestInstancesEmptyStateHintsStable(t *testing.T) {
+	fx := newConsoleFixture(t)
+	if _, err := fx.st.CreateAppIn(OpsAccountID, "routeless", "paul@keymail.dev", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	c := signInPaul(t, fx)
+	_, _, body := get(t, c, fx.u("/apps/routeless/instances"))
+	if !strings.Contains(body, "-channel stable") {
+		t.Fatalf("routeless app's Running empty state missing -channel stable:\n%s", body)
+	}
+	if strings.Contains(body, "canary/") {
+		t.Fatalf("routeless app's Running empty state still points at a canary channel:\n%s", body)
+	}
 }
 
 func TestInstancesTab(t *testing.T) {
@@ -1207,7 +1293,7 @@ func TestPromotionsDisabledWithoutKey(t *testing.T) {
 	csrf := sessionToken(t, fx, c)
 
 	_, _, body := get(t, c, fx.u("/apps/kass"))
-	if !strings.Contains(body, "Deploys are temporarily unavailable on this console.") {
+	if !strings.Contains(body, "Deploys are unavailable on this console — it has no signing key.") {
 		t.Fatal("keyless console is missing the disabled note")
 	}
 	// The Domains section is a read — keyless (read-only) mode still renders it.
@@ -2333,7 +2419,7 @@ func TestSummarizeVerdictAndURL(t *testing.T) {
 			{Name: "stable", Version: "d388035", PromotedAt: now.Add(-2 * time.Hour)},
 			{Name: "canary/rc-1", Version: "aaa1111"},
 		}}
-	row := summarize(v)
+	row := summarize(v, "bab")
 	if row.URL != "kass.example.com" {
 		t.Errorf("URL = %q, want the apex host kass.example.com", row.URL)
 	}
@@ -2345,19 +2431,37 @@ func TestSummarizeVerdictAndURL(t *testing.T) {
 	}
 
 	v.Routes[0].Status = "failed"
-	row = summarize(v)
+	row = summarize(v, "bab")
 	if row.Verdict != "attention" || row.VerdictLabel != "Needs attention" {
 		t.Errorf("failed route: verdict = %q/%q, want attention/Needs attention", row.Verdict, row.VerdictLabel)
 	}
 
-	empty := summarize(AppView{App: "new"})
+	empty := summarize(AppView{App: "new"}, "bab")
 	if empty.Verdict != "notdeployed" || empty.VerdictLabel != "Not deployed yet" {
 		t.Errorf("no stable: verdict = %q/%q, want notdeployed/Not deployed yet", empty.Verdict, empty.VerdictLabel)
 	}
 
-	bad := summarize(AppView{App: "kass", Channels: []ChannelView{{Name: "stable", Err: "unreadable"}}})
+	bad := summarize(AppView{App: "kass", Channels: []ChannelView{{Name: "stable", Err: "unreadable"}}}, "bab")
 	if bad.Verdict != "unknown" || bad.VerdictLabel != "Can't tell right now" {
 		t.Errorf("stable err: verdict = %q/%q, want unknown/Can't tell right now", bad.Verdict, bad.VerdictLabel)
+	}
+
+	// A foreign account's route must not draw this row's URL or trip its
+	// verdict — draws the tenant boundary summarize is supposed to enforce.
+	foreign := AppView{App: "kass",
+		Routes: []RouteView{
+			{Host: "kass.bab.oncarlos.com", Account: "bab", Kind: "instance", Status: "ready"},
+			{Host: "a.a", Account: "other", Kind: "instance", Status: "failed"},
+		},
+		Channels: []ChannelView{
+			{Name: "stable", Version: "d388035", PromotedAt: now.Add(-2 * time.Hour)},
+		}}
+	row = summarize(foreign, "bab")
+	if row.Verdict != "ok" || row.VerdictLabel != "Deployed" {
+		t.Errorf("foreign failed route leaked into verdict: %q/%q, want ok/Deployed", row.Verdict, row.VerdictLabel)
+	}
+	if row.URL != "kass.bab.oncarlos.com" {
+		t.Errorf("URL = %q, want the own-account host kass.bab.oncarlos.com, not the foreign apex-ier a.a", row.URL)
 	}
 }
 

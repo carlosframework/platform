@@ -453,9 +453,14 @@ type page struct {
 	// ReleaseSummary is the Releases tab's lede strip: what is live and
 	// what is next, folded from Detail.Channels once the tab has them.
 	ReleaseSummary ReleaseSummary
-	Instances      *InstanceReport // app page: the app's self-report, nil when unpolled
-	Events         []Event         // app page: recent console actions, newest first
-	CanPromote     bool            // a signing key is configured on this host
+	// PromoteChannels is the per-row promote select's option list: the
+	// ladder rungs (edge, beta, stable) so a fresh app with zero channels
+	// still has somewhere to promote its first release, unioned with any
+	// channels (including canary/*) the app already has.
+	PromoteChannels []string
+	Instances       *InstanceReport // app page: the app's self-report, nil when unpolled
+	Events          []Event         // app page: recent console actions, newest first
+	CanPromote      bool            // a signing key is configured on this host
 
 	// App page: how a canary channel gets a URL, rendered as commands the
 	// reader can actually run from where they are reading. Computed
@@ -1300,7 +1305,7 @@ func (s *Server) handleAccountHome(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		for _, v := range views {
-			p.Apps = append(p.Apps, summarize(v))
+			p.Apps = append(p.Apps, summarize(v, acct.Sqid))
 		}
 	}
 	// The Trash link, and only when there is something in it. Best-effort: a
@@ -1510,6 +1515,7 @@ func (s *Server) handleAppReleases(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	p.ReleaseSummary = assembleReleaseSummary(p.Detail.Channels)
+	p.PromoteChannels = promoteChannelOptions(p.Detail.Channels)
 	versions, err := Versions(s.cfg.Releases, acct.Sqid, p.AppName)
 	if err != nil {
 		log.Printf("console: versions %s: %v", p.AppName, err)
@@ -1547,22 +1553,22 @@ func (s *Server) handleAppReleases(w http.ResponseWriter, r *http.Request) {
 	// The "how do I give this a URL" copy — not shared chrome (it's computed
 	// per app page, not carried by appPage), but the same fill the Instances
 	// tab's empty state shows: attachHint below.
-	p.AttachCmd, p.AttachEnable = s.attachHint(r.Context(), acct.Sqid, p.AppName)
+	p.AttachCmd, p.AttachEnable = s.attachHint(r.Context(), acct.Sqid, p.AppName, "canary/<name>")
 	s.render(w, http.StatusOK, "app_releases", p)
 }
 
 // attachHint is the "give this channel a URL" advice shown on both the
-// Releases tab (the canary form's copy) and the Instances tab (the empty
-// state, before anything is attached) — one bucket read and one command
-// shape, so a reader who bounces between tabs sees the same door named both
-// times. Bounded and best-effort like every other store read behind an app
-// page: an unreadable instances manifest costs the concrete host shape,
-// never the page.
-func (s *Server) attachHint(ctx context.Context, sqid, app string) (cmd, enable string) {
+// Releases tab (the canary form's copy, channel "canary/<name>") and the
+// Instances tab's empty state (channel "stable" — the Running tab's empty
+// state should not be steering members onto a canary) — one bucket read and
+// one command shape per caller. Bounded and best-effort like every other
+// store read behind an app page: an unreadable instances manifest costs the
+// concrete host shape, never the page.
+func (s *Server) attachHint(ctx context.Context, sqid, app, channel string) (cmd, enable string) {
 	mctx, mcancel := context.WithTimeout(ctx, instanceStoreTimeout)
 	defer mcancel()
 	domain, absent := s.instanceDomainFor(mctx, sqid, app)
-	return attachCommands(app, "canary/<name>", domain, s.cfg.AppsDomain, sqid, absent)
+	return attachCommands(app, channel, domain, s.cfg.AppsDomain, sqid, absent)
 }
 
 // handleAppInstances is what the app is actually running: one row per
@@ -1577,7 +1583,9 @@ func (s *Server) handleAppInstances(w http.ResponseWriter, r *http.Request) {
 	p.Instances = s.instances.Report(r.Context(), p.Detail.Routes)
 	p.AppMetrics = s.appResourceMetrics(r.Context(), p.Detail, acct)
 	p.InstanceRows = assembleInstanceRows(p.Detail, acct, p.AppMetrics)
-	p.AttachCmd, p.AttachEnable = s.attachHint(r.Context(), acct.Sqid, p.AppName)
+	if len(p.InstanceRows) == 0 {
+		p.AttachCmd, p.AttachEnable = s.attachHint(r.Context(), acct.Sqid, p.AppName, "stable")
+	}
 	s.render(w, http.StatusOK, "app_instances", p)
 }
 
@@ -2429,11 +2437,46 @@ func (s *Server) handleRetireCanary(w http.ResponseWriter, r *http.Request) {
 	back("ok", "Retired canary "+name+" — its channel pointer is gone; shipped releases are untouched.")
 }
 
-// summarize folds one AppView into its "your apps" table row.
-func summarize(v AppView) appRow {
-	row := appRow{App: v.App, URL: apexHost(v.Routes)}
-	attention := false
+// promoteChannelOptions is the per-row promote select's option list: the
+// ladder rungs first (so a fresh app with zero channels — nothing in
+// existing — still has somewhere to promote its first release), then any of
+// the app's existing channels not already a rung (canary/* and the like),
+// in their existing order. Ladder rungs are included whether or not the app
+// has them yet — promoting onto a rung that doesn't exist is exactly how it
+// comes to exist.
+func promoteChannelOptions(existing []ChannelView) []string {
+	rungs := []string{release.RungEdge, release.RungBeta, release.RungStable}
+	seen := make(map[string]bool, len(rungs))
+	options := make([]string, 0, len(rungs)+len(existing))
+	for _, r := range rungs {
+		options = append(options, r)
+		seen[r] = true
+	}
+	for _, ch := range existing {
+		if seen[ch.Name] {
+			continue
+		}
+		seen[ch.Name] = true
+		options = append(options, ch.Name)
+	}
+	return options
+}
+
+// summarize folds one AppView into its "your apps" table row. Routes can
+// legitimately belong to another account (RouteView.Account's doc comment)
+// so both the apex-host pick and the failed-route scan are filtered to the
+// viewing account first — otherwise a foreign route can pick this app's URL
+// or trip its "needs attention" verdict.
+func summarize(v AppView, acct string) appRow {
+	var mine []RouteView
 	for _, rt := range v.Routes {
+		if rt.Account == acct {
+			mine = append(mine, rt)
+		}
+	}
+	row := appRow{App: v.App, URL: apexHost(mine)}
+	attention := false
+	for _, rt := range mine {
 		if rt.Status == "failed" {
 			attention = true
 		}

@@ -30,7 +30,7 @@
   <a class="tile" href="{{$.Nav}}/apps/{{$.AppName}}/instances">
     <h2>Machines</h2>
     <p class="tile-value">{{.InstanceTotal}}</p>
-    <p class="tile-detail">{{if eq .InstanceTotal 0}}none yet{{else if .MetricsUnavailable}}no data right now{{else if eq .InstanceExpected 0}}served by the platform{{else}}{{.InstanceReporting}} of {{.InstanceExpected}} responding{{if .InstanceAsleep}} · {{.InstanceAsleep}} asleep{{end}}{{end}}</p>
+    <p class="tile-detail">{{if eq .InstanceTotal 0}}none yet{{else if .MetricsUnavailable}}no data right now{{else if eq .InstanceExpected 0}}served by the platform{{else}}{{.InstanceReporting}} of {{.InstanceExpected}} processes responding{{if .InstanceAsleep}} · {{.InstanceAsleep}} asleep{{end}}{{end}}</p>
   </a>
   <a class="tile" href="{{$.Nav}}/apps/{{$.AppName}}/instances">
     <h2>Resources</h2>
@@ -69,5 +69,5 @@
 </ul>
 <p class="small"><a href="{{.Nav}}/apps/{{.AppName}}/activity">All activity</a></p>
 {{end}}
-{{if not .CanPromote}}<p class="small">Deploys are temporarily unavailable on this console.</p>{{end}}
+{{if not .CanPromote}}<p class="small">Deploys are unavailable on this console — it has no signing key.</p>{{end}}
 {{template "bottom" .}}{{end}}

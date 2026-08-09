@@ -123,11 +123,11 @@ func assembleOverview(view *AppView, acct string, metrics []InstanceMetrics, ver
 		st.InstanceTotal++
 		if rt.Kind == "instance" {
 			st.InstanceExpected++
-		}
-		if reporting[rt.Host] {
-			st.InstanceReporting++
-		} else if rt.Hibernate {
-			st.InstanceAsleep++
+			if reporting[rt.Host] {
+				st.InstanceReporting++
+			} else if rt.Hibernate {
+				st.InstanceAsleep++
+			}
 		}
 	}
 	// Routes and Domains are parallel slices — Assemble appends one of each

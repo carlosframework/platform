@@ -9,7 +9,7 @@
     --bg: #ffffff; --ink: #201d29; --muted: #6f6480;
     --accent: #5b3e96; --accent-strong: #4c3380;
     --accent-soft: rgba(91, 62, 150, 0.09);
-    --rule: #eae7f0; --bad: #b3403a; --warn: #a6790f;
+    --rule: #eae7f0; --bad: #b3403a; --warn: #a6790f; --good: #2f7a4f;
     --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
     --sans: ui-sans-serif, system-ui, -apple-system, sans-serif;
   }
@@ -18,7 +18,7 @@
       --bg: #16141c; --ink: #f0eef6; --muted: #a99ebd;
       --accent: #b394f2; --accent-strong: #c9b2f7;
       --accent-soft: rgba(179, 148, 242, 0.12);
-      --rule: #2c2836; --bad: #e07b76; --warn: #d9a94a;
+      --rule: #2c2836; --bad: #e07b76; --warn: #d9a94a; --good: #5fae7f;
     }
   }
   * { margin: 0; padding: 0; box-sizing: border-box; }
@@ -181,7 +181,7 @@
      row a reader must not skim past — in the warn tone, not .chip-prod's
      red: a silent instance is a problem, not the unreviewed-build outage.
      ok/notdeployed/unknown are bordered facts. */
-  .chip-health-ok { border: 1px solid #2f7a4f; color: #2f7a4f; }
+  .chip-health-ok { border: 1px solid var(--good); color: var(--good); }
   .chip-health-attention { background: var(--warn, #a6790f); color: var(--bg); }
   .chip-health-notdeployed { border: 1px solid var(--rule); color: var(--muted); }
   .chip-health-unknown { border: 1px solid var(--warn, #a6790f); color: var(--warn, #a6790f); }
