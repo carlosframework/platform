@@ -620,9 +620,9 @@ func (s *Server) handleAPITrashApp(w http.ResponseWriter, r *http.Request) {
 		// other bucket failure in this console gets.
 		log.Printf("console: api trash %s/%s: production flag: %v", acct.Sqid, app, err)
 		writeJSON(w, http.StatusConflict, map[string]string{
-			"error": "could not read the production flag for " + app +
-				" — an unreadable flag is treated as production, so deleting is refused." +
-				" Re-declare it with the production switch on the app page, then try again.",
+			"error": "could not read the production setting for " + app +
+				" — when in doubt it's treated as production, so deleting is refused." +
+				" Set it again with the production switch on the app page, then try again.",
 			"console_url": appURL,
 		})
 		return

@@ -2158,14 +2158,14 @@ func (s *Server) handleFastTrack(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if cur.Version != pinned {
-			back("err", "Channel "+channel+" changed while you were confirming — review the fast-track again.")
+			back("err", "Channel "+channel+" changed while you were confirming — review skipping the delay again.")
 			return
 		}
 	}
 	ver, err := release.FastTrack(ctx, s.cfg.Releases, s.cfg.Key, acct.Sqid, app, channel, addr)
 	if err != nil {
 		log.Printf("console: fast-track %s %s: %v", app, channel, err)
-		back("err", "Fast-track failed: "+err.Error())
+		back("err", "Skipping the delay failed: "+err.Error())
 		return
 	}
 	s.audit(acct, app, addr, "fast-track", "skipped the safety delay for "+ver+" on "+channel)
@@ -2280,7 +2280,7 @@ func (s *Server) handleNewCanary(w http.ResponseWriter, r *http.Request) {
 	// so a registry hiccup just falls back to the generic "attach one" copy
 	// rather than failing the create that already succeeded.
 	if hosts, _ := s.channelHosts(app, channel); len(hosts) > 0 {
-		back("ok", "Created canary "+name+" — live at https://"+hosts[0]+" serving "+version+" (canaries never bake).")
+		back("ok", "Created canary "+name+" — live at https://"+hosts[0]+" serving "+version+" (test versions have no safety delay).")
 		return
 	}
 	domain, absent := s.instanceDomainFor(ctx, acct.Sqid, app)
@@ -2288,7 +2288,7 @@ func (s *Server) handleNewCanary(w http.ResponseWriter, r *http.Request) {
 	if enable != "" {
 		create = enable + " && " + create
 	}
-	back("ok", "Created canary "+name+" — "+channel+" serves "+version+" the moment a host follows it, no bake. Attach one: "+create)
+	back("ok", "Created canary "+name+" — "+channel+" serves "+version+" the moment a machine follows it, no safety delay. Attach one: "+create)
 }
 
 // instanceDomainFor answers "where do this app's instance hosts live?" — the

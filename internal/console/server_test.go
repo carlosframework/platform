@@ -917,7 +917,7 @@ func TestCanaryFlow(t *testing.T) {
 	// the box's registry on local disk), so a dashboard must never send its
 	// reader there — the whole point of the instances API path.
 	for _, want := range []string{
-		"Created canary rc", "no bake", "canary/rc",
+		"Created canary rc", "no safety delay", "canary/rc",
 		"carlos instances enable -app kass", "carlos instances create -app kass", "-channel canary/rc",
 	} {
 		if !strings.Contains(body, want) {

@@ -157,7 +157,7 @@ func (s *Server) confirmRollback(w http.ResponseWriter, r *http.Request, addr, r
 			channel + " serves " + cur + " now.",
 			"Rolling back re-points it to " + target + ", the version before this one.",
 		},
-		Note:   "Rollback never bakes — hosts adopt on their next pass.",
+		Note:   "Rollbacks skip the safety delay — machines pick it up within a couple of minutes.",
 		Action: "/a/" + url.PathEscape(acct.Sqid) + "/apps/" + url.PathEscape(app) + "/rollback",
 		// target pins what the card promised: the confirmed POST refuses if
 		// the channel's history has moved on since this was rendered.
