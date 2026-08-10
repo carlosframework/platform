@@ -406,6 +406,17 @@ func Teardown(ctx context.Context, s release.Store, p Provisioner, acct, app str
 	if rec.Grant == nil && rec.Provisioned == nil {
 		return deleteRecordIfUnchanged(ctx, s, acct, app, startKeyID, startBucket)
 	}
+	// Everything below spends backend authority, and a nil Provisioner is a
+	// deployment that has none — an ordinary shape (console Config.
+	// StoreProvisioner documents it), so this is a refusal, not an assertion.
+	// The console's destroy door already refuses an estate it cannot tear down,
+	// but it decides from a record it read a round trip earlier: a grant landing
+	// in between turns a declaration-only teardown into an estate teardown, and
+	// calling through a nil backend would panic the request rather than refuse
+	// it. The record is left exactly as found, which is what a refusal owes.
+	if p == nil {
+		return fmt.Errorf("objstore: %s/%s has backend estate and this deployment has no storage backend configured", acct, app)
+	}
 	// Coordinates: the provisioned block when there is one, since the bucket
 	// an app's data is in is whatever was recorded at provision time. Falling
 	// back to the grant covers the crashed-grant shape above — and the user

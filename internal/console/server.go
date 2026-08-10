@@ -206,12 +206,19 @@ type Config struct {
 	// lives — a walk that guessed would create the next bucket somewhere
 	// else, and the record would say so afterwards.
 	StoreDeployment objstore.Deployment
-	// StoreOperators are the addresses allowed to drive the grant, rotate and
-	// destroy doors (CARLOS_STORE_OPERATORS). Its own list rather than
-	// console ownership on purpose: provisioning spends real money in the
-	// DEPLOYMENT's cloud account, so the authority belongs to whoever runs
-	// the deployment, not to a tenant who owns an account inside it. Empty is
-	// fail-closed — nobody may grant.
+	// StoreOperators are the addresses allowed to drive the GRANT door, and
+	// only that one (CARLOS_STORE_OPERATORS). Its own list rather than
+	// console ownership on purpose: granting CREATES backend estate and
+	// spends real money in the DEPLOYMENT's cloud account, so the authority
+	// belongs to whoever runs the deployment, not to a tenant who owns an
+	// account inside it. Empty is fail-closed — nobody may grant.
+	//
+	// The other two store verbs are deliberately NOT gated on this list.
+	// Rotate and finish are the member's: they re-key an estate that already
+	// exists, cost nothing, and only the member knows when every host has
+	// picked the new pair up. Destroy is the account OWNER's, in the browser,
+	// behind the typed bucket name and a passkey — it spends no money and
+	// destroys only that account's own data.
 	StoreOperators []string
 }
 
@@ -358,6 +365,11 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/rename", s.handleAppRename)
 	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/delete", s.handleAppDelete)
 	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/move", s.handleAppMoveAccount)
+	// The object store's destroy door (appsettings.go, issue #55): the account
+	// owner, the bucket name typed out, and a passkey. It is the only console
+	// route that destroys a customer's objects outside the app trash, and
+	// unlike the trash there is no cooloff behind it.
+	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/store/destroy", s.handleStoreDestroy)
 	s.mux.HandleFunc("POST /a/{sqid}/invite", s.handleInvite)
 	s.mux.HandleFunc("POST /a/{sqid}/invite/revoke", s.handleRevokeInvite)
 	// Owner-only account administration, every one of them behind passkey

@@ -25,12 +25,14 @@ package console
 import (
 	"context"
 	"crypto/subtle"
+	"errors"
 	"log"
 	"net/http"
 	"net/url"
 	"strings"
 	"time"
 
+	"github.com/carlosframework/platform/internal/objstore"
 	"github.com/carlosframework/platform/internal/release"
 )
 
@@ -50,6 +52,40 @@ type SettingsView struct {
 	MismatchTarget string
 	TargetKnown    bool
 	ViewerInTarget bool
+
+	// Store is the app's object store as this page sees it — nil when the
+	// record could not be read (the page says nothing rather than guessing),
+	// and a zero card when there is genuinely no store, which is what the
+	// "ask for one" line renders from.
+	Store *StoreCard
+}
+
+// StoreCard is the Settings tab's view of apps/<acct>/<app>/store.json (issue
+// #55): the three blocks of the record folded into what a person with no box
+// access can read and act on.
+//
+// KeyAge is the age of Provisioned.At and is labelled as the KEY's age
+// everywhere it appears, never as when the store was provisioned: that
+// timestamp moves on every rotation AND on every grant repair (objstore walk.go
+// step 6), so "provisioned 2 minutes ago" would be a sentence the page tells
+// wrongly forever after the first repair.
+//
+// CanDestroy is the affordance, not the authority — the handler re-decides all
+// of it (a page can be hours old, and StoreOperators/ownership are checked
+// there). It is true when there is an estate AND a backend to tear it down
+// with, or when the record is a declaration nobody has acted on, which needs no
+// backend at all because nothing outside the bucket exists yet.
+type StoreCard struct {
+	Declared      bool
+	EnvPrefix     string
+	Granted       bool
+	Backend       string
+	Bucket        string
+	Provisioned   bool
+	KeyID         string
+	KeyAge        string
+	PendingFinish bool
+	CanDestroy    bool
 }
 
 // assembleSettings fills the Settings tab's view. Best-effort by design: a
@@ -71,6 +107,7 @@ func (s *Server) assembleSettings(ctx context.Context, p *page, acct *Account) *
 	default:
 		sv.CanRename = true
 	}
+	sv.Store = s.storeCard(ctx, acct, p.AppName)
 	if ra := p.Detail.RouteAccount; ra != "" {
 		sv.MismatchTarget = ra
 		if target, err := s.store.AccountBySqid(ra); err == nil && target != nil {
@@ -81,6 +118,53 @@ func (s *Server) assembleSettings(ctx context.Context, p *page, acct *Account) *
 		}
 	}
 	return sv
+}
+
+// storeCard folds the store record into the Settings card. Best-effort like
+// everything else this page assembles: a read failure returns nil and the
+// section is simply absent, because "could not read the record" and "there is
+// no store" must not look the same on a page whose destroy button acts on the
+// difference. An absent record is a zero card — the state that renders the one
+// line telling a member how to ask for a store.
+func (s *Server) storeCard(ctx context.Context, acct *Account, app string) *StoreCard {
+	rec, _, err := objstore.Get(ctx, s.cfg.Releases, acct.Sqid, app)
+	if err != nil {
+		log.Printf("console: settings store read %s/%s: %v", acct.Sqid, app, err)
+		return nil
+	}
+	if rec == nil {
+		return &StoreCard{}
+	}
+	card := &StoreCard{}
+	if rec.Declared != nil {
+		card.Declared = true
+		card.EnvPrefix = rec.Declared.EnvPrefix
+	}
+	if g := rec.Grant; g != nil {
+		card.Granted = true
+		card.Backend = g.Backend
+		card.Bucket = g.Bucket
+	}
+	if pr := rec.Provisioned; pr != nil {
+		card.Provisioned = true
+		if pr.Bucket != "" {
+			// The provisioned block wins: the bucket an app's data is in is
+			// whatever was recorded at provision time, which is also the word
+			// the destroy door will make an owner type.
+			card.Bucket = pr.Bucket
+		}
+		card.KeyID = pr.KeyID
+		if !pr.At.IsZero() {
+			card.KeyAge = humanAge(time.Since(pr.At)) + " ago"
+		}
+		card.PendingFinish = pr.PrevKeyID != ""
+	}
+	if card.Granted || card.Provisioned {
+		card.CanDestroy = s.cfg.StoreProvisioner != nil
+	} else {
+		card.CanDestroy = true // a declaration: nothing outside the bucket to tear down
+	}
+	return card
 }
 
 // appDeployEmpty reports whether the bucket holds ANYTHING under the app's
@@ -334,6 +418,132 @@ func (s *Server) handleAppDelete(w http.ResponseWriter, r *http.Request) {
 	s.setFlash(w, "ok", "Moved "+app+" to the trash — restorable there until "+
 		deletedAt.Add(release.TrashCooloff).UTC().Format("2006-01-02")+"; hosts stop serving it on their next pass.")
 	http.Redirect(w, r, "/a/"+url.PathEscape(acct.Sqid)+"/", http.StatusSeeOther)
+}
+
+// handleStoreDestroy dismantles an app's object store (issue #55, objstore spec
+// §9): the bucket's contents, the bucket, the IAM principal holding its key,
+// the delivered variables, and the record naming them — in that order, last
+// first, so a failure anywhere leaves the record still naming a standing
+// estate.
+//
+// It is the sibling of handlePurgeApp (ownership.go) and wears the same
+// ceremony, in the same order handleAppDelete above wears it — session, CSRF,
+// owner's byte-identical 404, the typed confirmation, and requireFreshAuth
+// LAST, so no redirect into Keymail ever happens for someone who should have
+// got a 404:
+//
+//	owner            — a member probing this gets a stranger's answer.
+//	CSRF             — constant-time, before any pending action can be parked.
+//	type the BUCKET  — not the app's name: the bucket is the thing that stops
+//	                   existing, and its objects are what cannot be brought
+//	                   back. A declared-only record has no bucket, so there the
+//	                   word is the app's name — the only noun it has.
+//	no backend       — refused here, before the passkey, on an estate this
+//	                   console has no authority over: no gesture could change
+//	                   the answer, so asking for one would waste it.
+//	requireFreshAuth — LAST of the auth gates.
+//
+// There is no trash for a store and no undo: the objects are gone, and the
+// credentials with them. Teardown itself re-reads the record immediately before
+// the final delete and refuses (wrapping release.ErrCASConflict) if it changed
+// underneath — a grant landing while this form sat open wins, exactly as a
+// restore wins over a purge.
+func (s *Server) handleStoreDestroy(w http.ResponseWriter, r *http.Request) {
+	addr, raw, acct, role, app, ok := s.accountApp(w, r)
+	if !ok {
+		return
+	}
+	if subtle.ConstantTimeCompare([]byte(r.FormValue("csrf")), []byte(raw)) != 1 {
+		s.renderMessage(w, r, http.StatusForbidden, "Refused", "Cross-site request blocked.")
+		return
+	}
+	if role != RoleOwner {
+		http.NotFound(w, r)
+		return
+	}
+	// The local refusal: a flash and the settings tab, mirroring trashFailure's
+	// shape for the Trash page. Not a 404 — everyone reaching it has passed the
+	// ownership gate and is entitled to know what went wrong.
+	fail := func(msg string) {
+		s.setFlash(w, "err", msg)
+		http.Redirect(w, r, "/a/"+url.PathEscape(acct.Sqid)+"/apps/"+url.PathEscape(app)+"/settings", http.StatusSeeOther)
+	}
+	if s.cfg.Releases == nil {
+		fail("No deployment bucket on this host, so this console cannot read the store record — nothing was destroyed.")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), storeTimeout)
+	defer cancel()
+	rec, _, err := objstore.Get(ctx, s.cfg.Releases, acct.Sqid, app)
+	if err != nil {
+		log.Printf("console: store destroy read %s/%s: %v", acct.Sqid, app, err)
+		fail("Could not read “" + app + "”'s object-store record — nothing was destroyed. Try again.")
+		return
+	}
+	if rec == nil {
+		fail("“" + app + "” has no object store, so there is nothing to destroy.")
+		return
+	}
+	want := storeConfirmWord(rec, app)
+	if strings.TrimSpace(r.FormValue("confirm")) != want {
+		fail("Type “" + want + "” exactly to destroy this store. Nothing was destroyed.")
+		return
+	}
+	// Grant OR Provisioned is an estate: a grant block on its own is a grant
+	// that crashed after creating the bucket and the key but before recording
+	// them (objstore.Teardown's own rule), and tearing that down is backend
+	// work like any other.
+	estate := rec.Grant != nil || rec.Provisioned != nil
+	if estate && s.cfg.StoreProvisioner == nil {
+		fail("This console has no storage backend configured (CARLOS_STORE_BACKEND), so it cannot " +
+			"delete “" + app + "”'s bucket or its credentials — nothing was destroyed. An operator of " +
+			"this deployment has to tear it down.")
+		return
+	}
+	if !s.requireFreshAuth(w, r, addr, raw) {
+		return
+	}
+	if err := objstore.Teardown(ctx, s.cfg.Releases, s.cfg.StoreProvisioner, acct.Sqid, app); err != nil {
+		log.Printf("console: store destroy %s/%s: %v", acct.Sqid, app, err)
+		if errors.Is(err, release.ErrCASConflict) {
+			fail("The store changed while you confirmed — nothing was destroyed; reload and try again.")
+			return
+		}
+		fail("Could not destroy “" + app + "”'s object store — it is still there; try again once the " +
+			"backend is reachable.")
+		return
+	}
+	what, flash := "the store declaration", "Withdrew “"+app+"”'s store declaration."
+	if estate {
+		what = "bucket " + want
+		flash = "Destroyed “" + app + "”'s object store: bucket " + want + ", its credentials and the " +
+			"variables they were delivered in are gone."
+	}
+	s.audit(acct, app, addr, "store-destroy", "destroyed the object store ("+what+")")
+	// Box-consumed: the delivered variables were UNSET in the app's config
+	// (objstore.Teardown), so every host still serving this app has an env file
+	// naming a bucket and a key that authenticate against nothing. Without the
+	// bump that stands until the hourly floor comes round.
+	s.bumpSerial(ctx)
+	s.setFlash(w, "ok", flash)
+	http.Redirect(w, r, "/a/"+url.PathEscape(acct.Sqid)+"/apps/"+url.PathEscape(app)+"/settings", http.StatusSeeOther)
+}
+
+// storeConfirmWord is what a person must type to destroy a store: the BUCKET
+// when the record names one, because the bucket and its objects are what stop
+// existing, and the app's own name when it does not — a declaration, where the
+// app IS the whole subject. The fallback also closes the empty-string trap: a
+// grant block with no bucket cannot come from the walk, but it can come from a
+// hand-edited object, and an empty expected word would let an empty form field
+// confirm a destruction.
+func storeConfirmWord(rec *objstore.Record, app string) string {
+	switch {
+	case rec.Provisioned != nil && rec.Provisioned.Bucket != "":
+		return rec.Provisioned.Bucket
+	case rec.Grant != nil && rec.Grant.Bucket != "":
+		return rec.Grant.Bucket
+	}
+	return app
 }
 
 // handleAppMoveAccount is the repair half of an account move: when the

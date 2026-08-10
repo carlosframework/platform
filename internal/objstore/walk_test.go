@@ -1099,6 +1099,39 @@ func TestTeardownDeclaredOnly(t *testing.T) {
 	}
 }
 
+// A deployment with no backend may still tear down a DECLARATION — there is
+// nothing outside the bucket to act on — but an estate refuses instead of
+// dereferencing the nil backend. The console's destroy door decides from a
+// record it read a round trip earlier, so a grant landing in between arrives
+// here as exactly this shape, and a panic would be the difference between a
+// refusal and a 500 over a live bucket.
+func TestTeardownWithNoProvisioner(t *testing.T) {
+	ctx := context.Background()
+	s := release.NewDirStore(t.TempDir())
+	declare(t, s, "bab", "titogo", "TITO_S3")
+
+	if err := Teardown(ctx, s, nil, "bab", "titogo"); err != nil {
+		t.Fatalf("declared-only teardown with no provisioner: %v", err)
+	}
+
+	// Now the same walk over a grant that DID create backend estate.
+	declare(t, s, "bab", "titogo", "TITO_S3")
+	rec, etag, err := Get(ctx, s, "bab", "titogo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec.Grant = &GrantBlock{Backend: "mem", Bucket: "carlos-bab-titogo", At: time.Now(), By: "op@keymail.dev"}
+	if _, err := Put(ctx, s, "bab", "titogo", rec, etag); err != nil {
+		t.Fatal(err)
+	}
+	if err := Teardown(ctx, s, nil, "bab", "titogo"); err == nil {
+		t.Fatal("teardown of a granted store with no provisioner returned nil — it cannot have destroyed anything")
+	}
+	if stored, _, err := Get(ctx, s, "bab", "titogo"); err != nil || stored == nil || stored.Grant == nil {
+		t.Fatalf("the refused teardown did not leave the record intact: %+v %v", stored, err)
+	}
+}
+
 func TestTeardownIdempotentOnAbsent(t *testing.T) {
 	ctx := context.Background()
 	s := release.NewDirStore(t.TempDir())

@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/domains"
+	"github.com/carlosframework/platform/internal/objstore"
 	"github.com/carlosframework/platform/internal/release"
 )
 
@@ -279,6 +280,12 @@ func (s *Server) handleRestoreApp(w http.ResponseWriter, r *http.Request) {
 //	requireFreshAuth  — LAST of the auth gates, so no redirect into Keymail
 //	                    ever happens for someone who should have got a 404.
 //
+// What gets destroyed, and in what order, is the other half of the design: the
+// app's OBJECT STORE goes first (see the block below), because it is the one
+// piece of the app that lives outside the deployment bucket — a real bucket
+// with a real credential — and store.json, which is the only thing naming it,
+// is inside the prefix this purge is about to sweep.
+//
 // Only then does anything get destroyed, and PurgeApp re-reads the marker and
 // re-checks the production flag itself, immediately before deleting: a
 // restore that landed while this form sat open wins, and an app somebody
@@ -310,6 +317,38 @@ func (s *Server) handlePurgeApp(w http.ResponseWriter, r *http.Request) {
 	}
 	if s.cfg.Releases == nil {
 		fail("There is no deployment bucket on this host, so nothing can be deleted here.")
+		return
+	}
+	// A provisioned store is torn down BEFORE the prefix sweep — this door
+	// is the only purge path with backend authority (objstore spec §9;
+	// box-side auto-purge refuses via release.ErrStoreProvisioned). Failure
+	// aborts the purge with the record intact: re-entering resumes.
+	// Guard on Provisioned OR Grant (controller ruling, Task 5 review): a
+	// grant block without a provisioned block is a crashed grant whose
+	// backend estate is real.
+	if rec, _, rerr := objstore.Get(r.Context(), s.cfg.Releases, acct.Sqid, app); rerr == nil && rec != nil && (rec.Provisioned != nil || rec.Grant != nil) {
+		if s.cfg.StoreProvisioner == nil {
+			fail("“" + app + "” has a provisioned object store, and this console has no storage backend configured (CARLOS_STORE_BACKEND) — it cannot be deleted here until the store is torn down.")
+			return
+		}
+		if terr := objstore.Teardown(r.Context(), s.cfg.Releases, s.cfg.StoreProvisioner, acct.Sqid, app); terr != nil {
+			log.Printf("console: purge store teardown %s/%s: %v", acct.Sqid, app, terr)
+			fail("Could not tear down “" + app + "”'s object store — nothing was deleted; try again.")
+			return
+		}
+		// rec.Provisioned may be nil here (crashed-grant shape) — name the
+		// bucket from Grant, which the guard condition proves non-nil when
+		// Provisioned is.
+		bucket := ""
+		if rec.Provisioned != nil {
+			bucket = rec.Provisioned.Bucket
+		} else if rec.Grant != nil {
+			bucket = rec.Grant.Bucket
+		}
+		s.audit(acct, app, addr, "store-destroy", "tore down the object store (bucket "+bucket+") during permanent deletion")
+	} else if rerr != nil {
+		log.Printf("console: purge store read %s/%s: %v", acct.Sqid, app, rerr)
+		fail("Could not read “" + app + "”'s object-store record — nothing was deleted; try again.")
 		return
 	}
 	if err := release.PurgeApp(r.Context(), s.cfg.Releases, s.cfg.ReleasePub, acct.Sqid, app, time.Now()); err != nil {
@@ -358,6 +397,17 @@ func purgeAdvice(err error, app string) string {
 	case errors.Is(err, release.ErrNotTrashed):
 		return "“" + app + "” is not in the trash, so nothing was deleted. It may have been " +
 			"restored, or already deleted, since this page was loaded."
+	case errors.Is(err, release.ErrStoreProvisioned):
+		// Belt and braces: handlePurgeApp tears a store down before it gets
+		// here, so reaching this means the record changed under the door — or
+		// that PurgeApp could not READ it. The guard wraps this sentinel for
+		// an unreadable or unparseable store.json as well as for a store that
+		// really is there (release/trash.go), so the sentence must not claim
+		// certainty it does not have: "has (or may have)" is the whole truth,
+		// and both ways out are named because only one of them will apply.
+		return "“" + app + "” has (or may have) a provisioned object store that this deletion could " +
+			"not verify as gone — tear it down on the app's Settings page, or try again once the " +
+			"store record is readable. Nothing was deleted."
 	case strings.Contains(err.Error(), "cannot read the production flag"):
 		return "Could not read the production setting for “" + app + "” — an unreadable flag is treated " +
 			"as production, so deleting is refused. Set it again with the production switch on the " +
