@@ -43,6 +43,23 @@ func (d *deletableStore) Delete(_ context.Context, key string) error {
 	return nil
 }
 
+// ListMod forwards to the wrapped store's ModLister. Both production stores
+// (DirStore, S3Store) implement it; deletableStore's embedded field is
+// declared as the release.Store INTERFACE, so Go's promotion rules only
+// carry that interface's own methods onto deletableStore — ListMod, being
+// outside it, is otherwise silently dropped even though the concrete value
+// underneath answers it. release.PruneEligible fails closed without a
+// ModLister, and the console door this fixture exercises (issue #136) is a
+// real consumer of it, so the double must forward rather than lie about
+// what a production store can do.
+func (d *deletableStore) ListMod(ctx context.Context, prefix string) ([]release.KeyMod, error) {
+	ml, ok := d.Store.(release.ModLister)
+	if !ok {
+		return nil, fmt.Errorf("deletablestore: wrapped store has no ListMod")
+	}
+	return ml.ListMod(ctx, prefix)
+}
+
 // buildFixtures makes a little platform: a registry with routes for apps
 // kass (ready instance on stable) and otherapp, and a deployment bucket with
 // kass v1 promoted to stable and v2 to canary/x. Shared with server_test.go.

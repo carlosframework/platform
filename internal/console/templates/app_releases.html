@@ -38,6 +38,10 @@
 </section>
 {{end}}
 
+{{if .RetentionKeep}}
+<p class="small">Retention: the newest {{.RetentionKeep}} releases are kept; older releases not promoted, tagged, or recently shipped are pruned automatically.</p>
+{{end}}
+
 {{if .Versions}}
 <details class="reveal" open>
 <summary>All versions ({{len .Versions}})</summary>

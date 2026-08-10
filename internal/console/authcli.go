@@ -230,6 +230,12 @@ func (s *Server) registerCLIRoutes() {
 	// promote and rollback, and the only one whose subject is a running
 	// process rather than a pointer.
 	s.mux.HandleFunc("POST /api/cli/apps/{account}/{app}/restart", s.handleAPIRestart)
+	// `carlos releases retention` (issue #136): a member's ambient-prune
+	// policy — read, set, clear, preview. Same identity gates as every
+	// door here; the safety list in release.PruneEligible is what keeps a
+	// policy from ever deleting anything promoted, tagged, or recent.
+	s.mux.HandleFunc("GET /api/cli/apps/{account}/{app}/retention", s.handleAPIRetentionGet)
+	s.mux.HandleFunc("POST /api/cli/apps/{account}/{app}/retention", s.handleAPIRetentionSet)
 	// The version-target, tags and releases-list API (apiversion.go,
 	// release versioning spec 2026-08-08). GET .../releases coexists with
 	// the POST above on the SAME path — a distinct method route, not a

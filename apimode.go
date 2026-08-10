@@ -454,6 +454,55 @@ func (s *apiSession) restart(ctx context.Context, a apiAcct, app string) (apiRes
 	return res, nil
 }
 
+// apiRetentionResult mirrors the console's retention answer: the policy as
+// recorded, plus the console's own count of currently-eligible versions —
+// computed console-side because this terminal has no bucket. Eligible is a
+// pointer: nil means the console could not compute the count, which the CLI
+// says out loud rather than printing a lying zero.
+type apiRetentionResult struct {
+	Account          string   `json:"account"`
+	App              string   `json:"app"`
+	Keep             int      `json:"keep"`
+	Off              bool     `json:"off"`
+	DryRun           bool     `json:"dry_run"`
+	Eligible         *int     `json:"eligible"`
+	Total            int      `json:"total"`
+	EligibleVersions []string `json:"eligible_versions"`
+}
+
+func (s *apiSession) retention(ctx context.Context, a apiAcct, app string) (apiRetentionResult, error) {
+	status, body, err := s.getJSON(ctx, apiPath(a, app, "/retention"))
+	return decodeRetention(status, body, err)
+}
+
+func (s *apiSession) setRetention(ctx context.Context, a apiAcct, app string, keep int, off, dryRun bool) (apiRetentionResult, error) {
+	in := struct {
+		Keep   int  `json:"keep,omitempty"`
+		Off    bool `json:"off,omitempty"`
+		DryRun bool `json:"dry_run,omitempty"`
+	}{keep, off, dryRun}
+	status, body, err := s.postJSON(ctx, apiPath(a, app, "/retention"), in)
+	return decodeRetention(status, body, err)
+}
+
+func decodeRetention(status int, body []byte, err error) (apiRetentionResult, error) {
+	if err != nil {
+		return apiRetentionResult{}, err
+	}
+	if status != http.StatusOK {
+		if status == http.StatusNotFound {
+			return apiRetentionResult{}, fmt.Errorf("%w — or this console predates `carlos releases retention` "+
+				"(deploy a console built from current main)", apiErrorFromBody(status, body))
+		}
+		return apiRetentionResult{}, apiErrorFromBody(status, body)
+	}
+	var res apiRetentionResult
+	if err := json.Unmarshal(body, &res); err != nil {
+		return apiRetentionResult{}, fmt.Errorf("retention: unreadable response: %w", err)
+	}
+	return res, nil
+}
+
 // channels reads one app's channel ladder through the console.
 func (s *apiSession) channels(ctx context.Context, a apiAcct, app string) ([]apiChannel, error) {
 	status, body, err := s.getJSON(ctx, apiPath(a, app, "/channels"))

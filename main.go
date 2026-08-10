@@ -68,6 +68,13 @@ func main() {
 	case "channels":
 		runChannels(args)
 	case "releases":
+		// One sub-verb, `retention` — the `carlos version target` judgment
+		// call: flags-only verbs stay flat until a word genuinely names a
+		// different action, and a policy write is not a listing.
+		if len(args) > 0 && args[0] == "retention" {
+			runReleasesRetention(args[1:])
+			return
+		}
 		runReleases(args)
 	case "rollback":
 		runRollback(args)
