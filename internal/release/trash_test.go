@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"errors"
+	"os"
 	"slices"
 	"strings"
 	"testing"
@@ -343,5 +344,128 @@ func TestPurgeAppIsIdempotent(t *testing.T) {
 	}
 	if err := PurgeApp(ctx, s, pub, "bab", "derp", time.Now()); !errors.Is(err, ErrNotTrashed) {
 		t.Fatalf("second purge = %v, want ErrNotTrashed", err)
+	}
+}
+
+// storeJSON writes apps/<acct>/<app>/store.json, overwriting whatever is
+// there — the purge guard's input, hand-rolled here because release cannot
+// import objstore (objstore imports release). The bytes ARE the contract.
+func storeJSON(t *testing.T, s Store, acct, app, body string) {
+	t.Helper()
+	key := "apps/" + acct + "/" + app + "/store.json"
+	_, etag, err := s.Get(ctx, key)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		t.Fatal(err)
+	}
+	if _, err := s.Put(ctx, key, []byte(body), etag); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Contract 6: a store with backend estate refuses the purge. Auto-purge runs
+// on boxes; boxes hold no backend authority, so a swept store.json is a paid
+// bucket nothing remembers. BOTH witnesses count: `provisioned` (the finished
+// store) and `grant` (a grant that may have crashed after creating the bucket
+// and the IAM user but before recording them). A declared-only record has no
+// estate behind it and is swept like any other object.
+func TestPurgeAppRefusesProvisionedOrGrantedStore(t *testing.T) {
+	_, pub := testKeys(t)
+
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{"provisioned", `{"schema":1,"app":"derp","declared":{"env_prefix":"CARLOS_STORE"},"provisioned":{"bucket":"carlos-store-tito-bab-derp","key_id":"AKIA"}}`},
+		// A grant block with NO provisioned block: the earliest bucket-visible
+		// witness that backend estate may already exist.
+		{"grant-only", `{"schema":1,"app":"derp","declared":{"env_prefix":"CARLOS_STORE"},"grant":{"backend":"aws","by":"paul@keymail.dev"}}`},
+		// Unreadable is not "no store" — same direction as the production flag.
+		{"unparseable", `{"schema":1,`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := NewDirStore(t.TempDir())
+			keys := seedApp(t, s, "bab", "derp")
+			storeJSON(t, s, "bab", "derp", tc.body)
+			if err := TrashApp(ctx, s, "bab", "derp", "paul@keymail.dev", time.Now().Add(-31*24*time.Hour)); err != nil {
+				t.Fatal(err)
+			}
+			err := PurgeApp(ctx, s, pub, "bab", "derp", time.Now())
+			if !errors.Is(err, ErrStoreProvisioned) {
+				t.Fatalf("PurgeApp = %v, want ErrStoreProvisioned", err)
+			}
+			// The refusal names the app: one line in the auto-purge log has to
+			// be enough to know which store needs tearing down.
+			if !strings.Contains(err.Error(), "bab/derp") {
+				t.Errorf("refusal %q does not name the app", err)
+			}
+			if got := listUnder(t, s, "apps/bab/derp/"); len(got) != len(keys)+2 {
+				t.Fatalf("a refused purge destroyed objects: %v", got)
+			}
+		})
+	}
+
+	// Declared-only: no backend estate exists, so the purge proceeds and
+	// sweeps store.json along with everything else.
+	t.Run("declared-only", func(t *testing.T) {
+		s := NewDirStore(t.TempDir())
+		seedApp(t, s, "bab", "derp")
+		storeJSON(t, s, "bab", "derp", `{"schema":1,"app":"derp","declared":{"env_prefix":"CARLOS_STORE"}}`)
+		if err := TrashApp(ctx, s, "bab", "derp", "paul@keymail.dev", time.Now().Add(-31*24*time.Hour)); err != nil {
+			t.Fatal(err)
+		}
+		if err := PurgeApp(ctx, s, pub, "bab", "derp", time.Now()); err != nil {
+			t.Fatalf("PurgeApp of a declared-only store: %v", err)
+		}
+		if got := listUnder(t, s, "apps/bab/derp/"); len(got) != 0 {
+			t.Fatalf("purge left objects behind: %v", got)
+		}
+	})
+
+	// An explicitly null block is absent, not present: a record that has been
+	// torn down keeps its keys with null values and must not wedge the purge.
+	t.Run("null-blocks", func(t *testing.T) {
+		s := NewDirStore(t.TempDir())
+		seedApp(t, s, "bab", "derp")
+		storeJSON(t, s, "bab", "derp", `{"schema":1,"app":"derp","grant":null,"provisioned":null}`)
+		if err := TrashApp(ctx, s, "bab", "derp", "paul@keymail.dev", time.Now().Add(-31*24*time.Hour)); err != nil {
+			t.Fatal(err)
+		}
+		if err := PurgeApp(ctx, s, pub, "bab", "derp", time.Now()); err != nil {
+			t.Fatalf("PurgeApp of a torn-down store: %v", err)
+		}
+	})
+}
+
+// erroringGetStore fails Get for one key with something that is NOT
+// os.ErrNotExist — the transport-level "I cannot tell you whether this app
+// has a store" the guard must refuse on.
+type erroringGetStore struct {
+	Store
+	failKey string
+}
+
+func (e erroringGetStore) Get(ctx context.Context, key string) ([]byte, string, error) {
+	if key == e.failKey {
+		return nil, "", errors.New("injected: get failed")
+	}
+	return e.Store.Get(ctx, key)
+}
+
+// Contract 6b: a store record the box cannot READ refuses too. "I could not
+// ask" is not "there is no store".
+func TestPurgeAppRefusesUnreadableStoreRecord(t *testing.T) {
+	_, pub := testKeys(t)
+	base := NewDirStore(t.TempDir())
+	s := erroringGetStore{Store: base, failKey: "apps/bab/derp/store.json"}
+	keys := seedApp(t, base, "bab", "derp")
+	if err := TrashApp(ctx, base, "bab", "derp", "paul@keymail.dev", time.Now().Add(-31*24*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	err := PurgeApp(ctx, s, pub, "bab", "derp", time.Now())
+	if err == nil {
+		t.Fatal("purge acted on an unreadable store record")
+	}
+	if got := listUnder(t, base, "apps/bab/derp/"); len(got) != len(keys)+1 {
+		t.Fatalf("a refused purge destroyed objects: %v", got)
 	}
 }

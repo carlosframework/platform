@@ -3,6 +3,8 @@ package objstore
 import (
 	"context"
 	"crypto/ecdh"
+	"crypto/ed25519"
+	"crypto/rand"
 	"errors"
 	"os"
 	"strings"
@@ -1291,4 +1293,73 @@ func TestTeardownRefusesConcurrentRegrant(t *testing.T) {
 	if err != nil || stored == nil || stored.Provisioned == nil || stored.Provisioned.KeyID != "MEMKEY99" {
 		t.Fatalf("the competing grant's record was erased: %+v, %v", stored, err)
 	}
+}
+
+// TestPurgeGuardSeesOurRecord pins the PARSE AGREEMENT between this package
+// and release.PurgeApp. release cannot import objstore (objstore imports
+// release), so PurgeApp re-parses `grant` and `provisioned` out of store.json
+// with a local struct of its own. That guard is what stops a box's auto-purge
+// from sweeping away the only record of a paid bucket and a live IAM user.
+// Records written HERE, by the real writer, must trip it — for the finished
+// store and for the crashed grant alike.
+func TestPurgeGuardSeesOurRecord(t *testing.T) {
+	ctx := context.Background()
+	_, pub := testSealKeypair(t)
+	relPub, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Past the cooloff, so nothing but the store guard stands between the
+	// purge and destruction.
+	backdated := time.Now().Add(-2 * release.TrashCooloff)
+
+	t.Run("provisioned", func(t *testing.T) {
+		s := release.NewDirStore(t.TempDir())
+		p := NewMemProvisioner("eu-west-1")
+		rec := rotateFixture(t, s, pub, p) // declare + Grant: a real provisioned record
+		if rec.Provisioned == nil {
+			t.Fatal("fixture produced no provisioned block")
+		}
+		if err := release.TrashApp(ctx, s, "bab", "titogo", "paul@keymail.dev", backdated); err != nil {
+			t.Fatal(err)
+		}
+		err := release.PurgeApp(ctx, s, relPub, "bab", "titogo", time.Now())
+		if !errors.Is(err, release.ErrStoreProvisioned) {
+			t.Fatalf("PurgeApp over a provisioned record = %v, want release.ErrStoreProvisioned", err)
+		}
+		if _, _, err := s.Get(ctx, Key("bab", "titogo")); err != nil {
+			t.Fatalf("the refused purge destroyed store.json: %v", err)
+		}
+	})
+
+	t.Run("crashed-grant", func(t *testing.T) {
+		s := release.NewDirStore(t.TempDir())
+		p := NewMemProvisioner("eu-west-1")
+		crashedGrant(t, s, p) // grant block, no provisioned block, live estate
+		if err := release.TrashApp(ctx, s, "bab", "titogo", "paul@keymail.dev", backdated); err != nil {
+			t.Fatal(err)
+		}
+		err := release.PurgeApp(ctx, s, relPub, "bab", "titogo", time.Now())
+		if !errors.Is(err, release.ErrStoreProvisioned) {
+			t.Fatalf("PurgeApp over a crashed grant = %v, want release.ErrStoreProvisioned", err)
+		}
+	})
+
+	// The other direction, so the guard cannot pass by refusing everything: a
+	// declared-only record has no backend estate and is purged like any other
+	// object. This is also the state Teardown leaves behind (it deletes the
+	// record outright), which is how a torn-down app becomes purgeable.
+	t.Run("declared-only-purges", func(t *testing.T) {
+		s := release.NewDirStore(t.TempDir())
+		declare(t, s, "bab", "titogo", "TITO_S3")
+		if err := release.TrashApp(ctx, s, "bab", "titogo", "paul@keymail.dev", backdated); err != nil {
+			t.Fatal(err)
+		}
+		if err := release.PurgeApp(ctx, s, relPub, "bab", "titogo", time.Now()); err != nil {
+			t.Fatalf("PurgeApp over a declared-only record: %v", err)
+		}
+		if _, _, err := s.Get(ctx, Key("bab", "titogo")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("store.json survived the purge: %v", err)
+		}
+	})
 }

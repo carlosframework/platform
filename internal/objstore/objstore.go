@@ -50,6 +50,15 @@ type Provisioned struct {
 // Record is apps/<acct>/<app>/store.json — three blocks for three actors
 // (member declares, operator grants, console provisions). The secret key is
 // never here; it exists only sealed inside config.json.
+//
+// PARSER LIST: this package is not the only reader of this shape.
+// release.PurgeApp parses `grant` and `provisioned` out of these bytes with
+// its own local struct — release cannot import objstore, because objstore
+// imports release — and REFUSES the box-side auto-purge when either block is
+// present. Rename or restructure either key here and that fleet-wide guard
+// silently stops seeing backend estate; the mirror test in walk_test.go
+// (TestPurgeGuardSeesOurRecord) exists to fail loudly if that ever happens.
+// Additive changes are safe; these two names are not free to move.
 type Record struct {
 	Schema      int          `json:"schema"`
 	App         string       `json:"app"`

@@ -105,6 +105,11 @@ func RestoreApp(ctx context.Context, s Store, acct, app string) error {
 // "already done", not as a failure worth alarming about.
 var ErrNotTrashed = errors.New("release: app is not in the trash")
 
+// ErrStoreProvisioned is PurgeApp's refusal to destroy an app whose object
+// store has (or may have) backend estate behind it — see the guard in
+// PurgeApp for why a box is the wrong actor to decide otherwise.
+var ErrStoreProvisioned = errors.New("release: app has a provisioned object store — tear it down via the console before purging")
+
 // PurgeApp irreversibly destroys a trashed app's bucket objects: every key
 // under apps/<acct>/<app>/, the trash marker LAST, so a purge that dies
 // half-way leaves a trashed app with fewer objects rather than a live app
@@ -148,6 +153,43 @@ func PurgeApp(ctx context.Context, s Store, pub ed25519.PublicKey, acct, app str
 		return fmt.Errorf("release: %s/%s is flagged production — a trashed production app should be impossible; refusing to purge", acct, app)
 	}
 	prefix := appPrefix(acct, app)
+	// An object store with backend estate refuses the purge outright (objstore
+	// spec §9): auto-purge runs on BOXES, boxes hold no backend authority, and
+	// a swept store.json is a paid bucket and a live IAM user that nothing
+	// remembers. The console's purge door tears the store down first and only
+	// then re-enters here.
+	//
+	// BOTH blocks count. `provisioned` is the finished store; `grant` on its
+	// own is a grant that crashed after creating the bucket and the user but
+	// before recording them — the earliest bucket-visible witness that estate
+	// exists. Refusing on either keeps the box on the safe side of a crash.
+	//
+	// Parsed minimally IN PLACE: release cannot import objstore (objstore
+	// imports release), so this file is on store.json's parser list,
+	// deliberately — the consumer list for a storage shape is everything that
+	// PARSES it, not everything that calls its API. objstore.Record carries
+	// the matching note; a block renamed there without changing this struct
+	// silently disarms the guard. objstore/walk_test.go pins the agreement.
+	//
+	// Unreadable — transport error or bytes that will not parse — refuses too,
+	// the same direction as the production flag: "I could not ask" is not "no
+	// store". Absent is fine; most apps never declare one.
+	if raw, _, err := s.Get(ctx, prefix+"store.json"); err == nil {
+		var rec struct {
+			Grant       *json.RawMessage `json:"grant"`
+			Provisioned *json.RawMessage `json:"provisioned"`
+		}
+		if jerr := json.Unmarshal(raw, &rec); jerr != nil {
+			return fmt.Errorf("release: %s/%s: unparseable %sstore.json — refusing to purge: %w: %v",
+				acct, app, prefix, ErrStoreProvisioned, jerr)
+		}
+		if rec.Provisioned != nil || rec.Grant != nil {
+			return fmt.Errorf("%s/%s: %w", acct, app, ErrStoreProvisioned)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("release: %s/%s: cannot read %sstore.json — refusing to purge: %w: %v",
+			acct, app, prefix, ErrStoreProvisioned, err)
+	}
 	marker := AppTombstoneKey(acct, app)
 	keys, err := s.List(ctx, prefix)
 	if err != nil {
