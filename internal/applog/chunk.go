@@ -7,6 +7,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/carlosframework/platform/internal/release"
@@ -46,10 +48,38 @@ func HourPrefix(acct, app, box, hour string) string {
 }
 
 // ChunkKey names one flushed chunk: seq is the first record's per-box
-// sequence number, zero-padded so lexical listing order is numeric order.
-// Chunks are written once and never appended or rewritten (spec §3).
-func ChunkKey(acct, app, box, hour string, seq uint64) string {
-	return fmt.Sprintf("%s%012d.jsonl.gz", HourPrefix(acct, app, box, hour), seq)
+// sequence number, zero-padded (16 digits — seq is milliseconds-based, see
+// NewSink) so lexical listing order is numeric order, and size is the
+// object's own byte length. Size lives IN the key on purpose:
+// release.Store's List returns keys only, and retention's byte cap needs
+// sizes — embedding them costs a suffix, extending the Store interface
+// costs every implementation. Chunks are written once and never appended
+// or rewritten (spec §3).
+func ChunkKey(acct, app, box, hour string, seq uint64, size int) string {
+	return fmt.Sprintf("%s%016d-%d.jsonl.gz", HourPrefix(acct, app, box, hour), seq, size)
+}
+
+// ChunkKeySize recovers the byte size a ChunkKey carries, false for any key
+// not shaped like one (retention treats unparsable as size-unknown = 0 —
+// age still prunes it, the byte cap just cannot count it).
+func ChunkKeySize(key string) (int64, bool) {
+	base := key
+	if i := strings.LastIndexByte(base, '/'); i >= 0 {
+		base = base[i+1:]
+	}
+	base, ok := strings.CutSuffix(base, ".jsonl.gz")
+	if !ok {
+		return 0, false
+	}
+	_, sizeStr, ok := strings.Cut(base, "-")
+	if !ok {
+		return 0, false
+	}
+	n, err := strconv.ParseInt(sizeStr, 10, 64)
+	if err != nil || n < 0 {
+		return 0, false
+	}
+	return n, true
 }
 
 // EncodeChunk renders records as gzipped JSONL, one record per line.

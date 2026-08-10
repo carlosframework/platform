@@ -48,9 +48,19 @@ func TestKeysAndHourFormat(t *testing.T) {
 	if got := HourPrefix("bde", "lpay", "box1", "2026-08-10-21"); got != "apps/bde/lpay/logs/box1/2026-08-10-21/" {
 		t.Fatalf("HourPrefix = %q", got)
 	}
-	// Zero-padded so lexical order is numeric order.
-	if got := ChunkKey("bde", "lpay", "box1", "2026-08-10-21", 41822); got != "apps/bde/lpay/logs/box1/2026-08-10-21/000000041822.jsonl.gz" {
-		t.Fatalf("ChunkKey = %q", got)
+	// Zero-padded so lexical order is numeric order; the byte size rides in
+	// the key so retention can count without a Store interface change.
+	key := ChunkKey("bde", "lpay", "box1", "2026-08-10-21", 41822, 8123)
+	if key != "apps/bde/lpay/logs/box1/2026-08-10-21/0000000000041822-8123.jsonl.gz" {
+		t.Fatalf("ChunkKey = %q", key)
+	}
+	if n, ok := ChunkKeySize(key); !ok || n != 8123 {
+		t.Fatalf("ChunkKeySize = %d, %v", n, ok)
+	}
+	for _, bad := range []string{"x/no-size.jsonl.gz", "x/whatever.json", "0000000000041822-8123.jsonl.gz.bak"} {
+		if _, ok := ChunkKeySize(bad); ok {
+			t.Errorf("ChunkKeySize(%q) parsed", bad)
+		}
 	}
 }
 

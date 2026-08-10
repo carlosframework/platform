@@ -209,4 +209,7 @@ the drop is recorded in-stream (synthetic record) and visible in the CLI.
 - Unit-tenant journald ingestion (stage 2).
 - Edge request lines (stage 2) and the release join (stage 3).
 - Full-text index/search over all history; alerting on log content.
-- Console web UI tab (API + CLI first; the tab reads the same endpoint).
+
+(The console web UI Logs tab on the app page IS stage 1 — Paul, 2026-08-10:
+a member should see logs in the console, not only through the CLI. It
+renders the same merged timeline server-side with stream/since filters.)

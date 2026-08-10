@@ -29,7 +29,9 @@ type Sink struct {
 
 	mu   sync.Mutex
 	apps map[AppKey]*appBuf
-	seq  uint64 // per box process, shared across apps — the follow cursor's spine
+	seq  uint64 // monotonic across apps AND restarts — the follow cursor's spine
+
+	notify chan struct{} // poked (non-blocking) on Event; the ship loop's fast-flush signal
 }
 
 type appBuf struct {
@@ -41,7 +43,13 @@ type appBuf struct {
 }
 
 // NewSink returns a Sink stamping records with box and timestamps from now
-// (a seam so tests control the clock).
+// (a seam so tests control the clock). The sequence counter starts at the
+// construction instant's UnixMilli rather than zero: chunk keys embed the
+// first record's seq, and per-box seq order is a promise the cursor relies
+// on — a restart that re-based to zero would write keys that sort BEFORE
+// last boot's and break exact per-box ordering. Milliseconds always outrun
+// the admitted line rate (the rate cap is ~17 KiB/s), so a rebase lands
+// above everything the previous process numbered.
 func NewSink(box string, now func() time.Time) *Sink {
 	return &Sink{
 		MaxBytesPerApp: 4 << 20,
@@ -50,7 +58,27 @@ func NewSink(box string, now func() time.Time) *Sink {
 		box:            box,
 		now:            now,
 		apps:           make(map[AppKey]*appBuf),
+		seq:            uint64(now().UnixMilli()),
+		notify:         make(chan struct{}, 1),
 	}
+}
+
+// Wake is the ship loop's fast-flush signal: it receives after an Event has
+// been buffered, so a wake failure reaches the bucket in seconds rather
+// than at the next tick (spec §5). Level-triggered and lossy by design —
+// one pending poke summarizes any number of events.
+func (s *Sink) Wake() <-chan struct{} { return s.notify }
+
+// Known lists every app this sink has ever buffered for, in no particular
+// order — the ship loop's retention worklist.
+func (s *Sink) Known() []AppKey {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]AppKey, 0, len(s.apps))
+	for k := range s.apps {
+		out = append(out, k)
+	}
+	return out
 }
 
 // App buffers one line of app output for (acct, app), parsing structured
@@ -84,13 +112,17 @@ func (s *Sink) App(acct, app, host, line string) {
 // a bug, not a budget).
 func (s *Sink) Event(acct, app, host, level, msg string) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	s.append(s.buf(AppKey{acct, app}), Record{
 		Host:   host,
 		Stream: StreamPlatform,
 		Level:  level,
 		Msg:    msg,
 	})
+	s.mu.Unlock()
+	select { // non-blocking: a pending poke already says everything
+	case s.notify <- struct{}{}:
+	default:
+	}
 }
 
 // Drain returns everything buffered, keyed by app, and resets the buffers

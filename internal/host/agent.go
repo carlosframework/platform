@@ -91,6 +91,7 @@ import (
 
 	"github.com/carlosframework/platform/internal/activator"
 	"github.com/carlosframework/platform/internal/appconfig"
+	"github.com/carlosframework/platform/internal/applog"
 	"github.com/carlosframework/platform/internal/caps"
 	"github.com/carlosframework/platform/internal/cgroup"
 	"github.com/carlosframework/platform/internal/domains"
@@ -139,6 +140,15 @@ func RunAgent(args []string) {
 	// per-instance readings.
 	cgm := cgroup.Setup(log.Printf)
 
+	// Log shipping (`carlos logs`): one sink for every producer in this
+	// process, armed only when a bucket exists to ship to — a nil sink
+	// leaves every producer exactly as before (no tees, no pipes, no
+	// events). The box identity is the one metrics publishes under.
+	var logSink *applog.Sink
+	if resolveStatusBucket(os.Getenv) != "" {
+		logSink = applog.NewSink(status.Label(readMachineID()), time.Now)
+	}
+
 	cfg, err := activator.ConfigFromEnv()
 	if err != nil {
 		log.Fatalf("agent: %v", err)
@@ -150,17 +160,24 @@ func RunAgent(args []string) {
 		// the split backend dispatches per route on Backing. Note the arming
 		// gate is still the hibernate bucket env even though unit tenants
 		// never touch the bucket — one opt-in switch for the whole activator.
+		eb := &activator.ExecBackend{
+			Cfg:         *cfg,
+			OptDir:      release.OptDir(),
+			DataDir:     dd,
+			Cache:       cache,
+			Materialize: materializeHook(reg, dd),
+			Cgroups:     cgm,
+		}
+		if logSink != nil { // a typed-nil in the interface would NOT be nil
+			eb.Logs = logSink
+		}
 		svc = activator.New(*cfg, &activator.SplitBackend{
-			Exec: &activator.ExecBackend{
-				Cfg:         *cfg,
-				OptDir:      release.OptDir(),
-				DataDir:     dd,
-				Cache:       cache,
-				Materialize: materializeHook(reg, dd),
-				Cgroups:     cgm,
-			},
+			Exec: eb,
 			Unit: &activator.UnitBackend{OptDir: release.OptDir()},
 		}, reg) // the registry satisfies activator.DueStore directly
+		if logSink != nil {
+			svc.Logs = logSink
+		}
 		svc.Start()
 		act = svc
 		log.Printf("agent: hibernation activator armed (bucket %s, idle %s)", cfg.Bucket, cfg.Idle)
@@ -168,6 +185,9 @@ func RunAgent(args []string) {
 
 	go adoptLoop(reg, svc)
 	go fastConvergeLoop(reg, svc)
+	if logSink != nil {
+		go logshipLoop(logSink, status.Label(readMachineID()))
+	}
 	go statusLoop(reg)
 	go domainsLoop(reg, peekAcmeCache(args))
 	go instancesLoop(reg)
