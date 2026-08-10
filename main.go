@@ -61,6 +61,8 @@ func main() {
 		runDeploy(args)
 	case "restart":
 		runRestart(args)
+	case "logs":
+		runLogs(args)
 	case "channels":
 		runChannels(args)
 	case "releases":
@@ -130,6 +132,8 @@ Your apps — ship and run software on a CARLOS deployment
   env             plain per-app config vars: set | unset | list
   secrets         sealed per-app secrets: set | unset | list | genkey
   instances       an app's instances: enable | create | list | delete
+  logs            an app's merged log timeline: its own output plus platform
+                   events (wakes, restarts, failures); -f follows live
   ledger          open ledgers: append | head | list | publish | blob | verify
   vet             check a release against the platform contract
 

@@ -32,6 +32,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/appconfig"
+	"github.com/carlosframework/platform/internal/applog"
 	"github.com/carlosframework/platform/internal/caps"
 	"github.com/carlosframework/platform/internal/ledger"
 )
@@ -1080,6 +1081,41 @@ func (s *apiSession) instanceList(ctx context.Context, a apiAcct, app string) ([
 		return nil, false, fmt.Errorf("instances list: unreadable response: %w", err)
 	}
 	return res.Instances, res.Truncated, nil
+}
+
+// apiLogsResponse is the console's logs answer (internal/console/apilogs.go)
+// — records are applog's own wire shape, decoded as-is.
+type apiLogsResponse struct {
+	Records   []applog.Record `json:"records"`
+	Truncated bool            `json:"truncated"`
+	Cursor    string          `json:"cursor"`
+}
+
+// logsGet reads one window (or one follow increment) of an app's merged log
+// timeline. query carries the filter params exactly as the endpoint speaks
+// them; apiPath may already hold a query (exact=sqid), hence the separator
+// dance.
+func (s *apiSession) logsGet(ctx context.Context, a apiAcct, app string, query url.Values) (apiLogsResponse, error) {
+	path := apiPath(a, app, "/logs")
+	if enc := query.Encode(); enc != "" {
+		if strings.Contains(path, "?") {
+			path += "&" + enc
+		} else {
+			path += "?" + enc
+		}
+	}
+	var res apiLogsResponse
+	status, body, err := s.getJSON(ctx, path)
+	if err != nil {
+		return res, err
+	}
+	if status != http.StatusOK {
+		return res, apiErrorFromBody(status, body)
+	}
+	if err := json.Unmarshal(body, &res); err != nil {
+		return res, fmt.Errorf("logs: unreadable response: %w", err)
+	}
+	return res, nil
 }
 
 // instanceDelete retires one instance record. Idempotent server-side (the
