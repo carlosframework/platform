@@ -1,7 +1,9 @@
 package registry
 
 import (
+	"database/sql"
 	"errors"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"sync"
@@ -569,5 +571,130 @@ func TestPlacementTarget(t *testing.T) {
 	fleet, ok := FleetPlacement(PlacementTarget("pi-box"))
 	if !ok || fleet != "pi-box" {
 		t.Fatalf("FleetPlacement(PlacementTarget(%q)) = (%q, %v), want (%q, true)", "pi-box", fleet, ok, "pi-box")
+	}
+}
+
+// mustCreateFleet is a tiny helper for tests that don't care about anything
+// beyond fixed test values for account/bucket.
+func mustCreateFleet(t *testing.T, r *Registry, fleet, account, bucket string) {
+	t.Helper()
+	if _, err := r.CreateFleet(Fleet{Name: fleet, Account: account, Bucket: bucket}); err != nil {
+		t.Fatalf("CreateFleet(%q): %v", fleet, err)
+	}
+}
+
+// mustAddBox is a tiny helper for tests that don't care about anything
+// beyond a fixed test token hash and an "active" status.
+func mustAddBox(t *testing.T, r *Registry, fleet, label string) {
+	t.Helper()
+	if err := r.AddFleetBox(FleetBox{Fleet: fleet, Label: label, TokenHash: tokenHashA, Status: "active"}); err != nil {
+		t.Fatalf("AddFleetBox(%q, %q): %v", fleet, label, err)
+	}
+}
+
+// TestFleetBoxTags pins ValidBoxTags's grammar and SetFleetBoxTags's
+// round-trip through ListFleetBoxes, including the invalid-grammar and
+// unknown-box refusals and clearing back to "".
+func TestFleetBoxTags(t *testing.T) {
+	r := openTestRegistry(t)
+	mustCreateFleet(t, r, "pi", "acct1", "bkt")
+	mustAddBox(t, r, "pi", "box-a")
+	// grammar
+	for _, bad := range []string{"Office", "a b", "-lead", "toolongtoolongtoolongtoolo", "a,,b",
+		"a,b,c,d,e,f,g,h,i"} {
+		if ValidBoxTags(bad) {
+			t.Errorf("ValidBoxTags(%q) = true, want false", bad)
+		}
+	}
+	for _, good := range []string{"", "office", "office,free", "a-1"} {
+		if !ValidBoxTags(good) {
+			t.Errorf("ValidBoxTags(%q) = false, want true", good)
+		}
+	}
+	if err := r.SetFleetBoxTags("pi", "box-a", "Office"); err == nil {
+		t.Fatal("invalid grammar accepted")
+	}
+	if err := r.SetFleetBoxTags("pi", "nope", "office"); err == nil {
+		t.Fatal("unknown box accepted")
+	}
+	if err := r.SetFleetBoxTags("pi", "box-a", "office,free"); err != nil {
+		t.Fatal(err)
+	}
+	boxes, err := r.ListFleetBoxes("pi")
+	if err != nil || len(boxes) != 1 || boxes[0].Tags != "office,free" {
+		t.Fatalf("tags round-trip: %+v err=%v", boxes, err)
+	}
+	// clearing
+	if err := r.SetFleetBoxTags("pi", "box-a", ""); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestFleetBoxTagsFingerprintMoves mirrors
+// TestFingerprintChangesOnTokenRotation for tags: a tags write must move
+// Fingerprint the same way a token rotation does, or the edge would never
+// notice a tag change land.
+func TestFleetBoxTagsFingerprintMoves(t *testing.T) {
+	r := openTestRegistry(t)
+	mustCreateFleet(t, r, "pi", "acct1", "bkt")
+	mustAddBox(t, r, "pi", "box-a")
+	before, err := r.Fingerprint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.SetFleetBoxTags("pi", "box-a", "office"); err != nil {
+		t.Fatal(err)
+	}
+	after, err := r.Fingerprint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if before == after {
+		t.Fatalf("fingerprint unchanged across a fleet_boxes tags write: %q", after)
+	}
+}
+
+// TestFleetBoxesPreTagsRowsParse mirrors TestFleetBoxMigratesFromPreChangeDB
+// (registry_test.go): a fleet_boxes row written before the tags column
+// existed is simulated by creating the table without it and inserting a raw
+// row, then Open() (which runs migrateFleets) must still open the file and
+// ListFleetBoxes must read the row back with Tags == "".
+func TestFleetBoxesPreTagsRowsParse(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "registry.db")
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`
+CREATE TABLE fleet_boxes (
+  fleet      TEXT NOT NULL,
+  label      TEXT NOT NULL,
+  token_hash TEXT NOT NULL,
+  status     TEXT NOT NULL,
+  added_at   INTEGER NOT NULL,
+  rev        INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (fleet, label)
+);`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO fleet_boxes (fleet, label, token_hash, status, added_at) VALUES (?, ?, ?, ?, ?)`,
+		"pi", "box-a", tokenHashA, "active", 1700000000); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	r, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open over a pre-tags DB: %v", err)
+	}
+	defer r.Close()
+	boxes, err := r.ListFleetBoxes("pi")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(boxes) != 1 || boxes[0].Tags != "" {
+		t.Fatalf("pre-tags row should default tags=\"\": %+v", boxes)
 	}
 }
