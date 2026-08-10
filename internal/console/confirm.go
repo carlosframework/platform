@@ -134,7 +134,7 @@ func (s *Server) confirmPromote(w http.ResponseWriter, r *http.Request, addr, ra
 	flag, ferr := release.GetProduction(ctx, s.cfg.Releases, s.cfg.ReleasePub, acct.Sqid, app)
 	baking := ferr != nil || (flag != nil && flag.Production)
 	if hold := release.HoldFor(release.DefaultHolds, channel); hold > 0 && baking {
-		cv.Lines = append(cv.Lines, "This app has the safety delay on: each machine waits "+holdText(hold)+" on "+channel+" before running "+version+".")
+		cv.Lines = append(cv.Lines, "This app has the safety delay on: each copy waits "+holdText(hold)+" on "+channel+" before running "+version+".")
 	}
 	if stable && ferr == nil && !baking {
 		cv.CheckboxName = "enable_bake"
@@ -157,7 +157,7 @@ func (s *Server) confirmRollback(w http.ResponseWriter, r *http.Request, addr, r
 			channel + " serves " + cur + " now.",
 			"Rolling back re-points it to " + target + ", the version before this one.",
 		},
-		Note:   "Rollbacks skip the safety delay — machines pick it up within a couple of minutes.",
+		Note:   "Rollbacks skip the safety delay — it rolls out within a couple of minutes.",
 		Action: "/a/" + url.PathEscape(acct.Sqid) + "/apps/" + url.PathEscape(app) + "/rollback",
 		// target pins what the card promised: the confirmed POST refuses if
 		// the channel's history has moved on since this was rendered.
@@ -192,13 +192,13 @@ func (s *Server) confirmFastTrack(w http.ResponseWriter, r *http.Request, addr, 
 		cv.Title = "Skip the safety delay for " + cur.Version + " on " + channel + "?"
 		cv.Lines = append(cv.Lines,
 			channel+" holds "+cur.Version+", promoted "+ago(cur.PromotedAt)+", still in its safety delay.",
-			"Skipping waives the rest of it: machines run "+cur.Version+" within a couple of minutes.")
+			"Skipping waives the rest of it: "+cur.Version+" rolls out within a couple of minutes.")
 		cv.Button = "Skip the delay for " + cur.Version
 		// Pin the version the card names — the waiver must not land on a
 		// build promoted after this was rendered.
 		cv.Fields = append(cv.Fields, [2]string{"version", cur.Version})
 	} else {
-		cv.Lines = append(cv.Lines, "Waives the rest of "+channel+"'s safety delay: machines run its current version within a couple of minutes.")
+		cv.Lines = append(cv.Lines, "Waives the rest of "+channel+"'s safety delay: its current version rolls out within a couple of minutes.")
 	}
 	s.renderConfirm(w, r, addr, raw, acct, role, app, cv)
 }
