@@ -26,6 +26,61 @@ func TestNewAWSProvisioner(t *testing.T) {
 	}
 }
 
+// TestNewAWSProvisionerEndpointOptions checks the four s3compat-mirrored
+// options land on the real client when endpoint is set: BaseEndpoint +
+// UsePathStyle (addressing) and both checksum-WhenRequired settings (the
+// pair that keeps default-on flexible checksums from wrapping bodies in
+// aws-chunked framing some S3-compatibles reject — DeleteObjects, EmptyBucket's
+// batch delete, is exactly a checksummed request). White-box: reaches into
+// the unexported s3 field because this is the only seam that observes what
+// awss3.NewFromConfig actually built, short of a live request.
+func TestNewAWSProvisionerEndpointOptions(t *testing.T) {
+	prov, err := NewAWSProvisioner(context.Background(), "eu-west-1", "http://127.0.0.1:9000")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, ok := prov.(*awsProvisioner)
+	if !ok {
+		t.Fatalf("NewAWSProvisioner returned %T, want *awsProvisioner", prov)
+	}
+	client, ok := p.s3.(*awss3.Client)
+	if !ok {
+		t.Fatalf("p.s3 is %T, want *s3.Client", p.s3)
+	}
+	opts := client.Options()
+	if opts.BaseEndpoint == nil || *opts.BaseEndpoint != "http://127.0.0.1:9000" {
+		t.Fatalf("BaseEndpoint = %v, want http://127.0.0.1:9000", opts.BaseEndpoint)
+	}
+	if !opts.UsePathStyle {
+		t.Fatal("UsePathStyle = false, want true")
+	}
+	if opts.RequestChecksumCalculation != aws.RequestChecksumCalculationWhenRequired {
+		t.Fatalf("RequestChecksumCalculation = %v, want WhenRequired", opts.RequestChecksumCalculation)
+	}
+	if opts.ResponseChecksumValidation != aws.ResponseChecksumValidationWhenRequired {
+		t.Fatalf("ResponseChecksumValidation = %v, want WhenRequired", opts.ResponseChecksumValidation)
+	}
+}
+
+// TestNewAWSProvisionerNoEndpointOptions checks the stock-AWS path (empty
+// endpoint) leaves those four options untouched, matching s3compat.Options'
+// own no-op guarantee for a client that talks to real S3.
+func TestNewAWSProvisionerNoEndpointOptions(t *testing.T) {
+	prov, err := NewAWSProvisioner(context.Background(), "eu-west-1", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := prov.(*awsProvisioner)
+	client := p.s3.(*awss3.Client)
+	opts := client.Options()
+	if opts.BaseEndpoint != nil {
+		t.Fatalf("BaseEndpoint = %v, want nil", *opts.BaseEndpoint)
+	}
+	if opts.UsePathStyle {
+		t.Fatal("UsePathStyle = true, want false")
+	}
+}
+
 // ---- stub clients -------------------------------------------------------
 //
 // Each stub implements the narrow s3API/iamAPI seam with per-method hooks.
@@ -317,6 +372,41 @@ func TestEmptyBucketBatchesAndPaginates(t *testing.T) {
 		if deleteBatchSizes[i] != want[i] {
 			t.Fatalf("delete batch sizes = %v, want %v", deleteBatchSizes, want)
 		}
+	}
+}
+
+// DeleteObjects is a 200-with-body API: a per-key failure lands in
+// out.Errors while the call itself reports no err. EmptyBucket must surface
+// that as an error naming the count and the first failing key, rather than
+// silently returning nil with objects still in the bucket — a caller that
+// swallowed this would hang forever retrying DeleteBucket's later
+// BucketNotEmpty with no clue which object is stuck.
+func TestEmptyBucketSurfacesPerKeyDeleteErrors(t *testing.T) {
+	p := &awsProvisioner{s3: &stubS3{t: t,
+		listObjectsV2: func(*awss3.ListObjectsV2Input) (*awss3.ListObjectsV2Output, error) {
+			return &awss3.ListObjectsV2Output{
+				Contents: []s3types.Object{
+					{Key: aws.String("locked-obj")},
+					{Key: aws.String("other-obj")},
+				},
+				IsTruncated: aws.Bool(false),
+			}, nil
+		},
+		deleteObjects: func(*awss3.DeleteObjectsInput) (*awss3.DeleteObjectsOutput, error) {
+			return &awss3.DeleteObjectsOutput{
+				Errors: []s3types.Error{
+					{Key: aws.String("locked-obj"), Code: aws.String("AccessDenied"), Message: aws.String("object is under legal hold")},
+				},
+			}, nil
+		},
+	}}
+	err := p.EmptyBucket(context.Background(), "b1")
+	if err == nil {
+		t.Fatal("expected an error from a DeleteObjects batch with populated Errors, got nil")
+	}
+	const want = `objstore: delete objects in "b1": 1 failed, first locked-obj: AccessDenied (object is under legal hold)`
+	if err.Error() != want {
+		t.Fatalf("error = %q, want %q", err.Error(), want)
 	}
 }
 

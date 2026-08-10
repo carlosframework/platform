@@ -56,11 +56,19 @@ type awsProvisioner struct {
 var _ Provisioner = (*awsProvisioner)(nil)
 
 // NewAWSProvisioner builds a Provisioner against AWS S3 and IAM in region.
-// The S3 client applies s3compat-style path-style addressing plus a base
-// endpoint override when endpoint is non-empty (mirroring
-// internal/s3compat.Options, hand-rolled here rather than reused so this
-// package stays independent of CARLOS_S3_ENDPOINT — the deployment's
-// Endpoint is threaded in explicitly instead).
+// The S3 client applies s3compat-style options when endpoint is non-empty
+// (hand-rolled here rather than calling internal/s3compat.Options directly,
+// so this package stays independent of CARLOS_S3_ENDPOINT — the
+// deployment's Endpoint is threaded in explicitly instead). These four lines
+// mirror s3compat.Options' universal (non-AWS) block line for line and MUST
+// move in lockstep with it: BaseEndpoint + UsePathStyle are the addressing
+// fix, and the checksum pair exists because default-on flexible checksums
+// wrap bodies in aws-chunked framing some S3-compatibles reject — DeleteObjects
+// (EmptyBucket's batch delete) is exactly a checksummed request, so dropping
+// either checksum line silently breaks teardown against those stores. Not
+// applied: s3compat's per-provider Quirks table (e.g. the Hetzner If-Match
+// unquoting) — none of it is conditional writes, which this provisioner
+// never issues.
 //
 // The IAM client never takes an endpoint override: IAM has no S3-compatible
 // twin, so a non-AWS backend (endpoint set, "aws" backend) still means
@@ -74,6 +82,8 @@ func NewAWSProvisioner(ctx context.Context, region, endpoint string) (Provisione
 		if endpoint != "" {
 			o.BaseEndpoint = aws.String(endpoint)
 			o.UsePathStyle = true
+			o.RequestChecksumCalculation = aws.RequestChecksumCalculationWhenRequired
+			o.ResponseChecksumValidation = aws.ResponseChecksumValidationWhenRequired
 		}
 	})
 	iamClient := iam.NewFromConfig(cfg)
@@ -206,7 +216,7 @@ func (p *awsProvisioner) deleteObjectBatches(ctx context.Context, bucket string,
 		for i, obj := range objs[start:end] {
 			ids[i] = s3types.ObjectIdentifier{Key: obj.Key}
 		}
-		_, err := p.s3.DeleteObjects(ctx, &awss3.DeleteObjectsInput{
+		out, err := p.s3.DeleteObjects(ctx, &awss3.DeleteObjectsInput{
 			Bucket: aws.String(bucket),
 			Delete: &s3types.Delete{Objects: ids},
 		})
@@ -215,6 +225,17 @@ func (p *awsProvisioner) deleteObjectBatches(ctx context.Context, bucket string,
 				return nil
 			}
 			return fmt.Errorf("objstore: delete objects in %q: %w", bucket, err)
+		}
+		// DeleteObjects is a 200-with-body API: a per-key failure (AccessDenied,
+		// object-lock, ...) never surfaces as err — it lands in out.Errors while
+		// the call itself reports success. Left unchecked, EmptyBucket returns
+		// nil with objects still in the bucket, and Teardown then dies later at
+		// DeleteBucket's BucketNotEmpty with no key and no reason, retrying
+		// forever without ever naming the object that's actually stuck.
+		if len(out.Errors) > 0 {
+			first := out.Errors[0]
+			return fmt.Errorf("objstore: delete objects in %q: %d failed, first %s: %s (%s)",
+				bucket, len(out.Errors), aws.ToString(first.Key), aws.ToString(first.Code), aws.ToString(first.Message))
 		}
 	}
 	return nil
