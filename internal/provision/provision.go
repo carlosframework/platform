@@ -71,7 +71,13 @@ type Record struct {
 	// is (design §5).
 	Environment string `json:"environment,omitempty"`
 	// StatusNamed opts this app into being named on the public status page.
-	StatusNamed bool `json:"status_named,omitempty"`
+	// A POINTER for the same reason Hibernate is: this column is CONVERGED,
+	// so absent must mean "this record does not speak to the status page" —
+	// a plain bool would read every legacy record (and every record whose
+	// writer left the field out) as an explicit false and silently opt out a
+	// route an operator opted in with `carlos add -status-named`. nil =
+	// StatusNamedOrDefault's answer.
+	StatusNamed *bool `json:"status_named,omitempty"`
 }
 
 // Manifest is the wire shape at apps/<sqid>/<app>/instances.json — the app's
@@ -207,6 +213,20 @@ func (r Record) HibernateOrDefault() bool {
 	return r.DerivesPaths()
 }
 
+// StatusNamedOrDefault resolves the tri-state. An explicit value wins.
+// Absent is false — the status page's naming is an opt-in, and false is what
+// reconcile minted unconditionally before this field existed, so every legacy
+// record is unchanged. Absent and false are still different facts, and the
+// difference is load-bearing at the converge site: absent leaves the row's
+// column alone (an operator's `carlos add -status-named` survives), while an
+// explicit false clears it.
+func (r Record) StatusNamedOrDefault() bool {
+	if r.StatusNamed != nil {
+		return *r.StatusNamed
+	}
+	return false
+}
+
 // ValidKind pins the record's route-class vocabulary to the set `carlos
 // add` documents. "status" is deliberately absent: the fleet status page's
 // route is the platform's own, not an app's, and nothing should be able to
@@ -261,6 +281,16 @@ func ValidateShape(rec Record) error {
 	}
 	if rec.KindOrDefault() == "service" && rec.Addr == "" {
 		return errors.New("kind service with no addr: the platform only proxies to a service, so the record must name the upstream it proxies to")
+	}
+	// Same wedge as static+hibernate, arriving from the other side. Addr does
+	// NOT exclude a route from activator management: internal/edge's gate is
+	// `Kind == "instance" && Hibernate && !viaTunnel`, so an addr-backed
+	// instance flagged for hibernation is armed for an exec-child wake it has
+	// no socket for and whose process the platform never spawned.
+	// HibernateOrDefault's own derivation already states the invariant ("an
+	// addr-backed tenant is always on"); this is the door that enforces it.
+	if rec.Addr != "" && rec.Hibernate != nil && *rec.Hibernate {
+		return errors.New("addr with hibernate: an addr-backed route proxies to a process the platform does not spawn and has no socket to wake, so arming the activator for it would wedge the host — drop hibernate")
 	}
 	return nil
 }

@@ -82,8 +82,10 @@ deliver or verify its result.
   of the next serial bump — `carlos route` refuses both axes on such a row and
   names the record. Reconcile also ADOPTS an existing route whose shape matches
   an appearing record, which is how the fleet gets backfilled with no box
-  commands. Adoption stamps `Provisioned`, and `Provisioned` is the ONE
-  condition the removal phase keys on — so adoption is an authority transfer,
+  commands. Adoption stamps `Provisioned`, and `Provisioned` is the one
+  condition that GRANTS the removal phase authority over a row (the loop also
+  gates on region/pool scope and on the record being gone) — so adoption is an
+  authority transfer,
   and the shape match is what stands between a backfill and a retired
   production route. It refuses any row carrying a column the record cannot
   express (`Backing`, `Tunnel`, `Caps`) or owned by another pass (`Platform`,

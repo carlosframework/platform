@@ -138,13 +138,14 @@ func TestReconcileMints(t *testing.T) {
 	}
 }
 
-// Every shape the record can now describe, minted in one pass. The three
+// Every shape the record can now describe, minted in one pass. The four
 // cases are the production routes the old vocabulary could not express:
 // a console (addr-backed, unit-owned, never hibernating), a whole-app TCP
-// tenant, and a static site.
+// tenant, a static site, and a sibling service.
 func TestReconcileMintsEveryShape(t *testing.T) {
 	s, sqid := setup(t)
 	off := false
+	on := true
 	recs := []Record{
 		{Schema: 1, Host: "console.go.tito.io", Slug: "console", App: "tito", Account: sqid,
 			Pool: "tito", Region: "ie", Channel: "stable", Kind: "instance",
@@ -154,7 +155,10 @@ func TestReconcileMintsEveryShape(t *testing.T) {
 			Hibernate: &off, CreatedAt: time.Now()},
 		{Schema: 1, Host: "site.go.tito.io", Slug: "site", App: "tito", Account: sqid,
 			Pool: "tito", Region: "ie", Channel: "stable", Kind: "static",
-			StatusNamed: true, CreatedAt: time.Now()},
+			StatusNamed: &on, CreatedAt: time.Now()},
+		{Schema: 1, Host: "svc.go.tito.io", Slug: "svc", App: "tito", Account: sqid,
+			Pool: "tito", Region: "ie", Channel: "stable", Kind: "service",
+			Addr: "127.0.0.1:7000", Environment: "staging", CreatedAt: time.Now()},
 	}
 	for _, rec := range recs {
 		if err := CreateRecord(ctx, s, rec); err != nil {
@@ -199,6 +203,22 @@ func TestReconcileMintsEveryShape(t *testing.T) {
 	}
 	if !site.StatusNamed {
 		t.Error("StatusNamed did not reach the row")
+	}
+
+	// A sibling service, and the INSERT path for Environment. On the conflict
+	// path Upsert deliberately preserves a non-empty environment (`CASE WHEN
+	// excluded.environment = ''`), so the insert is the only place a mint's
+	// Environment can land at all — and every other assertion in this file
+	// would pass just the same if it never did.
+	svc := *mustGet(t, reg, "svc.go.tito.io")
+	svc.CreatedAt = 0
+	wantSvc := registry.Route{
+		Host: "svc.go.tito.io", Slug: "svc", Kind: "service", Addr: "127.0.0.1:7000",
+		App: "tito", Account: sqid, Pool: "tito", Region: "ie", Channel: "stable",
+		Environment: "staging", Provisioned: true, Seed: `["seed"]`, Status: "ready",
+	}
+	if svc != wantSvc {
+		t.Errorf("service route = %+v, want %+v", svc, wantSvc)
 	}
 }
 
@@ -443,6 +463,71 @@ func TestReconcileConvergesHibernateOnlyWhenExplicit(t *testing.T) {
 	}
 	if !mustGet(t, reg, "acme.go.tito.io").Hibernate {
 		t.Error("an explicit Hibernate did not converge")
+	}
+}
+
+// StatusNamed is converged, so it carries Hibernate's tri-state for
+// Hibernate's reason: explicit true reaches the row, explicit false CLEARS
+// it, and absent is not an answer at all.
+func TestReconcileConvergesStatusNamedWhenExplicit(t *testing.T) {
+	s, sqid := setup(t)
+	rec := acmeRecord(sqid)
+	if err := CreateRecord(ctx, s, rec); err != nil {
+		t.Fatal(err)
+	}
+	reg := regWith(t)
+	cfg := ReconcileConfig{Region: "ie", Pools: []string{"tito"}, DataDir: "/data"}
+	if err := Reconcile(ctx, s, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if mustGet(t, reg, "acme.go.tito.io").StatusNamed {
+		t.Fatal("a record with no status_named minted an opted-in route")
+	}
+
+	on := true
+	rec.StatusNamed = &on
+	putReplace(t, s, RecordKey(sqid, "tito", rec.Host), mustJSON(t, rec))
+	if err := Reconcile(ctx, s, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if !mustGet(t, reg, "acme.go.tito.io").StatusNamed {
+		t.Error("an explicit status_named:true did not converge onto the row")
+	}
+
+	off := false
+	rec.StatusNamed = &off
+	putReplace(t, s, RecordKey(sqid, "tito", rec.Host), mustJSON(t, rec))
+	if err := Reconcile(ctx, s, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if mustGet(t, reg, "acme.go.tito.io").StatusNamed {
+		t.Error("an explicit status_named:false did not clear the row's opt-in")
+	}
+}
+
+// The whole reason StatusNamed is a pointer: an operator's `carlos add
+// -status-named` opt-in survives every pass of a record that never mentions
+// the field. A plain bool would read absent as an explicit false and quietly
+// pull the app's name off the public status page.
+func TestReconcileAbsentStatusNamedDoesNotStompOptIn(t *testing.T) {
+	s, sqid := setup(t)
+	rec := acmeRecord(sqid)
+	if err := CreateRecord(ctx, s, rec); err != nil {
+		t.Fatal(err)
+	}
+	reg := regWith(t)
+	cfg := ReconcileConfig{Region: "ie", Pools: []string{"tito"}, DataDir: "/data"}
+	if err := Reconcile(ctx, s, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.SetStatusNamed("acme.go.tito.io", true); err != nil {
+		t.Fatal(err)
+	}
+	if err := Reconcile(ctx, s, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if !mustGet(t, reg, "acme.go.tito.io").StatusNamed {
+		t.Error("an absent StatusNamed stamped its default over an operator's opt-in")
 	}
 }
 

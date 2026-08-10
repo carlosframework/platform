@@ -38,8 +38,11 @@ func TestRecordWireShapeIsAdditive(t *testing.T) {
 	if rec.Environment != "" {
 		t.Errorf("Environment = %q, want empty", rec.Environment)
 	}
-	if rec.StatusNamed {
-		t.Error("StatusNamed = true, want false")
+	if rec.StatusNamed != nil {
+		t.Errorf("StatusNamed = %v, want nil — absent and false are different facts here too", rec.StatusNamed)
+	}
+	if rec.StatusNamedOrDefault() {
+		t.Error("StatusNamedOrDefault() = true, want false — reconcile minted StatusNamed:false for these")
 	}
 	if rec.Hibernate != nil {
 		t.Errorf("Hibernate = %v, want nil — absent and false are different facts here", rec.Hibernate)
@@ -491,6 +494,15 @@ func TestValidateShape(t *testing.T) {
 		{"static with addr", with(func(r *Record) { r.Kind = "static"; r.Addr = "127.0.0.1:8090" })},
 		{"static with unit", with(func(r *Record) { r.Kind = "static"; r.Unit = "console.service" })},
 		{"static hibernating", with(func(r *Record) { r.Kind = "static"; r.Hibernate = &yes })},
+		// The same wedge from the other side: edge's activator gate is
+		// `Kind == "instance" && Hibernate`, which Addr does not exclude, so
+		// this route would be armed for a wake it has no socket for.
+		{"addr hibernating", with(func(r *Record) { r.Addr = "127.0.0.1:8090"; r.Hibernate = &yes })},
+		{"addr service hibernating", with(func(r *Record) {
+			r.Kind = "service"
+			r.Addr = "127.0.0.1:8090"
+			r.Hibernate = &yes
+		})},
 	}
 	for _, c := range bad {
 		if err := ValidateShape(c.rec); err == nil {
