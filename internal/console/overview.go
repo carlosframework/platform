@@ -33,6 +33,14 @@ type OverviewStats struct {
 	InstanceTotal     int
 	InstanceReporting int
 	InstanceAsleep    int
+	// InstanceNoReadings counts instance-kind routes nobody could sample: not
+	// provisioned, no carlos-app@ backing, no stamped unit. They are honest
+	// unknowns — the tile names them separately and the verdict must not
+	// treat them as down (the 2026-08-10 tito false alarm).
+	InstanceNoReadings int
+	// InstanceCounted is the Running tile's denominator: InstanceExpected
+	// minus the unknowable. Templates render facts, never compute them.
+	InstanceCounted int
 
 	// MetricsUnavailable: the sweep itself failed (nil metrics), which is
 	// "readings unavailable", not "zero instances reporting".
@@ -129,9 +137,12 @@ func assembleOverview(view *AppView, acct string, metrics []InstanceMetrics, ver
 				st.InstanceReporting++
 			} else if rt.Hibernate {
 				st.InstanceAsleep++
+			} else if !expectsReadings(rt.Provisioned, rt.Unit, rt.Backing) {
+				st.InstanceNoReadings++
 			}
 		}
 	}
+	st.InstanceCounted = st.InstanceExpected - st.InstanceNoReadings
 	// Routes and Domains are parallel slices — Assemble appends one of each
 	// per registry route, in the same loop — which is what lets the domain
 	// rows be account-filtered here at all (DomainView carries no account of
@@ -181,7 +192,7 @@ func healthVerdict(st OverviewStats) (string, string) {
 		return "attention", "Needs attention"
 	case st.MetricsUnavailable && st.InstanceExpected > 0:
 		return "unknown", "Can't tell right now"
-	case st.InstanceReporting+st.InstanceAsleep < st.InstanceExpected:
+	case st.InstanceReporting+st.InstanceAsleep < st.InstanceCounted:
 		return "attention", "Needs attention"
 	default:
 		return "ok", "All good"

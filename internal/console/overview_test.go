@@ -141,6 +141,39 @@ func TestOverviewSumsOnlyReportingInstances(t *testing.T) {
 	}
 }
 
+// TestOverviewSeparatesNoReadings pins InstanceNoReadings/InstanceCounted:
+// a silent instance route the sweep was never told how to sample (no
+// Provisioned, Unit or Backing) is honest ignorance, not an outage, and
+// must not count against the Running tile's denominator.
+func TestOverviewSeparatesNoReadings(t *testing.T) {
+	view := &AppView{Routes: []RouteView{
+		{Host: "a.x", Kind: "instance", Account: "acct1", Provisioned: true}, // reporting
+		{Host: "b.x", Kind: "instance", Account: "acct1", Provisioned: true}, // silent, expected
+		{Host: "c.x", Kind: "instance", Account: "acct1"},                    // silent, bespoke-unstamped
+		{Host: "d.x", Kind: "instance", Account: "acct1", Hibernate: true},   // asleep
+	}, Domains: []DomainView{{}, {}, {}, {}}}
+	metrics := []InstanceMetrics{{Host: "a.x", Box: "box1"}}
+	st := assembleOverview(view, "acct1", metrics, nil)
+	if st.InstanceExpected != 4 || st.InstanceReporting != 1 || st.InstanceAsleep != 1 ||
+		st.InstanceNoReadings != 1 || st.InstanceCounted != 3 {
+		t.Fatalf("counts: %+v", st)
+	}
+}
+
+// TestVerdictIgnoresNoReadings pins that healthVerdict's shortfall case
+// compares against InstanceCounted, not InstanceExpected — a no-readings
+// row must not trip "attention" (the 2026-08-10 tito false alarm).
+func TestVerdictIgnoresNoReadings(t *testing.T) {
+	// 1 reporting + 1 asleep + 1 no-readings out of 3 counted... construct an
+	// OverviewStats where Reporting+Asleep == InstanceCounted and assert the
+	// verdict is NOT "attention" on account of the no-readings row.
+	st := OverviewStats{HasStable: true, InstanceExpected: 3, InstanceCounted: 2,
+		InstanceReporting: 1, InstanceAsleep: 1, InstanceNoReadings: 1}
+	if v, _ := healthVerdict(st); v != "ok" {
+		t.Fatalf("no-readings rows must not trip the verdict: %s", v)
+	}
+}
+
 // PrimaryHost is the apex of this account's OWN routes — Task 2's apexHost
 // reused here, so the headline's "live at" link names the same host
 // summarize's account table does (same fixture shape as
@@ -487,10 +520,10 @@ func TestOverviewVerdict(t *testing.T) {
 		verdict string
 		label   string
 	}{
-		{"all good", OverviewStats{HasStable: true, InstanceExpected: 2, InstanceReporting: 2}, "ok", "All good"},
-		{"asleep counts as accounted for", OverviewStats{HasStable: true, InstanceExpected: 2, InstanceReporting: 1, InstanceAsleep: 1}, "ok", "All good"},
-		{"silent instance", OverviewStats{HasStable: true, InstanceExpected: 2, InstanceReporting: 1}, "attention", "Needs attention"},
-		{"domain attention", OverviewStats{HasStable: true, InstanceExpected: 1, InstanceReporting: 1, DomainAttention: 1}, "attention", "Needs attention"},
+		{"all good", OverviewStats{HasStable: true, InstanceExpected: 2, InstanceCounted: 2, InstanceReporting: 2}, "ok", "All good"},
+		{"asleep counts as accounted for", OverviewStats{HasStable: true, InstanceExpected: 2, InstanceCounted: 2, InstanceReporting: 1, InstanceAsleep: 1}, "ok", "All good"},
+		{"silent instance", OverviewStats{HasStable: true, InstanceExpected: 2, InstanceCounted: 2, InstanceReporting: 1}, "attention", "Needs attention"},
+		{"domain attention", OverviewStats{HasStable: true, InstanceExpected: 1, InstanceCounted: 1, InstanceReporting: 1, DomainAttention: 1}, "attention", "Needs attention"},
 		{"not deployed", OverviewStats{}, "notdeployed", "Not deployed yet"},
 		{"unreadable stable pointer", OverviewStats{LiveErr: "boom"}, "unknown", "Can't tell right now"},
 		{"sweep failed with instances expected", OverviewStats{HasStable: true, InstanceExpected: 1, MetricsUnavailable: true}, "unknown", "Can't tell right now"},
