@@ -171,6 +171,7 @@ func RunAgent(args []string) {
 	go statusLoop(reg)
 	go domainsLoop(reg, peekAcmeCache(args))
 	go instancesLoop(reg)
+	go retentionLoop(reg)
 	go metricsLoop(cgm.Root())
 	go configSyncLoop(reg, svc, dd)
 	go configGenLoop(reg, svc, dd)
@@ -1314,6 +1315,43 @@ func instancesLoop(reg *registry.Registry) {
 		delay = 5*time.Minute + rand.N(time.Minute)
 		if err := reconcileSerialized(ctx, store, reg, cfg); err != nil {
 			log.Printf("agent: instances pass: %v", err)
+		}
+	}
+}
+
+// retentionLoop runs the release-retention pass forever on the slow
+// reconcile cadence (5min + jitter, first tick after 1 minute) — never the
+// 2s fast pass: pruning is not urgent, and a policy written now is enforced
+// within minutes, which is the promise the CLI makes ("boxes prune within
+// ~10 minutes"). Thin and untested by convention (like domainsLoop /
+// instancesLoop); everything with behavior lives in retentionPass. Missing
+// deployment config or a missing/unparseable release pubkey disables the
+// loop with one log line — fail closed, domainsLoop's auto-purge shape: a
+// box that cannot verify pointers must not delete anything.
+func retentionLoop(reg *registry.Registry) {
+	ctx := context.Background()
+	store, err := openDeployStore(ctx)
+	if err != nil {
+		log.Printf("agent: retention loop disabled: %v", err)
+		return
+	}
+	raw := strings.TrimSpace(os.Getenv("CARLOS_RELEASE_PUBKEY"))
+	if raw == "" {
+		log.Printf("agent: retention loop disabled: CARLOS_RELEASE_PUBKEY is not set — retention policies will not be enforced by this box")
+		return
+	}
+	pub, err := release.ParsePublicKey(raw, "CARLOS_RELEASE_PUBKEY")
+	if err != nil {
+		log.Printf("agent: retention loop disabled: %v — retention policies will not be enforced by this box", err)
+		return
+	}
+	log.Printf("agent: retention loop armed (5min + jitter)")
+	delay := time.Minute
+	for {
+		time.Sleep(delay)
+		delay = 5*time.Minute + rand.N(time.Minute)
+		if err := retentionPass(ctx, store, pub, reg); err != nil {
+			log.Printf("agent: retention pass: %v", err)
 		}
 	}
 }
