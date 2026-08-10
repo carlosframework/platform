@@ -362,6 +362,95 @@ func RotateFinish(ctx context.Context, s release.Store, p Provisioner, acct, app
 	return rec, nil
 }
 
+// Teardown dismantles a store: bucket contents, bucket, IAM principal (keys
+// and inline policy with it), the delivered config vars, and finally the
+// record. It is the shared engine under the console's "Delete now" purge and
+// its store-destroy door (§9), and it is idempotent at every step, so a
+// half-failed run is repaired by running it again.
+//
+// The ordering rule §9 states once lives here: the record is READ FIRST and
+// DELETED LAST. Everything this walk destroys is named only by the record —
+// the bucket an app's data is in, the principal holding its keys — so a
+// record deleted before the backend is a bucket nobody can find again, still
+// billing, with a live credential attached. Any failure therefore returns with
+// the record intact and provisioned; the caller (a purge) aborts on that error
+// rather than sweeping the prefix over an estate that is still standing.
+//
+// An absent record is nil, not an error: "no store" is the state teardown is
+// trying to reach, and both callers race other operators to it. A record with
+// no Provisioned block — declared, or granted and never walked — has no
+// backend to touch, so it dies trivially.
+func Teardown(ctx context.Context, s release.Store, p Provisioner, acct, app string) error {
+	rec, _, err := Get(ctx, s, acct, app)
+	if err != nil {
+		return err
+	}
+	if rec == nil {
+		return nil
+	}
+	if rec.Provisioned == nil {
+		return s.Delete(ctx, Key(acct, app))
+	}
+	pr := rec.Provisioned
+	// Empty before delete: a real backend refuses to delete a bucket with
+	// objects in it, and EmptyBucket is paginated and resumable for exactly
+	// the bucket too big to clear in one call.
+	if err := p.EmptyBucket(ctx, pr.Bucket); err != nil {
+		return fmt.Errorf("objstore: empty bucket %s: %w", pr.Bucket, err)
+	}
+	if err := p.DeleteBucket(ctx, pr.Bucket); err != nil {
+		return fmt.Errorf("objstore: delete bucket %s: %w", pr.Bucket, err)
+	}
+	// DeleteUser reaps the keys and the inline policy, so the credential dies
+	// with the estate it was scoped to — no orphan principal keeps a key that
+	// names a bucket that no longer exists.
+	if err := p.DeleteUser(ctx, pr.IAMUser); err != nil {
+		return fmt.Errorf("objstore: delete user %s: %w", pr.IAMUser, err)
+	}
+	// The delivered set goes even though the credentials behind it are already
+	// dead: leaving them would hand the app's next render a bucket name and a
+	// key that authenticate against nothing, which is harder to debug than an
+	// unset variable. The prefix is the member's, read back off the record;
+	// Declared should never be nil on a provisioned store (Grant refuses
+	// without it), but this is bucket data an operator can hand-edit, so the
+	// fallback is the default set rather than a panic or a stranded estate.
+	prefix := DefaultEnvPrefix
+	if rec.Declared != nil {
+		prefix = rec.Declared.EnvPrefix
+	}
+	bucketName, regionName, endpointName, accessKeyName, secretKeyName := EnvNames(prefix)
+	unsets := []string{bucketName, regionName, endpointName, accessKeyName, secretKeyName}
+	// _ENDPOINT is unset unconditionally: whether it was delivered depends on
+	// what the deployment looked like at grant time, and unsetting a var that
+	// is not there is a no-op.
+	//
+	// The guard is existence, not the unset itself: appconfig REFUSES an
+	// unset-only apply against a config object that does not exist (creating
+	// one would mint an empty manifest, which means "configured, then fully
+	// unset" to Sync, which converges every route's env file to empty as
+	// root). An app that was never configured has nothing of ours to remove
+	// and must not have that refusal strand its backend teardown — so if none
+	// of the names are present, this step is already converged.
+	m, err := appconfig.Get(ctx, s, acct, app)
+	if err != nil {
+		return err
+	}
+	present := false
+	for _, name := range unsets {
+		if _, ok := m.Vars[name]; ok {
+			present = true
+			break
+		}
+	}
+	if present {
+		if _, err := appconfig.Apply(ctx, s, acct, app, nil, unsets); err != nil {
+			return fmt.Errorf("objstore: remove store config for %s/%s: %w", acct, app, err)
+		}
+	}
+	// Last (§9). Everything it named is gone.
+	return s.Delete(ctx, Key(acct, app))
+}
+
 // writeEnv delivers the whole coordinate set in ONE appconfig.Apply — one CAS
 // write, so an app never reads a bucket name paired with the previous key.
 // Both key halves are sealed for the deployment's secrets key; the plaintext
