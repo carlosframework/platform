@@ -11,12 +11,14 @@ package console
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/url"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/carlosframework/platform/internal/objstore"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 )
@@ -653,5 +655,260 @@ func TestSettingsPageHidesOwnerFormsFromMembers(t *testing.T) {
 	}
 	if strings.Contains(body, `id="delete-confirm"`) || strings.Contains(body, "/delete\"") {
 		t.Errorf("a member is offered the delete form:\n%s", body)
+	}
+}
+
+// ---- the store card and its destroy door ------------------------------------
+//
+// Destroying a store is the only console action that destroys a customer's
+// OBJECTS outside the app trash, and there is no trash for a bucket. So the
+// ceremony is the purge door's, with one difference that matters: what a person
+// types is the BUCKET name, because the bucket is the thing that stops
+// existing — an app name typed here would confirm the wrong noun.
+
+// pendingKey puts the record into the half-finished rotation state: two keys
+// open the bucket until the member finishes it, and the page must nag.
+func pendingKey(t *testing.T, fx *consoleFixture, app, prev string) {
+	t.Helper()
+	ctx := context.Background()
+	rec, etag, err := objstore.Get(ctx, fx.rel, fx.sqid, app)
+	if err != nil || rec == nil || rec.Provisioned == nil {
+		t.Fatalf("read record: %+v %v", rec, err)
+	}
+	rec.Provisioned.PrevKeyID = prev
+	if _, err := objstore.Put(ctx, fx.rel, fx.sqid, app, rec, etag); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// stashedActions counts parked step-up actions — the evidence that a passkey
+// was demanded. A refusal that gets this far has already cost a gesture.
+func stashedActions(t *testing.T, fx *consoleFixture) int {
+	t.Helper()
+	var n int
+	if err := fx.st.db.QueryRow(`SELECT COUNT(*) FROM pending_actions`).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
+
+// The typed word is the bucket, checked BEFORE the passkey: a slip must cost a
+// retry, never a gesture, and must destroy nothing. The app's own name is the
+// most likely wrong answer, so it is the one under test.
+func TestStoreDestroyRefusesAnythingButTheBucketName(t *testing.T) {
+	fx := newConsoleFixture(t)
+	fake := armStoreBackend(t, fx)
+	bucket := seedStore(t, fx, fake, "kass", false)
+	c := signInPaul(t, fx)
+	csrf := sessionToken(t, fx, c)
+
+	for _, typed := range []string{"kass", "", "carlos-bab-kas"} {
+		status, loc, body := postForm(t, c, fx.u("/apps/kass/store/destroy"),
+			url.Values{"csrf": {csrf}, "confirm": {typed}})
+		if strings.HasPrefix(loc, fx.fk.srv.URL) {
+			t.Fatalf("confirm %q demanded a passkey before it was even checked (-> %q)", typed, loc)
+		}
+		if status != http.StatusSeeOther || loc != fx.path("/apps/kass/settings") {
+			t.Fatalf("confirm %q = %d -> %q, want the settings flash:\n%s", typed, status, loc, body)
+		}
+		if n := stashedActions(t, fx); n != 0 {
+			t.Fatalf("confirm %q parked %d pending actions — the passkey was asked for anyway", typed, n)
+		}
+		estateStanding(t, fx, fake, "kass", bucket, "a mistyped destroy")
+		if rec := storedRecord(t, fx, "kass"); rec == nil || rec.Provisioned == nil {
+			t.Fatalf("a mistyped destroy touched the record: %+v", rec)
+		}
+	}
+	if _, _, page := get(t, c, fx.u("/apps/kass/settings")); !strings.Contains(page, bucket) {
+		t.Fatalf("the refusal does not tell the owner what to type:\n%s", page)
+	}
+}
+
+// The whole ceremony: the bucket typed, the passkey, and then everything —
+// objects, bucket, principal, key and the record — is gone. The serial moves
+// because the delivered variables were unset: every box serving this app is
+// running with credentials that no longer work, and must converge.
+func TestStoreDestroyDestroysTheEstateAndAnnounces(t *testing.T) {
+	fx := newConsoleFixture(t)
+	fake := armStoreBackend(t, fx)
+	bucket := seedStore(t, fx, fake, "kass", false)
+	c := signInPaul(t, fx)
+	csrf := sessionToken(t, fx, c)
+	before := serial(t, fx)
+
+	// Without the passkey, nothing moves.
+	status, loc, _ := postForm(t, c, fx.u("/apps/kass/store/destroy"),
+		url.Values{"csrf": {csrf}, "confirm": {bucket}})
+	if status != http.StatusSeeOther || !strings.HasPrefix(loc, fx.fk.srv.URL) {
+		t.Fatalf("un-stepped-up destroy = %d -> %q, want a redirect into Keymail", status, loc)
+	}
+	estateStanding(t, fx, fake, "kass", bucket, "a destroy awaiting its passkey")
+
+	status, loc, body := completeStepUp(t, fx, c, loc)
+	if status != http.StatusSeeOther || loc != fx.path("/apps/kass/settings") {
+		t.Fatalf("resumed destroy = %d -> %q:\n%s", status, loc, body)
+	}
+	estateGone(t, fake, "a completed destroy")
+	if rec := storedRecord(t, fx, "kass"); rec != nil {
+		t.Fatalf("the store record survived its own destruction: %+v", rec)
+	}
+	if got := serial(t, fx); got <= before {
+		t.Fatalf("serial after a destroy = %d, want a bump from %d — the boxes must converge on the unset variables", got, before)
+	}
+	auditedBy(t, fx, "kass", "store-destroy", "paul@keymail.dev", bucket)
+	if _, _, page := get(t, c, fx.ts.URL+loc); !strings.Contains(page, bucket) {
+		t.Fatalf("the destroy flash does not name what was destroyed:\n%s", page)
+	}
+}
+
+// A declaration is a request nobody has acted on: no bucket, no key, nothing to
+// spend backend authority on. So a console with no backend at all may still
+// withdraw it — and the word to type is the APP's name, because that is the
+// only noun this record has.
+func TestStoreDestroyOfADeclarationNeedsNoBackend(t *testing.T) {
+	fx := newConsoleFixture(t)
+	putRecord(t, fx, "kass", &objstore.Record{
+		Declared: &objstore.Declared{EnvPrefix: objstore.DefaultEnvPrefix, At: time.Now(), By: "paul@keymail.dev"},
+	})
+	fx.srv.cfg.StoreProvisioner = nil
+	c := signInPaul(t, fx)
+	csrf := sessionToken(t, fx, c)
+
+	status, loc, body := postGated(t, fx, c, fx.u("/apps/kass/store/destroy"),
+		url.Values{"csrf": {csrf}, "confirm": {"kass"}})
+	if status != http.StatusSeeOther || loc != fx.path("/apps/kass/settings") {
+		t.Fatalf("destroy of a declaration = %d -> %q:\n%s", status, loc, body)
+	}
+	if rec := storedRecord(t, fx, "kass"); rec != nil {
+		t.Fatalf("the declaration survived: %+v", rec)
+	}
+	auditedBy(t, fx, "kass", "store-destroy", "paul@keymail.dev", "declaration")
+}
+
+// A provisioned store on a backend-less console is the other half of that rule:
+// the bucket and the key are real and this console has no authority over them,
+// so it refuses and names the variable that would give it some — before the
+// passkey, since no gesture could change the answer.
+func TestStoreDestroyRefusesAnEstateWithNoBackend(t *testing.T) {
+	fx := newConsoleFixture(t)
+	fake := armStoreBackend(t, fx)
+	bucket := seedStore(t, fx, fake, "kass", false)
+	fx.srv.cfg.StoreProvisioner = nil
+	c := signInPaul(t, fx)
+	csrf := sessionToken(t, fx, c)
+
+	status, loc, body := postForm(t, c, fx.u("/apps/kass/store/destroy"),
+		url.Values{"csrf": {csrf}, "confirm": {bucket}})
+	if status != http.StatusSeeOther || loc != fx.path("/apps/kass/settings") {
+		t.Fatalf("backend-less destroy = %d -> %q:\n%s", status, loc, body)
+	}
+	if n := stashedActions(t, fx); n != 0 {
+		t.Fatalf("a refusal nothing could change still cost a passkey (%d parked actions)", n)
+	}
+	estateStanding(t, fx, fake, "kass", bucket, "a backend-less destroy")
+	if rec := storedRecord(t, fx, "kass"); rec == nil {
+		t.Fatal("the record was deleted with the estate still standing")
+	}
+	if _, _, page := get(t, c, fx.ts.URL+loc); !strings.Contains(page, "CARLOS_STORE_BACKEND") {
+		t.Fatalf("the refusal does not name the backend variable:\n%s", page)
+	}
+}
+
+// A backend that refuses mid-walk must leave the record naming the estate: the
+// record is the ONLY thing that names a bucket and a principal, so a door that
+// deleted it on a failed teardown would leave a paid, credentialed estate
+// nobody can find. The person is told it is still there, which is also the
+// instruction — re-entering the door resumes.
+func TestStoreDestroyFailureLeavesTheRecordNamingTheEstate(t *testing.T) {
+	fx := newConsoleFixture(t)
+	fake := armStoreBackend(t, fx)
+	bucket := seedStore(t, fx, fake, "kass", false)
+	fake.FailNext["EmptyBucket"] = errors.New("backend unreachable")
+	c := signInPaul(t, fx)
+	csrf := sessionToken(t, fx, c)
+
+	status, loc, body := postGated(t, fx, c, fx.u("/apps/kass/store/destroy"),
+		url.Values{"csrf": {csrf}, "confirm": {bucket}})
+	if status != http.StatusSeeOther || loc != fx.path("/apps/kass/settings") {
+		t.Fatalf("failed destroy = %d -> %q:\n%s", status, loc, body)
+	}
+	estateStanding(t, fx, fake, "kass", bucket, "a failed destroy")
+	if rec := storedRecord(t, fx, "kass"); rec == nil || rec.Provisioned == nil {
+		t.Fatalf("a failed destroy deleted the record naming the estate: %+v", rec)
+	}
+	if _, _, page := get(t, c, fx.ts.URL+loc); !strings.Contains(page, "still there") {
+		t.Fatalf("the failure does not say the store survived:\n%s", page)
+	}
+}
+
+// Destroying is the account owner's. A member meets the same 404 a stranger
+// does — before any passkey redirect could concede the app, or the store,
+// exists.
+func TestStoreDestroyIsOwnerOnly(t *testing.T) {
+	fx := newConsoleFixture(t)
+	fake := armStoreBackend(t, fx)
+	bucket := seedStore(t, fx, fake, "kass", false)
+	if err := fx.st.AddMember(OpsAccountID, "sam@keymail.dev", RoleMember, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	fx.setUser("sam@keymail.dev")
+	c := newBrowser(t)
+	signUp(t, fx, c, "code-sam-store-destroy")
+	csrf := sessionToken(t, fx, c)
+
+	status, _, memberBody := postForm(t, c, fx.u("/apps/kass/store/destroy"),
+		url.Values{"csrf": {csrf}, "confirm": {bucket}})
+	if status != http.StatusNotFound {
+		t.Fatalf("member destroying a store = %d, want 404", status)
+	}
+	strangerBody := strangerRefusal(t, fx, "code-zoe-store-destroy",
+		fx.u("/apps/kass/store/destroy"), url.Values{"confirm": {bucket}})
+	if memberBody != strangerBody {
+		t.Fatalf("the two refusals are not byte-identical:\n(member) %q\n(stranger) %q", memberBody, strangerBody)
+	}
+	estateStanding(t, fx, fake, "kass", bucket, "a member's refused destroy")
+}
+
+// The card is the member's only sight of a store they cannot reach with box
+// commands: what prefix it delivers under, which bucket, which key and how old
+// that key is — labelled as the KEY's age, because a grant repair moves that
+// timestamp and calling it "provisioned" would be a lie the page tells forever.
+func TestSettingsPageShowsTheStoreCard(t *testing.T) {
+	fx := newConsoleFixture(t)
+	fake := armStoreBackend(t, fx)
+	bucket := seedStore(t, fx, fake, "kass", false)
+	pendingKey(t, fx, "kass", "MEMKEY-OLD")
+	keyID := storedRecord(t, fx, "kass").Provisioned.KeyID
+	c := signInPaul(t, fx)
+
+	status, _, body := get(t, c, fx.u("/apps/kass/settings"))
+	if status != http.StatusOK {
+		t.Fatalf("settings page = %d:\n%s", status, body)
+	}
+	for _, want := range []string{
+		objstore.DefaultEnvPrefix,               // the env set the app reads
+		bucket,                                  // the bucket its data is in
+		keyID,                                   // the key that opens it
+		"last credential change",                // what the age actually means
+		"carlos store rotate -finish -app kass", // the half-done rotation nag
+		`id="store-destroy-confirm"`,            // the destroy form
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("the store card is missing %q:\n%s", want, body)
+		}
+	}
+	if strings.Contains(body, "Provisioned</th>") {
+		t.Fatalf("the card labels the key timestamp as a provisioning date:\n%s", body)
+	}
+
+	// An app nobody has declared a store for gets the one line that tells them
+	// how to ask for one — and no destroy form for a store that isn't there.
+	freshApp(t, fx, "sprout")
+	_, _, body = get(t, c, fx.u("/apps/sprout/settings"))
+	if !strings.Contains(body, "carlos store create") {
+		t.Fatalf("an undeclared app is not told how to ask for a store:\n%s", body)
+	}
+	if strings.Contains(body, `id="store-destroy-confirm"`) {
+		t.Fatalf("an app with no store is offered a destroy form:\n%s", body)
 	}
 }

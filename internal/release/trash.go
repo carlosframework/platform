@@ -105,26 +105,36 @@ func RestoreApp(ctx context.Context, s Store, acct, app string) error {
 // "already done", not as a failure worth alarming about.
 var ErrNotTrashed = errors.New("release: app is not in the trash")
 
-// PurgeApp irreversibly destroys a trashed app's bucket objects: every key
-// under apps/<acct>/<app>/, the trash marker LAST, so a purge that dies
-// half-way leaves a trashed app with fewer objects rather than a live app
-// with holes — the next pass finishes the job.
+// ErrStoreProvisioned is PurgeApp's refusal to destroy an app whose object
+// store has (or may have) backend estate behind it — see the guard in
+// PurgeApp for why a box is the wrong actor to decide otherwise.
+var ErrStoreProvisioned = errors.New("release: app has a provisioned object store — tear it down via the console before purging")
+
+// PurgeReady answers "would PurgeApp destroy this app right now?" — the
+// preconditions and nothing else: a valid trash marker, a release public key to
+// prove production with, and a production flag that is readable and off. It is
+// PurgeApp's OWN precondition block, extracted so a caller that must act BEFORE
+// PurgeApp can ask the same question from the same list.
 //
-// This is the platform's first destructive automation surface, so every
-// guard fails toward keeping data:
-//   - no valid marker → ErrNotTrashed (re-read HERE, immediately before
-//     destruction — a restore that landed after the caller's listing wins);
-//   - nil pub, production flag ON, or production flag UNREADABLE → refuse.
-//     Flag ABSENT is fine: most apps never had one, and GetProduction says so
-//     with (nil, nil).
+// The caller it exists for is the console's purge door (console/ownership.go),
+// which tears an object store down before re-entering PurgeApp. That teardown
+// destroys a bucket, an IAM principal and the app's delivered credentials — all
+// of it outside the deployment bucket, and none of it undoable — so it must not
+// happen in front of a purge that PurgeApp then refuses: a restore that landed
+// while the form sat open, a production flag set after trashing, an unreadable
+// flag, a console with no public key. Asking here first keeps those refusals
+// exactly as strong as they read in PurgeApp's doc comment.
 //
-// The AGE of the marker is deliberately the caller's decision, not this
-// function's: the auto-purge pass enforces TrashCooloff, and the console's
-// "Delete now" purges early behind its own ceremony. now is therefore taken
-// and not read — it is here so that every caller passes its OWN clock seam
-// and no future guard added inside this function has to reach for
-// time.Now() behind the tests' backs.
-func PurgeApp(ctx context.Context, s Store, pub ed25519.PublicKey, acct, app string, now time.Time) error {
+// The store guard and the sweep are deliberately NOT here: the store guard is
+// the box's refusal to act without backend authority (the console door's whole
+// purpose is to have already dealt with it), and the sweep is the destruction
+// itself.
+//
+// This narrows the window; it does not close it. PurgeApp re-checks all of it
+// immediately before destroying, so the residual race is the one round trip
+// between the two calls — the design's stated tolerance, and the same shape
+// objstore.Teardown's final re-read settles for.
+func PurgeReady(ctx context.Context, s Store, pub ed25519.PublicKey, acct, app string) error {
 	tomb, err := ReadAppTombstone(ctx, s, acct, app)
 	if err != nil {
 		return err
@@ -147,7 +157,74 @@ func PurgeApp(ctx context.Context, s Store, pub ed25519.PublicKey, acct, app str
 	if flag != nil && flag.Production {
 		return fmt.Errorf("release: %s/%s is flagged production — a trashed production app should be impossible; refusing to purge", acct, app)
 	}
+	return nil
+}
+
+// PurgeApp irreversibly destroys a trashed app's bucket objects: every key
+// under apps/<acct>/<app>/, the trash marker LAST, so a purge that dies
+// half-way leaves a trashed app with fewer objects rather than a live app
+// with holes — the next pass finishes the job.
+//
+// This is the platform's first destructive automation surface, so every
+// guard fails toward keeping data:
+//   - no valid marker → ErrNotTrashed (re-read HERE, immediately before
+//     destruction — a restore that landed after the caller's listing wins);
+//   - nil pub, production flag ON, or production flag UNREADABLE → refuse.
+//     Flag ABSENT is fine: most apps never had one, and GetProduction says so
+//     with (nil, nil).
+//
+// The AGE of the marker is deliberately the caller's decision, not this
+// function's: the auto-purge pass enforces TrashCooloff, and the console's
+// "Delete now" purges early behind its own ceremony. now is therefore taken
+// and not read — it is here so that every caller passes its OWN clock seam
+// and no future guard added inside this function has to reach for
+// time.Now() behind the tests' backs.
+func PurgeApp(ctx context.Context, s Store, pub ed25519.PublicKey, acct, app string, now time.Time) error {
+	// The preconditions live in PurgeReady so that the console's purge door,
+	// which must satisfy them BEFORE it tears an object store down, checks the
+	// same list this function does. One list, one place: a guard added there is
+	// a guard both callers get, and neither can drift from the other.
+	if err := PurgeReady(ctx, s, pub, acct, app); err != nil {
+		return err
+	}
 	prefix := appPrefix(acct, app)
+	// An object store with backend estate refuses the purge outright (objstore
+	// spec §9): auto-purge runs on BOXES, boxes hold no backend authority, and
+	// a swept store.json is a paid bucket and a live IAM user that nothing
+	// remembers. The console's purge door tears the store down first and only
+	// then re-enters here.
+	//
+	// BOTH blocks count. `provisioned` is the finished store; `grant` on its
+	// own is a grant that crashed after creating the bucket and the user but
+	// before recording them — the earliest bucket-visible witness that estate
+	// exists. Refusing on either keeps the box on the safe side of a crash.
+	//
+	// Parsed minimally IN PLACE: release cannot import objstore (objstore
+	// imports release), so this file is on store.json's parser list,
+	// deliberately — the consumer list for a storage shape is everything that
+	// PARSES it, not everything that calls its API. objstore.Record carries
+	// the matching note; a block renamed there without changing this struct
+	// silently disarms the guard. objstore/walk_test.go pins the agreement.
+	//
+	// Unreadable — transport error or bytes that will not parse — refuses too,
+	// the same direction as the production flag: "I could not ask" is not "no
+	// store". Absent is fine; most apps never declare one.
+	if raw, _, err := s.Get(ctx, prefix+"store.json"); err == nil {
+		var rec struct {
+			Grant       *json.RawMessage `json:"grant"`
+			Provisioned *json.RawMessage `json:"provisioned"`
+		}
+		if jerr := json.Unmarshal(raw, &rec); jerr != nil {
+			return fmt.Errorf("release: %s/%s: unparseable %sstore.json — refusing to purge: %w: %v",
+				acct, app, prefix, ErrStoreProvisioned, jerr)
+		}
+		if rec.Provisioned != nil || rec.Grant != nil {
+			return fmt.Errorf("%s/%s: %w", acct, app, ErrStoreProvisioned)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("release: %s/%s: cannot read %sstore.json — refusing to purge: %w: %v",
+			acct, app, prefix, ErrStoreProvisioned, err)
+	}
 	marker := AppTombstoneKey(acct, app)
 	keys, err := s.List(ctx, prefix)
 	if err != nil {

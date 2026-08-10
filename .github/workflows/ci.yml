@@ -70,6 +70,76 @@ jobs:
           GOARCH: ${{ matrix.goarch }}
           CGO_ENABLED: "0"
 
+  minio-contract:
+    # Exercises internal/objstore's TestDeliveredContractMinio: the S3
+    # contract a member app actually gets from delivered grant env (static
+    # creds, path-style, us-east-1, checksum WhenRequired), against a real
+    # S3-compatible server plus a scoped user IAM never granted the second
+    # bucket. This is the only place in the gate that runs that test live —
+    # see internal/objstore/contract_test.go's doc comment.
+    name: minio contract
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: start minio
+        # Pinned rather than :latest — everything else in this file pins
+        # (go-version-file, action majors), and a floating minio tag has
+        # already broken this exact job class once (mc's own admin-policy
+        # syntax churned across versions). Verified live against the quay.io
+        # registry API on 2026-08-10: RELEASE.2025-09-07T16-13-09Z is the
+        # image quay.io/minio/minio:latest currently resolves to (identical
+        # manifest digest sha256:14cea493d9a34af32f524e538b8346cf79f3321eff8e708c1e2960462bd8936e).
+        # Bump deliberately, not silently — re-verify against
+        # https://quay.io/api/v1/repository/minio/minio/tag/ before moving it.
+        run: |
+          docker run -d --name minio -p 9000:9000 \
+            -e MINIO_ROOT_USER=root -e MINIO_ROOT_PASSWORD=rootsecret \
+            quay.io/minio/minio:RELEASE.2025-09-07T16-13-09Z server /data
+          for i in $(seq 1 30); do
+            if curl -sf http://127.0.0.1:9000/minio/health/live; then
+              break
+            fi
+            if [ "$i" -eq 30 ]; then
+              echo "minio never became healthy after 30s" >&2
+              docker logs minio || true
+              exit 1
+            fi
+            sleep 1
+          done
+      - name: mint scoped user
+        run: |
+          # Pinned to the mc release published alongside the minio server
+          # image above (verified live against the minio/mc GitHub releases
+          # API and dl.min.io's archive endpoint on 2026-08-10) rather than
+          # the floating linux-amd64/mc path, for the same reproducibility
+          # reason. Bump together with the minio image pin above.
+          curl -sfL https://dl.min.io/client/mc/release/linux-amd64/archive/mc.RELEASE.2025-08-13T08-35-41Z -o mc && chmod +x mc
+          ./mc --version
+          ./mc alias set local http://127.0.0.1:9000 root rootsecret
+          ./mc mb local/contract-bucket local/denied-bucket
+          cat > /tmp/policy.json <<'EOF'
+          {"Version": "2012-10-17", "Statement": [
+            {"Effect": "Allow", "Action": ["s3:ListBucket"], "Resource": ["arn:aws:s3:::contract-bucket"]},
+            {"Effect": "Allow", "Action": ["s3:GetObject", "s3:PutObject", "s3:DeleteObject"], "Resource": ["arn:aws:s3:::contract-bucket/*"]}
+          ]}
+          EOF
+          ./mc admin policy create local contract-only /tmp/policy.json
+          ./mc admin user add local scopeduser scopedsecret1
+          ./mc admin policy attach local contract-only --user scopeduser
+      - name: contract test
+        env:
+          CARLOS_MINIO_TEST: "1"
+          MINIO_ENDPOINT: http://127.0.0.1:9000
+          MINIO_SCOPED_KEY: scopeduser
+          MINIO_SCOPED_SECRET: scopedsecret1
+          MINIO_BUCKET: contract-bucket
+          MINIO_DENIED_BUCKET: denied-bucket
+        run: go test ./internal/objstore/ -run TestDeliveredContractMinio -count=1 -v
+
   gofmt:
     name: gofmt (changed files)
     runs-on: ubuntu-latest

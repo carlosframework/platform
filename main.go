@@ -61,6 +61,8 @@ func main() {
 		runDeploy(args)
 	case "restart":
 		runRestart(args)
+	case "store":
+		runStore(args)
 	case "logs":
 		runLogs(args)
 	case "channels":
@@ -124,6 +126,7 @@ Your apps — ship and run software on a CARLOS deployment
                    (reaching stable cuts the release's semver tag)
   deploy          ship + promote + wait until the URL serves the new version
   restart         cycle an app's instances — no new version, no config change
+  store           object storage for an app: create | status | grant | rotate
   rollback        point a channel back at an earlier version
   channels        show what each of an app's channels is serving
   releases        every version shipped, newest first, with labels and tags

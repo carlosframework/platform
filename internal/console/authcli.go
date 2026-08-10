@@ -280,6 +280,21 @@ func (s *Server) registerCLIRoutes() {
 	s.mux.HandleFunc("GET /api/cli/apps/{account}/{app}/config", s.handleAPIConfigGet)
 	s.mux.HandleFunc("PUT /api/cli/apps/{account}/{app}/config", s.handleAPIConfigPut)
 	s.mux.HandleFunc("POST /api/cli/apps/{account}/{app}/config/sync", s.handleAPIConfigSync)
+	// The object-storage API (apistore.go, issue #55) — declare a store, read
+	// what became of it, and drive the walks that make it real. Beside the
+	// config routes on purpose: a store's credentials are DELIVERED as config,
+	// so these doors are halves of the same story for whoever reads this list.
+	//
+	// `grant` is the deployment's first operator-identity door: same member
+	// 404 as its siblings, then an address on CARLOS_STORE_OPERATORS. Rotate
+	// and finish are MEMBER verbs (spec §8) — they cycle a credential inside an
+	// estate a grant already paid for. All three are literal segments under
+	// .../store, never {wildcards}, so no app or host name can reach them.
+	s.mux.HandleFunc("POST /api/cli/apps/{account}/{app}/store", s.handleAPIStoreCreate)
+	s.mux.HandleFunc("GET /api/cli/apps/{account}/{app}/store", s.handleAPIStoreGet)
+	s.mux.HandleFunc("POST /api/cli/apps/{account}/{app}/store/grant", s.handleAPIStoreGrant)
+	s.mux.HandleFunc("POST /api/cli/apps/{account}/{app}/store/rotate", s.handleAPIStoreRotate)
+	s.mux.HandleFunc("POST /api/cli/apps/{account}/{app}/store/rotate/finish", s.handleAPIStoreRotateFinish)
 }
 
 // clientIP is who the rate limiter counts against.
