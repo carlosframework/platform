@@ -27,7 +27,7 @@ import (
 	"github.com/carlosframework/platform/internal/registry"
 )
 
-const fleetsUsage = `usage: carlos fleets <create|add-box|rotate-token|detach-box|ls> [flags]
+const fleetsUsage = `usage: carlos fleets <create|add-box|rotate-token|tag-box|detach-box|ls> [flags]
 
   create -bucket <bucket> [-account <sqid|name>] <name>
                   mint an account-owned fleet: a named group of remote boxes
@@ -59,6 +59,13 @@ const fleetsUsage = `usage: carlos fleets <create|add-box|rotate-token|detach-bo
                   is already connected on — a box whose credential may be
                   COMPROMISED needs detach-box, not this.
 
+  tag-box -tags <tags> [-account <sqid|name>] <fleet> <label>
+                  replace a box's tags IN FULL: comma-separated segments of
+                  1-24 lowercase a-z/0-9/hyphen characters each (hyphens
+                  interior only, never leading or trailing), max 8 tags.
+                  -tags "" clears every tag. This is a full replace, not a
+                  merge — the tags sent are exactly the tags that land.
+
   detach-box [-account <sqid|name>] <fleet> <label>
                   the hard revocation rotate-token is not: flips the box to
                   "detached", which refuses its next dial-in AND closes any
@@ -66,8 +73,8 @@ const fleetsUsage = `usage: carlos fleets <create|add-box|rotate-token|detach-bo
                   needs.
 
   ls [-account <sqid|name>]
-                  list every fleet the account owns, with each box's label
-                  and status.
+                  list every fleet the account owns, with each box's label,
+                  status and tags.
 
   -account <sqid|name>  account the fleet belongs to (default: ops) —
                         resolved by the console against your own
@@ -94,6 +101,8 @@ func RunFleets(args []string) {
 		runFleetsAddBox(args[1:])
 	case "rotate-token":
 		runFleetsRotateToken(args[1:])
+	case "tag-box":
+		runFleetsTagBox(args[1:])
 	case "detach-box":
 		runFleetsDetachBox(args[1:])
 	case "ls":
@@ -248,6 +257,66 @@ func printFleetToken(fleet, label, token string, rotated bool) {
 	fmt.Fprintln(stdout, "  does NOT evict a live session — a COMPROMISED box needs `fleets detach-box` instead.")
 }
 
+// runFleetsTagBox implements `carlos fleets tag-box`: a full replace of a
+// box's tags, checked client-side with registry.ValidBoxTags BEFORE the API
+// call — the same "a shape the server is certain to refuse should cost
+// nothing" principle validFleetName/validBoxLabel already state above.
+//
+// -tags is TRI-state, the exact hazard runAppsPlace's -target comment
+// documents (apps.go): "" is a LEGAL, meaningful value here — it clears
+// every tag — so a flag left unmentioned and one explicitly set to "" are
+// not the same request, and the flag's own zero value cannot tell them
+// apart. Without a positive check, a forgotten `-tags` would silently wipe
+// a box's tags and print "cleared" as if that were asked for. fs.Visit
+// reports only flags actually present on the command line, so — exactly
+// like runAppsPlace's targetSet — that is what decides "not named" from
+// "named, empty", not the value in *tags.
+func runFleetsTagBox(args []string) {
+	fs := flag.NewFlagSet("fleets tag-box", flag.ExitOnError)
+	acctRaw := fs.String("account", "ops", "account (sqid or name) the fleet belongs to")
+	acctIDRaw := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes -account")
+	consoleFlag := fs.String("console", "", "console to tag through (default: the only logged-in one)")
+	tags := fs.String("tags", "", `comma-separated tags, full replace ("" clears every tag) — required`)
+	fs.Parse(args)
+	const tagBoxUsage = "usage: carlos fleets tag-box -tags <tags> [-account <sqid|name>] [-account-id <sqid>] " +
+		"[-console <origin>] <fleet> <label>"
+	if fs.NArg() != 2 {
+		log.Fatal(tagBoxUsage)
+	}
+	tagsSet := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "tags" {
+			tagsSet = true
+		}
+	})
+	if !tagsSet {
+		log.Fatal(tagBoxUsage)
+	}
+	fleet, label := strings.TrimSpace(fs.Arg(0)), strings.TrimSpace(fs.Arg(1))
+	if err := validFleetName(fleet); err != nil {
+		log.Fatalf("fleets tag-box: %v", err)
+	}
+	if err := validBoxLabel(label); err != nil {
+		log.Fatalf("fleets tag-box: %v", err)
+	}
+	tagsV := strings.TrimSpace(*tags)
+	if !registry.ValidBoxTags(tagsV) {
+		log.Fatal("fleets tag-box: invalid tags — comma-separated [a-z0-9-] (hyphens interior), max 8")
+	}
+
+	sess := fleetsSignedInSession(*consoleFlag)
+	acct := apiAccount(acctRaw, acctIDRaw)
+	fmt.Fprintf(stdout, "using %s as %s\n", sess.console, sess.address)
+	if err := sess.tagFleetBox(context.Background(), acct, fleet, label, tagsV); err != nil {
+		log.Fatalf("fleets tag-box: %v", err)
+	}
+	if tagsV == "" {
+		fmt.Fprintf(stdout, "cleared tags for %s/%s\n", fleet, label)
+	} else {
+		fmt.Fprintf(stdout, "tagged %s/%s [%s]\n", fleet, label, tagsV)
+	}
+}
+
 func runFleetsDetachBox(args []string) {
 	fs := flag.NewFlagSet("fleets detach-box", flag.ExitOnError)
 	acctRaw := fs.String("account", "ops", "account (sqid or name) the fleet belongs to")
@@ -294,14 +363,18 @@ func runFleetsList(args []string) {
 		return
 	}
 	w := tabwriter.NewWriter(stdout, 0, 4, 2, ' ', 0)
-	fmt.Fprintln(w, "FLEET\tBUCKET\tBOX\tSTATUS")
+	fmt.Fprintln(w, "FLEET\tBUCKET\tBOX\tSTATUS\tTAGS")
 	for _, f := range fleets {
 		if len(f.Boxes) == 0 {
-			fmt.Fprintf(w, "%s\t%s\t-\t-\n", f.Name, f.Bucket)
+			fmt.Fprintf(w, "%s\t%s\t-\t-\t-\n", f.Name, f.Bucket)
 			continue
 		}
 		for _, b := range f.Boxes {
-			fmt.Fprintf(w, "%s\t%s\t%s\t%s\n", f.Name, f.Bucket, b.Label, b.Status)
+			tags := b.Tags
+			if tags == "" {
+				tags = "-"
+			}
+			fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\n", f.Name, f.Bucket, b.Label, b.Status, tags)
 		}
 	}
 	w.Flush()

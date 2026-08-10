@@ -225,6 +225,40 @@ func TestAPISessionFleetDoorsSurfaceServerErrors(t *testing.T) {
 	if err := s.detachFleetBox(context.Background(), acct, "ghost", "x"); err == nil {
 		t.Fatal("detachFleetBox against a 404 must error")
 	}
+	if err := s.tagFleetBox(context.Background(), acct, "ghost", "x", "office"); err == nil {
+		t.Fatal("tagFleetBox against a 404 must error")
+	}
+}
+
+// TestAPISessionFleetTagBox: tagFleetBox POSTs to the labelled tags door
+// with the tags field in the body (full replace, including the "" clearing
+// case), and returns no token — unlike add-box/rotate-token, this door's
+// response body carries nothing this client reads.
+func TestAPISessionFleetTagBox(t *testing.T) {
+	var gotPath string
+	var gotBody struct{ Tags string }
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		json.NewDecoder(r.Body).Decode(&gotBody)
+		json.NewEncoder(w).Encode(map[string]any{})
+	}))
+	defer ts.Close()
+	s := newTestSession(ts.URL)
+	acct := apiAcct{Seg: "bab"}
+
+	if err := s.tagFleetBox(context.Background(), acct, "acme", "pi-1", "office,free"); err != nil {
+		t.Fatalf("tagFleetBox: %v", err)
+	}
+	if gotPath != "/api/cli/fleets/bab/acme/boxes/pi-1/tags" || gotBody.Tags != "office,free" {
+		t.Fatalf("tagFleetBox request: path=%s body=%+v", gotPath, gotBody)
+	}
+
+	if err := s.tagFleetBox(context.Background(), acct, "acme", "pi-1", ""); err != nil {
+		t.Fatalf("tagFleetBox clear: %v", err)
+	}
+	if gotBody.Tags != "" {
+		t.Fatalf("tagFleetBox clear sent tags=%q, want empty", gotBody.Tags)
+	}
 }
 
 // TestAPISessionPlace: place POSTs the target in the body to .../place, for
@@ -303,6 +337,8 @@ type fakeFleetsConsole struct {
 	lastCreatePlace  atomic.Value // string
 	lastPlaceTarget  atomic.Value // string
 	lastDetachPath   atomic.Value // string
+	lastTagPath      atomic.Value // string
+	lastTagBody      atomic.Value // string
 }
 
 func newFakeFleetsConsole(t *testing.T) *fakeFleetsConsole {
@@ -322,7 +358,7 @@ func newFakeFleetsConsole(t *testing.T) *fakeFleetsConsole {
 		json.NewEncoder(w).Encode(map[string]any{
 			"fleets": []map[string]any{
 				{"name": "acme", "bucket": "acme-data", "boxes": []map[string]any{
-					{"label": "pi-1", "status": "active"},
+					{"label": "pi-1", "status": "active", "tags": "office,free"},
 					{"label": "pi-2", "status": "detached"},
 				}},
 			},
@@ -342,6 +378,13 @@ func newFakeFleetsConsole(t *testing.T) *fakeFleetsConsole {
 	})
 	mux.HandleFunc("POST /api/cli/fleets/{account}/{fleet}/boxes/{label}/detach", func(w http.ResponseWriter, r *http.Request) {
 		fc.lastDetachPath.Store(r.URL.Path)
+		json.NewEncoder(w).Encode(map[string]any{})
+	})
+	mux.HandleFunc("POST /api/cli/fleets/{account}/{fleet}/boxes/{label}/tags", func(w http.ResponseWriter, r *http.Request) {
+		var req struct{ Tags string }
+		json.NewDecoder(r.Body).Decode(&req)
+		fc.lastTagPath.Store(r.URL.Path)
+		fc.lastTagBody.Store(req.Tags)
 		json.NewEncoder(w).Encode(map[string]any{})
 	})
 	mux.HandleFunc("POST /api/cli/apps/{account}/new", func(w http.ResponseWriter, r *http.Request) {
@@ -500,7 +543,8 @@ func TestRunFleetsDetachBoxHitsRightPath(t *testing.T) {
 }
 
 // TestRunFleetsListPrintsEveryBox: `carlos fleets ls` prints one row per
-// box, including a detached one, from the fake console's fixed listing.
+// box, including a detached one, from the fake console's fixed listing —
+// and a TAGS column: the tagged box's tags verbatim, the untagged box's "-".
 func TestRunFleetsListPrintsEveryBox(t *testing.T) {
 	fleetsCLIFixture(t)
 	buf := captureStdout(t)
@@ -508,10 +552,51 @@ func TestRunFleetsListPrintsEveryBox(t *testing.T) {
 	RunFleets([]string{"ls", "-account", "bab"})
 
 	out := buf.String()
-	for _, want := range []string{"acme", "acme-data", "pi-1", "active", "pi-2", "detached"} {
+	for _, want := range []string{"acme", "acme-data", "pi-1", "active", "pi-2", "detached", "TAGS", "office,free"} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("fleets ls stdout missing %q:\n%s", want, out)
 		}
+	}
+	// pi-2 carries no tags — its row must show the placeholder, not a blank
+	// cell (which whitespace-splitting could not tell apart from a missing
+	// column).
+	for _, line := range strings.Split(out, "\n") {
+		if !strings.Contains(line, "pi-2") {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) == 0 || fields[len(fields)-1] != "-" {
+			t.Fatalf("pi-2 row = %q, want its last (TAGS) field to be the '-' placeholder", line)
+		}
+	}
+}
+
+// TestRunFleetsTagBoxHitsRightPathAndClears: `carlos fleets tag-box` PUTs
+// (POSTs) the tags in the body to the labelled tags door, full-replace, and
+// -tags "" clears — both print their own confirmation, mirroring
+// TestRunAppsPlaceHitsRightPathAndClears's two-call shape.
+func TestRunFleetsTagBoxHitsRightPathAndClears(t *testing.T) {
+	fc := fleetsCLIFixture(t)
+	buf := captureStdout(t)
+
+	RunFleets([]string{"tag-box", "-tags", "office,free", "-account", "bab", "acme", "pi-1"})
+	if got := fc.lastTagPath.Load(); got != "/api/cli/fleets/bab/acme/boxes/pi-1/tags" {
+		t.Fatalf("tag-box path = %v, want the labelled tags door", got)
+	}
+	if got := fc.lastTagBody.Load(); got != "office,free" {
+		t.Fatalf("console saw tags %v, want office,free", got)
+	}
+	if !strings.Contains(buf.String(), "tagged acme/pi-1 [office,free]") {
+		t.Fatalf("stdout = %q, want it to confirm the tags", buf.String())
+	}
+
+	buf2 := captureStdout(t)
+	RunFleets([]string{"tag-box", "-tags", "", "-account", "bab", "acme", "pi-1"})
+	if got := fc.lastTagBody.Load(); got != "" {
+		t.Fatalf("console saw tags %v, want \"\" (cleared)", got)
+	}
+	if !strings.Contains(buf2.String(), "cleared tags for acme/pi-1") {
+		t.Fatalf("stdout = %q, want the cleared confirmation", buf2.String())
 	}
 }
 
@@ -594,6 +679,16 @@ func TestFleetsAndPlaceCLIUsageErrors(t *testing.T) {
 		{"fleets add-box missing label", []string{"fleets", "add-box", "acme"}, "usage: carlos fleets add-box"},
 		{"fleets add-box bad label", []string{"fleets", "add-box", "acme", "Bad Label"}, "not a usable box label"},
 		{"fleets rotate-token no args", []string{"fleets", "rotate-token"}, "usage: carlos fleets rotate-token"},
+		{"fleets tag-box no args", []string{"fleets", "tag-box"}, "usage: carlos fleets tag-box"},
+		{"fleets tag-box bad tags grammar", []string{"fleets", "tag-box", "-tags", "Office", "acme", "pi-1"}, "invalid tags"},
+		{"fleets tag-box bad fleet name", []string{"fleets", "tag-box", "-tags", "office", "Bad Name", "pi-1"}, "not a usable fleet name"},
+		// Review finding: -tags is TRI-state, the exact -target hazard the
+		// "apps place omitted target" case below pins. -tags defaults to ""
+		// and "" is the legal, meaningful "clear every tag" value, so an
+		// omitted -tags must NEVER be read as "clear" — that would silently
+		// destroy a box's tags on a forgotten flag. fleet/label ARE present
+		// here (only -tags is missing) so this fails on the flag, not the args.
+		{"fleets tag-box omitted -tags", []string{"fleets", "tag-box", "acme", "pi-1"}, "usage: carlos fleets tag-box"},
 		{"fleets detach-box no args", []string{"fleets", "detach-box"}, "usage: carlos fleets detach-box"},
 		{"apps place missing app", []string{"apps", "place", "-target", "fleet/pi"}, "usage: carlos apps place"},
 		{"apps place bad target shape", []string{"apps", "place", "-app", "titogo", "-target", "eu"}, "not a usable placement target"},

@@ -142,9 +142,10 @@ Your deployment — stand up and administer boxes, routes and accounts
   bootstrap       prepare a host: units, dirs, user
   accounts        the tenancy primitive: create | list | migrate
   fleets          account-owned groups of remote boxes that dial this
-                   console: create | add-box | rotate-token | detach-box |
-                   ls — box tokens print exactly once, at mint or rotate,
-                   and a compromised box needs detach-box, not rotate-token
+                   console: create | add-box | rotate-token | tag-box |
+                   detach-box | ls — box tokens print exactly once, at mint
+                   or rotate, and a compromised box needs detach-box, not
+                   rotate-token
   add             route a hostname on this box to an app
   remove          drop one of this box's routes
   route           repoint a route's channel or config environment, grant or

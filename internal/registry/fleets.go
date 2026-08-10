@@ -43,6 +43,7 @@ type FleetBox struct {
 	TokenHash string // sha256 hex of the bearer token; never plaintext
 	Status    string // "active" | "detached"
 	AddedAt   int64
+	Tags      string // comma-separated, ValidBoxTags grammar; "" = untagged
 }
 
 // tokenHashRe: exactly 64 lowercase hex characters — a sha256 digest,
@@ -53,6 +54,33 @@ var tokenHashRe = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
 func validTokenHash(hash string) bool {
 	return tokenHashRe.MatchString(hash)
+}
+
+// boxTagRe: a single tag segment — lowercase alphanumerics and interior
+// hyphens, 1-24 characters, never leading or trailing with a hyphen (a
+// leading '-' is how a value gets mistaken for a flag by anything that ever
+// builds an argv from a tag, the same reasoning unitNameRe's first-character
+// carve-out documents). Same shape family as ValidTunnelName, but its own
+// regexp since tags are a comma-separated LIST rather than a single name.
+var boxTagRe = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,22}[a-z0-9])?$`)
+
+// ValidBoxTags reports whether tags is a well-formed comma-separated tag
+// list: each tag matches boxTagRe, at most 8 tags, no empty segments. ""
+// is valid and means untagged.
+func ValidBoxTags(tags string) bool {
+	if tags == "" {
+		return true
+	}
+	parts := strings.Split(tags, ",")
+	if len(parts) > 8 {
+		return false
+	}
+	for _, p := range parts {
+		if !boxTagRe.MatchString(p) {
+			return false
+		}
+	}
+	return true
 }
 
 // validFleetBoxStatus reports whether status is one of the two values the
@@ -82,7 +110,7 @@ CREATE TABLE IF NOT EXISTS fleets (
 );`); err != nil {
 		return err
 	}
-	_, err := r.sql.Exec(`
+	if _, err := r.sql.Exec(`
 CREATE TABLE IF NOT EXISTS fleet_boxes (
   fleet      TEXT NOT NULL,
   label      TEXT NOT NULL,
@@ -91,8 +119,15 @@ CREATE TABLE IF NOT EXISTS fleet_boxes (
   added_at   INTEGER NOT NULL,
   rev        INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (fleet, label)
-);`)
-	return err
+);`); err != nil {
+		return err
+	}
+	// tags: additive (2026-08-10-fleets-console-design.md D3). Pre-change rows
+	// read as '' — untagged.
+	if _, err := r.sql.Exec(`ALTER TABLE fleet_boxes ADD COLUMN tags TEXT NOT NULL DEFAULT ''`); err != nil && !strings.Contains(err.Error(), "duplicate column") {
+		return err
+	}
+	return nil
 }
 
 // freshFleetsConn opens a NEW connection over the same file — the List /
@@ -310,6 +345,32 @@ func (r *Registry) SetFleetBoxToken(fleet, label, tokenHash string) error {
 	return nil
 }
 
+// SetFleetBoxTags mirrors SetFleetBoxToken: same rev bump, same
+// RowsAffected guard for an unknown (fleet, label).
+func (r *Registry) SetFleetBoxTags(fleet, label, tags string) error {
+	if !ValidTunnelName(fleet) {
+		return fmt.Errorf("invalid fleet name %q", fleet)
+	}
+	if !ValidTunnelName(label) {
+		return fmt.Errorf("invalid box label %q", label)
+	}
+	if !ValidBoxTags(tags) {
+		return fmt.Errorf("invalid box tags %q", tags)
+	}
+	res, err := r.sql.Exec(`UPDATE fleet_boxes SET tags = ?, rev = rev + 1 WHERE fleet = ? AND label = ?`, tags, fleet, label)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return fmt.Errorf("no box %q/%q", fleet, label)
+	}
+	return nil
+}
+
 // SetFleetBoxStatus flips a box between "active" and "detached". Errors when
 // no (fleet, label) row exists, same contract as SetFleetBoxToken. Rejects
 // any status outside those two values — AddFleetBox's uniqueness guard keys
@@ -347,7 +408,7 @@ func (r *Registry) ListFleetBoxes(fleet string) ([]FleetBox, error) {
 		return nil, err
 	}
 	defer db.Close()
-	rows, err := db.Query(`SELECT fleet, label, token_hash, status, added_at FROM fleet_boxes WHERE fleet = ? ORDER BY label`, fleet)
+	rows, err := db.Query(`SELECT fleet, label, token_hash, status, added_at, tags FROM fleet_boxes WHERE fleet = ? ORDER BY label`, fleet)
 	if err != nil {
 		return nil, err
 	}
@@ -355,7 +416,7 @@ func (r *Registry) ListFleetBoxes(fleet string) ([]FleetBox, error) {
 	var out []FleetBox
 	for rows.Next() {
 		var b FleetBox
-		if err := rows.Scan(&b.Fleet, &b.Label, &b.TokenHash, &b.Status, &b.AddedAt); err != nil {
+		if err := rows.Scan(&b.Fleet, &b.Label, &b.TokenHash, &b.Status, &b.AddedAt, &b.Tags); err != nil {
 			return nil, err
 		}
 		out = append(out, b)

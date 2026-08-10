@@ -11,6 +11,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/carlosframework/platform/internal/registry"
 )
@@ -636,4 +637,66 @@ func TestTunnelRouteIsNeverActivatorManaged(t *testing.T) {
 	if act.served != 0 {
 		t.Fatalf("activator woke a local process for a tunnel-served host (%d call(s))", act.served)
 	}
+}
+
+// TestPingCadence pins the cadence SELECTION rather than wall-clock ping
+// timing: a fleet (dynamic) channel's reap bound is the customer-visible
+// failover window, so it pings tighter, while the static platform channels
+// keep the wider cadence they have always had. Asserting the selection is
+// what lets this be a millisecond test instead of a 25-second one.
+func TestPingCadence(t *testing.T) {
+	if e, to := pingCadence(false); e != tunnelPingEvery || to != tunnelPingTimeout {
+		t.Fatalf("static cadence changed: got %s/%s, want %s/%s", e, to, tunnelPingEvery, tunnelPingTimeout)
+	}
+	// The static numbers themselves, spelled out: a future edit that widened
+	// or narrowed them would otherwise pass the comparison above unnoticed.
+	if tunnelPingEvery != 15*time.Second || tunnelPingTimeout != 10*time.Second {
+		t.Fatalf("static cadence constants moved: %s/%s, want 15s/10s", tunnelPingEvery, tunnelPingTimeout)
+	}
+	if e, to := pingCadence(true); e != fleetPingEvery || to != fleetPingTimeout {
+		t.Fatalf("fleet cadence wrong: got %s/%s, want %s/%s", e, to, fleetPingEvery, fleetPingTimeout)
+	}
+	if fleetPingEvery != 5*time.Second || fleetPingTimeout != 5*time.Second {
+		t.Fatalf("fleet cadence constants moved: %s/%s, want 5s/5s", fleetPingEvery, fleetPingTimeout)
+	}
+}
+
+// TestDynamicChannelMarkedDynamic is the other half of the cadence: knowing
+// WHICH cadence to use means the conn has to remember which credential source
+// admitted it, and only a real handshake (httptest.NewRecorder cannot hijack)
+// ever reaches the point where a conn is stored. Both kinds register against
+// ONE hub, so this also re-proves the two credential sources coexist.
+func TestDynamicChannelMarkedDynamic(t *testing.T) {
+	hub := NewTunnelHub("unused.test", map[string]string{"hq": "sekrit"})
+	hub.SetDynamicAuth(map[string]string{"pi/box-a": sha256Hex("tok")})
+	// The hub answers registration directly here: no route, no edge, no
+	// reserved-hostname routing — this test is about what ServeHTTP stores.
+	srv := httptest.NewServer(hub)
+	defer srv.Close()
+
+	ok := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {})
+	stopDyn := startFakeRemoteHost(t, srv.URL, "pi/box-a", "tok", ok)
+	defer stopDyn()
+	stopStatic := startFakeRemoteHost(t, srv.URL, "hq", "sekrit", ok)
+	defer stopStatic()
+	waitForTunnelState(t, hub, "pi/box-a", "connected", e2eReconnectBound)
+	waitForTunnelState(t, hub, "hq", "connected", e2eReconnectBound)
+
+	if !channelIsDynamic(t, hub, "pi/box-a") {
+		t.Fatal("a channel admitted by the dynamic (fleet) credential source was not marked dynamic — it would ping at the static cadence and its fleet's failover window would be ~25s")
+	}
+	if channelIsDynamic(t, hub, "hq") {
+		t.Fatal("a static env channel was marked dynamic — platform channels must keep the wider cadence")
+	}
+}
+
+func channelIsDynamic(t *testing.T, hub *TunnelHub, name string) bool {
+	t.Helper()
+	hub.mu.Lock()
+	defer hub.mu.Unlock()
+	c := hub.conns[name]
+	if c == nil {
+		t.Fatalf("channel %q is not registered", name)
+	}
+	return c.dynamic
 }

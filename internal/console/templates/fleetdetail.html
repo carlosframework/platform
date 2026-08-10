@@ -23,7 +23,7 @@
 <div class="tablewrap">
 <table>
   <tr>
-    <th>Label</th><th>Status</th><th>Tunnel</th>
+    <th>Label</th><th>Status</th><th>Tags</th><th>Tunnel</th>
     <th>Memory free</th><th>Load</th><th>Disk free</th><th>Release</th>
     {{if .IsOwner}}<th></th>{{end}}
   </tr>
@@ -31,6 +31,7 @@
   <tr>
     <td>{{.Label}}</td>
     <td>{{.Status}}</td>
+    <td>{{range .Tags}}<span class="chip chip-env">{{.}}</span> {{end}}{{if not .Tags}}—{{end}}</td>
     {{if .Reachable}}
     <td>{{emptyOrDash .Tunnel}}</td>
     <td>{{if .Metrics}}{{bytesOrDash .Metrics.MemAvailBytes}} / {{bytesOrDash .Metrics.MemTotalBytes}}{{else}}—{{end}}</td>
@@ -53,6 +54,12 @@
         <input type="hidden" name="csrf" value="{{$.CSRF}}">
         <input type="hidden" name="label" value="{{.Label}}">
         <button type="submit" class="linkish danger">Detach</button>
+      </form>
+      <form method="post" action="{{$.Base}}/fleets/{{$.FleetDetail.Name}}/tags">
+        <input type="hidden" name="csrf" value="{{$.CSRF}}">
+        <input type="hidden" name="label" value="{{.Label}}">
+        <input type="text" name="tags" value="{{join .Tags ","}}" size="14" placeholder="office,free">
+        <button type="submit" class="linkish">Tag</button>
       </form>
     </td>
     {{end}}
@@ -78,4 +85,18 @@ not evict a channel it already holds; a compromised box needs Detach instead.</p
 </table>
 </div>
 {{else}}<p class="small">No apps placed on this fleet yet — <code>carlos apps place</code> sends one here.</p>{{end}}
+
+{{if and .IsOwner .FleetPlaceableApps}}
+<h3>Place an app here</h3>
+<form method="post" action="{{.Base}}/fleets/{{.FleetDetail.Name}}/place" class="settings-row">
+  <input type="hidden" name="csrf" value="{{.CSRF}}">
+  <label class="visually-hidden" for="place-app">App to place on this fleet</label>
+  <select id="place-app" name="app">
+    {{range .FleetPlaceableApps}}<option value="{{.}}">{{.}}</option>{{end}}
+  </select>
+  <button type="submit" class="btn-sm">Move</button>
+</form>
+<p class="small">Moving changes where that app <em>serves</em>. Data does not move:
+hibernated instance state stays in the old placement's bucket.</p>
+{{end}}
 {{template "bottom" .}}{{end}}

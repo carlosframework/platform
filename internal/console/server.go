@@ -133,6 +133,17 @@ var templates = template.Must(template.New("").Funcs(template.FuncMap{
 	// set, the licence, and why template.HTML is safe there and nowhere
 	// else. Chrome is drawn; emoji stay content.
 	"icon": icon,
+	// join renders fleetPageBox.Tags back into the tag form's editable
+	// text input, comma-separated — the exact grammar SetFleetBoxTags
+	// expects back, so an owner opening the form sees the same string they'd
+	// type to leave it unchanged.
+	"join": strings.Join,
+	// fleetName reads the fleet out of a placement target ("fleet/pi" -> "pi")
+	// so the Placement section can NAME the fleet and link to its page rather
+	// than printing the raw Region value at a customer. A target that does not
+	// parse yields "", which the template's own {{if}} already handles as
+	// "not placed" — the same reading appPlacement itself takes.
+	"fleetName": func(target string) string { f, _ := registry.FleetPlacement(target); return f },
 }).ParseFS(tmplFS, "templates/*.html"))
 
 const (
@@ -310,6 +321,8 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	// Account-scoped and explicit: /a/<sqid>/apps/<app> rather than
 	// account-by-session, so a link a teammate opens lands where you meant.
 	s.mux.HandleFunc("GET /a/{sqid}/{$}", s.handleAccountHome)
+	s.mux.HandleFunc("GET /a/{sqid}/fleet", s.handleAccountFleetTab)
+	s.mux.HandleFunc("GET /a/{sqid}/fleet/byo", s.handleFleetBYO)
 	s.mux.HandleFunc("GET /a/{sqid}/team", s.handleTeam)
 	s.mux.HandleFunc("GET /a/{sqid}/settings", s.handleAccountSettings)
 	// Go 1.22's mux prefers this literal over apps/{app} below — exactly why
@@ -330,6 +343,7 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/canary/retire", s.handleRetireCanary)
 	// The app Settings writes (appsettings.go): owner-only, and delete/move
 	// behind passkey step-up besides.
+	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/place", s.handleAppPlace)
 	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/rename", s.handleAppRename)
 	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/delete", s.handleAppDelete)
 	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/move", s.handleAppMoveAccount)
@@ -340,6 +354,8 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	s.mux.HandleFunc("GET /a/{sqid}/fleets/{fleet}", s.handleFleetPage)
 	s.mux.HandleFunc("POST /a/{sqid}/fleets/{fleet}/rotate", s.handleFleetRotateBoxPage)
 	s.mux.HandleFunc("POST /a/{sqid}/fleets/{fleet}/detach", s.handleFleetDetachBoxPage)
+	s.mux.HandleFunc("POST /a/{sqid}/fleets/{fleet}/tags", s.handleFleetTagBoxPage)
+	s.mux.HandleFunc("POST /a/{sqid}/fleets/{fleet}/place", s.handleFleetPlacePage)
 	s.mux.HandleFunc("POST /a/{sqid}/invite", s.handleInvite)
 	s.mux.HandleFunc("POST /a/{sqid}/invite/revoke", s.handleRevokeInvite)
 	// Owner-only account administration, every one of them behind passkey
@@ -440,7 +456,7 @@ type page struct {
 	Error   string
 	Welcome bool // one-shot "account created" banner
 
-	ActiveNav string // account nav section this page sits in: "apps" | "team" | "settings"
+	ActiveNav string // account nav section this page sits in: "apps" | "fleet" | "team" | "settings"
 
 	ActiveTab string // app pages: "overview" | "releases" | "instances" | "activity" | "settings"
 	AppName   string // app pages: the {app} segment, for the tab bar and eyebrow
@@ -534,6 +550,34 @@ type page struct {
 	FleetDetail *registry.Fleet
 	FleetBoxes  []fleetPageBox
 	FleetApps   []fleetPagePlacedApp
+	// FleetPlaceableApps is the fleet page's "Place an app here" form: the
+	// account's apps that are not already placed on THIS fleet
+	// (fleetPlaceableApps). Empty means the form renders nothing to choose,
+	// so the form itself is withheld — never an empty select.
+	FleetPlaceableApps []string
+
+	// App Instances tab, "Placement" (Task 6): where this app runs
+	// ("fleet/<name>", or "" for the shared fleet), and the account's own
+	// fleets as the owner's move options. AppPlacementKnown false means the
+	// read FAILED — the section then says so instead of claiming the shared
+	// fleet, and the move form is withheld rather than pre-selecting a guess.
+	AppPlacement      string
+	AppPlacementKnown bool
+	OwnedFleetNames   []string
+
+	// /a/{sqid}/fleet (accountfleet.go): the account-level Fleet TAB, which
+	// is neither of the two pages above — the shared platform fleet as this
+	// account sees it (built from the PUBLIC status/fleet.json aggregate,
+	// never the raw per-box snapshots) and an index of the account's own
+	// fleets. Set only by handleAccountFleetTab; every other page leaves
+	// SharedFleet nil and renders no such section.
+	// FleetsKnown says the AccountFleets read SUCCEEDED, so an empty slice
+	// may be rendered as "no fleets yet" rather than "unknown" — the twin of
+	// sharedFleetCard.PlacementKnown, and load-bearing for the same reason:
+	// nil is otherwise both answers at once.
+	SharedFleet   *sharedFleetCard
+	AccountFleets []accountFleetCard
+	FleetsKnown   bool
 	// RotatedLabel/RotatedToken are set only on the response to a rotate
 	// POST, to show the fresh bearer token exactly once — never stored,
 	// never re-derivable from a later view of this same page.
@@ -1577,6 +1621,16 @@ func (s *Server) handleAppInstances(w http.ResponseWriter, r *http.Request) {
 	p.Instances = s.instances.Report(r.Context(), p.Detail.Routes)
 	p.AppMetrics = s.appResourceMetrics(r.Context(), p.Detail, acct)
 	p.InstanceRows = assembleInstanceRows(p.Detail, acct, p.AppMetrics)
+	// Placement (Task 6): where this app runs, and where else it could. Soft
+	// like everything else on this tab — a failed read costs the section's
+	// certainty (AppPlacementKnown) and a flash, never the page.
+	placement, fleets, known, warn := s.appPlacementSection(acct, p.AppName)
+	p.AppPlacement = placement
+	p.OwnedFleetNames = fleets
+	p.AppPlacementKnown = known
+	if warn != "" && p.FlashErr == "" {
+		p.FlashErr = warn
+	}
 	s.render(w, http.StatusOK, "app_instances", p)
 }
 
@@ -1674,7 +1728,7 @@ func normalizeAppName(name string) string {
 //
 // placement is an ALREADY-VALIDATED "" or "fleet/<name>" string — the
 // caller (handleAPICreateApp) checks grammar and fleet ownership itself,
-// the same inline checks handleAPIPlace's target uses, BEFORE calling this,
+// the same inline checks placeAppTarget's target uses, BEFORE calling this,
 // so an invalid or foreign placement never reaches here at all and never
 // costs a claim attempt. handleNewApp (the browser door) has no placement
 // concept and always passes "".
