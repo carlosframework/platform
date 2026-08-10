@@ -280,9 +280,11 @@ The split that makes it honest: auto-purge runs **box-side**
 (`domains.Reconcile`), and boxes have no backend authority — so:
 
 - **Box-side `PurgeApp` skips** any app whose `store.json` carries a
-  `provisioned` block, logging one line per pass naming the console
-  door as the fix. The app stays trashed and unreachable; only the
-  final sweep waits.
+  `provisioned` **or `grant`** block (widened during implementation: a
+  grant block without provisioned is a crashed grant whose backend
+  estate is real), logging one line per pass naming the console door as
+  the fix. The app stays trashed and unreachable; only the final sweep
+  waits.
 - **Console "Delete now"** (`handlePurgeApp`) does the full job inline,
   before the prefix sweep: `EmptyBucket` → `DeleteBucket` →
   `DeleteUser` (keys + policy first), all idempotent, then the normal

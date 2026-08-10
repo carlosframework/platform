@@ -1320,10 +1320,22 @@ func TestPurgeGuardSeesOurRecord(t *testing.T) {
 		if rec.Provisioned == nil {
 			t.Fatal("fixture produced no provisioned block")
 		}
+		// Drop the grant block so `provisioned` stands ALONE. A real record
+		// carries both, which would let this subtest pass on the grant key and
+		// leave Provisioned's json tag unpinned — the one thing this test
+		// exists to catch.
+		stored, etag, err := Get(ctx, s, "bab", "titogo")
+		if err != nil || stored == nil {
+			t.Fatalf("re-read: %+v, %v", stored, err)
+		}
+		stored.Grant = nil
+		if _, err := Put(ctx, s, "bab", "titogo", stored, etag); err != nil {
+			t.Fatal(err)
+		}
 		if err := release.TrashApp(ctx, s, "bab", "titogo", "paul@keymail.dev", backdated); err != nil {
 			t.Fatal(err)
 		}
-		err := release.PurgeApp(ctx, s, relPub, "bab", "titogo", time.Now())
+		err = release.PurgeApp(ctx, s, relPub, "bab", "titogo", time.Now())
 		if !errors.Is(err, release.ErrStoreProvisioned) {
 			t.Fatalf("PurgeApp over a provisioned record = %v, want release.ErrStoreProvisioned", err)
 		}
