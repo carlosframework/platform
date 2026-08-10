@@ -315,6 +315,7 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	// Account-scoped and explicit: /a/<sqid>/apps/<app> rather than
 	// account-by-session, so a link a teammate opens lands where you meant.
 	s.mux.HandleFunc("GET /a/{sqid}/{$}", s.handleAccountHome)
+	s.mux.HandleFunc("GET /a/{sqid}/fleet", s.handleAccountFleetTab)
 	s.mux.HandleFunc("GET /a/{sqid}/team", s.handleTeam)
 	s.mux.HandleFunc("GET /a/{sqid}/settings", s.handleAccountSettings)
 	// Go 1.22's mux prefers this literal over apps/{app} below — exactly why
@@ -446,7 +447,7 @@ type page struct {
 	Error   string
 	Welcome bool // one-shot "account created" banner
 
-	ActiveNav string // account nav section this page sits in: "apps" | "team" | "settings"
+	ActiveNav string // account nav section this page sits in: "apps" | "fleet" | "team" | "settings"
 
 	ActiveTab string // app pages: "overview" | "releases" | "instances" | "activity" | "settings"
 	AppName   string // app pages: the {app} segment, for the tab bar and eyebrow
@@ -540,6 +541,15 @@ type page struct {
 	FleetDetail *registry.Fleet
 	FleetBoxes  []fleetPageBox
 	FleetApps   []fleetPagePlacedApp
+
+	// /a/{sqid}/fleet (accountfleet.go): the account-level Fleet TAB, which
+	// is neither of the two pages above — the shared platform fleet as this
+	// account sees it (built from the PUBLIC status/fleet.json aggregate,
+	// never the raw per-box snapshots) and an index of the account's own
+	// fleets. Set only by handleAccountFleetTab; every other page leaves
+	// SharedFleet nil and renders no such section.
+	SharedFleet   *sharedFleetCard
+	AccountFleets []accountFleetCard
 	// RotatedLabel/RotatedToken are set only on the response to a rotate
 	// POST, to show the fresh bearer token exactly once — never stored,
 	// never re-derivable from a later view of this same page.
