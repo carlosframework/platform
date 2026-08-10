@@ -377,6 +377,16 @@ func storeBackend() (objstore.Provisioner, objstore.Deployment) {
 	if prefix == "" {
 		log.Fatal("console: CARLOS_STORE_BACKEND is set — also set CARLOS_STORE_BUCKET_PREFIX (bucket names are globally unique; e.g. carlos-)")
 	}
+	// The prefix is the head of every bucket name this console will ever mint
+	// (objstore.MintedBucket), so a prefix that cannot BEGIN a legal S3 name —
+	// "Carlos-", "carlos_", a leading dot — is a first grant that fails deep
+	// inside the walk, against a live cloud account, for whoever tries first.
+	// Checked against the shortest name it could produce (a 4-char account
+	// sqid and a 1-char app), because that is the tightest case the same
+	// function will judge later.
+	if !objstore.ValidBucketName(prefix + "aaaa-a") {
+		log.Fatalf("console: CARLOS_STORE_BUCKET_PREFIX %q cannot start an S3 bucket name — lowercase letters, digits, dots and hyphens only, starting alphanumeric (e.g. carlos-)", prefix)
+	}
 	endpoint := strings.TrimSpace(os.Getenv("CARLOS_STORE_ENDPOINT"))
 	p, err := objstore.NewAWSProvisioner(context.Background(), region, endpoint)
 	if err != nil {

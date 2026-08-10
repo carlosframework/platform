@@ -22,7 +22,8 @@
 // changes nothing a box reads. Delivery happens later, through the app's
 // config bundle, and THAT write does the announcing (objstore.Grant).
 //
-// Spec: docs/superpowers/specs/2026-08-10-object-storage-primitive.md §4, §7.
+// Spec: docs/superpowers/specs/2026-08-10-object-storage-primitive-design.md
+// §4, §7.
 package console
 
 import (
@@ -90,6 +91,16 @@ func storeEffectivePrefix(rec *objstore.Record) string {
 // missing variables would describe a healthy waiting-for-an-operator store as
 // a broken one. Both lists are always present and never null — a client reads
 // them rather than testing for absence.
+//
+// backend is the DEPLOYMENT's backend name, "" when none is configured, and
+// it is here because without it `status` cannot answer the question a waiting
+// member actually has: is my declaration queued behind an operator, or does
+// this deployment have no object storage at all and never will? The
+// no-infra-access rule (CLAUDE.md) says the command alone must complete the
+// job, and "declared, nothing happening" with no way to tell those apart
+// fails it. Disclosure-wise it is the same class as secrets_pubkey and the
+// apps domain: a deployment-wide fact about the platform, carrying nothing
+// about any tenant, and every member of it can already see the consequences.
 func (s *Server) storeReply(ctx context.Context, acct *Account, app string, rec *objstore.Record) (map[string]any, error) {
 	prefix := storeEffectivePrefix(rec)
 	wantEndpoint := rec.Provisioned != nil && rec.Provisioned.Endpoint != ""
@@ -109,6 +120,7 @@ func (s *Server) storeReply(ctx context.Context, acct *Account, app string, rec 
 	}
 	return map[string]any{
 		"app":         app,
+		"backend":     s.cfg.StoreDeployment.Backend,
 		"declared":    rec.Declared,
 		"grant":       rec.Grant,
 		"provisioned": rec.Provisioned,
@@ -201,12 +213,33 @@ func (s *Server) handleAPIStoreCreate(w http.ResponseWriter, r *http.Request) {
 	if rec == nil {
 		rec = &objstore.Record{}
 	}
-	// THE PREFIX IS FIXED ONCE A BUCKET EXISTS. The delivered names are what a
-	// RUNNING app reads; renaming them would leave it looking for variables
-	// nothing will write again, while the old ones linger in its config
-	// pointing at a live credential. The refusal names the only honest way out
-	// rather than pretending this is a retry-able race.
-	if rec.Provisioned != nil && storeEffectivePrefix(rec) != prefix {
+	// THE PREFIX IS FIXED ONCE AN OPERATOR HAS GRANTED. The delivered names
+	// are what a RUNNING app reads; renaming them would leave it looking for
+	// variables nothing will write again, while the old ones linger in its
+	// config pointing at a live credential. The refusal names the only honest
+	// way out rather than pretending this is a retry-able race.
+	//
+	// The guard keys on the GRANT, not on `provisioned`, because the grant
+	// walk is a sequence and its middle is exactly where a rename does the
+	// damage: the grant block is written first (§5 step 1) and the delivered
+	// variables land several steps before `provisioned` does. A re-declare
+	// squeezed into that window would be accepted under the old rule, and the
+	// vars already written under the OLD prefix would then be orphaned —
+	// nothing rewrites them, nothing reaps them, and they name a key the next
+	// pass revokes. Same widening Tasks 5 and 6 made to their own guards, for
+	// the same window.
+	if (rec.Grant != nil || rec.Provisioned != nil) && storeEffectivePrefix(rec) != prefix {
+		// Two sentences for two true states: an operator has GRANTED but the
+		// walk has not finished, versus a store that is fully provisioned. The
+		// way out is the same either way, and it is the half of the sentence
+		// that matters — but telling someone their store is "already
+		// provisioned" when no bucket exists yet is exactly the kind of
+		// confident lie an operator then has to talk them out of.
+		if rec.Provisioned == nil {
+			jsonError(w, http.StatusConflict,
+				"a store grant is already under way — the env prefix is fixed; destroy and re-create to change it")
+			return
+		}
 		jsonError(w, http.StatusConflict,
 			"store already provisioned — the env prefix is fixed; destroy and re-create to change it")
 		return

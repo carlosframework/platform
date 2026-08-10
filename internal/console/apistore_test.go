@@ -119,6 +119,12 @@ func TestAPIStoreDeclareWritesTheRecord(t *testing.T) {
 	if out["grant"] != nil || out["provisioned"] != nil {
 		t.Fatalf("grant/provisioned = %v/%v, want null on a fresh declaration", out["grant"], out["provisioned"])
 	}
+	// This fixture configures no backend, and the answer says so — the field
+	// is what separates "queued behind an operator" from "this deployment
+	// will never provision one".
+	if out["backend"] != "" {
+		t.Fatalf("backend = %v, want \"\" on a deployment with no object storage", out["backend"])
+	}
 	// No endpoint name: this deployment provisions none, and a name the app
 	// will never be given would send someone hunting for a missing variable.
 	wantNames := []string{"CARLOS_STORE_BUCKET", "CARLOS_STORE_REGION", "CARLOS_STORE_ACCESS_KEY", "CARLOS_STORE_SECRET_KEY"}
@@ -200,6 +206,66 @@ func TestAPIStoreDeclareRefusesAnInvalidPrefix(t *testing.T) {
 		if rec := storedRecord(t, fx, "titogo"); rec != nil {
 			t.Fatalf("a refused declaration wrote a record: %+v", rec)
 		}
+	}
+}
+
+// TestAPIStoreNamesTheDeploymentBackend: a member with no infra access has no
+// other way to tell a declaration waiting on an operator from one waiting on a
+// deployment that has no object storage at all — and both doors have to agree
+// about it, since `carlos store create` is where most people will look first.
+func TestAPIStoreNamesTheDeploymentBackend(t *testing.T) {
+	fx, token := storeFixture(t, "code-store-backend")
+	fx.srv.cfg.StoreDeployment = objstore.Deployment{
+		Backend: "aws", Region: "eu-west-1", BucketPrefix: "carlos-",
+	}
+
+	status, out := postJSON(t, storeURL(fx, "titogo"), map[string]any{}, token)
+	if status != http.StatusOK {
+		t.Fatalf("declare = %d %v", status, out)
+	}
+	if out["backend"] != "aws" {
+		t.Fatalf("declare backend = %v, want aws", out["backend"])
+	}
+	status, out = getJSON(t, storeURL(fx, "titogo"), token)
+	if status != http.StatusOK {
+		t.Fatalf("status = %d %v", status, out)
+	}
+	if out["backend"] != "aws" {
+		t.Fatalf("status backend = %v, want aws", out["backend"])
+	}
+}
+
+// TestAPIStorePrefixIsFixedOnceGranted: the mid-grant window. The grant block
+// is written FIRST and the variables are delivered several steps before
+// `provisioned` lands, so a guard keyed on `provisioned` alone would accept a
+// rename in exactly the window where vars already exist under the old prefix —
+// orphaning them against a key the next pass reaps.
+func TestAPIStorePrefixIsFixedOnceGranted(t *testing.T) {
+	fx, token := storeFixture(t, "code-store-grant-locked")
+	now := time.Now()
+	putRecord(t, fx, "titogo", &objstore.Record{
+		Declared: &objstore.Declared{EnvPrefix: "BLOBS", At: now, By: "alice@keymail.dev"},
+		Grant:    &objstore.GrantBlock{Backend: "aws", At: now, By: "paul@keymail.dev"},
+	})
+
+	status, out := postJSON(t, storeURL(fx, "titogo"), map[string]any{"env_prefix": "OTHER"}, token)
+	if status != http.StatusConflict {
+		t.Fatalf("re-declare mid-grant = %d %v, want 409", status, out)
+	}
+	if msg := str(t, out, "error"); !strings.Contains(msg, "destroy and re-create") {
+		t.Fatalf("error = %q, want the way out named", msg)
+	}
+	// It must not claim a bucket exists — nothing has been provisioned yet.
+	if msg := str(t, out, "error"); strings.Contains(msg, "already provisioned") {
+		t.Fatalf("error = %q, but this store is granted, not provisioned", msg)
+	}
+	if rec := storedRecord(t, fx, "titogo"); rec.Declared.EnvPrefix != "BLOBS" {
+		t.Fatalf("a refused re-declare changed the prefix to %q", rec.Declared.EnvPrefix)
+	}
+	// The same prefix still refreshes: a re-run of `carlos store create` must
+	// not turn into an error the moment an operator picks the request up.
+	if status, out := postJSON(t, storeURL(fx, "titogo"), map[string]any{"env_prefix": "BLOBS"}, token); status != http.StatusOK {
+		t.Fatalf("same-prefix re-declare mid-grant = %d %v, want 200", status, out)
 	}
 }
 
