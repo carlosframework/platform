@@ -344,14 +344,25 @@ const storeRotateTimeout = 30 * time.Second
 
 // storeOperator reports whether this address may drive the grant door.
 //
-// Case-insensitive because the list is typed by a human into a unit file and
-// addresses are not case-sensitive; an operator whose keymail address renders
-// as Alice@… on one screen and alice@… on another must not silently lose the
-// authority. Empty list is fail-closed — the loop simply never matches — which
-// is the right direction for a gate on spending money.
+// EXACT MATCH ON THE CANONICAL FORM, never a fold. Every address entry point
+// in this codebase ASCII-lowercases on the way in (sign-in, team-add, the
+// materialize pass, `console member`), so the address on a CLI token is
+// already canonical; the list entry is lowercased and trimmed here so an
+// operator who typed Alice@Keymail.dev into a unit file still matches.
+//
+// strings.EqualFold would be the obvious way to write that and is WRONG for
+// the highest-authority gate in the API: it applies Unicode simple folding, in
+// which U+017F (ſ, long s) folds to "s" — and ſ is already lowercase, so it
+// survives every ToLower on the way in. ValidAddress permits it (anything
+// without whitespace and with an @). With a fold, paul@rſlw.com would match an
+// allowlist entry of paul@rslw.com and be handed the authority to spend the
+// deployment's money.
+//
+// Empty list is fail-closed — the loop simply never matches — which is the
+// right direction for a gate on spending.
 func (s *Server) storeOperator(addr string) bool {
 	for _, op := range s.cfg.StoreOperators {
-		if strings.EqualFold(strings.TrimSpace(op), addr) {
+		if strings.ToLower(strings.TrimSpace(op)) == addr {
 			return true
 		}
 	}
