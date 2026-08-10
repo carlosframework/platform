@@ -689,6 +689,170 @@ func (s *Server) handleAPIPlace(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{})
 }
 
+// placeFlash is the one sentence both browser doors say about an outcome,
+// and the one audit detail both record — kept together here so the two forms
+// can never describe the same act differently. suffix is the door's own
+// provenance mark ("(console)"), the same convention the fleet-box page
+// doors use against the CLI API's "(cli)".
+func placeFlash(app, target, suffix string) (flash, detail string) {
+	if target == "" {
+		return app + " is back on the shared fleet.", "cleared placement for " + app + " " + suffix
+	}
+	return app + " is now placed on " + target + ".", "placed " + app + " on " + target + " " + suffix
+}
+
+// handleAppPlace answers the Placement form on an app's Instances tab: move
+// THIS app onto one of the account's fleets, or back to the shared one.
+//
+// The gate skeleton is handleAppRename's, deliberately — accountApp, then
+// CSRF, then owner (a member gets the byte-identical 404, never a 403 that
+// would confirm both the app's existence and the caller's under-privilege).
+// The move itself is placeAppTarget's; this door only translates its outcome
+// into a flash, except for the cross-account target refusal, which it must
+// answer as an ordinary http.NotFound and nothing else (see the core's doc
+// comment on why an empty message is that signal).
+func (s *Server) handleAppPlace(w http.ResponseWriter, r *http.Request) {
+	addr, raw, acct, role, app, ok := s.accountApp(w, r)
+	if !ok {
+		return
+	}
+	if subtle.ConstantTimeCompare([]byte(r.FormValue("csrf")), []byte(raw)) != 1 {
+		s.renderMessage(w, r, http.StatusForbidden, "Refused", "Cross-site request blocked.")
+		return
+	}
+	if role != RoleOwner {
+		http.NotFound(w, r)
+		return
+	}
+	back := func(kind, msg string) {
+		s.setFlash(w, kind, msg)
+		http.Redirect(w, r, "/a/"+url.PathEscape(acct.Sqid)+"/apps/"+url.PathEscape(app)+"/instances",
+			http.StatusSeeOther)
+	}
+	target := strings.TrimSpace(r.FormValue("target"))
+	switch status, msg := s.placeAppTarget(r.Context(), acct, app, target); {
+	case status == http.StatusNotFound:
+		http.NotFound(w, r)
+		return
+	case status != 0:
+		back("err", msg)
+		return
+	}
+	flash, detail := placeFlash(app, target, "(console)")
+	s.audit(acct, app, addr, "place", detail)
+	back("ok", flash)
+}
+
+// handleFleetPlacePage answers the fleet page's "Place an app here" form: the
+// same move from the other end — this fleet is fixed, the app is chosen.
+//
+// ownerFleet proves the FLEET is this account's; it says nothing about the
+// app named in the body, so HasAppIn is a second, independent gate here. Its
+// refusal is accountApp's own "No such app here." 404, which is the same
+// answer a mistyped name gets: app names are per-account, so this reveals
+// nothing about another account's apps.
+func (s *Server) handleFleetPlacePage(w http.ResponseWriter, r *http.Request) {
+	addr, raw, acct, fleet, _, ok := s.ownerFleet(w, r)
+	if !ok {
+		return
+	}
+	if subtle.ConstantTimeCompare([]byte(r.FormValue("csrf")), []byte(raw)) != 1 {
+		s.renderMessage(w, r, http.StatusForbidden, "Refused", "Cross-site request blocked.")
+		return
+	}
+	back := func(kind, msg string) {
+		s.setFlash(w, kind, msg)
+		http.Redirect(w, r, fleetPageURL(acct.Sqid, fleet.Name), http.StatusSeeOther)
+	}
+	app := strings.TrimSpace(r.FormValue("app"))
+	has, err := s.store.HasAppIn(acct.ID, app)
+	if err != nil {
+		log.Printf("console: fleet place %s/%s: has app %s: %v", acct.Sqid, fleet.Name, app, err)
+		back("err", "Could not read your apps — try again.")
+		return
+	}
+	if !has {
+		s.renderMessage(w, r, http.StatusNotFound, "Not found", "No such app here.")
+		return
+	}
+	target := registry.PlacementTarget(fleet.Name)
+	switch status, msg := s.placeAppTarget(r.Context(), acct, app, target); {
+	case status == http.StatusNotFound:
+		http.NotFound(w, r)
+		return
+	case status != 0:
+		back("err", msg)
+		return
+	}
+	flash, detail := placeFlash(app, target, "(console)")
+	s.audit(acct, app, addr, "place", detail)
+	back("ok", flash)
+}
+
+// appPlacementSection reads the app Instances tab's Placement section: where
+// this app runs now, and every fleet the account owns to offer as somewhere
+// else it could.
+//
+// known is the section's twin of sharedFleetCard.PlacementKnown and exists
+// for the identical reason: "" is both "this app runs on the shared fleet"
+// and "the read that would have told us failed", and only the first of those
+// is a sentence this page has earned. False means the section says it could
+// not check, rather than making the positive claim — and withholds the form,
+// whose pre-selected option would otherwise be a guess.
+func (s *Server) appPlacementSection(acct *Account, app string) (placement string, fleets []string, known bool, warn string) {
+	reg, err := openRegistry(s.cfg.Registry)
+	if err != nil {
+		log.Printf("console: app placement %s/%s: open registry: %v", acct.Sqid, app, err)
+		return "", nil, false, "Could not reach the fleet registry."
+	}
+	placement, err = s.appPlacement(reg, acct, app)
+	if err != nil {
+		log.Printf("console: app placement %s/%s: %v", acct.Sqid, app, err)
+		return "", nil, false, "Could not read where this app runs."
+	}
+	rows, err := reg.ListFleets()
+	if err != nil {
+		log.Printf("console: app placement %s/%s: list fleets: %v", acct.Sqid, app, err)
+		// Placement itself IS known — only the list of alternatives is
+		// missing, which costs the form and nothing else.
+		return placement, nil, true, "Could not list your fleets."
+	}
+	for _, f := range rows {
+		// Fleet names are one flat, cross-account namespace (this file's
+		// package doc comment): this filter is the only thing keeping another
+		// account's fleet names off the page. ListFleets is already ORDER BY
+		// name, so the offered order is stable without a second sort.
+		if f.Account == acct.Sqid {
+			fleets = append(fleets, f.Name)
+		}
+	}
+	return placement, fleets, true, ""
+}
+
+// fleetPlaceableApps is what the fleet page's own form may offer: the
+// account's live apps that are not ALREADY placed here, derived from the
+// placed-apps grouping loadFleetPage just walked rather than a second route
+// pass. A failed apps read costs the form (nil), never the page — the same
+// soft-fail posture everything else on this page has.
+func (s *Server) fleetPlaceableApps(acct *Account, placed []fleetPagePlacedApp) []string {
+	apps, err := s.store.AppsIn(acct.ID)
+	if err != nil {
+		log.Printf("console: fleet page %s: list apps: %v", acct.Sqid, err)
+		return nil
+	}
+	here := make(map[string]bool, len(placed))
+	for _, p := range placed {
+		here[p.App] = true
+	}
+	out := make([]string, 0, len(apps))
+	for _, a := range apps {
+		if !here[a] {
+			out = append(out, a)
+		}
+	}
+	return out
+}
+
 // ---- the console fleet page (Task 9) --------------------------------------
 //
 // GET /a/{sqid}/fleets/{fleet} is member-readable (any role sees the boxes
@@ -911,6 +1075,7 @@ func (s *Server) handleFleetPage(w http.ResponseWriter, r *http.Request) {
 	boxes, apps, warn := s.loadFleetPage(r.Context(), reg, acct, fleet)
 	p.FleetBoxes = boxes
 	p.FleetApps = apps
+	p.FleetPlaceableApps = s.fleetPlaceableApps(acct, apps)
 	if warn != "" && p.FlashErr == "" {
 		p.FlashErr = warn
 	}
@@ -973,6 +1138,7 @@ func (s *Server) handleFleetRotateBoxPage(w http.ResponseWriter, r *http.Request
 	boxes, apps, warn := s.loadFleetPage(r.Context(), reg, acct, fleet)
 	p.FleetBoxes = boxes
 	p.FleetApps = apps
+	p.FleetPlaceableApps = s.fleetPlaceableApps(acct, apps)
 	p.FlashErr = warn
 	p.RotatedLabel = label
 	p.RotatedToken = plaintext

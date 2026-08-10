@@ -85,4 +85,18 @@ not evict a channel it already holds; a compromised box needs Detach instead.</p
 </table>
 </div>
 {{else}}<p class="small">No apps placed on this fleet yet — <code>carlos apps place</code> sends one here.</p>{{end}}
+
+{{if and .IsOwner .FleetPlaceableApps}}
+<h3>Place an app here</h3>
+<form method="post" action="{{.Base}}/fleets/{{.FleetDetail.Name}}/place" class="settings-row">
+  <input type="hidden" name="csrf" value="{{.CSRF}}">
+  <label class="visually-hidden" for="place-app">App to place on this fleet</label>
+  <select id="place-app" name="app">
+    {{range .FleetPlaceableApps}}<option value="{{.}}">{{.}}</option>{{end}}
+  </select>
+  <button type="submit" class="btn-sm">Move</button>
+</form>
+<p class="small">Moving changes where that app <em>serves</em>. Data does not move:
+hibernated instance state stays in the old placement's bucket.</p>
+{{end}}
 {{template "bottom" .}}{{end}}

@@ -1166,3 +1166,345 @@ func TestFleetPageTagBoxBadGrammarFlashesErrorNothingWritten(t *testing.T) {
 		t.Fatalf("registry tags after rejected write = %q, want unchanged office", boxes[0].Tags)
 	}
 }
+
+// ---- Task 6: the browser placement doors ---------------------------------
+//
+// Two forms, one mechanism: the app's Instances tab moves THIS app to any of
+// the account's fleets (or back to the shared one), and the fleet page moves
+// any of the account's apps onto THIS fleet. Both call placeAppTarget, so
+// what these tests pin is the doors' own share — the owner gate, CSRF, the
+// cross-account 404, the redirect, and that the same routes-and-records
+// stamping the CLI API's tests already prove really happened.
+
+// placeFixture is a console with titogo claimed, two of its routes and one
+// already-provisioned instance record seeded, and an owned fleet "pi" to
+// move it onto. Routes are seeded through a second handle BEFORE the console
+// opens its own (openTestReg's doc comment).
+func placeFixture(t *testing.T, code string) (*consoleFixture, string) {
+	t.Helper()
+	fx, token := fleetFixture(t, code)
+	now := time.Now()
+	if _, err := fx.st.CreateAppIn(OpsAccountID, "titogo", "paul@keymail.dev", now); err != nil {
+		t.Fatal(err)
+	}
+	reg := openTestReg(t, fx)
+	for _, host := range []string{"acme.go.tito.io", "beta.go.tito.io"} {
+		if err := reg.Upsert(registry.Route{Host: host, Kind: "instance", App: "titogo", Account: fx.sqid}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Region "" throughout: the app starts genuinely unplaced, so "nothing
+	// moved" and "moved back to the shared fleet" are the same assertion —
+	// assertPlacement can check one value across all three stores. (The API
+	// door's own tripwire test covers stamping OVER a pre-existing region.)
+	rec := provision.Record{Schema: 1, Host: "acme.go.tito.io", Slug: "acme", App: "titogo",
+		Account: fx.sqid, Channel: "stable", CreatedAt: now.UTC()}
+	if err := provision.CreateRecord(context.Background(), fx.rel, rec); err != nil {
+		t.Fatal(err)
+	}
+	if st, body := postJSON(t, fleetsURL(fx, fx.sqid)+"/new",
+		map[string]string{"name": "pi", "bucket": "pi-fleet-data"}, token); st != http.StatusOK {
+		t.Fatalf("create fleet = %d %v", st, body)
+	}
+	return fx, token
+}
+
+// assertPlacement is the whole tripwire in one call: the store of record, the
+// app's routes, and its already-provisioned instance record all agree on
+// where the app runs. Anything less is the routes-only half-move the API
+// door's own tests (TestPlaceStampsRoutesAndInstances) exist to refuse.
+func assertPlacement(t *testing.T, fx *consoleFixture, want string) {
+	t.Helper()
+	if got, err := fx.st.AppPlacement(OpsAccountID, "titogo"); err != nil || got != want {
+		t.Fatalf("store placement = %q %v, want %q", got, err, want)
+	}
+	reg := openTestReg(t, fx)
+	for _, host := range []string{"acme.go.tito.io", "beta.go.tito.io"} {
+		rt, err := reg.Get(host)
+		if err != nil || rt == nil {
+			t.Fatalf("route %s: %v", host, err)
+		}
+		if rt.Region != want {
+			t.Fatalf("route %s Region = %q, want %q", host, rt.Region, want)
+		}
+	}
+	got, err := provision.GetRecord(context.Background(), fx.rel, fx.sqid, "titogo", "acme.go.tito.io")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Region != want {
+		t.Fatalf("instance record Region = %q, want %q", got.Region, want)
+	}
+}
+
+// TestAppPlacePageMovesAndClears: the owner's Placement form on the app's
+// Instances tab stamps routes AND records (placeAppTarget's whole job) and
+// comes back to the tab with a flash saying what happened — then clears the
+// same way, which is a MOVE BACK to the shared fleet, not a no-op.
+func TestAppPlacePageMovesAndClears(t *testing.T) {
+	fx, _ := placeFixture(t, "code-appplace-move")
+	c := newBrowser(t)
+	signUp(t, fx, c, "code-appplace-move-browser")
+	csrf := sessionToken(t, fx, c)
+
+	status, loc, _ := postForm(t, c, fx.u("/apps/titogo/place"),
+		url.Values{"csrf": {csrf}, "target": {"fleet/pi"}})
+	if status != http.StatusSeeOther || loc != fx.path("/apps/titogo/instances") {
+		t.Fatalf("place = %d -> %q, want 303 -> %q", status, loc, fx.path("/apps/titogo/instances"))
+	}
+	assertPlacement(t, fx, "fleet/pi")
+
+	_, _, body := get(t, c, fx.u("/apps/titogo/instances"))
+	if !strings.Contains(body, "placed on fleet/pi") {
+		t.Fatalf("no placed flash after the redirect:\n%s", body)
+	}
+
+	status, loc, _ = postForm(t, c, fx.u("/apps/titogo/place"),
+		url.Values{"csrf": {csrf}, "target": {""}})
+	if status != http.StatusSeeOther || loc != fx.path("/apps/titogo/instances") {
+		t.Fatalf("clear = %d -> %q, want 303 -> %q", status, loc, fx.path("/apps/titogo/instances"))
+	}
+	assertPlacement(t, fx, "")
+	_, _, body = get(t, c, fx.u("/apps/titogo/instances"))
+	if !strings.Contains(body, "back on the shared fleet") {
+		t.Fatalf("no cleared flash after the redirect:\n%s", body)
+	}
+}
+
+// TestAppPlacePageMemberRefused: placement is an owner act. A plain member
+// gets the same byte-identical 404 every other owner-only app POST gives —
+// never a 403 that would confirm the app is there and the caller merely
+// under-privileged — and nothing moves.
+func TestAppPlacePageMemberRefused(t *testing.T) {
+	fx, _ := placeFixture(t, "code-appplace-member")
+	if err := fx.st.AddMember(OpsAccountID, "sam@keymail.dev", RoleMember, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	fx.setUser("sam@keymail.dev")
+	c := newBrowser(t)
+	signUp(t, fx, c, "code-appplace-member-browser")
+	csrf := sessionToken(t, fx, c)
+
+	status, _, body := postForm(t, c, fx.u("/apps/titogo/place"),
+		url.Values{"csrf": {csrf}, "target": {"fleet/pi"}})
+	ghostStatus, _, ghostBody := get(t, c, fx.ts.URL+"/definitely-not-a-page")
+	if status != http.StatusNotFound || status != ghostStatus || body != ghostBody {
+		t.Fatalf("member place = %d %q, want the unrouted page's %d %q", status, body, ghostStatus, ghostBody)
+	}
+	assertPlacement(t, fx, "")
+}
+
+// TestAppPlacePageWithoutCSRFForbidden: the form is CSRF-gated like every
+// other mutation on this console.
+func TestAppPlacePageWithoutCSRFForbidden(t *testing.T) {
+	fx, _ := placeFixture(t, "code-appplace-csrf")
+	c := newBrowser(t)
+	signUp(t, fx, c, "code-appplace-csrf-browser")
+
+	status, _, _ := postForm(t, c, fx.u("/apps/titogo/place"),
+		url.Values{"csrf": {"wrong"}, "target": {"fleet/pi"}})
+	if status != http.StatusForbidden {
+		t.Fatalf("place with a bad csrf = %d, want 403", status)
+	}
+	assertPlacement(t, fx, "")
+}
+
+// TestAppPlacePageForeignFleetIsIdenticalNotFound: the browser twin of
+// TestPlaceRefusesForeignFleet. A target naming a fleet ANOTHER account owns
+// must answer exactly what an unrouted URL does — fleet names are one flat,
+// cross-account namespace, so a distinguishable refusal here would be a
+// cross-account existence oracle.
+func TestAppPlacePageForeignFleetIsIdenticalNotFound(t *testing.T) {
+	fx, _ := placeFixture(t, "code-appplace-foreign")
+	now := time.Now()
+	if err := fx.st.CreateAccount(42, "cdef", "widgets", "bob@keymail.dev", now); err != nil {
+		t.Fatal(err)
+	}
+	bobToken := cliToken(t, fx, "bob@keymail.dev", "code-appplace-foreign-bob")
+	if st, body := postJSON(t, fleetsURL(fx, "cdef")+"/new",
+		map[string]string{"name": "widgets", "bucket": "bob-data"}, bobToken); st != http.StatusOK {
+		t.Fatalf("bob's fleet create = %d %v", st, body)
+	}
+
+	fx.setUser("paul@keymail.dev")
+	c := newBrowser(t)
+	signUp(t, fx, c, "code-appplace-foreign-browser")
+	csrf := sessionToken(t, fx, c)
+
+	status, _, body := postForm(t, c, fx.u("/apps/titogo/place"),
+		url.Values{"csrf": {csrf}, "target": {"fleet/widgets"}})
+	ghostStatus, _, ghostBody := get(t, c, fx.ts.URL+"/definitely-not-a-page")
+	if status != http.StatusNotFound || status != ghostStatus || body != ghostBody {
+		t.Fatalf("place onto a foreign fleet = %d %q, want the unrouted page's %d %q",
+			status, body, ghostStatus, ghostBody)
+	}
+	assertPlacement(t, fx, "")
+}
+
+// TestAppInstancesPlacementSection: the tab states where the app runs for
+// everyone, and offers the move only to the owner — with the
+// data-does-not-move warning beside the form, because "move" is the one word
+// a customer could reasonably read as "take my data with it".
+func TestAppInstancesPlacementSection(t *testing.T) {
+	fx, _ := placeFixture(t, "code-appplace-section")
+	if err := fx.st.AddMember(OpsAccountID, "sam@keymail.dev", RoleMember, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	owner := newBrowser(t)
+	signUp(t, fx, owner, "code-appplace-section-owner")
+	st, _, body := get(t, owner, fx.u("/apps/titogo/instances"))
+	if st != http.StatusOK {
+		t.Fatalf("GET instances = %d:\n%s", st, body)
+	}
+	for _, want := range []string{
+		"<h2>Placement</h2>",
+		"This app runs on the shared fleet.",
+		`action="` + fx.path("/apps/titogo/place") + `"`,
+		`<option value="fleet/pi"`,
+		// The D6 warning, rendered across two source lines — matched in the
+		// two halves the template actually emits (and stopped short of the
+		// apostrophe html/template escapes).
+		"Data does not move:",
+		"hibernated instance state stays in the old placement",
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("owner instances tab missing %q in:\n%s", want, body)
+		}
+	}
+
+	fx.setUser("sam@keymail.dev")
+	member := newBrowser(t)
+	signUp(t, fx, member, "code-appplace-section-member")
+	st, _, memberBody := get(t, member, fx.u("/apps/titogo/instances"))
+	if st != http.StatusOK {
+		t.Fatalf("member GET instances = %d:\n%s", st, memberBody)
+	}
+	if !strings.Contains(memberBody, "This app runs on the shared fleet.") {
+		t.Fatalf("member instances tab lost the placement statement:\n%s", memberBody)
+	}
+	if strings.Contains(memberBody, fx.path("/apps/titogo/place")) {
+		t.Fatalf("member instances tab renders the move form it must not have:\n%s", memberBody)
+	}
+}
+
+// TestAppInstancesPlacementShowsFleet: once placed, the tab names the fleet
+// and links to its page, and the form's current fleet is the selected option
+// rather than a form that reads as "unplaced" over a placed app.
+func TestAppInstancesPlacementShowsFleet(t *testing.T) {
+	fx, token := placeFixture(t, "code-appplace-shows")
+	if st, body := postJSON(t, placeURL(fx, "titogo"), map[string]string{"target": "fleet/pi"}, token); st != http.StatusOK {
+		t.Fatalf("place = %d %v", st, body)
+	}
+	c := newBrowser(t)
+	signUp(t, fx, c, "code-appplace-shows-browser")
+	st, _, body := get(t, c, fx.u("/apps/titogo/instances"))
+	if st != http.StatusOK {
+		t.Fatalf("GET instances = %d:\n%s", st, body)
+	}
+	if !strings.Contains(body, "/fleets/pi") || !strings.Contains(body, "<code>pi</code>") {
+		t.Fatalf("placed app's tab does not name and link its fleet:\n%s", body)
+	}
+	if !strings.Contains(body, `<option value="fleet/pi" selected>`) {
+		t.Fatalf("the current fleet is not the form's selected option:\n%s", body)
+	}
+}
+
+// TestFleetPagePlaceFormPlacesApp: the fleet page's own form is the same move
+// from the other end — pick one of the account's apps, and it lands here.
+func TestFleetPagePlaceFormPlacesApp(t *testing.T) {
+	fx, _ := placeFixture(t, "code-fleetplace-form")
+	c := newBrowser(t)
+	signUp(t, fx, c, "code-fleetplace-form-browser")
+	csrf := sessionToken(t, fx, c)
+
+	st, _, body := get(t, c, fx.u("/fleets/pi"))
+	if st != http.StatusOK {
+		t.Fatalf("GET fleet page = %d:\n%s", st, body)
+	}
+	for _, want := range []string{
+		`action="` + fx.path("/fleets/pi/place") + `"`,
+		`<option value="titogo">titogo</option>`,
+		// The D6 warning, rendered across two source lines — matched in the
+		// two halves the template actually emits (and stopped short of the
+		// apostrophe html/template escapes).
+		"Data does not move:",
+		"hibernated instance state stays in the old placement",
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("fleet page missing %q in:\n%s", want, body)
+		}
+	}
+
+	status, loc, _ := postForm(t, c, fx.u("/fleets/pi/place"),
+		url.Values{"csrf": {csrf}, "app": {"titogo"}})
+	if status != http.StatusSeeOther || loc != fx.path("/fleets/pi") {
+		t.Fatalf("fleet place = %d -> %q, want 303 -> %q", status, loc, fx.path("/fleets/pi"))
+	}
+	assertPlacement(t, fx, "fleet/pi")
+
+	_, _, body = get(t, c, fx.u("/fleets/pi"))
+	if !strings.Contains(body, "placed on fleet/pi") {
+		t.Fatalf("no placed flash on the fleet page:\n%s", body)
+	}
+	// The app is now among the placed apps, so it is no longer offered as
+	// something to place HERE.
+	if strings.Contains(body, `<option value="titogo">titogo</option>`) {
+		t.Fatalf("an app already placed on this fleet is still offered as placeable:\n%s", body)
+	}
+}
+
+// TestFleetPagePlaceFormMemberRefused: same gate as the fleet page's other
+// mutations — a member's POST is byte-identical to rotate's refusal.
+func TestFleetPagePlaceFormMemberRefused(t *testing.T) {
+	fx, _ := placeFixture(t, "code-fleetplace-member")
+	if err := fx.st.AddMember(OpsAccountID, "sam@keymail.dev", RoleMember, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	fx.setUser("sam@keymail.dev")
+	c := newBrowser(t)
+	signUp(t, fx, c, "code-fleetplace-member-browser")
+	csrf := sessionToken(t, fx, c)
+
+	placeStatus, _, placeBody := postForm(t, c, fx.u("/fleets/pi/place"),
+		url.Values{"csrf": {csrf}, "app": {"titogo"}})
+	rotStatus, _, rotBody := postForm(t, c, fx.u("/fleets/pi/rotate"),
+		url.Values{"csrf": {csrf}, "label": {"pi-1"}})
+	if placeStatus != http.StatusNotFound || placeStatus != rotStatus || placeBody != rotBody {
+		t.Fatalf("member fleet place refusal (%d %q) not byte-identical to rotate's (%d %q)",
+			placeStatus, placeBody, rotStatus, rotBody)
+	}
+	assertPlacement(t, fx, "")
+
+	// And the form is not even offered on their page.
+	_, _, body := get(t, c, fx.u("/fleets/pi"))
+	if strings.Contains(body, fx.path("/fleets/pi/place")) {
+		t.Fatalf("member fleet page renders the place form it must not have:\n%s", body)
+	}
+}
+
+// TestFleetPagePlaceFormForeignApp: an app the account does not claim is the
+// same "no such app here" a mistyped app name gets on any other app door —
+// the fleet's own ownership having already been proven says nothing about
+// the app named in the body.
+func TestFleetPagePlaceFormForeignApp(t *testing.T) {
+	fx, _ := placeFixture(t, "code-fleetplace-foreignapp")
+	now := time.Now()
+	if err := fx.st.CreateAccount(42, "cdef", "widgets", "bob@keymail.dev", now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fx.st.CreateAppIn(42, "bobapp", "bob@keymail.dev", now); err != nil {
+		t.Fatal(err)
+	}
+	c := newBrowser(t)
+	signUp(t, fx, c, "code-fleetplace-foreignapp-browser")
+	csrf := sessionToken(t, fx, c)
+
+	status, _, _ := postForm(t, c, fx.u("/fleets/pi/place"),
+		url.Values{"csrf": {csrf}, "app": {"bobapp"}})
+	if status != http.StatusNotFound {
+		t.Fatalf("placing another account's app = %d, want 404", status)
+	}
+	if got, err := fx.st.AppPlacement(42, "bobapp"); err != nil || got != "" {
+		t.Fatalf("another account's app placement = %q %v, want untouched", got, err)
+	}
+}

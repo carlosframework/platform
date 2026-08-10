@@ -32,6 +32,26 @@ instance's own peak.</p>
 to this app: <code>carlos add -app {{.Detail.App}} &lt;host&gt;</code>.</p>
 {{end}}
 
+<h2>Placement</h2>
+{{if .AppPlacementKnown}}
+<p>{{if .AppPlacement}}This app runs on your fleet <a href="{{.Nav}}/fleets/{{fleetName .AppPlacement}}"><code>{{fleetName .AppPlacement}}</code></a>.{{else}}This app runs on the shared fleet.{{end}}</p>
+{{if and .IsOwner .OwnedFleetNames}}
+<form method="post" action="{{.Base}}/apps/{{.AppName}}/place" class="settings-row">
+  <input type="hidden" name="csrf" value="{{.CSRF}}">
+  <label class="visually-hidden" for="place-target">Where this app runs</label>
+  <select id="place-target" name="target">
+    <option value=""{{if not .AppPlacement}} selected{{end}}>Shared fleet</option>
+    {{range .OwnedFleetNames}}<option value="fleet/{{.}}"{{if eq (printf "fleet/%s" .) $.AppPlacement}} selected{{end}}>fleet/{{.}}</option>{{end}}
+  </select>
+  <button type="submit" class="btn-sm">Move</button>
+</form>
+<p class="small">Moving changes where this app <em>serves</em>. Data does not move:
+hibernated instance state stays in the old placement's bucket.</p>
+{{end}}
+{{else}}
+<p class="small">Could not read where this app runs.</p>
+{{end}}
+
 {{if and .Instances .Instances.Reporting .Instances.Instances}}
 <h2>Inside the app</h2>
 <p class="small">This app manages its own internal instances, and reports

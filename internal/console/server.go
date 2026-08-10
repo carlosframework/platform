@@ -138,6 +138,12 @@ var templates = template.Must(template.New("").Funcs(template.FuncMap{
 	// expects back, so an owner opening the form sees the same string they'd
 	// type to leave it unchanged.
 	"join": strings.Join,
+	// fleetName reads the fleet out of a placement target ("fleet/pi" -> "pi")
+	// so the Placement section can NAME the fleet and link to its page rather
+	// than printing the raw Region value at a customer. A target that does not
+	// parse yields "", which the template's own {{if}} already handles as
+	// "not placed" — the same reading appPlacement itself takes.
+	"fleetName": func(target string) string { f, _ := registry.FleetPlacement(target); return f },
 }).ParseFS(tmplFS, "templates/*.html"))
 
 const (
@@ -337,6 +343,7 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/canary/retire", s.handleRetireCanary)
 	// The app Settings writes (appsettings.go): owner-only, and delete/move
 	// behind passkey step-up besides.
+	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/place", s.handleAppPlace)
 	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/rename", s.handleAppRename)
 	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/delete", s.handleAppDelete)
 	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/move", s.handleAppMoveAccount)
@@ -348,6 +355,7 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	s.mux.HandleFunc("POST /a/{sqid}/fleets/{fleet}/rotate", s.handleFleetRotateBoxPage)
 	s.mux.HandleFunc("POST /a/{sqid}/fleets/{fleet}/detach", s.handleFleetDetachBoxPage)
 	s.mux.HandleFunc("POST /a/{sqid}/fleets/{fleet}/tags", s.handleFleetTagBoxPage)
+	s.mux.HandleFunc("POST /a/{sqid}/fleets/{fleet}/place", s.handleFleetPlacePage)
 	s.mux.HandleFunc("POST /a/{sqid}/invite", s.handleInvite)
 	s.mux.HandleFunc("POST /a/{sqid}/invite/revoke", s.handleRevokeInvite)
 	// Owner-only account administration, every one of them behind passkey
@@ -542,6 +550,20 @@ type page struct {
 	FleetDetail *registry.Fleet
 	FleetBoxes  []fleetPageBox
 	FleetApps   []fleetPagePlacedApp
+	// FleetPlaceableApps is the fleet page's "Place an app here" form: the
+	// account's apps that are not already placed on THIS fleet
+	// (fleetPlaceableApps). Empty means the form renders nothing to choose,
+	// so the form itself is withheld — never an empty select.
+	FleetPlaceableApps []string
+
+	// App Instances tab, "Placement" (Task 6): where this app runs
+	// ("fleet/<name>", or "" for the shared fleet), and the account's own
+	// fleets as the owner's move options. AppPlacementKnown false means the
+	// read FAILED — the section then says so instead of claiming the shared
+	// fleet, and the move form is withheld rather than pre-selecting a guess.
+	AppPlacement      string
+	AppPlacementKnown bool
+	OwnedFleetNames   []string
 
 	// /a/{sqid}/fleet (accountfleet.go): the account-level Fleet TAB, which
 	// is neither of the two pages above — the shared platform fleet as this
@@ -1599,6 +1621,16 @@ func (s *Server) handleAppInstances(w http.ResponseWriter, r *http.Request) {
 	p.Instances = s.instances.Report(r.Context(), p.Detail.Routes)
 	p.AppMetrics = s.appResourceMetrics(r.Context(), p.Detail, acct)
 	p.InstanceRows = assembleInstanceRows(p.Detail, acct, p.AppMetrics)
+	// Placement (Task 6): where this app runs, and where else it could. Soft
+	// like everything else on this tab — a failed read costs the section's
+	// certainty (AppPlacementKnown) and a flash, never the page.
+	placement, fleets, known, warn := s.appPlacementSection(acct, p.AppName)
+	p.AppPlacement = placement
+	p.OwnedFleetNames = fleets
+	p.AppPlacementKnown = known
+	if warn != "" && p.FlashErr == "" {
+		p.FlashErr = warn
+	}
 	s.render(w, http.StatusOK, "app_instances", p)
 }
 
