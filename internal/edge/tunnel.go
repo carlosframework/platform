@@ -154,15 +154,8 @@ func (h *TunnelHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// that fact is known.
 	viaDynamic := false
 	if !authOK && name != "" && hasBearer {
-		h.mu.Lock()
-		wantHash, dynOK := h.dynamicAuth[name]
-		h.mu.Unlock()
-		if dynOK && wantHash != "" {
-			sum := sha256.Sum256([]byte(token))
-			gotHash := hex.EncodeToString(sum[:])
-			authOK = subtle.ConstantTimeCompare([]byte(gotHash), []byte(wantHash)) == 1
-			viaDynamic = authOK
-		}
+		_, viaDynamic = h.VerifyDynamic(name, token)
+		authOK = viaDynamic
 	}
 	if !authOK {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
@@ -251,6 +244,38 @@ func (h *TunnelHub) pingLoop(name string, cc *http2.ClientConn, raw net.Conn, dy
 			return
 		}
 	}
+}
+
+// VerifyDynamic reports whether (name, token) authenticates as a dynamic
+// (registry-backed fleet) channel, and which fleet owns it. It is the single
+// answer to that question: ServeHTTP's dynamic branch is one caller, and
+// surfaces with no ResponseWriter to 401 with are the others.
+//
+// The "/" requirement is a gate, not a parse convenience: static channel names
+// are ValidTunnelName-checked and never contain "/", so refusing slash-less
+// names here means a static client's plaintext token can never be admitted by
+// this path, whatever h.clients (or a hand-built dynamicAuth) holds. The
+// presented token is never compared in the clear — only its sha256 hex is,
+// against the stored hash — so a leaked dump of this table yields no usable
+// bearer token, and the compare is constant-time so a wrong token leaks no
+// prefix information by timing.
+func (h *TunnelHub) VerifyDynamic(name, token string) (fleet string, ok bool) {
+	fleet, _, hasSlash := strings.Cut(name, "/")
+	if !hasSlash || fleet == "" {
+		return "", false
+	}
+	h.mu.Lock()
+	wantHash, known := h.dynamicAuth[name]
+	h.mu.Unlock()
+	if !known || wantHash == "" {
+		return "", false
+	}
+	sum := sha256.Sum256([]byte(token))
+	gotHash := hex.EncodeToString(sum[:])
+	if subtle.ConstantTimeCompare([]byte(gotHash), []byte(wantHash)) != 1 {
+		return "", false
+	}
+	return fleet, true
 }
 
 // SetDynamicAuth replaces the entire registry-backed credential set —

@@ -197,6 +197,42 @@ func TestStaticClientStillAuthenticatesAlongsideDynamicSet(t *testing.T) {
 	}
 }
 
+// TestVerifyDynamic covers the extracted gate directly, without a handshake:
+// VerifyDynamic is the one place that answers "does (name, token) authenticate
+// as a fleet channel, and whose?" — ServeHTTP's dynamic branch is now just a
+// caller, and later fleet-API surfaces (which have no ResponseWriter to 401
+// with) need the same answer.
+func TestVerifyDynamic(t *testing.T) {
+	// The static client is configured on the SAME hub on purpose: a static
+	// name must never authenticate through this gate, even presenting the
+	// correct plaintext token h.clients holds for it. ServeHTTP's static
+	// compare is the only path that may admit it.
+	hub := NewTunnelHub("tunnel.test", map[string]string{"hq": "sekrit"})
+	hub.SetDynamicAuth(map[string]string{"pi/box-a": sha256Hex("tok")})
+	for _, tc := range []struct {
+		desc, name, token string
+		wantFleet         string
+		wantOK            bool
+	}{
+		{desc: "static name with its own correct plaintext token", name: "hq", token: "sekrit"},
+		{desc: "unknown dynamic name", name: "pi/box-z", token: "tok"},
+		{desc: "right name, wrong token", name: "pi/box-a", token: "wrong"},
+		{desc: "right name and token", name: "pi/box-a", token: "tok", wantFleet: "pi", wantOK: true},
+	} {
+		fleet, ok := hub.VerifyDynamic(tc.name, tc.token)
+		if ok != tc.wantOK || fleet != tc.wantFleet {
+			t.Errorf("%s: VerifyDynamic(%q, %q) = (%q, %v), want (%q, %v)",
+				tc.desc, tc.name, tc.token, fleet, ok, tc.wantFleet, tc.wantOK)
+		}
+	}
+	// A SetDynamicAuth swap that drops the name must refuse it the instant it
+	// returns — the same whole-map-replace property detach relies on.
+	hub.SetDynamicAuth(map[string]string{"pi/box-b": sha256Hex("tok")})
+	if fleet, ok := hub.VerifyDynamic("pi/box-a", "tok"); ok || fleet != "" {
+		t.Errorf("after a SetDynamicAuth swap dropping the name: got (%q, %v), want (\"\", false)", fleet, ok)
+	}
+}
+
 // TestCloseChannelClosesAndRemovesLiveConn: CloseChannel is the detach/rotate
 // primitive — force-close a live conn and drop it from the map. No real h2
 // handshake needed: CloseChannel only ever touches .raw.
