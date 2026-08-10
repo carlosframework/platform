@@ -102,7 +102,7 @@ this change parses and materializes a byte-identical route.
 | `Unit` | `unit` | no owning unit | `console.service` |
 | `Hibernate` | `hibernate` | `true` | long-running units that must not sleep |
 | `Environment` | `environment` | the app's default bundle | the second member-facing axis of `carlos route` |
-| `StatusNamed` | `status_named` | false | `carlos add -status-named` |
+| `StatusNamed` (`*bool`) | `status_named` | unstated — mints false, never converges | `carlos add -status-named` |
 
 ### 3.1 Field notes
 
@@ -112,6 +112,16 @@ field. A plain bool would read those as `false` and un-hibernate the fleet on
 the first pass after deploy. `nil` must mean `true`. This is the same
 tri-state honesty `runRoute` already buys with `fs.Visit`, for the same
 reason: absent and false are different facts.
+
+**`StatusNamed` is `*bool` for the same reason** (added during implementation,
+2026-08-10). It is converged like `Channel` and `Environment`, and a plain
+bool cannot be: a record omitting the field would read as `false` and
+silently opt a route out of the status page that an operator opted in with
+`carlos add -status-named`. So `nil` means "this record does not speak to the
+status page" — it mints `false`, matching every record already in a
+production bucket, and it never converges. A backfill record that wants a
+route named on the status page must say `status_named: true` explicitly;
+omitting it leaves the row's opt-in box-local and undescribed.
 
 **`Socket` and `DBPath` stay derived, never declared.** `DefaultSocket` and
 `DefaultDBPath` exist precisely so a hand-added route and a provisioned one
