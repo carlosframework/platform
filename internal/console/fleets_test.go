@@ -220,6 +220,82 @@ func TestFleetDetachBoxFlipsStatus(t *testing.T) {
 	}
 }
 
+// TestAPIFleetTagBox: a full-replace tag write lands in the registry and
+// shows up on the list door's "tags" field; bad grammar 400s; an unknown
+// label 404s byte-identical to rotate's own unknown-label 404 (both are
+// jsonError's "no such box", not the plain apiFleet 404); a foreign-owned
+// fleet 404s the ordinary apiFleet way (byte-identical to canonicalNotFound,
+// same as every other door in TestFleetCrossAccountAccess404).
+func TestAPIFleetTagBox(t *testing.T) {
+	fx, token := fleetFixture(t, "code-fleet-tagbox")
+	if status, body := postJSON(t, fleetsURL(fx, fx.sqid)+"/new",
+		map[string]string{"name": "pi", "bucket": "pi-data"}, token); status != http.StatusOK {
+		t.Fatalf("create fleet = %d %v", status, body)
+	}
+	if status, body := postJSON(t, fleetsURL(fx, fx.sqid)+"/pi/boxes", map[string]string{"label": "box-a"}, token); status != http.StatusOK {
+		t.Fatalf("add-box = %d %v", status, body)
+	}
+
+	status, body := postJSON(t, fleetsURL(fx, fx.sqid)+"/pi/boxes/box-a/tags",
+		map[string]string{"tags": "office,free"}, token)
+	if status != http.StatusOK {
+		t.Fatalf("tag-box = %d %v, want 200", status, body)
+	}
+
+	reg := openTestReg(t, fx)
+	boxes, err := reg.ListFleetBoxes("pi")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(boxes) != 1 || boxes[0].Tags != "office,free" {
+		t.Fatalf("registry boxes = %+v, want tags office,free", boxes)
+	}
+
+	_, listBody := getJSON(t, fleetsURL(fx, fx.sqid), token)
+	fleets := listBody["fleets"].([]any)
+	f := fleets[0].(map[string]any)
+	bx := f["boxes"].([]any)[0].(map[string]any)
+	if bx["tags"] != "office,free" {
+		t.Fatalf("listed box tags = %v, want office,free", bx["tags"])
+	}
+
+	// Bad grammar (uppercase) is a 400, and must not have touched the row.
+	status, body = postJSON(t, fleetsURL(fx, fx.sqid)+"/pi/boxes/box-a/tags",
+		map[string]string{"tags": "Office"}, token)
+	if status != http.StatusBadRequest {
+		t.Fatalf("bad-grammar tag-box = %d %v, want 400", status, body)
+	}
+	boxes, err = reg.ListFleetBoxes("pi")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if boxes[0].Tags != "office,free" {
+		t.Fatalf("registry tags after rejected write = %q, want unchanged office,free", boxes[0].Tags)
+	}
+
+	// Unknown label: byte-identical to rotate's own unknown-label 404.
+	rotStatus, rotHeader, rotBody := rawReq(t, http.MethodPost, fleetsURL(fx, fx.sqid)+"/pi/boxes/ghost/rotate", token, `{}`)
+	tagStatus, tagHeader, tagBody := rawReq(t, http.MethodPost, fleetsURL(fx, fx.sqid)+"/pi/boxes/ghost/tags", token, `{"tags":"x"}`)
+	if tagStatus != http.StatusNotFound {
+		t.Fatalf("tag-box unknown label = %d, want 404", tagStatus)
+	}
+	if tagStatus != rotStatus || tagBody != rotBody || tagHeader.Get("Content-Type") != rotHeader.Get("Content-Type") {
+		t.Fatalf("tag-box unknown-label 404 = %d %q (%s), want byte-identical to rotate's %d %q (%s)",
+			tagStatus, tagBody, tagHeader.Get("Content-Type"), rotStatus, rotBody, rotHeader.Get("Content-Type"))
+	}
+
+	// Foreign-owned fleet: the ordinary apiFleet 404, same as every other
+	// door in TestFleetCrossAccountAccess404.
+	now := time.Now()
+	if err := fx.st.CreateAccount(42, "cdef", "widgets", "bob@keymail.dev", now); err != nil {
+		t.Fatal(err)
+	}
+	bobToken := cliToken(t, fx, "bob@keymail.dev", "code-fleet-tagbox-bob")
+	want := canonicalNotFound(t)
+	fStatus, fHeader, fOut := rawReq(t, http.MethodPost, fleetsURL(fx, "cdef")+"/pi/boxes/box-a/tags", bobToken, `{"tags":"x"}`)
+	assertNotFound(t, "tag-box on a foreign-owned fleet", want, fStatus, fHeader, fOut)
+}
+
 // TestFleetCrossAccountAccess404: a fleet named under the caller's OWN
 // account segment but owned by a DIFFERENT account resolves the exact same
 // bytes an outright nonexistent fleet name does — fleet names are one flat

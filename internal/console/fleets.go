@@ -49,6 +49,10 @@ import (
 type fleetBoxView struct {
 	Label  string `json:"label"`
 	Status string `json:"status"`
+	// Tags is additive (2026-08-10, Task 2): omitted entirely for an
+	// untagged box, never a bare "" — existing callers parsing this shape
+	// before tags existed see nothing new unless a box actually carries some.
+	Tags string `json:"tags,omitempty"`
 }
 
 type fleetView struct {
@@ -238,7 +242,7 @@ func (s *Server) handleAPIFleetList(w http.ResponseWriter, r *http.Request) {
 		}
 		bv := make([]fleetBoxView, 0, len(boxes))
 		for _, b := range boxes {
-			bv = append(bv, fleetBoxView{Label: b.Label, Status: b.Status})
+			bv = append(bv, fleetBoxView{Label: b.Label, Status: b.Status, Tags: b.Tags})
 		}
 		out = append(out, fleetView{Name: f.Name, Bucket: f.Bucket, Boxes: bv})
 	}
@@ -347,6 +351,62 @@ func (s *Server) handleAPIFleetRotateBox(w http.ResponseWriter, r *http.Request)
 	s.audit(acct, fleet.Name, addr, "fleet-rotate-box",
 		"rotated the token for "+fleet.Name+"/"+label+" (cli)")
 	writeJSON(w, http.StatusOK, map[string]any{"token": plaintext})
+}
+
+// handleAPIFleetTagBox answers `carlos fleets tag-box`: a FULL REPLACE of a
+// box's tag list, never a merge — an empty "tags" clears every tag rather
+// than being refused as a no-op, matching SetFleetBoxTags's own plain
+// overwrite (`UPDATE ... SET tags = ?`, registry/fleets.go): whatever this
+// door validates and passes through is exactly what lands.
+//
+// Grammar (registry.ValidBoxTags) is checked here, before the registry
+// write ever runs — the same "a shape the writer is certain to refuse
+// should never reach it" principle handleAPIFleetNew's name/bucket checks
+// and handleAPIFleetAddBox's label check already follow. The gate order and
+// refusal shapes below deliberately match rotate's: apiFleet's byte-
+// identical unknown/foreign-fleet 404 first, then an unknown LABEL within
+// an already-owned fleet is its own ordinary 404 ("no such box") — see
+// findFleetBox's doc comment for why that one is not the cross-tenant-probe
+// 404.
+func (s *Server) handleAPIFleetTagBox(w http.ResponseWriter, r *http.Request) {
+	addr, acct, fleet, reg, ok := s.apiFleet(w, r)
+	if !ok {
+		return
+	}
+	if !s.cli.write.allow(addr, time.Now()) {
+		jsonError(w, http.StatusTooManyRequests, "too many requests — wait a minute and try again")
+		return
+	}
+	var req struct {
+		Tags string `json:"tags"`
+	}
+	if !readJSON(w, r, &req) {
+		return
+	}
+	tags := strings.TrimSpace(req.Tags)
+	if !registry.ValidBoxTags(tags) {
+		jsonError(w, http.StatusBadRequest,
+			"invalid tags — comma-separated [a-z0-9-] (hyphens interior), max 8")
+		return
+	}
+	label := r.PathValue("label")
+	box, err := findFleetBox(reg, fleet.Name, label)
+	if err != nil {
+		log.Printf("console: fleet tag-box %s/%s/%s: %v", acct.Sqid, fleet.Name, label, err)
+		jsonError(w, http.StatusInternalServerError, "could not read the box")
+		return
+	}
+	if box == nil {
+		jsonError(w, http.StatusNotFound, "no such box")
+		return
+	}
+	if err := reg.SetFleetBoxTags(fleet.Name, label, tags); err != nil {
+		log.Printf("console: fleet tag-box %s/%s/%s: %v", acct.Sqid, fleet.Name, label, err)
+		jsonError(w, http.StatusInternalServerError, "could not tag the box — try again")
+		return
+	}
+	s.audit(acct, "", addr, "fleet", "tagged "+fleet.Name+"/"+label+" ["+tags+"] (cli)")
+	writeJSON(w, http.StatusOK, map[string]any{})
 }
 
 // handleAPIFleetDetachBox answers `carlos fleets detach-box`: flips a box to

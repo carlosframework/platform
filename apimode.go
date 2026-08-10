@@ -1300,6 +1300,7 @@ func fleetPath(a apiAcct, tail string) string {
 type apiFleetBox struct {
 	Label  string `json:"label"`
 	Status string `json:"status"`
+	Tags   string `json:"tags,omitempty"`
 }
 
 type apiFleetView struct {
@@ -1394,6 +1395,23 @@ func (s *apiSession) rotateFleetBoxToken(ctx context.Context, a apiAcct, fleet, 
 		return "", fmt.Errorf("fleets rotate-token: unreadable response: %w", err)
 	}
 	return res.Token, nil
+}
+
+// tagFleetBox replaces a box's tag list IN FULL — `carlos fleets tag-box`.
+// tags "" clears every tag; there is no merge form.
+func (s *apiSession) tagFleetBox(ctx context.Context, a apiAcct, fleet, label, tags string) error {
+	in := struct {
+		Tags string `json:"tags"`
+	}{tags}
+	status, body, err := s.postJSON(ctx,
+		fleetPath(a, "/"+url.PathEscape(fleet)+"/boxes/"+url.PathEscape(label)+"/tags"), in)
+	if err != nil {
+		return err
+	}
+	if status != http.StatusOK {
+		return apiErrorFromBody(status, body)
+	}
+	return nil
 }
 
 // detachFleetBox flips a box to "detached" — the hard revocation rotation is
