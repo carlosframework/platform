@@ -270,12 +270,43 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 			}
 			log.Printf("provision: minted %s route %s (app %q acct %q)", nr.Kind, rec.Host, rec.App, rec.Account)
 		case existing.Provisioned && existing.App == rec.App && existing.Account == rec.Account:
+			// The columns this record owns (design §4.1, issue #130). Narrow
+			// UPDATEs, never a re-Upsert: a read-modify-write racing a
+			// deploy's SetVersions or the activator's SetNextDue would
+			// clobber those, and Upsert cannot express "clear Environment"
+			// at all (it preserves a non-empty value by design).
+			if rec.Channel != "" && existing.Channel != rec.Channel {
+				if err := reg.SetChannel(rec.Host, rec.Channel); err != nil {
+					log.Printf("provision: converge channel on %s: %v", rec.Host, err)
+				} else {
+					log.Printf("provision: converged %s channel %s -> %s", rec.Host, existing.Channel, rec.Channel)
+				}
+			}
+			if existing.Environment != rec.Environment {
+				if err := reg.SetEnvironment(rec.Host, rec.Environment); err != nil {
+					log.Printf("provision: converge environment on %s: %v", rec.Host, err)
+				}
+			}
+			// Absent means "this record does not speak to hibernation" —
+			// never a derivation stamped over an operator's own setting.
+			if rec.Hibernate != nil && existing.Hibernate != *rec.Hibernate {
+				if err := reg.SetHibernate(rec.Host, *rec.Hibernate); err != nil {
+					log.Printf("provision: converge hibernate on %s: %v", rec.Host, err)
+				}
+			}
 			// seedIsKnown guards against stamping a transient manifest-read
 			// failure's "" fallback over a working seed — see seedFor.
 			if seedIsKnown && existing.Seed != seed {
 				if err := reg.SetSeed(rec.Host, seed); err != nil {
 					log.Printf("provision: converge seed on %s: %v", rec.Host, err)
 				}
+			}
+			if want := routeFor(rec, cfg.DataDir, seed); want.Kind != existing.Kind ||
+				want.Addr != existing.Addr || want.Unit != existing.Unit ||
+				want.Socket != existing.Socket || want.DBPath != existing.DBPath {
+				log.Printf("provision: %s: record describes a different route SHAPE than the row "+
+					"(kind %q/%q addr %q/%q unit %q/%q) — not converged in place; `carlos remove %s` and let the next pass re-mint",
+					rec.Host, want.Kind, existing.Kind, want.Addr, existing.Addr, want.Unit, existing.Unit, rec.Host)
 			}
 		default:
 			log.Printf("provision: %s exists but was not minted by this pass (app %q acct %q) — leaving it alone",
