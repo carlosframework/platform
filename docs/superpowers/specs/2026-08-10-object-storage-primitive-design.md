@@ -103,6 +103,11 @@ type Provisioner interface {
     EnsureUser(ctx, name, path, bucketARN string) (arn string, err error)
     MintKey(ctx, user string) (id, secret string, err error)
     DeleteKey(ctx, user, id string) error   // NoSuchEntity == success
+    ReapKeys(ctx, user string, keep []string) error // delete every key not in keep
+                                            // (added in planning 2026-08-10: a crash
+                                            // between mint and record leaves an active
+                                            // key NO record names; only list-and-delete
+                                            // repairs it, so re-run-to-repair needs this)
     EmptyBucket(ctx, name string) error     // paginated, resumable
     DeleteBucket(ctx, name string) error    // NoSuchBucket == success
     DeleteUser(ctx, user string) error      // keys+policy first; NoSuchEntity == success
