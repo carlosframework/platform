@@ -377,9 +377,16 @@ func RotateFinish(ctx context.Context, s release.Store, p Provisioner, acct, app
 // rather than sweeping the prefix over an estate that is still standing.
 //
 // An absent record is nil, not an error: "no store" is the state teardown is
-// trying to reach, and both callers race other operators to it. A record with
-// no Provisioned block — declared, or granted and never walked — has no
-// backend to touch, so it dies trivially.
+// trying to reach, and both callers race other operators to it.
+//
+// What decides the path is the GRANT block, not the provisioned one. A record
+// carrying a grant but no `provisioned` is not "nothing to tear down": Grant
+// creates the bucket, the user and a key, and delivers the credentials, all
+// BEFORE its step-6 Put — so a lost CAS (or any crash) at that last write
+// leaves exactly this shape over a live, billing, credentialed estate. Reading
+// it as trivially deletable would erase the only record naming that estate,
+// which is precisely the failure §9's ordering rule exists to prevent. Only a
+// record with NO grant at all — declared, never acted on — dies trivially.
 func Teardown(ctx context.Context, s release.Store, p Provisioner, acct, app string) error {
 	rec, _, err := Get(ctx, s, acct, app)
 	if err != nil {
@@ -388,24 +395,50 @@ func Teardown(ctx context.Context, s release.Store, p Provisioner, acct, app str
 	if rec == nil {
 		return nil
 	}
-	if rec.Provisioned == nil {
-		return s.Delete(ctx, Key(acct, app))
+	// What this walk believes it is destroying — the guard on the final delete.
+	startKeyID, startBucket := "", ""
+	if rec.Provisioned != nil {
+		startKeyID = rec.Provisioned.KeyID
 	}
-	pr := rec.Provisioned
-	// Empty before delete: a real backend refuses to delete a bucket with
-	// objects in it, and EmptyBucket is paginated and resumable for exactly
-	// the bucket too big to clear in one call.
-	if err := p.EmptyBucket(ctx, pr.Bucket); err != nil {
-		return fmt.Errorf("objstore: empty bucket %s: %w", pr.Bucket, err)
+	if rec.Grant != nil {
+		startBucket = rec.Grant.Bucket
 	}
-	if err := p.DeleteBucket(ctx, pr.Bucket); err != nil {
-		return fmt.Errorf("objstore: delete bucket %s: %w", pr.Bucket, err)
+	if rec.Grant == nil && rec.Provisioned == nil {
+		return deleteRecordIfUnchanged(ctx, s, acct, app, startKeyID, startBucket)
+	}
+	// Coordinates: the provisioned block when there is one, since the bucket
+	// an app's data is in is whatever was recorded at provision time. Falling
+	// back to the grant covers the crashed-grant shape above — and the user
+	// name there is not a guess: EnsureUser is called with exactly
+	// UserName(acct, app), so a principal created by a grant that never
+	// recorded itself is still findable by name.
+	bucket, user := "", UserName(acct, app)
+	switch {
+	case rec.Provisioned != nil:
+		bucket, user = rec.Provisioned.Bucket, rec.Provisioned.IAMUser
+	default:
+		bucket = rec.Grant.Bucket
+	}
+	// A grant block with no bucket cannot come from the walk (Grant resolves
+	// and validates a name before writing the block), so there is nothing
+	// nameable to destroy — but the deterministic user might exist, and the
+	// delivered vars might too, so only the bucket steps are skipped.
+	if bucket != "" {
+		// Empty before delete: a real backend refuses to delete a bucket with
+		// objects in it, and EmptyBucket is paginated and resumable for exactly
+		// the bucket too big to clear in one call.
+		if err := p.EmptyBucket(ctx, bucket); err != nil {
+			return fmt.Errorf("objstore: empty bucket %s: %w", bucket, err)
+		}
+		if err := p.DeleteBucket(ctx, bucket); err != nil {
+			return fmt.Errorf("objstore: delete bucket %s: %w", bucket, err)
+		}
 	}
 	// DeleteUser reaps the keys and the inline policy, so the credential dies
 	// with the estate it was scoped to — no orphan principal keeps a key that
 	// names a bucket that no longer exists.
-	if err := p.DeleteUser(ctx, pr.IAMUser); err != nil {
-		return fmt.Errorf("objstore: delete user %s: %w", pr.IAMUser, err)
+	if err := p.DeleteUser(ctx, user); err != nil {
+		return fmt.Errorf("objstore: delete user %s: %w", user, err)
 	}
 	// The delivered set goes even though the credentials behind it are already
 	// dead: leaving them would hand the app's next render a bucket name and a
@@ -433,7 +466,7 @@ func Teardown(ctx context.Context, s release.Store, p Provisioner, acct, app str
 	// of the names are present, this step is already converged.
 	m, err := appconfig.Get(ctx, s, acct, app)
 	if err != nil {
-		return err
+		return fmt.Errorf("objstore: read config for %s/%s: %w", acct, app, err)
 	}
 	present := false
 	for _, name := range unsets {
@@ -448,7 +481,52 @@ func Teardown(ctx context.Context, s release.Store, p Provisioner, acct, app str
 		}
 	}
 	// Last (§9). Everything it named is gone.
-	return s.Delete(ctx, Key(acct, app))
+	return deleteRecordIfUnchanged(ctx, s, acct, app, startKeyID, startBucket)
+}
+
+// deleteRecordIfUnchanged is the final step of Teardown: delete the record,
+// but only if it still describes the estate the walk just destroyed.
+//
+// Store.Delete has no compare-and-swap, so this is the same shape Rotate's
+// retry uses — re-read, and act only on a record that still names what we
+// started from. The race it closes is a Grant landing mid-teardown: the
+// console's grant door writes this same object, and a grant that completes
+// after our unset has minted a NEW bucket, user and key and recorded them. A
+// blind delete there erases the record of a live estate — the §9 failure,
+// arrived at from the other end.
+//
+// The refusal wraps release.ErrCASConflict so a caller can tell it apart from
+// a backend failure: the estate the walk was aimed at IS gone, and the right
+// response is to re-run against the record as it now stands, not to retry the
+// same delete. A record that has vanished under us is success, not conflict —
+// another teardown got there first, which is the state we wanted.
+//
+// This narrows the window; it does not close it. A grant landing between the
+// re-read and the Delete still loses its record, and only a CAS delete in the
+// Store interface could fix that. The console door serialises these verbs per
+// app, so the remaining window is a fraction of one round trip.
+func deleteRecordIfUnchanged(ctx context.Context, s release.Store, acct, app, startKeyID, startBucket string) error {
+	fresh, _, err := Get(ctx, s, acct, app)
+	if err != nil {
+		return fmt.Errorf("objstore: re-read store record for %s/%s: %w", acct, app, err)
+	}
+	if fresh == nil {
+		return nil
+	}
+	keyID, bucket := "", ""
+	if fresh.Provisioned != nil {
+		keyID = fresh.Provisioned.KeyID
+	}
+	if fresh.Grant != nil {
+		bucket = fresh.Grant.Bucket
+	}
+	if keyID != startKeyID || bucket != startBucket {
+		return fmt.Errorf("objstore: store record for %s/%s changed during teardown — re-run: %w", acct, app, release.ErrCASConflict)
+	}
+	if err := s.Delete(ctx, Key(acct, app)); err != nil {
+		return fmt.Errorf("objstore: delete store record for %s/%s: %w", acct, app, err)
+	}
+	return nil
 }
 
 // writeEnv delivers the whole coordinate set in ONE appconfig.Apply — one CAS

@@ -1148,3 +1148,147 @@ func TestTeardownConfigObjectAbsent(t *testing.T) {
 		t.Fatalf("teardown minted a config object: %v", err)
 	}
 }
+
+// crashedGrant reproduces a grant that created and delivered everything and
+// then lost its step-6 record Put: bucket, user, key and delivered vars all
+// live, record carrying Declared+Grant and NO provisioned block.
+func crashedGrant(t *testing.T, s release.Store, p *MemProvisioner) (bucket, user string) {
+	t.Helper()
+	ctx := context.Background()
+	bucket, user = "carlos-store-tito-bab-titogo", UserName("bab", "titogo")
+	if _, err := p.EnsureBucket(ctx, bucket); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.EnsureUser(ctx, user, UserPath, "arn:aws:s3:::"+bucket); err != nil {
+		t.Fatal(err)
+	}
+	id, _, err := p.MintKey(ctx, user)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// writeEnv had already landed when the record write lost — the credentials
+	// are in config.json under names no record now explains.
+	if _, err := appconfig.Apply(ctx, s, "bab", "titogo", map[string]appconfig.Var{
+		"TITO_S3_BUCKET":     {Kind: "env", Value: bucket},
+		"TITO_S3_REGION":     {Kind: "env", Value: "eu-west-1"},
+		"TITO_S3_ACCESS_KEY": {Kind: "env", Value: id},
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
+	rec := &Record{
+		Declared: &Declared{EnvPrefix: "TITO_S3", At: time.Now().UTC(), By: "member@example.com"},
+		Grant:    &GrantBlock{Backend: "aws", Bucket: bucket, At: time.Now().UTC(), By: "op"},
+	}
+	if _, err := Put(ctx, s, "bab", "titogo", rec, ""); err != nil {
+		t.Fatal(err)
+	}
+	return bucket, user
+}
+
+// A grant block with no provisioned block is NOT "nothing to tear down" — it
+// is the shape a crash at Grant's final record write leaves over a live
+// estate. Deleting the record alone would strand a billing bucket and a live
+// credential nothing names.
+func TestTeardownCrashedGrantSweep(t *testing.T) {
+	ctx := context.Background()
+	s := release.NewDirStore(t.TempDir())
+	p := NewMemProvisioner("eu-west-1")
+	bucket, _ := crashedGrant(t, s, p)
+	p.Buckets[bucket]["uploads/one.txt"] = []byte("payload")
+
+	if err := Teardown(ctx, s, p, "bab", "titogo"); err != nil {
+		t.Fatal(err)
+	}
+	if len(p.Buckets) != 0 || len(p.Users) != 0 {
+		t.Fatalf("crashed grant left standing: buckets %v users %v", p.Buckets, p.Users)
+	}
+	for name := range mustVars(t, s, "bab", "titogo") {
+		if strings.HasPrefix(name, "TITO_S3_") {
+			t.Fatalf("delivered var %q survived teardown", name)
+		}
+	}
+	stored, _, err := Get(ctx, s, "bab", "titogo")
+	if err != nil || stored != nil {
+		t.Fatalf("record after teardown = %+v, %v", stored, err)
+	}
+}
+
+func TestTeardownCrashedGrantResumable(t *testing.T) {
+	ctx := context.Background()
+	s := release.NewDirStore(t.TempDir())
+	p := NewMemProvisioner("eu-west-1")
+	bucket, _ := crashedGrant(t, s, p)
+	p.Buckets[bucket]["uploads/one.txt"] = []byte("payload")
+
+	p.FailNext["DeleteBucket"] = errors.New("injected: DeleteBucket failed")
+	if err := Teardown(ctx, s, p, "bab", "titogo"); err == nil {
+		t.Fatal("DeleteBucket failure: Teardown returned no error")
+	}
+	half, _, err := Get(ctx, s, "bab", "titogo")
+	if err != nil || half == nil || half.Grant == nil || half.Grant.Bucket != bucket {
+		t.Fatalf("record after DeleteBucket failure = %+v, %v", half, err)
+	}
+
+	if err := Teardown(ctx, s, p, "bab", "titogo"); err != nil {
+		t.Fatalf("resume after DeleteBucket failure: %v", err)
+	}
+	if len(p.Buckets) != 0 || len(p.Users) != 0 {
+		t.Fatalf("estate after resume: buckets %v users %v", p.Buckets, p.Users)
+	}
+	stored, _, err := Get(ctx, s, "bab", "titogo")
+	if err != nil || stored != nil {
+		t.Fatalf("record after resume = %+v, %v", stored, err)
+	}
+}
+
+// raceOnReadStore runs race() the FIRST time onGet is read, before the read
+// returns — a competing writer landing at a chosen point in a walk.
+type raceOnReadStore struct {
+	release.Store
+	onGet string
+	race  func(release.Store)
+}
+
+func (r *raceOnReadStore) Get(ctx context.Context, key string) ([]byte, string, error) {
+	if r.onGet != "" && key == r.onGet {
+		r.onGet = ""
+		r.race(r.Store)
+	}
+	return r.Store.Get(ctx, key)
+}
+
+// A grant that lands mid-teardown has re-provisioned a live estate and
+// recorded it. The final delete must not erase that record just because this
+// walk read an older one.
+func TestTeardownRefusesConcurrentRegrant(t *testing.T) {
+	ctx := context.Background()
+	inner := release.NewDirStore(t.TempDir())
+	_, pub := testSealKeypair(t)
+	p := NewMemProvisioner("eu-west-1")
+	s := &raceOnReadStore{Store: inner}
+	teardownFixture(t, s, pub, p)
+
+	// Fire on the config probe — the last read Teardown does before its
+	// re-read guard, so the competing record is in place by the time the
+	// guard looks.
+	s.onGet = appconfig.Key("bab", "titogo")
+	s.race = func(in release.Store) {
+		other, etag, err := Get(ctx, in, "bab", "titogo")
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		other.Provisioned.KeyID = "MEMKEY99" // a fresh grant landed and recorded
+		if _, err := Put(ctx, in, "bab", "titogo", other, etag); err != nil {
+			t.Error(err)
+		}
+	}
+
+	if err := Teardown(ctx, s, p, "bab", "titogo"); !errors.Is(err, release.ErrCASConflict) {
+		t.Fatalf("teardown over a concurrent grant: %v, want ErrCASConflict", err)
+	}
+	stored, _, err := Get(ctx, inner, "bab", "titogo")
+	if err != nil || stored == nil || stored.Provisioned == nil || stored.Provisioned.KeyID != "MEMKEY99" {
+		t.Fatalf("the competing grant's record was erased: %+v, %v", stored, err)
+	}
+}
