@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/ecdh"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -338,6 +339,194 @@ func TestGrantIdempotentWhenHealthy(t *testing.T) {
 		if after[k] != v {
 			t.Fatalf("var %s rewritten: %+v then %+v", k, v, after[k])
 		}
+	}
+}
+
+// A member (or an older tool) can occupy a delivered NAME with the wrong
+// KIND — a key half stored as a plaintext env var is the motivating case. The
+// app cannot use it, so the store is not delivered and the walk must repair.
+func TestGrantRepairsWrongKindVar(t *testing.T) {
+	ctx := context.Background()
+	s := release.NewDirStore(t.TempDir())
+	priv, pub := testSealKeypair(t)
+	p := NewMemProvisioner("eu-west-1")
+	declare(t, s, "bab", "titogo", "TITO_S3")
+
+	if _, err := Grant(ctx, s, p, testDeployment(), pub, "bab", "titogo", "op", "", time.Now().UTC()); err != nil {
+		t.Fatal(err)
+	}
+	// Clobber the secret half with a plaintext env var of the same name.
+	if _, err := appconfig.Apply(ctx, s, "bab", "titogo",
+		map[string]appconfig.Var{"TITO_S3_SECRET_KEY": {Kind: "env", Value: "oops"}}, nil); err != nil {
+		t.Fatal(err)
+	}
+	missing, err := EnvDelivered(ctx, s, "bab", "titogo", "TITO_S3", false)
+	if err != nil || len(missing) != 1 || missing[0] != "TITO_S3_SECRET_KEY" {
+		t.Fatalf("wrong-kind secret: missing = %v, %v", missing, err)
+	}
+	// Same for a coordinate occupied by a sealed secret.
+	sealed, err := appconfig.Seal(pub, []byte("carlos-store-tito-bab-titogo"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := appconfig.Apply(ctx, s, "bab", "titogo",
+		map[string]appconfig.Var{"TITO_S3_BUCKET": {Kind: "secret", Envelope: sealed}}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if missing, err = EnvDelivered(ctx, s, "bab", "titogo", "TITO_S3", false); err != nil || len(missing) != 2 {
+		t.Fatalf("wrong-kind coordinate: missing = %v, %v", missing, err)
+	}
+
+	rec, err := Grant(ctx, s, p, testDeployment(), pub, "bab", "titogo", "op", "", time.Now().UTC())
+	if err != nil {
+		t.Fatal(err)
+	}
+	vars := mustVars(t, s, "bab", "titogo")
+	if v := vars["TITO_S3_BUCKET"]; v.Kind != "env" || v.Value != "carlos-store-tito-bab-titogo" {
+		t.Fatalf("bucket not repaired: %+v", v)
+	}
+	sk := vars["TITO_S3_SECRET_KEY"]
+	if sk.Kind != "secret" || sk.Value != "" {
+		t.Fatalf("secret not repaired: %+v", sk)
+	}
+	live := p.Users["carlos-store-bab-titogo"].Keys[rec.Provisioned.KeyID]
+	got, err := appconfig.Open(priv, sk.Envelope)
+	if err != nil || string(got) != live {
+		t.Fatalf("repaired secret = %q, %v; want %q", got, err, live)
+	}
+	if missing, err = EnvDelivered(ctx, s, "bab", "titogo", "TITO_S3", false); err != nil || len(missing) != 0 {
+		t.Fatalf("after repair: missing = %v, %v", missing, err)
+	}
+}
+
+func TestValidBucketName(t *testing.T) {
+	for name, want := range map[string]bool{
+		"carlos-store-tito-bab-titogo": true,
+		"titogo-uploads":               true,
+		"a.b-c9":                       true,
+		"abc":                          true,
+		"ab":                           false, // too short
+		"":                             false,
+		"UPPER-case":                   false,
+		"has_underscore":               false,
+		"-leading":                     false,
+		"trailing-":                    false,
+		"has space":                    false,
+		"arn:aws:s3:::other/*":         false,
+		"x" + string(make([]byte, 70)): false,
+	} {
+		if ValidBucketName(name) != want {
+			t.Errorf("ValidBucketName(%q) != %v", name, want)
+		}
+	}
+	// 63 legal, 64 not
+	if !ValidBucketName("a" + strings.Repeat("b", 61) + "c") {
+		t.Error("63-char name refused")
+	}
+	if ValidBucketName("a" + strings.Repeat("b", 62) + "c") {
+		t.Error("64-char name accepted")
+	}
+}
+
+// An adopt name is interpolated into the IAM policy ARN, so a bad one must
+// never reach the backend — nor be recorded as this app's bucket.
+func TestGrantRefusesInvalidBucketName(t *testing.T) {
+	ctx := context.Background()
+	s := release.NewDirStore(t.TempDir())
+	_, pub := testSealKeypair(t)
+	p := NewMemProvisioner("eu-west-1")
+	declare(t, s, "bab", "titogo", "TITO_S3")
+
+	_, err := Grant(ctx, s, p, testDeployment(), pub, "bab", "titogo", "op", "Other-Bucket/*", time.Now().UTC())
+	if err == nil || !strings.Contains(err.Error(), "invalid bucket name") {
+		t.Fatalf("adopt of an invalid name: %v", err)
+	}
+	if len(p.Buckets) != 0 || len(p.Users) != 0 {
+		t.Fatalf("refused grant touched the backend: %v %v", p.Buckets, p.Users)
+	}
+	rec, _, err := Get(ctx, s, "bab", "titogo")
+	if err != nil || rec == nil || rec.Grant != nil {
+		t.Fatalf("refused grant was recorded: %+v, %v", rec, err)
+	}
+	// A deployment whose prefix mints an illegal name is refused the same way.
+	d := testDeployment()
+	d.BucketPrefix = "Carlos_Store-"
+	if _, err := Grant(ctx, s, p, d, pub, "bab", "titogo", "op", "", time.Now().UTC()); err == nil ||
+		!strings.Contains(err.Error(), "invalid bucket name") {
+		t.Fatalf("minted invalid name: %v", err)
+	}
+}
+
+// The backend picks the secret's bytes. One that cannot be rendered into an
+// EnvironmentFile must be refused HERE, where the operator sees it, not hours
+// later on every host — and the refusal must not echo the secret.
+func TestGrantRefusesUnrenderableSecret(t *testing.T) {
+	ctx := context.Background()
+	s := release.NewDirStore(t.TempDir())
+	_, pub := testSealKeypair(t)
+	p := NewMemProvisioner("eu-west-1")
+	p.MintSecret = "bad\"secret\nwith\\newline"
+	declare(t, s, "bab", "titogo", "TITO_S3")
+
+	_, err := Grant(ctx, s, p, testDeployment(), pub, "bab", "titogo", "op", "", time.Now().UTC())
+	if err == nil {
+		t.Fatal("unrenderable secret was delivered")
+	}
+	if !strings.Contains(err.Error(), "TITO_S3_SECRET_KEY") {
+		t.Fatalf("error does not name the variable: %v", err)
+	}
+	if strings.Contains(err.Error(), p.MintSecret) || strings.Contains(err.Error(), "bad") {
+		t.Fatalf("error echoed the secret: %v", err)
+	}
+	if rec, _, gerr := Get(ctx, s, "bab", "titogo"); gerr != nil || rec.Provisioned != nil {
+		t.Fatalf("record claims provisioned after a refused delivery: %+v, %v", rec, gerr)
+	}
+	if v := mustVars(t, s, "bab", "titogo"); len(v) != 0 {
+		t.Fatalf("config written despite refusal: %v", v)
+	}
+	// The wasted key is collected by the next walk's reap.
+	p.MintSecret = ""
+	rec, err := Grant(ctx, s, p, testDeployment(), pub, "bab", "titogo", "op", "", time.Now().UTC())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if u := p.Users["carlos-store-bab-titogo"]; len(u.Keys) != 1 || u.Keys[rec.Provisioned.KeyID] == "" {
+		t.Fatalf("keys after recovery = %v (recorded %q)", u.Keys, rec.Provisioned.KeyID)
+	}
+}
+
+// Dropping a deployment's endpoint override must converge: the stale
+// _ENDPOINT is unset, not left pointing hosts at an address nobody uses.
+func TestGrantUnsetsStaleEndpoint(t *testing.T) {
+	ctx := context.Background()
+	s := release.NewDirStore(t.TempDir())
+	_, pub := testSealKeypair(t)
+	p := NewMemProvisioner("eu-west-1")
+	declare(t, s, "bab", "titogo", "TITO_S3")
+
+	withEndpoint := testDeployment()
+	withEndpoint.Endpoint = "https://s3.example.net"
+	if _, err := Grant(ctx, s, p, withEndpoint, pub, "bab", "titogo", "op", "", time.Now().UTC()); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := mustVars(t, s, "bab", "titogo")["TITO_S3_ENDPOINT"]; !ok {
+		t.Fatal("endpoint never delivered")
+	}
+	// Same app, deployment no longer has an endpoint: the record's endpoint no
+	// longer matches, so the walk must run rather than short-circuit.
+	rec, err := Grant(ctx, s, p, testDeployment(), pub, "bab", "titogo", "op", "", time.Now().UTC())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec.Provisioned.Endpoint != "" {
+		t.Fatalf("record still carries the endpoint: %+v", rec.Provisioned)
+	}
+	if v, ok := mustVars(t, s, "bab", "titogo")["TITO_S3_ENDPOINT"]; ok {
+		t.Fatalf("stale endpoint left behind: %+v", v)
+	}
+	missing, err := EnvDelivered(ctx, s, "bab", "titogo", "TITO_S3", false)
+	if err != nil || len(missing) != 0 {
+		t.Fatalf("after endpoint drop: missing = %v, %v", missing, err)
 	}
 }
 

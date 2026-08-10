@@ -30,6 +30,11 @@ type MemProvisioner struct {
 	// to that method fails with the given error, then the map entry is
 	// gone and subsequent calls succeed normally.
 	FailNext map[string]error
+	// MintSecret, when non-empty, is the secret every MintKey hands back
+	// instead of a generated one — the seam for testing what a walk does
+	// with a secret it cannot deliver (a real backend picks the bytes, so
+	// a walk must not assume they are renderable).
+	MintSecret string
 }
 
 // NewMemProvisioner returns an empty fake that answers region for every
@@ -93,6 +98,9 @@ func (p *MemProvisioner) MintKey(ctx context.Context, user string) (string, stri
 	p.nextKey++
 	id := fmt.Sprintf("MEMKEY%d", p.nextKey)
 	secret := fmt.Sprintf("MEMSEC%d", p.nextKey)
+	if p.MintSecret != "" {
+		secret = p.MintSecret
+	}
 	u.Keys[id] = secret
 	return id, secret, nil
 }
