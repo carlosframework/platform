@@ -2874,6 +2874,9 @@ func TestRouteEnvironmentRefusedOnProvisionedRoute(t *testing.T) {
 	if err == nil {
 		t.Fatalf("clearing an environment on a Provisioned route was accepted:\n%s", out)
 	}
+	if got := f.environmentOf("bound.go.tito.io"); got != "demo" {
+		t.Fatalf("environment = %q, want it still bound after the refusal", got)
+	}
 }
 
 // The box-scoped axes are untouched: they name resources that exist on one
@@ -2891,6 +2894,21 @@ func TestRouteBoxScopedAxesStillWorkOnProvisionedRoute(t *testing.T) {
 	}
 	if got := f.routeOf("acme.go.tito.io").Unit; got != "console.service" {
 		t.Errorf("unit = %q, want console.service", got)
+	}
+
+	// -unit short-circuits before the verdict machinery this change touched
+	// (the grantAxis/hibernateSet/backingSet/unitSet block returns early, well
+	// above chanVerdicts/envVerdicts). -tunnel does not: it runs through the
+	// same candidates slice and sits downstream of the refusal-collection
+	// loops recordOwnedRow feeds, so it is the axis a future recordOwnedRow
+	// case could plausibly catch by mistake. Exercise it directly.
+	out, err = f.run(f.fullEnv(), "route", "-registry", f.regPath,
+		"-host", "acme.go.tito.io", "-tunnel", "relay1")
+	if err != nil {
+		t.Fatalf("route -tunnel on a Provisioned route was refused:\n%s", out)
+	}
+	if got := f.routeOf("acme.go.tito.io").Tunnel; got != "relay1" {
+		t.Errorf("tunnel = %q, want relay1", got)
 	}
 }
 

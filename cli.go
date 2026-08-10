@@ -727,10 +727,9 @@ func runRoute(args []string) {
 			case recordOwnedRow(rt):
 				chanVerdicts[i] = verdict{rt: rt, from: from, kind: vRecordOwned, note: fmt.Sprintf(
 					"provisioned route on %s — its channel is owned by the instance record at\n"+
-						"apps/<account>/%s/instances/%s.json, which the provisioning reconciler converges onto this row\n"+
-						"on every pass; a change here is reverted within seconds of the next serial bump.\n"+
-						"Repoint the RECORD instead: `carlos route -host %s -channel <channel>` against the console",
-					from, rt.App, rt.Host, rt.Host)}
+						"apps/%s/%s/instances/%s.json, which the provisioning reconciler converges onto this row\n"+
+						"on every pass; a change here is reverted within seconds of the next serial bump.",
+					from, release.RouteAccount(rt), rt.App, rt.Host)}
 			default:
 				chanVerdicts[i] = verdict{rt: rt, from: from, kind: vNeedsCheck}
 				anyNeedsCheck = true
@@ -826,10 +825,11 @@ func runRoute(args []string) {
 					"A binding already on such a route (made before this rail existed) survives re-mints and cannot be\n" +
 					"cleared here either: `carlos remove " + rt.Host + "` and let the next reconcile pass re-mint it clean"}
 			case recordOwnedRow(rt):
-				envVerdicts[i] = envVerdict{rt: rt, from: from, kind: eRecordOwned, note: "provisioned route — its environment is owned by the\n" +
-					"instance record, which the provisioning reconciler converges onto this row on every pass. A binding\n" +
-					"made here (or cleared here) is reverted within seconds of the next serial bump.\n" +
-					"Bind the RECORD instead: `carlos route -host " + rt.Host + " -environment <name>` against the console"}
+				envVerdicts[i] = envVerdict{rt: rt, from: from, kind: eRecordOwned, note: fmt.Sprintf(
+					"provisioned route — its environment is owned by the instance record at\n"+
+						"apps/%s/%s/instances/%s.json, which the provisioning reconciler converges onto this row on every\n"+
+						"pass. A binding made here (or cleared here) is reverted within seconds of the next serial bump.",
+					release.RouteAccount(rt), rt.App, rt.Host)}
 			case envClear:
 				envVerdicts[i] = envVerdict{rt: rt, from: from, kind: eWillWrite}
 			default:
@@ -882,11 +882,7 @@ func runRoute(args []string) {
 		case vUnproven:
 			refusals = append(refusals, fmt.Sprintf(
 				"%s: %s — refusing regardless of -allow-version-change: the comparison itself is unproven", v.rt.Host, v.note))
-		case vPlatformOwned:
-			refusals = append(refusals, fmt.Sprintf(
-				"%s: %s — refusing regardless of -allow-version-change: no flag overrides a column this verb does not own",
-				v.rt.Host, v.note))
-		case vRecordOwned:
+		case vPlatformOwned, vRecordOwned:
 			refusals = append(refusals, fmt.Sprintf(
 				"%s: %s — refusing regardless of -allow-version-change: no flag overrides a column this verb does not own",
 				v.rt.Host, v.note))
@@ -901,10 +897,7 @@ func runRoute(args []string) {
 			envToWrite = append(envToWrite, v.rt.Host)
 		case eMissing:
 			refusals = append(refusals, fmt.Sprintf("%s: %s", v.rt.Host, v.note))
-		case ePlatformOwned:
-			refusals = append(refusals, fmt.Sprintf(
-				"%s: %s — no flag overrides a row this verb does not own", v.rt.Host, v.note))
-		case eRecordOwned:
+		case ePlatformOwned, eRecordOwned:
 			refusals = append(refusals, fmt.Sprintf(
 				"%s: %s — no flag overrides a row this verb does not own", v.rt.Host, v.note))
 		}
