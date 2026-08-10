@@ -20,6 +20,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/carlosframework/platform/internal/applog"
 	"github.com/carlosframework/platform/internal/cgroup"
 	"github.com/carlosframework/platform/internal/edge"
 	"github.com/carlosframework/platform/internal/lease"
@@ -62,6 +63,40 @@ type ExecBackend struct {
 	// metrics sampler can account it (exec-child accounting spec). Nil — no
 	// delegation: old unit file, tests, darwin — spawns exactly as before.
 	Cgroups *cgroup.Manager
+	// Logs, when non-nil, gets each instance and seed child's stdout/stderr
+	// teed in line-wise for `carlos logs` (spec §5) — journald keeps every
+	// byte it got before. Nil (tests, a box without the shipping loop)
+	// spawns exactly as before: fd passthrough, no pipes.
+	Logs EventSink
+}
+
+// execLogLineMax caps one teed log line (spec §5): longer is truncated with
+// a marker, never split into phantom lines.
+const execLogLineMax = 8 << 10
+
+// execDrainGrace bounds how long a dead child's held-open output pipes can
+// delay its Wait. Teeing turns the child's stdout/stderr into PIPES (with a
+// plain *os.File the fd passed straight through), and os/exec's Wait then
+// waits for the read side to drain — which a grandchild holding the write
+// end keeps open forever. Same discipline, same reason as seedDrainGrace;
+// without it, an exited instance would look alive to the activator for as
+// long as some stray grandchild lived, and Stop would hang on p.done.
+var execDrainGrace = 5 * time.Second
+
+// teeStd wires cmd's stdout/stderr: straight to the agent's own streams
+// (journald under systemd) exactly as before, PLUS — only when b.Logs is
+// set — a line-splitting tee into the log sink tagged as rt's app output.
+func (b *ExecBackend) teeStd(cmd *exec.Cmd, rt registry.Route) {
+	if b.Logs == nil {
+		cmd.Stdout = os.Stdout
+		cmd.Stderr = os.Stderr
+		return
+	}
+	acct, app := release.RouteAccount(rt), rt.App
+	emit := func(line string) { b.Logs.App(acct, app, rt.Host, line) }
+	cmd.Stdout = io.MultiWriter(os.Stdout, applog.NewLineWriter(execLogLineMax, emit))
+	cmd.Stderr = io.MultiWriter(os.Stderr, applog.NewLineWriter(execLogLineMax, emit))
+	cmd.WaitDelay = execDrainGrace
 }
 
 var _ Backend = (*ExecBackend)(nil)
@@ -238,9 +273,17 @@ func (b *ExecBackend) Seed(ctx context.Context, rt registry.Route) error {
 		// Like the instance child, the seed logs through the agent's own streams
 		// (journald under systemd) — and its stderr is ALSO teed into a bounded
 		// buffer, because the wake error this returns is the whole diagnosis an
-		// operator gets for a host that refuses to come up.
+		// operator gets for a host that refuses to come up. With Logs set the
+		// seed's output ships to `carlos logs` too: it is app output, and on a
+		// failed first wake it is the diagnosis the MEMBER gets.
 		cmd.Stdout = os.Stdout
 		cmd.Stderr = io.MultiWriter(os.Stderr, &stderr)
+		if b.Logs != nil {
+			acct, app := release.RouteAccount(rt), rt.App
+			emit := func(line string) { b.Logs.App(acct, app, host, line) }
+			cmd.Stdout = io.MultiWriter(os.Stdout, applog.NewLineWriter(execLogLineMax, emit))
+			cmd.Stderr = io.MultiWriter(os.Stderr, &stderr, applog.NewLineWriter(execLogLineMax, emit))
+		}
 		// WaitDelay is what makes seedTimeout real. Because Stderr is a plain
 		// io.Writer (the tee), os/exec pipes it and Wait waits for that pipe to
 		// close — and a seed that spawned its own grandchild holds the write end
@@ -474,9 +517,10 @@ func (b *ExecBackend) Start(ctx context.Context, rt registry.Route) (Proc, strin
 		cmd.Env = childEnv(childVars)
 		// The child logs through the agent's own stderr/stdout (journald
 		// under systemd); there's no per-instance unit to own a log stream
-		// anymore.
-		cmd.Stdout = os.Stdout
-		cmd.Stderr = os.Stderr
+		// anymore. With Logs set the same bytes are ALSO teed line-wise
+		// into the log sink (`carlos logs`); teeStd owns the WaitDelay
+		// that piping entails.
+		b.teeStd(cmd, rt)
 		return cmd
 	})
 	if err != nil {
@@ -505,6 +549,14 @@ func (b *ExecBackend) Start(ctx context.Context, rt registry.Route) (Proc, strin
 	}
 	go func() {
 		p.err = cmd.Wait()
+		// The member-facing record of the exit: a crash shows an "exited"
+		// line with no "stopping" line before it — that pairing, not the
+		// exit code alone, is what tells a member crash from lifecycle.
+		if p.err != nil {
+			emitEvent(b.Logs, rt, "warn", "instance exited: "+redactPaths(p.err.Error()))
+		} else {
+			emitEvent(b.Logs, rt, "info", "instance exited (exit 0)")
+		}
 		// Last exiter wins: rmdir refuses while the sidecar (same host
 		// cgroup) is still alive, and that failure is tolerated.
 		b.Cgroups.CleanupHost(host)
@@ -668,10 +720,9 @@ func (b *ExecBackend) StartSidecar(_ context.Context, rt registry.Route) (Proc, 
 		cmd := exec.Command(b.liveLink(rt.Host), "sidecar", "run")
 		cmd.Env = childEnv(fileEnv)
 		// Like the instance child: logs through the agent's own streams
-		// (journald under systemd) — no per-host unit owns a log stream
-		// anymore.
-		cmd.Stdout = os.Stdout
-		cmd.Stderr = os.Stderr
+		// (journald under systemd), teed into the log sink when armed — a
+		// sidecar's output is the app's output.
+		b.teeStd(cmd, rt)
 		return cmd
 	})
 	if err != nil {

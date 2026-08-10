@@ -22,6 +22,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/carlosframework/platform/internal/applog"
 	"github.com/carlosframework/platform/internal/domains"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/release"
@@ -320,6 +321,7 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	s.mux.HandleFunc("GET /a/{sqid}/apps/{app}", s.handleApp)
 	s.mux.HandleFunc("GET /a/{sqid}/apps/{app}/releases", s.handleAppReleases)
 	s.mux.HandleFunc("GET /a/{sqid}/apps/{app}/instances", s.handleAppInstances)
+	s.mux.HandleFunc("GET /a/{sqid}/apps/{app}/logs", s.handleAppLogs)
 	s.mux.HandleFunc("GET /a/{sqid}/apps/{app}/activity", s.handleAppActivity)
 	s.mux.HandleFunc("GET /a/{sqid}/apps/{app}/settings", s.handleAppSettings)
 	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/promote", s.handlePromote)
@@ -522,6 +524,15 @@ type page struct {
 
 	// App Instances: the one table — routes joined with their readings.
 	InstanceRows []InstanceRow
+
+	// App Logs (apilogs.go's sibling page): the merged timeline plus the
+	// filter state the form re-renders with. Empty LogRows with LogsErr ""
+	// is the normal nothing-logged-yet state, never an error.
+	LogRows      []applog.Record
+	LogStream    string
+	LogSince     string
+	LogTruncated bool
+	LogsErr      string
 
 	// Action confirm interstitial (confirm.go): what is about to happen,
 	// carried fields and all. Nil everywhere except the confirm page.
@@ -1601,6 +1612,49 @@ func (s *Server) handleAppInstances(w http.ResponseWriter, r *http.Request) {
 		p.AttachCmd, p.AttachEnable = s.attachHint(r.Context(), acct.Sqid, p.AppName, "stable")
 	}
 	s.render(w, http.StatusOK, "app_instances", p)
+}
+
+// appLogsPageCap bounds the Logs tab to what a page can usefully show; the
+// CLI (`carlos logs`) is the door for more, and the page says so.
+const appLogsPageCap = 200
+
+// handleAppLogs renders the app's merged log timeline — the same window the
+// CLI reads (apilogs.go), tailed to the newest appLogsPageCap records, with
+// stream and window filters as plain GET params so a view is a URL.
+func (s *Server) handleAppLogs(w http.ResponseWriter, r *http.Request) {
+	p, acct, ok := s.appPage(w, r, "logs")
+	if !ok {
+		return
+	}
+	q := r.URL.Query()
+	p.LogStream = q.Get("stream")
+	if p.LogStream != "" && !applog.ValidStream(p.LogStream) {
+		p.LogStream = ""
+	}
+	p.LogSince = q.Get("since")
+	if _, err := time.ParseDuration(p.LogSince); err != nil {
+		p.LogSince = "1h"
+	}
+	f := applog.Filter{Stream: p.LogStream}
+	d, _ := time.ParseDuration(p.LogSince)
+	f.Since = time.Now().Add(-d)
+
+	if s.cfg.Releases != nil {
+		ctx, cancel := context.WithTimeout(r.Context(), instanceStoreTimeout)
+		defer cancel()
+		recs, trimmed, err := applog.ReadWindow(ctx, s.cfg.Releases, acct.Sqid, p.AppName, f, logsCollectCap)
+		if err != nil {
+			log.Printf("console: app logs %s/%s: %v", acct.Sqid, p.AppName, err)
+			p.LogsErr = "The logs could not be read just now — try again in a moment."
+		}
+		p.LogTruncated = trimmed
+		if len(recs) > appLogsPageCap {
+			recs = recs[len(recs)-appLogsPageCap:]
+			p.LogTruncated = true
+		}
+		p.LogRows = recs
+	}
+	s.render(w, http.StatusOK, "app_logs", p)
 }
 
 // handleAppActivity is the console's own audit trail for this app.

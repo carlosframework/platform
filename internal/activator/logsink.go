@@ -1,0 +1,72 @@
+// The activator's half of `carlos logs` (spec 2026-08-10-carlos-logs-design
+// §5): the seam the agent injects its applog sink through, and the
+// member-safe rendering of wake failures. The reason a wake failed is the
+// whole diagnosis a member gets for a 503 (#131), and it is composed HERE,
+// at the emit site — never relayed from the journal, and never carrying box
+// filesystem layout.
+package activator
+
+import (
+	"regexp"
+	"strings"
+
+	"github.com/carlosframework/platform/internal/registry"
+	"github.com/carlosframework/platform/internal/release"
+)
+
+// EventSink is where the activator publishes member-visible log lines.
+// applog.Sink satisfies it; the interface lives here so this package
+// depends on the contract, not the buffer. Nil disables everything —
+// tests and non-shipping deployments change nothing.
+type EventSink interface {
+	// App records one line of the app's own output.
+	App(acct, app, host, line string)
+	// Event records one platform event with member-safe text.
+	Event(acct, app, host, level, msg string)
+}
+
+// emitEvent publishes one platform event for rt's app, tolerating a nil
+// sink. level is an applog.Level* value ("info"/"warn"/"error" — string
+// here to keep the dependency one-way).
+func emitEvent(sink EventSink, rt registry.Route, level, msg string) {
+	if sink == nil {
+		return
+	}
+	sink.Event(release.RouteAccount(rt), rt.App, rt.Host, level, msg)
+}
+
+// absPathToken matches an absolute-path token: box filesystem layout,
+// which a member-safe message must not carry (#131). Replacement keeps the
+// base name — "…/lpay.bde.oncarlos.com.sock" still tells the member WHICH
+// socket without telling them where the box keeps it.
+var absPathToken = regexp.MustCompile(`(^|[\s"(=])(/[\w@.\-/]+)`)
+
+// memberSafeWakeReason renders a wake error for the member-facing platform
+// stream. Known failure shapes get a diagnosis in the member's terms; the
+// rest pass through with absolute paths reduced to base names. The error
+// text itself originates in our own code (backends, materialize, lease) —
+// this is a rendering pass, not a secrecy boundary.
+func memberSafeWakeReason(err error) string {
+	s := err.Error()
+	switch {
+	case strings.Contains(s, "address already in use"):
+		// The stale-socket wake trap (#129): every later wake fails until
+		// the leftover socket goes away. Say that, not the bind syscall.
+		return "wake failed: instance socket already in use — a previous run's socket was left behind (this wake will keep failing until the platform clears it)"
+	case strings.Contains(s, "no adoptable head"):
+		return "wake failed: nothing is promoted for this instance's channel (or the head is still bake-held) — promote a build, or check `carlos channels`"
+	}
+	return "wake failed: " + redactPaths(s)
+}
+
+// redactPaths reduces absolute-path tokens to their base names.
+func redactPaths(s string) string {
+	return absPathToken.ReplaceAllStringFunc(s, func(m string) string {
+		i := strings.Index(m, "/")
+		prefix, path := m[:i], m[i:]
+		if j := strings.LastIndexByte(path, '/'); j >= 0 && j+1 < len(path) {
+			return prefix + path[j+1:]
+		}
+		return prefix + path
+	})
+}
