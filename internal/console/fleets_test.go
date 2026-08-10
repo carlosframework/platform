@@ -982,7 +982,7 @@ func TestFleetPageTagsChipsRender(t *testing.T) {
 	if st != http.StatusOK {
 		t.Fatalf("GET /fleets/acme = %d, want 200:\n%s", st, body)
 	}
-	for _, want := range []string{`<span class="chip">office</span>`, `<span class="chip">free</span>`} {
+	for _, want := range []string{`<span class="chip chip-env">office</span>`, `<span class="chip chip-env">free</span>`} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("tagged box missing chip %q in:\n%s", want, body)
 		}
@@ -1005,7 +1005,7 @@ func TestFleetPageTagsChipsRender(t *testing.T) {
 	if memberStatus != http.StatusOK {
 		t.Fatalf("member GET /fleets/acme = %d, want 200:\n%s", memberStatus, memberBody)
 	}
-	for _, want := range []string{`<span class="chip">office</span>`, `<span class="chip">free</span>`} {
+	for _, want := range []string{`<span class="chip chip-env">office</span>`, `<span class="chip chip-env">free</span>`} {
 		if !strings.Contains(memberBody, want) {
 			t.Fatalf("member view missing chip %q in:\n%s", want, memberBody)
 		}
@@ -1053,7 +1053,7 @@ func TestFleetPageTagBoxOwnerUpdatesAndRedirects(t *testing.T) {
 	if !strings.Contains(body, "Tagged acme/pi-1.") {
 		t.Fatalf("no tag flash after redirect:\n%s", body)
 	}
-	if !strings.Contains(body, `<span class="chip">office</span>`) {
+	if !strings.Contains(body, `<span class="chip chip-env">office</span>`) {
 		t.Fatalf("new tags did not render as chips after the redirect:\n%s", body)
 	}
 }

@@ -31,7 +31,7 @@
   <tr>
     <td>{{.Label}}</td>
     <td>{{.Status}}</td>
-    <td>{{range .Tags}}<span class="chip">{{.}}</span> {{end}}{{if not .Tags}}—{{end}}</td>
+    <td>{{range .Tags}}<span class="chip chip-env">{{.}}</span> {{end}}{{if not .Tags}}—{{end}}</td>
     {{if .Reachable}}
     <td>{{emptyOrDash .Tunnel}}</td>
     <td>{{if .Metrics}}{{bytesOrDash .Metrics.MemAvailBytes}} / {{bytesOrDash .Metrics.MemTotalBytes}}{{else}}—{{end}}</td>
