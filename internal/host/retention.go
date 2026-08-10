@@ -31,10 +31,10 @@ func retentionPass(ctx context.Context, store release.Store, pub ed25519.PublicK
 	type appKey struct{ acct, app string }
 	pins := map[appKey]map[string]bool{}
 	for _, rt := range routes {
-		if rt.Account == "" || rt.App == "" {
+		if rt.App == "" {
 			continue
 		}
-		k := appKey{rt.Account, rt.App}
+		k := appKey{release.RouteAccount(rt), rt.App}
 		if pins[k] == nil {
 			pins[k] = map[string]bool{}
 		}
