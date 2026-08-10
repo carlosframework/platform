@@ -1232,6 +1232,79 @@ func TestReconcileRemovesAdoptedRouteWhenRecordGoes(t *testing.T) {
 	}
 }
 
+// A dry-run pass reports what it would do and writes nothing — the backfill
+// mitigation (design §4.3): a production route is adopted only after someone
+// has read what adopting it would mean, because adoption is what grants the
+// removal phase authority over that row. This exercises all four write
+// shapes in the same pass — mint (acme.go.tito.io has no existing route),
+// adopt (a hand-added route matching a record's shape but on the wrong
+// channel), converge (an already-provisioned route whose channel,
+// environment, hibernate and seed all disagree with its record), and remove
+// (a provisioned route whose record is gone) — because a test that only
+// covers minting would pass while a removal wrote through.
+func TestReconcileDryRunWritesNothing(t *testing.T) {
+	s, sqid := setup(t)
+
+	// Mint: no existing route for this host.
+	if err := CreateRecord(ctx, s, acmeRecord(sqid)); err != nil {
+		t.Fatal(err)
+	}
+
+	// Adopt: a hand-added route matching the record's shape, on a
+	// different channel — adoption would converge it in the same pass.
+	adoptRec := Record{Schema: 1, Host: "adopt.go.tito.io", Slug: "adopt", App: "tito",
+		Account: sqid, Pool: "tito", Region: "ie", Channel: "edge", CreatedAt: time.Now()}
+	if err := CreateRecord(ctx, s, adoptRec); err != nil {
+		t.Fatal(err)
+	}
+	adoptable := registry.Route{
+		Host: "adopt.go.tito.io", Slug: "adopt", Kind: "instance",
+		Socket: "/run/carlos/adopt.go.tito.io.sock", DBPath: "/data/adopt.go.tito.io.db",
+		App: "tito", Account: sqid, Pool: "tito", Region: "ie",
+		Channel: "stable", Hibernate: true, Status: "ready",
+	}
+
+	// Converge: already provisioned (this pass or an earlier one owns it),
+	// but channel, environment, hibernate and seed all disagree.
+	onHibernate := true
+	ownedRec := Record{Schema: 1, Host: "owned.go.tito.io", Slug: "owned", App: "tito",
+		Account: sqid, Pool: "tito", Region: "ie", Channel: "edge", Environment: "staging",
+		Hibernate: &onHibernate, CreatedAt: time.Now()}
+	if err := CreateRecord(ctx, s, ownedRec); err != nil {
+		t.Fatal(err)
+	}
+	owned := registry.Route{
+		Host: "owned.go.tito.io", Slug: "owned", Kind: "instance",
+		Socket: "/run/carlos/owned.go.tito.io.sock", DBPath: "/data/owned.go.tito.io.db",
+		App: "tito", Account: sqid, Pool: "tito", Region: "ie",
+		Channel: "stable", Provisioned: true, Status: "ready",
+	}
+
+	// Remove: provisioned, in scope, and its record is gone.
+	retired := registry.Route{Host: "gone.go.tito.io", Kind: "instance", App: "tito", Account: sqid,
+		Pool: "tito", Region: "ie", Status: "ready", Provisioned: true}
+
+	reg := regWith(t, adoptable, owned, retired)
+	before, err := reg.List()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := ReconcileConfig{Region: "ie", Pools: []string{"tito"}, DataDir: "/data", DryRun: true}
+	if err := Reconcile(ctx, s, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+	after, err := reg.List()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(before, after) {
+		t.Errorf("dry-run wrote to the registry:\nbefore %+v\nafter  %+v", before, after)
+	}
+	if rt, err := reg.Get("acme.go.tito.io"); err != nil || rt != nil {
+		t.Errorf("dry-run minted a route: %+v %v", rt, err)
+	}
+}
+
 // The other side of that coin, and the one that matters more: a route no
 // record ever described is never removed, no matter how many passes run.
 // Adoption is the ONLY way this pass acquires removal authority, and this
