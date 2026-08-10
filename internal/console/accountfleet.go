@@ -205,3 +205,19 @@ func (s *Server) handleAccountFleetTab(w http.ResponseWriter, r *http.Request) {
 	}
 	s.render(w, http.StatusOK, "account_fleet", p)
 }
+
+// handleFleetBYO serves GET /a/{sqid}/fleet/byo: the "how to add and harden
+// a box" page the Fleet tab's button links to. It is static, per-deployment
+// content — the account only personalizes the eyebrow and header, same as
+// every other account page — so the handler is handleAccountFleetTab minus
+// the shared-fleet/own-fleets assembly: gate, page scaffold, render.
+func (s *Server) handleFleetBYO(w http.ResponseWriter, r *http.Request) {
+	addr, raw, acct, role, ok := s.account(w, r)
+	if !ok {
+		return
+	}
+	p := s.accountPage(w, r, addr, raw, acct, role)
+	p.Title = "Bring your own fleet"
+	p.ActiveNav = "fleet"
+	s.render(w, http.StatusOK, "fleet_byo", p)
+}

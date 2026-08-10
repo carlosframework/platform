@@ -341,6 +341,26 @@ func TestAccountFleetEmptyStatesAreClaimsOnlyWhenEarned(t *testing.T) {
 	}
 }
 
+// TestFleetBYOPageMemberReadable: the BYO instructions page is member-
+// readable, the same gate as the Fleet tab itself — a member deciding
+// whether to bring a box needs to read the recipe as much as the owner
+// does. It must carry the exact commands and env var an operator will
+// actually type/set, and the Hardening section the checklist lives under.
+func TestFleetBYOPageMemberReadable(t *testing.T) {
+	fx := newConsoleFixture(t)
+	c := signInPaul(t, fx)
+
+	st, _, body := get(t, c, fx.u("/fleet/byo"))
+	if st != http.StatusOK {
+		t.Fatalf("GET /fleet/byo = %d, want 200:\n%s", st, body)
+	}
+	for _, want := range []string{"carlos fleets create", "CARLOS_TUNNEL_NAME", "Hardening"} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("BYO page missing %q in:\n%s", want, body)
+		}
+	}
+}
+
 // TestAccountFleetDegradesOnStoreFailure: a bucket having a moment must cost
 // the shared card, never the page — the fleets index is registry-side and
 // keeps rendering, with a flash that says which half is unknown.
