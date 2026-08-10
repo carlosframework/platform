@@ -8,6 +8,12 @@ OS: 64-bit Raspberry Pi OS Lite — MANDATORY. Hosts pick release artifacts
 by GOOS-GOARCH; this Pi resolves linux-arm64, the same artifact the
 Graviton fleet runs. 32-bit resolves nothing.
 
+Fleet boxes are now first-class in the console: the account Fleet tab
+(`/a/{sqid}/fleet`) lists registered fleets and their boxes (with tags), and
+`/a/{sqid}/fleet/byo` is the canonical box-add + hardening instructions —
+prefer it over hand-assembling the steps below when walking someone else
+through joining a box.
+
 Follow infra/remote-host.md with these dev-platform values:
 
 - Tofu: the customer root lives in `paulca/pi-fleet` (private), consuming

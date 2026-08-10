@@ -2,7 +2,8 @@
 
 **Date:** 2026-08-10
 **Status:** Draft — designed autonomously from Paul's 2026-08-10 brief; decisions
-flagged **[Paul]** need his eyes before this is treated as approved.
+flagged **[Paul]** need his eyes before this is treated as approved. D1-D8 are
+implemented on branch `worktree-fleets-v2`, pending Paul's review.
 **Depends on:** `2026-08-05-customer-fleets-design.md` (v1, PR #63 — this work
 stacks on branch `worktree-customer-fleets` and merges after it).
 **Related issues:** #73 (fleet API surface), #123/#130 (route records, PR #137).
@@ -78,7 +79,9 @@ account: count with `Region == ""` vs per-fleet).
 ALTER TABLE fleet_boxes ADD COLUMN tags TEXT NOT NULL DEFAULT '';
 ```
 
-Comma-separated, each tag `^[a-z0-9-]{1,24}$`, max 8 tags. Rows written
+Comma-separated, each tag `^[a-z0-9]([a-z0-9-]{0,22}[a-z0-9])?$` — lowercase
+`[a-z0-9-]`, 1-24 chars, hyphens interior only (leading/trailing hyphen
+rejected; Task 1 review ruling) — max 8 tags. Rows written
 before the change parse unchanged (empty = untagged). `rev` bumps on tag
 writes so the fingerprint/edge poll sees them (display-only today, but the
 column must not be invisible to convergence when placement filters arrive).
