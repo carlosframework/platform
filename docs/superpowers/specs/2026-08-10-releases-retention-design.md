@@ -136,6 +136,15 @@ before it is ever turned into a delete key.
 - **Enforcement scope is hosted-apps-only per box** (§6). An app with
   routes on no box never prunes; nothing is at stake there and
   trash→purge owns end of life.
+- **Multi-box shared-bucket deployments have a pin blind spot.** Box A's
+  `alsoProtected` set is its own registry only — it cannot see box B's
+  pins, so a version box B has adopted or is rolling back to could, in
+  principle, be pruned by box A. Bounded today because a running
+  process's binary is staged locally (a prune of the bucket object does
+  not touch what is already on disk) and because channel pointer
+  `Version` + `History` are protected bucket-side regardless of which box
+  reads them; also because today's deployments are one box per bucket.
+  Revisit before a second box shares a bucket.
 
 ## 6. Box enforcement leg
 
