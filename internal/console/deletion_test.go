@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/carlosframework/platform/internal/appconfig"
 	"github.com/carlosframework/platform/internal/domains"
 	"github.com/carlosframework/platform/internal/objstore"
 	"github.com/carlosframework/platform/internal/release"
@@ -498,9 +499,44 @@ func seedStore(t *testing.T, fx *consoleFixture, fake *objstore.MemProvisioner, 
 	if !crashed {
 		rec.Provisioned = &objstore.Provisioned{Bucket: bucket, Region: "eu-west-1", IAMUser: user,
 			UserARN: arn, KeyID: keyID, At: now}
+		// The delivered half: the coordinates a grant writes into the app's
+		// config. Teardown unsets these, so their presence is what "nothing was
+		// destroyed" means on the config side, and their absence is half of what
+		// a completed teardown means.
+		bucketName, regionName, _, _, _ := objstore.EnvNames(objstore.DefaultEnvPrefix)
+		if _, err := appconfig.Apply(ctx, fx.rel, fx.sqid, app, map[string]appconfig.Var{
+			bucketName: {Kind: "env", Value: bucket},
+			regionName: {Kind: "env", Value: "eu-west-1"},
+		}, nil); err != nil {
+			t.Fatal(err)
+		}
 	}
 	putRecord(t, fx, app, rec)
 	return bucket
+}
+
+// storeVarsDelivered reports whether the app's config still holds the store
+// coordinates seedStore delivered.
+func storeVarsDelivered(t *testing.T, fx *consoleFixture, app string) bool {
+	t.Helper()
+	bucketName, _, _, _, _ := objstore.EnvNames(objstore.DefaultEnvPrefix)
+	_, ok := appVars(t, fx, app)[bucketName]
+	return ok
+}
+
+// noStoreDestroyAudit asserts nothing claimed to have destroyed a store — the
+// trail a refusal that ran too late would leave.
+func noStoreDestroyAudit(t *testing.T, fx *consoleFixture, app string) {
+	t.Helper()
+	events, err := fx.st.Events(OpsAccountID, app, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range events {
+		if e.Action == "store-destroy" {
+			t.Fatalf("a refused purge audited a store teardown: %+v", e)
+		}
+	}
 }
 
 // estateStanding asserts the backend still holds everything seedStore built —
@@ -608,6 +644,82 @@ func TestPurgeTearsDownACrashedGrant(t *testing.T) {
 		t.Fatalf("the deployment bucket still holds %v", keys)
 	}
 	auditedBy(t, fx, "kass", "store-destroy", "paul@keymail.dev", "carlos-bab-kass")
+}
+
+// The production flag outranks deletion all the way down — and that promise is
+// only kept if it is checked BEFORE the store comes down. A refusal that
+// arrives after the teardown has already destroyed a LIVE app's bucket, its
+// credentials and the variables its hosts are running on, and purge announces
+// nothing, so those hosts would keep serving dead credentials until the hourly
+// floor.
+func TestPurgeRefusesAProductionAppBeforeTouchingItsStore(t *testing.T) {
+	fx := newConsoleFixture(t)
+	ctx := context.Background()
+	// Flagged BEFORE the trash, bucket-direct — the state only a flag set after
+	// the fact can reach, which is exactly the one this ordering protects.
+	if err := release.SetProduction(ctx, fx.rel, fx.priv, release.OpsAccount, "kass", true, "test"); err != nil {
+		t.Fatal(err)
+	}
+	c := newBrowser(t)
+	signUp(t, fx, c, "code-purge-prod-store")
+	trashKass(t, fx, "paul@keymail.dev", time.Now())
+	csrf := sessionToken(t, fx, c)
+	fake := armStoreBackend(t, fx)
+	bucket := seedStore(t, fx, fake, "kass", false)
+
+	status, loc, body := postGated(t, fx, c, fx.u("/trash/delete"),
+		url.Values{"csrf": {csrf}, "app": {"kass"}, "confirm": {"kass"}})
+	if status != http.StatusSeeOther {
+		t.Fatalf("purge of a production app with a store = %d:\n%s", status, body)
+	}
+	estateStanding(t, fx, fake, "kass", bucket, "a purge refused for production")
+	if rec := storedRecord(t, fx, "kass"); rec == nil || rec.Provisioned == nil {
+		t.Fatalf("the store record was destroyed by a refused purge: %+v", rec)
+	}
+	if !storeVarsDelivered(t, fx, "kass") {
+		t.Fatal("the delivered store variables were unset by a refused purge")
+	}
+	noStoreDestroyAudit(t, fx, "kass")
+	if has, err := fx.st.HasTrashedAppIn(OpsAccountID, "kass"); err != nil || !has {
+		t.Fatalf("HasTrashedAppIn = %v %v, want the row still trashed", has, err)
+	}
+	if _, _, page := get(t, c, fx.ts.URL+loc); !strings.Contains(page, "the off-switch on the app page") {
+		t.Fatalf("the refusal does not name the off-switch:\n%s", page)
+	}
+}
+
+// "A restore that landed while this form sat open wins" — handlePurgeApp's own
+// promise, which is worth nothing if the store is already gone by the time the
+// marker is re-read. The app here is LIVE again: destroying its store would be
+// destroying a running app's data.
+func TestPurgeRefusesARestoredAppBeforeTouchingItsStore(t *testing.T) {
+	fx, c, csrf := trashPageFixture(t)
+	fake := armStoreBackend(t, fx)
+	bucket := seedStore(t, fx, fake, "kass", false)
+	// The restore lands while the "Delete now" form sits open.
+	if err := release.RestoreApp(context.Background(), fx.rel, fx.sqid, "kass"); err != nil {
+		t.Fatal(err)
+	}
+
+	status, loc, body := postGated(t, fx, c, fx.u("/trash/delete"),
+		url.Values{"csrf": {csrf}, "app": {"kass"}, "confirm": {"kass"}})
+	if status != http.StatusSeeOther {
+		t.Fatalf("purge of a restored app with a store = %d:\n%s", status, body)
+	}
+	estateStanding(t, fx, fake, "kass", bucket, "a purge refused for a restore")
+	if rec := storedRecord(t, fx, "kass"); rec == nil || rec.Provisioned == nil {
+		t.Fatalf("the store record was destroyed by a refused purge: %+v", rec)
+	}
+	if !storeVarsDelivered(t, fx, "kass") {
+		t.Fatal("the delivered store variables were unset by a refused purge")
+	}
+	noStoreDestroyAudit(t, fx, "kass")
+	if len(appKeys(t, fx, "kass")) == 0 {
+		t.Fatal("the restored app's deployment objects were swept")
+	}
+	if _, _, page := get(t, c, fx.ts.URL+loc); !strings.Contains(page, "not in the trash") {
+		t.Fatalf("the refusal does not say the app is out of the trash:\n%s", page)
+	}
 }
 
 // purgeAdvice must be honest in BOTH directions: the guard wraps

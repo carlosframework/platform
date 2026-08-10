@@ -472,7 +472,12 @@ func (s *Server) handleStoreDestroy(w http.ResponseWriter, r *http.Request) {
 		fail("No deployment bucket on this host, so this console cannot read the store record — nothing was destroyed.")
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), storeTimeout)
+	// storeTeardownTimeout, not storeTimeout: the walk below is many round trips
+	// (EmptyBucket is paginated for exactly the bucket too big to clear in one
+	// call), and a 15s ceiling documented for a single round trip would cut a
+	// large store's teardown off mid-walk and report it as an unreachable
+	// backend.
+	ctx, cancel := context.WithTimeout(r.Context(), storeTeardownTimeout)
 	defer cancel()
 	rec, _, err := objstore.Get(ctx, s.cfg.Releases, acct.Sqid, app)
 	if err != nil {

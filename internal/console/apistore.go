@@ -342,6 +342,17 @@ const storeGrantTimeout = 60 * time.Second
 // grant but still well past the 15s a single object write gets.
 const storeRotateTimeout = 30 * time.Second
 
+// storeTeardownTimeout bounds a Teardown walk, wherever it is driven from (the
+// browser destroy door and the purge door, appsettings.go and ownership.go).
+// A grant's ceiling for a walk with a grant's shape and one step a grant does
+// not have: EmptyBucket is PAGINATED precisely because a real bucket does not
+// empty in one call, so a customer's store can be many round trips before the
+// bucket, the principal and the config write even begin. Under storeTimeout's
+// 15s — a ceiling documented for a SINGLE round trip — the deadline would land
+// mid-walk and be reported as a backend that could not be reached, which is
+// the wrong thing to tell someone whose store is simply large.
+const storeTeardownTimeout = 60 * time.Second
+
 // storeOperator reports whether this address may drive the grant door.
 //
 // EXACT MATCH ON THE CANONICAL FORM, never a fold. Every address entry point

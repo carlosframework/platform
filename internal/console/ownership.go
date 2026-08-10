@@ -319,6 +319,26 @@ func (s *Server) handlePurgeApp(w http.ResponseWriter, r *http.Request) {
 		fail("There is no deployment bucket on this host, so nothing can be deleted here.")
 		return
 	}
+	// PurgeApp's OWN preconditions, asked BEFORE anything is destroyed. The
+	// teardown below is irreversible and reaches outside the deployment bucket
+	// — a customer's objects, their IAM principal, the credentials their live
+	// hosts are holding — so it must not run in front of a purge that PurgeApp
+	// would then refuse: an app restored while this form sat open, a production
+	// flag set after trashing, an unreadable flag, a console with no release
+	// key. Without this, every one of those refusals would arrive AFTER the
+	// store was destroyed, on an app that is still alive and (purge deliberately
+	// not bumping the serial) whose boxes would keep serving dead credentials
+	// until the hourly floor.
+	//
+	// One list, not two: PurgeReady is the block PurgeApp itself runs, so the
+	// two cannot drift. PurgeApp re-runs it immediately before destroying
+	// anything, which keeps the residual race to the one round trip between
+	// here and there — the design's stated tolerance.
+	if err := release.PurgeReady(r.Context(), s.cfg.Releases, s.cfg.ReleasePub, acct.Sqid, app); err != nil {
+		log.Printf("console: purge preflight %s/%s: %v", acct.Sqid, app, err)
+		fail(purgeAdvice(err, app))
+		return
+	}
 	// A provisioned store is torn down BEFORE the prefix sweep — this door
 	// is the only purge path with backend authority (objstore spec §9;
 	// box-side auto-purge refuses via release.ErrStoreProvisioned). Failure
@@ -331,7 +351,12 @@ func (s *Server) handlePurgeApp(w http.ResponseWriter, r *http.Request) {
 			fail("“" + app + "” has a provisioned object store, and this console has no storage backend configured (CARLOS_STORE_BACKEND) — it cannot be deleted here until the store is torn down.")
 			return
 		}
-		if terr := objstore.Teardown(r.Context(), s.cfg.Releases, s.cfg.StoreProvisioner, acct.Sqid, app); terr != nil {
+		// The walk gets its own ceiling rather than the request's open-ended
+		// context: a teardown is many round trips (EmptyBucket is paginated),
+		// and it must not be able to hold this handler open indefinitely.
+		tctx, cancel := context.WithTimeout(r.Context(), storeTeardownTimeout)
+		defer cancel()
+		if terr := objstore.Teardown(tctx, s.cfg.Releases, s.cfg.StoreProvisioner, acct.Sqid, app); terr != nil {
 			log.Printf("console: purge store teardown %s/%s: %v", acct.Sqid, app, terr)
 			fail("Could not tear down “" + app + "”'s object store — nothing was deleted; try again.")
 			return
