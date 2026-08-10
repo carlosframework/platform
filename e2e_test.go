@@ -2822,6 +2822,78 @@ func TestRoutePlatformCanaryNeverLeavesCanary(t *testing.T) {
 	}
 }
 
+// Design §5: once a route is Provisioned, its Channel and Environment are
+// the instance record's. A write here lands and is reverted within seconds
+// of the next serial bump, silently — the same class of bug as #130,
+// arriving from the other side. The refusal names the record as the door,
+// and no flag overrides it: -allow-version-change answers "what would this
+// change", not "who owns this column".
+func TestRouteChannelRefusedOnProvisionedRoute(t *testing.T) {
+	f := newRouteTestFixture(t)
+	f.ship(release.OpsAccount, "site", "v1")
+	f.promote(release.OpsAccount, "site", "stable", "v1")
+	f.promote(release.OpsAccount, "site", "canary/preview", "v1")
+	f.addRoute(registry.Route{Host: "acme.go.tito.io", Kind: "instance", App: "site",
+		Channel: "canary/preview", Status: "ready", Provisioned: true})
+
+	out, err := f.run(f.fullEnv(), "route", "-registry", f.regPath,
+		"-host", "acme.go.tito.io", "-channel", "stable", "-allow-version-change")
+	if err == nil {
+		t.Fatalf("route -channel on a Provisioned route was accepted:\n%s", out)
+	}
+	if !strings.Contains(out, "record") {
+		t.Errorf("refusal does not name the instance record as the door:\n%s", out)
+	}
+	if got := f.channelOf("acme.go.tito.io"); got != "canary/preview" {
+		t.Fatalf("channel = %q, want it unwritten after the refusal", got)
+	}
+}
+
+func TestRouteEnvironmentRefusedOnProvisionedRoute(t *testing.T) {
+	f := newRouteTestFixture(t)
+	f.ship(release.OpsAccount, "site", "v1")
+	f.promote(release.OpsAccount, "site", "stable", "v1")
+	f.addRoute(registry.Route{Host: "acme.go.tito.io", Kind: "instance", App: "site",
+		Channel: "stable", Status: "ready", Provisioned: true})
+	f.saveEnvironment(release.OpsAccount, "site", "demo")
+
+	out, err := f.run(f.fullEnv(), "route", "-registry", f.regPath,
+		"-host", "acme.go.tito.io", "-environment", "demo")
+	if err == nil {
+		t.Fatalf("route -environment on a Provisioned route was accepted:\n%s", out)
+	}
+	if got := f.environmentOf("acme.go.tito.io"); got != "" {
+		t.Fatalf("environment = %q, want it unwritten after the refusal", got)
+	}
+	// Clearing is equally not this verb's to do — the refusal is on the ROW,
+	// not on one direction of travel, exactly as the Platform+Canary one is.
+	f.addRoute(registry.Route{Host: "bound.go.tito.io", Kind: "instance", App: "site",
+		Channel: "stable", Status: "ready", Provisioned: true, Environment: "demo"})
+	out, err = f.run(f.fullEnv(), "route", "-registry", f.regPath,
+		"-host", "bound.go.tito.io", "-environment", "-")
+	if err == nil {
+		t.Fatalf("clearing an environment on a Provisioned route was accepted:\n%s", out)
+	}
+}
+
+// The box-scoped axes are untouched: they name resources that exist on one
+// machine, the record does not own them, and an operator must still be able
+// to grant a port or stamp a unit on a provisioned route.
+func TestRouteBoxScopedAxesStillWorkOnProvisionedRoute(t *testing.T) {
+	f := newRouteTestFixture(t)
+	f.addRoute(registry.Route{Host: "acme.go.tito.io", Kind: "instance", App: "site",
+		Channel: "stable", Status: "ready", Provisioned: true, Addr: "127.0.0.1:8090"})
+
+	out, err := f.run(f.fullEnv(), "route", "-registry", f.regPath,
+		"-host", "acme.go.tito.io", "-unit", "console.service")
+	if err != nil {
+		t.Fatalf("route -unit on a Provisioned route was refused:\n%s", out)
+	}
+	if got := f.routeOf("acme.go.tito.io").Unit; got != "console.service" {
+		t.Errorf("unit = %q, want console.service", got)
+	}
+}
+
 // re-review NEW 1, the reachable gap: moving a Platform+Canary route BETWEEN
 // two canary channels (not off canary/* at all) was previously accepted,
 // because the round-1 guard only fired when the target left the canary/*
