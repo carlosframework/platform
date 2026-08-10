@@ -145,7 +145,7 @@ func TestAccountFleetSharedCardFromFleetJSON(t *testing.T) {
 	fx := newConsoleFixture(t)
 	seedSharedBoxes(t, fx, "UK · London", "EU · Ireland")
 
-	card, _, warn := fx.srv.assembleAccountFleet(context.Background(), fixtureAccount(fx))
+	card, _, _, warn := fx.srv.assembleAccountFleet(context.Background(), fixtureAccount(fx))
 	if warn != "" {
 		t.Fatalf("warn = %q, want none on a healthy read", warn)
 	}
@@ -184,7 +184,7 @@ func TestAccountFleetActiveFlipsWithPlacement(t *testing.T) {
 	}
 
 	acct := fixtureAccount(fx)
-	card, _, _ := fx.srv.assembleAccountFleet(context.Background(), acct)
+	card, _, _, _ := fx.srv.assembleAccountFleet(context.Background(), acct)
 	if !card.Active || card.PlatformApps != 1 {
 		t.Fatalf("unplaced route: Active=%v PlatformApps=%d, want true/1", card.Active, card.PlatformApps)
 	}
@@ -197,7 +197,7 @@ func TestAccountFleetActiveFlipsWithPlacement(t *testing.T) {
 		t.Fatalf("place = %d %v, want 200", st, body)
 	}
 
-	card, own, _ := fx.srv.assembleAccountFleet(context.Background(), acct)
+	card, own, _, _ := fx.srv.assembleAccountFleet(context.Background(), acct)
 	if card.Active || card.PlatformApps != 0 {
 		t.Fatalf("every route placed: Active=%v PlatformApps=%d, want false/0", card.Active, card.PlatformApps)
 	}
@@ -228,9 +228,12 @@ func TestAccountFleetListsOnlyOwnFleets(t *testing.T) {
 	}
 	writeFleetHeartbeat(t, fx, "acme", status.Box{GeneratedAt: time.Now(), Label: "pi-1"})
 
-	_, own, warn := fx.srv.assembleAccountFleet(context.Background(), fixtureAccount(fx))
+	_, own, ownKnown, warn := fx.srv.assembleAccountFleet(context.Background(), fixtureAccount(fx))
 	if warn != "" {
 		t.Fatalf("warn = %q, want none", warn)
+	}
+	if !ownKnown {
+		t.Fatalf("fleetsKnown = false on a healthy registry read")
 	}
 	if len(own) != 2 || own[0].Name != "acme" || own[1].Name != "beta" {
 		t.Fatalf("own fleets = %+v, want exactly acme and beta", own)
@@ -281,11 +284,12 @@ func TestAccountFleetDegradesWithoutSnapshot(t *testing.T) {
 	}
 }
 
-// TestAccountFleetUnreadableRegistryClaimsNothing: when the read that
-// decides "do your apps run on the shared fleet?" fails, the card must not
-// fall through to its zero value and announce "none of your apps run
-// here" — a positive claim about routes it never managed to look at. "Could
-// not check" and "checked, and no" are different sentences.
+// TestAccountFleetUnreadableRegistryClaimsNothing: one failed registry read
+// takes out BOTH registry-fed sections, and neither may fall through to its
+// zero value and make a positive claim from it — not the card ("none of your
+// apps run here", about routes it never looked at) and not the index ("no
+// fleets of your own yet", about a list it never got). "Could not check" and
+// "checked, and no" are different sentences in both places.
 func TestAccountFleetUnreadableRegistryClaimsNothing(t *testing.T) {
 	fx := newConsoleFixture(t)
 	seedSharedBoxes(t, fx, "EU · Ireland")
@@ -302,12 +306,38 @@ func TestAccountFleetUnreadableRegistryClaimsNothing(t *testing.T) {
 		strings.Contains(body, "Not used") {
 		t.Fatalf("an unread registry rendered as a positive \"not used\" verdict:\n%s", body)
 	}
-	if !strings.Contains(body, "could not be read just now") {
+	if !strings.Contains(body, "Whether your apps run here could not be read just now.") {
 		t.Fatalf("missing the honest unknown-placement state:\n%s", body)
+	}
+	if strings.Contains(body, "No fleets of your own yet") {
+		t.Fatalf("an unread registry rendered as a positive \"you have no fleets\" verdict:\n%s", body)
+	}
+	if !strings.Contains(body, "Your fleets could not be read just now.") {
+		t.Fatalf("missing the honest unknown-fleets state:\n%s", body)
 	}
 	// The half that DID read is still shown.
 	if !strings.Contains(body, "EU · Ireland") {
 		t.Fatalf("the shared card's own (successful) read went missing:\n%s", body)
+	}
+}
+
+// TestAccountFleetEmptyStatesAreClaimsOnlyWhenEarned is the positive half of
+// the test above: a HEALTHY registry that genuinely holds no fleets for this
+// account does get the flat "none" wording — the honest-unknown copy must not
+// have swallowed the ordinary empty state along with the lie.
+func TestAccountFleetEmptyStatesAreClaimsOnlyWhenEarned(t *testing.T) {
+	fx := newConsoleFixture(t)
+	c := signInPaul(t, fx)
+
+	st, _, body := get(t, c, fx.u("/fleet"))
+	if st != http.StatusOK {
+		t.Fatalf("GET /fleet = %d:\n%s", st, body)
+	}
+	if !strings.Contains(body, "No fleets of your own yet.") {
+		t.Fatalf("an account with no fleets and a healthy registry lost its empty state:\n%s", body)
+	}
+	if strings.Contains(body, "could not be read just now") {
+		t.Fatalf("a healthy read rendered as unknown:\n%s", body)
 	}
 }
 

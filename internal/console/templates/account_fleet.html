@@ -36,7 +36,8 @@
   {{end}}
 </table>
 </div>
-{{else}}<p class="small">No fleets of your own yet — the shared fleet runs everything.</p>{{end}}
+{{else if .FleetsKnown}}<p class="small">No fleets of your own yet.</p>
+{{else}}<p class="small">Your fleets could not be read just now.</p>{{end}}
 
 <h2>Bring your own fleet</h2>
 <p>Run your apps on hardware you own — an office box, a Raspberry Pi, your own cloud account.

@@ -72,9 +72,15 @@ type accountFleetCard struct {
 // fleet from status/fleet.json, and the account's own fleets from the
 // registry. warn carries the FIRST read that failed, for a flash banner —
 // every failure degrades its own section to empty and nothing else.
-func (s *Server) assembleAccountFleet(ctx context.Context, acct *Account) (*sharedFleetCard, []accountFleetCard, string) {
-	card := &sharedFleetCard{Title: "Shared fleet"}
-	var warn string
+//
+// fleetsKnown is the fleets index's twin of sharedFleetCard.PlacementKnown,
+// and exists for the identical reason: a nil slice is the SAME value for
+// "this account has no fleets" and "the read that would have listed them
+// failed", and the first of those is a positive claim ("No fleets of your
+// own yet") that a failed registry read has not earned. False means the
+// section renders "unknown", never "none".
+func (s *Server) assembleAccountFleet(ctx context.Context, acct *Account) (card *sharedFleetCard, fleets []accountFleetCard, fleetsKnown bool, warn string) {
+	card = &sharedFleetCard{Title: "Shared fleet"}
 
 	// A console with no deployment bucket configured has no aggregate to
 	// read at all — that is the empty card, not an error.
@@ -109,7 +115,7 @@ func (s *Server) assembleAccountFleet(ctx context.Context, acct *Account) (*shar
 		if warn == "" {
 			warn = "Could not reach the fleet registry."
 		}
-		return card, nil, warn
+		return card, nil, false, warn
 	}
 
 	// The placement split. A route whose Region parses as a fleet placement
@@ -143,23 +149,22 @@ func (s *Server) assembleAccountFleet(ctx context.Context, acct *Account) (*shar
 		card.PlacementKnown = true
 	}
 
-	fleets, err := reg.ListFleets()
+	rows, err := reg.ListFleets()
 	if err != nil {
 		log.Printf("console: account fleet %s: list fleets: %v", acct.Sqid, err)
 		if warn == "" {
 			warn = "Could not list your fleets."
 		}
-		return card, nil, warn
+		return card, nil, false, warn
 	}
-	var cards []accountFleetCard
-	for i := range fleets {
+	for i := range rows {
 		// Fleet names are one flat, cross-account namespace (fleets.go's
 		// package doc comment), so this filter is the ONLY thing standing
 		// between this index and another account's fleet names. &fleets[i]
 		// rather than a ranged copy's address: loadFleetPage takes a pointer,
 		// and one that outlived a loop variable would be a bug waiting for
 		// the day this function keeps it.
-		f := &fleets[i]
+		f := &rows[i]
 		if f.Account != acct.Sqid {
 			continue
 		}
@@ -175,9 +180,9 @@ func (s *Server) assembleAccountFleet(ctx context.Context, acct *Account) (*shar
 				c.Reachable++
 			}
 		}
-		cards = append(cards, c)
+		fleets = append(fleets, c)
 	}
-	return card, cards, warn
+	return card, fleets, true, warn
 }
 
 // handleAccountFleetTab serves GET /a/{sqid}/fleet. Membership in the
@@ -191,9 +196,10 @@ func (s *Server) handleAccountFleetTab(w http.ResponseWriter, r *http.Request) {
 	p := s.accountPage(w, r, addr, raw, acct, role)
 	p.Title = "Fleet"
 	p.ActiveNav = "fleet"
-	shared, own, warn := s.assembleAccountFleet(r.Context(), acct)
+	shared, own, ownKnown, warn := s.assembleAccountFleet(r.Context(), acct)
 	p.SharedFleet = shared
 	p.AccountFleets = own
+	p.FleetsKnown = ownKnown
 	if warn != "" && p.FlashErr == "" {
 		p.FlashErr = warn
 	}

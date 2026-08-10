@@ -548,8 +548,13 @@ type page struct {
 	// never the raw per-box snapshots) and an index of the account's own
 	// fleets. Set only by handleAccountFleetTab; every other page leaves
 	// SharedFleet nil and renders no such section.
+	// FleetsKnown says the AccountFleets read SUCCEEDED, so an empty slice
+	// may be rendered as "no fleets yet" rather than "unknown" — the twin of
+	// sharedFleetCard.PlacementKnown, and load-bearing for the same reason:
+	// nil is otherwise both answers at once.
 	SharedFleet   *sharedFleetCard
 	AccountFleets []accountFleetCard
+	FleetsKnown   bool
 	// RotatedLabel/RotatedToken are set only on the response to a rotate
 	// POST, to show the fresh bearer token exactly once — never stored,
 	// never re-derivable from a later view of this same page.
