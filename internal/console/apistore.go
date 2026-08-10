@@ -1,33 +1,41 @@
-// The CLI's object-storage API, member half (issue #55): `carlos store
-// create` declares that an app wants a bucket, and `carlos store status`
-// answers what became of that request. Both behind the same apiAccountApp
-// gate as ship/promote/config — an unknown account, an unknown app and
-// someone else's account are one byte-identical 404.
+// The CLI's object-storage API (issue #55): `carlos store create` declares
+// that an app wants a bucket, `carlos store status` answers what became of
+// that request, and grant/rotate/finish drive the walks that make it real.
+// Every door here sits behind the same apiAccountApp gate as
+// ship/promote/config — an unknown account, an unknown app and someone else's
+// account are one byte-identical 404.
 //
-// THE MEMBER HALF WRITES ONE BLOCK AND READS ALL THREE. A store record has
-// three authors (spec §4): the member DECLARES, a deployment operator GRANTS,
-// and the console's own walk records what it PROVISIONED. This file only ever
-// writes `declared` — nothing here creates a bucket, mints a key or spends a
-// cent, which is why declaring is a member action needing nothing but a
-// bearer token. The operator doors (Task 9) are a separate authority.
+// THREE AUTHORS, TWO AUTHORITIES. A store record has three blocks for three
+// actors (spec §4): the member DECLARES, a deployment operator GRANTS, and
+// the console's own walk records what it PROVISIONED. Declaring and rotating
+// are MEMBER verbs — they ask for, or cycle, an estate that costs the
+// deployment nothing new — and they need a bearer token and nothing else.
+// Granting is the one verb that spends money in the DEPLOYMENT's own cloud
+// account, so it needs an address on CARLOS_STORE_OPERATORS as well
+// (Config.StoreOperators). That check runs AFTER the member gate on purpose:
+// a 403 handed to a stranger would confirm which accounts and apps exist.
+// This is the deployment's first explicit operator-identity gate (spec §3).
 //
-// NOTHING SECRET CROSSES THIS DOOR, in either direction. The record holds
+// NOTHING SECRET CROSSES THESE DOORS, in either direction. The record holds
 // bucket names, an IAM user, and access key IDs; the secret half of a key
 // exists only sealed inside the app's config bundle and is never written to
 // the record at all (objstore.Record's doc comment). Key IDs are echoed
 // deliberately — `status` prints them so a member can tell which credential
 // their app is running on, and match it against a rotation.
 //
-// NO SERIAL BUMP on the write, unlike promote/config/restart: a declaration
-// changes nothing a box reads. Delivery happens later, through the app's
-// config bundle, and THAT write does the announcing (objstore.Grant).
+// THE SERIAL BUMPS EXACTLY WHERE CONFIG MOVED. Declaring changes nothing a
+// box reads, and neither does finishing a rotation (it deletes a key in the
+// backend and forgets it in the record); both are silent. Grant and rotate
+// write the app's config bundle, so both announce, and the fleet picks the new
+// credentials up in seconds instead of at the hourly floor.
 //
 // Spec: docs/superpowers/specs/2026-08-10-object-storage-primitive-design.md
-// §4, §7.
+// §3, §4, §5, §7, §8.
 package console
 
 import (
 	"context"
+	"crypto/ecdh"
 	"errors"
 	"fmt"
 	"log"
@@ -35,6 +43,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/carlosframework/platform/internal/appconfig"
 	"github.com/carlosframework/platform/internal/objstore"
 	"github.com/carlosframework/platform/internal/release"
 )
@@ -317,4 +326,339 @@ func (s *Server) handleAPIStoreGet(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, out)
+}
+
+// ---- the walk doors: grant, rotate, finish -----------------------------------
+
+// storeGrantTimeout bounds the grant walk. Longer than storeTimeout because a
+// grant is not one round trip: it creates a bucket, an IAM principal with an
+// inline policy, and a key, then writes config and the record. Bucket creation
+// alone can take seconds on a cold region, and a walk cut off mid-sequence
+// costs the operator a re-run they shouldn't need.
+const storeGrantTimeout = 60 * time.Second
+
+// storeRotateTimeout bounds rotate and finish. Both act on an estate that
+// already exists — delete, reap, mint, deliver — so they are shorter than a
+// grant but still well past the 15s a single object write gets.
+const storeRotateTimeout = 30 * time.Second
+
+// storeOperator reports whether this address may drive the grant door.
+//
+// Case-insensitive because the list is typed by a human into a unit file and
+// addresses are not case-sensitive; an operator whose keymail address renders
+// as Alice@… on one screen and alice@… on another must not silently lose the
+// authority. Empty list is fail-closed — the loop simply never matches — which
+// is the right direction for a gate on spending money.
+func (s *Server) storeOperator(addr string) bool {
+	for _, op := range s.cfg.StoreOperators {
+		if strings.EqualFold(strings.TrimSpace(op), addr) {
+			return true
+		}
+	}
+	return false
+}
+
+// storeWalkGates are the gates every store WALK door shares, after the caller
+// has resolved the member (and, for grant, checked the operator allowlist):
+// the write budget, a bucket to record into, and a backend to act on.
+//
+// The provisioner check is here rather than inside the walks because a
+// deployment with no object storage is a configuration fact, not a failure of
+// this request: the member's declaration still stands and the sentence names
+// the variable that would wire it up, which is the only thing the person
+// reading it can do about it.
+func (s *Server) storeWalkGates(w http.ResponseWriter, addr string) bool {
+	if !s.cli.write.allow(addr, time.Now()) {
+		jsonError(w, http.StatusTooManyRequests, "too many requests — wait a minute and try again")
+		return false
+	}
+	if s.cfg.Releases == nil {
+		storeNoBucket(w)
+		return false
+	}
+	if s.cfg.StoreProvisioner == nil {
+		jsonError(w, http.StatusServiceUnavailable,
+			"object storage is not configured for this deployment (CARLOS_STORE_BACKEND)")
+		return false
+	}
+	return true
+}
+
+// storeSealKey is the gate that says: no sealing key, no minting.
+//
+// A credential this console cannot seal is one it cannot DELIVER, and a key
+// minted without delivery is the worst state in the system — it exists in the
+// backend, it is billable, its secret died in this process, and only a reap
+// finds it again. So grant and rotate refuse before the first backend call
+// rather than after. Finish does not call this at all: it seals nothing.
+func (s *Server) storeSealKey(w http.ResponseWriter) (*ecdh.PublicKey, bool) {
+	if s.cfg.SecretsPub == "" {
+		jsonError(w, http.StatusServiceUnavailable,
+			"this console has no secrets key (CARLOS_SECRETS_PUBKEY) — it cannot deliver a store credential, so it will not mint one")
+		return nil, false
+	}
+	pub, err := appconfig.ParsePublicKey(s.cfg.SecretsPub, "CARLOS_SECRETS_PUBKEY")
+	if err != nil {
+		// Logged with the parse detail, answered without it: the caller cannot
+		// fix this console's configuration and the sentence they get is the one
+		// that tells the operator where to look.
+		log.Printf("console: api store seal key: %v", err)
+		jsonError(w, http.StatusServiceUnavailable,
+			"this console's secrets key (CARLOS_SECRETS_PUBKEY) cannot be read — it cannot deliver a store credential, so it will not mint one")
+		return nil, false
+	}
+	return pub, true
+}
+
+// storeBucketName is the bucket a record names, for an audit line: what was
+// provisioned if the walk got that far, otherwise what the grant chose.
+func storeBucketName(rec *objstore.Record) string {
+	switch {
+	case rec == nil:
+		return ""
+	case rec.Provisioned != nil:
+		return rec.Provisioned.Bucket
+	case rec.Grant != nil:
+		return rec.Grant.Bucket
+	}
+	return ""
+}
+
+// storeWalkReply is the shared tail of all three walk doors: render the same
+// answer shape the member doors give, from the record the walk just wrote.
+// A walk that succeeded and a reply that could not be rendered are different
+// events, and the sentence says so — the thing was done, go and look at it —
+// because telling someone their grant failed when it didn't is how a second
+// grant gets run over a live estate.
+func (s *Server) storeWalkReply(ctx context.Context, w http.ResponseWriter, acct *Account, app string, rec *objstore.Record) {
+	out, err := s.storeReply(ctx, acct, app, rec)
+	if err != nil {
+		log.Printf("console: api store reply %s/%s: %v", acct.Sqid, app, err)
+		jsonError(w, http.StatusBadGateway,
+			"the store changed, but its status could not be read — run `carlos store status`")
+		return
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+// handleAPIStoreGrant answers `carlos store grant`: provision the declared
+// store and deliver its credentials. THIS IS THE AUTHORITY DOOR — the one
+// request in the whole API that creates a bucket, mints an IAM key and starts
+// a bill in the deployment's own cloud account.
+//
+// The doors, in order, and why this order:
+//
+//	token           — cliUser's one 401, before any name is resolved.
+//	account+app 404 — apiAccountApp, FIRST and before the allowlist. An
+//	                  operator is not automatically a member: eve holding the
+//	                  operator role must still get the same 404 for an account
+//	                  she isn't in that a stranger gets, or this door becomes
+//	                  the one place in the API that confirms an account or an
+//	                  app exists. Spec §3 wants both — the operator allowlist
+//	                  AND account membership.
+//	allowlist       — 403, naming CARLOS_STORE_OPERATORS. Safe to speak here:
+//	                  the caller has already proved membership, so all they
+//	                  learn is what authority THEY lack.
+//	rate limit      — the shared write budget, keyed on the ADDRESS.
+//	Releases nil    — 503; the record and the delivered config are both bucket
+//	                  objects.
+//	backend nil     — 503, naming CARLOS_STORE_BACKEND: this deployment has no
+//	                  object storage at all, which is the one thing the member
+//	                  who declared could not see for themselves.
+//	seal key        — 503. Cannot seal → cannot deliver → MUST NOT MINT.
+//	bucket name     — 400 before any backend call. An adopt name is
+//	                  interpolated into the IAM policy's resource ARN, so an
+//	                  unchecked one is a scope nobody meant to grant. The walk
+//	                  validates it too (objstore.ValidBucketName, the same
+//	                  function) — this copy exists so the refusal is a clean
+//	                  400 with the name in it rather than a 502.
+//
+// IDEMPOTENT, because the walk is: re-running over a healthy store is a no-op
+// that mints nothing. A re-run over a DRIFTED one — a delivered variable
+// unset, a key gone from the backend — repairs it by reaping and re-minting,
+// which means the app's key CHANGES. That is the repair working as designed
+// (§5), and it is why the client sentence for a failed grant says "re-run to
+// resume" rather than promising nothing will move.
+func (s *Server) handleAPIStoreGrant(w http.ResponseWriter, r *http.Request) {
+	addr, acct, app, ok := s.apiAccountApp(w, r)
+	if !ok {
+		return
+	}
+	if !s.storeOperator(addr) {
+		jsonError(w, http.StatusForbidden,
+			"store grants need a deployment operator (CARLOS_STORE_OPERATORS)")
+		return
+	}
+	if !s.storeWalkGates(w, addr) {
+		return
+	}
+	pub, ok := s.storeSealKey(w)
+	if !ok {
+		return
+	}
+	// The body carries one optional field: a bucket to ADOPT instead of
+	// minting. `{}` is the ordinary request, as on the create door.
+	var req struct {
+		Bucket string `json:"bucket"`
+	}
+	if !readJSON(w, r, &req) {
+		return
+	}
+	bucket := strings.TrimSpace(req.Bucket)
+	if bucket != "" && !objstore.ValidBucketName(bucket) {
+		jsonError(w, http.StatusBadRequest,
+			fmt.Sprintf("invalid bucket name %q — want 3-63 characters of lowercase letters, digits, dots and hyphens, starting and ending alphanumeric", req.Bucket))
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), storeGrantTimeout)
+	defer cancel()
+	rec, err := objstore.Grant(ctx, s.cfg.Releases, s.cfg.StoreProvisioner, s.cfg.StoreDeployment,
+		pub, acct.Sqid, app, addr, bucket, time.Now())
+	switch {
+	case errors.Is(err, objstore.ErrNotDeclared):
+		// The operator's verb never invents the member's half: the env prefix
+		// is the member's choice and there is nothing to deliver into.
+		jsonError(w, http.StatusConflict,
+			"no store is declared for this app — run `carlos store create` first")
+		return
+	case err != nil:
+		// Logged, not returned: a backend error carries bucket names, ARNs,
+		// endpoints and request ids. The client sentence promises exactly what
+		// the walk's ordering guarantees — every resource this walk created is
+		// named by a record it wrote before creating it, so nothing is stranded
+		// where only a bill would find it — and the fix is to run the same verb
+		// again, which resumes from wherever it stopped.
+		log.Printf("console: api store grant %s/%s (bucket %q): %v", acct.Sqid, app, bucket, err)
+		jsonError(w, http.StatusBadGateway,
+			"could not provision the store — nothing unrecorded was left behind; re-run the grant to resume")
+		return
+	}
+	s.audit(acct, app, addr, "store-grant", "granted a store in bucket "+storeBucketName(rec)+" (cli)")
+	// The app's config bundle changed: boxes read config only when the serial
+	// moves, so without this the credentials sit in the bucket until the hourly
+	// pass and the app keeps failing to reach a store it has been given.
+	s.bumpSerial(ctx)
+	s.storeWalkReply(ctx, w, acct, app, rec)
+}
+
+// handleAPIStoreRotate answers `carlos store rotate`: mint a fresh key,
+// deliver it, and leave the OLD key live until an explicit finish.
+//
+// A MEMBER VERB, not an operator one (spec §8, and the route table in §10).
+// Rotation spends nothing new — it cycles a credential inside an estate an
+// operator already granted — and the person who needs it most is a member who
+// has just leaked a key at 2am. Making them find a deployment operator first
+// would make the safety verb the slow one. The gates are therefore create's,
+// plus the two 503s that any minting door owes: a backend to mint in and a key
+// to seal with.
+//
+// The overlap the walk leaves behind is the point: adoption swaps a symlink,
+// it does not restart processes, so at the instant new credentials land there
+// are still hosts and hibernating tenants holding the old pair. `pending_finish`
+// in the reply is how a member sees that window is open.
+func (s *Server) handleAPIStoreRotate(w http.ResponseWriter, r *http.Request) {
+	addr, acct, app, ok := s.apiAccountApp(w, r)
+	if !ok {
+		return
+	}
+	if !s.storeWalkGates(w, addr) {
+		return
+	}
+	pub, ok := s.storeSealKey(w)
+	if !ok {
+		return
+	}
+	// No body: a rotation has no arguments, and handleAPIRestart — the other
+	// verb whose whole request is "do the thing to this app" — reads none
+	// either, so a CLI can POST with nothing at all.
+	ctx, cancel := context.WithTimeout(r.Context(), storeRotateTimeout)
+	defer cancel()
+	rec, err := objstore.Rotate(ctx, s.cfg.Releases, s.cfg.StoreProvisioner, pub, acct.Sqid, app, time.Now())
+	switch {
+	case errors.Is(err, objstore.ErrNotProvisioned), errors.Is(err, objstore.ErrNotDeclared):
+		// Rotation edits an existing estate; it never creates one, because the
+		// coordinates it reseals come from the record and there is no
+		// defensible guess for them. The repair for this state is a grant.
+		jsonError(w, http.StatusConflict,
+			"no provisioned store to rotate — grant one first")
+		return
+	case errors.Is(err, release.ErrCASConflict):
+		// A concurrent write to the record. NOT a failed rotation: by the time
+		// the walk reaches its final Put it has already minted a key and
+		// delivered it into the app's config, so telling the caller nothing
+		// happened would send them looking for a key that is already live. The
+		// honest instruction is to run it again, which converges.
+		log.Printf("console: api store rotate %s/%s: %v", acct.Sqid, app, err)
+		jsonError(w, http.StatusConflict,
+			"another rotation is in progress — re-run to converge")
+		return
+	case err != nil:
+		log.Printf("console: api store rotate %s/%s: %v", acct.Sqid, app, err)
+		jsonError(w, http.StatusBadGateway,
+			"could not rotate the store credential — nothing unrecorded was left behind; re-run the rotation to resume")
+		return
+	}
+	key := ""
+	if rec.Provisioned != nil {
+		key = rec.Provisioned.KeyID
+	}
+	// Key ids are not secrets — `status` prints them — and the audit row is
+	// where a member later matches "which credential did we cut over to".
+	s.audit(acct, app, addr, "store-rotate", "rotated the store credential to key "+key+" (cli)")
+	s.bumpSerial(ctx)
+	s.storeWalkReply(ctx, w, acct, app, rec)
+}
+
+// handleAPIStoreRotateFinish answers `carlos store rotate -finish`: delete the
+// previous key and stop naming it. The member's explicit "nothing is using it
+// any more" — the one destructive step in the rotation state machine, which is
+// why it is a verb someone asks for rather than a timer.
+//
+// TWO DIFFERENCES from its siblings, both deliberate:
+//
+// It needs NO SEALING KEY. Finishing delivers nothing — the app has been
+// reading the current key since the rotation — so a console that has lost its
+// CARLOS_SECRETS_PUBKEY can still close a two-key window. Requiring the key
+// uniformly would be tidier and would strand exactly the deployment that most
+// needs to retire a credential.
+//
+// It does NOT bump the serial. No object a box reads changed: the delivered
+// config is untouched, and the record is console-side. Waking the fleet to
+// tell it a key it never held is gone would be pure noise.
+func (s *Server) handleAPIStoreRotateFinish(w http.ResponseWriter, r *http.Request) {
+	addr, acct, app, ok := s.apiAccountApp(w, r)
+	if !ok {
+		return
+	}
+	if !s.storeWalkGates(w, addr) {
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), storeRotateTimeout)
+	defer cancel()
+	rec, err := objstore.RotateFinish(ctx, s.cfg.Releases, s.cfg.StoreProvisioner, acct.Sqid, app)
+	switch {
+	case errors.Is(err, objstore.ErrNotProvisioned):
+		jsonError(w, http.StatusConflict,
+			"no provisioned store to rotate — grant one first")
+		return
+	case errors.Is(err, objstore.ErrNoPendingFinish):
+		// Refused rather than succeeding vacuously: a member who believes they
+		// just retired the old key, when an earlier finish already did, has a
+		// different picture of the estate than the estate does.
+		jsonError(w, http.StatusConflict, "no rotation is pending finish")
+		return
+	case err != nil:
+		log.Printf("console: api store rotate finish %s/%s: %v", acct.Sqid, app, err)
+		jsonError(w, http.StatusBadGateway,
+			"could not finish the rotation — the previous key may still be live; re-run to resume")
+		return
+	}
+	key := ""
+	if rec.Provisioned != nil {
+		key = rec.Provisioned.KeyID
+	}
+	s.audit(acct, app, addr, "store-rotate-finish",
+		"finished the rotation — the store now runs on key "+key+" alone (cli)")
+	// No bumpSerial: see the doc comment.
+	s.storeWalkReply(ctx, w, acct, app, rec)
 }
