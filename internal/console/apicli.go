@@ -151,7 +151,7 @@ func (s *Server) apiAccount(w http.ResponseWriter, r *http.Request) (string, *Ac
 //
 // The optional "place" field (2026-08-06 ruling: `carlos apps create -place
 // fleet/<f>`) is validated with the EXACT SAME two checks
-// handleAPIPlace applies to its target — grammar (registry.FleetPlacement)
+// placeAppTarget applies to its target — grammar (registry.FleetPlacement)
 // and that the fleet belongs to the CALLING account — before claimApp is
 // ever called, and with the same refusal: an unknown-or-foreign fleet is
 // the byte-identical 404 apiFleet gives everywhere else, never a 400 that
@@ -198,7 +198,7 @@ func (s *Server) handleAPICreateApp(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if f == nil || f.Account != acct.Sqid {
-			// Same byte-identical 404 apiFleet and handleAPIPlace's target
+			// Same byte-identical 404 apiFleet and placeAppTarget's target
 			// check both give an unknown-or-foreign fleet — see this
 			// handler's doc comment.
 			http.NotFound(w, r)

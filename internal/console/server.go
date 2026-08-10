@@ -1696,7 +1696,7 @@ func normalizeAppName(name string) string {
 //
 // placement is an ALREADY-VALIDATED "" or "fleet/<name>" string — the
 // caller (handleAPICreateApp) checks grammar and fleet ownership itself,
-// the same inline checks handleAPIPlace's target uses, BEFORE calling this,
+// the same inline checks placeAppTarget's target uses, BEFORE calling this,
 // so an invalid or foreign placement never reaches here at all and never
 // costs a claim attempt. handleNewApp (the browser door) has no placement
 // concept and always passes "".
