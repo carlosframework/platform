@@ -70,6 +70,51 @@ jobs:
           GOARCH: ${{ matrix.goarch }}
           CGO_ENABLED: "0"
 
+  minio-contract:
+    # Exercises internal/objstore's TestDeliveredContractMinio: the S3
+    # contract a member app actually gets from delivered grant env (static
+    # creds, path-style, us-east-1, checksum WhenRequired), against a real
+    # S3-compatible server plus a scoped user IAM never granted the second
+    # bucket. This is the only place in the gate that runs that test live —
+    # see internal/objstore/contract_test.go's doc comment.
+    name: minio contract
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: start minio
+        run: |
+          docker run -d --name minio -p 9000:9000 \
+            -e MINIO_ROOT_USER=root -e MINIO_ROOT_PASSWORD=rootsecret \
+            quay.io/minio/minio server /data
+          for i in $(seq 1 30); do curl -sf http://127.0.0.1:9000/minio/health/live && break; sleep 1; done
+      - name: mint scoped user
+        run: |
+          curl -sfL https://dl.min.io/client/mc/release/linux-amd64/mc -o mc && chmod +x mc
+          ./mc alias set local http://127.0.0.1:9000 root rootsecret
+          ./mc mb local/contract-bucket local/denied-bucket
+          cat > /tmp/policy.json <<'EOF'
+          {"Version": "2012-10-17", "Statement": [
+            {"Effect": "Allow", "Action": ["s3:ListBucket"], "Resource": ["arn:aws:s3:::contract-bucket"]},
+            {"Effect": "Allow", "Action": ["s3:GetObject", "s3:PutObject", "s3:DeleteObject"], "Resource": ["arn:aws:s3:::contract-bucket/*"]}
+          ]}
+          EOF
+          ./mc admin policy create local contract-only /tmp/policy.json
+          ./mc admin user add local scopeduser scopedsecret1
+          ./mc admin policy attach local contract-only --user scopeduser
+      - name: contract test
+        env:
+          CARLOS_MINIO_TEST: "1"
+          MINIO_ENDPOINT: http://127.0.0.1:9000
+          MINIO_SCOPED_KEY: scopeduser
+          MINIO_SCOPED_SECRET: scopedsecret1
+          MINIO_BUCKET: contract-bucket
+          MINIO_DENIED_BUCKET: denied-bucket
+        run: go test ./internal/objstore/ -run TestDeliveredContractMinio -count=1 -v
+
   gofmt:
     name: gofmt (changed files)
     runs-on: ubuntu-latest
