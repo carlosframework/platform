@@ -280,6 +280,12 @@ func (s *Server) registerCLIRoutes() {
 	s.mux.HandleFunc("GET /api/cli/apps/{account}/{app}/config", s.handleAPIConfigGet)
 	s.mux.HandleFunc("PUT /api/cli/apps/{account}/{app}/config", s.handleAPIConfigPut)
 	s.mux.HandleFunc("POST /api/cli/apps/{account}/{app}/config/sync", s.handleAPIConfigSync)
+	// The object-storage API, member half (apistore.go, issue #55) — declare
+	// a store and read what became of it. Beside the config routes on
+	// purpose: a store's credentials are DELIVERED as config, so these two
+	// doors are two halves of the same story for whoever reads this list.
+	s.mux.HandleFunc("POST /api/cli/apps/{account}/{app}/store", s.handleAPIStoreCreate)
+	s.mux.HandleFunc("GET /api/cli/apps/{account}/{app}/store", s.handleAPIStoreGet)
 }
 
 // clientIP is who the rate limiter counts against.
