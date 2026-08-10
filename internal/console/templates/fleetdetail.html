@@ -23,7 +23,7 @@
 <div class="tablewrap">
 <table>
   <tr>
-    <th>Label</th><th>Status</th><th>Tunnel</th>
+    <th>Label</th><th>Status</th><th>Tags</th><th>Tunnel</th>
     <th>Memory free</th><th>Load</th><th>Disk free</th><th>Release</th>
     {{if .IsOwner}}<th></th>{{end}}
   </tr>
@@ -31,6 +31,7 @@
   <tr>
     <td>{{.Label}}</td>
     <td>{{.Status}}</td>
+    <td>{{range .Tags}}<span class="chip">{{.}}</span> {{end}}{{if not .Tags}}—{{end}}</td>
     {{if .Reachable}}
     <td>{{emptyOrDash .Tunnel}}</td>
     <td>{{if .Metrics}}{{bytesOrDash .Metrics.MemAvailBytes}} / {{bytesOrDash .Metrics.MemTotalBytes}}{{else}}—{{end}}</td>
@@ -53,6 +54,12 @@
         <input type="hidden" name="csrf" value="{{$.CSRF}}">
         <input type="hidden" name="label" value="{{.Label}}">
         <button type="submit" class="linkish danger">Detach</button>
+      </form>
+      <form method="post" action="{{$.Base}}/fleets/{{$.FleetDetail.Name}}/tags">
+        <input type="hidden" name="csrf" value="{{$.CSRF}}">
+        <input type="hidden" name="label" value="{{.Label}}">
+        <input type="text" name="tags" value="{{join .Tags ","}}" size="14" placeholder="office,free">
+        <button type="submit" class="linkish">Tag</button>
       </form>
     </td>
     {{end}}

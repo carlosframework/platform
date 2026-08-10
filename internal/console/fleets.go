@@ -697,6 +697,10 @@ type fleetPageBox struct {
 	// never-joined box shows no numbers at all, ever (mirrors HostRows).
 	Tunnel  string
 	Metrics *status.BoxMetrics
+	// Tags is registry.FleetBox.Tags (2026-08-10, Task 3) split on "," — nil
+	// for an untagged box, never a slice holding one empty string, so the
+	// template's {{if not .Tags}} placeholder check is a plain nil test.
+	Tags []string
 }
 
 // fleetPagePlacedApp is one app placed on this fleet: its name and the
@@ -813,6 +817,9 @@ func (s *Server) loadFleetPage(ctx context.Context, reg *registry.Registry, acct
 	boxes = make([]fleetPageBox, 0, len(regBoxes))
 	for _, b := range regBoxes {
 		row := fleetPageBox{Label: b.Label, Status: b.Status}
+		if b.Tags != "" {
+			row.Tags = strings.Split(b.Tags, ",")
+		}
 		// Join key is the label, per the Task 6 identity ruling in this
 		// function's doc comment — an orphan heartbeat under some OTHER
 		// label (a box heartbeating under a hashed pseudonym) simply never
@@ -984,4 +991,54 @@ func (s *Server) handleFleetDetachBoxPage(w http.ResponseWriter, r *http.Request
 	}
 	s.audit(acct, fleet.Name, addr, "fleet-detach-box", "detached "+fleet.Name+"/"+label+" (console)")
 	back("ok", "Detached "+fleet.Name+"/"+label+".")
+}
+
+// handleFleetTagBoxPage answers the owner's "Tag" form: the same full-replace
+// SetFleetBoxTags write handleAPIFleetTagBox makes, gate/flash/redirect
+// skeleton copied from handleFleetRotateBoxPage/handleFleetDetachBoxPage —
+// ownerFleet then CSRF, then an ordinary redirect-with-flash outcome (no
+// secret in the body, so there is no reason for this to render directly the
+// way rotate's response does).
+//
+// Grammar (registry.ValidBoxTags) is checked here, before the registry write
+// ever runs and before the label is even looked up — reject, don't sanitize,
+// the same order and the same user-facing copy handleAPIFleetTagBox already
+// uses, so a bad-grammar submission never touches the row regardless of
+// whether the named box exists.
+func (s *Server) handleFleetTagBoxPage(w http.ResponseWriter, r *http.Request) {
+	addr, raw, acct, fleet, reg, ok := s.ownerFleet(w, r)
+	if !ok {
+		return
+	}
+	if subtle.ConstantTimeCompare([]byte(r.FormValue("csrf")), []byte(raw)) != 1 {
+		s.renderMessage(w, r, http.StatusForbidden, "Refused", "Cross-site request blocked.")
+		return
+	}
+	back := func(kind, msg string) {
+		s.setFlash(w, kind, msg)
+		http.Redirect(w, r, fleetPageURL(acct.Sqid, fleet.Name), http.StatusSeeOther)
+	}
+	tags := strings.TrimSpace(r.FormValue("tags"))
+	if !registry.ValidBoxTags(tags) {
+		back("err", "invalid tags — comma-separated [a-z0-9-] (hyphens interior), max 8")
+		return
+	}
+	label := strings.TrimSpace(r.FormValue("label"))
+	box, err := findFleetBox(reg, fleet.Name, label)
+	if err != nil {
+		log.Printf("console: fleet tag-box %s/%s/%s: %v", acct.Sqid, fleet.Name, label, err)
+		back("err", "Could not read the box.")
+		return
+	}
+	if box == nil {
+		back("err", "No such box.")
+		return
+	}
+	if err := reg.SetFleetBoxTags(fleet.Name, label, tags); err != nil {
+		log.Printf("console: fleet tag-box %s/%s/%s: %v", acct.Sqid, fleet.Name, label, err)
+		back("err", "Could not tag the box — try again.")
+		return
+	}
+	s.audit(acct, fleet.Name, addr, "fleet-tag-box", "tagged "+fleet.Name+"/"+label+" ["+tags+"] (console)")
+	back("ok", "Tagged "+fleet.Name+"/"+label+".")
 }

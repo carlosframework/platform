@@ -133,6 +133,11 @@ var templates = template.Must(template.New("").Funcs(template.FuncMap{
 	// set, the licence, and why template.HTML is safe there and nowhere
 	// else. Chrome is drawn; emoji stay content.
 	"icon": icon,
+	// join renders fleetPageBox.Tags back into the tag form's editable
+	// text input, comma-separated — the exact grammar SetFleetBoxTags
+	// expects back, so an owner opening the form sees the same string they'd
+	// type to leave it unchanged.
+	"join": strings.Join,
 }).ParseFS(tmplFS, "templates/*.html"))
 
 const (
@@ -340,6 +345,7 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	s.mux.HandleFunc("GET /a/{sqid}/fleets/{fleet}", s.handleFleetPage)
 	s.mux.HandleFunc("POST /a/{sqid}/fleets/{fleet}/rotate", s.handleFleetRotateBoxPage)
 	s.mux.HandleFunc("POST /a/{sqid}/fleets/{fleet}/detach", s.handleFleetDetachBoxPage)
+	s.mux.HandleFunc("POST /a/{sqid}/fleets/{fleet}/tags", s.handleFleetTagBoxPage)
 	s.mux.HandleFunc("POST /a/{sqid}/invite", s.handleInvite)
 	s.mux.HandleFunc("POST /a/{sqid}/invite/revoke", s.handleRevokeInvite)
 	// Owner-only account administration, every one of them behind passkey
