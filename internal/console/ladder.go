@@ -170,7 +170,7 @@ func assembleLadder(channels []ChannelView, routes []RouteView, now time.Time) [
 		}
 		entries[rung] = append(entries[rung], LadderChannel{
 			Channel: ch, Routes: rts,
-			Err: "nothing has been published here yet — these machines are waiting for a version",
+			Err: "nothing has been published here yet — these addresses are waiting for a version",
 		})
 	}
 	out := make([]LadderRung, 0, 4)

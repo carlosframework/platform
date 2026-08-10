@@ -347,8 +347,14 @@ func TestOverviewPageRendersTiles(t *testing.T) {
 	if !strings.Contains(body, "Needs attention") {
 		t.Fatalf("the headline verdict is missing:\n%s", body)
 	}
-	if !strings.Contains(body, "Machines") {
-		t.Fatalf("no Machines tile on the Overview:\n%s", body)
+	if !strings.Contains(body, "<h2>Running</h2>") {
+		t.Fatalf("no Running tile on the Overview:\n%s", body)
+	}
+	// "Machines" implied one computer per row when several rows routinely
+	// share a box, and its count was byte-for-byte the Web addresses count
+	// beside it. Both the word and the duplicate are meant to stay gone.
+	if strings.Contains(body, "Machines") || strings.Contains(body, "machines") {
+		t.Fatalf("the Overview still talks about machines:\n%s", body)
 	}
 	if strings.Contains(body, "stable pointer unreadable") {
 		t.Fatalf("stale tile copy still rendered:\n%s", body)
@@ -358,6 +364,61 @@ func TestOverviewPageRendersTiles(t *testing.T) {
 	}
 	if strings.Contains(body, `id="rung-`) {
 		t.Fatalf("the ladder is still rendered on the Overview:\n%s", body)
+	}
+}
+
+// flowSection returns just the diagram's markup. The console inlines its
+// whole stylesheet into every page, so `.flow-stage.is-carried` and friends
+// are present in the CSS on a page that draws no diagram at all — an
+// unscoped Contains would assert on the rules instead of the drawing.
+func flowSection(t *testing.T, page string) string {
+	t.Helper()
+	i := strings.Index(page, `<section class="flow"`)
+	if i < 0 {
+		t.Fatalf("no flow diagram on the page:\n%s", page)
+	}
+	j := strings.Index(page[i:], "</section>")
+	if j < 0 {
+		t.Fatalf("the flow section is never closed:\n%s", page[i:])
+	}
+	return page[i : i+j]
+}
+
+// The flow diagram is the Overview's answer to "what is going on" — the
+// release path drawn as a path, with each address hanging off the channel
+// that feeds it. These assertions cover what a reader has to be able to see;
+// flow_test.go covers what the drawing is allowed to claim.
+func TestOverviewDrawsTheFlow(t *testing.T) {
+	fx := newConsoleFixture(t)
+	c := signInPaul(t, fx)
+	_, _, page := get(t, c, fx.u("/apps/kass"))
+
+	// Scoped to the section, deliberately: the page carries its stylesheet
+	// inline, so every class name this test looks for also appears in the
+	// CSS above it, and a whole-body assertion would pass on the rules
+	// rather than on the drawing.
+	body := flowSection(t, page)
+	// The whole path, including the steps this app has not reached: a path
+	// drawn only as far as the app has travelled reads as a path with no
+	// further to go.
+	for _, label := range []string{"you shipped", "edge", "beta", "live"} {
+		if !strings.Contains(body, `<p class="flow-label">`+label+"</p>") {
+			t.Fatalf("the flow is missing its %q box:\n%s", label, body)
+		}
+	}
+	// The addresses hang off the diagram, each with the same health word the
+	// Running tab would give it — and as real links, since the point of an
+	// address is that you can go to it.
+	if !strings.Contains(body, `<a href="https://kass.carlosapp.dev">kass.carlosapp.dev</a>`) {
+		t.Fatalf("the flow does not show the app's address as a link:\n%s", body)
+	}
+	if !strings.Contains(body, `class="flow-addr flow-tone-bad"`) {
+		t.Fatalf("the fixture's silent host should be toned as needing attention:\n%s", body)
+	}
+	// The fixture ships v2 but only has v1 live, so nothing has travelled the
+	// whole path: no step may claim it has.
+	if strings.Contains(body, "is-carried") {
+		t.Fatalf("v2 is not live, so no step carried it:\n%s", body)
 	}
 }
 

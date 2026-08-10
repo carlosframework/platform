@@ -516,6 +516,10 @@ type page struct {
 	// from reads the page does anyway.
 	Overview OverviewStats
 
+	// App Overview: the same reads drawn as the pipeline they describe
+	// (flow.go). Zero-valued (Show false) renders nothing at all.
+	Flow FlowView
+
 	// App Instances: the one table — routes joined with their readings.
 	InstanceRows []InstanceRow
 
@@ -1495,6 +1499,16 @@ func (s *Server) handleApp(w http.ResponseWriter, r *http.Request) {
 	p.Versions = versions
 	metrics := s.appResourceMetrics(r.Context(), p.Detail, acct)
 	p.Overview = assembleOverview(p.Detail, acct.Sqid, metrics, versions)
+	// The diagram is drawn from the SAME tenant-filtered rows the Running tab
+	// renders, so the two can never disagree about which addresses exist or
+	// how they are doing — see flow.go's package comment for why it is not
+	// built from Detail.Routes.
+	p.InstanceRows = assembleInstanceRows(p.Detail, acct, metrics)
+	var latest, latestAt string
+	if len(versions) > 0 {
+		latest, latestAt = versions[0].Version, versions[0].BuiltAt
+	}
+	p.Flow = assembleFlow(p.Detail, p.InstanceRows, latest, latestAt)
 	if events, err := s.store.Events(acct.ID, app, overviewActivityCap); err != nil {
 		log.Printf("console: events %s: %v", app, err)
 	} else {
@@ -1953,7 +1967,7 @@ func (s *Server) handlePromote(w http.ResponseWriter, r *http.Request) {
 	// checkbox was ticked, the production flag — in a single bump.
 	s.bumpSerial(ctx)
 	if baking && release.HoldFor(release.DefaultHolds, channel) > 0 {
-		msg += " It goes live on each machine after the safety delay — rollbacks skip it."
+		msg += " It goes live everywhere after the safety delay — rollbacks skip it."
 	}
 	back("ok", msg)
 }
@@ -2107,7 +2121,7 @@ func (s *Server) handleProduction(w http.ResponseWriter, r *http.Request) {
 		back("ok", "Safety delay enabled — new versions now wait on beta and stable before going live.")
 	} else {
 		s.audit(acct, app, addr, "production", "disabled the safety delay (production: off)")
-		back("ok", "Safety delay turning off — takes effect on each machine after ~72h.")
+		back("ok", "Safety delay turning off — takes effect after ~72h.")
 	}
 }
 
@@ -2195,7 +2209,7 @@ func (s *Server) handleFastTrack(w http.ResponseWriter, r *http.Request) {
 	// A waiver re-signs the pointer to say "adopt this now" — the one write
 	// whose entire point is that boxes act on it immediately.
 	s.bumpSerial(ctx)
-	back("ok", "Skipped the delay for "+ver+" on "+channel+" — machines pick it up within a couple of minutes.")
+	back("ok", "Skipped the delay for "+ver+" on "+channel+" — it rolls out within a couple of minutes.")
 }
 
 // ---- canaries ---------------------------------------------------------------
@@ -2311,7 +2325,7 @@ func (s *Server) handleNewCanary(w http.ResponseWriter, r *http.Request) {
 	if enable != "" {
 		create = enable + " && " + create
 	}
-	back("ok", "Created canary "+name+" — "+channel+" serves "+version+" the moment a machine follows it, no safety delay. Attach one: "+create)
+	back("ok", "Created canary "+name+" — "+channel+" serves "+version+" the moment an address follows it, no safety delay. Attach one: "+create)
 }
 
 // instanceDomainFor answers "where do this app's instance hosts live?" — the

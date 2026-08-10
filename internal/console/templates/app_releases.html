@@ -110,7 +110,7 @@ carlos ship -app {{.Detail.App}} -kind static -version v1 &lt;site-dir&gt;</code
   {{end}}
 </table>
 </div>
-<p class="small">Go-live times are estimates — each machine keeps its own clock. Rollbacks skip the delay.</p>
+<p class="small">Go-live times are estimates — each copy keeps its own clock. Rollbacks skip the delay.</p>
 {{else}}<p class="small">No channels yet — ship a release, then promote it below to create the first one.</p>{{end}}
 
 <h2>Canaries</h2>
@@ -152,10 +152,10 @@ carlos ship -app {{.Detail.App}} -kind static -version v1 &lt;site-dir&gt;</code
   </select>
   <button type="submit" class="btn-sm">Create canary</button>
 </form>
-<p class="small">Creates <code>canary/&lt;name&gt;</code> — a test version serving the chosen build immediately, no delay. It gets its own URL from a machine that follows it:</p>
+<p class="small">Creates <code>canary/&lt;name&gt;</code> — a test version serving the chosen build immediately, no delay. It gets its own URL from an address that follows it:</p>
 {{if .AttachEnable}}<pre><code>{{.AttachEnable}}
 {{.AttachCmd}}</code></pre>
-<p class="small">This app has no machines yet, so the first line sets one up under this account's platform subdomain. It comes live within a couple of minutes.</p>
+<p class="small">This app has no addresses yet, so the first line sets one up under this account's platform subdomain. It comes live within a couple of minutes.</p>
 {{else}}<pre><code>{{.AttachCmd}}</code></pre>
 <p class="small">The address comes live within a couple of minutes.</p>
 {{end}}

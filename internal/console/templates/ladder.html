@@ -1,7 +1,7 @@
 {{define "ladder"}}
 <h2>The ladder</h2>
 <p class="small">Every version climbs the same steps — canary (test) → edge → beta → stable (live).
-Promoting moves it one step up; the machines following that step pick it up.</p>
+Promoting moves it one step up; whatever follows that step picks it up.</p>
 {{with .Detail.Production}}
 <div class="bake">
   {{if .Err}}
@@ -16,7 +16,7 @@ Promoting moves it one step up; the machines following that step pick it up.</p>
     {{end}}
   </p>
   {{else if .On}}
-  <p class="small">Safety delay: <strong>on</strong> — new versions wait ~24h on beta and ~72h on live before machines pick them up.
+  <p class="small">Safety delay: <strong>on</strong> — new versions wait ~24h on beta and ~72h on live before they go live.
     {{if and $.CanPromote $.IsOwner}}
     <form method="post" action="{{$.Base}}/apps/{{$.Detail.App}}/production" class="inline">
       <input type="hidden" name="csrf" value="{{$.CSRF}}">
@@ -88,7 +88,7 @@ Promoting moves it one step up; the machines following that step pick it up.</p>
           {{end}}
         </ul>
         {{else}}
-        <p class="small">No machine follows this channel.</p>
+        <p class="small">Nothing follows this channel yet.</p>
         {{end}}
       </div>
       {{end}}
