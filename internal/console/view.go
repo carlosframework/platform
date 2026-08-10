@@ -137,6 +137,17 @@ type RouteView struct {
 	// can hold another tenant's rows, and a grant is the one field here that
 	// names privileged ports and box authority.
 	Caps string
+	// Unit is the bespoke systemd unit bound to this route
+	// (registry.Route.Unit, #110): set when an operator-run service owns the
+	// route's process. The sweep samples stamped units (Task 5), so a stamped
+	// route's silence is meaningful — see expectsReadings.
+	Unit string
+	// Backing mirrors registry.Route.Backing: "" = an exec child the
+	// activator spawns, registry.BackingUnit = a carlos-app@<host> unit.
+	Backing string
+	// Provisioned mirrors registry.Route.Provisioned: minted from a bucket
+	// instance record, so the activator runs its process by construction.
+	Provisioned bool
 }
 
 // humanizeCaps renders a registry.Route.Caps column for a person: the
@@ -380,6 +391,7 @@ func Assemble(regPath string, s release.Store, pub ed25519.PublicKey, acct strin
 			Account:     rtAcct,
 			Environment: rt.Environment,
 			Caps:        capsFor,
+			Unit:        rt.Unit, Backing: rt.Backing, Provisioned: rt.Provisioned,
 		})
 		domainsByApp[rt.App] = append(domainsByApp[rt.App], domainView(rt, edgeIPs))
 	}

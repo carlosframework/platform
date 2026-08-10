@@ -268,6 +268,42 @@ func TestAssembleDegradesBadChannel(t *testing.T) {
 	}
 }
 
+// TestAssembleCarriesProcessOwnership guards the copy in Assemble's
+// RouteView literal: Unit/Backing/Provisioned are what later tasks (2, 3, 6,
+// 9) use to tell "no readings because nothing samples this route's process"
+// apart from "not responding" — a silent drop here would make every
+// unit-backed route look unowned.
+func TestAssembleCarriesProcessOwnership(t *testing.T) {
+	regPath, store, _, pub := buildFixtures(t)
+	reg, err := registry.Open(regPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.Upsert(registry.Route{Host: "unit-stamped.example.test", Kind: "instance",
+		Status: "ready", App: "kass", Channel: "stable",
+		Unit: "titogo@demo.service", Backing: registry.BackingUnit, Provisioned: true}); err != nil {
+		t.Fatal(err)
+	}
+	views, err := Assemble(regPath, store, pub, release.OpsAccount, []string{"kass"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rt RouteView
+	found := false
+	for _, r := range views[0].Routes {
+		if r.Host == "unit-stamped.example.test" {
+			rt = r
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("route unit-stamped.example.test not in %+v", views[0].Routes)
+	}
+	if rt.Unit != "titogo@demo.service" || rt.Backing != registry.BackingUnit || !rt.Provisioned {
+		t.Fatalf("RouteView lost process ownership: %+v", rt)
+	}
+}
+
 func TestVersionsNewestFirst(t *testing.T) {
 	_, store, _, _ := buildFixtures(t)
 	vs, err := Versions(store, release.OpsAccount, "kass")
