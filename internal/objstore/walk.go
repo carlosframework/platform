@@ -28,6 +28,21 @@ var ErrNotDeclared = errors.New("objstore: no store is declared for this app")
 // raises this; the grant walk itself never re-reads a prefix choice).
 var ErrEnvPrefixLocked = errors.New("objstore: store already provisioned — env prefix is fixed")
 
+// ErrNotProvisioned is a rotation verb aimed at a store that was never
+// provisioned — declared-only, granted-but-half-walked, or absent entirely.
+// Rotation edits an existing credential estate; it never creates one, because
+// the coordinates it reseals (bucket, region, endpoint, IAM user) come from
+// the record, and there is no defensible guess for them. The caller's repair
+// for this state is Grant, not a rotate.
+var ErrNotProvisioned = errors.New("objstore: store is not provisioned")
+
+// ErrNoPendingFinish is a finish with nothing to finish. Finish is the one
+// destructive step in the rotation state machine — it kills a key that may
+// still be in use — so it refuses rather than succeeding vacuously: a member
+// who believes they just retired the old key, when in truth an earlier finish
+// already did, has a different picture of the estate than the estate does.
+var ErrNoPendingFinish = errors.New("objstore: no pending key to finish")
+
 // UserPath is the IAM path every store principal lives under, so an operator
 // (or a policy) can name the whole population in one place.
 const UserPath = "/carlos-store/"
@@ -200,6 +215,114 @@ func Grant(ctx context.Context, s release.Store, p Provisioner, d Deployment,
 	}
 	rec.Provisioned = &Provisioned{Bucket: bucket, Region: region, Endpoint: d.Endpoint,
 		IAMUser: user, UserARN: arn, KeyID: id, PrevKeyID: prev, At: now}
+	if _, err := Put(ctx, s, acct, app, rec, etag); err != nil {
+		return nil, err
+	}
+	return rec, nil
+}
+
+// Rotate mints a fresh key, delivers it, and leaves the OLD key active (§8).
+// That overlap is the whole point: adoption swaps a symlink, it does not
+// restart processes, so at the instant the new credentials land there are
+// still hosts, in-flight requests and hibernating tenants holding the old
+// pair. Killing it here would break them; RotateFinish is the member's
+// explicit "nothing is using it any more".
+//
+// The overlap runs into AWS's hard ceiling of two access keys per user, so
+// the estate is a two-state machine — one live key, or one live plus one
+// pending — and every step below exists to keep it there:
+//
+// Step one deletes a pending key from an UNFINISHED earlier rotation.
+// Rotating twice without finishing is ordinary member behaviour, and the
+// second rotation is itself the statement that the oldest key is done.
+//
+// Step two reaps every key the record does not name. A crash between mint and
+// reseal (step four failing after step three) leaves a key no record can name;
+// without the reap the next mint wedges at the ceiling forever, and re-running
+// the walk — the platform's whole repair story — would stop working.
+//
+// Steps three and four mint, then reseal into the app's config. Coordinates
+// come from the record: a rotation changes credentials and nothing else, so
+// the bucket an app's data is in is never re-derived from a deployment that
+// may have moved on.
+//
+// Step five records, last, as in Grant: until the secret is delivered the
+// record must keep naming the key the app is actually holding. A record that
+// claimed the new key after a failed delivery would point every reader at a
+// key whose secret died with the write, and the re-run would then reap the ONE
+// key still working.
+func Rotate(ctx context.Context, s release.Store, p Provisioner, sealPub *ecdh.PublicKey,
+	acct, app string, now time.Time) (*Record, error) {
+	rec, etag, err := Get(ctx, s, acct, app)
+	if err != nil {
+		return nil, err
+	}
+	if rec == nil || rec.Provisioned == nil {
+		return nil, ErrNotProvisioned
+	}
+	if rec.Declared == nil {
+		return nil, ErrNotDeclared // no prefix to deliver into
+	}
+	pr := rec.Provisioned
+	// 1. finish the pending rotation late. The reap below would collect this
+	// key too, but doing it by name first keeps the intent legible and means
+	// a backend that refuses the delete stops the walk here, before a mint.
+	if pr.PrevKeyID != "" {
+		if err := p.DeleteKey(ctx, pr.IAMUser, pr.PrevKeyID); err != nil {
+			return nil, fmt.Errorf("objstore: delete pending key %s for %s: %w", pr.PrevKeyID, pr.IAMUser, err)
+		}
+	}
+	// 2. collect anything no record names — only list-and-delete finds it.
+	if err := p.ReapKeys(ctx, pr.IAMUser, []string{pr.KeyID}); err != nil {
+		return nil, fmt.Errorf("objstore: reap keys for %s: %w", pr.IAMUser, err)
+	}
+	// 3. mint into the now-guaranteed free slot
+	id, secret, err := p.MintKey(ctx, pr.IAMUser)
+	if err != nil {
+		return nil, fmt.Errorf("objstore: mint key for %s: %w", pr.IAMUser, err)
+	}
+	// 4. deliver — same names, same single CAS write, same validation of the
+	// credential halves before sealing (writeEnv owns that rail).
+	if err := writeEnv(ctx, s, sealPub, acct, app, rec.Declared.EnvPrefix,
+		pr.Bucket, pr.Region, pr.Endpoint, id, secret); err != nil {
+		return nil, err
+	}
+	// 5. record: the key just retired from live becomes the pending one.
+	pr.PrevKeyID, pr.KeyID, pr.At = pr.KeyID, id, now
+	if _, err := Put(ctx, s, acct, app, rec, etag); err != nil {
+		return nil, err
+	}
+	return rec, nil
+}
+
+// RotateFinish closes the two-key window: the pending key is deleted and the
+// record stops naming it. Nothing is delivered — the app has been reading the
+// current key since the rotation, so there is no config change to make, and
+// making one would restart nothing and risk everything.
+//
+// This is the only walk that destroys a credential an app might still be
+// using, which is why it is a separate verb a member asks for rather than a
+// timer: only the member knows every host, worker and hibernating tenant has
+// picked the new pair up.
+func RotateFinish(ctx context.Context, s release.Store, p Provisioner, acct, app string) (*Record, error) {
+	rec, etag, err := Get(ctx, s, acct, app)
+	if err != nil {
+		return nil, err
+	}
+	if rec == nil || rec.Provisioned == nil {
+		return nil, ErrNotProvisioned
+	}
+	pr := rec.Provisioned
+	if pr.PrevKeyID == "" {
+		return nil, ErrNoPendingFinish
+	}
+	if err := p.DeleteKey(ctx, pr.IAMUser, pr.PrevKeyID); err != nil {
+		return nil, fmt.Errorf("objstore: delete pending key %s for %s: %w", pr.PrevKeyID, pr.IAMUser, err)
+	}
+	// Recorded after the delete: a record that forgot the key before the
+	// backend did would strand a live credential nothing names, which is the
+	// one thing the reap exists to clean up and the estate exists to avoid.
+	pr.PrevKeyID = ""
 	if _, err := Put(ctx, s, acct, app, rec, etag); err != nil {
 		return nil, err
 	}
