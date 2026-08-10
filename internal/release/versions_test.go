@@ -1,6 +1,7 @@
 package release
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net"
@@ -342,5 +343,99 @@ func TestReadStagedManifestRefusesAnIdentityMismatch(t *testing.T) {
 	write("keymail", "vOTHER")
 	if _, err := ReadStagedManifest(opt, OpsAccount, "v1abc", "keymail"); err == nil {
 		t.Fatal("a sibling naming a different version than its path was accepted")
+	}
+}
+
+// modStamp writes key and pins its mtime — candidate ranking reads nothing
+// else.
+func modStamp(t *testing.T, s *DirStore, dir, key string, mod time.Time) {
+	t.Helper()
+	if _, err := s.Put(context.Background(), key, []byte(`x`), ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(filepath.Join(dir, filepath.FromSlash(key)), mod, mod); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestVersionCandidatesRanked: with a mod-aware store the candidates are the
+// newest max versions by each manifest object's own stamp — the mod order
+// here deliberately DISAGREES with version-name order, so a selection that
+// quietly ranked by name would fail — and a version whose ship never wrote a
+// manifest ranks by its newest artifact, so an aborted ship surfaces (as the
+// caller's error row) rather than vanishing.
+func TestVersionCandidatesRanked(t *testing.T) {
+	dir := t.TempDir()
+	s := NewDirStore(dir)
+	base := time.Date(2026, 8, 1, 10, 0, 0, 0, time.UTC)
+	for v, mod := range map[string]time.Time{
+		"aa": base.Add(3 * time.Hour), // newest ship, first lexically too
+		"zz": base.Add(2 * time.Hour), // second-newest despite sorting last by name
+		"cc": base.Add(1 * time.Hour),
+		"bb": base, // oldest — the one the cap must cut
+	} {
+		modStamp(t, s, dir, ManifestKey("bab", "kass", v), mod)
+		// An artifact NEWER than its own manifest must not outrank the
+		// manifest's stamp.
+		modStamp(t, s, dir, ArtifactKey("bab", "kass", v, "linux-arm64"), mod.Add(30*time.Minute))
+	}
+	// bb's ARTIFACT ends up newer than cc's MANIFEST: a ranking that took
+	// the max over all of a version's objects instead of letting the
+	// manifest's own stamp win would rank bb (100m) over cc (60m) and evict
+	// cc from the want below — this line is what pins the rule.
+	bbArtifact := filepath.Join(dir, filepath.FromSlash(ArtifactKey("bab", "kass", "bb", "linux-arm64")))
+	if err := os.Chtimes(bbArtifact, base.Add(100*time.Minute), base.Add(100*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	// A ship that died before manifest.json: artifact only, newest of all.
+	modStamp(t, s, dir, ArtifactKey("bab", "kass", "dead1", "linux-arm64"), base.Add(4*time.Hour))
+
+	got, ranked, err := VersionCandidates(context.Background(), s, "bab", "kass", 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !ranked {
+		t.Fatal("DirStore is a ModLister — candidates must come back ranked")
+	}
+	want := []string{"dead1", "aa", "zz", "cc"}
+	if len(got) != len(want) {
+		t.Fatalf("candidates = %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("candidates = %v, want %v", got, want)
+		}
+	}
+}
+
+// plainStore hides ListMod behind the bare interface, the shape every test
+// fake has.
+type plainStore struct{ Store }
+
+// TestVersionCandidatesFallback: a store without ListMod answers every
+// version, unranked and uncapped, in listing order — the caller's
+// fetch-everything path, byte-identical to the pre-ModLister behavior.
+func TestVersionCandidatesFallback(t *testing.T) {
+	dir := t.TempDir()
+	s := NewDirStore(dir)
+	base := time.Date(2026, 8, 1, 10, 0, 0, 0, time.UTC)
+	for i, v := range []string{"v1", "v2", "v3"} {
+		modStamp(t, s, dir, ManifestKey("bab", "kass", v), base.Add(time.Duration(i)*time.Hour))
+	}
+	got, ranked, err := VersionCandidates(context.Background(), plainStore{s}, "bab", "kass", 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ranked {
+		t.Fatal("a bare Store cannot rank")
+	}
+	want := []string{"v1", "v2", "v3"} // listing order, all of them — no cap
+	if len(got) != len(want) {
+		t.Fatalf("candidates = %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("candidates = %v, want %v", got, want)
+		}
 	}
 }
