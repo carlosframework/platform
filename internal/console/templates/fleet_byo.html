@@ -39,7 +39,7 @@ CARLOS_TUNNEL_NAME=&lt;name&gt;/&lt;label&gt;</code></pre>
 <code>CARLOS_TUNNEL_NAME</code>'s label half. <code>AWS_SHARED_CREDENTIALS_FILE</code> points at
 an access key for the bucket above, written root-owned mode 600 alongside the env file.</p>
 
-<h2>Harden it</h2>
+<h2>Hardening</h2>
 <ul>
   <li>Run the agent as a dedicated non-root user, not root.</li>
   <li>Make the env file root-owned, mode 600 — it holds the tunnel token.</li>

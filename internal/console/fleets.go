@@ -405,7 +405,7 @@ func (s *Server) handleAPIFleetTagBox(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, http.StatusInternalServerError, "could not tag the box — try again")
 		return
 	}
-	s.audit(acct, "", addr, "fleet", "tagged "+fleet.Name+"/"+label+" ["+tags+"] (cli)")
+	s.audit(acct, fleet.Name, addr, "fleet-tag-box", "tagged "+fleet.Name+"/"+label+" ["+tags+"] (cli)")
 	writeJSON(w, http.StatusOK, map[string]any{})
 }
 
@@ -1071,6 +1071,7 @@ func (s *Server) handleFleetPage(w http.ResponseWriter, r *http.Request) {
 	}
 	p := s.accountPage(w, r, addr, raw, acct, role)
 	p.Title = fleet.Name
+	p.ActiveNav = "fleet"
 	p.FleetDetail = fleet
 	boxes, apps, warn := s.loadFleetPage(r.Context(), reg, acct, fleet)
 	p.FleetBoxes = boxes

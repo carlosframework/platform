@@ -132,9 +132,16 @@ grammar is validated server-side (reject, don't sanitize).
 
 1. **This branch** (stacked on #63): everything above. Merges after #63;
    deploy = binary roll + console restart (new templates/endpoints).
-2. **Free-tier office box** (ops): office box joins with
-   `CARLOS_POOLS=free`, free accounts' manifests get `pool: free`. Recipe in
-   the BYO/ops docs; no code.
+2. **Free-tier office box** (ops): office box joins with `CARLOS_POOLS=free`
+   in its host env; free-tier apps are enabled operator-side with
+   `carlos instances enable -pool free` (store mode; signed-in mode refuses
+   `-pool`) so every instance record created under that app inherits
+   `pool: free` (`provision.Record.Pool`, stamped from the manifest at
+   create, `apiinstances.go`); `poolServed` at reconcile
+   (`internal/provision/reconcile.go`) then scopes that box's
+   provision/adopt passes to instances whose pool it actually serves, so the
+   office box only ever picks up free-tier instances. This paragraph is the
+   canonical recipe; no code change.
 3. **Shared fleet build-out** (pinfra): `region-host` boxes for `us`, `ie`,
    `uk`, `au`; console (control) pinned in the IE AZ. Region *placement
    values* (`place=us|…`) remain future per v1 — day one, regions appear as
