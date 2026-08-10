@@ -1039,6 +1039,165 @@ func TestReconcileRefusesToAdoptBackedRoute(t *testing.T) {
 	}
 }
 
+// Tunnel is routing-decisive and OUTRANKS the Socket/Addr a record can
+// state: internal/edge picks the tunnel proxy before it ever looks at
+// Socket (edge.go's route-selection switch), so a tunnel-backed route can
+// otherwise agree with a record on every other compared column while every
+// byte it actually serves goes down a channel the record cannot see or
+// reclaim (2026-08-10 review, Critical).
+func TestReconcileRefusesToAdoptTunnelBoundRoute(t *testing.T) {
+	s, sqid := setup(t)
+	if err := CreateRecord(ctx, s, acmeRecord(sqid)); err != nil {
+		t.Fatal(err)
+	}
+	handAdded := registry.Route{
+		Host: "acme.go.tito.io", Slug: "acme", Kind: "instance",
+		Socket: "/run/carlos/acme.go.tito.io.sock", DBPath: "/data/acme.go.tito.io.db",
+		App: "tito", Account: sqid, Pool: "tito", Region: "ie",
+		Channel: "stable", Hibernate: true, Status: "ready",
+		Tunnel: "pi-fleet",
+	}
+	reg := regWith(t, handAdded)
+	before := *mustGet(t, reg, "acme.go.tito.io")
+	cfg := ReconcileConfig{Region: "ie", Pools: []string{"tito"}, DataDir: "/data"}
+	if err := Reconcile(ctx, s, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+	after := *mustGet(t, reg, "acme.go.tito.io")
+	if after != before {
+		t.Errorf("a tunnel-bound route was touched: before %+v after %+v", before, after)
+	}
+	if after.Provisioned {
+		t.Error("a tunnel-bound route was adopted — a record cannot state or reclaim its Tunnel binding")
+	}
+}
+
+// Caps is the operator-granted, box-local capability-grant column, and
+// registry.Delete's purge of a route's grants is already a human-gated,
+// last-resort action elsewhere in this file (the shape-drift log). Adoption
+// must not hand that purge to an unattended bucket-record deletion
+// (2026-08-10 review, Critical).
+func TestReconcileRefusesToAdoptCapsBearingRoute(t *testing.T) {
+	s, sqid := setup(t)
+	if err := CreateRecord(ctx, s, acmeRecord(sqid)); err != nil {
+		t.Fatal(err)
+	}
+	handAdded := registry.Route{
+		Host: "acme.go.tito.io", Slug: "acme", Kind: "instance",
+		Socket: "/run/carlos/acme.go.tito.io.sock", DBPath: "/data/acme.go.tito.io.db",
+		App: "tito", Account: sqid, Pool: "tito", Region: "ie",
+		Channel: "stable", Hibernate: true, Status: "ready",
+		Caps: "port:25",
+	}
+	reg := regWith(t, handAdded)
+	before := *mustGet(t, reg, "acme.go.tito.io")
+	cfg := ReconcileConfig{Region: "ie", Pools: []string{"tito"}, DataDir: "/data"}
+	if err := Reconcile(ctx, s, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+	after := *mustGet(t, reg, "acme.go.tito.io")
+	if after != before {
+		t.Errorf("a caps-bearing route was touched: before %+v after %+v", before, after)
+	}
+	if after.Provisioned {
+		t.Error("a caps-bearing route was adopted — its grants would now be one record deletion from purged")
+	}
+}
+
+// domains.mintedRoute builds platform routes with empty Slug/Pool/Region/
+// DBPath, copying Kind/Socket/Addr from the source route — so a record
+// whose Slug/Pool/Region are also empty (an unconstrained-region/pool box)
+// can otherwise agree with a platform-minted row on every other compared
+// column. Adoption must not hand this pass's removal authority to a row
+// domains.Reconcile already owns and periodically re-Upserts/removes on its
+// own authority (2026-08-10 review, Important 1).
+func TestReconcileRefusesToAdoptPlatformRoute(t *testing.T) {
+	s, sqid := setup(t)
+	rec := Record{Schema: 1, Host: "acme.go.tito.io", App: "tito", Account: sqid,
+		Channel: "stable", CreatedAt: time.Now()}
+	if err := CreateRecord(ctx, s, rec); err != nil {
+		t.Fatal(err)
+	}
+	handAdded := registry.Route{
+		Host: "acme.go.tito.io", Kind: "instance",
+		Socket: "/run/carlos/acme.go.tito.io.sock", DBPath: "/data/acme.go.tito.io.db",
+		App: "tito", Account: sqid, Status: "ready", Platform: true,
+	}
+	reg := regWith(t, handAdded)
+	before := *mustGet(t, reg, "acme.go.tito.io")
+	cfg := ReconcileConfig{DataDir: "/data"} // unconstrained region, default pool only
+	if err := Reconcile(ctx, s, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+	after := *mustGet(t, reg, "acme.go.tito.io")
+	if after != before {
+		t.Errorf("a platform-owned route was touched: before %+v after %+v", before, after)
+	}
+	if after.Provisioned {
+		t.Error("a platform-owned route was adopted — removal authority granted to a second pass")
+	}
+}
+
+// Same guard, the other flag domains.Reconcile also uses for its own
+// removal authority (2026-08-10 review, Important 1).
+func TestReconcileRefusesToAdoptCanaryRoute(t *testing.T) {
+	s, sqid := setup(t)
+	rec := Record{Schema: 1, Host: "acme.go.tito.io", App: "tito", Account: sqid,
+		Channel: "stable", CreatedAt: time.Now()}
+	if err := CreateRecord(ctx, s, rec); err != nil {
+		t.Fatal(err)
+	}
+	handAdded := registry.Route{
+		Host: "acme.go.tito.io", Kind: "instance",
+		Socket: "/run/carlos/acme.go.tito.io.sock", DBPath: "/data/acme.go.tito.io.db",
+		App: "tito", Account: sqid, Status: "ready", Canary: true,
+	}
+	reg := regWith(t, handAdded)
+	before := *mustGet(t, reg, "acme.go.tito.io")
+	cfg := ReconcileConfig{DataDir: "/data"}
+	if err := Reconcile(ctx, s, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+	after := *mustGet(t, reg, "acme.go.tito.io")
+	if after != before {
+		t.Errorf("a canary-owned route was touched: before %+v after %+v", before, after)
+	}
+	if after.Provisioned {
+		t.Error("a canary-owned route was adopted — removal authority granted to a second pass")
+	}
+}
+
+// Nothing currently locked the derived Socket/DBPath comparison specifically
+// — the only prior mismatch test differed on App, so a regression that
+// dropped the DBPath comparison from shapeMismatch would leave the suite
+// green (2026-08-10 review, test gap called out alongside the Important
+// findings).
+func TestReconcileRefusesToAdoptOnDBPathMismatch(t *testing.T) {
+	s, sqid := setup(t)
+	if err := CreateRecord(ctx, s, acmeRecord(sqid)); err != nil {
+		t.Fatal(err)
+	}
+	handAdded := registry.Route{
+		Host: "acme.go.tito.io", Slug: "acme", Kind: "instance",
+		Socket: "/run/carlos/acme.go.tito.io.sock", DBPath: "/data/other.db",
+		App: "tito", Account: sqid, Pool: "tito", Region: "ie",
+		Channel: "stable", Hibernate: true, Status: "ready",
+	}
+	reg := regWith(t, handAdded)
+	before := *mustGet(t, reg, "acme.go.tito.io")
+	cfg := ReconcileConfig{Region: "ie", Pools: []string{"tito"}, DataDir: "/data"}
+	if err := Reconcile(ctx, s, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+	after := *mustGet(t, reg, "acme.go.tito.io")
+	if after != before {
+		t.Errorf("a DBPath-mismatched route was touched: before %+v after %+v", before, after)
+	}
+	if after.Provisioned {
+		t.Error("a route was adopted despite a DBPath mismatch")
+	}
+}
+
 // An adopted route is removable by the pass that adopted it, on the same
 // terms as one it minted: the record disappearing is the bucket's own
 // decision to retire the instance.

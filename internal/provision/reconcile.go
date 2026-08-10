@@ -79,30 +79,86 @@ func routeFor(rec Record, dataDir, seed string) registry.Route {
 // wrong channel is the whole reason to adopt one. Requiring them to agree
 // would make adoption impossible in exactly the case it exists for.
 //
-// Backing is deliberately required to be empty on the existing row. A
-// record has no field for Backing — it is a box-scoped operator column,
-// alongside capability grants and tunnels (registry.Route.Backing's own
-// doc comment) — so a record can never describe a carlos-app@<host> unit
-// tenant at all. A row this pass cannot state the Backing of is a row this
-// pass must not claim to describe, no matter how well everything else
-// lines up.
+// Backing, Tunnel and Caps are deliberately required to be empty (unset) on
+// the existing row — registry.Route's own doc comments name these three as
+// the box-scoped operator columns, and a record has a field for none of
+// them, so a record can never fully describe a row that carries one:
+//   - Backing "unit" names a carlos-app@<host> systemd tenant; adopting
+//     across it would claim a process shape the record says nothing about.
+//   - Tunnel is routing-decisive and OUTRANKS the Socket/Addr a record can
+//     state: internal/edge picks the tunnel proxy before it ever looks at
+//     Socket, so a tunnel-backed route can agree with a record on every
+//     other compared column while every byte it actually serves goes down
+//     a channel the record cannot see or reclaim.
+//   - Caps is the operator-granted, box-local capability grant column
+//     (port:25, host-role, ...). registry.Delete's purge of a route's
+//     grants is already treated as a human-gated, last-resort action
+//     elsewhere in this file (the shape-drift log below); adoption must not
+//     hand that purge to an unattended bucket-record deletion.
+//
+// A row this pass cannot state the shape of is a row this pass must not
+// claim to describe, no matter how well everything else lines up.
+//
+// Platform and Canary are likewise required false: those flags mark a row
+// domains.Reconcile minted and re-mints/removes on its own authority
+// (mintedRoute leaves Slug/Pool/Region/DBPath at their zero values, so a
+// platform apex on an unconstrained-region box can otherwise agree with a
+// record on every other compared column). Adoption must not hand this
+// pass's removal authority to a row another pass already owns and
+// periodically rebuilds — nor let it write Channel/Environment onto a row
+// the CLI itself refuses (platformCanaryOwnedRow, cli.go) for the same
+// reason.
 //
 // Everything else that identifies the route is compared, including the
 // derived Socket and DBPath — two rows agreeing on kind and app but not on
 // where the database lives are not the same route, and adopting across that
 // difference would point a running process at a second copy of its own data.
 func shapeMatches(existing, want registry.Route) bool {
-	return existing.Backing == "" &&
-		existing.App == want.App &&
-		existing.Account == want.Account &&
-		existing.Kind == want.Kind &&
-		existing.Addr == want.Addr &&
-		existing.Unit == want.Unit &&
-		existing.Slug == want.Slug &&
-		existing.Pool == want.Pool &&
-		existing.Region == want.Region &&
-		existing.Socket == want.Socket &&
-		existing.DBPath == want.DBPath
+	return shapeMismatch(existing, want) == ""
+}
+
+// shapeMismatch names the first column on which existing disagrees with
+// want — including the box-scoped and pass-ownership guards shapeMatches
+// documents — or "" when every compared column agrees. It backs both
+// shapeMatches and the adoption refusal log: printing only a couple of
+// columns there (the original message did app/kind/addr) leaves every
+// refusal over any OTHER column looking identical and undiagnosable to the
+// operator the refusal message exists for.
+func shapeMismatch(existing, want registry.Route) string {
+	switch {
+	case existing.Backing != "":
+		return fmt.Sprintf("backing %q (box-scoped, not expressible in a record)", existing.Backing)
+	case existing.Tunnel != "":
+		return fmt.Sprintf("tunnel %q (box-scoped, not expressible in a record)", existing.Tunnel)
+	case existing.Caps != "":
+		return fmt.Sprintf("caps %q (box-scoped, not expressible in a record)", existing.Caps)
+	case existing.Platform:
+		return "platform (owned by the domains reconcile pass)"
+	case existing.Canary:
+		return "canary (owned by the domains reconcile pass)"
+	case existing.App != want.App:
+		return fmt.Sprintf("app %q/%q", existing.App, want.App)
+	case existing.Account != want.Account:
+		return fmt.Sprintf("account %q/%q", existing.Account, want.Account)
+	case existing.Kind != want.Kind:
+		return fmt.Sprintf("kind %q/%q", existing.Kind, want.Kind)
+	case existing.Addr != want.Addr:
+		return fmt.Sprintf("addr %q/%q", existing.Addr, want.Addr)
+	case existing.Unit != want.Unit:
+		return fmt.Sprintf("unit %q/%q", existing.Unit, want.Unit)
+	case existing.Slug != want.Slug:
+		return fmt.Sprintf("slug %q/%q", existing.Slug, want.Slug)
+	case existing.Pool != want.Pool:
+		return fmt.Sprintf("pool %q/%q", existing.Pool, want.Pool)
+	case existing.Region != want.Region:
+		return fmt.Sprintf("region %q/%q", existing.Region, want.Region)
+	case existing.Socket != want.Socket:
+		return fmt.Sprintf("socket %q/%q", existing.Socket, want.Socket)
+	case existing.DBPath != want.DBPath:
+		return fmt.Sprintf("db %q/%q", existing.DBPath, want.DBPath)
+	default:
+		return ""
+	}
 }
 
 // convergeOwned applies the record's Channel and Environment onto a route it
@@ -382,10 +438,9 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 			// over the row, so the match test is the only thing standing
 			// between a backfill and a retired production route.
 			want := routeFor(rec, cfg.DataDir, seed)
-			if !shapeMatches(existing, want) {
-				log.Printf("provision: %s exists but is not the route this record describes "+
-					"(app %q/%q kind %q/%q addr %q/%q) — leaving it alone",
-					rec.Host, existing.App, want.App, existing.Kind, want.Kind, existing.Addr, want.Addr)
+			if reason := shapeMismatch(existing, want); reason != "" {
+				log.Printf("provision: %s exists but is not the route this record describes (%s) — leaving it alone",
+					rec.Host, reason)
 				continue
 			}
 			if err := reg.SetProvisioned(rec.Host, true); err != nil {
