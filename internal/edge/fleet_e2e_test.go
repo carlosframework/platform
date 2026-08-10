@@ -415,14 +415,15 @@ func TestTwoBoxFleetEndToEnd(t *testing.T) {
 
 	// T4 CARRY (observation, not a gate): the edge does not learn a channel
 	// died from the channel dying. Nothing unregisters a dead conn except
-	// pingLoop — tunnelPingEvery (15s) + tunnelPingTimeout (10s), so up to
-	// ~25s of black hole in which the hub still reports the box connected and
-	// rule 1 keeps dispatching to a corpse instead of falling over to the
-	// healthy survivor. That window IS the venue-Wi-Fi failure mode: an app
-	// stays down for ~25s after its box drops off the network, even though
-	// another box could have served it immediately. Observed here without
-	// paying the 25s: the assertions below are that the channel is STILL
-	// registered and the request does NOT reach box-a.
+	// pingLoop — for a fleet channel that is fleetPingEvery (5s) +
+	// fleetPingTimeout (5s), so up to ~10s of black hole (spec D7 narrowed it
+	// from the static channels' ~25s) in which the hub still reports the box
+	// connected and rule 1 keeps dispatching to a corpse instead of falling
+	// over to the healthy survivor. That window IS the venue-Wi-Fi failure
+	// mode: an app stays down for up to ~10s after its box drops off the
+	// network, even though another box could have served it immediately.
+	// Observed here without paying the 10s: the assertions below are that the
+	// channel is STILL registered and the request does NOT reach box-a.
 	if got := hub.State(e2eFleet + "/box-b"); got != "connected" {
 		t.Fatalf("(b) hub state for the dead box = %q, want %q — if the hub now reaps eagerly, the black-hole note above is stale and this test should be updated to assert the better behavior", got, "connected")
 	}
@@ -431,7 +432,7 @@ func TestTwoBoxFleetEndToEnd(t *testing.T) {
 		defer resp.Body.Close()
 		body, _ := io.ReadAll(resp.Body)
 		if resp.StatusCode == http.StatusOK && string(body) == "box-a" {
-			t.Fatal("(b) the request fell over to box-a before the dead channel was reaped — good news, but it means the ~25s black-hole window this test documents is gone and the comment above needs rewriting")
+			t.Fatal("(b) the request fell over to box-a before the dead channel was reaped — good news, but it means the ~10s black-hole window this test documents is gone and the comment above needs rewriting")
 		}
 		t.Logf("(b) black-hole window: dead-but-registered channel answered %d %q (no fallover)", resp.StatusCode, string(body))
 	} else {
@@ -440,7 +441,7 @@ func TestTwoBoxFleetEndToEnd(t *testing.T) {
 
 	// pingLoop's reap, on demand — CloseChannel is exactly what it calls, so
 	// the rest of the sequence runs at the speed the fleet would see once the
-	// ping has fired, not 25s later.
+	// ping has fired, not 10s later.
 	hub.CloseChannel(e2eFleet + "/box-b")
 	waitChannel(t, hub, e2eFleet+"/box-b", "", time.Second)
 

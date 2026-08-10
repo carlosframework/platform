@@ -48,11 +48,34 @@ const (
 	// notices its conn die and re-dials (seconds — the bound Task 10 asserts).
 	tunnelPingEvery   = 15 * time.Second
 	tunnelPingTimeout = 10 * time.Second
+	// Fleet (dynamic) channels ping tighter (fleets-console spec D7): a
+	// customer fleet's failover is "requests fall back to a surviving box once
+	// the dead channel is reaped", so the reap bound IS the user-visible
+	// outage window — ≤10s (one 5s sleep + one 5s deadline) instead of the
+	// static channels' ~25s. Static platform channels (tito hq) keep the wider
+	// cadence: their routes have no fallback box, so a tighter ping only adds
+	// churn risk for no availability gain.
+	fleetPingEvery   = 5 * time.Second
+	fleetPingTimeout = 5 * time.Second
 )
+
+// pingCadence picks a channel's liveness cadence from which credential source
+// admitted it. Split out from pingLoop so the choice is testable without
+// waiting on wall-clock pings.
+func pingCadence(dynamic bool) (every, timeout time.Duration) {
+	if dynamic {
+		return fleetPingEvery, fleetPingTimeout
+	}
+	return tunnelPingEvery, tunnelPingTimeout
+}
 
 type tunnelConn struct {
 	cc  *http2.ClientConn
 	raw net.Conn
+	// dynamic records that this conn authenticated against the registry-backed
+	// (fleet) credential source rather than the static env map — the one fact
+	// ServeHTTP knows and pingLoop needs for pingCadence.
+	dynamic bool
 }
 
 type TunnelHub struct {
@@ -126,6 +149,10 @@ func (h *TunnelHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// there is exactly one 401 below regardless of which source (or neither)
 	// missed; a caller cannot distinguish "wrong static token" from "unknown
 	// dynamic channel" from "wrong dynamic token" by response shape.
+	// viaDynamic is that branch's other output: which source admitted this
+	// conn decides its ping cadence (pingCadence), and this is the only place
+	// that fact is known.
+	viaDynamic := false
 	if !authOK && name != "" && hasBearer {
 		h.mu.Lock()
 		wantHash, dynOK := h.dynamicAuth[name]
@@ -134,6 +161,7 @@ func (h *TunnelHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			sum := sha256.Sum256([]byte(token))
 			gotHash := hex.EncodeToString(sum[:])
 			authOK = subtle.ConstantTimeCompare([]byte(gotHash), []byte(wantHash)) == 1
+			viaDynamic = authOK
 		}
 	}
 	if !authOK {
@@ -189,19 +217,23 @@ func (h *TunnelHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if old := h.conns[name]; old != nil {
 		old.raw.Close() // a re-register replaces the previous channel
 	}
-	h.conns[name] = &tunnelConn{cc: cc, raw: conn}
+	h.conns[name] = &tunnelConn{cc: cc, raw: conn, dynamic: viaDynamic}
 	h.mu.Unlock()
 	log.Printf("edge: tunnel %s: connected from %s", name, conn.RemoteAddr())
-	go h.pingLoop(name, cc, conn)
+	go h.pingLoop(name, cc, conn, viaDynamic)
 }
 
 // pingLoop is the edge-side liveness check: a dead ping closes the raw conn
 // and unregisters the channel, so requests fail fast to 502 instead of
 // hanging on a black-holed TCP session (the venue-Wi-Fi failure mode).
-func (h *TunnelHub) pingLoop(name string, cc *http2.ClientConn, raw net.Conn) {
+// dynamic carries the credential source through from ServeHTTP: fleet
+// channels reap on a tighter bound because that bound is their failover
+// window (see pingCadence).
+func (h *TunnelHub) pingLoop(name string, cc *http2.ClientConn, raw net.Conn, dynamic bool) {
+	every, timeout := pingCadence(dynamic)
 	for {
-		time.Sleep(tunnelPingEvery)
-		ctx, cancel := context.WithTimeout(context.Background(), tunnelPingTimeout)
+		time.Sleep(every)
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
 		err := cc.Ping(ctx)
 		cancel()
 		if err != nil {
