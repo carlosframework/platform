@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -18,6 +19,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 )
 
@@ -37,6 +39,37 @@ type Record struct {
 	Channel   string    `json:"channel"`
 	CreatedAt time.Time `json:"created_at"`
 	CreatedBy string    `json:"created_by,omitempty"`
+
+	// --- shape fields (2026-08-10 route-records design §3) --------------
+	// Every one is omitempty with a zero value that reproduces the mint
+	// reconcile hardcoded before they existed: a record written by an older
+	// console still materializes a byte-identical route.
+
+	// Kind is the route class: "instance" | "service" | "static". Empty
+	// means "instance", which is what reconcile minted unconditionally
+	// before this field existed.
+	Kind string `json:"kind,omitempty"`
+	// Addr is a TCP upstream as host:port, for whole-app tenants whose
+	// process the platform does not spawn (kass, keymail, titogo, the
+	// consoles). Set means the route proxies to it and derives no socket.
+	Addr string `json:"addr,omitempty"`
+	// Unit is the systemd unit that owns this route's process, so adoption
+	// can cycle it (console.service — issue #110). See registry.Route.Unit
+	// for why a typo here is a route whose adoption silently restarts
+	// nothing; ValidateShape is the door that refuses one.
+	Unit string `json:"unit,omitempty"`
+	// Hibernate is a POINTER because absent and false are different facts:
+	// every record already in a production bucket has no such key, and a
+	// plain bool would read those as false and un-hibernate the fleet on
+	// the first pass after deploy. nil = HibernateOrDefault's derivation.
+	Hibernate *bool `json:"hibernate,omitempty"`
+	// Environment is the named config bundle this route binds to ("" = the
+	// app's default bundle alone). The second member-facing axis of
+	// `carlos route`, and owned by this record for the same reason Channel
+	// is (design §5).
+	Environment string `json:"environment,omitempty"`
+	// StatusNamed opts this app into being named on the public status page.
+	StatusNamed bool `json:"status_named,omitempty"`
 }
 
 // Manifest is the wire shape at apps/<sqid>/<app>/instances.json — the app's
@@ -138,6 +171,97 @@ func ValidHostShape(host string) bool {
 		}
 	}
 	return true
+}
+
+// KindOrDefault resolves the record's route class. "" means "instance" —
+// the class reconcile minted unconditionally before Kind existed, and so
+// the only value that keeps a legacy record materializing unchanged.
+func (r Record) KindOrDefault() string {
+	if r.Kind == "" {
+		return "instance"
+	}
+	return r.Kind
+}
+
+// DerivesPaths reports whether this record's route builds filesystem paths
+// out of its host — the <host>.sock and <host>.db segments. It is the hinge
+// two separate rules turn on: which host validator applies (ValidRecordHost:
+// a host that becomes a path segment stays suffix-pinned, one that does not
+// needs only a valid shape), and what hibernation defaults to (only a route
+// with a socket has a process for the activator to wake).
+func (r Record) DerivesPaths() bool {
+	return r.KindOrDefault() == "instance" && r.Addr == ""
+}
+
+// HibernateOrDefault resolves the tri-state. An explicit value wins. Absent
+// derives: a socket-backed instance hibernates (the activator model, and
+// what reconcile minted unconditionally before this field existed, so every
+// legacy record is unchanged), and everything else does not — a static
+// route has no process to wake, and an addr-backed tenant is always on.
+func (r Record) HibernateOrDefault() bool {
+	if r.Hibernate != nil {
+		return *r.Hibernate
+	}
+	return r.DerivesPaths()
+}
+
+// ValidKind pins the record's route-class vocabulary to the set `carlos
+// add` documents. "status" is deliberately absent: the fleet status page's
+// route is the platform's own, not an app's, and nothing should be able to
+// mint one from an app-scoped record.
+func ValidKind(kind string) bool {
+	switch kind {
+	case "", "instance", "service", "static":
+		return true
+	}
+	return false
+}
+
+// ValidateShape checks the §3 fields at the door, before a record is written
+// or materialized. The rails live at the door, exactly as they do for
+// registry.SetCaps and SetChannel — Upsert validates no column at all, so a
+// value that reaches the row unvalidated is discovered months later as an
+// adopt pass that restarted nothing (the `-backing unti` incident, cli.go).
+func ValidateShape(rec Record) error {
+	if !ValidKind(rec.Kind) {
+		return fmt.Errorf("kind %q: want instance, service or static (empty means instance)", rec.Kind)
+	}
+	if rec.Addr != "" {
+		h, p, err := net.SplitHostPort(rec.Addr)
+		if err != nil || h == "" || p == "" {
+			return fmt.Errorf("addr %q: want a TCP upstream as host:port (e.g. 127.0.0.1:8090)", rec.Addr)
+		}
+	}
+	if rec.Unit != "" && !registry.ValidUnitName(rec.Unit) {
+		return fmt.Errorf("unit %q: want a systemd service unit name (e.g. console.service)", rec.Unit)
+	}
+	if rec.KindOrDefault() == "static" {
+		if rec.Addr != "" {
+			return errors.New("kind static with addr: a static route serves a file tree and proxies to nothing — drop one of the two")
+		}
+		if rec.Unit != "" {
+			return errors.New("kind static with unit: a static route has no process for a unit to own — drop one of the two")
+		}
+		if rec.Hibernate != nil && *rec.Hibernate {
+			return errors.New("kind static with hibernate: a static route has no process to wake, so arming the activator for it would wedge the host — drop hibernate")
+		}
+	}
+	return nil
+}
+
+// ValidRecordHost applies the host rail this record actually needs (design
+// §3.2). ValidHost is path-traversal defence: it is what keeps a hostile
+// host from reaching the <host>.sock and <host>.db path segments as anything
+// but an opaque, safe component, and it stays exactly where that danger is.
+// A record that derives no filesystem path has no such exposure — its host
+// reaches a bucket key and the edge's routing table only — so it needs the
+// shape check alone, which is what lets an apex (carloku.com) or a console's
+// own hostname be expressed at all.
+func ValidRecordHost(rec Record, domain string) bool {
+	if rec.DerivesPaths() {
+		return ValidHost(rec.Host, domain)
+	}
+	return ValidHostShape(rec.Host)
 }
 
 // regionPoolRe is the shared charset for a region or pool code: lowercase
