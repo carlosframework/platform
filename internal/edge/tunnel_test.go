@@ -1,13 +1,28 @@
 package edge
 
 import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
+	"log"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/carlosframework/platform/internal/registry"
 )
+
+// sha256Hex is the test-side mirror of what FleetChannelAuth stores and
+// SetDynamicAuth consumes: the sha256 hex of a bearer token, never the
+// plaintext.
+func sha256Hex(s string) string {
+	sum := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(sum[:])
+}
 
 // tunnelReq builds a request that is well-formed EXCEPT for the credentials
 // under test: valid upgrade headers, so the auth cases below can only fail on
@@ -128,6 +143,133 @@ func TestTunnelRegisterRejectsUnknownPath(t *testing.T) {
 	hub.ServeHTTP(rec, req)
 	if rec.Code != http.StatusNotFound {
 		t.Fatalf("got %d, want 404", rec.Code)
+	}
+}
+
+// TestTunnelRegisterAcceptsDynamicToken proves the second credential source:
+// a channel name containing "/" (the "<fleet>/<label>" shape ValidTunnelName
+// would refuse) authenticates against a token hash set via SetDynamicAuth,
+// hashing the presented token and comparing against the stored hash rather
+// than the plaintext.
+func TestTunnelRegisterAcceptsDynamicToken(t *testing.T) {
+	hub := NewTunnelHub("tunnel.test", nil)
+	hub.SetDynamicAuth(map[string]string{"acme/pi-1": sha256Hex("tok")})
+	rec := httptest.NewRecorder()
+	hub.ServeHTTP(rec, tunnelReq("acme/pi-1", "tok"))
+	// Same tell as TestTunnelRegisterAcceptsTokenWiseConnectionHeader: past
+	// auth and the upgrade gate, stopped at the hijack httptest can't do.
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("got %d, want 500 (past auth, stopped at the hijack)", rec.Code)
+	}
+}
+
+func TestTunnelRegisterRejectsWrongDynamicToken(t *testing.T) {
+	hub := NewTunnelHub("tunnel.test", nil)
+	hub.SetDynamicAuth(map[string]string{"acme/pi-1": sha256Hex("tok")})
+	rec := httptest.NewRecorder()
+	hub.ServeHTTP(rec, tunnelReq("acme/pi-1", "wrong"))
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("got %d, want 401", rec.Code)
+	}
+}
+
+func TestTunnelRegisterRejectsUnknownDynamicChannel(t *testing.T) {
+	hub := NewTunnelHub("tunnel.test", nil)
+	hub.SetDynamicAuth(map[string]string{"acme/pi-1": sha256Hex("tok")})
+	rec := httptest.NewRecorder()
+	hub.ServeHTTP(rec, tunnelReq("acme/pi-2", "tok"))
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("got %d, want 401", rec.Code)
+	}
+}
+
+// TestStaticClientStillAuthenticatesAlongsideDynamicSet is the regression: a
+// static env client must keep authenticating unchanged even once a dynamic
+// set is also configured on the same hub (tito hq's plaintext-compare path
+// is untouched by fleet channels landing).
+func TestStaticClientStillAuthenticatesAlongsideDynamicSet(t *testing.T) {
+	hub := NewTunnelHub("tunnel.test", map[string]string{"hq": "sekrit"})
+	hub.SetDynamicAuth(map[string]string{"acme/pi-1": sha256Hex("tok")})
+	rec := httptest.NewRecorder()
+	hub.ServeHTTP(rec, tunnelReq("hq", "sekrit"))
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("static client with a dynamic set also configured: got %d, want 500", rec.Code)
+	}
+}
+
+// TestCloseChannelClosesAndRemovesLiveConn: CloseChannel is the detach/rotate
+// primitive — force-close a live conn and drop it from the map. No real h2
+// handshake needed: CloseChannel only ever touches .raw.
+func TestCloseChannelClosesAndRemovesLiveConn(t *testing.T) {
+	hub := NewTunnelHub("tunnel.test", nil)
+	c1, c2 := net.Pipe()
+	defer c2.Close()
+	hub.mu.Lock()
+	hub.conns["acme/pi-1"] = &tunnelConn{raw: c1}
+	hub.mu.Unlock()
+
+	hub.CloseChannel("acme/pi-1")
+
+	hub.mu.Lock()
+	_, stillThere := hub.conns["acme/pi-1"]
+	hub.mu.Unlock()
+	if stillThere {
+		t.Fatal("CloseChannel left the channel registered")
+	}
+	if _, err := c1.Write([]byte("x")); err == nil {
+		t.Fatal("CloseChannel did not close the raw conn")
+	}
+}
+
+// TestCloseChannelOnUnknownNameIsNoop: closing a name with no live conn must
+// not panic or otherwise misbehave (Reload calls this for every vanished
+// registry entry, whether or not a channel was ever actually connected).
+func TestCloseChannelOnUnknownNameIsNoop(t *testing.T) {
+	hub := NewTunnelHub("tunnel.test", nil)
+	hub.CloseChannel("nosuch/label")
+}
+
+// TestSetDynamicAuthRotationClosesVanishedChannelAndRefusesOldToken pins the
+// brief's exact rotation contract: a token authenticates while its channel is
+// in the dynamic set; once SetDynamicAuth is called WITHOUT that entry (the
+// shape a rotate/detach registry poll produces), any live conn for it is
+// force-closed and the old token is refused on the very next dial — not left
+// to die on its own on the next failed ping.
+func TestSetDynamicAuthRotationClosesVanishedChannelAndRefusesOldToken(t *testing.T) {
+	hub := NewTunnelHub("tunnel.test", nil)
+	hub.SetDynamicAuth(map[string]string{"acme/pi-1": sha256Hex("tok")})
+
+	// Valid while present.
+	rec := httptest.NewRecorder()
+	hub.ServeHTTP(rec, tunnelReq("acme/pi-1", "tok"))
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("initial dynamic dial: got %d, want 500", rec.Code)
+	}
+
+	// A live established channel for that name.
+	c1, c2 := net.Pipe()
+	defer c2.Close()
+	hub.mu.Lock()
+	hub.conns["acme/pi-1"] = &tunnelConn{raw: c1}
+	hub.mu.Unlock()
+
+	// Rotate: the entry vanishes from the dynamic set entirely.
+	hub.SetDynamicAuth(map[string]string{})
+
+	hub.mu.Lock()
+	_, stillThere := hub.conns["acme/pi-1"]
+	hub.mu.Unlock()
+	if stillThere {
+		t.Fatal("SetDynamicAuth left the vanished channel's live conn registered")
+	}
+	if _, err := c1.Write([]byte("x")); err == nil {
+		t.Fatal("SetDynamicAuth did not close the vanished channel's raw conn")
+	}
+
+	rec2 := httptest.NewRecorder()
+	hub.ServeHTTP(rec2, tunnelReq("acme/pi-1", "tok"))
+	if rec2.Code != http.StatusUnauthorized {
+		t.Fatalf("old token after rotation: got %d, want 401", rec2.Code)
 	}
 }
 
@@ -258,11 +400,29 @@ func TestEnableTunnelsFromEnv(t *testing.T) {
 			t.Fatal("hub armed with no CARLOS_TUNNEL_HOST")
 		}
 	})
-	t.Run("host with no clients", func(t *testing.T) {
+	// A host with no STATIC clients is valid: fleet channels (SetDynamicAuth,
+	// wired by Reload from the registry) can populate the hub with no static
+	// env config at all — the hub still has to exist for those to land on.
+	// I2 (final customer-fleets review): zero static clients is legitimate
+	// (fleet-channels-only), but it's also exactly what a typo'd
+	// CARLOS_TUNNEL_CLIENTS var name silently produces — an explicit warning
+	// must land in the log so the two are distinguishable there, not just
+	// inferable from a client count.
+	t.Run("host with no static clients is valid but warns", func(t *testing.T) {
 		t.Setenv("CARLOS_TUNNEL_HOST", "tunnel.test")
 		t.Setenv("CARLOS_TUNNEL_CLIENTS", "")
-		if err := enableTunnelsFromEnv(newEdge()); err == nil {
-			t.Fatal("want an error: a registration endpoint nobody can authenticate against")
+		e := newEdge()
+		var buf bytes.Buffer
+		log.SetOutput(&buf)
+		t.Cleanup(func() { log.SetOutput(os.Stderr) })
+		if err := enableTunnelsFromEnv(e); err != nil {
+			t.Fatalf("CARLOS_TUNNEL_HOST with no static clients: %v", err)
+		}
+		if e.tunnels == nil {
+			t.Fatal("hub not armed with no static clients configured")
+		}
+		if !strings.Contains(buf.String(), "WARNING: no static tunnel clients configured") {
+			t.Fatalf("log = %q, want a WARNING about no static tunnel clients", buf.String())
 		}
 	})
 	t.Run("invalid channel name", func(t *testing.T) {
@@ -284,6 +444,170 @@ func TestEnableTunnelsFromEnv(t *testing.T) {
 			t.Fatalf("hub not armed on the configured host")
 		}
 	})
+}
+
+// TestReloadWiresFleetChannelAuthIntoTunnelHub is Task 3's core integration
+// point: Edge.Reload reads Registry.FleetChannelAuth (Task 1) and pushes it
+// into the hub, with no new polling — the existing 2s Watch->Reload loop is
+// the whole convergence path.
+func TestReloadWiresFleetChannelAuthIntoTunnelHub(t *testing.T) {
+	reg := openReg(t)
+	if err := reg.UpsertFleet(registry.Fleet{Name: "acme", Account: "amadan", Bucket: "acme-data"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.AddFleetBox(registry.FleetBox{Fleet: "acme", Label: "pi-1", TokenHash: sha256Hex("tok"), Status: "active"}); err != nil {
+		t.Fatal(err)
+	}
+	e, err := New(reg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.EnableTunnels(NewTunnelHub("tunnel.test", nil))
+	if err := e.Reload(); err != nil {
+		t.Fatal(err)
+	}
+	rec := httptest.NewRecorder()
+	e.tunnels.ServeHTTP(rec, tunnelReq("acme/pi-1", "tok"))
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("fleet channel auth not wired from the registry: got %d, want 500", rec.Code)
+	}
+}
+
+// TestReloadWithNilTunnelHubIsSafe: most boxes run with no CARLOS_TUNNEL_HOST
+// at all, so e.tunnels is nil on every Reload — the fleet-auth wiring must be
+// guarded, not assume a hub exists.
+func TestReloadWithNilTunnelHubIsSafe(t *testing.T) {
+	e, err := New(openReg(t), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Reload(); err != nil {
+		t.Fatalf("Reload with no tunnel hub configured: %v", err)
+	}
+}
+
+// TestReloadDetachedFleetBoxClosesLiveChannel proves the rotate/detach
+// convergence bound end to end through Reload: a box detached in the
+// registry has its live conn force-closed on the very next reload, the same
+// poll Watch drives every ~2s.
+func TestReloadDetachedFleetBoxClosesLiveChannel(t *testing.T) {
+	reg := openReg(t)
+	if err := reg.UpsertFleet(registry.Fleet{Name: "acme", Account: "amadan", Bucket: "acme-data"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.AddFleetBox(registry.FleetBox{Fleet: "acme", Label: "pi-1", TokenHash: sha256Hex("tok"), Status: "active"}); err != nil {
+		t.Fatal(err)
+	}
+	e, err := New(reg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hub := NewTunnelHub("tunnel.test", nil)
+	e.EnableTunnels(hub)
+	if err := e.Reload(); err != nil {
+		t.Fatal(err)
+	}
+
+	// A live channel, as if the box had already dialed in successfully.
+	c1, c2 := net.Pipe()
+	defer c2.Close()
+	hub.mu.Lock()
+	hub.conns["acme/pi-1"] = &tunnelConn{raw: c1}
+	hub.mu.Unlock()
+
+	if err := reg.SetFleetBoxStatus("acme", "pi-1", "detached"); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Reload(); err != nil {
+		t.Fatal(err)
+	}
+
+	hub.mu.Lock()
+	_, stillThere := hub.conns["acme/pi-1"]
+	hub.mu.Unlock()
+	if stillThere {
+		t.Fatal("Reload did not close the detached fleet box's live channel")
+	}
+}
+
+// TestRotateVsDetachAsymmetry pins the deliberate difference between the two
+// registry-driven revocation paths, through the real Reload wiring:
+//
+//   - Rotate (SetFleetBoxToken, same box still active): a NEW dial with the
+//     OLD token is refused immediately, but an ALREADY-LIVE channel is left
+//     alone — closing it would take the box's connection down for the gap
+//     between the registry write and the box itself learning its new token.
+//   - Detach (SetFleetBoxStatus "detached"): the hard revocation — an
+//     ALREADY-LIVE channel is force-closed on the very next Reload.
+func TestRotateVsDetachAsymmetry(t *testing.T) {
+	reg := openReg(t)
+	if err := reg.UpsertFleet(registry.Fleet{Name: "acme", Account: "amadan", Bucket: "acme-data"}); err != nil {
+		t.Fatal(err)
+	}
+	oldHash := sha256Hex("old-tok")
+	if err := reg.AddFleetBox(registry.FleetBox{Fleet: "acme", Label: "pi-1", TokenHash: oldHash, Status: "active"}); err != nil {
+		t.Fatal(err)
+	}
+	e, err := New(reg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hub := NewTunnelHub("tunnel.test", nil)
+	e.EnableTunnels(hub)
+	if err := e.Reload(); err != nil {
+		t.Fatal(err)
+	}
+
+	// A live channel, as if pi-1 had already dialed in on the old token.
+	c1, c2 := net.Pipe()
+	defer c2.Close()
+	hub.mu.Lock()
+	hub.conns["acme/pi-1"] = &tunnelConn{raw: c1}
+	hub.mu.Unlock()
+
+	// --- Rotate ---
+	newHash := sha256Hex("new-tok")
+	if err := reg.SetFleetBoxToken("acme", "pi-1", newHash); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Reload(); err != nil {
+		t.Fatal(err)
+	}
+
+	// (a) A NEW dial with the OLD token is refused now.
+	rec := httptest.NewRecorder()
+	hub.ServeHTTP(rec, tunnelReq("acme/pi-1", "old-tok"))
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("rotate: new dial with old token: got %d, want 401", rec.Code)
+	}
+	// A NEW dial with the NEW token is accepted.
+	rec2 := httptest.NewRecorder()
+	hub.ServeHTTP(rec2, tunnelReq("acme/pi-1", "new-tok"))
+	if rec2.Code != http.StatusInternalServerError {
+		t.Fatalf("rotate: new dial with new token: got %d, want 500 (past auth)", rec2.Code)
+	}
+	// (b) The EXISTING live channel from before the rotation is untouched —
+	// that's the designed asymmetry, not a bug.
+	hub.mu.Lock()
+	c, stillLive := hub.conns["acme/pi-1"]
+	hub.mu.Unlock()
+	if !stillLive || c.raw != c1 {
+		t.Fatal("rotate: the pre-existing live channel was closed — rotation must not evict an established session")
+	}
+
+	// --- Detach ---
+	if err := reg.SetFleetBoxStatus("acme", "pi-1", "detached"); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Reload(); err != nil {
+		t.Fatal(err)
+	}
+	hub.mu.Lock()
+	_, stillThere := hub.conns["acme/pi-1"]
+	hub.mu.Unlock()
+	if stillThere {
+		t.Fatal("detach: the live channel from before detach was not closed — detach must be a hard revocation")
+	}
 }
 
 // A tunnel-served host is never activator-managed: the process lives on the
@@ -313,4 +637,66 @@ func TestTunnelRouteIsNeverActivatorManaged(t *testing.T) {
 	if act.served != 0 {
 		t.Fatalf("activator woke a local process for a tunnel-served host (%d call(s))", act.served)
 	}
+}
+
+// TestPingCadence pins the cadence SELECTION rather than wall-clock ping
+// timing: a fleet (dynamic) channel's reap bound is the customer-visible
+// failover window, so it pings tighter, while the static platform channels
+// keep the wider cadence they have always had. Asserting the selection is
+// what lets this be a millisecond test instead of a 25-second one.
+func TestPingCadence(t *testing.T) {
+	if e, to := pingCadence(false); e != tunnelPingEvery || to != tunnelPingTimeout {
+		t.Fatalf("static cadence changed: got %s/%s, want %s/%s", e, to, tunnelPingEvery, tunnelPingTimeout)
+	}
+	// The static numbers themselves, spelled out: a future edit that widened
+	// or narrowed them would otherwise pass the comparison above unnoticed.
+	if tunnelPingEvery != 15*time.Second || tunnelPingTimeout != 10*time.Second {
+		t.Fatalf("static cadence constants moved: %s/%s, want 15s/10s", tunnelPingEvery, tunnelPingTimeout)
+	}
+	if e, to := pingCadence(true); e != fleetPingEvery || to != fleetPingTimeout {
+		t.Fatalf("fleet cadence wrong: got %s/%s, want %s/%s", e, to, fleetPingEvery, fleetPingTimeout)
+	}
+	if fleetPingEvery != 5*time.Second || fleetPingTimeout != 5*time.Second {
+		t.Fatalf("fleet cadence constants moved: %s/%s, want 5s/5s", fleetPingEvery, fleetPingTimeout)
+	}
+}
+
+// TestDynamicChannelMarkedDynamic is the other half of the cadence: knowing
+// WHICH cadence to use means the conn has to remember which credential source
+// admitted it, and only a real handshake (httptest.NewRecorder cannot hijack)
+// ever reaches the point where a conn is stored. Both kinds register against
+// ONE hub, so this also re-proves the two credential sources coexist.
+func TestDynamicChannelMarkedDynamic(t *testing.T) {
+	hub := NewTunnelHub("unused.test", map[string]string{"hq": "sekrit"})
+	hub.SetDynamicAuth(map[string]string{"pi/box-a": sha256Hex("tok")})
+	// The hub answers registration directly here: no route, no edge, no
+	// reserved-hostname routing — this test is about what ServeHTTP stores.
+	srv := httptest.NewServer(hub)
+	defer srv.Close()
+
+	ok := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {})
+	stopDyn := startFakeRemoteHost(t, srv.URL, "pi/box-a", "tok", ok)
+	defer stopDyn()
+	stopStatic := startFakeRemoteHost(t, srv.URL, "hq", "sekrit", ok)
+	defer stopStatic()
+	waitForTunnelState(t, hub, "pi/box-a", "connected", e2eReconnectBound)
+	waitForTunnelState(t, hub, "hq", "connected", e2eReconnectBound)
+
+	if !channelIsDynamic(t, hub, "pi/box-a") {
+		t.Fatal("a channel admitted by the dynamic (fleet) credential source was not marked dynamic — it would ping at the static cadence and its fleet's failover window would be ~25s")
+	}
+	if channelIsDynamic(t, hub, "hq") {
+		t.Fatal("a static env channel was marked dynamic — platform channels must keep the wider cadence")
+	}
+}
+
+func channelIsDynamic(t *testing.T, hub *TunnelHub, name string) bool {
+	t.Helper()
+	hub.mu.Lock()
+	defer hub.mu.Unlock()
+	c := hub.conns[name]
+	if c == nil {
+		t.Fatalf("channel %q is not registered", name)
+	}
+	return c.dynamic
 }

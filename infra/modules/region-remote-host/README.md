@@ -6,10 +6,9 @@ inline policy and access key, limited to exactly the deployment bucket and
 this region's data bucket (wrong-region-fails-at-IAM, the same residency
 property `region-host` gives cloud hosts).
 
-Two consumers: the dev Raspberry Pi (`region_code = "pi"`) landing in this
-PR, and tito's hq box (`region_code = "hq"`) in a later step of the
-remote-host plan. The module is reusable as-is for both — they differ only
-in account and variable values, not shape.
+Consumed by customer fleets (paulca/pi-fleet is the live example) and
+the platform's tito hq box. The module is reusable as-is for both — they
+differ only in account and variable values, not shape.
 
 The S3 action list in the inline policy is not independently chosen: it is
 copied verbatim from `infra/modules/region-host/main.tf`'s

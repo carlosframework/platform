@@ -86,6 +86,8 @@ func main() {
 		RunAccounts(args)
 	case "apps":
 		RunApps(args)
+	case "fleets":
+		RunFleets(args)
 	case "env":
 		RunEnv(args)
 	case "secrets":
@@ -126,7 +128,10 @@ One binary, three roles. "carlos <command> -h" prints a command's own flags.
 
 Your apps — ship and run software on a CARLOS deployment
   auth            log in, see who this terminal is, log out
-  apps            create | delete | restore an app name
+  apps            create | place | delete | restore an app name — -place
+                   fleet/<f> claims and places in one step, and "apps place"
+                   repoints an app's routes and instances onto a customer
+                   fleet or back to ""
   ship            publish a release of an app — -label and -notes name it,
                    and -version is optional once a version target is set
   promote         move a version up the ladder: canary → edge → beta → stable
@@ -150,6 +155,11 @@ Your apps — ship and run software on a CARLOS deployment
 Your deployment — stand up and administer boxes, routes and accounts
   bootstrap       prepare a host: units, dirs, user
   accounts        the tenancy primitive: create | list | migrate
+  fleets          account-owned groups of remote boxes that dial this
+                   console: create | add-box | rotate-token | tag-box |
+                   detach-box | ls — box tokens print exactly once, at mint
+                   or rotate, and a compromised box needs detach-box, not
+                   rotate-token
   add             route a hostname on this box to an app
   remove          drop one of this box's routes
   route           repoint a route's channel or config environment, grant or

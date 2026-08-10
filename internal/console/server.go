@@ -26,6 +26,7 @@ import (
 	"github.com/carlosframework/platform/internal/domains"
 	"github.com/carlosframework/platform/internal/objstore"
 	"github.com/carlosframework/platform/internal/provision"
+	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/status"
 )
@@ -137,6 +138,17 @@ var templates = template.Must(template.New("").Funcs(template.FuncMap{
 	// set, the licence, and why template.HTML is safe there and nowhere
 	// else. Chrome is drawn; emoji stay content.
 	"icon": icon,
+	// join renders fleetPageBox.Tags back into the tag form's editable
+	// text input, comma-separated — the exact grammar SetFleetBoxTags
+	// expects back, so an owner opening the form sees the same string they'd
+	// type to leave it unchanged.
+	"join": strings.Join,
+	// fleetName reads the fleet out of a placement target ("fleet/pi" -> "pi")
+	// so the Placement section can NAME the fleet and link to its page rather
+	// than printing the raw Region value at a customer. A target that does not
+	// parse yields "", which the template's own {{if}} already handles as
+	// "not placed" — the same reading appPlacement itself takes.
+	"fleetName": func(target string) string { f, _ := registry.FleetPlacement(target); return f },
 }).ParseFS(tmplFS, "templates/*.html"))
 
 const (
@@ -148,9 +160,13 @@ const (
 
 // Config is everything the server reads its world through.
 type Config struct {
-	Origin     string            // the console's public origin — the OAuth client_id
-	Keymail    string            // keymail base URL
-	Registry   string            // path to the platform registry DB (read-only here)
+	Origin  string // the console's public origin — the OAuth client_id
+	Keymail string // keymail base URL
+	// Registry is the path to the platform registry DB. Read-mostly (routes,
+	// domains, alerts), but fleets.go's fleet/box/placement doors (customer
+	// fleets plan, Task 7) genuinely write through it via openRegistry
+	// (view.go) — the same cached handle every reader here already uses.
+	Registry   string
 	Releases   release.Store     // the deployment bucket
 	ReleasePub ed25519.PublicKey // pinned channel-pointer verification key
 	// Key signs channel pointers for promote/rollback (CARLOS_RELEASE_KEY).
@@ -341,6 +357,8 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	// Account-scoped and explicit: /a/<sqid>/apps/<app> rather than
 	// account-by-session, so a link a teammate opens lands where you meant.
 	s.mux.HandleFunc("GET /a/{sqid}/{$}", s.handleAccountHome)
+	s.mux.HandleFunc("GET /a/{sqid}/fleet", s.handleAccountFleetTab)
+	s.mux.HandleFunc("GET /a/{sqid}/fleet/byo", s.handleFleetBYO)
 	s.mux.HandleFunc("GET /a/{sqid}/team", s.handleTeam)
 	s.mux.HandleFunc("GET /a/{sqid}/settings", s.handleAccountSettings)
 	// Go 1.22's mux prefers this literal over apps/{app} below — exactly why
@@ -362,9 +380,19 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/canary/retire", s.handleRetireCanary)
 	// The app Settings writes (appsettings.go): owner-only, and delete/move
 	// behind passkey step-up besides.
+	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/place", s.handleAppPlace)
 	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/rename", s.handleAppRename)
 	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/delete", s.handleAppDelete)
 	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/move", s.handleAppMoveAccount)
+
+	// Customer fleets (Task 9): the owner's own remote boxes and what's
+	// placed on them — member-readable, owner-gated for rotate/detach
+	// (fleets.go).
+	s.mux.HandleFunc("GET /a/{sqid}/fleets/{fleet}", s.handleFleetPage)
+	s.mux.HandleFunc("POST /a/{sqid}/fleets/{fleet}/rotate", s.handleFleetRotateBoxPage)
+	s.mux.HandleFunc("POST /a/{sqid}/fleets/{fleet}/detach", s.handleFleetDetachBoxPage)
+	s.mux.HandleFunc("POST /a/{sqid}/fleets/{fleet}/tags", s.handleFleetTagBoxPage)
+	s.mux.HandleFunc("POST /a/{sqid}/fleets/{fleet}/place", s.handleFleetPlacePage)
 	// The object store's destroy door (appsettings.go, issue #55): the account
 	// owner, the bucket name typed out, and a passkey. It is the only console
 	// route that destroys a customer's objects outside the app trash, and
@@ -470,7 +498,7 @@ type page struct {
 	Error   string
 	Welcome bool // one-shot "account created" banner
 
-	ActiveNav string // account nav section this page sits in: "apps" | "team" | "settings"
+	ActiveNav string // account nav section this page sits in: "apps" | "fleet" | "team" | "settings"
 
 	ActiveTab string // app pages: "overview" | "releases" | "instances" | "activity" | "settings"
 	AppName   string // app pages: the {app} segment, for the tab bar and eyebrow
@@ -576,6 +604,49 @@ type page struct {
 
 	// App Settings (appsettings.go): what the tab knows beyond the AppView.
 	Settings *SettingsView
+
+	// /a/{sqid}/fleets/{fleet} (Task 9): the owner's own remote boxes,
+	// joined to their heartbeats, and the account's apps placed on this
+	// fleet. FleetDetail carries only Name/Account/Bucket — registry.Fleet
+	// has no TokenHash on it at all (that lives on FleetBox, never echoed
+	// here — see fleets.go's package doc comment), so putting it straight
+	// on the page is safe.
+	FleetDetail *registry.Fleet
+	FleetBoxes  []fleetPageBox
+	FleetApps   []fleetPagePlacedApp
+	// FleetPlaceableApps is the fleet page's "Place an app here" form: the
+	// account's apps that are not already placed on THIS fleet
+	// (fleetPlaceableApps). Empty means the form renders nothing to choose,
+	// so the form itself is withheld — never an empty select.
+	FleetPlaceableApps []string
+
+	// App Instances tab, "Placement" (Task 6): where this app runs
+	// ("fleet/<name>", or "" for the shared fleet), and the account's own
+	// fleets as the owner's move options. AppPlacementKnown false means the
+	// read FAILED — the section then says so instead of claiming the shared
+	// fleet, and the move form is withheld rather than pre-selecting a guess.
+	AppPlacement      string
+	AppPlacementKnown bool
+	OwnedFleetNames   []string
+
+	// /a/{sqid}/fleet (accountfleet.go): the account-level Fleet TAB, which
+	// is neither of the two pages above — the shared platform fleet as this
+	// account sees it (built from the PUBLIC status/fleet.json aggregate,
+	// never the raw per-box snapshots) and an index of the account's own
+	// fleets. Set only by handleAccountFleetTab; every other page leaves
+	// SharedFleet nil and renders no such section.
+	// FleetsKnown says the AccountFleets read SUCCEEDED, so an empty slice
+	// may be rendered as "no fleets yet" rather than "unknown" — the twin of
+	// sharedFleetCard.PlacementKnown, and load-bearing for the same reason:
+	// nil is otherwise both answers at once.
+	SharedFleet   *sharedFleetCard
+	AccountFleets []accountFleetCard
+	FleetsKnown   bool
+	// RotatedLabel/RotatedToken are set only on the response to a rotate
+	// POST, to show the fresh bearer token exactly once — never stored,
+	// never re-derivable from a later view of this same page.
+	RotatedLabel string
+	RotatedToken string
 }
 
 // IsOwner is the template's one permission question.
@@ -1651,6 +1722,16 @@ func (s *Server) handleAppInstances(w http.ResponseWriter, r *http.Request) {
 	p.Instances = s.instances.Report(r.Context(), p.Detail.Routes)
 	p.AppMetrics = s.appResourceMetrics(r.Context(), p.Detail, acct)
 	p.InstanceRows = assembleInstanceRows(p.Detail, acct, p.AppMetrics)
+	// Placement (Task 6): where this app runs, and where else it could. Soft
+	// like everything else on this tab — a failed read costs the section's
+	// certainty (AppPlacementKnown) and a flash, never the page.
+	placement, fleets, known, warn := s.appPlacementSection(acct, p.AppName)
+	p.AppPlacement = placement
+	p.OwnedFleetNames = fleets
+	p.AppPlacementKnown = known
+	if warn != "" && p.FlashErr == "" {
+		p.FlashErr = warn
+	}
 	if len(p.InstanceRows) == 0 {
 		p.AttachCmd, p.AttachEnable = s.attachHint(r.Context(), acct.Sqid, p.AppName, "stable")
 	}
@@ -1791,31 +1872,54 @@ func normalizeAppName(name string) string {
 // apps/<name>/. This is the ONLY place the claim checks live: both doors
 // call it, so they cannot drift apart. Authentication, rate limits, the
 // audit row and the response are the callers' business.
-func (s *Server) claimApp(ctx context.Context, acct *Account, name, addr string) claimOutcome {
+//
+// placement is an ALREADY-VALIDATED "" or "fleet/<name>" string — the
+// caller (handleAPICreateApp) checks grammar and fleet ownership itself,
+// the same inline checks placeAppTarget's target uses, BEFORE calling this,
+// so an invalid or foreign placement never reaches here at all and never
+// costs a claim attempt. handleNewApp (the browser door) has no placement
+// concept and always passes "".
+//
+// placed, the second return, is what actually ended up stored: placement
+// itself on a successful write, "" on a failed one (or when placement was
+// "" to begin with — nothing was ever asked for). On a successful claim the
+// placement is stamped as a SEPARATE store write, after CreateAppIn — not
+// threaded into that INSERT — because CreateAppIn has many other, unrelated
+// callers; a failure of this second write is logged and does NOT undo the
+// claim (the same best-effort shape ensureAccountManifest below already
+// uses): an app that exists but isn't placed is recoverable with `carlos
+// apps place`, while failing the whole request after the row is already
+// committed would leave the caller unable to tell whether retrying `apps
+// create` means "taken" or "try again". `placed` is what lets the CALLER
+// (handleAPICreateApp, echoed to the wire as "placement") make that failure
+// OBSERVABLE instead of silently trusting the request — a caller that never
+// checks the echo cannot tell "placed" from "claim succeeded, placement
+// silently didn't".
+func (s *Server) claimApp(ctx context.Context, acct *Account, name, addr, placement string) (outcome claimOutcome, placed string) {
 	if !release.ValidApp(name) {
-		return claimInvalid
+		return claimInvalid, ""
 	}
 	// "new" is the literal path segment GET /a/{sqid}/apps/new resolves to —
 	// Go 1.22's mux prefers it over apps/{app}, so an app named "new" could
 	// never be viewed. Reserved before any store write, same as an invalid name.
 	if name == "new" {
-		return claimReserved
+		return claimReserved, ""
 	}
 	// Taken means taken IN THIS ACCOUNT — app names are unique per account,
 	// never globally, so another account's "blog" is not a conflict.
 	if has, err := s.store.HasAppIn(acct.ID, name); err != nil {
-		return claimCheckFailed
+		return claimCheckFailed, ""
 	} else if has {
-		return claimTaken
+		return claimTaken, ""
 	}
 	// The pre-accounts checks still apply to the OPS account, where every
 	// CLI-granted and pre-accounts app lives: a name with grants or bucket
 	// objects there stays claim-proof.
 	if acct.ID == OpsAccountID {
 		if has, err := s.store.HasOwners(name); err != nil {
-			return claimCheckFailed
+			return claimCheckFailed, ""
 		} else if has {
-			return claimTaken
+			return claimTaken, ""
 		}
 	}
 	// The account's own prefix, plus — for ops only — the legacy unqualified
@@ -1838,25 +1942,36 @@ func (s *Server) claimApp(ctx context.Context, acct *Account, name, addr string)
 	for _, prefix := range prefixes {
 		keys, err := s.cfg.Releases.List(ctx, prefix)
 		if err != nil {
-			return claimStoreFailed
+			return claimStoreFailed, ""
 		}
 		if len(keys) > 0 {
-			return claimTaken
+			return claimTaken, ""
 		}
 	}
 	created, err := s.store.CreateAppIn(acct.ID, name, addr, time.Now())
 	if err != nil {
-		return claimCreateFailed
+		return claimCreateFailed, ""
 	}
 	if !created { // lost a claim race after the checks
-		return claimTaken
+		return claimTaken, ""
+	}
+	if placement != "" {
+		if err := s.store.SetAppPlacement(acct.ID, name, placement); err != nil {
+			// Best-effort, like ensureAccountManifest below: the claim itself
+			// already succeeded and must not be undone by this — see this
+			// function's doc comment for why. `placed` stays "" so the
+			// caller's echo tells the truth about it.
+			log.Printf("console: claim %s/%s: set placement %s: %v", acct.Sqid, name, placement, err)
+		} else {
+			placed = placement
+		}
 	}
 	// The app→account linkage needs no manifest of its own any more: it IS the
 	// bucket key path (apps/<sqid>/<app>/…), written by the first ship. The
 	// account's own manifest is what the agent materializes, and minting
 	// already wrote it.
 	s.ensureAccountManifest(ctx, acct)
-	return claimOK
+	return claimOK, placed
 }
 
 // handleNewAppForm is the create-app page; the claim itself stays on
@@ -1893,7 +2008,11 @@ func (s *Server) handleNewApp(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, formPage, http.StatusSeeOther)
 	}
 	name := normalizeAppName(r.FormValue("name"))
-	switch s.claimApp(r.Context(), acct, name, addr) {
+	// The browser door never places at create time, so the second return
+	// (what actually stuck) is always "" here and there is nothing to echo
+	// it to — this form has no placement concept at all.
+	outcome, _ := s.claimApp(r.Context(), acct, name, addr, "")
+	switch outcome {
 	case claimInvalid:
 		fail("Invalid app name — lowercase letters, digits, and dashes, starting with a letter.")
 	case claimReserved:

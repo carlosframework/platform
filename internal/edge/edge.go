@@ -237,6 +237,7 @@ func (e *Edge) Reload() error {
 		// viaTunnel: this host's bytes leave the box over a reverse channel,
 		// which is what disqualifies it from hibernation below.
 		viaTunnel := false
+		fleet, isFleetPlaced := registry.FleetPlacement(t.Region)
 		switch {
 		// Both reverse proxies get the Carlos-Purge response hook
 		// (purge_header.go): the app declares its own cache invalidations on
@@ -277,6 +278,21 @@ func (e *Edge) Reload() error {
 		// wins outright rather than silently falling back to a stale Addr.
 		case t.Tunnel != "" && e.tunnels != nil:
 			p := tunnelProxy(t.Tunnel, e.tunnels)
+			p.ModifyResponse = e.purgeModifier(t)
+			proxy = p
+			viaTunnel = true
+		// Fleet placement (Region == "fleet/<name>", registry.FleetPlacement) is
+		// a customer-fleet route: its bytes leave the box over the SAME reverse
+		// channel a `-tunnel` binding uses, just resolved dynamically per
+		// request rather than to one fixed name — see fleetProxy. Guarded on
+		// e.tunnels for the identical reason the Tunnel case above is: a
+		// fleet-placed route on a hub-less edge degrades to its old Socket/Addr
+		// (or goes unserved) rather than the box silently going dark for a
+		// config gap that isn't its fault. viaTunnel is shared with the Tunnel
+		// case on purpose — a fleet-served instance is exactly as un-wakeable
+		// locally as a `-tunnel`-bound one; see the hibernation comment below.
+		case isFleetPlaced && e.tunnels != nil:
+			p := fleetProxy(fleet, t.FleetBox, e.tunnels)
 			p.ModifyResponse = e.purgeModifier(t)
 			proxy = p
 			viaTunnel = true
@@ -339,12 +355,35 @@ func (e *Edge) Reload() error {
 		// local copy of the app beside the remote one. Leaving such a host out
 		// of `managed` is also what retires the local child a repointed route
 		// left running (RetireExcept, below) — the app moved to the remote
-		// host, so the process it left behind here should go.
+		// host, so the process it left behind here should go. A fleet-placed
+		// route is the identical case (viaTunnel is set for both): whichever
+		// fleet box ends up serving it wakes its OWN local instance — that
+		// box's own activator, a separate process on a separate machine — so
+		// this platform edge must never manage it either. The lease race is
+		// the backstop if the fallback rule (fleetProxy) ever routes two
+		// requests to two different boxes for the same route in a gap.
 		hib := e.act != nil && t.Kind == "instance" && t.Hibernate && !viaTunnel
 		if hib {
 			managed[t.Host] = true
 		}
 		m[t.Host] = upstream{proxy: proxy, route: t, hibernating: hib}
+	}
+	// Fleet channel auth: registry-backed, so this refreshes on the SAME poll
+	// that rebuilds routes — Task 1's Fingerprint moves on every fleet
+	// mutation (including token rotation), and the edge's existing 2s
+	// Watch->Reload loop (below, Watch) is the whole convergence bound for a
+	// rotated or detached box. No hub configured (e.tunnels == nil, the vast
+	// majority of boxes today) means no fleet channels either — same
+	// nil-means-disabled convention as act/cache/staticStore. Errors here
+	// abort the WHOLE reload (routes included), matching e.reg.List() above:
+	// a transient registry read failure must leave both tables exactly as
+	// they were, not blank out fleet auth while routes move on.
+	if e.tunnels != nil {
+		auth, err := e.reg.FleetChannelAuth()
+		if err != nil {
+			return err
+		}
+		e.tunnels.SetDynamicAuth(auth)
 	}
 	e.upstreams.Store(&m)
 	// Reconcile the activator with the new route set: a host un-flagged (or
@@ -866,6 +905,7 @@ func (e *Edge) Watch(stop <-chan struct{}) {
 	// that gap; one redundant reload at startup is the cost of closing it.)
 	var last string
 	errs := 0
+	reloadErrs := 0
 	tick := time.NewTicker(2 * time.Second)
 	defer tick.Stop()
 	for {
@@ -886,11 +926,23 @@ func (e *Edge) Watch(stop <-chan struct{}) {
 		if fp == last {
 			continue
 		}
-		last = fp
+		// last is baselined only on a SUCCESSFUL reload: a fleet detach is a
+		// revocation, and if Reload fails on this tick, the fingerprint it
+		// was meant to apply must not be discarded — baselining it here
+		// (before Reload runs) would make the change invisible to every
+		// later tick until some UNRELATED write moves the fingerprint again,
+		// silently sitting on a revocation that never took effect. Leaving
+		// last unchanged means the very next tick sees the same fp != last
+		// and retries.
 		if err := e.Reload(); err != nil {
-			log.Printf("edge: registry-watch reload failed: %v", err)
+			reloadErrs++
+			if reloadErrs == 1 || reloadErrs%300 == 0 {
+				log.Printf("edge: registry-watch reload failed (#%d): %v", reloadErrs, err)
+			}
 			continue
 		}
+		reloadErrs = 0
+		last = fp
 		log.Printf("edge: registry changed — reloaded (%d route(s))", len(e.current()))
 	}
 }
@@ -972,6 +1024,78 @@ func tunnelProxy(name string, hub *TunnelHub) *httputil.ReverseProxy {
 			scrubInboundPurgeHeader(pr)
 		},
 		Transport: hub.transportFor(name),
+	}
+}
+
+// errFleetDark is the sentinel fleetProxy's Transport returns when fleet has
+// no connected channel at all — neither the route's bound box nor any
+// fallback. fleetProxy's ErrorHandler recognizes it and answers a clean 503
+// with Retry-After: 2 instead of the ReverseProxy default (a 502 with a
+// "context deadline exceeded"-flavored body that reads like a broken backend
+// rather than "no box is home right now, try again shortly").
+var errFleetDark = errors.New("edge: fleet has no connected channel")
+
+// fleetChannelFor picks which channel name to dial for one request against a
+// fleet-placed route, per the brief's binding/fallback rule:
+//
+//  1. boxLabel (the route's bound box, Route.FleetBox) if its channel
+//     "<fleet>/<boxLabel>" is connected.
+//  2. else the first name in ConnectedOfFleet(fleet)'s sorted order — ANY
+//     connected box of the fleet. That box's own activator wakes its
+//     instance locally; a bound-but-different box racing it awake is the
+//     lease's job to arbitrate, not this edge's.
+//  3. else "" — the fleet is dark.
+//
+// boxLabel may be "" (a route that wants a fleet but has no box assigned
+// yet), which just skips straight to the fallback step.
+func fleetChannelFor(fleet, boxLabel string, hub *TunnelHub) string {
+	if boxLabel != "" {
+		if bound := fleet + "/" + boxLabel; hub.State(bound) == "connected" {
+			return bound
+		}
+	}
+	if names := hub.ConnectedOfFleet(fleet); len(names) > 0 {
+		return names[0]
+	}
+	return ""
+}
+
+// fleetProxy reverse-proxies a fleet-placed route (Region == "fleet/<fleet>",
+// registry.FleetPlacement) over whichever channel fleetChannelFor picks —
+// resolved PER REQUEST, mirroring tunnelProxy/transportFor above, so a bound
+// box reconnecting (or a fallback box's channel dropping mid-outage) between
+// two requests is picked up with no Reload needed. Same Host preservation
+// and purge-header discipline as tunnelProxy; the only difference is the
+// no-channel-at-all case, which answers 503 + Retry-After via ErrorHandler
+// instead of falling into ReverseProxy's default 502 (see errFleetDark).
+func fleetProxy(fleet, boxLabel string, hub *TunnelHub) *httputil.ReverseProxy {
+	return &httputil.ReverseProxy{
+		Rewrite: func(pr *httputil.ProxyRequest) {
+			pr.SetXForwarded()
+			pr.Out.URL.Scheme = "https"
+			pr.Out.URL.Host = pr.In.Host // h2 :authority = the real hostname
+			pr.Out.Host = pr.In.Host
+			scrubInboundPurgeHeader(pr)
+		},
+		Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+			name := fleetChannelFor(fleet, boxLabel, hub)
+			if name == "" {
+				return nil, errFleetDark
+			}
+			return hub.transportFor(name).RoundTrip(req)
+		}),
+		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
+			if errors.Is(err, errFleetDark) {
+				w.Header().Set("Retry-After", "2")
+				http.Error(w, "fleet unreachable: no connected box", http.StatusServiceUnavailable)
+				return
+			}
+			// Any other transport failure (e.g. the picked channel died between
+			// fleetChannelFor's check and the RoundTrip call) — same shape as
+			// httputil.ReverseProxy's own default handler: log and 502.
+			log.Printf("edge: fleet %s proxy error: %v", fleet, err)
+			w.WriteHeader(http.StatusBadGateway)
+		},
 	}
 }
 
@@ -1221,19 +1345,29 @@ func enableStaticFromEnv(e *Edge, dataDir string) error {
 }
 
 // enableTunnelsFromEnv arms the reverse-channel hub when the environment
-// names a reserved hostname (CARLOS_TUNNEL_HOST) and its authorized clients
-// (CARLOS_TUNNEL_CLIENTS, "name=token[,name=token]"). No CARLOS_TUNNEL_HOST is
-// not an error: the box simply serves no tunnels, and routes with Tunnel set
-// keep whatever local backend they have (Reload's tunnel case is guarded on
-// the hub). A host WITH no usable clients IS an error — it would open a
-// registration endpoint no one can ever authenticate against, which reads
-// like a working tunnel edge right up until a host tries to dial it.
+// names a reserved hostname (CARLOS_TUNNEL_HOST); CARLOS_TUNNEL_CLIENTS
+// ("name=token[,name=token]") names its STATIC authorized clients, which may
+// legitimately be empty. No CARLOS_TUNNEL_HOST is not an error: the box
+// simply serves no tunnels at all, and routes with Tunnel set keep whatever
+// local backend they have (Reload's tunnel case is guarded on the hub) — no
+// fleet channels either, since those need a hub to land on just as much as a
+// static client does.
 //
-// Channel names are validated here, at the only place a name enters the
+// A host with no static clients configured IS still valid, unlike before
+// fleet channels existed: the hub also serves customer-fleet boxes, whose
+// credentials come from the registry (Reload -> SetDynamicAuth), not this
+// env var — a box that only ever hosts fleet channels legitimately runs with
+// CARLOS_TUNNEL_CLIENTS unset. The registration endpoint this arms is not
+// "no one can ever authenticate against" in that case; it is "no STATIC
+// client can," which the operator chose on purpose.
+//
+// Static channel names are validated here, at the only place one enters the
 // process from config: a name the CLI would refuse (registry.ValidTunnelName,
 // what `carlos route -tunnel` enforces) can never match a route's Tunnel
 // column, so such a client would authenticate, connect, and silently carry no
-// traffic at all. Fail the boot instead, naming the entry.
+// traffic at all. Fail the boot instead, naming the entry. Dynamic (fleet)
+// channel names are validated separately, at the registry writer
+// (AddFleetBox) — they are never parsed from this env var.
 func enableTunnelsFromEnv(e *Edge) error {
 	host := os.Getenv("CARLOS_TUNNEL_HOST")
 	if host == "" {
@@ -1243,9 +1377,6 @@ func enableTunnelsFromEnv(e *Edge) error {
 	if err != nil {
 		return err
 	}
-	if len(clients) == 0 {
-		return fmt.Errorf("CARLOS_TUNNEL_HOST=%s set but CARLOS_TUNNEL_CLIENTS is empty", host)
-	}
 	for _, name := range slices.Sorted(maps.Keys(clients)) {
 		if !registry.ValidTunnelName(name) {
 			return fmt.Errorf("CARLOS_TUNNEL_CLIENTS: %q is not a valid tunnel name — want [a-z0-9-]{1,32}, and it must match a route's -tunnel to carry anything", name)
@@ -1253,11 +1384,21 @@ func enableTunnelsFromEnv(e *Edge) error {
 	}
 	e.EnableTunnels(NewTunnelHub(host, clients))
 	// Rebuild the route table so tunnel-backed routes that were skipped (or
-	// left on their old socket/addr) by the startup reload pick up the hub.
+	// left on their old socket/addr) by the startup reload pick up the hub,
+	// and so fleet channel auth (SetDynamicAuth) gets its first load.
 	if err := e.Reload(); err != nil {
 		return fmt.Errorf("reload after EnableTunnels: %w", err)
 	}
-	log.Printf("edge: tunnel hub armed on %s (%d client(s))", host, len(clients))
+	log.Printf("edge: tunnel hub armed on %s (%d static client(s))", host, len(clients))
+	if len(clients) == 0 {
+		// Zero static clients is legitimate (doc comment above), but it is
+		// ALSO exactly what a typo'd CARLOS_TUNNEL_CLIENTS var name produces
+		// (the env var silently reads empty rather than failing to parse) —
+		// an operator staring at logs needs this distinguishable from "I
+		// meant to run fleet-channels-only," not inferred from a client
+		// count buried in the line above.
+		log.Printf("edge: WARNING: no static tunnel clients configured — fleet channels only")
+	}
 	return nil
 }
 

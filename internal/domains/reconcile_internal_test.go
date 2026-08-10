@@ -18,6 +18,8 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/carlosframework/platform/internal/registry"
 )
 
 // writeWildcardPEM writes a self-signed cert for name valid until notAfter,
@@ -110,5 +112,48 @@ func TestCertExpiryWildcardFallback(t *testing.T) {
 	// Nothing at all → 0, unknown, never a guess.
 	if got := hostCertExpiry(dir, "kass.zzz.oncarlos.com", "oncarlos.com"); got != 0 {
 		t.Fatalf("hostCertExpiry with no files = %d, want 0", got)
+	}
+}
+
+// TestMintedRouteCarriesRegionAndDropsSocketWhenFleetPlaced: a minted
+// platform apex must carry its source's Region so the edge dispatches it
+// through the same fleet channel — but when that Region is a fleet
+// placement, the source's Socket is a path on the FLEET BOX, not this
+// platform process, so it must NOT be copied onto the mint (I1, final
+// customer-fleets review).
+func TestMintedRouteCarriesRegionAndDropsSocketWhenFleetPlaced(t *testing.T) {
+	src := registry.Route{
+		Kind:    "instance",
+		Socket:  "/run/carlos/acme.sock",
+		Region:  registry.PlacementTarget("pi"),
+		Status:  "ready",
+		App:     "acme",
+		Account: "abs",
+	}
+	rt := mintedRoute("acme.abs.oncarlos.com", "acme", "abs", src)
+	if rt.Region != src.Region {
+		t.Fatalf("mintedRoute Region = %q, want %q (fleet-placed source)", rt.Region, src.Region)
+	}
+	if rt.Socket != "" {
+		t.Fatalf("mintedRoute Socket = %q, want empty — a fleet-placed source's socket lives on the fleet box, not here", rt.Socket)
+	}
+
+	// A plain (non-fleet) Region is still copied, and Socket is still copied
+	// too, unchanged from today's behavior — only the fleet-placed case
+	// clears it.
+	src2 := registry.Route{
+		Kind:    "instance",
+		Socket:  "/run/carlos/acme.sock",
+		Region:  "ie",
+		Status:  "ready",
+		App:     "acme",
+		Account: "abs",
+	}
+	rt2 := mintedRoute("acme.abs.oncarlos.com", "acme", "abs", src2)
+	if rt2.Region != "ie" {
+		t.Fatalf("mintedRoute Region = %q, want %q (plain region)", rt2.Region, "ie")
+	}
+	if rt2.Socket != src2.Socket {
+		t.Fatalf("mintedRoute Socket = %q, want %q — a non-fleet source's socket is still copied", rt2.Socket, src2.Socket)
 	}
 }

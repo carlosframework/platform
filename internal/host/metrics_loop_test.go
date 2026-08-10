@@ -15,6 +15,7 @@ import (
 
 	"github.com/carlosframework/platform/internal/metrics"
 	"github.com/carlosframework/platform/internal/release"
+	"github.com/carlosframework/platform/internal/status"
 )
 
 // TestSamplerTickAndFlush is the brief's Step-1 test, verbatim: two ticks
@@ -85,6 +86,77 @@ func TestSamplerTickAndFlush(t *testing.T) {
 	}
 	if _, ok := day.Hours["10"]; !ok {
 		t.Fatalf("hour 10 not rolled up: %v", day.Hours)
+	}
+}
+
+// ---- Task 5 (customer-fleets plan) fix round: metrics loop honors the fleet prefix ----
+
+// TestMetricsLoopStoreHonorsFleetPrefix pins the review fix: metricsLoop's
+// store must be wrapped in release.NewPrefixStore(CARLOS_STATUS_PREFIX)
+// exactly like statusLoop's, so a fleet box's raw samples, day rollup, and
+// alert state land under its own fleets/<name>/ namespace — not the shared
+// metrics/boxes/ + alerts/boxes/ paths a platform box uses. Without this, a
+// customer's Pi would surface on the platform operator's monitoring page
+// (console metricsview lists metrics/boxes/) and a threshold breach would
+// page the platform's own alert webhook for customer hardware. Exercises
+// metricsFlush and alertTick through a release.NewPrefixStore-wrapped
+// store — the same composition metricsLoop's store-construction line now
+// produces — rather than reimplementing the wrapping.
+func TestMetricsLoopStoreHonorsFleetPrefix(t *testing.T) {
+	ctx := context.Background()
+	under := release.NewDirStore(t.TempDir())
+	s := release.NewPrefixStore(under, "fleets/pi/")
+	box := "pi-box"
+
+	// --- metricsFlush: raw chunk + day rollup land under the prefix -------
+	sm := &sampler{}
+	at := time.Date(2026, 8, 2, 10, 59, 30, 0, time.UTC)
+	mem, disk := 0.5, 0.3
+	probes := func(now time.Time) sampleProbes {
+		return sampleProbes{
+			procStat: func() *metrics.CPUCounters { return nil },
+			loadavg:  func() (*float64, *float64, *float64) { return nil, nil, nil },
+			memFrac:  func() *float64 { return &mem },
+			diskFrac: func() *float64 { return &disk },
+			units:    func() map[string]unitRaw { return nil },
+			now:      func() time.Time { return now },
+		}
+	}
+	sm.tick(probes(at))
+	sm.tick(probes(at.Add(2 * time.Minute))) // crosses the 10 -> 11 hour boundary
+	if err := metricsFlush(ctx, s, box, sm, at.Add(2*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := under.Get(ctx, "fleets/pi/metrics/boxes/pi-box/raw/2026-08-02-10.json"); err != nil {
+		t.Errorf("raw chunk not under the fleet prefix: %v", err)
+	}
+	if _, _, err := under.Get(ctx, "metrics/boxes/pi-box/raw/2026-08-02-10.json"); err == nil {
+		t.Error("raw chunk leaked into the shared (unprefixed) metrics namespace")
+	}
+	if _, _, err := under.Get(ctx, "fleets/pi/metrics/boxes/pi-box/days/2026-08-02.json"); err != nil {
+		t.Errorf("day rollup not under the fleet prefix: %v", err)
+	}
+
+	// --- alertTick: published alert state lands under the prefix too ------
+	rules := metrics.DefaultRules()
+	st := &metrics.AlertState{V: 1, Box: box, Rules: map[string]metrics.RuleState{}}
+	firing := 0.95
+	latest := metrics.Sample{At: at, Host: metrics.HostSample{DiskFrac: &firing}}
+	statePath := filepath.Join(t.TempDir(), "monitor", "alerts.json")
+	noPost := func(string, []byte) error { return nil }
+	if err := alertTick(ctx, s, box, rules, st, latest, statePath, "", noPost); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := under.Get(ctx, "fleets/pi/"+metrics.AlertKey(box)); err != nil {
+		t.Errorf("alert state not under the fleet prefix: %v", err)
+	}
+	if _, _, err := under.Get(ctx, metrics.AlertKey(box)); err == nil {
+		t.Error("alert state leaked into the shared (unprefixed) alerts namespace — would page the platform webhook for customer hardware")
+	}
+
+	// --- empty prefix (every platform box today) is a pure passthrough ----
+	if got := release.NewPrefixStore(under, ""); got != release.Store(under) {
+		t.Errorf("NewPrefixStore with empty prefix = %v, want the underlying store unchanged", got)
 	}
 }
 
@@ -797,4 +869,52 @@ func TestLogRejectedAlertOverrides(t *testing.T) {
 	if strings.Contains(out, "CARLOS_ALERT_MEM_PCT") || strings.Contains(out, "CARLOS_ALERT_CPU_PCT") {
 		t.Errorf("an accepted or unset override was logged: %q", out)
 	}
+}
+
+// TestMetricsBoxLabelUsesFleetIdentity is I5 (final customer-fleets
+// review): metricsLoop's published label must be the SAME resolved
+// fleet-box identity statusLoop uses (fleetidentity.go's
+// FleetIdentity.Label), never status.Label(machineID)'s hashed pseudonym,
+// whenever CARLOS_FLEET is set — otherwise a fleet box's metrics/alerts
+// would land under a different key than its own heartbeat.
+func TestMetricsBoxLabelUsesFleetIdentity(t *testing.T) {
+	const machineID = "test-machine-id"
+
+	t.Run("no fleet env falls back to the hashed pseudonym", func(t *testing.T) {
+		got := metricsBoxLabel(envFunc(map[string]string{}), machineID)
+		if want := status.Label(machineID); got != want {
+			t.Fatalf("box label = %q, want the hashed pseudonym %q", got, want)
+		}
+	})
+
+	t.Run("fleet env resolves to the fleet-box label", func(t *testing.T) {
+		got := metricsBoxLabel(envFunc(map[string]string{
+			"CARLOS_FLEET":     "pi",
+			"CARLOS_FLEET_BOX": "pi-box",
+		}), machineID)
+		if got != "pi-box" {
+			t.Fatalf("box label = %q, want %q (the fleet-box label, not a hash of %q)", got, "pi-box", machineID)
+		}
+		if got == status.Label(machineID) {
+			t.Fatalf("box label collided with the hashed pseudonym — fleet identity was not used")
+		}
+	})
+
+	t.Run("invalid fleet identity degrades to the hashed pseudonym and warns", func(t *testing.T) {
+		var buf bytes.Buffer
+		prev := log.Writer()
+		log.SetOutput(&buf)
+		defer log.SetOutput(prev)
+
+		got := metricsBoxLabel(envFunc(map[string]string{
+			"CARLOS_FLEET": "pi",
+			// no CARLOS_FLEET_BOX, no CARLOS_TUNNEL_NAME to derive one from.
+		}), machineID)
+		if want := status.Label(machineID); got != want {
+			t.Fatalf("box label = %q, want the hashed pseudonym %q on invalid identity", got, want)
+		}
+		if !strings.Contains(buf.String(), "hashed pseudonym") {
+			t.Errorf("invalid fleet identity logged nothing: %q", buf.String())
+		}
+	})
 }

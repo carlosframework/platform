@@ -655,6 +655,17 @@ func firstReadyUpstream(routes []registry.Route, k appKey) *registry.Route {
 // this path (IMPORTANT 3), so a binding is no longer silently lost here —
 // but a row this function rebuilds is still not one the route verb hands an
 // operator, which is why the CLI refusal exists on top of the preservation.
+//
+// Region is copied from src (customer-fleets follow-up): a fleet-placed
+// source's minted apex must carry the same "fleet/<name>" Region so the
+// platform edge dispatches it through the fleet's channel rather than
+// treating it as unconstrained. When src is fleet-placed
+// (registry.FleetPlacement(src.Region)), Socket is deliberately left empty
+// even though it was just copied above the src.Kind == "static" carve-out
+// would otherwise leave it — a fleet-placed source's Socket is a path on
+// the FLEET BOX, not this platform process, so copying it verbatim onto the
+// minted apex would give it a dead local socket instead of letting it ride
+// the fleet dispatch Region now enables.
 func mintedRoute(host, app, account string, src registry.Route) registry.Route {
 	rt := registry.Route{
 		Host:     host,
@@ -666,9 +677,13 @@ func mintedRoute(host, app, account string, src registry.Route) registry.Route {
 		Status:   "ready",
 		Platform: true,
 		Account:  account,
+		Region:   src.Region,
 	}
 	if src.Kind == "static" {
 		rt.Channel = src.Channel
+	}
+	if _, ok := registry.FleetPlacement(src.Region); ok {
+		rt.Socket = ""
 	}
 	return rt
 }

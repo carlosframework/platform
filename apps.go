@@ -30,10 +30,11 @@ import (
 	"strings"
 	"time"
 
+	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 )
 
-const appsUsage = `usage: carlos apps <create|delete|restore> [flags] <app>
+const appsUsage = `usage: carlos apps <create|place|delete|restore> [flags] <app>
 
   create -app <name> [flags]   claim a new app name in an account, through
                   the console API — the same claim the console's New app
@@ -42,6 +43,24 @@ const appsUsage = `usage: carlos apps <create|delete|restore> [flags] <app>
                   form is not, and is the fallback. Signed-in mode only:
                   in direct bucket mode the first ship brings an app into
                   existence, and "console grant" is the box-side path.
+       -place fleet/<f>        place the app on a customer fleet at the same
+                  instant it is created — equivalent to running "apps place"
+                  right after, but works even though the fresh app has zero
+                  routes yet (the console stores placement on the app record
+                  itself, not only on its routes). Validated the same way
+                  -target below is: the grammar here, ownership server-side;
+                  an invalid or foreign fleet refuses the WHOLE create.
+
+  place -app <name> -target fleet/<f>|""   repoint where an app's routes —
+                  and its already-provisioned instances — should run: onto a
+                  customer fleet ("fleet/<name>", a fleet your account owns),
+                  or "" to clear back to platform-served. Every NEW instance
+                  created afterwards inherits this target automatically;
+                  every instance that already exists is repointed by this
+                  call itself. -target is MANDATORY, not optional despite the
+                  "" spelling — leaving it off is a usage error, never a
+                  silent clear (a fleet box retires an app's routes on its
+                  next reconcile the moment placement reads empty).
 
   delete [flags] <app>    move an app to the Trash: every route drops
                   (custom domains included), its name stays reserved, and it
@@ -88,6 +107,8 @@ func RunApps(args []string) {
 	switch args[0] {
 	case "create":
 		runAppsCreate(args[1:])
+	case "place":
+		runAppsPlace(args[1:])
 	case "delete":
 		runAppsDelete(args[1:])
 	case "restore":
@@ -331,9 +352,33 @@ func runAppsRestore(args []string) {
 		"carlos add <host> to serve it again", app)
 }
 
+// validPlaceTarget is the client-side grammar gate for a fleet placement
+// target, shared by -place (apps create) and -target (apps place): checked
+// BEFORE any API call, on the same "a shape the server is certain to refuse
+// should cost nothing" principle validAppName's own doc comment states —
+// for -place at create time this matters doubly, since a wasted round trip
+// there would also spend the create verb's own scarce per-day budget on a
+// typo. "" is always valid (no placement, or clearing one); anything else
+// must parse as "fleet/<name>" per registry.FleetPlacement — the exact
+// grammar the server re-checks itself. This is belt only, never the buckle:
+// whether the named fleet exists and is owned by the caller's account is a
+// check only the server can make, and both server doors (handleAPICreateApp,
+// handleAPIPlace) still make it themselves.
+func validPlaceTarget(target string) error {
+	if target == "" {
+		return nil
+	}
+	if _, ok := registry.FleetPlacement(target); !ok {
+		return fmt.Errorf(`%q is not a usable placement target — want "" or "fleet/<name>" `+
+			"(1-32 characters of a-z, 0-9 and hyphen)", target)
+	}
+	return nil
+}
+
 func runAppsCreate(args []string) {
 	fs := flag.NewFlagSet("apps create", flag.ExitOnError)
 	app := fs.String("app", "", "app name to claim (lowercase letters, digits, dashes)")
+	place := fs.String("place", "", `place the app on a customer fleet at create time — "" (default) or "fleet/<name>"`)
 	// Not accountFlags: that helper also registers -registry for direct-mode
 	// resolution, and this verb never resolves locally — the console resolves
 	// the account against the caller's own memberships.
@@ -342,12 +387,17 @@ func runAppsCreate(args []string) {
 	consoleFlag := fs.String("console", "", "console to create it through (default: the only logged-in one)")
 	fs.Parse(args)
 	if strings.TrimSpace(*app) == "" {
-		log.Fatal("usage: carlos apps create -app <name> [-account <sqid|name>] [-account-id <sqid>] [-console <origin>]")
+		log.Fatal("usage: carlos apps create -app <name> [-place fleet/<f>] [-account <sqid|name>] " +
+			"[-account-id <sqid>] [-console <origin>]")
 	}
-	// Client-side gate before the server's: the create limiter charges
-	// ATTEMPTS, so a name the server is certain to 400 should cost a typo
-	// nothing.
+	// Client-side gates before the server's: the create limiter charges
+	// ATTEMPTS, so a name — or a place value — the server is certain to
+	// refuse should cost a typo nothing.
 	if err := validAppName(strings.TrimSpace(*app)); err != nil {
+		log.Fatalf("apps create: %v", err)
+	}
+	place2 := strings.TrimSpace(*place)
+	if err := validPlaceTarget(place2); err != nil {
 		log.Fatalf("apps create: %v", err)
 	}
 
@@ -367,7 +417,7 @@ func runAppsCreate(args []string) {
 	}
 	acct := apiAccount(acctRaw, acctIDRaw)
 	printUsing(stdout, sess)
-	res, err := sess.createApp(context.Background(), acct, strings.TrimSpace(*app))
+	res, err := sess.createApp(context.Background(), acct, strings.TrimSpace(*app), place2)
 	if err != nil {
 		log.Fatalf("apps create: %v", err)
 	}
@@ -375,4 +425,108 @@ func runAppsCreate(args []string) {
 	fmt.Fprintf(stdout, "%s %s in account %s — it's yours\n", c.ok("created app"), res.App, res.Account)
 	fmt.Fprintf(stdout, "  open: %s\n", c.link(res.URL))
 	fmt.Fprintf(stdout, "  ship: carlos ship -account %s -app %s ...\n", res.Account, res.App)
+	if place2 == "" {
+		return
+	}
+	// The app WAS created (everything above already printed and is true) —
+	// what's still unverified is whether -place actually stuck. The server
+	// echoes back what it really stored (handleAPICreateApp's "placement"
+	// field), and this is the one place that gets checked: silently
+	// trusting the request would let a stolen best-effort store write
+	// (claimApp's, internal/console/server.go) OR an older console version
+	// (whose readJSON ignores an unknown "place" key and returns 200 with
+	// no such field at all — which unmarshals to the same "" zero value)
+	// report success for an app that is NOT actually placed.
+	if err := placementMismatchErr(res.App, place2, res.Placement); err != nil {
+		log.Fatalf("apps create: %v", err)
+	}
+	fmt.Fprintf(stdout, "  placed on %s\n", place2)
+}
+
+// placementMismatchErr compares what -place asked for (requested) against
+// what the console's create response actually echoed back (echoed), and
+// builds the loud, remedy-naming error runAppsCreate exits on when they
+// disagree. Pulled out as its own pure function — no log.Fatal, no I/O — so
+// both the ordinary "the write silently failed" case and the "an OLDER
+// console never echoes placement at all" case (readJSON there ignores the
+// unknown request field and its response JSON simply has no "placement"
+// key, which encoding/json leaves at the same "" zero value an explicit
+// empty echo would) are covered by ONE string comparison and are directly
+// testable without a subprocess.
+func placementMismatchErr(app, requested, echoed string) error {
+	if requested == echoed {
+		return nil
+	}
+	return fmt.Errorf("the app was created, but its placement did NOT stick (the console echoed placement=%q, "+
+		"want %q — either the store write silently failed, or this console version is too old to echo "+
+		"placement at all). Run this to place it now:\n\n    carlos apps place -app %s -target %s\n",
+		echoed, requested, app, requested)
+}
+
+// runAppsPlace repoints where app's routes and already-provisioned
+// instances should run: `carlos apps place -app <name> -target
+// fleet/<f>|""`. Every field is client-side validated before the API call
+// exactly the way the server itself validates them, so a typo's cost is a
+// local refusal, not a spent write-rate-limit slot.
+func runAppsPlace(args []string) {
+	fs := flag.NewFlagSet("apps place", flag.ExitOnError)
+	app := fs.String("app", "", "app to place")
+	target := fs.String("target", "", `fleet target — "" clears placement, or "fleet/<name>"`)
+	// Not accountFlags: that helper also registers -registry for direct-mode
+	// resolution, and this verb never resolves locally — placement is
+	// console-tracked state, API mode only, same as apps create above.
+	acctRaw := fs.String("account", "ops", "account (sqid or name) the app belongs to")
+	acctIDRaw := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes -account; this is the flag an ambiguity error tells you to use")
+	consoleFlag := fs.String("console", "", "console to place through (default: the only logged-in one)")
+	fs.Parse(args)
+	const placeUsage = `usage: carlos apps place -app <name> -target fleet/<f>|"" [-account <sqid|name>] ` +
+		"[-account-id <sqid>] [-console <origin>]"
+	if strings.TrimSpace(*app) == "" {
+		log.Fatal(placeUsage)
+	}
+	// -target is TRI-state, the same reason route's -backing is (cli.go's
+	// -hibernate/-backing precedent, ~line 355): "" is a LEGAL value here —
+	// it CLEARS placement — so a flag left unmentioned and a flag explicitly
+	// set to "" cannot be told apart by the value alone. They must not be
+	// treated the same: an omitted -target silently reading as "clear" would
+	// retire every route of a fleet-placed app on that fleet box's very next
+	// reconcile pass. fs.Visit reports only flags actually present on the
+	// command line, so this is the one reliable way to tell "not named" from
+	// "named, empty".
+	targetSet := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "target" {
+			targetSet = true
+		}
+	})
+	if !targetSet {
+		log.Fatal(placeUsage)
+	}
+	if err := validAppName(strings.TrimSpace(*app)); err != nil {
+		log.Fatalf("apps place: %v", err)
+	}
+	target2 := strings.TrimSpace(*target)
+	if err := validPlaceTarget(target2); err != nil {
+		log.Fatalf("apps place: %v", err)
+	}
+
+	sess, err := resolveMode(*consoleFlag)
+	if err != nil {
+		log.Fatal(err)
+	}
+	if sess == nil {
+		log.Fatal("apps place works through a console, and this shell is in direct bucket mode\n" +
+			"(CARLOS_DEPLOYMENT_BUCKET/CARLOS_DEPLOYMENT_DIR is set). Placement is console-tracked\n" +
+			"state: log in instead — carlos auth login -console <url>")
+	}
+	acct := apiAccount(acctRaw, acctIDRaw)
+	fmt.Fprintf(stdout, "using %s as %s\n", sess.console, sess.address)
+	if err := sess.place(context.Background(), acct, strings.TrimSpace(*app), target2); err != nil {
+		log.Fatalf("apps place: %v", err)
+	}
+	if target2 == "" {
+		fmt.Fprintf(stdout, "cleared placement for %s\n", strings.TrimSpace(*app))
+		return
+	}
+	fmt.Fprintf(stdout, "placed %s on %s\n", strings.TrimSpace(*app), target2)
 }

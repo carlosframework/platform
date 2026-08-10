@@ -235,6 +235,54 @@ func CreateRecord(ctx context.Context, s release.Store, rec Record) error {
 	return err
 }
 
+// SetRecordRegion repoints an existing instance record's Region field — the
+// one field a record is expected to change AFTER creation. Unlike
+// CreateRecord (create-only: a lost race is a permanent 409) this is a
+// narrow read-modify-write CAS — etag from Get, Put, one retry on a lost
+// race — mirroring PutManifest's own retry shape, because unlike a record's
+// identity (Host/App/Account, checked at CREATE and never touched again)
+// Region is meant to be repointed in place.
+//
+// This is placement's (console/fleets.go, customer-fleets plan) write onto
+// instances that already exist: "place" walks an app's already-provisioned
+// records and calls this for each, so a fleet or platform placement change
+// governs the NEXT reconcile pass for every resident instance, not only the
+// next one created. Without it, `carlos apps place` would only ever change
+// where FUTURE instances land — the app's existing, already-parked ones
+// would keep the region they were created under forever, silently exempt
+// from the placement a caller was just told had taken effect.
+//
+// Not-found is returned verbatim (os.ErrNotExist-wrapped): a caller walking
+// a key list that has gone stale between listing and this call should see
+// the record is gone, not a manufactured success for a write that touched
+// nothing.
+func SetRecordRegion(ctx context.Context, s release.Store, acct, app, host, region string) error {
+	key := RecordKey(acct, app, host)
+	update := func() error {
+		raw, etag, err := s.Get(ctx, key)
+		if err != nil {
+			return err
+		}
+		var rec Record
+		if err := json.Unmarshal(raw, &rec); err != nil {
+			return fmt.Errorf("provision: record %s/%s/%s: %w", acct, app, host, err)
+		}
+		rec.Region = region
+		body, err := json.Marshal(rec)
+		if err != nil {
+			return err
+		}
+		_, err = s.Put(ctx, key, body, etag)
+		return err
+	}
+	if err := update(); errors.Is(err, release.ErrCASConflict) {
+		return update() // one retry on a lost race; a second loss surfaces
+	} else if err != nil {
+		return err
+	}
+	return nil
+}
+
 // DeleteRecord retires an instance's route authorization. Object deletion
 // only — the parked database and blobs under the regional bucket's prefix
 // are deliberately untouched (design §3.2); Store's Delete is idempotent,

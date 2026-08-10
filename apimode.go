@@ -362,20 +362,37 @@ func (s *apiSession) promote(ctx context.Context, a apiAcct, app, version, chann
 // apiCreateAppResult carries what `carlos apps create` prints: the console's
 // canonical account sqid (the segment the caller typed may have been a
 // name), the normalized app name, and the app's console page.
+// Placement is what the console actually stored for the "place" field this
+// call's request carried — "" for both "no place was requested" and "a
+// place WAS requested but did not stick" (an older console that never
+// echoes the field at all leaves this at the same "" zero value
+// encoding/json gives an explicit empty string, which is exactly what makes
+// it usable as the one signal runAppsCreate needs — see
+// placementMismatchErr, apps.go).
 type apiCreateAppResult struct {
-	Account string `json:"account"`
-	App     string `json:"app"`
-	URL     string `json:"url"`
+	Account   string `json:"account"`
+	App       string `json:"app"`
+	URL       string `json:"url"`
+	Placement string `json:"placement"`
 }
 
 // createApp claims one app name through the console — the API door onto the
 // same claim the browser's New app form makes. The path is the literal
 // `new` segment (mirroring /a/{sqid}/apps/new), which apiPath builds when
 // handed "new" as the app.
-func (s *apiSession) createApp(ctx context.Context, a apiAcct, app string) (apiCreateAppResult, error) {
+//
+// place is "" or a "fleet/<name>" target (runAppsCreate's -place flag,
+// already grammar-checked client-side before this is ever called) — the
+// server (handleAPICreateApp, internal/console/apicli.go) applies the SAME
+// two checks `carlos apps place` uses on its own target (grammar again,
+// server-side, plus fleet ownership) before the app is created, so an
+// invalid or foreign place refuses the whole create rather than silently
+// creating an unplaced app.
+func (s *apiSession) createApp(ctx context.Context, a apiAcct, app, place string) (apiCreateAppResult, error) {
 	in := struct {
-		Name string `json:"name"`
-	}{app}
+		Name  string `json:"name"`
+		Place string `json:"place,omitempty"`
+	}{app, place}
 	status, body, err := s.postJSON(ctx, apiPath(a, "new", ""), in)
 	if err != nil {
 		return apiCreateAppResult{}, err
@@ -1497,4 +1514,177 @@ func writeFilePart(mw *multipart.Writer, name, path string) error {
 	}
 	_, err = io.Copy(part, f)
 	return err
+}
+
+// ---- customer fleets (fleets.go's `carlos fleets` verbs + apps place) -----
+
+// fleetPath builds one /api/cli/fleets/{account}... path — the fleets
+// family's account-scoped door (internal/console/fleets.go), sibling to
+// apiPath's /api/cli/apps/{account}/{app} shape but with no app segment: a
+// fleet's identity is account + name, never account + app + anything. tail
+// is a bare path (any fleet/label segments the caller needs already
+// url.PathEscape'd into it) with no query string of its own — exactly
+// apiPath's own contract, for the same reason: -account-id's exact=sqid
+// switch is appended by plain concatenation below.
+func fleetPath(a apiAcct, tail string) string {
+	p := "/api/cli/fleets/" + url.PathEscape(a.Seg) + tail
+	if a.Exact {
+		p += "?exact=sqid"
+	}
+	return p
+}
+
+// apiFleetBox and apiFleetView are the wire shapes handleAPIFleetList and
+// handleAPIFleetNew send (internal/console/fleets.go's fleetBoxView /
+// fleetView) — deliberately distinct types from anything in internal/registry:
+// this client never sees a token hash, only ever a label and a status.
+type apiFleetBox struct {
+	Label  string `json:"label"`
+	Status string `json:"status"`
+	Tags   string `json:"tags,omitempty"`
+}
+
+type apiFleetView struct {
+	Name   string        `json:"name"`
+	Bucket string        `json:"bucket"`
+	Boxes  []apiFleetBox `json:"boxes"`
+}
+
+// createFleet mints one account-owned fleet record — `carlos fleets create`.
+func (s *apiSession) createFleet(ctx context.Context, a apiAcct, name, bucket string) (apiFleetView, error) {
+	in := struct {
+		Name   string `json:"name"`
+		Bucket string `json:"bucket"`
+	}{name, bucket}
+	status, body, err := s.postJSON(ctx, fleetPath(a, "/new"), in)
+	if err != nil {
+		return apiFleetView{}, err
+	}
+	if status != http.StatusOK {
+		return apiFleetView{}, apiErrorFromBody(status, body)
+	}
+	var res struct {
+		Fleet apiFleetView `json:"fleet"`
+	}
+	if err := json.Unmarshal(body, &res); err != nil {
+		return apiFleetView{}, fmt.Errorf("fleets create: unreadable response: %w", err)
+	}
+	return res.Fleet, nil
+}
+
+// listFleets asks the console for every fleet the caller's account owns —
+// `carlos fleets ls`.
+func (s *apiSession) listFleets(ctx context.Context, a apiAcct) ([]apiFleetView, error) {
+	status, body, err := s.getJSON(ctx, fleetPath(a, ""))
+	if err != nil {
+		return nil, err
+	}
+	if status != http.StatusOK {
+		return nil, apiErrorFromBody(status, body)
+	}
+	var res struct {
+		Fleets []apiFleetView `json:"fleets"`
+	}
+	if err := json.Unmarshal(body, &res); err != nil {
+		return nil, fmt.Errorf("fleets ls: unreadable response: %w", err)
+	}
+	return res.Fleets, nil
+}
+
+// addFleetBox mints a box and its bearer token — `carlos fleets add-box`.
+// The plaintext is in the return value exactly once; RunFleets prints it
+// exactly once and it must never be logged or retried into a second print.
+func (s *apiSession) addFleetBox(ctx context.Context, a apiAcct, fleet, label string) (token string, err error) {
+	in := struct {
+		Label string `json:"label"`
+	}{label}
+	status, body, err := s.postJSON(ctx, fleetPath(a, "/"+url.PathEscape(fleet)+"/boxes"), in)
+	if err != nil {
+		return "", err
+	}
+	if status != http.StatusOK {
+		return "", apiErrorFromBody(status, body)
+	}
+	var res struct {
+		Token string `json:"token"`
+	}
+	if err := json.Unmarshal(body, &res); err != nil {
+		return "", fmt.Errorf("fleets add-box: unreadable response: %w", err)
+	}
+	return res.Token, nil
+}
+
+// rotateFleetBoxToken mints a fresh token for a box that already exists —
+// `carlos fleets rotate-token`. Per handleAPIFleetRotateBox's doc comment
+// (internal/console/fleets.go): this refuses the box's NEXT dial-in attempt
+// with the OLD token, but does NOT evict a channel that is already
+// connected — a box whose credential may be compromised needs detach-box,
+// not this. RunFleets repeats that warning in this verb's own output.
+func (s *apiSession) rotateFleetBoxToken(ctx context.Context, a apiAcct, fleet, label string) (token string, err error) {
+	status, body, err := s.postJSON(ctx,
+		fleetPath(a, "/"+url.PathEscape(fleet)+"/boxes/"+url.PathEscape(label)+"/rotate"), struct{}{})
+	if err != nil {
+		return "", err
+	}
+	if status != http.StatusOK {
+		return "", apiErrorFromBody(status, body)
+	}
+	var res struct {
+		Token string `json:"token"`
+	}
+	if err := json.Unmarshal(body, &res); err != nil {
+		return "", fmt.Errorf("fleets rotate-token: unreadable response: %w", err)
+	}
+	return res.Token, nil
+}
+
+// tagFleetBox replaces a box's tag list IN FULL — `carlos fleets tag-box`.
+// tags "" clears every tag; there is no merge form.
+func (s *apiSession) tagFleetBox(ctx context.Context, a apiAcct, fleet, label, tags string) error {
+	in := struct {
+		Tags string `json:"tags"`
+	}{tags}
+	status, body, err := s.postJSON(ctx,
+		fleetPath(a, "/"+url.PathEscape(fleet)+"/boxes/"+url.PathEscape(label)+"/tags"), in)
+	if err != nil {
+		return err
+	}
+	if status != http.StatusOK {
+		return apiErrorFromBody(status, body)
+	}
+	return nil
+}
+
+// detachFleetBox flips a box to "detached" — the hard revocation rotation is
+// not: the edge closes an already-connected channel too
+// (handleAPIFleetDetachBox). `carlos fleets detach-box`.
+func (s *apiSession) detachFleetBox(ctx context.Context, a apiAcct, fleet, label string) error {
+	status, body, err := s.postJSON(ctx,
+		fleetPath(a, "/"+url.PathEscape(fleet)+"/boxes/"+url.PathEscape(label)+"/detach"), struct{}{})
+	if err != nil {
+		return err
+	}
+	if status != http.StatusOK {
+		return apiErrorFromBody(status, body)
+	}
+	return nil
+}
+
+// place asks the console to repoint where app's routes — and its
+// already-provisioned instances — should run: `carlos apps place`. target ""
+// clears placement back to platform-served/unconstrained; any other value
+// must be "fleet/<name>" naming a fleet the caller's own account owns
+// (handleAPIPlace, internal/console/fleets.go).
+func (s *apiSession) place(ctx context.Context, a apiAcct, app, target string) error {
+	in := struct {
+		Target string `json:"target"`
+	}{target}
+	status, body, err := s.postJSON(ctx, apiPath(a, app, "/place"), in)
+	if err != nil {
+		return err
+	}
+	if status != http.StatusOK {
+		return apiErrorFromBody(status, body)
+	}
+	return nil
 }

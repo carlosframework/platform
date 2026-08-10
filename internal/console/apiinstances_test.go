@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/provision"
+	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/status"
 )
@@ -350,6 +351,154 @@ func TestAPIInstanceCreateRefusalOrder(t *testing.T) {
 	}
 	if rec.Channel != "canary/beta" {
 		t.Fatalf("channel = %q, want the requested canary/beta", rec.Channel)
+	}
+}
+
+// TestAPIInstanceCreateInheritsFleetPlacement: a fleet-placed app's
+// instances inherit the app's placement (customer-fleets plan, spec's "one
+// flag on the app, all its instances follow") — the request body's region
+// is ignored entirely, and even a region the manifest's allow-list would
+// otherwise refuse succeeds, because it is never consulted once the app is
+// placed.
+//
+// A route must already exist for "titogo" before place is called:
+// appPlacement (fleets.go) derives an app's placement from its ALREADY
+// STAMPED routes, so an app placed before it has any route/instance at all
+// has nothing yet to derive from — a known limitation of the routes-derived
+// approach, not exercised by this test (see fleets.go's appPlacement doc
+// comment). Seeding one here is the realistic shape: an app already
+// running (e.g. via `carlos add`) before being placed onto a fleet.
+func TestAPIInstanceCreateInheritsFleetPlacement(t *testing.T) {
+	fx, token := instanceFixture(t, "code-inst-placed")
+	enableInstances(t, fx, "titogo", titoManifest()) // Regions: []string{"ie"}
+
+	reg, err := registry.Open(fx.regPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.Upsert(registry.Route{Host: "www.go.tito.io", Kind: "instance", App: "titogo", Account: "bab"}); err != nil {
+		t.Fatal(err)
+	}
+
+	if status, body := postJSON(t, fx.ts.URL+"/api/cli/fleets/bab/new",
+		map[string]string{"name": "pi", "bucket": "pi-fleet-data"}, token); status != http.StatusOK {
+		t.Fatalf("create fleet = %d %v, want 200", status, body)
+	}
+	if status, body := postJSON(t, fx.ts.URL+"/api/cli/apps/bab/titogo/place",
+		map[string]string{"target": "fleet/pi"}, token); status != http.StatusOK {
+		t.Fatalf("place = %d %v, want 200", status, body)
+	}
+
+	u := instancesURL(fx, "bab", "titogo")
+	// "us" is outside titoManifest's ["ie"] allow-list — refused on an
+	// unplaced app (TestAPIInstanceCreateUnplacedHonorsBodyRegion below),
+	// but accepted (and overridden) here.
+	status, _, out := rawReq(t, http.MethodPost, u, token, `{"host":"acme.go.tito.io","region":"us"}`)
+	if status != http.StatusCreated {
+		t.Fatalf("create on a placed app = %d %s, want 201", status, out)
+	}
+	var rec provision.Record
+	if err := json.Unmarshal([]byte(out), &rec); err != nil {
+		t.Fatalf("create body %s: %v", out, err)
+	}
+	if rec.Region != "fleet/pi" {
+		t.Fatalf("record Region = %q, want the inherited fleet/pi (body region ignored)", rec.Region)
+	}
+
+	// The stored record agrees.
+	stored, err := provision.GetRecord(context.Background(), fx.rel, "bab", "titogo", "acme.go.tito.io")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.Region != "fleet/pi" {
+		t.Fatalf("stored record Region = %q, want fleet/pi", stored.Region)
+	}
+}
+
+// TestAPIInstanceCreateInheritsRouteLessPlacedApp is the fix for the
+// limitation TestAPIInstanceCreateInheritsFleetPlacement's doc comment used
+// to describe: an app placed at CREATE TIME (`carlos apps create -place
+// fleet/<f>`, 2026-08-06 ruling) has ZERO routes at the instant of
+// placement — nothing for the old route-derived appPlacement to find — yet
+// its first instance must still inherit the target, because the store's
+// placement column (not routes) is now the source of truth. Unlike
+// TestAPIInstanceCreateInheritsFleetPlacement, no route is ever seeded here.
+func TestAPIInstanceCreateInheritsRouteLessPlacedApp(t *testing.T) {
+	fx := newConsoleFixture(t)
+	token := cliToken(t, fx, "paul@keymail.dev", "code-inst-routeless-placed")
+
+	if status, body := postJSON(t, fx.ts.URL+"/api/cli/fleets/"+fx.sqid+"/new",
+		map[string]string{"name": "pi", "bucket": "pi-fleet-data"}, token); status != http.StatusOK {
+		t.Fatalf("create fleet = %d %v, want 200", status, body)
+	}
+	// The app itself is created THROUGH the API, carrying place in the same
+	// call — the exact CLI surface this test exists for, and the only way an
+	// app can reach instance-create with a placement and genuinely zero
+	// routes (a pre-seeded fixture app would not prove the store path).
+	if status, body := postJSON(t, fx.ts.URL+"/api/cli/apps/"+fx.sqid+"/new",
+		map[string]string{"name": "titogo", "place": "fleet/pi"}, token); status != http.StatusOK {
+		t.Fatalf("create app with place = %d %v, want 200", status, body)
+	}
+	enableInstances(t, fx, "titogo", titoManifest()) // Regions: []string{"ie"}
+
+	// Sanity: genuinely zero routes for this app — the case route-derivation
+	// alone cannot answer.
+	reg, err := registry.Open(fx.regPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	routes, err := reg.List()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, rt := range routes {
+		if rt.Account == fx.sqid && rt.App == "titogo" {
+			t.Fatalf("titogo already has a route (%s) — this test needs zero to prove the store path", rt.Host)
+		}
+	}
+
+	u := instancesURL(fx, fx.sqid, "titogo")
+	// "us" is outside titoManifest's ["ie"] allow-list — accepted (and
+	// overridden) here only because the store's placement inherits.
+	status, _, out := rawReq(t, http.MethodPost, u, token, `{"host":"acme.go.tito.io","region":"us"}`)
+	if status != http.StatusCreated {
+		t.Fatalf("create on a route-less placed app = %d %s, want 201", status, out)
+	}
+	var rec provision.Record
+	if err := json.Unmarshal([]byte(out), &rec); err != nil {
+		t.Fatalf("create body %s: %v", out, err)
+	}
+	if rec.Region != "fleet/pi" {
+		t.Fatalf("record Region = %q, want the inherited fleet/pi (body region ignored)", rec.Region)
+	}
+}
+
+// TestAPIInstanceCreateUnplacedHonorsBodyRegion is the regression guard for
+// the inheritance check above: without a placement, the existing contract
+// is unchanged — the body's region is validated against the manifest's
+// allow-list and stored exactly as before.
+func TestAPIInstanceCreateUnplacedHonorsBodyRegion(t *testing.T) {
+	fx, token := instanceFixture(t, "code-inst-unplaced")
+	enableInstances(t, fx, "titogo", titoManifest())
+	u := instancesURL(fx, "bab", "titogo")
+
+	status, _, out := rawReq(t, http.MethodPost, u, token, `{"host":"acme.go.tito.io","region":"ie"}`)
+	if status != http.StatusCreated {
+		t.Fatalf("create = %d %s, want 201", status, out)
+	}
+	var rec provision.Record
+	if err := json.Unmarshal([]byte(out), &rec); err != nil {
+		t.Fatal(err)
+	}
+	if rec.Region != "ie" {
+		t.Fatalf("Region = %q, want the body's ie (no placement in play)", rec.Region)
+	}
+
+	// A region outside the manifest's allow-list is still refused, exactly
+	// as it was before placement inheritance existed.
+	status, _, out = rawReq(t, http.MethodPost, u, token, `{"host":"beta.go.tito.io","region":"us"}`)
+	if status != http.StatusBadRequest {
+		t.Fatalf("create outside the allow-list on an unplaced app = %d %s, want 400", status, out)
 	}
 }
 

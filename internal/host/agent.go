@@ -27,16 +27,47 @@
 //     the loop never starts, logging one line and returning — the same
 //     "inert until configured" convention adoptLoop uses for
 //     CARLOS_DEPLOYMENT_BUCKET/_DIR, and litestream's own env-gated
-//     replication before that. CARLOS_STATUS_PREFIX and CARLOS_STATUS_REGION
-//     feed lease.Acquire (the single-writer election for the publish half
-//     of each tick); both may be empty (region falls back to the AWS
-//     default chain).
+//     replication before that. CARLOS_STATUS_REGION feeds lease.Acquire
+//     (the single-writer election for the publish half of each tick); it
+//     may be empty (falls back to the AWS default chain). CARLOS_STATUS_PREFIX
+//     does double duty: it namespaces that same lease key (path.Join(prefix,
+//     "status-lease")) AND, since Task 5 of the customer-fleets plan,
+//     rebases every key statusLoop's AND metricsLoop's store touches
+//     (release.NewPrefixStore) — a fleet box set to
+//     CARLOS_STATUS_PREFIX=fleets/<name>/ writes its own status snapshot at
+//     fleets/<name>/status/boxes/<label>.json and its metrics/alerts under
+//     fleets/<name>/metrics/boxes/... and fleets/<name>/alerts/boxes/...
+//     instead of the shared paths every platform box also writes — so
+//     neither its status heartbeat nor its metrics/alerts ever collide with
+//     (or leak into) the platform's own fleet.json, metrics view, or alert
+//     webhook. Empty (every platform box today) is a pure passthrough. A
+//     PUBLISHING box with a prefix set would relocate status/fleet.json
+//     itself under that prefix too — moot today since nothing sets a prefix
+//     on a publishing (non-fleet) box, and a fleet box never publishes at
+//     all (CARLOS_FLEET's guard, below).
+//   - CARLOS_FLEET — read by statusLoop (Task 5, customer-fleets plan). Set
+//     (to the fleet's name — its value is otherwise unused here) marks this
+//     agent as a fleet box: shouldSkipPublisherElection short-circuits
+//     publish to false BEFORE lease.Acquire is ever called, so a fleet box
+//     never contends for the cross-box publish lease and never runs
+//     BuildFleet/PublishFleet — it still self-reports via statusTick's
+//     unconditional WriteBox, just under its own CARLOS_STATUS_PREFIX.
 //     HONEST LIMIT: the CARLOS_DEPLOYMENT_BUCKET fallback only ever
 //     resolves to an S3 bucket. A deployment adopting from
 //     CARLOS_DEPLOYMENT_DIR (a plain directory — tests, or a single-box
 //     no-AWS deployment) has nothing for the fallback to resolve to, so
 //     DIR-based deployments do not publish fleet status yet; give them
 //     their own CARLOS_STATUS_BUCKET explicitly if they want the page.
+//   - CARLOS_FLEET_BOX — this box's operator-chosen fleet_boxes.label (the
+//     channel identity the edge dials, "<fleet>/<label>", NEVER the public
+//     status page's hashed pseudonym). Optional: defaults to
+//     CARLOS_TUNNEL_NAME with the "<fleet>/" prefix stripped, since a fleet
+//     box's tunnel name already IS "<fleet>/<label>" (see
+//     internal/host/tunnel_client.go). resolveFleetIdentity is the one
+//     place both env vars are read and validated (registry.ValidTunnelName)
+//     — an invalid result refuses to arm the wake-time/startup binding
+//     publish (fleetbind.go) loudly, and degrades the heartbeat's label back
+//     to the hashed pseudonym rather than disabling it outright.
 //   - STATUS_BOX_REGION — an operator-set, coarse region word (e.g.
 //     "EU · Ireland") carried into status.Probes.Region and published
 //     verbatim on this box's snapshot; "" omits the field. Deliberately
@@ -153,6 +184,34 @@ func RunAgent(args []string) {
 	if err != nil {
 		log.Fatalf("agent: %v", err)
 	}
+
+	// Fleet box identity (customer-fleets plan, Task 6 fix round — controller
+	// ruling): resolved ONCE, here, before the activator is even constructed.
+	// identErr is errNotFleetBox for the ordinary platform-box case
+	// (CARLOS_FLEET unset — no log, nothing to arm) or names the specific
+	// validation failure for a fleet box whose identity doesn't resolve to a
+	// usable channel label, in which case the fleet machinery — OnWake and
+	// the startup pass, both — stays disarmed (loud log) rather than run
+	// with a label the edge could never dial. fleetStore is opened here too
+	// (once) so it can be threaded into svc.OnWake BEFORE svc.Start() below —
+	// assigning it after Start() would race the sweeper goroutine's own use
+	// of the field.
+	var fleetStore release.Store
+	identity, identErr := resolveFleetIdentity(os.Getenv)
+	switch {
+	case errors.Is(identErr, errNotFleetBox):
+		// Ordinary platform box; nothing to arm.
+	case identErr != nil:
+		log.Printf("agent: %v — refusing to arm fleet machinery", identErr)
+	default:
+		fs, err := openDeployStore(context.Background())
+		if err != nil {
+			log.Printf("agent: CARLOS_FLEET=%s set but deploy store unavailable: %v — fleet bindings disabled", identity.Fleet, err)
+		} else {
+			fleetStore = fs
+		}
+	}
+
 	var act edge.Activator
 	var svc *activator.Service
 	if cfg != nil {
@@ -175,12 +234,35 @@ func RunAgent(args []string) {
 			Exec: eb,
 			Unit: &activator.UnitBackend{OptDir: release.OptDir()},
 		}, reg) // the registry satisfies activator.DueStore directly
+		if fleetStore != nil {
+			// MUST be assigned before Start() below spawns the sweeper
+			// goroutine, which reads svc.OnWake on every successful wake from
+			// then on — setting it any later is a data race.
+			svc.OnWake = fleetBindingHook(fleetStore, identity.Fleet, identity.Label)
+		}
 		if logSink != nil {
 			svc.Logs = logSink
 		}
 		svc.Start()
 		act = svc
 		log.Printf("agent: hibernation activator armed (bucket %s, idle %s)", cfg.Bucket, cfg.Idle)
+	}
+
+	// Fleet box binding publish, startup half (customer-fleets plan, Task 6):
+	// a one-shot pass over every route already resident in this box's local
+	// registry, covering an agent restart (activator.Service's in-memory
+	// entries are gone, but an already-running child isn't) and routes that
+	// never go through activator.wake at all. Non-authoritative
+	// (publishResidentFleetBindings calls WriteFleetBinding with
+	// takeover=false) — see fleetbind.go's doc comments for why a bare
+	// "this box has this route resident" pass must never steal a binding a
+	// wake-success write (lease-backed, authoritative) already holds for a
+	// DIFFERENT box.
+	if fleetStore != nil {
+		if svc == nil {
+			log.Printf("agent: CARLOS_FLEET=%s set but the hibernation activator is not armed — wake-time fleet bindings will never publish", identity.Fleet)
+		}
+		go publishResidentFleetBindings(fleetStore, identity.Fleet, identity.Label, reg)
 	}
 
 	go adoptLoop(reg, svc)
@@ -1320,6 +1402,16 @@ func domainsLoop(reg *registry.Registry, acmeCacheFlag string) {
 // one log line, the same "inert until configured" shape adoptLoop and
 // domainsLoop use for their own missing config. Per-pass errors are logged;
 // the loop lives on.
+//
+// Also runs ReconcileFleetBindings (customer-fleets plan, Task 6) on the same
+// cadence, platform boxes only: turns every fleet's published
+// fleets/*/bindings/*.json object into this platform box's own
+// registry.Route.FleetBox — see fleetbind.go's doc comment for the
+// fleet-placement/corrupt-object contract. Deliberately homed HERE rather
+// than domainsLoop (an earlier pass rode domainsLoop's ticker, since it
+// already had a store+reg in scope) — that coupled binding materialization
+// to PLATFORM_APPS_DOMAIN being set, which has nothing to do with fleets;
+// this loop has no such gate and shares the same store already opened above.
 func instancesLoop(reg *registry.Registry) {
 	ctx := context.Background()
 	store, err := openDeployStore(ctx)
@@ -1329,12 +1421,25 @@ func instancesLoop(reg *registry.Registry) {
 	}
 	cfg := provisionTickConfig(os.Getenv)
 	log.Printf("agent: instances loop armed (5min + jitter), region %q pools %v", cfg.Region, cfg.Pools)
+	// Platform-only: a fleet box (CARLOS_FLEET set) never reads other
+	// fleets' bindings — it only ever WRITES its own (fleetbind.go's
+	// fleetBindingHook/publishResidentFleetBindings, wired in RunAgent).
+	// Reusing shouldSkipPublisherElection rather than re-testing the env var
+	// here: both questions are exactly "is this box a fleet box", so one
+	// predicate, already covered by TestShouldSkipPublisherElection, answers
+	// both.
+	isFleetBox := shouldSkipPublisherElection(os.Getenv)
 	delay := time.Minute
 	for {
 		time.Sleep(delay)
 		delay = 5*time.Minute + rand.N(time.Minute)
 		if err := reconcileSerialized(ctx, store, reg, cfg); err != nil {
 			log.Printf("agent: instances pass: %v", err)
+		}
+		if !isFleetBox {
+			if err := ReconcileFleetBindings(ctx, store, reg); err != nil {
+				log.Printf("agent: fleet bindings reconcile: %v", err)
+			}
 		}
 	}
 }
@@ -1410,6 +1515,18 @@ func ResolveStatusBucket(getenv func(string) string) string {
 	return getenv("CARLOS_DEPLOYMENT_BUCKET")
 }
 
+// shouldSkipPublisherElection reports whether this tick must never contend
+// for the cross-box publish lease at all — true exactly when CARLOS_FLEET is
+// set (Task 5, customer-fleets plan): a fleet box self-reports its own Box
+// snapshot every tick (statusTick's WriteBox call is unconditional) but must
+// never win — or even attempt — the election that would have it merge and
+// publish status/fleet.json, which is the platform's own boxes' shared feed.
+// Checked BEFORE lease.Acquire is ever called, not after: a fleet box never
+// makes the network call, not merely one that's discarded on return.
+func shouldSkipPublisherElection(getenv func(string) string) bool {
+	return getenv("CARLOS_FLEET") != ""
+}
+
 // statusLoop runs the fleet status page's 5-minute tick, forever, once armed
 // — see the package doc comment above for the full env contract. Missing
 // CARLOS_STATUS_BUCKET disables the loop with one log line, the same
@@ -1440,12 +1557,39 @@ func statusLoop(reg *registry.Registry) {
 	prefix := os.Getenv("CARLOS_STATUS_PREFIX")
 	region := os.Getenv("CARLOS_STATUS_REGION")
 	boxRegion := os.Getenv("STATUS_BOX_REGION")
+	skipElection := shouldSkipPublisherElection(os.Getenv)
+
+	// Fleet boxes heartbeat under the operator-chosen channel label
+	// (fleet_boxes.label — the identity the edge dials via
+	// edge.fleetChannelFor), NEVER the public status page's hashed
+	// pseudonym (status.Label(machineID)): that anonymization exists so a
+	// customer's machine id is never recoverable from the PUBLIC
+	// status/fleet.json feed, but a fleet box's own snapshot never reaches
+	// that feed at all (skipElection, above) — it only ever lands at
+	// fleets/<fleet>/status/boxes/<label>.json, an owner-facing path no
+	// public page reads, so the anonymization rationale simply doesn't
+	// apply here. An invalid identity degrades to the hashed label rather
+	// than disabling the heartbeat outright (RunAgent already refuses,
+	// loudly, to arm the binding-publish machinery that actually needs the
+	// label to be dial-able).
+	fleetLabel := ""
+	if identity, err := resolveFleetIdentity(os.Getenv); err == nil {
+		fleetLabel = identity.Label
+	} else if !errors.Is(err, errNotFleetBox) {
+		log.Printf("agent: %v — heartbeat will publish under the hashed pseudonym instead", err)
+	}
 
 	s, err := release.NewS3Store(ctx, bucket)
 	if err != nil {
 		log.Printf("agent: status loop disabled: %v", err)
 		return
 	}
+	// store is what statusTick actually reads/writes through: identical to s
+	// (a pure passthrough) unless CARLOS_STATUS_PREFIX is set, in which case
+	// every key it touches is rebased under that prefix — see
+	// release.NewPrefixStore and the package doc comment's
+	// CARLOS_STATUS_PREFIX entry.
+	store := release.NewPrefixStore(s, prefix)
 	// The effective bucket is worth a log line on its own: it's easy to set
 	// CARLOS_DEPLOYMENT_BUCKET and CARLOS_STATUS_BUCKET to different values
 	// by accident (or on purpose) and end up with the agent writing status
@@ -1535,20 +1679,30 @@ func statusLoop(reg *registry.Registry) {
 			Tunnel:        tunnelState(),
 		}
 
-		// path.Join (an S3 key, not a filesystem path — matches
-		// activator.go's Config.hibernatePrefix convention) rather than a
-		// bare "+" concat: guards against a trailing-slash
-		// CARLOS_STATUS_PREFIX producing a doubled "//status-lease" key.
-		held, acqErr := lease.Acquire(ctx, bucket, path.Join(prefix, "status-lease"), region)
-		publish := acqErr == nil
-		if acqErr != nil {
-			var heldErr *lease.HeldError
-			if !errors.As(acqErr, &heldErr) {
-				log.Printf("agent: status tick: lease acquire: %v", acqErr)
+		// A fleet box (CARLOS_FLEET set) never gets here as a contender: it
+		// self-reports only, never attempting the election at all — no
+		// lease.Acquire call, no BuildFleet, no PublishFleet. See
+		// shouldSkipPublisherElection and the package doc comment's
+		// CARLOS_FLEET entry.
+		var held *lease.Held
+		publish := false
+		if !skipElection {
+			// path.Join (an S3 key, not a filesystem path — matches
+			// activator.go's Config.hibernatePrefix convention) rather than a
+			// bare "+" concat: guards against a trailing-slash
+			// CARLOS_STATUS_PREFIX producing a doubled "//status-lease" key.
+			var acqErr error
+			held, acqErr = lease.Acquire(ctx, bucket, path.Join(prefix, "status-lease"), region)
+			publish = acqErr == nil
+			if acqErr != nil {
+				var heldErr *lease.HeldError
+				if !errors.As(acqErr, &heldErr) {
+					log.Printf("agent: status tick: lease acquire: %v", acqErr)
+				}
 			}
 		}
 
-		if err := statusTick(ctx, s, reg, p, publish); err != nil {
+		if err := statusTick(ctx, store, reg, p, publish, fleetLabel); err != nil {
 			log.Printf("agent: status tick: %v", err)
 		}
 
@@ -1570,7 +1724,15 @@ func statusLoop(reg *registry.Registry) {
 // only run when publish is true, which for a DirStore-backed dev/test caller
 // with no lease in play at all just means "always true, no election needed"
 // (a lone box is its own only publisher).
-func statusTick(ctx context.Context, s release.Store, reg *registry.Registry, p status.Probes, publish bool) error {
+//
+// labelOverride, when non-empty, replaces the box's hashed-pseudonym label
+// (status.CollectBox derives one from p.MachineID by default) with the given
+// value before WriteBox — statusLoop passes a fleet box's channel label
+// (resolveFleetIdentity) here so its heartbeat lands at
+// fleets/<fleet>/status/boxes/<label>.json under the SAME label the edge
+// dials, not an opaque pseudonym only the public status page ever wanted.
+// "" (every platform box) leaves CollectBox's own label untouched.
+func statusTick(ctx context.Context, s release.Store, reg *registry.Registry, p status.Probes, publish bool, labelOverride string) error {
 	routes, err := reg.List()
 	if err != nil {
 		return err
@@ -1578,6 +1740,9 @@ func statusTick(ctx context.Context, s release.Store, reg *registry.Registry, p 
 	now := time.Now()
 
 	box := status.CollectBox(routes, p, now)
+	if labelOverride != "" {
+		box.Label = labelOverride
+	}
 	if err := status.WriteBox(ctx, s, box); err != nil {
 		return err
 	}
