@@ -682,6 +682,13 @@ func TestFleetsAndPlaceCLIUsageErrors(t *testing.T) {
 		{"fleets tag-box no args", []string{"fleets", "tag-box"}, "usage: carlos fleets tag-box"},
 		{"fleets tag-box bad tags grammar", []string{"fleets", "tag-box", "-tags", "Office", "acme", "pi-1"}, "invalid tags"},
 		{"fleets tag-box bad fleet name", []string{"fleets", "tag-box", "-tags", "office", "Bad Name", "pi-1"}, "not a usable fleet name"},
+		// Review finding: -tags is TRI-state, the exact -target hazard the
+		// "apps place omitted target" case below pins. -tags defaults to ""
+		// and "" is the legal, meaningful "clear every tag" value, so an
+		// omitted -tags must NEVER be read as "clear" — that would silently
+		// destroy a box's tags on a forgotten flag. fleet/label ARE present
+		// here (only -tags is missing) so this fails on the flag, not the args.
+		{"fleets tag-box omitted -tags", []string{"fleets", "tag-box", "acme", "pi-1"}, "usage: carlos fleets tag-box"},
 		{"fleets detach-box no args", []string{"fleets", "detach-box"}, "usage: carlos fleets detach-box"},
 		{"apps place missing app", []string{"apps", "place", "-target", "fleet/pi"}, "usage: carlos apps place"},
 		{"apps place bad target shape", []string{"apps", "place", "-app", "titogo", "-target", "eu"}, "not a usable placement target"},

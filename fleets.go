@@ -261,19 +261,36 @@ func printFleetToken(fleet, label, token string, rotated bool) {
 // box's tags, checked client-side with registry.ValidBoxTags BEFORE the API
 // call — the same "a shape the server is certain to refuse should cost
 // nothing" principle validFleetName/validBoxLabel already state above.
-// -tags has no distinct "absent" state from -tags "" (both are the flag's
-// zero value); that ambiguity is fine here because "" is itself a valid,
-// meaningful value (clear every tag), not an error condition.
+//
+// -tags is TRI-state, the exact hazard runAppsPlace's -target comment
+// documents (apps.go): "" is a LEGAL, meaningful value here — it clears
+// every tag — so a flag left unmentioned and one explicitly set to "" are
+// not the same request, and the flag's own zero value cannot tell them
+// apart. Without a positive check, a forgotten `-tags` would silently wipe
+// a box's tags and print "cleared" as if that were asked for. fs.Visit
+// reports only flags actually present on the command line, so — exactly
+// like runAppsPlace's targetSet — that is what decides "not named" from
+// "named, empty", not the value in *tags.
 func runFleetsTagBox(args []string) {
 	fs := flag.NewFlagSet("fleets tag-box", flag.ExitOnError)
 	acctRaw := fs.String("account", "ops", "account (sqid or name) the fleet belongs to")
 	acctIDRaw := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes -account")
 	consoleFlag := fs.String("console", "", "console to tag through (default: the only logged-in one)")
-	tags := fs.String("tags", "", `comma-separated tags, full replace ("" clears every tag)`)
+	tags := fs.String("tags", "", `comma-separated tags, full replace ("" clears every tag) — required`)
 	fs.Parse(args)
+	const tagBoxUsage = "usage: carlos fleets tag-box -tags <tags> [-account <sqid|name>] [-account-id <sqid>] " +
+		"[-console <origin>] <fleet> <label>"
 	if fs.NArg() != 2 {
-		log.Fatal("usage: carlos fleets tag-box -tags <tags> [-account <sqid|name>] [-account-id <sqid>] " +
-			"[-console <origin>] <fleet> <label>")
+		log.Fatal(tagBoxUsage)
+	}
+	tagsSet := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "tags" {
+			tagsSet = true
+		}
+	})
+	if !tagsSet {
+		log.Fatal(tagBoxUsage)
 	}
 	fleet, label := strings.TrimSpace(fs.Arg(0)), strings.TrimSpace(fs.Arg(1))
 	if err := validFleetName(fleet); err != nil {
