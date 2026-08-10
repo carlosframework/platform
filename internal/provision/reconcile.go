@@ -45,6 +45,31 @@ type ReconcileConfig struct {
 // only within an account, never globally.
 type acctApp struct{ acct, app string }
 
+// routeFor is the one answer to "what route does this record describe". The
+// mint path builds from it and the adoption match test (design §4.2)
+// compares against it — one function, so a shape the reconciler would mint
+// and a shape it will adopt can never drift apart.
+//
+// Socket and DBPath are DERIVED, never declared: DefaultSocket and
+// DefaultDBPath exist so a hand-added route and a provisioned one land on
+// identical path shapes, and their doc comment records what two names for
+// one database cost.
+func routeFor(rec Record, dataDir, seed string) registry.Route {
+	rt := registry.Route{
+		Host: rec.Host, Slug: rec.Slug, Kind: rec.KindOrDefault(),
+		Addr: rec.Addr, Unit: rec.Unit,
+		App: rec.App, Account: rec.Account, Pool: rec.Pool, Region: rec.Region,
+		Channel: rec.Channel, Environment: rec.Environment,
+		Hibernate: rec.HibernateOrDefault(), StatusNamed: rec.StatusNamed,
+		Provisioned: true, Seed: seed, Status: "ready",
+	}
+	if rec.DerivesPaths() {
+		rt.Socket = DefaultSocket(rec.Host)
+		rt.DBPath = DefaultDBPath(dataDir, rec.Host)
+	}
+	return rt
+}
+
 // Reconcile materializes bucket instance records into registry routes for
 // THIS agent's region and pools: mint on appearance, converge seed, remove
 // on record deletion — removal only for routes this pass (or an earlier one
@@ -119,6 +144,18 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 		// retired.
 		if !ValidHostShape(rec.Host) {
 			log.Printf("provision: skipping record %s: host %q is not a hostname", key, rec.Host)
+			protect[host] = true
+			continue
+		}
+		// ValidateShape is the console create door's policy check — but a
+		// door is not a guarantee about what is already in the bucket (the
+		// same reasoning as the host-shape check just above). This pass
+		// materializes whatever it finds, so a record whose Kind/Addr/Unit/
+		// Environment combination is malformed must be caught here too, or
+		// a bad value becomes a live route. Protected like a corrupted
+		// body: the record is there, it just cannot be used.
+		if err := ValidateShape(rec); err != nil {
+			log.Printf("provision: skipping record %s: invalid shape: %v", key, err)
 			protect[host] = true
 			continue
 		}
@@ -224,21 +261,14 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 		existing, ok := byHost[rec.Host]
 		switch {
 		case !ok:
-			// Hibernate true is the activator model — and what hands the DB
-			// to the lease replicator from birth; DBPath explicit is what
-			// keeps ops.FleetDBs' hibernating-exclusion correct.
-			nr := registry.Route{
-				Host: rec.Host, Slug: rec.Slug, Kind: "instance",
-				Socket: DefaultSocket(rec.Host), DBPath: DefaultDBPath(cfg.DataDir, rec.Host),
-				App: rec.App, Account: rec.Account, Pool: rec.Pool, Region: rec.Region,
-				Channel: rec.Channel, Hibernate: true, Provisioned: true,
-				Seed: seed, Status: "ready",
-			}
+			// Hibernate and the path derivation now come from the record
+			// (routeFor); everything else about this branch is unchanged.
+			nr := routeFor(rec, cfg.DataDir, seed)
 			if err := reg.Upsert(nr); err != nil {
 				log.Printf("provision: mint %s: %v", rec.Host, err)
 				continue
 			}
-			log.Printf("provision: minted instance route %s (app %q acct %q)", rec.Host, rec.App, rec.Account)
+			log.Printf("provision: minted %s route %s (app %q acct %q)", nr.Kind, rec.Host, rec.App, rec.Account)
 		case existing.Provisioned && existing.App == rec.App && existing.Account == rec.Account:
 			// seedIsKnown guards against stamping a transient manifest-read
 			// failure's "" fallback over a working seed — see seedFor.
