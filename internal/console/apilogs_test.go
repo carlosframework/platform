@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 
@@ -148,4 +149,35 @@ func TestAPILogsRefusals(t *testing.T) {
 		t.Fatalf("records must be [], got %s", body)
 	}
 	_ = fmt.Sprintf("%v", resp)
+}
+
+// TestAppLogsPage: the console tab renders the same timeline — filters as
+// GET params, member-gated like every app page, honest empty state.
+func TestAppLogsPage(t *testing.T) {
+	fx, _ := instanceFixture(t, "code-logs-page")
+	now := time.Now().UTC()
+	seedLogChunks(t, fx, now)
+	fx.setUser("paul@keymail.dev")
+	c := newBrowser(t)
+	signUp(t, fx, c, "code-logs-signin")
+
+	status, _, body := get(t, c, fx.u("/apps/titogo/logs"))
+	if status != http.StatusOK {
+		t.Fatalf("logs page: %d %s", status, body)
+	}
+	for _, want := range []string{"listening on socket", "wake failed", "carlos logs -app titogo -f"} {
+		if !strings.Contains(body, want) {
+			t.Errorf("page missing %q", want)
+		}
+	}
+	// Stream filter narrows.
+	status, _, body = get(t, c, fx.u("/apps/titogo/logs?stream=platform"))
+	if status != http.StatusOK || strings.Contains(body, "listening on socket") || !strings.Contains(body, "wake failed") {
+		t.Fatalf("stream filter page: %d", status)
+	}
+	// Window with nothing in it: the honest empty state, still a 200.
+	status, _, body = get(t, c, fx.u("/apps/titogo/logs?since=1ns"))
+	if status != http.StatusOK || !strings.Contains(body, "No log lines in this window") {
+		t.Fatalf("empty window page: %d", status)
+	}
 }
