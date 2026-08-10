@@ -917,3 +917,199 @@ func TestReconcileDeclinesUnreadableTrashMarker(t *testing.T) {
 		t.Fatalf("an unreadable trash marker still minted a route: %+v %v", rt, err)
 	}
 }
+
+// Design §4.2 — the payoff. Backfilling the fleet is a pure bucket-side
+// write per route: describe what is already there, and the next serial bump
+// adopts it. No carlos add, no SSM session, no on-box verb.
+func TestReconcileAdoptsMatchingHandAddedRoute(t *testing.T) {
+	s, sqid := setup(t)
+	rec := acmeRecord(sqid)
+	rec.Channel = "edge"
+	if err := CreateRecord(ctx, s, rec); err != nil {
+		t.Fatal(err)
+	}
+	// The route as an operator hand-added it before records existed: the
+	// same shape, a different channel, and no Provisioned flag.
+	handAdded := registry.Route{
+		Host: "acme.go.tito.io", Slug: "acme", Kind: "instance",
+		Socket: "/run/carlos/acme.go.tito.io.sock", DBPath: "/data/acme.go.tito.io.db",
+		App: "tito", Account: sqid, Pool: "tito", Region: "ie",
+		Channel: "stable", Hibernate: true, Status: "ready",
+	}
+	reg := regWith(t, handAdded)
+	cfg := ReconcileConfig{Region: "ie", Pools: []string{"tito"}, DataDir: "/data"}
+	if err := Reconcile(ctx, s, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+	got := *mustGet(t, reg, "acme.go.tito.io")
+	if !got.Provisioned {
+		t.Fatal("a matching hand-added route was not adopted")
+	}
+	if got.Channel != "edge" {
+		t.Errorf("channel = %q, want edge — adoption should converge in the same pass", got.Channel)
+	}
+}
+
+// The match test EXCLUDES the three columns the record is taking ownership
+// of. Requiring them to agree first would make adoption impossible in
+// exactly the case it exists for — a hand-added route on the wrong channel
+// is the whole reason to adopt it.
+func TestReconcileAdoptionIgnoresOwnedColumns(t *testing.T) {
+	s, sqid := setup(t)
+	rec := acmeRecord(sqid)
+	rec.Channel = "edge"
+	if err := CreateRecord(ctx, s, rec); err != nil {
+		t.Fatal(err)
+	}
+	handAdded := registry.Route{
+		Host: "acme.go.tito.io", Slug: "acme", Kind: "instance",
+		Socket: "/run/carlos/acme.go.tito.io.sock", DBPath: "/data/acme.go.tito.io.db",
+		App: "tito", Account: sqid, Pool: "tito", Region: "ie",
+		Channel: "canary/rehearsal", Environment: "staging", Hibernate: false, Status: "ready",
+	}
+	reg := regWith(t, handAdded)
+	cfg := ReconcileConfig{Region: "ie", Pools: []string{"tito"}, DataDir: "/data"}
+	if err := Reconcile(ctx, s, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if !mustGet(t, reg, "acme.go.tito.io").Provisioned {
+		t.Error("adoption refused over a Channel/Environment/Hibernate difference")
+	}
+}
+
+// A shape that differs is left exactly as alone as it is today. This is the
+// guard that stands between "adopt on match" and reconcile's removal phase
+// acquiring authority over a route it does not describe.
+func TestReconcileRefusesToAdoptMismatchedRoute(t *testing.T) {
+	s, sqid := setup(t)
+	if err := CreateRecord(ctx, s, acmeRecord(sqid)); err != nil {
+		t.Fatal(err)
+	}
+	mismatched := registry.Route{
+		Host: "acme.go.tito.io", Slug: "acme", Kind: "instance",
+		Socket: "/run/carlos/acme.go.tito.io.sock", DBPath: "/data/acme.go.tito.io.db",
+		App: "other", Account: sqid, Pool: "tito", Region: "ie",
+		Channel: "stable", Hibernate: true, Status: "ready",
+	}
+	reg := regWith(t, mismatched)
+	before := *mustGet(t, reg, "acme.go.tito.io")
+	cfg := ReconcileConfig{Region: "ie", Pools: []string{"tito"}, DataDir: "/data"}
+	if err := Reconcile(ctx, s, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+	after := *mustGet(t, reg, "acme.go.tito.io")
+	if after != before {
+		t.Errorf("a mismatched route was touched: before %+v after %+v", before, after)
+	}
+	if after.Provisioned {
+		t.Error("a mismatched route was adopted — removal authority granted over a route the record does not describe")
+	}
+}
+
+// A record has no field for Backing — registry.Route.Backing's own doc
+// comment calls it a box-scoped operator column, alongside capability
+// grants and tunnels — so a record can never describe a carlos-app@<host>
+// unit tenant at all. Even a row that otherwise matches in every column
+// must not be adopted: adoption would hand this pass's removal phase
+// authority over a row it cannot even state the shape of.
+func TestReconcileRefusesToAdoptBackedRoute(t *testing.T) {
+	s, sqid := setup(t)
+	if err := CreateRecord(ctx, s, acmeRecord(sqid)); err != nil {
+		t.Fatal(err)
+	}
+	handAdded := registry.Route{
+		Host: "acme.go.tito.io", Slug: "acme", Kind: "instance",
+		Socket: "/run/carlos/acme.go.tito.io.sock", DBPath: "/data/acme.go.tito.io.db",
+		App: "tito", Account: sqid, Pool: "tito", Region: "ie",
+		Channel: "stable", Hibernate: true, Status: "ready",
+		Backing: registry.BackingUnit,
+	}
+	reg := regWith(t, handAdded)
+	before := *mustGet(t, reg, "acme.go.tito.io")
+	cfg := ReconcileConfig{Region: "ie", Pools: []string{"tito"}, DataDir: "/data"}
+	if err := Reconcile(ctx, s, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+	after := *mustGet(t, reg, "acme.go.tito.io")
+	if after != before {
+		t.Errorf("a Backing-owned route was touched: before %+v after %+v", before, after)
+	}
+	if after.Provisioned {
+		t.Error("a carlos-app@ unit tenant was adopted — a record cannot state its Backing")
+	}
+}
+
+// An adopted route is removable by the pass that adopted it, on the same
+// terms as one it minted: the record disappearing is the bucket's own
+// decision to retire the instance.
+func TestReconcileRemovesAdoptedRouteWhenRecordGoes(t *testing.T) {
+	s, sqid := setup(t)
+	if err := CreateRecord(ctx, s, acmeRecord(sqid)); err != nil {
+		t.Fatal(err)
+	}
+	handAdded := registry.Route{
+		Host: "acme.go.tito.io", Slug: "acme", Kind: "instance",
+		Socket: "/run/carlos/acme.go.tito.io.sock", DBPath: "/data/acme.go.tito.io.db",
+		App: "tito", Account: sqid, Pool: "tito", Region: "ie",
+		Channel: "stable", Hibernate: true, Status: "ready",
+	}
+	reg := regWith(t, handAdded)
+	cfg := ReconcileConfig{Region: "ie", Pools: []string{"tito"}, DataDir: "/data"}
+	if err := Reconcile(ctx, s, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if err := DeleteRecord(ctx, s, sqid, "tito", "acme.go.tito.io"); err != nil {
+		t.Fatal(err)
+	}
+	if err := Reconcile(ctx, s, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+	rt, err := reg.Get("acme.go.tito.io")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rt != nil {
+		t.Errorf("adopted route survived its record's deletion: %+v", rt)
+	}
+}
+
+// The other side of that coin, and the one that matters more: a route no
+// record ever described is never removed, no matter how many passes run.
+// Adoption is the ONLY way this pass acquires removal authority, and this
+// test is what stands between a backfill and a retired production route.
+func TestReconcileNeverRemovesUnadoptedRoute(t *testing.T) {
+	s, sqid := setup(t)
+	// A record for some OTHER host, so the pass runs a full removal phase
+	// with a non-empty record set rather than bailing early.
+	if err := CreateRecord(ctx, s, acmeRecord(sqid)); err != nil {
+		t.Fatal(err)
+	}
+	handAdded := registry.Route{
+		Host: "console.go.tito.io", Kind: "instance", App: "tito", Account: sqid,
+		Pool: "tito", Region: "ie", Channel: "stable", Addr: "127.0.0.1:8090",
+		Unit: "console.service", Status: "ready",
+	}
+	reg := regWith(t, handAdded)
+	// Upsert stamps CreatedAt; read the row back so the final comparison
+	// isn't comparing against a zero value the row never actually had.
+	handAdded = *mustGet(t, reg, "console.go.tito.io")
+	cfg := ReconcileConfig{Region: "ie", Pools: []string{"tito"}, DataDir: "/data"}
+	for i := 0; i < 3; i++ {
+		if err := Reconcile(ctx, s, reg, cfg); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := reg.Get("console.go.tito.io")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got == nil {
+		t.Fatal("a hand-added route with no record was removed")
+	}
+	if got.Provisioned {
+		t.Error("a hand-added route with no record was adopted")
+	}
+	if *got != handAdded {
+		t.Errorf("a hand-added route with no record was modified: %+v", got)
+	}
+}

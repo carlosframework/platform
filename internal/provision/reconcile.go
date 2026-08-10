@@ -70,6 +70,62 @@ func routeFor(rec Record, dataDir, seed string) registry.Route {
 	return rt
 }
 
+// shapeMatches reports whether an existing route is the same ROUTE the
+// record describes — the gate on adoption (design §4.2), and so the gate on
+// this pass acquiring removal authority over a row it did not mint.
+//
+// Channel, Environment and Hibernate are deliberately absent: those are the
+// columns the record is taking ownership OF, and a hand-added route on the
+// wrong channel is the whole reason to adopt one. Requiring them to agree
+// would make adoption impossible in exactly the case it exists for.
+//
+// Backing is deliberately required to be empty on the existing row. A
+// record has no field for Backing — it is a box-scoped operator column,
+// alongside capability grants and tunnels (registry.Route.Backing's own
+// doc comment) — so a record can never describe a carlos-app@<host> unit
+// tenant at all. A row this pass cannot state the Backing of is a row this
+// pass must not claim to describe, no matter how well everything else
+// lines up.
+//
+// Everything else that identifies the route is compared, including the
+// derived Socket and DBPath — two rows agreeing on kind and app but not on
+// where the database lives are not the same route, and adopting across that
+// difference would point a running process at a second copy of its own data.
+func shapeMatches(existing, want registry.Route) bool {
+	return existing.Backing == "" &&
+		existing.App == want.App &&
+		existing.Account == want.Account &&
+		existing.Kind == want.Kind &&
+		existing.Addr == want.Addr &&
+		existing.Unit == want.Unit &&
+		existing.Slug == want.Slug &&
+		existing.Pool == want.Pool &&
+		existing.Region == want.Region &&
+		existing.Socket == want.Socket &&
+		existing.DBPath == want.DBPath
+}
+
+// convergeOwned applies the record's Channel and Environment onto a route it
+// owns — the two columns the record is authoritative for once it owns the
+// row, whether ownership was just granted by adoption or was already held
+// by an earlier pass. Both the owned-route converge branch and the
+// adoption branch call this, so there is exactly one place these two
+// columns get written from a record, never two copies drifting apart.
+func convergeOwned(reg *registry.Registry, existing registry.Route, rec Record) {
+	if rec.Channel != "" && existing.Channel != rec.Channel {
+		if err := reg.SetChannel(rec.Host, rec.Channel); err != nil {
+			log.Printf("provision: converge channel on %s: %v", rec.Host, err)
+		} else {
+			log.Printf("provision: converged %s channel %s -> %s", rec.Host, existing.Channel, rec.Channel)
+		}
+	}
+	if existing.Environment != rec.Environment {
+		if err := reg.SetEnvironment(rec.Host, rec.Environment); err != nil {
+			log.Printf("provision: converge environment on %s: %v", rec.Host, err)
+		}
+	}
+}
+
 // Reconcile materializes bucket instance records into registry routes for
 // THIS agent's region and pools: mint on appearance, converge seed, remove
 // on record deletion — removal only for routes this pass (or an earlier one
@@ -286,18 +342,7 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 			// deploy's SetVersions or the activator's SetNextDue would
 			// clobber those, and Upsert cannot express "clear Environment"
 			// at all (it preserves a non-empty value by design).
-			if rec.Channel != "" && existing.Channel != rec.Channel {
-				if err := reg.SetChannel(rec.Host, rec.Channel); err != nil {
-					log.Printf("provision: converge channel on %s: %v", rec.Host, err)
-				} else {
-					log.Printf("provision: converged %s channel %s -> %s", rec.Host, existing.Channel, rec.Channel)
-				}
-			}
-			if existing.Environment != rec.Environment {
-				if err := reg.SetEnvironment(rec.Host, rec.Environment); err != nil {
-					log.Printf("provision: converge environment on %s: %v", rec.Host, err)
-				}
-			}
+			convergeOwned(reg, existing, rec)
 			// Absent means "this record does not speak to hibernation" —
 			// never a derivation stamped over an operator's own setting.
 			if rec.Hibernate != nil && existing.Hibernate != *rec.Hibernate {
@@ -329,8 +374,33 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 					want.Socket, existing.Socket, want.DBPath, existing.DBPath, rec.Host)
 			}
 		default:
-			log.Printf("provision: %s exists but was not minted by this pass (app %q acct %q) — leaving it alone",
+			// A route exists that this pass did not mint. If it is the same
+			// route the record describes, adopt it — that is what makes
+			// backfilling the fleet a bucket-side write rather than a box
+			// session (design §4.2). If it is not, leave it exactly as alone
+			// as before: adoption grants this pass's removal phase authority
+			// over the row, so the match test is the only thing standing
+			// between a backfill and a retired production route.
+			want := routeFor(rec, cfg.DataDir, seed)
+			if !shapeMatches(existing, want) {
+				log.Printf("provision: %s exists but is not the route this record describes "+
+					"(app %q/%q kind %q/%q addr %q/%q) — leaving it alone",
+					rec.Host, existing.App, want.App, existing.Kind, want.Kind, existing.Addr, want.Addr)
+				continue
+			}
+			if err := reg.SetProvisioned(rec.Host, true); err != nil {
+				log.Printf("provision: adopt %s: %v", rec.Host, err)
+				continue
+			}
+			log.Printf("provision: adopted existing route %s (app %q acct %q) — this record now owns its channel and environment",
 				rec.Host, rec.App, rec.Account)
+			// Hibernate is deliberately NOT converged here even when
+			// explicit: this first pass over a hand-added route should
+			// change what it serves and who owns the column, not whether a
+			// live process is allowed to sleep. It converges on the next
+			// pass through the owned branch above, by which point the
+			// adoption is already visible in the log.
+			convergeOwned(reg, existing, rec)
 		}
 	}
 
