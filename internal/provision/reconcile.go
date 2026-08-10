@@ -469,8 +469,17 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 				continue
 			}
 			if cfg.DryRun {
-				log.Printf("provision: dry-run: would adopt existing route %s (app %q acct %q), converging channel %s -> %s",
-					rec.Host, rec.App, rec.Account, existing.Channel, rec.Channel)
+				log.Printf("provision: dry-run: would adopt existing route %s (app %q acct %q) — this record would own its channel and environment",
+					rec.Host, rec.App, rec.Account)
+				// convergeOwned reports channel and environment together,
+				// and only the columns that actually differ (design §4.1) —
+				// a fixed "converging channel X -> Y" line here would both
+				// omit environment (the defect this fixes) and claim a
+				// convergence that would not happen when the route is
+				// already on the record's channel. Sites 1 and 2 (SetChannel,
+				// SetEnvironment) are already guarded inside convergeOwned,
+				// so this call writes nothing.
+				convergeOwned(reg, existing, rec, true)
 				continue
 			}
 			if err := reg.SetProvisioned(rec.Host, true); err != nil {

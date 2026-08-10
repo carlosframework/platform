@@ -1251,9 +1251,12 @@ func TestReconcileDryRunWritesNothing(t *testing.T) {
 	}
 
 	// Adopt: a hand-added route matching the record's shape, on a
-	// different channel — adoption would converge it in the same pass.
+	// different channel AND environment — adoption would converge both in
+	// the same pass. Two differing columns, deliberately: a dry-run report
+	// that only ever mentioned channel here would leave environment's
+	// change invisible to the operator reading it (design §4.3 review).
 	adoptRec := Record{Schema: 1, Host: "adopt.go.tito.io", Slug: "adopt", App: "tito",
-		Account: sqid, Pool: "tito", Region: "ie", Channel: "edge", CreatedAt: time.Now()}
+		Account: sqid, Pool: "tito", Region: "ie", Channel: "edge", Environment: "staging", CreatedAt: time.Now()}
 	if err := CreateRecord(ctx, s, adoptRec); err != nil {
 		t.Fatal(err)
 	}
@@ -1302,6 +1305,28 @@ func TestReconcileDryRunWritesNothing(t *testing.T) {
 	}
 	if rt, err := reg.Get("acme.go.tito.io"); err != nil || rt != nil {
 		t.Errorf("dry-run minted a route: %+v %v", rt, err)
+	}
+
+	// Positive control (reviewer-flagged): the assertion above — total
+	// state unchanged — would also pass if this fixture simply never
+	// exercised the mint/adopt/converge/remove branches at all, e.g. if a
+	// future validation change caused ownedRec to be skipped and
+	// protect-ed, silently dropping the converge branch from coverage while
+	// the test still reported green. Re-running the identical fixture for
+	// real proves the fixture DOES drive every branch: if state came out
+	// unchanged here too, the dry-run assertion above would have been
+	// vacuous, not a proof of anything.
+	cfg.DryRun = false
+	if err := Reconcile(ctx, s, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+	live, err := reg.List()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reflect.DeepEqual(before, live) {
+		t.Fatal("a real pass over the identical fixture left the registry unchanged — " +
+			"the dry-run assertion above proves nothing if nothing was ever going to write")
 	}
 }
 
