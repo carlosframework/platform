@@ -39,6 +39,15 @@
 // (comma-separated retired hostnames this console 301/308s to CONSOLE_ORIGIN
 // — opt-in per host, so a host the API must keep answering on, like
 // platform.carlosframework.com for CLI tokens, is simply left off).
+//
+// Object storage (issue #55) is off unless CARLOS_STORE_BACKEND is set, in
+// which case it must be "aws" and CARLOS_STORE_REGION and
+// CARLOS_STORE_BUCKET_PREFIX are required (CARLOS_STORE_ENDPOINT is optional
+// — set it for an S3-compatible backend). CARLOS_STORE_OPERATORS
+// (comma-separated addresses) gates the GRANT door only — rotate is the
+// member's own verb and destroy is the account owner's browser ceremony;
+// it is read whether or not a backend is configured.
+//
 // grant/revoke/owners need only CONSOLE_DB.
 package main
 
@@ -55,6 +64,7 @@ import (
 
 	"github.com/carlosframework/platform/internal/appconfig"
 	"github.com/carlosframework/platform/internal/console"
+	"github.com/carlosframework/platform/internal/objstore"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/release"
 )
@@ -225,17 +235,21 @@ func serve() {
 		log.Print("console: CARLOS_RELEASE_KEY unset — promotions disabled, running read-only")
 	}
 	st := openConsoleDB()
+	storeProvisioner, storeDeployment := storeBackend()
 	srv, err := console.NewServer(console.Config{
-		Origin:        origin,
-		Keymail:       envOr("CONSOLE_KEYMAIL", "https://keymail.dev"),
-		Registry:      envOr("CARLOS_REGISTRY", "/data/registry.db"),
-		Releases:      openStore(),
-		ReleasePub:    pub,
-		Key:           key,
-		EdgeIPs:       edgeIPs(),
-		SecretsPub:    secretsPub(),
-		AppsDomain:    appsDomain(),
-		RedirectHosts: redirectHosts(),
+		Origin:           origin,
+		Keymail:          envOr("CONSOLE_KEYMAIL", "https://keymail.dev"),
+		Registry:         envOr("CARLOS_REGISTRY", "/data/registry.db"),
+		Releases:         openStore(),
+		ReleasePub:       pub,
+		Key:              key,
+		EdgeIPs:          edgeIPs(),
+		SecretsPub:       secretsPub(),
+		AppsDomain:       appsDomain(),
+		RedirectHosts:    redirectHosts(),
+		StoreProvisioner: storeProvisioner,
+		StoreDeployment:  storeDeployment,
+		StoreOperators:   storeOperators(),
 	}, st)
 	if err != nil {
 		log.Fatal(err)
@@ -329,6 +343,78 @@ func appsDomain() string {
 		log.Fatalf("console: PLATFORM_APPS_DOMAIN %q is not a valid domain (dot-joined DNS labels, no wildcard, no leading dot)", d)
 	}
 	return d
+}
+
+// storeBackend builds the object-storage half of the console's config from
+// CARLOS_STORE_* (issue #55): the Provisioner that creates buckets and mints
+// keys, and the deployment-wide coordinates every store inherits. Unset
+// CARLOS_STORE_BACKEND is a legal deployment — members may still declare
+// stores, and the operator doors refuse with a nil provisioner.
+//
+// EVERY DEFECT IS FATAL HERE, at boot, rather than surfaced as a refusal
+// later, and the backend name most of all: a typo'd backend that fell back to
+// "unconfigured" would boot a console that answers "this deployment has no
+// object storage" to an operator who configured one — the single most
+// confusing answer available, on the box least able to explain it. The
+// coordinates are fatal for a harder reason: region and bucket prefix are
+// stamped into the bucket names and IAM policies this console creates, so a
+// console booted without them would create an estate somewhere the operator
+// did not choose, and the RECORD would then say that is where the app's data
+// lives. CARLOS_STORE_ENDPOINT stays optional: an empty endpoint is what
+// "real AWS S3" means (objstore.NewAWSProvisioner).
+func storeBackend() (objstore.Provisioner, objstore.Deployment) {
+	backend := strings.TrimSpace(os.Getenv("CARLOS_STORE_BACKEND"))
+	if backend == "" {
+		return nil, objstore.Deployment{}
+	}
+	if backend != "aws" {
+		log.Fatalf("console: CARLOS_STORE_BACKEND %q is not a backend this build knows — the only value is \"aws\" (leave it unset for a deployment with no object storage)", backend)
+	}
+	region := strings.TrimSpace(os.Getenv("CARLOS_STORE_REGION"))
+	if region == "" {
+		log.Fatal("console: CARLOS_STORE_BACKEND is set — also set CARLOS_STORE_REGION (the region buckets are created in, e.g. eu-west-1)")
+	}
+	prefix := strings.TrimSpace(os.Getenv("CARLOS_STORE_BUCKET_PREFIX"))
+	if prefix == "" {
+		log.Fatal("console: CARLOS_STORE_BACKEND is set — also set CARLOS_STORE_BUCKET_PREFIX (bucket names are globally unique; e.g. carlos-)")
+	}
+	// The prefix is the head of every bucket name this console will ever mint
+	// (objstore.MintedBucket), so a prefix that cannot BEGIN a legal S3 name —
+	// "Carlos-", "carlos_", a leading dot — is a first grant that fails deep
+	// inside the walk, against a live cloud account, for whoever tries first.
+	// Checked against the shortest name it could produce (a 4-char account
+	// sqid and a 1-char app), because that is the tightest case the same
+	// function will judge later.
+	if !objstore.ValidBucketName(prefix + "aaaa-a") {
+		log.Fatalf("console: CARLOS_STORE_BUCKET_PREFIX %q cannot start an S3 bucket name — lowercase letters, digits, dots and hyphens only, starting alphanumeric (e.g. carlos-)", prefix)
+	}
+	endpoint := strings.TrimSpace(os.Getenv("CARLOS_STORE_ENDPOINT"))
+	p, err := objstore.NewAWSProvisioner(context.Background(), region, endpoint)
+	if err != nil {
+		log.Fatal(err)
+	}
+	return p, objstore.Deployment{Backend: backend, Region: region, Endpoint: endpoint, BucketPrefix: prefix}
+}
+
+// storeOperators parses CARLOS_STORE_OPERATORS (comma-separated addresses) —
+// who may drive the GRANT door for an app's store, and only that one door;
+// rotate is the member's own verb and destroy is the account owner's browser
+// ceremony. Read REGARDLESS of the backend, and deliberately so: the list is
+// an authority statement about people, it costs nothing to hold, and an
+// operator who sets it before wiring the backend should not have to remember
+// to come back for it.
+//
+// Unset is fail-closed rather than fail-open — no operators means no grants —
+// which is the right direction for a list whose whole purpose is to gate
+// spending money in the deployment's own cloud account.
+func storeOperators() []string {
+	var out []string
+	for _, a := range strings.Split(os.Getenv("CARLOS_STORE_OPERATORS"), ",") {
+		if a = strings.TrimSpace(a); a != "" {
+			out = append(out, a)
+		}
+	}
+	return out
 }
 
 // edgeIPs parses PLATFORM_EDGE_IPS (comma-separated) — the SAME variable the

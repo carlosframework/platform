@@ -363,6 +363,12 @@ type Service struct {
 	now     func() time.Time             // a seam for the unit tests' clock
 	liveVer func(string) (string, error) // live/<host> symlink target; a seam for tests
 
+	// Logs, when non-nil, receives member-visible platform events (wake
+	// outcomes, restart bounces) for `carlos logs` — set before Start, like
+	// the backend's own Logs field. Nil (every test, a box without the
+	// shipping loop) emits nothing.
+	Logs EventSink
+
 	// mesh seam: Eleven kept the multi-box placement layer here (mesh *meshSvc):
 	// requests for hosts whose HRW owner is another live box were proxied
 	// there, and the due-time sweeper only woke hosts this box owned. Nil
@@ -586,6 +592,19 @@ func (a *Service) wake(e *actEntry) {
 	defer cancel()
 	w, err := a.doWake(ctx, e.route)
 
+	// The member-facing record of this wake (spec §5): composed here, where
+	// the route and the whole error are in hand — the journal line below the
+	// backends already write stays exactly as it was.
+	if err != nil {
+		emitEvent(a.Logs, e.route, "error", memberSafeWakeReason(err))
+	} else {
+		msg := "instance woke"
+		if w.spawnVersion != "" {
+			msg += " (version " + w.spawnVersion + ")"
+		}
+		emitEvent(a.Logs, e.route, "info", msg)
+	}
+
 	a.mu.Lock()
 	if err != nil {
 		e.err = err
@@ -732,35 +751,6 @@ func (a *Service) beginStopLocked(e *actEntry) {
 	go a.stop(e)
 }
 
-// AwakeExecPids reports the pid of every awake exec-backed child, keyed by
-// route host — the metrics sampler's seam (issue #118): an exec child runs
-// inside the agent's own cgroup, invisible to the per-unit cgroup walk, so
-// its per-instance attribution has to read /proc/<pid> instead, and only
-// the activator knows which pids those are. Included entries are awake,
-// not yet exited, and expose a pid: waking has no stable process yet,
-// stopping is on its way out, and a unit-backed tenant's proc (systemd-
-// driven, no Pid method) already reports through its own unit cgroup. Nil
-// when nothing qualifies — no readings, not an empty set of them.
-func (a *Service) AwakeExecPids() map[string]int {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	var out map[string]int
-	for _, e := range a.entries {
-		if e.state != actAwake || e.proc.Exited() {
-			continue
-		}
-		p, ok := e.proc.(interface{ Pid() int })
-		if !ok {
-			continue
-		}
-		if out == nil {
-			out = make(map[string]int)
-		}
-		out[e.host] = p.Pid()
-	}
-	return out
-}
-
 // Owns reports whether host has a live entry in ANY state — waking,
 // awake, or stopping. This is the external-socket advisory's predicate
 // (issue #17): while an entry exists, whatever is serving the host's
@@ -788,6 +778,7 @@ func (a *Service) Bounce(host string) bool {
 	if e == nil || e.state != actAwake {
 		return false
 	}
+	emitEvent(a.Logs, e.route, "info", "instance restarting (carlos restart)")
 	a.beginStopLocked(e)
 	return true
 }
@@ -797,6 +788,12 @@ func (a *Service) Bounce(host string) bool {
 // the entry. The local DB stays in place — it's the warm cache for the next
 // wake; S3 is the durable truth under the lease.
 func (a *Service) stop(e *actEntry) {
+	// The deliberate-stop marker for the member's timeline: hibernation,
+	// convergence cycling, bounce, shutdown all pass through here, so an
+	// "exited" line WITHOUT this line before it reads as what it is — a
+	// crash.
+	emitEvent(a.Logs, e.route, "info", "instance stopping")
+
 	// Co-stop, sidecar FIRST — before the next-due probe and the instance's
 	// own SIGTERM. Two reasons: the sidecar must never outlive its instance
 	// (an orphan's reconnect loop would be a standing wake source — the

@@ -398,3 +398,28 @@ func TestWatchVersionCacheBustsEveryPoll(t *testing.T) {
 		t.Fatalf("cache-bust param did not vary between polls: %v", queries)
 	}
 }
+
+// TestDeployingLine pins the destination line deploy prints before ship:
+// the one place every later path (held, watch, even a ship failure) gets
+// its "where is this going" from. Zero hosts is the no-instance path,
+// which keeps its own honest "nothing to watch" message instead.
+func TestDeployingLine(t *testing.T) {
+	cases := []struct {
+		name    string
+		hosts   []string
+		channel string
+		want    string
+	}{
+		{"no hosts", nil, "stable", ""},
+		{"one host", []string{"hello.baf.oncarlos.com"}, "stable",
+			"deploying https://hello.baf.oncarlos.com"},
+		{"pair", []string{"a.example.com", "b.example.com"}, "stable", "deploying 2 instances on stable"},
+		{"fleet", []string{"a.example.com", "b.example.com", "c.example.com"}, "stable",
+			"deploying 3 instances on stable"},
+	}
+	for _, c := range cases {
+		if got := deployingLine(c.hosts, c.channel); got != c.want {
+			t.Errorf("%s: deployingLine = %q, want %q", c.name, got, c.want)
+		}
+	}
+}

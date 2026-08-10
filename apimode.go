@@ -32,6 +32,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/appconfig"
+	"github.com/carlosframework/platform/internal/applog"
 	"github.com/carlosframework/platform/internal/caps"
 	"github.com/carlosframework/platform/internal/ledger"
 )
@@ -470,6 +471,55 @@ func (s *apiSession) restart(ctx context.Context, a apiAcct, app string) (apiRes
 	return res, nil
 }
 
+// apiRetentionResult mirrors the console's retention answer: the policy as
+// recorded, plus the console's own count of currently-eligible versions —
+// computed console-side because this terminal has no bucket. Eligible is a
+// pointer: nil means the console could not compute the count, which the CLI
+// says out loud rather than printing a lying zero.
+type apiRetentionResult struct {
+	Account          string   `json:"account"`
+	App              string   `json:"app"`
+	Keep             int      `json:"keep"`
+	Off              bool     `json:"off"`
+	DryRun           bool     `json:"dry_run"`
+	Eligible         *int     `json:"eligible"`
+	Total            int      `json:"total"`
+	EligibleVersions []string `json:"eligible_versions"`
+}
+
+func (s *apiSession) retention(ctx context.Context, a apiAcct, app string) (apiRetentionResult, error) {
+	status, body, err := s.getJSON(ctx, apiPath(a, app, "/retention"))
+	return decodeRetention(status, body, err)
+}
+
+func (s *apiSession) setRetention(ctx context.Context, a apiAcct, app string, keep int, off, dryRun bool) (apiRetentionResult, error) {
+	in := struct {
+		Keep   int  `json:"keep,omitempty"`
+		Off    bool `json:"off,omitempty"`
+		DryRun bool `json:"dry_run,omitempty"`
+	}{keep, off, dryRun}
+	status, body, err := s.postJSON(ctx, apiPath(a, app, "/retention"), in)
+	return decodeRetention(status, body, err)
+}
+
+func decodeRetention(status int, body []byte, err error) (apiRetentionResult, error) {
+	if err != nil {
+		return apiRetentionResult{}, err
+	}
+	if status != http.StatusOK {
+		if status == http.StatusNotFound {
+			return apiRetentionResult{}, fmt.Errorf("%w — or this console predates `carlos releases retention` "+
+				"(deploy a console built from current main)", apiErrorFromBody(status, body))
+		}
+		return apiRetentionResult{}, apiErrorFromBody(status, body)
+	}
+	var res apiRetentionResult
+	if err := json.Unmarshal(body, &res); err != nil {
+		return apiRetentionResult{}, fmt.Errorf("retention: unreadable response: %w", err)
+	}
+	return res, nil
+}
+
 // channels reads one app's channel ladder through the console.
 func (s *apiSession) channels(ctx context.Context, a apiAcct, app string) ([]apiChannel, error) {
 	status, body, err := s.getJSON(ctx, apiPath(a, app, "/channels"))
@@ -682,6 +732,162 @@ func (s *apiSession) restoreApp(ctx context.Context, a apiAcct, app string) (api
 		return apiRestoreResult{}, fmt.Errorf("apps restore: unreadable response: %w", err)
 	}
 	return apiRestoreResult{Note: res.Note}, nil
+}
+
+// ---- object storage (issue #55) ---------------------------------------------
+//
+// apiStoreReply mirrors (*console.Server).storeReply's JSON exactly
+// (internal/console/apistore.go): app, this DEPLOYMENT's backend (""
+// unconfigured), the three record blocks (declared/grant/provisioned,
+// null-or-present — a client reads them rather than testing for absence),
+// the env names this store delivers, whether a rotation is only half
+// finished, and which delivered variables have not reached the app's config
+// yet.
+//
+// The three block types are redeclared here rather than imported from
+// internal/objstore: this package (main, the CLI binary) does not otherwise
+// import that package, and pulling it in for three struct shapes this client
+// only ever decodes (never constructs server-side logic from) would be
+// coupling this binary to the console's storage internals for no reason a
+// wire client has. Field names and JSON tags are kept byte-for-byte
+// identical to objstore.Declared/GrantBlock/Provisioned so a decode here can
+// never silently drop a field the server sends.
+type apiStoreDeclared struct {
+	EnvPrefix string    `json:"env_prefix"`
+	At        time.Time `json:"at"`
+	By        string    `json:"by"`
+}
+
+type apiStoreGrantBlock struct {
+	Backend string    `json:"backend"`
+	Bucket  string    `json:"bucket,omitempty"` // the resolved bucket (minted or adopted; the record does not distinguish)
+	At      time.Time `json:"at"`
+	By      string    `json:"by"`
+}
+
+type apiStoreProvisioned struct {
+	Bucket    string    `json:"bucket"`
+	Region    string    `json:"region"`
+	Endpoint  string    `json:"endpoint,omitempty"`
+	IAMUser   string    `json:"iam_user"`
+	UserARN   string    `json:"user_arn"`
+	KeyID     string    `json:"key_id"`
+	PrevKeyID string    `json:"prev_key_id,omitempty"`
+	At        time.Time `json:"at"`
+}
+
+type apiStoreReply struct {
+	App           string               `json:"app"`
+	Backend       string               `json:"backend"`
+	Declared      *apiStoreDeclared    `json:"declared"`
+	Grant         *apiStoreGrantBlock  `json:"grant"`
+	Provisioned   *apiStoreProvisioned `json:"provisioned"`
+	EnvNames      []string             `json:"env_names"`
+	PendingFinish bool                 `json:"pending_finish"`
+	MissingVars   []string             `json:"missing_vars"`
+}
+
+// storeCreate asks the console to declare (or re-declare) a store for app,
+// under envPrefix ("" takes the console's own default — objstore.
+// DefaultEnvPrefix). Mirrors restart's shape (apimode.go:438): postJSON, a
+// 200 decodes, anything else is apiErrorFromBody's job.
+//
+// The request omits env_prefix entirely (json:",omitempty") when envPrefix
+// is "", so a bare `carlos store create -app x` sends the literal `{}` body
+// handleAPIStoreCreate documents as its own default case — never a
+// zero-length body, which that door's readJSON would refuse as malformed.
+func (s *apiSession) storeCreate(ctx context.Context, a apiAcct, app, envPrefix string) (apiStoreReply, error) {
+	in := struct {
+		EnvPrefix string `json:"env_prefix,omitempty"`
+	}{envPrefix}
+	status, body, err := s.postJSON(ctx, apiPath(a, app, "/store"), in)
+	if err != nil {
+		return apiStoreReply{}, err
+	}
+	if status != http.StatusOK {
+		return apiStoreReply{}, apiErrorFromBody(status, body)
+	}
+	var out apiStoreReply
+	if err := json.Unmarshal(body, &out); err != nil {
+		return apiStoreReply{}, fmt.Errorf("store create: unreadable response: %w", err)
+	}
+	return out, nil
+}
+
+// storeGet asks the console for app's store record (`carlos store status`).
+// A 404 here is a real diagnosis, not the byte-identical membership 404
+// apiAccountApp gives — handleAPIStoreGet answers it with an actual
+// {"error": "no store is declared..."} body once membership is already
+// proven, so apiErrorFromBody's json-first decode surfaces it verbatim like
+// any other server diagnosis; no special case is needed here.
+func (s *apiSession) storeGet(ctx context.Context, a apiAcct, app string) (apiStoreReply, error) {
+	status, body, err := s.getJSON(ctx, apiPath(a, app, "/store"))
+	if err != nil {
+		return apiStoreReply{}, err
+	}
+	if status != http.StatusOK {
+		return apiStoreReply{}, apiErrorFromBody(status, body)
+	}
+	var out apiStoreReply
+	if err := json.Unmarshal(body, &out); err != nil {
+		return apiStoreReply{}, fmt.Errorf("store status: unreadable response: %w", err)
+	}
+	return out, nil
+}
+
+// storeGrant asks the console to provision app's declared store and deliver
+// its credentials (`carlos store grant`) — the one call in this file that
+// spends money in the deployment's own cloud account, gated server-side on
+// CARLOS_STORE_OPERATORS (a 403 for anyone else, member or not, surfaced
+// verbatim by apiErrorFromBody like every other server diagnosis here: this
+// client never pattern-matches the message, only prints it).
+//
+// bucket == "" mints a fresh bucket; a non-empty bucket asks the walk to
+// ADOPT that existing one instead. Same omitempty shape as storeCreate's
+// prefix: a bare `-app x` with no `-bucket` sends `{}`.
+func (s *apiSession) storeGrant(ctx context.Context, a apiAcct, app, bucket string) (apiStoreReply, error) {
+	in := struct {
+		Bucket string `json:"bucket,omitempty"`
+	}{bucket}
+	status, body, err := s.postJSON(ctx, apiPath(a, app, "/store/grant"), in)
+	if err != nil {
+		return apiStoreReply{}, err
+	}
+	if status != http.StatusOK {
+		return apiStoreReply{}, apiErrorFromBody(status, body)
+	}
+	var out apiStoreReply
+	if err := json.Unmarshal(body, &out); err != nil {
+		return apiStoreReply{}, fmt.Errorf("store grant: unreadable response: %w", err)
+	}
+	return out, nil
+}
+
+// storeRotate asks the console to cycle app's store credential
+// (`carlos store rotate`), or — with finish — to delete the previous key and
+// close the two-key window a rotation leaves open
+// (`carlos store rotate -finish`). Two different doors
+// (POST .../store/rotate vs POST .../store/rotate/finish), chosen here
+// rather than by a body field, matching the server's own route table
+// (internal/console/authcli.go) and restart's "no body, the whole request is
+// which door you POST to" shape (handleAPIStoreRotate's doc comment).
+func (s *apiSession) storeRotate(ctx context.Context, a apiAcct, app string, finish bool) (apiStoreReply, error) {
+	tail := "/store/rotate"
+	if finish {
+		tail = "/store/rotate/finish"
+	}
+	status, body, err := s.postJSON(ctx, apiPath(a, app, tail), struct{}{})
+	if err != nil {
+		return apiStoreReply{}, err
+	}
+	if status != http.StatusOK {
+		return apiStoreReply{}, apiErrorFromBody(status, body)
+	}
+	var out apiStoreReply
+	if err := json.Unmarshal(body, &out); err != nil {
+		return apiStoreReply{}, fmt.Errorf("store rotate: unreadable response: %w", err)
+	}
+	return out, nil
 }
 
 // ledgerAppend asks the console to CAS-append one entry to name's chain,
@@ -1097,6 +1303,41 @@ func (s *apiSession) instanceList(ctx context.Context, a apiAcct, app string) ([
 		return nil, false, fmt.Errorf("instances list: unreadable response: %w", err)
 	}
 	return res.Instances, res.Truncated, nil
+}
+
+// apiLogsResponse is the console's logs answer (internal/console/apilogs.go)
+// — records are applog's own wire shape, decoded as-is.
+type apiLogsResponse struct {
+	Records   []applog.Record `json:"records"`
+	Truncated bool            `json:"truncated"`
+	Cursor    string          `json:"cursor"`
+}
+
+// logsGet reads one window (or one follow increment) of an app's merged log
+// timeline. query carries the filter params exactly as the endpoint speaks
+// them; apiPath may already hold a query (exact=sqid), hence the separator
+// dance.
+func (s *apiSession) logsGet(ctx context.Context, a apiAcct, app string, query url.Values) (apiLogsResponse, error) {
+	path := apiPath(a, app, "/logs")
+	if enc := query.Encode(); enc != "" {
+		if strings.Contains(path, "?") {
+			path += "&" + enc
+		} else {
+			path += "?" + enc
+		}
+	}
+	var res apiLogsResponse
+	status, body, err := s.getJSON(ctx, path)
+	if err != nil {
+		return res, err
+	}
+	if status != http.StatusOK {
+		return res, apiErrorFromBody(status, body)
+	}
+	if err := json.Unmarshal(body, &res); err != nil {
+		return res, fmt.Errorf("logs: unreadable response: %w", err)
+	}
+	return res, nil
 }
 
 // instanceDelete retires one instance record. Idempotent server-side (the

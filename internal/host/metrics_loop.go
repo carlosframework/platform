@@ -20,7 +20,6 @@ import (
 	"path/filepath"
 	"time"
 
-	"github.com/carlosframework/platform/internal/activator"
 	"github.com/carlosframework/platform/internal/metrics"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/status"
@@ -618,24 +617,14 @@ func httpPostWebhook(url string, body []byte) error {
 // realSampleProbes wires sampleProbes to the actual OS/cgroup readers in
 // metrics_probes.go and probes.go — the production seam metricsLoop uses,
 // never called from a test (host_test.go's convention: tests inject
-// fixtures, never touch /proc or a syscall). svc feeds the units probe the
-// activator's awake exec children (AwakeExecPids); nil — no activator
-// armed, e.g. plain `carlos edge` — keeps the units probe cgroup-only,
-// exactly the pre-#118 behavior, the same nilable-svc convention every
-// other activator-fed loop in this package uses.
-func realSampleProbes(svc *activator.Service) sampleProbes {
-	units := realUnitReadings
-	if svc != nil {
-		units = func() map[string]unitRaw {
-			return mergeUnitReadings(realUnitReadings(), execInstanceReadings(svc.AwakeExecPids(), readExecInstanceRaw))
-		}
-	}
+// fixtures, never touch /proc or a syscall).
+func realSampleProbes(execRoot string) sampleProbes {
 	return sampleProbes{
 		procStat: readProcStat,
 		loadavg:  readLoadAvg,
 		memFrac:  readMemFrac,
 		diskFrac: readDiskFrac,
-		units:    units,
+		units:    func() map[string]unitRaw { return realUnitReadings(execRoot) },
 		now:      time.Now,
 	}
 }
@@ -644,10 +633,13 @@ func realSampleProbes(svc *activator.Service) sampleProbes {
 // each one's cgroup usage — the production units func sampleProbes.units
 // wraps. Keyed by UNIT NAME (what the console matches against), read from the
 // unit's own cgroup DIRECTORY (which for a tenant instance is a level down;
-// see listCarlosUnits).
-func realUnitReadings() map[string]unitRaw {
+// see listCarlosUnits) — plus, when delegation is armed, the per-host
+// exec-child cgroups under execRoot (keyed carlos-exec@<host>; see
+// listExecCgroups).
+func realUnitReadings(execRoot string) map[string]unitRaw {
 	units := listCarlosUnits(cgroupSliceDir)
-	if units == nil {
+	units = append(units, listExecCgroups(execRoot)...)
+	if len(units) == 0 {
 		return nil
 	}
 	out := make(map[string]unitRaw, len(units))
@@ -735,10 +727,8 @@ func metricsBoxLabel(getenv func(string) string, machineID string) string {
 // same "a box with no store is still a valid deployment" shape every other
 // optional loop in this package uses. Flush runs every 5th tick (5 minutes
 // at the 60s tick cadence); alertTick runs every tick, since a threshold
-// breach deserves faster detection than a metrics flush does. svc feeds the
-// units probe the activator's awake exec children (nil when no activator is
-// armed) — see realSampleProbes.
-func metricsLoop(svc *activator.Service) {
+// breach deserves faster detection than a metrics flush does.
+func metricsLoop(execRoot string) {
 	// This loop is always on and shares a process with the agent that serves
 	// this box's traffic, so a panic in it — an unreadable cgroup shape, a
 	// nil no one expected — must not take the box down with it. Monitoring
@@ -782,7 +772,7 @@ func metricsLoop(svc *activator.Service) {
 	log.Printf("agent: metrics loop armed (60s ticks, 5min flush), publishing to bucket %s", bucket)
 
 	sm := &sampler{}
-	probes := realSampleProbes(svc)
+	probes := realSampleProbes(execRoot)
 	tick := 0
 	for {
 		time.Sleep(60 * time.Second)

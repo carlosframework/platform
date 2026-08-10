@@ -27,8 +27,10 @@ type UnitSample struct {
 }
 
 // Sample is one point-in-time reading of a box: the host as a whole plus
-// every monitored unit, keyed by full unit name (e.g.
-// carlos-app@x.example.com.service).
+// every monitored unit, keyed by unit name: systemd unit names (e.g.
+// carlos-app@x.example.com.service) and delegated exec-child cgroup names
+// (e.g. carlos-exec@x.example.com — no .service suffix; written by the
+// sampler's exec-subtree scan since exec-child accounting).
 type Sample struct {
 	At    time.Time             `json:"at"`
 	Host  HostSample            `json:"host"`

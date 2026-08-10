@@ -19,11 +19,12 @@ import (
 	"net/url"
 	"os"
 	"regexp"
-	"sort"
 	"strings"
 	"time"
 
+	"github.com/carlosframework/platform/internal/applog"
 	"github.com/carlosframework/platform/internal/domains"
+	"github.com/carlosframework/platform/internal/objstore"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
@@ -35,6 +36,10 @@ var tmplFS embed.FS
 
 var templates = template.Must(template.New("").Funcs(template.FuncMap{
 	"fmtTime": func(t time.Time) string { return t.UTC().Format("2006-01-02 15:04 UTC") },
+	// until renders a future horizon the way the cards speak: "~4h", never a
+	// timestamp — the safety-delay strip's "goes live ~4h" and Task 6's
+	// summary strip both read it this way.
+	"until": untilText,
 	// ago renders a past instant the way a person scanning a dashboard reads
 	// one — "2h4m ago" — at humanAge's deliberately coarse resolution. The
 	// absolute stamp stays available where precision matters (title attrs,
@@ -202,6 +207,35 @@ type Config struct {
 	// host-agnostic, and POSTs through an unexpected redirect are how
 	// clients break) simply aren't listed.
 	RedirectHosts []string
+	// StoreProvisioner is the backend the object-storage doors provision
+	// through (issue #55), built at boot from CARLOS_STORE_BACKEND. nil is an
+	// ordinary deployment shape, not a broken one: members may still DECLARE
+	// a store — a declaration is a request an operator fulfils, and a member
+	// cannot see whether a backend exists — while the operator doors that
+	// create buckets and mint keys refuse. The console holds the identity
+	// that MINTS app credentials and never an app's own.
+	StoreProvisioner objstore.Provisioner
+	// StoreDeployment is the deployment-wide half of every store: which
+	// backend, which region and endpoint buckets are made in, and the prefix
+	// minted bucket names carry. Threaded into every walk so this config is
+	// the single place that knows where this deployment's object estate
+	// lives — a walk that guessed would create the next bucket somewhere
+	// else, and the record would say so afterwards.
+	StoreDeployment objstore.Deployment
+	// StoreOperators are the addresses allowed to drive the GRANT door, and
+	// only that one (CARLOS_STORE_OPERATORS). Its own list rather than
+	// console ownership on purpose: granting CREATES backend estate and
+	// spends real money in the DEPLOYMENT's cloud account, so the authority
+	// belongs to whoever runs the deployment, not to a tenant who owns an
+	// account inside it. Empty is fail-closed — nobody may grant.
+	//
+	// The other two store verbs are deliberately NOT gated on this list.
+	// Rotate and finish are the member's: they re-key an estate that already
+	// exists, cost nothing, and only the member knows when every host has
+	// picked the new pair up. Destroy is the account OWNER's, in the browser,
+	// behind the typed bucket name and a passkey — it spends no money and
+	// destroys only that account's own data.
+	StoreOperators []string
 }
 
 // Server is the console's http.Handler.
@@ -225,9 +259,11 @@ type Server struct {
 	// direct call so an alertPass assertion needs no keymail server.
 	sendApp func(ctx context.Context, token, to, subject, body string) (string, error)
 	// metricsCache holds the result of LoadMetrics's last successful bucket
-	// sweep (metricsview.go), shared across callers for metricsCacheTTL so
-	// the operator dashboard and every owner's app-metrics page don't each
-	// re-sweep 48h of chunks per request.
+	// sweep (metricsview.go). Concurrent callers within metricsCacheTTL share
+	// it outright; callers arriving later still get it immediately (stale-
+	// while-revalidate, up to metricsStaleServeCeiling) so the operator
+	// dashboard and every owner's app-metrics page don't each re-sweep 48h of
+	// chunks per request.
 	metricsCache metricsCache
 	// shipSem bounds how many `carlos ship` uploads (apicli.go,
 	// handleAPIShip) may run AT ONCE, as opposed to s.cli.ship, which
@@ -333,6 +369,7 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	s.mux.HandleFunc("GET /a/{sqid}/apps/{app}", s.handleApp)
 	s.mux.HandleFunc("GET /a/{sqid}/apps/{app}/releases", s.handleAppReleases)
 	s.mux.HandleFunc("GET /a/{sqid}/apps/{app}/instances", s.handleAppInstances)
+	s.mux.HandleFunc("GET /a/{sqid}/apps/{app}/logs", s.handleAppLogs)
 	s.mux.HandleFunc("GET /a/{sqid}/apps/{app}/activity", s.handleAppActivity)
 	s.mux.HandleFunc("GET /a/{sqid}/apps/{app}/settings", s.handleAppSettings)
 	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/promote", s.handlePromote)
@@ -356,6 +393,11 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	s.mux.HandleFunc("POST /a/{sqid}/fleets/{fleet}/detach", s.handleFleetDetachBoxPage)
 	s.mux.HandleFunc("POST /a/{sqid}/fleets/{fleet}/tags", s.handleFleetTagBoxPage)
 	s.mux.HandleFunc("POST /a/{sqid}/fleets/{fleet}/place", s.handleFleetPlacePage)
+	// The object store's destroy door (appsettings.go, issue #55): the account
+	// owner, the bucket name typed out, and a passkey. It is the only console
+	// route that destroys a customer's objects outside the app trash, and
+	// unlike the trash there is no cooloff behind it.
+	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/store/destroy", s.handleStoreDestroy)
 	s.mux.HandleFunc("POST /a/{sqid}/invite", s.handleInvite)
 	s.mux.HandleFunc("POST /a/{sqid}/invite/revoke", s.handleRevokeInvite)
 	// Owner-only account administration, every one of them behind passkey
@@ -469,13 +511,22 @@ type page struct {
 	Flash    string // one-shot success notice (cookie-carried across a redirect)
 	FlashErr string // one-shot error notice
 
-	Apps       []appRow        // account home
-	Detail     *AppView        // /a/{sqid}/apps/{app}
-	Versions   []VersionView   // app page: shipped releases, newest first
-	Tags       []release.Tag   // releases tab: every tag this app has cut, changelog and all
-	Instances  *InstanceReport // app page: the app's self-report, nil when unpolled
-	Events     []Event         // app page: recent console actions, newest first
-	CanPromote bool            // a signing key is configured on this host
+	Apps          []appRow      // account home
+	Detail        *AppView      // /a/{sqid}/apps/{app}
+	Versions      []VersionView // app page: shipped releases, newest first
+	Tags          []release.Tag // releases tab: every tag this app has cut, changelog and all
+	RetentionKeep int           // releases tab: >0 when an ambient retention policy is set (spec 2026-08-10-releases-retention-design.md §7)
+	// ReleaseSummary is the Releases tab's lede strip: what is live and
+	// what is next, folded from Detail.Channels once the tab has them.
+	ReleaseSummary ReleaseSummary
+	// PromoteChannels is the per-row promote select's option list: the
+	// ladder rungs (edge, beta, stable) so a fresh app with zero channels
+	// still has somewhere to promote its first release, unioned with any
+	// channels (including canary/*) the app already has.
+	PromoteChannels []string
+	Instances       *InstanceReport // app page: the app's self-report, nil when unpolled
+	Events          []Event         // app page: recent console actions, newest first
+	CanPromote      bool            // a signing key is configured on this host
 
 	// App page: how a canary channel gets a URL, rendered as commands the
 	// reader can actually run from where they are reading. Computed
@@ -531,8 +582,21 @@ type page struct {
 	// from reads the page does anyway.
 	Overview OverviewStats
 
+	// App Overview: the same reads drawn as the pipeline they describe
+	// (flow.go). Zero-valued (Show false) renders nothing at all.
+	Flow FlowView
+
 	// App Instances: the one table — routes joined with their readings.
 	InstanceRows []InstanceRow
+
+	// App Logs (apilogs.go's sibling page): the merged timeline plus the
+	// filter state the form re-renders with. Empty LogRows with LogsErr ""
+	// is the normal nothing-logged-yet state, never an error.
+	LogRows      []applog.Record
+	LogStream    string
+	LogSince     string
+	LogTruncated bool
+	LogsErr      string
 
 	// Action confirm interstitial (confirm.go): what is about to happen,
 	// carried fields and all. Nil everywhere except the confirm page.
@@ -588,14 +652,22 @@ type page struct {
 // IsOwner is the template's one permission question.
 func (p page) IsOwner() bool { return p.Role == RoleOwner }
 
-// appRow is one line of the "your apps" table.
+// appRow is one line of the "your apps" table: the app, where it's running,
+// whether anything the REGISTRY tracks needs attention, and what's live.
+// The verdict here is registry-scope by design — process liveness only
+// exists in the per-app metrics sweep, which is too heavy to run across a
+// whole account's list. So the healthy word is "Deployed", never "All
+// good": the list claims exactly what it knows, and the app's Overview
+// (which has the sweep) gives the full verdict. Publishing per-app liveness
+// into the aggregate feed so this list can say more is a filed follow-up.
 type appRow struct {
-	App       string
-	Hosts     int
-	Instances int
-	Statuses  string
-	Stable    string
-	Canaries  string
+	App          string
+	URL          string // apex host, "" when no routes
+	Verdict      string // ok | attention | notdeployed | unknown
+	VerdictLabel string // Deployed | Needs attention | Not deployed yet | Can't tell right now
+	Stable       string // live version, "" when none
+	StableAge    string // humanAge of its promotion, "" when unknown
+	CanaryN      int    // count of canary/* channels
 }
 
 func (s *Server) render(w http.ResponseWriter, status int, name string, p page) {
@@ -1355,7 +1427,7 @@ func (s *Server) handleAccountHome(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		for _, v := range views {
-			p.Apps = append(p.Apps, summarize(v))
+			p.Apps = append(p.Apps, summarize(v, acct.Sqid))
 		}
 	}
 	// The Trash link, and only when there is something in it. Best-effort: a
@@ -1545,6 +1617,16 @@ func (s *Server) handleApp(w http.ResponseWriter, r *http.Request) {
 	p.Versions = versions
 	metrics := s.appResourceMetrics(r.Context(), p.Detail, acct)
 	p.Overview = assembleOverview(p.Detail, acct.Sqid, metrics, versions)
+	// The diagram is drawn from the SAME tenant-filtered rows the Running tab
+	// renders, so the two can never disagree about which addresses exist or
+	// how they are doing — see flow.go's package comment for why it is not
+	// built from Detail.Routes.
+	p.InstanceRows = assembleInstanceRows(p.Detail, acct, metrics)
+	var latest, latestAt string
+	if len(versions) > 0 {
+		latest, latestAt = versions[0].Version, versions[0].BuiltAt
+	}
+	p.Flow = assembleFlow(p.Detail, p.InstanceRows, latest, latestAt)
 	if events, err := s.store.Events(acct.ID, app, overviewActivityCap); err != nil {
 		log.Printf("console: events %s: %v", app, err)
 	} else {
@@ -1564,6 +1646,8 @@ func (s *Server) handleAppReleases(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	p.ReleaseSummary = assembleReleaseSummary(p.Detail.Channels)
+	p.PromoteChannels = promoteChannelOptions(p.Detail.Channels)
 	versions, err := Versions(s.cfg.Releases, acct.Sqid, p.AppName)
 	if err != nil {
 		log.Printf("console: versions %s: %v", p.AppName, err)
@@ -1598,15 +1682,32 @@ func (s *Server) handleAppReleases(w http.ResponseWriter, r *http.Request) {
 		p.Tags = tags
 	}
 	p.Versions = versions
-	// The canary form's "how do I give this a URL" copy — this tab's data, not
-	// shared chrome: the canary form lives here and nowhere else. Bounded and
-	// best-effort like every other store read behind an app page: an unreadable
-	// manifest costs the concrete host shape, never the page.
-	mctx, mcancel := context.WithTimeout(r.Context(), instanceStoreTimeout)
-	domain, absent := s.instanceDomainFor(mctx, acct.Sqid, p.AppName)
-	mcancel()
-	p.AttachCmd, p.AttachEnable = attachCommands(p.AppName, "canary/<name>", domain, s.cfg.AppsDomain, acct.Sqid, absent)
+	// Read-only in v1: the policy is set via `carlos releases retention`;
+	// this line just keeps the page honest about why old versions vanish.
+	if ret, err := release.GetRetention(r.Context(), s.cfg.Releases, acct.Sqid, p.AppName); err != nil {
+		log.Printf("console: retention %s: %v", p.AppName, err)
+	} else if ret != nil {
+		p.RetentionKeep = ret.Keep
+	}
+	// The "how do I give this a URL" copy — not shared chrome (it's computed
+	// per app page, not carried by appPage), but the same fill the Instances
+	// tab's empty state shows: attachHint below.
+	p.AttachCmd, p.AttachEnable = s.attachHint(r.Context(), acct.Sqid, p.AppName, "canary/<name>")
 	s.render(w, http.StatusOK, "app_releases", p)
+}
+
+// attachHint is the "give this channel a URL" advice shown on both the
+// Releases tab (the canary form's copy, channel "canary/<name>") and the
+// Instances tab's empty state (channel "stable" — the Running tab's empty
+// state should not be steering members onto a canary) — one bucket read and
+// one command shape per caller. Bounded and best-effort like every other
+// store read behind an app page: an unreadable instances manifest costs the
+// concrete host shape, never the page.
+func (s *Server) attachHint(ctx context.Context, sqid, app, channel string) (cmd, enable string) {
+	mctx, mcancel := context.WithTimeout(ctx, instanceStoreTimeout)
+	defer mcancel()
+	domain, absent := s.instanceDomainFor(mctx, sqid, app)
+	return attachCommands(app, channel, domain, s.cfg.AppsDomain, sqid, absent)
 }
 
 // handleAppInstances is what the app is actually running: one row per
@@ -1631,7 +1732,53 @@ func (s *Server) handleAppInstances(w http.ResponseWriter, r *http.Request) {
 	if warn != "" && p.FlashErr == "" {
 		p.FlashErr = warn
 	}
+	if len(p.InstanceRows) == 0 {
+		p.AttachCmd, p.AttachEnable = s.attachHint(r.Context(), acct.Sqid, p.AppName, "stable")
+	}
 	s.render(w, http.StatusOK, "app_instances", p)
+}
+
+// appLogsPageCap bounds the Logs tab to what a page can usefully show; the
+// CLI (`carlos logs`) is the door for more, and the page says so.
+const appLogsPageCap = 200
+
+// handleAppLogs renders the app's merged log timeline — the same window the
+// CLI reads (apilogs.go), tailed to the newest appLogsPageCap records, with
+// stream and window filters as plain GET params so a view is a URL.
+func (s *Server) handleAppLogs(w http.ResponseWriter, r *http.Request) {
+	p, acct, ok := s.appPage(w, r, "logs")
+	if !ok {
+		return
+	}
+	q := r.URL.Query()
+	p.LogStream = q.Get("stream")
+	if p.LogStream != "" && !applog.ValidStream(p.LogStream) {
+		p.LogStream = ""
+	}
+	p.LogSince = q.Get("since")
+	if _, err := time.ParseDuration(p.LogSince); err != nil {
+		p.LogSince = "1h"
+	}
+	f := applog.Filter{Stream: p.LogStream}
+	d, _ := time.ParseDuration(p.LogSince)
+	f.Since = time.Now().Add(-d)
+
+	if s.cfg.Releases != nil {
+		ctx, cancel := context.WithTimeout(r.Context(), instanceStoreTimeout)
+		defer cancel()
+		recs, trimmed, err := applog.ReadWindow(ctx, s.cfg.Releases, acct.Sqid, p.AppName, f, logsCollectCap)
+		if err != nil {
+			log.Printf("console: app logs %s/%s: %v", acct.Sqid, p.AppName, err)
+			p.LogsErr = "The logs could not be read just now — try again in a moment."
+		}
+		p.LogTruncated = trimmed
+		if len(recs) > appLogsPageCap {
+			recs = recs[len(recs)-appLogsPageCap:]
+			p.LogTruncated = true
+		}
+		p.LogRows = recs
+	}
+	s.render(w, http.StatusOK, "app_logs", p)
 }
 
 // handleAppActivity is the console's own audit trail for this app.
@@ -2016,16 +2163,16 @@ func (s *Server) handlePromote(w http.ResponseWriter, r *http.Request) {
 			// re-declare control), not a promote's side effect. baking is true
 			// here only because an unreadable flag fails TOWARD baking — which
 			// settles nothing about what this app has declared.
-			msg += " The production flag could not be read, so the bake was not enabled — use the toggle on the app page."
+			msg += " The production flag could not be read, so the safety delay was not enabled — use the toggle on the app's Versions tab."
 		case baking:
 			// Already on: a stray checkbox on a repeat is a no-op, as before.
 		default:
 			if err := release.SetProduction(ctx, s.cfg.Releases, s.cfg.Key, acct.Sqid, app, true, addr); err != nil {
 				log.Printf("console: enable_bake %s: %v", app, err)
-				msg += " Enabling the supply-chain bake failed — use the toggle on the app page."
+				msg += " Turning the safety delay on failed — use the toggle on the app's Versions tab."
 			} else {
-				s.audit(acct, app, addr, "production", "enabled the supply-chain bake (production: on, at stable promote)")
-				msg += " Supply-chain bake enabled."
+				s.audit(acct, app, addr, "production", "enabled the safety delay (production: on, at stable promote)")
+				msg += " Safety delay enabled."
 				baking = true
 			}
 		}
@@ -2036,7 +2183,7 @@ func (s *Server) handlePromote(w http.ResponseWriter, r *http.Request) {
 	// checkbox was ticked, the production flag — in a single bump.
 	s.bumpSerial(ctx)
 	if baking && release.HoldFor(release.DefaultHolds, channel) > 0 {
-		msg += " Adopts after the bake window on each host — rollback never bakes."
+		msg += " It goes live everywhere after the safety delay — rollbacks skip it."
 	}
 	back("ok", msg)
 }
@@ -2178,7 +2325,7 @@ func (s *Server) handleProduction(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	if err := release.SetProduction(ctx, s.cfg.Releases, s.cfg.Key, acct.Sqid, app, on, addr); err != nil {
 		log.Printf("console: production %s -> %v: %v", app, on, err)
-		back("err", "Could not update the production flag: "+err.Error())
+		back("err", "Could not change the safety delay: "+err.Error())
 		return
 	}
 	// The flag is read on every box's adopt path (it decides whether a channel
@@ -2186,11 +2333,11 @@ func (s *Server) handleProduction(w http.ResponseWriter, r *http.Request) {
 	// releases held versions, and that is the direction people wait on.
 	s.bumpSerial(ctx)
 	if on {
-		s.audit(acct, app, addr, "production", "enabled the supply-chain bake (production: on)")
-		back("ok", "Supply-chain bake enabled — beta and stable now hold before hosts adopt.")
+		s.audit(acct, app, addr, "production", "enabled the safety delay (production: on)")
+		back("ok", "Safety delay enabled — new versions now wait on beta and stable before going live.")
 	} else {
-		s.audit(acct, app, addr, "production", "disabled the supply-chain bake (production: off)")
-		back("ok", "Supply-chain bake turning off — each host honors it after the stable window (~72h) on its own clock.")
+		s.audit(acct, app, addr, "production", "disabled the safety delay (production: off)")
+		back("ok", "Safety delay turning off — takes effect after ~72h.")
 	}
 }
 
@@ -2248,7 +2395,7 @@ func (s *Server) handleFastTrack(w http.ResponseWriter, r *http.Request) {
 	// → owner 404 → requireFreshAuth LAST) then leaves only this spot. The
 	// cost is a passkey tap spent on a refusal; the alternative is an oracle.
 	if release.HoldFor(release.DefaultHolds, channel) == 0 {
-		back("err", "Channel "+channel+" has no bake window — there is nothing to fast-track.")
+		back("err", "Channel "+channel+" has no safety delay running — there is nothing to skip.")
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
@@ -2264,21 +2411,21 @@ func (s *Server) handleFastTrack(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if cur.Version != pinned {
-			back("err", "Channel "+channel+" changed while you were confirming — review the fast-track again.")
+			back("err", "Channel "+channel+" changed while you were confirming — review skipping the delay again.")
 			return
 		}
 	}
 	ver, err := release.FastTrack(ctx, s.cfg.Releases, s.cfg.Key, acct.Sqid, app, channel, addr)
 	if err != nil {
 		log.Printf("console: fast-track %s %s: %v", app, channel, err)
-		back("err", "Fast-track failed: "+err.Error())
+		back("err", "Skipping the delay failed: "+err.Error())
 		return
 	}
-	s.audit(acct, app, addr, "fast-track", "waived the bake window for "+ver+" on "+channel)
+	s.audit(acct, app, addr, "fast-track", "skipped the safety delay for "+ver+" on "+channel)
 	// A waiver re-signs the pointer to say "adopt this now" — the one write
 	// whose entire point is that boxes act on it immediately.
 	s.bumpSerial(ctx)
-	back("ok", "Fast-tracked "+ver+" on "+channel+" — hosts adopt on their next pass.")
+	back("ok", "Skipped the delay for "+ver+" on "+channel+" — it rolls out within a couple of minutes.")
 }
 
 // ---- canaries ---------------------------------------------------------------
@@ -2386,7 +2533,7 @@ func (s *Server) handleNewCanary(w http.ResponseWriter, r *http.Request) {
 	// so a registry hiccup just falls back to the generic "attach one" copy
 	// rather than failing the create that already succeeded.
 	if hosts, _ := s.channelHosts(app, channel); len(hosts) > 0 {
-		back("ok", "Created canary "+name+" — live at https://"+hosts[0]+" serving "+version+" (canaries never bake).")
+		back("ok", "Created canary "+name+" — live at https://"+hosts[0]+" serving "+version+" (test versions have no safety delay).")
 		return
 	}
 	domain, absent := s.instanceDomainFor(ctx, acct.Sqid, app)
@@ -2394,7 +2541,7 @@ func (s *Server) handleNewCanary(w http.ResponseWriter, r *http.Request) {
 	if enable != "" {
 		create = enable + " && " + create
 	}
-	back("ok", "Created canary "+name+" — "+channel+" serves "+version+" the moment a host follows it, no bake. Attach one: "+create)
+	back("ok", "Created canary "+name+" — "+channel+" serves "+version+" the moment an address follows it, no safety delay. Attach one: "+create)
 }
 
 // instanceDomainFor answers "where do this app's instance hosts live?" — the
@@ -2520,38 +2667,75 @@ func (s *Server) handleRetireCanary(w http.ResponseWriter, r *http.Request) {
 	back("ok", "Retired canary "+name+" — its channel pointer is gone; shipped releases are untouched.")
 }
 
-// summarize folds one AppView into its "your apps" table row.
-func summarize(v AppView) appRow {
-	row := appRow{App: v.App, Hosts: len(v.Routes)}
-	counts := map[string]int{}
-	for _, rt := range v.Routes {
-		if rt.Kind == "instance" {
-			row.Instances++
-		}
-		counts[rt.Status]++
+// promoteChannelOptions is the per-row promote select's option list: the
+// ladder rungs first (so a fresh app with zero channels — nothing in
+// existing — still has somewhere to promote its first release), then any of
+// the app's existing channels not already a rung (canary/* and the like),
+// in their existing order. Ladder rungs are included whether or not the app
+// has them yet — promoting onto a rung that doesn't exist is exactly how it
+// comes to exist.
+func promoteChannelOptions(existing []ChannelView) []string {
+	rungs := []string{release.RungEdge, release.RungBeta, release.RungStable}
+	seen := make(map[string]bool, len(rungs))
+	options := make([]string, 0, len(rungs)+len(existing))
+	for _, r := range rungs {
+		options = append(options, r)
+		seen[r] = true
 	}
-	statuses := make([]string, 0, len(counts))
-	for st := range counts {
-		statuses = append(statuses, st)
-	}
-	sort.Strings(statuses)
-	parts := make([]string, 0, len(statuses))
-	for _, st := range statuses {
-		parts = append(parts, fmt.Sprintf("%d %s", counts[st], st))
-	}
-	row.Statuses = strings.Join(parts, ", ")
-	var canaries []string
-	for _, ch := range v.Channels {
-		if ch.Err != "" {
+	for _, ch := range existing {
+		if seen[ch.Name] {
 			continue
 		}
-		if ch.Name == "stable" {
-			row.Stable = ch.Version
-		}
-		if strings.HasPrefix(ch.Name, "canary/") {
-			canaries = append(canaries, ch.Name+" "+ch.Version)
+		seen[ch.Name] = true
+		options = append(options, ch.Name)
+	}
+	return options
+}
+
+// summarize folds one AppView into its "your apps" table row. Routes can
+// legitimately belong to another account (RouteView.Account's doc comment)
+// so both the apex-host pick and the failed-route scan are filtered to the
+// viewing account first — otherwise a foreign route can pick this app's URL
+// or trip its "needs attention" verdict.
+func summarize(v AppView, acct string) appRow {
+	var mine []RouteView
+	for _, rt := range v.Routes {
+		if rt.Account == acct {
+			mine = append(mine, rt)
 		}
 	}
-	row.Canaries = strings.Join(canaries, ", ")
+	row := appRow{App: v.App, URL: apexHost(mine)}
+	attention := false
+	for _, rt := range mine {
+		if rt.Status == "failed" {
+			attention = true
+		}
+	}
+	stableErr := false
+	for _, ch := range v.Channels {
+		if ch.Name == "stable" {
+			if ch.Err != "" {
+				stableErr = true
+				continue
+			}
+			row.Stable = ch.Version
+			if !ch.PromotedAt.IsZero() {
+				row.StableAge = humanAge(time.Since(ch.PromotedAt))
+			}
+		}
+		if ch.Err == "" && strings.HasPrefix(ch.Name, "canary/") {
+			row.CanaryN++
+		}
+	}
+	switch {
+	case stableErr:
+		row.Verdict, row.VerdictLabel = "unknown", "Can't tell right now"
+	case attention:
+		row.Verdict, row.VerdictLabel = "attention", "Needs attention"
+	case row.Stable == "":
+		row.Verdict, row.VerdictLabel = "notdeployed", "Not deployed yet"
+	default:
+		row.Verdict, row.VerdictLabel = "ok", "Deployed"
+	}
 	return row
 }

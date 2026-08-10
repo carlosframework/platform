@@ -230,6 +230,12 @@ func (s *Server) registerCLIRoutes() {
 	// promote and rollback, and the only one whose subject is a running
 	// process rather than a pointer.
 	s.mux.HandleFunc("POST /api/cli/apps/{account}/{app}/restart", s.handleAPIRestart)
+	// `carlos releases retention` (issue #136): a member's ambient-prune
+	// policy — read, set, clear, preview. Same identity gates as every
+	// door here; the safety list in release.PruneEligible is what keeps a
+	// policy from ever deleting anything promoted, tagged, or recent.
+	s.mux.HandleFunc("GET /api/cli/apps/{account}/{app}/retention", s.handleAPIRetentionGet)
+	s.mux.HandleFunc("POST /api/cli/apps/{account}/{app}/retention", s.handleAPIRetentionSet)
 	// The version-target, tags and releases-list API (apiversion.go,
 	// release versioning spec 2026-08-08). GET .../releases coexists with
 	// the POST above on the SAME path — a distinct method route, not a
@@ -266,6 +272,9 @@ func (s *Server) registerCLIRoutes() {
 	// so a host named "instances-manifest" could still never reach it.
 	s.mux.HandleFunc("PUT /api/cli/apps/{account}/{app}/instances-manifest", s.handleAPIInstanceEnable)
 	s.mux.HandleFunc("GET /api/cli/apps/{account}/{app}/instances", s.handleAPIInstanceList)
+	// The logs read (`carlos logs`, apilogs.go) — same gate, same 404
+	// discipline, and an app token may read its own app's logs.
+	s.mux.HandleFunc("GET /api/cli/apps/{account}/{app}/logs", s.handleAPILogs)
 	s.mux.HandleFunc("POST /api/cli/apps/{account}/{app}/instances", s.handleAPIInstanceCreate)
 	s.mux.HandleFunc("GET /api/cli/apps/{account}/{app}/instances/{host}", s.handleAPIInstanceGet)
 	s.mux.HandleFunc("DELETE /api/cli/apps/{account}/{app}/instances/{host}", s.handleAPIInstanceDelete)
@@ -291,6 +300,21 @@ func (s *Server) registerCLIRoutes() {
 	// Placement lives under the apps family, not fleets: its subject is an
 	// APP, and a target fleet name is only ever the request body's data.
 	s.mux.HandleFunc("POST /api/cli/apps/{account}/{app}/place", s.handleAPIPlace)
+	// The object-storage API (apistore.go, issue #55) — declare a store, read
+	// what became of it, and drive the walks that make it real. Beside the
+	// config routes on purpose: a store's credentials are DELIVERED as config,
+	// so these doors are halves of the same story for whoever reads this list.
+	//
+	// `grant` is the deployment's first operator-identity door: same member
+	// 404 as its siblings, then an address on CARLOS_STORE_OPERATORS. Rotate
+	// and finish are MEMBER verbs (spec §8) — they cycle a credential inside an
+	// estate a grant already paid for. All three are literal segments under
+	// .../store, never {wildcards}, so no app or host name can reach them.
+	s.mux.HandleFunc("POST /api/cli/apps/{account}/{app}/store", s.handleAPIStoreCreate)
+	s.mux.HandleFunc("GET /api/cli/apps/{account}/{app}/store", s.handleAPIStoreGet)
+	s.mux.HandleFunc("POST /api/cli/apps/{account}/{app}/store/grant", s.handleAPIStoreGrant)
+	s.mux.HandleFunc("POST /api/cli/apps/{account}/{app}/store/rotate", s.handleAPIStoreRotate)
+	s.mux.HandleFunc("POST /api/cli/apps/{account}/{app}/store/rotate/finish", s.handleAPIStoreRotateFinish)
 }
 
 // clientIP is who the rate limiter counts against.

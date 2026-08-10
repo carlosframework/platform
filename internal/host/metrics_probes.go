@@ -3,22 +3,20 @@
 // a guessed zero. This file is thin OS glue — os.ReadFile and os.ReadDir
 // wrapping the pure parsers in internal/metrics — and the readers are
 // deliberately untested by the same convention as probes.go readers;
-// internal/metrics tests exercise the parsers with fixtures instead. The one
-// exceptions are the functions with decisions in them: listCarlosUnits is a
-// directory WALK, not a single read, and which directories it walks has
-// already been wrong once (see its doc comment), so it takes its root as an
-// argument and is pinned by metrics_probes_test.go against a temp-dir
-// fixture; execInstanceReadings/mergeUnitReadings are pure (keying and
-// precedence for exec-child readings, issue #118) and are pinned there too.
+// internal/metrics tests exercise the parsers with fixtures instead. The
+// exceptions are listCarlosUnits and listExecCgroups: they are directory
+// WALKs, not single reads, and which directories they walk is a decision that
+// has already been wrong once (see listCarlosUnits' doc comment), so they take
+// their roots as arguments and are pinned by metrics_probes_test.go against
+// temp-dir fixtures.
 package host
 
 import (
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 
-	"github.com/carlosframework/platform/internal/activator"
+	"github.com/carlosframework/platform/internal/cgroup"
 	"github.com/carlosframework/platform/internal/metrics"
 )
 
@@ -137,73 +135,6 @@ type unitRaw struct {
 	writeBytes   *int64
 }
 
-// readExecInstanceRaw reads one awake exec child's resource usage from
-// /proc/<pid>/{stat,status,io} — the per-pid counterpart of readUnitRaw for
-// instances that have no unit cgroup to read (issue #118: an exec-backed
-// instance is a direct child of `carlos agent`, inside the agent's own
-// cgroup, so the unit walk above can never see it). Same contract as
-// readUnitRaw: each field reads and fails independently, toward nil — a pid
-// that vanished mid-read (raced its own exit) contributes nils, never zeros.
-// Known limit, documented in the design: a pid reading covers ONE process,
-// not a subtree — an app that forks workers under-reports here where a
-// cgroup would not.
-func readExecInstanceRaw(pid int) unitRaw {
-	dir := filepath.Join("/proc", strconv.Itoa(pid))
-	raw := unitRaw{}
-	if b, err := os.ReadFile(filepath.Join(dir, "stat")); err == nil {
-		raw.cpuUsec = metrics.ParsePidStatCPUUsec(string(b))
-	}
-	if b, err := os.ReadFile(filepath.Join(dir, "status")); err == nil {
-		raw.memBytes, raw.memPeakBytes = metrics.ParsePidStatusMem(string(b))
-	}
-	if b, err := os.ReadFile(filepath.Join(dir, "io")); err == nil {
-		raw.readBytes, raw.writeBytes = metrics.ParsePidIO(string(b))
-	}
-	return raw
-}
-
-// execInstanceReadings turns the activator's awake host→pid map into unit
-// readings keyed by the SAME carlos-app@<host>.service name the console's
-// owner view matches (activator.UnitName) — which is what makes the whole
-// fix additive: the wire shape (Sample.Units, a string-keyed map) and the
-// console's allowlist both take the new entries as-is. An exec-backed host
-// has no such unit by construction (units are for the edge; instances are
-// the agent's children), so the key cannot collide with a real cgroup
-// reading on this box; mergeUnitReadings still defines the winner in case
-// that ever changes. read is a parameter (readExecInstanceRaw in
-// production) so the keying is testable without /proc.
-func execInstanceReadings(pids map[string]int, read func(pid int) unitRaw) map[string]unitRaw {
-	if len(pids) == 0 {
-		return nil
-	}
-	out := make(map[string]unitRaw, len(pids))
-	for host, pid := range pids {
-		out[activator.UnitName(host)] = read(pid)
-	}
-	return out
-}
-
-// mergeUnitReadings composes the units probe's two sources: the cgroup walk
-// (every systemd-backed CARLOS unit) plus the per-pid readings for awake
-// exec children. On a key collision the cgroup reading wins — it accounts a
-// whole subtree where the pid reading covers one process, so it can only be
-// more complete. Both-empty stays nil (no readings, not an empty set), and
-// a nil cgroup map with live exec children still reports the children — a
-// box whose cgroup walk failed has not stopped running instances.
-func mergeUnitReadings(cgroup, exec map[string]unitRaw) map[string]unitRaw {
-	if len(exec) == 0 {
-		return cgroup
-	}
-	out := make(map[string]unitRaw, len(cgroup)+len(exec))
-	for name, u := range exec {
-		out[name] = u
-	}
-	for name, u := range cgroup {
-		out[name] = u
-	}
-	return out
-}
-
 // readUnitRaw reads a unit's resource usage from the cgroup v2 files in
 // unitPath — the directory listCarlosUnits reported for that unit, which for
 // an instantiated unit is NOT <cgroupSliceDir>/<name>. Each file read failure
@@ -234,4 +165,38 @@ func readUnitRaw(unitPath string) unitRaw {
 	}
 
 	return raw
+}
+
+// listExecCgroups lists the per-host exec-child cgroups under the agent's
+// delegated subtree — the third scan root, alongside listCarlosUnits' two
+// levels. An empty root (no delegation armed) or a read failure -> nil. The
+// agent's own supervise leaf fails IsExecName and is skipped: that process
+// is already reported as carlos-edge.service. A dir whose cgroup.procs is
+// empty or unreadable is skipped too: a failed seed or an aborted wake
+// leaves the dir behind (until a later exit's rmdir or the next agent
+// start's sweep), and reporting it would render a host whose wake FAILED
+// as a live instance at zero — absence is the data, never a guessed zero.
+// readUnitRaw reads the included dirs unchanged — same cgroup v2 files,
+// same fail-toward-nil fields.
+func listExecCgroups(root string) []unitCgroup {
+	if root == "" {
+		return nil
+	}
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		return nil
+	}
+	var units []unitCgroup
+	for _, entry := range entries {
+		if !entry.IsDir() || !cgroup.IsExecName(entry.Name()) {
+			continue
+		}
+		dir := filepath.Join(root, entry.Name())
+		procs, err := os.ReadFile(filepath.Join(dir, "cgroup.procs"))
+		if err != nil || len(strings.TrimSpace(string(procs))) == 0 {
+			continue
+		}
+		units = append(units, unitCgroup{name: entry.Name(), dir: dir})
+	}
+	return units
 }

@@ -3,33 +3,35 @@
 {{if .FlashErr}}<p class="banner error">{{.FlashErr}}</p>{{end}}
 {{template "appnav" .}}
 
-<h2>Instances</h2>
+<h2>Running</h2>
 {{if .InstanceRows}}
 <div class="tablewrap">
 <table class="instances">
-  <tr><th>Instance</th><th>Channel</th><th>Running</th><th>Status</th><th>CPU</th><th>Memory</th></tr>
+  <tr><th scope="col">Address</th><th scope="col">Health</th><th scope="col">Version</th><th scope="col">Channel</th><th scope="col">CPU</th><th scope="col">Memory</th></tr>
   {{range .InstanceRows}}
   <tr>
-    <td><a href="https://{{.Host}}">{{.Host}}</a><span class="small"> · {{.Kind}}</span></td>
+    <td><a href="https://{{.Host}}">{{.Host}}</a></td>
+    <td>{{.HealthWord}}{{if eq .HealthWord "Asleep"}}<span class="small"> · wakes on the next request</span>{{end}}</td>
+    <td>{{if .Version}}<code>{{.Version}}</code>{{else}}—{{end}}</td>
     <td><code>{{.Channel}}</code></td>
-    <td>{{if .Version}}<code>{{.Version}}</code>{{else}}<span title="the host has not reported an adopted release yet">—</span>{{end}}</td>
-    <td>{{if and .Hibernate (not .Metrics.Reporting)}}asleep{{else}}{{.Status}}{{end}}</td>
     {{if .Metrics.Reporting}}
-    <td><span class="cell-value">{{pct .Metrics.CPUFrac}}</span>{{if .Metrics.SparkCPU}}<svg class="cellspark" viewBox="0 0 240 40" preserveAspectRatio="none"><polyline fill="none" stroke="currentColor" points="{{.Metrics.SparkCPU}}"/></svg>{{end}}</td>
-    <td><span class="cell-value">{{bytesOrDash .Metrics.MemBytes}}</span>{{if .Metrics.SparkMem}}<svg class="cellspark" viewBox="0 0 240 40" preserveAspectRatio="none"><polyline fill="none" stroke="currentColor" points="{{.Metrics.SparkMem}}"/></svg>{{end}}</td>
+    <td><span class="cell-value">{{pct .Metrics.CPUFrac}}</span>{{if .Metrics.SparkCPU}}<svg class="cellspark" aria-hidden="true" viewBox="0 0 240 40" preserveAspectRatio="none"><polyline fill="none" stroke="currentColor" points="{{.Metrics.SparkCPU}}"/></svg>{{end}}</td>
+    <td><span class="cell-value">{{bytesOrDash .Metrics.MemBytes}}</span>{{if .Metrics.SparkMem}}<svg class="cellspark" aria-hidden="true" viewBox="0 0 240 40" preserveAspectRatio="none"><polyline fill="none" stroke="currentColor" points="{{.Metrics.SparkMem}}"/></svg>{{end}}</td>
     {{else}}
-    <td colspan="2"><span class="small">{{if .Hibernate}}asleep — no recent readings{{else}}no per-instance readings{{end}}</span></td>
+    <td colspan="2"><span class="small">no data</span></td>
     {{end}}
   </tr>
   {{end}}
 </table>
 </div>
-<p class="small">Running is the release each host reports it has adopted;
-sparklines cover the last 48 hours. The memory line is drawn against that
-instance's own peak.</p>
+<p class="small">Version is what each copy reports it is running — a dash means
+it hasn't reported yet. Charts cover the last 48 hours; the memory line is drawn
+against that copy's own peak.</p>
 {{else}}
-<p class="small">No instances yet — a host appears here when a route wires it
-to this app: <code>carlos add -app {{.Detail.App}} &lt;host&gt;</code>.</p>
+<p>Nothing running yet. Publish a version, then give it a web address:</p>
+{{if .AttachEnable}}<pre><code>{{.AttachEnable}}
+{{.AttachCmd}}</code></pre>{{else if .AttachCmd}}<pre><code>{{.AttachCmd}}</code></pre>{{end}}
+<p class="small">The address comes live within a couple of minutes.</p>
 {{end}}
 
 <h2>Placement</h2>
@@ -53,12 +55,12 @@ hibernated instance state stays in the old placement's bucket.</p>
 {{end}}
 
 {{if and .Instances .Instances.Reporting .Instances.Instances}}
-<h2>Inside the app</h2>
-<p class="small">This app manages its own internal instances, and reports
-{{len .Instances.Instances}} (via <code>/.carlos/instances</code> on <code>{{.Instances.Host}}</code>).</p>
+<details>
+<summary>Reported by the app itself ({{len .Instances.Instances}})</summary>
+<p class="small">This app tracks its own internal workers and reports them to the platform.</p>
 <div class="tablewrap">
 <table>
-  <tr><th>Slug</th><th>Status</th><th>Region</th><th>Detail</th></tr>
+  <tr><th scope="col">Name</th><th scope="col">Status</th><th scope="col">Region</th><th scope="col">Detail</th></tr>
   {{range .Instances.Instances}}
   <tr>
     <td><code>{{.Slug}}</code></td>
@@ -69,5 +71,6 @@ hibernated instance state stays in the old placement's bucket.</p>
   {{end}}
 </table>
 </div>
+</details>
 {{end}}
 {{template "bottom" .}}{{end}}

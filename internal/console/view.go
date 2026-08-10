@@ -692,6 +692,15 @@ func humanAge(d time.Duration) string {
 	}
 }
 
+// untilText renders a future horizon the way the cards speak: "~4h", never
+// a timestamp. Past or zero is "now" — the wait is over, not unknown.
+func untilText(t time.Time) string {
+	if t.IsZero() || !t.After(time.Now()) {
+		return "now"
+	}
+	return "~" + humanAge(time.Until(t))
+}
+
 // versionsCap bounds the app page's release list.
 const versionsCap = 20
 
@@ -705,21 +714,21 @@ const tagsCap = 20
 // apps/<app>/releases/ with each manifest's kind and build stamp — newest
 // first by built_at (best effort: RFC3339 parses win, then version string),
 // capped at versionsCap. Unreadable manifests degrade to a row error.
+//
+// Manifests are read only for the versionsCap versions that will render:
+// release.VersionCandidates ranks the listing by manifest mod time when the
+// store carries stamps (both real stores do), and this fetches just the
+// survivors — fetch-then-sort made this page O(every version ever shipped)
+// in sequential bucket GETs, ~8s at tito's 318. A plain Store (test fakes
+// only) still yields every version, fetched and sorted exactly as before.
 func Versions(s release.Store, acct, app string) ([]VersionView, error) {
 	ctx := context.Background()
-	prefix := release.ReleasesPrefix(acct, app)
-	keys, err := s.List(ctx, prefix)
+	cands, _, err := release.VersionCandidates(ctx, s, acct, app, versionsCap)
 	if err != nil {
 		return nil, err
 	}
-	seen := map[string]bool{}
 	var out []VersionView
-	for _, k := range keys {
-		v, _, ok := strings.Cut(strings.TrimPrefix(k, prefix), "/")
-		if !ok || v == "" || seen[v] {
-			continue
-		}
-		seen[v] = true
+	for _, v := range cands {
 		m, err := release.GetManifest(ctx, s, acct, app, v)
 		if err != nil {
 			out = append(out, VersionView{Version: v, Err: err.Error()})

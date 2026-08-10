@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -169,6 +170,50 @@ func TestDirStoreListDirs(t *testing.T) {
 	root, err := s.ListDirs(ctx, "")
 	if err != nil || len(root) != 1 || root[0] != "ledgers/" {
 		t.Fatalf("ListDirs of the root = %v, %v; want [ledgers/]", root, err)
+	}
+}
+
+// TestDirStoreListMod: the mod-time-aware listing answers exactly like List
+// — same keys, same order, same prefix filter — with each key's mtime
+// alongside, so a caller can rank by recency without reading a single body.
+func TestDirStoreListMod(t *testing.T) {
+	dir := t.TempDir()
+	s := NewDirStore(dir)
+	ctx := context.Background()
+	older := time.Date(2026, 7, 1, 10, 0, 0, 0, time.UTC)
+	newer := time.Date(2026, 8, 2, 10, 0, 0, 0, time.UTC)
+	for k, mod := range map[string]time.Time{
+		"apps/bab/kass/releases/v1/manifest.json": older,
+		"apps/bab/kass/releases/v2/manifest.json": newer,
+		"apps/bab/kass/channels/stable.json":      newer, // outside the prefix
+	} {
+		if _, err := s.Put(ctx, k, []byte(`{}`), ""); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(filepath.Join(dir, filepath.FromSlash(k)), mod, mod); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := s.ListMod(ctx, "apps/bab/kass/releases/")
+	if err != nil {
+		t.Fatalf("ListMod: %v", err)
+	}
+	want := []KeyMod{
+		{Key: "apps/bab/kass/releases/v1/manifest.json", Mod: older},
+		{Key: "apps/bab/kass/releases/v2/manifest.json", Mod: newer},
+	}
+	if len(got) != len(want) {
+		t.Fatalf("ListMod = %+v, want %+v", got, want)
+	}
+	for i := range want {
+		if got[i].Key != want[i].Key || !got[i].Mod.Equal(want[i].Mod) {
+			t.Fatalf("ListMod[%d] = %+v, want %+v", i, got[i], want[i])
+		}
+	}
+	// A missing prefix lists empty like an empty bucket, not an error.
+	empty, err := s.ListMod(ctx, "apps/nosuch/")
+	if err != nil || len(empty) != 0 {
+		t.Fatalf("ListMod of a missing prefix = %v, %v; want empty and no error", empty, err)
 	}
 }
 

@@ -187,7 +187,7 @@ func TestFastTrackIsOwnerPasskeyGatedAndLands(t *testing.T) {
 	if len(p.Audit) == 0 || !p.Audit[0].FastTrack || p.Audit[0].Actor != "paul@keymail.dev" {
 		t.Fatalf("audit[0] = %+v, want the waiver recorded with its actor", p.Audit)
 	}
-	auditedBy(t, fx, "kass", "fast-track", "paul@keymail.dev", "waived the bake window for v1 on stable")
+	auditedBy(t, fx, "kass", "fast-track", "paul@keymail.dev", "skipped the safety delay for v1 on stable")
 }
 
 // Fast-tracking a channel that never bakes is refused. It looks inert —
@@ -209,7 +209,7 @@ func TestFastTrackRefusesAChannelWithNoBakeWindow(t *testing.T) {
 		t.Fatalf("fast-track of a bake-free channel = %d, want the flash redirect", status)
 	}
 	if _, _, body := get(t, c, fx.u("/apps/kass")); !strings.Contains(body,
-		"Channel canary/x has no bake window — there is nothing to fast-track.") {
+		"Channel canary/x has no safety delay running — there is nothing to skip.") {
 		t.Fatalf("no refusal flash:\n%s", body)
 	}
 	after := fx.channelVersion(t, "kass", "canary/x")
@@ -276,9 +276,9 @@ func TestPromoteEnableBakeFlipsTheFlag(t *testing.T) {
 		t.Fatalf("flag = %+v after enable_bake promote, want production on", f)
 	}
 	// The flash tells the truth about both halves of what just happened: the
-	// flag went on in this action, so the bake note is now accurate.
-	if _, _, body := get(t, c, fx.u("/apps/kass")); !strings.Contains(body, "Supply-chain bake enabled.") ||
-		!strings.Contains(body, "Adopts after the bake window") {
+	// flag went on in this action, so the safety-delay note is now accurate.
+	if _, _, body := get(t, c, fx.u("/apps/kass")); !strings.Contains(body, "Safety delay enabled.") ||
+		!strings.Contains(body, "It goes live everywhere after the safety delay") {
 		t.Fatalf("enable_bake flash missing its two halves:\n%s", body)
 	}
 }
@@ -303,11 +303,11 @@ func TestPromoteEnableBakeSaysWhenItCouldNotRead(t *testing.T) {
 		t.Fatalf("stable = %s, want v3 — the promote itself must not depend on the flag", p.Version)
 	}
 	_, _, body := get(t, c, fx.u("/apps/kass"))
-	if !strings.Contains(body, "could not be read, so the bake was not enabled") {
+	if !strings.Contains(body, "could not be read, so the safety delay was not enabled") {
 		t.Fatalf("the flash is silent about the unhonored checkbox:\n%s", body)
 	}
-	if strings.Contains(body, "Supply-chain bake enabled.") {
-		t.Fatal("the flash claims the bake was enabled over an unreadable flag")
+	if strings.Contains(body, "Safety delay enabled.") {
+		t.Fatal("the flash claims the safety delay was enabled over an unreadable flag")
 	}
 }
 
@@ -333,8 +333,8 @@ func TestPromoteBakeNoteFollowsTheFlag(t *testing.T) {
 	if p := fx.channelVersion(t, "kass", "beta"); p.Version != "v3" {
 		t.Fatalf("beta = %+v, want v3", p)
 	}
-	if _, _, body := get(t, c, fx.u("/apps/kass")); strings.Contains(body, "Adopts after the bake window") {
-		t.Fatalf("a flagless app was promised a bake window:\n%s", body)
+	if _, _, body := get(t, c, fx.u("/apps/kass")); strings.Contains(body, "It goes live everywhere after the safety delay") {
+		t.Fatalf("a flagless app was promised a safety delay:\n%s", body)
 	}
 
 	// Flag on: the same rung now says so.
@@ -348,7 +348,7 @@ func TestPromoteBakeNoteFollowsTheFlag(t *testing.T) {
 		url.Values{"csrf": {csrf}, "version": {"v4"}, "channel": {"beta"}, "confirmed": {"1"}}); status != http.StatusSeeOther {
 		t.Fatalf("beta promote of v4 = %d:\n%s", status, body)
 	}
-	if _, _, body := get(t, c, fx.u("/apps/kass")); !strings.Contains(body, "Adopts after the bake window") {
+	if _, _, body := get(t, c, fx.u("/apps/kass")); !strings.Contains(body, "It goes live everywhere after the safety delay") {
 		t.Fatalf("a production app's held promotion did not mention the window:\n%s", body)
 	}
 }

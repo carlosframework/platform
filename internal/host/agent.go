@@ -122,7 +122,9 @@ import (
 
 	"github.com/carlosframework/platform/internal/activator"
 	"github.com/carlosframework/platform/internal/appconfig"
+	"github.com/carlosframework/platform/internal/applog"
 	"github.com/carlosframework/platform/internal/caps"
+	"github.com/carlosframework/platform/internal/cgroup"
 	"github.com/carlosframework/platform/internal/domains"
 	"github.com/carlosframework/platform/internal/edge"
 	"github.com/carlosframework/platform/internal/lease"
@@ -161,6 +163,22 @@ func RunAgent(args []string) {
 	// package doc comment above about caching applying before the
 	// hibernation branch.
 	cache := edge.NewCache(edge.DefaultCacheMaxEntries, edge.DefaultCacheMaxBodyBytes)
+
+	// Exec-child accounting: claim the cgroup subtree the unit file
+	// delegates to us (Delegate= in carlos-edge.service). Nil when there is
+	// no delegation — an old unit file, a dev run outside systemd, darwin —
+	// in which case children spawn exactly as before and simply have no
+	// per-instance readings.
+	cgm := cgroup.Setup(log.Printf)
+
+	// Log shipping (`carlos logs`): one sink for every producer in this
+	// process, armed only when a bucket exists to ship to — a nil sink
+	// leaves every producer exactly as before (no tees, no pipes, no
+	// events). The box identity is the one metrics publishes under.
+	var logSink *applog.Sink
+	if resolveStatusBucket(os.Getenv) != "" {
+		logSink = applog.NewSink(status.Label(readMachineID()), time.Now)
+	}
 
 	cfg, err := activator.ConfigFromEnv()
 	if err != nil {
@@ -201,14 +219,19 @@ func RunAgent(args []string) {
 		// the split backend dispatches per route on Backing. Note the arming
 		// gate is still the hibernate bucket env even though unit tenants
 		// never touch the bucket — one opt-in switch for the whole activator.
+		eb := &activator.ExecBackend{
+			Cfg:         *cfg,
+			OptDir:      release.OptDir(),
+			DataDir:     dd,
+			Cache:       cache,
+			Materialize: materializeHook(reg, dd),
+			Cgroups:     cgm,
+		}
+		if logSink != nil { // a typed-nil in the interface would NOT be nil
+			eb.Logs = logSink
+		}
 		svc = activator.New(*cfg, &activator.SplitBackend{
-			Exec: &activator.ExecBackend{
-				Cfg:         *cfg,
-				OptDir:      release.OptDir(),
-				DataDir:     dd,
-				Cache:       cache,
-				Materialize: materializeHook(reg, dd),
-			},
+			Exec: eb,
 			Unit: &activator.UnitBackend{OptDir: release.OptDir()},
 		}, reg) // the registry satisfies activator.DueStore directly
 		if fleetStore != nil {
@@ -216,6 +239,9 @@ func RunAgent(args []string) {
 			// goroutine, which reads svc.OnWake on every successful wake from
 			// then on — setting it any later is a data race.
 			svc.OnWake = fleetBindingHook(fleetStore, identity.Fleet, identity.Label)
+		}
+		if logSink != nil {
+			svc.Logs = logSink
 		}
 		svc.Start()
 		act = svc
@@ -241,10 +267,14 @@ func RunAgent(args []string) {
 
 	go adoptLoop(reg, svc)
 	go fastConvergeLoop(reg, svc)
+	if logSink != nil {
+		go logshipLoop(logSink, status.Label(readMachineID()))
+	}
 	go statusLoop(reg)
 	go domainsLoop(reg, peekAcmeCache(args))
 	go instancesLoop(reg)
-	go metricsLoop(svc)
+	go retentionLoop(reg)
+	go metricsLoop(cgm.Root())
 	go configSyncLoop(reg, svc, dd)
 	go configGenLoop(reg, svc, dd)
 	go socketAdvisoryLoop(reg, svc)
@@ -1410,6 +1440,43 @@ func instancesLoop(reg *registry.Registry) {
 			if err := ReconcileFleetBindings(ctx, store, reg); err != nil {
 				log.Printf("agent: fleet bindings reconcile: %v", err)
 			}
+		}
+	}
+}
+
+// retentionLoop runs the release-retention pass forever on the slow
+// reconcile cadence (5min + jitter, first tick after 1 minute) — never the
+// 2s fast pass: pruning is not urgent, and a policy written now is enforced
+// within minutes, which is the promise the CLI makes ("boxes prune within
+// ~10 minutes"). Thin and untested by convention (like domainsLoop /
+// instancesLoop); everything with behavior lives in retentionPass. Missing
+// deployment config or a missing/unparseable release pubkey disables the
+// loop with one log line — fail closed, domainsLoop's auto-purge shape: a
+// box that cannot verify pointers must not delete anything.
+func retentionLoop(reg *registry.Registry) {
+	ctx := context.Background()
+	store, err := openDeployStore(ctx)
+	if err != nil {
+		log.Printf("agent: retention loop disabled: %v", err)
+		return
+	}
+	raw := strings.TrimSpace(os.Getenv("CARLOS_RELEASE_PUBKEY"))
+	if raw == "" {
+		log.Printf("agent: retention loop disabled: CARLOS_RELEASE_PUBKEY is not set — retention policies will not be enforced by this box")
+		return
+	}
+	pub, err := release.ParsePublicKey(raw, "CARLOS_RELEASE_PUBKEY")
+	if err != nil {
+		log.Printf("agent: retention loop disabled: %v — retention policies will not be enforced by this box", err)
+		return
+	}
+	log.Printf("agent: retention loop armed (5min + jitter)")
+	delay := time.Minute
+	for {
+		time.Sleep(delay)
+		delay = 5*time.Minute + rand.N(time.Minute)
+		if err := retentionPass(ctx, store, pub, reg); err != nil {
+			log.Printf("agent: retention pass: %v", err)
 		}
 	}
 }

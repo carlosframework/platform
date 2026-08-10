@@ -19,6 +19,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	awsconfig "github.com/aws/aws-sdk-go-v2/config"
@@ -137,6 +138,36 @@ func (p prefixStore) ListDirs(ctx context.Context, prefix string) ([]string, err
 	return out, nil
 }
 
+// A prefixStore deliberately does NOT forward ListMod: it embeds the Store
+// INTERFACE, so only Store's methods are promoted, and a ModLister
+// type-assert on a wrapped store fails — callers fall back to List, which
+// this wrapper does rebase. No prefix-store caller ranks by recency today;
+// forward it here (rebase + strip, like List) before any does.
+
+// KeyMod pairs a listed key with the object's last-modified stamp.
+type KeyMod struct {
+	Key string
+	Mod time.Time
+}
+
+// ModLister is the optional Store extension for listings that carry each
+// object's last-modified time — information both real stores already have in
+// hand (S3 returns it with every ListObjectsV2 entry; DirStore has the file
+// mtime) and List throws away. It exists so a caller ranking objects by
+// recency can decide WHICH bodies to read before reading any: the app page's
+// release list was O(every version ever shipped) in bucket GETs without it.
+// Optional rather than a Store method so the many test fakes that implement
+// Store stay valid; callers type-assert and fall back to List.
+type ModLister interface {
+	ListMod(ctx context.Context, prefix string) ([]KeyMod, error)
+}
+
+// Both real stores answer ListMod; only fakes fall back.
+var (
+	_ ModLister = (*DirStore)(nil)
+	_ ModLister = (*S3Store)(nil)
+)
+
 // ---- DirStore ---------------------------------------------------------------
 
 // DirStore keeps objects as files under a root directory — the test double
@@ -224,10 +255,22 @@ func (d *DirStore) Put(_ context.Context, key string, body []byte, ifMatch strin
 	return etagOf(body), nil
 }
 
-func (d *DirStore) List(_ context.Context, prefix string) ([]string, error) {
+// List is ListMod minus the mtimes — one walk owns the prefix filter and the
+// .tmp exclusion, so the two listings cannot drift.
+func (d *DirStore) List(ctx context.Context, prefix string) ([]string, error) {
+	kms, err := d.ListMod(ctx, prefix)
+	out := make([]string, len(kms))
+	for i, km := range kms {
+		out[i] = km.Key
+	}
+	return out, err
+}
+
+// ListMod is the listing with each file's mtime alongside, key-sorted.
+func (d *DirStore) ListMod(_ context.Context, prefix string) ([]KeyMod, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	var out []string
+	var out []KeyMod
 	err := filepath.WalkDir(d.root, func(p string, de fs.DirEntry, err error) error {
 		if err != nil {
 			if errors.Is(err, fs.ErrNotExist) {
@@ -243,12 +286,24 @@ func (d *DirStore) List(_ context.Context, prefix string) ([]string, error) {
 			return err
 		}
 		key := filepath.ToSlash(rel)
-		if strings.HasPrefix(key, prefix) {
-			out = append(out, key)
+		if !strings.HasPrefix(key, prefix) {
+			return nil
 		}
+		info, err := de.Info()
+		if err != nil {
+			// Vanished between readdir and stat — another process's delete
+			// racing this walk (in-process writers all hold d.mu). A file
+			// that is gone is not listed; it does not break the listing.
+			// Untestable deterministically, so pinned by comment alone.
+			if errors.Is(err, fs.ErrNotExist) {
+				return nil
+			}
+			return err
+		}
+		out = append(out, KeyMod{Key: key, Mod: info.ModTime()})
 		return nil
 	})
-	sort.Strings(out)
+	sort.Slice(out, func(i, j int) bool { return out[i].Key < out[j].Key })
 	return out, err
 }
 
@@ -410,8 +465,23 @@ func (s *S3Store) Put(ctx context.Context, key string, body []byte, ifMatch stri
 	return aws.ToString(out.ETag), nil
 }
 
+// List is ListMod minus the stamps — one paginator loop serves both.
 func (s *S3Store) List(ctx context.Context, prefix string) ([]string, error) {
-	var out []string
+	kms, err := s.ListMod(ctx, prefix)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]string, len(kms))
+	for i, km := range kms {
+		out[i] = km.Key
+	}
+	return out, nil
+}
+
+// ListMod is the listing keeping the LastModified S3 already sends with
+// every entry.
+func (s *S3Store) ListMod(ctx context.Context, prefix string) ([]KeyMod, error) {
+	var out []KeyMod
 	p := awss3.NewListObjectsV2Paginator(s.Client, &awss3.ListObjectsV2Input{
 		Bucket: &s.Bucket,
 		Prefix: &prefix,
@@ -422,7 +492,7 @@ func (s *S3Store) List(ctx context.Context, prefix string) ([]string, error) {
 			return nil, err
 		}
 		for _, o := range page.Contents {
-			out = append(out, aws.ToString(o.Key))
+			out = append(out, KeyMod{Key: aws.ToString(o.Key), Mod: aws.ToTime(o.LastModified)})
 		}
 	}
 	return out, nil

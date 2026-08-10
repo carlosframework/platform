@@ -9,7 +9,7 @@
     --bg: #ffffff; --ink: #201d29; --muted: #6f6480;
     --accent: #5b3e96; --accent-strong: #4c3380;
     --accent-soft: rgba(91, 62, 150, 0.09);
-    --rule: #eae7f0; --bad: #b3403a; --warn: #a6790f;
+    --rule: #eae7f0; --bad: #b3403a; --warn: #a6790f; --good: #2f7a4f;
     --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
     --sans: ui-sans-serif, system-ui, -apple-system, sans-serif;
   }
@@ -18,7 +18,7 @@
       --bg: #16141c; --ink: #f0eef6; --muted: #a99ebd;
       --accent: #b394f2; --accent-strong: #c9b2f7;
       --accent-soft: rgba(179, 148, 242, 0.12);
-      --rule: #2c2836; --bad: #e07b76; --warn: #d9a94a;
+      --rule: #2c2836; --bad: #e07b76; --warn: #d9a94a; --good: #5fae7f;
     }
   }
   * { margin: 0; padding: 0; box-sizing: border-box; }
@@ -177,10 +177,85 @@
      like .chip-canary but in a neutral tone: it sits on every route, not
      just the ones worth a second look. */
   .chip-env { border: 1px solid var(--rule); color: var(--muted); }
+  /* Health verdict chips. "attention" is the one filled variant here — the
+     row a reader must not skim past — in the warn tone, not .chip-prod's
+     red: a silent instance is a problem, not the unreviewed-build outage.
+     ok/notdeployed/unknown are bordered facts. */
+  .chip-health-ok { border: 1px solid var(--good); color: var(--good); }
+  .chip-health-attention { background: var(--warn, #a6790f); color: var(--bg); }
+  .chip-health-notdeployed { border: 1px solid var(--rule); color: var(--muted); }
+  .chip-health-unknown { border: 1px solid var(--warn, #a6790f); color: var(--warn, #a6790f); }
   .chip .icon { vertical-align: -0.1em; margin-right: 0.2em; }
   .chip-up { background: var(--accent-soft); color: #2f7a4f; }
   .chip-down { background: var(--accent-soft); color: var(--bad); }
   .chips { display: flex; flex-wrap: wrap; margin: 0 0 1rem; }
+  /* The app flow diagram (flow.go): the release path drawn as the pipeline it
+     is, with the addresses each channel feeds hanging under it.
+
+     The one claim the drawing makes beyond its own words is the ARROW: solid
+     and accented where a version really did travel that step, dashed and grey
+     where it did not. That is what lets "how far has my build got" be seen
+     rather than worked out by comparing three version strings, so the two
+     states have to stay visually unmistakable — and distinguishable by more
+     than colour, hence solid vs dashed. */
+  .flow { margin: 0 0 1.75rem; }
+  .flow-line {
+    --flow-y: 0.52rem;
+    display: flex; flex-wrap: wrap; gap: 1.1rem 2.6rem;
+    list-style: none; margin: 0; padding: 0;
+  }
+  .flow-stage { position: relative; flex: 1 1 10rem; min-width: 9rem; }
+  .flow-stage + .flow-stage::before, .flow-stage + .flow-stage::after {
+    content: ""; position: absolute; pointer-events: none;
+  }
+  .flow-stage + .flow-stage::before {
+    left: -2.05rem; top: var(--flow-y); width: 1.3rem; border-top: 1px dashed var(--rule);
+  }
+  .flow-stage + .flow-stage::after {
+    left: -0.82rem; top: var(--flow-y); transform: translateY(-50%);
+    border: 0.28rem solid transparent; border-right: 0; border-left-color: var(--rule);
+  }
+  .flow-stage.is-carried::before { border-top-style: solid; border-top-color: var(--accent); }
+  .flow-stage.is-carried::after { border-left-color: var(--accent); }
+  .flow-label {
+    margin: 0; font-family: var(--mono); font-size: 0.74rem; text-transform: uppercase;
+    letter-spacing: 0.05em; color: var(--muted); font-weight: 600;
+  }
+  .flow-version { margin: 0.3rem 0 0; font-size: 0.95rem; }
+  /* An empty box states its emptiness in words, so it needs no fill of its
+     own — the missing version chip is the signal. */
+  .flow-stage:not(.is-held) .flow-version { color: var(--muted); }
+  .flow-note { margin: 0.25rem 0 0; font-size: 0.78rem; color: var(--muted); }
+  .flow-addrs {
+    list-style: none; margin: 0.6rem 0 0; padding: 0 0 0 0.7rem;
+    border-left: 1px solid var(--rule); display: grid; gap: 0.35rem;
+  }
+  .flow-addr { font-size: 0.82rem; line-height: 1.35; }
+  .flow-addr a { display: block; overflow-wrap: anywhere; }
+  .flow-health { display: inline-flex; align-items: center; gap: 0.2rem; color: var(--muted); }
+  .flow-health .icon { width: 0.9em; height: 0.9em; flex: none; }
+  .flow-tone-ok .flow-health { color: var(--good); }
+  .flow-tone-wait .flow-health { color: var(--warn, #a6790f); }
+  .flow-tone-bad .flow-health { color: var(--bad); font-weight: 600; }
+  .flow-band { margin: 1.4rem 0 0.7rem; font-size: 0.9rem; color: var(--muted); }
+  .flow-caption { margin: 1.1rem 0 0; }
+  /* Narrow screens: the same path, turned down the page. The connector turns
+     with it — an arrow still pointing the way the version travels. */
+  @media (max-width: 46rem) {
+    .flow-line { display: block; }
+    .flow-stage + .flow-stage { margin-top: 1.6rem; }
+    .flow-stage + .flow-stage::before {
+      left: 0.55rem; top: -1.2rem; width: 0; height: 0.85rem;
+      border-top: 0; border-left: 1px dashed var(--rule);
+    }
+    .flow-stage + .flow-stage::after {
+      left: 0.55rem; top: -0.34rem; transform: translateX(-50%);
+      border: 0.28rem solid transparent; border-bottom: 0; border-top-color: var(--rule);
+      border-left-color: transparent;
+    }
+    .flow-stage.is-carried::before { border-left-color: var(--accent); }
+    .flow-stage.is-carried::after { border-top-color: var(--accent); border-left-color: transparent; }
+  }
   /* The release ladder: four rungs drawn top-down in the order the spec
      draws them (canary first, stable at the foot), with the promotion
      between two of them rendered as the step it is. list-style is off
@@ -268,6 +343,9 @@
   }
   .pagehead h1 { margin: 0 0 0.35rem; }
   .pagehead .lede { margin: 0; font-size: 1.05rem; }
+  /* Progressive-reveal sections: a page leads with the summary strip, and
+     the deeper tables/ladder sit behind an opt-in disclosure. */
+  .reveal > summary { font-size: 1.1rem; font-weight: 600; cursor: pointer; }
   /* App tab bar (Heroku-style), and the account nav's active marker.
      aria-current carries the state; the accent underline draws it. */
   .tabs {

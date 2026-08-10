@@ -61,9 +61,20 @@ func main() {
 		runDeploy(args)
 	case "restart":
 		runRestart(args)
+	case "store":
+		runStore(args)
+	case "logs":
+		runLogs(args)
 	case "channels":
 		runChannels(args)
 	case "releases":
+		// One sub-verb, `retention` — the `carlos version target` judgment
+		// call: flags-only verbs stay flat until a word genuinely names a
+		// different action, and a policy write is not a listing.
+		if len(args) > 0 && args[0] == "retention" {
+			runReleasesRetention(args[1:])
+			return
+		}
 		runReleases(args)
 	case "rollback":
 		runRollback(args)
@@ -127,6 +138,7 @@ Your apps — ship and run software on a CARLOS deployment
                    (reaching stable cuts the release's semver tag)
   deploy          ship + promote + wait until the URL serves the new version
   restart         cycle an app's instances — no new version, no config change
+  store           object storage for an app: create | status | grant | rotate
   rollback        point a channel back at an earlier version
   channels        show what each of an app's channels is serving
   releases        every version shipped, newest first, with labels and tags
@@ -135,6 +147,8 @@ Your apps — ship and run software on a CARLOS deployment
   env             plain per-app config vars: set | unset | list
   secrets         sealed per-app secrets: set | unset | list | genkey
   instances       an app's instances: enable | create | list | delete
+  logs            an app's merged log timeline: its own output plus platform
+                   events (wakes, restarts, failures); -f follows live
   ledger          open ledgers: append | head | list | publish | blob | verify
   vet             check a release against the platform contract
 

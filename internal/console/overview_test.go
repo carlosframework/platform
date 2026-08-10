@@ -79,13 +79,13 @@ func TestOverviewUnreadableStableIsUnknownNotOffline(t *testing.T) {
 // and another account's same-named routes count for nothing at all.
 func TestOverviewSumsOnlyReportingInstances(t *testing.T) {
 	view := &AppView{App: "kass", Routes: []RouteView{
-		{Host: "a", Account: "bab"},
-		{Host: "b", Account: "bab"},
-		{Host: "c", Account: "bab"},
-		{Host: "d", Account: "bab", Hibernate: true},
-		{Host: "e", Account: "bab"},
+		{Host: "a", Account: "bab", Kind: "instance"},
+		{Host: "b", Account: "bab", Kind: "instance"},
+		{Host: "c", Account: "bab", Kind: "instance"},
+		{Host: "d", Account: "bab", Kind: "instance", Hibernate: true},
+		{Host: "e", Account: "bab", Kind: "instance"},
 		// Another account's same-named app: not this dashboard's instance.
-		{Host: "theirs", Account: "cdef"},
+		{Host: "theirs", Account: "cdef", Kind: "instance"},
 	}}
 	metrics := []InstanceMetrics{
 		{Host: "a", Box: "box-1", CPUFrac: f64(0.25), MemBytes: i64(100)},
@@ -118,7 +118,7 @@ func TestOverviewSumsOnlyReportingInstances(t *testing.T) {
 
 	// Nobody reported: nil, not zero. A zero here would render as "0%" and
 	// claim an idle app where there is simply no reading.
-	quietView := &AppView{App: "kass", Routes: []RouteView{{Host: "a", Account: "bab"}, {Host: "b", Account: "bab"}}}
+	quietView := &AppView{App: "kass", Routes: []RouteView{{Host: "a", Account: "bab", Kind: "instance"}, {Host: "b", Account: "bab", Kind: "instance"}}}
 	quiet := assembleOverview(quietView, "bab", []InstanceMetrics{{Host: "a"}, {Host: "b"}}, nil)
 	if quiet.CPUSum != nil || quiet.MemSum != nil {
 		t.Fatalf("sums = %v %v with nothing reporting, want nil so the tiles show the em-dash",
@@ -136,6 +136,28 @@ func TestOverviewSumsOnlyReportingInstances(t *testing.T) {
 	}
 	if !failed.MetricsUnavailable {
 		t.Fatal("a failed sweep does not read as unavailable")
+	}
+}
+
+// PrimaryHost is the apex of this account's OWN routes — Task 2's apexHost
+// reused here, so the headline's "live at" link names the same host
+// summarize's account table does (same fixture shape as
+// TestSummarizeVerdictAndURL in server_test.go).
+func TestOverviewPrimaryHost(t *testing.T) {
+	view := &AppView{App: "kass", Routes: []RouteView{
+		{Host: "kass.bab.oncarlos.com", Account: "bab", Kind: "instance"},
+		{Host: "kass.example.com", Account: "bab", Kind: "instance"},
+		// Another account's same-named app: not this dashboard's host.
+		{Host: "kass.theirs.oncarlos.com", Account: "cdef", Kind: "instance"},
+	}}
+	st := assembleOverview(view, "bab", nil, nil)
+	if st.PrimaryHost != "kass.example.com" {
+		t.Fatalf("PrimaryHost = %q, want the apex host kass.example.com", st.PrimaryHost)
+	}
+
+	empty := assembleOverview(&AppView{App: "kass"}, "bab", nil, nil)
+	if empty.PrimaryHost != "" {
+		t.Fatalf("PrimaryHost = %q, want empty with no routes", empty.PrimaryHost)
 	}
 }
 
@@ -268,6 +290,35 @@ func TestInstanceRowsSkipOtherAccountsRoutes(t *testing.T) {
 	}
 }
 
+// healthWord is the Instances table's whole Health column: provisioning
+// state and hibernation and liveness folded into the one word an owner
+// reads across the table.
+func TestInstanceRowHealthWord(t *testing.T) {
+	cases := []struct {
+		kind, status string
+		hibernate    bool
+		reporting    bool
+		want         string
+	}{
+		{"instance", "ready", false, true, "Running"},
+		{"instance", "ready", true, false, "Asleep"},
+		{"instance", "ready", false, false, "Not responding"},
+		{"instance", "starting", false, false, "Setting up"},
+		{"instance", "pending", false, false, "Setting up"},
+		{"instance", "creating", false, false, "Setting up"},
+		{"instance", "issuing", false, false, "Setting up"},
+		{"instance", "failed", false, false, "Failed"},
+		{"static", "ready", false, false, "Serving"},
+		{"service", "ready", false, false, "Serving"},
+	}
+	for _, c := range cases {
+		got := healthWord(c.kind, c.status, c.hibernate, c.reporting)
+		if got != c.want {
+			t.Errorf("healthWord(%q,%q,hib=%v,rep=%v) = %q, want %q", c.kind, c.status, c.hibernate, c.reporting, got, c.want)
+		}
+	}
+}
+
 // The Overview page is the tiles, and only the tiles: the ladder moved to the
 // Releases tab, and a copy left behind here would be two places to read the
 // same state from.
@@ -282,16 +333,92 @@ func TestOverviewPageRendersTiles(t *testing.T) {
 	if !strings.Contains(body, `class="tile"`) {
 		t.Fatalf("no tiles on the Overview:\n%s", body)
 	}
-	// The fixture's stable holds v1 — the number the "Live now" tile exists
-	// to show.
-	if !strings.Contains(body, "Live now") || !strings.Contains(body, "<code>v1</code>") {
-		t.Fatalf("the Live now tile does not show what stable serves:\n%s", body)
+	// The fixture's stable holds v1 — the number the headline exists to show.
+	if !strings.Contains(body, "<code>v1</code>") {
+		t.Fatalf("the headline does not show what stable serves:\n%s", body)
 	}
-	if !strings.Contains(body, "on stable · promoted") {
-		t.Fatalf("the Live now tile does not say when it was promoted:\n%s", body)
+	// The headline also carries provenance — when it went live, restored here
+	// after Task 3's rewrite dropped the assertion.
+	if !strings.Contains(body, "published") {
+		t.Fatalf("the headline is missing its provenance (published ...):\n%s", body)
+	}
+	// The fixture's two domains need attention, which outranks everything
+	// else in healthVerdict — the headline verdict this page exists to show.
+	if !strings.Contains(body, "Needs attention") {
+		t.Fatalf("the headline verdict is missing:\n%s", body)
+	}
+	if !strings.Contains(body, "<h2>Running</h2>") {
+		t.Fatalf("no Running tile on the Overview:\n%s", body)
+	}
+	// "Machines" implied one computer per row when several rows routinely
+	// share a box, and its count was byte-for-byte the Web addresses count
+	// beside it. Both the word and the duplicate are meant to stay gone.
+	if strings.Contains(body, "Machines") || strings.Contains(body, "machines") {
+		t.Fatalf("the Overview still talks about machines:\n%s", body)
+	}
+	if strings.Contains(body, "stable pointer unreadable") {
+		t.Fatalf("stale tile copy still rendered:\n%s", body)
+	}
+	if strings.Contains(body, "Supply-chain bake") {
+		t.Fatalf("the Overview still says Supply-chain bake:\n%s", body)
 	}
 	if strings.Contains(body, `id="rung-`) {
 		t.Fatalf("the ladder is still rendered on the Overview:\n%s", body)
+	}
+}
+
+// flowSection returns just the diagram's markup. The console inlines its
+// whole stylesheet into every page, so `.flow-stage.is-carried` and friends
+// are present in the CSS on a page that draws no diagram at all — an
+// unscoped Contains would assert on the rules instead of the drawing.
+func flowSection(t *testing.T, page string) string {
+	t.Helper()
+	i := strings.Index(page, `<section class="flow"`)
+	if i < 0 {
+		t.Fatalf("no flow diagram on the page:\n%s", page)
+	}
+	j := strings.Index(page[i:], "</section>")
+	if j < 0 {
+		t.Fatalf("the flow section is never closed:\n%s", page[i:])
+	}
+	return page[i : i+j]
+}
+
+// The flow diagram is the Overview's answer to "what is going on" — the
+// release path drawn as a path, with each address hanging off the channel
+// that feeds it. These assertions cover what a reader has to be able to see;
+// flow_test.go covers what the drawing is allowed to claim.
+func TestOverviewDrawsTheFlow(t *testing.T) {
+	fx := newConsoleFixture(t)
+	c := signInPaul(t, fx)
+	_, _, page := get(t, c, fx.u("/apps/kass"))
+
+	// Scoped to the section, deliberately: the page carries its stylesheet
+	// inline, so every class name this test looks for also appears in the
+	// CSS above it, and a whole-body assertion would pass on the rules
+	// rather than on the drawing.
+	body := flowSection(t, page)
+	// The whole path, including the steps this app has not reached: a path
+	// drawn only as far as the app has travelled reads as a path with no
+	// further to go.
+	for _, label := range []string{"you shipped", "edge", "beta", "live"} {
+		if !strings.Contains(body, `<p class="flow-label">`+label+"</p>") {
+			t.Fatalf("the flow is missing its %q box:\n%s", label, body)
+		}
+	}
+	// The addresses hang off the diagram, each with the same health word the
+	// Running tab would give it — and as real links, since the point of an
+	// address is that you can go to it.
+	if !strings.Contains(body, `<a href="https://kass.carlosapp.dev">kass.carlosapp.dev</a>`) {
+		t.Fatalf("the flow does not show the app's address as a link:\n%s", body)
+	}
+	if !strings.Contains(body, `class="flow-addr flow-tone-bad"`) {
+		t.Fatalf("the fixture's silent host should be toned as needing attention:\n%s", body)
+	}
+	// The fixture ships v2 but only has v1 live, so nothing has travelled the
+	// whole path: no step may claim it has.
+	if strings.Contains(body, "is-carried") {
+		t.Fatalf("v2 is not live, so no step carried it:\n%s", body)
 	}
 }
 
@@ -304,8 +431,8 @@ func TestOverviewInstancesPageRendersTable(t *testing.T) {
 	if status != http.StatusOK {
 		t.Fatalf("instances page = %d:\n%s", status, body)
 	}
-	for _, th := range []string{"Instance", "Channel", "Running", "Status", "CPU", "Memory"} {
-		if !strings.Contains(body, "<th>"+th+"</th>") {
+	for _, th := range []string{"Address", "Health", "Version", "Channel", "CPU", "Memory"} {
+		if !strings.Contains(body, `<th scope="col">`+th+"</th>") {
 			t.Fatalf("the instances table has no %s column:\n%s", th, body)
 		}
 	}
@@ -313,5 +440,44 @@ func TestOverviewInstancesPageRendersTable(t *testing.T) {
 	// pass every assertion above.
 	if !strings.Contains(body, "kass.carlosapp.dev") || !strings.Contains(body, "<code>stable</code>") {
 		t.Fatalf("the app's routes are not listed in the table:\n%s", body)
+	}
+}
+
+func TestOverviewVerdict(t *testing.T) {
+	cases := []struct {
+		name    string
+		st      OverviewStats
+		verdict string
+		label   string
+	}{
+		{"all good", OverviewStats{HasStable: true, InstanceExpected: 2, InstanceReporting: 2}, "ok", "All good"},
+		{"asleep counts as accounted for", OverviewStats{HasStable: true, InstanceExpected: 2, InstanceReporting: 1, InstanceAsleep: 1}, "ok", "All good"},
+		{"silent instance", OverviewStats{HasStable: true, InstanceExpected: 2, InstanceReporting: 1}, "attention", "Needs attention"},
+		{"domain attention", OverviewStats{HasStable: true, InstanceExpected: 1, InstanceReporting: 1, DomainAttention: 1}, "attention", "Needs attention"},
+		{"not deployed", OverviewStats{}, "notdeployed", "Not deployed yet"},
+		{"unreadable stable pointer", OverviewStats{LiveErr: "boom"}, "unknown", "Can't tell right now"},
+		{"sweep failed with instances expected", OverviewStats{HasStable: true, InstanceExpected: 1, MetricsUnavailable: true}, "unknown", "Can't tell right now"},
+		{"static-only app has nothing expected", OverviewStats{HasStable: true, InstanceExpected: 0, MetricsUnavailable: true}, "ok", "All good"},
+	}
+	for _, c := range cases {
+		v, l := healthVerdict(c.st)
+		if v != c.verdict || l != c.label {
+			t.Errorf("%s: got %q/%q, want %q/%q", c.name, v, l, c.verdict, c.label)
+		}
+	}
+}
+
+func TestOverviewExpectedCountsInstanceKindOnly(t *testing.T) {
+	view := &AppView{App: "kass", Routes: []RouteView{
+		{Host: "a", Account: "bab", Kind: "instance"},
+		{Host: "b", Account: "bab", Kind: "static"},
+		{Host: "c", Account: "other", Kind: "instance"},
+	}}
+	st := assembleOverview(view, "bab", []InstanceMetrics{}, nil)
+	if st.InstanceExpected != 1 {
+		t.Errorf("InstanceExpected = %d, want 1 (instance-kind, this account only)", st.InstanceExpected)
+	}
+	if st.Verdict == "" || st.VerdictLabel == "" {
+		t.Error("assembleOverview must fill Verdict and VerdictLabel")
 	}
 }
