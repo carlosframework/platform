@@ -246,11 +246,22 @@ func Grant(ctx context.Context, s release.Store, p Provisioner, d Deployment,
 // the bucket an app's data is in is never re-derived from a deployment that
 // may have moved on.
 //
-// Step five records, last, as in Grant: until the secret is delivered the
-// record must keep naming the key the app is actually holding. A record that
-// claimed the new key after a failed delivery would point every reader at a
-// key whose secret died with the write, and the re-run would then reap the ONE
-// key still working.
+// Step five records, last, as in Grant. The invariant it buys is one-way: the
+// record never names a key whose secret was never delivered. A record that
+// claimed the new key after a FAILED delivery would point every reader at a
+// key whose secret died with the write, and the next run would reap the ONE
+// key still working. The reverse gap is survivable and deliberate — after a
+// successful delivery whose Put then fails, the record names the old key
+// while the app already holds the new one, and both are live, so the app
+// keeps working and a re-run converges.
+//
+// The one shape of that gap which is NOT survivable is a lost CAS: the record
+// would keep naming the old key permanently, and the next rotation's reap
+// would delete the delivered key the app is actually running on. So the final
+// Put retries once against a re-read record — but only when that re-read still
+// names the key this walk started from, i.e. no other rotation landed in
+// between. A blind retry would clobber a concurrent rotate and strand ITS
+// delivered key, which is the exact failure the retry exists to prevent.
 func Rotate(ctx context.Context, s release.Store, p Provisioner, sealPub *ecdh.PublicKey,
 	acct, app string, now time.Time) (*Record, error) {
 	rec, etag, err := Get(ctx, s, acct, app)
@@ -264,6 +275,7 @@ func Rotate(ctx context.Context, s release.Store, p Provisioner, sealPub *ecdh.P
 		return nil, ErrNotDeclared // no prefix to deliver into
 	}
 	pr := rec.Provisioned
+	startKeyID := pr.KeyID // the key the app is holding, and the retry guard
 	// 1. finish the pending rotation late. The reap below would collect this
 	// key too, but doing it by name first keeps the intent legible and means
 	// a backend that refuses the delete stops the walk here, before a mint.
@@ -290,7 +302,28 @@ func Rotate(ctx context.Context, s release.Store, p Provisioner, sealPub *ecdh.P
 	// 5. record: the key just retired from live becomes the pending one.
 	pr.PrevKeyID, pr.KeyID, pr.At = pr.KeyID, id, now
 	if _, err := Put(ctx, s, acct, app, rec, etag); err != nil {
-		return nil, err
+		if !errors.Is(err, release.ErrCASConflict) {
+			return nil, err
+		}
+		// Someone else wrote this record between our Get and our Put — the
+		// console's declare/grant doors write the same object. Re-read and
+		// try once more, carrying THEIR blocks and only our Provisioned one,
+		// but only if the record still names the key we started from. If it
+		// names another key, a concurrent rotation delivered a credential of
+		// its own; overwriting it would strand exactly what we are protecting
+		// against, so the conflict is the caller's to see.
+		fresh, freshEtag, gerr := Get(ctx, s, acct, app)
+		if gerr != nil {
+			return nil, err
+		}
+		if fresh == nil || fresh.Provisioned == nil || fresh.Provisioned.KeyID != startKeyID {
+			return nil, err
+		}
+		fresh.Provisioned = pr
+		if _, perr := Put(ctx, s, acct, app, fresh, freshEtag); perr != nil {
+			return nil, perr
+		}
+		return fresh, nil
 	}
 	return rec, nil
 }
