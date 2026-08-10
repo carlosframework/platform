@@ -16,6 +16,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/carlosframework/platform/internal/registry"
 )
 
 // f64 and i64 are the pointer literals InstanceMetrics carries — nil is a
@@ -298,23 +300,53 @@ func TestInstanceRowHealthWord(t *testing.T) {
 		kind, status string
 		hibernate    bool
 		reporting    bool
+		expect       bool
 		want         string
 	}{
-		{"instance", "ready", false, true, "Running"},
-		{"instance", "ready", true, false, "Asleep"},
-		{"instance", "ready", false, false, "Not responding"},
-		{"instance", "starting", false, false, "Setting up"},
-		{"instance", "pending", false, false, "Setting up"},
-		{"instance", "creating", false, false, "Setting up"},
-		{"instance", "issuing", false, false, "Setting up"},
-		{"instance", "failed", false, false, "Failed"},
-		{"static", "ready", false, false, "Serving"},
-		{"service", "ready", false, false, "Serving"},
+		{"instance", "ready", false, true, true, "Running"},
+		{"instance", "ready", true, false, true, "Asleep"},
+		{"instance", "ready", false, false, true, "Not responding"},
+		{"instance", "starting", false, false, true, "Setting up"},
+		{"instance", "pending", false, false, true, "Setting up"},
+		{"instance", "creating", false, false, true, "Setting up"},
+		{"instance", "issuing", false, false, true, "Setting up"},
+		{"instance", "failed", false, false, true, "Failed"},
+		{"static", "ready", false, false, true, "Serving"},
+		{"service", "ready", false, false, true, "Serving"},
+		// silent + expected to report stays the red word
+		{kind: "instance", status: "ready", hibernate: false, reporting: false, expect: true, want: "Not responding"},
+		// silent + nobody could sample it = honest ignorance, not an outage
+		{kind: "instance", status: "ready", hibernate: false, reporting: false, expect: false, want: "No readings"},
+		// hibernation still wins over both
+		{kind: "instance", status: "ready", hibernate: true, reporting: false, expect: false, want: "Asleep"},
 	}
 	for _, c := range cases {
-		got := healthWord(c.kind, c.status, c.hibernate, c.reporting)
+		got := healthWord(c.kind, c.status, c.hibernate, c.reporting, c.expect)
 		if got != c.want {
-			t.Errorf("healthWord(%q,%q,hib=%v,rep=%v) = %q, want %q", c.kind, c.status, c.hibernate, c.reporting, got, c.want)
+			t.Errorf("healthWord(%q,%q,hib=%v,rep=%v,expect=%v) = %q, want %q", c.kind, c.status, c.hibernate, c.reporting, c.expect, got, c.want)
+		}
+	}
+}
+
+// expectsReadings is the one rule for whether silence from a route's process
+// means something: the platform runs the process (provisioned, or a
+// carlos-app@ tenant) or a stamped unit tells the sweep where to look.
+// Anything else — a manually-added route whose process some bespoke,
+// unstamped unit owns — is honest ignorance, not an outage.
+func TestExpectsReadings(t *testing.T) {
+	cases := []struct {
+		provisioned   bool
+		unit, backing string
+		want          bool
+	}{
+		{true, "", "", true},                    // instances-API-minted: activator-run
+		{false, "titogo@x.service", "", true},   // stamped: the sweep samples it
+		{false, "", registry.BackingUnit, true}, // carlos-app@ tenant
+		{false, "", "", false},                  // manual exec-shaped row: can't tell
+	}
+	for _, c := range cases {
+		if got := expectsReadings(c.provisioned, c.unit, c.backing); got != c.want {
+			t.Fatalf("expectsReadings(%v,%q,%q) = %v", c.provisioned, c.unit, c.backing, got)
 		}
 	}
 }
@@ -412,8 +444,13 @@ func TestOverviewDrawsTheFlow(t *testing.T) {
 	if !strings.Contains(body, `<a href="https://kass.carlosapp.dev">kass.carlosapp.dev</a>`) {
 		t.Fatalf("the flow does not show the app's address as a link:\n%s", body)
 	}
-	if !strings.Contains(body, `class="flow-addr flow-tone-bad"`) {
-		t.Fatalf("the fixture's silent host should be toned as needing attention:\n%s", body)
+	// The fixture's silent host carries no Backing/Unit/Provisioned — a
+	// manually-added-shaped route the sweep was never told how to sample —
+	// so its silence is honest ignorance ("No readings"/idle), not an
+	// outage ("Not responding"/bad); TestFlowTonesAddressHealth in
+	// flow_test.go pins the "Not responding" -> bad mapping directly.
+	if !strings.Contains(body, `class="flow-addr flow-tone-idle"`) {
+		t.Fatalf("the fixture's silent, unstamped host should be toned idle (honest ignorance):\n%s", body)
 	}
 	// The fixture ships v2 but only has v1 live, so nothing has travelled the
 	// whole path: no step may claim it has.

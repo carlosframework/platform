@@ -11,7 +11,7 @@
   {{range .InstanceRows}}
   <tr>
     <td><a href="https://{{.Host}}">{{.Host}}</a></td>
-    <td>{{.HealthWord}}{{if eq .HealthWord "Asleep"}}<span class="small"> · wakes on the next request</span>{{end}}</td>
+    <td>{{.HealthWord}}{{if eq .HealthWord "Asleep"}}<span class="small"> · wakes on the next request</span>{{end}}{{if eq .HealthWord "No readings"}}<span class="small"> · stamp its unit (carlos route -unit) to see health here</span>{{end}}</td>
     <td>{{if .Version}}<code>{{.Version}}</code>{{else}}—{{end}}</td>
     <td><code>{{.Channel}}</code></td>
     {{if .Metrics.Reporting}}

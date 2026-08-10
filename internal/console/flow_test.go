@@ -146,6 +146,7 @@ func TestFlowTonesAddressHealth(t *testing.T) {
 		{Host: "e.dev", Channel: "stable", HealthWord: "Setting up"},
 		{Host: "f.dev", Channel: "stable", HealthWord: "Serving"},
 		{Host: "g.dev", Channel: "stable", HealthWord: "Something new"},
+		{Host: "h.dev", Channel: "stable", HealthWord: "No readings"},
 	}
 	f := assembleFlow(&AppView{Channels: []ChannelView{{Name: "stable", Version: "a1"}}}, rows, "a1", "")
 
@@ -155,6 +156,9 @@ func TestFlowTonesAddressHealth(t *testing.T) {
 		// A word this function has never been taught is missing information:
 		// neither reassurance nor alarm.
 		"g.dev": "idle",
+		// Nobody could have sampled it either — honest ignorance reads the
+		// same as hibernating, not as a problem.
+		"h.dev": "idle",
 	}
 	for _, a := range stageByChannel(f, "stable").Addresses {
 		if a.Tone != want[a.Host] {

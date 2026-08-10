@@ -1809,9 +1809,12 @@ func TestAppPageOwnerMetricsBoundary(t *testing.T) {
 		Status: "ready", App: "kass", Backing: registry.BackingUnit})
 	fx.addRoute(t, registry.Route{Host: "asleep.example.com", Kind: "instance",
 		Status: "ready", App: "kass", Backing: registry.BackingUnit, Hibernate: true})
-	// The keymail.dev shape: awake and serving, but from a process no
-	// carlos-app@ cgroup covers (bespoke unit / exec child), so the sweep
-	// has nothing for it. Non-hibernating, so "asleep" would be a lie.
+	// The manually-added shape: awake and serving, but from a process no
+	// carlos-app@ cgroup covers and no stamped unit names either (bespoke
+	// unit / exec child), so the sweep has nothing for it AND nowhere to
+	// look. Non-hibernating, so "asleep" would be a lie; unprovisioned and
+	// unstamped, so "Not responding" would be too — expectsReadings can't
+	// tell, so the row must read "No readings" (2026-08-10 tito false alarm).
 	fx.addRoute(t, registry.Route{Host: "unmetered.example.com", Kind: "instance",
 		Status: "ready", App: "kass"})
 
@@ -1843,11 +1846,11 @@ func TestAppPageOwnerMetricsBoundary(t *testing.T) {
 	// The per-host CPU/Mem readings now live as columns on the Instances
 	// table itself (no separate Resources section) — "11%"/"1.0 KB" are
 	// unique to owned.example.com's own row, so checking presence page-wide
-	// still pins them to that route. Asleep vs Not responding is the Health
-	// column's job, not the metrics cell's, and the fixture always carries
-	// other instance-kind rows (its own bystanders), so those two words are
-	// scoped to their own row below rather than checked page-wide — a
-	// page-wide Contains would pass even if the wrong row said it.
+	// still pins them to that route. Asleep vs Not responding vs No readings
+	// is the Health column's job, not the metrics cell's, and the fixture
+	// always carries other instance-kind rows (its own bystanders), so those
+	// words are scoped to their own row below rather than checked page-wide
+	// — a page-wide Contains would pass even if the wrong row said it.
 	for _, want := range []string{
 		"owned.example.com", "11%", "1.0 KB",
 		"asleep.example.com", "unmetered.example.com",
@@ -1859,8 +1862,8 @@ func TestAppPageOwnerMetricsBoundary(t *testing.T) {
 	if row := instanceRow(t, body, "asleep.example.com"); !strings.Contains(row, "Asleep") {
 		t.Fatalf("asleep.example.com's own row did not read Asleep:\n%s", row)
 	}
-	if row := instanceRow(t, body, "unmetered.example.com"); !strings.Contains(row, "Not responding") || !strings.Contains(row, "no data") {
-		t.Fatalf("unmetered.example.com's own row did not read Not responding / no data:\n%s", row)
+	if row := instanceRow(t, body, "unmetered.example.com"); !strings.Contains(row, "No readings") || !strings.Contains(row, "no data") {
+		t.Fatalf("unmetered.example.com's own row did not read No readings / no data:\n%s", row)
 	}
 	// The boundary: nothing about the other tenant, the host, or the box.
 	for _, forbidden := range []string{
@@ -2042,8 +2045,9 @@ func TestAppPageOwnerMetricsStaleBoxIsNotCurrent(t *testing.T) {
 	// that cell); the route isn't hibernating, so the Health column must say
 	// so plainly rather than claim Asleep. Scoped to owned.example.com's own
 	// row: the fixture also carries kass.carlosapp.dev, an instance-kind
-	// route that is never metered and never hibernating, which renders "Not
-	// responding" on every run of this page regardless of what this test
+	// route that is never metered and never hibernating, which renders "No
+	// readings" (it carries no Backing/Unit/Provisioned — expectsReadings
+	// can't tell) on every run of this page regardless of what this test
 	// does — a page-wide Contains would pass even with the wrong route
 	// hibernating.
 	row := instanceRow(t, body, "owned.example.com")

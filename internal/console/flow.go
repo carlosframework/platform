@@ -96,7 +96,10 @@ type FlowAddress struct {
 // addressTone maps healthWord's vocabulary onto the four tones. An
 // unrecognised word falls to idle: a health word nobody taught this function
 // is missing information, and missing information must never render as
-// either reassurance or alarm.
+// either reassurance or alarm. "No readings" is named here rather than left
+// to the default for the same reason "Asleep" is: it is deliberately idle,
+// not a gap this function forgot to cover — a route the sweep was never told
+// how to sample is honest ignorance, not a problem to alarm on.
 func addressTone(health string) string {
 	switch health {
 	case "Running", "Serving":
@@ -105,6 +108,8 @@ func addressTone(health string) string {
 		return "wait"
 	case "Not responding", "Failed":
 		return "bad"
+	case "Asleep", "No readings":
+		return "idle"
 	default:
 		return "idle"
 	}
