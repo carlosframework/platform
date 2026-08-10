@@ -16,9 +16,11 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
+	"github.com/carlosframework/platform/internal/appconfig"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 )
@@ -231,9 +233,20 @@ func ValidateShape(rec Record) error {
 		if err != nil || h == "" || p == "" {
 			return fmt.Errorf("addr %q: want a TCP upstream as host:port (e.g. 127.0.0.1:8090)", rec.Addr)
 		}
+		// Parse port as integer and validate range 1..65535. net.SplitHostPort
+		// accepts garbage ports (e.g. "127.0.0.1:abc") — we need to refuse them
+		// here at the door, not discover them months later as a route that never
+		// connects (the -backing unti class of incident).
+		portNum, err := strconv.ParseUint(p, 10, 16)
+		if err != nil || portNum == 0 {
+			return fmt.Errorf("addr %q: port must be an integer in the range 1..65535", rec.Addr)
+		}
 	}
 	if rec.Unit != "" && !registry.ValidUnitName(rec.Unit) {
 		return fmt.Errorf("unit %q: want a systemd service unit name (e.g. console.service)", rec.Unit)
+	}
+	if rec.Environment != "" && !appconfig.ValidEnvironmentName(rec.Environment) {
+		return fmt.Errorf("environment %q: want [a-z0-9-]{1,32}", rec.Environment)
 	}
 	if rec.KindOrDefault() == "static" {
 		if rec.Addr != "" {
@@ -245,6 +258,9 @@ func ValidateShape(rec Record) error {
 		if rec.Hibernate != nil && *rec.Hibernate {
 			return errors.New("kind static with hibernate: a static route has no process to wake, so arming the activator for it would wedge the host — drop hibernate")
 		}
+	}
+	if rec.KindOrDefault() == "service" && rec.Addr == "" {
+		return errors.New("kind service with no addr: the platform only proxies to a service, so the record must name the upstream it proxies to")
 	}
 	return nil
 }

@@ -468,6 +468,7 @@ func TestValidateShape(t *testing.T) {
 		{"legacy instance", base},
 		{"addr tenant", with(func(r *Record) { r.Addr = "127.0.0.1:8090" })},
 		{"unit-owned tenant", with(func(r *Record) { r.Addr = "127.0.0.1:8090"; r.Unit = "console.service" })},
+		{"service with addr", with(func(r *Record) { r.Kind = "service"; r.Addr = "127.0.0.1:8090" })},
 		{"static", with(func(r *Record) { r.Kind = "static" })},
 		{"explicitly non-hibernating instance", with(func(r *Record) { r.Hibernate = new(bool) })},
 	}
@@ -483,7 +484,10 @@ func TestValidateShape(t *testing.T) {
 		{"bogus kind", with(func(r *Record) { r.Kind = "unti" })},
 		{"status kind", with(func(r *Record) { r.Kind = "status" })},
 		{"addr without port", with(func(r *Record) { r.Addr = "127.0.0.1" })},
+		{"addr with garbage port", with(func(r *Record) { r.Addr = "127.0.0.1:abc" })},
 		{"unit typo", with(func(r *Record) { r.Unit = "console" })},
+		{"bad environment name", with(func(r *Record) { r.Environment = "Demo" })},
+		{"service with no addr", with(func(r *Record) { r.Kind = "service" })},
 		{"static with addr", with(func(r *Record) { r.Kind = "static"; r.Addr = "127.0.0.1:8090" })},
 		{"static with unit", with(func(r *Record) { r.Kind = "static"; r.Unit = "console.service" })},
 		{"static hibernating", with(func(r *Record) { r.Kind = "static"; r.Hibernate = &yes })},
