@@ -75,7 +75,11 @@ read-modify-write through the same If-Match discipline as
 - `grant` — the operator's half, written by the grant door (§4).
   `bucket` set = adopt this existing bucket; empty = mint the name.
   `backend` is recorded so the record is self-describing even though v1
-  only ever writes `"aws"`.
+  only ever writes `"aws"`. (amended during implementation, 2026-08-10:
+  the walk records the RESOLVED bucket here always — minted or
+  adopted — because a crashed grant's teardown needs a bucket witness
+  to clean up after; empty-vs-set no longer distinguishes mint from
+  adopt.)
 - `provisioned` — written only by the console after a successful
   provisioning walk. It records coordinates and the access-key **id**;
   the secret key exists nowhere except sealed inside `config.json`.
@@ -195,8 +199,13 @@ the same walk, and the walk is ordered so the *record of the secret*
 Console environment only — the inert-until-configured convention:
 
 - `CARLOS_STORE_BACKEND` — `aws` is the only accepted value in v1.
-  Unset: every store verb answers 503 "object storage is not configured
-  for this deployment".
+  Unset: the provisioning verbs (grant, rotate, rotate-finish) answer
+  503 "object storage is not configured for this deployment". (amended
+  during implementation, 2026-08-10: declare and status work without a
+  configured backend — a member's declaration is exactly what the
+  operator needs to act on, and the reply's `backend` field is `""` so
+  the member can tell for themselves; only the provisioning verbs
+  503.)
 - `CARLOS_STORE_REGION` — bucket + credential region.
 - `CARLOS_STORE_ENDPOINT` — empty for AWS; recorded into
   `provisioned.endpoint` and delivered (§7) when set.
@@ -326,8 +335,10 @@ with a verb-specific message):
 
 `carlos store status` reports: declared/granted/provisioned state, the
 delivered env names, key id + age, pending-finish nag, and drift (a
-store var missing from `config.json`). Every write handler audits and
-bumps the serial. The console app page gains a read-only **Store**
+store var missing from `config.json`). Every write handler audits;
+bumps the serial exactly when a box-consumed object changed (grant,
+rotate, destroy — not create, not rotate-finish). (amended during
+implementation, 2026-08-10.) The console app page gains a read-only **Store**
 card (backend, bucket, key age, pending-finish nag); management stays
 CLI-first in v1.
 

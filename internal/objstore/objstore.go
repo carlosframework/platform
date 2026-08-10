@@ -31,7 +31,7 @@ type Declared struct {
 
 type GrantBlock struct {
 	Backend string    `json:"backend"`
-	Bucket  string    `json:"bucket,omitempty"` // set = adopt this existing bucket
+	Bucket  string    `json:"bucket,omitempty"` // the resolved bucket (minted or adopted; the record does not distinguish)
 	At      time.Time `json:"at"`
 	By      string    `json:"by"`
 }

@@ -44,7 +44,8 @@
 // which case it must be "aws" and CARLOS_STORE_REGION and
 // CARLOS_STORE_BUCKET_PREFIX are required (CARLOS_STORE_ENDPOINT is optional
 // — set it for an S3-compatible backend). CARLOS_STORE_OPERATORS
-// (comma-separated addresses) is who may grant, rotate and destroy a store;
+// (comma-separated addresses) gates the GRANT door only — rotate is the
+// member's own verb and destroy is the account owner's browser ceremony;
 // it is read whether or not a backend is configured.
 //
 // grant/revoke/owners need only CONSOLE_DB.
@@ -396,10 +397,12 @@ func storeBackend() (objstore.Provisioner, objstore.Deployment) {
 }
 
 // storeOperators parses CARLOS_STORE_OPERATORS (comma-separated addresses) —
-// who may grant, rotate and destroy an app's store. Read REGARDLESS of the
-// backend, and deliberately so: the list is an authority statement about
-// people, it costs nothing to hold, and an operator who sets it before wiring
-// the backend should not have to remember to come back for it.
+// who may drive the GRANT door for an app's store, and only that one door;
+// rotate is the member's own verb and destroy is the account owner's browser
+// ceremony. Read REGARDLESS of the backend, and deliberately so: the list is
+// an authority statement about people, it costs nothing to hold, and an
+// operator who sets it before wiring the backend should not have to remember
+// to come back for it.
 //
 // Unset is fail-closed rather than fail-open — no operators means no grants —
 // which is the right direction for a list whose whole purpose is to gate

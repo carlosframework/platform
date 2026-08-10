@@ -323,9 +323,10 @@ func printStoreStatus(w io.Writer, res apiStoreReply) {
 	if res.Grant != nil {
 		fmt.Fprintf(w, "  grant: by %s at %s", res.Grant.By, res.Grant.At.Format(time.RFC3339))
 		if res.Grant.Bucket != "" {
-			// Only set when the grant ADOPTED an existing bucket — a minted
-			// one's name lives in Provisioned.Bucket, printed below.
-			fmt.Fprintf(w, " (adopting bucket %s)", res.Grant.Bucket)
+			// The walk always records the resolved bucket here — minted or
+			// adopted, the record does not distinguish — so this is not a
+			// claim about provenance, just the bucket the grant resolved to.
+			fmt.Fprintf(w, " (bucket %s)", res.Grant.Bucket)
 		}
 		fmt.Fprintln(w)
 	}

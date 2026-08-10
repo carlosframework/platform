@@ -694,7 +694,7 @@ type apiStoreDeclared struct {
 
 type apiStoreGrantBlock struct {
 	Backend string    `json:"backend"`
-	Bucket  string    `json:"bucket,omitempty"` // set only when the grant ADOPTED an existing bucket
+	Bucket  string    `json:"bucket,omitempty"` // the resolved bucket (minted or adopted; the record does not distinguish)
 	At      time.Time `json:"at"`
 	By      string    `json:"by"`
 }
