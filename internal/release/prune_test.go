@@ -129,6 +129,37 @@ func TestPruneEligibleProtectsPointerVersionAndHistory(t *testing.T) {
 	}
 }
 
+func TestPruneEligibleProtectsCanaryBranchPointerAndHistory(t *testing.T) {
+	_, s, now := pruneFixture(t, 25)
+	seedB64, pubB64, _ := GenerateKey()
+	priv, _ := ParseSigningKey(seedB64, "test")
+	pub, _ := ParsePublicKey(pubB64, "test")
+	ctx := context.Background()
+	// Promote v01 then v02 onto the nested channel name canary/x: pointer
+	// names v02, History carries v01. Pins the TrimPrefix+CutSuffix parsing
+	// in PruneEligible against a channel name that itself contains a slash —
+	// production fleets run on canary/* channels today.
+	if err := Promote(ctx, s, priv, "bab", "kass", "canary/x", "v01"); err != nil {
+		t.Fatal(err)
+	}
+	if err := Promote(ctx, s, priv, "bab", "kass", "canary/x", "v02"); err != nil {
+		t.Fatal(err)
+	}
+	got, err := PruneEligible(ctx, s, pub, "bab", "kass", 20, now, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, v := range got {
+		if v == "v01" || v == "v02" {
+			t.Fatalf("eligible = %v, want v01 and v02 protected (canary/x pointer + history)", got)
+		}
+	}
+	want := []string{"v03", "v04", "v05"}
+	if strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Fatalf("eligible = %v, want %v (canary/x pointer + history protected)", got, want)
+	}
+}
+
 func TestPruneEligibleProtectsTagReleases(t *testing.T) {
 	_, s, now := pruneFixture(t, 25)
 	_, pubB64, _ := GenerateKey()

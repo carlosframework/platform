@@ -103,6 +103,13 @@ func PruneEligible(ctx context.Context, s Store, pub ed25519.PublicKey, acct, ap
 // error row), never as a complete version with missing artifacts. Built
 // from idempotent Deletes, so re-running after a partial failure — or
 // racing another box — finishes the job instead of erroring.
+//
+// A concurrent re-ship of the same version name can still interleave here:
+// Ship writes artifacts first and the manifest last, while DeleteVersion
+// deletes the manifest first from a pre-race listing — the window can leave
+// a manifest-present/artifacts-missing state until the next prune tick
+// re-deletes it. Same accepted-TOCTOU family as the spec's promote-vs-prune
+// ruling.
 func DeleteVersion(ctx context.Context, s Store, acct, app, version string) error {
 	if !ValidAccount(acct) {
 		return fmt.Errorf("delete version: invalid account %q", acct)
