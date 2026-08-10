@@ -159,6 +159,17 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 			protect[host] = true
 			continue
 		}
+		// ValidateShape deliberately does not inspect Channel (it validates
+		// shape fields, and Channel is not one), but a channel-less record
+		// must not become — or converge — a route pinned to no channel:
+		// that is issue #130's failure mode arriving through a different
+		// door than the one Task 3 closed. Protected like a corrupted body:
+		// the record is there, it just cannot be used.
+		if rec.Channel == "" {
+			log.Printf("provision: skipping record %s: empty channel", key)
+			protect[host] = true
+			continue
+		}
 		if rec.Region != cfg.Region || !poolServed(cfg.Pools, rec.Pool) {
 			continue // another agent's jurisdiction, not this pass's business
 		}
@@ -301,12 +312,21 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 					log.Printf("provision: converge seed on %s: %v", rec.Host, err)
 				}
 			}
+			// Unit is compared only when the RECORD states one: `carlos
+			// route -unit` (issue #110) is the supported way to stamp the
+			// unit owning a route's process out of band, and a record that
+			// never spoke to Unit must not treat that stamp as drift — or
+			// this would fire on a healthy, correctly-stamped route every
+			// pass, forever.
 			if want := routeFor(rec, cfg.DataDir, seed); want.Kind != existing.Kind ||
-				want.Addr != existing.Addr || want.Unit != existing.Unit ||
+				want.Addr != existing.Addr || (rec.Unit != "" && want.Unit != existing.Unit) ||
 				want.Socket != existing.Socket || want.DBPath != existing.DBPath {
 				log.Printf("provision: %s: record describes a different route SHAPE than the row "+
-					"(kind %q/%q addr %q/%q unit %q/%q) — not converged in place; `carlos remove %s` and let the next pass re-mint",
-					rec.Host, want.Kind, existing.Kind, want.Addr, existing.Addr, want.Unit, existing.Unit, rec.Host)
+					"(kind %q/%q addr %q/%q unit %q/%q socket %q/%q db %q/%q) — not converged in place; "+
+					"`carlos remove %s` purges this route's capability grants (registry.Delete's contract, "+
+					"not a bug) before the next pass re-mints it, so treat that as a last resort, not a routine fix",
+					rec.Host, want.Kind, existing.Kind, want.Addr, existing.Addr, want.Unit, existing.Unit,
+					want.Socket, existing.Socket, want.DBPath, existing.DBPath, rec.Host)
 			}
 		default:
 			log.Printf("provision: %s exists but was not minted by this pass (app %q acct %q) — leaving it alone",

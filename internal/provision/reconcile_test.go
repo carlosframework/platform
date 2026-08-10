@@ -343,6 +343,38 @@ func TestReconcileConvergesChannel(t *testing.T) {
 	}
 }
 
+// The converge guard is load-bearing: an empty Channel means a malformed
+// record, not "clear the channel" — an empty channel would pin the route to
+// nothing, exactly the #130 failure mode. A route already provisioned on a
+// real channel must keep it when its record goes channel-less, not have it
+// blanked.
+func TestReconcileConvergeGuardEmptyChannelLeavesRouteAlone(t *testing.T) {
+	s, sqid := setup(t)
+	rec := acmeRecord(sqid)
+	if err := CreateRecord(ctx, s, rec); err != nil {
+		t.Fatal(err)
+	}
+	reg := regWith(t)
+	cfg := ReconcileConfig{Region: "ie", Pools: []string{"tito"}, DataDir: "/data"}
+	if err := Reconcile(ctx, s, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+	before := *mustGet(t, reg, "acme.go.tito.io")
+	if before.Channel != "stable" {
+		t.Fatalf("fixture's route didn't channel as expected: %+v", before)
+	}
+
+	rec.Channel = ""
+	putReplace(t, s, RecordKey(sqid, "tito", rec.Host), mustJSON(t, rec))
+	if err := Reconcile(ctx, s, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+	after := *mustGet(t, reg, "acme.go.tito.io")
+	if after != before {
+		t.Errorf("channel-less record changed the row: before %+v after %+v", before, after)
+	}
+}
+
 func TestReconcileConvergesEnvironment(t *testing.T) {
 	s, sqid := setup(t)
 	rec := acmeRecord(sqid)
@@ -658,6 +690,51 @@ func TestReconcileSkipsRecordWithInvalidShape(t *testing.T) {
 	}
 	if rt, err := reg.Get(bad.Host); err != nil || rt != nil {
 		t.Errorf("minted a route from a shape-invalid record: %+v %v", rt, err)
+	}
+	// The good neighbour in the same pass is untouched by the skip.
+	mustGet(t, reg, "acme.go.tito.io")
+
+	// And a route that somehow already carries that host is not treated as
+	// retired: the record is there, it just cannot be used.
+	if err := reg.Upsert(registry.Route{Host: bad.Host, Kind: "instance", App: "tito",
+		Status: "ready", Provisioned: true, Region: "ie", Pool: "tito", Account: sqid}); err != nil {
+		t.Fatal(err)
+	}
+	if err := Reconcile(ctx, s, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+	mustGet(t, reg, bad.Host)
+}
+
+// ValidateShape deliberately does not inspect Channel (it validates shape
+// fields, Channel is not one), but a channel-less record must not become a
+// route pinned to no channel — that is issue #130's failure mode (a route
+// whose channel resolves to nothing, waking with "no adoptable head")
+// arriving through the MINT door instead of the converge door Task 3
+// closed. Skipped loudly at the read-path gate, and protected from removal
+// for the same reason a corrupted body is — an unusable record is not a
+// retired one.
+func TestReconcileSkipsRecordWithEmptyChannel(t *testing.T) {
+	s, sqid := setup(t)
+	bad := acmeRecord(sqid)
+	bad.Host, bad.Slug, bad.Channel = "no-channel.go.tito.io", "no-channel", ""
+	body, err := json.Marshal(bad)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Put(ctx, RecordKey(sqid, "tito", bad.Host), body, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := CreateRecord(ctx, s, acmeRecord(sqid)); err != nil {
+		t.Fatal(err)
+	}
+	reg := regWith(t)
+	cfg := ReconcileConfig{Region: "ie", Pools: []string{"tito"}, DataDir: "/data"}
+	if err := Reconcile(ctx, s, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if rt, err := reg.Get(bad.Host); err != nil || rt != nil {
+		t.Errorf("minted a route from a channel-less record: %+v %v", rt, err)
 	}
 	// The good neighbour in the same pass is untouched by the skip.
 	mustGet(t, reg, "acme.go.tito.io")
