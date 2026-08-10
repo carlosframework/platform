@@ -26,16 +26,23 @@
      <a href="{{$.Nav}}/apps/{{$.AppName}}/releases">Versions</a> tab.</p>
   {{end}}
 </section>
+{{end}}
+{{template "flow" .}}
+{{with .Overview}}
 <section class="tiles stat-tiles" aria-label="Vital statistics">
+  {{/* "Running" answers health, not headcount: the count this tile used to
+       show was byte-for-byte the Web addresses count beside it, under a name
+       ("Machines") that also implied one computer per row when several rows
+       routinely share a box. */}}
   <a class="tile" href="{{$.Nav}}/apps/{{$.AppName}}/instances">
-    <h2>Machines</h2>
-    <p class="tile-value">{{.InstanceTotal}}</p>
-    <p class="tile-detail">{{if eq .InstanceTotal 0}}none yet{{else if .MetricsUnavailable}}no data right now{{else if eq .InstanceExpected 0}}served by the platform{{else}}{{.InstanceReporting}} of {{.InstanceExpected}} processes responding{{if .InstanceAsleep}} · {{.InstanceAsleep}} asleep{{end}}{{end}}</p>
+    <h2>Running</h2>
+    <p class="tile-value">{{if eq .InstanceTotal 0}}—{{else if eq .InstanceExpected 0}}Served{{else if .MetricsUnavailable}}?{{else}}{{.InstanceReporting}} of {{.InstanceExpected}}{{end}}</p>
+    <p class="tile-detail">{{if eq .InstanceTotal 0}}nothing running yet{{else if eq .InstanceExpected 0}}static — the platform serves it, nothing to run{{else if .MetricsUnavailable}}no data right now{{else}}copies responding{{if .InstanceAsleep}} · {{.InstanceAsleep}} asleep{{end}}{{end}}</p>
   </a>
   <a class="tile" href="{{$.Nav}}/apps/{{$.AppName}}/instances">
     <h2>Resources</h2>
     <p class="tile-value">{{pct .CPUSum}} · {{bytesOrDash .MemSum}}</p>
-    <p class="tile-detail">{{if .CPUSum}}CPU · memory, from the machines responding{{else if .MetricsUnavailable}}no data right now{{else}}no recent data{{end}}</p>
+    <p class="tile-detail">{{if .CPUSum}}CPU · memory, from the copies responding{{else if .MetricsUnavailable}}no data right now{{else}}no recent data{{end}}</p>
   </a>
   <a class="tile" href="{{$.Nav}}/apps/{{$.AppName}}/settings">
     <h2>Web addresses</h2>

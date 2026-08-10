@@ -534,7 +534,7 @@ func TestOverviewIsALadderNotAnEverythingPage(t *testing.T) {
 			t.Fatalf("overview still renders %q", gone)
 		}
 	}
-	for _, want := range []string{`class="tiles stat-tiles"`, "Machines", "Web addresses", "Versions"} {
+	for _, want := range []string{`class="tiles stat-tiles"`, "Running", "Web addresses", "Versions"} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("overview missing %q", want)
 		}
