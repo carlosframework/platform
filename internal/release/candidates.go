@@ -40,47 +40,13 @@ import (
 // fetch-everything path, byte-identical to the pre-ModLister behavior.
 func VersionCandidates(ctx context.Context, s Store, acct, app string, max int) (versions []string, ranked bool, err error) {
 	prefix := ReleasesPrefix(acct, app)
-	type cand struct {
-		version  string
-		mod      time.Time // manifest.json's stamp once seen; else newest object's
-		manifest bool
-	}
-	var cands []cand
-	index := map[string]int{}
-	note := func(key string, mod time.Time) {
-		v, rest, ok := strings.Cut(strings.TrimPrefix(key, prefix), "/")
-		if !ok || v == "" {
-			return
-		}
-		isManifest := rest == "manifest.json"
-		i, seen := index[v]
-		if !seen {
-			index[v] = len(cands)
-			cands = append(cands, cand{version: v, mod: mod, manifest: isManifest})
-			return
-		}
-		switch {
-		case isManifest:
-			cands[i].mod, cands[i].manifest = mod, true
-		case !cands[i].manifest && mod.After(cands[i].mod):
-			cands[i].mod = mod
-		}
-	}
+	var cands []versionStamp
 	ml, ranked := s.(ModLister)
 	if ranked {
-		keys, err := ml.ListMod(ctx, prefix)
+		cands, err = rankedVersionStamps(ctx, ml, prefix)
 		if err != nil {
 			return nil, false, err
 		}
-		for _, km := range keys {
-			note(km.Key, km.Mod)
-		}
-		sort.SliceStable(cands, func(i, j int) bool {
-			if !cands[i].mod.Equal(cands[j].mod) {
-				return cands[i].mod.After(cands[j].mod)
-			}
-			return cands[i].version > cands[j].version
-		})
 		if len(cands) > max {
 			cands = cands[:max]
 		}
@@ -89,8 +55,9 @@ func VersionCandidates(ctx context.Context, s Store, acct, app string, max int) 
 		if err != nil {
 			return nil, false, err
 		}
+		index := map[string]int{}
 		for _, k := range keys {
-			note(k, time.Time{})
+			cands = noteKey(cands, index, prefix, k, time.Time{})
 		}
 	}
 	versions = make([]string, len(cands))
@@ -98,4 +65,60 @@ func VersionCandidates(ctx context.Context, s Store, acct, app string, max int) 
 		versions[i] = c.version
 	}
 	return versions, ranked, nil
+}
+
+// versionStamp is one distinct version under a releases prefix with the
+// stamp candidate ranking uses: manifest.json's own mod time once seen,
+// else the newest object's.
+type versionStamp struct {
+	version  string
+	mod      time.Time
+	manifest bool
+}
+
+// noteKey folds one listed key into the per-version aggregation — the
+// manifest-stamp-wins rule VersionCandidates has always applied, shared so
+// prune's selector and the render path can never disagree about a
+// version's age.
+func noteKey(cands []versionStamp, index map[string]int, prefix, key string, mod time.Time) []versionStamp {
+	v, rest, ok := strings.Cut(strings.TrimPrefix(key, prefix), "/")
+	if !ok || v == "" {
+		return cands
+	}
+	isManifest := rest == "manifest.json"
+	i, seen := index[v]
+	if !seen {
+		index[v] = len(cands)
+		return append(cands, versionStamp{version: v, mod: mod, manifest: isManifest})
+	}
+	switch {
+	case isManifest:
+		cands[i].mod, cands[i].manifest = mod, true
+	case !cands[i].manifest && mod.After(cands[i].mod):
+		cands[i].mod = mod
+	}
+	return cands
+}
+
+// rankedVersionStamps lists EVERY distinct version under prefix from a
+// mod-aware store, newest first by the manifest-stamp-wins rule, ties
+// broken by version name descending. Uncapped: VersionCandidates caps for
+// rendering; PruneEligible needs the whole history.
+func rankedVersionStamps(ctx context.Context, ml ModLister, prefix string) ([]versionStamp, error) {
+	keys, err := ml.ListMod(ctx, prefix)
+	if err != nil {
+		return nil, err
+	}
+	var cands []versionStamp
+	index := map[string]int{}
+	for _, km := range keys {
+		cands = noteKey(cands, index, prefix, km.Key, km.Mod)
+	}
+	sort.SliceStable(cands, func(i, j int) bool {
+		if !cands[i].mod.Equal(cands[j].mod) {
+			return cands[i].mod.After(cands[j].mod)
+		}
+		return cands[i].version > cands[j].version
+	})
+	return cands, nil
 }
