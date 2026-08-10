@@ -50,6 +50,8 @@ func (s *Server) fillEligible(ctx context.Context, resp *apiRetentionResponse, a
 	resp.Eligible = &n
 	if versions, _, err := release.VersionCandidates(ctx, s.cfg.Releases, acct, app, math.MaxInt); err == nil {
 		resp.Total = len(versions)
+	} else {
+		log.Printf("console: api retention total %s/%s: %v", acct, app, err)
 	}
 	resp.EligibleVersions = eligible
 }
