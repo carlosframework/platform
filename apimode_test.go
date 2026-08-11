@@ -12,6 +12,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -602,6 +603,46 @@ func TestAPISessionChannels(t *testing.T) {
 	}
 	if chans[1].Channel != "broken" || chans[1].Err != "signature mismatch" {
 		t.Fatalf("row 1 = %+v", chans[1])
+	}
+}
+
+// TestInstanceListSendsFilters pins two things at once (Task 10): instanceList's
+// own request construction (q/health land as query params, total/truncated
+// decoded from the response) and apiPath's "?"+"&" join fix — an -account-id
+// (Exact) session must still produce a well-formed URL, with BOTH exact=sqid
+// and the filters, when the tail already carries a query string of its own.
+func TestInstanceListSendsFilters(t *testing.T) {
+	var gotPath string
+	var gotQuery url.Values
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		gotQuery = r.URL.Query()
+		json.NewEncoder(w).Encode(map[string]any{"instances": []map[string]any{}, "truncated": false, "total": 0})
+	}))
+	defer ts.Close()
+
+	s := newTestSession(ts.URL)
+	_, truncated, total, err := s.instanceList(context.Background(), apiAcct{Seg: "bah", Exact: true}, "app", "api", "not-responding")
+	if err != nil {
+		t.Fatalf("instanceList: %v", err)
+	}
+	if truncated {
+		t.Fatal("truncated = true, want false")
+	}
+	if total != 0 {
+		t.Fatalf("total = %d, want 0", total)
+	}
+	if gotPath != "/api/cli/apps/bah/app/instances" {
+		t.Fatalf("path = %q, want /api/cli/apps/bah/app/instances", gotPath)
+	}
+	if got := gotQuery.Get("q"); got != "api" {
+		t.Fatalf("q = %q, want %q", got, "api")
+	}
+	if got := gotQuery.Get("health"); got != "not-responding" {
+		t.Fatalf("health = %q, want %q", got, "not-responding")
+	}
+	if got := gotQuery.Get("exact"); got != "sqid" {
+		t.Fatalf("exact = %q, want sqid — the account-id join must survive alongside q/health", got)
 	}
 }
 
