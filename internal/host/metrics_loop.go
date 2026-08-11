@@ -740,14 +740,16 @@ func metricsLoop(execRoot string) {
 	}()
 
 	ctx := context.Background()
-	bucket := resolveStatusBucket(os.Getenv)
-	if bucket == "" {
-		log.Printf("agent: metrics loop disabled: neither CARLOS_STATUS_BUCKET nor CARLOS_DEPLOYMENT_BUCKET is set")
-		return
-	}
-	raw, err := release.NewS3Store(ctx, bucket)
+	// Same selection rule statusLoop uses, in one place for both (agent.go's
+	// openStatusStore): a status/deployment bucket wins and keeps direct S3;
+	// a fleet box with neither set publishes through the edge's store door.
+	raw, target, err := openStatusStore(ctx, os.Getenv)
 	if err != nil {
-		log.Printf("agent: metrics loop disabled: %v", err)
+		if errors.Is(err, errNoStatusStore) {
+			log.Printf("agent: metrics loop disabled: neither CARLOS_STATUS_BUCKET nor CARLOS_DEPLOYMENT_BUCKET is set")
+		} else {
+			log.Printf("agent: metrics loop disabled: %v", err)
+		}
 		return
 	}
 	// s is what metricsFlush/alertTick actually read/write through: the same
@@ -769,7 +771,7 @@ func metricsLoop(execRoot string) {
 	logRejectedAlertOverrides(os.Getenv)
 	webhookURL := os.Getenv("CARLOS_ALERT_WEBHOOK")
 
-	log.Printf("agent: metrics loop armed (60s ticks, 5min flush), publishing to bucket %s", bucket)
+	log.Printf("agent: metrics loop armed (60s ticks, 5min flush), publishing to %s", target)
 
 	sm := &sampler{}
 	probes := realSampleProbes(execRoot)
