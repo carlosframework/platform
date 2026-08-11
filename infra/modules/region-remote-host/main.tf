@@ -96,8 +96,8 @@ resource "aws_iam_user_policy" "host" {
 # bucket through the console's edge, over the same tunnel token it dials
 # with, so var.deployment_bucket_arn is left "" and this whole statement
 # (and the IAM policy resource carrying it) is omitted. count, not a dynamic
-# block, matches this module's own aws_iam_role_policy.host_route53 pattern
-# for an optional statement.
+# block, matches the same optional-statement pattern used by
+# aws_iam_role_policy.host_route53 in the region-host module.
 resource "aws_iam_user_policy" "host_deployment_bucket" {
   count = var.deployment_bucket_arn != "" ? 1 : 0
   name  = "carlos-remote-host-${var.region_code}-deployment-bucket"

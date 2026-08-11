@@ -87,12 +87,17 @@ contract — no `CARLOS_DEPLOYMENT_BUCKET`, no platform-bucket half of
     CARLOS_FLEET_BOX=<box-1-label>
     CARLOS_REGION=fleet/eleven
     CARLOS_STATUS_PREFIX=fleets/eleven/
+    CARLOS_RELEASE_PUBKEY=<Carloku's release public key>
     CARLOS_TUNNEL_URL=https://<Carloku's reserved tunnel hostname>
     CARLOS_TUNNEL_NAME=eleven/<box-1-label>
     CARLOS_TUNNEL_TOKEN=<from Step 2 — shown once>
 
-`CARLOS_FLEET_BOX` defaults from `CARLOS_TUNNEL_NAME`'s label half, but
-write it explicitly. `/etc/carlos/credentials` now holds ONLY the
+`CARLOS_RELEASE_PUBKEY` must be **Carloku's** release public key, not
+tito's — carrying the old `host.env`'s value forward silently ships the
+wrong key, and adoption then fails signature verification (the box will
+not adopt any release, with no other symptom). `CARLOS_FLEET_BOX` defaults
+from `CARLOS_TUNNEL_NAME`'s label half, but write it explicitly.
+`/etc/carlos/credentials` now holds ONLY the
 hibernate-bucket key from the Eleven-owned tofu root — any platform-bucket
 key pair the file carried for tito's own console is removed here, not just
 unused. Restart the agent unit to pick up the new env.

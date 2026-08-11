@@ -31,9 +31,12 @@ CARLOS_HIBERNATE_BUCKET=&lt;your-bucket&gt;
 CARLOS_FLEET=&lt;name&gt;
 CARLOS_FLEET_BOX=&lt;label&gt;
 CARLOS_REGION=fleet/&lt;name&gt;
+CARLOS_RELEASE_PUBKEY=&lt;this deployment's release public key&gt;
 CARLOS_TUNNEL_URL=&lt;this deployment's tunnel address&gt;
 CARLOS_TUNNEL_TOKEN=&lt;from carlos fleets add-box &lt;name&gt; &lt;label&gt; — shown once&gt;
 CARLOS_TUNNEL_NAME=&lt;name&gt;/&lt;label&gt;</code></pre>
+<p class="small">Release pointers are Ed25519-signed; without <code>CARLOS_RELEASE_PUBKEY</code> the
+box has no key to verify against and refuses to adopt anything.</p>
 <p class="small"><code>CARLOS_FLEET_BOX</code> is optional and defaults from
 <code>CARLOS_TUNNEL_NAME</code>'s label half. <code>AWS_SHARED_CREDENTIALS_FILE</code> points at
 an access key for the bucket above — <strong>your own bucket only</strong> — written root-owned
