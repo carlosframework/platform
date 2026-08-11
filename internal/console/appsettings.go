@@ -108,7 +108,7 @@ func (s *Server) assembleSettings(ctx context.Context, p *page, acct *Account) *
 		sv.CanRename = true
 	}
 	sv.Store = s.storeCard(ctx, acct, p.AppName)
-	if ra := p.Detail.RouteAccount; ra != "" {
+	if ra := p.Detail.RouteAccount; ra != "" && p.Detail.AllMismatched {
 		sv.MismatchTarget = ra
 		if target, err := s.store.AccountBySqid(ra); err == nil && target != nil {
 			sv.TargetKnown = true
@@ -644,9 +644,17 @@ func moveAdvice(err error, destName string) string {
 	return "Try again."
 }
 
-// routeAccountFor reads what the ROUTES say the app's account is — the same
-// rule Assemble applies (first non-platform route's stamped account), read
-// fresh at action time so the move never trusts a stale page.
+// routeAccountFor reads what the ROUTES say the app's account is: the first
+// non-platform route's stamped account, read fresh at action time so the
+// move never trusts a stale page. The Settings card only offers the move
+// when AllMismatched (assembleSettings), and under AllMismatched every
+// non-platform route disagrees with the viewed account — so that first
+// route is provably also the first MISMATCHED one, and this returns the
+// same account Assemble's mismatchedByApp[app][0].Account does. Outside
+// that gate (no mismatch, or only a partial one) this can return an account
+// that agrees with the viewer, or one route's account when others differ —
+// callers must not use it to decide whether a move is offered, only to
+// re-derive the target once the card has already decided it is.
 func (s *Server) routeAccountFor(app string) (string, error) {
 	reg, err := openRegistry(s.cfg.Registry)
 	if err != nil {

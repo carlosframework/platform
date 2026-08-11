@@ -551,3 +551,38 @@ func TestOverviewExpectedCountsInstanceKindOnly(t *testing.T) {
 		t.Error("assembleOverview must fill Verdict and VerdictLabel")
 	}
 }
+
+// TestAppPageShowsPartialMismatchNotFullAlarm guards the boundary
+// AllMismatched exists to draw: when only SOME of an app's routes disagree
+// with the viewed account, the page must name the disagreeing route(s), not
+// claim the whole app is not deploying — the false alarm task 4 was written
+// to retire (2026-08-10 tito incident, see the MismatchedRoute doc comment).
+func TestAppPageShowsPartialMismatchNotFullAlarm(t *testing.T) {
+	fx := newConsoleFixture(t)
+	c := signInPaul(t, fx)
+
+	reg, err := registry.Open(fx.regPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	moved := testAccountID()
+	sqid := accountSqid(moved)
+	if err := fx.st.CreateAccount(moved, sqid, "Kass", "paul@keymail.dev", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	// Only ONE of kass's two fixture routes moves (kass.carlosapp.dev);
+	// docs.kass.carlosapp.dev stays on ops — a partial mismatch, not a full
+	// one.
+	if err := reg.SetAccount("kass.carlosapp.dev", sqid); err != nil {
+		t.Fatal(err)
+	}
+	reg.Close()
+
+	_, _, body := get(t, c, fx.u("/apps/kass"))
+	if strings.Contains(body, "This app is not deploying") {
+		t.Errorf("a partial mismatch must not render the full-alarm copy:\n%s", body)
+	}
+	if !strings.Contains(body, "kass.carlosapp.dev") || !strings.Contains(body, "(reads <code>"+sqid+"</code>)") {
+		t.Errorf("the partial-mismatch banner does not name the disagreeing route and its account:\n%s", body)
+	}
+}

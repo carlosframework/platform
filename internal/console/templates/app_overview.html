@@ -6,9 +6,9 @@
 {{if .Detail.AllMismatched}}
 <p class="banner error">
   <strong>This app is not deploying.</strong> Every one of its addresses reads
-  releases from account <code>{{.Detail.RouteAccount}}</code>, but this page
-  writes them to <code>{{.Account.Sqid}}</code> — so a promote here succeeds
-  and reaches nothing. Affected: {{range .Detail.Mismatched}}<code>{{.Host}}</code> {{end}}
+  releases from another account, but this page writes them to
+  <code>{{.Account.Sqid}}</code> — so a promote here succeeds and reaches
+  nothing. Affected: {{range $i, $m := .Detail.Mismatched}}{{if $i}}, {{end}}<code>{{$m.Host}}</code> (reads <code>{{$m.Account}}</code>){{end}}.
   Finish the move on this app's
   <a href="{{.Nav}}/apps/{{.AppName}}/settings">Settings</a> page.
   <span class="small">If it is the routes that are in the wrong account, move
@@ -16,10 +16,10 @@
 </p>
 {{else}}
 <p class="banner">
-  {{len .Detail.Mismatched}} of this app's addresses read releases from another
-  account and won't follow promotes made here:
-  {{range .Detail.Mismatched}}<code>{{.Host}}</code> (reads <code>{{.Account}}</code>) {{end}}
-  — the rest deploy normally. Fix on
+  {{len .Detail.Mismatched}} address{{if gt (len .Detail.Mismatched) 1}}es{{end}} on this app
+  read{{if eq (len .Detail.Mismatched) 1}}s{{end}} releases from another account and won't
+  follow promotes made here: {{range $i, $m := .Detail.Mismatched}}{{if $i}}, {{end}}<code>{{$m.Host}}</code> (reads <code>{{$m.Account}}</code>){{end}}.
+  The rest deploy normally. Fix on
   <a href="{{.Nav}}/apps/{{.AppName}}/settings">Settings</a>.
 </p>
 {{end}}
