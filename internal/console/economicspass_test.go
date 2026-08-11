@@ -219,3 +219,40 @@ func TestStoragePassMarksUnreachableStoreUnswept(t *testing.T) {
 		t.Fatalf("app.StoreBytes = %d, want 0 when unswept", app.StoreBytes)
 	}
 }
+
+// TestStoragePassDegradesOnStoreRecordReadError: objstore.Get's "absent"
+// return is (nil, "", nil) — a non-nil error means a REAL failure (bucket
+// read, malformed store.json), not "no store". A pass that treated the two
+// alike would write StoreBytes:0/StoreUnswept:false into a create-only
+// object, forever indistinguishable from an app that never had a store.
+func TestStoragePassDegradesOnStoreRecordReadError(t *testing.T) {
+	fx := newConsoleFixture(t)
+	ctx := context.Background()
+
+	// Corrupt the record directly so objstore.Get's json.Unmarshal fails —
+	// the fixture bucket makes this easier than injecting a wrapped store
+	// whose Get errors, and it exercises the exact malformed-store.json case
+	// the finding names.
+	if _, err := fx.rel.Put(ctx, objstore.Key(fixtureAcct, fixtureApp), []byte("{not valid json"), ""); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := fx.srv.storagePass(ctx, "2026-08-11"); err != nil {
+		t.Fatal(err)
+	}
+	raw, _, err := fx.rel.Get(ctx, usage.StorageDayKey("2026-08-11"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var day usage.StorageDay
+	if err := json.Unmarshal(raw, &day); err != nil {
+		t.Fatal(err)
+	}
+	app := day.Apps[fixtureAcct+"/"+fixtureApp]
+	if !app.StoreUnswept {
+		t.Fatalf("app with an unreadable store record = %+v, want StoreUnswept", app)
+	}
+	if app.StoreBytes != 0 {
+		t.Fatalf("app.StoreBytes = %d, want 0 when unswept", app.StoreBytes)
+	}
+}

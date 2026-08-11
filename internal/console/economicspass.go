@@ -149,7 +149,17 @@ func (s *Server) storagePass(ctx context.Context, date string) error {
 			for _, ks := range sizes {
 				st.BucketBytes += ks.Size
 			}
-			if rec, _, err := objstore.Get(ctx, s.cfg.Releases, acct, app); err == nil && rec != nil && rec.Provisioned != nil {
+			rec, _, gerr := objstore.Get(ctx, s.cfg.Releases, acct, app)
+			if gerr != nil {
+				// Absent is (nil, "", nil) — objstore.Get's own idiom — so a
+				// non-nil error here is a REAL failure (transient bucket
+				// read, malformed store.json), not "no store". Treating it
+				// as "no store" would write StoreBytes:0/StoreUnswept:false
+				// into a create-only object, indistinguishable from an app
+				// that never had a store and never correctable afterward.
+				log.Printf("console: storage pass: store record %s/%s: %v", acct, app, gerr)
+				st.StoreUnswept = true
+			} else if rec != nil && rec.Provisioned != nil {
 				n, serr := s.sizeStore(ctx, rec.Provisioned)
 				if serr != nil {
 					log.Printf("console: storage pass: store %s/%s: %v", acct, app, serr)
@@ -196,6 +206,14 @@ func sizeProvisionedStore(ctx context.Context, p *objstore.Provisioned) (int64, 
 			total += aws.ToInt64(obj.Size)
 		}
 		if !aws.ToBool(out.IsTruncated) {
+			break
+		}
+		if out.NextContinuationToken == nil {
+			// A misbehaving S3-compatible endpoint that claims IsTruncated
+			// but omits the continuation token would otherwise refetch page
+			// one forever: this pass runs synchronously inside
+			// StartEconomicsPass, so that hang takes census/statements/
+			// bill-pull down with it, permanently.
 			break
 		}
 		token = out.NextContinuationToken
