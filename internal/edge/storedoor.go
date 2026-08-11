@@ -221,9 +221,11 @@ func (d *storeDoor) serveObject(w http.ResponseWriter, r *http.Request, sqid, fl
 // serveListing is List (dirs=false) and ListDirs (dirs=true). The requested
 // prefix is scope-MAPPED rather than merely checked (aclListScope): a caller
 // asking for "apps/" gets its own account's subtree, which is what lets an
-// unmodified release.Store caller work through the door. Every returned key
-// is then re-checked against the read ACL, so the answer is in scope even if
-// a future mapping rule is ever wrong.
+// unmodified release.Store caller work through the door. Every returned entry
+// is then re-checked per tenant — aclRead for objects, aclDir for child
+// prefixes — so the answer is in scope even if a future mapping rule is ever
+// wrong, and so the one scope that IS shared (accounts/) can only ever answer
+// with this caller's own record.
 func (d *storeDoor) serveListing(w http.ResponseWriter, r *http.Request, sqid, fleet string, dirs bool) {
 	if r.Method != http.MethodGet {
 		http.NotFound(w, r)
@@ -247,9 +249,10 @@ func (d *storeDoor) serveListing(w http.ResponseWriter, r *http.Request, sqid, f
 			return
 		}
 		for _, dir := range got {
-			// A child prefix is in scope exactly when it is under the scope
-			// the ACL granted; aclRead judges objects, not directories.
-			if strings.HasPrefix(dir, scope) {
+			// Judged per TENANT, never "is it under the prefix we listed":
+			// under the shared accounts/ scope that test is a tautology and
+			// would enumerate every account on the platform (aclDir).
+			if aclDir(sqid, fleet, dir) {
 				out = append(out, dir)
 			}
 		}
@@ -349,11 +352,16 @@ func canonicalPrefix(raw string) (string, bool) {
 // aclRead is the read half of F3, prefix-string exact against the
 // authenticated fleet's own identity:
 //
-//	control/serial      the convergence poll
-//	bootstrap/carlos    the sanctioned self-update path (F7)
-//	accounts/<sqid>.json    its owning account's record
-//	apps/<sqid>/**      its owning account's whole app estate
-//	fleets/<fleet>/**   its own corner
+//	control/serial        the convergence poll
+//	bootstrap/carlos      the sanctioned self-update path (F7)
+//	accounts/<sqid>/**    its owning account's record — the manifest lives at
+//	                      accounts/<sqid>/account.json (domains.AccountManifestKey),
+//	                      NOT accounts/<sqid>.json: a box that cannot read it
+//	                      sees an empty account set, and provision.Reconcile's
+//	                      removal phase then retires every provisioned route on
+//	                      the box (knownAccounts -> ParseRecordKey)
+//	apps/<sqid>/**        its owning account's whole app estate
+//	fleets/<fleet>/**     its own corner
 //
 // The last line is not in F3's enumeration and is not a widening of it: the
 // fleet's own prefix is the only place it may WRITE, and every write on this
@@ -366,11 +374,34 @@ func aclRead(sqid, fleet, key string) bool {
 		return false
 	}
 	switch key {
-	case "control/serial", "bootstrap/carlos", "accounts/" + sqid + ".json":
+	case "control/serial", "bootstrap/carlos":
 		return true
 	}
-	return strings.HasPrefix(key, "apps/"+sqid+"/") ||
+	return strings.HasPrefix(key, "accounts/"+sqid+"/") ||
+		strings.HasPrefix(key, "apps/"+sqid+"/") ||
 		strings.HasPrefix(key, "fleets/"+fleet+"/")
+}
+
+// aclDir is aclRead for a LISTING's child prefixes (ListDirs), which are
+// directories rather than objects and so cannot be judged by it: a returned
+// prefix is in scope exactly when it lies inside one of this tenant's own
+// subtrees, or IS its own account directory.
+//
+// It exists because "the prefix we listed under" is not a sufficient filter
+// for the one shared scope: accounts/ must be listable (it is how a box
+// discovers its own account record) but ListDirs("accounts/") returns
+// accounts/<sqid>/ for EVERY tenant on the platform, and a HasPrefix check
+// against the scope we just used is a tautology that would hand all of them
+// back.
+func aclDir(sqid, fleet, dir string) bool {
+	if sqid == "" || fleet == "" {
+		return false
+	}
+	if dir == "accounts/"+sqid+"/" {
+		return true
+	}
+	return strings.HasPrefix(dir, "apps/"+sqid+"/") ||
+		strings.HasPrefix(dir, "fleets/"+fleet+"/")
 }
 
 // aclWrite is the write half of F3 — and DELETE's half too, which is why it
@@ -396,9 +427,13 @@ func aclWrite(fleet, key string) bool {
 // refused rather than widened, since S3 prefix matching would otherwise reach
 // a sibling tenant.
 //
-// accounts/ is the one scope that maps to a SHARED prefix: the caller may see
-// only its own record there, which serveListing enforces by re-checking every
-// returned key against aclRead.
+// accounts/ is the one scope that maps to a SHARED prefix — it has to be
+// listable, since that is how a box finds its own account manifest
+// (provision.knownAccounts lists accounts/ and parses
+// accounts/<sqid>/account.json). The caller may see only its own record
+// there, which serveListing enforces by re-checking every returned entry
+// (aclRead for objects, aclDir for the child prefixes ListDirs returns —
+// there is one per account on the platform).
 func aclListScope(sqid, fleet, prefix string) (string, bool) {
 	if sqid == "" || fleet == "" || prefix == "" {
 		return "", false
@@ -406,7 +441,7 @@ func aclListScope(sqid, fleet, prefix string) (string, bool) {
 	ownApps := "apps/" + sqid + "/"
 	ownFleet := "fleets/" + fleet + "/"
 	switch {
-	case prefix == "apps" || prefix == "apps/" || prefix == ownApps[:len(ownApps)-1]:
+	case prefix == "apps" || prefix == "apps/" || prefix == "apps/"+sqid:
 		return ownApps, true
 	case strings.HasPrefix(prefix, ownApps):
 		return prefix, true
@@ -414,7 +449,7 @@ func aclListScope(sqid, fleet, prefix string) (string, bool) {
 		return "", false
 	case prefix == "accounts" || prefix == "accounts/":
 		return "accounts/", true
-	case prefix == "fleets" || prefix == "fleets/" || prefix == ownFleet[:len(ownFleet)-1]:
+	case prefix == "fleets" || prefix == "fleets/" || prefix == "fleets/"+fleet:
 		return ownFleet, true
 	case strings.HasPrefix(prefix, ownFleet):
 		return prefix, true

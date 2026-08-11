@@ -84,9 +84,16 @@ func TestStoreDoorACLMatrix(t *testing.T) {
 		{"bootstrap/carlos.sig", opRead, false, "exact key only"},
 
 		// --- own account estate ---
-		{"accounts/ab12.json", opRead, true, "own account record"},
-		{"accounts/zz99.json", opRead, false, "another tenant's account record"},
-		{"accounts/ab12.json", opWrite, false, "reads only, even of its own account"},
+		// The account manifest is accounts/<sqid>/account.json
+		// (domains.AccountManifestKey), NOT accounts/<sqid>.json: a box that
+		// cannot read it sees zero accounts, and provision.Reconcile then
+		// retires every provisioned route on the box.
+		{"accounts/ab12/account.json", opRead, true, "own account manifest"},
+		{"accounts/zz99/account.json", opRead, false, "another tenant's account manifest"},
+		{"accounts/ab12/account.json", opWrite, false, "reads only, even of its own account"},
+		{"accounts/ab12.json", opRead, false, "the manifest is a directory deeper; this key is not the account"},
+		{"accounts/ab12x/account.json", opRead, false, "sqid prefix must not match a longer sqid"},
+		{"accounts/ab12", opRead, false, "the account prefix itself is not an object"},
 		{"apps/ab12/web/channels/stable.json", opRead, true, "own app channel pointer"},
 		{"apps/ab12/web/releases/v1.2.3/manifest.json", opRead, true, "own release manifest"},
 		{"apps/ab12/web/releases/v1.2.3/app.tar.gz", opRead, true, "own artifact (F8: streamed, not presigned)"},
@@ -201,6 +208,31 @@ func TestACLListScope(t *testing.T) {
 		got, ok := aclListScope(testSqid, testFleet, c.prefix)
 		if got != c.want || ok != c.ok {
 			t.Errorf("aclListScope(%q) = (%q, %v), want (%q, %v)", c.prefix, got, ok, c.want, c.ok)
+		}
+	}
+}
+
+// TestACLDirIsPerTenant pins the ListDirs predicate on its own. A child
+// prefix cannot be judged by aclRead (it is a directory, not an object), and
+// judging it by "is it under the prefix we listed" would enumerate every
+// account on the platform the moment accounts/ is listed.
+func TestACLDirIsPerTenant(t *testing.T) {
+	cases := map[string]bool{
+		"accounts/" + testSqid + "/":       true,
+		"accounts/zz99/":                   false,
+		"accounts/" + testSqid + "x/":      false,
+		"accounts/":                        false,
+		"apps/" + testSqid + "/web/":       true,
+		"apps/zz99/web/":                   false,
+		"apps/" + testSqid + "x/web/":      false,
+		"fleets/" + testFleet + "/status/": true,
+		"fleets/other/status/":             false,
+		"fleets/" + testFleet + "x/y/":     false,
+		"control/":                         false,
+	}
+	for dir, want := range cases {
+		if got := aclDir(testSqid, testFleet, dir); got != want {
+			t.Errorf("aclDir(%q) = %v, want %v", dir, got, want)
 		}
 	}
 }
@@ -420,8 +452,8 @@ func TestStoreDoorListScopeStripsOtherTenants(t *testing.T) {
 	seedObject(t, store, ownKey, "{}")
 	seedObject(t, store, "apps/"+testSqid+"/web/releases/v1/manifest.json", "{}")
 	seedObject(t, store, otherAccountKey, "{}")
-	seedObject(t, store, "accounts/"+testSqid+".json", "{}")
-	seedObject(t, store, "accounts/zz99.json", "{}")
+	seedObject(t, store, "accounts/"+testSqid+"/account.json", "{}")
+	seedObject(t, store, "accounts/zz99/account.json", "{}")
 	seedObject(t, store, ownFleetKey, "{}")
 	seedObject(t, store, "fleets/other/status/boxes/box-a.json", "{}")
 
@@ -442,11 +474,17 @@ func TestStoreDoorListScopeStripsOtherTenants(t *testing.T) {
 		want   []string
 	}{
 		{"/store/list?prefix=apps/", []string{ownKey, "apps/" + testSqid + "/web/releases/v1/manifest.json"}},
-		{"/store/list?prefix=accounts/", []string{"accounts/" + testSqid + ".json"}},
+		{"/store/list?prefix=accounts/", []string{"accounts/" + testSqid + "/account.json"}},
 		{"/store/list?prefix=fleets/", []string{ownFleetKey}},
 		{"/store/list?prefix=apps/" + testSqid + "/web/releases/", []string{"apps/" + testSqid + "/web/releases/v1/manifest.json"}},
 		{"/store/dirs?prefix=apps/", []string{"apps/" + testSqid + "/web/"}},
 		{"/store/dirs?prefix=fleets/", []string{"fleets/" + testFleet + "/status/"}},
+		// The regression that matters most on the dirs route: accounts/ is a
+		// SHARED prefix, and ListDirs returns one child per account on the
+		// platform. Filtering by "is it under the prefix we listed" is a
+		// tautology there — the answer must be this tenant's own directory
+		// and nothing else, with zz99 seeded above to prove it.
+		{"/store/dirs?prefix=accounts/", []string{"accounts/" + testSqid + "/"}},
 	} {
 		got := list(c.target)
 		if !slices.Equal(got, c.want) {
