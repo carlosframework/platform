@@ -1630,7 +1630,7 @@ func (s *Server) handleApp(w http.ResponseWriter, r *http.Request) {
 	if len(versions) > 0 {
 		latest, latestAt = versions[0].Version, versions[0].BuiltAt
 	}
-	p.Flow = assembleFlow(p.Detail, p.InstanceRows, latest, latestAt)
+	p.Flow = assembleFlow(p.Detail, p.InstanceRows, latest, latestAt, p.Nav+"/apps/"+p.AppName+"/instances")
 	if events, err := s.store.Events(acct.ID, app, overviewActivityCap); err != nil {
 		log.Printf("console: events %s: %v", app, err)
 	} else {

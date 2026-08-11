@@ -79,6 +79,22 @@ type FlowStage struct {
 	// three version strings you compare by eye.
 	Carried   bool
 	Addresses []FlowAddress
+	// RolledUp is true when this stage has more than flowAddrMax addresses:
+	// Addresses then holds only the needs-attention exceptions (capped at
+	// flowExceptionMax), and Total/Attention/Hidden/MoreURL carry the rest of
+	// the story instead of an unbounded list.
+	RolledUp bool
+	// Total is the full address count, only set when RolledUp.
+	Total int
+	// Attention is how many addresses need looking at (needsAttention),
+	// regardless of how many of them fit in Addresses.
+	Attention int
+	// Hidden is Attention minus the exceptions actually listed in
+	// Addresses — the "+N more" the template offers alongside MoreURL.
+	Hidden int
+	// MoreURL is where the rolled-up stage sends an owner for the full list:
+	// the Running tab, filtered to this app.
+	MoreURL string
 }
 
 // FlowAddress is one address hanging off a stage, with its health.
@@ -115,6 +131,28 @@ func addressTone(health string) string {
 	}
 }
 
+// flowAddrMax is the most addresses a stage lists in full. Below it the
+// diagram looks exactly as it always has; above it, a page anticipating
+// hundreds of per-customer instances (2026-08-10 design) shows counts and
+// problems, never an unbounded list.
+const flowAddrMax = 8
+
+// flowExceptionMax caps the needs-attention list inside a rolled-up stage;
+// the Running tab is where the full story lives.
+const flowExceptionMax = 5
+
+// needsAttention is the rollup's filter: the words worth naming when there
+// are too many addresses to name them all. Asleep and No readings are
+// deliberately not here — counted, not listed (hibernation is the system
+// working; no-readings is ignorance, not alarm).
+func needsAttention(health string) bool {
+	switch health {
+	case "Not responding", "Failed", "Setting up":
+		return true
+	}
+	return false
+}
+
 // flowLine is the release path, in the order versions travel it, with the
 // label each box carries. "live" rather than "stable" is deliberate and
 // matches the Versions tab's strip: stable is the channel's name, live is
@@ -127,8 +165,9 @@ var flowLine = []struct{ name, channel string }{
 
 // assembleFlow folds the app's channels and its tenant-filtered instance rows
 // into the diagram. latest/latestAt are the newest shipped version and its
-// build time ("" when nothing has been shipped).
-func assembleFlow(view *AppView, rows []InstanceRow, latest, latestAt string) FlowView {
+// build time ("" when nothing has been shipped). instancesPath is the app's
+// Running tab URL, used as MoreURL on any stage that rolls up.
+func assembleFlow(view *AppView, rows []InstanceRow, latest, latestAt, instancesPath string) FlowView {
 	f := FlowView{Shipped: latest}
 	if t, err := time.Parse(time.RFC3339, latestAt); err == nil {
 		f.ShippedAt = t
@@ -173,6 +212,23 @@ func assembleFlow(view *AppView, rows []InstanceRow, latest, latestAt string) Fl
 		// nothing, waiting for a version that never came.
 		if s.Err == "" && s.Version == "" && len(s.Addresses) > 0 {
 			s.Err = "nothing published here yet — these addresses are waiting for a version"
+		}
+		if addrs := s.Addresses; len(addrs) > flowAddrMax {
+			s.RolledUp = true
+			s.Total = len(addrs)
+			s.MoreURL = instancesPath
+			var exceptions []FlowAddress
+			for _, a := range addrs {
+				if !needsAttention(a.Health) {
+					continue
+				}
+				s.Attention++
+				if len(exceptions) < flowExceptionMax {
+					exceptions = append(exceptions, a)
+				}
+			}
+			s.Hidden = s.Attention - len(exceptions)
+			s.Addresses = exceptions
 		}
 		return s
 	}
