@@ -304,6 +304,118 @@ func TestAssembleCarriesProcessOwnership(t *testing.T) {
 	}
 }
 
+// TestMismatchListsRoutes guards the route-granularity replacement for the
+// old app-wide first-writer-wins mismatch string: an app with one route
+// stamped to another account, among others that agree with the account
+// being viewed, must name that one route — not claim the whole app is
+// broken.
+func TestMismatchListsRoutes(t *testing.T) {
+	regPath, store, _, pub := buildFixtures(t)
+	reg, err := registry.Open(regPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, rt := range []registry.Route{
+		{Host: "one.mismatchlist.test", Kind: "instance", Status: "ready",
+			App: "mismatchlist", Channel: "stable", Account: "otheracct"},
+		{Host: "two.mismatchlist.test", Kind: "instance", Status: "ready",
+			App: "mismatchlist", Channel: "stable"},
+		{Host: "three.mismatchlist.test", Kind: "instance", Status: "ready",
+			App: "mismatchlist", Channel: "stable"},
+	} {
+		if err := reg.Upsert(rt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	views, err := Assemble(regPath, store, pub, release.OpsAccount, []string{"mismatchlist"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v := views[0]
+	if len(v.Mismatched) != 1 || v.Mismatched[0].Host != "one.mismatchlist.test" || v.Mismatched[0].Account != "otheracct" {
+		t.Fatalf("Mismatched = %+v, want exactly [{one.mismatchlist.test otheracct}]", v.Mismatched)
+	}
+	if v.AllMismatched {
+		t.Fatalf("AllMismatched = true, want false (2 of 3 routes agree)")
+	}
+	if !v.AccountMismatch() {
+		t.Fatal("AccountMismatch() = false, want true")
+	}
+	if v.RouteAccount != "otheracct" {
+		t.Fatalf("RouteAccount = %q, want otheracct (first mismatched account)", v.RouteAccount)
+	}
+}
+
+// TestMismatchAllRoutes guards the AllMismatched claim: only when every
+// non-platform route disagrees is "this app is not deploying" a sentence
+// the page can back.
+func TestMismatchAllRoutes(t *testing.T) {
+	regPath, store, _, pub := buildFixtures(t)
+	reg, err := registry.Open(regPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, rt := range []registry.Route{
+		{Host: "one.mismatchall.test", Kind: "instance", Status: "ready",
+			App: "mismatchall", Channel: "stable", Account: "otheracct"},
+		{Host: "two.mismatchall.test", Kind: "instance", Status: "ready",
+			App: "mismatchall", Channel: "stable", Account: "otheracct"},
+		{Host: "three.mismatchall.test", Kind: "instance", Status: "ready",
+			App: "mismatchall", Channel: "stable", Account: "otheracct"},
+	} {
+		if err := reg.Upsert(rt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	views, err := Assemble(regPath, store, pub, release.OpsAccount, []string{"mismatchall"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v := views[0]
+	if len(v.Mismatched) != 3 {
+		t.Fatalf("Mismatched = %+v, want all 3 routes", v.Mismatched)
+	}
+	if !v.AllMismatched {
+		t.Fatal("AllMismatched = false, want true (every route disagrees)")
+	}
+}
+
+// TestMismatchIgnoresPlatformRoutes guards the exclusion carried over from
+// the old routeAccount map: a platform-minted route stamped to another
+// account is reconciliation lag, not a stuck deploy, and must contribute
+// nothing to Mismatched/AllMismatched.
+func TestMismatchIgnoresPlatformRoutes(t *testing.T) {
+	regPath, store, _, pub := buildFixtures(t)
+	reg, err := registry.Open(regPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, rt := range []registry.Route{
+		{Host: "real.mismatchplatform.test", Kind: "instance", Status: "ready",
+			App: "mismatchplatform", Channel: "stable"},
+		{Host: "alias.mismatchplatform.test", Kind: "instance", Status: "ready",
+			App: "mismatchplatform", Channel: "stable", Account: "otheracct", Platform: true},
+	} {
+		if err := reg.Upsert(rt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	views, err := Assemble(regPath, store, pub, release.OpsAccount, []string{"mismatchplatform"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v := views[0]
+	if len(v.Mismatched) != 0 {
+		t.Fatalf("Mismatched = %+v, want none (only route is platform-minted)", v.Mismatched)
+	}
+	if v.AllMismatched {
+		t.Fatal("AllMismatched = true, want false")
+	}
+	if v.AccountMismatch() {
+		t.Fatal("AccountMismatch() = true, want false")
+	}
+}
+
 func TestVersionsNewestFirst(t *testing.T) {
 	_, store, _, _ := buildFixtures(t)
 	vs, err := Versions(store, release.OpsAccount, "kass")
