@@ -43,7 +43,7 @@
      should wrap inside the box rather than force the horizontal scrollbar
      every other <pre> on this page gets for a shell command. */
   .changelog { white-space: pre-wrap; }
-  select, input[type=text] {
+  select, input[type=text], input[type=search] {
     font: inherit; font-family: var(--sans); font-size: 0.9rem; color: var(--ink); background: var(--bg);
     border: 1px solid var(--rule); border-radius: 0.4rem; padding: 0.3rem 0.5rem;
   }
@@ -52,6 +52,9 @@
      it must not break the line it is part of. */
   form.inline { display: inline; margin: 0; }
   form.inline button { vertical-align: baseline; }
+  /* A list's filter row (the Running tab): its control and its button on one
+     line, wrapping onto the next when the screen is too narrow for both. */
+  form.listctl { display: flex; gap: 0.6rem; flex-wrap: wrap; margin: 0 0 0.6rem; }
   /* Interface icons: inline SVG from internal/console/icons.go — Lucide,
      vendored, because this page fetches nothing from anywhere. They carry no
      width/height of their own, so they size to the text beside them and

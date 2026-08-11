@@ -62,7 +62,7 @@ func runDeploy(args []string) {
 	acct := apiAccount(acctRaw, acctIDRaw)
 	printUsing(stdout, sess) // printed HERE, once: runShipAPI's own banner is suppressed below
 	ctx := context.Background()
-	recs, _, err := sess.instanceList(ctx, acct, *app)
+	recs, _, _, err := sess.instanceList(ctx, acct, *app, "", "")
 	if err != nil {
 		log.Fatalf("deploy: list instances: %v", err)
 	}

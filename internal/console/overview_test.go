@@ -16,6 +16,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/carlosframework/platform/internal/registry"
 )
 
 // f64 and i64 are the pointer literals InstanceMetrics carries — nil is a
@@ -136,6 +138,39 @@ func TestOverviewSumsOnlyReportingInstances(t *testing.T) {
 	}
 	if !failed.MetricsUnavailable {
 		t.Fatal("a failed sweep does not read as unavailable")
+	}
+}
+
+// TestOverviewSeparatesNoReadings pins InstanceNoReadings/InstanceCounted:
+// a silent instance route the sweep was never told how to sample (no
+// Provisioned, Unit or Backing) is honest ignorance, not an outage, and
+// must not count against the Running tile's denominator.
+func TestOverviewSeparatesNoReadings(t *testing.T) {
+	view := &AppView{Routes: []RouteView{
+		{Host: "a.x", Kind: "instance", Account: "acct1", Provisioned: true}, // reporting
+		{Host: "b.x", Kind: "instance", Account: "acct1", Provisioned: true}, // silent, expected
+		{Host: "c.x", Kind: "instance", Account: "acct1"},                    // silent, bespoke-unstamped
+		{Host: "d.x", Kind: "instance", Account: "acct1", Hibernate: true},   // asleep
+	}, Domains: []DomainView{{}, {}, {}, {}}}
+	metrics := []InstanceMetrics{{Host: "a.x", Box: "box1"}}
+	st := assembleOverview(view, "acct1", metrics, nil)
+	if st.InstanceExpected != 4 || st.InstanceReporting != 1 || st.InstanceAsleep != 1 ||
+		st.InstanceNoReadings != 1 || st.InstanceCounted != 3 {
+		t.Fatalf("counts: %+v", st)
+	}
+}
+
+// TestVerdictIgnoresNoReadings pins that healthVerdict's shortfall case
+// compares against InstanceCounted, not InstanceExpected — a no-readings
+// row must not trip "attention" (the 2026-08-10 tito false alarm).
+func TestVerdictIgnoresNoReadings(t *testing.T) {
+	// 1 reporting + 1 asleep + 1 no-readings out of 3 counted... construct an
+	// OverviewStats where Reporting+Asleep == InstanceCounted and assert the
+	// verdict is NOT "attention" on account of the no-readings row.
+	st := OverviewStats{HasStable: true, InstanceExpected: 3, InstanceCounted: 2,
+		InstanceReporting: 1, InstanceAsleep: 1, InstanceNoReadings: 1}
+	if v, _ := healthVerdict(st); v != "ok" {
+		t.Fatalf("no-readings rows must not trip the verdict: %s", v)
 	}
 }
 
@@ -298,23 +333,53 @@ func TestInstanceRowHealthWord(t *testing.T) {
 		kind, status string
 		hibernate    bool
 		reporting    bool
+		expect       bool
 		want         string
 	}{
-		{"instance", "ready", false, true, "Running"},
-		{"instance", "ready", true, false, "Asleep"},
-		{"instance", "ready", false, false, "Not responding"},
-		{"instance", "starting", false, false, "Setting up"},
-		{"instance", "pending", false, false, "Setting up"},
-		{"instance", "creating", false, false, "Setting up"},
-		{"instance", "issuing", false, false, "Setting up"},
-		{"instance", "failed", false, false, "Failed"},
-		{"static", "ready", false, false, "Serving"},
-		{"service", "ready", false, false, "Serving"},
+		{"instance", "ready", false, true, true, "Running"},
+		{"instance", "ready", true, false, true, "Asleep"},
+		{"instance", "ready", false, false, true, "Not responding"},
+		{"instance", "starting", false, false, true, "Setting up"},
+		{"instance", "pending", false, false, true, "Setting up"},
+		{"instance", "creating", false, false, true, "Setting up"},
+		{"instance", "issuing", false, false, true, "Setting up"},
+		{"instance", "failed", false, false, true, "Failed"},
+		{"static", "ready", false, false, true, "Serving"},
+		{"service", "ready", false, false, true, "Serving"},
+		// silent + expected to report stays the red word
+		{kind: "instance", status: "ready", hibernate: false, reporting: false, expect: true, want: "Not responding"},
+		// silent + nobody could sample it = honest ignorance, not an outage
+		{kind: "instance", status: "ready", hibernate: false, reporting: false, expect: false, want: "No readings"},
+		// hibernation still wins over both
+		{kind: "instance", status: "ready", hibernate: true, reporting: false, expect: false, want: "Asleep"},
 	}
 	for _, c := range cases {
-		got := healthWord(c.kind, c.status, c.hibernate, c.reporting)
+		got := healthWord(c.kind, c.status, c.hibernate, c.reporting, c.expect)
 		if got != c.want {
-			t.Errorf("healthWord(%q,%q,hib=%v,rep=%v) = %q, want %q", c.kind, c.status, c.hibernate, c.reporting, got, c.want)
+			t.Errorf("healthWord(%q,%q,hib=%v,rep=%v,expect=%v) = %q, want %q", c.kind, c.status, c.hibernate, c.reporting, c.expect, got, c.want)
+		}
+	}
+}
+
+// expectsReadings is the one rule for whether silence from a route's process
+// means something: the platform runs the process (provisioned, or a
+// carlos-app@ tenant) or a stamped unit tells the sweep where to look.
+// Anything else — a manually-added route whose process some bespoke,
+// unstamped unit owns — is honest ignorance, not an outage.
+func TestExpectsReadings(t *testing.T) {
+	cases := []struct {
+		provisioned   bool
+		unit, backing string
+		want          bool
+	}{
+		{true, "", "", true},                    // instances-API-minted: activator-run
+		{false, "titogo@x.service", "", true},   // stamped: the sweep samples it
+		{false, "", registry.BackingUnit, true}, // carlos-app@ tenant
+		{false, "", "", false},                  // manual exec-shaped row: can't tell
+	}
+	for _, c := range cases {
+		if got := expectsReadings(c.provisioned, c.unit, c.backing); got != c.want {
+			t.Fatalf("expectsReadings(%v,%q,%q) = %v", c.provisioned, c.unit, c.backing, got)
 		}
 	}
 }
@@ -412,8 +477,13 @@ func TestOverviewDrawsTheFlow(t *testing.T) {
 	if !strings.Contains(body, `<a href="https://kass.carlosapp.dev">kass.carlosapp.dev</a>`) {
 		t.Fatalf("the flow does not show the app's address as a link:\n%s", body)
 	}
-	if !strings.Contains(body, `class="flow-addr flow-tone-bad"`) {
-		t.Fatalf("the fixture's silent host should be toned as needing attention:\n%s", body)
+	// The fixture's silent host carries no Backing/Unit/Provisioned — a
+	// manually-added-shaped route the sweep was never told how to sample —
+	// so its silence is honest ignorance ("No readings"/idle), not an
+	// outage ("Not responding"/bad); TestFlowTonesAddressHealth in
+	// flow_test.go pins the "Not responding" -> bad mapping directly.
+	if !strings.Contains(body, `class="flow-addr flow-tone-idle"`) {
+		t.Fatalf("the fixture's silent, unstamped host should be toned idle (honest ignorance):\n%s", body)
 	}
 	// The fixture ships v2 but only has v1 live, so nothing has travelled the
 	// whole path: no step may claim it has.
@@ -443,6 +513,19 @@ func TestOverviewInstancesPageRendersTable(t *testing.T) {
 	}
 }
 
+func TestInstancesPageFilters(t *testing.T) {
+	fx := newConsoleFixture(t)
+	c := signInPaul(t, fx)
+	status, _, body := get(t, c, fx.u("/apps/kass/instances?q=zzz-no-such-host"))
+	if status != http.StatusOK || !strings.Contains(body, "No addresses match.") {
+		t.Fatalf("filtered-empty state missing (%d):\n%s", status, body)
+	}
+	status, _, body = get(t, c, fx.u("/apps/kass/instances?health=running"))
+	if status != http.StatusOK {
+		t.Fatalf("health filter = %d", status)
+	}
+}
+
 func TestOverviewVerdict(t *testing.T) {
 	cases := []struct {
 		name    string
@@ -450,10 +533,10 @@ func TestOverviewVerdict(t *testing.T) {
 		verdict string
 		label   string
 	}{
-		{"all good", OverviewStats{HasStable: true, InstanceExpected: 2, InstanceReporting: 2}, "ok", "All good"},
-		{"asleep counts as accounted for", OverviewStats{HasStable: true, InstanceExpected: 2, InstanceReporting: 1, InstanceAsleep: 1}, "ok", "All good"},
-		{"silent instance", OverviewStats{HasStable: true, InstanceExpected: 2, InstanceReporting: 1}, "attention", "Needs attention"},
-		{"domain attention", OverviewStats{HasStable: true, InstanceExpected: 1, InstanceReporting: 1, DomainAttention: 1}, "attention", "Needs attention"},
+		{"all good", OverviewStats{HasStable: true, InstanceExpected: 2, InstanceCounted: 2, InstanceReporting: 2}, "ok", "All good"},
+		{"asleep counts as accounted for", OverviewStats{HasStable: true, InstanceExpected: 2, InstanceCounted: 2, InstanceReporting: 1, InstanceAsleep: 1}, "ok", "All good"},
+		{"silent instance", OverviewStats{HasStable: true, InstanceExpected: 2, InstanceCounted: 2, InstanceReporting: 1}, "attention", "Needs attention"},
+		{"domain attention", OverviewStats{HasStable: true, InstanceExpected: 1, InstanceCounted: 1, InstanceReporting: 1, DomainAttention: 1}, "attention", "Needs attention"},
 		{"not deployed", OverviewStats{}, "notdeployed", "Not deployed yet"},
 		{"unreadable stable pointer", OverviewStats{LiveErr: "boom"}, "unknown", "Can't tell right now"},
 		{"sweep failed with instances expected", OverviewStats{HasStable: true, InstanceExpected: 1, MetricsUnavailable: true}, "unknown", "Can't tell right now"},
@@ -479,5 +562,40 @@ func TestOverviewExpectedCountsInstanceKindOnly(t *testing.T) {
 	}
 	if st.Verdict == "" || st.VerdictLabel == "" {
 		t.Error("assembleOverview must fill Verdict and VerdictLabel")
+	}
+}
+
+// TestAppPageShowsPartialMismatchNotFullAlarm guards the boundary
+// AllMismatched exists to draw: when only SOME of an app's routes disagree
+// with the viewed account, the page must name the disagreeing route(s), not
+// claim the whole app is not deploying — the false alarm task 4 was written
+// to retire (2026-08-10 tito incident, see the MismatchedRoute doc comment).
+func TestAppPageShowsPartialMismatchNotFullAlarm(t *testing.T) {
+	fx := newConsoleFixture(t)
+	c := signInPaul(t, fx)
+
+	reg, err := registry.Open(fx.regPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	moved := testAccountID()
+	sqid := accountSqid(moved)
+	if err := fx.st.CreateAccount(moved, sqid, "Kass", "paul@keymail.dev", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	// Only ONE of kass's two fixture routes moves (kass.carlosapp.dev);
+	// docs.kass.carlosapp.dev stays on ops — a partial mismatch, not a full
+	// one.
+	if err := reg.SetAccount("kass.carlosapp.dev", sqid); err != nil {
+		t.Fatal(err)
+	}
+	reg.Close()
+
+	_, _, body := get(t, c, fx.u("/apps/kass"))
+	if strings.Contains(body, "This app is not deploying") {
+		t.Errorf("a partial mismatch must not render the full-alarm copy:\n%s", body)
+	}
+	if !strings.Contains(body, "kass.carlosapp.dev") || !strings.Contains(body, "(reads <code>"+sqid+"</code>)") {
+		t.Errorf("the partial-mismatch banner does not name the disagreeing route and its account:\n%s", body)
 	}
 }

@@ -697,16 +697,19 @@ func (m InstanceMetrics) Reporting() bool { return m.Box != "" }
 
 // OwnerAppMetrics filters the cached 48h sweep down to EXACTLY the given
 // hosts' own per-instance readings — carlos-app@<host>.service for a
-// unit-backed tenant, carlos-exec@<host> for an exec-backed one. It returns
-// unit-level rows only — no host totals, no other units, no alert data. The
-// allowlist is the hosts slice the caller derived from the app's OWN routes;
-// nothing else can enter the view.
+// unit-backed tenant, carlos-exec@<host> for an exec-backed one, or the
+// operator-stamped bespoke unit named in unitByHost[host] (registry
+// Route.Unit, #110) when the caller supplies one. It returns unit-level
+// rows only — no host totals, no other units, no alert data. The allowlist
+// is the hosts slice the caller derived from the app's OWN routes, plus
+// unitByHost entries drawn from those same routes; nothing else can enter
+// the view.
 //
 // Every allowlisted host gets exactly one row, in host order, whether or not
 // the sweep saw it: a host with no unit data is an UNKNOWN row (nil
 // readings, Reporting false), never zeros and never silently dropped — an
 // owner whose instance is asleep must still see it listed.
-func (s *Server) OwnerAppMetrics(ctx context.Context, hosts []string) ([]InstanceMetrics, error) {
+func (s *Server) OwnerAppMetrics(ctx context.Context, hosts []string, unitByHost map[string]string) ([]InstanceMetrics, error) {
 	// The allowlist, keyed by the unit names each host can legally match.
 	// Matching is exact-string on this map: a unit the caller did not ask
 	// for cannot be reached by any path below.
@@ -722,6 +725,14 @@ func (s *Server) OwnerAppMetrics(ctx context.Context, hosts []string) ([]Instanc
 		// rule below picks deterministically, no special case.
 		want[activator.UnitName(h)] = h
 		want[activator.ExecName(h)] = h
+		// The third legal key: an operator-stamped bespoke unit (registry
+		// Route.Unit, #110). Opt-in per host — the caller maps host →
+		// stamped unit from the route rows it already holds; an empty map
+		// costs nothing and matches nothing new. (A nil map indexes fine
+		// in Go — no guard needed.)
+		if u := unitByHost[h]; u != "" {
+			want[u] = h
+		}
 	}
 	if len(want) == 0 {
 		return nil, nil

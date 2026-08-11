@@ -116,6 +116,7 @@ import (
 	"os/exec"
 	"path"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -274,7 +275,9 @@ func RunAgent(args []string) {
 	go domainsLoop(reg, peekAcmeCache(args))
 	go instancesLoop(reg)
 	go retentionLoop(reg)
-	go metricsLoop(cgm.Root())
+	// The sweep reads the registry only through this closure — the stamped
+	// bespoke units to sample beside the carlos- ones, re-read each tick.
+	go metricsLoop(cgm.Root(), func() []string { return stampedUnitNames(reg) })
 	go configSyncLoop(reg, svc, dd)
 	go configGenLoop(reg, svc, dd)
 	go socketAdvisoryLoop(reg, svc)
@@ -1479,6 +1482,39 @@ func retentionLoop(reg *registry.Registry) {
 			log.Printf("agent: retention pass: %v", err)
 		}
 	}
+}
+
+// stampedUnitNames is the metrics sweep's one registry read: every distinct
+// bespoke unit stamped on a route (Route.Unit, the #110 column — an
+// operator's console.service, tito's titogo-canary@<tenant>.service), which
+// the box's cgroup walk cannot discover by name convention.
+//
+// Called once per 60s tick from metricsLoop's probe, so it is deliberately a
+// plain List + filter with no cache: the registry is a local SQLite file, one
+// read a minute is nothing next to the pass loops already reading it, and a
+// cache would be one more thing to invalidate when an operator stamps a unit.
+//
+// A read failure returns nil — this tick's stamped units are lost, the sweep
+// and the agent are not. The names are returned sorted so the slice handed
+// down each tick is stable (nothing below depends on the order; a stable one
+// just makes a log or a test diff mean something).
+func stampedUnitNames(reg *registry.Registry) []string {
+	routes, err := reg.List()
+	if err != nil {
+		log.Printf("agent: metrics: read stamped units: %v", err)
+		return nil
+	}
+	seen := make(map[string]bool, len(routes))
+	var out []string
+	for _, rt := range routes {
+		if rt.Unit == "" || seen[rt.Unit] {
+			continue
+		}
+		seen[rt.Unit] = true
+		out = append(out, rt.Unit)
+	}
+	sort.Strings(out)
+	return out
 }
 
 // resolveStatusBucket applies the status/deployment bucket defaulting

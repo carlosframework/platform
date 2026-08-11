@@ -108,7 +108,7 @@ func (s *Server) assembleSettings(ctx context.Context, p *page, acct *Account) *
 		sv.CanRename = true
 	}
 	sv.Store = s.storeCard(ctx, acct, p.AppName)
-	if ra := p.Detail.RouteAccount; ra != "" {
+	if ra := p.Detail.RouteAccount; ra != "" && p.Detail.AllMismatched {
 		sv.MismatchTarget = ra
 		if target, err := s.store.AccountBySqid(ra); err == nil && target != nil {
 			sv.TargetKnown = true
@@ -574,9 +574,21 @@ func (s *Server) handleAppMoveAccount(w http.ResponseWriter, r *http.Request) {
 		s.setFlash(w, kind, msg)
 		http.Redirect(w, r, "/a/"+url.PathEscape(acct.Sqid)+"/apps/"+url.PathEscape(app)+"/settings", http.StatusSeeOther)
 	}
-	target, err := s.routeAccountFor(app)
+	target, agreed, err := s.routeAccountFor(app)
 	if err != nil {
 		back("err", "Could not read the routes — nothing was moved. Try again.")
+		return
+	}
+	// The action-time equivalent of the card's AllMismatched gate. The card is
+	// only offered when EVERY non-platform route disagrees with this account,
+	// but a direct POST — or a tab opened before the routes changed — reaches
+	// here regardless, and target is only the FIRST route's account. Under a
+	// partial mismatch that first route can be the minority: confirming would
+	// then move the whole record to where a minority of hosts deploy from,
+	// turning a partial disagreement into a total one the other way. Refuse
+	// before the card is rendered and before anything is written.
+	if !agreed {
+		back("err", "This app's routes disagree among themselves — nothing was moved; fix the routes first.")
 		return
 	}
 	if target == "" || target == acct.Sqid {
@@ -644,22 +656,45 @@ func moveAdvice(err error, destName string) string {
 	return "Try again."
 }
 
-// routeAccountFor reads what the ROUTES say the app's account is — the same
-// rule Assemble applies (first non-platform route's stamped account), read
-// fresh at action time so the move never trusts a stale page.
-func (s *Server) routeAccountFor(app string) (string, error) {
+// routeAccountFor reads what the ROUTES say the app's account is, and whether
+// they say it with one voice: the first non-platform route's stamped account,
+// plus agreed=false the moment any other non-platform route names a different
+// one. Both are read fresh at action time, so the move never trusts a stale
+// page.
+//
+// The Settings card only offers the move when AllMismatched (assembleSettings),
+// and under AllMismatched every non-platform route disagrees with the viewed
+// account — so the first route is provably also the first MISMATCHED one, and
+// the target here is the same account Assemble's mismatchedByApp[app][0].Account
+// is. But a target alone cannot police the door: outside that gate the first
+// route may be the ONLY one disagreeing, and moving to it would re-home the
+// record away from where most of the app's hosts actually deploy from. agreed
+// is what the handler refuses on — an app whose routes contradict each other
+// has no single account to move to, and the routes are the repair, not the
+// record. An app with no non-platform routes at all agrees vacuously (target
+// ""), which the handler's own nothing-to-move refusal then catches.
+func (s *Server) routeAccountFor(app string) (target string, agreed bool, err error) {
 	reg, err := openRegistry(s.cfg.Registry)
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
 	routes, err := reg.List()
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
+	var seen bool
 	for _, rt := range routes {
-		if rt.App == app && !rt.Platform {
-			return release.RouteAccount(rt), nil
+		if rt.App != app || rt.Platform {
+			continue
+		}
+		acct := release.RouteAccount(rt)
+		if !seen {
+			target, seen = acct, true
+			continue
+		}
+		if acct != target {
+			return target, false, nil
 		}
 	}
-	return "", nil
+	return target, true, nil
 }

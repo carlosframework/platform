@@ -28,6 +28,8 @@
   <p class="flow-version">{{if .Version}}<code>{{.Version}}</code>{{else}}nothing{{end}}</p>
   {{if .Hold}}<p class="flow-note">{{if .FastTrack}}delay skipped{{else}}waits {{.Hold}} here{{end}}</p>{{end}}
   {{if .Err}}<p class="flow-note error">{{.Err}}</p>{{end}}
+  {{if .RolledUp}}
+  <p class="flow-note">{{.Total}} addresses{{if .Attention}} · <span class="error">{{.Attention}} need{{if eq .Attention 1}}s{{end}} attention</span>{{end}}</p>
   {{if .Addresses}}
   <ul class="flow-addrs">
     {{range .Addresses}}
@@ -38,5 +40,16 @@
     {{end}}
   </ul>
   {{end}}
+  <p class="flow-note"><a href="{{.MoreURL}}">{{if .Hidden}}+{{.Hidden}} more · {{end}}all addresses</a></p>
+  {{else}}{{if .Addresses}}
+  <ul class="flow-addrs">
+    {{range .Addresses}}
+    <li class="flow-addr flow-tone-{{.Tone}}">
+      <a href="https://{{.Host}}">{{.Host}}</a>
+      <span class="flow-health">{{if eq .Tone "bad"}}{{icon "triangle-alert"}}{{end}}{{.Health}}</span>
+    </li>
+    {{end}}
+  </ul>
+  {{end}}{{end}}
 </li>
 {{end}}
