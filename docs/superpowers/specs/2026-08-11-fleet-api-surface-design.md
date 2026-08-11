@@ -1,9 +1,13 @@
 # Fleet API Surface: the deployment bucket behind the edge (issue #73)
 
 **Date:** 2026-08-11
-**Status:** Draft — designed autonomously in the unattended fleets session;
-Paul pre-approved the direction in issue #73 (2026-08-07: "don't paper over
-it with a bucket policy — abstract the bucket behind the carlos API").
+**Status:** All six implementation tasks built on branch `worktree-fleet-api`
+(edge store door, `internal/fleetapi` client, host env-driven store
+selection + F6 retention skip, this doc + BYO page + region-pi.md +
+region-remote-host module updates) — pending merge to `main` and the edge
+roll; designed autonomously in the unattended fleets session, Paul
+pre-approved the direction in issue #73 (2026-08-07: "don't paper over it
+with a bucket policy — abstract the bucket behind the carlos API").
 **Depends on:** customer fleets v1+v2 (merged, main 00c3344); the tunnel
 dynamic-auth table (edge/tunnel.go).
 **Closes:** #73. **Unblocks:** untrusted-customer fleets, the Amadan

@@ -17,17 +17,20 @@ Preconditions). Not a data migration: there is no data to migrate.
 ## Preconditions (must be true before Step 1)
 
 - [ ] **#73 (fleet API surface) merged and deployed to Carloku's flagship
-      edge.** *Not true at time of writing* — branch `worktree-fleet-api` has
-      the design (`docs/superpowers/specs/2026-08-11-fleet-api-surface-design.md`)
-      and the first edge piece (`VerifyDynamic`, `2c9f697`/`b2b0867`), but the
+      edge.** *Built on branch `worktree-fleet-api`, pending merge + edge
+      roll* — the design
+      (`docs/superpowers/specs/2026-08-11-fleet-api-surface-design.md`), the
       store door (`/store/o/<key>` etc.), the `internal/fleetapi` client, and
-      the env-driven store selection in `openDeployStore` aren't built yet.
-      Without it a fleet box still needs RW on Carloku's platform deployment
-      bucket to run — unacceptable for boxes in Tito's own AWS account.
+      the env-driven store selection in `openDeployStore` are all built and
+      tested on that branch, but nothing has merged to `main` or shipped to
+      Carloku's edge yet. Without a deployed edge a fleet box still needs RW
+      on Carloku's platform deployment bucket to run — unacceptable for
+      boxes in Tito's own AWS account.
 - [ ] **`region-remote-host`'s `deployment_bucket_arn` is optional.** Also
-      #73 rollout item 4 — today the variable is required, no default
-      (`infra/modules/region-remote-host/variables.tf`). Eleven's tofu root
-      must be able to omit the grant.
+      built on branch `worktree-fleet-api` (`infra/modules/region-remote-host/
+      variables.tf` now defaults it to `""`, IAM statement emitted only when
+      set) but not yet merged. Eleven's tofu root must be able to omit the
+      grant, which requires that branch's module on `main`.
 - [ ] **Eleven's account exists on Carloku**, passkey-reachable, apps already
       created under it (`carlos accounts create -name eleven -owner
       <address>`, then the normal `apps create` flow) — currently unplaced,
