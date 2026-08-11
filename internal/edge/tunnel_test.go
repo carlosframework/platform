@@ -233,6 +233,36 @@ func TestVerifyDynamic(t *testing.T) {
 	}
 }
 
+// TestVerifyDynamicRefusesSlashlessNameInDynamicAuth is the one case only the
+// "/" gate can refuse, and so the only test that actually pins it: the name is
+// PRESENT in dynamicAuth under a hash that matches the presented token, so
+// every other check in VerifyDynamic passes. Delete the gate and this test
+// fails; the table above would not, because "hq" simply misses that map.
+//
+// It makes the doc comment's claim real: no slash-less name authenticates
+// here, whatever dynamicAuth holds. Production never writes such a key
+// (FleetChannelAuth emits "<fleet>/<label>" only) — the point is that a future
+// writer that did could not silently turn a static channel name, or a name
+// with no fleet at all, into a fleet-authenticated one.
+func TestVerifyDynamicRefusesSlashlessNameInDynamicAuth(t *testing.T) {
+	hub := NewTunnelHub("tunnel.test", map[string]string{"hq": "sekrit"})
+	hub.SetDynamicAuth(map[string]string{
+		"hq":      sha256Hex("sekrit"), // a static channel name, hash-correct
+		"/box-a":  sha256Hex("tok"),    // empty fleet segment, hash-correct
+		"noslash": sha256Hex("tok"),
+	})
+	for _, tc := range []struct{ desc, name, token string }{
+		{"static name, hash-correct, present in dynamicAuth", "hq", "sekrit"},
+		{"empty fleet segment", "/box-a", "tok"},
+		{"bare name with no separator", "noslash", "tok"},
+	} {
+		if fleet, ok := hub.VerifyDynamic(tc.name, tc.token); ok || fleet != "" {
+			t.Errorf("%s: VerifyDynamic(%q, %q) = (%q, %v), want (\"\", false)",
+				tc.desc, tc.name, tc.token, fleet, ok)
+		}
+	}
+}
+
 // TestCloseChannelClosesAndRemovesLiveConn: CloseChannel is the detach/rotate
 // primitive — force-close a live conn and drop it from the map. No real h2
 // handshake needed: CloseChannel only ever touches .raw.

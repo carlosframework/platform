@@ -254,7 +254,12 @@ func (h *TunnelHub) pingLoop(name string, cc *http2.ClientConn, raw net.Conn, dy
 // The "/" requirement is a gate, not a parse convenience: static channel names
 // are ValidTunnelName-checked and never contain "/", so refusing slash-less
 // names here means a static client's plaintext token can never be admitted by
-// this path, whatever h.clients (or a hand-built dynamicAuth) holds. The
+// this path, whatever h.clients (or a hand-built dynamicAuth) holds. An empty
+// fleet segment ("/box-a") is refused for the same reason: it would otherwise
+// authenticate into fleet "", a name no real fleet has, and every ownership
+// check downstream compares against the fleet this returns.
+//
+// The
 // presented token is never compared in the clear — only its sha256 hex is,
 // against the stored hash — so a leaked dump of this table yields no usable
 // bearer token, and the compare is constant-time so a wrong token leaks no
