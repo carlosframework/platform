@@ -1582,14 +1582,18 @@ func (s *Server) appPage(w http.ResponseWriter, r *http.Request, tab string) (pa
 func (s *Server) appResourceMetrics(ctx context.Context, view *AppView, acct *Account) []InstanceMetrics {
 	hosts := make([]string, 0, len(view.Routes))
 	hib := make(map[string]bool, len(view.Routes))
+	unitByHost := make(map[string]string, len(view.Routes))
 	for _, rt := range view.Routes {
 		if rt.Account != acct.Sqid {
 			continue
 		}
 		hosts = append(hosts, rt.Host)
 		hib[rt.Host] = rt.Hibernate
+		if rt.Unit != "" {
+			unitByHost[rt.Host] = rt.Unit
+		}
 	}
-	am, err := s.OwnerAppMetrics(ctx, hosts)
+	am, err := s.OwnerAppMetrics(ctx, hosts, unitByHost)
 	if err != nil {
 		log.Printf("console: app metrics %s: %v", view.App, err)
 		return nil
