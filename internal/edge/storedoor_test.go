@@ -63,7 +63,7 @@ func aclAllows(key string, op aclOp) bool {
 	if op == opRead {
 		return aclRead(testSqid, testFleet, k)
 	}
-	return aclWrite(testFleet, k)
+	return aclWrite(testSqid, testFleet, k)
 }
 
 func TestStoreDoorACLMatrix(t *testing.T) {
@@ -101,6 +101,28 @@ func TestStoreDoorACLMatrix(t *testing.T) {
 		{"apps/ab12/web/restart-gen.json", opRead, true, "own restart generation"},
 		{"apps/ab12/web/channels/stable.json", opWrite, false, "a box never promotes"},
 		{"apps/ab12/web/releases/v1.2.3/app.tar.gz", opDelete, false, "retention is not a box's job (F6)"},
+
+		// --- own account's app LOGS: the second (and only other) write scope ---
+		// applog.ChunkKey's shape, which is what logshipLoop PUTs and what its
+		// hourly prune DELETEs. The rows below the allows are the regression
+		// pins that keep this from becoming a blanket apps/<sqid>/** grant.
+		{"apps/ab12/web/logs/box-a/2026081108/0000000000000001-42.jsonl.gz", opWrite, true, "own app's log chunk"},
+		{"apps/ab12/web/logs/box-a/2026081108/0000000000000001-42.jsonl.gz", opDelete, true, "logship prunes its own subtree hourly"},
+		{"apps/ab12/web/logs/box-a/2026081108/0000000000000001-42.jsonl.gz", opRead, true, "reads already covered by the app estate"},
+		{"apps/zz99/web/logs/box-a/2026081108/x.jsonl.gz", opWrite, false, "another account's app logs"},
+		{"apps/zz99/web/logs/box-a/2026081108/x.jsonl.gz", opDelete, false, "nor delete them"},
+		{"apps/ab12x/web/logs/box-a/x.jsonl.gz", opWrite, false, "sqid prefix must not match a longer sqid"},
+		{"apps/ab12/web/instances/h.example.json", opWrite, false, "REGRESSION: the logs grant must not mint instance records"},
+		{"apps/ab12/web/config/production.json", opWrite, false, "REGRESSION: nor rewrite config"},
+		{"apps/ab12/web/restart-gen.json", opWrite, false, "REGRESSION: nor request its own restarts"},
+		{"apps/ab12/web/releases/v1.2.3/manifest.json", opWrite, false, "REGRESSION: nor publish a release"},
+		{"apps/ab12/logs/box-a/x.jsonl.gz", opWrite, false, "logs must sit under an app segment, not the account root"},
+		{"apps/ab12/web/logs", opWrite, false, "the logs prefix itself is not an object"},
+		{"apps/ab12/web/logs/", opWrite, false, "nor is the bare prefix with a slash"},
+		{"apps/ab12/web/channels/logs/stable.json", opWrite, false, "\"logs\" deeper in the key grants nothing"},
+		{"apps/ab12/weblogs/box-a/x.jsonl.gz", opWrite, false, "the segment is logs/, not a suffix of the app name"},
+		{"apps/ab12/web/logs/../../zz99/web/logs/x.jsonl.gz", opWrite, false, "traversal out of the logs subtree"},
+		{"apps/ab12/web/logs/../channels/stable.json", opWrite, false, "traversal out of logs into channels"},
 
 		// --- other tenants ---
 		{"apps/zz99/web/channels/stable.json", opRead, false, "another account's app"},

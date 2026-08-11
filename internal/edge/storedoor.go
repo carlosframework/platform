@@ -165,7 +165,7 @@ func (d *storeDoor) serveObject(w http.ResponseWriter, r *http.Request, sqid, fl
 		w.Header().Set("Content-Length", strconv.Itoa(len(body)))
 		w.Write(body)
 	case http.MethodPut:
-		if !aclWrite(fleet, key) {
+		if !aclWrite(sqid, fleet, key) {
 			http.NotFound(w, r)
 			return
 		}
@@ -204,7 +204,7 @@ func (d *storeDoor) serveObject(w http.ResponseWriter, r *http.Request, sqid, fl
 		}
 		w.WriteHeader(http.StatusOK)
 	case http.MethodDelete:
-		if !aclWrite(fleet, key) {
+		if !aclWrite(sqid, fleet, key) {
 			http.NotFound(w, r)
 			return
 		}
@@ -404,16 +404,62 @@ func aclDir(sqid, fleet, dir string) bool {
 		strings.HasPrefix(dir, "fleets/"+fleet+"/")
 }
 
-// aclWrite is the write half of F3 — and DELETE's half too, which is why it
-// takes no sqid: a box may touch its own fleet corner and nothing else. In
-// particular it can never delete a release artifact, which is the tamper
-// surface the whole spec exists to close (F6: retention does not arm on a
-// fleet box either).
-func aclWrite(fleet, key string) bool {
+// aclWrite is the write half of F3 — and DELETE's half too. Two scopes, and
+// only two:
+//
+//	fleets/<fleet>/**                  its own corner
+//	apps/<sqid>/<app>/logs/**          its own account's app logs (applog.Prefix)
+//
+// It can never write a release artifact, a channel pointer, or an instance
+// record, which is the tamper surface the whole spec exists to close (F6:
+// retention does not arm on a fleet box either).
+//
+// The logs scope is SEGMENT-EXACT on purpose, and the exactness is the
+// security property: the grant is apps/<sqid>/<ONE app segment>/logs/**, never
+// apps/<sqid>/** and never a "logs/ appears somewhere in the key" test. A
+// blanket own-account write would let a box pin its own channels/*.json (self
+// -promoting any build it likes) or mint instances/*.json records
+// (self-authorizing routes) — precisely the writes this door exists to
+// prevent. Log chunks are the one thing a box legitimately produces about its
+// own tenant's apps (applog.ChunkKey), and they are write-once objects under a
+// per-box subtree.
+//
+// HONEST LIMIT: the <box> segment inside that subtree is an unverifiable
+// pseudonym (status.Label of a machine id the box chose), so one box of an
+// account can in principle delete a same-account sibling box's chunks. The
+// blast radius is inside a single account's own logs — no other tenant, no
+// release data — and pruning its own subtree is exactly what logship must do
+// every hour; verifying the segment would need a per-box identity the door
+// does not have today.
+func aclWrite(sqid, fleet, key string) bool {
 	if fleet == "" {
 		return false
 	}
-	return strings.HasPrefix(key, "fleets/"+fleet+"/")
+	if strings.HasPrefix(key, "fleets/"+fleet+"/") {
+		return true
+	}
+	return aclWriteAppLogs(sqid, key)
+}
+
+// aclWriteAppLogs implements aclWrite's second scope: exactly
+// apps/<sqid>/<app>/logs/<something>, with <app> a single non-empty segment
+// and at least one key component below logs/. Anything else — a shorter key,
+// a second path shape, "logs" as the app segment — is refused, so the grant
+// can never be widened by a key that merely contains the word.
+func aclWriteAppLogs(sqid, key string) bool {
+	if sqid == "" {
+		return false
+	}
+	rest, ok := strings.CutPrefix(key, "apps/"+sqid+"/")
+	if !ok {
+		return false
+	}
+	app, tail, ok := strings.Cut(rest, "/")
+	if !ok || app == "" {
+		return false
+	}
+	below, ok := strings.CutPrefix(tail, "logs/")
+	return ok && below != ""
 }
 
 // aclListScope maps a requested listing prefix onto the prefix the door will

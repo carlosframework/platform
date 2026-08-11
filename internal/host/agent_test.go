@@ -1472,6 +1472,72 @@ func TestOpenStatusStoreSelection(t *testing.T) {
 	})
 }
 
+// TestResolveStatusPrefixDefaultsOnTheDoorBranch pins the fix for a fleet box
+// that would otherwise 404 forever: through the door, the write ACL admits
+// only fleets/<own fleet>/**, so a door-backed box with an EMPTY
+// CARLOS_STATUS_PREFIX must rebase itself rather than write at the shared
+// platform root. Bucket-backed boxes keep today's semantics exactly — an
+// empty prefix there IS the correct shared root.
+func TestResolveStatusPrefixDefaultsOnTheDoorBranch(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		env  map[string]string
+		want string
+	}{
+		{"platform box, no prefix", map[string]string{"CARLOS_STATUS_BUCKET": "b"}, ""},
+		{"platform box, explicit prefix", map[string]string{"CARLOS_STATUS_BUCKET": "b", "CARLOS_STATUS_PREFIX": "x/"}, "x/"},
+		{"bucket-backed fleet box keeps its own setting", map[string]string{
+			"CARLOS_FLEET": "pi", "CARLOS_FLEET_BOX": "pi-box",
+			"CARLOS_STATUS_BUCKET": "b", "CARLOS_STATUS_PREFIX": "fleets/pi/",
+		}, "fleets/pi/"},
+		{"bucket-backed fleet box with no prefix is left alone", map[string]string{
+			"CARLOS_FLEET": "pi", "CARLOS_FLEET_BOX": "pi-box", "CARLOS_STATUS_BUCKET": "b",
+		}, ""},
+		{"door-backed fleet box defaults", map[string]string{
+			"CARLOS_FLEET": "pi", "CARLOS_FLEET_BOX": "pi-box",
+			"CARLOS_TUNNEL_URL": "https://t.example.com", "CARLOS_TUNNEL_TOKEN": "tok",
+		}, "fleets/pi/"},
+		{"door-backed fleet box with an explicit prefix keeps it", map[string]string{
+			"CARLOS_FLEET": "pi", "CARLOS_FLEET_BOX": "pi-box",
+			"CARLOS_TUNNEL_URL": "https://t.example.com", "CARLOS_TUNNEL_TOKEN": "tok",
+			"CARLOS_STATUS_PREFIX": "custom/",
+		}, "custom/"},
+		{"no fleet, no bucket", map[string]string{}, ""},
+	} {
+		if got := resolveStatusPrefix(envFunc(c.env)); got != c.want {
+			t.Errorf("%s: resolveStatusPrefix = %q, want %q", c.name, got, c.want)
+		}
+	}
+}
+
+// TestDoorBackedStatusWriteLandsInTheFleetCorner is the behavior half: the two
+// lines statusLoop and metricsLoop actually run (openStatusStore +
+// NewPrefixStore over resolveStatusPrefix) must put a heartbeat at
+// fleets/<fleet>/status/boxes/..., the one place the door will accept it and
+// the exact layout the console's fleet page reads.
+func TestDoorBackedStatusWriteLandsInTheFleetCorner(t *testing.T) {
+	ctx := context.Background()
+	door := newDoorFake(t)
+	env := envFunc(fleetDoorEnv(door.url)) // no bucket, no CARLOS_STATUS_PREFIX
+
+	raw, _, err := openStatusStore(ctx, env)
+	if err != nil {
+		t.Fatalf("openStatusStore: %v", err)
+	}
+	store := release.NewPrefixStore(raw, resolveStatusPrefix(env))
+	// The door fake 404s anything but the serial, so the Put errors — the
+	// assertion is the KEY that went on the wire, not the response.
+	_, _ = store.Put(ctx, "status/boxes/pi-box.json", []byte("{}"), "")
+
+	hits := door.seen()
+	if len(hits) != 1 {
+		t.Fatalf("door saw %d requests, want 1: %+v", len(hits), hits)
+	}
+	if want := "/store/o/fleets/pi/status/boxes/pi-box.json"; hits[0].Path != want {
+		t.Fatalf("door path = %q, want %q — an unrebased key is outside the door's write ACL and 404s forever", hits[0].Path, want)
+	}
+}
+
 // TestRetentionLoopIsAPlatformBoxJob pins spec F6. A customer's box pruning
 // the PLATFORM's releases was wrong under direct S3 and is refused outright
 // through the door (its write ACL scopes a fleet to fleets/<fleet>/**), so a
@@ -1489,7 +1555,7 @@ func TestRetentionLoopIsAPlatformBoxJob(t *testing.T) {
 		t.Setenv("CARLOS_DEPLOYMENT_BUCKET", "")
 		t.Setenv("CARLOS_DEPLOYMENT_DIR", "")
 
-		retentionLoop(nil) // must return; a fleet box never reaches the loop
+		retentionLoop(testRegistry(t)) // must return; a fleet box never reaches the loop
 
 		if got := logs(); !strings.Contains(got, skipLine) {
 			t.Fatalf("log = %q, want the F6 skip line verbatim", got)
@@ -1524,7 +1590,11 @@ func TestRetentionLoopIsAPlatformBoxJob(t *testing.T) {
 		log.SetFlags(0)
 		t.Cleanup(func() { log.SetOutput(old); log.SetFlags(flags) })
 
-		go retentionLoop(nil)
+		// A REAL registry, never nil: this goroutine outlives the test and
+		// runs retentionPass a minute from now, which lists routes — nil
+		// would panic the whole test binary long after the test that started
+		// it has passed.
+		go retentionLoop(testRegistry(t))
 
 		deadline := time.Now().Add(5 * time.Second)
 		for {

@@ -761,8 +761,11 @@ func metricsLoop(execRoot string) {
 	// metricsview lists metrics/boxes/) and an alert would page the
 	// platform's own webhook for customer hardware. Empty prefix (every
 	// platform box today) is a pure passthrough — see the package doc
-	// comment's CARLOS_STATUS_PREFIX entry.
-	s := release.NewPrefixStore(raw, os.Getenv("CARLOS_STATUS_PREFIX"))
+	// comment's CARLOS_STATUS_PREFIX entry. resolveStatusPrefix, not a bare
+	// env read: on a door-backed fleet box an empty prefix would put every
+	// flush outside the door's write ACL, so that branch defaults to
+	// fleets/<fleet>/.
+	s := release.NewPrefixStore(raw, resolveStatusPrefix(os.Getenv))
 
 	box := metricsBoxLabel(os.Getenv, readMachineID())
 	statePath := filepath.Join(dataDir(), "monitor", "alerts.json")

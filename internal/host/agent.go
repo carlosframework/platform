@@ -40,7 +40,11 @@
 //     instead of the shared paths every platform box also writes — so
 //     neither its status heartbeat nor its metrics/alerts ever collide with
 //     (or leak into) the platform's own fleet.json, metrics view, or alert
-//     webhook. Empty (every platform box today) is a pure passthrough. A
+//     webhook. Empty (every platform box today) is a pure passthrough —
+//     EXCEPT on a door-backed fleet box, where empty defaults to
+//     "fleets/<fleet>/" because the door admits no other write scope
+//     (resolveStatusPrefix). Log shipping is deliberately NOT rebased: see
+//     logship.go. A
 //     PUBLISHING box with a prefix set would relocate status/fleet.json
 //     itself under that prefix too — moot today since nothing sets a prefix
 //     on a publishing (non-fleet) box, and a fleet box never publishes at
@@ -186,11 +190,18 @@ func RunAgent(args []string) {
 	cgm := cgroup.Setup(log.Printf)
 
 	// Log shipping (`carlos logs`): one sink for every producer in this
-	// process, armed only when a bucket exists to ship to — a nil sink
+	// process, armed only when there is somewhere to ship to — a nil sink
 	// leaves every producer exactly as before (no tees, no pipes, no
 	// events). The box identity is the one metrics publishes under.
+	//
+	// The gate is openStatusStore, not a bucket test: a cut-over fleet box has
+	// no bucket at all and ships through the store door, and gating on the
+	// bucket alone would leave `carlos logs` silently empty for exactly the
+	// boxes an operator can't SSH into. Constructing the store here to throw
+	// it away is deliberate and cheap (neither branch makes a call), and it
+	// asks precisely the question logshipLoop will ask again for itself.
 	var logSink *applog.Sink
-	if resolveStatusBucket(os.Getenv) != "" {
+	if _, _, err := openStatusStore(context.Background(), os.Getenv); err == nil {
 		logSink = applog.NewSink(status.Label(readMachineID()), time.Now)
 	}
 
@@ -1582,7 +1593,7 @@ func statusLoop(reg *registry.Registry) {
 	// with no bucket behind it (openStatusStore). Every other box resolves a
 	// real bucket here exactly as before.
 	bucket := resolveStatusBucket(os.Getenv)
-	prefix := os.Getenv("CARLOS_STATUS_PREFIX")
+	prefix := resolveStatusPrefix(os.Getenv)
 	region := os.Getenv("CARLOS_STATUS_REGION")
 	boxRegion := os.Getenv("STATUS_BOX_REGION")
 	skipElection := shouldSkipPublisherElection(os.Getenv)
@@ -1642,7 +1653,16 @@ func statusLoop(reg *registry.Registry) {
 	// nil, same as every other unmeasured probe in this loop. Resolved once
 	// here, not re-read every tick, mirroring adoptLoop's own one-time
 	// resolution.
-	canaryStore, _ := openDeployStore(ctx)
+	//
+	// The error is logged rather than swallowed: "no deployment store" is a
+	// valid box shape, but since the store can now also fail to build for a
+	// REAL misconfiguration (a fleet box with no bucket and no tunnel env —
+	// openFleetDoorStore's loud error), silence here would turn that into an
+	// unexplained permanently-nil ExpiredCanaries probe.
+	canaryStore, err := openDeployStore(ctx)
+	if err != nil {
+		log.Printf("agent: status loop: expired-canary probe unavailable: %v", err)
+	}
 	canaryPub, _ := release.ParsePublicKey(os.Getenv("CARLOS_RELEASE_PUBKEY"), "CARLOS_RELEASE_PUBKEY")
 
 	// status.SnapshotPeriod IS this cadence — the const is named for the tick
@@ -2013,6 +2033,36 @@ func openFleetDoorStore(getenv func(string) string, identity FleetIdentity) (rel
 		return nil, fmt.Errorf("fleet box %s has no deployment bucket and cannot reach the store door: both CARLOS_TUNNEL_URL and CARLOS_TUNNEL_TOKEN must be set", name)
 	}
 	return fleetapi.New(base, name, token)
+}
+
+// resolveStatusPrefix returns the prefix every key statusLoop and metricsLoop
+// touch is rebased under (release.NewPrefixStore at both call sites).
+//
+// An explicit CARLOS_STATUS_PREFIX always wins, unchanged, on every box. What
+// this adds is the DOOR-branch default: a fleet box publishing through the
+// store door with an EMPTY prefix would otherwise write status/boxes/... and
+// metrics/boxes/... at the shared platform root, and the door's write ACL
+// admits only fleets/<own fleet>/** — every heartbeat and every flush would
+// 404, forever, on a box that looks correctly configured. So on that branch
+// alone the prefix defaults to "fleets/<fleet>/", which is exactly the layout
+// the console's fleet page already reads.
+//
+// S3-path semantics are deliberately untouched: an empty prefix on a
+// bucket-backed box is the platform box's shared root, which is correct
+// there, and a bucket-backed fleet box keeps whatever the operator set (the
+// customer-fleets rollout sets CARLOS_STATUS_PREFIX=fleets/<name>/ by hand).
+func resolveStatusPrefix(getenv func(string) string) string {
+	if p := getenv("CARLOS_STATUS_PREFIX"); p != "" {
+		return p
+	}
+	if resolveStatusBucket(getenv) != "" {
+		return ""
+	}
+	identity, err := resolveFleetIdentity(getenv)
+	if err != nil {
+		return ""
+	}
+	return "fleets/" + identity.Fleet + "/"
 }
 
 // errNoStatusStore is openStatusStore's "this deployment simply hasn't
