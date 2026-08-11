@@ -54,6 +54,56 @@ func TestListCarlosUnitsFindsFlatAndNestedUnits(t *testing.T) {
 	}
 }
 
+// TestListStampedUnits pins the second discovery walk: units named by the
+// registry's Unit column (#110) rather than by the carlos- convention. The
+// same two systemd levels are in play — a bespoke flat service, and a
+// template instance inside its implicit per-template slice — because the
+// stamped name says nothing about where systemd put its cgroup. A unit
+// present on disk but NOT stamped stays invisible (the convention walk owns
+// what it owns), and a stamped unit with no cgroup dir yields nothing at all:
+// absence is the honest report for a unit that isn't running.
+func TestListStampedUnits(t *testing.T) {
+	root := t.TempDir()
+	mk := func(parts ...string) string {
+		t.Helper()
+		dir := filepath.Join(append([]string{root}, parts...)...)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		return dir
+	}
+
+	// Flat bespoke unit.
+	flatDir := mk("console.service")
+	// Template instance inside its implicit per-template slice. The literal
+	// directory name carries systemd's \x2d escaping of the dash.
+	nestedDir := mk(`system-titogo\x2dcanary.slice`, "titogo-canary@demo.service")
+	// Present on disk but NOT stamped — must not be returned.
+	mk("postgres.service")
+
+	got := listStampedUnits(root, []string{"console.service", "titogo-canary@demo.service", "absent@x.service"})
+	want := map[string]string{"console.service": flatDir, "titogo-canary@demo.service": nestedDir}
+	if len(got) != 2 {
+		t.Fatalf("got %d units, want 2 (the stamped ones that exist): %+v", len(got), got)
+	}
+	for _, u := range got {
+		dir, ok := want[u.name]
+		if !ok {
+			t.Fatalf("unexpected unit %q", u.name)
+		}
+		if u.dir != dir {
+			t.Fatalf("unit %q dir = %q, want %q (the real cgroup dir)", u.name, u.dir, dir)
+		}
+		if _, err := os.Stat(u.dir); err != nil {
+			t.Fatalf("dir %q not readable: %v", u.dir, err)
+		}
+	}
+
+	if out := listStampedUnits(root, nil); out != nil {
+		t.Fatalf("no stamped units must scan nothing, got %+v", out)
+	}
+}
+
 // TestReadUnitRawReadsFromUnitDir pins that a unit's cgroup files are read
 // from the directory listCarlosUnits reported for it — the nested case, since
 // a reader that rebuilt the path as <root>/<unit> would find nothing there.

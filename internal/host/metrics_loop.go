@@ -618,14 +618,27 @@ func httpPostWebhook(url string, body []byte) error {
 // metrics_probes.go and probes.go — the production seam metricsLoop uses,
 // never called from a test (host_test.go's convention: tests inject
 // fixtures, never touch /proc or a syscall).
-func realSampleProbes(execRoot string) sampleProbes {
+//
+// stampedUnits is re-read inside the units probe rather than captured as a
+// slice, because sampleProbes is built ONCE and read every tick: a snapshot
+// taken here would pin the stamped set to whatever the registry held at agent
+// start, and a route stamped this afternoon would go unsampled until the next
+// restart. A nil func means "no stamped units" — the darwin/dev shape, and
+// what every test double passes.
+func realSampleProbes(execRoot string, stampedUnits func() []string) sampleProbes {
 	return sampleProbes{
 		procStat: readProcStat,
 		loadavg:  readLoadAvg,
 		memFrac:  readMemFrac,
 		diskFrac: readDiskFrac,
-		units:    func() map[string]unitRaw { return realUnitReadings(execRoot) },
-		now:      time.Now,
+		units: func() map[string]unitRaw {
+			var stamped []string
+			if stampedUnits != nil {
+				stamped = stampedUnits()
+			}
+			return realUnitReadings(execRoot, stamped)
+		},
+		now: time.Now,
 	}
 }
 
@@ -633,11 +646,18 @@ func realSampleProbes(execRoot string) sampleProbes {
 // each one's cgroup usage — the production units func sampleProbes.units
 // wraps. Keyed by UNIT NAME (what the console matches against), read from the
 // unit's own cgroup DIRECTORY (which for a tenant instance is a level down;
-// see listCarlosUnits) — plus, when delegation is armed, the per-host
-// exec-child cgroups under execRoot (keyed carlos-exec@<host>; see
-// listExecCgroups).
-func realUnitReadings(execRoot string) map[string]unitRaw {
+// see listCarlosUnits) — plus the operator-stamped bespoke units named in
+// stamped (registry Route.Unit; see listStampedUnits) and, when delegation is
+// armed, the per-host exec-child cgroups under execRoot (keyed
+// carlos-exec@<host>; see listExecCgroups).
+//
+// The three scans may overlap — a stamped unit that also matches the carlos-
+// convention is discovered twice — and the map write below is what dedupes
+// them: both entries name the same unit and the same cgroup dir, so the
+// second read is redundant, never contradictory.
+func realUnitReadings(execRoot string, stamped []string) map[string]unitRaw {
 	units := listCarlosUnits(cgroupSliceDir)
+	units = append(units, listStampedUnits(cgroupSliceDir, stamped)...)
 	units = append(units, listExecCgroups(execRoot)...)
 	if len(units) == 0 {
 		return nil
@@ -728,7 +748,13 @@ func metricsBoxLabel(getenv func(string) string, machineID string) string {
 // optional loop in this package uses. Flush runs every 5th tick (5 minutes
 // at the 60s tick cadence); alertTick runs every tick, since a threshold
 // breach deserves faster detection than a metrics flush does.
-func metricsLoop(execRoot string) {
+//
+// stampedUnits is the sweep's one registry seam (agent.go's
+// stampedUnitNames): the bespoke units to sample alongside the carlos- ones,
+// re-read once per tick so a freshly stamped route is picked up within a
+// minute. It is a func, not the registry handle, so this loop keeps its "no
+// state but a bucket and /proc" shape; nil = none.
+func metricsLoop(execRoot string, stampedUnits func() []string) {
 	// This loop is always on and shares a process with the agent that serves
 	// this box's traffic, so a panic in it — an unreadable cgroup shape, a
 	// nil no one expected — must not take the box down with it. Monitoring
@@ -772,7 +798,7 @@ func metricsLoop(execRoot string) {
 	log.Printf("agent: metrics loop armed (60s ticks, 5min flush), publishing to bucket %s", bucket)
 
 	sm := &sampler{}
-	probes := realSampleProbes(execRoot)
+	probes := realSampleProbes(execRoot, stampedUnits)
 	tick := 0
 	for {
 		time.Sleep(60 * time.Second)
