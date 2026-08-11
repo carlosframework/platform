@@ -204,6 +204,12 @@ func (s *Server) instanceHealth(ctx context.Context, recs []provision.Record) ma
 	for _, rec := range recs {
 		out[rec.Host] = "Setting up"
 	}
+	if s.cfg.Registry == "" {
+		// A console with no registry configured cannot know any route's
+		// state; opening "" would hand sqlite a throwaway temp DB and answer
+		// the same "Setting up" a page later, having created a file for it.
+		return out
+	}
 	reg, err := openRegistry(s.cfg.Registry)
 	if err != nil {
 		log.Printf("console: api instances health: registry %s: %v", s.cfg.Registry, err)
