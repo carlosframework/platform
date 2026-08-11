@@ -218,6 +218,19 @@ func TestACLListScope(t *testing.T) {
 		{"accounts/", "accounts/", true},
 		{"accounts", "accounts/", true},
 		{"accounts/zz99.json", "", false},
+		// DELIBERATE, and the trap worth naming: aclDir is STRICTER than
+		// aclRead here. aclRead admits accounts/<own-sqid>/** as an object
+		// read, but the listing scope map admits only the bare, SHARED
+		// accounts/ prefix — a caller narrowing its listing to its own
+		// account directory is refused. That is not an oversight to "fix":
+		// every real caller of this prefix lists accounts/ whole
+		// (provision.knownAccounts, domains.Reconcile, console.materialize)
+		// and takes the per-tenant filter serveListing applies, so a
+		// per-tenant mapping row here would widen the scope map for no
+		// caller. If one ever appears, adding the row is the deliberate act
+		// this pin makes visible.
+		{"accounts/" + testSqid + "/", "", false},
+		{"accounts/" + testSqid, "", false},
 		{"fleets/", "fleets/pi/", true},
 		{"fleets/pi/status/boxes/", "fleets/pi/status/boxes/", true},
 		{"fleets/other/", "", false},
@@ -419,6 +432,10 @@ func TestStoreDoorRefusalsAreByteIdentical(t *testing.T) {
 	d, store := newTestDoor(t)
 	seedObject(t, store, otherAccountKey, "someone else's")
 	seedObject(t, store, "fleets/other/status/boxes/box-a.json", "another fleet's")
+	// Seeded so the account-manifest row below refuses a key that really
+	// EXISTS: the refusal must not be distinguishable from the missing-key
+	// one, which is only proved against an object that is actually there.
+	seedObject(t, store, "accounts/zz99/account.json", "another tenant's account")
 
 	req := func(name, token, method, target string) *http.Request {
 		return doorReq(method, target, name, token, "")
@@ -437,6 +454,15 @@ func TestStoreDoorRefusalsAreByteIdentical(t *testing.T) {
 		"list out of scope":    req(testChannel, testToken, "GET", "/store/list?prefix=apps/zz99/"),
 		"unknown path":         req(testChannel, testToken, "GET", "/store/nope"),
 		"wrong method":         req(testChannel, testToken, "POST", "/store/o/"+ownKey),
+		// The two classes Task 2 deferred. The account manifest is the key a
+		// tenant-enumeration probe would reach for FIRST (accounts/<sqid>/
+		// account.json is the one object whose presence answers "does this
+		// account exist"), and /store/dirs is the whole second listing route
+		// — its refusals were never pinned to the same shape as /store/list's.
+		"other account's manifest": req(testChannel, testToken, "GET", "/store/o/accounts/zz99/account.json"),
+		"dirs out of scope":        req(testChannel, testToken, "GET", "/store/dirs?prefix=accounts/zz99/"),
+		"dirs of another fleet":    req(testChannel, testToken, "GET", "/store/dirs?prefix=fleets/other/"),
+		"dirs unauthenticated":     req(testChannel, "not-the-token", "GET", "/store/dirs?prefix=fleets/"),
 	}
 	type shape struct {
 		code   int
