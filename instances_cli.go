@@ -197,7 +197,7 @@ func instancesEnable(ctx context.Context, s release.Store, acct, app string, m p
 }
 
 const instancesRecordsUsage = `usage: carlos instances create -app <a> -host <h> [-region <r>] [-channel <c>]
-       carlos instances list   -app <a>
+       carlos instances list   -app <a> [-match <substr>] [-health <slug>]
        carlos instances delete -app <a> -host <h>
 
 Signed-in only (carlos auth login): instance records are console-authorized
@@ -207,6 +207,12 @@ box's reconcile pass materializes the route. Common flags:
   -account    <a>       account (sqid or name; default "ops")
   -account-id <id>      account sqid, matched as a sqid ONLY
   -console    <origin>  console to act through (default: the only logged-in one)
+
+list-only flags:
+
+  -match  <substr>  only hosts containing this substring
+  -health <slug>    only this state: running, serving, setting-up, asleep,
+                     no-readings, not-responding, failed
 
 Operators placing routes by hand on a box use carlos add, not this.
 `
@@ -255,6 +261,8 @@ func runInstancesCreate(args []string) {
 func runInstancesList(args []string) {
 	fs := flag.NewFlagSet("instances list", flag.ExitOnError)
 	app := fs.String("app", "", "app whose instance records to list")
+	match := fs.String("match", "", "only hosts containing this substring")
+	health := fs.String("health", "", "only this state: running, serving, setting-up, asleep, no-readings, not-responding, failed")
 	consoleFlag := fs.String("console", "", "console to list through (default: the only logged-in one)")
 	acctRaw := fs.String("account", "ops", "account (sqid or name) the app belongs to")
 	acctIDRaw := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes -account")
@@ -263,18 +271,31 @@ func runInstancesList(args []string) {
 		log.Fatal(instancesRecordsUsage)
 	}
 	sess := requireAPISession("list", *consoleFlag)
-	recs, truncated, err := sess.instanceList(context.Background(), apiAccount(acctRaw, acctIDRaw), *app)
+	recs, truncated, total, err := sess.instanceList(context.Background(), apiAccount(acctRaw, acctIDRaw), *app, *match, *health)
 	if err != nil {
 		log.Fatalf("instances list: %v", err)
 	}
 	w := newTable(stdout)
-	fmt.Fprintln(w, "HOST\tREGION\tCHANNEL\tPOOL\tVERSION\tCREATED\tBY")
+	fmt.Fprintln(w, "HOST\tREGION\tCHANNEL\tPOOL\tVERSION\tHEALTH\tCREATED\tBY")
 	for _, r := range recs {
-		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n", r.Host, r.Region, r.Channel, r.Pool, r.StagedVersion, r.CreatedAt, r.CreatedBy)
+		rowHealth := r.Health
+		if rowHealth == "" {
+			rowHealth = "—" // an old console: the field predates it, not "unhealthy"
+		}
+		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", r.Host, r.Region, r.Channel, r.Pool, r.StagedVersion, rowHealth, r.CreatedAt, r.CreatedBy)
 	}
 	w.Flush()
 	if truncated {
 		mutedf(stdout, "(truncated at 500 records)")
+	}
+	// total is the server's count of every record matching -match/-health, not
+	// just the page returned above — worth a line only when a filter is
+	// active AND the console actually reported one (a pre-Task-9 console
+	// sends no "total" field, which decodes as 0; treated as unknown here
+	// rather than "zero matches", since len(recs) itself already proves that
+	// wrong whenever recs is non-empty).
+	if (*match != "" || *health != "") && total > len(recs) {
+		mutedf(stdout, "(showing %d of %d matches)", len(recs), total)
 	}
 }
 

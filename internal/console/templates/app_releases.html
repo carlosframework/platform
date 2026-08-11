@@ -3,13 +3,26 @@
 {{if .FlashErr}}<p class="banner error">{{.FlashErr}}</p>{{end}}
 {{template "appnav" .}}
 {{if .Detail.AccountMismatch}}
+{{if .Detail.AllMismatched}}
 <p class="banner error">
-  <strong>This app is not deploying.</strong> Its hosts read releases from
-  account <code>{{.Detail.RouteAccount}}</code>, but this page writes them to
+  <strong>This app is not deploying.</strong> Every one of its addresses reads
+  releases from another account, but this page writes them to
   <code>{{.Account.Sqid}}</code> — so a promote here succeeds and reaches
-  nothing. Finish the move on this app's
+  nothing. Affected: {{range $i, $m := .Detail.Mismatched}}{{if $i}}, {{end}}<code>{{$m.Host}}</code> (reads <code>{{$m.Account}}</code>){{end}}.
+  Finish the move on this app's
   <a href="{{.Nav}}/apps/{{.AppName}}/settings">Settings</a> page.
+  <span class="small">If it is the routes that are in the wrong account, move
+  those back instead — whichever of the two is right, they have to agree.</span>
 </p>
+{{else}}
+<p class="banner">
+  {{len .Detail.Mismatched}} address{{if gt (len .Detail.Mismatched) 1}}es{{end}} on this app
+  read{{if eq (len .Detail.Mismatched) 1}}s{{end}} releases from another account and won't
+  follow promotes made here: {{range $i, $m := .Detail.Mismatched}}{{if $i}}, {{end}}<code>{{$m.Host}}</code> (reads <code>{{$m.Account}}</code>){{end}}.
+  The rest deploy normally. Fix on
+  <a href="{{.Nav}}/apps/{{.AppName}}/settings">Settings</a>.
+</p>
+{{end}}
 {{end}}
 
 {{with .ReleaseSummary}}

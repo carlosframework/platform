@@ -4,7 +4,7 @@
 // wrapping the pure parsers in internal/metrics — and the readers are
 // deliberately untested by the same convention as probes.go readers;
 // internal/metrics tests exercise the parsers with fixtures instead. The
-// exceptions are listCarlosUnits and listExecCgroups: they are directory
+// exceptions are listCarlosUnits, listStampedUnits and listExecCgroups: they are directory
 // WALKs, not single reads, and which directories they walk is a decision that
 // has already been wrong once (see listCarlosUnits' doc comment), so they take
 // their roots as arguments and are pinned by metrics_probes_test.go against
@@ -107,6 +107,65 @@ func listCarlosUnits(root string) []unitCgroup {
 		}
 		for _, child := range nested {
 			if !child.IsDir() || !isCarlosUnitName(child.Name()) {
+				continue
+			}
+			units = append(units, unitCgroup{name: child.Name(), dir: filepath.Join(sliceDir, child.Name())})
+		}
+	}
+	return units
+}
+
+// listStampedUnits finds the cgroup directories of operator-stamped bespoke
+// units — registry Route.Unit (#110), the routes the carlos- naming
+// convention above cannot see (an operator's console.service, tito's
+// titogo-canary@<tenant>.service). Read failure -> nil, same as
+// listCarlosUnits.
+//
+// Same two-level walk, for the same reason: a flat unit sits under root, a
+// template instance inside its implicit system-*.slice. The stamped NAME says
+// nothing about which of the two systemd chose, so both levels are matched
+// against the same wanted set.
+//
+// A stamped unit with no cgroup dir under root is simply not returned — no
+// reading is the honest report for a unit that isn't running, and the console
+// renders that absence rather than a guessed zero. Names arrive from the
+// registry already shaped by registry.ValidUnitName (the door validates; see
+// SetUnit), so nothing here re-validates them: an unmatchable name matches
+// nothing, which is the same outcome as a stopped unit.
+func listStampedUnits(root string, stamped []string) []unitCgroup {
+	if len(stamped) == 0 {
+		return nil
+	}
+	want := make(map[string]bool, len(stamped))
+	for _, u := range stamped {
+		want[u] = true
+	}
+
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		return nil
+	}
+
+	var units []unitCgroup
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		name := entry.Name()
+		if want[name] {
+			units = append(units, unitCgroup{name: name, dir: filepath.Join(root, name)})
+			continue
+		}
+		if !strings.HasPrefix(name, "system-") || !strings.HasSuffix(name, ".slice") {
+			continue
+		}
+		sliceDir := filepath.Join(root, name)
+		nested, err := os.ReadDir(sliceDir)
+		if err != nil {
+			continue // an unreadable slice loses its units, never the whole scan
+		}
+		for _, child := range nested {
+			if !child.IsDir() || !want[child.Name()] {
 				continue
 			}
 			units = append(units, unitCgroup{name: child.Name(), dir: filepath.Join(sliceDir, child.Name())})

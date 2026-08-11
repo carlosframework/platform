@@ -217,7 +217,11 @@ func apiAccount(raw, rawID *string) apiAcct {
 func apiPath(a apiAcct, app, tail string) string {
 	p := "/api/cli/apps/" + url.PathEscape(a.Seg) + "/" + url.PathEscape(app) + tail
 	if a.Exact {
-		p += "?exact=sqid"
+		sep := "?"
+		if strings.Contains(p, "?") {
+			sep = "&"
+		}
+		p += sep + "exact=sqid"
 	}
 	return p
 }
@@ -1258,6 +1262,12 @@ type apiInstanceRecord struct {
 	// response, since no box has adopted the record before this call
 	// returns it.
 	StagedVersion string `json:"staged_version"`
+	// Health is the console's best-effort read of the instance's live state
+	// (Task 9) — "running", "serving", "setting-up", "asleep", "no-readings",
+	// "not-responding", "failed", or empty when talking to a console that
+	// predates the field. Always empty on a create response, same reason
+	// StagedVersion is.
+	Health string `json:"health"`
 }
 
 // instanceCreate asks the console to create one instance record — the
@@ -1285,24 +1295,42 @@ func (s *apiSession) instanceCreate(ctx context.Context, a apiAcct, app, host, r
 	return out, nil
 }
 
-// instanceList reads the app's instance records through the console,
-// honest about the server's 500-record cap.
-func (s *apiSession) instanceList(ctx context.Context, a apiAcct, app string) ([]apiInstanceRecord, bool, error) {
-	status, body, err := s.getJSON(ctx, apiPath(a, app, "/instances"))
+// instanceList reads the app's instance records through the console, honest
+// about the server's 500-record cap. match and health are the server-side
+// filters Task 9 added (q and health query params) — empty strings send
+// neither, and the console applies no filter. total is the server's count
+// of ALL matching records (not just the page returned here); a console that
+// predates Task 9 sends no "total" field at all, which decodes as 0 — the
+// CLI printer treats that as "unknown" rather than "zero matches", since a
+// non-empty recs slice from the same response proves it isn't really zero.
+func (s *apiSession) instanceList(ctx context.Context, a apiAcct, app, match, health string) ([]apiInstanceRecord, bool, int, error) {
+	tail := "/instances"
+	v := url.Values{}
+	if match != "" {
+		v.Set("q", match)
+	}
+	if health != "" {
+		v.Set("health", health)
+	}
+	if enc := v.Encode(); enc != "" {
+		tail += "?" + enc
+	}
+	status, body, err := s.getJSON(ctx, apiPath(a, app, tail))
 	if err != nil {
-		return nil, false, err
+		return nil, false, 0, err
 	}
 	if status != http.StatusOK {
-		return nil, false, apiErrorFromBody(status, body)
+		return nil, false, 0, apiErrorFromBody(status, body)
 	}
 	var res struct {
 		Instances []apiInstanceRecord `json:"instances"`
 		Truncated bool                `json:"truncated"`
+		Total     int                 `json:"total"`
 	}
 	if err := json.Unmarshal(body, &res); err != nil {
-		return nil, false, fmt.Errorf("instances list: unreadable response: %w", err)
+		return nil, false, 0, fmt.Errorf("instances list: unreadable response: %w", err)
 	}
-	return res.Instances, res.Truncated, nil
+	return res.Instances, res.Truncated, res.Total, nil
 }
 
 // apiLogsResponse is the console's logs answer (internal/console/apilogs.go)

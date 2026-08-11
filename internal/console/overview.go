@@ -7,6 +7,8 @@ package console
 import (
 	"strings"
 	"time"
+
+	"github.com/carlosframework/platform/internal/registry"
 )
 
 // OverviewStats is the Overview dashboard: the handful of numbers an owner
@@ -31,6 +33,14 @@ type OverviewStats struct {
 	InstanceTotal     int
 	InstanceReporting int
 	InstanceAsleep    int
+	// InstanceNoReadings counts instance-kind routes nobody could sample: not
+	// provisioned, no carlos-app@ backing, no stamped unit. They are honest
+	// unknowns — the tile names them separately and the verdict must not
+	// treat them as down (the 2026-08-10 tito false alarm).
+	InstanceNoReadings int
+	// InstanceCounted is the Running tile's denominator: InstanceExpected
+	// minus the unknowable. Templates render facts, never compute them.
+	InstanceCounted int
 
 	// MetricsUnavailable: the sweep itself failed (nil metrics), which is
 	// "readings unavailable", not "zero instances reporting".
@@ -127,9 +137,12 @@ func assembleOverview(view *AppView, acct string, metrics []InstanceMetrics, ver
 				st.InstanceReporting++
 			} else if rt.Hibernate {
 				st.InstanceAsleep++
+			} else if !expectsReadings(rt.Provisioned, rt.Unit, rt.Backing) {
+				st.InstanceNoReadings++
 			}
 		}
 	}
+	st.InstanceCounted = st.InstanceExpected - st.InstanceNoReadings
 	// Routes and Domains are parallel slices — Assemble appends one of each
 	// per registry route, in the same loop — which is what lets the domain
 	// rows be account-filtered here at all (DomainView carries no account of
@@ -179,7 +192,7 @@ func healthVerdict(st OverviewStats) (string, string) {
 		return "attention", "Needs attention"
 	case st.MetricsUnavailable && st.InstanceExpected > 0:
 		return "unknown", "Can't tell right now"
-	case st.InstanceReporting+st.InstanceAsleep < st.InstanceExpected:
+	case st.InstanceReporting+st.InstanceAsleep < st.InstanceCounted:
 		return "attention", "Needs attention"
 	default:
 		return "ok", "All good"
@@ -236,26 +249,41 @@ func assembleInstanceRows(view *AppView, acct *Account, metrics []InstanceMetric
 			status = "ready" // registry contract: empty status means ready
 		}
 		rows = append(rows, InstanceRow{
-			Host:       rt.Host,
-			Channel:    rt.Channel,
-			Version:    rt.Version,
-			Kind:       rt.Kind,
-			Status:     status,
-			Hibernate:  rt.Hibernate,
-			Metrics:    byHost[rt.Host],
-			HealthWord: healthWord(rt.Kind, status, rt.Hibernate, byHost[rt.Host].Reporting()),
+			Host:      rt.Host,
+			Channel:   rt.Channel,
+			Version:   rt.Version,
+			Kind:      rt.Kind,
+			Status:    status,
+			Hibernate: rt.Hibernate,
+			Metrics:   byHost[rt.Host],
+			HealthWord: healthWord(rt.Kind, status, rt.Hibernate, byHost[rt.Host].Reporting(),
+				expectsReadings(rt.Provisioned, rt.Unit, rt.Backing)),
 		})
 	}
 	return rows
 }
 
-// healthWord folds provisioning state, hibernation and liveness into the one
-// word the table shows. Provisioning words win while provisioning is real
-// (a cert mid-issue IS the situation); once the platform says ready, the
-// question becomes "is the process alive", which only instance-kind routes
-// can answer — static and service routes are served without a tenant
-// process, so ready means Serving, full stop.
-func healthWord(kind, status string, hibernate, reporting bool) string {
+// expectsReadings is the one rule for whether silence from a route's process
+// is meaningful: the platform runs the process (a provisioned instance or a
+// carlos-app@ tenant) or a stamped unit tells the sweep where to look.
+// Everything else — a manually-added route whose process some bespoke,
+// unstamped unit owns — is honest ignorance, not an outage, and must not
+// render red (the 2026-08-10 tito false alarm: 18 serving routes flagged
+// "Not responding" because their titogo@* units matched no sweep key).
+func expectsReadings(provisioned bool, unit, backing string) bool {
+	return provisioned || unit != "" || backing == registry.BackingUnit
+}
+
+// healthWord folds provisioning state, hibernation, liveness and whether a
+// reading was ever possible into the one word the table shows. Provisioning
+// words win while provisioning is real (a cert mid-issue IS the situation);
+// once the platform says ready, the question becomes "is the process alive",
+// which only instance-kind routes can answer — static and service routes are
+// served without a tenant process, so ready means Serving, full stop. Among
+// silent instances, expectReadings decides whether the silence is an outage
+// ("Not responding") or honest ignorance about a route the sweep was never
+// told how to sample ("No readings") — see expectsReadings.
+func healthWord(kind, status string, hibernate, reporting, expectReadings bool) string {
 	switch status {
 	case "pending", "creating", "starting", "issuing":
 		return "Setting up"
@@ -270,7 +298,9 @@ func healthWord(kind, status string, hibernate, reporting bool) string {
 		return "Running"
 	case hibernate:
 		return "Asleep"
-	default:
+	case expectReadings:
 		return "Not responding"
+	default:
+		return "No readings"
 	}
 }

@@ -1621,3 +1621,47 @@ func TestRetentionLoopIsAPlatformBoxJob(t *testing.T) {
 type writerFunc func(p []byte) (int, error)
 
 func (f writerFunc) Write(p []byte) (int, error) { return f(p) }
+// ---- stamped units for the metrics sweep (#110 column) ----------------------
+
+// TestStampedUnitNamesDedupesAndSkipsUnstamped pins the metrics sweep's one
+// registry read. Route.Unit is a per-ROUTE stamp, so two routes fronted by
+// the same bespoke service (a console and its alias) must yield that unit
+// ONCE — a duplicate would make the box read the same cgroup twice per tick
+// for the same map key. Routes with no unit contribute nothing: the carlos-
+// convention walk owns those, and a "" name would match every unnamed
+// directory the walk compares against.
+func TestStampedUnitNamesDedupesAndSkipsUnstamped(t *testing.T) {
+	reg, err := registry.Open(filepath.Join(t.TempDir(), "registry.db"))
+	if err != nil {
+		t.Fatalf("open registry: %v", err)
+	}
+	for _, rt := range []registry.Route{
+		{Host: "console.example.com", Kind: "instance", App: "console", Unit: "console.service"},
+		{Host: "dashboard.example.com", Kind: "instance", App: "console", Unit: "console.service"},
+		{Host: "vicky.example.com", Kind: "instance", App: "titogo", Unit: "titogo-canary@vicky.service"},
+		{Host: "plain.example.com", Kind: "instance", App: "plain"}, // unstamped
+	} {
+		if err := reg.Upsert(rt); err != nil {
+			t.Fatalf("upsert %s: %v", rt.Host, err)
+		}
+	}
+
+	got := stampedUnitNames(reg)
+	want := []string{"console.service", "titogo-canary@vicky.service"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("stampedUnitNames = %v, want %v (sorted, deduped, unstamped routes skipped)", got, want)
+	}
+}
+
+// TestStampedUnitNamesEmptyRegistry pins the state every box is in today:
+// nothing stamped -> nil, which listStampedUnits turns into no extra scan at
+// all. The sweep must cost nothing on a fleet that has never used the column.
+func TestStampedUnitNamesEmptyRegistry(t *testing.T) {
+	reg, err := registry.Open(filepath.Join(t.TempDir(), "registry.db"))
+	if err != nil {
+		t.Fatalf("open registry: %v", err)
+	}
+	if got := stampedUnitNames(reg); got != nil {
+		t.Fatalf("stampedUnitNames on an empty registry = %v, want nil", got)
+	}
+}
