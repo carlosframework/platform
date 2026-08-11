@@ -275,6 +275,34 @@ func TestDeleteIsIdempotent(t *testing.T) {
 	}
 }
 
+// TestDeleteWithWrongCredentialErrors pins C1: a 404 on DELETE is only ever
+// a refusal (the door answers 204 for every in-scope key, present or
+// absent — that's where Delete's idempotency lives). A mis-credentialled
+// client must see an error, not silent "success" for a delete that never
+// happened.
+func TestDeleteWithWrongCredentialErrors(t *testing.T) {
+	d := newTestDoor(t)
+	key := "fleets/" + testFleet + "/status/boxes/" + testLabel + ".json"
+	seed(t, d.store, key, "{}")
+
+	wrongToken := d.client(t, testFleet+"/"+testLabel, "not-the-real-token")
+	if err := wrongToken.Delete(context.Background(), key); err == nil {
+		t.Fatal("Delete with wrong token = nil error, want an error (the key must still exist)")
+	}
+	if _, _, err := d.box(t).Get(context.Background(), key); err != nil {
+		t.Fatalf("the refused Delete removed the object anyway: %v", err)
+	}
+
+	otherAccountKey := "apps/zz99/web/channels/stable.json"
+	seed(t, d.store, otherAccountKey, "someone else's")
+	if err := d.box(t).Delete(context.Background(), otherAccountKey); err == nil {
+		t.Fatal("Delete of another tenant's key = nil error, want an error")
+	}
+	if _, _, err := d.store.Get(context.Background(), otherAccountKey); err != nil {
+		t.Fatalf("the refused Delete removed another tenant's object anyway: %v", err)
+	}
+}
+
 // ---- Auth failure is opaque, matching the door -----------------------
 
 // TestAuthFailureSurfacesAsNotFound pins the door's central opacity

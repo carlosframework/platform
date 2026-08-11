@@ -17,6 +17,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -26,10 +27,18 @@ import (
 	"github.com/carlosframework/platform/internal/release"
 )
 
-// callTimeout bounds every single HTTP call this store makes (spec: 30s per
-// call). It is set on the *http.Client itself rather than derived from the
-// caller's context, so a call this box makes with no context deadline of its
-// own still cannot hang forever against a wedged edge.
+// callTimeout bounds connect, TLS handshake, and the wait for the response
+// headers to start arriving — the "is the edge even alive and answering"
+// phase of a call. It deliberately does NOT bound the rest of the exchange
+// (reading/writing the body): Get is the artifact-download path (release
+// adoption fetches whole app.tar.gz bodies through this store), and this
+// spec's own target box class — home broadband, a Pi's uplink — can take
+// well over 30s to pull a large artifact while still making steady
+// progress. Putting this on http.Client.Timeout instead (a whole-exchange
+// wall clock) would fail every such transfer deterministically, on every
+// adoption pass, forever; S3Store has no equivalent cap, so this store must
+// not invent a stricter one. A wedged edge that never starts answering still
+// fails fast — that's what ResponseHeaderTimeout below is for.
 const callTimeout = 30 * time.Second
 
 // store is the client half of the door: release.Store spoken over base's
@@ -62,10 +71,22 @@ func New(base, name, token string) (release.Store, error) {
 		return nil, fmt.Errorf("fleetapi: invalid base %q: want an absolute URL", base)
 	}
 	return &store{
-		base:   strings.TrimSuffix(base, "/"),
-		name:   name,
-		token:  token,
-		client: &http.Client{Timeout: callTimeout},
+		base:  strings.TrimSuffix(base, "/"),
+		name:  name,
+		token: token,
+		// No Client.Timeout (see callTimeout's comment): only the connect/TLS/
+		// response-header phase is bounded, so a slow-but-progressing artifact
+		// transfer can still finish.
+		client: &http.Client{Transport: &http.Transport{
+			Proxy: http.ProxyFromEnvironment,
+			DialContext: (&net.Dialer{
+				Timeout:   callTimeout,
+				KeepAlive: 30 * time.Second,
+			}).DialContext,
+			TLSHandshakeTimeout:   callTimeout,
+			ResponseHeaderTimeout: callTimeout,
+			ExpectContinueTimeout: 1 * time.Second,
+		}},
 	}, nil
 }
 
@@ -168,13 +189,14 @@ func (s *store) Put(ctx context.Context, key string, body []byte, ifMatch string
 	}
 }
 
-// Delete is idempotent, matching release.Store's contract (and the door's:
-// storedoor.go always answers 204 for an in-scope key, deleted or not). A
-// 404 is folded into success too: the door's opacity means "out of scope"
-// and "already gone" are the SAME response by design (spec's central
-// security invariant), and the Store contract only ever asks Delete to be
-// idempotent — it has no notion of "delete refused", so there is nothing
-// more honest to report here than success.
+// Delete is idempotent, matching release.Store's contract: the door
+// (storedoor.go) always answers 204 for an in-scope key, deleted or not,
+// which is where the idempotency lives — NOT in this client folding a 404
+// into success. A 404 here is only ever a refusal (bad token, bad name, an
+// out-of-scope key, a malformed key, a misrouted base): it is never "already
+// gone", because "already gone" is exactly the case the door answers 204.
+// Treating it as success would make a mis-credentialled client report every
+// delete as having worked.
 func (s *store) Delete(ctx context.Context, key string) error {
 	req, err := s.newRequest(ctx, http.MethodDelete, s.objectURL(key), nil)
 	if err != nil {
@@ -185,13 +207,11 @@ func (s *store) Delete(ctx context.Context, key string) error {
 		return errorf("delete %s: %w", key, err)
 	}
 	defer resp.Body.Close()
-	io.Copy(io.Discard, resp.Body) //nolint:errcheck
-	switch resp.StatusCode {
-	case http.StatusNoContent, http.StatusNotFound:
-		return nil
-	default:
-		return errorf("delete %s: unexpected status %d", key, resp.StatusCode)
+	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+	if resp.StatusCode != http.StatusNoContent {
+		return errorf("delete %s: unexpected status %d: %s", key, resp.StatusCode, strings.TrimSpace(string(respBody)))
 	}
+	return nil
 }
 
 // List is the door's /store/list — see listDecode. Note the spec's callout:
