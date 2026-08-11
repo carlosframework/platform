@@ -9,6 +9,7 @@ variable "data_bucket_name" {
 }
 
 variable "deployment_bucket_arn" {
-  description = "ARN of the existing deployment bucket the host reads releases/status from and writes heartbeats to."
+  description = "ARN of the existing deployment bucket the host reads releases/status from and writes heartbeats to. Optional (default \"\"): a fleet-API box (fleet API surface, issue #73) reaches the platform's deployment bucket over the console's edge with its tunnel token, not a direct IAM grant — leave this unset and no deployment-bucket statement is emitted. Only a grandfathered direct-S3 box needs it set."
   type        = string
+  default     = ""
 }

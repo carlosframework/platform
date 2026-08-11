@@ -14,6 +14,7 @@ package host
 
 import (
 	"context"
+	"errors"
 	"log"
 	"os"
 	"time"
@@ -46,17 +47,28 @@ func logshipLoop(sink *applog.Sink, box string) {
 	}()
 
 	ctx := context.Background()
-	bucket := resolveStatusBucket(os.Getenv)
-	if bucket == "" {
-		log.Printf("agent: logship loop disabled: neither CARLOS_STATUS_BUCKET nor CARLOS_DEPLOYMENT_BUCKET is set")
-		return
-	}
-	s, err := release.NewS3Store(ctx, bucket)
+	// Same store selection as statusLoop/metricsLoop (agent.go's
+	// openStatusStore): a bucket wins, and a cut-over fleet box with no bucket
+	// ships through the edge's store door instead of going silent.
+	//
+	// The keys stay UNPREFIXED — deliberately unlike status and metrics, which
+	// rebase under CARLOS_STATUS_PREFIX. A log chunk is the app's own data
+	// (applog.Prefix = release.AppPrefix + "logs/"), and the console reads it
+	// straight from the platform layout (applog.ReadWindow over
+	// apps/<sqid>/<app>/logs/**); rebasing under fleets/<name>/ would file a
+	// fleet box's logs somewhere `carlos logs` never looks. The door's write
+	// ACL admits exactly this shape for the box's own account (aclWrite's
+	// segment-exact apps/<sqid>/<app>/logs/** scope).
+	s, target, err := openStatusStore(ctx, os.Getenv)
 	if err != nil {
-		log.Printf("agent: logship loop disabled: %v", err)
+		if errors.Is(err, errNoStatusStore) {
+			log.Printf("agent: logship loop disabled: neither CARLOS_STATUS_BUCKET nor CARLOS_DEPLOYMENT_BUCKET is set")
+		} else {
+			log.Printf("agent: logship loop disabled: %v", err)
+		}
 		return
 	}
-	log.Printf("agent: logship loop armed (10s ticks, event fast-flush), publishing to bucket %s", bucket)
+	log.Printf("agent: logship loop armed (10s ticks, event fast-flush), publishing to %s", target)
 
 	pending := make(map[applog.AppKey][]applog.Record)
 	pruned := "" // last hour a prune ran for, "" = not yet

@@ -3,9 +3,11 @@
 # IAM principal, since there is no EC2 instance profile to lean on off-cloud.
 #
 # Residency is enforced the same way as region-host: the principal reaches
-# the deployment bucket plus ITS OWN region's data bucket and nothing else.
-# A wrong-region host fails loudly at the IAM layer, same property as every
-# cloud host.
+# ITS OWN region's data bucket and nothing else. A wrong-region host fails
+# loudly at the IAM layer, same property as every cloud host. The deployment
+# bucket is grandfathered-optional (var.deployment_bucket_arn, default "")
+# — a fleet-API box needs no platform-bucket grant at all; see the
+# aws_iam_user_policy.host_deployment_bucket comment below.
 #
 # The data bucket follows the deployment-buckets convention for this class
 # of bucket (infra/modules/README.md, infra/modules/deployment-buckets/
@@ -58,8 +60,8 @@ resource "aws_iam_access_key" "host" {
   user = aws_iam_user.host.name
 }
 
-# Scope: the deployment bucket + THIS region's data bucket and nothing
-# else — wrong-region-fails-at-IAM, same property as every cloud host.
+# Scope: THIS region's data bucket, always — wrong-region-fails-at-IAM, same
+# property as every cloud host.
 #
 # The action list is not independently chosen: region-host's
 # aws_iam_role_policy.host_buckets (infra/modules/region-host/main.tf) is
@@ -74,18 +76,6 @@ resource "aws_iam_user_policy" "host" {
     Version = "2012-10-17"
     Statement = [
       {
-        Sid      = "DeploymentBucketObjects"
-        Effect   = "Allow"
-        Action   = ["s3:GetObject", "s3:PutObject", "s3:DeleteObject"]
-        Resource = ["${var.deployment_bucket_arn}/*"]
-      },
-      {
-        Sid      = "DeploymentBucketList"
-        Effect   = "Allow"
-        Action   = ["s3:ListBucket", "s3:GetBucketLocation"]
-        Resource = [var.deployment_bucket_arn]
-      },
-      {
         Sid      = "OwnRegionDataObjects"
         Effect   = "Allow"
         Action   = ["s3:GetObject", "s3:PutObject", "s3:DeleteObject"]
@@ -96,6 +86,36 @@ resource "aws_iam_user_policy" "host" {
         Effect   = "Allow"
         Action   = ["s3:ListBucket", "s3:GetBucketLocation"]
         Resource = [aws_s3_bucket.data.arn]
+      },
+    ]
+  })
+}
+
+# Deployment-bucket grant: GRANDFATHERED, direct-S3 boxes only. A fleet-API
+# box (issue #73) never needs this — it reaches the platform's deployment
+# bucket through the console's edge, over the same tunnel token it dials
+# with, so var.deployment_bucket_arn is left "" and this whole statement
+# (and the IAM policy resource carrying it) is omitted. count, not a dynamic
+# block, matches the same optional-statement pattern used by
+# aws_iam_role_policy.host_route53 in the region-host module.
+resource "aws_iam_user_policy" "host_deployment_bucket" {
+  count = var.deployment_bucket_arn != "" ? 1 : 0
+  name  = "carlos-remote-host-${var.region_code}-deployment-bucket"
+  user  = aws_iam_user.host.name
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Sid      = "DeploymentBucketObjects"
+        Effect   = "Allow"
+        Action   = ["s3:GetObject", "s3:PutObject", "s3:DeleteObject"]
+        Resource = ["${var.deployment_bucket_arn}/*"]
+      },
+      {
+        Sid      = "DeploymentBucketList"
+        Effect   = "Allow"
+        Action   = ["s3:ListBucket", "s3:GetBucketLocation"]
+        Resource = [var.deployment_bucket_arn]
       },
     ]
   })

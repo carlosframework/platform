@@ -766,14 +766,16 @@ func metricsLoop(execRoot string, stampedUnits func() []string) {
 	}()
 
 	ctx := context.Background()
-	bucket := resolveStatusBucket(os.Getenv)
-	if bucket == "" {
-		log.Printf("agent: metrics loop disabled: neither CARLOS_STATUS_BUCKET nor CARLOS_DEPLOYMENT_BUCKET is set")
-		return
-	}
-	raw, err := release.NewS3Store(ctx, bucket)
+	// Same selection rule statusLoop uses, in one place for both (agent.go's
+	// openStatusStore): a status/deployment bucket wins and keeps direct S3;
+	// a fleet box with neither set publishes through the edge's store door.
+	raw, target, err := openStatusStore(ctx, os.Getenv)
 	if err != nil {
-		log.Printf("agent: metrics loop disabled: %v", err)
+		if errors.Is(err, errNoStatusStore) {
+			log.Printf("agent: metrics loop disabled: neither CARLOS_STATUS_BUCKET nor CARLOS_DEPLOYMENT_BUCKET is set")
+		} else {
+			log.Printf("agent: metrics loop disabled: %v", err)
+		}
 		return
 	}
 	// s is what metricsFlush/alertTick actually read/write through: the same
@@ -785,8 +787,11 @@ func metricsLoop(execRoot string, stampedUnits func() []string) {
 	// metricsview lists metrics/boxes/) and an alert would page the
 	// platform's own webhook for customer hardware. Empty prefix (every
 	// platform box today) is a pure passthrough — see the package doc
-	// comment's CARLOS_STATUS_PREFIX entry.
-	s := release.NewPrefixStore(raw, os.Getenv("CARLOS_STATUS_PREFIX"))
+	// comment's CARLOS_STATUS_PREFIX entry. resolveStatusPrefix, not a bare
+	// env read: on a door-backed fleet box an empty prefix would put every
+	// flush outside the door's write ACL, so that branch defaults to
+	// fleets/<fleet>/.
+	s := release.NewPrefixStore(raw, resolveStatusPrefix(os.Getenv))
 
 	box := metricsBoxLabel(os.Getenv, readMachineID())
 	statePath := filepath.Join(dataDir(), "monitor", "alerts.json")
@@ -795,7 +800,7 @@ func metricsLoop(execRoot string, stampedUnits func() []string) {
 	logRejectedAlertOverrides(os.Getenv)
 	webhookURL := os.Getenv("CARLOS_ALERT_WEBHOOK")
 
-	log.Printf("agent: metrics loop armed (60s ticks, 5min flush), publishing to bucket %s", bucket)
+	log.Printf("agent: metrics loop armed (60s ticks, 5min flush), publishing to %s", target)
 
 	sm := &sampler{}
 	probes := realSampleProbes(execRoot, stampedUnits)

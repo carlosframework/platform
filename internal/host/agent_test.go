@@ -7,12 +7,15 @@ import (
 	"encoding/base64"
 	"errors"
 	"log"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -1199,6 +1202,425 @@ func TestFastSweepBouncesAWarmHibernatingCanary(t *testing.T) {
 	}
 }
 
+// ---- store selection: bucket, dir, or the fleet store door (spec F5) -------
+
+// doorHit is one request the fake door saw, reduced to the parts these tests
+// reason about: which call it was, and the two headers that prove WHICH box
+// made it (fleetapi sends the tunnel token and channel name on every request).
+type doorHit struct{ Method, Path, Auth, Name string }
+
+// doorFake stands in for the edge's store door. It answers the single GET
+// these tests drive and records every request, so a test can assert both
+// halves of the F5 rule: that a bucketless fleet box's store really does
+// speak to the door under its channel identity, and — the regression pin that
+// matters more — that a bucket-configured box never sends it anything.
+type doorFake struct {
+	url  string
+	mu   sync.Mutex
+	hits []doorHit
+}
+
+func newDoorFake(t *testing.T) *doorFake {
+	t.Helper()
+	d := &doorFake{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		d.mu.Lock()
+		d.hits = append(d.hits, doorHit{r.Method, r.URL.Path, r.Header.Get("Authorization"), r.Header.Get("Carlos-Tunnel-Name")})
+		d.mu.Unlock()
+		if r.Method == http.MethodGet && r.URL.Path == "/store/o/control/serial" {
+			w.Header().Set("ETag", `"e1"`)
+			_, _ = w.Write([]byte("42"))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	t.Cleanup(srv.Close)
+	d.url = srv.URL
+	return d
+}
+
+func (d *doorFake) seen() []doorHit {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return append([]doorHit(nil), d.hits...)
+}
+
+// fleetDoorEnv is the env a fleet box that has been CUT OVER carries: fleet
+// identity plus tunnel address/credential, and deliberately no bucket and no
+// AWS credentials at all — the whole point of the door.
+func fleetDoorEnv(doorURL string) map[string]string {
+	return map[string]string{
+		"CARLOS_FLEET":        "pi",
+		"CARLOS_FLEET_BOX":    "pi-box",
+		"CARLOS_TUNNEL_URL":   doorURL,
+		"CARLOS_TUNNEL_TOKEN": "tok-123",
+	}
+}
+
+// awsEnvForS3Store makes release.NewS3Store constructible in a test without
+// network or a developer's real profile — the same shape internal/release's
+// own S3 tests use. Nothing is ever called on the resulting client here; these
+// tests only assert which store TYPE the selection built.
+func awsEnvForS3Store(t *testing.T) {
+	t.Helper()
+	t.Setenv("AWS_ACCESS_KEY_ID", "k")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "s")
+	t.Setenv("AWS_SESSION_TOKEN", "")
+	t.Setenv("AWS_REGION", "eu-west-1")
+	t.Setenv("AWS_EC2_METADATA_DISABLED", "true")
+}
+
+// TestOpenDeployStoreSelection pins spec F5's whole rule for the store every
+// converge loop on the box reads through. The migration fallback is the
+// load-bearing half: a bucket or dir still set must win OUTRIGHT, before fleet
+// identity is even consulted, or rolling this branch out would silently move
+// every already-working fleet box onto a door it may not be able to reach.
+func TestOpenDeployStoreSelection(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+
+	t.Run("fleet box with no bucket speaks the door", func(t *testing.T) {
+		door := newDoorFake(t)
+		s, err := openDeployStoreEnv(ctx, envFunc(fleetDoorEnv(door.url)))
+		if err != nil {
+			t.Fatalf("openDeployStoreEnv: %v", err)
+		}
+		body, etag, err := s.Get(ctx, "control/serial")
+		if err != nil {
+			t.Fatalf("Get through the door: %v", err)
+		}
+		if string(body) != "42" || etag != `"e1"` {
+			t.Fatalf("Get = %q, %q; want \"42\", \"e1\"", body, etag)
+		}
+		hits := door.seen()
+		if len(hits) != 1 {
+			t.Fatalf("door saw %d requests, want 1: %+v", len(hits), hits)
+		}
+		if hits[0].Path != "/store/o/control/serial" {
+			t.Fatalf("door path = %q, want /store/o/control/serial", hits[0].Path)
+		}
+		// The identity on the wire is the channel identity the edge dials —
+		// "<fleet>/<label>", never the hashed status pseudonym.
+		if hits[0].Name != "pi/pi-box" {
+			t.Fatalf("Carlos-Tunnel-Name = %q, want pi/pi-box", hits[0].Name)
+		}
+		if hits[0].Auth != "Bearer tok-123" {
+			t.Fatalf("Authorization = %q, want the tunnel token", hits[0].Auth)
+		}
+	})
+
+	t.Run("dir set wins on a fleet box, door untouched", func(t *testing.T) {
+		door := newDoorFake(t)
+		env := fleetDoorEnv(door.url)
+		env["CARLOS_DEPLOYMENT_DIR"] = dir
+		s, err := openDeployStoreEnv(ctx, envFunc(env))
+		if err != nil {
+			t.Fatalf("openDeployStoreEnv: %v", err)
+		}
+		if _, ok := s.(*release.DirStore); !ok {
+			t.Fatalf("store = %T, want *release.DirStore — a configured dir must win", s)
+		}
+		if _, _, err := s.Get(ctx, "control/serial"); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("Get = %v, want the dir store's not-exist", err)
+		}
+		if hits := door.seen(); len(hits) != 0 {
+			t.Fatalf("door saw %+v, want zero requests — a dir-configured box must never reach it", hits)
+		}
+	})
+
+	t.Run("bucket set wins on a fleet box, door untouched", func(t *testing.T) {
+		awsEnvForS3Store(t)
+		door := newDoorFake(t)
+		env := fleetDoorEnv(door.url)
+		env["CARLOS_DEPLOYMENT_BUCKET"] = "carlos-deploy"
+		s, err := openDeployStoreEnv(ctx, envFunc(env))
+		if err != nil {
+			t.Fatalf("openDeployStoreEnv: %v", err)
+		}
+		if _, ok := s.(*release.S3Store); !ok {
+			t.Fatalf("store = %T, want *release.S3Store — a configured bucket must win", s)
+		}
+		if hits := door.seen(); len(hits) != 0 {
+			t.Fatalf("door saw %+v, want zero requests — a bucket-configured box must never reach it", hits)
+		}
+	})
+
+	t.Run("platform box is unchanged", func(t *testing.T) {
+		s, err := openDeployStoreEnv(ctx, envFunc(map[string]string{"CARLOS_DEPLOYMENT_DIR": dir}))
+		if err != nil {
+			t.Fatalf("openDeployStoreEnv: %v", err)
+		}
+		if _, ok := s.(*release.DirStore); !ok {
+			t.Fatalf("store = %T, want *release.DirStore", s)
+		}
+		_, err = openDeployStoreEnv(ctx, envFunc(map[string]string{}))
+		if err == nil || !strings.Contains(err.Error(), "neither CARLOS_DEPLOYMENT_BUCKET nor CARLOS_DEPLOYMENT_DIR is set") {
+			t.Fatalf("unconfigured platform box err = %v, want today's message verbatim", err)
+		}
+	})
+
+	t.Run("fleet box with no bucket and no tunnel env fails loudly", func(t *testing.T) {
+		for _, missing := range []string{"CARLOS_TUNNEL_URL", "CARLOS_TUNNEL_TOKEN"} {
+			env := fleetDoorEnv("https://tunnel.example.com")
+			delete(env, missing)
+			_, err := openDeployStoreEnv(ctx, envFunc(env))
+			if err == nil {
+				t.Fatalf("missing %s: want an error, got a store", missing)
+			}
+			if !strings.Contains(err.Error(), "pi/pi-box") || !strings.Contains(err.Error(), missing) {
+				t.Fatalf("missing %s: err = %v, want it to name the box and the variable", missing, err)
+			}
+			// The token must never be quoted back into an error a log line or
+			// a status page could carry.
+			if strings.Contains(err.Error(), "tok-123") {
+				t.Fatalf("err leaks the tunnel token: %v", err)
+			}
+		}
+	})
+
+	t.Run("unusable fleet identity with no bucket names the identity", func(t *testing.T) {
+		_, err := openDeployStoreEnv(ctx, envFunc(map[string]string{
+			"CARLOS_FLEET":        "pi",
+			"CARLOS_TUNNEL_NAME":  "legacy-box", // no "pi/" prefix: underivable label
+			"CARLOS_TUNNEL_URL":   "https://tunnel.example.com",
+			"CARLOS_TUNNEL_TOKEN": "tok-123",
+		}))
+		if err == nil || !strings.Contains(err.Error(), "CARLOS_TUNNEL_NAME") {
+			t.Fatalf("err = %v, want the identity error, not the generic no-bucket line", err)
+		}
+	})
+}
+
+// TestOpenStatusStoreSelection pins the same rule for the status/metrics
+// store, including the ledger call it makes deliberately: the door serves the
+// DEPLOYMENT store, so a fleet box that names its own CARLOS_STATUS_BUCKET
+// keeps direct S3 for status — bucket-set-wins, on purpose.
+func TestOpenStatusStoreSelection(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("fleet box with no bucket speaks the door", func(t *testing.T) {
+		door := newDoorFake(t)
+		s, target, err := openStatusStore(ctx, envFunc(fleetDoorEnv(door.url)))
+		if err != nil {
+			t.Fatalf("openStatusStore: %v", err)
+		}
+		if _, _, err := s.Get(ctx, "control/serial"); err != nil {
+			t.Fatalf("Get through the door: %v", err)
+		}
+		if hits := door.seen(); len(hits) != 1 || hits[0].Name != "pi/pi-box" {
+			t.Fatalf("door hits = %+v, want one request as pi/pi-box", hits)
+		}
+		if !strings.Contains(target, "pi/pi-box") {
+			t.Fatalf("armed-log target = %q, want it to name the door identity", target)
+		}
+	})
+
+	t.Run("status bucket set on a fleet box keeps direct S3", func(t *testing.T) {
+		awsEnvForS3Store(t)
+		door := newDoorFake(t)
+		env := fleetDoorEnv(door.url)
+		env["CARLOS_STATUS_BUCKET"] = "carlos-status"
+		s, target, err := openStatusStore(ctx, envFunc(env))
+		if err != nil {
+			t.Fatalf("openStatusStore: %v", err)
+		}
+		if _, ok := s.(*release.S3Store); !ok {
+			t.Fatalf("store = %T, want *release.S3Store", s)
+		}
+		if target != "bucket carlos-status" {
+			t.Fatalf("target = %q, want %q", target, "bucket carlos-status")
+		}
+		if hits := door.seen(); len(hits) != 0 {
+			t.Fatalf("door saw %+v, want zero requests", hits)
+		}
+	})
+
+	t.Run("deployment bucket fallback still applies", func(t *testing.T) {
+		awsEnvForS3Store(t)
+		door := newDoorFake(t)
+		env := fleetDoorEnv(door.url)
+		env["CARLOS_DEPLOYMENT_BUCKET"] = "carlos-deploy"
+		s, target, err := openStatusStore(ctx, envFunc(env))
+		if err != nil {
+			t.Fatalf("openStatusStore: %v", err)
+		}
+		if _, ok := s.(*release.S3Store); !ok {
+			t.Fatalf("store = %T, want *release.S3Store", s)
+		}
+		if target != "bucket carlos-deploy" {
+			t.Fatalf("target = %q, want %q", target, "bucket carlos-deploy")
+		}
+		if hits := door.seen(); len(hits) != 0 {
+			t.Fatalf("door saw %+v, want zero requests", hits)
+		}
+	})
+
+	t.Run("platform box with no bucket stays unconfigured", func(t *testing.T) {
+		_, _, err := openStatusStore(ctx, envFunc(map[string]string{"CARLOS_DEPLOYMENT_DIR": t.TempDir()}))
+		if !errors.Is(err, errNoStatusStore) {
+			t.Fatalf("err = %v, want errNoStatusStore — a DIR deployment publishes no status", err)
+		}
+	})
+
+	t.Run("fleet box with no bucket and no tunnel env fails loudly", func(t *testing.T) {
+		env := fleetDoorEnv("https://tunnel.example.com")
+		delete(env, "CARLOS_TUNNEL_TOKEN")
+		_, _, err := openStatusStore(ctx, envFunc(env))
+		if err == nil || errors.Is(err, errNoStatusStore) {
+			t.Fatalf("err = %v, want a loud construction error, not the unconfigured sentinel", err)
+		}
+	})
+}
+
+// TestResolveStatusPrefixDefaultsOnTheDoorBranch pins the fix for a fleet box
+// that would otherwise 404 forever: through the door, the write ACL admits
+// only fleets/<own fleet>/**, so a door-backed box with an EMPTY
+// CARLOS_STATUS_PREFIX must rebase itself rather than write at the shared
+// platform root. Bucket-backed boxes keep today's semantics exactly — an
+// empty prefix there IS the correct shared root.
+func TestResolveStatusPrefixDefaultsOnTheDoorBranch(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		env  map[string]string
+		want string
+	}{
+		{"platform box, no prefix", map[string]string{"CARLOS_STATUS_BUCKET": "b"}, ""},
+		{"platform box, explicit prefix", map[string]string{"CARLOS_STATUS_BUCKET": "b", "CARLOS_STATUS_PREFIX": "x/"}, "x/"},
+		{"bucket-backed fleet box keeps its own setting", map[string]string{
+			"CARLOS_FLEET": "pi", "CARLOS_FLEET_BOX": "pi-box",
+			"CARLOS_STATUS_BUCKET": "b", "CARLOS_STATUS_PREFIX": "fleets/pi/",
+		}, "fleets/pi/"},
+		{"bucket-backed fleet box with no prefix is left alone", map[string]string{
+			"CARLOS_FLEET": "pi", "CARLOS_FLEET_BOX": "pi-box", "CARLOS_STATUS_BUCKET": "b",
+		}, ""},
+		{"door-backed fleet box defaults", map[string]string{
+			"CARLOS_FLEET": "pi", "CARLOS_FLEET_BOX": "pi-box",
+			"CARLOS_TUNNEL_URL": "https://t.example.com", "CARLOS_TUNNEL_TOKEN": "tok",
+		}, "fleets/pi/"},
+		{"door-backed fleet box with an explicit prefix keeps it", map[string]string{
+			"CARLOS_FLEET": "pi", "CARLOS_FLEET_BOX": "pi-box",
+			"CARLOS_TUNNEL_URL": "https://t.example.com", "CARLOS_TUNNEL_TOKEN": "tok",
+			"CARLOS_STATUS_PREFIX": "custom/",
+		}, "custom/"},
+		{"no fleet, no bucket", map[string]string{}, ""},
+	} {
+		if got := resolveStatusPrefix(envFunc(c.env)); got != c.want {
+			t.Errorf("%s: resolveStatusPrefix = %q, want %q", c.name, got, c.want)
+		}
+	}
+}
+
+// TestDoorBackedStatusWriteLandsInTheFleetCorner is the behavior half: the two
+// lines statusLoop and metricsLoop actually run (openStatusStore +
+// NewPrefixStore over resolveStatusPrefix) must put a heartbeat at
+// fleets/<fleet>/status/boxes/..., the one place the door will accept it and
+// the exact layout the console's fleet page reads.
+func TestDoorBackedStatusWriteLandsInTheFleetCorner(t *testing.T) {
+	ctx := context.Background()
+	door := newDoorFake(t)
+	env := envFunc(fleetDoorEnv(door.url)) // no bucket, no CARLOS_STATUS_PREFIX
+
+	raw, _, err := openStatusStore(ctx, env)
+	if err != nil {
+		t.Fatalf("openStatusStore: %v", err)
+	}
+	store := release.NewPrefixStore(raw, resolveStatusPrefix(env))
+	// The door fake 404s anything but the serial, so the Put errors — the
+	// assertion is the KEY that went on the wire, not the response.
+	_, _ = store.Put(ctx, "status/boxes/pi-box.json", []byte("{}"), "")
+
+	hits := door.seen()
+	if len(hits) != 1 {
+		t.Fatalf("door saw %d requests, want 1: %+v", len(hits), hits)
+	}
+	if want := "/store/o/fleets/pi/status/boxes/pi-box.json"; hits[0].Path != want {
+		t.Fatalf("door path = %q, want %q — an unrebased key is outside the door's write ACL and 404s forever", hits[0].Path, want)
+	}
+}
+
+// TestRetentionLoopIsAPlatformBoxJob pins spec F6. A customer's box pruning
+// the PLATFORM's releases was wrong under direct S3 and is refused outright
+// through the door (its write ACL scopes a fleet to fleets/<fleet>/**), so a
+// fleet box must not arm the loop at all — one log line, then out, before it
+// ever opens a store.
+func TestRetentionLoopIsAPlatformBoxJob(t *testing.T) {
+	const skipLine = "agent: retention loop is a platform-box job — skipped on a fleet box (spec F6)"
+
+	t.Run("fleet box skips before arming", func(t *testing.T) {
+		logs := captureLog(t)
+		door := newDoorFake(t)
+		for k, v := range fleetDoorEnv(door.url) {
+			t.Setenv(k, v)
+		}
+		t.Setenv("CARLOS_DEPLOYMENT_BUCKET", "")
+		t.Setenv("CARLOS_DEPLOYMENT_DIR", "")
+
+		retentionLoop(testRegistry(t)) // must return; a fleet box never reaches the loop
+
+		if got := logs(); !strings.Contains(got, skipLine) {
+			t.Fatalf("log = %q, want the F6 skip line verbatim", got)
+		}
+		if hits := door.seen(); len(hits) != 0 {
+			t.Fatalf("door saw %+v, want zero — the skip must land BEFORE the store opens", hits)
+		}
+	})
+
+	t.Run("platform box still arms", func(t *testing.T) {
+		pub, _, err := ed25519.GenerateKey(nil)
+		if err != nil {
+			t.Fatalf("generate key: %v", err)
+		}
+		t.Setenv("CARLOS_FLEET", "")
+		t.Setenv("CARLOS_DEPLOYMENT_BUCKET", "")
+		t.Setenv("CARLOS_DEPLOYMENT_DIR", t.TempDir())
+		t.Setenv("CARLOS_RELEASE_PUBKEY", base64.StdEncoding.EncodeToString(pub))
+
+		// retentionLoop never returns once armed, so the arming log line is
+		// what proves it: run it in its own goroutine (it parks in a
+		// time.Sleep for a minute, long past the end of this test) against a
+		// synchronized sink, and wait for the line to appear.
+		var mu sync.Mutex
+		var buf bytes.Buffer
+		old, flags := log.Writer(), log.Flags()
+		log.SetOutput(writerFunc(func(p []byte) (int, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			return buf.Write(p)
+		}))
+		log.SetFlags(0)
+		t.Cleanup(func() { log.SetOutput(old); log.SetFlags(flags) })
+
+		// A REAL registry, never nil: this goroutine outlives the test and
+		// runs retentionPass a minute from now, which lists routes — nil
+		// would panic the whole test binary long after the test that started
+		// it has passed.
+		go retentionLoop(testRegistry(t))
+
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			mu.Lock()
+			got := buf.String()
+			mu.Unlock()
+			if strings.Contains(got, "agent: retention loop armed") {
+				if strings.Contains(got, skipLine) {
+					t.Fatalf("platform box took the fleet skip: %q", got)
+				}
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("retention loop never armed on a platform box; log = %q", got)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	})
+}
+
+// writerFunc adapts a func to io.Writer — the log sink above needs its own
+// mutex because the loop under test keeps running (and may keep logging)
+// after the test returns, which a bare bytes.Buffer would race on.
+type writerFunc func(p []byte) (int, error)
+
+func (f writerFunc) Write(p []byte) (int, error) { return f(p) }
 // ---- stamped units for the metrics sweep (#110 column) ----------------------
 
 // TestStampedUnitNamesDedupesAndSkipsUnstamped pins the metrics sweep's one

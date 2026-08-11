@@ -41,6 +41,18 @@ Follow infra/remote-host.md with these dev-platform values:
   shows UNREACHABLE in the fleet view and `carlos status -live`; instances
   resume when it re-dials. This is the approved demo posture.
 
+**Flipping to the fleet API (issue #73, branch `worktree-fleet-api`, not yet
+merged):** once that branch is on `main` and rolled to the dev edge, drop
+`CARLOS_DEPLOYMENT_BUCKET` from the standard agent env on this box, and drop
+the platform-bucket half of `region-remote-host`'s IAM grant
+(`deployment_bucket_arn` unset on the `pi-fleet` tofu root — the module
+defaults it to `""` and simply omits that statement). Keep
+`AWS_SHARED_CREDENTIALS_FILE`/`CARLOS_HIBERNATE_BUCKET` exactly as above —
+the Pi still owns its data bucket directly. `CARLOS_STATUS_PREFIX` becomes
+optional at that point too (an unset value defaults to `fleets/<name>/` on
+the door branch); keep the explicit line above until this doc is updated
+post-merge, or drop it once verified.
+
 Seeding: scripts/seed-pi-demo.sh (batches of ≤10/day — console limiter;
 re-running an already-seeded batch is safe but not free, since the limiter
 counts attempts, not successes, so only re-run a batch that actually
