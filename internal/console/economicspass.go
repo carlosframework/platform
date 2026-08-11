@@ -5,8 +5,13 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"strings"
 	"time"
 
+	"github.com/aws/aws-sdk-go-v2/aws"
+	awss3 "github.com/aws/aws-sdk-go-v2/service/s3"
+
+	"github.com/carlosframework/platform/internal/objstore"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/usage"
 )
@@ -44,7 +49,9 @@ func (s *Server) economicsPass(ctx context.Context, now time.Time) error {
 	if err := s.censusPass(ctx, date); err != nil {
 		log.Printf("console: census pass %s: %v", date, err)
 	}
-	// Task 9 adds: s.storagePass(ctx, date)
+	if err := s.storagePass(ctx, date); err != nil {
+		log.Printf("console: storage pass %s: %v", date, err)
+	}
 	// Task 10 adds: s.statementsPass(ctx, now)
 	// Task 12 adds: s.billPass(ctx, now)
 	return nil
@@ -101,4 +108,97 @@ func (s *Server) censusPass(ctx context.Context, date string) error {
 	day := usage.CensusDay{V: 1, Date: date, Accounts: accounts}
 	_, err = usage.CreateDayObject(ctx, s.cfg.Releases, key, day)
 	return err
+}
+
+// storagePass sizes every app's deployment-bucket prefix, plus its tenant
+// object store when one is provisioned, create-only per day. Requires the
+// bucket to support sized listings (release.SizeLister); a store that
+// cannot answer marks the day's sweep absent rather than lying with zeros.
+func (s *Server) storagePass(ctx context.Context, date string) error {
+	key := usage.StorageDayKey(date)
+	if _, _, err := s.cfg.Releases.Get(ctx, key); err == nil {
+		return nil // today already written (by us or a sibling console)
+	}
+	sizer, ok := s.cfg.Releases.(release.SizeLister)
+	if !ok {
+		log.Printf("console: storage pass: bucket store does not support sized listings; skipping")
+		return nil
+	}
+	// ListDirs (both DirStore and S3Store) returns each child as a FULL,
+	// slash-terminated prefix — "apps/bab/", not "bab" — so the next level's
+	// call takes that string straight back as its own prefix, and the bare
+	// name for map keys/AppPrefix is recovered by trimming both ends.
+	acctPrefixes, err := s.cfg.Releases.ListDirs(ctx, "apps/")
+	if err != nil {
+		return err
+	}
+	day := usage.StorageDay{V: 1, Date: date, Apps: map[string]usage.AppStorage{}}
+	for _, acctPrefix := range acctPrefixes {
+		acct := strings.TrimSuffix(strings.TrimPrefix(acctPrefix, "apps/"), "/")
+		appPrefixes, err := s.cfg.Releases.ListDirs(ctx, acctPrefix)
+		if err != nil {
+			return err
+		}
+		for _, appPrefix := range appPrefixes {
+			app := strings.TrimSuffix(strings.TrimPrefix(appPrefix, acctPrefix), "/")
+			sizes, err := sizer.ListSizes(ctx, release.AppPrefix(acct, app))
+			if err != nil {
+				return err
+			}
+			var st usage.AppStorage
+			for _, ks := range sizes {
+				st.BucketBytes += ks.Size
+			}
+			if rec, _, err := objstore.Get(ctx, s.cfg.Releases, acct, app); err == nil && rec != nil && rec.Provisioned != nil {
+				n, serr := s.sizeStore(ctx, rec.Provisioned)
+				if serr != nil {
+					log.Printf("console: storage pass: store %s/%s: %v", acct, app, serr)
+					st.StoreUnswept = true
+				} else {
+					st.StoreBytes = n
+				}
+			}
+			day.Apps[acct+"/"+app] = st
+		}
+	}
+	_, err = usage.CreateDayObject(ctx, s.cfg.Releases, key, day)
+	return err
+}
+
+// sizeStore routes through the test seam or the real S3 sizer.
+func (s *Server) sizeStore(ctx context.Context, p *objstore.Provisioned) (int64, error) {
+	if s.storeSizer != nil {
+		return s.storeSizer(ctx, p)
+	}
+	return sizeProvisionedStore(ctx, p)
+}
+
+// sizeProvisionedStore sums a tenant object store's live bytes with a
+// paginated ListObjectsV2, using an S3 client built exactly the way
+// objstore.NewAWSProvisioner builds its own (objstore.S3ClientFor: region +
+// optional endpoint override for S3-compatible backends).
+func sizeProvisionedStore(ctx context.Context, p *objstore.Provisioned) (int64, error) {
+	client, err := objstore.S3ClientFor(ctx, p.Region, p.Endpoint)
+	if err != nil {
+		return 0, err
+	}
+	var total int64
+	var token *string
+	for {
+		out, err := client.ListObjectsV2(ctx, &awss3.ListObjectsV2Input{
+			Bucket:            aws.String(p.Bucket),
+			ContinuationToken: token,
+		})
+		if err != nil {
+			return 0, err
+		}
+		for _, obj := range out.Contents {
+			total += aws.ToInt64(obj.Size)
+		}
+		if !aws.ToBool(out.IsTruncated) {
+			break
+		}
+		token = out.NextContinuationToken
+	}
+	return total, nil
 }

@@ -268,6 +268,11 @@ type Server struct {
 	// dashboard and every owner's app-metrics page don't each re-sweep 48h of
 	// chunks per request.
 	metricsCache metricsCache
+	// storeSizer is the storage pass's test seam for sizing a provisioned
+	// tenant object store: nil means "use the real S3 sizer"
+	// (sizeProvisionedStore, economicspass.go); tests inject a fake so a
+	// sweep can be proven to degrade ("unswept") without live AWS.
+	storeSizer func(ctx context.Context, p *objstore.Provisioned) (int64, error)
 	// shipSem bounds how many `carlos ship` uploads (apicli.go,
 	// handleAPIShip) may run AT ONCE, as opposed to s.cli.ship, which
 	// bounds them over TIME. A rate limiter is a counter; it says nothing

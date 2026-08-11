@@ -3,13 +3,25 @@ package console
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
 
+	"github.com/carlosframework/platform/internal/objstore"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/usage"
+)
+
+// fixtureAcct/fixtureApp are the account and app buildFixtures (view_test.go)
+// actually ships releases under: release.OpsAccount ("bab") owns both "kass"
+// and "otherapp" routes, but only "kass" gets shipped artifacts
+// (apps/bab/kass/releases/...) — "otherapp" has a registry route and no
+// bucket prefix at all, so it never appears in a storage sweep.
+const (
+	fixtureAcct = release.OpsAccount
+	fixtureApp  = "kass"
 )
 
 func TestEconomicsPassWritesCensusOnce(t *testing.T) {
@@ -115,5 +127,95 @@ func TestStoreAccountsListsAll(t *testing.T) {
 		if a.Sqid == sqid {
 			t.Fatalf("Accounts() returned a soft-deleted account: %+v", a)
 		}
+	}
+}
+
+func TestStoragePassSizesAppsAndDegradesStores(t *testing.T) {
+	fx := newConsoleFixture(t)
+	ctx := context.Background()
+
+	// The fixture bucket already has releases under apps/<acct>/<app>/ from
+	// buildFixtures; add a known-size object under one of those app prefixes
+	// and read its acct/app from the fixture rather than hardcoding.
+	if _, err := fx.rel.Put(ctx, "apps/"+fixtureAcct+"/"+fixtureApp+"/releases/x.tgz", make([]byte, 2048), ""); err != nil {
+		t.Fatal(err)
+	}
+
+	fx.srv.storeSizer = func(ctx context.Context, p *objstore.Provisioned) (int64, error) {
+		return 0, errors.New("endpoint down")
+	}
+
+	if err := fx.srv.storagePass(ctx, "2026-08-11"); err != nil {
+		t.Fatal(err)
+	}
+	raw, _, err := fx.rel.Get(ctx, usage.StorageDayKey("2026-08-11"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var day usage.StorageDay
+	if err := json.Unmarshal(raw, &day); err != nil {
+		t.Fatal(err)
+	}
+	app := day.Apps[fixtureAcct+"/"+fixtureApp]
+	if app.BucketBytes < 2048 {
+		t.Fatalf("bucket bytes = %d, want >= 2048", app.BucketBytes)
+	}
+	// buildFixtures provisions no object store for this app — the injected
+	// storeSizer (which always errors) must never even be consulted, so the
+	// app must not come back marked unswept.
+	if app.StoreUnswept {
+		t.Fatal("app with no provisioned store came back StoreUnswept")
+	}
+
+	// Idempotence: a second run the same day must not error or rewrite.
+	before := string(raw)
+	if err := fx.srv.storagePass(ctx, "2026-08-11"); err != nil {
+		t.Fatal(err)
+	}
+	after, _, _ := fx.rel.Get(ctx, usage.StorageDayKey("2026-08-11"))
+	if string(after) != before {
+		t.Fatal("second storage pass rewrote the day")
+	}
+}
+
+// TestStoragePassMarksUnreachableStoreUnswept: buildFixtures seeds no
+// provisioned object store, so this test writes a minimal objstore.Record
+// with a Provisioned block directly and confirms a sizer failure marks the
+// day's entry StoreUnswept rather than lying with a zero byte count.
+func TestStoragePassMarksUnreachableStoreUnswept(t *testing.T) {
+	fx := newConsoleFixture(t)
+	ctx := context.Background()
+
+	rec := &objstore.Record{
+		Provisioned: &objstore.Provisioned{
+			Bucket: "test-tenant-bucket",
+			Region: "us-east-1",
+		},
+	}
+	if _, err := objstore.Put(ctx, fx.rel, fixtureAcct, fixtureApp, rec, ""); err != nil {
+		t.Fatal(err)
+	}
+
+	fx.srv.storeSizer = func(ctx context.Context, p *objstore.Provisioned) (int64, error) {
+		return 0, errors.New("endpoint down")
+	}
+
+	if err := fx.srv.storagePass(ctx, "2026-08-11"); err != nil {
+		t.Fatal(err)
+	}
+	raw, _, err := fx.rel.Get(ctx, usage.StorageDayKey("2026-08-11"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var day usage.StorageDay
+	if err := json.Unmarshal(raw, &day); err != nil {
+		t.Fatal(err)
+	}
+	app := day.Apps[fixtureAcct+"/"+fixtureApp]
+	if !app.StoreUnswept {
+		t.Fatalf("app with unreachable store = %+v, want StoreUnswept", app)
+	}
+	if app.StoreBytes != 0 {
+		t.Fatalf("app.StoreBytes = %d, want 0 when unswept", app.StoreBytes)
 	}
 }
