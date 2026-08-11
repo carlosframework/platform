@@ -596,6 +596,63 @@ func TestAppMoveRefusesWhenRoutesAgree(t *testing.T) {
 	}
 }
 
+// A PARTIAL mismatch is not a move. The Settings card is only offered when
+// every non-platform route disagrees (AllMismatched), but a direct POST — or a
+// tab left open across a re-stamp — reaches the handler regardless, and the
+// target it derives is only the FIRST route's account. Here that first route
+// (docs.* sorts before kass.*, and List orders by host) is the ONLY one
+// stamped elsewhere: acting on it would move the whole record to where a
+// minority of the app's hosts deploy from, converting a partial disagreement
+// into a total one the other way. The routes are the repair, so the handler
+// says so — before the card, and before anything is written.
+func TestAppMoveRefusesAPartialMismatch(t *testing.T) {
+	fx := newConsoleFixture(t)
+	const destID = 4444
+	// A destination that would otherwise pass every later check — known to the
+	// console, and one paul belongs to — so the refusal can only be the
+	// disagreement itself.
+	if err := fx.st.CreateAccount(destID, "cdef", "Second", "paul@keymail.dev", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if err := fx.st.AddMember(destID, "paul@keymail.dev", RoleOwner, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	// One of kass's two routes re-stamped, and it is the one that sorts first.
+	fx.addRoute(t, registry.Route{Host: "docs.kass.carlosapp.dev", Kind: "static", Status: "ready",
+		Version: "v1", App: "kass", Account: "cdef", Hibernate: true})
+	c := signInPaul(t, fx)
+	csrf := sessionToken(t, fx, c)
+
+	// Unconfirmed: no card, because a card here would claim the app's hosts
+	// already read from Second when only one of them does.
+	status, loc, body := postForm(t, c, fx.u("/apps/kass/move"), url.Values{"csrf": {csrf}})
+	if status != http.StatusSeeOther || loc != fx.path("/apps/kass/settings") {
+		t.Fatalf("partial-mismatch move = %d -> %q:\n%s", status, loc, body)
+	}
+	notACard(t, body)
+	if _, _, page := get(t, c, fx.ts.URL+loc); !strings.Contains(page,
+		"routes disagree among themselves") {
+		t.Fatalf("no routes-disagree refusal flash:\n%s", page)
+	}
+
+	// Confirmed, straight at the door: same refusal, and nothing moved.
+	status, loc, body = postGated(t, fx, c, fx.u("/apps/kass/move"),
+		url.Values{"csrf": {csrf}, "confirmed": {"1"}, "to": {"cdef"}})
+	if status != http.StatusSeeOther || loc != fx.path("/apps/kass/settings") {
+		t.Fatalf("confirmed partial-mismatch move = %d -> %q:\n%s", status, loc, body)
+	}
+	if _, _, page := get(t, c, fx.ts.URL+loc); !strings.Contains(page,
+		"routes disagree among themselves") {
+		t.Fatalf("no routes-disagree refusal flash on the confirmed POST:\n%s", page)
+	}
+	if has, err := fx.st.HasAppIn(OpsAccountID, "kass"); err != nil || !has {
+		t.Fatalf("HasAppIn(ops) = %v %v, want the record where it was", has, err)
+	}
+	if has, err := fx.st.HasAppIn(destID, "kass"); err != nil || has {
+		t.Fatalf("HasAppIn(dest) = %v %v, want nothing moved to the minority account", has, err)
+	}
+}
+
 // ---- the Settings page ------------------------------------------------------
 
 // The rename form is offered while the name is still only a record here, and
