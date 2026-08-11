@@ -108,6 +108,22 @@ type Edge struct {
 	// to its socket/addr, or goes unserved if it has neither — the same
 	// nil-means-disabled convention as act/cache/staticStore.
 	tunnels *TunnelHub
+	// door, when non-nil, is the fleet store door (storedoor.go): the five
+	// release.Store operations served over HTTPS under /store/ on the SAME
+	// reserved hostname the hub answers on, so a fleet box needs no AWS
+	// credentials on the deployment bucket. It exists only when BOTH halves
+	// it needs are configured — the hub (its only credential source) and the
+	// deployment store (EnableStatic's handle, reused, never a second
+	// client) — so armStoreDoor is called from both EnableXxx, whichever
+	// lands second. nil = /store/ falls through to the hub's own 404, the
+	// same nil-means-disabled convention as act/cache/staticStore.
+	door *storeDoor
+	// fleetAccounts is the reload-time fleet→account-sqid snapshot the door's
+	// ACL is derived from, refreshed on the SAME pass that feeds the hub's
+	// dynamic auth table (Reload, below) so a box's credentials and its
+	// tenancy can never come from two different reads of the registry.
+	// Atomic: written by Reload while requests are being served.
+	fleetAccounts atomic.Pointer[map[string]string]
 	// cache, when non-nil, answers cacheable GET/HEAD requests without ever
 	// invoking the hibernation activator or the backend — the mitigation
 	// this whole feature exists for. nil disables caching entirely.
@@ -163,6 +179,7 @@ func (e *Edge) EnableStatic(store release.Store, pub ed25519.PublicKey, cacheDir
 	e.staticPub = pub
 	e.staticCacheDir = cacheDir
 	e.staticRecheck = staticRecheck
+	e.armStoreDoor()
 }
 
 // EnableCache wires a response cache into the edge. Called once at startup
@@ -178,6 +195,39 @@ func (e *Edge) EnableCache(cache *Cache) {
 // Reload afterwards, tunnel routes stay skipped from the last table build.
 func (e *Edge) EnableTunnels(hub *TunnelHub) {
 	e.tunnels = hub
+	e.armStoreDoor()
+}
+
+// armStoreDoor builds (or clears) the fleet store door from whatever is
+// configured now. Called from both EnableStatic and EnableTunnels because the
+// door needs one thing from each and the two are wired in either order at
+// startup (enableStaticFromEnv runs first today, but a caller composing an
+// Edge by hand — every test does — must not have to know that). A deployment
+// with no release pubkey configured therefore has no store handle and so no
+// door: /store/ then reaches the hub, which 404s it, byte-identically.
+func (e *Edge) armStoreDoor() {
+	if e.tunnels == nil || e.staticStore == nil {
+		e.door = nil
+		return
+	}
+	e.door = &storeDoor{hub: e.tunnels, store: e.staticStore, fleetAccount: e.fleetAccount}
+}
+
+// fleetAccount resolves an authenticated fleet name to its owning account's
+// sqid from the last reload's snapshot. A fleet the snapshot does not carry
+// (created since the last reload, or deleted) has no tenancy, so the door
+// answers it nothing — the same convergence bound as its channel credentials,
+// which come from the same pass.
+func (e *Edge) fleetAccount(fleet string) (string, bool) {
+	m := e.fleetAccounts.Load()
+	if m == nil {
+		return "", false
+	}
+	sqid, ok := (*m)[fleet]
+	if !ok || sqid == "" {
+		return "", false
+	}
+	return sqid, true
 }
 
 // SetStaticRecheck tunes how long a static route trusts a resolved channel
@@ -384,6 +434,22 @@ func (e *Edge) Reload() error {
 			return err
 		}
 		e.tunnels.SetDynamicAuth(auth)
+		// The store door's tenancy map, from the SAME pass: a box's
+		// credentials and the account its reads are scoped to must never come
+		// from two different reads of the registry. ListFleets goes over a
+		// fresh connection (like FleetChannelAuth above), so a fleet the
+		// console created moments ago is visible here rather than stuck
+		// behind a stale WAL snapshot on the long-lived handle. Same
+		// all-or-nothing error contract as everything else in Reload.
+		fleets, err := e.reg.ListFleets()
+		if err != nil {
+			return err
+		}
+		accounts := make(map[string]string, len(fleets))
+		for _, f := range fleets {
+			accounts[f.Name] = f.Account
+		}
+		e.fleetAccounts.Store(&accounts)
 	}
 	e.upstreams.Store(&m)
 	// Reconcile the activator with the new route set: a host un-flagged (or
@@ -463,6 +529,16 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// hub ends its handshake in a hijack, so it must be handed the REAL
 	// ResponseWriter, never a recordingResponseWriter wrapping it.
 	if e.tunnels != nil && host == e.tunnels.Host() {
+		// The fleet store door (storedoor.go) shares this hostname, under
+		// /store/ — the same host gate as registration, which is the whole
+		// reason it is reachable at all: it is not a registry route, so no
+		// other host can ever reach it. /register and everything else stay
+		// the hub's. Ahead of the hub rather than behind it because the hub
+		// 404s any path that is not /register.
+		if e.door != nil && strings.HasPrefix(r.URL.Path, storeDoorPrefix) {
+			e.door.ServeHTTP(w, r)
+			return
+		}
 		e.tunnels.ServeHTTP(w, r)
 		return
 	}

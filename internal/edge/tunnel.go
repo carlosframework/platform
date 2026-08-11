@@ -259,8 +259,7 @@ func (h *TunnelHub) pingLoop(name string, cc *http2.ClientConn, raw net.Conn, dy
 // authenticate into fleet "", a name no real fleet has, and every ownership
 // check downstream compares against the fleet this returns.
 //
-// The
-// presented token is never compared in the clear — only its sha256 hex is,
+// The presented token is never compared in the clear — only its sha256 hex is,
 // against the stored hash — so a leaked dump of this table yields no usable
 // bearer token, and the compare is constant-time so a wrong token leaks no
 // prefix information by timing.
