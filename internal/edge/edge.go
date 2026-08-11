@@ -101,6 +101,12 @@ type Edge struct {
 	staticPub      ed25519.PublicKey
 	staticCacheDir string
 	staticRecheck  time.Duration
+	// usageMeter, when non-nil, is where ServeHTTP records the request/byte
+	// count of every route it serves (see EnableUsage). Atomic because it is
+	// armed by the agent role after Edge construction, mirroring how
+	// tunnelLoop attaches via the ready hook — serving may already be
+	// underway.
+	usageMeter atomic.Pointer[UsageMeter]
 	// tunnels, when non-nil, is the reverse-channel hub (tunnel.go): remote
 	// hosts register on its reserved hostname and routes with Tunnel set are
 	// proxied over the channel they name. nil = tunnel serving not configured
@@ -197,6 +203,12 @@ func (e *Edge) EnableTunnels(hub *TunnelHub) {
 	e.tunnels = hub
 	e.armStoreDoor()
 }
+
+// EnableUsage arms per-route request/byte metering. Called by the agent
+// role after construction (mirroring how tunnelLoop attaches via the ready
+// hook); the bare `carlos edge` role never calls it, so pure-proxy edges
+// meter nothing. Safe to call after serving has started (atomic).
+func (e *Edge) EnableUsage(m *UsageMeter) { e.usageMeter.Store(m) }
 
 // armStoreDoor builds (or clears) the fleet store door from whatever is
 // configured now. Called from both EnableStatic and EnableTunnels because the
@@ -546,6 +558,21 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		e.unknownHost(w, r)
 		return
+	}
+
+	// Meter every route this box serves except the platform's own status
+	// host (not billable) — wrapping w here, once, before the upgrade/cache
+	// branching below, is what makes all three dispatch shapes (hibernating,
+	// cacheable, plain) plus the upgrade path count through this single
+	// site: the defer fires after whichever branch actually served the
+	// request. Deliberately placed after the tunnel-hostname and store-door
+	// returns above (edge.go:531-544) — that hostname isn't a registry
+	// route, so up.route isn't defined yet there, and neither one is
+	// billable traffic.
+	if m := e.usageMeter.Load(); m != nil && up.route.Kind != "status" {
+		var bytes int64
+		w = &countingWriter{ResponseWriter: w, n: &bytes}
+		defer func() { m.Record(up.route, 1, bytes) }()
 	}
 
 	// A Connection: Upgrade request (a WebSocket handshake, typically GET)
