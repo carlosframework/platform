@@ -2,7 +2,9 @@ package console
 
 import (
 	"context"
+	"fmt"
 	"log"
+	"os"
 	"time"
 
 	"github.com/carlosframework/platform/internal/release"
@@ -57,6 +59,21 @@ func (s *Server) censusPass(ctx context.Context, date string) error {
 	key := usage.CensusDayKey(date)
 	if _, _, err := s.cfg.Releases.Get(ctx, key); err == nil {
 		return nil // today already written (by us or a sibling console)
+	}
+	// Guard both the unconfigured and the unmounted-volume case before
+	// opening: registry.Open goes through sql.Open, which creates and
+	// migrates an EMPTY sqlite file at whatever path it's given, missing
+	// file or not. Left unguarded, a console booted with no registry path
+	// or an unmounted registry volume would read that empty DB as zero
+	// routes and CreateDayObject an all-zero census day — create-only, so
+	// that day could never be corrected, plus a stray sqlite file left at
+	// the registry path. Mirrors instanceHealth's same-shaped guard for the
+	// empty-string case (apiinstances.go:207).
+	if s.cfg.Registry == "" {
+		return fmt.Errorf("console: census pass: no registry configured")
+	}
+	if _, err := os.Stat(s.cfg.Registry); err != nil {
+		return fmt.Errorf("console: census pass: registry %s: %w", s.cfg.Registry, err)
 	}
 	reg, err := openRegistry(s.cfg.Registry)
 	if err != nil {
