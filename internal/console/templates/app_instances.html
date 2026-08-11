@@ -4,6 +4,19 @@
 {{template "appnav" .}}
 
 <h2>Running</h2>
+{{if or .InstanceRows .InstanceQuery.Q .InstanceQuery.Health}}
+<form method="get" class="listctl">
+  <input type="search" name="q" value="{{.InstanceQuery.Q}}" placeholder="Filter addresses" aria-label="Filter addresses">
+  {{if .InstanceQuery.Health}}<input type="hidden" name="health" value="{{healthSlug .InstanceQuery.Health}}">{{end}}
+  <button>Filter</button>
+</form>
+<p class="small">
+  <a href="?{{if .InstanceQuery.Q}}q={{.InstanceQuery.Q}}{{end}}"{{if not .InstanceQuery.Health}} aria-current="true"{{end}}>All</a>
+  {{range .InstancePage.Links}}
+  · <a href="?health={{.Slug}}{{if $.InstanceQuery.Q}}&amp;q={{$.InstanceQuery.Q}}{{end}}"{{if .Active}} aria-current="true"{{end}}>{{.Word}} {{.Count}}</a>
+  {{end}}
+</p>
+{{end}}
 {{if .InstanceRows}}
 <div class="tablewrap">
 <table class="instances">
@@ -27,6 +40,9 @@
 <p class="small">Version is what each copy reports it is running — a dash means
 it hasn't reported yet. Charts cover the last 48 hours; the memory line is drawn
 against that copy's own peak.</p>
+{{if .InstancePage.NextURL}}<p class="small"><a href="{{.InstancePage.NextURL}}">Next {{len .InstanceRows}} shown of {{.InstancePage.Total}} →</a></p>{{end}}
+{{else if or .InstanceQuery.Q .InstanceQuery.Health}}
+<p>No addresses match.</p>
 {{else}}
 <p>Nothing running yet. Publish a version, then give it a web address:</p>
 {{if .AttachEnable}}<pre><code>{{.AttachEnable}}

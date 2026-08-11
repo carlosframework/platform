@@ -99,6 +99,9 @@ var templates = template.Must(template.New("").Funcs(template.FuncMap{
 	// see alertValueText. LoadMetrics only ever returns firing rules, so an
 	// alert row always carries a value; there is no nil case to dash out.
 	"alertVal": alertValueText,
+	// healthSlug: the Running tab's health-filter links and the hidden
+	// carried-filter field both need a health word's URL form (listquery.go).
+	"healthSlug": healthSlug,
 	// bytesOrDash renders a byte count in the smallest unit that keeps it
 	// readable; nil (no reading, from a unit that reported CPU but not
 	// memory/IO that tick) is "—", never a fabricated 0 B.
@@ -588,6 +591,13 @@ type page struct {
 
 	// App Instances: the one table — routes joined with their readings.
 	InstanceRows []InstanceRow
+
+	// App Instances: the search/health-filter/cursor controls (Task 8) —
+	// InstancePage is the computed page (rows, counts, links, pager),
+	// InstanceQuery is the parsed request so the form and links re-render
+	// what the viewer asked for.
+	InstancePage  instancePage
+	InstanceQuery instanceQuery
 
 	// App Logs (apilogs.go's sibling page): the merged timeline plus the
 	// filter state the form re-renders with. Empty LogRows with LogsErr ""
@@ -1725,7 +1735,12 @@ func (s *Server) handleAppInstances(w http.ResponseWriter, r *http.Request) {
 	}
 	p.Instances = s.instances.Report(r.Context(), p.Detail.Routes)
 	p.AppMetrics = s.appResourceMetrics(r.Context(), p.Detail, acct)
-	p.InstanceRows = assembleInstanceRows(p.Detail, acct, p.AppMetrics)
+	q := parseInstanceQuery(r.URL.Query())
+	rows := assembleInstanceRows(p.Detail, acct, p.AppMetrics)
+	pg := pageInstanceRows(rows, q, instancePageSize)
+	p.InstanceRows = pg.Rows
+	p.InstancePage = pg
+	p.InstanceQuery = q
 	// Placement (Task 6): where this app runs, and where else it could. Soft
 	// like everything else on this tab — a failed read costs the section's
 	// certainty (AppPlacementKnown) and a flash, never the page.
@@ -1736,7 +1751,11 @@ func (s *Server) handleAppInstances(w http.ResponseWriter, r *http.Request) {
 	if warn != "" && p.FlashErr == "" {
 		p.FlashErr = warn
 	}
-	if len(p.InstanceRows) == 0 {
+	// The empty state keys off the app's UNFILTERED rows, not the filtered
+	// page: a filter that matches nothing shows "no matches" (below), never
+	// the attach-onboarding copy — that copy is only true when the app has
+	// no instances at all.
+	if len(rows) == 0 {
 		p.AttachCmd, p.AttachEnable = s.attachHint(r.Context(), acct.Sqid, p.AppName, "stable")
 	}
 	s.render(w, http.StatusOK, "app_instances", p)

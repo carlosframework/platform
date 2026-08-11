@@ -513,6 +513,19 @@ func TestOverviewInstancesPageRendersTable(t *testing.T) {
 	}
 }
 
+func TestInstancesPageFilters(t *testing.T) {
+	fx := newConsoleFixture(t)
+	c := signInPaul(t, fx)
+	status, _, body := get(t, c, fx.u("/apps/kass/instances?q=zzz-no-such-host"))
+	if status != http.StatusOK || !strings.Contains(body, "No addresses match.") {
+		t.Fatalf("filtered-empty state missing (%d):\n%s", status, body)
+	}
+	status, _, body = get(t, c, fx.u("/apps/kass/instances?health=running"))
+	if status != http.StatusOK {
+		t.Fatalf("health filter = %d", status)
+	}
+}
+
 func TestOverviewVerdict(t *testing.T) {
 	cases := []struct {
 		name    string
