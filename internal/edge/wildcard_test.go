@@ -481,6 +481,33 @@ func TestNilDelegatedSourceIsFine(t *testing.T) {
 	}
 }
 
+// TestPlatformParentsWinOverDelegated exercises the precedence rule refresh()
+// enforces: a delegated entry that collides with a static domain or falls
+// under the apps domain is dropped before it can hijack a PLATFORM parent's
+// challenge — that parent's TXT must still publish directly, never into the
+// delegation zone where no customer CNAME exists.
+func TestPlatformParentsWinOverDelegated(t *testing.T) {
+	w := newWildcardManager([]string{"go.tito.io"}, "oncarlos.com",
+		func() []string { return []string{"app.bab.oncarlos.com"} },
+		func() []string { return []string{"go.tito.io", "bab.oncarlos.com", "woodstar.app"} },
+		"acme.oncarlos.com", autocert.DirCache(t.TempDir()), &fakeDNS{})
+	w.refresh()
+
+	// Colliding entries lose: both the static domain and the dynamic
+	// per-account parent publish their challenge directly, exactly as if
+	// they had never appeared in the delegated source.
+	if got, want := w.challengeFQDN("go.tito.io"), "_acme-challenge.go.tito.io"; got != want {
+		t.Errorf("static collision: challengeFQDN = %q, want %q", got, want)
+	}
+	if got, want := w.challengeFQDN("bab.oncarlos.com"), "_acme-challenge.bab.oncarlos.com"; got != want {
+		t.Errorf("apps-domain collision: challengeFQDN = %q, want %q", got, want)
+	}
+	// A genuinely foreign delegated parent still gets the delegated form.
+	if got, want := w.challengeFQDN("woodstar.app"), "_acme-challenge.woodstar.app.acme.oncarlos.com"; got != want {
+		t.Errorf("non-colliding delegated: challengeFQDN = %q, want %q", got, want)
+	}
+}
+
 func TestNewWildcardFromEnvDelegationZone(t *testing.T) {
 	t.Setenv("CARLOS_WILDCARD_DOMAINS", "go.tito.io")
 	t.Setenv("CARLOS_DNS_PROVIDER", "dnsimple")
@@ -493,5 +520,24 @@ func TestNewWildcardFromEnvDelegationZone(t *testing.T) {
 	}
 	if w.delegationZone != "acme.oncarlos.com" {
 		t.Errorf("delegationZone = %q, want lowercased+trimmed acme.oncarlos.com", w.delegationZone)
+	}
+}
+
+// TestNewWildcardFromEnvInvalidDelegationZoneDegrades covers "validate at
+// boot, degrade don't die": a malshaped CARLOS_ACME_DELEGATION_ZONE must
+// never stop the edge from booting wildcards — it just turns delegation off
+// while per-host and direct (own-zone) DNS-01 keep covering everyone else.
+func TestNewWildcardFromEnvInvalidDelegationZoneDegrades(t *testing.T) {
+	t.Setenv("CARLOS_WILDCARD_DOMAINS", "go.tito.io")
+	t.Setenv("CARLOS_DNS_PROVIDER", "dnsimple")
+	t.Setenv("CARLOS_DNSIMPLE_TOKEN", "test-token")
+	t.Setenv("CARLOS_ACME_DELEGATION_ZONE", "*.bad zone")
+	e := &Edge{}
+	w := newWildcardFromEnv(e, autocert.DirCache(t.TempDir()))
+	if w == nil {
+		t.Fatal("invalid delegation zone must not stop the edge from booting")
+	}
+	if w.delegationZone != "" {
+		t.Errorf("delegationZone = %q, want empty (delegation off)", w.delegationZone)
 	}
 }
