@@ -404,3 +404,49 @@ func TestUnitOwnerMatchesStampedUnitColumn(t *testing.T) {
 		t.Fatalf("unitOwner(stamped unit) = %q %q %v", acct, app, ok)
 	}
 }
+
+// TestStatementsPassRejectsInvalidStorageAccountSegment: a legacy
+// unqualified app prefix (apps/<app>/releases/, no account segment) makes
+// storagePass mint a StorageDay key whose segment before "/" is an APP
+// name, not an account sqid. release.ValidAccount is letters-only 3-16
+// chars, so a plain lowercase app name like "kass" happens to pass it too
+// — this fixture uses "my-app" (a hyphen, legal for release.ValidApp,
+// illegal for release.ValidAccount) as the bogus account segment, the same
+// shape storagePass would actually produce for an app whose name isn't
+// letters-only. statementsPass must not mint a statement under that bogus
+// key; the bytes must land on release.OpsAccount instead.
+func TestStatementsPassRejectsInvalidStorageAccountSegment(t *testing.T) {
+	fx := newConsoleFixture(t)
+	ctx := context.Background()
+	now := time.Date(2026, 8, 11, 6, 0, 0, 0, time.UTC)
+
+	if release.ValidAccount("my-app") {
+		t.Fatal("test fixture assumption broken: \"my-app\" passes release.ValidAccount")
+	}
+
+	putStoreJSON(t, fx.rel, usage.StorageDayKey("2026-08-10"), usage.StorageDay{
+		V: 1, Date: "2026-08-10", Apps: map[string]usage.AppStorage{
+			"my-app/releases": {BucketBytes: 31 * 1e9}, // 1 GB-month over 31 days
+		},
+	})
+
+	if err := fx.srv.statementsPass(ctx, now); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, _, err := fx.rel.Get(ctx, usage.StatementKey("my-app", "2026-08")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("statement minted under the bogus account key \"my-app\": err=%v", err)
+	}
+
+	raw, _, err := fx.rel.Get(ctx, usage.StatementKey(release.OpsAccount, "2026-08"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var st usage.Statement
+	if err := json.Unmarshal(raw, &st); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := st.Meters[usage.MeterStorageGBMonth], 1.0; math.Abs(got-want) > 1e-9 {
+		t.Fatalf("ops storage_gb_month = %v, want %v (invalid segment's bytes must land here)", got, want)
+	}
+}

@@ -82,10 +82,11 @@ func (s *Server) openPassRegistry() (*registry.Registry, error) {
 }
 
 // censusPass snapshots per-account app/route counts, create-only. Counted by
-// account NAME: release.RouteAccount normalizes a route with no account
-// (Route.Account == "") to release.OpsAccount, the deployment operator's
-// built-in account — so pre-accounts routes land in one place instead of
-// scattering under "".
+// account SQID (release.RouteAccount's output, e.g. "bab" — never the
+// console store's display Name, e.g. "ops"): release.RouteAccount normalizes
+// a route with no account (Route.Account == "") to release.OpsAccount, the
+// deployment operator's built-in account — so pre-accounts routes land in
+// one place instead of scattering under "".
 func (s *Server) censusPass(ctx context.Context, date string) error {
 	key := usage.CensusDayKey(date)
 	if _, _, err := s.cfg.Releases.Get(ctx, key); err == nil {
@@ -226,6 +227,17 @@ func unitOwner(routes []registry.Route, unit string) (acct, app string, ok bool)
 // deleted_at), so this pass stops upserting its statement from the day of
 // deletion onward — the account's last statement object simply stops moving
 // forward, rather than the month closing it out explicitly.
+//
+// Second known shortfall: unitOwner attributes a sampled unit against
+// s.cfg.Registry, which is this CONSOLE's own box-local registry, while this
+// pass iterates units published by every box under metrics/boxes/. On a
+// multi-box deployment a unit sampled on a box other than this console's own
+// can fail to match any route in this registry and silently fall to
+// release.OpsAccount, indistinguishable from the intended platform-overhead
+// fallback. Both production deployments are single-box today, so this is
+// currently inert; the structural fix is routes-as-bucket-records (PR #137,
+// unmerged), which would give every pass a registry view that spans boxes
+// instead of one box's local file.
 func (s *Server) statementsPass(ctx context.Context, now time.Time) error {
 	reg, err := s.openPassRegistry()
 	if err != nil {
@@ -259,6 +271,9 @@ func (s *Server) statementsPass(ctx context.Context, now time.Time) error {
 		}
 		return mm
 	}
+	// badStorageKeys logs a malformed storage-day key at most once per key
+	// for this whole pass, not once per day it recurs within the month.
+	badStorageKeys := map[string]bool{}
 
 	coveredDays := 0
 	for day := 1; day <= today; day++ {
@@ -332,6 +347,22 @@ func (s *Server) statementsPass(ctx context.Context, now time.Time) error {
 					acct := key
 					if i := strings.IndexByte(key, '/'); i >= 0 {
 						acct = key[:i]
+					}
+					// A legacy unqualified app prefix (apps/<app>/releases/,
+					// no account segment) makes storagePass mint a StorageDay
+					// key whose segment before "/" is an APP name, not an
+					// account sqid. Left unguarded, that mints a bogus
+					// statement (e.g. usage/accounts/kass/2026-08.json)
+					// polluting the sqid-keyed space Task 11 joins on — so an
+					// account segment that doesn't pass release.ValidAccount
+					// attributes to release.OpsAccount instead, same as an
+					// unmatched unit.
+					if !release.ValidAccount(acct) {
+						if !badStorageKeys[key] {
+							badStorageKeys[key] = true
+							log.Printf("console: statements pass: storage day %s: key %q has an invalid account segment %q; attributing to %s", date, key, acct, release.OpsAccount)
+						}
+						acct = release.OpsAccount
 					}
 					bytesTotal := ap.BucketBytes + ap.StoreBytes
 					touch(acct)[usage.MeterStorageGBMonth] += (float64(bytesTotal) / 1e9) / float64(daysInMonth)
