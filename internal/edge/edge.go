@@ -1367,8 +1367,8 @@ func RunWithActivatorReady(args []string, act Activator, cache *Cache, ready fun
 		e.OnReload(w.refresh)
 		w.refresh()
 		go w.run()
-		log.Printf("edge: wildcard certs on (static %v, apps domain %q)",
-			splitDomains(os.Getenv("CARLOS_WILDCARD_DOMAINS")), os.Getenv("PLATFORM_APPS_DOMAIN"))
+		log.Printf("edge: wildcard certs on (static %v, apps domain %q, delegation zone %q)",
+			splitDomains(os.Getenv("CARLOS_WILDCARD_DOMAINS")), os.Getenv("PLATFORM_APPS_DOMAIN"), w.delegationZone)
 	}
 
 	// The non-ACME :80 handler. Known hosts get the classic redirect to https

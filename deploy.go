@@ -59,8 +59,8 @@ func runDeploy(args []string) {
 	}
 
 	sess := requireDeployAPISession(*consoleFlag) // API-mode only: member verb
-	acct := apiAccount(acctRaw, acctIDRaw)
-	printUsing(stdout, sess) // printed HERE, once: runShipAPI's own banner is suppressed below
+	printUsing(stdout, sess)                      // printed HERE, once: runShipAPI's own banner is suppressed below
+	acct := resolvedAccount(sess, acctRaw, acctIDRaw)
 	ctx := context.Background()
 	recs, _, _, err := sess.instanceList(ctx, acct, *app, "", "")
 	if err != nil {

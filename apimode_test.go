@@ -114,6 +114,7 @@ func TestResolveModeAPI(t *testing.T) {
 func TestResolveModeNothing(t *testing.T) {
 	useTempCredentials(t)
 	clearDeploymentEnv(t)
+	forceTerminal(t, false) // pin: this asserts the NON-interactive refusal
 
 	sess, err := resolveMode("")
 	if sess != nil {
@@ -137,6 +138,7 @@ func TestResolveModeNothing(t *testing.T) {
 func TestResolveModeExpiredCredentialOnly(t *testing.T) {
 	useTempCredentials(t)
 	clearDeploymentEnv(t)
+	forceTerminal(t, false) // pin: this asserts the NON-interactive refusal
 
 	f, _ := loadCredentials()
 	f.put(credential{Console: "https://a.example", Address: "a@keymail.dev", Token: "t1", ExpiresAt: time.Now().Add(-time.Hour)})
@@ -2776,5 +2778,539 @@ func TestAPISessionCreateAppSendsPlace(t *testing.T) {
 	}
 	if sawPlaceKey && gotPlace != "" {
 		t.Fatalf("empty place must not travel as a non-empty value; got %q", gotPlace)
+	}
+}
+
+// accountsConsole is a console stub for the omitted--account resolution
+// tests: it serves GET /api/cli/apps with the given status and body, and
+// counts how often the endpoint is consulted.
+func accountsConsole(t *testing.T, status int, body string) (*apiSession, *int) {
+	t.Helper()
+	hits := 0
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/cli/apps" || r.Method != http.MethodGet {
+			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+			http.NotFound(w, r)
+			return
+		}
+		hits++
+		w.WriteHeader(status)
+		io.WriteString(w, body)
+	}))
+	t.Cleanup(ts.Close)
+	return newTestSession(ts.URL), &hits
+}
+
+func TestDefaultAccountSingleMembership(t *testing.T) {
+	useTempCredentials(t)
+	out := captureStdout(t)
+	s, hits := accountsConsole(t, http.StatusOK,
+		`{"accounts":[{"sqid":"bdk","name":"tom@keymail.dev","role":"owner","apps":[]}]}`)
+
+	a, err := s.defaultAccount(context.Background())
+	if err != nil || a.Seg != "bdk" || !a.Exact {
+		t.Fatalf("one membership = %+v, %v; want its sqid, exact", a, err)
+	}
+	if *hits != 1 {
+		t.Fatalf("endpoint hits = %d, want 1", *hits)
+	}
+	if !strings.Contains(out.String(), "account: tom@keymail.dev (bdk)") {
+		t.Fatalf("the resolved account must be printed; got:\n%s", out.String())
+	}
+}
+
+// forceTerminal pins interactiveTerminal for one test — the real check
+// reads process file descriptors, which a test controls in neither
+// direction (under `go test` stdin is /dev/null, a char device).
+func forceTerminal(t *testing.T, tty bool) {
+	t.Helper()
+	old := interactiveTerminal
+	interactiveTerminal = func() bool { return tty }
+	t.Cleanup(func() { interactiveTerminal = old })
+}
+
+func TestDefaultAccountSeveralNonTTY(t *testing.T) {
+	useTempCredentials(t)
+	captureStdout(t)
+	forceTerminal(t, false)
+	s, _ := accountsConsole(t, http.StatusOK,
+		`{"accounts":[{"sqid":"bdk","name":"tom@keymail.dev"},{"sqid":"bce","name":"acme"}]}`)
+
+	// No terminal: several memberships take the non-interactive refusal —
+	// which names every account.
+	_, err := s.defaultAccount(context.Background())
+	want := "you belong to several accounts — say which with -account: tom@keymail.dev (bdk), acme (bce)"
+	if err == nil || err.Error() != want {
+		t.Fatalf("several = %v\nwant %q", err, want)
+	}
+}
+
+func TestDefaultAccountChooserPicksSavesAndMemoizes(t *testing.T) {
+	useTempCredentials(t)
+	out := captureStdout(t)
+	forceTerminal(t, true)
+	oldIn := chooserIn
+	chooserIn = strings.NewReader("2\ny\n")
+	t.Cleanup(func() { chooserIn = oldIn })
+	s, hits := accountsConsole(t, http.StatusOK,
+		`{"accounts":[{"sqid":"bdk","name":"tom@keymail.dev"},{"sqid":"bce","name":"acme"}]}`)
+
+	a, err := s.defaultAccount(context.Background())
+	if err != nil || a.Seg != "bce" || !a.Exact {
+		t.Fatalf("chooser pick = %+v, %v; want acme's sqid, exact", a, err)
+	}
+	// y saved the pair to ./.carlos/config (cwd is a temp dir here).
+	cfg, err := loadConfig(filepath.Join(".carlos", "config"))
+	if err != nil || cfg.Account != "acme" || cfg.Console != s.console {
+		t.Fatalf("saved config = %+v, %v; want the acme/%s pair", cfg, err, s.console)
+	}
+	if !strings.Contains(out.String(), "saved: acme") {
+		t.Fatalf("the save must be confirmed:\n%s", out.String())
+	}
+
+	// Asking again is memoized: same answer, no second fetch, no second
+	// chooser (the input reader is already drained — a re-prompt would
+	// EOF into the refusal).
+	a2, err := s.defaultAccount(context.Background())
+	if err != nil || a2 != a {
+		t.Fatalf("second resolution = %+v, %v; want the memoized first", a2, err)
+	}
+	if *hits != 1 {
+		t.Fatalf("endpoint hits = %d, want 1 — resolution happens once per invocation", *hits)
+	}
+}
+
+func TestDefaultAccountChooserSaveFailureIsNotFatal(t *testing.T) {
+	useTempCredentials(t)
+	out := captureStdout(t)
+	forceTerminal(t, true)
+	oldIn := chooserIn
+	chooserIn = strings.NewReader("1\ny\n")
+	t.Cleanup(func() { chooserIn = oldIn })
+	s, _ := accountsConsole(t, http.StatusOK,
+		`{"accounts":[{"sqid":"bdk","name":"tom@keymail.dev"},{"sqid":"bce","name":"acme"}]}`)
+
+	// A read-only working directory: the config walk still reads fine
+	// (nothing exists to read), but MkdirAll(".carlos") cannot create.
+	cwd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(cwd, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(cwd, 0o755) })
+	// The human answered; the account is known; the save is bookkeeping.
+	// A read-only checkout must not turn the answer into a dead ship.
+	a, err := s.defaultAccount(context.Background())
+	if err != nil || a.Seg != "bdk" {
+		t.Fatalf("pick with failing save = %+v, %v; want the pick to stand", a, err)
+	}
+	if !strings.Contains(out.String(), "not saved") {
+		t.Fatalf("a failed save must be said out loud:\n%s", out.String())
+	}
+}
+
+func TestDefaultAccountOldConsoleFallsBackToOps(t *testing.T) {
+	useTempCredentials(t)
+	captureStdout(t)
+	s, _ := accountsConsole(t, http.StatusNotFound, "404 page not found\n")
+
+	a, err := s.defaultAccount(context.Background())
+	if err != nil || a.Seg != "ops" || a.Exact {
+		t.Fatalf("old console = %+v, %v; want the pre-discovery ops default", a, err)
+	}
+}
+
+func TestDefaultAccountOpsFallbackIsSaidOutLoud(t *testing.T) {
+	useTempCredentials(t)
+	out := captureStdout(t)
+	s, _ := accountsConsole(t, http.StatusNotFound, "404 page not found\n")
+
+	// The fallback must not be silent: an invisible ops followed by the
+	// membership 404 is the three-failures-deep riddle #157 is about.
+	if _, err := s.defaultAccount(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), "account: ops") || !strings.Contains(out.String(), s.console) {
+		t.Fatalf("the ops fallback must name itself and the console:\n%s", out.String())
+	}
+}
+
+func TestDefaultAccountZeroMemberships(t *testing.T) {
+	useTempCredentials(t)
+	captureStdout(t)
+	s, _ := accountsConsole(t, http.StatusOK, `{"accounts":[]}`)
+
+	if _, err := s.defaultAccount(context.Background()); err == nil ||
+		!strings.Contains(err.Error(), s.console) {
+		t.Fatalf("zero memberships = %v, want an error naming the console", err)
+	}
+}
+
+func TestDefaultAccountAuthErrorSurfaces(t *testing.T) {
+	useTempCredentials(t)
+	captureStdout(t)
+	s, _ := accountsConsole(t, http.StatusUnauthorized, `{"error":"token expired"}`)
+
+	// A 401 is an answer about the TOKEN, not about memberships — it must
+	// surface, never turn into an ops fallback that then 404s confusingly.
+	if _, err := s.defaultAccount(context.Background()); err == nil ||
+		!strings.Contains(err.Error(), "token expired") {
+		t.Fatalf("401 = %v, want the console's own diagnosis", err)
+	}
+}
+
+func TestDefaultAccountConfigDefault(t *testing.T) {
+	useTempCredentials(t)
+	out := captureStdout(t)
+	s, hits := accountsConsole(t, http.StatusOK, `{"accounts":[]}`)
+
+	// A config account paired with THIS console is honored without asking
+	// the console anything.
+	cfgPath := writeConfig(t, ".", `{"console": "`+s.console+`", "account": "acme"}`)
+	a, err := s.defaultAccount(context.Background())
+	if err != nil || a.Seg != "acme" || a.Exact {
+		t.Fatalf("config account = %+v, %v; want the name, resolved server-side", a, err)
+	}
+	if *hits != 0 {
+		t.Fatalf("endpoint hits = %d, want 0 — config answered it", *hits)
+	}
+	if !strings.Contains(out.String(), "acme") || !strings.Contains(out.String(), cfgPath) {
+		t.Fatalf("the config-sourced account and its file must be printed; got:\n%s", out.String())
+	}
+
+	// A config account with NO console is ignored: the pair is one fact,
+	// and an account key that applied to every console would let a
+	// checked-in file redirect ships across stacks. With zero memberships
+	// behind it, resolution reports those — proving the fall-through.
+	// (Each check below uses a fresh session: resolution memoizes per
+	// invocation, and these are separate invocations.)
+	writeConfig(t, ".", `{"account": "acme"}`)
+	s2 := newTestSession(s.console)
+	if _, err = s2.defaultAccount(context.Background()); err == nil ||
+		!strings.Contains(err.Error(), "no account") {
+		t.Fatalf("consoleless config account = %v, want fall-through to memberships", err)
+	}
+	if *hits != 1 {
+		t.Fatalf("endpoint hits = %d, want exactly the fall-through call", *hits)
+	}
+
+	// Paired with a DIFFERENT console it is ignored the same way.
+	writeConfig(t, ".", `{"console": "https://other.example", "account": "acme"}`)
+	s3 := newTestSession(s.console)
+	if _, err = s3.defaultAccount(context.Background()); err == nil ||
+		!strings.Contains(err.Error(), "no account") {
+		t.Fatalf("mismatched config console = %v, want fall-through to memberships", err)
+	}
+	if *hits != 2 {
+		t.Fatalf("endpoint hits = %d, want one per fall-through", *hits)
+	}
+}
+
+func TestConsoleMovedDetection(t *testing.T) {
+	from := "https://dashboard.example"
+	// The real case: a permanent redirect to a new https origin.
+	if e := consoleMoved(from, 308, "https://console.example/api/cli/apps"); e == nil ||
+		e.To != "https://console.example" {
+		t.Fatalf("308 = %+v, want console.example", e)
+	}
+	want := "this console has moved: https://dashboard.example -> https://console.example — run: carlos auth login -console https://console.example"
+	if e := consoleMoved(from, 301, "https://console.example/"); e == nil || e.Error() != want {
+		t.Fatalf("moved error = %v\nwant %q", e, want)
+	}
+	// Everything that must NOT read as "moved" — including TEMPORARY
+	// redirects: 302/307 are what SSO walls answer with, and "log in to
+	// accounts.google.com" is not a remedy.
+	for name, tc := range map[string]struct {
+		status   int
+		location string
+	}{
+		"non-redirect status":  {404, "https://console.example"},
+		"302 sso wall":         {302, "https://accounts.google.example"},
+		"307 temporary":        {307, "https://console.example"},
+		"no location":          {308, ""},
+		"relative location":    {308, "/somewhere"},
+		"same origin":          {308, from + "/new-path"},
+		"http off-box target":  {308, "http://console.example"},
+		"garbage location":     {308, "::not a url::"},
+		"schemeless authority": {308, "console.example/x"},
+	} {
+		if e := consoleMoved(from, tc.status, tc.location); e != nil {
+			t.Errorf("%s = %+v, want nil", name, e)
+		}
+	}
+}
+
+func TestRedirectsAreNeverFollowed(t *testing.T) {
+	useTempCredentials(t)
+	captureStdout(t)
+	forceTerminal(t, false)
+	// A "new" console that would answer if the client followed — its
+	// handler must never run.
+	followed := false
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		followed = true
+		w.Write([]byte(`{}`))
+	}))
+	t.Cleanup(target.Close)
+	old := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Location", target.URL+r.URL.Path)
+		w.WriteHeader(http.StatusPermanentRedirect)
+	}))
+	t.Cleanup(old.Close)
+
+	s := newTestSession(old.URL)
+	// GET (the case Go's default policy would have silently followed with
+	// Authorization stripped) and POST both surface the typed error.
+	_, _, err := s.getJSON(context.Background(), "/api/cli/apps")
+	if err == nil || !strings.Contains(err.Error(), "this console has moved: "+old.URL+" -> "+target.URL) {
+		t.Fatalf("GET through a redirect = %v", err)
+	}
+	_, _, err = s.postJSON(context.Background(), "/api/cli/apps/a/b/promote", map[string]string{})
+	if err == nil || !strings.Contains(err.Error(), "this console has moved") {
+		t.Fatalf("POST through a redirect = %v", err)
+	}
+	if followed {
+		t.Fatal("the client followed a redirect — Authorization would have crossed hosts")
+	}
+}
+
+// resetMovedOffer clears the once-per-process offer guard for one test.
+func resetMovedOffer(t *testing.T) {
+	t.Helper()
+	consoleMovedOffered = false
+	t.Cleanup(func() { consoleMovedOffered = false })
+}
+
+func TestConsoleMovedOfferLogsInAndRepointsConfig(t *testing.T) {
+	useTempCredentials(t)
+	clearDeploymentEnv(t)
+	out := captureStdout(t)
+	forceTerminal(t, true)
+	resetMovedOffer(t)
+	fc := newFakeConsole(t) // the console's NEW home — real device flow
+	old := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Location", fc.ts.URL+r.URL.Path)
+		w.WriteHeader(http.StatusPermanentRedirect)
+	}))
+	t.Cleanup(old.Close)
+	cfgPath := writeConfig(t, ".", `{"console": "`+old.URL+`", "account": "acme"}`)
+	oldIn := chooserIn
+	chooserIn = strings.NewReader("y\ny\n") // log in? yes. repoint config? yes.
+	t.Cleanup(func() { chooserIn = oldIn })
+
+	s := newTestSession(old.URL)
+	_, _, err := s.getJSON(context.Background(), "/api/cli/apps")
+	if err == nil || !strings.Contains(err.Error(), "re-run your command") {
+		t.Fatalf("offer accepted = %v, want the re-run message", err)
+	}
+	// The device flow really ran against the new host…
+	f, ferr := loadCredentials()
+	if ferr != nil || f.find(fc.ts.URL) == nil {
+		t.Fatalf("no credential for the new console after the offer: %v", ferr)
+	}
+	// …and the config was repointed, keeping the account key.
+	cfg, cerr := loadConfig(cfgPath)
+	if cerr != nil || cfg.Console != fc.ts.URL || cfg.Account != "acme" {
+		t.Fatalf("config after repoint = %+v, %v; want new console + acme kept", cfg, cerr)
+	}
+	if !strings.Contains(out.String(), "this console has moved") {
+		t.Fatalf("the move must be explained:\n%s", out.String())
+	}
+	if !strings.Contains(out.String(), "to point at "+fc.ts.URL) {
+		t.Fatalf("the repoint prompt must name the destination:\n%s", out.String())
+	}
+
+	// The offer already ran once this process: a second hit — a polling
+	// verb's next tick — gets the typed error and NO prompt, even with
+	// answers queued up.
+	out.Reset()
+	chooserIn = strings.NewReader("y\ny\n")
+	_, _, err = s.getJSON(context.Background(), "/api/cli/apps")
+	if err == nil || !strings.Contains(err.Error(), "this console has moved") {
+		t.Fatalf("second hit = %v, want the plain typed error", err)
+	}
+	if strings.Contains(out.String(), "[y/N]") {
+		t.Fatalf("a second prompt fired:\n%s", out.String())
+	}
+}
+
+// whoami's memberships line degrades silently even through a MOVED console
+// — a bonus line must never turn into a prompt (the quietConsoleOffers
+// suppression).
+func TestWhoamiStaysSilentThroughAMovedConsole(t *testing.T) {
+	useTempCredentials(t)
+	clearDeploymentEnv(t)
+	captureStdout(t)
+	forceTerminal(t, true)
+	resetMovedOffer(t)
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /auth/cli/whoami", func(w http.ResponseWriter, r *http.Request) {
+		json.NewEncoder(w).Encode(map[string]any{"address": "tom@keymail.dev"})
+	})
+	mux.HandleFunc("GET /api/cli/apps", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Location", "https://console.elsewhere.example/api/cli/apps")
+		w.WriteHeader(http.StatusPermanentRedirect)
+	})
+	ts := httptest.NewServer(mux)
+	t.Cleanup(ts.Close)
+	f, _ := loadCredentials()
+	f.put(credential{Console: ts.URL, Address: "tom@keymail.dev", Token: "tok",
+		CreatedAt: time.Now(), ExpiresAt: time.Now().Add(time.Hour)})
+	if err := f.save(); err != nil {
+		t.Fatal(err)
+	}
+
+	var out bytes.Buffer
+	if err := authWhoami(&out, []string{"-console", ts.URL}); err != nil {
+		t.Fatalf("whoami through a moved memberships endpoint: %v", err)
+	}
+	if strings.Contains(out.String(), "moved") || strings.Contains(out.String(), "[y/N]") ||
+		strings.Contains(out.String(), "accounts:") {
+		t.Fatalf("whoami must degrade to identity-only silence:\n%s", out.String())
+	}
+	if consoleMovedOffered {
+		t.Fatal("whoami consumed the once-per-process offer")
+	}
+}
+
+// resolveMode on a terminal offers to run the login it would otherwise
+// only name — and then the ORIGINAL command continues (#162).
+func TestResolveModeOffersLoginAndContinues(t *testing.T) {
+	useTempCredentials(t)
+	clearDeploymentEnv(t)
+	captureStdout(t)
+	forceTerminal(t, true)
+	fc := newFakeConsole(t)
+	writeConfig(t, ".", `{"console": "`+fc.ts.URL+`"}`)
+	oldIn := chooserIn
+	chooserIn = strings.NewReader("y\n")
+	t.Cleanup(func() { chooserIn = oldIn })
+
+	sess, err := resolveMode("")
+	if err != nil || sess == nil {
+		t.Fatalf("resolveMode after offered login = %v, %v", sess, err)
+	}
+	if sess.console != fc.ts.URL || sess.address != "paul@keymail.dev" {
+		t.Fatalf("session = %s as %s, want the fake console as paul", sess.console, sess.address)
+	}
+}
+
+func TestResolveModeOfferDeclinedKeepsTheError(t *testing.T) {
+	useTempCredentials(t)
+	clearDeploymentEnv(t)
+	captureStdout(t)
+	forceTerminal(t, true)
+	fc := newFakeConsole(t)
+	writeConfig(t, ".", `{"console": "`+fc.ts.URL+`"}`)
+	oldIn := chooserIn
+	chooserIn = strings.NewReader("n\n")
+	t.Cleanup(func() { chooserIn = oldIn })
+
+	_, err := resolveMode("")
+	if err == nil || !strings.Contains(err.Error(), "not logged in to "+fc.ts.URL) ||
+		!strings.Contains(err.Error(), "carlos auth login -console "+fc.ts.URL) {
+		t.Fatalf("declined offer = %v, want the original refusal verbatim", err)
+	}
+}
+
+func TestResolveModeNonTTYErrorsUnchanged(t *testing.T) {
+	useTempCredentials(t)
+	clearDeploymentEnv(t)
+	captureStdout(t)
+	forceTerminal(t, false)
+	fc := newFakeConsole(t)
+	writeConfig(t, ".", `{"console": "`+fc.ts.URL+`"}`)
+
+	// No prompt machinery runs at all: scripts get the string they have
+	// always matched.
+	_, err := resolveMode("")
+	if err == nil || !strings.Contains(err.Error(), "not logged in to "+fc.ts.URL) {
+		t.Fatalf("non-TTY = %v, want today's refusal", err)
+	}
+
+	// And the nothing-configured case keeps ITS exact wording too.
+	os.RemoveAll(".carlos")
+	if _, err := resolveMode(""); err == nil ||
+		!strings.Contains(err.Error(), "no deployment target configured") {
+		t.Fatalf("non-TTY unconfigured = %v", err)
+	}
+}
+
+func TestResolveModeExpiredOffersRelogin(t *testing.T) {
+	useTempCredentials(t)
+	clearDeploymentEnv(t)
+	out := captureStdout(t)
+	forceTerminal(t, true)
+	fc := newFakeConsole(t)
+	f, err := loadCredentials()
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.put(credential{Console: fc.ts.URL, Address: "paul@keymail.dev", Token: "stale",
+		CreatedAt: time.Now().Add(-48 * time.Hour), ExpiresAt: time.Now().Add(-time.Hour)})
+	if err := f.save(); err != nil {
+		t.Fatal(err)
+	}
+	oldIn := chooserIn
+	chooserIn = strings.NewReader("y\n")
+	t.Cleanup(func() { chooserIn = oldIn })
+
+	// Only one credential and it is expired — pick's "" branch reaches the
+	// expired-first rewrite, which must offer a re-login, and the fresh
+	// credential must carry the NEW token.
+	sess, err := resolveMode("")
+	if err != nil || sess == nil || sess.console != fc.ts.URL {
+		t.Fatalf("expired relogin = %v, %v", sess, err)
+	}
+	if !strings.Contains(out.String(), "has expired") {
+		t.Fatalf("the expiry must be said before the offer:\n%s", out.String())
+	}
+}
+
+func TestResolveModeUnconfiguredPromptsForURL(t *testing.T) {
+	useTempCredentials(t)
+	clearDeploymentEnv(t)
+	captureStdout(t)
+	forceTerminal(t, true)
+	fc := newFakeConsole(t)
+	oldIn := chooserIn
+	chooserIn = strings.NewReader(fc.ts.URL + "\n")
+	t.Cleanup(func() { chooserIn = oldIn })
+
+	// An empty answer keeps the original two-remedies error. (Checked
+	// FIRST — a successful login below leaves a credential behind, and
+	// resolveMode would simply use it.)
+	chooserIn = strings.NewReader("\n")
+	if _, err := resolveMode(""); err == nil ||
+		!strings.Contains(err.Error(), "no deployment target configured") {
+		t.Fatalf("empty URL = %v", err)
+	}
+
+	// Nothing configured anywhere: the URL prompt IS the consent — typing
+	// one goes straight into the login flow.
+	chooserIn = strings.NewReader(fc.ts.URL + "\n")
+	sess, err := resolveMode("")
+	if err != nil || sess == nil || sess.console != fc.ts.URL {
+		t.Fatalf("URL-prompt login = %v, %v", sess, err)
+	}
+}
+
+func TestResolvedAccountExplicitFlagsBypass(t *testing.T) {
+	useTempCredentials(t)
+	captureStdout(t)
+	s, hits := accountsConsole(t, http.StatusOK, `{"accounts":[]}`)
+
+	raw, rawID := "acme", ""
+	if a := resolvedAccount(s, &raw, &rawID); a.Seg != "acme" || a.Exact {
+		t.Fatalf("-account acme = %+v", a)
+	}
+	raw, rawID = "", "bdk"
+	if a := resolvedAccount(s, &raw, &rawID); a.Seg != "bdk" || !a.Exact {
+		t.Fatalf("-account-id bdk = %+v", a)
+	}
+	if *hits != 0 {
+		t.Fatalf("explicit flags must never consult the endpoint; hits = %d", *hits)
 	}
 }
