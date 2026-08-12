@@ -1755,6 +1755,76 @@ func TestSingleAddrWithHealthGets503Semantics(t *testing.T) {
 	}
 }
 
+// TestUpstreamStatesExportsProbeTable pins Task 6's accessor: the box status
+// snapshot's only door onto the probe table is Edge.UpstreamStates, which must
+// report exactly what the unexported proberSet holds — same hosts, same addrs,
+// same order — and must be safe to call on an edge with nothing probed (a
+// pure-proxy `carlos edge`, which is most of them), where it reports empty
+// rather than nil-panicking or inventing a host.
+func TestUpstreamStatesExportsProbeTable(t *testing.T) {
+	addrA, _ := countingBackend(t, "A")
+	dead := deadAddr(t)
+
+	reg := openReg(t)
+	if err := reg.Upsert(registry.Route{
+		Host: "ha.example.com", Kind: "service", Status: "ready",
+		Addrs:  addrA + "," + dead,
+		Health: healthJSON(t, frozenHealth()),
+	}); err != nil {
+		t.Fatalf("upsert: %v", err)
+	}
+	// A second, UNPROBED route: no health config, so it holds no prober and
+	// must not appear in the exported table at all.
+	if err := reg.Upsert(registry.Route{
+		Host: "plain.example.com", Kind: "service", Status: "ready", Addr: addrA,
+	}); err != nil {
+		t.Fatalf("upsert: %v", err)
+	}
+
+	e, err := New(reg, nil)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer e.probers.Stop()
+
+	got := e.UpstreamStates()
+	if len(got) != 1 {
+		t.Fatalf("UpstreamStates() = %+v, want exactly the one probed host", got)
+	}
+	states := got["ha.example.com"]
+	if len(states) != 2 || states[0].Addr != addrA || states[1].Addr != dead {
+		t.Fatalf("states = %+v, want [%s %s] in the route's addr order", states, addrA, dead)
+	}
+	// Optimistic start (prober.go rule 1) is what the snapshot reports for a
+	// freshly synced host — frozenHealth cannot have ticked a transition in.
+	for _, st := range states {
+		if !st.Up || st.Since.IsZero() {
+			t.Errorf("state %+v: a freshly synced upstream must be up with a Since stamp", st)
+		}
+	}
+
+	// The exported view is a COPY: mutating it must not reach the live table
+	// the request path picks from.
+	states[0].Up = false
+	if again := e.UpstreamStates()["ha.example.com"]; !again[0].Up {
+		t.Error("UpstreamStates() handed out a view of live state — the snapshot must never be able to eject an upstream")
+	}
+
+	// An edge with nothing probed answers empty, not nil-panic.
+	plainReg := openReg(t)
+	if err := plainReg.Upsert(registry.Route{Host: "plain.example.com", Kind: "service", Status: "ready", Addr: addrA}); err != nil {
+		t.Fatalf("upsert: %v", err)
+	}
+	plain, err := New(plainReg, nil)
+	if err != nil {
+		t.Fatalf("New (unprobed): %v", err)
+	}
+	defer plain.probers.Stop()
+	if st := plain.UpstreamStates(); len(st) != 0 {
+		t.Errorf("UpstreamStates() on an unprobed edge = %+v, want empty", st)
+	}
+}
+
 func TestLegacySingleAddrRouteUnchanged(t *testing.T) {
 	dead := deadAddr(t)
 

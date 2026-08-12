@@ -63,11 +63,22 @@ var allowedBoxKeys = map[string][]string{
 	// safe for exactly the same bucket-private reason: BuildFleet's
 	// field-by-field copy never names "metrics" at all, so no hostname here
 	// can reach FleetBox or fleet.json regardless of what this map holds.
+	// "metrics.upstreams" (multi-upstream plan, Task 6) is route_versions'
+	// sibling and then some: its KEYS are route hostnames and its VALUES carry
+	// real backend addresses. It is safe on the identical structural ground —
+	// BuildFleet's field-by-field copy never names "metrics", so nothing under
+	// it can reach FleetBox or fleet.json — and it is spelled out to one more
+	// level here than route_versions needs to be, because its values are
+	// objects rather than plain strings: "metrics.upstreams.*[]" pins the
+	// per-upstream fields, so a future field on UpstreamState is a deliberate
+	// publication decision too, not a silent ride-along.
 	"":                       {"generated_at", "label", "region", "routes", "load", "capacity", "replication", "adoption_running", "config_path_running", "restart_path_running", "expired_canaries", "metrics"},
 	"routes":                 {"static", "resident", "hibernating", "awake", "asleep"},
 	"replication":            {"healthy", "lag_seconds"},
-	"metrics":                {"mem_total_bytes", "mem_avail_bytes", "load1", "disk_free_bytes", "release", "tunnel", "route_versions"},
+	"metrics":                {"mem_total_bytes", "mem_avail_bytes", "load1", "disk_free_bytes", "release", "tunnel", "route_versions", "upstreams"},
 	"metrics.route_versions": {wildcardAnyKey},
+	"metrics.upstreams":      {wildcardAnyKey},
+	"metrics.upstreams.*[]":  {"addr", "up", "since", "fails", "last_error"},
 }
 
 // allowedFleetKeys are THE schema for Fleet's JSON output. Same friction as
@@ -99,12 +110,14 @@ func assertOnlyKeys(t *testing.T, j []byte, allowedKeys map[string][]string) {
 
 // wildcardAnyKey marks a path (in an allowedKeys map) whose object keys are
 // DATA, not a fixed field-name schema — metrics.route_versions (Task 8,
-// issue #78) is host -> Version, so its keys are hostnames chosen at
+// issue #78) is host -> Version and metrics.upstreams (multi-upstream plan,
+// Task 6) is host -> []UpstreamState, so their keys are hostnames chosen at
 // runtime, which no fixed allowlist could name in advance. Values still
-// recurse normally (a route_versions entry that ever held a nested object
-// instead of a plain string would still trip the "unexpected key" check one
-// level down), so this only relaxes the KEY-NAME check, never the shape
-// check.
+// recurse normally, so this only relaxes the KEY-NAME check, never the shape
+// check: a wildcarded map's values walk on under the literal path segment
+// "*" (walkKeys, below), which is what lets "metrics.upstreams.*[]" pin the
+// fields of the objects inside — a runtime-chosen key must not also buy its
+// value an unexamined shape.
 const wildcardAnyKey = "*"
 
 // walkKeys recursively traverses the decoded JSON structure, checking that
@@ -133,11 +146,19 @@ func walkKeys(t *testing.T, obj interface{}, path string, allowedKeys map[string
 					continue
 				}
 			}
-			// Recurse into this key's value, building the child path.
+			// Recurse into this key's value, building the child path. Under a
+			// wildcard the key itself is data (a hostname), so every value
+			// walks under the same literal "*" segment rather than a path
+			// only that one runtime key would ever match — otherwise the
+			// values of a wildcarded map could never be allowlisted at all,
+			// and any shape inside them would pass unchecked.
 			var childPath string
-			if path == "" {
+			switch {
+			case wildcard:
+				childPath = path + ".*"
+			case path == "":
 				childPath = key
-			} else {
+			default:
 				childPath = path + "." + key
 			}
 			walkKeys(t, v[key], childPath, allowedKeys)
@@ -256,9 +277,21 @@ func fixtureProbes() status.Probes {
 		return nil
 	}
 
+	// One probed route, so metrics.upstreams is actually exercised by the
+	// allowlist walk rather than merely permitted by it — an unexercised
+	// schema entry guards nothing. Distinct from dryrun.go's own upstream
+	// fixture for the same reason every value here is (see the doc comment).
+	upstreams := map[string][]status.UpstreamState{
+		"contract-fixture.internal": {
+			{Addr: "10.31.31.11:9090", Up: true, Since: time.Now().Add(-time.Hour)},
+			{Addr: "10.31.31.12:9090", Up: false, Since: time.Now().Add(-time.Minute), Fails: 5, LastError: "status 500 (want 200)"},
+		},
+	}
+
 	return status.Probes{
 		MachineID:     "test-machine-id",
 		Region:        "us-west-1",
+		Upstreams:     upstreams,
 		MemFrac:       &memFrac,
 		DiskFrac:      &diskFrac,
 		Listening:     listening,

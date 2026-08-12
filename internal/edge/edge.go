@@ -611,6 +611,23 @@ func (e *Edge) currentHosts() []string {
 	return out
 }
 
+// UpstreamStates is the probe table as the rest of the process may see it:
+// route host -> each upstream's current state, in the route's addr order,
+// for probed (multi-upstream) routes only. A route with no health config
+// holds no prober and is absent, as is every host on an edge that probes
+// nothing at all — the common shape, which reports an empty map.
+//
+// The agent's status heartbeat is the caller (internal/host wires this in from
+// the edge-ready callback, the same seam tunnelLoop arrives through) and it
+// calls this once per tick, taking the WHOLE table each time rather than
+// diffing: everything returned is a copy proberSet.State built under the
+// per-host lock, so serializing it while probes keep running is safe, and a
+// route that stopped being probed is simply gone from the next call rather
+// than lingering as a stale entry someone has to remember to evict.
+func (e *Edge) UpstreamStates() map[string][]UpstreamState {
+	return e.probers.State()
+}
+
 // Allowed reports whether host is configured — used as the autocert
 // HostPolicy, so a certificate is only ever requested for a host we serve.
 func (e *Edge) Allowed(host string) bool {

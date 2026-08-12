@@ -40,6 +40,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/provision"
+	"github.com/carlosframework/platform/internal/status"
 )
 
 // probeTimeout bounds a single probe request end to end (connect through
@@ -72,15 +73,15 @@ const (
 )
 
 // UpstreamState is the dashboard-facing view of one upstream: what the probe
-// currently believes, when that belief last changed, and why. Task 6 carries
-// this into the box status snapshot, so the JSON tags are wire shape.
-type UpstreamState struct {
-	Addr      string    `json:"addr"`
-	Up        bool      `json:"up"`
-	Since     time.Time `json:"since"`                // last transition (or the sync that started this prober)
-	Fails     int       `json:"fails"`                // consecutive probe failures
-	LastError string    `json:"last_error,omitempty"` // dial vs status, for the log/dashboard
-}
+// currently believes, when that belief last changed, and why.
+//
+// An ALIAS, not a declaration: the struct itself lives in internal/status
+// (Task 6), because it is a wire type on status/boxes/<label>.json and its
+// readers — the console, operators — must be able to decode it without
+// importing the edge. See status.UpstreamState's own doc comment for the full
+// argument. The alias keeps this package writing plain UpstreamState with no
+// conversion where the prober fills it in.
+type UpstreamState = status.UpstreamState
 
 // probeSpec is one route's probing contract, parsed from the registry's health
 // JSON once per Reload. Health need not have been through WithDefaults: Sync
