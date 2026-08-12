@@ -721,42 +721,31 @@ func mintedRoute(host, app, account string, src registry.Route) registry.Route {
 	return rt
 }
 
-// wildcardParent returns the parent domain whose per-account wildcard cert
-// would cover host — host exactly two labels under appsDomain
-// (<app>.<acct>.<appsDomain>) → <acct>.<appsDomain> — or "" when no wildcard
-// could cover it (canary depth, a parent apex, a foreign domain, no apps
-// domain configured).
-func wildcardParent(host, appsDomain string) string {
-	if appsDomain == "" {
-		return ""
-	}
-	suffix := "." + strings.ToLower(appsDomain)
-	rest, ok := strings.CutSuffix(strings.ToLower(host), suffix)
-	if !ok {
-		return ""
-	}
-	if labels := strings.Split(rest, "."); len(labels) == 2 {
-		return labels[1] + suffix
-	}
-	return ""
-}
-
 // hostCertExpiry resolves host's cert expiry from the acme cache dir as the
-// LATER of the per-host autocert entry and the covering per-account
-// wildcard's PEM (wildcard-<parent>.pem). Two reasons a bare per-host lookup
-// isn't enough: a wildcard-covered host never gets a per-host entry at all
-// (without the wildcard fallback status would call it certless forever), and
-// a host GRANDFATHERED onto a per-host cert from before its wildcard existed
-// keeps that file on disk forever — autocert stops renewing it once the
-// wildcard starts serving the host, so the stale file's expiry would
-// shadow the wildcard's and status would cry "expiring" over a cert the edge
-// no longer serves. The edge always serves whichever cert is actually valid,
-// so the max of the two is the only truthful answer. 0 = unknown, never a
-// guess.
+// LATER of the per-host autocert entry and the covering wildcard's PEM
+// (wildcard-<parent>.pem). Two reasons a bare per-host lookup isn't enough: a
+// wildcard-covered host never gets a per-host entry at all (without the
+// wildcard fallback status would call it certless forever), and a host
+// GRANDFATHERED onto a per-host cert from before its wildcard existed keeps
+// that file on disk forever — autocert stops renewing it once the wildcard
+// starts serving the host, so the stale file's expiry would shadow the
+// wildcard's and status would cry "expiring" over a cert the edge no longer
+// serves. The edge always serves whichever cert is actually valid, so the max
+// of the two is the only truthful answer. 0 = unknown, never a guess.
+//
+// The wildcard parent is host's generic one-label strip, not an
+// appsDomain-shaped derivation (appsDomain is otherwise unused here): one
+// label folds into "*.", so any host's covering wildcard is its one-label
+// parent's, whether that parent is an <acct>.<apps-domain> derivation, a
+// static domain (go.tito.io), or a delegated customer domain (woodstar.app).
+// Trying the read is cheaper than knowing which — a miss is a miss. An apex
+// host's own strip lands one label short of the parent that names ITS
+// covering wildcard file, so the apex never matches its own wildcard.
 func hostCertExpiry(acmeDir, host, appsDomain string) int64 {
 	perHost := certExpiry(filepath.Join(acmeDir, host))
 	wildcard := int64(0)
-	if parent := wildcardParent(host, appsDomain); parent != "" {
+	if i := strings.IndexByte(host, '.'); i > 0 {
+		parent := strings.ToLower(host[i+1:])
 		wildcard = certExpiry(filepath.Join(acmeDir, "wildcard-"+parent+".pem"))
 	}
 	if wildcard > perHost {

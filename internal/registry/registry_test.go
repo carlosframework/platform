@@ -2155,6 +2155,48 @@ func TestFingerprintCoversAliases(t *testing.T) {
 	}
 }
 
+// TestFingerprintCoversWildcardDomains is Task 4's carry-over from Task 2's
+// review: wildcard_domains rows (Task 3's reconcile-derived delegated
+// wildcard parents) were entirely absent from Fingerprint, so a new
+// delegated parent landing (or leaving) the registry would not move the
+// digest the edge's 2s Watch poll keys off — it would sit unrouted until the
+// wildcard manager's own 12h tick, rather than reaching wildcard.go's
+// refresh() (registered via Edge.OnReload) within the usual 2s bound. This
+// pins the fix the same way TestFingerprintCoversAliases pins route_aliases:
+// an Upsert and a Delete of a wildcard_domains row must both move the
+// fingerprint.
+func TestFingerprintCoversWildcardDomains(t *testing.T) {
+	reg := openTestRegistry(t)
+	fp1, err := reg.Fingerprint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.UpsertWildcardDomain(WildcardDomain{Host: "woodstar.app", Account: "bab", App: "myapp", CreatedAt: 1}); err != nil {
+		t.Fatalf("UpsertWildcardDomain: %v", err)
+	}
+	fp2, err := reg.Fingerprint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fp2 == fp1 {
+		t.Fatal("Fingerprint blind to a wildcard_domains UpsertWildcardDomain")
+	}
+
+	if err := reg.DeleteWildcardDomain("woodstar.app"); err != nil {
+		t.Fatalf("DeleteWildcardDomain: %v", err)
+	}
+	fp3, err := reg.Fingerprint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fp3 == fp2 {
+		t.Fatal("Fingerprint blind to a DeleteWildcardDomain")
+	}
+	if fp3 != fp1 {
+		t.Fatalf("Fingerprint after add+remove = %s, want back to the original %s", fp3, fp1)
+	}
+}
+
 // TestMigrateIdempotentWithAliases pins migrate()'s additive contract for the
 // new table: opening an already-migrated registry a second time (CREATE
 // TABLE IF NOT EXISTS route_aliases) must not error.
@@ -2182,5 +2224,34 @@ func TestMigrateIdempotentWithAliases(t *testing.T) {
 	}
 	if len(got) != 1 || got[0].Alias != "extra.example.com" {
 		t.Fatalf("route_aliases row lost across a second Open: %+v", got)
+	}
+}
+
+func TestWildcardDomains(t *testing.T) {
+	r := openTestRegistry(t)
+
+	if err := r.UpsertWildcardDomain(WildcardDomain{Host: "woodstar.app", Account: "bab", App: "woodstar-relay", CreatedAt: 100}); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.UpsertWildcardDomain(WildcardDomain{Host: "example.org", Account: "bad", App: "other", CreatedAt: 200}); err != nil {
+		t.Fatal(err)
+	}
+	// Upsert by host: same host, new owner fields win.
+	if err := r.UpsertWildcardDomain(WildcardDomain{Host: "woodstar.app", Account: "bab", App: "woodstar-relay2", CreatedAt: 300}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := r.ListWildcardDomains()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 || got[0].Host != "example.org" || got[1].Host != "woodstar.app" || got[1].App != "woodstar-relay2" {
+		t.Fatalf("list = %+v", got)
+	}
+	if err := r.DeleteWildcardDomain("example.org"); err != nil {
+		t.Fatal(err)
+	}
+	got, _ = r.ListWildcardDomains()
+	if len(got) != 1 || got[0].Host != "woodstar.app" {
+		t.Fatalf("after delete: %+v", got)
 	}
 }

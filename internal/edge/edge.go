@@ -677,6 +677,11 @@ func (e *Edge) UpstreamStates() map[string][]UpstreamState {
 // Allowed reports whether host is configured — used as the autocert
 // HostPolicy, so a certificate is only ever requested for a host we serve.
 func (e *Edge) Allowed(host string) bool {
+	// Never certable directly: refuse the wildcard label itself rather than
+	// resting on autocert's own IDN rejection of "*" to keep the bounded set.
+	if strings.HasPrefix(host, "*.") {
+		return false
+	}
 	// The reserved tunnel hostname is not a registry route, but remote hosts
 	// dial it over TLS on this same 443 listener — so it must be Allowed, and
 	// autocert will mint for it. That is intended: it is a hostname the
@@ -684,8 +689,46 @@ func (e *Edge) Allowed(host string) bool {
 	if e.tunnels != nil && host == e.tunnels.Host() {
 		return true
 	}
+	// Deliberately the EXACT map only — not lookupUpstream's wildcard
+	// fallback. A catch-all alias ("*.<domain>") is a bounded, registry-backed
+	// name; autocert's per-host HostPolicy gates a NEW per-host ACME order,
+	// which is unbounded (labels are attacker-chosen) and shared across every
+	// tenant on the box (one ACME account, one rate-limit bucket). Coverage
+	// for a one-label host under a catch-all comes from the WILDCARD cert
+	// (wrapGetCertificate calls certFor before ever reaching autocert); this
+	// exact check only decides per-host HTTP-01 fallback for ROUTED hosts —
+	// widening it to the wildcard fallback would let a stranger's SNI
+	// <anything>.<domain> drive a fresh order and exhaust the box's shared
+	// ACME quota for every tenant on it.
 	_, ok := e.current()[host]
 	return ok
+}
+
+// lookupUpstream resolves host to its upstream entry — the request-routing
+// lookup ServeHTTP uses (NOT Allowed's autocert HostPolicy — see the comment
+// there). An exact match (a real route, or a plain #151 alias landed in the
+// same map) always wins; on a miss, a one-label wildcard key folds in:
+// "*.<parent>" is the shape Task 3's reconcile pass derives from a claim's
+// catch-all row, and it lands in the SAME map as every other alias
+// (up.alias = true, primary's route + proxy verbatim) so this fallback
+// resolves to the primary's own entry — the identical map value the
+// #151/#152 agreed rule requires, not a value that merely behaves the same.
+// A wildcard matches exactly one label, mirroring the TLS cert: host[i:]
+// keeps the LEADING dot of the FIRST label only, so a two-label host
+// (a.b.woodstar.app) composes "*.b.woodstar.app" and misses, and the apex
+// itself (woodstar.app) composes "*.app" — never its own "*.woodstar.app" —
+// so it can never match its own wildcard.
+func (e *Edge) lookupUpstream(host string) (upstream, bool) {
+	m := e.current()
+	if up, ok := m[host]; ok {
+		return up, true
+	}
+	if i := strings.IndexByte(host, '.'); i > 0 {
+		if up, ok := m["*"+host[i:]]; ok {
+			return up, true
+		}
+	}
+	return upstream{}, false
 }
 
 func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -717,7 +760,7 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		e.tunnels.ServeHTTP(w, r)
 		return
 	}
-	up, ok := e.current()[host]
+	up, ok := e.lookupUpstream(host)
 	if !ok {
 		e.unknownHost(w, r)
 		return
@@ -1151,6 +1194,53 @@ func (e *Edge) unknownHost(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	http.Error(w, "unknown host", http.StatusNotFound)
+}
+
+// httpFallbackHandler is the non-ACME :80 handler passed to
+// autocert.Manager.HTTPHandler (RunWithActivatorReady): known hosts get the
+// classic redirect to https (GET/HEAD only, 302); unknown hosts go to the
+// fallback URL instead of a redirect into a doomed TLS handshake (no cert
+// will ever exist for them).
+//
+// This gate uses lookupUpstream, NOT Allowed: "does something answer this
+// host on 443?" is a ROUTING question (lookupUpstream's job, including its
+// one-label wildcard-alias fallback), not an issuance question (Allowed's
+// job, deliberately exact-only — see its own doc comment). A wildcard-alias
+// host like paul.woodstar.app resolves fine on 443 via the wildcard cert, so
+// plain http:// must redirect it rather than 404. This is safe to widen past
+// Allowed's exact match because a redirect grants nothing: it's a 302 to the
+// SAME host on 443, never a new ACME order — the attacker-supplied-label
+// hazard that keeps Allowed narrow does not apply here.
+//
+// The ACME HTTP-01 challenge path is untouched by this: m.HTTPHandler (the
+// caller) checks the /.well-known/acme-challenge/ prefix — and runs its OWN
+// hostPolicy, which IS Allowed — before ever falling through to this
+// handler, so a challenge request never reaches lookupUpstream at all.
+func (e *Edge) httpFallbackHandler() http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		host := r.Host
+		if h, _, err := net.SplitHostPort(host); err == nil {
+			host = h
+		}
+		// The reserved tunnel hostname is answered by the hub itself on 443
+		// (ServeHTTP, and Allowed's same check for issuance) but is not a
+		// registry route, so lookupUpstream alone never sees it — without this,
+		// plain http://<tunnel-host>/ fell through to unknownHost instead of
+		// redirecting like every other routable host.
+		routable := e.tunnels != nil && host == e.tunnels.Host()
+		if !routable {
+			_, routable = e.lookupUpstream(host)
+		}
+		if !routable {
+			e.unknownHost(w, r)
+			return
+		}
+		if r.Method != "GET" && r.Method != "HEAD" {
+			http.Error(w, "Use HTTPS", http.StatusBadRequest)
+			return
+		}
+		http.Redirect(w, r, "https://"+host+r.URL.RequestURI(), http.StatusFound)
+	})
 }
 
 // Watch polls the registry for writes from other processes (`carlos add`
@@ -1675,24 +1765,9 @@ func RunWithActivatorReady(args []string, act Activator, cache *Cache, ready fun
 			splitDomains(os.Getenv("CARLOS_WILDCARD_DOMAINS")), os.Getenv("PLATFORM_APPS_DOMAIN"), w.delegationZone)
 	}
 
-	// The non-ACME :80 handler. Known hosts get the classic redirect to https
-	// (GET/HEAD only, 302); unknown hosts go to the fallback URL instead of a
-	// redirect into a doomed TLS handshake (no cert will ever exist for them).
-	httpFallback := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		host := r.Host
-		if h, _, err := net.SplitHostPort(host); err == nil {
-			host = h
-		}
-		if !e.Allowed(host) {
-			e.unknownHost(w, r)
-			return
-		}
-		if r.Method != "GET" && r.Method != "HEAD" {
-			http.Error(w, "Use HTTPS", http.StatusBadRequest)
-			return
-		}
-		http.Redirect(w, r, "https://"+host+r.URL.RequestURI(), http.StatusFound)
-	})
+	// The non-ACME :80 handler. See httpFallbackHandler's doc comment for the
+	// Allowed-vs-lookupUpstream split.
+	httpFallback := e.httpFallbackHandler()
 
 	// ReadHeaderTimeout guards the public front door against Slowloris-style
 	// slow-header connection exhaustion. No ReadTimeout/WriteTimeout — those

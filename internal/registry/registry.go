@@ -382,6 +382,19 @@ CREATE TABLE IF NOT EXISTS route_aliases (
 );`); err != nil {
 		return err
 	}
+	// wildcard_domains is a derived table (a later reconcile pass owns every
+	// row, materializing domains.Claim records whose Wildcard capability is
+	// set into it) — a plain CREATE TABLE IF NOT EXISTS, same shape as
+	// route_aliases above: additive, so existing DBs migrate on open.
+	if _, err := r.sql.Exec(`
+CREATE TABLE IF NOT EXISTS wildcard_domains (
+  host       TEXT PRIMARY KEY,
+  account    TEXT NOT NULL DEFAULT '',
+  app        TEXT NOT NULL DEFAULT '',
+  created_at INTEGER NOT NULL DEFAULT 0
+);`); err != nil {
+		return err
+	}
 	if err := r.migrateAccounts(); err != nil {
 		return err
 	}
@@ -1420,11 +1433,58 @@ func (r *Registry) SetAliasCertExpiresAt(alias string, at int64) error {
 	return err
 }
 
-// Fingerprint summarizes the routes, fleets, fleet_boxes and route_aliases
-// tables over a fresh connection, for the edge's cheap change poll. It is
-// content-accurate: it hashes the actual VALUES of the reload-relevant
-// columns, not a
-// length-weighted aggregate, so two DIFFERENT values of the SAME length
+// WildcardDomain is one derived row of the wildcard_domains table: a
+// customer domain whose claim carries wildcard:true and whose primary
+// route lives on this box — i.e. a delegated wildcard-cert parent the
+// edge should obtain *.host for. Wholly pass-owned, like route_aliases:
+// every row traces to a claim, so removal needs no ownership flag.
+type WildcardDomain struct {
+	Host      string
+	Account   string
+	App       string
+	CreatedAt int64
+}
+
+// ListWildcardDomains returns every wildcard domain, ordered by host.
+func (r *Registry) ListWildcardDomains() ([]WildcardDomain, error) {
+	rows, err := r.sql.Query(`SELECT host, account, app, created_at FROM wildcard_domains ORDER BY host`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []WildcardDomain
+	for rows.Next() {
+		var w WildcardDomain
+		if err := rows.Scan(&w.Host, &w.Account, &w.App, &w.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, w)
+	}
+	return out, rows.Err()
+}
+
+// UpsertWildcardDomain inserts or updates a row by host.
+func (r *Registry) UpsertWildcardDomain(w WildcardDomain) error {
+	_, err := r.sql.Exec(`
+INSERT INTO wildcard_domains (host, account, app, created_at)
+VALUES (?, ?, ?, ?)
+ON CONFLICT(host) DO UPDATE SET account=excluded.account, app=excluded.app, created_at=excluded.created_at`,
+		w.Host, w.Account, w.App, w.CreatedAt)
+	return err
+}
+
+// DeleteWildcardDomain removes host's row. Idempotent: a host already gone
+// is a success, same contract as DeleteAlias.
+func (r *Registry) DeleteWildcardDomain(host string) error {
+	_, err := r.sql.Exec(`DELETE FROM wildcard_domains WHERE host = ?`, host)
+	return err
+}
+
+// Fingerprint summarizes the routes, fleets, fleet_boxes, route_aliases and
+// wildcard_domains tables over a fresh connection, for the edge's cheap
+// change poll. It is content-accurate: it hashes the actual VALUES of the
+// reload-relevant columns, not a length-weighted aggregate, so two
+// DIFFERENT values of the SAME length
 // (channel canary/1 -> canary/2, a git short-sha version bump, a rotated
 // sha256 token hash, a failover restamp box-a -> box-b) change the result
 // exactly like any other write. `grants` stays deliberately excluded
@@ -1473,6 +1533,17 @@ func (r *Registry) SetAliasCertExpiresAt(alias string, at int64) error {
 // hashing they are belt-and-braces rather than load-bearing, but they keep
 // the guarantee true for any future writer that mutates a row into a
 // byte-identical shape.
+//
+// wildcard_domains (Task 4 carry from Task 2's review) is hashed for the
+// same reload-latency reason as fleets/fleet_boxes above: the claim-derived
+// delegated wildcard parents (internal/domains' ReconcileAliases, Task 3)
+// land here, and wildcard.go's refresh() runs off Edge.OnReload — which
+// only fires when Watch's 2s Fingerprint poll actually moves. Without this
+// section a new delegated parent (or one going away) would be invisible to
+// that poll and wait for the wildcard manager's own 12h tick instead of the
+// usual few-second bound every other route/alias mutation gets. All four
+// columns are hashed — there is no cadence-stamped column on this table to
+// exclude, unlike route_aliases' dns_status/cert_expires_at.
 //
 // The ORDER BY clauses are what make the digest deterministic across polls;
 // a hypothetical reordering would only cost a redundant reload (idempotent),
@@ -1573,6 +1644,27 @@ FROM fleet_boxes ORDER BY fleet, label`)
 		fmt.Fprintf(h, "%s\x1f%s\x1f%s\x1f%s\x1e", alias, host, account, app)
 	}
 	if err := arows.Err(); err != nil {
+		return "", err
+	}
+
+	// wildcard_domains: see the doc comment above — this is what lets a
+	// claim-derived delegated wildcard parent reach wildcard.go's refresh()
+	// on the edge's normal 2s poll instead of waiting on its own 12h tick.
+	fmt.Fprint(h, "\x1dwildcard_domains\x1e")
+	wrows, err := db.Query(`SELECT host, account, app, created_at FROM wildcard_domains ORDER BY host`)
+	if err != nil {
+		return "", err
+	}
+	defer wrows.Close()
+	for wrows.Next() {
+		var host, account, app string
+		var createdAt int64
+		if err := wrows.Scan(&host, &account, &app, &createdAt); err != nil {
+			return "", err
+		}
+		fmt.Fprintf(h, "%s\x1f%s\x1f%s\x1f%d\x1e", host, account, app, createdAt)
+	}
+	if err := wrows.Err(); err != nil {
 		return "", err
 	}
 
