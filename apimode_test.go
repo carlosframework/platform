@@ -114,6 +114,7 @@ func TestResolveModeAPI(t *testing.T) {
 func TestResolveModeNothing(t *testing.T) {
 	useTempCredentials(t)
 	clearDeploymentEnv(t)
+	forceTerminal(t, false) // pin: this asserts the NON-interactive refusal
 
 	sess, err := resolveMode("")
 	if sess != nil {
@@ -137,6 +138,7 @@ func TestResolveModeNothing(t *testing.T) {
 func TestResolveModeExpiredCredentialOnly(t *testing.T) {
 	useTempCredentials(t)
 	clearDeploymentEnv(t)
+	forceTerminal(t, false) // pin: this asserts the NON-interactive refusal
 
 	f, _ := loadCredentials()
 	f.put(credential{Console: "https://a.example", Address: "a@keymail.dev", Token: "t1", ExpiresAt: time.Now().Add(-time.Hour)})
@@ -3003,6 +3005,128 @@ func TestDefaultAccountConfigDefault(t *testing.T) {
 	}
 	if *hits != 2 {
 		t.Fatalf("endpoint hits = %d, want one per fall-through", *hits)
+	}
+}
+
+// resolveMode on a terminal offers to run the login it would otherwise
+// only name — and then the ORIGINAL command continues (#162).
+func TestResolveModeOffersLoginAndContinues(t *testing.T) {
+	useTempCredentials(t)
+	clearDeploymentEnv(t)
+	captureStdout(t)
+	forceTerminal(t, true)
+	fc := newFakeConsole(t)
+	writeConfig(t, ".", `{"console": "`+fc.ts.URL+`"}`)
+	oldIn := chooserIn
+	chooserIn = strings.NewReader("y\n")
+	t.Cleanup(func() { chooserIn = oldIn })
+
+	sess, err := resolveMode("")
+	if err != nil || sess == nil {
+		t.Fatalf("resolveMode after offered login = %v, %v", sess, err)
+	}
+	if sess.console != fc.ts.URL || sess.address != "paul@keymail.dev" {
+		t.Fatalf("session = %s as %s, want the fake console as paul", sess.console, sess.address)
+	}
+}
+
+func TestResolveModeOfferDeclinedKeepsTheError(t *testing.T) {
+	useTempCredentials(t)
+	clearDeploymentEnv(t)
+	captureStdout(t)
+	forceTerminal(t, true)
+	fc := newFakeConsole(t)
+	writeConfig(t, ".", `{"console": "`+fc.ts.URL+`"}`)
+	oldIn := chooserIn
+	chooserIn = strings.NewReader("n\n")
+	t.Cleanup(func() { chooserIn = oldIn })
+
+	_, err := resolveMode("")
+	if err == nil || !strings.Contains(err.Error(), "not logged in to "+fc.ts.URL) ||
+		!strings.Contains(err.Error(), "carlos auth login -console "+fc.ts.URL) {
+		t.Fatalf("declined offer = %v, want the original refusal verbatim", err)
+	}
+}
+
+func TestResolveModeNonTTYErrorsUnchanged(t *testing.T) {
+	useTempCredentials(t)
+	clearDeploymentEnv(t)
+	captureStdout(t)
+	forceTerminal(t, false)
+	fc := newFakeConsole(t)
+	writeConfig(t, ".", `{"console": "`+fc.ts.URL+`"}`)
+
+	// No prompt machinery runs at all: scripts get the string they have
+	// always matched.
+	_, err := resolveMode("")
+	if err == nil || !strings.Contains(err.Error(), "not logged in to "+fc.ts.URL) {
+		t.Fatalf("non-TTY = %v, want today's refusal", err)
+	}
+
+	// And the nothing-configured case keeps ITS exact wording too.
+	os.RemoveAll(".carlos")
+	if _, err := resolveMode(""); err == nil ||
+		!strings.Contains(err.Error(), "no deployment target configured") {
+		t.Fatalf("non-TTY unconfigured = %v", err)
+	}
+}
+
+func TestResolveModeExpiredOffersRelogin(t *testing.T) {
+	useTempCredentials(t)
+	clearDeploymentEnv(t)
+	out := captureStdout(t)
+	forceTerminal(t, true)
+	fc := newFakeConsole(t)
+	f, err := loadCredentials()
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.put(credential{Console: fc.ts.URL, Address: "paul@keymail.dev", Token: "stale",
+		CreatedAt: time.Now().Add(-48 * time.Hour), ExpiresAt: time.Now().Add(-time.Hour)})
+	if err := f.save(); err != nil {
+		t.Fatal(err)
+	}
+	oldIn := chooserIn
+	chooserIn = strings.NewReader("y\n")
+	t.Cleanup(func() { chooserIn = oldIn })
+
+	// Only one credential and it is expired — pick's "" branch reaches the
+	// expired-first rewrite, which must offer a re-login, and the fresh
+	// credential must carry the NEW token.
+	sess, err := resolveMode("")
+	if err != nil || sess == nil || sess.console != fc.ts.URL {
+		t.Fatalf("expired relogin = %v, %v", sess, err)
+	}
+	if !strings.Contains(out.String(), "has expired") {
+		t.Fatalf("the expiry must be said before the offer:\n%s", out.String())
+	}
+}
+
+func TestResolveModeUnconfiguredPromptsForURL(t *testing.T) {
+	useTempCredentials(t)
+	clearDeploymentEnv(t)
+	captureStdout(t)
+	forceTerminal(t, true)
+	fc := newFakeConsole(t)
+	oldIn := chooserIn
+	chooserIn = strings.NewReader(fc.ts.URL + "\n")
+	t.Cleanup(func() { chooserIn = oldIn })
+
+	// An empty answer keeps the original two-remedies error. (Checked
+	// FIRST — a successful login below leaves a credential behind, and
+	// resolveMode would simply use it.)
+	chooserIn = strings.NewReader("\n")
+	if _, err := resolveMode(""); err == nil ||
+		!strings.Contains(err.Error(), "no deployment target configured") {
+		t.Fatalf("empty URL = %v", err)
+	}
+
+	// Nothing configured anywhere: the URL prompt IS the consent — typing
+	// one goes straight into the login flow.
+	chooserIn = strings.NewReader(fc.ts.URL + "\n")
+	sess, err := resolveMode("")
+	if err != nil || sess == nil || sess.console != fc.ts.URL {
+		t.Fatalf("URL-prompt login = %v, %v", sess, err)
 	}
 }
 

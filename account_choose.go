@@ -49,6 +49,24 @@ var interactiveTerminal = func() bool {
 // tests for the same reason interactiveTerminal is a var.
 var chooserIn io.Reader = os.Stdin
 
+// promptLine prints one prompt and reads one trimmed line from chooserIn;
+// EOF answers "". The prompts here are one line each on a line-buffered
+// terminal, so a fresh Scanner per question does not eat the next answer.
+func promptLine(out io.Writer, prompt string) string {
+	fmt.Fprint(out, prompt)
+	sc := bufio.NewScanner(chooserIn)
+	if !sc.Scan() {
+		return ""
+	}
+	return strings.TrimSpace(sc.Text())
+}
+
+// promptYes asks a y/N question; only y/Y is yes, EOF and everything else
+// is no.
+func promptYes(out io.Writer, prompt string) bool {
+	return strings.EqualFold(promptLine(out, prompt), "y")
+}
+
 // chooseAccount asks which account an omitted -account means, then — when
 // saveDest names a file — whether to remember the answer there (the caller
 // writes the config; this function only asks). An empty saveDest skips the

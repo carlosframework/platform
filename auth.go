@@ -285,11 +285,13 @@ func (f *credentialFile) pick(console string) (*credential, error) {
 		}
 		c := f.find(want)
 		if c == nil {
-			return nil, fmt.Errorf("not logged in to %s%s — run: carlos auth login -console %s", want, from, want)
+			return nil, &notLoggedInError{Console: want,
+				msg: fmt.Sprintf("not logged in to %s%s — run: carlos auth login -console %s", want, from, want)}
 		}
 		if c.Expired(time.Now()) {
-			return nil, fmt.Errorf("the credential for %s%s expired %s — run: carlos auth login -console %s",
-				want, from, c.ExpiresAt.Format(time.RFC3339), want)
+			return nil, &notLoggedInError{Console: want, Expired: true,
+				msg: fmt.Sprintf("the credential for %s%s expired %s — run: carlos auth login -console %s",
+					want, from, c.ExpiresAt.Format(time.RFC3339), want)}
 		}
 		return c, nil
 	}
@@ -315,6 +317,18 @@ func (f *credentialFile) pick(console string) (*credential, error) {
 			strings.Join(names, ", "))
 	}
 }
+
+// notLoggedInError is pick's refusal when a NAMED console has no live
+// credential — typed so resolveMode's interactive path (#162) can see
+// which console to offer a login for, while Error() stays byte-identical
+// to the strings scripts have matched since the credential file existed.
+type notLoggedInError struct {
+	Console string
+	Expired bool
+	msg     string
+}
+
+func (e *notLoggedInError) Error() string { return e.msg }
 
 // credentialPermWarning reports a credentials file other users can read.
 // A warning rather than a refusal: locking someone out of their own tooling

@@ -97,20 +97,80 @@ func resolveMode(consoleFlag string) (*apiSession, error) {
 			// them here would tell someone who has in fact logged in before
 			// that nothing is configured at all.
 			if expired := expiredCredentialFirst(); expired != nil {
-				return nil, fmt.Errorf("the credential for %s expired — run: carlos auth login -console %s",
-					expired.Console, expired.Console)
+				err = &notLoggedInError{Console: expired.Console, Expired: true,
+					msg: fmt.Sprintf("the credential for %s expired — run: carlos auth login -console %s",
+						expired.Console, expired.Console)}
+			} else {
+				err = errNoDeploymentTarget
 			}
-			return nil, fmt.Errorf("no deployment target configured: " +
-				"set CARLOS_DEPLOYMENT_BUCKET (or CARLOS_DEPLOYMENT_DIR) for direct bucket access, " +
-				"or run carlos auth login -console <url> to work through a console")
 		}
-		return nil, err
+		// A terminal gets the remedy offered, not just named (#162): log in
+		// right here and CONTINUE the command the user actually typed.
+		// Scripts, n, and EOF keep the exact errors built above.
+		cred, err = offerLogin(err, consoleFlag)
+		if err != nil {
+			return nil, err
+		}
 	}
 	return &apiSession{
 		c:       newConsoleClient(cred.Console, cred.Token),
 		console: cred.Console,
 		address: cred.Address,
 	}, nil
+}
+
+// errNoDeploymentTarget is resolveMode's "nothing configured at all"
+// refusal — a var so offerLogin can recognize it by identity rather than
+// by matching its wording.
+var errNoDeploymentTarget = errors.New("no deployment target configured: " +
+	"set CARLOS_DEPLOYMENT_BUCKET (or CARLOS_DEPLOYMENT_DIR) for direct bucket access, " +
+	"or run carlos auth login -console <url> to work through a console")
+
+// offerLogin is the interactive half of resolveMode's refusals (#162). On
+// a terminal, a refusal that names a console offers to run the device flow
+// against it right now; the nothing-configured refusal asks for a URL
+// (typing one IS the consent — no second prompt). Everything else — and
+// every non-terminal caller — gets the original error back verbatim. The
+// login flow itself is authLogin, unchanged: browser approval, per-origin
+// credential, no shortcuts.
+func offerLogin(origErr error, consoleFlag string) (*credential, error) {
+	if !interactiveTerminal() {
+		return nil, origErr
+	}
+	var target string
+	var nle *notLoggedInError
+	switch {
+	case errors.As(origErr, &nle):
+		if nle.Expired {
+			fmt.Fprintf(stdout, "your login for %s has expired\n", nle.Console)
+			if !promptYes(stdout, "log in again now? [y/N] ") {
+				return nil, origErr
+			}
+		} else {
+			fmt.Fprintf(stdout, "not logged in to %s\n", nle.Console)
+			if !promptYes(stdout, "log in now? [y/N] ") {
+				return nil, origErr
+			}
+		}
+		target = nle.Console
+	case errors.Is(origErr, errNoDeploymentTarget):
+		fmt.Fprintln(stdout, "no console configured and no login found.")
+		raw := promptLine(stdout, "console URL (e.g. https://console.carloku.com): ")
+		if raw == "" {
+			return nil, origErr
+		}
+		n, err := normalizeConsole(raw)
+		if err != nil {
+			return nil, err
+		}
+		target = n
+	default:
+		return nil, origErr
+	}
+	if err := authLogin(stdout, []string{"-console", target}); err != nil {
+		return nil, err
+	}
+	return loggedInCredential(consoleFlag)
 }
 
 // noCredentialsMsg is (*credentialFile).pick's exact wording (auth.go) for
