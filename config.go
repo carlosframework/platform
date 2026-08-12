@@ -42,6 +42,9 @@ const defaultConsole = "https://platform.carlosframework.com"
 type cliConfig struct {
 	Console string `json:"console"`
 	Account string `json:"account"`
+	// UpdateCheck: "off" disables the once-a-day newer-release hint
+	// (update.go). Any other value — including absent — leaves it on.
+	UpdateCheck string `json:"update_check"`
 }
 
 // loadConfig reads one .carlos/config whole. A missing file is a zero
