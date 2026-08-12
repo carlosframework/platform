@@ -207,12 +207,14 @@ func TestAPIDomainAttachConflictNeutral(t *testing.T) {
 
 // TestAPIDomainAttachValidation: every hostname this door refuses to take,
 // each with nothing written behind it — malformed, bare-label, under a
-// configured deny domain, under the deployment's apps domain, and the
-// console's own origin host.
+// configured deny domain, under the deployment's apps domain, the console's
+// own origin host, and a RETIRED console origin (CONSOLE_REDIRECT_HOSTS,
+// which this console still answers on and 301s away — tito's carlos.tito.io).
 func TestAPIDomainAttachValidation(t *testing.T) {
 	fx, member := instanceFixture(t, "code-dom-validate")
 	fx.srv.cfg.DenyDomains = []string{"", "denied.test"}
 	fx.srv.cfg.AppsDomain = "oncarlos.test"
+	fx.srv.cfg.RedirectHosts = []string{"", "Carlos.Tito.Test:8443"}
 	origin, err := url.Parse(fx.srv.cfg.Origin)
 	if err != nil {
 		t.Fatal(err)
@@ -224,6 +226,8 @@ func TestAPIDomainAttachValidation(t *testing.T) {
 		"denied.test",           // the deny entry itself
 		"one.bab.oncarlos.test", // platform apex space (spec §5)
 		origin.Hostname(),       // the console's own origin host
+		"carlos.tito.test",      // a retired console origin, normalized as ServeHTTP normalizes it
+		"old.carlos.tito.test",  // and anything under it
 	} {
 		code, _, out := rawReq(t, http.MethodPost, domainsURL(fx, "bab", "titogo"), member,
 			attachBody(host, "go.tito.io"))
