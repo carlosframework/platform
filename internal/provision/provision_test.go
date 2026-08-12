@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"strings"
 	"testing"
@@ -725,6 +726,74 @@ func TestValidateShapeRefusesLinkLocalUpstream(t *testing.T) {
 		if err := ValidateShape(Record{Host: "x", Kind: "service", Addr: addr}); err != nil {
 			t.Errorf("addr %s refused (%v), want it allowed — this rail is metadata-service only", addr, err)
 		}
+	}
+}
+
+// TestAddrsElementsMustBeIPLiterals closes the hole the link-local rail had
+// while it only ran on a parsed IP: a NAME skipped the check entirely, so
+// "md.attacker.example:80" resolving to the metadata service walked through
+// the door the rail exists to guard. The new Addrs set therefore takes IP
+// literals only — the platform dials these addresses itself, and a name is
+// free to resolve somewhere else after the door said yes.
+//
+// The rule is scoped to Addrs BY DESIGN (wire-compat): no record in any
+// bucket carries Addrs yet, while legacy Addr records naming a hostname do
+// exist, and those must keep validating. That asymmetry is pinned below.
+func TestAddrsElementsMustBeIPLiterals(t *testing.T) {
+	svc := func(addrs ...string) Record {
+		return Record{Host: "x", Kind: "service", Addrs: addrs}
+	}
+	for _, addr := range []string{"md.attacker.example:80", "backend.internal:8080", "localhost:8090"} {
+		if err := ValidateShape(svc("10.0.0.1:3000", addr)); err == nil {
+			t.Errorf("addrs element %s accepted, want it refused as a name", addr)
+		} else if !strings.Contains(err.Error(), "names a host") {
+			t.Errorf("refusal for %s = %v, want it to say the element names a host", addr, err)
+		}
+	}
+	// Link-local in the OTHER family: the same SSRF, IPv6 clothes. v4
+	// link-local is covered by TestValidateShapeRefusesLinkLocalUpstream.
+	for _, addr := range []string{"[fe80::1]:80", "[fe80::a00:27ff:fe4e:66a1]:8080", "[ff02::1]:80"} {
+		if err := ValidateShape(svc(addr)); err == nil {
+			t.Errorf("addrs element %s accepted, want it refused as link-local", addr)
+		} else if !strings.Contains(err.Error(), "link-local") {
+			t.Errorf("refusal for %s = %v, want it to say link-local", addr, err)
+		}
+	}
+	// Loopback and RFC1918 literals stay allowed in the Addrs spelling too —
+	// the rail closed the name hole, it did not narrow what an upstream may be.
+	for _, addr := range []string{"127.0.0.1:8090", "10.0.0.1:3000", "192.168.1.5:8080", "172.16.0.9:443", "[::1]:8090"} {
+		if err := ValidateShape(svc(addr)); err != nil {
+			t.Errorf("addrs element %s refused (%v), want it allowed", addr, err)
+		}
+	}
+	// The wire-compat half, stated explicitly: a legacy single Addr naming a
+	// hostname keeps validating. Records like this are in production buckets;
+	// tightening this line stops them materializing.
+	if err := ValidateShape(Record{Host: "x", Kind: "service", Addr: "backend.internal:8080"}); err != nil {
+		t.Errorf("legacy addr with a hostname refused (%v) — records in live buckets carry that shape", err)
+	}
+}
+
+// TestValidateShapeCapsUpstreams: the prober walks a host's upstreams
+// sequentially per tick and the design is sized for a handful of backends per
+// route, so the set has an upper bound at the door.
+func TestValidateShapeCapsUpstreams(t *testing.T) {
+	addrs := func(n int) []string {
+		out := make([]string, n)
+		for i := range out {
+			out[i] = fmt.Sprintf("10.0.%d.%d:3000", i/250, i%250+1)
+		}
+		return out
+	}
+	if err := ValidateShape(Record{Host: "x", Kind: "service", Addrs: addrs(MaxUpstreams)}); err != nil {
+		t.Errorf("%d upstreams refused (%v), want the cap itself allowed", MaxUpstreams, err)
+	}
+	err := ValidateShape(Record{Host: "x", Kind: "service", Addrs: addrs(MaxUpstreams + 1)})
+	if err == nil {
+		t.Fatalf("%d upstreams accepted, want a refusal", MaxUpstreams+1)
+	}
+	if !strings.Contains(err.Error(), fmt.Sprint(MaxUpstreams)) {
+		t.Errorf("refusal = %v, want it to name the limit (%d)", err, MaxUpstreams)
 	}
 }
 

@@ -323,6 +323,15 @@ func ValidKind(kind string) bool {
 	return false
 }
 
+// MaxUpstreams caps the Addrs set one record may name. The prober probes a
+// host's upstreams SEQUENTIALLY once per interval (internal/edge/prober.go),
+// and every scale figure the multi-upstream design rests on — probe traffic,
+// per-tick wall time, the dashboard's per-upstream table — was drawn for a
+// handful of backends behind one route, not hundreds. The cap is stated at
+// the door so an oversized set is refused where it is typed, rather than
+// discovered as a prober tick that no longer fits inside its own interval.
+const MaxUpstreams = 16
+
 // ValidateShape checks the §3 fields at the door, before a record is written
 // or materialized. The rails live at the door, exactly as they do for
 // registry.SetCaps and SetChannel — Upsert validates no column at all, so a
@@ -340,10 +349,13 @@ func ValidateShape(rec Record) error {
 	if rec.Addr != "" && len(rec.Addrs) > 0 {
 		return errors.New("addr and addrs both set: a record picks one upstream shape — the single legacy addr or the addrs set — drop one of the two")
 	}
+	if len(rec.Addrs) > MaxUpstreams {
+		return fmt.Errorf("addrs: %d upstreams, at most %d: the prober walks a host's upstreams one after another every tick, and the whole design is sized for a handful of backends per route, not hundreds — split the fleet across routes instead", len(rec.Addrs), MaxUpstreams)
+	}
 	if len(rec.Addrs) > 0 {
 		seen := make(map[string]bool, len(rec.Addrs))
 		for _, a := range rec.Addrs {
-			if err := validAddr(a); err != nil {
+			if err := validAddrsElement(a); err != nil {
 				return err
 			}
 			if seen[a] {
@@ -386,9 +398,10 @@ func ValidateShape(rec Record) error {
 }
 
 // validAddr checks one upstream's shape: host:port, with the port an
-// integer in 1..65535. Factored out of the single-Addr check so Addrs runs
-// the identical rail per element — one bad element among many upstreams is
-// refused just as loudly as a solitary bad Addr always was.
+// integer in 1..65535. This is the LEGACY single Addr's rail, unchanged:
+// records carrying it exist in production buckets today, some of them naming
+// their backend by hostname, so nothing here may grow stricter. The new Addrs
+// set gets the stricter rail instead — see validAddrsElement.
 func validAddr(a string) error {
 	h, p, err := net.SplitHostPort(a)
 	if err != nil || h == "" || p == "" {
@@ -418,6 +431,47 @@ func validAddr(a string) error {
 	// answer for it.
 	if ip := net.ParseIP(h); ip != nil && ip.To4() != nil && ip.IsLinkLocalUnicast() {
 		return fmt.Errorf("addr %q: 169.254.0.0/16 is link-local (the cloud metadata service lives there) — an upstream must be a real backend address", a)
+	}
+	return nil
+}
+
+// validAddrsElement is validAddr plus the two rails the NEW Addrs set carries
+// and the legacy Addr cannot (wire-compat: no record in any bucket carries
+// Addrs yet, so this field's rules can be written the way they should have
+// been all along, while Addr keeps exactly the checks it shipped with).
+//
+//  1. The host must be an IP LITERAL. validAddr's link-local refusal only
+//     looks at a parsed IP, so a NAME skips it entirely and
+//     "md.attacker.example:80" resolving to 169.254.169.254 walks straight
+//     through the very rail that exists to stop it. A name cannot be
+//     validated at the door at all, in fact: the platform dials these
+//     upstreams itself, and whatever a name resolved to when the record was
+//     written is not what it must resolve to when the edge connects — the
+//     target is free to move after validation. An address that is checked
+//     here and dialled there has to be the same address.
+//  2. Link-local is refused in BOTH families, unicast and multicast:
+//     169.254.0.0/16 AND fe80::/10 (plus ff02::/16), because a box reaches
+//     its metadata service over IPv6 as readily as IPv4 and "[fe80::1]:80"
+//     is the same SSRF wearing the other family's clothes.
+//
+// Everything else validAddr allows stays allowed here — loopback and RFC1918
+// are where every legitimate addr-backed route on the fleet points today
+// (127.0.0.1:8090 consoles, private-subnet tenants). This is the metadata
+// rail closing its own holes, not a widening of it.
+func validAddrsElement(a string) error {
+	if err := validAddr(a); err != nil {
+		return err
+	}
+	h, _, err := net.SplitHostPort(a)
+	if err != nil {
+		return fmt.Errorf("addr %q: want a TCP upstream as host:port (e.g. 127.0.0.1:8090)", a)
+	}
+	ip := net.ParseIP(h)
+	if ip == nil {
+		return fmt.Errorf("addrs: upstream %q names a host, not an IP: the platform dials these addresses itself, and a name can resolve somewhere else after this check passes — state the backend's IP address as ip:port (e.g. 10.0.0.1:3000)", a)
+	}
+	if ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() {
+		return fmt.Errorf("addrs: upstream %q is link-local (169.254.0.0/16 and fe80::/10, where the cloud metadata service lives) — an upstream must be a real backend address", a)
 	}
 	return nil
 }
