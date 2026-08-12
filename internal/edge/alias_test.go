@@ -431,6 +431,12 @@ func TestHostPolicyExcludesWildcardFallback(t *testing.T) {
 	if e.Allowed("random.woodstar.app") {
 		t.Fatalf("Allowed(random.woodstar.app) = true, want false — still no exact row for it")
 	}
+	// The wildcard label itself must never be certable — even though it is
+	// the exact map key backing the catch-all fallback, refused locally
+	// rather than resting on autocert's own IDN rejection of "*".
+	if e.Allowed("*.woodstar.app") {
+		t.Fatalf("Allowed(*.woodstar.app) = true, want false — the wildcard label itself must never be certable")
+	}
 }
 
 // TestHTTPFallbackRedirectsWildcardAlias is the round-2 review fix: the :80
@@ -481,5 +487,34 @@ func TestHTTPFallbackRedirectsWildcardAlias(t *testing.T) {
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusNotFound {
 		t.Fatalf("nowhere.example.com: status = %d, want 404 (unknownHost, no fallback URL)", rec.Code)
+	}
+}
+
+// TestHTTPFallbackRedirectsTunnelHost is the final-review fix: the old inline
+// :80 closure gated on Allowed(host), which special-cases the reserved tunnel
+// hostname (see Allowed's own e.tunnels check); the extracted handler gates
+// on lookupUpstream alone, which has no tunnel branch at all, so plain
+// http://<tunnel-host>/ regressed to unknownHost instead of the classic
+// redirect into the hub's own TLS handshake on 443.
+func TestHTTPFallbackRedirectsTunnelHost(t *testing.T) {
+	e, err := New(openReg(t), nil)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	e.EnableTunnels(NewTunnelHub("tunnel.test", map[string]string{"pi-box": "sekrit"}))
+	if err := e.Reload(); err != nil {
+		t.Fatalf("reload: %v", err)
+	}
+	h := e.httpFallbackHandler()
+
+	req := httptest.NewRequest(http.MethodGet, "http://tunnel.test/register", nil)
+	req.Host = "tunnel.test"
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusFound {
+		t.Fatalf("tunnel.test: status = %d, want 302 — the reserved tunnel hostname answers on 443 and must redirect like any other routable host", rec.Code)
+	}
+	if loc := rec.Header().Get("Location"); loc != "https://tunnel.test/register" {
+		t.Fatalf("tunnel.test: Location = %q, want https://tunnel.test/register", loc)
 	}
 }

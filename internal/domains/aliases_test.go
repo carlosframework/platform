@@ -266,6 +266,55 @@ func TestReconcileAliasesIdempotent(t *testing.T) {
 	}
 }
 
+// TestReconcileWildcardCreatedAtStable is the final-review pin: unlike
+// route_aliases (UpsertAlias's ON CONFLICT deliberately leaves created_at out
+// of its SET list, so the DB itself preserves it), UpsertWildcardDomain DOES
+// overwrite created_at on conflict — wildcard_domains.created_at is only kept
+// stable by the reconcile pass's own skip-upsert-when-unchanged guard (an
+// unchanged host/account/app row is never re-upserted). That guard matters
+// because Fingerprint hashes wildcard_domains.created_at (unlike
+// route_aliases, which excludes it): a created_at that bumped on every pass
+// would move the fingerprint on every 2s poll and force a needless edge
+// reload forever, even with a completely unchanged claim set.
+func TestReconcileWildcardCreatedAtStable(t *testing.T) {
+	s := release.NewDirStore(t.TempDir())
+	reg := aliasRegWith(t)
+	addRoute(t, reg, "woodstar-relay.bab.oncarlos.com", "bab", "woodstar-relay")
+	putClaim(t, s, Claim{Host: "woodstar.app", Account: "bab", App: "woodstar-relay",
+		Route: "woodstar-relay.bab.oncarlos.com", CreatedAt: "2026-08-13T00:00:00Z",
+		Wildcard: true, Catchall: true})
+
+	if err := ReconcileAliases(context.Background(), s, reg, func() time.Time { return time.Unix(1000, 0) }); err != nil {
+		t.Fatal(err)
+	}
+	first, err := reg.ListWildcardDomains()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(first) != 1 || first[0].Host != "woodstar.app" {
+		t.Fatalf("wildcard_domains after first pass = %+v, want one row for woodstar.app", first)
+	}
+	firstCreatedAt := first[0].CreatedAt
+
+	// Second pass, later clock, same claim set: CreatedAt must be preserved,
+	// not bumped — a bump here would move Fingerprint's wildcard_domains
+	// section every poll and force a reload→refresh loop with nothing
+	// actually changed.
+	if err := ReconcileAliases(context.Background(), s, reg, func() time.Time { return time.Unix(1000+3600, 0) }); err != nil {
+		t.Fatal(err)
+	}
+	second, err := reg.ListWildcardDomains()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(second) != 1 || second[0].Host != "woodstar.app" {
+		t.Fatalf("wildcard_domains after second pass = %+v, want one row for woodstar.app", second)
+	}
+	if second[0].CreatedAt != firstCreatedAt {
+		t.Fatalf("wildcard_domains CreatedAt changed on re-run: first=%d second=%d", firstCreatedAt, second[0].CreatedAt)
+	}
+}
+
 func TestReconcileDerivesWildcardState(t *testing.T) {
 	ctx := context.Background()
 	s := release.NewDirStore(t.TempDir())

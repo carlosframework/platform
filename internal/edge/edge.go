@@ -536,6 +536,11 @@ func (e *Edge) currentHosts() []string {
 // Allowed reports whether host is configured — used as the autocert
 // HostPolicy, so a certificate is only ever requested for a host we serve.
 func (e *Edge) Allowed(host string) bool {
+	// Never certable directly: refuse the wildcard label itself rather than
+	// resting on autocert's own IDN rejection of "*" to keep the bounded set.
+	if strings.HasPrefix(host, "*.") {
+		return false
+	}
 	// The reserved tunnel hostname is not a registry route, but remote hosts
 	// dial it over TLS on this same 443 listener — so it must be Allowed, and
 	// autocert will mint for it. That is intended: it is a hostname the
@@ -1061,7 +1066,16 @@ func (e *Edge) httpFallbackHandler() http.Handler {
 		if h, _, err := net.SplitHostPort(host); err == nil {
 			host = h
 		}
-		if _, ok := e.lookupUpstream(host); !ok {
+		// The reserved tunnel hostname is answered by the hub itself on 443
+		// (ServeHTTP, and Allowed's same check for issuance) but is not a
+		// registry route, so lookupUpstream alone never sees it — without this,
+		// plain http://<tunnel-host>/ fell through to unknownHost instead of
+		// redirecting like every other routable host.
+		routable := e.tunnels != nil && host == e.tunnels.Host()
+		if !routable {
+			_, routable = e.lookupUpstream(host)
+		}
+		if !routable {
 			e.unknownHost(w, r)
 			return
 		}
