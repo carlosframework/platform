@@ -30,7 +30,8 @@ behavior is opt-in via new flags; unset flags = byte-identical behavior.
   unaffected (Caddy keeps the fan-out there).
 - The fan-out route set mirrors `infra/devbox-init.sh`'s Caddy block
   (the truthful superset of `infra/prod-Caddyfile`): `/media*`→media,
-  `/api/*`→indexer, `/stream/*`→notify, `/unfurl*`→unfurl,
+  `/api/*`→indexer, `/stream/*`→notify, `/unfurl*` + `/img*`→unfurl
+  (`/img` serves every link-card image; added by final-review fix),
   `/.well-known/webfinger` + `/.well-known/host-meta` + `/users/*` +
   `/inbox` + `/ap/*`→apbridge, everything else→relay.
 - Wildcard-host behavior mirrors `infra/prod-Caddyfile`'s
@@ -353,10 +354,13 @@ handler-only. If `go vet` flags it unused before Task 3 lands in the
 same branch, that is expected within this task only — it is used two
 tasks later; alternatively fold this function into Task 3's diff.)
 Note: `/media*` and `/unfurl*` in Caddy are literal-prefix wildcards;
-the deployed client only ever requests `/media`, `/media/<hash>`, and
-`/unfurl?url=…`, so exact + `/`-prefix matching above is the honest
-equivalent (a hypothetical `/mediafoo` falling to the relay 404s in
-both worlds — the relay mux has no such route).
+the deployed client only ever requests `/media`, `/media/<hash>`,
+`/unfurl?url=…`, and `/img?u=…`, so exact + `/`-prefix matching above
+is the honest equivalent. (Correction from final review: a hypothetical
+`/mediafoo` falling to the relay does NOT 404 — extension-less unknown
+paths take the SPA fallback and return 200 HTML. The narrowing stands
+because the client never emits such paths, not because the fallback is
+harmless.)
 
 - [ ] **Step 5: Run the tests to verify they pass**
 
