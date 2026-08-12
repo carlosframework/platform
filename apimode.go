@@ -1690,28 +1690,42 @@ func (s *apiSession) instanceDelete(ctx context.Context, a apiAcct, app, host st
 // CertExpiresAt are the box-stamped reading columns and stay their zero
 // value ("" / 0) for a claim no live box has reported on yet ("pending"),
 // the same absent-stays-absent convention status.AliasReading uses.
+// Wildcard/Catchall are always present (true or false, never omitted — the
+// door knows both for every claim); DelegationStatus is "delegated"/
+// "missing", empty when the deployment has no delegation zone configured or
+// the claim doesn't have Wildcard.
 type apiDomainRecord struct {
-	Host          string `json:"host"`
-	Route         string `json:"route"`
-	Status        string `json:"status"`
-	DNSStatus     string `json:"dns_status,omitempty"`
-	CertExpiresAt int64  `json:"cert_expires_at,omitempty"`
+	Host             string `json:"host"`
+	Route            string `json:"route"`
+	Status           string `json:"status"`
+	DNSStatus        string `json:"dns_status,omitempty"`
+	CertExpiresAt    int64  `json:"cert_expires_at,omitempty"`
+	Wildcard         bool   `json:"wildcard"`
+	Catchall         bool   `json:"catchall"`
+	DelegationStatus string `json:"delegation_status,omitempty"`
 }
 
 // domainAttach asks the console to claim host for app, pointed at route (a
 // route hostname, or "" to let the console default it to the app's single
-// instance record). created is the caller's own answer — false on a re-
-// attach that changed nothing or only repointed the route — and
-// resolvedRoute is always the route the claim actually carries, whatever
-// this call sent: a caller that omitted -route learns what the server
-// defaulted it to. A 409 (another account or app already holds the
-// hostname) surfaces as "hostname unavailable" verbatim, apiErrorFromBody's
-// json-first decode doing the work — the door never says who holds it.
-func (s *apiSession) domainAttach(ctx context.Context, a apiAcct, app, host, route string) (created bool, resolvedRoute string, err error) {
+// instance record). wildcard/catchall are the Task 5 capability flips — nil
+// means "leave unchanged" and is never sent on the wire (omitempty), so a
+// bare attach cannot clear a capability the caller never mentioned; the
+// caller (runDomainsAttach) is responsible for turning a bare, unset CLI
+// flag into nil rather than a pointer to false. created is the caller's own
+// answer — false on a re-attach that changed nothing or only repointed the
+// route — and resolvedRoute is always the route the claim actually carries,
+// whatever this call sent: a caller that omitted -route learns what the
+// server defaulted it to. A 409 (another account or app already holds the
+// hostname) surfaces as "hostname unavailable" verbatim, and a 422 (bad
+// wildcard/catchall request) surfaces its own message verbatim too —
+// apiErrorFromBody's json-first decode doing the work either way.
+func (s *apiSession) domainAttach(ctx context.Context, a apiAcct, app, host, route string, wildcard, catchall *bool) (created bool, resolvedRoute string, err error) {
 	in := struct {
-		Host  string `json:"host"`
-		Route string `json:"route,omitempty"`
-	}{host, route}
+		Host     string `json:"host"`
+		Route    string `json:"route,omitempty"`
+		Wildcard *bool  `json:"wildcard,omitempty"`
+		Catchall *bool  `json:"catchall,omitempty"`
+	}{host, route, wildcard, catchall}
 	status, body, err := s.postJSON(ctx, apiPath(a, app, "/domains"), in)
 	if err != nil {
 		return false, "", err
