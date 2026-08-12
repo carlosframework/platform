@@ -1,0 +1,427 @@
+package console
+
+// The domains door (apidomains.go): attach, detach and list of the extra
+// hostnames an app's routes answer on (#151). The properties that matter, in
+// the order they'd hurt if lost: the gate is the instance family's, so an app
+// token bound elsewhere gets the byte-identical 404 and learns nothing; a
+// hostname someone else holds answers a NEUTRAL 409 that never names the
+// holder; detach is quiet in both directions (unknown host and another
+// owner's host read alike, and neither touches the claim or the serial); and
+// every effective write — and only an effective write — bumps control/serial
+// so boxes converge in seconds.
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/url"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/carlosframework/platform/internal/domains"
+	"github.com/carlosframework/platform/internal/provision"
+	"github.com/carlosframework/platform/internal/status"
+)
+
+func domainsURL(fx *consoleFixture, acct, app string) string {
+	return fx.ts.URL + "/api/cli/apps/" + acct + "/" + app + "/domains"
+}
+
+// attachBody is the door's request shape. route is always sent (empty means
+// "default it"), because an omitted field and an empty one must behave the
+// same and the tests exercise the empty one.
+func attachBody(host, route string) string {
+	b, err := json.Marshal(map[string]string{"host": host, "route": route})
+	if err != nil {
+		panic(err)
+	}
+	return string(b)
+}
+
+type domainAttachResp struct {
+	Host    string `json:"host"`
+	Route   string `json:"route"`
+	Created bool   `json:"created"`
+}
+
+type domainDetachResp struct {
+	Host    string `json:"host"`
+	Removed bool   `json:"removed"`
+}
+
+type domainListResp struct {
+	Domains []struct {
+		Host          string `json:"host"`
+		Route         string `json:"route"`
+		Status        string `json:"status"`
+		DNSStatus     string `json:"dns_status"`
+		CertExpiresAt int64  `json:"cert_expires_at"`
+	} `json:"domains"`
+}
+
+// attachDomain posts one attach and returns the decoded answer, failing the
+// test on any status but the one asked for.
+func attachDomain(t *testing.T, fx *consoleFixture, token, host, route string) domainAttachResp {
+	t.Helper()
+	code, _, out := rawReq(t, http.MethodPost, domainsURL(fx, "bab", "titogo"), token, attachBody(host, route))
+	if code != http.StatusOK {
+		t.Fatalf("attach %s = %d %s, want 200", host, code, out)
+	}
+	var got domainAttachResp
+	if err := json.Unmarshal([]byte(out), &got); err != nil {
+		t.Fatalf("attach body %s: %v", out, err)
+	}
+	return got
+}
+
+// claimOf reads a claim straight from the bucket — the store side of every
+// assertion here, so a handler that answers 200 without writing is caught.
+func claimOf(t *testing.T, fx *consoleFixture, host string) *domains.Claim {
+	t.Helper()
+	c, err := domains.GetClaim(context.Background(), fx.rel, host)
+	if err != nil {
+		t.Fatalf("claim %s: %v", host, err)
+	}
+	return c
+}
+
+func claimAbsent(t *testing.T, fx *consoleFixture, host string) {
+	t.Helper()
+	if _, err := domains.GetClaim(context.Background(), fx.rel, host); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("claim %s exists (err=%v), want none", host, err)
+	}
+}
+
+// TestAPIDomainAttachCreates: a member's token attaches a hostname to a
+// named route — 200, created true, and a claim object in the bucket carrying
+// the member as its author.
+func TestAPIDomainAttachCreates(t *testing.T) {
+	fx, member := instanceFixture(t, "code-dom-create")
+	got := attachDomain(t, fx, member, "tickets.example.com", "go.tito.io")
+	if got != (domainAttachResp{Host: "tickets.example.com", Route: "go.tito.io", Created: true}) {
+		t.Fatalf("attach answer = %+v, want the host/route echoed with created true", got)
+	}
+	c := claimOf(t, fx, "tickets.example.com")
+	if c.Schema != 1 || c.Account != "bab" || c.App != "titogo" || c.Route != "go.tito.io" {
+		t.Fatalf("claim = %+v, want schema 1 bab/titogo -> go.tito.io", *c)
+	}
+	if c.CreatedBy != "alice@keymail.dev" {
+		t.Fatalf("created_by = %q, want the member's address", c.CreatedBy)
+	}
+	if c.CreatedAt == "" {
+		t.Fatalf("claim has no created_at: %+v", *c)
+	}
+	// The hostname is normalized before it is stored: a caller shouting the
+	// host with a trailing dot claims the same object, not a second one.
+	if got := attachDomain(t, fx, member, "TICKETS.example.com.", "go.tito.io"); got.Created || got.Host != "tickets.example.com" {
+		t.Fatalf("re-attach of the same host in another case = %+v, want the normalized host, created false", got)
+	}
+}
+
+// TestAPIDomainAttachAppToken: the app-held credential works on its own app
+// — and a token bound to a NEIGHBOURING app in the same account meets the
+// family's byte-identical 404 (apiInstancePrincipal's contract), never a
+// hint that the path exists.
+func TestAPIDomainAttachAppToken(t *testing.T) {
+	fx, _ := instanceFixture(t, "code-dom-apptoken")
+	now := time.Now()
+	if _, err := fx.st.CreateAppIn(OpsAccountID, "other", "alice@keymail.dev", now); err != nil {
+		t.Fatal(err)
+	}
+	mine, err := fx.st.NewAppToken(OpsAccountID, "titogo", "alice@keymail.dev", "signup", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	foreign, err := fx.st.NewAppToken(OpsAccountID, "other", "alice@keymail.dev", "signup", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := attachDomain(t, fx, mine, "tickets.example.com", "go.tito.io")
+	if !got.Created {
+		t.Fatalf("app token attach = %+v, want created true", got)
+	}
+	if c := claimOf(t, fx, "tickets.example.com"); c.CreatedBy != "app:bab/titogo" {
+		t.Fatalf("created_by = %q, want the app principal app:bab/titogo", c.CreatedBy)
+	}
+	want := canonicalNotFound(t)
+	for _, c := range []struct{ what, method, url, body string }{
+		{"foreign app token attach", http.MethodPost, domainsURL(fx, "bab", "titogo"), attachBody("other.example.com", "go.tito.io")},
+		{"foreign app token list", http.MethodGet, domainsURL(fx, "bab", "titogo"), ""},
+		{"foreign app token detach", http.MethodDelete, domainsURL(fx, "bab", "titogo") + "/tickets.example.com", ""},
+	} {
+		code, h, out := rawReq(t, c.method, c.url, foreign, c.body)
+		assertNotFound(t, c.what, want, code, h, out)
+	}
+	// The refused calls changed nothing: no new claim, and the one that
+	// existed is still there.
+	claimAbsent(t, fx, "other.example.com")
+	claimOf(t, fx, "tickets.example.com")
+}
+
+// TestAPIDomainAttachIdempotent: attach is the caller's GOAL, not an event —
+// a second identical attach is 200 with created false, and an attach naming a
+// different route converges the claim in place rather than refusing it.
+func TestAPIDomainAttachIdempotent(t *testing.T) {
+	fx, member := instanceFixture(t, "code-dom-idem")
+	if got := attachDomain(t, fx, member, "tickets.example.com", "go.tito.io"); !got.Created {
+		t.Fatalf("first attach = %+v, want created true", got)
+	}
+	if got := attachDomain(t, fx, member, "tickets.example.com", "go.tito.io"); got.Created {
+		t.Fatalf("second identical attach = %+v, want created false", got)
+	}
+	if got := attachDomain(t, fx, member, "tickets.example.com", "two.go.tito.io"); got.Created || got.Route != "two.go.tito.io" {
+		t.Fatalf("re-attach to another route = %+v, want created false on the new route", got)
+	}
+	if c := claimOf(t, fx, "tickets.example.com"); c.Route != "two.go.tito.io" {
+		t.Fatalf("claim route = %q, want the converged two.go.tito.io", c.Route)
+	}
+}
+
+// TestAPIDomainAttachConflictNeutral: a hostname another account holds is a
+// 409 whose body says exactly one thing — never who holds it, never whether
+// the holder is in this deployment at all.
+func TestAPIDomainAttachConflictNeutral(t *testing.T) {
+	fx, member := instanceFixture(t, "code-dom-conflict")
+	if _, err := domains.AttachClaim(context.Background(), fx.rel, domains.Claim{
+		Host: "tickets.example.com", Account: "cdef", App: "widgets",
+		Route: "widgets.example.net", CreatedAt: time.Now().UTC().Format(time.RFC3339),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	code, _, out := rawReq(t, http.MethodPost, domainsURL(fx, "bab", "titogo"), member,
+		attachBody("tickets.example.com", "go.tito.io"))
+	if code != http.StatusConflict {
+		t.Fatalf("attach of a held hostname = %d %s, want 409", code, out)
+	}
+	if got := strings.TrimSpace(out); got != `{"error":"hostname unavailable"}` {
+		t.Fatalf("409 body = %s, want the neutral {\"error\":\"hostname unavailable\"}", got)
+	}
+	// The holder's claim is untouched by the refusal.
+	if c := claimOf(t, fx, "tickets.example.com"); c.Account != "cdef" || c.App != "widgets" {
+		t.Fatalf("claim after a refused attach = %+v, want the holder's own", *c)
+	}
+}
+
+// TestAPIDomainAttachValidation: every hostname this door refuses to take,
+// each with nothing written behind it — malformed, bare-label, under a
+// configured deny domain, under the deployment's apps domain, and the
+// console's own origin host.
+func TestAPIDomainAttachValidation(t *testing.T) {
+	fx, member := instanceFixture(t, "code-dom-validate")
+	fx.srv.cfg.DenyDomains = []string{"", "denied.test"}
+	fx.srv.cfg.AppsDomain = "oncarlos.test"
+	origin, err := url.Parse(fx.srv.cfg.Origin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, host := range []string{
+		"Bad_Host!",             // not a hostname at all
+		"nodots",                // a bare label is never a public hostname
+		"x.denied.test",         // under a CONSOLE_DENY_DOMAINS entry
+		"denied.test",           // the deny entry itself
+		"one.bab.oncarlos.test", // platform apex space (spec §5)
+		origin.Hostname(),       // the console's own origin host
+	} {
+		code, _, out := rawReq(t, http.MethodPost, domainsURL(fx, "bab", "titogo"), member,
+			attachBody(host, "go.tito.io"))
+		if code != http.StatusBadRequest {
+			t.Errorf("attach %q = %d %s, want 400", host, code, out)
+		}
+		claimAbsent(t, fx, strings.ToLower(host))
+	}
+	// An empty deny entry matches nothing: the ordinary hostname still goes
+	// through with "" in the list.
+	if got := attachDomain(t, fx, member, "tickets.example.com", "go.tito.io"); !got.Created {
+		t.Fatalf("ordinary attach with an empty deny entry present = %+v, want created true", got)
+	}
+}
+
+// TestAPIDomainAttachRouteDefault: the route may be omitted when there is
+// exactly one thing it could mean. Two instance records make it ambiguous,
+// and ambiguity names the flag that resolves it rather than guessing.
+func TestAPIDomainAttachRouteDefault(t *testing.T) {
+	fx, member := instanceFixture(t, "code-dom-route")
+	ctx := context.Background()
+	rec := provision.Record{Schema: 1, Host: "one.go.tito.io", Slug: "one", App: "titogo",
+		Account: "bab", Channel: "stable", CreatedAt: time.Now().UTC()}
+	if err := provision.CreateRecord(ctx, fx.rel, rec); err != nil {
+		t.Fatal(err)
+	}
+	if got := attachDomain(t, fx, member, "tickets.example.com", ""); got.Route != "one.go.tito.io" {
+		t.Fatalf("attach with no route = %+v, want the app's one instance as the route", got)
+	}
+	if c := claimOf(t, fx, "tickets.example.com"); c.Route != "one.go.tito.io" {
+		t.Fatalf("claim route = %q, want one.go.tito.io", c.Route)
+	}
+	rec.Host, rec.Slug = "two.go.tito.io", "two"
+	if err := provision.CreateRecord(ctx, fx.rel, rec); err != nil {
+		t.Fatal(err)
+	}
+	code, _, out := rawReq(t, http.MethodPost, domainsURL(fx, "bab", "titogo"), member,
+		attachBody("other.example.com", ""))
+	if code != http.StatusBadRequest {
+		t.Fatalf("ambiguous attach = %d %s, want 400", code, out)
+	}
+	if !strings.Contains(out, "-route") {
+		t.Fatalf("ambiguous attach body = %s, want it to name the -route flag", out)
+	}
+	claimAbsent(t, fx, "other.example.com")
+}
+
+// TestAPIDomainDetachQuiet: detach answers the same 200 shape three ways —
+// the claim it removed, a hostname nobody claimed, and one another account
+// holds — so a caller cannot use detach to discover who owns a hostname.
+// Only the first of the three actually removes anything.
+func TestAPIDomainDetachQuiet(t *testing.T) {
+	fx, member := instanceFixture(t, "code-dom-detach")
+	attachDomain(t, fx, member, "tickets.example.com", "go.tito.io")
+	if _, err := domains.AttachClaim(context.Background(), fx.rel, domains.Claim{
+		Host: "theirs.example.com", Account: "cdef", App: "widgets",
+		Route: "widgets.example.net", CreatedAt: time.Now().UTC().Format(time.RFC3339),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	detach := func(host string) domainDetachResp {
+		t.Helper()
+		code, _, out := rawReq(t, http.MethodDelete, domainsURL(fx, "bab", "titogo")+"/"+host, member, "")
+		if code != http.StatusOK {
+			t.Fatalf("detach %s = %d %s, want 200", host, code, out)
+		}
+		var got domainDetachResp
+		if err := json.Unmarshal([]byte(out), &got); err != nil {
+			t.Fatalf("detach body %s: %v", out, err)
+		}
+		return got
+	}
+	if got := detach("tickets.example.com"); got != (domainDetachResp{Host: "tickets.example.com", Removed: true}) {
+		t.Fatalf("detach of an own claim = %+v, want removed true", got)
+	}
+	claimAbsent(t, fx, "tickets.example.com")
+	if got := detach("tickets.example.com"); got.Removed {
+		t.Fatalf("second detach = %+v, want removed false", got)
+	}
+	if got := detach("never.example.com"); got != (domainDetachResp{Host: "never.example.com", Removed: false}) {
+		t.Fatalf("detach of an unknown hostname = %+v, want the same shape, removed false", got)
+	}
+	if got := detach("theirs.example.com"); got != (domainDetachResp{Host: "theirs.example.com", Removed: false}) {
+		t.Fatalf("detach of another account's claim = %+v, want the same quiet answer", got)
+	}
+	if c := claimOf(t, fx, "theirs.example.com"); c.Account != "cdef" || c.App != "widgets" {
+		t.Fatalf("another account's claim after a detach = %+v, want it intact", *c)
+	}
+	// Traversal defence: a {host} arrives percent-decoded, so a path with
+	// separators in it reaches the handler. It is refused on shape, before
+	// anything builds a bucket key from it.
+	for _, bad := range []string{"bad_host", "..%2F..%2Finstances.json"} {
+		if code, _, out := rawReq(t, http.MethodDelete,
+			domainsURL(fx, "bab", "titogo")+"/"+bad, member, ""); code != http.StatusBadRequest {
+			t.Errorf("detach %q = %d %s, want 400", bad, code, out)
+		}
+	}
+}
+
+// TestAPIDomainList: this app's claims only, each joined to the box readings
+// sweep — a hostname a live box reports carries its DNS/cert columns and
+// reads "live"; one no live box reports reads "pending", including one only a
+// STALE box still remembers.
+func TestAPIDomainList(t *testing.T) {
+	fx, member := instanceFixture(t, "code-dom-list")
+	ctx := context.Background()
+	now := time.Now()
+	if _, err := fx.st.CreateAppIn(OpsAccountID, "other", "alice@keymail.dev", now); err != nil {
+		t.Fatal(err)
+	}
+	attachDomain(t, fx, member, "live.example.com", "go.tito.io")
+	attachDomain(t, fx, member, "pending.example.com", "go.tito.io")
+	attachDomain(t, fx, member, "stale.example.com", "go.tito.io")
+	if _, err := domains.AttachClaim(ctx, fx.rel, domains.Claim{
+		Host: "elsewhere.example.com", Account: "bab", App: "other",
+		Route: "other.go.tito.io", CreatedAt: now.UTC().Format(time.RFC3339),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := status.WriteBox(ctx, fx.rel, status.Box{
+		GeneratedAt: now, Label: "ada-reporting", Region: "eu-west-1",
+		Metrics: &status.BoxMetrics{Aliases: map[string]status.AliasReading{
+			"live.example.com":      {Route: "go.tito.io", DNSStatus: "ok", CertExpiresAt: 1786000000},
+			"elsewhere.example.com": {Route: "other.go.tito.io", DNSStatus: "ok"},
+		}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// A box that stopped reporting drops OUT of the join (the stagedVersions
+	// rule): its last-known reading must not go on answering as if current.
+	if err := status.WriteBox(ctx, fx.rel, status.Box{
+		GeneratedAt: now.Add(-2 * time.Hour), Label: "bob-silent", Region: "eu-west-1",
+		Metrics: &status.BoxMetrics{Aliases: map[string]status.AliasReading{
+			"stale.example.com": {Route: "go.tito.io", DNSStatus: "ok", CertExpiresAt: 1786000000},
+		}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	code, _, out := rawReq(t, http.MethodGet, domainsURL(fx, "bab", "titogo"), member, "")
+	if code != http.StatusOK {
+		t.Fatalf("list = %d %s, want 200", code, out)
+	}
+	var got domainListResp
+	if err := json.Unmarshal([]byte(out), &got); err != nil {
+		t.Fatalf("list body %s: %v", out, err)
+	}
+	if len(got.Domains) != 3 {
+		t.Fatalf("list = %+v, want exactly this app's three claims", got.Domains)
+	}
+	byHost := map[string]struct {
+		Host          string `json:"host"`
+		Route         string `json:"route"`
+		Status        string `json:"status"`
+		DNSStatus     string `json:"dns_status"`
+		CertExpiresAt int64  `json:"cert_expires_at"`
+	}{}
+	for _, d := range got.Domains {
+		byHost[d.Host] = d
+	}
+	if _, ok := byHost["elsewhere.example.com"]; ok {
+		t.Fatalf("another app's claim is in this app's listing: %+v", got.Domains)
+	}
+	live := byHost["live.example.com"]
+	if live.Status != "live" || live.DNSStatus != "ok" || live.CertExpiresAt != 1786000000 || live.Route != "go.tito.io" {
+		t.Fatalf("reported hostname = %+v, want live with its DNS/cert columns", live)
+	}
+	if p := byHost["pending.example.com"]; p.Status != "pending" || p.DNSStatus != "" || p.CertExpiresAt != 0 {
+		t.Fatalf("unreported hostname = %+v, want pending with no readings", p)
+	}
+	if s := byHost["stale.example.com"]; s.Status != "pending" || s.DNSStatus != "" {
+		t.Fatalf("hostname only a stale box reports = %+v, want pending", s)
+	}
+}
+
+// TestAPIDomainSerialBump: boxes converge off control/serial, so every
+// EFFECTIVE write announces itself — and a no-op detach, which changed
+// nothing a box reads, does not.
+func TestAPIDomainSerialBump(t *testing.T) {
+	fx, member := instanceFixture(t, "code-dom-serial")
+	if got := serial(t, fx); got != 0 {
+		t.Fatalf("serial before any domain write = %d, want 0", got)
+	}
+	attachDomain(t, fx, member, "tickets.example.com", "go.tito.io")
+	if got := serial(t, fx); got != 1 {
+		t.Fatalf("serial after an attach = %d, want 1", got)
+	}
+	if code, _, out := rawReq(t, http.MethodDelete,
+		domainsURL(fx, "bab", "titogo")+"/tickets.example.com", member, ""); code != http.StatusOK {
+		t.Fatalf("detach = %d %s, want 200", code, out)
+	}
+	if got := serial(t, fx); got != 2 {
+		t.Fatalf("serial after an effective detach = %d, want 2", got)
+	}
+	if code, _, out := rawReq(t, http.MethodDelete,
+		domainsURL(fx, "bab", "titogo")+"/never.example.com", member, ""); code != http.StatusOK {
+		t.Fatalf("no-op detach = %d %s, want 200", code, out)
+	}
+	if got := serial(t, fx); got != 2 {
+		t.Fatalf("serial after a no-op detach = %d, want it unmoved at 2", got)
+	}
+}
