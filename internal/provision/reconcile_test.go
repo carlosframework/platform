@@ -159,6 +159,9 @@ func TestReconcileMintsEveryShape(t *testing.T) {
 		{Schema: 1, Host: "svc.go.tito.io", Slug: "svc", App: "tito", Account: sqid,
 			Pool: "tito", Region: "ie", Channel: "stable", Kind: "service",
 			Addr: "127.0.0.1:7000", Environment: "staging", CreatedAt: time.Now()},
+		{Schema: 1, Host: "ha.go.tito.io", Slug: "ha", App: "tito", Account: sqid,
+			Pool: "tito", Region: "ie", Channel: "stable", Kind: "service",
+			Addrs: []string{"127.0.0.1:7001", "127.0.0.1:7002"}, CreatedAt: time.Now()},
 	}
 	for _, rec := range recs {
 		if err := CreateRecord(ctx, s, rec); err != nil {
@@ -219,6 +222,21 @@ func TestReconcileMintsEveryShape(t *testing.T) {
 	}
 	if svc != wantSvc {
 		t.Errorf("service route = %+v, want %+v", svc, wantSvc)
+	}
+
+	// The routeFor -> reg.Upsert hand-off, pinned end-to-end through a real
+	// mint pass: a multi-addr record's Addrs (and its implied default
+	// Health) must reach the row Reconcile actually wrote, not just the
+	// value routeFor returns in isolation (TestRouteForCarriesAddrsAndHealth
+	// covers that half). This is the fix for the hazard Task 2 flagged —
+	// SetUpstreams was safe in isolation, but every mint-path Upsert would
+	// have blanked it, had routeFor not been taught to carry the columns.
+	ha := *mustGet(t, reg, "ha.go.tito.io")
+	if ha.Addrs != "127.0.0.1:7001,127.0.0.1:7002" {
+		t.Errorf("multi-addr record's Addrs did not reach the registry row: %q", ha.Addrs)
+	}
+	if ha.Health == "" {
+		t.Error("multi-addr record's default Health did not reach the registry row")
 	}
 }
 

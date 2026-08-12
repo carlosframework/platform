@@ -95,6 +95,11 @@ func routeFor(rec Record, dataDir, seed string) registry.Route {
 	// upstream.
 	if h := rec.HealthOrDefault(); h != nil {
 		withDefaults := h.WithDefaults()
+		// Health is a struct of strings and ints — json.Marshal cannot fail
+		// on it (no channels, funcs, cyclic pointers, unsupported types).
+		// The err == nil guard exists to fail CLOSED on the impossible case
+		// rather than panic: leaving rt.Health == "" would mean the route
+		// mints unprobed, not that a bad value reaches the edge.
 		if b, err := json.Marshal(withDefaults); err == nil {
 			rt.Health = string(b)
 		}
