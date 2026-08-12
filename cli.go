@@ -695,6 +695,7 @@ func runRoute(args []string) {
 		vVersionChange                    // resolved, differs: overridable
 		vUnproven                         // resolved, but nothing proves what would change: never overridable
 		vPlatformOwned                    // Platform+Canary: reconciler owns this column, never overridable
+		vRecordOwned                      // Provisioned: the instance record owns this column, never overridable
 	)
 	type verdict struct {
 		rt   registry.Route
@@ -723,6 +724,12 @@ func runRoute(args []string) {
 						"reconciler's canary-minting pass (internal/domains/reconcile.go), which is idempotent via a\n"+
 						"check on THIS route's own Channel column; any change here is silently reverted on the next\n"+
 						"reconcile pass. This verb does not own this column", from)}
+			case recordOwnedRow(rt):
+				chanVerdicts[i] = verdict{rt: rt, from: from, kind: vRecordOwned, note: fmt.Sprintf(
+					"provisioned route on %s — its channel is owned by the instance record at\n"+
+						"apps/%s/%s/instances/%s.json, which the provisioning reconciler converges onto this row\n"+
+						"on every pass; a change here is reverted within seconds of the next serial bump.",
+					from, release.RouteAccount(rt), rt.App, rt.Host)}
 			default:
 				chanVerdicts[i] = verdict{rt: rt, from: from, kind: vNeedsCheck}
 				anyNeedsCheck = true
@@ -777,6 +784,7 @@ func runRoute(args []string) {
 		eWillWrite                           // clearing, or the bundle exists — proceed
 		eMissing                             // named but absent in the bucket — refuse, no override
 		ePlatformOwned                       // Platform+Canary: the reconciler owns this row, never overridable
+		eRecordOwned                         // Provisioned: the instance record owns this column
 	)
 	type envVerdict struct {
 		rt   registry.Route
@@ -816,6 +824,12 @@ func runRoute(args []string) {
 					"check goes false, from values it derives itself. This verb does not own this row.\n" +
 					"A binding already on such a route (made before this rail existed) survives re-mints and cannot be\n" +
 					"cleared here either: `carlos remove " + rt.Host + "` and let the next reconcile pass re-mint it clean"}
+			case recordOwnedRow(rt):
+				envVerdicts[i] = envVerdict{rt: rt, from: from, kind: eRecordOwned, note: fmt.Sprintf(
+					"provisioned route — its environment is owned by the instance record at\n"+
+						"apps/%s/%s/instances/%s.json, which the provisioning reconciler converges onto this row on every\n"+
+						"pass. A binding made here (or cleared here) is reverted within seconds of the next serial bump.",
+					release.RouteAccount(rt), rt.App, rt.Host)}
 			case envClear:
 				envVerdicts[i] = envVerdict{rt: rt, from: from, kind: eWillWrite}
 			default:
@@ -868,7 +882,7 @@ func runRoute(args []string) {
 		case vUnproven:
 			refusals = append(refusals, fmt.Sprintf(
 				"%s: %s — refusing regardless of -allow-version-change: the comparison itself is unproven", v.rt.Host, v.note))
-		case vPlatformOwned:
+		case vPlatformOwned, vRecordOwned:
 			refusals = append(refusals, fmt.Sprintf(
 				"%s: %s — refusing regardless of -allow-version-change: no flag overrides a column this verb does not own",
 				v.rt.Host, v.note))
@@ -883,7 +897,7 @@ func runRoute(args []string) {
 			envToWrite = append(envToWrite, v.rt.Host)
 		case eMissing:
 			refusals = append(refusals, fmt.Sprintf("%s: %s", v.rt.Host, v.note))
-		case ePlatformOwned:
+		case ePlatformOwned, eRecordOwned:
 			refusals = append(refusals, fmt.Sprintf(
 				"%s: %s — no flag overrides a row this verb does not own", v.rt.Host, v.note))
 		}
@@ -1018,6 +1032,17 @@ func runRoute(args []string) {
 func platformCanaryOwnedRow(rt registry.Route) bool {
 	return rt.Platform && rt.Canary
 }
+
+// recordOwnedRow reports whether the instance-provisioning reconciler, not
+// this verb, owns this route's Channel and Environment columns.
+//
+// Provisioned is set only by that pass — on mint, and on adoption after it
+// matched the row's shape against the bucket record (internal/provision).
+// The pass converges both columns from the record on every tick, so a write
+// here lands and is reverted within seconds of the next serial bump, with
+// nothing said anywhere. Same structural refusal as platformCanaryOwnedRow,
+// one more owner: the door is the record.
+func recordOwnedRow(rt registry.Route) bool { return rt.Provisioned }
 
 // runRouteGrant is the operator's door to a transfer of box authority: one
 // token, onto or off one route, on this box. Everything it can refuse it

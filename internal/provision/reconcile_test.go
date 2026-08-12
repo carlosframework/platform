@@ -85,6 +85,15 @@ func putReplace(t *testing.T, s release.Store, key string, body []byte) {
 	}
 }
 
+func mustJSON(t *testing.T, v any) []byte {
+	t.Helper()
+	b, err := json.Marshal(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
 // setup writes a valid account manifest (id acctID) and that account's
 // "tito" app instances manifest (domain go.tito.io, pool tito, seed
 // ["seed"]) — the fixture every test case below builds records on top of.
@@ -126,6 +135,90 @@ func TestReconcileMints(t *testing.T) {
 	}
 	if got != want {
 		t.Errorf("minted route = %+v, want %+v", got, want)
+	}
+}
+
+// Every shape the record can now describe, minted in one pass. The four
+// cases are the production routes the old vocabulary could not express:
+// a console (addr-backed, unit-owned, never hibernating), a whole-app TCP
+// tenant, a static site, and a sibling service.
+func TestReconcileMintsEveryShape(t *testing.T) {
+	s, sqid := setup(t)
+	off := false
+	on := true
+	recs := []Record{
+		{Schema: 1, Host: "console.go.tito.io", Slug: "console", App: "tito", Account: sqid,
+			Pool: "tito", Region: "ie", Channel: "stable", Kind: "instance",
+			Addr: "127.0.0.1:8090", Unit: "console.service", CreatedAt: time.Now()},
+		{Schema: 1, Host: "whole.go.tito.io", Slug: "whole", App: "tito", Account: sqid,
+			Pool: "tito", Region: "ie", Channel: "stable", Addr: "127.0.0.1:9443",
+			Hibernate: &off, CreatedAt: time.Now()},
+		{Schema: 1, Host: "site.go.tito.io", Slug: "site", App: "tito", Account: sqid,
+			Pool: "tito", Region: "ie", Channel: "stable", Kind: "static",
+			StatusNamed: &on, CreatedAt: time.Now()},
+		{Schema: 1, Host: "svc.go.tito.io", Slug: "svc", App: "tito", Account: sqid,
+			Pool: "tito", Region: "ie", Channel: "stable", Kind: "service",
+			Addr: "127.0.0.1:7000", Environment: "staging", CreatedAt: time.Now()},
+	}
+	for _, rec := range recs {
+		if err := CreateRecord(ctx, s, rec); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reg := regWith(t)
+	cfg := ReconcileConfig{Region: "ie", Pools: []string{"tito"}, DataDir: "/data"}
+	if err := Reconcile(ctx, s, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	console := *mustGet(t, reg, "console.go.tito.io")
+	console.CreatedAt = 0
+	wantConsole := registry.Route{
+		Host: "console.go.tito.io", Slug: "console", Kind: "instance",
+		Addr: "127.0.0.1:8090", Unit: "console.service",
+		App: "tito", Account: sqid, Pool: "tito", Region: "ie", Channel: "stable",
+		Provisioned: true, Seed: `["seed"]`, Status: "ready",
+	}
+	if console != wantConsole {
+		t.Errorf("console route = %+v, want %+v", console, wantConsole)
+	}
+
+	whole := *mustGet(t, reg, "whole.go.tito.io")
+	if whole.Socket != "" || whole.DBPath != "" {
+		t.Errorf("an addr-backed tenant derived filesystem paths: socket %q db %q", whole.Socket, whole.DBPath)
+	}
+	if whole.Hibernate {
+		t.Error("an explicitly non-hibernating record minted a hibernating route")
+	}
+
+	site := *mustGet(t, reg, "site.go.tito.io")
+	if site.Kind != "static" {
+		t.Errorf("static route Kind = %q", site.Kind)
+	}
+	if site.Socket != "" || site.DBPath != "" {
+		t.Errorf("a static route derived filesystem paths: socket %q db %q", site.Socket, site.DBPath)
+	}
+	if site.Hibernate {
+		t.Error("a static route was armed for hibernation — it has no process to wake")
+	}
+	if !site.StatusNamed {
+		t.Error("StatusNamed did not reach the row")
+	}
+
+	// A sibling service, and the INSERT path for Environment. On the conflict
+	// path Upsert deliberately preserves a non-empty environment (`CASE WHEN
+	// excluded.environment = ''`), so the insert is the only place a mint's
+	// Environment can land at all — and every other assertion in this file
+	// would pass just the same if it never did.
+	svc := *mustGet(t, reg, "svc.go.tito.io")
+	svc.CreatedAt = 0
+	wantSvc := registry.Route{
+		Host: "svc.go.tito.io", Slug: "svc", Kind: "service", Addr: "127.0.0.1:7000",
+		App: "tito", Account: sqid, Pool: "tito", Region: "ie", Channel: "stable",
+		Environment: "staging", Provisioned: true, Seed: `["seed"]`, Status: "ready",
+	}
+	if svc != wantSvc {
+		t.Errorf("service route = %+v, want %+v", svc, wantSvc)
 	}
 }
 
@@ -263,6 +356,219 @@ func TestReconcileConvergesSeed(t *testing.T) {
 	after.Seed = before.Seed
 	if after != before {
 		t.Errorf("converge touched more than Seed: before %+v after %+v", before, after)
+	}
+}
+
+// Issue #130, as it happened in production on 2026-08-09: a record created
+// on stable, deleted and recreated on edge, and the route row left on
+// stable — a route pointing at a channel with no pointer, so every wake
+// failed "no adoptable head" while carlos channels cheerfully showed edge
+// promoted. Reconcile created from a record and never converged to one.
+func TestReconcileConvergesChannel(t *testing.T) {
+	s, sqid := setup(t)
+	rec := acmeRecord(sqid)
+	if err := CreateRecord(ctx, s, rec); err != nil {
+		t.Fatal(err)
+	}
+	reg := regWith(t)
+	cfg := ReconcileConfig{Region: "ie", Pools: []string{"tito"}, DataDir: "/data"}
+	if err := Reconcile(ctx, s, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+	before := *mustGet(t, reg, "acme.go.tito.io")
+
+	rec.Channel = "edge"
+	putReplace(t, s, RecordKey(sqid, "tito", rec.Host), mustJSON(t, rec))
+	if err := Reconcile(ctx, s, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+	after := *mustGet(t, reg, "acme.go.tito.io")
+	if after.Channel != "edge" {
+		t.Errorf("channel = %q, want edge — the record moved and the row did not", after.Channel)
+	}
+	after.Channel = before.Channel
+	if after != before {
+		t.Errorf("converge touched more than Channel: before %+v after %+v", before, after)
+	}
+
+	// The fleet runs on canary/* channels today (pinned in
+	// internal/release/laddercheck_test.go); a converge that could not carry
+	// one would stop deploys.
+	rec.Channel = "canary/rehearsal"
+	putReplace(t, s, RecordKey(sqid, "tito", rec.Host), mustJSON(t, rec))
+	if err := Reconcile(ctx, s, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if got := mustGet(t, reg, "acme.go.tito.io").Channel; got != "canary/rehearsal" {
+		t.Errorf("channel = %q, want canary/rehearsal", got)
+	}
+}
+
+// The converge guard is load-bearing: an empty Channel means a malformed
+// record, not "clear the channel" — an empty channel would pin the route to
+// nothing, exactly the #130 failure mode. A route already provisioned on a
+// real channel must keep it when its record goes channel-less, not have it
+// blanked.
+func TestReconcileConvergeGuardEmptyChannelLeavesRouteAlone(t *testing.T) {
+	s, sqid := setup(t)
+	rec := acmeRecord(sqid)
+	if err := CreateRecord(ctx, s, rec); err != nil {
+		t.Fatal(err)
+	}
+	reg := regWith(t)
+	cfg := ReconcileConfig{Region: "ie", Pools: []string{"tito"}, DataDir: "/data"}
+	if err := Reconcile(ctx, s, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+	before := *mustGet(t, reg, "acme.go.tito.io")
+	if before.Channel != "stable" {
+		t.Fatalf("fixture's route didn't channel as expected: %+v", before)
+	}
+
+	rec.Channel = ""
+	putReplace(t, s, RecordKey(sqid, "tito", rec.Host), mustJSON(t, rec))
+	if err := Reconcile(ctx, s, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+	after := *mustGet(t, reg, "acme.go.tito.io")
+	if after != before {
+		t.Errorf("channel-less record changed the row: before %+v after %+v", before, after)
+	}
+}
+
+func TestReconcileConvergesEnvironment(t *testing.T) {
+	s, sqid := setup(t)
+	rec := acmeRecord(sqid)
+	if err := CreateRecord(ctx, s, rec); err != nil {
+		t.Fatal(err)
+	}
+	reg := regWith(t)
+	cfg := ReconcileConfig{Region: "ie", Pools: []string{"tito"}, DataDir: "/data"}
+	if err := Reconcile(ctx, s, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	rec.Environment = "staging"
+	putReplace(t, s, RecordKey(sqid, "tito", rec.Host), mustJSON(t, rec))
+	if err := Reconcile(ctx, s, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if got := mustGet(t, reg, "acme.go.tito.io").Environment; got != "staging" {
+		t.Errorf("environment = %q, want staging", got)
+	}
+
+	// Clearing must reach the row too. Upsert deliberately PRESERVES a
+	// non-empty environment (it cannot tell "untouched" from "cleared"), so
+	// the clear has to go through the narrow setter — which is exactly why
+	// this converge does not re-Upsert.
+	rec.Environment = ""
+	putReplace(t, s, RecordKey(sqid, "tito", rec.Host), mustJSON(t, rec))
+	if err := Reconcile(ctx, s, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if got := mustGet(t, reg, "acme.go.tito.io").Environment; got != "" {
+		t.Errorf("environment = %q, want it cleared", got)
+	}
+}
+
+// An explicit Hibernate converges; an absent one never does. Absent means
+// "the record does not speak to this", and a pass that stamped its
+// derivation over an operator's deliberate SetHibernate would be the silent
+// stomp this design exists to end.
+func TestReconcileConvergesHibernateOnlyWhenExplicit(t *testing.T) {
+	s, sqid := setup(t)
+	rec := acmeRecord(sqid)
+	if err := CreateRecord(ctx, s, rec); err != nil {
+		t.Fatal(err)
+	}
+	reg := regWith(t)
+	cfg := ReconcileConfig{Region: "ie", Pools: []string{"tito"}, DataDir: "/data"}
+	if err := Reconcile(ctx, s, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.SetHibernate("acme.go.tito.io", false); err != nil {
+		t.Fatal(err)
+	}
+	if err := Reconcile(ctx, s, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if mustGet(t, reg, "acme.go.tito.io").Hibernate {
+		t.Error("an absent Hibernate re-asserted its derivation over an operator's setting")
+	}
+
+	on := true
+	rec.Hibernate = &on
+	putReplace(t, s, RecordKey(sqid, "tito", rec.Host), mustJSON(t, rec))
+	if err := Reconcile(ctx, s, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if !mustGet(t, reg, "acme.go.tito.io").Hibernate {
+		t.Error("an explicit Hibernate did not converge")
+	}
+}
+
+// StatusNamed is converged, so it carries Hibernate's tri-state for
+// Hibernate's reason: explicit true reaches the row, explicit false CLEARS
+// it, and absent is not an answer at all.
+func TestReconcileConvergesStatusNamedWhenExplicit(t *testing.T) {
+	s, sqid := setup(t)
+	rec := acmeRecord(sqid)
+	if err := CreateRecord(ctx, s, rec); err != nil {
+		t.Fatal(err)
+	}
+	reg := regWith(t)
+	cfg := ReconcileConfig{Region: "ie", Pools: []string{"tito"}, DataDir: "/data"}
+	if err := Reconcile(ctx, s, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if mustGet(t, reg, "acme.go.tito.io").StatusNamed {
+		t.Fatal("a record with no status_named minted an opted-in route")
+	}
+
+	on := true
+	rec.StatusNamed = &on
+	putReplace(t, s, RecordKey(sqid, "tito", rec.Host), mustJSON(t, rec))
+	if err := Reconcile(ctx, s, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if !mustGet(t, reg, "acme.go.tito.io").StatusNamed {
+		t.Error("an explicit status_named:true did not converge onto the row")
+	}
+
+	off := false
+	rec.StatusNamed = &off
+	putReplace(t, s, RecordKey(sqid, "tito", rec.Host), mustJSON(t, rec))
+	if err := Reconcile(ctx, s, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if mustGet(t, reg, "acme.go.tito.io").StatusNamed {
+		t.Error("an explicit status_named:false did not clear the row's opt-in")
+	}
+}
+
+// The whole reason StatusNamed is a pointer: an operator's `carlos add
+// -status-named` opt-in survives every pass of a record that never mentions
+// the field. A plain bool would read absent as an explicit false and quietly
+// pull the app's name off the public status page.
+func TestReconcileAbsentStatusNamedDoesNotStompOptIn(t *testing.T) {
+	s, sqid := setup(t)
+	rec := acmeRecord(sqid)
+	if err := CreateRecord(ctx, s, rec); err != nil {
+		t.Fatal(err)
+	}
+	reg := regWith(t)
+	cfg := ReconcileConfig{Region: "ie", Pools: []string{"tito"}, DataDir: "/data"}
+	if err := Reconcile(ctx, s, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.SetStatusNamed("acme.go.tito.io", true); err != nil {
+		t.Fatal(err)
+	}
+	if err := Reconcile(ctx, s, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if !mustGet(t, reg, "acme.go.tito.io").StatusNamed {
+		t.Error("an absent StatusNamed stamped its default over an operator's opt-in")
 	}
 }
 
@@ -477,6 +783,100 @@ func TestReconcileSkipsRecordWithInvalidHostShape(t *testing.T) {
 	mustGet(t, reg, bad)
 }
 
+// ValidateShape is a safety net, not just the console door's policy check:
+// a record can reach the bucket by paths other than the console (an older
+// or future writer, or direct bucket access), and this pass must not
+// materialize one whose Kind/Addr/Unit/Environment combination is
+// malformed. Skipped loudly, and protected from removal for the same
+// reason a corrupted body or an invalid host shape is — an unusable record
+// is not a retired one.
+func TestReconcileSkipsRecordWithInvalidShape(t *testing.T) {
+	s, sqid := setup(t)
+	// kind "service" with no addr: ValidateShape refuses this combination
+	// (the platform only proxies to a service, so it must name its
+	// upstream), but it agrees with its own key path and its host shape is
+	// fine — the only thing wrong is the Kind/Addr combination itself.
+	bad := Record{Schema: 1, Host: "bad-service.go.tito.io", Slug: "bad-service", App: "tito",
+		Account: sqid, Pool: "tito", Region: "ie", Channel: "stable", Kind: "service",
+		CreatedAt: time.Now()}
+	body, err := json.Marshal(bad)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Put(ctx, RecordKey(sqid, "tito", bad.Host), body, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := CreateRecord(ctx, s, acmeRecord(sqid)); err != nil {
+		t.Fatal(err)
+	}
+	reg := regWith(t)
+	cfg := ReconcileConfig{Region: "ie", Pools: []string{"tito"}, DataDir: "/data"}
+	if err := Reconcile(ctx, s, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if rt, err := reg.Get(bad.Host); err != nil || rt != nil {
+		t.Errorf("minted a route from a shape-invalid record: %+v %v", rt, err)
+	}
+	// The good neighbour in the same pass is untouched by the skip.
+	mustGet(t, reg, "acme.go.tito.io")
+
+	// And a route that somehow already carries that host is not treated as
+	// retired: the record is there, it just cannot be used.
+	if err := reg.Upsert(registry.Route{Host: bad.Host, Kind: "instance", App: "tito",
+		Status: "ready", Provisioned: true, Region: "ie", Pool: "tito", Account: sqid}); err != nil {
+		t.Fatal(err)
+	}
+	if err := Reconcile(ctx, s, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+	mustGet(t, reg, bad.Host)
+}
+
+// ValidateShape deliberately does not inspect Channel (it validates shape
+// fields, Channel is not one), but a channel-less record must not become a
+// route pinned to no channel — that is issue #130's failure mode (a route
+// whose channel resolves to nothing, waking with "no adoptable head")
+// arriving through the MINT door instead of the converge door Task 3
+// closed. Skipped loudly at the read-path gate, and protected from removal
+// for the same reason a corrupted body is — an unusable record is not a
+// retired one.
+func TestReconcileSkipsRecordWithEmptyChannel(t *testing.T) {
+	s, sqid := setup(t)
+	bad := acmeRecord(sqid)
+	bad.Host, bad.Slug, bad.Channel = "no-channel.go.tito.io", "no-channel", ""
+	body, err := json.Marshal(bad)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Put(ctx, RecordKey(sqid, "tito", bad.Host), body, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := CreateRecord(ctx, s, acmeRecord(sqid)); err != nil {
+		t.Fatal(err)
+	}
+	reg := regWith(t)
+	cfg := ReconcileConfig{Region: "ie", Pools: []string{"tito"}, DataDir: "/data"}
+	if err := Reconcile(ctx, s, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if rt, err := reg.Get(bad.Host); err != nil || rt != nil {
+		t.Errorf("minted a route from a channel-less record: %+v %v", rt, err)
+	}
+	// The good neighbour in the same pass is untouched by the skip.
+	mustGet(t, reg, "acme.go.tito.io")
+
+	// And a route that somehow already carries that host is not treated as
+	// retired: the record is there, it just cannot be used.
+	if err := reg.Upsert(registry.Route{Host: bad.Host, Kind: "instance", App: "tito",
+		Status: "ready", Provisioned: true, Region: "ie", Pool: "tito", Account: sqid}); err != nil {
+		t.Fatal(err)
+	}
+	if err := Reconcile(ctx, s, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+	mustGet(t, reg, bad.Host)
+}
+
 // CRITICAL regression (code review finding): an existing route's record
 // going unparseable — not gone, just unreadable this pass — must never read
 // as "the bucket retired it". Before the fix, json.Unmarshal failure and
@@ -641,5 +1041,458 @@ func TestReconcileDeclinesUnreadableTrashMarker(t *testing.T) {
 	}
 	if rt, err := reg.Get("acme.go.tito.io"); err != nil || rt != nil {
 		t.Fatalf("an unreadable trash marker still minted a route: %+v %v", rt, err)
+	}
+}
+
+// Design §4.2 — the payoff. Backfilling the fleet is a pure bucket-side
+// write per route: describe what is already there, and the next serial bump
+// adopts it. No carlos add, no SSM session, no on-box verb.
+func TestReconcileAdoptsMatchingHandAddedRoute(t *testing.T) {
+	s, sqid := setup(t)
+	rec := acmeRecord(sqid)
+	rec.Channel = "edge"
+	if err := CreateRecord(ctx, s, rec); err != nil {
+		t.Fatal(err)
+	}
+	// The route as an operator hand-added it before records existed: the
+	// same shape, a different channel, and no Provisioned flag.
+	handAdded := registry.Route{
+		Host: "acme.go.tito.io", Slug: "acme", Kind: "instance",
+		Socket: "/run/carlos/acme.go.tito.io.sock", DBPath: "/data/acme.go.tito.io.db",
+		App: "tito", Account: sqid, Pool: "tito", Region: "ie",
+		Channel: "stable", Hibernate: true, Status: "ready",
+	}
+	reg := regWith(t, handAdded)
+	cfg := ReconcileConfig{Region: "ie", Pools: []string{"tito"}, DataDir: "/data"}
+	if err := Reconcile(ctx, s, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+	got := *mustGet(t, reg, "acme.go.tito.io")
+	if !got.Provisioned {
+		t.Fatal("a matching hand-added route was not adopted")
+	}
+	if got.Channel != "edge" {
+		t.Errorf("channel = %q, want edge — adoption should converge in the same pass", got.Channel)
+	}
+}
+
+// The match test EXCLUDES the three columns the record is taking ownership
+// of. Requiring them to agree first would make adoption impossible in
+// exactly the case it exists for — a hand-added route on the wrong channel
+// is the whole reason to adopt it.
+func TestReconcileAdoptionIgnoresOwnedColumns(t *testing.T) {
+	s, sqid := setup(t)
+	rec := acmeRecord(sqid)
+	rec.Channel = "edge"
+	if err := CreateRecord(ctx, s, rec); err != nil {
+		t.Fatal(err)
+	}
+	handAdded := registry.Route{
+		Host: "acme.go.tito.io", Slug: "acme", Kind: "instance",
+		Socket: "/run/carlos/acme.go.tito.io.sock", DBPath: "/data/acme.go.tito.io.db",
+		App: "tito", Account: sqid, Pool: "tito", Region: "ie",
+		Channel: "canary/rehearsal", Environment: "staging", Hibernate: false, Status: "ready",
+	}
+	reg := regWith(t, handAdded)
+	cfg := ReconcileConfig{Region: "ie", Pools: []string{"tito"}, DataDir: "/data"}
+	if err := Reconcile(ctx, s, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if !mustGet(t, reg, "acme.go.tito.io").Provisioned {
+		t.Error("adoption refused over a Channel/Environment/Hibernate difference")
+	}
+}
+
+// A shape that differs is left exactly as alone as it is today. This is the
+// guard that stands between "adopt on match" and reconcile's removal phase
+// acquiring authority over a route it does not describe.
+func TestReconcileRefusesToAdoptMismatchedRoute(t *testing.T) {
+	s, sqid := setup(t)
+	if err := CreateRecord(ctx, s, acmeRecord(sqid)); err != nil {
+		t.Fatal(err)
+	}
+	mismatched := registry.Route{
+		Host: "acme.go.tito.io", Slug: "acme", Kind: "instance",
+		Socket: "/run/carlos/acme.go.tito.io.sock", DBPath: "/data/acme.go.tito.io.db",
+		App: "other", Account: sqid, Pool: "tito", Region: "ie",
+		Channel: "stable", Hibernate: true, Status: "ready",
+	}
+	reg := regWith(t, mismatched)
+	before := *mustGet(t, reg, "acme.go.tito.io")
+	cfg := ReconcileConfig{Region: "ie", Pools: []string{"tito"}, DataDir: "/data"}
+	if err := Reconcile(ctx, s, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+	after := *mustGet(t, reg, "acme.go.tito.io")
+	if after != before {
+		t.Errorf("a mismatched route was touched: before %+v after %+v", before, after)
+	}
+	if after.Provisioned {
+		t.Error("a mismatched route was adopted — removal authority granted over a route the record does not describe")
+	}
+}
+
+// A record has no field for Backing — registry.Route.Backing's own doc
+// comment calls it a box-scoped operator column, alongside capability
+// grants and tunnels — so a record can never describe a carlos-app@<host>
+// unit tenant at all. Even a row that otherwise matches in every column
+// must not be adopted: adoption would hand this pass's removal phase
+// authority over a row it cannot even state the shape of.
+func TestReconcileRefusesToAdoptBackedRoute(t *testing.T) {
+	s, sqid := setup(t)
+	if err := CreateRecord(ctx, s, acmeRecord(sqid)); err != nil {
+		t.Fatal(err)
+	}
+	handAdded := registry.Route{
+		Host: "acme.go.tito.io", Slug: "acme", Kind: "instance",
+		Socket: "/run/carlos/acme.go.tito.io.sock", DBPath: "/data/acme.go.tito.io.db",
+		App: "tito", Account: sqid, Pool: "tito", Region: "ie",
+		Channel: "stable", Hibernate: true, Status: "ready",
+		Backing: registry.BackingUnit,
+	}
+	reg := regWith(t, handAdded)
+	before := *mustGet(t, reg, "acme.go.tito.io")
+	cfg := ReconcileConfig{Region: "ie", Pools: []string{"tito"}, DataDir: "/data"}
+	if err := Reconcile(ctx, s, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+	after := *mustGet(t, reg, "acme.go.tito.io")
+	if after != before {
+		t.Errorf("a Backing-owned route was touched: before %+v after %+v", before, after)
+	}
+	if after.Provisioned {
+		t.Error("a carlos-app@ unit tenant was adopted — a record cannot state its Backing")
+	}
+}
+
+// Tunnel is routing-decisive and OUTRANKS the Socket/Addr a record can
+// state: internal/edge picks the tunnel proxy before it ever looks at
+// Socket (edge.go's route-selection switch), so a tunnel-backed route can
+// otherwise agree with a record on every other compared column while every
+// byte it actually serves goes down a channel the record cannot see or
+// reclaim (2026-08-10 review, Critical).
+func TestReconcileRefusesToAdoptTunnelBoundRoute(t *testing.T) {
+	s, sqid := setup(t)
+	if err := CreateRecord(ctx, s, acmeRecord(sqid)); err != nil {
+		t.Fatal(err)
+	}
+	handAdded := registry.Route{
+		Host: "acme.go.tito.io", Slug: "acme", Kind: "instance",
+		Socket: "/run/carlos/acme.go.tito.io.sock", DBPath: "/data/acme.go.tito.io.db",
+		App: "tito", Account: sqid, Pool: "tito", Region: "ie",
+		Channel: "stable", Hibernate: true, Status: "ready",
+		Tunnel: "pi-fleet",
+	}
+	reg := regWith(t, handAdded)
+	before := *mustGet(t, reg, "acme.go.tito.io")
+	cfg := ReconcileConfig{Region: "ie", Pools: []string{"tito"}, DataDir: "/data"}
+	if err := Reconcile(ctx, s, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+	after := *mustGet(t, reg, "acme.go.tito.io")
+	if after != before {
+		t.Errorf("a tunnel-bound route was touched: before %+v after %+v", before, after)
+	}
+	if after.Provisioned {
+		t.Error("a tunnel-bound route was adopted — a record cannot state or reclaim its Tunnel binding")
+	}
+}
+
+// Caps is the operator-granted, box-local capability-grant column, and
+// registry.Delete's purge of a route's grants is already a human-gated,
+// last-resort action elsewhere in this file (the shape-drift log). Adoption
+// must not hand that purge to an unattended bucket-record deletion
+// (2026-08-10 review, Critical).
+func TestReconcileRefusesToAdoptCapsBearingRoute(t *testing.T) {
+	s, sqid := setup(t)
+	if err := CreateRecord(ctx, s, acmeRecord(sqid)); err != nil {
+		t.Fatal(err)
+	}
+	handAdded := registry.Route{
+		Host: "acme.go.tito.io", Slug: "acme", Kind: "instance",
+		Socket: "/run/carlos/acme.go.tito.io.sock", DBPath: "/data/acme.go.tito.io.db",
+		App: "tito", Account: sqid, Pool: "tito", Region: "ie",
+		Channel: "stable", Hibernate: true, Status: "ready",
+		Caps: "port:25",
+	}
+	reg := regWith(t, handAdded)
+	before := *mustGet(t, reg, "acme.go.tito.io")
+	cfg := ReconcileConfig{Region: "ie", Pools: []string{"tito"}, DataDir: "/data"}
+	if err := Reconcile(ctx, s, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+	after := *mustGet(t, reg, "acme.go.tito.io")
+	if after != before {
+		t.Errorf("a caps-bearing route was touched: before %+v after %+v", before, after)
+	}
+	if after.Provisioned {
+		t.Error("a caps-bearing route was adopted — its grants would now be one record deletion from purged")
+	}
+}
+
+// domains.mintedRoute builds platform routes with empty Slug/Pool/Region/
+// DBPath, copying Kind/Socket/Addr from the source route — so a record
+// whose Slug/Pool/Region are also empty (an unconstrained-region/pool box)
+// can otherwise agree with a platform-minted row on every other compared
+// column. Adoption must not hand this pass's removal authority to a row
+// domains.Reconcile already owns and periodically re-Upserts/removes on its
+// own authority (2026-08-10 review, Important 1).
+func TestReconcileRefusesToAdoptPlatformRoute(t *testing.T) {
+	s, sqid := setup(t)
+	rec := Record{Schema: 1, Host: "acme.go.tito.io", App: "tito", Account: sqid,
+		Channel: "stable", CreatedAt: time.Now()}
+	if err := CreateRecord(ctx, s, rec); err != nil {
+		t.Fatal(err)
+	}
+	handAdded := registry.Route{
+		Host: "acme.go.tito.io", Kind: "instance",
+		Socket: "/run/carlos/acme.go.tito.io.sock", DBPath: "/data/acme.go.tito.io.db",
+		App: "tito", Account: sqid, Status: "ready", Platform: true,
+	}
+	reg := regWith(t, handAdded)
+	before := *mustGet(t, reg, "acme.go.tito.io")
+	cfg := ReconcileConfig{DataDir: "/data"} // unconstrained region, default pool only
+	if err := Reconcile(ctx, s, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+	after := *mustGet(t, reg, "acme.go.tito.io")
+	if after != before {
+		t.Errorf("a platform-owned route was touched: before %+v after %+v", before, after)
+	}
+	if after.Provisioned {
+		t.Error("a platform-owned route was adopted — removal authority granted to a second pass")
+	}
+}
+
+// Same guard, the other flag domains.Reconcile also uses for its own
+// removal authority (2026-08-10 review, Important 1).
+func TestReconcileRefusesToAdoptCanaryRoute(t *testing.T) {
+	s, sqid := setup(t)
+	rec := Record{Schema: 1, Host: "acme.go.tito.io", App: "tito", Account: sqid,
+		Channel: "stable", CreatedAt: time.Now()}
+	if err := CreateRecord(ctx, s, rec); err != nil {
+		t.Fatal(err)
+	}
+	handAdded := registry.Route{
+		Host: "acme.go.tito.io", Kind: "instance",
+		Socket: "/run/carlos/acme.go.tito.io.sock", DBPath: "/data/acme.go.tito.io.db",
+		App: "tito", Account: sqid, Status: "ready", Canary: true,
+	}
+	reg := regWith(t, handAdded)
+	before := *mustGet(t, reg, "acme.go.tito.io")
+	cfg := ReconcileConfig{DataDir: "/data"}
+	if err := Reconcile(ctx, s, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+	after := *mustGet(t, reg, "acme.go.tito.io")
+	if after != before {
+		t.Errorf("a canary-owned route was touched: before %+v after %+v", before, after)
+	}
+	if after.Provisioned {
+		t.Error("a canary-owned route was adopted — removal authority granted to a second pass")
+	}
+}
+
+// Nothing currently locked the derived Socket/DBPath comparison specifically
+// — the only prior mismatch test differed on App, so a regression that
+// dropped the DBPath comparison from shapeMismatch would leave the suite
+// green (2026-08-10 review, test gap called out alongside the Important
+// findings).
+func TestReconcileRefusesToAdoptOnDBPathMismatch(t *testing.T) {
+	s, sqid := setup(t)
+	if err := CreateRecord(ctx, s, acmeRecord(sqid)); err != nil {
+		t.Fatal(err)
+	}
+	handAdded := registry.Route{
+		Host: "acme.go.tito.io", Slug: "acme", Kind: "instance",
+		Socket: "/run/carlos/acme.go.tito.io.sock", DBPath: "/data/other.db",
+		App: "tito", Account: sqid, Pool: "tito", Region: "ie",
+		Channel: "stable", Hibernate: true, Status: "ready",
+	}
+	reg := regWith(t, handAdded)
+	before := *mustGet(t, reg, "acme.go.tito.io")
+	cfg := ReconcileConfig{Region: "ie", Pools: []string{"tito"}, DataDir: "/data"}
+	if err := Reconcile(ctx, s, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+	after := *mustGet(t, reg, "acme.go.tito.io")
+	if after != before {
+		t.Errorf("a DBPath-mismatched route was touched: before %+v after %+v", before, after)
+	}
+	if after.Provisioned {
+		t.Error("a route was adopted despite a DBPath mismatch")
+	}
+}
+
+// An adopted route is removable by the pass that adopted it, on the same
+// terms as one it minted: the record disappearing is the bucket's own
+// decision to retire the instance.
+func TestReconcileRemovesAdoptedRouteWhenRecordGoes(t *testing.T) {
+	s, sqid := setup(t)
+	if err := CreateRecord(ctx, s, acmeRecord(sqid)); err != nil {
+		t.Fatal(err)
+	}
+	handAdded := registry.Route{
+		Host: "acme.go.tito.io", Slug: "acme", Kind: "instance",
+		Socket: "/run/carlos/acme.go.tito.io.sock", DBPath: "/data/acme.go.tito.io.db",
+		App: "tito", Account: sqid, Pool: "tito", Region: "ie",
+		Channel: "stable", Hibernate: true, Status: "ready",
+	}
+	reg := regWith(t, handAdded)
+	cfg := ReconcileConfig{Region: "ie", Pools: []string{"tito"}, DataDir: "/data"}
+	if err := Reconcile(ctx, s, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if err := DeleteRecord(ctx, s, sqid, "tito", "acme.go.tito.io"); err != nil {
+		t.Fatal(err)
+	}
+	if err := Reconcile(ctx, s, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+	rt, err := reg.Get("acme.go.tito.io")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rt != nil {
+		t.Errorf("adopted route survived its record's deletion: %+v", rt)
+	}
+}
+
+// A dry-run pass reports what it would do and writes nothing — the backfill
+// mitigation (design §4.3): a production route is adopted only after someone
+// has read what adopting it would mean, because adoption is what grants the
+// removal phase authority over that row. This exercises all four write
+// shapes in the same pass — mint (acme.go.tito.io has no existing route),
+// adopt (a hand-added route matching a record's shape but on the wrong
+// channel), converge (an already-provisioned route whose channel,
+// environment, hibernate and seed all disagree with its record), and remove
+// (a provisioned route whose record is gone) — because a test that only
+// covers minting would pass while a removal wrote through.
+func TestReconcileDryRunWritesNothing(t *testing.T) {
+	s, sqid := setup(t)
+
+	// Mint: no existing route for this host.
+	if err := CreateRecord(ctx, s, acmeRecord(sqid)); err != nil {
+		t.Fatal(err)
+	}
+
+	// Adopt: a hand-added route matching the record's shape, on a
+	// different channel AND environment — adoption would converge both in
+	// the same pass. Two differing columns, deliberately: a dry-run report
+	// that only ever mentioned channel here would leave environment's
+	// change invisible to the operator reading it (design §4.3 review).
+	adoptRec := Record{Schema: 1, Host: "adopt.go.tito.io", Slug: "adopt", App: "tito",
+		Account: sqid, Pool: "tito", Region: "ie", Channel: "edge", Environment: "staging", CreatedAt: time.Now()}
+	if err := CreateRecord(ctx, s, adoptRec); err != nil {
+		t.Fatal(err)
+	}
+	adoptable := registry.Route{
+		Host: "adopt.go.tito.io", Slug: "adopt", Kind: "instance",
+		Socket: "/run/carlos/adopt.go.tito.io.sock", DBPath: "/data/adopt.go.tito.io.db",
+		App: "tito", Account: sqid, Pool: "tito", Region: "ie",
+		Channel: "stable", Hibernate: true, Status: "ready",
+	}
+
+	// Converge: already provisioned (this pass or an earlier one owns it),
+	// but channel, environment, hibernate and seed all disagree.
+	onHibernate := true
+	ownedRec := Record{Schema: 1, Host: "owned.go.tito.io", Slug: "owned", App: "tito",
+		Account: sqid, Pool: "tito", Region: "ie", Channel: "edge", Environment: "staging",
+		Hibernate: &onHibernate, CreatedAt: time.Now()}
+	if err := CreateRecord(ctx, s, ownedRec); err != nil {
+		t.Fatal(err)
+	}
+	owned := registry.Route{
+		Host: "owned.go.tito.io", Slug: "owned", Kind: "instance",
+		Socket: "/run/carlos/owned.go.tito.io.sock", DBPath: "/data/owned.go.tito.io.db",
+		App: "tito", Account: sqid, Pool: "tito", Region: "ie",
+		Channel: "stable", Provisioned: true, Status: "ready",
+	}
+
+	// Remove: provisioned, in scope, and its record is gone.
+	retired := registry.Route{Host: "gone.go.tito.io", Kind: "instance", App: "tito", Account: sqid,
+		Pool: "tito", Region: "ie", Status: "ready", Provisioned: true}
+
+	reg := regWith(t, adoptable, owned, retired)
+	before, err := reg.List()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := ReconcileConfig{Region: "ie", Pools: []string{"tito"}, DataDir: "/data", DryRun: true}
+	if err := Reconcile(ctx, s, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+	after, err := reg.List()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(before, after) {
+		t.Errorf("dry-run wrote to the registry:\nbefore %+v\nafter  %+v", before, after)
+	}
+	if rt, err := reg.Get("acme.go.tito.io"); err != nil || rt != nil {
+		t.Errorf("dry-run minted a route: %+v %v", rt, err)
+	}
+
+	// Positive control (reviewer-flagged): the assertion above — total
+	// state unchanged — would also pass if this fixture simply never
+	// exercised the mint/adopt/converge/remove branches at all, e.g. if a
+	// future validation change caused ownedRec to be skipped and
+	// protect-ed, silently dropping the converge branch from coverage while
+	// the test still reported green. Re-running the identical fixture for
+	// real proves the fixture DOES drive every branch: if state came out
+	// unchanged here too, the dry-run assertion above would have been
+	// vacuous, not a proof of anything.
+	cfg.DryRun = false
+	if err := Reconcile(ctx, s, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+	live, err := reg.List()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reflect.DeepEqual(before, live) {
+		t.Fatal("a real pass over the identical fixture left the registry unchanged — " +
+			"the dry-run assertion above proves nothing if nothing was ever going to write")
+	}
+}
+
+// The other side of that coin, and the one that matters more: a route no
+// record ever described is never removed, no matter how many passes run.
+// Adoption is the ONLY way this pass acquires removal authority, and this
+// test is what stands between a backfill and a retired production route.
+func TestReconcileNeverRemovesUnadoptedRoute(t *testing.T) {
+	s, sqid := setup(t)
+	// A record for some OTHER host, so the pass runs a full removal phase
+	// with a non-empty record set rather than bailing early.
+	if err := CreateRecord(ctx, s, acmeRecord(sqid)); err != nil {
+		t.Fatal(err)
+	}
+	handAdded := registry.Route{
+		Host: "console.go.tito.io", Kind: "instance", App: "tito", Account: sqid,
+		Pool: "tito", Region: "ie", Channel: "stable", Addr: "127.0.0.1:8090",
+		Unit: "console.service", Status: "ready",
+	}
+	reg := regWith(t, handAdded)
+	// Upsert stamps CreatedAt; read the row back so the final comparison
+	// isn't comparing against a zero value the row never actually had.
+	handAdded = *mustGet(t, reg, "console.go.tito.io")
+	cfg := ReconcileConfig{Region: "ie", Pools: []string{"tito"}, DataDir: "/data"}
+	for i := 0; i < 3; i++ {
+		if err := Reconcile(ctx, s, reg, cfg); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := reg.Get("console.go.tito.io")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got == nil {
+		t.Fatal("a hand-added route with no record was removed")
+	}
+	if got.Provisioned {
+		t.Error("a hand-added route with no record was adopted")
+	}
+	if *got != handAdded {
+		t.Errorf("a hand-added route with no record was modified: %+v", got)
 	}
 }

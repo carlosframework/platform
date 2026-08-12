@@ -38,12 +38,198 @@ type ReconcileConfig struct {
 	DataDir string
 	// Now is the clock seam; nil = time.Now.
 	Now func() time.Time
+	// DryRun reports what the pass would do and writes nothing — not to the
+	// registry, not anywhere. The backfill mitigation (design §4.3): a
+	// production route is adopted only after someone has read what adopting
+	// it would mean, because adoption is what grants the removal phase
+	// authority over that row.
+	DryRun bool
 }
 
 // acctApp identifies one app within one account — the unit both the record
 // scan and the manifest/seed cache below key on, since app names are unique
 // only within an account, never globally.
 type acctApp struct{ acct, app string }
+
+// routeFor is the one answer to "what route does this record describe". The
+// mint path builds from it and the adoption match test (design §4.2)
+// compares against it — one function, so a shape the reconciler would mint
+// and a shape it will adopt can never drift apart.
+//
+// Socket and DBPath are DERIVED, never declared: DefaultSocket and
+// DefaultDBPath exist so a hand-added route and a provisioned one land on
+// identical path shapes, and their doc comment records what two names for
+// one database cost. Deriving DBPath EXPLICITLY here — rather than leaving it
+// empty on a route that has one — is also what keeps ops.FleetDBs'
+// hibernating-exclusion correct: internal/ops/litestream.go builds that
+// exclusion set from `r.Hibernate && r.DBPath != ""`, so a hibernating route
+// whose row carried no path would be swept up by the dataDir glob and
+// replicated box-wide as if it never slept.
+func routeFor(rec Record, dataDir, seed string) registry.Route {
+	rt := registry.Route{
+		Host: rec.Host, Slug: rec.Slug, Kind: rec.KindOrDefault(),
+		Addr: rec.Addr, Unit: rec.Unit,
+		App: rec.App, Account: rec.Account, Pool: rec.Pool, Region: rec.Region,
+		Channel: rec.Channel, Environment: rec.Environment,
+		Hibernate: rec.HibernateOrDefault(), StatusNamed: rec.StatusNamedOrDefault(),
+		Provisioned: true, Seed: seed, Status: "ready",
+	}
+	if rec.DerivesPaths() {
+		rt.Socket = DefaultSocket(rec.Host)
+		rt.DBPath = DefaultDBPath(dataDir, rec.Host)
+	}
+	return rt
+}
+
+// shapeMatches reports whether an existing route is the same ROUTE the
+// record describes — the gate on adoption (design §4.2), and so the gate on
+// this pass acquiring removal authority over a row it did not mint.
+//
+// Channel, Environment and Hibernate are deliberately absent: those are the
+// columns the record is taking ownership OF, and a hand-added route on the
+// wrong channel is the whole reason to adopt one. Requiring them to agree
+// would make adoption impossible in exactly the case it exists for.
+//
+// Backing, Tunnel and Caps are deliberately required to be empty (unset) on
+// the existing row — registry.Route's own doc comments name these three as
+// the box-scoped operator columns, and a record has a field for none of
+// them, so a record can never fully describe a row that carries one:
+//   - Backing "unit" names a carlos-app@<host> systemd tenant; adopting
+//     across it would claim a process shape the record says nothing about.
+//   - Tunnel is routing-decisive and OUTRANKS the Socket/Addr a record can
+//     state: internal/edge picks the tunnel proxy before it ever looks at
+//     Socket, so a tunnel-backed route can agree with a record on every
+//     other compared column while every byte it actually serves goes down
+//     a channel the record cannot see or reclaim.
+//   - Caps is the operator-granted, box-local capability grant column
+//     (port:25, host-role, ...). registry.Delete's purge of a route's
+//     grants is already treated as a human-gated, last-resort action
+//     elsewhere in this file (the shape-drift log below); adoption must not
+//     hand that purge to an unattended bucket-record deletion.
+//
+// A row this pass cannot state the shape of is a row this pass must not
+// claim to describe, no matter how well everything else lines up.
+//
+// These three refusals guard the adoption INSTANT, not the row forever after:
+// `carlos route -backing/-unit/-tunnel/-grant` still work on a Provisioned
+// row, so an already-owned route can acquire one of them later. See the
+// removal phase's comment in Reconcile for what that costs.
+//
+// Platform and Canary are likewise required false: those flags mark a row
+// domains.Reconcile minted and re-mints/removes on its own authority
+// (mintedRoute leaves Slug/Pool/Region/DBPath at their zero values, so a
+// platform apex on an unconstrained-region box can otherwise agree with a
+// record on every other compared column). Adoption must not hand this
+// pass's removal authority to a row another pass already owns and
+// periodically rebuilds — nor let it write Channel/Environment onto a row
+// the CLI itself refuses (platformCanaryOwnedRow, cli.go) for the same
+// reason.
+//
+// Everything else that identifies the route is compared, including the
+// derived Socket and DBPath — two rows agreeing on kind and app but not on
+// where the database lives are not the same route, and adopting across that
+// difference would point a running process at a second copy of its own data.
+func shapeMatches(existing, want registry.Route) bool {
+	return shapeMismatch(existing, want) == ""
+}
+
+// shapeMismatch names the first column on which existing disagrees with
+// want — including the box-scoped and pass-ownership guards shapeMatches
+// documents — or "" when every compared column agrees. It backs both
+// shapeMatches and the adoption refusal log: printing only a couple of
+// columns there (the original message did app/kind/addr) leaves every
+// refusal over any OTHER column looking identical and undiagnosable to the
+// operator the refusal message exists for.
+func shapeMismatch(existing, want registry.Route) string {
+	switch {
+	case existing.Backing != "":
+		return fmt.Sprintf("backing %q (box-scoped, not expressible in a record)", existing.Backing)
+	case existing.Tunnel != "":
+		return fmt.Sprintf("tunnel %q (box-scoped, not expressible in a record)", existing.Tunnel)
+	case existing.Caps != "":
+		return fmt.Sprintf("caps %q (box-scoped, not expressible in a record)", existing.Caps)
+	case existing.Platform:
+		return "platform (owned by the domains reconcile pass)"
+	case existing.Canary:
+		return "canary (owned by the domains reconcile pass)"
+	case existing.App != want.App:
+		return fmt.Sprintf("app %q/%q", existing.App, want.App)
+	case existing.Account != want.Account:
+		return fmt.Sprintf("account %q/%q", existing.Account, want.Account)
+	case existing.Kind != want.Kind:
+		return fmt.Sprintf("kind %q/%q", existing.Kind, want.Kind)
+	case existing.Addr != want.Addr:
+		return fmt.Sprintf("addr %q/%q", existing.Addr, want.Addr)
+	case existing.Unit != want.Unit:
+		return fmt.Sprintf("unit %q/%q", existing.Unit, want.Unit)
+	case existing.Slug != want.Slug:
+		return fmt.Sprintf("slug %q/%q", existing.Slug, want.Slug)
+	case existing.Pool != want.Pool:
+		return fmt.Sprintf("pool %q/%q", existing.Pool, want.Pool)
+	case existing.Region != want.Region:
+		return fmt.Sprintf("region %q/%q", existing.Region, want.Region)
+	case existing.Socket != want.Socket:
+		return fmt.Sprintf("socket %q/%q", existing.Socket, want.Socket)
+	case existing.DBPath != want.DBPath:
+		return fmt.Sprintf("db %q/%q", existing.DBPath, want.DBPath)
+	default:
+		return ""
+	}
+}
+
+// convergeOwned applies the record's Channel, Environment and StatusNamed onto
+// a route it owns — the columns the record is authoritative for once it owns
+// the row, whether ownership was just granted by adoption or was already held
+// by an earlier pass. Both the owned-route converge branch and the
+// adoption branch call this, so there is exactly one place these columns get
+// written from a record, never two copies drifting apart.
+//
+// StatusNamed converges only when the record STATES it (design §3, the same
+// tri-state Hibernate carries): absent means "this record does not speak to
+// the status page", and stamping a derived false over an operator's `carlos
+// add -status-named` would be the silent stomp this design exists to end.
+// Unlike Hibernate it is converged at the adoption instant too — it decides
+// what a public page prints, not whether a live process is allowed to sleep.
+//
+// Every write logs on success as well as on failure. These are the writes
+// that REVERT an operator's own `carlos route -environment` or `-hibernate`;
+// a row that moved with nothing saying so is the exact failure class of the
+// production incident behind #130, seen from the outside.
+//
+// dryRun is a parameter here, not left to callers, deliberately: this
+// function is reached from two branches, and a dry-run guard living in only
+// one of the two callers is exactly the single-unguarded-write failure mode
+// the pass exists to prevent (design §4.3). Guarding here means both call
+// sites are safe by construction, not by each one remembering to check.
+func convergeOwned(reg *registry.Registry, existing registry.Route, rec Record, dryRun bool) {
+	if rec.Channel != "" && existing.Channel != rec.Channel {
+		if dryRun {
+			log.Printf("provision: dry-run: would converge %s channel %s -> %s", rec.Host, existing.Channel, rec.Channel)
+		} else if err := reg.SetChannel(rec.Host, rec.Channel); err != nil {
+			log.Printf("provision: converge channel on %s: %v", rec.Host, err)
+		} else {
+			log.Printf("provision: converged %s channel %s -> %s", rec.Host, existing.Channel, rec.Channel)
+		}
+	}
+	if existing.Environment != rec.Environment {
+		if dryRun {
+			log.Printf("provision: dry-run: would converge %s environment %q -> %q", rec.Host, existing.Environment, rec.Environment)
+		} else if err := reg.SetEnvironment(rec.Host, rec.Environment); err != nil {
+			log.Printf("provision: converge environment on %s: %v", rec.Host, err)
+		} else {
+			log.Printf("provision: converged %s environment %q -> %q", rec.Host, existing.Environment, rec.Environment)
+		}
+	}
+	if rec.StatusNamed != nil && existing.StatusNamed != *rec.StatusNamed {
+		if dryRun {
+			log.Printf("provision: dry-run: would converge %s status-named %v -> %v", rec.Host, existing.StatusNamed, *rec.StatusNamed)
+		} else if err := reg.SetStatusNamed(rec.Host, *rec.StatusNamed); err != nil {
+			log.Printf("provision: converge status-named on %s: %v", rec.Host, err)
+		} else {
+			log.Printf("provision: converged %s status-named %v -> %v", rec.Host, existing.StatusNamed, *rec.StatusNamed)
+		}
+	}
+}
 
 // Reconcile materializes bucket instance records into registry routes for
 // THIS agent's region and pools: mint on appearance, converge seed, remove
@@ -119,6 +305,29 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 		// retired.
 		if !ValidHostShape(rec.Host) {
 			log.Printf("provision: skipping record %s: host %q is not a hostname", key, rec.Host)
+			protect[host] = true
+			continue
+		}
+		// ValidateShape is the console create door's policy check — but a
+		// door is not a guarantee about what is already in the bucket (the
+		// same reasoning as the host-shape check just above). This pass
+		// materializes whatever it finds, so a record whose Kind/Addr/Unit/
+		// Environment combination is malformed must be caught here too, or
+		// a bad value becomes a live route. Protected like a corrupted
+		// body: the record is there, it just cannot be used.
+		if err := ValidateShape(rec); err != nil {
+			log.Printf("provision: skipping record %s: invalid shape: %v", key, err)
+			protect[host] = true
+			continue
+		}
+		// ValidateShape deliberately does not inspect Channel (it validates
+		// shape fields, and Channel is not one), but a channel-less record
+		// must not become — or converge — a route pinned to no channel:
+		// that is issue #130's failure mode arriving through a different
+		// door than the one Task 3 closed. Protected like a corrupted body:
+		// the record is there, it just cannot be used.
+		if rec.Channel == "" {
+			log.Printf("provision: skipping record %s: empty channel", key)
 			protect[host] = true
 			continue
 		}
@@ -224,32 +433,107 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 		existing, ok := byHost[rec.Host]
 		switch {
 		case !ok:
-			// Hibernate true is the activator model — and what hands the DB
-			// to the lease replicator from birth; DBPath explicit is what
-			// keeps ops.FleetDBs' hibernating-exclusion correct.
-			nr := registry.Route{
-				Host: rec.Host, Slug: rec.Slug, Kind: "instance",
-				Socket: DefaultSocket(rec.Host), DBPath: DefaultDBPath(cfg.DataDir, rec.Host),
-				App: rec.App, Account: rec.Account, Pool: rec.Pool, Region: rec.Region,
-				Channel: rec.Channel, Hibernate: true, Provisioned: true,
-				Seed: seed, Status: "ready",
+			// The route's whole shape now comes from the record (routeFor):
+			// Kind, Addr, Unit, Environment, StatusNamed, Hibernate and the
+			// path derivation. A record carrying none of them still mints the
+			// exact route this branch hardcoded before they existed — that is
+			// the additivity rule, pinned by TestRecordWireShapeIsAdditive and
+			// TestReconcileMints.
+			nr := routeFor(rec, cfg.DataDir, seed)
+			if cfg.DryRun {
+				log.Printf("provision: dry-run: would mint %s route %s (app %q acct %q channel %q)",
+					nr.Kind, rec.Host, rec.App, rec.Account, rec.Channel)
+				continue
 			}
 			if err := reg.Upsert(nr); err != nil {
 				log.Printf("provision: mint %s: %v", rec.Host, err)
 				continue
 			}
-			log.Printf("provision: minted instance route %s (app %q acct %q)", rec.Host, rec.App, rec.Account)
+			log.Printf("provision: minted %s route %s (app %q acct %q)", nr.Kind, rec.Host, rec.App, rec.Account)
 		case existing.Provisioned && existing.App == rec.App && existing.Account == rec.Account:
+			// The columns this record owns (design §4.1, issue #130). Narrow
+			// UPDATEs, never a re-Upsert: a read-modify-write racing a
+			// deploy's SetVersions or the activator's SetNextDue would
+			// clobber those, and Upsert cannot express "clear Environment"
+			// at all (it preserves a non-empty value by design).
+			convergeOwned(reg, existing, rec, cfg.DryRun)
+			// Absent means "this record does not speak to hibernation" —
+			// never a derivation stamped over an operator's own setting.
+			if rec.Hibernate != nil && existing.Hibernate != *rec.Hibernate {
+				if cfg.DryRun {
+					log.Printf("provision: dry-run: would converge %s hibernate %v -> %v", rec.Host, existing.Hibernate, *rec.Hibernate)
+				} else if err := reg.SetHibernate(rec.Host, *rec.Hibernate); err != nil {
+					log.Printf("provision: converge hibernate on %s: %v", rec.Host, err)
+				} else {
+					log.Printf("provision: converged %s hibernate %v -> %v", rec.Host, existing.Hibernate, *rec.Hibernate)
+				}
+			}
 			// seedIsKnown guards against stamping a transient manifest-read
 			// failure's "" fallback over a working seed — see seedFor.
 			if seedIsKnown && existing.Seed != seed {
-				if err := reg.SetSeed(rec.Host, seed); err != nil {
+				if cfg.DryRun {
+					log.Printf("provision: dry-run: would converge %s seed", rec.Host)
+				} else if err := reg.SetSeed(rec.Host, seed); err != nil {
 					log.Printf("provision: converge seed on %s: %v", rec.Host, err)
 				}
 			}
+			// Unit is compared only when the RECORD states one: `carlos
+			// route -unit` (issue #110) is the supported way to stamp the
+			// unit owning a route's process out of band, and a record that
+			// never spoke to Unit must not treat that stamp as drift — or
+			// this would fire on a healthy, correctly-stamped route every
+			// pass, forever.
+			if want := routeFor(rec, cfg.DataDir, seed); want.Kind != existing.Kind ||
+				want.Addr != existing.Addr || (rec.Unit != "" && want.Unit != existing.Unit) ||
+				want.Socket != existing.Socket || want.DBPath != existing.DBPath {
+				log.Printf("provision: %s: record describes a different route SHAPE than the row "+
+					"(kind %q/%q addr %q/%q unit %q/%q socket %q/%q db %q/%q) — not converged in place; "+
+					"`carlos remove %s` purges this route's capability grants (registry.Delete's contract, "+
+					"not a bug) before the next pass re-mints it, so treat that as a last resort, not a routine fix",
+					rec.Host, want.Kind, existing.Kind, want.Addr, existing.Addr, want.Unit, existing.Unit,
+					want.Socket, existing.Socket, want.DBPath, existing.DBPath, rec.Host)
+			}
 		default:
-			log.Printf("provision: %s exists but was not minted by this pass (app %q acct %q) — leaving it alone",
+			// A route exists that this pass did not mint. If it is the same
+			// route the record describes, adopt it — that is what makes
+			// backfilling the fleet a bucket-side write rather than a box
+			// session (design §4.2). If it is not, leave it exactly as alone
+			// as before: adoption grants this pass's removal phase authority
+			// over the row, so the match test is the only thing standing
+			// between a backfill and a retired production route.
+			want := routeFor(rec, cfg.DataDir, seed)
+			if reason := shapeMismatch(existing, want); reason != "" {
+				log.Printf("provision: %s exists but is not the route this record describes (%s) — leaving it alone",
+					rec.Host, reason)
+				continue
+			}
+			if cfg.DryRun {
+				log.Printf("provision: dry-run: would adopt existing route %s (app %q acct %q) — this record would own its channel and environment",
+					rec.Host, rec.App, rec.Account)
+				// convergeOwned reports channel and environment together,
+				// and only the columns that actually differ (design §4.1) —
+				// a fixed "converging channel X -> Y" line here would both
+				// omit environment (the defect this fixes) and claim a
+				// convergence that would not happen when the route is
+				// already on the record's channel. Every write inside
+				// convergeOwned is dry-run guarded there, so this call
+				// writes nothing.
+				convergeOwned(reg, existing, rec, true)
+				continue
+			}
+			if err := reg.SetProvisioned(rec.Host, true); err != nil {
+				log.Printf("provision: adopt %s: %v", rec.Host, err)
+				continue
+			}
+			log.Printf("provision: adopted existing route %s (app %q acct %q) — this record now owns its channel and environment",
 				rec.Host, rec.App, rec.Account)
+			// Hibernate is deliberately NOT converged here even when
+			// explicit: this first pass over a hand-added route should
+			// change what it serves and who owns the column, not whether a
+			// live process is allowed to sleep. It converges on the next
+			// pass through the owned branch above, by which point the
+			// adoption is already visible in the log.
+			convergeOwned(reg, existing, rec, cfg.DryRun)
 		}
 	}
 
@@ -260,6 +544,15 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 	// foreign box's provisioned route is not this pass's business), and
 	// absence from the record set this pass just read (the bucket's own
 	// decision to retire the instance, not a guess this pass made).
+	//
+	// What reaches reg.Delete here may carry Backing, Tunnel or Caps even
+	// though shapeMismatch refuses to ADOPT a row carrying any of them: those
+	// refusals cover the adoption instant only. `carlos route -backing/-unit/
+	// -tunnel/-grant` all still work on a Provisioned row, so a route can
+	// acquire an operator column after it was minted or adopted and remain
+	// one unattended record-deletion away from registry.Delete's grant purge.
+	// That asymmetry predates this pass's adoption step; it is stated here so
+	// the adoption guard is not mistaken for a standing guarantee.
 	if !readFailed {
 		for _, rt := range routes {
 			if !rt.Provisioned || rt.Region != cfg.Region || !poolServed(cfg.Pools, rt.Pool) {
@@ -272,11 +565,15 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 				log.Printf("provision: not removing %s: its record exists but could not be read cleanly this pass", rt.Host)
 				continue
 			}
-			if err := reg.Delete(rt.Host); err != nil {
-				log.Printf("provision: remove retired instance route %s: %v", rt.Host, err)
+			if cfg.DryRun {
+				log.Printf("provision: dry-run: would remove retired %s route %s (record gone)", rt.Kind, rt.Host)
 				continue
 			}
-			log.Printf("provision: removed retired instance route %s (record gone)", rt.Host)
+			if err := reg.Delete(rt.Host); err != nil {
+				log.Printf("provision: remove retired %s route %s: %v", rt.Kind, rt.Host, err)
+				continue
+			}
+			log.Printf("provision: removed retired %s route %s (record gone)", rt.Kind, rt.Host)
 		}
 	}
 	return nil
