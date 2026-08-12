@@ -268,6 +268,11 @@ type Server struct {
 	// dashboard and every owner's app-metrics page don't each re-sweep 48h of
 	// chunks per request.
 	metricsCache metricsCache
+	// economicsCache holds LoadEconomics's last successful sweep per period
+	// ("mtd", "last", "7d" — economicsview.go). Same shape as metricsCache,
+	// keyed by period so a cold sweep for one period never blocks a caller
+	// asking for another.
+	economicsCache economicsCache
 	// storeSizer is the storage pass's test seam for sizing a provisioned
 	// tenant object store: nil means "use the real S3 sizer"
 	// (sizeProvisionedStore, economicspass.go); tests inject a fake so a
