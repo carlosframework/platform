@@ -11,21 +11,25 @@
 // real primary route.
 //
 // The invariant: the write order is CLAIM THEN RECORD. The claim's
-// create-only write IS the fleet-wide uniqueness check, so it must be
-// decided before anything else about the host exists. That ordering also
-// picks the failure worth having — a half-failed attach leaves at worst a
-// claim with no record (inert: no route is materialized from a claim, and
-// detach or a retry clears it), never a live route whose host is
-// unclaimed. A record write that fails ambiguously therefore unwinds both
-// best-effort and refuses, while a record ALREADY at the key (which, being
-// account+app scoped, can only be this app's own) makes the attach
-// idempotent rather than a permanent 500. The reverse write order would let
-// two accounts each declare a record for one host and the loser find out
-// from the fleet.
+// create-only write IS the fleet-wide uniqueness check (#151's
+// domains.AttachClaim — the bucket key is the cross-account gate), so it
+// must be decided before anything else about the host exists. That ordering
+// also picks the failure worth having — a half-failed attach leaves at worst
+// a claim with no record (inert: no route is materialized from a
+// first-route claim, and detach or a retry clears it), never a live route
+// whose host is unclaimed. A record write that fails ambiguously therefore
+// unwinds both best-effort and refuses, while a record ALREADY at the key
+// (which, being account+app scoped, can only be this app's own) makes the
+// attach idempotent rather than a permanent 500. The reverse write order
+// would let two accounts each declare a record for one host and the loser
+// find out from the fleet.
 //
 // audit + bumpSerial live in here rather than in the doors, so both doors
 // get them, in the right place, for free: strictly after the write they
-// announce.
+// announce — and gated on an ACTUAL write (#151's changed-gating rule): a
+// re-attach that stored nothing new must not send every box in the fleet
+// converging onto a serial that names no change, nor bury the tenant's
+// audit log under no-ops.
 package console
 
 import (
@@ -38,7 +42,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/carlosframework/platform/internal/domainclaim"
+	"github.com/carlosframework/platform/internal/domains"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/release"
 )
@@ -54,12 +58,16 @@ type doorRefusal struct {
 }
 
 // attachResult is what the doors report back. FirstRoute distinguishes the
-// two mechanisms — true means a declared record was written and a real
-// route is now materializing, which is the difference between "your domain
-// serves the app the moment DNS points" and "a new route is being created".
+// two mechanisms — true means a declared record was written (or found
+// already standing) and a real route is materializing, which is the
+// difference between "your domain serves the app the moment DNS points" and
+// "a new route is being created". Created is domains.AttachClaim's own
+// answer: this call brought the claim into existence (false on a re-attach,
+// which the claim writer treats as a converge or a no-op, never a refusal).
 type attachResult struct {
-	Claim      domainclaim.Claim
-	FirstRoute bool   // true when a declared record was written
+	Claim      domains.Claim
+	Created    bool
+	FirstRoute bool   // a declared record backs this attach
 	Channel    string // channel the first-route record follows ("" for alias)
 }
 
@@ -73,9 +81,17 @@ func (s *Server) attachDomain(ctx context.Context, acct *Account, app, host, kin
 		return attachResult{}, ref
 	}
 	// Policy first: shape and platform space are decided before any write,
-	// so a refused host never reaches a bucket key.
-	if msg := attachHostRefusal(host, s.cfg.AppsDomain); msg != "" {
-		return attachResult{}, &doorRefusal{http.StatusUnprocessableEntity, msg}
+	// so a refused host never reaches a bucket key. Both checks are #151's
+	// exported validation surface (internal/domains + deniedDomains), the
+	// same pair the CLI API door runs — one validation spot, two doors.
+	host, ok := domains.NormalizeAliasHost(host)
+	if !ok {
+		return attachResult{}, &doorRefusal{http.StatusUnprocessableEntity,
+			"not a valid hostname — attach a full hostname like tickets.example.com"}
+	}
+	if domains.HostDenied(host, s.deniedDomains()) {
+		return attachResult{}, &doorRefusal{http.StatusUnprocessableEntity,
+			"that hostname is platform-managed"}
 	}
 	route, selfChannel, err := s.readyRouteHost(acct.Sqid, app, host)
 	if err != nil {
@@ -83,19 +99,22 @@ func (s *Server) attachDomain(ctx context.Context, acct *Account, app, host, kin
 		return attachResult{}, &doorRefusal{http.StatusInternalServerError,
 			"could not read this deployment's routes — try again in a moment"}
 	}
-	claim := domainclaim.Claim{
+	claim := domains.Claim{
 		Schema: 1, Host: host, Account: acct.Sqid, App: app, Route: route,
-		CreatedAt: time.Now().UTC(), CreatedBy: principal,
+		CreatedAt: time.Now().UTC().Format(time.RFC3339), CreatedBy: principal,
 	}
 
 	// --- alias attach: the app already has a route to serve from ---------
 	if route != "" {
-		if err := domainclaim.Create(ctx, s.cfg.Releases, claim); err != nil {
+		created, changed, err := domains.AttachClaim(ctx, s.cfg.Releases, claim)
+		if err != nil {
 			return attachResult{}, claimRefusal(host, err)
 		}
-		s.audit(acct, app, principal, "domain-attach", host+" → "+route)
-		s.bumpSerial(ctx)
-		return attachResult{Claim: claim}, nil
+		if changed {
+			s.audit(acct, app, principal, "domain-attach", host+" → "+route)
+			s.bumpSerial(ctx)
+		}
+		return attachResult{Claim: claim, Created: created}, nil
 	}
 
 	// --- first-route attach: this host becomes the app's primary --------
@@ -107,13 +126,14 @@ func (s *Server) attachDomain(ctx context.Context, acct *Account, app, host, kin
 	if ref != nil {
 		return attachResult{}, ref
 	}
-	if err := domainclaim.Create(ctx, s.cfg.Releases, claim); err != nil {
+	created, changed, err := domains.AttachClaim(ctx, s.cfg.Releases, claim)
+	if err != nil {
 		return attachResult{}, claimRefusal(host, err)
 	}
 	rec := provision.Record{
 		Schema: 1, Host: host, App: app, Account: acct.Sqid,
 		Channel: channel, Kind: "static",
-		CreatedAt: claim.CreatedAt, CreatedBy: principal,
+		CreatedAt: time.Now().UTC(), CreatedBy: principal,
 	}
 	if err := provision.CreateRecord(ctx, s.cfg.Releases, rec); err != nil {
 		// A record already at this key is NOT a failure to undo. The key is
@@ -122,23 +142,31 @@ func (s *Server) attachDomain(ctx context.Context, acct *Account, app, host, kin
 		// written for a host whose claim had been released. GetRecord
 		// re-reads it and refuses a body that disagrees with its own path,
 		// so a successful read is proof the record describes this app and
-		// account; the attach is then idempotent, the claim this call just
-		// won stays, and the truth reported back is the record's channel,
-		// not the one this call would have written.
+		// account; the attach is then idempotent, the claim stays (this
+		// app's, whether this call minted it or an earlier one did), and the
+		// truth reported back is the record's channel, not the one this call
+		// would have written. audit + serial follow the write-gating rule:
+		// only when the CLAIM half actually wrote — a fully-converged
+		// re-attach (claim untouched, record standing) stores nothing and
+		// announces nothing.
 		if errors.Is(err, release.ErrCASConflict) {
 			existing, gerr := provision.GetRecord(ctx, s.cfg.Releases, acct.Sqid, app, host)
 			if gerr == nil && attachWrote(*existing) {
-				s.audit(acct, app, principal, "domain-attach", host+" (first route, "+existing.Channel+", record already present)")
-				s.bumpSerial(ctx)
-				return attachResult{Claim: claim, FirstRoute: true, Channel: existing.Channel}, nil
+				if changed {
+					s.audit(acct, app, principal, "domain-attach", host+" (first route, "+existing.Channel+", record already present)")
+					s.bumpSerial(ctx)
+				}
+				return attachResult{Claim: claim, Created: created, FirstRoute: true, Channel: existing.Channel}, nil
 			}
 			// Unreadable (malformed, or a body that lies about its
 			// identity) or written by a door other than this one. Not ours
 			// to delete and not safe to write over, so the claim goes back
-			// and the member is told what stands in the way — the fact of a
-			// record, and nothing about who wrote it.
+			// (only if this call minted it — a pre-existing claim is not
+			// this failure's to unwind) and the member is told what stands
+			// in the way — the fact of a record, and nothing about who
+			// wrote it.
 			log.Printf("console: attach %s: existing record is not this door's to adopt (read: %v)", host, gerr)
-			s.rollbackAttach(ctx, acct.Sqid, app, host, false)
+			s.rollbackAttach(ctx, acct, app, host, false, created)
 			return attachResult{}, &doorRefusal{http.StatusUnprocessableEntity,
 				"a route record already exists for this host — detach it or pick another hostname"}
 		}
@@ -148,13 +176,15 @@ func (s *Server) attachDomain(ctx context.Context, acct *Account, app, host, kin
 		// record behind a released claim — a route materializing for a host
 		// anyone may now claim.
 		log.Printf("console: attach %s: record write: %v", host, err)
-		s.rollbackAttach(ctx, acct.Sqid, app, host, true)
+		s.rollbackAttach(ctx, acct, app, host, true, created)
 		return attachResult{}, &doorRefusal{http.StatusInternalServerError,
 			"could not declare the route for this domain — nothing was attached, try again"}
 	}
+	// The record wrote (a real change by definition), so this announces
+	// regardless of whether the claim half was the no-op of a retry.
 	s.audit(acct, app, principal, "domain-attach", host+" (first route, "+channel+")")
 	s.bumpSerial(ctx)
-	return attachResult{Claim: claim, FirstRoute: true, Channel: channel}, nil
+	return attachResult{Claim: claim, Created: created, FirstRoute: true, Channel: channel}, nil
 }
 
 // detachDomain releases host's claim and, when the claim minted the app's
@@ -172,10 +202,11 @@ func (s *Server) detachDomain(ctx context.Context, acct *Account, app, host, pri
 	notAttached := &doorRefusal{http.StatusNotFound, "not attached to this app"}
 	// A host that is not even a hostname cannot be a claim key: refuse it
 	// here rather than handing it to a store as a key segment.
-	if !provision.ValidHostShape(host) {
+	host, ok := domains.NormalizeAliasHost(host)
+	if !ok {
 		return notAttached
 	}
-	claim, _, err := domainclaim.Get(ctx, s.cfg.Releases, host)
+	claim, err := domains.GetClaim(ctx, s.cfg.Releases, host)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return notAttached
@@ -197,13 +228,20 @@ func (s *Server) detachDomain(ctx context.Context, acct *Account, app, host, pri
 				"could not remove this domain's route — it is still attached, try again"}
 		}
 	}
-	if err := domainclaim.Delete(ctx, s.cfg.Releases, host); err != nil {
+	// DetachClaim re-checks ownership before deleting (its own neutrality);
+	// the read above already proved it, so removed=false here can only mean
+	// a race this call lost — in which case nothing was written and nothing
+	// announces.
+	removed, err := domains.DetachClaim(ctx, s.cfg.Releases, host, acct.Sqid, app)
+	if err != nil {
 		log.Printf("console: detach %s: claim delete: %v", host, err)
 		return &doorRefusal{http.StatusInternalServerError,
 			"could not release this domain's claim — try again in a moment"}
 	}
-	s.audit(acct, app, principal, "domain-detach", host)
-	s.bumpSerial(ctx)
+	if removed {
+		s.audit(acct, app, principal, "domain-detach", host)
+		s.bumpSerial(ctx)
+	}
 	return nil
 }
 
@@ -347,31 +385,38 @@ func (s *Server) bucketRefusal() *doorRefusal {
 // waiting on a refusal must not also wait on a retry loop. dropRecord asks
 // for the record to go first — set when the record write's outcome is
 // UNKNOWN (a timeout can report failure for an object that landed), and
-// clear when the record is known to be someone else's business. Delete is
-// idempotent, so removing a record that never landed costs one no-op.
+// clear when the record is known to be someone else's business. dropClaim
+// is whether the claim is this failure's to release at all: only when THIS
+// call created it — deleting a claim an earlier attach minted would strand
+// a host the member still legitimately holds. DetachClaim is idempotent and
+// owner-checked, so a no-op costs one read.
 //
 // A rollback that itself fails leaves a claim with no record: inert (nothing
 // materializes from a claim alone), visible to its own owner in the app's
 // domain list, and clearable with detach. That is the failure this ordering
 // was chosen to have.
-func (s *Server) rollbackAttach(ctx context.Context, sqid, app, host string, dropRecord bool) {
+func (s *Server) rollbackAttach(ctx context.Context, acct *Account, app, host string, dropRecord, dropClaim bool) {
 	if dropRecord {
-		if err := provision.DeleteRecord(ctx, s.cfg.Releases, sqid, app, host); err != nil {
+		if err := provision.DeleteRecord(ctx, s.cfg.Releases, acct.Sqid, app, host); err != nil {
 			log.Printf("console: attach %s: record rollback: %v", host, err)
 		}
 	}
-	if err := domainclaim.Delete(ctx, s.cfg.Releases, host); err != nil {
+	if !dropClaim {
+		return
+	}
+	if _, err := domains.DetachClaim(ctx, s.cfg.Releases, host, acct.Sqid, app); err != nil {
 		log.Printf("console: attach %s: claim rollback: %v (claim is stranded — detach clears it)", host, err)
 	}
 }
 
-// claimRefusal maps a lost claim create onto the door's answer. The 409 is
-// ONE string whoever holds the host — including the caller's own account:
-// the message a prober gets may never depend on who the holder is. Seeing
-// your own claims is what the GET is for.
+// claimRefusal maps a lost claim write onto the door's answer. The 409 is
+// ONE string whoever holds the host: domains.ErrHostUnavailable already
+// refuses to name the holder, and the text here is its message verbatim —
+// the same bytes the CLI API door answers, so the two doors cannot be
+// diffed against each other to learn anything either one refuses to say.
 func claimRefusal(host string, err error) *doorRefusal {
-	if errors.Is(err, release.ErrCASConflict) {
-		return &doorRefusal{http.StatusConflict, "host unavailable"}
+	if errors.Is(err, domains.ErrHostUnavailable) {
+		return &doorRefusal{http.StatusConflict, "hostname unavailable"}
 	}
 	log.Printf("console: attach %s: claim write: %v", host, err)
 	return &doorRefusal{http.StatusInternalServerError,

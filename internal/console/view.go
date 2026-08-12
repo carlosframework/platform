@@ -72,7 +72,7 @@ type DomainView struct {
 	Domain, Type, DNS, TLS string
 	Guidance               string
 	// Claimed is Settings-only (settingsDomains, appsettings.go): true when
-	// this row corresponds to a domainclaim this app holds — routed or not
+	// this row corresponds to a domain claim this app holds — routed or not
 	// — which is what the Settings page uses to decide whether a detach
 	// form belongs beside the row. A plain domainView row (no claim looked
 	// up) always carries the zero value.

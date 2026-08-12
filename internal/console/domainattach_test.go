@@ -21,7 +21,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/carlosframework/platform/internal/domainclaim"
+	"github.com/carlosframework/platform/internal/domains"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
@@ -110,13 +110,14 @@ func (o *opStore) opIndex(op string) int {
 	return -1
 }
 
-// claimAbsent asserts no claim exists for host — the "nothing was written"
-// half of every refusal test.
-func claimAbsent(t *testing.T, fx *consoleFixture, host string) {
+// seedClaim plants a pre-existing claim — the "someone already holds this
+// host" fixture. AttachClaim is the one claim writer left (#151), and
+// creating against an empty key is its create path.
+func seedClaim(t *testing.T, fx *consoleFixture, c domains.Claim) {
 	t.Helper()
-	_, _, err := domainclaim.Get(context.Background(), fx.rel, host)
-	if !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("claim for %s: got %v, want a claim that was never written", host, err)
+	created, _, err := domains.AttachClaim(context.Background(), fx.rel, c)
+	if err != nil || !created {
+		t.Fatalf("seed claim %s: created=%v err=%v", c.Host, created, err)
 	}
 }
 
@@ -170,7 +171,7 @@ func TestAttachAliasWhenAppHasReadyRoute(t *testing.T) {
 	if res.Channel != "" {
 		t.Errorf("Channel = %q, want empty for an alias attach", res.Channel)
 	}
-	got, _, err := domainclaim.Get(context.Background(), fx.rel, host)
+	got, err := domains.GetClaim(context.Background(), fx.rel, host)
 	if err != nil {
 		t.Fatalf("claim: %v", err)
 	}
@@ -188,7 +189,7 @@ func TestAttachAliasWhenAppHasReadyRoute(t *testing.T) {
 	// The alias branch owes the same two side effects the first-route
 	// branch does: both doors get them from here, or neither does.
 	auditedOnce(t, fx, acct, "story", "domain-attach", host)
-	claimPut := ops.opIndex("put " + domainclaim.Key(host))
+	claimPut := ops.opIndex("put " + domains.ClaimKey(host))
 	serial := ops.opIndex("put " + release.SerialKey)
 	if claimPut < 0 || serial < claimPut {
 		t.Errorf("ops %v: want the serial bumped after the claim it announces (claim=%d serial=%d)", ops.ops, claimPut, serial)
@@ -290,7 +291,7 @@ func TestAttachFirstRouteWritesClaimThenRecord(t *testing.T) {
 	if res.Claim.Route != "" {
 		t.Errorf("claim route = %q, want empty — this host IS its own primary", res.Claim.Route)
 	}
-	claim, _, err := domainclaim.Get(context.Background(), fx.rel, host)
+	claim, err := domains.GetClaim(context.Background(), fx.rel, host)
 	if err != nil {
 		t.Fatalf("claim: %v", err)
 	}
@@ -305,7 +306,7 @@ func TestAttachFirstRouteWritesClaimThenRecord(t *testing.T) {
 		rec.CreatedBy != "paul@keymail.dev" || rec.Pool != "" || rec.Region != "" {
 		t.Errorf("record = %+v, want a schema-1 static record on canary/live in the shared pool", *rec)
 	}
-	claimPut := ops.opIndex("put " + domainclaim.Key(host))
+	claimPut := ops.opIndex("put " + domains.ClaimKey(host))
 	recPut := ops.opIndex("put " + provision.RecordKey(fx.sqid, "story", host))
 	if claimPut < 0 || recPut < 0 || claimPut > recPut {
 		t.Errorf("write order %v: want the claim put before the record put (claim=%d record=%d)", ops.ops, claimPut, recPut)
@@ -343,12 +344,16 @@ func TestAttachIdempotentWhenRecordAlreadyExists(t *testing.T) {
 	if !res.FirstRoute || res.Channel != "stable" {
 		t.Errorf("result = %+v, want FirstRoute with the EXISTING record's channel", res)
 	}
-	if _, _, err := domainclaim.Get(context.Background(), fx.rel, host); err != nil {
+	if _, err := domains.GetClaim(context.Background(), fx.rel, host); err != nil {
 		t.Errorf("claim: %v — the claim this call won must survive the idempotent path", err)
 	}
-	// And the second call is a plain 409: the claim is now held.
-	if _, ref := fx.srv.attachDomain(context.Background(), acct, "story", host, "", "", "paul@keymail.dev"); ref == nil || ref.Status != 409 {
-		t.Errorf("second attach = %+v, want the neutral 409", ref)
+	// And the second call is idempotent too (#151's same-owner contract):
+	// claim and record both stand, nothing is written, Created is false.
+	res, ref = fx.srv.attachDomain(context.Background(), acct, "story", host, "", "", "paul@keymail.dev")
+	if ref != nil {
+		t.Errorf("second attach = %+v, want the idempotent success", ref)
+	} else if res.Created {
+		t.Error("second attach: Created = true, want false — the claim already existed")
 	}
 }
 
@@ -428,26 +433,26 @@ func TestAttachAmbiguousRecordFailureUnwindsBoth(t *testing.T) {
 		t.Errorf("record after the rollback: %v, want it gone — a record outliving its claim is the leak", err)
 	}
 	recDel := ops.opIndex("delete " + provision.RecordKey(fx.sqid, "story", host))
-	claimDel := ops.opIndex("delete " + domainclaim.Key(host))
+	claimDel := ops.opIndex("delete " + domains.ClaimKey(host))
 	if recDel < 0 || claimDel < 0 || recDel > claimDel {
 		t.Errorf("ops %v: want the record dropped before the claim (record=%d claim=%d)", ops.ops, recDel, claimDel)
 	}
 }
 
 // TestAttachClaimWriteFailureIs500 pins the non-CAS fallback: only a lost
-// race is "host unavailable".
+// race is "hostname unavailable".
 func TestAttachClaimWriteFailureIs500(t *testing.T) {
 	fx, acct := attachFixture(t)
 	shipVersion(t, fx, "story", "v1")
 	seedChannel(t, fx, "story", "canary/live", "v1")
 	const host = "story.carlosframework.com"
-	fx.srv.cfg.Releases = &opStore{Store: fx.rel, failPut: domainclaim.Key(host)}
+	fx.srv.cfg.Releases = &opStore{Store: fx.rel, failPut: domains.ClaimKey(host)}
 
 	_, ref := fx.srv.attachDomain(context.Background(), acct, "story", host, "", "", "paul@keymail.dev")
 	if ref == nil || ref.Status != 500 {
 		t.Fatalf("refusal = %+v, want 500 for a claim write that failed for reasons other than a lost race", ref)
 	}
-	if ref.Msg == "host unavailable" {
+	if ref.Msg == "hostname unavailable" {
 		t.Error("a broken bucket must not read as a taken host")
 	}
 	claimAbsent(t, fx, host)
@@ -506,7 +511,7 @@ func TestAttachFirstRouteRollsBackClaimOnRecordFailure(t *testing.T) {
 		t.Fatalf("refusal = %+v, want a 500 for a record write that failed", ref)
 	}
 	claimAbsent(t, fx, host)
-	if ops.opIndex("delete "+domainclaim.Key(host)) < 0 {
+	if ops.opIndex("delete "+domains.ClaimKey(host)) < 0 {
 		t.Errorf("ops %v: want the claim deleted after the record write failed", ops.ops)
 	}
 }
@@ -557,34 +562,52 @@ func TestAttachProxiedKindWithoutRouteRefused(t *testing.T) {
 
 func TestAttachHeldHostIsNeutral409(t *testing.T) {
 	const host = "story.carlosframework.com"
-	held := func(t *testing.T, fx *consoleFixture, c domainclaim.Claim) {
-		t.Helper()
-		if err := domainclaim.Create(context.Background(), fx.rel, c); err != nil {
-			t.Fatal(err)
-		}
-	}
 	t.Run("another account", func(t *testing.T) {
 		fx, acct := attachFixture(t)
 		shipVersion(t, fx, "story", "v1")
 		seedChannel(t, fx, "story", "canary/live", "v1")
-		held(t, fx, domainclaim.Claim{Schema: 1, Host: host, Account: "zzz", App: "rival"})
+		seedClaim(t, fx, domains.Claim{Schema: 1, Host: host, Account: "zzz", App: "rival"})
 		_, ref := fx.srv.attachDomain(context.Background(), acct, "story", host, "", "", "paul@keymail.dev")
-		if ref == nil || ref.Status != 409 || ref.Msg != "host unavailable" {
-			t.Fatalf("refusal = %+v, want exactly 409 \"host unavailable\"", ref)
+		if ref == nil || ref.Status != 409 || ref.Msg != "hostname unavailable" {
+			t.Fatalf("refusal = %+v, want exactly 409 \"hostname unavailable\"", ref)
 		}
 	})
-	// The caller's OWN account holding it is the same refusal, byte for
-	// byte: the message may never be the thing that tells a prober whether
-	// they hold a host — GET is where you see your own claims.
-	t.Run("own account", func(t *testing.T) {
+	// This account's OTHER app holding it is the same refusal, byte for
+	// byte: the message may never be the thing that tells a prober WHICH
+	// owner stands in the way — GET is where you see your own claims.
+	t.Run("own account, another app", func(t *testing.T) {
 		fx, acct := attachFixture(t)
 		shipVersion(t, fx, "story", "v1")
 		seedChannel(t, fx, "story", "canary/live", "v1")
-		held(t, fx, domainclaim.Claim{Schema: 1, Host: host, Account: acct.Sqid, App: "story"})
+		seedClaim(t, fx, domains.Claim{Schema: 1, Host: host, Account: acct.Sqid, App: "docs"})
 		_, ref := fx.srv.attachDomain(context.Background(), acct, "story", host, "", "", "paul@keymail.dev")
-		if ref == nil || ref.Status != 409 || ref.Msg != "host unavailable" {
-			t.Fatalf("refusal = %+v, want exactly 409 \"host unavailable\" for the caller's own claim too", ref)
+		if ref == nil || ref.Status != 409 || ref.Msg != "hostname unavailable" {
+			t.Fatalf("refusal = %+v, want exactly 409 \"hostname unavailable\" for the caller's own other app too", ref)
 		}
+	})
+	// The SAME app re-attaching is not a refusal at all any more: #151's
+	// claim writer treats it as a converge (titogo's router re-attaches on
+	// every reload pass), and the core inherits that idempotency — Created
+	// false, nothing re-audited when nothing was written.
+	t.Run("same app is idempotent", func(t *testing.T) {
+		fx, acct := attachFixture(t)
+		shipVersion(t, fx, "story", "v1")
+		seedChannel(t, fx, "story", "canary/live", "v1")
+		res, ref := fx.srv.attachDomain(context.Background(), acct, "story", host, "", "", "paul@keymail.dev")
+		if ref != nil {
+			t.Fatalf("first attach: refused %+v", ref)
+		}
+		if !res.Created {
+			t.Error("first attach: Created = false, want true")
+		}
+		res, ref = fx.srv.attachDomain(context.Background(), acct, "story", host, "", "", "paul@keymail.dev")
+		if ref != nil {
+			t.Fatalf("re-attach: refused %+v, want the idempotent success", ref)
+		}
+		if res.Created {
+			t.Error("re-attach: Created = true, want false — the claim already existed")
+		}
+		auditedOnce(t, fx, acct, "story", "domain-attach", host)
 	})
 }
 
@@ -593,6 +616,13 @@ func TestAttachPlatformSpaceRefused(t *testing.T) {
 	shipVersion(t, fx, "story", "v1")
 	seedChannel(t, fx, "story", "canary/live", "v1")
 
+	// "../control/serial" is the traversal shape (domainpolicy_test.go's
+	// case, ported): a host that would walk out of the domains/ prefix must
+	// die at the shape check, never reach a bucket key — claimAbsent can't
+	// even ASK about it (the store refuses the key), which is the point.
+	if _, ref := fx.srv.attachDomain(context.Background(), acct, "story", "../control/serial", "", "", "paul@keymail.dev"); ref == nil || ref.Status != 422 {
+		t.Fatalf("attach traversal host: refusal = %+v, want 422", ref)
+	}
 	for _, host := range []string{"oncarlos.com", "story." + fx.sqid + ".oncarlos.com", "not a host"} {
 		_, ref := fx.srv.attachDomain(context.Background(), acct, "story", host, "", "", "paul@keymail.dev")
 		if ref == nil || ref.Status != 422 {
@@ -621,7 +651,7 @@ func TestDetachFirstRouteDeletesRecordThenClaim(t *testing.T) {
 		t.Errorf("record after detach: %v, want gone", err)
 	}
 	recDel := ops.opIndex("delete " + provision.RecordKey(fx.sqid, "story", host))
-	claimDel := ops.opIndex("delete " + domainclaim.Key(host))
+	claimDel := ops.opIndex("delete " + domains.ClaimKey(host))
 	if recDel < 0 || claimDel < 0 || recDel > claimDel {
 		t.Errorf("ops %v: want the record deleted before the claim (record=%d claim=%d)", ops.ops, recDel, claimDel)
 	}
@@ -659,24 +689,18 @@ func TestDetachAliasLeavesRecordsAlone(t *testing.T) {
 func TestDetachForeignClaimIs404(t *testing.T) {
 	fx, acct := attachFixture(t)
 	const host = "story.carlosframework.com"
-	if err := domainclaim.Create(context.Background(), fx.rel,
-		domainclaim.Claim{Schema: 1, Host: host, Account: "zzz", App: "rival"}); err != nil {
-		t.Fatal(err)
-	}
+	seedClaim(t, fx, domains.Claim{Schema: 1, Host: host, Account: "zzz", App: "rival"})
 	ref := fx.srv.detachDomain(context.Background(), acct, "story", host, "paul@keymail.dev")
 	if ref == nil || ref.Status != 404 {
 		t.Fatalf("refusal = %+v, want 404 for another account's claim", ref)
 	}
 	// The claim survives: a foreign detach must not be a delete door.
-	if _, _, err := domainclaim.Get(context.Background(), fx.rel, host); err != nil {
+	if _, err := domains.GetClaim(context.Background(), fx.rel, host); err != nil {
 		t.Fatalf("claim after a foreign detach: %v, want it untouched", err)
 	}
 	// A claim held by this account for a DIFFERENT app is the same refusal.
 	const other = "docs.carlosframework.com"
-	if err := domainclaim.Create(context.Background(), fx.rel,
-		domainclaim.Claim{Schema: 1, Host: other, Account: acct.Sqid, App: "docs"}); err != nil {
-		t.Fatal(err)
-	}
+	seedClaim(t, fx, domains.Claim{Schema: 1, Host: other, Account: acct.Sqid, App: "docs"})
 	if ref := fx.srv.detachDomain(context.Background(), acct, "story", other, "paul@keymail.dev"); ref == nil || ref.Status != 404 {
 		t.Fatalf("refusal = %+v, want 404 for this account's OTHER app's claim", ref)
 	}

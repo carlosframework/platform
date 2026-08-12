@@ -37,7 +37,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/carlosframework/platform/internal/domainclaim"
+	"github.com/carlosframework/platform/internal/domains"
 	"github.com/carlosframework/platform/internal/objstore"
 	"github.com/carlosframework/platform/internal/release"
 )
@@ -243,12 +243,15 @@ func (s *Server) settingsDomains(ctx context.Context, acct *Account, app string,
 	for i, d := range out {
 		have[strings.ToLower(d.Domain)] = i
 	}
-	claims, err := domainclaim.ListForApp(ctx, s.cfg.Releases, acct.Sqid, app)
+	claims, err := domains.ListClaims(ctx, s.cfg.Releases)
 	if err != nil {
 		log.Printf("console: settings claims %s/%s: %v", acct.Sqid, app, err)
 		return out
 	}
 	for _, c := range claims {
+		if c.Account != acct.Sqid || c.App != app {
+			continue
+		}
 		if i, ok := have[strings.ToLower(c.Host)]; ok {
 			out[i].Claimed = true
 			continue

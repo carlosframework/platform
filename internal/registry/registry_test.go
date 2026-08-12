@@ -1884,3 +1884,189 @@ func TestSetPlacementUnknownHostErrors(t *testing.T) {
 		t.Fatal("SetPlacement on an unknown host: got nil error, want one")
 	}
 }
+
+// TestRouteAliasCRUD pins UpsertAlias/ListAliases/DeleteAlias's contract: a
+// re-upsert repoints host/account/app but must NOT reset the DNS/cert stamps
+// or created_at — those are reconcile-pass-owned and box-stamped state, the
+// same shape as Upsert's preserved columns on routes.
+func TestRouteAliasCRUD(t *testing.T) {
+	reg := openTestRegistry(t)
+	if err := reg.UpsertAlias(RouteAlias{
+		Alias: "extra.example.com", Host: "app.example.com",
+		Account: "bab", App: "myapp", CreatedAt: 1000,
+	}); err != nil {
+		t.Fatalf("UpsertAlias: %v", err)
+	}
+	got, err := reg.ListAliases()
+	if err != nil {
+		t.Fatalf("ListAliases: %v", err)
+	}
+	if len(got) != 1 {
+		t.Fatalf("ListAliases = %+v, want exactly one row", got)
+	}
+	if got[0].Alias != "extra.example.com" || got[0].Host != "app.example.com" ||
+		got[0].Account != "bab" || got[0].App != "myapp" || got[0].CreatedAt != 1000 {
+		t.Fatalf("round-tripped alias = %+v, want the upserted values", got[0])
+	}
+
+	// Stamp the row the way a box-side pass would, THEN re-upsert a repoint —
+	// the stamps and created_at must survive.
+	if err := reg.SetAliasDNSStatus("extra.example.com", "pointing", 2000); err != nil {
+		t.Fatalf("SetAliasDNSStatus: %v", err)
+	}
+	if err := reg.SetAliasCertExpiresAt("extra.example.com", 3000); err != nil {
+		t.Fatalf("SetAliasCertExpiresAt: %v", err)
+	}
+	if err := reg.UpsertAlias(RouteAlias{
+		Alias: "extra.example.com", Host: "other.example.com",
+		Account: "bad", App: "otherapp", CreatedAt: 9999,
+	}); err != nil {
+		t.Fatalf("re-UpsertAlias: %v", err)
+	}
+	got, err = reg.ListAliases()
+	if err != nil {
+		t.Fatalf("ListAliases: %v", err)
+	}
+	if len(got) != 1 {
+		t.Fatalf("ListAliases after re-upsert = %+v, want exactly one row", got)
+	}
+	a := got[0]
+	if a.Host != "other.example.com" || a.Account != "bad" || a.App != "otherapp" {
+		t.Fatalf("re-upsert did not repoint host/account/app: %+v", a)
+	}
+	if a.DNSStatus != "pointing" || a.DNSCheckedAt != 2000 || a.CertExpiresAt != 3000 {
+		t.Fatalf("re-upsert clobbered stamps: %+v", a)
+	}
+	if a.CreatedAt != 1000 {
+		t.Fatalf("re-upsert clobbered created_at: got %d, want the FIRST insert's 1000", a.CreatedAt)
+	}
+
+	// Delete is idempotent: gone is success, called twice is still success.
+	if err := reg.DeleteAlias("extra.example.com"); err != nil {
+		t.Fatalf("DeleteAlias: %v", err)
+	}
+	if err := reg.DeleteAlias("extra.example.com"); err != nil {
+		t.Fatalf("DeleteAlias (already gone): %v", err)
+	}
+	got, err = reg.ListAliases()
+	if err != nil {
+		t.Fatalf("ListAliases: %v", err)
+	}
+	if len(got) != 0 {
+		t.Fatalf("ListAliases after delete = %+v, want none", got)
+	}
+}
+
+// TestRouteAliasStamps pins SetAliasDNSStatus/SetAliasCertExpiresAt as narrow
+// UPDATEs that persist independently of UpsertAlias — same rationale as
+// SetDNSStatus/SetCertExpiresAt on routes.
+func TestRouteAliasStamps(t *testing.T) {
+	reg := openTestRegistry(t)
+	if err := reg.UpsertAlias(RouteAlias{Alias: "extra.example.com", Host: "app.example.com"}); err != nil {
+		t.Fatalf("UpsertAlias: %v", err)
+	}
+	if err := reg.SetAliasDNSStatus("extra.example.com", "elsewhere", 111); err != nil {
+		t.Fatalf("SetAliasDNSStatus: %v", err)
+	}
+	if err := reg.SetAliasCertExpiresAt("extra.example.com", 222); err != nil {
+		t.Fatalf("SetAliasCertExpiresAt: %v", err)
+	}
+	got, err := reg.ListAliases()
+	if err != nil {
+		t.Fatalf("ListAliases: %v", err)
+	}
+	if len(got) != 1 {
+		t.Fatalf("ListAliases = %+v, want exactly one row", got)
+	}
+	if got[0].DNSStatus != "elsewhere" || got[0].DNSCheckedAt != 111 || got[0].CertExpiresAt != 222 {
+		t.Fatalf("stamps did not persist: %+v", got[0])
+	}
+
+	// A same-host UpsertAlias (no repoint) must not disturb the stamps either.
+	if err := reg.UpsertAlias(RouteAlias{Alias: "extra.example.com", Host: "app.example.com"}); err != nil {
+		t.Fatalf("UpsertAlias: %v", err)
+	}
+	got, err = reg.ListAliases()
+	if err != nil {
+		t.Fatalf("ListAliases: %v", err)
+	}
+	if got[0].DNSStatus != "elsewhere" || got[0].DNSCheckedAt != 111 || got[0].CertExpiresAt != 222 {
+		t.Fatalf("UpsertAlias disturbed stamps that survived a plain re-upsert: %+v", got[0])
+	}
+}
+
+// TestFingerprintCoversAliases pins the fingerprint contract from the task
+// brief: an alias write moves the fingerprint (so the edge reloads and
+// starts routing it), but a STAMP write never does — stamping runs on a
+// 5-minute cadence and hashing it would force a pointless fleet-wide edge
+// reload every pass (same reasoning as the routes section's own omission of
+// dns_status/cert_expires_at).
+func TestFingerprintCoversAliases(t *testing.T) {
+	reg := openTestRegistry(t)
+	fp1, err := reg.Fingerprint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.UpsertAlias(RouteAlias{Alias: "extra.example.com", Host: "app.example.com", Account: "bab", App: "myapp"}); err != nil {
+		t.Fatalf("UpsertAlias: %v", err)
+	}
+	fp2, err := reg.Fingerprint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fp2 == fp1 {
+		t.Fatal("Fingerprint blind to an alias UpsertAlias")
+	}
+
+	if err := reg.SetAliasDNSStatus("extra.example.com", "pointing", 12345); err != nil {
+		t.Fatalf("SetAliasDNSStatus: %v", err)
+	}
+	fp3, err := reg.Fingerprint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fp3 != fp2 {
+		t.Fatalf("Fingerprint moved on an alias stamp (%s -> %s) — the edge would reload for a change that does not touch routing", fp2, fp3)
+	}
+
+	if err := reg.DeleteAlias("extra.example.com"); err != nil {
+		t.Fatalf("DeleteAlias: %v", err)
+	}
+	fp4, err := reg.Fingerprint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fp4 == fp2 {
+		t.Fatal("Fingerprint blind to a DeleteAlias")
+	}
+}
+
+// TestMigrateIdempotentWithAliases pins migrate()'s additive contract for the
+// new table: opening an already-migrated registry a second time (CREATE
+// TABLE IF NOT EXISTS route_aliases) must not error.
+func TestMigrateIdempotentWithAliases(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "registry.db")
+	r1, err := Open(path)
+	if err != nil {
+		t.Fatalf("first Open: %v", err)
+	}
+	if err := r1.UpsertAlias(RouteAlias{Alias: "extra.example.com", Host: "app.example.com"}); err != nil {
+		t.Fatalf("UpsertAlias: %v", err)
+	}
+	if err := r1.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	r2, err := Open(path)
+	if err != nil {
+		t.Fatalf("second Open over the same path: %v", err)
+	}
+	defer r2.Close()
+	got, err := r2.ListAliases()
+	if err != nil {
+		t.Fatalf("ListAliases: %v", err)
+	}
+	if len(got) != 1 || got[0].Alias != "extra.example.com" {
+		t.Fatalf("route_aliases row lost across a second Open: %+v", got)
+	}
+}

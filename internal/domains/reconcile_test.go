@@ -624,6 +624,83 @@ func TestReconcileStampsCertExpiry(t *testing.T) {
 	}
 }
 
+// aliasByName finds an alias row by hostname among reg.ListAliases(), the
+// same read-back-from-the-registry shape mustGet uses for routes.
+func aliasByName(t *testing.T, reg *registry.Registry, alias string) registry.RouteAlias {
+	t.Helper()
+	aliases, err := reg.ListAliases()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, a := range aliases {
+		if a.Alias == alias {
+			return a
+		}
+	}
+	t.Fatalf("alias %s missing", alias)
+	return registry.RouteAlias{}
+}
+
+func TestReconcileStampsAliasDNS(t *testing.T) {
+	s, reg := dirStore(t), regWith(t,
+		registry.Route{Host: "app.test", Kind: "static", Status: "ready"},
+	)
+	for _, a := range []string{"points-alias.test", "elsewhere-alias.test", "broken-alias.test"} {
+		if err := reg.UpsertAlias(registry.RouteAlias{Alias: a, Host: "app.test"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	c := cfg(t)
+	c.Resolve = func(host string) ([]string, error) {
+		switch host {
+		case "points-alias.test":
+			return []string{"198.51.100.9", "203.0.113.7"}, nil // edge IP among others
+		case "elsewhere-alias.test":
+			return []string{"198.51.100.9"}, nil
+		default:
+			return nil, errors.New("NXDOMAIN or worse")
+		}
+	}
+	if err := domains.Reconcile(ctx, s, reg, c); err != nil {
+		t.Fatal(err)
+	}
+	now := c.Now().Unix()
+	for alias, want := range map[string]string{
+		"points-alias.test":    "pointing",
+		"elsewhere-alias.test": "elsewhere",
+		"broken-alias.test":    "", // resolver failure is UNKNOWN, never a guess
+	} {
+		got := aliasByName(t, reg, alias)
+		if got.DNSStatus != want {
+			t.Errorf("%s dns_status = %q, want %q", alias, got.DNSStatus, want)
+		}
+		if got.DNSCheckedAt != now {
+			t.Errorf("%s dns_checked_at = %d, want %d", alias, got.DNSCheckedAt, now)
+		}
+	}
+}
+
+func TestReconcileStampsAliasCert(t *testing.T) {
+	s, reg := dirStore(t), regWith(t,
+		registry.Route{Host: "kass.training", Kind: "instance", App: "kass",
+			Status: "ready", Addr: "127.0.0.1:9000"},
+	)
+	if err := reg.UpsertAlias(registry.RouteAlias{Alias: "kass-alias.training", Host: "kass.training"}); err != nil {
+		t.Fatal(err)
+	}
+	acmeDir := t.TempDir()
+	notAfter := time.Date(2026, 10, 12, 0, 0, 0, 0, time.UTC)
+	writeCertBundle(t, acmeDir, "kass-alias.training", notAfter)
+	c := cfg(t)
+	c.AcmeDir = acmeDir
+	if err := domains.Reconcile(ctx, s, reg, c); err != nil {
+		t.Fatal(err)
+	}
+	if got := aliasByName(t, reg, "kass-alias.training"); got.CertExpiresAt != notAfter.Unix() {
+		t.Errorf("kass-alias.training cert_expires_at = %d, want %d", got.CertExpiresAt, notAfter.Unix())
+	}
+}
+
 func TestReconcileInertWithoutAppsDomain(t *testing.T) {
 	s, reg := dirStore(t), regWith(t, registry.Route{Host: "kass.training", Kind: "instance",
 		App: "kass", Status: "ready", Addr: "127.0.0.1:9000"})

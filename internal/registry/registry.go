@@ -333,6 +333,22 @@ CREATE TABLE IF NOT EXISTS routes (
 			return err
 		}
 	}
+	// route_aliases is a derived table (a later reconcile pass owns every
+	// row, materializing domains.Claim records into it) — a plain CREATE
+	// TABLE IF NOT EXISTS, no legacy shape to carry forward.
+	if _, err := r.sql.Exec(`
+CREATE TABLE IF NOT EXISTS route_aliases (
+  alias           TEXT PRIMARY KEY,
+  host            TEXT NOT NULL,
+  account         TEXT NOT NULL DEFAULT '',
+  app             TEXT NOT NULL DEFAULT '',
+  dns_status      TEXT NOT NULL DEFAULT '',
+  dns_checked_at  INTEGER NOT NULL DEFAULT 0,
+  cert_expires_at INTEGER NOT NULL DEFAULT 0,
+  created_at      INTEGER NOT NULL DEFAULT 0
+);`); err != nil {
+		return err
+	}
 	if err := r.migrateAccounts(); err != nil {
 		return err
 	}
@@ -1222,9 +1238,88 @@ WHERE kind = 'instance' AND next_due > 0 AND next_due <= ? ORDER BY host`, now)
 	return out, rows.Err()
 }
 
-// Fingerprint summarizes the routes, fleets and fleet_boxes tables over a
-// fresh connection, for the edge's cheap change poll. It is content-accurate:
-// it hashes the actual VALUES of the reload-relevant columns, not a
+// RouteAlias is one derived row of the route_aliases table: an extra
+// hostname that resolves to an existing route's host, materialized from a
+// domains.Claim by a later reconcile pass (this package owns the storage
+// shape only — nothing here decides which claims win). Alias is the extra
+// hostname being attached; Host is the route it points at. DNSStatus,
+// DNSCheckedAt and CertExpiresAt are box-stamped health state, same shape as
+// the identically-named columns on routes, and are deliberately excluded
+// from Fingerprint (see there) so a stamping pass alone never forces an edge
+// reload.
+type RouteAlias struct {
+	Alias         string
+	Host          string
+	Account       string
+	App           string
+	DNSStatus     string
+	DNSCheckedAt  int64
+	CertExpiresAt int64
+	CreatedAt     int64
+}
+
+// ListAliases returns every route alias, ordered by alias.
+func (r *Registry) ListAliases() ([]RouteAlias, error) {
+	rows, err := r.sql.Query(`SELECT alias, host, account, app, dns_status,
+dns_checked_at, cert_expires_at, created_at FROM route_aliases ORDER BY alias`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []RouteAlias
+	for rows.Next() {
+		var a RouteAlias
+		if err := rows.Scan(&a.Alias, &a.Host, &a.Account, &a.App, &a.DNSStatus,
+			&a.DNSCheckedAt, &a.CertExpiresAt, &a.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
+// UpsertAlias inserts or updates an alias row by its hostname. Only host,
+// account and app are overwritten on conflict — the DNS/cert stamps and
+// created_at are reconcile-pass- and box-stamp-owned state that a repoint
+// must not reset out from under the passes that maintain them (the same
+// preserved-column shape Upsert uses for routes, applied here by simply
+// leaving those columns out of the SET list rather than a CASE guard, since
+// every writer of this table already knows it must not carry stamps).
+func (r *Registry) UpsertAlias(a RouteAlias) error {
+	_, err := r.sql.Exec(`
+INSERT INTO route_aliases (alias, host, account, app, dns_status, dns_checked_at, cert_expires_at, created_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(alias) DO UPDATE SET host=excluded.host, account=excluded.account, app=excluded.app`,
+		a.Alias, a.Host, a.Account, a.App, a.DNSStatus, a.DNSCheckedAt, a.CertExpiresAt, a.CreatedAt)
+	return err
+}
+
+// DeleteAlias removes an alias by its hostname. Idempotent: an alias already
+// gone is a success, same contract as Delete on routes.
+func (r *Registry) DeleteAlias(alias string) error {
+	_, err := r.sql.Exec(`DELETE FROM route_aliases WHERE alias = ?`, alias)
+	return err
+}
+
+// SetAliasDNSStatus stamps an alias's DNS health verdict + check time,
+// narrowly (same rationale as SetDNSStatus on routes: it lands on its own
+// cadence and must not race a concurrent UpsertAlias repoint).
+func (r *Registry) SetAliasDNSStatus(alias, status string, at int64) error {
+	_, err := r.sql.Exec(`UPDATE route_aliases SET dns_status = ?, dns_checked_at = ? WHERE alias = ?`, status, at, alias)
+	return err
+}
+
+// SetAliasCertExpiresAt stamps an alias's cached-cert NotAfter, narrowly.
+// 0 = unknown (same rationale as SetCertExpiresAt on routes).
+func (r *Registry) SetAliasCertExpiresAt(alias string, at int64) error {
+	_, err := r.sql.Exec(`UPDATE route_aliases SET cert_expires_at = ? WHERE alias = ?`, at, alias)
+	return err
+}
+
+// Fingerprint summarizes the routes, fleets, fleet_boxes and route_aliases
+// tables over a fresh connection, for the edge's cheap change poll. It is
+// content-accurate: it hashes the actual VALUES of the reload-relevant
+// columns, not a
 // length-weighted aggregate, so two DIFFERENT values of the SAME length
 // (channel canary/1 -> canary/2, a git short-sha version bump, a rotated
 // sha256 token hash, a failover restamp box-a -> box-b) change the result
@@ -1345,6 +1440,29 @@ FROM fleet_boxes ORDER BY fleet, label`)
 		fmt.Fprintf(h, "%s\x1f%s\x1f%s\x1f%s\x1f%d\x1e", fleet, label, tokenHash, status, rev)
 	}
 	if err := brows.Err(); err != nil {
+		return "", err
+	}
+
+	// route_aliases: only alias/host/account/app decide which hostnames the
+	// edge routes and where. dns_status/dns_checked_at/cert_expires_at are
+	// deliberately excluded here for the same reason the routes SELECT above
+	// omits its own dns_status/cert_expires_at columns — a box-side pass
+	// stamps them on a 5-minute cadence, and hashing a value that moves on
+	// that cadence would force a pointless fleet-wide edge reload every pass.
+	fmt.Fprint(h, "\x1droute_aliases\x1e")
+	arows, err := db.Query(`SELECT alias, host, account, app FROM route_aliases ORDER BY alias`)
+	if err != nil {
+		return "", err
+	}
+	defer arows.Close()
+	for arows.Next() {
+		var alias, host, account, app string
+		if err := arows.Scan(&alias, &host, &account, &app); err != nil {
+			return "", err
+		}
+		fmt.Fprintf(h, "%s\x1f%s\x1f%s\x1f%s\x1e", alias, host, account, app)
+	}
+	if err := arows.Err(); err != nil {
 		return "", err
 	}
 

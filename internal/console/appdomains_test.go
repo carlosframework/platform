@@ -14,7 +14,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/carlosframework/platform/internal/domainclaim"
+	"github.com/carlosframework/platform/internal/domains"
 )
 
 // TestAppDomainAttachHappyPathAliases exercises the default fixture's kass
@@ -31,7 +31,7 @@ func TestAppDomainAttachHappyPathAliases(t *testing.T) {
 	if status != http.StatusSeeOther || loc != fx.path("/apps/kass/settings") {
 		t.Fatalf("attach = %d -> %q, want 303 -> settings:\n%s", status, loc, body)
 	}
-	claim, _, err := domainclaim.Get(context.Background(), fx.rel, host)
+	claim, err := domains.GetClaim(context.Background(), fx.rel, host)
 	if err != nil {
 		t.Fatalf("claim: %v", err)
 	}
@@ -75,10 +75,10 @@ func TestAppDomainAttachLowercasesHost(t *testing.T) {
 	if status != http.StatusSeeOther || loc != fx.path("/apps/kass/settings") {
 		t.Fatalf("attach with a mixed-case host = %d -> %q, want 303 -> settings:\n%s", status, loc, body)
 	}
-	if _, _, err := domainclaim.Get(context.Background(), fx.rel, lower); err != nil {
+	if _, err := domains.GetClaim(context.Background(), fx.rel, lower); err != nil {
 		t.Errorf("claim at the lowercase key: %v, want it there", err)
 	}
-	if _, _, err := domainclaim.Get(context.Background(), fx.rel, mixed); err == nil {
+	if _, err := domains.GetClaim(context.Background(), fx.rel, mixed); err == nil {
 		t.Error("a claim also landed at the mixed-case key — the door did not normalize")
 	}
 }
@@ -141,7 +141,7 @@ func TestAppDomainDetachNeedsMatchingConfirm(t *testing.T) {
 	if status != http.StatusUnprocessableEntity {
 		t.Fatalf("detach with a wrong confirm = %d, want 422:\n%s", status, body)
 	}
-	if _, _, err := domainclaim.Get(context.Background(), fx.rel, host); err != nil {
+	if _, err := domains.GetClaim(context.Background(), fx.rel, host); err != nil {
 		t.Errorf("claim after a refused detach: %v, want it untouched", err)
 	}
 }
@@ -207,7 +207,7 @@ func TestAppDomainDetachIsOwnerOnly(t *testing.T) {
 	if memberBody != strangerBody {
 		t.Fatalf("the two refusals are not byte-identical:\n(member) %q\n(stranger) %q", memberBody, strangerBody)
 	}
-	if _, _, err := domainclaim.Get(context.Background(), fx.rel, host); err != nil {
+	if _, err := domains.GetClaim(context.Background(), fx.rel, host); err != nil {
 		t.Errorf("claim after a member's refused detach: %v, want it untouched", err)
 	}
 }

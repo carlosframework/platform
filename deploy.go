@@ -277,7 +277,7 @@ func staticDeployChannel(chans []apiChannel) (string, error) {
 // future caller ever reaches it with records present.
 //
 // domainList is read BEFORE any attach POST, and its answer is decisive: a
-// host this account already holds is refused with 409 "host unavailable"
+// host this account already holds is refused with 409 "hostname unavailable"
 // (review binding note), so attaching a host domainList already names would
 // turn a repeated `carlos deploy` into a hard failure instead of the
 // idempotent no-op it has to be.
@@ -329,7 +329,7 @@ func attachUnclaimedHost(ctx context.Context, sess *apiSession, acct apiAcct, ap
 	if kind == "static" {
 		attachKind = kind
 	}
-	if _, err := sess.domainAttach(ctx, acct, app, host, attachKind, channel); err != nil {
+	if _, _, err := sess.domainAttach(ctx, acct, app, host, "", attachKind, channel); err != nil {
 		log.Fatalf("deploy: attach %s: %v", host, err)
 	}
 	fmt.Fprintf(stdout, "%s %s (first route: %s, channel %s)\n", colorFor(stdout).ok("attached"), host, attachKind, channel)
@@ -354,10 +354,10 @@ func hostHasInstance(host string, recs []apiInstanceRecord) bool {
 // existing instance already answers it) NOR its already-claimed domains (an
 // earlier deploy's attach, or a manual `carlos domains attach`). Either
 // match means false — a host this account already holds must never be
-// re-posted to attach (it is refused 409 "host unavailable"), which is what
+// re-posted to attach (it is refused 409 "hostname unavailable"), which is
 // keeps a repeated `carlos deploy` idempotent rather than erroring on its
 // own prior success.
-func domainNeedsAttach(host string, recs []apiInstanceRecord, domains []apiDomain) bool {
+func domainNeedsAttach(host string, recs []apiInstanceRecord, domains []apiDomainRecord) bool {
 	if hostHasInstance(host, recs) {
 		return false
 	}
@@ -418,30 +418,30 @@ func isConnectionClassFailure(err error) bool {
 // to fall back to the plain watchVersion timeout report instead of
 // guessing. Two arms, keyed off domainList's own DNS verdict for the host:
 //
-//   - DNS == "pointing": DNS is right, so a connection-class failure means
-//     something else is missing — the certificate, almost always, since
-//     first-route attach mints the record before ACME has had a chance to
-//     run. Says so, and to re-run SHORTLY (this should resolve itself).
-//   - DNS != "pointing" (elsewhere, or never checked) WITH guidance: the
-//     DNS-not-pointing report, the console's own Create: text verbatim.
+//   - DNSStatus == "pointing": DNS is right, so a connection-class failure
+//     means something else is missing — the certificate, almost always,
+//     since first-route attach mints the record before ACME has had a chance
+//     to run. Says so, and to re-run SHORTLY (this should resolve itself).
+//   - DNSStatus != "pointing" (elsewhere, or never checked) WITH guidance:
+//     the DNS-not-pointing report, the console's own Create: text verbatim.
 //
-// A host absent from domains, or present with DNS != "pointing" and no
-// guidance yet (checked, but the console has nothing to say), is
+// A host absent from domains, or present with DNSStatus != "pointing" and
+// no guidance yet (checked, but the console has nothing to say), is
 // deliberately ok=false — a guessed-at guidance line this call cannot back
 // up would be worse than the generic timeout report already in hand.
-func dnsGuidanceMessage(domains []apiDomain, host, app string, acct apiAcct) (msg string, ok bool) {
+func dnsGuidanceMessage(domains []apiDomainRecord, host, app string, acct apiAcct) (msg string, ok bool) {
 	for _, d := range domains {
 		if d.Host != host {
 			continue
 		}
 		switch {
-		case d.DNS == "pointing":
+		case d.DNSStatus == "pointing":
 			return fmt.Sprintf("DNS for %s is pointing here, but the certificate is not issued yet. "+
-				"Watch with 'carlos domains -app %s -account %s'; re-run this deploy shortly — the shipped release is already promoted.",
+				"Watch with 'carlos domains list -app %s -account %s'; re-run this deploy shortly — the shipped release is already promoted.",
 				host, app, acct.Seg), true
-		case d.DNS != "pointing" && d.Guidance != "":
+		case d.DNSStatus != "pointing" && d.Guidance != "":
 			return fmt.Sprintf("DNS for %s is not pointing at this deployment yet. Create: %s. "+
-				"Watch with 'carlos domains -app %s -account %s'; re-run this deploy any time — the shipped release is already promoted.",
+				"Watch with 'carlos domains list -app %s -account %s'; re-run this deploy any time — the shipped release is already promoted.",
 				host, d.Guidance, app, acct.Seg), true
 		default:
 			return "", false

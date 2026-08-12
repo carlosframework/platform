@@ -1,0 +1,388 @@
+// The CLI's extra-hostname API (#151): the verbs that attach a customer's
+// own hostname to an app's route, as a data write in the deployment bucket,
+// so an app holding no AWS credentials and no box access can offer
+// custom-domain hosting to ITS customers in one call. The claim it writes is
+// the whole authorization; the agent's domains pass turns it into an alias
+// row, on the box that actually owns the route.
+//
+// The gate is the instance family's, verbatim (instanceGate, apiinstances.go):
+// the SAME two bearer shapes reach it — a member's user token, or an APP
+// token bound to one account and one app at mint time — and every refusal
+// before that proof is the same byte-identical 404. That reuse is deliberate:
+// titogo's router calls this door with its CARLOS_INSTANCE_TOKEN, the very
+// credential it already holds for instances, and a second hand-rolled gate
+// here would be a second place for the ordering (principal, budget,
+// readiness) to drift.
+//
+// Two neutralities this file exists to keep:
+//   - a hostname another account holds answers 409 "hostname unavailable" and
+//     NOTHING else — not who holds it, not which account, not whether the
+//     holder is in this deployment at all;
+//   - detach is quiet in both directions — an unknown hostname and another
+//     owner's hostname answer with the identical 200 body, so detach is not a
+//     way to ask "does anyone own this?".
+//
+// Spec: docs/superpowers/specs/2026-08-12-route-extra-hostnames-design.md §5.
+package console
+
+import (
+	"context"
+	"errors"
+	"log"
+	"net/http"
+	"net/url"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/carlosframework/platform/internal/domains"
+	"github.com/carlosframework/platform/internal/provision"
+	"github.com/carlosframework/platform/internal/release"
+	"github.com/carlosframework/platform/internal/status"
+)
+
+// deniedDomains is the deny list every attach is checked against: the
+// operator's own CONSOLE_DENY_DOMAINS entries, plus the three names this
+// console can derive without being told (spec §5: "all derived from
+// console/deployment config, not hardcoded").
+//
+// The derived three are not optional and not the operator's to forget:
+//
+//   - the ORIGIN host is the console itself — an alias there would point the
+//     door's own hostname at a tenant's route;
+//   - the APPS DOMAIN is the whole platform apex namespace
+//     (<app>.<sqid>.<apps-domain>): every app's public URL lives under it,
+//     and a claim there would be one tenant claiming another tenant's
+//     address — the sibling-apex hazard handleAPIInstanceCreate refuses
+//     within an account, refused here across the deployment. Hosts under the
+//     apps domain are what `carlos instances` exists for; this door is for
+//     hostnames the caller's own DNS controls;
+//   - the REDIRECT HOSTS are retired console origins (CONSOLE_REDIRECT_HOSTS
+//     — tito's carlos.tito.io), which this console still answers on and
+//     301s to Origin. They are guaranteed distinct from the origin host
+//     (NewServer refuses a self-redirect), so nothing else in this list
+//     covers them, and a tenant claiming one would be claiming a console
+//     address that operators, bookmarks and old CLI credentials still reach.
+//     Route-wins ordering on a box is not the answer: it is per-box, and
+//     stops being protection the moment a second box materializes the alias.
+//
+// Derived per call rather than cached at boot — one url.Parse and a short
+// copy on a door that then does bucket I/O — so it stays honest for an
+// embedder (or a test) that sets any of these after NewServer. The redirect
+// entries go through the same normalizeHost ServeHTTP's retired-host check
+// uses, so the two readings of CONSOLE_REDIRECT_HOSTS cannot disagree.
+func (s *Server) deniedDomains() []string {
+	deny := make([]string, 0, len(s.cfg.DenyDomains)+len(s.cfg.RedirectHosts)+2)
+	deny = append(deny, s.cfg.DenyDomains...)
+	if u, err := url.Parse(s.cfg.Origin); err == nil {
+		if h := strings.ToLower(u.Hostname()); h != "" {
+			deny = append(deny, h)
+		}
+	}
+	if d := strings.ToLower(strings.TrimSpace(s.cfg.AppsDomain)); d != "" {
+		deny = append(deny, d)
+	}
+	for _, h := range s.cfg.RedirectHosts {
+		if h = normalizeHost(h); h != "" {
+			deny = append(deny, h)
+		}
+	}
+	return deny
+}
+
+// resolveAliasRoute decides which of the app's routes a claim points at.
+// ok=false means a response has already been written.
+//
+// An EXPLICIT route is shape-checked and then accepted as given. The door
+// deliberately does not verify that the route exists: instance records are
+// only one way a route comes to be, and an operator-minted route (tito's
+// go.tito.io, every route on a self-hosted box) has no record at all —
+// refusing those here would make the feature unusable for exactly the
+// deployment that asked for it. The authoritative check is on the box, at
+// reconcile: a claim naming a route that box does not own materializes
+// nothing (spec §3), so a wrong route is inert rather than dangerous.
+//
+// An OMITTED route is defaulted only when there is exactly one thing it could
+// mean — the app's single instance record. Zero or several is refused, naming
+// the flag that resolves it: guessing an app's primary route out of a set
+// would attach a customer's hostname to whichever one sorted first.
+func (s *Server) resolveAliasRoute(ctx context.Context, w http.ResponseWriter, acct *Account, app, want string) (string, bool) {
+	if route := strings.ToLower(strings.TrimSpace(want)); route != "" {
+		if !provision.ValidHostShape(route) {
+			jsonError(w, http.StatusBadRequest, "invalid route hostname")
+			return "", false
+		}
+		return route, true
+	}
+	recs, _, err := provision.ListRecords(ctx, s.cfg.Releases, acct.Sqid, app, instanceListMax)
+	if err != nil {
+		log.Printf("console: api domains route default %s/%s: %v", acct.Sqid, app, err)
+		jsonError(w, http.StatusBadGateway, "could not read this app's instances")
+		return "", false
+	}
+	if len(recs) == 1 {
+		return recs[0].Host, true
+	}
+	if len(recs) == 0 {
+		jsonError(w, http.StatusBadRequest,
+			"specify -route: the app has no instance records to default to — name the route hostname to attach to")
+		return "", false
+	}
+	jsonError(w, http.StatusBadRequest,
+		"specify -route: the app has "+strconv.Itoa(len(recs))+" instances")
+	return "", false
+}
+
+// handleAPIDomainAttach is the point of the feature: one claim written to the
+// bucket, in the spec's refusal order — gate, body, hostname, deny list,
+// route, write. Idempotent by design (the titogo contract): re-attaching a
+// hostname this app already holds is 200 with created false, converging the
+// route if it moved, and a hostname anyone ELSE holds is the neutral 409.
+//
+// The optional kind/channel body fields are `carlos deploy`'s first-route
+// extras (#82): kind "static" means "this hostname should BECOME the app's
+// primary route if it has none" — when the app holds no ready route, the
+// route-defaulting below (which needs an instance record a static app never
+// has) is short-circuited and the attach runs through the shared
+// attachDomain core instead, writing the claim AND a declared static
+// provision record the reconciler materializes as the app's first route.
+// An app that already has a ready route falls through to the plain alias
+// path, kind or no kind. route and kind together are refused: an alias
+// target and a first-route mint are two different instructions.
+func (s *Server) handleAPIDomainAttach(w http.ResponseWriter, r *http.Request) {
+	principal, acct, app, ok := s.instanceGate(w, r)
+	if !ok {
+		return
+	}
+	var in struct {
+		Host    string `json:"host"`
+		Route   string `json:"route"`
+		Kind    string `json:"kind"`
+		Channel string `json:"channel"`
+	}
+	if !readJSON(w, r, &in) {
+		return
+	}
+	// Path-traversal defence stated as such: this hostname becomes a bucket
+	// key segment (domains/<host>.json) and, on the box, a registry alias row
+	// and a certificate name. Nothing below runs until it is a well-formed,
+	// lowercased, dot-bearing hostname.
+	host, ok := domains.NormalizeAliasHost(in.Host)
+	if !ok {
+		jsonError(w, http.StatusBadRequest,
+			"invalid hostname — attach a full hostname like tickets.example.com")
+		return
+	}
+	if domains.HostDenied(host, s.deniedDomains()) {
+		jsonError(w, http.StatusBadRequest, "that hostname is platform-managed")
+		return
+	}
+	if in.Kind != "" && in.Route != "" {
+		jsonError(w, http.StatusBadRequest,
+			"route and kind are two different instructions — name a route to alias, or a kind to mint, not both")
+		return
+	}
+	if in.Kind != "" && in.Kind != "static" {
+		jsonError(w, http.StatusBadRequest, "kind must be \"static\"")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), instanceStoreTimeout)
+	defer cancel()
+	if in.Kind == "static" {
+		ready, _, err := s.readyRouteHost(acct.Sqid, app, host)
+		if err != nil {
+			log.Printf("console: api domains attach %s/%s %s: registry: %v", acct.Sqid, app, host, err)
+			jsonError(w, http.StatusBadGateway, "could not read this deployment's routes — try again")
+			return
+		}
+		if ready == "" {
+			res, ref := s.attachDomain(ctx, acct, app, host, in.Kind, in.Channel, principal)
+			if ref != nil {
+				jsonError(w, ref.Status, ref.Msg)
+				return
+			}
+			// The host IS the route on this branch — the record just
+			// declared makes it the app's primary. Reported as such, so a
+			// caller that reads route back learns where the hostname lands.
+			writeJSON(w, http.StatusOK, map[string]any{"host": host, "route": host, "created": res.Created})
+			return
+		}
+		// A ready route exists, so "static" has nothing to mint — the attach
+		// is an ordinary alias, resolved on the standard path below.
+	}
+	route, ok := s.resolveAliasRoute(ctx, w, acct, app, in.Route)
+	if !ok {
+		return
+	}
+	created, changed, err := domains.AttachClaim(ctx, s.cfg.Releases, domains.Claim{
+		Host: host, Account: acct.Sqid, App: app, Route: route,
+		// UTC, like every other timestamp written to the bucket: these claims
+		// are read on boxes in other regions.
+		CreatedAt: time.Now().UTC().Format(time.RFC3339), CreatedBy: principal,
+	})
+	if errors.Is(err, domains.ErrHostUnavailable) {
+		// Exactly these bytes, whoever holds it: naming the holder — or even
+		// distinguishing "held by another app of yours" from "held by a
+		// stranger" — would make this door a hostname-ownership oracle.
+		jsonError(w, http.StatusConflict, "hostname unavailable")
+		return
+	} else if err != nil {
+		log.Printf("console: api domains attach %s/%s %s: %v", acct.Sqid, app, host, err)
+		jsonError(w, http.StatusBadGateway, "could not attach the hostname — try again")
+		return
+	}
+	// Only an actual WRITE audits and announces (spec §5), the same rule
+	// detach observes below. `created` is the caller's answer; `changed` is
+	// this one, and they differ on the converge — a re-attach that repointed
+	// the route created nothing but must reach the fleet. The no-op case is
+	// not hypothetical: titogo's router re-attaches every hostname on each
+	// reload pass, so a bump per call would keep every box converging onto
+	// nothing and an audit row per call would bury the tenant's log.
+	if changed {
+		s.audit(acct, app, principal, "domain-attach", "attached hostname "+host+" -> "+route+" (cli)")
+		// The claim is what a box's domains pass mints an alias row from, so
+		// this is a box-consumed write (carlos-deploy §3): announce it, and
+		// the hostname is serving seconds after the call instead of on the
+		// hour. Strictly after the write and the audit — a serial that moved
+		// for a write that failed would send every box looking for nothing.
+		s.bumpSerial(ctx)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"host": host, "route": route, "created": created})
+}
+
+// handleAPIDomainDetach releases a hostname. Always 200, whatever was there:
+// `removed` reports whether this call is what removed it, and the three ways
+// of removing nothing — already gone, never claimed, claimed by someone else
+// — are indistinguishable on the wire (DetachClaim's own neutrality, spec
+// §5). Only an EFFECTIVE removal audits and bumps the serial: a no-op changed
+// nothing for a box to converge onto, and an audit row per probe would let a
+// prober write to someone else's account log.
+func (s *Server) handleAPIDomainDetach(w http.ResponseWriter, r *http.Request) {
+	principal, acct, app, ok := s.instanceGate(w, r)
+	if !ok {
+		return
+	}
+	// Shape-checked before the key builder, not after: a {host} segment
+	// arrives percent-decoded, so "..%2f..%2finstances.json" reaches this
+	// handler as a path with separators in it, and ClaimKey would happily
+	// join it. There is no path through this handler on which an
+	// unnormalized host reaches the store.
+	host, ok := domains.NormalizeAliasHost(r.PathValue("host"))
+	if !ok {
+		jsonError(w, http.StatusBadRequest, "invalid hostname")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), instanceStoreTimeout)
+	defer cancel()
+	removed, err := domains.DetachClaim(ctx, s.cfg.Releases, host, acct.Sqid, app)
+	if err != nil {
+		log.Printf("console: api domains detach %s/%s %s: %v", acct.Sqid, app, host, err)
+		jsonError(w, http.StatusBadGateway, "could not detach the hostname — try again")
+		return
+	}
+	if removed {
+		s.audit(acct, app, principal, "domain-detach", "detached hostname "+host+" (cli)")
+		// Taking a hostname down is the direction people want FAST.
+		s.bumpSerial(ctx)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"host": host, "removed": removed})
+}
+
+// domainListItem is one row of the list answer — the claim's desired state
+// (host, route) joined with what the fleet actually reports for it. Status is
+// "live" or "pending" and never absent; the two reading columns omit when
+// unstamped, the same unknown-stays-absent convention status.AliasReading
+// itself uses. Guidance is the point-your-DNS-here instruction, present
+// exactly when DNSStatus is anything but "pointing" — the same words and
+// the same condition as the console Settings page (domainGuidance, view.go),
+// so `carlos deploy`'s DNS-guidance exit and the page a member opens next
+// can never tell them two different stories. Additive: a client that
+// predates it simply never decodes it.
+type domainListItem struct {
+	Host          string `json:"host"`
+	Route         string `json:"route"`
+	Status        string `json:"status"`
+	DNSStatus     string `json:"dns_status,omitempty"`
+	CertExpiresAt int64  `json:"cert_expires_at,omitempty"`
+	Guidance      string `json:"guidance,omitempty"`
+}
+
+// handleAPIDomainList answers `carlos domains list`: this app's claims, each
+// joined to the box readings sweep so the command alone verifies its own
+// result (the no-infra rule) — DNS status and cert expiry as the box stamped
+// them, or "pending" for a claim no live box has materialized yet.
+func (s *Server) handleAPIDomainList(w http.ResponseWriter, r *http.Request) {
+	_, acct, app, ok := s.instanceGate(w, r)
+	if !ok {
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), instanceStoreTimeout)
+	defer cancel()
+	// Claims are keyed globally (domains/<host>.json — the key IS the
+	// cross-account uniqueness gate), so the tenant boundary is this filter
+	// and nothing else: every row that reaches the answer matched BOTH this
+	// account's sqid and this app.
+	claims, err := domains.ListClaims(ctx, s.cfg.Releases)
+	if err != nil {
+		log.Printf("console: api domains list %s/%s: %v", acct.Sqid, app, err)
+		jsonError(w, http.StatusBadGateway, "could not list the hostnames")
+		return
+	}
+	readings := aliasReadings(ctx, s.cfg.Releases, time.Now())
+	out := make([]domainListItem, 0, len(claims))
+	for _, c := range claims {
+		if c.Account != acct.Sqid || c.App != app {
+			continue
+		}
+		item := domainListItem{Host: c.Host, Route: c.Route, Status: "pending"}
+		if reading, ok := readings[c.Host]; ok {
+			item.Status = "live"
+			item.DNSStatus = reading.DNSStatus
+			item.CertExpiresAt = reading.CertExpiresAt
+		}
+		if item.DNSStatus != "pointing" {
+			item.Guidance = domainGuidance(c.Host, s.cfg.EdgeIPs)
+		}
+		out = append(out, item)
+	}
+	// Host-sorted, because the Store.List contract does not promise an order
+	// and a terminal listing that shuffles between calls reads as churn.
+	sort.Slice(out, func(i, j int) bool { return out[i].Host < out[j].Host })
+	writeJSON(w, http.StatusOK, map[string]any{"domains": out})
+}
+
+// aliasReadings builds a hostname -> reading map from every NON-STALE box's
+// own private Metrics.Aliases (status/boxes/*.json), through status.LoadBoxes
+// — the same loader and the same staleness rule stagedVersions uses
+// (apiinstances.go), for the same reason: a box that stopped reporting is
+// EXCLUDED entirely rather than contributing its last-known reading, so a
+// hostname whose only box went dark reads "pending" instead of going on
+// claiming a cert expiry nobody has checked in a week. now is passed in, not
+// read internally, so one request votes on staleness with one clock.
+//
+// Best-effort throughout: a store that cannot be listed degrades to "nothing
+// known" — every claim then lists as pending — rather than failing the call.
+// This join is observability on top of the listing, never load-bearing for
+// it. A nil store is not reachable here (instanceGate's 503 comes first), but
+// the check is kept for any future caller.
+func aliasReadings(ctx context.Context, s release.Store, now time.Time) map[string]status.AliasReading {
+	if s == nil {
+		return nil
+	}
+	boxes, err := status.LoadBoxes(ctx, s)
+	if err != nil {
+		log.Printf("console: api domains: could not load status boxes for hostname readings: %v", err)
+		return nil
+	}
+	readings := map[string]status.AliasReading{}
+	for _, b := range boxes {
+		if b.Metrics == nil || status.BoxStale(b, now, status.SnapshotPeriod) {
+			continue
+		}
+		for host, reading := range b.Metrics.Aliases {
+			readings[host] = reading
+		}
+	}
+	return readings
+}

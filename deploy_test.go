@@ -483,9 +483,10 @@ func TestWatchVersionTimeoutCarriesWakeReasonAndLogsHint(t *testing.T) {
 // already shipped.
 
 // TestAPISessionDomainListAndAttachWireShape pins the wire shape the
-// console door (Task 8) has to answer: GET .../domains for the list, POST
-// .../domains/{host} with a {"kind","channel"} body for attach, decoding a
-// 201 into an apiDomain.
+// console door (apidomains.go, #151's contract) answers: GET .../domains
+// for the list (rows carry dns_status/guidance), POST .../domains with a
+// {"host","kind","channel"} body for attach, decoding a 200 into
+// (created, resolvedRoute).
 func TestAPISessionDomainListAndAttachWireShape(t *testing.T) {
 	var gotListPath string
 	var gotAttachPath, gotAttachMethod, gotAttachBody string
@@ -494,14 +495,13 @@ func TestAPISessionDomainListAndAttachWireShape(t *testing.T) {
 		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/domains"):
 			gotListPath = r.URL.RequestURI()
 			json.NewEncoder(w).Encode(map[string]any{
-				"domains": []map[string]string{{"host": "existing.example.test", "route": "static", "dns": "pointing"}},
+				"domains": []map[string]string{{"host": "existing.example.test", "route": "static", "status": "live", "dns_status": "pointing"}},
 			})
-		case r.Method == http.MethodPost && strings.Contains(r.URL.Path, "/domains/"):
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/domains"):
 			gotAttachPath, gotAttachMethod = r.URL.RequestURI(), r.Method
 			b, _ := io.ReadAll(r.Body)
 			gotAttachBody = string(b)
-			w.WriteHeader(http.StatusCreated)
-			json.NewEncoder(w).Encode(map[string]string{"host": "fresh.example.test", "route": "", "dns": ""})
+			json.NewEncoder(w).Encode(map[string]any{"host": "fresh.example.test", "route": "fresh.example.test", "created": true})
 		default:
 			http.NotFound(w, r)
 		}
@@ -516,32 +516,36 @@ func TestAPISessionDomainListAndAttachWireShape(t *testing.T) {
 	if gotListPath != "/api/cli/apps/ops/sitely/domains" {
 		t.Fatalf("list path = %s", gotListPath)
 	}
-	if len(domains) != 1 || domains[0].Host != "existing.example.test" || domains[0].DNS != "pointing" {
+	if len(domains) != 1 || domains[0].Host != "existing.example.test" || domains[0].DNSStatus != "pointing" {
 		t.Fatalf("domains = %+v", domains)
 	}
 
-	got, err := sess.domainAttach(context.Background(), apiAcct{Seg: "ops"}, "sitely",
-		"fresh.example.test", "static", "canary/live")
+	created, resolvedRoute, err := sess.domainAttach(context.Background(), apiAcct{Seg: "ops"}, "sitely",
+		"fresh.example.test", "", "static", "canary/live")
 	if err != nil {
 		t.Fatalf("domainAttach: %v", err)
 	}
 	if gotAttachMethod != http.MethodPost {
 		t.Fatalf("method = %s, want POST", gotAttachMethod)
 	}
-	if gotAttachPath != "/api/cli/apps/ops/sitely/domains/fresh.example.test" {
+	if gotAttachPath != "/api/cli/apps/ops/sitely/domains" {
 		t.Fatalf("path = %s", gotAttachPath)
 	}
-	if !strings.Contains(gotAttachBody, `"kind":"static"`) || !strings.Contains(gotAttachBody, `"channel":"canary/live"`) {
-		t.Fatalf("body = %s, want kind+channel", gotAttachBody)
+	if !strings.Contains(gotAttachBody, `"host":"fresh.example.test"`) ||
+		!strings.Contains(gotAttachBody, `"kind":"static"`) || !strings.Contains(gotAttachBody, `"channel":"canary/live"`) {
+		t.Fatalf("body = %s, want host+kind+channel", gotAttachBody)
 	}
-	if got.Host != "fresh.example.test" {
-		t.Fatalf("attach result = %+v", got)
+	if strings.Contains(gotAttachBody, `"route"`) {
+		t.Fatalf("body = %s, empty route must be omitted", gotAttachBody)
+	}
+	if !created || resolvedRoute != "fresh.example.test" {
+		t.Fatalf("attach result = created %v route %q", created, resolvedRoute)
 	}
 }
 
 // TestAPISessionDomainAttachRefusalSurfacesVerbatim pins the two refusal
-// shapes the wire contract names: 409 "host unavailable" (a host already
-// held — the binding note deploy's own gate exists to avoid ever
+// shapes the wire contract names: 409 "hostname unavailable" (a host
+// already held — the binding note deploy's own gate exists to avoid ever
 // triggering) and a 422 policy refusal. Both must reach the caller in the
 // console's own words, via apiErrorFromBody, never rewritten.
 func TestAPISessionDomainAttachRefusalSurfacesVerbatim(t *testing.T) {
@@ -549,15 +553,15 @@ func TestAPISessionDomainAttachRefusalSurfacesVerbatim(t *testing.T) {
 		status int
 		msg    string
 	}{
-		{http.StatusConflict, "host unavailable"},
+		{http.StatusConflict, "hostname unavailable"},
 		{http.StatusUnprocessableEntity, "not a usable hostname"},
 	} {
 		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(tc.status)
 			json.NewEncoder(w).Encode(map[string]string{"error": tc.msg})
 		}))
-		_, err := newTestSession(ts.URL).domainAttach(context.Background(), apiAcct{Seg: "ops"}, "sitely",
-			"x.test", "static", "canary/live")
+		_, _, err := newTestSession(ts.URL).domainAttach(context.Background(), apiAcct{Seg: "ops"}, "sitely",
+			"x.test", "", "static", "canary/live")
 		ts.Close()
 		if err == nil || !strings.Contains(err.Error(), tc.msg) {
 			t.Fatalf("status %d: err = %v, want %q verbatim", tc.status, err, tc.msg)
@@ -570,7 +574,7 @@ func TestAPISessionDomainAttachRefusalSurfacesVerbatim(t *testing.T) {
 // domainList, must never be attached again.
 func TestDomainNeedsAttach(t *testing.T) {
 	recs := []apiInstanceRecord{{Host: "has-instance.test"}}
-	domains := []apiDomain{{Host: "already-claimed.test"}}
+	domains := []apiDomainRecord{{Host: "already-claimed.test"}}
 	cases := []struct {
 		host string
 		want bool
@@ -629,7 +633,7 @@ func newDeployFakeConsole(t *testing.T, shipVersion string) *deployFakeConsole {
 		}
 		json.NewEncoder(w).Encode(map[string]any{"domains": domains})
 	})
-	mux.HandleFunc("POST /api/cli/apps/{account}/{app}/domains/{host}", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("POST /api/cli/apps/{account}/{app}/domains", func(w http.ResponseWriter, r *http.Request) {
 		fc.record(r)
 		fc.mu.Lock()
 		status, errMsg := fc.attachStatus, fc.attachErrMsg
@@ -639,8 +643,11 @@ func newDeployFakeConsole(t *testing.T, shipVersion string) *deployFakeConsole {
 			json.NewEncoder(w).Encode(map[string]string{"error": errMsg})
 			return
 		}
-		w.WriteHeader(http.StatusCreated)
-		json.NewEncoder(w).Encode(map[string]string{"host": r.PathValue("host"), "route": "", "dns": ""})
+		var in struct {
+			Host string `json:"host"`
+		}
+		json.NewDecoder(r.Body).Decode(&in)
+		json.NewEncoder(w).Encode(map[string]any{"host": in.Host, "route": in.Host, "created": true})
 	})
 	mux.HandleFunc("POST /api/cli/apps/{account}/{app}/releases", func(w http.ResponseWriter, r *http.Request) {
 		fc.record(r)
@@ -752,7 +759,7 @@ func TestDeployAutoAttachesUnclaimedStaticHost(t *testing.T) {
 		"-channel", channel, "-host", host, "-timeout", "5s", siteDir})
 	out := buf.String()
 
-	attachIdx := fc.callIndex("POST /api/cli/apps/ops/sitely/domains/" + host)
+	attachIdx := fc.callIndex("POST /api/cli/apps/ops/sitely/domains")
 	if attachIdx < 0 {
 		t.Fatalf("attach was never POSTed: %v", fc.calls)
 	}
@@ -766,7 +773,7 @@ func TestDeployAutoAttachesUnclaimedStaticHost(t *testing.T) {
 	// --- re-run: domainList now names the host, as the console would once
 	// the first attach landed. The second deploy must NOT re-POST attach. --
 	fc.mu.Lock()
-	fc.domains = []map[string]string{{"host": host, "route": "static", "dns": "pointing"}}
+	fc.domains = []map[string]string{{"host": host, "route": "static", "dns_status": "pointing"}}
 	fc.calls = nil
 	fc.shipVersion = "sha0002"
 	fc.mu.Unlock()
@@ -776,7 +783,7 @@ func TestDeployAutoAttachesUnclaimedStaticHost(t *testing.T) {
 	runDeploy([]string{"-app", app, "-account", "ops", "-kind", "static", "-version", "sha0002",
 		"-channel", channel, "-host", host, "-timeout", "5s", siteDir})
 	out = buf.String()
-	if idx := fc.callIndex("POST /api/cli/apps/ops/sitely/domains/" + host); idx >= 0 {
+	if idx := fc.callIndex("POST /api/cli/apps/ops/sitely/domains"); idx >= 0 {
 		t.Fatalf("a host already in domainList must not trigger an attach POST: %v", fc.calls)
 	}
 	if strings.Contains(out, "attached "+host) {
@@ -817,7 +824,7 @@ func TestDeployExitsHonestlyWhenDNSIsNotPointingYet(t *testing.T) {
 		guide   = "create a CNAME 127.0.0.1 -> sitely.oncarlos.test"
 	)
 	fc := newDeployFakeConsole(t, version)
-	fc.setDomains([]map[string]string{{"host": host, "route": "", "dns": "elsewhere", "guidance": guide}})
+	fc.setDomains([]map[string]string{{"host": host, "route": "", "dns_status": "elsewhere", "guidance": guide}})
 
 	credPath := filepath.Join(t.TempDir(), "credentials")
 	t.Setenv("CARLOS_CREDENTIALS", credPath)
@@ -853,11 +860,11 @@ func TestDeployExitsHonestlyWhenDNSIsNotPointingYet(t *testing.T) {
 		t.Fatalf("DNS-not-pointing deploy exited 0:\n%s", out)
 	}
 	want := "DNS for " + host + " is not pointing at this deployment yet. Create: " + guide +
-		". Watch with 'carlos domains -app " + app + " -account ops'; re-run this deploy any time — the shipped release is already promoted."
+		". Watch with 'carlos domains list -app " + app + " -account ops'; re-run this deploy any time — the shipped release is already promoted."
 	if !strings.Contains(string(out), want) {
 		t.Fatalf("exit text = %q, want it to contain %q", out, want)
 	}
-	if idx := fc.callIndex("POST /api/cli/apps/ops/sitely/domains/" + host); idx >= 0 {
+	if idx := fc.callIndex("POST /api/cli/apps/ops/sitely/domains"); idx >= 0 {
 		t.Fatalf("host already in domainList must not have triggered an attach POST: %v", fc.calls)
 	}
 }
@@ -867,12 +874,12 @@ func TestDeployExitsHonestlyWhenDNSIsNotPointingYet(t *testing.T) {
 // connection-class failure means something else (the certificate, almost
 // always) is what's still missing, and printing an empty "Create: ." would
 // be a lie by omission. Both arms are driven through a real domainList call
-// against a fake console (not hand-built apiDomain values), so the test
+// against a fake console (not hand-built apiDomainRecord values), so the test
 // also proves the DNS/Guidance fields survive the wire round trip into the
 // message. A third case pins the fall-through: no DNS verdict and no
 // guidance yet must defer to the generic timeout report rather than guess.
 func TestDeployDNSGuidanceMessageBothArms(t *testing.T) {
-	fakeDomainsServer := func(t *testing.T, domain map[string]string) []apiDomain {
+	fakeDomainsServer := func(t *testing.T, domain map[string]string) []apiDomainRecord {
 		t.Helper()
 		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			json.NewEncoder(w).Encode(map[string]any{"domains": []map[string]string{domain}})
@@ -889,7 +896,7 @@ func TestDeployDNSGuidanceMessageBothArms(t *testing.T) {
 	// certificate isn't issued yet — never "DNS is not pointing" (that
 	// would be false), and never an empty "Create: ." (pointing carries no
 	// guidance at all).
-	domains := fakeDomainsServer(t, map[string]string{"host": "x.test", "dns": "pointing"})
+	domains := fakeDomainsServer(t, map[string]string{"host": "x.test", "dns_status": "pointing"})
 	msg, ok := dnsGuidanceMessage(domains, "x.test", "sitely", apiAcct{Seg: "ops"})
 	if !ok {
 		t.Fatal("pointing arm: want ok")
@@ -897,7 +904,7 @@ func TestDeployDNSGuidanceMessageBothArms(t *testing.T) {
 	for _, want := range []string{
 		"DNS for x.test is pointing here, but the certificate is not issued yet",
 		"re-run this deploy shortly",
-		"carlos domains -app sitely -account ops",
+		"carlos domains list -app sitely -account ops",
 	} {
 		if !strings.Contains(msg, want) {
 			t.Fatalf("pointing-arm message = %q, missing %q", msg, want)
@@ -908,7 +915,7 @@ func TestDeployDNSGuidanceMessageBothArms(t *testing.T) {
 	}
 
 	// Arm 2: DNS is elsewhere, with real guidance — the original report.
-	domains = fakeDomainsServer(t, map[string]string{"host": "x.test", "dns": "elsewhere", "guidance": "create a CNAME"})
+	domains = fakeDomainsServer(t, map[string]string{"host": "x.test", "dns_status": "elsewhere", "guidance": "create a CNAME"})
 	msg, ok = dnsGuidanceMessage(domains, "x.test", "sitely", apiAcct{Seg: "ops"})
 	if !ok {
 		t.Fatal("not-pointing arm: want ok")
@@ -916,7 +923,7 @@ func TestDeployDNSGuidanceMessageBothArms(t *testing.T) {
 	for _, want := range []string{
 		"DNS for x.test is not pointing at this deployment yet. Create: create a CNAME",
 		"re-run this deploy any time",
-		"carlos domains -app sitely -account ops",
+		"carlos domains list -app sitely -account ops",
 	} {
 		if !strings.Contains(msg, want) {
 			t.Fatalf("not-pointing-arm message = %q, missing %q", msg, want)
@@ -987,7 +994,7 @@ func TestDeployAutoAttachStandsDownWhenOldConsoleHasNoDomainsDoor(t *testing.T) 
 	if !strings.Contains(out, "no domains door") || !strings.Contains(out, host) {
 		t.Fatalf("stdout missing the no-domains-door note naming %s:\n%s", host, out)
 	}
-	if idx := fc.callIndex("POST /api/cli/apps/ops/sitely/domains/" + host); idx >= 0 {
+	if idx := fc.callIndex("POST /api/cli/apps/ops/sitely/domains"); idx >= 0 {
 		t.Fatalf("no domains door — attach must never have been attempted: %v", fc.calls)
 	}
 	if idx := fc.callIndex("POST /api/cli/apps/ops/sitely/releases"); idx < 0 {
@@ -1044,7 +1051,7 @@ func TestDeployAutoAttachDegradesOnDomainsListServerError(t *testing.T) {
 	if !strings.Contains(out, "could not check custom domains") || !strings.Contains(out, host) {
 		t.Fatalf("stdout missing the degrade warning naming %s:\n%s", host, out)
 	}
-	if idx := fc.callIndex("POST /api/cli/apps/ops/sitely/domains/" + host); idx >= 0 {
+	if idx := fc.callIndex("POST /api/cli/apps/ops/sitely/domains"); idx >= 0 {
 		t.Fatalf("a domainList 500 must not be treated as an unclaimed host — attach must never be attempted: %v", fc.calls)
 	}
 	if idx := fc.callIndex("POST /api/cli/apps/ops/sitely/releases"); idx < 0 {
