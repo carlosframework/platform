@@ -140,7 +140,7 @@ Expected: FAIL — package does not exist / functions undefined.
 // domains/<host>.json — the create-only record whose successful create IS
 // the fleet-wide uniqueness check for an attached hostname (first writer
 // wins; a lost create surfaces release.ErrCASConflict and the door answers
-// "host unavailable" without naming the holder).
+// "hostname unavailable" without naming the holder).
 //
 // INTERIM (#82/#151 cross-session agreement, 2026-08-12): #151's branch
 // (worktree-route-hostnames) owns the canonical claim writer; this package
@@ -318,7 +318,7 @@ Expected: FAIL — `attachHostRefusal` undefined.
 //     domain is refused before any claim is written.
 // First-writer-wins is NOT here: the claim's create-only write is the
 // entire uniqueness check, and its refusal is the door's neutral
-// "host unavailable".
+// "hostname unavailable".
 package console
 
 import (
@@ -409,7 +409,7 @@ Behavior contract (from spec §3–§4), which the tests below pin:
    If CreateRecord fails after the claim landed, best-effort
    `domainclaim.Delete` then return 500.
 4. `domainclaim.Create` losing the race (`errors.Is(err, release.ErrCASConflict)`)
-   → 409 with exactly `"host unavailable"` — including when the caller's
+   → 409 with exactly `"hostname unavailable"` — including when the caller's
    own account holds it (no owner leak; GET is where you see your own).
 5. Success: `s.audit(acct, app, principal, "domain-attach", ...)` +
    `s.bumpSerial(ctx)` inside the core (both doors get it for free);
@@ -434,7 +434,7 @@ func TestAttachAliasWhenAppHasReadyRoute(t *testing.T)     // registry fixture w
 func TestAttachFirstRouteWritesClaimThenRecord(t *testing.T) // no routes, one shipped channel → claim with empty Route AND a parseable provision.Record at RecordKey(sqid, app, host) with Kind static + that channel
 func TestAttachAmbiguousChannelRefusesNamingAll(t *testing.T) // two channels, no channelFlag → 422, msg contains both names, NO claim written
 func TestAttachProxiedKindWithoutRouteRefused(t *testing.T)  // kindFlag "instance", no routes → 422, no claim
-func TestAttachHeldHostIsNeutral409(t *testing.T)            // pre-created claim by another account → 409, msg exactly "host unavailable"
+func TestAttachHeldHostIsNeutral409(t *testing.T)            // pre-created claim by another account → 409, msg exactly "hostname unavailable"
 func TestAttachPlatformSpaceRefused(t *testing.T)            // host under cfg.AppsDomain → 422, no claim
 func TestDetachFirstRouteDeletesRecordThenClaim(t *testing.T)
 func TestDetachForeignClaimIs404(t *testing.T)               // claim held by another account+app → 404 refusal
@@ -621,7 +621,7 @@ func (s *apiSession) domainAttach(ctx context.Context, a apiAcct, app, host, kin
 Wire contract (agreed with #151; the server half arrives in Task 8):
 `POST /api/cli/apps/{account}/{app}/domains/{host}` body
 `{"kind":"static","channel":"canary/live"}` (both optional) → 201 with an
-`apiDomain`; 409 body contains `host unavailable`; 422 refusal text
+`apiDomain`; 409 body contains `hostname unavailable`; 422 refusal text
 passes through to the user verbatim.
 
 Behavior in `runDeploy`: when `-host` is set and the resolved static

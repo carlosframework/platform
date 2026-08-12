@@ -275,6 +275,22 @@ func (s *Server) handleAPIDomainDetach(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), instanceStoreTimeout)
 	defer cancel()
+	// The first-route half (#82): a claim with an empty Route minted the
+	// app's own primary route via a declared provision record, and that
+	// record must go BEFORE the claim — the mirror of attach's claim-then-
+	// record order, so a failure here cannot leave a record materializing a
+	// route for a host anyone may now claim. Only the caller's own
+	// first-route claim takes this branch; every other shape (absent,
+	// another owner's, an alias) skips it silently and DetachClaim's own
+	// neutrality answers as before.
+	if cur, err := domains.GetClaim(ctx, s.cfg.Releases, host); err == nil &&
+		cur.Account == acct.Sqid && cur.App == app && cur.Route == "" {
+		if err := provision.DeleteRecord(ctx, s.cfg.Releases, acct.Sqid, app, host); err != nil {
+			log.Printf("console: api domains detach %s/%s %s: record delete: %v", acct.Sqid, app, host, err)
+			jsonError(w, http.StatusBadGateway, "could not detach the hostname — try again")
+			return
+		}
+	}
 	removed, err := domains.DetachClaim(ctx, s.cfg.Releases, host, acct.Sqid, app)
 	if err != nil {
 		log.Printf("console: api domains detach %s/%s %s: %v", acct.Sqid, app, host, err)

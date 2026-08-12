@@ -155,7 +155,7 @@ it:
   are foreign domains by definition.
 - **First-writer-wins**: the global claim's create-only write is the
   entire uniqueness check. A lost create — whatever account holds the
-  claim — returns the same neutral "host unavailable" with no owner
+  claim — returns the same neutral "hostname unavailable" with no owner
   leaked. A host that is routed on some box but unclaimed (operator
   routes predating this) is handled box-side, not console-side: reconcile
   finds a differing existing route, leaves it alone, and logs — inert,
