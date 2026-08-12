@@ -58,7 +58,17 @@ type EconomicsView struct {
 	Boxes                   []BoxEconomics
 	Bills                   []economics.Bill // this month + previous, if present
 	CoveredDays, PeriodDays int
-	DataJSON                template.JS // the embedded payload — see economicsPayload
+	// DaysInMonth is the CURRENT real calendar month's length (statementsPass's
+	// own daysInMonth derivation: time.Date(y, mo+1, 0, ...).Day()) —
+	// deliberately NOT PeriodDays, which on "mtd" is only the number of days
+	// elapsed so far this month. economics.Project's mtd->full-month
+	// projection needs the FULL month's length as its target denominator's
+	// mate; PeriodDays there would make the projected figure equal plain MTD
+	// whenever coverage is complete, which is a labelled projection that
+	// doesn't project (the honesty rule's whole point). Populated on every
+	// view regardless of Period — only "mtd" ever renders it.
+	DaysInMonth int
+	DataJSON    template.JS // the embedded payload — see economicsPayload
 }
 
 // BoxEconomics is one box, priced under Scenario over the period.
@@ -92,6 +102,11 @@ type economicsPayload struct {
 	Bills       []economics.Bill              `json:"bills"`
 	CoveredDays int                           `json:"coveredDays"`
 	PeriodDays  int                           `json:"periodDays"`
+	// DaysInMonth mirrors EconomicsView.DaysInMonth (this struct's doc
+	// comment above explains why it must NOT be confused with PeriodDays) —
+	// additive key, the JS twin of the Go-side project() call's third
+	// argument.
+	DaysInMonth int `json:"daysInMonth"`
 }
 
 // economicsCacheEntry is one period's cached sweep — the metricsCache
@@ -313,6 +328,10 @@ func (s *Server) buildEconomicsView(ctx context.Context, period string) (*Econom
 
 	now := time.Now().UTC()
 	from, to := economicsPeriodBounds(period, now)
+	// daysInMonth is the CURRENT real month's length, statementsPass's own
+	// derivation (economicspass.go) — see EconomicsView.DaysInMonth's doc
+	// comment for why this must be the full month, not PeriodDays.
+	daysInMonth := time.Date(now.Year(), now.Month()+1, 0, 0, 0, 0, 0, time.UTC).Day()
 
 	routes, warning := s.loadRoutesForEconomics(sweepCtx)
 
@@ -429,6 +448,7 @@ func (s *Server) buildEconomicsView(ctx context.Context, period string) (*Econom
 		Bills:       bills,
 		CoveredDays: sweep.CoveredDays,
 		PeriodDays:  sweep.PeriodDays,
+		DaysInMonth: daysInMonth,
 	}
 	raw, err := json.Marshal(payload)
 	if err != nil {
@@ -448,6 +468,7 @@ func (s *Server) buildEconomicsView(ctx context.Context, period string) (*Econom
 		Bills:           bills,
 		CoveredDays:     sweep.CoveredDays,
 		PeriodDays:      sweep.PeriodDays,
+		DaysInMonth:     daysInMonth,
 		DataJSON:        template.JS(raw),
 	}, nil
 }

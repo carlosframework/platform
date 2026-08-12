@@ -117,25 +117,36 @@ func TestEconomicsPageContent(t *testing.T) {
 }
 
 // TestEconomicsPageMTDShowsProjection is the spec's "month-to-date with
-// projection" promise (F2, unit-economics final review): on "mtd" with at
-// least one covered day, each of the three dollar tiles (revenue, cost,
-// profit — never margin, a ratio doesn't project) gains a second line
-// naming the word "projected" and carrying economics.Project's own figure.
-// Rendered directly through templates.ExecuteTemplate against a hand-built
-// EconomicsView (the ladder_test.go pattern) rather than a real
-// LoadEconomics sweep, so CoveredDays/PeriodDays are exact, known numbers
-// instead of whatever today's real calendar date happens to produce.
+// projection" promise (F2, unit-economics final review; corrected post-F2:
+// the projection's target denominator is the full current month's length,
+// EconomicsView.DaysInMonth — NOT PeriodDays, which on "mtd" is only the
+// number of days elapsed so far and would make "projected" collapse to
+// plain MTD at full coverage): on "mtd" with at least one covered day, each
+// of the three dollar tiles (revenue, cost, profit — never margin, a ratio
+// doesn't project) gains a second line naming the word "projected" and
+// carrying economics.Project's own figure. Rendered directly through
+// templates.ExecuteTemplate against a hand-built EconomicsView (the
+// ladder_test.go pattern) rather than a real LoadEconomics sweep, so
+// CoveredDays/PeriodDays are exact, known numbers instead of whatever
+// today's real calendar date happens to produce. DaysInMonth is still
+// derived from the real current date, the same formula buildEconomicsView
+// uses, so the expected figure never drifts from what the page itself would
+// compute on any given day.
 func TestEconomicsPageMTDShowsProjection(t *testing.T) {
+	now := time.Now().UTC()
+	daysInMonth := time.Date(now.Year(), now.Month()+1, 0, 0, 0, 0, 0, time.UTC).Day()
+
 	view := &EconomicsView{
 		Period:      "mtd",
 		CoveredDays: 10,
 		PeriodDays:  31,
+		DaysInMonth: daysInMonth,
 		Accounts:    []economics.AccountEconomics{{Account: fixtureAcct, CostUSD: 100, RevenueUSD: 200}},
 	}
 	// No overhead/box-idle line items on the scenario, so the tiles' totals
 	// are exactly the one account's own numbers: revenue 200, cost 100,
-	// profit 100 — easy to hand-check economics.Project's 31/10 scale-up
-	// against.
+	// profit 100 — easy to hand-check economics.Project's daysInMonth/10
+	// scale-up against.
 	p := page{Title: "Fleet economics", CSRF: "tok", Economics: view}
 	var buf bytes.Buffer
 	if err := templates.ExecuteTemplate(&buf, "economics", p); err != nil {
@@ -143,9 +154,9 @@ func TestEconomicsPageMTDShowsProjection(t *testing.T) {
 	}
 	html := buf.String()
 
-	wantRevenue := usd(economics.Project(200, 10, 31)) // $620.00
-	wantCost := usd(economics.Project(100, 10, 31))    // $310.00
-	wantProfit := usd(economics.Project(100, 10, 31))  // $310.00
+	wantRevenue := usd(economics.Project(200, 10, daysInMonth))
+	wantCost := usd(economics.Project(100, 10, daysInMonth))
+	wantProfit := usd(economics.Project(100, 10, daysInMonth))
 	for _, want := range []string{
 		"projected " + wantRevenue + " for the month",
 		"projected " + wantCost + " for the month",
