@@ -1828,6 +1828,18 @@ func statusTick(ctx context.Context, s release.Store, reg *registry.Registry, p 
 	}
 	now := time.Now()
 
+	// Aliases carries route_aliases' DNS/cert stamps (Task 2/5) up to the box
+	// snapshot (issue #151) — read fresh alongside routes above rather than
+	// folded into the caller's Probes in statusLoop, since reg is already in
+	// scope here and a failed read must not sink the whole snapshot: logged
+	// and left nil (CollectBox already treats nil the same as "no alias rows
+	// exist"), same best-effort shape as every other probe in this loop.
+	if aliases, err := reg.ListAliases(); err != nil {
+		log.Printf("agent: status tick: list aliases: %v", err)
+	} else {
+		p.Aliases = aliases
+	}
+
 	box := status.CollectBox(routes, p, now)
 	if labelOverride != "" {
 		box.Label = labelOverride
