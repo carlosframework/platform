@@ -571,23 +571,70 @@ func DeleteRecord(ctx context.Context, s release.Store, acct, app, host string) 
 	return s.Delete(ctx, RecordKey(acct, app, host))
 }
 
+// UpdateRecord rewrites an EXISTING instance record, guarded by the etag the
+// caller read it under. Three writes now touch a record and each has its own
+// contract, deliberately:
+//
+//   - CreateRecord is create-only ("" etag): a lost race is a permanent 409,
+//     because two signups for one host must never silently merge.
+//   - SetRecordRegion is an internal read-modify-write that retries once: it
+//     stamps ONE field from a placement decision made elsewhere, so re-reading
+//     and re-applying on a lost race changes nothing about what it meant.
+//   - This one surfaces the conflict. Its caller is the console's member-facing
+//     PATCH door, where the read and the write are one decision — a member sent
+//     the upstream set they wanted GIVEN the record they were shown — so a
+//     silent retry would re-apply that decision on top of a body nobody read,
+//     which is the clobber PutManifestIfMatch's own doc comment records the
+//     cost of.
+//
+// The record is marshaled here, by the same json.Marshal every other writer
+// uses: the caller hands over a whole provision.Record (already
+// ValidateShape'd) and never hand-builds the object body, so field ORDER and
+// omitempty behaviour — which the registry's joined addrs column compares
+// verbatim — cannot drift between the create path and this one.
+//
+// An empty etag is rejected rather than quietly becoming a create-only Put:
+// this verb is "rewrite what I read", and a caller that reached here with no
+// etag read nothing.
+func UpdateRecord(ctx context.Context, s release.Store, rec Record, etag string) error {
+	if etag == "" {
+		return fmt.Errorf("provision: update %s/%s/%s: no etag — an update must be guarded by the read it was decided from",
+			rec.Account, rec.App, rec.Host)
+	}
+	body, err := json.Marshal(rec)
+	if err != nil {
+		return err
+	}
+	_, err = s.Put(ctx, RecordKey(rec.Account, rec.App, rec.Host), body, etag)
+	return err
+}
+
 // GetRecord reads and validates one instance record. A body whose own
 // Host/App/Account disagree with the key path it was read from is refused
 // rather than trusted — the same "never guessed at" discipline
 // AccountManifest's sqid-in-path-and-body carries.
 func GetRecord(ctx context.Context, s release.Store, acct, app, host string) (*Record, error) {
-	raw, _, err := s.Get(ctx, RecordKey(acct, app, host))
+	rec, _, err := GetRecordETag(ctx, s, acct, app, host)
+	return rec, err
+}
+
+// GetRecordETag is GetRecord carrying the etag its bytes were read under —
+// for a caller that must write back GUARDED against what it read
+// (UpdateRecord), not against whatever is there at write time. Same seam,
+// same reason, as GetManifestETag beside PutManifestIfMatch.
+func GetRecordETag(ctx context.Context, s release.Store, acct, app, host string) (*Record, string, error) {
+	raw, etag, err := s.Get(ctx, RecordKey(acct, app, host))
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	var rec Record
 	if err := json.Unmarshal(raw, &rec); err != nil {
-		return nil, fmt.Errorf("provision: record %s/%s/%s: %w", acct, app, host, err)
+		return nil, "", fmt.Errorf("provision: record %s/%s/%s: %w", acct, app, host, err)
 	}
 	if rec.Account != acct || rec.App != app || rec.Host != host {
-		return nil, fmt.Errorf("provision: record %s/%s/%s: record disagrees with its own path", acct, app, host)
+		return nil, "", fmt.Errorf("provision: record %s/%s/%s: record disagrees with its own path", acct, app, host)
 	}
-	return &rec, nil
+	return &rec, etag, nil
 }
 
 // ListRecords lists an app's instance records, sorted by host, capped at

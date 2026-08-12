@@ -79,13 +79,29 @@ func routeFor(rec Record, dataDir, seed string) registry.Route {
 		rt.Socket = DefaultSocket(rec.Host)
 		rt.DBPath = DefaultDBPath(dataDir, rec.Host)
 	}
-	// Addrs/Health are read from the record's EXPLICIT fields only, never
-	// AddrsOrDefault/HealthOrDefault's Addr-folding — a legacy Addr-only
-	// record must mint a byte-identical route to before these fields
-	// existed (registry.Route.Addrs docs the AddrsOrDefault fold-back that
-	// keeps single-upstream callers working off Addr alone).
+	rt.Addrs, rt.Health = upstreamCols(rec)
+	return rt
+}
+
+// upstreamCols renders a record's two upstream columns exactly as a minted
+// route carries them: the comma-joined addr set and the probe-config JSON.
+//
+// It exists as its own function because TWO paths now write these columns —
+// the mint (routeFor, above) and the owned-row converge (convergeOwned, which
+// calls registry.SetUpstreams) — and a second, independent derivation is how
+// a route that was minted correctly comes to be "converged" onto a different
+// value every pass, forever. One derivation, two callers.
+//
+// Addrs is read from the record's EXPLICIT field only, never
+// AddrsOrDefault's Addr-folding — a legacy Addr-only record must mint (and
+// converge to) a byte-identical route to before these fields existed
+// (registry.Route.Addrs documents the fold-back that keeps single-upstream
+// callers working off Addr alone). Health, by contrast, goes through
+// HealthOrDefault: a multi-upstream route with no stated probe MUST be
+// probed, or the edge has no way to tell which of its upstreams is dark.
+func upstreamCols(rec Record) (addrs, health string) {
 	if len(rec.Addrs) > 0 {
-		rt.Addrs = strings.Join(rec.Addrs, ",")
+		addrs = strings.Join(rec.Addrs, ",")
 	}
 	// WithDefaults, not the raw pointer: a record with explicit-but-partial
 	// probe config (e.g. only Path set) must still mint a route whose
@@ -98,13 +114,13 @@ func routeFor(rec Record, dataDir, seed string) registry.Route {
 		// Health is a struct of strings and ints — json.Marshal cannot fail
 		// on it (no channels, funcs, cyclic pointers, unsupported types).
 		// The err == nil guard exists to fail CLOSED on the impossible case
-		// rather than panic: leaving rt.Health == "" would mean the route
+		// rather than panic: leaving health == "" would mean the route
 		// mints unprobed, not that a bad value reaches the edge.
 		if b, err := json.Marshal(withDefaults); err == nil {
-			rt.Health = string(b)
+			health = string(b)
 		}
 	}
-	return rt
+	return addrs, health
 }
 
 // shapeMatches reports whether an existing route is the same ROUTE the
@@ -207,12 +223,23 @@ func shapeMismatch(existing, want registry.Route) string {
 	}
 }
 
-// convergeOwned applies the record's Channel, Environment and StatusNamed onto
-// a route it owns — the columns the record is authoritative for once it owns
-// the row, whether ownership was just granted by adoption or was already held
-// by an earlier pass. Both the owned-route converge branch and the
-// adoption branch call this, so there is exactly one place these columns get
+// convergeOwned applies the record's Channel, Environment, StatusNamed and
+// UPSTREAM SET onto a route it owns — the columns the record is authoritative
+// for once it owns the row, whether ownership was just granted by adoption or
+// was already held by an earlier pass. Both the owned-route converge branch and
+// the adoption branch call this, so there is exactly one place these columns get
 // written from a record, never two copies drifting apart.
+//
+// Addrs/Health converge UNCONDITIONALLY on divergence — no "only when the
+// record states one" guard of the kind Unit carries — and that difference is
+// deliberate. Unit has a supported out-of-band writer (`carlos route -unit`,
+// issue #110) whose stamp a record that never mentioned the field must not
+// treat as drift. The upstream set has no such writer: the record IS the
+// desired state, the console's PATCH door is how it changes, and clearing the
+// set (PATCH with an empty addrs) has to reach the row or that door would move
+// the bucket and nothing else. Both values come from upstreamCols, the same
+// derivation the mint uses, so a route minted from a record cannot be
+// "converged" onto anything but what it already carries.
 //
 // StatusNamed converges only when the record STATES it (design §3, the same
 // tri-state Hibernate carries): absent means "this record does not speak to
@@ -257,6 +284,22 @@ func convergeOwned(reg *registry.Registry, existing registry.Route, rec Record, 
 			log.Printf("provision: converge status-named on %s: %v", rec.Host, err)
 		} else {
 			log.Printf("provision: converged %s status-named %v -> %v", rec.Host, existing.StatusNamed, *rec.StatusNamed)
+		}
+	}
+	// One UPDATE for both columns, because they are one fact: an addr set and
+	// the probe that decides which of those addrs the edge will send traffic
+	// to. Writing them separately would leave a window in which a route's new
+	// upstreams are live under the OLD probe's path/expected-status — a probe
+	// that can mark every new upstream dark.
+	if addrs, health := upstreamCols(rec); existing.Addrs != addrs || existing.Health != health {
+		if dryRun {
+			log.Printf("provision: dry-run: would converge %s upstreams %q -> %q (probe %q -> %q)",
+				rec.Host, existing.Addrs, addrs, existing.Health, health)
+		} else if err := reg.SetUpstreams(rec.Host, addrs, health); err != nil {
+			log.Printf("provision: converge upstreams on %s: %v", rec.Host, err)
+		} else {
+			log.Printf("provision: converged %s upstreams %q -> %q (probe %q -> %q)",
+				rec.Host, existing.Addrs, addrs, existing.Health, health)
 		}
 	}
 }

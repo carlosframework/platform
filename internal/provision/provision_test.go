@@ -258,6 +258,59 @@ func TestSetRecordRegion(t *testing.T) {
 	}
 }
 
+// TestUpdateRecordGuardedByETag: the write-back half of the console's PATCH
+// door. Unlike CreateRecord (create-only, a lost race is a permanent 409)
+// and unlike SetRecordRegion (an internal read-modify-write that retries
+// once), this write is guarded by the etag the CALLER read the record under
+// and a lost race SURFACES — the member's request read a record, decided
+// what the new upstream set should be from it, and a silent retry would
+// re-apply that decision on top of a body it never saw.
+func TestUpdateRecordGuardedByETag(t *testing.T) {
+	ctx := context.Background()
+	s := release.NewDirStore(t.TempDir())
+	rec := Record{
+		Schema: 1, Host: "acme.go.tito.io", Slug: "acme", App: "tito", Account: "bad",
+		Kind: "service", Addr: "127.0.0.1:7000", Channel: "stable",
+		CreatedAt: time.Now().UTC(), CreatedBy: "alice",
+	}
+	if err := CreateRecord(ctx, s, rec); err != nil {
+		t.Fatalf("CreateRecord: %v", err)
+	}
+
+	got, etag, err := GetRecordETag(ctx, s, "bad", "tito", "acme.go.tito.io")
+	if err != nil {
+		t.Fatalf("GetRecordETag: %v", err)
+	}
+	if etag == "" {
+		t.Fatal("GetRecordETag returned no etag — a guarded write-back has nothing to guard on")
+	}
+	if got.Addr != "127.0.0.1:7000" {
+		t.Fatalf("GetRecordETag body = %+v", got)
+	}
+
+	got.Addr = ""
+	got.Addrs = []string{"127.0.0.1:7001", "127.0.0.1:7002"}
+	if err := UpdateRecord(ctx, s, *got, etag); err != nil {
+		t.Fatalf("UpdateRecord: %v", err)
+	}
+	after, err := GetRecord(ctx, s, "bad", "tito", "acme.go.tito.io")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(after.Addrs) != 2 || after.Addrs[0] != "127.0.0.1:7001" || after.Addrs[1] != "127.0.0.1:7002" {
+		t.Fatalf("Addrs = %v, want the pair in order", after.Addrs)
+	}
+	if after.CreatedBy != rec.CreatedBy || !after.CreatedAt.Equal(rec.CreatedAt) || after.Channel != rec.Channel {
+		t.Fatalf("UpdateRecord touched the record's identity/provenance: %+v", after)
+	}
+
+	// The same (now stale) etag again is a lost race, surfaced — never a
+	// silent overwrite of whatever landed in between.
+	if err := UpdateRecord(ctx, s, *got, etag); !errors.Is(err, release.ErrCASConflict) {
+		t.Fatalf("UpdateRecord with a stale etag = %v, want release.ErrCASConflict", err)
+	}
+}
+
 func TestManifestRoundTrip(t *testing.T) {
 	ctx := context.Background()
 	s := release.NewDirStore(t.TempDir())

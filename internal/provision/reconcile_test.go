@@ -590,6 +590,133 @@ func TestReconcileAbsentStatusNamedDoesNotStompOptIn(t *testing.T) {
 	}
 }
 
+// haRecord is the multi-upstream fixture: a service route fronting two
+// processes, the shape the HA design (issue #152) added Addrs/Health for.
+func haRecord(sqid string) Record {
+	return Record{Schema: 1, Host: "ha.go.tito.io", Slug: "ha", App: "tito",
+		Account: sqid, Pool: "tito", Region: "ie", Channel: "stable", Kind: "service",
+		Addrs: []string{"127.0.0.1:7001", "127.0.0.1:7002"}, CreatedAt: time.Now()}
+}
+
+// TestReconcileConvergesUpstreams: a record whose upstream set (or probe
+// config) changes AFTER the route was minted converges onto the owned row
+// within one pass, exactly as Channel and Environment do.
+//
+// This is the drift Task 7's review found: registry.SetUpstreams existed with
+// no non-test caller and the owned-row branch compared Kind/Addr/Unit/Socket/
+// DBPath only, so a record that gained, lost or reordered an upstream kept
+// serving the set it was minted with forever — silently, since the drift log
+// never looked at those columns either. The console's PATCH door writes
+// exactly this record field, so without this converge that door would move
+// the bucket and nothing else.
+func TestReconcileConvergesUpstreams(t *testing.T) {
+	s, sqid := setup(t)
+	rec := haRecord(sqid)
+	if err := CreateRecord(ctx, s, rec); err != nil {
+		t.Fatal(err)
+	}
+	reg := regWith(t)
+	cfg := ReconcileConfig{Region: "ie", Pools: []string{"tito"}, DataDir: "/data"}
+	if err := Reconcile(ctx, s, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+	before := *mustGet(t, reg, "ha.go.tito.io")
+	if before.Addrs != "127.0.0.1:7001,127.0.0.1:7002" {
+		t.Fatalf("minted Addrs = %q, want the pair", before.Addrs)
+	}
+
+	// One upstream replaced: the row must follow the record.
+	rec.Addrs = []string{"127.0.0.1:7001", "127.0.0.1:7003"}
+	putReplace(t, s, RecordKey(sqid, "tito", rec.Host), mustJSON(t, rec))
+	if err := Reconcile(ctx, s, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+	after := *mustGet(t, reg, "ha.go.tito.io")
+	if after.Addrs != "127.0.0.1:7001,127.0.0.1:7003" {
+		t.Errorf("Addrs = %q, want the record's new set — the record moved and the row did not", after.Addrs)
+	}
+	after.Addrs = before.Addrs
+	if after != before {
+		t.Errorf("the upstream converge touched more than Addrs: before %+v after %+v", before, after)
+	}
+
+	// ORDER is shape-significant (shapeMismatch compares the joined column
+	// verbatim), so a reordered record is a converge, not a no-op.
+	rec.Addrs = []string{"127.0.0.1:7003", "127.0.0.1:7001"}
+	putReplace(t, s, RecordKey(sqid, "tito", rec.Host), mustJSON(t, rec))
+	if err := Reconcile(ctx, s, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if got := mustGet(t, reg, "ha.go.tito.io").Addrs; got != "127.0.0.1:7003,127.0.0.1:7001" {
+		t.Errorf("Addrs = %q, want the record's order", got)
+	}
+
+	// The probe config converges through the same setter, and lands
+	// fully-defaulted — an un-defaulted interval_ms of 0 reaching the edge
+	// would be a tight-loop probe against a customer upstream.
+	rec.Health = &Health{Path: "/healthz"}
+	putReplace(t, s, RecordKey(sqid, "tito", rec.Host), mustJSON(t, rec))
+	if err := Reconcile(ctx, s, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+	var probe Health
+	if err := json.Unmarshal([]byte(mustGet(t, reg, "ha.go.tito.io").Health), &probe); err != nil {
+		t.Fatalf("row Health is not probe JSON: %v", err)
+	}
+	if probe.Path != "/healthz" || probe.IntervalMS != 2000 || probe.Status != 200 {
+		t.Errorf("converged probe = %+v, want /healthz with the platform defaults filled in", probe)
+	}
+
+	// A pass over an unchanged record writes nothing further: converge is
+	// idempotent, not a write every tick.
+	steady := *mustGet(t, reg, "ha.go.tito.io")
+	if err := Reconcile(ctx, s, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if again := *mustGet(t, reg, "ha.go.tito.io"); again != steady {
+		t.Errorf("a second pass over an unchanged record moved the row: %+v -> %+v", steady, again)
+	}
+}
+
+// TestReconcileLeavesLegacySingleAddrUpstreamsAlone is the additivity guard
+// on the converge above: every record in a production bucket today is
+// single-Addr or socket-backed, carries no addrs and no probe, and must
+// converge to the same empty columns it has always had — never to a
+// one-element Addrs the fold-back (AddrsOrDefault) would produce.
+func TestReconcileLeavesLegacySingleAddrUpstreamsAlone(t *testing.T) {
+	s, sqid := setup(t)
+	for _, rec := range []Record{
+		acmeRecord(sqid), // socket-backed instance, no addr at all
+		{Schema: 1, Host: "whole.go.tito.io", Slug: "whole", App: "tito", Account: sqid,
+			Pool: "tito", Region: "ie", Channel: "stable", Kind: "service",
+			Addr: "127.0.0.1:9443", CreatedAt: time.Now()},
+	} {
+		if err := CreateRecord(ctx, s, rec); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reg := regWith(t)
+	cfg := ReconcileConfig{Region: "ie", Pools: []string{"tito"}, DataDir: "/data"}
+	if err := Reconcile(ctx, s, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+	before := map[string]registry.Route{}
+	for _, h := range []string{"acme.go.tito.io", "whole.go.tito.io"} {
+		before[h] = *mustGet(t, reg, h)
+		if before[h].Addrs != "" || before[h].Health != "" {
+			t.Fatalf("%s minted with upstream columns set: %+v", h, before[h])
+		}
+	}
+	if err := Reconcile(ctx, s, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+	for h, want := range before {
+		if got := *mustGet(t, reg, h); got != want {
+			t.Errorf("%s moved on a converge pass: %+v -> %+v", h, want, got)
+		}
+	}
+}
+
 // 5. Conflict.
 func TestReconcileLeavesConflictAlone(t *testing.T) {
 	s, sqid := setup(t)

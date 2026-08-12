@@ -888,6 +888,442 @@ func TestAPIInstanceListHealthAndFilters(t *testing.T) {
 	}
 }
 
+// TestAPIInstanceCreateCarriesRouteShape (multi-upstream design, issue
+// #152): the create door now carries the record's ROUTE SHAPE — kind, the
+// upstream set and the probe config — so an app fronting more than one
+// process can be provisioned through the same one write every other instance
+// is. Policy is unchanged and stays server-side: pool and channel still come
+// from the manifest, and the host still has to be one label under the app's
+// own domain (a shape field must never become a way to claim a hostname the
+// suffix rule refuses).
+func TestAPIInstanceCreateCarriesRouteShape(t *testing.T) {
+	fx, token := instanceFixture(t, "code-inst-shape")
+	enableInstances(t, fx, "titogo", titoManifest())
+	u := instancesURL(fx, "bab", "titogo")
+
+	status, _, out := rawReq(t, http.MethodPost, u, token,
+		`{"host":"ha.go.tito.io","region":"ie","kind":"service",`+
+			`"addrs":["127.0.0.1:7001","127.0.0.1:7002"],"probe":{"path":"/healthz"}}`)
+	if status != http.StatusCreated {
+		t.Fatalf("create with a route shape = %d %s, want 201", status, out)
+	}
+	var rec provision.Record
+	if err := json.Unmarshal([]byte(out), &rec); err != nil {
+		t.Fatalf("create body %s: %v", out, err)
+	}
+	if rec.Kind != "service" || !slices.Equal(rec.Addrs, []string{"127.0.0.1:7001", "127.0.0.1:7002"}) {
+		t.Fatalf("echoed record = %+v, want the requested kind and upstreams in order", rec)
+	}
+	if rec.Health == nil || rec.Health.Path != "/healthz" {
+		t.Fatalf("echoed probe = %+v, want the requested path", rec.Health)
+	}
+	// Manifest policy still wins over anything the body could say.
+	if rec.Pool != "tito" || rec.Channel != "stable" {
+		t.Fatalf("record = %+v, want pool and channel from the manifest", rec)
+	}
+
+	// The bucket copy is what the reconcile pass mints from, so it — not just
+	// the echo — has to carry the shape, under the record's own wire keys.
+	stored, err := provision.GetRecord(context.Background(), fx.rel, "bab", "titogo", "ha.go.tito.io")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.Kind != "service" || !slices.Equal(stored.Addrs, rec.Addrs) ||
+		stored.Health == nil || stored.Health.Path != "/healthz" {
+		t.Fatalf("stored record = %+v", stored)
+	}
+	raw, _, err := fx.rel.Get(context.Background(), provision.RecordKey("bab", "titogo", "ha.go.tito.io"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), `"probe":`) {
+		t.Fatalf("stored record does not use the probe wire key: %s", raw)
+	}
+
+	// A record shape ValidateShape refuses never reaches the bucket, and the
+	// refusal is ValidateShape's own sentence — the caller has to know WHICH
+	// upstream was wrong.
+	for _, c := range []struct{ what, body, want string }{
+		{"bad upstream", `{"host":"bad.go.tito.io","region":"ie","kind":"service",` +
+			`"addrs":["127.0.0.1:7001","not-an-addr"]}`, "host:port"},
+		{"duplicate upstream", `{"host":"dup.go.tito.io","region":"ie","kind":"service",` +
+			`"addrs":["127.0.0.1:7001","127.0.0.1:7001"]}`, "duplicate upstream"},
+		{"unknown kind", `{"host":"weird.go.tito.io","region":"ie","kind":"daemon"}`, "instance, service or static"},
+		{"service with no upstream", `{"host":"svc.go.tito.io","region":"ie","kind":"service"}`, "must name the upstream"},
+		{"static with upstreams", `{"host":"site.go.tito.io","region":"ie","kind":"static",` +
+			`"addrs":["127.0.0.1:7001"]}`, "proxies to nothing"},
+	} {
+		status, _, out := rawReq(t, http.MethodPost, u, token, c.body)
+		if status != http.StatusBadRequest {
+			t.Errorf("%s = %d %s, want 400", c.what, status, out)
+			continue
+		}
+		if !strings.Contains(out, c.want) {
+			t.Errorf("%s refusal = %s, want it to name %q", c.what, out, c.want)
+		}
+	}
+	keys, err := fx.rel.List(context.Background(), provision.RecordsPrefix("bab", "titogo"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(keys) != 1 {
+		t.Fatalf("refused creates left records in the bucket: %v", keys)
+	}
+
+	// A record carrying none of the new fields is byte-identical to what the
+	// door wrote before they existed — the additivity rule, at the door.
+	if status, _, out := rawReq(t, http.MethodPost, u, token,
+		`{"host":"plain.go.tito.io","region":"ie"}`); status != http.StatusCreated {
+		t.Fatalf("plain create = %d %s, want 201", status, out)
+	}
+	plain, _, err := fx.rel.Get(context.Background(), provision.RecordKey("bab", "titogo", "plain.go.tito.io"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, k := range []string{`"kind"`, `"addrs"`, `"probe"`} {
+		if strings.Contains(string(plain), k) {
+			t.Errorf("a shapeless create wrote %s into the record: %s", k, plain)
+		}
+	}
+}
+
+// updateURL is the PATCH door: one instance's mutable route shape.
+func updateURL(fx *consoleFixture, acct, app, host string) string {
+	return instancesURL(fx, acct, app) + "/" + host
+}
+
+// TestAPIInstanceUpdateUpstreams: the PATCH door rewrites a live record's
+// upstream set and probe config in place — the whole point of the
+// multi-upstream feature being operable from the CLI — and announces the
+// write so boxes converge in seconds. The record is rewritten through the
+// canonical marshaler (so upstream ORDER, which shapeMismatch compares
+// verbatim, lands stable), everything else about the record is left exactly
+// as it was, and a body that asks for nothing is refused rather than costing
+// a bucket write and a fleet-wide wake.
+func TestAPIInstanceUpdateUpstreams(t *testing.T) {
+	fx, token := instanceFixture(t, "code-inst-patch")
+	enableInstances(t, fx, "titogo", titoManifest())
+	u := instancesURL(fx, "bab", "titogo")
+	if status, _, out := rawReq(t, http.MethodPost, u, token,
+		`{"host":"ha.go.tito.io","region":"ie","kind":"service","addrs":["127.0.0.1:7001"]}`); status != http.StatusCreated {
+		t.Fatalf("create = %d %s", status, out)
+	}
+	created, err := provision.GetRecord(context.Background(), fx.rel, "bab", "titogo", "ha.go.tito.io")
+	if err != nil {
+		t.Fatal(err)
+	}
+	afterCreate := serial(t, fx)
+	if afterCreate == 0 {
+		t.Fatalf("create did not bump the serial")
+	}
+
+	pu := updateURL(fx, "bab", "titogo", "ha.go.tito.io")
+	status, _, out := rawReq(t, http.MethodPatch, pu, token,
+		`{"addrs":["127.0.0.1:7002","127.0.0.1:7001"],"probe":{"path":"/healthz","fail_after":5}}`)
+	if status != http.StatusOK {
+		t.Fatalf("patch = %d %s, want 200", status, out)
+	}
+	var echoed provision.Record
+	if err := json.Unmarshal([]byte(out), &echoed); err != nil {
+		t.Fatalf("patch body %s: %v", out, err)
+	}
+	if !slices.Equal(echoed.Addrs, []string{"127.0.0.1:7002", "127.0.0.1:7001"}) {
+		t.Fatalf("echoed addrs = %v, want the requested pair IN THE REQUESTED ORDER", echoed.Addrs)
+	}
+
+	stored, err := provision.GetRecord(context.Background(), fx.rel, "bab", "titogo", "ha.go.tito.io")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(stored.Addrs, []string{"127.0.0.1:7002", "127.0.0.1:7001"}) {
+		t.Fatalf("stored addrs = %v, want the requested pair in order", stored.Addrs)
+	}
+	if stored.Health == nil || stored.Health.Path != "/healthz" || stored.Health.FailAfter != 5 {
+		t.Fatalf("stored probe = %+v", stored.Health)
+	}
+	// Identity, provenance and everything policy owns are untouched: this
+	// door speaks for two fields and no others.
+	if stored.Host != created.Host || stored.App != created.App || stored.Account != created.Account ||
+		stored.Slug != created.Slug || stored.Kind != created.Kind || stored.Pool != created.Pool ||
+		stored.Region != created.Region || stored.Channel != created.Channel ||
+		stored.CreatedBy != created.CreatedBy || !stored.CreatedAt.Equal(created.CreatedAt) {
+		t.Fatalf("patch moved a field it does not own:\n got %+v\nwant %+v", stored, created)
+	}
+	// The record is what a box's reconcile leg reads, so the write is
+	// announced exactly as create's is — once.
+	if got := serial(t, fx); got != afterCreate+1 {
+		t.Fatalf("serial after patch = %d, want exactly one bump past %d", got, afterCreate)
+	}
+
+	// addrs alone leaves the probe standing; probe alone leaves the addrs.
+	if status, _, out := rawReq(t, http.MethodPatch, pu, token, `{"addrs":["127.0.0.1:7003"]}`); status != http.StatusOK {
+		t.Fatalf("patch addrs only = %d %s, want 200", status, out)
+	}
+	stored, err = provision.GetRecord(context.Background(), fx.rel, "bab", "titogo", "ha.go.tito.io")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(stored.Addrs, []string{"127.0.0.1:7003"}) || stored.Health == nil || stored.Health.Path != "/healthz" {
+		t.Fatalf("addrs-only patch = %+v, want the probe left standing", stored)
+	}
+	if status, _, out := rawReq(t, http.MethodPatch, pu, token, `{"probe":{"path":"/up"}}`); status != http.StatusOK {
+		t.Fatalf("patch probe only = %d %s, want 200", status, out)
+	}
+	stored, err = provision.GetRecord(context.Background(), fx.rel, "bab", "titogo", "ha.go.tito.io")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(stored.Addrs, []string{"127.0.0.1:7003"}) || stored.Health.Path != "/up" {
+		t.Fatalf("probe-only patch = %+v, want the addrs left standing", stored)
+	}
+
+	// Explicit null clears the probe — absent and null are different requests
+	// on the wire (the apiConfigApply precedent).
+	if status, _, out := rawReq(t, http.MethodPatch, pu, token, `{"probe":null}`); status != http.StatusOK {
+		t.Fatalf("patch clearing the probe = %d %s, want 200", status, out)
+	}
+	stored, err = provision.GetRecord(context.Background(), fx.rel, "bab", "titogo", "ha.go.tito.io")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.Health != nil {
+		t.Fatalf("probe:null did not clear the probe: %+v", stored.Health)
+	}
+
+	before := serial(t, fx)
+	for _, c := range []struct{ what, body, want string }{
+		{"neither field", `{}`, "addrs"},
+		{"bad upstream", `{"addrs":["nope"]}`, "host:port"},
+		{"duplicate upstream", `{"addrs":["127.0.0.1:7003","127.0.0.1:7003"]}`, "duplicate upstream"},
+	} {
+		status, _, out := rawReq(t, http.MethodPatch, pu, token, c.body)
+		if status != http.StatusBadRequest {
+			t.Errorf("patch with %s = %d %s, want 400", c.what, status, out)
+			continue
+		}
+		if !strings.Contains(out, c.want) {
+			t.Errorf("patch with %s refused with %s, want it to name %q", c.what, out, c.want)
+		}
+	}
+	// A refused patch wrote nothing and announced nothing.
+	unchanged, err := provision.GetRecord(context.Background(), fx.rel, "bab", "titogo", "ha.go.tito.io")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(unchanged.Addrs, []string{"127.0.0.1:7003"}) {
+		t.Errorf("a refused patch changed the record: %+v", unchanged)
+	}
+	if got := serial(t, fx); got != before {
+		t.Errorf("serial after refused patches = %d, want it unmoved from %d", got, before)
+	}
+
+	// A host with no record is the family's byte-identical 404 — a record's
+	// existence is not a thing to probe for through this door either — and so
+	// is a host that could never name one.
+	want := canonicalNotFound(t)
+	status, h, out := rawReq(t, http.MethodPatch, updateURL(fx, "bab", "titogo", "missing.go.tito.io"),
+		token, `{"addrs":["127.0.0.1:7001"]}`)
+	assertNotFound(t, "patch of a host with no record", want, status, h, out)
+	status, h, out = rawReq(t, http.MethodPatch, instancesURL(fx, "bab", "titogo")+"/..%2f..%2fchannels",
+		token, `{"addrs":["127.0.0.1:7001"]}`)
+	assertNotFound(t, "patch of a traversal host", want, status, h, out)
+}
+
+// TestAPIInstanceUpdateRefusalMatrix: the NEW verb joins the family's refusal
+// discipline — every way of not being allowed to touch this record answers
+// with the bytes http.NotFound writes, so a probe cannot learn that an
+// account, an app or an instance exists. This is the gate rule this repo has
+// paid for; a new route is exactly where it gets forgotten.
+func TestAPIInstanceUpdateRefusalMatrix(t *testing.T) {
+	fx, member := instanceFixture(t, "code-inst-patch-refuse")
+	enableInstances(t, fx, "titogo", titoManifest())
+	if status, _, out := rawReq(t, http.MethodPost, instancesURL(fx, "bab", "titogo"), member,
+		`{"host":"ha.go.tito.io","region":"ie","kind":"service","addrs":["127.0.0.1:7001"]}`); status != http.StatusCreated {
+		t.Fatalf("create = %d %s", status, out)
+	}
+	now := time.Now()
+	if err := fx.st.CreateAccount(42, "cdef", "widgets", "bob@keymail.dev", now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fx.st.CreateAppIn(42, "titogo", "bob@keymail.dev", now); err != nil {
+		t.Fatal(err)
+	}
+	appTok, err := fx.st.NewAppToken(OpsAccountID, "titogo", "alice@keymail.dev", "signup", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	eve := cliToken(t, fx, "eve@keymail.dev", "code-inst-patch-eve")
+
+	body := `{"addrs":["10.0.0.1:9999"]}`
+	want := canonicalNotFound(t)
+	for _, c := range []struct{ what, url, token string }{
+		{"non-member", updateURL(fx, "bab", "titogo", "ha.go.tito.io"), eve},
+		{"app token, foreign account", updateURL(fx, "cdef", "titogo", "ha.go.tito.io"), appTok},
+		{"app token, foreign app", updateURL(fx, "bab", "other", "ha.go.tito.io"), appTok},
+		{"app token, own account by name", updateURL(fx, "ops", "titogo", "ha.go.tito.io"), appTok},
+		{"unknown account", updateURL(fx, "zzzz", "titogo", "ha.go.tito.io"), member},
+		{"unclaimed app", updateURL(fx, "bab", "ghost-app", "ha.go.tito.io"), member},
+	} {
+		status, h, out := rawReq(t, http.MethodPatch, c.url, c.token, body)
+		assertNotFound(t, "patch as "+c.what, want, status, h, out)
+	}
+	// No credential at all is the 401 every CLI door gives.
+	if status, _, out := rawReq(t, http.MethodPatch, updateURL(fx, "bab", "titogo", "ha.go.tito.io"), "", body); status != http.StatusUnauthorized {
+		t.Errorf("patch with no token = %d %s, want 401", status, out)
+	}
+	// Nothing above touched the record.
+	rec, err := provision.GetRecord(context.Background(), fx.rel, "bab", "titogo", "ha.go.tito.io")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(rec.Addrs, []string{"127.0.0.1:7001"}) {
+		t.Fatalf("a refused patch reached the record: %+v", rec)
+	}
+	// An app token MAY patch its own app's instance: this is the door a
+	// signup-time app uses to repoint its own upstreams.
+	if status, _, out := rawReq(t, http.MethodPatch, updateURL(fx, "bab", "titogo", "ha.go.tito.io"),
+		appTok, body); status != http.StatusOK {
+		t.Fatalf("app token patching its own app = %d %s, want 200", status, out)
+	}
+	// And a console with no deployment bucket answers 503, not a panic.
+	fx.srv.cfg.Releases = nil
+	if status, _, out := rawReq(t, http.MethodPatch, updateURL(fx, "bab", "titogo", "ha.go.tito.io"),
+		member, body); status != http.StatusServiceUnavailable {
+		t.Errorf("patch with no bucket = %d %s, want 503", status, out)
+	}
+}
+
+// staleETagStore hands every reader an etag no stored object carries — what a
+// concurrent writer looks like from inside one request: the record was read,
+// and by the time the write-back went out the bytes had moved on.
+type staleETagStore struct{ release.Store }
+
+func (s staleETagStore) Get(ctx context.Context, key string) ([]byte, string, error) {
+	body, _, err := s.Store.Get(ctx, key)
+	return body, "moved-on", err
+}
+
+// TestAPIInstanceUpdateLostRace: the guarded write-back surfaces a lost race
+// as a 409 rather than overwriting whatever landed in between. The read and
+// the write are one decision — a member sent the upstream set they wanted
+// GIVEN the record they saw — so silently re-applying it to a body nobody
+// read would be exactly the clobber the etag exists to prevent. Nothing is
+// announced: no write landed, so there is no news.
+func TestAPIInstanceUpdateLostRace(t *testing.T) {
+	fx, token := instanceFixture(t, "code-inst-patch-race")
+	enableInstances(t, fx, "titogo", titoManifest())
+	if status, _, out := rawReq(t, http.MethodPost, instancesURL(fx, "bab", "titogo"), token,
+		`{"host":"ha.go.tito.io","region":"ie","kind":"service","addrs":["127.0.0.1:7001"]}`); status != http.StatusCreated {
+		t.Fatalf("create = %d %s", status, out)
+	}
+	before := serial(t, fx)
+
+	fx.srv.cfg.Releases = staleETagStore{fx.rel}
+	status, _, out := rawReq(t, http.MethodPatch, updateURL(fx, "bab", "titogo", "ha.go.tito.io"),
+		token, `{"addrs":["127.0.0.1:7002"]}`)
+	if status != http.StatusConflict {
+		t.Fatalf("patch losing the race = %d %s, want 409", status, out)
+	}
+	fx.srv.cfg.Releases = fx.rel
+	rec, err := provision.GetRecord(context.Background(), fx.rel, "bab", "titogo", "ha.go.tito.io")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(rec.Addrs, []string{"127.0.0.1:7001"}) {
+		t.Fatalf("the lost race still overwrote the record: %+v", rec)
+	}
+	if got := serial(t, fx); got != before {
+		t.Fatalf("serial after a failed write = %d, want it unmoved from %d", got, before)
+	}
+}
+
+// TestAPIInstanceListJoinsUpstreams: the list's third join (beside
+// staged_version and health) — per-upstream probe state, read from the box
+// snapshots the same way and with the same staleness rule, so `carlos
+// instances` can say WHICH upstream is down without a box session. Additive:
+// the key is absent entirely for a record no box is probing, which is every
+// single-upstream record in production today.
+func TestAPIInstanceListJoinsUpstreams(t *testing.T) {
+	fx, token := instanceFixture(t, "code-inst-upstreams")
+	enableInstances(t, fx, "titogo", titoManifest())
+	u := instancesURL(fx, "bab", "titogo")
+	for _, h := range []string{"ha.go.tito.io", "plain.go.tito.io", "stale.go.tito.io"} {
+		if code, _, out := rawReq(t, http.MethodPost, u, token,
+			fmt.Sprintf(`{"host":%q,"region":"ie"}`, h)); code != http.StatusCreated {
+			t.Fatalf("create %s = %d %s", h, code, out)
+		}
+	}
+	since := time.Now().UTC().Add(-2 * time.Minute).Truncate(time.Second)
+	fresh := status.CollectBox(nil, status.Probes{MachineID: "box1"}, time.Now())
+	fresh.Metrics = &status.BoxMetrics{Upstreams: map[string][]status.UpstreamState{
+		"ha.go.tito.io": {
+			{Addr: "127.0.0.1:7001", Up: true, Since: since},
+			{Addr: "127.0.0.1:7002", Up: false, Since: since, Fails: 3, LastError: "dial refused"},
+		},
+	}}
+	if err := status.WriteBox(context.Background(), fx.rel, fresh); err != nil {
+		t.Fatal(err)
+	}
+	stale := status.CollectBox(nil, status.Probes{MachineID: "box2"}, time.Now().Add(-time.Hour))
+	stale.Metrics = &status.BoxMetrics{Upstreams: map[string][]status.UpstreamState{
+		"stale.go.tito.io": {{Addr: "127.0.0.1:7009", Up: true, Since: since}},
+	}}
+	if err := status.WriteBox(context.Background(), fx.rel, stale); err != nil {
+		t.Fatal(err)
+	}
+
+	code, _, out := rawReq(t, http.MethodGet, u, token, "")
+	if code != http.StatusOK {
+		t.Fatalf("list = %d %s, want 200", code, out)
+	}
+	var list struct {
+		Instances []struct {
+			Host      string                 `json:"host"`
+			Upstreams []status.UpstreamState `json:"upstreams"`
+		} `json:"instances"`
+	}
+	if err := json.Unmarshal([]byte(out), &list); err != nil {
+		t.Fatalf("list body %s: %v", out, err)
+	}
+	got := map[string][]status.UpstreamState{}
+	for _, r := range list.Instances {
+		got[r.Host] = r.Upstreams
+	}
+	ha := got["ha.go.tito.io"]
+	if len(ha) != 2 {
+		t.Fatalf("ha upstreams = %+v, want both probed addrs", ha)
+	}
+	if ha[0].Addr != "127.0.0.1:7001" || !ha[0].Up {
+		t.Errorf("first upstream = %+v, want 7001 up", ha[0])
+	}
+	if ha[1].Addr != "127.0.0.1:7002" || ha[1].Up || ha[1].Fails != 3 || ha[1].LastError != "dial refused" {
+		t.Errorf("second upstream = %+v, want 7002 down with its fail count and reason", ha[1])
+	}
+	if len(got["plain.go.tito.io"]) != 0 {
+		t.Errorf("an unprobed record carries upstreams: %+v", got["plain.go.tito.io"])
+	}
+	// A box that stopped reporting drops OUT of the join rather than serving
+	// its last-known belief as current — status.BoxStale, the same rule
+	// staged_version votes with.
+	if len(got["stale.go.tito.io"]) != 0 {
+		t.Errorf("a stale box's probe table was joined: %+v", got["stale.go.tito.io"])
+	}
+	// Absent, never present-and-empty: a client that never heard of this key
+	// parses the record exactly as it always did.
+	var wire struct {
+		Instances []map[string]json.RawMessage `json:"instances"`
+	}
+	if err := json.Unmarshal([]byte(out), &wire); err != nil {
+		t.Fatal(err)
+	}
+	for i, r := range list.Instances {
+		_, present := wire.Instances[i]["upstreams"]
+		if present != (r.Host == "ha.go.tito.io") {
+			t.Errorf("%s upstreams key present = %v, want it only on the probed record", r.Host, present)
+		}
+	}
+}
+
 // TestAPIInstanceDelete: deletion is idempotent (the caller's goal is "not
 // there"), survives the manifest being retired, and still refuses a host
 // that isn't one.

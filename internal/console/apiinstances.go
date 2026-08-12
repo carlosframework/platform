@@ -21,6 +21,7 @@ package console
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"log"
 	"net/http"
@@ -169,12 +170,23 @@ type instanceListRecord struct {
 	// status/boxes/<label>.json (internal/status's bucket-private Metrics
 	// block — see its package doc). Empty both for a host no box has ever
 	// reported AND for one whose last-reporting box has gone stale (see
-	// stagedVersions below, which asks status.BoxStale the same question
+	// loadBoxJoin below, which asks status.BoxStale the same question
 	// the operator fleet page does): fresh-ish for as long as some box keeps
 	// reporting it, but a box that has gone silent drops OUT of the join
 	// rather than going on serving that box's last-known version as if it
 	// were current. The deploy watch does NOT read this field.
 	StagedVersion string `json:"staged_version"`
+	// Upstreams is the per-upstream probe state the box's edge currently
+	// believes for this host (status.BoxMetrics.Upstreams), joined from the
+	// same snapshots and under the same staleness rule as StagedVersion — a
+	// box that has gone silent drops out rather than going on answering for
+	// upstreams it may no longer be probing. It is what lets `carlos
+	// instances` say WHICH upstream is down without a box session, and it is
+	// omitempty because that is the honest shape for the overwhelming
+	// majority of records: only a route with more than one addr (or an
+	// explicit probe block) is probed at all, so every single-upstream record
+	// in production carries no such key and parses exactly as it always did.
+	Upstreams []status.UpstreamState `json:"upstreams,omitempty"`
 	// Health is the same one-word state the Running tab's column shows,
 	// computed by instanceHealth below from the registry row joined with the
 	// metrics sweep. Additive on the wire (a client that never heard of it
@@ -283,8 +295,22 @@ func (s *Server) instanceHealth(ctx context.Context, recs []provision.Record) ma
 	return out
 }
 
-// stagedVersions builds a host -> version map from every NON-STALE box's own
-// private RouteVersions (status/boxes/*.json), through status.LoadBoxes —
+// boxJoin is everything the list annotates a record with from the FLEET's own
+// snapshots, gathered in one pass: the staged version and the per-upstream
+// probe table, both host-keyed.
+//
+// One struct and one loader rather than two functions, because the two joins
+// must vote on staleness with the same reading of the same objects: a second
+// LoadBoxes call could see a box go stale between them and answer a record's
+// version from a box whose upstream table it had just refused, which is a
+// disagreement no reader could diagnose.
+type boxJoin struct {
+	versions  map[string]string
+	upstreams map[string][]status.UpstreamState
+}
+
+// loadBoxJoin builds boxJoin from every NON-STALE box's own
+// private Metrics block (status/boxes/*.json), through status.LoadBoxes —
 // the same loader the operator fleet page's HostRows reads through
 // (internal/console/view.go) — and status.BoxStale, the fleet's one
 // staleness rule (internal/status/fleet.go: "Every caller ... asks this
@@ -307,25 +333,28 @@ func (s *Server) instanceHealth(ctx context.Context, recs []provision.Record) ma
 // today — instanceGate already refuses those with a 503 before this ever
 // runs — but the nil check is kept here too so this helper degrades safely
 // for any future caller that reaches it before that gate.
-func stagedVersions(ctx context.Context, s release.Store, now time.Time) map[string]string {
+func loadBoxJoin(ctx context.Context, s release.Store, now time.Time) boxJoin {
 	if s == nil {
-		return nil
+		return boxJoin{}
 	}
 	boxes, err := status.LoadBoxes(ctx, s)
 	if err != nil {
-		log.Printf("console: api instances: could not load status boxes for staged_version: %v", err)
-		return nil
+		log.Printf("console: api instances: could not load status boxes for the list join: %v", err)
+		return boxJoin{}
 	}
-	versions := map[string]string{}
+	j := boxJoin{versions: map[string]string{}, upstreams: map[string][]status.UpstreamState{}}
 	for _, b := range boxes {
 		if b.Metrics == nil || status.BoxStale(b, now, status.SnapshotPeriod) {
 			continue
 		}
 		for host, v := range b.Metrics.RouteVersions {
-			versions[host] = v
+			j.versions[host] = v
+		}
+		for host, ups := range b.Metrics.Upstreams {
+			j.upstreams[host] = ups
 		}
 	}
-	return versions
+	return j
 }
 
 // handleAPIInstanceList answers `carlos instances list`: this app's records,
@@ -354,7 +383,7 @@ func (s *Server) handleAPIInstanceList(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, http.StatusBadGateway, "could not list instances")
 		return
 	}
-	versions := stagedVersions(ctx, s.cfg.Releases, time.Now())
+	join := loadBoxJoin(ctx, s.cfg.Releases, time.Now())
 	params := r.URL.Query()
 	q := parseInstanceQuery(params)
 	// The default stays the whole cap, so a client that sends no limit gets
@@ -379,7 +408,8 @@ func (s *Server) handleAPIInstanceList(w http.ResponseWriter, r *http.Request) {
 		if q.Health != "" && h != q.Health {
 			continue
 		}
-		matched = append(matched, instanceListRecord{Record: rec, StagedVersion: versions[rec.Host], Health: h})
+		matched = append(matched, instanceListRecord{Record: rec,
+			StagedVersion: join.versions[rec.Host], Health: h, Upstreams: join.upstreams[rec.Host]})
 	}
 	total := len(matched)
 	// provision.ListRecords returns records host-sorted and nothing above
@@ -461,6 +491,20 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 		Host    string `json:"host"`
 		Region  string `json:"region"`
 		Channel string `json:"channel"`
+		// The route SHAPE fields (route-records design §3, HA design §II).
+		// All optional, all defaulting to the exact route this door minted
+		// before they existed, and all gated by provision.ValidateShape
+		// below — the same door the reconcile pass re-checks them at, because
+		// neither side trusts the other about what is in the bucket.
+		//
+		// What is deliberately NOT here: pool (manifest policy), hibernate,
+		// unit and environment (operator columns with their own verbs), and
+		// anything that could widen which HOST this app may claim — the
+		// suffix check below is unchanged, so a "kind":"static" body cannot
+		// reach for a hostname outside the app's own domain.
+		Kind   string            `json:"kind"`
+		Addrs  []string          `json:"addrs"`
+		Health *provision.Health `json:"probe"`
 	}
 	if !readJSON(w, r, &req) {
 		return
@@ -558,6 +602,20 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 		// records are read on boxes in other regions.
 		CreatedAt: time.Now().UTC(),
 		CreatedBy: principal,
+		Kind:      strings.TrimSpace(req.Kind),
+		Addrs:     req.Addrs,
+		Health:    req.Health,
+	}
+	// The shape rails, at the door — kind vocabulary, one upstream shape per
+	// record, addr syntax, and the combinations that would wedge a host (a
+	// static route with an upstream, a hibernating addr-backed one). The
+	// message is ValidateShape's own: it names WHICH upstream is wrong, which
+	// is the only thing the caller can act on, and it is the identical
+	// sentence the box's reconcile pass would print if a record carrying this
+	// shape ever reached it from another writer.
+	if err := provision.ValidateShape(rec); err != nil {
+		jsonError(w, http.StatusBadRequest, err.Error())
+		return
 	}
 	if err := provision.CreateRecord(ctx, s.cfg.Releases, rec); err != nil {
 		if errors.Is(err, release.ErrCASConflict) {
@@ -582,6 +640,127 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 	// is serving seconds after signup instead of on the hour.
 	s.bumpSerial(ctx)
 	writeJSON(w, http.StatusCreated, rec)
+}
+
+// handleAPIInstanceUpdate repoints a live instance's UPSTREAM SET and probe
+// config — the two fields of a record that are meant to change while the
+// instance keeps serving (HA design, issue #152). Everything else about a
+// record stays where it is: identity (host/app/account) is checked at create
+// and never touched again, policy (pool, domain) is the manifest's, and
+// region has its own writer in placement.
+//
+// It is a PATCH, and the body's two fields are independently optional, because
+// "leave the probe alone while I add an upstream" is the ordinary request. A
+// body carrying NEITHER is refused rather than treated as a no-op write: it
+// would cost a bucket round trip and a fleet-wide serial bump to change
+// nothing.
+//
+// The write is guarded by the etag the record was READ under
+// (provision.UpdateRecord): the caller decided this upstream set given the
+// record they were shown, so a concurrent writer means the decision was made
+// about bytes that no longer exist, and the honest answer is 409 — the same
+// answer the enable door gives for the same reason.
+//
+// Every refusal before the principal is proven is the family's byte-identical
+// 404 (instanceGate), including a host that names no record: a record's
+// existence is not a thing to probe for here any more than it is on GET.
+func (s *Server) handleAPIInstanceUpdate(w http.ResponseWriter, r *http.Request) {
+	principal, acct, app, ok := s.instanceGate(w, r)
+	if !ok {
+		return
+	}
+	host := r.PathValue("host")
+	// Shape-checked before the key builder, exactly as GET does it and for
+	// the same reason: a {host} segment arrives percent-decoded, so
+	// "..%2f..%2fchannels" reaches this handler as a path with separators in
+	// it and RecordKey would happily join it. The manifest's suffix rule is
+	// deliberately NOT applied — that is create-time policy ("which hosts may
+	// this app claim"), and an app that has since moved domains must still be
+	// able to repoint the upstreams of the instances it already has.
+	if !provision.ValidHostShape(host) {
+		http.NotFound(w, r)
+		return
+	}
+	// Addrs is a POINTER and Probe a RawMessage because absent, empty and
+	// null are three different requests (the apiConfigApply precedent): an
+	// omitted field leaves what the record carries, `"addrs":[]` clears the
+	// upstream set, and `"probe":null` clears the probe while `"probe":{}`
+	// asks for the platform defaults.
+	var req struct {
+		Addrs *[]string       `json:"addrs"`
+		Probe json.RawMessage `json:"probe"`
+	}
+	if !readJSON(w, r, &req) {
+		return
+	}
+	if req.Addrs == nil && req.Probe == nil {
+		jsonError(w, http.StatusBadRequest,
+			"nothing to update — send addrs, probe, or both")
+		return
+	}
+	var probe *provision.Health
+	if req.Probe != nil {
+		if err := json.Unmarshal(req.Probe, &probe); err != nil {
+			jsonError(w, http.StatusBadRequest,
+				`invalid probe — want an object like {"path":"/healthz","status":200} or null to stop probing`)
+			return
+		}
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), instanceStoreTimeout)
+	defer cancel()
+	rec, etag, err := provision.GetRecordETag(ctx, s.cfg.Releases, acct.Sqid, app, host)
+	if errors.Is(err, os.ErrNotExist) {
+		http.NotFound(w, r)
+		return
+	}
+	if err != nil {
+		log.Printf("console: api instances update read %s/%s/%s: %v", acct.Sqid, app, host, err)
+		jsonError(w, http.StatusBadGateway, "could not read the instance")
+		return
+	}
+	if req.Addrs != nil {
+		// This door states the upstream set WHOLE, so it also retires the
+		// legacy single-addr spelling of the same fact. Leaving Addr standing
+		// would make every patch of a record minted before Addrs existed fail
+		// provision.ValidateShape's "addr and addrs both set" rail — a refusal
+		// about a field the caller never sent, on the exact records (kass,
+		// keymail, the consoles) this feature exists to give a second upstream
+		// to. Clearing it is not a widening: AddrsOrDefault already folds Addr
+		// into the same one-element set this replaces.
+		rec.Addrs, rec.Addr = *req.Addrs, ""
+	}
+	if req.Probe != nil {
+		rec.Health = probe
+	}
+	// The same door the create path and the box's reconcile pass check
+	// against, so a shape that could not have been created cannot be patched
+	// into existence either — and the caller gets ValidateShape's own
+	// sentence, which names the offending upstream.
+	if err := provision.ValidateShape(*rec); err != nil {
+		jsonError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	// provision.UpdateRecord marshals the whole record through the canonical
+	// writer: nothing here hand-builds an object body, so upstream ORDER —
+	// which the reconcile pass's shapeMismatch compares verbatim against the
+	// registry's joined column — lands exactly as the caller stated it.
+	if err := provision.UpdateRecord(ctx, s.cfg.Releases, *rec, etag); err != nil {
+		if errors.Is(err, release.ErrCASConflict) {
+			jsonError(w, http.StatusConflict,
+				"instance "+host+" changed while this request was in flight — read it again and re-apply")
+			return
+		}
+		log.Printf("console: api instances update %s/%s/%s: %v", acct.Sqid, app, host, err)
+		jsonError(w, http.StatusBadGateway, "could not update the instance — try again")
+		return
+	}
+	s.audit(acct, app, principal, "instance-update", "updated instance "+host+" upstreams (cli)")
+	// Strictly after the write landed, and exactly once: the record is what a
+	// box's reconcile leg converges upstreams from (provision.convergeOwned),
+	// so this announcement is what makes the new set live in seconds instead
+	// of on the hour.
+	s.bumpSerial(ctx)
+	writeJSON(w, http.StatusOK, rec)
 }
 
 // handleAPIInstanceDelete retires an instance's route authorization. The
