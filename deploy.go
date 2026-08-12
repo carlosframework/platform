@@ -284,14 +284,34 @@ func staticDeployChannel(chans []apiChannel) (string, error) {
 func attachUnclaimedHost(ctx context.Context, sess *apiSession, acct apiAcct, app, host, kind, channel string, recs []apiInstanceRecord) {
 	domains, err := sess.domainList(ctx, acct, app)
 	if err != nil {
-		if domainsDoorMissing(err) {
+		switch {
+		case domainsDoorMissing(err):
 			// A console that predates the /domains door (Task 8 wires the
-			// real one; not every box has adopted it yet) — nothing to
-			// auto-attach through, so deploy proceeds exactly as it did
-			// before this feature existed rather than refusing outright.
+			// real one; not every box has adopted it yet). Silence is only
+			// honest when nothing was going to be attached anyway — an
+			// instance already answering this host means so, regardless of
+			// the door. A genuinely unclaimed host (no instance, and now no
+			// way to check domainList either) gets a note instead of a
+			// silent skip: without the door this deploy cannot attach it,
+			// and a member watching "deploying https://<host>" scroll by
+			// with no explanation would have no idea DNS was never even
+			// checked.
+			if !hostHasInstance(host, recs) {
+				mutedf(stdout, "this console has no domains door yet — attach %s to %s in the console before "+
+					"DNS can be checked; continuing without auto-attach\n", host, app)
+			}
 			return
+		case domainListDegradable(err):
+			// A transport failure or 5xx: the door exists but is unwell
+			// right now, not a reason to abort a deploy that would
+			// otherwise succeed. 401/403 do NOT take this branch — those
+			// mean the credential itself lacks authority, which is worth
+			// stopping for.
+			mutedf(stdout, "could not check custom domains for %s (%v) — continuing without auto-attach\n", host, err)
+			return
+		default:
+			log.Fatalf("deploy: list domains: %v", err)
 		}
-		log.Fatalf("deploy: list domains: %v", err)
 	}
 	if !domainNeedsAttach(host, recs, domains) {
 		return
@@ -299,7 +319,12 @@ func attachUnclaimedHost(ctx context.Context, sess *apiSession, acct apiAcct, ap
 	// kind travels only when it is "static" — the one shape a first-route
 	// attach accepts (attachDomain, internal/console/domainattach.go); empty
 	// leaves the field out of the wire body entirely rather than sending a
-	// value the server would refuse.
+	// value the server would refuse. attachUnclaimedHost is only ever
+	// reached with kind == "static" (runDeploy gates the call on
+	// staticDeploy, which deployTargets only sets true for that kind), so
+	// this collapses to "static" in practice — kept as one variable rather
+	// than a second hardcoded literal in the printed line below, so the two
+	// can never drift apart and say different things.
 	attachKind := ""
 	if kind == "static" {
 		attachKind = kind
@@ -307,7 +332,21 @@ func attachUnclaimedHost(ctx context.Context, sess *apiSession, acct apiAcct, ap
 	if _, err := sess.domainAttach(ctx, acct, app, host, attachKind, channel); err != nil {
 		log.Fatalf("deploy: attach %s: %v", host, err)
 	}
-	fmt.Fprintf(stdout, "%s %s (first route: static, channel %s)\n", colorFor(stdout).ok("attached"), host, channel)
+	fmt.Fprintf(stdout, "%s %s (first route: %s, channel %s)\n", colorFor(stdout).ok("attached"), host, attachKind, channel)
+}
+
+// hostHasInstance reports whether host is already answered by one of the
+// app's instance records — the one fact attachUnclaimedHost can still trust
+// even when domainList itself cannot be read (the door is missing, or
+// unwell): an instance already serving this host never needed an attach in
+// the first place, regardless of what domainList would have said.
+func hostHasInstance(host string, recs []apiInstanceRecord) bool {
+	for _, r := range recs {
+		if r.Host == host {
+			return true
+		}
+	}
+	return false
 }
 
 // domainNeedsAttach reports whether host is a fresh target this deploy must
@@ -319,10 +358,8 @@ func attachUnclaimedHost(ctx context.Context, sess *apiSession, acct apiAcct, ap
 // keeps a repeated `carlos deploy` idempotent rather than erroring on its
 // own prior success.
 func domainNeedsAttach(host string, recs []apiInstanceRecord, domains []apiDomain) bool {
-	for _, r := range recs {
-		if r.Host == host {
-			return false
-		}
+	if hostHasInstance(host, recs) {
+		return false
 	}
 	for _, d := range domains {
 		if d.Host == host {
@@ -332,19 +369,34 @@ func domainNeedsAttach(host string, recs []apiInstanceRecord, domains []apiDomai
 	return true
 }
 
-// domainsDoorMissing reports whether err is exactly the generic "not found"
-// notFoundErr() (apimode.go) constructs — the shape apiErrorFromBody gives
-// ANY 404 whose body carries no JSON "error" field, which is exactly what
-// an unregistered route (a console that predates the /domains door, Task 8)
-// answers. By the time attachUnclaimedHost calls domainList, runDeploy has
-// already listed this exact account+app's instances successfully — so
-// "unknown account/app" is already ruled out, and a domainList 404 here can
-// only mean the door itself does not exist yet. Exact string match, not a
-// sentinel error, for the same reason noCredentialsMsg (apimode.go) is:
-// notFoundErr's text carries no interpolated value, so every instance of it
-// is byte-identical.
+// domainsDoorMissing reports whether err is a domainList 404 — the shape
+// apiErrorFromBody gives ANY 404 whose body carries no JSON "error" field,
+// which is exactly what an unregistered route (a console that predates the
+// /domains door, Task 8) answers. By the time attachUnclaimedHost calls
+// domainList, runDeploy has already listed this exact account+app's
+// instances successfully — so "unknown account/app" is already ruled out,
+// and a domainList 404 here can only mean the door itself does not exist
+// yet.
 func domainsDoorMissing(err error) bool {
-	return err != nil && err.Error() == notFoundErr().Error()
+	var dle *domainListError
+	return errors.As(err, &dle) && dle.status == http.StatusNotFound
+}
+
+// domainListDegradable reports whether a domainList failure should stand
+// auto-attach down with a warning rather than aborting the whole deploy: a
+// transport-level failure (status 0 — the request never got an HTTP
+// response at all) or any 5xx. 401/403 are deliberately excluded — those
+// mean the credential itself lacks authority to see this app's domains,
+// which is worth stopping the deploy for, not silently continuing past. An
+// error that isn't even a *domainListError (never expected from
+// domainList, but defensive) is treated as NOT degradable, so an unknown
+// shape stays fatal rather than silently swallowed.
+func domainListDegradable(err error) bool {
+	var dle *domainListError
+	if !errors.As(err, &dle) {
+		return false
+	}
+	return dle.status == 0 || (dle.status >= 500 && dle.status < 600)
 }
 
 // isConnectionClassFailure reports whether a watchVersion timeout's error
@@ -360,27 +412,60 @@ func isConnectionClassFailure(err error) bool {
 	return err != nil && strings.Contains(err.Error(), "unreachable:")
 }
 
+// dnsGuidanceMessage decides the honest, spec'd exit text for a
+// connection-class watch timeout, from the app's domainList entry for
+// host — or reports ok=false when neither arm applies, telling the caller
+// to fall back to the plain watchVersion timeout report instead of
+// guessing. Two arms, keyed off domainList's own DNS verdict for the host:
+//
+//   - DNS == "pointing": DNS is right, so a connection-class failure means
+//     something else is missing — the certificate, almost always, since
+//     first-route attach mints the record before ACME has had a chance to
+//     run. Says so, and to re-run SHORTLY (this should resolve itself).
+//   - DNS != "pointing" (elsewhere, or never checked) WITH guidance: the
+//     DNS-not-pointing report, the console's own Create: text verbatim.
+//
+// A host absent from domains, or present with DNS != "pointing" and no
+// guidance yet (checked, but the console has nothing to say), is
+// deliberately ok=false — a guessed-at guidance line this call cannot back
+// up would be worse than the generic timeout report already in hand.
+func dnsGuidanceMessage(domains []apiDomain, host, app string, acct apiAcct) (msg string, ok bool) {
+	for _, d := range domains {
+		if d.Host != host {
+			continue
+		}
+		switch {
+		case d.DNS == "pointing":
+			return fmt.Sprintf("DNS for %s is pointing here, but the certificate is not issued yet. "+
+				"Watch with 'carlos domains -app %s -account %s'; re-run this deploy shortly — the shipped release is already promoted.",
+				host, app, acct.Seg), true
+		case d.DNS != "pointing" && d.Guidance != "":
+			return fmt.Sprintf("DNS for %s is not pointing at this deployment yet. Create: %s. "+
+				"Watch with 'carlos domains -app %s -account %s'; re-run this deploy any time — the shipped release is already promoted.",
+				host, d.Guidance, app, acct.Seg), true
+		default:
+			return "", false
+		}
+	}
+	return "", false
+}
+
 // failDeployDNSGuidance turns a connection-class watch timeout into the
 // honest report the spec asks for: the deploy itself already succeeded
-// (shipped and promoted), so the exit text says what's still missing — DNS
-// — and how to fix it, never "deploy failed". It still exits nonzero
-// (log.Fatalf, same as every other refusal in this file): the URL does not
-// yet serve the release, and this must never read as success. Falls through
-// silently (letting the caller's own generic watch-error message stand) when
-// domainList itself cannot be read, or names no entry for this host — a
-// guessed-at guidance line this call cannot confirm would be worse than the
-// plain timeout report already in hand.
+// (shipped and promoted), so the exit text says what's still missing and
+// how to fix it, never "deploy failed". It still exits nonzero (log.Fatal,
+// same as every other refusal in this file): the URL does not yet serve the
+// release, and this must never read as success. Falls through silently
+// (letting the caller's own generic watch-error message stand) when
+// domainList itself cannot be read, or dnsGuidanceMessage finds neither arm
+// applies.
 func failDeployDNSGuidance(ctx context.Context, sess *apiSession, acct apiAcct, app, host string) {
 	domains, err := sess.domainList(ctx, acct, app)
 	if err != nil {
 		return
 	}
-	for _, d := range domains {
-		if d.Host == host {
-			log.Fatalf("DNS for %s is not pointing at this deployment yet. Create: %s. "+
-				"Watch with 'carlos domains -app %s'; re-run this deploy any time — the shipped release is already promoted.",
-				host, d.Guidance, app)
-		}
+	if msg, ok := dnsGuidanceMessage(domains, host, app, acct); ok {
+		log.Fatal(msg)
 	}
 }
 

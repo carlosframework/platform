@@ -1397,6 +1397,24 @@ type apiDomain struct {
 	Guidance string `json:"guidance,omitempty"`
 }
 
+// domainListError wraps a domainList failure with the one extra fact its
+// own signature has no room for: the HTTP status (0 when the request never
+// got an HTTP response at all — a transport failure). deploy.go's callers
+// need to tell apart three meanings a bare error string cannot carry: "this
+// console predates the /domains door" (404), "this credential is not
+// allowed to see it" (401/403 — a real problem, must stay fatal), and "the
+// door exists but is unwell right now" (a transport failure, or any other
+// 5xx — worth a warning, not aborting an otherwise-successful deploy over).
+// Error()/Unwrap() make it a transparent drop-in wherever domainList's
+// error was already being printed or compared.
+type domainListError struct {
+	status int
+	err    error
+}
+
+func (e *domainListError) Error() string { return e.err.Error() }
+func (e *domainListError) Unwrap() error { return e.err }
+
 // domainList reads every custom domain attached to app — GET .../domains.
 // Wrapped in a "domains" envelope (matching instanceList's own wrapped
 // shape) rather than a bare array, so a later additive field can join it
@@ -1404,10 +1422,10 @@ type apiDomain struct {
 func (s *apiSession) domainList(ctx context.Context, a apiAcct, app string) ([]apiDomain, error) {
 	status, body, err := s.getJSON(ctx, apiPath(a, app, "/domains"))
 	if err != nil {
-		return nil, err
+		return nil, &domainListError{err: err}
 	}
 	if status != http.StatusOK {
-		return nil, apiErrorFromBody(status, body)
+		return nil, &domainListError{status: status, err: apiErrorFromBody(status, body)}
 	}
 	var res struct {
 		Domains []apiDomain `json:"domains"`
