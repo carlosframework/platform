@@ -59,7 +59,7 @@ func TestAttachClaimConvergesRoute(t *testing.T) {
 	s := release.NewDirStore(t.TempDir())
 	ctx := context.Background()
 	claim := Claim{Host: "tickets.example.com", Account: "bab", App: "kass", Route: "canary/live",
-		CreatedAt: "2026-08-12T00:00:00Z", Wildcard: true}
+		CreatedAt: "2026-08-12T00:00:00Z", Wildcard: true, Catchall: true}
 	if _, err := AttachClaim(ctx, s, claim); err != nil {
 		t.Fatal(err)
 	}
@@ -78,8 +78,9 @@ func TestAttachClaimConvergesRoute(t *testing.T) {
 	if got.Route != "canary/next" {
 		t.Fatalf("Route = %q, want canary/next", got.Route)
 	}
-	if !got.Wildcard || got.CreatedAt != "2026-08-12T00:00:00Z" {
-		t.Fatalf("converge must preserve Wildcard+CreatedAt, got wildcard=%v created_at=%q", got.Wildcard, got.CreatedAt)
+	if !got.Wildcard || !got.Catchall || got.CreatedAt != "2026-08-12T00:00:00Z" {
+		t.Fatalf("converge must preserve Wildcard+Catchall+CreatedAt, got wildcard=%v catchall=%v created_at=%q",
+			got.Wildcard, got.Catchall, got.CreatedAt)
 	}
 }
 

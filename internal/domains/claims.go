@@ -39,14 +39,22 @@ type Claim struct {
 	Route     string `json:"route,omitempty"`
 	CreatedAt string `json:"created_at"`
 	CreatedBy string `json:"created_by,omitempty"`
-	// Wildcard marks a claim whose *.<host> labels also resolve to the
-	// primary route, with delegated DNS-01 issuance for the wildcard cert
-	// (woodstar-carloku migration spec §4-5 — that branch gives it meaning;
-	// nothing in this package acts on it). Declared here so a converge
-	// rewrite by this binary round-trips the value instead of stripping a
-	// field it doesn't know — the additive-wire rule applied to writers,
-	// not just readers.
+	// Wildcard and Catchall are the woodstar-carloku branch's two claim
+	// capabilities (its migration spec §4-5 gives them meaning; nothing in
+	// this package acts on either). They are deliberately orthogonal:
+	// Wildcard opts the domain into a delegated-ACME wildcard cert (one
+	// *.<host> cert covering named aliases, no per-host CT-logged certs);
+	// Catchall derives the *.<host> catch-all alias entry to the primary
+	// route, and the attach surface refuses it without Wildcard (a
+	// catch-all nobody can serve TLS for is a config error, not a state).
+	// Both are declared here so a converge rewrite by this binary
+	// round-trips them instead of stripping fields it doesn't know — the
+	// additive-wire rule applied to writers, not just readers. Converge
+	// preserves only DECLARED fields (json.Unmarshal drops unknown ones),
+	// which is exactly why any future claim field must be added here in
+	// the same change that first writes it.
 	Wildcard bool `json:"wildcard,omitempty"`
+	Catchall bool `json:"catchall,omitempty"`
 }
 
 // ErrHostUnavailable is returned by AttachClaim when host is already claimed
