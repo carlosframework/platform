@@ -68,6 +68,8 @@ func TestUpsertRoundTripsAllColumns(t *testing.T) {
 	want := Route{
 		Host: "b.example.com", Slug: "b", Kind: "instance",
 		Socket: "", Addr: "127.0.0.1:8080",
+		Addrs:  "10.0.0.1:3000,10.0.0.2:3000",
+		Health: `{"path":"/up","status":200}`,
 		Status: "ready", LastError: "prior fail",
 		DBPath: "/data/b.db", Version: "abc1234", PrevVersion: "def5678",
 		App: "kass", Pool: "shared", Region: "ie", Channel: "stable",
@@ -88,6 +90,62 @@ func TestUpsertRoundTripsAllColumns(t *testing.T) {
 	}
 	if *got != want {
 		t.Fatalf("round trip mismatch:\n got  %+v\n want %+v", *got, want)
+	}
+}
+
+// An addrs or health change must move the edge's Fingerprint — the edge only
+// reloads on a fingerprint move, so a column it can't see means serving a
+// stale upstream set (or a stale/absent probe) forever.
+func TestFingerprintSeesAddrsAndHealthChanges(t *testing.T) {
+	reg := openTestRegistry(t)
+	if err := reg.Upsert(Route{Host: "m.example.com", Kind: "service", Addrs: "10.0.0.1:3000,10.0.0.2:3000", Status: "ready"}); err != nil {
+		t.Fatal(err)
+	}
+	fp1, err := reg.Fingerprint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.SetUpstreams("m.example.com", "10.0.0.1:3000,10.0.0.3:3000", ""); err != nil {
+		t.Fatal(err)
+	}
+	fp2, err := reg.Fingerprint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fp1 == fp2 {
+		t.Fatal("addrs change invisible to Fingerprint — edge would serve a stale upstream set forever")
+	}
+	if err := reg.SetUpstreams("m.example.com", "10.0.0.1:3000,10.0.0.3:3000", `{"path":"/up","status":200}`); err != nil {
+		t.Fatal(err)
+	}
+	fp3, err := reg.Fingerprint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fp2 == fp3 {
+		t.Fatal("health change invisible to Fingerprint")
+	}
+}
+
+// AddrList must fold the legacy single Addr into a one-element list when
+// Addrs is empty, split Addrs on the comma when it isn't, and return nil
+// (not an empty slice) when the route carries no upstream at all.
+func TestAddrListFoldsLegacyAddr(t *testing.T) {
+	if got := (Route{Addr: "a:1"}).AddrList(); len(got) != 1 || got[0] != "a:1" {
+		t.Fatalf("fold = %v", got)
+	}
+	if got := (Route{Addrs: "a:1,b:2"}).AddrList(); len(got) != 2 || got[1] != "b:2" {
+		t.Fatalf("split = %v", got)
+	}
+	if got := (Route{}).AddrList(); got != nil {
+		t.Fatalf("empty = %v", got)
+	}
+}
+
+func TestSetUpstreamsErrorsOnUnmatchedHost(t *testing.T) {
+	reg := openTestRegistry(t)
+	if err := reg.SetUpstreams("nope.example.com", "a:1", ""); err == nil {
+		t.Fatal("SetUpstreams on an unmatched host: want error, got nil")
 	}
 }
 
