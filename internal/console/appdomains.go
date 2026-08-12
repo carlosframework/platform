@@ -40,7 +40,7 @@ func (s *Server) handleAppDomainAttach(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	host := strings.TrimSpace(r.FormValue("host"))
+	host := strings.ToLower(strings.TrimSpace(r.FormValue("host")))
 	channel := strings.TrimSpace(r.FormValue("channel"))
 
 	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
@@ -75,8 +75,8 @@ func (s *Server) handleAppDomainDetach(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	host := strings.TrimSpace(r.FormValue("host"))
-	if strings.TrimSpace(r.FormValue("confirm")) != host {
+	host := strings.ToLower(strings.TrimSpace(r.FormValue("host")))
+	if strings.ToLower(strings.TrimSpace(r.FormValue("confirm"))) != host {
 		s.renderMessage(w, r, http.StatusUnprocessableEntity, "Refused", "Type the domain exactly to detach it.")
 		return
 	}
@@ -92,11 +92,11 @@ func (s *Server) handleAppDomainDetach(w http.ResponseWriter, r *http.Request) {
 }
 
 // renderDoorRefusal turns a doorRefusal from the Task 3 core into this
-// door's page. 404 MUST be http.NotFound: the family's byte-identical
-// unknown-app answer, not a rendered message that would tell a prober "an
-// app exists here, but this host does not" versus "nothing exists here at
-// all". Every other status renders through renderMessage with the
-// refusal's own status and member-facing text.
+// door's page. 404 MUST be http.NotFound: the stranger's byte-identical
+// 404, not a rendered message that would tell a prober "an app exists
+// here, but this host does not" versus "nothing exists here at all".
+// Every other status renders through renderMessage with the refusal's own
+// status and member-facing text.
 func (s *Server) renderDoorRefusal(w http.ResponseWriter, r *http.Request, ref *doorRefusal) {
 	if ref.Status == http.StatusNotFound {
 		http.NotFound(w, r)
