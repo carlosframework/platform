@@ -164,17 +164,34 @@ Mechanics (all provider-blind, the `dnsProvider` seam is untouched):
   today. Delegated parents get a parent → delegation-target mapping;
   `solveDNS01` publishes at the target. `waitForTXT` polls the original
   name — resolvers follow the CNAME, so it already works.
-- **Declaration — shape AGREED with the #151 session (2026-08-12):**
-  additive optional `wildcard: true` on the domain claim
-  (`internal/domains.Claim` gains `Wildcard bool
-  `json:"wildcard,omitempty"`` — landed on `worktree-route-hostnames`
-  fa5dc0b; absent = today's behavior byte-identical; #151's converge
-  path preserves the field on route repoints). The one field means
-  both halves: "this domain is a delegated wildcard parent for cert
-  issuance" (§4) and "derive a `*.<host>` alias entry to the primary"
-  (§5). The edge derives delegated wildcard parents from claims exactly
-  as it derives `<acct>.<apps-domain>` parents from the route table —
-  no bare env list.
+- **Declaration — two additive claim fields** (the #82 session's
+  catch: one bool must not fuse two orthogonal capabilities):
+  - `wildcard: true` — this domain is a **delegated wildcard parent
+    for cert issuance** (§4 only). Useful alone: one wildcard cert can
+    cover several named aliases without per-host CT-logged certs.
+  - `catchall: true` — **derive the `*.<host>` alias entry** to the
+    primary (§5). Requires `wildcard` (a catch-all no cert can serve
+    is refused at the attach surface, not stored).
+  - On a first-route claim (empty `route`), `catchall` aliases the
+    claim's **own materialized primary route** once #137 reconcile
+    mints it — defined here so the empty-route case is never
+    ambiguous. Woodstar sets both fields.
+  - Shape status: **SETTLED with the #151 session** — both fields
+    declared on `internal/domains.Claim` with the orthogonality and
+    refusal rule in doc comments (`worktree-route-hostnames` 086f150).
+    Absent fields = today's behavior byte-identical. Standing rule
+    from that agreement: #151's converge preserves only DECLARED
+    struct fields, so **any new claim field lands on
+    `internal/domains.Claim` in the same change that first writes
+    it**. Routeless claims are ignored by #151's reconcile, so this
+    spec's derivation owns the empty-route+catchall case outright.
+    The edge derives delegated wildcard parents from claims exactly
+    as it derives `<acct>.<apps-domain>` parents from the route
+    table — no bare env list.
+  - The delegation-CNAME stamp joins the domains GET row as an
+    additive `delegation_status` field (name agreed with #151; their
+    row JSON is additive and the CLI tolerates unknown fields), riding
+    the same read path as the `pointing`/`elsewhere` stamps.
 - **Gate:** the attach surface verifies the delegation CNAME exists
   before enabling (the #82 `pointing`/`elsewhere` stamp spirit) — a
   missing CNAME is an honest stamp, not a silent hourly issuance
