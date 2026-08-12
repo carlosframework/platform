@@ -40,13 +40,19 @@ import (
 const probeTimeout = 2 * time.Second
 
 // Defensive fallbacks for a spec that reaches the prober with a non-positive
-// cadence or count. These duplicate provision.Health.WithDefaults on purpose:
-// WithDefaults runs at MINT time, and mint is not the only writer of a route's
-// health JSON — registry.SetUpstreams writes the column directly, and the
-// route PATCH endpoint will too. A zero interval arriving from any of those
-// must cost one 2s-cadence prober, not an unbounded tight loop against a
-// customer's upstream; a zero fail_after must not fail an upstream away on a
-// single blip, nor a zero rise_after rejoin it on a single pass.
+// cadence or count. Sync runs every incoming spec through
+// provision.Health.WithDefaults, which covers the ZEROES; these clamps exist
+// for what WithDefaults lets through — NEGATIVES — because mint is not the only
+// writer of a route's health JSON (registry.SetUpstreams writes the column
+// directly, and the route PATCH endpoint will too), and neither hand-edited
+// JSON nor a future writer is obliged to be sane.
+//
+// The interval clamp is the load-bearing one: time.NewTicker PANICS on a
+// non-positive duration, so an unclamped interval_ms of -1 (or 0, on any path
+// that reached newHostProber without normalization) would take the whole edge
+// process down — every route on the box, not just the misconfigured one. A
+// non-positive fail_after must likewise not fail an upstream away on a single
+// blip, nor a non-positive rise_after rejoin it on a single pass.
 //
 // Only NON-POSITIVE values are replaced. A deliberately fast interval is the
 // operator's call (and the tests' — they probe at 20ms).
@@ -68,8 +74,8 @@ type UpstreamState struct {
 }
 
 // probeSpec is one route's probing contract, parsed from the registry's health
-// JSON once per Reload. Health is expected (but not required) to have been
-// through WithDefaults — see the clamps above for why "not required".
+// JSON once per Reload. Health need not have been through WithDefaults: Sync
+// normalizes it, so a caller may hand over the raw parse.
 type probeSpec struct {
 	Host   string // route host — the probe's Host header default
 	Addrs  []string
@@ -79,7 +85,8 @@ type probeSpec struct {
 // equal reports whether two specs describe the same probing job. Sync uses it
 // to decide restart-or-leave-alone, so it must cover every field the running
 // goroutine captured: host (the default Host header), the addr list INCLUDING
-// order (round-robin walks it), and the whole health object.
+// order (round-robin walks it), and the whole health object. Sync compares
+// NORMALIZED specs, so Health{} and Health{}.WithDefaults() are equal here.
 func (s probeSpec) equal(o probeSpec) bool {
 	return s.Host == o.Host && s.Health == o.Health && slices.Equal(s.Addrs, o.Addrs)
 }
@@ -231,7 +238,25 @@ func (hp *hostProber) stop() {
 //
 // Specs with no addrs are not probed (nothing to probe); such a host holds no
 // entry, and Live/State report it as absent.
+//
+// Concurrent callers are safe (the set lock serializes the diff), but be aware
+// that a call can BLOCK on stop()ing a retired prober — including one a peer
+// call has installed but not yet started, since the goroutine launch happens
+// after the lock is released. Reload is the single caller today, so this is a
+// note for whoever adds the second one, not a live hazard.
 func (p *proberSet) Sync(want map[string]probeSpec) {
+	// Normalize BEFORE both the compare and the construction. A caller that
+	// hands over a raw Health{} on one Reload and a WithDefaults()ed one on the
+	// next is describing the same probing job; comparing them un-normalized
+	// would call that a change and restart every prober on the box — resetting
+	// every fail/rise run — on each Reload a mixed-path writer triggers.
+	norm := make(map[string]probeSpec, len(want))
+	for host, w := range want {
+		w.Health = w.Health.WithDefaults()
+		norm[host] = w
+	}
+	want = norm
+
 	var retired, started []*hostProber
 
 	p.mu.Lock()
@@ -374,6 +399,10 @@ func (p *proberSet) Stop() {
 	for _, hp := range hps {
 		hp.stop()
 	}
+	// Every probed upstream held an idle connection (MaxIdleConnsPerHost 1);
+	// with no prober left to reuse them they are just sockets on a box that was
+	// told to stop. A later Sync gets fresh ones.
+	p.client.CloseIdleConnections()
 }
 
 // run is one host's probe loop: probe every upstream, wait out the interval,
@@ -398,6 +427,13 @@ func (hp *hostProber) run() {
 // the goroutine's own concurrency at one in-flight request and keeps the log
 // lines of a whole-fleet outage in addr order. The ctx checks are what keep
 // stop() prompt on a route with several dead addrs.
+//
+// Under a TOTAL outage a tick can outlast the interval: N black-holed addrs ×
+// the 2s probe timeout against, say, a 2s cadence. time.Ticker has a one-slot
+// buffer, so the missed ticks collapse into one and the loop simply runs
+// back-to-back rather than queueing a backlog. That is the intended
+// degradation — the probe rate self-limits to "as fast as the timeouts allow"
+// and returns to cadence the moment upstreams answer again.
 //
 // hp.order is read without the lock on purpose: it is fixed by
 // newHostProber before this goroutine is started (an addr set change is a new
@@ -453,6 +489,12 @@ func (hp *hostProber) probe(addr string) error {
 // with their reason. Consecutive counts only: a single pass clears the failure
 // run and a single failure clears the recovery run, which is what makes
 // fail_after/rise_after mean "sustained", not "cumulative".
+//
+// Fails and LastError are the DOWN upstream's explanation, so they survive the
+// passing probes of a recovery and are cleared only on the up transition. Zero
+// them on the first pass instead and the dashboard shows the mid-recovery
+// upstream as `Up:false, Fails:0, LastError:""` — down for no stated reason,
+// which is the one thing an operator staring at a failover must not see.
 func (hp *hostProber) record(addr string, probeErr error) {
 	hp.mu.Lock()
 	st := hp.state[addr]
@@ -463,16 +505,20 @@ func (hp *hostProber) record(addr string, probeErr error) {
 	var transition, reason string
 	switch {
 	case probeErr == nil:
-		st.fails = 0
-		st.lastError = ""
-		if !st.up {
-			st.passes++
-			if st.passes >= hp.riseAt {
-				st.up = true
-				st.passes = 0
-				st.since = time.Now()
-				transition = "up"
-			}
+		if st.up {
+			// Healthy and staying healthy: the failure run ends here.
+			st.fails = 0
+			st.lastError = ""
+			break
+		}
+		st.passes++
+		if st.passes >= hp.riseAt {
+			st.up = true
+			st.passes = 0
+			st.fails = 0
+			st.lastError = ""
+			st.since = time.Now()
+			transition = "up"
 		}
 	default:
 		st.passes = 0
