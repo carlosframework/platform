@@ -233,6 +233,15 @@ func newFakeDomainsConsole(t *testing.T) *fakeDomainsConsole {
 					{"host": "tickets.example.com", "route": "slug.go.tito.io", "status": "live",
 						"dns_status": "pointing", "cert_expires_at": 1799999999},
 					{"host": "new.example.com", "route": "slug.go.tito.io", "status": "pending"},
+					// guide.example.com is not pointing yet and carries guidance —
+					// the row TestRunDomainsAttachPrintsDNSGuidanceWhenNotPointing
+					// and TestRunDomainsListPrintsTable's GUIDANCE-column assertion
+					// exercise, alongside tickets.example.com's pointing case and
+					// new.example.com's no-guidance-yet ("pending", no dns_status
+					// sent at all) case above.
+					{"host": "guide.example.com", "route": "default.go.tito.io", "status": "pending",
+						"dns_status": "elsewhere",
+						"guidance":   "Point an A record for guide.example.com at 203.0.113.5. Checks run every few minutes."},
 				},
 			})
 		default:
@@ -260,6 +269,12 @@ func domainsCLIFixture(t *testing.T) *fakeDomainsConsole {
 	return fc
 }
 
+// TestRunDomainsAttachPrintsAttached also pins the no-infra completion the
+// spec asks for (§5): a successful attach re-fetches the domain list and
+// prints the just-attached host's own DNS stamp — here "pointing", since
+// the fake's fixed GET row for tickets.example.com already carries it — so
+// the command answers "is this live?" without a second `carlos domains
+// list`.
 func TestRunDomainsAttachPrintsAttached(t *testing.T) {
 	fc := domainsCLIFixture(t)
 	fc.attachCreated = true
@@ -270,8 +285,28 @@ func TestRunDomainsAttachPrintsAttached(t *testing.T) {
 	if fc.lastAttachBody.Host != "tickets.example.com" || fc.lastAttachBody.Route != "slug.go.tito.io" {
 		t.Fatalf("console saw body %+v", fc.lastAttachBody)
 	}
-	if !strings.Contains(buf.String(), "attached tickets.example.com -> slug.go.tito.io") {
-		t.Fatalf("stdout = %q, want the attached confirmation", buf.String())
+	out := buf.String()
+	if !strings.Contains(out, "attached tickets.example.com -> slug.go.tito.io") {
+		t.Fatalf("stdout = %q, want the attached confirmation", out)
+	}
+	if !strings.Contains(out, "DNS: pointing") {
+		t.Fatalf("stdout = %q, want the DNS stamp line completing the job", out)
+	}
+}
+
+// TestRunDomainsAttachPrintsDNSGuidanceWhenNotPointing pins the other arm:
+// a host whose DNS is not pointing yet gets the console's own guidance text
+// verbatim, ending the command's output with exactly what the member still
+// has to do (spec §5's "completes the job or says exactly what is left").
+func TestRunDomainsAttachPrintsDNSGuidanceWhenNotPointing(t *testing.T) {
+	domainsCLIFixture(t)
+	buf := captureStdout(t)
+
+	runDomains([]string{"attach", "-app", "tito", "-route", "default.go.tito.io", "guide.example.com"})
+
+	want := "DNS: elsewhere — Point an A record for guide.example.com at 203.0.113.5. Checks run every few minutes."
+	if out := buf.String(); !strings.Contains(out, want) {
+		t.Fatalf("stdout = %q, want it to contain %q", out, want)
 	}
 }
 
@@ -314,8 +349,11 @@ func TestRunDomainsDetachPrintsWasNotAttached(t *testing.T) {
 	}
 }
 
-// TestRunDomainsListPrintsTable: the list table carries every column and
-// falls back to "-" for the row with no dns_status/cert_expires_at.
+// TestRunDomainsListPrintsTable: the list table carries every column
+// (including the GUIDANCE column added for the no-infra rule — the DNS
+// stamp alone tells a member DNS is wrong, but only guidance tells them
+// what to do about it) and falls back to "-" for a row with no
+// dns_status/cert_expires_at/guidance.
 func TestRunDomainsListPrintsTable(t *testing.T) {
 	domainsCLIFixture(t)
 	buf := captureStdout(t)
@@ -324,16 +362,18 @@ func TestRunDomainsListPrintsTable(t *testing.T) {
 
 	out := buf.String()
 	for _, want := range []string{
-		"HOST", "ROUTE", "STATUS", "DNS", "CERT-EXPIRES",
+		"HOST", "ROUTE", "STATUS", "DNS", "CERT-EXPIRES", "GUIDANCE",
 		"tickets.example.com", "slug.go.tito.io", "live", "pointing", "2027-01-15",
 		"new.example.com", "pending",
+		"guide.example.com", "elsewhere",
+		"Point an A record for guide.example.com at 203.0.113.5. Checks run every few minutes.",
 	} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("stdout missing %q:\n%s", want, out)
 		}
 	}
-	// The pending row's dns/cert columns must read "-", not a stray zero or
-	// blank cell that would misalign the table.
+	// The pending row's dns/cert/guidance columns must read "-", not a
+	// stray zero or blank cell that would misalign the table.
 	lines := strings.Split(out, "\n")
 	var pendingLine string
 	for _, l := range lines {

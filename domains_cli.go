@@ -81,8 +81,9 @@ func runDomainsAttach(args []string) {
 	}
 	sess := requireAPISession("attach", *consoleFlag)
 	printUsing(stdout, sess)
-	created, resolvedRoute, err := sess.domainAttach(context.Background(), apiAccount(acctRaw, acctIDRaw),
-		*app, host, strings.TrimSpace(*route), "", "")
+	acct := apiAccount(acctRaw, acctIDRaw)
+	ctx := context.Background()
+	created, resolvedRoute, err := sess.domainAttach(ctx, acct, *app, host, strings.TrimSpace(*route), "", "")
 	if err != nil {
 		log.Fatalf("domains attach: %v", err)
 	}
@@ -90,6 +91,43 @@ func runDomainsAttach(args []string) {
 		fmt.Fprintf(stdout, "%s %s -> %s\n", colorFor(stdout).ok("attached"), host, resolvedRoute)
 	} else {
 		fmt.Fprintf(stdout, "%s %s -> %s\n", colorFor(stdout).ok("already attached"), host, resolvedRoute)
+	}
+	printDomainDNSLine(ctx, sess, acct, *app, host)
+}
+
+// printDomainDNSLine completes the job `carlos domains attach` promises
+// (spec §5: "Attach output always ends with the DNS records to create and
+// the current stamp — the command completes the job or says exactly what is
+// left"): it re-fetches the domain list and prints the just-attached host's
+// own DNS stamp, so the member never needs a second command (let alone a
+// console visit) to learn whether the domain is live. Degrades quietly on a
+// list failure or a missing row (an old console, or a claim the sweep has
+// not reached yet with no readable answer) — the attach line above already
+// reported the thing that matters (whether the write happened), so a DNS
+// line this call cannot back up is skipped rather than guessed at.
+func printDomainDNSLine(ctx context.Context, sess *apiSession, acct apiAcct, app, host string) {
+	domains, err := sess.domainList(ctx, acct, app)
+	if err != nil {
+		return
+	}
+	for _, d := range domains {
+		if d.Host != host {
+			continue
+		}
+		if d.DNSStatus == "pointing" {
+			fmt.Fprintln(stdout, "DNS: pointing")
+			return
+		}
+		dns := d.DNSStatus
+		if dns == "" {
+			dns = "pending"
+		}
+		if d.Guidance != "" {
+			fmt.Fprintf(stdout, "DNS: %s — %s\n", dns, d.Guidance)
+		} else {
+			fmt.Fprintf(stdout, "DNS: %s\n", dns)
+		}
+		return
 	}
 }
 
@@ -134,7 +172,7 @@ func runDomainsList(args []string) {
 		log.Fatalf("domains list: %v", err)
 	}
 	w := newTable(stdout)
-	fmt.Fprintln(w, "HOST\tROUTE\tSTATUS\tDNS\tCERT-EXPIRES")
+	fmt.Fprintln(w, "HOST\tROUTE\tSTATUS\tDNS\tCERT-EXPIRES\tGUIDANCE")
 	for _, r := range recs {
 		dns := r.DNSStatus
 		if dns == "" {
@@ -144,7 +182,11 @@ func runDomainsList(args []string) {
 		if r.CertExpiresAt > 0 {
 			cert = time.Unix(r.CertExpiresAt, 0).UTC().Format("2006-01-02")
 		}
-		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\n", r.Host, r.Route, r.Status, dns, cert)
+		guidance := r.Guidance
+		if guidance == "" {
+			guidance = "-"
+		}
+		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\n", r.Host, r.Route, r.Status, dns, cert, guidance)
 	}
 	w.Flush()
 }

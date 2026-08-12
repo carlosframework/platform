@@ -171,7 +171,14 @@ it:
 
 The GET carries the DNS stamp per host (`pointing` / `elsewhere`, the
 existing Domains-table machinery pointed at attached hosts) plus what to
-create: A/AAAA targets for an apex, CNAME target otherwise.
+create: an A-record instruction naming this deployment's edge IPs
+(`domainGuidance`, `internal/console/view.go`), the same wording whether the
+host is an apex or not. The CNAME-for-non-apex split named in an earlier
+draft of this line was never built — the console has one guidance path, not
+two, and every surface (Settings, `carlos domains`, `carlos deploy`'s DNS
+exit) reads it verbatim, so they can never disagree. A CNAME option for
+non-apex hosts is future polish, not a correctness gap: an A record at the
+edge IPs works for any host shape.
 
 ## 5. `carlos deploy -host` completes the story
 

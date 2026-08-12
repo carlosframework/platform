@@ -420,10 +420,26 @@ func attachUnclaimedHost(ctx context.Context, sess *apiSession, acct apiAcct, ap
 	if kind == "static" {
 		attachKind = kind
 	}
-	if _, _, err := sess.domainAttach(ctx, acct, app, host, "", attachKind, channel); err != nil {
+	// The door, not this call's own request, decides alias-vs-first-route
+	// (spec §4's "one deliberate asymmetry"): resolvedRoute is the host
+	// itself on a genuine first-route attach, or a DIFFERENT route when the
+	// app already had one ready and the door aliased onto it instead —
+	// which can happen even though attachKind asked for "static", since a
+	// ready route always wins over minting a second one (§1's yes/no
+	// split lives door-side). Printing attachKind/channel unconditionally
+	// here would claim a first route was minted when the door actually
+	// aliased, so the two cases get two different lines, and the alias one
+	// never names a channel — an alias serves the primary's channel, not
+	// one of its own.
+	_, resolvedRoute, err := sess.domainAttach(ctx, acct, app, host, "", attachKind, channel)
+	if err != nil {
 		log.Fatalf("deploy: attach %s: %v", host, err)
 	}
-	fmt.Fprintf(stdout, "%s %s (first route: %s, channel %s)\n", colorFor(stdout).ok("attached"), host, attachKind, channel)
+	if resolvedRoute == host {
+		fmt.Fprintf(stdout, "%s %s (first route: %s, channel %s)\n", colorFor(stdout).ok("attached"), host, attachKind, channel)
+	} else {
+		fmt.Fprintf(stdout, "%s %s (aliases %s)\n", colorFor(stdout).ok("attached"), host, resolvedRoute)
+	}
 }
 
 // hostHasInstance reports whether host is already answered by one of the

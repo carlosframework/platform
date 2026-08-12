@@ -615,6 +615,12 @@ type deployFakeConsole struct {
 	domainsListStatus int // 0 = normal 200 JSON list; else this status with a plain (non-JSON) body — simulates an old console (404) or an unwell one (5xx)
 	attachStatus      int // 0 = normal 201; else this status with an {"error": attachErrMsg} body
 	attachErrMsg      string
+	// attachRouteOverride, when non-empty, is the "route" the POST /domains
+	// response names instead of echoing the attached host — simulating the
+	// door aliasing this host onto an existing route rather than minting it
+	// as a first route, the review#1 case attachUnclaimedHost must read off
+	// the door's own answer rather than assume.
+	attachRouteOverride string
 }
 
 func newDeployFakeConsole(t *testing.T, shipVersion string) *deployFakeConsole {
@@ -650,7 +656,7 @@ func newDeployFakeConsole(t *testing.T, shipVersion string) *deployFakeConsole {
 	mux.HandleFunc("POST /api/cli/apps/{account}/{app}/domains", func(w http.ResponseWriter, r *http.Request) {
 		fc.record(r)
 		fc.mu.Lock()
-		status, errMsg := fc.attachStatus, fc.attachErrMsg
+		status, errMsg, routeOverride := fc.attachStatus, fc.attachErrMsg, fc.attachRouteOverride
 		fc.mu.Unlock()
 		if status != 0 {
 			w.WriteHeader(status)
@@ -661,7 +667,11 @@ func newDeployFakeConsole(t *testing.T, shipVersion string) *deployFakeConsole {
 			Host string `json:"host"`
 		}
 		json.NewDecoder(r.Body).Decode(&in)
-		json.NewEncoder(w).Encode(map[string]any{"host": in.Host, "route": in.Host, "created": true})
+		route := in.Host
+		if routeOverride != "" {
+			route = routeOverride
+		}
+		json.NewEncoder(w).Encode(map[string]any{"host": in.Host, "route": route, "created": true})
 	})
 	mux.HandleFunc("POST /api/cli/apps/{account}/{app}/releases", func(w http.ResponseWriter, r *http.Request) {
 		fc.record(r)
@@ -706,6 +716,12 @@ func (fc *deployFakeConsole) setAttachRefusal(status int, msg string) {
 	fc.mu.Lock()
 	defer fc.mu.Unlock()
 	fc.attachStatus, fc.attachErrMsg = status, msg
+}
+
+func (fc *deployFakeConsole) setAttachRouteOverride(route string) {
+	fc.mu.Lock()
+	defer fc.mu.Unlock()
+	fc.attachRouteOverride = route
 }
 
 func (fc *deployFakeConsole) record(r *http.Request) {
@@ -811,6 +827,66 @@ func TestDeployAutoAttachesUnclaimedStaticHost(t *testing.T) {
 	}
 	if idx := fc.callIndex("POST /api/cli/apps/ops/sitely/releases"); idx < 0 {
 		t.Fatalf("ship never happened on the re-run: %v", fc.calls)
+	}
+
+	checkNoRegistry()
+}
+
+// TestDeployAutoAttachPrintsAliasWordingOnDifferingRoute is final-review
+// finding #1: attachUnclaimedHost must print off the door's OWN answer, not
+// assume "first route" just because that's what it asked for. A console
+// that resolves this deploy's -host to a DIFFERENT route than the host
+// itself — the alias case, e.g. because the app already had a ready route
+// by the time the door decided (spec §1's yes/no split lives door-side,
+// not in what this call sent) — must get the "aliases <route>" line with
+// no channel named; a channel belongs to the primary route, and an alias
+// serves whatever channel that primary already follows.
+func TestDeployAutoAttachPrintsAliasWordingOnDifferingRoute(t *testing.T) {
+	useTempCredentials(t)
+	clearDeploymentEnv(t)
+	checkNoRegistry := requireNoRegistryTouch(t)
+
+	const (
+		app     = "sitely"
+		host    = "alias.example.test"
+		primary = "sitely.canary.oncarlos.test"
+		channel = "canary/site"
+	)
+	fc := newDeployFakeConsole(t, "sha0001")
+	fc.setAttachRouteOverride(primary)
+	credFile, err := loadCredentials()
+	if err != nil {
+		t.Fatal(err)
+	}
+	credFile.put(credential{Console: fc.ts.URL, Address: "paul@keymail.dev", Token: "cli-token",
+		ExpiresAt: time.Now().Add(time.Hour)})
+	if err := credFile.save(); err != nil {
+		t.Fatal(err)
+	}
+
+	edgeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Carlos-Version", "sha0001")
+	}))
+	defer edgeSrv.Close()
+	origOrigin := watchOrigin
+	watchOrigin = func(h string) string { return edgeSrv.URL }
+	defer func() { watchOrigin = origOrigin }()
+
+	siteDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(siteDir, "index.html"), []byte("v1"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	buf := captureStdout(t)
+	runDeploy([]string{"-app", app, "-account", "ops", "-kind", "static", "-version", "sha0001",
+		"-channel", channel, "-host", host, "-timeout", "5s", siteDir})
+	out := buf.String()
+
+	if want := "attached " + host + " (aliases " + primary + ")"; !strings.Contains(out, want) {
+		t.Fatalf("stdout = %q, want the alias wording naming the door's resolved route %q", out, primary)
+	}
+	if strings.Contains(out, "first route") || strings.Contains(out, "channel "+channel) {
+		t.Fatalf("stdout wrongly named a channel for an alias attach (a channel belongs to the primary):\n%s", out)
 	}
 
 	checkNoRegistry()
