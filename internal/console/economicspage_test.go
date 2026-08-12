@@ -170,3 +170,64 @@ func TestEconomicsDefaultScenarioValid(t *testing.T) {
 		t.Fatalf("DefaultScenario: %v", err)
 	}
 }
+
+// TestEconomicsPageBillServicesGuardShape is a structural stand-in for a
+// browser test (none exists in this suite — no headless DOM): it greps the
+// SERVED page for the exact guard shapes the fix-round review demanded, so
+// a future edit that reintroduces either bug fails a test instead of only
+// a manual re-review.
+//
+// Finding 1 (economics.html, fix round 1): the original one-line ternary
+// `(boxes.length > 0 && checked.length < boxes.length) ? checked : []`
+// wrote [] whenever no bill checkboxes existed on screen — clobbering the
+// base scenario's saved bill_services from an unrelated keystroke in the
+// manual-bill-entry form sharing #econ-live. The fix wraps the whole
+// bill_services branch in `if (boxes.length > 0)`, leaving sc.bill_services
+// untouched when there are no checkboxes at all.
+//
+// Finding 2: an all-unchecked selection is not a representable
+// reconciliation state (the empty list already means "count everything").
+// The fix keeps a lastNonEmptyBillServices variable and an inline
+// #bill-services-zero-note the script shows exactly when every checkbox is
+// unchecked.
+func TestEconomicsPageBillServicesGuardShape(t *testing.T) {
+	fx := newConsoleFixture(t)
+	seedEconomicsGolden(t, fx)
+	c := signInPaul(t, fx)
+	if err := fx.st.SetOperator("paul@keymail.dev", true); err != nil {
+		t.Fatal(err)
+	}
+	status, _, body := get(t, c, fx.ts.URL+"/fleet/economics")
+	if status != 200 {
+		t.Fatalf("/fleet/economics = %d, want 200:\n%s", status, body)
+	}
+
+	old := "(boxes.length > 0 && checked.length < boxes.length) ? checked : []"
+	if strings.Contains(body, old) {
+		t.Fatalf("/fleet/economics still contains the pre-fix ungated ternary %q — Finding 1 regressed", old)
+	}
+	for _, want := range []string{
+		// Finding 1: the bill_services branch is gated on boxes existing,
+		// so a page with no bill on screen never touches sc.bill_services.
+		`if (boxes.length > 0) {`,
+		// Finding 2: the last-non-empty-selection fallback and its visible
+		// note both exist, wired to the all-unchecked branch.
+		"lastNonEmptyBillServices",
+		`id="bill-services-zero-note"`,
+		"sc.bill_services = lastNonEmptyBillServices !== null ? lastNonEmptyBillServices : sc.bill_services;",
+		"setBillServicesZeroNote(true)",
+		"setBillServicesZeroNote(false)",
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("/fleet/economics missing guard-shape string %q", want)
+		}
+	}
+
+	// The header comment claiming a "Project" transliteration was dropped
+	// (the script renders no projections) — check the doc-comment line
+	// itself, not the word in isolation (which could legitimately appear
+	// elsewhere, e.g. an English sentence using "project" as a verb).
+	if strings.Contains(body, "AllocateBox/PriceAccount/Project") {
+		t.Fatalf("/fleet/economics still claims a Project transliteration in its header comment")
+	}
+}

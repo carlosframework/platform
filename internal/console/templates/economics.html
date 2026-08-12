@@ -3,7 +3,7 @@
      is already priced under the active scenario (economicsview.go) — the
      ONE inline <script> at the foot only RE-computes in place when an
      operator tweaks a knob, transliterating
-     internal/economics/compute.go's AllocateBox/PriceAccount/Project
+     internal/economics/compute.go's AllocateBox/PriceAccount
      function-for-function (same names, JS-cased) so drift between the two
      is reviewable at a glance. With JS off, every number above stays
      exactly what the server rendered, and the knob drawer's only working
@@ -134,7 +134,22 @@
      reconciliation. Once anything is unchecked, bill_services carries
      exactly the checked set. billServiceChecked (server.go) and the inline
      script's JS twin of the same name are the ONE place this rule is
-     encoded — nowhere else re-derives it. */}}
+     encoded — nowhere else re-derives it.
+
+     Two corollaries the inline script's readScenarioFromDOM enforces
+     (controller ruling, fix round 1):
+       - Empty-means-all is only a READING of an empty list, never a
+         WRITING instruction: when this period's page shows no checkboxes
+         at all (no bill on screen), the save field must pass the base
+         scenario's bill_services through untouched, not overwrite it to
+         [] — the manual bill-entry form shares #econ-live's delegated
+         listener, so a keystroke there must not clobber a reconciliation
+         selection made on a DIFFERENT period's checkboxes.
+       - "Count zero services" is not a meaningful reconciliation state
+         (there is no tri-state to invent between "all" and "some"): when
+         every checkbox is unchecked, the hidden save field keeps the last
+         selection that had at least one box checked, and the drawer shows
+         a note that the all-unchecked view is live-only, not saveable. */}}
 {{$billChecked := sumBillServicesChecked $curBill.Services .Economics.Scenario.BillServices}}
 {{$delta := sub $billChecked $modelTotal}}
 <div class="tablewrap">
@@ -250,6 +265,11 @@
   </div>
   <label><input type="checkbox" name="activate" value="1"> Activate</label>
   <button type="submit">Save scenario</button>
+  {{/* Hidden by default; the inline script shows it (display:"") exactly
+       when every "counts as CARLOS" checkbox is unchecked — the state the
+       save field refuses to persist (see the template comment by the bill
+       table). */}}
+  <p class="small error" id="bill-services-zero-note" style="display:none">At least one service must count — unchecking all shows a zero model line but is not saveable as a selection.</p>
 </form>
 </details>
 </div>
@@ -266,6 +286,20 @@
   if (!dataEl) { return; }
   var payload;
   try { payload = JSON.parse(dataEl.textContent); } catch (e) { return; }
+
+  // lastNonEmptyBillServices remembers the most recent "counts as CARLOS"
+  // selection that had at least one box checked, seeded from the scenario
+  // the page loaded with — readScenarioFromDOM's zero-checked branch reads
+  // this instead of ever serializing an empty (== "count everything",
+  // the opposite meaning) selection. null until either the loaded scenario
+  // or this session has seen a non-empty selection.
+  var lastNonEmptyBillServices = (payload.scenario.bill_services && payload.scenario.bill_services.length > 0)
+    ? payload.scenario.bill_services
+    : null;
+  function setBillServicesZeroNote(show) {
+    var el = document.getElementById("bill-services-zero-note");
+    if (el) { el.style.display = show ? "" : "none"; }
+  }
 
   // HoursPerMonth mirrors internal/economics/compute.go's exported constant
   // of the same name — the proration every hour-denominated rate uses to
@@ -470,13 +504,42 @@
     sc.free_tier.mem_gb_hours = numVal("knob-ft-mem-gb-hours");
     sc.free_tier.storage_gb = numVal("knob-ft-storage-gb");
 
+    // See the template comment by the bill table (the two corollaries
+    // block) for both rules enforced below.
     var boxes = document.querySelectorAll(".bill-service-checkbox");
-    var checked = [];
-    boxes.forEach(function (el) { if (el.checked) { checked.push(el.getAttribute("data-service")); } });
-    // Empty means "every service counts" (billServiceChecked's default) —
-    // so leaving every box checked writes [] back, not an equivalent,
-    // brittle explicit list of every service name on the bill.
-    sc.bill_services = (boxes.length > 0 && checked.length < boxes.length) ? checked : [];
+    if (boxes.length > 0) {
+      var checked = [];
+      boxes.forEach(function (el) { if (el.checked) { checked.push(el.getAttribute("data-service")); } });
+      if (checked.length > 0) {
+        // Empty means "every service counts" (billServiceChecked's
+        // default) — so leaving every box checked writes [] back, not an
+        // equivalent, brittle explicit list of every service name on the
+        // bill.
+        sc.bill_services = checked.length < boxes.length ? checked : [];
+        lastNonEmptyBillServices = sc.bill_services;
+        setBillServicesZeroNote(false);
+      } else {
+        // All unchecked: "count zero services" is not a representable
+        // reconciliation state (empty already means "count everything",
+        // the opposite meaning). Keep the save field at the last
+        // selection that had at least one box checked this session, or —
+        // if the operator hasn't touched a checkbox yet — the base
+        // scenario's own saved list, either way never [].  The live
+        // model/bill numbers on screen may still show the all-unchecked
+        // $0 total; only the SAVED state declines to represent it, which
+        // is why the note below exists.
+        sc.bill_services = lastNonEmptyBillServices !== null ? lastNonEmptyBillServices : sc.bill_services;
+        setBillServicesZeroNote(true);
+      }
+    }
+    // boxes.length === 0: no bill is on screen for this period, so there
+    // is nothing to derive a selection from — sc.bill_services stays
+    // exactly what the clone of base already carries, untouched. Without
+    // this early-out, a keystroke in the unrelated manual-bill-entry form
+    // (inside the same #econ-live listener scope) would fire recompute()
+    // and clobber a reconciliation selection made against a DIFFERENT
+    // period's bill into [] — the fix-round finding this whole branch
+    // exists for.
     return sc;
   }
 
