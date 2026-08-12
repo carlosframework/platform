@@ -97,20 +97,163 @@ func resolveMode(consoleFlag string) (*apiSession, error) {
 			// them here would tell someone who has in fact logged in before
 			// that nothing is configured at all.
 			if expired := expiredCredentialFirst(); expired != nil {
-				return nil, fmt.Errorf("the credential for %s expired — run: carlos auth login -console %s",
-					expired.Console, expired.Console)
+				err = &notLoggedInError{Console: expired.Console, Expired: true,
+					msg: fmt.Sprintf("the credential for %s expired — run: carlos auth login -console %s",
+						expired.Console, expired.Console)}
+			} else {
+				err = errNoDeploymentTarget
 			}
-			return nil, fmt.Errorf("no deployment target configured: " +
-				"set CARLOS_DEPLOYMENT_BUCKET (or CARLOS_DEPLOYMENT_DIR) for direct bucket access, " +
-				"or run carlos auth login -console <url> to work through a console")
 		}
-		return nil, err
+		// A terminal gets the remedy offered, not just named (#162): log in
+		// right here and CONTINUE the command the user actually typed.
+		// Scripts, n, and EOF keep the exact errors built above.
+		cred, err = offerLogin(err, consoleFlag)
+		if err != nil {
+			return nil, err
+		}
 	}
 	return &apiSession{
 		c:       newConsoleClient(cred.Console, cred.Token),
 		console: cred.Console,
 		address: cred.Address,
 	}, nil
+}
+
+// consoleMovedError is a permanent-redirect answer from a console (#160):
+// the host this CLI was pointed at now lives somewhere else, and the
+// message carries the whole story — a script that hits it needs no oracle.
+type consoleMovedError struct{ From, To string }
+
+func (e *consoleMovedError) Error() string {
+	return fmt.Sprintf("this console has moved: %s -> %s — run: carlos auth login -console %s",
+		e.From, e.To, e.To)
+}
+
+// consoleMoved inspects one response for a console-shaped redirect. Only a
+// PERMANENT redirect (301/308) whose Location names an ABSOLUTE origin
+// normalizeConsole would accept (https, or http strictly on-box) and that
+// differs from the one dialed counts — 302/307 are what SSO walls and
+// identity proxies answer with, and reading those as "the console moved"
+// would offer a login to accounts.google.com; a same-origin or path-level
+// redirect stays a plain unexpected status; and a Location the CLI would
+// refuse to log in to is never surfaced as a destination. The Location is
+// trusted for DISPLAY AND PROMPTING only: nothing follows it, and no
+// credential exists until the human confirms the device flow against it.
+func consoleMoved(from string, status int, location string) *consoleMovedError {
+	switch status {
+	case http.StatusMovedPermanently, http.StatusPermanentRedirect:
+	default:
+		return nil
+	}
+	u, err := url.Parse(location)
+	if err != nil || !u.IsAbs() || u.Host == "" {
+		return nil
+	}
+	origin, err := normalizeConsole(u.Scheme + "://" + u.Host)
+	if err != nil || origin == from {
+		return nil
+	}
+	return &consoleMovedError{From: from, To: origin}
+}
+
+// consoleMovedOffered makes the offer once-per-process: polling verbs
+// (`logs -f`, authLogin's approval loop) hit the same 3xx every interval,
+// and prompting on each would eat the terminal's stdin; and the offer
+// itself runs authLogin, whose polls reach these same response sites — the
+// guard is also the re-entrancy stop for a redirect chain. After the one
+// offer (taken or declined), every further hit is the typed error.
+var consoleMovedOffered bool
+
+// quietConsoleOffers suppresses the offer entirely — set around calls
+// whose contract is to degrade silently (whoami's memberships bonus line),
+// where even one prompt would make a working command look broken.
+var quietConsoleOffers bool
+
+// offerConsoleMoved is the terminal's version of consoleMovedError: explain
+// the move, offer the standard device flow against the new host, and — when
+// a .carlos/config names the old console — offer to repoint it (keeping
+// every other key, account included: the pair moves together). The verb
+// still ends nonzero: its request died against the old host mid-flight, and
+// "logged in — re-run your command" is the honest state.
+func offerConsoleMoved(e *consoleMovedError) error {
+	if !interactiveTerminal() || quietConsoleOffers || consoleMovedOffered {
+		return e
+	}
+	consoleMovedOffered = true
+	fmt.Fprintf(stdout, "this console has moved: %s -> %s\n", e.From, e.To)
+	if !promptYes(stdout, fmt.Sprintf("log in to %s now? [y/N] ", e.To)) {
+		return e
+	}
+	if err := authLogin(stdout, []string{"-console", e.To}); err != nil {
+		return err
+	}
+	if cfgConsole, src, err := configDefault(); err == nil && cfgConsole == e.From && src != "" {
+		// The destination is named in the prompt, not only the file: a y
+		// here changes where future ships go, and that must never rest on
+		// remembering what the previous prompt said.
+		if promptYes(stdout, fmt.Sprintf("update %s to point at %s too? [y/N] ", src, e.To)) {
+			if err := saveConfigFile(src, e.To, 0o755); err != nil {
+				warnf(stdout, "not updated (%s): %v", src, err)
+			} else {
+				mutedf(stdout, "updated: %s now names %s", src, e.To)
+			}
+		}
+	}
+	return fmt.Errorf("logged in to %s — re-run your command against it", e.To)
+}
+
+// errNoDeploymentTarget is resolveMode's "nothing configured at all"
+// refusal — a var so offerLogin can recognize it by identity rather than
+// by matching its wording.
+var errNoDeploymentTarget = errors.New("no deployment target configured: " +
+	"set CARLOS_DEPLOYMENT_BUCKET (or CARLOS_DEPLOYMENT_DIR) for direct bucket access, " +
+	"or run carlos auth login -console <url> to work through a console")
+
+// offerLogin is the interactive half of resolveMode's refusals (#162). On
+// a terminal, a refusal that names a console offers to run the device flow
+// against it right now; the nothing-configured refusal asks for a URL
+// (typing one IS the consent — no second prompt). Everything else — and
+// every non-terminal caller — gets the original error back verbatim. The
+// login flow itself is authLogin, unchanged: browser approval, per-origin
+// credential, no shortcuts.
+func offerLogin(origErr error, consoleFlag string) (*credential, error) {
+	if !interactiveTerminal() {
+		return nil, origErr
+	}
+	var target string
+	var nle *notLoggedInError
+	switch {
+	case errors.As(origErr, &nle):
+		if nle.Expired {
+			fmt.Fprintf(stdout, "your login for %s has expired\n", nle.Console)
+			if !promptYes(stdout, "log in again now? [y/N] ") {
+				return nil, origErr
+			}
+		} else {
+			fmt.Fprintf(stdout, "not logged in to %s\n", nle.Console)
+			if !promptYes(stdout, "log in now? [y/N] ") {
+				return nil, origErr
+			}
+		}
+		target = nle.Console
+	case errors.Is(origErr, errNoDeploymentTarget):
+		fmt.Fprintln(stdout, "no console configured and no login found.")
+		raw := promptLine(stdout, "console URL (e.g. https://console.carloku.com): ")
+		if raw == "" {
+			return nil, origErr
+		}
+		n, err := normalizeConsole(raw)
+		if err != nil {
+			return nil, err
+		}
+		target = n
+	default:
+		return nil, origErr
+	}
+	if err := authLogin(stdout, []string{"-console", target}); err != nil {
+		return nil, err
+	}
+	return loggedInCredential(consoleFlag)
 }
 
 // noCredentialsMsg is (*credentialFile).pick's exact wording (auth.go) for
@@ -422,6 +565,9 @@ func (s *apiSession) getJSON(ctx context.Context, path string) (int, []byte, err
 		return 0, nil, err
 	}
 	defer res.Body.Close()
+	if merr := consoleMoved(s.c.base, res.StatusCode, res.Header.Get("Location")); merr != nil {
+		return res.StatusCode, nil, offerConsoleMoved(merr)
+	}
 	body, err := io.ReadAll(io.LimitReader(res.Body, 1<<20))
 	if err != nil {
 		return res.StatusCode, nil, err
@@ -452,6 +598,9 @@ func (s *apiSession) postJSON(ctx context.Context, path string, in any) (int, []
 		return 0, nil, err
 	}
 	defer res.Body.Close()
+	if merr := consoleMoved(s.c.base, res.StatusCode, res.Header.Get("Location")); merr != nil {
+		return res.StatusCode, nil, offerConsoleMoved(merr)
+	}
 	body, err := io.ReadAll(io.LimitReader(res.Body, 1<<20))
 	if err != nil {
 		return res.StatusCode, nil, err
@@ -1141,6 +1290,9 @@ func (s *apiSession) ledgerBlob(ctx context.Context, a apiAcct, app, name string
 		return "", err
 	}
 	defer res.Body.Close()
+	if merr := consoleMoved(s.c.base, res.StatusCode, res.Header.Get("Location")); merr != nil {
+		return "", offerConsoleMoved(merr)
+	}
 	respBody, err := io.ReadAll(io.LimitReader(res.Body, 1<<20))
 	if err != nil {
 		return "", err
@@ -1180,6 +1332,9 @@ func (s *apiSession) putJSON(ctx context.Context, path string, in any) (int, []b
 		return 0, nil, err
 	}
 	defer res.Body.Close()
+	if merr := consoleMoved(s.c.base, res.StatusCode, res.Header.Get("Location")); merr != nil {
+		return res.StatusCode, nil, offerConsoleMoved(merr)
+	}
 	body, err := io.ReadAll(io.LimitReader(res.Body, 1<<20))
 	if err != nil {
 		return res.StatusCode, nil, err
@@ -1341,6 +1496,9 @@ func (s *apiSession) deleteJSON(ctx context.Context, path string) (int, []byte, 
 		return 0, nil, err
 	}
 	defer res.Body.Close()
+	if merr := consoleMoved(s.c.base, res.StatusCode, res.Header.Get("Location")); merr != nil {
+		return res.StatusCode, nil, offerConsoleMoved(merr)
+	}
 	body, err := io.ReadAll(io.LimitReader(res.Body, 1<<20))
 	if err != nil {
 		return res.StatusCode, nil, err

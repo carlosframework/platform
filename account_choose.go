@@ -49,6 +49,37 @@ var interactiveTerminal = func() bool {
 // tests for the same reason interactiveTerminal is a var.
 var chooserIn io.Reader = os.Stdin
 
+// chooserSc is the ONE scanner over chooserIn, rebound when a test swaps
+// the reader. One scanner, not one per prompt: a Scanner buffers ahead, so
+// a second Scanner on the same reader would find the bytes the first one
+// already swallowed — the second answer in "y\ny\n" simply vanishes.
+var chooserSc *bufio.Scanner
+var chooserScFor io.Reader
+
+func chooserScanner() *bufio.Scanner {
+	if chooserSc == nil || chooserScFor != chooserIn {
+		chooserSc = bufio.NewScanner(chooserIn)
+		chooserScFor = chooserIn
+	}
+	return chooserSc
+}
+
+// promptLine prints one prompt and reads one trimmed line; EOF answers "".
+func promptLine(out io.Writer, prompt string) string {
+	fmt.Fprint(out, prompt)
+	sc := chooserScanner()
+	if !sc.Scan() {
+		return ""
+	}
+	return strings.TrimSpace(sc.Text())
+}
+
+// promptYes asks a y/N question; only y/Y is yes, EOF and everything else
+// is no.
+func promptYes(out io.Writer, prompt string) bool {
+	return strings.EqualFold(promptLine(out, prompt), "y")
+}
+
 // chooseAccount asks which account an omitted -account means, then — when
 // saveDest names a file — whether to remember the answer there (the caller
 // writes the config; this function only asks). An empty saveDest skips the
@@ -64,6 +95,12 @@ func chooseAccount(in io.Reader, out io.Writer, console string, accts []apiAccou
 		fmt.Fprintf(out, "  %d. %s (%s)\n", i+1, a.Name, a.Sqid)
 	}
 	sc := bufio.NewScanner(in)
+	if in == chooserIn {
+		// The process-wide input shares the process-wide scanner — a private
+		// one here would buffer past the chooser's answers and starve any
+		// later promptLine (see chooserScanner).
+		sc = chooserScanner()
+	}
 	var picked *apiAccountEntry
 	for attempt := 0; attempt < 2 && picked == nil; attempt++ {
 		fmt.Fprintf(out, "account [1-%d]: ", len(accts))

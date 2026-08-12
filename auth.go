@@ -285,11 +285,13 @@ func (f *credentialFile) pick(console string) (*credential, error) {
 		}
 		c := f.find(want)
 		if c == nil {
-			return nil, fmt.Errorf("not logged in to %s%s — run: carlos auth login -console %s", want, from, want)
+			return nil, &notLoggedInError{Console: want,
+				msg: fmt.Sprintf("not logged in to %s%s — run: carlos auth login -console %s", want, from, want)}
 		}
 		if c.Expired(time.Now()) {
-			return nil, fmt.Errorf("the credential for %s%s expired %s — run: carlos auth login -console %s",
-				want, from, c.ExpiresAt.Format(time.RFC3339), want)
+			return nil, &notLoggedInError{Console: want, Expired: true,
+				msg: fmt.Sprintf("the credential for %s%s expired %s — run: carlos auth login -console %s",
+					want, from, c.ExpiresAt.Format(time.RFC3339), want)}
 		}
 		return c, nil
 	}
@@ -315,6 +317,18 @@ func (f *credentialFile) pick(console string) (*credential, error) {
 			strings.Join(names, ", "))
 	}
 }
+
+// notLoggedInError is pick's refusal when a NAMED console has no live
+// credential — typed so resolveMode's interactive path (#162) can see
+// which console to offer a login for, while Error() stays byte-identical
+// to the strings scripts have matched since the credential file existed.
+type notLoggedInError struct {
+	Console string
+	Expired bool
+	msg     string
+}
+
+func (e *notLoggedInError) Error() string { return e.msg }
 
 // credentialPermWarning reports a credentials file other users can read.
 // A warning rather than a refusal: locking someone out of their own tooling
@@ -379,7 +393,15 @@ type consoleClient struct {
 }
 
 func newConsoleClient(base, token string) *consoleClient {
-	return &consoleClient{base: base, token: token, httpc: &http.Client{Timeout: 30 * time.Second}}
+	// Redirects are NEVER followed (#160): Go's default policy follows a
+	// cross-host GET with Authorization stripped (a mystery 401 from the
+	// new host) and surfaces unreplayable POSTs as raw 3xx — both wrong.
+	// Refusing uniformly lets every method see the 3xx + Location, which
+	// consoleMoved (apimode.go) turns into an explanation and an offer.
+	return &consoleClient{base: base, token: token, httpc: &http.Client{
+		Timeout:       30 * time.Second,
+		CheckRedirect: neverFollow,
+	}}
 }
 
 // do runs one JSON round-trip. A non-200 comes back carrying the console's
@@ -409,6 +431,9 @@ func (c *consoleClient) do(ctx context.Context, method, path string, in, out any
 		return 0, err
 	}
 	defer res.Body.Close()
+	if merr := consoleMoved(c.base, res.StatusCode, res.Header.Get("Location")); merr != nil {
+		return res.StatusCode, offerConsoleMoved(merr)
+	}
 	raw, err := io.ReadAll(io.LimitReader(res.Body, 1<<20))
 	if err != nil {
 		return res.StatusCode, err
@@ -482,18 +507,26 @@ func (c *consoleClient) doMultipart(ctx context.Context, path string, write func
 	}
 	// A client of its own — see shipHTTPClientTimeout above — never c.httpc,
 	// whose 30s absolute Timeout is sized for the JSON verbs, not a large
-	// upload.
-	client := &http.Client{Timeout: shipHTTPClientTimeout}
+	// upload. Same no-redirect rule as c.httpc, same reason.
+	client := &http.Client{Timeout: shipHTTPClientTimeout, CheckRedirect: neverFollow}
 	res, err := client.Do(req)
 	if err != nil {
 		return 0, nil, err
 	}
 	defer res.Body.Close()
+	if merr := consoleMoved(c.base, res.StatusCode, res.Header.Get("Location")); merr != nil {
+		return res.StatusCode, nil, offerConsoleMoved(merr)
+	}
 	body, err := io.ReadAll(io.LimitReader(res.Body, 1<<20))
 	if err != nil {
 		return res.StatusCode, nil, err
 	}
 	return res.StatusCode, body, nil
+}
+
+// neverFollow is the one redirect policy every console client uses.
+func neverFollow(*http.Request, []*http.Request) error {
+	return http.ErrUseLastResponse
 }
 
 type startResponse struct {
@@ -735,7 +768,10 @@ func authWhoami(out io.Writer, args []string) error {
 	// Memberships are a bonus line, not part of whoami's contract: identity
 	// already printed, and a console from before GET /api/cli/apps (or a
 	// blip fetching it) must not make whoami look broken — so ANY error
-	// here degrades to silence rather than a message.
+	// here degrades to silence rather than a message, and the moved-console
+	// OFFER is suppressed too: a bonus line must never turn into a prompt.
+	quietConsoleOffers = true
+	defer func() { quietConsoleOffers = false }()
 	var acc struct {
 		Accounts []apiAccountEntry `json:"accounts"`
 	}
