@@ -129,10 +129,18 @@ authority is identical — that is #137's contract.
 One endpoint family (built by #151, extended here):
 
 ```
-POST   /api/cli/apps/{account}/{app}/domains/{host}   attach
+POST   /api/cli/apps/{account}/{app}/domains          attach ({host, route?|kind?, channel?} body)
 GET    /api/cli/apps/{account}/{app}/domains          list + stamps
 DELETE /api/cli/apps/{account}/{app}/domains/{host}   detach
 ```
+
+One deliberate asymmetry, stated so nobody reads it as a bug: the POST
+answers the RESOLVED route — the alias target, or the host itself on a
+first-route attach (the record just declared makes the host the app's
+primary) — while the GET reports the claim's STORED `route`, which for a
+first-route claim is empty (the claim marks the host as its own primary,
+not an alias of anything). Both are honest; they answer different
+questions ("where did my hostname land?" vs "what does the claim say?").
 
 Gating follows the CLI-API family's pattern, not the browser doors':
 bearer token (app-token tried first, exact sqid+app binding), byte-

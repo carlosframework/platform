@@ -183,15 +183,32 @@ func deployingLine(hosts []string, channel string) string {
 //     "no instance follows this channel — promoted, nothing to watch" shape.
 //     It keeps its old behaviour verbatim: this branch must not demand -host
 //     from a binary app, nor tell it about static recheck windows.
+//
+// "No records" is judged KIND-AWARE, not by len(recs) == 0: a first-route
+// domain attach (#82) writes a Kind=="static" provision record, so the very
+// first `deploy -kind static -host <h>` leaves a record behind and every
+// redeploy after it would otherwise fall off the static path — losing the
+// recheck note and the DNS-guidance exit, and refusing a SECOND static
+// host with "no instance with host". Static records ARE static-deploy
+// targets; only a real instance/service record pulls a -kind static deploy
+// onto the instance path.
 func deployTargets(recs []apiInstanceRecord, kind, channelFlag, hostFlag string,
 	channels func() ([]apiChannel, error)) (channel string, hosts []string, static bool, err error) {
-	if len(recs) == 0 && kind == "static" {
-		hosts, err := staticDeployHosts(hostFlag)
+	if kind == "static" && staticOnlyRecords(recs) {
+		hosts, err := staticDeployHosts(hostFlag, recs)
 		if err != nil {
 			return "", nil, true, err
 		}
 		if channelFlag != "" {
 			return channelFlag, hosts, true, nil
+		}
+		// A static record that names the deploy's own -host already knows
+		// its channel — the record the first deploy's attach wrote. Same
+		// convenience the instance path has always had (resolveDeployChannel
+		// resolves from the -host record); a host with no record yet — the
+		// SECOND static domain — falls through to the channels listing.
+		if ch := staticRecordChannel(recs, hostFlag); ch != "" {
+			return ch, hosts, true, nil
 		}
 		chans, err := channels()
 		if err != nil {
@@ -221,19 +238,61 @@ func deployTargets(recs []apiInstanceRecord, kind, channelFlag, hostFlag string,
 	return channel, hosts, false, err
 }
 
-// staticDeployHosts resolves the hosts a NO-INSTANCE deploy watches. There is
-// nothing to resolve them FROM — that is the whole point — so the flag is
-// required, and its absence is refused before ship and promote run rather
-// than after, when the only remaining honest report would be "promoted,
-// nothing to watch".
-func staticDeployHosts(hostFlag string) ([]string, error) {
-	if hostFlag == "" {
-		return nil, errors.New("this app has no instance records — a static site is served by the edge straight from its\n" +
-			"channel pointer, so nothing is ever adopted and no instance exists to resolve a host from.\n" +
-			"Name the hostname the site answers on, so the deploy can watch it:\n" +
-			"  carlos deploy -app <a> -kind static -host carlosframework.com <site-dir>")
+// staticOnlyRecords reports whether recs holds nothing but Kind=="static"
+// records — the condition under which a -kind static deploy stays on the
+// static path. Zero records is trivially true (the original no-records
+// static shape, issue #112); any instance/service record pulls the deploy
+// onto the instance path exactly as before this predicate existed.
+func staticOnlyRecords(recs []apiInstanceRecord) bool {
+	for _, r := range recs {
+		if r.Kind != "static" {
+			return false
+		}
 	}
-	return []string{hostFlag}, nil
+	return true
+}
+
+// staticRecordChannel is the channel of the static record naming host, or ""
+// — the record a first-route attach wrote already knows what its domain
+// follows, so a redeploy needs no -channel and no channels-listing round
+// trip. "" (host absent, or no -host at all) sends the caller to the
+// channels listing instead.
+func staticRecordChannel(recs []apiInstanceRecord, host string) string {
+	if host == "" {
+		return ""
+	}
+	for _, r := range recs {
+		if r.Host == host {
+			return r.Channel
+		}
+	}
+	return ""
+}
+
+// staticDeployHosts resolves the hosts a static-path deploy watches. -host
+// names one explicitly (an unrecorded host is fine — it is the SECOND
+// static domain, about to be attached on the way through). Without the
+// flag, the app's own static records are the next best source: each one
+// names a host this app serves, written by an earlier deploy's attach. Only
+// an app with neither — no flag, no records — has nothing to resolve a host
+// from, and that absence is refused before ship and promote run rather than
+// after, when the only remaining honest report would be "promoted, nothing
+// to watch".
+func staticDeployHosts(hostFlag string, recs []apiInstanceRecord) ([]string, error) {
+	if hostFlag != "" {
+		return []string{hostFlag}, nil
+	}
+	var hosts []string
+	for _, r := range recs {
+		hosts = append(hosts, r.Host)
+	}
+	if len(hosts) > 0 {
+		return hosts, nil
+	}
+	return nil, errors.New("this app has no instance records — a static site is served by the edge straight from its\n" +
+		"channel pointer, so nothing is ever adopted and no instance exists to resolve a host from.\n" +
+		"Name the hostname the site answers on, so the deploy can watch it:\n" +
+		"  carlos deploy -app <a> -kind static -host carlosframework.com <site-dir>")
 }
 
 // staticDeployChannel picks the channel a NO-INSTANCE deploy promotes to,
@@ -276,11 +335,12 @@ func staticDeployChannel(chans []apiChannel) (string, error) {
 // again here rather than assumed empty, so this stays correct even if a
 // future caller ever reaches it with records present.
 //
-// domainList is read BEFORE any attach POST, and its answer is decisive: a
-// host this account already holds is refused with 409 "hostname unavailable"
-// (review binding note), so attaching a host domainList already names would
-// turn a repeated `carlos deploy` into a hard failure instead of the
-// idempotent no-op it has to be.
+// domainList is read BEFORE any attach POST, and its answer is decisive:
+// re-attaching a host this app already holds is a harmless idempotent 200
+// on the merged door (same-owner converge — #151's claim-writer contract),
+// but it is still a write request this deploy has no business sending: the
+// list already proves there is nothing to do, and only a host held by a
+// DIFFERENT owner answers 409 "hostname unavailable".
 func attachUnclaimedHost(ctx context.Context, sess *apiSession, acct apiAcct, app, host, kind, channel string, recs []apiInstanceRecord) {
 	domains, err := sess.domainList(ctx, acct, app)
 	if err != nil {
@@ -353,10 +413,11 @@ func hostHasInstance(host string, recs []apiInstanceRecord) bool {
 // attach before shipping: present in NEITHER the app's instance records (an
 // existing instance already answers it) NOR its already-claimed domains (an
 // earlier deploy's attach, or a manual `carlos domains attach`). Either
-// match means false — a host this account already holds must never be
-// re-posted to attach (it is refused 409 "hostname unavailable"), which is
-// keeps a repeated `carlos deploy` idempotent rather than erroring on its
-// own prior success.
+// match means false. The merged door would answer a same-owner re-attach
+// with an idempotent 200 (not the 409 an EARLIER contract draft promised),
+// so skipping here is POST-avoidance, not failure-avoidance: the list
+// already said there is nothing to do, and a repeated `carlos deploy` should
+// send zero attach writes, not one no-op per run.
 func domainNeedsAttach(host string, recs []apiInstanceRecord, domains []apiDomainRecord) bool {
 	if hostHasInstance(host, recs) {
 		return false

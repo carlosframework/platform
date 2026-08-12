@@ -177,6 +177,31 @@ func TestE2EDomainsAttachThroughDeploy(t *testing.T) {
 		t.Fatalf("record = %+v, want a static record on %s", *rec, channel)
 	}
 
+	// --- 1b. a SECOND static host on the same app: the first deploy's
+	// record must not pull this one off the static path (the kind-aware
+	// gate), and the fresh host attaches through the same door on the way.
+	const second = "e2e-domains-more.example.test"
+	out, err = run(ownerCreds, "deploy", "-app", app, "-account", "ops", "-kind", "static",
+		"-version", "sha0002", "-channel", channel, "-host", second, "-console", ts.URL,
+		"-timeout", "3s", siteDir)
+	if err == nil {
+		t.Fatalf("second-host deploy to an unpointed domain exited 0:\n%s", out)
+	}
+	for _, want := range []string{
+		"attached " + second,
+		"DNS for " + second + " is not pointing at this deployment yet",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("second-host deploy output missing %q:\n%s", want, out)
+		}
+	}
+	if _, err := domains.GetClaim(context.Background(), relStore, second); err != nil {
+		t.Fatalf("claim for the second host: %v", err)
+	}
+	if _, err := provision.GetRecord(context.Background(), relStore, release.OpsAccount, app, second); err != nil {
+		t.Fatalf("record for the second host: %v", err)
+	}
+
 	// --- 2. the same host from ANOTHER account: neutral refusal ----------
 	out, err = run(rivalCreds, "domains", "attach", "-app", rivalApp, "-account", rivalSqid,
 		"-route", "web.cdef.oncarlos.test", "-console", ts.URL, host)

@@ -141,15 +141,14 @@ func (s *Server) resolveAliasRoute(ctx context.Context, w http.ResponseWriter, a
 // route if it moved, and a hostname anyone ELSE holds is the neutral 409.
 //
 // The optional kind/channel body fields are `carlos deploy`'s first-route
-// extras (#82): kind "static" means "this hostname should BECOME the app's
-// primary route if it has none" — when the app holds no ready route, the
-// route-defaulting below (which needs an instance record a static app never
-// has) is short-circuited and the attach runs through the shared
-// attachDomain core instead, writing the claim AND a declared static
-// provision record the reconciler materializes as the app's first route.
-// An app that already has a ready route falls through to the plain alias
-// path, kind or no kind. route and kind together are refused: an alias
-// target and a first-route mint are two different instructions.
+// extras (#82): kind "static" routes the attach through the shared
+// attachDomain core (domainattach.go) instead of the route-defaulting below
+// (which needs an instance record a static app never has). The core itself
+// decides what the attach means — an app holding a ready route gets an
+// alias claim naming it; one holding none gets the claim AND a declared
+// static provision record the reconciler materializes as the app's first
+// route. route and kind together are refused: an alias target and a
+// first-route mint are two different instructions.
 func (s *Server) handleAPIDomainAttach(w http.ResponseWriter, r *http.Request) {
 	principal, acct, app, ok := s.instanceGate(w, r)
 	if !ok {
@@ -190,26 +189,24 @@ func (s *Server) handleAPIDomainAttach(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), instanceStoreTimeout)
 	defer cancel()
 	if in.Kind == "static" {
-		ready, _, err := s.readyRouteHost(acct.Sqid, app, host)
-		if err != nil {
-			log.Printf("console: api domains attach %s/%s %s: registry: %v", acct.Sqid, app, host, err)
-			jsonError(w, http.StatusBadGateway, "could not read this deployment's routes — try again")
+		// The shared core decides alias-vs-first-route itself (readyRouteHost
+		// is ITS question — no pre-read here): a ready route makes this an
+		// ordinary alias claim naming it, none makes the host the app's
+		// first route (claim + declared static record). The answer comes
+		// from the core's result: on the first-route branch the host IS the
+		// route the record just declared; on the alias branch it is the
+		// route the claim names.
+		res, ref := s.attachDomain(ctx, acct, app, host, in.Kind, in.Channel, principal)
+		if ref != nil {
+			jsonError(w, ref.Status, ref.Msg)
 			return
 		}
-		if ready == "" {
-			res, ref := s.attachDomain(ctx, acct, app, host, in.Kind, in.Channel, principal)
-			if ref != nil {
-				jsonError(w, ref.Status, ref.Msg)
-				return
-			}
-			// The host IS the route on this branch — the record just
-			// declared makes it the app's primary. Reported as such, so a
-			// caller that reads route back learns where the hostname lands.
-			writeJSON(w, http.StatusOK, map[string]any{"host": host, "route": host, "created": res.Created})
-			return
+		route := res.Claim.Route
+		if res.FirstRoute {
+			route = host
 		}
-		// A ready route exists, so "static" has nothing to mint — the attach
-		// is an ordinary alias, resolved on the standard path below.
+		writeJSON(w, http.StatusOK, map[string]any{"host": host, "route": route, "created": res.Created})
+		return
 	}
 	route, ok := s.resolveAliasRoute(ctx, w, acct, app, in.Route)
 	if !ok {

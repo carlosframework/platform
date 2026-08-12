@@ -23,6 +23,7 @@ import (
 
 	"github.com/carlosframework/platform/internal/domains"
 	"github.com/carlosframework/platform/internal/provision"
+	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/status"
 )
 
@@ -476,5 +477,116 @@ func TestAPIDomainSerialBump(t *testing.T) {
 	}
 	if got := domainEvents(t, fx); got != 3 {
 		t.Fatalf("audit rows after a no-op detach = %d, want it unmoved at 3", got)
+	}
+}
+
+// attachBodyKind is attachBody with the deploy extras (#82): kind and/or
+// channel ride the same POST body; empty fields are simply absent, matching
+// what the client sends (omitempty).
+func attachBodyKind(host, route, kind, channel string) string {
+	m := map[string]string{"host": host}
+	if route != "" {
+		m["route"] = route
+	}
+	if kind != "" {
+		m["kind"] = kind
+	}
+	if channel != "" {
+		m["channel"] = channel
+	}
+	b, err := json.Marshal(m)
+	if err != nil {
+		panic(err)
+	}
+	return string(b)
+}
+
+// TestAPIDomainAttachKindValidation pins the two 400s the kind extension
+// adds: route and kind together (an alias target and a first-route mint are
+// two different instructions), and any kind but "static" (nothing else can
+// be minted from a domain attach). Neither writes a claim.
+func TestAPIDomainAttachKindValidation(t *testing.T) {
+	fx, member := instanceFixture(t, "code-dom-kind-400")
+	for name, body := range map[string]string{
+		"route and kind together": attachBodyKind("both.example.com", "go.tito.io", "static", ""),
+		"kind other than static":  attachBodyKind("both.example.com", "", "binary", ""),
+	} {
+		code, _, out := rawReq(t, http.MethodPost, domainsURL(fx, "bab", "titogo"), member, body)
+		if code != http.StatusBadRequest {
+			t.Errorf("%s = %d %s, want 400", name, code, out)
+		}
+		claimAbsent(t, fx, "both.example.com")
+	}
+}
+
+// TestAPIDomainAttachKindStaticFirstRoute: kind=static against an app with
+// no ready route runs the shared attach core's first-route branch — the
+// claim (empty stored route) AND a declared static provision record land,
+// and the answer's route is the host itself, the primary the record just
+// declared. This is `carlos deploy -kind static -host <h>`'s server half.
+func TestAPIDomainAttachKindStaticFirstRoute(t *testing.T) {
+	fx, member := instanceFixture(t, "code-dom-kind-first")
+	// The fixture registry holds no titogo routes, so the core has nothing
+	// to alias; the first-route branch needs something shipped to resolve
+	// the record's channel from.
+	shipVersion(t, fx, "titogo", "v1")
+	seedChannel(t, fx, "titogo", "canary/live", "v1")
+	const host = "fresh.example.com"
+
+	code, _, out := rawReq(t, http.MethodPost, domainsURL(fx, "bab", "titogo"), member,
+		attachBodyKind(host, "", "static", ""))
+	if code != http.StatusOK {
+		t.Fatalf("attach = %d %s, want 200", code, out)
+	}
+	var got domainAttachResp
+	if err := json.Unmarshal([]byte(out), &got); err != nil {
+		t.Fatalf("attach body %s: %v", out, err)
+	}
+	if got != (domainAttachResp{Host: host, Route: host, Created: true}) {
+		t.Fatalf("attach answer = %+v, want route == host (the first-route primary) and created true", got)
+	}
+	c := claimOf(t, fx, host)
+	if c.Route != "" || c.Account != "bab" || c.App != "titogo" {
+		t.Fatalf("claim = %+v, want a first-route claim (empty stored route) for bab/titogo", *c)
+	}
+	rec, err := provision.GetRecord(context.Background(), fx.rel, "bab", "titogo", host)
+	if err != nil {
+		t.Fatalf("record: %v, want the declared static record", err)
+	}
+	if rec.Kind != "static" || rec.Channel != "canary/live" || rec.Slug != "" {
+		t.Fatalf("record = %+v, want a static record on canary/live", *rec)
+	}
+}
+
+// TestAPIDomainAttachKindStaticWithReadyRouteAliases: the same kind=static
+// body against an app that DOES hold a ready route is an ordinary alias —
+// the core answers its own question and nothing static is minted: the claim
+// stores the ready route, the answer reports it, and no provision record
+// appears at the host's key.
+func TestAPIDomainAttachKindStaticWithReadyRouteAliases(t *testing.T) {
+	fx, member := instanceFixture(t, "code-dom-kind-alias")
+	fx.srv.cfg.Registry = attachRegistry(t,
+		registry.Route{Host: "titogo.bab.oncarlos.test", Kind: "static", App: "titogo",
+			Account: "bab", Channel: "canary/live", Status: "ready"},
+	)
+	const host = "alias.example.com"
+
+	code, _, out := rawReq(t, http.MethodPost, domainsURL(fx, "bab", "titogo"), member,
+		attachBodyKind(host, "", "static", ""))
+	if code != http.StatusOK {
+		t.Fatalf("attach = %d %s, want 200", code, out)
+	}
+	var got domainAttachResp
+	if err := json.Unmarshal([]byte(out), &got); err != nil {
+		t.Fatalf("attach body %s: %v", out, err)
+	}
+	if got != (domainAttachResp{Host: host, Route: "titogo.bab.oncarlos.test", Created: true}) {
+		t.Fatalf("attach answer = %+v, want the ready route as the alias target", got)
+	}
+	if c := claimOf(t, fx, host); c.Route != "titogo.bab.oncarlos.test" {
+		t.Fatalf("claim = %+v, want the alias claim naming the ready route", *c)
+	}
+	if _, err := provision.GetRecord(context.Background(), fx.rel, "bab", "titogo", host); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("record: %v, want NONE — an alias attach must not mint a static record", err)
 	}
 }

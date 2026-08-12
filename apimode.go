@@ -1251,6 +1251,13 @@ type apiInstanceRecord struct {
 	Channel   string `json:"channel"`
 	CreatedAt string `json:"created_at"`
 	CreatedBy string `json:"created_by"`
+	// Kind is the record's route class ("instance" | "service" | "static";
+	// empty means instance — provision.Record's own contract). The wire has
+	// carried it since the route-records design (the list embeds the whole
+	// record); the client decodes it so deploy can tell a first-route
+	// STATIC record (#82's attach writes one) from a real instance — a
+	// static record is a static-deploy target, not an instance to adopt.
+	Kind string `json:"kind"`
 	// StagedVersion is the console's additive staged_version join (Task 8,
 	// issue #78): whichever version a box's adopt pass last reported for
 	// this host, via status/boxes/<label>.json. Fresh-ish for as long as
