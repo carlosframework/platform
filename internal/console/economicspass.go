@@ -588,6 +588,13 @@ func (s *Server) statementsPass(ctx context.Context, now time.Time) error {
 	return nil
 }
 
+// billCEDayGrace is how many days into the FOLLOWING month a closed month's
+// bill must have been pulled before billPass stops re-pulling it forever —
+// CE's late-arriving line items settle by then, so a pull on or after this
+// day is treated as final. Below this day, the closed month is pulled at
+// most once per UTC day, same as the current (open) month.
+const billCEDayGrace = 3
+
 // billPass pulls this month and last month's whole-account bill through the
 // ceCosts seam (cepull.go) and writes each, manual-wins. It ALWAYS returns
 // nil: a Cost Explorer failure (no billing IAM grant, a disabled seam, AWS
@@ -596,20 +603,37 @@ func (s *Server) statementsPass(ctx context.Context, now time.Time) error {
 // (economicsview.go's loadRecentBills carries the same posture for a bill
 // object that simply isn't there yet). Each month's pull/write is
 // independent — a failure on one must not skip the other.
+//
+// The open (current) month's TimePeriod.End is tomorrow's UTC date, not
+// now — CE's End is EXCLUSIVE and must be strictly after Start
+// (firstOfThisMonth): on day 1 of any month, now truncated to its own day
+// equals firstOfThisMonth, which would send Start==End and CE would refuse
+// the whole request with a ValidationException. Bumping End to the day
+// AFTER now's UTC day (CE accepts a request that reaches into "today",
+// not-yet-complete) sidesteps day 1 without a special case. The extra
+// Format-equality check below is belt and braces against any other path
+// that could still produce a same-day Start/End.
 func (s *Server) billPass(ctx context.Context, now time.Time) error {
 	nowUTC := now.UTC()
+	today := time.Date(nowUTC.Year(), nowUTC.Month(), nowUTC.Day(), 0, 0, 0, 0, time.UTC)
+	tomorrow := today.AddDate(0, 0, 1)
 	firstOfThisMonth := time.Date(nowUTC.Year(), nowUTC.Month(), 1, 0, 0, 0, 0, time.UTC)
 	firstOfLastMonth := firstOfThisMonth.AddDate(0, -1, 0)
 
 	periods := []struct {
-		month      string
-		start, end time.Time
+		month       string
+		start, end  time.Time
+		closedMonth bool // the just-finished month: eligible for the day-3 settle-and-stop rule
 	}{
-		{usage.MonthOf(nowUTC), firstOfThisMonth, nowUTC},
-		{usage.MonthOf(firstOfLastMonth), firstOfLastMonth, firstOfThisMonth},
+		{usage.MonthOf(nowUTC), firstOfThisMonth, tomorrow, false},
+		{usage.MonthOf(firstOfLastMonth), firstOfLastMonth, firstOfThisMonth, true},
 	}
 	for _, p := range periods {
-		if err := s.pullBillMonth(ctx, p.month, p.start, p.end, nowUTC); err != nil {
+		if p.start.Format("2006-01-02") == p.end.Format("2006-01-02") {
+			log.Printf("console: bill pass %s: start/end both %s; CE requires start<end, skipping this tick", p.month, p.start.Format("2006-01-02"))
+			continue
+		}
+		if err := s.pullBillMonth(ctx, p.month, p.start, p.end, nowUTC, p.closedMonth); err != nil {
 			log.Printf("console: bill pass %s: %v", p.month, err)
 		}
 	}
@@ -617,8 +641,22 @@ func (s *Server) billPass(ctx context.Context, now time.Time) error {
 }
 
 // pullBillMonth pulls one month's whole-account by-service costs through
-// the ceCosts seam and writes it, manual-wins (upsertBill's manualWins=true).
-func (s *Server) pullBillMonth(ctx context.Context, month string, start, end, pulledAt time.Time) error {
+// the ceCosts seam and writes it, manual-wins (upsertBill's manualWins=true)
+// — but first checks whether a pull is even worth making: CE bills
+// $0.01/request, and the hourly pass tick would otherwise burn roughly
+// $14/mo (2 months × 24 ticks/day × 30 days) pulling data that, most hours,
+// hasn't changed since the last pull. shouldSkipCEPull enforces "at most
+// once per UTC day" for both months, plus the day-3-of-next-month
+// settle-and-stop rule for closedMonth.
+func (s *Server) pullBillMonth(ctx context.Context, month string, start, end, now time.Time, closedMonth bool) error {
+	existing, err := s.getBill(ctx, month)
+	if err != nil {
+		return fmt.Errorf("read existing bill: %w", err)
+	}
+	if shouldSkipCEPull(existing, closedMonth, now) {
+		return nil
+	}
+
 	costs, err := s.resolveCECosts(ctx, start, end)
 	if err != nil {
 		return fmt.Errorf("cost explorer: %w", err)
@@ -633,9 +671,48 @@ func (s *Server) pullBillMonth(ctx context.Context, month string, start, end, pu
 		TotalUSD: total,
 		Services: costs,
 		Source:   economics.SourceCostExplorer,
-		PulledAt: pulledAt,
+		PulledAt: now,
 	}
 	return s.upsertBill(ctx, bill, true)
+}
+
+// shouldSkipCEPull decides whether pullBillMonth should skip calling Cost
+// Explorer THIS tick, given the bill currently stored for the month (nil if
+// none) — see pullBillMonth's doc comment for why this exists at all. Only
+// ever consults a SourceCostExplorer bill: a SourceManual bill is a
+// different caller's business (upsertBill's manualWins check handles it at
+// write time), not a reason to skip a pull here.
+func shouldSkipCEPull(existing *economics.Bill, closedMonth bool, now time.Time) bool {
+	if existing == nil || existing.Source != economics.SourceCostExplorer {
+		return false
+	}
+	if closedMonth && existing.PulledAt.Day() >= billCEDayGrace {
+		// Settled: a closed month pulled on or after day 3 of the
+		// following month has already seen CE's late-arriving line items
+		// land. Its numbers don't move again — re-pulling it forever
+		// would be pure waste, unlike the open month, which keeps
+		// changing all month.
+		return true
+	}
+	return usage.DayOf(existing.PulledAt) == usage.DayOf(now)
+}
+
+// getBill reads and parses the stored bill for month, or (nil, nil) if none
+// exists yet — the "no bill pulled yet" state loadRecentBills
+// (economicsview.go) also treats as normal, not an error.
+func (s *Server) getBill(ctx context.Context, month string) (*economics.Bill, error) {
+	raw, _, err := s.cfg.Releases.Get(ctx, economics.BillKey(month))
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	var b economics.Bill
+	if jerr := json.Unmarshal(raw, &b); jerr != nil {
+		return nil, jerr
+	}
+	return &b, nil
 }
 
 // upsertBill is one CAS read-etag-then-put attempt at economics.BillKey(bill
@@ -770,12 +847,22 @@ func (s *Server) putActiveScenario(ctx context.Context, name string) error {
 }
 
 // handleEconomicsScenarioSave writes a named pricing scenario (and,
-// optionally, activates it). Gate is handleFleet's exact shape — session ->
-// IsOperator -> a bare http.NotFound byte-identical with an unknown route —
-// BEFORE the CSRF check, per the console security rule: role existence must
-// never be probeable, and a CSRF rejection would leak that this route
-// exists to a non-operator who merely guessed the URL.
+// optionally, activates it). Registered without a method prefix
+// (server.go), so the FIRST check is r.Method — a GET (or anything but
+// POST) is byte-identical to an unknown route, never a 405 + Allow, which
+// would leak that this path exists to someone who merely guessed it. Method
+// check comes before EVERYTHING else, including the session gate: a
+// wrong-method request must be indistinguishable from an unknown route
+// regardless of who's asking. Past that, gate is handleFleet's exact shape
+// — session -> IsOperator -> a bare http.NotFound byte-identical with an
+// unknown route — BEFORE the CSRF check, per the console security rule:
+// role existence must never be probeable, and a CSRF rejection would leak
+// that this route exists to a non-operator who merely guessed the URL.
 func (s *Server) handleEconomicsScenarioSave(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.NotFound(w, r)
+		return
+	}
 	addr, raw, ok := s.session(r)
 	if !ok {
 		http.NotFound(w, r)
@@ -873,8 +960,13 @@ func parseBillLines(text string) (map[string]float64, error) {
 
 // handleEconomicsBillSave writes a manually-entered bill for one month —
 // SourceManual, always overwriting whatever is there (upsertBill's
-// manualWins=false). Same gate shape as handleEconomicsScenarioSave.
+// manualWins=false). Same gate shape as handleEconomicsScenarioSave,
+// including the method check before everything else.
 func (s *Server) handleEconomicsBillSave(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.NotFound(w, r)
+		return
+	}
 	addr, raw, ok := s.session(r)
 	if !ok {
 		http.NotFound(w, r)
@@ -936,12 +1028,20 @@ func (s *Server) handleEconomicsBillSave(w http.ResponseWriter, r *http.Request)
 }
 
 // handleAPIEconomicsBill is the CLI's manual-bill door (issue: `carlos
-// economics bill`, Task 15). Gate mirrors the console form's exactly, just
-// through the bearer/cliUser identity instead of a session: cliUser ->
-// IsOperator -> a bare http.NotFound byte-identical with an unknown API
-// route, BEFORE the body is even read — same role-not-probeable reasoning
-// as handleEconomicsScenarioSave.
+// economics bill`, Task 15). Registered without a method prefix
+// (server.go); the method check comes first, same reasoning as
+// handleEconomicsScenarioSave — a GET here (no Authorization header) must
+// not reach cliUser's 401, which would itself confirm the route exists.
+// Past that, gate mirrors the console form's exactly, just through the
+// bearer/cliUser identity instead of a session: cliUser -> IsOperator -> a
+// bare http.NotFound byte-identical with an unknown API route, BEFORE the
+// body is even read — same role-not-probeable reasoning as
+// handleEconomicsScenarioSave.
 func (s *Server) handleAPIEconomicsBill(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.NotFound(w, r)
+		return
+	}
 	addr, ok := s.cliUser(w, r)
 	if !ok {
 		return

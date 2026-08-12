@@ -381,10 +381,15 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	s.mux.HandleFunc("GET /fleet/metrics", s.handleFleetMetrics)
 	// Unit economics (Task 12): scenario/bill writes, operator-only, same
 	// gate shape as handleFleet above. GET /fleet/economics itself is
-	// Task 13.
-	s.mux.HandleFunc("POST /fleet/economics/scenarios", s.handleEconomicsScenarioSave)
-	s.mux.HandleFunc("POST /fleet/economics/bill", s.handleEconomicsBillSave)
-	s.mux.HandleFunc("POST /api/economics/bill", s.handleAPIEconomicsBill)
+	// Task 13. Registered WITHOUT a method prefix, deliberately: a
+	// "POST /path" pattern answers a GET with 405 + Allow, which leaks that
+	// the route exists to someone who merely guessed the URL — the exact
+	// probe handleFleet's 404-to-everyone gate exists to prevent. Each
+	// handler below checks r.Method itself, before anything else, so a
+	// wrong-method request is byte-identical to an unknown route.
+	s.mux.HandleFunc("/fleet/economics/scenarios", s.handleEconomicsScenarioSave)
+	s.mux.HandleFunc("/fleet/economics/bill", s.handleEconomicsBillSave)
+	s.mux.HandleFunc("/api/economics/bill", s.handleAPIEconomicsBill)
 	// CLI identity: the device-code login `carlos auth login` drives, the
 	// approval page, and the tokens an owner can see and kill (authcli.go).
 	s.registerCLIRoutes()

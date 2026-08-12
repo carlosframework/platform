@@ -107,6 +107,189 @@ func TestBillPassNoCEIsQuiet(t *testing.T) {
 	}
 }
 
+// TestBillPassHandlesMonthBoundary is the review-round regression for the
+// day-1 bug: CE's TimePeriod.End is EXCLUSIVE and must be strictly after
+// Start. On day 1 of any month, the naive "current month" period
+// (firstOfThisMonth .. now) collapses Start==End (both format to the same
+// calendar date), which CE would refuse outright — and that refusal used to
+// latch ceDisabled and kill the PREVIOUS month's pull in the very same
+// tick, the most valuable and just-closed one. The fake fails loudly if it
+// is ever asked for a same-day period, so this proves billPass never sends
+// one; both months must land.
+func TestBillPassHandlesMonthBoundary(t *testing.T) {
+	fx := newConsoleFixture(t)
+	ctx := context.Background()
+	now := time.Date(2026, 9, 1, 3, 0, 0, 0, time.UTC)
+
+	fx.srv.ceCosts = func(ctx context.Context, start, end time.Time) (map[string]float64, error) {
+		if start.Format("2006-01-02") == end.Format("2006-01-02") {
+			t.Fatalf("ceCosts called with start == end == %s (day 1 collapse)", start.Format("2006-01-02"))
+		}
+		return map[string]float64{"AmazonEC2": 10}, nil
+	}
+
+	if err := fx.srv.billPass(ctx, now); err != nil {
+		t.Fatal(err)
+	}
+	for _, month := range []string{"2026-09", "2026-08"} {
+		if _, _, err := fx.rel.Get(ctx, economics.BillKey(month)); err != nil {
+			t.Fatalf("bill %s not written on day 1 of the month: %v", month, err)
+		}
+	}
+}
+
+// TestBillPassSkipsSecondPullSameDay: CE bills $0.01/request, so an hourly
+// pass tick must pull each month AT MOST ONCE per UTC day — a second
+// billPass call the same day must not touch the ceCosts seam again at all.
+func TestBillPassSkipsSecondPullSameDay(t *testing.T) {
+	fx := newConsoleFixture(t)
+	ctx := context.Background()
+	now := time.Date(2026, 8, 11, 3, 0, 0, 0, time.UTC)
+
+	var calls int
+	fx.srv.ceCosts = func(ctx context.Context, start, end time.Time) (map[string]float64, error) {
+		calls++
+		return map[string]float64{"AmazonEC2": 10}, nil
+	}
+
+	if err := fx.srv.billPass(ctx, now); err != nil {
+		t.Fatal(err)
+	}
+	first := calls
+	if first != 2 {
+		t.Fatalf("first billPass made %d ceCosts calls, want 2 (current + previous month)", first)
+	}
+
+	if err := fx.srv.billPass(ctx, now.Add(4*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if calls != first {
+		t.Fatalf("second billPass the same UTC day made %d more ceCosts calls, want 0", calls-first)
+	}
+}
+
+// TestBillPassStopsPullingSettledClosedMonth: a closed (previous) month
+// that was already pulled on or after day 3 of the following month has
+// seen CE's late-arriving line items settle — billPass must stop pulling
+// it forever, rather than paying for it every day for the rest of time.
+// The still-open current month, on a later day, still pulls normally.
+func TestBillPassStopsPullingSettledClosedMonth(t *testing.T) {
+	fx := newConsoleFixture(t)
+	ctx := context.Background()
+
+	settled := economics.Bill{
+		Schema: 1, Month: "2026-07", TotalUSD: 10,
+		Services: map[string]float64{"AmazonEC2": 10}, Source: economics.SourceCostExplorer,
+		PulledAt: time.Date(2026, 8, 5, 3, 0, 0, 0, time.UTC), // day 5 >= the day-3 grace
+	}
+	putStoreJSON(t, fx.rel, economics.BillKey("2026-07"), settled)
+
+	var calls int
+	fx.srv.ceCosts = func(ctx context.Context, start, end time.Time) (map[string]float64, error) {
+		calls++
+		return map[string]float64{"AmazonEC2": 99}, nil
+	}
+
+	if err := fx.srv.billPass(ctx, time.Date(2026, 8, 20, 3, 0, 0, 0, time.UTC)); err != nil {
+		t.Fatal(err)
+	}
+	if calls != 1 {
+		t.Fatalf("billPass made %d ceCosts calls, want 1 (current month only; the settled closed month must be skipped)", calls)
+	}
+	raw, _, err := fx.rel.Get(ctx, economics.BillKey("2026-07"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got economics.Bill
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.TotalUSD != 10 {
+		t.Fatalf("settled closed-month bill total = %v, want unchanged 10 (must not have been re-pulled)", got.TotalUSD)
+	}
+}
+
+// TestBillPassRetriesAfterTransientCEFailure: a non-auth-shaped ceCosts
+// failure (a throttle, a network blip) must not disable further attempts —
+// realCECosts' auth-shaped latch (cepull.go, isAuthShapedError) is the only
+// thing that may do that, and the seam bypasses realCECosts entirely, so
+// this proves billPass itself adds no independent latch of its own: a tick
+// whose calls all fail leaves nothing written, and the very next tick's
+// calls still reach the seam and succeed.
+func TestBillPassRetriesAfterTransientCEFailure(t *testing.T) {
+	fx := newConsoleFixture(t)
+	ctx := context.Background()
+	now := time.Date(2026, 8, 11, 3, 0, 0, 0, time.UTC)
+
+	var calls int
+	fx.srv.ceCosts = func(ctx context.Context, start, end time.Time) (map[string]float64, error) {
+		calls++
+		if calls <= 2 { // both months fail on the first tick
+			return nil, errors.New("ThrottlingException: rate exceeded")
+		}
+		return map[string]float64{"AmazonEC2": 42}, nil
+	}
+
+	if err := fx.srv.billPass(ctx, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := fx.rel.Get(ctx, economics.BillKey("2026-08")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("bill written despite every ceCosts call failing on the first tick")
+	}
+
+	if err := fx.srv.billPass(ctx, now.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	raw, _, err := fx.rel.Get(ctx, economics.BillKey("2026-08"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var b economics.Bill
+	if err := json.Unmarshal(raw, &b); err != nil {
+		t.Fatal(err)
+	}
+	if b.TotalUSD != 42 {
+		t.Fatalf("bill total = %v, want 42 (the retried tick's data)", b.TotalUSD)
+	}
+}
+
+// TestEconomicsWriteDoorsRejectNonPOST: the three write doors are
+// registered WITHOUT a method prefix (server.go) specifically so a
+// wrong-method request never gets Go's default 405 + Allow — which would
+// itself confirm the route exists to someone who merely guessed the URL.
+// Every one of them must answer a GET with the exact same 404 an unknown
+// route gets, signed out AND signed in as an operator (the method check
+// runs before the session/operator gate).
+func TestEconomicsWriteDoorsRejectNonPOST(t *testing.T) {
+	fx := newConsoleFixture(t)
+	out := newBrowser(t)
+	ghostStatus, _, ghostBody := get(t, out, fx.ts.URL+"/this-route-does-not-exist")
+
+	consolePaths := []string{"/fleet/economics/scenarios", "/fleet/economics/bill"}
+	for _, path := range consolePaths {
+		if status, _, body := get(t, out, fx.ts.URL+path); status != ghostStatus || body != ghostBody {
+			t.Fatalf("signed-out GET %s = %d %q, want the same 404 as a missing route (%d %q)", path, status, body, ghostStatus, ghostBody)
+		}
+	}
+
+	c := signInPaul(t, fx)
+	if err := fx.st.SetOperator("paul@keymail.dev", true); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range consolePaths {
+		if status, _, body := get(t, c, fx.ts.URL+path); status != ghostStatus || body != ghostBody {
+			t.Fatalf("operator GET %s = %d %q, want the same 404 as a missing route (%d %q)", path, status, body, ghostStatus, ghostBody)
+		}
+	}
+
+	// The API door: an unauthenticated GET (no Authorization header) must
+	// be the same ghost 404 too, not cliUser's 401 — that would confirm
+	// the route exists just as surely as a 405 would.
+	if status, _, body := get(t, out, fx.ts.URL+"/api/economics/bill"); status != ghostStatus || body != ghostBody {
+		t.Fatalf("unauthenticated GET /api/economics/bill = %d %q, want the same 404 as a missing route (%d %q)", status, body, ghostStatus, ghostBody)
+	}
+}
+
 // TestScenarioSaveGateAndValidation pins the gate order (session ->
 // IsOperator -> byte-identical 404, matching TestFleetOperatorOnly's
 // comparison shape) BEFORE csrf, then bad-JSON and happy-path behaviour.
