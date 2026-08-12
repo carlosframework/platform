@@ -123,8 +123,8 @@ func runInstancesEnable(args []string) {
 			}
 			seedReq = &argv
 		}
-		acct := apiAccount(acctRaw, acctIDRaw)
 		printUsing(stdout, sess)
+		acct := resolvedAccount(sess, acctRaw, acctIDRaw)
 		m, err := sess.instancesEnable(context.Background(), acct, *app, channelReq, seedReq)
 		if err != nil {
 			log.Fatalf("instances enable: %v", err)
@@ -285,7 +285,7 @@ func runInstancesCreate(args []string) {
 	healthPath := fs.String("health-path", "", "states the whole probe alongside -health-status: request path (default \"/\"); honoured for a single -addr too")
 	healthStatus := fs.Int("health-status", 0, "probe's expected response status (default 200); fields neither flag names take the platform's own defaults")
 	consoleFlag := fs.String("console", "", "console to create through (default: the only logged-in one)")
-	acctRaw := fs.String("account", "ops", "account (sqid or name) the app belongs to")
+	acctRaw := fs.String("account", "", "account (sqid or name) the app belongs to (default: your only account, or the configured/chosen one)")
 	acctIDRaw := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes -account")
 	fs.Parse(args)
 	if *app == "" || *host == "" {
@@ -297,7 +297,7 @@ func runInstancesCreate(args []string) {
 	probe := parseProbeFlags(*healthPath, *healthStatus, set["health-path"], set["health-status"])
 	sess := requireAPISession("create", *consoleFlag)
 	printUsing(stdout, sess)
-	rec, err := sess.instanceCreate(context.Background(), apiAccount(acctRaw, acctIDRaw), *app,
+	rec, err := sess.instanceCreate(context.Background(), resolvedAccount(sess, acctRaw, acctIDRaw), *app,
 		strings.TrimSpace(*host), strings.TrimSpace(*region), strings.TrimSpace(*channel), addrs, probe)
 	if err != nil {
 		log.Fatalf("instances create: %v", err)
@@ -362,14 +362,14 @@ func runInstancesList(args []string) {
 	match := fs.String("match", "", "only hosts containing this substring")
 	health := fs.String("health", "", "only this state: running, serving, setting-up, asleep, no-readings, not-responding, failed")
 	consoleFlag := fs.String("console", "", "console to list through (default: the only logged-in one)")
-	acctRaw := fs.String("account", "ops", "account (sqid or name) the app belongs to")
+	acctRaw := fs.String("account", "", "account (sqid or name) the app belongs to (default: your only account, or the configured/chosen one)")
 	acctIDRaw := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes -account")
 	fs.Parse(args)
 	if *app == "" {
 		log.Fatal(instancesRecordsUsage)
 	}
 	sess := requireAPISession("list", *consoleFlag)
-	recs, truncated, total, err := sess.instanceList(context.Background(), apiAccount(acctRaw, acctIDRaw), *app, *match, *health)
+	recs, truncated, total, err := sess.instanceList(context.Background(), resolvedAccount(sess, acctRaw, acctIDRaw), *app, *match, *health)
 	if err != nil {
 		log.Fatalf("instances list: %v", err)
 	}
@@ -402,7 +402,7 @@ func runInstancesDelete(args []string) {
 	app := fs.String("app", "", "app the instance belongs to")
 	host := fs.String("host", "", "instance host whose record to retire")
 	consoleFlag := fs.String("console", "", "console to delete through (default: the only logged-in one)")
-	acctRaw := fs.String("account", "ops", "account (sqid or name) the app belongs to")
+	acctRaw := fs.String("account", "", "account (sqid or name) the app belongs to (default: your only account, or the configured/chosen one)")
 	acctIDRaw := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes -account")
 	fs.Parse(args)
 	if *app == "" || *host == "" {
@@ -410,7 +410,7 @@ func runInstancesDelete(args []string) {
 	}
 	sess := requireAPISession("delete", *consoleFlag)
 	printUsing(stdout, sess)
-	if err := sess.instanceDelete(context.Background(), apiAccount(acctRaw, acctIDRaw), *app, strings.TrimSpace(*host)); err != nil {
+	if err := sess.instanceDelete(context.Background(), resolvedAccount(sess, acctRaw, acctIDRaw), *app, strings.TrimSpace(*host)); err != nil {
 		log.Fatalf("instances delete: %v", err)
 	}
 	fmt.Fprintf(stdout, "%s %s — its route retires on the next reconcile pass; parked data stays\n",
@@ -439,7 +439,7 @@ func runInstancesSetUpstreams(args []string) {
 	healthPath := fs.String("health-path", "", "states the WHOLE probe block, replacing whatever was there — not a per-field update; a field neither flag names reverts to the platform's own default")
 	healthStatus := fs.Int("health-status", 0, "probe's expected response status; either -health-path or -health-status, given at all, replaces the whole probe")
 	consoleFlag := fs.String("console", "", "console to update through (default: the only logged-in one)")
-	acctRaw := fs.String("account", "ops", "account (sqid or name) the app belongs to")
+	acctRaw := fs.String("account", "", "account (sqid or name) the app belongs to (default: your only account, or the configured/chosen one)")
 	acctIDRaw := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes -account")
 	fs.Parse(args)
 	if *app == "" || *host == "" {
@@ -464,7 +464,7 @@ func runInstancesSetUpstreams(args []string) {
 	probe := parseProbeFlags(*healthPath, *healthStatus, set["health-path"], set["health-status"])
 	sess := requireAPISession("set-upstreams", *consoleFlag)
 	printUsing(stdout, sess)
-	rec, err := sess.instanceSetUpstreams(context.Background(), apiAccount(acctRaw, acctIDRaw), *app,
+	rec, err := sess.instanceSetUpstreams(context.Background(), resolvedAccount(sess, acctRaw, acctIDRaw), *app,
 		strings.TrimSpace(*host), addrs, probe)
 	if err != nil {
 		log.Fatalf("instances set-upstreams: %v", err)

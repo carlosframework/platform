@@ -142,6 +142,14 @@ func TestStoreDoorACLMatrix(t *testing.T) {
 		{"fleets/pix/status/boxes/box-a.json", opWrite, false, "fleet prefix must not match a longer fleet name"},
 		{"fleets/pi", opWrite, false, "the fleet prefix itself is not an object"},
 
+		// --- domains/ claims (#151): cross-tenant-readable by design, the
+		// alias pass (ReconcileAliases) reads them on every box; console-only
+		// write ---
+		{"domains/app.example.com.json", opRead, true, "hostname claim, own or any other tenant's"},
+		{"domains/app.example.com.json", opWrite, false, "boxes read claims, only the console writes them"},
+		{"domains/app.example.com.json", opDelete, false, "nor delete them"},
+		{"domains", opRead, false, "an object AT the bare name, not the claims prefix"},
+
 		// --- shapes canonicalKey must kill before the ACL is consulted ---
 		{"apps/ab12/../zz99/web/channels/stable.json", opRead, false, "traversal out of own account"},
 		{"fleets/pi/../other/status/boxes/box-a.json", opWrite, false, "traversal out of own fleet"},
@@ -231,6 +239,12 @@ func TestACLListScope(t *testing.T) {
 		// this pin makes visible.
 		{"accounts/" + testSqid + "/", "", false},
 		{"accounts/" + testSqid, "", false},
+		// domains/ (#151): the OTHER shared scope — every claim is
+		// cross-tenant-readable, so (unlike apps/ and fleets/) there is no
+		// per-tenant subtree to narrow into; only the bare prefix maps.
+		{"domains/", "domains/", true},
+		{"domains", "domains/", true},
+		{"domains/app.example.com.json", "", false},
 		{"fleets/", "fleets/pi/", true},
 		{"fleets/pi/status/boxes/", "fleets/pi/status/boxes/", true},
 		{"fleets/other/", "", false},
@@ -264,6 +278,12 @@ func TestACLDirIsPerTenant(t *testing.T) {
 		"fleets/other/status/":             false,
 		"fleets/" + testFleet + "x/y/":     false,
 		"control/":                         false,
+		// domains/ (#151): cross-tenant by design, so no tenant scoping to
+		// pin here — every child prefix under it is in scope. ListClaims
+		// lists domains/ flat (List, not ListDirs) today, so this path isn't
+		// exercised in production; the row exists so a future nested claim
+		// layout doesn't silently lose read access.
+		"domains/anything/": true,
 	}
 	for dir, want := range cases {
 		if got := aclDir(testSqid, testFleet, dir); got != want {

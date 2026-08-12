@@ -406,6 +406,19 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 	}
 	routes = kept
 
+	// aliases are the extra hostnames route_aliases holds (Task 2/#151),
+	// health-stamped by sections 4 and 5 below exactly like the routes they
+	// point at. Listed ONCE, above both sections, and guarded the same way
+	// each section already guards itself — a box with neither Resolve nor
+	// AcmeDir configured pays no aliases query at all.
+	var aliases []registry.RouteAlias
+	if cfg.Resolve != nil || cfg.AcmeDir != "" {
+		aliases, err = reg.ListAliases()
+		if err != nil {
+			return fmt.Errorf("domains: list aliases: %w", err)
+		}
+	}
+
 	// --- 4. DNS health --------------------------------------------------------
 	if cfg.Resolve != nil {
 		edge := map[string]bool{}
@@ -414,18 +427,15 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 		}
 		now := cfg.Now().Unix()
 		for _, rt := range routes {
-			status := "" // resolver failure is UNKNOWN, never a guess
-			if ips, err := cfg.Resolve(rt.Host); err == nil {
-				status = "elsewhere"
-				for _, ip := range ips {
-					if edge[ip] {
-						status = "pointing"
-						break
-					}
-				}
-			}
+			status := dnsStatus(cfg.Resolve, rt.Host, edge)
 			if err := reg.SetDNSStatus(rt.Host, status, now); err != nil {
 				log.Printf("domains: stamp dns on %s: %v", rt.Host, err)
+			}
+		}
+		for _, a := range aliases {
+			status := dnsStatus(cfg.Resolve, a.Alias, edge)
+			if err := reg.SetAliasDNSStatus(a.Alias, status, now); err != nil {
+				log.Printf("domains: stamp dns on alias %s: %v", a.Alias, err)
 			}
 		}
 	}
@@ -438,8 +448,31 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 				log.Printf("domains: stamp cert expiry on %s: %v", rt.Host, err)
 			}
 		}
+		for _, a := range aliases {
+			at := hostCertExpiry(cfg.AcmeDir, a.Alias, cfg.AppsDomain)
+			if err := reg.SetAliasCertExpiresAt(a.Alias, at); err != nil {
+				log.Printf("domains: stamp cert expiry on alias %s: %v", a.Alias, err)
+			}
+		}
 	}
 	return nil
+}
+
+// dnsStatus resolves host through resolve and classifies the answer against
+// edge: a resolver failure is UNKNOWN ("") — never a guess — an edge-IP match
+// is "pointing", anything else is "elsewhere". Shared by the route and alias
+// loops in section 4 so the two verdicts can never drift apart.
+func dnsStatus(resolve func(host string) ([]string, error), host string, edge map[string]bool) string {
+	ips, err := resolve(host)
+	if err != nil {
+		return ""
+	}
+	for _, ip := range ips {
+		if edge[ip] {
+			return "pointing"
+		}
+	}
+	return "elsewhere"
 }
 
 // OpsSqid is the built-in ops account's frozen sqid (registry id 1). Every

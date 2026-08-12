@@ -2105,3 +2105,73 @@ func TestMultiAddrWithoutHealthServesFirstUnprobed(t *testing.T) {
 		t.Fatalf("prober state = %v, want empty — neither route carries a health config", st)
 	}
 }
+
+// TestServeHTTPMetersRequestsAndBytesExcludingStatus drives a full Edge over
+// HTTP (mirroring TestRoutesHostToTCPUpstream) with EnableUsage armed, and
+// proves the single wrap site in ServeHTTP counts every plain-path request
+// while a Kind=="status" route (the platform's own status page — not
+// billable, per the placement rules) never shows up in Drain().
+func TestServeHTTPMetersRequestsAndBytesExcludingStatus(t *testing.T) {
+	body := "metered response body"
+	backend, _ := hostEchoBackend(t, body)
+	addr := backend.Listener.Addr().String()
+
+	reg := openReg(t)
+	if err := reg.Upsert(registry.Route{Host: "metered.example.com", Kind: "service", Addr: addr, Account: "bab", App: "hello", Status: "ready"}); err != nil {
+		t.Fatalf("upsert metered route: %v", err)
+	}
+	if err := reg.Upsert(registry.Route{Host: "status.example.com", Kind: "status", Status: "ready"}); err != nil {
+		t.Fatalf("upsert status route: %v", err)
+	}
+
+	e, err := New(reg, nil)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	// Static/status serving needs a store wired in for the status route to
+	// answer at all (see testEdgeWithStore); an empty pubkey is fine since
+	// the status class never verifies signatures.
+	store := release.NewDirStore(filepath.Join(t.TempDir(), "store"))
+	_, pubB64, err := release.GenerateKey()
+	if err != nil {
+		t.Fatalf("generate key: %v", err)
+	}
+	pub, err := release.ParsePublicKey(pubB64, "test")
+	if err != nil {
+		t.Fatalf("parse public key: %v", err)
+	}
+	e.EnableStatic(store, pub, filepath.Join(t.TempDir(), "cache"))
+	store.Put(context.Background(), "status/index.html", []byte("<html>status</html>"), "")
+	if err := e.Reload(); err != nil {
+		t.Fatalf("Reload: %v", err)
+	}
+
+	meter := NewUsageMeter()
+	e.EnableUsage(meter)
+
+	srv := httptest.NewServer(e)
+	defer srv.Close()
+
+	for i := 0; i < 2; i++ {
+		code, got := getHost(t, srv.URL, "metered.example.com")
+		if code != http.StatusOK || got != body {
+			t.Fatalf("request %d: %d %q, want 200 %q", i, code, got, body)
+		}
+	}
+	if code, _ := getHost(t, srv.URL, "status.example.com"); code != http.StatusOK {
+		t.Fatalf("status route: %d, want 200", code)
+	}
+
+	rows := meter.Drain()
+	row := rows["metered.example.com"]
+	wantBytes := int64(2 * len(body))
+	if row.Requests != 2 || row.BytesOut != wantBytes {
+		t.Fatalf("metered.example.com row = %+v, want Requests=2 BytesOut=%d", row, wantBytes)
+	}
+	if row.Account != "bab" || row.App != "hello" {
+		t.Fatalf("metered.example.com row = %+v, want Account=bab App=hello", row)
+	}
+	if _, ok := rows["status.example.com"]; ok {
+		t.Fatalf("status route must not be metered, got %+v", rows["status.example.com"])
+	}
+}
