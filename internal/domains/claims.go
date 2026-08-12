@@ -92,30 +92,40 @@ func GetClaim(ctx context.Context, s release.Store, host string) (*Claim, error)
 // key IS the cross-account uniqueness gate. Same owner re-attaching is
 // idempotent (converging Route in place); any other owner gets
 // ErrHostUnavailable — deliberately neutral, never naming the holder.
-func AttachClaim(ctx context.Context, s release.Store, c Claim) (bool, error) {
+//
+// created reports that this call brought the claim into existence; changed
+// reports that it WROTE — a create or a route converge, and false for the
+// pure no-op where the stored claim already said what the caller asked for.
+// The two are separate answers because they drive different things: created
+// is what the door tells the caller, changed is what the door audits and
+// bumps control/serial on. Callers that re-attach on a loop (titogo's router
+// re-attaches every hostname on each reload pass) make no-op attaches the
+// steady state, and a serial that moved for a call that wrote nothing would
+// send every box in the fleet looking for a change that isn't there.
+func AttachClaim(ctx context.Context, s release.Store, c Claim) (created, changed bool, err error) {
 	c.Schema = 1
 	body, err := json.Marshal(c)
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
 	for attempt := 0; ; attempt++ {
 		cur, etag, err := getClaimETag(ctx, s, c.Host)
 		if errors.Is(err, os.ErrNotExist) {
 			if _, err := s.Put(ctx, ClaimKey(c.Host), body, ""); err == nil {
-				return true, nil
+				return true, true, nil
 			} else if errors.Is(err, release.ErrCASConflict) && attempt == 0 {
 				continue // lost the create race — re-read and judge the winner
 			} else {
-				return false, err
+				return false, false, err
 			}
 		} else if err != nil {
-			return false, err
+			return false, false, err
 		}
 		if cur.Account != c.Account || cur.App != c.App {
-			return false, ErrHostUnavailable
+			return false, false, ErrHostUnavailable
 		}
 		if cur.Route == c.Route {
-			return false, nil
+			return false, false, nil // nothing to write: this call is a no-op
 		}
 		// Converge repoints Route and nothing else: the stored claim keeps
 		// its CreatedAt (the claim's age) and Wildcard (TLS opt-in state a
@@ -125,14 +135,14 @@ func AttachClaim(ctx context.Context, s release.Store, c Claim) (bool, error) {
 		next.Route = c.Route
 		nbody, err := json.Marshal(next)
 		if err != nil {
-			return false, err
+			return false, false, err
 		}
 		if _, err := s.Put(ctx, ClaimKey(c.Host), nbody, etag); err == nil {
-			return false, nil
+			return false, true, nil // not a create, but a real write
 		} else if errors.Is(err, release.ErrCASConflict) && attempt == 0 {
 			continue // converge race — one retry, then surface
 		} else {
-			return false, err
+			return false, false, err
 		}
 	}
 }

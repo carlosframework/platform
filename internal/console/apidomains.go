@@ -154,7 +154,7 @@ func (s *Server) handleAPIDomainAttach(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	created, err := domains.AttachClaim(ctx, s.cfg.Releases, domains.Claim{
+	created, changed, err := domains.AttachClaim(ctx, s.cfg.Releases, domains.Claim{
 		Host: host, Account: acct.Sqid, App: app, Route: route,
 		// UTC, like every other timestamp written to the bucket: these claims
 		// are read on boxes in other regions.
@@ -171,13 +171,22 @@ func (s *Server) handleAPIDomainAttach(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, http.StatusBadGateway, "could not attach the hostname — try again")
 		return
 	}
-	s.audit(acct, app, principal, "domain-attach", "attached hostname "+host+" -> "+route+" (cli)")
-	// The claim is what a box's domains pass mints an alias row from, so this
-	// is a box-consumed write (carlos-deploy §3): announce it, and the
-	// hostname is serving seconds after the call instead of on the hour.
-	// Strictly after the write and the audit — a serial that moved for a
-	// write that failed would send every box looking for nothing.
-	s.bumpSerial(ctx)
+	// Only an actual WRITE audits and announces (spec §5), the same rule
+	// detach observes below. `created` is the caller's answer; `changed` is
+	// this one, and they differ on the converge — a re-attach that repointed
+	// the route created nothing but must reach the fleet. The no-op case is
+	// not hypothetical: titogo's router re-attaches every hostname on each
+	// reload pass, so a bump per call would keep every box converging onto
+	// nothing and an audit row per call would bury the tenant's log.
+	if changed {
+		s.audit(acct, app, principal, "domain-attach", "attached hostname "+host+" -> "+route+" (cli)")
+		// The claim is what a box's domains pass mints an alias row from, so
+		// this is a box-consumed write (carlos-deploy §3): announce it, and
+		// the hostname is serving seconds after the call instead of on the
+		// hour. Strictly after the write and the audit — a serial that moved
+		// for a write that failed would send every box looking for nothing.
+		s.bumpSerial(ctx)
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"host": host, "route": route, "created": created})
 }
 

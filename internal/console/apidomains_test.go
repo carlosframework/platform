@@ -185,7 +185,7 @@ func TestAPIDomainAttachIdempotent(t *testing.T) {
 // the holder is in this deployment at all.
 func TestAPIDomainAttachConflictNeutral(t *testing.T) {
 	fx, member := instanceFixture(t, "code-dom-conflict")
-	if _, err := domains.AttachClaim(context.Background(), fx.rel, domains.Claim{
+	if _, _, err := domains.AttachClaim(context.Background(), fx.rel, domains.Claim{
 		Host: "tickets.example.com", Account: "cdef", App: "widgets",
 		Route: "widgets.example.net", CreatedAt: time.Now().UTC().Format(time.RFC3339),
 	}); err != nil {
@@ -278,7 +278,7 @@ func TestAPIDomainAttachRouteDefault(t *testing.T) {
 func TestAPIDomainDetachQuiet(t *testing.T) {
 	fx, member := instanceFixture(t, "code-dom-detach")
 	attachDomain(t, fx, member, "tickets.example.com", "go.tito.io")
-	if _, err := domains.AttachClaim(context.Background(), fx.rel, domains.Claim{
+	if _, _, err := domains.AttachClaim(context.Background(), fx.rel, domains.Claim{
 		Host: "theirs.example.com", Account: "cdef", App: "widgets",
 		Route: "widgets.example.net", CreatedAt: time.Now().UTC().Format(time.RFC3339),
 	}); err != nil {
@@ -337,7 +337,7 @@ func TestAPIDomainList(t *testing.T) {
 	attachDomain(t, fx, member, "live.example.com", "go.tito.io")
 	attachDomain(t, fx, member, "pending.example.com", "go.tito.io")
 	attachDomain(t, fx, member, "stale.example.com", "go.tito.io")
-	if _, err := domains.AttachClaim(ctx, fx.rel, domains.Claim{
+	if _, _, err := domains.AttachClaim(ctx, fx.rel, domains.Claim{
 		Host: "elsewhere.example.com", Account: "bab", App: "other",
 		Route: "other.go.tito.io", CreatedAt: now.UTC().Format(time.RFC3339),
 	}); err != nil {
@@ -398,9 +398,29 @@ func TestAPIDomainList(t *testing.T) {
 	}
 }
 
+// domainEvents counts this app's audit rows whose action starts "domain-".
+func domainEvents(t *testing.T, fx *consoleFixture) int {
+	t.Helper()
+	events, err := fx.st.Events(OpsAccountID, "titogo", 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := 0
+	for _, e := range events {
+		if strings.HasPrefix(e.Action, "domain-") {
+			n++
+		}
+	}
+	return n
+}
+
 // TestAPIDomainSerialBump: boxes converge off control/serial, so every
-// EFFECTIVE write announces itself — and a no-op detach, which changed
-// nothing a box reads, does not.
+// EFFECTIVE write announces itself — and the two no-ops, a re-attach that
+// changed nothing and a detach that removed nothing, announce nothing and
+// write no audit row. That matters more than it looks: titogo's router
+// re-attaches its hostnames on every reload pass, so redundant attaches are
+// the STEADY STATE — a bump per pass would keep the whole fleet converging
+// onto nothing, and an audit row per pass would bury the tenant's log.
 func TestAPIDomainSerialBump(t *testing.T) {
 	fx, member := instanceFixture(t, "code-dom-serial")
 	if got := serial(t, fx); got != 0 {
@@ -410,18 +430,47 @@ func TestAPIDomainSerialBump(t *testing.T) {
 	if got := serial(t, fx); got != 1 {
 		t.Fatalf("serial after an attach = %d, want 1", got)
 	}
+	if got := domainEvents(t, fx); got != 1 {
+		t.Fatalf("audit rows after an attach = %d, want 1", got)
+	}
+	// The router's steady state: the same attach again, changing nothing.
+	if got := attachDomain(t, fx, member, "tickets.example.com", "go.tito.io"); got.Created {
+		t.Fatalf("no-op re-attach = %+v, want created false", got)
+	}
+	if got := serial(t, fx); got != 1 {
+		t.Fatalf("serial after a no-op re-attach = %d, want it unmoved at 1", got)
+	}
+	if got := domainEvents(t, fx); got != 1 {
+		t.Fatalf("audit rows after a no-op re-attach = %d, want it unmoved at 1", got)
+	}
+	// A converge IS a write: new route, so the fleet hears about it.
+	if got := attachDomain(t, fx, member, "tickets.example.com", "two.go.tito.io"); got.Created {
+		t.Fatalf("converge attach = %+v, want created false", got)
+	}
+	if got := serial(t, fx); got != 2 {
+		t.Fatalf("serial after a converge = %d, want 2", got)
+	}
+	if got := domainEvents(t, fx); got != 2 {
+		t.Fatalf("audit rows after a converge = %d, want 2", got)
+	}
 	if code, _, out := rawReq(t, http.MethodDelete,
 		domainsURL(fx, "bab", "titogo")+"/tickets.example.com", member, ""); code != http.StatusOK {
 		t.Fatalf("detach = %d %s, want 200", code, out)
 	}
-	if got := serial(t, fx); got != 2 {
-		t.Fatalf("serial after an effective detach = %d, want 2", got)
+	if got := serial(t, fx); got != 3 {
+		t.Fatalf("serial after an effective detach = %d, want 3", got)
+	}
+	if got := domainEvents(t, fx); got != 3 {
+		t.Fatalf("audit rows after an effective detach = %d, want 3", got)
 	}
 	if code, _, out := rawReq(t, http.MethodDelete,
 		domainsURL(fx, "bab", "titogo")+"/never.example.com", member, ""); code != http.StatusOK {
 		t.Fatalf("no-op detach = %d %s, want 200", code, out)
 	}
-	if got := serial(t, fx); got != 2 {
-		t.Fatalf("serial after a no-op detach = %d, want it unmoved at 2", got)
+	if got := serial(t, fx); got != 3 {
+		t.Fatalf("serial after a no-op detach = %d, want it unmoved at 3", got)
+	}
+	if got := domainEvents(t, fx); got != 3 {
+		t.Fatalf("audit rows after a no-op detach = %d, want it unmoved at 3", got)
 	}
 }

@@ -13,12 +13,12 @@ import (
 func TestAttachClaimCreates(t *testing.T) {
 	s := release.NewDirStore(t.TempDir())
 	ctx := context.Background()
-	created, err := AttachClaim(ctx, s, Claim{
+	created, changed, err := AttachClaim(ctx, s, Claim{
 		Host: "tickets.example.com", Account: "bab", App: "kass",
 		Route: "canary/live", CreatedAt: "2026-08-12T00:00:00Z", CreatedBy: "paul@tito.io",
 	})
-	if err != nil || !created {
-		t.Fatalf("AttachClaim: created=%v err=%v, want true nil", created, err)
+	if err != nil || !created || !changed {
+		t.Fatalf("AttachClaim: created=%v changed=%v err=%v, want true true nil", created, changed, err)
 	}
 	got, err := GetClaim(ctx, s, "tickets.example.com")
 	if err != nil {
@@ -35,16 +35,19 @@ func TestAttachClaimIdempotent(t *testing.T) {
 	s := release.NewDirStore(t.TempDir())
 	ctx := context.Background()
 	claim := Claim{Host: "tickets.example.com", Account: "bab", App: "kass", Route: "canary/live"}
-	if _, err := AttachClaim(ctx, s, claim); err != nil {
+	if _, _, err := AttachClaim(ctx, s, claim); err != nil {
 		t.Fatal(err)
 	}
 	before, err := GetClaim(ctx, s, claim.Host)
 	if err != nil {
 		t.Fatal(err)
 	}
-	created, err := AttachClaim(ctx, s, claim)
-	if err != nil || created {
-		t.Fatalf("AttachClaim re-attach: created=%v err=%v, want false nil", created, err)
+	// changed=false is what makes this a NO-OP rather than a write: the door
+	// audits and bumps control/serial off that answer, and a re-attach on
+	// every router reload pass is the steady state, not the exception.
+	created, changed, err := AttachClaim(ctx, s, claim)
+	if err != nil || created || changed {
+		t.Fatalf("AttachClaim re-attach: created=%v changed=%v err=%v, want false false nil", created, changed, err)
 	}
 	after, err := GetClaim(ctx, s, claim.Host)
 	if err != nil {
@@ -60,16 +63,18 @@ func TestAttachClaimConvergesRoute(t *testing.T) {
 	ctx := context.Background()
 	claim := Claim{Host: "tickets.example.com", Account: "bab", App: "kass", Route: "canary/live",
 		CreatedAt: "2026-08-12T00:00:00Z", Wildcard: true, Catchall: true}
-	if _, err := AttachClaim(ctx, s, claim); err != nil {
+	if _, _, err := AttachClaim(ctx, s, claim); err != nil {
 		t.Fatal(err)
 	}
 	// A converge repoints Route and nothing else: the caller's claim here
 	// deliberately carries no CreatedAt and no Wildcard, and both stored
 	// values must survive — a route repoint must never strip another
-	// branch's TLS opt-in or restamp the claim's age.
-	created, err := AttachClaim(ctx, s, Claim{Host: claim.Host, Account: "bab", App: "kass", Route: "canary/next"})
-	if err != nil || created {
-		t.Fatalf("AttachClaim route change: created=%v err=%v, want false nil", created, err)
+	// branch's TLS opt-in or restamp the claim's age. created=false but
+	// changed=TRUE: a converge IS a store write, so the door must audit it
+	// and announce it to the fleet.
+	created, changed, err := AttachClaim(ctx, s, Claim{Host: claim.Host, Account: "bab", App: "kass", Route: "canary/next"})
+	if err != nil || created || !changed {
+		t.Fatalf("AttachClaim route change: created=%v changed=%v err=%v, want false true nil", created, changed, err)
 	}
 	got, err := GetClaim(ctx, s, claim.Host)
 	if err != nil {
@@ -88,7 +93,7 @@ func TestAttachClaimOtherOwnerRefused(t *testing.T) {
 	s := release.NewDirStore(t.TempDir())
 	ctx := context.Background()
 	claim := Claim{Host: "tickets.example.com", Account: "bab", App: "kass", Route: "canary/live"}
-	if _, err := AttachClaim(ctx, s, claim); err != nil {
+	if _, _, err := AttachClaim(ctx, s, claim); err != nil {
 		t.Fatal(err)
 	}
 	before, err := GetClaim(ctx, s, claim.Host)
@@ -98,13 +103,13 @@ func TestAttachClaimOtherOwnerRefused(t *testing.T) {
 
 	other := claim
 	other.Account = "bad"
-	if _, err := AttachClaim(ctx, s, other); !errors.Is(err, ErrHostUnavailable) {
+	if _, _, err := AttachClaim(ctx, s, other); !errors.Is(err, ErrHostUnavailable) {
 		t.Fatalf("other account: err = %v, want ErrHostUnavailable", err)
 	}
 
 	otherApp := claim
 	otherApp.App = "console"
-	if _, err := AttachClaim(ctx, s, otherApp); !errors.Is(err, ErrHostUnavailable) {
+	if _, _, err := AttachClaim(ctx, s, otherApp); !errors.Is(err, ErrHostUnavailable) {
 		t.Fatalf("other app: err = %v, want ErrHostUnavailable", err)
 	}
 
@@ -124,7 +129,7 @@ func TestAttachClaimNewerSchemaRefused(t *testing.T) {
 	if _, err := s.Put(ctx, ClaimKey("tickets.example.com"), body, ""); err != nil {
 		t.Fatal(err)
 	}
-	_, err := AttachClaim(ctx, s, Claim{Host: "tickets.example.com", Account: "bab", App: "kass"})
+	_, _, err := AttachClaim(ctx, s, Claim{Host: "tickets.example.com", Account: "bab", App: "kass"})
 	if err == nil || !strings.Contains(err.Error(), "schema") {
 		t.Fatalf("AttachClaim over newer schema: err = %v, want error mentioning schema", err)
 	}
@@ -141,7 +146,7 @@ func TestDetachClaimRemoves(t *testing.T) {
 	s := release.NewDirStore(t.TempDir())
 	ctx := context.Background()
 	claim := Claim{Host: "tickets.example.com", Account: "bab", App: "kass"}
-	if _, err := AttachClaim(ctx, s, claim); err != nil {
+	if _, _, err := AttachClaim(ctx, s, claim); err != nil {
 		t.Fatal(err)
 	}
 	removed, err := DetachClaim(ctx, s, claim.Host, claim.Account, claim.App)
@@ -166,7 +171,7 @@ func TestDetachClaimOtherOwnerQuiet(t *testing.T) {
 	s := release.NewDirStore(t.TempDir())
 	ctx := context.Background()
 	claim := Claim{Host: "tickets.example.com", Account: "bab", App: "kass"}
-	if _, err := AttachClaim(ctx, s, claim); err != nil {
+	if _, _, err := AttachClaim(ctx, s, claim); err != nil {
 		t.Fatal(err)
 	}
 	removed, err := DetachClaim(ctx, s, claim.Host, "bad", "console")
@@ -181,10 +186,10 @@ func TestDetachClaimOtherOwnerQuiet(t *testing.T) {
 func TestListClaimsSkipsGarbage(t *testing.T) {
 	s := release.NewDirStore(t.TempDir())
 	ctx := context.Background()
-	if _, err := AttachClaim(ctx, s, Claim{Host: "a.example.com", Account: "bab", App: "kass"}); err != nil {
+	if _, _, err := AttachClaim(ctx, s, Claim{Host: "a.example.com", Account: "bab", App: "kass"}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := AttachClaim(ctx, s, Claim{Host: "b.example.com", Account: "bad", App: "console"}); err != nil {
+	if _, _, err := AttachClaim(ctx, s, Claim{Host: "b.example.com", Account: "bad", App: "console"}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.Put(ctx, ClaimKey("garbage.example.com"), []byte("not json"), ""); err != nil {
