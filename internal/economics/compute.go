@@ -6,16 +6,21 @@ import "github.com/carlosframework/platform/internal/usage"
 const HoursPerMonth = 730.0
 
 // BoxAccountLoad is one account's consumption on one box over the period.
+// json tags are additive: nothing currently persists this shape to a
+// bucket, but console/economicsview.go embeds it (inside BoxLoad, keyed
+// under "boxLoads") in the dashboard's DataJSON payload, so it carries the
+// same snake_case convention as every other field in that payload.
 type BoxAccountLoad struct {
-	CPUCoreHours float64
-	MemGBHours   float64
+	CPUCoreHours float64 `json:"cpu_core_hours"`
+	MemGBHours   float64 `json:"mem_gb_hours"`
 }
 
 // BoxLoad is one box over the period: metered hours and per-account load.
+// See BoxAccountLoad's doc comment for why it carries json tags.
 type BoxLoad struct {
-	Box       string
-	Hours     float64
-	ByAccount map[string]BoxAccountLoad
+	Box       string                    `json:"box"`
+	Hours     float64                   `json:"hours"`
+	ByAccount map[string]BoxAccountLoad `json:"by_account"`
 }
 
 // AllocateBox splits a box's period cost across accounts by resource share.

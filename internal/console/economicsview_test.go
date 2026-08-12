@@ -3,6 +3,7 @@ package console
 import (
 	"context"
 	"math"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -55,6 +56,26 @@ func TestLoadEconomicsGolden(t *testing.T) {
 		Hours: map[string]map[string]usage.EdgeRow{"09": {
 			"a.example.com": {Account: fixtureAcct, App: fixtureApp, Requests: 4000, BytesOut: 2e9},
 		}},
+	})
+
+	// One day of storage (31 GB) and census (2 apps) for today, to prove
+	// buildEconomicsView folds MeterStorageGBMonth/MeterAppMonths in — the
+	// MAJOR fix-round finding: the view path used to call sweepUsage alone
+	// and never see these meters at all. Expected contribution uses the
+	// controller's denominator ruling: divide by days in THIS day's own
+	// calendar month, computed the same way production code does, so the
+	// assertion holds regardless of which real month the test runs in.
+	now := time.Now().UTC()
+	daysInMonth := time.Date(now.Year(), now.Month()+1, 0, 0, 0, 0, 0, time.UTC).Day()
+	putStoreJSON(t, fx.rel, usage.StorageDayKey(date), usage.StorageDay{
+		V: 1, Date: date, Apps: map[string]usage.AppStorage{
+			fixtureAcct + "/" + fixtureApp: {BucketBytes: 31 * 1e9},
+		},
+	})
+	putStoreJSON(t, fx.rel, usage.CensusDayKey(date), usage.CensusDay{
+		V: 1, Date: date, Accounts: map[string]usage.CensusAccount{
+			fixtureAcct: {Apps: 2, Routes: 3},
+		},
 	})
 
 	sc := economics.DefaultScenario()
@@ -126,6 +147,21 @@ func TestLoadEconomicsGolden(t *testing.T) {
 	if !strings.Contains(string(view.DataJSON), "meters") {
 		t.Fatalf("DataJSON missing %q: %s", "meters", view.DataJSON)
 	}
+
+	wantStorage := 31.0 / float64(daysInMonth)
+	if got := view.Meters[fixtureAcct][usage.MeterStorageGBMonth]; math.Abs(got-wantStorage) > 1e-9 {
+		t.Fatalf("Meters[%q][storage_gb_month] = %v, want %v (31 GB / %d days in month)", fixtureAcct, got, wantStorage, daysInMonth)
+	}
+	wantAppMonths := 2.0 / float64(daysInMonth)
+	if got := view.Meters[fixtureAcct][usage.MeterAppMonths]; math.Abs(got-wantAppMonths) > 1e-9 {
+		t.Fatalf("Meters[%q][app_months] = %v, want %v (2 apps / %d days in month)", fixtureAcct, got, wantAppMonths, daysInMonth)
+	}
+	// AccountEconomics.CostUSD is derived from Meters, so the storage line
+	// must be priced in too — the MAJOR finding's other symptom (cost
+	// dropping the S3-storage line entirely).
+	if got, want := acctRow.CostUSD, wantStorage*sc.RateCard.StorageGBMonthUSD; got < want {
+		t.Fatalf("acctRow.CostUSD = %v, want >= %v (must include the storage line)", got, want)
+	}
 }
 
 // TestLoadEconomicsWarnsOnMissingNamedScenario: active.json naming a
@@ -167,5 +203,65 @@ func TestLoadEconomicsDefaultsSilentlyWithNoActiveFile(t *testing.T) {
 	}
 	if view.ScenarioWarning != "" {
 		t.Fatalf("ScenarioWarning = %q, want empty (missing active.json is a fresh deployment, not a fault)", view.ScenarioWarning)
+	}
+}
+
+// TestLoadEconomicsDegradesWithoutRegistry: a console with no registry
+// configured/mounted (MINOR 2, fix round) must still render the dashboard —
+// sweepUsage simply attributes every sampled unit to release.OpsAccount,
+// same as any other unmatched unit — with a visible Warning, never a hard
+// error. This is the opposite of censusPass/statementsPass's own registry
+// guard (TestCensusPassRefusesMissingRegistry): those are WRITE passes
+// protecting a create-only day object from a bogus all-zero write; this is
+// a READ path with nothing to protect by refusing.
+func TestLoadEconomicsDegradesWithoutRegistry(t *testing.T) {
+	fx := newConsoleFixture(t)
+	ctx := context.Background()
+	fx.srv.cfg.Registry = filepath.Join(t.TempDir(), "nonexistent-registry.db")
+
+	view, err := fx.srv.LoadEconomics(ctx, "mtd")
+	if err != nil {
+		t.Fatalf("LoadEconomics with no registry returned an error, want a degraded view: %v", err)
+	}
+	if view.Warning == "" {
+		t.Fatal("Warning is empty, want a notice that the sweep degraded (no registry)")
+	}
+}
+
+// TestLoadEconomicsAccountsSortStableOnTies: CostUSD-desc sorting must
+// tie-break on Account ascending (MINOR 4, fix round) — otherwise the
+// zero-cost tail (every account with no usage this period, all tied at 0)
+// has no defined order and can visibly reshuffle on every background sweep.
+func TestLoadEconomicsAccountsSortStableOnTies(t *testing.T) {
+	fx := newConsoleFixture(t)
+	ctx := context.Background()
+	now := time.Now()
+
+	if err := fx.st.CreateAccount(testAccountID(), "zzzsqid", "Zedco", "paul@keymail.dev", now); err != nil {
+		t.Fatal(err)
+	}
+	if err := fx.st.CreateAccount(testAccountID(), "aaasqid", "Aardco", "paul@keymail.dev", now); err != nil {
+		t.Fatal(err)
+	}
+
+	view, err := fx.srv.LoadEconomics(ctx, "mtd")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var order []string
+	for _, a := range view.Accounts {
+		if a.Account == "zzzsqid" || a.Account == "aaasqid" || a.Account == fixtureAcct {
+			order = append(order, a.Account)
+		}
+	}
+	want := []string{"aaasqid", fixtureAcct, "zzzsqid"}
+	if len(order) != len(want) {
+		t.Fatalf("order = %v, want %v", order, want)
+	}
+	for i := range want {
+		if order[i] != want[i] {
+			t.Fatalf("order = %v, want %v (Account ascending among CostUSD==0 ties)", order, want)
+		}
 	}
 }

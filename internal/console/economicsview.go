@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/economics"
+	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/usage"
 )
 
@@ -44,9 +45,15 @@ type EconomicsView struct {
 	// ScenarioWarning is set when active.json named a scenario that could
 	// not be loaded/parsed/validated — never set when active.json is simply
 	// absent (a fresh deployment, not a fault; see loadActiveScenario).
-	ScenarioWarning         string
+	ScenarioWarning string
+	// Warning is set when the SWEEP itself degraded — currently only "no
+	// registry configured/reachable", which makes every sampled unit
+	// attribute to release.OpsAccount instead of its real account (see
+	// loadRoutesForEconomics). Distinct from ScenarioWarning: the two can
+	// both be set at once and Task 13 renders them as separate notices.
+	Warning                 string
 	Scenarios               []string                      // names under economics/scenarios/
-	Accounts                []economics.AccountEconomics  // priced under Scenario, sorted by CostUSD desc
+	Accounts                []economics.AccountEconomics  // priced under Scenario, sorted by CostUSD desc, Account asc on ties
 	Meters                  map[string]map[string]float64 // account -> meter (for embedding)
 	Boxes                   []BoxEconomics
 	Bills                   []economics.Bill // this month + previous, if present
@@ -69,11 +76,14 @@ type BoxEconomics struct {
 // needs to redo AllocateBox/PriceAccount client-side when an operator tweaks
 // a scenario knob live, without a server round trip. Field names are frozen
 // by that JS — change both together (economics.go's PriceAccount doc carries
-// the same warning for the pricing formulas themselves). json.Marshal
-// HTML-escapes '<', '>' and '&' by default (unlike an Encoder with
-// SetEscapeHTML(false)) — that default is exactly what keeps this safe to
-// embed inside a literal <script> block, so it must stay in effect: never
-// swap this for an Encoder with escaping turned off.
+// the same warning for the pricing formulas themselves). Every field,
+// including the nested economics.BoxLoad/BoxAccountLoad values inside
+// BoxLoads, carries an explicit snake_case json tag (compute.go) — one
+// convention for the whole payload, not a mix of Go field names and
+// snake_case. json.Marshal HTML-escapes '<', '>' and '&' by default (unlike
+// an Encoder with SetEscapeHTML(false)) — that default is exactly what
+// keeps this safe to embed inside a literal <script> block, so it must stay
+// in effect: never swap this for an Encoder with escaping turned off.
 type economicsPayload struct {
 	Scenario    economics.Scenario            `json:"scenario"`
 	Meters      map[string]map[string]float64 `json:"meters"`
@@ -168,6 +178,17 @@ func economicsPeriodBounds(period string, now time.Time) (from, to time.Time) {
 // blocks for a real sweep and surfaces its error. See LoadMetrics's doc
 // comment for the full reasoning — it applies here verbatim, just against a
 // per-period cache entry instead of one shared cache.
+//
+// The returned *EconomicsView is otherwise READ-ONLY: it (or its unexported
+// twin) is shared with the in-process cache and any other concurrent caller
+// of the same period. copyEconomicsView gives each caller its own Accounts
+// backing array and top-level Meters map specifically so a caller may
+// freely sort.Slice(view.Accounts, ...) or add/remove top-level Meters
+// entries without racing the cache or another caller doing the same —
+// Task 13's dashboard sort is the motivating case. Every OTHER field
+// (Scenario, Boxes, Bills, Scenarios, DataJSON, ...) is still shared: treat
+// those, and the inner per-account meter maps Meters' values point at, as
+// immutable.
 func (s *Server) LoadEconomics(ctx context.Context, period string) (*EconomicsView, error) {
 	period = normalizeEconomicsPeriod(period)
 	c := s.economicsCacheEntry(period)
@@ -176,7 +197,7 @@ func (s *Server) LoadEconomics(ctx context.Context, period string) (*EconomicsVi
 		if !c.at.IsZero() && time.Since(c.at) < economicsCacheTTL {
 			view := c.view
 			c.mu.Unlock()
-			return view, nil
+			return copyEconomicsView(view), nil
 		}
 		if !c.at.IsZero() && time.Since(c.at) <= economicsStaleServeCeiling {
 			view := c.view
@@ -184,7 +205,7 @@ func (s *Server) LoadEconomics(ctx context.Context, period string) (*EconomicsVi
 				s.startBackgroundEconomicsSweep(c, period)
 			}
 			c.mu.Unlock()
-			return view, nil
+			return copyEconomicsView(view), nil
 		}
 		if c.sweeping {
 			wait := c.done
@@ -222,8 +243,25 @@ func (s *Server) LoadEconomics(ctx context.Context, period string) (*EconomicsVi
 		if err != nil {
 			return nil, err
 		}
-		return view, nil
+		return copyEconomicsView(view), nil
 	}
+}
+
+// copyEconomicsView returns a shallow copy of v safe for a caller to sort or
+// otherwise rearrange in place without racing the cache: Accounts gets a
+// fresh backing array (Task 14's dashboard sorts it) and Meters gets a fresh
+// top-level map (inner per-account maps are still shared by reference —
+// cheap at this size, and no known caller rewrites a meter value in place
+// rather than reading it). See LoadEconomics's doc comment for the full
+// read-only contract this exists to enforce.
+func copyEconomicsView(v *EconomicsView) *EconomicsView {
+	cp := *v
+	cp.Accounts = append([]economics.AccountEconomics(nil), v.Accounts...)
+	cp.Meters = make(map[string]map[string]float64, len(v.Meters))
+	for acct, mm := range v.Meters {
+		cp.Meters[acct] = mm
+	}
+	return &cp
 }
 
 // startBackgroundEconomicsSweep mirrors startBackgroundSweep
@@ -276,8 +314,13 @@ func (s *Server) buildEconomicsView(ctx context.Context, period string) (*Econom
 	now := time.Now().UTC()
 	from, to := economicsPeriodBounds(period, now)
 
-	sweep, err := s.sweepUsage(sweepCtx, from, to)
+	routes, warning := s.loadRoutesForEconomics(sweepCtx)
+
+	sweep, err := s.sweepUsage(sweepCtx, from, to, routes)
 	if err != nil {
+		return nil, fmt.Errorf("console: load economics: %w", err)
+	}
+	if err := s.foldStorageAndCensus(sweepCtx, from, to, sweep.PerAccount); err != nil {
 		return nil, fmt.Errorf("console: load economics: %w", err)
 	}
 
@@ -332,7 +375,15 @@ func (s *Server) buildEconomicsView(ctx context.Context, period string) (*Econom
 		meters[acct] = mm
 		accountRows = append(accountRows, economics.PriceAccount(sc, acct, mm, totalAllocated[acct]))
 	}
-	sort.Slice(accountRows, func(i, j int) bool { return accountRows[i].CostUSD > accountRows[j].CostUSD })
+	// CostUSD desc, Account asc on ties — a stable tie-break so the
+	// zero-cost tail (every account with no usage this period, all tied at
+	// 0) doesn't visibly reshuffle on every 60s background sweep.
+	sort.Slice(accountRows, func(i, j int) bool {
+		if accountRows[i].CostUSD != accountRows[j].CostUSD {
+			return accountRows[i].CostUSD > accountRows[j].CostUSD
+		}
+		return accountRows[i].Account < accountRows[j].Account
+	})
 
 	// Revenue attribution to boxes: for each account, boxShare =
 	// allocated[box][acct] / totalAllocated[acct] (0 when the total is 0),
@@ -389,6 +440,7 @@ func (s *Server) buildEconomicsView(ctx context.Context, period string) (*Econom
 		Period:          period,
 		Scenario:        sc,
 		ScenarioWarning: scenarioWarning,
+		Warning:         warning,
 		Scenarios:       scenarioNames,
 		Accounts:        accountRows,
 		Meters:          meters,
@@ -398,6 +450,30 @@ func (s *Server) buildEconomicsView(ctx context.Context, period string) (*Econom
 		PeriodDays:      sweep.PeriodDays,
 		DataJSON:        template.JS(raw),
 	}, nil
+}
+
+// loadRoutesForEconomics resolves the routes sweepUsage needs to attribute
+// sampled units to accounts, DEGRADING rather than failing when the
+// registry is missing or unreadable — the opposite of openPassRegistry's
+// refusal, and deliberately so: that refusal protects a WRITE pass from
+// reading registry.Open's freshly-created empty sqlite as "zero routes" and
+// writing a permanent, uncorrectable all-zero day. This is a READ path —
+// there is nothing to protect by refusing. A nil routes list simply means
+// unitOwner falls every sampled unit through to release.OpsAccount
+// (indistinguishable from platform overhead, same as any other unmatched
+// unit), and the dashboard still renders with a visible warning rather than
+// a blank 500 — precedent: commit 0958fa3, instances health degrading on a
+// console with no registry rather than failing the page.
+func (s *Server) loadRoutesForEconomics(ctx context.Context) (routes []registry.Route, warning string) {
+	reg, err := s.openPassRegistry()
+	if err != nil {
+		return nil, fmt.Sprintf("no registry available (%v); usage cannot be attributed to accounts by route this sweep", err)
+	}
+	routes, err = reg.List()
+	if err != nil {
+		return nil, fmt.Sprintf("registry: %v; usage cannot be attributed to accounts by route this sweep", err)
+	}
+	return routes, ""
 }
 
 // loadActiveScenario resolves economics.ActiveKey -> named scenario ->

@@ -216,7 +216,7 @@ func unitOwner(routes []registry.Route, unit string) (acct, app string, ok bool)
 // accumulated by reading metrics and edge days over [from, to], plus enough
 // coverage bookkeeping for callers to label a total honestly. It deliberately
 // does NOT include storage or census meters — see sweepUsage's doc comment —
-// so a caller that needs those (statementsPass) adds them itself afterward.
+// every caller folds those in afterward via foldStorageAndCensus.
 type usageSweep struct {
 	PerAccount map[string]map[string]float64 // account -> meter -> value
 	PerBox     map[string]economics.BoxLoad  // box -> period load (Hours, per-account CPU/mem)
@@ -243,36 +243,38 @@ type usageSweep struct {
 // by statementsPass (whole month to date, create-or-replace statements) and
 // Task 11's LoadEconomics (arbitrary period, priced live under a scenario).
 //
+// routes is the registry snapshot unitOwner attributes sampled units
+// against — the CALLER resolves it, deliberately not sweepUsage itself,
+// because the two callers need opposite failure behaviour on a
+// missing/unmounted registry: statementsPass (a WRITE pass) must refuse
+// outright rather than write a permanent all-zero day off an empty
+// registry.Open (openPassRegistry's own doc comment), while LoadEconomics
+// (a READ path) degrades instead — see loadRoutesForEconomics
+// (economicsview.go). A nil/empty routes therefore isn't an error here:
+// every sampled unit simply falls through unitOwner's unmatched-unit case
+// to release.OpsAccount, same as any other unmatched unit.
+//
 // Storage and census are deliberately NOT accumulated here: storage's
 // account attribution needs a ValidAccount guard with pass-scoped dedup
-// logging (statementsPass's badStorageKeys) that only makes sense once per
-// whole pass, and census never gates coverage at all — both stay in
-// statementsPass, added on top of this sweep's result. Storage's day
-// objects ARE still consulted here, for CoveredDays only: a day with a
-// valid storage sweep and nothing else is still a covered day, exactly as
-// before this function existed, even though the bytes themselves are read
-// again downstream.
+// logging that only makes sense once per whole call, and census never gates
+// coverage at all — both stay in foldStorageAndCensus, called separately by
+// every caller on top of this sweep's result. Storage's day objects ARE
+// still consulted here, for CoveredDays only: a day with a valid storage
+// sweep and nothing else is still a covered day, exactly as before this
+// function existed, even though the bytes themselves are read again by
+// foldStorageAndCensus.
 //
-// unitOwner attributes a sampled unit against s.cfg.Registry, which is this
-// CONSOLE's own box-local registry, while this sweep iterates units
-// published by every box under metrics/boxes/. On a multi-box deployment a
-// unit sampled on a box other than this console's own can fail to match any
-// route in this registry and silently fall to release.OpsAccount,
-// indistinguishable from the intended platform-overhead fallback. Both
-// production deployments are single-box today, so this is currently inert;
-// the structural fix is routes-as-bucket-records (PR #137, unmerged), which
-// would give every pass a registry view that spans boxes instead of one
-// box's local file.
-func (s *Server) sweepUsage(ctx context.Context, from, to time.Time) (*usageSweep, error) {
-	reg, err := s.openPassRegistry()
-	if err != nil {
-		return nil, fmt.Errorf("console: sweep usage: %w", err)
-	}
-	routes, err := reg.List()
-	if err != nil {
-		return nil, fmt.Errorf("console: sweep usage: %w", err)
-	}
-
+// unitOwner attributes a sampled unit against routes, which — for both
+// current callers — is this CONSOLE's own box-local registry, while this
+// sweep iterates units published by every box under metrics/boxes/. On a
+// multi-box deployment a unit sampled on a box other than this console's own
+// can fail to match any route in this registry and silently fall to
+// release.OpsAccount, indistinguishable from the intended platform-overhead
+// fallback. Both production deployments are single-box today, so this is
+// currently inert; the structural fix is routes-as-bucket-records (PR #137,
+// unmerged), which would give every pass a registry view that spans boxes
+// instead of one box's local file.
+func (s *Server) sweepUsage(ctx context.Context, from, to time.Time, routes []registry.Route) (*usageSweep, error) {
 	metricsBoxes, err := s.cfg.Releases.ListDirs(ctx, metricsBoxesPrefix)
 	if err != nil {
 		return nil, fmt.Errorf("console: sweep usage: %w", err)
@@ -407,52 +409,52 @@ func (s *Server) sweepUsage(ctx context.Context, from, to time.Time) (*usageSwee
 	return sweep, nil
 }
 
-// statementsPass folds the month's metrics, edge and storage days (plus
-// census, for app_months) into one usage.Statement per account, create-or-
-// replace via usage.UpsertStatement — safe to run repeatedly as new days'
-// objects appear. It is a thin caller over sweepUsage (below), which does
-// the actual per-day metrics/edge/storage reading and accumulation shared
-// with Task 11's LoadEconomics: sweep the whole month to date, then fold in
-// the two meter families sweepUsage deliberately leaves out — storage
-// (needs the ValidAccount guard below) and census (doesn't gate coverage at
-// all) — before upserting.
+// foldStorageAndCensus reads each UTC day's storage and census objects in
+// [from, to] (both truncated to midnight, inclusive) and folds their meters
+// into dst (account -> meter -> value) — MeterStorageGBMonth and
+// MeterAppMonths, the two families sweepUsage deliberately leaves out (see
+// its doc comment). Shared by statementsPass and buildEconomicsView
+// (economicsview.go) so the two never disagree about a period's storage/
+// app-existence numbers — the bug this fixes: the view path used to call
+// sweepUsage alone and never see these meters at all.
 //
-// Known shortfall, recorded rather than fixed at modelling grade: an account
-// deleted mid-month drops out of s.store.Accounts() (its query filters
-// deleted_at), so this pass stops upserting its statement from the day of
-// deletion onward — the account's last statement object simply stops moving
-// forward, rather than the month closing it out explicitly.
-func (s *Server) statementsPass(ctx context.Context, now time.Time) error {
-	nowUTC := now.UTC()
-	y, mo, today := nowUTC.Date()
-	daysInMonth := time.Date(y, mo+1, 0, 0, 0, 0, 0, time.UTC).Day()
-	month := usage.MonthOf(nowUTC)
-	monthStart := time.Date(y, mo, 1, 0, 0, 0, 0, time.UTC)
-
-	sweep, err := s.sweepUsage(ctx, monthStart, nowUTC)
-	if err != nil {
-		return fmt.Errorf("console: statements pass: %w", err)
-	}
-	meters := sweep.PerAccount // account -> meter -> value; sweepUsage's map, extended below
+// Denominator ruling (review, Task 11 fix round): each day's contribution
+// divides by the number of days in THAT DAY's own calendar month — not one
+// daysInMonth computed once for the whole range. For statementsPass, whose
+// range is always "whole month to date", every day shares one month, so
+// this is identical byte-for-byte to the pre-refactor single daysInMonth
+// constant (proven by its unmodified tests). For LoadEconomics's "7d"
+// period, which can straddle a month boundary, a day still accrues
+// (bytes/1e9)/daysInMonth(that day) and apps/daysInMonth(that day) — meters
+// stay "accrued GB-months/app-months in the period", pricing correctly
+// under monthly rates regardless of which days the period spans.
+//
+// badStorageKeys dedups a malformed storage-day key's log line at most once
+// per key for this ONE CALL — matching the pre-split pass-scoped behaviour,
+// since each of statementsPass and buildEconomicsView calls this exactly
+// once per invocation.
+func (s *Server) foldStorageAndCensus(ctx context.Context, from, to time.Time, dst map[string]map[string]float64) error {
 	touch := func(acct string) map[string]float64 {
-		mm := meters[acct]
+		mm := dst[acct]
 		if mm == nil {
 			mm = map[string]float64{}
-			meters[acct] = mm
+			dst[acct] = mm
 		}
 		return mm
 	}
-	// badStorageKeys logs a malformed storage-day key at most once per key
-	// for this whole pass, not once per day it recurs within the month.
 	badStorageKeys := map[string]bool{}
 
-	for day := 1; day <= today; day++ {
-		date := time.Date(y, mo, day, 0, 0, 0, 0, time.UTC).Format("2006-01-02")
+	fromDay := from.UTC().Truncate(24 * time.Hour)
+	toDay := to.UTC().Truncate(24 * time.Hour)
+	for d := fromDay; !d.After(toDay); d = d.AddDate(0, 0, 1) {
+		date := usage.DayOf(d)
+		y, mo, _ := d.Date()
+		daysInMonth := time.Date(y, mo+1, 0, 0, 0, 0, 0, time.UTC).Day()
 
 		if raw, _, gerr := s.cfg.Releases.Get(ctx, usage.StorageDayKey(date)); gerr == nil {
 			var sd usage.StorageDay
 			if jerr := json.Unmarshal(raw, &sd); jerr != nil {
-				log.Printf("console: statements pass: parse %s: %v", usage.StorageDayKey(date), jerr)
+				log.Printf("console: fold storage/census: parse %s: %v", usage.StorageDayKey(date), jerr)
 			} else {
 				for key, ap := range sd.Apps {
 					acct := key
@@ -471,7 +473,7 @@ func (s *Server) statementsPass(ctx context.Context, now time.Time) error {
 					if !release.ValidAccount(acct) {
 						if !badStorageKeys[key] {
 							badStorageKeys[key] = true
-							log.Printf("console: statements pass: storage day %s: key %q has an invalid account segment %q; attributing to %s", date, key, acct, release.OpsAccount)
+							log.Printf("console: fold storage/census: storage day %s: key %q has an invalid account segment %q; attributing to %s", date, key, acct, release.OpsAccount)
 						}
 						acct = release.OpsAccount
 					}
@@ -486,13 +488,53 @@ func (s *Server) statementsPass(ctx context.Context, now time.Time) error {
 		if raw, _, gerr := s.cfg.Releases.Get(ctx, usage.CensusDayKey(date)); gerr == nil {
 			var cd usage.CensusDay
 			if jerr := json.Unmarshal(raw, &cd); jerr != nil {
-				log.Printf("console: statements pass: parse %s: %v", usage.CensusDayKey(date), jerr)
+				log.Printf("console: fold storage/census: parse %s: %v", usage.CensusDayKey(date), jerr)
 			} else {
 				for acct, ca := range cd.Accounts {
 					touch(acct)[usage.MeterAppMonths] += float64(ca.Apps) / float64(daysInMonth)
 				}
 			}
 		}
+	}
+	return nil
+}
+
+// statementsPass folds the month's metrics, edge and storage days (plus
+// census, for app_months) into one usage.Statement per account, create-or-
+// replace via usage.UpsertStatement — safe to run repeatedly as new days'
+// objects appear. It is a thin caller: open the registry (refusing early —
+// see openPassRegistry — since this is the WRITE pass), sweep the whole
+// month to date (sweepUsage), fold in storage/census meters
+// (foldStorageAndCensus), then upsert.
+//
+// Known shortfall, recorded rather than fixed at modelling grade: an account
+// deleted mid-month drops out of s.store.Accounts() (its query filters
+// deleted_at), so this pass stops upserting its statement from the day of
+// deletion onward — the account's last statement object simply stops moving
+// forward, rather than the month closing it out explicitly.
+func (s *Server) statementsPass(ctx context.Context, now time.Time) error {
+	reg, err := s.openPassRegistry()
+	if err != nil {
+		return fmt.Errorf("console: statements pass: %w", err)
+	}
+	routes, err := reg.List()
+	if err != nil {
+		return fmt.Errorf("console: statements pass: %w", err)
+	}
+
+	nowUTC := now.UTC()
+	y, mo, _ := nowUTC.Date()
+	daysInMonth := time.Date(y, mo+1, 0, 0, 0, 0, 0, time.UTC).Day()
+	month := usage.MonthOf(nowUTC)
+	monthStart := time.Date(y, mo, 1, 0, 0, 0, 0, time.UTC)
+
+	sweep, err := s.sweepUsage(ctx, monthStart, nowUTC, routes)
+	if err != nil {
+		return fmt.Errorf("console: statements pass: %w", err)
+	}
+	meters := sweep.PerAccount // account -> meter -> value; folded into below
+	if err := s.foldStorageAndCensus(ctx, monthStart, nowUTC, meters); err != nil {
+		return fmt.Errorf("console: statements pass: %w", err)
 	}
 	coveredDays := sweep.CoveredDays
 
