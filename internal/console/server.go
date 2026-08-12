@@ -210,6 +210,15 @@ type Config struct {
 	// host-agnostic, and POSTs through an unexpected redirect are how
 	// clients break) simply aren't listed.
 	RedirectHosts []string
+	// DenyDomains are hostnames (and every host under them) the /domains
+	// door refuses to attach — CONSOLE_DENY_DOMAINS, comma-separated. The
+	// deployment's own names, in other words: the edge's reserved tunnel
+	// hostname, retired console origins, anything platform-managed that is
+	// not already derivable from this config. The two the console DOES
+	// derive itself — Origin's hostname and AppsDomain — are added by
+	// deniedDomains() (apidomains.go), so a deployment cannot forget them.
+	// Empty is legal and means "only the derived two".
+	DenyDomains []string
 	// StoreProvisioner is the backend the object-storage doors provision
 	// through (issue #55), built at boot from CARLOS_STORE_BACKEND. nil is an
 	// ordinary deployment shape, not a broken one: members may still DECLARE

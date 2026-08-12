@@ -1685,6 +1685,92 @@ func (s *apiSession) instanceDelete(ctx context.Context, a apiAcct, app, host st
 	return nil
 }
 
+// apiDomainRecord mirrors the domains door's per-row wire shape
+// (domainListItem, internal/console/apidomains.go) — DNSStatus and
+// CertExpiresAt are the box-stamped reading columns and stay their zero
+// value ("" / 0) for a claim no live box has reported on yet ("pending"),
+// the same absent-stays-absent convention status.AliasReading uses.
+type apiDomainRecord struct {
+	Host          string `json:"host"`
+	Route         string `json:"route"`
+	Status        string `json:"status"`
+	DNSStatus     string `json:"dns_status,omitempty"`
+	CertExpiresAt int64  `json:"cert_expires_at,omitempty"`
+}
+
+// domainAttach asks the console to claim host for app, pointed at route (a
+// route hostname, or "" to let the console default it to the app's single
+// instance record). created is the caller's own answer — false on a re-
+// attach that changed nothing or only repointed the route — and
+// resolvedRoute is always the route the claim actually carries, whatever
+// this call sent: a caller that omitted -route learns what the server
+// defaulted it to. A 409 (another account or app already holds the
+// hostname) surfaces as "hostname unavailable" verbatim, apiErrorFromBody's
+// json-first decode doing the work — the door never says who holds it.
+func (s *apiSession) domainAttach(ctx context.Context, a apiAcct, app, host, route string) (created bool, resolvedRoute string, err error) {
+	in := struct {
+		Host  string `json:"host"`
+		Route string `json:"route,omitempty"`
+	}{host, route}
+	status, body, err := s.postJSON(ctx, apiPath(a, app, "/domains"), in)
+	if err != nil {
+		return false, "", err
+	}
+	if status != http.StatusOK {
+		return false, "", apiErrorFromBody(status, body)
+	}
+	var out struct {
+		Host    string `json:"host"`
+		Route   string `json:"route"`
+		Created bool   `json:"created"`
+	}
+	if err := json.Unmarshal(body, &out); err != nil {
+		return false, "", fmt.Errorf("domains attach: unreadable response: %w", err)
+	}
+	return out.Created, out.Route, nil
+}
+
+// domainDetach releases a hostname claim. Always 200 on a live console
+// (handleAPIDomainDetach's own contract): removed is false for a hostname
+// this app never held, one it no longer holds, or one another account
+// holds — the door's own quiet-in-both-directions neutrality (spec §5), not
+// distinguished here either.
+func (s *apiSession) domainDetach(ctx context.Context, a apiAcct, app, host string) (removed bool, err error) {
+	status, body, err := s.deleteJSON(ctx, apiPath(a, app, "/domains/"+url.PathEscape(host)))
+	if err != nil {
+		return false, err
+	}
+	if status != http.StatusOK {
+		return false, apiErrorFromBody(status, body)
+	}
+	var out struct {
+		Removed bool `json:"removed"`
+	}
+	if err := json.Unmarshal(body, &out); err != nil {
+		return false, fmt.Errorf("domains detach: unreadable response: %w", err)
+	}
+	return out.Removed, nil
+}
+
+// domainList reads the app's hostname claims, each joined to the fleet's
+// readings sweep for status/dns_status/cert_expires_at.
+func (s *apiSession) domainList(ctx context.Context, a apiAcct, app string) ([]apiDomainRecord, error) {
+	status, body, err := s.getJSON(ctx, apiPath(a, app, "/domains"))
+	if err != nil {
+		return nil, err
+	}
+	if status != http.StatusOK {
+		return nil, apiErrorFromBody(status, body)
+	}
+	var res struct {
+		Domains []apiDomainRecord `json:"domains"`
+	}
+	if err := json.Unmarshal(body, &res); err != nil {
+		return nil, fmt.Errorf("domains list: unreadable response: %w", err)
+	}
+	return res.Domains, nil
+}
+
 // shipTimeout bounds ship's own context — generous on purpose. The console
 // gives itself up to 10 minutes to read the request body and 2 minutes to
 // store it (internal/console/apicli.go), well past the 30s absolute Timeout

@@ -340,6 +340,44 @@ func TestCollectBoxRouteVersionsEmptyOmitsField(t *testing.T) {
 	}
 }
 
+// ---- Task 6: alias readings (route_aliases DNS/cert stamps, private) -----
+
+// TestCollectBoxAliases proves CollectBox maps Probes.Aliases (registry rows
+// carried in by the agent's own reg.ListAliases() call, see agent.go's
+// statusTick) onto Box.Metrics.Aliases, keyed by the alias hostname — the
+// same private home as RouteVersions (status/boxes/<label>.json only, never
+// BuildFleet's public fleet.json) — and that an empty Probes.Aliases omits
+// the "aliases" key entirely rather than publishing a present-but-empty map.
+func TestCollectBoxAliases(t *testing.T) {
+	p := status.Probes{
+		MachineID: "m",
+		Aliases: []registry.RouteAlias{
+			{Alias: "extra.test", Host: "h.test", DNSStatus: "ok", CertExpiresAt: 1234567890},
+		},
+	}
+	b := status.CollectBox(nil, p, time.Now())
+	if b.Metrics == nil {
+		t.Fatal("metrics block missing — Aliases should have attached it")
+	}
+	got, ok := b.Metrics.Aliases["extra.test"]
+	if !ok || got.Route != "h.test" || got.DNSStatus != "ok" || got.CertExpiresAt != 1234567890 {
+		t.Fatalf("aliases[extra.test] = %+v (ok=%v), want {Route:h.test DNSStatus:ok CertExpiresAt:1234567890}", got, ok)
+	}
+
+	// Empty Probes.Aliases, but something else known so Metrics still
+	// attaches — the omission must be specific to the aliases key, not a
+	// side effect of the whole Metrics block being absent.
+	mt := int64(1)
+	b2 := status.CollectBox(nil, status.Probes{MachineID: "m", MemTotalBytes: &mt}, time.Now())
+	j, err := json.Marshal(b2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(j), "aliases") {
+		t.Fatalf("empty Probes.Aliases must omit the aliases key entirely, got: %s", j)
+	}
+}
+
 // ---- Task 3: fleet merge + publisher --------------------------------------
 
 // teststore is a fresh DirStore over a scratch directory — every fleet test

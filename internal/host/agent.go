@@ -1115,12 +1115,15 @@ func fastConvergeLoop(reg *registry.Registry, svc *activator.Service) {
 		reg: reg, store: store, pub: pub, optDir: optDir,
 		restart: restart, passOpts: opts,
 		// The serial-triggered full pass set, in spec order: mint routes
-		// (reconcile), then stage them (adopt), then deliver their config.
-		// Each error is one log line, never fatal — the hourly floors stand
-		// underneath every leg.
+		// (reconcile), then reconcile aliases, then stage them (adopt), then deliver
+		// their config. Each error is one log line, never fatal — the hourly floors
+		// stand underneath every leg.
 		fullPass: func(ctx context.Context) {
 			if err := reconcileSerialized(ctx, store, reg, provisionTickConfig(os.Getenv)); err != nil {
 				log.Printf("agent: fast converge reconcile: %v", err)
+			}
+			if err := domains.ReconcileAliases(ctx, store, reg, time.Now); err != nil {
+				log.Printf("agent: fast converge alias pass: %v", err)
 			}
 			if err := release.Pass(ctx, reg, store, pub, optDir, restart, opts...); err != nil {
 				log.Printf("agent: fast converge adopt pass: %v", err)
@@ -1466,6 +1469,9 @@ func instancesLoop(reg *registry.Registry) {
 		delay = 5*time.Minute + rand.N(time.Minute)
 		if err := reconcileSerialized(ctx, store, reg, cfg); err != nil {
 			log.Printf("agent: instances pass: %v", err)
+		}
+		if err := domains.ReconcileAliases(ctx, store, reg, time.Now); err != nil {
+			log.Printf("agent: instances alias pass: %v", err)
 		}
 		if !isFleetBox {
 			if err := ReconcileFleetBindings(ctx, store, reg); err != nil {
@@ -1830,6 +1836,18 @@ func statusTick(ctx context.Context, s release.Store, reg *registry.Registry, p 
 		return err
 	}
 	now := time.Now()
+
+	// Aliases carries route_aliases' DNS/cert stamps (Task 2/5) up to the box
+	// snapshot (issue #151) — read fresh alongside routes above rather than
+	// folded into the caller's Probes in statusLoop, since reg is already in
+	// scope here and a failed read must not sink the whole snapshot: logged
+	// and left nil (CollectBox already treats nil the same as "no alias rows
+	// exist"), same best-effort shape as every other probe in this loop.
+	if aliases, err := reg.ListAliases(); err != nil {
+		log.Printf("agent: status tick: list aliases: %v", err)
+	} else {
+		p.Aliases = aliases
+	}
 
 	box := status.CollectBox(routes, p, now)
 	if labelOverride != "" {

@@ -1,0 +1,150 @@
+// The `carlos domains` verb family (Task 10, issue #151): attach a
+// customer's own hostname to an app's route, detach it, or list what an app
+// currently holds — the CLI front over internal/console/apidomains.go, the
+// same instance-gated console door titogo's router speaks with its
+// CARLOS_INSTANCE_TOKEN. API mode only, the same as `carlos instances
+// create/list/delete`: a claim is a console-authorized write, and there is
+// no store-mode equivalent.
+package main
+
+import (
+	"context"
+	"flag"
+	"fmt"
+	"log"
+	"strings"
+	"time"
+)
+
+const domainsUsage = `usage: carlos domains <attach|detach|list> [flags]
+
+  attach -app <a> [-route <r>] [flags] <hostname>
+                  claim a customer's hostname for the app, pointed at
+                  -route (default: the app's single instance record, if it
+                  has exactly one — otherwise -route is required)
+  detach -app <a> [flags] <hostname>
+                  release a hostname claim
+  list   -app <a> [flags]
+                  this app's hostname claims, joined to the fleet's own
+                  readings sweep (DNS/CERT-EXPIRES)
+
+  -account    <a>       account (sqid or name; default "ops")
+  -account-id <id>      account sqid, matched as a sqid ONLY
+  -console    <origin>  console to act through (default: the only logged-in one)
+
+Signed-in only (carlos auth login): a claim is a console-authorized write —
+the console checks the hostname against the deploy's deny list, resolves the
+route, and writes it. The hostname comes live on the box that owns the route
+at its next domains pass.
+`
+
+const domainsAttachUsage = `usage: carlos domains attach -app <a> [-route <r>] [-account <a>] [-account-id <id>] [-console <origin>] <hostname>
+`
+
+const domainsDetachUsage = `usage: carlos domains detach -app <a> [-account <a>] [-account-id <id>] [-console <origin>] <hostname>
+`
+
+const domainsListUsage = `usage: carlos domains list -app <a> [-account <a>] [-account-id <id>] [-console <origin>]
+`
+
+// runDomains dispatches the domains sub-verbs. attach/detach/list are
+// positional words, not flags, and must never reach fs.Parse — the same
+// shape runInstances uses for its own sub-verbs.
+func runDomains(args []string) {
+	if len(args) > 0 {
+		switch args[0] {
+		case "attach":
+			runDomainsAttach(args[1:])
+			return
+		case "detach":
+			runDomainsDetach(args[1:])
+			return
+		case "list":
+			runDomainsList(args[1:])
+			return
+		}
+	}
+	log.Fatal(domainsUsage)
+}
+
+func runDomainsAttach(args []string) {
+	fs := flag.NewFlagSet("domains attach", flag.ExitOnError)
+	app := fs.String("app", "", "app the hostname belongs to")
+	route := fs.String("route", "", "route hostname to attach to")
+	consoleFlag := fs.String("console", "", "console to attach through (default: the only logged-in one)")
+	acctRaw := fs.String("account", "ops", "account (sqid or name) the app belongs to")
+	acctIDRaw := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes -account")
+	fs.Parse(args)
+	host := strings.TrimSpace(fs.Arg(0))
+	if *app == "" || host == "" || fs.NArg() > 1 {
+		log.Fatal(domainsAttachUsage)
+	}
+	sess := requireAPISession("attach", *consoleFlag)
+	printUsing(stdout, sess)
+	created, resolvedRoute, err := sess.domainAttach(context.Background(), apiAccount(acctRaw, acctIDRaw),
+		*app, host, strings.TrimSpace(*route))
+	if err != nil {
+		log.Fatalf("domains attach: %v", err)
+	}
+	if created {
+		fmt.Fprintf(stdout, "%s %s -> %s\n", colorFor(stdout).ok("attached"), host, resolvedRoute)
+	} else {
+		fmt.Fprintf(stdout, "%s %s -> %s\n", colorFor(stdout).ok("already attached"), host, resolvedRoute)
+	}
+}
+
+func runDomainsDetach(args []string) {
+	fs := flag.NewFlagSet("domains detach", flag.ExitOnError)
+	app := fs.String("app", "", "app the hostname belongs to")
+	consoleFlag := fs.String("console", "", "console to detach through (default: the only logged-in one)")
+	acctRaw := fs.String("account", "ops", "account (sqid or name) the app belongs to")
+	acctIDRaw := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes -account")
+	fs.Parse(args)
+	host := strings.TrimSpace(fs.Arg(0))
+	if *app == "" || host == "" || fs.NArg() > 1 {
+		log.Fatal(domainsDetachUsage)
+	}
+	sess := requireAPISession("detach", *consoleFlag)
+	printUsing(stdout, sess)
+	removed, err := sess.domainDetach(context.Background(), apiAccount(acctRaw, acctIDRaw), *app, host)
+	if err != nil {
+		log.Fatalf("domains detach: %v", err)
+	}
+	if removed {
+		fmt.Fprintf(stdout, "%s %s\n", colorFor(stdout).ok("detached"), host)
+	} else {
+		fmt.Fprintf(stdout, "%s %s\n", colorFor(stdout).ok("was not attached"), host)
+	}
+}
+
+func runDomainsList(args []string) {
+	fs := flag.NewFlagSet("domains list", flag.ExitOnError)
+	app := fs.String("app", "", "app whose hostname claims to list")
+	consoleFlag := fs.String("console", "", "console to list through (default: the only logged-in one)")
+	acctRaw := fs.String("account", "ops", "account (sqid or name) the app belongs to")
+	acctIDRaw := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes -account")
+	fs.Parse(args)
+	if *app == "" {
+		log.Fatal(domainsListUsage)
+	}
+	sess := requireAPISession("list", *consoleFlag)
+	printUsing(stdout, sess)
+	recs, err := sess.domainList(context.Background(), apiAccount(acctRaw, acctIDRaw), *app)
+	if err != nil {
+		log.Fatalf("domains list: %v", err)
+	}
+	w := newTable(stdout)
+	fmt.Fprintln(w, "HOST\tROUTE\tSTATUS\tDNS\tCERT-EXPIRES")
+	for _, r := range recs {
+		dns := r.DNSStatus
+		if dns == "" {
+			dns = "-"
+		}
+		cert := "-"
+		if r.CertExpiresAt > 0 {
+			cert = time.Unix(r.CertExpiresAt, 0).UTC().Format("2006-01-02")
+		}
+		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\n", r.Host, r.Route, r.Status, dns, cert)
+	}
+	w.Flush()
+}
