@@ -130,12 +130,14 @@ type Edge struct {
 	// invoking the hibernation activator or the backend — the mitigation
 	// this whole feature exists for. nil disables caching entirely.
 	cache *Cache
-	// purgeLogN counts Carlos-Purge complaints per (class, host) so
-	// logPurgeIssue can rate-limit them; those lines are driven by app
-	// responses on the request hot path and would otherwise be one journal
-	// line per request. Lazily created under purgeLogMu.
-	purgeLogMu sync.Mutex
-	purgeLogN  map[string]int
+	// logN counts occurrences per throttle key so logThrottled can rate-limit
+	// a repeating complaint. Two callers today: Carlos-Purge complaints, which
+	// are driven by app responses on the request hot path and would otherwise
+	// be one journal line per request, and Reload's unparseable-health line,
+	// which repeats on every reload for as long as the bad row exists. Lazily
+	// created under logMu.
+	logMu sync.Mutex
+	logN  map[string]int
 	// reloadHook, when set (OnReload), runs after every successful route
 	// swap — the wildcard manager recomputes its parent set from it. Atomic
 	// because registration happens in RunWithActivator after Watch may
@@ -398,11 +400,14 @@ func (e *Edge) Reload() error {
 				var h provision.Health
 				if err := json.Unmarshal([]byte(t.Health), &h); err != nil {
 					// Never a dead route: a health column we cannot parse costs
-					// the route its probing, not its service. Logged every
-					// reload on purpose — it is a config error someone has to
-					// fix, and the route silently losing HA is worse than the
-					// log line.
-					log.Printf("edge: route %s: unparseable health config (%v) — serving %s unprobed", t.Host, err, addrs[0])
+					// the route its probing, not its service. Logged rather
+					// than swallowed — it is a config error someone has to fix,
+					// and a route silently losing its HA is worse than a log
+					// line — but throttled, because a bad row is a STANDING
+					// condition that would otherwise print on every reload for
+					// as long as it exists.
+					e.logThrottled("health-parse "+t.Host, fmt.Sprintf(
+						"route %s: unparseable health config (%v) — serving %s unprobed", t.Host, err, addrs[0]))
 					p = tcpProxy(addrs[0])
 					break
 				}
@@ -549,6 +554,34 @@ func (e *Edge) Reload() error {
 // route set is swapped in, so fn sees the post-reload table via current().
 func (e *Edge) OnReload(fn func()) {
 	e.reloadHook.Store(&fn)
+}
+
+// logThrottled logs msg the first time key occurs and every 300th time after
+// that — the same first-then-every-300th shape as the registry watcher below,
+// generalized out of logPurgeIssue (purge_header.go) when Reload gained a
+// second line with the same problem.
+//
+// The problem both share: the condition is a STANDING one, not an event. A
+// malformed Carlos-Purge header repeats on every response the app writes; an
+// unparseable health column repeats on every reload for as long as the row
+// exists. Either would fill a journal with the same sentence. The first
+// occurrence is always logged, so nothing is silently swallowed, and the
+// running count travels with each line so the rate stays visible.
+//
+// Keys must be built from values the box itself controls (a route's own host,
+// a complaint class) — never from remote input, or the map becomes a memory
+// growth vector.
+func (e *Edge) logThrottled(key, msg string) {
+	e.logMu.Lock()
+	if e.logN == nil {
+		e.logN = make(map[string]int)
+	}
+	e.logN[key]++
+	n := e.logN[key]
+	e.logMu.Unlock()
+	if n == 1 || n%300 == 0 {
+		log.Printf("edge: %s (occurrence #%d)", msg, n)
+	}
 }
 
 func (e *Edge) current() map[string]upstream {

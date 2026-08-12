@@ -1627,12 +1627,14 @@ func TestMultiUpstreamBalancesAcrossLiveBackends(t *testing.T) {
 			t.Fatalf("request %d: body = %q, want one of the two upstreams", i, body)
 		}
 	}
-	if hitsA.Load() == 0 || hitsB.Load() == 0 {
-		t.Fatalf("upstream hits = A:%d B:%d, want BOTH non-zero (round-robin over the live set)",
+	// Exactly even, not merely "both were used". The cursor is per route and
+	// starts at zero, keep-alives are off so every request dials, and both
+	// upstreams stay live throughout — so 10/10 is the only correct answer
+	// here, and a loose "> 0" assertion would sit quietly through a 19/1 split
+	// that means the rotation has broken.
+	if hitsA.Load() != 10 || hitsB.Load() != 10 {
+		t.Fatalf("upstream hits = A:%d B:%d, want 10/10 (strict round-robin over the live set)",
 			hitsA.Load(), hitsB.Load())
-	}
-	if total := hitsA.Load() + hitsB.Load(); total != 20 {
-		t.Fatalf("upstreams served %d requests, want exactly 20 (no request served twice or dropped)", total)
 	}
 }
 
@@ -1889,6 +1891,15 @@ func TestMultiUpstreamServesWebSocketUpgrade(t *testing.T) {
 	srv := httptest.NewServer(e)
 	defer srv.Close()
 
+	// Pin that this route really took the multiProxy arm: only a probed route
+	// has a prober, so without this the test would still pass if the switch
+	// had quietly built a plain tcpProxy — and it is tcpProxy's transport,
+	// not multiProxy's keep-alive-free one, that the upgrade path is being
+	// checked against.
+	if live := e.probers.Live("ws.example.com"); len(live) != 1 {
+		t.Fatalf("live set = %v, want one probed upstream — this test must exercise multiProxy, not tcpProxy", live)
+	}
+
 	c, err := net.Dial("tcp", strings.TrimPrefix(srv.URL, "http://"))
 	if err != nil {
 		t.Fatalf("dial edge: %v", err)
@@ -1917,5 +1928,110 @@ func TestMultiUpstreamServesWebSocketUpgrade(t *testing.T) {
 	}
 	if line != "ws:ping\n" {
 		t.Fatalf("post-upgrade echo = %q, want %q — bytes must flow both ways after the switch", line, "ws:ping\n")
+	}
+}
+
+// TestUnparseableHealthServesUnprobed pins the parse-failure contract: a
+// health column the edge cannot read costs the route its PROBING, never its
+// SERVICE. The alternative — skipping the route, or building a proxy over an
+// empty live set — turns one bad character in a config column into a dead
+// host, which is the one outcome this branch exists to prevent.
+func TestUnparseableHealthServesUnprobed(t *testing.T) {
+	addr, hits := countingBackend(t, "served anyway")
+
+	reg := openReg(t)
+	if err := reg.Upsert(registry.Route{
+		Host: "broken.example.com", Kind: "service", Status: "ready",
+		Addrs: addr, Health: "{not json",
+	}); err != nil {
+		t.Fatalf("upsert: %v", err)
+	}
+
+	e, err := New(reg, nil)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer e.probers.Stop()
+	srv := httptest.NewServer(e)
+	defer srv.Close()
+
+	code, body := getHost(t, srv.URL, "broken.example.com")
+	if code != http.StatusOK || body != "served anyway" {
+		t.Fatalf("= %d %q, want 200 %q — an unreadable health config must not take the host off the air",
+			code, body, "served anyway")
+	}
+	if got := hits.Load(); got != 1 {
+		t.Fatalf("backend served %d requests, want 1", got)
+	}
+	if st := e.probers.State(); len(st) != 0 {
+		t.Fatalf("prober state = %v, want empty — a health config that did not parse cannot become a probing job", st)
+	}
+}
+
+// TestMultiAddrWithoutHealthServesFirstUnprobed covers the row shape nothing
+// mints but the switch must still answer for: several addrs, no health
+// config. Before multi-upstream routing such a row was served by NOTHING (the
+// old arm gated on the legacy Addr column, which this shape leaves empty), so
+// the behavior asserted here is new by construction and needs pinning:
+// upstream ONE is served, unprobed, with the legacy 502 semantics. Balancing
+// is deliberately not offered — without a probe there is no live set, and
+// rotating onto upstreams nothing is checking would be worse than using one.
+func TestMultiAddrWithoutHealthServesFirstUnprobed(t *testing.T) {
+	first, firstHits := countingBackend(t, "first")
+	second, secondHits := countingBackend(t, "second")
+	dead := deadAddr(t)
+
+	reg := openReg(t)
+	if err := reg.Upsert(registry.Route{
+		Host: "unprobed.example.com", Kind: "service", Status: "ready",
+		Addrs: first + "," + second,
+	}); err != nil {
+		t.Fatalf("upsert: %v", err)
+	}
+	// A second route of the same shape whose first upstream is dead, so the
+	// failure semantics can be asserted alongside the success ones.
+	if err := reg.Upsert(registry.Route{
+		Host: "unprobed-dead.example.com", Kind: "service", Status: "ready",
+		Addrs: dead + "," + second,
+	}); err != nil {
+		t.Fatalf("upsert: %v", err)
+	}
+
+	e, err := New(reg, nil)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer e.probers.Stop()
+	srv := httptest.NewServer(e)
+	defer srv.Close()
+
+	for i := 0; i < 6; i++ {
+		code, body := getHost(t, srv.URL, "unprobed.example.com")
+		if code != http.StatusOK || body != "first" {
+			t.Fatalf("request %d = %d %q, want 200 %q (addrs[0], unprobed)", i, code, body, "first")
+		}
+	}
+	if got := firstHits.Load(); got != 6 {
+		t.Fatalf("first upstream served %d requests, want all 6", got)
+	}
+	if got := secondHits.Load(); got != 0 {
+		t.Fatalf("second upstream served %d requests, want 0 — an unprobed route must not balance onto upstreams nothing is checking", got)
+	}
+
+	// Dead first upstream: the LEGACY failure shape, not the probed one. No
+	// live set exists to fail away from, so there is nothing to promise a
+	// client about coming back.
+	resp := getHostHeader(t, srv.URL, "unprobed-dead.example.com")
+	if resp.StatusCode != http.StatusBadGateway {
+		t.Fatalf("dead first upstream = %d, want 502 (the unprobed path keeps the stdlib behavior)", resp.StatusCode)
+	}
+	if got := resp.Header.Get("Retry-After"); got != "" {
+		t.Fatalf("Retry-After = %q, want absent — 503 semantics are bought by probing, not by the addr count", got)
+	}
+	if got := secondHits.Load(); got != 0 {
+		t.Fatalf("second upstream served %d requests, want 0 — the unprobed path must not retry onto a sibling upstream", got)
+	}
+	if st := e.probers.State(); len(st) != 0 {
+		t.Fatalf("prober state = %v, want empty — neither route carries a health config", st)
 	}
 }

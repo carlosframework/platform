@@ -14,11 +14,20 @@ package edge
 //     fail_after × interval while probes catch up. Probing only ever REMOVES
 //     confidence; it never withholds it.
 //
-//  2. **Probes dial upstreams directly**, never the edge's own public host.
-//     Combined with the no-hibernate invariant for addr routes (Reload's `hib`
-//     gate), a probe can therefore never wake a hibernating tenant — the wake
-//     hazard that would otherwise make active probing incompatible with
-//     hibernation simply does not exist here.
+//  2. **Probes dial upstreams directly**, never the edge's own public host, so
+//     a probe cannot enter the activator and cannot wake a hibernating tenant
+//     — the wake hazard that would otherwise make active probing incompatible
+//     with hibernation.
+//
+//     The second half of that guarantee is a MINT-SIDE door, not Reload's:
+//     provision.ValidateShape refuses `addrs` together with `hibernate: true`
+//     outright (internal/provision/provision.go, "addr with hibernate"), so a
+//     probed route is never activator-managed in the first place. Reload's
+//     `hib` gate is NOT that door — it reads `Kind == "instance" && Hibernate
+//     && !viaTunnel` and says nothing about addrs — so a hand-written registry
+//     row could still pair the two, and would then hibernate a process whose
+//     upstream the probe keeps marking down. Fixing that means widening the
+//     gate, not trusting this comment.
 
 import (
 	"context"
