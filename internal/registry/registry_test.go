@@ -2020,3 +2020,32 @@ func TestMigrateIdempotentWithAliases(t *testing.T) {
 		t.Fatalf("route_aliases row lost across a second Open: %+v", got)
 	}
 }
+
+func TestWildcardDomains(t *testing.T) {
+	r := openTestRegistry(t)
+
+	if err := r.UpsertWildcardDomain(WildcardDomain{Host: "woodstar.app", Account: "bab", App: "woodstar-relay", CreatedAt: 100}); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.UpsertWildcardDomain(WildcardDomain{Host: "example.org", Account: "bad", App: "other", CreatedAt: 200}); err != nil {
+		t.Fatal(err)
+	}
+	// Upsert by host: same host, new owner fields win.
+	if err := r.UpsertWildcardDomain(WildcardDomain{Host: "woodstar.app", Account: "bab", App: "woodstar-relay2", CreatedAt: 300}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := r.ListWildcardDomains()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 || got[0].Host != "example.org" || got[1].Host != "woodstar.app" || got[1].App != "woodstar-relay2" {
+		t.Fatalf("list = %+v", got)
+	}
+	if err := r.DeleteWildcardDomain("example.org"); err != nil {
+		t.Fatal(err)
+	}
+	got, _ = r.ListWildcardDomains()
+	if len(got) != 1 || got[0].Host != "woodstar.app" {
+		t.Fatalf("after delete: %+v", got)
+	}
+}
