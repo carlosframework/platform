@@ -300,6 +300,7 @@ func RunAgent(args []string) {
 	go domainsLoop(reg, peekAcmeCache(args))
 	go instancesLoop(reg)
 	go retentionLoop(reg)
+	go registrySnapshotLoop(reg)
 	// The sweep reads the registry only through this closure — the stamped
 	// bespoke units to sample beside the carlos- ones, re-read each tick.
 	go metricsLoop(cgm.Root(), func() []string { return stampedUnitNames(reg) })

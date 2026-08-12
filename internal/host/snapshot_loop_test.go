@@ -132,3 +132,48 @@ func TestSnapshotPassPrunesGenerationsBeyondKeep(t *testing.T) {
 		t.Fatalf("oldest kept generation = %q, want the round-3 stamp", gens[0])
 	}
 }
+
+func TestSeedSnapshotFingerprintEmptyWhenNoSidecar(t *testing.T) {
+	s := release.NewDirStore(t.TempDir())
+	if got := seedSnapshotFingerprint(context.Background(), s); got != "" {
+		t.Fatalf("seedSnapshotFingerprint = %q, want empty with no sidecar written yet", got)
+	}
+}
+
+// TestSeedSnapshotFingerprintMatchingSidecarSkipsFirstPass proves the
+// registrySnapshotLoop wiring this backs: reading lastFP from the bucket
+// sidecar at loop start (rather than starting it empty in memory) makes the
+// very first pass after a restart a no-op when the registry has not changed
+// since the last snapshot — the crash-loop case addition 1 of the Task 2
+// review exists to fix.
+func TestSeedSnapshotFingerprintMatchingSidecarSkipsFirstPass(t *testing.T) {
+	s := release.NewDirStore(t.TempDir())
+	ctx := context.Background()
+	reg := snapTestRegistry(t)
+	at := time.Date(2026, 8, 12, 3, 0, 0, 0, time.UTC)
+
+	// A prior process ran a pass and wrote the sidecar, then exited (or
+	// crashed) — its in-memory lastFP is gone.
+	var priorFP string
+	if err := registrySnapshotPass(ctx, s, reg, "box1", at, &priorFP); err != nil {
+		t.Fatal(err)
+	}
+
+	// A fresh process seeds lastFP from the bucket instead of starting empty.
+	seeded := seedSnapshotFingerprint(ctx, s)
+	if seeded == "" || seeded != priorFP {
+		t.Fatalf("seeded fingerprint = %q, want %q", seeded, priorFP)
+	}
+
+	lastFP := seeded
+	if err := registrySnapshotPass(ctx, s, reg, "box1", at.Add(5*time.Minute), &lastFP); err != nil {
+		t.Fatal(err)
+	}
+	gens, err := s.List(ctx, snapshotGenPrefix)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(gens) != 1 {
+		t.Fatalf("seeded lastFP did not skip the unchanged registry: generations = %v (want 1, no new write)", gens)
+	}
+}
