@@ -20,6 +20,7 @@ import (
 	"bufio"
 	"context"
 	"crypto/ed25519"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -42,6 +43,7 @@ import (
 
 	"golang.org/x/crypto/acme/autocert"
 
+	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 )
@@ -134,17 +136,27 @@ type Edge struct {
 	// invoking the hibernation activator or the backend — the mitigation
 	// this whole feature exists for. nil disables caching entirely.
 	cache *Cache
-	// purgeLogN counts Carlos-Purge complaints per (class, host) so
-	// logPurgeIssue can rate-limit them; those lines are driven by app
-	// responses on the request hot path and would otherwise be one journal
-	// line per request. Lazily created under purgeLogMu.
-	purgeLogMu sync.Mutex
-	purgeLogN  map[string]int
+	// logN counts occurrences per throttle key so logThrottled can rate-limit
+	// a repeating complaint. Two callers today: Carlos-Purge complaints, which
+	// are driven by app responses on the request hot path and would otherwise
+	// be one journal line per request, and Reload's unparseable-health line,
+	// which repeats on every reload for as long as the bad row exists. Lazily
+	// created under logMu.
+	logMu sync.Mutex
+	logN  map[string]int
 	// reloadHook, when set (OnReload), runs after every successful route
 	// swap — the wildcard manager recomputes its parent set from it. Atomic
 	// because registration happens in RunWithActivator after Watch may
 	// already be reloading.
 	reloadHook atomic.Pointer[func()]
+	// probers owns the health-probe goroutines for multi-upstream addr routes
+	// (prober.go) and the live set multiProxy picks from. Created in New,
+	// BEFORE the startup Reload — Reload calls Sync on it unconditionally and
+	// a nil *proberSet panics by design, so a construction path that skipped
+	// this would be a wiring bug that fails loudly rather than a fleet that
+	// quietly 503s. Never stopped in production (the edge lives as long as the
+	// process); tests Stop it so probe goroutines don't outlive them.
+	probers *proberSet
 }
 
 // upstream is one served host: the handler for its backend, plus — when the
@@ -167,7 +179,7 @@ type upstream struct {
 // New builds an Edge over reg and performs the startup reload. act may be nil
 // (no hibernation).
 func New(reg *registry.Registry, act Activator) (*Edge, error) {
-	e := &Edge{reg: reg, act: act}
+	e := &Edge{reg: reg, act: act, probers: newProberSet()}
 	if err := e.Reload(); err != nil {
 		return nil, err
 	}
@@ -293,6 +305,11 @@ func (e *Edge) Reload() error {
 	// The hosts the activator should manage after this reload — feeds both the
 	// per-upstream gate and the retire pass below.
 	managed := make(map[string]bool)
+	// The probing jobs this reload's route set implies — one entry per addr
+	// route that carries a health config, fed to proberSet.Sync below. Hosts
+	// absent from it have their probers stopped, exactly as RetireExcept
+	// retires activator children for hosts absent from `managed`.
+	probeSpecs := make(map[string]probeSpec)
 	for _, t := range routes {
 		// Only serve ready routes: a 'creating'/'failed' entry has no working
 		// backend, so proxying it would just stall → 502 — AND, since Allowed
@@ -368,8 +385,56 @@ func (e *Edge) Reload() error {
 			p := unixProxy(t.Socket)
 			p.ModifyResponse = e.purgeModifier(t)
 			proxy = p
-		case t.Addr != "":
-			p := tcpProxy(t.Addr)
+		// TCP upstreams. The gate is AddrList (registry), not t.Addr, so a
+		// multi-upstream route — which writes the Addrs column and leaves the
+		// legacy Addr empty — is served at all; AddrList folds the legacy
+		// single Addr into a one-element list, so nothing about the old shape
+		// moves. Position in the dispatch order is unchanged (tunnel > socket >
+		// addrs > static > status).
+		//
+		// Health is what selects the proxy, not the addr COUNT:
+		//
+		//   - no health config → tcpProxy, byte-identical to the pre-#152
+		//     path. An operator who never asked for probing gets exactly the
+		//     behavior they had, including the stdlib 502 on a dead backend.
+		//   - health config → multiProxy, whether the route names one upstream
+		//     or five. A single PROBED upstream is on the dashboard and answers
+		//     503 + Retry-After when it is down, which is the point of asking
+		//     for a probe on a one-box route.
+		//
+		// A route with several addrs but no health config takes the unprobed
+		// path on addrs[0]: without a probe there is no live set to balance
+		// over, and inventing one would mean load-balancing onto upstreams
+		// nothing is checking. It is a config gap, not a serving failure —
+		// mint always writes both columns together (provision), so this is
+		// only reachable via a hand-written row.
+		case len(t.AddrList()) > 0:
+			addrs := t.AddrList()
+			var p *httputil.ReverseProxy
+			switch {
+			case t.Health == "":
+				p = tcpProxy(addrs[0])
+			default:
+				var h provision.Health
+				if err := json.Unmarshal([]byte(t.Health), &h); err != nil {
+					// Never a dead route: a health column we cannot parse costs
+					// the route its probing, not its service. Logged rather
+					// than swallowed — it is a config error someone has to fix,
+					// and a route silently losing its HA is worse than a log
+					// line — but throttled, because a bad row is a STANDING
+					// condition that would otherwise print on every reload for
+					// as long as it exists.
+					e.logThrottled("health-parse "+t.Host, fmt.Sprintf(
+						"route %s: unparseable health config (%v) — serving %s unprobed", t.Host, err, addrs[0]))
+					p = tcpProxy(addrs[0])
+					break
+				}
+				// Raw parse, deliberately un-normalized: Sync runs every spec
+				// through Health.WithDefaults itself, and normalizing here too
+				// would just be a second place to keep in step with it.
+				probeSpecs[t.Host] = probeSpec{Host: t.Host, Addrs: addrs, Health: h}
+				p = multiProxy(t.Host, e.probers)
+			}
 			p.ModifyResponse = e.purgeModifier(t)
 			proxy = p
 		case t.Kind == "static":
@@ -492,6 +557,25 @@ func (e *Edge) Reload() error {
 		}
 		e.fleetAccounts.Store(&accounts)
 	}
+	// Probers BEFORE the map swap — the opposite order to RetireExcept below,
+	// and deliberately so. multiProxy answers 503 + Retry-After when the
+	// prober has nothing live for its host, and a prober this Sync has not
+	// installed yet is indistinguishable from one whose upstreams are all
+	// down. Swapping first would therefore open a window — however short —
+	// in which a request for a newly added (or newly re-specced) multi-upstream
+	// route reaches a handler whose live set is empty and gets a 503 for a
+	// perfectly healthy fleet. Syncing first cannot cause the mirror-image
+	// problem, because a prober is optimistic at birth (prober.go rule 1): the
+	// new host's upstreams are all live the instant Sync returns, before any
+	// request can reach the handler that reads them.
+	//
+	// The reverse case — a route REMOVED by this reload — loses its prober
+	// before its handler, so a request landing in that window sees an empty
+	// live set and gets 503 instead of proxying a route that is about to stop
+	// existing. That is the trade, and it is the right way round: a 503 for a
+	// host being deleted is a moment early, a 503 for a host being added is
+	// simply wrong.
+	e.probers.Sync(probeSpecs)
 	e.upstreams.Store(&m)
 	// Reconcile the activator with the new route set: a host un-flagged (or
 	// removed) since the last reload may still have a live child holding its
@@ -511,6 +595,34 @@ func (e *Edge) Reload() error {
 // route set is swapped in, so fn sees the post-reload table via current().
 func (e *Edge) OnReload(fn func()) {
 	e.reloadHook.Store(&fn)
+}
+
+// logThrottled logs msg the first time key occurs and every 300th time after
+// that — the same first-then-every-300th shape as the registry watcher below,
+// generalized out of logPurgeIssue (purge_header.go) when Reload gained a
+// second line with the same problem.
+//
+// The problem both share: the condition is a STANDING one, not an event. A
+// malformed Carlos-Purge header repeats on every response the app writes; an
+// unparseable health column repeats on every reload for as long as the row
+// exists. Either would fill a journal with the same sentence. The first
+// occurrence is always logged, so nothing is silently swallowed, and the
+// running count travels with each line so the rate stays visible.
+//
+// Keys must be built from values the box itself controls (a route's own host,
+// a complaint class) — never from remote input, or the map becomes a memory
+// growth vector.
+func (e *Edge) logThrottled(key, msg string) {
+	e.logMu.Lock()
+	if e.logN == nil {
+		e.logN = make(map[string]int)
+	}
+	e.logN[key]++
+	n := e.logN[key]
+	e.logMu.Unlock()
+	if n == 1 || n%300 == 0 {
+		log.Printf("edge: %s (occurrence #%d)", msg, n)
+	}
 }
 
 func (e *Edge) current() map[string]upstream {
@@ -543,6 +655,23 @@ func (e *Edge) currentHosts() []string {
 		}
 	}
 	return out
+}
+
+// UpstreamStates is the probe table as the rest of the process may see it:
+// route host -> each upstream's current state, in the route's addr order,
+// for probed (multi-upstream) routes only. A route with no health config
+// holds no prober and is absent, as is every host on an edge that probes
+// nothing at all — the common shape, which reports an empty map.
+//
+// The agent's status heartbeat is the caller (internal/host wires this in from
+// the edge-ready callback, the same seam tunnelLoop arrives through) and it
+// calls this once per tick, taking the WHOLE table each time rather than
+// diffing: everything returned is a copy proberSet.State built under the
+// per-host lock, so serializing it while probes keep running is safe, and a
+// route that stopped being probed is simply gone from the next call rather
+// than lingering as a stale entry someone has to remember to evict.
+func (e *Edge) UpstreamStates() map[string][]UpstreamState {
+	return e.probers.State()
 }
 
 // Allowed reports whether host is configured — used as the autocert
@@ -1229,6 +1358,154 @@ func tcpProxy(addr string) *httputil.ReverseProxy {
 		Transport: &http.Transport{
 			MaxIdleConns:    32,
 			IdleConnTimeout: 90 * time.Second,
+		},
+	}
+}
+
+// errNoLiveUpstream is the sentinel multiProxy's dialer returns when a probed
+// route has nothing left to try — an empty live set, or every live upstream
+// refusing the dial inside this one request. multiProxy's ErrorHandler turns
+// it into 503 + Retry-After: 2, the same "nobody is home right now, come back
+// shortly" answer errFleetDark gets, rather than the ReverseProxy default's
+// 502 (which reads as "your backend is broken" and is what an UNPROBED addr
+// route still correctly returns).
+//
+// It never escapes the route it came from: each multiProxy has its own
+// ErrorHandler, and the only thing that can produce this error is that
+// proxy's own DialContext.
+var errNoLiveUpstream = errors.New("edge: no live upstream")
+
+// multiDialHost is the placeholder authority multiProxy's Rewrite puts on the
+// outbound URL. Nothing ever resolves it: DialContext ignores the address
+// entirely and dials the live set instead. `.invalid` is the reserved TLD for
+// exactly this (RFC 2606), so if it ever DID reach a resolver — a wiring
+// mistake — it fails immediately and visibly rather than hitting somebody's
+// wildcard DNS.
+const multiDialHost = "multi.invalid"
+
+// multiDialTimeout bounds ONE dial attempt. Per attempt, not per request: a
+// route with three upstreams whose first two are black-holed must still reach
+// the third, and a single request-wide budget would spend it all on the first
+// dead box. Three seconds is long enough for a loaded box on a real network to
+// complete a handshake and short enough that a fully dark route answers its
+// 503 well inside any sane client timeout.
+const multiDialTimeout = 3 * time.Second
+
+// multiProxy reverse-proxies a probed addr route across its live upstreams
+// (prober.go). Same Host preservation and purge-header discipline as tcpProxy;
+// what it adds is where the bytes go.
+//
+// It takes the host and not the route's addr list because the addr list is not
+// its input: the prober owns it (Reload hands the same list to Sync), and the
+// only set this proxy may dial is the LIVE one. Closing over the configured
+// addrs as well would create a second, staler copy of the route's upstreams
+// and invite exactly the fallback the design forbids — dialing a box the probe
+// has already declared dead.
+//
+// Selection happens in DialContext, not in Rewrite, and that is the whole
+// design. A dial is the last moment at which NOTHING has been sent: the
+// request body is untouched and no response has begun, so a refused upstream
+// can be ejected and the next one tried inside the same request, with the
+// client none the wiser. Retrying one layer up (at RoundTrip) would mean
+// replaying a request that may already have had its body consumed, which is
+// only safe for a subset of requests — this way it is safe for all of them.
+//
+// The live set is read PER REQUEST rather than captured, mirroring
+// fleetProxy/tunnelProxy: an upstream that fails away (or rejoins) between two
+// requests is picked up with no Reload needed.
+//
+// Keep-alives to upstreams are off, which is a real cost paid for two real
+// properties. The stdlib pools connections by the outbound URL's authority,
+// and every request through this proxy carries the same placeholder one — so a
+// pooled connection would be reused regardless of WHICH upstream it goes to.
+// That would (a) pin a route to whichever upstream happened to answer first,
+// making the round-robin below decorative, and (b) survive an Eject: the
+// upstream the prober just took out of rotation would keep serving traffic
+// over the connection already in the pool. Correct failover is worth a TCP
+// handshake per request to a backend that is, in every deployment this exists
+// for, on the same network. The unprobed tcpProxy path keeps its pool
+// untouched.
+func multiProxy(host string, p *proberSet) *httputil.ReverseProxy {
+	// Per-ROUTE cursor: closed over by this proxy alone, so two routes cannot
+	// interleave their rotations (a global counter would make a two-upstream
+	// route's balance depend on the request rate of every other route on the
+	// box). Reload builds a new proxy, so the cursor resets with the route's
+	// upstream set — which is what you want, since the set it was counting
+	// over no longer exists.
+	var cursor atomic.Uint64
+	dialer := &net.Dialer{Timeout: multiDialTimeout}
+	return &httputil.ReverseProxy{
+		Rewrite: func(pr *httputil.ProxyRequest) {
+			pr.SetXForwarded()
+			pr.Out.URL.Scheme = "http"
+			pr.Out.URL.Host = multiDialHost // placeholder; the dialer below ignores it
+			pr.Out.Host = pr.In.Host        // backend sees the real hostname
+			scrubInboundPurgeHeader(pr)
+		},
+		Transport: &http.Transport{
+			DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+				live := p.Live(host)
+				if len(live) == 0 {
+					return nil, errNoLiveUpstream
+				}
+				// Start where the last request left off, then walk the whole
+				// snapshot once. Snapshot rather than re-reading Live per
+				// attempt: each Eject below shrinks the live set, and re-reading
+				// would skip untried upstreams as the list moved under us.
+				//
+				// The index arithmetic stays in uint64 all the way to the
+				// modulo. Converting the counter to int first would wrap
+				// NEGATIVE once it passed 2^31 on a 32-bit box (the Pi fleet),
+				// and Go's modulo keeps the sign — so the very next request
+				// after that wrap would index out of range and panic the edge.
+				start := cursor.Add(1) - 1
+				n := uint64(len(live))
+				var lastErr error
+				for i := range live {
+					if err := ctx.Err(); err != nil {
+						// The client went away (or the request deadline
+						// expired) mid-loop. Stop, and do NOT eject: a dial we
+						// abandoned says nothing about the upstream's health,
+						// and marking it down here would take a healthy box out
+						// of rotation because one user hit stop.
+						return nil, err
+					}
+					addr := live[(start+uint64(i))%n]
+					conn, err := dialer.DialContext(ctx, network, addr)
+					if err == nil {
+						return conn, nil
+					}
+					lastErr = err
+					if ctx.Err() != nil {
+						return nil, err // as above: our own cancellation, not the upstream's fault
+					}
+					// The fast path the probe cadence cannot match: a box that
+					// died since the last tick is out of rotation now, for
+					// every other in-flight request too, instead of collecting
+					// failures until fail_after.
+					p.Eject(host, addr)
+				}
+				return nil, fmt.Errorf("%w for %s: %d upstream(s) refused, last: %v",
+					errNoLiveUpstream, host, len(live), lastErr)
+			},
+			// No MaxIdleConns/IdleConnTimeout twin of tcpProxy's: with
+			// keep-alives off nothing is ever pooled, so the idle bounds that
+			// stop a replaced proxy leaking pooled connections have nothing to
+			// bound. Every connection this transport opens belongs to exactly
+			// one request and closes with it.
+			DisableKeepAlives: true, // see the pooling note above
+		},
+		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
+			if errors.Is(err, errNoLiveUpstream) {
+				w.Header().Set("Retry-After", "2")
+				http.Error(w, "no healthy upstream", http.StatusServiceUnavailable)
+				return
+			}
+			// Anything else is a real proxy failure (upstream hung up
+			// mid-response, malformed reply): same shape as
+			// httputil.ReverseProxy's own default handler, log and 502.
+			log.Printf("edge: multi-upstream %s proxy error: %v", host, err)
+			w.WriteHeader(http.StatusBadGateway)
 		},
 	}
 }

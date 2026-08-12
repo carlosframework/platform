@@ -156,7 +156,8 @@ Your apps — ship and run software on a CARLOS deployment
                    it — "carlos version target -app <a> 0.5.0"
   env             plain per-app config vars: set | unset | list
   secrets         sealed per-app secrets: set | unset | list | genkey
-  instances       an app's instances: enable | create | list | delete
+  instances       an app's instances: enable | create | list | delete |
+                   set-upstreams
   domains         a customer's own hostname attached to an app's route:
                    attach | detach | list
   logs            an app's merged log timeline: its own output plus platform

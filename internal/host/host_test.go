@@ -462,6 +462,98 @@ func TestFleetBoxHeartbeatLandsUnderFleetPrefixNeverPublishes(t *testing.T) {
 	}
 }
 
+// ---- Task 6 (multi-upstream plan): per-upstream probe state in the snapshot -
+
+// TestStatusTickCarriesProbedUpstreams is Task 6's Step-1 test: the state the
+// edge's probers hold for a multi-upstream route must reach the box's OWN
+// snapshot object through the real tick — statusTick over a DirStore, read
+// back as the bytes an operator (or the console) would parse — not a
+// hand-built Box.
+//
+// It drives the same seam production does: setUpstreamSource is what RunAgent
+// hands the live *edge.Edge's UpstreamStates method to from the edge-ready
+// callback, and upstreamStates() is what statusLoop reads on every tick. The
+// fixture stands in for the Edge here for the same reason every other probe in
+// this file is injected — a real prober would need a live listener and a
+// goroutine this package cannot stop.
+func TestStatusTickCarriesProbedUpstreams(t *testing.T) {
+	reg, err := registry.Open(filepath.Join(t.TempDir(), "registry.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.Upsert(registry.Route{Host: "ha.example.com", Kind: "service", Status: "ready"}); err != nil {
+		t.Fatal(err)
+	}
+
+	store := release.NewDirStore(t.TempDir())
+	ctx := context.Background()
+	since := time.Now().Add(-90 * time.Second).UTC().Truncate(time.Second)
+
+	setUpstreamSource(func() map[string][]status.UpstreamState {
+		return map[string][]status.UpstreamState{"ha.example.com": {
+			{Addr: "10.0.0.11:8080", Up: true, Since: since},
+			{Addr: "10.0.0.12:8080", Up: false, Since: since, Fails: 3, LastError: "dial: connection refused"},
+		}}
+	})
+	t.Cleanup(func() { setUpstreamSource(nil) })
+
+	// Exactly what statusLoop builds each tick.
+	probes := status.Probes{MachineID: "test-machine", Upstreams: upstreamStates()}
+	if err := statusTick(ctx, store, reg, probes, false, ""); err != nil {
+		t.Fatalf("statusTick: %v", err)
+	}
+
+	key := "status/boxes/" + status.Label("test-machine") + ".json"
+	raw, _, err := store.Get(ctx, key)
+	if err != nil {
+		t.Fatalf("Get %s: %v", key, err)
+	}
+	var box status.Box
+	if err := json.Unmarshal(raw, &box); err != nil {
+		t.Fatalf("unmarshal %s: %v", key, err)
+	}
+	if box.Metrics == nil {
+		t.Fatalf("metrics block missing from %s: %s", key, raw)
+	}
+	got := box.Metrics.Upstreams["ha.example.com"]
+	want := []status.UpstreamState{
+		{Addr: "10.0.0.11:8080", Up: true, Since: since},
+		{Addr: "10.0.0.12:8080", Up: false, Since: since, Fails: 3, LastError: "dial: connection refused"},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("upstreams for ha.example.com = %+v, want %+v: %s", got, want, raw)
+	}
+
+	// Staleness: the map is rebuilt from the prober's State() every tick, so a
+	// box that stops probing a route (route deleted, addrs cleared) must leave
+	// NO ghost entry behind in the next snapshot — and with nothing probed at
+	// all the key must be absent, not an empty object.
+	setUpstreamSource(func() map[string][]status.UpstreamState { return nil })
+	probes.Upstreams = upstreamStates()
+	if err := statusTick(ctx, store, reg, probes, false, ""); err != nil {
+		t.Fatalf("statusTick (no probers): %v", err)
+	}
+	raw, _, err = store.Get(ctx, key)
+	if err != nil {
+		t.Fatalf("Get %s after second tick: %v", key, err)
+	}
+	if strings.Contains(string(raw), "ha.example.com") || strings.Contains(string(raw), "upstreams") {
+		t.Errorf("second snapshot still carries a retired route's probe state: %s", raw)
+	}
+}
+
+// TestUpstreamStatesUnsetSourceIsNil pins the honest degrade: `carlos edge`
+// and every test that never calls setUpstreamSource must read nil, not panic
+// — statusLoop calls upstreamStates() on every tick regardless of whether the
+// edge-ready callback has fired yet (it runs its first tick a minute in, but
+// the ordering is not something this loop gets to assume).
+func TestUpstreamStatesUnsetSourceIsNil(t *testing.T) {
+	setUpstreamSource(nil)
+	if got := upstreamStates(); got != nil {
+		t.Errorf("upstreamStates() with no source = %+v, want nil", got)
+	}
+}
+
 // TestWrapListeningProbeNullsUnitBackedSockets is fix round 1's regression
 // test: listeningProbe's raw /proc/net/unix read is confidently WRONG for
 // systemd-socket-activated (registry.BackingUnit) routes, since the

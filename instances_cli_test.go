@@ -53,6 +53,78 @@ func TestInstancesEnableWritesManifest(t *testing.T) {
 	}
 }
 
+// TestUpstreamsCell pins the LIST column's rendering (Task 8): "up/total"
+// when the record carries a joined upstream table, and the literal "-" the
+// task brief specifies for the absent case — deliberately not HEALTH's em
+// dash "—", since an absent upstream join means "not a multi-upstream
+// record" (the overwhelming majority), not "an old console".
+func TestUpstreamsCell(t *testing.T) {
+	cases := []struct {
+		name string
+		ups  []apiUpstreamState
+		want string
+	}{
+		{"nil", nil, "-"},
+		{"empty", []apiUpstreamState{}, "-"},
+		{"all up", []apiUpstreamState{{Addr: "a:1", Up: true}, {Addr: "b:1", Up: true}}, "2/2"},
+		{"one down", []apiUpstreamState{{Addr: "a:1", Up: true}, {Addr: "b:1", Up: false}, {Addr: "c:1", Up: true}}, "2/3"},
+		{"all down", []apiUpstreamState{{Addr: "a:1", Up: false}}, "0/1"},
+	}
+	for _, c := range cases {
+		if got := upstreamsCell(c.ups); got != c.want {
+			t.Errorf("upstreamsCell(%q) = %q, want %q", c.name, got, c.want)
+		}
+	}
+}
+
+// TestParseAddrList pins the given-vs-absent split -addr/-addrs share
+// (Task 8): a flag never named on the command line must return nil (the
+// wire's "leave/default"), never mistaken for the empty list an explicitly
+// blank value produces.
+func TestParseAddrList(t *testing.T) {
+	if got := parseAddrList("anything", false); got != nil {
+		t.Errorf("parseAddrList(_, given=false) = %v, want nil", got)
+	}
+	if got := parseAddrList("", true); got != nil {
+		t.Errorf("parseAddrList(\"\", given=true) = %v, want nil (no elements)", got)
+	}
+	if got := parseAddrList("  ,  ", true); got != nil {
+		t.Errorf("parseAddrList(whitespace-only, given=true) = %v, want nil", got)
+	}
+	got := parseAddrList(" a:1 , b:2 ,,c:3", true)
+	want := []string{"a:1", "b:2", "c:3"}
+	if len(got) != len(want) {
+		t.Fatalf("parseAddrList = %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("parseAddrList = %v, want %v", got, want)
+		}
+	}
+}
+
+// TestParseProbeFlags pins the same given-vs-absent split for
+// -health-path/-health-status: nil unless at least one was named, so a
+// caller touching neither never sends a "probe" key at all — the door's own
+// "leave the probe alone" contract (apiinstances.go).
+func TestParseProbeFlags(t *testing.T) {
+	if got := parseProbeFlags("", 0, false, false); got != nil {
+		t.Errorf("parseProbeFlags(neither given) = %+v, want nil", got)
+	}
+	got := parseProbeFlags("/healthz", 0, true, false)
+	if got == nil || got.Path != "/healthz" || got.Status != 0 {
+		t.Errorf("parseProbeFlags(path only) = %+v, want {Path: /healthz, Status: 0}", got)
+	}
+	got = parseProbeFlags("", 204, false, true)
+	if got == nil || got.Path != "" || got.Status != 204 {
+		t.Errorf("parseProbeFlags(status only) = %+v, want {Path: \"\", Status: 204}", got)
+	}
+	got = parseProbeFlags(" /up ", 200, true, true)
+	if got == nil || got.Path != "/up" || got.Status != 200 {
+		t.Errorf("parseProbeFlags(both) = %+v, want {Path: /up, Status: 200}", got)
+	}
+}
+
 func TestParseSeed(t *testing.T) {
 	cases := []struct {
 		in   string

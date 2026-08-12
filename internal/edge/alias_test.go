@@ -1,6 +1,7 @@
 package edge
 
 import (
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -99,6 +100,77 @@ func TestAliasSharesUpstreamEntry(t *testing.T) {
 	}
 	if primary.alias {
 		t.Fatalf("primary entry marked alias")
+	}
+}
+
+// TestAliasSharesMultiUpstreamEntry is TestAliasSharesUpstreamEntry against
+// the shape the #152 claim is actually about: a primary carrying an Addrs set
+// and a probe config, i.e. one served by multiProxy rather than the legacy
+// single-addr tcpProxy. Two things must hold, and only this shape can show
+// either.
+//
+// The alias must ride the primary's OWN multiProxy value. That handler is
+// closed over the PRIMARY's host and reads its live set from proberSet under
+// that key, so an alias handed a rebuilt proxy would look up a host nothing
+// probes, find an empty live set, and answer 503 + Retry-After for a route
+// whose upstreams are all healthy.
+//
+// And the alias must add NO prober of its own: probeSpecs is built from the
+// route pass only, before aliases are folded in, so an alias appearing there
+// would double every upstream's probe traffic and put a duplicate host on the
+// dashboard's per-upstream table.
+func TestAliasSharesMultiUpstreamEntry(t *testing.T) {
+	addrA, _ := countingBackend(t, "A")
+	addrB, _ := countingBackend(t, "B")
+	reg := openReg(t)
+	if err := reg.Upsert(registry.Route{
+		Host: "ha.acct.oncarlos.com", Kind: "service", Status: "ready",
+		Addrs:  addrA + "," + addrB,
+		Health: healthJSON(t, frozenHealth()),
+	}); err != nil {
+		t.Fatalf("upsert: %v", err)
+	}
+	upsertAlias(t, reg, "www.customer.example", "ha.acct.oncarlos.com")
+
+	e, err := New(reg, nil)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer e.probers.Stop()
+
+	m := e.current()
+	primary, ok := m["ha.acct.oncarlos.com"]
+	if !ok {
+		t.Fatalf("primary route missing from the upstream table")
+	}
+	alias, ok := m["www.customer.example"]
+	if !ok {
+		t.Fatalf("alias missing from the upstream table")
+	}
+	// Identity, as in the single-addr pin above: no Version on the route, so
+	// the handler is the *httputil.ReverseProxy multiProxy returned and ==
+	// compares that pointer.
+	if alias.proxy != primary.proxy {
+		t.Fatalf("alias proxy %p is not the primary's multiProxy %p — a rebuilt handler would read an unprobed live set and 503 a healthy route", alias.proxy, primary.proxy)
+	}
+	if alias.route.Host != "ha.acct.oncarlos.com" {
+		t.Fatalf("alias route.Host = %q, want the PRIMARY's host", alias.route.Host)
+	}
+	// Exactly one probed host, and it is the primary.
+	st := e.probers.State()
+	if len(st) != 1 {
+		t.Fatalf("probed hosts = %v, want exactly one (the primary) — an alias must never get a prober of its own", slices.Sorted(maps.Keys(st)))
+	}
+	if _, ok := st["ha.acct.oncarlos.com"]; !ok {
+		t.Fatalf("probed hosts = %v, want the primary probed", slices.Sorted(maps.Keys(st)))
+	}
+	// And the whole point of the identity: a request over the attached
+	// hostname reaches a live upstream instead of multiProxy's dark-set 503.
+	srv := httptest.NewServer(e)
+	defer srv.Close()
+	code, body := getHost(t, srv.URL, "www.customer.example")
+	if code != http.StatusOK || (body != "A" && body != "B") {
+		t.Fatalf("alias request = %d %q, want 200 from one of the primary's upstreams", code, body)
 	}
 }
 

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"strings"
 	"testing"
@@ -255,6 +256,59 @@ func TestSetRecordRegion(t *testing.T) {
 
 	if err := SetRecordRegion(ctx, s, "bad", "tito", "missing.go.tito.io", "fleet/pi"); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("SetRecordRegion on a missing record: err = %v, want os.ErrNotExist", err)
+	}
+}
+
+// TestUpdateRecordGuardedByETag: the write-back half of the console's PATCH
+// door. Unlike CreateRecord (create-only, a lost race is a permanent 409)
+// and unlike SetRecordRegion (an internal read-modify-write that retries
+// once), this write is guarded by the etag the CALLER read the record under
+// and a lost race SURFACES — the member's request read a record, decided
+// what the new upstream set should be from it, and a silent retry would
+// re-apply that decision on top of a body it never saw.
+func TestUpdateRecordGuardedByETag(t *testing.T) {
+	ctx := context.Background()
+	s := release.NewDirStore(t.TempDir())
+	rec := Record{
+		Schema: 1, Host: "acme.go.tito.io", Slug: "acme", App: "tito", Account: "bad",
+		Kind: "service", Addr: "127.0.0.1:7000", Channel: "stable",
+		CreatedAt: time.Now().UTC(), CreatedBy: "alice",
+	}
+	if err := CreateRecord(ctx, s, rec); err != nil {
+		t.Fatalf("CreateRecord: %v", err)
+	}
+
+	got, etag, err := GetRecordETag(ctx, s, "bad", "tito", "acme.go.tito.io")
+	if err != nil {
+		t.Fatalf("GetRecordETag: %v", err)
+	}
+	if etag == "" {
+		t.Fatal("GetRecordETag returned no etag — a guarded write-back has nothing to guard on")
+	}
+	if got.Addr != "127.0.0.1:7000" {
+		t.Fatalf("GetRecordETag body = %+v", got)
+	}
+
+	got.Addr = ""
+	got.Addrs = []string{"127.0.0.1:7001", "127.0.0.1:7002"}
+	if err := UpdateRecord(ctx, s, *got, etag); err != nil {
+		t.Fatalf("UpdateRecord: %v", err)
+	}
+	after, err := GetRecord(ctx, s, "bad", "tito", "acme.go.tito.io")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(after.Addrs) != 2 || after.Addrs[0] != "127.0.0.1:7001" || after.Addrs[1] != "127.0.0.1:7002" {
+		t.Fatalf("Addrs = %v, want the pair in order", after.Addrs)
+	}
+	if after.CreatedBy != rec.CreatedBy || !after.CreatedAt.Equal(rec.CreatedAt) || after.Channel != rec.Channel {
+		t.Fatalf("UpdateRecord touched the record's identity/provenance: %+v", after)
+	}
+
+	// The same (now stale) etag again is a lost race, surfaced — never a
+	// silent overwrite of whatever landed in between.
+	if err := UpdateRecord(ctx, s, *got, etag); !errors.Is(err, release.ErrCASConflict) {
+		t.Fatalf("UpdateRecord with a stale etag = %v, want release.ErrCASConflict", err)
 	}
 }
 
@@ -581,5 +635,198 @@ func TestValidRecordHostFollowsPathDerivation(t *testing.T) {
 	hostile := Record{Host: "../../etc/passwd", Kind: "static"}
 	if ValidRecordHost(hostile, "go.tito.io") {
 		t.Error("a hostile host passed the shape check")
+	}
+}
+
+func TestAddrsOrDefaultFoldsLegacyAddr(t *testing.T) {
+	one := Record{Addr: "10.0.0.1:3000"}
+	if got := one.AddrsOrDefault(); len(got) != 1 || got[0] != "10.0.0.1:3000" {
+		t.Fatalf("legacy fold = %v", got)
+	}
+	many := Record{Addrs: []string{"10.0.0.1:3000", "10.0.0.2:3000"}}
+	if got := many.AddrsOrDefault(); len(got) != 2 {
+		t.Fatalf("addrs = %v", got)
+	}
+	if got := (Record{}).AddrsOrDefault(); got != nil {
+		t.Fatalf("empty = %v, want nil", got)
+	}
+}
+
+func TestHealthDefaults(t *testing.T) {
+	h := Health{}.WithDefaults()
+	if h.Path != "/" || h.Status != 200 || h.IntervalMS != 2000 || h.FailAfter != 3 || h.RiseAfter != 2 {
+		t.Fatalf("defaults = %+v", h)
+	}
+	// Multi-addr with no explicit health implies default probing.
+	if (Record{Addrs: []string{"a:1", "b:1"}}).HealthOrDefault() == nil {
+		t.Fatal("multi-addr record must default to probed")
+	}
+	// Single legacy addr with no health stays unprobed (today's behavior).
+	if (Record{Addr: "a:1"}).HealthOrDefault() != nil {
+		t.Fatal("legacy single-addr record must stay unprobed")
+	}
+}
+
+func TestValidateShapeMultiAddr(t *testing.T) {
+	base := Record{Host: "x", Kind: "service"}
+	ok := base
+	ok.Addrs = []string{"10.0.0.1:3000", "10.0.0.2:3000"}
+	if err := ValidateShape(ok); err != nil {
+		t.Fatalf("valid multi-addr rejected: %v", err)
+	}
+	bad := base
+	bad.Addrs = []string{"10.0.0.1:3000", "not-an-addr"}
+	if err := ValidateShape(bad); err == nil {
+		t.Fatal("bad element accepted")
+	}
+	both := base
+	both.Addr, both.Addrs = "10.0.0.1:3000", []string{"10.0.0.2:3000"}
+	if err := ValidateShape(both); err == nil {
+		t.Fatal("addr AND addrs together must be rejected — one shape per record")
+	}
+	hib := true
+	sleepy := base
+	sleepy.Addrs, sleepy.Hibernate = []string{"10.0.0.1:3000"}, &hib
+	if err := ValidateShape(sleepy); err == nil {
+		t.Fatal("addrs with hibernate must be rejected (wake-safety invariant)")
+	}
+	dup := base
+	dup.Addrs = []string{"10.0.0.1:3000", "10.0.0.1:3000"}
+	if err := ValidateShape(dup); err == nil {
+		t.Fatal("duplicate upstream must be rejected")
+	}
+}
+
+// TestValidateShapeRefusesLinkLocalUpstream (ruling 2026-08-12): an upstream
+// is an address the EDGE connects to on a caller's behalf, so 169.254.0.0/16
+// — the cloud instance metadata service and its neighbours — is refused at
+// the same door the port range is, in both the legacy Addr and the Addrs
+// spelling.
+//
+// The rail is deliberately MINIMAL: loopback and RFC1918 stay allowed,
+// because that is where every legitimate addr-backed route on the fleet
+// points today (127.0.0.1:8090 consoles, private-subnet tenants). Widening it
+// is a separate ruling, not a tidy-up.
+func TestValidateShapeRefusesLinkLocalUpstream(t *testing.T) {
+	for _, addr := range []string{"169.254.169.254:80", "169.254.0.1:8080"} {
+		if err := ValidateShape(Record{Host: "x", Kind: "service", Addr: addr}); err == nil {
+			t.Errorf("legacy addr %s accepted, want it refused as link-local", addr)
+		} else if !strings.Contains(err.Error(), "link-local") {
+			t.Errorf("refusal for %s = %v, want it to say link-local", addr, err)
+		}
+		if err := ValidateShape(Record{Host: "x", Kind: "service",
+			Addrs: []string{"10.0.0.1:3000", addr}}); err == nil {
+			t.Errorf("addrs element %s accepted, want it refused as link-local", addr)
+		}
+	}
+	// The allowed neighbours, stated so a later widening has to break a test
+	// rather than slip through: these are live production shapes.
+	for _, addr := range []string{"127.0.0.1:8090", "10.0.0.1:3000", "192.168.1.5:8080", "172.16.0.9:443",
+		"169.254.169.254.example.com:80", "backend.internal:8080"} {
+		if err := ValidateShape(Record{Host: "x", Kind: "service", Addr: addr}); err != nil {
+			t.Errorf("addr %s refused (%v), want it allowed — this rail is metadata-service only", addr, err)
+		}
+	}
+}
+
+// TestAddrsElementsMustBeIPLiterals closes the hole the link-local rail had
+// while it only ran on a parsed IP: a NAME skipped the check entirely, so
+// "md.attacker.example:80" resolving to the metadata service walked through
+// the door the rail exists to guard. The new Addrs set therefore takes IP
+// literals only — the platform dials these addresses itself, and a name is
+// free to resolve somewhere else after the door said yes.
+//
+// The rule is scoped to Addrs BY DESIGN (wire-compat): no record in any
+// bucket carries Addrs yet, while legacy Addr records naming a hostname do
+// exist, and those must keep validating. That asymmetry is pinned below.
+func TestAddrsElementsMustBeIPLiterals(t *testing.T) {
+	svc := func(addrs ...string) Record {
+		return Record{Host: "x", Kind: "service", Addrs: addrs}
+	}
+	for _, addr := range []string{"md.attacker.example:80", "backend.internal:8080", "localhost:8090"} {
+		if err := ValidateShape(svc("10.0.0.1:3000", addr)); err == nil {
+			t.Errorf("addrs element %s accepted, want it refused as a name", addr)
+		} else if !strings.Contains(err.Error(), "names a host") {
+			t.Errorf("refusal for %s = %v, want it to say the element names a host", addr, err)
+		}
+	}
+	// Link-local in the OTHER family: the same SSRF, IPv6 clothes. v4
+	// link-local is covered by TestValidateShapeRefusesLinkLocalUpstream.
+	for _, addr := range []string{"[fe80::1]:80", "[fe80::a00:27ff:fe4e:66a1]:8080", "[ff02::1]:80"} {
+		if err := ValidateShape(svc(addr)); err == nil {
+			t.Errorf("addrs element %s accepted, want it refused as link-local", addr)
+		} else if !strings.Contains(err.Error(), "link-local") {
+			t.Errorf("refusal for %s = %v, want it to say link-local", addr, err)
+		}
+	}
+	// Loopback and RFC1918 literals stay allowed in the Addrs spelling too —
+	// the rail closed the name hole, it did not narrow what an upstream may be.
+	for _, addr := range []string{"127.0.0.1:8090", "10.0.0.1:3000", "192.168.1.5:8080", "172.16.0.9:443", "[::1]:8090"} {
+		if err := ValidateShape(svc(addr)); err != nil {
+			t.Errorf("addrs element %s refused (%v), want it allowed", addr, err)
+		}
+	}
+	// The wire-compat half, stated explicitly: a legacy single Addr naming a
+	// hostname keeps validating. Records like this are in production buckets;
+	// tightening this line stops them materializing.
+	if err := ValidateShape(Record{Host: "x", Kind: "service", Addr: "backend.internal:8080"}); err != nil {
+		t.Errorf("legacy addr with a hostname refused (%v) — records in live buckets carry that shape", err)
+	}
+}
+
+// TestValidateShapeCapsUpstreams: the prober walks a host's upstreams
+// sequentially per tick and the design is sized for a handful of backends per
+// route, so the set has an upper bound at the door.
+func TestValidateShapeCapsUpstreams(t *testing.T) {
+	addrs := func(n int) []string {
+		out := make([]string, n)
+		for i := range out {
+			out[i] = fmt.Sprintf("10.0.%d.%d:3000", i/250, i%250+1)
+		}
+		return out
+	}
+	if err := ValidateShape(Record{Host: "x", Kind: "service", Addrs: addrs(MaxUpstreams)}); err != nil {
+		t.Errorf("%d upstreams refused (%v), want the cap itself allowed", MaxUpstreams, err)
+	}
+	err := ValidateShape(Record{Host: "x", Kind: "service", Addrs: addrs(MaxUpstreams + 1)})
+	if err == nil {
+		t.Fatalf("%d upstreams accepted, want a refusal", MaxUpstreams+1)
+	}
+	if !strings.Contains(err.Error(), fmt.Sprint(MaxUpstreams)) {
+		t.Errorf("refusal = %v, want it to name the limit (%d)", err, MaxUpstreams)
+	}
+}
+
+func TestLegacyRecordStillParses(t *testing.T) {
+	// A record written before addrs/health existed — byte-for-byte old wire shape.
+	raw := []byte(`{"schema":1,"host":"a.example.com","slug":"a","app":"web","account":"bab","channel":"stable","created_at":"2026-08-01T00:00:00Z","kind":"service","addr":"10.0.0.1:3000"}`)
+	var rec Record
+	if err := json.Unmarshal(raw, &rec); err != nil {
+		t.Fatal(err)
+	}
+	if rec.Addrs != nil || rec.Health != nil {
+		t.Fatalf("legacy record grew fields: %+v", rec)
+	}
+	if got := rec.AddrsOrDefault(); len(got) != 1 || got[0] != "10.0.0.1:3000" {
+		t.Fatalf("legacy fold = %v", got)
+	}
+}
+
+// TestHealthWireTagIsProbeNotHealth pins Record.Health's wire key to
+// "probe": the console's instance-list API already ships "health" for a
+// computed one-word status string (instanceListRecord.Health, parsed by a
+// deployed CLI), so this field must never collide with it. A well-meaning
+// rename back to "health" would silently break that shipped surface.
+func TestHealthWireTagIsProbeNotHealth(t *testing.T) {
+	rec := Record{Host: "x", App: "web", Account: "bab", Channel: "stable", Health: &Health{Path: "/up"}}
+	b, err := json.Marshal(rec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(b), `"probe":`) {
+		t.Fatalf("marshal dropped the probe key: %s", b)
+	}
+	if strings.Contains(string(b), `"health":`) {
+		t.Fatalf("marshal used the collided health key: %s", b)
 	}
 }

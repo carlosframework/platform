@@ -575,17 +575,21 @@ func (s *apiSession) getJSON(ctx context.Context, path string) (int, []byte, err
 	return res.StatusCode, body, nil
 }
 
-// postJSON runs one JSON POST and hands back the status and raw body
-// without interpreting a non-200 as an error itself. Unlike
-// (*consoleClient).do, which keeps only a bare "error" string, promote and
-// rollback need the FULL body on a stable refusal — its console_url would
-// otherwise be discarded before the caller ever sees it.
-func (s *apiSession) postJSON(ctx context.Context, path string, in any) (int, []byte, error) {
+// sendJSON runs one JSON request over the given method and hands back the
+// status and raw body without interpreting a non-200 as an error itself —
+// the one request-building body postJSON/putJSON/patchJSON share (Task 8
+// review: three byte-identical copies, method aside, was past the line).
+// Unlike (*consoleClient).do, which keeps only a bare "error" string, some
+// callers (promote, rollback) need the FULL body on a stable refusal — its
+// console_url would otherwise be discarded before the caller ever sees it —
+// which is why this returns the raw body rather than pre-deciding what
+// counts as an error.
+func (s *apiSession) sendJSON(ctx context.Context, method, path string, in any) (int, []byte, error) {
 	raw, err := json.Marshal(in)
 	if err != nil {
 		return 0, nil, err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.c.base+path, bytes.NewReader(raw))
+	req, err := http.NewRequestWithContext(ctx, method, s.c.base+path, bytes.NewReader(raw))
 	if err != nil {
 		return 0, nil, err
 	}
@@ -606,6 +610,12 @@ func (s *apiSession) postJSON(ctx context.Context, path string, in any) (int, []
 		return res.StatusCode, nil, err
 	}
 	return res.StatusCode, body, nil
+}
+
+// postJSON is sendJSON pinned to POST — the console door shape a create or
+// an action verb (promote, restart, ...) always speaks.
+func (s *apiSession) postJSON(ctx context.Context, path string, in any) (int, []byte, error) {
+	return s.sendJSON(ctx, http.MethodPost, path, in)
 }
 
 // stableRefusal decodes handleAPIPromote/handleAPIRollback's 403 shape
@@ -1309,37 +1319,19 @@ func (s *apiSession) ledgerBlob(ctx context.Context, a apiAcct, app, name string
 	return out.SHA256, nil
 }
 
-// putJSON runs one JSON PUT and hands back the status and raw body without
-// interpreting a non-200 as an error itself — mirrors postJSON exactly
-// (apimode.go), only the HTTP method differs: the config door's write route
-// is PUT (`PUT /api/cli/apps/{account}/{app}/config`, handleAPIConfigPut) —
-// "here is the state this bundle should carry", not an append.
+// putJSON is sendJSON pinned to PUT: the config door's write route is PUT
+// (`PUT /api/cli/apps/{account}/{app}/config`, handleAPIConfigPut) — "here is
+// the state this bundle should carry", not an append.
 func (s *apiSession) putJSON(ctx context.Context, path string, in any) (int, []byte, error) {
-	raw, err := json.Marshal(in)
-	if err != nil {
-		return 0, nil, err
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPut, s.c.base+path, bytes.NewReader(raw))
-	if err != nil {
-		return 0, nil, err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	if s.c.token != "" {
-		req.Header.Set("Authorization", "Bearer "+s.c.token)
-	}
-	res, err := s.c.httpc.Do(req)
-	if err != nil {
-		return 0, nil, err
-	}
-	defer res.Body.Close()
-	if merr := consoleMoved(s.c.base, res.StatusCode, res.Header.Get("Location")); merr != nil {
-		return res.StatusCode, nil, offerConsoleMoved(merr)
-	}
-	body, err := io.ReadAll(io.LimitReader(res.Body, 1<<20))
-	if err != nil {
-		return res.StatusCode, nil, err
-	}
-	return res.StatusCode, body, nil
+	return s.sendJSON(ctx, http.MethodPut, path, in)
+}
+
+// patchJSON is sendJSON pinned to PATCH: the instance upstream-repoint door
+// is PATCH (`PATCH /api/cli/apps/{account}/{app}/instances/{host}`,
+// handleAPIInstanceUpdate) — "here is what changed about this record", not
+// the whole state (PUT) or a new one (POST).
+func (s *apiSession) patchJSON(ctx context.Context, path string, in any) (int, []byte, error) {
+	return s.sendJSON(ctx, http.MethodPatch, path, in)
 }
 
 // apiConfigVar is one row of a config bundle read back through the console —
@@ -1572,6 +1564,36 @@ type apiInstanceRecord struct {
 	// predates the field. Always empty on a create response, same reason
 	// StagedVersion is.
 	Health string `json:"health"`
+	// Upstreams is the console's per-upstream probe join (Task 8's
+	// instanceListRecord.Upstreams, apiinstances.go) — what lets the LIST's
+	// UPSTREAMS column say "2/3" without a box session. Nil for the
+	// overwhelming majority of records (single upstream, never probed) and
+	// always nil on a create or set-upstreams response: the join is a
+	// list-only best-effort read of the fleet's own snapshots, not something
+	// either write path computes.
+	Upstreams []apiUpstreamState `json:"upstreams,omitempty"`
+}
+
+// apiUpstreamState mirrors status.UpstreamState's wire shape (internal/status)
+// — redeclared here for the same reason apiInstanceRecord is: this client
+// renders the join, never writes it, and Addr/Up are the only fields the
+// UPSTREAMS column reads. Since/Fails/LastError exist on the wire but have no
+// CLI reader yet, so they are left off rather than pinning a contract nothing
+// here uses.
+type apiUpstreamState struct {
+	Addr string `json:"addr"`
+	Up   bool   `json:"up"`
+}
+
+// instanceProbeReq is the CLI's request-side spelling of provision.Health —
+// redeclared for the same reason apiInstanceRecord is (this client never
+// imports internal/provision): only the two fields `carlos instances
+// create`/`set-upstreams` expose (-health-path, -health-status) cross the
+// wire. Everything else the server-side Health struct carries keeps its
+// platform default, exactly as an omitted probe block always has.
+type instanceProbeReq struct {
+	Path   string `json:"path,omitempty"`
+	Status int    `json:"status,omitempty"`
 }
 
 // instanceCreate asks the console to create one instance record — the
@@ -1579,12 +1601,21 @@ type apiInstanceRecord struct {
 // is what brings the host live. The console stamps pool from the manifest
 // and validates host against the manifest's domain; this side sends only
 // what a caller may choose.
-func (s *apiSession) instanceCreate(ctx context.Context, a apiAcct, app, host, region, channel string) (apiInstanceRecord, error) {
+//
+// addrs and probe are the route-shape fields handleAPIInstanceCreate accepts
+// alongside host/region/channel (Task 8's -addr/-health-path/-health-status
+// on `carlos instances create`): addrs nil means the platform's own default
+// upstream (kind defaults to "instance", which needs no addr at all), and
+// probe nil means unprobed — the same "absent, not zero" contract the wire
+// carries for every optional field on this door.
+func (s *apiSession) instanceCreate(ctx context.Context, a apiAcct, app, host, region, channel string, addrs []string, probe *instanceProbeReq) (apiInstanceRecord, error) {
 	in := struct {
-		Host    string `json:"host"`
-		Region  string `json:"region,omitempty"`
-		Channel string `json:"channel,omitempty"`
-	}{host, region, channel}
+		Host    string            `json:"host"`
+		Region  string            `json:"region,omitempty"`
+		Channel string            `json:"channel,omitempty"`
+		Addrs   []string          `json:"addrs,omitempty"`
+		Probe   *instanceProbeReq `json:"probe,omitempty"`
+	}{host, region, channel, addrs, probe}
 	status, body, err := s.postJSON(ctx, apiPath(a, app, "/instances"), in)
 	if err != nil {
 		return apiInstanceRecord{}, err
@@ -1595,6 +1626,41 @@ func (s *apiSession) instanceCreate(ctx context.Context, a apiAcct, app, host, r
 	var out apiInstanceRecord
 	if err := json.Unmarshal(body, &out); err != nil {
 		return apiInstanceRecord{}, fmt.Errorf("instances create: unreadable response: %w", err)
+	}
+	return out, nil
+}
+
+// instanceSetUpstreams asks the console to repoint one instance's upstream
+// set and/or its probe — `carlos instances set-upstreams`, the CLI front
+// over handleAPIInstanceUpdate's PATCH (Task 7, issue #152).
+//
+// addrs and probe are independently optional, exactly as the door documents
+// (apiinstances.go): a nil addrs leaves the record's upstream set alone, and
+// a nil probe leaves its probe config alone — the caller may repoint one
+// without touching the other. addrs is a POINTER, not a plain slice, so
+// "flag not given" (nil, omitted from the wire) and an explicitly empty
+// -addrs (a pointer to an empty slice, sent as `"addrs":[]`, which clears
+// the set) stay two
+// different requests the way the door's own *[]string distinguishes them —
+// the same precedent apiConfigApply's optional fields set. This client has
+// no way to spell `"probe":null` (an explicit probe CLEAR): nothing here
+// exposes it, since set-upstreams' only probe-side flags ADD or replace a
+// probe, never retract one.
+func (s *apiSession) instanceSetUpstreams(ctx context.Context, a apiAcct, app, host string, addrs *[]string, probe *instanceProbeReq) (apiInstanceRecord, error) {
+	in := struct {
+		Addrs *[]string         `json:"addrs,omitempty"`
+		Probe *instanceProbeReq `json:"probe,omitempty"`
+	}{addrs, probe}
+	status, body, err := s.patchJSON(ctx, apiPath(a, app, "/instances/"+url.PathEscape(host)), in)
+	if err != nil {
+		return apiInstanceRecord{}, err
+	}
+	if status != http.StatusOK {
+		return apiInstanceRecord{}, apiErrorFromBody(status, body)
+	}
+	var out apiInstanceRecord
+	if err := json.Unmarshal(body, &out); err != nil {
+		return apiInstanceRecord{}, fmt.Errorf("instances set-upstreams: unreadable response: %w", err)
 	}
 	return out, nil
 }

@@ -16,6 +16,7 @@ import (
 	"log"
 	"os"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/carlosframework/platform/internal/domains"
@@ -67,8 +68,7 @@ type acctApp struct{ acct, app string }
 // replicated box-wide as if it never slept.
 func routeFor(rec Record, dataDir, seed string) registry.Route {
 	rt := registry.Route{
-		Host: rec.Host, Slug: rec.Slug, Kind: rec.KindOrDefault(),
-		Addr: rec.Addr, Unit: rec.Unit,
+		Host: rec.Host, Slug: rec.Slug, Kind: rec.KindOrDefault(), Unit: rec.Unit,
 		App: rec.App, Account: rec.Account, Pool: rec.Pool, Region: rec.Region,
 		Channel: rec.Channel, Environment: rec.Environment,
 		Hibernate: rec.HibernateOrDefault(), StatusNamed: rec.StatusNamedOrDefault(),
@@ -78,7 +78,59 @@ func routeFor(rec Record, dataDir, seed string) registry.Route {
 		rt.Socket = DefaultSocket(rec.Host)
 		rt.DBPath = DefaultDBPath(dataDir, rec.Host)
 	}
+	rt.Addr, rt.Addrs, rt.Health = upstreamCols(rec)
 	return rt
+}
+
+// upstreamCols renders a record's THREE upstream columns exactly as a minted
+// route carries them: the legacy single addr, the comma-joined addr set, and
+// the probe-config JSON.
+//
+// It exists as its own function because TWO paths now write these columns —
+// the mint (routeFor, above) and the owned-row converge (convergeOwned, which
+// calls registry.SetUpstreams) — and a second, independent derivation is how
+// a route that was minted correctly comes to be "converged" onto a different
+// value every pass, forever. One derivation, two callers.
+//
+// All three move together because they are one fact seen three ways: addr and
+// addrs are two spellings of "where this route proxies" (registry's AddrList
+// folds addr in whenever addrs is empty), and health decides which of those
+// upstreams the edge will use. A record that migrates from the legacy addr to
+// an addrs set — which is exactly what the console's PATCH door does to a
+// pre-existing single-upstream tenant — must clear the row's addr in the same
+// write, or the row keeps a decommissioned upstream that resurfaces through
+// the fold the moment the set is cleared again.
+//
+// Addrs is read from the record's EXPLICIT field only, never
+// AddrsOrDefault's Addr-folding — a legacy Addr-only record must mint (and
+// converge to) a byte-identical route to before these fields existed
+// (registry.Route.Addrs documents the fold-back that keeps single-upstream
+// callers working off Addr alone). Health, by contrast, goes through
+// HealthOrDefault: a multi-upstream route with no stated probe MUST be
+// probed, or the edge has no way to tell which of its upstreams is dark.
+func upstreamCols(rec Record) (addr, addrs, health string) {
+	addr = rec.Addr
+	if len(rec.Addrs) > 0 {
+		addrs = strings.Join(rec.Addrs, ",")
+	}
+	// WithDefaults, not the raw pointer: a record with explicit-but-partial
+	// probe config (e.g. only Path set) must still mint a route whose
+	// Health JSON carries the platform's fully-materialized defaults for
+	// every field it left at zero. An un-defaulted interval_ms of 0
+	// reaching the edge would mean a tight-loop probe against a customer
+	// upstream.
+	if h := rec.HealthOrDefault(); h != nil {
+		withDefaults := h.WithDefaults()
+		// Health is a struct of strings and ints — json.Marshal cannot fail
+		// on it (no channels, funcs, cyclic pointers, unsupported types).
+		// The err == nil guard exists to fail CLOSED on the impossible case
+		// rather than panic: leaving health == "" would mean the route
+		// mints unprobed, not that a bad value reaches the edge.
+		if b, err := json.Marshal(withDefaults); err == nil {
+			health = string(b)
+		}
+	}
+	return addr, addrs, health
 }
 
 // shapeMatches reports whether an existing route is the same ROUTE the
@@ -160,6 +212,10 @@ func shapeMismatch(existing, want registry.Route) string {
 		return fmt.Sprintf("kind %q/%q", existing.Kind, want.Kind)
 	case existing.Addr != want.Addr:
 		return fmt.Sprintf("addr %q/%q", existing.Addr, want.Addr)
+	case existing.Addrs != want.Addrs:
+		return fmt.Sprintf("addrs %q/%q", existing.Addrs, want.Addrs)
+	case existing.Health != want.Health:
+		return fmt.Sprintf("health %q/%q", existing.Health, want.Health)
 	case existing.Unit != want.Unit:
 		return fmt.Sprintf("unit %q/%q", existing.Unit, want.Unit)
 	case existing.Slug != want.Slug:
@@ -177,12 +233,23 @@ func shapeMismatch(existing, want registry.Route) string {
 	}
 }
 
-// convergeOwned applies the record's Channel, Environment and StatusNamed onto
-// a route it owns — the columns the record is authoritative for once it owns
-// the row, whether ownership was just granted by adoption or was already held
-// by an earlier pass. Both the owned-route converge branch and the
-// adoption branch call this, so there is exactly one place these columns get
+// convergeOwned applies the record's Channel, Environment, StatusNamed and
+// UPSTREAM SET onto a route it owns — the columns the record is authoritative
+// for once it owns the row, whether ownership was just granted by adoption or
+// was already held by an earlier pass. Both the owned-route converge branch and
+// the adoption branch call this, so there is exactly one place these columns get
 // written from a record, never two copies drifting apart.
+//
+// Addrs/Health converge UNCONDITIONALLY on divergence — no "only when the
+// record states one" guard of the kind Unit carries — and that difference is
+// deliberate. Unit has a supported out-of-band writer (`carlos route -unit`,
+// issue #110) whose stamp a record that never mentioned the field must not
+// treat as drift. The upstream set has no such writer: the record IS the
+// desired state, the console's PATCH door is how it changes, and clearing the
+// set (PATCH with an empty addrs) has to reach the row or that door would move
+// the bucket and nothing else. Both values come from upstreamCols, the same
+// derivation the mint uses, so a route minted from a record cannot be
+// "converged" onto anything but what it already carries.
 //
 // StatusNamed converges only when the record STATES it (design §3, the same
 // tri-state Hibernate carries): absent means "this record does not speak to
@@ -227,6 +294,26 @@ func convergeOwned(reg *registry.Registry, existing registry.Route, rec Record, 
 			log.Printf("provision: converge status-named on %s: %v", rec.Host, err)
 		} else {
 			log.Printf("provision: converged %s status-named %v -> %v", rec.Host, existing.StatusNamed, *rec.StatusNamed)
+		}
+	}
+	// One UPDATE for all three columns, because they are one fact: where the
+	// route proxies (addr, addrs — two spellings of the same thing, which
+	// registry.AddrList folds together) and the probe that decides which of
+	// those upstreams the edge will send traffic to. Writing them separately
+	// would leave a window in which a route's new upstreams are live under the
+	// OLD probe's path/expected-status — a probe that can mark every new
+	// upstream dark — and leaving addr out entirely would leave the row saying
+	// two contradictory things forever (see upstreamCols).
+	if addr, addrs, health := upstreamCols(rec); existing.Addr != addr ||
+		existing.Addrs != addrs || existing.Health != health {
+		if dryRun {
+			log.Printf("provision: dry-run: would converge %s upstreams addr %q -> %q, addrs %q -> %q (probe %q -> %q)",
+				rec.Host, existing.Addr, addr, existing.Addrs, addrs, existing.Health, health)
+		} else if err := reg.SetUpstreams(rec.Host, addr, addrs, health); err != nil {
+			log.Printf("provision: converge upstreams on %s: %v", rec.Host, err)
+		} else {
+			log.Printf("provision: converged %s upstreams addr %q -> %q, addrs %q -> %q (probe %q -> %q)",
+				rec.Host, existing.Addr, addr, existing.Addrs, addrs, existing.Health, health)
 		}
 	}
 }
@@ -483,14 +570,22 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 			// never spoke to Unit must not treat that stamp as drift — or
 			// this would fire on a healthy, correctly-stamped route every
 			// pass, forever.
+			// Addr is deliberately NOT compared here any more: it is a
+			// CONVERGED column now (convergeOwned writes it beside Addrs and
+			// Health through SetUpstreams), and a drift log that kept naming a
+			// column the same pass had just fixed would fire forever on a
+			// healthy row — the exact "undiagnosable refusal" this message was
+			// widened to prevent. What remains are the columns nothing
+			// converges in place: the route CLASS and the two filesystem paths
+			// derived from it.
 			if want := routeFor(rec, cfg.DataDir, seed); want.Kind != existing.Kind ||
-				want.Addr != existing.Addr || (rec.Unit != "" && want.Unit != existing.Unit) ||
+				(rec.Unit != "" && want.Unit != existing.Unit) ||
 				want.Socket != existing.Socket || want.DBPath != existing.DBPath {
 				log.Printf("provision: %s: record describes a different route SHAPE than the row "+
-					"(kind %q/%q addr %q/%q unit %q/%q socket %q/%q db %q/%q) — not converged in place; "+
+					"(kind %q/%q unit %q/%q socket %q/%q db %q/%q) — not converged in place; "+
 					"`carlos remove %s` purges this route's capability grants (registry.Delete's contract, "+
 					"not a bug) before the next pass re-mints it, so treat that as a last resort, not a routine fix",
-					rec.Host, want.Kind, existing.Kind, want.Addr, existing.Addr, want.Unit, existing.Unit,
+					rec.Host, want.Kind, existing.Kind, want.Unit, existing.Unit,
 					want.Socket, existing.Socket, want.DBPath, existing.DBPath, rec.Host)
 			}
 		default:
