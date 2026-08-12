@@ -1,6 +1,8 @@
 package console
 
 import (
+	"bytes"
+	"fmt"
 	"net/http"
 	"strings"
 	"testing"
@@ -112,6 +114,78 @@ func TestEconomicsPageContent(t *testing.T) {
 			t.Fatalf("/fleet/economics missing %q in:\n%s", want, body)
 		}
 	}
+}
+
+// TestEconomicsPageMTDShowsProjection is the spec's "month-to-date with
+// projection" promise (F2, unit-economics final review): on "mtd" with at
+// least one covered day, each of the three dollar tiles (revenue, cost,
+// profit — never margin, a ratio doesn't project) gains a second line
+// naming the word "projected" and carrying economics.Project's own figure.
+// Rendered directly through templates.ExecuteTemplate against a hand-built
+// EconomicsView (the ladder_test.go pattern) rather than a real
+// LoadEconomics sweep, so CoveredDays/PeriodDays are exact, known numbers
+// instead of whatever today's real calendar date happens to produce.
+func TestEconomicsPageMTDShowsProjection(t *testing.T) {
+	view := &EconomicsView{
+		Period:      "mtd",
+		CoveredDays: 10,
+		PeriodDays:  31,
+		Accounts:    []economics.AccountEconomics{{Account: fixtureAcct, CostUSD: 100, RevenueUSD: 200}},
+	}
+	// No overhead/box-idle line items on the scenario, so the tiles' totals
+	// are exactly the one account's own numbers: revenue 200, cost 100,
+	// profit 100 — easy to hand-check economics.Project's 31/10 scale-up
+	// against.
+	p := page{Title: "Fleet economics", CSRF: "tok", Economics: view}
+	var buf bytes.Buffer
+	if err := templates.ExecuteTemplate(&buf, "economics", p); err != nil {
+		t.Fatalf("render economics: %v", err)
+	}
+	html := buf.String()
+
+	wantRevenue := usd(economics.Project(200, 10, 31)) // $620.00
+	wantCost := usd(economics.Project(100, 10, 31))    // $310.00
+	wantProfit := usd(economics.Project(100, 10, 31))  // $310.00
+	for _, want := range []string{
+		"projected " + wantRevenue + " for the month",
+		"projected " + wantCost + " for the month",
+		"projected " + wantProfit + " for the month",
+	} {
+		if !strings.Contains(html, want) {
+			t.Fatalf("mtd page missing %q in:\n%s", want, html)
+		}
+	}
+	if !strings.Contains(html, "projected") {
+		t.Fatal("mtd page must contain the word \"projected\" (honesty rule)")
+	}
+
+	// A non-mtd period must show none of it: the projected line only ever
+	// exists on "mtd" (economics.html's $showProjection guard).
+	view7d := &EconomicsView{
+		Period:      "7d",
+		CoveredDays: 7,
+		PeriodDays:  7,
+		Accounts:    []economics.AccountEconomics{{Account: fixtureAcct, CostUSD: 100, RevenueUSD: 200}},
+	}
+	p7d := page{Title: "Fleet economics", CSRF: "tok", Economics: view7d}
+	var buf7d bytes.Buffer
+	if err := templates.ExecuteTemplate(&buf7d, "economics", p7d); err != nil {
+		t.Fatalf("render economics (7d): %v", err)
+	}
+	if strings.Contains(buf7d.String(), "projected") {
+		t.Fatalf("?period=7d page must not contain \"projected\":\n%s", buf7d.String())
+	}
+}
+
+// usd mirrors server.go's "usd" template func (same rounding, same sign
+// handling) so this test's expected strings are computed the exact way the
+// page itself renders them, without reaching into the unexported FuncMap
+// closure directly.
+func usd(v float64) string {
+	if v < 0 {
+		return fmt.Sprintf("-$%.2f", -v)
+	}
+	return fmt.Sprintf("$%.2f", v)
 }
 
 // TestEconomicsPageHonestUnmetered: a box with a metrics day rollup but no

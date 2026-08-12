@@ -202,6 +202,15 @@ var templates = template.Must(template.New("").Funcs(template.FuncMap{
 	},
 	"sub": func(a, b float64) float64 { return a - b },
 	"mul": func(a, b float64) float64 { return a * b },
+	// project is economics.Project (compute.go), exposed so the headline
+	// tiles' month-to-date figures can carry a "projected for the month"
+	// second line — the spec's "month-to-date with projection" promise. Only
+	// ever called from economics.html's tiles when Period=="mtd" and
+	// CoveredDays>0; the JS twin (economics.html's econ_maths_js define) is
+	// the exact transliteration a knob change re-runs.
+	"project": func(mtd float64, coveredDays, periodDays int) float64 {
+		return economics.Project(mtd, coveredDays, periodDays)
+	},
 	// marginOf is economics.PriceAccount's margin formula
 	// ((revenue-cost)/revenue, 0 when revenue is 0), applied to the
 	// dashboard's period TOTALS rather than one account — the "achieved

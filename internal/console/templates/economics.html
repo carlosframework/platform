@@ -3,7 +3,7 @@
      is already priced under the active scenario (economicsview.go) — the
      ONE inline <script> at the foot only RE-computes in place when an
      operator tweaks a knob, transliterating
-     internal/economics/compute.go's AllocateBox/PriceAccount
+     internal/economics/compute.go's AllocateBox/PriceAccount/Project
      function-for-function (same names, JS-cased) so drift between the two
      is reviewable at a glance. With JS off, every number above stays
      exactly what the server rendered, and the knob drawer's only working
@@ -50,21 +50,33 @@
 {{$cost := add (sumAcctCost .Economics.Accounts) (sumBoxIdle .Economics.Boxes) (overheadUSD .Economics.Scenario .Economics.PeriodDays)}}
 {{$profit := sub $revenue $cost}}
 {{$margin := marginOf $revenue $cost}}
+{{/* $showProjection: the spec's "month-to-date with projection" promise —
+     only meaningful on "mtd" (the other periods are already whole,
+     closed ranges with nothing left to project), and only once at least
+     one day of this month has actually been swept (economics.Project
+     itself returns 0 for CoveredDays<=0, which would render a false,
+     confident-looking "$0.00 for the month" rather than simply omitting
+     the line). The margin tile has no projected line — a ratio doesn't
+     project the way a dollar total does. */}}
+{{$showProjection := and (eq .Economics.Period "mtd") (gt .Economics.CoveredDays 0)}}
 <section class="tiles" aria-label="Headline economics">
   <div class="tile">
     <h2>Would-be revenue</h2>
     <p class="tile-value" id="tile-revenue">{{usd $revenue}}</p>
     <p class="tile-detail">{{.Economics.CoveredDays}}/{{.Economics.PeriodDays}} days metered</p>
+    {{if $showProjection}}<p class="tile-detail" id="tile-revenue-projected">projected {{usd (project $revenue .Economics.CoveredDays .Economics.PeriodDays)}} for the month</p>{{end}}
   </div>
   <div class="tile">
     <h2>Cost</h2>
     <p class="tile-value" id="tile-cost">{{usd $cost}}</p>
     <p class="tile-detail">{{.Economics.CoveredDays}}/{{.Economics.PeriodDays}} days metered</p>
+    {{if $showProjection}}<p class="tile-detail" id="tile-cost-projected">projected {{usd (project $cost .Economics.CoveredDays .Economics.PeriodDays)}} for the month</p>{{end}}
   </div>
   <div class="tile">
     <h2>Profit</h2>
     <p class="tile-value" id="tile-profit">{{usd $profit}}</p>
     <p class="tile-detail">{{.Economics.CoveredDays}}/{{.Economics.PeriodDays}} days metered</p>
+    {{if $showProjection}}<p class="tile-detail" id="tile-profit-projected">projected {{usd (project $profit .Economics.CoveredDays .Economics.PeriodDays)}} for the month</p>{{end}}
   </div>
   <div class="tile">
     <h2>Achieved margin</h2>
@@ -253,6 +265,19 @@
     setText("tile-cost", usd(costTotal));
     setText("tile-profit", usd(profitTotal));
     setText("tile-margin", pctf(marginTotal));
+
+    {{/* The three lines below are wrapped in a Go template (not just
+         JS) "mtd" check, deliberately: setText's own `if (el)` guard would
+         already no-op on a period that never rendered the element, but
+         leaving the literal word live in every period's JS source would
+         defeat the honesty rule (a non-mtd page must not carry the word
+         at all, not merely fail to display it) — see
+         TestEconomicsPageMTDShowsProjection. */}}
+    {{if eq .Economics.Period "mtd"}}
+    setText("tile-revenue-projected", "projected " + usd(project(revenueTotal, payload.coveredDays, payload.periodDays)) + " for the month");
+    setText("tile-cost-projected", "projected " + usd(project(costTotal, payload.coveredDays, payload.periodDays)) + " for the month");
+    setText("tile-profit-projected", "projected " + usd(project(profitTotal, payload.coveredDays, payload.periodDays)) + " for the month");
+    {{end}}
 
     document.querySelectorAll("[data-account]").forEach(function (row) {
       var a = accounts[row.getAttribute("data-account")];
@@ -496,6 +521,15 @@
     return neg ? "-" + s : s;
   }
   function pctf(v) { return Math.round(v * 100) + "%"; }
+  // project is economics.Project (compute.go) transliterated: scale a
+  // month-to-date figure to covered/period days, 0 when nothing has been
+  // covered yet (never a divide-by-zero NaN). recompute() only calls this
+  // on the one period whose tiles carry a second, scaled-up line at all —
+  // see that call site's own template guard.
+  function project(mtd, covered, days) {
+    if (covered <= 0) { return 0; }
+    return mtd * days / covered;
+  }
   function marginMultiple(margin) {
     if (margin < 0 || margin >= 1) { return "—"; }
     return (1 / (1 - margin)).toFixed(1) + "×";
