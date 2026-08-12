@@ -16,9 +16,12 @@
 // picks the failure worth having — a half-failed attach leaves at worst a
 // claim with no record (inert: no route is materialized from a claim, and
 // detach or a retry clears it), never a live route whose host is
-// unclaimed. The record write failing therefore rolls the claim back
-// best-effort and refuses; the reverse order would let two accounts each
-// declare a record for one host and the loser find out from the fleet.
+// unclaimed. A record write that fails ambiguously therefore unwinds both
+// best-effort and refuses, while a record ALREADY at the key (which, being
+// account+app scoped, can only be this app's own) makes the attach
+// idempotent rather than a permanent 500. The reverse write order would let
+// two accounts each declare a record for one host and the loser find out
+// from the fleet.
 //
 // audit + bumpSerial live in here rather than in the doors, so both doors
 // get them, in the right place, for free: strictly after the write they
@@ -63,14 +66,18 @@ type attachResult struct {
 // attachDomain claims host for acct's app and, when the app has no route to
 // alias, declares the static route that becomes its first one. kindFlag and
 // channelFlag may both be "" — the kind is then inferred (alias if there is
-// a route, static otherwise) and the channel is the app's sole shipped one.
+// a route, static otherwise) and the channel is the one the host's own
+// existing route follows, or failing that the app's sole shipped channel.
 func (s *Server) attachDomain(ctx context.Context, acct *Account, app, host, kindFlag, channelFlag, principal string) (attachResult, *doorRefusal) {
+	if ref := s.bucketRefusal(); ref != nil {
+		return attachResult{}, ref
+	}
 	// Policy first: shape and platform space are decided before any write,
 	// so a refused host never reaches a bucket key.
 	if msg := attachHostRefusal(host, s.cfg.AppsDomain); msg != "" {
 		return attachResult{}, &doorRefusal{http.StatusUnprocessableEntity, msg}
 	}
-	route, err := s.readyRouteHost(acct.Sqid, app, host)
+	route, selfChannel, err := s.readyRouteHost(acct.Sqid, app, host)
 	if err != nil {
 		log.Printf("console: attach %s: registry: %v", host, err)
 		return attachResult{}, &doorRefusal{http.StatusInternalServerError,
@@ -96,7 +103,7 @@ func (s *Server) attachDomain(ctx context.Context, acct *Account, app, host, kin
 		return attachResult{}, &doorRefusal{http.StatusUnprocessableEntity,
 			"an app with no running route can only attach a static domain — deploy first, then attach"}
 	}
-	channel, ref := s.attachChannel(ctx, acct.Sqid, app, channelFlag)
+	channel, ref := s.attachChannel(ctx, acct.Sqid, app, channelFlag, selfChannel)
 	if ref != nil {
 		return attachResult{}, ref
 	}
@@ -109,15 +116,38 @@ func (s *Server) attachDomain(ctx context.Context, acct *Account, app, host, kin
 		CreatedAt: claim.CreatedAt, CreatedBy: principal,
 	}
 	if err := provision.CreateRecord(ctx, s.cfg.Releases, rec); err != nil {
-		// The claim landed and the record did not. Take the claim back so
-		// the host stays attachable — best effort, because the bucket that
-		// just refused a write may refuse this one too; a stranded claim is
-		// inert (nothing materializes from a claim alone) and its own owner
-		// can clear it with detach.
-		log.Printf("console: attach %s: record write: %v", host, err)
-		if derr := domainclaim.Delete(ctx, s.cfg.Releases, host); derr != nil {
-			log.Printf("console: attach %s: claim rollback: %v (claim is stranded — detach clears it)", host, derr)
+		// A record already at this key is NOT a failure to undo. The key is
+		// account+app scoped, so a create that lost the race lost it to this
+		// app's own record — a retry after a half-failed attach, or a record
+		// written for a host whose claim had been released. GetRecord
+		// re-reads it and refuses a body that disagrees with its own path,
+		// so a successful read is proof the record describes this app and
+		// account; the attach is then idempotent, the claim this call just
+		// won stays, and the truth reported back is the record's channel,
+		// not the one this call would have written.
+		if errors.Is(err, release.ErrCASConflict) {
+			existing, gerr := provision.GetRecord(ctx, s.cfg.Releases, acct.Sqid, app, host)
+			if gerr == nil {
+				s.audit(acct, app, principal, "domain-attach", host+" (first route, "+existing.Channel+", record already present)")
+				s.bumpSerial(ctx)
+				return attachResult{Claim: claim, FirstRoute: true, Channel: existing.Channel}, nil
+			}
+			// Unreadable: malformed, or a body that lies about its identity.
+			// Not ours to delete and not safe to write over, so the claim
+			// goes back and the member is told what stands in the way — the
+			// fact of a record, and nothing about who wrote it.
+			log.Printf("console: attach %s: existing record unreadable: %v", host, gerr)
+			s.rollbackAttach(ctx, acct.Sqid, app, host, false)
+			return attachResult{}, &doorRefusal{http.StatusUnprocessableEntity,
+				"a route record already exists for this host — detach it or pick another hostname"}
 		}
+		// Anything else is AMBIGUOUS: a timeout or a dropped connection can
+		// come back as an error for a write that landed. Unwind both, in
+		// detach's order (record, then claim), so the failure cannot leave a
+		// record behind a released claim — a route materializing for a host
+		// anyone may now claim.
+		log.Printf("console: attach %s: record write: %v", host, err)
+		s.rollbackAttach(ctx, acct.Sqid, app, host, true)
 		return attachResult{}, &doorRefusal{http.StatusInternalServerError,
 			"could not declare the route for this domain — nothing was attached, try again"}
 	}
@@ -135,6 +165,9 @@ func (s *Server) attachDomain(ctx context.Context, acct *Account, app, host, kin
 // http.NotFound — a detach must not be the probe that confirms a host is
 // claimed, or by whom.
 func (s *Server) detachDomain(ctx context.Context, acct *Account, app, host, principal string) *doorRefusal {
+	if ref := s.bucketRefusal(); ref != nil {
+		return ref
+	}
 	notAttached := &doorRefusal{http.StatusNotFound, "not attached to this app"}
 	// A host that is not even a hostname cannot be a claim key: refuse it
 	// here rather than handing it to a store as a key segment.
@@ -183,25 +216,29 @@ func (s *Server) detachDomain(ctx context.Context, acct *Account, app, host, pri
 // without a registry (and every test that wants the first-route branch) has
 // nothing to alias, and a missing DB must not be reported as a route.
 //
-// attaching is the host being attached, and it is skipped as a candidate:
-// a claim whose route names its own host is a self-alias, which is not a
-// thing the box side can resolve. That case is real — an operator-added
-// custom-domain route (story.carlosframework.com, spec §7) that no claim
-// covers yet — and skipping it lands the attach on the first-route branch,
-// where the declared record describes the row that already exists and
-// #137's adopt-on-match transfers ownership with no box command. That is
-// the backfill, arriving through the member's own door.
-func (s *Server) readyRouteHost(sqid, app, attaching string) (string, error) {
+// attaching is the host being attached. It is never an alias candidate — a
+// claim whose route names its own host is a self-alias, which is not a thing
+// the box side can resolve — and its ready row is instead reported back as
+// selfChannel, the channel that row already follows. That case is real: an
+// operator-added custom-domain route (story.carlosframework.com, spec §7)
+// that no claim covers yet. Skipping it as an alias lands the attach on the
+// first-route branch, where the declared record describes the row that
+// already exists and #137's adopt-on-match transfers ownership with no box
+// command — the backfill, arriving through the member's own door — and
+// carrying its channel forward is what keeps that adoption from being a
+// silent repoint (provision.convergeOwned writes the record's channel onto
+// the row it adopts).
+func (s *Server) readyRouteHost(sqid, app, attaching string) (alias, selfChannel string, err error) {
 	if s.cfg.Registry == "" {
-		return "", nil
+		return "", "", nil
 	}
 	reg, err := openRegistry(s.cfg.Registry)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	routes, err := reg.List() // host order
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	for _, rt := range routes {
 		if rt.App != app || release.RouteAccount(rt) != sqid {
@@ -210,22 +247,45 @@ func (s *Server) readyRouteHost(sqid, app, attaching string) (string, error) {
 		// A platform mint is not a source to alias — aliasing a mint is
 		// self-reference, the same rule firstReadyUpstream carries — and a
 		// route that is not ready has nothing to serve yet.
-		if rt.Platform || rt.Status != "ready" || rt.Host == attaching {
+		if rt.Platform || rt.Status != "ready" {
 			continue
 		}
-		return rt.Host, nil
+		if rt.Host == attaching {
+			selfChannel = rt.Channel
+			continue
+		}
+		if alias == "" {
+			alias = rt.Host
+		}
 	}
-	return "", nil
+	return alias, selfChannel, nil
 }
 
 // attachChannel resolves the channel a first-route record follows: the flag
-// when given, otherwise the app's sole shipped channel. Nothing shipped and
-// several channels are both refusals rather than guesses — a record pointed
-// at the wrong channel serves the wrong build from a domain the member just
+// when given, then the channel the host's own existing route already
+// follows, then the app's sole shipped channel. Nothing shipped and several
+// channels are both refusals rather than guesses — a record pointed at the
+// wrong channel serves the wrong build from a domain the member just
 // published.
-func (s *Server) attachChannel(ctx context.Context, sqid, app, channelFlag string) (string, *doorRefusal) {
+//
+// selfChannel (the backfill case above) takes precedence over the listing
+// for two reasons: the record is about to be adopted onto that live row, so
+// naming any other channel would REPOINT a running route the member did not
+// ask to move, and an app with two channels would otherwise be refused as
+// ambiguous for a domain whose channel was never in question.
+func (s *Server) attachChannel(ctx context.Context, sqid, app, channelFlag, selfChannel string) (string, *doorRefusal) {
+	// Shape only, never existence: a channel a member is about to ship is a
+	// legitimate target, but a malformed one becomes a bucket key segment
+	// and a route pinned to nothing (release.ValidChannel is the same rail
+	// the instance-create door puts on its own channel field).
 	if channelFlag != "" {
+		if !release.ValidChannel(channelFlag) {
+			return "", &doorRefusal{http.StatusUnprocessableEntity, "invalid channel name"}
+		}
 		return channelFlag, nil
+	}
+	if selfChannel != "" && release.ValidChannel(selfChannel) {
+		return selfChannel, nil
 	}
 	prefix := release.ChannelsPrefix(sqid, app)
 	keys, err := s.cfg.Releases.List(ctx, prefix)
@@ -253,6 +313,42 @@ func (s *Server) attachChannel(ctx context.Context, sqid, app, channelFlag strin
 	return "", &doorRefusal{http.StatusUnprocessableEntity,
 		"this app follows several channels (" + strings.Join(names, ", ") +
 			") — say which one this domain serves"}
+}
+
+// bucketRefusal is the "this console cannot answer at all" check both verbs
+// open with: a deployment with no bucket has nowhere to put a claim or a
+// record. Same 503 and the same sentence the instance API's gate uses
+// (apiinstances.go), so one deployment shape produces one answer wherever a
+// member meets it.
+func (s *Server) bucketRefusal() *doorRefusal {
+	if s.cfg.Releases == nil {
+		return &doorRefusal{http.StatusServiceUnavailable,
+			"no deployment bucket on this host — the console is running without one"}
+	}
+	return nil
+}
+
+// rollbackAttach unwinds a half-written first-route attach, best effort:
+// the bucket that just refused a write may refuse these too, and a member
+// waiting on a refusal must not also wait on a retry loop. dropRecord asks
+// for the record to go first — set when the record write's outcome is
+// UNKNOWN (a timeout can report failure for an object that landed), and
+// clear when the record is known to be someone else's business. Delete is
+// idempotent, so removing a record that never landed costs one no-op.
+//
+// A rollback that itself fails leaves a claim with no record: inert (nothing
+// materializes from a claim alone), visible to its own owner in the app's
+// domain list, and clearable with detach. That is the failure this ordering
+// was chosen to have.
+func (s *Server) rollbackAttach(ctx context.Context, sqid, app, host string, dropRecord bool) {
+	if dropRecord {
+		if err := provision.DeleteRecord(ctx, s.cfg.Releases, sqid, app, host); err != nil {
+			log.Printf("console: attach %s: record rollback: %v", host, err)
+		}
+	}
+	if err := domainclaim.Delete(ctx, s.cfg.Releases, host); err != nil {
+		log.Printf("console: attach %s: claim rollback: %v (claim is stranded — detach clears it)", host, err)
+	}
 }
 
 // claimRefusal maps a lost claim create onto the door's answer. The 409 is

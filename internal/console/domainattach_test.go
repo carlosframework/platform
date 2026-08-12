@@ -70,12 +70,24 @@ func attachRegistry(t *testing.T, routes ...registry.Route) string {
 // half-failed attach is reproduced without a broken bucket.
 type opStore struct {
 	release.Store
-	ops     []string
-	failPut string
+	ops []string
+	// failPut names a key whose Put fails before it lands. landThenFail
+	// makes the same key LAND and then report failure — the ambiguous
+	// outcome a timeout produces, and the one a one-sided rollback leaks a
+	// record through.
+	failPut      string
+	landThenFail bool
 }
 
 func (o *opStore) Put(ctx context.Context, key string, body []byte, ifMatch string) (string, error) {
 	if o.failPut != "" && key == o.failPut {
+		if o.landThenFail {
+			o.ops = append(o.ops, "put-then-fail "+key)
+			if _, err := o.Store.Put(ctx, key, body, ifMatch); err != nil {
+				return "", err
+			}
+			return "", errors.New("opStore: timed out after the object landed")
+		}
 		o.ops = append(o.ops, "put-fail "+key)
 		return "", errors.New("opStore: bucket unavailable")
 	}
@@ -105,6 +117,25 @@ func claimAbsent(t *testing.T, fx *consoleFixture, host string) {
 	_, _, err := domainclaim.Get(context.Background(), fx.rel, host)
 	if !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("claim for %s: got %v, want a claim that was never written", host, err)
+	}
+}
+
+// auditedOnce asserts exactly one audit row for the action, naming host —
+// the record a member (and an incident) reads the door's history from.
+func auditedOnce(t *testing.T, fx *consoleFixture, acct *Account, app, action, host string) {
+	t.Helper()
+	events, err := fx.st.Events(acct.ID, app, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := 0
+	for _, e := range events {
+		if e.Action == action && strings.Contains(e.Detail, host) {
+			n++
+		}
+	}
+	if n != 1 {
+		t.Errorf("audit rows for %s %s = %d, want 1 (rows: %+v)", action, host, n, events)
 	}
 }
 
@@ -182,6 +213,52 @@ func TestAttachNeverAliasesAHostToItself(t *testing.T) {
 	}
 }
 
+// TestAttachBackfillTakesChannelFromTheExistingRoute is the spec-owner's
+// ruling: on the self-host backfill the record's channel comes from the row
+// that already serves the host, not from the app's channel listing. Two
+// things turn on it — #137's adoption converges the record's channel onto
+// that live row, so any other value SILENTLY REPOINTS a running operator
+// route, and an app with several channels would otherwise be refused as
+// ambiguous for a domain whose channel was never in question.
+func TestAttachBackfillTakesChannelFromTheExistingRoute(t *testing.T) {
+	fx, acct := attachFixture(t)
+	shipVersion(t, fx, "story", "v1")
+	seedChannel(t, fx, "story", "canary/live", "v1")
+	seedChannel(t, fx, "story", "stable", "v1") // ambiguous, if the listing decided
+	const host = "story.carlosframework.com"
+	fx.srv.cfg.Registry = attachRegistry(t,
+		registry.Route{Host: host, Kind: "static", App: "story",
+			Account: fx.sqid, Channel: "canary/live", Status: "ready"},
+	)
+	res, ref := fx.srv.attachDomain(context.Background(), acct, "story", host, "", "", "paul@keymail.dev")
+	if ref != nil {
+		t.Fatalf("attach: refused %+v, want the backfill to go through on the row's own channel", ref)
+	}
+	if res.Claim.Route != "" || !res.FirstRoute || res.Channel != "canary/live" {
+		t.Errorf("result = %+v, want a first-route attach on canary/live with an empty claim route", res)
+	}
+	rec, err := provision.GetRecord(context.Background(), fx.rel, fx.sqid, "story", host)
+	if err != nil {
+		t.Fatalf("record: %v", err)
+	}
+	if rec.Channel != "canary/live" {
+		t.Errorf("record channel = %q, want canary/live — the channel the live route already follows", rec.Channel)
+	}
+	// An explicit flag still wins: repointing is allowed when it is asked for.
+	const other = "docs.carlosframework.com"
+	fx.srv.cfg.Registry = attachRegistry(t,
+		registry.Route{Host: other, Kind: "static", App: "story",
+			Account: fx.sqid, Channel: "canary/live", Status: "ready"},
+	)
+	res, ref = fx.srv.attachDomain(context.Background(), acct, "story", other, "", "stable", "paul@keymail.dev")
+	if ref != nil {
+		t.Fatalf("attach with -channel stable: refused %+v", ref)
+	}
+	if res.Channel != "stable" {
+		t.Errorf("Channel = %q, want the explicitly named stable", res.Channel)
+	}
+}
+
 func TestAttachFirstRouteWritesClaimThenRecord(t *testing.T) {
 	fx, acct := attachFixture(t)
 	shipVersion(t, fx, "story", "v1")
@@ -222,6 +299,151 @@ func TestAttachFirstRouteWritesClaimThenRecord(t *testing.T) {
 	recPut := ops.opIndex("put " + provision.RecordKey(fx.sqid, "story", host))
 	if claimPut < 0 || recPut < 0 || claimPut > recPut {
 		t.Errorf("write order %v: want the claim put before the record put (claim=%d record=%d)", ops.ops, claimPut, recPut)
+	}
+	// The two things the doors get for free by this living in the core: the
+	// audit row, and the serial bump that makes the fleet converge in
+	// seconds instead of at the hourly floor.
+	auditedOnce(t, fx, acct, "story", "domain-attach", host)
+	if serial := ops.opIndex("put " + release.SerialKey); serial < recPut {
+		t.Errorf("ops %v: want the serial bumped AFTER the writes it announces (serial=%d record=%d)", ops.ops, serial, recPut)
+	}
+}
+
+// TestAttachIdempotentWhenRecordAlreadyExists is the retry after a partial
+// attach (and the claim-released-but-record-kept shape): the record key is
+// account+app scoped, so a create that loses the race there lost it to this
+// app's own record. Refusing would make the host permanently unattachable —
+// the claim would roll back on every retry and detach would 404.
+func TestAttachIdempotentWhenRecordAlreadyExists(t *testing.T) {
+	fx, acct := attachFixture(t)
+	shipVersion(t, fx, "story", "v1")
+	seedChannel(t, fx, "story", "canary/live", "v1")
+	const host = "story.carlosframework.com"
+	// A record left behind by an earlier attach, on a DIFFERENT channel so
+	// the answer proves which one is reported.
+	if err := provision.CreateRecord(context.Background(), fx.rel, provision.Record{
+		Schema: 1, Host: host, App: "story", Account: fx.sqid, Kind: "static", Channel: "stable",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	res, ref := fx.srv.attachDomain(context.Background(), acct, "story", host, "", "", "paul@keymail.dev")
+	if ref != nil {
+		t.Fatalf("attach: refused %+v, want the idempotent success", ref)
+	}
+	if !res.FirstRoute || res.Channel != "stable" {
+		t.Errorf("result = %+v, want FirstRoute with the EXISTING record's channel", res)
+	}
+	if _, _, err := domainclaim.Get(context.Background(), fx.rel, host); err != nil {
+		t.Errorf("claim: %v — the claim this call won must survive the idempotent path", err)
+	}
+	// And the second call is a plain 409: the claim is now held.
+	if _, ref := fx.srv.attachDomain(context.Background(), acct, "story", host, "", "", "paul@keymail.dev"); ref == nil || ref.Status != 409 {
+		t.Errorf("second attach = %+v, want the neutral 409", ref)
+	}
+}
+
+// TestAttachUnreadableExistingRecordRefuses422 is the other half: a record
+// at the key that cannot be read as this app's (malformed, or a body that
+// disagrees with its own path) is not ours to overwrite or delete.
+func TestAttachUnreadableExistingRecordRefuses422(t *testing.T) {
+	fx, acct := attachFixture(t)
+	shipVersion(t, fx, "story", "v1")
+	seedChannel(t, fx, "story", "canary/live", "v1")
+	const host = "story.carlosframework.com"
+	if _, err := fx.rel.Put(context.Background(),
+		provision.RecordKey(fx.sqid, "story", host), []byte("{not json"), ""); err != nil {
+		t.Fatal(err)
+	}
+	_, ref := fx.srv.attachDomain(context.Background(), acct, "story", host, "", "", "paul@keymail.dev")
+	if ref == nil || ref.Status != 422 {
+		t.Fatalf("refusal = %+v, want 422 for an unreadable record at the key", ref)
+	}
+	if strings.Contains(ref.Msg, fx.sqid) {
+		t.Errorf("msg %q leaks identity — the member learns a record exists, nothing more", ref.Msg)
+	}
+	claimAbsent(t, fx, host)
+}
+
+// TestAttachAmbiguousRecordFailureUnwindsBoth: a write that LANDS and then
+// reports failure (a timeout) must not leave the record behind the claim it
+// rolls back — that record would materialize a route for a host anyone may
+// now claim.
+func TestAttachAmbiguousRecordFailureUnwindsBoth(t *testing.T) {
+	fx, acct := attachFixture(t)
+	shipVersion(t, fx, "story", "v1")
+	seedChannel(t, fx, "story", "canary/live", "v1")
+	const host = "story.carlosframework.com"
+	ops := &opStore{Store: fx.rel, failPut: provision.RecordKey(fx.sqid, "story", host), landThenFail: true}
+	fx.srv.cfg.Releases = ops
+
+	_, ref := fx.srv.attachDomain(context.Background(), acct, "story", host, "", "", "paul@keymail.dev")
+	if ref == nil || ref.Status != 500 {
+		t.Fatalf("refusal = %+v, want 500 for an ambiguous record write", ref)
+	}
+	claimAbsent(t, fx, host)
+	if _, err := provision.GetRecord(context.Background(), fx.rel, fx.sqid, "story", host); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("record after the rollback: %v, want it gone — a record outliving its claim is the leak", err)
+	}
+	recDel := ops.opIndex("delete " + provision.RecordKey(fx.sqid, "story", host))
+	claimDel := ops.opIndex("delete " + domainclaim.Key(host))
+	if recDel < 0 || claimDel < 0 || recDel > claimDel {
+		t.Errorf("ops %v: want the record dropped before the claim (record=%d claim=%d)", ops.ops, recDel, claimDel)
+	}
+}
+
+// TestAttachClaimWriteFailureIs500 pins the non-CAS fallback: only a lost
+// race is "host unavailable".
+func TestAttachClaimWriteFailureIs500(t *testing.T) {
+	fx, acct := attachFixture(t)
+	shipVersion(t, fx, "story", "v1")
+	seedChannel(t, fx, "story", "canary/live", "v1")
+	const host = "story.carlosframework.com"
+	fx.srv.cfg.Releases = &opStore{Store: fx.rel, failPut: domainclaim.Key(host)}
+
+	_, ref := fx.srv.attachDomain(context.Background(), acct, "story", host, "", "", "paul@keymail.dev")
+	if ref == nil || ref.Status != 500 {
+		t.Fatalf("refusal = %+v, want 500 for a claim write that failed for reasons other than a lost race", ref)
+	}
+	if ref.Msg == "host unavailable" {
+		t.Error("a broken bucket must not read as a taken host")
+	}
+	claimAbsent(t, fx, host)
+}
+
+func TestAttachWithNothingShippedRefused(t *testing.T) {
+	fx, acct := attachFixture(t)
+	const host = "story.carlosframework.com"
+	_, ref := fx.srv.attachDomain(context.Background(), acct, "story", host, "", "", "paul@keymail.dev")
+	if ref == nil || ref.Status != 422 || ref.Msg != "nothing shipped yet — carlos ship first" {
+		t.Fatalf("refusal = %+v, want 422 \"nothing shipped yet — carlos ship first\"", ref)
+	}
+	claimAbsent(t, fx, host)
+}
+
+func TestAttachInvalidChannelFlagRefused(t *testing.T) {
+	fx, acct := attachFixture(t)
+	shipVersion(t, fx, "story", "v1")
+	seedChannel(t, fx, "story", "canary/live", "v1")
+	const host = "story.carlosframework.com"
+	for _, bad := range []string{"../escape", "a/b/c", "canary live"} {
+		_, ref := fx.srv.attachDomain(context.Background(), acct, "story", host, "", bad, "paul@keymail.dev")
+		if ref == nil || ref.Status != 422 {
+			t.Fatalf("channel %q: refusal = %+v, want 422", bad, ref)
+		}
+		claimAbsent(t, fx, host)
+	}
+}
+
+// TestAttachWithoutBucketIs503: a console with no deployment bucket has
+// nowhere to put a claim, and says so rather than panicking on a nil store.
+func TestAttachWithoutBucketIs503(t *testing.T) {
+	fx, acct := attachFixture(t)
+	fx.srv.cfg.Releases = nil
+	if _, ref := fx.srv.attachDomain(context.Background(), acct, "story", "story.carlosframework.com", "", "", "paul@keymail.dev"); ref == nil || ref.Status != 503 {
+		t.Errorf("attach refusal = %+v, want 503", ref)
+	}
+	if ref := fx.srv.detachDomain(context.Background(), acct, "story", "story.carlosframework.com", "paul@keymail.dev"); ref == nil || ref.Status != 503 {
+		t.Errorf("detach refusal = %+v, want 503", ref)
 	}
 }
 
@@ -359,6 +581,35 @@ func TestDetachFirstRouteDeletesRecordThenClaim(t *testing.T) {
 	claimDel := ops.opIndex("delete " + domainclaim.Key(host))
 	if recDel < 0 || claimDel < 0 || recDel > claimDel {
 		t.Errorf("ops %v: want the record deleted before the claim (record=%d claim=%d)", ops.ops, recDel, claimDel)
+	}
+	auditedOnce(t, fx, acct, "story", "domain-detach", host)
+	if serial := ops.opIndex("put " + release.SerialKey); serial < claimDel {
+		t.Errorf("ops %v: want the serial bumped after the deletes it announces (serial=%d claim=%d)", ops.ops, serial, claimDel)
+	}
+}
+
+// TestDetachAliasLeavesRecordsAlone: an alias claim (Route set) never had a
+// record of its own, and detaching it must not delete at that key — the app
+// may hold a record there for a route this claim only pointed at.
+func TestDetachAliasLeavesRecordsAlone(t *testing.T) {
+	fx, acct := attachFixture(t)
+	const host = "echo.example.com"
+	fx.srv.cfg.Registry = attachRegistry(t,
+		registry.Route{Host: "story." + fx.sqid + ".oncarlos.com", Kind: "static", App: "story",
+			Account: fx.sqid, Channel: "canary/live", Status: "ready"},
+	)
+	res, ref := fx.srv.attachDomain(context.Background(), acct, "story", host, "", "", "paul@keymail.dev")
+	if ref != nil || res.Claim.Route == "" {
+		t.Fatalf("attach: %+v / %+v, want an alias claim", res, ref)
+	}
+	ops := &opStore{Store: fx.rel}
+	fx.srv.cfg.Releases = ops
+	if ref := fx.srv.detachDomain(context.Background(), acct, "story", host, "paul@keymail.dev"); ref != nil {
+		t.Fatalf("detach: refused %+v", ref)
+	}
+	claimAbsent(t, fx, host)
+	if i := ops.opIndex("delete " + provision.RecordKey(fx.sqid, "story", host)); i >= 0 {
+		t.Errorf("ops %v: an alias detach deleted a record key it never wrote", ops.ops)
 	}
 }
 
