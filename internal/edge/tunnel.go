@@ -10,11 +10,14 @@ package edge
 
 import (
 	"context"
+	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/hex"
 	"fmt"
 	"log"
 	"net"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -45,18 +48,49 @@ const (
 	// notices its conn die and re-dials (seconds — the bound Task 10 asserts).
 	tunnelPingEvery   = 15 * time.Second
 	tunnelPingTimeout = 10 * time.Second
+	// Fleet (dynamic) channels ping tighter (fleets-console spec D7): a
+	// customer fleet's failover is "requests fall back to a surviving box once
+	// the dead channel is reaped", so the reap bound IS the user-visible
+	// outage window — ≤10s (one 5s sleep + one 5s deadline) instead of the
+	// static channels' ~25s. Static platform channels (tito hq) keep the wider
+	// cadence: their routes have no fallback box, so a tighter ping only adds
+	// churn risk for no availability gain.
+	fleetPingEvery   = 5 * time.Second
+	fleetPingTimeout = 5 * time.Second
 )
+
+// pingCadence picks a channel's liveness cadence from which credential source
+// admitted it. Split out from pingLoop so the choice is testable without
+// waiting on wall-clock pings.
+func pingCadence(dynamic bool) (every, timeout time.Duration) {
+	if dynamic {
+		return fleetPingEvery, fleetPingTimeout
+	}
+	return tunnelPingEvery, tunnelPingTimeout
+}
 
 type tunnelConn struct {
 	cc  *http2.ClientConn
 	raw net.Conn
+	// dynamic records that this conn authenticated against the registry-backed
+	// (fleet) credential source rather than the static env map — the one fact
+	// ServeHTTP knows and pingLoop needs for pingCadence.
+	dynamic bool
 }
 
 type TunnelHub struct {
 	host    string            // reserved hostname this hub answers on
-	clients map[string]string // channel name -> bearer token
+	clients map[string]string // channel name -> bearer token (static env config, plaintext)
 	mu      sync.Mutex
 	conns   map[string]*tunnelConn
+	// dynamicAuth is the second, registry-backed credential source: channel
+	// "<fleet>/<label>" -> sha256 hex of its bearer token. Guarded by mu
+	// alongside conns since SetDynamicAuth's rotation path (below) touches
+	// both. Static clients keep authenticating by plaintext compare,
+	// unchanged; this is consulted only when a name misses h.clients, which
+	// is always true for a dynamic name — ValidTunnelName-checked static
+	// names never contain "/".
+	dynamicAuth map[string]string
 }
 
 func NewTunnelHub(host string, clients map[string]string) *TunnelHub {
@@ -103,7 +137,27 @@ func (h *TunnelHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// An empty configured token never authenticates anything: parseTunnelClients
 	// rejects one, and a hub built some other way must not turn a blank config
 	// value into a channel that answers to "Authorization: Bearer ".
-	if name == "" || !ok || want == "" || !hasBearer || subtle.ConstantTimeCompare([]byte(token), []byte(want)) != 1 {
+	authOK := name != "" && ok && want != "" && hasBearer &&
+		subtle.ConstantTimeCompare([]byte(token), []byte(want)) == 1
+	// Second credential source: a name that misses the static map (every
+	// "<fleet>/<label>" dynamic channel does, since ValidTunnelName-checked
+	// static names never contain "/") falls through to the registry-backed
+	// set SetDynamicAuth maintains. The presented token is never compared in
+	// the clear here — only its sha256 hex is, against the stored hash — so
+	// a leaked auth log or memory dump of this table never yields a usable
+	// bearer token. Folded into the SAME authOK the static path feeds, so
+	// there is exactly one 401 below regardless of which source (or neither)
+	// missed; a caller cannot distinguish "wrong static token" from "unknown
+	// dynamic channel" from "wrong dynamic token" by response shape.
+	// viaDynamic is that branch's other output: which source admitted this
+	// conn decides its ping cadence (pingCadence), and this is the only place
+	// that fact is known.
+	viaDynamic := false
+	if !authOK && name != "" && hasBearer {
+		_, viaDynamic = h.VerifyDynamic(name, token)
+		authOK = viaDynamic
+	}
+	if !authOK {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
@@ -156,19 +210,23 @@ func (h *TunnelHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if old := h.conns[name]; old != nil {
 		old.raw.Close() // a re-register replaces the previous channel
 	}
-	h.conns[name] = &tunnelConn{cc: cc, raw: conn}
+	h.conns[name] = &tunnelConn{cc: cc, raw: conn, dynamic: viaDynamic}
 	h.mu.Unlock()
 	log.Printf("edge: tunnel %s: connected from %s", name, conn.RemoteAddr())
-	go h.pingLoop(name, cc, conn)
+	go h.pingLoop(name, cc, conn, viaDynamic)
 }
 
 // pingLoop is the edge-side liveness check: a dead ping closes the raw conn
 // and unregisters the channel, so requests fail fast to 502 instead of
 // hanging on a black-holed TCP session (the venue-Wi-Fi failure mode).
-func (h *TunnelHub) pingLoop(name string, cc *http2.ClientConn, raw net.Conn) {
+// dynamic carries the credential source through from ServeHTTP: fleet
+// channels reap on a tighter bound because that bound is their failover
+// window (see pingCadence).
+func (h *TunnelHub) pingLoop(name string, cc *http2.ClientConn, raw net.Conn, dynamic bool) {
+	every, timeout := pingCadence(dynamic)
 	for {
-		time.Sleep(tunnelPingEvery)
-		ctx, cancel := context.WithTimeout(context.Background(), tunnelPingTimeout)
+		time.Sleep(every)
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
 		err := cc.Ping(ctx)
 		cancel()
 		if err != nil {
@@ -188,6 +246,105 @@ func (h *TunnelHub) pingLoop(name string, cc *http2.ClientConn, raw net.Conn) {
 	}
 }
 
+// VerifyDynamic reports whether (name, token) authenticates as a dynamic
+// (registry-backed fleet) channel, and which fleet owns it. It is the single
+// answer to that question: ServeHTTP's dynamic branch is one caller, and
+// surfaces with no ResponseWriter to 401 with are the others.
+//
+// The "/" requirement is a gate, not a parse convenience: static channel names
+// are ValidTunnelName-checked and never contain "/", so refusing slash-less
+// names here means a static client's plaintext token can never be admitted by
+// this path, whatever h.clients (or a hand-built dynamicAuth) holds. An empty
+// fleet segment ("/box-a") is refused for the same reason: it would otherwise
+// authenticate into fleet "", a name no real fleet has, and every ownership
+// check downstream compares against the fleet this returns.
+//
+// The presented token is never compared in the clear — only its sha256 hex is,
+// against the stored hash — so a leaked dump of this table yields no usable
+// bearer token, and the compare is constant-time so a wrong token leaks no
+// prefix information by timing.
+func (h *TunnelHub) VerifyDynamic(name, token string) (fleet string, ok bool) {
+	fleet, _, hasSlash := strings.Cut(name, "/")
+	if !hasSlash || fleet == "" {
+		return "", false
+	}
+	h.mu.Lock()
+	wantHash, known := h.dynamicAuth[name]
+	h.mu.Unlock()
+	if !known || wantHash == "" {
+		return "", false
+	}
+	sum := sha256.Sum256([]byte(token))
+	gotHash := hex.EncodeToString(sum[:])
+	if subtle.ConstantTimeCompare([]byte(gotHash), []byte(wantHash)) != 1 {
+		return "", false
+	}
+	return fleet, true
+}
+
+// SetDynamicAuth replaces the entire registry-backed credential set —
+// channel "<fleet>/<label>" -> sha256 hex of its bearer token — with auth.
+// The whole-map REPLACE (not an incremental merge) is what makes a NEW dial
+// with a stale token get refused the instant this returns, for both
+// rotation and detach: the next ServeHTTP call either hashes the presented
+// token against a DIFFERENT stored hash (rotation: the name is still
+// present, just under a new hash) or misses the map entirely (detach: the
+// name is gone). Either way, a new dial with the old token fails now.
+//
+// ROTATE and DETACH are deliberately asymmetric on an ALREADY-LIVE session,
+// and that asymmetry is load-bearing, not an oversight:
+//
+//   - Detach: the name vanishes from auth entirely, so it is in the OLD set
+//     but missing from the new one — the loop below calls CloseChannel on
+//     it, force-closing any live conn right now. Detach is the hard
+//     revocation path; a box taken out of the fleet must not keep a
+//     channel open on its old credential for even one more request.
+//   - Rotate: the name STAYS present in auth, just under a new hash — the
+//     loop below sees it as still-authorized (present in both old and new)
+//     and does NOT close it. An already-established h2 session therefore
+//     keeps carrying traffic on its OLD token's connection until the
+//     legitimate box notices (its own ping/reconnect cycle) and re-dials
+//     with the NEW token — not until this call returns. This is
+//     deliberate: closing on every rotation would take the box's channel
+//     down for the gap between the registry write and the box learning its
+//     new token, and rotation (unlike detach) is not "this box must be cut
+//     off now" — it is "this box's credential changed." A caller that wants
+//     rotation to also force an immediate reconnect must close explicitly
+//     (CloseChannel) rather than relying on SetDynamicAuth to do it.
+func (h *TunnelHub) SetDynamicAuth(auth map[string]string) {
+	h.mu.Lock()
+	old := h.dynamicAuth
+	h.dynamicAuth = auth
+	h.mu.Unlock()
+	for name := range old {
+		if _, stillAuthorized := auth[name]; !stillAuthorized {
+			h.CloseChannel(name)
+		}
+	}
+}
+
+// CloseChannel force-closes and unregisters name's live conn, if any — the
+// detach/rotate path (SetDynamicAuth above), also usable directly. Mirrors
+// pingLoop's delete-if-still-live guard: the raw conn is closed OUTSIDE the
+// lock (Close can block briefly on the wire), then a second lock re-checks
+// that this exact conn is STILL the one registered before deleting it — a
+// re-register that has already replaced the entry in between must not have
+// ITS fresh conn deleted out from under it.
+func (h *TunnelHub) CloseChannel(name string) {
+	h.mu.Lock()
+	cur := h.conns[name]
+	h.mu.Unlock()
+	if cur == nil {
+		return
+	}
+	cur.raw.Close()
+	h.mu.Lock()
+	if c := h.conns[name]; c != nil && c.raw == cur.raw {
+		delete(h.conns, name)
+	}
+	h.mu.Unlock()
+}
+
 func (h *TunnelHub) conn(name string) *http2.ClientConn {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -205,6 +362,26 @@ func (h *TunnelHub) State(name string) string {
 		return "connected"
 	}
 	return ""
+}
+
+// ConnectedOfFleet returns every currently-connected channel name belonging
+// to fleet — the "<fleet>/<label>" names whose prefix matches — sorted. This
+// is what makes the edge's fleet-route fallback (edge.go's fleetProxy)
+// deterministic: "any connected box of this fleet" always picks the same one
+// for a given live set, first entry, rather than whatever order Go's map
+// iteration happens to produce.
+func (h *TunnelHub) ConnectedOfFleet(fleet string) []string {
+	prefix := fleet + "/"
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	var out []string
+	for name := range h.conns {
+		if strings.HasPrefix(name, prefix) {
+			out = append(out, name)
+		}
+	}
+	slices.Sort(out)
+	return out
 }
 
 type roundTripperFunc func(*http.Request) (*http.Response, error)

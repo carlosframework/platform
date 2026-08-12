@@ -260,6 +260,47 @@ func TestReconcileScope(t *testing.T) {
 	mustGet(t, reg, "shared.go.tito.io")
 }
 
+// 2b. Fleet placement rides the same Region filter, string-equal, unchanged.
+//
+// TestReconcileFleetRegionMatchesByStringEquality pins the customer-fleets
+// plan's Task 5 Step 1: a record placed on a fleet (Region: "fleet/pi") is
+// adopted by a reconcile pass configured for that exact fleet region, and
+// left alone by a pass configured for a different (platform) region —
+// reconcile.go:125's `rec.Region != cfg.Region` is plain string equality,
+// so "fleet/pi" needs no new grammar to be recognized: it's simply another
+// opaque region string, exactly like "ie" or "us" already are. Exercises
+// the real Reconcile entry point (not a reimplementation of the filter) so
+// a future refactor of the scope check can't silently narrow it.
+func TestReconcileFleetRegionMatchesByStringEquality(t *testing.T) {
+	s, sqid := setup(t)
+	rec := Record{Schema: 1, Host: "acme.go.tito.io", Slug: "acme", App: "tito",
+		Account: sqid, Pool: "tito", Region: "fleet/pi", Channel: "stable", CreatedAt: time.Now()}
+	if err := CreateRecord(ctx, s, rec); err != nil {
+		t.Fatal(err)
+	}
+	reg := regWith(t)
+
+	// A pass configured for a platform region must not adopt a fleet-placed
+	// record — "eu" != "fleet/pi", same as any other region mismatch.
+	if err := Reconcile(ctx, s, reg, ReconcileConfig{Region: "eu", Pools: []string{"tito"}, DataDir: "/data"}); err != nil {
+		t.Fatal(err)
+	}
+	if rt, err := reg.Get("acme.go.tito.io"); err != nil || rt != nil {
+		t.Errorf("minted for the wrong region (eu != fleet/pi): %+v %v", rt, err)
+	}
+
+	// The fleet's own box — configured with the exact "fleet/pi" region —
+	// adopts it with zero code change: the same Region == cfg.Region check
+	// every platform region already uses.
+	if err := Reconcile(ctx, s, reg, ReconcileConfig{Region: "fleet/pi", Pools: []string{"tito"}, DataDir: "/data"}); err != nil {
+		t.Fatal(err)
+	}
+	got := mustGet(t, reg, "acme.go.tito.io")
+	if got.Region != "fleet/pi" {
+		t.Errorf("adopted route Region = %q, want fleet/pi", got.Region)
+	}
+}
+
 // 3. Idempotent.
 func TestReconcileIdempotent(t *testing.T) {
 	s, sqid := setup(t)

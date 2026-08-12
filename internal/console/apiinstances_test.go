@@ -11,18 +11,26 @@ package console
 // AFTER the gate so a 429 can never confirm what a 404 hides.
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"slices"
+	"sort"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/carlosframework/platform/internal/activator"
+	"github.com/carlosframework/platform/internal/metrics"
 	"github.com/carlosframework/platform/internal/provision"
+	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/status"
 )
@@ -353,6 +361,154 @@ func TestAPIInstanceCreateRefusalOrder(t *testing.T) {
 	}
 }
 
+// TestAPIInstanceCreateInheritsFleetPlacement: a fleet-placed app's
+// instances inherit the app's placement (customer-fleets plan, spec's "one
+// flag on the app, all its instances follow") — the request body's region
+// is ignored entirely, and even a region the manifest's allow-list would
+// otherwise refuse succeeds, because it is never consulted once the app is
+// placed.
+//
+// A route must already exist for "titogo" before place is called:
+// appPlacement (fleets.go) derives an app's placement from its ALREADY
+// STAMPED routes, so an app placed before it has any route/instance at all
+// has nothing yet to derive from — a known limitation of the routes-derived
+// approach, not exercised by this test (see fleets.go's appPlacement doc
+// comment). Seeding one here is the realistic shape: an app already
+// running (e.g. via `carlos add`) before being placed onto a fleet.
+func TestAPIInstanceCreateInheritsFleetPlacement(t *testing.T) {
+	fx, token := instanceFixture(t, "code-inst-placed")
+	enableInstances(t, fx, "titogo", titoManifest()) // Regions: []string{"ie"}
+
+	reg, err := registry.Open(fx.regPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.Upsert(registry.Route{Host: "www.go.tito.io", Kind: "instance", App: "titogo", Account: "bab"}); err != nil {
+		t.Fatal(err)
+	}
+
+	if status, body := postJSON(t, fx.ts.URL+"/api/cli/fleets/bab/new",
+		map[string]string{"name": "pi", "bucket": "pi-fleet-data"}, token); status != http.StatusOK {
+		t.Fatalf("create fleet = %d %v, want 200", status, body)
+	}
+	if status, body := postJSON(t, fx.ts.URL+"/api/cli/apps/bab/titogo/place",
+		map[string]string{"target": "fleet/pi"}, token); status != http.StatusOK {
+		t.Fatalf("place = %d %v, want 200", status, body)
+	}
+
+	u := instancesURL(fx, "bab", "titogo")
+	// "us" is outside titoManifest's ["ie"] allow-list — refused on an
+	// unplaced app (TestAPIInstanceCreateUnplacedHonorsBodyRegion below),
+	// but accepted (and overridden) here.
+	status, _, out := rawReq(t, http.MethodPost, u, token, `{"host":"acme.go.tito.io","region":"us"}`)
+	if status != http.StatusCreated {
+		t.Fatalf("create on a placed app = %d %s, want 201", status, out)
+	}
+	var rec provision.Record
+	if err := json.Unmarshal([]byte(out), &rec); err != nil {
+		t.Fatalf("create body %s: %v", out, err)
+	}
+	if rec.Region != "fleet/pi" {
+		t.Fatalf("record Region = %q, want the inherited fleet/pi (body region ignored)", rec.Region)
+	}
+
+	// The stored record agrees.
+	stored, err := provision.GetRecord(context.Background(), fx.rel, "bab", "titogo", "acme.go.tito.io")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.Region != "fleet/pi" {
+		t.Fatalf("stored record Region = %q, want fleet/pi", stored.Region)
+	}
+}
+
+// TestAPIInstanceCreateInheritsRouteLessPlacedApp is the fix for the
+// limitation TestAPIInstanceCreateInheritsFleetPlacement's doc comment used
+// to describe: an app placed at CREATE TIME (`carlos apps create -place
+// fleet/<f>`, 2026-08-06 ruling) has ZERO routes at the instant of
+// placement — nothing for the old route-derived appPlacement to find — yet
+// its first instance must still inherit the target, because the store's
+// placement column (not routes) is now the source of truth. Unlike
+// TestAPIInstanceCreateInheritsFleetPlacement, no route is ever seeded here.
+func TestAPIInstanceCreateInheritsRouteLessPlacedApp(t *testing.T) {
+	fx := newConsoleFixture(t)
+	token := cliToken(t, fx, "paul@keymail.dev", "code-inst-routeless-placed")
+
+	if status, body := postJSON(t, fx.ts.URL+"/api/cli/fleets/"+fx.sqid+"/new",
+		map[string]string{"name": "pi", "bucket": "pi-fleet-data"}, token); status != http.StatusOK {
+		t.Fatalf("create fleet = %d %v, want 200", status, body)
+	}
+	// The app itself is created THROUGH the API, carrying place in the same
+	// call — the exact CLI surface this test exists for, and the only way an
+	// app can reach instance-create with a placement and genuinely zero
+	// routes (a pre-seeded fixture app would not prove the store path).
+	if status, body := postJSON(t, fx.ts.URL+"/api/cli/apps/"+fx.sqid+"/new",
+		map[string]string{"name": "titogo", "place": "fleet/pi"}, token); status != http.StatusOK {
+		t.Fatalf("create app with place = %d %v, want 200", status, body)
+	}
+	enableInstances(t, fx, "titogo", titoManifest()) // Regions: []string{"ie"}
+
+	// Sanity: genuinely zero routes for this app — the case route-derivation
+	// alone cannot answer.
+	reg, err := registry.Open(fx.regPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	routes, err := reg.List()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, rt := range routes {
+		if rt.Account == fx.sqid && rt.App == "titogo" {
+			t.Fatalf("titogo already has a route (%s) — this test needs zero to prove the store path", rt.Host)
+		}
+	}
+
+	u := instancesURL(fx, fx.sqid, "titogo")
+	// "us" is outside titoManifest's ["ie"] allow-list — accepted (and
+	// overridden) here only because the store's placement inherits.
+	status, _, out := rawReq(t, http.MethodPost, u, token, `{"host":"acme.go.tito.io","region":"us"}`)
+	if status != http.StatusCreated {
+		t.Fatalf("create on a route-less placed app = %d %s, want 201", status, out)
+	}
+	var rec provision.Record
+	if err := json.Unmarshal([]byte(out), &rec); err != nil {
+		t.Fatalf("create body %s: %v", out, err)
+	}
+	if rec.Region != "fleet/pi" {
+		t.Fatalf("record Region = %q, want the inherited fleet/pi (body region ignored)", rec.Region)
+	}
+}
+
+// TestAPIInstanceCreateUnplacedHonorsBodyRegion is the regression guard for
+// the inheritance check above: without a placement, the existing contract
+// is unchanged — the body's region is validated against the manifest's
+// allow-list and stored exactly as before.
+func TestAPIInstanceCreateUnplacedHonorsBodyRegion(t *testing.T) {
+	fx, token := instanceFixture(t, "code-inst-unplaced")
+	enableInstances(t, fx, "titogo", titoManifest())
+	u := instancesURL(fx, "bab", "titogo")
+
+	status, _, out := rawReq(t, http.MethodPost, u, token, `{"host":"acme.go.tito.io","region":"ie"}`)
+	if status != http.StatusCreated {
+		t.Fatalf("create = %d %s, want 201", status, out)
+	}
+	var rec provision.Record
+	if err := json.Unmarshal([]byte(out), &rec); err != nil {
+		t.Fatal(err)
+	}
+	if rec.Region != "ie" {
+		t.Fatalf("Region = %q, want the body's ie (no placement in play)", rec.Region)
+	}
+
+	// A region outside the manifest's allow-list is still refused, exactly
+	// as it was before placement inheritance existed.
+	status, _, out = rawReq(t, http.MethodPost, u, token, `{"host":"beta.go.tito.io","region":"us"}`)
+	if status != http.StatusBadRequest {
+		t.Fatalf("create outside the allow-list on an unplaced app = %d %s, want 400", status, out)
+	}
+}
+
 // TestAPIInstanceCreateEmptyRegionAllowList: an empty allow-list means any
 // shape-valid region, per §3.1 — including the unconstrained empty one.
 func TestAPIInstanceCreateEmptyRegionAllowList(t *testing.T) {
@@ -511,6 +667,224 @@ func TestAPIInstanceListStagedVersion(t *testing.T) {
 	}
 	if got["gamma.go.tito.io"] != "" {
 		t.Errorf("gamma staged_version = %q, want empty — its only reporting box is stale and must not be joined", got["gamma.go.tito.io"])
+	}
+}
+
+// TestAPIInstanceListHealthAndFilters (Task 9): the list door grows the same
+// controls the Running tab has — a health word per record, a substring
+// filter, a health filter, and an opaque cursor — computed server-side so the
+// CLI, the API and the page can never disagree about an instance's state. The
+// growth is ADDITIVE: a client that knows only `instances` + `truncated`
+// still parses this body, every pre-existing field byte-identical, and a
+// request carrying none of the new params still returns every record it did
+// before.
+func TestAPIInstanceListHealthAndFilters(t *testing.T) {
+	fx, token := instanceFixture(t, "code-inst-health")
+	enableInstances(t, fx, "titogo", titoManifest())
+	u := instancesURL(fx, "bab", "titogo")
+	// "a" and "ab" share a prefix so q=a proves a SUBSTRING match rather than
+	// an accidental equality, and "b" proves it excludes.
+	for _, h := range []string{"a.go.tito.io", "ab.go.tito.io", "b.go.tito.io", "run.go.tito.io"} {
+		if code, _, out := rawReq(t, http.MethodPost, u, token,
+			fmt.Sprintf(`{"host":%q,"region":"ie"}`, h)); code != http.StatusCreated {
+			t.Fatalf("create %s = %d %s", h, code, out)
+		}
+	}
+	// a's record has been materialized into a route: ready, instance-kind,
+	// not hibernating, no stamped unit and not provisioned — nothing the
+	// sweep was ever told how to sample, so its silence is honest ignorance
+	// ("No readings"), not an outage.
+	fx.addRoute(t, registry.Route{Host: "a.go.tito.io", Kind: "instance", Status: "ready",
+		App: "titogo", Account: fx.sqid, Channel: "stable"})
+	// ab has no registry row at all: still provisioning, "Setting up".
+	//
+	// b's host carries a route stamped to ANOTHER account and app, with a
+	// bespoke unit that IS reporting in the sweep below. That row is not this
+	// record's route — the box's reconcile pass refuses to converge it too —
+	// so b must read "Setting up", and the neighbour's unit must never enter
+	// the metrics allowlist. If the tenant check were dropped, b would read
+	// "Running" off someone else's process.
+	fx.addRoute(t, registry.Route{Host: "b.go.tito.io", Kind: "instance", Status: "ready",
+		App: "neighbour", Account: "zzz", Unit: "neighbour-canary@b.service"})
+	// run is the live case: provisioned, and its carlos-app@ unit is in a
+	// fresh sweep — "Running", which is what proves the sweep join is wired
+	// rather than every word coming from the registry alone.
+	fx.addRoute(t, registry.Route{Host: "run.go.tito.io", Kind: "instance", Status: "ready",
+		App: "titogo", Account: fx.sqid, Channel: "stable", Provisioned: true})
+	at := time.Now().UTC().Add(-time.Minute)
+	if err := metrics.WriteRaw(context.Background(), fx.rel, metrics.RawChunk{
+		V: 1, Box: "box-health", Hour: metrics.HourOf(at),
+		Samples: []metrics.Sample{{At: at, Units: map[string]metrics.UnitSample{
+			activator.UnitName("run.go.tito.io"): {},
+			"neighbour-canary@b.service":         {},
+		}}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	type listBody struct {
+		Instances []struct {
+			Host          string `json:"host"`
+			Health        string `json:"health"`
+			StagedVersion string `json:"staged_version"`
+		} `json:"instances"`
+		Truncated  bool           `json:"truncated"`
+		Total      int            `json:"total"`
+		Counts     map[string]int `json:"counts"`
+		NextCursor string         `json:"next_cursor"`
+	}
+	get := func(t *testing.T, query string) (listBody, string) {
+		t.Helper()
+		code, _, out := rawReq(t, http.MethodGet, u+query, token, "")
+		if code != http.StatusOK {
+			t.Fatalf("list%s = %d %s, want 200", query, code, out)
+		}
+		var body listBody
+		if err := json.Unmarshal([]byte(out), &body); err != nil {
+			t.Fatalf("list%s body %s: %v", query, out, err)
+		}
+		return body, out
+	}
+	hostsOf := func(b listBody) []string {
+		var out []string
+		for _, r := range b.Instances {
+			out = append(out, r.Host)
+		}
+		return out
+	}
+
+	order := []string{"a.go.tito.io", "ab.go.tito.io", "b.go.tito.io", "run.go.tito.io"}
+	wantCounts := map[string]int{"No readings": 1, "Setting up": 2, "Running": 1}
+
+	// 1) No params: every record, each carrying its health word, plus the
+	//    whole-app totals the header states.
+	all, _ := get(t, "")
+	if got := hostsOf(all); !slices.Equal(got, order) {
+		t.Fatalf("unfiltered list = %v, want all four in host order", got)
+	}
+	wantHealth := map[string]string{
+		"a.go.tito.io":   "No readings",
+		"ab.go.tito.io":  "Setting up",
+		"b.go.tito.io":   "Setting up", // a neighbour's route answers for nobody
+		"run.go.tito.io": "Running",
+	}
+	for _, r := range all.Instances {
+		if r.Health != wantHealth[r.Host] {
+			t.Errorf("%s health = %q, want %q", r.Host, r.Health, wantHealth[r.Host])
+		}
+	}
+	if all.Total != 4 {
+		t.Errorf("total = %d, want 4", all.Total)
+	}
+	if !maps.Equal(all.Counts, wantCounts) {
+		t.Errorf("counts = %v, want %v", all.Counts, wantCounts)
+	}
+	if all.NextCursor != "" {
+		t.Errorf("next_cursor = %q on a single-page list, want empty", all.NextCursor)
+	}
+
+	// 2) q is a substring match on the host.
+	q, _ := get(t, "?q=a")
+	if got := hostsOf(q); !slices.Equal(got, []string{"a.go.tito.io", "ab.go.tito.io"}) {
+		t.Errorf("q=a = %v, want a and ab", got)
+	}
+	if q.Total != 2 {
+		t.Errorf("q=a total = %d, want 2", q.Total)
+	}
+	// Counts are the app's WHOLE health story regardless of the filter —
+	// they are the header's chips, and a filtered count would make the chips
+	// unable to lead anywhere.
+	if !maps.Equal(q.Counts, wantCounts) {
+		t.Errorf("q=a counts = %v, want the unfiltered %v", q.Counts, wantCounts)
+	}
+
+	// 3) limit + cursor: one record a page, in host order, no overlap, and
+	//    the cursor ends on the last page.
+	cursor := ""
+	for i, want := range order {
+		page, _ := get(t, "?limit=1&cursor="+url.QueryEscape(cursor))
+		if got := hostsOf(page); !slices.Equal(got, []string{want}) {
+			t.Fatalf("limit=1 page %d = %v, want %q alone", i+1, got, want)
+		}
+		if page.Total != 4 {
+			t.Errorf("limit=1 page %d total = %d, want 4 (the match count, not the page length)", i+1, page.Total)
+		}
+		last := i == len(order)-1
+		if last && page.NextCursor != "" {
+			t.Errorf("next_cursor = %q on the last page, want empty", page.NextCursor)
+		}
+		if !last && page.NextCursor == "" {
+			t.Fatalf("limit=1 page %d has no next_cursor with records left", i+1)
+		}
+		cursor = page.NextCursor
+	}
+
+	// 4) health filters on the computed word — and a record with no route of
+	//    its own reads as "Setting up".
+	h, _ := get(t, "?health=setting-up")
+	if got := hostsOf(h); !slices.Equal(got, []string{"ab.go.tito.io", "b.go.tito.io"}) {
+		t.Errorf("health=setting-up = %v, want the two records with no route of their own", got)
+	}
+	if h.Total != 2 {
+		t.Errorf("health=setting-up total = %d, want 2", h.Total)
+	}
+	running, _ := get(t, "?health=running")
+	if got := hostsOf(running); !slices.Equal(got, []string{"run.go.tito.io"}) {
+		t.Errorf("health=running = %v, want only the reporting instance", got)
+	}
+	// A mistyped word is no filter at all (healthFromSlug), never an empty
+	// list a caller would read as "you have no instances".
+	unknown, _ := get(t, "?health=nonsense")
+	if got := hostsOf(unknown); !slices.Equal(got, order) {
+		t.Errorf("health=nonsense = %v, want everything — an unknown word is no filter", got)
+	}
+
+	// 5) ADDITIVE: the OLD client's shape still parses, and every field a
+	//    record already had is byte-identical. The only key the wire gained
+	//    is "health".
+	_, raw := get(t, "")
+	var old struct {
+		Instances []provision.Record `json:"instances"`
+		Truncated bool               `json:"truncated"`
+	}
+	if err := json.Unmarshal([]byte(raw), &old); err != nil {
+		t.Fatalf("old client shape no longer parses %s: %v", raw, err)
+	}
+	if len(old.Instances) != len(order) || old.Truncated {
+		t.Fatalf("old shape = %d records truncated=%v, want %d and false",
+			len(old.Instances), old.Truncated, len(order))
+	}
+	var wire struct {
+		Instances []map[string]json.RawMessage `json:"instances"`
+	}
+	if err := json.Unmarshal([]byte(raw), &wire); err != nil {
+		t.Fatal(err)
+	}
+	for i, rec := range old.Instances {
+		b, err := json.Marshal(rec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var want map[string]json.RawMessage
+		if err := json.Unmarshal(b, &want); err != nil {
+			t.Fatal(err)
+		}
+		for k, v := range want {
+			if !bytes.Equal(wire.Instances[i][k], v) {
+				t.Errorf("%s field %q = %s, want the record's own %s",
+					rec.Host, k, wire.Instances[i][k], v)
+			}
+		}
+		var extra []string
+		for k := range wire.Instances[i] {
+			if _, ok := want[k]; !ok {
+				extra = append(extra, k)
+			}
+		}
+		sort.Strings(extra)
+		if !slices.Equal(extra, []string{"health", "staged_version"}) {
+			t.Errorf("%s carries extra keys %v, want exactly health and staged_version", rec.Host, extra)
+		}
 	}
 }
 

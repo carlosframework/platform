@@ -311,6 +311,55 @@ func TestFleetSchemaAllowlisted(t *testing.T) {
 	assertOnlyKeys(t, j, allowedFleetKeys)
 }
 
+// TestBuildFleetIgnoresFleetPrefixedSnapshots pins the customer-fleets
+// plan's Task 5 Step 3 contract: BuildFleet's loadBoxes lists EXACTLY
+// "status/boxes/" (fleet.go:197) — a fleet box's heartbeat, written under
+// "fleets/<name>/status/boxes/<label>.json" per the fleet box env contract
+// (CARLOS_STATUS_PREFIX, internal/host's newPrefixStore), sits outside that
+// prefix entirely and so never surfaces on the platform's own public
+// fleet.json. This is owner-only visibility BY CONSTRUCTION — there is no
+// allowlist rule to bypass, loadBoxes simply never reads that path — the
+// same shape FleetBox never copying Box's "metrics" key already relies on.
+func TestBuildFleetIgnoresFleetPrefixedSnapshots(t *testing.T) {
+	s := teststore(t)
+	now := time.Now()
+
+	// A fleet box's own snapshot, parked at the exact key its
+	// CARLOS_STATUS_PREFIX=fleets/pi/ produces — same Box shape a platform
+	// box's WriteBox would produce, just outside status/boxes/.
+	fleetBox := boxFixture("pi-box", "plenty", now)
+	body, err := json.Marshal(fleetBox)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Put(context.Background(), "fleets/pi/status/boxes/pi-box.json", body, ""); err != nil {
+		t.Fatal(err)
+	}
+
+	f, err := status.BuildFleet(context.Background(), s, nil, now, 5*time.Minute)
+	if err != nil {
+		t.Fatalf("BuildFleet: %v", err)
+	}
+	if len(f.Boxes) != 0 {
+		t.Errorf("Boxes = %+v, want none — a fleet-prefixed snapshot must never surface on the public fleet page", f.Boxes)
+	}
+
+	// Contrast case: a platform box's own snapshot, written through the
+	// real WriteBox (the unprefixed key), MUST surface — proving the
+	// exclusion above is specifically the fleets/ prefix, not a broken
+	// loadBoxes that would hide everything.
+	if err := status.WriteBox(context.Background(), s, boxFixture("platform-box", "plenty", now)); err != nil {
+		t.Fatal(err)
+	}
+	f2, err := status.BuildFleet(context.Background(), s, nil, now, 5*time.Minute)
+	if err != nil {
+		t.Fatalf("BuildFleet: %v", err)
+	}
+	if len(f2.Boxes) != 1 || f2.Boxes[0].Label != "platform-box" {
+		t.Errorf("Boxes = %+v, want exactly platform-box (the fleet-prefixed snapshot still must not appear)", f2.Boxes)
+	}
+}
+
 // TestNoDigitsInBandSubtrees verifies that the band words (load, capacity)
 // never carry numeric digits. The privacy commitment: never publish raw
 // fractions or counts, only words. A digit in these fields would violate

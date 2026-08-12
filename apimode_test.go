@@ -12,6 +12,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -602,6 +603,46 @@ func TestAPISessionChannels(t *testing.T) {
 	}
 	if chans[1].Channel != "broken" || chans[1].Err != "signature mismatch" {
 		t.Fatalf("row 1 = %+v", chans[1])
+	}
+}
+
+// TestInstanceListSendsFilters pins two things at once (Task 10): instanceList's
+// own request construction (q/health land as query params, total/truncated
+// decoded from the response) and apiPath's "?"+"&" join fix — an -account-id
+// (Exact) session must still produce a well-formed URL, with BOTH exact=sqid
+// and the filters, when the tail already carries a query string of its own.
+func TestInstanceListSendsFilters(t *testing.T) {
+	var gotPath string
+	var gotQuery url.Values
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		gotQuery = r.URL.Query()
+		json.NewEncoder(w).Encode(map[string]any{"instances": []map[string]any{}, "truncated": false, "total": 0})
+	}))
+	defer ts.Close()
+
+	s := newTestSession(ts.URL)
+	_, truncated, total, err := s.instanceList(context.Background(), apiAcct{Seg: "bah", Exact: true}, "app", "api", "not-responding")
+	if err != nil {
+		t.Fatalf("instanceList: %v", err)
+	}
+	if truncated {
+		t.Fatal("truncated = true, want false")
+	}
+	if total != 0 {
+		t.Fatalf("total = %d, want 0", total)
+	}
+	if gotPath != "/api/cli/apps/bah/app/instances" {
+		t.Fatalf("path = %q, want /api/cli/apps/bah/app/instances", gotPath)
+	}
+	if got := gotQuery.Get("q"); got != "api" {
+		t.Fatalf("q = %q, want %q", got, "api")
+	}
+	if got := gotQuery.Get("health"); got != "not-responding" {
+		t.Fatalf("health = %q, want %q", got, "not-responding")
+	}
+	if got := gotQuery.Get("exact"); got != "sqid" {
+		t.Fatalf("exact = %q, want sqid — the account-id join must survive alongside q/health", got)
 	}
 }
 
@@ -2665,7 +2706,7 @@ func TestAPISessionCreateApp(t *testing.T) {
 	defer ts.Close()
 	s := newTestSession(ts.URL)
 
-	res, err := s.createApp(context.Background(), apiAcct{Seg: "keymail"}, "paul")
+	res, err := s.createApp(context.Background(), apiAcct{Seg: "keymail"}, "paul", "")
 	if err != nil {
 		t.Fatalf("createApp: %v", err)
 	}
@@ -2676,7 +2717,7 @@ func TestAPISessionCreateApp(t *testing.T) {
 		t.Fatalf("result = %+v", res)
 	}
 
-	if _, err := s.createApp(context.Background(), apiAcct{Seg: "bae", Exact: true}, "paul"); err != nil {
+	if _, err := s.createApp(context.Background(), apiAcct{Seg: "bae", Exact: true}, "paul", ""); err != nil {
 		t.Fatalf("createApp exact: %v", err)
 	}
 	if gotQuery != "exact=sqid" {
@@ -2684,14 +2725,56 @@ func TestAPISessionCreateApp(t *testing.T) {
 	}
 
 	status = http.StatusConflict
-	if _, err := s.createApp(context.Background(), apiAcct{Seg: "bae"}, "paul"); err == nil ||
+	if _, err := s.createApp(context.Background(), apiAcct{Seg: "bae"}, "paul", ""); err == nil ||
 		err.Error() != "that name is taken" {
 		t.Fatalf("409 err = %v, want the server's sentence", err)
 	}
 
 	status = http.StatusNotFound
-	if _, err := s.createApp(context.Background(), apiAcct{Seg: "nope"}, "paul"); err == nil ||
+	if _, err := s.createApp(context.Background(), apiAcct{Seg: "nope"}, "paul", ""); err == nil ||
 		!strings.Contains(err.Error(), "check -account,") {
 		t.Fatalf("404 err = %v, want create's account-only wording", err)
+	}
+}
+
+// TestAPISessionCreateAppSendsPlace: the optional place argument (`carlos
+// apps create -place fleet/<f>`, 2026-08-06 ruling) travels in the create
+// body's "place" field, and an empty place is simply absent from the
+// request semantics the server reads as "no place given" either way — this
+// pins that the WIRE VALUE sent is exactly what was passed, not silently
+// dropped or renamed.
+func TestAPISessionCreateAppSendsPlace(t *testing.T) {
+	var gotPlace string
+	var sawPlaceKey bool
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var raw map[string]any
+		body, _ := io.ReadAll(r.Body)
+		json.Unmarshal(body, &raw)
+		_, sawPlaceKey = raw["place"]
+		var req struct {
+			Name  string `json:"name"`
+			Place string `json:"place"`
+		}
+		json.Unmarshal(body, &req)
+		gotPlace = req.Place
+		json.NewEncoder(w).Encode(map[string]any{
+			"account": "bae", "app": req.Name, "url": "https://console.example/a/bae/apps/" + req.Name,
+		})
+	}))
+	defer ts.Close()
+	s := newTestSession(ts.URL)
+
+	if _, err := s.createApp(context.Background(), apiAcct{Seg: "bae"}, "titogo", "fleet/pi"); err != nil {
+		t.Fatalf("createApp with place: %v", err)
+	}
+	if gotPlace != "fleet/pi" {
+		t.Fatalf("wire place = %q, want fleet/pi", gotPlace)
+	}
+
+	if _, err := s.createApp(context.Background(), apiAcct{Seg: "bae"}, "unplaced", ""); err != nil {
+		t.Fatalf("createApp with no place: %v", err)
+	}
+	if sawPlaceKey && gotPlace != "" {
+		t.Fatalf("empty place must not travel as a non-empty value; got %q", gotPlace)
 	}
 }

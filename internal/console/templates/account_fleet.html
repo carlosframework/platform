@@ -1,0 +1,46 @@
+{{define "account_fleet"}}{{template "top" .}}
+{{if .Flash}}<p class="banner">{{.Flash}}</p>{{end}}
+{{if .FlashErr}}<p class="banner error">{{.FlashErr}}</p>{{end}}
+<div class="pagehead">
+  <p class="eyebrow">Fleet · {{.Account.Name}}</p>
+  <h1>Fleet</h1>
+  <p class="lede">Where this account's apps run — the shared fleet, and boxes you bring.</p>
+</div>
+
+<h2>{{.SharedFleet.Title}}
+  {{if .SharedFleet.PlacementKnown}}{{if .SharedFleet.Active}}<span class="chip chip-env">Active</span>
+  {{else}}<span class="chip chip-env">Not used</span>{{end}}{{end}}</h2>
+{{if .SharedFleet.Boxes}}
+<p>{{.SharedFleet.Boxes}} box{{if ne .SharedFleet.Boxes 1}}es{{end}}{{if .SharedFleet.Regions}} in
+  {{range .SharedFleet.Regions}}<span class="chip chip-env">{{.}}</span> {{end}}{{end}}</p>
+{{else}}<p class="small">No shared boxes are reporting right now.</p>{{end}}
+{{if .SharedFleet.PlacementKnown}}
+<p class="small">{{if .SharedFleet.Active}}{{.SharedFleet.PlatformApps}} of your apps
+  {{if eq .SharedFleet.PlatformApps 1}}runs{{else}}run{{end}} here. Apps run on the shared fleet
+  unless you place them on a fleet of your own.{{else}}None of your apps run on the shared
+  fleet.{{end}}</p>
+{{else}}<p class="small">Whether your apps run here could not be read just now.</p>{{end}}
+
+<h2>Your fleets</h2>
+{{if .AccountFleets}}
+<div class="tablewrap">
+<table>
+  <tr><th>Fleet</th><th>Boxes</th><th>Reachable</th><th>Placed apps</th></tr>
+  {{range .AccountFleets}}
+  <tr>
+    <td><a href="{{$.Nav}}/fleets/{{.Name}}">{{.Name}}</a></td>
+    <td>{{.Boxes}}</td>
+    <td>{{.Reachable}}</td>
+    <td>{{.Apps}}</td>
+  </tr>
+  {{end}}
+</table>
+</div>
+{{else if .FleetsKnown}}<p class="small">No fleets of your own yet.</p>
+{{else}}<p class="small">Your fleets could not be read just now.</p>{{end}}
+
+<h2>Bring your own fleet</h2>
+<p>Run your apps on hardware you own — an office box, a Raspberry Pi, your own cloud account.
+Your boxes dial out to the platform; nothing connects in.</p>
+<p><a class="btn" href="{{.Nav}}/fleet/byo">How to add and harden a box</a></p>
+{{template "bottom" .}}{{end}}

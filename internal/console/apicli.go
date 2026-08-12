@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/caps"
+	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/version"
 )
@@ -147,6 +148,16 @@ func (s *Server) apiAccount(w http.ResponseWriter, r *http.Request) (string, *Ac
 // holder cares about. For a non-ops account every refusal below reveals
 // only the caller's own account's state, so the 409 is not the cross-tenant
 // oracle the parent spec's §3 guards against.
+//
+// The optional "place" field (2026-08-06 ruling: `carlos apps create -place
+// fleet/<f>`) is validated with the EXACT SAME two checks
+// placeAppTarget applies to its target — grammar (registry.FleetPlacement)
+// and that the fleet belongs to the CALLING account — before claimApp is
+// ever called, and with the same refusal: an unknown-or-foreign fleet is
+// the byte-identical 404 apiFleet gives everywhere else, never a 400 that
+// would leak "that fleet exists, just not for you". Creating with an
+// invalid place must not be a weaker gate than `carlos apps place` run
+// straight after create — this is what keeps the two equal.
 func (s *Server) handleAPICreateApp(w http.ResponseWriter, r *http.Request) {
 	addr, acct, ok := s.apiAccount(w, r)
 	if !ok {
@@ -160,13 +171,42 @@ func (s *Server) handleAPICreateApp(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Name string `json:"name"`
+		Name  string `json:"name"`
+		Place string `json:"place"`
 	}
 	if !readJSON(w, r, &req) {
 		return
 	}
 	name := normalizeAppName(req.Name)
-	switch s.claimApp(r.Context(), acct, name, addr) {
+	place := strings.TrimSpace(req.Place)
+	if place != "" {
+		fleetName, validShape := registry.FleetPlacement(place)
+		if !validShape {
+			jsonError(w, http.StatusBadRequest, `invalid place — want "" or "fleet/<name>"`)
+			return
+		}
+		reg, err := openRegistry(s.cfg.Registry)
+		if err != nil {
+			log.Printf("console: create app %s: open registry: %v", acct.Sqid, err)
+			jsonError(w, http.StatusInternalServerError, "could not reach the fleet registry")
+			return
+		}
+		f, err := reg.GetFleet(fleetName)
+		if err != nil {
+			log.Printf("console: create app %s: get fleet %s: %v", acct.Sqid, fleetName, err)
+			jsonError(w, http.StatusInternalServerError, "could not check the fleet")
+			return
+		}
+		if f == nil || f.Account != acct.Sqid {
+			// Same byte-identical 404 apiFleet and placeAppTarget's target
+			// check both give an unknown-or-foreign fleet — see this
+			// handler's doc comment.
+			http.NotFound(w, r)
+			return
+		}
+	}
+	outcome, placed := s.claimApp(r.Context(), acct, name, addr, place)
+	switch outcome {
 	case claimInvalid:
 		jsonError(w, http.StatusBadRequest,
 			"invalid app name — lowercase letters, digits, and dashes, starting with a letter")
@@ -182,9 +222,16 @@ func (s *Server) handleAPICreateApp(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, http.StatusBadGateway, "could not check the release store — try again")
 	case claimOK:
 		s.audit(acct, name, addr, "create", "created app "+name+" (cli)")
+		// "placement" echoes what actually stuck (claimApp's second
+		// return) — NOT the request's own place value — so a caller (CLI's
+		// runAppsCreate, apps.go) can tell "placed" apart from "claim
+		// succeeded, placement silently didn't" (a swallowed store-write
+		// error) by comparing this field to what it asked for, rather than
+		// trusting a 200 to mean everything it asked for happened.
 		writeJSON(w, http.StatusOK, map[string]any{
 			"account": acct.Sqid, "app": name,
-			"url": s.cfg.Origin + "/a/" + url.PathEscape(acct.Sqid) + "/apps/" + url.PathEscape(name),
+			"url":       s.cfg.Origin + "/a/" + url.PathEscape(acct.Sqid) + "/apps/" + url.PathEscape(name),
+			"placement": placed,
 		})
 	default:
 		// Any future claimOutcome lands here rather than silently 200ing

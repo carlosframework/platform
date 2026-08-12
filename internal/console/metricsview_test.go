@@ -1015,14 +1015,14 @@ func TestSweepAllFailsOnUnreadableChunk(t *testing.T) {
 // having no boxes at all) never an error path the app page has to handle.
 func TestOwnerAppMetricsEmptyHosts(t *testing.T) {
 	srv, _ := newMetricsFixture(t)
-	rows, err := srv.OwnerAppMetrics(context.Background(), nil)
+	rows, err := srv.OwnerAppMetrics(context.Background(), nil, nil)
 	if err != nil {
 		t.Fatalf("empty hosts errored: %v", err)
 	}
 	if len(rows) != 0 {
 		t.Fatalf("empty hosts = %+v, want no rows", rows)
 	}
-	rows, err = srv.OwnerAppMetrics(context.Background(), []string{})
+	rows, err = srv.OwnerAppMetrics(context.Background(), []string{}, nil)
 	if err != nil || len(rows) != 0 {
 		t.Fatalf("empty slice = %+v, %v; want no rows, no error", rows, err)
 	}
@@ -1053,7 +1053,7 @@ func TestOwnerAppMetricsFiltersToOwnUnits(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	rows, err := srv.OwnerAppMetrics(ctx, []string{"owned.example.com", "asleep.example.com"})
+	rows, err := srv.OwnerAppMetrics(ctx, []string{"owned.example.com", "asleep.example.com"}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1140,7 +1140,7 @@ func TestOwnerAppMetricsSurvivesHealthyFlushCycle(t *testing.T) {
 	write("box-healthy-2", "flush2.example.com", 7*time.Minute)
 	write("box-dead", "dead.example.com", 8*time.Minute+30*time.Second)
 
-	rows, err := srv.OwnerAppMetrics(ctx, []string{"flush1.example.com", "flush2.example.com", "dead.example.com"})
+	rows, err := srv.OwnerAppMetrics(ctx, []string{"flush1.example.com", "flush2.example.com", "dead.example.com"}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1292,7 +1292,7 @@ func TestOwnerAppMetricsSeesExecBackedInstances(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	rows, err := srv.OwnerAppMetrics(ctx, []string{"keymail.example.com"})
+	rows, err := srv.OwnerAppMetrics(ctx, []string{"keymail.example.com"}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1349,7 +1349,7 @@ func TestOwnerAppMetricsExecAndUnitKeysNeverDoubleReport(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	rows, err := srv.OwnerAppMetrics(ctx, []string{"flip.example.com"})
+	rows, err := srv.OwnerAppMetrics(ctx, []string{"flip.example.com"}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1362,5 +1362,60 @@ func TestOwnerAppMetricsExecAndUnitKeysNeverDoubleReport(t *testing.T) {
 	}
 	if got.CPUFrac == nil || *got.CPUFrac != 0.11 {
 		t.Fatalf("CPU = %v, want the freshest box's 0.11", got.CPUFrac)
+	}
+}
+
+// TestOwnerAppMetricsMatchesStampedUnit pins the third allowlist key: an
+// operator-stamped bespoke unit (registry Route.Unit, #110) reports under
+// its real systemd unit name, not carlos-app@<host>.service — and the
+// sweep can only match it when the caller opts a host into that name via
+// unitByHost. Without the entry the same host stays unreached, proving the
+// third key is opt-in per host, not a wildcard that reopens the boundary.
+func TestOwnerAppMetricsMatchesStampedUnit(t *testing.T) {
+	srv, rel := newMetricsFixture(t)
+	ctx := context.Background()
+	at := time.Now().UTC().Add(-time.Minute)
+	if err := metrics.WriteRaw(ctx, rel, metrics.RawChunk{
+		V: 1, Box: "b1", Hour: metrics.HourOf(at),
+		Samples: []metrics.Sample{{
+			At: at,
+			Units: map[string]metrics.UnitSample{
+				"titogo@vicky.service": {CPUFrac: p(0.33), MemBytes: pi64(3333)},
+			},
+		}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	rows, err := srv.OwnerAppMetrics(ctx, []string{"vicky.go.tito.io"},
+		map[string]string{"vicky.go.tito.io": "titogo@vicky.service"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 1 {
+		t.Fatalf("rows = %+v, want exactly the one allowlisted host", rows)
+	}
+	got := rows[0]
+	if got.Host != "vicky.go.tito.io" || !got.Reporting() {
+		t.Fatalf("stamped-unit host not reporting: %+v", got)
+	}
+	if got.Box != "b1" {
+		t.Fatalf("Box = %q, want b1", got.Box)
+	}
+	if got.CPUFrac == nil || *got.CPUFrac != 0.33 {
+		t.Fatalf("CPU = %v, want 0.33", got.CPUFrac)
+	}
+
+	// Without the unitByHost entry, the same host must NOT match — the
+	// third key is opt-in per host, not a wildcard.
+	rows, err = srv.OwnerAppMetrics(ctx, []string{"vicky.go.tito.io"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 1 {
+		t.Fatalf("rows = %+v, want exactly the one allowlisted host", rows)
+	}
+	if rows[0].Reporting() {
+		t.Fatalf("host reported without an opt-in unitByHost entry: %+v", rows[0])
 	}
 }

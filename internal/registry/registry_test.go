@@ -1689,3 +1689,198 @@ func TestSetStatusNamed(t *testing.T) {
 		t.Error("SetStatusNamed on an unknown host returned nil; want an error (the SetChannel contract)")
 	}
 }
+
+// TestSetFleetBoxRoundTrips mirrors TestSetTunnel's shape: SetFleetBox is a
+// narrow UPDATE on the new fleet_box column, which records which fleet box
+// is CURRENTLY serving a placed route (distinct from Region/placement
+// target, which says where the route WANTS to run).
+func TestSetFleetBoxRoundTrips(t *testing.T) {
+	reg := openTestRegistry(t)
+	if err := reg.Upsert(Route{Host: "demo.example", Kind: "instance", Status: "ready"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.SetFleetBox("demo.example", "pi-1"); err != nil {
+		t.Fatal(err)
+	}
+	got, err := reg.Get("demo.example")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.FleetBox != "pi-1" {
+		t.Fatalf("FleetBox = %q, want pi-1", got.FleetBox)
+	}
+	if err := reg.SetFleetBox("demo.example", ""); err != nil {
+		t.Fatal(err)
+	}
+	got, err = reg.Get("demo.example")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.FleetBox != "" {
+		t.Fatalf("SetFleetBox clear failed: %q", got.FleetBox)
+	}
+}
+
+// Same contract as TestSetTunnelUnknownHostErrors: a human/reconciler typo'd
+// host must get a refusal, not a silent no-op.
+func TestSetFleetBoxUnknownHostErrors(t *testing.T) {
+	reg := openTestRegistry(t)
+	if err := reg.SetFleetBox("nope.example.com", "pi-1"); err == nil {
+		t.Fatal("SetFleetBox on an unknown host: got nil error, want one")
+	}
+}
+
+// Same rationale as TestUpsertPreservesTunnel: a full-row Upsert caller that
+// does not know about fleet placement must not silently unbind a box another
+// pass stamped.
+func TestUpsertPreservesFleetBox(t *testing.T) {
+	reg := openTestRegistry(t)
+	base := Route{Host: "demo.example", Kind: "instance", Status: "ready"}
+	if err := reg.Upsert(base); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.SetFleetBox("demo.example", "pi-1"); err != nil {
+		t.Fatal(err)
+	}
+	// A full-row re-Upsert with zero-value FleetBox must not unbind.
+	if err := reg.Upsert(base); err != nil {
+		t.Fatal(err)
+	}
+	got, err := reg.Get("demo.example")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.FleetBox != "pi-1" {
+		t.Fatalf("Upsert clobbered FleetBox: %q", got.FleetBox)
+	}
+	// An explicit non-empty value still wins.
+	base.FleetBox = "pi-2"
+	if err := reg.Upsert(base); err != nil {
+		t.Fatal(err)
+	}
+	got, err = reg.Get("demo.example")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.FleetBox != "pi-2" {
+		t.Fatalf("FleetBox = %q, want an explicit Upsert value to win", got.FleetBox)
+	}
+	// Clearing has exactly one door: SetFleetBox(host, "").
+	if err := reg.SetFleetBox("demo.example", ""); err != nil {
+		t.Fatal(err)
+	}
+	got, err = reg.Get("demo.example")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.FleetBox != "" {
+		t.Fatalf("SetFleetBox clear failed: %q", got.FleetBox)
+	}
+}
+
+// A registry file written BEFORE the fleet_box column existed must still
+// open, and its rows must read as "no box bound" — the same additive-
+// migration contract as TestProvisionedSeedMigratesFromPreChangeDB.
+func TestFleetBoxMigratesFromPreChangeDB(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "registry.db")
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`
+CREATE TABLE routes (
+  host         TEXT PRIMARY KEY,
+  kind         TEXT NOT NULL,
+  socket       TEXT NOT NULL DEFAULT '',
+  status       TEXT NOT NULL DEFAULT 'ready',
+  last_error   TEXT NOT NULL DEFAULT '',
+  db_path      TEXT NOT NULL DEFAULT '',
+  version      TEXT NOT NULL DEFAULT '',
+  prev_version TEXT NOT NULL DEFAULT '',
+  created_at   INTEGER NOT NULL
+);`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO routes (host, kind, created_at) VALUES (?, ?, ?)`,
+		"old.example.com", "instance", 1234); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	r, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open over a pre-change DB: %v", err)
+	}
+	defer r.Close()
+	got, err := r.Get("old.example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got == nil {
+		t.Fatal("pre-existing row vanished on migrate")
+	}
+	if got.FleetBox != "" {
+		t.Fatalf("pre-existing row should default fleet_box=\"\": %+v", got)
+	}
+}
+
+// TestSetPlacementRoundTrips pins SetPlacement's grammar: "" clears,
+// "fleet/<name>" sets Region to the fleet placement target, and anything
+// else — a bare region code, an invalid fleet name — is refused rather than
+// silently written. Bare region codes are a FUTURE placement form; v1 only
+// accepts "" or "fleet/<name>" here (FleetPlacement, fleets.go, is what
+// distinguishes the two forms on read).
+func TestSetPlacementRoundTrips(t *testing.T) {
+	reg := openTestRegistry(t)
+	if err := reg.Upsert(Route{Host: "demo.example", Kind: "instance", Status: "ready"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.SetPlacement("demo.example", "fleet/pi"); err != nil {
+		t.Fatal(err)
+	}
+	got, err := reg.Get("demo.example")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Region != "fleet/pi" {
+		t.Fatalf("Region = %q, want fleet/pi", got.Region)
+	}
+	if err := reg.SetPlacement("demo.example", ""); err != nil {
+		t.Fatal(err)
+	}
+	got, err = reg.Get("demo.example")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Region != "" {
+		t.Fatalf("SetPlacement(\"\") did not clear Region: %q", got.Region)
+	}
+}
+
+func TestSetPlacementRejectsBadGrammar(t *testing.T) {
+	reg := openTestRegistry(t)
+	if err := reg.Upsert(Route{Host: "demo.example", Kind: "instance", Status: "ready"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range []string{"bogus", "eu", "fleet/UPPER", "fleet/", "fleet"} {
+		if err := reg.SetPlacement("demo.example", bad); err == nil {
+			t.Errorf("SetPlacement(%q): got nil error, want one", bad)
+		}
+	}
+	got, err := reg.Get("demo.example")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Region != "" {
+		t.Fatalf("a rejected SetPlacement wrote Region anyway: %q", got.Region)
+	}
+}
+
+func TestSetPlacementUnknownHostErrors(t *testing.T) {
+	reg := openTestRegistry(t)
+	if err := reg.SetPlacement("nope.example.com", "fleet/pi"); err == nil {
+		t.Fatal("SetPlacement on an unknown host: got nil error, want one")
+	}
+}

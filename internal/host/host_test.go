@@ -328,7 +328,7 @@ func TestStatusTickWritesBoxAndPublishesOnlyWhenAsked(t *testing.T) {
 	probes := status.Probes{MachineID: "test-machine"}
 	ctx := context.Background()
 
-	if err := statusTick(ctx, store, reg, probes, false); err != nil {
+	if err := statusTick(ctx, store, reg, probes, false, ""); err != nil {
 		t.Fatalf("statusTick (publish=false): %v", err)
 	}
 	boxes, err := store.List(ctx, "status/boxes/")
@@ -342,7 +342,7 @@ func TestStatusTickWritesBoxAndPublishesOnlyWhenAsked(t *testing.T) {
 		t.Error("publish=false must not write status/fleet.json")
 	}
 
-	if err := statusTick(ctx, store, reg, probes, true); err != nil {
+	if err := statusTick(ctx, store, reg, probes, true, ""); err != nil {
 		t.Fatalf("statusTick (publish=true): %v", err)
 	}
 	for _, key := range []string{"status/fleet.json", "status/index.html", "status/status.css"} {
@@ -359,6 +359,106 @@ func TestStatusTickWritesBoxAndPublishesOnlyWhenAsked(t *testing.T) {
 	}
 	if len(boxes) != 1 {
 		t.Errorf("status/boxes/ = %v after second tick, want still exactly one snapshot", boxes)
+	}
+}
+
+// ---- Task 5 (customer-fleets plan): publisher guard + fleet-prefixed store -
+
+// TestShouldSkipPublisherElection pins the CARLOS_FLEET contract: a fleet
+// box (CARLOS_FLEET set to anything non-empty) must skip the publisher
+// election, and a platform box (unset, the every-deployment-today case)
+// must not. statusLoop checks this BEFORE calling lease.Acquire — see the
+// call site — so this also documents that the decision needs no lease, no
+// bucket, no network at all: it's a pure function of one env var.
+func TestShouldSkipPublisherElection(t *testing.T) {
+	env := func(m map[string]string) func(string) string {
+		return func(k string) string { return m[k] }
+	}
+	cases := []struct {
+		name string
+		env  map[string]string
+		want bool
+	}{
+		{"fleet box skips the election", map[string]string{"CARLOS_FLEET": "pi"}, true},
+		{"platform box still elects", map[string]string{}, false},
+		{"empty CARLOS_FLEET is not set", map[string]string{"CARLOS_FLEET": ""}, false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := shouldSkipPublisherElection(env(c.env)); got != c.want {
+				t.Errorf("shouldSkipPublisherElection(%v) = %v, want %v", c.env, got, c.want)
+			}
+		})
+	}
+}
+
+// TestFleetBoxHeartbeatLandsUnderFleetPrefixNeverPublishes is the end-to-end
+// pin for Task 5's whole contract, composing release.NewPrefixStore (whose
+// own contract is pinned in isolation by internal/release's
+// TestNewPrefixStoreRebasesKeys) with statusTick: a fleet box's tick (store
+// wrapped in CARLOS_STATUS_PREFIX="fleets/pi/", publish forced false the way
+// shouldSkipPublisherElection drives statusLoop) writes ITS OWN Box
+// snapshot at "fleets/pi/status/boxes/<label>.json" in the underlying
+// bucket — never at the shared "status/boxes/<label>.json" a platform box
+// uses, and never status/fleet.json either.
+//
+// Critical 1b (Opus review, fix round, controller ruling): <label> here MUST
+// be the fleet box's operator-chosen fleet_boxes.label — resolveFleetIdentity's
+// result, passed as statusTick's labelOverride — NEVER
+// status.Label(probes.MachineID)'s hashed pseudonym. The public status
+// page's anonymization rationale for that hash doesn't apply to a path
+// (fleets/<fleet>/status/boxes/…) no public page ever reads; using the
+// hashed value here would leave the heartbeat filename unrelated to the
+// name anything else (the edge's tunnel hub, a fleet binding) calls this
+// box by.
+func TestFleetBoxHeartbeatLandsUnderFleetPrefixNeverPublishes(t *testing.T) {
+	reg, err := registry.Open(filepath.Join(t.TempDir(), "registry.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.Upsert(registry.Route{Host: "a.example.com", Kind: "static"}); err != nil {
+		t.Fatal(err)
+	}
+
+	under := release.NewDirStore(t.TempDir())
+	fleetStore := release.NewPrefixStore(under, "fleets/pi/")
+	ctx := context.Background()
+	// MachineID deliberately differs from the fleet-box label passed below —
+	// proving the filename tracks the identity override, not the probe.
+	probes := status.Probes{MachineID: "some-hashed-machine-id"}
+
+	// publish=false is what shouldSkipPublisherElection forces statusLoop
+	// into for a fleet box — lease.Acquire is never even called.
+	const fleetBoxLabel = "amber-gliding"
+	if err := statusTick(ctx, fleetStore, reg, probes, false, fleetBoxLabel); err != nil {
+		t.Fatalf("statusTick: %v", err)
+	}
+
+	// The filename is pinned to the CHANNEL label, not a hash of MachineID.
+	if _, _, err := under.Get(ctx, "fleets/pi/status/boxes/"+fleetBoxLabel+".json"); err != nil {
+		t.Fatalf("Get fleets/pi/status/boxes/%s.json: %v", fleetBoxLabel, err)
+	}
+
+	boxes, err := under.List(ctx, "fleets/pi/status/boxes/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(boxes) != 1 {
+		t.Fatalf("fleets/pi/status/boxes/ = %v, want exactly one snapshot", boxes)
+	}
+
+	// The shared platform namespace must stay untouched: no box snapshot,
+	// and definitely no fleet.json (which would only ever appear had
+	// publish been true).
+	sharedBoxes, err := under.List(ctx, "status/boxes/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(sharedBoxes) != 0 {
+		t.Errorf("status/boxes/ = %v, want none — a fleet box must never write the shared namespace", sharedBoxes)
+	}
+	if _, _, err := under.Get(ctx, "status/fleet.json"); err == nil {
+		t.Error("a fleet box must never publish status/fleet.json")
 	}
 }
 
@@ -924,7 +1024,7 @@ func TestStatusPublishNeverReadsMetricsPrefixes(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := statusTick(ctx, store, reg, status.Probes{MachineID: "m"}, true); err != nil {
+	if err := statusTick(ctx, store, reg, status.Probes{MachineID: "m"}, true, ""); err != nil {
 		t.Fatal(err)
 	}
 	keys, err := store.List(ctx, "status/")

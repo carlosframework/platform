@@ -278,7 +278,7 @@ func TestPromoteEnableBakeFlipsTheFlag(t *testing.T) {
 	// The flash tells the truth about both halves of what just happened: the
 	// flag went on in this action, so the safety-delay note is now accurate.
 	if _, _, body := get(t, c, fx.u("/apps/kass")); !strings.Contains(body, "Safety delay enabled.") ||
-		!strings.Contains(body, "It goes live on each machine after the safety delay") {
+		!strings.Contains(body, "It goes live everywhere after the safety delay") {
 		t.Fatalf("enable_bake flash missing its two halves:\n%s", body)
 	}
 }
@@ -333,7 +333,7 @@ func TestPromoteBakeNoteFollowsTheFlag(t *testing.T) {
 	if p := fx.channelVersion(t, "kass", "beta"); p.Version != "v3" {
 		t.Fatalf("beta = %+v, want v3", p)
 	}
-	if _, _, body := get(t, c, fx.u("/apps/kass")); strings.Contains(body, "It goes live on each machine after the safety delay") {
+	if _, _, body := get(t, c, fx.u("/apps/kass")); strings.Contains(body, "It goes live everywhere after the safety delay") {
 		t.Fatalf("a flagless app was promised a safety delay:\n%s", body)
 	}
 
@@ -348,7 +348,7 @@ func TestPromoteBakeNoteFollowsTheFlag(t *testing.T) {
 		url.Values{"csrf": {csrf}, "version": {"v4"}, "channel": {"beta"}, "confirmed": {"1"}}); status != http.StatusSeeOther {
 		t.Fatalf("beta promote of v4 = %d:\n%s", status, body)
 	}
-	if _, _, body := get(t, c, fx.u("/apps/kass")); !strings.Contains(body, "It goes live on each machine after the safety delay") {
+	if _, _, body := get(t, c, fx.u("/apps/kass")); !strings.Contains(body, "It goes live everywhere after the safety delay") {
 		t.Fatalf("a production app's held promotion did not mention the window:\n%s", body)
 	}
 }

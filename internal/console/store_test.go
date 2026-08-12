@@ -476,6 +476,40 @@ func TestTrashAppRowRoundTrip(t *testing.T) {
 	}
 }
 
+// TestAppPlacementRoundTrip: a fresh app reads unplaced, SetAppPlacement
+// stamps a target AppPlacement reads back, and clearing (target "") returns
+// it to unplaced — the store-of-record fleets.go's appPlacement now
+// consults first (2026-08-06 ruling), ahead of the older route-derived
+// fallback.
+func TestAppPlacementRoundTrip(t *testing.T) {
+	s := openTestStore(t)
+	now := time.Now()
+	acct := testAccountID()
+	if _, err := s.CreateAppIn(acct, "titogo", "paul@keymail.dev", now); err != nil {
+		t.Fatal(err)
+	}
+	if p, err := s.AppPlacement(acct, "titogo"); err != nil || p != "" {
+		t.Fatalf("AppPlacement of a fresh app = %q %v, want \"\" nil", p, err)
+	}
+	// An app this store has no row for at all also reads as unplaced, not an
+	// error.
+	if p, err := s.AppPlacement(acct, "no-such-app"); err != nil || p != "" {
+		t.Fatalf("AppPlacement of an unknown app = %q %v, want \"\" nil", p, err)
+	}
+	if err := s.SetAppPlacement(acct, "titogo", "fleet/pi"); err != nil {
+		t.Fatal(err)
+	}
+	if p, err := s.AppPlacement(acct, "titogo"); err != nil || p != "fleet/pi" {
+		t.Fatalf("AppPlacement after set = %q %v, want fleet/pi", p, err)
+	}
+	if err := s.SetAppPlacement(acct, "titogo", ""); err != nil {
+		t.Fatal(err)
+	}
+	if p, err := s.AppPlacement(acct, "titogo"); err != nil || p != "" {
+		t.Fatalf("AppPlacement after clear = %q %v, want \"\"", p, err)
+	}
+}
+
 // TestAppCountCountsTrashedRows: account deletion's pre-flight must keep
 // refusing while a trashed app's payload still exists, so the count is
 // deliberately unfiltered by deleted_at.

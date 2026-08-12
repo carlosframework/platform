@@ -43,9 +43,12 @@ type Route struct {
 	Version     string
 	PrevVersion string
 
-	App     string // which app's releases this route runs
-	Pool    string // placement pool ("" = shared)
-	Region  string // residency region code ("" = unconstrained)
+	App    string // which app's releases this route runs
+	Pool   string // placement pool ("" = shared)
+	Region string // residency region code ("" = unconstrained); ALSO doubles
+	// as a route's fleet placement target ("fleet/<name>" — see
+	// FleetPlacement/PlacementTarget, fleets.go) written by SetPlacement, not
+	// this comment's original meaning alone.
 	Channel string // release channel this route follows ("" = stable)
 	// Environment is the named config bundle this route is wired to ("" =
 	// the app's default bundle, config.json, alone — see
@@ -75,6 +78,13 @@ type Route struct {
 	// today). Written only by SetTunnel / carlos route -tunnel; Upsert
 	// preserves non-empty values — see Environment's comment for why.
 	Tunnel string
+	// FleetBox is the label of the fleet box CURRENTLY bound to serve this
+	// route ("" = no binding) — distinct from Region, which carries the
+	// placement TARGET (see FleetPlacement/PlacementTarget, fleets.go); a
+	// route can want "fleet/pi" and not yet have a box assigned. Written only
+	// by SetFleetBox; Upsert preserves non-empty values — see Environment's
+	// comment for why.
+	FleetBox string
 
 	// Caps is the OPERATOR-granted capability tokens for this route ON THIS
 	// BOX: comma-separated and canonically sorted, so "port:25,host-role"
@@ -317,12 +327,16 @@ CREATE TABLE IF NOT EXISTS routes (
 		`ALTER TABLE routes ADD COLUMN provisioned INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE routes ADD COLUMN seed TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE routes ADD COLUMN unit TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE routes ADD COLUMN fleet_box TEXT NOT NULL DEFAULT ''`,
 	} {
 		if _, err := r.sql.Exec(stmt); err != nil && !strings.Contains(err.Error(), "duplicate column") {
 			return err
 		}
 	}
-	return r.migrateAccounts()
+	if err := r.migrateAccounts(); err != nil {
+		return err
+	}
+	return r.migrateFleets()
 }
 
 // migrateAccounts brings the accounts table to its multi-account shape:
@@ -480,7 +494,7 @@ func (r *Registry) Accounts() ([]Account, error) {
 }
 
 // routeCols is the column list every route read and the one route write
-// share — 32 names, in this exact order. scanRoute's destinations, Upsert's
+// share — 33 names, in this exact order. scanRoute's destinations, Upsert's
 // placeholder row and Upsert's argument list all count from here: adding a
 // column means adding it in FOUR places, and a miscount is a silent column
 // shift rather than an error (TestUpsertRoundTripsAllColumns is what catches
@@ -489,7 +503,7 @@ const routeCols = `host, slug, kind, socket, addr, status, last_error, db_path,
 version, prev_version, app, pool, region, channel, hibernate, canary,
 replication, next_due, backing, status_named, platform, dns_status,
 dns_checked_at, cert_expires_at, account, environment, caps, tunnel,
-provisioned, seed, unit, created_at`
+provisioned, seed, unit, fleet_box, created_at`
 
 func scanRoute(scan func(...any) error) (Route, error) {
 	var t Route
@@ -498,7 +512,8 @@ func scanRoute(scan func(...any) error) (Route, error) {
 		&t.LastError, &t.DBPath, &t.Version, &t.PrevVersion, &t.App, &t.Pool,
 		&t.Region, &t.Channel, &hib, &can, &t.Replication, &t.NextDue, &t.Backing,
 		&sn, &plat, &t.DNSStatus, &t.DNSCheckedAt, &t.CertExpiresAt, &t.Account,
-		&t.Environment, &t.Caps, &t.Tunnel, &prov, &t.Seed, &t.Unit, &t.CreatedAt)
+		&t.Environment, &t.Caps, &t.Tunnel, &prov, &t.Seed, &t.Unit, &t.FleetBox,
+		&t.CreatedAt)
 	t.Hibernate = hib != 0
 	t.Canary = can != 0
 	t.StatusNamed = sn != 0
@@ -559,12 +574,12 @@ func (r *Registry) Delete(host string) error {
 	return err
 }
 
-// Upsert inserts or updates a route by host. Six columns are deliberately
+// Upsert inserts or updates a route by host. Seven columns are deliberately
 // not plain overwrites — `environment`, `caps`, `tunnel`, `provisioned`,
-// `seed` and `unit` all keep the existing row's value when the incoming
-// Route carries the zero one.
+// `seed`, `unit` and `fleet_box` all keep the existing row's value when the
+// incoming Route carries the zero one.
 //
-// The reason is the same for all five, and it is structural: a full-row
+// The reason is the same for all seven, and it is structural: a full-row
 // Upsert caller (`carlos add`, the domains reconciler's two mint paths, the
 // provision pass's mint) builds its Route from what IT knows, and none of
 // them knows about the columns another feature owns. `environment` was the
@@ -578,7 +593,10 @@ func (r *Registry) Delete(host string) error {
 // the stakes again: `carlos add` on a provisioned host would write
 // provisioned=0, and the reconcile pass would then lose removal authority
 // over that route FOREVER — deleting the bucket record could no longer
-// retire it, and only a human noticing would.
+// retire it, and only a human noticing would. `fleet_box` is the same shape
+// as `tunnel`: a placement pass stamps which box is CURRENTLY serving a
+// route, and a full-row Upsert from provisioning (which does not know about
+// fleet placement at all) must not un-stamp it mid-lifecycle.
 //
 // `unit` is the same shape as `tunnel` with the blast radius of `caps`: a
 // re-`carlos add` on the console's row would drop the stamp that is the only
@@ -590,7 +608,8 @@ func (r *Registry) Delete(host string) error {
 // exactly one door per column, none of which goes through Upsert:
 // SetEnvironment (`carlos route -environment -`), SetCaps (`carlos route
 // -revoke`), SetTunnel (`carlos route -tunnel -`), SetUnit (`carlos route
-// -unit -`), SetSeed, and for `provisioned` the row's own deletion.
+// -unit -`), SetSeed, SetFleetBox, and for `provisioned` the row's own
+// deletion.
 func (r *Registry) Upsert(t Route) error {
 	if t.CreatedAt == 0 {
 		t.CreatedAt = time.Now().Unix()
@@ -609,7 +628,7 @@ func (r *Registry) Upsert(t Route) error {
 	}
 	_, err := r.sql.Exec(`
 INSERT INTO routes (`+routeCols+`)
-VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 ON CONFLICT(host) DO UPDATE SET
   slug=excluded.slug, kind=excluded.kind, socket=excluded.socket,
   addr=excluded.addr, status=excluded.status, last_error=excluded.last_error,
@@ -627,13 +646,14 @@ ON CONFLICT(host) DO UPDATE SET
   tunnel=CASE WHEN excluded.tunnel = '' THEN routes.tunnel ELSE excluded.tunnel END,
   provisioned=CASE WHEN excluded.provisioned = 0 THEN routes.provisioned ELSE excluded.provisioned END,
   seed=CASE WHEN excluded.seed = '' THEN routes.seed ELSE excluded.seed END,
-  unit=CASE WHEN excluded.unit = '' THEN routes.unit ELSE excluded.unit END`,
+  unit=CASE WHEN excluded.unit = '' THEN routes.unit ELSE excluded.unit END,
+  fleet_box=CASE WHEN excluded.fleet_box = '' THEN routes.fleet_box ELSE excluded.fleet_box END`,
 		t.Host, t.Slug, t.Kind, t.Socket, t.Addr, t.Status, t.LastError,
 		t.DBPath, t.Version, t.PrevVersion, t.App, t.Pool, t.Region, t.Channel,
 		b2i(t.Hibernate), b2i(t.Canary), t.Replication, t.NextDue, t.Backing,
 		b2i(t.StatusNamed), b2i(t.Platform), t.DNSStatus, t.DNSCheckedAt,
 		t.CertExpiresAt, t.Account, t.Environment, t.Caps, t.Tunnel,
-		b2i(t.Provisioned), t.Seed, t.Unit, t.CreatedAt)
+		b2i(t.Provisioned), t.Seed, t.Unit, t.FleetBox, t.CreatedAt)
 	return err
 }
 
@@ -928,6 +948,59 @@ func (r *Registry) SetTunnel(host, tunnel string) error {
 	return nil
 }
 
+// SetFleetBox stamps the label of the fleet box CURRENTLY serving this
+// route as a narrow UPDATE — same rationale and same "error on an unmatched
+// host" contract as SetTunnel. label == "" clears the binding; this is a
+// placement pass's door, distinct from SetPlacement (which writes the
+// placement TARGET, not the box currently fulfilling it).
+func (r *Registry) SetFleetBox(host, label string) error {
+	res, err := r.sql.Exec(`UPDATE routes SET fleet_box = ? WHERE host = ?`, label, host)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return fmt.Errorf("no route for host %q", host)
+	}
+	return nil
+}
+
+// SetPlacement repoints a route's placement TARGET — stored in the Region
+// column, which already carries a route's residency constraint and, as of
+// this task, doubles as where a fleet-bound route wants to run (see
+// FleetPlacement/PlacementTarget, fleets.go, for the grammar that
+// distinguishes the two). target == "" clears the binding. Any other value
+// must parse as "fleet/<name>" via FleetPlacement — a bare region code like
+// "eu" is a FUTURE placement form this v1 does not accept here (readers use
+// FleetPlacement to tell the two apart; it simply answers ("", false) for a
+// bare code, same as for anything else this setter refuses).
+//
+// Same "error on an unmatched host" contract as SetTunnel/SetFleetBox: a
+// human or a placement pass typing a hostname here should get a refusal on a
+// typo, not a silent no-op.
+func (r *Registry) SetPlacement(host, target string) error {
+	if target != "" {
+		if _, ok := FleetPlacement(target); !ok {
+			return fmt.Errorf("invalid placement target %q (want \"\" or \"fleet/<name>\")", target)
+		}
+	}
+	res, err := r.sql.Exec(`UPDATE routes SET region = ? WHERE host = ?`, target, host)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return fmt.Errorf("no route for host %q", host)
+	}
+	return nil
+}
+
 // SetEnvironments is SetEnvironment's bulk sibling, mirroring SetChannels:
 // one transaction across every host in hosts, so `carlos route -app
 // -environment` can never leave an app split across two environments the
@@ -1149,17 +1222,17 @@ WHERE kind = 'instance' AND next_due > 0 AND next_due <= ? ORDER BY host`, now)
 	return out, rows.Err()
 }
 
-// Fingerprint summarizes the route table over a fresh connection, for the
-// edge's cheap change poll. It is content-accurate over the reload-relevant
-// columns (status, socket, addr, version, hibernate, channel, backing,
-// tunnel, db_path): it hashes the actual values, not a length-weighted aggregate, so
-// two DIFFERENT values of the SAME length (channel canary/1 -> canary/2, a
-// git short-sha version bump) change the string exactly like any other
-// write. `grants` stays deliberately excluded (registry.go:93's rule: grants
-// change unit shape, not routing), and so does `unit` (it changes who
-// restarts the process, not what the edge serves). Row count is folded into
-// the result so an empty table and a never-opened one still differ from a
-// populated one.
+// Fingerprint summarizes the routes, fleets and fleet_boxes tables over a
+// fresh connection, for the edge's cheap change poll. It is content-accurate:
+// it hashes the actual VALUES of the reload-relevant columns, not a
+// length-weighted aggregate, so two DIFFERENT values of the SAME length
+// (channel canary/1 -> canary/2, a git short-sha version bump, a rotated
+// sha256 token hash, a failover restamp box-a -> box-b) change the result
+// exactly like any other write. `grants` stays deliberately excluded
+// (registry.go:93's rule: grants change unit shape, not routing), and so does
+// `unit` (it changes who restarts the process, not what the edge serves). The
+// route count is folded into the result so an empty table and a never-opened
+// one still differ from a populated one.
 // Still a fresh connection per poll — it must see other processes' commits
 // (same WAL-snapshot quirk as List).
 //
@@ -1172,6 +1245,34 @@ WHERE kind = 'instance' AND next_due > 0 AND next_due <= ? ORDER BY host`, now)
 // db_path is hashed too (issue #69): a re-add that only re-points a route's
 // database must reach a running edge, or the activator keeps waking the host
 // on the stale cached path.
+//
+// `region` and `fleet_box` are hashed for the customer-fleets placement path,
+// and the two-box e2e (internal/edge/fleet_e2e_test.go) is what proved they
+// have to be: a failover restamp (ReconcileFleetBindings -> SetFleetBox,
+// box-a -> box-b) left the old aggregate byte-identical and the edge kept
+// dispatching to the box that had died — rule 1 pointing at a corpse the
+// moment it re-dialed, with no operator around to SIGHUP, because a restamp
+// is UNATTENDED where an operator's `carlos route` edit is not. Note that a
+// LENGTH-based fold would not have fixed it either: fleet box labels are
+// overwhelmingly the same length as each other ("pi-1"/"pi-2",
+// "box-a"/"box-b"), which is precisely the blind spot hashing the values
+// closes.
+//
+// The fleets and fleet_boxes tables are hashed into the SAME digest, each
+// under its own section marker so a value can never migrate across sections
+// and cancel a change out. That is what lets the edge's Watch poll
+// (edge.go:830) notice a fleet mutation — a new box, a detach, a token
+// rotation — and reload, exactly as it notices a route write. Both tables'
+// `rev` counters (bumped by UpsertFleet, AddFleetBox, SetFleetBoxToken,
+// SetFleetBoxStatus) are hashed alongside their columns: with content
+// hashing they are belt-and-braces rather than load-bearing, but they keep
+// the guarantee true for any future writer that mutates a row into a
+// byte-identical shape.
+//
+// The ORDER BY clauses are what make the digest deterministic across polls;
+// a hypothetical reordering would only cost a redundant reload (idempotent),
+// never a missed change — the failure mode worth engineering against is the
+// false NEGATIVE.
 func (r *Registry) Fingerprint() (string, error) {
 	db, err := sql.Open("sqlite", r.path)
 	if err != nil {
@@ -1182,7 +1283,8 @@ func (r *Registry) Fingerprint() (string, error) {
 		return "", err
 	}
 	rows, err := db.Query(`
-SELECT rowid, status, socket, addr, version, hibernate, channel, backing, tunnel, db_path
+SELECT rowid, status, socket, addr, version, hibernate, channel, backing, tunnel,
+       db_path, region, fleet_box
 FROM routes ORDER BY rowid`)
 	if err != nil {
 		return "", err
@@ -1192,16 +1294,59 @@ FROM routes ORDER BY rowid`)
 	n := 0
 	for rows.Next() {
 		var rowid, hibernate int64
-		var status, socket, addr, version, channel, backing, tunnel, dbPath string
-		if err := rows.Scan(&rowid, &status, &socket, &addr, &version, &hibernate, &channel, &backing, &tunnel, &dbPath); err != nil {
+		var status, socket, addr, version, channel, backing, tunnel, dbPath, region, fleetBox string
+		if err := rows.Scan(&rowid, &status, &socket, &addr, &version, &hibernate,
+			&channel, &backing, &tunnel, &dbPath, &region, &fleetBox); err != nil {
 			return "", err
 		}
-		fmt.Fprintf(h, "%d\x1f%s\x1f%s\x1f%s\x1f%s\x1f%d\x1f%s\x1f%s\x1f%s\x1f%s\x1e",
-			rowid, status, socket, addr, version, hibernate, channel, backing, tunnel, dbPath)
+		fmt.Fprintf(h, "%d\x1f%s\x1f%s\x1f%s\x1f%s\x1f%d\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s\x1e",
+			rowid, status, socket, addr, version, hibernate, channel, backing, tunnel,
+			dbPath, region, fleetBox)
 		n++
 	}
 	if err := rows.Err(); err != nil {
 		return "", err
 	}
+
+	// Section marker: everything after this belongs to fleets, never to
+	// routes — without it a fleet name could in principle produce the same
+	// byte stream a route column did and mask a change.
+	fmt.Fprint(h, "\x1dfleets\x1e")
+	frows, err := db.Query(`SELECT name, account, bucket, rev FROM fleets ORDER BY name`)
+	if err != nil {
+		return "", err
+	}
+	defer frows.Close()
+	for frows.Next() {
+		var name, account, bucket string
+		var rev int64
+		if err := frows.Scan(&name, &account, &bucket, &rev); err != nil {
+			return "", err
+		}
+		fmt.Fprintf(h, "%s\x1f%s\x1f%s\x1f%d\x1e", name, account, bucket, rev)
+	}
+	if err := frows.Err(); err != nil {
+		return "", err
+	}
+
+	fmt.Fprint(h, "\x1dfleet_boxes\x1e")
+	brows, err := db.Query(`SELECT fleet, label, token_hash, status, rev
+FROM fleet_boxes ORDER BY fleet, label`)
+	if err != nil {
+		return "", err
+	}
+	defer brows.Close()
+	for brows.Next() {
+		var fleet, label, tokenHash, status string
+		var rev int64
+		if err := brows.Scan(&fleet, &label, &tokenHash, &status, &rev); err != nil {
+			return "", err
+		}
+		fmt.Fprintf(h, "%s\x1f%s\x1f%s\x1f%s\x1f%d\x1e", fleet, label, tokenHash, status, rev)
+	}
+	if err := brows.Err(); err != nil {
+		return "", err
+	}
+
 	return fmt.Sprintf("%d:%x", n, h.Sum(nil)), nil
 }

@@ -26,10 +26,12 @@ import (
 	"net/http"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/carlosframework/platform/internal/provision"
+	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/status"
 )
@@ -173,6 +175,112 @@ type instanceListRecord struct {
 	// rather than going on serving that box's last-known version as if it
 	// were current. The deploy watch does NOT read this field.
 	StagedVersion string `json:"staged_version"`
+	// Health is the same one-word state the Running tab's column shows,
+	// computed by instanceHealth below from the registry row joined with the
+	// metrics sweep. Additive on the wire (a client that never heard of it
+	// keeps parsing the record it always parsed) and annotation-grade: a
+	// record whose health could not be computed still lists, reading
+	// "Setting up" rather than failing the call.
+	Health string `json:"health"`
+}
+
+// instanceHealth computes each record host's health word the same way the
+// Running tab does — registry row joined with the metrics sweep — so the
+// API, the CLI and the page can never disagree about an instance's state.
+// A record with no registry row yet is still provisioning: "Setting up".
+// Failures degrade to that same word rather than erroring the list: health
+// here is an annotation on the record, not the record.
+//
+// The tenant boundary is the recs slice and nothing else. recs arrives
+// already scoped to one account+app (provision.ListRecords under that app's
+// own prefix), and every lookup below is keyed on a host drawn FROM recs —
+// the registry read returns the whole box's routes, including other tenants',
+// and none of them can enter hosts, unitByHost or the answer. That matters
+// twice over: OwnerAppMetrics' allowlist is exactly the hosts and stamped
+// units it is handed, so a foreign unit name reaching unitByHost would widen
+// the metrics view past the caller's own app.
+func (s *Server) instanceHealth(ctx context.Context, recs []provision.Record) map[string]string {
+	out := make(map[string]string, len(recs))
+	for _, rec := range recs {
+		out[rec.Host] = "Setting up"
+	}
+	if s.cfg.Registry == "" {
+		// A console with no registry configured cannot know any route's
+		// state; opening "" would hand sqlite a throwaway temp DB and answer
+		// the same "Setting up" a page later, having created a file for it.
+		return out
+	}
+	reg, err := openRegistry(s.cfg.Registry)
+	if err != nil {
+		log.Printf("console: api instances health: registry %s: %v", s.cfg.Registry, err)
+		return out
+	}
+	routes, err := reg.List()
+	if err != nil {
+		log.Printf("console: api instances health: registry list: %v", err)
+		return out
+	}
+	byHost := make(map[string]registry.Route, len(routes))
+	for _, rt := range routes {
+		byHost[rt.Host] = rt
+	}
+	// routeFor is the join reduced to the routes that ANSWER for these
+	// records, built once and used by both loops so the two can never drift.
+	routeFor := make(map[string]registry.Route, len(recs))
+	var hosts []string
+	unitByHost := map[string]string{}
+	for _, rec := range recs {
+		rt, ok := byHost[rec.Host]
+		if !ok {
+			continue // no route minted yet: the record stays "Setting up"
+		}
+		// A row stamped to another app or account is not this record's route.
+		// The box's own reconcile pass says so — it refuses to converge such
+		// a row ("exists but was not minted by this pass — leaving it
+		// alone", reconcile.go) — and reporting it here would be worse than
+		// useless twice: the caller would read a neighbour's health word as
+		// its own instance's, and the neighbour's stamped Unit would enter
+		// unitByHost, widening OwnerAppMetrics' allowlist past this app's own
+		// units. An UNSTAMPED row (either column empty: hand-added, or minted
+		// before the column existed) still joins — refusing those would read
+		// live instances as forever "Setting up".
+		if (rt.App != "" && rt.App != rec.App) || (rt.Account != "" && rt.Account != rec.Account) {
+			continue
+		}
+		routeFor[rec.Host] = rt
+		hosts = append(hosts, rec.Host)
+		if rt.Unit != "" {
+			unitByHost[rec.Host] = rt.Unit
+		}
+	}
+	am, err := s.OwnerAppMetrics(ctx, hosts, unitByHost)
+	if err != nil {
+		// An unreadable sweep is not knowledge that these instances are
+		// down: every host reads as not-reporting below, which healthWord
+		// turns into "No readings" or "Not responding" per expectsReadings —
+		// the same answer the page gives when the sweep is unavailable.
+		log.Printf("console: api instances health: metrics: %v", err)
+		am = nil
+	}
+	rep := make(map[string]bool, len(am))
+	for _, m := range am {
+		if m.Reporting() {
+			rep[m.Host] = true
+		}
+	}
+	for _, rec := range recs {
+		rt, ok := routeFor[rec.Host]
+		if !ok {
+			continue
+		}
+		status := rt.Status
+		if status == "" {
+			status = "ready" // registry contract: empty status means ready
+		}
+		out[rec.Host] = healthWord(rt.Kind, status, rt.Hibernate, rep[rec.Host],
+			expectsReadings(rt.Provisioned, rt.Unit, rt.Backing))
+	}
+	return out
 }
 
 // stagedVersions builds a host -> version map from every NON-STALE box's own
@@ -223,7 +331,16 @@ func stagedVersions(ctx context.Context, s release.Store, now time.Time) map[str
 // handleAPIInstanceList answers `carlos instances list`: this app's records,
 // capped and honest about the cap, each carrying its best-effort
 // staged_version (Task 8, issue #78) — fresh-ish while some box keeps
-// reporting the host, dropped rather than stale once none does.
+// reporting the host, dropped rather than stale once none does — and its
+// health word, plus the same q/health/limit/cursor controls the Running tab
+// has, applied SERVER-side so the CLI and the page filter identically.
+//
+// Every addition is additive on the wire and defaults to today's answer: no
+// params means the full `instanceListMax` page, `instances` and `truncated`
+// exactly as before, with `health` on each record and `total`/`counts`/
+// `next_cursor` alongside. Counts cover every record regardless of the
+// filter — they are the whole app's health story, and a filtered count could
+// not lead anywhere.
 func (s *Server) handleAPIInstanceList(w http.ResponseWriter, r *http.Request) {
 	_, acct, app, ok := s.instanceGate(w, r)
 	if !ok {
@@ -238,11 +355,57 @@ func (s *Server) handleAPIInstanceList(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	versions := stagedVersions(ctx, s.cfg.Releases, time.Now())
-	out := make([]instanceListRecord, len(recs))
-	for i, rec := range recs {
-		out[i] = instanceListRecord{Record: rec, StagedVersion: versions[rec.Host]}
+	params := r.URL.Query()
+	q := parseInstanceQuery(params)
+	// The default stays the whole cap, so a client that sends no limit gets
+	// the answer it always got. A limit outside (0, instanceListMax) is
+	// ignored rather than refused — a bad page size is not worth an error
+	// where the honest full page is right there.
+	limit := instanceListMax
+	if raw := params.Get("limit"); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n > 0 && n < instanceListMax {
+			limit = n
+		}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"instances": out, "truncated": truncated})
+	health := s.instanceHealth(ctx, recs)
+	counts := map[string]int{}
+	matched := make([]instanceListRecord, 0, len(recs))
+	for _, rec := range recs {
+		h := health[rec.Host]
+		counts[h]++
+		if q.Q != "" && !strings.Contains(rec.Host, q.Q) {
+			continue
+		}
+		if q.Health != "" && h != q.Health {
+			continue
+		}
+		matched = append(matched, instanceListRecord{Record: rec, StagedVersion: versions[rec.Host], Health: h})
+	}
+	total := len(matched)
+	// provision.ListRecords returns records host-sorted and nothing above
+	// re-orders them, which is the whole basis of the cursor: "resume after
+	// this host" only means one page in a stable order.
+	start := 0
+	if after, ok := decodeInstanceCursor(q.Cursor); ok {
+		for i, rec := range matched {
+			if rec.Host > after {
+				start = i
+				break
+			}
+			start = i + 1
+		}
+	}
+	next := ""
+	end := start + limit
+	if end < total {
+		next = encodeInstanceCursor(matched[end-1].Host)
+	} else {
+		end = total
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"instances": matched[start:end], "truncated": truncated,
+		"total": total, "counts": counts, "next_cursor": next,
+	})
 }
 
 // handleAPIInstanceGet answers one record. A host with no record is the
@@ -338,8 +501,30 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 			}
 		}
 	}
+	// A fleet-placed app (customer-fleets plan, `carlos apps place`) governs
+	// every one of its instances' Region uniformly — spec's "one flag on the
+	// app, all its instances follow" (appPlacement, fleets.go) — so when a
+	// placement exists it OVERRIDES whatever the request body sent, and the
+	// ordinary region/allow-list validation below never runs at all: a
+	// "fleet/<name>" value would fail provision.ValidRegion's shape anyway
+	// (no "/"), which is exactly why this has to be a check made BEFORE
+	// that validation, not alongside it.
+	reg, err := openRegistry(s.cfg.Registry)
+	if err != nil {
+		log.Printf("console: api instances create %s/%s: open registry: %v", acct.Sqid, app, err)
+		jsonError(w, http.StatusBadGateway, "could not check this app's placement")
+		return
+	}
+	placed, err := s.appPlacement(reg, acct, app)
+	if err != nil {
+		log.Printf("console: api instances create %s/%s: check placement: %v", acct.Sqid, app, err)
+		jsonError(w, http.StatusBadGateway, "could not check this app's placement")
+		return
+	}
 	region := strings.TrimSpace(req.Region)
-	if !provision.ValidRegion(region) || !instanceRegionAllowed(m.Regions, region) {
+	if placed != "" {
+		region = placed
+	} else if !provision.ValidRegion(region) || !instanceRegionAllowed(m.Regions, region) {
 		msg := "invalid region"
 		if len(m.Regions) > 0 {
 			msg = "region " + region + " is not one this app runs in — allowed: " + strings.Join(m.Regions, ", ")

@@ -618,14 +618,27 @@ func httpPostWebhook(url string, body []byte) error {
 // metrics_probes.go and probes.go — the production seam metricsLoop uses,
 // never called from a test (host_test.go's convention: tests inject
 // fixtures, never touch /proc or a syscall).
-func realSampleProbes(execRoot string) sampleProbes {
+//
+// stampedUnits is re-read inside the units probe rather than captured as a
+// slice, because sampleProbes is built ONCE and read every tick: a snapshot
+// taken here would pin the stamped set to whatever the registry held at agent
+// start, and a route stamped this afternoon would go unsampled until the next
+// restart. A nil func means "no stamped units" — the darwin/dev shape, and
+// what every test double passes.
+func realSampleProbes(execRoot string, stampedUnits func() []string) sampleProbes {
 	return sampleProbes{
 		procStat: readProcStat,
 		loadavg:  readLoadAvg,
 		memFrac:  readMemFrac,
 		diskFrac: readDiskFrac,
-		units:    func() map[string]unitRaw { return realUnitReadings(execRoot) },
-		now:      time.Now,
+		units: func() map[string]unitRaw {
+			var stamped []string
+			if stampedUnits != nil {
+				stamped = stampedUnits()
+			}
+			return realUnitReadings(execRoot, stamped)
+		},
+		now: time.Now,
 	}
 }
 
@@ -633,11 +646,18 @@ func realSampleProbes(execRoot string) sampleProbes {
 // each one's cgroup usage — the production units func sampleProbes.units
 // wraps. Keyed by UNIT NAME (what the console matches against), read from the
 // unit's own cgroup DIRECTORY (which for a tenant instance is a level down;
-// see listCarlosUnits) — plus, when delegation is armed, the per-host
-// exec-child cgroups under execRoot (keyed carlos-exec@<host>; see
-// listExecCgroups).
-func realUnitReadings(execRoot string) map[string]unitRaw {
+// see listCarlosUnits) — plus the operator-stamped bespoke units named in
+// stamped (registry Route.Unit; see listStampedUnits) and, when delegation is
+// armed, the per-host exec-child cgroups under execRoot (keyed
+// carlos-exec@<host>; see listExecCgroups).
+//
+// The three scans may overlap — a stamped unit that also matches the carlos-
+// convention is discovered twice — and the map write below is what dedupes
+// them: both entries name the same unit and the same cgroup dir, so the
+// second read is redundant, never contradictory.
+func realUnitReadings(execRoot string, stamped []string) map[string]unitRaw {
 	units := listCarlosUnits(cgroupSliceDir)
+	units = append(units, listStampedUnits(cgroupSliceDir, stamped)...)
 	units = append(units, listExecCgroups(execRoot)...)
 	if len(units) == 0 {
 		return nil
@@ -693,16 +713,48 @@ func loadAlertState(path, box string) metrics.AlertState {
 	return st
 }
 
+// metricsBoxLabel resolves the label metrics/alerts publish under — pulled
+// out of metricsLoop as its own pure seam (I5, final customer-fleets review)
+// so it is testable without a bucket, mirroring how statusTick takes an
+// explicit labelOverride rather than re-deriving it inline.
+//
+// It must be the SAME resolved identity statusLoop uses
+// (fleetidentity.go's FleetIdentity.Label, the operator-chosen
+// fleet_boxes.label the edge actually dials), NEVER status.Label(machineID)'s
+// hashed pseudonym, when this is a fleet box. Diverging from statusLoop here
+// would put this box's heartbeat under one label
+// (fleets/<fleet>/status/boxes/<label>.json) and its metrics under a
+// DIFFERENT one (status.Label's hash), which breaks the fleet-channel
+// identity a customer's monitoring page keys everything by — see
+// fleetidentity.go's doc comment for why the hashed pseudonym is wrong here
+// at all. An invalid (not merely absent) identity degrades to the hashed
+// label rather than disabling metrics outright, mirroring statusLoop's own
+// degrade-don't-disable choice.
+func metricsBoxLabel(getenv func(string) string, machineID string) string {
+	if identity, err := resolveFleetIdentity(getenv); err == nil {
+		return identity.Label
+	} else if !errors.Is(err, errNotFleetBox) {
+		log.Printf("agent: %v — metrics will publish under the hashed pseudonym instead", err)
+	}
+	return status.Label(machineID)
+}
+
 // metricsLoop runs the metrics sampler's 60s tick forever, once armed — thin
 // and untested by the same convention as statusLoop/adoptLoop: everything
-// with behavior lives in sampler.tick, metricsFlush, and alertTick, all
-// exercised above with fixtures. Missing status/deployment bucket config
-// disables the loop with one log line, the same "a box with no store is
-// still a valid deployment" shape every other optional loop in this package
-// uses. Flush runs every 5th tick (5 minutes at the 60s tick cadence);
-// alertTick runs every tick, since a threshold breach deserves faster
-// detection than a metrics flush does.
-func metricsLoop(execRoot string) {
+// with behavior lives in sampler.tick, metricsFlush, alertTick, and
+// metricsBoxLabel, all exercised above with fixtures. Missing
+// status/deployment bucket config disables the loop with one log line, the
+// same "a box with no store is still a valid deployment" shape every other
+// optional loop in this package uses. Flush runs every 5th tick (5 minutes
+// at the 60s tick cadence); alertTick runs every tick, since a threshold
+// breach deserves faster detection than a metrics flush does.
+//
+// stampedUnits is the sweep's one registry seam (agent.go's
+// stampedUnitNames): the bespoke units to sample alongside the carlos- ones,
+// re-read once per tick so a freshly stamped route is picked up within a
+// minute. It is a func, not the registry handle, so this loop keeps its "no
+// state but a bucket and /proc" shape; nil = none.
+func metricsLoop(execRoot string, stampedUnits func() []string) {
 	// This loop is always on and shares a process with the agent that serves
 	// this box's traffic, so a panic in it — an unreadable cgroup shape, a
 	// nil no one expected — must not take the box down with it. Monitoring
@@ -714,28 +766,44 @@ func metricsLoop(execRoot string) {
 	}()
 
 	ctx := context.Background()
-	bucket := resolveStatusBucket(os.Getenv)
-	if bucket == "" {
-		log.Printf("agent: metrics loop disabled: neither CARLOS_STATUS_BUCKET nor CARLOS_DEPLOYMENT_BUCKET is set")
-		return
-	}
-	s, err := release.NewS3Store(ctx, bucket)
+	// Same selection rule statusLoop uses, in one place for both (agent.go's
+	// openStatusStore): a status/deployment bucket wins and keeps direct S3;
+	// a fleet box with neither set publishes through the edge's store door.
+	raw, target, err := openStatusStore(ctx, os.Getenv)
 	if err != nil {
-		log.Printf("agent: metrics loop disabled: %v", err)
+		if errors.Is(err, errNoStatusStore) {
+			log.Printf("agent: metrics loop disabled: neither CARLOS_STATUS_BUCKET nor CARLOS_DEPLOYMENT_BUCKET is set")
+		} else {
+			log.Printf("agent: metrics loop disabled: %v", err)
+		}
 		return
 	}
+	// s is what metricsFlush/alertTick actually read/write through: the same
+	// CARLOS_STATUS_PREFIX rebase statusLoop applies (release.NewPrefixStore),
+	// so a fleet box's metrics/alerts land under its own fleets/<name>/
+	// namespace instead of the shared metrics/boxes/ + alerts/boxes/ paths a
+	// platform box uses — without this, a customer's raw metrics would
+	// surface on the platform operator's monitoring page (console
+	// metricsview lists metrics/boxes/) and an alert would page the
+	// platform's own webhook for customer hardware. Empty prefix (every
+	// platform box today) is a pure passthrough — see the package doc
+	// comment's CARLOS_STATUS_PREFIX entry. resolveStatusPrefix, not a bare
+	// env read: on a door-backed fleet box an empty prefix would put every
+	// flush outside the door's write ACL, so that branch defaults to
+	// fleets/<fleet>/.
+	s := release.NewPrefixStore(raw, resolveStatusPrefix(os.Getenv))
 
-	box := status.Label(readMachineID())
+	box := metricsBoxLabel(os.Getenv, readMachineID())
 	statePath := filepath.Join(dataDir(), "monitor", "alerts.json")
 	st := loadAlertState(statePath, box)
 	rules := metrics.RulesFromEnv(os.Getenv)
 	logRejectedAlertOverrides(os.Getenv)
 	webhookURL := os.Getenv("CARLOS_ALERT_WEBHOOK")
 
-	log.Printf("agent: metrics loop armed (60s ticks, 5min flush), publishing to bucket %s", bucket)
+	log.Printf("agent: metrics loop armed (60s ticks, 5min flush), publishing to %s", target)
 
 	sm := &sampler{}
-	probes := realSampleProbes(execRoot)
+	probes := realSampleProbes(execRoot, stampedUnits)
 	tick := 0
 	for {
 		time.Sleep(60 * time.Second)

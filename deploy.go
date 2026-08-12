@@ -14,6 +14,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"net/url"
 	"os/exec"
 	"sort"
 	"strings"
@@ -61,7 +62,7 @@ func runDeploy(args []string) {
 	acct := apiAccount(acctRaw, acctIDRaw)
 	printUsing(stdout, sess) // printed HERE, once: runShipAPI's own banner is suppressed below
 	ctx := context.Background()
-	recs, _, err := sess.instanceList(ctx, acct, *app)
+	recs, _, _, err := sess.instanceList(ctx, acct, *app, "", "")
 	if err != nil {
 		log.Fatalf("deploy: list instances: %v", err)
 	}
@@ -108,7 +109,23 @@ func runDeploy(args []string) {
 	for _, h := range hosts {
 		targets = append(targets, watchTarget{Host: h, Origin: watchOrigin(h)})
 	}
-	if err := watchVersion(stdout, targets, *ver, *timeout, 2*time.Second); err != nil {
+	diag := &watchDiagnostics{
+		// A timed-out host's wake reason, from the platform log stream —
+		// scoped tight (one host, errors only, the watch's own recent past)
+		// so a diagnosis this may print was caused by THIS deploy, not an
+		// incident from earlier in the day.
+		wakeReason: func(host string) string {
+			q := url.Values{"stream": {"platform"}, "level": {"error"},
+				"host": {host}, "since": {"15m"}, "limit": {"1"}}
+			res, err := sess.logsGet(ctx, acct, *app, q)
+			if err != nil || len(res.Records) == 0 {
+				return ""
+			}
+			return res.Records[len(res.Records)-1].Msg
+		},
+		logsHint: fmt.Sprintf("carlos logs -app %s -account %s -stream platform", *app, acct.Seg),
+	}
+	if err := watchVersion(stdout, targets, *ver, *timeout, 2*time.Second, diag); err != nil {
 		log.Fatalf("deploy: %v", err)
 	}
 }
@@ -387,7 +404,17 @@ var watchOrigin = func(host string) string { return "https://" + host }
 // poll one stale cached hit for the whole timeout and report a healthy
 // deploy as failed. The attempt counter is sufficient (no randomness
 // needed): each request just needs to differ from the ones before it.
-func watchVersion(w io.Writer, targets []watchTarget, ver string, timeout, interval time.Duration) error {
+// watchDiagnostics enriches watchVersion's timeout report (issue #131's
+// tail): wakeReason answers "why is this host down" from the platform log
+// stream — the fact that used to be journal-only — and logsHint names the
+// command that shows the member the whole timeline. Nil (store-mode deploys,
+// tests that aren't about the report) changes nothing.
+type watchDiagnostics struct {
+	wakeReason func(host string) string // last platform-stream error for host; "" = none found
+	logsHint   string                   // the follow-up command, in the member's own flags
+}
+
+func watchVersion(w io.Writer, targets []watchTarget, ver string, timeout, interval time.Duration, diag *watchDiagnostics) error {
 	// pending is a slice, not a map, so target order stays stable across
 	// sweeps — the goroutines below write into an indexed result slice keyed
 	// off this same order, and the "live" lines print in that order once the
@@ -485,9 +512,20 @@ func watchVersion(w io.Writer, targets []watchTarget, ver string, timeout, inter
 			}
 			sort.Strings(hosts)
 			var b strings.Builder
-			fmt.Fprintf(&b, "timed out waiting for %s to serve %s (route not minted yet or a wake failing? try `carlos instances -app <a>`):", strings.Join(hosts, ", "), ver)
+			fmt.Fprintf(&b, "timed out waiting for %s to serve %s:", strings.Join(hosts, ", "), ver)
 			for _, h := range hosts {
 				fmt.Fprintf(&b, "\n  %s: %s", h, last[h])
+				// The reason a wake failed used to be journal-only (#131);
+				// now the platform log stream carries it member-safe, so a
+				// timeout report can SAY it instead of guessing at causes.
+				if diag != nil && diag.wakeReason != nil {
+					if r := diag.wakeReason(h); r != "" {
+						fmt.Fprintf(&b, "\n      %s", r)
+					}
+				}
+			}
+			if diag != nil && diag.logsHint != "" {
+				fmt.Fprintf(&b, "\nfull timeline: %s", diag.logsHint)
 			}
 			return errors.New(b.String())
 		}

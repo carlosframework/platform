@@ -61,9 +61,20 @@ func main() {
 		runDeploy(args)
 	case "restart":
 		runRestart(args)
+	case "store":
+		runStore(args)
+	case "logs":
+		runLogs(args)
 	case "channels":
 		runChannels(args)
 	case "releases":
+		// One sub-verb, `retention` — the `carlos version target` judgment
+		// call: flags-only verbs stay flat until a word genuinely names a
+		// different action, and a policy write is not a listing.
+		if len(args) > 0 && args[0] == "retention" {
+			runReleasesRetention(args[1:])
+			return
+		}
 		runReleases(args)
 	case "rollback":
 		runRollback(args)
@@ -75,6 +86,8 @@ func main() {
 		RunAccounts(args)
 	case "apps":
 		RunApps(args)
+	case "fleets":
+		RunFleets(args)
 	case "env":
 		RunEnv(args)
 	case "secrets":
@@ -115,13 +128,17 @@ One binary, three roles. "carlos <command> -h" prints a command's own flags.
 
 Your apps — ship and run software on a CARLOS deployment
   auth            log in, see who this terminal is, log out
-  apps            create | delete | restore an app name
+  apps            create | place | delete | restore an app name — -place
+                   fleet/<f> claims and places in one step, and "apps place"
+                   repoints an app's routes and instances onto a customer
+                   fleet or back to ""
   ship            publish a release of an app — -label and -notes name it,
                    and -version is optional once a version target is set
   promote         move a version up the ladder: canary → edge → beta → stable
                    (reaching stable cuts the release's semver tag)
   deploy          ship + promote + wait until the URL serves the new version
   restart         cycle an app's instances — no new version, no config change
+  store           object storage for an app: create | status | grant | rotate
   rollback        point a channel back at an earlier version
   channels        show what each of an app's channels is serving
   releases        every version shipped, newest first, with labels and tags
@@ -130,12 +147,19 @@ Your apps — ship and run software on a CARLOS deployment
   env             plain per-app config vars: set | unset | list
   secrets         sealed per-app secrets: set | unset | list | genkey
   instances       an app's instances: enable | create | list | delete
+  logs            an app's merged log timeline: its own output plus platform
+                   events (wakes, restarts, failures); -f follows live
   ledger          open ledgers: append | head | list | publish | blob | verify
   vet             check a release against the platform contract
 
 Your deployment — stand up and administer boxes, routes and accounts
   bootstrap       prepare a host: units, dirs, user
   accounts        the tenancy primitive: create | list | migrate
+  fleets          account-owned groups of remote boxes that dial this
+                   console: create | add-box | rotate-token | tag-box |
+                   detach-box | ls — box tokens print exactly once, at mint
+                   or rotate, and a compromised box needs detach-box, not
+                   rotate-token
   add             route a hostname on this box to an app
   remove          drop one of this box's routes
   route           repoint a route's channel or config environment, grant or

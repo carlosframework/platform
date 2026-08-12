@@ -32,6 +32,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/appconfig"
+	"github.com/carlosframework/platform/internal/applog"
 	"github.com/carlosframework/platform/internal/caps"
 	"github.com/carlosframework/platform/internal/ledger"
 )
@@ -216,7 +217,11 @@ func apiAccount(raw, rawID *string) apiAcct {
 func apiPath(a apiAcct, app, tail string) string {
 	p := "/api/cli/apps/" + url.PathEscape(a.Seg) + "/" + url.PathEscape(app) + tail
 	if a.Exact {
-		p += "?exact=sqid"
+		sep := "?"
+		if strings.Contains(p, "?") {
+			sep = "&"
+		}
+		p += sep + "exact=sqid"
 	}
 	return p
 }
@@ -361,20 +366,37 @@ func (s *apiSession) promote(ctx context.Context, a apiAcct, app, version, chann
 // apiCreateAppResult carries what `carlos apps create` prints: the console's
 // canonical account sqid (the segment the caller typed may have been a
 // name), the normalized app name, and the app's console page.
+// Placement is what the console actually stored for the "place" field this
+// call's request carried — "" for both "no place was requested" and "a
+// place WAS requested but did not stick" (an older console that never
+// echoes the field at all leaves this at the same "" zero value
+// encoding/json gives an explicit empty string, which is exactly what makes
+// it usable as the one signal runAppsCreate needs — see
+// placementMismatchErr, apps.go).
 type apiCreateAppResult struct {
-	Account string `json:"account"`
-	App     string `json:"app"`
-	URL     string `json:"url"`
+	Account   string `json:"account"`
+	App       string `json:"app"`
+	URL       string `json:"url"`
+	Placement string `json:"placement"`
 }
 
 // createApp claims one app name through the console — the API door onto the
 // same claim the browser's New app form makes. The path is the literal
 // `new` segment (mirroring /a/{sqid}/apps/new), which apiPath builds when
 // handed "new" as the app.
-func (s *apiSession) createApp(ctx context.Context, a apiAcct, app string) (apiCreateAppResult, error) {
+//
+// place is "" or a "fleet/<name>" target (runAppsCreate's -place flag,
+// already grammar-checked client-side before this is ever called) — the
+// server (handleAPICreateApp, internal/console/apicli.go) applies the SAME
+// two checks `carlos apps place` uses on its own target (grammar again,
+// server-side, plus fleet ownership) before the app is created, so an
+// invalid or foreign place refuses the whole create rather than silently
+// creating an unplaced app.
+func (s *apiSession) createApp(ctx context.Context, a apiAcct, app, place string) (apiCreateAppResult, error) {
 	in := struct {
-		Name string `json:"name"`
-	}{app}
+		Name  string `json:"name"`
+		Place string `json:"place,omitempty"`
+	}{app, place}
 	status, body, err := s.postJSON(ctx, apiPath(a, "new", ""), in)
 	if err != nil {
 		return apiCreateAppResult{}, err
@@ -449,6 +471,55 @@ func (s *apiSession) restart(ctx context.Context, a apiAcct, app string) (apiRes
 	var res apiRestartResult
 	if err := json.Unmarshal(body, &res); err != nil {
 		return apiRestartResult{}, fmt.Errorf("restart: unreadable response: %w", err)
+	}
+	return res, nil
+}
+
+// apiRetentionResult mirrors the console's retention answer: the policy as
+// recorded, plus the console's own count of currently-eligible versions —
+// computed console-side because this terminal has no bucket. Eligible is a
+// pointer: nil means the console could not compute the count, which the CLI
+// says out loud rather than printing a lying zero.
+type apiRetentionResult struct {
+	Account          string   `json:"account"`
+	App              string   `json:"app"`
+	Keep             int      `json:"keep"`
+	Off              bool     `json:"off"`
+	DryRun           bool     `json:"dry_run"`
+	Eligible         *int     `json:"eligible"`
+	Total            int      `json:"total"`
+	EligibleVersions []string `json:"eligible_versions"`
+}
+
+func (s *apiSession) retention(ctx context.Context, a apiAcct, app string) (apiRetentionResult, error) {
+	status, body, err := s.getJSON(ctx, apiPath(a, app, "/retention"))
+	return decodeRetention(status, body, err)
+}
+
+func (s *apiSession) setRetention(ctx context.Context, a apiAcct, app string, keep int, off, dryRun bool) (apiRetentionResult, error) {
+	in := struct {
+		Keep   int  `json:"keep,omitempty"`
+		Off    bool `json:"off,omitempty"`
+		DryRun bool `json:"dry_run,omitempty"`
+	}{keep, off, dryRun}
+	status, body, err := s.postJSON(ctx, apiPath(a, app, "/retention"), in)
+	return decodeRetention(status, body, err)
+}
+
+func decodeRetention(status int, body []byte, err error) (apiRetentionResult, error) {
+	if err != nil {
+		return apiRetentionResult{}, err
+	}
+	if status != http.StatusOK {
+		if status == http.StatusNotFound {
+			return apiRetentionResult{}, fmt.Errorf("%w — or this console predates `carlos releases retention` "+
+				"(deploy a console built from current main)", apiErrorFromBody(status, body))
+		}
+		return apiRetentionResult{}, apiErrorFromBody(status, body)
+	}
+	var res apiRetentionResult
+	if err := json.Unmarshal(body, &res); err != nil {
+		return apiRetentionResult{}, fmt.Errorf("retention: unreadable response: %w", err)
 	}
 	return res, nil
 }
@@ -665,6 +736,162 @@ func (s *apiSession) restoreApp(ctx context.Context, a apiAcct, app string) (api
 		return apiRestoreResult{}, fmt.Errorf("apps restore: unreadable response: %w", err)
 	}
 	return apiRestoreResult{Note: res.Note}, nil
+}
+
+// ---- object storage (issue #55) ---------------------------------------------
+//
+// apiStoreReply mirrors (*console.Server).storeReply's JSON exactly
+// (internal/console/apistore.go): app, this DEPLOYMENT's backend (""
+// unconfigured), the three record blocks (declared/grant/provisioned,
+// null-or-present — a client reads them rather than testing for absence),
+// the env names this store delivers, whether a rotation is only half
+// finished, and which delivered variables have not reached the app's config
+// yet.
+//
+// The three block types are redeclared here rather than imported from
+// internal/objstore: this package (main, the CLI binary) does not otherwise
+// import that package, and pulling it in for three struct shapes this client
+// only ever decodes (never constructs server-side logic from) would be
+// coupling this binary to the console's storage internals for no reason a
+// wire client has. Field names and JSON tags are kept byte-for-byte
+// identical to objstore.Declared/GrantBlock/Provisioned so a decode here can
+// never silently drop a field the server sends.
+type apiStoreDeclared struct {
+	EnvPrefix string    `json:"env_prefix"`
+	At        time.Time `json:"at"`
+	By        string    `json:"by"`
+}
+
+type apiStoreGrantBlock struct {
+	Backend string    `json:"backend"`
+	Bucket  string    `json:"bucket,omitempty"` // the resolved bucket (minted or adopted; the record does not distinguish)
+	At      time.Time `json:"at"`
+	By      string    `json:"by"`
+}
+
+type apiStoreProvisioned struct {
+	Bucket    string    `json:"bucket"`
+	Region    string    `json:"region"`
+	Endpoint  string    `json:"endpoint,omitempty"`
+	IAMUser   string    `json:"iam_user"`
+	UserARN   string    `json:"user_arn"`
+	KeyID     string    `json:"key_id"`
+	PrevKeyID string    `json:"prev_key_id,omitempty"`
+	At        time.Time `json:"at"`
+}
+
+type apiStoreReply struct {
+	App           string               `json:"app"`
+	Backend       string               `json:"backend"`
+	Declared      *apiStoreDeclared    `json:"declared"`
+	Grant         *apiStoreGrantBlock  `json:"grant"`
+	Provisioned   *apiStoreProvisioned `json:"provisioned"`
+	EnvNames      []string             `json:"env_names"`
+	PendingFinish bool                 `json:"pending_finish"`
+	MissingVars   []string             `json:"missing_vars"`
+}
+
+// storeCreate asks the console to declare (or re-declare) a store for app,
+// under envPrefix ("" takes the console's own default — objstore.
+// DefaultEnvPrefix). Mirrors restart's shape (apimode.go:438): postJSON, a
+// 200 decodes, anything else is apiErrorFromBody's job.
+//
+// The request omits env_prefix entirely (json:",omitempty") when envPrefix
+// is "", so a bare `carlos store create -app x` sends the literal `{}` body
+// handleAPIStoreCreate documents as its own default case — never a
+// zero-length body, which that door's readJSON would refuse as malformed.
+func (s *apiSession) storeCreate(ctx context.Context, a apiAcct, app, envPrefix string) (apiStoreReply, error) {
+	in := struct {
+		EnvPrefix string `json:"env_prefix,omitempty"`
+	}{envPrefix}
+	status, body, err := s.postJSON(ctx, apiPath(a, app, "/store"), in)
+	if err != nil {
+		return apiStoreReply{}, err
+	}
+	if status != http.StatusOK {
+		return apiStoreReply{}, apiErrorFromBody(status, body)
+	}
+	var out apiStoreReply
+	if err := json.Unmarshal(body, &out); err != nil {
+		return apiStoreReply{}, fmt.Errorf("store create: unreadable response: %w", err)
+	}
+	return out, nil
+}
+
+// storeGet asks the console for app's store record (`carlos store status`).
+// A 404 here is a real diagnosis, not the byte-identical membership 404
+// apiAccountApp gives — handleAPIStoreGet answers it with an actual
+// {"error": "no store is declared..."} body once membership is already
+// proven, so apiErrorFromBody's json-first decode surfaces it verbatim like
+// any other server diagnosis; no special case is needed here.
+func (s *apiSession) storeGet(ctx context.Context, a apiAcct, app string) (apiStoreReply, error) {
+	status, body, err := s.getJSON(ctx, apiPath(a, app, "/store"))
+	if err != nil {
+		return apiStoreReply{}, err
+	}
+	if status != http.StatusOK {
+		return apiStoreReply{}, apiErrorFromBody(status, body)
+	}
+	var out apiStoreReply
+	if err := json.Unmarshal(body, &out); err != nil {
+		return apiStoreReply{}, fmt.Errorf("store status: unreadable response: %w", err)
+	}
+	return out, nil
+}
+
+// storeGrant asks the console to provision app's declared store and deliver
+// its credentials (`carlos store grant`) — the one call in this file that
+// spends money in the deployment's own cloud account, gated server-side on
+// CARLOS_STORE_OPERATORS (a 403 for anyone else, member or not, surfaced
+// verbatim by apiErrorFromBody like every other server diagnosis here: this
+// client never pattern-matches the message, only prints it).
+//
+// bucket == "" mints a fresh bucket; a non-empty bucket asks the walk to
+// ADOPT that existing one instead. Same omitempty shape as storeCreate's
+// prefix: a bare `-app x` with no `-bucket` sends `{}`.
+func (s *apiSession) storeGrant(ctx context.Context, a apiAcct, app, bucket string) (apiStoreReply, error) {
+	in := struct {
+		Bucket string `json:"bucket,omitempty"`
+	}{bucket}
+	status, body, err := s.postJSON(ctx, apiPath(a, app, "/store/grant"), in)
+	if err != nil {
+		return apiStoreReply{}, err
+	}
+	if status != http.StatusOK {
+		return apiStoreReply{}, apiErrorFromBody(status, body)
+	}
+	var out apiStoreReply
+	if err := json.Unmarshal(body, &out); err != nil {
+		return apiStoreReply{}, fmt.Errorf("store grant: unreadable response: %w", err)
+	}
+	return out, nil
+}
+
+// storeRotate asks the console to cycle app's store credential
+// (`carlos store rotate`), or — with finish — to delete the previous key and
+// close the two-key window a rotation leaves open
+// (`carlos store rotate -finish`). Two different doors
+// (POST .../store/rotate vs POST .../store/rotate/finish), chosen here
+// rather than by a body field, matching the server's own route table
+// (internal/console/authcli.go) and restart's "no body, the whole request is
+// which door you POST to" shape (handleAPIStoreRotate's doc comment).
+func (s *apiSession) storeRotate(ctx context.Context, a apiAcct, app string, finish bool) (apiStoreReply, error) {
+	tail := "/store/rotate"
+	if finish {
+		tail = "/store/rotate/finish"
+	}
+	status, body, err := s.postJSON(ctx, apiPath(a, app, tail), struct{}{})
+	if err != nil {
+		return apiStoreReply{}, err
+	}
+	if status != http.StatusOK {
+		return apiStoreReply{}, apiErrorFromBody(status, body)
+	}
+	var out apiStoreReply
+	if err := json.Unmarshal(body, &out); err != nil {
+		return apiStoreReply{}, fmt.Errorf("store rotate: unreadable response: %w", err)
+	}
+	return out, nil
 }
 
 // ledgerAppend asks the console to CAS-append one entry to name's chain,
@@ -1035,6 +1262,12 @@ type apiInstanceRecord struct {
 	// response, since no box has adopted the record before this call
 	// returns it.
 	StagedVersion string `json:"staged_version"`
+	// Health is the console's best-effort read of the instance's live state
+	// (Task 9) — "running", "serving", "setting-up", "asleep", "no-readings",
+	// "not-responding", "failed", or empty when talking to a console that
+	// predates the field. Always empty on a create response, same reason
+	// StagedVersion is.
+	Health string `json:"health"`
 }
 
 // instanceCreate asks the console to create one instance record — the
@@ -1062,24 +1295,77 @@ func (s *apiSession) instanceCreate(ctx context.Context, a apiAcct, app, host, r
 	return out, nil
 }
 
-// instanceList reads the app's instance records through the console,
-// honest about the server's 500-record cap.
-func (s *apiSession) instanceList(ctx context.Context, a apiAcct, app string) ([]apiInstanceRecord, bool, error) {
-	status, body, err := s.getJSON(ctx, apiPath(a, app, "/instances"))
+// instanceList reads the app's instance records through the console, honest
+// about the server's 500-record cap. match and health are the server-side
+// filters Task 9 added (q and health query params) — empty strings send
+// neither, and the console applies no filter. total is the server's count
+// of ALL matching records (not just the page returned here); a console that
+// predates Task 9 sends no "total" field at all, which decodes as 0 — the
+// CLI printer treats that as "unknown" rather than "zero matches", since a
+// non-empty recs slice from the same response proves it isn't really zero.
+func (s *apiSession) instanceList(ctx context.Context, a apiAcct, app, match, health string) ([]apiInstanceRecord, bool, int, error) {
+	tail := "/instances"
+	v := url.Values{}
+	if match != "" {
+		v.Set("q", match)
+	}
+	if health != "" {
+		v.Set("health", health)
+	}
+	if enc := v.Encode(); enc != "" {
+		tail += "?" + enc
+	}
+	status, body, err := s.getJSON(ctx, apiPath(a, app, tail))
 	if err != nil {
-		return nil, false, err
+		return nil, false, 0, err
 	}
 	if status != http.StatusOK {
-		return nil, false, apiErrorFromBody(status, body)
+		return nil, false, 0, apiErrorFromBody(status, body)
 	}
 	var res struct {
 		Instances []apiInstanceRecord `json:"instances"`
 		Truncated bool                `json:"truncated"`
+		Total     int                 `json:"total"`
 	}
 	if err := json.Unmarshal(body, &res); err != nil {
-		return nil, false, fmt.Errorf("instances list: unreadable response: %w", err)
+		return nil, false, 0, fmt.Errorf("instances list: unreadable response: %w", err)
 	}
-	return res.Instances, res.Truncated, nil
+	return res.Instances, res.Truncated, res.Total, nil
+}
+
+// apiLogsResponse is the console's logs answer (internal/console/apilogs.go)
+// — records are applog's own wire shape, decoded as-is.
+type apiLogsResponse struct {
+	Records   []applog.Record `json:"records"`
+	Truncated bool            `json:"truncated"`
+	Cursor    string          `json:"cursor"`
+}
+
+// logsGet reads one window (or one follow increment) of an app's merged log
+// timeline. query carries the filter params exactly as the endpoint speaks
+// them; apiPath may already hold a query (exact=sqid), hence the separator
+// dance.
+func (s *apiSession) logsGet(ctx context.Context, a apiAcct, app string, query url.Values) (apiLogsResponse, error) {
+	path := apiPath(a, app, "/logs")
+	if enc := query.Encode(); enc != "" {
+		if strings.Contains(path, "?") {
+			path += "&" + enc
+		} else {
+			path += "?" + enc
+		}
+	}
+	var res apiLogsResponse
+	status, body, err := s.getJSON(ctx, path)
+	if err != nil {
+		return res, err
+	}
+	if status != http.StatusOK {
+		return res, apiErrorFromBody(status, body)
+	}
+	if err := json.Unmarshal(body, &res); err != nil {
+		return res, fmt.Errorf("logs: unreadable response: %w", err)
+	}
+	return res, nil
 }
 
 // instanceDelete retires one instance record. Idempotent server-side (the
@@ -1256,4 +1542,177 @@ func writeFilePart(mw *multipart.Writer, name, path string) error {
 	}
 	_, err = io.Copy(part, f)
 	return err
+}
+
+// ---- customer fleets (fleets.go's `carlos fleets` verbs + apps place) -----
+
+// fleetPath builds one /api/cli/fleets/{account}... path — the fleets
+// family's account-scoped door (internal/console/fleets.go), sibling to
+// apiPath's /api/cli/apps/{account}/{app} shape but with no app segment: a
+// fleet's identity is account + name, never account + app + anything. tail
+// is a bare path (any fleet/label segments the caller needs already
+// url.PathEscape'd into it) with no query string of its own — exactly
+// apiPath's own contract, for the same reason: -account-id's exact=sqid
+// switch is appended by plain concatenation below.
+func fleetPath(a apiAcct, tail string) string {
+	p := "/api/cli/fleets/" + url.PathEscape(a.Seg) + tail
+	if a.Exact {
+		p += "?exact=sqid"
+	}
+	return p
+}
+
+// apiFleetBox and apiFleetView are the wire shapes handleAPIFleetList and
+// handleAPIFleetNew send (internal/console/fleets.go's fleetBoxView /
+// fleetView) — deliberately distinct types from anything in internal/registry:
+// this client never sees a token hash, only ever a label and a status.
+type apiFleetBox struct {
+	Label  string `json:"label"`
+	Status string `json:"status"`
+	Tags   string `json:"tags,omitempty"`
+}
+
+type apiFleetView struct {
+	Name   string        `json:"name"`
+	Bucket string        `json:"bucket"`
+	Boxes  []apiFleetBox `json:"boxes"`
+}
+
+// createFleet mints one account-owned fleet record — `carlos fleets create`.
+func (s *apiSession) createFleet(ctx context.Context, a apiAcct, name, bucket string) (apiFleetView, error) {
+	in := struct {
+		Name   string `json:"name"`
+		Bucket string `json:"bucket"`
+	}{name, bucket}
+	status, body, err := s.postJSON(ctx, fleetPath(a, "/new"), in)
+	if err != nil {
+		return apiFleetView{}, err
+	}
+	if status != http.StatusOK {
+		return apiFleetView{}, apiErrorFromBody(status, body)
+	}
+	var res struct {
+		Fleet apiFleetView `json:"fleet"`
+	}
+	if err := json.Unmarshal(body, &res); err != nil {
+		return apiFleetView{}, fmt.Errorf("fleets create: unreadable response: %w", err)
+	}
+	return res.Fleet, nil
+}
+
+// listFleets asks the console for every fleet the caller's account owns —
+// `carlos fleets ls`.
+func (s *apiSession) listFleets(ctx context.Context, a apiAcct) ([]apiFleetView, error) {
+	status, body, err := s.getJSON(ctx, fleetPath(a, ""))
+	if err != nil {
+		return nil, err
+	}
+	if status != http.StatusOK {
+		return nil, apiErrorFromBody(status, body)
+	}
+	var res struct {
+		Fleets []apiFleetView `json:"fleets"`
+	}
+	if err := json.Unmarshal(body, &res); err != nil {
+		return nil, fmt.Errorf("fleets ls: unreadable response: %w", err)
+	}
+	return res.Fleets, nil
+}
+
+// addFleetBox mints a box and its bearer token — `carlos fleets add-box`.
+// The plaintext is in the return value exactly once; RunFleets prints it
+// exactly once and it must never be logged or retried into a second print.
+func (s *apiSession) addFleetBox(ctx context.Context, a apiAcct, fleet, label string) (token string, err error) {
+	in := struct {
+		Label string `json:"label"`
+	}{label}
+	status, body, err := s.postJSON(ctx, fleetPath(a, "/"+url.PathEscape(fleet)+"/boxes"), in)
+	if err != nil {
+		return "", err
+	}
+	if status != http.StatusOK {
+		return "", apiErrorFromBody(status, body)
+	}
+	var res struct {
+		Token string `json:"token"`
+	}
+	if err := json.Unmarshal(body, &res); err != nil {
+		return "", fmt.Errorf("fleets add-box: unreadable response: %w", err)
+	}
+	return res.Token, nil
+}
+
+// rotateFleetBoxToken mints a fresh token for a box that already exists —
+// `carlos fleets rotate-token`. Per handleAPIFleetRotateBox's doc comment
+// (internal/console/fleets.go): this refuses the box's NEXT dial-in attempt
+// with the OLD token, but does NOT evict a channel that is already
+// connected — a box whose credential may be compromised needs detach-box,
+// not this. RunFleets repeats that warning in this verb's own output.
+func (s *apiSession) rotateFleetBoxToken(ctx context.Context, a apiAcct, fleet, label string) (token string, err error) {
+	status, body, err := s.postJSON(ctx,
+		fleetPath(a, "/"+url.PathEscape(fleet)+"/boxes/"+url.PathEscape(label)+"/rotate"), struct{}{})
+	if err != nil {
+		return "", err
+	}
+	if status != http.StatusOK {
+		return "", apiErrorFromBody(status, body)
+	}
+	var res struct {
+		Token string `json:"token"`
+	}
+	if err := json.Unmarshal(body, &res); err != nil {
+		return "", fmt.Errorf("fleets rotate-token: unreadable response: %w", err)
+	}
+	return res.Token, nil
+}
+
+// tagFleetBox replaces a box's tag list IN FULL — `carlos fleets tag-box`.
+// tags "" clears every tag; there is no merge form.
+func (s *apiSession) tagFleetBox(ctx context.Context, a apiAcct, fleet, label, tags string) error {
+	in := struct {
+		Tags string `json:"tags"`
+	}{tags}
+	status, body, err := s.postJSON(ctx,
+		fleetPath(a, "/"+url.PathEscape(fleet)+"/boxes/"+url.PathEscape(label)+"/tags"), in)
+	if err != nil {
+		return err
+	}
+	if status != http.StatusOK {
+		return apiErrorFromBody(status, body)
+	}
+	return nil
+}
+
+// detachFleetBox flips a box to "detached" — the hard revocation rotation is
+// not: the edge closes an already-connected channel too
+// (handleAPIFleetDetachBox). `carlos fleets detach-box`.
+func (s *apiSession) detachFleetBox(ctx context.Context, a apiAcct, fleet, label string) error {
+	status, body, err := s.postJSON(ctx,
+		fleetPath(a, "/"+url.PathEscape(fleet)+"/boxes/"+url.PathEscape(label)+"/detach"), struct{}{})
+	if err != nil {
+		return err
+	}
+	if status != http.StatusOK {
+		return apiErrorFromBody(status, body)
+	}
+	return nil
+}
+
+// place asks the console to repoint where app's routes — and its
+// already-provisioned instances — should run: `carlos apps place`. target ""
+// clears placement back to platform-served/unconstrained; any other value
+// must be "fleet/<name>" naming a fleet the caller's own account owns
+// (handleAPIPlace, internal/console/fleets.go).
+func (s *apiSession) place(ctx context.Context, a apiAcct, app, target string) error {
+	in := struct {
+		Target string `json:"target"`
+	}{target}
+	status, body, err := s.postJSON(ctx, apiPath(a, app, "/place"), in)
+	if err != nil {
+		return err
+	}
+	if status != http.StatusOK {
+		return apiErrorFromBody(status, body)
+	}
+	return nil
 }

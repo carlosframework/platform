@@ -210,6 +210,54 @@ func TestCreateRecordCreateOnly(t *testing.T) {
 	}
 }
 
+// TestSetRecordRegion: an existing record's Region repoints in place — the
+// rest of the record (identity, CreatedAt/CreatedBy, Pool, Channel) is
+// untouched — and it can be called again to repoint a second time, unlike
+// CreateRecord's create-only contract. A host with no record answers
+// os.ErrNotExist verbatim.
+func TestSetRecordRegion(t *testing.T) {
+	ctx := context.Background()
+	s := release.NewDirStore(t.TempDir())
+	rec := Record{
+		Schema: 1, Host: "acme.go.tito.io", Slug: "acme", App: "tito", Account: "bad",
+		Pool: "tito", Region: "ie", Channel: "stable", CreatedAt: time.Now().UTC(), CreatedBy: "alice",
+	}
+	if err := CreateRecord(ctx, s, rec); err != nil {
+		t.Fatalf("CreateRecord: %v", err)
+	}
+
+	if err := SetRecordRegion(ctx, s, "bad", "tito", "acme.go.tito.io", "fleet/pi"); err != nil {
+		t.Fatalf("SetRecordRegion: %v", err)
+	}
+	got, err := GetRecord(ctx, s, "bad", "tito", "acme.go.tito.io")
+	if err != nil {
+		t.Fatalf("GetRecord: %v", err)
+	}
+	if got.Region != "fleet/pi" {
+		t.Fatalf("Region = %q, want fleet/pi", got.Region)
+	}
+	if got.Pool != rec.Pool || got.Channel != rec.Channel || got.CreatedBy != rec.CreatedBy || !got.CreatedAt.Equal(rec.CreatedAt) {
+		t.Fatalf("SetRecordRegion touched more than Region: got %+v, want the rest unchanged from %+v", got, rec)
+	}
+
+	// A second repoint (e.g. clearing placement back to unconstrained) is not
+	// a create-only conflict.
+	if err := SetRecordRegion(ctx, s, "bad", "tito", "acme.go.tito.io", ""); err != nil {
+		t.Fatalf("second SetRecordRegion: %v", err)
+	}
+	got, err = GetRecord(ctx, s, "bad", "tito", "acme.go.tito.io")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Region != "" {
+		t.Fatalf("Region after clearing = %q, want empty", got.Region)
+	}
+
+	if err := SetRecordRegion(ctx, s, "bad", "tito", "missing.go.tito.io", "fleet/pi"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("SetRecordRegion on a missing record: err = %v, want os.ErrNotExist", err)
+	}
+}
+
 func TestManifestRoundTrip(t *testing.T) {
 	ctx := context.Background()
 	s := release.NewDirStore(t.TempDir())

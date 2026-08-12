@@ -19,6 +19,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	awsconfig "github.com/aws/aws-sdk-go-v2/config"
@@ -52,6 +53,120 @@ type Store interface {
 	ListDirs(ctx context.Context, prefix string) ([]string, error)
 	Delete(ctx context.Context, key string) error
 }
+
+// ---- prefixStore -------------------------------------------------------------
+
+// prefixStore rebases every key a caller works with onto a fixed base before
+// it ever reaches the underlying store — the actual enforcement point for a
+// namespacing env var like CARLOS_STATUS_PREFIX (customer-fleets plan, Task
+// 5: a fleet box's own heartbeat, written through one of these with base
+// "fleets/<name>/", lands at "fleets/<name>/status/boxes/<label>.json"
+// instead of the shared "status/boxes/<label>.json" every platform box also
+// writes — outside the exact prefix status.BuildFleet's loadBoxes lists, and
+// so invisible to the platform's own fleet.json by construction, with no
+// change needed to the status package itself). List/ListDirs strip the base
+// back off their results, so a key one of these hands back still round-trips
+// through the SAME wrapper's Get/Put without doubling the prefix.
+//
+// Exported from internal/release (rather than living next to its first
+// caller in internal/host) because it is a property of Store itself, not of
+// any one reader/writer of one: the console's fleet page (customer-fleets
+// plan, Task 9) needs to read a fleet box's snapshots through this same
+// rebasing, and a console-side package cannot reach an unexported type in
+// internal/host.
+type prefixStore struct {
+	Store
+	base string // always "" or ends in "/"
+}
+
+// NewPrefixStore wraps s so every key is rebased under prefix. An empty
+// prefix returns s UNCHANGED (not a prefixStore with an empty base) — every
+// deployment that never sets the namespacing env var (every platform box
+// today) must get back the exact same store, a pure no-op, verifiable by
+// interface equality.
+func NewPrefixStore(s Store, prefix string) Store {
+	if prefix == "" {
+		return s
+	}
+	if !strings.HasSuffix(prefix, "/") {
+		prefix += "/"
+	}
+	return prefixStore{Store: s, base: prefix}
+}
+
+func (p prefixStore) full(key string) string { return p.base + key }
+
+func (p prefixStore) Get(ctx context.Context, key string) ([]byte, string, error) {
+	return p.Store.Get(ctx, p.full(key))
+}
+
+func (p prefixStore) Put(ctx context.Context, key string, body []byte, ifMatch string) (string, error) {
+	return p.Store.Put(ctx, p.full(key), body, ifMatch)
+}
+
+func (p prefixStore) Delete(ctx context.Context, key string) error {
+	return p.Store.Delete(ctx, p.full(key))
+}
+
+// List rebases the query prefix the same way Get/Put rebase a key, then
+// strips its own base back off every result — the underlying store's keys
+// always start with p.base (that's what querying under p.full(prefix)
+// guarantees), so TrimPrefix here exactly undoes full() above, and the
+// returned keys round-trip through this wrapper's Get unchanged.
+func (p prefixStore) List(ctx context.Context, prefix string) ([]string, error) {
+	keys, err := p.Store.List(ctx, p.full(prefix))
+	if err != nil {
+		return nil, err
+	}
+	out := make([]string, len(keys))
+	for i, k := range keys {
+		out[i] = strings.TrimPrefix(k, p.base)
+	}
+	return out, nil
+}
+
+// ListDirs mirrors List's rebase-then-strip, for the delimiter-aware listing.
+func (p prefixStore) ListDirs(ctx context.Context, prefix string) ([]string, error) {
+	dirs, err := p.Store.ListDirs(ctx, p.full(prefix))
+	if err != nil {
+		return nil, err
+	}
+	out := make([]string, len(dirs))
+	for i, d := range dirs {
+		out[i] = strings.TrimPrefix(d, p.base)
+	}
+	return out, nil
+}
+
+// A prefixStore deliberately does NOT forward ListMod: it embeds the Store
+// INTERFACE, so only Store's methods are promoted, and a ModLister
+// type-assert on a wrapped store fails — callers fall back to List, which
+// this wrapper does rebase. No prefix-store caller ranks by recency today;
+// forward it here (rebase + strip, like List) before any does.
+
+// KeyMod pairs a listed key with the object's last-modified stamp.
+type KeyMod struct {
+	Key string
+	Mod time.Time
+}
+
+// ModLister is the optional Store extension for listings that carry each
+// object's last-modified time — information both real stores already have in
+// hand (S3 returns it with every ListObjectsV2 entry; DirStore has the file
+// mtime) and List throws away. It exists so a caller ranking objects by
+// recency can decide WHICH bodies to read before reading any: the app page's
+// release list was O(every version ever shipped) in bucket GETs without it.
+// Optional rather than a Store method so the many test fakes that implement
+// Store stay valid; callers type-assert and fall back to List.
+type ModLister interface {
+	ListMod(ctx context.Context, prefix string) ([]KeyMod, error)
+}
+
+// Both real stores answer ListMod; only fakes fall back.
+var (
+	_ ModLister = (*DirStore)(nil)
+	_ ModLister = (*S3Store)(nil)
+)
 
 // ---- DirStore ---------------------------------------------------------------
 
@@ -140,10 +255,22 @@ func (d *DirStore) Put(_ context.Context, key string, body []byte, ifMatch strin
 	return etagOf(body), nil
 }
 
-func (d *DirStore) List(_ context.Context, prefix string) ([]string, error) {
+// List is ListMod minus the mtimes — one walk owns the prefix filter and the
+// .tmp exclusion, so the two listings cannot drift.
+func (d *DirStore) List(ctx context.Context, prefix string) ([]string, error) {
+	kms, err := d.ListMod(ctx, prefix)
+	out := make([]string, len(kms))
+	for i, km := range kms {
+		out[i] = km.Key
+	}
+	return out, err
+}
+
+// ListMod is the listing with each file's mtime alongside, key-sorted.
+func (d *DirStore) ListMod(_ context.Context, prefix string) ([]KeyMod, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	var out []string
+	var out []KeyMod
 	err := filepath.WalkDir(d.root, func(p string, de fs.DirEntry, err error) error {
 		if err != nil {
 			if errors.Is(err, fs.ErrNotExist) {
@@ -159,12 +286,24 @@ func (d *DirStore) List(_ context.Context, prefix string) ([]string, error) {
 			return err
 		}
 		key := filepath.ToSlash(rel)
-		if strings.HasPrefix(key, prefix) {
-			out = append(out, key)
+		if !strings.HasPrefix(key, prefix) {
+			return nil
 		}
+		info, err := de.Info()
+		if err != nil {
+			// Vanished between readdir and stat — another process's delete
+			// racing this walk (in-process writers all hold d.mu). A file
+			// that is gone is not listed; it does not break the listing.
+			// Untestable deterministically, so pinned by comment alone.
+			if errors.Is(err, fs.ErrNotExist) {
+				return nil
+			}
+			return err
+		}
+		out = append(out, KeyMod{Key: key, Mod: info.ModTime()})
 		return nil
 	})
-	sort.Strings(out)
+	sort.Slice(out, func(i, j int) bool { return out[i].Key < out[j].Key })
 	return out, err
 }
 
@@ -326,8 +465,23 @@ func (s *S3Store) Put(ctx context.Context, key string, body []byte, ifMatch stri
 	return aws.ToString(out.ETag), nil
 }
 
+// List is ListMod minus the stamps — one paginator loop serves both.
 func (s *S3Store) List(ctx context.Context, prefix string) ([]string, error) {
-	var out []string
+	kms, err := s.ListMod(ctx, prefix)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]string, len(kms))
+	for i, km := range kms {
+		out[i] = km.Key
+	}
+	return out, nil
+}
+
+// ListMod is the listing keeping the LastModified S3 already sends with
+// every entry.
+func (s *S3Store) ListMod(ctx context.Context, prefix string) ([]KeyMod, error) {
+	var out []KeyMod
 	p := awss3.NewListObjectsV2Paginator(s.Client, &awss3.ListObjectsV2Input{
 		Bucket: &s.Bucket,
 		Prefix: &prefix,
@@ -338,7 +492,7 @@ func (s *S3Store) List(ctx context.Context, prefix string) ([]string, error) {
 			return nil, err
 		}
 		for _, o := range page.Contents {
-			out = append(out, aws.ToString(o.Key))
+			out = append(out, KeyMod{Key: aws.ToString(o.Key), Mod: aws.ToTime(o.LastModified)})
 		}
 	}
 	return out, nil

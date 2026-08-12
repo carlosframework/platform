@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -172,6 +173,50 @@ func TestDirStoreListDirs(t *testing.T) {
 	}
 }
 
+// TestDirStoreListMod: the mod-time-aware listing answers exactly like List
+// — same keys, same order, same prefix filter — with each key's mtime
+// alongside, so a caller can rank by recency without reading a single body.
+func TestDirStoreListMod(t *testing.T) {
+	dir := t.TempDir()
+	s := NewDirStore(dir)
+	ctx := context.Background()
+	older := time.Date(2026, 7, 1, 10, 0, 0, 0, time.UTC)
+	newer := time.Date(2026, 8, 2, 10, 0, 0, 0, time.UTC)
+	for k, mod := range map[string]time.Time{
+		"apps/bab/kass/releases/v1/manifest.json": older,
+		"apps/bab/kass/releases/v2/manifest.json": newer,
+		"apps/bab/kass/channels/stable.json":      newer, // outside the prefix
+	} {
+		if _, err := s.Put(ctx, k, []byte(`{}`), ""); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(filepath.Join(dir, filepath.FromSlash(k)), mod, mod); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := s.ListMod(ctx, "apps/bab/kass/releases/")
+	if err != nil {
+		t.Fatalf("ListMod: %v", err)
+	}
+	want := []KeyMod{
+		{Key: "apps/bab/kass/releases/v1/manifest.json", Mod: older},
+		{Key: "apps/bab/kass/releases/v2/manifest.json", Mod: newer},
+	}
+	if len(got) != len(want) {
+		t.Fatalf("ListMod = %+v, want %+v", got, want)
+	}
+	for i := range want {
+		if got[i].Key != want[i].Key || !got[i].Mod.Equal(want[i].Mod) {
+			t.Fatalf("ListMod[%d] = %+v, want %+v", i, got[i], want[i])
+		}
+	}
+	// A missing prefix lists empty like an empty bucket, not an error.
+	empty, err := s.ListMod(ctx, "apps/nosuch/")
+	if err != nil || len(empty) != 0 {
+		t.Fatalf("ListMod of a missing prefix = %v, %v; want empty and no error", empty, err)
+	}
+}
+
 // TestS3StoreLive exercises the production store against a real bucket —
 // only when CARLOS_TEST_S3_BUCKET is set; the type otherwise just compiles.
 func TestS3StoreLive(t *testing.T) {
@@ -238,5 +283,75 @@ func TestS3StoreLive(t *testing.T) {
 	leaf, err := s.ListDirs(ctx, parent)
 	if err != nil || len(leaf) != 0 {
 		t.Fatalf("ListDirs(%q) = %v, %v; want empty (the only child is an object)", parent, leaf, err)
+	}
+}
+
+// ---- prefixStore -------------------------------------------------------------
+
+// TestNewPrefixStoreRebasesKeys pins NewPrefixStore's own contract in
+// isolation (customer-fleets plan, Task 5 — moved here from internal/host,
+// its first caller, on review: it's a property of Store itself, needed by
+// any package that must read a namespaced store, not just statusLoop):
+// Put/Get/List/ListDirs all operate in "unprefixed" key space from the
+// caller's side, while the underlying store actually holds everything under
+// the fixed base — and a key List hands back must round-trip through the
+// SAME wrapper's Get without doubling the prefix.
+func TestNewPrefixStoreRebasesKeys(t *testing.T) {
+	ctx := context.Background()
+	under := NewDirStore(t.TempDir())
+	wrapped := NewPrefixStore(under, "fleets/pi/")
+
+	if _, err := wrapped.Put(ctx, "status/boxes/pi-box.json", []byte(`{"ok":true}`), ""); err != nil {
+		t.Fatal(err)
+	}
+
+	// The underlying store must hold the REBASED key, not the caller's one.
+	if _, _, err := under.Get(ctx, "fleets/pi/status/boxes/pi-box.json"); err != nil {
+		t.Errorf("underlying store missing rebased key: %v", err)
+	}
+	if _, _, err := under.Get(ctx, "status/boxes/pi-box.json"); err == nil {
+		t.Error("underlying store must not hold the unrebased key")
+	}
+
+	// List, queried in the caller's unprefixed space, must find it and hand
+	// back a key that still round-trips through the SAME wrapper's Get.
+	keys, err := wrapped.List(ctx, "status/boxes/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(keys) != 1 || keys[0] != "status/boxes/pi-box.json" {
+		t.Fatalf("List = %v, want exactly [status/boxes/pi-box.json]", keys)
+	}
+	if body, _, err := wrapped.Get(ctx, keys[0]); err != nil || string(body) != `{"ok":true}` {
+		t.Errorf("Get(%q) via the wrapper = %q, %v", keys[0], body, err)
+	}
+
+	// An empty prefix must be a pure passthrough: the same store, unwrapped
+	// — not a prefixStore with an empty base. Verified by interface
+	// equality, not merely by observing identical behavior.
+	if s := NewPrefixStore(under, ""); s != Store(under) {
+		t.Errorf("NewPrefixStore with empty prefix = %v, want the underlying store unchanged", s)
+	}
+}
+
+// TestPrefixStoreListDirsRebasesAndStrips is List's sibling test for the
+// delimiter-aware listing: ListDirs must see child prefixes queried under
+// the rebased key space, and hand results back stripped of the base, same
+// as List.
+func TestPrefixStoreListDirsRebasesAndStrips(t *testing.T) {
+	ctx := context.Background()
+	under := NewDirStore(t.TempDir())
+	wrapped := NewPrefixStore(under, "fleets/pi/")
+
+	if _, err := wrapped.Put(ctx, "status/boxes/pi-box.json", []byte(`{}`), ""); err != nil {
+		t.Fatal(err)
+	}
+
+	dirs, err := wrapped.ListDirs(ctx, "status/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(dirs) != 1 || dirs[0] != "status/boxes/" {
+		t.Fatalf("ListDirs = %v, want exactly [status/boxes/]", dirs)
 	}
 }

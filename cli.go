@@ -2223,19 +2223,21 @@ type releaseRow struct {
 // screen of them.
 const releasesCap = 20
 
-// localReleases is the direct-mode half of `carlos releases`: List the
-// release dirs, read each manifest, join the tags, newest first.
+// localReleases is the direct-mode half of `carlos releases`: pick the
+// releases worth reading, read those manifests, join the tags, newest first.
 //
-// It is a local reimplementation of console.Versions rather than a call to
-// it, deliberately: the CLI does not import internal/console today — that
-// package carries templates, sessions, a registry and a whole HTTP server —
-// and twenty lines of List + GetManifest is a far smaller thing to own than
-// that dependency. A manifest that will not read is a row with Err set,
+// It is a local sibling of console.Versions rather than a call to it,
+// deliberately: the CLI does not import internal/console — that package
+// carries templates, sessions, a registry and a whole HTTP server. What the
+// two DO share is release.VersionCandidates, so both surfaces pick the same
+// releasesCap versions (by manifest mod time, when the store carries stamps
+// — a bare *S3Store or *DirStore, which is all openStore hands out) and read
+// nothing else; the two modes of this one command agree about what "the
+// latest release" is. A manifest that will not read is a row with Err set,
 // exactly as it is on the console's app page and in runChannels above, not a
 // failure of the whole listing.
 func localReleases(ctx context.Context, s release.Store, acct, app string) ([]releaseRow, error) {
-	prefix := release.ReleasesPrefix(acct, app)
-	keys, err := s.List(ctx, prefix)
+	cands, _, err := release.VersionCandidates(ctx, s, acct, app, releasesCap)
 	if err != nil {
 		return nil, err
 	}
@@ -2247,16 +2249,8 @@ func localReleases(ctx context.Context, s release.Store, acct, app string) ([]re
 	for _, t := range tags {
 		byRelease[t.Release] = t.Version
 	}
-	seen := map[string]bool{}
 	var out []releaseRow
-	for _, k := range keys {
-		// Every artifact of a release shares its dir, so the version is the
-		// first segment after the prefix and each one is taken once.
-		v, _, ok := strings.Cut(strings.TrimPrefix(k, prefix), "/")
-		if !ok || v == "" || seen[v] {
-			continue
-		}
-		seen[v] = true
+	for _, v := range cands {
 		m, err := release.GetManifest(ctx, s, acct, app, v)
 		if err != nil {
 			out = append(out, releaseRow{Version: v, Tag: byRelease[v], Err: err.Error()})

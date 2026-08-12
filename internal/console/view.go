@@ -38,10 +38,23 @@ type AppView struct {
 	Production ProductionView
 	// RouteAccount is the account the app's ROUTES say it belongs to, when
 	// that disagrees with the account whose page this is; "" when they agree
-	// or there are no routes. It is the half-migrated state — see
-	// AccountMismatch.
+	// or there are no routes. It is the first mismatched account (kept for
+	// any caller other than the banner — see AccountMismatch) — the banner
+	// itself reads Mismatched/AllMismatched below.
 	RouteAccount string
+	// Mismatched is every non-platform route stamped to another account;
+	// AllMismatched is whether that is ALL of them — only then is "this app
+	// is not deploying" a claim the page can back.
+	Mismatched    []MismatchedRoute
+	AllMismatched bool
 }
+
+// MismatchedRoute is one route whose stamped account disagrees with the
+// account whose page is being viewed: host plus where it actually reads
+// releases from. The banner names these — a warning that says WHICH routes
+// is a diagnostic; one that says "this app" is an alarm, and on tito
+// (2026-08-10) it was a false one.
+type MismatchedRoute struct{ Host, Account string }
 
 // AccountMismatch reports the half-migrated state that would otherwise be
 // silent: `carlos accounts migrate` re-stamped this app's routes onto another
@@ -49,7 +62,7 @@ type AppView struct {
 // into one account's bucket keys while every host reads another's. A promote
 // then flashes "Promoted" and deploys nothing, forever, with no error
 // anywhere. The page has to say so.
-func (v AppView) AccountMismatch() bool { return v.RouteAccount != "" }
+func (v AppView) AccountMismatch() bool { return len(v.Mismatched) > 0 }
 
 // DomainView is one row of the app page's Domains table — the product
 // surface for what routes always were. Unknowns stay empty strings here and
@@ -137,6 +150,17 @@ type RouteView struct {
 	// can hold another tenant's rows, and a grant is the one field here that
 	// names privileged ports and box authority.
 	Caps string
+	// Unit is the bespoke systemd unit bound to this route
+	// (registry.Route.Unit, #110): set when an operator-run service owns the
+	// route's process. The sweep samples stamped units (Task 5), so a stamped
+	// route's silence is meaningful — see expectsReadings.
+	Unit string
+	// Backing mirrors registry.Route.Backing: "" = an exec child the
+	// activator spawns, registry.BackingUnit = a carlos-app@<host> unit.
+	Backing string
+	// Provisioned mirrors registry.Route.Provisioned: minted from a bucket
+	// instance record, so the activator runs its process by construction.
+	Provisioned bool
 }
 
 // humanizeCaps renders a registry.Route.Caps column for a person: the
@@ -344,20 +368,24 @@ func Assemble(regPath string, s release.Store, pub ed25519.PublicKey, acct strin
 	// only place Caps renders at all.
 	byApp := map[string][]RouteView{}
 	domainsByApp := map[string][]DomainView{}
-	// What the ROUTES say each app's account is. A disagreement with the
-	// account being viewed is the half-migrated state (see AccountMismatch);
-	// platform-minted routes are excluded because they are aliases that
-	// reconciliation re-stamps on its own schedule, so a lagging one is noise
-	// rather than a stuck deploy.
-	routeAccount := map[string]string{}
+	// What the ROUTES say each app's account is, at route granularity. A
+	// disagreement with the account being viewed is the half-migrated state
+	// (see AccountMismatch); platform-minted routes are excluded because
+	// they are aliases that reconciliation re-stamps on its own schedule, so
+	// a lagging one is noise rather than a stuck deploy. routableByApp is
+	// the denominator AllMismatched needs: every non-platform route counted,
+	// so "all of them mismatch" can be told apart from "some of them".
+	mismatchedByApp := map[string][]MismatchedRoute{}
+	routableByApp := map[string]int{}
 	for _, rt := range routes {
 		ch := rt.Channel
 		if ch == "" {
 			ch = "stable" // registry contract: empty channel means stable
 		}
 		if rt.App != "" && !rt.Platform {
-			if a := release.RouteAccount(rt); routeAccount[rt.App] == "" {
-				routeAccount[rt.App] = a
+			routableByApp[rt.App]++
+			if a := release.RouteAccount(rt); a != acct {
+				mismatchedByApp[rt.App] = append(mismatchedByApp[rt.App], MismatchedRoute{Host: rt.Host, Account: a})
 			}
 		}
 		rtAcct := release.RouteAccount(rt)
@@ -380,6 +408,7 @@ func Assemble(regPath string, s release.Store, pub ed25519.PublicKey, acct strin
 			Account:     rtAcct,
 			Environment: rt.Environment,
 			Caps:        capsFor,
+			Unit:        rt.Unit, Backing: rt.Backing, Provisioned: rt.Provisioned,
 		})
 		domainsByApp[rt.App] = append(domainsByApp[rt.App], domainView(rt, edgeIPs))
 	}
@@ -394,9 +423,10 @@ func Assemble(regPath string, s release.Store, pub ed25519.PublicKey, acct strin
 		}
 		seen[app] = true
 		channels := assembleChannels(ctx, s, pub, acct, app, now)
+		mm := mismatchedByApp[app]
 		mismatch := ""
-		if ra := routeAccount[app]; ra != "" && ra != acct {
-			mismatch = ra
+		if len(mm) > 0 {
+			mismatch = mm[0].Account
 		}
 		pv := assembleProduction(ctx, s, pub, acct, app, channels, byApp[app], now)
 		if pv.Err == "" && !pv.On {
@@ -412,14 +442,16 @@ func Assemble(regPath string, s release.Store, pub ed25519.PublicKey, acct strin
 			}
 		}
 		out = append(out, AppView{
-			App:          app,
-			Routes:       byApp[app], // List orders by host already
-			Domains:      domainsByApp[app],
-			Channels:     channels,
-			Canaries:     assembleCanaries(channels, byApp[app]),
-			Ladder:       assembleLadder(channels, byApp[app], now),
-			Production:   pv,
-			RouteAccount: mismatch,
+			App:           app,
+			Routes:        byApp[app], // List orders by host already
+			Domains:       domainsByApp[app],
+			Channels:      channels,
+			Canaries:      assembleCanaries(channels, byApp[app]),
+			Ladder:        assembleLadder(channels, byApp[app], now),
+			Production:    pv,
+			RouteAccount:  mismatch,
+			Mismatched:    mm,
+			AllMismatched: len(mm) > 0 && len(mm) == routableByApp[app],
 		})
 	}
 	return out, nil
@@ -714,21 +746,21 @@ const tagsCap = 20
 // apps/<app>/releases/ with each manifest's kind and build stamp — newest
 // first by built_at (best effort: RFC3339 parses win, then version string),
 // capped at versionsCap. Unreadable manifests degrade to a row error.
+//
+// Manifests are read only for the versionsCap versions that will render:
+// release.VersionCandidates ranks the listing by manifest mod time when the
+// store carries stamps (both real stores do), and this fetches just the
+// survivors — fetch-then-sort made this page O(every version ever shipped)
+// in sequential bucket GETs, ~8s at tito's 318. A plain Store (test fakes
+// only) still yields every version, fetched and sorted exactly as before.
 func Versions(s release.Store, acct, app string) ([]VersionView, error) {
 	ctx := context.Background()
-	prefix := release.ReleasesPrefix(acct, app)
-	keys, err := s.List(ctx, prefix)
+	cands, _, err := release.VersionCandidates(ctx, s, acct, app, versionsCap)
 	if err != nil {
 		return nil, err
 	}
-	seen := map[string]bool{}
 	var out []VersionView
-	for _, k := range keys {
-		v, _, ok := strings.Cut(strings.TrimPrefix(k, prefix), "/")
-		if !ok || v == "" || seen[v] {
-			continue
-		}
-		seen[v] = true
+	for _, v := range cands {
 		m, err := release.GetManifest(ctx, s, acct, app, v)
 		if err != nil {
 			out = append(out, VersionView{Version: v, Err: err.Error()})

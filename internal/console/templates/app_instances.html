@@ -4,6 +4,19 @@
 {{template "appnav" .}}
 
 <h2>Running</h2>
+{{if or .InstanceRows .InstanceQuery.Q .InstanceQuery.Health}}
+<form method="get" class="listctl">
+  <input type="search" name="q" value="{{.InstanceQuery.Q}}" placeholder="Filter addresses" aria-label="Filter addresses">
+  {{if .InstanceQuery.Health}}<input type="hidden" name="health" value="{{healthSlug .InstanceQuery.Health}}">{{end}}
+  <button>Filter</button>
+</form>
+<p class="small">
+  <a href="?{{if .InstanceQuery.Q}}q={{.InstanceQuery.Q}}{{end}}"{{if not .InstanceQuery.Health}} aria-current="true"{{end}}>All</a>
+  {{range .InstancePage.Links}}
+  · <a href="?health={{.Slug}}{{if $.InstanceQuery.Q}}&amp;q={{$.InstanceQuery.Q}}{{end}}"{{if .Active}} aria-current="true"{{end}}>{{.Word}} {{.Count}}</a>
+  {{end}}
+</p>
+{{end}}
 {{if .InstanceRows}}
 <div class="tablewrap">
 <table class="instances">
@@ -11,7 +24,7 @@
   {{range .InstanceRows}}
   <tr>
     <td><a href="https://{{.Host}}">{{.Host}}</a></td>
-    <td>{{.HealthWord}}{{if eq .HealthWord "Asleep"}}<span class="small"> · wakes on the next request</span>{{end}}</td>
+    <td>{{.HealthWord}}{{if eq .HealthWord "Asleep"}}<span class="small"> · wakes on the next request</span>{{end}}{{if eq .HealthWord "No readings"}}<span class="small"> · stamp its unit (carlos route -unit) to see health here</span>{{end}}</td>
     <td>{{if .Version}}<code>{{.Version}}</code>{{else}}—{{end}}</td>
     <td><code>{{.Channel}}</code></td>
     {{if .Metrics.Reporting}}
@@ -24,14 +37,37 @@
   {{end}}
 </table>
 </div>
-<p class="small">Version is what each machine reports it is running — a dash means
+<p class="small">Version is what each copy reports it is running — a dash means
 it hasn't reported yet. Charts cover the last 48 hours; the memory line is drawn
-against that machine's own peak.</p>
+against that copy's own peak.</p>
+{{if .InstancePage.NextURL}}<p class="small"><a href="{{.InstancePage.NextURL}}">Next {{len .InstanceRows}} shown of {{.InstancePage.Total}} →</a></p>{{end}}
+{{else if or .InstanceQuery.Q .InstanceQuery.Health}}
+<p>No addresses match.</p>
 {{else}}
 <p>Nothing running yet. Publish a version, then give it a web address:</p>
 {{if .AttachEnable}}<pre><code>{{.AttachEnable}}
 {{.AttachCmd}}</code></pre>{{else if .AttachCmd}}<pre><code>{{.AttachCmd}}</code></pre>{{end}}
 <p class="small">The address comes live within a couple of minutes.</p>
+{{end}}
+
+<h2>Placement</h2>
+{{if .AppPlacementKnown}}
+<p>{{if .AppPlacement}}This app runs on your fleet <a href="{{.Nav}}/fleets/{{fleetName .AppPlacement}}"><code>{{fleetName .AppPlacement}}</code></a>.{{else}}This app runs on the shared fleet.{{end}}</p>
+{{if and .IsOwner .OwnedFleetNames}}
+<form method="post" action="{{.Base}}/apps/{{.AppName}}/place" class="settings-row">
+  <input type="hidden" name="csrf" value="{{.CSRF}}">
+  <label class="visually-hidden" for="place-target">Where this app runs</label>
+  <select id="place-target" name="target">
+    <option value=""{{if not .AppPlacement}} selected{{end}}>Shared fleet</option>
+    {{range .OwnedFleetNames}}<option value="fleet/{{.}}"{{if eq (printf "fleet/%s" .) $.AppPlacement}} selected{{end}}>fleet/{{.}}</option>{{end}}
+  </select>
+  <button type="submit" class="btn-sm">Move</button>
+</form>
+<p class="small">Moving changes where this app <em>serves</em>. Data does not move:
+hibernated instance state stays in the old placement's bucket.</p>
+{{end}}
+{{else}}
+<p class="small">Could not read where this app runs.</p>
 {{end}}
 
 {{if and .Instances .Instances.Reporting .Instances.Instances}}

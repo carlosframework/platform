@@ -43,6 +43,23 @@ func (d *deletableStore) Delete(_ context.Context, key string) error {
 	return nil
 }
 
+// ListMod forwards to the wrapped store's ModLister. Both production stores
+// (DirStore, S3Store) implement it; deletableStore's embedded field is
+// declared as the release.Store INTERFACE, so Go's promotion rules only
+// carry that interface's own methods onto deletableStore — ListMod, being
+// outside it, is otherwise silently dropped even though the concrete value
+// underneath answers it. release.PruneEligible fails closed without a
+// ModLister, and the console door this fixture exercises (issue #136) is a
+// real consumer of it, so the double must forward rather than lie about
+// what a production store can do.
+func (d *deletableStore) ListMod(ctx context.Context, prefix string) ([]release.KeyMod, error) {
+	ml, ok := d.Store.(release.ModLister)
+	if !ok {
+		return nil, fmt.Errorf("deletablestore: wrapped store has no ListMod")
+	}
+	return ml.ListMod(ctx, prefix)
+}
+
 // buildFixtures makes a little platform: a registry with routes for apps
 // kass (ready instance on stable) and otherapp, and a deployment bucket with
 // kass v1 promoted to stable and v2 to canary/x. Shared with server_test.go.
@@ -251,6 +268,154 @@ func TestAssembleDegradesBadChannel(t *testing.T) {
 	}
 }
 
+// TestAssembleCarriesProcessOwnership guards the copy in Assemble's
+// RouteView literal: Unit/Backing/Provisioned are what later tasks (2, 3, 6,
+// 9) use to tell "no readings because nothing samples this route's process"
+// apart from "not responding" — a silent drop here would make every
+// unit-backed route look unowned.
+func TestAssembleCarriesProcessOwnership(t *testing.T) {
+	regPath, store, _, pub := buildFixtures(t)
+	reg, err := registry.Open(regPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.Upsert(registry.Route{Host: "unit-stamped.example.test", Kind: "instance",
+		Status: "ready", App: "kass", Channel: "stable",
+		Unit: "titogo@demo.service", Backing: registry.BackingUnit, Provisioned: true}); err != nil {
+		t.Fatal(err)
+	}
+	views, err := Assemble(regPath, store, pub, release.OpsAccount, []string{"kass"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rt RouteView
+	found := false
+	for _, r := range views[0].Routes {
+		if r.Host == "unit-stamped.example.test" {
+			rt = r
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("route unit-stamped.example.test not in %+v", views[0].Routes)
+	}
+	if rt.Unit != "titogo@demo.service" || rt.Backing != registry.BackingUnit || !rt.Provisioned {
+		t.Fatalf("RouteView lost process ownership: %+v", rt)
+	}
+}
+
+// TestMismatchListsRoutes guards the route-granularity replacement for the
+// old app-wide first-writer-wins mismatch string: an app with one route
+// stamped to another account, among others that agree with the account
+// being viewed, must name that one route — not claim the whole app is
+// broken.
+func TestMismatchListsRoutes(t *testing.T) {
+	regPath, store, _, pub := buildFixtures(t)
+	reg, err := registry.Open(regPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, rt := range []registry.Route{
+		{Host: "one.mismatchlist.test", Kind: "instance", Status: "ready",
+			App: "mismatchlist", Channel: "stable", Account: "otheracct"},
+		{Host: "two.mismatchlist.test", Kind: "instance", Status: "ready",
+			App: "mismatchlist", Channel: "stable"},
+		{Host: "three.mismatchlist.test", Kind: "instance", Status: "ready",
+			App: "mismatchlist", Channel: "stable"},
+	} {
+		if err := reg.Upsert(rt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	views, err := Assemble(regPath, store, pub, release.OpsAccount, []string{"mismatchlist"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v := views[0]
+	if len(v.Mismatched) != 1 || v.Mismatched[0].Host != "one.mismatchlist.test" || v.Mismatched[0].Account != "otheracct" {
+		t.Fatalf("Mismatched = %+v, want exactly [{one.mismatchlist.test otheracct}]", v.Mismatched)
+	}
+	if v.AllMismatched {
+		t.Fatalf("AllMismatched = true, want false (2 of 3 routes agree)")
+	}
+	if !v.AccountMismatch() {
+		t.Fatal("AccountMismatch() = false, want true")
+	}
+	if v.RouteAccount != "otheracct" {
+		t.Fatalf("RouteAccount = %q, want otheracct (first mismatched account)", v.RouteAccount)
+	}
+}
+
+// TestMismatchAllRoutes guards the AllMismatched claim: only when every
+// non-platform route disagrees is "this app is not deploying" a sentence
+// the page can back.
+func TestMismatchAllRoutes(t *testing.T) {
+	regPath, store, _, pub := buildFixtures(t)
+	reg, err := registry.Open(regPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, rt := range []registry.Route{
+		{Host: "one.mismatchall.test", Kind: "instance", Status: "ready",
+			App: "mismatchall", Channel: "stable", Account: "otheracct"},
+		{Host: "two.mismatchall.test", Kind: "instance", Status: "ready",
+			App: "mismatchall", Channel: "stable", Account: "otheracct"},
+		{Host: "three.mismatchall.test", Kind: "instance", Status: "ready",
+			App: "mismatchall", Channel: "stable", Account: "otheracct"},
+	} {
+		if err := reg.Upsert(rt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	views, err := Assemble(regPath, store, pub, release.OpsAccount, []string{"mismatchall"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v := views[0]
+	if len(v.Mismatched) != 3 {
+		t.Fatalf("Mismatched = %+v, want all 3 routes", v.Mismatched)
+	}
+	if !v.AllMismatched {
+		t.Fatal("AllMismatched = false, want true (every route disagrees)")
+	}
+}
+
+// TestMismatchIgnoresPlatformRoutes guards the exclusion carried over from
+// the old routeAccount map: a platform-minted route stamped to another
+// account is reconciliation lag, not a stuck deploy, and must contribute
+// nothing to Mismatched/AllMismatched.
+func TestMismatchIgnoresPlatformRoutes(t *testing.T) {
+	regPath, store, _, pub := buildFixtures(t)
+	reg, err := registry.Open(regPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, rt := range []registry.Route{
+		{Host: "real.mismatchplatform.test", Kind: "instance", Status: "ready",
+			App: "mismatchplatform", Channel: "stable"},
+		{Host: "alias.mismatchplatform.test", Kind: "instance", Status: "ready",
+			App: "mismatchplatform", Channel: "stable", Account: "otheracct", Platform: true},
+	} {
+		if err := reg.Upsert(rt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	views, err := Assemble(regPath, store, pub, release.OpsAccount, []string{"mismatchplatform"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v := views[0]
+	if len(v.Mismatched) != 0 {
+		t.Fatalf("Mismatched = %+v, want none (only route is platform-minted)", v.Mismatched)
+	}
+	if v.AllMismatched {
+		t.Fatal("AllMismatched = true, want false")
+	}
+	if v.AccountMismatch() {
+		t.Fatal("AccountMismatch() = true, want false")
+	}
+}
+
 func TestVersionsNewestFirst(t *testing.T) {
 	_, store, _, _ := buildFixtures(t)
 	vs, err := Versions(store, release.OpsAccount, "kass")
@@ -285,6 +450,125 @@ func TestVersionsDegradesBadManifest(t *testing.T) {
 	}
 	if v3 == nil || v3.Err == "" {
 		t.Fatalf("versions = %+v, want a degraded v3 row", vs)
+	}
+}
+
+// countingModStore is the production store shape in miniature — a bare
+// DirStore, ListMod and all (struct embedding, so the method survives where
+// deletableStore's interface embedding would drop it) — counting manifest
+// reads.
+type countingModStore struct {
+	*release.DirStore
+	gets int
+}
+
+func (c *countingModStore) Get(ctx context.Context, key string) ([]byte, string, error) {
+	c.gets++
+	return c.DirStore.Get(ctx, key)
+}
+
+// shipAt ships a real release (manifest and all — GetManifest's validation
+// gate must accept these rows) and pins every object's mod time so the
+// ranking key is under the test's control.
+func shipAt(t *testing.T, store release.Store, dir, v string, mod time.Time) {
+	t.Helper()
+	ctx := context.Background()
+	m := release.Manifest{
+		Schema: 1, App: "kass", Version: v, Kind: "binary", BuiltAt: mod.Format(time.RFC3339),
+		Artifacts: map[string]release.Artifact{"linux-amd64": {File: "kass"}},
+	}
+	if err := release.Ship(ctx, store, release.OpsAccount, m, map[string][]byte{"linux-amd64": []byte("binary " + v)}); err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{
+		release.ManifestKey(release.OpsAccount, "kass", v),
+		release.ArtifactKey(release.OpsAccount, "kass", v, "kass"),
+	} {
+		p := filepath.Join(dir, filepath.FromSlash(key))
+		if _, err := os.Stat(p); err != nil {
+			continue // artifact filename differs per Ship's layout; manifest is the one that must rank
+		}
+		if err := os.Chtimes(p, mod, mod); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// TestVersionsBoundsManifestReads: when the store can rank keys by recency
+// (ModLister — both real stores), Versions reads only the manifests it will
+// render, and picks them by manifest MOD TIME, not by name — version names
+// here are numbered AGAINST recency (v01 shipped last), so a selection that
+// quietly ranked by name would return the wrong rows. Fetch-then-sort made
+// the app page O(every version ever shipped) in sequential bucket GETs —
+// tito's titogo reached 318 versions and ~8s per page render before this
+// was bounded.
+func TestVersionsBoundsManifestReads(t *testing.T) {
+	dir := t.TempDir()
+	store := &countingModStore{DirStore: release.NewDirStore(dir)}
+	base := time.Date(2026, 8, 1, 10, 0, 0, 0, time.UTC)
+	const shipped = versionsCap + 5
+	for i := 1; i <= shipped; i++ {
+		// v01 gets the NEWEST stamp, v25 the oldest.
+		shipAt(t, store, dir, fmt.Sprintf("v%02d", i), base.Add(time.Duration(shipped-i)*time.Minute))
+	}
+	store.gets = 0 // Ship reads during setup don't count
+	vs, err := Versions(store, release.OpsAccount, "kass")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(vs) != versionsCap {
+		t.Fatalf("len = %d, want versionsCap %d", len(vs), versionsCap)
+	}
+	// The newest versionsCap ships, newest first: v01..v20. v21..v25 (the
+	// oldest ships, despite their bigger numbers) are the ones cut.
+	for i := 0; i < versionsCap; i++ {
+		want := fmt.Sprintf("v%02d", i+1)
+		if vs[i].Version != want {
+			t.Fatalf("vs[%d] = %s, want %s (rank by mod time, not name)", i, vs[i].Version, want)
+		}
+	}
+	// Real rendered rows, not error rows: the fixture manifests must survive
+	// GetManifest's validation.
+	if vs[0].Kind != "binary" || vs[0].BuiltAt == "" || vs[0].Err != "" {
+		t.Fatalf("vs[0] = %+v, want a rendered release row", vs[0])
+	}
+	if store.gets != versionsCap {
+		t.Fatalf("read %d manifests for %d shipped versions, want %d — rank by mod time BEFORE reading", store.gets, shipped, versionsCap)
+	}
+}
+
+// TestVersionsRankedPathDegrades: the ranked path keeps the fallback path's
+// degradation contract — a junk manifest and a ship that died before its
+// manifest each cost one row (Err set, sorted last by their unparseable
+// built_at), never the listing.
+func TestVersionsRankedPathDegrades(t *testing.T) {
+	dir := t.TempDir()
+	store := &countingModStore{DirStore: release.NewDirStore(dir)}
+	ctx := context.Background()
+	base := time.Date(2026, 8, 1, 10, 0, 0, 0, time.UTC)
+	shipAt(t, store, dir, "good1", base)
+	shipAt(t, store, dir, "good2", base.Add(time.Hour))
+	if _, err := store.Put(ctx, release.ManifestKey(release.OpsAccount, "kass", "junk1"), []byte("junk"), ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Put(ctx, release.ArtifactKey(release.OpsAccount, "kass", "dead1", "kass"), []byte("bin"), ""); err != nil {
+		t.Fatal(err)
+	}
+	vs, err := Versions(store, release.OpsAccount, "kass")
+	if err != nil {
+		t.Fatalf("Versions must not fail on bad rows: %v", err)
+	}
+	if len(vs) != 4 {
+		t.Fatalf("versions = %+v, want all 4 rows", vs)
+	}
+	// Healthy rows first (newest built_at first), degraded rows last.
+	if vs[0].Version != "good2" || vs[1].Version != "good1" {
+		t.Fatalf("healthy rows = %s, %s; want good2, good1", vs[0].Version, vs[1].Version)
+	}
+	for _, i := range []int{2, 3} {
+		if vs[i].Err == "" {
+			t.Fatalf("vs[%d] = %+v, want a degraded row", i, vs[i])
+		}
 	}
 }
 

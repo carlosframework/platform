@@ -80,14 +80,17 @@ wants one.
 
 ## region-remote-host
 
-What an off-cloud CARLOS host (a Raspberry Pi today, tito's hq box later)
+What an off-cloud CARLOS host (customer fleets and tito's hq)
 needs from AWS when there is no EC2 instance profile to lean on: a region
-data bucket plus a scoped IAM user + access key, limited to exactly the
-deployment bucket and this region's data bucket — the same
-wrong-region-fails-at-IAM residency property `region-host` gives cloud
-hosts. Two consumers: the dev Raspberry Pi (`region_code = "pi"`) and
-tito's hq box (`region_code = "hq"`, later); the module is reusable as-is
-for both.
+data bucket plus a scoped IAM user + access key, limited to this region's
+data bucket always, plus the deployment bucket only when
+`deployment_bucket_arn` is set — the same wrong-region-fails-at-IAM
+residency property `region-host` gives cloud hosts. Fleet-API consumers
+(issue #73) omit `deployment_bucket_arn` entirely: the box reaches the
+platform's deployment bucket over the console's edge with its tunnel
+token, not a direct IAM grant. Consumed by customer fleets (paulca/pi-fleet
+is the live example) and the platform's tito hq; the module is reusable
+as-is for both.
 
 | Variable | Description |
 |---|---|
