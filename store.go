@@ -60,7 +60,8 @@ const storeUsage = `usage: carlos store <create|status|grant|rotate> [flags]
                           until -finish deletes it. A member verb: spends
                           nothing new, so there is no operator gate here.
 
-  -account <sqid|name>   account the app belongs to (default: ops) —
+  -account <sqid|name>   account the app belongs to (default: your only
+                         account, or the configured/chosen one) —
                          resolved by the console against your own
                          memberships; signed-in mode only.
   -account-id <sqid>     account sqid, matched as a sqid ONLY.
@@ -142,8 +143,8 @@ func runStoreCreate(args []string) {
 	}
 
 	sess := requireStoreAPISession(*consoleFlag)
-	acct := resolvedAccount(sess, acctRaw, acctIDRaw)
 	printUsing(stdout, sess)
+	acct := resolvedAccount(sess, acctRaw, acctIDRaw)
 	res, err := sess.storeCreate(context.Background(), acct, name, strings.TrimSpace(*envPrefix))
 	if err != nil {
 		log.Fatalf("store create: %v", err)
@@ -166,8 +167,8 @@ func runStoreStatus(args []string) {
 	}
 
 	sess := requireStoreAPISession(*consoleFlag)
-	acct := resolvedAccount(sess, acctRaw, acctIDRaw)
 	printUsing(stdout, sess)
+	acct := resolvedAccount(sess, acctRaw, acctIDRaw)
 	res, err := sess.storeGet(context.Background(), acct, name)
 	if err != nil {
 		log.Fatalf("store status: %v", err)
@@ -191,8 +192,8 @@ func runStoreGrant(args []string) {
 	}
 
 	sess := requireStoreAPISession(*consoleFlag)
-	acct := resolvedAccount(sess, acctRaw, acctIDRaw)
 	printUsing(stdout, sess)
+	acct := resolvedAccount(sess, acctRaw, acctIDRaw)
 	res, err := sess.storeGrant(context.Background(), acct, name, strings.TrimSpace(*bucket))
 	if err != nil {
 		log.Fatalf("store grant: %v", err)
@@ -216,8 +217,8 @@ func runStoreRotate(args []string) {
 	}
 
 	sess := requireStoreAPISession(*consoleFlag)
-	acct := resolvedAccount(sess, acctRaw, acctIDRaw)
 	printUsing(stdout, sess)
+	acct := resolvedAccount(sess, acctRaw, acctIDRaw)
 	res, err := sess.storeRotate(context.Background(), acct, name, *finish)
 	if err != nil {
 		log.Fatalf("store rotate: %v", err)

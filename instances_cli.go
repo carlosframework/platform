@@ -118,8 +118,8 @@ func runInstancesEnable(args []string) {
 			}
 			seedReq = &argv
 		}
-		acct := resolvedAccount(sess, acctRaw, acctIDRaw)
 		printUsing(stdout, sess)
+		acct := resolvedAccount(sess, acctRaw, acctIDRaw)
 		m, err := sess.instancesEnable(context.Background(), acct, *app, channelReq, seedReq)
 		if err != nil {
 			log.Fatalf("instances enable: %v", err)

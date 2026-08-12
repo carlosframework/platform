@@ -1962,8 +1962,8 @@ func runPromote(args []string) {
 			// flag silently do nothing.
 			log.Fatal("hotfix is an operator act — use the direct path (CARLOS_DEPLOYMENT_BUCKET) or the console")
 		}
-		acct := resolvedAccount(sess, acctRaw, acctIDRaw)
 		printUsing(stdout, sess)
+		acct := resolvedAccount(sess, acctRaw, acctIDRaw)
 		res, err := sess.promote(context.Background(), acct, *app, version, channel)
 		if err != nil {
 			log.Fatal(err)
@@ -2038,8 +2038,8 @@ func runChannels(args []string) {
 		log.Fatal(err)
 	}
 	if sess != nil {
-		acct := resolvedAccount(sess, acctRaw, acctIDRaw)
 		printUsing(stdout, sess)
+		acct := resolvedAccount(sess, acctRaw, acctIDRaw)
 		chans, err := sess.channels(context.Background(), acct, *app)
 		if err != nil {
 			log.Fatal(err)
@@ -2135,8 +2135,8 @@ func runVersionTarget(args []string) {
 		log.Fatal(err)
 	}
 	if sess != nil {
-		acct := resolvedAccount(sess, acctRaw, acctIDRaw)
 		printUsing(stdout, sess)
+		acct := resolvedAccount(sess, acctRaw, acctIDRaw)
 		if fs.NArg() == 0 {
 			vt, err := sess.versionTarget(context.Background(), acct, *app)
 			if err != nil {
@@ -2280,8 +2280,8 @@ func runReleases(args []string) {
 	}
 	var rows []releaseRow
 	if sess != nil {
-		acct := resolvedAccount(sess, acctRaw, acctIDRaw)
 		printUsing(stdout, sess)
+		acct := resolvedAccount(sess, acctRaw, acctIDRaw)
 		rels, err := sess.releases(context.Background(), acct, *app)
 		if err != nil {
 			log.Fatal(err)
@@ -2327,8 +2327,8 @@ func runRollback(args []string) {
 		log.Fatal(err)
 	}
 	if sess != nil {
-		acct := resolvedAccount(sess, acctRaw, acctIDRaw)
 		printUsing(stdout, sess)
+		acct := resolvedAccount(sess, acctRaw, acctIDRaw)
 		if err := sess.rollback(context.Background(), acct, *app, fs.Arg(0)); err != nil {
 			log.Fatal(err)
 		}

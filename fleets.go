@@ -76,7 +76,8 @@ const fleetsUsage = `usage: carlos fleets <create|add-box|rotate-token|tag-box|d
                   list every fleet the account owns, with each box's label,
                   status and tags.
 
-  -account <sqid|name>  account the fleet belongs to (default: ops) —
+  -account <sqid|name>  account the fleet belongs to (default: your only
+                        account, or the configured/chosen one) —
                         resolved by the console against your own
                         memberships.
   -account-id <sqid>    account sqid, matched as a sqid ONLY — supersedes
@@ -170,8 +171,8 @@ func runFleetsCreate(args []string) {
 	bucketV := strings.TrimSpace(*bucket)
 
 	sess := fleetsSignedInSession(*consoleFlag)
-	acct := resolvedAccount(sess, acctRaw, acctIDRaw)
 	fmt.Fprintf(stdout, "using %s as %s\n", sess.console, sess.address)
+	acct := resolvedAccount(sess, acctRaw, acctIDRaw)
 	f, err := sess.createFleet(context.Background(), acct, name, bucketV)
 	if err != nil {
 		log.Fatalf("fleets create: %v", err)
@@ -199,8 +200,8 @@ func runFleetsAddBox(args []string) {
 	}
 
 	sess := fleetsSignedInSession(*consoleFlag)
-	acct := resolvedAccount(sess, acctRaw, acctIDRaw)
 	fmt.Fprintf(stdout, "using %s as %s\n", sess.console, sess.address)
+	acct := resolvedAccount(sess, acctRaw, acctIDRaw)
 	token, err := sess.addFleetBox(context.Background(), acct, fleet, label)
 	if err != nil {
 		log.Fatalf("fleets add-box: %v", err)
@@ -227,8 +228,8 @@ func runFleetsRotateToken(args []string) {
 	}
 
 	sess := fleetsSignedInSession(*consoleFlag)
-	acct := resolvedAccount(sess, acctRaw, acctIDRaw)
 	fmt.Fprintf(stdout, "using %s as %s\n", sess.console, sess.address)
+	acct := resolvedAccount(sess, acctRaw, acctIDRaw)
 	token, err := sess.rotateFleetBoxToken(context.Background(), acct, fleet, label)
 	if err != nil {
 		log.Fatalf("fleets rotate-token: %v", err)
@@ -305,8 +306,8 @@ func runFleetsTagBox(args []string) {
 	}
 
 	sess := fleetsSignedInSession(*consoleFlag)
-	acct := resolvedAccount(sess, acctRaw, acctIDRaw)
 	fmt.Fprintf(stdout, "using %s as %s\n", sess.console, sess.address)
+	acct := resolvedAccount(sess, acctRaw, acctIDRaw)
 	if err := sess.tagFleetBox(context.Background(), acct, fleet, label, tagsV); err != nil {
 		log.Fatalf("fleets tag-box: %v", err)
 	}
@@ -336,8 +337,8 @@ func runFleetsDetachBox(args []string) {
 	}
 
 	sess := fleetsSignedInSession(*consoleFlag)
-	acct := resolvedAccount(sess, acctRaw, acctIDRaw)
 	fmt.Fprintf(stdout, "using %s as %s\n", sess.console, sess.address)
+	acct := resolvedAccount(sess, acctRaw, acctIDRaw)
 	if err := sess.detachFleetBox(context.Background(), acct, fleet, label); err != nil {
 		log.Fatalf("fleets detach-box: %v", err)
 	}
@@ -352,8 +353,8 @@ func runFleetsList(args []string) {
 	fs.Parse(args)
 
 	sess := fleetsSignedInSession(*consoleFlag)
-	acct := resolvedAccount(sess, acctRaw, acctIDRaw)
 	fmt.Fprintf(stdout, "using %s as %s\n", sess.console, sess.address)
+	acct := resolvedAccount(sess, acctRaw, acctIDRaw)
 	fleets, err := sess.listFleets(context.Background(), acct)
 	if err != nil {
 		log.Fatalf("fleets ls: %v", err)

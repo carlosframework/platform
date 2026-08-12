@@ -75,7 +75,8 @@ const appsUsage = `usage: carlos apps <create|place|delete|restore> [flags] <app
                   — but NO routes come back, not even the platform apex:
                   run "carlos add <host>" afterwards to serve it again.
 
-  -account <sqid|name>  account the app belongs to (default: ops) — resolved
+  -account <sqid|name>  account the app belongs to (default: your only
+                        account, or the configured/chosen one) — resolved
                         by the console against your own memberships; signed-in
                         mode only.
   -account-id <sqid>    account sqid, matched as a sqid ONLY — the only
@@ -199,8 +200,8 @@ func runAppsDelete(args []string) {
 	}
 
 	if mode == "signed-in" {
-		acct := resolvedAccount(sess, acctRaw, acctIDRaw)
 		printUsing(stdout, sess)
+		acct := resolvedAccount(sess, acctRaw, acctIDRaw)
 		res, err := sess.trashApp(context.Background(), acct, app)
 		if err != nil {
 			log.Fatal(err)
@@ -319,8 +320,8 @@ func runAppsRestore(args []string) {
 	}
 
 	if mode == "signed-in" {
-		acct := resolvedAccount(sess, acctRaw, acctIDRaw)
 		printUsing(stdout, sess)
+		acct := resolvedAccount(sess, acctRaw, acctIDRaw)
 		res, err := sess.restoreApp(context.Background(), acct, app)
 		if err != nil {
 			log.Fatal(err)
@@ -415,8 +416,8 @@ func runAppsCreate(args []string) {
 			"box-side way to hand a name to an address. To claim through a console instead,\n" +
 			"unset the store env and run: carlos auth login -console <url>")
 	}
-	acct := resolvedAccount(sess, acctRaw, acctIDRaw)
 	printUsing(stdout, sess)
+	acct := resolvedAccount(sess, acctRaw, acctIDRaw)
 	res, err := sess.createApp(context.Background(), acct, strings.TrimSpace(*app), place2)
 	if err != nil {
 		log.Fatalf("apps create: %v", err)

@@ -38,8 +38,8 @@ func runRestart(args []string) {
 	}
 
 	sess := requireRestartAPISession(*consoleFlag)
-	acct := resolvedAccount(sess, acctRaw, acctIDRaw)
 	printUsing(stdout, sess)
+	acct := resolvedAccount(sess, acctRaw, acctIDRaw)
 	res, err := sess.restart(context.Background(), acct, name)
 	if err != nil {
 		log.Fatalf("restart: %v", err)
