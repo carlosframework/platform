@@ -111,6 +111,9 @@
 //     wildcard certs: unset/dnsimple needs the token (SSM → unit env),
 //     route53 rides the box IAM role; nothing set = wildcards off,
 //     per-host HTTP-01 only
+//   - CARLOS_ACME_DELEGATION_ZONE — our own zone that delegated wildcard
+//     parents' challenge TXTs publish into (spec §4); unset or an invalid
+//     shape = delegation off, per-host and direct DNS-01 continue
 //   - PLATFORM_EDGE_IPS — comma-separated edge IPs custom-domain DNS checks
 //     compare against. Default: this box's public IPv4 from IMDS
 //     (best-effort; if neither is knowable, DNS stamping stands down
