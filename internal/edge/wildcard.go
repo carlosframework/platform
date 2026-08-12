@@ -182,6 +182,10 @@ func (w *wildcardManager) refresh() {
 			if static[d] || (appsSuffix != "" && strings.HasSuffix(d, appsSuffix)) {
 				continue
 			}
+			if w.delegationZone != "" && len("_acme-challenge."+d+"."+w.delegationZone) > 253 {
+				log.Printf("edge: delegated wildcard %s dropped: composed challenge name exceeds 253 bytes", d)
+				continue
+			}
 			delegated = append(delegated, d)
 		}
 	}
@@ -619,7 +623,25 @@ func newWildcardFromEnv(e *Edge, cache autocert.Cache) *wildcardManager {
 		log.Printf("edge: CARLOS_ACME_DELEGATION_ZONE %q invalid — delegation off, per-host and direct DNS-01 continue", rawZone)
 		zone = ""
 	}
-	return newWildcardManager(static, appsDomain, e.currentHosts, nil, zone, cache, dns)
+	// Delegated source: the claim-derivation pass (Task 3, internal/domains)
+	// writes wildcard_domains; refresh() reads it fresh on every call, same
+	// as e.currentHosts above. A read error leaves the delegated set empty
+	// for this pass only — refresh() runs again on the next reload or 12h
+	// tick, so a transient registry hiccup never wedges delegation off for
+	// good, it just costs one pass of visibility (logged below).
+	delegated := func() []string {
+		wds, err := e.reg.ListWildcardDomains()
+		if err != nil {
+			log.Printf("edge: wildcard domains read failed: %v — delegated set unchanged this pass", err)
+			return nil
+		}
+		out := make([]string, 0, len(wds))
+		for _, w := range wds {
+			out = append(out, w.Host)
+		}
+		return out
+	}
+	return newWildcardManager(static, appsDomain, e.currentHosts, delegated, zone, cache, dns)
 }
 
 // wrapGetCertificate serves the wildcard for covered names and hands

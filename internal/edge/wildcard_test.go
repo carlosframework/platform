@@ -11,6 +11,8 @@ import (
 	"errors"
 	"math/big"
 	"reflect"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -539,5 +541,72 @@ func TestNewWildcardFromEnvInvalidDelegationZoneDegrades(t *testing.T) {
 	}
 	if w.delegationZone != "" {
 		t.Errorf("delegationZone = %q, want empty (delegation off)", w.delegationZone)
+	}
+}
+
+// TestDelegatedSourceReadsRegistry pins Task 4's sub-change 1: newWildcardFromEnv
+// must wire its delegated source to a LIVE registry read (Task 2's
+// ListWildcardDomains), not the nil #168 left as a placeholder. Two
+// wildcard_domains rows, written the way the reconcile pass (Task 3) writes
+// them, must both surface as delegated parents after refresh().
+func TestDelegatedSourceReadsRegistry(t *testing.T) {
+	reg := openReg(t) // edge_test.go's registry fixture
+	for _, wd := range []registry.WildcardDomain{
+		{Host: "woodstar.app", Account: "acct", App: "app", CreatedAt: 1},
+		{Host: "example.net", Account: "acct2", App: "app2", CreatedAt: 2},
+	} {
+		if err := reg.UpsertWildcardDomain(wd); err != nil {
+			t.Fatalf("UpsertWildcardDomain(%s): %v", wd.Host, err)
+		}
+	}
+	e, err := New(reg, nil)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	t.Setenv("CARLOS_WILDCARD_DOMAINS", "go.tito.io")
+	t.Setenv("CARLOS_DNS_PROVIDER", "dnsimple")
+	t.Setenv("CARLOS_DNSIMPLE_TOKEN", "test-token")
+	t.Setenv("CARLOS_ACME_DELEGATION_ZONE", "acme.oncarlos.com")
+	w := newWildcardFromEnv(e, autocert.DirCache(t.TempDir()))
+	if w == nil {
+		t.Fatal("manager should be on")
+	}
+	w.refresh()
+
+	w.mu.Lock()
+	parents := append([]string(nil), w.parents...)
+	w.mu.Unlock()
+	for _, host := range []string{"woodstar.app", "example.net"} {
+		if !slices.Contains(parents, host) {
+			t.Errorf("parents = %v, want %s (from a wildcard_domains registry row)", parents, host)
+		}
+		if !w.isDelegated(host) {
+			t.Errorf("isDelegated(%s) = false, want true", host)
+		}
+	}
+}
+
+// TestRefreshDropsOverlongChallengeNames pins sub-change 2: a delegated host
+// whose composed DNS-01 challenge name ("_acme-challenge."+host+"."+zone)
+// would exceed the DNS 253-byte FQDN limit must never reach parents — an
+// AuthorizeOrder for it would fail at the CA anyway, and dropping it here
+// (rather than surfacing that failure through obtain()'s hourly retry loop)
+// keeps a single pathological claim from producing an endless retry log line
+// for a name that can never succeed.
+func TestRefreshDropsOverlongChallengeNames(t *testing.T) {
+	zone := "acme.oncarlos.com"
+	// "_acme-challenge." (16) + longHost (262) + "." + zone (17) > 253.
+	longHost := strings.Repeat("a", 250) + ".example.com"
+	w := newWildcardManager(nil, "", func() []string { return nil },
+		func() []string { return []string{longHost} },
+		zone, autocert.DirCache(t.TempDir()), &fakeDNS{})
+	w.refresh()
+
+	w.mu.Lock()
+	parents := append([]string(nil), w.parents...)
+	w.mu.Unlock()
+	if slices.Contains(parents, longHost) {
+		t.Fatalf("parents = %v, want %s dropped (composed challenge name exceeds 253 bytes)", parents, longHost)
 	}
 }

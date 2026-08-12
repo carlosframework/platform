@@ -275,3 +275,100 @@ func TestCurrentHostsSkipsAliases(t *testing.T) {
 		t.Fatalf("currentHosts = %v, must NOT contain an attached hostname", got)
 	}
 }
+
+// TestWildcardAliasRequestRouting is Task 4's sub-change 3: a catch-all
+// alias row ("*.<host>", the shape Task 3's reconcile pass derives from a
+// claim's Catchall+Wildcard capability) must resolve one-label subdomains at
+// request time, folding into the SAME upstream map entry the exact primary
+// host resolves to (#151/#152's "identical map value" rule — activator
+// keying, version header and purge tenancy all read off that one entry).
+// Exact hosts always win a collision with the wildcard fallback, a wildcard
+// covers exactly one label (mirroring the TLS cert), and the apex must never
+// match its own wildcard.
+func TestWildcardAliasRequestRouting(t *testing.T) {
+	backend, seenHost := hostEchoBackend(t, "hello from the primary")
+	reg := openReg(t)
+	if err := reg.Upsert(registry.Route{
+		Host: "woodstar-relay.bab.oncarlos.com", Kind: "service",
+		Addr: backend.Listener.Addr().String(), Status: "ready",
+	}); err != nil {
+		t.Fatalf("upsert: %v", err)
+	}
+	upsertAlias(t, reg, "*.woodstar.app", "woodstar-relay.bab.oncarlos.com")
+
+	e, err := New(reg, nil)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	// Entry identity: paul.woodstar.app must resolve to the SAME upstream
+	// map value as the primary host — same *httputil.ReverseProxy pointer,
+	// same route row — not a value that merely behaves the same.
+	m := e.current()
+	primary, ok := m["woodstar-relay.bab.oncarlos.com"]
+	if !ok {
+		t.Fatalf("primary route missing from the upstream table")
+	}
+	star, ok := m["*.woodstar.app"]
+	if !ok {
+		t.Fatalf("catch-all alias missing from the upstream table")
+	}
+	if star.proxy != primary.proxy {
+		t.Fatalf("*.woodstar.app proxy %p is not the primary's proxy %p", star.proxy, primary.proxy)
+	}
+	if star.route.Host != primary.route.Host {
+		t.Fatalf("*.woodstar.app route.Host = %q, want the primary's %q", star.route.Host, primary.route.Host)
+	}
+
+	up, ok := e.lookupUpstream("paul.woodstar.app")
+	if !ok {
+		t.Fatalf("lookupUpstream(paul.woodstar.app) missed")
+	}
+	if up.proxy != primary.proxy {
+		t.Fatalf("lookupUpstream(paul.woodstar.app) resolved to a different entry than the primary (proxy %p vs %p)", up.proxy, primary.proxy)
+	}
+
+	srv := httptest.NewServer(e)
+	defer srv.Close()
+	code, body := getHost(t, srv.URL, "paul.woodstar.app")
+	if code != http.StatusOK || body != "hello from the primary" {
+		t.Fatalf("got %d %q, want 200 from the primary's backend", code, body)
+	}
+	if *seenHost != "paul.woodstar.app" {
+		t.Fatalf("backend saw Host %q, want paul.woodstar.app (inbound Host preserved)", *seenHost)
+	}
+
+	// Two labels deep: a wildcard covers exactly one label, mirroring the
+	// TLS cert — a.b.woodstar.app must miss.
+	if _, ok := e.lookupUpstream("a.b.woodstar.app"); ok {
+		t.Fatalf("lookupUpstream(a.b.woodstar.app) hit, want a miss (two labels — wildcard covers one)")
+	}
+
+	// The apex itself must never match its own wildcard: "woodstar.app" has
+	// no dot before "app", so the fallback would (wrongly) probe "*.app",
+	// never "*.woodstar.app" — this pins that the apex is never routed by
+	// its own catch-all.
+	if _, ok := e.lookupUpstream("woodstar.app"); ok {
+		t.Fatalf("lookupUpstream(woodstar.app) hit, want a miss (apex must not match its own wildcard)")
+	}
+
+	// An exact alias row wins over the wildcard fallback.
+	exactBackend, _ := hostEchoBackend(t, "exact wins")
+	if err := reg.Upsert(registry.Route{
+		Host: "other.bab.oncarlos.com", Kind: "service",
+		Addr: exactBackend.Listener.Addr().String(), Status: "ready",
+	}); err != nil {
+		t.Fatalf("upsert other: %v", err)
+	}
+	upsertAlias(t, reg, "paul.woodstar.app", "other.bab.oncarlos.com")
+	if err := e.Reload(); err != nil {
+		t.Fatalf("reload: %v", err)
+	}
+	up, ok = e.lookupUpstream("paul.woodstar.app")
+	if !ok {
+		t.Fatalf("lookupUpstream(paul.woodstar.app) missed after exact alias added")
+	}
+	if up.route.Host != "other.bab.oncarlos.com" {
+		t.Fatalf("lookupUpstream(paul.woodstar.app) route.Host = %q, want the EXACT alias's primary other.bab.oncarlos.com", up.route.Host)
+	}
+}
