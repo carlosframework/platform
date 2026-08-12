@@ -188,6 +188,7 @@ resource "aws_eip" "host" {
 resource "aws_cloudwatch_metric_alarm" "host_auto_recover" {
   count               = var.enable_auto_recovery ? 1 : 0
   alarm_name          = "${var.name}-auto-recover"
+  alarm_description   = "EC2 system-status-check failure — auto-recovers ${var.name} onto healthy hardware."
   namespace           = "AWS/EC2"
   metric_name         = "StatusCheckFailed_System"
   statistic           = "Maximum"
@@ -195,8 +196,9 @@ resource "aws_cloudwatch_metric_alarm" "host_auto_recover" {
   evaluation_periods  = 2
   threshold           = 1
   comparison_operator = "GreaterThanOrEqualToThreshold"
-  alarm_actions       = ["arn:aws:automate:${data.aws_region.current.name}:ec2:recover"]
+  alarm_actions       = ["arn:aws:automate:${data.aws_region.current.region}:ec2:recover"]
   dimensions = {
     InstanceId = aws_instance.host.id
   }
+  tags = { Name = "${var.name}-auto-recover" }
 }
