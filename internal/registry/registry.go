@@ -1323,10 +1323,9 @@ func (r *Registry) DeleteWildcardDomain(host string) error {
 
 // Fingerprint summarizes the routes, fleets, fleet_boxes, route_aliases and
 // wildcard_domains tables over a fresh connection, for the edge's cheap
-// change poll. It is
-// content-accurate: it hashes the actual VALUES of the reload-relevant
-// columns, not a
-// length-weighted aggregate, so two DIFFERENT values of the SAME length
+// change poll. It is content-accurate: it hashes the actual VALUES of the
+// reload-relevant columns, not a length-weighted aggregate, so two
+// DIFFERENT values of the SAME length
 // (channel canary/1 -> canary/2, a git short-sha version bump, a rotated
 // sha256 token hash, a failover restamp box-a -> box-b) change the result
 // exactly like any other write. `grants` stays deliberately excluded

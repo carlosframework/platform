@@ -372,3 +372,63 @@ func TestWildcardAliasRequestRouting(t *testing.T) {
 		t.Fatalf("lookupUpstream(paul.woodstar.app) route.Host = %q, want the EXACT alias's primary other.bab.oncarlos.com", up.route.Host)
 	}
 }
+
+// TestHostPolicyExcludesWildcardFallback is the CRITICAL-1 review fix: the
+// autocert HostPolicy (Allowed) must stay on the EXACT map only, never
+// lookupUpstream's wildcard fallback. A catch-all alias ("*.<domain>") gets
+// its TLS coverage from the WILDCARD cert (wrapGetCertificate checks certFor
+// before ever reaching autocert) — Allowed only gates a NEW per-host ACME
+// order, which is unbounded (attacker-chosen labels) and shared across every
+// tenant on the box (one ACME account). Before this fix, a stranger's SNI
+// random.woodstar.app would pass Allowed and drive a fresh per-host order
+// for as long as the wildcard cert wasn't yet obtained — the normal state
+// right after an attach, before the customer's CNAME exists.
+//
+// Request-time routing (lookupUpstream, unaffected by this fix) must still
+// resolve the same one-label wildcard host — the policy split is HostPolicy
+// vs. serving, not a routing regression.
+func TestHostPolicyExcludesWildcardFallback(t *testing.T) {
+	backend, _ := hostEchoBackend(t, "primary")
+	reg := openReg(t)
+	if err := reg.Upsert(registry.Route{
+		Host: "woodstar-relay.bab.oncarlos.com", Kind: "service",
+		Addr: backend.Listener.Addr().String(), Status: "ready",
+	}); err != nil {
+		t.Fatalf("upsert: %v", err)
+	}
+	upsertAlias(t, reg, "*.woodstar.app", "woodstar-relay.bab.oncarlos.com")
+
+	e, err := New(reg, nil)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	// (a) Request routing is unchanged: the wildcard-alias host still
+	// resolves at request time.
+	if _, ok := e.lookupUpstream("paul.woodstar.app"); !ok {
+		t.Fatalf("lookupUpstream(paul.woodstar.app) missed — routing must still resolve via the wildcard alias")
+	}
+
+	// (b) HostPolicy refuses ANY one-label host under the catch-all that
+	// isn't an exact route/alias row of its own — only exact hosts are
+	// certable via the per-host path.
+	if e.Allowed("random.woodstar.app") {
+		t.Fatalf("Allowed(random.woodstar.app) = true, want false — HostPolicy must not follow the wildcard fallback (unbounded per-host ACME orders from attacker-chosen SNI)")
+	}
+	if e.Allowed("paul.woodstar.app") {
+		t.Fatalf("Allowed(paul.woodstar.app) = true, want false — same rule, no exact row for this host either")
+	}
+
+	// An EXACT alias row is still certable, same as any other routed host.
+	upsertAlias(t, reg, "paul.woodstar.app", "woodstar-relay.bab.oncarlos.com")
+	if err := e.Reload(); err != nil {
+		t.Fatalf("reload: %v", err)
+	}
+	if !e.Allowed("paul.woodstar.app") {
+		t.Fatalf("Allowed(paul.woodstar.app) = false, want true once it has its OWN exact alias row")
+	}
+	// The still-wildcard-only host stays refused.
+	if e.Allowed("random.woodstar.app") {
+		t.Fatalf("Allowed(random.woodstar.app) = true, want false — still no exact row for it")
+	}
+}

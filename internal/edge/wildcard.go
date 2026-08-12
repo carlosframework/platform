@@ -625,20 +625,35 @@ func newWildcardFromEnv(e *Edge, cache autocert.Cache) *wildcardManager {
 	}
 	// Delegated source: the claim-derivation pass (Task 3, internal/domains)
 	// writes wildcard_domains; refresh() reads it fresh on every call, same
-	// as e.currentHosts above. A read error leaves the delegated set empty
-	// for this pass only — refresh() runs again on the next reload or 12h
-	// tick, so a transient registry hiccup never wedges delegation off for
-	// good, it just costs one pass of visibility (logged below).
+	// as e.currentHosts above. A read error returns the LAST successful
+	// list, not nil/empty: refresh() only runs on startup and on OnReload
+	// (run()'s 12h ticker never re-invokes the delegated source itself), so
+	// on a quiet box a transient error would otherwise empty the delegated
+	// set until some unrelated registry write next moves the fingerprint —
+	// unbounded, and it would also stop parentsFor from including a parent
+	// whose cert is already cached and valid (certFor iterates w.parents).
+	// Caching here is what makes the log line's "unchanged this pass"
+	// literally true.
+	var (
+		mu       sync.Mutex
+		lastGood []string
+	)
 	delegated := func() []string {
 		wds, err := e.reg.ListWildcardDomains()
 		if err != nil {
+			mu.Lock()
+			out := lastGood
+			mu.Unlock()
 			log.Printf("edge: wildcard domains read failed: %v — delegated set unchanged this pass", err)
-			return nil
+			return out
 		}
 		out := make([]string, 0, len(wds))
 		for _, w := range wds {
 			out = append(out, w.Host)
 		}
+		mu.Lock()
+		lastGood = out
+		mu.Unlock()
 		return out
 	}
 	return newWildcardManager(static, appsDomain, e.currentHosts, delegated, zone, cache, dns)

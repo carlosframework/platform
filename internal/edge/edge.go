@@ -543,24 +543,35 @@ func (e *Edge) Allowed(host string) bool {
 	if e.tunnels != nil && host == e.tunnels.Host() {
 		return true
 	}
-	_, ok := e.lookupUpstream(host)
+	// Deliberately the EXACT map only — not lookupUpstream's wildcard
+	// fallback. A catch-all alias ("*.<domain>") is a bounded, registry-backed
+	// name; autocert's per-host HostPolicy gates a NEW per-host ACME order,
+	// which is unbounded (labels are attacker-chosen) and shared across every
+	// tenant on the box (one ACME account, one rate-limit bucket). Coverage
+	// for a one-label host under a catch-all comes from the WILDCARD cert
+	// (wrapGetCertificate calls certFor before ever reaching autocert); this
+	// exact check only decides per-host HTTP-01 fallback for ROUTED hosts —
+	// widening it to the wildcard fallback would let a stranger's SNI
+	// <anything>.<domain> drive a fresh order and exhaust the box's shared
+	// ACME quota for every tenant on it.
+	_, ok := e.current()[host]
 	return ok
 }
 
-// lookupUpstream resolves host to its upstream entry — the single lookup
-// the serve path (and Allowed's autocert HostPolicy) uses. An exact match
-// (a real route, or a plain #151 alias landed in the same map) always wins;
-// on a miss, a one-label wildcard key folds in: "*.<parent>" is the shape
-// Task 3's reconcile pass derives from a claim's catch-all row, and it lands
-// in the SAME map as every other alias (up.alias = true, primary's route +
-// proxy verbatim) so this fallback resolves to the primary's own entry — the
-// identical map value the #151/#152 agreed rule requires, not a value that
-// merely behaves the same. A wildcard matches exactly one label, mirroring
-// the TLS cert (wildcard.go's certFor): host[i:] keeps the LEADING dot of
-// the FIRST label only, so a two-label host (a.b.woodstar.app) composes
-// "*.b.woodstar.app" and misses, and the apex itself (woodstar.app) composes
-// "*.app" — never its own "*.woodstar.app" — so it can never match its own
-// wildcard.
+// lookupUpstream resolves host to its upstream entry — the request-routing
+// lookup ServeHTTP uses (NOT Allowed's autocert HostPolicy — see the comment
+// there). An exact match (a real route, or a plain #151 alias landed in the
+// same map) always wins; on a miss, a one-label wildcard key folds in:
+// "*.<parent>" is the shape Task 3's reconcile pass derives from a claim's
+// catch-all row, and it lands in the SAME map as every other alias
+// (up.alias = true, primary's route + proxy verbatim) so this fallback
+// resolves to the primary's own entry — the identical map value the
+// #151/#152 agreed rule requires, not a value that merely behaves the same.
+// A wildcard matches exactly one label, mirroring the TLS cert: host[i:]
+// keeps the LEADING dot of the FIRST label only, so a two-label host
+// (a.b.woodstar.app) composes "*.b.woodstar.app" and misses, and the apex
+// itself (woodstar.app) composes "*.app" — never its own "*.woodstar.app" —
+// so it can never match its own wildcard.
 func (e *Edge) lookupUpstream(host string) (upstream, bool) {
 	m := e.current()
 	if up, ok := m[host]; ok {

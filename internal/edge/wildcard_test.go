@@ -585,6 +585,23 @@ func TestDelegatedSourceReadsRegistry(t *testing.T) {
 			t.Errorf("isDelegated(%s) = false, want true", host)
 		}
 	}
+
+	// IMPORTANT-1 (review fix): a read error after a successful read must
+	// return the LAST-GOOD list, not empty it out — refresh() only runs at
+	// startup and on OnReload (run()'s 12h ticker never re-invokes the
+	// delegated source), so on a quiet box an emptied set would stay empty
+	// until some unrelated write next moved the registry fingerprint, and
+	// certFor would stop serving an already-cached, still-valid wildcard for
+	// every delegated parent in the meantime.
+	if err := reg.Close(); err != nil {
+		t.Fatalf("close registry: %v", err)
+	}
+	got := w.delegated()
+	want := []string{"example.net", "woodstar.app"}
+	slices.Sort(got)
+	if !slices.Equal(got, want) {
+		t.Fatalf("delegated() after a read error = %v, want the last-good list %v", got, want)
+	}
 }
 
 // TestRefreshDropsOverlongChallengeNames pins sub-change 2: a delegated host
