@@ -120,11 +120,12 @@ file, so the fix is evident.
 
 ## Discovery verbs
 
-- **`carlos accounts list`**: signed-in mode (no `CARLOS_DEPLOYMENT_BUCKET`
-  / `CARLOS_DEPLOYMENT_DIR`, credential present) calls the endpoint and
-  prints a NAME/SQID table. The registry form stays for boxes, keyed off
-  the same `resolveMode` split every other dual-mode verb uses; gains
-  `-console`.
+- **`carlos accounts list`**: signed-in mode calls the endpoint and prints
+  a NAME/SQID/ROLE table (role rides free on the existing wire shape). The
+  registry form stays for boxes; the split keys off **registry-file
+  existence, not `resolveMode`** — the verb must keep working on a box
+  with a registry and neither bucket env nor credentials. `-console` skips
+  the registry even where one exists.
 - **`carlos auth whoami`**: after identity, fetches the endpoint and prints
   `accounts: tom@keymail.dev (bdk), acme (bce)`. Degrades **silently** on
   404/error — whoami's job is identity; the membership line is a bonus, and

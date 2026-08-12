@@ -16,6 +16,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"os"
@@ -39,7 +40,13 @@ const accountsUsage = `usage: carlos accounts <create|list|migrate>
                                  over any logged-in one.
          [-console <url>]        which logged-in console to mint through
                                  (only needed with several)
-  list                           sqid, name, and app count
+  list                           your accounts. Signed-in (the usual case):
+                                 name, sqid and your role, from the console.
+                                 On a box with a registry: sqid, name and
+                                 app count from the registry itself.
+         [-console <url>]        list through a console even where a
+                                 registry exists (or: which logged-in
+                                 console, with several)
   migrate -app <a> -to <sqid>    copy an app's objects to the account-
                                  qualified prefix and re-stamp its routes
          [-from <sqid>]          source account (default: the legacy,
@@ -203,9 +210,57 @@ func createAccountViaConsole(cred *credential, regPath, name string) {
 
 func runAccountsList(args []string) {
 	fs := flag.NewFlagSet("accounts list", flag.ExitOnError)
-	regPath := fs.String("registry", defaultRegistry(), "registry database")
+	regPath := fs.String("registry", defaultRegistry(), "registry database (box mode)")
+	consoleFlag := fs.String("console", "", "list through a console instead (default: the box registry when one exists, else your logged-in console)")
 	fs.Parse(args)
-	r, err := registry.Open(*regPath)
+	// Mode split by what exists, not by resolveMode: this verb predates the
+	// console API and must keep working on a box that has a registry and no
+	// bucket env, no credentials — while a laptop with neither registry nor
+	// box access (the #157 case) asks its console. An explicit -console
+	// skips the registry even where one exists.
+	if *consoleFlag == "" {
+		if _, err := os.Stat(*regPath); err == nil {
+			runAccountsListRegistry(*regPath)
+			return
+		}
+	}
+	if err := accountsListAPI(os.Stdout, *consoleFlag); err != nil {
+		log.Fatal(err)
+	}
+}
+
+// accountsListAPI is the signed-in form: the caller's own memberships from
+// GET /api/cli/apps, as a NAME/SQID/ROLE table. The one 404 this path can
+// see is a console too old to have the endpoint (no account/app segment
+// here for the membership gate to refuse), so it gets a named refusal
+// instead of notFoundErr's check-your-flags riddle.
+func accountsListAPI(out io.Writer, consoleFlag string) error {
+	cred, err := loggedInCredential(consoleFlag)
+	if err != nil {
+		return err
+	}
+	var acc struct {
+		Accounts []apiAccountEntry `json:"accounts"`
+	}
+	status, err := newConsoleClient(cred.Console, cred.Token).
+		do(context.Background(), http.MethodGet, "/api/cli/apps", nil, &acc)
+	if status == http.StatusNotFound {
+		return fmt.Errorf("%s predates account listing — upgrade the console, or run this on a box with -registry", cred.Console)
+	}
+	if err != nil {
+		return err
+	}
+	w := newTable(out)
+	fmt.Fprintln(w, "NAME\tSQID\tROLE")
+	for _, a := range acc.Accounts {
+		fmt.Fprintf(w, "%s\t%s\t%s\n", a.Name, a.Sqid, a.Role)
+	}
+	w.Flush()
+	return nil
+}
+
+func runAccountsListRegistry(regPath string) {
+	r, err := registry.Open(regPath)
 	if err != nil {
 		log.Fatal(err)
 	}
