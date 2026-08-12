@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -39,6 +40,26 @@ func putClaim(t *testing.T, s release.Store, c Claim) {
 		t.Fatal(err)
 	}
 	if _, err := s.Put(context.Background(), ClaimKey(c.Host), body, ""); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// deleteClaim removes host's claim from the bucket, so a re-run of
+// ReconcileAliases sees it gone (pass-owned removal tests).
+func deleteClaim(t *testing.T, s release.Store, host string) {
+	t.Helper()
+	if err := s.Delete(context.Background(), ClaimKey(host)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// addRoute upserts one route into reg, same shape the other tests in this
+// file inline into aliasRegWith's constructor call.
+func addRoute(t *testing.T, reg *registry.Registry, host, account, app string) {
+	t.Helper()
+	if err := reg.Upsert(registry.Route{
+		Host: host, App: app, Account: account, Kind: "instance", Status: "ready",
+	}); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -241,5 +262,93 @@ func TestReconcileAliasesIdempotent(t *testing.T) {
 	if second[0].Alias != first[0].Alias || second[0].Host != first[0].Host ||
 		second[0].Account != first[0].Account || second[0].App != first[0].App {
 		t.Fatalf("alias row changed on re-run: first=%+v second=%+v", first[0], second[0])
+	}
+}
+
+func TestReconcileDerivesWildcardState(t *testing.T) {
+	ctx := context.Background()
+	s := release.NewDirStore(t.TempDir())
+	reg := aliasRegWith(t)
+	// Local primary route, tenancy bab/woodstar-relay.
+	addRoute(t, reg, "woodstar-relay.bab.oncarlos.com", "bab", "woodstar-relay")
+
+	putClaim(t, s, Claim{Host: "woodstar.app", Account: "bab", App: "woodstar-relay",
+		Route: "woodstar-relay.bab.oncarlos.com", CreatedAt: "2026-08-13T00:00:00Z",
+		Wildcard: true, Catchall: true})
+	// Wildcard-only (no catchall): row yes, *. alias no.
+	putClaim(t, s, Claim{Host: "certonly.example", Account: "bab", App: "woodstar-relay",
+		Route: "woodstar-relay.bab.oncarlos.com", CreatedAt: "2026-08-13T00:00:00Z", Wildcard: true})
+	// Wildcard claim whose primary is NOT on this box: no row.
+	putClaim(t, s, Claim{Host: "elsewhere.example", Account: "bab", App: "woodstar-relay",
+		Route: "not-here.bab.oncarlos.com", CreatedAt: "2026-08-13T00:00:00Z", Wildcard: true})
+	// Invalid host shape: no row, no alias.
+	putClaim(t, s, Claim{Host: "bad host.example", Account: "bab", App: "woodstar-relay",
+		Route: "woodstar-relay.bab.oncarlos.com", CreatedAt: "2026-08-13T00:00:00Z", Wildcard: true, Catchall: true})
+
+	if err := ReconcileAliases(ctx, s, reg, func() time.Time { return time.Unix(1000, 0) }); err != nil {
+		t.Fatal(err)
+	}
+
+	wds, err := reg.ListWildcardDomains()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(wds) != 2 || wds[0].Host != "certonly.example" || wds[1].Host != "woodstar.app" {
+		t.Fatalf("wildcard_domains = %+v", wds)
+	}
+	aliases, _ := reg.ListAliases()
+	var stars []string
+	for _, a := range aliases {
+		if strings.HasPrefix(a.Alias, "*.") {
+			stars = append(stars, a.Alias+"->"+a.Host)
+		}
+	}
+	if len(stars) != 1 || stars[0] != "*.woodstar.app->woodstar-relay.bab.oncarlos.com" {
+		t.Fatalf("catch-all aliases = %v", stars)
+	}
+
+	// Claim removed => derived state removed (pass-owned).
+	deleteClaim(t, s, "woodstar.app")
+	if err := ReconcileAliases(ctx, s, reg, func() time.Time { return time.Unix(2000, 0) }); err != nil {
+		t.Fatal(err)
+	}
+	wds, _ = reg.ListWildcardDomains()
+	if len(wds) != 1 || wds[0].Host != "certonly.example" {
+		t.Fatalf("after claim delete: %+v", wds)
+	}
+	aliases, _ = reg.ListAliases()
+	for _, a := range aliases {
+		if strings.HasPrefix(a.Alias, "*.") {
+			t.Fatalf("catch-all alias must be removed with its claim: %+v", a)
+		}
+	}
+}
+
+func TestReconcileWildcardEmptyRouteClaim(t *testing.T) {
+	// First-route claim (#82's shape): empty Route, the claim's own host IS
+	// the primary once materialized. Catchall aliases that primary.
+	ctx := context.Background()
+	s := release.NewDirStore(t.TempDir())
+	reg := aliasRegWith(t)
+	addRoute(t, reg, "story.example", "bab", "story")
+	putClaim(t, s, Claim{Host: "story.example", Account: "bab", App: "story",
+		CreatedAt: "2026-08-13T00:00:00Z", Wildcard: true, Catchall: true})
+
+	if err := ReconcileAliases(ctx, s, reg, func() time.Time { return time.Unix(1000, 0) }); err != nil {
+		t.Fatal(err)
+	}
+	wds, _ := reg.ListWildcardDomains()
+	if len(wds) != 1 || wds[0].Host != "story.example" {
+		t.Fatalf("wildcard_domains = %+v", wds)
+	}
+	aliases, _ := reg.ListAliases()
+	found := false
+	for _, a := range aliases {
+		if a.Alias == "*.story.example" && a.Host == "story.example" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("want *.story.example -> story.example, got %+v", aliases)
 	}
 }
