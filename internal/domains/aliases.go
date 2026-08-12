@@ -94,6 +94,22 @@ func ReconcileAliases(ctx context.Context, s release.Store, reg *registry.Regist
 		if primaryHost == "" {
 			primaryHost = c.Host // first-route claim: its own materialized primary
 		}
+		// A named-Route claim's own Host can itself be a local route (e.g. a
+		// domain already routed AND also carrying a wildcard cert opt-in for
+		// its subdomains). That's fine when the tenant matches; a mismatched
+		// tenant means a different app/account already owns this hostname
+		// directly, and the wildcard claim must not shadow it. The
+		// empty-Route (first-route) case is safe by construction: there
+		// primaryHost == c.Host, so this is the same route checked below.
+		if c.Route != "" {
+			if hostRt, taken := byHost[c.Host]; taken {
+				if hostRt.App != c.App || release.RouteAccount(hostRt) != c.Account {
+					log.Printf("domains: wildcard %s refused: a real route owns that host under %s/%s",
+						c.Host, release.RouteAccount(hostRt), hostRt.App)
+					continue
+				}
+			}
+		}
 		rt, ok := byHost[primaryHost]
 		if !ok {
 			continue // primary not on this box — another box's claim
