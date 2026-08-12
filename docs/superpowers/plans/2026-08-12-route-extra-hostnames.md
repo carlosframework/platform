@@ -349,7 +349,9 @@ func TestReconcileStampsAliasCert(t *testing.T) // acme dir with a cert file nam
 - [ ] **Step 4: Verify pass**, then whole package.
 - [ ] **Step 5: Commit** — `feat: DNS and cert health stamps for route aliases (#151)`.
 
----### Task 6: Alias readings in the box snapshot
+---
+
+### Task 6: Alias readings in the box snapshot
 
 **Files:**
 - Modify: `internal/status/snapshot.go` — `Probes` (`:41`), `BoxMetrics` (`:103`), `CollectBox` (`:290`)
