@@ -2,10 +2,14 @@ package console
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
+	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -60,7 +64,9 @@ func (s *Server) economicsPass(ctx context.Context, now time.Time) error {
 	if err := s.statementsPass(ctx, now); err != nil {
 		log.Printf("console: statements pass: %v", err)
 	}
-	// Task 12 adds: s.billPass(ctx, now)
+	if err := s.billPass(ctx, now); err != nil {
+		log.Printf("console: bill pass: %v", err)
+	}
 	return nil
 }
 
@@ -582,6 +588,93 @@ func (s *Server) statementsPass(ctx context.Context, now time.Time) error {
 	return nil
 }
 
+// billPass pulls this month and last month's whole-account bill through the
+// ceCosts seam (cepull.go) and writes each, manual-wins. It ALWAYS returns
+// nil: a Cost Explorer failure (no billing IAM grant, a disabled seam, AWS
+// down) is degraded state, not a pass failure — the spec's posture is "a
+// deployment that never pulled shows manual entry, not an error"
+// (economicsview.go's loadRecentBills carries the same posture for a bill
+// object that simply isn't there yet). Each month's pull/write is
+// independent — a failure on one must not skip the other.
+func (s *Server) billPass(ctx context.Context, now time.Time) error {
+	nowUTC := now.UTC()
+	firstOfThisMonth := time.Date(nowUTC.Year(), nowUTC.Month(), 1, 0, 0, 0, 0, time.UTC)
+	firstOfLastMonth := firstOfThisMonth.AddDate(0, -1, 0)
+
+	periods := []struct {
+		month      string
+		start, end time.Time
+	}{
+		{usage.MonthOf(nowUTC), firstOfThisMonth, nowUTC},
+		{usage.MonthOf(firstOfLastMonth), firstOfLastMonth, firstOfThisMonth},
+	}
+	for _, p := range periods {
+		if err := s.pullBillMonth(ctx, p.month, p.start, p.end, nowUTC); err != nil {
+			log.Printf("console: bill pass %s: %v", p.month, err)
+		}
+	}
+	return nil
+}
+
+// pullBillMonth pulls one month's whole-account by-service costs through
+// the ceCosts seam and writes it, manual-wins (upsertBill's manualWins=true).
+func (s *Server) pullBillMonth(ctx context.Context, month string, start, end, pulledAt time.Time) error {
+	costs, err := s.resolveCECosts(ctx, start, end)
+	if err != nil {
+		return fmt.Errorf("cost explorer: %w", err)
+	}
+	var total float64
+	for _, v := range costs {
+		total += v
+	}
+	bill := economics.Bill{
+		Schema:   1,
+		Month:    month,
+		TotalUSD: total,
+		Services: costs,
+		Source:   economics.SourceCostExplorer,
+		PulledAt: pulledAt,
+	}
+	return s.upsertBill(ctx, bill, true)
+}
+
+// upsertBill is one CAS read-etag-then-put attempt at economics.BillKey(bill
+// .Month) — appconfig's applyAt pattern (internal/appconfig/store.go:162-190),
+// one attempt, no retry loop: a lost race surfaces as release.ErrCASConflict
+// to the caller, who decides what "try again" means for their context (a
+// background pass logs and waits for its next tick; a write door turns it
+// into a flash message). When manualWins is true (billPass's own calls,
+// via pullBillMonth) an existing SourceManual bill is left untouched —
+// manual entry always beats an automatic pull. The manual write doors
+// (handleEconomicsBillSave, handleAPIEconomicsBill) call this with
+// manualWins=false: manual entry always overwrites whatever is there,
+// a previous CE pull or an earlier manual entry alike.
+func (s *Server) upsertBill(ctx context.Context, bill economics.Bill, manualWins bool) error {
+	key := economics.BillKey(bill.Month)
+	raw, etag, err := s.cfg.Releases.Get(ctx, key)
+	switch {
+	case err == nil:
+		if manualWins {
+			var existing economics.Bill
+			if jerr := json.Unmarshal(raw, &existing); jerr == nil && existing.Source == economics.SourceManual {
+				return nil
+			}
+		}
+	case errors.Is(err, os.ErrNotExist):
+		etag = ""
+	default:
+		return fmt.Errorf("console: bill %s: read: %w", key, err)
+	}
+	body, err := json.Marshal(bill)
+	if err != nil {
+		return fmt.Errorf("console: bill %s: marshal: %w", key, err)
+	}
+	if _, err := s.cfg.Releases.Put(ctx, key, body, etag); err != nil {
+		return fmt.Errorf("console: bill %s: write: %w", key, err)
+	}
+	return nil
+}
+
 // sizeStore routes through the test seam or the real S3 sizer.
 func (s *Server) sizeStore(ctx context.Context, p *objstore.Provisioned) (int64, error) {
 	if s.storeSizer != nil {
@@ -626,4 +719,272 @@ func sizeProvisionedStore(ctx context.Context, p *objstore.Provisioned) (int64, 
 		token = out.NextContinuationToken
 	}
 	return total, nil
+}
+
+// ---- unit economics: scenario/bill write doors -----------------------------
+
+// putScenario CAS-writes economics.ScenarioKey(sc.Name) — appconfig's
+// applyAt read-etag-then-put shape (internal/appconfig/store.go:162-190),
+// one attempt: a lost race surfaces release.ErrCASConflict to the caller
+// (handleEconomicsScenarioSave), which turns it into a retryable flash
+// error rather than silently overwriting or retrying blind.
+func (s *Server) putScenario(ctx context.Context, sc economics.Scenario) error {
+	key := economics.ScenarioKey(sc.Name)
+	_, etag, err := s.cfg.Releases.Get(ctx, key)
+	switch {
+	case err == nil:
+	case errors.Is(err, os.ErrNotExist):
+		etag = ""
+	default:
+		return fmt.Errorf("console: scenario %s: read: %w", key, err)
+	}
+	body, err := json.Marshal(sc)
+	if err != nil {
+		return fmt.Errorf("console: scenario %s: marshal: %w", key, err)
+	}
+	if _, err := s.cfg.Releases.Put(ctx, key, body, etag); err != nil {
+		return fmt.Errorf("console: scenario %s: write: %w", key, err)
+	}
+	return nil
+}
+
+// putActiveScenario CAS-writes economics.ActiveKey to name it — same
+// one-attempt shape as putScenario, same ErrCASConflict contract.
+func (s *Server) putActiveScenario(ctx context.Context, name string) error {
+	_, etag, err := s.cfg.Releases.Get(ctx, economics.ActiveKey)
+	switch {
+	case err == nil:
+	case errors.Is(err, os.ErrNotExist):
+		etag = ""
+	default:
+		return fmt.Errorf("console: active scenario: read: %w", err)
+	}
+	body, err := json.Marshal(economics.Active{Schema: 1, Name: name})
+	if err != nil {
+		return fmt.Errorf("console: active scenario: marshal: %w", err)
+	}
+	if _, err := s.cfg.Releases.Put(ctx, economics.ActiveKey, body, etag); err != nil {
+		return fmt.Errorf("console: active scenario: write: %w", err)
+	}
+	return nil
+}
+
+// handleEconomicsScenarioSave writes a named pricing scenario (and,
+// optionally, activates it). Gate is handleFleet's exact shape — session ->
+// IsOperator -> a bare http.NotFound byte-identical with an unknown route —
+// BEFORE the CSRF check, per the console security rule: role existence must
+// never be probeable, and a CSRF rejection would leak that this route
+// exists to a non-operator who merely guessed the URL.
+func (s *Server) handleEconomicsScenarioSave(w http.ResponseWriter, r *http.Request) {
+	addr, raw, ok := s.session(r)
+	if !ok {
+		http.NotFound(w, r)
+		return
+	}
+	isOp, err := s.store.IsOperator(addr)
+	if err != nil {
+		log.Printf("console: economics scenario save: is-operator: %v", err)
+		http.NotFound(w, r)
+		return
+	}
+	if !isOp {
+		http.NotFound(w, r)
+		return
+	}
+	if subtle.ConstantTimeCompare([]byte(r.FormValue("csrf")), []byte(raw)) != 1 {
+		s.renderMessage(w, r, http.StatusForbidden, "Refused", "Cross-site request blocked.")
+		return
+	}
+
+	name := strings.TrimSpace(r.FormValue("name"))
+	var sc economics.Scenario
+	if err := json.Unmarshal([]byte(r.FormValue("scenario")), &sc); err != nil {
+		s.renderMessage(w, r, http.StatusBadRequest, "Invalid scenario", "Could not parse the scenario JSON: "+err.Error())
+		return
+	}
+	// The form's name field wins over whatever the JSON body carries — the
+	// name is the bucket key (ScenarioKey), so it must come from the one
+	// place a CSRF-protected form field lives, not from a value a client
+	// could otherwise mismatch against the URL a link points at.
+	sc.Name = name
+	if err := sc.Validate(); err != nil {
+		s.renderMessage(w, r, http.StatusBadRequest, "Invalid scenario", err.Error())
+		return
+	}
+
+	back := func(kind, msg string) {
+		s.setFlash(w, kind, msg)
+		http.Redirect(w, r, "/fleet/economics", http.StatusSeeOther)
+	}
+
+	if err := s.putScenario(r.Context(), sc); err != nil {
+		if errors.Is(err, release.ErrCASConflict) {
+			back("err", "Someone else saved a scenario — try again.")
+			return
+		}
+		log.Printf("console: economics scenario save: %v", err)
+		s.renderMessage(w, r, http.StatusInternalServerError, "Error", "Could not save the scenario. Please try again.")
+		return
+	}
+
+	if r.FormValue("activate") == "1" {
+		if err := s.putActiveScenario(r.Context(), name); err != nil {
+			if errors.Is(err, release.ErrCASConflict) {
+				back("err", "Scenario saved, but someone else changed the active scenario — try again.")
+				return
+			}
+			log.Printf("console: economics scenario save: activate %s: %v", name, err)
+			back("err", "Scenario saved, but could not activate it. Please try again.")
+			return
+		}
+	}
+
+	back("ok", "Saved scenario "+name+".")
+}
+
+// parseBillLines parses the manual-bill form's "lines" textarea: one
+// "Service=123.45" per line, blank lines skipped. A malformed line is a
+// hard error naming the offending line — silently dropping it would
+// understate the bill with no visible sign, the same reasoning
+// applyAt's ValidVarValue check documents for config values.
+func parseBillLines(text string) (map[string]float64, error) {
+	services := map[string]float64{}
+	for _, line := range strings.Split(text, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		name, amtStr, ok := strings.Cut(line, "=")
+		if !ok {
+			return nil, fmt.Errorf("line %q: want Service=123.45", line)
+		}
+		name = strings.TrimSpace(name)
+		if name == "" {
+			return nil, fmt.Errorf("line %q: empty service name", line)
+		}
+		amt, err := strconv.ParseFloat(strings.TrimSpace(amtStr), 64)
+		if err != nil {
+			return nil, fmt.Errorf("line %q: %w", line, err)
+		}
+		services[name] = amt
+	}
+	return services, nil
+}
+
+// handleEconomicsBillSave writes a manually-entered bill for one month —
+// SourceManual, always overwriting whatever is there (upsertBill's
+// manualWins=false). Same gate shape as handleEconomicsScenarioSave.
+func (s *Server) handleEconomicsBillSave(w http.ResponseWriter, r *http.Request) {
+	addr, raw, ok := s.session(r)
+	if !ok {
+		http.NotFound(w, r)
+		return
+	}
+	isOp, err := s.store.IsOperator(addr)
+	if err != nil {
+		log.Printf("console: economics bill save: is-operator: %v", err)
+		http.NotFound(w, r)
+		return
+	}
+	if !isOp {
+		http.NotFound(w, r)
+		return
+	}
+	if subtle.ConstantTimeCompare([]byte(r.FormValue("csrf")), []byte(raw)) != 1 {
+		s.renderMessage(w, r, http.StatusForbidden, "Refused", "Cross-site request blocked.")
+		return
+	}
+
+	back := func(kind, msg string) {
+		s.setFlash(w, kind, msg)
+		http.Redirect(w, r, "/fleet/economics", http.StatusSeeOther)
+	}
+
+	month := strings.TrimSpace(r.FormValue("month"))
+	if _, err := time.Parse("2006-01", month); err != nil {
+		s.renderMessage(w, r, http.StatusBadRequest, "Invalid bill", "Month must be formatted YYYY-MM.")
+		return
+	}
+	total, err := strconv.ParseFloat(strings.TrimSpace(r.FormValue("total")), 64)
+	if err != nil {
+		s.renderMessage(w, r, http.StatusBadRequest, "Invalid bill", "Total must be a number.")
+		return
+	}
+	services, err := parseBillLines(r.FormValue("lines"))
+	if err != nil {
+		s.renderMessage(w, r, http.StatusBadRequest, "Invalid bill", err.Error())
+		return
+	}
+
+	bill := economics.Bill{
+		Schema:   1,
+		Month:    month,
+		TotalUSD: total,
+		Services: services,
+		Source:   economics.SourceManual,
+	}
+	if err := s.upsertBill(r.Context(), bill, false); err != nil {
+		if errors.Is(err, release.ErrCASConflict) {
+			back("err", "Someone else saved a bill for this month — try again.")
+			return
+		}
+		log.Printf("console: economics bill save: %v", err)
+		s.renderMessage(w, r, http.StatusInternalServerError, "Error", "Could not save the bill. Please try again.")
+		return
+	}
+	back("ok", "Saved the "+month+" bill.")
+}
+
+// handleAPIEconomicsBill is the CLI's manual-bill door (issue: `carlos
+// economics bill`, Task 15). Gate mirrors the console form's exactly, just
+// through the bearer/cliUser identity instead of a session: cliUser ->
+// IsOperator -> a bare http.NotFound byte-identical with an unknown API
+// route, BEFORE the body is even read — same role-not-probeable reasoning
+// as handleEconomicsScenarioSave.
+func (s *Server) handleAPIEconomicsBill(w http.ResponseWriter, r *http.Request) {
+	addr, ok := s.cliUser(w, r)
+	if !ok {
+		return
+	}
+	isOp, err := s.store.IsOperator(addr)
+	if err != nil {
+		log.Printf("console: api economics bill: is-operator: %v", err)
+		http.NotFound(w, r)
+		return
+	}
+	if !isOp {
+		http.NotFound(w, r)
+		return
+	}
+
+	var req struct {
+		Month    string             `json:"month"`
+		TotalUSD float64            `json:"total_usd"`
+		Services map[string]float64 `json:"services"`
+	}
+	if !readJSON(w, r, &req) {
+		return
+	}
+	if _, err := time.Parse("2006-01", req.Month); err != nil {
+		jsonError(w, http.StatusBadRequest, "month must be formatted YYYY-MM")
+		return
+	}
+
+	bill := economics.Bill{
+		Schema:   1,
+		Month:    req.Month,
+		TotalUSD: req.TotalUSD,
+		Services: req.Services,
+		Source:   economics.SourceManual,
+	}
+	if err := s.upsertBill(r.Context(), bill, false); err != nil {
+		if errors.Is(err, release.ErrCASConflict) {
+			jsonError(w, http.StatusConflict, "someone else saved a bill for this month — try again")
+			return
+		}
+		log.Printf("console: api economics bill: %v", err)
+		jsonError(w, http.StatusInternalServerError, "could not save the bill")
+		return
+	}
+	writeJSON(w, http.StatusOK, bill)
 }

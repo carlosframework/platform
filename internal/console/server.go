@@ -20,7 +20,10 @@ import (
 	"os"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
+
+	"github.com/aws/aws-sdk-go-v2/service/costexplorer"
 
 	"github.com/carlosframework/platform/internal/applog"
 	"github.com/carlosframework/platform/internal/domains"
@@ -278,6 +281,18 @@ type Server struct {
 	// (sizeProvisionedStore, economicspass.go); tests inject a fake so a
 	// sweep can be proven to degrade ("unswept") without live AWS.
 	storeSizer func(ctx context.Context, p *objstore.Provisioned) (int64, error)
+	// ceCosts is billPass's test/fake seam for Cost Explorer (cepull.go,
+	// economicspass.go): nil means "use the real, lazily-built CE client"
+	// (s.realCECosts); tests inject a fake so a pull can be proven to
+	// succeed, or to degrade quietly, without live AWS billing IAM.
+	ceCosts func(ctx context.Context, start, end time.Time) (map[string]float64, error)
+	// ceClientOnce/ceClient/ceWarnOnce/ceDisabled cache s.realCECosts'
+	// Cost Explorer client and its process-lifetime disabled state — see
+	// cepull.go's doc comment for why a mutex isn't needed here.
+	ceClientOnce sync.Once
+	ceClient     *costexplorer.Client
+	ceWarnOnce   sync.Once
+	ceDisabled   bool
 	// shipSem bounds how many `carlos ship` uploads (apicli.go,
 	// handleAPIShip) may run AT ONCE, as opposed to s.cli.ship, which
 	// bounds them over TIME. A rate limiter is a counter; it says nothing
@@ -364,6 +379,12 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	s.mux.HandleFunc("POST /auth/signout", s.handleSignout)
 	s.mux.HandleFunc("GET /fleet", s.handleFleet)
 	s.mux.HandleFunc("GET /fleet/metrics", s.handleFleetMetrics)
+	// Unit economics (Task 12): scenario/bill writes, operator-only, same
+	// gate shape as handleFleet above. GET /fleet/economics itself is
+	// Task 13.
+	s.mux.HandleFunc("POST /fleet/economics/scenarios", s.handleEconomicsScenarioSave)
+	s.mux.HandleFunc("POST /fleet/economics/bill", s.handleEconomicsBillSave)
+	s.mux.HandleFunc("POST /api/economics/bill", s.handleAPIEconomicsBill)
 	// CLI identity: the device-code login `carlos auth login` drives, the
 	// approval page, and the tokens an owner can see and kill (authcli.go).
 	s.registerCLIRoutes()
