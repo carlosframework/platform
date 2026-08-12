@@ -1468,7 +1468,7 @@ func instancesLoop(reg *registry.Registry) {
 			log.Printf("agent: instances pass: %v", err)
 		}
 		if err := domains.ReconcileAliases(ctx, store, reg, time.Now); err != nil {
-			log.Printf("agent: fast converge alias pass: %v", err)
+			log.Printf("agent: instances alias pass: %v", err)
 		}
 		if !isFleetBox {
 			if err := ReconcileFleetBindings(ctx, store, reg); err != nil {
